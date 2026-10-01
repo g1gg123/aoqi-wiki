@@ -1,0 +1,67 @@
+"""把灵初精灵数据写成 JSON 与 Excel。"""
+import datetime
+import json
+
+from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Alignment, Font
+from openpyxl.utils import get_column_letter
+
+SOURCE = "https://aoqi.100bt.com/play/"
+
+
+def write_json(path, spirits, version, warnings, now=None):
+    now = now or datetime.datetime.now()
+    data = {
+        "source": SOURCE,
+        "version": version,
+        "generated_at": now.isoformat(timespec="seconds"),
+        "count": len(spirits),
+        "spirits": spirits,
+        "warnings": warnings,
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def _safe(v):
+    # Excel 不接受部分控制字符
+    return ILLEGAL_CHARACTERS_RE.sub("", v) if isinstance(v, str) else v
+
+
+def _fill_sheet(ws, header, rows, widths, wrap_col=None):
+    ws.append(header)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for row in rows:
+        ws.append([_safe(v) for v in row])
+    for i, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    if wrap_col:
+        for (cell,) in ws.iter_rows(min_row=2, min_col=wrap_col, max_col=wrap_col):
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+
+def write_xlsx(path, spirits):
+    wb = Workbook()
+    overview = wb.active
+    overview.title = "精灵总览"
+    _fill_sheet(
+        overview,
+        ["raceId", "名字", "称号", "精灵名", "品质", "形态", "获取方式", "技能数"],
+        [[s["race_id"], s["name"], s["title"], s["spirit"], s["quality"], s["form"],
+          s["obtain"], len(s["skills"])] for s in spirits],
+        widths=[10, 30, 16, 14, 8, 14, 30, 8],
+    )
+    _fill_sheet(
+        wb.create_sheet("技能表"),
+        ["raceId", "名字", "序号", "分类", "技能ID", "技能名", "描述", "人工修正"],
+        [[s["race_id"], s["name"], n, k["category"], k["skill_id"], k["name"], k["desc"],
+          "是" if k["overridden"] else ""]
+         for s in spirits for n, k in enumerate(s["skills"], 1)],
+        widths=[10, 30, 6, 12, 10, 22, 100, 8],
+        wrap_col=7,
+    )
+    wb.save(path)
