@@ -16,12 +16,17 @@ PET_COLUMNS = [
     ("超物防", "super_phy_def", 9), ("超魔攻", "super_mag_atk", 9), ("超魔防", "super_mag_def", 9),
     ("暴击率", "crit", 8), ("防暴率", "anti_crit", 8), ("命中率", "hit", 8), ("闪避率", "evade", 8),
     ("破击率", "strike", 8), ("格挡率", "block", 8),
-    ("星神", "stargod", 30), ("天迹星轮", "astrolabe", 30), ("源兽神觉", "shenjue", 16),
-    ("元魂", "badge", 24),
+    ("强化之力", "strengthen_power", 9), ("抵抗之力", "resist_power", 9),
+    ("星神", "stargod", 50), ("天迹星轮", "astrolabe", 50), ("源兽神觉", "shenjue", 22),
+    ("元魂", "badge", 50),
 ]
 PERCENT_KEYS = {"crit", "anti_crit", "hit", "evade", "strike", "block"}
+# 有养成解码结果时，这四列显示摘要；否则退回原始编码
+SUMMARY_KEYS = {"stargod", "astrolabe", "shenjue", "badge"}
 SLOT_STATS = [("战斗力", "power"), ("生命", "hp"), ("速度", "speed"), ("超物攻", "super_phy_atk"),
-              ("超物防", "super_phy_def"), ("超魔攻", "super_mag_atk"), ("超魔防", "super_mag_def")]
+              ("超物防", "super_phy_def"), ("超魔攻", "super_mag_atk"), ("超魔防", "super_mag_def"),
+              ("强化之力", "strengthen_power"), ("抵抗之力", "resist_power")]
+DETAIL_HEADER = ["实例ID", "精灵", "类别", "序号", "名称", "等级", "状态", "生效", "效果"]
 
 
 def _bytes_to_hex(v):
@@ -93,23 +98,68 @@ def _grid_text(s):
     return "\n".join(lines)
 
 
+def _pet_value(p, key):
+    prog = p.get("progression")
+    if key in SUMMARY_KEYS and prog:
+        return prog["summary"][key]
+    return p.get(key)
+
+
+def _yes(flag):
+    return "是" if flag else "否"
+
+
+def _astrolabe_state(it):
+    text = "已点亮" if it["lit"] else "未点亮"
+    if it["twinkle"] is not None:
+        text += "、已闪耀" if it["twinkle"] else "、未闪耀"
+    return text
+
+
+def _detail_rows(pets):
+    rows = []
+    for p in pets:
+        prog = p.get("progression")
+        if not prog:
+            continue
+        head = [p["instance_id"], p["name"]]
+        for it in prog["stargod"]:
+            rows.append(head + ["星神", it["index"], it["name"], it["level"], it["star_name"],
+                                _yes(it["active"]), it["effect"]])
+        for it in prog["astrolabe"]:
+            rows.append(head + ["天迹星轮", it["segment"], it["name"], "", _astrolabe_state(it),
+                                _yes(it["active"]), it["effect"]])
+        sj = prog["shenjue"]
+        if sj:
+            rows.append(head + ["源兽神觉", 1, sj["name"], "", "星%d 阶%d" % (sj["star_level"], sj["stage_level"]),
+                                "", sj["effect"]])
+        for it in prog["badge"]:
+            exclusive = it["category"] == "专属元魂"
+            rows.append(head + ["元魂", it["slot"], it["name"], "" if exclusive else it["level"],
+                                "专属" if exclusive else "", _yes(it["active"]), it["effect"]])
+    return rows
+
+
 def write_xlsx(path, pets, slots=None):
     wb = Workbook()
     ws = wb.active
     ws.title = "精灵属性"
     _fill_sheet(ws, [c[0] for c in PET_COLUMNS],
-                [[p.get(k) for _, k, _ in PET_COLUMNS] for p in pets],
+                [[_pet_value(p, k) for _, k, _ in PET_COLUMNS] for p in pets],
                 widths=[c[2] for c in PET_COLUMNS])
     for idx, (_, key, _) in enumerate(PET_COLUMNS, 1):
         if key in PERCENT_KEYS:
             for (cell,) in ws.iter_rows(min_row=2, min_col=idx, max_col=idx):
                 cell.number_format = "0%"
+    if any(p.get("progression") for p in pets):
+        _fill_sheet(wb.create_sheet("养成明细"), DETAIL_HEADER, _detail_rows(pets),
+                    widths=[8, 26, 10, 6, 24, 6, 18, 6, 70], wrap_col=9)
     if slots is not None:
         _fill_sheet(wb.create_sheet("阵型站位"),
                     ["格子", "界面位置", "本体raceId", "本体名", "精灵", "实例ID", "关联类型", "关联精灵",
                      "备注"] + [t for t, _ in SLOT_STATS],
                     [_slot_row(s) for s in slots],
-                    widths=[6, 12, 10, 26, 26, 8, 8, 26, 30, 9, 10, 7, 9, 9, 9, 9])
+                    widths=[6, 12, 10, 26, 26, 8, 8, 26, 30, 9, 10, 7, 9, 9, 9, 9, 9, 9])
         grid = wb.create_sheet("阵型网格")
         by_slot = {s["slot"]: s for s in slots}
         for r in range(3):

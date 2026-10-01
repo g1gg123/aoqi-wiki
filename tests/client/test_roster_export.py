@@ -64,13 +64,16 @@ def test_write_xlsx_pets_only(tmp_path):
     assert wb.sheetnames == ["精灵属性"]
     ws = wb["精灵属性"]
     header = [c.value for c in ws[1]]
-    assert header[:3] == ["实例ID", "名字", "raceId"] and header[-1] == "元魂" and len(header) == 25
+    assert header[:3] == ["实例ID", "名字", "raceId"] and header[-1] == "元魂" and len(header) == 27
+    assert header[21:23] == ["强化之力", "抵抗之力"]
     row = {h: c for h, c in zip(header, ws[2])}
     assert row["生命"].value == 4461586 and row["速度"].value == 1490
     assert row["暴击率"].value == 0.97 and row["暴击率"].number_format == "0%"
     assert ws["B3"].value == "罪犯克星·王者"              # 控制字符已清除
     assert ws.freeze_panes == "A2" and ws.auto_filter.ref
     assert ws.max_row == 3
+    assert row["星神"].value == "66:8:66"                    # 没有养成解码时显示原始编码
+    assert row["强化之力"].value is None
 
 
 def test_write_xlsx_formation_sheets(tmp_path):
@@ -92,3 +95,60 @@ def test_write_xlsx_formation_sheets(tmp_path):
     assert grid["C1"].value.endswith("神使：[灵初]使者（未拥有）")              # 0 号格在右上角
     assert grid["B1"].value == "本体7580（未拥有）"                             # 3 号格
     assert grid["B2"].value == "空"                                             # 4 号格
+
+
+PROG = {
+    "stargod": [{"index": 1, "id": 74, "name": "神罡霸体", "level": 8, "star_id": 80, "star_name": "万变红星",
+                 "effect": "增加格挡率:88%", "props": {"格挡率": 0.88}, "active": True}],
+    "astrolabe": [{"segment": 1, "id": 0, "name": "星迹·核心", "kind": "核心", "lit": True, "twinkle": None,
+                   "active": True, "effect": "全属性率+0.15", "props": {}},
+                  {"segment": 2, "id": 353, "name": "星灵·闪避与强化", "kind": "星灵", "lit": True,
+                   "twinkle": False, "active": False, "effect": "闪避率+60%，[强化之力]+150点", "props": {}}],
+    "badge": [{"slot": 2, "category": "元魂", "id": 616, "name": "神盾·锤炼技巧", "level": 7,
+               "effect": "[抵抗之力]+84点，[强化之力]+100点", "props": {}, "active": True},
+              {"slot": 2, "category": "专属元魂", "id": 404, "name": "通灵师元魂-小攻大防", "level": None,
+               "effect": "超物攻、超魔攻+3600", "props": {}, "active": True}],
+    "shenjue": {"id": 1042, "name": "神·通灵师源兽", "star_plan": 1, "stage_plan": 12, "star_level": 8,
+                "stage_level": 7, "effect": "拥有疾风鸟的效果"},
+    "strengthen_power": 100, "resist_power": 84,
+    "summary": {"stargod": "神罡霸体8(万变红星)", "astrolabe": "未闪耀：星灵·闪避与强化",
+                "shenjue": "神·通灵师源兽 星8 阶7", "badge": "神盾·锤炼技巧7+通灵师元魂-小攻大防"},
+}
+
+
+def with_prog(p):
+    return dict(p, progression=PROG, strengthen_power=100, resist_power=84)
+
+
+def test_write_xlsx_progression(tmp_path):
+    p = tmp_path / "roster.xlsx"
+    write_xlsx(str(p), [with_prog(A), B], SLOTS)
+    wb = load_workbook(str(p))
+    assert wb.sheetnames == ["精灵属性", "养成明细", "阵型站位", "阵型网格"]
+    ws = wb["精灵属性"]
+    header = [c.value for c in ws[1]]
+    row = {h: c.value for h, c in zip(header, ws[2])}
+    assert (row["强化之力"], row["抵抗之力"]) == (100, 84)
+    assert row["星神"] == "神罡霸体8(万变红星)" and row["源兽神觉"] == "神·通灵师源兽 星8 阶7"
+    assert row["天迹星轮"] == "未闪耀：星灵·闪避与强化" and row["元魂"] == "神盾·锤炼技巧7+通灵师元魂-小攻大防"
+    d = wb["养成明细"]
+    assert [c.value for c in d[1]] == ["实例ID", "精灵", "类别", "序号", "名称", "等级", "状态", "生效", "效果"]
+    rows = [[c.value for c in r] for r in d.iter_rows(min_row=2)]
+    assert len(rows) == 6                                     # 只有 A 带养成解码
+    assert rows[0] == [2102, "雍华绮羽·女帝", "星神", 1, "神罡霸体", 8, "万变红星", "是", "增加格挡率:88%"]
+    assert rows[1][2:8] == ["天迹星轮", 1, "星迹·核心", None, "已点亮", "是"]
+    assert rows[2][6:8] == ["已点亮、未闪耀", "否"]
+    assert rows[3][2:8] == ["源兽神觉", 1, "神·通灵师源兽", None, "星8 阶7", None]
+    assert rows[4][2:8] == ["元魂", 2, "神盾·锤炼技巧", 7, None, "是"]
+    assert rows[5][4:7] == ["通灵师元魂-小攻大防", None, "专属"]
+    s = wb["阵型站位"]
+    sh = [c.value for c in s[1]]
+    assert sh[-2:] == ["强化之力", "抵抗之力"]
+
+
+def test_write_json_includes_progression(tmp_path):
+    p = tmp_path / "roster.json"
+    write_json(str(p), [with_prog(A)], None, None, None, "v", "x", None, [])
+    d = json.loads(p.read_text(encoding="utf-8"))
+    assert d["pets"][0]["strengthen_power"] == 100
+    assert d["pets"][0]["progression"]["shenjue"]["stage_level"] == 7
