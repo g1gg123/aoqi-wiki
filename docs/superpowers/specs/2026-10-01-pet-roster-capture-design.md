@@ -125,11 +125,11 @@ aoqi-wiki/
 
 ### 4.2 pcap.py
 
-- `iter_packets(data) -> Iterator[(linktype, bytes)]`：解析 pcapng 的 IDB（类型 1，读取 linktype）和 EPB（类型 6）。其他块跳过。文件头不是 SHB（`0x0A0D0D0A`）时抛 `PcapError`。
+- `iter_packets(data) -> Iterator[(linktype, 时间戳秒, bytes)]`：解析 pcapng 的 IDB（类型 1，读取 linktype 和 if_tsresol，缺省为微秒）和 EPB（类型 6）。其他块跳过。文件头不是 SHB（`0x0A0D0D0A`）时抛 `PcapError`。
 - `tcp_streams(data) -> Dict[(src, sport, dst, dport), Stream]`：
   - 支持 linktype 1（以太网，含 802.1Q）和 101（裸 IP），只处理 IPv4/TCP；
   - 以第一个出现的序号为起点，按相对序号把载荷写入缓冲区，相同序号只算一次；
-  - `Stream.data: bytes`；`Stream.gaps: List[(start, end)]` 记录没有数据覆盖的区间。
+  - `Stream.data: bytes`；`Stream.gaps: List[(start, end)]` 记录没有数据覆盖的区间（已用 0 填充）；`Stream.first_ts` 为首包时间戳。
 - `server_streams(data, port=8000) -> List[Stream]`：源端口等于 `port` 的流，按首包出现顺序排列。
 
 ### 4.3 amf3.py
@@ -141,14 +141,14 @@ aoqi-wiki/
 
 ### 4.4 gamemsg.py
 
-- `iter_frames(stream_bytes) -> Iterator[(flag, body)]`：
+- `iter_frames(stream_bytes) -> Iterator[(起始偏移, flag, body)]`：
   - 开头是 `<` 时先跳到第一个 `\0` 之后；
   - 遇到长度为 0、或长度超出剩余数据时停止。
-- `decode_messages(stream) -> (messages, warnings)`：只解码标志为 1 的帧。单帧解码失败时跳过，并记一条 warning（含帧序号）。
+- `decode_messages(stream) -> ([(起始偏移, 结束偏移, 消息)], warnings)`：只解码标志为 1 的帧。单帧解码失败时跳过，并记一条 warning（含帧序号）；但如果失败帧的字节里含有 `2_1_10`，直接抛 `MessageError`。
 - `find_pet_list(streams) -> (pl, warnings)`：在所有流中取**最后一条** `2_1_10` 的 `pl`。
   - 找不到时抛 `MessageError("没有抓到精灵数据：请在抓包开始后重新登录游戏")`；
-  - 该帧在流里的起始位置之前如果有缺口，抛 `MessageError("抓包不完整，请重新抓包")`。
-- `parse_pet(raw) -> dict`，字段如下：
+  - 该帧在流里的结束位置之前如果有缺口，抛 `MessageError("抓包不完整…请重新抓包")`。
+- `parse_pet(raw) -> (dict, warnings)`，字段如下：
 
 | 输出字段 | 来源 |
 |---|---|
@@ -203,7 +203,7 @@ xlsx 的各个 sheet 都冻结首行、开启筛选，并清除 Excel 不接受�
 
 ### 4.7 roster_main.py
 
-`python roster_main.py [--code 阵型代码] [--pcap 文件] [--out output] [--cache cache] [--capture-dir capture]`
+`python roster_main.py [--code 阵型代码] [--pcap 文件] [--out output] [--cache cache] [--capture-dir capture] [--refresh] [--delay 0.5]`
 
 - 没有 `--pcap` 时：
   - 不是管理员：提示「抓包需要管理员权限，请用管理员 PowerShell 运行，或用 --pcap 读取已有文件」，退出码为 1；
