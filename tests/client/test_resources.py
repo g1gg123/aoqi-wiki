@@ -147,6 +147,19 @@ def test_fetch_all():
     assert res.urls["battleconfig"].endswith("battleconfig~260930372598462.swf")
 
 
+def test_fetch_all_only_requested_keys():
+    fd = FakeDownloader({
+        "start~": START.encode("utf-8"),
+        "versiondata~20260930468207480.swf": versiondata_swf(),
+        "library/interfaces~11": b"I", "pet/petdictionarydata~22": b"P",
+        "pet/petdictionarydataupdate~33": b"U",
+    })
+    res = fetch_all(fd, now_ms=1, log=lambda s: None,
+                    keys=("interfaces", "petdictionarydata", "petdictionarydataupdate"))
+    assert res.files == {"interfaces": b"I", "petdictionarydata": b"P", "petdictionarydataupdate": b"U"}
+    assert not any("battleconfig" in url for url, _ in fd.calls)
+
+
 def test_non_swf_200_response_is_not_cached(tmp_path):
     # 审查 Important #2：CDN 返回 200 的错误页不能写入缓存
     d, s, _ = make(tmp_path, [Resp(200, b"<html>error</html>")] * 4, delay=0)

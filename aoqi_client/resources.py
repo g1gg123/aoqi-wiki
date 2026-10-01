@@ -120,8 +120,11 @@ class Downloader:
         self._last = self.clock()
 
 
-def fetch_all(downloader, now_ms=None, log=print):
-    """按 start.xml → versiondata → 各资源 的顺序下载，返回 Resources。"""
+def fetch_all(downloader, now_ms=None, log=print, keys=None):
+    """按 start.xml → versiondata → 各资源 的顺序下载，返回 Resources。
+
+    keys 为 NEEDED 中的键名列表，只下载这些资源；为 None 时全部下载。
+    """
     stamp = now_ms if now_ms is not None else int(time.time() * 1000)
     start = downloader.get_bytes("%sstart~%d.xml" % (BASE, stamp), cache=False)
     version, overrides = parse_start(start.decode("utf-8", "replace"))
@@ -129,6 +132,8 @@ def fetch_all(downloader, now_ms=None, log=print):
     manifest = parse_versiondata(downloader.get_bytes("%sversiondata~%s.swf" % (BASE, version)))
     files, urls = {}, {}
     for key, path in NEEDED.items():
+        if keys is not None and key not in keys:
+            continue
         urls[key] = resolve(path, overrides, manifest)
         log("下载 %s" % urls[key])
         files[key] = downloader.get_bytes(urls[key])
