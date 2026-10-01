@@ -24,9 +24,10 @@ MANIFEST = make_swf([binary_data(1, b'<version><f n="library/interfaces" v="2"/>
 
 class FakeDownloader:
     def __init__(self, table):
-        self.table = table
+        self.table, self.calls = table, []
 
     def get_bytes(self, url, cache=True):
+        self.calls.append(url)
         for key, value in self.table.items():
             if key in url:
                 if isinstance(value, Exception):
@@ -65,6 +66,14 @@ def test_run_end_to_end(tmp_path, table):
     assert data["version"] == "1"
     assert (tmp_path / "out" / "lingchu.xlsx").exists()   # 输出目录不存在时自动创建
     assert any("完成" in line for line in logs)
+
+
+def test_run_skips_progression_modules(tmp_path, table):
+    # 第二期在 NEEDED 中新增的养成模块与本工具无关，不应下载
+    fd = FakeDownloader(table)
+    assert app.run(fd, str(tmp_path), "无.json", log=lambda s: None) == 0
+    assert len(fd.calls) == 6
+    assert not any(m in url for url in fd.calls for m in ("petbadge", "astrolabe", "stargod", "sacred"))
 
 
 def test_run_download_failure(tmp_path, table):

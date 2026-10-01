@@ -15,6 +15,11 @@ NEEDED = {
     "petdictionarydata": "pet/petdictionarydata",
     "petdictionarydataupdate": "pet/petdictionarydataupdate",
     "battleconfig": "battleconfig/battleconfig",
+    # 养成配置（星神 / 天迹星轮 / 源兽神觉 / 元魂）
+    "petbadgeservice": "petbadge/petbadgeservice",
+    "astrolabeservice": "astrolabe/astrolabeservice",
+    "stargodservice": "stargodv3/stargodservice",
+    "sacredequipmentservice": "sacredequipment/sacredequipmentservice",
 }
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")

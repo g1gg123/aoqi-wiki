@@ -12,11 +12,12 @@ from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_a
 from aoqi_client.swf import SwfError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate", "battleconfig")
 
 
 def run(downloader, out_dir, overrides_path, log=print):
     try:
-        res = fetch_all(downloader, log=log)
+        res = fetch_all(downloader, log=log, keys=KEYS)
     except (FetchError, ResourceError) as e:
         log("资源下载失败：%s" % e)
         return 1
