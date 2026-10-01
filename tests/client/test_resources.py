@@ -1,0 +1,147 @@
+import pytest
+import requests
+
+from aoqi_client.resources import (BASE, Downloader, FetchError, ResourceError, fetch_all,
+                                   parse_start, parse_versiondata, resolve)
+from tests.client.build import binary_data, make_swf, symbol_class
+
+START = """
+<r><t>open</t><v>20260930468207480</v><m />
+<u><f n="battleconfig/battleconfig" v="260930372598462" /><f n="skin/a1" v="9" /></u></r>"""
+
+MANIFEST_XML = ('﻿<?xml version="1.0" encoding="utf-8"?>\n<version releaseDate="20260930">'
+                '<f n="library/interfaces" v="11" s="1"/><f n="pet/petdictionarydata" v="22"/>'
+                '<f n="pet/petdictionarydataupdate" v="33"/><f n="battleconfig/battleconfig" v="44"/>'
+                '</version>')
+
+
+def versiondata_swf():
+    return make_swf([binary_data(1, MANIFEST_XML.encode("utf-8")),
+                     symbol_class([(1, "mmo.versiondata.DocClass_cls")])], sig=b"CWS")
+
+
+def test_parse_start_with_bom_and_whitespace():
+    # Review Focus 2
+    v, overrides = parse_start(START)
+    assert v == "20260930468207480"
+    assert overrides == {"battleconfig/battleconfig": "260930372598462", "skin/a1": "9"}
+
+
+def test_parse_start_missing_version():
+    with pytest.raises(ResourceError):
+        parse_start("<r><u/></r>")
+    with pytest.raises(ResourceError):
+        parse_start("不是 XML")
+
+
+def test_parse_versiondata():
+    m = parse_versiondata(versiondata_swf())
+    assert m["library/interfaces"] == "11" and m["battleconfig/battleconfig"] == "44"
+
+
+def test_parse_versiondata_without_manifest():
+    with pytest.raises(ResourceError):
+        parse_versiondata(make_swf([binary_data(1, b"<other/>")]))
+
+
+def test_resolve_prefers_override():
+    m = {"battleconfig/battleconfig": "44", "pet/petdictionarydata": "22"}
+    o = {"battleconfig/battleconfig": "260930372598462"}
+    assert resolve("battleconfig/battleconfig", o, m) == BASE + "battleconfig/battleconfig~260930372598462.swf"
+    assert resolve("pet/petdictionarydata", o, m) == BASE + "pet/petdictionarydata~22.swf"
+    with pytest.raises(ResourceError):
+        resolve("library/nothing", o, m)
+
+
+class Resp:
+    def __init__(self, status, content):
+        self.status_code, self.content = status, content
+
+
+class Session:
+    def __init__(self, results):
+        self.results, self.calls = list(results), []
+
+    def get(self, url, timeout=None, headers=None):
+        self.calls.append(url)
+        r = self.results.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+class Clock:
+    def __init__(self):
+        self.now, self.sleeps = 0.0, []
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.now += s
+
+    def clock(self):
+        return self.now
+
+
+def make(tmp_path, results, **kw):
+    c, s = Clock(), Session(results)
+    return Downloader(str(tmp_path), session=s, sleep=c.sleep, clock=c.clock, **kw), s, c
+
+
+def test_downloader_caches_by_url_path(tmp_path):
+    d, s, _ = make(tmp_path, [Resp(200, b"SWF")])
+    url = BASE + "pet/petdictionarydata~22.swf"
+    assert d.get_bytes(url) == b"SWF"
+    assert (tmp_path / "play" / "pet" / "petdictionarydata~22.swf").read_bytes() == b"SWF"
+    assert d.get_bytes(url) == b"SWF" and len(s.calls) == 1
+
+
+def test_downloader_no_cache_flag(tmp_path):
+    d, s, _ = make(tmp_path, [Resp(200, b"a"), Resp(200, b"b")])
+    url = BASE + "start~1.xml"
+    assert d.get_bytes(url, cache=False) == b"a"
+    assert d.get_bytes(url, cache=False) == b"b"
+    assert not list(tmp_path.rglob("*.xml"))
+
+
+def test_downloader_retry_and_give_up(tmp_path):
+    d, s, c = make(tmp_path, [requests.ConnectionError("断"), Resp(404, b"")] + [requests.Timeout("慢")] * 2, delay=0)
+    with pytest.raises(FetchError):
+        d.get_bytes(BASE + "x~1.swf")
+    assert len(s.calls) == 4
+    assert [x for x in c.sleeps if x >= 1] == [1, 2, 4]
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
+
+
+def test_downloader_refresh(tmp_path):
+    f = tmp_path / "play" / "x~1.swf"
+    f.parent.mkdir(parents=True)
+    f.write_bytes(b"old")
+    d, _, _ = make(tmp_path, [Resp(200, b"new")], refresh=True)
+    assert d.get_bytes(BASE + "x~1.swf") == b"new"
+
+
+class FakeDownloader:
+    def __init__(self, table):
+        self.table, self.calls = table, []
+
+    def get_bytes(self, url, cache=True):
+        self.calls.append((url, cache))
+        for key, value in self.table.items():
+            if key in url:
+                return value
+        raise FetchError("没有 " + url)
+
+
+def test_fetch_all():
+    fd = FakeDownloader({
+        "start~": START.encode("utf-8"),
+        "versiondata~20260930468207480.swf": versiondata_swf(),
+        "library/interfaces~11": b"I", "pet/petdictionarydata~22": b"P",
+        "pet/petdictionarydataupdate~33": b"U", "battleconfig/battleconfig~260930372598462": b"B",
+    })
+    res = fetch_all(fd, now_ms=1234, log=lambda s: None)
+    assert res.files == {"interfaces": b"I", "petdictionarydata": b"P",
+                         "petdictionarydataupdate": b"U", "battleconfig": b"B"}
+    assert res.version == "20260930468207480"
+    assert fd.calls[0] == (BASE + "start~1234.xml", False)
+    assert res.urls["battleconfig"].endswith("battleconfig~260930372598462.swf")
