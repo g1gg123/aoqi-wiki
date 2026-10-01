@@ -1,0 +1,212 @@
+"""阵型代码（AQ + Base64(紧凑文本) + LEGEND）的解码，以及与背包精灵的匹配。"""
+import base64
+import binascii
+import re
+
+PREFIX, SUFFIX = "AQ", "LEGEND"
+LINK_TYPES = {None: "契约", 1: "召唤", 2: "神使"}
+_KEY = re.compile(r"[a-z]+")
+_NUM = re.compile(r"-?[0-9]+")
+
+
+class FormationCodeError(Exception):
+    pass
+
+
+class _Parser(object):
+    """值 := 整数 | {(键 值)*} | [值*]；键 := [a-z]+。"""
+
+    def __init__(self, text):
+        self.t = text
+        self.i = 0
+
+    def fail(self, expect):
+        got = repr(self.t[self.i]) if self.i < len(self.t) else "已到结尾"
+        raise FormationCodeError("解码后的第 %d 个字符处应为%s，实际是 %s" % (self.i + 1, expect, got))
+
+    def parse(self):
+        v = self.value()
+        if self.i != len(self.t):
+            self.fail("结尾")
+        return v
+
+    def value(self):
+        c = self.t[self.i:self.i + 1]
+        if c == "{":
+            return self.obj()
+        if c == "[":
+            return self.arr()
+        m = _NUM.match(self.t, self.i)
+        if not m:
+            self.fail("数字、{ 或 [")
+        self.i = m.end()
+        return int(m.group())
+
+    def obj(self):
+        self.i += 1
+        out = {}
+        while True:
+            if self.t[self.i:self.i + 1] == "}":
+                self.i += 1
+                return out
+            m = _KEY.match(self.t, self.i)
+            if not m:
+                self.fail("键名或 }")
+            self.i = m.end()
+            out[m.group()] = self.value()
+
+    def arr(self):
+        self.i += 1
+        out = []
+        while True:
+            if self.t[self.i:self.i + 1] == "]":
+                self.i += 1
+                return out
+            if self.i >= len(self.t):
+                self.fail("]")
+            out.append(self.value())
+
+
+def decode(code):
+    """阵型代码 → 解析后的 dict。格式不对时抛 FormationCodeError。"""
+    s = (code or "").strip()
+    if len(s) <= len(PREFIX) + len(SUFFIX) or not s.startswith(PREFIX) or not s.endswith(SUFFIX):
+        raise FormationCodeError("阵型代码应以 AQ 开头、LEGEND 结尾")
+    body = s[len(PREFIX):-len(SUFFIX)]
+    body += "=" * (-len(body) % 4)
+    try:
+        text = base64.b64decode(body, validate=True).decode("ascii")
+    except (binascii.Error, ValueError) as e:
+        raise FormationCodeError("阵型代码的 Base64 部分无法解码：%s" % e)
+    value = _Parser(text).parse()
+    if not isinstance(value, dict):
+        raise FormationCodeError("阵型代码解码后不是对象")
+    return value
+
+
+def slot_of(row, col):
+    """游戏界面第 row 行第 col 列（从 0 开始）对应的格子编号。"""
+    return (2 - col) * 3 + row
+
+
+def ui_pos(slot):
+    """格子编号 → 界面 (行, 列)，从 0 开始。"""
+    return slot % 3, 2 - slot // 3
+
+
+def _int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def race_info(dict_pets):
+    """图鉴记录 → {raceId: {"name", "quality", "base"}}，base 为本体 raceId。"""
+    out = {}
+    for rec in dict_pets.values():
+        rid = _int(rec.get("raceId"))
+        if not rid:
+            continue
+        group = _int(rec.get("groupRaceId"))
+        out[rid] = {"name": str(rec.get("orgName") or ""), "quality": str(rec.get("quality") or ""),
+                    "base": group or rid}
+    return out
+
+
+def pets_by_base(pets, info):
+    """按本体 raceId 归组背包精灵；图鉴里查不到的精灵以自身 raceId 为本体。"""
+    out = {}
+    for p in pets:
+        rid = p["race_id"]
+        base = info[rid]["base"] if rid in info else rid
+        out.setdefault(base, []).append(p)
+    return out
+
+
+def _match(base, by_base):
+    """返回 (精灵或 None, 备注)。多只候选时取战斗力最高的。"""
+    cands = sorted(by_base.get(base, []), key=lambda p: p.get("power") or 0, reverse=True)
+    if not cands:
+        return None, "未拥有"
+    if len(cands) == 1:
+        return cands[0], ""
+    return cands[0], "另有候选：" + "、".join("%s(%s)" % (c["name"], c["instance_id"]) for c in cands[1:])
+
+
+def _new_slot(n):
+    row, col = ui_pos(n)
+    return {"slot": n, "row": row + 1, "col": col + 1, "base_race_id": None, "base_name": "",
+            "pet": None, "link_type": "", "link_base_race_id": None, "link_name": "",
+            "link_pet": None, "notes": []}
+
+
+def _base_name(base, info, warnings):
+    if base not in info:
+        warnings.append("图鉴里查不到 raceId %d" % base)
+        return "未知"
+    return info[base]["name"]
+
+
+def _fill(slot, base, by_base, info, warnings):
+    slot["base_race_id"] = base
+    slot["base_name"] = _base_name(base, info, warnings)
+    slot["pet"], note = _match(base, by_base)
+    if note:
+        slot["notes"].append(note)
+
+
+def _pos(entry, where):
+    p = entry.get("p") if isinstance(entry, dict) else None
+    if not isinstance(p, int) or not 0 <= p <= 8:
+        raise FormationCodeError("%s的格子编号 %r 不在 0–8 之间" % (where, p))
+    r = entry.get("r")
+    if not isinstance(r, int):
+        raise FormationCodeError("%s缺少本体 raceId（r）" % where)
+    return p
+
+
+def build_slots(decoded, by_base, info):
+    """返回 (9 个格子, warnings)。先放所有主精灵，再处理关联精灵（a / ar）。"""
+    entries = decoded.get("ps")
+    if not isinstance(entries, list):
+        raise FormationCodeError("阵型代码里没有站位数组 ps")
+    warnings = []
+    slots = [_new_slot(n) for n in range(9)]
+    for e in entries:
+        p = _pos(e, "站位")
+        if slots[p]["base_race_id"] is not None:
+            warnings.append("%d 号格重复出现，以后出现的为准" % p)
+            slots[p]["notes"] = []
+        _fill(slots[p], e["r"], by_base, info, warnings)
+    for e in entries:
+        a = e.get("a")
+        if a is None:
+            continue
+        p = e["p"]
+        ap = _pos(a, "%d 号格的关联精灵" % p)
+        ar = e.get("ar")
+        kind = LINK_TYPES.get(ar)
+        if kind is None:
+            kind = "未知(%s)" % ar
+            warnings.append("%d 号格的关联类型 ar=%s 未知" % (p, ar))
+        owner = slots[p]
+        owner["link_type"] = kind
+        owner["link_base_race_id"] = a["r"]
+        owner["link_name"] = _base_name(a["r"], info, warnings)
+        owner["link_pet"], _ = _match(a["r"], by_base)
+        if ap == p:
+            continue
+        target = slots[ap]
+        if target["base_race_id"] is None:
+            _fill(target, a["r"], by_base, info, warnings)
+        elif target["base_race_id"] != a["r"]:
+            warnings.append("%d 号格的关联精灵是 %d，但 %d 号格站的是 %d"
+                            % (p, a["r"], ap, target["base_race_id"]))
+        if ar == 1:
+            target["notes"].append("由 %d 号格召唤" % p)
+        elif ar is None:
+            target["notes"].append("契约于 %d 号格" % p)
+        else:
+            target["notes"].append("%s：关联于 %d 号格" % (kind, p))
+    return slots, warnings
