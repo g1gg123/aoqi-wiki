@@ -64,7 +64,7 @@
 字段值为 `0`、`""` 或 `None` 时表示没有该技能。技能 ID 在技能表中查不到时，技能名记为 `未找到`、描述为空。
 
 10. **描述文本**：带 HTML 片段，如 `<font color='#00FFFF'>…</font>` 和 `<br>`。清洗规则：`<br>` 转成换行，去掉其余所有标签，再把 `&lt;`、`&gt;`、`&amp;`、`&quot;`、`&apos;` 反转义。
-11. **已知限制**：游戏运行时由服务器下发的文本无法获得。例如客户端截图里显示的「自致血誓」，在所有静态资源中都不存在；静态配置里对应的是「白玫血誓」。
+11. **已知限制**：游戏运行时由服务器下发的文本无法获得。例如客户端里显示的「自致血誓」，在所有静态资源、HTTP 缓存和 Flash 本地存储中都不存在；静态配置里对应的是「白玫血誓」（技能 207605），两者描述完全相同，只是运行时改了名字。被动抓包验证过：游戏长连接下发的是 4 字节长度 + 1 字节标志 + AMF3 明文，但打开图鉴不会产生请求，所以不做运行时获取。这类差异用手动修正表弥补（见 4.6）。
 
 ## 4. 架构
 
@@ -114,7 +114,7 @@ aoqi-wiki/
   - 值类型：Python 的 str、int、float、bool、None、list、dict，以及 `Call(target, name, args)` 和 `Ref(name)`。
   - 支持的指令：各类 push、`dup`、`pop`、`swap`、`getlex`、`findproperty`、`findpropstrict`、`getproperty`、`initproperty`、`setproperty`、`newobject`、`newarray`、`callproperty`、`callproplex`、`constructprop`、`callpropvoid`，以及所有 coerce/convert（视为不改变值）、`getlocal0`、`pushscope`、`popscope`、`debug*`、`label`、`nop`、`returnvoid`。
   - 遇到其他指令时抛 `AvmError("不支持的指令 <op> @<pos>")`，不能静默跳过。
-- `pushbyte` 的操作数按有符号 8 位解释；`pushshort` 的操作数按有符号 30 位解释。
+- `pushbyte` 的操作数按有符号 8 位解释；`pushshort` 的操作数取低 16 位后按有符号 16 位解释（与 AVM2 虚拟机一致）。
 
 ### 4.4 resources.py
 
@@ -147,6 +147,7 @@ aoqi-wiki/
   - `quality`、`obtain`（birthPlace）、`desc`、`form`；
   - `skills: [{category, field, skill_id, name, desc}]`，按第 3.9 节的表格顺序排列。
 - `form`：同名条目按 raceId 升序编号。只有一条时为空串，多条时依次为 `同名第1形态`、`同名第2形态`……
+- **手动名称修正**：`load_overrides(path) -> Dict[str, dict]` 读取 `overrides.json`，格式为 `{"<技能ID>": {"name": "...", "desc": "..."}}`，`name`、`desc` 都是可选键。文件不存在时返回空表；JSON 格式错误时抛 `ValueError`，报错信息里带文件路径。`build_spirits(pets, skills, overrides)` 在组装技能时用修正值覆盖对应字段，并在该技能上加 `overridden: true`。仓库自带的 `overrides.json` 初始内容为 `{"207605": {"name": "自致血誓"}}`。
 
 ### 4.7 export.py
 
@@ -155,11 +156,11 @@ JSON：`{source, version, generated_at, count, spirits, warnings}`。`warnings` 
 xlsx 两个 sheet，冻结首行，开启筛选，并清除 Excel 不接受的控制字符：
 
 - **精灵总览**：raceId、名字、称号、精灵名、品质、形态、获取方式、技能数；
-- **技能表**：raceId、名字、序号、分类、技能ID、技能名、描述（自动换行）。
+- **技能表**：raceId、名字、序号、分类、技能ID、技能名、描述（自动换行）、人工修正（是/空）。
 
 ### 4.8 client_main.py
 
-`python client_main.py [--refresh] [--delay 0.5] [--out output] [--cache cache]`
+`python client_main.py [--refresh] [--delay 0.5] [--out output] [--cache cache] [--overrides overrides.json]`
 
 - 打印下载进度和汇总：本体数、形态组数、未找到技能数、资源版本；
 - 下载失败、解析失败、筛选结果为 0 时，退出码为 1；
@@ -170,7 +171,7 @@ xlsx 两个 sheet，冻结首行，开启筛选，并清除 Excel 不接受的�
 - `swf`：用真实小文件 `petdictionarydataupdate`（压缩后 39KB）验证 ZWS 解压和标签遍历；手工构造 FWS/CWS 的最小 SWF；未知签名时报错。
 - `abc` 和 `avm`：手工构造的最小 ABC 字节（含常量池、一个方法体），覆盖 push、dup、newobject、newarray、callproperty、getlex 读常量，以及不支持指令时报错。
 - `extract`：真实夹具 `interfaces`（参数名 67 个）、`petdictionarydataupdate`（330 条，含 raceId 7605）、`battleconfig`（含 107605 荆冠敕令）。
-- `lingchu`：构造的精灵/技能字典，覆盖筛选三条件、同名形态编号、缺失技能、描述清洗。
+- `lingchu`：构造的精灵/技能字典，覆盖筛选三条件、同名形态编号、缺失技能、描述清洗、名称修正（含文件不存在与格式错误）。
 - `resources`：`parse_start`、`resolve`（覆盖表优先、两处都缺时报错）、下载器的缓存与重试（假 session）。
 - `export`：JSON 读回、xlsx 的 sheet 与行数、控制字符清除。
 - 真实运行：176 条、173 个名字；「[灵初]万血之冠·薇斯佩拉」的普通技为「荆冠敕令」；不含「月下玫瑰·薇斯佩拉」。
