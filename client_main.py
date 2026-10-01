@@ -11,6 +11,8 @@ from aoqi_client.lingchu import build_spirits, load_overrides, missing_skills
 from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_all
 from aoqi_client.swf import SwfError
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+
 
 def run(downloader, out_dir, overrides_path, log=print):
     try:
@@ -25,12 +27,11 @@ def run(downloader, out_dir, overrides_path, log=print):
         pets.update(extract_pets(res.files["petdictionarydataupdate"], names))
         skills = extract_skills(res.files["battleconfig"])
         overrides = load_overrides(overrides_path)
+        spirits = build_spirits(pets, skills, overrides)
     except (SwfError, AbcError, AvmError, ExtractError, ValueError) as e:
-        log("解析失败：%s" % e)
+        log("解析失败：%s（如果是缓存文件损坏，可加 --refresh 重新下载）" % e)
         return 1
     log("图鉴记录 %d 条，技能 %d 个，名称修正 %d 条" % (len(pets), len(skills), len(overrides)))
-
-    spirits = build_spirits(pets, skills, overrides)
     if not spirits:
         log("警告：没有筛选出任何 [灵初] 本体，资源结构可能已变化")
         return 1
@@ -66,9 +67,15 @@ def main(argv=None):
     p.add_argument("--delay", type=float, default=0.5, help="两次请求之间的最小间隔（秒）")
     p.add_argument("--out", default="output", help="输出目录")
     p.add_argument("--cache", default="cache", help="缓存目录")
-    p.add_argument("--overrides", default="overrides.json", help="手动名称修正表")
+    p.add_argument("--overrides", default=os.path.join(HERE, "overrides.json"),
+                   help="手动名称修正表（默认为程序目录下的 overrides.json）")
     a = p.parse_args(argv)
-    return run(Downloader(a.cache, delay=a.delay, refresh=a.refresh), a.out, a.overrides)
+    try:
+        return run(Downloader(a.cache, delay=a.delay, refresh=a.refresh), a.out, a.overrides)
+    except Exception as e:  # 兜底：资源结构变化等意外情况，给出可读提示而不是堆栈
+        print("内部错误：%s: %s（可尝试加 --refresh 重新下载；如仍失败，说明资源结构可能已变化）"
+              % (type(e).__name__, e))
+        return 1
 
 
 if __name__ == "__main__":

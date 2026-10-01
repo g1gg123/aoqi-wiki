@@ -90,12 +90,19 @@ def _skills_of(pet, skills, overrides):
     return out
 
 
+def _race_id(pet):
+    try:
+        return int(pet.get("raceId"))
+    except (TypeError, ValueError):
+        raise ValueError("图鉴记录 %s 的 raceId 无效：%r" % (pet.get("orgName"), pet.get("raceId")))
+
+
 def build_spirits(pets, skills, overrides=None):
     overrides = overrides or {}
     mains = [p for p in pets.values() if is_lingchu_main(p)]
     ids_by_name = defaultdict(list)
     for p in mains:
-        ids_by_name[p["orgName"]].append(int(p["raceId"]))
+        ids_by_name[p["orgName"]].append(_race_id(p))
     form_of = {}
     for ids in ids_by_name.values():
         if len(ids) > 1:
@@ -103,8 +110,8 @@ def build_spirits(pets, skills, overrides=None):
                 form_of[rid] = "同名第%d形态" % n
 
     spirits = []
-    for p in sorted(mains, key=lambda x: -int(x["raceId"])):
-        rid = int(p["raceId"])
+    for p in sorted(mains, key=lambda x: -_race_id(x)):
+        rid = _race_id(p)
         title, spirit = split_name(p["orgName"])
         spirits.append({
             "race_id": rid,

@@ -65,3 +65,11 @@ def test_missing_body():
     abc = AbcFile(build_abc(STRINGS, NAMES, b"\x47"))
     with pytest.raises(AvmError):
         evaluate_cinit(abc, 9)
+
+
+def test_constant_pool_index_out_of_range():
+    # 审查 Important #1：常量池下标越界给出 AvmError
+    with pytest.raises(AvmError):
+        run(("pushstring", 99), ("returnvoid",))
+    with pytest.raises(AvmError):
+        run(("pushint", 5), ("returnvoid",))

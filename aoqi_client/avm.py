@@ -135,8 +135,15 @@ def evaluate_cinit(abc, method_index):
     """模拟执行静态初始化方法，返回 initproperty/setproperty 到作用域上的属性。"""
     if method_index not in abc.bodies:
         raise AvmError("方法 %d 没有方法体" % method_index)
+    try:
+        return _run(abc, abc.bodies[method_index])
+    except IndexError as e:
+        raise AvmError("常量池下标越界：%s" % e)
+
+
+def _run(abc, code):
     props, st = {}, []
-    for pos, op, args in disassemble(abc.bodies[method_index]):
+    for pos, op, args in disassemble(code):
         if op == "pushstring":
             st.append(abc.strings[args[0]])
         elif op == "pushbyte":

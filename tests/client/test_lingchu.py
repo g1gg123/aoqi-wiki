@@ -103,3 +103,9 @@ def test_load_overrides(tmp_path):
     p.write_text("[1]", encoding="utf-8")
     with pytest.raises(ValueError):
         load_overrides(str(p))
+
+
+def test_invalid_race_id_raises_readable_error():
+    # 审查 Important #1：raceId 无效时给出带精灵名的 ValueError
+    with pytest.raises(ValueError, match="万血之冠"):
+        build_spirits({"1": pet(None, "[灵初]万血之冠·薇斯佩拉")}, SKILLS)

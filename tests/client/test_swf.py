@@ -53,3 +53,13 @@ def test_real_zws_fixture():
     body = decompress(data)
     assert len(body) == 144236
     assert len(abc_blocks(data)) == 1
+
+
+def test_malformed_tags_raise_swf_error():
+    # 审查 Important #1：标签内容残缺时给出 SwfError，而不是 ValueError/struct.error
+    with pytest.raises(SwfError):
+        binary_blobs(make_swf([tag(76, b"\x01\x00\x01\x00abc")]))   # 名字缺少结尾 \0
+    with pytest.raises(SwfError):
+        binary_blobs(make_swf([tag(87, b"\x01")]))                  # 不足 2 字节
+    with pytest.raises(SwfError):
+        abc_blocks(make_swf([tag(82, b"\x01\x00\x00\x00noterm")]))  # DoABC 名字缺少 \0

@@ -104,6 +104,9 @@ class Downloader:
                 r = self.session.get(url, timeout=15, headers={"User-Agent": UA})
                 if r.status_code != 200:
                     raise FetchError("HTTP %d" % r.status_code)
+                # CDN 偶尔返回 200 的错误页：.swf 内容必须带 SWF 签名，否则不缓存、按失败重试
+                if url.endswith(".swf") and r.content[:3] not in (b"FWS", b"CWS", b"ZWS"):
+                    raise FetchError("返回内容不是 SWF 文件")
                 return r.content
             except (requests.RequestException, FetchError) as e:
                 last_err = e

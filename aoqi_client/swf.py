@@ -62,7 +62,9 @@ def abc_blocks(data):
     out = []
     for code, payload in iter_tags(decompress(data)):
         if code == 82:
-            end = payload.index(b"\x00", 4)
+            end = payload.find(b"\x00", 4)
+            if end < 0:
+                raise SwfError("DoABC 标签的名字缺少结尾空字节")
             out.append(payload[end + 1:])
         elif code == 72:
             out.append(payload)
@@ -72,6 +74,14 @@ def abc_blocks(data):
 def binary_blobs(data):
     """DefineBinaryData（87）的内容，键为 SymbolClass（76）登记的类名。"""
     blobs, names = {}, {}
+    try:
+        _collect_blobs(data, blobs, names)
+    except (ValueError, struct.error) as e:
+        raise SwfError("SymbolClass/DefineBinaryData 标签残缺：%s" % e)
+    return {names.get(i, str(i)): b for i, b in blobs.items()}
+
+
+def _collect_blobs(data, blobs, names):
     for code, payload in iter_tags(decompress(data)):
         if code == 87:
             blobs[struct.unpack_from("<H", payload, 0)[0]] = payload[6:]
@@ -83,4 +93,3 @@ def binary_blobs(data):
                 end = payload.index(b"\x00", p + 2)
                 names[char_id] = payload[p + 2:end].decode("utf-8", "replace")
                 p = end + 1
-    return {names.get(i, str(i)): b for i, b in blobs.items()}

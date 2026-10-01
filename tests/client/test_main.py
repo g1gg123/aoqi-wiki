@@ -101,3 +101,30 @@ def test_run_xlsx_locked_keeps_json(tmp_path, table, monkeypatch):
     assert app.run(FakeDownloader(table), str(tmp_path), "无.json", log=logs.append) == 1
     assert (tmp_path / "lingchu.json").exists()
     assert any("关闭" in line for line in logs)
+
+
+def test_parse_failure_hints_refresh(tmp_path, table):
+    t = dict(table)
+    t["battleconfig/battleconfig~9"] = table["battleconfig/battleconfig~9"][:5000]
+    logs = []
+    app.run(FakeDownloader(t), str(tmp_path), "无.json", log=logs.append)
+    assert any("--refresh" in line for line in logs)
+
+
+def test_main_catches_unexpected_errors(monkeypatch, capsys):
+    # 审查 Important #1：兜底捕获，不打印原始堆栈
+    def boom(*a, **k):
+        raise RuntimeError("意外")
+    monkeypatch.setattr(app, "run", boom)
+    assert app.main([]) == 1
+    out = capsys.readouterr().out
+    assert "内部错误" in out and "Traceback" not in out
+
+
+def test_default_overrides_relative_to_script(monkeypatch):
+    # 审查 Important #3：从其他目录运行时也能找到修正表
+    seen = {}
+    monkeypatch.setattr(app, "run", lambda d, out, ov, log=print: seen.setdefault("ov", ov) and 0)
+    monkeypatch.chdir(os.path.dirname(FIX))
+    app.main([])
+    assert seen["ov"] == os.path.join(os.path.dirname(os.path.abspath(app.__file__)), "overrides.json")

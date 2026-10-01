@@ -88,11 +88,11 @@ def make(tmp_path, results, **kw):
 
 
 def test_downloader_caches_by_url_path(tmp_path):
-    d, s, _ = make(tmp_path, [Resp(200, b"SWF")])
+    d, s, _ = make(tmp_path, [Resp(200, b"FWS-data")])
     url = BASE + "pet/petdictionarydata~22.swf"
-    assert d.get_bytes(url) == b"SWF"
-    assert (tmp_path / "play" / "pet" / "petdictionarydata~22.swf").read_bytes() == b"SWF"
-    assert d.get_bytes(url) == b"SWF" and len(s.calls) == 1
+    assert d.get_bytes(url) == b"FWS-data"
+    assert (tmp_path / "play" / "pet" / "petdictionarydata~22.swf").read_bytes() == b"FWS-data"
+    assert d.get_bytes(url) == b"FWS-data" and len(s.calls) == 1
 
 
 def test_downloader_no_cache_flag(tmp_path):
@@ -115,9 +115,9 @@ def test_downloader_retry_and_give_up(tmp_path):
 def test_downloader_refresh(tmp_path):
     f = tmp_path / "play" / "x~1.swf"
     f.parent.mkdir(parents=True)
-    f.write_bytes(b"old")
-    d, _, _ = make(tmp_path, [Resp(200, b"new")], refresh=True)
-    assert d.get_bytes(BASE + "x~1.swf") == b"new"
+    f.write_bytes(b"CWS-old")
+    d, _, _ = make(tmp_path, [Resp(200, b"CWS-new")], refresh=True)
+    assert d.get_bytes(BASE + "x~1.swf") == b"CWS-new"
 
 
 class FakeDownloader:
@@ -145,3 +145,16 @@ def test_fetch_all():
     assert res.version == "20260930468207480"
     assert fd.calls[0] == (BASE + "start~1234.xml", False)
     assert res.urls["battleconfig"].endswith("battleconfig~260930372598462.swf")
+
+
+def test_non_swf_200_response_is_not_cached(tmp_path):
+    # 审查 Important #2：CDN 返回 200 的错误页不能写入缓存
+    d, s, _ = make(tmp_path, [Resp(200, b"<html>error</html>")] * 4, delay=0)
+    with pytest.raises(FetchError, match="SWF"):
+        d.get_bytes(BASE + "pet/x~1.swf")
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
+
+
+def test_non_swf_check_skips_xml(tmp_path):
+    d, _, _ = make(tmp_path, [Resp(200, b"<r/>")])
+    assert d.get_bytes(BASE + "start~1.xml", cache=False) == b"<r/>"
