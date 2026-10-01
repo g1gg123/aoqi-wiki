@@ -1,0 +1,75 @@
+"""解析奥奇传说客户端资源，导出 [灵初] 本体精灵的技能表（JSON + Excel）。"""
+import argparse
+import os
+import sys
+
+from aoqi_client.abc import AbcError
+from aoqi_client.avm import AvmError
+from aoqi_client.export import write_json, write_xlsx
+from aoqi_client.extract import ExtractError, create_param_names, extract_pets, extract_skills
+from aoqi_client.lingchu import build_spirits, load_overrides, missing_skills
+from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_all
+from aoqi_client.swf import SwfError
+
+
+def run(downloader, out_dir, overrides_path, log=print):
+    try:
+        res = fetch_all(downloader, log=log)
+    except (FetchError, ResourceError) as e:
+        log("资源下载失败：%s" % e)
+        return 1
+
+    try:
+        names = create_param_names(res.files["interfaces"])
+        pets = extract_pets(res.files["petdictionarydata"], names)
+        pets.update(extract_pets(res.files["petdictionarydataupdate"], names))
+        skills = extract_skills(res.files["battleconfig"])
+        overrides = load_overrides(overrides_path)
+    except (SwfError, AbcError, AvmError, ExtractError, ValueError) as e:
+        log("解析失败：%s" % e)
+        return 1
+    log("图鉴记录 %d 条，技能 %d 个，名称修正 %d 条" % (len(pets), len(skills), len(overrides)))
+
+    spirits = build_spirits(pets, skills, overrides)
+    if not spirits:
+        log("警告：没有筛选出任何 [灵初] 本体，资源结构可能已变化")
+        return 1
+    warnings = missing_skills(spirits)
+
+    os.makedirs(out_dir, exist_ok=True)
+    json_path = os.path.join(out_dir, "lingchu.json")
+    xlsx_path = os.path.join(out_dir, "lingchu.xlsx")
+    write_json(json_path, spirits, res.version, warnings)
+    code = 0
+    try:
+        write_xlsx(xlsx_path, spirits)
+    except PermissionError:
+        log("无法写入 %s：文件可能正被 Excel 打开，请关闭后重新运行" % xlsx_path)
+        code = 1
+
+    forms = len({s["name"] for s in spirits if s["form"]})
+    fixed = sum(1 for s in spirits for k in s["skills"] if k["overridden"])
+    log("完成：%d 条 [灵初] 本体（%d 个名字，同名多形态 %d 组），人工修正 %d 处，未找到技能 %d 个" % (
+        len(spirits), len({s["name"] for s in spirits}), forms, fixed, len(warnings)))
+    for w in warnings:
+        log("  未找到技能 %s（%s %s）" % (w["skill_id"], w["name"], w["field"]))
+    log("输出：%s%s" % (json_path, "" if code else "，" + xlsx_path))
+    return code
+
+
+def main(argv=None):
+    # Windows 控制台可能是 GBK，遇到无法编码的字符时替换，不让程序崩溃
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    p = argparse.ArgumentParser(description="解析奥奇传说客户端资源，导出 [灵初] 精灵技能表")
+    p.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载资源")
+    p.add_argument("--delay", type=float, default=0.5, help="两次请求之间的最小间隔（秒）")
+    p.add_argument("--out", default="output", help="输出目录")
+    p.add_argument("--cache", default="cache", help="缓存目录")
+    p.add_argument("--overrides", default="overrides.json", help="手动名称修正表")
+    a = p.parse_args(argv)
+    return run(Downloader(a.cache, delay=a.delay, refresh=a.refresh), a.out, a.overrides)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
