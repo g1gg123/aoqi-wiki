@@ -134,9 +134,10 @@ def run(pcap_path, code, downloader, out_dir, log=print):
             len(used), sum(1 for s in used if s["pet"]), sum(1 for s in used if not s["pet"]))
     if mismatched is not None:
         summary += "，养成自检不一致 %d 只" % mismatched
-    log(summary + "，警告 %d 条" % len(warnings))
+    # 先列警告、再打印汇总，避免警告很多时汇总被刷到屏幕外
     for w in warnings:
         log("  " + w)
+    log(summary + "，警告 %d 条" % len(warnings))
     log("输出：%s%s" % (json_path, "" if result else "，" + xlsx_path))
     return result
 

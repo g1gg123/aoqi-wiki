@@ -263,3 +263,13 @@ def test_run_progression_download_failure_falls_back(tmp_path, table):
     assert d["pets"][0]["hp"] == 4461586 and "progression" not in d["pets"][0]
     assert any("养成配置下载失败" in w for w in d["warnings"])
     assert not any("养成自检" in line for line in logs)
+
+
+def test_summary_printed_after_warnings(tmp_path, table):
+    # 审查 Important 3：大量 warning 时汇总行不能被刷到上面去
+    logs = []
+    pets = [raw_pet(1, "神秘精灵", 99999, 100)]
+    assert app.run(write_pcap(tmp_path, pets), None, FakeDownloader(table), str(tmp_path), log=logs.append) == 0
+    w_idx = max(i for i, line in enumerate(logs) if "99999" in line)
+    s_idx = [i for i, line in enumerate(logs) if line.startswith("完成：")][0]
+    assert s_idx > w_idx

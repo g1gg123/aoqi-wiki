@@ -119,6 +119,8 @@ def decode_shenjue(code, cfg):
         star_level, stage_level = _ints(levels, ":", 2, 2)
     except ValueError:
         return None, ["源兽神觉编码格式不对：%r" % code]
+    if did == 0:                      # 编号 0 表示没有源兽
+        return None, []
     warnings = []
     name = _name(cfg.shenjue, did, "源兽神觉", warnings)
     return {"id": did, "name": name, "star_plan": star_plan, "stage_plan": stage_plan,
@@ -169,24 +171,38 @@ def _summary(prog):
     return {"stargod": sg, "astrolabe": ast, "shenjue": sj_text, "badge": "；".join(slots)}
 
 
+def _text(v):
+    """AMF3 字段类型意外（int、list 等）时转成字符串，交给解码器按格式错误处理。"""
+    if v is None or isinstance(v, str):
+        return v
+    return str(v)
+
+
 def decode_pet(raw, cfg):
-    """返回 (prog, warnings)，prog 的结构见设计文档 4.3。"""
+    """返回 (prog, warnings)，prog 的结构见设计文档 4.3。
+
+    某个来源解码出问题（格式错误、编号或等级查不到）时，强化/抵抗之力不可信，记为 None，
+    该来源也不再做自检（避免同一个根因重复报 warning）。
+    """
     who = "%s（实例 %s）" % (raw.get("n", ""), raw.get("id"))
     warnings = []
     prog = {}
+    unreliable = set()
     for key, fn, field in (("stargod", decode_stargod, "sgs"), ("astrolabe", decode_astrolabe, "astrolabe"),
                            ("badge", decode_badge, "badge")):
-        prog[key], w = fn(raw.get(field), cfg)
+        prog[key], w = fn(_text(raw.get(field)), cfg)
+        if w:
+            unreliable.add(key)
         warnings += ["%s：%s" % (who, x) for x in w]
-    prog["shenjue"], w = decode_shenjue(raw.get("shenjue"), cfg)
+    prog["shenjue"], w = decode_shenjue(_text(raw.get("shenjue")), cfg)
     warnings += ["%s：%s" % (who, x) for x in w]
 
     total = _sum_props(prog["stargod"] + prog["astrolabe"] + prog["badge"])
-    prog["strengthen_power"] = _floor(total, STRENGTHEN)
-    prog["resist_power"] = _floor(total, RESIST)
+    prog["strengthen_power"] = None if unreliable else _floor(total, STRENGTHEN)
+    prog["resist_power"] = None if unreliable else _floor(total, RESIST)
     for key, title, field in CHECKS:
         server = _server_specials(raw, field)
-        if server is None:
+        if server is None or key in unreliable:
             continue
         mine = _sum_props(prog[key])
         calc = [round(mine.get(k, 0.0), 4) for k in SPECIALS]

@@ -149,7 +149,7 @@ def test_decode_pet_warnings_prefixed_and_lss():
     prog, w = decode_pet(dict(RAW, badge="999:1#0:0", lss="1:2"), CFG)
     assert any(x.startswith("雍华绮羽·女帝（实例 2102）：元魂编号 999") for x in w)
     assert any("传说石" in x for x in w)
-    assert prog["resist_power"] == 0
+    assert prog["resist_power"] is None          # 元魂编号查不到，强化/抵抗不可信
 
 
 def test_summary():
@@ -165,3 +165,24 @@ def test_summary_partial():
     raw = {"sgs": "", "astrolabe": "1:1#357:1:1", "shenjue": "", "badge": "0:0#403:1"}
     s = decode_pet(raw, CFG)[0]["summary"]
     assert s == {"stargod": "", "astrolabe": "闪耀：星灵·生命", "shenjue": "", "badge": "通灵师元魂-减伤速度"}
+
+
+def test_shenjue_zero_is_empty():
+    # 审查 Important 1：编号 0 表示没有源兽
+    assert decode_shenjue("0#0#0|0:0", CFG) == (None, [])
+
+
+def test_powers_none_when_source_unreliable():
+    # 审查 Important 2/3：来源解码出问题时强化/抵抗不可信，留空；该来源不再做自检，避免重复 warning
+    prog, w = decode_pet(dict(RAW, badge="615:7:1|616:7:1"), CFG)
+    assert prog["strengthen_power"] is None and prog["resist_power"] is None
+    assert len(w) == 1 and "元魂编码格式不对" in w[0]
+    prog, w = decode_pet(dict(RAW, sgs="999:8:999"), CFG)
+    assert prog["strengthen_power"] is None and not any("特殊属性与服务器不一致" in x for x in w)
+
+
+def test_non_string_fields_do_not_crash():
+    # 审查 Minor 3（上调为 Important）：AMF3 字段类型意外时只记 warning
+    prog, w = decode_pet(dict(RAW, sgs=123, badge=["x"], astrolabe={"a": 1}, shenjue=5), CFG)
+    assert prog["stargod"] == [] and prog["strengthen_power"] is None
+    assert sum("格式不对" in x for x in w) == 4

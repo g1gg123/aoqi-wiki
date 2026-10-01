@@ -152,7 +152,7 @@ client_main.py         # fetch_all 改为只取它需要的 4 个资源
 {"id", "name", "star_plan", "stage_plan", "star_level", "stage_level", "effect"}
 ```
 
-  `effect` 取配置里的 `desc`。
+  `effect` 取配置里的 `desc`。源兽编号为 0 时表示没有源兽，返回 `(None, [])`。
 - 查不到编号时：名称记为 `未知(<编号>)`，`props` 为空，并记 warning。
 - 格式不对时（段数、整数解析失败）：返回空列表（源兽返回 None），并记 warning，warning 里带原始字符串。
 - `decode_pet(raw, cfg) -> (prog, warnings)`，其中 `prog` 为：
@@ -164,6 +164,8 @@ client_main.py         # fetch_all 改为只取它需要的 4 个资源
 ```
 
   - 强化、抵抗按 3.3 计算：把所有 `active` 项的 `props` 加起来；
+  - 星神、星轮、元魂中任一来源解码出问题（格式错误、编号或等级查不到）时，强化、抵抗不可信，记为 None（Excel 留空），且该来源跳过自检，避免同一个根因重复报 warning；
+  - 四个编码字段不是字符串时（AMF3 类型意外），先转成字符串，交给解码器按格式错误处理，不抛异常；
   - **自检**：分别用星神、元魂、星轮三个来源的 `props` 算出六项特殊属性，与 `raw` 中的 `sgep`、`bep`、`aep` 比较。任一项差值超过 0.005 时，记 warning「<名字>（实例 <id>）的<来源>特殊属性与服务器不一致：计算 […]，服务器 […]」。服务器字段缺失或格式不对时跳过比较；
   - `raw` 中 `lss` 不为空时，记 warning「<名字> 带有传说石，强化/抵抗之力可能未计入传说石加成」。
 - **摘要格式**：
@@ -198,6 +200,7 @@ client_main.py         # fetch_all 改为只取它需要的 4 个资源
   - 抛出 `ConfigError`，或 `SwfError`、`AbcError`、`AvmError` 时：**不退出**，记 warning「养成配置加载失败：…，强化/抵抗与养成信息未解码」，其余照常输出（第一期功能不受影响）。
 - 对每只精灵调用 `decode_pet`，把 `strengthen_power`、`resist_power`、`progression` 合并进精灵记录，warnings 汇总。
 - 汇总行增加「养成自检不一致 N 只」，N 为自检 warning 涉及的精灵数，为 0 时也显示。
+- 先逐条打印 warning，再打印汇总行，避免 warning 很多时汇总行被刷到屏幕外。
 
 ## 5. 测试
 
