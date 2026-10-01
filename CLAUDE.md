@@ -4,10 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-本仓库是奥奇传说（百田，Flash 游戏，通过 My奥奇传说Pro 运行）的数据工具，纯 Python 实现，没有构建步骤。包含两个命令行入口：
+本仓库是奥奇传说（百田，Flash 游戏，通过 My奥奇传说Pro 运行）的数据工具，纯 Python 实现，没有构建步骤。包含以下命令行入口：
 
 - `client_main.py`：解析官方服务器上的 SWF 静态资源，导出全部 `[灵初]` 本体精灵的技能表，输出 `output/lingchu.json` 和 `output/lingchu.xlsx`。
 - `roster_main.py`：调用 Windows pktmon **被动**抓取游戏长连接的下行数据，读取使用者本人账号背包精灵的养成属性；可选解析阵型代码；再结合官方配置，解码星神、天迹星轮、源兽神觉、元魂，算出强化之力和抵抗之力。输出 `output/roster.json` 和 `output/roster.xlsx`。
+- `capture_battle_main.py`：被动采集一场战斗（需要管理员权限），用户在游戏里打完后按回车停止，抓包保存到 `capture/`。
+- `battle_report_main.py`：从抓包或 JSON 中找出服务器战报，输出 `battle-inspection.json` 和 `battle-log.txt`（默认目录 `output/battle/`）。这只是字段映射与诊断，还不是对战模拟器。
+
+对战模拟器的规划见 `docs/superpowers/plans/2026-10-01-battle-simulator-roadmap.md`，调查数据与真实样本笔记在 `docs/research/`。每方最多 9 只精灵，上阵数量按场景区分：PVE 我方常见 6+1、敌方 8–9 只；排位与经典竞技场 6+1；传奇竞技场 5+1。
 
 代码注释、日志和报错信息一律使用简体中文。代码需兼容 **Python 3.8**：不用 `list[int]` 这类运行时泛型注解，不用 `match` 语句，不用 `str.removeprefix`。
 
@@ -20,9 +24,13 @@ python -m pytest -q tests/client/test_progression.py::test_summary   # 单个测
 python client_main.py [--refresh]        # 灵初技能表
 python roster_main.py --pcap capture/pets.pcapng --code "AQ…LEGEND"   # 解析已有抓包
 python roster_main.py --code "AQ…LEGEND" # 自动抓包：需要管理员权限，按提示重新登录游戏后按回车
+python capture_battle_main.py            # 采集一场战斗：需要管理员权限，打完后按回车
+python battle_report_main.py --pcap capture/roster-日期-时间.pcapng --out output/battle/sample-1   # 检查战报
 ```
 
-`roster_main.py` 的 `--out`、`--cache`、`--capture-dir` 默认相对于程序所在目录，因为管理员 PowerShell 的默认目录是 system32。`client_main.py` 的 `--out` 和 `--cache` 则相对于当前目录。
+战报工具的退出码：0 找到版本 1 战报，1 读取或导出失败，2 抓包不完整、结构错误或版本不支持，3 没有找到战报。
+
+`roster_main.py`、`capture_battle_main.py`、`battle_report_main.py` 的输出和抓包目录默认相对于程序所在目录，因为管理员 PowerShell 的默认目录是 system32。`client_main.py` 的 `--out` 和 `--cache` 则相对于当前目录。
 
 ## 架构要点
 
@@ -40,6 +48,11 @@ python roster_main.py --code "AQ…LEGEND" # 自动抓包：需要管理员权�
 - `formation_code.py`：阵型代码格式为 `AQ` + Base64(紧凑文本) + `LEGEND`。代码中的 `r` 是本体 raceId；背包精灵通过图鉴的 `groupRaceId` 对应到本体。`ar` 缺省表示契约，`1` 表示召唤，`2` 表示神使。界面第 r 行第 c 列对应格子编号 `(2-c)*3+r`。
 - `progconfig.py`、`progression.py`：配置来自 4 个服务模块，其中 3 份是内嵌 XML，源兽神觉是 cinit 常量。强化之力 = floor(「强化之力」+「强化之力装备」)，只累加生效的项，抵抗之力同理。每个来源算出的特殊属性都要与服务器分项比对自检：星神对 `sgep`，元魂对 `bep`，星轮对 `aep`。某个来源解码异常时，强化、抵抗记为 None。
 - 降级原则：养成模块下载失败或解析失败时，只记 warning，第一期的输出照常生成。
+
+**战报（battle report）**
+- `battle_report.py`：在下行消息中递归查找同时含 `or`、`fr` 的对象（常包在 `br` 里，也可能在活动专用命令中，例如首份样本的 `1019_1_0`），不按命令白名单筛选。按客户端 `BattleResult` 的读取路径映射初始单位（`or.team[].players[].cts[]`）和行动记录（`fr[].rl[]`）：`orrt=2` 是虚拟代表事件，不能算作精灵出手；`cn/tn.rl[].t` 的变化类型取自官方 `SkillNumUnitType` 常量。只支持 `ver=1`，其他版本只保留原始数据。所有映射结果都标为 `client_mapped_unverified`，`simulation_ready` 一律为 false。
+- 完整性检查与 roster 相同：pcapng 块损坏、包被截短、TCP 缺口、帧截断、AMF3 解码失败都会把状态标为 `incomplete_capture`。已找到的战报仍保留供诊断，但不能当作完整战报使用。
+- `battle_report_export.py`：原始字段完整保留，二进制值转为 base64；JSON 和日志都先生成再写临时文件后替换，失败时不覆盖旧结果。
 
 **导出**：`export.py`（灵初）和 `roster_export.py`（roster）共用 `_fill_sheet` 和 `_safe`。`_safe` 用于清除 Excel 不接受的控制字符。
 
