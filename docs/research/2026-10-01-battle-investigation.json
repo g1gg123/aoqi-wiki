@@ -1,0 +1,114 @@
+{
+  "investigation_date": "2026-10-01",
+  "resource_manifest_version": "20260930468207480",
+  "sources": [
+    {
+      "path": "cache\\research\\battle~260930623185041.swf",
+      "sha256": "e429b57fae82a8af9dd92f0d6ec7f6ff1612f743a790f9036987cd1c4ea73a75",
+      "bytes": 138593
+    },
+    {
+      "path": "cache\\research\\battleconfig~260930372598462.swf",
+      "sha256": "8e912e2bb1a92ba89c5c2ee9a6abc0c0543a8092d2da84618e4800c9a086a16c",
+      "bytes": 734720
+    },
+    {
+      "path": "cache\\research\\versiondata~20260930468207480.swf",
+      "sha256": "283b7a86c8c124bfce6c7959628bd2ebbc28a7937379124c52ecbedf54f3e185",
+      "bytes": 204317
+    },
+    {
+      "path": "cache\\play\\library\\interfaces~2026093021560874.swf",
+      "sha256": "2a7b34e20b998b40e38fea17050fde581c10ae22b6f1750632709a1dc8ad6872",
+      "bytes": 621582
+    }
+  ],
+  "downloaded_urls": [
+    "https://aoqi.100bt.com/play/battle/battle~260930623185041.swf",
+    "https://aoqi.100bt.com/play/battleconfig/battleconfig~260930372598462.swf"
+  ],
+  "lingchu": {
+    "records": 176,
+    "unique_names": 173,
+    "missing_skill_records": [
+      {
+        "race_id": 7150,
+        "name": "[灵初]残像美神·玻丽娅",
+        "field": "yuanLiSkillNo",
+        "skill_id": "707150"
+      },
+      {
+        "race_id": 6799,
+        "name": "[灵初]成仁烛烬·坎德尔",
+        "field": "yuanLiSkillNo",
+        "skill_id": "706799"
+      }
+    ]
+  },
+  "roster": {
+    "records": 84,
+    "warning_count": 0,
+    "has_formation": false
+  },
+  "entry_count": 248,
+  "battle_commands": {
+    "EXTENSION_NAME": "PJXExtension",
+    "cmdFightWildMonster": "2_3_0",
+    "cmdFightTaskMonster": "2_3_2",
+    "cmdHomesteadChallenge": "2_3_3",
+    "cmdFightMirroPlayer": "2_3_5",
+    "CMD_FIGHT_SOMEONE": "2_3_1",
+    "CMD_CUSTOM_FIGHT": "2_3_99",
+    "CMD_PICK_NOTIFICATION": "2_1_13",
+    "EXTENSION_NAME2": "UserDisplayExtension",
+    "CMD_INVITE_PVP": "17_3",
+    "CMD_CANCEL_PVP": "17_4",
+    "CMD_ACCEPT_PVP": "17_5",
+    "CMD_REFUSE_PVP": "17_6",
+    "RSPN_PVP_RESULT": "17_7"
+  },
+  "captures": [
+    {
+      "file": "capture\\aoqi.pcapng",
+      "decoded_message_count": 3,
+      "unique_commands": 1,
+      "candidate_battle_commands": {},
+      "br_key_occurrences_in_decoded_messages": 0,
+      "flag_counts": {
+        "1": 3,
+        "0": 1
+      },
+      "decode_warnings": 0,
+      "limitation": "Only flag=1 AMF3 messages decoded; flag=0 contents not interpreted."
+    },
+    {
+      "file": "capture\\pets.pcapng",
+      "decoded_message_count": 143,
+      "unique_commands": 106,
+      "candidate_battle_commands": {},
+      "br_key_occurrences_in_decoded_messages": 0,
+      "flag_counts": {
+        "1": 143,
+        "0": 5
+      },
+      "decode_warnings": 0,
+      "limitation": "Only flag=1 AMF3 messages decoded; flag=0 contents not interpreted."
+    }
+  ],
+  "client_evidence": {
+    "battle_service": "onFightPlayerReturn / onCustomFightReturn reads params.br then calls playBattleResult",
+    "battle_result": "parseServerResponce maps or to BattleInfo, fr to BattleFlow, win to winner",
+    "skill_execute_xml": "Comments explicitly describe server return codes and frontend effects.",
+    "fighter_info": "Parsed fields include HP/vigour/skills/types/position/buffs; complete per-fighter atk/def/speed not established by this investigation."
+  },
+  "my_client": {
+    "installed_version": "Pro 3.3.8",
+    "running_process_found": false,
+    "new_live_battle_capture_performed": false
+  },
+  "limits": [
+    "No full battle payload confirmed in flag=1 messages of existing captures.",
+    "No server damage formula or trigger priority recovered.",
+    "Config descriptions are documented semantics, not executable engine rules."
+  ]
+}
