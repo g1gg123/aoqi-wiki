@@ -16,6 +16,8 @@ from aoqi_client.roster_export import write_json, write_xlsx
 from aoqi_client.swf import SwfError
 
 DICT_KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate")
+# 管理员 PowerShell 默认在 C:\Windows\system32，默认目录一律相对于程序所在目录
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load_pets(pcap_path):
@@ -113,9 +115,10 @@ def main(argv=None, admin=is_admin, capture=run_capture):
     p = argparse.ArgumentParser(description="抓包读取奥奇传说背包精灵的养成属性，并解读阵型代码")
     p.add_argument("--code", help="阵型代码（AQ 开头、LEGEND 结尾）")
     p.add_argument("--pcap", help="读取已有的 pcapng 抓包文件；不传则自动抓包（需要管理员权限）")
-    p.add_argument("--out", default="output", help="输出目录")
-    p.add_argument("--cache", default="cache", help="资源缓存目录")
-    p.add_argument("--capture-dir", default="capture", help="自动抓包时抓包文件的保存目录")
+    p.add_argument("--out", default=os.path.join(HERE, "output"), help="输出目录（默认为程序目录下的 output）")
+    p.add_argument("--cache", default=os.path.join(HERE, "cache"), help="资源缓存目录（默认为程序目录下的 cache）")
+    p.add_argument("--capture-dir", default=os.path.join(HERE, "capture"),
+                   help="自动抓包时抓包文件的保存目录（默认为程序目录下的 capture）")
     p.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载资源")
     p.add_argument("--delay", type=float, default=0.5, help="两次请求之间的最小间隔（秒）")
     a = p.parse_args(argv)

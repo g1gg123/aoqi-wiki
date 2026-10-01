@@ -55,19 +55,33 @@ def decode_messages(stream):
     return out, warnings
 
 
+def _damaged(stream):
+    """流里有缺口，且切帧没能走到流尾（缺口破坏了帧头），后面的消息全部丢失。"""
+    stop = 0
+    for pos, _, body in iter_frames(stream.data):
+        stop = pos + 5 + len(body)
+    return bool(stream.gaps) and stop < len(stream.data)
+
+
 def find_pet_list(streams):
     """在所有下行流中取最后一条 2_1_10 的 pl，返回 (pl, warnings)。"""
     found = None
+    damaged = []
     warnings = []
-    for s in streams:
+    for idx, s in enumerate(streams):
         msgs, w = decode_messages(s)
         warnings += w
+        if _damaged(s):
+            damaged.append(idx)
         for start, end, msg in msgs:
             if isinstance(msg, dict) and msg.get("_cmd") == PET_LIST_CMD:
-                found = (s, end, msg)
+                found = (idx, s, end, msg)
+    # 受损的流可能藏着更新的精灵数据，不能退回去用更早的那条
+    if any(found is None or i > found[0] for i in damaged):
+        raise MessageError("抓包不完整（有丢包，可能缺少最新的精灵数据），请重新抓包")
     if found is None:
         raise MessageError("没有抓到精灵数据：请在抓包开始后重新登录游戏")
-    s, end, msg = found
+    _, s, end, msg = found
     if any(gs < end for gs, _ in s.gaps):
         raise MessageError("抓包不完整（精灵数据之前有丢包），请重新抓包")
     pl = msg.get("pl")

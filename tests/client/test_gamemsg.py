@@ -111,3 +111,31 @@ def test_parse_pet_missing_or_bad_fields():
 def test_parse_pet_float_strings():
     pet, _ = parse_pet(dict(RAW, fp=FP.replace("1490", "1490.0")))
     assert pet["speed"] == 1490 and isinstance(pet["speed"], int)
+
+
+def zero_gap(data, start, end):
+    """模拟丢包：区间清零并记为缺口。"""
+    return stream(data[:start] + b"\x00" * (end - start) + data[end:], gaps=[(start, end)])
+
+
+def test_gap_on_frame_header_in_later_stream_is_fatal():
+    # 审查 Important 1：第二次登录的流在 2_1_10 之前丢包，且缺口正好落在帧头上，
+    # 切帧提前停止，不能静默返回第一次登录的旧数据
+    old = stream(POLICY + frame(pet_list({"id": 1})))
+    data = POLICY + frame({"_cmd": "x"}) + frame(pet_list({"id": 2}))
+    with pytest.raises(MessageError, match="不完整"):
+        find_pet_list([old, zero_gap(data, len(POLICY), len(POLICY) + 4)])
+
+
+def test_gap_on_frame_header_only_stream_says_incomplete():
+    data = POLICY + frame({"_cmd": "x"}) + frame(pet_list({"id": 2}))
+    with pytest.raises(MessageError, match="不完整"):
+        find_pet_list([zero_gap(data, len(POLICY), len(POLICY) + 4)])
+
+
+def test_gap_after_found_message_in_earlier_stream_is_ignored():
+    # 先前的连接在 2_1_10 之后丢包不影响结果
+    data = POLICY + frame(pet_list({"id": 1}))
+    tail = frame({"_cmd": "y"}) + frame({"_cmd": "z"})
+    s = zero_gap(data + tail, len(data), len(data) + 4)
+    assert find_pet_list([s])[0] == [{"id": 1}]

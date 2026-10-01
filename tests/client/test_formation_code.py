@@ -175,3 +175,9 @@ def test_real_code_end_to_end():
     assert slots[8]["pet"]["name"] == "宅宅天堂·哆啦" and slots[8]["notes"] == ["由 6 号格召唤"]
     assert [s["slot"] for s in slots if s["base_race_id"] is None] == [1, 7]
     assert any("6501" in x for x in w)          # INFO 里没有 6501 / 6471
+
+
+def test_decode_ignores_invisible_and_inner_whitespace():
+    # 审查（上调为 Important）：从微信 / QQ 复制时常夹带 BOM、零宽字符、中间换行
+    messy = "﻿" + CODE1[:40] + "\r\n " + CODE1[40:80] + "​" + CODE1[80:] + "　"
+    assert decode(messy) == decode(CODE1)

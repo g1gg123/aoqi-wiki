@@ -22,14 +22,15 @@ def default_wait():
     input("请现在重新登录游戏（或刷新游戏页面），进入游戏后按回车……")
 
 
-def _run(runner, args):
+def _run(runner, args, check=True):
     try:
         r = runner(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except FileNotFoundError:
         raise CaptureError("找不到 pktmon，需要 Windows 10 1809 及以上版本")
-    if r.returncode != 0:
+    if check and r.returncode != 0:
         out = (r.stdout or b"").decode(locale.getpreferredencoding(False), "replace").strip()
-        raise CaptureError("命令执行失败（返回码 %d）：%s\n%s" % (r.returncode, " ".join(args), out))
+        raise CaptureError("命令执行失败（返回码 %d）：%s\n%s\n如仍失败，可在管理员 PowerShell 中手动执行 pktmon stop"
+                           % (r.returncode, " ".join(args), out))
     return r
 
 
@@ -39,14 +40,17 @@ def run_capture(out_dir, wait=default_wait, runner=subprocess.run, port=8000, lo
     stamp = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
     etl = os.path.abspath(os.path.join(out_dir, "roster-%s.etl" % stamp))
     pcap = etl[:-len(".etl")] + ".pcapng"
+    # 上次运行若被直接关掉窗口，pktmon 会一直在后台抓包，先停掉；未在运行时返回非 0，忽略
+    _run(runner, ["pktmon", "stop"], check=False)
     _run(runner, ["pktmon", "filter", "remove"])
     _run(runner, ["pktmon", "filter", "add", "AOQI", "-p", str(port)])
-    _run(runner, ["pktmon", "start", "--capture", "--pkt-size", "0", "-f", etl])
-    log("已开始抓包（端口 %d）" % port)
     try:
+        _run(runner, ["pktmon", "start", "--capture", "--pkt-size", "0", "-f", etl])
+        log("已开始抓包（端口 %d）" % port)
         wait()
     finally:
-        _run(runner, ["pktmon", "stop"])
+        # start 失败时会话可能并未启动，stop 返回非 0 不能掩盖原来的错误
+        _run(runner, ["pktmon", "stop"], check=False)
         log("已停止抓包")
     _run(runner, ["pktmon", "etl2pcap", etl, "-o", pcap])
     return pcap

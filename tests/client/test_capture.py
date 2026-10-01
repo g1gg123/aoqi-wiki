@@ -30,7 +30,7 @@ def test_command_sequence(tmp_path):
     r, waited = Runner(), []
     path = run_capture(str(tmp_path / "cap"), wait=lambda: waited.append(1), runner=r,
                        log=lambda s: None, now=NOW)
-    assert r.calls == ["filter", "filter", "start", "stop", "etl2pcap"]
+    assert r.calls == ["stop", "filter", "filter", "start", "stop", "etl2pcap"]
     assert waited == [1]
     assert path == os.path.abspath(str(tmp_path / "cap" / "roster-20261001-220509.pcapng"))
     assert (tmp_path / "cap").is_dir()
@@ -41,10 +41,11 @@ def test_full_arguments(tmp_path):
     run_capture(str(tmp_path), wait=lambda: None, log=lambda s: None, now=NOW,
                 runner=lambda args, **kw: seen.append(args) or Result())
     etl = os.path.abspath(str(tmp_path / "roster-20261001-220509.etl"))
-    assert seen[0] == ["pktmon", "filter", "remove"]
-    assert seen[1] == ["pktmon", "filter", "add", "AOQI", "-p", "8000"]
-    assert seen[2] == ["pktmon", "start", "--capture", "--pkt-size", "0", "-f", etl]
-    assert seen[4] == ["pktmon", "etl2pcap", etl, "-o", etl[:-4] + ".pcapng"]
+    assert seen[0] == ["pktmon", "stop"]
+    assert seen[1] == ["pktmon", "filter", "remove"]
+    assert seen[2] == ["pktmon", "filter", "add", "AOQI", "-p", "8000"]
+    assert seen[3] == ["pktmon", "start", "--capture", "--pkt-size", "0", "-f", etl]
+    assert seen[5] == ["pktmon", "etl2pcap", etl, "-o", etl[:-4] + ".pcapng"]
 
 
 def test_stop_runs_on_interrupt(tmp_path):
@@ -55,12 +56,28 @@ def test_stop_runs_on_interrupt(tmp_path):
 
     with pytest.raises(KeyboardInterrupt):
         run_capture(str(tmp_path), wait=interrupted, runner=r, log=lambda s: None)
-    assert r.calls == ["filter", "filter", "start", "stop"]
+    assert r.calls == ["stop", "filter", "filter", "start", "stop"]
 
 
 def test_command_failure(tmp_path):
     with pytest.raises(CaptureError, match="pktmon start"):
         run_capture(str(tmp_path), wait=lambda: None, runner=Runner(fail="start"), log=lambda s: None)
+
+
+def test_stale_session_stopped_first_and_stop_failures_tolerated(tmp_path):
+    # 审查 Important 2：上次窗口被直接关掉，pktmon 可能还在跑；"未在运行" 时 stop 返回非 0 也不算错
+    r = Runner(fail="stop")
+    run_capture(str(tmp_path), wait=lambda: None, runner=r, log=lambda s: None)
+    assert r.calls == ["stop", "filter", "filter", "start", "stop", "etl2pcap"]
+
+
+def test_start_failure_still_stops_and_reports_start(tmp_path):
+    # start 失败（或执行中被中断）时也要尝试 stop，且报错仍指向 start
+    r = Runner(fail="start")
+    with pytest.raises(CaptureError, match="pktmon start") as e:
+        run_capture(str(tmp_path), wait=lambda: None, runner=r, log=lambda s: None)
+    assert r.calls[-1] == "stop"
+    assert "pktmon stop" in str(e.value)          # 提示可手动停止
 
 
 def test_pktmon_missing(tmp_path):

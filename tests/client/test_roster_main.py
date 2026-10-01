@@ -190,3 +190,15 @@ def test_main_catches_unexpected_errors(monkeypatch, capsys):
     assert app.main(["--pcap", "a"]) == 1
     out = capsys.readouterr().out
     assert "内部错误" in out and "Traceback" not in out
+
+
+def test_default_dirs_relative_to_script(monkeypatch, tmp_path):
+    # 审查（上调为 Important）：管理员 PowerShell 默认在 system32，默认目录不能跟着当前目录走
+    here = os.path.dirname(os.path.abspath(app.__file__))
+    seen = {}
+    monkeypatch.setattr(app, "run", lambda pcap, code, d, out: seen.update(cache=d.cache_dir, out=out) or 0)
+    monkeypatch.chdir(str(tmp_path))
+    caps = []
+    assert app.main([], admin=lambda: True, capture=lambda d: caps.append(d) or "x.pcapng") == 0
+    assert seen == {"cache": os.path.join(here, "cache"), "out": os.path.join(here, "output")}
+    assert caps == [os.path.join(here, "capture")]

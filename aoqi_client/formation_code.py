@@ -7,6 +7,7 @@ PREFIX, SUFFIX = "AQ", "LEGEND"
 LINK_TYPES = {None: "契约", 1: "召唤", 2: "神使"}
 _KEY = re.compile(r"[a-z]+")
 _NUM = re.compile(r"-?[0-9]+")
+_INVISIBLE = re.compile("[\\s﻿​‌‍⁠]+")
 
 
 class FormationCodeError(Exception):
@@ -69,7 +70,8 @@ class _Parser(object):
 
 def decode(code):
     """阵型代码 → 解析后的 dict。格式不对时抛 FormationCodeError。"""
-    s = (code or "").strip()
+    # Base64 本身不含空白；复制粘贴时夹带的换行、全角空格、BOM、零宽字符一律去掉
+    s = _INVISIBLE.sub("", code or "")
     if len(s) <= len(PREFIX) + len(SUFFIX) or not s.startswith(PREFIX) or not s.endswith(SUFFIX):
         raise FormationCodeError("阵型代码应以 AQ 开头、LEGEND 结尾")
     body = s[len(PREFIX):-len(SUFFIX)]
