@@ -1,5 +1,7 @@
 # 灵初精灵技能表爬虫 Implementation Plan
 
+> **已作废**：对应的设计已被客户端数据解析方案取代，本计划不再执行。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 从奥奇传说精灵大全抓取全部 `[灵初]` 前缀精灵的名字与技能表，标注本体间的重复技能表，输出 JSON + Excel。
