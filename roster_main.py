@@ -1,0 +1,151 @@
+"""抓包读取背包精灵的养成属性，并解读阵型代码（JSON + Excel）。"""
+import argparse
+import os
+import sys
+
+from aoqi_client.abc import AbcError
+from aoqi_client.avm import AvmError
+from aoqi_client.capture import CaptureError, is_admin, run_capture
+from aoqi_client.extract import ExtractError, create_param_names, extract_pets
+from aoqi_client.formation_code import (FormationCodeError, build_slots, decode, pets_by_base,
+                                        race_info)
+from aoqi_client.gamemsg import MessageError, find_pet_list, parse_pet
+from aoqi_client.pcap import PcapError, server_streams
+from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_all
+from aoqi_client.roster_export import write_json, write_xlsx
+from aoqi_client.swf import SwfError
+
+DICT_KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate")
+
+
+def load_pets(pcap_path):
+    """返回 (精灵记录列表, warnings, 首包时间戳)。"""
+    with open(pcap_path, "rb") as f:
+        data = f.read()
+    streams = server_streams(data)
+    pl, warnings = find_pet_list(streams)
+    pets = []
+    for raw in pl:
+        p, w = parse_pet(raw)
+        pets.append(p)
+        warnings += w
+    stamps = [s.first_ts for s in streams if s.first_ts is not None]
+    return pets, warnings, (min(stamps) if stamps else None)
+
+
+def enrich(pets, info, warnings):
+    """补上本体 raceId、本体名、品质。"""
+    for p in pets:
+        i = info.get(p["race_id"])
+        if i is None:
+            warnings.append("图鉴里查不到精灵 %s 的 raceId %s" % (p["name"], p["race_id"]))
+            i = {"base": p["race_id"], "quality": ""}
+        p["base_race_id"] = i["base"]
+        p["base_name"] = info.get(i["base"], {}).get("name", "未知")
+        p["quality"] = i["quality"]
+
+
+def run(pcap_path, code, downloader, out_dir, log=print):
+    decoded = None
+    if code:
+        try:
+            decoded = decode(code)
+        except FormationCodeError as e:
+            log("阵型代码有误：%s" % e)
+            return 1
+    try:
+        pets, warnings, captured_at = load_pets(pcap_path)
+    except (OSError, PcapError, MessageError) as e:
+        log("读取抓包失败：%s" % e)
+        return 1
+    try:
+        res = fetch_all(downloader, log=log, keys=DICT_KEYS)
+    except (FetchError, ResourceError) as e:
+        log("资源下载失败：%s" % e)
+        return 1
+    try:
+        names = create_param_names(res.files["interfaces"])
+        dict_pets = extract_pets(res.files["petdictionarydata"], names)
+        dict_pets.update(extract_pets(res.files["petdictionarydataupdate"], names))
+    except (SwfError, AbcError, AvmError, ExtractError) as e:
+        log("图鉴解析失败：%s（如果是缓存文件损坏，可加 --refresh 重新下载）" % e)
+        return 1
+
+    info = race_info(dict_pets)
+    enrich(pets, info, warnings)
+    pets.sort(key=lambda p: p.get("power") or 0, reverse=True)
+    slots = None
+    if decoded is not None:
+        try:
+            slots, w = build_slots(decoded, pets_by_base(pets, info), info)
+        except FormationCodeError as e:
+            log("阵型代码有误：%s" % e)
+            return 1
+        warnings += w
+
+    os.makedirs(out_dir, exist_ok=True)
+    json_path = os.path.join(out_dir, "roster.json")
+    xlsx_path = os.path.join(out_dir, "roster.xlsx")
+    write_json(json_path, pets, slots, code, decoded, res.version, pcap_path, captured_at, warnings)
+    result = 0
+    try:
+        write_xlsx(xlsx_path, pets, slots)
+    except PermissionError:
+        log("无法写入 %s：文件可能正被 Excel 打开，请关闭后重新运行" % xlsx_path)
+        result = 1
+
+    summary = "完成：背包精灵 %d 只" % len(pets)
+    if slots is not None:
+        used = [s for s in slots if s["base_race_id"] is not None]
+        summary += "，阵型 %d 格（已匹配 %d，未拥有 %d）" % (
+            len(used), sum(1 for s in used if s["pet"]), sum(1 for s in used if not s["pet"]))
+    log(summary + "，警告 %d 条" % len(warnings))
+    for w in warnings:
+        log("  " + w)
+    log("输出：%s%s" % (json_path, "" if result else "，" + xlsx_path))
+    return result
+
+
+def main(argv=None, admin=is_admin, capture=run_capture):
+    # Windows 控制台可能是 GBK，遇到无法编码的字符时替换，不让程序崩溃
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    p = argparse.ArgumentParser(description="抓包读取奥奇传说背包精灵的养成属性，并解读阵型代码")
+    p.add_argument("--code", help="阵型代码（AQ 开头、LEGEND 结尾）")
+    p.add_argument("--pcap", help="读取已有的 pcapng 抓包文件；不传则自动抓包（需要管理员权限）")
+    p.add_argument("--out", default="output", help="输出目录")
+    p.add_argument("--cache", default="cache", help="资源缓存目录")
+    p.add_argument("--capture-dir", default="capture", help="自动抓包时抓包文件的保存目录")
+    p.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载资源")
+    p.add_argument("--delay", type=float, default=0.5, help="两次请求之间的最小间隔（秒）")
+    a = p.parse_args(argv)
+    try:
+        if a.code:
+            try:
+                decode(a.code)
+            except FormationCodeError as e:   # 尽早报错，不用等抓包
+                print("阵型代码有误：%s" % e)
+                return 1
+        pcap = a.pcap
+        if not pcap:
+            if not admin():
+                print("抓包需要管理员权限，请用管理员 PowerShell 运行，或用 --pcap 读取已有文件")
+                return 1
+            try:
+                pcap = capture(a.capture_dir)
+            except CaptureError as e:
+                print("抓包失败：%s" % e)
+                return 1
+            print("抓包文件：%s（下次可用 --pcap 直接解析）" % pcap)
+        return run(pcap, a.code, Downloader(a.cache, delay=a.delay, refresh=a.refresh), a.out)
+    except KeyboardInterrupt:
+        print("已取消")
+        return 1
+    except Exception as e:  # 兜底：给出可读提示而不是堆栈
+        print("内部错误：%s: %s（可尝试加 --refresh 重新下载资源；如仍失败，请重新抓包）"
+              % (type(e).__name__, e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

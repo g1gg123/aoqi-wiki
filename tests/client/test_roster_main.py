@@ -1,0 +1,192 @@
+import base64
+import json
+import os
+
+import pytest
+
+import roster_main as app
+from aoqi_client.capture import CaptureError
+from aoqi_client.resources import FetchError
+from tests.client.build import binary_data, make_swf, symbol_class
+from tests.client.netbuild import POLICY, frame, pcapng, server_segments
+
+FIX = os.path.join(os.path.dirname(__file__), "fixtures")
+START = b"<r><v>1</v><u></u></r>"
+MANIFEST = make_swf([binary_data(1, b'<version><f n="library/interfaces" v="2"/>'
+                                    b'<f n="pet/petdictionarydata" v="3"/>'
+                                    b'<f n="pet/petdictionarydataupdate" v="4"/></version>'),
+                     symbol_class([(1, "DocClass_cls")])])
+FP = "4461586#5040#0#6264#0#7559#0#1490#170856#480715#938921#543486"
+
+
+def read(name):
+    with open(os.path.join(FIX, name), "rb") as f:
+        return f.read()
+
+
+def code_of(text):
+    return "AQ" + base64.b64encode(text.encode("ascii")).decode("ascii") + "LEGEND"
+
+
+class FakeDownloader:
+    def __init__(self, table):
+        self.table, self.calls = table, []
+
+    def get_bytes(self, url, cache=True):
+        self.calls.append(url)
+        for key, value in self.table.items():
+            if key in url:
+                if isinstance(value, Exception):
+                    raise value
+                return value
+        raise FetchError("没有 " + url)
+
+
+@pytest.fixture(scope="module")
+def table():
+    upd = read("petdictionarydataupdate.swf")
+    return {"start~": START, "versiondata~1.swf": MANIFEST, "library/interfaces~2": read("interfaces.swf"),
+            "pet/petdictionarydata~3": upd, "pet/petdictionarydataupdate~4": upd}
+
+
+def raw_pet(iid, name, rid, zdl, fp=FP):
+    return {"id": iid, "n": name, "r": rid, "lv": 120, "zdl": zdl, "xzdl": zdl - 1000, "fp": fp,
+            "fep": "0.97#2.18#2.34#0.40#0.38#1.58", "sgs": "", "astrolabe": "", "shenjue": "", "badge": ""}
+
+
+def write_pcap(tmp_path, pets):
+    data = POLICY + frame({"_cmd": "logOK"}) + frame({"_cmd": "2_1_10", "pl": pets})
+    p = tmp_path / "cap.pcapng"
+    p.write_bytes(pcapng(server_segments(data, 700)))
+    return str(p)
+
+
+PETS = [raw_pet(1, "月下玫瑰·薇斯佩拉", 7606, 30000), raw_pet(2, "神秘精灵", 99999, 31000)]
+
+
+def test_run_end_to_end(tmp_path, table):
+    logs = []
+    pcap = write_pcap(tmp_path, PETS)
+    code = code_of("{ps[{p0ar2r7605a{p0r7605}}{p4r12345}]}")
+    out = tmp_path / "out"
+    fd = FakeDownloader(table)
+    assert app.run(pcap, code, fd, str(out), log=logs.append) == 0
+    d = json.loads((out / "roster.json").read_text(encoding="utf-8"))
+    assert [p["instance_id"] for p in d["pets"]] == [2, 1]               # 按战斗力降序
+    rose = d["pets"][1]
+    assert (rose["base_race_id"], rose["base_name"], rose["quality"]) == (7605, "[灵初]万血之冠·薇斯佩拉", "至臻")
+    assert rose["hp"] == 4461586 and rose["speed"] == 1490
+    slots = d["formation"]["slots"]
+    assert slots[0]["pet"]["name"] == "月下玫瑰·薇斯佩拉" and slots[0]["link_type"] == "神使"
+    assert slots[4]["pet"] is None
+    assert any("99999" in w for w in d["warnings"]) and any("12345" in w for w in d["warnings"])
+    assert (out / "roster.xlsx").exists()
+    assert any("阵型 2 格（已匹配 1，未拥有 1）" in line for line in logs)
+    assert fd.calls and not any("battleconfig" in url for url in fd.calls)
+
+
+def test_run_without_code(tmp_path, table):
+    pcap = write_pcap(tmp_path, PETS)
+    assert app.run(pcap, None, FakeDownloader(table), str(tmp_path), log=lambda s: None) == 0
+    d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    assert d["formation"] is None
+
+
+def test_run_bad_code(tmp_path, table):
+    logs = []
+    assert app.run("不存在.pcapng", "AQxx", FakeDownloader(table), str(tmp_path), log=logs.append) == 1
+    assert any("阵型代码有误" in line for line in logs)
+
+
+def test_run_missing_pcap(tmp_path, table):
+    logs = []
+    assert app.run(str(tmp_path / "无.pcapng"), None, FakeDownloader(table), str(tmp_path), log=logs.append) == 1
+    assert any("读取抓包失败" in line for line in logs)
+
+
+def test_run_no_pet_list(tmp_path, table):
+    p = tmp_path / "c.pcapng"
+    p.write_bytes(pcapng(server_segments(POLICY + frame({"_cmd": "x"}), 500)))
+    logs = []
+    assert app.run(str(p), None, FakeDownloader(table), str(tmp_path), log=logs.append) == 1
+    assert any("重新登录" in line for line in logs)
+
+
+def test_run_download_failure(tmp_path, table):
+    t = dict(table)
+    t["start~"] = FetchError("断网")
+    logs = []
+    assert app.run(write_pcap(tmp_path, PETS), None, FakeDownloader(t), str(tmp_path), log=logs.append) == 1
+    assert any("资源下载失败" in line for line in logs)
+
+
+def test_run_corrupt_dictionary(tmp_path, table):
+    t = dict(table)
+    t["library/interfaces~2"] = table["library/interfaces~2"][:3000]
+    logs = []
+    assert app.run(write_pcap(tmp_path, PETS), None, FakeDownloader(t), str(tmp_path), log=logs.append) == 1
+    assert any("--refresh" in line for line in logs)
+
+
+def test_run_bad_slot_structure(tmp_path, table):
+    logs = []
+    code = code_of("{ps[{p9r7605}]}")
+    assert app.run(write_pcap(tmp_path, PETS), code, FakeDownloader(table), str(tmp_path), log=logs.append) == 1
+    assert any("0–8" in line for line in logs)
+
+
+def test_run_xlsx_locked_keeps_json(tmp_path, table, monkeypatch):
+    def locked(*a, **k):
+        raise PermissionError("被占用")
+    monkeypatch.setattr(app, "write_xlsx", locked)
+    logs = []
+    assert app.run(write_pcap(tmp_path, PETS), None, FakeDownloader(table), str(tmp_path), log=logs.append) == 1
+    assert (tmp_path / "roster.json").exists() and any("关闭" in line for line in logs)
+
+
+def test_main_requires_admin_without_pcap(capsys):
+    assert app.main([], admin=lambda: False) == 1
+    assert "管理员" in capsys.readouterr().out
+
+
+def test_main_bad_code_fails_before_capture(capsys):
+    called = []
+    assert app.main(["--code", "坏代码"], admin=lambda: True, capture=lambda d: called.append(d)) == 1
+    assert called == [] and "阵型代码有误" in capsys.readouterr().out
+
+
+def test_main_captures_then_runs(monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr(app, "run", lambda pcap, code, d, out: seen.update(pcap=pcap, out=out) or 0)
+    assert app.main(["--capture-dir", "cap", "--out", "o"], admin=lambda: True,
+                    capture=lambda d: os.path.join(d, "x.pcapng")) == 0
+    assert seen == {"pcap": os.path.join("cap", "x.pcapng"), "out": "o"}
+    assert "--pcap" in capsys.readouterr().out
+
+
+def test_main_capture_error(capsys):
+    def fail(d):
+        raise CaptureError("拒绝访问")
+    assert app.main([], admin=lambda: True, capture=fail) == 1
+    assert "抓包失败：拒绝访问" in capsys.readouterr().out
+
+
+def test_main_pcap_skips_admin_check(monkeypatch):
+    monkeypatch.setattr(app, "run", lambda pcap, code, d, out: 0)
+    assert app.main(["--pcap", "a.pcapng"], admin=lambda: False) == 0
+
+
+def test_main_keyboard_interrupt(capsys):
+    def interrupted(d):
+        raise KeyboardInterrupt
+    assert app.main([], admin=lambda: True, capture=interrupted) == 1
+    assert "已取消" in capsys.readouterr().out
+
+
+def test_main_catches_unexpected_errors(monkeypatch, capsys):
+    def boom(*a, **k):
+        raise RuntimeError("意外")
+    monkeypatch.setattr(app, "run", boom)
+    assert app.main(["--pcap", "a"]) == 1
+    out = capsys.readouterr().out
+    assert "内部错误" in out and "Traceback" not in out
