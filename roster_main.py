@@ -11,11 +11,15 @@ from aoqi_client.formation_code import (FormationCodeError, build_slots, decode,
                                         race_info)
 from aoqi_client.gamemsg import MessageError, find_pet_list, parse_pet
 from aoqi_client.pcap import PcapError, server_streams
+from aoqi_client.progconfig import ConfigError, load_config
+from aoqi_client.progression import decode_pet
 from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_all
 from aoqi_client.roster_export import write_json, write_xlsx
 from aoqi_client.swf import SwfError
 
 DICT_KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate")
+PROG_KEYS = ("petbadgeservice", "astrolabeservice", "stargodservice", "sacredequipmentservice")
+SELF_CHECK_MARK = "特殊属性与服务器不一致"
 # 管理员 PowerShell 默认在 C:\Windows\system32，默认目录一律相对于程序所在目录
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -47,6 +51,27 @@ def enrich(pets, info, warnings):
         p["quality"] = i["quality"]
 
 
+def decode_progression(pets, files, warnings):
+    """解码养成信息并算出强化/抵抗之力，返回自检不一致的精灵数；配置不可用时返回 None。"""
+    if not all(k in files for k in PROG_KEYS):
+        return None
+    try:
+        cfg = load_config(files)
+    except (ConfigError, SwfError, AbcError, AvmError) as e:
+        warnings.append("养成配置加载失败：%s，强化/抵抗与养成信息未解码" % e)
+        return None
+    mismatched = 0
+    for p in pets:
+        prog, w = decode_pet(p["raw"], cfg)
+        p["strengthen_power"] = prog["strengthen_power"]
+        p["resist_power"] = prog["resist_power"]
+        p["progression"] = prog
+        warnings += w
+        if any(SELF_CHECK_MARK in x for x in w):
+            mismatched += 1
+    return mismatched
+
+
 def run(pcap_path, code, downloader, out_dir, log=print):
     decoded = None
     if code:
@@ -61,10 +86,15 @@ def run(pcap_path, code, downloader, out_dir, log=print):
         log("读取抓包失败：%s" % e)
         return 1
     try:
-        res = fetch_all(downloader, log=log, keys=DICT_KEYS)
+        res = fetch_all(downloader, log=log, keys=DICT_KEYS + PROG_KEYS)
     except (FetchError, ResourceError) as e:
-        log("资源下载失败：%s" % e)
-        return 1
+        # 养成模块出问题不能连累第一期功能：退回只下载图鉴
+        try:
+            res = fetch_all(downloader, log=log, keys=DICT_KEYS)
+        except (FetchError, ResourceError) as e2:
+            log("资源下载失败：%s" % e2)
+            return 1
+        warnings.append("养成配置下载失败：%s，强化/抵抗与养成信息未解码" % e)
     try:
         names = create_param_names(res.files["interfaces"])
         dict_pets = extract_pets(res.files["petdictionarydata"], names)
@@ -75,6 +105,7 @@ def run(pcap_path, code, downloader, out_dir, log=print):
 
     info = race_info(dict_pets)
     enrich(pets, info, warnings)
+    mismatched = decode_progression(pets, res.files, warnings)
     pets.sort(key=lambda p: p.get("power") or 0, reverse=True)
     slots = None
     if decoded is not None:
@@ -101,6 +132,8 @@ def run(pcap_path, code, downloader, out_dir, log=print):
         used = [s for s in slots if s["base_race_id"] is not None]
         summary += "，阵型 %d 格（已匹配 %d，未拥有 %d）" % (
             len(used), sum(1 for s in used if s["pet"]), sum(1 for s in used if not s["pet"]))
+    if mismatched is not None:
+        summary += "，养成自检不一致 %d 只" % mismatched
     log(summary + "，警告 %d 条" % len(warnings))
     for w in warnings:
         log("  " + w)

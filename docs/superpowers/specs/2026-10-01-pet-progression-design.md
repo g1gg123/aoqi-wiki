@@ -193,6 +193,7 @@ client_main.py         # fetch_all 改为只取它需要的 4 个资源
 ### 4.5 roster_main.py
 
 - `DICT_KEYS` 加上 4 个模块的键。
+- 资源下载：先下载图鉴的 3 个资源和 4 个养成模块；失败时退回只下载图鉴，并记 warning「养成配置下载失败：…，强化/抵抗与养成信息未解码」。只有图鉴也下载失败时，才以「资源下载失败」退出。
 - 图鉴解析完成后调用 `load_config`：
   - 抛出 `ConfigError`，或 `SwfError`、`AbcError`、`AvmError` 时：**不退出**，记 warning「养成配置加载失败：…，强化/抵抗与养成信息未解码」，其余照常输出（第一期功能不受影响）。
 - 对每只精灵调用 `decode_pet`，把 `strengthen_power`、`resist_power`、`progression` 合并进精灵记录，warnings 汇总。

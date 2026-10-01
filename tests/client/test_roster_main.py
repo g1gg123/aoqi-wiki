@@ -14,7 +14,10 @@ FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 START = b"<r><v>1</v><u></u></r>"
 MANIFEST = make_swf([binary_data(1, b'<version><f n="library/interfaces" v="2"/>'
                                     b'<f n="pet/petdictionarydata" v="3"/>'
-                                    b'<f n="pet/petdictionarydataupdate" v="4"/></version>'),
+                                    b'<f n="pet/petdictionarydataupdate" v="4"/>'
+                                    b'<f n="petbadge/petbadgeservice" v="5"/><f n="astrolabe/astrolabeservice" v="6"/>'
+                                    b'<f n="stargodv3/stargodservice" v="7"/>'
+                                    b'<f n="sacredequipment/sacredequipmentservice" v="8"/></version>'),
                      symbol_class([(1, "DocClass_cls")])])
 FP = "4461586#5040#0#6264#0#7559#0#1490#170856#480715#938921#543486"
 
@@ -46,7 +49,11 @@ class FakeDownloader:
 def table():
     upd = read("petdictionarydataupdate.swf")
     return {"start~": START, "versiondata~1.swf": MANIFEST, "library/interfaces~2": read("interfaces.swf"),
-            "pet/petdictionarydata~3": upd, "pet/petdictionarydataupdate~4": upd}
+            "pet/petdictionarydata~3": upd, "pet/petdictionarydataupdate~4": upd,
+            "petbadge/petbadgeservice~5": read("petbadgeservice.swf"),
+            "astrolabe/astrolabeservice~6": read("astrolabeservice.swf"),
+            "stargodv3/stargodservice~7": read("stargodservice.swf"),
+            "sacredequipment/sacredequipmentservice~8": read("sacredequipmentservice.swf")}
 
 
 def raw_pet(iid, name, rid, zdl, fp=FP):
@@ -202,3 +209,57 @@ def test_default_dirs_relative_to_script(monkeypatch, tmp_path):
     assert app.main([], admin=lambda: True, capture=lambda d: caps.append(d) or "x.pcapng") == 0
     assert seen == {"cache": os.path.join(here, "cache"), "out": os.path.join(here, "output")}
     assert caps == [os.path.join(here, "capture")]
+
+
+# 雍华绮羽·女帝的真实养成编码与服务器分项特殊属性
+EMPRESS = {"sgs": "66:8:66#65:8:65#67:8:67#69:8:69#76:8:76#86:8:86#70:8:70#74:8:80",
+           "astrolabe": "0:1|1:1#357:1:1|1:1#353:1:0|1:1#351:1:1|1:1#355:1:0|420:1:1",
+           "shenjue": "1042#1#12|8:7", "badge": "615:7#403:1|616:7#404:1",
+           "sgep": "0.66#0.88#0.00#0.00#0.00#0.88", "bep": "0.21#0.28#0.28#0.28#0.28#0.28",
+           "aep": "0.00#0.92#0.00#0.00#0.00#0.32"}
+
+
+def test_run_decodes_progression(tmp_path, table):
+    logs = []
+    pets = [dict(raw_pet(2102, "雍华绮羽·女帝", 7606, 31750), **EMPRESS), raw_pet(2, "神秘精灵", 99999, 100)]
+    pcap = write_pcap(tmp_path, pets)
+    assert app.run(pcap, None, FakeDownloader(table), str(tmp_path), log=logs.append) == 0
+    d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    e = d["pets"][0]
+    assert (e["strengthen_power"], e["resist_power"]) == (100, 84)
+    assert e["progression"]["summary"]["shenjue"] == "神·通灵师源兽 星8 阶7"
+    assert d["pets"][1]["strengthen_power"] == 0                  # 没有养成编码的精灵
+    assert any("养成自检不一致 0 只" in line for line in logs)
+
+
+def test_run_self_check_mismatch_counted(tmp_path, table):
+    logs = []
+    bad = dict(raw_pet(2102, "雍华绮羽·女帝", 7606, 31750), **dict(EMPRESS, bep="0#0#0#0#0#0"))
+    assert app.run(write_pcap(tmp_path, [bad]), None, FakeDownloader(table), str(tmp_path), log=logs.append) == 0
+    assert any("养成自检不一致 1 只" in line for line in logs)
+    assert any("元魂特殊属性与服务器不一致" in line for line in logs)
+
+
+def test_run_config_failure_keeps_phase1_output(tmp_path, table):
+    t = dict(table)
+    t["petbadge/petbadgeservice~5"] = make_swf([binary_data(1, b"<x/>"), symbol_class([(1, "Other")])])
+    logs = []
+    pets = [dict(raw_pet(2102, "雍华绮羽·女帝", 7606, 31750), **EMPRESS)]
+    assert app.run(write_pcap(tmp_path, pets), None, FakeDownloader(t), str(tmp_path), log=logs.append) == 0
+    d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    assert "progression" not in d["pets"][0] and d["pets"][0]["hp"] == 4461586
+    assert any("养成配置加载失败" in w for w in d["warnings"])
+    assert (tmp_path / "roster.xlsx").exists()
+
+
+def test_run_progression_download_failure_falls_back(tmp_path, table):
+    # 养成模块下载失败（例如游戏改了模块路径）时，第一期功能照常输出
+    t = dict(table)
+    t["stargodv3/stargodservice~7"] = FetchError("404")
+    logs = []
+    pets = [dict(raw_pet(2102, "雍华绮羽·女帝", 7606, 31750), **EMPRESS)]
+    assert app.run(write_pcap(tmp_path, pets), None, FakeDownloader(t), str(tmp_path), log=logs.append) == 0
+    d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    assert d["pets"][0]["hp"] == 4461586 and "progression" not in d["pets"][0]
+    assert any("养成配置下载失败" in w for w in d["warnings"])
+    assert not any("养成自检" in line for line in logs)
