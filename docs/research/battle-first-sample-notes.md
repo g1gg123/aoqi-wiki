@@ -115,8 +115,4 @@
 
 ## 开发交付位置
 
-本轮代码位于当前聊天附属的隔离工作目录：
-
-`C:\Users\86198\.codex\worktrees\battle-report\aoqi-wiki`
-
-工具入口是 `capture_battle_main.py` 与 `battle_report_main.py`，使用说明是该目录的 `docs/battle-report-usage.md`。原项目的旧工具未改动；当前改动保留为可审查文件，尚未合并或提交。
+工具已于 2026-10-02 合并进本仓库（提交 `02ba30d`）。入口是 `capture_battle_main.py` 与 `battle_report_main.py`，模块为 `aoqi_client/battle_report.py`、`aoqi_client/battle_report_export.py`，使用说明见 `docs/battle-report-usage.md`。原有工具未改动。最初开发用的 codex worktree 已删除。
