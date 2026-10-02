@@ -5,17 +5,15 @@
 天命技 926984：灵初被动、龙尊觉醒；按职业和极限战力选择决战之敌，
 攻击该目标前获得固伤提升·3000；持有权能时获得战神领域与前 3 大回合战神不息。
 
-已实现：普攻出手后额外 50 气势；首超杀 3 战意、第三次及以后连击；
+已实现：普攻、超杀出手后 50 气势（「出手结算后」时机，超杀清零之后）；首超杀 3 战意、第三次及以后连击；
 战神领域每位精灵每大回合出手后至多 1 战意；前 3 大回合累积战神不息，
 按点数追加大回合末基础完整回合，第四大回合起保留已累积点数。
 未实现：龙尊觉醒按极限战力选人；决战之敌职业与极限战力选人及攻击该目标
 前固伤提升（出手前 ctx 无实际攻击目标，受击时伤害已预测）；第二次超杀
 暴击蓄力（API 无暴击加成，判定器只读面板）；战意消耗兑换涤世诏令
-（官方未提供涤世诏令说明）；超杀出手后 50 气势（出手后钩子发生在超杀
-气势清空前，无气势结算后钩子，不能伪称有效恢复）。
+（官方未提供涤世诏令说明）。
 假定（待验证）：开战时持有龙尊权能；战神不息追加队尾的时序沿用雷试点；
-战意仅保存点数，不猜测涤世诏令效果；普攻额外气势叠加引擎现有基础结算，
-不在处理器中修补灵初被动插件尚未实现的基础气势规则。
+战意仅保存点数，不猜测涤世诏令效果；普攻的基础气势由引擎按灵初被动不加。
 灵初被动由词条库插件负责；攻击骨架由技能配置负责。
 """
 SOURCE = "处理器 殛战神女 race6986"
@@ -27,12 +25,12 @@ def register(api):
     api.on("大回合开始", on_round_start)
     api.on("出手前", on_before_action)
     api.on("出手后", on_after_action)
+    api.on("出手结算后", on_settled)
 
 
 def on_start(api, ctx):
     for item in ("[龙尊觉醒]按极限战力选人", "[决战之敌]选人及攻击该目标前[固伤提升·3000]",
-                 "第二次超杀[暴击蓄力·100%]", "消耗[战意]兑换[涤世诏令]",
-                 "超杀气势结算后获得50点气势"):
+                 "第二次超杀[暴击蓄力·100%]", "消耗[战意]兑换[涤世诏令]"):
         api.unsupported("殛战神女：%s 未实现" % item, SOURCE)
 
 
@@ -66,5 +64,10 @@ def on_after_action(api, ctx):
     if api.counter(owner.uid, name) == 0:
         api.add_counter(owner.uid, name, 1, SOURCE)
         api.add_counter(owner.uid, "战意", 1, SOURCE)
-    if actor.uid == owner.uid and api.current_kind == "normal":
+
+
+def on_settled(api, ctx):
+    """普攻、超杀「出手后，获得50点气势」：在基础气势结算（超杀清零）之后生效。"""
+    owner, actor = ctx["owner"], ctx["actor"]
+    if actor is not None and actor.uid == owner.uid and api.current_kind in ("normal", "ultimate"):
         api.change_vigour(owner.uid, 50, SOURCE)

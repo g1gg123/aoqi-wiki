@@ -53,8 +53,9 @@ def test_unending_accumulates_only_first_three_rounds():
         engine.end_round()
 
 
-@pytest.mark.parametrize("kind,expected", [("normal", 150), ("ultimate", 0)])
-def test_normal_vigour_and_unsupported_ultimate_settlement(kind, expected):
+@pytest.mark.parametrize("kind,expected", [("normal", 150), ("ultimate", 50)])
+def test_settled_vigour_after_normal_and_ultimate(kind, expected):
+    # 合成单位没有灵初被动：普攻 = 50 基础 + 50 基础气势 + 50 技能；超杀清零后再得 50
     engine = battle()
     owner = engine.units["0:1"]
     engine.begin_round(1)
@@ -66,7 +67,7 @@ def test_normal_vigour_and_unsupported_ultimate_settlement(kind, expected):
         assert engine.peek_extra() == (None, None)
     messages = [item["message"] for item in engine.unsupported_list]
     assert len(messages) == len(set(messages))
-    for text in ("暴击蓄力", "决战之敌", "涤世诏令", "50点气势"):
+    for text in ("暴击蓄力", "决战之敌", "涤世诏令"):
         assert any(text in message for message in messages)
 
 
@@ -88,3 +89,13 @@ def test_other_ultimate_does_not_grant_self_special_effects_or_vigour():
     assert engine.counter(owner.uid, "战意") == 1
     assert owner.vigour == before
     assert engine.peek_extra() == (None, None)
+
+
+def test_lingchu_passive_normal_gets_only_skill_vigour():
+    from aoqi_sim.status import Status
+    engine = battle()
+    owner = engine.units["0:1"]
+    engine.add_status(owner.uid, Status("灵初被动", "测试"), "测试")
+    engine.begin_round(1)
+    engine.execute(owner, "normal", owner.spec["skills"]["normal"])
+    assert owner.vigour == 100                   # 灵初被动不加基础气势，只有技能的 50

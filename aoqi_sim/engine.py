@@ -291,7 +291,8 @@ class Engine(object):
                 return predicted
         target = self.units[targets[0]] if targets else None
         self.fire("出手后", actor=u, target=target)   # 设计 3.2：钩子「出手后」→ 气势变化
-        if u.alive and kind in ("normal", "ultimate"):
+        lingchu_normal = kind == "normal" and self.statuses.has(u.uid, "灵初被动")   # 灵初被动：攻击不增加自身气势
+        if u.alive and kind in ("normal", "ultimate") and not lingchu_normal:
             before = u.vigour
             u.vigour = vigour_after(u.vigour, kind, self.rules)
             self._emit({"type": "气势", "unit": u.uid, "before": before, "after": u.vigour, "source": "出手"})
