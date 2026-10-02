@@ -1,0 +1,224 @@
+"""通用对战模拟（骨架）：生成输入、运行、与战报对照。
+
+子命令：
+  from-report  从战报检查结果生成战斗输入（可同时保存敌方阵容）
+  from-code    从阵型代码 + 背包导出 + 敌方阵容生成战斗输入
+  run          运行一场模拟
+  compare      对照模式：注入战报判定后运行，并找出与战报的第一处差异
+退出码：0 完成，1 读取、校验或运行失败。
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from aoqi_client.formation_code import FormationCodeError
+from aoqi_client.gamemsg import MessageError
+from aoqi_client.panel import PanelError
+from aoqi_client.pcap import PcapError
+from aoqi_client.progconfig import ConfigError
+from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_all
+from aoqi_sim.compare import compare, injected_judgements
+from aoqi_sim.effects import PluginError
+from aoqi_sim.engine import Engine, SimulationError
+from aoqi_sim.inputs import from_formation, from_report, lineup_from_input, load_lineup, save_lineup
+from aoqi_sim.model import InputError
+from aoqi_sim.plugins import load_dir
+from aoqi_sim.rules.judge import Judge
+from aoqi_sim.sources import KEYS, load_battle, load_sources
+from damage_check_main import parse_swap, pcap_pets
+
+HERE = Path(__file__).resolve().parent
+ERRORS = (OSError, ValueError, KeyError, TypeError, InputError, PluginError, SimulationError, PanelError,
+          ConfigError, FetchError, ResourceError, PcapError, MessageError, FormationCodeError)
+
+
+def _write(target, contents):
+    target.mkdir(parents=True, exist_ok=True)
+    for name, content in contents.items():
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target, prefix=".sim-",
+                                             suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(content)
+            os.replace(temporary, target / name)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
+
+
+def _dump(data):
+    return json.dumps(data, ensure_ascii=False, indent=2, default=str)
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8-sig") as stream:
+        return json.load(stream)
+
+
+def _names(inp):
+    return {u["uid"]: u["name"] for u in inp["units"]}
+
+
+def log_text(result, inp):
+    names = _names(inp)
+    n = lambda uid: "%s(%s)" % (names.get(uid, uid), uid)
+    lines = ["奥奇传说对战模拟（骨架，多数规则待研究）",
+             "胜方：%s；原因：%s；大回合：%s" % (result["winner"], result["reason"], result["rounds"]),
+             "不支持的机制：%d 处" % len(result["unsupported"])]
+    for e in result["log"]:
+        head = "#%d 回合%s-%s %s" % (e["seq"], e["round"], e["small_round"], e["type"])
+        if e["type"] == "出手":
+            lines.append("%s %s 技能 %s（%s，气势 %s）" % (head, n(e["actor"]), e["skill_id"], e["kind"], e["vigour"]))
+        elif e["type"] == "伤害":
+            lines.append("%s %s → %s %s%s%s，剩余生命 %s %s" % (
+                head, n(e["actor"]), n(e["target"]), e["value"], " 暴击" if e["critical"] else "",
+                " 格挡" if e["block"] else "", e["hp_after"], "；".join(e["notes"])))
+        elif e["type"] == "死亡":
+            lines.append("%s %s 被 %s 击倒" % (head, n(e["unit"]), n(e["by"])))
+        elif e["type"] == "不支持":
+            lines.append("%s %s（%s）" % (head, e["message"], e["source"]))
+        elif e["type"] in ("效果", "气势", "阵营资源"):
+            lines.append("%s %s" % (head, {k: v for k, v in e.items() if k not in ("seq", "round", "small_round", "type")}))
+        else:
+            lines.append(head)
+    for w in result["warnings"]:
+        lines.append("警告：%s" % w)
+    return "\n".join(lines) + "\n"
+
+
+def compare_text(report, inp):
+    names = _names(inp)
+    lines = ["奥奇传说模拟与战报对照（对照模式：已注入战报的暴击/格挡判定）",
+             "状态：%s；模拟出手 %d 次，战报出手 %d 次" % (report["status"], report["simulated_actions"],
+                                                 report["reported_actions"])]
+    d = report["first_difference"]
+    if d:
+        lines.append("第一处差异：第 %d 次出手，%s：%s" % (d["action"], d["category"], d["detail"]))
+        for label, act in (("模拟", d["simulated"]), ("战报", d["reported"])):
+            if act:
+                hit = act["hits"][0] if act["hits"] else None
+                lines.append("  %s：%s 技能 %s → %s" % (label, names.get(act["actor"], act["actor"]), act["skill_id"],
+                                                    "%s %s" % (names.get(hit["target"], hit["target"]), hit["value"]) if hit else "无伤害"))
+    else:
+        lines.append("受检字段全部一致（不代表规则已验证）")
+    if report["first_unsupported"]:
+        lines.append("第一个未实现的机制：%s" % report["first_unsupported"]["message"])
+    return "\n".join(lines) + "\n"
+
+
+def cmd_from_report(a, downloader):
+    battle = load_battle(a.inspection, a.battle)
+    roster = _read_json(a.roster) if a.roster and os.path.exists(a.roster) else {"pets": []}
+    raws = {int(p["instance_id"]): p.get("raw") or {} for p in roster.get("pets") or []}
+    if a.pcap:
+        for iid, rec in pcap_pets(a.pcap).items():
+            raws.setdefault(iid, rec)
+    src = load_sources(fetch_all(downloader, keys=KEYS).files)
+    overrides = _read_json(a.enemy_panels) if a.enemy_panels else None
+    inp, warnings = from_report(src, battle, raws, a.swap or [], a.formation, overrides)
+    contents = {os.path.basename(a.out): _dump(inp)}
+    _write(Path(a.out).resolve().parent, contents)
+    if a.save_enemy:
+        save_lineup(a.save_enemy, lineup_from_input(inp))
+    for w in warnings:
+        print("警告：%s" % w)
+    print("已生成战斗输入：%s" % a.out)
+    return 0
+
+
+def cmd_from_code(a, downloader):
+    roster = _read_json(a.roster)
+    lineup = load_lineup(a.enemy)
+    choice = {}
+    for item in a.pick or []:
+        base, iid = item.split("=")
+        choice[int(base)] = int(iid)
+    src = load_sources(fetch_all(downloader, keys=KEYS).files)
+    inp, warnings = from_formation(src, a.code, roster, lineup, choice)
+    _write(Path(a.out).resolve().parent, {os.path.basename(a.out): _dump(inp)})
+    for w in warnings:
+        print("警告：%s" % w)
+    print("已生成战斗输入：%s" % a.out)
+    return 0
+
+
+def cmd_run(a):
+    inp = _read_json(a.input)
+    if a.seed is not None:
+        inp.setdefault("scene", {})["seed"] = a.seed
+    result = Engine(inp, load_dir(a.plugins)).run()
+    _write(Path(a.out), {"sim-result.json": _dump(result), "sim-log.txt": log_text(result, inp)})
+    print("模拟完成：胜方 %s（%s），不支持的机制 %d 处，结果在 %s" % (
+        result["winner"], result["reason"], len(result["unsupported"]), a.out))
+    return 0
+
+
+def cmd_compare(a):
+    inp = _read_json(a.input)
+    battle = load_battle(a.inspection, a.battle)
+    result = Engine(inp, load_dir(a.plugins), judge=Judge(injected=injected_judgements(battle))).run()
+    report = compare(result, battle)
+    _write(Path(a.out), {"sim-result.json": _dump(result), "sim-compare.json": _dump(report),
+                         "sim-compare.txt": compare_text(report, inp)})
+    d = report["first_difference"]
+    print("对照完成：%s%s，结果在 %s" % (report["status"],
+                                     "；第一处差异在第 %d 次出手（%s）" % (d["action"], d["category"]) if d else "", a.out))
+    return 0
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    p = argparse.ArgumentParser(description="通用对战模拟（骨架）")
+    sub = p.add_subparsers(dest="command")
+    r = sub.add_parser("from-report", help="从战报生成战斗输入")
+    r.add_argument("--inspection", required=True)
+    r.add_argument("--battle", type=int, default=1)
+    r.add_argument("--roster", default=str(HERE / "output" / "roster.json"))
+    r.add_argument("--pcap", help="同场战斗抓包，补齐背包缺少的精灵")
+    r.add_argument("--formation", help="敌方关卡阵型 ID（有布阵模板时可得到敌方面板）")
+    r.add_argument("--enemy-panels", help="手填的敌方面板 JSON：{\"单位ID\": 面板}")
+    r.add_argument("--swap", action="append", type=parse_swap, help="替换星神后重算面板：实例ID:原片段=新片段")
+    r.add_argument("--save-enemy", help="同时把敌方阵容保存到该文件")
+    r.add_argument("--out", required=True, help="输出的战斗输入 JSON")
+    r.add_argument("--cache", default=str(HERE / "cache"))
+    c = sub.add_parser("from-code", help="从阵型代码 + 背包 + 敌方阵容生成战斗输入")
+    c.add_argument("--code", required=True)
+    c.add_argument("--enemy", required=True, help="敌方阵容 JSON（from-report --save-enemy 生成）")
+    c.add_argument("--roster", default=str(HERE / "output" / "roster.json"))
+    c.add_argument("--pick", action="append", help="指定实例：本体raceId=实例ID")
+    c.add_argument("--out", required=True)
+    c.add_argument("--cache", default=str(HERE / "cache"))
+    for name, helptext in (("run", "运行一场模拟"), ("compare", "与战报对照")):
+        s = sub.add_parser(name, help=helptext)
+        s.add_argument("--input", required=True)
+        s.add_argument("--plugins", default=str(HERE / "plugins"))
+        s.add_argument("--out", required=True)
+        if name == "run":
+            s.add_argument("--seed", type=int)
+        else:
+            s.add_argument("--inspection", required=True)
+            s.add_argument("--battle", type=int, default=1)
+    a = p.parse_args(argv)
+    if a.command is None:
+        p.print_help()
+        return 1
+    try:
+        if a.command == "from-report":
+            return cmd_from_report(a, Downloader(a.cache))
+        if a.command == "from-code":
+            return cmd_from_code(a, Downloader(a.cache))
+        if a.command == "run":
+            return cmd_run(a)
+        return cmd_compare(a)
+    except ERRORS as e:
+        print("失败：%s" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -13,6 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `battle_timeline_main.py`：把战报检查结果转成逐条记录的生命/气势观察轨迹，并对照两场战报的首个差异。
 - `damage_check_main.py`：伤害对照。用减法模型（待验证）逐条预测战报中的直接伤害；敌方面板未知时先反推再预测。
 - `battle_init_main.py`：模拟器第一步。用官方资源和背包面板算出双方开战时的生命上限、生命、气势，与战报初始单位对账；敌方关卡精灵按布阵的养成模板重建完整面板。
+- `battle_sim_main.py`：通用对战模拟（骨架）。`from-report`/`from-code` 生成战斗输入，`run` 运行，`compare` 注入战报判定后逐条对照、给出第一处差异。规则多数待研究，结果不能当作可靠预测。
 
 对战模拟器的规划见 `docs/superpowers/plans/2026-10-01-battle-simulator-roadmap.md`，调查数据与真实样本笔记在 `docs/research/`。每方最多 9 只精灵，上阵数量按场景区分：PVE 我方常见 6+1、敌方 8–9 只；排位与经典竞技场 6+1；传奇竞技场 5+1。
 
@@ -30,6 +31,10 @@ python roster_main.py --code "AQ…LEGEND" # 自动抓包：需要管理员权�
 python capture_battle_main.py            # 采集一场战斗：需要管理员权限，打完后按回车
 python battle_report_main.py --pcap capture/roster-日期-时间.pcapng --out output/battle/sample-1   # 检查战报
 python battle_init_main.py --inspection output/battle/sample-1/battle-inspection.json --formation 33981   # 开战初始化对账
+python battle_sim_main.py from-report --inspection output/battle/sample-1/battle-inspection.json --pcap capture/roster-日期-时间.pcapng --save-enemy output/sim/enemy.json --out output/sim/input.json
+python battle_sim_main.py from-code --code "AQ…LEGEND" --enemy output/sim/enemy.json --out output/sim/mine.json
+python battle_sim_main.py run --input output/sim/mine.json --out output/sim/run-1
+python battle_sim_main.py compare --input output/sim/input.json --inspection output/battle/sample-1/battle-inspection.json --out output/sim/cmp-1
 ```
 
 战报工具的退出码：0 找到版本 1 战报，1 读取或导出失败，2 抓包不完整、结构错误或版本不支持，3 没有找到战报。
@@ -62,6 +67,7 @@ python battle_init_main.py --inspection output/battle/sample-1/battle-inspection
 - `panel.py`：面板公式（种族值 + 天赋 + 源兽神觉 + 星神/元魂/星轮），已用背包 75/84 只精确核对。专属元魂第二段为 0 表示未激活；配置里的降低项写作 `超物防率-0.06`，`parse_props` 按负数处理。敌方关卡精灵取布阵 `strengthenId` 对应的 `IdealProductionContents` 模板配方，目前只支持模板 5。
 - `aoqi_sim/initial.py`、`aoqi_sim/sources.py`：开战生命上限 = floor(floor(面板生命 × (1+关卡生命加成)) × (1+天命技生命加成)) + 英雄技定值；气势 = 50 + 起始气势。技能文字里的「基础生命值上限」指面板生命。我方用背包最终面板，不能重复叠加养成。伤害公式和行动顺序尚未验证，不要在模拟器里先写成事实。
 - `aoqi_sim/damage.py`：候选模型「非暴击 = 倍率 × (1 + 伤害提升 − 受伤减少) × (有效攻击 − 有效防御)」。已确认防御按减法、攻防系数相同、增减伤按加法；暴击（约 1.96 倍加常数项）、格挡、取整、战斗中的属性成长尚未确认。英雄技「全属性 X」加到四项超属性，不加生命。
+- 通用引擎（设计见 `docs/superpowers/specs/2026-10-02-battle-engine-design.md`）：`model.py` 校验输入 → `engine.py` 固定主循环（大回合 → 小回合双方交替出手）→ 时机钩子触发 `plugins.py` 中的触发器 → `effects.py` 积木。规则在 `aoqi_sim/rules/`，每项带验证状态（`RULE_STATUS`）。精灵技能、星神、词条、关卡规则、PVP 加成都用同一套插件（`plugins/` 下的 JSON），未知积木/字段/选择器/时机拒绝加载；未实现的积木（`PLANNED`）运行时记「不支持」。战报坐标换算格子 `slot = y*3 + x`。回合上限判挑战方负。
 
 **导出**：`export.py`（灵初）和 `roster_export.py`（roster）共用 `_fill_sheet` 和 `_safe`。`_safe` 用于清除 Excel 不接受的控制字符。
 

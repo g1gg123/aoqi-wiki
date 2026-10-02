@@ -118,6 +118,21 @@ oster-20261002-124809.pcapng" --swap 1120:78:6:78=63:6:63 --taken-down 1:0.4 --o
 
 输出 `damage-check.json` 与 `damage-check.txt`：每条事件的攻防取值、预测值、比值，以及状态（预测 / 暴击只比 2 倍 / 反推 / 未知 / 跳过及原因）。格挡、免疫、倍率未知或「合计」伤害的技能不预测。工具只用开战面板，不跟踪战斗中的属性变化。结论见 `docs/research/2026-10-02-shenyunsiling-controlled-notes.md`。
 
+## 通用对战模拟（骨架）
+
+先从战报生成战斗输入并保存敌方阵容，再用阵型代码换我方阵容推演；`compare` 用于验收引擎规则。
+
+```powershell
+python battle_sim_main.py from-report --inspection "output\battle\roster-20261002-124809\battle-inspection.json" --pcap "capture\roster-20261002-124809.pcapng" --swap 1120:78:6:78=63:6:63 --save-enemy "output\sim\shenyunsiling-4-enemy.json" --out "output\sim\124809-input.json"
+python battle_sim_main.py compare --input "output\sim\124809-input.json" --inspection "output\battle\roster-20261002-124809\battle-inspection.json" --out "output\sim\124809-compare"
+python battle_sim_main.py from-code --code "AQ…LEGEND" --enemy "output\sim\shenyunsiling-4-enemy.json" --out "output\sim\mine.json"
+python battle_sim_main.py run --input "output\sim\mine.json" --out "output\sim\run-1"
+```
+
+战斗输入是可手改的 JSON：可以给敌方单位填 `panel`、加标签（例如给精英加 `"tags": ["精英"]`），在 `scene.plugins` 里按阵营启用插件（例如 `{"0": [], "1": ["scene.shenyunsiling-4"]}`），在 `scene.rules` 里切换规则（例如 `{"order": "speed"}`）。插件格式见 `plugins/scene/shenyunsiling-4.json` 与设计文档第 4 节。
+
+`compare` 的第一处差异分三类：「不支持」（之前已有未实现的机制）、「规则偏差」（出手者、技能、目标或出手次数不同）、「数值偏差」（伤害不同）。先修第一处，后面的差异多半是连锁结果。
+
 ## 下一批完整战斗怎么采
 
 1. 同一关卡、同一阵容连续打 2–3 场，从进入战斗前开始抓，到结算出现后停止；每场另存文件。说明是否变更养成、英雄技、契约或布阵。
