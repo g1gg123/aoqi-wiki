@@ -12,6 +12,7 @@ DEFAULT_RULES = {
     "normal_gain": 50,           # 普攻后自身气势增加（待研究）
     "crit_factor": 1.96,         # 暴击倍率（近似，实测约 1.96 并另有常数项）
     "block_factor": 0.5,         # 格挡倍率（近似）
+    "combo_trigger": "self",     # 连携储备的触发：self 持有者自己出手后 / ally 己方任一精灵出手后（待验证）
 }
 
 RULE_STATUS = {
@@ -24,9 +25,16 @@ RULE_STATUS = {
     "选目标": "待研究",
     "技能选择与气势": "待研究",
     "命中暴击格挡概率": "待研究",
+    "连携上限": "社区说明（每个完整回合全阵最多 4 次，与官方词条一致），待验证",
+    "连携触发": "待验证（社区：持有者自己出手后；官方词条字面：己阵精灵出手后），由 combo_trigger 选择",
+    "额外回合时机": "部分验证（雷的大回合末额外回合追加在队尾；大回合初、完整回合后待验证）",
+    "状态叠加": "待验证（同名合并：叠层、次数相加、持续时间取长）",
+    "毁灭伤害": "待验证（不受增减伤，先扣灵盾）",
+    "死亡复生": "待验证（不出队、不触发击杀）",
 }
 
-_CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "target": ("front_same_row",)}
+_CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "target": ("front_same_row",),
+            "combo_trigger": ("self", "ally")}
 
 _NUMERIC = ("ult_threshold", "ult_cost", "normal_gain", "crit_factor", "block_factor")
 

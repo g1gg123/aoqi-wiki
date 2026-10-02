@@ -4,6 +4,7 @@ from aoqi_sim.engine import Engine, SimulationError
 from aoqi_sim.model import InputError
 from aoqi_sim.plugins import load_plugin
 from aoqi_sim.rules.judge import Judge
+from aoqi_sim.status import Status
 from tests.sim.simbuild import make_input, make_unit
 
 
@@ -331,3 +332,183 @@ def test_sync_unit_sets_values_and_revives():
     u = eng.units["1:2"]
     assert (u.hp, u.shield, u.vigour, u.alive) == (10, 5, 70, True)
     assert kinds({"log": eng.log}, "同步")[-1]["alive"] is True
+
+
+def _eng(units, **scene):
+    return Engine(make_input(units, **scene), {})
+
+
+def test_status_events_and_immunity():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    eng.add_status("0:1", Status("灵初被动", "t", params={"immune_tags": [["控制"]]}), "测试")
+    assert eng.add_status("0:1", Status("灵力枷锁", "t", tags=("控制",)), "测试") == "immune"
+    ev = [e for e in eng.log if e["type"] == "状态"]
+    assert [(e["name"], e["outcome"]) for e in ev] == [("灵初被动", "added"), ("灵力枷锁", "immune")]
+
+
+def test_counter_with_cap():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    eng.add_counter("0:1", "战意", 4, "t", cap=6)
+    eng.add_counter("0:1", "战意", 4, "t", cap=6)
+    assert eng.counter("0:1", "战意") == 6 and eng.counter("0:2", "战意") == 0
+
+
+def test_shield_heal_destroy():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    eng.add_shield("1:2", 300, "t")
+    eng.destroy("0:1", "1:2", 500, "t")
+    t = eng.units["1:2"]
+    assert (t.shield, t.hp) == (0, 800)
+    eng.heal("1:2", 1000, "t")
+    assert t.hp == 1000
+    hit = [e for e in eng.log if e["type"] == "伤害"][-1]
+    assert hit["damage_type"] == "毁灭" and hit["predicted"] == 500
+
+
+def test_revive_keeps_queue_and_skips_kill_hooks():
+    killed = load_plugin({"id": "k", "name": "k", "status": "待验证", "triggers": [
+        {"when": "击杀", "target": "行动者", "do": [{"effect": "改气势", "value": 7}]}]})
+    me, foe = make_unit(0, 1, 0, plugins=["k"]), make_unit(1, 2, 0, hp=100)
+    eng = Engine(make_input([me, foe]), {"k": killed})
+    eng.begin()
+    eng.begin_round(1)
+    eng.add_status("1:2", Status("死亡复生", "t", charges=1, params={"hp_rate": 0.5}), "t")
+    eng.strike("0:1", "1:2", 1.0, "t")
+    t = eng.units["1:2"]
+    assert t.alive and t.hp == 50 and "1:2" in eng.queue.queues[1]
+    assert eng.units["0:1"].vigour == 50          # 击杀钩子没有触发
+    assert not eng.statuses.has("1:2", "死亡复生")
+    assert [e["unit"] for e in eng.log if e["type"] == "复生"] == ["1:2"]
+
+
+def test_immune_and_fixed_damage():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0, hp=10 ** 6)])
+    eng.add_status("0:1", Status("固伤提升", "t", params={"value": 100}), "t")
+    assert eng.strike("0:1", "1:2", 2.0, "t") == 1000 + 200
+    eng.add_status("1:2", Status("免疫", "t", duration={"unit": "受击", "left": 1}), "t")
+    assert eng.strike("0:1", "1:2", 2.0, "t") == 0
+    assert not eng.statuses.has("1:2", "免疫")          # 受击一次后到期
+
+
+def test_vigour_down_immunity():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    eng.add_status("0:1", Status("免疫气势降低", "t"), "t")
+    eng.change_vigour("0:1", -30, "t")
+    eng.change_vigour("0:1", 20, "t")
+    assert eng.units["0:1"].vigour == 70
+
+
+def test_status_ticks_by_action_turn_round():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0, hp=100000)], max_rounds=1)
+    for unit in ("出手", "完整回合", "大回合"):
+        eng.add_status("0:1", Status("持续" + unit, "t", duration={"unit": unit, "left": 1}), "t")
+    eng.begin()
+    eng.begin_round(1)
+    u = eng.units["0:1"]
+    eng.execute(u, "normal", u.spec["skills"]["normal"])
+    assert eng.statuses.names("0:1") == ["持续完整回合", "持续大回合"]
+    eng.end_turn(0)
+    assert eng.statuses.names("0:1") == ["持续大回合"]
+    eng.end_round()
+    assert eng.statuses.names("0:1") == []
+
+
+def test_lingchu_passive_refills_vigour_from_round_two():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    eng.add_status("0:1", Status("灵初被动", "t"), "t")
+    eng.begin()
+    eng.begin_round(1)
+    assert eng.units["0:1"].vigour == 50
+    eng.begin_round(2)
+    assert eng.units["0:1"].vigour == 100
+
+
+def test_round_start_hook_sees_built_queue():
+    seen = []
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    orig = eng.fire
+
+    def spy(timing, **kw):
+        if timing == "大回合开始":
+            seen.append(eng.queue.snapshot())
+        return orig(timing, **kw)
+    eng.fire = spy
+    eng.begin_round(1)
+    assert seen == [{0: ["0:1"], 1: ["1:2"]}]
+
+
+def _granting(kind, when="出手后"):
+    return load_plugin({"id": "g", "name": "g", "status": "待验证", "triggers": [
+        {"when": when, "if": {"actor.is_owner": True}, "target": "自身", "do": [{"effect": "额外出手", "kind": kind}],
+         "limit": {"per_battle": 1}}]})
+
+
+@pytest.mark.skip(reason="依赖 Task 6 积木")
+def test_combo_extra_action_runs_after_actor():
+    me = make_unit(0, 1, 0, plugins=["g"])
+    eng = Engine(make_input([me, make_unit(1, 2, 0, hp=100000)], max_rounds=1), {"g": _granting("连击")})
+    acts = [e for e in eng.run()["log"] if e["type"] == "出手"]
+    assert [(a["actor"], a["extra"], a["from_queue"]) for a in acts] == [
+        ("0:1", None, True), ("0:1", "连击", False), ("1:2", None, True)]
+
+
+@pytest.mark.skip(reason="依赖 Task 6 积木")
+def test_combo_does_not_chain():
+    always = load_plugin({"id": "g", "name": "g", "status": "待验证", "triggers": [
+        {"when": "出手后", "if": {"actor.is_owner": True}, "target": "自身",
+         "do": [{"effect": "额外出手", "kind": "二段连击"}]}]})
+    me = make_unit(0, 1, 0, plugins=["g"])
+    eng = Engine(make_input([me, make_unit(1, 2, 0, hp=10 ** 7)], max_rounds=1), {"g": always})
+    acts = [e for e in eng.run()["log"] if e["type"] == "出手" and e["actor"] == "0:1"]
+    assert [a["extra"] for a in acts] == [None, "二段连击", "二段连击"]
+
+
+def test_combo_link_cap_four_per_turn():
+    eng = _eng([make_unit(0, i, i) for i in range(1, 7)] + [make_unit(1, 9, 0, hp=10 ** 7)],
+               rules={"combo_trigger": "ally"})
+    eng.begin()
+    eng.begin_round(1)
+    for i in range(1, 7):
+        eng.grant_extra_action("0:%d" % i, "连携", "t")
+    u = eng.units["0:1"]
+    eng.execute(u, "normal", u.spec["skills"]["normal"])
+    order = []
+    while eng.peek_extra()[0] is not None:
+        order.append(eng.take_extra())
+    assert order == [("0:1", "连携"), ("0:2", "连携"), ("0:3", "连携"), ("0:4", "连携")]
+    eng.end_turn(0)
+    assert eng.combo_used[0] == 0
+
+
+def test_combo_link_self_trigger_waits_for_owner():
+    eng = _eng([make_unit(0, 1, 0), make_unit(0, 2, 1), make_unit(1, 9, 0, hp=10 ** 7)])
+    eng.begin()
+    eng.begin_round(1)
+    eng.grant_extra_action("0:2", "连携", "t")
+    u = eng.units["0:1"]
+    eng.execute(u, "normal", u.spec["skills"]["normal"])
+    assert eng.peek_extra() == (None, None)
+    v = eng.units["0:2"]
+    eng.execute(v, "normal", v.spec["skills"]["normal"])
+    assert eng.peek_extra() == ("0:2", "连携")
+
+
+def test_extra_turn_timings():
+    eng = _eng([make_unit(0, 1, 0), make_unit(0, 2, 1), make_unit(1, 9, 0)])
+    eng.begin()
+    eng.begin_round(1)
+    eng.grant_extra_turn(1, "1:9", "大回合末", "t")
+    eng.grant_extra_turn(0, "0:2", "大回合初", "t")
+    assert eng.queue.snapshot() == {0: ["0:2", "0:1", "0:2"], 1: ["1:9", "1:9"]}
+    eng.grant_extra_turn(1, "1:9", "完整回合后", "t")
+    assert eng.queue.take_turn() == (1, "1:9") and eng.queue.extra is True
+
+
+@pytest.mark.skip(reason="依赖 Task 6 积木")
+def test_extra_turn_from_queue_flag_in_run():
+    g = load_plugin({"id": "g", "name": "g", "status": "待验证", "triggers": [
+        {"when": "大回合开始", "target": "自身", "do": [{"effect": "额外回合", "when": "大回合末"}]}]})
+    me = make_unit(0, 1, 0, plugins=["g"])
+    acts = [e for e in Engine(make_input([me, make_unit(1, 2, 0, hp=10 ** 7)], max_rounds=1), {"g": g}).run()["log"]
+            if e["type"] == "出手"]
+    assert [a["actor"] for a in acts] == ["0:1", "1:2", "0:1"]

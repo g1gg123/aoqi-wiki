@@ -672,7 +672,7 @@ def test_revive_keeps_queue_and_skips_kill_hooks():
 
 
 def test_immune_and_fixed_damage():
-    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0, hp=10 ** 6)])
     eng.add_status("0:1", Status("固伤提升", "t", params={"value": 100}), "t")
     assert eng.strike("0:1", "1:2", 2.0, "t") == 1000 + 200
     eng.add_status("1:2", Status("免疫", "t", duration={"unit": "受击", "left": 1}), "t")

@@ -17,6 +17,7 @@ from .rules.hit import hit_damage
 from .rules.judge import Judge
 from .rules.order import TurnQueue, first_side, queue_members
 from .rules.target import pick_single
+from .status import Status, StatusBook
 
 MAX_EVENTS = 20000
 MAX_DEPTH = 30
@@ -85,6 +86,12 @@ class Engine(object):
         for team in (0, 1):
             for name, r in scene["resources"][str(team)].items():
                 self.resources[team][name] = {"value": r.get("value", 0), "max": r.get("max")}
+        self.statuses = StatusBook()
+        self.unit_counters = defaultdict(int)     # (uid, 名称) → 计数：战意、龙魂等
+        self.current_kind = None                  # 当前（最近一次）出手的技能类别
+        self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
+        self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
+        self.acting_extra = None                  # 正在执行的额外出手类型
         self.bindings = self._bind(plugins)
         self.counters = defaultdict(int)
         self.round = 0
@@ -132,19 +139,39 @@ class Engine(object):
         self.fire("开战")
 
     def begin_round(self, n):
-        """大回合开始：触发钩子后按存活单位建队，返回先手方。"""
+        """大回合开始：按存活单位建队，灵初被动回满气势，再触发钩子（钩子可以改队列）。返回先手方。"""
         self.round = n
         self._emit({"type": "大回合开始"})
-        self.fire("大回合开始")
+        for u in self.units.values():
+            self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
         speed = {t: sum(u.speed or 0 for u in self.units.values()
                         if u.team == t and u.alive and u.spec["relation"] is None) for t in (0, 1)}
         first = first_side(speed, self.rules["first"], self.input["scene"]["challenger"])
         self.queue.start_round(queue_members(self.units.values()), self.rules["order"], first)
+        if n > 1:                                # 灵初被动：大回合开始时回满气势（第 1 个大回合除外）
+            for u in sorted(self.units.values(), key=lambda x: (x.team, x.slot, x.uid)):
+                if u.alive and self.statuses.has(u.uid, "灵初被动") and u.vigour < self.rules["ult_threshold"]:
+                    self.change_vigour(u.uid, self.rules["ult_threshold"] - u.vigour, "灵初被动")
+        self.fire("大回合开始")
         return first
 
     def end_round(self):
         self._emit({"type": "大回合结束"})
         self.fire("大回合结束")
+        for uid in sorted(self.units):
+            self._tick(uid, "大回合")
+
+    def end_turn(self, side):
+        """一方的一个完整回合结束：钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
+        self.fire("完整回合结束", event_team=side)
+        for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
+            if u.team == side:
+                self._tick(u.uid, "完整回合")
+        self.combo_used[side] = 0
+
+    def _tick(self, uid, unit):
+        for name in self.statuses.tick(uid, unit):
+            self._emit({"type": "状态结束", "unit": uid, "name": name})
 
     def _play_round(self, n):
         self.begin_round(n)
@@ -155,23 +182,43 @@ class Engine(object):
             self.turn = self.queue.turns[side]
             u = self.units[uid]
             if u.alive:
-                self._act(u, from_queue=True)
-            self.fire("完整回合结束", event_team=side)    # 本方一个回合结束
+                self._act(u, from_queue=not self.queue.extra)
+                self._drain_extra()
+            self.end_turn(side)                   # 本方一个回合结束
         self.end_round()
         self._check_end()
 
-    def _act(self, u, from_queue=False):
-        kind = choose_skill(u.vigour, u.spec["skills"], self.rules)
-        self.execute(u, kind, u.spec["skills"][kind], from_queue=from_queue)
+    def _drain_extra(self):
+        """依次执行本次出手后排队的额外出手（连击、连携），其中再排入的也一并执行。"""
+        while self.pending_extra:
+            uid, kind = self.take_extra()
+            u = self.units[uid]
+            if u.alive:
+                self._act(u, extra=kind)
 
-    def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False):
+    def _act(self, u, from_queue=False, extra=None):
+        kind = choose_skill(u.vigour, u.spec["skills"], self.rules)
+        self.execute(u, kind, u.spec["skills"][kind], from_queue=from_queue, extra=extra)
+
+    def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None):
         """执行一次出手，返回每段预测伤害（算不出时为 None）。
 
         kind：normal / ultimate / other（other 不结算基础气势）。targets 为 None 时由选目标规则决定；
         judgments、applied 与 targets 一一对应，只供重放使用（判定与实际扣除取自战报）。
+        extra：额外出手的类型（连击、二段连击、连携），常规出手为 None。
         """
+        prev, self.acting_extra = self.acting_extra, extra
+        try:
+            return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra)
+        finally:
+            self.acting_extra = prev
+
+    def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra):
+        self.current_kind = kind
+        if kind == "ultimate":
+            self.unit_counters[(u.uid, "本大回合超杀次数")] += 1
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour,
-                    "from_queue": from_queue})
+                    "from_queue": from_queue, "extra": extra})
         self.fire("出手前", actor=u)
         predicted = []
         if not u.alive:                          # 出手前钩子里被打死：不再选目标、不结算气势、不触发「出手后」
@@ -194,12 +241,70 @@ class Engine(object):
                 return predicted
         target = self.units[targets[0]] if targets else None
         self.fire("出手后", actor=u, target=target)   # 设计 3.2：钩子「出手后」→ 气势变化
-        if not u.alive or kind not in ("normal", "ultimate"):
-            return predicted
-        before = u.vigour
-        u.vigour = vigour_after(u.vigour, kind, self.rules)
-        self._emit({"type": "气势", "unit": u.uid, "before": before, "after": u.vigour, "source": "出手"})
+        if u.alive and kind in ("normal", "ultimate"):
+            before = u.vigour
+            u.vigour = vigour_after(u.vigour, kind, self.rules)
+            self._emit({"type": "气势", "unit": u.uid, "before": before, "after": u.vigour, "source": "出手"})
+        if u.alive:
+            self._tick(u.uid, "出手")
+            self._trigger_links(u)
         return predicted
+
+    # ---- 额外出手与额外完整回合 ----
+    def grant_extra_action(self, uid, kind, source):
+        """连击/二段连击：本次出手后立即再出手（连续出手中不叠加）；连携：加一次连携储备。"""
+        if kind in ("连击", "二段连击"):
+            pending = [k for x, k in self.pending_extra if x == uid and k in ("连击", "二段连击")]
+            if self.acting_extra in ("连击", "二段连击") or pending:
+                self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind,
+                            "note": "连续出手时连击无法叠加", "source": source})
+                return
+            n = 2 if kind == "二段连击" else 1
+            self.pending_extra = [(uid, kind)] * n + self.pending_extra
+            self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind, "source": source})
+        elif kind == "连携":
+            self.add_status(uid, Status("连携储备", source, charges=1), source)
+        else:
+            self.unsupported("未知的额外出手类型 %s" % kind, source)
+
+    def _trigger_links(self, actor):
+        """出手结束后结算连携储备：按格子编号，每个完整回合全阵最多 4 次（待验证）。"""
+        if self.rules["combo_trigger"] == "self":
+            holders = [actor]
+        else:
+            holders = sorted((u for u in self.units.values() if u.team == actor.team), key=lambda u: (u.slot, u.uid))
+        for u in holders:
+            if not u.alive or not self.statuses.has(u.uid, "连携储备"):
+                continue
+            if self.combo_used[u.team] >= 4:
+                self._emit({"type": "效果", "effect": "额外出手", "unit": u.uid, "kind": "连携",
+                            "note": "本完整回合连携已达 4 次", "source": "连携储备"})
+                break
+            self.consume_status(u.uid, "连携储备", "连携")
+            self.combo_used[u.team] += 1
+            self.pending_extra.append((u.uid, "连携"))
+
+    def peek_extra(self):
+        return self.pending_extra[0] if self.pending_extra else (None, None)
+
+    def take_extra(self):
+        return self.pending_extra.pop(0) if self.pending_extra else (None, None)
+
+    def clear_extra(self):
+        self.pending_extra = []
+
+    def grant_extra_turn(self, team, uid, when, source):
+        """额外完整回合：大回合初插到队首，完整回合后立即开始，大回合末追加到队尾。"""
+        if when == "大回合初":
+            self.queue.push_front(team, uid)
+        elif when == "完整回合后":
+            self.queue.grant_now(team, uid)
+        elif when == "大回合末":
+            self.queue.append(team, uid)
+        else:
+            self.unsupported("未知的额外回合时机 %s" % when, source)
+            return
+        self._emit({"type": "效果", "effect": "额外回合", "unit": uid, "team": team, "when": when, "source": source})
 
     # ---- 积木调用的引擎接口 ----
     def _predict(self, a, t, multiplier, source, judgment):
@@ -223,7 +328,7 @@ class Engine(object):
         return value, notes, kind, j
 
     def strike(self, actor_uid, target_uid, multiplier, source, judgment=None, applied_value=None):
-        """一段伤害，返回引擎算出的伤害（算不出时为 None）。applied_value 不为 None 时按它扣血（重放用）。"""
+        """一段直接伤害，返回引擎算出的伤害（算不出时为 None）。applied_value 不为 None 时按它扣血（重放用）。"""
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
             return None
@@ -231,6 +336,13 @@ class Engine(object):
             value, notes, kind, j = None, [], None, None
         else:
             value, notes, kind, j = self._predict(a, t, multiplier, source, judgment)
+            if value is not None:
+                fixed = self.statuses.get(actor_uid, "固伤提升")
+                if fixed is not None:            # 固伤提升：伤害增加「攻击倍率 × ARG」
+                    extra = multiplier * fixed.params.get("value", 0)
+                    value, notes = value + extra, list(notes) + ["固伤提升 %s" % extra]
+                if self.statuses.has(target_uid, "免疫"):
+                    value, notes = 0, list(notes) + ["免疫攻击伤害"]
         if value is None and applied_value is None:
             return None
         if j is None:
@@ -240,23 +352,93 @@ class Engine(object):
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
             return value
         dealt = value if applied_value is None else applied_value
+        self._apply_damage(a, t, dealt, source, {"predicted": value, "critical": j["critical"], "block": j["block"],
+                                                 "injected": j["injected"], "kind": kind, "notes": notes,
+                                                 "damage_type": "直接"})
+        self._tick(target_uid, "受击")
+        self.fire("受击后", actor=a, target=t)
+        self._check_end()
+        return value
+
+    def destroy(self, actor_uid, target_uid, value, source):
+        """毁灭伤害：不经过伤害公式与增减伤，先扣灵盾再扣生命（待验证）。"""
+        a, t = self.units[actor_uid], self.units[target_uid]
+        if not t.alive:
+            return
+        self._apply_damage(a, t, value, source, {"predicted": value, "critical": False, "block": False,
+                                                 "injected": False, "kind": None, "notes": [],
+                                                 "damage_type": "毁灭"})
+        self._check_end()
+
+    def _apply_damage(self, a, t, dealt, source, info):
+        """扣灵盾、扣生命并立即结算死亡（死亡复生在这里生效），嵌套反击不会留下 hp=0 却存活。"""
         absorbed = min(t.shield, dealt)
         t.shield -= absorbed
         t.hp = max(0, t.hp - (dealt - absorbed))
-        self._emit({"type": "伤害", "actor": actor_uid, "target": target_uid, "source": source, "value": dealt,
-                    "predicted": value, "shield_damage": absorbed, "hp_damage": dealt - absorbed,
-                    "critical": j["critical"], "block": j["block"], "injected": j["injected"], "kind": kind,
-                    "notes": notes, "hp_after": t.hp})
-        if t.hp <= 0 and t.alive:                # 死亡在本函数内立即结算，嵌套反击不会留下 hp=0 却存活
-            t.alive = False
-            self.queue.remove(target_uid)
-            self._emit({"type": "死亡", "unit": target_uid, "by": actor_uid})
-            self.fire("击杀", actor=a, target=t)
-            if not t.died_once:
-                t.died_once = True
-                self.fire("首次死亡", actor=a, target=t)
-        self._check_end()
-        return value
+        self._emit(dict(info, type="伤害", actor=a.uid, target=t.uid, source=source, value=dealt,
+                        shield_damage=absorbed, hp_damage=dealt - absorbed, hp_after=t.hp))
+        if t.hp > 0 or not t.alive:
+            return
+        revive = self.statuses.get(t.uid, "死亡复生")
+        if revive is not None:                   # 死亡复生：不出队、不触发击杀与首次死亡（待验证）
+            base = revive.params.get("base_hp") or self.base_hp(t.uid)
+            t.hp = min(t.max_hp, math.floor(base * revive.params.get("hp_rate", 0)))
+            self.statuses.consume(t.uid, "死亡复生")
+            if t.hp > 0:
+                self._emit({"type": "复生", "unit": t.uid, "hp": t.hp, "source": revive.source})
+                return
+        t.alive = False
+        self.queue.remove(t.uid)
+        self._emit({"type": "死亡", "unit": t.uid, "by": a.uid})
+        self.fire("击杀", actor=a, target=t)
+        if not t.died_once:
+            t.died_once = True
+            self.fire("首次死亡", actor=a, target=t)
+
+    def base_hp(self, uid):
+        """基础生命值上限：面板生命（技能文字的「基础生命值上限」），没有面板时用开战生命上限。"""
+        u = self.units[uid]
+        return u.panel.get("生命") or u.max_hp
+
+    def add_status(self, uid, status, source):
+        outcome, by = self.statuses.add(uid, status)
+        self._emit({"type": "状态", "unit": uid, "name": status.name, "outcome": outcome, "by": by,
+                    "source": source})
+        return outcome
+
+    def consume_status(self, uid, name, source, n=1):
+        if self.statuses.consume(uid, name, n):
+            self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
+
+    def remove_status(self, uid, name, source):
+        if self.statuses.remove(uid, name) is not None:
+            self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
+
+    def counter(self, uid, name):
+        return self.unit_counters[(uid, name)]
+
+    def add_counter(self, uid, name, delta, source, cap=None):
+        before = self.unit_counters[(uid, name)]
+        value = max(0, before + delta)
+        if cap is not None:
+            value = min(value, cap)
+        self.unit_counters[(uid, name)] = value
+        self._emit({"type": "计数", "unit": uid, "name": name, "before": before, "after": value, "source": source})
+
+    def add_shield(self, uid, value, source):
+        u = self.units[uid]
+        if not u.alive or value <= 0:
+            return
+        u.shield += value
+        self._emit({"type": "灵盾", "unit": uid, "value": value, "after": u.shield, "source": source})
+
+    def heal(self, uid, value, source):
+        u = self.units[uid]
+        if not u.alive or value <= 0:
+            return
+        before = u.hp
+        u.hp = min(u.max_hp, u.hp + value)
+        self._emit({"type": "回血", "unit": uid, "before": before, "after": u.hp, "source": source})
 
     def sync_unit(self, uid, hp=None, shield=None, vigour=None):
         """按给定值设置单位状态（重放同步用）。生命大于 0 视为存活，包括复活。"""
@@ -281,6 +463,9 @@ class Engine(object):
 
     def change_vigour(self, uid, delta, source):
         u = self.units[uid]
+        if delta < 0 and self.statuses.has(uid, "免疫气势降低"):
+            self._emit({"type": "免疫", "unit": uid, "what": "气势降低", "source": source})
+            return
         before = u.vigour
         u.vigour = max(0, u.vigour + delta)
         self._emit({"type": "气势", "unit": uid, "before": before, "after": u.vigour, "source": source})

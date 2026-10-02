@@ -9,7 +9,7 @@ import os
 
 from .effects import NEEDS_TARGET, PluginError, validate_effect
 
-TIMINGS = ("开战", "大回合开始", "出手前", "受击", "击杀", "首次死亡", "出手后", "完整回合结束", "大回合结束")
+TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击杀", "首次死亡", "出手后", "完整回合结束", "大回合结束")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "target.is_owner")
