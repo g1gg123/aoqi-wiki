@@ -1,12 +1,12 @@
 """对照模式：把战报判定注入引擎，再逐条比较模拟与战报，找出第一处差异。
 
 受检项（checked_fields）：出手者、技能、每次出手的全部直接伤害目标与数值，按记录顺序逐项比较。
-尚未比较（unchecked_fields）：回合号与小回合号、气势、护盾、死亡、状态与增益，以及没有伤害字段的目标记录。
+尚未比较（unchecked_fields）：大回合号与本方回合序号、气势、护盾、死亡、状态与增益，以及没有伤害字段的目标记录。
 """
 from .model import uid_of
 
 CHECKED_FIELDS = ["出手者", "技能", "全部直接伤害目标（按记录顺序）", "全部直接伤害数值"]
-UNCHECKED_FIELDS = ["回合号与小回合号", "气势", "护盾状态", "死亡", "状态与增益", "没有伤害字段的目标记录"]
+UNCHECKED_FIELDS = ["大回合号与本方回合序号", "气势", "护盾状态", "死亡", "状态与增益", "没有伤害字段的目标记录"]
 
 
 def report_actions(battle):
@@ -26,7 +26,8 @@ def report_actions(battle):
                          "critical": bool(t.get("critical")), "block": bool(t.get("block"))})
         out.append({"index": a.get("index"), "actor": uid_of(src["team_id"], src["fighter_id"]),
                     "skill_id": a.get("skill_id"), "round": a.get("reported_round_number"),
-                    "small_round": a.get("reported_player_round_number"), "hits": hits})
+                    "turn": a.get("reported_player_round_number"), "from_queue": bool(a.get("from_normal_queue")),
+                    "hits": hits})
     return out
 
 
@@ -41,16 +42,12 @@ def injected_judgements(battle):
 
 
 def regular_sequence(battle):
-    """每个 (大回合, 小回合) 中各方第一个出手者，用于研究常规出手顺序（不含同一小回合内的额外出手）。"""
-    seen, out = set(), []
-    for act in report_actions(battle):
-        team = int(act["actor"].split(":")[0])
-        key = (act["round"], act["small_round"], team)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append((act["round"], act["small_round"], team, act["actor"]))
-    return out
+    """全部常规出手（战报 fbs 为 true）的（大回合、本方回合序号、阵营、出手者）。
+
+    pr 是每方累计回合序号，不是双方共用的小回合；额外出手不计入。
+    """
+    return [(a["round"], a["turn"], int(a["actor"].split(":")[0]), a["actor"])
+            for a in report_actions(battle) if a["from_queue"]]
 
 
 def _sim_actions(log):

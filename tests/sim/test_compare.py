@@ -4,9 +4,9 @@ from aoqi_sim.rules.judge import Judge
 from tests.sim.simbuild import make_input, make_unit
 
 
-def act(index, actor, skill, target, value, rn=1, prn=1, critical=False, block=False):
+def act(index, actor, skill, target, value, rn=1, prn=1, critical=False, block=False, regular=True):
     return {"index": index, "kind": "skill", "skill_id": skill, "reported_round_number": rn,
-            "reported_player_round_number": prn,
+            "reported_player_round_number": prn, "from_normal_queue": regular,
             "source": {"team_id": actor[0], "fighter_id": actor[1]},
             "targets": [{"team_id": target[0], "fighter_id": target[1], "critical": critical, "block": block,
                          "raw": {"tn": {"att_hps": str(-value), "att_shps": "0"}}},
@@ -69,10 +69,11 @@ def test_compare_marks_unsupported_before_difference():
     assert out["first_unsupported"]["message"] == "技能 101 的伤害倍率未知"
 
 
-def test_regular_sequence_takes_first_actor_per_side():
-    report = {"actions": [act(1, (0, 1), 101, (1, 2), 1, prn=1), act(2, (0, 3), 103, (1, 2), 1, prn=1),
+def test_regular_sequence_keeps_only_regular_actions():
+    report = {"actions": [act(1, (0, 1), 101, (1, 2), 1, prn=1), act(2, (0, 3), 103, (1, 2), 1, prn=1, regular=False),
                           act(3, (1, 2), 102, (0, 1), 1, prn=1), act(4, (0, 3), 103, (1, 2), 1, prn=2)]}
     assert regular_sequence(report) == [(1, 1, 0, "0:1"), (1, 1, 1, "1:2"), (1, 2, 0, "0:3")]
+    assert report_actions(report)[1]["from_queue"] is False and report_actions(report)[0]["turn"] == 1
 
 
 def hits_act(index, actor, skill, hits, rn=1, prn=1):
