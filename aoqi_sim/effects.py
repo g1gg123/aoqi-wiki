@@ -28,6 +28,8 @@ def validate_effect(d, where):
     if not isinstance(d, dict) or "effect" not in d:
         raise PluginError("%s 缺少 effect" % where)
     name = d["effect"]
+    if not isinstance(name, str):
+        raise PluginError("%s：effect 应为字符串" % where)
     if name in PLANNED:
         return dict(d)
     spec = IMPLEMENTED.get(name)
@@ -52,7 +54,7 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为数值" % where)
     if kind == "str" and not (isinstance(v, str) and v):
         raise PluginError("%s 应为非空字符串" % where)
-    if kind == "stat" and v not in STAT_GROUPS:
+    if kind == "stat" and not (isinstance(v, str) and v in STAT_GROUPS):
         raise PluginError("%s：属性应为 %s 之一" % (where, "、".join(STAT_GROUPS)))
     if kind == "mode" and v not in ("flat", "rate"):
         raise PluginError("%s 应为 flat 或 rate" % where)

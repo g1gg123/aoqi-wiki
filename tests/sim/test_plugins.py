@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -110,3 +111,38 @@ def test_apply_effect_dispatches():
 def test_example_scene_plugin_is_valid():
     plugins = load_dir("plugins")
     assert "scene.shenyunsiling-4" in plugins
+
+
+@pytest.mark.parametrize("trigger, message", [
+    ({"if": ["a"]}, "if 应为对象"),
+    ({"if": []}, "if 应为对象"),
+    ({"if": False}, "if 应为对象"),
+    ({"if": 0}, "if 应为对象"),
+    ({"filter": "x"}, "filter 应为对象"),
+    ({"filter": []}, "filter 应为对象"),
+    ({"limit": ["a"]}, "limit 应为对象"),
+    ({"limit": {"per_round": True}}, "limit 应为"),
+    ({"do": [{"effect": ["a"]}]}, "effect 应为字符串"),
+    ({"do": [{"effect": "属性加成", "stat": ["双攻"], "value": 1}]}, "属性应为"),
+    ({"do": [{"effect": "属性加成", "stat": {"a": 1}, "value": 1}]}, "属性应为"),
+])
+def test_load_plugin_type_errors_report_location(trigger, message):
+    with pytest.raises(PluginError, match=re.escape(message)) as e:
+        load_plugin(plugin(**trigger), "F")
+    assert "F" in str(e.value) and "triggers[0]" in str(e.value)
+
+
+@pytest.mark.parametrize("field, value, message", [
+    ("id", ["a"], "id 应为非空字符串"),
+    ("id", "", "id 应为非空字符串"),
+    ("name", 5, "name 应为非空字符串"),
+    ("source", "abc", "source 应为对象"),
+    ("source", [], "source 应为对象"),
+    ("note", 1, "note 应为字符串"),
+])
+def test_load_plugin_meta_type_errors(field, value, message):
+    data = plugin()
+    data[field] = value
+    with pytest.raises(PluginError, match=re.escape(message)) as e:
+        load_plugin(data, "F")
+    assert "F" in str(e.value)

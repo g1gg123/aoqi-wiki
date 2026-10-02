@@ -28,6 +28,13 @@ def load_plugin(data, where="插件"):
     extra = sorted(set(data) - set(_PLUGIN_KEYS))
     if extra:
         raise PluginError("%s 有未知字段：%s" % (where, "、".join(extra)))
+    for key in ("id", "name"):
+        if not (isinstance(data[key], str) and data[key]):
+            raise PluginError("%s：%s 应为非空字符串" % (where, key))
+    if "source" in data and not isinstance(data["source"], dict):
+        raise PluginError("%s：source 应为对象" % where)
+    if "note" in data and not isinstance(data["note"], str):
+        raise PluginError("%s：note 应为字符串" % where)
     if data["status"] not in STATUSES:
         raise PluginError("%s：status 应为 %s 之一" % (where, "、".join(STATUSES)))
     triggers = data["triggers"]
@@ -47,7 +54,10 @@ def _check_trigger(t, where):
         raise PluginError("%s 有未知字段：%s" % (where, "、".join(extra)))
     if t.get("when") not in TIMINGS:
         raise PluginError("%s：未知时机 %r" % (where, t.get("when")))
-    cond = t.get("if") or {}
+    for key in ("if", "filter", "limit"):
+        if key in t and not isinstance(t[key], dict):
+            raise PluginError("%s：%s 应为对象" % (where, key))
+    cond = t.get("if", {})
     for key, value in cond.items():
         if key not in CONDITIONS:
             raise PluginError("%s：未知条件 %s" % (where, key))
@@ -60,7 +70,7 @@ def _check_trigger(t, where):
     target = t.get("target")
     if target is not None and target not in SELECTORS:
         raise PluginError("%s：未知选择器 %r" % (where, target))
-    filt = t.get("filter") or {}
+    filt = t.get("filter", {})
     for key, value in filt.items():
         if key not in FILTERS or not isinstance(value, str):
             raise PluginError("%s：未知筛选 %s" % (where, key))
@@ -74,7 +84,8 @@ def _check_trigger(t, where):
     limit = t.get("limit")
     if limit is not None:
         ok = (isinstance(limit, dict) and len(limit) == 1 and list(limit)[0] in ("per_battle", "per_round")
-              and isinstance(list(limit.values())[0], int) and list(limit.values())[0] >= 1)
+              and isinstance(list(limit.values())[0], int) and not isinstance(list(limit.values())[0], bool)
+              and list(limit.values())[0] >= 1)
         if not ok:
             raise PluginError("%s：limit 应为 {per_battle: 正整数} 或 {per_round: 正整数}" % where)
     return {"when": t["when"], "if": dict(cond), "target": target, "filter": dict(filt), "do": effects,
