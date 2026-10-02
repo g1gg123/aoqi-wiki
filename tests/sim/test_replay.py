@@ -1,0 +1,121 @@
+"""逐步重放：合成战报验证每个检查模块的一致、差异与跳过。"""
+import copy
+
+from aoqi_sim.plugins import load_plugin
+from aoqi_sim.replay import replay
+from tests.sim.simbuild import make_input, make_unit
+
+
+def rec(index, actor, skill, hits=(), rnd=1, turn=1, regular=True, queues=None, avg=100, ahp=None):
+    """一条精灵出手。hits：[((队, 单位), 伤害, 受击后生命)]；queues：出手后队列 {队: [单位 id]}。"""
+    targets = [{"kind": "fighter", "team_id": t, "fighter_id": f, "critical": False, "block": False,
+                "raw": {"tn": {"att_hps": str(-v), "att_shps": "0", "ahp": hp}}} for (t, f), v, hp in hits]
+    qa = None
+    if queues is not None:
+        qa = [{"side": "left", "team_id": 0, "fighter_ids": list(queues.get(0, []))},
+              {"side": "right", "team_id": 1, "fighter_ids": list(queues.get(1, []))}]
+    cn = {"avg": avg}
+    if ahp is not None:
+        cn["ahp"] = ahp
+    return {"index": index, "path": "$/fr/0/rl/%d" % index, "kind": "skill", "skill_id": skill,
+            "source": {"team_id": actor[0], "fighter_id": actor[1]},
+            "reported_round_number": rnd, "reported_player_round_number": turn,
+            "from_normal_queue": regular, "queue_after": qa, "targets": targets, "raw": {"cn": cn}}
+
+
+def units():
+    return [make_unit(0, 1, 0), make_unit(0, 3, 1), make_unit(1, 2, 0, hp=10 ** 6)]
+
+
+def battle(records):
+    return {"battle_id": "synthetic", "team_speeds": [{"team_id": 0, "sp": 200}, {"team_id": 1, "sp": 100}],
+            "actions": records}
+
+
+def good_records():
+    return [rec(1, (0, 1), 101, [((1, 2), 500, 999500)], turn=1, queues={0: [3], 1: [2]}),
+            rec(2, (1, 2), 102, [((0, 1), 500, 500)], turn=1, queues={0: [3], 1: []}),
+            rec(3, (0, 3), 103, [((1, 2), 500, 999000)], turn=2, queues={0: [], 1: []})]
+
+
+def by_key(result):
+    return {c["key"]: c for c in result["checks"]}
+
+
+def test_all_modules_match_on_a_consistent_battle():
+    out = replay(make_input(units()), battle(good_records()), {})
+    c = by_key(out)
+    assert (c["queue_init"]["checked"], c["queue_init"]["matched"]) == (2, 2)
+    assert (c["first_side"]["checked"], c["first_side"]["matched"]) == (1, 1)
+    assert (c["turn_side"]["checked"], c["turn_side"]["matched"]) == (2, 2)
+    assert (c["regular_actor"]["checked"], c["regular_actor"]["matched"]) == (2, 2)
+    assert c["regular_actor"]["skipped"] == {"大回合首次出手（队列由本条还原）": 1}
+    for key in ("skill_choice", "target", "damage_single", "vigour"):
+        assert (c[key]["checked"], c[key]["matched"]) == (3, 3), key
+    assert out["unexplained_count"] == 0 and out["diagnostics"] == []
+    assert out["status"] == "诊断（对照模式）"
+
+
+def test_damage_and_vigour_differences_are_listed():
+    records = good_records()
+    records[2]["targets"][0]["raw"]["tn"]["att_hps"] = "-499"
+    records[1]["raw"]["cn"]["avg"] = 0
+    c = by_key(replay(make_input(units()), battle(records), {}))
+    assert c["damage_single"]["matched"] == 2
+    d = c["damage_single"]["differences"][0]
+    assert (d["record"], d["expected"], d["predicted"], d["target"]) == (3, 499, 500, "1:2")
+    assert c["vigour"]["differences"][0]["record"] == 2 and c["vigour"]["differences"][0]["expected"] == 0
+
+
+def test_later_records_do_not_change_earlier_predictions():
+    records = good_records()
+    records[2]["targets"][0]["raw"]["tn"]["att_hps"] = "-1"
+    records[2]["raw"]["cn"]["avg"] = 999
+    out = replay(make_input(units()), battle(records), {})
+    diffs = [d for c in out["checks"] for d in c["differences"]]
+    assert diffs and all(d["record"] == 3 for d in diffs)
+
+
+def test_unexplained_queue_change_is_reported():
+    records = good_records()
+    records[1]["queue_after"][0]["fighter_ids"] = []          # 0:3 中途出队，既不是出手也不是死亡
+    out = replay(make_input(units()), battle(records[:2]), {})
+    assert out["unexplained_count"] == 1
+    change = out["unexplained_queue_changes"][0]
+    assert change["record"] == 2 and change["removed"] == ["0:3"] and change["added"] == []
+
+
+def test_missing_enemy_panel_only_skips_damage():
+    enemy = make_unit(1, 2, 0, panel=None, initial={"max_hp": 10 ** 6, "hp": 10 ** 6, "vigour": 0})
+    data = make_input([make_unit(0, 1, 0), make_unit(0, 3, 1), enemy], stop_on_unsupported=True)
+    c = by_key(replay(data, battle(good_records()), {}))
+    assert c["damage_single"]["checked"] == 0 and c["damage_single"]["skipped"] == {"缺少面板": 3}
+    assert c["target"]["matched"] == 3 and c["turn_side"]["matched"] == 2
+    assert c["first_side"]["skipped"] == {"有主体单位缺少速度面板": 1}
+
+
+def test_kill_hooks_follow_the_report_not_the_prediction():
+    p = load_plugin({"id": "scene.kill", "name": "击杀加攻", "status": "待验证", "triggers": [
+        {"when": "击杀", "target": "己阵全体", "do": [{"effect": "属性加成", "stat": "双攻", "value": 100}]}]})
+    enemy = make_unit(1, 2, 0, initial={"max_hp": 1000, "hp": 300, "vigour": 0})
+    data = make_input([make_unit(0, 1, 0, plugins=["scene.kill"]), enemy])
+    records = [rec(1, (0, 1), 101, [((1, 2), 100, 200)], queues={0: [], 1: [2]})]
+    out = replay(data, battle(records), {"scene.kill": p})
+    assert not [e for e in out["log"] if e["type"] in ("死亡", "效果")]
+    assert by_key(out)["damage_single"]["differences"][0]["predicted"] == 500
+
+
+def test_unknown_units_are_diagnosed_without_crash():
+    records = good_records()
+    records[0]["targets"].append({"kind": "fighter", "team_id": 1, "fighter_id": 77, "critical": False,
+                                  "block": False, "raw": {"tn": {"att_hps": "-5", "ahp": 10}}})
+    records.append(rec(4, (1, 88), 999, [], turn=2, regular=False, queues={0: [], 1: []}))
+    out = replay(make_input(units()), battle(records), {})
+    assert any("1:77" in d for d in out["diagnostics"]) and any("1:88" in d for d in out["diagnostics"])
+
+
+def test_input_is_not_modified():
+    data = make_input(units(), stop_on_unsupported=True)
+    before = copy.deepcopy(data)
+    replay(data, battle(good_records()), {})
+    assert data == before

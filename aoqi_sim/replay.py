@@ -1,0 +1,260 @@
+"""逐步重放（对照模式）：按战报顺序逐条推进引擎。
+
+每条精灵出手：先让各规则模块预测（只用此前同步得到的状态，不读后续记录），再按战报执行
+（技能、伤害目标、判定、实际伤害都取自战报），比较后把生命、灵盾、气势和队列同步回战报值。
+结果是诊断，不是独立预测。设计见 docs/superpowers/specs/2026-10-02-battle-replay-design.md。
+"""
+import copy
+from collections import Counter
+
+from .engine import Engine
+from .model import uid_of
+from .rules.choice import choose_skill
+from .rules.target import pick_single
+
+CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
+          ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
+          ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"), ("vigour", "气势"))
+MAX_DIFFS = 20
+
+
+class _Check(object):
+    def __init__(self, key, name):
+        self.key, self.name = key, name
+        self.checked, self.matched, self.skipped, self.diffs = 0, 0, {}, []
+
+    def skip(self, reason):
+        self.skipped[reason] = self.skipped.get(reason, 0) + 1
+
+    def check(self, ok, ctx, expected, predicted, **extra):
+        self.checked += 1
+        if ok:
+            self.matched += 1
+        elif len(self.diffs) < MAX_DIFFS:
+            self.diffs.append(dict(ctx, expected=expected, predicted=predicted, **extra))
+
+    def result(self):
+        return {"key": self.key, "name": self.name, "checked": self.checked, "matched": self.matched,
+                "skipped": dict(self.skipped), "differences": list(self.diffs)}
+
+
+def _num(v):
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _queues(rec):
+    """queue_after → {阵营: [uid]}；缺字段或队伍对应未知时返回 None。"""
+    qa = rec.get("queue_after")
+    if not qa:
+        return None
+    out = {}
+    for side in qa:
+        if side.get("team_id") not in (0, 1):
+            return None
+        out[side["team_id"]] = [uid_of(side["team_id"], f) for f in side.get("fighter_ids") or []]
+    if set(out) != {0, 1}:
+        return None
+    return out
+
+
+def _sync(eng, uid, numbers, diagnostics, where):
+    if uid not in eng.units:
+        diagnostics.append("%s：单位 %s 不在输入中，跳过同步" % (where, uid))
+        return
+    eng.sync_unit(uid, hp=_num(numbers.get("ahp")), shield=_num(numbers.get("ashp")),
+                  vigour=_num(numbers.get("avg")))
+
+
+def _sync_targets(eng, rec, diagnostics, where):
+    for t in rec.get("targets") or []:
+        if t.get("kind", "fighter") != "fighter":
+            continue
+        _sync(eng, uid_of(t["team_id"], t["fighter_id"]), (t.get("raw") or {}).get("tn") or {},
+              diagnostics, where)
+
+
+def _hits(rec, eng, diagnostics, where):
+    out = []
+    for t in rec.get("targets") or []:
+        if t.get("kind", "fighter") != "fighter":
+            continue
+        tn = (t.get("raw") or {}).get("tn") or {}
+        if "att_hps" not in tn and "att_shps" not in tn:
+            continue
+        uid = uid_of(t["team_id"], t["fighter_id"])
+        if uid not in eng.units:
+            diagnostics.append("%s：伤害目标 %s 不在输入中，这段伤害不执行" % (where, uid))
+            continue
+        value = -((_num(tn.get("att_hps")) or 0) + (_num(tn.get("att_shps")) or 0))
+        out.append({"uid": uid, "value": int(round(value)), "critical": bool(t.get("critical")),
+                    "block": bool(t.get("block"))})
+    return out
+
+
+def _died(rec, actor):
+    dead = set()
+    cn = (rec.get("raw") or {}).get("cn") or {}
+    if _num(cn.get("ahp")) == 0:
+        dead.add(actor)
+    for t in rec.get("targets") or []:
+        if t.get("kind", "fighter") == "fighter" and _num(((t.get("raw") or {}).get("tn") or {}).get("ahp")) == 0:
+            dead.add(uid_of(t["team_id"], t["fighter_id"]))
+    return dead
+
+
+def _sp_first(team_speeds):
+    total = {}
+    for s in team_speeds or []:
+        if s.get("sp") is not None:
+            total[s["team_id"]] = total.get(s["team_id"], 0) + s["sp"]
+    if len(total) != 2 or len(set(total.values())) != 2:
+        return None
+    return max(total, key=total.get)
+
+
+def replay(battle_input, battle, plugins):
+    inp = copy.deepcopy(battle_input)
+    inp.setdefault("scene", {})["stop_on_unsupported"] = False
+    eng = Engine(inp, plugins)
+    eng.halt_on_end = False
+    checks = {key: _Check(key, name) for key, name in CHECKS}
+    unexplained, diagnostics = [], []
+    current_round, turns = None, {}
+    eng.begin()
+    for rec in battle.get("actions") or []:
+        where = "第 %s 条记录" % rec.get("index")
+        if rec.get("kind") == "representer_event":
+            _sync_targets(eng, rec, diagnostics, where)
+            continue
+        src = rec.get("source")
+        if rec.get("kind") != "skill" or not src:
+            continue
+        team, actor = src["team_id"], uid_of(src["team_id"], src["fighter_id"])
+        rnd, turn = rec.get("reported_round_number"), rec.get("reported_player_round_number")
+        regular = bool(rec.get("from_normal_queue"))
+        after = _queues(rec)
+        ctx = {"record": rec.get("index"), "path": rec.get("path"), "round": rnd, "turn": turn, "unit": actor}
+        if actor not in eng.units:
+            diagnostics.append("%s：出手者 %s 不在输入中，跳过整条记录" % (where, actor))
+            _sync_targets(eng, rec, diagnostics, where)
+            if after is not None:
+                eng.queue.restore(after, team)
+            continue
+        round_start = rnd != current_round
+        if round_start:
+            if current_round is not None:
+                eng.end_round()
+            current_round = rnd
+            first = eng.begin_round(rnd if isinstance(rnd, int) else eng.round + 1)
+            predicted = eng.queue.snapshot()
+            if after is None:
+                checks["queue_init"].skip("队伍对应未知或缺少队列字段")
+            else:
+                actual = {t: list(q) for t, q in after.items()}
+                if regular:
+                    actual[team].insert(0, actor)
+                for t in (0, 1):
+                    checks["queue_init"].check(predicted[t] == actual[t], dict(ctx, unit="阵营 %d" % t),
+                                               actual[t], predicted[t])
+                eng.queue.restore(actual, None)
+            missing = [u.uid for u in eng.units.values()
+                       if u.alive and u.spec["relation"] is None and u.speed is None]
+            if missing:
+                checks["first_side"].skip("有主体单位缺少速度面板")
+                diagnostics.append("第 %s 大回合先手：按战报 sp 判断为阵营 %s，实际为阵营 %d"
+                                   % (rnd, _sp_first(battle.get("team_speeds")), team))
+            else:
+                checks["first_side"].check(first == team, ctx, team, first,
+                                           sp_prediction=_sp_first(battle.get("team_speeds")))
+            eng.queue.last_side = team
+            turns[team] = turn
+        elif turn != turns.get(team):
+            side = eng.queue.next_side()
+            checks["turn_side"].check(side == team, ctx, team, side)
+            eng.queue.last_side = team
+            turns[team] = turn
+        before = eng.queue.snapshot()
+        u = eng.units[actor]
+        if regular:
+            if round_start:
+                checks["regular_actor"].skip("大回合首次出手（队列由本条还原）")
+            elif after is None:
+                checks["regular_actor"].skip("队伍对应未知或缺少队列字段")
+            else:
+                head = before[team][0] if before[team] else None
+                checks["regular_actor"].check(head == actor, ctx, actor, head)
+        skills = u.spec["skills"]
+        sid = rec.get("skill_id")
+        kind = ("normal" if sid == skills["normal"]["id"] else
+                "ultimate" if sid == skills["ultimate"]["id"] else "other")
+        if not regular:
+            checks["skill_choice"].skip("额外出手")
+        elif kind == "other":
+            checks["skill_choice"].skip("其他技能")
+        else:
+            pred = choose_skill(u.vigour, skills, eng.rules)
+            checks["skill_choice"].check(pred == kind, dict(ctx, vigour=u.vigour), kind, pred)
+        hits = _hits(rec, eng, diagnostics, where)
+        if not regular:
+            checks["target"].skip("额外出手")
+        elif len(hits) != 1:
+            checks["target"].skip("非单一伤害目标")
+        else:
+            enemies = [(e.uid, e.slot) for e in eng.units.values() if e.team != u.team and e.alive]
+            pred = pick_single(u.slot, enemies)
+            checks["target"].check(pred == hits[0]["uid"], ctx, hits[0]["uid"], pred)
+        skill = skills[kind] if kind != "other" else {"id": sid, "multiplier": None}
+        if not u.alive:
+            diagnostics.append("%s：出手者 %s 在同步状态下已死亡，本条不执行" % (where, actor))
+            predicted_hits = []
+        else:
+            predicted_hits = eng.execute(u, kind, skill, targets=[h["uid"] for h in hits],
+                                         judgments=[{"critical": h["critical"], "block": h["block"]} for h in hits],
+                                         applied=[h["value"] for h in hits], from_queue=regular)
+        dkey = "damage_single" if len(hits) == 1 else "damage_multi"
+        for i, h in enumerate(hits):
+            p = predicted_hits[i] if i < len(predicted_hits) else None
+            if kind == "other":
+                checks[dkey].skip("其他技能")
+            elif skill["multiplier"] is None:
+                checks[dkey].skip("技能倍率未知")
+            elif p is None:
+                checks[dkey].skip("缺少面板")
+            else:
+                checks[dkey].check(p == h["value"], ctx, h["value"], p, target=h["uid"],
+                                   critical=h["critical"], block=h["block"],
+                                   ratio=round(h["value"] / p, 4) if p else None)
+        cn = (rec.get("raw") or {}).get("cn") or {}
+        actual_v = _num(cn.get("avg"))
+        if actual_v is None:
+            checks["vigour"].skip("战报缺少该值")
+        elif not u.alive:
+            checks["vigour"].skip("出手者已死亡")
+        else:
+            checks["vigour"].check(u.vigour == actual_v, ctx, actual_v, u.vigour)
+        if after is not None:
+            expected = {t: list(q) for t, q in before.items()}
+            if regular and actor in expected[team]:
+                expected[team].remove(actor)
+            dead = _died(rec, actor)
+            expected = {t: [x for x in q if x not in dead] for t, q in expected.items()}
+            if expected != after:
+                removed, added = [], []
+                for t in (0, 1):
+                    removed += list((Counter(expected[t]) - Counter(after[t])).elements())
+                    added += list((Counter(after[t]) - Counter(expected[t])).elements())
+                unexplained.append(dict(ctx, removed=removed, added=added))
+        _sync(eng, actor, cn, diagnostics, where)
+        _sync_targets(eng, rec, diagnostics, where)
+        if after is not None:
+            eng.queue.restore(after, eng.queue.last_side)
+    return {"status": "诊断（对照模式）", "battle_id": battle.get("battle_id"),
+            "checks": [checks[k].result() for k, _ in CHECKS],
+            "unexplained_queue_changes": unexplained[:MAX_DIFFS], "unexplained_count": len(unexplained),
+            "diagnostics": diagnostics, "unsupported_count": len(eng.unsupported_list),
+            "team_speeds": battle.get("team_speeds"), "log": eng.log}
