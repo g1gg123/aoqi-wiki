@@ -6,12 +6,13 @@ BattleInput 是纯 dict（便于 JSON 往返）：
   "units": [单位, ...],
   "heroes": {"0": 英雄技或 None, "1": 英雄技或 None},
   "scene": {"seed", "max_rounds", "challenger", "plugins": {"0": [插件ID], "1": [...]},
+            "handlers": {"0": ["scene:<名>"], "1": [...]},
             "rules": {规则覆盖}, "lineup": "6+1" 等或 None, "resources": {"0": {名称: {"value", "max"}}},
             "stop_on_unsupported": 遇到未实现的机制是否立即中止（默认 false：记录并继续）},
   "sources": {来源说明，引擎不读取}
 }
 单位：{"uid", "team", "fighter_id", "race_id", "name", "slot", "panel", "skills",
-       "relation", "plugins", "tags", "initial"}
+       "relation", "plugins", "handlers", "tags", "initial", "job"（整数、字符串或 None）}
 英雄技：{"skill_id", "stats"（四项超属性定值）, "hp"（生命定值）, "damage_up", "damage_taken_down", "parsed"}
 """
 import copy
@@ -23,6 +24,7 @@ STATS = ("超物攻", "超魔攻", "超物防", "超魔防")
 SKILL_KINDS = ("normal", "ultimate")
 RELATIONS = ("契约", "召唤", "神使")
 DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "plugins": {"0": [], "1": []},
+                 "handlers": {"0": [], "1": []},
                  "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}}, "stop_on_unsupported": False}
 _LINEUP = re.compile(r"^(\d)\+(\d)$")
 _HANDLER = re.compile(r"^handler:\d+$")
@@ -88,8 +90,10 @@ def _check_unit(u, where):
     if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot <= 8:
         raise InputError("%s：slot 应为 0–8" % where)
     for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None),
-                         ("handlers", [])):
+                         ("handlers", []), ("job", None)):
         u.setdefault(key, copy.deepcopy(default))
+    if u["job"] is not None and (isinstance(u["job"], bool) or not isinstance(u["job"], (int, str))):
+        raise InputError("%s.job 应为整数、字符串或 null" % where)
     panel = u["panel"]
     if panel is not None:
         if not isinstance(panel, dict):
@@ -218,6 +222,7 @@ def _check_scene(scene):
         raise InputError("scene.challenger 应为 0 或 1")
     out["plugins"] = _team_map(out["plugins"], "scene.plugins", list,
                                lambda key, v: _check_str_list(v, "scene.plugins.%s" % key))
+    out["handlers"] = _team_map(out["handlers"], "scene.handlers", list, _check_scene_handlers)
     if not isinstance(out["rules"], dict):
         raise InputError("scene.rules 应为对象")
     if not isinstance(out["stop_on_unsupported"], bool):
@@ -226,6 +231,13 @@ def _check_scene(scene):
         raise InputError("scene.lineup 应为「主体数+关联数」，例如 6+1")
     out["resources"] = _team_map(out["resources"], "scene.resources", dict, _check_resource_dict)
     return out
+
+
+def _check_scene_handlers(key, value):
+    if not isinstance(value, list) or not all(
+            isinstance(s, str) and s.startswith("scene:") and len(s) > 6 for s in value):
+        raise InputError("scene.handlers.%s 应为 scene: 开头且名称非空的字符串列表" % key)
+    return list(value)
 
 
 def _check_str_list(v, where):

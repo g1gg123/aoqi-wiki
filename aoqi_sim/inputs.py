@@ -65,6 +65,7 @@ def _assemble(src, units, entry_ids, handler_races, stargods=None):
     out = {}
     for u in units:
         pet = (src.get("dictionary") or {}).get(str(u["race_id"])) or {}
+        u["job"] = pet.get("job")
         stargod_ids, names = [], []
         if stargod_cfg is not None:
             stargod_ids, names = stargod_plugin_ids(codes.get(u["uid"]), stargod_cfg, entry_ids)

@@ -8,7 +8,7 @@ from collections import defaultdict
 
 from .damage import KINDS, attack_kind
 from .effects import NEEDS_TARGET, apply_effect
-from .handlers import HandlerAPI, load_handlers
+from .handlers import HandlerAPI, load_handlers, load_scene_handlers
 from .initial import BASE_VIGOUR
 from .model import STATS, InputError, normalize_input
 from .plugins import matches, select
@@ -67,7 +67,7 @@ class UnitState(object):
 
 
 class Engine(object):
-    def __init__(self, battle_input, plugins, judge=None, max_events=MAX_EVENTS, handlers=None):
+    def __init__(self, battle_input, plugins, judge=None, max_events=MAX_EVENTS, handlers=None, scene_handlers=None):
         self.input, self.warnings = normalize_input(battle_input)
         scene = self.input["scene"]
         self.rules = merge_rules(scene["rules"])
@@ -96,11 +96,20 @@ class Engine(object):
         self.acting_extra = None                  # 正在执行的额外出手类型
         self.bindings = self._bind(plugins)
         self.handler_bindings = self._bind_handlers(load_handlers() if handlers is None else handlers)
+        registry = load_scene_handlers() if scene_handlers is None else scene_handlers
+        for team in (0, 1):
+            for sid in scene["handlers"][str(team)]:
+                if sid not in registry:
+                    raise InputError("阵营 %d 的场景处理器 %s 不存在" % (team, sid))
+                api = HandlerAPI(self, None, team=team)
+                registry[sid].register(api)
+                self.handler_bindings.append(api)
         self.counters = defaultdict(int)
         self.round = 0
         self.turn = 0
         self.queue = TurnQueue()
         self.halt_on_end = True
+        self._ended = False
         self.depth = 0
         self.log = []
         self.unsupported_list = []
@@ -159,12 +168,22 @@ class Engine(object):
             winner, reason = 1 - scene["challenger"], "回合上限"
         except _BattleOver as over:
             winner, reason = over.winner, over.reason
-        self._emit({"type": "结束", "winner": winner, "reason": reason})
+        if not self._ended:
+            self._emit({"type": "结束", "winner": winner, "reason": reason})
         return {"winner": winner, "reason": reason, "rounds": self.round, "log": self.log,
                 "unsupported": self.unsupported_list, "warnings": self.warnings,
                 "final": {uid: {"hp": u.hp, "max_hp": u.max_hp, "shield": u.shield, "vigour": u.vigour,
                                 "alive": u.alive} for uid, u in self.units.items()},
                 "rules": self.rules, "rule_status": RULE_STATUS}
+
+    def end_battle(self, winner, reason):
+        """场景主动结束；重放只记录首次应结束的位置，继续按战报执行。"""
+        if not self._ended:
+            self._emit({"type": "战斗结束" if self.halt_on_end else "战斗应结束",
+                        "winner": winner, "reason": reason})
+            self._ended = True
+        if self.halt_on_end:
+            raise _BattleOver(winner, reason)
 
     def begin(self):
         self._emit({"type": "开战"})
@@ -210,8 +229,20 @@ class Engine(object):
                 self._tick(u.uid, "完整回合")
         self.combo_used[side] = 0
 
-    def _tick(self, uid, unit):
-        for name in self.statuses.tick(uid, unit):
+    def _tick(self, uid, unit, preserve=()):
+        # 绕过的免疫效果不消耗受击次数；其余状态仍按原计法递减。
+        suspended = []
+        for name in preserve:
+            status = self.statuses.get(uid, name)
+            if status is not None:
+                suspended.append((status, status.duration))
+                status.duration = None
+        try:
+            expired = self.statuses.tick(uid, unit)
+        finally:
+            for status, duration in suspended:
+                status.duration = duration
+        for name in expired:
             self._emit({"type": "状态结束", "unit": uid, "name": name})
 
     def _play_round(self, n):
@@ -378,8 +409,13 @@ class Engine(object):
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % t.uid, source)
             return None, [], kind, None
         j = dict(judgment, injected=True) if judgment is not None else self.judge.decide(a, t)
+        power = self.statuses.has(a.uid, "终湮灵力")
+        if power:
+            j["block"] = False
         value, notes = hit_damage(stats_a[akey], defense, multiplier, a.flat["伤害提升"], t.flat["受伤减少"],
-                                  j["critical"], j["block"], self.rules)
+                                  j["critical"], j["block"], self.rules, crit_bonus=a.flat["暴伤提升"])
+        if power:
+            notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
         return value, notes, kind, j
 
     def strike(self, actor_uid, target_uid, multiplier, source, judgment=None, applied_value=None):
@@ -387,6 +423,7 @@ class Engine(object):
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
             return None
+        power = self.statuses.has(actor_uid, "终湮灵力")
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
             value, notes, kind, j = None, [], None, None
         else:
@@ -405,12 +442,20 @@ class Engine(object):
                 if reduction is not None:
                     amount = multiplier * reduction.params.get("value", 0)
                     value, notes = max(0, value - amount), list(notes) + ["固伤降低 %s" % amount]
-                if self.statuses.has(target_uid, "免疫"):
+                solid = self.statuses.get(target_uid, "坚固防御")
+                if solid is not None:
+                    amount = solid.params.get("value", 0)
+                    value, notes = max(0, value - amount), list(notes) + ["坚固防御降低定值伤害 %s" % amount]
+                if self.statuses.has(target_uid, "免疫") and not power:
                     value, notes = 0, list(notes) + ["免疫攻击伤害"]
         if value is None and applied_value is None:
             return None
         if j is None:
             j = dict(judgment or {"critical": False, "block": False}, injected=judgment is not None)
+            if power:
+                notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
+        if power:
+            j["block"] = False
         # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
         self.fire("受击", actor=a, target=t)
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
@@ -419,7 +464,7 @@ class Engine(object):
         self._apply_damage(a, t, dealt, source, {"predicted": value, "critical": j["critical"], "block": j["block"],
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
                                                  "damage_type": "直接"})
-        self._tick(target_uid, "受击")
+        self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
         self.fire("受击后", actor=a, target=t)
         self._check_end()
         return value
@@ -576,10 +621,10 @@ class Engine(object):
                     for eff in trig["do"]:
                         apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
             for api in self.handler_bindings:     # 同一时机先插件、后处理器
-                owner = self.units[api.owner_uid]
-                if not owner.alive and target is not owner:
+                owner = self.units[api.owner_uid] if api.owner_uid is not None else None
+                if owner is not None and not owner.alive and target is not owner:
                     continue
-                ctx = {"actor": actor, "target": target, "owner": owner, "team": owner.team,
+                ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
                        "event_team": event_team, "params": {}, "round": self.round}
                 for fn in list(api.callbacks.get(timing, ())):
                     fn(api, ctx)

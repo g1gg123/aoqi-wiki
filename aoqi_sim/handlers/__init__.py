@@ -21,6 +21,20 @@ def load_handlers():
     return reg
 
 
+def load_scene_handlers():
+    """场景处理器单独注册，避免改变单位处理器的加载行为。"""
+    reg = {}
+    for info in sorted(pkgutil.iter_modules(__path__), key=lambda m: m.name):
+        if not info.name.startswith("scene_"):
+            continue
+        mod = importlib.import_module("%s.%s" % (__name__, info.name))
+        for sid in mod.SCENE_IDS:
+            if sid in reg:
+                raise ValueError("场景处理器 ID %s 重复" % sid)
+            reg[sid] = mod
+    return reg
+
+
 class HandlerAPI(object):
     """引擎的受限外观：处理器只能通过这里读写战斗状态。"""
 
@@ -28,11 +42,18 @@ class HandlerAPI(object):
              "strike", "destroy", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
              "unsupported", "base_hp", "add_bonus")
 
-    def __init__(self, engine, owner_uid):
+    def __init__(self, engine, owner_uid, team=None):
         self._engine, self.owner_uid = engine, owner_uid
+        self.team = engine.units[owner_uid].team if owner_uid is not None else team
         self.callbacks = {}
         for name in self._PASS:
             setattr(self, name, getattr(engine, name))
+
+    def random(self):
+        return self._engine.judge.rng.random()
+
+    def end_battle(self, winner, reason):
+        return self._engine.end_battle(winner, reason)
 
     def on(self, timing, fn):
         if timing not in TIMINGS:
