@@ -1,0 +1,41 @@
+"""可替换的规则模块。每项规则独立，带验证状态；scene.rules 可覆盖默认值。"""
+from ..model import InputError
+
+DEFAULT_RULES = {
+    "order": "slot",             # 小回合内各方出手顺序：slot 按格子编号 / speed 按速度降序（待研究）
+    "first": "team_speed",       # 每个小回合的先手方：team_speed 全员速度高者 / challenger 挑战方（待研究）
+    "target": "front_same_row",  # 单体选目标（待研究）
+    "ult_threshold": 100,        # 气势达到该值放超杀（待研究）
+    "ult_cost": "all",           # 放超杀后的气势：all 清零 / 数值 扣除（待研究）
+    "normal_gain": 50,           # 普攻后自身气势增加（待研究）
+    "crit_factor": 1.96,         # 暴击倍率（近似，实测约 1.96 并另有常数项）
+    "block_factor": 0.5,         # 格挡倍率（近似）
+}
+
+RULE_STATUS = {
+    "开战生命": "已验证",
+    "伤害公式": "部分验证（减法、攻防同系数、增减伤加法已确认）",
+    "暴击": "近似",
+    "格挡": "近似",
+    "出手顺序": "待研究",
+    "先手方": "待研究",
+    "选目标": "待研究",
+    "技能选择与气势": "待研究",
+    "命中暴击格挡概率": "待研究",
+}
+
+_CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "target": ("front_same_row",)}
+
+
+def merge_rules(overrides):
+    out = dict(DEFAULT_RULES)
+    for key, value in (overrides or {}).items():
+        if key not in DEFAULT_RULES:
+            raise InputError("未知规则项：%s" % key)
+        out[key] = value
+    for key, allowed in _CHOICES.items():
+        if out[key] not in allowed:
+            raise InputError("规则 %s 应为 %s 之一" % (key, "、".join(allowed)))
+    if out["ult_cost"] != "all" and not isinstance(out["ult_cost"], (int, float)):
+        raise InputError("规则 ult_cost 应为 all 或数值")
+    return out

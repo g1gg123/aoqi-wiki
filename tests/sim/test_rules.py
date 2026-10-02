@@ -1,0 +1,76 @@
+import re
+
+import pytest
+
+from aoqi_sim.model import InputError
+from aoqi_sim.rules import DEFAULT_RULES, RULE_STATUS, merge_rules
+from aoqi_sim.rules.choice import choose_skill, vigour_after
+from aoqi_sim.rules.hit import hit_damage
+from aoqi_sim.rules.judge import Judge
+from aoqi_sim.rules.order import first_side, side_order
+from aoqi_sim.rules.target import pick_single
+
+
+class U(object):
+    def __init__(self, uid, slot, speed=100, panel=None):
+        self.uid, self.slot, self.speed, self.panel = uid, slot, speed, panel or {}
+
+
+def test_merge_rules_validates():
+    assert merge_rules({"order": "speed"})["order"] == "speed"
+    assert merge_rules(None) == DEFAULT_RULES and RULE_STATUS["开战生命"] == "已验证"
+    with pytest.raises(InputError, match=re.escape("未知规则项")):
+        merge_rules({"顺序": 1})
+    with pytest.raises(InputError, match=re.escape("order")):
+        merge_rules({"order": "random"})
+
+
+def test_side_order_and_first_side():
+    units = [U("0:1", 4, 300), U("0:2", 0, 100), U("0:3", 2, 200)]
+    assert side_order(units, "slot") == ["0:2", "0:3", "0:1"]
+    assert side_order(units, "speed") == ["0:1", "0:3", "0:2"]
+    assert first_side({0: 8412, 1: 7998}, "team_speed", 0) == 0
+    assert first_side({0: 100, 1: 200}, "team_speed", 0) == 1
+    assert first_side({0: 100, 1: 100}, "team_speed", 1) == 1
+    assert first_side({0: 1, 1: 9}, "challenger", 0) == 0
+
+
+def test_pick_single_prefers_same_row_front():
+    # 格子 = y*3 + x；横排为 x（slot % 3），纵深为 y（slot // 3）
+    enemies = [("1:a", 7), ("1:b", 4), ("1:c", 0)]
+    assert pick_single(1, enemies) == "1:b"          # 攻方在横排 1：同排中纵深最浅的是 4
+    assert pick_single(2, [("1:a", 7), ("1:c", 0)]) == "1:a"   # 横排 2 没人：取距离为 1 的横排 1
+    assert pick_single(0, []) is None
+
+
+def test_choose_skill_and_vigour():
+    skills = {"normal": {"id": 1, "multiplier": 1.0}, "ultimate": {"id": 2, "multiplier": 2.0}}
+    assert choose_skill(99, skills, DEFAULT_RULES) == "normal"
+    assert choose_skill(100, skills, DEFAULT_RULES) == "ultimate"
+    no_ult = {"normal": skills["normal"], "ultimate": {"id": None, "multiplier": None}}
+    assert choose_skill(300, no_ult, DEFAULT_RULES) == "normal"
+    assert vigour_after(130, "ultimate", DEFAULT_RULES) == 0
+    assert vigour_after(130, "ultimate", dict(DEFAULT_RULES, ult_cost=100)) == 30
+    assert vigour_after(50, "normal", DEFAULT_RULES) == 100
+
+
+def test_judge_random_is_reproducible_and_injection_wins():
+    a = U("0:1", 0, panel={"暴击率": 0.5, "破击率": 0.0})
+    t = U("1:2", 0, panel={"防暴率": 0.0, "格挡率": 0.0})
+    seq1 = [Judge(seed=7).decide(a, t)["critical"] for _ in range(1)]
+    j1, j2 = Judge(seed=7), Judge(seed=7)
+    assert [j1.decide(a, t)["critical"] for _ in range(20)] == [j2.decide(a, t)["critical"] for _ in range(20)]
+    assert seq1 in ([True], [False])
+    sure = Judge(seed=0)
+    always = U("0:9", 0, panel={"暴击率": 1.96})
+    assert sure.decide(always, t) == {"critical": True, "block": False, "injected": False}
+    forced = Judge(seed=0, injected={("0:1", "1:2", 2): {"critical": False, "block": True}})
+    forced.decide(a, t)
+    assert forced.decide(a, t) == {"critical": False, "block": True, "injected": True}
+
+
+def test_hit_damage_subtractive_and_approximations():
+    assert hit_damage(649534, 405794, 1.0, 0.25, 0.2, False, False, DEFAULT_RULES) == (255927, [])
+    value, notes = hit_damage(600, 100, 1.0, 0, 0, True, True, DEFAULT_RULES)
+    assert value == int(500 * 1.96 * 0.5) and notes == ["暴击倍率为近似值", "格挡倍率为近似值"]
+    assert hit_damage(100, 600, 1.0, 0, 0, False, False, DEFAULT_RULES) == (0, ["攻击低于防御，按 0 计（待验证）"])
