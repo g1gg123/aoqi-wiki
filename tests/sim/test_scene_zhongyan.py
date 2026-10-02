@@ -58,10 +58,16 @@ def test_first_death_clears_row_including_dead_and_bans_revived():
 
 @pytest.mark.parametrize('job,expected', [('38-31', '神速'), (22, '神攻'), ('28', None),
                                          ('29-23-24', '神平衡'), (24, '神盾'), (None, None),
-                                         ('坏值', None)])
+                                         ('19,29-23', '神平衡'), ('坏值', None)])
 def test_base_job(job, expected):
     from aoqi_sim.handlers.scene_zhongyan import base_job
     assert base_job(job) == expected
+
+
+def test_points_capped_at_nine():
+    engine, api = battle(28)
+    gain(api, '1:10', 12)
+    assert api.counter('1:10', '终湮降临') == 9
 
 
 def test_attack_upgrade_once():
@@ -197,7 +203,7 @@ def test_scene_replay_total_end_emitted_once_and_continues():
     engine.end_turn(1)
     ends = [e for e in engine.log if e['type'] == '战斗应结束']
     assert len(ends) == 1 and ends[0]['winner'] == 1 and ends[0]['reason'] == '终湮降临累计55点'
-    assert api.counter('1:10', '终湮降临') == 11
+    assert api.counter('1:10', '终湮降临') == 9          # 每位精灵最多 9 点
 
 
 def test_total_55_ends_and_counts_dead_units():

@@ -12,25 +12,28 @@
 神盾灵盾均分、坚固防御及最后一位存活强化神盾死亡时移除。
 未实现：精灵封印、神运时代、全阵存活要求、疗愈衰减、75% 吸血；均记录不支持。
 生命上限 +200% 不在处理器叠加：开战生命取自战报或输入 initial。
+战报核对：状态 73286–73294 依次是 1–9 点，每位精灵到 9 点后不再增加。
 假定（待验证）：横排用 slot % 3；基础职业取 job 顺序中首个个位为 1–4 的编号；
 神平衡和神盾文字中的己阵指 E；其他己阵指 P。抵抗之力只检查面板阈值，不消耗；
 吸收通灵之魂只扣 P 方资源，抵抗对象不明，不判定。暴伤加到暴击倍率；
 终湮灵力只实现引擎已有的格挡和免疫绕过，闪避、免伤机制尚未建模。
 """
 import math
+import re
 
 from ..status import Status
 
 SCENE_IDS = ("scene:终湮降临",)
 SOURCE = "关卡 终湮降临"
+MAX_POINTS = 9                            # 每位精灵最多 9 点（战报状态 73286–73294 对应 1–9 点）
 
 
 def base_job(job):
-    """复合职业从左向右跳过通灵师、超级英雄等非基础职业。"""
+    """复合职业（如 "38-31"、"19,29-23"）从左向右跳过通灵师、超级英雄等非基础职业。"""
     if job is None or isinstance(job, bool) or not isinstance(job, (int, str)):
         return None
     try:
-        numbers = [int(part) for part in str(job).split("-")]
+        numbers = [int(part) for part in re.split(r"[-,]", str(job))]
     except ValueError:
         return None
     names = {1: "神速", 2: "神攻", 3: "神平衡", 4: "神盾"}
@@ -68,7 +71,7 @@ def _gain(api, uid, n):
     unit = api.unit(uid)
     if not unit.alive or api.counter(uid, "终湮封禁"):
         return
-    api.add_counter(uid, "终湮降临", n, SOURCE)
+    api.add_counter(uid, "终湮降临", n, SOURCE, cap=MAX_POINTS)
     if api.counter(uid, "终湮降临") >= 9 and not api.counter(uid, "终湮强化"):
         api.add_counter(uid, "终湮强化", 1, SOURCE)
         _upgrade(api, unit)
