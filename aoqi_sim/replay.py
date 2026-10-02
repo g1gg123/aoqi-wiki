@@ -14,7 +14,8 @@ from .rules.target import pick_single
 
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
-          ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"), ("vigour", "气势"))
+          ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"), ("vigour", "气势"),
+          ("extra_action", "额外出手"), ("shield", "灵盾"))
 MAX_DIFFS = 20
 
 
@@ -114,6 +115,12 @@ def _died(rec, actor):
     return dead
 
 
+def _modeled(eng, uid):
+    """单位挂了词条插件或专属处理器：新检查只统计这些单位，避免未建模的单位拉低一致率。"""
+    u = eng.units.get(uid)
+    return bool(u and (u.spec["plugins"] or u.spec["handlers"]))
+
+
 def _sp_first(team_speeds):
     total = {}
     for s in team_speeds or []:
@@ -124,14 +131,14 @@ def _sp_first(team_speeds):
     return max(total, key=total.get)
 
 
-def replay(battle_input, battle, plugins):
+def replay(battle_input, battle, plugins, handlers=None):
     inp = copy.deepcopy(battle_input)
     inp.setdefault("scene", {})["stop_on_unsupported"] = False
-    eng = Engine(inp, plugins)
+    eng = Engine(inp, plugins, handlers=handlers)
     eng.halt_on_end = False
     checks = {key: _Check(key, name) for key, name in CHECKS}
     unexplained, diagnostics = [], []
-    current_round, turns = None, {}
+    current_round, turns, prev_side = None, {}, None
     eng.begin()
     for rec in battle.get("actions") or []:
         where = "第 %s 条记录" % rec.get("index")
@@ -154,6 +161,8 @@ def replay(battle_input, battle, plugins):
             continue
         round_start = rnd != current_round
         if round_start:
+            if prev_side is not None:
+                eng.end_turn(prev_side)
             if current_round is not None:
                 eng.end_round()
             current_round = rnd
@@ -179,12 +188,25 @@ def replay(battle_input, battle, plugins):
                 checks["first_side"].check(first == team, ctx, team, first,
                                            sp_prediction=_sp_first(battle.get("team_speeds")))
             eng.queue.last_side = team
-            turns[team] = turn
+            turns[team], prev_side = turn, team
         elif turn != turns.get(team):
+            if prev_side is not None:
+                eng.end_turn(prev_side)
             side = eng.queue.next_side()
             checks["turn_side"].check(side == team, ctx, team, side)
             eng.queue.last_side = team
-            turns[team] = turn
+            turns[team], prev_side = turn, team
+        pred_extra = eng.peek_extra()[0]
+        if pred_extra is None and (regular or not _modeled(eng, actor)):
+            checks["extra_action"].skip("无预测的常规出手" if regular else "未建模")
+        else:
+            expected_extra = None if regular else actor
+            checks["extra_action"].check(pred_extra == expected_extra, ctx, expected_extra, pred_extra)
+        extra_kind = None if regular else "未知"   # 非常规出手按额外出手执行（其中不再叠加连击）
+        if not regular and pred_extra == actor:
+            extra_kind = eng.take_extra()[1]
+        else:
+            eng.clear_extra()                    # 与战报不符：清空，不把错误带到后面的记录
         before = eng.queue.snapshot()
         u = eng.units[actor]
         if regular:
@@ -222,7 +244,8 @@ def replay(battle_input, battle, plugins):
         else:
             predicted_hits = eng.execute(u, kind, skill, targets=[h["uid"] for h in hits],
                                          judgments=[{"critical": h["critical"], "block": h["block"]} for h in hits],
-                                         applied=[h["value"] for h in hits], from_queue=regular)
+                                         applied=[h["value"] for h in hits], from_queue=regular,
+                                         extra=extra_kind)
         dkey = "damage_single" if len(hits) == 1 else "damage_multi"
         for i, h in enumerate(hits):
             p = predicted_hits[i] if i < len(predicted_hits) else None
@@ -237,6 +260,20 @@ def replay(battle_input, battle, plugins):
                                    critical=h["critical"], block=h["block"],
                                    ratio=round(h["value"] / p, 4) if p else None)
         cn = (rec.get("raw") or {}).get("cn") or {}
+        shields = [(actor, cn)] + [(_uid(t["team_id"], t["fighter_id"]), (t.get("raw") or {}).get("tn") or {})
+                                   for t in rec.get("targets") or [] if t.get("kind", "fighter") == "fighter"]
+        for uid, numbers in shields:
+            if uid not in eng.units:
+                continue
+            if not _modeled(eng, uid):
+                checks["shield"].skip("未建模")
+                continue
+            exp = _num(numbers.get("ashp"))
+            if exp is None:
+                checks["shield"].skip("战报缺少该值")
+                continue
+            got = eng.units[uid].shield
+            checks["shield"].check(got == exp, dict(ctx, unit=uid), exp, got)
         actual_v = _num(cn.get("avg"))
         if actual_v is None:
             checks["vigour"].skip("战报缺少该值")

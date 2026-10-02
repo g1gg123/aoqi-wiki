@@ -157,3 +157,69 @@ def test_missing_team_ids_are_diagnosed_without_crash():
     records.append(rec(4, (None, 1), 101, [], turn=2, regular=False, queues={0: [], 1: []}))
     out = replay(make_input(units()), battle(records), {})
     assert any("None:1" in d for d in out["diagnostics"])
+
+
+def _handler(**hooks):
+    """测试用处理器模块：hooks 为 {时机: 回调}，挂在 raceId 7 上。"""
+    import types
+    mod = types.ModuleType("h7")
+    mod.RACE_IDS = (7,)
+
+    def register(api):
+        for timing, fn in hooks.items():
+            api.on(timing, fn)
+    mod.register = register
+    return {7: mod}
+
+
+def _combo(api, ctx):
+    if ctx["actor"] is ctx["owner"] and api._engine.acting_extra is None:
+        api.grant_extra_action(ctx["owner"].uid, "连击", "测试")
+
+
+def _modeled_units():
+    us = units()
+    us[0]["handlers"] = ["handler:7"]
+    us[0]["race_id"] = 7
+    return us
+
+
+def test_extra_action_check_counts_predictions_and_modeled_extras():
+    records = [rec(1, (0, 1), 101, [((1, 2), 500, 999500)], turn=1, queues={0: [3], 1: [2]}),
+               rec(2, (0, 1), 101, [((1, 2), 500, 999000)], turn=1, regular=False, queues={0: [3], 1: [2]}),
+               rec(3, (1, 2), 102, [((0, 1), 500, 500)], turn=1, queues={0: [3], 1: []})]
+    c = by_key(replay(make_input(_modeled_units()), battle(records), {}, handlers=_handler(**{"出手后": _combo})))
+    assert (c["extra_action"]["checked"], c["extra_action"]["matched"]) == (1, 1)
+    assert c["extra_action"]["skipped"] == {"无预测的常规出手": 2}
+
+
+def test_extra_action_mismatch_clears_pending():
+    records = [rec(1, (0, 1), 101, [((1, 2), 500, 999500)], turn=1, queues={0: [3], 1: [2]}),
+               rec(2, (1, 2), 102, [((0, 1), 500, 500)], turn=1, queues={0: [3], 1: []}),
+               rec(3, (0, 3), 103, [((1, 2), 500, 999000)], turn=2, queues={0: [], 1: []})]
+    c = by_key(replay(make_input(_modeled_units()), battle(records), {}, handlers=_handler(**{"出手后": _combo})))
+    d = c["extra_action"]["differences"]
+    assert len(d) == 1 and (d[0]["record"], d[0]["expected"], d[0]["predicted"]) == (2, None, "0:1")
+    assert c["extra_action"]["checked"] == 1           # 第 3 条时待执行的额外出手已清空
+
+
+def test_shield_check_compares_ashp():
+    def shield(api, ctx):
+        if ctx["actor"] is ctx["owner"]:
+            api.add_shield(ctx["owner"].uid, 100, "测试")
+    for ashp, ok in ((100, True), (90, False)):
+        records = good_records()
+        records[0]["raw"]["cn"]["ashp"] = ashp
+        c = by_key(replay(make_input(_modeled_units()), battle(records), {}, handlers=_handler(**{"出手后": shield})))
+        assert c["shield"]["checked"] == 1 and (c["shield"]["matched"] == 1) is ok
+        assert c["shield"]["skipped"] == {"未建模": 4, "战报缺少该值": 1}
+        if not ok:
+            d = c["shield"]["differences"][0]
+            assert (d["unit"], d["expected"], d["predicted"]) == ("0:1", 90, 100)
+
+
+def test_turn_end_fired_between_turns():
+    seen = []
+    c = replay(make_input(_modeled_units()), battle(good_records()), {},
+               handlers=_handler(**{"完整回合结束": lambda api, ctx: seen.append(ctx["event_team"])}))
+    assert seen == [0, 1] and c["status"] == "诊断（对照模式）"
