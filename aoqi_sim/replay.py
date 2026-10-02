@@ -177,6 +177,9 @@ def replay(battle_input, battle, plugins, handlers=None):
     for rec in battle.get("actions") or []:
         where = "第 %s 条记录" % rec.get("index")
         if rec.get("kind") == "representer_event":
+            if window is not None:               # 代表事件（如通灵触发）的灵盾获得并入上一条技能记录的窗口
+                for uid, values in _shield_gains(rec).items():
+                    window[1].setdefault(uid, []).extend(values)
             _sync_targets(eng, rec, diagnostics, where)
             continue
         src = rec.get("source")
