@@ -38,6 +38,13 @@ class _Check(object):
                 "skipped": dict(self.skipped), "differences": list(self.diffs)}
 
 
+def _uid(team, fighter_id):
+    """战报单位 → uid；队伍 id 不是 0/1 时返回带原值的占位，交给「不在输入中」的诊断处理。"""
+    if team in (0, 1) and not isinstance(team, bool):
+        return uid_of(team, fighter_id)
+    return "%s:%s" % (team, fighter_id)
+
+
 def _num(v):
     if v is None or v == "":
         return None
@@ -74,7 +81,7 @@ def _sync_targets(eng, rec, diagnostics, where):
     for t in rec.get("targets") or []:
         if t.get("kind", "fighter") != "fighter":
             continue
-        _sync(eng, uid_of(t["team_id"], t["fighter_id"]), (t.get("raw") or {}).get("tn") or {},
+        _sync(eng, _uid(t["team_id"], t["fighter_id"]), (t.get("raw") or {}).get("tn") or {},
               diagnostics, where)
 
 
@@ -86,7 +93,7 @@ def _hits(rec, eng, diagnostics, where):
         tn = (t.get("raw") or {}).get("tn") or {}
         if "att_hps" not in tn and "att_shps" not in tn:
             continue
-        uid = uid_of(t["team_id"], t["fighter_id"])
+        uid = _uid(t["team_id"], t["fighter_id"])
         if uid not in eng.units:
             diagnostics.append("%s：伤害目标 %s 不在输入中，这段伤害不执行" % (where, uid))
             continue
@@ -103,7 +110,7 @@ def _died(rec, actor):
         dead.add(actor)
     for t in rec.get("targets") or []:
         if t.get("kind", "fighter") == "fighter" and _num(((t.get("raw") or {}).get("tn") or {}).get("ahp")) == 0:
-            dead.add(uid_of(t["team_id"], t["fighter_id"]))
+            dead.add(_uid(t["team_id"], t["fighter_id"]))
     return dead
 
 
@@ -134,7 +141,7 @@ def replay(battle_input, battle, plugins):
         src = rec.get("source")
         if rec.get("kind") != "skill" or not src:
             continue
-        team, actor = src["team_id"], uid_of(src["team_id"], src["fighter_id"])
+        team, actor = src["team_id"], _uid(src["team_id"], src["fighter_id"])
         rnd, turn = rec.get("reported_round_number"), rec.get("reported_player_round_number")
         regular = bool(rec.get("from_normal_queue"))
         after = _queues(rec)

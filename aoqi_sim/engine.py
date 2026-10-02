@@ -184,8 +184,9 @@ class Engine(object):
         for i, tuid in enumerate(targets):
             if skill["multiplier"] is None:
                 self.unsupported("技能 %s 的伤害倍率未知" % skill["id"], source)
-                predicted.append(None)
-                continue
+                if not applied:
+                    predicted.append(None)
+                    continue
             predicted.append(self.strike(u.uid, tuid, skill["multiplier"], source,
                                          judgment=judgments[i] if judgments else None,
                                          applied_value=applied[i] if applied else None))
@@ -226,7 +227,10 @@ class Engine(object):
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
             return None
-        value, notes, kind, j = self._predict(a, t, multiplier, source, judgment)
+        if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
+            value, notes, kind, j = None, [], None, None
+        else:
+            value, notes, kind, j = self._predict(a, t, multiplier, source, judgment)
         if value is None and applied_value is None:
             return None
         if j is None:

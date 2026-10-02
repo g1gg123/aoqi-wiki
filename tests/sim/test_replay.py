@@ -137,3 +137,23 @@ def test_text_and_summary():
     assert s["battles"][1]["rates"]["damage_single"] == round(2 / 3, 4)
     assert s["battles"][0]["rates"]["damage_multi"] is None
     assert "伤害（单目标）" in summary_text(s)
+
+
+def test_kill_by_unknown_multiplier_skill_still_follows_the_report():
+    p = load_plugin({"id": "scene.kill", "name": "击杀加攻", "status": "待验证", "triggers": [
+        {"when": "击杀", "target": "己阵全体", "do": [{"effect": "属性加成", "stat": "双攻", "value": 100}]}]})
+    enemy = make_unit(1, 2, 0, initial={"max_hp": 1000, "hp": 300, "vigour": 0})
+    data = make_input([make_unit(0, 1, 0, plugins=["scene.kill"]), enemy])
+    records = [rec(1, (0, 1), 999, [((1, 2), 300, 0)], queues={0: [], 1: []})]
+    out = replay(data, battle(records), {"scene.kill": p})
+    assert [e["unit"] for e in out["log"] if e["type"] == "死亡"] == ["1:2"]
+    assert len([e for e in out["log"] if e["type"] == "效果"]) == 2
+    assert by_key(out)["damage_single"]["skipped"] == {"其他技能": 1}
+
+
+def test_missing_team_ids_are_diagnosed_without_crash():
+    records = good_records()
+    records[0]["targets"][0]["team_id"] = None
+    records.append(rec(4, (None, 1), 101, [], turn=2, regular=False, queues={0: [], 1: []}))
+    out = replay(make_input(units()), battle(records), {})
+    assert any("None:1" in d for d in out["diagnostics"])
