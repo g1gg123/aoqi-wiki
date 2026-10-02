@@ -6,7 +6,7 @@
 from .model import uid_of
 
 CHECKED_FIELDS = ["出手者", "技能", "全部直接伤害目标（按记录顺序）", "全部直接伤害数值"]
-UNCHECKED_FIELDS = ["回合号与小回合号", "气势", "护盾状态", "死亡", "状态与增益"]
+UNCHECKED_FIELDS = ["回合号与小回合号", "气势", "护盾状态", "死亡", "状态与增益", "没有伤害字段的目标记录"]
 
 
 def report_actions(battle):

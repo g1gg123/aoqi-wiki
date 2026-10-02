@@ -168,6 +168,8 @@ class Engine(object):
         if not u.alive:                          # 受击反击里被打死：不再结算自身气势，也不触发「出手后」
             return
         self.fire("出手后", actor=u, target=target)   # 设计 3.2：钩子「出手后」→ 气势变化
+        if not u.alive:                          # 出手后钩子里被打死（例如自伤）：不再结算基础气势
+            return
         before = u.vigour
         u.vigour = vigour_after(u.vigour, kind, self.rules)
         self._emit({"type": "气势", "unit": u.uid, "before": before, "after": u.vigour, "source": "出手"})

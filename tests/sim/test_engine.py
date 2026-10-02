@@ -239,3 +239,29 @@ def test_empty_selection_still_reports_planned_effect():
     data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)], plugins={"0": ["scene.planned"], "1": []})
     result = Engine(data, {"scene.planned": p}).run()
     assert result["unsupported"][0]["message"] == "积木 加灵盾 尚未实现"
+
+
+def test_after_action_self_damage_kill_skips_basic_vigour():
+    # 非终局：出手后钩子里的自伤打死行动者，队里还有队友，战斗继续
+    p = load_plugin({"id": "skill.selfkill", "name": "出手后自伤", "status": "待验证", "triggers": [
+        {"when": "出手后", "if": {"actor.is_owner": True}, "target": "自身",
+         "do": [{"effect": "百分比伤害", "multiplier": 10.0}]}]})
+    units = [make_unit(0, 1, 0, hp=100, plugins=["skill.selfkill"]), make_unit(0, 3, 1, hp=10 ** 6, pa=0),
+             make_unit(1, 2, 0, hp=10 ** 6)]
+    result = Engine(make_input(units, max_rounds=1, rules={"first": "challenger"}), {"skill.selfkill": p}).run()
+    assert result["final"]["0:1"]["hp"] == 0 and result["final"]["0:1"]["alive"] is False
+    assert unit_vigours(result, "0:1") == []          # 死亡后不再结算基础出手气势
+    assert any(e["type"] == "死亡" and e["unit"] == "0:1" for e in result["log"])
+
+
+def test_hit_hook_self_kill_does_not_double_damage_or_death():
+    # 受击钩子里被自身伤害打死：外层伤害不再扣血，死亡与首次死亡各只结算一次
+    p = load_plugin({"id": "skill.selfhit", "name": "受击自伤致死", "status": "待验证", "triggers": [
+        {"when": "受击", "if": {"target.is_owner": True}, "target": "自身", "limit": {"per_battle": 1},
+         "do": [{"effect": "百分比伤害", "multiplier": 10.0}]}]})
+    units = [make_unit(0, 1, 0, hp=10 ** 6), make_unit(1, 2, 0, hp=100, plugins=["skill.selfhit"])]
+    result = Engine(make_input(units, max_rounds=1), {"skill.selfhit": p}).run()
+    hits = [h for h in kinds(result, "伤害") if h["target"] == "1:2"]
+    assert [(h["actor"], h["value"]) for h in hits] == [("1:2", 5000)]      # 只有钩子那一次伤害
+    assert len([e for e in kinds(result, "死亡") if e["unit"] == "1:2"]) == 1
+    assert result["final"]["1:2"]["hp"] == 0 and result["final"]["1:2"]["alive"] is False

@@ -127,3 +127,4 @@ def test_compare_declares_checked_and_unchecked_fields():
     assert any("数值" in x for x in out["checked_fields"])
     for key in ("回合号", "气势", "护盾", "死亡"):
         assert any(key in x for x in out["unchecked_fields"]), key
+    assert any("没有伤害字段" in x for x in out["unchecked_fields"])
