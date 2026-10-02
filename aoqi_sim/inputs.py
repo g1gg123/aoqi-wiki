@@ -51,9 +51,37 @@ def _scene(scene):
     return sc
 
 
+def _vigour(unit):
+    return (unit.get("initial") or {}).get("vigour") or 0
+
+
+def _infer_relations(units, warnings):
+    """战报不含契约/召唤/神使关系：同一阵营同一格子有多个单位时，按起始气势推断主体，其余归为神使。
+
+    主体取起始气势最高者（并列时取先出现者）；同格超过两个单位时同样处理，不报错。
+    """
+    groups = {}
+    for u in units:
+        groups.setdefault((u["team"], u["slot"]), []).append(u)
+    for (team, slot), group in sorted(groups.items()):
+        if len(group) < 2:
+            continue
+        main = group[0]
+        for u in group[1:]:
+            if _vigour(u) > _vigour(main):
+                main = u
+        for u in group:
+            if u is main:
+                continue
+            u["relation"] = {"kind": "神使", "owner": main["uid"]}
+            warnings.append("队 %d 的 %d 号格有多个单位，战报不含关联信息，按同格推断 %s 为 %s 的神使（待验证）"
+                            % (team, slot, u["uid"], main["uid"]))
+
+
 def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None):
     """战报 → BattleInput。开战值（生命、气势、灵盾）直接取自战报；面板：我方按背包编码重算（可替换星神），
-    敌方取布阵模板（formation_id）或用户提供的面板，都没有时为 None。战报不含契约/召唤关系。"""
+    敌方取布阵模板（formation_id）或用户提供的面板，都没有时为 None。战报不含契约/召唤/神使关系，
+    同格多个单位按起始气势推断（见 _infer_relations）。"""
     warnings = []
     enemies = {}
     if formation_id:
@@ -84,12 +112,14 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             "initial": {"max_hp": f.get("max_hp"), "hp": f.get("hp"), "vigour": f.get("vigour"),
                         "shield": raw.get("shp") or 0},
         })
+    _infer_relations(units, warnings)
     heroes = {"0": None, "1": None}
     for team, sid in team_heroes(battle).items():
         heroes[str(team)] = hero_entry(src, sid)
     return {"version": 1, "units": units, "heroes": heroes, "scene": _scene(scene),
             "sources": {"kind": "report", "battle_id": battle.get("battle_id"), "formation_id": formation_id,
-                        "note": "战报不含契约/召唤关系，relation 留空"}}, warnings
+                        "note": "战报不含契约/召唤/神使关系，同格多个单位按起始气势推断："
+                                "气势最高者为主体，其余为神使（待验证）"}}, warnings
 
 
 def lineup_from_input(inp):

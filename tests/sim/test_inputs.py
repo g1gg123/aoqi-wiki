@@ -150,3 +150,40 @@ def test_from_formation_instance_choice():
     assert "0:1" in [u["uid"] for u in inp["units"]]
     with pytest.raises(ValueError, match="背包里没有实例 99"):
         from_formation(formation_src(), CODE, ROSTER, LINEUP, instance_choice={7505: 99})
+
+
+def same_slot_battle(vigours):
+    """队 1 的若干单位同占 8 号格（另有 7 号格与队 0 各一个单位），起始气势由 vigours 依次给定。"""
+    units = [fighter(0, 2102, 0, 0, 4511586.0, 106982, "206982"),
+             fighter(1, 5, 1, 2, 12050000.0, 100713, "200713,200714", shp=800000.0)]
+    for n, vigour in enumerate(vigours, 1):
+        f = fighter(1, 900000 + n, 2, 2, 788600.0, 100713, "200713")
+        f["vigour"] = vigour
+        f["race_id"] = 6000 + n
+        f["name"] = "同格%d" % n
+        units.append(f)
+    return {"battle_id": 2, "raw": {"or": {"team": [{"id": 0, "players": [{"hs": 306260}]},
+                                                    {"id": 1, "players": [{"hs": 0}]}]}},
+            "fighters": units}
+
+
+def test_from_report_infers_same_slot_relation():
+    inp, warnings = from_report(src_stub(), same_slot_battle((0, 100)), {})
+    out, _ = normalize_input(inp)                      # 推断后应能通过引擎校验
+    units = {u["uid"]: u for u in out["units"]}
+    assert units["1:900001"]["relation"] == {"kind": "神使", "owner": "1:900002"}   # 起始气势 0 → 神使
+    assert units["1:900002"]["relation"] is None                                    # 起始气势 100 → 主体
+    assert units["1:5"]["relation"] is None and units["0:2102"]["relation"] is None  # 不同格不受影响
+    assert warnings.count(
+        "队 1 的 8 号格有多个单位，战报不含关联信息，按同格推断 1:900001 为 1:900002 的神使（待验证）") == 1
+    assert "同格" in out["sources"]["note"] and "神使" in out["sources"]["note"]
+
+
+def test_from_report_same_slot_three_units_and_tie():
+    inp, warnings = from_report(src_stub(), same_slot_battle((100, 100, 0)), {})
+    out, _ = normalize_input(inp)
+    units = {u["uid"]: u for u in out["units"]}
+    assert units["1:900001"]["relation"] is None                       # 气势并列时取先出现者做主体
+    assert units["1:900002"]["relation"] == {"kind": "神使", "owner": "1:900001"}
+    assert units["1:900003"]["relation"] == {"kind": "神使", "owner": "1:900001"}
+    assert sum(1 for w in warnings if "按同格推断" in w) == 2           # 每个被推断的单位一条警告
