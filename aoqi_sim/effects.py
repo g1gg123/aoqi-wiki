@@ -3,7 +3,10 @@
 首版只实现骨架用得到的积木；PLANNED 中的积木可以写进配置并通过加载校验，
 运行到时记录「不支持」。「击杀后加属性」= 时机「击杀」+ 积木「属性加成」，不是单独积木。
 """
+import math
+
 from .model import STATS
+from .status import DURATION_UNITS, TAGS, Status
 
 
 class PluginError(ValueError):
@@ -19,12 +22,40 @@ IMPLEMENTED = {
     "改气势": {"value": "number"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side"},
     "百分比伤害": {"multiplier": "number"},
+    "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
+              "duration?": "duration", "tags?": "tags", "params?": "dict"},
+    "移除状态": {"name": "str"},
+    "加灵盾": {"value?": "number", "base_hp_rate?": "number"},
+    "回血": {"value?": "number", "base_hp_rate?": "number"},
+    "额外出手": {"kind": "extra_kind"},
+    "额外回合": {"when": "turn_when"},
+    "改计数": {"name": "str", "value": "number", "cap?": "number"},
 }
-NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "改气势", "百分比伤害"}
-PLANNED = ("毁灭伤害", "固定伤害", "加灵盾", "回血", "加状态", "移除状态", "额外出手", "额外回合", "变身")
+NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "改气势", "百分比伤害", "加状态", "移除状态", "加灵盾", "回血",
+                "额外出手", "额外回合", "改计数"}
+PLANNED = ("毁灭伤害", "固定伤害", "变身")
+EXTRA_KINDS = ("连击", "二段连击", "连携")
+TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
 
 
-def validate_effect(d, where):
+def _is_ref(v):
+    return isinstance(v, str) and v.startswith("$")
+
+
+def _check_refs(v, declared, where):
+    """积木中任意位置的「$参数名」都必须是插件声明过的参数。"""
+    if _is_ref(v):
+        if v[1:] not in declared:
+            raise PluginError("%s：引用了未声明的参数 %s" % (where, v[1:]))
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            _check_refs(x, declared, "%s.%s" % (where, k))
+    elif isinstance(v, list):
+        for n, x in enumerate(v):
+            _check_refs(x, declared, "%s[%d]" % (where, n))
+
+
+def validate_effect(d, where, declared=()):
     if not isinstance(d, dict) or "effect" not in d:
         raise PluginError("%s 缺少 effect" % where)
     name = d["effect"]
@@ -39,13 +70,17 @@ def validate_effect(d, where):
     extra = sorted(set(d) - allowed)
     if extra:
         raise PluginError("%s：积木 %s 不支持字段 %s" % (where, name, "、".join(extra)))
+    _check_refs(d, declared, where)
     for key, kind in spec.items():
         optional, key = key.endswith("?"), key.rstrip("?")
         if key not in d:
             if optional:
                 continue
             raise PluginError("%s：积木 %s 缺少 %s" % (where, name, key))
-        _check_value(d[key], kind, "%s.%s" % (where, key))
+        if not _is_ref(d[key]):
+            _check_value(d[key], kind, "%s.%s" % (where, key))
+    if name in ("加灵盾", "回血") and ("value" in d) == ("base_hp_rate" in d):
+        raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
     return dict(d)
 
 
@@ -60,9 +95,37 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为 flat 或 rate" % where)
     if kind == "side" and v not in ("己阵", "敌阵"):
         raise PluginError("%s 应为己阵或敌阵" % where)
+    if kind == "count" and not (isinstance(v, int) and not isinstance(v, bool) and v >= 1):
+        raise PluginError("%s 应为正整数" % where)
+    if kind == "dict" and not isinstance(v, dict):
+        raise PluginError("%s 应为对象" % where)
+    if kind == "tags" and not (isinstance(v, list) and all(t in TAGS for t in v)):
+        raise PluginError("%s：标签应取自 %s" % (where, "、".join(TAGS)))
+    if kind == "extra_kind" and v not in EXTRA_KINDS:
+        raise PluginError("%s 应为 %s 之一" % (where, "、".join(EXTRA_KINDS)))
+    if kind == "turn_when" and v not in TURN_WHEN:
+        raise PluginError("%s 应为 %s 之一" % (where, "、".join(TURN_WHEN)))
+    if kind == "duration":
+        left = v.get("left") if isinstance(v, dict) else None
+        ok = (isinstance(v, dict) and set(v) == {"unit", "left"} and v["unit"] in DURATION_UNITS
+              and (_is_ref(left) or (isinstance(left, int) and not isinstance(left, bool) and left >= 1)))
+        if not ok:
+            raise PluginError("%s 应为 {unit: %s, left: 正整数}" % (where, "/".join(DURATION_UNITS)))
+
+
+def _resolve(v, params):
+    """把积木中的「$参数名」替换为绑定时的参数值。"""
+    if _is_ref(v):
+        return params[v[1:]]
+    if isinstance(v, dict):
+        return {k: _resolve(x, params) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_resolve(x, params) for x in v]
+    return v
 
 
 def apply_effect(engine, effect, targets, ctx, source):
+    effect = _resolve(effect, ctx.get("params") or {})
     name = effect["effect"]
     if name in PLANNED:
         engine.unsupported("积木 %s 尚未实现" % name, source)
@@ -87,3 +150,28 @@ def apply_effect(engine, effect, targets, ctx, source):
             return
         for uid in targets:
             engine.strike(owner.uid, uid, effect["multiplier"], source)
+    elif name == "加状态":
+        for uid in targets:
+            engine.add_status(uid, Status(effect["name"], source, stacks=effect.get("stacks", 1),
+                                          max_stacks=effect.get("max_stacks"), charges=effect.get("charges"),
+                                          duration=effect.get("duration"), tags=effect.get("tags") or (),
+                                          params=effect.get("params")), source)
+    elif name == "移除状态":
+        for uid in targets:
+            engine.remove_status(uid, effect["name"], source)
+    elif name in ("加灵盾", "回血"):
+        for uid in targets:
+            if "value" in effect:
+                amount = effect["value"]
+            else:
+                amount = math.floor(engine.base_hp(uid) * effect["base_hp_rate"])
+            (engine.add_shield if name == "加灵盾" else engine.heal)(uid, amount, source)
+    elif name == "额外出手":
+        for uid in targets:
+            engine.grant_extra_action(uid, effect["kind"], source)
+    elif name == "额外回合":
+        for uid in targets:
+            engine.grant_extra_turn(engine.units[uid].team, uid, effect["when"], source)
+    elif name == "改计数":
+        for uid in targets:
+            engine.add_counter(uid, effect["name"], effect["value"], source, cap=effect.get("cap"))

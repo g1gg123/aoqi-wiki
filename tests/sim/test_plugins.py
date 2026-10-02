@@ -109,11 +109,11 @@ def test_apply_effect_dispatches():
     apply_effect(eng, {"effect": "属性加成", "stat": "双攻", "value": 5}, ["0:1"], ctx, "插件 x")
     apply_effect(eng, {"effect": "改阵营资源", "resource": "通灵之魂", "value": -3, "side": "敌阵"}, [], ctx, "插件 x")
     apply_effect(eng, {"effect": "百分比伤害", "multiplier": 0.5}, ["1:2"], ctx, "插件 x")
-    apply_effect(eng, {"effect": "加灵盾", "value": 1}, ["0:1"], ctx, "插件 x")
+    apply_effect(eng, {"effect": "变身", "value": 1}, ["0:1"], ctx, "插件 x")
     assert eng.calls == [
         ("add_bonus", "0:1", "超物攻", 5, "flat", "插件 x"), ("add_bonus", "0:1", "超魔攻", 5, "flat", "插件 x"),
         ("change_resource", 1, "通灵之魂", -3, "插件 x"), ("strike", "0:1", "1:2", 0.5, "插件 x"),
-        ("unsupported", "积木 加灵盾 尚未实现", "插件 x")]
+        ("unsupported", "积木 变身 尚未实现", "插件 x")]
     eng.calls = []
     apply_effect(eng, {"effect": "百分比伤害", "multiplier": 0.5}, ["1:2"], dict(ctx, owner=None), "插件 y")
     assert eng.calls == [("unsupported", "场景插件的百分比伤害没有攻击者", "插件 y")]
@@ -157,3 +157,25 @@ def test_load_plugin_meta_type_errors(field, value, message):
     with pytest.raises(PluginError, match=re.escape(message)) as e:
         load_plugin(data, "F")
     assert "F" in str(e.value)
+
+
+def test_effect_param_reference_and_new_effects():
+    p = load_plugin({"id": "x", "name": "x", "status": "待验证", "params": {"v": 0.1, "n": None}, "triggers": [
+        {"when": "开战", "target": "自身", "do": [
+            {"effect": "受伤减少", "value": "$v"},
+            {"effect": "加状态", "name": "s", "duration": {"unit": "出手", "left": "$n"}},
+            {"effect": "加灵盾", "base_hp_rate": 0.5},
+            {"effect": "改计数", "name": "战意", "value": 2, "cap": 6}]}]})
+    assert p["params"] == {"v": 0.1, "n": None}
+
+
+def test_bad_param_reference_rejected():
+    with pytest.raises(PluginError, match="未声明的参数 w"):
+        load_plugin({"id": "x", "name": "x", "status": "待验证", "params": {"v": 1}, "triggers": [
+            {"when": "开战", "target": "自身", "do": [{"effect": "受伤减少", "value": "$w"}]}]})
+
+
+def test_shield_effect_needs_one_amount():
+    with pytest.raises(PluginError, match="value 与 base_hp_rate 只能写一个"):
+        load_plugin({"id": "x", "name": "x", "status": "待验证", "triggers": [
+            {"when": "开战", "target": "自身", "do": [{"effect": "加灵盾"}]}]})

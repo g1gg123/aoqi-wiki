@@ -185,3 +185,17 @@ def test_valid_initial_and_resources_still_pass():
     out, _ = normalize_input(data)
     assert out["units"][1]["initial"]["hp"] == 0
     assert out["scene"]["resources"]["0"]["魂"] == {"value": 5, "max": 14}
+
+
+def test_unit_plugins_with_params_and_handlers():
+    u = make_unit(0, 1, 0, plugins=["a", {"id": "b", "params": {"value": 0.3}}], handlers=["handler:7433"])
+    out, _ = normalize_input(make_input([u, make_unit(1, 2, 0)]))
+    assert out["units"][0]["handlers"] == ["handler:7433"]
+
+
+@pytest.mark.parametrize("plugins,handlers", [([{"id": ""}], []), ([{"id": "a", "params": 1}], []),
+                                              ([], ["7433"]), ([], [7433])])
+def test_unit_plugins_handlers_invalid(plugins, handlers):
+    u = make_unit(0, 1, 0, plugins=plugins, handlers=handlers)
+    with pytest.raises(InputError):
+        normalize_input(make_input([u, make_unit(1, 2, 0)]))

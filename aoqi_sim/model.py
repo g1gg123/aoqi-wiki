@@ -25,6 +25,7 @@ RELATIONS = ("契约", "召唤", "神使")
 DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "plugins": {"0": [], "1": []},
                  "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}}, "stop_on_unsupported": False}
 _LINEUP = re.compile(r"^(\d)\+(\d)$")
+_HANDLER = re.compile(r"^handler:\d+$")
 
 
 class InputError(ValueError):
@@ -86,7 +87,8 @@ def _check_unit(u, where):
     slot = u["slot"]
     if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot <= 8:
         raise InputError("%s：slot 应为 0–8" % where)
-    for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None)):
+    for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None),
+                         ("handlers", [])):
         u.setdefault(key, copy.deepcopy(default))
     panel = u["panel"]
     if panel is not None:
@@ -134,9 +136,19 @@ def _check_unit(u, where):
             raise InputError("%s.relation 应为 {kind: 契约/召唤/神使, owner: uid}" % where)
         if rel["owner"] == u["uid"]:
             raise InputError("%s.relation 不能指向自身" % where)
-    for key in ("plugins", "tags"):
-        if not isinstance(u[key], list) or not all(isinstance(x, str) for x in u[key]):
-            raise InputError("%s.%s 应为字符串列表" % (where, key))
+    if not isinstance(u["tags"], list) or not all(isinstance(x, str) for x in u["tags"]):
+        raise InputError("%s.tags 应为字符串列表" % where)
+    if not isinstance(u["plugins"], list):
+        raise InputError("%s.plugins 应为列表" % where)
+    for n, p in enumerate(u["plugins"]):
+        ok = (isinstance(p, str) and p) or (
+            isinstance(p, dict) and set(p) <= {"id", "params"} and isinstance(p.get("id"), str) and p["id"]
+            and isinstance(p.get("params", {}), dict))
+        if not ok:
+            raise InputError("%s.plugins[%d] 应为插件 ID 或 {id, params}" % (where, n))
+    if not isinstance(u["handlers"], list) or not all(
+            isinstance(h, str) and _HANDLER.match(h) for h in u["handlers"]):
+        raise InputError("%s.handlers 应为形如 handler:<raceId> 的字符串列表" % where)
 
 
 def _check_relation_cycles(units, by_uid):

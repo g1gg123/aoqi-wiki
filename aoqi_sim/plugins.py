@@ -15,7 +15,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "target.is_owner")
 FILTERS = ("tag", "not_tag")
 STATUSES = ("文档确认", "实战验证", "待验证")
-_PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note")
+_PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params")
 _TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit")
 
 
@@ -35,6 +35,11 @@ def load_plugin(data, where="插件"):
         raise PluginError("%s：source 应为对象" % where)
     if "note" in data and not isinstance(data["note"], str):
         raise PluginError("%s：note 应为字符串" % where)
+    params = data.get("params") or {}
+    if not isinstance(params, dict) or not all(
+            isinstance(k, str) and k and (v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)))
+            for k, v in params.items()):
+        raise PluginError("%s：params 应为 {参数名: 默认数值或 null}" % where)
     if data["status"] not in STATUSES:
         raise PluginError("%s：status 应为 %s 之一" % (where, "、".join(STATUSES)))
     triggers = data["triggers"]
@@ -42,11 +47,11 @@ def load_plugin(data, where="插件"):
         raise PluginError("%s：triggers 应为非空列表" % where)
     label = "%s（%s）" % (where, data["id"])
     return {"id": data["id"], "name": data["name"], "status": data["status"],
-            "source": data.get("source") or {},
-            "triggers": [_check_trigger(t, "%s.triggers[%d]" % (label, n)) for n, t in enumerate(triggers)]}
+            "source": data.get("source") or {}, "params": dict(params),
+            "triggers": [_check_trigger(t, "%s.triggers[%d]" % (label, n), params) for n, t in enumerate(triggers)]}
 
 
-def _check_trigger(t, where):
+def _check_trigger(t, where, declared=()):
     if not isinstance(t, dict):
         raise PluginError("%s 应为对象" % where)
     extra = sorted(set(t) - set(_TRIGGER_KEYS))
@@ -77,7 +82,7 @@ def _check_trigger(t, where):
     do = t.get("do")
     if not isinstance(do, list) or not do:
         raise PluginError("%s：do 应为非空积木列表" % where)
-    effects = [validate_effect(e, "%s.do[%d]" % (where, n)) for n, e in enumerate(do)]
+    effects = [validate_effect(e, "%s.do[%d]" % (where, n), declared) for n, e in enumerate(do)]
     for e in effects:
         if e["effect"] in NEEDS_TARGET and target is None:
             raise PluginError("%s：积木 %s 需要 target" % (where, e["effect"]))

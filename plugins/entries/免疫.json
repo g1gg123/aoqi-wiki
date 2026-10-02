@@ -1,0 +1,33 @@
+{
+  "id": "词条:免疫",
+  "name": "免疫",
+  "status": "文档确认",
+  "params": {
+    "hits": null
+  },
+  "source": {
+    "kind": "官方词条",
+    "name": "免疫",
+    "where": "battleconfig EntryConfigXML"
+  },
+  "note": "免疫攻击伤害；技能写明持续受击次数时作为参数 hits",
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "免疫",
+          "tags": [
+            "正面"
+          ],
+          "duration": {
+            "unit": "受击",
+            "left": "$hits"
+          }
+        }
+      ]
+    }
+  ]
+}

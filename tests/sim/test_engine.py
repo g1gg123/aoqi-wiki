@@ -236,10 +236,10 @@ def test_empty_selection_keeps_targetless_effect_running():
 
 def test_empty_selection_still_reports_planned_effect():
     p = load_plugin({"id": "scene.planned", "name": "空筛选未实现", "status": "待验证", "triggers": [
-        {"when": "大回合开始", "target": "行动者", "do": [{"effect": "加灵盾", "value": 1}]}]})
+        {"when": "大回合开始", "target": "行动者", "do": [{"effect": "变身", "value": 1}]}]})
     data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)], plugins={"0": ["scene.planned"], "1": []})
     result = Engine(data, {"scene.planned": p}).run()
-    assert result["unsupported"][0]["message"] == "积木 加灵盾 尚未实现"
+    assert result["unsupported"][0]["message"] == "积木 变身 尚未实现"
 
 
 def test_after_action_self_damage_kill_skips_basic_vigour():
@@ -443,7 +443,6 @@ def _granting(kind, when="出手后"):
          "limit": {"per_battle": 1}}]})
 
 
-@pytest.mark.skip(reason="依赖 Task 6 积木")
 def test_combo_extra_action_runs_after_actor():
     me = make_unit(0, 1, 0, plugins=["g"])
     eng = Engine(make_input([me, make_unit(1, 2, 0, hp=100000)], max_rounds=1), {"g": _granting("连击")})
@@ -452,7 +451,6 @@ def test_combo_extra_action_runs_after_actor():
         ("0:1", None, True), ("0:1", "连击", False), ("1:2", None, True)]
 
 
-@pytest.mark.skip(reason="依赖 Task 6 积木")
 def test_combo_does_not_chain():
     always = load_plugin({"id": "g", "name": "g", "status": "待验证", "triggers": [
         {"when": "出手后", "if": {"actor.is_owner": True}, "target": "自身",
@@ -504,7 +502,6 @@ def test_extra_turn_timings():
     assert eng.queue.take_turn() == (1, "1:9") and eng.queue.extra is True
 
 
-@pytest.mark.skip(reason="依赖 Task 6 积木")
 def test_extra_turn_from_queue_flag_in_run():
     g = load_plugin({"id": "g", "name": "g", "status": "待验证", "triggers": [
         {"when": "大回合开始", "target": "自身", "do": [{"effect": "额外回合", "when": "大回合末"}]}]})

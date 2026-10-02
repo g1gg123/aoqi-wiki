@@ -103,17 +103,33 @@ class Engine(object):
         self.unsupported_list = []
 
     def _bind(self, plugins):
+        """绑定插件：返回 [(插件, 阵营, 持有者 uid 或 None, 参数)]。单位插件可写成 {"id", "params"}。"""
         out = []
         for spec in self.input["units"]:
-            for pid in spec["plugins"]:
+            for item in spec["plugins"]:
+                pid, given = (item, {}) if isinstance(item, str) else (item["id"], item.get("params") or {})
                 if pid not in plugins:
                     raise InputError("单位 %s 引用了不存在的插件 %s" % (spec["uid"], pid))
-                out.append((plugins[pid], spec["team"], spec["uid"]))
+                out.append((plugins[pid], spec["team"], spec["uid"],
+                            self._params(plugins[pid], given, "单位 %s" % spec["uid"])))
         for team in (0, 1):
             for pid in self.input["scene"]["plugins"][str(team)]:
                 if pid not in plugins:
                     raise InputError("阵营 %d 的场景插件 %s 不存在" % (team, pid))
-                out.append((plugins[pid], team, None))
+                out.append((plugins[pid], team, None, self._params(plugins[pid], {}, "阵营 %d" % team)))
+        return out
+
+    @staticmethod
+    def _params(plugin, given, who):
+        declared = plugin.get("params") or {}
+        unknown = sorted(set(given) - set(declared))
+        if unknown:
+            raise InputError("%s 的插件 %s 没有参数 %s" % (who, plugin["id"], "、".join(unknown)))
+        out = dict(declared)
+        out.update(given)
+        for k, v in sorted(out.items()):
+            if v is None:
+                raise InputError("%s 的插件 %s 缺少参数 %s" % (who, plugin["id"], k))
         return out
 
     # ---- 主循环 ----
@@ -495,11 +511,12 @@ class Engine(object):
         allow_dead = (target.uid,) if timing in ("击杀", "首次死亡") and target is not None else ()
         self.depth += 1
         try:
-            for bi, (plugin, team, owner_uid) in enumerate(self.bindings):
+            for bi, (plugin, team, owner_uid, params) in enumerate(self.bindings):
                 owner = self.units.get(owner_uid) if owner_uid else None
                 if owner is not None and not owner.alive and target is not owner:
                     continue
-                ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team}
+                ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
+                       "params": params}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing or not matches(trig["if"], ctx):
                         continue

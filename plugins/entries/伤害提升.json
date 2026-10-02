@@ -1,0 +1,26 @@
+{
+  "id": "词条:伤害提升",
+  "name": "伤害提升",
+  "status": "文档确认",
+  "params": {
+    "value": null
+  },
+  "source": {
+    "kind": "官方词条",
+    "name": "伤害提升",
+    "where": "battleconfig EntryConfigXML"
+  },
+  "note": "灵初正面，造成的攻击伤害提升 ARG，上限 150%（上限尚未建模）",
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "伤害提升",
+          "value": "$value"
+        }
+      ]
+    }
+  ]
+}
