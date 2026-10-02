@@ -90,3 +90,63 @@ def test_load_lineup_rejects_wrong_team(tmp_path):
     path.write_text("[]", encoding="utf-8")
     with pytest.raises(ValueError, match="格式不对"):
         load_lineup(str(path))
+
+
+import base64
+
+from aoqi_sim.inputs import from_formation
+
+
+def formation_code(text):
+    return "AQ" + base64.b64encode(text.encode("ascii")).decode("ascii") + "LEGEND"
+
+
+CODE = formation_code("{v0sc{h{i306260}p{i806250}}ps[{p0r7505}{ar2p1r7580a{p1r7573}}"
+                      "{ar1p5r7532a{p8r7397}}{p4r6248}]a6i17}")
+DICTIONARY = {str(r): {"raceId": r, "orgName": "精灵%d" % r, "groupRaceId": 0, "quality": ""}
+              for r in (7505, 7580, 7573, 7532, 7397, 6248)}
+
+
+def roster_pet(iid, race, power=10, sgs="66:8:66"):
+    return {"instance_id": iid, "race_id": race, "name": "背包%d" % iid, "power": power, "hp": 3000000,
+            "speed": 1500, "super_phy_atk": 900000, "super_mag_atk": 200000, "super_phy_def": 400000,
+            "super_mag_def": 350000, "crit": 1.0, "anti_crit": 0.38, "hit": 2.0, "evade": 0.4, "strike": 1.0,
+            "block": 0.38, "strengthen_power": 100, "resist_power": 84,
+            "raw": {"sgs": sgs, "badge": "", "astrolabe": "", "ns": 100000 + race, "us": "%d" % (200000 + race)}}
+
+
+ROSTER = {"pets": [roster_pet(1, 7505, power=10), roster_pet(2, 7505, power=20), roster_pet(3, 7580),
+                   roster_pet(4, 7573), roster_pet(5, 7532), roster_pet(6, 7397)]}
+LINEUP = {"version": 1, "units": [{
+    "uid": "1:5", "team": 1, "fighter_id": 5, "race_id": 155482, "name": "极渊恶灵", "slot": 7, "panel": None,
+    "skills": {"normal": {"id": 115482, "multiplier": None}, "ultimate": {"id": 215482, "multiplier": None}},
+    "relation": None, "plugins": [], "tags": ["精英"],
+    "initial": {"max_hp": 12050000, "hp": 12050000, "vigour": 50, "shield": 0}}],
+    "hero": None, "sources": {"kind": "report"}}
+
+
+def formation_src():
+    return {"dictionary": DICTIONARY, "skills": SKILLS, "cfg": CFG}
+
+
+def test_from_formation_builds_units_relations_and_warnings():
+    inp, warnings = from_formation(formation_src(), CODE, ROSTER, LINEUP)
+    out, _ = normalize_input(inp)
+    mine = {u["uid"]: u for u in out["units"] if u["team"] == 0}
+    assert sorted(mine) == ["0:2", "0:3", "0:4", "0:5", "0:6"]          # 7505 取战斗力高的 2 号
+    assert mine["0:4"]["slot"] == 1 and mine["0:4"]["relation"] == {"kind": "神使", "owner": "0:3"}
+    assert mine["0:6"]["slot"] == 8 and mine["0:6"]["relation"] == {"kind": "召唤", "owner": "0:5"}
+    assert mine["0:2"]["panel"]["生命"] == 3000000 and mine["0:2"]["panel"]["起始气势"] == 80
+    assert mine["0:2"]["skills"]["normal"] == {"id": 107505, "multiplier": None}
+    assert out["heroes"]["0"]["hp"] == 50000 and out["heroes"]["1"] is None
+    assert out["sources"]["formation_index"] == 17 and out["sources"]["extra"] == {"i": 806250}
+    assert any("4 号格的 精灵6248 未拥有" in w for w in warnings)
+    assert any("另有候选" in w for w in warnings)        # 7505 有两只，默认取战斗力高的并提示
+    assert [u["uid"] for u in out["units"] if u["team"] == 1] == ["1:5"]
+
+
+def test_from_formation_instance_choice():
+    inp, _ = from_formation(formation_src(), CODE, ROSTER, LINEUP, instance_choice={7505: 1})
+    assert "0:1" in [u["uid"] for u in inp["units"]]
+    with pytest.raises(ValueError, match="背包里没有实例 99"):
+        from_formation(formation_src(), CODE, ROSTER, LINEUP, instance_choice={7505: 99})

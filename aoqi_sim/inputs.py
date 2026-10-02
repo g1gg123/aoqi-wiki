@@ -2,8 +2,11 @@
 import copy
 import json
 
+from aoqi_client.formation_code import build_slots, decode, pets_by_base, race_info
+from aoqi_client.panel import progression_props
+
 from .damage import skill_multiplier
-from .model import DEFAULT_SCENE, PANEL_KEYS, uid_of
+from .model import DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .sources import _skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw, team_heroes
 
 
@@ -108,3 +111,75 @@ def load_lineup(path):
     if any(not isinstance(u, dict) or u.get("team") != 1 for u in data["units"]):
         raise ValueError("敌方阵容只能包含队伍 1 的单位：%s" % path)
     return data
+
+
+PANEL_FROM_ROSTER = {"生命": "hp", "速度": "speed", "超物攻": "super_phy_atk", "超魔攻": "super_mag_atk",
+                     "超物防": "super_phy_def", "超魔防": "super_mag_def", "暴击率": "crit", "防暴率": "anti_crit",
+                     "命中率": "hit", "闪避率": "evade", "破击率": "strike", "格挡率": "block",
+                     "强化之力": "strengthen_power", "抵抗之力": "resist_power"}
+
+
+def _roster_unit(src, pet, slot):
+    """背包导出的一只精灵 → 我方单位。面板直接用服务器最终面板（已含养成），起始气势从养成编码重算。"""
+    raw = pet.get("raw") or {}
+    props, _ = progression_props(raw.get("sgs"), raw.get("badge"), raw.get("astrolabe"), src["cfg"])
+    panel = {k: pet.get(v) for k, v in PANEL_FROM_ROSTER.items()}
+    panel["起始气势"] = props.get("起始气势", 0.0)
+    return {"uid": uid_of(0, pet["instance_id"]), "team": 0, "fighter_id": pet["instance_id"],
+            "race_id": pet["race_id"], "name": pet.get("name") or "", "slot": slot, "panel": panel,
+            "skills": {"normal": skill_entry(src, raw.get("ns")), "ultimate": skill_entry(src, raw.get("us"))},
+            "relation": None, "plugins": [], "tags": [], "initial": None}
+
+
+def from_formation(src, code, roster, lineup, instance_choice=None, scene=None):
+    """阵型代码 + 背包导出 + 敌方阵容 → BattleInput。
+
+    站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
+    instance_choice={本体raceId: 实例ID} 可指定。阵型代码中 sc.p（含义未确认）原样记入 sources.extra。
+    """
+    decoded = decode(code)
+    info = race_info(src["dictionary"])
+    pets = list(roster.get("pets") or [])
+    by_base = pets_by_base(pets, info)
+    for base, iid in (instance_choice or {}).items():
+        chosen = [p for p in pets if p["instance_id"] == iid]
+        if not chosen:
+            raise ValueError("背包里没有实例 %s" % iid)
+        by_base[int(base)] = chosen
+    slots, warnings = build_slots(decoded, by_base, info)
+    units, placed = [], {}
+    for s in slots:
+        for note in s["notes"]:
+            if note.startswith("另有候选"):
+                warnings.append("%d 号格 %s：%s" % (s["slot"], s["base_name"], note))
+        if s["base_race_id"] is None:
+            continue
+        if s["pet"] is None:
+            warnings.append("%d 号格的 %s 未拥有，已跳过" % (s["slot"], s["base_name"]))
+            continue
+        if s["pet"]["instance_id"] in placed:
+            continue
+        unit = _roster_unit(src, s["pet"], s["slot"])
+        units.append(unit)
+        placed[s["pet"]["instance_id"]] = unit
+    for s in slots:
+        if not s["link_type"] or s["link_pet"] is None or s["pet"] is None:
+            continue
+        if s["link_type"] not in RELATIONS:
+            warnings.append("%d 号格的关联类型 %s 未知，未建立关联" % (s["slot"], s["link_type"]))
+            continue
+        owner = placed[s["pet"]["instance_id"]]
+        linked = placed.get(s["link_pet"]["instance_id"])
+        if linked is None:                    # 与主体同格的关联精灵（神使）
+            linked = _roster_unit(src, s["link_pet"], s["slot"])
+            units.append(linked)
+            placed[s["link_pet"]["instance_id"]] = linked
+        linked["relation"] = {"kind": s["link_type"], "owner": owner["uid"]}
+    sc_part = decoded.get("sc") or {}
+    hero_sid = (sc_part.get("h") or {}).get("i")
+    enemy = [copy.deepcopy(u) for u in lineup["units"]]
+    return {"version": 1, "units": units + enemy,
+            "heroes": {"0": hero_entry(src, hero_sid), "1": copy.deepcopy(lineup.get("hero"))},
+            "scene": _scene(scene),
+            "sources": {"kind": "formation_code", "formation_index": decoded.get("i"), "extra": sc_part.get("p"),
+                        "enemy": copy.deepcopy(lineup.get("sources", {}))}}, warnings
