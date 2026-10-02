@@ -1935,89 +1935,106 @@ def cmd_coverage(a):
 **Interfaces:**
 - Consumes: Task 4 `end_turn`；Task 5 `peek_extra/take_extra/clear_extra`。
 - Produces:
-  - `CHECKS` 末尾加 `("extra_action", "额外出手")`、`("shield", "灵盾")`。
+  - `CHECKS` 末尾加 `("extra_action", "额外出手")`、`("shield", "灵盾获得")`。
   - 重放在每次识别到新的完整回合（大回合开始或回合序号变化）之前，对上一个完整回合所属方调用 `eng.end_turn(prev_side)`；大回合切换时顺序为 `end_turn(prev)` → `end_round()` → `begin_round()`。
-  - 「额外出手」：每条精灵出手记录处理前，`pred = eng.peek_extra()[0]`；期望值 = 本条非常规出手时为出手者，常规出手时为 None。`pred` 不为 None 或（本条非常规且出手者已建模）时计入，否则跳过「未建模」。比较后：本条非常规且 `pred == 出手者` 时 `eng.take_extra()`，否则 `eng.clear_extra()`。「已建模」= 单位 `plugins` 或 `handlers` 非空。
-  - 「灵盾」：执行之后、同步之前，对出手者与各伤害目标：已建模的单位比较 `eng.units[uid].shield` 与战报 `ashp`（出手者取 `cn`，目标取各自 `tn`），缺值跳过「战报缺少该值」；未建模跳过「未建模」。
+  - 两项检查只统计挂了专属处理器的单位，即 `handlers` 非空；词条插件目前不产生额外出手和灵盾，其余单位记跳过「未建模」。
+  - 「额外出手」：每条精灵出手记录处理前，`pred = eng.peek_extra()[0]`；期望值 = 本条非常规出手时为出手者，常规出手时为 None。没有预测的常规出手记跳过「无预测的常规出手」；没有预测且出手者无处理器的非常规出手记跳过「未建模」。有预测或有处理器的非常规出手计入比较；本条非常规且预测等于出手者时 `eng.take_extra()`，否则 `eng.clear_extra()`。执行非常规出手时按额外出手处理，其中不再叠加连击。
+  - 「灵盾获得」：预测取引擎从本条记录执行开始到下一条记录开始前（含其间触发的完整回合结束）产生的「灵盾」事件数值；对照取本条记录 `cn`/`tn` 的 `ab_shps` 正数项，按单位比较排序后的数值列表。`ab_shps` 为逗号分隔的「-1_数值_序号」，负数消耗不计入获得；仅在战报或预测有获得时检查该单位。不比较 `ashp`：极获得灵盾的那条记录中它仍为 0，完整回合结束时的获得也记在该完整回合最后一条记录里。
 
-- [ ] **Step 1: 写失败测试**（追加到 `tests/sim/test_replay.py`，沿用该文件已有的合成战报构造辅助函数；以下用 `_battle(actions)`、`_act(...)` 表示文件中现成的辅助，执行时按实际名称替换）
+- [ ] **Step 1: 写失败测试**（追加到 `tests/sim/test_replay.py`，沿用该文件已有的合成战报辅助函数；实际测试如下）
 
-```python
-def test_extra_action_check_counts_modeled_only(monkeypatch):
-    # 0:1 已建模（有 handlers），一条常规出手后跟一条非常规出手
-    ...
+| 测试名 | 断言 |
+|---|---|
+| `test_extra_action_check_counts_predictions_and_modeled_extras` | 有处理器的单位常规出手后预测一次连击，下一条非常规出手吻合，`checked == matched == 1`；两条无预测的常规出手跳过。 |
+| `test_extra_action_mismatch_clears_pending` | 预测连击后战报直接常规出手，只有第 2 条产生差异（期望 None、预测为原出手者）；待执行额外出手清空，第 3 条不再计入。 |
+| `test_shield_check_compares_gains_including_turn_end` | 出手后获得 100、完整回合结束获得 30，与同条 `ab_shps` 的正数项排序比较；改为 90 时报告 `[30.0, 90.0]` 与 `[30.0, 100.0]` 的差异，负数消耗不算获得。 |
+| `test_shield_gains_of_unhandled_units_are_skipped` | 无处理器单位的灵盾获得不计入检查，记跳过「未建模」。 |
+| `test_turn_end_fired_between_turns` | 战报从 0 方回合 1 → 1 方回合 1 → 0 方回合 2，完整回合结束回调依次收到 `[0, 1]`。 |
 
-
-def test_extra_action_mismatch_clears_pending():
-    ...
-
-
-def test_shield_check_compares_ashp():
-    ...
-
-
-def test_turn_end_fired_between_turns():
-    ...
-```
-
-执行本任务时先读 `tests/sim/test_replay.py` 的辅助函数，再把上面四个测试写全：
-1. `test_extra_action_check_counts_modeled_only`：输入中单位 0:1 带一个测试处理器（`handlers={7: 模块}` 通过 `replay(..., handlers=...)` 注入，见下），其「出手后」回调对自己 `grant_extra_action("连击")`；战报为 0:1 常规出手 → 0:1 非常规出手 → 1:2 常规出手。断言 `extra_action` 的 `checked == 3`、`matched == 3`。另一单位 1:2 未建模，它的常规出手在 `pred` 为 None 时仍计入（期望 None、预测 None）。
-2. `test_extra_action_mismatch_clears_pending`：同上处理器，但战报中 0:1 之后直接是 1:2 常规出手。断言该条不一致（期望 None，预测 "0:1"），且下一条 0:1 的常规出手记录处 `pred` 为 None（待执行额外出手已清空）。
-3. `test_shield_check_compares_ashp`：0:1 带处理器，「出手后」给自己 `add_shield(100)`；战报 0:1 出手记录 `cn.ashp=100` → 一致；改成 90 → 不一致且差异中 `expected=90, predicted=100`。
-4. `test_turn_end_fired_between_turns`：处理器在「完整回合结束」时记录 `ctx["event_team"]`；战报为 0 方回合 1 → 1 方回合 1 → 0 方回合 2，断言记录为 `[0, 1]`。
-
-为便于测试，`replay(battle_input, battle, plugins, handlers=None)` 把 `handlers` 透传给 `Engine`。
+为便于测试，`replay(battle_input, battle, plugins, handlers=None)` 把 `handlers` 透传给 `Engine`；测试用 `_handler` 注入处理器，用 `rec`、`battle`、`good_records` 构造合成战报。
 
 - [ ] **Step 2: 运行确认失败**：`python -m pytest -q tests/sim/test_replay.py`。
 
 - [ ] **Step 3: 实现**（`replay` 主循环的改动）
 
+处理器判断、战报获得提取与事件窗口比较：
+
 ```python
-def _modeled(eng, uid):
+def _handled(eng, uid):
+    """单位挂了专属处理器：额外出手与灵盾检查只统计这些单位（词条插件目前不产生这两类效果）。"""
     u = eng.units.get(uid)
-    return bool(u and (u.spec["plugins"] or u.spec["handlers"]))
+    return bool(u and u.spec["handlers"])
+
+
+def _shield_gains(rec):
+    """本条记录中各单位获得的灵盾：cn/tn 的 ab_shps「-1_数值_序号」中数值为正的项，{uid: [数值]}。"""
+    out = {}
+    items = [(rec.get("source"), (rec.get("raw") or {}).get("cn") or {})]
+    items += [(t, (t.get("raw") or {}).get("tn") or {}) for t in rec.get("targets") or []
+              if t.get("kind", "fighter") == "fighter"]
+    for who, numbers in items:
+        if not who:
+            continue
+        for part in str(numbers.get("ab_shps") or "").split(","):
+            fields = part.split("_")
+            value = _num(fields[1]) if len(fields) >= 2 else None
+            if value is not None and value > 0:
+                out.setdefault(_uid(who["team_id"], who["fighter_id"]), []).append(value)
+    return out
+
+
+def _close_shield_window(eng, window, check):
+    """对照一条记录的灵盾获得：战报记在该条（含其后完整回合结束的获得），引擎取从执行到下一条记录开始前的事件。"""
+    if window is None:
+        return
+    ctx, actual, start = window
+    predicted = {}
+    for e in eng.log[start:]:
+        if e["type"] == "灵盾":
+            predicted.setdefault(e["unit"], []).append(float(e["value"]))
+    for uid in sorted(set(actual) | set(predicted)):
+        if not _handled(eng, uid):
+            check.skip("未建模")
+            continue
+        exp, got = sorted(actual.get(uid, [])), sorted(predicted.get(uid, []))
+        check.check(exp == got, dict(ctx, unit=uid), exp, got)
 ```
 
-主循环中：在 `round_start` 分支开头，`if prev_side is not None: eng.end_turn(prev_side)` 再 `eng.end_round()`；在 `elif turn != turns.get(team)` 分支开头，`if prev_side is not None: eng.end_turn(prev_side)`；两个分支末尾 `prev_side = team`（`prev_side` 初值 None）。
+主循环初始化 `prev_side = None`、`window = None`。在 `round_start` 分支开头，`if prev_side is not None: eng.end_turn(prev_side)` 再 `eng.end_round()`；在 `elif turn != turns.get(team)` 分支开头，同样先调用 `eng.end_turn(prev_side)`；两个分支末尾 `prev_side = team`。
+
+在上述完整回合/大回合切换之后、处理本条出手之前，关闭上一条记录的灵盾窗口：
+
+```python
+        _close_shield_window(eng, window, checks["shield"])
+        window = None
+```
 
 在「常规出手者」检查之前加：
 
 ```python
         pred_extra = eng.peek_extra()[0]
-        expected_extra = None if regular else actor
-        if pred_extra is None and (regular or not _modeled(eng, actor)):
-            checks["extra_action"].skip("未建模" if not regular else "无预测的常规出手")
+        if pred_extra is None and (regular or not _handled(eng, actor)):
+            checks["extra_action"].skip("无预测的常规出手" if regular else "未建模")
         else:
+            expected_extra = None if regular else actor
             checks["extra_action"].check(pred_extra == expected_extra, ctx, expected_extra, pred_extra)
+        extra_kind = None if regular else "未知"   # 非常规出手按额外出手执行（其中不再叠加连击）
         if not regular and pred_extra == actor:
-            eng.take_extra()
+            extra_kind = eng.take_extra()[1]
         else:
-            eng.clear_extra()
+            eng.clear_extra()                    # 与战报不符：清空，不把错误带到后面的记录
 ```
 
-注意第 1 个测试要求「未建模单位在 pred 为 None 的常规出手」计入：把上面跳过条件改为 `if pred_extra is None and not regular and not _modeled(eng, actor)`（即只有「非常规出手、无预测、出手者未建模」才跳过），常规出手一律计入。以测试为准。
-
-执行之后、`_sync` 之前加：
+本条执行前记录 `log_start = len(eng.log)`；执行时透传 `extra=extra_kind`，保证非常规出手不再叠加连击。执行后、同步前保存本条灵盾窗口：
 
 ```python
-        for uid, numbers in [(actor, cn)] + [(_uid(t["team_id"], t["fighter_id"]), (t.get("raw") or {}).get("tn") or {})
-                                             for t in rec.get("targets") or [] if t.get("kind", "fighter") == "fighter"]:
-            if uid not in eng.units:
-                continue
-            if not _modeled(eng, uid):
-                checks["shield"].skip("未建模")
-                continue
-            exp = _num(numbers.get("ashp"))
-            if exp is None:
-                checks["shield"].skip("战报缺少该值")
-                continue
-            checks["shield"].check(eng.units[uid].shield == exp, dict(ctx, unit=uid), exp, eng.units[uid].shield)
+        window = (dict(ctx), _shield_gains(rec), log_start)
 ```
 
-（`cn` 的赋值要提前到这段之前。）
+下一条记录开始前先触发上一方的 `end_turn`，再关闭窗口，因而完整回合结束产生的灵盾仍与上一条记录对照；循环结束时再调用 `_close_shield_window(eng, window, checks["shield"])` 关闭最后一个窗口。
 
 - [ ] **Step 4: 运行确认通过**：`python -m pytest -q`。
-- [ ] **Step 5: 提交**：`git commit -am "feat: 重放触发完整回合结束，新增额外出手与灵盾检查"`
+- [ ] **Step 5: 提交**：`git commit -am "feat: 重放触发完整回合结束，新增额外出手与灵盾获得检查"`
 
 ---
 
