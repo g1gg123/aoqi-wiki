@@ -81,7 +81,7 @@ def log_text(result, inp):
              "胜方：%s；原因：%s；大回合：%s" % (result["winner"], result["reason"], result["rounds"]),
              "不支持的机制：%d 处" % len(result["unsupported"])]
     for e in result["log"]:
-        head = "#%d 回合%s-%s %s" % (e["seq"], e["round"], e["small_round"], e["type"])
+        head = "#%d 大回合%s 本方回合%s %s" % (e["seq"], e["round"], e["turn"], e["type"])
         if e["type"] == "出手":
             lines.append("%s %s 技能 %s（%s，气势 %s）" % (head, n(e["actor"]), e["skill_id"], e["kind"], e["vigour"]))
         elif e["type"] == "伤害":
@@ -93,7 +93,7 @@ def log_text(result, inp):
         elif e["type"] == "不支持":
             lines.append("%s %s（%s）" % (head, e["message"], e["source"]))
         elif e["type"] in ("效果", "气势", "阵营资源"):
-            lines.append("%s %s" % (head, {k: v for k, v in e.items() if k not in ("seq", "round", "small_round", "type")}))
+            lines.append("%s %s" % (head, {k: v for k, v in e.items() if k not in ("seq", "round", "turn", "type")}))
         else:
             lines.append(head)
     for w in result["warnings"]:

@@ -265,3 +265,69 @@ def test_hit_hook_self_kill_does_not_double_damage_or_death():
     assert [(h["actor"], h["value"]) for h in hits] == [("1:2", 5000)]      # 只有钩子那一次伤害
     assert len([e for e in kinds(result, "死亡") if e["unit"] == "1:2"]) == 1
     assert result["final"]["1:2"]["hp"] == 0 and result["final"]["1:2"]["alive"] is False
+
+
+def test_turns_alternate_by_queue_and_log_turn_numbers():
+    units = [make_unit(0, 1, 0), make_unit(0, 3, 1), make_unit(1, 2, 0, hp=10 ** 7)]
+    result = Engine(make_input(units, max_rounds=1), {}).run()
+    acts = kinds(result, "出手")
+    assert [(a["actor"], a["turn"], a["from_queue"]) for a in acts] == [
+        ("0:1", 1, True), ("1:2", 1, True), ("0:3", 2, True)]
+
+
+def test_shenshi_is_not_in_the_regular_queue():
+    shenshi = make_unit(0, 3, 0, relation={"kind": "神使", "owner": "0:1"})
+    units = [make_unit(0, 1, 0), shenshi, make_unit(1, 2, 0, hp=10 ** 7)]
+    result = Engine(make_input(units, max_rounds=2), {}).run()
+    assert "0:3" not in [a["actor"] for a in kinds(result, "出手")]
+
+
+def test_strike_with_forced_judgment_and_applied_value():
+    eng = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), {})
+    predicted = eng.strike("0:1", "1:2", 1.0, "测试", judgment={"critical": True, "block": False},
+                           applied_value=123)
+    assert predicted == 980                         # 500 × 1.96
+    hit = kinds({"log": eng.log}, "伤害")[0]
+    assert (hit["value"], hit["predicted"], hit["critical"], hit["injected"]) == (123, 980, True, True)
+    assert eng.units["1:2"].hp == 1000 - 123
+
+
+def test_applied_value_decides_death_not_the_prediction():
+    p = load_plugin({"id": "scene.kill", "name": "击杀加攻", "status": "待验证", "triggers": [
+        {"when": "击杀", "target": "己阵全体", "do": [{"effect": "属性加成", "stat": "双攻", "value": 100}]}]})
+    enemy = make_unit(1, 2, 0, initial={"max_hp": 1000, "hp": 300, "vigour": 0})
+    data = make_input([make_unit(0, 1, 0, plugins=["scene.kill"]), enemy])
+    eng = Engine(data, {"scene.kill": p})
+    eng.halt_on_end = False
+    assert eng.strike("0:1", "1:2", 1.0, "测试", applied_value=100) == 500
+    assert eng.units["1:2"].alive and kinds({"log": eng.log}, "效果") == []
+    eng.strike("0:1", "1:2", 1.0, "测试", applied_value=200)
+    assert not eng.units["1:2"].alive and len(kinds({"log": eng.log}, "效果")) == 2   # 双攻 = 超物攻、超魔攻各一条
+
+
+def test_applied_value_without_panel_still_deducts():
+    enemy = make_unit(1, 2, 0, panel=None, initial={"max_hp": 1000, "hp": 1000, "vigour": 0})
+    eng = Engine(make_input([make_unit(0, 1, 0), enemy]), {})
+    assert eng.strike("0:1", "1:2", 1.0, "测试", applied_value=50) is None
+    assert eng.units["1:2"].hp == 950
+
+
+def test_execute_with_given_targets_and_other_skill():
+    units = [make_unit(0, 1, 0), make_unit(1, 2, 0), make_unit(1, 4, 1)]
+    eng = Engine(make_input(units), {})
+    u = eng.units["0:1"]
+    assert eng.execute(u, "normal", u.spec["skills"]["normal"], targets=["1:4", "1:2"]) == [500, 500]
+    assert u.vigour == 100                          # 开战气势 50 + 普攻 50
+    assert eng.execute(u, "other", {"id": 999, "multiplier": None}, targets=["1:2"]) == [None]
+    assert u.vigour == 100                          # 其他技能不结算基础气势
+    assert eng.unsupported_list[-1]["message"] == "技能 999 的伤害倍率未知"
+
+
+def test_sync_unit_sets_values_and_revives():
+    eng = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), {})
+    eng.sync_unit("1:2", hp=0)
+    assert not eng.units["1:2"].alive
+    eng.sync_unit("1:2", hp=10, shield=5, vigour=70)
+    u = eng.units["1:2"]
+    assert (u.hp, u.shield, u.vigour, u.alive) == (10, 5, 70, True)
+    assert kinds({"log": eng.log}, "同步")[-1]["alive"] is True
