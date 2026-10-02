@@ -1,0 +1,192 @@
+"""对战输入 BattleInput 的结构与校验。
+
+BattleInput 是纯 dict（便于 JSON 往返）：
+{
+  "version": 1,
+  "units": [单位, ...],
+  "heroes": {"0": 英雄技或 None, "1": 英雄技或 None},
+  "scene": {"seed", "max_rounds", "challenger", "plugins": {"0": [插件ID], "1": [...]},
+            "rules": {规则覆盖}, "lineup": "6+1" 等或 None, "resources": {"0": {名称: {"value", "max"}}},
+            "stop_on_unsupported": 遇到未实现的机制是否立即中止（默认 false：记录并继续）},
+  "sources": {来源说明，引擎不读取}
+}
+单位：{"uid", "team", "fighter_id", "race_id", "name", "slot", "panel", "skills",
+       "relation", "plugins", "tags", "initial"}
+英雄技：{"skill_id", "stats"（四项超属性定值）, "hp"（生命定值）, "damage_up", "damage_taken_down", "parsed"}
+"""
+import copy
+import re
+
+PANEL_KEYS = ("生命", "速度", "超物攻", "超魔攻", "超物防", "超魔防", "暴击率", "防暴率", "命中率",
+              "闪避率", "破击率", "格挡率", "强化之力", "抵抗之力", "起始气势")
+STATS = ("超物攻", "超魔攻", "超物防", "超魔防")
+SKILL_KINDS = ("normal", "ultimate")
+RELATIONS = ("契约", "召唤", "神使")
+DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "plugins": {"0": [], "1": []},
+                 "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}}, "stop_on_unsupported": False}
+_LINEUP = re.compile(r"^(\d)\+(\d)$")
+
+
+class InputError(ValueError):
+    pass
+
+
+def uid_of(team, fighter_id):
+    return "%d:%s" % (team, fighter_id)
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def normalize_input(data):
+    """校验并补全战斗输入，返回 (新输入, 警告列表)；不修改入参。"""
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise InputError("战斗输入应为 version=1 的对象")
+    out = copy.deepcopy(data)
+    units = out.get("units")
+    if not isinstance(units, list) or not units:
+        raise InputError("units 应为非空列表")
+    seen = {}
+    for n, u in enumerate(units):
+        _check_unit(u, "units[%d]" % n)
+        if u["uid"] in seen:
+            raise InputError("units[%d]：uid %s 重复" % (n, u["uid"]))
+        seen[u["uid"]] = u
+    for n, u in enumerate(units):
+        rel = u["relation"]
+        if rel is not None:
+            owner = seen.get(rel["owner"])
+            if owner is None or owner["team"] != u["team"]:
+                raise InputError("units[%d]：关联对象 %s 不存在或不在同一阵营" % (n, rel["owner"]))
+    _check_slots(units)
+    for team in (0, 1):
+        if not any(u["team"] == team for u in units):
+            raise InputError("阵营 %d 没有单位" % team)
+    out["heroes"] = _check_heroes(out.get("heroes"))
+    out["scene"] = _check_scene(out.get("scene"))
+    out.setdefault("sources", {})
+    return out, _lineup_warnings(units, out["scene"])
+
+
+def _check_unit(u, where):
+    if not isinstance(u, dict):
+        raise InputError("%s 应为对象" % where)
+    for key in ("uid", "team", "fighter_id", "race_id", "name", "slot", "skills"):
+        if key not in u:
+            raise InputError("%s 缺少 %s" % (where, key))
+    if u["team"] not in (0, 1):
+        raise InputError("%s：team 应为 0 或 1" % where)
+    slot = u["slot"]
+    if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot <= 8:
+        raise InputError("%s：slot 应为 0–8" % where)
+    for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None)):
+        u.setdefault(key, copy.deepcopy(default))
+    panel = u["panel"]
+    if panel is not None:
+        if not isinstance(panel, dict):
+            raise InputError("%s.panel 应为对象" % where)
+        unknown = sorted(set(panel) - set(PANEL_KEYS))
+        if unknown:
+            raise InputError("%s.panel 有未知字段：%s" % (where, "、".join(unknown)))
+        for k, v in panel.items():
+            if v is not None and not _num(v):
+                raise InputError("%s.panel.%s 应为数值" % (where, k))
+    initial = u["initial"]
+    if initial is not None:
+        if not isinstance(initial, dict):
+            raise InputError("%s.initial 应为对象" % where)
+        for k in ("max_hp", "hp", "vigour"):
+            if not _num(initial.get(k)):
+                raise InputError("%s.initial.%s 应为数值" % (where, k))
+        initial.setdefault("shield", 0)
+    has_hp = panel is not None and _num(panel.get("生命")) and panel["生命"] > 0
+    if not has_hp and initial is None:
+        raise InputError("%s：需要面板生命或开战值 initial" % where)
+    skills = u["skills"]
+    for kind in SKILL_KINDS:
+        s = skills.get(kind) if isinstance(skills, dict) else None
+        if not isinstance(s, dict) or "id" not in s or "multiplier" not in s:
+            raise InputError("%s.skills.%s 应包含 id 与 multiplier" % (where, kind))
+        if s["multiplier"] is not None and not _num(s["multiplier"]):
+            raise InputError("%s.skills.%s.multiplier 应为数值或 null" % (where, kind))
+    rel = u["relation"]
+    if rel is not None and (not isinstance(rel, dict) or rel.get("kind") not in RELATIONS or not rel.get("owner")):
+        raise InputError("%s.relation 应为 {kind: 契约/召唤/神使, owner: uid}" % where)
+    for key in ("plugins", "tags"):
+        if not isinstance(u[key], list) or not all(isinstance(x, str) for x in u[key]):
+            raise InputError("%s.%s 应为字符串列表" % (where, key))
+
+
+def _check_slots(units):
+    groups = {}
+    for u in units:
+        groups.setdefault((u["team"], u["slot"]), []).append(u)
+    for (team, slot), group in groups.items():
+        uids = {u["uid"] for u in group}
+        mains = [u for u in group if not (u["relation"] and u["relation"]["owner"] in uids)]
+        if len(mains) > 1:
+            raise InputError("阵营 %d 的 %d 号格有多个单位（只有关联单位可以同格）" % (team, slot))
+
+
+def _check_heroes(heroes):
+    out = {"0": None, "1": None}
+    for key, hero in (heroes or {}).items():
+        key = str(key)
+        if key not in out:
+            raise InputError("heroes 的键应为 0 或 1")
+        if hero is None:
+            continue
+        if not isinstance(hero, dict):
+            raise InputError("heroes.%s 应为对象或 null" % key)
+        for field, optional in (("skill_id", False), ("stats", False), ("hp", False),
+                                ("damage_up", True), ("damage_taken_down", True)):
+            v = hero.get(field)
+            if v is None and optional:
+                continue
+            if not _num(v):
+                raise InputError("heroes.%s.%s 应为数值" % (key, field))
+        out[key] = dict(hero)
+    return out
+
+
+def _check_scene(scene):
+    out = copy.deepcopy(DEFAULT_SCENE)
+    for key, value in (scene or {}).items():
+        if key not in out:
+            raise InputError("scene 有未知字段：%s" % key)
+        out[key] = value
+    if not isinstance(out["seed"], int):
+        raise InputError("scene.seed 应为整数")
+    if not isinstance(out["max_rounds"], int) or out["max_rounds"] < 1:
+        raise InputError("scene.max_rounds 应为正整数")
+    if out["challenger"] not in (0, 1):
+        raise InputError("scene.challenger 应为 0 或 1")
+    plugins = out["plugins"]
+    if not isinstance(plugins, dict) or any(not isinstance(plugins.get(k, []), list) for k in plugins):
+        raise InputError("scene.plugins 应为 {\"0\": [插件ID], \"1\": [插件ID]}")
+    out["plugins"] = {"0": list(plugins.get("0", [])), "1": list(plugins.get("1", []))}
+    if not isinstance(out["rules"], dict):
+        raise InputError("scene.rules 应为对象")
+    if not isinstance(out["stop_on_unsupported"], bool):
+        raise InputError("scene.stop_on_unsupported 应为 true 或 false")
+    if out["lineup"] is not None and not _LINEUP.match(str(out["lineup"])):
+        raise InputError("scene.lineup 应为「主体数+关联数」，例如 6+1")
+    resources = out["resources"] or {}
+    out["resources"] = {"0": dict(resources.get("0", {})), "1": dict(resources.get("1", {}))}
+    return out
+
+
+def _lineup_warnings(units, scene):
+    if scene["lineup"] is None:
+        return []
+    mains_max, related_max = [int(x) for x in _LINEUP.match(scene["lineup"]).groups()]
+    team = scene["challenger"]
+    mains = [u for u in units if u["team"] == team and u["relation"] is None]
+    related = [u for u in units if u["team"] == team and u["relation"] is not None]
+    warnings = []
+    if len(mains) > mains_max:
+        warnings.append("阵营 %d 的主体单位有 %d 个，超过上阵规则 %s" % (team, len(mains), scene["lineup"]))
+    if len(related) > related_max:
+        warnings.append("阵营 %d 的关联单位有 %d 个，超过上阵规则 %s" % (team, len(related), scene["lineup"]))
+    return warnings

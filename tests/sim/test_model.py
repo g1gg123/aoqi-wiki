@@ -1,0 +1,72 @@
+import copy
+import re
+
+import pytest
+
+from aoqi_sim.model import InputError, normalize_input, uid_of
+from tests.sim.simbuild import make_input, make_unit
+
+
+def base():
+    return make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+
+
+def test_normalize_fills_defaults_and_keeps_input():
+    data = base()
+    del data["units"][0]["tags"]
+    del data["scene"]["resources"]
+    snapshot = copy.deepcopy(data)
+    out, warnings = normalize_input(data)
+    assert data == snapshot                         # 不修改入参
+    assert out["units"][0]["tags"] == [] and out["scene"]["resources"] == {"0": {}, "1": {}}
+    assert warnings == [] and uid_of(1, 2) == "1:2"
+
+
+@pytest.mark.parametrize("mutate, message", [
+    (lambda d: d.update(version=2), "version=1"),
+    (lambda d: d["units"][0].pop("slot"), "units[0] 缺少 slot"),
+    (lambda d: d["units"][0].update(slot=9), "slot 应为 0–8"),
+    (lambda d: d["units"][1].update(uid="0:1"), "uid 0:1 重复"),
+    (lambda d: d["units"][0]["panel"].update(攻击=1), "未知字段：攻击"),
+    (lambda d: d["units"][0].update(panel=None), "需要面板生命或开战值"),
+    (lambda d: d["units"][0]["skills"].pop("ultimate"), "skills.ultimate"),
+    (lambda d: d["units"][0].update(relation={"kind": "契约", "owner": "0:9"}), "关联对象 0:9 不存在"),
+    (lambda d: d["units"].append(make_unit(0, 3, 0)), "0 号格有多个单位"),
+    (lambda d: d.update(units=[make_unit(0, 1, 0)]), "阵营 1 没有单位"),
+    (lambda d: d["scene"].update(max_rounds=0), "max_rounds"),
+    (lambda d: d["scene"]["plugins"].update({"0": "x"}), "plugins"),
+    (lambda d: d["scene"].update(stop_on_unsupported="是"), "stop_on_unsupported"),
+])
+def test_invalid_inputs_point_to_location(mutate, message):
+    data = base()
+    mutate(data)
+    with pytest.raises(InputError, match=re.escape(message)):
+        normalize_input(data)
+
+
+def test_related_unit_may_share_slot_and_lineup_warns():
+    data = base()
+    data["units"].append(make_unit(0, 3, 0, relation={"kind": "神使", "owner": "0:1"}))
+    data["units"].extend(make_unit(0, 10 + n, n + 1) for n in range(6))
+    data["scene"]["lineup"] = "6+1"
+    out, warnings = normalize_input(data)
+    assert len(out["units"]) == 9
+    assert warnings == ["阵营 0 的主体单位有 7 个，超过上阵规则 6+1"]
+
+
+def test_unit_without_panel_but_with_initial_is_allowed():
+    data = base()
+    data["units"][1].update(panel=None, initial={"max_hp": 5000, "hp": 5000, "vigour": 100})
+    out, _ = normalize_input(data)
+    assert out["units"][1]["initial"]["shield"] == 0
+
+
+def test_heroes_accept_int_keys_and_validate_fields():
+    data = base()
+    data["heroes"] = {0: {"skill_id": 306260, "stats": 25000, "hp": 50000, "damage_up": 0.25,
+                          "damage_taken_down": 0.2, "parsed": True}}
+    out, _ = normalize_input(data)
+    assert out["heroes"]["0"]["stats"] == 25000 and out["heroes"]["1"] is None
+    data["heroes"] = {"0": {"skill_id": 1, "stats": "多"}}
+    with pytest.raises(InputError, match="heroes.0.stats"):
+        normalize_input(data)
