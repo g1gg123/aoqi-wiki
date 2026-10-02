@@ -1,0 +1,90 @@
+from aoqi_sim.skills import entry_refs, parse_param, parse_skill, split_clauses
+
+
+LEI_ULT = ("出手前，若自身有[龙尊权能]，则根据当前大回合释放超杀的次数获得额外效果： 第1次：获得3点[战意]； "
+           "第2次：获得1次[暴击蓄力·100%]； 第3次及以后：获得1次[连击]； 攻击1位精灵，造成666%攻击伤害； "
+           "出手后，获得50点气势")
+JI_LEGEND = ("1.拥有[灵初被动]； 2.拥有免疫气势降低效果，[受伤降低·30%]； 3.前3个大回合开始时，获得以下效果：己阵完整回合"
+             "结束后，存活的灵初元素极获得1层[无极灵力]与自身25%基础生命值上限的灵盾值（持续3个己阵完整回合）")
+
+
+def test_simple_attack():
+    out = parse_skill("攻击1位精灵，造成200%攻击伤害")
+    assert out == {"attack": {"count": 1, "phrase": "攻击1位精灵", "multiplier": 2.0, "damage_word": "攻击伤害"},
+                   "clauses": []}
+
+
+def test_attack_without_attack_word_and_trailing_clause():
+    out = parse_skill("攻击1位精灵，造成333%伤害； 出手后，令自身获得50点气势")
+    assert out["attack"]["multiplier"] == 3.33 and out["attack"]["damage_word"] == "伤害"
+    assert out["clauses"] == ["出手后，令自身获得50点气势"]
+
+
+def test_attack_in_middle_keeps_other_clauses():
+    out = parse_skill(LEI_ULT)
+    assert out["attack"]["multiplier"] == 6.66
+    assert out["clauses"] == ["出手前，若自身有[龙尊权能]，则根据当前大回合释放超杀的次数获得额外效果： 第1次：获得3点[战意]",
+                              "第2次：获得1次[暴击蓄力·100%]", "第3次及以后：获得1次[连击]", "出手后，获得50点气势"]
+
+
+def test_total_damage_has_no_multiplier():
+    out = parse_skill("攻击3位精灵，造成合计300%攻击伤害")
+    assert out == {"attack": None, "clauses": ["攻击3位精灵，造成合计300%攻击伤害"]}
+    out = parse_skill("攻击3位精灵，造成300%攻击伤害，伤害合计不超过上限")
+    assert out["attack"]["count"] == 3 and out["attack"]["multiplier"] is None
+
+
+def test_attack_with_suffix_in_same_segment():
+    out = parse_skill("攻击1位精灵，造成200%攻击伤害，并令目标获得[灵力枷锁]")
+    assert out["clauses"] == ["并令目标获得[灵力枷锁]"]
+
+
+def test_passive_numbered_clauses():
+    out = parse_skill(JI_LEGEND)
+    assert out["attack"] is None
+    assert out["clauses"][0] == "拥有[灵初被动]"
+    assert out["clauses"][1] == "拥有免疫气势降低效果，[受伤降低·30%]"
+    assert out["clauses"][2].startswith("前3个大回合开始时")
+
+
+def test_empty_and_none():
+    assert parse_skill(None) == {"attack": None, "clauses": []}
+    assert parse_skill("") == {"attack": None, "clauses": []}
+    assert split_clauses(" ；；; ") == []
+
+
+def test_split_keeps_decimal_prefix():
+    assert split_clauses("1.5倍伤害") == ["1.5倍伤害"]
+
+
+def test_entry_refs():
+    assert entry_refs(JI_LEGEND) == [("灵初被动", None), ("受伤降低", "30%"), ("无极灵力", None)]
+    assert entry_refs("[连击][连击][死亡复生·50%][死亡复生·30%]") == [
+        ("连击", None), ("死亡复生", "50%"), ("死亡复生", "30%")]
+    assert entry_refs(None) == []
+
+
+def test_parse_param():
+    assert parse_param("30%") == 0.3
+    assert parse_param("3000") == 3000.0
+    assert parse_param("12.5%") == 0.125
+    assert parse_param("x") is None and parse_param(None) is None and parse_param("30％") is None
+
+
+def test_split_trims_numbering_and_mixed_separators():
+    assert split_clauses(" 1. 拥有[连击] ; ; 2.拥有[战意]； 1.5倍伤害 ") == [
+        "拥有[连击]", "拥有[战意]", "1.5倍伤害"]
+
+
+def test_only_first_attack_is_extracted():
+    out = parse_skill("出手前，攻击2位精灵，造成12.5%伤害，获得[战意]；攻击1位精灵，造成200%攻击伤害")
+    assert out == {
+        "attack": {"count": 2, "phrase": "攻击2位精灵", "multiplier": 0.125, "damage_word": "伤害"},
+        "clauses": ["出手前，，获得[战意]", "攻击1位精灵，造成200%攻击伤害"],
+    }
+
+
+def test_total_in_other_clause_disables_multiplier():
+    out = parse_skill("攻击1位精灵，造成200%攻击伤害；伤害合计不超过上限")
+    assert out["attack"]["multiplier"] is None
+    assert out["clauses"] == ["伤害合计不超过上限"]
