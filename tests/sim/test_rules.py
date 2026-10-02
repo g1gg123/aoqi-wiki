@@ -96,3 +96,52 @@ def test_merge_rules_keeps_valid_numbers_and_ult_cost_text_error():
     assert out["ult_cost"] == 0 and out["crit_factor"] == 2 and out["ult_threshold"] == 80
     with pytest.raises(InputError, match=re.escape("规则 ult_cost 应为 all 或数值")):
         merge_rules({"ult_cost": "half"})
+
+
+from types import SimpleNamespace
+
+from aoqi_sim.rules.order import TurnQueue, queue_members
+
+
+def unit(team, uid, slot, speed=100, alive=True, relation=None):
+    return SimpleNamespace(team=team, uid=uid, slot=slot, speed=speed, alive=alive,
+                           spec={"relation": relation})
+
+
+def test_queue_members_skip_dead_and_shenshi():
+    units = [unit(0, "a", 0), unit(0, "b", 0, relation={"kind": "神使", "owner": "a"}),
+             unit(0, "c", 1, alive=False), unit(0, "d", 2, relation={"kind": "契约", "owner": "a"})]
+    assert [u.uid for u in queue_members(units)] == ["a", "d"]
+
+
+def test_turn_queue_alternates_and_continues_when_one_side_is_empty():
+    q = TurnQueue()
+    q.start_round([unit(0, "a", 3), unit(0, "b", 0), unit(1, "x", 0)], "slot", 0)
+    assert q.snapshot() == {0: ["b", "a"], 1: ["x"]}
+    assert q.take_turn() == (0, "b")
+    assert q.take_turn() == (1, "x")
+    assert q.next_side() == 0
+    assert q.take_turn() == (0, "a")
+    assert q.take_turn() == (None, None)
+    assert q.turns == {0: 2, 1: 1}
+
+
+def test_turn_queue_first_side_and_turns_accumulate_across_rounds():
+    q = TurnQueue()
+    units = [unit(0, "a", 0), unit(1, "x", 0)]
+    q.start_round(units, "slot", 1)
+    assert q.take_turn() == (1, "x")
+    assert q.take_turn() == (0, "a")
+    q.start_round(units, "slot", 1)
+    assert q.take_turn() == (1, "x")
+    assert q.turns == {0: 1, 1: 2}
+
+
+def test_turn_queue_remove_and_restore():
+    q = TurnQueue()
+    q.start_round([unit(0, "a", 0), unit(0, "b", 1), unit(1, "x", 0)], "slot", 0)
+    q.remove("a")
+    assert q.snapshot()[0] == ["b"]
+    q.restore({0: [], 1: ["x", "x"]}, 1)
+    assert q.last_side == 1 and q.next_side() == 1
+    assert q.snapshot() == {0: [], 1: ["x", "x"]}

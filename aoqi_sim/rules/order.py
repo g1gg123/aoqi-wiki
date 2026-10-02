@@ -1,4 +1,4 @@
-"""小回合内的出手顺序与先手方（待研究，见设计文档 3.3）。"""
+"""出手顺序：双方各一条常规行动队列，按回合交替（战报 seqa/seqb 所示结构，规则待验证）。"""
 
 
 def side_order(units, rule):
@@ -18,3 +18,56 @@ def first_side(speed_sum, rule, challenger):
     if a == b:
         return challenger
     return 0 if a > b else 1
+
+
+def queue_members(units):
+    """可进入常规队列的单位：存活且不是神使（战报中同格的神使不进队列，待验证）。"""
+    return [u for u in units if u.alive and (u.spec.get("relation") or {}).get("kind") != "神使"]
+
+
+class TurnQueue(object):
+    """双方的常规行动队列。turns 是每方累计回合序号，跨大回合不清零（与战报 pr 同义）。"""
+
+    def __init__(self):
+        self.queues = {0: [], 1: []}
+        self.turns = {0: 0, 1: 0}
+        self.last_side = None
+        self.first = 0
+
+    def start_round(self, units, rule, first):
+        """大回合开始：每方按 rule 建队；first 为先手方。"""
+        self.queues = {t: side_order([u for u in units if u.team == t], rule) for t in (0, 1)}
+        self.first, self.last_side = first, None
+
+    def next_side(self):
+        """下一个回合属于哪一方：先手方开始轮流，一方队列空时另一方继续；双方都空返回 None。"""
+        if self.last_side is None:
+            order = (self.first, 1 - self.first)
+        else:
+            order = (1 - self.last_side, self.last_side)
+        for side in order:
+            if self.queues[side]:
+                return side
+        return None
+
+    def take_turn(self):
+        """开始下一个回合：该方回合序号加 1，队首出队。返回 (阵营, uid)，没有回合时返回 (None, None)。"""
+        side = self.next_side()
+        if side is None:
+            return None, None
+        self.turns[side] += 1
+        self.last_side = side
+        return side, self.queues[side].pop(0)
+
+    def remove(self, uid):
+        for q in self.queues.values():
+            while uid in q:
+                q.remove(uid)
+
+    def snapshot(self):
+        return {t: list(q) for t, q in self.queues.items()}
+
+    def restore(self, queues, last_side):
+        """按给定快照设置队列（重放同步用）。"""
+        self.queues = {t: list(queues.get(t) or []) for t in (0, 1)}
+        self.last_side = last_side
