@@ -15,7 +15,7 @@ from .rules.target import pick_single
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
           ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"), ("vigour", "气势"),
-          ("extra_action", "额外出手"), ("shield", "灵盾"))
+          ("extra_action", "额外出手"), ("shield", "灵盾获得"))
 MAX_DIFFS = 20
 
 
@@ -115,10 +115,44 @@ def _died(rec, actor):
     return dead
 
 
-def _modeled(eng, uid):
-    """单位挂了词条插件或专属处理器：新检查只统计这些单位，避免未建模的单位拉低一致率。"""
+def _handled(eng, uid):
+    """单位挂了专属处理器：额外出手与灵盾检查只统计这些单位（词条插件目前不产生这两类效果）。"""
     u = eng.units.get(uid)
-    return bool(u and (u.spec["plugins"] or u.spec["handlers"]))
+    return bool(u and u.spec["handlers"])
+
+
+def _shield_gains(rec):
+    """本条记录中各单位获得的灵盾：cn/tn 的 ab_shps「-1_数值_序号」中数值为正的项，{uid: [数值]}。"""
+    out = {}
+    items = [(rec.get("source"), (rec.get("raw") or {}).get("cn") or {})]
+    items += [(t, (t.get("raw") or {}).get("tn") or {}) for t in rec.get("targets") or []
+              if t.get("kind", "fighter") == "fighter"]
+    for who, numbers in items:
+        if not who:
+            continue
+        for part in str(numbers.get("ab_shps") or "").split(","):
+            fields = part.split("_")
+            value = _num(fields[1]) if len(fields) >= 2 else None
+            if value is not None and value > 0:
+                out.setdefault(_uid(who["team_id"], who["fighter_id"]), []).append(value)
+    return out
+
+
+def _close_shield_window(eng, window, check):
+    """对照一条记录的灵盾获得：战报记在该条（含其后完整回合结束的获得），引擎取从执行到下一条记录开始前的事件。"""
+    if window is None:
+        return
+    ctx, actual, start = window
+    predicted = {}
+    for e in eng.log[start:]:
+        if e["type"] == "灵盾":
+            predicted.setdefault(e["unit"], []).append(float(e["value"]))
+    for uid in sorted(set(actual) | set(predicted)):
+        if not _handled(eng, uid):
+            check.skip("未建模")
+            continue
+        exp, got = sorted(actual.get(uid, [])), sorted(predicted.get(uid, []))
+        check.check(exp == got, dict(ctx, unit=uid), exp, got)
 
 
 def _sp_first(team_speeds):
@@ -138,7 +172,7 @@ def replay(battle_input, battle, plugins, handlers=None):
     eng.halt_on_end = False
     checks = {key: _Check(key, name) for key, name in CHECKS}
     unexplained, diagnostics = [], []
-    current_round, turns, prev_side = None, {}, None
+    current_round, turns, prev_side, window = None, {}, None, None
     eng.begin()
     for rec in battle.get("actions") or []:
         where = "第 %s 条记录" % rec.get("index")
@@ -196,8 +230,10 @@ def replay(battle_input, battle, plugins, handlers=None):
             checks["turn_side"].check(side == team, ctx, team, side)
             eng.queue.last_side = team
             turns[team], prev_side = turn, team
+        _close_shield_window(eng, window, checks["shield"])
+        window = None
         pred_extra = eng.peek_extra()[0]
-        if pred_extra is None and (regular or not _modeled(eng, actor)):
+        if pred_extra is None and (regular or not _handled(eng, actor)):
             checks["extra_action"].skip("无预测的常规出手" if regular else "未建模")
         else:
             expected_extra = None if regular else actor
@@ -238,6 +274,7 @@ def replay(battle_input, battle, plugins, handlers=None):
             pred = pick_single(u.slot, enemies)
             checks["target"].check(pred == hits[0]["uid"], ctx, hits[0]["uid"], pred)
         skill = skills[kind] if kind != "other" else {"id": sid, "multiplier": None}
+        log_start = len(eng.log)
         if not u.alive:
             diagnostics.append("%s：出手者 %s 在同步状态下已死亡，本条不执行" % (where, actor))
             predicted_hits = []
@@ -260,20 +297,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                                    critical=h["critical"], block=h["block"],
                                    ratio=round(h["value"] / p, 4) if p else None)
         cn = (rec.get("raw") or {}).get("cn") or {}
-        shields = [(actor, cn)] + [(_uid(t["team_id"], t["fighter_id"]), (t.get("raw") or {}).get("tn") or {})
-                                   for t in rec.get("targets") or [] if t.get("kind", "fighter") == "fighter"]
-        for uid, numbers in shields:
-            if uid not in eng.units:
-                continue
-            if not _modeled(eng, uid):
-                checks["shield"].skip("未建模")
-                continue
-            exp = _num(numbers.get("ashp"))
-            if exp is None:
-                checks["shield"].skip("战报缺少该值")
-                continue
-            got = eng.units[uid].shield
-            checks["shield"].check(got == exp, dict(ctx, unit=uid), exp, got)
+        window = (dict(ctx), _shield_gains(rec), log_start)
         actual_v = _num(cn.get("avg"))
         if actual_v is None:
             checks["vigour"].skip("战报缺少该值")
@@ -297,6 +321,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         _sync_targets(eng, rec, diagnostics, where)
         if after is not None:
             eng.queue.restore(after, eng.queue.last_side)
+    _close_shield_window(eng, window, checks["shield"])
     return {"status": "诊断（对照模式）", "battle_id": battle.get("battle_id"),
             "checks": [checks[k].result() for k, _ in CHECKS],
             "unexplained_queue_changes": unexplained[:MAX_DIFFS], "unexplained_count": len(unexplained),

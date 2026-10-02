@@ -203,19 +203,31 @@ def test_extra_action_mismatch_clears_pending():
     assert c["extra_action"]["checked"] == 1           # 第 3 条时待执行的额外出手已清空
 
 
-def test_shield_check_compares_ashp():
+def test_shield_check_compares_gains_including_turn_end():
     def shield(api, ctx):
         if ctx["actor"] is ctx["owner"]:
             api.add_shield(ctx["owner"].uid, 100, "测试")
-    for ashp, ok in ((100, True), (90, False)):
+
+    def turn_end(api, ctx):
+        if ctx["event_team"] == ctx["owner"].team:
+            api.add_shield(ctx["owner"].uid, 30, "测试")
+    hooks = _handler(**{"出手后": shield, "完整回合结束": turn_end})
+    for gains, ok in (("-1_100_5,-1_30_8", True), ("-1_90_5,-1_30_8,-1_-50_9", False)):
         records = good_records()
-        records[0]["raw"]["cn"]["ashp"] = ashp
-        c = by_key(replay(make_input(_modeled_units()), battle(records), {}, handlers=_handler(**{"出手后": shield})))
+        records[0]["raw"]["cn"]["ab_shps"] = gains
+        records[1]["targets"][0]["raw"]["tn"]["ab_shps"] = "-1_-130_3"     # 消耗不算获得
+        c = by_key(replay(make_input(_modeled_units()), battle(records), {}, handlers=hooks))
         assert c["shield"]["checked"] == 1 and (c["shield"]["matched"] == 1) is ok
-        assert c["shield"]["skipped"] == {"未建模": 4, "战报缺少该值": 1}
         if not ok:
             d = c["shield"]["differences"][0]
-            assert (d["unit"], d["expected"], d["predicted"]) == ("0:1", 90, 100)
+            assert (d["record"], d["unit"], d["expected"], d["predicted"]) == (1, "0:1", [30.0, 90.0], [30.0, 100.0])
+
+
+def test_shield_gains_of_unhandled_units_are_skipped():
+    records = good_records()
+    records[1]["raw"]["cn"]["ab_shps"] = "-1_500_2"
+    c = by_key(replay(make_input(units()), battle(records), {}))
+    assert c["shield"]["checked"] == 0 and c["shield"]["skipped"] == {"未建模": 1}
 
 
 def test_turn_end_fired_between_turns():
