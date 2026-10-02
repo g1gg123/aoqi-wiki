@@ -7,16 +7,20 @@ STRENGTHEN = ("强化之力", "强化之力装备")
 RESIST = ("抵抗之力", "抵抗之力装备")
 # 自检：来源 → 服务器上该来源的特殊属性字段
 CHECKS = [("stargod", "星神", "sgep"), ("badge", "元魂", "bep"), ("astrolabe", "天迹星轮", "aep")]
-_PROP = re.compile(r"^(.+?)\+(-?[0-9]+(?:\.[0-9]+)?)$")
+_PROP = re.compile(r"^(.+?)(\+-?|-)([0-9]+(?:\.[0-9]+)?)$")
 
 
 def parse_props(s):
-    """'暴击率+0.21#强化之力+100' → {'暴击率': 0.21, '强化之力': 100.0}；同名累加，无法解析的片段忽略。"""
+    """'暴击率+0.21#强化之力+100' → {'暴击率': 0.21, '强化之力': 100.0}；同名累加，无法解析的片段忽略。
+
+    官方配置的降低项写作「超物防率-0.06」，也有「速度+-5」的写法，两者都按负数处理。
+    """
     out = {}
     for part in (s or "").split("#"):
         m = _PROP.match(part.strip())
         if m:
-            out[m.group(1)] = out.get(m.group(1), 0.0) + float(m.group(2))
+            value = float(m.group(3)) * (-1 if "-" in m.group(2) else 1)
+            out[m.group(1)] = out.get(m.group(1), 0.0) + value
     return out
 
 
@@ -104,9 +108,10 @@ def decode_badge(code, cfg):
                               "effect": lv["effect"] if lv else "",
                               "props": parse_props(lv["props"]) if lv else {}, "active": True})
             else:
+                # 专属元魂的第二段是激活标记：0 表示尚未激活，属性不计入（已用背包面板核对）
                 items.append({"slot": n, "category": "专属元魂", "id": did, "name": name, "level": None,
                               "effect": d["effect"] if d else "",
-                              "props": parse_props(d["props"]) if d else {}, "active": True})
+                              "props": parse_props(d["props"]) if d else {}, "active": level != 0})
     return items, warnings
 
 

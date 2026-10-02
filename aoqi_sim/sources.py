@@ -1,0 +1,205 @@
+"""把官方资源、背包导出和战报拼成开战初始化的预期值。
+
+敌方：关卡布阵 ConfigureFormationDefines.FORMATION_DATAS[阵型ID] → 每只精灵的 strengthenId（养成模板）
+      → IdealProductionContents.PET_CONFIGS[模板键] 的配方 → 面板；再叠加布阵 buff、天命技、英雄技。
+我方：背包导出的最终面板（已含养成，不能重复叠加），再叠加天命技、英雄技。
+"""
+import json
+
+from aoqi_client.avm import evaluate_cinit
+from aoqi_client.extract import _classes, create_param_names, extract_pets, extract_skills
+from aoqi_client.lingchu import clean_desc
+from aoqi_client.panel import (PanelError, compute_panel, panel_from_codes, parse_base_stats,
+                               progression_props, sacred_plans, sacred_props, template_codes, template_key)
+from aoqi_client.progconfig import load_config
+from aoqi_client.swf import binary_blobs
+
+from .initial import hero_bonus, initial_state, legend_hp_rate, parse_stage_buffs
+
+KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate", "battleconfig",
+        "petbadgeservice", "astrolabeservice", "stargodservice", "sacredequipmentservice",
+        "petdataservice", "idealpetservice", "configureformation")
+PETDATA_XML = "mmo.pet.dataservice.PetDataService__xmlClass"
+
+
+def class_constants(swf_bytes, name):
+    for abc, cname, cl in _classes(swf_bytes):
+        if cname == name:
+            return evaluate_cinit(abc, cl["cinit"])
+    raise PanelError("资源中没有找到类 %s" % name)
+
+
+def load_sources(files):
+    """files 为 resources.fetch_all(keys=KEYS) 的结果。"""
+    interfaces = files["interfaces"]
+    names = create_param_names(interfaces)
+    dictionary = extract_pets(files["petdictionarydata"], names)
+    dictionary.update(extract_pets(files["petdictionarydataupdate"], names))
+    blobs = binary_blobs(files["petdataservice"])
+    if PETDATA_XML not in blobs:
+        raise PanelError("PetDataService 中没有精灵基础数据")
+    se = files["sacredequipmentservice"]
+    return {
+        "dictionary": {str(p.get("raceId") or k): p for k, p in dictionary.items()},
+        "skills": extract_skills(files["battleconfig"]),
+        "cfg": load_config(files),
+        "base": parse_base_stats(blobs[PETDATA_XML].decode("utf-8", "replace"),
+                                 class_constants(interfaces, "PetDataBaseStats")["PROPS"]),
+        "gift_names": class_constants(interfaces, "PetGift")["PROPS"],
+        "equip_names": class_constants(interfaces, "EquipmentEffectPropertType")["NAMES"],
+        "star_plans": sacred_plans(class_constants(se, "SE_StarUpgradeConfig")["UPDAGE_STAR_UPGRADE_PLANS"]),
+        "stage_plans": sacred_plans(class_constants(se, "SE_StageUpgradeConfig")["UPDAGE_STAGE_UPGRADE_PLANS"]),
+        "ideals": class_constants(files["idealpetservice"], "IdealProductionContents"),
+        "formations": class_constants(files["configureformation"], "ConfigureFormationDefines")["FORMATION_DATAS"],
+    }
+
+
+def _skill_desc(src, sid):
+    item = src["skills"].get(str(sid)) if sid not in (None, "", 0, "0") else None
+    return clean_desc(item["desc"]) if item else ""
+
+
+def _legend(src, race_id):
+    pet = src["dictionary"].get(str(race_id)) or {}
+    sid = pet.get("legendSkillNo")
+    return sid, legend_hp_rate(_skill_desc(src, sid))
+
+
+def enemy_panels(src, formation_id):
+    """返回 ({单位ID: 敌方单位信息}, 布阵其余字段, warnings)。"""
+    formation = src["formations"].get(str(formation_id))
+    if not isinstance(formation, dict):
+        raise PanelError("没有阵型 %s 的布阵配置" % formation_id)
+    units, warnings = {}, []
+    for pet in formation.get("pets") or []:
+        race = int(pet["r"])
+        key = template_key(race, src["dictionary"])
+        recipe = src["ideals"]["PET_CONFIGS"].get(key)
+        if recipe is None:
+            raise PanelError("raceId %s（模板键 %s）没有养成模板配方" % (race, key))
+        codes = template_codes(recipe, pet.get("strengthenId"), src["gift_names"])
+        if race not in src["base"]:
+            raise PanelError("raceId %s 没有基础数据" % race)
+        panel, w = panel_from_codes(codes, src["base"][race], src["cfg"], src["star_plans"],
+                                    src["stage_plans"], src["equip_names"])
+        warnings += ["敌方 %s：%s" % (race, x) for x in w]
+        stage, unknown = parse_stage_buffs(pet.get("buff"))
+        units[int(pet["id"])] = {"race_id": race, "name": pet.get("n"), "template_key": key,
+                                 "template_id": pet.get("strengthenId"), "codes": codes, "panel": panel,
+                                 "stage": stage, "unknown_buffs": unknown,
+                                 "contract": {k: pet[k] for k in ("sepi", "srpi") if k in pet}}
+    rest = {k: v for k, v in formation.items() if k != "pets"}
+    return units, rest, warnings
+
+
+def own_panels(src, roster):
+    """背包导出 → {实例ID: 我方单位信息}。起始气势从养成编码重算（背包导出没有单独字段）。"""
+    units = {}
+    for p in roster.get("pets") or []:
+        raw = p.get("raw") or {}
+        props, _ = progression_props(raw.get("sgs"), raw.get("badge"), raw.get("astrolabe"), src["cfg"])
+        panel = {"生命": p["hp"], "速度": p["speed"], "超物攻": p["super_phy_atk"], "超魔攻": p["super_mag_atk"],
+                 "超物防": p["super_phy_def"], "超魔防": p["super_mag_def"],
+                 "起始气势": props.get("起始气势", 0.0)}
+        units[int(p["instance_id"])] = {"race_id": p["race_id"], "name": p.get("name"), "panel": panel,
+                                        "stage": {}, "unknown_buffs": []}
+    return units
+
+
+def apply_swaps(raw, swaps):
+    """swaps: [(实例ID, 原星神片段, 新星神片段)]，返回替换后的原始记录副本（不修改输入）。"""
+    out = dict(raw)
+    for iid, old, new in swaps:
+        if int(raw.get("id", -1)) != iid:
+            continue
+        parts = (out.get("sgs") or "").split("#")
+        if old not in parts:
+            raise PanelError("实例 %s 的星神编码中没有 %s：%s" % (iid, old, out.get("sgs")))
+        parts[parts.index(old)] = new
+        out["sgs"] = "#".join(parts)
+    return out
+
+
+def panel_from_raw(src, raw):
+    """背包原始记录（含 sgs/badge/astrolabe/shenjue/ip/lv/r）→ 面板。用于替换星神后的重算。"""
+    props, warnings = progression_props(raw.get("sgs"), raw.get("badge"), raw.get("astrolabe"), src["cfg"])
+    try:
+        head, levels = raw["shenjue"].split("|")
+        star_level, stage_level = [int(x) for x in levels.split(":")]
+        gifts = dict(zip(src["gift_names"], [float(x) for x in str(raw["ip"]).split("#")]))
+        base = src["base"][int(raw["r"])]
+        level = int(raw["lv"])
+    except (KeyError, ValueError, AttributeError):
+        raise PanelError("实例 %s 的养成编码不完整" % raw.get("id"))
+    equip = sacred_props(head, star_level, stage_level, src["star_plans"], src["stage_plans"], src["equip_names"])
+    return compute_panel(level, base["growth"], base["stats"], gifts, equip, props), warnings
+
+
+def pets_from_messages(messages):
+    """从下行消息中收集精灵原始记录：2_1_10 的 pl，以及 2_1_1 的 pl[].sppl。后出现的覆盖先出现的。"""
+    pets = {}
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        for item in msg.get("pl") or []:
+            if not isinstance(item, dict):
+                continue
+            rec = item.get("sppl") if msg.get("_cmd") == "2_1_1" else item
+            if isinstance(rec, dict) and "fp" in rec and "id" in rec:
+                pets[int(rec["id"])] = rec
+    return pets
+
+
+def team_heroes(battle):
+    """战报 or.team[].players[].hs → {队伍ID: 英雄技ID}。"""
+    heroes = {}
+    for team in ((battle.get("raw") or {}).get("or") or {}).get("team") or []:
+        for player in team.get("players") or []:
+            if player.get("hs"):
+                heroes[team.get("id")] = int(player["hs"])
+    return heroes
+
+
+def expected_initial(src, battle, roster, formation_id):
+    """返回 (expected, context)。我方为队伍 0，敌方为队伍 1（PVE 战报中玩家 type 0/1）。"""
+    enemies, formation, warnings = enemy_panels(src, formation_id)
+    # 背包里只取本场上阵的单位（战报单位 ID 即背包实例 ID）
+    present = {f["fighter_id"] for f in battle.get("fighters") or [] if f.get("team_id") == 0}
+    own = {k: v for k, v in own_panels(src, roster).items() if k in present}
+    heroes = team_heroes(battle)
+    hero_info = {}
+    for team, sid in heroes.items():
+        bonus = hero_bonus(_skill_desc(src, sid))
+        if bonus is None:
+            warnings.append("队伍 %s 的英雄技 %s 读不出属性效果" % (team, sid))
+        hero_info[team] = {"skill_id": sid, "bonus": bonus}
+    if formation.get("heroSkill") and heroes.get(1) and int(formation["heroSkill"]) != heroes[1]:
+        warnings.append("布阵配置的英雄技 %s 与战报 %s 不一致" % (formation["heroSkill"], heroes[1]))
+    expected, units = {}, {}
+    for team, pool in ((0, own), (1, enemies)):
+        bonus = (hero_info.get(team) or {}).get("bonus") or {}
+        for fid, unit in pool.items():
+            legend_id, legend_rate = _legend(src, unit["race_id"])
+            state = initial_state(unit["panel"], unit["stage"].get("生命上限率", 0.0), legend_rate,
+                                  bonus.get("hp", 0), bonus.get("stats", 0))
+            notes = []
+            if legend_rate:
+                notes.append("天命技 %s：生命 +%d%%" % (legend_id, round(legend_rate * 100)))
+            if unit["unknown_buffs"]:
+                notes.append("未登记的布阵 buff：%s" % "#".join(unit["unknown_buffs"]))
+            state["notes"] = notes
+            expected[(team, fid)] = state
+            units[(team, fid)] = dict(unit, legend_skill=legend_id, legend_hp_rate=legend_rate, initial=state)
+    return expected, {"formation_id": formation_id, "formation": formation, "heroes": hero_info,
+                      "units": units, "warnings": warnings}
+
+
+def load_battle(path, number=1):
+    with open(path, encoding="utf-8-sig") as stream:
+        inspection = json.load(stream)
+    if inspection.get("status") != "found" or inspection.get("capture_complete") is False:
+        raise ValueError("检查结果没有完整战报（status=%r）" % inspection.get("status"))
+    battles = inspection.get("battles") or []
+    if not 1 <= number <= len(battles):
+        raise ValueError("没有第 %d 份战报" % number)
+    return battles[number - 1]

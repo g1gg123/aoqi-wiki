@@ -10,6 +10,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `roster_main.py`：调用 Windows pktmon **被动**抓取游戏长连接的下行数据，读取使用者本人账号背包精灵的养成属性；可选解析阵型代码；再结合官方配置，解码星神、天迹星轮、源兽神觉、元魂，算出强化之力和抵抗之力。输出 `output/roster.json` 和 `output/roster.xlsx`。
 - `capture_battle_main.py`：被动采集一场战斗（需要管理员权限），用户在游戏里打完后按回车停止，抓包保存到 `capture/`。
 - `battle_report_main.py`：从抓包或 JSON 中找出服务器战报，输出 `battle-inspection.json` 和 `battle-log.txt`（默认目录 `output/battle/`）。这只是字段映射与诊断，还不是对战模拟器。
+- `battle_timeline_main.py`：把战报检查结果转成逐条记录的生命/气势观察轨迹，并对照两场战报的首个差异。
+- `damage_check_main.py`：伤害对照。用减法模型（待验证）逐条预测战报中的直接伤害；敌方面板未知时先反推再预测。
+- `battle_init_main.py`：模拟器第一步。用官方资源和背包面板算出双方开战时的生命上限、生命、气势，与战报初始单位对账；敌方关卡精灵按布阵的养成模板重建完整面板。
 
 对战模拟器的规划见 `docs/superpowers/plans/2026-10-01-battle-simulator-roadmap.md`，调查数据与真实样本笔记在 `docs/research/`。每方最多 9 只精灵，上阵数量按场景区分：PVE 我方常见 6+1、敌方 8–9 只；排位与经典竞技场 6+1；传奇竞技场 5+1。
 
@@ -26,6 +29,7 @@ python roster_main.py --pcap capture/pets.pcapng --code "AQ…LEGEND"   # 解析
 python roster_main.py --code "AQ…LEGEND" # 自动抓包：需要管理员权限，按提示重新登录游戏后按回车
 python capture_battle_main.py            # 采集一场战斗：需要管理员权限，打完后按回车
 python battle_report_main.py --pcap capture/roster-日期-时间.pcapng --out output/battle/sample-1   # 检查战报
+python battle_init_main.py --inspection output/battle/sample-1/battle-inspection.json --formation 33981   # 开战初始化对账
 ```
 
 战报工具的退出码：0 找到版本 1 战报，1 读取或导出失败，2 抓包不完整、结构错误或版本不支持，3 没有找到战报。
@@ -39,7 +43,7 @@ python battle_report_main.py --pcap capture/roster-日期-时间.pcapng --out ou
 **资源层（两个工具共用）**
 - `resources.py`：`fetch_all(downloader, keys=...)` 先读 `start~<时间戳>.xml`（不缓存；其中的热更新覆盖表优先级最高），再读 `versiondata~<v>.swf` 版本清单，然后按 `NEEDED` 中的键下载 `<路径>~<版本>.swf`，结果缓存在 `cache/` 下。每个入口只传入自己需要的 `keys`。新增资源时要在 `NEEDED` 里登记，并确认各入口传入的 `keys` 是否需要更新。
 - `swf.py` → `abc.py` → `avm.py`：解压 SWF，解析 ABC，再用一个只支持字面量的 AVM2 栈求值器执行类的 cinit，还原代码里写死的常量表。遇到不认识的指令时必须抛 `AvmError`，不能静默跳过。内嵌数据（标签 87）用 `swf.binary_blobs` 读取，键为 SymbolClass 中登记的类名。
-- `extract.py`：图鉴记录取自 `PetDictionaryDataItem.create` 的 67 个参数名；技能表取自 `SkillConfigSimple*` 类的 `MAP`。
+- `extract.py`：图鉴记录取自 `PetDictionaryDataItem.create` 的 67 个参数名；技能表取自 `SkillConfigSimple*` 类的 `MAP`；词条说明取自 battleconfig 内嵌的 `EntryConfigXML`（`t=2` 通用、`t=1` 专属，说明里的 `ARG` 由技能中的「[词条·参数]」代入），`BufferDescConfigXML` 只有状态名称。`lingchu.collect_entries` 递归展开词条引用，找不到说明的词条进入 `entry_warnings`，不能静默丢弃。
 
 **抓包与解析（roster）**
 - `capture.py`：调用 pktmon，开始前先 stop 掉残留的会话；stop 放在 `finally` 里，保证中断时也会执行。
@@ -53,6 +57,11 @@ python battle_report_main.py --pcap capture/roster-日期-时间.pcapng --out ou
 - `battle_report.py`：在下行消息中递归查找同时含 `or`、`fr` 的对象（常包在 `br` 里，也可能在活动专用命令中，例如首份样本的 `1019_1_0`），不按命令白名单筛选。按客户端 `BattleResult` 的读取路径映射初始单位（`or.team[].players[].cts[]`）和行动记录（`fr[].rl[]`）：`orrt=2` 是虚拟代表事件，不能算作精灵出手；`cn/tn.rl[].t` 的变化类型取自官方 `SkillNumUnitType` 常量。只支持 `ver=1`，其他版本只保留原始数据。所有映射结果都标为 `client_mapped_unverified`，`simulation_ready` 一律为 false。
 - 完整性检查与 roster 相同：pcapng 块损坏、包被截短、TCP 缺口、帧截断、AMF3 解码失败都会把状态标为 `incomplete_capture`。已找到的战报仍保留供诊断，但不能当作完整战报使用。
 - `battle_report_export.py`：原始字段完整保留，二进制值转为 base64；JSON 和日志都先生成再写临时文件后替换，失败时不覆盖旧结果。
+
+**面板与开战初始化（模拟器）**
+- `panel.py`：面板公式（种族值 + 天赋 + 源兽神觉 + 星神/元魂/星轮），已用背包 75/84 只精确核对。专属元魂第二段为 0 表示未激活；配置里的降低项写作 `超物防率-0.06`，`parse_props` 按负数处理。敌方关卡精灵取布阵 `strengthenId` 对应的 `IdealProductionContents` 模板配方，目前只支持模板 5。
+- `aoqi_sim/initial.py`、`aoqi_sim/sources.py`：开战生命上限 = floor(floor(面板生命 × (1+关卡生命加成)) × (1+天命技生命加成)) + 英雄技定值；气势 = 50 + 起始气势。技能文字里的「基础生命值上限」指面板生命。我方用背包最终面板，不能重复叠加养成。伤害公式和行动顺序尚未验证，不要在模拟器里先写成事实。
+- `aoqi_sim/damage.py`：候选模型「非暴击 = 倍率 × (1 + 伤害提升 − 受伤减少) × (有效攻击 − 有效防御)」。已确认防御按减法、攻防系数相同、增减伤按加法；暴击（约 1.96 倍加常数项）、格挡、取整、战斗中的属性成长尚未确认。英雄技「全属性 X」加到四项超属性，不加生命。
 
 **导出**：`export.py`（灵初）和 `roster_export.py`（roster）共用 `_fill_sheet` 和 `_safe`。`_safe` 用于清除 Excel 不接受的控制字符。
 

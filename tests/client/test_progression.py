@@ -67,6 +67,8 @@ def test_parse_props():
     assert parse_props("暴击率+0.21#强化之力+100#暴击率+0.04") == {"暴击率": 0.25, "强化之力": 100.0}
     assert parse_props("null") == {} and parse_props("") == {} and parse_props(None) == {}
     assert parse_props("速度+-5#坏片段") == {"速度": -5.0}
+    # 官方配置用减号表示降低，例如星神「反守为攻」：不能静默丢弃
+    assert parse_props("超物攻率+0.09#超物防率-0.06") == {"超物攻率": 0.09, "超物防率": -0.06}
 
 
 def test_decode_stargod():
@@ -83,6 +85,20 @@ def test_decode_stargod_empty_slot_and_unknown():
     assert [it["index"] for it in items] == [2, 3]
     assert items[0]["name"] == "未知(999)" and items[1]["props"] == {}
     assert any("999" in x for x in w) and any("没有 3 级" in x for x in w)
+
+
+def test_mutable_gold_star_uses_transformed_effect_once_and_retains_origin():
+    cfg = ProgConfig(badge={}, astrolabe={}, shenjue={}, stargod={
+        54: star("命魂", "生命率+0.20", "增加生命值:20%"),
+        79: star("万变金星", "null", "可以选择变成任意金色星神，只能装备在万变格"),
+    })
+    items, warnings = decode_stargod("54:8:79", cfg)
+    assert warnings == []
+    assert len(items) == 1
+    assert items[0]["id"] == 54 and items[0]["name"] == "命魂"
+    assert items[0]["star_id"] == 79 and items[0]["star_name"] == "万变金星"
+    assert items[0]["props"] == {"生命率": 0.20}
+    assert items[0]["effect"] == "增加生命值:20%"
 
 
 def test_decode_astrolabe():

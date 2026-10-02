@@ -21,6 +21,28 @@ SPIRITS = [spirit(7605, "[灵初]万血之冠·薇斯佩拉", [skill("107605", "
            spirit(6576, "[灵初]无尽天命·我自不休", [skill("106576", "x")], form="同名第1形态")]
 
 
+ENTRY_TABLE = {"广域打击·2": {"base": "广域打击", "arg": "2", "type": "2", "desc": "攻击目标数量增加2",
+                            "referenced_by": ["无敌之力"]}}
+
+
+def test_write_json_with_entries(tmp_path):
+    p = tmp_path / "lingchu.json"
+    ew = [{"entry": "龙尊权能", "reason": "没有词条说明", "skill_ids": ["207000"]}]
+    write_json(str(p), SPIRITS, "1", [], entries=ENTRY_TABLE, entry_warnings=ew)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    assert data["entries"] == ENTRY_TABLE and data["entry_warnings"] == ew
+
+
+def test_write_xlsx_entry_sheet(tmp_path):
+    p = tmp_path / "lingchu.xlsx"
+    write_xlsx(str(p), SPIRITS, entries=ENTRY_TABLE)
+    wb = load_workbook(str(p))
+    assert wb.sheetnames == ["精灵总览", "技能表", "词条表"]
+    ws = wb["词条表"]
+    assert [c.value for c in ws[1]] == ["词条", "基础词条", "参数", "类型", "说明", "引用来源"]
+    assert [c.value for c in ws[2]] == ["广域打击·2", "广域打击", "2", "通用", "攻击目标数量增加2", "无敌之力"]
+
+
 def test_write_json(tmp_path):
     p = tmp_path / "lingchu.json"
     warnings = [{"race_id": 1, "name": "x", "field": "yuanLiSkillNo", "skill_id": "706799"}]

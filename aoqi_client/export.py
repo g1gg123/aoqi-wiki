@@ -10,7 +10,10 @@ from openpyxl.utils import get_column_letter
 SOURCE = "https://aoqi.100bt.com/play/"
 
 
-def write_json(path, spirits, version, warnings, now=None):
+ENTRY_TYPES = {"1": "专属", "2": "通用"}
+
+
+def write_json(path, spirits, version, warnings, now=None, entries=None, entry_warnings=None):
     now = now or datetime.datetime.now()
     data = {
         "source": SOURCE,
@@ -19,6 +22,8 @@ def write_json(path, spirits, version, warnings, now=None):
         "count": len(spirits),
         "spirits": spirits,
         "warnings": warnings,
+        "entries": entries or {},
+        "entry_warnings": entry_warnings or [],
     }
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -44,7 +49,7 @@ def _fill_sheet(ws, header, rows, widths, wrap_col=None):
     ws.auto_filter.ref = ws.dimensions
 
 
-def write_xlsx(path, spirits):
+def write_xlsx(path, spirits, entries=None):
     wb = Workbook()
     overview = wb.active
     overview.title = "精灵总览"
@@ -64,4 +69,13 @@ def write_xlsx(path, spirits):
         widths=[10, 30, 6, 12, 10, 22, 100, 8],
         wrap_col=7,
     )
+    if entries is not None:
+        _fill_sheet(
+            wb.create_sheet("词条表"),
+            ["词条", "基础词条", "参数", "类型", "说明", "引用来源"],
+            [[name, e["base"], e["arg"], ENTRY_TYPES.get(e["type"], e["type"]), e["desc"],
+              "、".join(e["referenced_by"])] for name, e in entries.items()],
+            widths=[22, 18, 10, 8, 100, 30],
+            wrap_col=5,
+        )
     wb.save(path)

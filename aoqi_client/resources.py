@@ -20,6 +20,10 @@ NEEDED = {
     "astrolabeservice": "astrolabe/astrolabeservice",
     "stargodservice": "stargodv3/stargodservice",
     "sacredequipmentservice": "sacredequipment/sacredequipmentservice",
+    # 开战初始化与敌方面板（精灵基础种族值 / 养成模板 / 关卡布阵）
+    "petdataservice": "pet/petdataservice",
+    "idealpetservice": "idealpet/idealpetservice",
+    "configureformation": "configureformation/configureformation",
 }
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")

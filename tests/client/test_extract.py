@@ -3,8 +3,8 @@ import os
 import pytest
 
 from aoqi_client.avm import Call, Ref
-from aoqi_client.extract import (ExtractError, create_param_names, extract_pets,
-                                 extract_skills)
+from aoqi_client.extract import (ExtractError, create_param_names, extract_buffer_names,
+                                 extract_entries, extract_pets, extract_skills)
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 
@@ -63,3 +63,21 @@ def test_wrong_files_raise():
         create_param_names(read("petdictionarydataupdate.swf"))
     with pytest.raises(ExtractError):
         extract_skills(read("petdictionarydataupdate.swf"))
+
+
+def test_extract_entries():
+    entries = extract_entries(read("battleconfig.swf"))
+    assert len(entries) >= 248
+    assert entries["暴伤提升"] == {"desc": "灵初正面，造成的暴击伤害倍率提升ARG", "type": "2"}
+    assert entries["无敌之力"]["type"] == "1" and "[广域打击·2]" in entries["无敌之力"]["desc"]
+    assert "\n" in entries["灵初被动"]["desc"] and "<br>" not in entries["灵初被动"]["desc"]
+
+
+def test_extract_buffer_names():
+    names = extract_buffer_names(read("battleconfig.swf"))
+    assert "专用-神运奇迹阿瑞斯-灵之奇迹添加" in names
+
+
+def test_extract_entries_missing_raises():
+    with pytest.raises(ExtractError):
+        extract_entries(read("interfaces.swf"))

@@ -1,7 +1,7 @@
 import pytest
 
-from aoqi_client.lingchu import (NOT_FOUND, build_spirits, clean_desc, is_lingchu_main,
-                                 load_overrides, missing_skills, split_name)
+from aoqi_client.lingchu import (NOT_FOUND, build_spirits, clean_desc, collect_entries,
+                                 is_lingchu_main, load_overrides, missing_skills, split_name)
 
 
 def pet(rid, name, see=1, group=0, **skills):
@@ -109,3 +109,35 @@ def test_invalid_race_id_raises_readable_error():
     # 审查 Important #1：raceId 无效时给出带精灵名的 ValueError
     with pytest.raises(ValueError, match="万血之冠"):
         build_spirits({"1": pet(None, "[灵初]万血之冠·薇斯佩拉")}, SKILLS)
+
+
+ENTRIES = {
+    "无敌之力": {"desc": "出手前，可消耗1点[无敌之力]：获得[广域打击·2]与[暴击蓄力·50%]", "type": "1"},
+    "广域打击": {"desc": "群体攻击时，攻击目标数量增加ARG", "type": "2"},
+    "暴击蓄力": {"desc": "出手前，获得暴击率提升ARG", "type": "2"},
+    "灵初被动": {"desc": "免疫初级负面效果", "type": "2"},
+    "受伤降低": {"desc": "受到的伤害降低ARG", "type": "2"},
+    "集中·横向": {"desc": "带点号的完整名称", "type": "2"},
+}
+
+
+def test_build_spirits_lists_referenced_entries():
+    skills = {"927000": {"name": "天命技", "desc": "1.拥有[灵初被动]；2.获得2点[无敌之力]；[灵初被动]"}}
+    out = build_spirits({"1": pet(1, "[灵初]甲·乙", legendSkillNo=927000)}, skills)
+    assert out[0]["skills"][0]["entries"] == ["灵初被动", "无敌之力"]     # 去重且保持出现顺序
+
+
+def test_collect_entries_expands_recursively_and_fills_args():
+    spirits = [{"race_id": 1, "name": "[灵初]甲·乙", "skills": [
+        {"skill_id": "927000", "entries": ["灵初被动", "无敌之力", "受伤降低30%", "集中·横向"]},
+        {"skill_id": "207000", "entries": ["龙尊权能", "灵之奇迹", "无敌之力"]}]}]
+    table, warnings = collect_entries(spirits, ENTRIES, buffer_names={"专用-神运奇迹阿瑞斯-灵之奇迹添加"})
+    assert list(table) == ["灵初被动", "无敌之力", "受伤降低30%", "集中·横向", "广域打击·2", "暴击蓄力·50%"]
+    assert table["广域打击·2"] == {"base": "广域打击", "arg": "2", "type": "2",
+                                 "desc": "群体攻击时，攻击目标数量增加2", "referenced_by": ["无敌之力"]}
+    assert table["受伤降低30%"]["base"] == "受伤降低" and table["受伤降低30%"]["desc"] == "受到的伤害降低30%"
+    assert table["集中·横向"]["base"] == "集中·横向" and table["集中·横向"]["arg"] == ""
+    assert table["无敌之力"]["referenced_by"] == ["927000", "207000"]
+    assert {(w["entry"], w["reason"]) for w in warnings} == {
+        ("龙尊权能", "没有词条说明"), ("灵之奇迹", "只有状态名称，没有效果说明")}
+    assert warnings[0]["skill_ids"] == ["207000"]

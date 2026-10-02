@@ -1,7 +1,13 @@
-"""从 SWF 中抽取图鉴记录与技能表。"""
+"""从 SWF 中抽取图鉴记录、技能表与词条说明。"""
+import xml.etree.ElementTree as ET
+
 from aoqi_client.abc import AbcFile
 from aoqi_client.avm import Call, Ref, evaluate_cinit
-from aoqi_client.swf import abc_blocks
+from aoqi_client.lingchu import clean_desc
+from aoqi_client.swf import abc_blocks, binary_blobs
+
+ENTRY_XML = "mmo.battleconfig.data.EntryConfigXML__xmlClass"
+BUFFER_DESC_XML = "mmo.battleconfig.data.BufferDescConfigXML__xmlClass"
 
 
 class ExtractError(Exception):
@@ -62,3 +68,34 @@ def extract_skills(battleconfig_swf):
     if not skills:
         raise ExtractError("没有找到技能表（SkillConfigSimple*.MAP）")
     return skills
+
+
+def _xml_root(swf_bytes, symbol):
+    blob = binary_blobs(swf_bytes).get(symbol)
+    if blob is None:
+        raise ExtractError("没有找到内嵌配置 %s" % symbol)
+    try:
+        return ET.fromstring(blob.decode("utf-8", "replace").lstrip("﻿ \r\n\t"))
+    except ET.ParseError as e:
+        raise ExtractError("%s 不是有效的 XML：%s" % (symbol, e))
+
+
+def extract_entries(battleconfig_swf):
+    """战斗配置 EntryConfigXML 的词条说明：{词条名: {"desc": 说明, "type": "1"/"2"}}。
+
+    type 为原值：从样本看 "2" 是通用词条（隐身、连携、暴伤提升），"1" 是精灵专属词条（无敌之力）。
+    带参数的词条在说明里用 ARG 占位，由技能中的「[词条·参数]」代入。
+    """
+    entries = {}
+    for s in _xml_root(battleconfig_swf, ENTRY_XML).iter("s"):
+        name = (s.get("n") or "").strip()
+        if name:
+            entries[name] = {"desc": clean_desc(s.get("d")), "type": (s.get("t") or "").strip()}
+    if not entries:
+        raise ExtractError("EntryConfigXML 中没有词条")
+    return entries
+
+
+def extract_buffer_names(battleconfig_swf):
+    """状态说明表 BufferDescConfigXML 中的状态名称集合（只有名称，没有效果说明）。"""
+    return {s.get("nm") for s in _xml_root(battleconfig_swf, BUFFER_DESC_XML).iter("s") if s.get("nm")}

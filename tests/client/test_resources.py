@@ -14,6 +14,8 @@ MANIFEST_XML = ('﻿<?xml version="1.0" encoding="utf-8"?>\n<version releaseDate
                 '<f n="pet/petdictionarydataupdate" v="33"/><f n="battleconfig/battleconfig" v="44"/>'
                 '<f n="petbadge/petbadgeservice" v="55"/><f n="astrolabe/astrolabeservice" v="66"/>'
                 '<f n="stargodv3/stargodservice" v="77"/><f n="sacredequipment/sacredequipmentservice" v="88"/>'
+                '<f n="pet/petdataservice" v="91"/><f n="idealpet/idealpetservice" v="92"/>'
+                '<f n="configureformation/configureformation" v="93"/>'
                 '</version>')
 
 
@@ -142,12 +144,15 @@ def test_fetch_all():
         "pet/petdictionarydataupdate~33": b"U", "battleconfig/battleconfig~260930372598462": b"B",
         "petbadge/petbadgeservice~55": b"1", "astrolabe/astrolabeservice~66": b"2",
         "stargodv3/stargodservice~77": b"3", "sacredequipment/sacredequipmentservice~88": b"4",
+        "pet/petdataservice~91": b"5", "idealpet/idealpetservice~92": b"6",
+        "configureformation/configureformation~93": b"7",
     })
     res = fetch_all(fd, now_ms=1234, log=lambda s: None)
     assert res.files == {"interfaces": b"I", "petdictionarydata": b"P",
                          "petdictionarydataupdate": b"U", "battleconfig": b"B",
                          "petbadgeservice": b"1", "astrolabeservice": b"2",
-                         "stargodservice": b"3", "sacredequipmentservice": b"4"}
+                         "stargodservice": b"3", "sacredequipmentservice": b"4",
+                         "petdataservice": b"5", "idealpetservice": b"6", "configureformation": b"7"}
     assert res.version == "20260930468207480"
     assert fd.calls[0] == (BASE + "start~1234.xml", False)
     assert res.urls["battleconfig"].endswith("battleconfig~260930372598462.swf")

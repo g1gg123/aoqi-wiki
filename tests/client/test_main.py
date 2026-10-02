@@ -65,6 +65,9 @@ def test_run_end_to_end(tmp_path, table):
     assert w["skills"][1]["overridden"] is True
     assert data["version"] == "1"
     assert (tmp_path / "out" / "lingchu.xlsx").exists()   # 输出目录不存在时自动创建
+    assert "灵初被动" in w["skills"][-1]["entries"]
+    assert "灵初被动" in data["entries"] and "\n" in data["entries"]["灵初被动"]["desc"]
+    assert isinstance(data["entry_warnings"], list)
     assert any("完成" in line for line in logs)
 
 

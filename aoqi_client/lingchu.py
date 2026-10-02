@@ -63,6 +63,76 @@ def load_overrides(path):
     return {str(k): v for k, v in data.items() if isinstance(v, dict)}
 
 
+_TERM = re.compile(r"\[([^\[\]]+)\]")
+_TRAILING_ARG = re.compile(r"^(.*?)(-?\d+(?:\.\d+)?%?)$")
+
+
+def referenced_terms(text):
+    """说明中方括号引用的词条（去重，保持出现顺序）。"""
+    seen = []
+    for t in _TERM.findall(text or ""):
+        t = t.strip()
+        if t and t not in seen:
+            seen.append(t)
+    return seen
+
+
+def _lookup(term, entries):
+    """技能中的写法 → (基础词条, 参数)。依次尝试：完整名称、「名称·参数」、名称后直接跟数值。"""
+    if term in entries:
+        return term, ""
+    if "·" in term:
+        base, arg = term.rsplit("·", 1)
+        if base in entries:
+            return base, arg
+    m = _TRAILING_ARG.match(term)
+    if m and m.group(1) in entries:
+        return m.group(1), m.group(2)
+    return None, None
+
+
+def collect_entries(spirits, entries, buffer_names=()):
+    """汇总技能引用的词条并递归展开词条说明里再引用的词条。
+
+    返回 (词条表, 警告)。词条表按首次出现排序：先是技能直接引用的，再是展开出的；
+    带参数的词条把技能里写的参数代入说明中的 ARG。找不到说明的词条进入警告，不静默丢弃；
+    只在状态说明表里出现名称的，标为「只有状态名称」。
+    """
+    table, missing, queue = {}, {}, []
+
+    def visit(term, referrer, from_skill):
+        base, arg = _lookup(term, entries)
+        if base is None:
+            item = missing.setdefault(term, {"entry": term, "skill_ids": [], "entries": []})
+            bucket = item["skill_ids"] if from_skill else item["entries"]
+            if referrer not in bucket:
+                bucket.append(referrer)
+            return
+        if term not in table:
+            d = entries[base]
+            table[term] = {"base": base, "arg": arg, "type": d["type"],
+                           "desc": d["desc"].replace("ARG", arg) if arg else d["desc"], "referenced_by": []}
+            queue.append(term)
+        if referrer != term and referrer not in table[term]["referenced_by"]:
+            table[term]["referenced_by"].append(referrer)
+
+    for s in spirits:
+        for k in s["skills"]:
+            for term in k.get("entries") or []:
+                visit(term, k["skill_id"], True)
+    while queue:
+        term = queue.pop(0)
+        for sub in referenced_terms(table[term]["desc"]):
+            visit(sub, term, False)
+
+    warnings = []
+    for term, item in missing.items():
+        known = any(term in n for n in buffer_names)
+        item["reason"] = "只有状态名称，没有效果说明" if known else "没有词条说明"
+        warnings.append(item)
+    return table, warnings
+
+
 def _skills_of(pet, skills, overrides):
     out = []
     for field, category in SKILL_FIELDS:
@@ -86,6 +156,7 @@ def _skills_of(pet, skills, overrides):
             if "desc" in fix:
                 item["desc"] = fix["desc"]
             item["overridden"] = True
+        item["entries"] = referenced_terms(item["desc"])
         out.append(item)
     return out
 

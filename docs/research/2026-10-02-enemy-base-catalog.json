@@ -1,0 +1,366 @@
+{
+  "resource_sources": [
+    {
+      "path": "cache\\play\\library\\interfaces~2026093021560874.swf",
+      "sha256": "2a7b34e20b998b40e38fea17050fde581c10ae22b6f1750632709a1dc8ad6872"
+    },
+    {
+      "path": "cache\\play\\pet\\petdictionarydata~2026073181080477.swf",
+      "sha256": "fc86e5396a3269ffccd93721ba770fb4d3a1e4c51803d7388da3114d3e56f666"
+    },
+    {
+      "path": "cache\\play\\pet\\petdictionarydataupdate~2026093021560874.swf",
+      "sha256": "23c9fb3435271cfa81e5c785588be152d1d9fcb9d66179ee6939990d73664b5c"
+    },
+    {
+      "path": "cache\\play\\pet\\petdataservice~2026093021560874.swf",
+      "sha256": "efa25e54e235daa72d81e8af78cf7d9ab4b95aa3c4b7569210bab6bc88cbe951"
+    }
+  ],
+  "stat_index_source": "PetDataBaseStats.PROPS",
+  "records": [
+    {
+      "race_id": 7396,
+      "name": "[灵初]至元御寰·极",
+      "base_stats": {
+        "物攻种族": 0.0,
+        "魔攻种族": 0.0,
+        "超攻种族": 0.0,
+        "物防种族": 0.0,
+        "魔防种族": 0.0,
+        "超防种族": 0.0,
+        "超物攻种族": 22708.0,
+        "超魔攻种族": 0.0,
+        "超物防种族": 9171.0,
+        "超魔防种族": 7336.0,
+        "速度种族": 1417.0,
+        "生命种族": 176158.0,
+        "命中率": 2.06,
+        "闪避率": 0.12,
+        "破击率": 0.1,
+        "格挡率": 0.1,
+        "暴击率": 0.1,
+        "防暴率": 0.1
+      },
+      "growth_value": 1.5,
+      "max_level": 120,
+      "recommended_not_equipped": {
+        "reStarGod": "51,61,54,34,49,85,33",
+        "astrolabeDefine": "0|1#357|1#355|1#352|1#351|473",
+        "recAstrolabeTraces": "351#473",
+        "recBadgeIdStr": "613#479|614#480",
+        "sacredEquipmentInfo": "1064#1#9"
+      },
+      "actual_equipment": null,
+      "reported_initial_hp": 12002327.0,
+      "simulation_ready": false
+    },
+    {
+      "race_id": 7534,
+      "name": "风雪夜归·极",
+      "base_stats": {
+        "物攻种族": 0.0,
+        "魔攻种族": 0.0,
+        "超攻种族": 0.0,
+        "物防种族": 0.0,
+        "魔防种族": 0.0,
+        "超防种族": 0.0,
+        "超物攻种族": 23195.0,
+        "超魔攻种族": 23195.0,
+        "超物防种族": 9414.0,
+        "超魔防种族": 7531.0,
+        "速度种族": 1430.0,
+        "生命种族": 177130.0,
+        "命中率": 2.06,
+        "闪避率": 0.12,
+        "破击率": 0.1,
+        "格挡率": 0.1,
+        "暴击率": 0.1,
+        "防暴率": 0.1
+      },
+      "growth_value": 1.5,
+      "max_level": 120,
+      "recommended_not_equipped": {
+        "reStarGod": "51,54,61,34,49,85,45",
+        "astrolabeDefine": "0|1#353|1#352|1#355|1#351|483",
+        "recAstrolabeTraces": "351#483",
+        "recBadgeIdStr": "613#479|614#480",
+        "sacredEquipmentInfo": "1064#1#9"
+      },
+      "actual_equipment": null,
+      "reported_initial_hp": 12061847.0,
+      "simulation_ready": false
+    },
+    {
+      "race_id": 7531,
+      "name": "[炫彩]圣心渡罪·奈非利塔",
+      "base_stats": {
+        "物攻种族": 0.0,
+        "魔攻种族": 0.0,
+        "超攻种族": 0.0,
+        "物防种族": 0.0,
+        "魔防种族": 0.0,
+        "超防种族": 0.0,
+        "超物攻种族": 0.0,
+        "超魔攻种族": 23565.0,
+        "超物防种族": 7698.0,
+        "超魔防种族": 9623.0,
+        "速度种族": 1441.0,
+        "生命种族": 179815.0,
+        "命中率": 2.06,
+        "闪避率": 0.12,
+        "破击率": 0.1,
+        "格挡率": 0.1,
+        "暴击率": 0.1,
+        "防暴率": 0.1
+      },
+      "growth_value": 1.5,
+      "max_level": 120,
+      "recommended_not_equipped": {
+        "reStarGod": "51,62,54,34,49,85,33",
+        "astrolabeDefine": "0|1#357|1#355|1#352|1#351|475",
+        "recAstrolabeTraces": "351#475",
+        "recBadgeIdStr": "615#591|616#592",
+        "sacredEquipmentInfo": "1101#1#12"
+      },
+      "actual_equipment": null,
+      "reported_initial_hp": 12226268.0,
+      "simulation_ready": false
+    },
+    {
+      "race_id": 7127,
+      "name": "终夜狂欢·伏妖",
+      "base_stats": {
+        "物攻种族": 0.0,
+        "魔攻种族": 0.0,
+        "超攻种族": 0.0,
+        "物防种族": 0.0,
+        "魔防种族": 0.0,
+        "超防种族": 0.0,
+        "超物攻种族": 22037.0,
+        "超魔攻种族": 0.0,
+        "超物防种族": 8720.0,
+        "超魔防种族": 6976.0,
+        "速度种族": 1438.0,
+        "生命种族": 168427.0,
+        "命中率": 2.06,
+        "闪避率": 0.12,
+        "破击率": 0.1,
+        "格挡率": 0.1,
+        "暴击率": 0.1,
+        "防暴率": 0.1
+      },
+      "growth_value": 1.5,
+      "max_level": 120,
+      "recommended_not_equipped": {
+        "reStarGod": "54,61,85,88,45,49,52",
+        "astrolabeDefine": "0|1#356|1#355|1#350|1#354|441",
+        "recAstrolabeTraces": "354#441",
+        "recBadgeIdStr": "609#401|610#402",
+        "sacredEquipmentInfo": "1042#1#3"
+      },
+      "actual_equipment": null,
+      "reported_initial_hp": 10614503.0,
+      "simulation_ready": false
+    },
+    {
+      "race_id": 7579,
+      "name": "孤城警哨·泽非尔",
+      "base_stats": {
+        "物攻种族": 0.0,
+        "魔攻种族": 0.0,
+        "超攻种族": 0.0,
+        "物防种族": 0.0,
+        "魔防种族": 0.0,
+        "超防种族": 0.0,
+        "超物攻种族": 0.0,
+        "超魔攻种族": 22222.0,
+        "超物防种族": 7142.0,
+        "超魔防种族": 8928.0,
+        "速度种族": 1404.0,
+        "生命种族": 175186.0,
+        "命中率": 2.06,
+        "闪避率": 0.12,
+        "破击率": 0.1,
+        "格挡率": 0.1,
+        "暴击率": 0.1,
+        "防暴率": 0.1
+      },
+      "growth_value": 1.5,
+      "max_level": 120,
+      "recommended_not_equipped": {
+        "reStarGod": "51,54,62,85,88,49,34",
+        "astrolabeDefine": "0|1#357|1#352|1#355|1#351|447",
+        "recAstrolabeTraces": "351#447",
+        "recBadgeIdStr": "613#627|614#628",
+        "sacredEquipmentInfo": "1108#1#9"
+      },
+      "actual_equipment": null,
+      "reported_initial_hp": 11942804.0,
+      "simulation_ready": false
+    },
+    {
+      "race_id": 7433,
+      "name": "[炫彩]夕辉映影·雷",
+      "base_stats": {
+        "物攻种族": 0.0,
+        "魔攻种族": 0.0,
+        "超攻种族": 0.0,
+        "物防种族": 0.0,
+        "魔防种族": 0.0,
+        "超防种族": 0.0,
+        "超物攻种族": 23773.0,
+        "超魔攻种族": 0.0,
+        "超物防种族": 9657.0,
+        "超魔防种族": 7725.0,
+        "速度种族": 1462.0,
+        "生命种族": 176251.0,
+        "命中率": 2.06,
+        "闪避率": 0.12,
+        "破击率": 0.1,
+        "格挡率": 0.1,
+        "暴击率": 0.1,
+        "防暴率": 0.1
+      },
+      "growth_value": 1.5,
+      "max_level": 120,
+      "recommended_not_equipped": {
+        "reStarGod": "51,54,61,88,45,52,87",
+        "astrolabeDefine": "0|1#357|1#353|1#354|1#350|421",
+        "recAstrolabeTraces": "350#421",
+        "recBadgeIdStr": "611#621|612#622",
+        "sacredEquipmentInfo": "1107#1#6"
+      },
+      "actual_equipment": null,
+      "reported_initial_hp": 11055590.0,
+      "simulation_ready": false
+    },
+    {
+      "race_id": 7148,
+      "name": "[灵初]燎狮王者·龙炎",
+      "base_stats": {
+        "物攻种族": 0.0,
+        "魔攻种族": 0.0,
+        "超攻种族": 0.0,
+        "物防种族": 0.0,
+        "魔防种族": 0.0,
+        "超防种族": 0.0,
+        "超物攻种族": 22083.0,
+        "超魔攻种族": 0.0,
+        "超物防种族": 8859.0,
+        "超魔防种族": 7087.0,
+        "速度种族": 1401.0,
+        "生命种族": 174908.0,
+        "命中率": 2.06,
+        "闪避率": 0.12,
+        "破击率": 0.1,
+        "格挡率": 0.1,
+        "暴击率": 0.1,
+        "防暴率": 0.1
+      },
+      "growth_value": 1.5,
+      "max_level": 120,
+      "recommended_not_equipped": {
+        "reStarGod": "51,54,61,85,88,49,34",
+        "astrolabeDefine": "0|1#357|1#354|1#355|1#351|444",
+        "recAstrolabeTraces": "351#444",
+        "recBadgeIdStr": "613#419|614#420",
+        "sacredEquipmentInfo": "1046#1#8"
+      },
+      "actual_equipment": null,
+      "reported_initial_hp": 18953273.0,
+      "simulation_ready": false
+    },
+    {
+      "race_id": 6568,
+      "name": "黑手裁决·龙炎",
+      "base_stats": {
+        "物攻种族": 0.0,
+        "魔攻种族": 0.0,
+        "超攻种族": 0.0,
+        "物防种族": 0.0,
+        "魔防种族": 0.0,
+        "超防种族": 0.0,
+        "超物攻种族": 21875.0,
+        "超魔攻种族": 0.0,
+        "超物防种族": 8755.0,
+        "超魔防种族": 7004.0,
+        "速度种族": 1395.0,
+        "生命种族": 174491.0,
+        "命中率": 2.06,
+        "闪避率": 0.12,
+        "破击率": 0.1,
+        "格挡率": 0.1,
+        "暴击率": 0.1,
+        "防暴率": 0.1
+      },
+      "growth_value": 1.5,
+      "max_level": 120,
+      "recommended_not_equipped": {
+        "reStarGod": "51,54,61,85,88,49,34",
+        "astrolabeDefine": "0|1#357|1#353|1#351|1#355|383",
+        "recAstrolabeTraces": "355#383",
+        "recBadgeIdStr": "613#419|614#420",
+        "sacredEquipmentInfo": "1046#1#8"
+      },
+      "actual_equipment": null,
+      "reported_initial_hp": 11839010.0,
+      "simulation_ready": false
+    }
+  ],
+  "packet_checks": [
+    {
+      "sample": "104320",
+      "pet_update_records": 2,
+      "matched_own_roster": 2
+    },
+    {
+      "sample": "104417",
+      "pet_update_records": 2,
+      "matched_own_roster": 2
+    },
+    {
+      "sample": "104445",
+      "pet_update_records": 2,
+      "matched_own_roster": 2
+    }
+  ],
+  "user_proposed_defaults": {
+    "shenjue": "max_level",
+    "badge_awakening": "max_level",
+    "talent": "超凡入圣",
+    "status": "assumed_not_verified_enemy_configuration",
+    "stargod_identity_basis": {
+      "source": "user_checked_enemy_screenshot_against_current_dictionary_recommendations",
+      "policy": "use_current_UI_recommendations_for_reconstruction",
+      "level": null,
+      "legacy_reStarGod_is_complete_current_loadout": false,
+      "unresolved": [
+        "current recommendation IDs and full slot count",
+        "levels",
+        "transformed stars if any"
+      ]
+    }
+  },
+  "limitations": [
+    "Base species stats are not final developed panels.",
+    "Recommended loadouts are not equipped loadouts.",
+    "Maximum levels do not fix equipment types, branches or lit traces.",
+    "Formula and rounding need calibration against known own roster.",
+    "PVE may override individual stats; validate against observed HP and speed."
+  ],
+  "effective_stargod_policy": {
+    "basis": "user_requested_new_mechanism",
+    "include_transformed_gold_star": true,
+    "include_transformed_red_star": true,
+    "identity_fields": [
+      "slot",
+      "effective_star_id",
+      "level",
+      "original_star_id"
+    ],
+    "effect_source": "effective_star_id",
+    "count_effects_once_per_slot": true,
+    "enemy_transform_targets": "not_yet_confirmed"
+  }
+}

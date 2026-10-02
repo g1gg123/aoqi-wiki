@@ -6,8 +6,9 @@ import sys
 from aoqi_client.abc import AbcError
 from aoqi_client.avm import AvmError
 from aoqi_client.export import write_json, write_xlsx
-from aoqi_client.extract import ExtractError, create_param_names, extract_pets, extract_skills
-from aoqi_client.lingchu import build_spirits, load_overrides, missing_skills
+from aoqi_client.extract import (ExtractError, create_param_names, extract_buffer_names, extract_entries,
+                                 extract_pets, extract_skills)
+from aoqi_client.lingchu import build_spirits, collect_entries, load_overrides, missing_skills
 from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_all
 from aoqi_client.swf import SwfError
 
@@ -27,24 +28,28 @@ def run(downloader, out_dir, overrides_path, log=print):
         pets = extract_pets(res.files["petdictionarydata"], names)
         pets.update(extract_pets(res.files["petdictionarydataupdate"], names))
         skills = extract_skills(res.files["battleconfig"])
+        entry_defs = extract_entries(res.files["battleconfig"])
+        buffer_names = extract_buffer_names(res.files["battleconfig"])
         overrides = load_overrides(overrides_path)
         spirits = build_spirits(pets, skills, overrides)
     except (SwfError, AbcError, AvmError, ExtractError, ValueError) as e:
         log("解析失败：%s（如果是缓存文件损坏，可加 --refresh 重新下载）" % e)
         return 1
-    log("图鉴记录 %d 条，技能 %d 个，名称修正 %d 条" % (len(pets), len(skills), len(overrides)))
+    log("图鉴记录 %d 条，技能 %d 个，词条说明 %d 条，名称修正 %d 条" % (
+        len(pets), len(skills), len(entry_defs), len(overrides)))
     if not spirits:
         log("警告：没有筛选出任何 [灵初] 本体，资源结构可能已变化")
         return 1
     warnings = missing_skills(spirits)
+    entries, entry_warnings = collect_entries(spirits, entry_defs, buffer_names)
 
     os.makedirs(out_dir, exist_ok=True)
     json_path = os.path.join(out_dir, "lingchu.json")
     xlsx_path = os.path.join(out_dir, "lingchu.xlsx")
-    write_json(json_path, spirits, res.version, warnings)
+    write_json(json_path, spirits, res.version, warnings, entries=entries, entry_warnings=entry_warnings)
     code = 0
     try:
-        write_xlsx(xlsx_path, spirits)
+        write_xlsx(xlsx_path, spirits, entries=entries)
     except PermissionError:
         log("无法写入 %s：文件可能正被 Excel 打开，请关闭后重新运行" % xlsx_path)
         code = 1
@@ -55,6 +60,9 @@ def run(downloader, out_dir, overrides_path, log=print):
         len(spirits), len({s["name"] for s in spirits}), forms, fixed, len(warnings)))
     for w in warnings:
         log("  未找到技能 %s（%s %s）" % (w["skill_id"], w["name"], w["field"]))
+    log("词条：%d 个（含递归展开），缺少说明 %d 个" % (len(entries), len(entry_warnings)))
+    for w in entry_warnings:
+        log("  词条 [%s]：%s（引用：%s）" % (w["entry"], w["reason"], "、".join(w["skill_ids"] + w["entries"])))
     log("输出：%s%s" % (json_path, "" if code else "，" + xlsx_path))
     return code
 
