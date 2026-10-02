@@ -98,10 +98,16 @@ def _mapped(raw, path):
                         "immunity": target.get("isIm"), "counter": target.get("issb"),
                         "reported_hp": numbers.get("ahp"),
                         "reported_vigour": numbers.get("avg"), "raw": target})
+            kind = ("representer_event" if action.get("orrt") == 2 else
+                    "skill" if action.get("orrt", 1) == 1 else "unclassified")
+            for key in ("seqa", "seqb"):
+                if key in action:
+                    _array(action[key], "%s/%s" % (ap, key))
             actions.append({
                 "index": len(actions) + 1, "path": ap,
-                "kind": ("representer_event" if action.get("orrt") == 2 else
-                         "skill" if action.get("orrt", 1) == 1 else "unclassified"),
+                "kind": kind,
+                "from_normal_queue": (action.get("fbs") is True) if kind == "skill" else None,
+                "queue_after": None,
                 "execute_buffer_id": action.get("epbi"),
                 "execute_pet_dragon_ids": action.get("eps"),
                 "source": {"team_id": action.get("cti"),
@@ -113,6 +119,66 @@ def _mapped(raw, path):
                 "reported_player_round_number": action.get("pr"),
                 "targets": targets, "changes": changes, "raw": action})
     return fighters, actions
+
+
+def _assign_queues(fighters, actions):
+    """确定 seqa/seqb（左/右常规行动队列）对应的队伍，并写入 queue_after。
+
+    只用只属于一个队伍的单位 id 作证据；一方全程为空且共两个队伍时由另一方推断。
+    无法确定或矛盾时 team_id 留空，返回一条说明；没有任何队列字段时返回 None。
+    """
+    teams_of = {}
+    for f in fighters:
+        teams_of.setdefault(f["fighter_id"], set()).add(f["team_id"])
+    team_ids = []
+    for f in fighters:
+        if f["team_id"] not in team_ids:
+            team_ids.append(f["team_id"])
+    seen = {"seqa": set(), "seqb": set()}
+    present = False
+    for a in actions:
+        raw = a["raw"]
+        if a["kind"] != "skill" or ("seqa" not in raw and "seqb" not in raw):
+            continue
+        present = True
+        for key in seen:
+            for fid in raw.get(key) or []:
+                teams = teams_of.get(fid)
+                if teams is not None and len(teams) == 1:
+                    seen[key] |= teams
+    if not present:
+        return None
+
+    def infer(own, other):
+        if len(own) == 1:
+            return next(iter(own))
+        if not own and len(other) == 1 and len(team_ids) == 2:
+            return [t for t in team_ids if t not in other][0]
+        return None
+
+    left, right = infer(seen["seqa"], seen["seqb"]), infer(seen["seqb"], seen["seqa"])
+    note = None
+    if left is None or right is None or left == right:
+        left = right = None
+        note = "行动队列（seqa/seqb）与队伍的对应无法确定，queue_after 的 team_id 留空"
+    for a in actions:
+        raw = a["raw"]
+        if a["kind"] != "skill" or ("seqa" not in raw and "seqb" not in raw):
+            continue
+        a["queue_after"] = [{"side": "left", "team_id": left, "fighter_ids": list(raw.get("seqa") or [])},
+                            {"side": "right", "team_id": right, "fighter_ids": list(raw.get("seqb") or [])}]
+    return note
+
+
+def _team_speeds(raw):
+    """玩家层 sp（界面「全员速度」），每个玩家一项；读不到时 sp 为 None。"""
+    out = []
+    for team in raw["or"].get("team") or []:
+        for player in team.get("players") or []:
+            sp = player.get("sp")
+            ok = isinstance(sp, (int, float)) and not isinstance(sp, bool)
+            out.append({"team_id": team.get("id"), "sp": sp if ok else None})
+    return out
 
 
 def inspect_messages(messages):
@@ -129,6 +195,7 @@ def inspect_messages(messages):
                       "battle_id": raw.get("bi"), "version": raw.get("ver"),
                       "reported_winner": raw.get("win"), "raw": raw,
                       "fighters": [], "actions": [], "action_counts": {}, "simulation_ready": False,
+                      "team_speeds": [],
                       "limitations": ["尚未验证真实战斗的完整语义",
                                       "尚未补齐双方面板、按场景的上阵规则及契约关系"]}
             if type(raw.get("ver")) is not int or raw["ver"] != 1:
@@ -138,6 +205,10 @@ def inspect_messages(messages):
             else:
                 try:
                     battle["fighters"], battle["actions"] = _mapped(raw, path)
+                    battle["team_speeds"] = _team_speeds(raw)
+                    note = _assign_queues(battle["fighters"], battle["actions"])
+                    if note:
+                        battle["limitations"].append(note)
                     battle["action_counts"] = dict(Counter(a["kind"] for a in battle["actions"]))
                     battle["protocol_status"] = "client_mapped_unverified"
                 except ValueError as e:

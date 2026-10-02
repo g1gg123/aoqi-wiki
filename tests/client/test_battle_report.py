@@ -231,3 +231,59 @@ def test_bad_change_type_preserves_raw_battle_as_invalid_structure(invalid_type)
     assert result["battles"][0]["protocol_status"] == "invalid_structure"
     assert result["battles"][0]["raw"] == raw
     assert result["warnings"]
+
+
+def queue_report():
+    raw = report()
+    raw["or"]["team"][0]["players"][0]["sp"] = 8412
+    raw["or"]["team"][1]["players"][0]["sp"] = 7998
+    first = raw["fr"][0]["rl"][0]
+    first.update({"fbs": True, "pr": 1, "seqa": [], "seqb": [20]})
+    second = {"cti": 1, "cpn": "right", "cci": 20, "si": 206790, "ses": 1, "csn": 1, "pr": 1,
+              "cn": {"avg": 50}, "seqa": [], "seqb": [], "trl": []}
+    raw["fr"][0]["rl"].append(second)
+    raw["fr"][0]["rl"].append({"orrt": 2, "cti": 0, "csn": 1, "epbi": 200047, "trl": [], "prl": []})
+    return raw
+
+
+def test_queue_fields_and_team_speeds_are_mapped():
+    battle = inspect_messages([queue_report()])["battles"][0]
+    first, second, rep = battle["actions"]
+    assert first["from_normal_queue"] is True and second["from_normal_queue"] is False
+    assert first["queue_after"] == [{"side": "left", "team_id": 0, "fighter_ids": []},
+                                    {"side": "right", "team_id": 1, "fighter_ids": [20]}]
+    assert rep["from_normal_queue"] is None and rep["queue_after"] is None
+    assert battle["team_speeds"] == [{"team_id": 0, "sp": 8412}, {"team_id": 1, "sp": 7998}]
+    assert not any(x.startswith("行动队列") for x in battle["limitations"])
+
+
+def test_queue_side_inferred_from_the_other_side_when_one_queue_is_always_empty():
+    raw = queue_report()
+    battle = inspect_messages([raw])["battles"][0]
+    assert battle["actions"][1]["queue_after"][0]["team_id"] == 0   # seqa 全程为空，由 seqb 推断
+
+
+def test_queue_side_unknown_when_ids_are_shared_across_teams():
+    raw = queue_report()
+    raw["or"]["team"][1]["players"][0]["cts"][0]["id"] = 10
+    for rec in raw["fr"][0]["rl"][:2]:
+        rec["seqa"], rec["seqb"] = [10], [10]
+    battle = inspect_messages([raw])["battles"][0]
+    assert battle["actions"][0]["queue_after"][0]["team_id"] is None
+    assert battle["actions"][0]["queue_after"][1]["team_id"] is None
+    assert any(x.startswith("行动队列") for x in battle["limitations"])
+
+
+def test_missing_queue_fields_stay_null_without_limitation():
+    battle = inspect_messages([report()])["battles"][0]
+    assert battle["actions"][0]["queue_after"] is None
+    assert battle["actions"][0]["from_normal_queue"] is False
+    assert battle["team_speeds"] == [{"team_id": 0, "sp": None}, {"team_id": 1, "sp": None}]
+    assert not any(x.startswith("行动队列") for x in battle["limitations"])
+
+
+def test_malformed_queue_is_invalid_structure():
+    raw = queue_report()
+    raw["fr"][0]["rl"][0]["seqa"] = "1,2"
+    battle = inspect_messages([raw])["battles"][0]
+    assert battle["protocol_status"] == "invalid_structure"
