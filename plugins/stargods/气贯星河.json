@@ -1,0 +1,19 @@
+{
+  "id": "星神:气贯星河",
+  "name": "气贯星河",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星神",
+    "name": "气贯星河",
+    "where": "stargodservice Sgsv3Config"
+  },
+  "note": "增加起始气势:80；大回合开始时（第一个大回合除外）自身额外获得20点气势。起始气势已计入面板，插件只实现后半句。",
+  "triggers": [
+    {
+      "when": "大回合开始",
+      "if": {"round.gte": 2},
+      "target": "自身",
+      "do": [{"effect": "改气势", "value": 20}]
+    }
+  ]
+}

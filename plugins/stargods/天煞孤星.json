@@ -1,0 +1,23 @@
+{
+  "id": "星神:天煞孤星",
+  "name": "天煞孤星",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星神",
+    "name": "天煞孤星",
+    "where": "stargodservice Sgsv3Config"
+  },
+  "note": "官方8级：攻击1位目标后，令目标降低气势:100点并受到50万点毁灭伤害（非负面，仅触发1次）",
+  "triggers": [
+    {
+      "when": "出手后",
+      "if": {"actor.is_owner": true},
+      "target": "目标",
+      "do": [
+        {"effect": "改气势", "value": -100},
+        {"effect": "毁灭伤害", "value": 500000}
+      ],
+      "limit": {"per_battle": 1}
+    }
+  ]
+}

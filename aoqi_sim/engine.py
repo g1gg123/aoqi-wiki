@@ -17,7 +17,7 @@ from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
 from .rules.judge import Judge
 from .rules.order import TurnQueue, first_side, queue_members
-from .rules.target import pick_single
+from .rules.target import pick_with_status
 from .status import Status, StatusBook
 
 MAX_EVENTS = 20000
@@ -167,6 +167,13 @@ class Engine(object):
 
     def begin(self):
         self._emit({"type": "开战"})
+        for team in (0, 1):
+            dragons = [u for u in self.units.values() if u.team == team and "龙尊" in u.tags]
+            if all(isinstance(u.spec.get("power_max"), (int, float))
+                   and not isinstance(u.spec.get("power_max"), bool) for u in dragons):
+                dragons = sorted(dragons, key=lambda u: (-u.spec["power_max"], u.slot, u.uid))[:2]
+            for u in dragons:
+                self.add_status(u.uid, Status("龙尊权能", "龙尊觉醒", tags=("正面",)), "龙尊觉醒")
         self.fire("开战")
 
     def begin_round(self, n):
@@ -212,7 +219,7 @@ class Engine(object):
                 break
             self.turn = self.queue.turns[side]
             u = self.units[uid]
-            if u.alive:
+            if u.alive and not self._skip_action(uid):
                 self._act(u, from_queue=not self.queue.extra)
                 self._drain_extra()
             self.end_turn(side)                   # 本方一个回合结束
@@ -224,8 +231,17 @@ class Engine(object):
         while self.pending_extra:
             uid, kind = self.take_extra()
             u = self.units[uid]
-            if u.alive:
+            if u.alive and not self._skip_action(uid):
                 self._act(u, extra=kind)
+
+    def _skip_action(self, uid):
+        for name in self.statuses.names(uid):
+            status = self.statuses.get(uid, name)
+            if name in ("无法行动", "灵力枷锁") or status.params.get("no_action") is True:
+                self._emit({"type": "跳过出手", "unit": uid, "reason": name})
+                self._tick(uid, "出手")
+                return True
+        return False
 
     def _act(self, u, from_queue=False, extra=None):
         kind = choose_skill(u.vigour, u.spec["skills"], self.rules)
@@ -256,7 +272,10 @@ class Engine(object):
             return predicted
         if targets is None:
             enemies = [(e.uid, e.slot) for e in self.units.values() if e.team != u.team and e.alive]
-            tuid = pick_single(u.slot, enemies)
+            focus = {uid for uid, slot in enemies
+                     if any(name.startswith("集中") for name in self.statuses.names(uid))}
+            hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
+            tuid = pick_with_status(u.slot, enemies, focus, hidden)
             targets = [tuid] if tuid else []
         source = "技能 %s" % skill["id"]
         for i, tuid in enumerate(targets):
@@ -278,6 +297,7 @@ class Engine(object):
             self._emit({"type": "气势", "unit": u.uid, "before": before, "after": u.vigour, "source": "出手"})
         if u.alive:
             self._tick(u.uid, "出手")
+            self.fire("出手结算后", actor=u, target=target)
             self._trigger_links(u)
         return predicted
 
@@ -372,6 +392,15 @@ class Engine(object):
                 if fixed is not None:            # 固伤提升：伤害增加「攻击倍率 × ARG」
                     extra = multiplier * fixed.params.get("value", 0)
                     value, notes = value + extra, list(notes) + ["固伤提升 %s" % extra]
+                instant = self.statuses.get(actor_uid, "瞬杀")
+                if instant is not None:
+                    extra = instant.params.get("value", 3999999)   # 官方词条：攻击伤害提升 3999999 点固定值
+                    value, notes = value + extra, list(notes) + ["瞬杀固伤提升 %s" % extra]
+                    self.consume_status(actor_uid, "瞬杀", source)
+                reduction = self.statuses.get(target_uid, "固伤降低")
+                if reduction is not None:
+                    amount = multiplier * reduction.params.get("value", 0)
+                    value, notes = max(0, value - amount), list(notes) + ["固伤降低 %s" % amount]
                 if self.statuses.has(target_uid, "免疫"):
                     value, notes = 0, list(notes) + ["免疫攻击伤害"]
         if value is None and applied_value is None:
@@ -531,7 +560,7 @@ class Engine(object):
                 if owner is not None and not owner.alive and target is not owner:
                     continue
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
-                       "params": params}
+                       "params": params, "round": self.round}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing or not matches(trig["if"], ctx):
                         continue
@@ -547,7 +576,7 @@ class Engine(object):
                 if not owner.alive and target is not owner:
                     continue
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": owner.team,
-                       "event_team": event_team, "params": {}}
+                       "event_team": event_team, "params": {}, "round": self.round}
                 for fn in list(api.callbacks.get(timing, ())):
                     fn(api, ctx)
         finally:

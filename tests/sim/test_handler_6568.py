@@ -17,16 +17,14 @@ def test_legend_grants_shield_at_start():
     assert not eng.statuses.has("1:9", "瞬杀")      # [瞬杀]在出手前才获得
 
 
-def test_first_strike_status_does_not_change_damage_yet():
+def test_normal_attack_gets_no_first_strike():
     eng, longyan = _battle()
     eng.begin_round(1)
     enemy = eng.units["0:1"]
     before = enemy.hp
     eng.execute(longyan, "normal", longyan.spec["skills"]["normal"])
-    # [瞬杀]只挂状态：引擎不读取它，固伤 3999999 未实现（见文件头）
-    assert before - enemy.hp == 500                # 200% × (600 − 100) ÷ 2 的取整结果
-    assert not eng.statuses.has("1:9", "瞬杀")      # 普攻前补了一份，攻击后已消耗
-    assert not eng.statuses.has("0:1", "瞬杀")
+    assert before - enemy.hp == 500                # 合成普攻 100% × (600 − 100)，普攻没有[瞬杀]
+    assert eng.counter("1:9", "瞬杀补充") == 0
 
 
 def test_ultimate_uses_first_strike_and_resets_it():
@@ -35,8 +33,8 @@ def test_ultimate_uses_first_strike_and_resets_it():
     enemy = eng.units["0:1"]
     before = enemy.hp
     eng.execute(longyan, "ultimate", longyan.spec["skills"]["ultimate"])
-    assert before - enemy.hp == 1000               # 200% × (600 − 100)
-    assert not eng.statuses.has("1:9", "瞬杀")      # 攻击后消耗，下一次出手前再补
+    assert before - enemy.hp == 1000 + 3999999     # 200% 攻击伤害 + 瞬杀固伤
+    assert not eng.statuses.has("1:9", "瞬杀")      # 攻击后消耗
     assert eng.counter("1:9", "瞬杀补充") == 1
 
 
@@ -102,7 +100,7 @@ def test_legend_creates_strength_trial_with_full_damage_counter():
 def test_unsupported_recorded_at_start():
     eng, _ = _battle()
     messages = "；".join(x["message"] for x in eng.unsupported_list)
-    for item in ("瞬杀", "集中·全体", "力量试炼", "受伤降低"):
+    for item in ("力量试炼", "极限战斗力"):
         assert item in messages
     assert all(x["source"] == "处理器 龙炎 race6568" for x in eng.unsupported_list)
 

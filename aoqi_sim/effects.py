@@ -22,6 +22,7 @@ IMPLEMENTED = {
     "改气势": {"value": "number"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side"},
     "百分比伤害": {"multiplier": "number"},
+    "毁灭伤害": {"value": "number"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict"},
     "移除状态": {"name": "str"},
@@ -32,8 +33,8 @@ IMPLEMENTED = {
     "改计数": {"name": "str", "value": "number", "cap?": "number"},
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "改气势", "百分比伤害", "加状态", "移除状态", "加灵盾", "回血",
-                "额外出手", "额外回合", "改计数"}
-PLANNED = ("毁灭伤害", "固定伤害", "变身")
+                "额外出手", "额外回合", "改计数", "毁灭伤害"}
+PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携")
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
 
@@ -143,13 +144,16 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name == "改阵营资源":
         team = ctx["team"] if effect["side"] == "己阵" else 1 - ctx["team"]
         engine.change_resource(team, effect["resource"], effect["value"], source)
-    elif name == "百分比伤害":
+    elif name in ("百分比伤害", "毁灭伤害"):
         owner = ctx.get("owner")
         if owner is None:
-            engine.unsupported("场景插件的百分比伤害没有攻击者", source)
+            engine.unsupported("场景插件的%s没有攻击者" % name, source)
             return
         for uid in targets:
-            engine.strike(owner.uid, uid, effect["multiplier"], source)
+            if name == "毁灭伤害":
+                engine.destroy(owner.uid, uid, effect["value"], source)
+            else:
+                engine.strike(owner.uid, uid, effect["multiplier"], source)
     elif name == "加状态":
         for uid in targets:
             engine.add_status(uid, Status(effect["name"], source, stacks=effect.get("stacks", 1),

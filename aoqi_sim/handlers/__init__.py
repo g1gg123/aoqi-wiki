@@ -26,7 +26,7 @@ class HandlerAPI(object):
 
     _PASS = ("add_status", "consume_status", "remove_status", "counter", "add_counter", "add_shield", "heal",
              "strike", "destroy", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
-             "unsupported", "base_hp")
+             "unsupported", "base_hp", "add_bonus")
 
     def __init__(self, engine, owner_uid):
         self._engine, self.owner_uid = engine, owner_uid
@@ -49,6 +49,9 @@ class HandlerAPI(object):
 
     def unit(self, uid):
         return self._engine.units[uid]
+
+    def resource(self, team, name):
+        return self._engine.resources.get(team, {}).get(name, {}).get("value", 0)
 
     def units(self, team=None, alive=True):
         """按 (阵营, 格子, uid) 排序的单位列表（只读使用）；team 为 None 时取双方，alive 为 True 时只取存活单位。"""

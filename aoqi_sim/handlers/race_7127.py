@@ -123,7 +123,7 @@ def _incapacitated(api, uid):
 
 def _gain_souls(api, me, value):
     """加通灵之魂，并在集齐 12 点时触发通灵（一次结算里可能触发多次）。"""
-    souls = api._engine.resources[me.team].get("通灵之魂", {}).get("value", 0) + value
+    souls = api.resource(me.team, "通灵之魂") + value
     api.change_resource(me.team, "通灵之魂", value, SOURCE)
     while souls >= _SOUL_COST and api.counter(me.uid, "通灵次数") < _SOUL_GAIN_LIMIT:
         souls -= _SOUL_COST
