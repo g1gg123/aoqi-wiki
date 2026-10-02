@@ -40,7 +40,7 @@ class HandlerAPI(object):
 
     _PASS = ("add_status", "consume_status", "remove_status", "counter", "add_counter", "add_shield", "heal",
              "strike", "destroy", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
-             "unsupported", "base_hp", "add_bonus")
+             "unsupported", "base_hp", "add_bonus", "set_skill", "revive")
 
     def __init__(self, engine, owner_uid, team=None):
         self._engine, self.owner_uid = engine, owner_uid
@@ -55,10 +55,16 @@ class HandlerAPI(object):
     def end_battle(self, winner, reason):
         return self._engine.end_battle(winner, reason)
 
-    def on(self, timing, fn):
+    def on(self, timing, fn, when_dead=False):
         if timing not in TIMINGS:
             raise ValueError("未知时机 %s" % timing)
-        self.callbacks.setdefault(timing, []).append(fn)
+        self.callbacks.setdefault(timing, []).append((fn, when_dead))
+
+    def turn_actors(self, team):
+        return list(self._engine.turn_actors[team])
+
+    def turn_number(self, team):
+        return self._engine.queue.turns[team]
 
     @property
     def round(self):

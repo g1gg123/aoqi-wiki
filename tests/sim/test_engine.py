@@ -116,7 +116,7 @@ def test_resource_effect_respects_cap():
     units = [make_unit(0, 1, 0, hp=10 ** 6, plugins=["skill.soul"]), make_unit(1, 2, 0, hp=10 ** 6)]
     data = make_input(units, max_rounds=4, resources={"0": {"通灵之魂": {"value": 0, "max": 14}}, "1": {}})
     result = Engine(data, {"skill.soul": p}).run()
-    assert [e["after"] for e in kinds(result, "阵营资源")] == [5, 10, 14, 14]
+    assert [e["after"] for e in kinds(result, "阵营资源")] == [5, 10, 15, 20]
 
 
 def vigour_plugin():

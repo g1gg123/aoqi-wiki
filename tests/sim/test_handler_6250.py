@@ -1,3 +1,5 @@
+import pytest
+
 from aoqi_sim.engine import Engine
 from aoqi_sim.status import Status
 from tests.sim.simbuild import make_input, make_unit
@@ -67,6 +69,8 @@ def test_ten_souls_trigger_psychic():
     eng.add_status("0:1", Status("无法回血", "测试", tags=("负面",)), "测试")
     eng.consume_status("0:1", "潮汐之力", "测试")
     eng.strike("1:9", "0:2", 1.0, "测试")        # 首次死亡 +2，集齐 10 点
+    assert souls(eng) == 10 and me.hp == 100 and eng.queue.immediate == []
+    eng.end_turn(0)
     assert souls(eng) == 0 and me.hp == me.max_hp
     assert not eng.statuses.has("0:1", "无法回血")
     assert eng.statuses.get("0:1", "潮汐之力").charges == 1
@@ -77,4 +81,47 @@ def test_nine_souls_do_not_trigger_psychic():
     eng = battle(souls=7, ally_hp=1)
     eng.consume_status("0:1", "潮汐之力", "测试")
     eng.strike("1:9", "0:2", 1.0, "测试")
+    eng.end_turn(0)
     assert souls(eng) == 9 and eng.queue.immediate == []
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_either_side_turn_end_consumes_all_and_changes_skills_once(side):
+    eng = battle(souls=14)
+    assert souls(eng) == 14 and eng.queue.immediate == []
+    before = eng.queue.snapshot()
+    eng.end_turn(side)
+    assert souls(eng) == 0 and eng.queue.immediate == [(0, "0:1")]
+    assert eng.queue.snapshot() == before
+    owner = eng.units["0:1"]
+    for kind, skill_id in (("normal", 106251), ("ultimate", 206251)):
+        assert owner.spec["skills"][kind] == {
+            "id": skill_id, "multiplier": 1.0, "count": 1, "clauses": []}
+    eng.resources[0]["通灵之魂"]["value"] = 14
+    eng.end_turn(side)
+    assert souls(eng) == 0 and len(eng.queue.immediate) == 2
+    assert len([event for event in eng.log if event["type"] == "换技能"]) == 2
+    for effect in ("复生", "双攻", "连携"):
+        assert any(effect in item["message"] for item in eng.unsupported_list)
+
+
+def test_other_timings_collect_souls_without_triggering_psychic():
+    eng = battle(souls=10)
+    eng.fire("大回合开始")
+    eng.strike("1:9", "0:2", 0.1, "测试")
+    assert souls(eng) == 14 and eng.queue.immediate == []
+    eng.remove_status("0:2", "变身", "测试")
+    eng.add_status("0:2", Status("变身", "测试"), "测试")
+    owner = eng.units["0:2"]
+    eng.execute(owner, "normal", owner.spec["skills"]["normal"])
+    assert souls(eng) == 16 and eng.queue.immediate == []
+    eng.end_turn(1)
+    assert souls(eng) == 0 and eng.queue.immediate == [(0, "0:1")]
+
+
+def test_dead_landes_does_not_trigger_psychic():
+    eng = battle(souls=14)
+    eng.destroy("1:9", "0:1", 10 ** 9, "测试")
+    before = souls(eng)
+    eng.end_turn(1)
+    assert souls(eng) == before and eng.queue.immediate == []

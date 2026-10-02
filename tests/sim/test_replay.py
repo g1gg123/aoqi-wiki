@@ -235,3 +235,78 @@ def test_turn_end_fired_between_turns():
     c = replay(make_input(_modeled_units()), battle(good_records()), {},
                handlers=_handler(**{"完整回合结束": lambda api, ctx: seen.append(ctx["event_team"])}))
     assert seen == [0, 1] and c["status"] == "诊断（对照模式）"
+
+
+def test_psychic_first_action_skips_extra_check_and_allows_links():
+    modeled = _modeled_units()
+    modeled[0]["race_id"] = 7202
+    modeled[0]["handlers"] = ["handler:7202"]
+    records = [rec(1, (0, 1), 101, turn=3, queues={0: [3], 1: [2]}),
+               rec(2, (0, 1), 107203, turn=4, regular=False, queues={0: [3], 1: [2]}),
+               rec(3, (0, 1), 107203, turn=4, regular=False, queues={0: [3], 1: [2]}),
+               rec(4, (1, 2), 102, turn=1, queues={0: [3], 1: []})]
+    out = replay(make_input(modeled, resources={"0": {"通灵之魂": {"value": 4}}, "1": {}}),
+                 battle(records), {})
+    checks = by_key(out)
+    assert checks["extra_action"]["skipped"]["额外完整回合首次出手"] == 1
+    assert checks["extra_action"]["differences"] == []
+    assert (checks["extra_action"]["checked"], checks["extra_action"]["matched"]) == (1, 1)
+    assert checks["turn_side"]["differences"] == []
+    actions = [event for event in out["log"] if event["type"] == "出手"]
+    assert [event["extra"] for event in actions] == [None, None, "连携", None]
+    assert out["unexplained_count"] == 0
+
+
+def test_turn_number_synchronizes_report_pr_at_every_new_turn():
+    seen = []
+
+    def observe(api, ctx):
+        seen.append((ctx["actor"].team, api.turn_number(ctx["actor"].team)))
+
+    records = [rec(1, (0, 1), 101, turn=3, queues={0: [3], 1: [2]}),
+               rec(2, (1, 2), 102, turn=8, queues={0: [3], 1: []}),
+               rec(3, (0, 3), 103, turn=4, queues={0: [], 1: []}),
+               rec(4, (0, 1), 101, rnd=2, turn=5, queues={0: [3], 1: [2]})]
+    replay(make_input(_modeled_units()), battle(records), {},
+           handlers=_handler(**{"出手前": observe}))
+    assert seen == [(0, 3), (1, 8), (0, 4), (0, 5)]
+
+
+def test_round_start_discards_leftover_immediate_turns():
+    seen = []
+
+    def psychic(api, ctx):
+        api.grant_extra_turn(1, "1:2", "完整回合后", "测试")
+
+    def observe(api, ctx):
+        seen.append(list(api._engine.queue.immediate))
+
+    records = [rec(1, (0, 1), 101, turn=1, queues={0: [3], 1: [2]}),
+               rec(2, (0, 1), 101, rnd=2, turn=2, queues={0: [3], 1: [2]}),
+               rec(3, (1, 2), 102, rnd=2, turn=1, queues={0: [3], 1: []})]
+    checks = by_key(replay(make_input(_modeled_units()), battle(records), {},
+                          handlers=_handler(**{"大回合开始": psychic, "出手前": observe})))
+    assert seen == [[], [], []]
+    assert checks["turn_side"]["differences"] == []
+
+
+def test_extra_turn_first_does_not_take_or_clear_pending_extra_actions():
+    def psychic(api, ctx):
+        if api.turn_number(0) == 1:
+            api.grant_extra_turn(0, "0:1", "完整回合后", "测试")
+
+    def extra(api, ctx):
+        if api.turn_number(0) == 1:
+            api.grant_extra_action("0:1", "连击", "测试")
+
+    records = [rec(1, (0, 1), 101, turn=1, queues={0: [3], 1: [2]}),
+               rec(2, (0, 1), 101, turn=2, regular=False, queues={0: [3], 1: [2]}),
+               rec(3, (0, 1), 101, turn=2, regular=False, queues={0: [3], 1: [2]})]
+    out = replay(make_input(_modeled_units()), battle(records), {},
+                 handlers=_handler(**{"完整回合结束": psychic, "出手后": extra}))
+    check = by_key(out)["extra_action"]
+    assert check["skipped"]["额外完整回合首次出手"] == 1
+    assert (check["checked"], check["matched"]) == (1, 1)
+    assert check["differences"] == []
+    actions = [event for event in out["log"] if event["type"] == "出手"]
+    assert [event["extra"] for event in actions] == [None, None, "连击"]

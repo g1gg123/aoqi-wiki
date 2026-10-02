@@ -194,6 +194,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                 eng.queue.restore(after, team)
             continue
         round_start = rnd != current_round
+        extra_turn_first = False
         if round_start:
             if prev_side is not None:
                 eng.end_turn(prev_side)
@@ -223,25 +224,36 @@ def replay(battle_input, battle, plugins, handlers=None):
                                            sp_prediction=_sp_first(battle.get("team_speeds")))
             eng.queue.last_side = team
             turns[team], prev_side = turn, team
+            if isinstance(turn, int):
+                eng.queue.turns[team] = turn
+            if eng.queue.immediate:
+                eng.queue.immediate.clear()
         elif turn != turns.get(team):
             if prev_side is not None:
                 eng.end_turn(prev_side)
             side = eng.queue.next_side()
             checks["turn_side"].check(side == team, ctx, team, side)
+            if eng.queue.immediate:
+                side0, uid0 = eng.queue.immediate.pop(0)
+                extra_turn_first = not regular and side0 == team and uid0 == actor
             eng.queue.last_side = team
             turns[team], prev_side = turn, team
+            if isinstance(turn, int):
+                eng.queue.turns[team] = turn
         _close_shield_window(eng, window, checks["shield"])
         window = None
         pred_extra = eng.peek_extra()[0]
-        if pred_extra is None and (regular or not _handled(eng, actor)):
+        if extra_turn_first:
+            checks["extra_action"].skip("额外完整回合首次出手")
+        elif pred_extra is None and (regular or not _handled(eng, actor)):
             checks["extra_action"].skip("无预测的常规出手" if regular else "未建模")
         else:
             expected_extra = None if regular else actor
             checks["extra_action"].check(pred_extra == expected_extra, ctx, expected_extra, pred_extra)
-        extra_kind = None if regular else "未知"   # 非常规出手按额外出手执行（其中不再叠加连击）
-        if not regular and pred_extra == actor:
+        extra_kind = None if regular or extra_turn_first else "未知"
+        if not regular and not extra_turn_first and pred_extra == actor:
             extra_kind = eng.take_extra()[1]
-        else:
+        elif not extra_turn_first:
             eng.clear_extra()                    # 与战报不符：清空，不把错误带到后面的记录
         before = eng.queue.snapshot()
         u = eng.units[actor]

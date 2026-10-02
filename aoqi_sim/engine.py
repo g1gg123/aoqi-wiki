@@ -84,6 +84,7 @@ class Engine(object):
                 u.flat["受伤减少"] += hero.get("damage_taken_down") or 0
             self.units[u.uid] = u
         self.resources = {0: {}, 1: {}}
+        self.turn_actors = {0: [], 1: []}
         for team in (0, 1):
             for name, r in scene["resources"][str(team)].items():
                 self.resources[team][name] = {"value": r.get("value", 0), "max": r.get("max")}
@@ -228,6 +229,7 @@ class Engine(object):
             if u.team == side:
                 self._tick(u.uid, "完整回合")
         self.combo_used[side] = 0
+        self.turn_actors[side].clear()
 
     def _tick(self, uid, unit, preserve=()):
         # 绕过的免疫效果不消耗受击次数；其余状态仍按原计法递减。
@@ -289,6 +291,7 @@ class Engine(object):
         extra：额外出手的类型（连击、二段连击、连携），常规出手为 None。
         """
         prev, self.acting_extra = self.acting_extra, extra
+        self.turn_actors[u.team].append(u.uid)
         try:
             return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra)
         finally:
@@ -583,11 +586,29 @@ class Engine(object):
         r = self.resources[team].setdefault(name, {"value": 0, "max": None})
         before = r["value"]
         value = before + delta
-        if r["max"] is not None:
+        if name != "通灵之魂" and r["max"] is not None:
             value = min(value, r["max"])
         r["value"] = max(0, value)
         self._emit({"type": "阵营资源", "team": team, "resource": name, "before": before, "after": r["value"],
                     "source": source})
+
+    def set_skill(self, uid, kind, skill, source):
+        if kind not in ("normal", "ultimate"):
+            raise ValueError("换技能类别应为 normal 或 ultimate")
+        replacement = dict(skill)
+        replacement.setdefault("count", 1)
+        replacement["clauses"] = list(skill.get("clauses", []))
+        self.units[uid].spec["skills"][kind] = replacement
+        self._emit({"type": "换技能", "unit": uid, "kind": kind,
+                    "skill_id": replacement["id"], "source": source})
+
+    def revive(self, uid, hp, source):
+        unit = self.units[uid]
+        if unit.alive:
+            return
+        unit.alive = True
+        unit.hp = min(unit.max_hp, max(1, int(hp)))
+        self._emit({"type": "复生", "unit": uid, "hp": unit.hp, "source": source})
 
     def unsupported(self, message, source):
         item = {"message": message, "source": source, "round": self.round}
@@ -622,11 +643,11 @@ class Engine(object):
                         apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
             for api in self.handler_bindings:     # 同一时机先插件、后处理器
                 owner = self.units[api.owner_uid] if api.owner_uid is not None else None
-                if owner is not None and not owner.alive and target is not owner:
-                    continue
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
                        "event_team": event_team, "params": {}, "round": self.round}
-                for fn in list(api.callbacks.get(timing, ())):
+                for fn, when_dead in list(api.callbacks.get(timing, ())):
+                    if owner is not None and not owner.alive and target is not owner and not when_dead:
+                        continue
                     fn(api, ctx)
         finally:
             self.depth -= 1

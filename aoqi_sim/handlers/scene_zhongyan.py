@@ -19,28 +19,13 @@
 终湮灵力只实现引擎已有的格挡和免疫绕过，闪避、免伤机制尚未建模。
 """
 import math
-import re
 
+from ..jobs import base_job
 from ..status import Status
 
 SCENE_IDS = ("scene:终湮降临",)
 SOURCE = "关卡 终湮降临"
 MAX_POINTS = 9                            # 每位精灵最多 9 点（战报状态 73286–73294 对应 1–9 点）
-
-
-def base_job(job):
-    """复合职业（如 "38-31"、"19,29-23"）从左向右跳过通灵师、超级英雄等非基础职业。"""
-    if job is None or isinstance(job, bool) or not isinstance(job, (int, str)):
-        return None
-    try:
-        numbers = [int(part) for part in re.split(r"[-,]", str(job))]
-    except ValueError:
-        return None
-    names = {1: "神速", 2: "神攻", 3: "神平衡", 4: "神盾"}
-    for number in numbers:
-        if number % 10 in names:
-            return names[number % 10]
-    return None
 
 
 def register(api):
