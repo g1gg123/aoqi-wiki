@@ -509,3 +509,13 @@ def test_extra_turn_from_queue_flag_in_run():
     acts = [e for e in Engine(make_input([me, make_unit(1, 2, 0, hp=10 ** 7)], max_rounds=1), {"g": g}).run()["log"]
             if e["type"] == "出手"]
     assert [a["actor"] for a in acts] == ["0:1", "1:2", "0:1"]
+
+
+def test_first_side_fixed_for_whole_battle():
+    # 开战时阵营 1 速度和更高；第 2 大回合前它的快单位阵亡，先手方仍不变
+    units = [make_unit(0, 1, 0, speed=100), make_unit(1, 2, 0, speed=50), make_unit(1, 3, 1, speed=200)]
+    eng = Engine(make_input(units), {})
+    eng.begin()
+    assert eng.begin_round(1) == 1
+    eng.units["1:3"].alive = False
+    assert eng.begin_round(2) == 1

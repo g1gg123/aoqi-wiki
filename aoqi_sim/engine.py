@@ -91,6 +91,7 @@ class Engine(object):
         self.unit_counters = defaultdict(int)     # (uid, 名称) → 计数：战意、龙魂等
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
+        self.first_team = None                    # 整场的先手方（第一个大回合决定）
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
         self.acting_extra = None                  # 正在执行的额外出手类型
         self.bindings = self._bind(plugins)
@@ -182,9 +183,11 @@ class Engine(object):
         self._emit({"type": "大回合开始"})
         for u in self.units.values():
             self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
-        speed = {t: sum(u.speed or 0 for u in self.units.values()
-                        if u.team == t and u.alive and u.spec["relation"] is None) for t in (0, 1)}
-        first = first_side(speed, self.rules["first"], self.input["scene"]["challenger"])
+        if self.first_team is None:              # 先手方在第一个大回合按全员速度决定，整场不变（2 种阵容配置实测）
+            speed = {t: sum(u.speed or 0 for u in self.units.values()
+                            if u.team == t and u.alive and u.spec["relation"] is None) for t in (0, 1)}
+            self.first_team = first_side(speed, self.rules["first"], self.input["scene"]["challenger"])
+        first = self.first_team
         self.queue.start_round(queue_members(self.units.values()), self.rules["order"], first)
         if n > 1:                                # 灵初被动：大回合开始时回满气势（第 1 个大回合除外）
             for u in sorted(self.units.values(), key=lambda x: (x.team, x.slot, x.uid)):
