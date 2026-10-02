@@ -6,6 +6,7 @@
   run          运行一场模拟
   compare      对照模式：注入战报判定后运行，并找出与战报的第一处差异
   replay       逐步重放：按战报逐条执行并同步，分模块统计一致率（可一次多场）
+  coverage     汇总战斗输入中的未建模子句与词条（技能建模的任务清单）
 退出码：0 完成，1 读取、校验或运行失败。
 """
 import argparse
@@ -25,6 +26,7 @@ from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_a
 from aoqi_sim.compare import compare, injected_judgements
 from aoqi_sim.effects import PluginError
 from aoqi_sim.engine import Engine, SimulationError
+from aoqi_sim.handlers import load_handlers
 from aoqi_sim.inputs import from_formation, from_report, lineup_from_input, load_lineup, save_lineup
 from aoqi_sim.model import InputError
 from aoqi_sim.plugins import load_dir
@@ -136,7 +138,7 @@ def cmd_from_report(a, downloader):
             raws.setdefault(iid, rec)
     src = load_sources(fetch_all(downloader, keys=KEYS).files)
     overrides = _read_json(a.enemy_panels) if a.enemy_panels else None
-    inp, warnings = from_report(src, battle, raws, a.swap or [], a.formation, overrides)
+    inp, warnings = from_report(src, battle, raws, a.swap or [], a.formation, overrides, **_assembly(a))
     _write(target.resolve().parent, {target.name: _dump(inp)})
     if a.save_enemy:
         save_lineup(a.save_enemy, lineup_from_input(inp))
@@ -144,6 +146,12 @@ def cmd_from_report(a, downloader):
         print("警告：%s" % w)
     print("已生成战斗输入：%s" % a.out)
     return 0
+
+
+def _assembly(a):
+    """自动装配用的词条 ID 与处理器 raceId。"""
+    return {"entry_ids": {k for k in load_dir(a.plugins) if k.startswith("词条:")},
+            "handler_races": set(load_handlers())}
 
 
 def cmd_from_code(a, downloader):
@@ -155,7 +163,7 @@ def cmd_from_code(a, downloader):
         base, iid = item.split("=")
         choice[int(base)] = int(iid)
     src = load_sources(fetch_all(downloader, keys=KEYS).files)
-    inp, warnings = from_formation(src, a.code, roster, lineup, choice)
+    inp, warnings = from_formation(src, a.code, roster, lineup, choice, **_assembly(a))
     _write(target.resolve().parent, {target.name: _dump(inp)})
     for w in warnings:
         print("警告：%s" % w)
@@ -208,6 +216,28 @@ def cmd_replay(a):
     return 0
 
 
+def cmd_coverage(a):
+    """按 raceId 汇总多个战斗输入的 sources.unmodeled（去重保序），输出 coverage.json 与 coverage.txt。"""
+    merged = {}
+    for path in a.input:
+        inp = _read_json(path)
+        for item in ((inp.get("sources") or {}).get("unmodeled") or {}).values():
+            key = str(item["race_id"])
+            m = merged.setdefault(key, {"name": item["name"], "units": 0, "clauses": [], "entries": []})
+            m["units"] += 1
+            for field in ("clauses", "entries"):
+                for x in item[field]:
+                    if x not in m[field]:
+                        m[field].append(x)
+    lines = []
+    for key, m in sorted(merged.items(), key=lambda kv: int(kv[0])):
+        lines.append("race%s %s（%d 个单位）" % (key, m["name"], m["units"]))
+        lines += ["  子句：" + x for x in m["clauses"]] + ["  词条：" + x for x in m["entries"]]
+    _write(Path(a.out), {"coverage.json": _dump(merged), "coverage.txt": "\n".join(lines) + "\n"})
+    print("未建模清单：%d 个 raceId，已写入 %s" % (len(merged), a.out))
+    return 0
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
@@ -224,6 +254,7 @@ def main(argv=None):
     r.add_argument("--save-enemy", help="同时把敌方阵容保存到该文件")
     r.add_argument("--out", required=True, help="输出的战斗输入 JSON")
     r.add_argument("--cache", default=str(HERE / "cache"))
+    r.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
     c = sub.add_parser("from-code", help="从阵型代码 + 背包 + 敌方阵容生成战斗输入")
     c.add_argument("--code", required=True)
     c.add_argument("--enemy", required=True, help="敌方阵容 JSON（from-report --save-enemy 生成）")
@@ -231,6 +262,7 @@ def main(argv=None):
     c.add_argument("--pick", action="append", help="指定实例：本体raceId=实例ID")
     c.add_argument("--out", required=True)
     c.add_argument("--cache", default=str(HERE / "cache"))
+    c.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
     for name, helptext in (("run", "运行一场模拟"), ("compare", "与战报对照")):
         s = sub.add_parser(name, help=helptext)
         s.add_argument("--input", required=True)
@@ -247,6 +279,9 @@ def main(argv=None):
     rp.add_argument("--battle", type=int, default=1)
     rp.add_argument("--plugins", default=str(HERE / "plugins"))
     rp.add_argument("--out", required=True, help="输出目录")
+    cv = sub.add_parser("coverage", help="汇总战斗输入中的未建模子句与词条")
+    cv.add_argument("--input", action="append", required=True, help="战斗输入 JSON，可重复")
+    cv.add_argument("--out", required=True, help="输出目录")
     a = p.parse_args(argv)
     if a.command is None:
         p.print_help()
@@ -260,6 +295,8 @@ def main(argv=None):
             return cmd_run(a)
         if a.command == "replay":
             return cmd_replay(a)
+        if a.command == "coverage":
+            return cmd_coverage(a)
         return cmd_compare(a)
     except ERRORS as e:
         print("失败：%s" % e)

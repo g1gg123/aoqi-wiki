@@ -1,0 +1,44 @@
+from aoqi_sim.assemble import assemble_unit
+from tests.sim.simbuild import make_unit
+
+JI = ("1.拥有[灵初被动]； 2.拥有免疫气势降低效果，[受伤降低·30%]； 3.前3个大回合开始时，获得以下效果：己阵完整回合结束后，"
+      "存活的灵初元素极获得1层[无极灵力]与自身25%基础生命值上限的灵盾值（持续3个己阵完整回合）")
+LIB = {"词条:灵初被动", "词条:受伤降低", "词条:免疫气势降低", "词条:免疫"}
+
+
+def _unit(race, normal_clauses=(), ult_clauses=()):
+    u = make_unit(1, 9, 0, race_id=race)
+    u["skills"]["normal"]["clauses"] = list(normal_clauses)
+    u["skills"]["ultimate"]["clauses"] = list(ult_clauses)
+    return u
+
+
+def test_owned_entries_attached_and_rest_listed():
+    u = _unit(1, ult_clauses=["出手后，获得50点气势"])
+    out = assemble_unit(u, JI, LIB, ())
+    assert u["plugins"] == ["词条:灵初被动", "词条:免疫气势降低", {"id": "词条:受伤降低", "params": {"value": 0.3}}]
+    assert out["entries"] == []
+    assert out["clauses"] == ["超杀：出手后，获得50点气势", "天命：" + JI.split("； 3.")[1]]
+
+
+def test_handler_takes_legend_clauses():
+    u = _unit(7396)
+    out = assemble_unit(u, JI, LIB, (7396,))
+    assert u["handlers"] == ["handler:7396"]
+    assert out["clauses"] == []
+    assert "词条:灵初被动" in u["plugins"]
+
+
+def test_unknown_owned_entry_listed():
+    u = _unit(1)
+    out = assemble_unit(u, "1.拥有[灵初被动]和[龙尊觉醒]", LIB, ())
+    assert u["plugins"] == ["词条:灵初被动"] and out["entries"] == ["龙尊觉醒"]
+
+
+def test_immune_hits_param():
+    u = _unit(1)
+    assemble_unit(u, "2.拥有[免疫]（持续1次受击）", LIB, ())
+    assert u["plugins"] == [{"id": "词条:免疫", "params": {"hits": 1}}]
+    u = _unit(1)
+    out = assemble_unit(u, "2.拥有[免疫]", LIB, ())
+    assert u["plugins"] == [] and out["entries"] == ["免疫"]

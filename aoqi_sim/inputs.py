@@ -6,8 +6,10 @@ import os
 from aoqi_client.formation_code import build_slots, decode, pets_by_base, race_info
 from aoqi_client.panel import progression_props
 
+from .assemble import assemble_unit
 from .damage import skill_multiplier
 from .model import DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
+from .skills import parse_skill
 from .sources import _skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw, team_heroes
 
 
@@ -24,11 +26,24 @@ def _first_int(value):
 
 
 def skill_entry(src, sid):
-    """技能 ID（可能是逗号分隔的列表，取第一个）→ {"id", "multiplier"}；倍率读不出时为 None。"""
+    """技能 ID（可能是逗号分隔的列表，取第一个）→ {"id", "multiplier", "count", "clauses"}；倍率读不出时为 None。"""
     sid = None if sid in (None, "", 0, "0") else _first_int(sid)
     if sid is None:
-        return {"id": None, "multiplier": None}
-    return {"id": sid, "multiplier": skill_multiplier(_skill_desc(src, sid))}
+        return {"id": None, "multiplier": None, "count": 1, "clauses": []}
+    desc = _skill_desc(src, sid)
+    parsed = parse_skill(desc)
+    return {"id": sid, "multiplier": skill_multiplier(desc),
+            "count": (parsed["attack"] or {}).get("count", 1), "clauses": parsed["clauses"]}
+
+
+def _assemble(src, units, entry_ids, handler_races):
+    """给每个单位挂词条插件与专属处理器，返回 {uid: 未建模清单}。"""
+    out = {}
+    for u in units:
+        pet = (src.get("dictionary") or {}).get(str(u["race_id"])) or {}
+        r = assemble_unit(u, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, handler_races)
+        out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"], "entries": r["entries"]}
+    return out
 
 
 def hero_entry(src, sid):
@@ -79,7 +94,8 @@ def _infer_relations(units, warnings):
                             % (team, slot, u["uid"], main["uid"]))
 
 
-def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None):
+def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None,
+                entry_ids=(), handler_races=()):
     """战报 → BattleInput。开战值（生命、气势、灵盾）直接取自战报；面板：我方按背包编码重算（可替换星神），
     敌方取布阵模板（formation_id）或用户提供的面板，都没有时为 None。战报不含契约/召唤/神使关系，
     同格多个单位按起始气势推断（见 _infer_relations）。"""
@@ -114,13 +130,14 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                         "shield": raw.get("shp") or 0},
         })
     _infer_relations(units, warnings)
+    unmodeled = _assemble(src, units, entry_ids, handler_races)
     heroes = {"0": None, "1": None}
     for team, sid in team_heroes(battle).items():
         heroes[str(team)] = hero_entry(src, sid)
     return {"version": 1, "units": units, "heroes": heroes, "scene": _scene(scene),
             "sources": {"kind": "report", "battle_id": battle.get("battle_id"), "formation_id": formation_id,
                         "note": "战报不含契约/召唤/神使关系，同格多个单位按起始气势推断："
-                                "气势最高者为主体，其余为神使（待验证）"}}, warnings
+                                "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}, warnings
 
 
 def lineup_from_input(inp):
@@ -170,7 +187,7 @@ def _roster_unit(src, pet, slot, warnings):
             "relation": None, "plugins": [], "tags": [], "initial": None}
 
 
-def from_formation(src, code, roster, lineup, instance_choice=None, scene=None):
+def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, entry_ids=(), handler_races=()):
     """阵型代码 + 背包导出 + 敌方阵容 → BattleInput。
 
     站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
@@ -222,8 +239,9 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None):
     sc_part = decoded.get("sc") or {}
     hero_sid = (sc_part.get("h") or {}).get("i")
     enemy = [copy.deepcopy(u) for u in lineup["units"]]
+    unmodeled = _assemble(src, units + enemy, entry_ids, handler_races)
     return {"version": 1, "units": units + enemy,
             "heroes": {"0": hero_entry(src, hero_sid), "1": copy.deepcopy(lineup.get("hero"))},
             "scene": _scene(scene),
             "sources": {"kind": "formation_code", "formation_index": decoded.get("i"), "extra": sc_part.get("p"),
-                        "enemy": copy.deepcopy(lineup.get("sources", {}))}}, warnings
+                        "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled}}, warnings

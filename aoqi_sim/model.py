@@ -129,6 +129,12 @@ def _check_unit(u, where):
                 raise InputError("%s.skills.%s.multiplier 应为数值或 null" % (where, kind))
             if s["multiplier"] < 0:
                 raise InputError("%s.skills.%s.multiplier 不能为负数" % (where, kind))
+        s.setdefault("count", 1)
+        s.setdefault("clauses", [])
+        if not isinstance(s["count"], int) or isinstance(s["count"], bool) or s["count"] < 1:
+            raise InputError("%s.skills.%s.count 应为正整数" % (where, kind))
+        if not isinstance(s["clauses"], list) or not all(isinstance(c, str) for c in s["clauses"]):
+            raise InputError("%s.skills.%s.clauses 应为字符串列表" % (where, kind))
     rel = u["relation"]
     if rel is not None:
         if (not isinstance(rel, dict) or rel.get("kind") not in RELATIONS

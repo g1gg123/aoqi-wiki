@@ -43,9 +43,9 @@ def test_slot_from_xy_matches_formation_ps():
 
 def test_skill_and_hero_entries():
     src = src_stub()
-    assert skill_entry(src, "206982") == {"id": 206982, "multiplier": 2.0}
-    assert skill_entry(src, "200713,200714") == {"id": 200713, "multiplier": None}
-    assert skill_entry(src, 0) == {"id": None, "multiplier": None}
+    assert skill_entry(src, "206982") == {"id": 206982, "multiplier": 2.0, "count": 1, "clauses": []}
+    assert skill_entry(src, "200713,200714") == {"id": 200713, "multiplier": None, "count": 1, "clauses": []}
+    assert skill_entry(src, 0) == {"id": None, "multiplier": None, "count": 1, "clauses": []}
     assert hero_entry(src, 306260) == {"skill_id": 306260, "stats": 25000, "hp": 50000, "damage_up": 0.25,
                                        "damage_taken_down": 0.2, "parsed": True}
     assert hero_entry(src, 0) is None
@@ -58,11 +58,22 @@ def test_from_report_builds_valid_input_with_recomputed_panel():
     out, _ = normalize_input(inp)
     me, boss = out["units"]
     assert me["uid"] == "0:2102" and me["slot"] == 0 and me["panel"]["生命"] == 4461586
-    assert me["skills"]["ultimate"] == {"id": 206982, "multiplier": 2.0}
+    assert me["skills"]["ultimate"] == {"id": 206982, "multiplier": 2.0, "count": 1, "clauses": []}
     assert boss["slot"] == 7 and boss["panel"] is None and boss["initial"]["shield"] == 800000.0
     assert out["heroes"]["0"]["stats"] == 25000 and out["heroes"]["1"] is None
     assert warnings == ["队 1 单位 5（单位5）没有面板，涉及它的伤害将标记为不支持"]
     assert out["sources"]["kind"] == "report"
+    assert out["sources"]["unmodeled"]["0:2102"] == {"race_id": 6982, "name": "单位2102", "clauses": [], "entries": []}
+
+
+def test_from_report_attaches_handler_and_lists_unmodeled():
+    src = dict(src_stub(), dictionary={"6982": {"legendSkillNo": "906982"}},
+               skills=dict(SKILLS, **{"906982": {"name": "天命", "desc": "1.拥有[灵初被动]和[龙尊觉醒]； 2.进入战斗时获得[战意]"}}))
+    inp, _ = from_report(src, battle(), {}, entry_ids={"词条:灵初被动"}, handler_races={6982})
+    me = inp["units"][0]
+    assert me["handlers"] == ["handler:6982"] and me["plugins"] == ["词条:灵初被动"]
+    assert inp["sources"]["unmodeled"]["0:2102"]["entries"] == ["龙尊觉醒"]
+    assert inp["sources"]["unmodeled"]["0:2102"]["clauses"] == []         # 天命技其余子句由处理器负责
 
 
 def test_from_report_uses_enemy_panel_override():
@@ -137,7 +148,7 @@ def test_from_formation_builds_units_relations_and_warnings():
     assert mine["0:4"]["slot"] == 1 and mine["0:4"]["relation"] == {"kind": "神使", "owner": "0:3"}
     assert mine["0:6"]["slot"] == 8 and mine["0:6"]["relation"] == {"kind": "召唤", "owner": "0:5"}
     assert mine["0:2"]["panel"]["生命"] == 3000000 and mine["0:2"]["panel"]["起始气势"] == 80
-    assert mine["0:2"]["skills"]["normal"] == {"id": 107505, "multiplier": None}
+    assert mine["0:2"]["skills"]["normal"] == {"id": 107505, "multiplier": None, "count": 1, "clauses": []}
     assert out["heroes"]["0"]["hp"] == 50000 and out["heroes"]["1"] is None
     assert out["sources"]["formation_index"] == 17 and out["sources"]["extra"] == {"i": 806250}
     assert any("4 号格的 精灵6248 未拥有" in w for w in warnings)

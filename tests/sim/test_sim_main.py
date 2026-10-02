@@ -138,3 +138,17 @@ def test_replay_rejects_unpaired_arguments(tmp_path):
     assert app.main(["replay", "--input", a_in, "--input", a_in, "--inspection", a_insp,
                      "--out", str(tmp_path / "x")]) == 1
     assert not (tmp_path / "x").exists()
+
+
+def test_coverage_command(tmp_path):
+    import json
+    for n in (1, 2):
+        inp = {"version": 1, "units": [], "sources": {"unmodeled": {"1:%d" % n: {
+            "race_id": 7433, "name": "雷", "clauses": ["超杀：出手后，获得50点气势"], "entries": ["战意"]}}}}
+        (tmp_path / ("in%d.json" % n)).write_text(json.dumps(inp, ensure_ascii=False), encoding="utf-8")
+    out = tmp_path / "cov"
+    assert app.main(["coverage", "--input", str(tmp_path / "in1.json"), "--input", str(tmp_path / "in2.json"),
+                 "--out", str(out)]) == 0
+    data = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+    assert data == {"7433": {"name": "雷", "units": 2, "clauses": ["超杀：出手后，获得50点气势"], "entries": ["战意"]}}
+    assert "雷" in (out / "coverage.txt").read_text(encoding="utf-8")
