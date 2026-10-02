@@ -4,8 +4,8 @@ import math
 from ..model import InputError
 
 DEFAULT_RULES = {
-    "order": "slot",             # 小回合内各方出手顺序：slot 按格子编号 / speed 按速度降序（待研究）
-    "first": "team_speed",       # 每个小回合的先手方：team_speed 全员速度高者 / challenger 挑战方（待研究）
+    "order": "slot",             # 每方常规队列的排序：slot 按格子编号 / speed 按速度降序
+    "first": "team_speed",       # 大回合的先手方：team_speed 全员速度高者 / challenger 挑战方
     "target": "front_same_row",  # 单体选目标（待研究）
     "ult_threshold": 100,        # 气势达到该值放超杀（待研究）
     "ult_cost": "all",           # 放超杀后的气势：all 清零 / 数值 扣除（待研究）
@@ -19,8 +19,8 @@ RULE_STATUS = {
     "伤害公式": "部分验证（减法、攻防同系数、增减伤加法已确认）",
     "暴击": "近似",
     "格挡": "近似",
-    "出手顺序": "待验证（可用战报队列核对，见 replay）",
-    "先手方": "待验证（可用战报队列核对，见 replay）",
+    "出手顺序": "部分验证（2 种阵容配置：队列按格子编号；一回合多次行动、中途出队与额外回合待研究）",
+    "先手方": "部分验证（2 种阵容配置：开战时全员速度高者先手且各大回合不变；引擎按存活单位逐回合重算，与战报不符）",
     "选目标": "待研究",
     "技能选择与气势": "待研究",
     "命中暴击格挡概率": "待研究",
