@@ -145,3 +145,55 @@ def test_turn_queue_remove_and_restore():
     q.restore({0: [], 1: ["x", "x"]}, 1)
     assert q.last_side == 1 and q.next_side() == 1
     assert q.snapshot() == {0: [], 1: ["x", "x"]}
+
+
+class _QU(object):
+    def __init__(self, uid, team, slot):
+        self.uid, self.team, self.slot, self.speed = uid, team, slot, 0
+
+
+def _queue_with(a, b, first=0):
+    from aoqi_sim.rules.order import TurnQueue
+    q = TurnQueue()
+    units = [_QU(u, 0, i) for i, u in enumerate(a)] + [_QU(u, 1, i) for i, u in enumerate(b)]
+    q.start_round(units, "slot", first)
+    return q
+
+
+def test_queue_append_and_push_front():
+    q = _queue_with(["a1", "a2"], ["b1"])
+    q.append(1, "b1")
+    q.push_front(0, "a2")
+    assert q.snapshot() == {0: ["a2", "a1", "a2"], 1: ["b1", "b1"]}
+
+
+def test_queue_grant_now_takes_priority_and_marks_extra():
+    q = _queue_with(["a1", "a2"], ["b1", "b2"])
+    assert q.take_turn() == (0, "a1") and q.extra is False
+    q.grant_now(0, "a1")
+    assert q.next_side() == 0
+    assert q.take_turn() == (0, "a1") and q.extra is True and q.turns[0] == 2
+    assert q.take_turn() == (1, "b1") and q.extra is False
+
+
+def test_queue_immediate_cleared_by_start_round_and_remove():
+    q = _queue_with(["a1"], ["b1"])
+    q.grant_now(1, "b1")
+    q.remove("b1")
+    assert q.immediate == []
+    q.grant_now(0, "a1")
+    q.start_round([_QU("a1", 0, 0), _QU("b1", 1, 0)], "slot", 0)
+    assert q.immediate == []
+
+
+def test_queue_restore_keeps_immediate():
+    q = _queue_with(["a1"], ["b1"])
+    q.grant_now(0, "a1")
+    q.restore({0: [], 1: ["b1"]}, 1)
+    assert q.immediate == [(0, "a1")]
+
+
+def test_queue_empty_take_turn_resets_extra():
+    q = _queue_with([], [])
+    q.extra = True
+    assert q.take_turn() == (None, None) and q.extra is False

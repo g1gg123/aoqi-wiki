@@ -33,14 +33,31 @@ class TurnQueue(object):
         self.turns = {0: 0, 1: 0}
         self.last_side = None
         self.first = 0
+        self.immediate = []      # 立即开始的额外完整回合 [(阵营, uid)]，先进先出
+        self.extra = False       # 最近一次 take_turn 是否为额外完整回合
 
     def start_round(self, units, rule, first):
         """大回合开始：每方按 rule 建队；first 为先手方。"""
         self.queues = {t: side_order([u for u in units if u.team == t], rule) for t in (0, 1)}
         self.first, self.last_side = first, None
+        self.immediate = []
+
+    def append(self, side, uid):
+        """大回合末的额外完整回合：追加到该方队尾。"""
+        self.queues[side].append(uid)
+
+    def push_front(self, side, uid):
+        """大回合初的额外完整回合：插到该方队首。"""
+        self.queues[side].insert(0, uid)
+
+    def grant_now(self, side, uid):
+        """立即开始的额外完整回合（通灵、敕令）：优先于常规队列。"""
+        self.immediate.append((side, uid))
 
     def next_side(self):
-        """下一个回合属于哪一方：先手方开始轮流，一方队列空时另一方继续；双方都空返回 None。"""
+        """下一个回合属于哪一方：有立即回合时先给它；否则先手方开始轮流，一方队列空时另一方继续；都空返回 None。"""
+        if self.immediate:
+            return self.immediate[0][0]
         if self.last_side is None:
             order = (self.first, 1 - self.first)
         else:
@@ -51,7 +68,13 @@ class TurnQueue(object):
         return None
 
     def take_turn(self):
-        """开始下一个回合：该方回合序号加 1，队首出队。返回 (阵营, uid)，没有回合时返回 (None, None)。"""
+        """开始下一个回合：该方回合序号加 1。返回 (阵营, uid)，没有回合时返回 (None, None)。"""
+        if self.immediate:
+            side, uid = self.immediate.pop(0)
+            self.turns[side] += 1
+            self.last_side, self.extra = side, True
+            return side, uid
+        self.extra = False
         side = self.next_side()
         if side is None:
             return None, None
@@ -63,6 +86,7 @@ class TurnQueue(object):
         for q in self.queues.values():
             while uid in q:
                 q.remove(uid)
+        self.immediate = [x for x in self.immediate if x[1] != uid]
 
     def snapshot(self):
         return {t: list(q) for t, q in self.queues.items()}
