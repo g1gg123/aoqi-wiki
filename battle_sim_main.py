@@ -5,11 +5,13 @@
   from-code    从阵型代码 + 背包导出 + 敌方阵容生成战斗输入
   run          运行一场模拟
   compare      对照模式：注入战报判定后运行，并找出与战报的第一处差异
+  replay       逐步重放：按战报逐条执行并同步，分模块统计一致率（可一次多场）
 退出码：0 完成，1 读取、校验或运行失败。
 """
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -26,6 +28,7 @@ from aoqi_sim.engine import Engine, SimulationError
 from aoqi_sim.inputs import from_formation, from_report, lineup_from_input, load_lineup, save_lineup
 from aoqi_sim.model import InputError
 from aoqi_sim.plugins import load_dir
+from aoqi_sim.replay import replay, replay_text, summarize, summary_text
 from aoqi_sim.rules.judge import Judge
 from aoqi_sim.sources import KEYS, load_battle, load_sources
 from damage_check_main import parse_swap, pcap_pets
@@ -184,6 +187,27 @@ def cmd_compare(a):
     return 0
 
 
+def cmd_replay(a):
+    inputs, inspections = a.input or [], a.inspection or []
+    if not inputs or len(inputs) != len(inspections):
+        raise ValueError("--input 与 --inspection 必须成对给出（现在 %d 个对 %d 个）" % (len(inputs), len(inspections)))
+    pairs = [(_read_json(i), load_battle(s, a.battle), i, s) for i, s in zip(inputs, inspections)]
+    plugins = load_dir(a.plugins)
+    out, results = Path(a.out), []
+    for n, (inp, battle, ipath, spath) in enumerate(pairs, 1):
+        r = replay(inp, battle, plugins)
+        r["input"], r["inspection"] = ipath, spath
+        name = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(battle.get("battle_id") or "battle"))
+        target = out if len(pairs) == 1 else out / ("%d-%s" % (n, name))
+        _write(target, {"replay.json": _dump(r), "replay.txt": replay_text(r)})
+        results.append(r)
+    if len(results) > 1:
+        s = summarize(results)
+        _write(out, {"replay-summary.json": _dump(s), "replay-summary.txt": summary_text(s)})
+    print("重放完成：%d 场，结果在 %s" % (len(results), a.out))
+    return 0
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
@@ -217,6 +241,12 @@ def main(argv=None):
         else:
             s.add_argument("--inspection", required=True)
             s.add_argument("--battle", type=int, default=1)
+    rp = sub.add_parser("replay", help="逐步重放：按战报逐条执行并分模块统计一致率")
+    rp.add_argument("--input", action="append", help="战斗输入 JSON，可重复，与 --inspection 按顺序配对")
+    rp.add_argument("--inspection", action="append", help="战报检查结果 JSON，可重复")
+    rp.add_argument("--battle", type=int, default=1)
+    rp.add_argument("--plugins", default=str(HERE / "plugins"))
+    rp.add_argument("--out", required=True, help="输出目录")
     a = p.parse_args(argv)
     if a.command is None:
         p.print_help()
@@ -228,6 +258,8 @@ def main(argv=None):
             return cmd_from_code(a, Downloader(a.cache))
         if a.command == "run":
             return cmd_run(a)
+        if a.command == "replay":
+            return cmd_replay(a)
         return cmd_compare(a)
     except ERRORS as e:
         print("失败：%s" % e)

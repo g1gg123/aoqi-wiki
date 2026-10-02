@@ -258,3 +258,74 @@ def replay(battle_input, battle, plugins):
             "unexplained_queue_changes": unexplained[:MAX_DIFFS], "unexplained_count": len(unexplained),
             "diagnostics": diagnostics, "unsupported_count": len(eng.unsupported_list),
             "team_speeds": battle.get("team_speeds"), "log": eng.log}
+
+
+def _rate(c):
+    return round(c["matched"] / c["checked"], 4) if c["checked"] else None
+
+
+def _skipped_text(skipped):
+    return "；".join("%s %d" % (k, v) for k, v in sorted(skipped.items())) or "—"
+
+
+def replay_text(result):
+    lines = ["奥奇传说战报逐步重放（%s）：战报 %s" % (result["status"], result.get("battle_id")),
+             "每一步按战报执行并同步，各模块的一致率互不连带；这不是独立预测。",
+             "", "模块 | 一致/检验 | 一致率 | 跳过"]
+    for c in result["checks"]:
+        rate = _rate(c)
+        lines.append("%s | %d/%d | %s | %s" % (c["name"], c["matched"], c["checked"],
+                                              "—" if rate is None else "%.1f%%" % (rate * 100),
+                                              _skipped_text(c["skipped"])))
+    lines.append("待解释的队列变化：%d 条" % result["unexplained_count"])
+    lines.append("未实现机制记录：%d 处" % result["unsupported_count"])
+    for c in result["checks"]:
+        if not c["differences"]:
+            continue
+        lines += ["", "【%s】前 %d 条差异" % (c["name"], min(5, len(c["differences"]))) ]
+        for d in c["differences"][:5]:
+            extra = {k: v for k, v in d.items()
+                     if k not in ("record", "path", "round", "turn", "unit", "expected", "predicted")}
+            lines.append("  第 %s 条记录（大回合 %s，本方回合 %s，%s）：战报 %s，预测 %s %s" % (
+                d["record"], d["round"], d["turn"], d["unit"], d["expected"], d["predicted"], extra or ""))
+    if result["unexplained_queue_changes"]:
+        lines += ["", "【待解释的队列变化】前 5 条"]
+        for d in result["unexplained_queue_changes"][:5]:
+            lines.append("  第 %s 条记录（%s 出手）：出队 %s，入队 %s" % (
+                d["record"], d["unit"], d["removed"] or "无", d["added"] or "无"))
+    if result["diagnostics"]:
+        lines += ["", "诊断："] + ["  " + x for x in result["diagnostics"]]
+    return "\n".join(lines) + "\n"
+
+
+def summarize(results):
+    total = {}
+    for r in results:
+        for c in r["checks"]:
+            t = total.setdefault(c["key"], {"key": c["key"], "name": c["name"], "checked": 0, "matched": 0,
+                                            "skipped": {}})
+            t["checked"] += c["checked"]
+            t["matched"] += c["matched"]
+            for k, v in c["skipped"].items():
+                t["skipped"][k] = t["skipped"].get(k, 0) + v
+    return {"battles": [{"battle_id": r.get("battle_id"), "rates": {c["key"]: _rate(c) for c in r["checks"]}}
+                        for r in results],
+            "checks": [total[k] for k, _ in CHECKS if k in total],
+            "unexplained_count": sum(r["unexplained_count"] for r in results)}
+
+
+def summary_text(summary):
+    lines = ["奥奇传说战报逐步重放汇总：%d 场（诊断，不是独立预测）" % len(summary["battles"]),
+             "", "模块 | 一致/检验 | 一致率 | 跳过"]
+    for c in summary["checks"]:
+        rate = _rate(c)
+        lines.append("%s | %d/%d | %s | %s" % (c["name"], c["matched"], c["checked"],
+                                              "—" if rate is None else "%.1f%%" % (rate * 100),
+                                              _skipped_text(c["skipped"])))
+    lines.append("待解释的队列变化：%d 条" % summary["unexplained_count"])
+    names = [n for _, n in CHECKS]
+    lines += ["", "每场一致率：战报 | " + " | ".join(names)]
+    for b in summary["battles"]:
+        lines.append("%s | %s" % (b["battle_id"], " | ".join(
+            "—" if b["rates"].get(k) is None else "%.0f%%" % (b["rates"][k] * 100) for k, _ in CHECKS)))
+    return "\n".join(lines) + "\n"

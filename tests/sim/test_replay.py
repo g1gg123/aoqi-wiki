@@ -119,3 +119,21 @@ def test_input_is_not_modified():
     before = copy.deepcopy(data)
     replay(data, battle(good_records()), {})
     assert data == before
+
+
+from aoqi_sim.replay import replay_text, summarize, summary_text
+
+
+def test_text_and_summary():
+    good = replay(make_input(units()), battle(good_records()), {})
+    records = good_records()
+    records[2]["targets"][0]["raw"]["tn"]["att_hps"] = "-499"
+    bad = replay(make_input(units()), battle(records), {})
+    text = replay_text(bad)
+    assert "伤害（单目标）" in text and "2/3" in text and "第 3 条记录" in text
+    s = summarize([good, bad])
+    dmg = [c for c in s["checks"] if c["key"] == "damage_single"][0]
+    assert (dmg["checked"], dmg["matched"]) == (6, 5)
+    assert s["battles"][1]["rates"]["damage_single"] == round(2 / 3, 4)
+    assert s["battles"][0]["rates"]["damage_multi"] is None
+    assert "伤害（单目标）" in summary_text(s)

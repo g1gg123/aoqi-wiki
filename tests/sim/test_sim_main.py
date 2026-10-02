@@ -105,3 +105,36 @@ def test_from_report_save_enemy_creates_parent_directories(tmp_path, monkeypatch
                      "--out", str(tmp_path / "in.json"), "--cache", str(tmp_path / "cache")])
     assert code == 0
     assert json.loads(enemy.read_text(encoding="utf-8"))["units"][0]["team"] == 1
+
+
+from tests.sim.test_replay import battle as replay_battle, good_records, units as replay_units
+
+
+def replay_files(tmp_path, name):
+    inp = write(tmp_path / ("%s-in.json" % name), make_input(replay_units()))
+    insp = write(tmp_path / ("%s-insp.json" % name), {"status": "found", "capture_complete": True,
+                                                       "battles": [replay_battle(good_records())]})
+    return inp, insp
+
+
+def test_replay_single_and_multiple(tmp_path):
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    a_in, a_insp = replay_files(tmp_path, "a")
+    b_in, b_insp = replay_files(tmp_path, "b")
+    assert app.main(["replay", "--input", a_in, "--inspection", a_insp, "--plugins", str(plugins),
+                     "--out", str(tmp_path / "one")]) == 0
+    assert (tmp_path / "one" / "replay.json").exists() and (tmp_path / "one" / "replay.txt").exists()
+    assert app.main(["replay", "--input", a_in, "--inspection", a_insp, "--input", b_in, "--inspection", b_insp,
+                     "--plugins", str(plugins), "--out", str(tmp_path / "many")]) == 0
+    assert (tmp_path / "many" / "1-synthetic" / "replay.json").exists()
+    assert (tmp_path / "many" / "2-synthetic" / "replay.txt").exists()
+    summary = json.loads((tmp_path / "many" / "replay-summary.json").read_text(encoding="utf-8"))
+    assert len(summary["battles"]) == 2
+
+
+def test_replay_rejects_unpaired_arguments(tmp_path):
+    a_in, a_insp = replay_files(tmp_path, "a")
+    assert app.main(["replay", "--input", a_in, "--input", a_in, "--inspection", a_insp,
+                     "--out", str(tmp_path / "x")]) == 1
+    assert not (tmp_path / "x").exists()
