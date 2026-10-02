@@ -50,6 +50,12 @@ class HandlerAPI(object):
     def unit(self, uid):
         return self._engine.units[uid]
 
+    def units(self, team=None, alive=True):
+        """按 (阵营, 格子, uid) 排序的单位列表（只读使用）；team 为 None 时取双方，alive 为 True 时只取存活单位。"""
+        out = [u for u in self._engine.units.values()
+               if (team is None or u.team == team) and (not alive or u.alive)]
+        return sorted(out, key=lambda u: (u.team, u.slot, u.uid))
+
     def has_status(self, uid, name):
         return self._engine.statuses.has(uid, name)
 

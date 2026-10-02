@@ -74,3 +74,12 @@ def test_ji_shields():
     assert u.shield == shield
     eng.begin_round(2)
     assert eng.statuses.stacks("1:9", "无极灵力") == 0
+
+
+def test_api_units_listing():
+    eng = Engine(make_input([make_unit(0, 1, 4), make_unit(0, 2, 1), make_unit(1, 3, 0)]), {}, handlers={})
+    api = HandlerAPI(eng, "0:1")
+    assert [u.uid for u in api.units()] == ["0:2", "0:1", "1:3"]
+    eng.units["0:2"].alive = False
+    assert [u.uid for u in api.units(team=0)] == ["0:1"]
+    assert [u.uid for u in api.units(team=0, alive=False)] == ["0:2", "0:1"]
