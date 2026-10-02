@@ -1,0 +1,150 @@
+"""插件：一组触发器 + 元数据。一个关卡、一套 PVP 加成、一个技能、一颗星神、一个词条各是一个插件文件。
+
+触发器：{"when": 时机, "if": {条件}, "target": 选择器, "filter": {筛选}, "do": [积木], "limit": 次数限制}
+条件与选择器中的「己阵/敌阵」相对于插件绑定的阵营：单位插件绑定到该单位所在阵营，场景插件由
+scene.plugins 指定阵营。
+"""
+import json
+import os
+
+from .effects import NEEDS_TARGET, PluginError, validate_effect
+
+TIMINGS = ("开战", "大回合开始", "出手前", "受击", "击杀", "首次死亡", "出手后", "完整回合结束", "大回合结束")
+SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体")
+CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
+              "target.is_owner")
+FILTERS = ("tag", "not_tag")
+STATUSES = ("文档确认", "实战验证", "待验证")
+_PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note")
+_TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit")
+
+
+def load_plugin(data, where="插件"):
+    if not isinstance(data, dict):
+        raise PluginError("%s 应为对象" % where)
+    for key in ("id", "name", "status", "triggers"):
+        if key not in data:
+            raise PluginError("%s 缺少 %s" % (where, key))
+    extra = sorted(set(data) - set(_PLUGIN_KEYS))
+    if extra:
+        raise PluginError("%s 有未知字段：%s" % (where, "、".join(extra)))
+    if data["status"] not in STATUSES:
+        raise PluginError("%s：status 应为 %s 之一" % (where, "、".join(STATUSES)))
+    triggers = data["triggers"]
+    if not isinstance(triggers, list) or not triggers:
+        raise PluginError("%s：triggers 应为非空列表" % where)
+    label = "%s（%s）" % (where, data["id"])
+    return {"id": data["id"], "name": data["name"], "status": data["status"],
+            "source": data.get("source") or {},
+            "triggers": [_check_trigger(t, "%s.triggers[%d]" % (label, n)) for n, t in enumerate(triggers)]}
+
+
+def _check_trigger(t, where):
+    if not isinstance(t, dict):
+        raise PluginError("%s 应为对象" % where)
+    extra = sorted(set(t) - set(_TRIGGER_KEYS))
+    if extra:
+        raise PluginError("%s 有未知字段：%s" % (where, "、".join(extra)))
+    if t.get("when") not in TIMINGS:
+        raise PluginError("%s：未知时机 %r" % (where, t.get("when")))
+    cond = t.get("if") or {}
+    for key, value in cond.items():
+        if key not in CONDITIONS:
+            raise PluginError("%s：未知条件 %s" % (where, key))
+        if key.endswith(".side") and value not in ("己阵", "敌阵"):
+            raise PluginError("%s：条件 %s 应为己阵或敌阵" % (where, key))
+        if key.endswith(".is_owner") and not isinstance(value, bool):
+            raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
+        if key.endswith(".tag") and not (isinstance(value, str) and value):
+            raise PluginError("%s：条件 %s 应为标签名" % (where, key))
+    target = t.get("target")
+    if target is not None and target not in SELECTORS:
+        raise PluginError("%s：未知选择器 %r" % (where, target))
+    filt = t.get("filter") or {}
+    for key, value in filt.items():
+        if key not in FILTERS or not isinstance(value, str):
+            raise PluginError("%s：未知筛选 %s" % (where, key))
+    do = t.get("do")
+    if not isinstance(do, list) or not do:
+        raise PluginError("%s：do 应为非空积木列表" % where)
+    effects = [validate_effect(e, "%s.do[%d]" % (where, n)) for n, e in enumerate(do)]
+    for e in effects:
+        if e["effect"] in NEEDS_TARGET and target is None:
+            raise PluginError("%s：积木 %s 需要 target" % (where, e["effect"]))
+    limit = t.get("limit")
+    if limit is not None:
+        ok = (isinstance(limit, dict) and len(limit) == 1 and list(limit)[0] in ("per_battle", "per_round")
+              and isinstance(list(limit.values())[0], int) and list(limit.values())[0] >= 1)
+        if not ok:
+            raise PluginError("%s：limit 应为 {per_battle: 正整数} 或 {per_round: 正整数}" % where)
+    return {"when": t["when"], "if": dict(cond), "target": target, "filter": dict(filt), "do": effects,
+            "limit": dict(limit) if limit else None}
+
+
+def load_dir(path):
+    """递归读取目录下全部 .json 插件，返回 {插件ID: 插件}。"""
+    plugins = {}
+    for root, dirs, files in os.walk(path):
+        dirs.sort()
+        for name in sorted(files):
+            if not name.endswith(".json"):
+                continue
+            full = os.path.join(root, name)
+            try:
+                with open(full, encoding="utf-8-sig") as stream:
+                    data = json.load(stream)
+            except (OSError, ValueError) as e:
+                raise PluginError("插件 %s 读取失败：%s" % (full, e))
+            p = load_plugin(data, full)
+            if p["id"] in plugins:
+                raise PluginError("插件 ID %s 重复：%s" % (p["id"], full))
+            plugins[p["id"]] = p
+    return plugins
+
+
+def side_of(unit_team, binding_team):
+    return "己阵" if unit_team == binding_team else "敌阵"
+
+
+def matches(cond, ctx):
+    for key, want in cond.items():
+        who, attr = key.split(".")
+        if who == "event":
+            team = ctx.get("event_team")
+            if team is None or side_of(team, ctx["team"]) != want:
+                return False
+            continue
+        unit = ctx.get(who)
+        if unit is None:
+            return False
+        if attr == "side" and side_of(unit.team, ctx["team"]) != want:
+            return False
+        if attr == "tag" and want not in unit.tags:
+            return False
+        if attr == "is_owner":
+            owner = ctx.get("owner")
+            if (owner is not None and unit.uid == owner.uid) != want:
+                return False
+    return True
+
+
+def select(selector, filt, ctx, units):
+    """返回存活单位的 uid 列表；全体选择按 (格子, uid) 排序。"""
+    if selector is None:
+        return []
+    if selector == "自身":
+        picked = [ctx.get("owner")]
+    elif selector == "行动者":
+        picked = [ctx.get("actor")]
+    elif selector == "目标":
+        picked = [ctx.get("target")]
+    else:
+        mine = selector == "己阵全体"
+        picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),
+                        key=lambda u: (u.slot, u.uid))
+    picked = [u for u in picked if u is not None and u.alive]
+    if "tag" in filt:
+        picked = [u for u in picked if filt["tag"] in u.tags]
+    if "not_tag" in filt:
+        picked = [u for u in picked if filt["not_tag"] not in u.tags]
+    return [u.uid for u in picked]

@@ -1,0 +1,112 @@
+import json
+
+import pytest
+
+from aoqi_sim.effects import PluginError, apply_effect
+from aoqi_sim.plugins import load_dir, load_plugin, matches, select
+
+
+class U(object):
+    def __init__(self, uid, team, slot, tags=(), alive=True):
+        self.uid, self.team, self.slot, self.tags, self.alive = uid, team, slot, set(tags), alive
+
+
+def plugin(**trigger):
+    t = {"when": "击杀", "target": "己阵全体", "do": [{"effect": "属性加成", "stat": "双攻", "value": 100000}]}
+    t.update(trigger)
+    return {"id": "scene.test", "name": "测试", "status": "待验证", "triggers": [t]}
+
+
+def test_load_plugin_normalizes():
+    p = load_plugin(plugin(**{"if": {"actor.side": "己阵", "actor.tag": "精英"}, "limit": {"per_round": 2}}))
+    t = p["triggers"][0]
+    assert t["if"] == {"actor.side": "己阵", "actor.tag": "精英"} and t["filter"] == {}
+    assert t["limit"] == {"per_round": 2} and p["source"] == {}
+
+
+@pytest.mark.parametrize("trigger, message", [
+    ({"when": "开场"}, "未知时机"),
+    ({"do": [{"effect": "神秘积木"}]}, "未知积木 神秘积木"),
+    ({"do": [{"effect": "属性加成", "stat": "双攻", "value": 1, "颜色": "红"}]}, "不支持字段 颜色"),
+    ({"do": [{"effect": "属性加成", "stat": "攻击", "value": 1}]}, "属性应为"),
+    ({"target": None}, "需要 target"),
+    ({"target": "随机一位"}, "未知选择器"),
+    ({"if": {"actor.mood": "开心"}}, "未知条件"),
+    ({"if": {"actor.side": "左边"}}, "己阵或敌阵"),
+    ({"limit": {"per_battle": 0}}, "limit"),
+    ({"filter": {"颜色": "红"}}, "未知筛选"),
+])
+def test_load_plugin_rejects_with_location(trigger, message):
+    with pytest.raises(PluginError, match=message) as e:
+        load_plugin(plugin(**trigger), "测试文件")
+    assert "测试文件" in str(e.value)
+
+
+def test_planned_effect_loads():
+    p = load_plugin(plugin(do=[{"effect": "加灵盾", "value": 1}]))
+    assert p["triggers"][0]["do"][0]["effect"] == "加灵盾"
+
+
+def test_load_dir_and_duplicate_ids(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "x.json").write_text(json.dumps(plugin(), ensure_ascii=False), encoding="utf-8")
+    assert list(load_dir(str(tmp_path))) == ["scene.test"]
+    (tmp_path / "y.json").write_text(json.dumps(plugin(), ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(PluginError, match="重复"):
+        load_dir(str(tmp_path))
+    (tmp_path / "y.json").write_text("{坏", encoding="utf-8")
+    with pytest.raises(PluginError, match="读取失败"):
+        load_dir(str(tmp_path))
+
+
+def test_matches_and_select():
+    a, b, c = U("0:1", 0, 0, tags=["精英"]), U("1:2", 1, 1), U("1:3", 1, 0, alive=False)
+    units = {u.uid: u for u in (a, b, c)}
+    ctx = {"actor": a, "target": b, "owner": None, "team": 0, "event_team": 0}
+    assert matches({"actor.side": "己阵", "actor.tag": "精英", "target.side": "敌阵", "event.side": "己阵"}, ctx)
+    assert not matches({"target.tag": "精英"}, ctx)
+    assert not matches({"actor.is_owner": True}, ctx)
+    assert select("敌阵全体", {}, ctx, units) == ["1:2"]             # 死亡单位不入选
+    assert select("己阵全体", {"not_tag": "精英"}, ctx, units) == []
+    assert select("目标", {}, ctx, units) == ["1:2"] and select(None, {}, ctx, units) == []
+
+
+class FakeEngine(object):
+    def __init__(self):
+        self.calls = []
+
+    def add_bonus(self, *args):
+        self.calls.append(("add_bonus",) + args)
+
+    def change_vigour(self, *args):
+        self.calls.append(("change_vigour",) + args)
+
+    def change_resource(self, *args):
+        self.calls.append(("change_resource",) + args)
+
+    def strike(self, *args):
+        self.calls.append(("strike",) + args)
+
+    def unsupported(self, *args):
+        self.calls.append(("unsupported",) + args)
+
+
+def test_apply_effect_dispatches():
+    eng, owner = FakeEngine(), U("0:1", 0, 0)
+    ctx = {"actor": None, "target": None, "owner": owner, "team": 0, "event_team": None}
+    apply_effect(eng, {"effect": "属性加成", "stat": "双攻", "value": 5}, ["0:1"], ctx, "插件 x")
+    apply_effect(eng, {"effect": "改阵营资源", "resource": "通灵之魂", "value": -3, "side": "敌阵"}, [], ctx, "插件 x")
+    apply_effect(eng, {"effect": "百分比伤害", "multiplier": 0.5}, ["1:2"], ctx, "插件 x")
+    apply_effect(eng, {"effect": "加灵盾", "value": 1}, ["0:1"], ctx, "插件 x")
+    assert eng.calls == [
+        ("add_bonus", "0:1", "超物攻", 5, "flat", "插件 x"), ("add_bonus", "0:1", "超魔攻", 5, "flat", "插件 x"),
+        ("change_resource", 1, "通灵之魂", -3, "插件 x"), ("strike", "0:1", "1:2", 0.5, "插件 x"),
+        ("unsupported", "积木 加灵盾 尚未实现", "插件 x")]
+    eng.calls = []
+    apply_effect(eng, {"effect": "百分比伤害", "multiplier": 0.5}, ["1:2"], dict(ctx, owner=None), "插件 y")
+    assert eng.calls == [("unsupported", "场景插件的百分比伤害没有攻击者", "插件 y")]
+
+
+def test_example_scene_plugin_is_valid():
+    plugins = load_dir("plugins")
+    assert "scene.shenyunsiling-4" in plugins

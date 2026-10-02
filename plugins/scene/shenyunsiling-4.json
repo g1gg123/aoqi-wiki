@@ -1,0 +1,13 @@
+{
+  "id": "scene.shenyunsiling-4",
+  "name": "神运死令第四关（幽冥破界 永夜神殒）",
+  "status": "待验证",
+  "source": {"type": "关卡", "ref": "挑战规则截图 2026-10-02；docs/research/2026-10-02-shenyunsiling-controlled-notes.md"},
+  "note": "绑定到敌方阵营。非精英 40% 减伤按加法与英雄技合并；击杀加双攻的触发者范围待验证（实测非精英出手时也出现了阶梯）。",
+  "triggers": [
+    {"when": "开战", "target": "己阵全体", "filter": {"not_tag": "精英"},
+     "do": [{"effect": "受伤减少", "value": 0.4}]},
+    {"when": "击杀", "if": {"actor.side": "己阵", "actor.tag": "精英"}, "target": "己阵全体",
+     "do": [{"effect": "属性加成", "stat": "双攻", "value": 100000}]}
+  ]
+}
