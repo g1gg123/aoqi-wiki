@@ -59,6 +59,15 @@ class HandlerAPI(object):
                if (team is None or u.team == team) and (not alive or u.alive)]
         return sorted(out, key=lambda u: (u.team, u.slot, u.uid))
 
+    def rule(self, key):
+        """当前生效的规则项（只读），例如 ult_threshold。"""
+        return self._engine.rules[key]
+
+    def hero(self, team):
+        """阵营的英雄技输入（只读副本），没有时为 None。"""
+        hero = (self._engine.input["heroes"] or {}).get(str(team))
+        return dict(hero) if hero else None
+
     def has_status(self, uid, name):
         return self._engine.statuses.has(uid, name)
 
