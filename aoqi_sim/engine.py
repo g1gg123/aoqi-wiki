@@ -8,6 +8,7 @@ from collections import defaultdict
 
 from .damage import KINDS, attack_kind
 from .effects import NEEDS_TARGET, apply_effect
+from .handlers import HandlerAPI, load_handlers
 from .initial import BASE_VIGOUR
 from .model import STATS, InputError, normalize_input
 from .plugins import matches, select
@@ -66,7 +67,7 @@ class UnitState(object):
 
 
 class Engine(object):
-    def __init__(self, battle_input, plugins, judge=None, max_events=MAX_EVENTS):
+    def __init__(self, battle_input, plugins, judge=None, max_events=MAX_EVENTS, handlers=None):
         self.input, self.warnings = normalize_input(battle_input)
         scene = self.input["scene"]
         self.rules = merge_rules(scene["rules"])
@@ -93,6 +94,7 @@ class Engine(object):
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
         self.acting_extra = None                  # 正在执行的额外出手类型
         self.bindings = self._bind(plugins)
+        self.handler_bindings = self._bind_handlers(load_handlers() if handlers is None else handlers)
         self.counters = defaultdict(int)
         self.round = 0
         self.turn = 0
@@ -117,6 +119,19 @@ class Engine(object):
                 if pid not in plugins:
                     raise InputError("阵营 %d 的场景插件 %s 不存在" % (team, pid))
                 out.append((plugins[pid], team, None, self._params(plugins[pid], {}, "阵营 %d" % team)))
+        return out
+
+    def _bind_handlers(self, registry):
+        """按 (格子, uid) 顺序为单位登记专属处理器；raceId 不在注册表中时报错。"""
+        out = []
+        for spec in sorted(self.input["units"], key=lambda s: (s["slot"], s["uid"])):
+            for h in spec["handlers"]:
+                mod = registry.get(int(h.split(":")[1]))
+                if mod is None:
+                    raise InputError("单位 %s 的处理器 %s 不存在" % (spec["uid"], h))
+                api = HandlerAPI(self, spec["uid"])
+                mod.register(api)
+                out.append(api)
         return out
 
     @staticmethod
@@ -527,6 +542,14 @@ class Engine(object):
                         continue
                     for eff in trig["do"]:
                         apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
+            for api in self.handler_bindings:     # 同一时机先插件、后处理器
+                owner = self.units[api.owner_uid]
+                if not owner.alive and target is not owner:
+                    continue
+                ctx = {"actor": actor, "target": target, "owner": owner, "team": owner.team,
+                       "event_team": event_team, "params": {}}
+                for fn in list(api.callbacks.get(timing, ())):
+                    fn(api, ctx)
         finally:
             self.depth -= 1
 

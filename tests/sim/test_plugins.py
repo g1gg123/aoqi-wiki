@@ -44,8 +44,8 @@ def test_load_plugin_rejects_with_location(trigger, message):
 
 
 def test_planned_effect_loads():
-    p = load_plugin(plugin(do=[{"effect": "加灵盾", "value": 1}]))
-    assert p["triggers"][0]["do"][0]["effect"] == "加灵盾"
+    p = load_plugin(plugin(do=[{"effect": "变身", "value": 1}]))
+    assert p["triggers"][0]["do"][0]["effect"] == "变身"
 
 
 def test_load_dir_and_duplicate_ids(tmp_path):

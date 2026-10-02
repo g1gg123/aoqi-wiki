@@ -1,0 +1,57 @@
+"""专属处理器：每只精灵一个模块，按 raceId 注册，只通过 HandlerAPI 调用引擎的通用能力。
+
+模块约定：RACE_IDS = (raceId, ...)；register(api) 中用 api.on(时机, 回调) 登记，回调签名 fn(api, ctx)。
+"""
+import importlib
+import pkgutil
+
+from ..plugins import TIMINGS
+
+
+def load_handlers():
+    reg = {}
+    for info in sorted(pkgutil.iter_modules(__path__), key=lambda m: m.name):
+        if not info.name.startswith("race_"):
+            continue
+        mod = importlib.import_module("%s.%s" % (__name__, info.name))
+        for rid in mod.RACE_IDS:
+            if rid in reg:
+                raise ValueError("处理器 raceId %d 重复" % rid)
+            reg[rid] = mod
+    return reg
+
+
+class HandlerAPI(object):
+    """引擎的受限外观：处理器只能通过这里读写战斗状态。"""
+
+    _PASS = ("add_status", "consume_status", "remove_status", "counter", "add_counter", "add_shield", "heal",
+             "strike", "destroy", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
+             "unsupported", "base_hp")
+
+    def __init__(self, engine, owner_uid):
+        self._engine, self.owner_uid = engine, owner_uid
+        self.callbacks = {}
+        for name in self._PASS:
+            setattr(self, name, getattr(engine, name))
+
+    def on(self, timing, fn):
+        if timing not in TIMINGS:
+            raise ValueError("未知时机 %s" % timing)
+        self.callbacks.setdefault(timing, []).append(fn)
+
+    @property
+    def round(self):
+        return self._engine.round
+
+    @property
+    def current_kind(self):
+        return self._engine.current_kind
+
+    def unit(self, uid):
+        return self._engine.units[uid]
+
+    def has_status(self, uid, name):
+        return self._engine.statuses.has(uid, name)
+
+    def status(self, uid, name):
+        return self._engine.statuses.get(uid, name)
