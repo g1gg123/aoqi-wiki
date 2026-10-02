@@ -149,8 +149,9 @@ def cmd_from_report(a, downloader):
 
 
 def _assembly(a):
-    """自动装配用的词条 ID 与处理器 raceId。"""
-    return {"entry_ids": {k for k in load_dir(a.plugins) if k.startswith("词条:")},
+    """自动装配用的插件 ID（词条 + 星神）与处理器 raceId。"""
+    plugins = load_dir(a.plugins)
+    return {"entry_ids": {k for k in plugins if k.startswith(("词条:", "星神:"))},
             "handler_races": set(load_handlers())}
 
 

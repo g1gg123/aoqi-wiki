@@ -42,3 +42,21 @@ def test_immune_hits_param():
     u = _unit(1)
     out = assemble_unit(u, "2.拥有[免疫]", LIB, ())
     assert u["plugins"] == [] and out["entries"] == ["免疫"]
+
+
+def test_dragon_emperor_tag_added_once():
+    u = _unit(1)
+    u["tags"] = ["精英"]                        # 已有标签保留，追加在后面
+    assemble_unit(u, "1.拥有[灵初被动]", LIB, ())
+    assert u["tags"] == ["精英"]
+    assemble_unit(u, "2.拥有[灵初被动]和[龙尊觉醒]", LIB, ())
+    assemble_unit(u, "2.拥有[灵初被动]和[龙尊觉醒]", LIB, ())
+    assert u["tags"] == ["精英", "龙尊"]
+
+
+def test_stargod_ids_attached_without_duplicating():
+    u = _unit(1)
+    u["plugins"] = ["星神:天煞孤星"]              # 已挂过的不再重复
+    out = assemble_unit(u, "", LIB, (), ("星神:天煞孤星", "星神:气贯星河"))
+    assert u["plugins"] == ["星神:天煞孤星", "星神:气贯星河"]
+    assert out == {"clauses": [], "entries": []}

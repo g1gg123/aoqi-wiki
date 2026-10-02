@@ -1,9 +1,10 @@
-"""自动装配：按技能描述与 raceId 给单位挂上词条插件和专属处理器，并列出未建模的子句与词条。"""
+"""自动装配：按技能描述、raceId 与星神给单位挂上词条插件、专属处理器和星神插件，并列出未建模的子句与词条。"""
 import re
 
 from .skills import entry_refs, parse_param, split_clauses
 
 _HITS = re.compile(r"\[免疫\]（持续(\d+)次受击）")
+_DRAGON = "[龙尊觉醒]"
 
 
 def _attach(unit, item):
@@ -11,9 +12,18 @@ def _attach(unit, item):
         unit["plugins"].append(item)
 
 
-def assemble_unit(unit, legend_desc, entry_ids, handler_races):
+def assemble_unit(unit, legend_desc, entry_ids, handler_races, stargod_ids=()):
+    """天命技 + 词条库 + 星神清单 → 就地挂插件、处理器与标签，返回未建模的子句与词条。
+
+    stargod_ids 是调用方按背包星神编码查好的「星神:」插件 ID（只含已建模的）。
+    """
     unit.setdefault("plugins", [])
     unit.setdefault("handlers", [])
+    unit.setdefault("tags", [])
+    if _DRAGON in (legend_desc or "") and "龙尊" not in unit["tags"]:
+        unit["tags"].append("龙尊")
+    for pid in stargod_ids:
+        _attach(unit, pid)
     clauses, entries = [], []
     for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
         clauses += ["%s：%s" % (label, c) for c in unit["skills"][kind].get("clauses") or []]

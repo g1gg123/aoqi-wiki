@@ -1,4 +1,5 @@
 import json
+import types
 
 import pytest
 
@@ -63,7 +64,31 @@ def test_from_report_builds_valid_input_with_recomputed_panel():
     assert out["heroes"]["0"]["stats"] == 25000 and out["heroes"]["1"] is None
     assert warnings == ["队 1 单位 5（单位5）没有面板，涉及它的伤害将标记为不支持"]
     assert out["sources"]["kind"] == "report"
-    assert out["sources"]["unmodeled"]["0:2102"] == {"race_id": 6982, "name": "单位2102", "clauses": [], "entries": []}
+    # 背包记录的星神编码里没有已建模的星神，全部按未建模记名
+    assert out["sources"]["unmodeled"]["0:2102"] == {
+        "race_id": 6982, "name": "单位2102", "clauses": [],
+        "entries": ["星神：气贯星河", "星神：神圣魔魂", "星神：有如神助", "星神：天煞孤星",
+                    "星神：戍御圣躯", "星神：守御圣印", "星神：神圣命魂", "星神：神罡霸体"]}
+
+
+def test_from_report_writes_power_max_and_stargods():
+    raw = dict(RAW, ip="120#0#0#0#0#0#0#120#100#100#100#100", lv=120, r=6982, xzdl=30400,
+               sgs="66:8:66#69:8:69")
+    inp, _ = from_report(src_stub(), battle(), {2102: raw}, entry_ids={"星神:气贯星河"})
+    me, boss = inp["units"]
+    assert me["power_max"] == 30400                                   # 极限战斗力写进我方单位
+    assert me["plugins"] == ["星神:气贯星河"]                          # 已建模的星神挂成插件
+    assert inp["sources"]["unmodeled"]["0:2102"]["entries"] == ["星神：天煞孤星"]
+    assert "power_max" not in boss and boss["plugins"] == []          # 敌方不写
+    assert normalize_input(inp)[0]["units"][0]["power_max"] == 30400   # 新增字段不影响输入校验
+
+
+def test_from_report_power_max_must_be_numeric():
+    raw = dict(RAW, ip="120#0#0#0#0#0#0#120#100#100#100#100", lv=120, r=6982, xzdl="30400")
+    inp, _ = from_report(src_stub(), battle(), {2102: raw})
+    assert inp["units"][0]["power_max"] == 30400                      # 能转成数值的字符串也写入
+    inp, _ = from_report(src_stub(), battle(), {2102: dict(raw, xzdl="null")})
+    assert "power_max" not in inp["units"][0]
 
 
 def test_from_report_attaches_handler_and_lists_unmodeled():
@@ -220,6 +245,58 @@ def test_from_formation_propagates_progression_warnings():
     roster = {"pets": [roster_pet(2, 7505, power=20, sgs="999:8:999")]}
     _, warnings = from_formation(formation_src(), CODE, roster, LINEUP)
     assert any("我方 2：星神编号 999 在配置中找不到" in w for w in warnings)
+
+
+def star_cfg(stargod):
+    """原 CFG 的副本，只换 stargod：其他字段（badge、astrolabe、shenjue）仍可用。"""
+    return types.SimpleNamespace(badge=CFG.badge, astrolabe=CFG.astrolabe, stargod=stargod, shenjue=CFG.shenjue)
+
+
+STARGOD_CFG = star_cfg({66: {"name": "气贯星河", "levels": {8: {"props": "起始气势+80", "desc": "增加起始气势:80"}}},
+                        69: {"name": "天煞孤星", "levels": {8: {"props": "null", "desc": "攻击1位目标后……"}}}})
+
+
+def star_pet(stargod="69:8:69", power_max=30400):
+    """背包记录：gamemsg.parse_pet 解析出的星神编码 stargod 与极限战斗力 power_max。"""
+    pet = roster_pet(2, 7505, power=20, sgs=stargod)
+    pet["stargod"] = stargod
+    pet["power_max"] = power_max
+    return pet
+
+
+def test_from_formation_writes_power_max_and_stargods():
+    src = dict(formation_src(), cfg=STARGOD_CFG)
+    inp, _ = from_formation(src, CODE, {"pets": [star_pet()]}, LINEUP, entry_ids={"星神:天煞孤星"})
+    me, boss = inp["units"]
+    assert me["uid"] == "0:2" and me["power_max"] == 30400            # 极限战斗力写进我方单位
+    assert me["plugins"] == ["星神:天煞孤星"]                          # 背包星神编码 → 星神插件
+    assert inp["sources"]["unmodeled"]["0:2"]["entries"] == []
+    assert "power_max" not in boss and boss["plugins"] == []          # 敌方不写
+
+
+def test_from_formation_lists_unmodeled_stargods():
+    src = dict(formation_src(), cfg=STARGOD_CFG)
+    inp, _ = from_formation(src, CODE, {"pets": [star_pet("66:8:66#69:8:69")]}, LINEUP)
+    assert inp["units"][0]["plugins"] == []                           # 没建模的星神不挂插件
+    assert inp["sources"]["unmodeled"]["0:2"]["entries"] == ["星神：气贯星河", "星神：天煞孤星"]
+
+
+def test_assemble_without_stargod_data():
+    # src 没有 cfg 或 cfg 没有 stargod 属性时当作没有星神数据：不挂插件，也不记未建模
+    from aoqi_sim.inputs import _assemble
+    from tests.sim.simbuild import make_unit
+    for cfg in (None, types.SimpleNamespace()):
+        unit = make_unit(0, 2, 0)
+        out = _assemble({"skills": {}, "cfg": cfg}, [unit], set(), (), {"0:2": "69:8:69"})
+        assert unit["plugins"] == [] and out["0:2"]["entries"] == []
+
+
+def test_from_formation_omits_missing_power_max():
+    pet = star_pet()
+    del pet["power_max"]
+    src = dict(formation_src(), cfg=STARGOD_CFG)
+    inp, _ = from_formation(src, CODE, {"pets": [pet]}, LINEUP)
+    assert "power_max" not in inp["units"][0]
 
 
 def test_save_lineup_creates_parent_directories(tmp_path):
