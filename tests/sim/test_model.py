@@ -70,3 +70,50 @@ def test_heroes_accept_int_keys_and_validate_fields():
     data["heroes"] = {"0": {"skill_id": 1, "stats": "多"}}
     with pytest.raises(InputError, match="heroes.0.stats"):
         normalize_input(data)
+
+
+def test_scene_plugins_accept_int_keys_and_keep_ids():
+    data = base()
+    data["scene"]["plugins"] = {0: ["p1"], "1": ["p2", "p3"]}
+    out, _ = normalize_input(data)
+    assert out["scene"]["plugins"] == {"0": ["p1"], "1": ["p2", "p3"]}
+
+
+@pytest.mark.parametrize("plugins, message", [
+    ({"2": ["p1"]}, "scene.plugins.2"),
+    ({2: ["p1"]}, "scene.plugins.2"),
+    ({"0": "x"}, "scene.plugins.0"),
+    ({"1": [1]}, "scene.plugins.1"),
+])
+def test_scene_plugins_reject_bad_keys_and_values(plugins, message):
+    data = base()
+    data["scene"]["plugins"] = plugins
+    with pytest.raises(InputError, match=re.escape(message)):
+        normalize_input(data)
+
+
+@pytest.mark.parametrize("resources, message", [
+    ([1], "scene.resources"),
+    ({"0": [1]}, "scene.resources.0"),
+    ({"2": {}}, "scene.resources.2"),
+])
+def test_scene_resources_structure_errors_are_input_errors(resources, message):
+    data = base()
+    data["scene"]["resources"] = resources
+    with pytest.raises(InputError, match=re.escape(message)):
+        normalize_input(data)
+
+
+@pytest.mark.parametrize("owner", [["x"], "", 5, None])
+def test_relation_owner_must_be_nonempty_string(owner):
+    data = base()
+    data["units"][0]["relation"] = {"kind": "契约", "owner": owner}
+    with pytest.raises(InputError, match=re.escape("units[0].relation")):
+        normalize_input(data)
+
+
+def test_lineup_must_be_string():
+    data = base()
+    data["scene"]["lineup"] = 6
+    with pytest.raises(InputError, match=re.escape("scene.lineup")):
+        normalize_input(data)

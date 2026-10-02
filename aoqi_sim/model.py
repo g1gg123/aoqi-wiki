@@ -111,7 +111,8 @@ def _check_unit(u, where):
         if s["multiplier"] is not None and not _num(s["multiplier"]):
             raise InputError("%s.skills.%s.multiplier 应为数值或 null" % (where, kind))
     rel = u["relation"]
-    if rel is not None and (not isinstance(rel, dict) or rel.get("kind") not in RELATIONS or not rel.get("owner")):
+    if rel is not None and (not isinstance(rel, dict) or rel.get("kind") not in RELATIONS
+                            or not isinstance(rel.get("owner"), str) or not rel["owner"]):
         raise InputError("%s.relation 应为 {kind: 契约/召唤/神使, owner: uid}" % where)
     for key in ("plugins", "tags"):
         if not isinstance(u[key], list) or not all(isinstance(x, str) for x in u[key]):
@@ -162,18 +163,40 @@ def _check_scene(scene):
         raise InputError("scene.max_rounds 应为正整数")
     if out["challenger"] not in (0, 1):
         raise InputError("scene.challenger 应为 0 或 1")
-    plugins = out["plugins"]
-    if not isinstance(plugins, dict) or any(not isinstance(plugins.get(k, []), list) for k in plugins):
-        raise InputError("scene.plugins 应为 {\"0\": [插件ID], \"1\": [插件ID]}")
-    out["plugins"] = {"0": list(plugins.get("0", [])), "1": list(plugins.get("1", []))}
+    out["plugins"] = _team_map(out["plugins"], "scene.plugins", list,
+                               lambda key, v: _check_str_list(v, "scene.plugins.%s" % key))
     if not isinstance(out["rules"], dict):
         raise InputError("scene.rules 应为对象")
     if not isinstance(out["stop_on_unsupported"], bool):
         raise InputError("scene.stop_on_unsupported 应为 true 或 false")
-    if out["lineup"] is not None and not _LINEUP.match(str(out["lineup"])):
+    if out["lineup"] is not None and not (isinstance(out["lineup"], str) and _LINEUP.match(out["lineup"])):
         raise InputError("scene.lineup 应为「主体数+关联数」，例如 6+1")
-    resources = out["resources"] or {}
-    out["resources"] = {"0": dict(resources.get("0", {})), "1": dict(resources.get("1", {}))}
+    out["resources"] = _team_map(out["resources"], "scene.resources", dict, _check_resource_dict)
+    return out
+
+
+def _check_str_list(v, where):
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise InputError("%s 应为字符串列表" % where)
+    return list(v)
+
+
+def _check_resource_dict(key, v):
+    if not isinstance(v, dict):
+        raise InputError("scene.resources.%s 应为对象" % key)
+    return dict(v)
+
+
+def _team_map(value, where, empty, check):
+    """把键为 0/1 或 "0"/"1" 的映射规整为字符串键；其他键或结构错误抛 InputError。"""
+    if not isinstance(value, dict):
+        raise InputError("%s 应为对象，键为 0 或 1" % where)
+    out = {"0": empty(), "1": empty()}
+    for key, v in value.items():
+        k = str(key)
+        if k not in out or isinstance(key, bool):
+            raise InputError("%s.%s：键应为 0 或 1" % (where, key))
+        out[k] = check(k, v)
     return out
 
 
