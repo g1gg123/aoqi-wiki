@@ -1,4 +1,6 @@
 """可替换的规则模块。每项规则独立，带验证状态；scene.rules 可覆盖默认值。"""
+import math
+
 from ..model import InputError
 
 DEFAULT_RULES = {
@@ -26,6 +28,15 @@ RULE_STATUS = {
 
 _CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "target": ("front_same_row",)}
 
+_NUMERIC = ("ult_threshold", "ult_cost", "normal_gain", "crit_factor", "block_factor")
+
+
+def _check_number(key, value):
+    """数值规则项必须是非 bool、有限且不小于 0 的 int/float。"""
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not ok or not math.isfinite(value) or value < 0:
+        raise InputError("scene.rules.%s 应为不小于 0 的数值，实际为 %r" % (key, value))
+
 
 def merge_rules(overrides):
     out = dict(DEFAULT_RULES)
@@ -38,4 +49,8 @@ def merge_rules(overrides):
             raise InputError("规则 %s 应为 %s 之一" % (key, "、".join(allowed)))
     if out["ult_cost"] != "all" and not isinstance(out["ult_cost"], (int, float)):
         raise InputError("规则 ult_cost 应为 all 或数值")
+    for key in _NUMERIC:
+        if key == "ult_cost" and out[key] == "all":
+            continue
+        _check_number(key, out[key])
     return out

@@ -74,3 +74,25 @@ def test_hit_damage_subtractive_and_approximations():
     value, notes = hit_damage(600, 100, 1.0, 0, 0, True, True, DEFAULT_RULES)
     assert value == int(500 * 1.96 * 0.5) and notes == ["暴击倍率为近似值", "格挡倍率为近似值"]
     assert hit_damage(100, 600, 1.0, 0, 0, False, False, DEFAULT_RULES) == (0, ["攻击低于防御，按 0 计（待验证）"])
+
+
+@pytest.mark.parametrize("key,value", [
+    ("crit_factor", "2"),
+    ("normal_gain", "50"),
+    ("ult_threshold", None),
+    ("ult_cost", True),
+    ("ult_cost", -50),
+    ("block_factor", -0.5),
+    ("crit_factor", True),
+    ("normal_gain", float("nan")),
+])
+def test_merge_rules_rejects_bad_numbers(key, value):
+    with pytest.raises(InputError, match=re.escape("scene.rules.%s" % key)):
+        merge_rules({key: value})
+
+
+def test_merge_rules_keeps_valid_numbers_and_ult_cost_text_error():
+    out = merge_rules({"ult_cost": 0, "crit_factor": 2, "block_factor": 0.25, "normal_gain": 0, "ult_threshold": 80})
+    assert out["ult_cost"] == 0 and out["crit_factor"] == 2 and out["ult_threshold"] == 80
+    with pytest.raises(InputError, match=re.escape("规则 ult_cost 应为 all 或数值")):
+        merge_rules({"ult_cost": "half"})
