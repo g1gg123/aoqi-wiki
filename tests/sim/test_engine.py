@@ -116,3 +116,126 @@ def test_resource_effect_respects_cap():
     data = make_input(units, max_rounds=4, resources={"0": {"通灵之魂": {"value": 0, "max": 14}}, "1": {}})
     result = Engine(data, {"skill.soul": p}).run()
     assert [e["after"] for e in kinds(result, "阵营资源")] == [5, 10, 14, 14]
+
+
+def vigour_plugin():
+    return load_plugin({"id": "skill.vigour", "name": "出手后加气势", "status": "待验证", "triggers": [
+        {"when": "出手后", "if": {"actor.is_owner": True}, "target": "自身",
+         "do": [{"effect": "改气势", "value": 25}]}]})
+
+
+def counter_plugin(multiplier=1.0):
+    return load_plugin({"id": "skill.counter", "name": "反击", "status": "待验证", "triggers": [
+        {"when": "受击", "if": {"target.is_owner": True}, "target": "行动者",
+         "do": [{"effect": "百分比伤害", "multiplier": multiplier}]}]})
+
+
+def unit_vigours(result, uid):
+    return [(e["source"], e["before"], e["after"]) for e in kinds(result, "气势") if e["unit"] == uid]
+
+
+def test_after_action_hook_runs_before_normal_vigour_gain():
+    units = [make_unit(0, 1, 0, plugins=["skill.vigour"]), make_unit(1, 2, 0, hp=10 ** 6, pa=0)]
+    result = Engine(make_input(units, max_rounds=1), {"skill.vigour": vigour_plugin()}).run()
+    # 设计 3.2：钩子「出手后」→ 气势变化
+    assert unit_vigours(result, "0:1") == [("插件 skill.vigour", 50, 75), ("出手", 75, 125)]
+
+
+def test_after_action_hook_runs_before_ultimate_vigour_reset():
+    units = [make_unit(0, 1, 0, start_vigour=50, plugins=["skill.vigour"]),
+             make_unit(1, 2, 0, hp=10 ** 6, pa=0)]
+    result = Engine(make_input(units, max_rounds=1), {"skill.vigour": vigour_plugin()}).run()
+    assert unit_vigours(result, "0:1") == [("插件 skill.vigour", 100, 125), ("出手", 125, 0)]
+    assert result["final"]["0:1"]["vigour"] == 0
+
+
+def test_hit_hook_runs_before_damage_deduction():
+    units = [make_unit(0, 1, 0, hp=10 ** 6), make_unit(1, 2, 0, hp=10 ** 6, plugins=["skill.counter"])]
+    result = Engine(make_input(units, max_rounds=1), {"skill.counter": counter_plugin()}).run()
+    hits = [(h["actor"], h["target"]) for h in kinds(result, "伤害")]
+    assert hits[:2] == [("1:2", "0:1"), ("0:1", "1:2")]     # 受击钩子在扣血之前跑，反击伤害先入日志
+
+
+def test_hit_hook_sees_target_hp_before_outer_damage():
+    # 限定 per_battle 1 次，避免自伤再次触发「受击」造成无限递归
+    p = load_plugin({"id": "skill.self", "name": "受击自伤", "status": "待验证", "triggers": [
+        {"when": "受击", "if": {"target.is_owner": True}, "target": "自身", "limit": {"per_battle": 1},
+         "do": [{"effect": "百分比伤害", "multiplier": 1.0}]}]})
+    units = [make_unit(0, 1, 0, hp=10 ** 6), make_unit(1, 2, 0, hp=3000, plugins=["skill.self"])]
+    result = Engine(make_input(units, max_rounds=1), {"skill.self": p}).run()
+    inner = [h for h in kinds(result, "伤害") if h["actor"] == "1:2"][0]
+    assert inner["hp_after"] == 2500            # 自伤时还没扣本次攻击的 500，说明钩子先于扣血
+
+
+def test_counter_kill_skips_actor_vigour_and_after_hooks():
+    after = load_plugin({"id": "skill.after", "name": "出手后", "status": "待验证", "triggers": [
+        {"when": "出手后", "if": {"actor.is_owner": True}, "target": "自身",
+         "do": [{"effect": "改气势", "value": 25}]}]})
+    # 队 0 还有 0:3 活着，所以行动者被反击打死不会立刻结束战斗，能观察到它后续有没有结算
+    units = [make_unit(0, 1, 0, hp=100, plugins=["skill.after"]), make_unit(0, 3, 1, hp=10 ** 6, pa=0),
+             make_unit(1, 2, 0, hp=10 ** 6, plugins=["skill.counter"])]
+    result = Engine(make_input(units, max_rounds=1),
+                    {"skill.counter": counter_plugin(10.0), "skill.after": after}).run()
+    assert result["final"]["0:1"]["hp"] == 0 and result["final"]["0:1"]["alive"] is False
+    assert unit_vigours(result, "0:1") == []                       # 已死行动者不再结算自身气势
+    assert [e for e in result["log"] if e.get("source") == "插件 skill.after"] == []   # 「出手后」也没跑
+    assert any(e["type"] == "死亡" and e["unit"] == "0:1" for e in result["log"])
+
+
+def test_nested_counter_keeps_final_state_consistent():
+    units = [make_unit(0, 1, 0, hp=100), make_unit(1, 2, 0, hp=300, plugins=["skill.counter"])]
+    result = Engine(make_input(units, max_rounds=3), {"skill.counter": counter_plugin(10.0)}).run()
+    for uid, st in result["final"].items():
+        assert (st["hp"] > 0) == st["alive"], uid                   # 不允许 hp=0 却 still alive
+        if not st["alive"]:
+            assert any(e["type"] == "死亡" and e["unit"] == uid for e in result["log"]), uid
+    assert result["winner"] == 1 and result["final"]["1:2"]["hp"] == 300   # 反击先结束战斗，本次伤害不结算
+
+
+def death_vigour_plugin():
+    return load_plugin({"id": "skill.death", "name": "死亡加气势", "status": "待验证", "triggers": [
+        {"when": "首次死亡", "target": "自身", "do": [{"effect": "改气势", "value": 25}]}]})
+
+
+def test_death_trigger_can_target_the_dying_unit():
+    units = [make_unit(0, 1, 0), make_unit(1, 2, 0, hp=100, plugins=["skill.death"])]
+    result = Engine(make_input(units, max_rounds=1), {"skill.death": death_vigour_plugin()}).run()
+    assert unit_vigours(result, "1:2") == [("插件 skill.death", 50, 75)]     # 死亡单位自己被选中，气势 +25
+
+
+def test_dead_owner_does_not_fire_on_other_units_death():
+    units = [make_unit(0, 1, 0, hp=10 ** 6), make_unit(1, 2, 0, hp=100, plugins=["skill.death"]),
+             make_unit(1, 3, 1, hp=100)]
+    result = Engine(make_input(units, max_rounds=2), {"skill.death": death_vigour_plugin()}).run()
+    assert unit_vigours(result, "1:2") == [("出手", 50, 100), ("插件 skill.death", 100, 125)]  # 自己死时 +25
+    assert [e for e in unit_vigours(result, "1:3") if e[0].startswith("插件")] == []           # 已死 owner 不触发
+
+
+def test_empty_selection_does_not_consume_limit():
+    p = load_plugin({"id": "scene.empty", "name": "空筛选", "status": "待验证", "triggers": [
+        {"when": "大回合开始", "target": "行动者", "limit": {"per_battle": 1},
+         "do": [{"effect": "属性加成", "stat": "双攻", "value": 100}]}]})
+    engine = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)], plugins={"0": ["scene.empty"], "1": []}),
+                    {"scene.empty": p})
+    engine.fire("大回合开始")                                   # 主循环的真实调用：这个时机没有行动者
+    assert [e for e in engine.log if e["type"] == "效果"] == []
+    engine.fire("大回合开始", actor=engine.units["0:1"])         # 之后有有效目标：限额没有被空筛选吃掉
+    assert [e["unit"] for e in engine.log if e["type"] == "效果"] == ["0:1", "0:1"]
+
+
+def test_empty_selection_keeps_targetless_effect_running():
+    p = load_plugin({"id": "scene.soul", "name": "空筛选收魂", "status": "待验证", "triggers": [
+        {"when": "大回合开始", "target": "行动者", "limit": {"per_battle": 1},
+         "do": [{"effect": "改阵营资源", "resource": "通灵之魂", "value": 5, "side": "己阵"}]}]})
+    data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)], plugins={"0": ["scene.soul"], "1": []},
+                      resources={"0": {"通灵之魂": {"value": 0, "max": None}}, "1": {}})
+    result = Engine(data, {"scene.soul": p}).run()
+    assert [e["after"] for e in kinds(result, "阵营资源")] == [5]      # 不需要目标的积木照常执行并计限
+
+
+def test_empty_selection_still_reports_planned_effect():
+    p = load_plugin({"id": "scene.planned", "name": "空筛选未实现", "status": "待验证", "triggers": [
+        {"when": "大回合开始", "target": "行动者", "do": [{"effect": "加灵盾", "value": 1}]}]})
+    data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)], plugins={"0": ["scene.planned"], "1": []})
+    result = Engine(data, {"scene.planned": p}).run()
+    assert result["unsupported"][0]["message"] == "积木 加灵盾 尚未实现"

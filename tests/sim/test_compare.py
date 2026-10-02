@@ -73,3 +73,57 @@ def test_regular_sequence_takes_first_actor_per_side():
     report = {"actions": [act(1, (0, 1), 101, (1, 2), 1, prn=1), act(2, (0, 3), 103, (1, 2), 1, prn=1),
                           act(3, (1, 2), 102, (0, 1), 1, prn=1), act(4, (0, 3), 103, (1, 2), 1, prn=2)]}
     assert regular_sequence(report) == [(1, 1, 0, "0:1"), (1, 1, 1, "1:2"), (1, 2, 0, "0:3")]
+
+
+def hits_act(index, actor, skill, hits, rn=1, prn=1):
+    """一条出手记录，targets 按顺序给出全部直接伤害目标：hits = [((队, 单位), 伤害), ...]。"""
+    return {"index": index, "kind": "skill", "skill_id": skill, "reported_round_number": rn,
+            "reported_player_round_number": prn,
+            "source": {"team_id": actor[0], "fighter_id": actor[1]},
+            "targets": [{"team_id": t[0], "fighter_id": t[1], "critical": False, "block": False,
+                         "raw": {"tn": {"att_hps": str(-value), "att_shps": "0"}}} for t, value in hits]}
+
+
+def sim_log(hits):
+    """合成一段模拟日志：一次出手 + 按顺序的全部直接伤害。"""
+    log = [{"type": "出手", "seq": 1, "actor": "0:1", "skill_id": 101}]
+    for n, (uid, value) in enumerate(hits, 2):
+        log.append({"type": "伤害", "seq": n, "actor": "0:1", "target": uid, "value": value, "source": "技能 101"})
+    return {"log": log}
+
+
+def test_compare_matches_all_hits_in_order():
+    report = {"actions": [hits_act(1, (0, 1), 101, [((1, 2), 500), ((1, 3), 700)])]}
+    out = compare(sim_log([("1:2", 500), ("1:3", 700)]), report)
+    assert out["status"] == "equal_observations" and out["first_difference"] is None
+
+
+def test_compare_second_target_difference_is_rule_difference():
+    report = {"actions": [hits_act(1, (0, 1), 101, [((1, 2), 500), ((1, 3), 700)])]}
+    out = compare(sim_log([("1:2", 500), ("1:4", 700)]), report)
+    d = out["first_difference"]
+    assert d["action"] == 1 and d["category"] == "规则偏差" and d["detail"] == "目标不同"
+
+
+def test_compare_second_value_difference_is_numeric_difference():
+    report = {"actions": [hits_act(1, (0, 1), 101, [((1, 2), 500), ((1, 3), 700)])]}
+    out = compare(sim_log([("1:2", 500), ("1:3", 699)]), report)
+    d = out["first_difference"]
+    assert d["action"] == 1 and d["category"] == "数值偏差" and d["detail"] == "伤害不同"
+
+
+def test_compare_extra_hit_is_target_difference():
+    report = {"actions": [hits_act(1, (0, 1), 101, [((1, 2), 500)])]}
+    out = compare(sim_log([("1:2", 500), ("1:3", 700)]), report)
+    assert out["first_difference"]["category"] == "规则偏差"
+    assert out["first_difference"]["detail"] == "目标不同"
+
+
+def test_compare_declares_checked_and_unchecked_fields():
+    out = compare(sim_log([]), {"actions": []})
+    assert any("出手者" in x for x in out["checked_fields"])
+    assert any("技能" in x for x in out["checked_fields"])
+    assert any("目标" in x for x in out["checked_fields"])
+    assert any("数值" in x for x in out["checked_fields"])
+    for key in ("回合号", "气势", "护盾", "死亡"):
+        assert any(key in x for x in out["unchecked_fields"]), key

@@ -1,5 +1,12 @@
-"""对照模式：把战报判定注入引擎，再逐条比较模拟与战报，找出第一处差异。"""
+"""对照模式：把战报判定注入引擎，再逐条比较模拟与战报，找出第一处差异。
+
+受检项（checked_fields）：出手者、技能、每次出手的全部直接伤害目标与数值，按记录顺序逐项比较。
+尚未比较（unchecked_fields）：回合号与小回合号、气势、护盾、死亡、状态与增益，以及没有伤害字段的目标记录。
+"""
 from .model import uid_of
+
+CHECKED_FIELDS = ["出手者", "技能", "全部直接伤害目标（按记录顺序）", "全部直接伤害数值"]
+UNCHECKED_FIELDS = ["回合号与小回合号", "气势", "护盾状态", "死亡", "状态与增益"]
 
 
 def report_actions(battle):
@@ -74,9 +81,9 @@ def compare(result, battle):
             diff = ("规则偏差", "出手者不同")
         elif s["skill_id"] != r["skill_id"]:
             diff = ("规则偏差", "技能不同")
-        elif [h["target"] for h in s["hits"][:1]] != [h["target"] for h in r["hits"][:1]]:
+        elif [h["target"] for h in s["hits"]] != [h["target"] for h in r["hits"]]:
             diff = ("规则偏差", "目标不同")
-        elif s["hits"] and r["hits"] and s["hits"][0]["value"] != r["hits"][0]["value"]:
+        elif any(a["value"] != b["value"] for a, b in zip(s["hits"], r["hits"])):
             diff = ("数值偏差", "伤害不同")
         if diff:
             first = {"action": i + 1, "category": diff[0], "detail": diff[1], "simulated": s, "reported": r}
@@ -94,4 +101,5 @@ def compare(result, battle):
             first["category"] = "不支持"
     return {"status": "equal_observations" if first is None else "diverged", "first_difference": first,
             "simulated_actions": len(sim), "reported_actions": len(real),
-            "first_unsupported": unsupported[0] if unsupported else None}
+            "first_unsupported": unsupported[0] if unsupported else None,
+            "checked_fields": list(CHECKED_FIELDS), "unchecked_fields": list(UNCHECKED_FIELDS)}

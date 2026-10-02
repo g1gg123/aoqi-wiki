@@ -187,3 +187,31 @@ def test_from_report_same_slot_three_units_and_tie():
     assert units["1:900002"]["relation"] == {"kind": "神使", "owner": "1:900001"}
     assert units["1:900003"]["relation"] == {"kind": "神使", "owner": "1:900001"}
     assert sum(1 for w in warnings if "按同格推断" in w) == 2           # 每个被推断的单位一条警告
+
+
+def test_from_formation_instance_choice_must_match_base():
+    # 实例 3 的本体是 7580，用它替换 7505 会换错精灵，必须报错
+    with pytest.raises(ValueError, match="实例 3 的本体是 7580，不是 7505"):
+        from_formation(formation_src(), CODE, ROSTER, LINEUP, instance_choice={7505: 3})
+
+
+def test_from_formation_instance_choice_accepts_evolved_form():
+    dictionary = dict(DICTIONARY, **{"7506": {"raceId": 7506, "orgName": "精灵7506", "groupRaceId": 7505,
+                                              "quality": ""}})
+    roster = {"pets": ROSTER["pets"] + [roster_pet(7, 7506)]}
+    src = {"dictionary": dictionary, "skills": SKILLS, "cfg": CFG}
+    inp, _ = from_formation(src, CODE, roster, LINEUP, instance_choice={7505: 7})
+    uids = [u["uid"] for u in inp["units"]]
+    assert "0:7" in uids and "0:2" not in uids      # 进化实例经 groupRaceId 归到本体 7505，可指定
+
+
+def test_from_formation_propagates_progression_warnings():
+    roster = {"pets": [roster_pet(2, 7505, power=20, sgs="999:8:999")]}
+    _, warnings = from_formation(formation_src(), CODE, roster, LINEUP)
+    assert any("我方 2：星神编号 999 在配置中找不到" in w for w in warnings)
+
+
+def test_save_lineup_creates_parent_directories(tmp_path):
+    path = tmp_path / "deep" / "dir" / "enemy.json"
+    save_lineup(str(path), {"version": 1, "units": []})
+    assert load_lineup(str(path)) == {"version": 1, "units": []}

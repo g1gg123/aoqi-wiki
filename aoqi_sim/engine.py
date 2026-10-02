@@ -7,7 +7,7 @@ import math
 from collections import defaultdict
 
 from .damage import KINDS, attack_kind
-from .effects import apply_effect
+from .effects import NEEDS_TARGET, apply_effect
 from .initial import BASE_VIGOUR
 from .model import STATS, InputError, normalize_input
 from .plugins import matches, select
@@ -154,6 +154,8 @@ class Engine(object):
         skill = u.spec["skills"][kind]
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour})
         self.fire("出手前", actor=u)
+        if not u.alive:                          # 出手前钩子里被打死：不再选目标、不结算气势、不触发「出手后」
+            return
         enemies = [(e.uid, e.slot) for e in self.units.values() if e.team != u.team and e.alive]
         tuid = pick_single(u.slot, enemies)
         target = self.units[tuid] if tuid else None
@@ -163,10 +165,12 @@ class Engine(object):
                 self.unsupported("技能 %s 的伤害倍率未知" % skill["id"], source)
             else:
                 self.strike(u.uid, target.uid, skill["multiplier"], source)
+        if not u.alive:                          # 受击反击里被打死：不再结算自身气势，也不触发「出手后」
+            return
+        self.fire("出手后", actor=u, target=target)   # 设计 3.2：钩子「出手后」→ 气势变化
         before = u.vigour
         u.vigour = vigour_after(u.vigour, kind, self.rules)
         self._emit({"type": "气势", "unit": u.uid, "before": before, "after": u.vigour, "source": "出手"})
-        self.fire("出手后", actor=u, target=target)
 
     # ---- 积木调用的引擎接口 ----
     def strike(self, actor_uid, target_uid, multiplier, source):
@@ -189,6 +193,10 @@ class Engine(object):
         j = self.judge.decide(a, t)
         value, notes = hit_damage(stats_a[akey], defense, multiplier, a.flat["伤害提升"], t.flat["受伤减少"],
                                   j["critical"], j["block"], self.rules)
+        # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
+        self.fire("受击", actor=a, target=t)
+        if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
+            return
         absorbed = min(t.shield, value)
         t.shield -= absorbed
         t.hp = max(0, t.hp - (value - absorbed))
@@ -196,8 +204,7 @@ class Engine(object):
                     "shield_damage": absorbed, "hp_damage": value - absorbed, "critical": j["critical"],
                     "block": j["block"], "injected": j["injected"], "kind": kind, "notes": notes,
                     "hp_after": t.hp})
-        self.fire("受击", actor=a, target=t)
-        if t.hp <= 0 and t.alive:
+        if t.hp <= 0 and t.alive:                # 死亡在本函数内立即结算，嵌套反击不会留下 hp=0 却存活
             t.alive = False
             self._emit({"type": "死亡", "unit": target_uid, "by": actor_uid})
             self.fire("击杀", actor=a, target=t)
@@ -239,6 +246,8 @@ class Engine(object):
     def fire(self, timing, actor=None, target=None, event_team=None):
         if self.depth >= MAX_DEPTH:
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
+        # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
+        allow_dead = (target.uid,) if timing in ("击杀", "首次死亡") and target is not None else ()
         self.depth += 1
         try:
             for bi, (plugin, team, owner_uid) in enumerate(self.bindings):
@@ -249,9 +258,11 @@ class Engine(object):
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing or not matches(trig["if"], ctx):
                         continue
+                    targets = select(trig["target"], trig["filter"], ctx, self.units, allow_dead)
+                    if not targets and all(eff["effect"] in NEEDS_TARGET for eff in trig["do"]):
+                        continue          # 需要目标的积木没有有效目标：整条触发器不执行，也不消耗限额
                     if not self._take_limit(bi, ti, trig["limit"]):
                         continue
-                    targets = select(trig["target"], trig["filter"], ctx, self.units)
                     for eff in trig["do"]:
                         apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
         finally:

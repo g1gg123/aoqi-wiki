@@ -59,6 +59,17 @@ def _read_json(path):
         return json.load(stream)
 
 
+def _out_file(path):
+    """from-report/from-code 的 --out 是 JSON 文件路径：拒绝空值、末尾分隔符与已存在的目录。
+
+    这两个子命令的输出是单个文件（不是目录），先校验再联网取资源，避免跑完才发现写不进去。
+    """
+    text = str(path)
+    if not text.strip() or text.endswith(("/", "\\")) or Path(text).is_dir():
+        raise ValueError("--out 应给出 JSON 文件路径，不能是目录或空值：%s" % text)
+    return Path(text)
+
+
 def _names(inp):
     return {u["uid"]: u["name"] for u in inp["units"]}
 
@@ -94,7 +105,9 @@ def compare_text(report, inp):
     names = _names(inp)
     lines = ["奥奇传说模拟与战报对照（对照模式：已注入战报的暴击/格挡判定）",
              "状态：%s；模拟出手 %d 次，战报出手 %d 次" % (report["status"], report["simulated_actions"],
-                                                 report["reported_actions"])]
+                                                 report["reported_actions"]),
+             "受检字段：%s" % "、".join(report["checked_fields"]),
+             "未比较：%s" % "、".join(report["unchecked_fields"])]
     d = report["first_difference"]
     if d:
         lines.append("第一处差异：第 %d 次出手，%s：%s" % (d["action"], d["category"], d["detail"]))
@@ -111,6 +124,7 @@ def compare_text(report, inp):
 
 
 def cmd_from_report(a, downloader):
+    target = _out_file(a.out)
     battle = load_battle(a.inspection, a.battle)
     roster = _read_json(a.roster) if a.roster and os.path.exists(a.roster) else {"pets": []}
     raws = {int(p["instance_id"]): p.get("raw") or {} for p in roster.get("pets") or []}
@@ -120,8 +134,7 @@ def cmd_from_report(a, downloader):
     src = load_sources(fetch_all(downloader, keys=KEYS).files)
     overrides = _read_json(a.enemy_panels) if a.enemy_panels else None
     inp, warnings = from_report(src, battle, raws, a.swap or [], a.formation, overrides)
-    contents = {os.path.basename(a.out): _dump(inp)}
-    _write(Path(a.out).resolve().parent, contents)
+    _write(target.resolve().parent, {target.name: _dump(inp)})
     if a.save_enemy:
         save_lineup(a.save_enemy, lineup_from_input(inp))
     for w in warnings:
@@ -131,6 +144,7 @@ def cmd_from_report(a, downloader):
 
 
 def cmd_from_code(a, downloader):
+    target = _out_file(a.out)
     roster = _read_json(a.roster)
     lineup = load_lineup(a.enemy)
     choice = {}
@@ -139,7 +153,7 @@ def cmd_from_code(a, downloader):
         choice[int(base)] = int(iid)
     src = load_sources(fetch_all(downloader, keys=KEYS).files)
     inp, warnings = from_formation(src, a.code, roster, lineup, choice)
-    _write(Path(a.out).resolve().parent, {os.path.basename(a.out): _dump(inp)})
+    _write(target.resolve().parent, {target.name: _dump(inp)})
     for w in warnings:
         print("警告：%s" % w)
     print("已生成战斗输入：%s" % a.out)

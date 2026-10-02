@@ -1,4 +1,5 @@
 import json
+import os
 
 import battle_sim_main as app
 from tests.sim.simbuild import make_input, make_unit
@@ -7,6 +8,23 @@ from tests.sim.simbuild import make_input, make_unit
 def write(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return str(path)
+
+
+def no_network(*args, **kwargs):
+    raise AssertionError("这条命令不应访问网络")
+
+
+def stub_source(monkeypatch):
+    """把 from-report 的资源来源换成桩：禁止联网，只验证输出路径处理。"""
+    import types
+    monkeypatch.setattr(app, "fetch_all", lambda downloader, keys=None: types.SimpleNamespace(files={}))
+    monkeypatch.setattr(app, "load_sources", lambda files: {"skills": {}, "cfg": None})
+    monkeypatch.setattr(app, "from_report",
+                        lambda *a, **k: (make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), []))
+
+
+def inspection_file(tmp_path):
+    return write(tmp_path / "insp.json", {"status": "found", "capture_complete": True, "battles": [{}]})
 
 
 def test_run_writes_result_and_log(tmp_path):
@@ -41,4 +59,49 @@ def test_compare_writes_report(tmp_path):
     assert code == 0
     report = json.loads((tmp_path / "cmp" / "sim-compare.json").read_text(encoding="utf-8"))
     assert report["first_difference"]["category"] == "数值偏差"
-    assert "第一处差异" in (tmp_path / "cmp" / "sim-compare.txt").read_text(encoding="utf-8")
+    text = (tmp_path / "cmp" / "sim-compare.txt").read_text(encoding="utf-8")
+    assert "第一处差异" in text and "受检字段" in text and "未比较" in text
+
+
+def test_from_report_rejects_directory_out_without_network(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app, "fetch_all", no_network)
+    target = tmp_path / "out"
+    target.mkdir()
+    code = app.main(["from-report", "--inspection", inspection_file(tmp_path), "--out", str(target)])
+    assert code == 1 and "JSON 文件路径" in capsys.readouterr().out
+    assert list(target.iterdir()) == []                      # 不生成文件
+
+
+def test_from_report_rejects_trailing_separator_out(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app, "fetch_all", no_network)
+    code = app.main(["from-report", "--inspection", inspection_file(tmp_path),
+                     "--out", str(tmp_path / "out") + os.sep])
+    assert code == 1 and "JSON 文件路径" in capsys.readouterr().out
+
+
+def test_from_code_rejects_directory_out_without_network(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app, "fetch_all", no_network)
+    lineup = write(tmp_path / "enemy.json", {"version": 1, "units": []})
+    target = tmp_path / "out"
+    target.mkdir()
+    code = app.main(["from-code", "--code", "AQxxLEGEND", "--enemy", lineup, "--out", str(target)])
+    assert code == 1 and "JSON 文件路径" in capsys.readouterr().out
+    assert list(target.iterdir()) == []
+
+
+def test_from_report_writes_json_file(tmp_path, monkeypatch):
+    stub_source(monkeypatch)
+    out = tmp_path / "sim" / "in.json"
+    code = app.main(["from-report", "--inspection", inspection_file(tmp_path), "--out", str(out),
+                     "--cache", str(tmp_path / "cache")])
+    assert code == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["version"] == 1
+
+
+def test_from_report_save_enemy_creates_parent_directories(tmp_path, monkeypatch):
+    stub_source(monkeypatch)
+    enemy = tmp_path / "deep" / "dir" / "enemy.json"
+    code = app.main(["from-report", "--inspection", inspection_file(tmp_path), "--save-enemy", str(enemy),
+                     "--out", str(tmp_path / "in.json"), "--cache", str(tmp_path / "cache")])
+    assert code == 0
+    assert json.loads(enemy.read_text(encoding="utf-8"))["units"][0]["team"] == 1

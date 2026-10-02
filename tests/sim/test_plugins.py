@@ -72,6 +72,17 @@ def test_matches_and_select():
     assert select("目标", {}, ctx, units) == ["1:2"] and select(None, {}, ctx, units) == []
 
 
+def test_select_explicit_selector_can_include_allowed_dead_unit():
+    a, dead = U("0:1", 0, 0), U("1:2", 1, 0, alive=False)
+    units = {u.uid: u for u in (a, dead)}
+    ctx = {"actor": a, "target": dead, "owner": dead, "team": 1, "event_team": None}
+    assert select("目标", {}, ctx, units) == []                        # 默认仍然只选存活单位
+    assert select("目标", {}, ctx, units, allow_dead=("1:2",)) == ["1:2"]
+    assert select("自身", {}, ctx, units, allow_dead=("1:2",)) == ["1:2"]
+    assert select("己阵全体", {}, ctx, units, allow_dead=("1:2",)) == []   # 全体选择不受 allow_dead 影响
+    assert select("行动者", {}, ctx, units, allow_dead=("1:2",)) == ["0:1"]
+
+
 class FakeEngine(object):
     def __init__(self):
         self.calls = []

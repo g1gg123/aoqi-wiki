@@ -139,10 +139,15 @@ def matches(cond, ctx):
     return True
 
 
-def select(selector, filt, ctx, units):
-    """返回存活单位的 uid 列表；全体选择按 (格子, uid) 排序。"""
+def select(selector, filt, ctx, units, allow_dead=()):
+    """返回事件可用单位的 uid 列表；全体选择按 (格子, uid) 排序。
+
+    默认只选存活单位。uid 出现在 allow_dead 里时，明确选择器（自身/行动者/目标）可以选中已死亡的单位
+    （用于「击杀」「首次死亡」这类目标就是刚死亡单位的事件）；全体选择始终只含存活单位。
+    """
     if selector is None:
         return []
+    explicit = selector in ("自身", "行动者", "目标")
     if selector == "自身":
         picked = [ctx.get("owner")]
     elif selector == "行动者":
@@ -153,7 +158,7 @@ def select(selector, filt, ctx, units):
         mine = selector == "己阵全体"
         picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),
                         key=lambda u: (u.slot, u.uid))
-    picked = [u for u in picked if u is not None and u.alive]
+    picked = [u for u in picked if u is not None and (u.alive or (explicit and u.uid in allow_dead))]
     if "tag" in filt:
         picked = [u for u in picked if filt["tag"] in u.tags]
     if "not_tag" in filt:

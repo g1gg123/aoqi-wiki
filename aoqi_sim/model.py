@@ -36,7 +36,10 @@ def uid_of(team, fighter_id):
 
 
 def _num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    """有限数值：拒绝 bool、NaN 与无穷。"""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    return v == v and abs(v) != float("inf")
 
 
 def normalize_input(data):
@@ -59,6 +62,7 @@ def normalize_input(data):
             owner = seen.get(rel["owner"])
             if owner is None or owner["team"] != u["team"]:
                 raise InputError("units[%d]：关联对象 %s 不存在或不在同一阵营" % (n, rel["owner"]))
+    _check_relation_cycles(units, seen)
     _check_slots(units)
     for team in (0, 1):
         if not any(u["team"] == team for u in units):
@@ -75,6 +79,8 @@ def _check_unit(u, where):
     for key in ("uid", "team", "fighter_id", "race_id", "name", "slot", "skills"):
         if key not in u:
             raise InputError("%s 缺少 %s" % (where, key))
+    if not (isinstance(u["uid"], str) and u["uid"]):
+        raise InputError("%s：uid 应为非空字符串" % where)
     if u["team"] not in (0, 1):
         raise InputError("%s：team 应为 0 或 1" % where)
     slot = u["slot"]
@@ -99,7 +105,15 @@ def _check_unit(u, where):
         for k in ("max_hp", "hp", "vigour"):
             if not _num(initial.get(k)):
                 raise InputError("%s.initial.%s 应为数值" % (where, k))
+        if initial["max_hp"] <= 0:
+            raise InputError("%s.initial.max_hp 应为正数" % where)
+        if not 0 <= initial["hp"] <= initial["max_hp"]:
+            raise InputError("%s.initial.hp 应在 0 到 max_hp 之间" % where)
+        if initial["vigour"] < 0:
+            raise InputError("%s.initial.vigour 不能为负数" % where)
         initial.setdefault("shield", 0)
+        if not _num(initial["shield"]) or initial["shield"] < 0:
+            raise InputError("%s.initial.shield 应为不小于 0 的有限数值" % where)
     has_hp = panel is not None and _num(panel.get("生命")) and panel["生命"] > 0
     if not has_hp and initial is None:
         raise InputError("%s：需要面板生命或开战值 initial" % where)
@@ -108,15 +122,32 @@ def _check_unit(u, where):
         s = skills.get(kind) if isinstance(skills, dict) else None
         if not isinstance(s, dict) or "id" not in s or "multiplier" not in s:
             raise InputError("%s.skills.%s 应包含 id 与 multiplier" % (where, kind))
-        if s["multiplier"] is not None and not _num(s["multiplier"]):
-            raise InputError("%s.skills.%s.multiplier 应为数值或 null" % (where, kind))
+        if s["multiplier"] is not None:
+            if not _num(s["multiplier"]):
+                raise InputError("%s.skills.%s.multiplier 应为数值或 null" % (where, kind))
+            if s["multiplier"] < 0:
+                raise InputError("%s.skills.%s.multiplier 不能为负数" % (where, kind))
     rel = u["relation"]
-    if rel is not None and (not isinstance(rel, dict) or rel.get("kind") not in RELATIONS
-                            or not isinstance(rel.get("owner"), str) or not rel["owner"]):
-        raise InputError("%s.relation 应为 {kind: 契约/召唤/神使, owner: uid}" % where)
+    if rel is not None:
+        if (not isinstance(rel, dict) or rel.get("kind") not in RELATIONS
+                or not isinstance(rel.get("owner"), str) or not rel["owner"]):
+            raise InputError("%s.relation 应为 {kind: 契约/召唤/神使, owner: uid}" % where)
+        if rel["owner"] == u["uid"]:
+            raise InputError("%s.relation 不能指向自身" % where)
     for key in ("plugins", "tags"):
         if not isinstance(u[key], list) or not all(isinstance(x, str) for x in u[key]):
             raise InputError("%s.%s 应为字符串列表" % (where, key))
+
+
+def _check_relation_cycles(units, by_uid):
+    """关联链必须终止在无关联的单位：成环（含同格互指）会伪装成合法的同格关联。"""
+    for n, u in enumerate(units):
+        path, cur = [], u
+        while cur is not None and cur["relation"] is not None:
+            if cur["uid"] in path:
+                raise InputError("units[%d]：关联关系成环（%s）" % (n, " → ".join(path + [cur["uid"]])))
+            path.append(cur["uid"])
+            cur = by_uid.get(cur["relation"]["owner"])
 
 
 def _check_slots(units):
@@ -131,6 +162,8 @@ def _check_slots(units):
 
 
 def _check_heroes(heroes):
+    if heroes is not None and not isinstance(heroes, dict):
+        raise InputError("heroes 应为对象或 null")
     out = {"0": None, "1": None}
     for key, hero in (heroes or {}).items():
         key = str(key)
@@ -152,6 +185,8 @@ def _check_heroes(heroes):
 
 
 def _check_scene(scene):
+    if scene is not None and not isinstance(scene, dict):
+        raise InputError("scene 应为对象或 null")
     out = copy.deepcopy(DEFAULT_SCENE)
     for key, value in (scene or {}).items():
         if key not in out:
@@ -182,9 +217,29 @@ def _check_str_list(v, where):
 
 
 def _check_resource_dict(key, v):
+    """scene.resources.<阵营>：{资源名: {"value": 数值, "max": 数值或 null}}。"""
     if not isinstance(v, dict):
         raise InputError("scene.resources.%s 应为对象" % key)
-    return dict(v)
+    out = {}
+    for name, entry in v.items():
+        where = "scene.resources.%s.%s" % (key, name)
+        if not isinstance(entry, dict):
+            raise InputError("%s 应为对象" % where)
+        value = entry.get("value")
+        if not _num(value):
+            raise InputError("%s.value 应为数值" % where)
+        if value < 0:
+            raise InputError("%s.value 不能为负数" % where)
+        cap = entry.get("max")
+        if cap is not None:
+            if not _num(cap):
+                raise InputError("%s.max 应为数值或 null" % where)
+            if cap < 0:
+                raise InputError("%s.max 不能为负数" % where)
+            if value > cap:
+                raise InputError("%s.value 不能超过 max" % where)
+        out[name] = dict(entry)
+    return out
 
 
 def _team_map(value, where, empty, check):

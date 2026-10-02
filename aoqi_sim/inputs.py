@@ -1,6 +1,7 @@
 """输入来源 → BattleInput：战报、阵型代码 + 背包导出、保存的敌方阵容。"""
 import copy
 import json
+import os
 
 from aoqi_client.formation_code import build_slots, decode, pets_by_base, race_info
 from aoqi_client.panel import progression_props
@@ -129,6 +130,10 @@ def lineup_from_input(inp):
 
 
 def save_lineup(path, lineup):
+    """写出敌方阵容；父目录不存在时自动建立。"""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent)
     with open(path, "w", encoding="utf-8") as stream:
         json.dump(lineup, stream, ensure_ascii=False, indent=2)
 
@@ -149,10 +154,14 @@ PANEL_FROM_ROSTER = {"生命": "hp", "速度": "speed", "超物攻": "super_phy_
                      "强化之力": "strengthen_power", "抵抗之力": "resist_power"}
 
 
-def _roster_unit(src, pet, slot):
-    """背包导出的一只精灵 → 我方单位。面板直接用服务器最终面板（已含养成），起始气势从养成编码重算。"""
+def _roster_unit(src, pet, slot, warnings):
+    """背包导出的一只精灵 → 我方单位。面板直接用服务器最终面板（已含养成），起始气势从养成编码重算。
+
+    养成编码解码的警告按「我方 <实例ID>：…」追加到 warnings，避免未知养成被当成起始气势 0。
+    """
     raw = pet.get("raw") or {}
-    props, _ = progression_props(raw.get("sgs"), raw.get("badge"), raw.get("astrolabe"), src["cfg"])
+    props, w = progression_props(raw.get("sgs"), raw.get("badge"), raw.get("astrolabe"), src["cfg"])
+    warnings += ["我方 %s：%s" % (pet["instance_id"], x) for x in w]
     panel = {k: pet.get(v) for k, v in PANEL_FROM_ROSTER.items()}
     panel["起始气势"] = props.get("起始气势", 0.0)
     return {"uid": uid_of(0, pet["instance_id"]), "team": 0, "fighter_id": pet["instance_id"],
@@ -165,17 +174,22 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None):
     """阵型代码 + 背包导出 + 敌方阵容 → BattleInput。
 
     站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
-    instance_choice={本体raceId: 实例ID} 可指定。阵型代码中 sc.p（含义未确认）原样记入 sources.extra。
+    instance_choice={本体raceId: 实例ID} 可指定，指定的实例必须属于该本体（经图鉴 groupRaceId 归一），
+    否则抛 ValueError。阵型代码中 sc.p（含义未确认）原样记入 sources.extra。
     """
     decoded = decode(code)
     info = race_info(src["dictionary"])
     pets = list(roster.get("pets") or [])
     by_base = pets_by_base(pets, info)
     for base, iid in (instance_choice or {}).items():
+        base = int(base)
         chosen = [p for p in pets if p["instance_id"] == iid]
         if not chosen:
             raise ValueError("背包里没有实例 %s" % iid)
-        by_base[int(base)] = chosen
+        if chosen[0] not in by_base.get(base, []):
+            actual = [b for b, group in by_base.items() if chosen[0] in group]
+            raise ValueError("背包里实例 %s 的本体是 %s，不是 %s" % (iid, actual[0] if actual else "未知", base))
+        by_base[base] = chosen
     slots, warnings = build_slots(decoded, by_base, info)
     units, placed = [], {}
     for s in slots:
@@ -189,7 +203,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None):
             continue
         if s["pet"]["instance_id"] in placed:
             continue
-        unit = _roster_unit(src, s["pet"], s["slot"])
+        unit = _roster_unit(src, s["pet"], s["slot"], warnings)
         units.append(unit)
         placed[s["pet"]["instance_id"]] = unit
     for s in slots:
@@ -201,7 +215,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None):
         owner = placed[s["pet"]["instance_id"]]
         linked = placed.get(s["link_pet"]["instance_id"])
         if linked is None:                    # 与主体同格的关联精灵（神使）
-            linked = _roster_unit(src, s["link_pet"], s["slot"])
+            linked = _roster_unit(src, s["link_pet"], s["slot"], warnings)
             units.append(linked)
             placed[s["link_pet"]["instance_id"]] = linked
         linked["relation"] = {"kind": s["link_type"], "owner": owner["uid"]}

@@ -117,3 +117,71 @@ def test_lineup_must_be_string():
     data["scene"]["lineup"] = 6
     with pytest.raises(InputError, match=re.escape("scene.lineup")):
         normalize_input(data)
+
+
+@pytest.mark.parametrize("mutate, message", [
+    (lambda d: d.update(heroes=[1]), "heroes 应为对象"),
+    (lambda d: d.update(scene=[1]), "scene 应为对象"),
+    (lambda d: d["units"][0].update(uid=""), "uid 应为非空字符串"),
+    (lambda d: d["units"][0].update(uid=5), "uid 应为非空字符串"),
+    (lambda d: d["scene"].update(resources={"0": {"魂": 5}}), "scene.resources.0.魂 应为对象"),
+    (lambda d: d["scene"].update(resources={"0": {"魂": {"value": "5"}}}), "scene.resources.0.魂.value 应为数值"),
+    (lambda d: d["scene"].update(resources={"0": {"魂": {"value": -1}}}), "scene.resources.0.魂.value"),
+    (lambda d: d["scene"].update(resources={"0": {"魂": {"value": 5, "max": 3}}}), "不能超过 max"),
+    (lambda d: d["scene"].update(resources={"0": {"魂": {"value": 5, "max": "x"}}}), "scene.resources.0.魂.max"),
+    (lambda d: d["units"][0]["panel"].update(生命=float("inf")), "units[0].panel.生命 应为数值"),
+    (lambda d: d["units"][0]["panel"].update(速度=float("nan")), "units[0].panel.速度 应为数值"),
+    (lambda d: d["units"][0]["skills"]["normal"].update(multiplier=float("nan")), "skills.normal.multiplier"),
+    (lambda d: d["units"][0]["skills"]["normal"].update(multiplier=-1), "skills.normal.multiplier"),
+    (lambda d: d.update(heroes={"0": {"skill_id": 1, "stats": float("inf"), "hp": 0}}), "heroes.0.stats"),
+    (lambda d: d["units"][0].update(relation={"kind": "契约", "owner": "0:1"}), "不能指向自身"),
+    (lambda d: d["units"][1].update(panel=None, initial={"max_hp": 0, "hp": 0, "vigour": 0}), "max_hp"),
+    (lambda d: d["units"][1].update(panel=None, initial={"max_hp": 100, "hp": 200, "vigour": 0}), "initial.hp"),
+    (lambda d: d["units"][1].update(panel=None, initial={"max_hp": 100, "hp": 50, "vigour": -1}), "vigour"),
+    (lambda d: d["units"][1].update(panel=None, initial={"max_hp": 100, "hp": 50, "vigour": 0, "shield": "3"}),
+     "initial.shield"),
+    (lambda d: d["units"][1].update(panel=None, initial={"max_hp": 100, "hp": 50, "vigour": 0, "shield": -3}),
+     "initial.shield"),
+    (lambda d: d["units"][1].update(panel=None,
+                                    initial={"max_hp": 100, "hp": 50, "vigour": 0, "shield": float("inf")}),
+     "initial.shield"),
+])
+def test_structural_errors_are_input_errors(mutate, message):
+    """结构错误统一抛 InputError 并指出位置，不能漏成 AttributeError。"""
+    data = base()
+    mutate(data)
+    with pytest.raises(InputError, match=re.escape(message)):
+        normalize_input(data)
+
+
+def test_relation_cycle_is_rejected():
+    data = base()
+    data["units"][0]["relation"] = {"kind": "契约", "owner": "0:3"}
+    data["units"].append(make_unit(0, 3, 1, relation={"kind": "契约", "owner": "0:1"}))
+    with pytest.raises(InputError, match="成环"):
+        normalize_input(data)
+
+
+def test_same_slot_mutual_relation_is_rejected():
+    data = base()
+    data["units"][0]["relation"] = {"kind": "神使", "owner": "0:3"}
+    data["units"].append(make_unit(0, 3, 0, relation={"kind": "神使", "owner": "0:1"}))
+    with pytest.raises(InputError, match="成环"):
+        normalize_input(data)
+
+
+def test_engine_rejects_plain_number_resource_entry():
+    from aoqi_sim.engine import Engine
+    data = base()
+    data["scene"]["resources"] = {"0": {"魂": 5}}
+    with pytest.raises(InputError, match=re.escape("scene.resources.0.魂")):
+        Engine(data, {})
+
+
+def test_valid_initial_and_resources_still_pass():
+    data = base()
+    data["units"][1].update(panel=None, initial={"max_hp": 1000, "hp": 0, "vigour": 0, "shield": 0})
+    data["scene"]["resources"] = {"0": {"魂": {"value": 5, "max": 14}}, "1": {"魂": {"value": 0}}}
+    out, _ = normalize_input(data)
+    assert out["units"][1]["initial"]["hp"] == 0
+    assert out["scene"]["resources"]["0"]["魂"] == {"value": 5, "max": 14}
