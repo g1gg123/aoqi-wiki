@@ -548,7 +548,7 @@ class Engine(object):
         return out
 
     def _predict(self, a, t, multiplier, source, judgment):
-        """返回 (预测伤害或 None, 说明, 伤害类型, 判定, 区间)。
+        """返回预测伤害、说明、伤害类型、判定、区间与本段分量。
 
         条件修正在这里按本次结算的条件生效（写进单位的 active_mods，判定与伤害读取的是同一份值），
         结算结束后立刻还原，所以不会累加到下一次出手。
@@ -563,18 +563,23 @@ class Engine(object):
 
     def _predict_with_conditions(self, a, t, multiplier, source, judgment):
         stats_a = {k: a.stat(k) for k in STATS}
+        stats_t = {k: t.stat(k) for k in STATS}
+        kind = (attack_kind(stats_a) if stats_a["超物攻"] is not None and stats_a["超魔攻"] is not None
+                else None)
         if stats_a["超物攻"] is None or stats_a["超魔攻"] is None:
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % a.uid, source)
-            return None, [], None, None, None
-        kind = attack_kind(stats_a)
+            components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
+            return None, [], None, None, None, components
         if kind is None:
             self.unsupported("%s 的物攻与魔攻相等，无法判断伤害类型" % a.uid, source)
-            return None, [], None, None, None
+            components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
+            return None, [], None, None, None, components
         akey, dkey = KINDS[kind]
-        defense = t.stat(dkey)
+        defense = stats_t[dkey]
         if defense is None:
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % t.uid, source)
-            return None, [], kind, None, None
+            components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
+            return None, [], kind, None, None, components
         j = dict(judgment, injected=True) if judgment is not None else self.judge.decide(a, t)
         power = self.statuses.has(a.uid, "终湮灵力")
         if power:
@@ -583,19 +588,108 @@ class Engine(object):
             j["block"] = False
         elif self.rules["block_mode"] == "power" and not j["injected"]:
             j["block"] = self.counter(t.uid, "格挡之力") >= round(multiplier * 100)
-        value, notes = self._hit(stats_a[akey], defense, multiplier, a, t, j, self._random_up(a, j))
+        random_up = self._random_up(a, j)
+        components = self._damage_components(a, t, multiplier, j, stats_a, stats_t, kind, random_up)
+        value, notes = self._hit(stats_a[akey], defense, multiplier, a, t, j, random_up)
         if power:
             notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
+        break_rate = (a.panel.get("破击率") or 0) + a.mod("破击率")
         if value is not None:
             # 破击率加伤：攻击伤害增加「破击率 × 倍率(百分数) × 1100」，不受暴击、格挡影响（200% 技能倍率取 200，
             # 与固伤同口径；灵初路因加德 12 场：我方高破击攻击者的残差正好等于这一项）。放在这里而不是
             # strike 里，是因为条件修正的破击率要同时用于判定与加伤，两处必须是同一个值。
-            break_rate = (a.panel.get("破击率") or 0) + a.mod("破击率")
             if break_rate > 0:
                 extra = break_rate * multiplier * 100 * 1100
                 value, notes = value + extra, list(notes) + ["破击率加伤 %s" % extra]
+        if components is not None:
+            if "破击率" not in a.panel and components["missing"]:
+                components["break_extra"] = None
+            else:
+                components["break_extra"] = (break_rate * multiplier * 100 * 1100
+                                              if break_rate > 0 else 0)
         ran = self._random_range(a, t, stats_a[akey], defense, multiplier, j) if j["injected"] else None
-        return value, notes, kind, j, ran
+        return value, notes, kind, j, ran, components
+
+    def _damage_components(self, a, t, multiplier, judgment, stats_a, stats_t, kind, random_up=None):
+        """读取本段伤害分量；调用方在条件修正仍生效时使用。"""
+        if random_up is None:
+            j = (dict(judgment, injected=True) if judgment is not None else
+                 {"critical": False, "block": False, "injected": False})
+            if judgment is None:
+                rng_state = self.judge.rng.getstate()
+                try:
+                    random_up = self._random_up(a, j)
+                finally:
+                    self.judge.rng.setstate(rng_state)
+            else:
+                random_up = self._random_up(a, j)
+        else:
+            j = judgment
+        restraint = self.restraint_coef(a, t, report=False)
+        vigour = 1.0
+        if (self.current_kind == "ultimate" and self.rules["vigour_bonus"] == "mul"
+                and self.current_vigour_before is not None):
+            vigour = 1 + max(0, self.current_vigour_before - 100) / 100.0
+        missing = []
+        if stats_a["超物攻"] is None or stats_a["超魔攻"] is None:
+            missing.append("attacker")
+        if kind is not None:
+            if stats_t[KINDS[kind][1]] is None:
+                missing.append("target")
+        elif stats_t["超物防"] is None and stats_t["超魔防"] is None:
+            missing.append("target")
+        break_rate = None
+        if "破击率" in a.panel:
+            break_rate = (a.panel.get("破击率") or 0) + a.mod("破击率")
+        active_break_rate = (a.panel.get("破击率") or 0) + a.mod("破击率")
+        break_extra = (active_break_rate * multiplier * 100 * 1100
+                       if active_break_rate > 0 else 0)
+        if "破击率" not in a.panel and missing:
+            break_extra = None
+        percent = multiplier * 100
+        fixed = self.statuses.get_all(a.uid, "固伤提升")
+        fixed_up = percent * sum((s.params.get("value") or 0) * s.stacks for s in fixed) if fixed else 0
+        whole = self.statuses.get_all(a.uid, "全伤提升")
+        whole_up = percent * sum((s.params.get("value") or 0) * s.stacks for s in whole) if whole else 0
+        instant = self.statuses.get(a.uid, "瞬杀")
+        instant_up = instant.params.get("value", 3999999) if instant is not None else 0
+        reduction = self.statuses.get_all(t.uid, "固伤降低")
+        fixed_down = percent * sum((s.params.get("value") or 0) * s.stacks for s in reduction) \
+            if reduction else 0
+        solid = self.statuses.get(t.uid, "坚固防御")
+        solid_down = solid.params.get("value", 0) if solid is not None else 0
+        return {
+            "multiplier": multiplier,
+            "attacker_stats": stats_a,
+            "target_stats": stats_t,
+            "kind": kind,
+            "damage_up": a.mod("伤害提升"),
+            "random_up": random_up,
+            "random_up_range": ([sum(lo for lo, _ in a.random_up), sum(hi for _, hi in a.random_up)]
+                                 if a.random_up else None),
+            "random_up_mode": self.rules["random_up_mode"],
+            "taken_down": t.mod("受伤减少"),
+            "restraint": restraint,
+            "vigour": vigour,
+            "vigour_before": self.current_vigour_before,
+            "skill_kind": self.current_kind,
+            "critical": bool(j.get("critical")),
+            "block": bool(j.get("block")),
+            "crit_bonus": a.mod("暴伤提升"),
+            "crit_factor": self.rules["crit_factor"],
+            "block_factor": self.rules["block_factor"],
+            "crit_bonus_mode": self.rules["crit_bonus_mode"],
+            "break_rate": break_rate,
+            "break_extra": break_extra,
+            "fixed_up": fixed_up,
+            "whole_up": whole_up,
+            "instant_up": instant_up,
+            "fixed_down": fixed_down,
+            "solid_down": solid_down,
+            "immune": False,
+            "power": self.statuses.has(a.uid, "终湮灵力"),
+            "missing": missing,
+        }
 
     def _hit(self, attack, defense, multiplier, a, t, j, random_up):
         """一段伤害：把随机增伤并入伤害提升或独立乘区，再交给 hit_damage。"""
@@ -614,14 +708,14 @@ class Engine(object):
                                       crit_bonus=a.mod("暴伤提升"), restraint=restraint, vigour=vigour)
         return value, notes
 
-    def restraint_coef(self, a, t):
+    def restraint_coef(self, a, t, report=True):
         """返回攻方属性对受击方属性的克制系数；缺数据时按 1 并记录一次原因。"""
         if self.rules["restraint"] == "off":
             return 1.0
         table = self.input["scene"]["restraint"]
         if table is None:
             marker = ("缺少克制表", a.uid)
-            if marker not in self.reported_restraint:
+            if report and marker not in self.reported_restraint:
                 self.reported_restraint.add(marker)
                 self.unsupported("场景没有属性克制表，单位 %s 的属性克制按 1 计" % a.uid, "属性克制")
             return 1.0
@@ -629,7 +723,7 @@ class Engine(object):
         if missing:
             for unit in missing:
                 marker = ("缺少属性", unit.uid)
-                if marker not in self.reported_restraint:
+                if report and marker not in self.reported_restraint:
                     self.reported_restraint.add(marker)
                     self.unsupported("单位 %s 没有属性（element），属性克制按 1 计" % unit.uid, "属性克制")
             return 1.0
@@ -637,7 +731,7 @@ class Engine(object):
         coefficient = row.get(t.spec["element"])
         if coefficient is None:
             marker = ("未收录属性组合", a.uid)
-            if marker not in self.reported_restraint:
+            if report and marker not in self.reported_restraint:
                 self.reported_restraint.add(marker)
                 self.unsupported("单位 %s 对单位 %s 的属性组合（%s→%s）未收录，属性克制按 1 计" %
                                  (a.uid, t.uid, a.spec["element"], t.spec["element"]), "属性克制")
@@ -670,10 +764,11 @@ class Engine(object):
         # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]只在这种情况下把格挡之力换成免疫（见 RULE_STATUS「免疫之力」）
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
         immune = False
+        immune_clear = False
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
-            value, notes, kind, j, ran = None, [], None, None, None
+            value, notes, kind, j, ran, components = None, [], None, None, None, None
         else:
-            value, notes, kind, j, ran = self._predict(a, t, multiplier, source, judgment)
+            value, notes, kind, j, ran, components = self._predict(a, t, multiplier, source, judgment)
             # 免疫之力：攻击无法格挡时消耗倍率×200 点换本段免疫，在本段免疫伤害检查前获得状态。
             # 刷关战报中带免疫之力且格挡之力充足的女帝只出现格挡、从未出现免疫，所以能格挡时不触发。
             immune_cost = round(multiplier * 200)
@@ -687,34 +782,36 @@ class Engine(object):
                             "cost": immune_cost, "source": "免疫之力"})
             if no_block and j is not None and not j["injected"]:
                 j["block"] = False
+            fixed = self.statuses.get_all(actor_uid, "固伤提升")
+            whole = self.statuses.get_all(actor_uid, "全伤提升")
+            instant = self.statuses.get(actor_uid, "瞬杀")
+            reduction = self.statuses.get_all(target_uid, "固伤降低")
+            solid = self.statuses.get(target_uid, "坚固防御")
+            if components is not None:
+                fixed_up = components["fixed_up"]
+                whole_up = components["whole_up"]
+                instant_up = components["instant_up"]
+                fixed_down = components["fixed_down"]
+                solid_down = components["solid_down"]
             if value is not None:
                 # 词条里的「攻击伤害倍率 × ARG」按百分数倍率取（200% 技能取 200）：对照战报中
                 # [固伤提升·5000] 在 200% 技能上正好多出 1,000,000，且格挡时不减半（见 RULE_STATUS「固伤与全伤」）
-                percent = multiplier * 100
                 # 同名不同数值的固伤/全伤各自保存（status.VALUE_KEYED），这里逐份相加
-                fixed = self.statuses.get_all(actor_uid, "固伤提升")
                 if fixed:                        # 固伤提升：伤害增加「攻击倍率(百分数) × ARG」
-                    extra = percent * sum((s.params.get("value") or 0) * s.stacks for s in fixed)
-                    value, notes = value + extra, list(notes) + ["固伤提升 %s" % extra]
-                whole = self.statuses.get_all(actor_uid, "全伤提升")
+                    value, notes = value + fixed_up, list(notes) + ["固伤提升 %s" % fixed_up]
                 if whole:                        # 全伤提升：伤害增加「攻击倍率(百分数) × ARG」，不受暴击、格挡影响
-                    extra = percent * sum((s.params.get("value") or 0) * s.stacks for s in whole)
-                    value, notes = value + extra, list(notes) + ["全伤提升 %s" % extra]
-                instant = self.statuses.get(actor_uid, "瞬杀")
+                    value, notes = value + whole_up, list(notes) + ["全伤提升 %s" % whole_up]
                 if instant is not None:
-                    extra = instant.params.get("value", 3999999)   # 官方词条：攻击伤害提升 3999999 点固定值
-                    value, notes = value + extra, list(notes) + ["瞬杀固伤提升 %s" % extra]
+                    value, notes = value + instant_up, list(notes) + ["瞬杀固伤提升 %s" % instant_up]
                     self.consume_status(actor_uid, "瞬杀", source)
-                reduction = self.statuses.get_all(target_uid, "固伤降低")
                 if reduction:
-                    amount = percent * sum((s.params.get("value") or 0) * s.stacks for s in reduction)
-                    value, notes = max(0, value - amount), list(notes) + ["固伤降低 %s" % amount]
-                solid = self.statuses.get(target_uid, "坚固防御")
+                    value, notes = max(0, value - fixed_down), list(notes) + ["固伤降低 %s" % fixed_down]
                 if solid is not None:
-                    amount = solid.params.get("value", 0)
-                    value, notes = max(0, value - amount), list(notes) + ["坚固防御降低定值伤害 %s" % amount]
+                    value, notes = max(0, value - solid_down), list(notes) + [
+                        "坚固防御降低定值伤害 %s" % solid_down]
                 if self.statuses.has(target_uid, "免疫") and not power:
                     value, notes = 0, list(notes) + ["免疫攻击伤害"]
+                    immune_clear = True
         if j is None:
             j = dict(judgment or {"critical": False, "block": False}, injected=judgment is not None)
             if power:
@@ -734,6 +831,9 @@ class Engine(object):
             j["block"] = False
         if value is None and applied_value is None:
             return None
+        if components is not None:
+            components["critical"], components["block"], components["immune"] = (
+                j["critical"], j["block"], immune_clear)
         # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
         self.fire("受击", actor=a, target=t)
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
@@ -741,7 +841,7 @@ class Engine(object):
         dealt = value if applied_value is None else applied_value
         self._apply_damage(a, t, dealt, source, {"predicted": value, "critical": j["critical"], "block": j["block"],
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
-                                                 "range": ran, "damage_type": "直接"})
+                                                 "range": ran, "damage_type": "直接", "components": components})
         self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
         self.fire("受击后", actor=a, target=t, event_damage=dealt)
         self._check_end()

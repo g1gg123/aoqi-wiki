@@ -197,6 +197,7 @@ def replay(battle_input, battle, plugins, handlers=None):
     inp.setdefault("scene", {})["stop_on_unsupported"] = False
     eng = Engine(inp, plugins, handlers=handlers)
     eng.halt_on_end = False
+    unit_specs = {unit["uid"]: unit for unit in eng.input["units"]}
     checks = {key: _Check(key, name) for key, name in CHECKS}
 
     def observe_block(actor, target, cost, points, expected, power, no_block):
@@ -214,7 +215,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                         block_power=points, cost=cost)
 
     eng.block_observer = observe_block
-    unexplained, diagnostics = [], []
+    unexplained, diagnostics, damage_samples = [], [], []
     current_round, turns, prev_side, window = None, {}, None, None
     eng.begin()
     for rec in battle.get("actions") or []:
@@ -341,7 +342,8 @@ def replay(battle_input, battle, plugins, handlers=None):
             pred = pick_single(u.slot, enemies)
             checks["target"].check(pred == hits[0]["uid"], ctx, hits[0]["uid"], pred)
         log_start = len(eng.log)
-        if not u.alive:
+        executed = u.alive
+        if not executed:
             diagnostics.append("%s：出手者 %s 在同步状态下已死亡，本条不执行" % (where, actor))
             predicted_hits = []
         else:
@@ -351,21 +353,62 @@ def replay(battle_input, battle, plugins, handlers=None):
                                          extra=extra_kind)
         dkey = "damage_single" if len(hits) == 1 else "damage_multi"
         ranges = _damage_ranges(eng, log_start)
+        damage_events = [e for e in eng.log[log_start:]
+                         if e.get("type") == "伤害" and e.get("damage_type") == "直接"]
         for i, h in enumerate(hits):
             p = predicted_hits[i] if i < len(predicted_hits) else None
+            skip_reason = None
             if h["capped"] is not None:
-                checks[dkey].skip("%s（只能当下限）" % h["capped"])
+                skip_reason = "%s（只能当下限）" % h["capped"]
             elif kind == "other" and not in_book:
-                checks[dkey].skip("其他技能")
+                skip_reason = "其他技能"
             elif skill["multiplier"] is None:
-                checks[dkey].skip("技能倍率未知")
+                skip_reason = "技能倍率未知"
             elif p is None:
-                checks[dkey].skip("缺少面板")
+                skip_reason = "缺少面板"
             else:
                 checks[dkey].check(p == h["value"], ctx, h["value"], p, target=h["uid"],
                                    critical=h["critical"], block=h["block"],
                                    ratio=round(h["value"] / p, 4) if p else None,
                                    range=ranges[i] if i < len(ranges) else None)
+            if skip_reason is not None:
+                checks[dkey].skip(skip_reason)
+            if not executed:
+                continue
+            event = damage_events[i] if i < len(damage_events) else None
+            pair_reason = None
+            if event is None:
+                pair_reason = "未找到对应伤害事件"
+            elif event.get("target") != h["uid"]:
+                pair_reason = "事件目标不一致"
+                event = None
+            sample_skip = skip_reason
+            if pair_reason is not None:
+                sample_skip = "%s；%s" % (sample_skip, pair_reason) if sample_skip else pair_reason
+            actor_spec = unit_specs.get(actor)
+            target_spec = unit_specs.get(h["uid"])
+            damage_samples.append({
+                "battle_id": battle.get("battle_id"),
+                "action_index": rec.get("index"),
+                "round": rec.get("reported_round_number"),
+                "actor": actor,
+                "actor_race": actor_spec.get("race_id") if actor_spec else None,
+                "actor_name": actor_spec.get("name") if actor_spec else None,
+                "target": h["uid"],
+                "target_race": target_spec.get("race_id") if target_spec else None,
+                "target_name": target_spec.get("name") if target_spec else None,
+                "skill_id": sid,
+                "skill_kind": kind,
+                "regular": regular,
+                "hits_in_action": len(hits),
+                "actual": h["value"],
+                "critical": h["critical"],
+                "block": h["block"],
+                "capped": h["capped"],
+                "predicted": event.get("predicted") if event is not None else None,
+                "skip": sample_skip,
+                "components": event.get("components") if event is not None else None,
+            })
         cn = (rec.get("raw") or {}).get("cn") or {}
         window = (dict(ctx), _shield_gains(rec), log_start)
         actual_v = _num(cn.get("avg"))
@@ -394,6 +437,7 @@ def replay(battle_input, battle, plugins, handlers=None):
     _close_shield_window(eng, window, checks["shield"])
     return {"status": "诊断（对照模式）", "battle_id": battle.get("battle_id"),
             "checks": [checks[k].result() for k, _ in CHECKS],
+            "damage_samples": damage_samples,
             "unexplained_queue_changes": unexplained[:MAX_DIFFS], "unexplained_count": len(unexplained),
             "diagnostics": diagnostics, "unsupported_count": len(eng.unsupported_list),
             "team_speeds": battle.get("team_speeds"), "log": eng.log}

@@ -248,14 +248,21 @@ def cmd_replay(a):
         raise ValueError("--input 与 --inspection 必须成对给出（现在 %d 个对 %d 个）" % (len(inputs), len(inspections)))
     pairs = [(_read_json(i), load_battle(s, a.battle), i, s) for i, s in zip(inputs, inspections)]
     plugins = load_dir(a.plugins)
-    out, results = Path(a.out), []
+    out, results, merged_samples = Path(a.out), [], []
     for n, (inp, battle, ipath, spath) in enumerate(pairs, 1):
         r = replay(inp, battle, plugins)
         r["input"], r["inspection"] = ipath, spath
         name = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(battle.get("battle_id") or "battle"))
         target = out if len(pairs) == 1 else out / ("%d-%s" % (n, name))
         _write(target, {"replay.json": _dump(r), "replay.txt": replay_text(r)})
+        for sample in r["damage_samples"]:
+            item = dict(sample)
+            if len(pairs) > 1:
+                item["replay_dir"] = target.name
+            merged_samples.append(item)
         results.append(r)
+    lines = [json.dumps(item, ensure_ascii=False, default=str) for item in merged_samples]
+    _write(out, {"damage-samples.jsonl": "".join(line + "\n" for line in lines)})
     if len(results) > 1:
         s = summarize(results)
         _write(out, {"replay-summary.json": _dump(s), "replay-summary.txt": summary_text(s)})
