@@ -48,6 +48,16 @@ def test_from_report_scene_preset(tmp_path, monkeypatch, capsys):
     assert "警告：原有警告" in output and "待验证" in output
 
 
+def test_from_report_accepts_repeated_element_skill_arguments(tmp_path, monkeypatch):
+    captured = {}
+    monkeypatch.setattr(app, "Downloader", lambda _cache: object())
+    monkeypatch.setattr(app, "cmd_from_report", lambda args, _downloader: captured.update(vars(args)) or 0)
+    assert app.main(["from-report", "--inspection", str(tmp_path / "inspection.json"),
+                     "--out", str(tmp_path / "input.json"), "--element-skill", "507006",
+                     "--element-skill", "506909"]) == 0
+    assert captured["element_skill"] == [507006, 506909]
+
+
 def test_unknown_preset_without_network(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(app, "fetch_all", no_network)
     assert app.main(["from-report", "--inspection", inspection_file(tmp_path),
