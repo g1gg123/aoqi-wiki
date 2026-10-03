@@ -12,10 +12,14 @@ DEFAULT_RULES = {
     "normal_gain": 50,           # 普攻后自身气势增加（待研究）
     "crit_factor": 1.96,         # 暴击倍率（近似，实测约 1.96 并另有常数项）
     "block_factor": 0.5,         # 格挡倍率（近似）
+    "block_mode": "power",       # power 消耗格挡之力 / chance 概率判定
     "combo_trigger": "self",     # 连携储备的触发：self 持有者自己出手后 / ally 己方任一精灵出手后（待验证）
 }
 
 RULE_STATUS = {
+    "破击率": "文档确认（官方属性说明）：攻击伤害增加破击率 × 倍率 × 1100，不受暴击、格挡影响；毁灭伤害部分未建模",
+    "格挡之力": "文档确认（官方属性说明）：开战获得 floor(格挡率 × 600) 点，消耗按倍率 × 100 点；是否自动消耗待验证",
+    "暴击率阈值": "文档确认（官方属性说明）：按开战面板判断，双方完整回合合计第 10、20 次结束后只给存活单位增加 20%；计数方式与存活限制待验证",
     "战斗狂潮": "已验证（1 场时序：额外回合后保留，下一个非额外完整回合归己方）",
     "通灵": "已验证（14 场：完整回合末触发、消耗全部、额外完整回合、形态整场持续）；双方同时满足的先后待验证",
     "暴伤提升": "待验证（加到暴击倍率）",
@@ -46,7 +50,7 @@ RULE_STATUS = {
 }
 
 _CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "target": ("front_same_row",),
-            "combo_trigger": ("self", "ally")}
+            "combo_trigger": ("self", "ally"), "block_mode": ("power", "chance")}
 
 _NUMERIC = ("ult_threshold", "ult_cost", "normal_gain", "crit_factor", "block_factor")
 

@@ -73,7 +73,8 @@ class UnitState(object):
 
 
 class Engine(object):
-    def __init__(self, battle_input, plugins, judge=None, max_events=MAX_EVENTS, handlers=None, scene_handlers=None):
+    def __init__(self, battle_input, plugins, judge=None, max_events=MAX_EVENTS, handlers=None, scene_handlers=None,
+                 block_observer=None):
         self.input, self.warnings = normalize_input(battle_input)
         scene = self.input["scene"]
         self.rules = merge_rules(scene["rules"])
@@ -98,6 +99,9 @@ class Engine(object):
         for u in self.units.values():
             u.status_mods = (lambda uid: lambda: status_mods(self.statuses.all(uid)))(u.uid)
         self.unit_counters = defaultdict(int)     # (uid, 名称) → 计数：战意、龙魂等
+        self.block_observer = block_observer      # 重放读取扣除前的格挡之力；默认不收集
+        self.crit_threshold_units = set()
+        self.complete_turns = 0                   # 双方完整回合合计
         self._in_start = False                    # 正在执行开战钩子（见 _snapshot_hold）
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
@@ -228,6 +232,11 @@ class Engine(object):
     def begin(self):
         self._emit({"type": "开战"})
         self._refill_powers()
+        self.crit_threshold_units = {u.uid for u in self.units.values() if (u.panel.get("暴击率") or 0) >= 1.5}
+        for u in self.units.values():
+            points = math.floor((u.panel.get("格挡率") or 0) * 600)
+            if points > 0:
+                self.add_counter(u.uid, "格挡之力", points, "格挡率")
         for team in (0, 1):
             dragons = [u for u in self.units.values() if u.team == team and "龙尊" in u.tags]
             if all(isinstance(u.spec.get("power_max"), (int, float))
@@ -271,6 +280,11 @@ class Engine(object):
         """一方的一个完整回合结束：结束钩子 → 所有结束钩子结算后的钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
         self.fire("完整回合结束", event_team=side)
         self.fire("完整回合结束后", event_team=side)
+        self.complete_turns += 1
+        if self.complete_turns in (10, 20):
+            for uid in sorted(self.crit_threshold_units):
+                if self.units[uid].alive:
+                    self.add_bonus(uid, "暴击率", 0.2, "flat", "暴击率阈值")
         for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
             if u.team == side:
                 self._tick(u.uid, "完整回合")
@@ -466,6 +480,8 @@ class Engine(object):
         power = self.statuses.has(a.uid, "终湮灵力")
         if power:
             j["block"] = False
+        elif self.rules["block_mode"] == "power" and not j["injected"]:
+            j["block"] = self.counter(t.uid, "格挡之力") >= round(multiplier * 100)
         value, notes = hit_damage(stats_a[akey], defense, multiplier, a.mod("伤害提升"), t.mod("受伤减少"),
                                   j["critical"], j["block"], self.rules, crit_bonus=a.mod("暴伤提升"))
         if power:
@@ -491,6 +507,10 @@ class Engine(object):
                 if whole is not None:            # 全伤提升：伤害增加「攻击倍率 × ARG」，不受暴击、格挡影响
                     extra = multiplier * whole.params.get("value", 0)
                     value, notes = value + extra, list(notes) + ["全伤提升 %s" % extra]
+                break_rate = a.panel.get("破击率") or 0
+                if break_rate > 0:
+                    extra = break_rate * multiplier * 1100
+                    value, notes = value + extra, list(notes) + ["破击率加伤 %s" % extra]
                 instant = self.statuses.get(actor_uid, "瞬杀")
                 if instant is not None:
                     extra = instant.params.get("value", 3999999)   # 官方词条：攻击伤害提升 3999999 点固定值
@@ -506,14 +526,23 @@ class Engine(object):
                     value, notes = max(0, value - amount), list(notes) + ["坚固防御降低定值伤害 %s" % amount]
                 if self.statuses.has(target_uid, "免疫") and not power:
                     value, notes = 0, list(notes) + ["免疫攻击伤害"]
-        if value is None and applied_value is None:
-            return None
         if j is None:
             j = dict(judgment or {"critical": False, "block": False}, injected=judgment is not None)
             if power:
                 notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
+        # 预测不扣资源；每段实际受击在此收集判定并且只扣一次。
+        points = self.counter(target_uid, "格挡之力")
+        cost = round(multiplier * 100) if multiplier is not None else None
+        if self.block_observer is not None and j["injected"]:
+            reported = judgment if judgment is not None else j
+            self.block_observer(a, t, cost, points, reported["block"], power)
+        if self.rules["block_mode"] == "power" and not power and cost is not None and j["block"]:
+            n = min(points, cost) if j["injected"] else cost
+            self.add_counter(target_uid, "格挡之力", -n, "格挡")
         if power:
             j["block"] = False
+        if value is None and applied_value is None:
+            return None
         # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
         self.fire("受击", actor=a, target=t)
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡

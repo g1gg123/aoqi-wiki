@@ -67,7 +67,6 @@ def test_multiple_segments_and_selectors():
 
 @pytest.mark.parametrize("clause", [
     "出手后，若自身拥有[连携]，则获得2点通灵之魂",            # 条件
-    "出手后，获得400点[格挡之力]",                           # 未建模的资源
     "出手后，获得[热血焚火]",                                # 不认识的状态
     "出手前，令目标获得[灵力枷锁]",                          # 出手前没有目标
     "出手后，获得[免疫]（持续1次攻击）",                      # 不支持的持续方式
@@ -83,6 +82,14 @@ def test_multiple_segments_and_selectors():
 ])
 def test_rejected(clause):
     assert tr(clause) is None
+
+
+def test_gain_block_power():
+    assert only(tr("出手后，获得400点[格挡之力]"))["do"] == [
+        {"effect": "改计数", "name": "格挡之力", "value": 400}]
+    assert only(tr("出手后，获得400点[格挡之力]（可触发3次）"))["limit"] == {"per_battle": 3}
+    for note in ("持续1次受击", "可叠加", "需消耗目标100点[强化之力]，否则失效"):
+        assert tr("出手后，获得400点[格挡之力]（%s）" % note) is None
 
 
 def test_after_action_vigour_survives_ultimate_reset():

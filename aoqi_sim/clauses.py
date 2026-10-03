@@ -157,6 +157,9 @@ def _object(obj, selector, notes):
         return _status_effect(name, arg, charges, notes, selector)
     if any(k != "limit" for k, _ in notes):
         raise _Reject("说明不适用于 %s" % obj)
+    m = re.match(r"^(\d+)点\[格挡之力\]$", obj)
+    if m:
+        return {"effect": "改计数", "name": "格挡之力", "value": int(m.group(1))}
     m = _VIGOUR.match(obj)
     if m:
         return {"effect": "改气势", "value": int(m.group(1) or m.group(2))}

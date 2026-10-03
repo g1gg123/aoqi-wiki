@@ -15,7 +15,7 @@ from .rules.target import pick_single
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
           ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"), ("vigour", "气势"),
-          ("extra_action", "额外出手"), ("shield", "灵盾获得"))
+          ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"))
 MAX_DIFFS = 20
 
 
@@ -176,6 +176,22 @@ def replay(battle_input, battle, plugins, handlers=None):
     eng = Engine(inp, plugins, handlers=handlers)
     eng.halt_on_end = False
     checks = {key: _Check(key, name) for key, name in CHECKS}
+
+    def observe_block(actor, target, cost, points, expected, power):
+        """每段攻击扣点前比较资源判定与战报，不改变战斗结果。"""
+        check = checks["block_power"]
+        if eng.rules["block_mode"] != "power":
+            check.skip("格挡模式不是 power")
+        elif power:
+            check.skip("终湮灵力")
+        elif cost is None:
+            check.skip("倍率未知")
+        else:
+            predicted = points >= cost
+            check.check(predicted == expected, dict(ctx, unit=target.uid), expected, predicted,
+                        block_power=points, cost=cost)
+
+    eng.block_observer = observe_block
     unexplained, diagnostics = [], []
     current_round, turns, prev_side, window = None, {}, None, None
     eng.begin()

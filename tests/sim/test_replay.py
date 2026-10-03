@@ -42,6 +42,36 @@ def by_key(result):
     return {c["key"]: c for c in result["checks"]}
 
 
+def test_block_power_matches_and_differences_before_each_hit():
+    us = units()
+    us[-1]["panel"]["格挡率"] = 0.2
+    r = rec(1, (0, 1), 101, [((1, 2), 250, 999750), ((1, 2), 250, 999500)])
+    for t in r["targets"]:
+        t["block"] = True
+    out = replay(make_input(us), battle([r]), {})
+    c = by_key(out)["block_power"]
+    assert (c["checked"], c["matched"]) == (2, 1)
+    d = c["differences"][0]
+    assert (d["unit"], d["expected"], d["predicted"], d["block_power"], d["cost"]) == ("1:2", True, False, 20, 100)
+    assert "格挡判定" in replay_text(out)
+    assert "格挡判定" in summary_text(summarize([out]))
+
+
+def test_block_power_skips_modes_unknown_multiplier_and_zhongyan():
+    r = rec(1, (0, 1), 999, [((1, 2), 50, 999950)])
+    c = by_key(replay(make_input(units()), battle([r]), {}))["block_power"]
+    assert c["skipped"] == {"倍率未知": 1}
+    c = by_key(replay(make_input(units(), rules={"block_mode": "chance"}), battle([r]), {}))["block_power"]
+    assert c["skipped"] == {"格挡模式不是 power": 1}
+    p = load_plugin({"id": "power", "name": "终湮", "status": "待验证", "triggers": [
+        {"when": "开战", "target": "自身", "do": [{"effect": "加状态", "name": "终湮灵力"}]}]})
+    us = units()
+    us[0]["plugins"] = ["power"]
+    r["skill_id"] = 101
+    c = by_key(replay(make_input(us), battle([r]), {"power": p}))["block_power"]
+    assert c["skipped"] == {"终湮灵力": 1}
+
+
 def test_all_modules_match_on_a_consistent_battle():
     out = replay(make_input(units()), battle(good_records()), {})
     c = by_key(out)
