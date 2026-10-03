@@ -55,6 +55,16 @@ def _num(v):
         return None
 
 
+def _sum_num(v):
+    """把逗号分隔的数值逐项相加；缺失或任一项无效时返回 None。"""
+    if v is None or v == "":
+        return None
+    try:
+        return sum(float(part.strip()) for part in str(v).split(","))
+    except (TypeError, ValueError):
+        return None
+
+
 def _queues(rec):
     """queue_after → {阵营: [uid]}；缺字段或队伍对应未知时返回 None。"""
     qa = rec.get("queue_after")
@@ -98,9 +108,16 @@ def _hits(rec, eng, diagnostics, where):
         if uid not in eng.units:
             diagnostics.append("%s：伤害目标 %s 不在输入中，这段伤害不执行" % (where, uid))
             continue
-        value = -((_num(tn.get("att_hps")) or 0) + (_num(tn.get("att_shps")) or 0))
+        hp_damage = _sum_num(tn.get("att_hps"))
+        shield_damage = _sum_num(tn.get("att_shps"))
+        value = -((hp_damage or 0) + (shield_damage or 0))
+        capped = None
+        if (hp_damage == 0 and shield_damage not in (None, 0) and _num(tn.get("ashp")) == 0):
+            capped = "灵盾破碎无溢出"
+        elif hp_damage is not None and hp_damage < 0 and _num(tn.get("ahp")) == 0:
+            capped = "击杀截断"
         out.append({"uid": uid, "value": int(round(value)), "critical": bool(t.get("critical")),
-                    "block": bool(t.get("block"))})
+                    "block": bool(t.get("block")), "capped": capped})
     return out
 
 
@@ -336,7 +353,9 @@ def replay(battle_input, battle, plugins, handlers=None):
         ranges = _damage_ranges(eng, log_start)
         for i, h in enumerate(hits):
             p = predicted_hits[i] if i < len(predicted_hits) else None
-            if kind == "other" and not in_book:
+            if h["capped"] is not None:
+                checks[dkey].skip("%s（只能当下限）" % h["capped"])
+            elif kind == "other" and not in_book:
                 checks[dkey].skip("其他技能")
             elif skill["multiplier"] is None:
                 checks[dkey].skip("技能倍率未知")

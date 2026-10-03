@@ -45,7 +45,9 @@ def build(plugins, mine=None, theirs=(), enemies=1, rules=None, jobs=None, eleme
         if elements:
             foe["element"] = elements[1]
         foes.append(foe)
-    eng = Engine(make_input([ours] + foes, max_rounds=1, rules=rules or {}, seed=0), dict(plugins))
+    active_rules = dict(rules or {})
+    active_rules.setdefault("restraint", "off")
+    eng = Engine(make_input([ours] + foes, max_rounds=1, rules=active_rules, seed=0), dict(plugins))
     eng.halt_on_end = False
     eng.begin()
     return eng
@@ -79,7 +81,8 @@ def build_pair(plugins, carrier_element=None, mate_element=None, carrier_job=Non
     carrier["element"], mate["element"] = carrier_element, mate_element
     carrier["job"], mate["job"] = carrier_job, mate_job
     foe = make_unit(1, 3, 0, hp=10 ** 6, pa=100, ma=50, pd=50, md=50)
-    eng = Engine(make_input([carrier, mate, foe], max_rounds=1, seed=0), dict(plugins))
+    eng = Engine(make_input([carrier, mate, foe], max_rounds=1, rules={"restraint": "off"}, seed=0),
+                 dict(plugins))
     eng.halt_on_end = False
     eng.begin()
     return eng

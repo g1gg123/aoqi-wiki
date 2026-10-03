@@ -116,6 +116,24 @@ def _panel_keys(panel):
     return {k: panel[k] for k in PANEL_KEYS if k in panel}
 
 
+def _dictionary_element(src, race_id):
+    pet = (src.get("dictionary") or {}).get(str(race_id)) or {}
+    element = pet.get("attributes")
+    return None if element in (None, "", "0", 0) else element
+
+
+def _stage_defense_plugin(uid, amount):
+    """关卡 40130：开战时把固定双防降低落到单位状态。"""
+    plugin_id = "stage:40130:%s" % uid
+    return {"id": plugin_id, "plugin": {
+        "id": plugin_id, "name": "关卡双防降低定值", "status": "待验证",
+        "triggers": [{"when": "开战", "target": "自身", "do": [
+            {"effect": "属性加成", "stat": "超物防", "value": -amount},
+            {"effect": "属性加成", "stat": "超魔防", "value": -amount},
+        ]}],
+    }}
+
+
 def _scene(scene):
     sc = copy.deepcopy(DEFAULT_SCENE)
     sc.update(scene or {})
@@ -183,6 +201,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             warnings.append("队 %d 单位 %s（%s）没有面板，涉及它的伤害将标记为不支持" % (team, fid, f.get("name")))
         unit = {
             "uid": uid_of(team, fid), "team": team, "fighter_id": fid, "race_id": f.get("race_id"),
+            "element": raw.get("attr") or None,
             "name": f.get("name") or "", "slot": slot_from_xy(f["position"]["x"], f["position"]["y"]),
             "panel": panel,
             "skills": {"normal": skill_entry(src, raw.get("nskill")), "ultimate": skill_entry(src, raw.get("uskills"))},
@@ -190,6 +209,10 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             "initial": {"max_hp": f.get("max_hp"), "hp": f.get("hp"), "vigour": f.get("vigour"),
                         "shield": raw.get("shp") or 0},
         }
+        if team == 1 and fid in enemies:
+            reduction = (enemies[fid].get("stage") or {}).get("双防降低定值")
+            if reduction:
+                unit["plugins"].append(_stage_defense_plugin(unit["uid"], reduction))
         catalog_ids = (unit["skills"]["normal"]["id"], unit["skills"]["ultimate"]["id"])
         unit["skill_book"] = {k: v for k, v in book.get(unit["uid"], {}).items() if int(k) not in catalog_ids}
         if record is not None:
@@ -203,7 +226,9 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     heroes = {"0": None, "1": None}
     for team, sid in team_heroes(battle).items():
         heroes[str(team)] = hero_entry(src, sid)
-    return {"version": 1, "units": units, "heroes": heroes, "scene": _scene(scene),
+    battle_scene = _scene(scene)
+    battle_scene["restraint"] = src.get("restraint")
+    return {"version": 1, "units": units, "heroes": heroes, "scene": battle_scene,
             "sources": {"kind": "report", "battle_id": battle.get("battle_id"), "formation_id": formation_id,
                         "note": "战报不含契约/召唤/神使关系，同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}, warnings
@@ -253,7 +278,8 @@ def _roster_unit(src, pet, slot, warnings):
     panel = {k: pet.get(v) for k, v in PANEL_FROM_ROSTER.items()}
     panel["起始气势"] = props.get("起始气势", 0.0)
     unit = {"uid": uid_of(0, pet["instance_id"]), "team": 0, "fighter_id": pet["instance_id"],
-            "race_id": pet["race_id"], "name": pet.get("name") or "", "slot": slot, "panel": panel,
+            "race_id": pet["race_id"], "element": _dictionary_element(src, pet["race_id"]),
+            "name": pet.get("name") or "", "slot": slot, "panel": panel,
             "skills": {"normal": skill_entry(src, raw.get("ns")), "ultimate": skill_entry(src, raw.get("us"))},
             "relation": None, "plugins": [], "tags": [], "initial": None}
     power_max = _number(pet.get("power_max"))
@@ -324,9 +350,14 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     sc_part = decoded.get("sc") or {}
     hero_sid = (sc_part.get("h") or {}).get("i")
     enemy = [copy.deepcopy(u) for u in lineup["units"]]
+    for unit in enemy:
+        if "element" not in unit:
+            unit["element"] = _dictionary_element(src, unit.get("race_id"))
     unmodeled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
+    battle_scene = _scene(scene)
+    battle_scene["restraint"] = src.get("restraint")
     return {"version": 1, "units": units + enemy,
             "heroes": {"0": hero_entry(src, hero_sid), "1": copy.deepcopy(lineup.get("hero"))},
-            "scene": _scene(scene),
+            "scene": battle_scene,
             "sources": {"kind": "formation_code", "formation_index": decoded.get("i"), "extra": sc_part.get("p"),
                         "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled}}, warnings

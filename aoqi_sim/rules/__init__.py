@@ -16,6 +16,7 @@ DEFAULT_RULES = {
     "combo_trigger": "self",     # 连携储备的触发：self 持有者自己出手后 / ally 己方任一精灵出手后（待验证）
     "crit_bonus_mode": "add",    # 暴伤提升并入暴击倍率的方式：add 加算 / mul 乘算（待验证）
     "random_up_mode": "add",     # 随机增伤的合并方式：add 并入伤害提升 / mul 独立乘区（待验证）
+    "restraint": "mul",          # 属性克制：mul 独立乘区 / off 不计克制
 }
 
 RULE_STATUS = {
@@ -39,6 +40,7 @@ RULE_STATUS = {
     "场景处理器": "关卡规则用阵营处理器实现",
     "开战生命": "已验证",
     "伤害公式": "部分验证（减法、攻防同系数、增减伤加法已确认）",
+    "属性克制": "部分验证（灵初路因加德 7 场：系数 1.0/1.5 两组修正后偏差一致，为独立乘区）；破击、固伤、全伤加伤是否受克制，逆克制减免类效果、战斗中改属性待验证",
     "暴击": "近似",
     "格挡": "近似",
     "出手顺序": "部分验证（2 种阵容配置：队列按格子编号；一回合多次行动、中途出队与额外回合待研究）",
@@ -60,7 +62,8 @@ RULE_STATUS = {
 
 _CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "target": ("front_same_row",),
             "combo_trigger": ("self", "ally"), "block_mode": ("power", "chance"),
-            "crit_bonus_mode": ("add", "mul"), "random_up_mode": ("add", "mul")}
+            "crit_bonus_mode": ("add", "mul"), "random_up_mode": ("add", "mul"),
+            "restraint": ("mul", "off")}
 
 _NUMERIC = ("ult_threshold", "ult_cost", "normal_gain", "crit_factor", "block_factor")
 

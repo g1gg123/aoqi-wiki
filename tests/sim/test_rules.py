@@ -18,11 +18,14 @@ class U(object):
 
 def test_merge_rules_validates():
     assert merge_rules({"order": "speed"})["order"] == "speed"
+    assert merge_rules(None)["restraint"] == "mul" and merge_rules({"restraint": "off"})["restraint"] == "off"
     assert merge_rules(None) == DEFAULT_RULES and RULE_STATUS["开战生命"] == "已验证"
     with pytest.raises(InputError, match=re.escape("未知规则项")):
         merge_rules({"顺序": 1})
     with pytest.raises(InputError, match=re.escape("order")):
         merge_rules({"order": "random"})
+    with pytest.raises(InputError, match=re.escape("restraint")):
+        merge_rules({"restraint": "add"})
 
 
 def test_side_order_and_first_side():
@@ -74,6 +77,12 @@ def test_hit_damage_subtractive_and_approximations():
     value, notes = hit_damage(600, 100, 1.0, 0, 0, True, True, DEFAULT_RULES)
     assert value == int(500 * 1.96 * 0.5) and notes == ["暴击倍率为近似值", "格挡倍率为近似值"]
     assert hit_damage(100, 600, 1.0, 0, 0, False, False, DEFAULT_RULES) == (0, ["攻击低于防御，按 0 计（待验证）"])
+
+
+def test_hit_damage_applies_restraint_before_final_rounding():
+    value, notes = hit_damage(601, 100, 1.0, 0.001, 0, False, False, DEFAULT_RULES, restraint=1.5)
+    assert value == 752
+    assert notes == ["属性克制 ×1.5"]
 
 
 @pytest.mark.parametrize("key,value", [

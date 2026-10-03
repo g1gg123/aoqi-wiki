@@ -55,6 +55,51 @@ def test_normalize_fills_defaults_and_keeps_input():
     assert warnings == [] and uid_of(1, 2) == "1:2"
 
 
+def test_element_normalizes_to_decimal_string_and_defaults_to_none():
+    data = base()
+    data["units"][0]["element"] = 21
+    data["units"][1]["element"] = "22"
+    out, _ = normalize_input(data)
+    assert [u["element"] for u in out["units"]] == ["21", "22"]
+    del data["units"][1]["element"]
+    out, _ = normalize_input(data)
+    assert out["units"][1]["element"] is None
+
+
+@pytest.mark.parametrize("value", [True, False, 1.5, ""])
+def test_element_rejects_bool_non_integer_and_empty_string(value):
+    data = base()
+    data["units"][0]["element"] = value
+    with pytest.raises(InputError, match=re.escape("units[0].element")):
+        normalize_input(data)
+
+
+def test_scene_restraint_validates_and_defaults_to_none():
+    data = base()
+    restraint = {"coeffs": {"21": {"22": 1.5}}, "weak": 0.8, "strong": 1.2}
+    data["scene"]["restraint"] = restraint
+    out, _ = normalize_input(data)
+    assert out["scene"]["restraint"] == restraint
+    del data["scene"]["restraint"]
+    out, _ = normalize_input(data)
+    assert out["scene"]["restraint"] is None
+
+
+@pytest.mark.parametrize("restraint", [
+    [], {"coeffs": [] , "weak": 0.8, "strong": 1.2},
+    {"coeffs": {21: {"22": 1.5}}, "weak": 0.8, "strong": 1.2},
+    {"coeffs": {"21": {"22": float("nan")}}, "weak": 0.8, "strong": 1.2},
+    {"coeffs": {"21": {"22": -0.1}}, "weak": 0.8, "strong": 1.2},
+    {"coeffs": {}, "weak": float("inf"), "strong": 1.2},
+    {"coeffs": {}, "weak": 0.8, "strong": True},
+])
+def test_scene_restraint_rejects_invalid_values(restraint):
+    data = base()
+    data["scene"]["restraint"] = restraint
+    with pytest.raises(InputError, match="scene.restraint"):
+        normalize_input(data)
+
+
 @pytest.mark.parametrize("mutate, message", [
     (lambda d: d.update(version=2), "version=1"),
     (lambda d: d["units"][0].pop("slot"), "units[0] 缺少 slot"),

@@ -10,7 +10,7 @@ def battle(contract=False):
     if contract:
         units.append(make_unit(0, 3, 0, relation={"kind": "契约", "owner": "0:1"}))
     eng = Engine(make_input(units, resources={"0": {}, "1": {"通灵之魂": {"value": 9}}},
-                            rules={"combo_trigger": "ally"}), {})
+                            rules={"combo_trigger": "ally", "restraint": "off"}), {})
     eng.begin()
     return eng
 
@@ -57,7 +57,8 @@ def test_contract_relation_is_owner_specific_and_carrying_survives_contract_deat
     other = make_unit(0, 2, 1)
     contract = make_unit(0, 3, 1, relation={"kind": "契约", "owner": "0:2"})
     summon = make_unit(0, 4, 0, relation={"kind": "召唤", "owner": "0:1"})
-    eng = Engine(make_input([owner, other, contract, summon, make_unit(1, 9, 0)]), {})
+    eng = Engine(make_input([owner, other, contract, summon, make_unit(1, 9, 0)],
+                            rules={"restraint": "off"}), {})
     eng.begin()
     eng.begin_round(1)
     assert not eng.statuses.has("0:3", "免疫")

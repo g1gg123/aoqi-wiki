@@ -4,7 +4,8 @@ import math
 from ..damage import damage
 
 
-def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critical, block, rules, *, crit_bonus=0.0):
+def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critical, block, rules, *,
+               crit_bonus=0.0, restraint=1.0):
     """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。
 
     暴伤提升怎么并入暴击倍率由规则 crit_bonus_mode 决定：add 是加算（现状），mul 是乘算。
@@ -14,6 +15,9 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
     if base < 0:
         base = 0.0
         notes.append("攻击低于防御，按 0 计（待验证）")
+    if restraint != 1:
+        base *= restraint
+        notes.append("属性克制 ×%s" % restraint)
     if critical:
         if rules["crit_bonus_mode"] == "mul":
             base *= rules["crit_factor"] * (1 + crit_bonus)

@@ -14,7 +14,7 @@ def _battle(hp=1000, normal=1.0, ultimate=2.0):
                       hp=hp, normal=normal, ultimate=ultimate)
     owner["skills"]["normal"]["id"] = NORMAL_ID
     owner["skills"]["ultimate"]["id"] = ULTIMATE_ID
-    eng = Engine(make_input([make_unit(0, 1, 0, hp=10 ** 7), owner]), {})
+    eng = Engine(make_input([make_unit(0, 1, 0, hp=10 ** 7), owner], rules={"restraint": "off"}), {})
     eng.halt_on_end = False                  # 逐个核对效果，不因全灭提前结束
     eng.begin()
     return eng, eng.units["1:9"]

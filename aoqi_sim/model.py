@@ -5,13 +5,13 @@ BattleInput 是纯 dict（便于 JSON 往返）：
   "version": 1,
   "units": [单位, ...],
   "heroes": {"0": 英雄技或 None, "1": 英雄技或 None},
-  "scene": {"seed", "max_rounds", "challenger", "plugins": {"0": [插件ID], "1": [...]},
+  "scene": {"seed", "max_rounds", "challenger", "restraint", "plugins": {"0": [插件ID], "1": [...]},
             "handlers": {"0": ["scene:<名>"], "1": [...]},
             "rules": {规则覆盖}, "lineup": "6+1" 等或 None, "resources": {"0": {名称: {"value", "max"}}},
             "stop_on_unsupported": 遇到未实现的机制是否立即中止（默认 false：记录并继续）},
   "sources": {来源说明，引擎不读取}
 }
-单位：{"uid", "team", "fighter_id", "race_id", "name", "slot", "panel", "skills", "skill_book",
+单位：{"uid", "team", "fighter_id", "race_id", "element", "name", "slot", "panel", "skills", "skill_book",
        "relation", "plugins", "handlers", "tags", "initial", "job"（整数、字符串或 None）, "base_hp"}
 base_hp：可选，手填的基础生命值上限（没有面板的单位用；面板生命优先）。
 skill_book：可选，默认 {}；以技能 ID 的十进制字符串为键，记录实际技能及倍率、次数、子句和 kind_hint。
@@ -30,7 +30,8 @@ RELATIONS = ("契约", "召唤", "神使")
 DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "pvp": False,
                  "plugins": {"0": [], "1": []},
                  "handlers": {"0": [], "1": []},
-                 "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}}, "stop_on_unsupported": False}
+                 "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}},
+                 "restraint": None, "stop_on_unsupported": False}
 _LINEUP = re.compile(r"^(\d)\+(\d)$")
 _HANDLER = re.compile(r"^handler:\d+$")
 
@@ -97,6 +98,11 @@ def _check_unit(u, where):
     for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None),
                          ("handlers", []), ("job", None), ("base_hp", None), ("skill_book", {})):
         u.setdefault(key, copy.deepcopy(default))
+    u.setdefault("element", None)
+    if u["element"] is not None:
+        if isinstance(u["element"], bool) or not isinstance(u["element"], (int, str)) or u["element"] == "":
+            raise InputError("%s.element 应为整数、非空字符串或 null" % where)
+        u["element"] = str(u["element"])
     if u["base_hp"] is not None and not (_num(u["base_hp"]) and u["base_hp"] > 0):
         raise InputError("%s.base_hp 应为正数或 null" % where)
     if u["job"] is not None and (isinstance(u["job"], bool) or not isinstance(u["job"], (int, str))):
@@ -258,7 +264,35 @@ def _check_scene(scene):
     if out["lineup"] is not None and not (isinstance(out["lineup"], str) and _LINEUP.match(out["lineup"])):
         raise InputError("scene.lineup 应为「主体数+关联数」，例如 6+1")
     out["resources"] = _team_map(out["resources"], "scene.resources", dict, _check_resource_dict)
+    out["restraint"] = _check_restraint(out["restraint"])
     return out
+
+
+def _check_restraint(value):
+    """scene.restraint：{coeffs: {攻方属性: {受击属性: 系数}}, weak, strong}。"""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"coeffs", "weak", "strong"}:
+        raise InputError("scene.restraint 应为包含 coeffs、weak、strong 的对象或 null")
+    coeffs = value["coeffs"]
+    if not isinstance(coeffs, dict):
+        raise InputError("scene.restraint.coeffs 应为对象")
+    out = {}
+    for attacker, targets in coeffs.items():
+        if not isinstance(attacker, str) or not isinstance(targets, dict):
+            raise InputError("scene.restraint.coeffs 的属性键应为字符串，值应为对象")
+        row = {}
+        for target, coefficient in targets.items():
+            if not isinstance(target, str):
+                raise InputError("scene.restraint.coeffs.%s 的受击属性键应为字符串" % attacker)
+            if not _num(coefficient) or coefficient < 0:
+                raise InputError("scene.restraint.coeffs.%s.%s 应为不小于 0 的有限数值" % (attacker, target))
+            row[target] = coefficient
+        out[attacker] = row
+    for key in ("weak", "strong"):
+        if not _num(value[key]) or value[key] < 0:
+            raise InputError("scene.restraint.%s 应为不小于 0 的有限数值" % key)
+    return {"coeffs": out, "weak": value["weak"], "strong": value["strong"]}
 
 
 def _check_scene_handlers(key, value):

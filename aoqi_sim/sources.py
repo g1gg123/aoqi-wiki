@@ -7,7 +7,8 @@
 import json
 
 from aoqi_client.avm import evaluate_cinit
-from aoqi_client.extract import _classes, create_param_names, extract_pets, extract_skills
+from aoqi_client.extract import (_classes, create_param_names, extract_pets, extract_restraint,
+                                 extract_skills)
 from aoqi_client.lingchu import clean_desc
 from aoqi_client.panel import (PanelError, compute_panel, panel_from_codes, parse_base_stats,
                                progression_props, sacred_plans, sacred_props, template_codes, template_key)
@@ -43,6 +44,7 @@ def load_sources(files):
     return {
         "dictionary": {str(p.get("raceId") or k): p for k, p in dictionary.items()},
         "skills": extract_skills(files["battleconfig"]),
+        "restraint": extract_restraint(files["battleconfig"]),
         "cfg": load_config(files),
         "base": parse_base_stats(blobs[PETDATA_XML].decode("utf-8", "replace"),
                                  class_constants(interfaces, "PetDataBaseStats")["PROPS"]),
