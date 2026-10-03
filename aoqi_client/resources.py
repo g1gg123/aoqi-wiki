@@ -24,6 +24,7 @@ NEEDED = {
     "petdataservice": "pet/petdataservice",
     "idealpetservice": "idealpet/idealpetservice",
     "configureformation": "configureformation/configureformation",
+    "arenav3service": "arenav3/arenav3service",
 }
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")

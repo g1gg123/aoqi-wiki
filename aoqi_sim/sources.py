@@ -5,6 +5,8 @@
 我方：背包导出的最终面板（已含养成，不能重复叠加），再叠加天命技、英雄技。
 """
 import json
+import logging
+import re
 
 from aoqi_client.avm import evaluate_cinit
 from aoqi_client.extract import (_classes, create_param_names, extract_pets, extract_restraint,
@@ -20,8 +22,9 @@ from .initial import (COMPANION_NAMES, companion_hp_rate, hero_bonus, initial_st
 
 KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate", "battleconfig",
         "petbadgeservice", "astrolabeservice", "stargodservice", "sacredequipmentservice",
-        "petdataservice", "idealpetservice", "configureformation")
+        "petdataservice", "idealpetservice", "configureformation", "arenav3service")
 PETDATA_XML = "mmo.pet.dataservice.PetDataService__xmlClass"
+_LOG = logging.getLogger(__name__)
 
 
 def class_constants(swf_bytes, name):
@@ -29,6 +32,42 @@ def class_constants(swf_bytes, name):
         if cname == name:
             return evaluate_cinit(abc, cl["cinit"])
     raise PanelError("资源中没有找到类 %s" % name)
+
+
+def _arena_adjust_sources(files):
+    """解析竞技场精灵平衡表；这是可选资源，缺失或解析失败时不影响其他来源。"""
+    if "arenav3service" not in files:
+        _LOG.warning("竞技场精灵平衡资源缺失，相关调整未装配")
+        return []
+    try:
+        rows = class_constants(files["arenav3service"], "ArenaV3PetAdjustConfig")["PET_ADJUST_CONFIG"]
+        if not isinstance(rows, list):
+            raise PanelError("PET_ADJUST_CONFIG 不是列表")
+        out = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise PanelError("PET_ADJUST_CONFIG 中存在无效档位")
+            name = str(row.get("tabName") or "")
+            desc = str(row.get("tabDesc") or "")
+            match = re.search(r"(\d+)万点", desc)
+            value = None
+            if match and "降低" in desc:
+                value = -int(match.group(1)) * 10000
+            elif match and "提升" in desc:
+                value = int(match.group(1)) * 10000
+
+            def pet_ids(raw):
+                if raw in (None, ""):
+                    return []
+                values = raw if isinstance(raw, list) else str(raw).split("#")
+                return [int(item) for item in values if str(item).strip()]
+
+            out.append({"name": name, "desc": desc, "attack": pet_ids(row.get("attackPetIds")),
+                        "defend": pet_ids(row.get("defendPetIds")), "value": value})
+        return out
+    except Exception as exc:
+        _LOG.warning("竞技场精灵平衡资源解析失败，相关调整未装配：%s", exc)
+        return []
 
 
 def load_sources(files):
@@ -41,6 +80,7 @@ def load_sources(files):
     if PETDATA_XML not in blobs:
         raise PanelError("PetDataService 中没有精灵基础数据")
     se = files["sacredequipmentservice"]
+    arena_adjust = _arena_adjust_sources(files)
     return {
         "dictionary": {str(p.get("raceId") or k): p for k, p in dictionary.items()},
         "skills": extract_skills(files["battleconfig"]),
@@ -54,6 +94,7 @@ def load_sources(files):
         "stage_plans": sacred_plans(class_constants(se, "SE_StageUpgradeConfig")["UPDAGE_STAGE_UPGRADE_PLANS"]),
         "ideals": class_constants(files["idealpetservice"], "IdealProductionContents"),
         "formations": class_constants(files["configureformation"], "ConfigureFormationDefines")["FORMATION_DATAS"],
+        "arena_adjust": arena_adjust,
     }
 
 

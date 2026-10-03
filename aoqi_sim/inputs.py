@@ -134,6 +134,112 @@ def _stage_defense_plugin(uid, amount):
     }}
 
 
+def _arena_adjust_plugin(uid, amount):
+    """竞技场精灵平衡调整：开战时给单位四项攻防属性增加定值。"""
+    plugin_id = "arena:adjust:%s" % uid
+    return {"id": plugin_id, "plugin": {
+        "id": plugin_id, "name": "竞技场平衡调整", "status": "待验证",
+        "triggers": [{"when": "开战", "target": "自身", "do": [
+            {"effect": "属性加成", "stat": "超物攻", "value": amount},
+            {"effect": "属性加成", "stat": "超魔攻", "value": amount},
+            {"effect": "属性加成", "stat": "超物防", "value": amount},
+            {"effect": "属性加成", "stat": "超魔防", "value": amount},
+        ]}],
+    }}
+
+
+def _arena_adjust_plugins(src, units, scene, warnings, battle=None):
+    """按 PVP 精灵名单生成开战插件；战报路径顺便与 bfs 开战状态核对。"""
+    if not scene.get("pvp"):
+        return []
+
+    source_tiers = src.get("arena_adjust") or []
+    dictionary_records = {}
+    for race_key, record in (src.get("dictionary") or {}).items():
+        if isinstance(record, dict):
+            normalized = dict(record)
+            normalized["raceId"] = race_key
+            dictionary_records[str(race_key)] = normalized
+    dictionary_info = race_info(dictionary_records)
+    members_by_team = {}
+    base_by_uid = {}
+    for unit in units:
+        team = int(unit["team"])
+        members_by_team.setdefault(team, []).append(unit)
+        try:
+            race_id = int(unit.get("race_id"))
+        except (TypeError, ValueError):
+            race_id = None
+        base_by_uid[unit["uid"]] = dictionary_info.get(race_id, {}).get("base", race_id)
+
+    amounts = {unit["uid"]: 0 for unit in units}
+    tier_names = {unit["uid"]: [] for unit in units}
+    challenger = int(scene.get("challenger", 0))
+    team_tiers = {"削弱", "加强"}
+    self_tiers = {"小幅削弱", "小幅加强"}
+    for tier in source_tiers:
+        name = tier.get("name") if isinstance(tier, dict) else None
+        desc = tier.get("desc", "") if isinstance(tier, dict) else ""
+        value = tier.get("value") if isinstance(tier, dict) else None
+        if value is None:
+            warnings.append("竞技场平衡调整「%s」的 tabDesc 无法解析，已跳过：%s" % (name or "未知档位", desc))
+            continue
+        if name not in team_tiers and name not in self_tiers:
+            warnings.append("竞技场平衡调整档位「%s」无法识别，已跳过" % (name or "未知档位"))
+            continue
+        try:
+            value = int(value)
+            attack_ids = set(int(race) for race in tier.get("attack") or [])
+            defend_ids = set(int(race) for race in tier.get("defend") or [])
+        except (TypeError, ValueError):
+            warnings.append("竞技场平衡调整「%s」的名单或数值无法解析，已跳过" % name)
+            continue
+
+        for team, members in members_by_team.items():
+            pet_ids = attack_ids if team == challenger else defend_ids
+            matching = [unit for unit in members if base_by_uid.get(unit["uid"]) in pet_ids]
+            if not matching:
+                continue
+            if name in team_tiers:
+                for unit in members:
+                    amounts[unit["uid"]] += value * len(matching)
+                    if name not in tier_names[unit["uid"]]:
+                        tier_names[unit["uid"]].append(name)
+            else:
+                for unit in matching:
+                    amounts[unit["uid"]] += value
+                    if name not in tier_names[unit["uid"]]:
+                        tier_names[unit["uid"]].append(name)
+
+    result = []
+    for unit in units:
+        uid = unit["uid"]
+        amount = amounts[uid]
+        if not amount:
+            continue
+        unit.setdefault("plugins", []).append(_arena_adjust_plugin(uid, amount))
+        result.append({"uid": uid, "value": amount, "tiers": tier_names[uid]})
+
+    if battle is not None:
+        report_raws = {}
+        for fighter in battle.get("fighters") or []:
+            report_raws[(str(fighter.get("team_id")), str(fighter.get("fighter_id")))] = fighter.get("raw") or {}
+        for unit in units:
+            raw = report_raws.get((str(unit["team"]), str(unit["fighter_id"])), {})
+            bfs = str(raw.get("bfs") or "")
+            codes = {code.strip() for code in bfs.split(",") if code.strip()}
+            amount = amounts[unit["uid"]]
+            has_reduction = {"40128", "40130"}.issubset(codes)
+            has_increase = {"40116", "40118"}.issubset(codes)
+            mismatch = ((amount < 0 and not has_reduction) or
+                        (amount >= 0 and bool(codes.intersection(("40128", "40130")))) or
+                        (amount > 0 and not has_increase))
+            if mismatch:
+                warnings.append("竞技场平衡调整与战报开战状态不一致：队 %s 单位 %s（%s）预测 %s，战报 bfs %s"
+                                % (unit["team"], unit["fighter_id"], unit.get("name") or "", amount, bfs))
+    return result
+
+
 ELEMENT_SKILLS = {
     507396: {"element": "27", "target": "全阵神无极", "name": "灵初元素极转换技",
                "text": "1.将1位精灵的属性变为神无极；\n2.令全阵神无极精灵获得[元素活化]，并获得[至元御寰]（持续3个大回合）",
@@ -331,15 +437,16 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             if not any(isinstance(item, dict) and item.get("id") == plugin["id"] for item in unit["plugins"]):
                 unit["plugins"].append(plugin)
     _infer_relations(units, warnings)
+    battle_scene = _scene(scene)
+    arena_adjust_sources = _arena_adjust_plugins(src, units, battle_scene, warnings, battle=battle)
     unmodeled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
     heroes = {"0": None, "1": None}
     for team, sid in team_heroes(battle).items():
         heroes[str(team)] = hero_entry(src, sid)
-    battle_scene = _scene(scene)
     battle_scene["restraint"] = src.get("restraint")
     return {"version": 1, "units": units, "heroes": heroes, "scene": battle_scene,
             "sources": {"kind": "report", "battle_id": battle.get("battle_id"), "formation_id": formation_id,
-                        "element_skills": element_skill_sources,
+                        "element_skills": element_skill_sources, "arena_adjust": arena_adjust_sources,
                         "note": "战报不含契约/召唤/神使关系，同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}, warnings
 
@@ -504,12 +611,13 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     for unit in enemy:
         if "element" not in unit:
             unit["element"] = _dictionary_element(src, unit.get("race_id"))
-    unmodeled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
     battle_scene = _scene(scene)
+    arena_adjust_sources = _arena_adjust_plugins(src, units + enemy, battle_scene, warnings)
+    unmodeled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
     battle_scene["restraint"] = src.get("restraint")
     return {"version": 1, "units": units + enemy,
             "heroes": {"0": hero_entry(src, hero_sid), "1": copy.deepcopy(lineup.get("hero"))},
             "scene": battle_scene,
             "sources": {"kind": "formation_code", "formation_index": decoded.get("i"), "extra": sc_part.get("p"),
-                        "element_skills": element_skill_sources,
+                        "element_skills": element_skill_sources, "arena_adjust": arena_adjust_sources,
                         "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled}}, warnings
