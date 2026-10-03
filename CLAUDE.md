@@ -68,7 +68,7 @@ python battle_sim_main.py from-code --code "AQ…LEGEND" --enemy output/sim/enem
 - `battle_report_export.py`：原始字段完整保留，二进制值转为 base64；JSON 和日志都先生成再写临时文件后替换，失败时不覆盖旧结果。
 
 **面板与开战初始化（模拟器）**
-- `panel.py`：面板公式（种族值 + 天赋 + 源兽神觉 + 星神/元魂/星轮），已用背包 75/84 只精确核对。专属元魂第二段为 0 表示未激活；配置里的降低项写作 `超物防率-0.06`，`parse_props` 按负数处理。敌方关卡精灵取布阵 `strengthenId` 对应的 `IdealProductionContents` 模板配方，目前只支持模板 5。
+- `panel.py`：面板公式（种族值 + 天赋 + 源兽神觉 + 星神/元魂/星轮），已用背包 75/84 只精确核对。专属元魂第二段为 0 表示未激活；配置里的降低项写作 `超物防率-0.06`，`parse_props` 按负数处理。敌方关卡精灵取布阵 `strengthenId` 对应的 `IdealProductionContents` 模板配方，目前只支持模板 5。**敌方面板一律靠解析 SWF 计算**：基础面板来自布阵模板，再叠加关卡规则（布阵 `buff` 编码，名称查 `BufferDescConfigXML`）、英雄技 buff（布阵 `heroSkill`）和天命技常驻生命加成；不要用战报伤害或灵盾反推，也不要把开战生命上限当基础生命。战报里没有阵型 ID，用敌方 raceId 集合与 `src["formations"]` 各布阵 `pets[].r` 匹配（光殒终章为 33979–33987）。
 - `aoqi_sim/initial.py`、`aoqi_sim/sources.py`：开战生命上限 = floor(floor(面板生命 × (1+关卡生命加成)) × (1+天命技生命加成)) + 英雄技定值；气势 = 50 + 起始气势。技能文字里的「基础生命值上限」指面板生命。我方用背包最终面板，不能重复叠加养成。伤害公式和行动顺序尚未验证，不要在模拟器里先写成事实。
 - `aoqi_sim/damage.py`：候选模型「非暴击 = 倍率 × (1 + 伤害提升 − 受伤减少) × (有效攻击 − 有效防御)」。已确认防御按减法、攻防系数相同、增减伤按加法；暴击（约 1.96 倍加常数项）、格挡、取整、战斗中的属性成长尚未确认。英雄技「全属性 X」加到四项超属性，不加生命。
 - 通用引擎（设计见 `docs/superpowers/specs/2026-10-02-battle-engine-design.md`）：`model.py` 校验输入 → `engine.py` 固定主循环（大回合 → 双方常规队列按回合轮流出手，`rules/order.py` 的 `TurnQueue`）→ 时机钩子触发 `plugins.py` 中的触发器 → `effects.py` 积木。规则在 `aoqi_sim/rules/`，每项带验证状态（`RULE_STATUS`）。精灵技能、星神、词条、关卡规则、PVP 加成都用同一套插件（`plugins/` 下的 JSON），未知积木/字段/选择器/时机拒绝加载；未实现的积木（`PLANNED`）运行时记「不支持」。战报坐标换算格子 `slot = y*3 + x`。回合上限判挑战方负。`replay.py` 逐步重放（设计见 `docs/superpowers/specs/2026-10-02-battle-replay-design.md`）：每步先预测、再按战报执行（按战报伤害扣血，击杀钩子随战报发生）、同步，结果只是诊断。
