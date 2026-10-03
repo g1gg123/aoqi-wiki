@@ -105,3 +105,35 @@ def test_inline_plugin_id_mismatch_and_bad_plugin():
     broken = dict(INLINE, triggers=[{"when": "不存在", "do": []}])
     with pytest.raises(InputError):
         engine(make_unit(0, 1, 0, plugins=[{"id": INLINE["id"], "plugin": broken}]), make_unit(1, 2, 0))
+
+
+SHIELD = {"id": "子句:9:legend:1", "name": "子句", "status": "待验证", "triggers": [
+    {"when": "开战", "target": "自身", "do": [{"effect": "加灵盾", "base_hp_rate": 0.6},
+                                         {"effect": "加状态", "name": "免疫", "tags": ["正面"]}]}]}
+
+
+def test_start_snapshot_not_reapplied_but_status_kept():
+    u = make_unit(0, 1, 0, plugins=[{"id": SHIELD["id"], "plugin": SHIELD}],
+                  initial={"max_hp": 5000, "hp": 5000, "vigour": 130, "shield": 600})
+    e = engine(u, make_unit(1, 2, 0))
+    e.begin()
+    assert e.units["0:1"].shield == 600            # 快照已含开战灵盾
+    assert e.statuses.has("0:1", "免疫")
+    e.add_shield("0:1", 100, "测试")                # 开战之后照常叠加
+    assert e.units["0:1"].shield == 700
+
+
+def test_unknown_base_hp_is_unsupported_and_manual_base_hp_used():
+    u = make_unit(0, 1, 0, plugins=[{"id": SHIELD["id"], "plugin": SHIELD}])
+    u["panel"].pop("生命")
+    u["initial"] = None
+    u["panel"]["生命"] = None
+    e = engine(dict(u, initial={"max_hp": 9000, "hp": 9000, "vigour": 50}), make_unit(1, 2, 0))
+    assert e.known_base_hp("0:1") is None
+    e._in_start = False
+    from aoqi_sim.effects import apply_effect
+    apply_effect(e, {"effect": "加灵盾", "base_hp_rate": 0.6}, ["0:1"], {"params": {}}, "测试")
+    assert e.units["0:1"].shield == 0 and e.unsupported_list
+    e2 = engine(dict(u, base_hp=1000, initial={"max_hp": 9000, "hp": 9000, "vigour": 50}), make_unit(1, 2, 0))
+    apply_effect(e2, {"effect": "加灵盾", "base_hp_rate": 0.6}, ["0:1"], {"params": {}}, "测试")
+    assert e2.units["0:1"].shield == 600

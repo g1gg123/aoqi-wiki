@@ -178,7 +178,11 @@ def apply_effect(engine, effect, targets, ctx, source):
             if "value" in effect:
                 amount = effect["value"]
             else:
-                amount = math.floor(engine.base_hp(uid) * effect["base_hp_rate"])
+                base = engine.known_base_hp(uid)
+                if base is None:             # 没有面板：开战生命上限含关卡加成，不能当基础生命
+                    engine.unsupported("%s 没有基础生命值上限（无面板），无法计算%s" % (uid, name), source)
+                    continue
+                amount = math.floor(base * effect["base_hp_rate"])
             (engine.add_shield if name == "加灵盾" else engine.heal)(uid, amount, source)
     elif name == "额外出手":
         for uid in targets:

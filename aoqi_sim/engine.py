@@ -98,6 +98,7 @@ class Engine(object):
         for u in self.units.values():
             u.status_mods = (lambda uid: lambda: status_mods(self.statuses.all(uid)))(u.uid)
         self.unit_counters = defaultdict(int)     # (uid, 名称) → 计数：战意、龙魂等
+        self._in_start = False                    # 正在执行开战钩子（见 _snapshot_hold）
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
@@ -234,7 +235,11 @@ class Engine(object):
                 dragons = sorted(dragons, key=lambda u: (-u.spec["power_max"], u.slot, u.uid))[:2]
             for u in dragons:
                 self.add_status(u.uid, Status("龙尊权能", "龙尊觉醒", tags=("正面",)), "龙尊觉醒")
-        self.fire("开战")
+        self._in_start = True
+        try:
+            self.fire("开战")
+        finally:
+            self._in_start = False
 
     def begin_round(self, n):
         """大回合开始：按存活单位建队，灵初被动回满气势，再触发钩子（钩子可以改队列）。返回先手方。"""
@@ -558,9 +563,25 @@ class Engine(object):
             self.fire("首次死亡", actor=a, target=t)
 
     def base_hp(self, uid):
-        """基础生命值上限：面板生命（技能文字的「基础生命值上限」），没有面板时用开战生命上限。"""
+        """基础生命值上限：面板生命（技能文字的「基础生命值上限」），其次手填的 base_hp，都没有时用开战生命上限。
+
+        开战生命上限含关卡与天命加成，会偏大（刷关样本中约 4.5 倍）；通用积木改用 known_base_hp，
+        这里的回退只为保持专属处理器的旧行为。
+        """
+        return self.known_base_hp(uid) or self.units[uid].max_hp
+
+    def known_base_hp(self, uid):
+        """面板生命或手填的 base_hp；都没有时返回 None。"""
         u = self.units[uid]
-        return u.panel.get("生命") or u.max_hp
+        return u.panel.get("生命") or u.spec.get("base_hp") or None
+
+    def _snapshot_hold(self, uid, what, source):
+        """开战钩子期间，带战报开战快照的单位不再叠加生命、灵盾、气势（快照已包含）。"""
+        if self._in_start and self.units[uid].spec["initial"] is not None:
+            self._emit({"type": "效果", "effect": what, "unit": uid, "source": source,
+                        "note": "开战快照已包含，不重复叠加"})
+            return True
+        return False
 
     def add_status(self, uid, status, source):
         outcome, by = self.statuses.add(uid, status)
@@ -589,14 +610,14 @@ class Engine(object):
 
     def add_shield(self, uid, value, source):
         u = self.units[uid]
-        if not u.alive or value <= 0:
+        if not u.alive or value <= 0 or self._snapshot_hold(uid, "灵盾", source):
             return
         u.shield += value
         self._emit({"type": "灵盾", "unit": uid, "value": value, "after": u.shield, "source": source})
 
     def heal(self, uid, value, source):
         u = self.units[uid]
-        if not u.alive or value <= 0:
+        if not u.alive or value <= 0 or self._snapshot_hold(uid, "回血", source):
             return
         before = u.hp
         u.hp = min(u.max_hp, u.hp + value)
@@ -625,6 +646,8 @@ class Engine(object):
 
     def change_vigour(self, uid, delta, source):
         u = self.units[uid]
+        if self._snapshot_hold(uid, "气势", source):
+            return
         if delta < 0 and self.statuses.has(uid, "免疫气势降低"):
             self._emit({"type": "免疫", "unit": uid, "what": "气势降低", "source": source})
             return

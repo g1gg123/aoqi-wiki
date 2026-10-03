@@ -12,7 +12,9 @@ BattleInput 是纯 dict（便于 JSON 往返）：
   "sources": {来源说明，引擎不读取}
 }
 单位：{"uid", "team", "fighter_id", "race_id", "name", "slot", "panel", "skills",
-       "relation", "plugins", "handlers", "tags", "initial", "job"（整数、字符串或 None）}
+       "relation", "plugins", "handlers", "tags", "initial", "job"（整数、字符串或 None）, "base_hp"}
+base_hp：可选，手填的基础生命值上限（没有面板的单位用；面板生命优先）。
+initial：战报中的开战快照（生命、灵盾、气势已包含开战时机的效果，引擎不再重复叠加这些数值）。
 单位插件项：插件 ID，或 {"id", "params"?, "plugin"?}；带 plugin 时是内联插件（子句翻译结果），不查插件目录。
 英雄技：{"skill_id", "stats"（四项超属性定值）, "hp"（生命定值）, "damage_up", "damage_taken_down", "parsed"}
 """
@@ -91,8 +93,10 @@ def _check_unit(u, where):
     if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot <= 8:
         raise InputError("%s：slot 应为 0–8" % where)
     for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None),
-                         ("handlers", []), ("job", None)):
+                         ("handlers", []), ("job", None), ("base_hp", None)):
         u.setdefault(key, copy.deepcopy(default))
+    if u["base_hp"] is not None and not (_num(u["base_hp"]) and u["base_hp"] > 0):
+        raise InputError("%s.base_hp 应为正数或 null" % where)
     if u["job"] is not None and (isinstance(u["job"], bool) or not isinstance(u["job"], (int, str))):
         raise InputError("%s.job 应为整数、字符串或 null" % where)
     panel = u["panel"]

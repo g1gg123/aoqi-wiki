@@ -116,9 +116,9 @@ def _died(rec, actor):
 
 
 def _handled(eng, uid):
-    """单位挂了专属处理器：额外出手与灵盾检查只统计这些单位（词条插件目前不产生这两类效果）。"""
+    """单位挂了专属处理器或子句翻译插件：额外出手与灵盾检查只统计这些单位（词条插件不产生这两类效果）。"""
     u = eng.units.get(uid)
-    return bool(u and u.spec["handlers"])
+    return bool(u and (u.spec["handlers"] or any(isinstance(p, dict) and "plugin" in p for p in u.spec["plugins"])))
 
 
 def _shield_gains(rec):
@@ -143,13 +143,18 @@ def _close_shield_window(eng, window, check):
     if window is None:
         return
     ctx, actual, start = window
-    predicted = {}
+    predicted, no_base = {}, set()
     for e in eng.log[start:]:
         if e["type"] == "灵盾":
             predicted.setdefault(e["unit"], []).append(float(e["value"]))
+        elif e["type"] == "不支持" and "没有基础生命值上限" in e["message"]:
+            no_base.add(e["message"].split(" ", 1)[0])
     for uid in sorted(set(actual) | set(predicted)):
         if not _handled(eng, uid):
             check.skip("未建模")
+            continue
+        if uid in no_base:                   # 按基础生命比例的灵盾算不出：不计入一致率
+            check.skip("缺少基础生命")
             continue
         exp, got = sorted(actual.get(uid, [])), sorted(predicted.get(uid, []))
         check.check(exp == got, dict(ctx, unit=uid), exp, got)
