@@ -9,9 +9,26 @@ _ENTRY = re.compile(r"\[([^\]·]+)(?:·([^\]]+))?\]")
 _PARAM = re.compile(r"^(\d+(?:\.\d+)?)(%?)$")
 
 
+def _split_outside_parens(text):
+    """只在括号外的分号处切分：括号内的「；」属于同一条子句的说明。"""
+    parts, buf, depth = [], [], 0
+    for ch in text:
+        if ch in "（(":
+            depth += 1
+        elif ch in "）)":
+            depth = max(0, depth - 1)
+        if depth == 0 and _SPLIT.match(ch):
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
 def split_clauses(text):
     out = []
-    for seg in _SPLIT.split(text or ""):
+    for seg in _split_outside_parens(text or ""):
         seg = _NUMBER.sub("", seg.strip()).strip()
         if seg:
             out.append(seg)

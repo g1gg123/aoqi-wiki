@@ -1,6 +1,8 @@
-"""自动装配：按技能描述、raceId 与星神给单位挂上词条插件、专属处理器和星神插件，并列出未建模的子句与词条。"""
+"""自动装配：按技能描述、raceId 与星神给单位挂上词条插件、专属处理器、星神插件和子句翻译插件，
+并列出未建模的子句与词条。"""
 import re
 
+from .clauses import translate
 from .skills import entry_refs, parse_param, split_clauses
 
 _HITS = re.compile(r"\[免疫\]（持续(\d+)次受击）")
@@ -24,16 +26,28 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, stargod_ids=()):
         unit["tags"].append("龙尊")
     for pid in stargod_ids:
         _attach(unit, pid)
-    clauses, entries = [], []
-    for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
-        clauses += ["%s：%s" % (label, c) for c in unit["skills"][kind].get("clauses") or []]
+    clauses, entries, translated = [], [], []
     handled = unit.get("race_id") in handler_races
     if handled:
         unit["handlers"] = ["handler:%d" % unit["race_id"]]
-    for clause in split_clauses(legend_desc):
+
+    def take(label, source, n, clause):
+        """能翻译的子句挂内联插件；有专属处理器的单位不翻译（处理器可能已实现同一句，避免重复生效）。"""
+        if not handled:
+            pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
+            plugin = translate(clause, source, pid)
+            if plugin is not None:
+                translated.append({"id": pid, "plugin": plugin})
+                return
+        clauses.append("%s：%s" % (label, clause))
+
+    for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
+        for n, c in enumerate(unit["skills"][kind].get("clauses") or [], 1):
+            take(label, kind, n, c)
+    for n, clause in enumerate(split_clauses(legend_desc), 1):
         if not clause.startswith("拥有"):
             if not handled:
-                clauses.append("天命：" + clause)
+                take("天命", "legend", n, clause)
             continue
         if "免疫气势降低" in clause and "词条:免疫气势降低" in entry_ids:
             _attach(unit, "词条:免疫气势降低")
@@ -56,4 +70,6 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, stargod_ids=()):
                 _attach(unit, {"id": pid, "params": {"value": value}})
             else:
                 _attach(unit, pid)
+    for item in translated:                      # 子句插件排在词条插件之后，同一时机先结算常驻词条
+        _attach(unit, item)
     return {"clauses": clauses, "entries": entries}

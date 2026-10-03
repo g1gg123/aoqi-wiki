@@ -7,11 +7,12 @@ import math
 from collections import defaultdict
 
 from .damage import KINDS, attack_kind
-from .effects import NEEDS_TARGET, apply_effect
+from .effects import NEEDS_TARGET, PluginError, apply_effect
 from .handlers import HandlerAPI, load_handlers, load_scene_handlers
 from .initial import BASE_VIGOUR
 from .model import STATS, InputError, normalize_input
-from .plugins import matches, select
+from .mods import status_mods
+from .plugins import load_plugin, matches, select
 from .rules import RULE_STATUS, merge_rules
 from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
@@ -54,6 +55,11 @@ class UnitState(object):
             self.vigour, self.shield = BASE_VIGOUR + int(self.panel.get("起始气势") or 0), 0
         self.alive = self.hp > 0
         self.died_once = False
+        self.status_mods = dict                  # 由引擎替换为「当前状态携带的修正」，见 mods.py
+
+    def mod(self, key):
+        """战斗中修正项（伤害提升、受伤减少、暴伤提升等）= 定值加成 + 状态携带的修正。"""
+        return self.flat[key] + self.status_mods().get(key, 0.0)
 
     @property
     def speed(self):
@@ -89,7 +95,10 @@ class Engine(object):
             for name, r in scene["resources"][str(team)].items():
                 self.resources[team][name] = {"value": r.get("value", 0), "max": r.get("max")}
         self.statuses = StatusBook()
+        for u in self.units.values():
+            u.status_mods = (lambda uid: lambda: status_mods(self.statuses.all(uid)))(u.uid)
         self.unit_counters = defaultdict(int)     # (uid, 名称) → 计数：战意、龙魂等
+        self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
         self.first_team = None                    # 整场的先手方（第一个大回合决定）
@@ -116,15 +125,26 @@ class Engine(object):
         self.unsupported_list = []
 
     def _bind(self, plugins):
-        """绑定插件：返回 [(插件, 阵营, 持有者 uid 或 None, 参数)]。单位插件可写成 {"id", "params"}。"""
+        """绑定插件：返回 [(插件, 阵营, 持有者 uid 或 None, 参数)]。
+
+        单位插件可写成 {"id", "params"}；带 "plugin" 的是内联插件，按插件格式校验后直接使用。
+        """
         out = []
         for spec in self.input["units"]:
             for item in spec["plugins"]:
                 pid, given = (item, {}) if isinstance(item, str) else (item["id"], item.get("params") or {})
-                if pid not in plugins:
+                if isinstance(item, dict) and "plugin" in item:
+                    try:
+                        plugin = load_plugin(item["plugin"], "单位 %s 的内联插件" % spec["uid"])
+                    except PluginError as e:
+                        raise InputError(str(e)) from None
+                    if plugin["id"] != pid:
+                        raise InputError("单位 %s 的内联插件 ID %s 与 %s 不一致" % (spec["uid"], plugin["id"], pid))
+                elif pid in plugins:
+                    plugin = plugins[pid]
+                else:
                     raise InputError("单位 %s 引用了不存在的插件 %s" % (spec["uid"], pid))
-                out.append((plugins[pid], spec["team"], spec["uid"],
-                            self._params(plugins[pid], given, "单位 %s" % spec["uid"])))
+                out.append((plugin, spec["team"], spec["uid"], self._params(plugin, given, "单位 %s" % spec["uid"])))
         for team in (0, 1):
             for pid in self.input["scene"]["plugins"][str(team)]:
                 if pid not in plugins:
@@ -186,8 +206,27 @@ class Engine(object):
         if self.halt_on_end:
             raise _BattleOver(winner, reason)
 
+    POWERS = ("强化之力", "抵抗之力")
+
+    def _refill_powers(self):
+        """强化之力、抵抗之力恢复到面板值：开战与每个大回合开始时（强化之力是否恢复待验证）。"""
+        for u in self.units.values():
+            for kind in self.POWERS:
+                self.powers[(u.uid, kind)] = u.panel.get(kind) or 0
+
+    def pay_power(self, uid, kind, value, source):
+        """够则扣除并返回 True，不够返回 False；都记录事件。"""
+        left = self.powers.get((uid, kind), 0)
+        paid = left >= value
+        if paid:
+            self.powers[(uid, kind)] = left - value
+        self._emit({"type": "消耗", "unit": uid, "what": kind, "value": value, "before": left,
+                    "paid": paid, "source": source})
+        return paid
+
     def begin(self):
         self._emit({"type": "开战"})
+        self._refill_powers()
         for team in (0, 1):
             dragons = [u for u in self.units.values() if u.team == team and "龙尊" in u.tags]
             if all(isinstance(u.spec.get("power_max"), (int, float))
@@ -203,6 +242,7 @@ class Engine(object):
         self._emit({"type": "大回合开始"})
         for u in self.units.values():
             self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
+        self._refill_powers()
         if self.first_team is None:              # 先手方在第一个大回合按全员速度决定，整场不变（2 种阵容配置实测）
             speed = {t: sum(u.speed or 0 for u in self.units.values()
                             if u.team == t and u.alive and u.spec["relation"] is None) for t in (0, 1)}
@@ -421,8 +461,8 @@ class Engine(object):
         power = self.statuses.has(a.uid, "终湮灵力")
         if power:
             j["block"] = False
-        value, notes = hit_damage(stats_a[akey], defense, multiplier, a.flat["伤害提升"], t.flat["受伤减少"],
-                                  j["critical"], j["block"], self.rules, crit_bonus=a.flat["暴伤提升"])
+        value, notes = hit_damage(stats_a[akey], defense, multiplier, a.mod("伤害提升"), t.mod("受伤减少"),
+                                  j["critical"], j["block"], self.rules, crit_bonus=a.mod("暴伤提升"))
         if power:
             notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
         return value, notes, kind, j
@@ -442,6 +482,10 @@ class Engine(object):
                 if fixed is not None:            # 固伤提升：伤害增加「攻击倍率 × ARG」
                     extra = multiplier * fixed.params.get("value", 0)
                     value, notes = value + extra, list(notes) + ["固伤提升 %s" % extra]
+                whole = self.statuses.get(actor_uid, "全伤提升")
+                if whole is not None:            # 全伤提升：伤害增加「攻击倍率 × ARG」，不受暴击、格挡影响
+                    extra = multiplier * whole.params.get("value", 0)
+                    value, notes = value + extra, list(notes) + ["全伤提升 %s" % extra]
                 instant = self.statuses.get(actor_uid, "瞬杀")
                 if instant is not None:
                     extra = instant.params.get("value", 3999999)   # 官方词条：攻击伤害提升 3999999 点固定值
@@ -636,7 +680,7 @@ class Engine(object):
                 if owner is not None and not owner.alive and target is not owner:
                     continue
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
-                       "params": params, "round": self.round}
+                       "params": params, "round": self.round, "kind": self.current_kind}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing or not matches(trig["if"], ctx):
                         continue

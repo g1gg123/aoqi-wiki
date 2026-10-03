@@ -1,0 +1,260 @@
+"""技能子句翻译器：把固定句式的子句翻成插件触发器（设计见 docs/superpowers/specs/2026-10-03-clause-translator-design.md）。
+
+只翻译能确定含义的写法：子句中任何一部分不认识，整条返回 None，留在「未建模」里，不猜测。
+翻译结果一律标为「待验证」。
+"""
+import re
+
+from .skills import parse_param
+
+# 「出手后」映射到引擎的「出手结算后」：基础气势（超杀清零）与「持续N次出手」的递减都在「出手后」钩子之后，
+# 技能文字里的出手后效果应在它们之后生效（与雷 race6986 的处理一致）。
+_TIMINGS = (
+    (re.compile(r"^出手后$"), "出手结算后"),
+    (re.compile(r"^出手前$"), "出手前"),
+    (re.compile(r"^进入战斗时$"), "开战"),
+    (re.compile(r"^大回合开始时$"), "大回合开始"),
+    (re.compile(r"^前(\d+)个大回合开始时$"), "大回合开始"),
+    (re.compile(r"^第(\d+)个大回合开始时$"), "大回合开始"),
+)
+# 主语 + 动词 → 选择器
+_SUBJECTS = (
+    ("令己阵所有存活精灵获得", "己阵全体"), ("令己阵所有精灵获得", "己阵全体"), ("令己阵全体精灵获得", "己阵全体"),
+    ("令攻击目标获得", "目标"), ("令受击者获得", "目标"), ("令目标获得", "目标"),
+    ("令自身获得", "自身"), ("获得", "自身"),
+)
+_HEAL = re.compile(r"^恢复自身(\d+(?:\.\d+)?)%基础生命值上限的生命值$")
+_SHIELD = re.compile(r"^(?:自身)?(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
+_VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
+_ENTRY = re.compile(r"^(?:(\d+)次)?\[([^\]·]+)(?:·([^\]]+))?\]$")
+_EXTRA = ("连击", "二段连击", "连携")
+# 状态名 → (标签, 参数名, 参数写法)；参数写法：pct 百分数、num 数值、None 不带参数
+_STATUSES = {
+    "伤害提升": (("灵初", "正面"), "value", "pct"),
+    "受伤降低": (("灵初", "正面"), "value", "pct"),
+    "受伤提升": (("灵初", "负面"), "value", "pct"),
+    "暴伤提升": (("灵初", "正面"), "value", "pct"),
+    "元素活化": (("正面",), None, None),
+    "固伤提升": (("灵初", "正面"), "value", "num"),
+    "固伤降低": (("灵初", "正面"), "value", "num"),
+    "全伤提升": (("灵初", "正面"), "value", "num"),
+    "免疫": (("正面",), None, None),
+    "隐身": (("正面",), None, None),
+    "灵力枷锁": (("灵初", "负面"), None, None),
+    "死亡复生": (("正面",), "hp_rate", "pct"),
+}
+_STACKABLE = "可叠加"
+_DURATIONS = (
+    (re.compile(r"^持续(\d+)个大回合$"), "大回合", None),
+    (re.compile(r"^持续(\d+)次出手$"), "出手", None),
+    (re.compile(r"^持续(\d+)次受击$"), "受击", None),
+    (re.compile(r"^持续(\d+)个完整回合$"), "完整回合", None),
+    (re.compile(r"^持续(\d+)个己阵完整回合$"), "完整回合", "己阵"),
+    (re.compile(r"^持续(\d+)个敌阵完整回合$"), "完整回合", "敌阵"),
+)
+_LIMIT_ROUND = re.compile(r"^每个大回合可触发(\d+)次$")
+_LIMIT_BATTLE = re.compile(r"^可触发(\d+)次$")
+_STRENGTHEN_ANY = re.compile(r"需消耗(?:目标)?(\d+)点\[强化之力\]，否则失效")
+_RESIST = re.compile(r"^目标可消耗(\d+)点\[抵抗之力\]令该效果无效$")
+_PAREN = re.compile(r"（([^（）]*)）")
+
+
+class _Reject(Exception):
+    """子句中有不认识的部分。"""
+
+
+def _split_top(text, seps):
+    """在括号外按分隔符切分。"""
+    parts, buf, depth = [], [], 0
+    for ch in text:
+        if ch == "（":
+            depth += 1
+        elif ch == "）":
+            depth -= 1
+        if depth == 0 and ch in seps:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return [p for p in parts if p]
+
+
+def _annotations(text):
+    """一段括号说明 → [(类别, 值)]；类别：duration / limit / cost / stack。"""
+    out = []
+    m = _STRENGTHEN_ANY.search(text)             # 「需消耗…，否则失效」本身带逗号，先整体取出
+    if m is not None:
+        out.append(("cost", {"kind": "强化之力", "value": int(m.group(1))}))
+        text = text[:m.start()] + text[m.end():]
+    for item in re.split(r"[，；]", text):
+        item = item.strip()
+        if not item:
+            continue
+        if item == _STACKABLE:
+            out.append(("stack", True))
+            continue
+        for pattern, unit, side in _DURATIONS:
+            m = pattern.match(item)
+            if m:
+                out.append(("duration", ({"unit": unit, "left": int(m.group(1))}, side)))
+                break
+        else:
+            m = _LIMIT_ROUND.match(item) or _LIMIT_BATTLE.match(item)
+            if m is None:
+                m2 = _RESIST.match(item)
+                if m2 is None:
+                    raise _Reject(item)
+                out.append(("cost", {"kind": "抵抗之力", "value": int(m2.group(1))}))
+                continue
+            out.append(("limit", {"per_round" if m.re is _LIMIT_ROUND else "per_battle": int(m.group(1))}))
+    return out
+
+
+def _status_effect(name, arg, charges, notes, selector):
+    spec = _STATUSES.get(name)
+    if spec is None:
+        raise _Reject(name)
+    tags, key, kind = spec
+    effect = {"effect": "加状态", "name": name, "tags": list(tags), "max_stacks": 1}
+    if key is not None:
+        value = parse_param(arg) if arg is not None else None
+        if value is None or (kind == "pct" and "%" not in arg) or (kind == "num" and "%" in arg):
+            raise _Reject("%s 的参数 %s" % (name, arg))
+        effect["params"] = {key: value}
+    elif arg is not None:
+        raise _Reject("%s 不应带参数" % name)
+    if name == "死亡复生":                       # 恢复值按效果来源计算：只翻译给自己的复生
+        if selector != "自身":
+            raise _Reject("死亡复生的对象")
+        effect["charges"] = charges or 1
+    elif charges is not None:
+        effect["charges"] = charges
+    for kind_, value in notes:
+        if kind_ == "duration":
+            duration, side = value
+            if side is not None and (side == "己阵") != (selector != "目标"):
+                raise _Reject("完整回合的计数方与对象阵营不一致")
+            effect["duration"] = duration
+        elif kind_ == "cost":
+            effect["cost"] = value
+        elif kind_ == "stack":
+            effect.pop("max_stacks")
+    return effect
+
+
+def _object(obj, selector, notes):
+    """一个宾语 → 积木。"""
+    m = _ENTRY.match(obj)
+    if m:
+        charges = int(m.group(1)) if m.group(1) else None
+        name, arg = m.group(2), m.group(3)
+        if name in _EXTRA:
+            if arg is not None or charges not in (None, 1) or any(k != "limit" for k, _ in notes):
+                raise _Reject(name)
+            return {"effect": "额外出手", "kind": name}
+        return _status_effect(name, arg, charges, notes, selector)
+    if any(k != "limit" for k, _ in notes):
+        raise _Reject("说明不适用于 %s" % obj)
+    m = _VIGOUR.match(obj)
+    if m:
+        return {"effect": "改气势", "value": int(m.group(1) or m.group(2))}
+    m = _SHIELD.match(obj)
+    if m and selector == "自身":
+        return {"effect": "加灵盾", "base_hp_rate": float(m.group(1)) / 100}
+    raise _Reject(obj)
+
+
+def _segment(seg, timing):
+    """一个动作片段（逗号分隔）→ (选择器, 积木列表, 触发限制列表)。"""
+    seg = seg.strip()
+    if seg.startswith("并"):
+        seg = seg[1:]
+    m = _HEAL.match(seg)
+    if m:
+        return "自身", [{"effect": "回血", "base_hp_rate": float(m.group(1)) / 100}], []
+    for prefix, selector in _SUBJECTS:
+        if seg.startswith(prefix):
+            rest = seg[len(prefix):]
+            break
+    else:
+        raise _Reject(seg)
+    if selector == "目标" and timing != "出手结算后":
+        raise _Reject("只有出手后有目标")
+    effects, limits = [], []
+    for part in _split_top(rest, "与、和"):
+        notes = []
+        for paren in _PAREN.findall(part):
+            notes += _annotations(paren)
+        obj = _PAREN.sub("", part).strip()
+        limits += [v for k, v in notes if k == "limit"]
+        effects.append(_object(obj, selector, notes))
+    # 片段末尾的括号说明属于片段内全部宾语（如「获得[A]与[B]（持续1个大回合）」）已随最后一个宾语处理；
+    # 前面的宾语没有带说明时，状态持续时间不确定，拒绝翻译
+    if len(effects) > 1:
+        last = effects[-1]
+        for e in effects[:-1]:
+            if e["effect"] == "加状态" and last["effect"] == "加状态" and e.get("duration") != last.get("duration"):
+                raise _Reject("并列状态的持续时间不明确")
+    return selector, effects, limits
+
+
+def translate(clause, source, plugin_id, origin=None):
+    """一条子句（不带「普攻：」等前缀）→ 插件 dict，翻译不了返回 None。
+
+    source：normal / ultimate / legend，普攻与超杀的「出手前/出手后」只在对应技能出手时触发。
+    """
+    try:
+        return _translate(clause, source, plugin_id, origin)
+    except _Reject:
+        return None
+
+
+def _translate(clause, source, plugin_id, origin):
+    text = clause.strip()
+    if "\n" in text or "：" in text:
+        raise _Reject("多段子句")
+    head, sep, body = text.partition("，")
+    if not sep:
+        raise _Reject("没有时机")
+    for pattern, when in _TIMINGS:
+        m = pattern.match(head)
+        if m:
+            break
+    else:
+        raise _Reject(head)
+    cond = {}
+    if when in ("出手前", "出手结算后"):
+        cond["actor.is_owner"] = True
+        if source in ("normal", "ultimate"):
+            cond["skill.kind"] = source
+    if m.groups():
+        n = int(m.group(1))
+        cond["round.lte"] = n
+        if head.startswith("第"):
+            cond["round.gte"] = n
+    triggers = []
+    limits, bare = [], 0
+    for seg in _split_top(body, "，"):
+        selector, effects, seg_limits = _segment(seg, when)
+        limits += seg_limits
+        bare += not seg_limits
+        if triggers and triggers[-1]["target"] == selector:
+            triggers[-1]["do"] += effects
+        else:
+            triggers.append({"when": when, "if": dict(cond), "target": selector, "do": effects})
+    if not triggers:
+        raise _Reject("没有动作")
+    unique = []
+    for x in limits:
+        if x not in unique:
+            unique.append(x)
+    if len(unique) > 1 or (unique and bare):     # 只有部分片段写了次数限制：适用范围不明确
+        raise _Reject("触发限制不一致")
+    if unique:
+        if len(triggers) > 1:                    # 多个触发器各自计数，与「上述效果共可触发 N 次」不符
+            raise _Reject("多个对象共享触发限制")
+        triggers[0]["limit"] = unique[0]
+    return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+            "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+            "note": "由 aoqi_sim/clauses.py 自动翻译", "triggers": triggers}

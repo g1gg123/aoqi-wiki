@@ -13,7 +13,7 @@ TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击
            "完整回合结束", "完整回合结束后", "大回合结束")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
-              "target.is_owner", "round.gte")
+              "target.is_owner", "round.gte", "round.lte", "skill.kind")
 FILTERS = ("tag", "not_tag")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params")
@@ -67,8 +67,11 @@ def _check_trigger(t, where, declared=()):
     for key, value in cond.items():
         if key not in CONDITIONS:
             raise PluginError("%s：未知条件 %s" % (where, key))
-        if key == "round.gte" and not (isinstance(value, int) and not isinstance(value, bool) and value >= 1):
-            raise PluginError("%s：条件 round.gte 应为正整数" % where)
+        if key in ("round.gte", "round.lte") and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 %s 应为正整数" % (where, key))
+        if key == "skill.kind" and value not in ("normal", "ultimate"):
+            raise PluginError("%s：条件 skill.kind 应为 normal 或 ultimate" % where)
         if key.endswith(".side") and value not in ("己阵", "敌阵"):
             raise PluginError("%s：条件 %s 应为己阵或敌阵" % (where, key))
         if key.endswith(".is_owner") and not isinstance(value, bool):
@@ -129,6 +132,14 @@ def matches(cond, ctx):
     for key, want in cond.items():
         if key == "round.gte":
             if ctx.get("round", 0) < want:
+                return False
+            continue
+        if key == "round.lte":
+            if ctx.get("round", 0) > want:
+                return False
+            continue
+        if key == "skill.kind":                  # 当前（最近一次）出手的技能类别
+            if ctx.get("kind") != want:
                 return False
             continue
         who, attr = key.split(".")

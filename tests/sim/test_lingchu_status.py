@@ -39,7 +39,7 @@ def test_states_and_plugins_with_parameters():
     items = {"spirits": [
         spirit(30, legend="拥有[灵初被动]；拥有[未知]"),
         spirit(10, "攻击1位精灵，造成333%攻击伤害"),
-        spirit(20, "出手后，获得50点气势", legend="拥有[灵初被动]和[受伤降低·30%]；拥有[免疫]（持续2次受击）")
+        spirit(20, "出手后，获得[未知状态]", legend="拥有[灵初被动]和[受伤降低·30%]；拥有[免疫]（持续2次受击）")
     ]}
     report = lingchu_status(items, ids, set(), {})
     assert report["count"] == 3

@@ -13,6 +13,7 @@ BattleInput 是纯 dict（便于 JSON 往返）：
 }
 单位：{"uid", "team", "fighter_id", "race_id", "name", "slot", "panel", "skills",
        "relation", "plugins", "handlers", "tags", "initial", "job"（整数、字符串或 None）}
+单位插件项：插件 ID，或 {"id", "params"?, "plugin"?}；带 plugin 时是内联插件（子句翻译结果），不查插件目录。
 英雄技：{"skill_id", "stats"（四项超属性定值）, "hp"（生命定值）, "damage_up", "damage_taken_down", "parsed"}
 """
 import copy
@@ -152,10 +153,10 @@ def _check_unit(u, where):
         raise InputError("%s.plugins 应为列表" % where)
     for n, p in enumerate(u["plugins"]):
         ok = (isinstance(p, str) and p) or (
-            isinstance(p, dict) and set(p) <= {"id", "params"} and isinstance(p.get("id"), str) and p["id"]
-            and isinstance(p.get("params", {}), dict))
+            isinstance(p, dict) and set(p) <= {"id", "params", "plugin"} and isinstance(p.get("id"), str) and p["id"]
+            and isinstance(p.get("params", {}), dict) and isinstance(p.get("plugin", {}), dict))
         if not ok:
-            raise InputError("%s.plugins[%d] 应为插件 ID 或 {id, params}" % (where, n))
+            raise InputError("%s.plugins[%d] 应为插件 ID 或 {id, params, plugin}" % (where, n))
     if not isinstance(u["handlers"], list) or not all(
             isinstance(h, str) and _HANDLER.match(h) for h in u["handlers"]):
         raise InputError("%s.handlers 应为形如 handler:<raceId> 的字符串列表" % where)

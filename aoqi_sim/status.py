@@ -71,6 +71,9 @@ class StatusBook(object):
         s = self.get(uid, name)
         return s.stacks if s else 0
 
+    def all(self, uid):
+        return list(self._by_unit.get(uid, ()))
+
     def names(self, uid):
         return [s.name for s in self._by_unit.get(uid, ())]
 

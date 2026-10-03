@@ -88,3 +88,10 @@ def test_total_in_other_clause_disables_multiplier():
     out = parse_skill("攻击1位精灵，造成200%攻击伤害；伤害合计不超过上限")
     assert out["attack"]["multiplier"] is None
     assert out["clauses"] == ["伤害合计不超过上限"]
+
+
+def test_split_ignores_semicolons_inside_parens():
+    text = "出手后，获得[固伤提升·1200]（持续2次出手；可消耗440点[强化之力]强化至永久生效）；获得50点气势"
+    assert split_clauses(text) == [
+        "出手后，获得[固伤提升·1200]（持续2次出手；可消耗440点[强化之力]强化至永久生效）", "获得50点气势"]
+    assert split_clauses("A(x;y);B") == ["A(x;y)", "B"]

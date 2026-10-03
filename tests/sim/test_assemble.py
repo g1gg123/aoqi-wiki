@@ -14,11 +14,27 @@ def _unit(race, normal_clauses=(), ult_clauses=()):
 
 
 def test_owned_entries_attached_and_rest_listed():
-    u = _unit(1, ult_clauses=["出手后，获得50点气势"])
+    u = _unit(1, ult_clauses=["出手后，获得[战意]"])
     out = assemble_unit(u, JI, LIB, ())
     assert u["plugins"] == ["词条:灵初被动", "词条:免疫气势降低", {"id": "词条:受伤降低", "params": {"value": 0.3}}]
     assert out["entries"] == []
-    assert out["clauses"] == ["超杀：出手后，获得50点气势", "天命：" + JI.split("； 3.")[1]]
+    assert out["clauses"] == ["超杀：出手后，获得[战意]", "天命：" + JI.split("； 3.")[1]]
+
+
+def test_translatable_clauses_become_inline_plugins_after_entries():
+    u = _unit(1, ult_clauses=["出手后，获得50点气势", "出手后，获得[战意]"])
+    out = assemble_unit(u, "1.拥有[灵初被动]； 2.进入战斗时，获得60%基础生命值上限的灵盾值", LIB, ())
+    assert u["plugins"][0] == "词条:灵初被动"
+    assert [p["id"] for p in u["plugins"][1:]] == ["子句:1:ultimate:1", "子句:1:legend:2"]
+    assert u["plugins"][1]["plugin"]["triggers"][0]["do"] == [{"effect": "改气势", "value": 50}]
+    assert out["clauses"] == ["超杀：出手后，获得[战意]"]
+
+
+def test_handled_unit_clauses_not_translated():
+    u = _unit(7396, ult_clauses=["出手后，获得50点气势"])
+    out = assemble_unit(u, JI, LIB, (7396,))
+    assert not any(isinstance(p, dict) and "plugin" in p for p in u["plugins"])
+    assert out["clauses"] == ["超杀：出手后，获得50点气势"]
 
 
 def test_handler_takes_legend_clauses():

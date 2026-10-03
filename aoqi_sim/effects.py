@@ -24,7 +24,7 @@ IMPLEMENTED = {
     "百分比伤害": {"multiplier": "number"},
     "毁灭伤害": {"value": "number"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
-              "duration?": "duration", "tags?": "tags", "params?": "dict"},
+              "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost"},
     "移除状态": {"name": "str"},
     "加灵盾": {"value?": "number", "base_hp_rate?": "number"},
     "回血": {"value?": "number", "base_hp_rate?": "number"},
@@ -106,6 +106,11 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为 %s 之一" % (where, "、".join(EXTRA_KINDS)))
     if kind == "turn_when" and v not in TURN_WHEN:
         raise PluginError("%s 应为 %s 之一" % (where, "、".join(TURN_WHEN)))
+    if kind == "cost" and not (isinstance(v, dict) and set(v) == {"kind", "value"}
+                               and v["kind"] in ("强化之力", "抵抗之力")
+                               and isinstance(v["value"], (int, float)) and not isinstance(v["value"], bool)
+                               and v["value"] >= 0):
+        raise PluginError("%s 应为 {kind: 强化之力/抵抗之力, value: 非负数值}" % where)
     if kind == "duration":
         left = v.get("left") if isinstance(v, dict) else None
         ok = (isinstance(v, dict) and set(v) == {"unit", "left"} and v["unit"] in DURATION_UNITS
@@ -155,7 +160,12 @@ def apply_effect(engine, effect, targets, ctx, source):
             else:
                 engine.strike(owner.uid, uid, effect["multiplier"], source)
     elif name == "加状态":
+        cost = effect.get("cost")
         for uid in targets:
+            if cost is not None:             # 强化之力：够才生效；抵抗之力：够则令效果无效
+                paid = engine.pay_power(uid, cost["kind"], cost["value"], source)
+                if paid != (cost["kind"] == "强化之力"):
+                    continue
             engine.add_status(uid, Status(effect["name"], source, stacks=effect.get("stacks", 1),
                                           max_stacks=effect.get("max_stacks"), charges=effect.get("charges"),
                                           duration=effect.get("duration"), tags=effect.get("tags") or (),

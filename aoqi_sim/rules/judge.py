@@ -6,7 +6,9 @@ import random
 
 
 def _p(unit, key):
-    return ((unit.panel or {}).get(key) or 0.0) + (getattr(unit, "flat", {}).get(key) or 0.0)
+    mod = getattr(unit, "mod", None)
+    extra = mod(key) if mod is not None else (getattr(unit, "flat", {}).get(key) or 0.0)
+    return ((unit.panel or {}).get(key) or 0.0) + (extra or 0.0)
 
 
 def _clamp(x):
