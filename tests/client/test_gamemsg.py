@@ -1,6 +1,6 @@
 import pytest
 
-from aoqi_client.gamemsg import (MessageError, decode_messages, find_pet_list, iter_frames,
+from aoqi_client.gamemsg import (MessageError, decode_messages, find_pet_records, iter_frames,
                                  parse_pet)
 from aoqi_client.pcap import Stream
 from tests.client.netbuild import POLICY, frame
@@ -14,6 +14,10 @@ RAW = {"id": 2102, "n": "雍华绮羽·女帝", "r": 6982, "lv": 120, "zdl": 317
 
 def pet_list(*pets):
     return {"_cmd": "2_1_10", "pl": list(pets), "ppc": str(len(pets))}
+
+
+def pet_view(pet):
+    return {"_cmd": "2_1_R", "r": 1, "p": pet}
 
 
 def stream(data, gaps=None):
@@ -52,36 +56,79 @@ def test_decode_messages_broken_pet_list_is_fatal():
         decode_messages(stream(frame(bad)))
 
 
-def test_find_pet_list_takes_last():
+def test_decode_messages_broken_pet_view_is_fatal():
+    bad = b"\x0a\x23\x01\x09_cmd\x05pl\x06\x0d2_1_R\x11"
+    with pytest.raises(MessageError, match="精灵数据解码失败"):
+        decode_messages(stream(frame(bad)))
+
+
+def test_find_pet_records_takes_last_backpack():
     s1 = stream(POLICY + frame(pet_list({"id": 1})))
     s2 = stream(POLICY + frame({"_cmd": "x"}) + frame(pet_list({"id": 2})))
-    pl, warnings = find_pet_list([s1, s2])
-    assert pl == [{"id": 2}] and warnings == []
+    records, warehouse, warnings = find_pet_records([s1, s2])
+    assert records == [({"id": 2}, "背包")] and warehouse is None and warnings == []
 
 
-def test_find_pet_list_missing():
+def test_find_pet_records_missing():
     with pytest.raises(MessageError, match="重新登录"):
-        find_pet_list([stream(POLICY + frame({"_cmd": "x"}))])
+        find_pet_records([stream(POLICY + frame({"_cmd": "x"}))])
     with pytest.raises(MessageError, match="重新登录"):
-        find_pet_list([])
+        find_pet_records([])
 
 
-def test_find_pet_list_gap_before_is_fatal():
+def test_find_pet_records_gap_before_is_fatal():
     head = POLICY + frame({"_cmd": "x"})
     data = head + frame(pet_list({"id": 1}))
     with pytest.raises(MessageError, match="不完整"):
-        find_pet_list([stream(data, gaps=[(len(POLICY), len(POLICY) + 3)])])
+        find_pet_records([stream(data, gaps=[(len(POLICY), len(POLICY) + 3)])])
 
 
-def test_find_pet_list_gap_after_is_ignored():
+def test_find_pet_records_gap_after_is_ignored():
     data = POLICY + frame(pet_list({"id": 1}))
-    pl, _ = find_pet_list([stream(data + b"\x00" * 10, gaps=[(len(data), len(data) + 10)])])
-    assert pl == [{"id": 1}]
+    records, _, _ = find_pet_records([stream(data + b"\x00" * 10, gaps=[(len(data), len(data) + 10)])])
+    assert records == [({"id": 1}, "背包")]
 
 
-def test_find_pet_list_bad_pl():
+def test_find_pet_records_bad_pl():
     with pytest.raises(MessageError, match="格式"):
-        find_pet_list([stream(frame({"_cmd": "2_1_10", "pl": "x"}))])
+        find_pet_records([stream(frame({"_cmd": "2_1_10", "pl": "x"}))])
+
+
+def test_find_pet_records_only_views_uses_last_duplicate_and_first_order():
+    data = frame(pet_view({"id": 2, "n": "旧二"})) + frame(pet_view({"id": 1, "n": "一"}))
+    data += frame(pet_view({"id": 2, "n": "新二"}))
+    records, warehouse, warnings = find_pet_records([stream(data)])
+    assert records == [({"id": 2, "n": "新二"}, "仓库"), ({"id": 1, "n": "一"}, "仓库")]
+    assert warehouse is None and warnings == []
+
+
+def test_find_pet_records_backpack_and_view_choose_by_position():
+    data = frame(pet_view({"id": 1, "n": "仓库早"})) + frame(pet_list({"id": 1, "n": "背包一"},
+                                                                         {"id": 2, "n": "背包二"}))
+    data += frame(pet_view({"id": 2, "n": "仓库晚"}))
+    records, _, _ = find_pet_records([stream(data)])
+    assert records == [({"id": 1, "n": "背包一"}, "背包"), ({"id": 2, "n": "仓库晚"}, "仓库")]
+
+
+def test_find_pet_records_warehouse_list_normalizes_bad_arrays():
+    warehouse_list = {"_cmd": "2_1_S", "es": [{"id": 1}], "ns": "坏"}
+    records, warehouse, warnings = find_pet_records([stream(frame(warehouse_list) +
+                                                            frame(pet_view({"id": 2})))])
+    assert records == [({"id": 2}, "仓库")]
+    assert warehouse == {"elite": [{"id": 1}], "normal": []}
+    assert len(warnings) == 1 and "ns" in warnings[0]
+
+
+def test_find_pet_records_only_warehouse_list_is_not_pet_data():
+    with pytest.raises(MessageError, match="没有抓到精灵数据"):
+        find_pet_records([stream(frame({"_cmd": "2_1_S", "es": [], "ns": []}))])
+
+
+def test_find_pet_records_skips_bad_view_records_with_warning():
+    records, _, warnings = find_pet_records([stream(frame({"_cmd": "2_1_R", "p": []}) +
+                                                   frame({"_cmd": "2_1_R", "p": {"n": "无ID"}}) +
+                                                   frame(pet_view({"id": 5})))])
+    assert records == [({"id": 5}, "仓库")] and len(warnings) == 2
 
 
 def test_parse_pet_fields():
@@ -124,13 +171,13 @@ def test_gap_on_frame_header_in_later_stream_is_fatal():
     old = stream(POLICY + frame(pet_list({"id": 1})))
     data = POLICY + frame({"_cmd": "x"}) + frame(pet_list({"id": 2}))
     with pytest.raises(MessageError, match="不完整"):
-        find_pet_list([old, zero_gap(data, len(POLICY), len(POLICY) + 4)])
+        find_pet_records([old, zero_gap(data, len(POLICY), len(POLICY) + 4)])
 
 
 def test_gap_on_frame_header_only_stream_says_incomplete():
     data = POLICY + frame({"_cmd": "x"}) + frame(pet_list({"id": 2}))
     with pytest.raises(MessageError, match="不完整"):
-        find_pet_list([zero_gap(data, len(POLICY), len(POLICY) + 4)])
+        find_pet_records([zero_gap(data, len(POLICY), len(POLICY) + 4)])
 
 
 def test_gap_after_found_message_in_earlier_stream_is_ignored():
@@ -138,4 +185,18 @@ def test_gap_after_found_message_in_earlier_stream_is_ignored():
     data = POLICY + frame(pet_list({"id": 1}))
     tail = frame({"_cmd": "y"}) + frame({"_cmd": "z"})
     s = zero_gap(data + tail, len(data), len(data) + 4)
-    assert find_pet_list([s])[0] == [{"id": 1}]
+    assert find_pet_records([s])[0] == [({"id": 1}, "背包")]
+
+
+def test_gap_before_warehouse_view_is_fatal():
+    data = frame(b"abc", flag=0) + frame(pet_view({"id": 2}))
+    with pytest.raises(MessageError, match="不完整（精灵数据之前"):
+        find_pet_records([zero_gap(data, 5, 6)])
+
+
+def test_damaged_stream_after_last_related_message_is_fatal():
+    good = stream(frame(pet_view({"id": 2})))
+    later_data = frame({"_cmd": "x"}) + frame(pet_list({"id": 3}))
+    later = zero_gap(later_data, 0, 4)
+    with pytest.raises(MessageError, match="不完整（有丢包"):
+        find_pet_records([good, later])

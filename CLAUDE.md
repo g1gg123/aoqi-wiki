@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 本仓库是奥奇传说（百田，Flash 游戏，通过 My奥奇传说Pro 运行）的数据工具，纯 Python 实现，没有构建步骤。包含以下命令行入口：
 
 - `client_main.py`：解析官方服务器上的 SWF 静态资源，导出全部 `[灵初]` 本体精灵的技能表，输出 `output/lingchu.json` 和 `output/lingchu.xlsx`。
-- `roster_main.py`：调用 Windows pktmon **被动**抓取游戏长连接的下行数据，读取使用者本人账号背包精灵的养成属性；可选解析阵型代码；再结合官方配置，解码星神、天迹星轮、源兽神觉、元魂，算出强化之力和抵抗之力。输出 `output/roster.json` 和 `output/roster.xlsx`。一次抓包只能拿到背包的一部分，所以默认按实例 ID 并入已有导出（抓到的更新、没抓到的保留、新的追加到末尾，每只带 `last_seen`，顶层 `history` 记历次抓包；`aoqi_client/roster_merge.py`），已有文件读不了时拒绝写入，`--replace` 才覆盖。
+- `roster_main.py`：调用 Windows pktmon **被动**抓取游戏长连接的下行数据，读取使用者本人账号背包精灵（登录时的 `2_1_10`）和精灵仓库中逐只点开的精灵（`2_1_R`，不用重新登录）的养成属性；可选解析阵型代码；再结合官方配置，解码星神、天迹星轮、源兽神觉、元魂，算出强化之力和抵抗之力。输出 `output/roster.json` 和 `output/roster.xlsx`。一次抓包只能拿到部分精灵，所以默认按实例 ID 并入已有导出（抓到的更新、没抓到的保留、新的追加到末尾，每只带 `last_seen`，顶层 `history` 记历次抓包；`aoqi_client/roster_merge.py`），已有文件读不了时拒绝写入，`--replace` 才覆盖。抓到仓库列表 `2_1_S` 时，在 `warehouse_pending` 列出仓库里还没有完整数据的灵初精灵。
 - `capture_battle_main.py`：被动采集一场战斗（需要管理员权限），用户在游戏里打完后按回车停止，抓包保存到 `capture/`。
 - `battle_report_main.py`：从抓包或 JSON 中找出服务器战报，输出 `battle-inspection.json` 和 `battle-log.txt`（默认目录 `output/battle/`）。这只是字段映射与诊断，还不是对战模拟器。
 - `battle_timeline_main.py`：把战报检查结果转成逐条记录的生命/气势观察轨迹，并对照两场战报的首个差异。
@@ -57,7 +57,7 @@ python battle_sim_main.py from-code --code "AQ…LEGEND" --enemy output/sim/enem
 **抓包与解析（roster）**
 - `capture.py`：调用 pktmon，开始前先 stop 掉残留的会话；stop 放在 `finally` 里，保证中断时也会执行。
 - `pcap.py`：解析 pcapng，按 TCP 序号重组数据流，去掉 pktmon 的重复包，缺口用 0 填充并记录在 `gaps` 中。
-- `amf3.py`、`gamemsg.py`：下行流开头是以 `\0` 结尾的跨域策略文本，后面是若干帧，每帧为 4 字节长度 + 1 字节标志 + AMF3。上行是加密的，不解析。精灵数据取**最后一条** `_cmd == "2_1_10"` 消息中的 `pl`。缺口破坏切帧时，必须报「抓包不完整」，不能退回去使用更早的数据。
+- `amf3.py`、`gamemsg.py`：下行流开头是以 `\0` 结尾的跨域策略文本，后面是若干帧，每帧为 4 字节长度 + 1 字节标志 + AMF3。上行是加密的，不解析。精灵数据取最后一条 `2_1_10` 的 `pl` 与全部 `2_1_R` 的 `p`（同 id 按位置取最后）。缺口破坏切帧时，必须报「抓包不完整」，不能退回去使用更早的数据。
 - `formation_code.py`：阵型代码格式为 `AQ` + Base64(紧凑文本) + `LEGEND`。代码中的 `r` 是本体 raceId；背包精灵通过图鉴的 `groupRaceId` 对应到本体。`ar` 缺省表示契约，`1` 表示召唤，`2` 表示神使。界面第 r 行第 c 列对应格子编号 `(2-c)*3+r`。
 - `progconfig.py`、`progression.py`：配置来自 4 个服务模块，其中 3 份是内嵌 XML，源兽神觉是 cinit 常量。强化之力 = floor(「强化之力」+「强化之力装备」)，只累加生效的项，抵抗之力同理。每个来源算出的特殊属性都要与服务器分项比对自检：星神对 `sgep`，元魂对 `bep`，星轮对 `aep`。某个来源解码异常时，强化、抵抗记为 None。
 - 降级原则：养成模块下载失败或解析失败时，只记 warning，第一期的输出照常生成。

@@ -68,6 +68,13 @@ def write_pcap(tmp_path, pets):
     return str(p)
 
 
+def write_messages(tmp_path, *messages):
+    data = POLICY + b"".join(frame(message) for message in messages)
+    p = tmp_path / "cap.pcapng"
+    p.write_bytes(pcapng(server_segments(data, 700)))
+    return str(p)
+
+
 PETS = [raw_pet(1, "月下玫瑰·薇斯佩拉", 7606, 30000), raw_pet(2, "神秘精灵", 99999, 31000)]
 
 
@@ -92,11 +99,40 @@ def test_run_end_to_end(tmp_path, table):
     assert fd.calls and not any("battleconfig" in url for url in fd.calls)
 
 
+def test_run_with_only_warehouse_view_records_source_and_history(tmp_path, table):
+    logs = []
+    raw = raw_pet(40, "仓库精灵", 7606, 28000)
+    pcap = write_messages(tmp_path, {"_cmd": "2_1_R", "r": 1, "p": raw})
+    assert app.run(pcap, None, FakeDownloader(table), str(tmp_path), log=logs.append) == 0
+    d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    assert d["pets"][0]["instance_id"] == 40 and d["pets"][0]["source"] == "仓库"
+    assert d["history"][-1]["pack"] == 0 and d["history"][-1]["warehouse"] == 1
+    assert d["history"][-1]["count"] == 1
+    assert any("完成：精灵 1 只（本次背包 0、仓库 1）" in line for line in logs)
+
+
 def test_run_without_code(tmp_path, table):
     pcap = write_pcap(tmp_path, PETS)
     assert app.run(pcap, None, FakeDownloader(table), str(tmp_path), log=lambda s: None) == 0
     d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
     assert d["formation"] is None
+
+
+def test_run_lists_unowned_lingchu_warehouse_items(tmp_path, table):
+    logs = []
+    present = raw_pet(1, "月下玫瑰·薇斯佩拉", 7606, 30000)
+    warehouse = {"_cmd": "2_1_S", "es": [
+        {"id": 1, "n": "已在背包", "ri": 7606, "lv": 120},
+        {"id": 10, "n": "[灵初]待点开", "ri": 7606, "lv": 125}],
+        "ns": [{"id": 11, "n": "普通仓库精灵", "ri": 99999, "lv": 80}]}
+    pcap = write_messages(tmp_path, {"_cmd": "2_1_10", "pl": [present]}, warehouse)
+    assert app.run(pcap, None, FakeDownloader(table), str(tmp_path), log=logs.append) == 0
+    d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    assert d["warehouse_pending"]["pets"] == [{
+        "instance_id": 10, "name": "[灵初]待点开", "race_id": 7606,
+        "base_name": "[灵初]万血之冠·薇斯佩拉", "level": 125, "elite": True}]
+    assert any("仓库中还有 1 只灵初精灵没有完整数据" in line for line in logs)
+    assert any("[灵初]待点开（125）" in line for line in logs)
 
 
 def test_run_bad_code(tmp_path, table):
@@ -290,6 +326,25 @@ def test_run_merges_into_previous_export(tmp_path, table):
     assert d["count"] == 3 and len(d["history"]) == 2
     assert all(p["last_seen"] for p in d["pets"])
     assert any("更新 1，新增 1），保留未抓到的 1 只" in line for line in logs)
+
+
+def test_run_carries_pending_without_list_and_removes_captured_instances(tmp_path, table):
+    first_dir = tmp_path / "first"
+    first_dir.mkdir()
+    first = write_messages(first_dir, {"_cmd": "2_1_S", "es": [
+        {"id": 10, "n": "灵初甲", "ri": 7606, "lv": 120},
+        {"id": 11, "n": "灵初乙", "ri": 7606, "lv": 121}], "ns": []},
+        {"_cmd": "2_1_R", "r": 1, "p": raw_pet(99, "已有完整精灵", 7606, 10000)})
+    assert app.run(first, None, FakeDownloader(table), str(tmp_path), log=lambda s: None) == 0
+    original = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))["warehouse_pending"]
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    second = write_messages(second_dir, {"_cmd": "2_1_R", "r": 1,
+                                         "p": raw_pet(10, "灵初甲", 7606, 28000)})
+    assert app.run(second, None, FakeDownloader(table), str(tmp_path), log=lambda s: None) == 0
+    d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    assert d["warehouse_pending"]["captured_at"] == original["captured_at"]
+    assert [p["instance_id"] for p in d["warehouse_pending"]["pets"]] == [11]
 
 
 def test_run_replace_overwrites(tmp_path, table):

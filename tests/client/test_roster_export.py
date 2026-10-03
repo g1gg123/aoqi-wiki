@@ -57,6 +57,14 @@ def test_write_json_without_formation(tmp_path):
     assert d["formation"] is None and d["captured_at"] is None
 
 
+def test_write_json_includes_warehouse_pending(tmp_path):
+    p = tmp_path / "roster.json"
+    pending = {"captured_at": "2026-10-03T10:00:00", "pets": [{"instance_id": 5}]}
+    write_json(str(p), [A], None, None, None, "v", "x", None, [], warehouse_pending=pending)
+    d = json.loads(p.read_text(encoding="utf-8"))
+    assert d["warehouse_pending"] == pending
+
+
 def test_write_xlsx_pets_only(tmp_path):
     p = tmp_path / "roster.xlsx"
     write_xlsx(str(p), [A, B])
@@ -64,9 +72,10 @@ def test_write_xlsx_pets_only(tmp_path):
     assert wb.sheetnames == ["精灵属性"]
     ws = wb["精灵属性"]
     header = [c.value for c in ws[1]]
-    assert header[:3] == ["实例ID", "名字", "raceId"] and header[-2:] == ["元魂", "最后抓取"] and len(header) == 28
-    assert header[21:23] == ["强化之力", "抵抗之力"]
+    assert header[:3] == ["实例ID", "名字", "raceId"] and header[-2:] == ["元魂", "最后抓取"] and len(header) == 29
+    assert header[6] == "来源" and header[22:24] == ["强化之力", "抵抗之力"]
     row = {h: c for h, c in zip(header, ws[2])}
+    assert row["来源"].value is None
     assert row["生命"].value == 4461586 and row["速度"].value == 1490
     assert row["暴击率"].value == 0.97 and row["暴击率"].number_format == "0%"
     assert ws["B3"].value == "罪犯克星·王者"              # 控制字符已清除
@@ -74,6 +83,22 @@ def test_write_xlsx_pets_only(tmp_path):
     assert ws.max_row == 3
     assert row["星神"].value == "66:8:66"                    # 没有养成解码时显示原始编码
     assert row["强化之力"].value is None
+
+
+def test_write_xlsx_warehouse_pending_sheet(tmp_path):
+    p = tmp_path / "roster.xlsx"
+    pending = {"captured_at": "2026-10-03T10:00:00", "pets": [
+        {"instance_id": 5, "name": "待点开", "base_name": "[灵初]本体", "level": 125, "elite": True},
+        {"instance_id": 6, "name": "普通精灵", "base_name": "本体", "level": 80, "elite": False},
+    ]}
+    write_xlsx(str(p), [A], warehouse_pending=pending)
+    wb = load_workbook(str(p))
+    assert "仓库待点开" in wb.sheetnames
+    ws = wb["仓库待点开"]
+    assert [c.value for c in ws[1]] == ["实例ID", "名字", "本体名", "等级", "精英"]
+    assert [[c.value for c in row] for row in ws.iter_rows(min_row=2)] == [
+        [5, "待点开", "[灵初]本体", 125, "是"], [6, "普通精灵", "本体", 80, "否"]]
+    assert ws.freeze_panes == "A2" and ws.auto_filter.ref
 
 
 def test_write_xlsx_formation_sheets(tmp_path):

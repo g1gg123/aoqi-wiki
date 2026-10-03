@@ -1,4 +1,4 @@
-"""抓包读取背包精灵的养成属性，并解读阵型代码（JSON + Excel）。"""
+"""抓包读取背包与精灵仓库中精灵的养成属性，并解读阵型代码（JSON + Excel）。"""
 import argparse
 import os
 import sys
@@ -9,7 +9,8 @@ from aoqi_client.capture import CaptureError, is_admin, run_capture
 from aoqi_client.extract import ExtractError, create_param_names, extract_pets
 from aoqi_client.formation_code import (FormationCodeError, build_slots, decode, pets_by_base,
                                         race_info)
-from aoqi_client.gamemsg import MessageError, find_pet_list, parse_pet
+from aoqi_client.gamemsg import MessageError, find_pet_records, parse_pet
+from aoqi_client.lingchu import LINGCHU_PREFIX
 from aoqi_client.pcap import PcapError, server_streams
 from aoqi_client.progconfig import ConfigError, load_config
 from aoqi_client.progression import decode_pet
@@ -26,18 +27,53 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load_pets(pcap_path):
-    """返回 (精灵记录列表, warnings, 首包时间戳)。"""
+    """返回 (精灵记录列表, warnings, 首包时间戳, 仓库列表)。"""
     with open(pcap_path, "rb") as f:
         data = f.read()
     streams = server_streams(data)
-    pl, warnings = find_pet_list(streams)
+    records, warehouse, warnings = find_pet_records(streams)
     pets = []
-    for raw in pl:
+    for raw, source in records:
         p, w = parse_pet(raw)
+        p["source"] = source
         pets.append(p)
         warnings += w
     stamps = [s.first_ts for s in streams if s.first_ts is not None]
-    return pets, warnings, (min(stamps) if stamps else None)
+    return pets, warnings, (min(stamps) if stamps else None), warehouse
+
+
+def warehouse_pending(warehouse, pets, info):
+    """列出仓库中尚未抓到完整数据的灵初精灵。"""
+    if warehouse is None:
+        return []
+    pet_ids = set()
+    for pet in pets:
+        try:
+            pet_ids.add(int(pet["instance_id"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    pending = []
+    for elite, key in ((True, "elite"), (False, "normal")):
+        for item in warehouse.get(key, []):
+            try:
+                iid = int(item["id"])
+                rid = int(item["ri"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            base = info.get(rid, {}).get("base", rid)
+            base_name = info.get(base, {}).get("name", "")
+            if not base_name.startswith(LINGCHU_PREFIX) or iid in pet_ids:
+                continue
+            pending.append({"instance_id": iid, "name": item.get("n"), "race_id": rid,
+                            "base_name": base_name, "level": item.get("lv"), "elite": elite})
+    return pending
+
+
+def _pending_id(item):
+    try:
+        return int(item["instance_id"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def enrich(pets, info, warnings):
@@ -83,7 +119,7 @@ def run(pcap_path, code, downloader, out_dir, log=print, replace=False):
             log("阵型代码有误：%s" % e)
             return 1
     try:
-        pets, warnings, captured_at = load_pets(pcap_path)
+        pets, warnings, captured_at, warehouse = load_pets(pcap_path)
     except (OSError, PcapError, MessageError) as e:
         log("读取抓包失败：%s" % e)
         return 1
@@ -108,10 +144,13 @@ def run(pcap_path, code, downloader, out_dir, log=print, replace=False):
     info = race_info(dict_pets)
     enrich(pets, info, warnings)
     mismatched = decode_progression(pets, res.files, warnings)
+    pack_count = sum(1 for pet in pets if pet["source"] == "背包")
+    warehouse_count = sum(1 for pet in pets if pet["source"] == "仓库")
     pets.sort(key=lambda p: p.get("power") or 0, reverse=True)
     json_path = os.path.join(out_dir, "roster.json")
     xlsx_path = os.path.join(out_dir, "roster.xlsx")
     history, merge_note = None, None
+    old = None
     if not replace:
         try:
             old = load_previous(json_path)
@@ -119,13 +158,30 @@ def run(pcap_path, code, downloader, out_dir, log=print, replace=False):
             log("%s。为避免丢失已有数据，本次未写入；确认可以覆盖时请加 --replace" % e)
             return 1
         seen = iso_time(captured_at)
-        history = merge_history(old) + [{"source": pcap_path, "captured_at": seen, "count": len(pets)}]
+        history = merge_history(old) + [{"source": pcap_path, "captured_at": seen, "count": len(pets),
+                                         "pack": pack_count, "warehouse": warehouse_count}]
         if old is not None:
             pets, st = merge_pets(old["pets"], pets, seen, old.get("captured_at"))
             merge_note = "本次抓到 %d 只（更新 %d，新增 %d），保留未抓到的 %d 只" % (
                 st["updated"] + st["added"], st["updated"], st["added"], st["kept"])
         else:
             pets = [dict(p, last_seen=seen) for p in pets]
+
+    seen = iso_time(captured_at)
+    if warehouse is not None:
+        pending = {"captured_at": seen, "pets": warehouse_pending(warehouse, pets, info)}
+    elif old is not None and old.get("warehouse_pending") is not None:
+        pending = dict(old["warehouse_pending"])
+        pet_ids = set()
+        for pet in pets:
+            try:
+                pet_ids.add(int(pet["instance_id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        pending["pets"] = [item for item in pending.get("pets", [])
+                            if _pending_id(item) not in pet_ids]
+    else:
+        pending = None
     slots = None
     if decoded is not None:
         try:
@@ -137,15 +193,15 @@ def run(pcap_path, code, downloader, out_dir, log=print, replace=False):
 
     os.makedirs(out_dir, exist_ok=True)
     write_json(json_path, pets, slots, code, decoded, res.version, pcap_path, captured_at, warnings,
-               history=history)
+               history=history, warehouse_pending=pending)
     result = 0
     try:
-        write_xlsx(xlsx_path, pets, slots)
+        write_xlsx(xlsx_path, pets, slots, warehouse_pending=pending)
     except PermissionError:
         log("无法写入 %s：文件可能正被 Excel 打开，请关闭后重新运行" % xlsx_path)
         result = 1
 
-    summary = "完成：背包精灵 %d 只" % len(pets)
+    summary = "完成：精灵 %d 只（本次背包 %d、仓库 %d）" % (len(pets), pack_count, warehouse_count)
     if merge_note:
         summary += "（%s）" % merge_note
     if slots is not None:
@@ -158,6 +214,13 @@ def run(pcap_path, code, downloader, out_dir, log=print, replace=False):
     for w in warnings:
         log("  " + w)
     log(summary + "，警告 %d 条" % len(warnings))
+    if pending and pending.get("pets"):
+        pending_pets = pending["pets"]
+        log("仓库中还有 %d 只灵初精灵没有完整数据，请打开精灵仓库逐只点开后重新抓包：" % len(pending_pets))
+        names = ["%s（%s）" % (pet.get("name") or "", pet.get("level") if pet.get("level") is not None else "")
+                 for pet in pending_pets]
+        for start in range(0, len(names), 8):
+            log("、".join(names[start:start + 8]))
     log("输出：%s%s" % (json_path, "" if result else "，" + xlsx_path))
     return result
 
@@ -166,7 +229,7 @@ def main(argv=None, admin=is_admin, capture=run_capture):
     # Windows 控制台可能是 GBK，遇到无法编码的字符时替换，不让程序崩溃
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
-    p = argparse.ArgumentParser(description="抓包读取奥奇传说背包精灵的养成属性，并解读阵型代码")
+    p = argparse.ArgumentParser(description="抓包读取奥奇传说背包与精灵仓库中精灵的养成属性，并解读阵型代码")
     p.add_argument("--code", help="阵型代码（AQ 开头、LEGEND 结尾）")
     p.add_argument("--pcap", help="读取已有的 pcapng 抓包文件；不传则自动抓包（需要管理员权限）")
     p.add_argument("--out", default=os.path.join(HERE, "output"), help="输出目录（默认为程序目录下的 output）")

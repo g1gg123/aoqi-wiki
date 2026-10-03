@@ -1,4 +1,4 @@
-"""把背包精灵属性与阵型站位写成 JSON 与 Excel。"""
+"""把精灵属性、仓库待点开清单与阵型站位写成 JSON 与 Excel。"""
 import datetime
 import json
 
@@ -11,6 +11,7 @@ from aoqi_client.formation_code import slot_of
 PET_COLUMNS = [
     ("实例ID", "instance_id", 8), ("名字", "name", 26), ("raceId", "race_id", 8),
     ("本体raceId", "base_race_id", 10), ("本体名", "base_name", 26), ("品质", "quality", 6),
+    ("来源", "source", 6),
     ("等级", "level", 6), ("战斗力", "power", 9), ("极限战斗力", "power_max", 10),
     ("生命", "hp", 10), ("速度", "speed", 7), ("超物攻", "super_phy_atk", 9),
     ("超物防", "super_phy_def", 9), ("超魔攻", "super_mag_atk", 9), ("超魔防", "super_mag_def", 9),
@@ -50,7 +51,8 @@ def iso_time(ts):
     return datetime.datetime.fromtimestamp(ts).isoformat(timespec="seconds") if ts is not None else None
 
 
-def write_json(path, pets, slots, code, decoded, version, source, captured_at, warnings, now=None, history=None):
+def write_json(path, pets, slots, code, decoded, version, source, captured_at, warnings, now=None, history=None,
+               warehouse_pending=None):
     """history 为历次抓包来源列表（合并导出时传入，含本次）；不传则不写该字段。"""
     now = now or datetime.datetime.now()
     data = {
@@ -66,6 +68,8 @@ def write_json(path, pets, slots, code, decoded, version, source, captured_at, w
     }
     if history is not None:
         data["history"] = history
+    if warehouse_pending is not None:
+        data["warehouse_pending"] = warehouse_pending
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2, default=_bytes_to_hex)
 
@@ -146,7 +150,7 @@ def _detail_rows(pets):
     return rows
 
 
-def write_xlsx(path, pets, slots=None):
+def write_xlsx(path, pets, slots=None, warehouse_pending=None):
     wb = Workbook()
     ws = wb.active
     ws.title = "精灵属性"
@@ -157,6 +161,11 @@ def write_xlsx(path, pets, slots=None):
         if key in PERCENT_KEYS:
             for (cell,) in ws.iter_rows(min_row=2, min_col=idx, max_col=idx):
                 cell.number_format = "0%"
+    if warehouse_pending and warehouse_pending.get("pets"):
+        _fill_sheet(wb.create_sheet("仓库待点开"), ["实例ID", "名字", "本体名", "等级", "精英"],
+                    [[p.get("instance_id"), p.get("name"), p.get("base_name"), p.get("level"),
+                      _yes(p.get("elite"))] for p in warehouse_pending["pets"]],
+                    widths=[10, 28, 30, 8, 8])
     if any(p.get("progression") for p in pets):
         _fill_sheet(wb.create_sheet("养成明细"), DETAIL_HEADER, _detail_rows(pets),
                     widths=[8, 26, 10, 6, 24, 6, 18, 6, 70], wrap_col=9)

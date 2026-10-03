@@ -51,6 +51,18 @@
 
 客户端类 `mmo.interfaces.pet.data:PetBuild` 解析的正是这些字段。强化之力、抵抗之力不在下发数据中，是客户端根据各养成模块算出来的（第二期处理）。
 
+### 3.2.1 精灵仓库：`2_1_S` 与 `2_1_R`
+
+精灵仓库打开时会下发 `_cmd == "2_1_S"`，结构为 `{"es": [...], "ns": [...], "rb": [], "spid": []}`。`es` 是精英仓库列表，`ns` 是普通仓库列表；每项只有 `id`（实例 ID）、`n`（名字）、`ri`（raceId）、`lv`（等级）、`customName`、`pr`、`fr`、`gd`、`lss`、`cps`、`srpi`、`sdpi` 等简要字段，没有 `fp` 等面板字段，不能当作精灵完整记录。
+
+在仓库中点开一只精灵时会下发 `_cmd == "2_1_R"`，结构为 `{"r": 1, "p": {...}}`。`p` 与 `2_1_10` 的 `pl[]` 使用相同的完整字段（包括 `id`、`n`、`r`、`lv`、`fp`、`fep`、`sgs`、`astrolabe`、`shenjue`、`badge` 等），可以直接按 `PetBriefInfo.parseInfo`、`parse_pet` 和养成解码路径处理。若没有登录抓包，文件可以只有 `2_1_R` 和 `2_1_S`。
+
+来源与顺序按消息位置（流序号、帧结束偏移）处理：`2_1_10` 只取最后一条；同一实例 ID 的多条 `2_1_R` 取最后一条。先按背包 `pl` 的原顺序输出；同 ID 的详情若晚于背包消息，则用仓库详情覆盖并标记来源为「仓库」，若早于背包则仍采用背包记录。之后按实例 ID 第一次出现在 `2_1_R` 的顺序，追加不在背包中的仓库详情。`2_1_S` 不产生完整精灵记录；只有仓库列表、没有背包或有效详情时仍视为没有抓到精灵数据。
+
+待点开清单只从 `2_1_S` 生成：按精英列表、普通列表的顺序检查条目，把其 `ri` 映射到图鉴本体 raceId，再看本体名是否以 `[灵初]` 开头；符合且实例 ID 尚未出现在合并后的 roster 中的条目列入 `warehouse_pending`。列表项只是提示用户下次抓包时逐只点开，不参与属性与养成计算。
+
+客户端出处：`petwarehouse` 模块 `PetWarehouseClient` 的 `CMD_VIEW_PET_LIST = 2_1_Q`、`CMD_VIEW_ALL_LIST = 2_1_S`、`CMD_SET_PET_ELITE = 2_1_O`、`CMD_SET_PET_RELEASE = 2_1_P`；`petdataservice` 的 `PetClient.cmdViewSinglePet = 2_1_R`，请求参数为 `{pi: 实例ID}`，响应 `params.p` 由 `PetBriefInfo.parseInfo` 解析，与背包使用同一个类。
+
 ### 3.3 皮肤与本体
 
 图鉴（`PetDictionaryDataItem`）中皮肤条目的 `groupRaceId` 指向本体，本体的 `groupRaceId` 为 0。例如 6499 罪犯克星·王者 → 6496 [灵初]追梦引航·王者。实测背包 84 只精灵分别对应 84 个不同的本体。
@@ -104,7 +116,7 @@ aoqi-wiki/
 
 1. `capture`（或 `--pcap`）得到 pcapng；
 2. `pcap` 取出源端口为 8000 的下行流；
-3. `gamemsg` 切帧、解码，取最后一条 `2_1_10`，得到精灵记录；
+3. `gamemsg` 切帧、解码，通过 `find_pet_records` 合并最后一条 `2_1_10` 与仓库 `2_1_R` 完整记录，并保留可选的 `2_1_S` 仓库列表；
 4. 用现有的 `resources` + `extract` 下载并解析图鉴，得到 raceId → 名字、品质、本体 raceId；
 5. 如果传了 `--code`，由 `formation_code` 解码并匹配；
 6. `roster_export` 输出 JSON 和 Excel。
@@ -144,10 +156,8 @@ aoqi-wiki/
 - `iter_frames(stream_bytes) -> Iterator[(起始偏移, flag, body)]`：
   - 开头是 `<` 时先跳到第一个 `\0` 之后；
   - 遇到长度为 0、或长度超出剩余数据时停止。
-- `decode_messages(stream) -> ([(起始偏移, 结束偏移, 消息)], warnings)`：只解码标志为 1 的帧。单帧解码失败时跳过，并记一条 warning（含帧序号）；但如果失败帧的字节里含有 `2_1_10`，直接抛 `MessageError`。
-- `find_pet_list(streams) -> (pl, warnings)`：在所有流中取**最后一条** `2_1_10` 的 `pl`。
-  - 找不到时抛 `MessageError("没有抓到精灵数据：请在抓包开始后重新登录游戏")`；
-  - 该帧在流里的结束位置之前如果有缺口，抛 `MessageError("抓包不完整…请重新抓包")`。
+- `decode_messages(stream) -> ([(起始偏移, 结束偏移, 消息)], warnings)`：只解码标志为 1 的帧。单帧解码失败时跳过，并记一条 warning（含帧序号）；但如果失败帧的字节里含有 `2_1_10` 或 `2_1_R`，直接抛 `MessageError`。
+- `find_pet_records(streams) -> (records, warehouse, warnings)`：在所有流中取最后一条 `2_1_10` 的 `pl`、按实例 ID 取 `2_1_R` 的最后详情，并可返回最后一条 `2_1_S` 的精英与普通仓库列表。背包内记录按 `pl` 顺序；同 ID 的仓库详情晚于背包消息时覆盖背包记录，否则保留背包记录；不在背包的详情按首次出现顺序追加。缺少完整背包和详情时抛「没有抓到精灵数据」；相关消息之后有受损流，或采用消息之前存在缺口时抛「抓包不完整」。
 - `parse_pet(raw) -> (dict, warnings)`，字段如下：
 
 | 输出字段 | 来源 |

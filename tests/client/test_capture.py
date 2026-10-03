@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from aoqi_client.capture import CaptureError, is_admin, run_capture
+from aoqi_client.capture import CaptureError, default_wait, is_admin, run_capture
 
 NOW = datetime.datetime(2026, 10, 1, 22, 5, 9)
 
@@ -87,3 +87,10 @@ def test_pktmon_missing(tmp_path):
 
 def test_is_admin_returns_bool():
     assert is_admin() in (True, False)
+
+
+def test_default_wait_explains_backpack_and_warehouse_capture(monkeypatch):
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt))
+    default_wait()
+    assert prompts == ["抓包已开始。可以：① 重新登录游戏（刷新背包）；② 打开精灵仓库，逐只点开要读取的精灵（补仓库数据，不用重新登录）；两者也可都做。完成后按回车……"]
