@@ -11,9 +11,10 @@ BattleInput 是纯 dict（便于 JSON 往返）：
             "stop_on_unsupported": 遇到未实现的机制是否立即中止（默认 false：记录并继续）},
   "sources": {来源说明，引擎不读取}
 }
-单位：{"uid", "team", "fighter_id", "race_id", "name", "slot", "panel", "skills",
+单位：{"uid", "team", "fighter_id", "race_id", "name", "slot", "panel", "skills", "skill_book",
        "relation", "plugins", "handlers", "tags", "initial", "job"（整数、字符串或 None）, "base_hp"}
 base_hp：可选，手填的基础生命值上限（没有面板的单位用；面板生命优先）。
+skill_book：可选，默认 {}；以技能 ID 的十进制字符串为键，记录实际技能及倍率、次数、子句和 kind_hint。
 initial：战报中的开战快照（生命、灵盾、气势已包含开战时机的效果，引擎不再重复叠加这些数值）。
 单位插件项：插件 ID，或 {"id", "params"?, "plugin"?}；带 plugin 时是内联插件（子句翻译结果），不查插件目录。
 英雄技：{"skill_id", "stats"（四项超属性定值）, "hp"（生命定值）, "damage_up", "damage_taken_down", "parsed"}
@@ -93,7 +94,7 @@ def _check_unit(u, where):
     if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot <= 8:
         raise InputError("%s：slot 应为 0–8" % where)
     for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None),
-                         ("handlers", []), ("job", None), ("base_hp", None)):
+                         ("handlers", []), ("job", None), ("base_hp", None), ("skill_book", {})):
         u.setdefault(key, copy.deepcopy(default))
     if u["base_hp"] is not None and not (_num(u["base_hp"]) and u["base_hp"] > 0):
         raise InputError("%s.base_hp 应为正数或 null" % where)
@@ -131,19 +132,21 @@ def _check_unit(u, where):
     skills = u["skills"]
     for kind in SKILL_KINDS:
         s = skills.get(kind) if isinstance(skills, dict) else None
-        if not isinstance(s, dict) or "id" not in s or "multiplier" not in s:
-            raise InputError("%s.skills.%s 应包含 id 与 multiplier" % (where, kind))
-        if s["multiplier"] is not None:
-            if not _num(s["multiplier"]):
-                raise InputError("%s.skills.%s.multiplier 应为数值或 null" % (where, kind))
-            if s["multiplier"] < 0:
-                raise InputError("%s.skills.%s.multiplier 不能为负数" % (where, kind))
-        s.setdefault("count", 1)
-        s.setdefault("clauses", [])
-        if not isinstance(s["count"], int) or isinstance(s["count"], bool) or s["count"] < 1:
-            raise InputError("%s.skills.%s.count 应为正整数" % (where, kind))
-        if not isinstance(s["clauses"], list) or not all(isinstance(c, str) for c in s["clauses"]):
-            raise InputError("%s.skills.%s.clauses 应为字符串列表" % (where, kind))
+        _check_skill(s, "%s.skills.%s" % (where, kind))
+    book = u["skill_book"]
+    if not isinstance(book, dict):
+        raise InputError("%s.skill_book 应为对象" % where)
+    for key, entry in book.items():
+        location = "%s.skill_book.%s" % (where, key)
+        if not isinstance(key, str) or re.fullmatch(r"[0-9]+", key) is None:
+            raise InputError("%s：键应为技能 ID 的十进制字符串" % location)
+        _check_skill(entry, location)
+        if (not isinstance(entry["id"], int) or isinstance(entry["id"], bool)
+                or str(entry["id"]) != key):
+            raise InputError("%s.id 应为与键一致的整数" % location)
+        entry.setdefault("kind_hint", None)
+        if entry["kind_hint"] not in ("normal", "ultimate", None):
+            raise InputError("%s.kind_hint 应为 normal、ultimate 或 null" % location)
     rel = u["relation"]
     if rel is not None:
         if (not isinstance(rel, dict) or rel.get("kind") not in RELATIONS
@@ -164,6 +167,23 @@ def _check_unit(u, where):
     if not isinstance(u["handlers"], list) or not all(
             isinstance(h, str) and _HANDLER.match(h) for h in u["handlers"]):
         raise InputError("%s.handlers 应为形如 handler:<raceId> 的字符串列表" % where)
+
+
+def _check_skill(s, where):
+    """图鉴技能与技能簿共用倍率、次数和子句校验。"""
+    if not isinstance(s, dict) or "id" not in s or "multiplier" not in s:
+        raise InputError("%s 应包含 id 与 multiplier" % where)
+    if s["multiplier"] is not None:
+        if not _num(s["multiplier"]):
+            raise InputError("%s.multiplier 应为数值或 null" % where)
+        if s["multiplier"] < 0:
+            raise InputError("%s.multiplier 不能为负数" % where)
+    s.setdefault("count", 1)
+    s.setdefault("clauses", [])
+    if not isinstance(s["count"], int) or isinstance(s["count"], bool) or s["count"] < 1:
+        raise InputError("%s.count 应为正整数" % where)
+    if not isinstance(s["clauses"], list) or not all(isinstance(c, str) for c in s["clauses"]):
+        raise InputError("%s.clauses 应为字符串列表" % where)
 
 
 def _check_relation_cycles(units, by_uid):

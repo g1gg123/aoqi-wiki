@@ -42,6 +42,47 @@ def by_key(result):
     return {c["key"]: c for c in result["checks"]}
 
 
+def test_skill_book_normal_uses_multiplier_and_spends_block_power():
+    us = units()
+    us[0]["skill_book"] = {"106551": {"id": 106551, "multiplier": 2.0, "kind_hint": "normal"}}
+    us[-1]["panel"]["格挡率"] = 0.9
+    records = [rec(i, (0, 1), 106551, [((1, 2), 500, 1000000 - 500 * i)],
+                   regular=(i == 1), avg=50 + 50 * i) for i in (1, 2, 3)]
+    for r in records:
+        r["targets"][0]["block"] = True
+    c = by_key(replay(make_input(us), battle(records), {}))
+    assert (c["skill_choice"]["checked"], c["skill_choice"]["matched"]) == (1, 1)
+    assert "其他技能" not in c["skill_choice"]["skipped"]
+    assert (c["damage_single"]["checked"], c["damage_single"]["matched"]) == (3, 3)
+    assert c["vigour"]["matched"] == 3
+    assert (c["block_power"]["checked"], c["block_power"]["matched"]) == (3, 2)
+    d = c["block_power"]["differences"][0]
+    assert (d["record"], d["block_power"], d["cost"]) == (3, 140, 200)
+
+
+def test_skill_book_other_known_and_unknown_multipliers():
+    us = units()
+    us[0]["skill_book"] = {"306551": {"id": 306551, "multiplier": 2.0, "kind_hint": None}}
+    r = rec(1, (0, 1), 306551, [((1, 2), 1000, 999000)])
+    c = by_key(replay(make_input(us), battle([r]), {}))
+    assert c["skill_choice"]["skipped"] == {"其他技能": 1}
+    assert (c["damage_single"]["checked"], c["damage_single"]["matched"]) == (1, 1)
+    us[0]["skill_book"]["306551"]["multiplier"] = None
+    c = by_key(replay(make_input(us), battle([r]), {}))
+    assert c["damage_single"]["skipped"] == {"技能倍率未知": 1}
+
+
+def test_skill_book_ultimate_uses_category_for_choice_and_vigour():
+    us = units()
+    us[0]["panel"]["起始气势"] = 150
+    us[0]["skill_book"] = {"206634": {"id": 206634, "multiplier": 2.0, "kind_hint": "ultimate"}}
+    r = rec(1, (0, 1), 206634, [((1, 2), 1000, 999000)], avg=0)
+    c = by_key(replay(make_input(us), battle([r]), {}))
+    assert c["skill_choice"]["matched"] == 1
+    assert c["damage_single"]["matched"] == 1
+    assert c["vigour"]["matched"] == 1
+
+
 def test_block_power_matches_and_differences_before_each_hit():
     us = units()
     us[-1]["panel"]["格挡率"] = 0.2

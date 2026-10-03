@@ -54,6 +54,24 @@ def skill_entry(src, sid):
             "count": (parsed["attack"] or {}).get("count", 1), "clauses": parsed["clauses"]}
 
 
+def skill_book_from_report(src, battle):
+    """按单位收集战报实际技能，去重并保留首次出现顺序；首位 1/2 推断类别（待验证）。"""
+    book = {}
+    for action in battle.get("actions") or []:
+        source = action.get("source")
+        sid = action.get("skill_id")
+        if action.get("kind") != "skill" or not source or sid is None:
+            continue
+        uid = uid_of(source["team_id"], source["fighter_id"])
+        entries = book.setdefault(uid, {})
+        key = str(sid)
+        if key not in entries:
+            entry = skill_entry(src, sid)
+            entry["kind_hint"] = {"1": "normal", "2": "ultimate"}.get(key[0])
+            entries[key] = entry
+    return book
+
+
 def _assemble(src, units, entry_ids, handler_races, stargods=None):
     """给每个单位挂词条/星神插件与专属处理器，返回 {uid: 未建模清单}。
 
@@ -139,6 +157,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         warnings += w
     overrides = enemy_panel_overrides or {}
     units, stargods = [], {}
+    book = skill_book_from_report(src, battle)
     for f in battle.get("fighters") or []:
         team, fid = f["team_id"], f["fighter_id"]
         raw = f.get("raw") or {}
@@ -163,6 +182,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             "initial": {"max_hp": f.get("max_hp"), "hp": f.get("hp"), "vigour": f.get("vigour"),
                         "shield": raw.get("shp") or 0},
         }
+        catalog_ids = (unit["skills"]["normal"]["id"], unit["skills"]["ultimate"]["id"])
+        unit["skill_book"] = {k: v for k, v in book.get(unit["uid"], {}).items() if int(k) not in catalog_ids}
         if record is not None:
             power_max = _number(record.get("xzdl"))
             if power_max is not None:

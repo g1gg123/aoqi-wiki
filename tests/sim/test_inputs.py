@@ -53,6 +53,44 @@ def test_skill_and_hero_entries():
     assert hero_entry(src, 999)["parsed"] is False
 
 
+def test_skill_book_collects_ids_in_order_and_infers_kind():
+    from aoqi_sim.inputs import skill_book_from_report
+
+    source = {"team_id": 0, "fighter_id": 2102}
+    report = {"actions": [
+        {"kind": "skill", "source": source, "skill_id": sid}
+        for sid in (206982, 106982, 206982, 306260, 100713)
+    ] + [{"kind": "skill", "skill_id": 999},
+         {"kind": "skill", "source": source},
+         {"kind": "virtual", "source": source, "skill_id": 888},
+         {"kind": "skill", "source": {"team_id": 1, "fighter_id": 2102}, "skill_id": 106982}]}
+    book = skill_book_from_report({"skills": SKILLS}, report)
+    assert list(book["0:2102"]) == ["206982", "106982", "306260", "100713"]
+    assert [e["kind_hint"] for e in book["0:2102"].values()] == ["ultimate", "normal", None, "normal"]
+    assert book["0:2102"]["206982"] == dict(skill_entry({"skills": SKILLS}, 206982), kind_hint="ultimate")
+    assert book["0:2102"]["100713"]["multiplier"] is None
+    assert list(book["1:2102"]) == ["106982"]
+    assert skill_book_from_report({}, {}) == {}
+
+
+def test_from_report_excludes_catalog_skills_and_keeps_enemy_book():
+    report = battle()
+    report["actions"] = [{"kind": "skill", "source": {"team_id": team, "fighter_id": fid}, "skill_id": sid}
+                         for team, fid, sid in [(0, 2102, 106982), (0, 2102, 206982),
+                                                (0, 2102, 106551), (1, 5, 206634)]]
+    inp, _ = from_report(src_stub(), report, {})
+    assert list(inp["units"][0]["skill_book"]) == ["106551"]
+    lineup = lineup_from_input(inp)
+    assert lineup["units"][0]["skill_book"] == inp["units"][1]["skill_book"]
+    src = dict(src_stub(), dictionary=DICTIONARY)
+    formed, _ = from_formation(src, CODE, ROSTER, lineup)
+    assert all("skill_book" not in u for u in formed["units"] if u["team"] == 0)
+    assert formed["units"][-1]["skill_book"] == lineup["units"][0]["skill_book"]
+    report["fighters"][0]["raw"].update(nskill=None, uskills=None)
+    inp, _ = from_report(src_stub(), report, {})
+    assert list(inp["units"][0]["skill_book"]) == ["106982", "206982", "106551"]
+
+
 def test_from_report_builds_valid_input_with_recomputed_panel():
     raw = dict(RAW, ip="120#0#0#0#0#0#0#120#100#100#100#100", lv=120, r=6982)
     inp, warnings = from_report(src_stub(), battle(), {2102: raw})

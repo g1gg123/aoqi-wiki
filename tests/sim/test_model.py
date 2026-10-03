@@ -11,6 +11,39 @@ def base():
     return make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)])
 
 
+def test_skill_book_defaults_and_valid_entries():
+    data = base()
+    data["units"][0]["skill_book"] = {
+        "106551": {"id": 106551, "multiplier": 2.0, "kind_hint": "normal"},
+        "206634": {"id": 206634, "multiplier": None, "kind_hint": "ultimate"},
+        "306634": {"id": 306634, "multiplier": 0, "count": 2, "clauses": ["测试"], "kind_hint": None},
+    }
+    before = copy.deepcopy(data)
+    out, _ = normalize_input(data)
+    assert data == before
+    assert out["units"][1]["skill_book"] == {}
+    entry = out["units"][0]["skill_book"]["106551"]
+    assert entry["count"] == 1 and entry["clauses"] == []
+
+
+@pytest.mark.parametrize("book", [
+    None, [], {106551: {}}, {"abc": {}}, {"106551\n": {}}, {"-106551": {}},
+    {"106551": []}, {"106551": {}},
+] + [{"106551": dict({"id": 106551, "multiplier": 2, "kind_hint": None}, **change)}
+     for change in [
+         {"id": 106552}, {"id": "106551"}, {"id": 106551.0}, {"id": True},
+         {"multiplier": -1}, {"multiplier": True}, {"multiplier": "2"},
+         {"multiplier": float("nan")}, {"multiplier": float("inf")},
+         {"count": 0}, {"count": True}, {"count": 1.5},
+         {"clauses": "测试"}, {"clauses": [1]}, {"kind_hint": "other"}, {"kind_hint": []},
+     ]])
+def test_invalid_skill_book_points_to_unit(book):
+    data = base()
+    data["units"][0]["skill_book"] = book
+    with pytest.raises(InputError, match=re.escape("units[0].skill_book")):
+        normalize_input(data)
+
+
 def test_normalize_fills_defaults_and_keeps_input():
     data = base()
     del data["units"][0]["tags"]

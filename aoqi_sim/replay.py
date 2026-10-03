@@ -295,6 +295,13 @@ def replay(battle_input, battle, plugins, handlers=None):
         sid = rec.get("skill_id")
         kind = ("normal" if sid == skills["normal"]["id"] else
                 "ultimate" if sid == skills["ultimate"]["id"] else "other")
+        book = u.spec.get("skill_book") or {}
+        in_book = kind == "other" and str(sid) in book
+        if in_book:
+            skill = book[str(sid)]
+            kind = skill["kind_hint"] or "other"
+        else:
+            skill = skills[kind] if kind != "other" else {"id": sid, "multiplier": None}
         if not regular:
             checks["skill_choice"].skip("额外出手")
         elif kind == "other":
@@ -311,7 +318,6 @@ def replay(battle_input, battle, plugins, handlers=None):
             enemies = [(e.uid, e.slot) for e in eng.units.values() if e.team != u.team and e.alive]
             pred = pick_single(u.slot, enemies)
             checks["target"].check(pred == hits[0]["uid"], ctx, hits[0]["uid"], pred)
-        skill = skills[kind] if kind != "other" else {"id": sid, "multiplier": None}
         log_start = len(eng.log)
         if not u.alive:
             diagnostics.append("%s：出手者 %s 在同步状态下已死亡，本条不执行" % (where, actor))
@@ -324,7 +330,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         dkey = "damage_single" if len(hits) == 1 else "damage_multi"
         for i, h in enumerate(hits):
             p = predicted_hits[i] if i < len(predicted_hits) else None
-            if kind == "other":
+            if kind == "other" and not in_book:
                 checks[dkey].skip("其他技能")
             elif skill["multiplier"] is None:
                 checks[dkey].skip("技能倍率未知")
