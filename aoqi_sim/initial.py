@@ -8,6 +8,8 @@
 import math
 import re
 
+from .skills import split_clauses
+
 BASE_VIGOUR = 50
 
 # 关卡布阵 buff 编码「效果ID:层数:参数」。只登记有关卡说明文字对应的编号。
@@ -22,7 +24,8 @@ _HERO = re.compile(r"超物攻、超魔攻、超物防、超魔防、生命值�
 # 另一种写法：「增加全属性25000点、生命50000点」。神运死令实测全属性不计入生命，生命只加后者。
 _HERO_ALL = re.compile(r"增加全属性(\d+)点、生命(\d+)点")
 _HERO_RATES = re.compile(r"伤害提升(\d+)%，受伤(?:降低|减少)(\d+)%")
-_LEGEND_HP = re.compile(r"生命值和生命上限提升(\d+)%")
+# 官方写法有「生命值和生命上限」「生命值和生命值上限」「生命值与生命上限」「生命和生命值上限」等
+_LEGEND_HP = re.compile(r"生命值?[和与]生命值?上限提升(\d+)%")
 
 
 def parse_stage_buffs(code):
@@ -63,9 +66,16 @@ def hero_bonus(desc):
 
 
 def legend_hp_rate(desc):
-    """天命技中「生命值和生命上限提升 x%」的比例，没有则为 0。"""
-    m = _LEGEND_HP.search(desc or "")
-    return int(m.group(1)) / 100 if m else 0.0
+    """天命技中常驻的「生命值和生命上限提升 x%」比例，没有则为 0。
+
+    只取「拥有……」子句或整句就是这一项的子句；带时机或条件的（「第1个大回合开始时获得…」
+    「进入战斗时，若…则获得…」）不是开战生命的一部分。
+    """
+    for clause in split_clauses(desc):
+        m = _LEGEND_HP.search(clause)
+        if m and (clause.startswith("拥有") or m.group(0) == clause):
+            return int(m.group(1)) / 100
+    return 0.0
 
 
 def initial_state(panel, stage_hp_rate=0.0, legend_rate=0.0, hero_hp=0, hero_stats=None):

@@ -116,3 +116,14 @@ def test_expected_initial_rejects_unsupported_template():
 def test_team_heroes():
     assert team_heroes(_battle()) == {0: 307148, 1: 307148}
     assert team_heroes({}) == {}
+
+
+@pytest.mark.parametrize("desc,rate", [
+    ("1.拥有[灵初被动]； 2.拥有[坚固防御·200]、生命值与生命上限提升200%", 2.0),
+    ("3.拥有生命值和生命值上限提升200%，[生命补给·50%]", 2.0),
+    ("2.拥有免疫气势降低效果，生命和生命值上限提升65%", 0.65),
+    ("3.第1个大回合开始时，获得生命值和生命上限提升40%（每使用1位女性精灵就令该数值提升10%，上限100%)", 0.0),
+    ("3.进入战斗时，若己阵使用了灵初路因加德，则获得以下效果：\n获得生命与生命上限提升100%", 0.0),
+])
+def test_legend_hp_rate_wordings(desc, rate):
+    assert legend_hp_rate(desc) == rate
