@@ -127,3 +127,12 @@ def test_team_heroes():
 ])
 def test_legend_hp_rate_wordings(desc, rate):
     assert legend_hp_rate(desc) == rate
+
+
+def test_book_spirit_rate_applied_before_stage():
+    from aoqi_sim.initial import companion_hp_rate
+    assert companion_hp_rate(6764, 7346) == 0.5
+    assert companion_hp_rate(6764, 6761) == 0.0 and companion_hp_rate(6764, None) == 0.0
+    state = initial_state({"生命": 4053101}, stage_hp_rate=2.0, hero_hp=50000, book_rate=0.5)
+    assert state["max_hp"] == 18288953            # 刷关战报：再无世间·薄伽丘 + 塔梨
+    assert initial_state({"生命": 4523524}, hero_hp=50000, book_rate=0.5)["max_hp"] == 6835286

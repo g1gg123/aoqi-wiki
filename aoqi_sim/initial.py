@@ -65,6 +65,21 @@ def hero_bonus(desc):
     return out
 
 
+# 书灵（被吞噬的伙伴精灵）带来的生命上限倍率：{(主体本体 raceId, 书灵本体 raceId): 比例}。
+# 灵初薄伽丘（6764 系）吞噬塔梨（7346 系）时生命 +50%（用户说明；刷关 7 场敌我双方核对：
+# 开战生命上限 = floor(floor(floor(面板 × 1.5) × (1+关卡)) × (1+天命)) + 英雄技，见 initial_state）。
+# 开战灵盾「100%基础生命值上限」仍按原面板，所以不改基础生命；游戏内说明还给[强化受伤降低]，尚未建模。
+COMPANION_HP_RATES = {(6764, 7346): 0.5}
+COMPANION_NAMES = {7346: "塔梨"}
+
+
+def companion_hp_rate(owner_base, companion_base):
+    """主体与书灵的本体 raceId → 生命上限加成比例，没有书灵或不在表中时为 0。"""
+    if owner_base is None or companion_base is None:
+        return 0.0
+    return COMPANION_HP_RATES.get((int(owner_base), int(companion_base)), 0.0)
+
+
 def legend_hp_rate(desc):
     """天命技中常驻的「生命值和生命上限提升 x%」比例，没有则为 0。
 
@@ -78,10 +93,15 @@ def legend_hp_rate(desc):
     return 0.0
 
 
-def initial_state(panel, stage_hp_rate=0.0, legend_rate=0.0, hero_hp=0, hero_stats=None):
-    """面板 → 开战时的生命上限、生命、气势与四项超属性。hero_stats 缺省时与 hero_hp 相同。"""
+def initial_state(panel, stage_hp_rate=0.0, legend_rate=0.0, hero_hp=0, hero_stats=None, book_rate=0.0):
+    """面板 → 开战时的生命上限、生命、气势与四项超属性。hero_stats 缺省时与 hero_hp 相同。
+
+    书灵加成最先乘在面板上（再无世间·薄伽丘：floor(floor(4053101×1.5)×3)+50000=18288953 与战报一致，
+    先乘关卡会多 1），之后依次是关卡、天命技、英雄技定值。
+    """
     hero_stats = hero_hp if hero_stats is None else hero_stats
-    max_hp = math.floor(math.floor(panel["生命"] * (1 + stage_hp_rate)) * (1 + legend_rate)) + hero_hp
+    base = math.floor(panel["生命"] * (1 + book_rate)) if book_rate else panel["生命"]
+    max_hp = math.floor(math.floor(base * (1 + stage_hp_rate)) * (1 + legend_rate)) + hero_hp
     return {"max_hp": max_hp, "hp": max_hp,
             "vigour": BASE_VIGOUR + int(panel.get("起始气势", 0)),
             "stats": {k: panel[k] + hero_stats for k in ("超物攻", "超魔攻", "超物防", "超魔防")}}

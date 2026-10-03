@@ -14,7 +14,8 @@ from aoqi_client.panel import (PanelError, compute_panel, panel_from_codes, pars
 from aoqi_client.progconfig import load_config
 from aoqi_client.swf import binary_blobs
 
-from .initial import hero_bonus, initial_state, legend_hp_rate, parse_stage_buffs
+from .initial import (COMPANION_NAMES, companion_hp_rate, hero_bonus, initial_state, legend_hp_rate,
+                      parse_stage_buffs)
 
 KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate", "battleconfig",
         "petbadgeservice", "astrolabeservice", "stargodservice", "sacredequipmentservice",
@@ -71,6 +72,7 @@ def enemy_panels(src, formation_id):
     if not isinstance(formation, dict):
         raise PanelError("没有阵型 %s 的布阵配置" % formation_id)
     units, warnings = {}, []
+    by_id = {int(p["id"]): p for p in formation.get("pets") or [] if "id" in p}
     for pet in formation.get("pets") or []:
         race = int(pet["r"])
         key = template_key(race, src["dictionary"])
@@ -87,9 +89,27 @@ def enemy_panels(src, formation_id):
         units[int(pet["id"])] = {"race_id": race, "name": pet.get("n"), "template_key": key,
                                  "template_id": pet.get("strengthenId"), "codes": codes, "panel": panel,
                                  "stage": stage, "unknown_buffs": unknown,
-                                 "contract": {k: pet[k] for k in ("sepi", "srpi") if k in pet}}
+                                 "contract": {k: pet[k] for k in ("sepi", "srpi") if k in pet},
+                                 "companion_race": _companion_from_formation(pet, by_id)}
     rest = {k: v for k, v in formation.items() if k != "pets"}
     return units, rest, warnings
+
+
+def _companion_from_formation(pet, by_id):
+    """布阵的 cepi 指向同一布阵中作为书灵的精灵 id（不上场），返回它的 raceId。"""
+    other = by_id.get(int(pet["cepi"])) if pet.get("cepi") not in (None, "") else None
+    return int(other["r"]) if other else None
+
+
+def _companion_from_roster(raw):
+    """背包原始记录：acps 是可选书灵列表，cppl 是当前选中书灵的完整数据（按 id 对应），返回其 raceId。"""
+    chosen = raw.get("cppl")
+    if not isinstance(chosen, dict) or chosen.get("id") in (None, ""):
+        return None
+    for item in raw.get("acps") or []:
+        if isinstance(item, dict) and str(item.get("id")) == str(chosen["id"]):
+            return int(item.get("r") or item.get("fr"))
+    return None
 
 
 def own_panels(src, roster):
@@ -102,7 +122,8 @@ def own_panels(src, roster):
                  "超物防": p["super_phy_def"], "超魔防": p["super_mag_def"],
                  "起始气势": props.get("起始气势", 0.0)}
         units[int(p["instance_id"])] = {"race_id": p["race_id"], "name": p.get("name"), "panel": panel,
-                                        "stage": {}, "unknown_buffs": []}
+                                        "stage": {}, "unknown_buffs": [],
+                                        "companion_race": _companion_from_roster(raw)}
     return units
 
 
@@ -180,11 +201,17 @@ def expected_initial(src, battle, roster, formation_id):
         bonus = (hero_info.get(team) or {}).get("bonus") or {}
         for fid, unit in pool.items():
             legend_id, legend_rate = _legend(src, unit["race_id"])
+            companion = unit.get("companion_race")
+            companion_base = int(template_key(companion, src["dictionary"])) if companion else None
+            book_rate = companion_hp_rate(int(template_key(unit["race_id"], src["dictionary"])), companion_base)
             state = initial_state(unit["panel"], unit["stage"].get("生命上限率", 0.0), legend_rate,
-                                  bonus.get("hp", 0), bonus.get("stats", 0))
+                                  bonus.get("hp", 0), bonus.get("stats", 0), book_rate=book_rate)
             notes = []
             if legend_rate:
                 notes.append("天命技 %s：生命 +%d%%" % (legend_id, round(legend_rate * 100)))
+            if book_rate:
+                notes.append("书灵 %s：生命 +%d%%" % (COMPANION_NAMES.get(companion_base, companion),
+                                                    round(book_rate * 100)))
             if unit["unknown_buffs"]:
                 notes.append("未登记的布阵 buff：%s" % "#".join(unit["unknown_buffs"]))
             state["notes"] = notes
