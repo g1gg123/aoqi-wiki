@@ -18,7 +18,7 @@ PET_COLUMNS = [
     ("破击率", "strike", 8), ("格挡率", "block", 8),
     ("强化之力", "strengthen_power", 9), ("抵抗之力", "resist_power", 9),
     ("星神", "stargod", 50), ("天迹星轮", "astrolabe", 50), ("源兽神觉", "shenjue", 22),
-    ("元魂", "badge", 50),
+    ("元魂", "badge", 50), ("最后抓取", "last_seen", 20),
 ]
 PERCENT_KEYS = {"crit", "anti_crit", "hit", "evade", "strike", "block"}
 # 有养成解码结果时，这四列显示摘要；否则退回原始编码
@@ -46,12 +46,16 @@ def _slot_json(s):
     return out
 
 
-def write_json(path, pets, slots, code, decoded, version, source, captured_at, warnings, now=None):
+def iso_time(ts):
+    return datetime.datetime.fromtimestamp(ts).isoformat(timespec="seconds") if ts is not None else None
+
+
+def write_json(path, pets, slots, code, decoded, version, source, captured_at, warnings, now=None, history=None):
+    """history 为历次抓包来源列表（合并导出时传入，含本次）；不传则不写该字段。"""
     now = now or datetime.datetime.now()
     data = {
         "source": source,
-        "captured_at": (datetime.datetime.fromtimestamp(captured_at).isoformat(timespec="seconds")
-                        if captured_at is not None else None),
+        "captured_at": iso_time(captured_at),
         "generated_at": now.isoformat(timespec="seconds"),
         "resource_version": version,
         "count": len(pets),
@@ -60,6 +64,8 @@ def write_json(path, pets, slots, code, decoded, version, source, captured_at, w
             "code": code, "decoded": decoded, "slots": [_slot_json(s) for s in slots]},
         "warnings": warnings,
     }
+    if history is not None:
+        data["history"] = history
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2, default=_bytes_to_hex)
 

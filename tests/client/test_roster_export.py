@@ -64,7 +64,7 @@ def test_write_xlsx_pets_only(tmp_path):
     assert wb.sheetnames == ["精灵属性"]
     ws = wb["精灵属性"]
     header = [c.value for c in ws[1]]
-    assert header[:3] == ["实例ID", "名字", "raceId"] and header[-1] == "元魂" and len(header) == 27
+    assert header[:3] == ["实例ID", "名字", "raceId"] and header[-2:] == ["元魂", "最后抓取"] and len(header) == 28
     assert header[21:23] == ["强化之力", "抵抗之力"]
     row = {h: c for h, c in zip(header, ws[2])}
     assert row["生命"].value == 4461586 and row["速度"].value == 1490

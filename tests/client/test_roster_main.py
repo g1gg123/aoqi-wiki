@@ -164,7 +164,7 @@ def test_main_bad_code_fails_before_capture(capsys):
 
 def test_main_captures_then_runs(monkeypatch, capsys):
     seen = {}
-    monkeypatch.setattr(app, "run", lambda pcap, code, d, out: seen.update(pcap=pcap, out=out) or 0)
+    monkeypatch.setattr(app, "run", lambda pcap, code, d, out, **kw: seen.update(pcap=pcap, out=out) or 0)
     assert app.main(["--capture-dir", "cap", "--out", "o"], admin=lambda: True,
                     capture=lambda d: os.path.join(d, "x.pcapng")) == 0
     assert seen == {"pcap": os.path.join("cap", "x.pcapng"), "out": "o"}
@@ -179,7 +179,7 @@ def test_main_capture_error(capsys):
 
 
 def test_main_pcap_skips_admin_check(monkeypatch):
-    monkeypatch.setattr(app, "run", lambda pcap, code, d, out: 0)
+    monkeypatch.setattr(app, "run", lambda pcap, code, d, out, **kw: 0)
     assert app.main(["--pcap", "a.pcapng"], admin=lambda: False) == 0
 
 
@@ -203,7 +203,7 @@ def test_default_dirs_relative_to_script(monkeypatch, tmp_path):
     # 审查（上调为 Important）：管理员 PowerShell 默认在 system32，默认目录不能跟着当前目录走
     here = os.path.dirname(os.path.abspath(app.__file__))
     seen = {}
-    monkeypatch.setattr(app, "run", lambda pcap, code, d, out: seen.update(cache=d.cache_dir, out=out) or 0)
+    monkeypatch.setattr(app, "run", lambda pcap, code, d, out, **kw: seen.update(cache=d.cache_dir, out=out) or 0)
     monkeypatch.chdir(str(tmp_path))
     caps = []
     assert app.main([], admin=lambda: True, capture=lambda d: caps.append(d) or "x.pcapng") == 0
@@ -273,3 +273,45 @@ def test_summary_printed_after_warnings(tmp_path, table):
     w_idx = max(i for i, line in enumerate(logs) if "99999" in line)
     s_idx = [i for i, line in enumerate(logs) if line.startswith("完成：")][0]
     assert s_idx > w_idx
+
+
+def test_run_merges_into_previous_export(tmp_path, table):
+    first = write_pcap(tmp_path, PETS)
+    assert app.run(first, None, FakeDownloader(table), str(tmp_path), log=lambda s: None) == 0
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    updated = dict(raw_pet(1, "月下玫瑰·薇斯佩拉", 7606, 35000))
+    second = write_pcap(second_dir, [updated, raw_pet(3, "新精灵", 7606, 20000)])
+    logs = []
+    assert app.run(second, None, FakeDownloader(table), str(tmp_path), log=logs.append) == 0
+    d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    assert [p["instance_id"] for p in d["pets"]] == [2, 1, 3]          # 旧顺序保留，新精灵追加在末尾
+    assert d["pets"][1]["power"] == 35000                              # 抓到的精灵更新为新数据
+    assert d["count"] == 3 and len(d["history"]) == 2
+    assert all(p["last_seen"] for p in d["pets"])
+    assert any("更新 1，新增 1），保留未抓到的 1 只" in line for line in logs)
+
+
+def test_run_replace_overwrites(tmp_path, table):
+    assert app.run(write_pcap(tmp_path, PETS), None, FakeDownloader(table), str(tmp_path), log=lambda s: None) == 0
+    one = tmp_path / "one"
+    one.mkdir()
+    pcap = write_pcap(one, [raw_pet(3, "新精灵", 7606, 20000)])
+    assert app.run(pcap, None, FakeDownloader(table), str(tmp_path), log=lambda s: None, replace=True) == 0
+    d = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    assert [p["instance_id"] for p in d["pets"]] == [3]
+
+
+def test_run_refuses_to_overwrite_unreadable_export(tmp_path, table):
+    (tmp_path / "roster.json").write_text("{坏", encoding="utf-8")
+    logs = []
+    assert app.run(write_pcap(tmp_path, PETS), None, FakeDownloader(table), str(tmp_path), log=logs.append) == 1
+    assert (tmp_path / "roster.json").read_text(encoding="utf-8") == "{坏"
+    assert any("--replace" in line for line in logs)
+
+
+def test_main_passes_replace(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(app, "run", lambda pcap, code, d, out, **kw: seen.update(kw) or 0)
+    assert app.main(["--pcap", "a.pcapng", "--replace"], admin=lambda: False) == 0
+    assert seen == {"replace": True}

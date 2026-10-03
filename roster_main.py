@@ -14,7 +14,8 @@ from aoqi_client.pcap import PcapError, server_streams
 from aoqi_client.progconfig import ConfigError, load_config
 from aoqi_client.progression import decode_pet
 from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_all
-from aoqi_client.roster_export import write_json, write_xlsx
+from aoqi_client.roster_export import iso_time, write_json, write_xlsx
+from aoqi_client.roster_merge import MergeError, load_previous, merge_history, merge_pets
 from aoqi_client.swf import SwfError
 
 DICT_KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate")
@@ -72,7 +73,8 @@ def decode_progression(pets, files, warnings):
     return mismatched
 
 
-def run(pcap_path, code, downloader, out_dir, log=print):
+def run(pcap_path, code, downloader, out_dir, log=print, replace=False):
+    """replace=False（默认）时把本次抓到的精灵并入已有的 roster.json，见 roster_merge。"""
     decoded = None
     if code:
         try:
@@ -107,6 +109,23 @@ def run(pcap_path, code, downloader, out_dir, log=print):
     enrich(pets, info, warnings)
     mismatched = decode_progression(pets, res.files, warnings)
     pets.sort(key=lambda p: p.get("power") or 0, reverse=True)
+    json_path = os.path.join(out_dir, "roster.json")
+    xlsx_path = os.path.join(out_dir, "roster.xlsx")
+    history, merge_note = None, None
+    if not replace:
+        try:
+            old = load_previous(json_path)
+        except MergeError as e:
+            log("%s。为避免丢失已有数据，本次未写入；确认可以覆盖时请加 --replace" % e)
+            return 1
+        seen = iso_time(captured_at)
+        history = merge_history(old) + [{"source": pcap_path, "captured_at": seen, "count": len(pets)}]
+        if old is not None:
+            pets, st = merge_pets(old["pets"], pets, seen, old.get("captured_at"))
+            merge_note = "本次抓到 %d 只（更新 %d，新增 %d），保留未抓到的 %d 只" % (
+                st["updated"] + st["added"], st["updated"], st["added"], st["kept"])
+        else:
+            pets = [dict(p, last_seen=seen) for p in pets]
     slots = None
     if decoded is not None:
         try:
@@ -117,9 +136,8 @@ def run(pcap_path, code, downloader, out_dir, log=print):
         warnings += w
 
     os.makedirs(out_dir, exist_ok=True)
-    json_path = os.path.join(out_dir, "roster.json")
-    xlsx_path = os.path.join(out_dir, "roster.xlsx")
-    write_json(json_path, pets, slots, code, decoded, res.version, pcap_path, captured_at, warnings)
+    write_json(json_path, pets, slots, code, decoded, res.version, pcap_path, captured_at, warnings,
+               history=history)
     result = 0
     try:
         write_xlsx(xlsx_path, pets, slots)
@@ -128,6 +146,8 @@ def run(pcap_path, code, downloader, out_dir, log=print):
         result = 1
 
     summary = "完成：背包精灵 %d 只" % len(pets)
+    if merge_note:
+        summary += "（%s）" % merge_note
     if slots is not None:
         used = [s for s in slots if s["base_race_id"] is not None]
         summary += "，阵型 %d 格（已匹配 %d，未拥有 %d）" % (
@@ -155,6 +175,8 @@ def main(argv=None, admin=is_admin, capture=run_capture):
                    help="自动抓包时抓包文件的保存目录（默认为程序目录下的 capture）")
     p.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载资源")
     p.add_argument("--delay", type=float, default=0.5, help="两次请求之间的最小间隔（秒）")
+    p.add_argument("--replace", action="store_true",
+                   help="覆盖已有的 roster.json/xlsx（默认把本次抓到的精灵并入已有导出）")
     a = p.parse_args(argv)
     try:
         if a.code:
@@ -174,7 +196,8 @@ def main(argv=None, admin=is_admin, capture=run_capture):
                 print("抓包失败：%s" % e)
                 return 1
             print("抓包文件：%s（下次可用 --pcap 直接解析）" % pcap)
-        return run(pcap, a.code, Downloader(a.cache, delay=a.delay, refresh=a.refresh), a.out)
+        return run(pcap, a.code, Downloader(a.cache, delay=a.delay, refresh=a.refresh), a.out,
+                   replace=a.replace)
     except KeyboardInterrupt:
         print("已取消")
         return 1
