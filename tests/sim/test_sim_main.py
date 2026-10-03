@@ -27,6 +27,73 @@ def inspection_file(tmp_path):
     return write(tmp_path / "insp.json", {"status": "found", "capture_complete": True, "battles": [{}]})
 
 
+def test_from_report_scene_preset(tmp_path, monkeypatch, capsys):
+    stub_source(monkeypatch)
+    captured = {}
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        return make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), ["原有警告"]
+
+    monkeypatch.setattr(app, "from_report", capture)
+    assert app.main(["from-report", "--inspection", inspection_file(tmp_path),
+                     "--roster", str(tmp_path / "missing.json"), "--out", str(tmp_path / "in.json"),
+                     "--cache", str(tmp_path / "临时资源"), "--preset", "神运死令-4",
+                     "--scene-plugin", "0:scene.shenyunsiling-4"]) == 0
+    assert captured["scene"] == {"plugins": {"0": ["scene.shenyunsiling-4"],
+                                             "1": ["scene.shenyunsiling-4"]},
+                                 "handlers": {"0": [], "1": []}}
+    output = capsys.readouterr().out
+    assert "警告：原有警告" in output and "待验证" in output
+
+
+def test_unknown_preset_without_network(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app, "fetch_all", no_network)
+    assert app.main(["from-report", "--inspection", inspection_file(tmp_path),
+                     "--out", str(tmp_path / "in.json"), "--cache", str(tmp_path / "临时资源"),
+                     "--preset", "不存在"]) == 1
+    output = capsys.readouterr().out
+    assert "不存在" in output and "神运死令-4" in output
+
+
+def test_presets_command(capsys):
+    assert app.main(["presets"]) == 0
+    output = capsys.readouterr().out
+    for name in ("光殒终章-路因加德", "神运死令-4", "排位赛", "经典竞技场", "传奇竞技场"):
+        assert name in output
+
+
+def test_from_code_scene_file(tmp_path, monkeypatch):
+    stub_source(monkeypatch)
+    captured = {}
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        return make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), []
+
+    monkeypatch.setattr(app, "from_formation", capture)
+    roster = write(tmp_path / "roster.json", {"pets": []})
+    enemy = write(tmp_path / "enemy.json", {"version": 1, "units": []})
+    preset = write(tmp_path / "preset.json", {"id": "单文件", "name": "单文件预设", "kind": "pvp",
+                                              "status": "实战验证", "scene": {"lineup": "5+1"}})
+    assert app.main(["from-code", "--code", "测试阵型", "--enemy", enemy, "--roster", roster,
+                     "--out", str(tmp_path / "in.json"), "--cache", str(tmp_path / "临时资源"),
+                     "--preset", preset, "--scene-handler", "1:scene:终湮降临"]) == 0
+    assert captured["scene"] == {"lineup": "5+1", "plugins": {"0": [], "1": []},
+                                 "handlers": {"0": [], "1": ["scene:终湮降临"]}}
+
+
+def test_bad_scene_options_without_network(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app, "fetch_all", no_network)
+    invalid_file = write(tmp_path / "invalid.json", {"id": "无效"})
+    for options in (["--scene-plugin", "2:插件"], ["--scene-plugin", "0:未知插件"],
+                    ["--scene-handler", "1:scene:未知处理器"], ["--preset", invalid_file]):
+        assert app.main(["from-code", "--code", "测试阵型", "--enemy", "未读取的敌方阵容.json",
+                         "--out", str(tmp_path / "in.json"), "--cache", str(tmp_path / "临时资源")]
+                        + options) == 1
+        assert "失败：" in capsys.readouterr().out
+
+
 def test_run_writes_result_and_log(tmp_path):
     inp = write(tmp_path / "in.json", make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]))
     plugins = tmp_path / "plugins"

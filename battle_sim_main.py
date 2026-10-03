@@ -3,6 +3,7 @@
 子命令：
   from-report  从战报检查结果生成战斗输入（可同时保存敌方阵容）
   from-code    从阵型代码 + 背包导出 + 敌方阵容生成战斗输入
+  presets      列出可用的场景预设
   run          运行一场模拟
   compare      对照模式：注入战报判定后运行，并找出与战报的第一处差异
   replay       逐步重放：按战报逐条执行并同步，分模块统计一致率（可一次多场）
@@ -26,10 +27,11 @@ from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_a
 from aoqi_sim.compare import compare, injected_judgements
 from aoqi_sim.effects import PluginError
 from aoqi_sim.engine import Engine, SimulationError
-from aoqi_sim.handlers import load_handlers
+from aoqi_sim.handlers import load_handlers, load_scene_handlers
 from aoqi_sim.inputs import from_formation, from_report, lineup_from_input, load_lineup, save_lineup
 from aoqi_sim.model import InputError
 from aoqi_sim.plugins import load_dir
+from aoqi_sim.presets import PresetError, build_scene, load_preset, load_presets, parse_team_item
 from aoqi_sim.replay import replay, replay_text, summarize, summary_text
 from aoqi_sim.rules.judge import Judge
 from aoqi_sim.sources import KEYS, load_battle, load_sources
@@ -37,7 +39,7 @@ from damage_check_main import parse_swap, pcap_pets
 
 HERE = Path(__file__).resolve().parent
 ERRORS = (OSError, ValueError, KeyError, TypeError, InputError, PluginError, SimulationError, PanelError,
-          ConfigError, FetchError, ResourceError, PcapError, MessageError, FormationCodeError)
+          ConfigError, FetchError, ResourceError, PcapError, MessageError, FormationCodeError, PresetError)
 
 
 def _write(target, contents):
@@ -130,6 +132,8 @@ def compare_text(report, inp):
 
 def cmd_from_report(a, downloader):
     target = _out_file(a.out)
+    plugins = load_dir(a.plugins)
+    scene, scene_warnings = _scene_options(a, plugins)
     battle = load_battle(a.inspection, a.battle)
     roster = _read_json(a.roster) if a.roster and os.path.exists(a.roster) else {"pets": []}
     raws = {int(p["instance_id"]): p.get("raw") or {} for p in roster.get("pets") or []}
@@ -138,25 +142,53 @@ def cmd_from_report(a, downloader):
             raws.setdefault(iid, rec)
     src = load_sources(fetch_all(downloader, keys=KEYS).files)
     overrides = _read_json(a.enemy_panels) if a.enemy_panels else None
-    inp, warnings = from_report(src, battle, raws, a.swap or [], a.formation, overrides, **_assembly(a))
+    inp, warnings = from_report(src, battle, raws, a.swap or [], a.formation, overrides,
+                                scene=scene, **_assembly(a, plugins))
     _write(target.resolve().parent, {target.name: _dump(inp)})
     if a.save_enemy:
         save_lineup(a.save_enemy, lineup_from_input(inp))
-    for w in warnings:
+    for w in scene_warnings + warnings:
         print("警告：%s" % w)
     print("已生成战斗输入：%s" % a.out)
     return 0
 
 
-def _assembly(a):
+def _scene_options(a, plugins):
+    """在联网前解析预设并校验全部场景引用。"""
+    preset = None
+    if a.preset:
+        if a.preset.endswith(".json"):
+            preset = load_preset(a.preset)
+        else:
+            presets = load_presets(a.presets)
+            if a.preset not in presets:
+                raise PresetError("找不到预设 ID：%s；可用预设 ID：%s" % (
+                    a.preset, "、".join(sorted(presets)) or "无"))
+            preset = presets[a.preset]
+    return build_scene(preset, [parse_team_item(x) for x in a.scene_plugin or []],
+                       [parse_team_item(x) for x in a.scene_handler or []],
+                       known_plugins=plugins, known_handlers=set(load_scene_handlers()))
+
+
+def cmd_presets(a):
+    """逐行列出预设及验证状态。"""
+    for preset in load_presets(a.presets).values():
+        print("%s｜%s｜%s｜%s" % tuple(preset[k] for k in ("id", "name", "kind", "status")))
+    return 0
+
+
+def _assembly(a, plugins=None):
     """自动装配用的插件 ID（词条 + 星神）与处理器 raceId。"""
-    plugins = load_dir(a.plugins)
+    if plugins is None:
+        plugins = load_dir(a.plugins)
     return {"entry_ids": {k for k in plugins if k.startswith(("词条:", "星神:"))},
             "handler_races": set(load_handlers())}
 
 
 def cmd_from_code(a, downloader):
     target = _out_file(a.out)
+    plugins = load_dir(a.plugins)
+    scene, scene_warnings = _scene_options(a, plugins)
     roster = _read_json(a.roster)
     lineup = load_lineup(a.enemy)
     choice = {}
@@ -164,9 +196,9 @@ def cmd_from_code(a, downloader):
         base, iid = item.split("=")
         choice[int(base)] = int(iid)
     src = load_sources(fetch_all(downloader, keys=KEYS).files)
-    inp, warnings = from_formation(src, a.code, roster, lineup, choice, **_assembly(a))
+    inp, warnings = from_formation(src, a.code, roster, lineup, choice, scene=scene, **_assembly(a, plugins))
     _write(target.resolve().parent, {target.name: _dump(inp)})
-    for w in warnings:
+    for w in scene_warnings + warnings:
         print("警告：%s" % w)
     print("已生成战斗输入：%s" % a.out)
     return 0
@@ -264,6 +296,13 @@ def main(argv=None):
     c.add_argument("--out", required=True)
     c.add_argument("--cache", default=str(HERE / "cache"))
     c.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
+    for parser in (r, c):
+        parser.add_argument("--preset", help="预设 ID 或以 .json 结尾的预设文件路径")
+        parser.add_argument("--scene-plugin", action="append", help="追加场景插件：阵营:插件ID，可重复")
+        parser.add_argument("--scene-handler", action="append", help="追加场景处理器：阵营:scene:名称，可重复")
+        parser.add_argument("--presets", default=str(HERE / "presets"), help="场景预设目录")
+    ps = sub.add_parser("presets", help="列出可用的场景预设")
+    ps.add_argument("--presets", default=str(HERE / "presets"), help="场景预设目录")
     for name, helptext in (("run", "运行一场模拟"), ("compare", "与战报对照")):
         s = sub.add_parser(name, help=helptext)
         s.add_argument("--input", required=True)
@@ -288,6 +327,8 @@ def main(argv=None):
         p.print_help()
         return 1
     try:
+        if a.command == "presets":
+            return cmd_presets(a)
         if a.command == "from-report":
             return cmd_from_report(a, Downloader(a.cache))
         if a.command == "from-code":

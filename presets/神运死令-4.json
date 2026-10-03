@@ -1,0 +1,8 @@
+{
+  "id": "神运死令-4",
+  "name": "神运死令第四关（幽冥破界 永夜神殒）",
+  "kind": "pve",
+  "status": "待验证",
+  "source": {"type": "关卡", "ref": "plugins/scene/shenyunsiling-4.json"},
+  "scene": {"plugins": {"0": [], "1": ["scene.shenyunsiling-4"]}}
+}
