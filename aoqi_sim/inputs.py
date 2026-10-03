@@ -26,6 +26,18 @@ def _first_int(value):
         return None
 
 
+def _opponent_record(records, fighter_id):
+    """按 int fighter_id 读取对手原始养成记录。"""
+    try:
+        fighter_id = int(fighter_id)
+    except (TypeError, ValueError):
+        return None
+    record = records.get(fighter_id)
+    if record is None:
+        record = records.get(str(fighter_id))
+    return record if isinstance(record, dict) else None
+
+
 def _number(value):
     """极限战斗力等字段：能转成数值（int 或 float）时返回，否则 None。"""
     if value is None or isinstance(value, bool):
@@ -332,13 +344,13 @@ def _infer_relations(units, warnings):
 
 
 def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None,
-                entry_ids=(), handler_races=(), plugins=None, own_element_skills=()):
+                entry_ids=(), handler_races=(), plugins=None, own_element_skills=(), opponent=None):
     """战报 → BattleInput。开战值（生命、气势、灵盾）直接取自战报；面板：我方按背包编码重算（可替换星神），
-    敌方取布阵模板（formation_id）或用户提供的面板，都没有时为 None。战报不含契约/召唤/神使关系，
+    敌方依次取布阵模板（formation_id）、对手原始记录和用户提供的面板，都没有时为 None。战报不含契约/召唤/神使关系，
     同格多个单位按起始气势推断（见 _infer_relations）。
 
-    我方单位在 raws 中有原始记录时，取极限战斗力（xzdl）与三类养成编码；敌方单位从布阵模板取编码，
-    两方都用于自动装配养成插件。敌方布阵元能技按战报中的改后属性挂[元素活化]；战报不记录我方元能技，
+    我方单位在 raws 中有原始记录时，取极限战斗力（xzdl）与三类养成编码；敌方单位从布阵模板或对手原始记录取编码，
+    两方都用于自动装配养成插件。敌方元能技按战报中的改后属性挂[元素活化]；战报不记录我方元能技，
     own_element_skills 可指定一个或多个技能号，为我方匹配属性的单位挂[元素活化]。
     """
     warnings = []
@@ -348,9 +360,14 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         warnings += w
         if not isinstance(formation_info, dict) or "transformSkill" not in formation_info:
             formation_info = (src.get("formations") or {}).get(str(formation_id)) or {}
+    elif isinstance(opponent, dict):
+        opponent_cf = opponent.get("cf") if isinstance(opponent.get("cf"), dict) else {}
+        if opponent_cf.get("tsd") not in (None, "", 0, "0"):
+            formation_info = {"transformSkill": opponent_cf.get("tsd")}
     transform = formation_info.get("transformSkill") if isinstance(formation_info, dict) else None
     transform_id = None
     enemy_skill = None
+    opponent_skill_id = None
     if transform not in (None, "", 0, "0"):
         transform_text = str(transform).split("&", 1)[0].strip()
         try:
@@ -358,6 +375,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         except ValueError:
             warnings.append("元能技 %s 未建模" % transform_text)
         if transform_id is not None:
+            if opponent and not formation_id:
+                opponent_skill_id = transform_id
             enemy_skill = ELEMENT_SKILLS.get(transform_id)
             if enemy_skill is None:
                 warnings.append("元能技 %s %s 未建模" % (transform_id, _element_skill_name(src, transform_id)))
@@ -383,6 +402,24 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         else:
             _warn_element_skill_unmodeled(skill_id, skill, warnings)
     overrides = enemy_panel_overrides or {}
+    opponent = opponent if isinstance(opponent, dict) else None
+    opponent_records = opponent.get("records") if opponent and isinstance(opponent.get("records"), dict) else {}
+    opponent_cf = opponent.get("cf") if opponent and isinstance(opponent.get("cf"), dict) else {}
+    addpi = opponent_cf.get("addpi")
+    opponent_affix = addpi if type(addpi) is int and 0 <= addpi <= 9 else None
+    opponent_matched, opponent_unmatched = [], []
+    for fighter in battle.get("fighters") or []:
+        if fighter.get("team_id") != 1:
+            continue
+        fid = fighter.get("fighter_id")
+        try:
+            normalized_fid = int(fid)
+        except (TypeError, ValueError):
+            normalized_fid = fid
+        if normalized_fid in opponent_records:
+            opponent_matched.append(normalized_fid)
+        else:
+            opponent_unmatched.append(normalized_fid)
     units, progressions = [], {}
     book = skill_book_from_report(src, battle)
     for f in battle.get("fighters") or []:
@@ -396,8 +433,15 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             panel = _panel_keys(p)
         elif team == 1 and fid in enemies:
             panel = _panel_keys(enemies[fid]["panel"])
-        elif team == 1 and str(fid) in overrides:
-            panel = dict(overrides[str(fid)])
+        elif team == 1:
+            opponent_record = _opponent_record(opponent_records, fid)
+            if opponent_record is not None:
+                record = opponent_record
+                p, w = panel_from_raw(src, record)
+                warnings += ["敌方 %s：%s" % (fid, x) for x in w]
+                panel = _panel_keys(p)
+            elif str(fid) in overrides:
+                panel = dict(overrides[str(fid)])
         if panel is None:
             warnings.append("队 %d 单位 %s（%s）没有面板，涉及它的伤害将标记为不支持" % (team, fid, f.get("name")))
         unit = {
@@ -414,8 +458,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             reduction = (enemies[fid].get("stage") or {}).get("双防降低定值")
             if reduction:
                 unit["plugins"].append(_stage_defense_plugin(unit["uid"], reduction))
-            if enemy_skill and str(unit["element"]) == enemy_skill["element"]:
-                unit["plugins"].append(_element_skill_plugin(transform_id, unit["uid"], enemy_skill))
+        if team == 1 and enemy_skill and str(unit["element"]) == enemy_skill["element"]:
+            unit["plugins"].append(_element_skill_plugin(transform_id, unit["uid"], enemy_skill))
         catalog_ids = (unit["skills"]["normal"]["id"], unit["skills"]["ultimate"]["id"])
         unit["skill_book"] = {k: v for k, v in book.get(unit["uid"], {}).items() if int(k) not in catalog_ids}
         if record is not None:
@@ -447,6 +491,11 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     return {"version": 1, "units": units, "heroes": heroes, "scene": battle_scene,
             "sources": {"kind": "report", "battle_id": battle.get("battle_id"), "formation_id": formation_id,
                         "element_skills": element_skill_sources, "arena_adjust": arena_adjust_sources,
+                        "opponent": {"uid": opponent.get("uid") if opponent else None,
+                                     "name": opponent.get("name") if opponent else None,
+                                     "matched": opponent_matched if opponent else [],
+                                     "unmatched": opponent_unmatched if opponent else [],
+                                     "affix": opponent_affix, "element_skill": opponent_skill_id},
                         "note": "战报不含契约/召唤/神使关系，同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}, warnings
 

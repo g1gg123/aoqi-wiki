@@ -31,6 +31,7 @@ from aoqi_sim.handlers import load_handlers, load_scene_handlers
 from aoqi_sim.inputs import from_formation, from_report, lineup_from_input, load_lineup, save_lineup
 from aoqi_sim.lingchu_status import lingchu_status, status_text
 from aoqi_sim.model import InputError
+from aoqi_sim.opponents import opponents_from_messages, opponents_from_pcap
 from aoqi_sim.plugins import load_dir
 from aoqi_sim.presets import PresetError, build_scene, load_preset, load_presets, parse_team_item
 from aoqi_sim.progression_catalog import catalog
@@ -139,24 +140,82 @@ def cmd_from_report(a, downloader):
     plugins = load_dir(a.plugins)
     scene, scene_warnings = _scene_options(a, plugins)
     scene = dict(scene or {})
-    scene["formation_affix"] = {"0": a.affix, "1": 0}
     battle = load_battle(a.inspection, a.battle)
     roster = _read_json(a.roster) if a.roster and os.path.exists(a.roster) else {"pets": []}
     raws = {int(p["instance_id"]): p.get("raw") or {} for p in roster.get("pets") or []}
+    selection_warnings = []
+    opponent_candidates = {}
     if a.pcap:
         for iid, rec in pcap_pets(a.pcap).items():
             raws.setdefault(iid, rec)
+        opponent_candidates = opponents_from_pcap(a.pcap)
+    if a.opponent_json:
+        opponent_message = _read_json(a.opponent_json)
+        opponent_candidates = opponents_from_messages([opponent_message])
+        if not opponent_candidates:
+            raise ValueError("对手阵容 JSON 不含有效的 16_24_F 消息")
+    opponent = (_select_report_opponent(battle, opponent_candidates, selection_warnings)
+                if a.pcap or a.opponent_json else None)
+    opponent_addpi = (opponent or {}).get("cf", {}).get("addpi")
+    has_opponent_affix = type(opponent_addpi) is int and 0 <= opponent_addpi <= 9
+    opponent_affix = opponent_addpi if has_opponent_affix else 0
+    scene["formation_affix"] = {"0": a.affix, "1": opponent_affix}
+    if opponent and has_opponent_affix:
+        selection_warnings.append("敌方阵型加成取自对手阵容 addpi=%d（编号对应待验证）" % opponent_addpi)
     src = load_sources(fetch_all(downloader, keys=KEYS).files)
     overrides = _read_json(a.enemy_panels) if a.enemy_panels else None
     inp, warnings = from_report(src, battle, raws, a.swap or [], a.formation, overrides,
-                                scene=scene, own_element_skills=a.element_skill or (), **_assembly(a, plugins))
+                                scene=scene, own_element_skills=a.element_skill or (), opponent=opponent,
+                                **_assembly(a, plugins))
     _write(target.resolve().parent, {target.name: _dump(inp)})
     if a.save_enemy:
         save_lineup(a.save_enemy, lineup_from_input(inp))
-    for w in scene_warnings + warnings:
+    for w in scene_warnings + selection_warnings + warnings:
         print("警告：%s" % w)
     print("已生成战斗输入：%s" % a.out)
     return 0
+
+
+def _report_enemy_uid(battle):
+    """从战报保留的 or.team 中读取队伍 1 的玩家 UID。"""
+    raw = battle.get("raw") if isinstance(battle, dict) else None
+    original = raw.get("or") if isinstance(raw, dict) else None
+    teams = original.get("team") if isinstance(original, dict) else None
+    for team in teams or []:
+        if not isinstance(team, dict):
+            continue
+        try:
+            team_id = int(team.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if team_id != 1:
+            continue
+        for player in team.get("players") or []:
+            if not isinstance(player, dict) or isinstance(player.get("id"), bool):
+                continue
+            try:
+                return int(player.get("id"))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _select_report_opponent(battle, candidates, warnings):
+    """按战报敌方玩家 UID 选择 16_24_F；缺 UID 时只接受唯一候选。"""
+    uid = _report_enemy_uid(battle)
+    if uid is not None:
+        opponent = candidates.get(uid)
+        if opponent is None:
+            warnings.append("抓包中没有该场对手的阵容（16_24_F）")
+        return opponent
+    if len(candidates) == 1:
+        warnings.append("战报中无法读取敌方玩家 id，抓包中只有一个对手，已使用该阵容")
+        return next(iter(candidates.values()))
+    if candidates:
+        warnings.append("战报中无法读取敌方玩家 id，抓包中有多个对手，无法确定本场对手")
+    else:
+        warnings.append("抓包中没有该场对手的阵容（16_24_F）")
+    return None
 
 
 def _scene_options(a, plugins):
@@ -334,6 +393,7 @@ def main(argv=None):
     r.add_argument("--battle", type=int, default=1)
     r.add_argument("--roster", default=str(HERE / "output" / "roster.json"))
     r.add_argument("--pcap", help="同场战斗抓包，补齐背包缺少的精灵")
+    r.add_argument("--opponent-json", help="单条 16_24_F 对手阵容消息 JSON（优先于 --pcap 阵容）")
     r.add_argument("--formation", help="敌方关卡阵型 ID（有布阵模板时可得到敌方面板）")
     r.add_argument("--enemy-panels", help="手填的敌方面板 JSON：{\"单位ID\": 面板}")
     r.add_argument("--swap", action="append", type=parse_swap, help="替换星神后重算面板：实例ID:原片段=新片段")
