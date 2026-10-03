@@ -1,0 +1,23 @@
+{
+  "id": "星神:神圣守护",
+  "name": "神圣守护",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星神",
+    "name": "神圣守护",
+    "where": "stargodservice Sgsv3Config"
+  },
+  "note": "官方8级：降低受到的任何伤害:18%（1级 2%，2级 3%，3级 4%，4级 6%，5级 8%，6级 10%，7级 14%）",
+  "params": {
+    "value": 0.18
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {"effect": "受伤减少", "value": "$value"}
+      ]
+    }
+  ]
+}

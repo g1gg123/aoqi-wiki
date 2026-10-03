@@ -42,7 +42,7 @@ CFG = ProgConfig(
                    "生命率+0.15#防暴率+0.32#格挡率+0.32", basic="全属性率+0.05"),
     },
     stargod={
-        66: star("气贯星河", "起始气势+80", "增加起始气势:80"),
+        66: star("气贯星河", "起始气势+80", "增加起始气势:80；大回合开始时（第一个大回合除外）自身额外获得20点气势"),
         65: star("神圣魔魂", "魔攻率+0.34#超魔攻率+0.17", "增加超魔攻值:17%,增加魔攻值:34%"),
         67: star("有如神助", "暴击率+0.66", "增加暴击率:66%"),
         69: star("天煞孤星", "null", "攻击1位目标后……"),
@@ -76,7 +76,7 @@ def test_decode_stargod():
     assert w == [] and len(items) == 8
     assert (items[2]["name"], items[2]["level"], items[2]["props"]) == ("有如神助", 8, {"暴击率": 0.66})
     assert items[7]["star_id"] == 80 and items[7]["star_name"] == "万变红星"
-    assert items[0]["star_name"] == "" and items[0]["effect"] == "增加起始气势:80"
+    assert items[0]["star_name"] == "" and items[0]["effect"].startswith("增加起始气势:80")
     assert items[3]["props"] == {}                                   # 天煞孤星只有特效
 
 

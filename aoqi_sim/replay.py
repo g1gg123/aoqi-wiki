@@ -160,6 +160,11 @@ def _close_shield_window(eng, window, check):
         check.check(exp == got, dict(ctx, unit=uid), exp, got)
 
 
+def _damage_ranges(eng, start):
+    """本次出手产生的伤害事件里的随机增伤区间 [[下限, 上限], ...]，按事件顺序。"""
+    return [e.get("range") for e in eng.log[start:] if e["type"] == "伤害"]
+
+
 def _sp_first(team_speeds):
     total = {}
     for s in team_speeds or []:
@@ -328,6 +333,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                                          applied=[h["value"] for h in hits], from_queue=regular,
                                          extra=extra_kind)
         dkey = "damage_single" if len(hits) == 1 else "damage_multi"
+        ranges = _damage_ranges(eng, log_start)
         for i, h in enumerate(hits):
             p = predicted_hits[i] if i < len(predicted_hits) else None
             if kind == "other" and not in_book:
@@ -339,7 +345,8 @@ def replay(battle_input, battle, plugins, handlers=None):
             else:
                 checks[dkey].check(p == h["value"], ctx, h["value"], p, target=h["uid"],
                                    critical=h["critical"], block=h["block"],
-                                   ratio=round(h["value"] / p, 4) if p else None)
+                                   ratio=round(h["value"] / p, 4) if p else None,
+                                   range=ranges[i] if i < len(ranges) else None)
         cn = (rec.get("raw") or {}).get("cn") or {}
         window = (dict(ctx), _shield_gains(rec), log_start)
         actual_v = _num(cn.get("avg"))

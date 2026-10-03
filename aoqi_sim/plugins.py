@@ -8,13 +8,14 @@ import json
 import os
 
 from .effects import NEEDS_TARGET, PluginError, validate_effect
+from .jobs import base_job
 
 TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
            "完整回合结束", "完整回合结束后", "大回合结束")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
-              "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id")
-FILTERS = ("tag", "not_tag")
+              "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full")
+FILTERS = ("tag", "not_tag", "target.base_job")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params")
 _TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit")
@@ -78,12 +79,17 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
         if key.endswith(".tag") and not (isinstance(value, str) and value):
             raise PluginError("%s：条件 %s 应为标签名" % (where, key))
+        if key == "actor.hp_full" and value is not True:
+            raise PluginError("%s：条件 actor.hp_full 只能写 true（自身生命等于生命上限）" % where)
     target = t.get("target")
     if target is not None and target not in SELECTORS:
         raise PluginError("%s：未知选择器 %r" % (where, target))
     filt = t.get("filter", {})
     for key, value in filt.items():
-        if key not in FILTERS or not isinstance(value, str):
+        ok = key in FILTERS and isinstance(value, str) and value
+        if key == "target.base_job":
+            ok = value in ("神速", "神攻", "神平衡", "神盾")
+        if not ok:
             raise PluginError("%s：未知筛选 %s" % (where, key))
     do = t.get("do")
     if not isinstance(do, list) or not do:
@@ -146,6 +152,11 @@ def matches(cond, ctx):
             if ctx.get("kind") != want:
                 return False
             continue
+        if key == "actor.hp_full":               # 自身生命等于生命上限（满血时类效果）
+            who = ctx.get("actor") or ctx.get("owner")
+            if who is None or want != (who.alive and who.hp >= who.max_hp):
+                return False
+            continue
         who, attr = key.split(".")
         if who == "event":
             team = ctx.get("event_team")
@@ -190,4 +201,6 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [u for u in picked if filt["tag"] in u.tags]
     if "not_tag" in filt:
         picked = [u for u in picked if filt["not_tag"] not in u.tags]
+    if "target.base_job" in filt:                # 官方基础职业（job 编号个位 1-4），见 jobs.base_job
+        picked = [u for u in picked if base_job(u.spec.get("job")) == filt["target.base_job"]]
     return [u.uid for u in picked]

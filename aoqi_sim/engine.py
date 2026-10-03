@@ -55,6 +55,7 @@ class UnitState(object):
             self.vigour, self.shield = BASE_VIGOUR + int(self.panel.get("起始气势") or 0), 0
         self.alive = self.hp > 0
         self.died_once = False
+        self.random_up = []                      # 随机增伤区间 [(min, max)]，每段攻击单独取值
         self.status_mods = dict                  # 由引擎替换为「当前状态携带的修正」，见 mods.py
 
     def mod(self, key):
@@ -474,20 +475,20 @@ class Engine(object):
 
     # ---- 积木调用的引擎接口 ----
     def _predict(self, a, t, multiplier, source, judgment):
-        """返回 (预测伤害或 None, 说明, 伤害类型, 判定)。"""
+        """返回 (预测伤害或 None, 说明, 伤害类型, 判定, 区间)。"""
         stats_a = {k: a.stat(k) for k in STATS}
         if stats_a["超物攻"] is None or stats_a["超魔攻"] is None:
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % a.uid, source)
-            return None, [], None, None
+            return None, [], None, None, None
         kind = attack_kind(stats_a)
         if kind is None:
             self.unsupported("%s 的物攻与魔攻相等，无法判断伤害类型" % a.uid, source)
-            return None, [], None, None
+            return None, [], None, None, None
         akey, dkey = KINDS[kind]
         defense = t.stat(dkey)
         if defense is None:
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % t.uid, source)
-            return None, [], kind, None
+            return None, [], kind, None, None
         j = dict(judgment, injected=True) if judgment is not None else self.judge.decide(a, t)
         power = self.statuses.has(a.uid, "终湮灵力")
         if power:
@@ -496,11 +497,38 @@ class Engine(object):
             j["block"] = False
         elif self.rules["block_mode"] == "power" and not j["injected"]:
             j["block"] = self.counter(t.uid, "格挡之力") >= round(multiplier * 100)
-        value, notes = hit_damage(stats_a[akey], defense, multiplier, a.mod("伤害提升"), t.mod("受伤减少"),
-                                  j["critical"], j["block"], self.rules, crit_bonus=a.mod("暴伤提升"))
+        value, notes = self._hit(stats_a[akey], defense, multiplier, a, t, j, self._random_up(a, j))
         if power:
             notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
-        return value, notes, kind, j
+        ran = self._random_range(a, t, stats_a[akey], defense, multiplier, j) if j["injected"] else None
+        return value, notes, kind, j, ran
+
+    def _hit(self, attack, defense, multiplier, a, t, j, random_up):
+        """一段伤害：把随机增伤并入伤害提升或独立乘区，再交给 hit_damage。"""
+        if self.rules["random_up_mode"] == "mul":
+            value, notes = hit_damage(attack, defense, multiplier * (1 + random_up), a.mod("伤害提升"),
+                                      t.mod("受伤减少"), j["critical"], j["block"], self.rules,
+                                      crit_bonus=a.mod("暴伤提升"))
+        else:
+            value, notes = hit_damage(attack, defense, multiplier, a.mod("伤害提升") + random_up,
+                                      t.mod("受伤减少"), j["critical"], j["block"], self.rules,
+                                      crit_bonus=a.mod("暴伤提升"))
+        return value, notes
+
+    def _random_up(self, a, j):
+        """本次攻击的随机增伤取值：判定注入（重放、对照）时取中值，否则按种子随机抽取。"""
+        total = 0.0
+        for lo, hi in a.random_up:
+            total += (lo + hi) / 2 if j["injected"] else self.judge.rng.uniform(lo, hi)
+        return total
+
+    def _random_range(self, a, t, attack, defense, multiplier, j):
+        """区间预测：同一段攻击按随机增伤的下限与上限各算一次；结果按升序给出。"""
+        if not a.random_up:
+            return None
+        out = [self._hit(attack, defense, multiplier, a, t, j, total)[0]
+               for total in (sum(x[0] for x in a.random_up), sum(x[1] for x in a.random_up))]
+        return sorted(out)
 
     def strike(self, actor_uid, target_uid, multiplier, source, judgment=None, applied_value=None):
         """一段直接伤害，返回引擎算出的伤害（算不出时为 None）。applied_value 不为 None 时按它扣血（重放用）。"""
@@ -512,9 +540,9 @@ class Engine(object):
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
         immune = False
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
-            value, notes, kind, j = None, [], None, None
+            value, notes, kind, j, ran = None, [], None, None, None
         else:
-            value, notes, kind, j = self._predict(a, t, multiplier, source, judgment)
+            value, notes, kind, j, ran = self._predict(a, t, multiplier, source, judgment)
             # 免疫之力：攻击无法格挡时消耗倍率×200 点换本段免疫，在本段免疫伤害检查前获得状态。
             # 刷关战报中带免疫之力且格挡之力充足的女帝只出现格挡、从未出现免疫，所以能格挡时不触发。
             immune_cost = round(multiplier * 200)
@@ -582,7 +610,7 @@ class Engine(object):
         dealt = value if applied_value is None else applied_value
         self._apply_damage(a, t, dealt, source, {"predicted": value, "critical": j["critical"], "block": j["block"],
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
-                                                 "damage_type": "直接"})
+                                                 "range": ran, "damage_type": "直接"})
         self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
         self.fire("受击后", actor=a, target=t)
         self._check_end()
@@ -704,6 +732,12 @@ class Engine(object):
         (u.rate if mode == "rate" else u.flat)[key] += value
         self._emit({"type": "效果", "effect": "属性加成", "unit": uid, "key": key, "value": value, "mode": mode,
                     "source": source})
+
+    def add_random_up(self, uid, low, high, source):
+        """随机增伤：记在单位上，每段攻击单独取值（判定注入时取中值）。"""
+        u = self.units[uid]
+        u.random_up.append((float(low), float(high)))
+        self._emit({"type": "效果", "effect": "随机增伤", "unit": uid, "min": low, "max": high, "source": source})
 
     def change_vigour(self, uid, delta, source):
         u = self.units[uid]

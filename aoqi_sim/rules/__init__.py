@@ -14,6 +14,8 @@ DEFAULT_RULES = {
     "block_factor": 0.5,         # 格挡倍率（近似）
     "block_mode": "power",       # power 消耗格挡之力 / chance 概率判定
     "combo_trigger": "self",     # 连携储备的触发：self 持有者自己出手后 / ally 己方任一精灵出手后（待验证）
+    "crit_bonus_mode": "add",    # 暴伤提升并入暴击倍率的方式：add 加算 / mul 乘算（待验证）
+    "random_up_mode": "add",     # 随机增伤的合并方式：add 并入伤害提升 / mul 独立乘区（待验证）
 }
 
 RULE_STATUS = {
@@ -25,7 +27,9 @@ RULE_STATUS = {
     "暴击率阈值": "文档确认（官方属性说明）：按开战面板判断，双方完整回合合计第 10、20 次结束后只给存活单位增加 20%；计数方式与存活限制待验证",
     "战斗狂潮": "已验证（1 场时序：额外回合后保留，下一个非额外完整回合归己方）",
     "通灵": "已验证（14 场：完整回合末触发、消耗全部、额外完整回合、形态整场持续）；双方同时满足的先后待验证",
-    "暴伤提升": "待验证（加到暴击倍率）",
+    "暴伤提升": "待验证（皇威破军/神怒裂穹：加到暴击倍率还是乘到暴击倍率，由 crit_bonus_mode 选择，两种都未定）",
+    "随机增伤": "待验证（弑戮无赦/诛敌不息：每次攻击在区间内随机取值，并入伤害提升还是独立乘区由 random_up_mode 选择；"
+             "重放与对照取中值）",
     "状态修正": "文档确认（伤害提升/受伤降低/受伤提升/暴伤提升/元素活化随状态到期失效，同名截到词条上限），上限是否与常驻加成合并待验证",
     "全伤提升": "文档确认（攻击伤害 + 倍率 × ARG，不受暴击格挡），毁灭伤害部分未建模",
     "强化与抵抗之力": "文档确认（获得效果时消耗；每大回合开始恢复到面板值），强化之力是否恢复、抵抗是否自动消耗待验证",
@@ -53,7 +57,8 @@ RULE_STATUS = {
 }
 
 _CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "target": ("front_same_row",),
-            "combo_trigger": ("self", "ally"), "block_mode": ("power", "chance")}
+            "combo_trigger": ("self", "ally"), "block_mode": ("power", "chance"),
+            "crit_bonus_mode": ("add", "mul"), "random_up_mode": ("add", "mul")}
 
 _NUMERIC = ("ult_threshold", "ult_cost", "normal_gain", "crit_factor", "block_factor")
 

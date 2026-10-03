@@ -19,6 +19,8 @@ IMPLEMENTED = {
     "属性加成": {"stat": "stat", "value": "number", "mode?": "mode"},
     "伤害提升": {"value": "number"},
     "受伤减少": {"value": "number"},
+    "暴伤提升": {"value": "number"},
+    "随机增伤": {"min": "number", "max": "number"},
     "改气势": {"value": "number"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side"},
     "百分比伤害": {"multiplier": "number"},
@@ -32,8 +34,8 @@ IMPLEMENTED = {
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number"},
 }
-NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "改气势", "百分比伤害", "加状态", "移除状态", "加灵盾", "回血",
-                "额外出手", "额外回合", "改计数", "毁灭伤害"}
+NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "暴伤提升", "随机增伤", "改气势", "百分比伤害", "加状态",
+                "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害"}
 PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携")
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
@@ -82,6 +84,8 @@ def validate_effect(d, where, declared=()):
             _check_value(d[key], kind, "%s.%s" % (where, key))
     if name in ("加灵盾", "回血") and ("value" in d) == ("base_hp_rate" in d):
         raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
+    if name == "随机增伤" and all(not _is_ref(d[k]) for k in ("min", "max")) and d["min"] > d["max"]:
+        raise PluginError("%s：随机增伤的 min 不能大于 max" % where)
     return dict(d)
 
 
@@ -140,9 +144,12 @@ def apply_effect(engine, effect, targets, ctx, source):
         for uid in targets:
             for stat in STAT_GROUPS[effect["stat"]]:
                 engine.add_bonus(uid, stat, effect["value"], effect.get("mode", "flat"), source)
-    elif name in ("伤害提升", "受伤减少"):
+    elif name in ("伤害提升", "受伤减少", "暴伤提升"):
         for uid in targets:
             engine.add_bonus(uid, name, effect["value"], "flat", source)
+    elif name == "随机增伤":
+        for uid in targets:
+            engine.add_random_up(uid, effect["min"], effect["max"], source)
     elif name == "改气势":
         for uid in targets:
             engine.change_vigour(uid, effect["value"], source)

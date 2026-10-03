@@ -1,0 +1,23 @@
+{
+  "id": "星神:神怒裂穹",
+  "name": "神怒裂穹",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星神",
+    "name": "神怒裂穹",
+    "where": "stargodservice Sgsv3Config"
+  },
+  "note": "官方8级：提升暴击伤害倍率:48%（1级 6%，每级 +6%）。加算还是乘算由规则 crit_bonus_mode 决定，两条都待验证。",
+  "params": {
+    "value": 0.48
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {"effect": "暴伤提升", "value": "$value"}
+      ]
+    }
+  ]
+}

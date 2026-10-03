@@ -102,21 +102,24 @@ def test_from_report_builds_valid_input_with_recomputed_panel():
     assert out["heroes"]["0"]["stats"] == 25000 and out["heroes"]["1"] is None
     assert warnings == ["队 1 单位 5（单位5）没有面板，涉及它的伤害将标记为不支持"]
     assert out["sources"]["kind"] == "report"
-    # 背包记录的星神编码里没有已建模的星神，全部按未建模记名
+    # 只有「战斗效果」且未建模的养成条目记名：面板条目（属性已计入面板）与无效果条目不记
     assert out["sources"]["unmodeled"]["0:2102"] == {
         "race_id": 6982, "name": "单位2102", "clauses": [],
-        "entries": ["星神：气贯星河", "星神：神圣魔魂", "星神：有如神助", "星神：天煞孤星",
-                    "星神：戍御圣躯", "星神：守御圣印", "星神：神圣命魂", "星神：神罡霸体"]}
+        "entries": ["星神：气贯星河（8级）", "星神：天煞孤星（8级）",
+                    "元魂：通灵师元魂-减伤速度（专属）", "元魂：神盾·锤炼技巧（7级）"]}
 
 
 def test_from_report_writes_power_max_and_stargods():
     raw = dict(RAW, ip="120#0#0#0#0#0#0#120#100#100#100#100", lv=120, r=6982, xzdl=30400,
                sgs="66:8:66#69:8:69")
-    inp, _ = from_report(src_stub(), battle(), {2102: raw}, entry_ids={"星神:气贯星河"})
+    # 只按「插件目录里已建模的条目」判定：这里 66 已建模，桩目录里没有 69，所以 69 按未建模记名
+    inp, _ = from_report(src_stub(), battle(), {2102: raw}, plugins={"星神:气贯星河": STAR_PLUGINS["星神:气贯星河"]})
     me, boss = inp["units"]
     assert me["power_max"] == 30400                                   # 极限战斗力写进我方单位
-    assert me["plugins"] == ["星神:气贯星河"]                          # 已建模的星神挂成插件
-    assert inp["sources"]["unmodeled"]["0:2102"]["entries"] == ["星神：天煞孤星"]
+    # 参数按该等级的说明取值：8 级额外获得 20 点气势
+    assert me["plugins"] == [{"id": "星神:气贯星河", "params": {"gain": 20.0}}]
+    assert inp["sources"]["unmodeled"]["0:2102"]["entries"] == [
+        "星神：天煞孤星（8级）", "元魂：通灵师元魂-减伤速度（专属）", "元魂：神盾·锤炼技巧（7级）"]
     assert "power_max" not in boss and boss["plugins"] == []          # 敌方不写
     assert normalize_input(inp)[0]["units"][0]["power_max"] == 30400   # 新增字段不影响输入校验
 
@@ -290,7 +293,14 @@ def star_cfg(stargod):
     return types.SimpleNamespace(badge=CFG.badge, astrolabe=CFG.astrolabe, stargod=stargod, shenjue=CFG.shenjue)
 
 
-STARGOD_CFG = star_cfg({66: {"name": "气贯星河", "levels": {8: {"props": "起始气势+80", "desc": "增加起始气势:80"}}},
+# 已建模养成插件的桩：装配只用到插件的 params 默认值（真插件由 plugins/ 目录加载）
+STAR_PLUGINS = {"星神:气贯星河": {"params": {"gain": 20}},
+                "星神:天煞孤星": {"params": {"vapour": 100, "damage": 500000}}}
+
+
+STARGOD_CFG = star_cfg({66: {"name": "气贯星河", "levels": {8: {"props": "起始气势+80",
+                                                                "desc": "增加起始气势:80；大回合开始时（第一个大回合除外）"
+                                                                        "自身额外获得20点气势"}}},
                         69: {"name": "天煞孤星", "levels": {8: {"props": "null", "desc": "攻击1位目标后……"}}}})
 
 
@@ -304,29 +314,53 @@ def star_pet(stargod="69:8:69", power_max=30400):
 
 def test_from_formation_writes_power_max_and_stargods():
     src = dict(formation_src(), cfg=STARGOD_CFG)
-    inp, _ = from_formation(src, CODE, {"pets": [star_pet()]}, LINEUP, entry_ids={"星神:天煞孤星"})
+    inp, _ = from_formation(src, CODE, {"pets": [star_pet()]}, LINEUP, entry_ids={"星神:天煞孤星"},
+                            plugins=STAR_PLUGINS)
     me, boss = inp["units"]
     assert me["uid"] == "0:2" and me["power_max"] == 30400            # 极限战斗力写进我方单位
-    assert me["plugins"] == ["星神:天煞孤星"]                          # 背包星神编码 → 星神插件
-    assert inp["sources"]["unmodeled"]["0:2"]["entries"] == []
+    # 背包星神编码 → 星神插件；天煞孤星的 8 级说明在夹具里被截断，取不到的参数用默认值并记未建模
+    assert me["plugins"] == [{"id": "星神:天煞孤星", "params": {"vapour": 100.0, "damage": 500000}}]
+    assert inp["sources"]["unmodeled"]["0:2"]["entries"] == ["星神：天煞孤星（8级）"]
     assert "power_max" not in boss and boss["plugins"] == []          # 敌方不写
 
 
 def test_from_formation_lists_unmodeled_stargods():
     src = dict(formation_src(), cfg=STARGOD_CFG)
-    inp, _ = from_formation(src, CODE, {"pets": [star_pet("66:8:66#69:8:69")]}, LINEUP)
-    assert inp["units"][0]["plugins"] == []                           # 没建模的星神不挂插件
-    assert inp["sources"]["unmodeled"]["0:2"]["entries"] == ["星神：气贯星河", "星神：天煞孤星"]
+    # 只挂已建模的条目：桩目录里只有气贯星河，天煞孤星记进未建模
+    inp, _ = from_formation(src, CODE, {"pets": [star_pet("66:8:66#69:8:69")]}, LINEUP,
+                            plugins={"星神:气贯星河": STAR_PLUGINS["星神:气贯星河"]})
+    assert [p["id"] for p in inp["units"][0]["plugins"]] == ["星神:气贯星河"]   # 气贯星河已建模
+    assert inp["sources"]["unmodeled"]["0:2"]["entries"] == ["星神：天煞孤星（8级）"]
 
 
 def test_assemble_without_stargod_data():
-    # src 没有 cfg 或 cfg 没有 stargod 属性时当作没有星神数据：不挂插件，也不记未建模
+    # src 没有 cfg 时当作没有养成数据：不挂插件，也不记未建模
     from aoqi_sim.inputs import _assemble
     from tests.sim.simbuild import make_unit
     for cfg in (None, types.SimpleNamespace()):
         unit = make_unit(0, 2, 0)
-        out = _assemble({"skills": {}, "cfg": cfg}, [unit], set(), (), {"0:2": "69:8:69"})
+        out = _assemble({"skills": {}, "cfg": cfg}, [unit], set(), (), {"0:2": {"stargod": "69:8:69"}},
+                        plugins={})
         assert unit["plugins"] == [] and out["0:2"]["entries"] == []
+
+
+def test_assemble_attaches_progression_items_with_params():
+    # 星神/星轮/元魂三类编码都参与装配；未激活的条目不挂
+    from aoqi_sim.inputs import _assemble
+    from tests.sim.simbuild import make_unit
+    plugins = {"星神:弑戮无赦": {"params": {"min": 0.12, "max": 0.3}},
+               "星神:气贯星河": {"params": {"gain": 20}}}
+    cfg = types.SimpleNamespace(
+        stargod={77: {"name": "弑戮无赦", "levels": {8: {"props": "null", "desc": "增加攻击伤害:12%-30%"}}},
+                66: {"name": "气贯星河", "levels": {8: {"props": "起始气势+80",
+                                                        "desc": "增加起始气势:80；大回合开始时，额外获得20点气势"}}}},
+        astrolabe={}, badge={})
+    unit = make_unit(0, 2, 0)
+    out = _assemble({"skills": {}, "cfg": cfg}, [unit], set(), (),
+                    {"0:2": {"stargod": "77:8:77#66:8:66", "astrolabe": None, "badge": None}}, plugins=plugins)
+    assert unit["plugins"] == [{"id": "星神:弑戮无赦", "params": {"min": 0.12, "max": 0.3}},
+                               {"id": "星神:气贯星河", "params": {"gain": 20.0}}]
+    assert out["0:2"]["entries"] == []
 
 
 def test_from_formation_omits_missing_power_max():

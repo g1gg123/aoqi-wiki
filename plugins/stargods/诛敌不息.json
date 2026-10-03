@@ -1,0 +1,24 @@
+{
+  "id": "星神:诛敌不息",
+  "name": "诛敌不息",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星神",
+    "name": "诛敌不息",
+    "where": "stargodservice Sgsv3Config"
+  },
+  "note": "官方8级：增加攻击伤害:8%-20%（1级 1%-2%，每级递增；7级 7%-16%）",
+  "params": {
+    "min": 0.08,
+    "max": 0.20
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {"effect": "随机增伤", "min": "$min", "max": "$max"}
+      ]
+    }
+  ]
+}

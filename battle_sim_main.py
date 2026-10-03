@@ -33,6 +33,9 @@ from aoqi_sim.lingchu_status import lingchu_status, status_text
 from aoqi_sim.model import InputError
 from aoqi_sim.plugins import load_dir
 from aoqi_sim.presets import PresetError, build_scene, load_preset, load_presets, parse_team_item
+from aoqi_sim.progression_catalog import catalog
+from aoqi_sim.progression_catalog import summary as progression_summary
+from aoqi_sim.progression_catalog import summary_text as progression_summary_text
 from aoqi_sim.replay import replay, replay_text, summarize, summary_text
 from aoqi_sim.rules.judge import Judge
 from aoqi_sim.sources import KEYS, load_battle, load_sources
@@ -179,11 +182,17 @@ def cmd_presets(a):
 
 
 def _assembly(a, plugins=None):
-    """自动装配用的插件 ID（词条 + 星神）与处理器 raceId。"""
+    """自动装配用的插件 ID（词条 + 养成）、处理器 raceId，以及养成插件解析需要的插件目录。"""
     if plugins is None:
         plugins = load_dir(a.plugins)
-    return {"entry_ids": {k for k in plugins if k.startswith(("词条:", "星神:"))},
-            "handler_races": set(load_handlers())}
+    return {"entry_ids": {k for k in plugins if k.startswith(("词条:", "星神:", "星灵:", "元魂:"))},
+            "handler_races": set(load_handlers()), "plugins": plugins}
+
+
+def _lingchu_assembly(a):
+    """`lingchu_status` 只接受词条 ID 与处理器 raceId，不读养成插件。"""
+    out = _assembly(a)
+    return {"entry_ids": out["entry_ids"], "handler_races": out["handler_races"]}
 
 
 def cmd_from_code(a, downloader):
@@ -262,12 +271,24 @@ def _group_of(cache):
 
 
 def cmd_coverage(a):
-    """汇总战斗输入的未建模内容，或对灵初表逐只自动装配并输出建模状态。"""
-    if bool(a.input) == bool(a.lingchu):
-        raise ValueError("--input 与 --lingchu 必须二选一")
+    """汇总战斗输入的未建模内容、灵初精灵的建模状态，或全部养成条目的分类清单。"""
+    picked = [bool(a.input), bool(a.lingchu), bool(a.progression)]
+    if sum(picked) != 1:
+        raise ValueError("--input、--lingchu 与 --progression 必须三选一")
+    if a.progression:
+        plugins = load_dir(a.plugins)
+        cfg = load_sources(fetch_all(Downloader(a.cache), keys=KEYS).files)["cfg"]
+        items = catalog(cfg, plugins)
+        report = {"total": len(items), "items": items, "summary": progression_summary(items)}
+        text = progression_summary_text(items)
+        _write(Path(a.out), {"progression-status.json": _dump(report), "progression-status.txt": text})
+        print("养成条目清单：%d 条；已写入 %s" % (len(items), a.out))
+        for line in text.splitlines()[1:]:
+            print(line if not line.startswith("未建模") else line[:400] + ("…" if len(line) > 400 else ""))
+        return 0
     if a.lingchu:
         lingchu = _read_json(a.lingchu)
-        report = lingchu_status(lingchu, group_of=_group_of(a.cache), **_assembly(a))
+        report = lingchu_status(lingchu, group_of=_group_of(a.cache), **_lingchu_assembly(a))
         text = status_text(report)
         _write(Path(a.out), {"lingchu-status.json": _dump(report), "lingchu-status.txt": text})
         print("灵初建模状态：%s；已写入 %s" % (text.splitlines()[0], a.out))
@@ -340,9 +361,11 @@ def main(argv=None):
     rp.add_argument("--battle", type=int, default=1)
     rp.add_argument("--plugins", default=str(HERE / "plugins"))
     rp.add_argument("--out", required=True, help="输出目录")
-    cv = sub.add_parser("coverage", help="汇总战斗输入的未建模内容，或统计灵初精灵的建模状态")
-    cv.add_argument("--input", action="append", help="战斗输入 JSON，可重复，与 --lingchu 二选一")
-    cv.add_argument("--lingchu", help="灵初表 JSON，与 --input 二选一")
+    cv = sub.add_parser("coverage", help="汇总战斗输入的未建模内容、灵初精灵的建模状态或养成条目清单")
+    cv.add_argument("--input", action="append", help="战斗输入 JSON，可重复，与 --lingchu、--progression 三选一")
+    cv.add_argument("--lingchu", help="灵初表 JSON，与 --input、--progression 三选一")
+    cv.add_argument("--progression", action="store_true",
+                    help="输出全部星神/星灵/元魂条目的分类清单（读资源配置），与前两项三选一")
     cv.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
     cv.add_argument("--cache", default=str(HERE / "cache"))
     cv.add_argument("--out", required=True, help="输出目录")

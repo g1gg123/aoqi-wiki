@@ -1,4 +1,4 @@
-"""自动装配：按技能描述、raceId 与星神给单位挂上词条插件、专属处理器、星神插件和子句翻译插件，
+"""自动装配：按技能描述、raceId 与养成编码给单位挂上词条插件、专属处理器、养成插件和子句翻译插件，
 并列出未建模的子句与词条。"""
 import re
 
@@ -14,18 +14,19 @@ def _attach(unit, item):
         unit["plugins"].append(item)
 
 
-def assemble_unit(unit, legend_desc, entry_ids, handler_races, stargod_ids=()):
-    """天命技 + 词条库 + 星神清单 → 就地挂插件、处理器与标签，返回未建模的子句与词条。
+def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items_list=()):
+    """天命技 + 词条库 + 养成插件清单 → 就地挂插件、处理器与标签，返回未建模的子句与词条。
 
-    stargod_ids 是调用方按背包星神编码查好的「星神:」插件 ID（只含已建模的）。
+    progression_items_list 是调用方按背包星神/星灵/元魂编码查好的插件项（字符串或
+    {"id", "params"}，只含已建模的），重复项只挂一次。
     """
     unit.setdefault("plugins", [])
     unit.setdefault("handlers", [])
     unit.setdefault("tags", [])
     if _DRAGON in (legend_desc or "") and "龙尊" not in unit["tags"]:
         unit["tags"].append("龙尊")
-    for pid in stargod_ids:
-        _attach(unit, pid)
+    for item in progression_items_list:
+        _attach(unit, item)
     clauses, entries, translated = [], [], []
     handled = unit.get("race_id") in handler_races
     if handled:

@@ -254,8 +254,42 @@ def test_coverage_requires_exactly_one_source(tmp_path, monkeypatch, capsys):
     for source in ([], ["--input", "不存在.json", "--lingchu", "不存在.json"]):
         out = tmp_path / "out"
         assert app.main(["coverage"] + source + ["--out", str(out)]) == 1
-        assert "--input 与 --lingchu 必须二选一" in capsys.readouterr().out
+        assert "--input、--lingchu 与 --progression 必须三选一" in capsys.readouterr().out
         assert not out.exists()
+
+
+def test_coverage_progression_writes_catalog(tmp_path, monkeypatch, capsys):
+    import types
+
+    items = [
+        {"source": "星神", "id": 77, "name": "弑戮无赦", "category": "战斗效果", "plugin": "星神:弑戮无赦",
+         "shared": None, "reason": "", "effect": "增加攻击伤害:12%-30%", "props": {}},
+        {"source": "元魂", "id": 616, "name": "神盾·锤炼技巧", "category": "面板", "plugin": None,
+         "shared": None, "reason": "面板属性", "effect": "暴击率+21%", "props": {"暴击率": 0.21}}]
+    monkeypatch.setattr(app, "load_dir", lambda path: {})
+    monkeypatch.setattr(app, "fetch_all", lambda downloader, keys: types.SimpleNamespace(files={}))
+    monkeypatch.setattr(app, "load_sources", lambda files: {"cfg": "合成配置"})
+    monkeypatch.setattr(app, "catalog", lambda cfg, plugins: items)
+    monkeypatch.setattr(app, "progression_summary",
+                        lambda xs: {"counts": {}, "modeled": {}, "unmodeled": {}, "total": len(xs)})
+    monkeypatch.setattr(app, "progression_summary_text",
+                        lambda xs: "养成条目清单：2 条（面板已计入面板，不做插件）\n")
+    out = tmp_path / "prog"
+    assert app.main(["coverage", "--progression", "--cache", str(tmp_path / "cache"),
+                     "--plugins", str(tmp_path / "plugins"), "--out", str(out)]) == 0
+    report = json.loads((out / "progression-status.json").read_text(encoding="utf-8"))
+    assert report["total"] == 2 and report["items"][0]["name"] == "弑戮无赦"
+    text = (out / "progression-status.txt").read_text(encoding="utf-8")
+    assert "养成条目清单：2 条" in text
+    assert "养成条目清单：2 条" in capsys.readouterr().out
+
+
+def test_coverage_rejects_two_sources_without_network(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app, "fetch_all", no_network)
+    out = tmp_path / "out"
+    assert app.main(["coverage", "--progression", "--lingchu", "不存在.json", "--out", str(out)]) == 1
+    assert "--input、--lingchu 与 --progression 必须三选一" in capsys.readouterr().out
+    assert not out.exists()
 
 
 def test_group_of_filters_empty_groups_and_converts_ids(monkeypatch):

@@ -5,17 +5,23 @@ from ..damage import damage
 
 
 def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critical, block, rules, *, crit_bonus=0.0):
-    """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。"""
+    """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。
+
+    暴伤提升怎么并入暴击倍率由规则 crit_bonus_mode 决定：add 是加算（现状），mul 是乘算。
+    """
     notes = []
     base = damage(attack, defense, multiplier, damage_up, damage_taken_down)
     if base < 0:
         base = 0.0
         notes.append("攻击低于防御，按 0 计（待验证）")
     if critical:
-        base *= rules["crit_factor"] + crit_bonus
+        if rules["crit_bonus_mode"] == "mul":
+            base *= rules["crit_factor"] * (1 + crit_bonus)
+        else:
+            base *= rules["crit_factor"] + crit_bonus
         notes.append("暴击倍率为近似值")
         if crit_bonus:
-            notes.append("暴伤提升按加法叠到暴击倍率（待验证）")
+            notes.append("暴伤提升按%s叠到暴击倍率（待验证）" % ("乘算" if rules["crit_bonus_mode"] == "mul" else "加算"))
     if block:
         base *= rules["block_factor"]
         notes.append("格挡倍率为近似值")

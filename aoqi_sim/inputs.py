@@ -9,9 +9,9 @@ from aoqi_client.panel import progression_props
 from .assemble import assemble_unit
 from .damage import skill_multiplier
 from .model import DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
+from .progression_plugins import progression_items
 from .skills import parse_skill
 from .sources import _skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw, team_heroes
-from .stargods import stargod_plugin_ids
 
 
 def slot_from_xy(x, y):
@@ -72,24 +72,32 @@ def skill_book_from_report(src, battle):
     return book
 
 
-def _assemble(src, units, entry_ids, handler_races, stargods=None):
-    """给每个单位挂词条/星神插件与专属处理器，返回 {uid: 未建模清单}。
+def _progression_codes(record, keys=("sgs", "badge", "astrolabe")):
+    """背包原始记录 → 三类养成编码（星神 / 元魂 / 天迹星轮）；缺项写 None。"""
+    if not record:
+        return None
+    return {"stargod": record.get("sgs"), "astrolabe": record.get("astrolabe"), "badge": record.get("badge")}
 
-    stargods 为 {uid: 星神编码}；src 没有 cfg 或 cfg 没有 stargod 时当作没有星神数据。
-    未建模的星神按「星神：<名称>」追加到该单位的 entries，与词条一起进入 sources.unmodeled。
+
+def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=None):
+    """给每个单位挂词条/养成插件与专属处理器，返回 {uid: 未建模清单}。
+
+    progressions 为 {uid: {"stargod", "astrolabe", "badge"} 三类编码}；src 没有 cfg 时当作没有养成数据。
+    未建模的养成条目按「星神：<名称>（N级）」追加到该单位的 entries，与词条一起进入 sources.unmodeled。
+    敌方单位不在 progressions 里，所以不挂养成插件。
     """
-    codes = stargods or {}
-    stargod_cfg = getattr(src.get("cfg"), "stargod", None)
+    codes = progressions or {}
+    cfg = src.get("cfg")
     out = {}
     for u in units:
         pet = (src.get("dictionary") or {}).get(str(u["race_id"])) or {}
         u["job"] = pet.get("job")
-        stargod_ids, names = [], []
-        if stargod_cfg is not None:
-            stargod_ids, names = stargod_plugin_ids(codes.get(u["uid"]), stargod_cfg, entry_ids)
-        r = assemble_unit(u, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, handler_races, stargod_ids)
+        items, unmodeled = [], []
+        if cfg is not None:
+            items, unmodeled, _w = progression_items(codes.get(u["uid"]), cfg, plugins)
+        r = assemble_unit(u, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, handler_races, items)
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
-                         "entries": list(r["entries"]) + ["星神：" + n for n in names]}
+                         "entries": list(r["entries"]) + unmodeled}
     return out
 
 
@@ -142,13 +150,13 @@ def _infer_relations(units, warnings):
 
 
 def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None,
-                entry_ids=(), handler_races=()):
+                entry_ids=(), handler_races=(), plugins=None):
     """战报 → BattleInput。开战值（生命、气势、灵盾）直接取自战报；面板：我方按背包编码重算（可替换星神），
     敌方取布阵模板（formation_id）或用户提供的面板，都没有时为 None。战报不含契约/召唤/神使关系，
     同格多个单位按起始气势推断（见 _infer_relations）。
 
-    我方单位在 raws 中有原始记录时，顺带取记录里的极限战斗力（xzdl）与星神编码（sgs，按 swaps 替换后）
-    写入单位，星神编码用于自动装配星神插件；敌方不写。
+    我方单位在 raws 中有原始记录时，顺带取记录里的极限战斗力（xzdl）与三类养成编码（星神 sgs、星轮
+    astrolabe、元魂 badge，星神按 swaps 替换后）写入单位，用于自动装配养成插件；敌方不写。
     """
     warnings = []
     enemies = {}
@@ -156,7 +164,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         enemies, _, w = enemy_panels(src, formation_id)
         warnings += w
     overrides = enemy_panel_overrides or {}
-    units, stargods = [], {}
+    units, progressions = [], {}
     book = skill_book_from_report(src, battle)
     for f in battle.get("fighters") or []:
         team, fid = f["team_id"], f["fighter_id"]
@@ -188,10 +196,10 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             power_max = _number(record.get("xzdl"))
             if power_max is not None:
                 unit["power_max"] = power_max
-            stargods[unit["uid"]] = record.get("sgs")
+            progressions[unit["uid"]] = _progression_codes(record)
         units.append(unit)
     _infer_relations(units, warnings)
-    unmodeled = _assemble(src, units, entry_ids, handler_races, stargods)
+    unmodeled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
     heroes = {"0": None, "1": None}
     for team, sid in team_heroes(battle).items():
         heroes[str(team)] = hero_entry(src, sid)
@@ -254,13 +262,14 @@ def _roster_unit(src, pet, slot, warnings):
     return unit
 
 
-def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, entry_ids=(), handler_races=()):
+def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, entry_ids=(), handler_races=(),
+                   plugins=None):
     """阵型代码 + 背包导出 + 敌方阵容 → BattleInput。
 
     站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
     instance_choice={本体raceId: 实例ID} 可指定，指定的实例必须属于该本体（经图鉴 groupRaceId 归一），
     否则抛 ValueError。阵型代码中 sc.p（含义未确认）原样记入 sources.extra。
-    我方单位的星神编码取自背包记录（pet["stargod"]）用于自动装配星神插件，敌方不挂星神。
+    我方单位的三类养成编码（星神/星轮/元魂）取自背包记录，用于自动装配养成插件；敌方不挂。
     """
     decoded = decode(code)
     info = race_info(src["dictionary"])
@@ -276,7 +285,13 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             raise ValueError("背包里实例 %s 的本体是 %s，不是 %s" % (iid, actual[0] if actual else "未知", base))
         by_base[base] = chosen
     slots, warnings = build_slots(decoded, by_base, info)
-    units, placed, stargods = [], {}, {}
+    units, placed, progressions = [], {}, {}
+
+    def take_progression(pet, unit):
+        raw = pet.get("raw") or {}
+        progressions[unit["uid"]] = {"stargod": pet.get("stargod") or raw.get("sgs"),
+                                     "astrolabe": raw.get("astrolabe"), "badge": raw.get("badge")}
+
     for s in slots:
         for note in s["notes"]:
             if note.startswith("另有候选"):
@@ -291,7 +306,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
         unit = _roster_unit(src, s["pet"], s["slot"], warnings)
         units.append(unit)
         placed[s["pet"]["instance_id"]] = unit
-        stargods[unit["uid"]] = s["pet"].get("stargod")
+        take_progression(s["pet"], unit)
     for s in slots:
         if not s["link_type"] or s["link_pet"] is None or s["pet"] is None:
             continue
@@ -304,12 +319,12 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             linked = _roster_unit(src, s["link_pet"], s["slot"], warnings)
             units.append(linked)
             placed[s["link_pet"]["instance_id"]] = linked
-            stargods[linked["uid"]] = s["link_pet"].get("stargod")
+            take_progression(s["link_pet"], linked)
         linked["relation"] = {"kind": s["link_type"], "owner": owner["uid"]}
     sc_part = decoded.get("sc") or {}
     hero_sid = (sc_part.get("h") or {}).get("i")
     enemy = [copy.deepcopy(u) for u in lineup["units"]]
-    unmodeled = _assemble(src, units + enemy, entry_ids, handler_races, stargods)
+    unmodeled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
     return {"version": 1, "units": units + enemy,
             "heroes": {"0": hero_entry(src, hero_sid), "1": copy.deepcopy(lineup.get("hero"))},
             "scene": _scene(scene),
