@@ -80,10 +80,10 @@ def test_astrolabe_core_is_panel_and_pre_lingchu_twinkle_is_ignored():
     # 只做「星灵·」前缀（灵初时代）；星迹/星运时代的星灵归「灵初前」，不做插件也不计未建模
     astrolabe = dict([trace(0, "星迹·核心", "核心", "", "全属性率+0.15"),
                       trace(30, "星迹·满血防御", "星灵", "满血时，受伤减少30%", ""),
-                      trace(92, "星运·神盾克星", "星灵", "攻击神盾精灵时，伤害提升25%", "")])
+                      trace(91, "星运·普攻伤害", "星灵", "普攻时，伤害提升20%", "")])
     items = catalog(cfg(astrolabe=astrolabe), {"星灵:星迹·满血防御"})
     assert find(items, "星灵", "星迹·核心")["category"] == "面板"
-    for name in ("星迹·满血防御", "星运·神盾克星"):
+    for name in ("星迹·满血防御", "星运·普攻伤害"):
         it = find(items, "星灵", name)
         assert it["category"] == "灵初前" and it["plugin"] is None
     assert summary(items)["unmodeled"] == {}
@@ -161,3 +161,12 @@ def test_boss_astrolabe_entries_have_their_own_category():
     assert s["counts"]["星灵"] == {"BOSS 专用": 1, "灵初前": 1}
     assert "星灵" not in s["unmodeled"]                       # BOSS 专用、灵初前都不进未建模
     assert "BOSS 专用" in summary_text(items)
+
+
+def test_kept_old_star_is_still_assembled():
+    # 星运·神盾克星是例外：神运时空、绝驭时空·龙尊仍常用，按战斗效果建模
+    astrolabe = dict([trace(92, "星运·神盾克星", "星灵", "攻击神盾精灵时，伤害提升25%", ""),
+                      trace(14, "星迹·神盾克星", "星灵", "攻击神盾精灵时，伤害提升25%", "")])
+    items = catalog(cfg(astrolabe=astrolabe), {"星灵:星运·神盾克星"})
+    assert find(items, "星灵", "星运·神盾克星")["plugin"] == "星灵:星运·神盾克星"
+    assert find(items, "星灵", "星迹·神盾克星")["category"] == "灵初前"

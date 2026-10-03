@@ -17,6 +17,8 @@ CATEGORIES = ("面板", "战斗效果", "无效果", "BOSS 专用", "灵初前")
 # 灵初时代以前的养成条目暂不建模（用户约定）：天迹星轮只做「星灵·」前缀（灵初时代），
 # 「星运·」是神运时代、「星迹·」是星迹时代；元魂只做专属元魂觉醒（type=1）与灵初时代的通用元魂。
 LINGCHU_STAR_PREFIX = "星灵·"
+# 例外：旧时代星灵里灵初阵容仍常用的（神运时空、绝驭时空·龙尊带星运·神盾克星），按灵初时代处理
+KEPT_OLD_STARS = ("星运·神盾克星",)
 LINGCHU_BADGE_SUFFIXES = ("夯实基础", "锤炼技巧")
 PRE_LINGCHU_REASON = "灵初时代以前的条目（星迹/星运时代星灵、旧通用元魂），暂不建模，不计入未建模的战斗效果数"
 # 灵初时代通用元魂「锤炼技巧」：文字里的「[抵抗之力]+N点」不带动词，按文字判不出纯面板，
@@ -262,7 +264,8 @@ def _astrolabe_entries(cfg, plugin_ids):
         core = item.get("kind") in ("核心", "连结")
         if core:
             forced = ("面板", "核心/连结只有基础属性，已计入面板")
-        elif not name.startswith(LINGCHU_STAR_PREFIX) and not name.startswith(BOSS_PREFIX):
+        elif (not name.startswith(LINGCHU_STAR_PREFIX) and not name.startswith(BOSS_PREFIX)
+              and name not in KEPT_OLD_STARS):
             forced = ("灵初前", PRE_LINGCHU_REASON)
         else:
             forced = None
