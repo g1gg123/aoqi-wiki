@@ -60,6 +60,23 @@ def test_skill_book_normal_uses_multiplier_and_spends_block_power():
     assert (d["record"], d["block_power"], d["cost"]) == (3, 140, 200)
 
 
+def test_immune_power_predicts_no_block_in_replay():
+    from aoqi_sim.plugins import load_dir
+    us = units()
+    us[0]["skills"]["normal"]["multiplier"] = 2.0
+    us[-1]["plugins"] = ["词条:免疫之力"]
+    us[-1]["panel"]["格挡率"] = 1.0
+    r = rec(1, (0, 1), 101, [((1, 2), 0, 1000000)])
+    out = replay(make_input(us), battle([r]), load_dir("plugins/entries"), handlers={})
+    c = by_key(out)
+    assert (c["block_power"]["checked"], c["block_power"]["matched"]) == (1, 1)
+    assert (c["damage_single"]["checked"], c["damage_single"]["matched"]) == (1, 1)
+    r["targets"][0]["block"] = True
+    c = by_key(replay(make_input(us), battle([r]), load_dir("plugins/entries"), handlers={}))
+    assert (c["block_power"]["checked"], c["block_power"]["matched"]) == (1, 0)
+    assert c["block_power"]["differences"][0]["predicted"] is False
+
+
 def test_skill_book_other_known_and_unknown_multipliers():
     us = units()
     us[0]["skill_book"] = {"306551": {"id": 306551, "multiplier": 2.0, "kind_hint": None}}

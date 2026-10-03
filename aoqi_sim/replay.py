@@ -177,7 +177,7 @@ def replay(battle_input, battle, plugins, handlers=None):
     eng.halt_on_end = False
     checks = {key: _Check(key, name) for key, name in CHECKS}
 
-    def observe_block(actor, target, cost, points, expected, power):
+    def observe_block(actor, target, cost, points, expected, power, immune):
         """每段攻击扣点前比较资源判定与战报，不改变战斗结果。"""
         check = checks["block_power"]
         if eng.rules["block_mode"] != "power":
@@ -187,7 +187,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         elif cost is None:
             check.skip("倍率未知")
         else:
-            predicted = points >= cost
+            predicted = False if immune else points >= cost
             check.check(predicted == expected, dict(ctx, unit=target.uid), expected, predicted,
                         block_power=points, cost=cost)
 

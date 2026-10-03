@@ -203,18 +203,19 @@ def _segment(seg, timing):
     return selector, effects, limits
 
 
-def translate(clause, source, plugin_id, origin=None):
+def translate(clause, source, plugin_id, origin=None, *, skill_id=None):
     """一条子句（不带「普攻：」等前缀）→ 插件 dict，翻译不了返回 None。
 
     source：normal / ultimate / legend，普攻与超杀的「出手前/出手后」只在对应技能出手时触发。
+    skill_id：技能簿技能只按技能 ID 翻译出手时机，其他时机不翻译。
     """
     try:
-        return _translate(clause, source, plugin_id, origin)
+        return _translate(clause, source, plugin_id, origin, skill_id)
     except _Reject:
         return None
 
 
-def _translate(clause, source, plugin_id, origin):
+def _translate(clause, source, plugin_id, origin, skill_id):
     text = clause.strip()
     if "\n" in text or "：" in text:
         raise _Reject("多段子句")
@@ -228,9 +229,13 @@ def _translate(clause, source, plugin_id, origin):
     else:
         raise _Reject(head)
     cond = {}
+    if skill_id is not None and when not in ("出手前", "出手结算后"):
+        raise _Reject("技能簿子句只支持出手时机")
     if when in ("出手前", "出手结算后"):
         cond["actor.is_owner"] = True
-        if source in ("normal", "ultimate"):
+        if skill_id is not None:
+            cond["skill.id"] = skill_id
+        elif source in ("normal", "ultimate"):
             cond["skill.kind"] = source
     if m.groups():
         n = int(m.group(1))

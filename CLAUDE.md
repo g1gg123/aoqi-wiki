@@ -76,7 +76,7 @@ python battle_sim_main.py from-code --code "AQ…LEGEND" --enemy output/sim/enem
 输入的 `skill_book` 记录战报里实际用过的非图鉴技能（通灵、形态、皮肤），重放按它取倍率和类别（首位 1/2 推断普攻/超杀，待验证）。
 
 - 场景预设：`presets/*.json`（不能放进 `plugins/`，`load_dir` 会把那里的 JSON 都当插件校验），`aoqi_sim/presets.py` 校验并合并成 `scene`；关卡规则写成场景插件或场景处理器，再由预设引用。
-- 子句翻译（设计见 `docs/superpowers/specs/2026-10-03-clause-translator-design.md`）：`aoqi_sim/clauses.py` 把「时机 + 对象 + 获得[状态]（持续/次数/强化或抵抗之力）」的固定句式翻成内联插件（单位插件项 `{"id", "plugin"}`），有一处不认识就整条不翻译；「出手后」映射到「出手结算后」；有专属处理器的单位不翻译。限时增减伤由 `aoqi_sim/mods.py` 按状态汇总（`UnitState.mod`）；强化之力、抵抗之力是引擎每个大回合恢复的消耗池（积木「加状态」的 `cost`）。
+- 子句翻译（设计见 `docs/superpowers/specs/2026-10-03-clause-translator-design.md`）：`aoqi_sim/clauses.py` 把「时机 + 对象 + 获得[状态]（持续/次数/强化或抵抗之力）」的固定句式翻成内联插件（单位插件项 `{"id", "plugin"}`），有一处不认识就整条不翻译；「出手后」映射到「出手结算后」；有专属处理器的单位不翻译。限时增减伤由 `aoqi_sim/mods.py` 按状态汇总（`UnitState.mod`）；强化之力、抵抗之力是引擎每个大回合恢复的消耗池（积木「加状态」的 `cost`）。技能簿技能的子句按 `skill.id` 条件翻译；[免疫之力]优先于格挡，受击前消耗倍率 × 200 点格挡之力获得持续 1 次受击的免疫（优先顺序待验证）。
 - 技能框架（设计见 `docs/superpowers/specs/2026-10-02-skill-framework-design.md`）：`aoqi_sim/status.py` 管理状态的层数、次数、持续时间与标签免疫。引擎提供计数器、灵盾、回血、死亡复生、毁灭伤害、固伤提升、连击/连携与三种时机（大回合初、完整回合后、大回合末）的额外完整回合，规则项 `combo_trigger` 选择连携触发方式。`skills.py` 解析攻击骨架与子句；`plugins/entries/` 保存词条库，ID 为 `词条:<名>`，插件可带 `params`，积木中用 `$参数` 引用。`aoqi_sim/handlers/race_<raceId>.py` 的专属处理器只经 `HandlerAPI` 调用引擎。`from-report`/`from-code` 自动装配，在 `sources.unmodeled` 列出未建模项，`coverage` 子命令按 raceId 汇总。重放新增「额外出手」「灵盾获得」两项，只统计有处理器的单位；灵盾按 `cn`/`tn` 的 `ab_shps` 正数项与引擎事件逐单位比较排序后的数值列表，包含其间触发的完整回合结束。
 
 三条特殊属性规则按官方属性说明实现：破击率固定加伤不受暴击、格挡影响（毁灭伤害部分未建模），格挡率在开战转为格挡之力并按倍率 × 100 点消耗，开战暴击率 ≥150% 的存活单位在双方完整回合合计第 10、20 次结束后各永久增加 20% 暴击率；`block_mode` 默认 `power`，可选 `chance` 保留概率格挡，重放新增「格挡判定」检查以比较扣点前的资源预测与战报判定。

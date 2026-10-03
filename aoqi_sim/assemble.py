@@ -44,6 +44,15 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, stargod_ids=()):
     for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
         for n, c in enumerate(unit["skills"][kind].get("clauses") or [], 1):
             take(label, kind, n, c)
+    for entry in (unit.get("skill_book") or {}).values():
+        for n, clause in enumerate(entry.get("clauses") or [], 1):
+            if not handled:
+                pid = "子句:%s:%s:%d" % (unit.get("race_id"), entry["id"], n)
+                plugin = translate(clause, entry.get("kind_hint") or "normal", pid, skill_id=entry["id"])
+                if plugin is not None:
+                    translated.append({"id": pid, "plugin": plugin})
+                    continue
+            clauses.append("技能%s：%s" % (entry["id"], clause))
     for n, clause in enumerate(split_clauses(legend_desc), 1):
         if not clause.startswith("拥有"):
             if not handled:

@@ -105,6 +105,7 @@ class Engine(object):
         self._in_start = False                    # 正在执行开战钩子（见 _snapshot_hold）
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
+        self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
         self.first_team = None                    # 整场的先手方（第一个大回合决定）
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
@@ -359,6 +360,7 @@ class Engine(object):
 
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra):
         self.current_kind = kind
+        self.current_skill_id = skill.get("id")
         if kind == "ultimate":
             self.unit_counters[(u.uid, "本大回合超杀次数")] += 1
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour,
@@ -494,10 +496,23 @@ class Engine(object):
         if not t.alive:
             return None
         power = self.statuses.has(actor_uid, "终湮灵力")
+        immune = False
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
             value, notes, kind, j = None, [], None, None
         else:
             value, notes, kind, j = self._predict(a, t, multiplier, source, judgment)
+            # 免疫之力先于格挡耗点，并在本段免疫伤害检查前获得状态。
+            immune_cost = round(multiplier * 200)
+            if (self.statuses.has(target_uid, "免疫之力") and not power
+                    and self.counter(target_uid, "格挡之力") >= immune_cost):
+                immune = True
+                self.add_counter(target_uid, "格挡之力", -immune_cost, "免疫之力")
+                self.add_status(target_uid, Status("免疫", "免疫之力", tags=("正面",),
+                                                  duration={"unit": "受击", "left": 1}), "免疫之力")
+                self._emit({"type": "效果", "effect": "免疫之力", "unit": target_uid,
+                            "cost": immune_cost, "source": "免疫之力"})
+                if j is not None and not j["injected"]:
+                    j["block"] = False
             if value is not None:
                 fixed = self.statuses.get(actor_uid, "固伤提升")
                 if fixed is not None:            # 固伤提升：伤害增加「攻击倍率 × ARG」
@@ -535,8 +550,8 @@ class Engine(object):
         cost = round(multiplier * 100) if multiplier is not None else None
         if self.block_observer is not None and j["injected"]:
             reported = judgment if judgment is not None else j
-            self.block_observer(a, t, cost, points, reported["block"], power)
-        if self.rules["block_mode"] == "power" and not power and cost is not None and j["block"]:
+            self.block_observer(a, t, cost, points, reported["block"], power, immune)
+        if self.rules["block_mode"] == "power" and not power and not immune and cost is not None and j["block"]:
             n = min(points, cost) if j["injected"] else cost
             self.add_counter(target_uid, "格挡之力", -n, "格挡")
         if power:
@@ -732,7 +747,8 @@ class Engine(object):
                 if owner is not None and not owner.alive and target is not owner:
                     continue
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
-                       "params": params, "round": self.round, "kind": self.current_kind}
+                       "params": params, "round": self.round, "kind": self.current_kind,
+                       "skill_id": self.current_skill_id}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing or not matches(trig["if"], ctx):
                         continue

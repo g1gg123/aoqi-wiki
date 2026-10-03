@@ -25,6 +25,20 @@ def test_load_plugin_normalizes():
     assert t["limit"] == {"per_round": 2} and p["source"] == {}
 
 
+@pytest.mark.parametrize("value", [True, False, 0, -1, 106551.0, "106551", None])
+def test_skill_id_rejects_non_positive_integer(value):
+    with pytest.raises(PluginError, match="skill.id 应为正整数"):
+        load_plugin(plugin(**{"if": {"skill.id": value}}))
+
+
+def test_skill_id_validates_and_matches():
+    p = load_plugin(plugin(**{"if": {"skill.id": 106551}}))
+    cond = p["triggers"][0]["if"]
+    assert matches(cond, {"skill_id": 106551})
+    assert not matches(cond, {"skill_id": 106550})
+    assert not matches(cond, {})
+
+
 @pytest.mark.parametrize("trigger, message", [
     ({"when": "开场"}, "未知时机"),
     ({"do": [{"effect": "神秘积木"}]}, "未知积木 神秘积木"),

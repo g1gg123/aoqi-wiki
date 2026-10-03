@@ -2,6 +2,7 @@
 import pytest
 
 from aoqi_sim.clauses import translate
+from aoqi_sim.assemble import assemble_unit
 from aoqi_sim.engine import Engine
 from aoqi_sim.plugins import load_plugin
 from tests.sim.simbuild import make_input, make_unit
@@ -90,6 +91,36 @@ def test_gain_block_power():
     assert only(tr("出手后，获得400点[格挡之力]（可触发3次）"))["limit"] == {"per_battle": 3}
     for note in ("持续1次受击", "可叠加", "需消耗目标100点[强化之力]，否则失效"):
         assert tr("出手后，获得400点[格挡之力]（%s）" % note) is None
+
+
+@pytest.mark.parametrize("head", ["出手前", "出手后"])
+def test_skill_book_clause_uses_skill_id(head):
+    p = translate(head + "，获得[连击]", "normal", "x", skill_id=106551)
+    assert only(p)["if"] == {"actor.is_owner": True, "skill.id": 106551}
+    load_plugin(p)
+
+
+@pytest.mark.parametrize("head", ["进入战斗时", "大回合开始时", "前3个大回合开始时", "第2个大回合开始时"])
+def test_skill_book_rejects_non_action_timing(head):
+    assert translate(head + "，获得[连击]", "normal", "x", skill_id=106551) is None
+
+
+def test_skill_book_block_power_and_execution():
+    me = make_unit(0, 1, 0)
+    me["skill_book"] = {"106551": {"id": 106551, "multiplier": 1.0, "kind_hint": "normal",
+                                  "clauses": ["出手后，获得1100点[格挡之力]"]}}
+    assemble_unit(me, "", (), ())
+    assert me["plugins"][0]["plugin"]["triggers"][0]["do"] == [
+        {"effect": "改计数", "name": "格挡之力", "value": 1100}]
+    e = Engine(make_input([me, make_unit(1, 2, 0, hp=10 ** 9)]), {}, handlers={}, scene_handlers={})
+    e.begin()
+    u = e.units["0:1"]
+    e.execute(u, "normal", me["skills"]["normal"])
+    assert e.counter(u.uid, "格挡之力") == 0
+    e.execute(u, "normal", me["skill_book"]["106551"])
+    assert e.counter(u.uid, "格挡之力") == 1100
+    e.execute(u, "normal", me["skills"]["normal"])
+    assert e.counter(u.uid, "格挡之力") == 1100
 
 
 def test_after_action_vigour_survives_ultimate_reset():

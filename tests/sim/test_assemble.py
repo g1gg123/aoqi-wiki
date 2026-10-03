@@ -83,3 +83,24 @@ def test_solid_defense_param_in_wan():
     u = _unit(1)
     assemble_unit(u, "1.拥有[灵初被动]； 2.拥有[坚固防御·200]", lib, ())
     assert {"id": "词条:坚固防御", "params": {"value": 2000000.0}} in u["plugins"]
+
+
+def test_skill_book_clauses_in_insertion_order():
+    u = _unit(1)
+    u["skill_book"] = {"106551": {"id": 106551, "kind_hint": "normal", "clauses": [
+        "出手后，获得[连击]", "出手后，获得[战意]"]},
+        "106550": {"id": 106550, "kind_hint": None, "clauses": ["出手前，获得50点气势"]}}
+    out = assemble_unit(u, "拥有[免疫之力]", {"词条:免疫之力"}, ())
+    assert u["plugins"][0] == "词条:免疫之力"
+    assert [p["id"] for p in u["plugins"][1:]] == ["子句:1:106551:1", "子句:1:106550:1"]
+    assert u["plugins"][1]["plugin"]["triggers"][0]["if"] == {"actor.is_owner": True, "skill.id": 106551}
+    assert out == {"clauses": ["技能106551：出手后，获得[战意]"], "entries": []}
+
+
+def test_handled_skill_book_clauses_not_translated():
+    u = _unit(7396)
+    u["skill_book"] = {"106551": {"id": 106551, "kind_hint": "normal",
+                                  "clauses": ["出手后，获得[连击]"]}}
+    out = assemble_unit(u, "", LIB, (7396,))
+    assert u["plugins"] == []
+    assert out["clauses"] == ["技能106551：出手后，获得[连击]"]

@@ -1,0 +1,20 @@
+{
+  "id": "词条:免疫之力",
+  "name": "免疫之力",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方词条",
+    "name": "免疫之力",
+    "where": "battleconfig EntryConfigXML"
+  },
+  "note": "受到攻击前，可消耗等于本次攻击伤害倍率*2的[格挡之力]获得[免疫]（持续1次受击）",
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {"effect": "加状态", "name": "免疫之力", "tags": ["正面"]}
+      ]
+    }
+  ]
+}
