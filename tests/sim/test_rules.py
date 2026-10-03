@@ -26,6 +26,8 @@ def test_merge_rules_validates():
         merge_rules({"order": "random"})
     with pytest.raises(InputError, match=re.escape("restraint")):
         merge_rules({"restraint": "add"})
+    assert merge_rules(None)["vigour_bonus"] == "mul"
+    assert merge_rules({"vigour_bonus": "off"})["vigour_bonus"] == "off"
 
 
 def test_side_order_and_first_side():
@@ -83,6 +85,13 @@ def test_hit_damage_applies_restraint_before_final_rounding():
     value, notes = hit_damage(601, 100, 1.0, 0.001, 0, False, False, DEFAULT_RULES, restraint=1.5)
     assert value == 752
     assert notes == ["属性克制 ×1.5"]
+
+
+def test_hit_damage_applies_vigour_after_restraint_before_crit_and_block():
+    value, notes = hit_damage(1100, 100, 1.0, 0, 0, False, False, DEFAULT_RULES,
+                              restraint=1.5, vigour=1.3)
+    assert value == 1950
+    assert notes == ["属性克制 ×1.5", "超杀气势加成 ×1.3"]
 
 
 @pytest.mark.parametrize("key,value", [

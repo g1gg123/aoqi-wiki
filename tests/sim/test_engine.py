@@ -334,6 +334,69 @@ def test_sync_unit_sets_values_and_revives():
     assert kinds({"log": eng.log}, "同步")[-1]["alive"] is True
 
 
+def test_ultimate_vigour_bonus_uses_pre_action_vigour_only():
+    def predicted(kind, vigour, rules=None, strike_rate=0.0):
+        actor = make_unit(0, 1, 0, pa=1100, ma=100, pd=100, md=100, normal=1.0, ultimate=1.0)
+        actor["panel"]["破击率"] = strike_rate
+        actor["initial"] = {"max_hp": 1000, "hp": 1000, "vigour": vigour}
+        target = make_unit(1, 2, 0, hp=10 ** 9, pa=100, ma=100, pd=100, md=100)
+        eng = Engine(make_input([actor, target], rules=rules or {}), {})
+        return eng.execute(eng.units["0:1"], kind, actor["skills"][kind], targets=["1:2"],
+                           judgments=[{"critical": False, "block": False}])[0]
+
+    assert predicted("ultimate", 130) == 1300
+    assert predicted("ultimate", 100) == 1000
+    assert predicted("normal", 130) == 1000
+    assert predicted("ultimate", 130, {"vigour_bonus": "off"}) == 1000
+    # 破击率加伤在伤害乘区之外：100 点固定加伤不随气势乘 1.3。
+    assert predicted("ultimate", 130, strike_rate=100.0 / 1100) == 1400
+
+
+def test_formation_affix_applies_to_all_team_units_before_block_conversion():
+    actor = make_unit(0, 1, 0, pa=1000, ma=10)
+    actor["panel"]["格挡率"] = 0.1
+    related = make_unit(0, 3, 0, relation={"kind": "召唤", "owner": "0:1"}, pa=2000, ma=10)
+    target = make_unit(1, 2, 0)
+    target["panel"]["抵抗之力"] = 30
+    hero = {"skill_id": 1, "stats": 50, "hp": 0}
+    eng = Engine(make_input([actor, related, target], heroes={"0": hero, "1": None},
+                            formation_affix={"0": 1, "1": 6}), {},
+                 handlers={}, scene_handlers={})
+    eng.begin()
+    assert eng.units["0:1"].stat("超物攻") == 1100
+    assert eng.units["0:3"].stat("超物攻") == 2150
+    assert eng.counter("0:1", "格挡之力") == 60
+    assert eng.powers[("1:2", "抵抗之力")] == 50
+    assert eng.units["1:2"].mod("命中率") == 0.2
+
+    blocker = make_unit(1, 4, 1)
+    blocker["panel"]["格挡率"] = 0.1
+    block_engine = Engine(make_input([make_unit(0, 5, 0), blocker], formation_affix={"0": 0, "1": 9}), {},
+                          handlers={}, scene_handlers={})
+    block_engine.begin()
+    assert block_engine.units["1:4"].mod("格挡率") == 0.2
+    assert block_engine.counter("1:4", "格挡之力") == 180
+
+
+def test_formation_affix_strengthen_power_adds_to_refilled_panel_resource():
+    actor = make_unit(0, 1, 0)
+    actor["panel"]["强化之力"] = 100
+    eng = Engine(make_input([actor, make_unit(1, 2, 0)], formation_affix={"0": 7, "1": 0}), {},
+                 handlers={}, scene_handlers={})
+    eng.begin()
+    assert eng.powers[("0:1", "强化之力")] == 150
+    eng.begin_round(1)
+    assert eng.powers[("0:1", "强化之力")] == 150
+
+
+def test_unknown_formation_affix_reports_once_per_team():
+    eng = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)],
+                            formation_affix={"0": None, "1": None}), {}, handlers={}, scene_handlers={})
+    eng.begin()
+    assert [item["message"] for item in eng.unsupported_list if "阵型加成未提供" in item["message"]] == [
+        "阵营 0 的阵型加成未提供，按无属性加成计", "阵营 1 的阵型加成未提供，按无属性加成计"]
+
+
 def _eng(units, **scene):
     return Engine(make_input(units, **scene), {})
 

@@ -5,7 +5,8 @@ BattleInput 是纯 dict（便于 JSON 往返）：
   "version": 1,
   "units": [单位, ...],
   "heroes": {"0": 英雄技或 None, "1": 英雄技或 None},
-  "scene": {"seed", "max_rounds", "challenger", "restraint", "plugins": {"0": [插件ID], "1": [...]},
+  "scene": {"seed", "max_rounds", "challenger", "restraint", "formation_affix": {"0": 0–9 或 null, "1": 0–9 或 null},
+            "plugins": {"0": [插件ID], "1": [...]},
             "handlers": {"0": ["scene:<名>"], "1": [...]},
             "rules": {规则覆盖}, "lineup": "6+1" 等或 None, "resources": {"0": {名称: {"value", "max"}}},
             "stop_on_unsupported": 遇到未实现的机制是否立即中止（默认 false：记录并继续）},
@@ -31,7 +32,7 @@ DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "pvp": False,
                  "plugins": {"0": [], "1": []},
                  "handlers": {"0": [], "1": []},
                  "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}},
-                 "restraint": None, "stop_on_unsupported": False}
+                 "restraint": None, "formation_affix": {"0": None, "1": None}, "stop_on_unsupported": False}
 _LINEUP = re.compile(r"^(\d)\+(\d)$")
 _HANDLER = re.compile(r"^handler:\d+$")
 
@@ -257,6 +258,8 @@ def _check_scene(scene):
     out["plugins"] = _team_map(out["plugins"], "scene.plugins", list,
                                lambda key, v: _check_str_list(v, "scene.plugins.%s" % key))
     out["handlers"] = _team_map(out["handlers"], "scene.handlers", list, _check_scene_handlers)
+    out["formation_affix"] = _team_map(out["formation_affix"], "scene.formation_affix", lambda: None,
+                                       _check_formation_affix)
     if not isinstance(out["rules"], dict):
         raise InputError("scene.rules 应为对象")
     if not isinstance(out["stop_on_unsupported"], bool):
@@ -266,6 +269,13 @@ def _check_scene(scene):
     out["resources"] = _team_map(out["resources"], "scene.resources", dict, _check_resource_dict)
     out["restraint"] = _check_restraint(out["restraint"])
     return out
+
+
+def _check_formation_affix(key, value):
+    """阵型加成编号：整数 0–9；None 表示用户未提供。"""
+    if value is not None and (not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 9):
+        raise InputError("scene.formation_affix.%s 应为 0–9 的整数或 null" % key)
+    return value
 
 
 def _check_restraint(value):

@@ -138,6 +138,8 @@ def cmd_from_report(a, downloader):
     target = _out_file(a.out)
     plugins = load_dir(a.plugins)
     scene, scene_warnings = _scene_options(a, plugins)
+    scene = dict(scene or {})
+    scene["formation_affix"] = {"0": a.affix, "1": 0}
     battle = load_battle(a.inspection, a.battle)
     roster = _read_json(a.roster) if a.roster and os.path.exists(a.roster) else {"pets": []}
     raws = {int(p["instance_id"]): p.get("raw") or {} for p in roster.get("pets") or []}
@@ -199,6 +201,8 @@ def cmd_from_code(a, downloader):
     target = _out_file(a.out)
     plugins = load_dir(a.plugins)
     scene, scene_warnings = _scene_options(a, plugins)
+    scene = dict(scene or {})
+    scene["formation_affix"] = {"0": a.affix, "1": 0}
     roster = _read_json(a.roster)
     lineup = load_lineup(a.enemy)
     choice = {}
@@ -327,6 +331,7 @@ def main(argv=None):
     r.add_argument("--enemy-panels", help="手填的敌方面板 JSON：{\"单位ID\": 面板}")
     r.add_argument("--swap", action="append", type=parse_swap, help="替换星神后重算面板：实例ID:原片段=新片段")
     r.add_argument("--save-enemy", help="同时把敌方阵容保存到该文件")
+    r.add_argument("--affix", type=int, choices=range(10), help="我方阵型加成编号（0–9）")
     r.add_argument("--out", required=True, help="输出的战斗输入 JSON")
     r.add_argument("--cache", default=str(HERE / "cache"))
     r.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
@@ -335,6 +340,7 @@ def main(argv=None):
     c.add_argument("--enemy", required=True, help="敌方阵容 JSON（from-report --save-enemy 生成）")
     c.add_argument("--roster", default=str(HERE / "output" / "roster.json"))
     c.add_argument("--pick", action="append", help="指定实例：本体raceId=实例ID")
+    c.add_argument("--affix", type=int, choices=range(10), help="我方阵型加成编号（0–9）")
     c.add_argument("--out", required=True)
     c.add_argument("--cache", default=str(HERE / "cache"))
     c.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")

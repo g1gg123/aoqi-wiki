@@ -18,7 +18,8 @@ def make_unit(team, fid, slot, hp=1000, pa=600, ma=100, pd=100, md=100, speed=10
 
 def make_input(units, heroes=None, **scene):
     sc = {"seed": 0, "max_rounds": 20, "challenger": 0, "plugins": {"0": [], "1": []},
-          "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}}, "stop_on_unsupported": False}
+          "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}},
+          "formation_affix": {"0": 0, "1": 0}, "stop_on_unsupported": False}
     sc.update(scene)
     return {"version": 1, "units": units, "heroes": heroes or {"0": None, "1": None},
             "scene": sc, "sources": {}}

@@ -8,7 +8,9 @@ from tests.sim.simbuild import make_input, make_unit
 
 
 def base():
-    return make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    data["scene"].pop("formation_affix")
+    return data
 
 
 def test_skill_book_defaults_and_valid_entries():
@@ -83,6 +85,30 @@ def test_scene_restraint_validates_and_defaults_to_none():
     del data["scene"]["restraint"]
     out, _ = normalize_input(data)
     assert out["scene"]["restraint"] is None
+
+
+def test_formation_affix_defaults_and_validates():
+    data = base()
+    out, _ = normalize_input(data)
+    assert out["scene"]["formation_affix"] == {"0": None, "1": None}
+    data["scene"]["formation_affix"] = {"0": 1, "1": 9}
+    out, _ = normalize_input(data)
+    assert out["scene"]["formation_affix"] == {"0": 1, "1": 9}
+
+
+@pytest.mark.parametrize("value", [True, -1, 10, 1.5, "1"])
+def test_formation_affix_rejects_invalid_values(value):
+    data = base()
+    data["scene"]["formation_affix"] = {"0": value}
+    with pytest.raises(InputError, match=re.escape("scene.formation_affix.0")):
+        normalize_input(data)
+
+
+def test_formation_affix_rejects_invalid_team_key():
+    data = base()
+    data["scene"]["formation_affix"] = {"2": 1}
+    with pytest.raises(InputError, match=re.escape("scene.formation_affix.2")):
+        normalize_input(data)
 
 
 @pytest.mark.parametrize("restraint", [

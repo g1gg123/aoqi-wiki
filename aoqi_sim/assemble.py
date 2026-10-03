@@ -54,8 +54,12 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     unit.setdefault("tags", [])
     if _DRAGON in (legend_desc or "") and "龙尊" not in unit["tags"]:
         unit["tags"].append("龙尊")
+    attached_ids = {item if isinstance(item, str) else item.get("id") for item in unit["plugins"]}
     for item in progression_items_list:
-        _attach(unit, item)
+        pid = item if isinstance(item, str) else item.get("id")
+        if pid not in attached_ids:
+            _attach(unit, item)
+            attached_ids.add(pid)
     clauses, entries, translated = [], [], []
     handled = unit.get("race_id") in handler_races
     if handled:

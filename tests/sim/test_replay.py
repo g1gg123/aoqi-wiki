@@ -97,7 +97,8 @@ def test_skill_book_ultimate_uses_category_for_choice_and_vigour():
     us = units()
     us[0]["panel"]["起始气势"] = 150
     us[0]["skill_book"] = {"206634": {"id": 206634, "multiplier": 2.0, "kind_hint": "ultimate"}}
-    r = rec(1, (0, 1), 206634, [((1, 2), 1000, 999000)], avg=0)
+    # 面板起始气势 150 再加基础 50：超杀独立获得 ×2 气势乘区。
+    r = rec(1, (0, 1), 206634, [((1, 2), 2000, 998000)], avg=0)
     c = by_key(replay(make_input(us), battle([r]), {}))
     assert c["skill_choice"]["matched"] == 1
     assert c["damage_single"]["matched"] == 1
