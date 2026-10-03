@@ -1,4 +1,4 @@
-"""逆时空·殛战神女（race6986）。
+"""逆时空·殛战神女（race6986）与其皮肤 [炫彩]夕辉映影·雷（race7433）：同一天命技 926984，技能机制相同。
 普攻 106986：单体 333%，出手后获得 50 气势；超杀 206986：单体 666%，
 持有龙尊权能时每大回合第 1 次超杀获得 3 战意、第 2 次暴击蓄力·100%、
 第 3 次及以后连击，出手后获得 50 气势。
@@ -15,22 +15,21 @@
 未实现：龙尊觉醒按极限战力选人；决战之敌职业与极限战力选人及攻击该目标
 前固伤提升（出手前 ctx 无实际攻击目标，受击时伤害已预测）；第二次超杀
 暴击蓄力（API 无暴击加成，判定器只读面板）。
-假定（待验证）：战神不息追加队尾的时序沿用雷试点；雷死亡不兑换诏令，已有狂潮仍生效；
-强制回合不跨大回合保留；普攻的基础气势由引擎按灵初被动不加。
+假定（待验证）：战神不息追加队尾的时序沿用雷试点；阵亡时诏令门槛 10 并以 100% 基础生命值复活（000551 敌方雷：记录 21 阵亡、记录 38 以 3668530 出手）；
+强制回合不跨大回合保留；雷阵亡期间战神领域照常累积、战神不息照常累积、阵亡时不追加回合（000551 第 2 大回合队列实测）；普攻的基础气势由引擎按灵初被动不加。
 狂潮经过诏令与通灵的立即回合后保留、随后己方常规回合出手已用 1 场时序验证。
 灵初被动由词条库插件负责；攻击骨架由技能配置负责。
 """
 SOURCE = "处理器 殛战神女 race6986"
-RACE_IDS = (6986,)
+RACE_IDS = (6986, 7433)
 
 
 def register(api):
     api.on("开战", on_start)
-    api.on("大回合开始", on_round_start)
+    api.on("大回合开始", on_round_start, when_dead=True)
     api.on("出手前", on_before_action)
-    api.on("出手后", on_after_action)
+    api.on("出手后", on_after_action, when_dead=True)    # 雷阵亡期间战神领域照常累积战意（000551 实测）
     api.on("出手结算后", on_settled)
-    api.on("完整回合结束", on_turn_end)
     api.on("完整回合结束后", on_turn_end_after, when_dead=True)
 
 
@@ -44,7 +43,7 @@ def on_round_start(api, ctx):
     owner = ctx["owner"]
     if api.has_status(owner.uid, "龙尊权能") and 1 <= api.round <= 3:
         api.add_counter(owner.uid, "战神不息", 1, SOURCE)
-    for _ in range(api.counter(owner.uid, "战神不息")):
+    for _ in range(api.counter(owner.uid, "战神不息") if owner.alive else 0):    # 阵亡时不追加回合
         api.grant_extra_turn(owner.team, owner.uid, "大回合末", SOURCE)
     for unit in api.units(alive=False):
         name = "战神领域出手：%s" % unit.uid
@@ -81,29 +80,31 @@ def on_settled(api, ctx):
         api.change_vigour(owner.uid, 50, SOURCE)
 
 
-def on_turn_end(api, ctx):
-    """己阵完整回合结束：存活时至多兑换一次诏令。"""
-    owner = ctx["owner"]
-    if ctx["event_team"] != owner.team or not owner.alive:
-        return
+def _edict(api, owner):
+    """己阵完整回合结束后至多兑换一次诏令；阵亡时 x=10，诏令以 100% 基础生命值复活（000551 敌方雷实测）。"""
     threshold = api.rule("ult_threshold")
-    cost = 10 - 3 - (1 if owner.vigour >= threshold else 0)
+    cost = 10 - (3 if owner.alive else 0) - (1 if owner.alive and owner.vigour >= threshold else 0)
     if api.counter(owner.uid, "战意") < cost:
         return
     api.add_counter(owner.uid, "战意", -cost, SOURCE)
-    api.heal(owner.uid, api.base_hp(owner.uid), SOURCE)
+    if owner.alive:
+        api.heal(owner.uid, api.base_hp(owner.uid), SOURCE)
+    else:
+        api.revive(owner.uid, api.base_hp(owner.uid), SOURCE)
     if owner.vigour < threshold:
         api.change_vigour(owner.uid, threshold - owner.vigour, SOURCE)
     api.grant_extra_turn(owner.team, owner.uid, "完整回合后", SOURCE)
-    api.add_counter(owner.uid, "战斗狂潮", 1, SOURCE, cap=1)
+    api.add_counter(owner.uid, "战斗狂潮", 1, SOURCE)      # 可叠加：连续两次诏令后己方连续被强制两个回合（000551 实测）
 
 
 def on_turn_end_after(api, ctx):
-    """所有完整回合结束钩子均已结算：立即额外回合保留狂潮，否则强制己方。"""
+    """所有完整回合结束钩子（如通灵）结算之后：先判诏令（排在通灵回合之后），再判狂潮——
+    已有立即额外回合时保留狂潮，否则强制己方。"""
     owner = ctx["owner"]
-    if ctx["event_team"] != owner.team or api.counter(owner.uid, "战斗狂潮") <= 0:
+    if ctx["event_team"] != owner.team:
         return
-    if api.has_immediate_turn():
+    _edict(api, owner)
+    if api.counter(owner.uid, "战斗狂潮") <= 0 or api.has_immediate_turn():
         return
     api.add_counter(owner.uid, "战斗狂潮", -1, SOURCE)
     api.force_next_turn(owner.team, SOURCE)

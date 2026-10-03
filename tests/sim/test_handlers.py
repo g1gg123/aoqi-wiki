@@ -40,7 +40,7 @@ def test_handler_called_after_plugins_in_slot_order():
 
 
 def test_lei_appends_round_end_turns():
-    lei = make_unit(1, 9, 6, race_id=7433, handlers=["handler:7433"], hp=10 ** 7)
+    lei = make_unit(1, 9, 6, race_id=7433, handlers=["handler:7433"], hp=10 ** 7, tags=["龙尊"])
     eng = Engine(make_input([make_unit(0, 1, 0, hp=10 ** 7), lei]), {})
     eng.begin()
     tails = []
@@ -49,7 +49,6 @@ def test_lei_appends_round_end_turns():
         tails.append(eng.queue.snapshot()[1])
         eng.end_round()
     assert tails == [["1:9", "1:9"], ["1:9"] * 3, ["1:9"] * 4, ["1:9"] * 4]
-    assert any("战意" in x["message"] for x in eng.unsupported_list)
 
 
 def test_ji_shields():

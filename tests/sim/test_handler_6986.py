@@ -144,7 +144,7 @@ def test_edict_spends_cost_heals_refills_and_grants_immediate(vigour, cost):
     assert not any("涤世诏令" in e["message"] for e in engine.unsupported_list)
 
 
-def test_edict_once_per_turn_and_frenzy_cap():
+def test_edict_once_per_turn_and_frenzy_stacks():
     engine = battle()
     owner = engine.units["0:1"]
     owner.vigour = 100
@@ -153,23 +153,38 @@ def test_edict_once_per_turn_and_frenzy_cap():
     engine.end_turn(0)
     assert engine.counter(owner.uid, "战意") == 14
     assert engine.queue.immediate == [(0, owner.uid)]
-    assert engine.counter(owner.uid, "战斗狂潮") == 1
+    assert engine.counter(owner.uid, "战斗狂潮") == 2          # 狂潮可叠加
 
 
-def test_edict_only_own_side_and_alive_but_frenzy_survives_death():
+def test_field_counts_while_lei_dead():
     engine = battle()
     engine.halt_on_end = False
-    engine.add_counter("0:1", "战意", 10, "测试")
-    engine.end_turn(1)
-    assert engine.counter("0:1", "战意") == 10
-    engine.destroy("1:3", "0:1", 10000000, "测试")
-    engine.add_counter("0:1", "战斗狂潮", 1, "测试")
-    engine.end_turn(1)
-    assert engine.counter("0:1", "战斗狂潮") == 1
+    lei = engine.units["0:1"]
+    engine.sync_unit(lei.uid, hp=0)
+    engine.begin_round(1)
+    for u in engine.units.values():
+        if u.uid != lei.uid:
+            engine.fire("出手后", actor=u)
+    assert engine.counter(lei.uid, "战意") == len(engine.units) - 1
+
+
+def test_edict_only_own_side_and_dead_costs_ten_and_revives():
+    engine = battle()
+    engine.halt_on_end = False
+    lei = engine.units["0:1"]
+    engine.add_counter(lei.uid, "战意", 9, "测试")
+    engine.end_turn(1)                                        # 敌方完整回合结束不兑换
+    assert engine.counter(lei.uid, "战意") == 9
+    engine.destroy("1:3", lei.uid, 10 ** 9, "测试")
+    engine.end_turn(0)                                        # 阵亡时门槛 10，9 点不够
+    assert not lei.alive and not engine.queue.immediate
+    engine.add_counter(lei.uid, "战意", 3, "测试")
     engine.end_turn(0)
-    assert engine.counter("0:1", "战意") == 10
-    assert not engine.queue.immediate
-    assert engine.counter("0:1", "战斗狂潮") == 0 and engine.queue.forced == 0
+    assert engine.counter(lei.uid, "战意") == 2
+    assert lei.alive and lei.hp == min(lei.max_hp, engine.base_hp(lei.uid))
+    assert lei.vigour >= 100
+    assert engine.queue.immediate == [(0, lei.uid)]
+    assert engine.counter(lei.uid, "战斗狂潮") == 1          # 立即回合在前，狂潮保留
 
 
 def test_frenzy_preserved_through_later_handler_immediate():
