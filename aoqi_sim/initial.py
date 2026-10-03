@@ -93,15 +93,25 @@ def legend_hp_rate(desc):
     return 0.0
 
 
+# 属性阈值奖励（formationservice 的 LingChuSkillSulingConfig，id=11 防暴率）：
+# 「进入战斗时，防暴率≥200%，则获得生命值与生命上限提升25%」。刷关 7 场我方 7 只面板防暴率 218% 全部精确命中，
+# 其余最高 194% 均未触发；敌方模板 194% + 关卡 buff 30% 也未触发，所以按养成面板防暴率判断，不含关卡加成。
+# 同一配置里其他属性也有阈值效果（如暴击率），尚未建模。
+ANTI_CRIT_HP_THRESHOLD = 2.0
+ANTI_CRIT_HP_RATE = 0.25
+
+
 def initial_state(panel, stage_hp_rate=0.0, legend_rate=0.0, hero_hp=0, hero_stats=None, book_rate=0.0):
     """面板 → 开战时的生命上限、生命、气势与四项超属性。hero_stats 缺省时与 hero_hp 相同。
 
-    书灵加成最先乘在面板上（再无世间·薄伽丘：floor(floor(4053101×1.5)×3)+50000=18288953 与战报一致，
-    先乘关卡会多 1），之后依次是关卡、天命技、英雄技定值。
+    顺序：书灵（乘在面板上；再无世间·薄伽丘 floor(floor(4053101×1.5)×3)+50000=18288953，先乘关卡会多 1）
+    → 关卡 → 天命技 → 英雄技定值 → 面板防暴率≥200% 时 ×1.25（加在英雄技之后，向下取整）。
     """
     hero_stats = hero_hp if hero_stats is None else hero_stats
     base = math.floor(panel["生命"] * (1 + book_rate)) if book_rate else panel["生命"]
     max_hp = math.floor(math.floor(base * (1 + stage_hp_rate)) * (1 + legend_rate)) + hero_hp
+    if (panel.get("防暴率") or 0) >= ANTI_CRIT_HP_THRESHOLD - 1e-9:
+        max_hp = math.floor(max_hp * (1 + ANTI_CRIT_HP_RATE))
     return {"max_hp": max_hp, "hp": max_hp,
             "vigour": BASE_VIGOUR + int(panel.get("起始气势", 0)),
             "stats": {k: panel[k] + hero_stats for k in ("超物攻", "超魔攻", "超物防", "超魔防")}}

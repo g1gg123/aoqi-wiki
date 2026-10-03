@@ -119,7 +119,7 @@ def own_panels(src, roster):
         raw = p.get("raw") or {}
         props, _ = progression_props(raw.get("sgs"), raw.get("badge"), raw.get("astrolabe"), src["cfg"])
         panel = {"生命": p["hp"], "速度": p["speed"], "超物攻": p["super_phy_atk"], "超魔攻": p["super_mag_atk"],
-                 "超物防": p["super_phy_def"], "超魔防": p["super_mag_def"],
+                 "超物防": p["super_phy_def"], "超魔防": p["super_mag_def"], "防暴率": p.get("anti_crit") or 0.0,
                  "起始气势": props.get("起始气势", 0.0)}
         units[int(p["instance_id"])] = {"race_id": p["race_id"], "name": p.get("name"), "panel": panel,
                                         "stage": {}, "unknown_buffs": [],

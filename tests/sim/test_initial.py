@@ -137,3 +137,16 @@ def test_book_spirit_rate_applied_before_stage():
     state = initial_state(dict(stats, 生命=4053101), stage_hp_rate=2.0, hero_hp=50000, book_rate=0.5)
     assert state["max_hp"] == 18288953            # 刷关战报：再无世间·薄伽丘 + 塔梨
     assert initial_state(dict(stats, 生命=4523524), hero_hp=50000, book_rate=0.5)["max_hp"] == 6835286
+
+
+@pytest.mark.parametrize("anti_crit,expected", [(2.18, 5271406), (2.0, 5271406), (1.94, 4217125), (None, 4217125)])
+def test_anti_crit_threshold_hp_bonus_after_hero(anti_crit, expected):
+    panel = {"生命": 4167125, "超物攻": 1, "超魔攻": 1, "超物防": 1, "超魔防": 1}
+    if anti_crit is not None:
+        panel["防暴率"] = anti_crit
+    assert initial_state(panel, hero_hp=50000)["max_hp"] == expected   # 刷关战报：甜蜜餐车·爱心 218%
+
+
+def test_anti_crit_bonus_after_legend_and_hero():
+    panel = {"生命": 4625968, "防暴率": 2.18, "超物攻": 1, "超魔攻": 1, "超物防": 1, "超魔防": 1}
+    assert initial_state(panel, legend_rate=0.3, hero_hp=50000)["max_hp"] == 7579697   # 宅宅天堂·哆啦
