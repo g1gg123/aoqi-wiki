@@ -219,3 +219,60 @@ def test_coverage_command(tmp_path):
     data = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
     assert data == {"7433": {"name": "雷", "units": 2, "clauses": ["超杀：出手后，获得50点气势"], "entries": ["战意"]}}
     assert "雷" in (out / "coverage.txt").read_text(encoding="utf-8")
+
+
+def test_coverage_lingchu_writes_status_files(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app, "fetch_all", no_network)
+    cache = tmp_path / "synthetic-cache"
+    calls = []
+
+    def group_of(path):
+        calls.append(path)
+        return {6986: 6984}
+
+    monkeypatch.setattr(app, "_group_of", group_of)
+    monkeypatch.setattr(app, "load_handlers", lambda: {6986: object()})
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    lingchu = write(tmp_path / "lingchu.json", {"spirits": [
+        {"race_id": 6984, "name": "合成雷", "quality": "SS", "skills": [
+            {"category": "普通技", "desc": "攻击1位精灵，造成333%攻击伤害"},
+            {"category": "神运技", "desc": "前3个大回合开始时，获得效果"}]}]})
+    out = tmp_path / "status"
+    assert app.main(["coverage", "--lingchu", lingchu, "--plugins", str(plugins),
+                     "--cache", str(cache), "--out", str(out)]) == 0
+    assert calls == [str(cache)]
+    report = json.loads((out / "lingchu-status.json").read_text(encoding="utf-8"))
+    assert report["states"] == {"已覆盖": 1, "部分": 0, "未建模": 0}
+    assert report["spirits"][0]["handler_race_id"] == 6986
+    assert "race6984 合成雷 [已覆盖]（处理器 race6986）" in (out / "lingchu-status.txt").read_text(encoding="utf-8")
+    assert "总数：1；已覆盖：1；部分：0；未建模：0" in capsys.readouterr().out
+
+
+def test_coverage_requires_exactly_one_source(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app, "fetch_all", no_network)
+    for source in ([], ["--input", "不存在.json", "--lingchu", "不存在.json"]):
+        out = tmp_path / "out"
+        assert app.main(["coverage"] + source + ["--out", str(out)]) == 1
+        assert "--input 与 --lingchu 必须二选一" in capsys.readouterr().out
+        assert not out.exists()
+
+
+def test_group_of_filters_empty_groups_and_converts_ids(monkeypatch):
+    import types
+    downloader = object()
+    monkeypatch.setattr(app, "Downloader", lambda cache: downloader)
+
+    def fetch(d, keys):
+        assert d is downloader and keys == app.KEYS
+        return types.SimpleNamespace(files={"合成": "资源".encode("utf-8")})
+
+    def sources(files):
+        assert files == {"合成": "资源".encode("utf-8")}
+        return {"dictionary": {"6986": {"groupRaceId": "6984"}, "7433": {"groupRaceId": 6984},
+                               "1": {"groupRaceId": 0}, "2": {"groupRaceId": ""},
+                               "3": {}, "4": {"groupRaceId": None}, "5": {"groupRaceId": "0"}}}
+
+    monkeypatch.setattr(app, "fetch_all", fetch)
+    monkeypatch.setattr(app, "load_sources", sources)
+    assert app._group_of("合成缓存路径") == {6986: 6984, 7433: 6984}

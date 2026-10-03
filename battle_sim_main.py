@@ -7,7 +7,7 @@
   run          运行一场模拟
   compare      对照模式：注入战报判定后运行，并找出与战报的第一处差异
   replay       逐步重放：按战报逐条执行并同步，分模块统计一致率（可一次多场）
-  coverage     汇总战斗输入中的未建模子句与词条（技能建模的任务清单）
+  coverage     汇总战斗输入的未建模内容，或统计灵初精灵的建模状态
 退出码：0 完成，1 读取、校验或运行失败。
 """
 import argparse
@@ -29,6 +29,7 @@ from aoqi_sim.effects import PluginError
 from aoqi_sim.engine import Engine, SimulationError
 from aoqi_sim.handlers import load_handlers, load_scene_handlers
 from aoqi_sim.inputs import from_formation, from_report, lineup_from_input, load_lineup, save_lineup
+from aoqi_sim.lingchu_status import lingchu_status, status_text
 from aoqi_sim.model import InputError
 from aoqi_sim.plugins import load_dir
 from aoqi_sim.presets import PresetError, build_scene, load_preset, load_presets, parse_team_item
@@ -249,8 +250,28 @@ def cmd_replay(a):
     return 0
 
 
+def _group_of(cache):
+    """官方图鉴的实战 raceId → 本体 groupRaceId，忽略空值与零。"""
+    dictionary = load_sources(fetch_all(Downloader(cache), keys=KEYS).files)["dictionary"]
+    groups = {}
+    for race, pet in dictionary.items():
+        group = int(pet.get("groupRaceId") or 0)
+        if group:
+            groups[int(race)] = group
+    return groups
+
+
 def cmd_coverage(a):
-    """按 raceId 汇总多个战斗输入的 sources.unmodeled（去重保序），输出 coverage.json 与 coverage.txt。"""
+    """汇总战斗输入的未建模内容，或对灵初表逐只自动装配并输出建模状态。"""
+    if bool(a.input) == bool(a.lingchu):
+        raise ValueError("--input 与 --lingchu 必须二选一")
+    if a.lingchu:
+        lingchu = _read_json(a.lingchu)
+        report = lingchu_status(lingchu, group_of=_group_of(a.cache), **_assembly(a))
+        text = status_text(report)
+        _write(Path(a.out), {"lingchu-status.json": _dump(report), "lingchu-status.txt": text})
+        print("灵初建模状态：%s；已写入 %s" % (text.splitlines()[0], a.out))
+        return 0
     merged = {}
     for path in a.input:
         inp = _read_json(path)
@@ -319,8 +340,11 @@ def main(argv=None):
     rp.add_argument("--battle", type=int, default=1)
     rp.add_argument("--plugins", default=str(HERE / "plugins"))
     rp.add_argument("--out", required=True, help="输出目录")
-    cv = sub.add_parser("coverage", help="汇总战斗输入中的未建模子句与词条")
-    cv.add_argument("--input", action="append", required=True, help="战斗输入 JSON，可重复")
+    cv = sub.add_parser("coverage", help="汇总战斗输入的未建模内容，或统计灵初精灵的建模状态")
+    cv.add_argument("--input", action="append", help="战斗输入 JSON，可重复，与 --lingchu 二选一")
+    cv.add_argument("--lingchu", help="灵初表 JSON，与 --input 二选一")
+    cv.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
+    cv.add_argument("--cache", default=str(HERE / "cache"))
     cv.add_argument("--out", required=True, help="输出目录")
     a = p.parse_args(argv)
     if a.command is None:
