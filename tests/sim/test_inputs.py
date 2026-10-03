@@ -100,7 +100,8 @@ def test_from_report_builds_valid_input_with_recomputed_panel():
     assert me["skills"]["ultimate"] == {"id": 206982, "multiplier": 2.0, "count": 1, "clauses": []}
     assert boss["slot"] == 7 and boss["panel"] is None and boss["initial"]["shield"] == 800000.0
     assert out["heroes"]["0"]["stats"] == 25000 and out["heroes"]["1"] is None
-    assert warnings == ["队 1 单位 5（单位5）没有面板，涉及它的伤害将标记为不支持"]
+    assert warnings == ["我方元能技未提供（战报不记录），如有请用 --element-skill 指定",
+                       "队 1 单位 5（单位5）没有面板，涉及它的伤害将标记为不支持"]
     assert out["sources"]["kind"] == "report"
     assert out["scene"]["restraint"] is None and out["units"][0]["element"] is None
     # 只有「战斗效果」且未建模的养成条目记名：面板条目（属性已计入面板）与无效果条目不记
@@ -212,7 +213,9 @@ def test_from_report_assembles_enemy_progressions_and_elements(monkeypatch):
     engine = Engine(inp, registry, handlers={}, scene_handlers={})
     engine.begin()
     assert engine.units["1:5"].mod("受伤减少") == pytest.approx(0.15)
-    assert warnings == ["队 0 单位 2102（单位2102）没有面板，涉及它的伤害将标记为不支持"]
+    assert "我方元能技未提供（战报不记录），如有请用 --element-skill 指定" in warnings
+    assert "元能技 507396 的[至元御寰]部分未建模" in warnings
+    assert "队 0 单位 2102（单位2102）没有面板，涉及它的伤害将标记为不支持" in warnings
 
     lineup = lineup_from_input(inp)
     src_again = dict(src, dictionary=dict(DICTIONARY, **{"6982": {"legendSkillNo": None}}))
@@ -240,8 +243,88 @@ def test_from_report_element_skill_targets_and_unknown_skill_warning(monkeypatch
 
     monkeypatch.setattr(input_module, "enemy_panels", lambda *_: (
         {5: {"panel": panel, "stage": {}, "codes": {}}}, {"transformSkill": "507096&2:0"}, []))
-    _, warnings = from_report(src_stub(), battle(), {}, formation_id=1)
-    assert "元素技 507096 未建模" in warnings
+    src = dict(src_stub(), skills=dict(SKILLS, **{
+        "507096": {"name": "灵初神灵奈非赋能技", "desc": "选择己阵1位精灵，令其获得[意驭虚形]"}}))
+    _, warnings = from_report(src, battle(), {}, formation_id=1)
+    assert "元能技 507096 灵初神灵奈非赋能技 未建模" in warnings
+
+
+@pytest.mark.parametrize("skill_id,element", [
+    (507396, "27"), (507517, "25"), (507495, "25"), (507395, "25"),
+    (507549, "23"), (507148, "23"), (507516, "26"), (507006, "26"), (506909, "24"),
+])
+def test_from_report_element_skills_apply_only_to_matching_own_units(skill_id, element):
+    report = battle()
+    report["raw"]["or"]["team"][0]["players"][0]["hs"] = 0
+    report["fighters"][0]["raw"]["attr"] = element
+    report["fighters"][1]["raw"]["attr"] = element
+    other = fighter(0, 2103, 0, 1, 1000000, 106982, "206982")
+    other["raw"]["attr"] = "21"
+    report["fighters"].append(other)
+
+    inp, _ = from_report(src_stub(), report, {}, own_element_skills=(skill_id,))
+    units = {unit["uid"]: unit for unit in inp["units"]}
+    assert [plugin["id"] for plugin in units["0:2102"]["plugins"]] == [
+        "元素技:%s:0:2102" % skill_id]
+    assert units["0:2103"]["plugins"] == []
+    assert units["1:5"]["plugins"] == []
+    assert inp["sources"]["element_skills"] == [{"skill_id": skill_id, "slots": []}]
+
+    engine = Engine(inp, {}, handlers={}, scene_handlers={})
+    engine.begin()
+    assert engine.units["0:2102"].mod("受伤减少") == pytest.approx(0.1)
+    assert engine.units["0:2102"].mod("伤害提升") == pytest.approx(0.1)
+    assert engine.units["0:2103"].mod("受伤减少") == 0
+    assert engine.units["1:5"].mod("伤害提升") == 0
+
+
+def test_from_formation_element_skill_changes_target_before_activation():
+    src = dict(formation_src(), dictionary=dict(DICTIONARY, **{
+        "7505": dict(DICTIONARY["7505"], attributes="21")}))
+    code = formation_code("{v0sc{ts{s[{i507006s[{p4i0}]}]}}ps[{p4r7505}]}")
+    inp, _ = from_formation(src, code, ROSTER, LINEUP)
+    own = next(unit for unit in inp["units"] if unit["team"] == 0)
+    assert own["slot"] == 4 and own["element"] == "26"
+    assert all(not any(item.get("id", "").startswith("元素技:") for item in unit["plugins"]
+                       if isinstance(item, dict)) for unit in inp["units"] if unit["team"] == 1)
+    assert inp["sources"]["element_skills"] == [{"skill_id": 507006, "slots": [4]}]
+    engine = Engine(inp, {}, handlers={}, scene_handlers={})
+    engine.begin()
+    assert engine.units[own["uid"]].mod("受伤减少") == pytest.approx(0.1)
+    assert engine.units[own["uid"]].mod("伤害提升") == pytest.approx(0.1)
+
+
+def test_from_formation_element_skill_without_target_only_activates_matching_units():
+    src = dict(formation_src(), dictionary=dict(DICTIONARY, **{
+        "7505": dict(DICTIONARY["7505"], attributes="26")}))
+    code = formation_code("{v0sc{ts{s[{i507006s[]}]}}ps[{p4r7505}]}")
+    inp, _ = from_formation(src, code, ROSTER, LINEUP)
+    own = next(unit for unit in inp["units"] if unit["team"] == 0)
+    assert own["element"] == "26"
+    assert [plugin["id"] for plugin in own["plugins"]] == ["元素技:507006:0:2"]
+    assert inp["sources"]["element_skills"] == [{"skill_id": 507006, "slots": []}]
+
+
+def test_from_formation_records_unknown_element_skill():
+    src = dict(formation_src(), dictionary=dict(DICTIONARY, **{
+        "7505": dict(DICTIONARY["7505"], attributes="26")}))
+    code = formation_code("{v0sc{ts{s[{i123456s[]}]}}ps[{p4r7505}]}")
+    inp, warnings = from_formation(src, code, ROSTER, LINEUP)
+    assert "元能技 123456 未建模" in warnings
+    assert inp["sources"]["element_skills"] == [{"skill_id": 123456, "slots": []}]
+
+
+def test_from_report_without_own_element_skill_warns_once():
+    _, warnings = from_report(src_stub(), battle(), {})
+    assert warnings.count("我方元能技未提供（战报不记录），如有请用 --element-skill 指定") == 1
+
+
+def test_from_report_warns_for_unmodeled_parts_of_element_skill():
+    report = battle()
+    report["fighters"][0]["raw"]["attr"] = "25"
+    inp, warnings = from_report(src_stub(), report, {}, own_element_skills=(507395,))
+    assert "元能技 507395 的灵盾部分未建模" in warnings
+    assert "未建模：灵盾部分" in inp["units"][0]["plugins"][0]["plugin"]["note"]
 
 
 def test_lineup_round_trip_and_engine_runs(tmp_path):

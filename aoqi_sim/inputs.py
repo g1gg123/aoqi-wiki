@@ -135,21 +135,59 @@ def _stage_defense_plugin(uid, amount):
 
 
 ELEMENT_SKILLS = {
-    507396: {"element": "27", "text": "1.将1位精灵的属性变为神无极；2.令全阵神无极精灵获得[元素活化]，并获得[至元御寰]（持续3个大回合）"},
-    507517: {"element": "25", "text": "1.将1位精灵的属性变为神光；2.进入战斗时，令己阵所有神光精灵获得[元素活化]"},
+    507396: {"element": "27", "target": "全阵神无极", "name": "灵初元素极转换技",
+               "text": "1.将1位精灵的属性变为神无极；\n2.令全阵神无极精灵获得[元素活化]，并获得[至元御寰]（持续3个大回合）",
+               "unmodeled": "[至元御寰]部分"},
+    507517: {"element": "25", "target": "己阵神光", "name": "灵初王诺转换技",
+               "text": "1.将1位精灵的属性变为神光；\n2.进入战斗时，令己阵所有神光精灵获得[元素活化]"},
+    507495: {"element": "25", "target": "己阵神光", "name": "灵初启元素技",
+               "text": "1.将1位精灵的属性变为神光；\n2.进入战斗时，令己阵所有神光精灵获得[元素活化]"},
+    507395: {"element": "25", "target": "己阵神光", "name": "灵初白起元素技",
+               "text": "1.将1位精灵的属性变为神光；\n2.进入战斗时，令己阵所有神光精灵获得自身25%基础生命值上限的灵盾值与[元素活化]",
+               "unmodeled": "灵盾部分"},
+    507549: {"element": "23", "target": "己阵神火", "name": "灵初路西法元素技",
+               "text": "1.将1位精灵的属性变为神火；\n2.进入战斗时，令己阵所有神火精灵获得[元素活化]；若己阵一横排使用的神火精灵数量大于等于2位，则令敌阵同横排首位精灵获得[受伤提升·80%]（目标可消耗176点[抵抗之力]令该效果无效）",
+               "unmodeled": "同横排条件下给敌方挂[受伤提升·80%]效果部分"},
+    507148: {"element": "23", "target": "全阵神火", "name": "灵初王者龙炎转化技",
+               "text": "1.将一只精灵的属性变为神火；\n2.令全阵神火精灵获得元素活化：伤害提升10%，受伤减少10%"},
+    507516: {"element": "26", "target": "己阵神灵", "name": "灵初乾坤元素技",
+               "text": "1.将1位精灵的属性变为神灵；\n2.进入战斗时，令己阵所有神灵精灵获得[免疫]（持续1次受击）与[元素活化]",
+               "unmodeled": "[免疫]部分"},
+    507006: {"element": "26", "target": "己阵神灵", "name": "灵初王者以撒转化技",
+               "text": "1.将1位精灵的属性变为神灵；\n2.令己阵所有神灵精灵获得元素活化：伤害提升10%，受伤减少10%"},
+    506909: {"element": "24", "target": "己阵神暗", "name": "灵初王者修尔转换技",
+               "text": "1.将1位精灵的属性变为神暗；\n2.令己阵所有神暗精灵获得元素活化：伤害提升10%，受伤减少10%"},
 }
 
 
-def _element_skill_plugin(skill_id, uid, original):
-    """转换技已改写的属性由战报提供；这里只给匹配属性的敌方单位挂整场状态。"""
+def _element_skill_plugin(skill_id, uid, skill):
+    """给匹配属性的单位挂整场[元素活化]；未实现的同技效果保留在插件说明中。"""
     plugin_id = "元素技:%s:%s" % (skill_id, uid)
+    original = skill["text"]
+    note = original
+    if skill.get("unmodeled"):
+        note += "；未建模：" + skill["unmodeled"]
     return {"id": plugin_id, "plugin": {
         "id": plugin_id, "name": "元素活化", "status": "待验证",
-        "source": {"kind": "官方元素技", "skill_id": skill_id, "text": original}, "note": original,
+        "source": {"kind": "官方元能技", "skill_id": skill_id, "text": original}, "note": note,
         "triggers": [{"when": "开战", "target": "自身", "do": [
             {"effect": "加状态", "name": "元素活化"},
         ]}],
     }}
+
+
+def _element_skill_name(src, skill_id):
+    """从官方技能配置读元能技名称；测试桩或旧配置缺少时使用通用名称。"""
+    item = (src.get("skills") or {}).get(str(skill_id)) or {}
+    return item.get("name") or ELEMENT_SKILLS.get(skill_id, {}).get("name") or "未知"
+
+
+def _warn_element_skill_unmodeled(skill_id, skill, warnings):
+    omission = skill.get("unmodeled")
+    if omission:
+        warning = "元能技 %s 的%s未建模" % (skill_id, omission)
+        if warning not in warnings:
+            warnings.append(warning)
 
 
 def _scene(scene):
@@ -186,13 +224,14 @@ def _infer_relations(units, warnings):
 
 
 def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None,
-                entry_ids=(), handler_races=(), plugins=None):
+                entry_ids=(), handler_races=(), plugins=None, own_element_skills=()):
     """战报 → BattleInput。开战值（生命、气势、灵盾）直接取自战报；面板：我方按背包编码重算（可替换星神），
     敌方取布阵模板（formation_id）或用户提供的面板，都没有时为 None。战报不含契约/召唤/神使关系，
     同格多个单位按起始气势推断（见 _infer_relations）。
 
     我方单位在 raws 中有原始记录时，取极限战斗力（xzdl）与三类养成编码；敌方单位从布阵模板取编码，
-    两方都用于自动装配养成插件。布阵元素技 507396/507517 按战报中的改后属性给敌方挂[元素活化]。
+    两方都用于自动装配养成插件。敌方布阵元能技按战报中的改后属性挂[元素活化]；战报不记录我方元能技，
+    own_element_skills 可指定一个或多个技能号，为我方匹配属性的单位挂[元素活化]。
     """
     warnings = []
     enemies, formation_info = {}, {}
@@ -203,14 +242,38 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             formation_info = (src.get("formations") or {}).get(str(formation_id)) or {}
     transform = formation_info.get("transformSkill") if isinstance(formation_info, dict) else None
     transform_id = None
+    enemy_skill = None
     if transform not in (None, "", 0, "0"):
         transform_text = str(transform).split("&", 1)[0].strip()
         try:
             transform_id = int(transform_text)
         except ValueError:
-            warnings.append("元素技 %s 未建模" % transform_text)
-        if transform_id is not None and transform_id not in ELEMENT_SKILLS:
-            warnings.append("元素技 %s 未建模" % transform_id)
+            warnings.append("元能技 %s 未建模" % transform_text)
+        if transform_id is not None:
+            enemy_skill = ELEMENT_SKILLS.get(transform_id)
+            if enemy_skill is None:
+                warnings.append("元能技 %s %s 未建模" % (transform_id, _element_skill_name(src, transform_id)))
+            else:
+                _warn_element_skill_unmodeled(transform_id, enemy_skill, warnings)
+    own_skill_ids = []
+    for skill_id in own_element_skills or ():
+        try:
+            skill_id = int(skill_id)
+        except (TypeError, ValueError):
+            warnings.append("元能技 %s 未建模" % skill_id)
+            continue
+        if skill_id not in own_skill_ids:
+            own_skill_ids.append(skill_id)
+    if not own_skill_ids:
+        warnings.append("我方元能技未提供（战报不记录），如有请用 --element-skill 指定")
+    element_skill_sources = []
+    for skill_id in own_skill_ids:
+        element_skill_sources.append({"skill_id": skill_id, "slots": []})
+        skill = ELEMENT_SKILLS.get(skill_id)
+        if skill is None:
+            warnings.append("元能技 %s 未建模" % skill_id)
+        else:
+            _warn_element_skill_unmodeled(skill_id, skill, warnings)
     overrides = enemy_panel_overrides or {}
     units, progressions = [], {}
     book = skill_book_from_report(src, battle)
@@ -243,9 +306,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             reduction = (enemies[fid].get("stage") or {}).get("双防降低定值")
             if reduction:
                 unit["plugins"].append(_stage_defense_plugin(unit["uid"], reduction))
-            element_skill = ELEMENT_SKILLS.get(transform_id)
-            if element_skill and str(unit["element"]) == element_skill["element"]:
-                unit["plugins"].append(_element_skill_plugin(transform_id, unit["uid"], element_skill["text"]))
+            if enemy_skill and str(unit["element"]) == enemy_skill["element"]:
+                unit["plugins"].append(_element_skill_plugin(transform_id, unit["uid"], enemy_skill))
         catalog_ids = (unit["skills"]["normal"]["id"], unit["skills"]["ultimate"]["id"])
         unit["skill_book"] = {k: v for k, v in book.get(unit["uid"], {}).items() if int(k) not in catalog_ids}
         if record is not None:
@@ -256,6 +318,16 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         elif team == 1 and fid in enemies:
             progressions[unit["uid"]] = enemies[fid].get("codes") or {}
         units.append(unit)
+    for skill_id in own_skill_ids:
+        skill = ELEMENT_SKILLS.get(skill_id)
+        if skill is None:
+            continue
+        for unit in units:
+            if unit["team"] != 0 or str(unit.get("element")) != skill["element"]:
+                continue
+            plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
+            if not any(isinstance(item, dict) and item.get("id") == plugin["id"] for item in unit["plugins"]):
+                unit["plugins"].append(plugin)
     _infer_relations(units, warnings)
     unmodeled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
     heroes = {"0": None, "1": None}
@@ -265,6 +337,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     battle_scene["restraint"] = src.get("restraint")
     return {"version": 1, "units": units, "heroes": heroes, "scene": battle_scene,
             "sources": {"kind": "report", "battle_id": battle.get("battle_id"), "formation_id": formation_id,
+                        "element_skills": element_skill_sources,
                         "note": "战报不含契约/召唤/神使关系，同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}, warnings
 
@@ -329,7 +402,8 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
 
     站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
     instance_choice={本体raceId: 实例ID} 可指定，指定的实例必须属于该本体（经图鉴 groupRaceId 归一），
-    否则抛 ValueError。阵型代码中 sc.p（含义未确认）原样记入 sources.extra。
+    否则抛 ValueError。阵型代码中的 sc.ts 元能技会按格子改写我方属性并挂[元素活化]；sc.p 原样记入
+    sources.extra。
     我方三类养成编码（星神/星轮/元魂）取自背包记录；敌方已保存的插件保留，并按插件 ID 避免重复装配。
     """
     decoded = decode(code)
@@ -383,6 +457,46 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             take_progression(s["link_pet"], linked)
         linked["relation"] = {"kind": s["link_type"], "owner": owner["uid"]}
     sc_part = decoded.get("sc") or {}
+    element_skill_specs, element_skill_sources = [], []
+    ts_part = sc_part.get("ts") or {}
+    for entry in ts_part.get("s") or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_skill_id = entry.get("i")
+        try:
+            skill_id = int(raw_skill_id)
+        except (TypeError, ValueError):
+            warnings.append("元能技 %s 未建模" % raw_skill_id)
+            continue
+        targets = entry.get("s") or []
+        target_slot = None
+        if isinstance(targets, list) and targets and isinstance(targets[0], dict):
+            p = targets[0].get("p")
+            if isinstance(p, int) and 0 <= p <= 8:
+                target_slot = p
+        slots_for_source = [target_slot] if target_slot is not None else []
+        element_skill_sources.append({"skill_id": skill_id, "slots": slots_for_source})
+        skill = ELEMENT_SKILLS.get(skill_id)
+        if skill is None:
+            warnings.append("元能技 %s 未建模" % skill_id)
+        else:
+            _warn_element_skill_unmodeled(skill_id, skill, warnings)
+        element_skill_specs.append((skill_id, skill, target_slot))
+    for _skill_id, skill, target_slot in element_skill_specs:
+        if skill is None or target_slot is None:
+            continue
+        target = next((unit for unit in units if unit["team"] == 0 and unit["slot"] == target_slot), None)
+        if target is not None:
+            target["element"] = skill["element"]
+    for skill_id, skill, _target_slot in element_skill_specs:
+        if skill is None:
+            continue
+        for unit in units:
+            if unit["team"] != 0 or str(unit.get("element")) != skill["element"]:
+                continue
+            plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
+            if not any(isinstance(item, dict) and item.get("id") == plugin["id"] for item in unit["plugins"]):
+                unit["plugins"].append(plugin)
     hero_sid = (sc_part.get("h") or {}).get("i")
     enemy = [copy.deepcopy(u) for u in lineup["units"]]
     for unit in enemy:
@@ -395,4 +509,5 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             "heroes": {"0": hero_entry(src, hero_sid), "1": copy.deepcopy(lineup.get("hero"))},
             "scene": battle_scene,
             "sources": {"kind": "formation_code", "formation_index": decoded.get("i"), "extra": sc_part.get("p"),
+                        "element_skills": element_skill_sources,
                         "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled}}, warnings

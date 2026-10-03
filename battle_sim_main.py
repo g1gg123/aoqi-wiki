@@ -149,7 +149,7 @@ def cmd_from_report(a, downloader):
     src = load_sources(fetch_all(downloader, keys=KEYS).files)
     overrides = _read_json(a.enemy_panels) if a.enemy_panels else None
     inp, warnings = from_report(src, battle, raws, a.swap or [], a.formation, overrides,
-                                scene=scene, **_assembly(a, plugins))
+                                scene=scene, own_element_skills=a.element_skill or (), **_assembly(a, plugins))
     _write(target.resolve().parent, {target.name: _dump(inp)})
     if a.save_enemy:
         save_lineup(a.save_enemy, lineup_from_input(inp))
@@ -332,6 +332,7 @@ def main(argv=None):
     r.add_argument("--swap", action="append", type=parse_swap, help="替换星神后重算面板：实例ID:原片段=新片段")
     r.add_argument("--save-enemy", help="同时把敌方阵容保存到该文件")
     r.add_argument("--affix", type=int, choices=range(10), help="我方阵型加成编号（0–9）")
+    r.add_argument("--element-skill", type=int, action="append", help="我方元能技技能号（战报不记录，可重复）")
     r.add_argument("--out", required=True, help="输出的战斗输入 JSON")
     r.add_argument("--cache", default=str(HERE / "cache"))
     r.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
