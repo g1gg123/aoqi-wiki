@@ -519,3 +519,35 @@ def test_first_side_fixed_for_whole_battle():
     assert eng.begin_round(1) == 1
     eng.units["1:3"].alive = False
     assert eng.begin_round(2) == 1
+
+
+def test_before_action_hook_can_apply_effect_to_selected_target():
+    p = load_plugin({"id": "skill.before-target", "name": "出手前标记目标", "status": "待验证", "triggers": [
+        {"when": "出手前", "if": {"actor.is_owner": True}, "target": "目标",
+         "do": [{"effect": "加状态", "name": "出手前标记", "tags": []}]}]})
+    actor = make_unit(0, 1, 0, plugins=["skill.before-target"])
+    target = make_unit(1, 2, 0, hp=10000)
+    engine = Engine(make_input([actor, target]), {"skill.before-target": p}, handlers={})
+    engine.begin()
+
+    engine.execute(engine.units["0:1"], "normal", actor["skills"]["normal"])
+
+    assert engine.statuses.has("1:2", "出手前标记")
+    assert engine.current_targets == ["1:2"]
+
+
+def test_before_action_hidden_target_is_not_reselected():
+    p = load_plugin({"id": "skill.hide-target", "name": "出手前隐身", "status": "待验证", "triggers": [
+        {"when": "出手前", "if": {"actor.is_owner": True}, "target": "目标",
+         "do": [{"effect": "加状态", "name": "隐身", "tags": ["正面"]}]}]})
+    actor = make_unit(0, 1, 0, plugins=["skill.hide-target"])
+    first = make_unit(1, 2, 0, hp=10000)
+    second = make_unit(1, 3, 1, hp=10000)
+    engine = Engine(make_input([actor, first, second]), {"skill.hide-target": p}, handlers={})
+    engine.begin()
+
+    engine.execute(engine.units["0:1"], "normal", actor["skills"]["normal"])
+
+    assert engine.statuses.has("1:2", "隐身")
+    assert next(e for e in engine.log if e["type"] == "伤害" and e["actor"] == "0:1")["target"] == "1:2"
+    assert engine.current_targets == ["1:2"]

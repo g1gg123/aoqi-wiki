@@ -149,6 +149,44 @@ def test_explicit_execute_still_acts_with_no_action_for_replay():
     assert not any(event["type"] == "跳过出手" for event in engine.log)
 
 
+def test_unreadable_target_base_job_is_unsupported_once():
+    pid = "测试.职业条件"
+    p = load_plugin({"id": pid, "name": "基础职业条件", "status": "待验证", "triggers": [
+        {"when": "出手前", "if": {"target.base_job_in": ["神盾"]}, "target": "自身",
+         "do": [{"effect": "改气势", "value": 1}]},
+        {"when": "出手前", "if": {"target.base_job_not_in": ["神盾"]}, "target": "自身",
+         "do": [{"effect": "改气势", "value": 1}]}]})
+    actor = make_unit(0, 1, 0, plugins=[pid])
+    target = make_unit(1, 2, 0, job=None)
+    engine = Engine(make_input([actor, target]), {pid: p}, handlers={})
+    engine.begin()
+
+    for _ in range(2):
+        engine.fire("出手前", actor=engine.units["0:1"], target=engine.units["1:2"])
+
+    assert len(engine.unsupported_list) == 1
+    assert "基础职业无法识别" in engine.unsupported_list[0]["message"]
+    assert not any(e.get("source") == "插件 %s" % pid for e in engine.log if e["type"] == "气势")
+
+
+def test_missing_relation_data_is_unsupported_once_even_for_false_condition():
+    pid = "测试.契约条件"
+    p = load_plugin({"id": pid, "name": "契约条件", "status": "待验证", "triggers": [
+        {"when": "出手前", "if": {"owner.has_contract": False}, "target": "自身",
+         "do": [{"effect": "改气势", "value": 1}]}]})
+    actor = make_unit(0, 1, 0, plugins=[pid])
+    target = make_unit(1, 2, 0)
+    engine = Engine(make_input([actor, target]), {pid: p}, handlers={})
+    engine.begin()
+
+    for _ in range(2):
+        engine.fire("出手前", actor=engine.units["0:1"], target=engine.units["1:2"])
+
+    assert len(engine.unsupported_list) == 1
+    assert "关系数据" in engine.unsupported_list[0]["message"]
+    assert not any(e.get("source") == "插件 %s" % pid for e in engine.log if e["type"] == "气势")
+
+
 def test_no_action_false_does_not_skip():
     engine = duel()
     engine.add_status("0:1", Status("自定义状态", "测试", params={"no_action": False}), "测试")

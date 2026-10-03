@@ -5,11 +5,13 @@ import pytest
 
 from aoqi_sim.effects import PluginError, apply_effect
 from aoqi_sim.plugins import load_dir, load_plugin, matches, select
+from aoqi_sim.status import Status, StatusBook
 
 
 class U(object):
-    def __init__(self, uid, team, slot, tags=(), alive=True):
+    def __init__(self, uid, team, slot, tags=(), alive=True, job=None, relation=None):
         self.uid, self.team, self.slot, self.tags, self.alive = uid, team, slot, set(tags), alive
+        self.spec = {"job": job, "relation": relation}
 
 
 def plugin(**trigger):
@@ -37,6 +39,72 @@ def test_skill_id_validates_and_matches():
     assert matches(cond, {"skill_id": 106551})
     assert not matches(cond, {"skill_id": 106550})
     assert not matches(cond, {})
+
+
+def _condition_context(target_job=24, target_status=False, owner_status=False, contract=None, owner_alive=True):
+    owner = U("0:1", 0, 0, alive=owner_alive)
+    target = U("1:2", 1, 0, alive=True, job=target_job)
+    units = {owner.uid: owner, target.uid: target}
+    if contract is not None:
+        linked = U("0:3", 0, 1, alive=contract, relation={"kind": "契约", "owner": owner.uid})
+        units[linked.uid] = linked
+    statuses = StatusBook()
+    if owner_status:
+        statuses.add(owner.uid, Status("龙尊权能", "测试"))
+    if target_status:
+        statuses.add(target.uid, Status("龙尊权能", "测试"))
+    return {"actor": owner, "target": target, "owner": owner, "team": 0, "event_team": None,
+            "units": units, "statuses": statuses}
+
+
+def test_target_base_job_in_condition():
+    cond = {"target.base_job_in": ["神盾", "神平衡"]}
+    assert matches(cond, _condition_context(target_job=24))
+    assert not matches(cond, _condition_context(target_job=21))
+
+
+def test_target_base_job_not_in_condition():
+    cond = {"target.base_job_not_in": ["神盾", "神平衡"]}
+    assert matches(cond, _condition_context(target_job=21))
+    assert not matches(cond, _condition_context(target_job=24))
+
+
+def test_owner_status_and_no_status_conditions():
+    assert matches({"owner.status": "龙尊权能"}, _condition_context(owner_status=True))
+    assert not matches({"owner.status": "龙尊权能"}, _condition_context())
+    assert matches({"owner.no_status": "龙尊权能"}, _condition_context())
+    assert not matches({"owner.no_status": "龙尊权能"}, _condition_context(owner_status=True))
+
+
+def test_target_status_condition():
+    cond = {"target.status": "龙尊权能"}
+    assert matches(cond, _condition_context(target_status=True))
+    assert not matches(cond, _condition_context(target_status=False))
+
+
+def test_owner_has_contract_true_and_false_conditions():
+    has = {"owner.has_contract": True}
+    lacks = {"owner.has_contract": False}
+    assert matches(has, _condition_context(contract=True))
+    assert not matches(has, _condition_context(contract=False))
+    assert not matches(has, _condition_context(contract=True, owner_alive=False))
+    assert matches(lacks, _condition_context(contract=False))
+    assert not matches(lacks, _condition_context(contract=True))
+
+
+@pytest.mark.parametrize("condition, key", [
+    ({"target.base_job_in": "神盾"}, "target.base_job_in"),
+    ({"target.base_job_in": []}, "target.base_job_in"),
+    ({"target.base_job_in": ["神盾", "未知职业"]}, "target.base_job_in"),
+    ({"target.base_job_not_in": ["神速", 1]}, "target.base_job_not_in"),
+    ({"owner.status": ""}, "owner.status"),
+    ({"owner.no_status": 1}, "owner.no_status"),
+    ({"target.status": []}, "target.status"),
+    ({"owner.has_contract": 1}, "owner.has_contract"),
+])
+def test_new_conditions_reject_invalid_values(condition, key):
+    with pytest.raises(PluginError, match=key):
+        load_plugin(plugin(**{"if": condition}))
 
 
 @pytest.mark.parametrize("trigger, message", [

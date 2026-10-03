@@ -1,7 +1,7 @@
 """子句翻译器（合成文本，句式取自官方技能描述）。"""
 import pytest
 
-from aoqi_sim.clauses import translate
+from aoqi_sim.clauses import translate, translate_partial
 from aoqi_sim.assemble import assemble_unit
 from aoqi_sim.engine import Engine
 from aoqi_sim.plugins import load_plugin
@@ -68,6 +68,11 @@ def test_war_spirit_gain():
     assert tr("出手前，获得[战意激增·300]") is None      # 百分数写法不对
 
 
+def test_before_action_target_action_is_supported():
+    t = only(tr("出手前，令目标获得[灵力枷锁]"))
+    assert t["when"] == "出手前" and t["target"] == "目标"
+
+
 def test_multiple_segments_and_selectors():
     p = tr("出手后，获得50点气势，并令目标获得[受伤提升·40%]（目标可消耗88点[抵抗之力]令该效果无效）")
     assert [t["target"] for t in p["triggers"]] == ["自身", "目标"]
@@ -78,7 +83,6 @@ def test_multiple_segments_and_selectors():
 @pytest.mark.parametrize("clause", [
     "出手后，若自身拥有[连携]，则获得2点通灵之魂",            # 条件
     "出手后，获得[热血焚火]",                                # 不认识的状态
-    "出手前，令目标获得[灵力枷锁]",                          # 出手前没有目标
     "出手后，获得[免疫]（持续1次攻击）",                      # 不支持的持续方式
     "出手后，令目标获得[灵力枷锁]（持续3个己阵完整回合）",      # 计数方与对象阵营不一致
     "出手后，令己阵所有精灵获得自身50%基础生命值上限的灵盾值",  # 灵盾基数是来源精灵
@@ -163,7 +167,6 @@ def test_partial_translation_keeps_known_parts():
 
 
 @pytest.mark.parametrize("clause", [
-    "出手前，若攻击神盾精灵，则获得[战意激增·450%]，否则获得[二段连击]",      # 整体条件
     "出手后，获得[连击]，获得[暴击蓄力·50%]（可触发3次）",                    # 丢掉的部分带次数限制
     "出手后，获得[暴击蓄力·50%]",                                             # 没有可翻译的部分
 ])
@@ -172,7 +175,123 @@ def test_partial_translation_rejects_whole(clause):
     assert translate_partial(clause, "ultimate", "x") == (None, [clause])
 
 
+def test_conditional_attack_job_with_else_branch():
+    p = tr("出手前，若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[二段连击]")
+    then, otherwise = p["triggers"]
+    assert then["when"] == otherwise["when"] == "出手前"
+    assert then["if"] == {"actor.is_owner": True, "skill.kind": "ultimate",
+                          "target.base_job_in": ["神盾", "神平衡"]}
+    assert otherwise["if"] == {"actor.is_owner": True, "skill.kind": "ultimate",
+                               "target.base_job_not_in": ["神盾", "神平衡"]}
+    assert then["do"][0]["name"] == "战意激增"
+    assert otherwise["do"] == [{"effect": "额外出手", "kind": "二段连击"}]
+
+
+def test_conditional_owner_status_forms_and_else():
+    p = tr("出手前，若自身有[龙尊权能]状态，则获得[免疫]")
+    assert only(p)["if"]["owner.status"] == "龙尊权能"
+    p = tr("出手前，若自身拥有[龙尊权能]状态，则额外获得[二段连击]，否则获得[战意激增·450%]")
+    assert p["triggers"][0]["if"]["owner.status"] == "龙尊权能"
+    assert p["triggers"][1]["if"]["owner.no_status"] == "龙尊权能"
+
+
+def test_conditional_target_status_and_unsupported_else():
+    p = tr("出手前，若目标有[龙尊权能]状态，则令目标获得[灵力枷锁]")
+    assert only(p)["if"]["target.status"] == "龙尊权能"
+    assert only(p)["target"] == "目标"
+    assert tr("出手前，若目标有[龙尊权能]状态，则获得[免疫]，否则获得[二段连击]") is None
+
+
+def test_conditional_contract_forms_and_conjunction():
+    p = tr("出手前，若携带契约精灵，则获得[战意激增·450%]，否则获得[二段连击]")
+    assert p["triggers"][0]["if"]["owner.has_contract"] is True
+    assert p["triggers"][1]["if"]["owner.has_contract"] is False
+    p = tr("出手前，若自身携带契约精灵，则获得[二段连击]")
+    assert only(p)["if"]["owner.has_contract"] is True
+    p = tr("出手前，若自身有[龙尊权能]状态且自身携带契约精灵，则获得[二段连击]")
+    assert only(p)["if"]["owner.status"] == "龙尊权能"
+    assert only(p)["if"]["owner.has_contract"] is True
+
+
+def test_conditional_partial_translation_keeps_supported_branch():
+    from aoqi_sim.clauses import translate_partial
+
+    clause = "出手前，若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[命运领域·空]"
+    p, rest = translate_partial(clause, "normal", "conditional.partial")
+    assert len(p["triggers"]) == 1
+    assert rest == ["否则获得[命运领域·空]"]
+    assert "部分翻译" in p["note"]
+
+
+def test_conditional_partial_translation_can_keep_either_branch():
+    from aoqi_sim.clauses import translate_partial
+
+    clause = "出手前，若攻击神盾精灵，则获得[命运领域·空]，否则获得[二段连击]"
+    p, rest = translate_partial(clause, "normal", "conditional.partial")
+    assert len(p["triggers"]) == 1
+    assert p["triggers"][0]["if"]["target.base_job_not_in"] == ["神盾"]
+    assert rest == ["则获得[命运领域·空]"]
+    both_unknown = "出手前，若攻击神盾精灵，则获得[命运领域·空]，否则获得[未知状态]"
+    assert translate_partial(both_unknown, "normal", "conditional.partial") == (None, [both_unknown])
+
+
+def test_conditional_unknown_action_and_unknown_grammar_remain_untranslated():
+    assert tr("出手前，若自身有[龙尊权能]状态，则额外获得[命运领域·空]") is None
+    assert tr("出手前，若自身生命值高于目标，则获得[战意激增·450%]") is None
+    assert tr("若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[二段连击]", "legend") is None
+
+
+def test_real_lingchu_conditional_clauses():
+    from aoqi_sim.clauses import _STATUSES
+    from aoqi_sim.skills import split_clauses
+
+    attack = tr("出手前，若攻击神盾或神平衡精灵，则获得[战意激增·400%]，否则获得[二段连击]")
+    assert len(attack["triggers"]) == 2
+    raw = "3.进入战斗时，获得[气运纵横]；若自身有[龙尊权能]状态，则额外获得[命运领域·空]；"
+    condition = next(part for part in split_clauses(raw) if part.startswith("若"))
+    assert "命运领域·空" not in _STATUSES
+    assert tr("出手前，" + condition, "legend") is None
+    assert tr(condition, "legend") is None        # 实际天命子句没有独立时机，沿用现有缺省规则
+
+
+def test_conditional_target_status_actions_run_before_attack():
+    p = tr("出手前，若攻击神盾精灵，则令目标获得[灵力枷锁]", "normal")
+    actor = make_unit(0, 1, 0, plugins=[{"id": p["id"], "plugin": p}])
+    target = make_unit(1, 2, 0, hp=10000, job=24)
+    engine = Engine(make_input([actor, target]), {}, handlers={})
+    engine.begin()
+
+    engine.execute(engine.units["0:1"], "normal", actor["skills"]["normal"], targets=["1:2"])
+
+    assert engine.statuses.has("1:2", "灵力枷锁")
+
+
+@pytest.mark.parametrize("job, expected", [(24, "damage"), (21, "extra")])
+def test_conditional_attack_job_end_to_end(job, expected):
+    p = tr("出手前，若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[二段连击]", "normal")
+    actor = make_unit(0, 1, 0, plugins=[{"id": p["id"], "plugin": p}])
+    target = make_unit(1, 2, 0, hp=10000, job=job)
+    engine = Engine(make_input([actor, target]), {}, handlers={})
+    engine.begin()
+
+    damage = engine.execute(engine.units["0:1"], "normal", actor["skills"]["normal"], targets=["1:2"])
+
+    if expected == "damage":
+        assert damage == [2750]
+        assert not engine.pending_extra
+    else:
+        assert len(engine.pending_extra) == 2
+        assert all(item == ("0:1", "二段连击") for item in engine.pending_extra)
+
+
 def test_partial_translation_same_as_translate_when_complete():
     from aoqi_sim.clauses import translate_partial
     p, rest = translate_partial("出手后，获得[连击]", "ultimate", "子句:1:ultimate:1")
     assert rest == [] and p == tr("出手后，获得[连击]")
+
+
+def test_scoped_condition_leftover_rejects_whole_clause():
+    # 剩余片段里有「每…」这类修饰整句的条件时，不能只翻其中无条件的部分
+    clause = "出手后，获得[伤害提升·10%]，每有1位敌阵精灵死亡，额外获得[固伤提升·1000]"
+    plugin, rest = translate_partial(clause, "normal", "子句:测试")
+    assert plugin is None and rest == [clause]
