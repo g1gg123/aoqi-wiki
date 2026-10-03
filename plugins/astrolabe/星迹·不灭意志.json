@@ -1,0 +1,27 @@
+{
+  "id": "星灵:星迹·不灭意志",
+  "name": "星迹·不灭意志",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·不灭意志",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 33「免疫气势降低效果」。挂引擎已读取的「免疫气势降低」状态（同词条库插件）。",
+  "params": {},
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "免疫气势降低",
+          "tags": [
+            "正面"
+          ]
+        }
+      ]
+    }
+  ]
+}

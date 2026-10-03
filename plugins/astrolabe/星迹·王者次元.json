@@ -1,0 +1,39 @@
+{
+  "id": "星灵:星迹·王者次元",
+  "name": "星迹·王者次元",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·王者次元",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 105「满血时，受伤减少30%，格挡率提升30%」。受伤减少按受击方生效；格挡率只在判定时生效，不改开战换算出的格挡之力。同文案的专属星灵共用本插件（progression_catalog.SHARED_PLUGINS）。",
+  "params": {
+    "damage_taken": 0.3,
+    "block": 0.3
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "条件修正",
+          "key": "受伤减少",
+          "value": "$damage_taken",
+          "when": {
+            "self.hp_full": true
+          }
+        },
+        {
+          "effect": "条件修正",
+          "key": "格挡率",
+          "value": "$block",
+          "when": {
+            "self.hp_full": true
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "id": "星灵:星迹·诺亚",
+  "name": "星迹·诺亚",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·诺亚",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 104「满血时，暴击率和伤害提升20%」。满血 = 拥有者生命 ≥ 生命上限，每次结算按当刻生命判定，整场有效、不累加。同文案的专属星灵共用本插件（progression_catalog.SHARED_PLUGINS）。",
+  "params": {
+    "damage": 0.2,
+    "crit": 0.2
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "条件修正",
+          "key": "伤害提升",
+          "value": "$damage",
+          "when": {
+            "self.hp_full": true
+          }
+        },
+        {
+          "effect": "条件修正",
+          "key": "暴击率",
+          "value": "$crit",
+          "when": {
+            "self.hp_full": true
+          }
+        }
+      ]
+    }
+  ]
+}

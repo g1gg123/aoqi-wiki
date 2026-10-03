@@ -1,0 +1,29 @@
+{
+  "id": "星灵:星迹·团队命中",
+  "name": "星迹·团队命中",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·团队命中",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 39「全阵精灵命中率+15%（不可叠加）」。开战按定值加到全阵面板的命中率；unique 保证两名精灵都带本星灵时只生效一次。",
+  "params": {
+    "value": 0.15
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "属性加成",
+          "stat": "命中率",
+          "value": "$value",
+          "mode": "flat",
+          "unique": "星迹·团队命中"
+        }
+      ]
+    }
+  ]
+}

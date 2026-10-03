@@ -129,5 +129,46 @@ def test_summary_dedupes_repeated_names():
 
 
 def test_categories_constant_and_empty_cfg():
-    assert CATEGORIES == ("面板", "战斗效果", "无效果")
+    assert CATEGORIES == ("面板", "战斗效果", "无效果", "BOSS 专用")
     assert catalog(types.SimpleNamespace(), {}) == []          # 残缺配置按空表处理
+
+
+def test_boss_astrolabe_entries_have_their_own_category():
+    # 克星·* 是 BOSS 专用：不做插件，也不计入未建模的战斗效果数
+    astrolabe = dict([trace(50, "克星·超级伤害", "星灵", "攻击BOSS时，伤害上限提升至25万", ""),
+                      trace(46, "星迹·团队格挡", "星灵", "全阵精灵格挡率+15%（不可叠加）", "")])
+    items = catalog(cfg(astrolabe=astrolabe), {})
+    boss = find(items, "星灵", "克星·超级伤害")
+    assert boss["category"] == "BOSS 专用" and boss["plugin"] is None and "BOSS 专用" in boss["reason"]
+    s = summary(items)
+    assert s["counts"]["星灵"] == {"BOSS 专用": 1, "战斗效果": 1}
+    assert s["unmodeled"]["星灵"] == ["星迹·团队格挡"]        # BOSS 专用不进未建模
+    assert "BOSS 专用" in summary_text(items)
+
+
+def test_panel_twinkle_entries_with_props_are_not_battle_effects():
+    # 极限速度 / 舍命暴击的文字是面板属性，props 已计入面板 → 面板（不做插件）
+    astrolabe = dict([trace(38, "星迹·极限速度", "星灵", "速度+40点，但全属性-20%", "速度+40#全属性率+-0.2"),
+                      trace(49, "星迹·舍命暴击", "星灵", "暴击率+60%，但生命-50%", "暴击率+0.6#生命率+-0.5")])
+    items = catalog(cfg(astrolabe=astrolabe), {})
+    for name in ("星迹·极限速度", "星迹·舍命暴击"):
+        it = find(items, "星灵", name)
+        assert it["category"] == "面板" and "已由 props 计入面板" in it["reason"]
+
+
+def test_unmodeled_battle_entry_gets_reason_from_table():
+    # 未建模的条目在清单里写明缺什么
+    from aoqi_sim.progression_catalog import NOT_MODELED
+
+    astrolabe = dict([trace(29, "星迹·溅射免疫", "星灵", "受到的非直接伤害减少100%", "")])
+    it = find(catalog(cfg(astrolabe=astrolabe), {}), "星灵", "星迹·溅射免疫")
+    assert it["category"] == "战斗效果" and it["plugin"] is None
+    assert it["reason"] == NOT_MODELED["星灵:星迹·溅射免疫"] and "非直接伤害" in it["reason"]
+
+
+def test_first_ultimate_text_shared_by_many_exclusive_traces():
+    astrolabe = dict([trace(110, "星迹·伊西多", "专属星灵", "首次超杀时，暴击率和伤害提升30%", ""),
+                      trace(207, "星迹·梅尔", "专属星灵", "首次超杀时，暴击率和伤害提升30%", "")])
+    items = catalog(cfg(astrolabe=astrolabe), {"星灵:星迹·伊西多"})
+    assert find(items, "星灵", "星迹·伊西多")["plugin"] == "星灵:星迹·伊西多"
+    assert find(items, "星灵", "星迹·梅尔")["shared"] == "星灵:星迹·伊西多"

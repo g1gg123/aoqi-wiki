@@ -1,0 +1,42 @@
+{
+  "id": "星神:福虎佑灵",
+  "name": "福虎佑灵",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星神",
+    "name": "福虎佑灵",
+    "where": "stargodservice Sgsv3Config"
+  },
+  "note": "官方 8 级后半句：提升双防 48%（持续 1 个大回合）。只实现后半句：前半句「首次受到攻击时，提升超物防和超魔防」在 7、8 级为 0%（1–6 级非 0，未实现）。触发用「受击」时机，而受击钩子在本次伤害算完之后，所以第一次受击本身不享受加成、从第二次受击开始生效——这个时序是待验证的假定（见 RULE_STATUS「状态修正」）。",
+  "params": {
+    "value": 0.48
+  },
+  "triggers": [
+    {
+      "when": "受击",
+      "if": {
+        "target.is_owner": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "双防提升",
+          "tags": [
+            "正面"
+          ],
+          "params": {
+            "value": "$value"
+          },
+          "duration": {
+            "unit": "大回合",
+            "left": 1
+          }
+        }
+      ],
+      "limit": {
+        "per_battle": 1
+      }
+    }
+  ]
+}

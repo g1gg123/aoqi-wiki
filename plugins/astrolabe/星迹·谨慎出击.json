@@ -1,0 +1,27 @@
+{
+  "id": "星灵:星迹·谨慎出击",
+  "name": "星迹·谨慎出击",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·谨慎出击",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 48「免疫气势降低效果，但速度-60点」。速度-60 已由 props 计入面板，本插件只实现免疫气势降低（与「星迹·不灭意志」同一效果）。",
+  "params": {},
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "免疫气势降低",
+          "tags": [
+            "正面"
+          ]
+        }
+      ]
+    }
+  ]
+}

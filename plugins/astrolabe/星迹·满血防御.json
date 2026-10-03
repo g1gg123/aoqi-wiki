@@ -1,0 +1,30 @@
+{
+  "id": "星灵:星迹·满血防御",
+  "name": "星迹·满血防御",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·满血防御",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 30「满血时，受伤减少30%」。满血 = 拥有者生命 ≥ 生命上限，每次结算按当刻生命判定。同文案的专属星灵共用本插件（progression_catalog.SHARED_PLUGINS）。",
+  "params": {
+    "value": 0.3
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "条件修正",
+          "key": "受伤减少",
+          "value": "$value",
+          "when": {
+            "self.hp_full": true
+          }
+        }
+      ]
+    }
+  ]
+}

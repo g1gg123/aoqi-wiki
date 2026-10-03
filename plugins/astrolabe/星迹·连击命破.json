@@ -1,0 +1,38 @@
+{
+  "id": "星灵:星迹·连击命破",
+  "name": "星迹·连击命破",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·连击命破",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 12「连续出手时，破击率与命中率提升40%」。连续出手 = 本次出手不是常规队列出手（额外出手、连击、连携）。破击率同时加到判定与破击加伤（同一个值）；命中率目前没有命中判定读取，只在单位修正里记录（见 RULE_STATUS「命中暴击格挡概率」）。",
+  "params": {
+    "value": 0.4
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "条件修正",
+          "key": "破击率",
+          "value": "$value",
+          "when": {
+            "extra_action": true
+          }
+        },
+        {
+          "effect": "条件修正",
+          "key": "命中率",
+          "value": "$value",
+          "when": {
+            "extra_action": true
+          }
+        }
+      ]
+    }
+  ]
+}

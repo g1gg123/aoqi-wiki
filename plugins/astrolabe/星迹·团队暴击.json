@@ -1,0 +1,29 @@
+{
+  "id": "星灵:星迹·团队暴击",
+  "name": "星迹·团队暴击",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·团队暴击",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 40「全阵精灵暴击率+9%（不可叠加）」。开战按定值加到全阵面板的暴击率。",
+  "params": {
+    "value": 0.09
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "属性加成",
+          "stat": "暴击率",
+          "value": "$value",
+          "mode": "flat",
+          "unique": "星迹·团队暴击"
+        }
+      ]
+    }
+  ]
+}

@@ -11,7 +11,7 @@ from .effects import NEEDS_TARGET, PluginError, apply_effect
 from .handlers import HandlerAPI, load_handlers, load_scene_handlers
 from .initial import BASE_VIGOUR
 from .model import STATS, InputError, normalize_input
-from .mods import status_mods
+from .mods import ULTIMATE_COUNTER, status_mods, when_ok
 from .plugins import load_plugin, matches, select
 from .rules import RULE_STATUS, merge_rules
 from .rules.choice import choose_skill, vigour_after
@@ -56,11 +56,14 @@ class UnitState(object):
         self.alive = self.hp > 0
         self.died_once = False
         self.random_up = []                      # 随机增伤区间 [(min, max)]，每段攻击单独取值
+        self.conditional = []                    # 条件修正（整场有效，按本次结算的条件生效）
+        self.active_mods = {}                    # 本次结算中生效的条件修正，引擎在 _predict 期间填入
+        self.unique_bonuses = set()               # 已生效过的「不可叠加」属性加成（积木 unique 字段）
         self.status_mods = dict                  # 由引擎替换为「当前状态携带的修正」，见 mods.py
 
     def mod(self, key):
-        """战斗中修正项（伤害提升、受伤减少、暴伤提升等）= 定值加成 + 状态携带的修正。"""
-        return self.flat[key] + self.status_mods().get(key, 0.0)
+        """战斗中修正项（伤害提升、受伤减少、暴伤提升、特殊属性等）= 定值 + 状态携带 + 本次生效的条件修正。"""
+        return self.flat[key] + self.status_mods().get(key, 0.0) + self.active_mods.get(key, 0.0)
 
     @property
     def speed(self):
@@ -70,7 +73,8 @@ class UnitState(object):
         base = self.panel.get(key)
         if base is None:
             return None
-        return base * (1 + self.rate[key]) + self.flat[key]
+        # 状态携带的修正按比例作用在面板属性上（「双防提升」这类百分比状态），flat 仍是定值
+        return base * (1 + self.rate[key] + self.status_mods().get(key, 0.0)) + self.flat[key]
 
 
 class Engine(object):
@@ -107,6 +111,9 @@ class Engine(object):
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
         self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
+        self.current_targets = []                 # 当前出手的目标 uid（出手前钩子触发时还没选目标）
+        self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
+        self.reported_conditions = set()          # 已经报过「不支持」的（条件, 单位），避免重复刷屏
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
         self.first_team = None                    # 整场的先手方（第一个大回合决定）
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
@@ -235,10 +242,6 @@ class Engine(object):
         self._emit({"type": "开战"})
         self._refill_powers()
         self.crit_threshold_units = {u.uid for u in self.units.values() if (u.panel.get("暴击率") or 0) >= 1.5}
-        for u in self.units.values():
-            points = math.floor((u.panel.get("格挡率") or 0) * 600)
-            if points > 0:
-                self.add_counter(u.uid, "格挡之力", points, "格挡率")
         for team in (0, 1):
             dragons = [u for u in self.units.values() if u.team == team and "龙尊" in u.tags]
             if all(isinstance(u.spec.get("power_max"), (int, float))
@@ -251,6 +254,12 @@ class Engine(object):
             self.fire("开战")
         finally:
             self._in_start = False
+        # 格挡之力只在开战按面板换算一次，放在开战钩子之后：团队格挡这类开战属性加成要算进来
+        # （条件修正的格挡率不参与换算，它只在具体结算里生效）。
+        for u in self.units.values():
+            points = math.floor(((u.panel.get("格挡率") or 0) + u.mod("格挡率")) * 600)
+            if points > 0:
+                self.add_counter(u.uid, "格挡之力", points, "格挡率")
 
     def begin_round(self, n):
         """大回合开始：按存活单位建队，灵初被动回满气势，再触发钩子（钩子可以改队列）。返回先手方。"""
@@ -336,6 +345,10 @@ class Engine(object):
         for name in self.statuses.names(uid):
             status = self.statuses.get(uid, name)
             if name in ("无法行动", "灵力枷锁") or status.params.get("no_action") is True:
+                if self.statuses.has(uid, "免疫无法行动"):     # 免疫无法行动：不跳过出手，状态照旧递减
+                    self._emit({"type": "免疫", "unit": uid, "what": name, "source": "免疫无法行动"})
+                    self._tick(uid, "出手")
+                    return False
                 self._emit({"type": "跳过出手", "unit": uid, "reason": name})
                 self._tick(uid, "出手")
                 return True
@@ -362,8 +375,11 @@ class Engine(object):
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra):
         self.current_kind = kind
         self.current_skill_id = skill.get("id")
+        self.current_targets = []                 # 选目标之前先清空：出手前钩子里还取不到目标
+        self.current_from_queue = from_queue
         if kind == "ultimate":
             self.unit_counters[(u.uid, "本大回合超杀次数")] += 1
+            self.unit_counters[(u.uid, ULTIMATE_COUNTER)] += 1
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour,
                     "from_queue": from_queue, "extra": extra})
         self.fire("出手前", actor=u)
@@ -377,6 +393,7 @@ class Engine(object):
             hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
             tuid = pick_with_status(u.slot, enemies, focus, hidden)
             targets = [tuid] if tuid else []
+        self.current_targets = list(targets)
         source = "技能 %s" % skill["id"]
         # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
         # 攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
@@ -474,8 +491,34 @@ class Engine(object):
         self._emit({"type": "效果", "effect": "额外回合", "unit": uid, "team": team, "when": when, "source": source})
 
     # ---- 积木调用的引擎接口 ----
+    def strike_context(self, a, t):
+        """本次结算的上下文：条件修正（mods.when_ok）按它判定，也是「攻击方修正检查受击方」的基础。"""
+        return {"attacker": a, "defender": t, "kind": self.current_kind,
+                "targets": len(self.current_targets), "from_queue": self.current_from_queue}
+
+    def conditional_mods(self, u, ctx):
+        """该单位在本次结算中生效的条件修正合计 {修正项: 值}。"""
+        out = {}
+        for item in u.conditional:
+            if when_ok(self, item, u, ctx):
+                out[item["key"]] = out.get(item["key"], 0.0) + item["value"]
+        return out
+
     def _predict(self, a, t, multiplier, source, judgment):
-        """返回 (预测伤害或 None, 说明, 伤害类型, 判定, 区间)。"""
+        """返回 (预测伤害或 None, 说明, 伤害类型, 判定, 区间)。
+
+        条件修正在这里按本次结算的条件生效（写进单位的 active_mods，判定与伤害读取的是同一份值），
+        结算结束后立刻还原，所以不会累加到下一次出手。
+        """
+        ctx = self.strike_context(a, t)
+        saved = (a.active_mods, t.active_mods)
+        a.active_mods, t.active_mods = self.conditional_mods(a, ctx), self.conditional_mods(t, ctx)
+        try:
+            return self._predict_with_conditions(a, t, multiplier, source, judgment)
+        finally:
+            a.active_mods, t.active_mods = saved
+
+    def _predict_with_conditions(self, a, t, multiplier, source, judgment):
         stats_a = {k: a.stat(k) for k in STATS}
         if stats_a["超物攻"] is None or stats_a["超魔攻"] is None:
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % a.uid, source)
@@ -500,6 +543,13 @@ class Engine(object):
         value, notes = self._hit(stats_a[akey], defense, multiplier, a, t, j, self._random_up(a, j))
         if power:
             notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
+        if value is not None:
+            # 破击率加伤：攻击伤害增加「破击率 × 倍率 × 1100」，不受暴击、格挡影响。放在这里而不是
+            # strike 里，是因为条件修正的破击率要同时用于判定与加伤，两处必须是同一个值。
+            break_rate = (a.panel.get("破击率") or 0) + a.mod("破击率")
+            if break_rate > 0:
+                extra = break_rate * multiplier * 1100
+                value, notes = value + extra, list(notes) + ["破击率加伤 %s" % extra]
         ran = self._random_range(a, t, stats_a[akey], defense, multiplier, j) if j["injected"] else None
         return value, notes, kind, j, ran
 
@@ -565,10 +615,6 @@ class Engine(object):
                 if whole is not None:            # 全伤提升：伤害增加「攻击倍率 × ARG」，不受暴击、格挡影响
                     extra = multiplier * whole.params.get("value", 0)
                     value, notes = value + extra, list(notes) + ["全伤提升 %s" % extra]
-                break_rate = a.panel.get("破击率") or 0
-                if break_rate > 0:
-                    extra = break_rate * multiplier * 1100
-                    value, notes = value + extra, list(notes) + ["破击率加伤 %s" % extra]
                 instant = self.statuses.get(actor_uid, "瞬杀")
                 if instant is not None:
                     extra = instant.params.get("value", 3999999)   # 官方词条：攻击伤害提升 3999999 点固定值
@@ -727,11 +773,39 @@ class Engine(object):
             self._emit({"type": "同步", "unit": uid, "hp": u.hp, "shield": u.shield, "vigour": u.vigour,
                         "alive": u.alive, "source": "战报"})
 
-    def add_bonus(self, uid, key, value, mode, source):
+    def add_bonus(self, uid, key, value, mode, source, unique=None):
+        """属性加成。unique 不为 None 时是「不可叠加」效果：同一 unique 对同一单位只加一次。"""
         u = self.units[uid]
+        if unique is not None:
+            if unique in u.unique_bonuses:
+                self._emit({"type": "效果", "effect": "属性加成", "unit": uid, "key": key, "value": value,
+                            "mode": mode, "unique": unique, "source": source, "note": "同一效果只生效一次"})
+                return
+            u.unique_bonuses.add(unique)
         (u.rate if mode == "rate" else u.flat)[key] += value
         self._emit({"type": "效果", "effect": "属性加成", "unit": uid, "key": key, "value": value, "mode": mode,
                     "source": source})
+
+    def add_conditional(self, uid, key, value, when=None, unique=None, source=None, by=None):
+        """条件修正：整场挂在单位上，按本次结算的条件生效。
+
+        重复触发不会叠加：同（修正项、数值、条件、来源单位）只保留一份；unique 相同的只保留最先挂上的一份。
+        实际挂上时发一条日志事件。
+        """
+        u = self.units[uid]
+        when = dict(when or {})
+        if unique is not None and any(c["unique"] == unique for c in u.conditional):
+            self._emit({"type": "效果", "effect": "条件修正", "unit": uid, "key": key, "value": value,
+                        "when": when, "unique": unique, "by": by, "source": source,
+                        "note": "同一效果只生效一次"})
+            return
+        for c in u.conditional:
+            if c["key"] == key and c["value"] == value and c["when"] == when and c["by"] == by:
+                return
+        u.conditional.append({"key": key, "value": value, "when": when, "unique": unique, "by": by,
+                              "source": source})
+        self._emit({"type": "效果", "effect": "条件修正", "unit": uid, "key": key, "value": value,
+                    "when": when, "unique": unique, "by": by, "source": source})
 
     def add_random_up(self, uid, low, high, source):
         """随机增伤：记在单位上，每段攻击单独取值（判定注入时取中值）。"""

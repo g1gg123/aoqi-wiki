@@ -1,0 +1,29 @@
+{
+  "id": "星灵:星迹·团队闪避",
+  "name": "星迹·团队闪避",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·团队闪避",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 44「全阵精灵闪避率+9%（不可叠加）」。开战按定值加到全阵面板的闪避率；闪避率目前没有闪避判定读取，只在单位修正里记录。",
+  "params": {
+    "value": 0.09
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "属性加成",
+          "stat": "闪避率",
+          "value": "$value",
+          "mode": "flat",
+          "unique": "星迹·团队闪避"
+        }
+      ]
+    }
+  ]
+}

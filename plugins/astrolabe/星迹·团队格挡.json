@@ -1,0 +1,29 @@
+{
+  "id": "星灵:星迹·团队格挡",
+  "name": "星迹·团队格挡",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·团队格挡",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 46「全阵精灵格挡率+15%（不可叠加）」。开战按定值加到全阵面板的格挡率；开战钩子在格挡之力换算之前，所以这 15% 会一起换算成格挡之力。",
+  "params": {
+    "value": 0.15
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "属性加成",
+          "stat": "格挡率",
+          "value": "$value",
+          "mode": "flat",
+          "unique": "星迹·团队格挡"
+        }
+      ]
+    }
+  ]
+}

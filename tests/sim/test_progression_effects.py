@@ -1,10 +1,14 @@
-"""养成插件用到的积木与规则：暴伤提升、随机增伤、受伤减少、actor.hp_full（合成数据）。"""
+"""养成插件用到的积木与规则：暴伤提升、随机增伤、受伤减少、actor.hp_full（合成数据）。
+
+后半部分是真实插件（plugins/stargods、plugins/astrolabe）的效果测试：按 JSON 里的参数与条件核对。
+"""
 import pytest
 
 from aoqi_sim.effects import PluginError, validate_effect
 from aoqi_sim.engine import Engine
-from aoqi_sim.plugins import load_plugin
+from aoqi_sim.plugins import load_dir, load_plugin
 from aoqi_sim.rules import merge_rules
+from aoqi_sim.status import Status
 from tests.sim.simbuild import make_input, make_unit
 
 
@@ -155,3 +159,169 @@ def test_rule_status_marks_both_pending():
     from aoqi_sim.rules import RULE_STATUS
 
     assert RULE_STATUS["暴伤提升"].startswith("待验证") and RULE_STATUS["随机增伤"].startswith("待验证")
+
+
+# ---- 真实插件（plugins/ 目录）----
+
+def real(*ids):
+    """从插件目录取真实插件，保证测的是实际 JSON。"""
+    allp = load_dir("plugins")
+    return {pid: allp[pid] for pid in ids}
+
+
+def act(eng, uid="0:1", kind="normal", multiplier=None, targets=None):
+    """按出手流程结算一次并返回每段预测伤害；按 0 扣血，不会打死人。倍率缺省用技能自己的。"""
+    u = eng.units[uid]
+    if targets is None:
+        targets = [x for x, y in sorted(eng.units.items()) if y.team != u.team and y.alive][:1]
+    skill = dict(u.spec["skills"][kind])
+    if multiplier is not None:
+        skill["multiplier"] = multiplier
+    return eng.execute(u, kind, skill, targets=list(targets),
+                       judgments=[{"critical": False, "block": False}] * len(targets),
+                       applied=[0] * len(targets))
+
+
+def ctx_of(eng, uid="0:1", other="1:2"):
+    return eng.strike_context(eng.units[uid], eng.units[other])
+
+
+def test_first_kill_crit_plugin_only_on_first_ultimate():
+    plugins = real("星灵:星迹·首杀暴击")
+    eng = run(plugins)
+    act(eng, kind="ultimate")
+    assert eng.conditional_mods(eng.units["0:1"], ctx_of(eng)) == {"暴击率": 0.4}
+    act(eng, kind="ultimate")
+    assert eng.conditional_mods(eng.units["0:1"], ctx_of(eng)) == {}     # 不是首次超杀
+    act(eng, kind="normal")
+    assert eng.conditional_mods(eng.units["0:1"], ctx_of(eng)) == {}
+
+
+def test_full_hp_plugins_only_apply_at_full_hp():
+    # 满血时暴击率和伤害提升 20%：掉血后条件不成立，伤害回到基础值
+    eng = run(real("星灵:星迹·诺亚"))
+    assert act(eng)[0] == 660
+    eng.units["0:1"].hp -= 1
+    assert act(eng)[0] == 550
+
+
+def test_normal_attack_damage_plugin_only_on_normal():
+    eng = run(real("星灵:星迹·普攻伤害"))
+    assert act(eng, kind="normal")[0] == 660
+    assert act(eng, kind="ultimate")[0] == 1100        # 超杀倍率 2.0，不吃普攻增伤
+    assert eng.units["0:1"].flat["伤害提升"] == 0
+
+
+def test_team_block_plugin_converts_to_block_power():
+    # 团队格挡 +15%：开战钩子在格挡之力换算之前，60 点面板 → 90 点格挡之力
+    plugins = real("星灵:星迹·团队格挡")
+    ours = make_unit(0, 1, 0)
+    ours["panel"]["格挡率"] = 0.1
+    ours["plugins"] = sorted(plugins)
+    eng = Engine(make_input([ours, make_unit(1, 2, 0)]), plugins, handlers={}, scene_handlers={})
+    eng.begin()
+    assert eng.units["0:1"].flat["格挡率"] == pytest.approx(0.15)
+    assert eng.counter("0:1", "格挡之力") == 150       # floor((0.1 + 0.15) × 600)
+
+
+def test_team_job_damage_plugin_uses_base_job():
+    # 团队同职：队友与自己基础职业相同才有 10% 增伤（0:1 带插件，0:2 是队友）
+    plugins = real("星灵:星迹·团队同职")
+    carrier = make_unit(0, 1, 0, hp=10 ** 6)
+    mate = make_unit(0, 2, 1, hp=10 ** 6)
+    carrier["plugins"] = sorted(plugins)
+    carrier["job"], mate["job"] = 21, 31               # 神速 / 神速
+    foe = make_unit(1, 3, 0, hp=10 ** 6, pa=100, ma=50, pd=50, md=50)
+    eng = Engine(make_input([carrier, mate, foe]), plugins)
+    eng.halt_on_end = False
+    eng.begin()
+    assert act(eng, uid="0:2")[0] == 605
+    eng.units["0:2"].spec["job"] = 24                  # 神盾：不同职
+    assert act(eng, uid="0:2")[0] == 550
+
+
+def test_war_banner_grants_shield_before_first_action():
+    # 战前防守：首次出手前获得 15 万点吸伤护盾
+    eng = run(real("星灵:星迹·战前防守"))
+    assert eng.units["0:1"].shield == 0
+    act(eng, uid="1:2")                                # 敌方先出手：不是拥有者自己的首次出手
+    assert eng.units["0:1"].shield == 0
+    act(eng)
+    assert eng.units["0:1"].shield == 150000
+    act(eng)                                           # 只在首次出手前触发
+    assert eng.units["0:1"].shield == 150000
+
+
+def test_morale_plugin_adds_start_vigour():
+    # 气势昂扬：起始气势 +50（面板没计入，开局改气势）
+    base = run({})
+    assert base.units["0:1"].vigour == 50
+    eng = run(real("星灵:星迹·气势昂扬"))
+    assert eng.units["0:1"].vigour == 100
+
+
+def test_shenmian_plugin_immunes_vigour_loss():
+    eng = run(real("星灵:星迹·不灭意志"))
+    eng.change_vigour("0:1", -30, "测试")
+    assert eng.units["0:1"].vigour == 50               # 气势降低被免疫
+    assert eng.log[-1]["type"] == "免疫"
+
+
+def test_free_action_plugin_immunes_skip():
+    eng = run(real("星灵:星迹·行动自由"))
+    eng.add_status("0:1", Status("无法行动", "测试"), "测试")
+    assert eng._skip_action("0:1") is False
+    assert eng.log[-1]["type"] == "免疫" and eng.log[-1]["what"] == "无法行动"
+    eng.remove_status("0:1", "免疫无法行动", "测试")
+    assert eng._skip_action("0:1") is True
+
+
+def test_shengsheng_zhuiji_gains_crit_after_ally_ultimate():
+    """乘胜追击：己阵任意精灵超杀后自身获得「暴击率提升」（持续 2 次出手、可叠加、整场 2 次）。"""
+    plugins = real("星神:乘胜追击")
+    owner = make_unit(0, 1, 0, hp=10 ** 6)
+    ally = make_unit(0, 2, 1, hp=10 ** 6)
+    owner["plugins"] = sorted(plugins)
+    foe = make_unit(1, 3, 0, hp=10 ** 6, pa=100, ma=50, pd=50, md=50)
+    eng = Engine(make_input([owner, ally, foe]), plugins)
+    eng.begin()
+    assert _crit(eng, "0:1") == 0.0
+    act(eng, uid="0:2", kind="ultimate")              # 队友超杀
+    assert _crit(eng, "0:1") == pytest.approx(0.4)
+    act(eng, uid="0:2", kind="ultimate")              # 第二次：可叠加 → 0.8
+    assert _crit(eng, "0:1") == pytest.approx(0.8)
+    act(eng, uid="0:2", kind="ultimate")              # 整场最多 2 次
+    assert _crit(eng, "0:1") == pytest.approx(0.8)
+    # 持续 2 次完整出手：拥有者自己出手 2 次后到期
+    act(eng, uid="0:1")
+    assert _crit(eng, "0:1") == pytest.approx(0.8)
+    act(eng, uid="0:1")
+    assert _crit(eng, "0:1") == 0.0
+
+
+def _crit(eng, uid):
+    from aoqi_sim.rules.judge import _p
+
+    return _p(eng.units[uid], "暴击率")
+
+
+def test_fuhu_youling_raises_defense_after_first_hit():
+    """福虎佑灵：受击后获得双防提升 48%（持续 1 个大回合）；第一次受击本身不享受（待验证的时序假定）。"""
+    plugins = real("星神:福虎佑灵")
+    eng = run(plugins, owner=1)                        # 插件挂在被打的敌方身上
+    value, _ = damage_of(eng, {"critical": False, "block": False})
+    assert value == 550                                # 第一次受击：加成还没生效
+    assert eng.units["1:2"].stat("超物防") == pytest.approx(74.0)
+    assert eng.units["1:2"].stat("超魔防") == pytest.approx(74.0)
+    assert damage_of(eng, {"critical": False, "block": False})[0] == 526
+    eng.end_round()                                    # 1 个大回合后到期
+    assert eng.units["1:2"].stat("超物防") == pytest.approx(50.0)
+
+
+def test_fuhu_youling_only_once_per_battle():
+    plugins = real("星神:福虎佑灵")
+    eng = run(plugins, owner=1)
+    for _ in range(4):
+        damage_of(eng, {"critical": False, "block": False})
+    assert eng.statuses.stacks("1:2", "双防提升") == 1
+

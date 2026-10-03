@@ -1,0 +1,26 @@
+{
+  "id": "星灵:星迹·气势昂扬",
+  "name": "星迹·气势昂扬",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·气势昂扬",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 32「起始气势+50」。配置没有给 props，未计入面板（已核对 aoqi_client/panel.py 与 progression.py：起始气势只由 props 提供），所以按开战插件加 50 点气势。战报开战快照已含这 50 点，重放时引擎按快照保留、不重复叠加（_snapshot_hold）。",
+  "params": {
+    "value": 50
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改气势",
+          "value": "$value"
+        }
+      ]
+    }
+  ]
+}

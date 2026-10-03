@@ -5,7 +5,9 @@
 """
 import math
 
+from .jobs import BASE_JOBS
 from .model import STATS
+from .mods import MOD_KEYS, WHEN_KEYS, WHEN_TRUE_KEYS
 from .status import DURATION_UNITS, TAGS, Status
 
 
@@ -13,14 +15,20 @@ class PluginError(ValueError):
     pass
 
 
+# 面板属性能写的组：四项超属性之外，特殊属性（暴击率等）也按定值加到面板（积木「属性加成」）。
+# 特殊属性只有定值加法：面板里的特殊属性是绝对值，比例写法（rate）在判定里读不到。
 STAT_GROUPS = {"超物攻": ("超物攻",), "超魔攻": ("超魔攻",), "超物防": ("超物防",), "超魔防": ("超魔防",),
-               "双攻": ("超物攻", "超魔攻"), "双防": ("超物防", "超魔防"), "四项": STATS}
+               "双攻": ("超物攻", "超魔攻"), "双防": ("超物防", "超魔防"), "四项": STATS,
+               "暴击率": ("暴击率",), "破击率": ("破击率",), "命中率": ("命中率",), "闪避率": ("闪避率",),
+               "格挡率": ("格挡率",), "防暴率": ("防暴率",)}
+SPECIAL_STATS = ("暴击率", "破击率", "命中率", "闪避率", "格挡率", "防暴率")
 IMPLEMENTED = {
-    "属性加成": {"stat": "stat", "value": "number", "mode?": "mode"},
+    "属性加成": {"stat": "stat", "value": "number", "mode?": "mode", "unique?": "str"},
     "伤害提升": {"value": "number"},
     "受伤减少": {"value": "number"},
     "暴伤提升": {"value": "number"},
     "随机增伤": {"min": "number", "max": "number"},
+    "条件修正": {"key": "mod_key", "value": "number", "when?": "when", "unique?": "str"},
     "改气势": {"value": "number"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side"},
     "百分比伤害": {"multiplier": "number"},
@@ -34,8 +42,8 @@ IMPLEMENTED = {
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number"},
 }
-NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "暴伤提升", "随机增伤", "改气势", "百分比伤害", "加状态",
-                "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害"}
+NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
+                "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害"}
 PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携")
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
@@ -86,6 +94,22 @@ def validate_effect(d, where, declared=()):
         raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
     if name == "随机增伤" and all(not _is_ref(d[k]) for k in ("min", "max")) and d["min"] > d["max"]:
         raise PluginError("%s：随机增伤的 min 不能大于 max" % where)
+    if name == "属性加成" and d["stat"] in SPECIAL_STATS and d.get("mode", "flat") != "flat":
+        raise PluginError("%s：特殊属性 %s 只支持 mode=flat（定值加到面板）" % (where, d["stat"]))
+    if name == "条件修正":
+        when = d.get("when") or {}
+        if not isinstance(when, dict):
+            raise PluginError("%s：条件修正的 when 应为对象" % where)
+        for key, want in when.items():
+            if key not in WHEN_KEYS:
+                raise PluginError("%s：条件修正不支持条件 %s（可用：%s）"
+                                  % (where, key, "、".join(WHEN_KEYS)))
+            if key in WHEN_TRUE_KEYS and want is not True:
+                raise PluginError("%s：条件 %s 只能写 true" % (where, key))
+            if key == "skill.kind" and want not in ("normal", "ultimate"):
+                raise PluginError("%s：条件 skill.kind 应为 normal 或 ultimate" % where)
+            if key == "target.base_job" and want not in BASE_JOBS:
+                raise PluginError("%s：条件 target.base_job 应为 %s 之一" % (where, "、".join(BASE_JOBS)))
     return dict(d)
 
 
@@ -96,6 +120,8 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为非空字符串" % where)
     if kind == "stat" and not (isinstance(v, str) and v in STAT_GROUPS):
         raise PluginError("%s：属性应为 %s 之一" % (where, "、".join(STAT_GROUPS)))
+    if kind == "mod_key" and v not in MOD_KEYS:
+        raise PluginError("%s：修正项应为 %s 之一" % (where, "、".join(MOD_KEYS)))
     if kind == "mode" and v not in ("flat", "rate"):
         raise PluginError("%s 应为 flat 或 rate" % where)
     if kind == "side" and v not in ("己阵", "敌阵"):
@@ -140,10 +166,16 @@ def apply_effect(engine, effect, targets, ctx, source):
     if name in PLANNED:
         engine.unsupported("积木 %s 尚未实现" % name, source)
         return
-    if name == "属性加成":
+    if name == "条件修正":
+        owner = ctx.get("owner")
+        for uid in targets:
+            engine.add_conditional(uid, effect["key"], effect["value"], effect.get("when"),
+                                   effect.get("unique"), source, by=owner.uid if owner else None)
+    elif name == "属性加成":
         for uid in targets:
             for stat in STAT_GROUPS[effect["stat"]]:
-                engine.add_bonus(uid, stat, effect["value"], effect.get("mode", "flat"), source)
+                engine.add_bonus(uid, stat, effect["value"], effect.get("mode", "flat"), source,
+                                 unique=effect.get("unique"))
     elif name in ("伤害提升", "受伤减少", "暴伤提升"):
         for uid in targets:
             engine.add_bonus(uid, name, effect["value"], "flat", source)

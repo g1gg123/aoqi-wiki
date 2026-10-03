@@ -1,0 +1,30 @@
+{
+  "id": "星灵:星运·神盾克星",
+  "name": "星运·神盾克星",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星运·神盾克星",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 92「攻击神盾精灵时，伤害提升25%」。神盾 = 受击方的基础职业（job 个位 4）。7 场刷关战报里带本星灵的单位只出手 2 次，敌方没有神盾基础职业，效果一次也没触发（判定本身没有样本）。同文案的专属星灵共用本插件（progression_catalog.SHARED_PLUGINS）。",
+  "params": {
+    "value": 0.25
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "条件修正",
+          "key": "伤害提升",
+          "value": "$value",
+          "when": {
+            "target.base_job": "神盾"
+          }
+        }
+      ]
+    }
+  ]
+}

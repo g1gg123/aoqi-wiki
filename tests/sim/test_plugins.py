@@ -101,8 +101,11 @@ class FakeEngine(object):
     def __init__(self):
         self.calls = []
 
-    def add_bonus(self, *args):
+    def add_bonus(self, *args, **kwargs):
         self.calls.append(("add_bonus",) + args)
+
+    def add_conditional(self, *args, **kwargs):
+        self.calls.append(("add_conditional",) + args)
 
     def change_vigour(self, *args):
         self.calls.append(("change_vigour",) + args)

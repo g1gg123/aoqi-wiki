@@ -103,3 +103,19 @@ def test_params_spec_skips_unknown_defaults():
     # 插件没有声明的参数不参与解析
     params, reasons = _params_from_spec("星神:弑戮无赦", "增加攻击伤害:12%-30%", {"min": 0.12})
     assert params == {"min": 0.12} and reasons == []
+
+
+def test_new_stargod_plugins_parse_their_level_params():
+    plugins = {"星神:乘胜追击": {"params": {"crit": 0.4, "times": 2}},
+               "星神:福虎佑灵": {"params": {"value": 0.48}}}
+    cfg7 = cfg(stargod={
+        81: star("乘胜追击", "", levels={7: {"desc": "超杀或超必杀后，下次出手增加暴击率:0%（可触发2次）。"
+                                                  "己阵任意精灵释放超杀后，自身获得:暴击率提升20%"
+                                                  "（持续2次完整出手，可叠加；可触发2次）",
+                                            "props": "null"}}),
+        84: star("福虎佑灵", "", levels={7: {"desc": "首次受到攻击时，提升超物防和超魔防:0%。"
+                                                  "提升双防：42%（持续1个大回合）", "props": "null"}})})
+    items, unmodeled, warnings = progression_items({"stargod": "81:7:81#84:7:84"}, cfg7, plugins)
+    assert items == [{"id": "星神:乘胜追击", "params": {"crit": 0.2, "times": 2}},
+                     {"id": "星神:福虎佑灵", "params": {"value": 0.42}}]
+    assert unmodeled == [] and warnings == []

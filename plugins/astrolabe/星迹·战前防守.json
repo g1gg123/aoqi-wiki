@@ -1,0 +1,30 @@
+{
+  "id": "星灵:星迹·战前防守",
+  "name": "星迹·战前防守",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·战前防守",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 31「首次出手前，获得15万点吸伤护盾」。用「出手前」时机 + 整场限 1 次表示「首次出手前」；吸伤护盾用引擎的灵盾表示（先扣灵盾再扣生命）。",
+  "params": {
+    "shield": 150000
+  },
+  "triggers": [
+    {
+      "when": "出手前",
+      "if": {"actor.is_owner": true},
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "value": "$shield"
+        }
+      ],
+      "limit": {
+        "per_battle": 1
+      }
+    }
+  ]
+}

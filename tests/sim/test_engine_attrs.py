@@ -156,17 +156,20 @@ def test_invalid_block_mode():
         merge_rules({"block_mode": "错误"})
 
 
-def test_start_initializes_power_before_plugins_and_snapshots_threshold():
+def test_start_applies_plugins_before_block_power_and_snapshots_threshold():
+    """开战钩子在格挡之力换算之前（团队格挡要算进格挡之力），暴击率阈值仍按开战面板快照。"""
     p = load_plugin({"id": "start", "name": "开战检查", "status": "待验证", "triggers": [
         {"when": "开战", "target": "自身",
-         "do": [{"effect": "改计数", "name": "开战标记", "value": 1}]}]})
+         "do": [{"effect": "改计数", "name": "开战标记", "value": 1},
+                {"effect": "属性加成", "stat": "格挡率", "value": 0.1}]}]})
     a = make_unit(0, 1, 0, plugins=["start"])
     a["panel"].update({"格挡率": 0.2, "暴击率": 1.49})
     e = Engine(make_input([a, make_unit(1, 2, 0)]), {"start": p}, handlers={}, scene_handlers={})
     e.begin()
     count_index = next(i for i, event in enumerate(e.log) if event["type"] == "计数" and event["name"] == "格挡之力")
     start_index = next(i for i, event in enumerate(e.log) if event["type"] == "计数" and event["name"] == "开战标记")
-    assert count_index < start_index                  # 格挡之力在开战效果之前发放
+    assert start_index < count_index                  # 开战效果先结算，格挡之力再按加成后的格挡率换算
+    assert e.counter("0:1", "格挡之力") == 180        # floor((0.2 + 0.1) × 600)
     e.add_bonus("0:1", "暴击率", 0.5, "flat", "开战后加成")   # 开战之后才超过 150%，不算达到阈值
     assert e.units["0:1"].mod("暴击率") == 0.5
     for n in range(20):

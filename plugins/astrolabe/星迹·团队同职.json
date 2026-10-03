@@ -1,0 +1,31 @@
+{
+  "id": "星灵:星迹·团队同职",
+  "name": "星迹·团队同职",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·团队同职",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 43「全阵与自身相同基础职业的精灵提升伤害10%（不可叠加）」。基础职业取 aoqi_sim.jobs.base_job（job 个位 1–4）。",
+  "params": {
+    "value": 0.1
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "条件修正",
+          "key": "伤害提升",
+          "value": "$value",
+          "when": {
+            "same_base_job": true
+          },
+          "unique": "星迹·团队同职"
+        }
+      ]
+    }
+  ]
+}

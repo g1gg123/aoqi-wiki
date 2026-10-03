@@ -1,0 +1,30 @@
+{
+  "id": "星灵:星迹·群攻暴击",
+  "name": "星迹·群攻暴击",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方星灵",
+    "name": "星迹·群攻暴击",
+    "where": "astrolabeservice AstrolabeConfig"
+  },
+  "note": "官方星灵 11「攻击多个目标时，暴击率提升20%」。多目标 = 本次出手的目标数大于 1。",
+  "params": {
+    "value": 0.2
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "条件修正",
+          "key": "暴击率",
+          "value": "$value",
+          "when": {
+            "multi_target": true
+          }
+        }
+      ]
+    }
+  ]
+}

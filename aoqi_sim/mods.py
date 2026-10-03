@@ -1,9 +1,27 @@
-"""状态携带的属性修正：限时的增减伤状态随状态到期失效，读取时按状态汇总。
+"""状态与条件携带的属性修正：限时的增减伤状态随状态到期失效，读取时按状态汇总。
 
 状态的 params.value 是词条参数（如 [受伤降低·30%] → 0.3），修正值 = value × 层数；
 同名状态的合计先截到官方词条写明的上限，再加到对应修正项。上限是否与英雄技、常驻加成
 合并计算尚未验证（见 rules.RULE_STATUS「状态修正」）。
+
+面板属性的百分比状态（如「双防提升」）由 `engine.UnitState.stat` 按比例读入；
+特殊属性的百分比状态（如「暴击率提升」）由 `rules.judge` 的 `_p` 读入。
+
+「条件修正」（积木「条件修正」，见 rules.RULE_STATUS「条件修正」）是整场挂在单位上、
+按本次结算的条件决定是否生效的修正项，不会累加（`engine.add_conditional`）。
 """
+from .jobs import BASE_JOBS, base_job
+
+# 条件修正允许的修正项：攻击方（伤害提升、暴伤提升、暴击率、命中率、破击率）在
+# `Engine._predict` 与 `rules.judge` 里读取，受击方（受伤减少、格挡率、防暴率、闪避率）同理。
+MOD_KEYS = ("伤害提升", "暴伤提升", "暴击率", "命中率", "破击率",
+            "受伤减少", "格挡率", "防暴率", "闪避率")
+# 条件修正的 when 支持的条件；不支持的键在加载插件时报错（effects.validate_effect）
+WHEN_KEYS = ("self.hp_full", "skill.kind", "target.base_job", "multi_target", "first_ultimate",
+             "extra_action", "same_element", "same_base_job")
+WHEN_TRUE_KEYS = ("self.hp_full", "multi_target", "first_ultimate", "extra_action",
+                  "same_element", "same_base_job")
+ULTIMATE_COUNTER = "本场超杀次数"        # 首次超杀（first_ultimate）用的整场计数
 
 # 状态名 → ((修正项, 符号), ...)
 STATUS_MODS = {
@@ -11,7 +29,10 @@ STATUS_MODS = {
     "受伤降低": (("受伤减少", 1),),
     "受伤提升": (("受伤减少", -1),),
     "暴伤提升": (("暴伤提升", 1),),
+    "暴击率提升": (("暴击率", 1),),
     "元素活化": (("伤害提升", 1), ("受伤减少", 1)),
+    # 双防提升与元素活化不同：修正项写的是面板属性，`UnitState.stat` 按比例（rate）读入
+    "双防提升": (("超物防", 1), ("超魔防", 1)),
 }
 FIXED_VALUES = {"元素活化": 0.1}              # 官方词条：伤害提升 10%，受伤减少 10%
 CAPS = {"伤害提升": 1.5, "受伤降低": 0.6, "受伤提升": 1.5}   # 官方词条说明中的上限
@@ -31,3 +52,72 @@ def status_mods(statuses):
         for key, sign in spec:
             out[key] = out.get(key, 0.0) + sign * value
     return out
+
+
+def _other_side(unit, ctx):
+    """本次结算里该单位的对方：攻击方修正时是受击方，受击方修正时是攻击方。"""
+    for mine, other in (("attacker", "defender"), ("defender", "attacker")):
+        if ctx.get(mine) is unit:
+            return ctx.get(other)
+    return None
+
+
+def _report_once(engine, tag, message, source):
+    """同一条件只记一次「不支持」，避免每段攻击重复刷屏。"""
+    if tag in engine.reported_conditions:
+        return
+    engine.reported_conditions.add(tag)
+    engine.unsupported(message, source)
+
+
+def _same_as_source(engine, item, unit, key):
+    """同属 / 同职：被修正单位与效果来源单位（挂条件修正的插件持有者）比较。"""
+    source = item.get("source") or "条件修正"
+    other = engine.units.get(item.get("by"))
+    if other is None:                        # 场景插件没有来源单位，团队同属/同职无从比较
+        _report_once(engine, (key, unit.uid), "条件 %s 需要效果来源单位，这条修正没有来源，无法判定" % key,
+                     source)
+        return False
+    if key == "same_element":
+        mine, theirs = unit.spec.get("element"), other.spec.get("element")
+        if mine is None or theirs is None:
+            _report_once(engine, (key, unit.uid), "单位 %s 没有属性（spec.element）字段，条件 %s 无法判定"
+                         % (unit.uid, key), source)
+            return False
+        return mine == theirs
+    mine, theirs = base_job(unit.spec.get("job")), base_job(other.spec.get("job"))
+    if mine is None or theirs is None:
+        _report_once(engine, (key, unit.uid),
+                     "单位 %s 的基础职业读不出（job=%r），条件 %s 无法判定"
+                     % (unit.uid if mine is None else other.uid,
+                        unit.spec.get("job") if mine is None else other.spec.get("job"), key), source)
+        return False
+    return mine == theirs
+
+
+def when_ok(engine, item, unit, ctx):
+    """条件修正的 when 判定：全部条件满足才生效。"""
+    for key, want in item["when"].items():
+        if key == "self.hp_full":
+            ok = unit.alive and unit.hp >= unit.max_hp
+        elif key == "skill.kind":
+            ok = ctx.get("kind") == want
+        elif key == "multi_target":
+            ok = (ctx.get("targets") or 0) > 1
+        elif key == "first_ultimate":
+            ok = (ctx.get("kind") == "ultimate"
+                  and engine.counter(unit.uid, ULTIMATE_COUNTER) == 1)
+        elif key == "extra_action":
+            ok = not ctx.get("from_queue", True)
+        elif key == "target.base_job":
+            other = _other_side(unit, ctx)
+            job = base_job(other.spec.get("job")) if other is not None else None
+            if other is not None and job not in BASE_JOBS:
+                _report_once(engine, (key, other.uid), "单位 %s 的基础职业读不出（job=%r），条件 %s 无法判定"
+                             % (other.uid, other.spec.get("job"), key), item.get("source") or "条件修正")
+            ok = job == want
+        else:                                # same_element / same_base_job
+            ok = _same_as_source(engine, item, unit, key)
+        if not ok:
+            return False
+    return True
