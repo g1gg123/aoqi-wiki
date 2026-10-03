@@ -377,17 +377,27 @@ class Engine(object):
             tuid = pick_with_status(u.slot, enemies, focus, hidden)
             targets = [tuid] if tuid else []
         source = "技能 %s" % skill["id"]
-        for i, tuid in enumerate(targets):
-            if skill["multiplier"] is None:
-                self.unsupported("技能 %s 的伤害倍率未知" % skill["id"], source)
-                if not applied:
-                    predicted.append(None)
-                    continue
-            predicted.append(self.strike(u.uid, tuid, skill["multiplier"], source,
-                                         judgment=judgments[i] if judgments else None,
-                                         applied_value=applied[i] if applied else None))
-            if not u.alive:                      # 受击反击里被打死：不再结算自身气势，也不触发「出手后」
-                return predicted
+        # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
+        # 攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
+        bonus = self.statuses.get(u.uid, "战意激增")
+        multiplier = skill["multiplier"]
+        if bonus is not None and multiplier is not None:
+            multiplier = multiplier + bonus.params.get("value", 0)
+        try:
+            for i, tuid in enumerate(targets):
+                if skill["multiplier"] is None:
+                    self.unsupported("技能 %s 的伤害倍率未知" % skill["id"], source)
+                    if not applied:
+                        predicted.append(None)
+                        continue
+                predicted.append(self.strike(u.uid, tuid, multiplier, source,
+                                             judgment=judgments[i] if judgments else None,
+                                             applied_value=applied[i] if applied else None))
+                if not u.alive:                  # 受击反击里被打死：不再结算自身气势，也不触发「出手后」
+                    return predicted
+        finally:
+            if targets and bonus is not None:
+                self.remove_status(u.uid, "战意激增", source)
         target = self.units[targets[0]] if targets else None
         self.fire("出手后", actor=u, target=target)   # 设计 3.2：钩子「出手后」→ 气势变化
         lingchu_normal = kind == "normal" and self.statuses.has(u.uid, "灵初被动")   # 灵初被动：攻击不增加自身气势
@@ -551,13 +561,14 @@ class Engine(object):
             if power:
                 notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
         # 预测不扣资源；每段实际受击在此收集判定并且只扣一次。
+        # 点数够本次消耗时即使判定不格挡也照扣（7 场刷关重放显示「自动消耗」，见 RULE_STATUS「格挡之力」）。
         points = self.counter(target_uid, "格挡之力")
         cost = round(multiplier * 100) if multiplier is not None else None
         if self.block_observer is not None and j["injected"]:
             reported = judgment if judgment is not None else j
             self.block_observer(a, t, cost, points, reported["block"], power, immune or no_block)
         if (self.rules["block_mode"] == "power" and not power and not immune and not no_block
-                and cost is not None and j["block"]):
+                and cost is not None and (j["block"] or points >= cost)):
             n = min(points, cost) if j["injected"] else cost
             self.add_counter(target_uid, "格挡之力", -n, "格挡")
         if power:

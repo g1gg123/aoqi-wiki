@@ -40,20 +40,47 @@ def test_complete_turn_only_enemy_and_player_death(team):
     assert all(api.counter(u.uid, '终湮降临') == 2 for u in api.units(team))
 
 
-def test_first_death_clears_row_including_dead_and_bans_revived():
+def test_first_death_settled_at_enemy_turn_end_clears_row_and_bans():
+    """首次死亡清点在敌阵完整回合结束时按当时的存活状态结算（10.42.34 记录 28/34 的战报时机）。"""
     engine, api = battle()
     for u in api.units(1):
         gain(api, u.uid, 5)
-    engine.units['1:11'].alive = False
+    engine.units['1:11'].alive = False              # 战报同步里变 0 血的单位同样要被清点到
     engine.destroy('0:1', '1:10', 1000000, '测试')
-    assert api.counter('1:10', '终湮封禁') == 1
+    assert api.counter('1:10', '终湮封禁') == 0      # 死亡当刻不清点
+    engine.end_turn(1)
+    assert api.counter('1:10', '终湮封禁') == api.counter('1:11', '终湮封禁') == 1
     assert api.counter('1:10', '终湮降临') == api.counter('1:11', '终湮降临') == 0
-    assert api.counter('1:12', '终湮降临') == 5
-    engine.sync_unit('1:10', hp=1000000)
+    assert api.counter('1:12', '终湮降临') == 6      # 横排（格子 % 3）不同：5 + 本回合加点
+    engine.sync_unit('1:10', hp=1000000)            # 清点之后复生：仍封禁
     gain(api, '1:10')
     assert api.counter('1:10', '终湮降临') == 0
     gain(api, '1:11')
     assert api.counter('1:11', '终湮降临') == 0
+
+
+def test_revived_before_turn_end_is_not_a_first_death():
+    """死亡后被（战报同步或复生）救回的单位不算首次死亡：不清点也不封禁（10.42.34 记录 25 的 1:5）。"""
+    engine, api = battle()
+    for u in api.units(1):
+        gain(api, u.uid, 5)
+    engine.destroy('0:1', '1:10', 1000000, '测试')
+    engine.sync_unit('1:10', hp=1000000)
+    engine.end_turn(1)
+    assert api.counter('1:10', '终湮封禁') == 0
+    assert api.counter('1:10', '终湮降临') == 6
+    assert api.counter('1:11', '终湮降临') == 6
+    assert api.counter('1:12', '终湮降临') == 6
+
+
+def test_player_turn_end_does_not_settle():
+    engine, api = battle()
+    for u in api.units(1):
+        gain(api, u.uid, 5)
+    engine.destroy('0:1', '1:10', 1000000, '测试')
+    engine.end_turn(0)                              # 玩家阵的完整回合结束：不清点也不加点
+    assert api.counter('1:10', '终湮封禁') == 0
+    assert api.counter('1:11', '终湮降临') == 5
 
 
 @pytest.mark.parametrize('job,expected', [('38-31', '神速'), (22, '神攻'), ('28', None),
@@ -106,6 +133,7 @@ def test_shield_distribution_and_death_removes_defense():
     gain(api, '1:10', 1)
     assert api.unit('1:10').shield == 1666666
     engine.destroy('0:1', '1:10', 10000000, '测试')
+    engine.end_turn(1)                              # 清点结算时才移除最后一位神盾的强化
     assert all(not api.has_status(u.uid, '坚固防御') for u in api.units(1, alive=False))
 
 
@@ -116,8 +144,10 @@ def test_other_living_shield_holder_preserves_defense():
     gain(api, '1:11')
     assert api.status('1:12', '坚固防御').stacks == 1
     engine.destroy('0:1', '1:10', 10000000, '测试')
+    engine.end_turn(1)
     assert api.has_status('1:12', '坚固防御')
     engine.destroy('0:1', '1:11', 10000000, '测试')
+    engine.end_turn(1)
     assert not api.has_status('1:12', '坚固防御')
 
 

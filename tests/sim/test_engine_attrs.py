@@ -46,8 +46,9 @@ def test_power_block_and_exhaustion():
     assert e.counter("1:2", "格挡之力") == 267
 
 
-@pytest.mark.parametrize("points,block,left", [(50, True, 0), (250, True, 50), (250, False, 250)])
-def test_injected_block_consumes_min(points, block, left):
+@pytest.mark.parametrize("points,block,left", [(50, True, 0), (250, True, 50), (250, False, 50), (150, False, 150)])
+def test_injected_segment_consumes_power(points, block, left):
+    """重放注入判定：格挡时扣到 0 为止；未格挡但点数够本次消耗时也自动扣（不够则不动）。"""
     e = engine()
     e.add_counter("1:2", "格挡之力", points, "测试")
     e.strike("0:1", "1:2", 2, "测试", judgment={"critical": False, "block": block})
@@ -87,6 +88,47 @@ def test_predict_never_consumes_power():
     assert e.counter("1:2", "格挡之力") == 600
     e.strike("0:1", "1:2", 2, "测试")
     assert e.counter("1:2", "格挡之力") == 400
+
+
+def test_war_spirit_boosts_multiplier_and_block_cost():
+    """[战意激增·450%]：本次出手每段倍率 +4.5（伤害与格挡消耗都用加后的倍率），攻击段结算后移除。"""
+    e = engine(block_rate=3)                       # 开战 1800 点格挡之力
+    u, t = e.units["0:1"], e.units["1:2"]
+    e.add_status(u.uid, Status("战意激增", "测试", params={"value": 4.5}), "测试")
+    got = e.execute(u, "normal", u.spec["skills"]["normal"], targets=[t.uid],
+                    judgments=[{"critical": False, "block": True}], applied=[0])
+    assert got == [engine(block_rate=3).strike("0:1", "1:2", 5.5, "测试",
+                                               judgment={"critical": False, "block": True})]
+    assert e.counter(t.uid, "格挡之力") == 1250     # 消耗 round(5.5 × 100)
+    assert [x for x in e.log if x["type"] == "伤害"][-1]["block"] is True
+    assert not e.statuses.has(u.uid, "战意激增")
+
+
+def test_war_spirit_not_consumed_without_target():
+    e = engine(block_rate=3)
+    u = e.units["0:1"]
+    e.add_status(u.uid, Status("战意激增", "测试", params={"value": 4.5}), "测试")
+    assert e.execute(u, "normal", u.spec["skills"]["normal"], targets=[]) == []
+    assert e.statuses.has(u.uid, "战意激增")
+    e.execute(u, "normal", u.spec["skills"]["normal"], targets=["1:2"],
+              judgments=[{"critical": False, "block": False}], applied=[1])
+    assert not e.statuses.has(u.uid, "战意激增")     # 下一次出手才有目标：这次消耗
+
+
+def test_war_spirit_consumed_when_actor_dies_in_own_attack():
+    """出手过程中被打死（受击钩子里的反击）也要消耗：状态只在本次出手的攻击段内生效。"""
+    killer = load_plugin({"id": "kill", "name": "反击致死", "status": "待验证", "triggers": [
+        {"when": "受击", "target": "行动者", "do": [{"effect": "毁灭伤害", "value": 10 ** 9}]}]})
+    a = make_unit(0, 1, 0)
+    t = make_unit(1, 2, 0, hp=10 ** 9, plugins=["kill"])
+    e = Engine(make_input([a, t]), {"kill": killer}, handlers={}, scene_handlers={})
+    e.halt_on_end = False
+    e.begin()
+    e.add_status("0:1", Status("战意激增", "测试", params={"value": 4.5}), "测试")
+    e.execute(e.units["0:1"], "normal", e.units["0:1"].spec["skills"]["normal"], targets=["1:2"],
+              judgments=[{"critical": False, "block": False}], applied=[1])
+    assert not e.units["0:1"].alive
+    assert not e.statuses.has("0:1", "战意激增")
 
 
 @pytest.mark.parametrize("rate,alive", [(1.5, True), (1.49, True), (1.5, False), (None, True)])

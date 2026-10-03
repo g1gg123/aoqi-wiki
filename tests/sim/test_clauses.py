@@ -59,6 +59,15 @@ def test_params_charges_and_stacking():
     assert "max_stacks" not in only(tr("出手后，获得[伤害提升·10%]（可叠加）"))["do"][0]
 
 
+def test_war_spirit_gain():
+    """[战意激增·X%] 翻成带百分数参数的状态（倍率增加由引擎读取，见 RULE_STATUS「战意激增」）。"""
+    t = only(tr("出手前，获得[战意激增·300%]"))
+    assert t["when"] == "出手前" and t["target"] == "自身"
+    assert t["do"] == [{"effect": "加状态", "name": "战意激增", "tags": ["灵初", "正面"], "max_stacks": 1,
+                        "params": {"value": 3.0}}]
+    assert tr("出手前，获得[战意激增·300]") is None      # 百分数写法不对
+
+
 def test_multiple_segments_and_selectors():
     p = tr("出手后，获得50点气势，并令目标获得[受伤提升·40%]（目标可消耗88点[抵抗之力]令该效果无效）")
     assert [t["target"] for t in p["triggers"]] == ["自身", "目标"]

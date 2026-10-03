@@ -42,7 +42,8 @@ def test_ultimate_effects_with_dragon_authority():
     shield = ni.shield
     eng.execute(ni, "ultimate", ni.spec["skills"]["ultimate"])
     assert ni.shield == shield + 2000              # 自身 200% 基础生命值上限
-    assert eng.statuses.get("1:9", "格挡之力").stacks == 400
+    assert eng.counter("1:9", "格挡之力") == 400   # 格挡之力记在引擎计数器，消耗由格挡规则负责
+    assert not eng.statuses.has("1:9", "格挡之力")
     assert eng.statuses.has("1:9", "集中·全体")
     assert eng.statuses.has("1:9", "虚构神域")
 
@@ -55,14 +56,14 @@ def test_ultimate_effects_stop_after_three():
         eng.execute(ni, "ultimate", ni.spec["skills"]["ultimate"])
     assert ni.shield == shield + 6000              # 第 4 次不再获得
     assert eng.counter("1:9", "超杀权能") == 3
-    assert eng.statuses.get("1:9", "格挡之力").stacks == 400   # 格挡之力是定值，不叠加
+    assert eng.counter("1:9", "格挡之力") == 1200  # 每次都加 400，只有 3 次
 
 
 def test_ultimate_does_not_trigger_on_normal_attack():
     eng, ni = _battle()
     eng.begin_round(1)
     eng.execute(ni, "normal", ni.spec["skills"]["normal"])
-    assert not eng.statuses.has("1:9", "格挡之力")
+    assert eng.counter("1:9", "格挡之力") == 0
     assert not eng.statuses.has("1:9", "集中·全体")
     assert not eng.statuses.has("1:9", "虚构神域")
 
@@ -72,15 +73,16 @@ def test_other_units_do_not_trigger_my_ultimate():
     eng.begin_round(1)
     other = eng.units["0:1"]
     eng.execute(other, "ultimate", other.spec["skills"]["ultimate"])
-    assert not eng.statuses.has("1:9", "格挡之力")
+    assert eng.counter("1:9", "格挡之力") == 0
     assert not eng.statuses.has("1:9", "虚构神域")
 
 
 def test_unsupported_recorded_at_start():
     eng, _ = _battle()
     messages = "；".join(x["message"] for x in eng.unsupported_list)
-    for item in ("集中", "虚构神域", "格挡之力", "虚构灵力"):
+    for item in ("集中", "虚构神域", "虚构灵力"):
         assert item in messages
+    assert "[格挡之力]的消耗结算" not in messages
     assert all(x["source"] == "处理器 奈非利塔 race7531" for x in eng.unsupported_list)
 
 

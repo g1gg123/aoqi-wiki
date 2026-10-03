@@ -7,9 +7,10 @@
 
 已实现：天命技「前 3 个大回合开始前」的 200% 基础生命上限灵盾（第 1 个大回合按开战处理）、
 [虚构灵力]（持续 3 个大回合，引擎按「大回合」计法递减）、超杀出手后按[龙尊权能]给自身的
-200% 基础生命上限灵盾、400 点[格挡之力]、[集中·全体]与[虚构神域]，整体可触发 3 次。
+200% 基础生命上限灵盾、400 点[格挡之力]（记入引擎单位计数器，消耗由引擎的格挡规则负责）、
+[集中·全体]与[虚构神域]，整体可触发 3 次。
 未实现：[集中·全体]与[虚构神域]的实际效果（改攻击目标、己阵其他精灵出手前的额外效果与移除判定）、
-[格挡之力]的消耗结算、[虚构灵力的]「受到致命伤害前获得 200 万点灵盾」与「己阵完整回合结束后
+[虚构灵力的]「受到致命伤害前获得 200 万点灵盾」与「己阵完整回合结束后
 按灵盾+生命判定获得 1 点通灵之魂」。
 [灵初被动]、[受伤降低·30%]、免疫气势降低由词条库插件负责。
 假定（待验证）：持有[龙尊权能]（由[龙尊觉醒]按极限战力选人，引擎没有极限战力数据），
@@ -38,7 +39,7 @@ def register(api):
 
 
 def on_start(api, ctx):
-    for item in ("[集中·全体]改攻击目标", "[虚构神域]的己阵额外效果与移除判定", "[格挡之力]的消耗结算",
+    for item in ("[集中·全体]改攻击目标", "[虚构神域]的己阵额外效果与移除判定",
                  "[虚构灵力]的致命伤害护盾与通灵之魂"):
         api.unsupported("奈非利塔：%s 未实现" % item, SOURCE)
 
@@ -62,7 +63,7 @@ def on_after_action(api, ctx):
         return
     api.add_counter(me.uid, "超杀权能", 1, SOURCE)
     api.add_shield(me.uid, math.floor(api.base_hp(me.uid) * _SHIELD_RATE), SOURCE)
-    api.add_status(me.uid, _status("格挡之力", stacks=_BLOCK_POWER, max_stacks=_BLOCK_POWER), SOURCE)
+    api.add_counter(me.uid, "格挡之力", _BLOCK_POWER, SOURCE)
     api.add_status(me.uid, _status("集中·全体"), SOURCE)
     for u in api.units(team=me.team):
         api.add_status(u.uid, _status("虚构神域"), SOURCE)
