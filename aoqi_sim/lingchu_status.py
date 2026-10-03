@@ -1,7 +1,7 @@
 """灵初本体精灵的自动装配状态与未建模排行（不读取文件或访问网络）。"""
 import re
 
-from .assemble import assemble_unit
+from .assemble import UNMODELED_ENTRIES, assemble_unit
 from .skills import parse_skill
 
 
@@ -57,6 +57,10 @@ def lingchu_status(lingchu, entry_ids, handler_races, group_of):
         for name in set(spirit["entries"]):
             item = entries.setdefault(name, {"name": name, "spirits": 0})
             item["spirits"] += 1
+    for item in entries.values():
+        reason = UNMODELED_ENTRIES.get(item["name"])
+        if reason:
+            item["reason"] = reason
     return {"count": len(spirits), "states": states, "spirits": spirits,
             "clause_patterns": sorted(patterns.values(), key=lambda x: (-x["spirits"], -x["clauses"], x["pattern"])),
             "entries": sorted(entries.values(), key=lambda x: (-x["spirits"], x["name"]))}
@@ -72,7 +76,9 @@ def status_text(report):
         lines.append("%d %d %s ｜ %s" % (item["spirits"], item["clauses"], item["pattern"], item["example"]))
     lines += ["", "未建模词条"]
     for item in report["entries"]:
-        lines.append("%d %s" % (item["spirits"], item["name"]))
+        reason = item.get("reason")
+        suffix = "（未建模原因：%s）" % reason if reason else ""
+        lines.append("%d %s%s" % (item["spirits"], item["name"], suffix))
     lines += ["", "逐只建模状态"]
     for spirit in report["spirits"]:
         handler = spirit["handler_race_id"]

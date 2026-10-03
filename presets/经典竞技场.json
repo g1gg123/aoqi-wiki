@@ -4,5 +4,5 @@
   "kind": "pvp",
   "status": "待验证",
   "note": "PVP 加成尚未抓包确认，暂不挂插件；回合上限沿用默认值。",
-  "scene": {"lineup": "6+1"}
+  "scene": {"lineup": "6+1", "pvp": true}
 }

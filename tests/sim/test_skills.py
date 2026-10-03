@@ -61,6 +61,7 @@ def test_entry_refs():
     assert entry_refs(JI_LEGEND) == [("灵初被动", None), ("受伤降低", "30%"), ("无极灵力", None)]
     assert entry_refs("[连击][连击][死亡复生·50%][死亡复生·30%]") == [
         ("连击", None), ("死亡复生", "50%"), ("死亡复生", "30%")]
+    assert entry_refs("[灵初·奇迹共缔]") == [("灵初·奇迹共缔", None)]
     assert entry_refs(None) == []
 
 

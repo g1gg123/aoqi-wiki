@@ -1,4 +1,6 @@
+from aoqi_sim.clauses import translate
 from aoqi_sim.assemble import assemble_unit
+from aoqi_sim.plugins import load_plugin
 from tests.sim.simbuild import make_unit
 
 JI = ("1.拥有[灵初被动]； 2.拥有免疫气势降低效果，[受伤降低·30%]； 3.前3个大回合开始时，获得以下效果：己阵完整回合结束后，"
@@ -48,7 +50,8 @@ def test_handler_takes_legend_clauses():
 def test_unknown_owned_entry_listed():
     u = _unit(1)
     out = assemble_unit(u, "1.拥有[灵初被动]和[龙尊觉醒]", LIB, ())
-    assert u["plugins"] == ["词条:灵初被动"] and out["entries"] == ["龙尊觉醒"]
+    assert u["plugins"] == ["词条:灵初被动"] and out["entries"] == []
+    assert "龙尊" in u["tags"]
 
 
 def test_immune_hits_param():
@@ -58,6 +61,51 @@ def test_immune_hits_param():
     u = _unit(1)
     out = assemble_unit(u, "2.拥有[免疫]", LIB, ())
     assert u["plugins"] == [] and out["entries"] == ["免疫"]
+
+
+def test_immune_hits_param_allows_following_condition():
+    u = _unit(1)
+    out = assemble_unit(u, "拥有[免疫]（持续1次受击；若己阵使用灵初战神，则强化至持续2次受击）", LIB, ())
+    assert out["entries"] == ["免疫"]
+    assert u["plugins"] == [{"id": "词条:免疫", "params": {"hits": 1}}]
+
+
+def test_owned_status_entries_build_permanent_inline_plugins():
+    u = _unit(1)
+    out = assemble_unit(u, "拥有[固伤提升·1200]；拥有[隐身]；拥有1次[死亡复生·50%]", set(), ())
+    assert out["entries"] == []
+    plugins = {item["id"]: item["plugin"] for item in u["plugins"]}
+    assert set(plugins) == {"词条:固伤提升", "词条:隐身", "词条:死亡复生"}
+    for plugin in plugins.values():
+        load_plugin(plugin)
+        trigger = plugin["triggers"][0]
+        assert trigger["when"] == "开战" and trigger["target"] == "自身"
+        effect = trigger["do"][0]
+        assert effect["effect"] == "加状态" and "duration" not in effect
+    expected = translate("进入战斗时，获得[固伤提升·1200]", "legend", "对照")
+    assert plugins["词条:固伤提升"]["triggers"][0]["do"] == expected["triggers"][0]["do"]
+    assert plugins["词条:隐身"]["triggers"][0]["do"] == [
+        {"effect": "加状态", "name": "隐身", "tags": ["正面"], "max_stacks": 1}]
+    assert plugins["词条:死亡复生"]["triggers"][0]["do"] == [
+        {"effect": "加状态", "name": "死亡复生", "tags": ["正面"], "max_stacks": 1,
+         "params": {"hp_rate": 0.5}, "charges": 1}]
+
+
+def test_entry_name_with_percent_suffix_uses_existing_parameter_plugin():
+    u = _unit(1)
+    out = assemble_unit(u, "拥有免疫气势降低效果，[受伤降低30%]", {"词条:受伤降低"}, ())
+    assert u["plugins"] == [{"id": "词条:受伤降低", "params": {"value": 0.3}}]
+    assert out["entries"] == []
+
+
+def test_owned_block_power_builds_counter_inline_plugin():
+    u = _unit(1)
+    out = assemble_unit(u, "拥有[免疫之力]与400点[格挡之力]", {"词条:免疫之力"}, ())
+    assert out["entries"] == []
+    assert u["plugins"][0] == "词条:免疫之力"
+    assert u["plugins"][1]["id"] == "词条:格挡之力"
+    assert u["plugins"][1]["plugin"]["triggers"][0]["do"] == [
+        {"effect": "改计数", "name": "格挡之力", "value": 400}]
 
 
 def test_dragon_emperor_tag_added_once():
@@ -104,3 +152,17 @@ def test_handled_skill_book_clauses_not_translated():
     out = assemble_unit(u, "", LIB, (7396,))
     assert u["plugins"] == []
     assert out["clauses"] == ["技能106551：出手后，获得[连击]"]
+
+
+def test_generic_entry_keeps_duration_from_clause():
+    # 「拥有[隐身]（持续1个大回合）」按原句持续 1 个大回合，不是永久
+    u = make_unit(0, 1, 0)
+    assemble_unit(u, "拥有[隐身]（持续1个大回合）", set(), ())
+    plugin = [p["plugin"] for p in u["plugins"] if isinstance(p, dict) and p["id"] == "词条:隐身"][0]
+    assert plugin["triggers"][0]["do"][0]["duration"] == {"unit": "大回合", "left": 1}
+
+
+def test_generic_entry_with_unknown_annotation_is_unmodeled():
+    u = make_unit(0, 1, 0)
+    out = assemble_unit(u, "拥有[隐身]（持续1个大回合；若己阵使用灵初战神，则强化至持续2个大回合）", set(), ())
+    assert "隐身" in out["entries"]

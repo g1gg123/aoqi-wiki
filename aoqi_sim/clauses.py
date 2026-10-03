@@ -145,6 +145,34 @@ def _status_effect(name, arg, charges, notes, selector):
     return effect
 
 
+def make_status_effect(name, arg=None, clause=None):
+    """按状态表生成自身状态积木，供「拥有[X]」词条装配复用；生成不了时返回 None。
+
+    clause 是原句：紧跟在该词条后的括号说明（持续时间等）与前面的「N次」照子句翻译的规则读入，
+    没有说明时是永久状态；说明里有认不出的内容（例如附带阵容条件）时返回 None。
+    """
+    charges, notes = None, ()
+    if clause:
+        token = "[%s]" % (name if arg is None else "%s·%s" % (name, arg))
+        at = clause.find(token)
+        if at >= 0:
+            m = re.search(r"(\d+)次$", clause[:at])
+            if m is not None:
+                charges = int(m.group(1))
+            m = re.match(r"（([^（）]*)）", clause[at + len(token):])
+            if m is not None:
+                try:
+                    notes = _annotations(m.group(1))
+                except _Reject:
+                    return None
+                if any(kind != "duration" for kind, _ in notes):
+                    return None              # 次数限制、消耗等不是「拥有」状态本身的属性，不猜
+    try:
+        return _status_effect(name, arg, charges, notes, "自身")
+    except _Reject:
+        return None
+
+
 def _object(obj, selector, notes):
     """一个宾语 → 积木。"""
     m = _ENTRY.match(obj)

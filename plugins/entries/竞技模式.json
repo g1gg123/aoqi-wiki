@@ -1,0 +1,21 @@
+{
+  "id": "词条:竞技模式",
+  "name": "竞技模式",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方词条",
+    "name": "竞技模式",
+    "where": "battleconfig EntryConfigXML"
+  },
+  "note": "仅在 scene.pvp 为 true 时添加[竞技专精]状态；灵初词条导出中未找到[竞技专精]的效果说明，因此不补充状态效果。",
+  "triggers": [
+    {
+      "when": "开战",
+      "if": {"scene.pvp": true},
+      "target": "自身",
+      "do": [
+        {"effect": "加状态", "name": "竞技专精"}
+      ]
+    }
+  ]
+}

@@ -102,6 +102,16 @@ def test_status_text_contains_summary_rankings_and_details():
     assert "race6984 精灵6984 [已覆盖]（处理器 race6986）" in status_text(handled)
 
 
+def test_registered_unmodeled_entries_include_reasons():
+    report = lingchu_status({"spirits": [spirit(1, legend="拥有[奇迹连打]；拥有[灵初·奇迹共缔]；拥有[最速之矛]")]},
+                            set(), set(), {})
+    assert all(item.get("reason") for item in report["entries"])
+    text = status_text(report)
+    assert "奇迹连打（未建模原因：" in text
+    assert "灵初·奇迹共缔（未建模原因：" in text
+    assert "最速之矛（未建模原因：" in text
+
+
 def test_empty_report_and_text_pattern_limit():
     report = lingchu_status({"spirits": []}, set(), set(), {})
     assert report == {"count": 0, "states": {"已覆盖": 0, "部分": 0, "未建模": 0},

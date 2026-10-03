@@ -39,6 +39,15 @@ def test_skill_id_validates_and_matches():
     assert not matches(cond, {})
 
 
+def test_scene_pvp_condition_validates_and_matches():
+    p = load_plugin(plugin(**{"if": {"scene.pvp": True}}))
+    cond = p["triggers"][0]["if"]
+    assert matches(cond, {"scene": {"pvp": True}})
+    assert not matches(cond, {"scene": {"pvp": False}})
+    with pytest.raises(PluginError, match="scene.pvp 应为 true/false"):
+        load_plugin(plugin(**{"if": {"scene.pvp": 1}}))
+
+
 @pytest.mark.parametrize("trigger, message", [
     ({"when": "开场"}, "未知时机"),
     ({"do": [{"effect": "神秘积木"}]}, "未知积木 神秘积木"),

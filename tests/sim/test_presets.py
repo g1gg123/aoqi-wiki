@@ -31,6 +31,7 @@ def test_load_presets(tmp_path):
     {"extra": 1}, {"id": ""}, {"name": 1}, {"kind": "其他"}, {"status": "其他"},
     {"note": None}, {"source": []}, {"scene": None}, {"scene": {"seed": 1}},
     {"scene": {"extra": 1}}, {"scene": {"max_rounds": 0}},
+    {"scene": {"pvp": "true"}},
     {"scene": {"plugins": {"2": []}}}, {"scene": {"handlers": {"1": ["无效"]}}},
     {"scene": {"resources": {"0": {"能量": {"value": -1}}}}},
 ])
@@ -128,3 +129,5 @@ def test_real_presets():
     handlers = set(load_scene_handlers())
     for item in data.values():
         build_scene(item, known_plugins=plugins, known_handlers=handlers)
+    assert all(data[name]["scene"]["pvp"] is True for name in ("排位赛", "经典竞技场", "传奇竞技场"))
+    assert data["光殒终章-路因加德"]["scene"].get("pvp", False) is False

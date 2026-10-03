@@ -138,7 +138,8 @@ def test_from_report_attaches_handler_and_lists_unmodeled():
     inp, _ = from_report(src, battle(), {}, entry_ids={"词条:灵初被动"}, handler_races={6982})
     me = inp["units"][0]
     assert me["handlers"] == ["handler:6982"] and me["plugins"] == ["词条:灵初被动"]
-    assert inp["sources"]["unmodeled"]["0:2102"]["entries"] == ["龙尊觉醒"]
+    assert "龙尊" in me["tags"]
+    assert inp["sources"]["unmodeled"]["0:2102"]["entries"] == []
     assert inp["sources"]["unmodeled"]["0:2102"]["clauses"] == []         # 天命技其余子句由处理器负责
 
 

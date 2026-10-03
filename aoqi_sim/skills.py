@@ -5,7 +5,7 @@ import re
 _ATTACK = re.compile(r"攻击(\d+)位精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
 _NUMBER = re.compile(r"^\d+\.(?!\d)")
 _SPLIT = re.compile(r"[；;]")
-_ENTRY = re.compile(r"\[([^\]·]+)(?:·([^\]]+))?\]")
+_ENTRY = re.compile(r"\[([^\]]+)\]")
 _PARAM = re.compile(r"^(\d+(?:\.\d+)?)(%?)$")
 
 
@@ -55,7 +55,11 @@ def parse_skill(desc):
 def entry_refs(text):
     out = []
     for m in _ENTRY.finditer(text or ""):
-        item = (m.group(1), m.group(2))
+        value = m.group(1)
+        name, sep, arg = value.partition("·")
+        if not sep or _PARAM.match(arg) is None:
+            name, arg = value, None
+        item = (name, arg)
         if item not in out:
             out.append(item)
     return out

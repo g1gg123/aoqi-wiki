@@ -14,7 +14,8 @@ TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击
            "完整回合结束", "完整回合结束后", "大回合结束")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
-              "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full")
+              "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full",
+              "scene.pvp")
 FILTERS = ("tag", "not_tag", "target.base_job")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params")
@@ -81,6 +82,8 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 %s 应为标签名" % (where, key))
         if key == "actor.hp_full" and value is not True:
             raise PluginError("%s：条件 actor.hp_full 只能写 true（自身生命等于生命上限）" % where)
+        if key == "scene.pvp" and not isinstance(value, bool):
+            raise PluginError("%s：条件 scene.pvp 应为 true/false" % where)
     target = t.get("target")
     if target is not None and target not in SELECTORS:
         raise PluginError("%s：未知选择器 %r" % (where, target))
@@ -136,6 +139,10 @@ def side_of(unit_team, binding_team):
 
 def matches(cond, ctx):
     for key, want in cond.items():
+        if key == "scene.pvp":
+            if bool((ctx.get("scene") or {}).get("pvp", False)) != want:
+                return False
+            continue
         if key == "skill.id":
             if ctx.get("skill_id") != want:
                 return False

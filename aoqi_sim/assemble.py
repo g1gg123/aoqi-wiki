@@ -2,16 +2,45 @@
 并列出未建模的子句与词条。"""
 import re
 
-from .clauses import translate_partial
+from .clauses import make_status_effect, translate_partial
 from .skills import PARAM_SCALE, entry_refs, parse_param, split_clauses
 
-_HITS = re.compile(r"\[免疫\]（持续(\d+)次受击）")
+_HITS = re.compile(r"\[免疫\][^）]*?持续(\d+)次受击")
 _DRAGON = "[龙尊觉醒]"
+_DAMAGE_REDUCTION_ALIAS = re.compile(r"^受伤降低(\d+(?:\.\d+)?%)$")
+_BLOCK_POWER = re.compile(r"(\d+)点\[格挡之力\]")
+
+# 这些词条由 Engine.begin 根据龙尊标签与极限战力统一发放权能状态。
+ENGINE_ENTRIES = frozenset(("龙尊觉醒",))
+
+# 机制需要当前插件选择器不具备的分段、动态目标或战斗队列判定，本任务保留未建模并给出原因。
+UNMODELED_ENTRIES = {
+    "奇迹连打": "需要按奇迹种类拆分超杀阶段并处理首段、末段与专属奇迹的额外效果。",
+    "灵初·奇迹共缔": "需要在首次出手或首次死亡后筛选己阵奇迹五王，并按持有者发放专属奇迹。",
+    "光之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
+    "影之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
+    "星之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
+    "灵之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
+    "炎之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
+    "危机信号": "需要按站位找到敌方目标，再依次判断并移除多个可用效果。",
+    "最速之矛": "需要读取本回合敌方同横排未出手队列、动态指定攻击目标并处理抵抗之力。",
+    "连携": "需要把连携发给极限战力最低的其他存活精灵，当前选择器不能按战力动态选目标。",
+    "免疫": "同句含有己阵使用灵初战神时延长免疫次数的队伍条件，现有词条条件无法判断己阵是否含指定精灵。",
+}
 
 
 def _attach(unit, item):
     if item not in unit["plugins"]:
         unit["plugins"].append(item)
+
+
+def _attach_inline_entry(unit, name, effect, note):
+    """把一个精确可表达的开战词条生成为内联插件。"""
+    pid = "词条:" + name
+    plugin = {"id": pid, "name": name, "status": "待验证",
+              "source": {"kind": "官方词条", "name": name}, "note": note,
+              "triggers": [{"when": "开战", "target": "自身", "do": [effect]}]}
+    _attach(unit, {"id": pid, "plugin": plugin})
 
 
 def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items_list=()):
@@ -65,24 +94,50 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
         if "免疫气势降低" in clause and "词条:免疫气势降低" in entry_ids:
             _attach(unit, "词条:免疫气势降低")
         for name, arg in entry_refs(clause):
-            pid = "词条:" + name
-            if pid not in entry_ids:
-                entries.append(name)
+            alias = _DAMAGE_REDUCTION_ALIAS.match(name)
+            if alias:
+                name, arg = "受伤降低", alias.group(1)
+            full_name = name if arg is None else "%s·%s" % (name, arg)
+            if name in ENGINE_ENTRIES:
                 continue
-            if name == "免疫":
+            if name == "格挡之力":
+                match = _BLOCK_POWER.search(clause)
+                if match is None:
+                    entries.append(full_name)
+                else:
+                    _attach_inline_entry(unit, name,
+                                         {"effect": "改计数", "name": "格挡之力", "value": int(match.group(1))},
+                                         "拥有子句直接赋予的格挡之力点数")
+                continue
+            pid = "词条:" + name
+            if pid in entry_ids and name == "免疫":
                 m = _HITS.search(clause)
                 if m is None:
-                    entries.append(name)
+                    entries.append(full_name)
                     continue
                 _attach(unit, {"id": pid, "params": {"hits": int(m.group(1))}})
-            elif arg is not None:
+                if "若己阵使用灵初战神" in clause:
+                    entries.append(full_name)
+            elif pid in entry_ids and arg is not None:
                 value = parse_param(arg)
                 if value is None:
-                    entries.append("%s·%s" % (name, arg))
+                    entries.append(full_name)
                     continue
                 _attach(unit, {"id": pid, "params": {"value": value * PARAM_SCALE.get(name, 1)}})
-            else:
+            elif pid in entry_ids:
                 _attach(unit, pid)
+            elif arg is not None:
+                effect = make_status_effect(name, arg, clause)
+                if effect is None:
+                    entries.append(full_name)
+                    continue
+                _attach_inline_entry(unit, name, effect, "按 clauses.py 状态表生成状态（持续时间与次数取原句括号说明，没有说明时永久）")
+            else:
+                effect = make_status_effect(name, None, clause)
+                if effect is None:
+                    entries.append(full_name)
+                    continue
+                _attach_inline_entry(unit, name, effect, "按 clauses.py 状态表生成状态（持续时间与次数取原句括号说明，没有说明时永久）")
     for item in translated:                      # 子句插件排在词条插件之后，同一时机先结算常驻词条
         _attach(unit, item)
     return {"clauses": clauses, "entries": entries}

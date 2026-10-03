@@ -873,7 +873,7 @@ class Engine(object):
                     continue
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
                        "params": params, "round": self.round, "kind": self.current_kind,
-                       "skill_id": self.current_skill_id}
+                       "skill_id": self.current_skill_id, "scene": self.input["scene"]}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing or not matches(trig["if"], ctx):
                         continue
