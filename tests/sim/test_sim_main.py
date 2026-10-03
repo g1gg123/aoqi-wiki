@@ -95,7 +95,8 @@ def test_bad_scene_options_without_network(tmp_path, monkeypatch, capsys):
 
 
 def test_run_writes_result_and_log(tmp_path):
-    inp = write(tmp_path / "in.json", make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]))
+    inp = write(tmp_path / "in.json", make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)],
+                                                   rules={"restraint": "off"}))
     plugins = tmp_path / "plugins"
     plugins.mkdir()
     code = app.main(["run", "--input", inp, "--plugins", str(plugins), "--out", str(tmp_path / "out")])
@@ -115,7 +116,8 @@ def test_run_rejects_bad_input_without_traceback(tmp_path, capsys):
 
 
 def test_compare_writes_report(tmp_path):
-    inp = write(tmp_path / "in.json", make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]))
+    inp = write(tmp_path / "in.json", make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)],
+                                                   rules={"restraint": "off"}))
     inspection = {"status": "found", "capture_complete": True, "battles": [{"actions": [
         {"index": 1, "kind": "skill", "skill_id": 101, "reported_round_number": 1,
          "reported_player_round_number": 1, "source": {"team_id": 0, "fighter_id": 1},

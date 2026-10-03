@@ -7,7 +7,8 @@ def battle():
     units = [make_unit(0, 1, 0, hp=10000, race_id=7218, handlers=["handler:7218"]),
              make_unit(0, 2, 1, hp=10000), make_unit(1, 9, 0, hp=10 ** 7)]
     eng = Engine(make_input(units, resources={"0": {"通灵之魂": {"value": 0}},
-                                            "1": {"通灵之魂": {"value": 9}}}), {})
+                                            "1": {"通灵之魂": {"value": 9}}},
+                            rules={"restraint": "off"}), {})
     eng.begin()
     return eng
 

@@ -2,7 +2,8 @@
 import copy
 
 from aoqi_sim.plugins import load_plugin
-from aoqi_sim.replay import replay
+from aoqi_sim.engine import Engine
+from aoqi_sim.replay import _hits, _sum_num, replay
 from tests.sim.simbuild import make_input, make_unit
 
 
@@ -158,6 +159,32 @@ def test_damage_and_vigour_differences_are_listed():
     assert c["vigour"]["differences"][0]["record"] == 2 and c["vigour"]["differences"][0]["expected"] == 0
 
 
+def test_multisegment_damage_sums_each_report_value():
+    r = rec(1, (0, 1), 101, [((1, 2), 300, 999700)])
+    r["targets"][0]["raw"]["tn"]["att_hps"] = "-100,-200"
+    eng = Engine(make_input(units()), {}, handlers={}, scene_handlers={})
+    hit = _hits(r, eng, [], "测试")[0]
+    assert _sum_num("-100,-200") == -300
+    assert hit["value"] == 300
+
+
+def _truncated_record(tn):
+    r = rec(1, (0, 1), 101)
+    r["targets"] = [{"kind": "fighter", "team_id": 1, "fighter_id": 2, "critical": False, "block": False,
+                     "raw": {"tn": tn}}]
+    return r
+
+
+def test_shield_break_and_kill_damage_are_skipped_as_lower_bounds():
+    shield = _truncated_record({"att_hps": "0", "att_shps": "-200", "ahp": 1000, "ashp": 0})
+    killed = _truncated_record({"att_hps": "-50,-50", "att_shps": "0", "ahp": 0, "ashp": 0})
+    shield_check = by_key(replay(make_input(units()), battle([shield]), {}))["damage_single"]
+    kill_check = by_key(replay(make_input(units()), battle([killed]), {}))["damage_single"]
+    assert shield_check["checked"] == kill_check["checked"] == 0
+    assert shield_check["skipped"] == {"灵盾破碎无溢出（只能当下限）": 1}
+    assert kill_check["skipped"] == {"击杀截断（只能当下限）": 1}
+
+
 def test_later_records_do_not_change_earlier_predictions():
     records = good_records()
     records[2]["targets"][0]["raw"]["tn"]["att_hps"] = "-1"
@@ -239,7 +266,7 @@ def test_kill_by_unknown_multiplier_skill_still_follows_the_report():
     out = replay(data, battle(records), {"scene.kill": p})
     assert [e["unit"] for e in out["log"] if e["type"] == "死亡"] == ["1:2"]
     assert len([e for e in out["log"] if e["type"] == "效果"]) == 2
-    assert by_key(out)["damage_single"]["skipped"] == {"其他技能": 1}
+    assert by_key(out)["damage_single"]["skipped"] == {"击杀截断（只能当下限）": 1}
 
 
 def test_missing_team_ids_are_diagnosed_without_crash():

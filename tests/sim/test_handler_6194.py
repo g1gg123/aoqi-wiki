@@ -9,7 +9,8 @@ def _battle(dragon=True, souls=0):
     owner = make_unit(0, 1, 0, race_id=6194, handlers=["handler:6194"], hp=1000)
     eng = Engine(make_input([owner, make_unit(0, 10, 1, hp=1000), make_unit(1, 9, 0, hp=10 ** 7)],
                             resources={"0": {"通灵之魂": {"value": souls, "max": None}},
-                                       "1": {"通灵之魂": {"value": souls, "max": None}}}), {})
+                                       "1": {"通灵之魂": {"value": souls, "max": None}}},
+                            rules={"restraint": "off"}), {})
     eng.halt_on_end = False                              # 逐个核对效果，不因全灭提前结束
     eng.begin()
     if dragon:                                           # 引擎按规则发放[龙尊权能]，这里只补上状态

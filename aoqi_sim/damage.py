@@ -54,17 +54,43 @@ def extract_events(battle):
             tn = (t.get("raw") or {}).get("tn") or {}
             if "att_hps" not in tn and "att_shps" not in tn:
                 continue
-            try:
-                value = -(float(tn.get("att_hps") or 0) + float(tn.get("att_shps") or 0))
-            except (TypeError, ValueError):
+            hp_damage = _sum_num(tn.get("att_hps"))
+            shield_damage = _sum_num(tn.get("att_shps"))
+            if ((tn.get("att_hps") not in (None, "") and hp_damage is None)
+                    or (tn.get("att_shps") not in (None, "") and shield_damage is None)):
                 continue
+            value = -((hp_damage or 0) + (shield_damage or 0))
+            capped = None
+            if (hp_damage == 0 and shield_damage not in (None, 0) and _num(tn.get("ashp")) == 0):
+                capped = "灵盾破碎无溢出"
+            elif hp_damage is not None and hp_damage < 0 and _num(tn.get("ahp")) == 0:
+                capped = "击杀截断"
             out.append({"index": a.get("index"), "round": a.get("reported_round_number"),
                         "skill_id": a.get("skill_id"),
                         "attacker": (src.get("team_id"), src.get("fighter_id")),
                         "target": (t.get("team_id"), t.get("fighter_id")),
                         "critical": bool(t.get("critical")), "block": bool(t.get("block")),
-                        "immunity": bool(t.get("immunity")), "actual": value})
+                        "immunity": bool(t.get("immunity")), "actual": value, "capped": capped})
     return out
+
+
+def _sum_num(value):
+    """把逗号分隔的数值逐项相加；缺失或任一项无效时返回 None。"""
+    if value is None or value == "":
+        return None
+    try:
+        return sum(float(part.strip()) for part in str(value).split(","))
+    except (TypeError, ValueError):
+        return None
+
+
+def _num(value):
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def check_events(events, units, multipliers, team_rates):
@@ -106,6 +132,8 @@ def check_events(events, units, multipliers, team_rates):
 
 
 def _skip_reason(ev, m):
+    if ev.get("capped") is not None:
+        return "%s（只能当下限）" % ev["capped"]
     if m is None:
         return "技能倍率未知或为合计伤害"
     if ev["immunity"]:

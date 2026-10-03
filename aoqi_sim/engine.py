@@ -114,6 +114,7 @@ class Engine(object):
         self.current_targets = []                 # 当前出手的目标 uid（含出手前钩子）
         self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
         self.reported_conditions = set()          # 已经报过「不支持」的（条件, 单位），避免重复刷屏
+        self.reported_restraint = set()            # 属性克制的同一原因、同一单位只报一次
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
         self.first_team = None                    # 整场的先手方（第一个大回合决定）
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
@@ -555,15 +556,46 @@ class Engine(object):
 
     def _hit(self, attack, defense, multiplier, a, t, j, random_up):
         """一段伤害：把随机增伤并入伤害提升或独立乘区，再交给 hit_damage。"""
+        restraint = self.restraint_coef(a, t)
         if self.rules["random_up_mode"] == "mul":
             value, notes = hit_damage(attack, defense, multiplier * (1 + random_up), a.mod("伤害提升"),
                                       t.mod("受伤减少"), j["critical"], j["block"], self.rules,
-                                      crit_bonus=a.mod("暴伤提升"))
+                                      crit_bonus=a.mod("暴伤提升"), restraint=restraint)
         else:
             value, notes = hit_damage(attack, defense, multiplier, a.mod("伤害提升") + random_up,
                                       t.mod("受伤减少"), j["critical"], j["block"], self.rules,
-                                      crit_bonus=a.mod("暴伤提升"))
+                                      crit_bonus=a.mod("暴伤提升"), restraint=restraint)
         return value, notes
+
+    def restraint_coef(self, a, t):
+        """返回攻方属性对受击方属性的克制系数；缺数据时按 1 并记录一次原因。"""
+        if self.rules["restraint"] == "off":
+            return 1.0
+        table = self.input["scene"]["restraint"]
+        if table is None:
+            marker = ("缺少克制表", a.uid)
+            if marker not in self.reported_restraint:
+                self.reported_restraint.add(marker)
+                self.unsupported("场景没有属性克制表，单位 %s 的属性克制按 1 计" % a.uid, "属性克制")
+            return 1.0
+        missing = [unit for unit in (a, t) if unit.spec.get("element") is None]
+        if missing:
+            for unit in missing:
+                marker = ("缺少属性", unit.uid)
+                if marker not in self.reported_restraint:
+                    self.reported_restraint.add(marker)
+                    self.unsupported("单位 %s 没有属性（element），属性克制按 1 计" % unit.uid, "属性克制")
+            return 1.0
+        row = table["coeffs"].get(a.spec["element"], {})
+        coefficient = row.get(t.spec["element"])
+        if coefficient is None:
+            marker = ("未收录属性组合", a.uid)
+            if marker not in self.reported_restraint:
+                self.reported_restraint.add(marker)
+                self.unsupported("单位 %s 对单位 %s 的属性组合（%s→%s）未收录，属性克制按 1 计" %
+                                 (a.uid, t.uid, a.spec["element"], t.spec["element"]), "属性克制")
+            return 1.0
+        return coefficient
 
     def _random_up(self, a, j):
         """本次攻击的随机增伤取值：判定注入（重放、对照）时取中值，否则按种子随机抽取。"""

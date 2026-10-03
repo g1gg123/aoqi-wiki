@@ -22,7 +22,7 @@ def duel_report(last_value=1000, critical=False):
 
 
 def run(report):
-    data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)], rules={"restraint": "off"})
     return Engine(data, {}, judge=Judge(injected=injected_judgements(report))).run()
 
 
@@ -62,7 +62,7 @@ def test_compare_rule_difference_and_count():
 
 
 def test_compare_marks_unsupported_before_difference():
-    data = make_input([make_unit(0, 1, 0, normal=None), make_unit(1, 2, 0)])
+    data = make_input([make_unit(0, 1, 0, normal=None), make_unit(1, 2, 0)], rules={"restraint": "off"})
     result = Engine(data, {}).run()
     out = compare(result, duel_report())
     assert out["first_difference"]["category"] == "不支持"

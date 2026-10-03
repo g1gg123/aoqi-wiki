@@ -8,6 +8,7 @@ from aoqi_client.swf import abc_blocks, binary_blobs
 
 ENTRY_XML = "mmo.battleconfig.data.EntryConfigXML__xmlClass"
 BUFFER_DESC_XML = "mmo.battleconfig.data.BufferDescConfigXML__xmlClass"
+RESTRAINT_XML = "mmo.battleconfig.data.RaceTypeConfigXML__xmlClass"
 
 
 class ExtractError(Exception):
@@ -99,3 +100,65 @@ def extract_entries(battleconfig_swf):
 def extract_buffer_names(battleconfig_swf):
     """状态说明表 BufferDescConfigXML 中的状态名称集合（只有名称，没有效果说明）。"""
     return {s.get("nm") for s in _xml_root(battleconfig_swf, BUFFER_DESC_XML).iter("s") if s.get("nm")}
+
+
+def extract_restraint(battleconfig_swf):
+    """战斗配置属性克制表：按进攻方属性映射受击方属性及系数。"""
+    root = _xml_root(battleconfig_swf, RESTRAINT_XML)
+    map_node = root.find("map")
+    mappings = {}
+    if map_node is not None:
+        try:
+            for item in map_node.findall("m"):
+                race_id, index = item.get("id"), int(item.get("index"))
+                if race_id is None or index < 1:
+                    raise ValueError()
+                mappings[str(int(race_id))] = index
+        except (TypeError, ValueError):
+            raise ValueError("属性克制配置的 map 项无效")
+    if not mappings:
+        raise ValueError("属性克制配置缺少 map")
+    indexes = sorted(mappings.values())
+    if indexes != list(range(1, len(mappings) + 1)):
+        raise ValueError("属性克制配置的 map 索引不连续")
+
+    race_node = root.find("race_type")
+    if race_node is None:
+        raise ValueError("属性克制配置缺少 race_type")
+    rcs_by_id = {}
+    for item in race_node.findall("s"):
+        race_id = item.get("id")
+        if race_id is None:
+            raise ValueError("属性克制配置的属性缺少 id")
+        try:
+            rcs_by_id[str(int(race_id))] = [float(value.strip()) for value in (item.get("rcs") or "").split(",")]
+        except ValueError:
+            raise ValueError("属性克制配置的 rcs 数值无效（属性 %s）" % race_id)
+    expected_length = len(mappings) + 1
+    for race_id, values in rcs_by_id.items():
+        if len(values) != expected_length:
+            raise ValueError("属性克制配置的 rcs 长度与 map 不匹配（属性 %s）" % race_id)
+    for race_id in mappings:
+        values = rcs_by_id.get(race_id)
+        if values is None:
+            raise ValueError("属性克制配置缺少属性 %s 的 rcs" % race_id)
+
+    coefficients = root.find("restraint_coefficient")
+    if coefficients is None:
+        raise ValueError("属性克制配置缺少 restraint_coefficient")
+    factors = {}
+    try:
+        for item in coefficients.findall("r"):
+            name = item.get("nm")
+            if name in ("弱效", "强效"):
+                factors[name] = float(item.get("value"))
+    except (TypeError, ValueError):
+        raise ValueError("属性克制配置的克制系数无效")
+    if "弱效" not in factors or "强效" not in factors:
+        raise ValueError("属性克制配置缺少弱效或强效系数")
+
+    coeffs = {}
+    for attacker_id in mappings:
+        values = rcs_by_id[attacker_id]
+        coeffs[attacker_id] = {target_id: values[index] for target_id, index in mappings.items()}
+    return {"coeffs": coeffs, "weak": factors["弱效"], "strong": factors["强效"]}

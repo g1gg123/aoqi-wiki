@@ -6,7 +6,7 @@ import pytest
 from aoqi_client.panel import parse_base_stats, sacred_plans
 from aoqi_sim.engine import Engine
 from aoqi_sim.inputs import (from_report, hero_entry, lineup_from_input, load_lineup, save_lineup,
-                             skill_entry, slot_from_xy)
+                             skill_entry, slot_from_xy, from_formation)
 from aoqi_sim.model import normalize_input
 from tests.client.test_panel import EQUIP_NAMES, GIFT_NAMES, PROP_NAMES, STAGE, STAR, XML
 from tests.client.test_progression import CFG, RAW
@@ -102,6 +102,7 @@ def test_from_report_builds_valid_input_with_recomputed_panel():
     assert out["heroes"]["0"]["stats"] == 25000 and out["heroes"]["1"] is None
     assert warnings == ["队 1 单位 5（单位5）没有面板，涉及它的伤害将标记为不支持"]
     assert out["sources"]["kind"] == "report"
+    assert out["scene"]["restraint"] is None and out["units"][0]["element"] is None
     # 只有「战斗效果」且未建模的养成条目记名：面板条目（属性已计入面板）与无效果条目不记
     assert out["sources"]["unmodeled"]["0:2102"] == {
         "race_id": 6982, "name": "单位2102", "clauses": [],
@@ -147,6 +148,28 @@ def test_from_report_uses_enemy_panel_override():
     panel = {"生命": 3000000, "速度": 1500, "超物攻": 900000, "超魔攻": 1, "超物防": 400000, "超魔防": 300000}
     inp, warnings = from_report(src_stub(), battle(), {}, enemy_panel_overrides={"5": panel})
     assert inp["units"][1]["panel"] == panel and inp["units"][0]["panel"] is None
+
+
+def test_from_report_carries_elements_restraint_and_stage_40130(monkeypatch):
+    import aoqi_sim.inputs as input_module
+
+    src = dict(src_stub(), restraint={"coeffs": {"21": {"22": 1.5}}, "weak": 0.8, "strong": 1.2},
+               dictionary={"6982": {"attributes": "25"}})
+    panel = {"生命": 1000000, "速度": 100, "超物攻": 1, "超魔攻": 1, "超物防": 70000, "超魔防": 80000}
+    monkeypatch.setattr(input_module, "enemy_panels", lambda *_: (
+        {5: {"panel": panel, "stage": {"双防降低定值": 30000}, "unknown_buffs": []}}, {}, []))
+    report = battle()
+    report["fighters"][0]["raw"]["attr"] = "21"
+    report["fighters"][1]["raw"]["attr"] = "22"
+    inp, _ = from_report(src, report, {}, formation_id=1)
+    assert inp["scene"]["restraint"] == src["restraint"]
+    assert [unit["element"] for unit in inp["units"]] == ["21", "22"]
+    enemy = inp["units"][1]
+    assert len(enemy["plugins"]) == 1
+    engine = Engine(inp, {}, handlers={}, scene_handlers={})
+    engine.begin()
+    assert engine.units["1:5"].stat("超物防") == 40000
+    assert engine.units["1:5"].stat("超魔防") == 50000
 
 
 def test_lineup_round_trip_and_engine_runs(tmp_path):
@@ -205,6 +228,25 @@ LINEUP = {"version": 1, "units": [{
 
 def formation_src():
     return {"dictionary": DICTIONARY, "skills": SKILLS, "cfg": CFG}
+
+
+def test_from_code_uses_dictionary_elements_and_preserves_saved_enemy_element():
+    restraint = {"coeffs": {"21": {"22": 1.5}}, "weak": 0.8, "strong": 1.2}
+    dictionary = {key: dict(item, attributes="21") for key, item in DICTIONARY.items()}
+    src = dict(formation_src(), dictionary=dictionary, restraint=restraint)
+    enemy_lineup = json.loads(json.dumps(LINEUP))
+    enemy_lineup["units"][0]["element"] = "22"
+    inp, _ = from_formation(src, CODE, ROSTER, enemy_lineup)
+    mine = next(unit for unit in inp["units"] if unit["team"] == 0)
+    enemy = next(unit for unit in inp["units"] if unit["team"] == 1)
+    assert mine["element"] == "21" and enemy["element"] == "22"
+    assert inp["scene"]["restraint"] == restraint
+
+    del enemy_lineup["units"][0]["element"]
+    enemy_lineup["units"][0]["race_id"] = 7505
+    inp, _ = from_formation(src, CODE, ROSTER, enemy_lineup)
+    enemy = next(unit for unit in inp["units"] if unit["team"] == 1)
+    assert enemy["element"] == "21"
 
 
 def test_from_formation_builds_units_relations_and_warnings():

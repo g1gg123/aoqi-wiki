@@ -23,6 +23,10 @@ def test_parse_stage_buffs_keeps_unknown_codes():
     assert parse_stage_buffs(None) == ({}, [])
 
 
+def test_parse_stage_defense_fixed_reduction():
+    assert parse_stage_buffs("40130:1:50000") == ({"双防降低定值": 50000.0}, [])
+
+
 def test_hero_and_legend_text():
     assert hero_bonus(HERO_DESC) == {"stats": 50000, "hp": 50000, "damage_up": 0.25, "damage_taken_down": 0.2}
     # 神运死令英雄技的写法：全属性不计入生命
