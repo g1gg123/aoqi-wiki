@@ -39,10 +39,11 @@ def test_from_report_scene_preset(tmp_path, monkeypatch, capsys):
     assert app.main(["from-report", "--inspection", inspection_file(tmp_path),
                      "--roster", str(tmp_path / "missing.json"), "--out", str(tmp_path / "in.json"),
                      "--cache", str(tmp_path / "临时资源"), "--preset", "神运死令-4",
-                     "--scene-plugin", "0:scene.shenyunsiling-4"]) == 0
+                     "--scene-plugin", "0:scene.shenyunsiling-4", "--affix", "1"]) == 0
     assert captured["scene"] == {"plugins": {"0": ["scene.shenyunsiling-4"],
                                              "1": ["scene.shenyunsiling-4"]},
-                                 "handlers": {"0": [], "1": []}}
+                                 "handlers": {"0": [], "1": []},
+                                 "formation_affix": {"0": 1, "1": 0}}
     output = capsys.readouterr().out
     assert "警告：原有警告" in output and "待验证" in output
 
@@ -78,9 +79,10 @@ def test_from_code_scene_file(tmp_path, monkeypatch):
                                               "status": "实战验证", "scene": {"lineup": "5+1"}})
     assert app.main(["from-code", "--code", "测试阵型", "--enemy", enemy, "--roster", roster,
                      "--out", str(tmp_path / "in.json"), "--cache", str(tmp_path / "临时资源"),
-                     "--preset", preset, "--scene-handler", "1:scene:终湮降临"]) == 0
+                     "--preset", preset, "--scene-handler", "1:scene:终湮降临", "--affix", "7"]) == 0
     assert captured["scene"] == {"lineup": "5+1", "plugins": {"0": [], "1": []},
-                                 "handlers": {"0": [], "1": ["scene:终湮降临"]}}
+                                 "handlers": {"0": [], "1": ["scene:终湮降临"]},
+                                 "formation_affix": {"0": 7, "1": 0}}
 
 
 def test_bad_scene_options_without_network(tmp_path, monkeypatch, capsys):

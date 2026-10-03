@@ -84,7 +84,7 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
 
     progressions 为 {uid: {"stargod", "astrolabe", "badge"} 三类编码}；src 没有 cfg 时当作没有养成数据。
     未建模的养成条目按「星神：<名称>（N级）」追加到该单位的 entries，与词条一起进入 sources.unmodeled。
-    敌方单位不在 progressions 里，所以不挂养成插件。
+    敌方关卡单位的养成编码来自布阵模板，与我方一样交给养成插件解码器。
     """
     codes = progressions or {}
     cfg = src.get("cfg")
@@ -134,6 +134,24 @@ def _stage_defense_plugin(uid, amount):
     }}
 
 
+ELEMENT_SKILLS = {
+    507396: {"element": "27", "text": "1.将1位精灵的属性变为神无极；2.令全阵神无极精灵获得[元素活化]，并获得[至元御寰]（持续3个大回合）"},
+    507517: {"element": "25", "text": "1.将1位精灵的属性变为神光；2.进入战斗时，令己阵所有神光精灵获得[元素活化]"},
+}
+
+
+def _element_skill_plugin(skill_id, uid, original):
+    """转换技已改写的属性由战报提供；这里只给匹配属性的敌方单位挂整场状态。"""
+    plugin_id = "元素技:%s:%s" % (skill_id, uid)
+    return {"id": plugin_id, "plugin": {
+        "id": plugin_id, "name": "元素活化", "status": "待验证",
+        "source": {"kind": "官方元素技", "skill_id": skill_id, "text": original}, "note": original,
+        "triggers": [{"when": "开战", "target": "自身", "do": [
+            {"effect": "加状态", "name": "元素活化"},
+        ]}],
+    }}
+
+
 def _scene(scene):
     sc = copy.deepcopy(DEFAULT_SCENE)
     sc.update(scene or {})
@@ -173,14 +191,26 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     敌方取布阵模板（formation_id）或用户提供的面板，都没有时为 None。战报不含契约/召唤/神使关系，
     同格多个单位按起始气势推断（见 _infer_relations）。
 
-    我方单位在 raws 中有原始记录时，顺带取记录里的极限战斗力（xzdl）与三类养成编码（星神 sgs、星轮
-    astrolabe、元魂 badge，星神按 swaps 替换后）写入单位，用于自动装配养成插件；敌方不写。
+    我方单位在 raws 中有原始记录时，取极限战斗力（xzdl）与三类养成编码；敌方单位从布阵模板取编码，
+    两方都用于自动装配养成插件。布阵元素技 507396/507517 按战报中的改后属性给敌方挂[元素活化]。
     """
     warnings = []
-    enemies = {}
+    enemies, formation_info = {}, {}
     if formation_id:
-        enemies, _, w = enemy_panels(src, formation_id)
+        enemies, formation_info, w = enemy_panels(src, formation_id)
         warnings += w
+        if not isinstance(formation_info, dict) or "transformSkill" not in formation_info:
+            formation_info = (src.get("formations") or {}).get(str(formation_id)) or {}
+    transform = formation_info.get("transformSkill") if isinstance(formation_info, dict) else None
+    transform_id = None
+    if transform not in (None, "", 0, "0"):
+        transform_text = str(transform).split("&", 1)[0].strip()
+        try:
+            transform_id = int(transform_text)
+        except ValueError:
+            warnings.append("元素技 %s 未建模" % transform_text)
+        if transform_id is not None and transform_id not in ELEMENT_SKILLS:
+            warnings.append("元素技 %s 未建模" % transform_id)
     overrides = enemy_panel_overrides or {}
     units, progressions = [], {}
     book = skill_book_from_report(src, battle)
@@ -213,6 +243,9 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             reduction = (enemies[fid].get("stage") or {}).get("双防降低定值")
             if reduction:
                 unit["plugins"].append(_stage_defense_plugin(unit["uid"], reduction))
+            element_skill = ELEMENT_SKILLS.get(transform_id)
+            if element_skill and str(unit["element"]) == element_skill["element"]:
+                unit["plugins"].append(_element_skill_plugin(transform_id, unit["uid"], element_skill["text"]))
         catalog_ids = (unit["skills"]["normal"]["id"], unit["skills"]["ultimate"]["id"])
         unit["skill_book"] = {k: v for k, v in book.get(unit["uid"], {}).items() if int(k) not in catalog_ids}
         if record is not None:
@@ -220,6 +253,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             if power_max is not None:
                 unit["power_max"] = power_max
             progressions[unit["uid"]] = _progression_codes(record)
+        elif team == 1 and fid in enemies:
+            progressions[unit["uid"]] = enemies[fid].get("codes") or {}
         units.append(unit)
     _infer_relations(units, warnings)
     unmodeled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
@@ -295,7 +330,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
     instance_choice={本体raceId: 实例ID} 可指定，指定的实例必须属于该本体（经图鉴 groupRaceId 归一），
     否则抛 ValueError。阵型代码中 sc.p（含义未确认）原样记入 sources.extra。
-    我方单位的三类养成编码（星神/星轮/元魂）取自背包记录，用于自动装配养成插件；敌方不挂。
+    我方三类养成编码（星神/星轮/元魂）取自背包记录；敌方已保存的插件保留，并按插件 ID 避免重复装配。
     """
     decoded = decode(code)
     info = race_info(src["dictionary"])

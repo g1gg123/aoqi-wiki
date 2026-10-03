@@ -23,6 +23,17 @@ from .status import Status, StatusBook
 
 MAX_EVENTS = 20000
 MAX_DEPTH = 30
+FORMATION_AFFIXES = {
+    1: (("超物攻", 0.05, "rate"),),
+    2: (("超魔攻", 0.05, "rate"),),
+    3: (("超物防", 0.10, "rate"), ("超魔防", 0.10, "rate")),
+    4: (("暴击率", 0.15, "flat"),),
+    5: (("防暴率", 0.20, "flat"),),
+    6: (("命中率", 0.20, "flat"), ("抵抗之力", 20, "power")),
+    7: (("闪避率", 0.20, "flat"), ("强化之力", 50, "power")),
+    8: (("破击率", 0.20, "flat"),),
+    9: (("格挡率", 0.20, "flat"),),
+}
 
 
 class SimulationError(RuntimeError):
@@ -42,7 +53,7 @@ class UnitState(object):
         self.spec = spec
         self.uid, self.team, self.slot = spec["uid"], spec["team"], spec["slot"]
         self.tags = set(spec["tags"])
-        self.panel = spec["panel"] or {}
+        self.panel = dict(spec["panel"] or {})
         self.flat = defaultdict(float)
         self.rate = defaultdict(float)
         init = spec["initial"]
@@ -110,6 +121,7 @@ class Engine(object):
         self._in_start = False                    # 正在执行开战钩子（见 _snapshot_hold）
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
+        self.current_vigour_before = None         # 当前这次出手开始时的气势，额外出手各自重新记录
         self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
         self.current_targets = []                 # 当前出手的目标 uid（含出手前钩子）
         self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
@@ -138,6 +150,7 @@ class Engine(object):
         self.depth = 0
         self.log = []
         self.unsupported_list = []
+        self._formation_affix_applied = False
 
     def _bind(self, plugins):
         """绑定插件：返回 [(插件, 阵营, 持有者 uid 或 None, 参数)]。
@@ -241,7 +254,9 @@ class Engine(object):
 
     def begin(self):
         self._emit({"type": "开战"})
+        self._apply_formation_affixes()
         self._refill_powers()
+        # 按养成面板判断，不含关卡与阵型加成（同类的防暴率≥200% 规则已核对：关卡加成不计入）
         self.crit_threshold_units = {u.uid for u in self.units.values() if (u.panel.get("暴击率") or 0) >= 1.5}
         for team in (0, 1):
             dragons = [u for u in self.units.values() if u.team == team and "龙尊" in u.tags]
@@ -261,6 +276,30 @@ class Engine(object):
             points = math.floor(((u.panel.get("格挡率") or 0) + u.mod("格挡率")) * 600)
             if points > 0:
                 self.add_counter(u.uid, "格挡之力", points, "格挡率")
+
+    def _apply_formation_affixes(self):
+        """开战时应用双方阵型加成；力量加值落到随后恢复的阵营资源面板。"""
+        if self._formation_affix_applied:
+            return
+        affixes = self.input["scene"]["formation_affix"]
+        for team in (0, 1):
+            affix = affixes[str(team)]
+            if affix is None:
+                self.unsupported("阵营 %d 的阵型加成未提供，按无属性加成计" % team, "阵型加成")
+                continue
+            if affix == 0:
+                continue
+            for unit in self.units.values():
+                if unit.team != team:
+                    continue
+                for stat, value, mode in FORMATION_AFFIXES[affix]:
+                    if mode == "power":
+                        unit.panel[stat] = (unit.panel.get(stat) or 0) + value
+                        self._emit({"type": "效果", "effect": "属性加成", "unit": unit.uid, "key": stat,
+                                    "value": value, "mode": "flat", "source": "阵型加成"})
+                    else:
+                        self.add_bonus(unit.uid, stat, value, mode, "阵型加成")
+        self._formation_affix_applied = True
 
     def begin_round(self, n):
         """大回合开始：按存活单位建队，灵初被动回满气势，再触发钩子（钩子可以改队列）。返回先手方。"""
@@ -367,13 +406,16 @@ class Engine(object):
         extra：额外出手的类型（连击、二段连击、连携），常规出手为 None。
         """
         prev, self.acting_extra = self.acting_extra, extra
+        prev_vigour_before = self.current_vigour_before
         self.turn_actors[u.team].append(u.uid)
         try:
             return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra)
         finally:
             self.acting_extra = prev
+            self.current_vigour_before = prev_vigour_before
 
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra):
+        self.current_vigour_before = u.vigour
         self.current_kind = kind
         self.current_skill_id = skill.get("id")
         self.current_from_queue = from_queue
@@ -557,14 +599,18 @@ class Engine(object):
     def _hit(self, attack, defense, multiplier, a, t, j, random_up):
         """一段伤害：把随机增伤并入伤害提升或独立乘区，再交给 hit_damage。"""
         restraint = self.restraint_coef(a, t)
+        vigour = 1.0
+        if (self.current_kind == "ultimate" and self.rules["vigour_bonus"] == "mul"
+                and self.current_vigour_before is not None):
+            vigour = 1 + max(0, self.current_vigour_before - 100) / 100.0
         if self.rules["random_up_mode"] == "mul":
             value, notes = hit_damage(attack, defense, multiplier * (1 + random_up), a.mod("伤害提升"),
                                       t.mod("受伤减少"), j["critical"], j["block"], self.rules,
-                                      crit_bonus=a.mod("暴伤提升"), restraint=restraint)
+                                      crit_bonus=a.mod("暴伤提升"), restraint=restraint, vigour=vigour)
         else:
             value, notes = hit_damage(attack, defense, multiplier, a.mod("伤害提升") + random_up,
                                       t.mod("受伤减少"), j["critical"], j["block"], self.rules,
-                                      crit_bonus=a.mod("暴伤提升"), restraint=restraint)
+                                      crit_bonus=a.mod("暴伤提升"), restraint=restraint, vigour=vigour)
         return value, notes
 
     def restraint_coef(self, a, t):

@@ -126,6 +126,13 @@ def test_stargod_ids_attached_without_duplicating():
     assert out == {"clauses": [], "entries": []}
 
 
+def test_progression_plugin_ids_are_not_reattached_with_a_different_representation():
+    u = _unit(1)
+    u["plugins"] = [{"id": "元魂:觉醒减伤", "params": {"value": 0.05}}]
+    assemble_unit(u, "", LIB, (), ("元魂:觉醒减伤",))
+    assert u["plugins"] == [{"id": "元魂:觉醒减伤", "params": {"value": 0.05}}]
+
+
 def test_solid_defense_param_in_wan():
     lib = set(LIB) | {"词条:坚固防御"}
     u = _unit(1)

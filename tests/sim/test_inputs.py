@@ -172,6 +172,78 @@ def test_from_report_carries_elements_restraint_and_stage_40130(monkeypatch):
     assert engine.units["1:5"].stat("超魔防") == 50000
 
 
+def test_from_report_assembles_enemy_progressions_and_elements(monkeypatch):
+    import aoqi_sim.inputs as input_module
+
+    cfg = types.SimpleNamespace(
+        stargod={77: {"name": "诛敌不息", "levels": {8: {"desc": "增加攻击伤害:8%-20%", "props": "null"}}}},
+        astrolabe={},
+        badge={403: {"name": "通灵师元魂-减伤速度", "type": 1, "effect": "减伤+5%，速度+10",
+                     "props": "速度+10", "levels": {}}},
+    )
+    src = dict(src_stub(), cfg=cfg, dictionary={"6982": {"legendSkillNo": None}})
+    panel = {"生命": 1000000, "速度": 100, "超物攻": 1000, "超魔攻": 100,
+             "超物防": 700, "超魔防": 800}
+    monkeypatch.setattr(input_module, "enemy_panels", lambda *_: (
+        {5: {"panel": panel, "stage": {}, "codes": {"stargod": "77:8:77", "badge": "403:1",
+                                                          "astrolabe": ""}},
+         6: {"panel": panel, "stage": {}, "codes": {}}},
+        {"transformSkill": "507396&2:0"}, []))
+    report = battle()
+    report["fighters"][1]["raw"]["attr"] = "27"
+    second_enemy = fighter(1, 6, 0, 0, 1000000, 100713, 200713)
+    second_enemy["raw"]["attr"] = "25"
+    report["fighters"].append(second_enemy)
+    plug_params = {"星神:诛敌不息": {"params": {"min": 0.08, "max": 0.20}},
+                   "元魂:觉醒减伤": {"params": {"value": 0.05}}}
+    inp, warnings = from_report(src, report, {}, formation_id=1, plugins=plug_params)
+    enemy = inp["units"][1]
+    assert {item["id"] for item in enemy["plugins"] if isinstance(item, dict)} == {
+        "星神:诛敌不息", "元魂:觉醒减伤", "元素技:507396:1:5"}
+    assert not any(item.get("id", "").startswith("元素技:") for item in inp["units"][2]["plugins"])
+    registry = {
+        "星神:诛敌不息": {"id": "星神:诛敌不息", "name": "诛敌不息", "status": "待验证",
+                         "params": plug_params["星神:诛敌不息"]["params"], "triggers": []},
+        "元魂:觉醒减伤": {"id": "元魂:觉醒减伤", "name": "觉醒减伤", "status": "待验证",
+                         "params": {"value": 0.05}, "triggers": [
+                             {"when": "开战", "if": {}, "filter": {}, "limit": {"per_battle": 1}, "target": "自身",
+                              "do": [{"effect": "受伤减少", "value": "$value"}]}]},
+    }
+    engine = Engine(inp, registry, handlers={}, scene_handlers={})
+    engine.begin()
+    assert engine.units["1:5"].mod("受伤减少") == pytest.approx(0.15)
+    assert warnings == ["队 0 单位 2102（单位2102）没有面板，涉及它的伤害将标记为不支持"]
+
+    lineup = lineup_from_input(inp)
+    src_again = dict(src, dictionary=dict(DICTIONARY, **{"6982": {"legendSkillNo": None}}))
+    reread, _ = from_formation(src_again, CODE, ROSTER, lineup, plugins=plug_params)
+    reread_enemy = next(unit for unit in reread["units"] if unit["uid"] == "1:5")
+    assert [item["id"] for item in reread_enemy["plugins"]] == [item["id"] for item in enemy["plugins"]]
+
+
+def test_from_report_element_skill_targets_and_unknown_skill_warning(monkeypatch):
+    import aoqi_sim.inputs as input_module
+
+    panel = {"生命": 1000000, "速度": 100, "超物攻": 1000, "超魔攻": 100,
+             "超物防": 700, "超魔防": 800}
+    monkeypatch.setattr(input_module, "enemy_panels", lambda *_: (
+        {5: {"panel": panel, "stage": {}, "codes": {}}}, {"transformSkill": "507517&2:0"}, []))
+    report = battle()
+    report["fighters"][1]["raw"]["attr"] = "25"
+    inp, _ = from_report(src_stub(), report, {}, formation_id=1)
+    enemy = inp["units"][1]
+    assert [item["id"] for item in enemy["plugins"]] == ["元素技:507517:1:5"]
+    engine = Engine(inp, {}, handlers={}, scene_handlers={})
+    engine.begin()
+    assert engine.units["1:5"].mod("伤害提升") == pytest.approx(0.1)
+    assert engine.units["1:5"].mod("受伤减少") == pytest.approx(0.1)
+
+    monkeypatch.setattr(input_module, "enemy_panels", lambda *_: (
+        {5: {"panel": panel, "stage": {}, "codes": {}}}, {"transformSkill": "507096&2:0"}, []))
+    _, warnings = from_report(src_stub(), battle(), {}, formation_id=1)
+    assert "元素技 507096 未建模" in warnings
+
+
 def test_lineup_round_trip_and_engine_runs(tmp_path):
     inp, _ = from_report(src_stub(), battle(), {}, enemy_panel_overrides={})
     lineup = lineup_from_input(inp)
