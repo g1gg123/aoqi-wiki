@@ -1,0 +1,26 @@
+{
+  "id": "元魂:觉醒增伤",
+  "name": "元魂·觉醒增伤",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方元魂",
+    "name": "专属元魂觉醒增伤",
+    "where": "petbadgeservice PetBadgeConfig"
+  },
+  "note": "专属元魂觉醒（type=1，神运时代起的编号）的增伤：原文「伤害+5%，速度+10」，速度已由 props 计入面板，只实现增伤部分；数值按条目原文解析。同文案条目共用本插件（progression_catalog.SHARED_PLUGINS）。旧觉醒的 3% 属于灵初前，不装配。",
+  "params": {
+    "value": 0.05
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "伤害提升",
+          "value": "$value"
+        }
+      ]
+    }
+  ]
+}

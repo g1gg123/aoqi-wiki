@@ -164,8 +164,13 @@ def test_rule_status_marks_both_pending():
 # ---- 真实插件（plugins/ 目录）----
 
 def real(*ids):
-    """从插件目录取真实插件，保证测的是实际 JSON。"""
+    """从插件目录取真实插件，保证测的是实际 JSON。
+
+    星迹/星运时代的星灵插件已移出插件目录（灵初前的条目暂不建模），只留在测试夹具里，
+    作为「条件修正」等机制的样例继续测。
+    """
     allp = load_dir("plugins")
+    allp.update(load_dir("tests/sim/fixtures/legacy_astrolabe"))
     return {pid: allp[pid] for pid in ids}
 
 

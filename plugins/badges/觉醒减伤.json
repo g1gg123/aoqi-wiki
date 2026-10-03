@@ -1,0 +1,26 @@
+{
+  "id": "元魂:觉醒减伤",
+  "name": "元魂·觉醒减伤",
+  "status": "文档确认",
+  "source": {
+    "kind": "官方元魂",
+    "name": "专属元魂觉醒减伤",
+    "where": "petbadgeservice PetBadgeConfig"
+  },
+  "note": "专属元魂觉醒（type=1，神运时代起的编号）的减伤：原文「减伤+5%，速度+10」，速度已由 props 计入面板，只实现减伤部分；数值按条目原文解析。同文案条目共用本插件（progression_catalog.SHARED_PLUGINS）。旧觉醒的 3% 属于灵初前，不装配。",
+  "params": {
+    "value": 0.05
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "受伤减少",
+          "value": "$value"
+        }
+      ]
+    }
+  ]
+}

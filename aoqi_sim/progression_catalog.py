@@ -12,18 +12,23 @@
 """
 import re
 
-CATEGORIES = ("面板", "战斗效果", "无效果", "BOSS 专用")
+CATEGORIES = ("面板", "战斗效果", "无效果", "BOSS 专用", "灵初前")
+
+# 灵初时代以前的养成条目暂不建模（用户约定）：天迹星轮只做「星灵·」前缀（灵初时代），
+# 「星运·」是神运时代、「星迹·」是星迹时代；元魂只做专属元魂觉醒（type=1）与灵初时代的通用元魂。
+LINGCHU_STAR_PREFIX = "星灵·"
+LINGCHU_BADGE_SUFFIXES = ("夯实基础", "锤炼技巧")
+PRE_LINGCHU_REASON = "灵初时代以前的条目（星迹/星运时代星灵、旧通用元魂），暂不建模，不计入未建模的战斗效果数"
+# 灵初时代通用元魂「锤炼技巧」：文字里的「[抵抗之力]+N点」不带动词，按文字判不出纯面板，
+# 但 props 已列全全部属性（含抵抗之力、强化之力），整条按面板处理。
+PANEL_BADGE_SUFFIX = "锤炼技巧"
+# 旧专属元魂觉醒（编号 23–246，如女帝觉醒2）是「伤害/减伤+3%」，神运时代起是 5%：3% 的按灵初前处理
+OLD_AWAKEN = re.compile(r"(伤害|减伤)\+3%")
 
 # BOSS 专用星灵（克星·*）：攻击 BOSS、伤害上限与 BOSS 负面相关，本仓库的对战场景里没有 BOSS 标记，
 # 整类不做插件，也不计入未建模的战斗效果数。
 BOSS_PREFIX = "克星·"
 BOSS_REASON = "BOSS 专用（攻击 BOSS、伤害上限与 BOSS 负面相关），不计入未建模的战斗效果数"
-
-# 文字里带「但…」而 props 已经把两项都计入面板的星灵：整条按面板处理，不做插件。
-PANEL_TWINKLES = {
-    "星迹·极限速度": "速度+40 与全属性率-0.2 已由 props 计入面板（twinkleProps）",
-    "星迹·舍命暴击": "暴击率+0.6 与生命率-0.5 已由 props 计入面板（twinkleProps）",
-}
 
 # 无效果的显式名单：碎片与星元只能分解，万变金星/万变红星只是「变成任意星神」的装备位置，
 # 具体变成哪颗星神由编码的第一个数给出（见 `stargods.parse_stargods`），条目本身没有战斗意义。
@@ -167,16 +172,11 @@ def _plugin_id(source, name):
 # 同一套效果在配置里有多条条目（专属元魂按角色各一条、专属星灵按精灵各一条），文案完全相同。
 # 下面这张表把「效果原文」指向共用的规范插件，避免为每条重复写一个 JSON；条目在清单里的
 # plugin 仍然写成它自己名字对应的 ID，并靠 `shared` 指向规范插件，便于看出哪些条目共用一份实现。
-# 规范插件不存在时条目按未建模处理（几项星灵待「条件修正」机制完成后再补插件）。
 SHARED_PLUGINS = {
-    "伤害+5%，速度+10": "元魂:伤害+5%",
-    "减伤+5%，速度+10": "元魂:减伤+5%",
-    "满血时，暴击率和伤害提升20%": "星灵:星迹·诺亚",
-    "满血时，受伤减少30%，格挡率提升30%": "星灵:星迹·王者次元",
-    "满血时，受伤减少30%": "星灵:星迹·满血防御",
-    "普攻时，伤害提升20%": "星灵:星迹·普攻伤害",
-    "攻击神盾精灵时，伤害提升25%": "星灵:星运·神盾克星",
-    "首次超杀时，暴击率和伤害提升30%": "星灵:星迹·伊西多",
+    # 专属元魂觉醒的增伤/减伤（神运时代起的编号 255 以后都是 5%）：数值按条目原文解析
+    # （progression_plugins._PARSE），后半句的速度已由 props 计入面板。
+    "伤害+5%，速度+10": "元魂:觉醒增伤",
+    "减伤+5%，速度+10": "元魂:觉醒减伤",
 }
 
 
@@ -188,21 +188,7 @@ def _shared_of(effect):
 
 
 # 仍未建模的战斗效果条目 → 原因（写在清单的 reason 里，说明缺什么）。键是插件的规范 ID。
-NOT_MODELED = {
-    "星灵:星迹·时空": "改写其他技能的数值（超杀令目标降低超物防和超魔防的数值从 33% 提升至 66%），"
-                     "引擎没有改写技能数值的机制",
-    "星灵:星迹·变身伤害": "缺「变身」事件与「变身时」条件（积木「变身」仍是 PLANNED）",
-    "星灵:星迹·溅射免疫": "缺伤害类型判定（非直接伤害未建模）",
-    "星灵:星迹·王者路因加德": "缺「生命高于 15 万」条件：条件修正支持的是满血（self.hp_full）等条件，"
-                          "没有按生命阈值判定的写法",
-    "星灵:星迹·神暗黄金": "缺「生命高于 15 万」条件：条件修正支持的是满血（self.hp_full）等条件，"
-                       "没有按生命阈值判定的写法",
-    "星灵:星迹·巴兰": "缺「生命高于 15 万」条件：条件修正支持的是满血（self.hp_full）等条件，"
-                    "没有按生命阈值判定的写法",
-    "星灵:星运·出手召唤": "牵涉召唤时机（契约精灵从进入战斗时改为首次出手前召唤），引擎没有召唤时机机制",
-    "星灵:星运·强力爆发": "「攻击 3 个目标后移除」需要按命中目标数累计的移除机制；只做开战加成会整场常驻、"
-                       "高估伤害，所以整条不做",
-}
+NOT_MODELED = {}
 
 
 def _modeled(pid, plugin_ids):
@@ -276,8 +262,8 @@ def _astrolabe_entries(cfg, plugin_ids):
         core = item.get("kind") in ("核心", "连结")
         if core:
             forced = ("面板", "核心/连结只有基础属性，已计入面板")
-        elif name in PANEL_TWINKLES:
-            forced = ("面板", PANEL_TWINKLES[name])
+        elif not name.startswith(LINGCHU_STAR_PREFIX) and not name.startswith(BOSS_PREFIX):
+            forced = ("灵初前", PRE_LINGCHU_REASON)
         else:
             forced = None
         out.append(_entry("星灵", did, name,
@@ -296,7 +282,14 @@ def _badge_entries(cfg, plugin_ids):
             effect, props = lv["effect"], _props(lv.get("props"))   # 元魂：效果按最高等级
         else:                                                      # 专属元魂：效果与属性在顶层
             effect, props = item.get("effect"), _props(item.get("props"))
-        out.append(_entry("元魂", did, item.get("name") or "元魂#%s" % did, effect, props, plugin_ids))
+        name = item.get("name") or "元魂#%s" % did
+        forced = None
+        if ((item.get("type") == 0 and not name.endswith(LINGCHU_BADGE_SUFFIXES))
+                or OLD_AWAKEN.match(_text(effect))):
+            forced = ("灵初前", PRE_LINGCHU_REASON)
+        elif name.endswith(PANEL_BADGE_SUFFIX) and props:
+            forced = ("面板", "锤炼技巧的属性已由 props 计入面板")
+        out.append(_entry("元魂", did, name, effect, props, plugin_ids, forced))
     return out
 
 

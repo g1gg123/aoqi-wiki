@@ -106,7 +106,7 @@ def test_from_report_builds_valid_input_with_recomputed_panel():
     assert out["sources"]["unmodeled"]["0:2102"] == {
         "race_id": 6982, "name": "单位2102", "clauses": [],
         "entries": ["星神：气贯星河（8级）", "星神：天煞孤星（8级）",
-                    "元魂：通灵师元魂-减伤速度（专属）", "元魂：神盾·锤炼技巧（7级）"]}
+                    "元魂：通灵师元魂-减伤速度（专属）"]}
 
 
 def test_from_report_writes_power_max_and_stargods():
@@ -119,7 +119,7 @@ def test_from_report_writes_power_max_and_stargods():
     # 参数按该等级的说明取值：8 级额外获得 20 点气势
     assert me["plugins"] == [{"id": "星神:气贯星河", "params": {"gain": 20.0}}]
     assert inp["sources"]["unmodeled"]["0:2102"]["entries"] == [
-        "星神：天煞孤星（8级）", "元魂：通灵师元魂-减伤速度（专属）", "元魂：神盾·锤炼技巧（7级）"]
+        "星神：天煞孤星（8级）", "元魂：通灵师元魂-减伤速度（专属）"]
     assert "power_max" not in boss and boss["plugins"] == []          # 敌方不写
     assert normalize_input(inp)[0]["units"][0]["power_max"] == 30400   # 新增字段不影响输入校验
 

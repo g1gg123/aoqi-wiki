@@ -16,7 +16,7 @@ KNIFE = star("弑戮无赦", "增加攻击伤害:12%-30%")
 HATE = star("诛敌不息", "增加攻击伤害:8%-20%")
 PLUGINS = {"星神:弑戮无赦": {"params": {"min": 0.12, "max": 0.30}},
            "星神:诛敌不息": {"params": {"min": 0.08, "max": 0.20}},
-           "元魂:减伤+5%": {"params": {"value": 0.05}}}
+           "元魂:觉醒减伤": {"params": {"value": 0.05}}}
 
 
 def test_level_params_from_description():
@@ -54,11 +54,12 @@ def test_panel_and_no_effect_entries_not_listed():
 
 
 def test_inactive_astrolabe_item_is_skipped():
-    astrolabe = {30: {"name": "星迹·满血防御", "kind": "星灵", "basic": "", "twinkle_desc": "满血时，受伤减少30%",
+    # 合成的灵初时代星灵（「星灵·」前缀才装配，星迹/星运归灵初前）
+    astrolabe = {30: {"name": "星灵·测试", "kind": "星灵", "basic": "", "twinkle_desc": "满血时，受伤减少30%",
                       "twinkle_props": ""}}
-    plugins = {"星灵:星迹·满血防御": {"params": {"value": 0.3}}}
+    plugins = {"星灵:星灵·测试": {"params": {"value": 0.3}}}
     items, _, _ = progression_items({"astrolabe": "30:1:1"}, cfg(astrolabe=astrolabe), plugins)
-    assert items == [{"id": "星灵:星迹·满血防御", "params": {"value": 0.3}}]
+    assert items == [{"id": "星灵:星灵·测试", "params": {"value": 0.3}}]
     # 第二段是 0：未闪耀，不装配
     assert progression_items({"astrolabe": "30:1:0"}, cfg(astrolabe=astrolabe), plugins) == ([], [], [])
 
@@ -70,7 +71,7 @@ def test_exclusive_badge_second_segment_zero_is_skipped():
              403: {"name": "通灵师元魂-减伤速度", "type": 1, "effect": "减伤+5%，速度+10", "props": "速度+10",
                    "levels": {}}}
     items, _, _ = progression_items({"badge": "615:7#403:1"}, cfg(badge=badge), PLUGINS)
-    assert items == [{"id": "元魂:减伤+5%", "params": {"value": 0.05}}]
+    assert items == [{"id": "元魂:觉醒减伤", "params": {"value": 0.05}}]
     # 专属元魂第二段是 0：未激活，不装配
     assert progression_items({"badge": "615:7#403:0"}, cfg(badge=badge), PLUGINS) == ([], [], [])
 
