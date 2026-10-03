@@ -18,7 +18,16 @@ def setup_engine(points=1000, observer=None):
     assert e.statuses.has("1:2", "免疫之力")
     assert e.statuses.get("1:2", "免疫之力").duration is None
     e.add_counter("1:2", "格挡之力", points, "测试")
+    e.add_status("0:1", Status("无视格挡", "测试"), "测试")   # 免疫之力只在攻击无法格挡时触发
     return e
+
+
+def test_block_preferred_over_immune_power_when_blockable():
+    e = setup_engine()
+    e.remove_status("0:1", "无视格挡", "测试")
+    assert e.strike("0:1", "1:2", 2.0, "测试") == 500           # 格挡减半
+    assert e.counter("1:2", "格挡之力") == 800
+    assert not any(x.get("effect") == "免疫之力" for x in e.log)
 
 
 def test_immune_power_precedes_block_and_expires_after_hit():
@@ -42,10 +51,10 @@ def test_immune_power_precedes_block_and_expires_after_hit():
     assert any(x["type"] == "效果" and x.get("effect") == "免疫之力" for x in e.log)
 
 
-def test_insufficient_immune_power_uses_normal_block():
+def test_insufficient_immune_power_cannot_block_either():
     e = setup_engine(300)
-    assert e.strike("0:1", "1:2", 2.0, "测试") == 500
-    assert e.counter("1:2", "格挡之力") == 100
+    assert e.strike("0:1", "1:2", 2.0, "测试") == 1000         # 无视格挡：不格挡、不扣点
+    assert e.counter("1:2", "格挡之力") == 300
     assert not e.statuses.has("1:2", "免疫")
     assert not any(x.get("effect") == "免疫之力" for x in e.log)
 

@@ -66,6 +66,9 @@ def test_immune_power_predicts_no_block_in_replay():
     us[0]["skills"]["normal"]["multiplier"] = 2.0
     us[-1]["plugins"] = ["词条:免疫之力"]
     us[-1]["panel"]["格挡率"] = 1.0
+    ignore = {"id": "测试:无视格挡", "name": "无视格挡", "status": "待验证", "triggers": [
+        {"when": "开战", "target": "自身", "do": [{"effect": "加状态", "name": "无视格挡"}]}]}
+    us[0]["plugins"] = [{"id": ignore["id"], "plugin": ignore}]   # 免疫之力只在攻击无法格挡时触发
     r = rec(1, (0, 1), 101, [((1, 2), 0, 1000000)])
     out = replay(make_input(us), battle([r]), load_dir("plugins/entries"), handlers={})
     c = by_key(out)

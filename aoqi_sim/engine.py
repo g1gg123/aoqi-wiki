@@ -482,6 +482,8 @@ class Engine(object):
         power = self.statuses.has(a.uid, "终湮灵力")
         if power:
             j["block"] = False
+        elif self.statuses.has(a.uid, "无视格挡") and not j["injected"]:
+            j["block"] = False
         elif self.rules["block_mode"] == "power" and not j["injected"]:
             j["block"] = self.counter(t.uid, "格挡之力") >= round(multiplier * 100)
         value, notes = hit_damage(stats_a[akey], defense, multiplier, a.mod("伤害提升"), t.mod("受伤减少"),
@@ -496,14 +498,17 @@ class Engine(object):
         if not t.alive:
             return None
         power = self.statuses.has(actor_uid, "终湮灵力")
+        # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]只在这种情况下把格挡之力换成免疫（见 RULE_STATUS「免疫之力」）
+        no_block = self.statuses.has(actor_uid, "无视格挡") and not power
         immune = False
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
             value, notes, kind, j = None, [], None, None
         else:
             value, notes, kind, j = self._predict(a, t, multiplier, source, judgment)
-            # 免疫之力先于格挡耗点，并在本段免疫伤害检查前获得状态。
+            # 免疫之力：攻击无法格挡时消耗倍率×200 点换本段免疫，在本段免疫伤害检查前获得状态。
+            # 刷关战报中带免疫之力且格挡之力充足的女帝只出现格挡、从未出现免疫，所以能格挡时不触发。
             immune_cost = round(multiplier * 200)
-            if (self.statuses.has(target_uid, "免疫之力") and not power
+            if (no_block and self.statuses.has(target_uid, "免疫之力")
                     and self.counter(target_uid, "格挡之力") >= immune_cost):
                 immune = True
                 self.add_counter(target_uid, "格挡之力", -immune_cost, "免疫之力")
@@ -511,8 +516,8 @@ class Engine(object):
                                                   duration={"unit": "受击", "left": 1}), "免疫之力")
                 self._emit({"type": "效果", "effect": "免疫之力", "unit": target_uid,
                             "cost": immune_cost, "source": "免疫之力"})
-                if j is not None and not j["injected"]:
-                    j["block"] = False
+            if no_block and j is not None and not j["injected"]:
+                j["block"] = False
             if value is not None:
                 fixed = self.statuses.get(actor_uid, "固伤提升")
                 if fixed is not None:            # 固伤提升：伤害增加「攻击倍率 × ARG」
@@ -550,8 +555,9 @@ class Engine(object):
         cost = round(multiplier * 100) if multiplier is not None else None
         if self.block_observer is not None and j["injected"]:
             reported = judgment if judgment is not None else j
-            self.block_observer(a, t, cost, points, reported["block"], power, immune)
-        if self.rules["block_mode"] == "power" and not power and not immune and cost is not None and j["block"]:
+            self.block_observer(a, t, cost, points, reported["block"], power, immune or no_block)
+        if (self.rules["block_mode"] == "power" and not power and not immune and not no_block
+                and cost is not None and j["block"]):
             n = min(points, cost) if j["injected"] else cost
             self.add_counter(target_uid, "格挡之力", -n, "格挡")
         if power:

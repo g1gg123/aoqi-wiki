@@ -139,3 +139,31 @@ def test_after_action_vigour_survives_ultimate_reset():
 def test_solid_defense_scaled_to_points():
     t = only(tr("进入战斗时，获得[坚固防御·30]", "legend"))
     assert t["do"][0]["params"] == {"value": 300000.0}
+
+
+def test_partial_translation_keeps_known_parts():
+    from aoqi_sim.clauses import translate_partial
+    clause = "出手后，获得1100点[格挡之力]，并获得[集中·全体]（受到攻击后，若没有触发格挡或免疫，则移除[集中·全体]）"
+    p, rest = translate_partial(clause, "normal", "x", skill_id=106983)
+    assert p["triggers"][0]["do"] == [{"effect": "改计数", "name": "格挡之力", "value": 1100}]
+    assert p["triggers"][0]["if"] == {"actor.is_owner": True, "skill.id": 106983}
+    assert rest == ["并获得[集中·全体]（受到攻击后，若没有触发格挡或免疫，则移除[集中·全体]）"]
+    p, rest = translate_partial("出手前，获得200点[格挡之力]与1次[暴击蓄力·300%]", "normal", "x", skill_id=1)
+    assert p["triggers"][0]["do"] == [{"effect": "改计数", "name": "格挡之力", "value": 200}]
+    assert rest == ["1次[暴击蓄力·300%]"]
+
+
+@pytest.mark.parametrize("clause", [
+    "出手前，若攻击神盾精灵，则获得[战意激增·450%]，否则获得[二段连击]",      # 整体条件
+    "出手后，获得[连击]，获得[暴击蓄力·50%]（可触发3次）",                    # 丢掉的部分带次数限制
+    "出手后，获得[暴击蓄力·50%]",                                             # 没有可翻译的部分
+])
+def test_partial_translation_rejects_whole(clause):
+    from aoqi_sim.clauses import translate_partial
+    assert translate_partial(clause, "ultimate", "x") == (None, [clause])
+
+
+def test_partial_translation_same_as_translate_when_complete():
+    from aoqi_sim.clauses import translate_partial
+    p, rest = translate_partial("出手后，获得[连击]", "ultimate", "子句:1:ultimate:1")
+    assert rest == [] and p == tr("出手后，获得[连击]")

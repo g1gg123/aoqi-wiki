@@ -2,7 +2,7 @@
 并列出未建模的子句与词条。"""
 import re
 
-from .clauses import translate
+from .clauses import translate_partial
 from .skills import PARAM_SCALE, entry_refs, parse_param, split_clauses
 
 _HITS = re.compile(r"\[免疫\]（持续(\d+)次受击）")
@@ -35,9 +35,10 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, stargod_ids=()):
         """能翻译的子句挂内联插件；有专属处理器的单位不翻译（处理器可能已实现同一句，避免重复生效）。"""
         if not handled:
             pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
-            plugin = translate(clause, source, pid)
+            plugin, rest = translate_partial(clause, source, pid)
             if plugin is not None:
                 translated.append({"id": pid, "plugin": plugin})
+                clauses.extend("%s：%s（部分未翻译）" % (label, x) for x in rest)
                 return
         clauses.append("%s：%s" % (label, clause))
 
@@ -48,9 +49,11 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, stargod_ids=()):
         for n, clause in enumerate(entry.get("clauses") or [], 1):
             if not handled:
                 pid = "子句:%s:%s:%d" % (unit.get("race_id"), entry["id"], n)
-                plugin = translate(clause, entry.get("kind_hint") or "normal", pid, skill_id=entry["id"])
+                plugin, rest = translate_partial(clause, entry.get("kind_hint") or "normal", pid,
+                                                 skill_id=entry["id"])
                 if plugin is not None:
                     translated.append({"id": pid, "plugin": plugin})
+                    clauses.extend("技能%s：%s（部分未翻译）" % (entry["id"], x) for x in rest)
                     continue
             clauses.append("技能%s：%s" % (entry["id"], clause))
     for n, clause in enumerate(split_clauses(legend_desc), 1):

@@ -169,7 +169,7 @@ def _object(obj, selector, notes):
     raise _Reject(obj)
 
 
-def _segment(seg, timing):
+def _segment(seg, timing, leftovers=None):
     """一个动作片段（逗号分隔）→ (选择器, 积木列表, 触发限制列表)。"""
     seg = seg.strip()
     if seg.startswith("并"):
@@ -191,8 +191,17 @@ def _segment(seg, timing):
         for paren in _PAREN.findall(part):
             notes += _annotations(paren)
         obj = _PAREN.sub("", part).strip()
+        try:
+            effect = _object(obj, selector, notes)
+        except _Reject:
+            if leftovers is None:
+                raise
+            leftovers.append(part.strip())       # 部分翻译：这个宾语留作未建模
+            continue
         limits += [v for k, v in notes if k == "limit"]
-        effects.append(_object(obj, selector, notes))
+        effects.append(effect)
+    if not effects:
+        raise _Reject("片段内没有可翻译的宾语")
     # 片段末尾的括号说明属于片段内全部宾语（如「获得[A]与[B]（持续1个大回合）」）已随最后一个宾语处理；
     # 前面的宾语没有带说明时，状态持续时间不确定，拒绝翻译
     if len(effects) > 1:
@@ -201,6 +210,31 @@ def _segment(seg, timing):
             if e["effect"] == "加状态" and last["effect"] == "加状态" and e.get("duration") != last.get("duration"):
                 raise _Reject("并列状态的持续时间不明确")
     return selector, effects, limits
+
+
+# 部分翻译只在正文（去掉括号说明后）没有整体条件时进行：条件会约束全部动作，丢掉一部分就改变了含义
+_WHOLE_CONDITIONS = re.compile(r"若|则|概率|根据|每|否则|直到|期间")
+
+
+def translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None):
+    """能翻译的片段与宾语组成插件，不认识的留下：返回 (插件或 None, [未翻译的片段原文])。
+
+    片段（逗号分隔）或并列宾语（与、和）不认识时单独留下，其余照常翻译；
+    时机、整体条件或次数限制不明确时整条不翻译，返回 (None, [原文])。
+    """
+    if _WHOLE_CONDITIONS.search(_PAREN.sub("", clause)):
+        plugin = translate(clause, source, plugin_id, origin, skill_id=skill_id)
+        return plugin, ([] if plugin is not None else [clause])
+    leftovers = []
+    try:
+        plugin = _translate(clause, source, plugin_id, origin, skill_id, leftovers)
+    except _Reject:
+        return None, [clause]
+    if any("可触发" in x for x in leftovers):    # 次数限制可能约束整条：丢掉它会让留下的部分不限次数
+        return None, [clause]
+    if leftovers:
+        plugin["note"] += "；部分翻译，未翻译：%s" % "；".join(leftovers)
+    return plugin, leftovers
 
 
 def translate(clause, source, plugin_id, origin=None, *, skill_id=None):
@@ -215,7 +249,7 @@ def translate(clause, source, plugin_id, origin=None, *, skill_id=None):
         return None
 
 
-def _translate(clause, source, plugin_id, origin, skill_id):
+def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
     text = clause.strip()
     if "\n" in text or "：" in text:
         raise _Reject("多段子句")
@@ -245,7 +279,13 @@ def _translate(clause, source, plugin_id, origin, skill_id):
     triggers = []
     limits, bare = [], 0
     for seg in _split_top(body, "，"):
-        selector, effects, seg_limits = _segment(seg, when)
+        try:
+            selector, effects, seg_limits = _segment(seg, when, leftovers)
+        except _Reject:
+            if leftovers is None:
+                raise
+            leftovers.append(seg.strip())
+            continue
         limits += seg_limits
         bare += not seg_limits
         if triggers and triggers[-1]["target"] == selector:
