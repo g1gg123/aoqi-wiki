@@ -129,3 +129,11 @@ def test_compare_declares_checked_and_unchecked_fields():
     for key in ("回合号", "气势", "护盾", "死亡"):
         assert any(key in x for x in out["unchecked_fields"]), key
     assert any("没有伤害字段" in x for x in out["unchecked_fields"])
+
+
+def test_report_actions_sums_multi_segment_damage():
+    from aoqi_sim.compare import report_actions
+    battle = {"actions": [{"kind": "skill", "source": {"team_id": 0, "fighter_id": 1}, "skill_id": 1,
+                           "targets": [{"team_id": 1, "fighter_id": 2, "raw": {"tn": {
+                               "att_hps": "0,0,-410313,-423982", "att_shps": "-5"}}}]}]}
+    assert report_actions(battle)[0]["hits"][0]["value"] == 834300

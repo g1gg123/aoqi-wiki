@@ -9,6 +9,11 @@ CHECKED_FIELDS = ["出手者", "技能", "全部直接伤害目标（按记录�
 UNCHECKED_FIELDS = ["大回合号与本方回合序号", "气势", "护盾状态", "死亡", "状态与增益", "没有伤害字段的目标记录"]
 
 
+def _total(v):
+    """战报伤害字段：单个数值，或多段伤害的逗号分隔列表（如 "0,0,-410313,-423982"），取合计。"""
+    return sum(float(x) for x in str(v).split(",") if x.strip()) if v not in (None, "") else 0.0
+
+
 def report_actions(battle):
     """战报中的精灵出手（不含虚拟代表事件）及其直接伤害（att_hps + att_shps）。"""
     out = []
@@ -21,7 +26,7 @@ def report_actions(battle):
             tn = (t.get("raw") or {}).get("tn") or {}
             if "att_hps" not in tn and "att_shps" not in tn:
                 continue
-            value = -(float(tn.get("att_hps") or 0) + float(tn.get("att_shps") or 0))
+            value = -(_total(tn.get("att_hps")) + _total(tn.get("att_shps")))
             hits.append({"target": uid_of(t["team_id"], t["fighter_id"]), "value": int(round(value)),
                          "critical": bool(t.get("critical")), "block": bool(t.get("block"))})
         out.append({"index": a.get("index"), "actor": uid_of(src["team_id"], src["fighter_id"]),
