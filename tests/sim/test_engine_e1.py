@@ -42,14 +42,14 @@ def test_handler_add_bonus():
 def test_instant_kill_adds_fixed_damage_and_consumes(params, expected):
     engine = duel()
     engine.add_status("0:1", Status("瞬杀", "测试", charges=1, params=params), "测试")
-    engine.add_status("0:1", Status("固伤提升", "测试", params={"value": 50}), "测试")
+    engine.add_status("0:1", Status("固伤提升", "测试", params={"value": 0.5}), "测试")   # 200 × 0.5 = 100
     assert engine.strike("0:1", "1:2", 2, "测试") == expected
     assert not engine.statuses.has("0:1", "瞬杀")
     assert any("瞬杀" in note for note in engine.log[-1]["notes"])
     assert engine.strike("0:1", "1:2", 2, "测试") == 1100
 
 
-@pytest.mark.parametrize("reduction, expected", [(100, 800), (1000, 0)])
+@pytest.mark.parametrize("reduction, expected", [(1, 800), (10, 0)])      # 降低 200 × ARG
 def test_fixed_damage_reduction_floors_at_zero(reduction, expected):
     engine = duel()
     engine.add_status("1:2", Status("固伤降低", "测试", params={"value": reduction}), "测试")
@@ -60,7 +60,7 @@ def test_fixed_damage_reduction_floors_at_zero(reduction, expected):
 def test_immunity_is_last_after_instant_kill_and_reduction():
     engine = duel()
     engine.add_status("0:1", Status("瞬杀", "测试", charges=1, params={"value": 2000}), "测试")
-    engine.add_status("1:2", Status("固伤降低", "测试", params={"value": 100}), "测试")
+    engine.add_status("1:2", Status("固伤降低", "测试", params={"value": 1}), "测试")
     engine.add_status("1:2", Status("免疫", "测试"), "测试")
     assert engine.strike("0:1", "1:2", 2, "测试") == 0
     assert not engine.statuses.has("0:1", "瞬杀")
@@ -70,7 +70,7 @@ def test_immunity_is_last_after_instant_kill_and_reduction():
 def test_instant_kill_then_reduction_and_consumes_one_charge():
     engine = duel()
     engine.add_status("0:1", Status("瞬杀", "测试", charges=2, params={"value": 2000}), "测试")
-    engine.add_status("1:2", Status("固伤降低", "测试", params={"value": 100}), "测试")
+    engine.add_status("1:2", Status("固伤降低", "测试", params={"value": 1}), "测试")
     assert engine.strike("0:1", "1:2", 2, "测试") == 1000 + 2000 - 200
     assert engine.statuses.get("0:1", "瞬杀").charges == 1
 

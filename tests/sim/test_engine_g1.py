@@ -124,7 +124,7 @@ def test_solid_defense_fixed(value, expected):
 
 def test_solid_defense_after_fixed_reduction_before_immunity():
     engine = duel()
-    for name, value in [('固伤降低', 100), ('坚固防御', 300)]:
+    for name, value in [('固伤降低', 1), ('坚固防御', 300)]:   # 固伤降低 200 × 1
         engine.add_status('1:2', Status(name, '测试', params={'value': value}), '测试')
     assert engine.strike('0:1', '1:2', 2, '测试') == 500
     engine.add_status('1:2', Status('免疫', '测试'), '测试')

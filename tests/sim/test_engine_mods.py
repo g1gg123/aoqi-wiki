@@ -45,7 +45,7 @@ def test_whole_damage_up_adds_multiplier_times_value():
     plain = engine(a, t).strike("0:1", "1:2", 2.0, "测试", judgment={"critical": False, "block": False})
     e = engine(a, t)
     e.add_status("0:1", Status("全伤提升", "测试", params={"value": 3000}), "测试")
-    assert e.strike("0:1", "1:2", 2.0, "测试", judgment={"critical": False, "block": False}) == plain + 6000
+    assert e.strike("0:1", "1:2", 2.0, "测试", judgment={"critical": False, "block": False}) == plain + 600000   # 200 × 3000
 
 
 def _status_plugin(cost_kind, value):
@@ -137,3 +137,13 @@ def test_unknown_base_hp_is_unsupported_and_manual_base_hp_used():
     e2 = engine(dict(u, base_hp=1000, initial={"max_hp": 9000, "hp": 9000, "vigour": 50}), make_unit(1, 2, 0))
     apply_effect(e2, {"effect": "加灵盾", "base_hp_rate": 0.6}, ["0:1"], {"params": {}}, "测试")
     assert e2.units["0:1"].shield == 600
+
+
+def test_fixed_damage_up_uses_percent_multiplier_and_ignores_block():
+    """对照战报：[固伤提升·5000] 在 200% 技能的格挡受击上正好多出 1,000,000（倍率按百分数，格挡不减半）。"""
+    a, t = make_unit(0, 1, 0), make_unit(1, 2, 0, hp=10 ** 9)
+    blocked = {"critical": False, "block": True}
+    plain = engine(a, t).strike("0:1", "1:2", 2.0, "测试", judgment=blocked)
+    e = engine(a, t)
+    e.add_status("0:1", Status("固伤提升", "测试", params={"value": 5000}), "测试")
+    assert e.strike("0:1", "1:2", 2.0, "测试", judgment=blocked) == plain + 1000000

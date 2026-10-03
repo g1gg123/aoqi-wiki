@@ -685,13 +685,16 @@ class Engine(object):
             if no_block and j is not None and not j["injected"]:
                 j["block"] = False
             if value is not None:
+                # 词条里的「攻击伤害倍率 × ARG」按百分数倍率取（200% 技能取 200）：对照战报中
+                # [固伤提升·5000] 在 200% 技能上正好多出 1,000,000，且格挡时不减半（见 RULE_STATUS「固伤与全伤」）
+                percent = multiplier * 100
                 fixed = self.statuses.get(actor_uid, "固伤提升")
-                if fixed is not None:            # 固伤提升：伤害增加「攻击倍率 × ARG」
-                    extra = multiplier * fixed.params.get("value", 0)
+                if fixed is not None:            # 固伤提升：伤害增加「攻击倍率(百分数) × ARG」
+                    extra = percent * fixed.params.get("value", 0)
                     value, notes = value + extra, list(notes) + ["固伤提升 %s" % extra]
                 whole = self.statuses.get(actor_uid, "全伤提升")
-                if whole is not None:            # 全伤提升：伤害增加「攻击倍率 × ARG」，不受暴击、格挡影响
-                    extra = multiplier * whole.params.get("value", 0)
+                if whole is not None:            # 全伤提升：伤害增加「攻击倍率(百分数) × ARG」，不受暴击、格挡影响
+                    extra = percent * whole.params.get("value", 0)
                     value, notes = value + extra, list(notes) + ["全伤提升 %s" % extra]
                 instant = self.statuses.get(actor_uid, "瞬杀")
                 if instant is not None:
@@ -700,7 +703,7 @@ class Engine(object):
                     self.consume_status(actor_uid, "瞬杀", source)
                 reduction = self.statuses.get(target_uid, "固伤降低")
                 if reduction is not None:
-                    amount = multiplier * reduction.params.get("value", 0)
+                    amount = percent * reduction.params.get("value", 0)
                     value, notes = max(0, value - amount), list(notes) + ["固伤降低 %s" % amount]
                 solid = self.statuses.get(target_uid, "坚固防御")
                 if solid is not None:
