@@ -239,6 +239,8 @@ def replay(battle_input, battle, plugins, handlers=None):
             if eng.queue.immediate:
                 side0, uid0 = eng.queue.immediate.pop(0)
                 extra_turn_first = not regular and side0 == team and uid0 == actor
+            else:
+                eng.queue.forced = None          # 非立即完整回合已消耗预测的强制回合
             eng.queue.last_side = team
             turns[team], prev_side = turn, team
             if isinstance(turn, int):

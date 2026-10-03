@@ -34,6 +34,7 @@ class TurnQueue(object):
         self.last_side = None
         self.first = 0
         self.immediate = []      # 立即开始的额外完整回合 [(阵营, uid)]，先进先出
+        self.forced = None       # 下一个非立即完整回合强制归该方
         self.extra = False       # 最近一次 take_turn 是否为额外完整回合
 
     def start_round(self, units, rule, first):
@@ -41,6 +42,7 @@ class TurnQueue(object):
         self.queues = {t: side_order([u for u in units if u.team == t], rule) for t in (0, 1)}
         self.first, self.last_side = first, None
         self.immediate = []
+        self.forced = None
 
     def append(self, side, uid):
         """大回合末的额外完整回合：追加到该方队尾。"""
@@ -55,9 +57,11 @@ class TurnQueue(object):
         self.immediate.append((side, uid))
 
     def next_side(self):
-        """下一个回合属于哪一方：有立即回合时先给它；否则先手方开始轮流，一方队列空时另一方继续；都空返回 None。"""
+        """下一个回合属于哪一方：立即回合优先，其次强制回合；否则先手方开始轮流，一方队列空时另一方继续；都空返回 None。"""
         if self.immediate:
             return self.immediate[0][0]
+        if self.forced is not None and self.queues[self.forced]:
+            return self.forced
         if self.last_side is None:
             order = (self.first, 1 - self.first)
         else:
@@ -75,9 +79,13 @@ class TurnQueue(object):
             self.last_side, self.extra = side, True
             return side, uid
         self.extra = False
+        if self.forced is not None and not self.queues[self.forced]:
+            self.forced = None
         side = self.next_side()
         if side is None:
             return None, None
+        if side == self.forced:
+            self.forced = None
         self.turns[side] += 1
         self.last_side = side
         return side, self.queues[side].pop(0)

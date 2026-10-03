@@ -310,3 +310,77 @@ def test_extra_turn_first_does_not_take_or_clear_pending_extra_actions():
     assert check["differences"] == []
     actions = [event for event in out["log"] if event["type"] == "出手"]
     assert [event["extra"] for event in actions] == [None, None, "连击"]
+
+
+def test_forced_regular_turn_matches_and_consumes_prediction():
+    def force(api, ctx):
+        if ctx["event_team"] == 0 and api.turn_number(0) == 1:
+            api.force_next_turn(0, "测试狂潮")
+    us = _modeled_units() + [make_unit(0, 4, 2)]
+    records = [rec(1, (0, 1), 101, turn=1, queues={0: [3, 4], 1: [2]}),
+               rec(2, (0, 3), 103, turn=2, queues={0: [4], 1: [2]}),
+               rec(3, (1, 2), 102, turn=1, queues={0: [4], 1: []}),
+               rec(4, (0, 4), 104, turn=3, queues={0: [], 1: []})]
+    out = replay(make_input(us), battle(records), {},
+                 handlers=_handler(**{"完整回合结束后": force}))
+    check = by_key(out)["turn_side"]
+    assert (check["checked"], check["matched"]) == (3, 3)
+    assert check["differences"] == []
+
+
+def test_replay_immediate_preserves_forced_until_regular_turn():
+    def force(api, ctx):
+        if ctx["event_team"] == 0 and api.turn_number(0) == 1:
+            api.force_next_turn(0, "测试")
+            api.grant_extra_turn(1, "1:2", "完整回合后", "测试")
+    seen = []
+    def observe(api, ctx):
+        seen.append(api._engine.queue.forced)
+    records = [rec(1, (0, 1), 101, turn=1, queues={0: [3], 1: [2]}),
+               rec(2, (1, 2), 102, turn=1, regular=False, queues={0: [3], 1: [2]}),
+               rec(3, (0, 3), 103, turn=2, queues={0: [], 1: [2]}),
+               rec(4, (1, 2), 202, turn=2, queues={0: [], 1: []})]
+    out = replay(make_input(_modeled_units()), battle(records), {},
+                 handlers=_handler(**{"完整回合结束后": force, "出手前": observe}))
+    assert seen == [None, 0, None, None]
+    assert by_key(out)["turn_side"]["differences"] == []
+
+
+def test_round_start_discards_leftover_forced_turn():
+    seen = []
+    def force(api, ctx):
+        api.force_next_turn(1, "测试")
+    def observe(api, ctx):
+        seen.append(api._engine.queue.forced)
+    records = [rec(1, (0, 1), 101, turn=1, queues={0: [3], 1: [2]}),
+               rec(2, (0, 1), 101, rnd=2, turn=2, queues={0: [3], 1: [2]})]
+    replay(make_input(_modeled_units()), battle(records), {},
+           handlers=_handler(**{"完整回合结束后": force, "出手前": observe}))
+    assert seen == [None, None]
+
+
+def test_edict_frenzy_replay_keeps_own_regular_turn_after_psychic():
+    from aoqi_sim.handlers import race_6986
+    us = [make_unit(0, 1, 0, hp=1000000, race_id=6986, tags=["龙尊"], handlers=["handler:6986"]),
+          make_unit(0, 3, 1, hp=1000000, race_id=7, handlers=["handler:7"]),
+          make_unit(1, 2, 0, hp=1000000), make_unit(1, 4, 1, hp=1000000)]
+    def prepare(api, ctx):
+        if ctx["actor"] is ctx["owner"] and api.turn_number(0) == 2:
+            api.add_counter("0:1", "战意", 7 - api.counter("0:1", "战意"), "测试")
+    def psychic(api, ctx):
+        if ctx["event_team"] == 0 and api.turn_number(0) == 3:
+            api.grant_extra_turn(0, "0:3", "完整回合后", "测试通灵")
+    hooks = _handler(**{"出手后": prepare, "完整回合结束": psychic})
+    hooks[6986] = race_6986
+    records = [rec(1, (0, 1), 101, turn=1, avg=150, queues={0: [3, 1], 1: [2, 4]}),
+               rec(2, (1, 2), 102, turn=1, queues={0: [3, 1], 1: [4]}),
+               rec(3, (0, 3), 103, turn=2, queues={0: [1], 1: [4]}),
+               rec(4, (0, 1), 201, turn=3, regular=False, avg=50, queues={0: [1], 1: [4]}),
+               rec(5, (0, 3), 203, turn=4, regular=False, avg=0, queues={0: [1], 1: [4]}),
+               rec(6, (0, 1), 101, turn=5, avg=150, queues={0: [], 1: [4]}),
+               rec(7, (1, 4), 104, turn=2, queues={0: [], 1: []})]
+    out = replay(make_input(us), battle(records), {}, handlers=hooks)
+    check = by_key(out)["turn_side"]
+    assert (check["checked"], check["matched"]) == (6, 6)
+    assert check["differences"] == []
+    assert len([e for e in out["log"] if e.get("effect") == "强制下一回合"]) == 1

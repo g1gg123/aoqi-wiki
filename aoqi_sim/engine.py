@@ -223,8 +223,9 @@ class Engine(object):
             self._tick(uid, "大回合")
 
     def end_turn(self, side):
-        """一方的一个完整回合结束：钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
+        """一方的一个完整回合结束：结束钩子 → 所有结束钩子结算后的钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
         self.fire("完整回合结束", event_team=side)
+        self.fire("完整回合结束后", event_team=side)
         for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
             if u.team == side:
                 self._tick(u.uid, "完整回合")
@@ -381,6 +382,11 @@ class Engine(object):
 
     def clear_extra(self):
         self.pending_extra = []
+
+    def force_next_turn(self, side, source):
+        """强制下一个非立即完整回合归该方；立即额外回合不消耗此效果。"""
+        self.queue.forced = side
+        self._emit({"type": "效果", "effect": "强制下一回合", "team": side, "source": source})
 
     def grant_extra_turn(self, team, uid, when, source):
         """额外完整回合：大回合初插到队首，完整回合后立即开始，大回合末追加到队尾。"""
