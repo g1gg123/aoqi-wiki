@@ -1,0 +1,13 @@
+{
+  "id": "词条:曼陀罗尖啸",
+  "name": "曼陀罗尖啸",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "曼陀罗尖啸"},
+  "note": "只实现攻击前的暴伤提升；攻击不触发格挡仍未建模",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true}, "target": "自身", "do": [
+      {"effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+       "params": {"value": 1.0}}
+    ]}
+  ]
+}

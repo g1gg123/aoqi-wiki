@@ -17,7 +17,11 @@ def test_entry_library_loads_with_prefixed_ids():
     lib = load_dir(ENTRIES)
     assert set(lib) >= {"词条:灵初被动", "词条:受伤降低", "词条:伤害提升", "词条:免疫", "词条:免疫气势降低",
                         "词条:竞技模式", "词条:生命补给", "词条:免伤"}
-    assert all(p["status"] == "文档确认" for p in lib.values())
+    assert all(lib[pid]["status"] == "文档确认" for pid in (
+        "词条:灵初被动", "词条:受伤降低", "词条:伤害提升", "词条:免疫", "词条:免疫气势降低",
+        "词条:竞技模式", "词条:生命补给", "词条:免伤"))
+    assert lib["词条:伤害降低"]["status"] == "待验证"
+    assert lib["词条:元素共鸣"]["status"] == "待验证"
 
 
 def test_damage_taken_down_param():

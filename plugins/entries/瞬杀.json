@@ -1,0 +1,13 @@
+{
+  "id": "词条:瞬杀",
+  "name": "瞬杀",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "瞬杀"},
+  "note": "复用引擎现有瞬杀固定加伤状态，每次出手前装填一次3999999点固定伤害",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true}, "target": "自身", "do": [
+      {"effect": "加状态", "name": "瞬杀", "max_stacks": 1, "charges": 1,
+       "duration": {"unit": "出手", "left": 1}, "params": {"value": 3999999}}
+    ]}
+  ]
+}

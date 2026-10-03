@@ -9,6 +9,14 @@ _HITS = re.compile(r"\[免疫\][^）]*?持续(\d+)次受击")
 _DRAGON = "[龙尊觉醒]"
 _DAMAGE_REDUCTION_ALIAS = re.compile(r"^受伤降低(\d+(?:\.\d+)?%)$")
 _BLOCK_POWER = re.compile(r"(\d+)点\[格挡之力\]")
+_SKILL_PREFIX = re.compile(r"^(?:普攻|超杀|天命)：")
+
+# 专属插件仅覆盖通用翻译器不能安全表达的少数句式；原文用于装配时精确去重。
+SPIRIT_PLUGINS = {
+    6718: [("精灵:6718:尤列尔", "天命：首次出手前，若自身暴击率≥200%，则获得[暴伤提升·200%]（持续1次出手）")],
+    6862: [("精灵:6862:正理", "超杀：出手前，根据[轮回灵力]的层数获得额外效果：\n"
+                         "2层以上：令攻击目标永久获得[受伤提升·20%]（目标可消耗33点[抵抗之力]令该效果无效）")],
+}
 
 # 这些词条由 Engine.begin 根据龙尊标签与极限战力统一发放权能状态。
 ENGINE_ENTRIES = frozenset(("龙尊觉醒",))
@@ -43,6 +51,11 @@ def _attach_inline_entry(unit, name, effect, note):
     _attach(unit, {"id": pid, "plugin": plugin})
 
 
+def _clause_text(text):
+    """去掉公开子句数据使用的技能类型前缀，用于与精灵插件原文匹配。"""
+    return _SKILL_PREFIX.sub("", (text or "").strip(), count=1)
+
+
 def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items_list=()):
     """天命技 + 词条库 + 养成插件清单 → 就地挂插件、处理器与标签，返回未建模的子句与词条。
 
@@ -68,6 +81,10 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     def take(label, source, n, clause):
         """能翻译的子句挂内联插件；有专属处理器的单位不翻译（处理器可能已实现同一句，避免重复生效）。"""
         if not handled:
+            for spirit_id, original in SPIRIT_PLUGINS.get(unit.get("race_id"), ()):
+                if _clause_text(original) == _clause_text(clause):
+                    _attach(unit, spirit_id)
+                    return
             pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
             plugin, rest = translate_partial(clause, source, pid)
             if plugin is not None:

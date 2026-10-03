@@ -12,11 +12,17 @@ from .jobs import BASE_JOBS, base_job
 
 TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
            "完整回合结束", "完整回合结束后", "大回合结束")
-SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体")
+SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "己阵神速", "己阵神攻",
+             "己阵神平衡", "己阵神盾", "敌阵所有精灵", "目标神攻", "目标非神攻", "攻击目标全体",
+             "自身契约精灵", "自身神平衡或神盾契约精灵", "自身神速或神攻契约精灵",
+             "自身及神平衡或神盾契约精灵")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full",
               "target.base_job_in", "target.base_job_not_in", "owner.status", "owner.no_status",
-              "target.status", "owner.has_contract", "scene.pvp")
+              "target.status", "owner.has_contract", "owner.crit_rate_gte", "owner.hp_rate_gte",
+              "owner.slot_in", "enemy.same_row_count_gte", "event.damage_positive", "target.status_in",
+              "owner.status_stacks_gte",
+              "scene.pvp")
 FILTERS = ("tag", "not_tag", "target.base_job")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params")
@@ -73,6 +79,20 @@ def _check_trigger(t, where, declared=()):
         if key in ("round.gte", "round.lte", "skill.id") and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 %s 应为正整数" % (where, key))
+        if key == "owner.crit_rate_gte" and not (
+                isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
+            raise PluginError("%s：条件 owner.crit_rate_gte 应为非负数" % where)
+        if key == "owner.hp_rate_gte" and not (
+                isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1):
+            raise PluginError("%s：条件 owner.hp_rate_gte 应为0到1之间的比例" % where)
+        if key == "owner.slot_in" and (not isinstance(value, list) or not value or any(
+                not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot <= 8 for slot in value)):
+            raise PluginError("%s：条件 owner.slot_in 应为0到8之间的站位列表" % where)
+        if key == "enemy.same_row_count_gte" and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 enemy.same_row_count_gte 应为正整数" % where)
+        if key == "event.damage_positive" and value is not True:
+            raise PluginError("%s：条件 event.damage_positive 只能写 true" % where)
         if key == "skill.kind" and value not in ("normal", "ultimate"):
             raise PluginError("%s：条件 skill.kind 应为 normal 或 ultimate" % where)
         if key.endswith(".side") and value not in ("己阵", "敌阵"):
@@ -81,8 +101,8 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
         if key.endswith(".tag") and not (isinstance(value, str) and value):
             raise PluginError("%s：条件 %s 应为标签名" % (where, key))
-        if key == "actor.hp_full" and value is not True:
-            raise PluginError("%s：条件 actor.hp_full 只能写 true（自身生命等于生命上限）" % where)
+        if key == "actor.hp_full" and not isinstance(value, bool):
+            raise PluginError("%s：条件 actor.hp_full 应为 true/false（自身生命是否等于生命上限）" % where)
         if key == "scene.pvp" and not isinstance(value, bool):
             raise PluginError("%s：条件 scene.pvp 应为 true/false" % where)
         if key in ("target.base_job_in", "target.base_job_not_in"):
@@ -93,6 +113,15 @@ def _check_trigger(t, where, declared=()):
         if key in ("owner.status", "owner.no_status", "target.status"):
             if not isinstance(value, str) or not value:
                 raise PluginError("%s：条件 %s 应为非空状态名" % (where, key))
+        if key == "target.status_in" and (not isinstance(value, list) or not value
+                                           or not all(isinstance(status, str) and status for status in value)):
+            raise PluginError("%s：条件 target.status_in 应为非空状态名列表" % where)
+        if key == "owner.status_stacks_gte" and not (
+                isinstance(value, dict) and set(value) == {"name", "stacks"}
+                and isinstance(value["name"], str) and value["name"]
+                and isinstance(value["stacks"], int) and not isinstance(value["stacks"], bool)
+                and value["stacks"] >= 1):
+            raise PluginError("%s：条件 owner.status_stacks_gte 应为 {name: 状态名, stacks: 正整数}" % where)
         if key == "owner.has_contract" and not isinstance(value, bool):
             raise PluginError("%s：条件 owner.has_contract 应为 true/false" % where)
     target = t.get("target")
@@ -154,6 +183,34 @@ def matches(cond, ctx, report_unsupported=None):
             if bool((ctx.get("scene") or {}).get("pvp", False)) != want:
                 return False
             continue
+        if key == "owner.crit_rate_gte":
+            owner = ctx.get("owner")
+            if owner is None or (owner.panel.get("暴击率") or 0) < want:
+                return False
+            continue
+        if key == "owner.hp_rate_gte":
+            owner = ctx.get("owner")
+            if owner is None or not owner.alive or owner.max_hp <= 0 or owner.hp / float(owner.max_hp) < want:
+                return False
+            continue
+        if key == "owner.slot_in":
+            owner = ctx.get("owner")
+            if owner is None or owner.slot not in want:
+                return False
+            continue
+        if key == "enemy.same_row_count_gte":
+            owner, units = ctx.get("owner"), ctx.get("units")
+            if owner is None or units is None:
+                return False
+            count = sum(1 for unit in units.values() if unit.alive and unit.team != owner.team
+                        and unit.slot % 3 == owner.slot % 3)   # 横排 = slot % 3（格子编号 (2-c)*3+r）
+            if count < want:
+                return False
+            continue
+        if key == "event.damage_positive":
+            if (ctx.get("event_damage") or 0) <= 0:
+                return False
+            continue
         if key == "skill.id":
             if ctx.get("skill_id") != want:
                 return False
@@ -192,6 +249,17 @@ def matches(cond, ctx, report_unsupported=None):
                 return False
             has_status = statuses.has(who.uid, want)
             if (key == "owner.no_status" and has_status) or (key != "owner.no_status" and not has_status):
+                return False
+            continue
+        if key == "target.status_in":
+            target, statuses = ctx.get("target"), ctx.get("statuses")
+            if target is None or statuses is None or not any(
+                    statuses.has(target.uid, name) for name in want):
+                return False
+            continue
+        if key == "owner.status_stacks_gte":
+            owner, statuses = ctx.get("owner"), ctx.get("statuses")
+            if owner is None or statuses is None or statuses.stacks(owner.uid, want["name"]) < want["stacks"]:
                 return False
             continue
         if key == "owner.has_contract":
@@ -238,15 +306,42 @@ def select(selector, filt, ctx, units, allow_dead=()):
     """
     if selector is None:
         return []
-    explicit = selector in ("自身", "行动者", "目标")
+    explicit = selector in ("自身", "行动者", "目标", "目标神攻", "目标非神攻")
     if selector == "自身":
         picked = [ctx.get("owner")]
     elif selector == "行动者":
         picked = [ctx.get("actor")]
     elif selector == "目标":
         picked = [ctx.get("target")]
+    elif selector in ("目标神攻", "目标非神攻"):
+        target = ctx.get("target")
+        job = base_job(target.spec.get("job")) if target is not None else None
+        if job is None:
+            picked = []
+        elif (selector == "目标神攻") == (job == "神攻"):
+            picked = [target]
+        else:
+            picked = []
+    elif selector == "攻击目标全体":
+        targets = ctx.get("targets") or ([ctx.get("target")] if ctx.get("target") is not None else [])
+        picked = [units.get(uid) if isinstance(uid, str) else uid for uid in targets]
+    elif selector in ("自身契约精灵", "自身神平衡或神盾契约精灵",
+                      "自身神速或神攻契约精灵", "自身及神平衡或神盾契约精灵"):
+        owner = ctx.get("owner")
+        allowed_jobs = None
+        include_owner = selector == "自身及神平衡或神盾契约精灵"
+        if selector in ("自身神平衡或神盾契约精灵", "自身及神平衡或神盾契约精灵"):
+            allowed_jobs = ("神平衡", "神盾")
+        elif selector == "自身神速或神攻契约精灵":
+            allowed_jobs = ("神速", "神攻")
+        picked = [owner] if include_owner else []
+        if owner is not None:
+            picked.extend(unit for unit in units.values()
+                          if (unit.spec.get("relation") or {}).get("kind") == "契约"
+                          and (unit.spec.get("relation") or {}).get("owner") == owner.uid
+                          and (allowed_jobs is None or base_job(unit.spec.get("job")) in allowed_jobs))
     else:
-        mine = selector == "己阵全体"
+        mine = selector.startswith("己阵")
         picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),
                         key=lambda u: (u.slot, u.uid))
     picked = [u for u in picked if u is not None and (u.alive or (explicit and u.uid in allow_dead))]
@@ -256,4 +351,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [u for u in picked if filt["not_tag"] not in u.tags]
     if "target.base_job" in filt:                # 官方基础职业（job 编号个位 1-4），见 jobs.base_job
         picked = [u for u in picked if base_job(u.spec.get("job")) == filt["target.base_job"]]
+    team_job = {"己阵神速": "神速", "己阵神攻": "神攻", "己阵神平衡": "神平衡", "己阵神盾": "神盾"}.get(selector)
+    if team_job is not None:
+        picked = [u for u in picked if base_job(u.spec.get("job")) == team_job]
     return [u.uid for u in picked]

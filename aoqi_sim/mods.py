@@ -18,7 +18,7 @@ MOD_KEYS = ("伤害提升", "暴伤提升", "暴击率", "命中率", "破击率
             "受伤减少", "格挡率", "防暴率", "闪避率")
 # 条件修正的 when 支持的条件；不支持的键在加载插件时报错（effects.validate_effect）
 WHEN_KEYS = ("self.hp_full", "skill.kind", "target.base_job", "multi_target", "first_ultimate",
-             "extra_action", "same_element", "same_base_job")
+             "extra_action", "same_element", "same_base_job", "restraint.outgoing", "restraint.incoming")
 WHEN_TRUE_KEYS = ("self.hp_full", "multi_target", "first_ultimate", "extra_action",
                   "same_element", "same_base_job")
 ULTIMATE_COUNTER = "本场超杀次数"        # 首次超杀（first_ultimate）用的整场计数
@@ -26,6 +26,7 @@ ULTIMATE_COUNTER = "本场超杀次数"        # 首次超杀（first_ultimate�
 # 状态名 → ((修正项, 符号), ...)
 STATUS_MODS = {
     "伤害提升": (("伤害提升", 1),),
+    "伤害降低": (("伤害提升", -1),),
     "受伤降低": (("受伤减少", 1),),
     "受伤提升": (("受伤减少", -1),),
     "暴伤提升": (("暴伤提升", 1),),
@@ -34,23 +35,30 @@ STATUS_MODS = {
     # 双防提升与元素活化不同：修正项写的是面板属性，`UnitState.stat` 按比例（rate）读入
     "双防提升": (("超物防", 1), ("超魔防", 1)),
 }
-FIXED_VALUES = {"元素活化": 0.1}              # 官方词条：伤害提升 10%，受伤减少 10%
-CAPS = {"伤害提升": 1.5, "受伤降低": 0.6, "受伤提升": 1.5}   # 官方词条说明中的上限
+# 固定状态修正值。[斗志昂扬]不在这里：它的效果是「完整回合结束后获得[伤害提升·20%]与[受伤降低·10%]」，
+# 由词条插件 plugins/entries/斗志昂扬.json 发放，状态本身不直接提供修正（否则会重复计算）
+FIXED_VALUES = {"元素活化": 0.1}
+CAPS = {"伤害提升": 1.5, "伤害降低": 0.6, "受伤降低": 0.6, "受伤提升": 1.5}   # 官方词条说明中的上限
 
 
 def status_mods(statuses):
-    """一组状态 → {修正项: 合计值}。"""
-    out = {}
+    """一组状态 → {修正项: 合计值}。同名状态（可能有多份不同数值）先按名称相加，再按词条上限截断。"""
+    per_name = {}
     for s in statuses:
         spec = STATUS_MODS.get(s.name)
         if spec is None:
             continue
-        value = FIXED_VALUES.get(s.name, s.params.get("value") or 0) * s.stacks
-        cap = CAPS.get(s.name)
+        fixed = FIXED_VALUES.get(s.name)
+        for key, sign in spec:
+            value = (fixed.get(key, 0.0) if isinstance(fixed, dict)
+                     else fixed if fixed is not None else (s.params.get("value") or 0)) * s.stacks
+            per_name[(s.name, key, sign)] = per_name.get((s.name, key, sign), 0.0) + value
+    out = {}
+    for (name, key, sign), value in per_name.items():
+        cap = CAPS.get(name)
         if cap is not None:
             value = min(value, cap)
-        for key, sign in spec:
-            out[key] = out.get(key, 0.0) + sign * value
+        out[key] = out.get(key, 0.0) + sign * value
     return out
 
 
@@ -116,6 +124,14 @@ def when_ok(engine, item, unit, ctx):
                 _report_once(engine, (key, other.uid), "单位 %s 的基础职业读不出（job=%r），条件 %s 无法判定"
                              % (other.uid, other.spec.get("job"), key), item.get("source") or "条件修正")
             ok = job == want
+        elif key == "restraint.outgoing":
+            other = ctx.get("defender") if ctx.get("attacker") is unit else None
+            ok = (other is not None and want == "neutral_or_favorable"
+                  and engine.restraint_coef(unit, other) >= 1.0)
+        elif key == "restraint.incoming":
+            other = ctx.get("attacker") if ctx.get("defender") is unit else None
+            ok = (other is not None and want == "neutral_or_unfavorable"
+                  and engine.restraint_coef(other, unit) <= 1.0)
         else:                                # same_element / same_base_job
             ok = _same_as_source(engine, item, unit, key)
         if not ok:

@@ -34,7 +34,8 @@ IMPLEMENTED = {
     "百分比伤害": {"multiplier": "number"},
     "毁灭伤害": {"value": "number"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
-              "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost"},
+              "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
+              "panel_param?": "panel_param"},
     "移除状态": {"name": "str"},
     "加灵盾": {"value?": "number", "base_hp_rate?": "number"},
     "回血": {"value?": "number", "base_hp_rate?": "number"},
@@ -110,6 +111,10 @@ def validate_effect(d, where, declared=()):
                 raise PluginError("%s：条件 skill.kind 应为 normal 或 ultimate" % where)
             if key == "target.base_job" and want not in BASE_JOBS:
                 raise PluginError("%s：条件 target.base_job 应为 %s 之一" % (where, "、".join(BASE_JOBS)))
+            if key == "restraint.outgoing" and want != "neutral_or_favorable":
+                raise PluginError("%s：条件 restraint.outgoing 应为 neutral_or_favorable" % where)
+            if key == "restraint.incoming" and want != "neutral_or_unfavorable":
+                raise PluginError("%s：条件 restraint.incoming 应为 neutral_or_unfavorable" % where)
     return dict(d)
 
 
@@ -130,6 +135,12 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为正整数" % where)
     if kind == "dict" and not isinstance(v, dict):
         raise PluginError("%s 应为对象" % where)
+    if kind == "panel_param" and not (
+            isinstance(v, dict) and set(v) == {"stat", "factor"}
+            and v["stat"] in ("暴击率", "格挡率")
+            and isinstance(v["factor"], (int, float)) and not isinstance(v["factor"], bool)
+            and v["factor"] >= 0):
+        raise PluginError("%s 应为 {stat: 暴击率/格挡率, factor: 非负数值}" % where)
     if kind == "tags" and not (isinstance(v, list) and all(t in TAGS for t in v)):
         raise PluginError("%s：标签应取自 %s" % (where, "、".join(TAGS)))
     if kind == "extra_kind" and v not in EXTRA_KINDS:
@@ -205,10 +216,19 @@ def apply_effect(engine, effect, targets, ctx, source):
                 paid = engine.pay_power(uid, cost["kind"], cost["value"], source)
                 if paid != (cost["kind"] == "强化之力"):
                     continue
+            params = dict(effect.get("params") or {})
+            panel_param = effect.get("panel_param")
+            if panel_param is not None:
+                owner = ctx.get("owner")
+                value = owner.panel.get(panel_param["stat"]) if owner is not None else None
+                if value is None:
+                    engine.unsupported("效果来源没有%s面板，无法计算状态参数" % panel_param["stat"], source)
+                    continue
+                params["value"] = math.floor(value * panel_param["factor"])
             engine.add_status(uid, Status(effect["name"], source, stacks=effect.get("stacks", 1),
                                           max_stacks=effect.get("max_stacks"), charges=effect.get("charges"),
                                           duration=effect.get("duration"), tags=effect.get("tags") or (),
-                                          params=effect.get("params")), source)
+                                          params=params), source)
     elif name == "移除状态":
         for uid in targets:
             engine.remove_status(uid, effect["name"], source)

@@ -641,6 +641,8 @@ class Engine(object):
                 self.unsupported("单位 %s 对单位 %s 的属性组合（%s→%s）未收录，属性克制按 1 计" %
                                  (a.uid, t.uid, a.spec["element"], t.spec["element"]), "属性克制")
             return 1.0
+        if coefficient < 1.0 and self.statuses.has(a.uid, "逆克制不减伤"):
+            return 1.0
         return coefficient
 
     def _random_up(self, a, j):
@@ -688,22 +690,23 @@ class Engine(object):
                 # 词条里的「攻击伤害倍率 × ARG」按百分数倍率取（200% 技能取 200）：对照战报中
                 # [固伤提升·5000] 在 200% 技能上正好多出 1,000,000，且格挡时不减半（见 RULE_STATUS「固伤与全伤」）
                 percent = multiplier * 100
-                fixed = self.statuses.get(actor_uid, "固伤提升")
-                if fixed is not None:            # 固伤提升：伤害增加「攻击倍率(百分数) × ARG」
-                    extra = percent * fixed.params.get("value", 0)
+                # 同名不同数值的固伤/全伤各自保存（status.VALUE_KEYED），这里逐份相加
+                fixed = self.statuses.get_all(actor_uid, "固伤提升")
+                if fixed:                        # 固伤提升：伤害增加「攻击倍率(百分数) × ARG」
+                    extra = percent * sum((s.params.get("value") or 0) * s.stacks for s in fixed)
                     value, notes = value + extra, list(notes) + ["固伤提升 %s" % extra]
-                whole = self.statuses.get(actor_uid, "全伤提升")
-                if whole is not None:            # 全伤提升：伤害增加「攻击倍率(百分数) × ARG」，不受暴击、格挡影响
-                    extra = percent * whole.params.get("value", 0)
+                whole = self.statuses.get_all(actor_uid, "全伤提升")
+                if whole:                        # 全伤提升：伤害增加「攻击倍率(百分数) × ARG」，不受暴击、格挡影响
+                    extra = percent * sum((s.params.get("value") or 0) * s.stacks for s in whole)
                     value, notes = value + extra, list(notes) + ["全伤提升 %s" % extra]
                 instant = self.statuses.get(actor_uid, "瞬杀")
                 if instant is not None:
                     extra = instant.params.get("value", 3999999)   # 官方词条：攻击伤害提升 3999999 点固定值
                     value, notes = value + extra, list(notes) + ["瞬杀固伤提升 %s" % extra]
                     self.consume_status(actor_uid, "瞬杀", source)
-                reduction = self.statuses.get(target_uid, "固伤降低")
-                if reduction is not None:
-                    amount = percent * reduction.params.get("value", 0)
+                reduction = self.statuses.get_all(target_uid, "固伤降低")
+                if reduction:
+                    amount = percent * sum((s.params.get("value") or 0) * s.stacks for s in reduction)
                     value, notes = max(0, value - amount), list(notes) + ["固伤降低 %s" % amount]
                 solid = self.statuses.get(target_uid, "坚固防御")
                 if solid is not None:
@@ -739,7 +742,7 @@ class Engine(object):
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
                                                  "range": ran, "damage_type": "直接"})
         self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
-        self.fire("受击后", actor=a, target=t)
+        self.fire("受击后", actor=a, target=t, event_damage=dealt)
         self._check_end()
         return value
 
@@ -949,7 +952,7 @@ class Engine(object):
         self.unsupported(message, source)
 
     # ---- 钩子与安全保护 ----
-    def fire(self, timing, actor=None, target=None, event_team=None):
+    def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None):
         if self.depth >= MAX_DEPTH:
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
         # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
@@ -963,7 +966,7 @@ class Engine(object):
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
                        "params": params, "round": self.round, "kind": self.current_kind,
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
-                       "scene": self.input["scene"]}
+                       "scene": self.input["scene"], "event_damage": event_damage}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing:
                         continue

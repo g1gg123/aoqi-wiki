@@ -128,11 +128,11 @@ def test_actor_hp_full_condition():
     assert damage_of(eng, {"critical": False, "block": False})[0] == 550
 
 
-def test_actor_hp_full_only_accepts_true():
-    with pytest.raises(PluginError, match="actor.hp_full 只能写 true"):
-        load_plugin({"id": "x", "name": "x", "status": "待验证",
-                     "triggers": [{"when": "出手前", "if": {"actor.hp_full": False}, "target": "自身",
-                                   "do": [{"effect": "伤害提升", "value": 0.1}]}]})
+def test_actor_hp_full_condition_accepts_false_for_else_branch():
+    plugin = load_plugin({"id": "x", "name": "x", "status": "待验证",
+                          "triggers": [{"when": "出手前", "if": {"actor.hp_full": False}, "target": "自身",
+                                        "do": [{"effect": "伤害提升", "value": 0.1}]}]})
+    assert plugin["triggers"][0]["if"] == {"actor.hp_full": False}
 
 
 def test_random_up_effect_validation():

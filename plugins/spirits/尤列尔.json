@@ -1,0 +1,17 @@
+{
+  "id": "精灵:6718:尤列尔",
+  "name": "寂暗神终·尤列尔",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "天命：首次出手前，若自身暴击率≥200%，则获得[暴伤提升·200%]（持续1次出手）"
+  },
+  "note": "仅实现暴击率达200%时首次出手前获得的200%暴伤提升",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true, "owner.crit_rate_gte": 2.0},
+     "target": "自身", "limit": {"per_battle": 1}, "do": [
+      {"effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+       "params": {"value": 2.0}, "duration": {"unit": "出手", "left": 1}}
+    ]}
+  ]
+}

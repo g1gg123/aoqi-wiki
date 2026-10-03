@@ -10,15 +10,23 @@
     "name": "受伤降低",
     "where": "battleconfig EntryConfigXML"
   },
-  "note": "灵初正面，受到的攻击伤害降低 ARG，上限 60%（上限尚未建模）",
+  "note": "灵初正面，受到的攻击伤害降低 ARG，上限 60%。按同名状态发放（整场、最多 1 层），与子句给的同名[受伤降低]合并而不叠加：灵初路因加德战报中薄伽丘「拥有[受伤降低·30%]」再「获得[受伤降低·30%]」时只生效一份",
   "triggers": [
     {
       "when": "开战",
       "target": "自身",
       "do": [
         {
-          "effect": "受伤减少",
-          "value": "$value"
+          "effect": "加状态",
+          "name": "受伤降低",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": "$value"
+          }
         }
       ]
     }
