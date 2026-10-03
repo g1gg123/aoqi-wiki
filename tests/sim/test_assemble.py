@@ -76,3 +76,10 @@ def test_stargod_ids_attached_without_duplicating():
     out = assemble_unit(u, "", LIB, (), ("星神:天煞孤星", "星神:气贯星河"))
     assert u["plugins"] == ["星神:天煞孤星", "星神:气贯星河"]
     assert out == {"clauses": [], "entries": []}
+
+
+def test_solid_defense_param_in_wan():
+    lib = set(LIB) | {"词条:坚固防御"}
+    u = _unit(1)
+    assemble_unit(u, "1.拥有[灵初被动]； 2.拥有[坚固防御·200]", lib, ())
+    assert {"id": "词条:坚固防御", "params": {"value": 2000000.0}} in u["plugins"]

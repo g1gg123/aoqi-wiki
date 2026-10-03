@@ -61,6 +61,10 @@ def entry_refs(text):
     return out
 
 
+# 词条参数的单位换算：[坚固防御·200] 的官方说明为「受到的攻击伤害降低200万点」
+PARAM_SCALE = {"坚固防御": 10000}
+
+
 def parse_param(s):
     m = _PARAM.match(s) if isinstance(s, str) else None
     if m is None:

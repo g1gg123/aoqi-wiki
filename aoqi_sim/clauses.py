@@ -5,7 +5,7 @@
 """
 import re
 
-from .skills import parse_param
+from .skills import PARAM_SCALE, parse_param
 
 # 「出手后」映射到引擎的「出手结算后」：基础气势（超杀清零）与「持续N次出手」的递减都在「出手后」钩子之后，
 # 技能文字里的出手后效果应在它们之后生效（与雷 race6986 的处理一致）。
@@ -38,6 +38,7 @@ _STATUSES = {
     "固伤提升": (("灵初", "正面"), "value", "num"),
     "固伤降低": (("灵初", "正面"), "value", "num"),
     "全伤提升": (("灵初", "正面"), "value", "num"),
+    "坚固防御": (("正面",), "value", "num"),
     "免疫": (("正面",), None, None),
     "隐身": (("正面",), None, None),
     "灵力枷锁": (("灵初", "负面"), None, None),
@@ -121,7 +122,7 @@ def _status_effect(name, arg, charges, notes, selector):
         value = parse_param(arg) if arg is not None else None
         if value is None or (kind == "pct" and "%" not in arg) or (kind == "num" and "%" in arg):
             raise _Reject("%s 的参数 %s" % (name, arg))
-        effect["params"] = {key: value}
+        effect["params"] = {key: value * PARAM_SCALE.get(name, 1)}
     elif arg is not None:
         raise _Reject("%s 不应带参数" % name)
     if name == "死亡复生":                       # 恢复值按效果来源计算：只翻译给自己的复生

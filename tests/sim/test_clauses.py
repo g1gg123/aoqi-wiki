@@ -96,3 +96,8 @@ def test_after_action_vigour_survives_ultimate_reset():
     assert u.vigour == 50                         # 超杀清零后再获得 50
     e.execute(u, "normal", me["skills"]["normal"])
     assert u.vigour == 100                        # 普攻 +50，子句只对超杀生效
+
+
+def test_solid_defense_scaled_to_points():
+    t = only(tr("进入战斗时，获得[坚固防御·30]", "legend"))
+    assert t["do"][0]["params"] == {"value": 300000.0}

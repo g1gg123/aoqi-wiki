@@ -1,0 +1,32 @@
+{
+  "id": "词条:坚固防御",
+  "name": "坚固防御",
+  "status": "文档确认",
+  "params": {
+    "value": null
+  },
+  "source": {
+    "kind": "官方词条",
+    "name": "坚固防御",
+    "where": "battleconfig EntryConfigXML"
+  },
+  "note": "受到的攻击伤害降低 ARG 万点（[坚固防御·200] 说明为「降低200万点」）；value 是换算后的点数，自动装配时已乘 10000",
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "坚固防御",
+          "tags": [
+            "正面"
+          ],
+          "params": {
+            "value": "$value"
+          }
+        }
+      ]
+    }
+  ]
+}

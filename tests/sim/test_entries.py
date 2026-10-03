@@ -46,3 +46,15 @@ def test_immune_entry_with_hits():
     eng.begin()
     assert eng.strike("0:1", "1:2", 1.0, "t") == 0
     assert eng.strike("0:1", "1:2", 1.0, "t") == 500
+
+
+def test_solid_defense_entry_reduces_damage():
+    lib = load_dir(ENTRIES)
+    a, t = make_unit(0, 1, 0, pa=10 ** 7), make_unit(1, 2, 0, hp=10 ** 9)
+    plain = Engine(make_input([a, t]), lib, handlers={}, scene_handlers={})
+    plain.begin()
+    base = plain.strike("0:1", "1:2", 1.0, "测试", judgment={"critical": False, "block": False})
+    t2 = make_unit(1, 2, 0, hp=10 ** 9, plugins=[{"id": "词条:坚固防御", "params": {"value": 2000000}}])
+    e = Engine(make_input([a, t2]), lib, handlers={}, scene_handlers={})
+    e.begin()
+    assert e.strike("0:1", "1:2", 1.0, "测试", judgment={"critical": False, "block": False}) == base - 2000000

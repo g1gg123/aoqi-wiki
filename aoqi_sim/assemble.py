@@ -3,7 +3,7 @@
 import re
 
 from .clauses import translate
-from .skills import entry_refs, parse_param, split_clauses
+from .skills import PARAM_SCALE, entry_refs, parse_param, split_clauses
 
 _HITS = re.compile(r"\[免疫\]（持续(\d+)次受击）")
 _DRAGON = "[龙尊觉醒]"
@@ -67,7 +67,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, stargod_ids=()):
                 if value is None:
                     entries.append("%s·%s" % (name, arg))
                     continue
-                _attach(unit, {"id": pid, "params": {"value": value}})
+                _attach(unit, {"id": pid, "params": {"value": value * PARAM_SCALE.get(name, 1)}})
             else:
                 _attach(unit, pid)
     for item in translated:                      # 子句插件排在词条插件之后，同一时机先结算常驻词条
