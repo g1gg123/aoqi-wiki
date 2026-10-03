@@ -176,7 +176,7 @@ def test_spirit_plugin_executes_crit_threshold_and_stacked_status_conditions():
 
 
 def test_official_clause_coverage_count_matches_reported_unmodeled_count():
-    data_path = Path(__file__).resolve().parents[2] / "TASK-dmgplugins-data.json"
+    data_path = Path(__file__).resolve().parent / "fixtures" / "damage_clauses.json"   # 官方公开技能文本
     data = json.loads(data_path.read_text(encoding="utf-8"))
     library = set(load_dir("plugins"))
     unmodeled = 0
