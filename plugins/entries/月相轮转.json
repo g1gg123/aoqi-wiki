@@ -1,0 +1,15 @@
+{
+  "id": "词条:月相轮转",
+  "name": "月相轮转",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "月相轮转"},
+  "note": "实现目标已有受伤降低或伤害提升时自身获得伤害提升10%；目标获得强化消除部分未建模",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true,
+                                "target.status_in": ["受伤降低", "伤害提升"]},
+     "target": "自身", "do": [
+      {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+       "params": {"value": 0.1}}
+    ]}
+  ]
+}

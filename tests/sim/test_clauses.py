@@ -73,6 +73,13 @@ def test_before_action_target_action_is_supported():
     assert t["when"] == "出手前" and t["target"] == "目标"
 
 
+def test_damage_bonus_before_attack_job_and_attack_duration():
+    trigger = only(tr("攻击神平衡、神盾精灵前，获得[固伤提升·2000]（持续1次攻击）", "legend"))
+    assert trigger["when"] == "出手前"
+    assert trigger["if"]["target.base_job_in"] == ["神平衡", "神盾"]
+    assert trigger["do"][0]["duration"] == {"unit": "出手", "left": 1}
+
+
 def test_multiple_segments_and_selectors():
     p = tr("出手后，获得50点气势，并令目标获得[受伤提升·40%]（目标可消耗88点[抵抗之力]令该效果无效）")
     assert [t["target"] for t in p["triggers"]] == ["自身", "目标"]
@@ -83,7 +90,6 @@ def test_multiple_segments_and_selectors():
 @pytest.mark.parametrize("clause", [
     "出手后，若自身拥有[连携]，则获得2点通灵之魂",            # 条件
     "出手后，获得[热血焚火]",                                # 不认识的状态
-    "出手后，获得[免疫]（持续1次攻击）",                      # 不支持的持续方式
     "出手后，令目标获得[灵力枷锁]（持续3个己阵完整回合）",      # 计数方与对象阵营不一致
     "出手后，令己阵所有精灵获得自身50%基础生命值上限的灵盾值",  # 灵盾基数是来源精灵
     "出手后，令己阵所有精灵获得1次[死亡复生·50%]",            # 复生基数是来源精灵

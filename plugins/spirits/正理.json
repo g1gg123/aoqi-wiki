@@ -1,0 +1,18 @@
+{
+  "id": "精灵:6862:正理",
+  "name": "无终轮回·正理",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "超杀：出手前，根据[轮回灵力]的层数获得额外效果：\n2层以上：令攻击目标永久获得[受伤提升·20%]（目标可消耗33点[抵抗之力]令该效果无效）"
+  },
+  "note": "仅实现[轮回灵力]达到2层时超杀出手前给目标的受伤提升；其他层数分支未描述",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true, "skill.kind": "ultimate",
+                                 "owner.status_stacks_gte": {"name": "轮回灵力", "stacks": 2}},
+     "target": "目标", "do": [
+      {"effect": "加状态", "name": "受伤提升", "tags": ["灵初", "负面"], "max_stacks": 1,
+       "params": {"value": 0.2}, "cost": {"kind": "抵抗之力", "value": 33}}
+    ]}
+  ]
+}

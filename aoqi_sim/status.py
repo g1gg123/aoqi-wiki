@@ -49,8 +49,15 @@ class Status(object):
                 "params": copy.deepcopy(self.params)}
 
 
+# 按「名称 + 数值」区分的增减伤状态：同名同值再次获得只刷新；同名不同值各自保存、各自计时，汇总时
+# 按名称相加再按词条上限截断（官方[受伤降低·30%]：「受到的攻击伤害降低30%，上限60%」；灵初路因加德
+# 战报中薄伽丘「拥有」与「获得」两份[受伤降低·30%]只生效一份）
+VALUE_KEYED = frozenset(("伤害提升", "受伤降低", "受伤提升", "伤害降低", "暴伤提升",
+                         "固伤提升", "全伤提升", "固伤降低"))
+
+
 class StatusBook(object):
-    """全部单位的状态表，同名状态每个单位只有一份。"""
+    """全部单位的状态表。同名状态每个单位只有一份；VALUE_KEYED 中的状态按「名称 + 数值」各一份。"""
 
     def __init__(self):
         self._by_unit = {}
@@ -63,6 +70,10 @@ class StatusBook(object):
             if s.name == name:
                 return s
         return None
+
+    def get_all(self, uid, name):
+        """同名的全部状态（VALUE_KEYED 的状态可能有多份不同数值）。"""
+        return [s for s in self._by_unit.get(uid, ()) if s.name == name]
 
     def has(self, uid, name):
         return self.get(uid, name) is not None
@@ -88,7 +99,11 @@ class StatusBook(object):
         rule = self._immune_by(uid, status)
         if rule is not None:
             return "immune", rule
-        old = self.get(uid, status.name)
+        if status.name in VALUE_KEYED:
+            value = status.params.get("value")
+            old = next((s for s in self.get_all(uid, status.name) if s.params.get("value") == value), None)
+        else:
+            old = self.get(uid, status.name)
         if old is None:
             self._list(uid).append(copy.deepcopy(status))
             return "added", status.name
@@ -116,10 +131,11 @@ class StatusBook(object):
         return False
 
     def remove(self, uid, name):
-        s = self.get(uid, name)
-        if s is not None:
+        """移除同名状态（VALUE_KEYED 的多份一并移除），返回第一份或 None。"""
+        found = self.get_all(uid, name)
+        for s in found:
             self._by_unit[uid].remove(s)
-        return s
+        return found[0] if found else None
 
     def tick(self, uid, unit):
         expired = []

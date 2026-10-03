@@ -10,15 +10,23 @@
     "name": "伤害提升",
     "where": "battleconfig EntryConfigXML"
   },
-  "note": "灵初正面，造成的攻击伤害提升 ARG，上限 150%（上限尚未建模）",
+  "note": "灵初正面，造成的攻击伤害提升 ARG，上限 150%。按同名状态发放（整场、最多 1 层），与子句给的同名[伤害提升]合并而不叠加（同[受伤降低]）",
   "triggers": [
     {
       "when": "开战",
       "target": "自身",
       "do": [
         {
-          "effect": "伤害提升",
-          "value": "$value"
+          "effect": "加状态",
+          "name": "伤害提升",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": "$value"
+          }
         }
       ]
     }

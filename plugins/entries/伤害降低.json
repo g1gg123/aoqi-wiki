@@ -1,0 +1,14 @@
+{
+  "id": "词条:伤害降低",
+  "name": "伤害降低",
+  "status": "待验证",
+  "params": {"value": null},
+  "source": {"kind": "官方词条", "name": "伤害降低"},
+  "note": "灵初负面：攻击方伤害提升修正减少ARG，上限60%（由状态修正汇总时截断）",
+  "triggers": [
+    {"when": "开战", "target": "自身", "do": [
+      {"effect": "加状态", "name": "伤害降低", "tags": ["灵初", "负面"], "max_stacks": 1,
+       "params": {"value": "$value"}}
+    ]}
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "id": "词条:元素共鸣",
+  "name": "元素共鸣",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "元素共鸣"},
+  "note": "按属性克制系数判定攻击增伤与受击减伤",
+  "triggers": [
+    {"when": "开战", "target": "自身", "do": [
+      {"effect": "条件修正", "key": "伤害提升", "value": 0.4,
+       "when": {"restraint.outgoing": "neutral_or_favorable"}, "unique": "元素共鸣·攻击"},
+      {"effect": "条件修正", "key": "受伤减少", "value": 0.3,
+       "when": {"restraint.incoming": "neutral_or_unfavorable"}, "unique": "元素共鸣·受击"}
+    ]}
+  ]
+}

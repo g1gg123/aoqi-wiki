@@ -1,0 +1,13 @@
+{
+  "id": "词条:焚寂之力",
+  "name": "焚寂之力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "焚寂之力"},
+  "note": "只实现出手前的暴伤提升；攻击不触发格挡仍未建模",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true}, "target": "自身", "do": [
+      {"effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+       "params": {"value": 1.0}, "duration": {"unit": "出手", "left": 1}}
+    ]}
+  ]
+}
