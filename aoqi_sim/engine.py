@@ -111,7 +111,7 @@ class Engine(object):
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
         self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
-        self.current_targets = []                 # 当前出手的目标 uid（出手前钩子触发时还没选目标）
+        self.current_targets = []                 # 当前出手的目标 uid（含出手前钩子）
         self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
         self.reported_conditions = set()          # 已经报过「不支持」的（条件, 单位），避免重复刷屏
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
@@ -375,17 +375,12 @@ class Engine(object):
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra):
         self.current_kind = kind
         self.current_skill_id = skill.get("id")
-        self.current_targets = []                 # 选目标之前先清空：出手前钩子里还取不到目标
         self.current_from_queue = from_queue
         if kind == "ultimate":
             self.unit_counters[(u.uid, "本大回合超杀次数")] += 1
             self.unit_counters[(u.uid, ULTIMATE_COUNTER)] += 1
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour,
                     "from_queue": from_queue, "extra": extra})
-        self.fire("出手前", actor=u)
-        predicted = []
-        if not u.alive:                          # 出手前钩子里被打死：不再选目标、不结算气势、不触发「出手后」
-            return predicted
         if targets is None:
             enemies = [(e.uid, e.slot) for e in self.units.values() if e.team != u.team and e.alive]
             focus = {uid for uid, slot in enemies
@@ -394,6 +389,12 @@ class Engine(object):
             tuid = pick_with_status(u.slot, enemies, focus, hidden)
             targets = [tuid] if tuid else []
         self.current_targets = list(targets)
+        target = self.units[targets[0]] if targets else None
+        # 假定：出手前先选目标；若钩子改变目标的可选性（例如获得隐身），本次不重新选，待验证。
+        self.fire("出手前", actor=u, target=target)
+        predicted = []
+        if not u.alive:                          # 出手前钩子里被打死：不结算气势、不触发「出手后」
+            return predicted
         source = "技能 %s" % skill["id"]
         # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
         # 攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
@@ -416,7 +417,6 @@ class Engine(object):
         finally:
             if targets and bonus is not None:
                 self.remove_status(u.uid, "战意激增", source)
-        target = self.units[targets[0]] if targets else None
         self.fire("出手后", actor=u, target=target)   # 设计 3.2：钩子「出手后」→ 气势变化
         lingchu_normal = kind == "normal" and self.statuses.has(u.uid, "灵初被动")   # 灵初被动：攻击不增加自身气势
         if u.alive and kind in ("normal", "ultimate") and not lingchu_normal:
@@ -859,6 +859,14 @@ class Engine(object):
         if self.input["scene"]["stop_on_unsupported"]:
             raise SimulationError("遇到未实现的机制，按设置中止：%s（%s）" % (message, source))
 
+    def _condition_unsupported(self, condition, unit, source, message):
+        """同一条件、同一单位只报告一次无法判断的情况。"""
+        marker = (condition, unit.uid if unit is not None else None)
+        if marker in self.reported_conditions:
+            return
+        self.reported_conditions.add(marker)
+        self.unsupported(message, source)
+
     # ---- 钩子与安全保护 ----
     def fire(self, timing, actor=None, target=None, event_team=None):
         if self.depth >= MAX_DEPTH:
@@ -873,9 +881,14 @@ class Engine(object):
                     continue
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
                        "params": params, "round": self.round, "kind": self.current_kind,
-                       "skill_id": self.current_skill_id, "scene": self.input["scene"]}
+                       "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
+                       "scene": self.input["scene"]}
                 for ti, trig in enumerate(plugin["triggers"]):
-                    if trig["when"] != timing or not matches(trig["if"], ctx):
+                    if trig["when"] != timing:
+                        continue
+                    report = lambda condition, unit, message: self._condition_unsupported(
+                        condition, unit, "插件 %s" % plugin["id"], message)
+                    if not matches(trig["if"], ctx, report_unsupported=report):
                         continue
                     targets = select(trig["target"], trig["filter"], ctx, self.units, allow_dead)
                     if not targets and all(eff["effect"] in NEEDS_TARGET for eff in trig["do"]):

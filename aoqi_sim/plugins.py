@@ -8,14 +8,15 @@ import json
 import os
 
 from .effects import NEEDS_TARGET, PluginError, validate_effect
-from .jobs import base_job
+from .jobs import BASE_JOBS, base_job
 
 TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
            "完整回合结束", "完整回合结束后", "大回合结束")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full",
-              "scene.pvp")
+              "target.base_job_in", "target.base_job_not_in", "owner.status", "owner.no_status",
+              "target.status", "owner.has_contract", "scene.pvp")
 FILTERS = ("tag", "not_tag", "target.base_job")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params")
@@ -84,6 +85,16 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 actor.hp_full 只能写 true（自身生命等于生命上限）" % where)
         if key == "scene.pvp" and not isinstance(value, bool):
             raise PluginError("%s：条件 scene.pvp 应为 true/false" % where)
+        if key in ("target.base_job_in", "target.base_job_not_in"):
+            if (not isinstance(value, list) or not value
+                    or not all(isinstance(job, str) and job in BASE_JOBS for job in value)):
+                raise PluginError("%s：条件 %s 应为基础职业名列表（%s）" %
+                                  (where, key, "、".join(BASE_JOBS)))
+        if key in ("owner.status", "owner.no_status", "target.status"):
+            if not isinstance(value, str) or not value:
+                raise PluginError("%s：条件 %s 应为非空状态名" % (where, key))
+        if key == "owner.has_contract" and not isinstance(value, bool):
+            raise PluginError("%s：条件 owner.has_contract 应为 true/false" % where)
     target = t.get("target")
     if target is not None and target not in SELECTORS:
         raise PluginError("%s：未知选择器 %r" % (where, target))
@@ -137,7 +148,7 @@ def side_of(unit_team, binding_team):
     return "己阵" if unit_team == binding_team else "敌阵"
 
 
-def matches(cond, ctx):
+def matches(cond, ctx, report_unsupported=None):
     for key, want in cond.items():
         if key == "scene.pvp":
             if bool((ctx.get("scene") or {}).get("pvp", False)) != want:
@@ -162,6 +173,41 @@ def matches(cond, ctx):
         if key == "actor.hp_full":               # 自身生命等于生命上限（满血时类效果）
             who = ctx.get("actor") or ctx.get("owner")
             if who is None or want != (who.alive and who.hp >= who.max_hp):
+                return False
+            continue
+        if key in ("target.base_job_in", "target.base_job_not_in"):
+            target = ctx.get("target")
+            job = base_job(target.spec.get("job")) if target is not None else None
+            if job is None:
+                if report_unsupported is not None:
+                    report_unsupported("target.base_job", target, "事件目标的基础职业无法识别")
+                return False
+            if (job in want) != (key == "target.base_job_in"):
+                return False
+            continue
+        if key in ("owner.status", "owner.no_status", "target.status"):
+            who = ctx.get(key.split(".", 1)[0])
+            statuses = ctx.get("statuses")
+            if who is None or statuses is None:
+                return False
+            has_status = statuses.has(who.uid, want)
+            if (key == "owner.no_status" and has_status) or (key != "owner.no_status" and not has_status):
+                return False
+            continue
+        if key == "owner.has_contract":
+            owner = ctx.get("owner")
+            units = ctx.get("units")
+            if owner is None:
+                return False
+            members = list(units.values()) if isinstance(units, dict) else list(units or ())
+            if not members or all(unit.spec.get("relation") is None for unit in members):
+                if report_unsupported is not None:
+                    report_unsupported("owner.has_contract", None, "缺少单位关系数据，无法判断契约精灵")
+                return False
+            has_contract = owner.alive and any(
+                unit.alive and (unit.spec.get("relation") or {}).get("kind") == "契约"
+                and unit.spec["relation"].get("owner") == owner.uid for unit in members)
+            if has_contract != want:
                 return False
             continue
         who, attr = key.split(".")

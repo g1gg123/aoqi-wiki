@@ -6,6 +6,7 @@
 import re
 
 from .skills import PARAM_SCALE, parse_param
+from .jobs import BASE_JOBS
 
 # 「出手后」映射到引擎的「出手结算后」：基础气势（超杀清零）与「持续N次出手」的递减都在「出手后」钩子之后，
 # 技能文字里的出手后效果应在它们之后生效（与雷 race6986 的处理一致）。
@@ -212,8 +213,8 @@ def _segment(seg, timing, leftovers=None):
             break
     else:
         raise _Reject(seg)
-    if selector == "目标" and timing != "出手结算后":
-        raise _Reject("只有出手后有目标")
+    if selector == "目标" and timing not in ("出手前", "出手结算后"):
+        raise _Reject("只有出手前或出手后有目标")
     effects, limits = [], []
     for part in _split_top(rest, "与、和"):
         notes = []
@@ -243,6 +244,136 @@ def _segment(seg, timing, leftovers=None):
 
 # 部分翻译只在正文（去掉括号说明后）没有整体条件时进行：条件会约束全部动作，丢掉一部分就改变了含义
 _WHOLE_CONDITIONS = re.compile(r"若|则|概率|根据|每|否则|直到|期间")
+_SCOPED_CONDITIONS = re.compile(r"概率|根据|每|直到|期间")
+
+
+def _find_top_separator(text, separator):
+    """查找不在括号说明内的分隔文字。"""
+    depth = 0
+    for i, ch in enumerate(text):
+        if depth == 0 and text.startswith(separator, i):
+            return i
+        if ch in "（(":
+            depth += 1
+        elif ch in "）)":
+            depth = max(0, depth - 1)
+    return None
+
+
+def _conditional_conditions(text):
+    """条件文本 → (成立条件, 否则条件或 None)。"""
+    true_if, false_if, atoms = {}, {}, []
+    for atom in text.split("且"):
+        atom = atom.strip()
+        if not atom:
+            raise _Reject("空条件")
+        if atom.startswith("攻击") and atom.endswith("精灵"):
+            jobs = [job.strip() for job in atom[len("攻击"):-len("精灵")].split("或")]
+            if not jobs or any(job not in BASE_JOBS for job in jobs):
+                raise _Reject(atom)
+            key, value, inverse = "target.base_job_in", jobs, "target.base_job_not_in"
+        else:
+            m = re.match(r"^自身(?:有|拥有)\[([^\]·]+)\]状态$", atom)
+            if m:
+                key, value, inverse = "owner.status", m.group(1), "owner.no_status"
+            else:
+                m = re.match(r"^目标有\[([^\]·]+)\]状态$", atom)
+                if m:
+                    key, value, inverse = "target.status", m.group(1), None
+                elif atom in ("携带契约精灵", "自身携带契约精灵"):
+                    key, value, inverse = "owner.has_contract", True, "owner.has_contract"
+                else:
+                    raise _Reject(atom)
+        if key in true_if and true_if[key] != value:
+            raise _Reject("同一条件无法重复表示")
+        true_if[key] = value
+        if inverse is not None:
+            inverse_value = (not value) if key == "owner.has_contract" else value
+            if inverse in false_if and false_if[inverse] != inverse_value:
+                raise _Reject("同一条件无法重复表示")
+            false_if[inverse] = inverse_value
+        atoms.append((key, value))
+    # 多个「且」的否则是逻辑「或」，当前插件条件只能表示「且」，不能安全地取反。
+    if len(set((key, repr(value)) for key, value in atoms)) != 1:
+        false_if = None
+    elif any(key == "target.status" for key, _ in atoms):
+        false_if = None
+    return true_if, false_if
+
+
+def _conditional_action(action, timing, cond):
+    """一个条件分支的完整动作 → 一个触发器。"""
+    action = action.strip()
+    if action.startswith("额外"):
+        action = action[len("额外"):].lstrip()
+    if not action:
+        raise _Reject("空动作")
+    selector, effects, limits, bare = None, [], [], False
+    for seg in _split_top(action, "，,"):
+        part_selector, part_effects, part_limits = _segment(seg, timing)
+        if selector is not None and selector != part_selector:
+            raise _Reject("一个条件分支包含多个对象")
+        selector = part_selector
+        effects.extend(part_effects)
+        if part_limits:
+            limits.extend(part_limits)
+        else:
+            bare = True
+    unique = []
+    for item in limits:
+        if item not in unique:
+            unique.append(item)
+    if len(unique) > 1 or (unique and bare):
+        raise _Reject("触发限制不一致")
+    trigger = {"when": timing, "if": dict(cond), "target": selector, "do": effects}
+    if unique:
+        trigger["limit"] = unique[0]
+    return trigger
+
+
+def _conditional_triggers(body, timing, cond, leftovers=None):
+    """识别受支持的「若…则…，否则…」句式。"""
+    if not body.startswith("若"):
+        raise _Reject("不是条件句")
+    split_then = _find_top_separator(body, "，则")
+    if split_then is None:
+        raise _Reject("条件句缺少则")
+    condition_text = body[len("若"):split_then].strip()
+    branches = body[split_then + len("，则"):].strip()
+    split_else = _find_top_separator(branches, "，否则")
+    if split_else is None:
+        then_action, else_action = branches, None
+    else:
+        then_action = branches[:split_else].strip()
+        else_action = branches[split_else + len("，否则"):].strip()
+    true_cond, false_cond = _conditional_conditions(condition_text)
+    if else_action is not None and any(key == "target.status" for key in true_cond):
+        raise _Reject("目标状态条件不支持否则")
+    then_if = dict(cond)
+    then_if.update(true_cond)
+    if false_cond is not None:
+        else_if = dict(cond)
+        else_if.update(false_cond)
+    else:
+        else_if = None
+    branch_triggers, branch_leftovers = [], []
+    try:
+        branch_triggers.append(_conditional_action(then_action, timing, then_if))
+    except _Reject:
+        branch_leftovers.append("则" + then_action)
+    if else_action is not None:
+        if else_if is None:
+            branch_leftovers.append("否则" + else_action)
+        else:
+            try:
+                branch_triggers.append(_conditional_action(else_action, timing, else_if))
+            except _Reject:
+                branch_leftovers.append("否则" + else_action)
+    if not branch_triggers:
+        raise _Reject("没有可翻译的条件分支")
+    if leftovers is not None:
+        leftovers.extend(branch_leftovers)
+    return branch_triggers
 
 
 def translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None):
@@ -252,8 +383,18 @@ def translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None):
     时机、整体条件或次数限制不明确时整条不翻译，返回 (None, [原文])。
     """
     if _WHOLE_CONDITIONS.search(_PAREN.sub("", clause)):
-        plugin = translate(clause, source, plugin_id, origin, skill_id=skill_id)
-        return plugin, ([] if plugin is not None else [clause])
+        leftovers = []
+        try:
+            plugin = _translate(clause, source, plugin_id, origin, skill_id, leftovers)
+        except _Reject:
+            return None, [clause]
+        # 剩下的片段里还有修饰其他片段的整体条件（概率、每…、根据…、直到…、期间…）时，
+        # 已翻译的部分可能也受它约束，整条放弃；只有独立的「若…则…」分支可以单独留下。
+        if any(_SCOPED_CONDITIONS.search(_PAREN.sub("", x)) for x in leftovers):
+            return None, [clause]
+        if leftovers:
+            plugin["note"] += "；部分翻译，未翻译：%s" % "；".join(leftovers)
+        return plugin, leftovers
     leftovers = []
     try:
         plugin = _translate(clause, source, plugin_id, origin, skill_id, leftovers)
@@ -306,6 +447,11 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
         if head.startswith("第"):
             cond["round.gte"] = n
     triggers = []
+    if body.startswith("若"):
+        conditional = _conditional_triggers(body, when, cond, leftovers)
+        return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+                "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+                "note": "由 aoqi_sim/clauses.py 自动翻译", "triggers": conditional}
     limits, bare = [], 0
     for seg in _split_top(body, "，"):
         try:
