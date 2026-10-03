@@ -132,11 +132,11 @@ def test_anti_crit_rate_key_applies_to_defender():
 
 
 def test_break_rate_key_adds_to_fixed_damage_and_judgment():
-    # 满足条件：破击率 1.0 → 格挡率 1.0 被抵消到 0，不格挡；加伤 550 + 1.0 × 1.0 × 1100 = 1650
+    # 满足条件：破击率 1.0 → 格挡率 1.0 被抵消到 0，不格挡；加伤 550 + 1.0 × 100（倍率百分数）× 1100 = 110550
     plugins = conditional("p", [mod("破击率", 1.0, {"self.hp_full": True})])
     eng = build(plugins, rules={"block_mode": "chance"})
     eng.units["1:2"].panel["格挡率"] = 1.0
-    assert strike(eng) == 1650 and eng.log[-1]["block"] is False
+    assert strike(eng) == 110550 and eng.log[-1]["block"] is False
     # 不满足条件（不再满血）：破击率回到 0，判定一定格挡，伤害减半且没有加伤
     eng.units["0:1"].hp -= 1
     assert strike(eng) == 275 and eng.log[-1]["block"] is True

@@ -27,8 +27,8 @@ def test_break_rate_fixed_damage(block, critical):
     j = {"critical": critical, "block": block}
     base = engine().strike("0:1", "1:2", 2, "测试", judgment=j)
     e = engine(break_rate=0.5)
-    assert e.strike("0:1", "1:2", 2, "测试", judgment=j) == base + 1100
-    assert "破击率加伤 1100.0" in e.log[-1]["notes"]
+    assert e.strike("0:1", "1:2", 2, "测试", judgment=j) == base + 110000   # 0.5 × 200 × 1100
+    assert "破击率加伤 110000.0" in e.log[-1]["notes"]
 
 
 @pytest.mark.parametrize("rate", [0, None, 0.123, 2.18])

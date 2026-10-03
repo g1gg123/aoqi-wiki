@@ -60,4 +60,4 @@ def test_break_rate_fixed_bonus_is_outside_restraint_multiplier():
     judgment = {"critical": False, "block": False}
     plain_value = plain.strike("0:1", "1:2", 1, "测试", judgment=judgment)
     restrained_value = restrained.strike("0:1", "1:2", 1, "测试", judgment=judgment)
-    assert plain_value == 1051 and restrained_value == 1301
+    assert plain_value == 501 + 55000 and restrained_value == 751 + 55000   # 破击 0.5 × 100 × 1100 不乘克制

@@ -587,11 +587,12 @@ class Engine(object):
         if power:
             notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
         if value is not None:
-            # 破击率加伤：攻击伤害增加「破击率 × 倍率 × 1100」，不受暴击、格挡影响。放在这里而不是
+            # 破击率加伤：攻击伤害增加「破击率 × 倍率(百分数) × 1100」，不受暴击、格挡影响（200% 技能倍率取 200，
+            # 与固伤同口径；灵初路因加德 12 场：我方高破击攻击者的残差正好等于这一项）。放在这里而不是
             # strike 里，是因为条件修正的破击率要同时用于判定与加伤，两处必须是同一个值。
             break_rate = (a.panel.get("破击率") or 0) + a.mod("破击率")
             if break_rate > 0:
-                extra = break_rate * multiplier * 1100
+                extra = break_rate * multiplier * 100 * 1100
                 value, notes = value + extra, list(notes) + ["破击率加伤 %s" % extra]
         ran = self._random_range(a, t, stats_a[akey], defense, multiplier, j) if j["injected"] else None
         return value, notes, kind, j, ran
