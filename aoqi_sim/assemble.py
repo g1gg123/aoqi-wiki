@@ -22,6 +22,8 @@ SPIRIT_PLUGINS = {
 for _jiu_base in (5327, 5328, 5330, 5332, 5334, 5336, 5340, 5349,
                   5700, 6710, 7301, 7302, 7315, 7319):
     SPIRIT_PLUGINS[_jiu_base] = [("精灵:5327:究", "天命：攻击前与受到攻击前，变为克制目标的属性")]
+# 本体 7319（[灵初]血弑残阳·究）：第 4 条天命「通灵后，恢复…」由 clauses.py 的「通灵」时机 + [暴击率提升] 翻译，
+# 见 tests/sim/test_psychic.py；这里保留列表结构，同一本体可挂多个精灵插件（追加即可）。
 _LOVE_BASE = 7042
 _LOVE_SKILLS = frozenset((107109, 207109))
 
@@ -42,6 +44,24 @@ UNMODELED_ENTRIES = {
     "连携": "需要把连携发给极限战力最低的其他存活精灵，当前选择器不能按战力动态选目标。",
     "免疫": "同句含有己阵使用灵初战神时延长免疫次数的队伍条件，现有词条条件无法判断己阵是否含指定精灵。",
 }
+
+
+def _base_handler_races():
+    """声明了 BASE_RACE_IDS 的处理器所覆盖的本体 raceId；其余处理器只按 raceId 精确匹配（皮肤技能号可能不同）。"""
+    global _BASE_HANDLER_RACES
+    if _BASE_HANDLER_RACES is None:
+        from .handlers import load_handlers
+        _BASE_HANDLER_RACES = frozenset(b for mod in set(load_handlers().values())
+                                        for b in getattr(mod, "BASE_RACE_IDS", ()))
+    return _BASE_HANDLER_RACES
+
+
+_BASE_HANDLER_RACES = None
+
+
+def _handler_translates_skills(race_id):
+    from .handlers import load_handlers
+    return bool(getattr(load_handlers().get(race_id), "TRANSLATE_SKILLS", False))
 
 
 def _attach(unit, item):
@@ -83,17 +103,26 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     clauses, entries, translated = [], [], []
     base_race = unit.get("base_race_id", unit.get("race_id"))
     spirit_plugins = SPIRIT_PLUGINS.get(base_race, ())
-    if base_race == _LOVE_BASE:
+    if base_race == _LOVE_BASE:                  # 只有实际使用皮肤技能的实例才挂（不看本体归属）
         skills = list(unit["skills"].values()) + list((unit.get("skill_book") or {}).values())
         if any(skill.get("id") in _LOVE_SKILLS for skill in skills):
             _attach(unit, spirit_plugins[0][0])
-    handled = unit.get("race_id") in handler_races
+    handled_race = unit.get("race_id") if unit.get("race_id") in handler_races else None
+    if handled_race is None and base_race in handler_races and base_race in _base_handler_races():
+        handled_race = base_race                 # 处理器声明了 BASE_RACE_IDS：同本体的皮肤也用它
+    handled = handled_race is not None
+    # 处理器声明 TRANSLATE_SKILLS 时只负责天命，普攻/超杀/技能簿子句照常翻译（如昆吾的「出手后，获得[连击]」）
+    translate_skills = handled and _handler_translates_skills(handled_race)
     if handled:
-        unit["handlers"] = ["handler:%d" % unit["race_id"]]
+        unit["handlers"] = ["handler:%d" % handled_race]
+    elif spirit_plugins and base_race != _LOVE_BASE:
+        # 有专属插件又没有专属处理器的本体：按本体挂插件，覆盖的原文在 take() 里不再进未建模清单
+        for spirit_id, _original in spirit_plugins:
+            _attach(unit, spirit_id)
 
     def take(label, source, n, clause):
         """能翻译的子句挂内联插件；有专属处理器的单位不翻译（处理器可能已实现同一句，避免重复生效）。"""
-        if not handled:
+        if not handled or translate_skills:
             if base_race == _LOVE_BASE and unit["skills"].get(source, {}).get("id") in _LOVE_SKILLS:
                 clause = _love_remainder(clause)
                 if not clause:
@@ -115,7 +144,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             take(label, kind, n, c)
     for entry in (unit.get("skill_book") or {}).values():
         for n, clause in enumerate(entry.get("clauses") or [], 1):
-            if not handled:
+            if not handled or translate_skills:
                 if base_race == _LOVE_BASE and entry["id"] in _LOVE_SKILLS:
                     clause = _love_remainder(clause)
                     if not clause:

@@ -8,7 +8,7 @@ from collections import defaultdict
 
 from .damage import KINDS, attack_kind
 from .effects import NEEDS_TARGET, PluginError, apply_effect
-from .handlers import HandlerAPI, load_handlers, load_scene_handlers
+from .handlers import HandlerAPI, handler_for, load_handlers, load_scene_handlers
 from .initial import BASE_VIGOUR
 from .model import STATS, InputError, normalize_input
 from .mods import ULTIMATE_COUNTER, status_mods, when_ok
@@ -190,7 +190,7 @@ class Engine(object):
         out = []
         for spec in sorted(self.input["units"], key=lambda s: (s["slot"], s["uid"])):
             for h in spec["handlers"]:
-                mod = registry.get(int(h.split(":")[1]))
+                mod = registry.get(int(h.split(":")[1])) or handler_for(spec, registry)
                 if mod is None:
                     raise InputError("单位 %s 的处理器 %s 不存在" % (spec["uid"], h))
                 api = HandlerAPI(self, spec["uid"])

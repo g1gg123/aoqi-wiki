@@ -1,8 +1,10 @@
 import base64
 import logging
+from pathlib import Path
 
 from aoqi_sim.engine import Engine
 from aoqi_sim.inputs import from_formation, from_report
+from aoqi_sim.plugins import load_dir
 from aoqi_sim.sources import load_sources
 from tests.client.test_progression import CFG
 from tests.sim.simbuild import make_unit
@@ -40,7 +42,9 @@ def source(**extra):
 
 
 def plugins_by_uid(inp):
-    return {u["uid"]: [p for p in u["plugins"] if p.get("id", "").startswith("arena:adjust:")]
+    """只看竞技场平衡调整的内联插件；单位插件项可能是字符串 ID（如专属精灵插件）。"""
+    return {u["uid"]: [p for p in u["plugins"]
+                       if isinstance(p, dict) and p.get("id", "").startswith("arena:adjust:")]
             for u in inp["units"]}
 
 
@@ -138,7 +142,9 @@ def test_from_formation_plugin_changes_engine_start_stats():
     src = {"dictionary": dictionary, "skills": {}, "cfg": CFG, "arena_adjust": adjust_config()}
     inp, _ = from_formation(src, code, {"pets": [pet]}, {"units": [enemy], "hero": None, "sources": {}},
                             scene={"pvp": True, "challenger": 0})
-    engine = Engine(inp, {}, handlers={}, scene_handlers={})
+    # 本体 7319 会挂上专属精灵插件（精灵:5327:究），引擎需要能解析它
+    engine = Engine(inp, load_dir(str(Path(__file__).resolve().parents[2] / "plugins" / "spirits")),
+                    handlers={}, scene_handlers={})
     engine.run()
     unit = engine.units["0:19"]
     assert unit.stat("超物攻") == 650000

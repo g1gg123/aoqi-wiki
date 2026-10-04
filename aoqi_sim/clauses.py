@@ -10,7 +10,9 @@ from .jobs import BASE_JOBS
 
 # 「出手后」映射到引擎的「出手结算后」：基础气势（超杀清零）与「持续N次出手」的递减都在「出手后」钩子之后，
 # 技能文字里的出手后效果应在它们之后生效（与雷 race6986 的处理一致）。
+# 「通灵后」由重放识别出通灵事件后触发引擎时机「通灵」（见 aoqi_sim/replay.py 的 psychic_events）。
 _TIMINGS = (
+    (re.compile(r"^通灵后$"), "通灵"),
     (re.compile(r"^出手后$"), "出手结算后"),
     (re.compile(r"^出手前$"), "出手前"),
     (re.compile(r"^首次受到伤害后$"), "受击后"),
@@ -41,10 +43,12 @@ _SUBJECTS = (
     ("令攻击目标获得", "目标"), ("令受击者获得", "目标"), ("令目标获得", "目标"),
     ("令自身获得", "自身"), ("获得", "自身"),
 )
-_HEAL = re.compile(r"^恢复自身(\d+(?:\.\d+)?)%基础生命值上限的生命值$")
+_HEAL = re.compile(r"^恢复自身(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值$")
 _SHIELD = re.compile(r"^(?:自身)?(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
 _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
 _ENTRY = re.compile(r"^(?:(\d+)次)?\[([^\]·]+)(?:·([^\]]+))?\]$")
+# 「获得暴击率永久提升20%」：特殊属性提升有时不写方括号（究 927319 第 4 条），「永久」写在属性名之后
+_BARE_STAT = re.compile(r"^([\u4e00-\u9fa5]+?提升)(?:永久)?(\d+(?:\.\d+)?)%$")
 _PANEL_FULL_DAMAGE = re.compile(
     r"^进入战斗时，获得x点\[全伤提升\]（x等于自身(暴击率|格挡率)乘以(388|288)）$")
 _DAMAGE_STATUSES = frozenset(("伤害提升", "伤害降低", "受伤降低", "受伤提升", "暴伤提升", "斗志昂扬",
@@ -57,6 +61,7 @@ _STATUSES = {
     "受伤降低": (("灵初", "正面"), "value", "pct"),
     "受伤提升": (("灵初", "负面"), "value", "pct"),
     "暴伤提升": (("灵初", "正面"), "value", "pct"),
+    "暴击率提升": (("灵初", "正面"), "value", "pct"),
     "斗志昂扬": (("灵初", "正面"), None, None),
     "元素活化": (("正面",), None, None),
     "固伤提升": (("灵初", "正面"), "value", "num"),
@@ -82,8 +87,10 @@ _DURATIONS = (
     (re.compile(r"^持续(\d+)个己阵完整回合$"), "完整回合", "己阵"),
     (re.compile(r"^持续(\d+)个敌阵完整回合$"), "完整回合", "敌阵"),
 )
+_LIMIT_WHOLE = re.compile(r"^上述(?:所有)?效果(.+)$")   # 「（上述所有效果每个大回合可触发3次）」限制整段子句
 _LIMIT_ROUND = re.compile(r"^每个大回合(?:可触发|仅触发)(\d+)次$")
 _LIMIT_BATTLE = re.compile(r"^可触发(\d+)次$")
+_PERMANENT = "永久"
 _STRENGTHEN_ANY = re.compile(r"需消耗(?:目标)?(\d+)点\[强化之力\]，否则失效")
 _RESIST = re.compile(r"^目标可消耗(\d+)点\[抵抗之力\]令该效果无效$")
 _PAREN = re.compile(r"（([^（）]*)）")
@@ -111,7 +118,7 @@ def _split_top(text, seps):
 
 
 def _annotations(text):
-    """一段括号说明 → [(类别, 值)]；类别：duration / limit / cost / stack。"""
+    """一段括号说明 → [(类别, 值)]；类别：duration / limit / cost / stack / permanent。"""
     out = []
     m = _STRENGTHEN_ANY.search(text)             # 「需消耗…，否则失效」本身带逗号，先整体取出
     if m is not None:
@@ -124,20 +131,28 @@ def _annotations(text):
         if item == _STACKABLE:
             out.append(("stack", True))
             continue
+        if item == _PERMANENT:
+            out.append(("permanent", None))
+            continue
         for pattern, unit, side in _DURATIONS:
             m = pattern.match(item)
             if m:
                 out.append(("duration", ({"unit": unit, "left": int(m.group(1))}, side)))
                 break
         else:
-            m = _LIMIT_ROUND.match(item) or _LIMIT_BATTLE.match(item)
+            scope = _LIMIT_WHOLE.match(item)
+            m = _LIMIT_ROUND.match(item if scope is None else scope.group(1)) or _LIMIT_BATTLE.match(
+                item if scope is None else scope.group(1))
             if m is None:
                 m2 = _RESIST.match(item)
                 if m2 is None:
                     raise _Reject(item)
                 out.append(("cost", {"kind": "抵抗之力", "value": int(m2.group(1))}))
                 continue
-            out.append(("limit", {"per_round" if m.re is _LIMIT_ROUND else "per_battle": int(m.group(1))}))
+            limit = {"per_round" if m.re is _LIMIT_ROUND else "per_battle": int(m.group(1))}
+            if scope is not None:
+                limit["whole"] = True            # 「上述所有效果…」：限制整段子句的全部效果
+            out.append(("limit", limit))
     return out
 
 
@@ -161,7 +176,9 @@ def _status_effect(name, arg, charges, notes, selector):
     elif charges is not None:
         effect["charges"] = charges
     for kind_, value in notes:
-        if kind_ == "duration":
+        if kind_ == "permanent":                 # 「永久提升」：状态没有持续时间，与没有括号说明时相同
+            effect["duration"] = None
+        elif kind_ == "duration":
             duration, side = value
             if side is not None:
                 allied = (selector == "自身" or selector.startswith("己阵")
@@ -197,7 +214,7 @@ def make_status_effect(name, arg=None, clause=None):
                     notes = _annotations(m.group(1))
                 except _Reject:
                     return None
-                if any(kind != "duration" for kind, _ in notes):
+                if any(kind not in ("duration", "permanent") for kind, _ in notes):
                     return None              # 次数限制、消耗等不是「拥有」状态本身的属性，不猜
     try:
         return _status_effect(name, arg, charges, notes, "自身")
@@ -205,17 +222,31 @@ def make_status_effect(name, arg=None, clause=None):
         return None
 
 
+def _status_name(text):
+    """「暴击率永久提升」这类写法 → 状态名；「永久」夹在属性名与「提升」之间时逐个试掉。"""
+    for name in (text, text.replace("永久", "")):
+        if name in _STATUSES:
+            return name
+    return None
+
+
 def _object(obj, selector, notes):
     """一个宾语 → 积木。"""
     m = _ENTRY.match(obj)
     if m:
-        charges = int(m.group(1)) if m.group(1) else None
-        name, arg = m.group(2), m.group(3)
+        charges, name, arg = (int(m.group(1)) if m.group(1) else None), m.group(2), m.group(3)
         if name in _EXTRA:
             if arg is not None or charges not in (None, 1) or any(k != "limit" for k, _ in notes):
                 raise _Reject(name)
             return {"effect": "额外出手", "kind": name}
-        return _status_effect(name, arg, charges, notes, selector)
+        if name in _STATUSES:
+            return _status_effect(name, arg, charges, notes, selector)
+    else:
+        m = _BARE_STAT.match(obj)                # 「获得暴击率永久提升20%」：不写方括号的属性提升
+        if m is not None:
+            name = _status_name(m.group(1))
+            if name is not None:
+                return _status_effect(name, m.group(2) + "%", None, notes, selector)
     if any(k != "limit" for k, _ in notes):
         raise _Reject("说明不适用于 %s" % obj)
     m = re.match(r"^(\d+)点\[格挡之力\]$", obj)
@@ -271,9 +302,15 @@ def _segment(seg, timing, leftovers=None):
             notes += _annotations(paren)
         obj = _PAREN.sub("", part).strip()
         status_match = _ENTRY.match(obj)
-        if (index < len(parts) - 1 and not _PAREN.findall(part) and status_match
-                and status_match.group(2) in _STATUSES):
-            notes.extend(shared_notes)
+        # 末尾括号里的次数限制适用于前面的宾语（「…与…（上述所有效果每个大回合可触发3次）」）：
+        # 前面的宾语只有自身状态与「永久」时共用该限制，自带其他说明或不是状态时不猜。
+        if (index < len(parts) - 1 and status_match and status_match.group(2) in _STATUSES
+                and any(kind == "limit" for kind, _ in shared_notes)):
+            own_notes = []
+            for paren in _PAREN.findall(part):
+                own_notes += _annotations(paren)
+            if all(kind in ("duration", "permanent") for kind, _ in own_notes):
+                notes.extend(shared_notes)
         try:
             effect = _object(obj, selector, notes)
         except _Reject:
@@ -580,11 +617,12 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
     cond = {}
     if skill_id is not None and when not in ("出手前", "出手结算后"):
         raise _Reject("技能簿子句只支持出手时机")
-    if when in ("出手前", "出手结算后"):
+    if when in ("出手前", "出手结算后", "通灵"):
+        # 「通灵后」的效果只属于通灵的那只精灵：行动者必须是插件持有者（与出手时机同一口径）
         cond["actor.is_owner"] = True
-        if skill_id is not None:
+        if when != "通灵" and skill_id is not None:
             cond["skill.id"] = skill_id
-        elif source in ("normal", "ultimate"):
+        elif when != "通灵" and source in ("normal", "ultimate"):
             cond["skill.kind"] = source
     if head == "首次受到伤害后":
         cond["target.is_owner"] = True
@@ -624,9 +662,14 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
     if not triggers:
         raise _Reject("没有动作")
     unique = []
+    whole = False
     for x in limits:
+        x = dict(x)
+        whole = whole or bool(x.pop("whole", False))
         if x not in unique:
             unique.append(x)
+    if whole:
+        bare = 0                                 # 「上述所有效果…」：限制本来就覆盖全部片段
     if len(unique) > 1 or (unique and bare):     # 只有部分片段写了次数限制：适用范围不明确
         raise _Reject("触发限制不一致")
     if unique:

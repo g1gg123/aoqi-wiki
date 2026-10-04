@@ -1,6 +1,8 @@
 """专属处理器：每只精灵一个模块，按 raceId 注册，只通过 HandlerAPI 调用引擎的通用能力。
 
 模块约定：RACE_IDS = (raceId, ...)；register(api) 中用 api.on(时机, 回调) 登记，回调签名 fn(api, ctx)。
+需要覆盖皮肤的本体可以把本体 raceId 写进 BASE_RACE_IDS：单位的 base_race_id（图鉴 groupRaceId 归一）
+命中它时，用本体注册的回调处理该皮肤。
 """
 import importlib
 import pkgutil
@@ -19,6 +21,19 @@ def load_handlers():
                 raise ValueError("处理器 raceId %d 重复" % rid)
             reg[rid] = mod
     return reg
+
+
+def handler_for(spec, registry):
+    """单位输入 → 处理器模块：先按自身 race_id，再按 BASE_RACE_IDS 里登记的本体 raceId。"""
+    mod = registry.get(spec["race_id"])
+    if mod is not None:
+        return mod
+    base = spec.get("base_race_id")
+    if base is not None and base != spec["race_id"]:
+        for candidate in registry.values():
+            if base in (getattr(candidate, "BASE_RACE_IDS", ()) or ()):
+                return candidate
+    return None
 
 
 def load_scene_handlers():
@@ -41,7 +56,8 @@ class HandlerAPI(object):
     _PASS = ("add_status", "consume_status", "remove_status", "remove_status_source", "status_source",
              "counter", "add_counter", "add_shield", "heal",
              "strike", "destroy", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
-             "force_next_turn", "unsupported", "base_hp", "add_bonus", "set_skill", "revive", "change_element")
+             "force_next_turn", "unsupported", "base_hp", "add_bonus", "set_skill", "revive", "change_element",
+             "pay_power")
 
     def __init__(self, engine, owner_uid, team=None):
         self._engine, self.owner_uid = engine, owner_uid

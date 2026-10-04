@@ -193,6 +193,83 @@ def _sp_first(team_speeds):
     return max(total, key=total.get)
 
 
+def _psychic_buffer_ids(battle):
+    """{阵营 id: 玩家层通灵 buffer id}；战报原始 or.team[].players[].ppbf.pbid 里的值（研究第 1 节）。"""
+    out = {}
+    raw = (battle.get("raw") or {}).get("or") or {}
+    for team in raw.get("team") or []:
+        if not isinstance(team, dict):
+            continue
+        for player in team.get("players") or []:
+            if not isinstance(player, dict):
+                continue
+            buffer = (player.get("ppbf") or {}).get("pbid")
+            if isinstance(buffer, int) and not isinstance(buffer, bool):
+                out.setdefault(team.get("id"), buffer)
+    return out
+
+
+def _psychic_consumed(rec):
+    """代表事件里的通灵消耗量：变化中 isse=true、proa=0 的 t=4 条目（消耗量 = prob）。"""
+    for change in rec.get("changes") or []:
+        raw = change.get("raw") or {}
+        if (raw.get("t") == 4 and raw.get("isse") is True and raw.get("proa") == 0
+                and isinstance(raw.get("prob"), (int, float)) and not isinstance(raw.get("prob"), bool)):
+            return raw["prob"]
+    return None
+
+
+def psychic_events(battle):
+    """战报 → {代表事件 index: {"team", "unit" (uid), "consumed", "nth"}}。
+
+    判据（14 场 127/127）：代表事件的 epbi 等于该方玩家层的通灵 buffer id，且带一条消耗变化；
+    通灵师是该事件之后下一条同队技能记录的出手者，找不到时 unit 为 None 并记 diagnostics。
+    unit 为 uid 字符串（阵营不在输入中时是「阵营:单位」占位），nth 是该队第几次通灵（从 1 起）。
+    """
+    buffers = _psychic_buffer_ids(battle)
+    actions = battle.get("actions") or []
+    out, counted = {}, {}
+    for position, rec in enumerate(actions):
+        if rec.get("kind") != "representer_event":
+            continue
+        team_id = (rec.get("source") or {}).get("team_id")
+        if team_id not in buffers or rec.get("execute_buffer_id") != buffers[team_id]:
+            continue
+        consumed = _psychic_consumed(rec)
+        if consumed is None:
+            continue
+        counted[team_id] = counted.get(team_id, 0) + 1
+        unit = None
+        for later in actions[position + 1:]:
+            src = later.get("source") or {}
+            if later.get("kind") == "skill" and src.get("team_id") == team_id:
+                unit = _uid(team_id, src.get("fighter_id"))
+                break
+        event = {"team": team_id, "unit": unit, "consumed": consumed, "nth": counted[team_id]}
+        if unit is None:
+            event["diagnostics"] = ["第 %s 条记录（阵营 %s）是通灵触发，但之后没有同队的技能记录，通灵师未知"
+                                    % (rec.get("index"), team_id)]
+        out[rec.get("index")] = event
+    return out
+
+
+def _fire_psychic(eng, event, psychic_log, diagnostics, where):
+    """在通灵触发的那条记录处触发引擎时机「通灵」：行动者是通灵师，没有目标，event_team 是通灵方。"""
+    uid, team = event["unit"], event["team"]
+    if uid is None:
+        diagnostics.extend(event.get("diagnostics") or [])
+        return
+    if uid not in eng.units:
+        diagnostics.append("%s：通灵师 %s 不在输入中，这次通灵不触发效果" % (where, uid))
+        return
+    eng.unit_counters[(uid, "通灵次数")] += 1      # 先计数：本次「通灵」时机里 owner.psychic_nth 已含本次
+    eng.fire("通灵", actor=eng.units[uid], target=None, event_team=team)
+    event_log = {"type": "通灵", "unit": uid, "team": team,
+                 "consumed": event["consumed"], "nth": event["nth"]}
+    eng._emit(event_log)
+    psychic_log.append(event_log)
+
+
 def replay(battle_input, battle, plugins, handlers=None):
     inp = copy.deepcopy(battle_input)
     inp.setdefault("scene", {})["stop_on_unsupported"] = False
@@ -217,6 +294,8 @@ def replay(battle_input, battle, plugins, handlers=None):
 
     eng.block_observer = observe_block
     unexplained, diagnostics, damage_samples = [], [], []
+    psychics = psychic_events(battle)
+    psychic_log = []
     current_round, turns, prev_side, window = None, {}, None, None
     eng.begin()
     for rec in battle.get("actions") or []:
@@ -226,6 +305,9 @@ def replay(battle_input, battle, plugins, handlers=None):
                 for uid, values in _shield_gains(rec).items():
                     window[1].setdefault(uid, []).extend(values)
             _sync_targets(eng, rec, diagnostics, where)
+            event = psychics.get(rec.get("index"))
+            if event is not None:
+                _fire_psychic(eng, event, psychic_log, diagnostics, where)
             continue
         src = rec.get("source")
         if rec.get("kind") != "skill" or not src:
@@ -449,6 +531,9 @@ def replay(battle_input, battle, plugins, handlers=None):
     return {"status": "诊断（对照模式）", "battle_id": battle.get("battle_id"),
             "checks": [checks[k].result() for k, _ in CHECKS],
             "damage_samples": damage_samples,
+            "psychic_events": [dict(e, record=r["index"]) for r, e in
+                               ((rec, psychics.get(rec.get("index"))) for rec in battle.get("actions") or [])
+                               if e is not None and e.get("unit") is not None],
             "unexplained_queue_changes": unexplained[:MAX_DIFFS], "unexplained_count": len(unexplained),
             "diagnostics": diagnostics, "unsupported_count": len(eng.unsupported_list),
             "team_speeds": battle.get("team_speeds"), "log": eng.log}

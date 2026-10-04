@@ -11,7 +11,7 @@ from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job
 
 TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
-           "完整回合结束", "完整回合结束后", "大回合结束")
+           "完整回合结束", "完整回合结束后", "大回合结束", "通灵")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "己阵神速", "己阵神攻",
              "己阵神平衡", "己阵神盾", "敌阵所有精灵", "目标神攻", "目标非神攻", "攻击目标全体",
              "自身契约精灵", "自身神平衡或神盾契约精灵", "自身神速或神攻契约精灵",
@@ -23,6 +23,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "owner.slot_in", "enemy.same_row_count_gte", "event.damage_positive", "target.status_in",
               "owner.status_stacks_gte",
               "owner.actions_round_gte",
+              "owner.psychic_nth",
               "scene.pvp")
 FILTERS = ("tag", "not_tag", "target.base_job")
 STATUSES = ("文档确认", "实战验证", "待验证")
@@ -86,6 +87,12 @@ def _check_trigger(t, where, declared=()):
         if key == "owner.actions_round_gte" and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 0):
             raise PluginError("%s：条件 owner.actions_round_gte 应为非负整数" % where)
+        if key == "owner.psychic_nth" and not (
+                (isinstance(value, int) and not isinstance(value, bool) and value >= 1)
+                or (isinstance(value, dict) and set(value) == {"gte"}
+                    and isinstance(value["gte"], int) and not isinstance(value["gte"], bool)
+                    and value["gte"] >= 1)):
+            raise PluginError("%s：条件 owner.psychic_nth 应为正整数或 {gte: 正整数}" % where)
         if key == "owner.hp_rate_gte" and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1):
             raise PluginError("%s：条件 owner.hp_rate_gte 应为0到1之间的比例" % where)
@@ -186,6 +193,12 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "owner.actions_round_gte":
             owner, counters = ctx.get("owner"), ctx.get("unit_counters")
             if owner is None or counters is None or counters.get((owner.uid, "本大回合出手次数"), 0) < want:
+                return False
+            continue
+        if key == "owner.psychic_nth":           # 本队第几次通灵；本次「通灵」时机里已包含本次
+            owner, counters = ctx.get("owner"), ctx.get("unit_counters")
+            nth = counters.get((owner.uid, "通灵次数"), 0) if owner is not None and counters else 0
+            if nth < (want if isinstance(want, int) else want["gte"]):
                 return False
             continue
         if key == "scene.pvp":
