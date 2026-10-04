@@ -38,9 +38,10 @@ def load_scene_handlers():
 class HandlerAPI(object):
     """引擎的受限外观：处理器只能通过这里读写战斗状态。"""
 
-    _PASS = ("add_status", "consume_status", "remove_status", "counter", "add_counter", "add_shield", "heal",
+    _PASS = ("add_status", "consume_status", "remove_status", "remove_status_source", "status_source",
+             "counter", "add_counter", "add_shield", "heal",
              "strike", "destroy", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
-             "force_next_turn", "unsupported", "base_hp", "add_bonus", "set_skill", "revive")
+             "force_next_turn", "unsupported", "base_hp", "add_bonus", "set_skill", "revive", "change_element")
 
     def __init__(self, engine, owner_uid, team=None):
         self._engine, self.owner_uid = engine, owner_uid

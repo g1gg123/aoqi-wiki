@@ -140,7 +140,11 @@ class Engine(object):
                 if sid not in registry:
                     raise InputError("阵营 %d 的场景处理器 %s 不存在" % (team, sid))
                 api = HandlerAPI(self, None, team=team)
-                registry[sid].register(api)
+                register_scene = getattr(registry[sid], "register_scene", None)
+                if register_scene is None:
+                    registry[sid].register(api)
+                else:
+                    register_scene(api, sid)
                 self.handler_bindings.append(api)
         self.counters = defaultdict(int)
         self.round = 0
@@ -463,7 +467,7 @@ class Engine(object):
                     return predicted
         finally:
             if targets and bonus is not None:
-                self.remove_status(u.uid, "战意激增", source)
+                self.remove_status_source(u.uid, "战意激增", bonus.source, source)
         self.fire("出手后", actor=u, target=target)   # 设计 3.2：钩子「出手后」→ 气势变化
         lingchu_normal = kind == "normal" and self.statuses.has(u.uid, "灵初被动")   # 灵初被动：攻击不增加自身气势
         if u.alive and kind in ("normal", "ultimate") and not lingchu_normal:
@@ -948,6 +952,14 @@ class Engine(object):
         if self.statuses.remove(uid, name) is not None:
             self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
 
+    def remove_status_source(self, uid, name, status_source, source=None):
+        if self.statuses.remove_source(uid, name, status_source) is not None:
+            self._emit({"type": "状态结束", "unit": uid, "name": name,
+                        "source": status_source if source is None else source})
+
+    def status_source(self, uid, name, source):
+        return self.statuses.get_source(uid, name, source)
+
     def counter(self, uid, name):
         return self.unit_counters[(uid, name)]
 
@@ -1048,6 +1060,16 @@ class Engine(object):
             value = min(value, r["max"])
         r["value"] = max(0, value)
         self._emit({"type": "阵营资源", "team": team, "resource": name, "before": before, "after": r["value"],
+                    "source": source})
+
+    def change_element(self, uid, element, source):
+        """设置单位当前属性并记录变化事件。"""
+        unit = self.units[uid]
+        old = unit.element
+        if old == element:
+            return
+        unit.element = element
+        self._emit({"type": "效果", "effect": "属性变化", "unit": uid, "from": old, "to": element,
                     "source": source})
 
     def set_skill(self, uid, kind, skill, source):

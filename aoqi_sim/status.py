@@ -66,10 +66,16 @@ class StatusBook(object):
         return self._by_unit.setdefault(uid, [])
 
     def get(self, uid, name):
-        for s in self._by_unit.get(uid, ()):
-            if s.name == name:
-                return s
-        return None
+        found = [s for s in self._by_unit.get(uid, ()) if s.name == name]
+        if not found:
+            return None
+        # [战意激增]允许不同来源并存；当前一次性效果取最近获得的那份。
+        return found[-1] if name == "战意激增" else found[0]
+
+    def get_source(self, uid, name, source):
+        """按状态名和来源精确查询。"""
+        return next((s for s in self._by_unit.get(uid, ())
+                     if s.name == name and s.source == source), None)
 
     def get_all(self, uid, name):
         """同名的全部状态（VALUE_KEYED 的状态可能有多份不同数值）。"""
@@ -99,7 +105,9 @@ class StatusBook(object):
         rule = self._immune_by(uid, status)
         if rule is not None:
             return "immune", rule
-        if status.name in VALUE_KEYED:
+        if status.name == "战意激增":
+            old = self.get_source(uid, status.name, status.source)
+        elif status.name in VALUE_KEYED:
             value = status.params.get("value")
             old = next((s for s in self.get_all(uid, status.name) if s.params.get("value") == value), None)
         else:
@@ -137,6 +145,15 @@ class StatusBook(object):
         found = self.get_all(uid, name)
         for s in found:
             self._by_unit[uid].remove(s)
+        return found[0] if found else None
+
+    def remove_source(self, uid, name, source):
+        """只移除指定来源的同名状态，返回首个被移除的状态或 None。"""
+        if name == "克制变色":
+            return None
+        found = [s for s in self._by_unit.get(uid, ()) if s.name == name and s.source == source]
+        for status in found:
+            self._by_unit[uid].remove(status)
         return found[0] if found else None
 
     def tick(self, uid, unit):
