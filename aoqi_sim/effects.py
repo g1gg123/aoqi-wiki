@@ -24,11 +24,11 @@ STAT_GROUPS = {"超物攻": ("超物攻",), "超魔攻": ("超魔攻",), "超物
 SPECIAL_STATS = ("暴击率", "破击率", "命中率", "闪避率", "格挡率", "防暴率")
 IMPLEMENTED = {
     "属性加成": {"stat": "stat", "value": "number", "mode?": "mode", "unique?": "str"},
-    "伤害提升": {"value": "number"},
-    "受伤减少": {"value": "number"},
+    "伤害提升": {"value": "number", "zone?": "str"},
+    "受伤减少": {"value": "number", "zone?": "str"},
     "暴伤提升": {"value": "number"},
     "随机增伤": {"min": "number", "max": "number"},
-    "条件修正": {"key": "mod_key", "value": "number", "when?": "when", "unique?": "str"},
+    "条件修正": {"key": "mod_key", "value": "number", "when?": "when", "unique?": "str", "zone?": "str"},
     "改气势": {"value": "number"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side"},
     "百分比伤害": {"multiplier": "number"},
@@ -98,6 +98,8 @@ def validate_effect(d, where, declared=()):
     if name == "属性加成" and d["stat"] in SPECIAL_STATS and d.get("mode", "flat") != "flat":
         raise PluginError("%s：特殊属性 %s 只支持 mode=flat（定值加到面板）" % (where, d["stat"]))
     if name == "条件修正":
+        if d.get("zone") is not None and d["key"] not in ("伤害提升", "受伤减少"):
+            raise PluginError("%s：条件修正的 zone 只适用于伤害提升、受伤减少" % where)
         when = d.get("when") or {}
         if not isinstance(when, dict):
             raise PluginError("%s：条件修正的 when 应为对象" % where)
@@ -181,13 +183,17 @@ def apply_effect(engine, effect, targets, ctx, source):
         owner = ctx.get("owner")
         for uid in targets:
             engine.add_conditional(uid, effect["key"], effect["value"], effect.get("when"),
-                                   effect.get("unique"), source, by=owner.uid if owner else None)
+                                   effect.get("unique"), source, by=owner.uid if owner else None,
+                                   zone=effect.get("zone"))
     elif name == "属性加成":
         for uid in targets:
             for stat in STAT_GROUPS[effect["stat"]]:
                 engine.add_bonus(uid, stat, effect["value"], effect.get("mode", "flat"), source,
                                  unique=effect.get("unique"))
-    elif name in ("伤害提升", "受伤减少", "暴伤提升"):
+    elif name in ("伤害提升", "受伤减少"):
+        for uid in targets:
+            engine.add_bonus(uid, name, effect["value"], "flat", source, zone=effect.get("zone"))
+    elif name == "暴伤提升":
         for uid in targets:
             engine.add_bonus(uid, name, effect["value"], "flat", source)
     elif name == "随机增伤":

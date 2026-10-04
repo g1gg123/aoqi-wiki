@@ -57,6 +57,7 @@ class UnitState(object):
         self.panel = dict(spec["panel"] or {})
         self.flat = defaultdict(float)
         self.rate = defaultdict(float)
+        self.zone_flat = {}
         self.hero_up = 0.0
         self.hero_down = 0.0
         init = spec["initial"]
@@ -72,12 +73,23 @@ class UnitState(object):
         self.random_up = []                      # 随机增伤区间 [(min, max)]，每段攻击单独取值
         self.conditional = []                    # 条件修正（整场有效，按本次结算的条件生效）
         self.active_mods = {}                    # 本次结算中生效的条件修正，引擎在 _predict 期间填入
+        self.active_zone_mods = {}               # 本次结算中生效的来源乘区条件修正
         self.unique_bonuses = set()               # 已生效过的「不可叠加」属性加成（积木 unique 字段）
         self.status_mods = dict                  # 由引擎替换为「当前状态携带的修正」，见 mods.py
 
     def mod(self, key):
         """战斗中修正项（伤害提升、受伤减少、暴伤提升、特殊属性等）= 定值 + 状态携带 + 本次生效的条件修正。"""
         return self.flat[key] + self.status_mods().get(key, 0.0) + self.active_mods.get(key, 0.0)
+
+    def zone_mods(self):
+        """合并常驻与本次生效的来源乘区修正。"""
+        out = {}
+        for source in (self.zone_flat, self.active_zone_mods):
+            for zone, mods in source.items():
+                target = out.setdefault(zone, {})
+                for key, value in mods.items():
+                    target[key] = target.get(key, 0.0) + value
+        return out
 
     @property
     def speed(self):
@@ -556,8 +568,22 @@ class Engine(object):
         """该单位在本次结算中生效的条件修正合计 {修正项: 值}。"""
         out = {}
         for item in u.conditional:
+            if (item.get("zone") is not None and self.rules["source_zones"] == "mul"):
+                continue
             if when_ok(self, item, u, ctx):
                 out[item["key"]] = out.get(item["key"], 0.0) + item["value"]
+        return out
+
+    def conditional_zone_mods(self, u, ctx):
+        """该单位本次生效的条件乘区修正 {乘区: {修正项: 值}}。"""
+        out = {}
+        if self.rules["source_zones"] == "add":
+            return out
+        for item in u.conditional:
+            zone = item.get("zone")
+            if zone is not None and when_ok(self, item, u, ctx):
+                mods = out.setdefault(zone, {})
+                mods[item["key"]] = mods.get(item["key"], 0.0) + item["value"]
         return out
 
     def _predict(self, a, t, multiplier, source, judgment):
@@ -567,12 +593,14 @@ class Engine(object):
         结算结束后立刻还原，所以不会累加到下一次出手。
         """
         ctx = self.strike_context(a, t)
-        saved = (a.active_mods, t.active_mods)
+        saved = (a.active_mods, t.active_mods, a.active_zone_mods, t.active_zone_mods)
         a.active_mods, t.active_mods = self.conditional_mods(a, ctx), self.conditional_mods(t, ctx)
+        a.active_zone_mods = self.conditional_zone_mods(a, ctx)
+        t.active_zone_mods = self.conditional_zone_mods(t, ctx)
         try:
             return self._predict_with_conditions(a, t, multiplier, source, judgment)
         finally:
-            a.active_mods, t.active_mods = saved
+            a.active_mods, t.active_mods, a.active_zone_mods, t.active_zone_mods = saved
 
     def _predict_with_conditions(self, a, t, multiplier, source, judgment):
         stats_a = {k: a.stat(k) for k in STATS}
@@ -671,6 +699,7 @@ class Engine(object):
             if reduction else 0
         solid = self.statuses.get(t.uid, "坚固防御")
         solid_down = solid.params.get("value", 0) if solid is not None else 0
+        zones_up, zones_down, zone_factor = self._source_zone_components(a, t)
         return {
             "multiplier": multiplier,
             "attacker_stats": stats_a,
@@ -683,6 +712,10 @@ class Engine(object):
                                  if a.random_up else None),
             "random_up_mode": self.rules["random_up_mode"],
             "taken_down": t.mod("受伤减少"),
+            "zones_up": zones_up,
+            "zones_down": zones_down,
+            "zone_factor": zone_factor,
+            "source_zones": self.rules["source_zones"],
             "hero_down": t.hero_down,
             "hero_rates": self.rules["hero_rates"],
             "restraint": restraint,
@@ -709,6 +742,20 @@ class Engine(object):
             "missing": missing,
         }
 
+    def _source_zone_components(self, a, t):
+        """返回本次攻击和受击使用的来源乘区明细与合并系数。"""
+        if self.rules["source_zones"] == "add":
+            return {}, {}, 1.0
+        attacker_zones, target_zones = a.zone_mods(), t.zone_mods()
+        zones_up = {zone: mods["伤害提升"] for zone, mods in attacker_zones.items() if "伤害提升" in mods}
+        zones_down = {zone: mods["受伤减少"] for zone, mods in target_zones.items() if "受伤减少" in mods}
+        factor = 1.0
+        for value in zones_up.values():
+            factor *= 1 + value
+        for value in zones_down.values():
+            factor *= 1 - value
+        return zones_up, zones_down, factor
+
     def _hit(self, attack, defense, multiplier, a, t, j, random_up):
         """一段伤害：把随机增伤并入伤害提升或独立乘区，再交给 hit_damage。"""
         restraint = self.restraint_coef(a, t)
@@ -716,15 +763,18 @@ class Engine(object):
         if (self.current_kind == "ultimate" and self.rules["vigour_bonus"] == "mul"
                 and self.current_vigour_before is not None):
             vigour = 1 + max(0, self.current_vigour_before - 100) / 100.0
+        zone_factor = self._source_zone_components(a, t)[2]
         if self.rules["random_up_mode"] == "mul":
             value, notes = hit_damage(attack, defense, multiplier * (1 + random_up), a.mod("伤害提升"),
                                       t.mod("受伤减少"), j["critical"], j["block"], self.rules,
                                       hero_up=a.hero_up, hero_down=t.hero_down,
+                                      zone_factor=zone_factor,
                                       crit_bonus=a.mod("暴伤提升"), restraint=restraint, vigour=vigour)
         else:
             value, notes = hit_damage(attack, defense, multiplier, a.mod("伤害提升") + random_up,
                                       t.mod("受伤减少"), j["critical"], j["block"], self.rules,
                                       hero_up=a.hero_up, hero_down=t.hero_down,
+                                      zone_factor=zone_factor,
                                       crit_bonus=a.mod("暴伤提升"), restraint=restraint, vigour=vigour)
         return value, notes
 
@@ -1011,20 +1061,30 @@ class Engine(object):
             self._emit({"type": "同步", "unit": uid, "hp": u.hp, "shield": u.shield, "vigour": u.vigour,
                         "alive": u.alive, "source": "战报"})
 
-    def add_bonus(self, uid, key, value, mode, source, unique=None):
+    def add_bonus(self, uid, key, value, mode, source, unique=None, zone=None):
         """属性加成。unique 不为 None 时是「不可叠加」效果：同一 unique 对同一单位只加一次。"""
         u = self.units[uid]
         if unique is not None:
             if unique in u.unique_bonuses:
-                self._emit({"type": "效果", "effect": "属性加成", "unit": uid, "key": key, "value": value,
-                            "mode": mode, "unique": unique, "source": source, "note": "同一效果只生效一次"})
+                event = {"type": "效果", "effect": "属性加成", "unit": uid, "key": key, "value": value,
+                         "mode": mode, "unique": unique, "source": source, "note": "同一效果只生效一次"}
+                if zone is not None:
+                    event["zone"] = zone
+                self._emit(event)
                 return
             u.unique_bonuses.add(unique)
-        (u.rate if mode == "rate" else u.flat)[key] += value
-        self._emit({"type": "效果", "effect": "属性加成", "unit": uid, "key": key, "value": value, "mode": mode,
-                    "source": source})
+        if zone is not None and self.rules["source_zones"] == "mul" and key in ("伤害提升", "受伤减少"):
+            mods = u.zone_flat.setdefault(zone, {})
+            mods[key] = mods.get(key, 0.0) + value
+        else:
+            (u.rate if mode == "rate" else u.flat)[key] += value
+        event = {"type": "效果", "effect": "属性加成", "unit": uid, "key": key, "value": value,
+                 "mode": mode, "source": source}
+        if zone is not None:
+            event["zone"] = zone
+        self._emit(event)
 
-    def add_conditional(self, uid, key, value, when=None, unique=None, source=None, by=None):
+    def add_conditional(self, uid, key, value, when=None, unique=None, source=None, by=None, zone=None):
         """条件修正：整场挂在单位上，按本次结算的条件生效。
 
         重复触发不会叠加：同（修正项、数值、条件、来源单位）只保留一份；unique 相同的只保留最先挂上的一份。
@@ -1033,17 +1093,24 @@ class Engine(object):
         u = self.units[uid]
         when = dict(when or {})
         if unique is not None and any(c["unique"] == unique for c in u.conditional):
-            self._emit({"type": "效果", "effect": "条件修正", "unit": uid, "key": key, "value": value,
-                        "when": when, "unique": unique, "by": by, "source": source,
-                        "note": "同一效果只生效一次"})
+            event = {"type": "效果", "effect": "条件修正", "unit": uid, "key": key, "value": value,
+                     "when": when, "unique": unique, "by": by, "source": source,
+                     "note": "同一效果只生效一次"}
+            if zone is not None:
+                event["zone"] = zone
+            self._emit(event)
             return
         for c in u.conditional:
-            if c["key"] == key and c["value"] == value and c["when"] == when and c["by"] == by:
+            if (c["key"] == key and c["value"] == value and c["when"] == when and c["by"] == by
+                    and c.get("zone") == zone):
                 return
         u.conditional.append({"key": key, "value": value, "when": when, "unique": unique, "by": by,
-                              "source": source})
-        self._emit({"type": "效果", "effect": "条件修正", "unit": uid, "key": key, "value": value,
-                    "when": when, "unique": unique, "by": by, "source": source})
+                              "source": source, "zone": zone})
+        event = {"type": "效果", "effect": "条件修正", "unit": uid, "key": key, "value": value,
+                 "when": when, "unique": unique, "by": by, "source": source}
+        if zone is not None:
+            event["zone"] = zone
+        self._emit(event)
 
     def add_random_up(self, uid, low, high, source):
         """随机增伤：记在单位上，每段攻击单独取值（判定注入时取中值）。"""

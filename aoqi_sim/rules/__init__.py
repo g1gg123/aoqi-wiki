@@ -16,6 +16,7 @@ DEFAULT_RULES = {
     "combo_trigger": "self",     # 连携储备的触发：self 持有者自己出手后 / ally 己方任一精灵出手后（待验证）
     "crit_bonus_mode": "add",    # 暴伤提升并入暴击倍率的方式：add 加算（同目标 3.005 = 2 + 1.0、2.4995 = 2 + 0.5）/ mul 乘算
     "hero_rates": "mul",         # 英雄技伤害提升/受伤减少：mul 独立乘区（竞技场对照确认）/ add 并入加法括号（旧算法）
+    "source_zones": "mul",       # 插件标了 zone 的增减伤：mul 各乘区独立相乘 / add 并入加法括号（旧算法）
     "random_up_mode": "add",     # 随机增伤的合并方式：add 并入伤害提升 / mul 独立乘区（待验证）
     "restraint": "mul",          # 属性克制：mul 独立乘区 / off 不计克制
     "vigour_bonus": "mul",       # 超杀气势加成：mul 独立乘区 / off 不计
@@ -37,6 +38,7 @@ RULE_STATUS = {
     "暴击倍率": "已验证（竞技场寒刃泣血打昆吾：非暴 1127128 与暴击 2117656 各重复 6 次以上，扣除不吃暴击的破击加伤后倍数 2.000；旧值 1.96 与「1.921」都是未扣除该目标核心伤害约 4% 高估的结果）",
     "暴伤提升": "部分验证（同一对样本另有 3.005、2.4995，即暴击倍率 2 加上 1.0、0.5：加算）；这两份暴伤提升的来源未建模",
     "英雄技增减伤": "已验证（竞技场 17 场干净样本：(1+25%)×(1−20%) 正好 1.0，括号反推 1.00000/1.10000/0.70005；按独立乘区，其他增减伤仍在加法括号内）",
+    "来源乘区": "机制已实现，默认无插件使用（积木 zone 字段 + 规则 source_zones）。社区考证称英雄技、元魂、星神、星灵各为独立乘区，但竞技场/排位 25 场重放：星神神圣守护相乘时精确命中 8→4，元魂相乘有升有降；当前数据只证实英雄技（见「英雄技增减伤」），其余来源仍按加法，待更多干净样本",
     "随机增伤": "待验证（弑戮无赦/诛敌不息：每次攻击在区间内随机取值，并入伤害提升还是独立乘区由 random_up_mode 选择；"
              "重放与对照取中值）",
     "条件修正": "文档确认（官方星灵文字），叠加与上限待验证",
@@ -77,6 +79,7 @@ RULE_STATUS = {
 _CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "target": ("front_same_row",),
             "combo_trigger": ("self", "ally"), "block_mode": ("power", "chance"),
             "crit_bonus_mode": ("add", "mul"), "hero_rates": ("add", "mul"),
+            "source_zones": ("add", "mul"),
             "random_up_mode": ("add", "mul"),
             "restraint": ("mul", "off"), "vigour_bonus": ("mul", "off")}
 
