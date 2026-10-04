@@ -153,7 +153,7 @@ def cmd_from_report(a, downloader):
         opponent_message = _read_json(a.opponent_json)
         opponent_candidates = opponents_from_messages([opponent_message])
         if not opponent_candidates:
-            raise ValueError("对手阵容 JSON 不含有效的 16_24_F 消息")
+            raise ValueError("对手阵容 JSON 不含有效的对手阵容消息（16_24_F/16_6_11）")
     opponent = (_select_report_opponent(battle, opponent_candidates, selection_warnings)
                 if a.pcap or a.opponent_json else None)
     opponent_addpi = (opponent or {}).get("cf", {}).get("addpi")
@@ -201,12 +201,12 @@ def _report_enemy_uid(battle):
 
 
 def _select_report_opponent(battle, candidates, warnings):
-    """按战报敌方玩家 UID 选择 16_24_F；缺 UID 时只接受唯一候选。"""
+    """按战报敌方玩家 UID 选择对手阵容；缺 UID 时只接受唯一候选。"""
     uid = _report_enemy_uid(battle)
     if uid is not None:
         opponent = candidates.get(uid)
         if opponent is None:
-            warnings.append("抓包中没有该场对手的阵容（16_24_F）")
+            warnings.append("抓包中没有该场对手的阵容（16_24_F/16_6_11）")
         return opponent
     if len(candidates) == 1:
         warnings.append("战报中无法读取敌方玩家 id，抓包中只有一个对手，已使用该阵容")
@@ -214,7 +214,7 @@ def _select_report_opponent(battle, candidates, warnings):
     if candidates:
         warnings.append("战报中无法读取敌方玩家 id，抓包中有多个对手，无法确定本场对手")
     else:
-        warnings.append("抓包中没有该场对手的阵容（16_24_F）")
+        warnings.append("抓包中没有该场对手的阵容（16_24_F/16_6_11）")
     return None
 
 
@@ -399,7 +399,7 @@ def main(argv=None):
     r.add_argument("--battle", type=int, default=1)
     r.add_argument("--roster", default=str(HERE / "output" / "roster.json"))
     r.add_argument("--pcap", help="同场战斗抓包，补齐背包缺少的精灵")
-    r.add_argument("--opponent-json", help="单条 16_24_F 对手阵容消息 JSON（优先于 --pcap 阵容）")
+    r.add_argument("--opponent-json", help="单条对手阵容消息（16_24_F/16_6_11） JSON（优先于 --pcap 阵容）")
     r.add_argument("--formation", help="敌方关卡阵型 ID（有布阵模板时可得到敌方面板）")
     r.add_argument("--enemy-panels", help="手填的敌方面板 JSON：{\"单位ID\": 面板}")
     r.add_argument("--swap", action="append", type=parse_swap, help="替换星神后重算面板：实例ID:原片段=新片段")
