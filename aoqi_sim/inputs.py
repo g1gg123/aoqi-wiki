@@ -102,8 +102,29 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
     codes = progressions or {}
     cfg = src.get("cfg")
     out = {}
+    handler_aliases = []
     race_infos = _report_race_info(src)
     race_bases = {race_id: info["base"] for race_id, info in race_infos.items()}
+
+    def base_of(race_id):
+        race_id = _race_number(race_id)
+        return race_bases.get(race_id, race_id)
+
+    def texts_of(race_id):
+        pet = (src.get("dictionary") or {}).get(str(_race_number(race_id)))
+        if not isinstance(pet, dict):
+            return None
+        texts = []
+        for field in ("legendSkillNo", "norSkillNo", "ultSkillNo"):
+            skill_id = pet.get(field)
+            if skill_id in (None, "", 0, "0"):
+                return None
+            text = _skill_desc(src, skill_id)
+            if not text:
+                return None
+            texts.append(text)
+        return tuple(texts)
+
     for u in units:
         pet = (src.get("dictionary") or {}).get(str(u["race_id"])) or {}
         race_id = _race_number(u["race_id"])
@@ -111,10 +132,14 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         u["base_race_id"] = race_bases.get(race_id, race_id)
         u["sex"] = info["sex"] if info is not None else None
         u["job"] = pet.get("job")
+        legend_skill_id = pet.get("legendSkillNo")
+        if legend_skill_id not in (None, "", 0, "0"):
+            u.setdefault("skills", {})["legend"] = skill_entry(src, legend_skill_id)
         items, unmodeled = [], []
         if cfg is not None:
             items, unmodeled, _w = progression_items(codes.get(u["uid"]), cfg, plugins)
-        r = assemble_unit(u, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, handler_races, items)
+        r = assemble_unit(u, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, handler_races, items,
+                          texts_of=texts_of, base_of=base_of, handler_aliases=handler_aliases)
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
     for owner in units:
@@ -141,7 +166,15 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
             for key in ("clauses", "entries"):
                 out[owner["uid"]][key].extend("继承自契约精灵天命（%s）：%s" % (contract["uid"], text)
                                               for text in result[key])
-    return out
+    return _AssemblyResult(out, handler_aliases)
+
+
+class _AssemblyResult(dict):
+    """保留原字典接口，并携带供 sources 顶层输出的处理器别名清单。"""
+
+    def __init__(self, values, handler_aliases):
+        dict.__init__(self, values)
+        self.handler_aliases = list(handler_aliases)
 
 
 def hero_entry(src, sid):
@@ -631,7 +664,9 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                             % (unit["team"], unit["fighter_id"], unit.get("name")))
     battle_scene = _scene(scene)
     arena_adjust_sources = _arena_adjust_plugins(src, units, battle_scene, warnings, battle=battle)
-    unmodeled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
+    assembled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
+    unmodeled = dict(assembled)
+    handler_aliases = list(getattr(assembled, "handler_aliases", ()))
     heroes = {"0": None, "1": None}
     for team, sid in team_heroes(battle).items():
         heroes[str(team)] = hero_entry(src, sid)
@@ -645,6 +680,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                                      "unmatched": opponent_unmatched if opponent else [],
                                      "affix": opponent_affix, "element_skill": opponent_skill_id},
                         "linked_units": linked_units, "contracts": contracts,
+                        "handler_aliases": handler_aliases,
                         "note": "契约关系按原始记录建立；其余同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}, warnings
 
@@ -811,11 +847,14 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             unit["element"] = _dictionary_element(src, unit.get("race_id"))
     battle_scene = _scene(scene)
     arena_adjust_sources = _arena_adjust_plugins(src, units + enemy, battle_scene, warnings)
-    unmodeled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
+    assembled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
+    unmodeled = dict(assembled)
+    handler_aliases = list(getattr(assembled, "handler_aliases", ()))
     battle_scene["restraint"] = src.get("restraint")
     return {"version": 1, "units": units + enemy,
             "heroes": {"0": hero_entry(src, hero_sid), "1": copy.deepcopy(lineup.get("hero"))},
             "scene": battle_scene,
             "sources": {"kind": "formation_code", "formation_index": decoded.get("i"), "extra": sc_part.get("p"),
                         "element_skills": element_skill_sources, "arena_adjust": arena_adjust_sources,
-                        "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled}}, warnings
+                        "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled,
+                        "handler_aliases": handler_aliases}}, warnings

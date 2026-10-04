@@ -1,5 +1,6 @@
 """自动装配：按技能描述、raceId 与养成编码给单位挂上词条插件、专属处理器、养成插件和子句翻译插件，
 并列出未建模的子句与词条。"""
+import logging
 import re
 
 from .clauses import make_status_effect, translate_partial
@@ -10,6 +11,7 @@ _DRAGON = "[龙尊觉醒]"
 _DAMAGE_REDUCTION_ALIAS = re.compile(r"^受伤降低(\d+(?:\.\d+)?%)$")
 _BLOCK_POWER = re.compile(r"(\d+)点\[格挡之力\]")
 _SKILL_PREFIX = re.compile(r"^(?:普攻|超杀|天命)：")
+_LOG = logging.getLogger(__name__)
 
 # 专属插件仅覆盖通用翻译器不能安全表达的少数句式；原文用于装配时精确去重。
 SPIRIT_PLUGINS = {
@@ -59,6 +61,55 @@ def _base_handler_races():
 _BASE_HANDLER_RACES = None
 
 
+def sibling_handler_race(race_id, base_race_id, handler_races, texts_of, base_of=None):
+    """同本体的处理器与单位三段技能原文都相同时，返回最小处理器 raceId。
+
+    base_of 用于读取候选处理器 raceId 的图鉴本体；缺省时仅将处理器自身 raceId
+    视为本体。装配入口会传入由 race_info 生成的归一本体查询。
+    """
+    race_id = _race_number(race_id)
+    base_race_id = _race_number(base_race_id)
+    candidates = []
+    for candidate in handler_races or ():
+        candidate = _race_number(candidate)
+        if candidate is None or candidate == race_id:
+            continue
+        candidate_base = _race_number(base_of(candidate)) if base_of else candidate
+        if candidate_base == base_race_id:
+            candidates.append(candidate)
+    candidates = sorted(set(candidates))
+    if not candidates or not callable(texts_of):
+        return None
+
+    def normalized_texts(race):
+        try:
+            texts = texts_of(race)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not isinstance(texts, (tuple, list)) or len(texts) != 3:
+            return None
+        if any(not isinstance(text, str) for text in texts):
+            return None
+        return tuple(text.strip() for text in texts)
+
+    unit_texts = normalized_texts(race_id)
+    if unit_texts is None:
+        return None
+    matches = [candidate for candidate in candidates if normalized_texts(candidate) == unit_texts]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        _LOG.warning("单位 %s 有多个同本体处理器原文一致，取 %s", race_id, matches[0])
+    return matches[0]
+
+
+def _race_number(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
 def _handler_translates_skills(race_id):
     from .handlers import load_handlers
     return bool(getattr(load_handlers().get(race_id), "TRANSLATE_SKILLS", False))
@@ -83,7 +134,8 @@ def _clause_text(text):
     return _SKILL_PREFIX.sub("", (text or "").strip(), count=1)
 
 
-def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items_list=()):
+def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items_list=(),
+                  texts_of=None, base_of=None, handler_aliases=None):
     """天命技 + 词条库 + 养成插件清单 → 就地挂插件、处理器与标签，返回未建模的子句与词条。
 
     progression_items_list 是调用方按背包星神/星灵/元魂编码查好的插件项（字符串或
@@ -107,9 +159,17 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
         skills = list(unit["skills"].values()) + list((unit.get("skill_book") or {}).values())
         if any(skill.get("id") in _LOVE_SKILLS for skill in skills):
             _attach(unit, spirit_plugins[0][0])
-    handled_race = unit.get("race_id") if unit.get("race_id") in handler_races else None
+    race_id = unit.get("race_id")
+    handled_race = race_id if race_id in handler_races else None
     if handled_race is None and base_race in handler_races and base_race in _base_handler_races():
         handled_race = base_race                 # 处理器声明了 BASE_RACE_IDS：同本体的皮肤也用它
+    if handled_race is None:
+        alias = sibling_handler_race(race_id, base_race, handler_races, texts_of, base_of)
+        if alias is not None:
+            handled_race = alias
+            if handler_aliases is not None:
+                handler_aliases.append({"uid": unit.get("uid"), "race_id": race_id,
+                                        "handler_race": alias, "reason": "同本体技能原文一致"})
     handled = handled_race is not None
     # 处理器声明 TRANSLATE_SKILLS 时只负责天命，普攻/超杀/技能簿子句照常翻译（如昆吾的「出手后，获得[连击]」）
     translate_skills = handled and _handler_translates_skills(handled_race)

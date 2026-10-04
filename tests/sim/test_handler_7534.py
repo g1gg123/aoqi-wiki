@@ -31,6 +31,7 @@ def test_ultimate_grants_shield_and_actions():
 def test_only_own_ultimate_grants_rewards(skill_id):
     eng, ji = _battle(contract=True)
     eng.begin_round(1)
+    ji.spec["skills"]["ultimate"]["id"] = skill_id
     skill = dict(ji.spec["skills"]["ultimate"], id=skill_id)
     eng.execute(ji, "ultimate", skill)
     assert ji.shield == 1000
@@ -49,6 +50,7 @@ def test_borrowed_ultimate_does_not_grant_rewards_or_spend_limit():
     assert eng.pending_extra == []
     assert not eng.statuses.has(ji.uid, "回气储备")
     assert eng.counter(ji.uid, "超杀灵盾") == 0
+    ji.spec["skills"]["ultimate"]["id"] = 207535
     for _ in range(3):
         eng.execute(ji, "ultimate", dict(ji.spec["skills"]["ultimate"], id=207535))
         eng.clear_extra()

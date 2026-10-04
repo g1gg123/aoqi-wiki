@@ -2,6 +2,7 @@
 import re
 
 from .assemble import UNMODELED_ENTRIES, assemble_unit
+from .assemble import sibling_handler_race
 from .skills import parse_skill
 
 
@@ -14,11 +15,18 @@ def clause_pattern(clause):
     return re.split(r"[，,]", text, maxsplit=1)[0][:14].strip()
 
 
-def spirit_status(spirit, entry_ids, handler_races, group_of):
+def spirit_status(spirit, entry_ids, handler_races, group_of, texts_of=None):
     """用匹配的实战 raceId 装配，保留本体信息与未建模内容。"""
     race = int(spirit["race_id"])
     matches = [r for r in handler_races if r == race or group_of.get(r) == race]
     handler = min(matches) if matches else None
+    handler_reason = None
+    if handler is None and texts_of is not None:
+        base = group_of.get(race, race)
+        handler = sibling_handler_race(race, base, handler_races, texts_of,
+                                       lambda candidate: group_of.get(candidate, candidate))
+        if handler is not None:
+            handler_reason = "同本体技能原文一致"
     descriptions = {s["category"]: s.get("desc") or "" for s in spirit.get("skills") or []}
     unit = {"race_id": handler if handler is not None else race,
             "skills": {"normal": parse_skill(descriptions.get("普通技", "")),
@@ -32,14 +40,28 @@ def spirit_status(spirit, entry_ids, handler_races, group_of):
         state = "部分"
     else:
         state = "未建模"
-    return {"race_id": race, "name": spirit.get("name", ""), "quality": spirit.get("quality", ""),
-            "handler_race_id": handler, "plugins": plugins, "clauses": unmodeled["clauses"],
-            "entries": unmodeled["entries"], "state": state}
+    result = {"race_id": race, "name": spirit.get("name", ""), "quality": spirit.get("quality", ""),
+              "handler_race_id": handler, "plugins": plugins, "clauses": unmodeled["clauses"],
+              "entries": unmodeled["entries"], "state": state}
+    if handler_reason:
+        result["handler_reason"] = handler_reason
+    return result
 
 
 def lingchu_status(lingchu, entry_ids, handler_races, group_of):
     """逐只装配并统计未建模句型、词条涉及的精灵数。"""
-    spirits = sorted((spirit_status(s, entry_ids, handler_races, group_of)
+    texts_by_race = {}
+    for spirit in lingchu.get("spirits") or []:
+        descriptions = {item.get("category"): item.get("desc") or ""
+                       for item in spirit.get("skills") or [] if isinstance(item, dict)}
+        texts = (descriptions.get("神运技"), descriptions.get("普通技"), descriptions.get("超杀技"))
+        try:
+            race = int(spirit["race_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        texts_by_race[race] = texts if all(isinstance(text, str) and text for text in texts) else None
+
+    spirits = sorted((spirit_status(s, entry_ids, handler_races, group_of, texts_by_race.get)
                       for s in lingchu.get("spirits") or []), key=lambda s: s["race_id"])
     states = {"已覆盖": 0, "部分": 0, "未建模": 0}
     patterns, entries = {}, {}
@@ -82,7 +104,10 @@ def status_text(report):
     lines += ["", "逐只建模状态"]
     for spirit in report["spirits"]:
         handler = spirit["handler_race_id"]
+        handler_text = ("（处理器（同本体原文一致：%s））" % handler
+                        if spirit.get("handler_reason") == "同本体技能原文一致"
+                        else "（处理器 race%d）" % handler if handler is not None else "")
         lines.append("race%d %s [%s]%s" % (spirit["race_id"], spirit["name"], spirit["state"],
-                                          "（处理器 race%d）" % handler if handler is not None else ""))
+                                          handler_text))
         lines += ["  子句：" + x for x in spirit["clauses"]] + ["  词条：" + x for x in spirit["entries"]]
     return "\n".join(lines) + "\n"

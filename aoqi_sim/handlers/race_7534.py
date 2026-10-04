@@ -26,7 +26,6 @@ KING_RACES = frozenset((6874, 7295, 6924, 7297, 6567, 6807, 6790, 6958, 7299,
                         6658, 6805, 7257, 7397))
 
 _ULTIMATE_LIMIT = 3            # 超杀全部效果可触发 3 次
-_OWN_ULTIMATES = frozenset((207532, 207533, 207534, 207535, 207536))
 _SUPPLY_ROUNDS = 3             # 前 3 个大回合开始时获得[生命补给]
 _SUPPLY_RATE = 0.25            # 携带灵初五王/灵初龙脉五王时的补给比例
 _FIXED_DAMAGE = 2000           # 天命技的[固伤提升·2000]
@@ -88,7 +87,7 @@ def on_round_start(api, ctx):
 def on_after_action(api, ctx):
     me, actor = ctx["owner"], ctx["actor"]
     if (actor is None or actor.uid != me.uid or api.current_kind != "ultimate"
-            or ctx.get("skill_id") not in _OWN_ULTIMATES):
+            or api.skill_role(me.uid, ctx.get("skill_id")) != "ultimate"):
         return
     if api.counter(me.uid, "超杀灵盾") >= _ULTIMATE_LIMIT:
         return

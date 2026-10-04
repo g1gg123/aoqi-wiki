@@ -98,6 +98,21 @@ class HandlerAPI(object):
     def unit(self, uid):
         return self._engine.units[uid]
 
+    def skill_role(self, uid, skill_id):
+        """按单位输入中的技能编号返回天命、普攻或超杀角色。"""
+        wanted = _skill_number(skill_id)
+        if wanted is None:
+            return None
+        spec = self._engine.units[uid].spec
+        skills = spec.get("skills") or {}
+        for role in ("normal", "ultimate", "legend"):
+            skill = skills.get(role)
+            if not isinstance(skill, dict):
+                continue
+            if _skill_number(skill.get("id")) == wanted:
+                return role
+        return None
+
     def resource(self, team, name):
         return self._engine.resources.get(team, {}).get(name, {}).get("value", 0)
 
@@ -121,3 +136,12 @@ class HandlerAPI(object):
 
     def status(self, uid, name):
         return self._engine.statuses.get(uid, name)
+
+
+def _skill_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
