@@ -51,14 +51,14 @@ def test_extract_events_sums_multisegment_damage_and_marks_capped_hits():
     ])]}
     events = extract_events(battle)
     assert [ev["actual"] for ev in events] == [300, 200, 100]
-    assert [ev["capped"] for ev in events] == [None, "灵盾破碎无溢出", "击杀截断"]
+    assert [ev["capped"] for ev in events] == [None, "灵盾破碎无溢出", None]
     units = {(1, 5): {"stats": {"超物攻": 600}, "kind": "物"},
              (0, 9): {"stats": {"超物防": 100}, "kind": "物"},
              (0, 8): {"stats": {"超物防": 100}, "kind": "物"},
              (0, 7): {"stats": {"超物防": 100}, "kind": "物"}}
     rows, _ = check_events(events[1:], units, {"206002": 1.0}, {})
-    assert [row["status"] for row in rows] == ["skipped", "skipped"]
-    assert [row["reason"] for row in rows] == ["灵盾破碎无溢出（只能当下限）", "击杀截断（只能当下限）"]
+    assert [row["status"] for row in rows] == ["skipped", "predicted"]   # 击杀记录的是完整伤害
+    assert rows[0]["reason"] == "灵盾破碎无溢出（只能当下限）"
 
 
 def test_check_events_calibrates_then_predicts_other_targets():

@@ -115,8 +115,8 @@ def _hits(rec, eng, diagnostics, where):
         capped = None
         if (hp_damage == 0 and shield_damage not in (None, 0) and _num(tn.get("ashp")) == 0):
             capped = "灵盾破碎无溢出"
-        elif hp_damage is not None and hp_damage < 0 and _num(tn.get("ahp")) == 0:
-            capped = "击杀截断"
+        # 击杀时战报记录的是完整伤害（17 场竞技场配对：215 次击杀中 213 次记录扣血大于挨打前生命），
+        # 不是剩余生命，所以不再按「击杀截断」跳过；只有灵盾破碎无溢出才是下限。
         out.append({"uid": uid, "value": int(round(value)), "critical": bool(t.get("critical")),
                     "block": bool(t.get("block")), "capped": capped})
     return out

@@ -75,14 +75,14 @@ def test_missing_panel_still_exports_available_components_without_extra_unsuppor
     assert result["checks"][6]["skipped"] == {"缺少面板": 1}
 
 
-def test_kill_truncated_damage_sample_keeps_components_and_skip_reason():
+def test_kill_damage_sample_is_full_damage_not_capped():
     data, report = _single_hit(damage=300, hp_after=0)
     report["actions"][0]["targets"][0]["raw"]["tn"]["ahp"] = 0
 
     sample = replay(data, report, {})["damage_samples"][0]
 
-    assert sample["capped"] == "击杀截断"
-    assert "击杀截断" in sample["skip"]
+    assert sample["capped"] is None              # 击杀时战报记录的是完整伤害
+    assert sample["skip"] is None
     assert sample["components"] is not None
 
 

@@ -6,16 +6,16 @@ from tests.sim.simbuild import make_input, make_unit
 from tests.sim.test_replay import battle, by_key, rec
 
 
-def _case(capped="击杀截断", damage=300):
+def _case(capped="灵盾破碎无溢出", damage=300):
     units = [make_unit(0, 1, 0), make_unit(1, 2, 0, hp=10 ** 6)]
-    record = rec(1, (0, 1), 101, [((1, 2), damage, 0 if capped == "击杀截断" else 10 ** 6)])
+    record = rec(1, (0, 1), 101, [((1, 2), damage, 10 ** 6)])
     if capped == "灵盾破碎无溢出":
         units[1]["initial"] = {"max_hp": 10 ** 6, "hp": 10 ** 6, "shield": damage, "vigour": 0}
         record["targets"][0]["raw"]["tn"].update(att_hps="0", att_shps=str(-damage), ashp=0)
     return make_input(units), battle([record])
 
 
-@pytest.mark.parametrize("capped", ["击杀截断", "灵盾破碎无溢出"])
+@pytest.mark.parametrize("capped", ["灵盾破碎无溢出"])
 @pytest.mark.parametrize("damage,matched", [(300, 1), (500, 1), (700, 0)])
 def test_capped_damage_checks_lower_bound(capped, damage, matched):
     data, report = _case(capped, damage)
@@ -37,7 +37,7 @@ def test_capped_damage_checks_lower_bound(capped, damage, matched):
         capped, 500, "%s（只能当下限）" % capped)
 
 
-@pytest.mark.parametrize("capped", ["击杀截断", "灵盾破碎无溢出"])
+@pytest.mark.parametrize("capped", ["灵盾破碎无溢出"])
 def test_capped_damage_without_panel_is_skipped(capped):
     data, report = _case(capped)
     data["units"][0]["panel"] = None
@@ -60,7 +60,7 @@ def test_capped_other_skill_uses_existing_skip_order(in_book, multiplier, reason
     lower = checks["damage_lower"]
     assert lower["skipped"] == ({reason: 1} if reason else {})
     assert (lower["checked"], lower["matched"]) == ((0, 0) if reason else (1, 1))
-    assert checks["damage_single"]["skipped"] == {"击杀截断（只能当下限）": 1}
+    assert checks["damage_single"]["skipped"] == {"灵盾破碎无溢出（只能当下限）": 1}
 
 
 def test_uncapped_damage_keeps_single_check_and_no_lower_bound_count():
@@ -76,7 +76,7 @@ def test_uncapped_damage_keeps_single_check_and_no_lower_bound_count():
 
 def test_lower_bound_summary_and_text_include_multiple_battles():
     results = [replay(*_case(capped, damage), {}) for capped, damage in [
-        ("击杀截断", 300), ("灵盾破碎无溢出", 700)]]
+        ("灵盾破碎无溢出", 300), ("灵盾破碎无溢出", 700)]]
     data, report = _case()
     data["units"][0]["panel"] = None
     data["units"][0]["initial"] = {"max_hp": 1000, "hp": 1000, "vigour": 0}
