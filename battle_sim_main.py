@@ -141,21 +141,25 @@ def cmd_from_report(a, downloader):
     scene, scene_warnings = _scene_options(a, plugins)
     scene = dict(scene or {})
     battle = load_battle(a.inspection, a.battle)
-    roster = _read_json(a.roster) if a.roster and os.path.exists(a.roster) else {"pets": []}
-    raws = {int(p["instance_id"]): p.get("raw") or {} for p in roster.get("pets") or []}
+    trial = bool(getattr(a, "trial", False))
+    roster_path = a.roster or str(HERE / "output" / "roster.json")
+    roster = (_read_json(roster_path) if not trial and os.path.exists(roster_path) else {"pets": []})
+    raws = {} if trial else {int(p["instance_id"]): p.get("raw") or {} for p in roster.get("pets") or []}
     selection_warnings = []
     opponent_candidates = {}
-    if a.pcap:
+    if not trial and a.pcap:
         for iid, rec in pcap_pets(a.pcap).items():
             raws.setdefault(iid, rec)
         opponent_candidates = opponents_from_pcap(a.pcap)
-    if a.opponent_json:
+    if not trial and a.opponent_json:
         opponent_message = _read_json(a.opponent_json)
         opponent_candidates = opponents_from_messages([opponent_message])
         if not opponent_candidates:
             raise ValueError("对手阵容 JSON 不含有效的对手阵容消息（16_24_F/16_6_11）")
     opponent = (_select_report_opponent(battle, opponent_candidates, selection_warnings)
-                if a.pcap or a.opponent_json else None)
+                if not trial and (a.pcap or a.opponent_json) else None)
+    if trial and (a.roster or a.pcap or a.opponent_json or a.formation or a.enemy_panels or a.swap):
+        selection_warnings.append("试用模式忽略背包/对手/布阵面板来源")
     opponent_addpi = (opponent or {}).get("cf", {}).get("addpi")
     has_opponent_affix = type(opponent_addpi) is int and 0 <= opponent_addpi <= 9
     opponent_affix = opponent_addpi if has_opponent_affix else 0
@@ -163,10 +167,11 @@ def cmd_from_report(a, downloader):
     if opponent and has_opponent_affix:
         selection_warnings.append("敌方阵型加成取自对手阵容 addpi=%d（编号对应待验证）" % opponent_addpi)
     src = load_sources(fetch_all(downloader, keys=KEYS).files)
-    overrides = _read_json(a.enemy_panels) if a.enemy_panels else None
-    inp, warnings = from_report(src, battle, raws, a.swap or [], a.formation, overrides,
+    overrides = _read_json(a.enemy_panels) if not trial and a.enemy_panels else None
+    inp, warnings = from_report(src, battle, raws, [] if trial else a.swap or [],
+                                None if trial else a.formation, overrides,
                                 scene=scene, own_element_skills=a.element_skill or (), opponent=opponent,
-                                **_assembly(a, plugins))
+                                trial=trial, **_assembly(a, plugins))
     _write(target.resolve().parent, {target.name: _dump(inp)})
     if a.save_enemy:
         save_lineup(a.save_enemy, lineup_from_input(inp))
@@ -397,7 +402,7 @@ def main(argv=None):
     r = sub.add_parser("from-report", help="从战报生成战斗输入")
     r.add_argument("--inspection", required=True)
     r.add_argument("--battle", type=int, default=1)
-    r.add_argument("--roster", default=str(HERE / "output" / "roster.json"))
+    r.add_argument("--roster", help="背包导出 JSON（默认读取 output/roster.json；试用模式忽略）")
     r.add_argument("--pcap", help="同场战斗抓包，补齐背包缺少的精灵")
     r.add_argument("--opponent-json", help="单条对手阵容消息（16_24_F/16_6_11） JSON（优先于 --pcap 阵容）")
     r.add_argument("--formation", help="敌方关卡阵型 ID（有布阵模板时可得到敌方面板）")
@@ -406,6 +411,8 @@ def main(argv=None):
     r.add_argument("--save-enemy", help="同时把敌方阵容保存到该文件")
     r.add_argument("--affix", type=int, choices=range(10), help="我方阵型加成编号（0–9）")
     r.add_argument("--element-skill", type=int, action="append", help="我方元能技技能号（战报不记录，可重复）")
+    r.add_argument("--trial", action="store_true",
+                   help="精灵试用战报：双方都按养成模板 5 装配面板，忽略背包与对手记录")
     r.add_argument("--out", required=True, help="输出的战斗输入 JSON")
     r.add_argument("--cache", default=str(HERE / "cache"))
     r.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")

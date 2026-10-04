@@ -109,6 +109,25 @@ def _legend(src, race_id):
     return sid, legend_hp_rate(_skill_desc(src, sid))
 
 
+def template_panel(src, race_id, strengthen_id=5):
+    """按精灵养成模板计算面板，并返回模板键、编码和属性解析警告。"""
+    race = int(race_id)
+    key = template_key(race, src["dictionary"])
+    recipe = (src.get("ideals") or {}).get("PET_CONFIGS", {}).get(key)
+    if recipe is None:
+        return {"race_id": race, "template_key": key, "template_id": strengthen_id,
+                "codes": None, "panel": None,
+                "warnings": ["raceId %s（模板键 %s）没有养成模板配方" % (race, key)]}
+    codes = template_codes(recipe, strengthen_id, src["gift_names"])
+    if race not in src["base"]:
+        return {"race_id": race, "template_key": key, "template_id": strengthen_id,
+                "codes": codes, "panel": None, "warnings": ["raceId %s 没有基础数据" % race]}
+    panel, warnings = panel_from_codes(codes, src["base"][race], src["cfg"], src["star_plans"],
+                                       src["stage_plans"], src["equip_names"])
+    return {"race_id": race, "template_key": key, "template_id": strengthen_id,
+            "codes": codes, "panel": panel, "warnings": warnings}
+
+
 def enemy_panels(src, formation_id):
     """返回 ({单位ID: 敌方单位信息}, 布阵其余字段, warnings)。"""
     formation = src["formations"].get(str(formation_id))
@@ -118,19 +137,18 @@ def enemy_panels(src, formation_id):
     by_id = {int(p["id"]): p for p in formation.get("pets") or [] if "id" in p}
     for pet in formation.get("pets") or []:
         race = int(pet["r"])
-        key = template_key(race, src["dictionary"])
-        recipe = src["ideals"]["PET_CONFIGS"].get(key)
-        if recipe is None:
-            raise PanelError("raceId %s（模板键 %s）没有养成模板配方" % (race, key))
-        codes = template_codes(recipe, pet.get("strengthenId"), src["gift_names"])
-        if race not in src["base"]:
+        template = template_panel(src, race, pet.get("strengthenId"))
+        if template["codes"] is None:
+            raise PanelError("raceId %s（模板键 %s）没有养成模板配方"
+                             % (race, template["template_key"]))
+        if template["panel"] is None:
             raise PanelError("raceId %s 没有基础数据" % race)
-        panel, w = panel_from_codes(codes, src["base"][race], src["cfg"], src["star_plans"],
-                                    src["stage_plans"], src["equip_names"])
-        warnings += ["敌方 %s：%s" % (race, x) for x in w]
+        key = template["template_key"]
+        warnings += ["敌方 %s：%s" % (race, x) for x in template["warnings"]]
         stage, unknown = parse_stage_buffs(pet.get("buff"))
         units[int(pet["id"])] = {"race_id": race, "name": pet.get("n"), "template_key": key,
-                                 "template_id": pet.get("strengthenId"), "codes": codes, "panel": panel,
+                                 "template_id": template["template_id"], "codes": template["codes"],
+                                 "panel": template["panel"],
                                  "stage": stage, "unknown_buffs": unknown,
                                  "contract": {k: pet[k] for k in ("sepi", "srpi") if k in pet},
                                  "companion_race": _companion_from_formation(pet, by_id)}

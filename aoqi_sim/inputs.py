@@ -4,7 +4,7 @@ import json
 import os
 
 from aoqi_client.formation_code import build_slots, decode, pets_by_base, race_info
-from aoqi_client.panel import progression_props
+from aoqi_client.panel import PanelError, progression_props, template_key
 
 from .assemble import assemble_unit
 from .handlers.race_7534 import RACE_IDS as JI_RACES, KING_RACES
@@ -12,7 +12,8 @@ from .damage import skill_multiplier
 from .model import DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
 from .skills import parse_skill
-from .sources import _skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw, team_heroes
+from .sources import (_skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw,
+                      team_heroes, template_panel)
 
 
 def slot_from_xy(x, y):
@@ -444,7 +445,7 @@ def _infer_relations(units, warnings):
 
 
 def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None,
-                entry_ids=(), handler_races=(), plugins=None, own_element_skills=(), opponent=None):
+                entry_ids=(), handler_races=(), plugins=None, own_element_skills=(), opponent=None, trial=False):
     """战报 → BattleInput。开战值（生命、气势、灵盾）直接取自战报；面板：我方按背包编码重算（可替换星神），
     敌方依次取布阵模板（formation_id）、对手原始记录和用户提供的面板，都没有时为 None。契约关系来自我方sppl、敌方sepi，
     其余同格多个单位按起始气势推断（见 _infer_relations）。
@@ -454,6 +455,14 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     own_element_skills 可指定一个或多个技能号，为我方匹配属性的单位挂[元素活化]。
     """
     warnings = []
+    trial_units = {}
+    if trial:
+        if (raws or swaps or opponent or formation_id not in (None, "") or enemy_panel_overrides):
+            warnings.append("试用模式忽略背包/对手/布阵面板来源")
+        raws = {}
+        opponent = None
+        formation_id = None
+        enemy_panel_overrides = None
     enemies, formation_info = {}, {}
     if formation_id:
         enemies, formation_info, w = enemy_panels(src, formation_id)
@@ -544,7 +553,23 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         team, fid = f["team_id"], f["fighter_id"]
         raw = f.get("raw") or {}
         record, panel = None, None
-        if team == 0 and fid in raws:
+        uid = uid_of(team, fid)
+        if trial:
+            race = f.get("race_id")
+            try:
+                template = template_panel(src, race, 5)
+                trial_units[uid] = template["template_key"]
+                progressions[uid] = template.get("codes") or {}
+                if template.get("panel") is None:
+                    warnings.append("试用单位 %s（%s）没有养成模板 5" % (fid, f.get("name") or ""))
+                else:
+                    panel = _panel_keys(template["panel"])
+                    warnings += ["试用单位 %s：%s" % (fid, warning)
+                                 for warning in template.get("warnings") or []]
+            except (KeyError, PanelError, TypeError, ValueError):
+                trial_units[uid] = template_key(race, src.get("dictionary") or {})
+                warnings.append("试用单位 %s（%s）没有养成模板 5" % (fid, f.get("name") or ""))
+        elif team == 0 and fid in raws:
             record = apply_swaps(raws[fid], swaps)
             p, w = panel_from_raw(src, record)
             warnings += ["我方 %s：%s" % (fid, x) for x in w]
@@ -585,7 +610,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                 warnings.append("队 %d 单位 %s（%s）匹配到多条天觉契约兽记录，候选 id：%s"
                                 % (team, fid, f.get("name"), candidate_ids))
         unit = {
-            "uid": uid_of(team, fid), "team": team, "fighter_id": fid, "race_id": f.get("race_id"),
+            "uid": uid, "team": team, "fighter_id": fid, "race_id": f.get("race_id"),
             "element": raw.get("attr") or None,
             "name": f.get("name") or "", "slot": slot_from_xy(f["position"]["x"], f["position"]["y"]),
             "panel": panel,
@@ -647,6 +672,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     _infer_relations(units, warnings)
     units_by_uid = {unit["uid"]: unit for unit in units}
     for unit in units:
+        if trial:
+            continue
         relation = unit.get("relation") or {}
         owner = units_by_uid.get(relation.get("owner")) if relation.get("kind") == "神使" else None
         if unit["panel"] is not None or owner is None or owner["panel"] is None:
@@ -671,8 +698,9 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     for team, sid in team_heroes(battle).items():
         heroes[str(team)] = hero_entry(src, sid)
     battle_scene["restraint"] = src.get("restraint")
-    return {"version": 1, "units": units, "heroes": heroes, "scene": battle_scene,
-            "sources": {"kind": "report", "battle_id": battle.get("battle_id"), "formation_id": formation_id,
+    result = {"version": 1, "units": units, "heroes": heroes, "scene": battle_scene,
+            "sources": {"kind": "trial" if trial else "report", "battle_id": battle.get("battle_id"),
+                        "formation_id": None if trial else formation_id,
                         "element_skills": element_skill_sources, "arena_adjust": arena_adjust_sources,
                         "opponent": {"uid": opponent.get("uid") if opponent else None,
                                      "name": opponent.get("name") if opponent else None,
@@ -682,7 +710,10 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                         "linked_units": linked_units, "contracts": contracts,
                         "handler_aliases": handler_aliases,
                         "note": "契约关系按原始记录建立；其余同格多个单位按起始气势推断："
-                                "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}, warnings
+                                "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}
+    if trial:
+        result["sources"]["trial"] = {"template_id": 5, "units": trial_units}
+    return result, warnings
 
 
 def lineup_from_input(inp):
