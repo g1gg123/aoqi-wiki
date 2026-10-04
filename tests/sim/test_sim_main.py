@@ -1,6 +1,8 @@
 import json
 import os
 
+import pytest
+
 import battle_sim_main as app
 from tests.sim.simbuild import make_input, make_unit
 
@@ -219,6 +221,44 @@ def test_replay_rejects_unpaired_arguments(tmp_path):
     assert app.main(["replay", "--input", a_in, "--input", a_in, "--inspection", a_insp,
                      "--out", str(tmp_path / "x")]) == 1
     assert not (tmp_path / "x").exists()
+
+
+@pytest.mark.parametrize("battle_numbers, expected_ids", [
+    ([], ["synthetic-1", "synthetic-1"]),
+    ([1], ["synthetic-1", "synthetic-1"]),
+    ([2], ["synthetic-2", "synthetic-2"]),
+    ([1, 2], ["synthetic-1", "synthetic-2"]),
+])
+def test_replay_pairs_battle_numbers_with_inspections(tmp_path, battle_numbers, expected_ids):
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    inputs = [write(tmp_path / ("in%d.json" % n), make_input(replay_units())) for n in (1, 2)]
+    battles = [dict(replay_battle(good_records()), battle_id="synthetic-%d" % n) for n in (1, 2)]
+    insp = write(tmp_path / "insp.json", {"status": "found", "capture_complete": True, "battles": battles})
+    out = tmp_path / "replayed"
+    args = ["replay", "--plugins", str(plugins), "--out", str(out)]
+    for inp in inputs:
+        args.extend(["--input", inp, "--inspection", insp])
+    for number in battle_numbers:
+        args.extend(["--battle", str(number)])
+
+    assert app.main(args) == 0
+    for n, battle_id in enumerate(expected_ids, 1):
+        result = json.loads((out / ("%d-%s" % (n, battle_id)) / "replay.json").read_text(encoding="utf-8"))
+        assert result["battle_id"] == battle_id
+        assert result["input"] == inputs[n - 1]
+
+
+def test_replay_rejects_unpaired_battle_numbers(tmp_path, capsys):
+    inp, insp = replay_files(tmp_path, "a")
+    out = tmp_path / "replayed"
+    args = ["replay", "--battle", "1", "--battle", "2", "--out", str(out)]
+    for _ in range(3):
+        args.extend(["--input", inp, "--inspection", insp])
+
+    assert app.main(args) == 1
+    assert "--battle 必须给 1 个或与 --inspection 个数相同（现在 2 个对 3 个）" in capsys.readouterr().out
+    assert not out.exists()
 
 
 def test_coverage_command(tmp_path):

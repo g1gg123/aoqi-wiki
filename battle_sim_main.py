@@ -305,7 +305,13 @@ def cmd_replay(a):
     inputs, inspections = a.input or [], a.inspection or []
     if not inputs or len(inputs) != len(inspections):
         raise ValueError("--input 与 --inspection 必须成对给出（现在 %d 个对 %d 个）" % (len(inputs), len(inspections)))
-    pairs = [(_read_json(i), load_battle(s, a.battle), i, s) for i, s in zip(inputs, inspections)]
+    battles = a.battle or [1]
+    if len(battles) == 1:
+        battles = battles * len(inspections)
+    elif len(battles) != len(inspections):
+        raise ValueError("--battle 必须给 1 个或与 --inspection 个数相同（现在 %d 个对 %d 个）" % (
+            len(battles), len(inspections)))
+    pairs = [(_read_json(i), load_battle(s, b), i, s) for i, s, b in zip(inputs, inspections, battles)]
     plugins = load_dir(a.plugins)
     out, results, merged_samples = Path(a.out), [], []
     for n, (inp, battle, ipath, spath) in enumerate(pairs, 1):
@@ -432,7 +438,8 @@ def main(argv=None):
     rp = sub.add_parser("replay", help="逐步重放：按战报逐条执行并分模块统计一致率")
     rp.add_argument("--input", action="append", help="战斗输入 JSON，可重复，与 --inspection 按顺序配对")
     rp.add_argument("--inspection", action="append", help="战报检查结果 JSON，可重复")
-    rp.add_argument("--battle", type=int, default=1)
+    rp.add_argument("--battle", type=int, action="append",
+                    help="战报序号（从 1 开始），可重复，与 --inspection 按顺序配对；只给一个时用于全部")
     rp.add_argument("--plugins", default=str(HERE / "plugins"))
     rp.add_argument("--out", required=True, help="输出目录")
     cv = sub.add_parser("coverage", help="汇总战斗输入的未建模内容、灵初精灵的建模状态或养成条目清单")
