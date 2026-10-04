@@ -2,6 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+**回复语言：与用户的所有交流（含工具调用之间的进度说明、表格、实验设计）一律使用简体中文，任何时候都不要切换成英文。**
+
 ## 项目概述
 
 本仓库是奥奇传说（百田，Flash 游戏，通过 My奥奇传说Pro 运行）的数据工具，纯 Python 实现，没有构建步骤。包含以下命令行入口：
