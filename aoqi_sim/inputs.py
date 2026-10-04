@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import re
 
 from aoqi_client.formation_code import build_slots, decode, pets_by_base, race_info
 from aoqi_client.panel import PanelError, progression_props, template_key
@@ -890,3 +891,46 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
                         "element_skills": element_skill_sources, "arena_adjust": arena_adjust_sources,
                         "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled,
                         "handler_aliases": handler_aliases}}, warnings
+
+
+_UNIT_PLUGIN = re.compile(r"^(\d+:\d+)=(-?)(.+)$")
+
+
+def parse_unit_plugin(text):
+    """「单位UID=插件ID」加插件，「单位UID=-插件ID」去掉插件；UID 形如 1:3264（阵营:单位ID）。"""
+    m = _UNIT_PLUGIN.match(str(text).replace(" ", ""))
+    if not m or not m.group(3).strip("-"):
+        raise ValueError("单位插件写法应为 阵营:单位ID=插件ID（去掉写成 =-插件ID）：%s" % text)
+    return {"uid": m.group(1), "op": "remove" if m.group(2) else "add", "plugin": m.group(3)}
+
+
+def _plugin_id(item):
+    return item.get("id") if isinstance(item, dict) else item
+
+
+def apply_unit_plugins(inp, specs, library):
+    """按 parse_unit_plugin 的结果给单位加/去插件（试用界面手动改的星神、星轮等抓包拿不到，由用户提供）。
+
+    单位不存在、插件库里没有要加的插件、要去的插件没挂、要加的插件已经挂了，都直接报错，
+    不静默跳过；只加面板的星神不是插件，不能用这种方式改。改动记在 sources.unit_plugins。
+    """
+    units = {unit["uid"]: unit for unit in inp.get("units") or []}
+    for spec in specs:
+        unit = units.get(spec["uid"])
+        if unit is None:
+            raise ValueError("战斗输入里没有单位 %s（可用：%s）" % (spec["uid"], "、".join(units)))
+        plugins = unit.setdefault("plugins", [])
+        ids = [_plugin_id(item) for item in plugins]
+        if spec["op"] == "add":
+            if spec["plugin"] not in library:
+                raise ValueError("插件库里没有 %s（只加面板的星神不是插件）" % spec["plugin"])
+            if spec["plugin"] in ids:
+                raise ValueError("单位 %s 已经挂了 %s" % (spec["uid"], spec["plugin"]))
+            plugins.append(spec["plugin"])
+        else:
+            if spec["plugin"] not in ids:
+                raise ValueError("单位 %s 没有挂插件 %s（现有：%s）"
+                                 % (spec["uid"], spec["plugin"], "、".join(map(str, ids)) or "无"))
+            plugins.pop(ids.index(spec["plugin"]))
+    inp.setdefault("sources", {})["unit_plugins"] = list(specs)
+    return inp

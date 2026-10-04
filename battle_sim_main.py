@@ -28,7 +28,8 @@ from aoqi_sim.compare import compare, injected_judgements
 from aoqi_sim.effects import PluginError
 from aoqi_sim.engine import Engine, SimulationError
 from aoqi_sim.handlers import load_handlers, load_scene_handlers
-from aoqi_sim.inputs import from_formation, from_report, lineup_from_input, load_lineup, save_lineup
+from aoqi_sim.inputs import (apply_unit_plugins, from_formation, from_report, lineup_from_input, load_lineup,
+                             parse_unit_plugin, save_lineup)
 from aoqi_sim.lingchu_status import lingchu_status, status_text
 from aoqi_sim.model import InputError
 from aoqi_sim.opponents import opponents_from_messages, opponents_from_pcap
@@ -172,6 +173,8 @@ def cmd_from_report(a, downloader):
                                 None if trial else a.formation, overrides,
                                 scene=scene, own_element_skills=a.element_skill or (), opponent=opponent,
                                 trial=trial, **_assembly(a, plugins))
+    if a.unit_plugin:
+        apply_unit_plugins(inp, a.unit_plugin, plugins)
     _write(target.resolve().parent, {target.name: _dump(inp)})
     if a.save_enemy:
         save_lineup(a.save_enemy, lineup_from_input(inp))
@@ -413,6 +416,8 @@ def main(argv=None):
     r.add_argument("--element-skill", type=int, action="append", help="我方元能技技能号（战报不记录，可重复）")
     r.add_argument("--trial", action="store_true",
                    help="精灵试用战报：双方都按养成模板 5 装配面板，忽略背包与对手记录")
+    r.add_argument("--unit-plugin", action="append", type=parse_unit_plugin,
+                   help="给单位加/去插件（试用界面手动改的星神、星轮）：阵营:单位ID=插件ID，去掉写 =-插件ID，可重复")
     r.add_argument("--out", required=True, help="输出的战斗输入 JSON")
     r.add_argument("--cache", default=str(HERE / "cache"))
     r.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
