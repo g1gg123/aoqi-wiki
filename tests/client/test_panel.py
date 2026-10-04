@@ -89,6 +89,11 @@ def test_template_codes_for_challenge_template():
     assert codes["stargod"] == "51:8#61:8#54:8#88:8:79"
     assert codes["badge"] == "613:7#479:1|614:7#480:1"
     assert codes["astrolabe"] == "0:1|1:1#357:1:1" and codes["sacred"] == "1064#1#9"
+    # 精灵试用的「完美」养成：万变金星保持原样（79），不变成推荐星神
+    plain = template_codes(recipe, 5, GIFT_NAMES, wildcard_converted=False)
+    assert plain["stargod"] == "51:8#61:8#54:8#79:8"
+    assert {k: v for k, v in plain.items() if k != "stargod"} == \
+        {k: v for k, v in codes.items() if k != "stargod"}
     with pytest.raises(PanelError):
         template_codes(recipe, 6, GIFT_NAMES)
     with pytest.raises(PanelError):

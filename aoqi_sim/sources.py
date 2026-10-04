@@ -109,8 +109,11 @@ def _legend(src, race_id):
     return sid, legend_hp_rate(_skill_desc(src, sid))
 
 
-def template_panel(src, race_id, strengthen_id=5):
-    """按精灵养成模板计算面板，并返回模板键、编码和属性解析警告。"""
+def template_panel(src, race_id, strengthen_id=5, wildcard_converted=True):
+    """按精灵养成模板计算面板，并返回模板键、编码和属性解析警告。
+
+    wildcard_converted 见 template_codes：精灵试用传 False（万变金星不变成推荐星神）。
+    """
     race = int(race_id)
     key = template_key(race, src["dictionary"])
     recipe = (src.get("ideals") or {}).get("PET_CONFIGS", {}).get(key)
@@ -118,7 +121,7 @@ def template_panel(src, race_id, strengthen_id=5):
         return {"race_id": race, "template_key": key, "template_id": strengthen_id,
                 "codes": None, "panel": None,
                 "warnings": ["raceId %s（模板键 %s）没有养成模板配方" % (race, key)]}
-    codes = template_codes(recipe, strengthen_id, src["gift_names"])
+    codes = template_codes(recipe, strengthen_id, src["gift_names"], wildcard_converted)
     if race not in src["base"]:
         return {"race_id": race, "template_key": key, "template_id": strengthen_id,
                 "codes": codes, "panel": None, "warnings": ["raceId %s 没有基础数据" % race]}

@@ -55,7 +55,7 @@ def test_template_panel_matches_enemy_panels_for_same_race():
 def test_from_report_trial_uses_template_five_for_both_teams():
     src = src_stub()
     report = battle(fighter(0, x=0), fighter(1, x=1, y=2))
-    expected = template_panel(src, 6982, 5)
+    expected = template_panel(src, 6982, 5, wildcard_converted=False)
 
     inp, _ = from_report(src, report, {}, trial=True)
 
@@ -75,7 +75,7 @@ def test_from_report_trial_ignores_colliding_roster_opponent_and_panel_sources()
                                 enemy_panel_overrides=overrides,
                                 opponent={"records": {3375: roster_record}}, trial=True)
 
-    template = template_panel(src, 6982, 5)
+    template = template_panel(src, 6982, 5, wildcard_converted=False)
     assert all(unit["panel"] == panel_keys(template["panel"]) for unit in inp["units"])
     assert "试用模式忽略背包/对手/布阵面板来源" in warnings
 
@@ -91,8 +91,9 @@ def test_from_report_trial_assembles_each_units_template_progressions(monkeypatc
 
     monkeypatch.setattr(input_module, "_assemble", capture)
     from_report(src, report, {}, trial=True)
-    codes = template_panel(src, 6982, 5)["codes"]
+    codes = template_panel(src, 6982, 5, wildcard_converted=False)["codes"]
 
+    assert codes["stargod"] == "65:8#67:8#79:8"   # 万变金星保持原样，不变成推荐的 70
     assert captured == {"0:3375": codes, "1:3375": codes}
 
 

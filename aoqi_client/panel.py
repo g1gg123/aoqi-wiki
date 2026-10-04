@@ -153,11 +153,13 @@ def template_key(race_id, dictionary):
     return str(group or race_id)
 
 
-def template_codes(recipe, template_id, gift_names):
+def template_codes(recipe, template_id, gift_names, wildcard_converted=True):
     """IdealProductionContents.PET_CONFIGS 的配方 → 各养成编码。
 
     目前只支持模板 5「挑战用完美极品」：等级、超凡入圣天赋、推荐金星 8 级 + 万变金星（编码中保留
     来源星神 79）、满最高元魂（专属元魂激活）、推荐星迹、源兽神觉满星满阶。
+    wildcard_converted=False 时万变金星保持原样（79:8，没有效果）：精灵试用的「完美」养成不会把
+    万变金星变成推荐星神（用户在试用界面确认）。
     """
     if str(template_id) != "5":
         raise PanelError("暂不支持养成模板 %s，目前只核对过模板 5「挑战用完美极品」" % template_id)
@@ -165,7 +167,7 @@ def template_codes(recipe, template_id, gift_names):
         grades = [int(x) for x in recipe[1].split("#")]
         gifts = dict(zip(gift_names, [GIFT_GRADE[g] for g in grades]))
         stars = ["%s:8" % x for x in recipe[5].split(",") if x]
-        stars.append("%s:8:79" % recipe[6])
+        stars.append("%s:8:79" % recipe[6] if wildcard_converted else "79:8")
         return {"level": int(recipe[0]), "gifts": gifts, "stargod": "#".join(stars),
                 "badge": recipe[10], "astrolabe": recipe[12], "sacred": recipe[14]}
     except (IndexError, KeyError, ValueError):

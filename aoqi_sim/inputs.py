@@ -557,7 +557,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         if trial:
             race = f.get("race_id")
             try:
-                template = template_panel(src, race, 5)
+                # 试用的「完美」养成不把万变金星变成推荐星神
+                template = template_panel(src, race, 5, wildcard_converted=False)
                 trial_units[uid] = template["template_key"]
                 progressions[uid] = template.get("codes") or {}
                 if template.get("panel") is None:
