@@ -2,12 +2,14 @@
 import base64
 import binascii
 import re
+import unicodedata
 
 PREFIX, SUFFIX = "AQ", "LEGEND"
 LINK_TYPES = {None: "契约", 1: "召唤", 2: "神使"}
 _KEY = re.compile(r"[a-z]+")
 _NUM = re.compile(r"-?[0-9]+")
 _INVISIBLE = re.compile("[\\s﻿​‌‍⁠]+")
+_BASE64_CHARS = re.compile(r"[A-Za-z0-9+/=]*")
 
 
 class FormationCodeError(Exception):
@@ -72,6 +74,14 @@ def decode(code):
     """阵型代码 → 解析后的 dict。格式不对时抛 FormationCodeError。"""
     # Base64 本身不含空白；复制粘贴时夹带的换行、全角空格、BOM、零宽字符一律去掉
     s = _INVISIBLE.sub("", code or "")
+    normalized = unicodedata.normalize("NFKC", s)
+    if not _BASE64_CHARS.fullmatch(normalized):
+        if "…" in s or "..." in s:
+            raise FormationCodeError("阵型代码里有省略号「…」：这是文档示例里的占位符，请换成游戏里复制的完整阵型代码（以 AQ 开头、LEGEND 结尾）")
+        for i, char in enumerate(s):
+            if not _BASE64_CHARS.fullmatch(unicodedata.normalize("NFKC", char)):
+                raise FormationCodeError("阵型代码含无法识别的字符「%s」（第 %d 个字符）：请从游戏里重新复制阵型代码" % (char, i + 1))
+    s = normalized
     if len(s) <= len(PREFIX) + len(SUFFIX) or not s.startswith(PREFIX) or not s.endswith(SUFFIX):
         raise FormationCodeError("阵型代码应以 AQ 开头、LEGEND 结尾")
     body = s[len(PREFIX):-len(SUFFIX)]

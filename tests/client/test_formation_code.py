@@ -45,7 +45,7 @@ def test_decode_without_padding_and_negative():
     ("", "AQ 开头"),
     ("XX" + CODE1[2:], "AQ 开头"),
     (CODE1[:-6], "LEGEND 结尾"),
-    ("AQ@@@@LEGEND", "Base64"),
+    ("AQ=AAALEGEND", "Base64"),
     (code_of("{p0r}"), "第 5 个字符处应为数字、{ 或 \\["),
     (code_of("{p0r1"), "第 6 个字符处应为键名或 }，实际是 已到结尾"),
     (code_of("{P0}"), "第 2 个字符处应为键名或 }，实际是 'P'"),
@@ -181,3 +181,27 @@ def test_decode_ignores_invisible_and_inner_whitespace():
     # 审查（上调为 Important）：从微信 / QQ 复制时常夹带 BOM、零宽字符、中间换行
     messy = "﻿" + CODE1[:40] + "\r\n " + CODE1[40:80] + "​" + CODE1[80:] + "　"
     assert decode(messy) == decode(CODE1)
+
+
+@pytest.mark.parametrize("code", ["AQ…LEGEND", "AQ...LEGEND"])
+def test_decode_explains_document_ellipsis_placeholder(code):
+    with pytest.raises(FormationCodeError) as exc_info:
+        decode(code)
+    assert "省略号" in str(exc_info.value)
+    assert "占位符" in str(exc_info.value)
+
+
+def test_decode_normalizes_fullwidth_base64_characters():
+    fullwidth = CODE1.replace("AQ", "ＡＱ", 1).replace("=", "＝", 1)
+    assert decode(fullwidth) == decode(CODE1)
+
+
+def test_decode_reports_original_position_of_unrecognized_character():
+    body = CODE1[len("AQ"):-len("LEGEND")]
+    insert_at = len(body) // 2
+    code = "AQ" + body[:insert_at] + "中" + body[insert_at:] + "LEGEND"
+    expected_position = len("AQ") + insert_at + 1
+    with pytest.raises(FormationCodeError) as exc_info:
+        decode(code)
+    assert "中" in str(exc_info.value)
+    assert "第 %d 个字符" % expected_position in str(exc_info.value)
