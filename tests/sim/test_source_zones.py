@@ -163,9 +163,16 @@ def contains_zone(value):
     return False
 
 
+@pytest.mark.parametrize("path", ["plugins/badges/觉醒增伤.json", "plugins/badges/觉醒减伤.json"])
+def test_awakening_plugins_use_their_own_zone(path):
+    # 精灵试用对照：觉醒增伤单独 ×1.05，增伤与减伤同时存在为 1.05×0.95（相乘）
+    with open(path, "r", encoding="utf-8") as plugin_file:
+        plugin = json.load(plugin_file)
+    blocks = [block for trigger in plugin["triggers"] for block in trigger["do"]]
+    assert [block.get("zone") for block in blocks] == ["元魂觉醒"]
+
+
 @pytest.mark.parametrize("path", [
-    "plugins/badges/觉醒增伤.json",
-    "plugins/badges/觉醒减伤.json",
     "plugins/stargods/神圣守护.json",
     "plugins/astrolabe/星运·神盾克星.json",
 ])
