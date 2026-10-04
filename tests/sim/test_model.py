@@ -76,6 +76,29 @@ def test_element_rejects_bool_non_integer_and_empty_string(value):
         normalize_input(data)
 
 
+@pytest.mark.parametrize("value", ["女", "男", "无", None])
+def test_unit_sex_accepts_supported_values(value):
+    data = base()
+    data["units"][0]["sex"] = value
+    out, _ = normalize_input(data)
+    assert out["units"][0]["sex"] == value
+
+
+@pytest.mark.parametrize("value", [0, 1, "未知", "", False])
+def test_unit_sex_rejects_unsupported_values(value):
+    data = base()
+    data["units"][0]["sex"] = value
+    with pytest.raises(InputError, match=re.escape("units[0].sex")):
+        normalize_input(data)
+
+
+def test_unit_without_sex_remains_loadable():
+    data = base()
+    data["units"][0].pop("sex", None)
+    out, _ = normalize_input(data)
+    assert "sex" not in out["units"][0]
+
+
 def test_scene_restraint_validates_and_defaults_to_none():
     data = base()
     restraint = {"coeffs": {"21": {"22": 1.5}}, "weak": 0.8, "strong": 1.2}

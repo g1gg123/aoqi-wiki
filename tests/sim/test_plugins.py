@@ -91,6 +91,79 @@ def test_target_status_condition():
     assert not matches(cond, _condition_context(target_status=False))
 
 
+def _sex_context():
+    owner = U("0:1", 0, 0)
+    actor = U("0:2", 0, 1)
+    target = U("1:3", 1, 0)
+    owner.spec["sex"] = "女"
+    actor.spec["sex"] = "男"
+    target.spec["sex"] = "无"
+    return {"actor": actor, "target": target, "owner": owner, "team": 0,
+            "units": {unit.uid: unit for unit in (owner, actor, target)}}
+
+
+@pytest.mark.parametrize("key", ["actor.sex", "target.sex", "owner.sex"])
+def test_unit_sex_conditions_match_supported_gender(key):
+    ctx = _sex_context()
+    want = {"actor.sex": "男", "target.sex": "女", "owner.sex": "女"}[key]
+    ctx["target"].spec["sex"] = "女"
+    assert matches({key: want}, ctx)
+    ctx[key.split(".")[0]].spec["sex"] = "无"
+    assert not matches({key: want}, ctx)
+
+
+@pytest.mark.parametrize("key", ["actor.sex", "target.sex", "owner.sex"])
+def test_unit_sex_condition_reports_missing_data(key):
+    ctx = _sex_context()
+    unit = ctx[key.split(".")[0]]
+    del unit.spec["sex"]
+    reports = []
+    assert not matches({key: "女"}, ctx, report_unsupported=lambda *args: reports.append(args))
+    assert reports and reports[0][0] == key and reports[0][1] is unit
+
+
+def test_owner_team_sex_count_includes_dead_units_and_reports_missing_sex():
+    ctx = _sex_context()
+    dead = U("0:4", 0, 2, alive=False)
+    dead.spec["sex"] = "男"
+    ctx["units"][dead.uid] = dead
+    condition = {"owner.team_sex_count_gte": {"sex": "男", "count": 2}}
+    assert matches(condition, ctx)
+    condition["owner.team_sex_count_gte"]["count"] = 3
+    assert not matches(condition, ctx)
+    del dead.spec["sex"]
+    reports = []
+    assert not matches({"owner.team_sex_count_gte": {"sex": "男", "count": 1}}, ctx,
+                       report_unsupported=lambda *args: reports.append(args))
+    assert reports and reports[0][0] == "owner.team_sex_count_gte"
+
+
+@pytest.mark.parametrize("condition", [
+    {"actor.sex": "无"}, {"target.sex": None}, {"owner.sex": 0},
+    {"owner.team_sex_count_gte": {"sex": "无", "count": 1}},
+    {"owner.team_sex_count_gte": {"sex": "女", "count": 0}},
+    {"owner.team_sex_count_gte": {"sex": "男", "count": True}},
+    {"owner.team_sex_count_gte": {"sex": "女", "count": 1, "extra": 1}},
+])
+def test_sex_conditions_reject_invalid_values(condition):
+    with pytest.raises(PluginError, match="sex"):
+        load_plugin(plugin(**{"if": condition}))
+
+
+def test_sex_filter_validates_and_filters_selector_result():
+    p = load_plugin(plugin(filter={"sex": "女"}))
+    owner, actor, target = _sex_context()["owner"], _sex_context()["actor"], _sex_context()["target"]
+    owner.spec["sex"] = "女"
+    actor.spec["sex"] = "男"
+    target.spec["sex"] = "女"
+    ctx = {"owner": owner, "team": 0}
+    units = {unit.uid: unit for unit in (owner, actor, target)}
+    assert select("己阵全体", p["triggers"][0]["filter"], ctx, units) == ["0:1"]
+    assert select("敌阵全体", {"sex": "女"}, ctx, units) == ["1:3"]
+    with pytest.raises(PluginError, match="筛选 sex"):
+        load_plugin(plugin(filter={"sex": "无"}))
+
+
 def test_owner_has_contract_true_and_false_conditions():
     has = {"owner.has_contract": True}
     lacks = {"owner.has_contract": False}

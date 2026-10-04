@@ -21,11 +21,12 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "target.base_job_in", "target.base_job_not_in", "owner.status", "owner.no_status",
               "target.status", "owner.has_contract", "owner.crit_rate_gte", "owner.hp_rate_gte",
               "owner.slot_in", "enemy.same_row_count_gte", "event.damage_positive", "target.status_in",
+              "actor.sex", "target.sex", "owner.sex", "owner.team_sex_count_gte",
               "owner.status_stacks_gte",
               "owner.actions_round_gte",
               "owner.psychic_nth",
               "scene.pvp")
-FILTERS = ("tag", "not_tag", "target.base_job")
+FILTERS = ("tag", "not_tag", "target.base_job", "sex")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params")
 _TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit")
@@ -102,6 +103,14 @@ def _check_trigger(t, where, declared=()):
         if key == "enemy.same_row_count_gte" and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 enemy.same_row_count_gte 应为正整数" % where)
+        if key in ("actor.sex", "target.sex", "owner.sex") and value not in ("女", "男"):
+            raise PluginError("%s：条件 %s 应为女或男" % (where, key))
+        if key == "owner.team_sex_count_gte" and not (
+                isinstance(value, dict) and set(value) == {"sex", "count"}
+                and value["sex"] in ("女", "男")
+                and isinstance(value["count"], int) and not isinstance(value["count"], bool)
+                and value["count"] >= 1):
+            raise PluginError("%s：条件 owner.team_sex_count_gte 应为 {sex: 女或男, count: 正整数}" % where)
         if key == "event.damage_positive" and value is not True:
             raise PluginError("%s：条件 event.damage_positive 只能写 true" % where)
         if key == "skill.kind" and value not in ("normal", "ultimate"):
@@ -143,6 +152,8 @@ def _check_trigger(t, where, declared=()):
         ok = key in FILTERS and isinstance(value, str) and value
         if key == "target.base_job":
             ok = value in ("神速", "神攻", "神平衡", "神盾")
+        if key == "sex":
+            ok = value in ("女", "男")
         if not ok:
             raise PluginError("%s：未知筛选 %s" % (where, key))
     do = t.get("do")
@@ -218,6 +229,23 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "owner.slot_in":
             owner = ctx.get("owner")
             if owner is None or owner.slot not in want:
+                return False
+            continue
+        if key == "owner.team_sex_count_gte":
+            owner, units = ctx.get("owner"), ctx.get("units")
+            if owner is None or units is None:
+                return False
+            members = list(units.values()) if isinstance(units, dict) else list(units or ())
+            teammates = [unit for unit in members if unit.team == owner.team]
+            for unit in teammates:
+                spec = getattr(unit, "spec", None)
+                if not isinstance(spec, dict) or "sex" not in spec:
+                    if report_unsupported is not None:
+                        report_unsupported("owner.team_sex_count_gte", unit, "单位缺少性别数据，无法统计队伍性别数量")
+                    return False
+            # 是否计入契约/召唤/神使单位待验证；按开战输入阵容统计，包含已阵亡单位。
+            count = sum(1 for unit in teammates if unit.spec.get("sex") == want["sex"])
+            if count < want["count"]:
                 return False
             continue
         if key == "enemy.same_row_count_gte":
@@ -300,6 +328,18 @@ def matches(cond, ctx, report_unsupported=None):
             if has_contract != want:
                 return False
             continue
+        if key in ("actor.sex", "target.sex", "owner.sex"):
+            unit = ctx.get(key.split(".", 1)[0])
+            if unit is None:
+                return False
+            spec = getattr(unit, "spec", None)
+            if not isinstance(spec, dict) or "sex" not in spec:
+                if report_unsupported is not None:
+                    report_unsupported(key, unit, "单位缺少性别数据，无法判断性别条件")
+                return False
+            if spec.get("sex") != want:
+                return False
+            continue
         who, attr = key.split(".")
         if who == "event":
             team = ctx.get("event_team")
@@ -373,6 +413,8 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [u for u in picked if filt["not_tag"] not in u.tags]
     if "target.base_job" in filt:                # 官方基础职业（job 编号个位 1-4），见 jobs.base_job
         picked = [u for u in picked if base_job(u.spec.get("job")) == filt["target.base_job"]]
+    if "sex" in filt:
+        picked = [u for u in picked if u.spec.get("sex") == filt["sex"]]
     team_job = {"己阵神速": "神速", "己阵神攻": "神攻", "己阵神平衡": "神平衡", "己阵神盾": "神盾"}.get(selector)
     if team_job is not None:
         picked = [u for u in picked if base_job(u.spec.get("job")) == team_job]

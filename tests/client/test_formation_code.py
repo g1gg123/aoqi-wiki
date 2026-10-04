@@ -87,9 +87,39 @@ PETS = [pet(1, "慵懒浮梦·奈非利塔", 7405), pet(2, "罪犯克星·王者
 
 
 def test_race_info():
-    assert INFO[7405] == {"name": "慵懒浮梦·奈非利塔", "quality": "x", "base": 7403}
+    assert INFO[7405] == {"name": "慵懒浮梦·奈非利塔", "quality": "x", "base": 7403, "sex": None}
     assert INFO[6496]["base"] == 6496 and INFO[6499]["quality"] == ""
     assert len(INFO) == 9
+
+
+def test_race_info_follows_group_chain_and_keeps_skin_sex():
+    records = {
+        "skin": {"raceId": 7317, "groupRaceId": "7315", "sex": 0},
+        "middle": {"raceId": 7315, "groupRaceId": 7301, "sex": 1},
+        "root": {"raceId": 7301, "groupRaceId": 0, "sex": 1},
+        "self": {"raceId": 2983, "groupRaceId": 2983, "sex": "0.5"},
+        "missing": {"raceId": 8101, "groupRaceId": "9999", "sex": "1"},
+        "cycle-a": {"raceId": 8201, "groupRaceId": 8202, "sex": 0},
+        "cycle-b": {"raceId": 8202, "groupRaceId": 8201, "sex": 1},
+        "cycle-tail": {"raceId": 8200, "groupRaceId": 8201, "sex": 0},
+        "female": {"raceId": 8301, "groupRaceId": "", "sex": "0"},
+        "male": {"raceId": 8302, "groupRaceId": None, "sex": 1},
+        "unknown": {"raceId": 8303, "groupRaceId": "0", "sex": 0.6},
+        "absent": {"raceId": 8304, "groupRaceId": 0},
+    }
+
+    info = race_info(records)
+
+    assert info[7317]["base"] == 7301
+    assert info[7315]["base"] == 7301
+    assert info[2983]["base"] == 2983
+    assert info[8101]["base"] == 9999            # 指向图鉴里没有的记录：取该引用
+    assert info[8201]["base"] == 8202
+    assert info[8200]["base"] == 8202            # 成环：停在环内最后访问的节点
+    assert info[7317]["sex"] == "女" and info[7315]["sex"] == "男"
+    assert info[8301]["sex"] == "女" and info[8302]["sex"] == "男"
+    assert info[2983]["sex"] == "无" and info[8303]["sex"] == "无"
+    assert info[8304]["sex"] is None
 
 
 def test_pets_by_base():

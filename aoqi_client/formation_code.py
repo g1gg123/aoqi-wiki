@@ -113,16 +113,51 @@ def _int(v):
         return 0
 
 
+def base_race_of(dict_pets_by_id, race_id):
+    """沿 groupRaceId 追到本体（链的根）。
+
+    指向图鉴里没有的记录时取该引用（与单级映射一致）；自指或成环时停在环内最后访问的节点。
+    """
+    current = _int(race_id)
+    seen = set()
+    while current in dict_pets_by_id:
+        seen.add(current)
+        group = _int(dict_pets_by_id[current].get("groupRaceId"))
+        if not group or group in seen:
+            return current
+        current = group
+    return current
+
+
+def _sex_name(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if number != number or abs(number) == float("inf"):
+        return None
+    if number == 0:
+        return "女"
+    if number == 1:
+        return "男"
+    return "无"
+
+
 def race_info(dict_pets):
-    """图鉴记录 → {raceId: {"name", "quality", "base"}}，base 为本体 raceId。"""
-    out = {}
+    """图鉴记录 → {raceId: {"name", "quality", "base", "sex"}}。"""
+    records = {}
     for rec in dict_pets.values():
-        rid = _int(rec.get("raceId"))
-        if not rid:
+        if not isinstance(rec, dict):
             continue
-        group = _int(rec.get("groupRaceId"))
+        rid = _int(rec.get("raceId"))
+        if rid:
+            records[rid] = rec
+    out = {}
+    for rid, rec in records.items():
         out[rid] = {"name": str(rec.get("orgName") or ""), "quality": str(rec.get("quality") or ""),
-                    "base": group or rid}
+                    "base": base_race_of(records, rid), "sex": _sex_name(rec.get("sex"))}
     return out
 
 

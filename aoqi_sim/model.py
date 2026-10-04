@@ -13,7 +13,8 @@ BattleInput 是纯 dict（便于 JSON 往返）：
   "sources": {来源说明，引擎不读取}
 }
 单位：{"uid", "team", "fighter_id", "race_id", "element", "name", "slot", "panel", "skills", "skill_book",
-       "relation", "plugins", "handlers", "tags", "initial", "job"（整数、字符串或 None）, "base_hp"}
+       "relation", "plugins", "handlers", "tags", "initial", "job"（整数、字符串或 None）, "base_hp",
+       "base_race_id"（图鉴 groupRaceId 链的根 raceId）, "sex"（女、男、无或 None；取单位自身 raceId）}
 base_hp：可选，手填的基础生命值上限（没有面板的单位用；面板生命优先）。
 skill_book：可选，默认 {}；以技能 ID 的十进制字符串为键，记录实际技能及倍率、次数、子句和 kind_hint。
 initial：战报中的开战快照（生命、灵盾、气势已包含开战时机的效果，引擎不再重复叠加这些数值）。
@@ -99,6 +100,8 @@ def _check_unit(u, where):
     for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None),
                          ("handlers", []), ("job", None), ("base_hp", None), ("skill_book", {})):
         u.setdefault(key, copy.deepcopy(default))
+    if "sex" in u and not (u["sex"] is None or (isinstance(u["sex"], str) and u["sex"] in ("女", "男", "无"))):
+        raise InputError("%s.sex 应为女、男、无或 null" % where)
     u.setdefault("element", None)
     if u["element"] is not None:
         if isinstance(u["element"], bool) or not isinstance(u["element"], (int, str)) or u["element"] == "":

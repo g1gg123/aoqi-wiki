@@ -102,10 +102,14 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
     codes = progressions or {}
     cfg = src.get("cfg")
     out = {}
-    race_bases = _report_race_bases(src)
+    race_infos = _report_race_info(src)
+    race_bases = {race_id: info["base"] for race_id, info in race_infos.items()}
     for u in units:
         pet = (src.get("dictionary") or {}).get(str(u["race_id"])) or {}
-        u["base_race_id"] = race_bases.get(u["race_id"], u["race_id"])
+        race_id = _race_number(u["race_id"])
+        info = race_infos.get(race_id)
+        u["base_race_id"] = race_bases.get(race_id, race_id)
+        u["sex"] = info["sex"] if info is not None else None
         u["job"] = pet.get("job")
         items, unmodeled = [], []
         if cfg is not None:
@@ -114,7 +118,7 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
     for owner in units:
-        if owner["race_id"] not in JI_RACES:
+        if not ({owner["race_id"], owner["base_race_id"]} & set(JI_RACES)):
             continue
         for contract in units:
             if (contract["team"] != owner["team"] or contract.get("relation") !=
@@ -155,15 +159,20 @@ def _panel_keys(panel):
     return {k: panel[k] for k in PANEL_KEYS if k in panel}
 
 
-def _report_race_bases(src):
-    """战报匹配用 raceId → 本体 raceId 映射。"""
+def _report_race_info(src):
+    """规范战报图鉴记录，并按 race_info 生成 raceId 索引。"""
     records = {}
     for race_id, record in (src.get("dictionary") or {}).items():
         if isinstance(record, dict):
             normalized = dict(record)
             normalized["raceId"] = race_id
             records[str(race_id)] = normalized
-    return {race_id: info["base"] for race_id, info in race_info(records).items()}
+    return race_info(records)
+
+
+def _report_race_bases(src):
+    """战报匹配用 raceId → 根本体 raceId 映射。"""
+    return {race_id: info["base"] for race_id, info in _report_race_info(src).items()}
 
 
 def _race_number(value):
