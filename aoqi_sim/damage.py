@@ -1,8 +1,9 @@
 """伤害计算（减法模型，待验证）与战报对照。
 
 候选模型（docs/research/2026-10-02-shenyunsiling-controlled-notes.md）：
-    非暴击伤害 = 技能倍率 × (1 + 伤害提升 − 受伤减少) × (有效攻击 − 有效防御)
-已确认的部分：防御按减法计入（两组独立改动斜率一致）。未确认的部分：增减伤按加法合并、
+    非暴击伤害 = 技能倍率 × (1 + 其他伤害提升 − 其他受伤减少) × (有效攻击 − 有效防御)
+               × (1 + 攻方英雄技伤害提升) × (1 − 受击方英雄技受伤减少)
+已确认的部分：防御按减法计入（两组独立改动斜率一致）、其他增减伤按加法合并。未确认的部分：
 攻击系数与防御系数相同、取整方式、暴击（实测约为 2 倍减常数）、格挡（约减半）。
 因此本模块只对「未暴击、未格挡、未免疫」的直接伤害给出预测，暴击只报告与 2 倍预测的比值。
 
@@ -29,7 +30,7 @@ def skill_multiplier(desc):
 
 
 def damage(attack, defense, multiplier, damage_up=0.0, damage_taken_down=0.0):
-    """减法模型的非暴击伤害（未取整）。"""
+    """其他增减伤按加法括号计算的非暴击伤害（未取整）。"""
     return multiplier * (1 + damage_up - damage_taken_down) * (attack - defense)
 
 
@@ -118,7 +119,8 @@ def check_events(events, units, multipliers, team_rates):
             continue
         up = (team_rates.get(ev["attacker"][0]) or {}).get("damage_up") or 0.0
         down = (team_rates.get(ev["target"][0]) or {}).get("damage_taken_down") or 0.0
-        factor = m * (1 + up - down)
+        # 英雄技的伤害提升与受伤减少是独立乘区。
+        factor = m * (1 + up) * (1 - down)
         kinds = [a_unit.get("kind")] if a_unit.get("kind") else ["物", "魔"]
         row["kind_assumed"] = kinds[0] if len(kinds) == 1 else "未定"
         best = None

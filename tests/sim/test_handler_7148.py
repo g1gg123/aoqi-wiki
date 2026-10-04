@@ -64,8 +64,8 @@ def test_hero_skill_values_come_from_input_not_handler():
     eng.begin()
     assert eng.units["1:9"].max_hp == 51000        # 生命值提升 50000 点
     assert eng.units["1:9"].stat("超物攻") == 50600
-    assert eng.units["1:9"].flat["伤害提升"] == 0.25
-    assert eng.units["1:9"].flat["受伤减少"] == 0.2
+    assert eng.units["1:9"].hero_up == 0.25 and eng.units["1:9"].hero_down == 0.2
+    assert eng.units["1:9"].flat["伤害提升"] == eng.units["1:9"].flat["受伤减少"] == 0
     assert eng.units["0:1"].stat("超物攻") == 600   # 只有己阵
 
 

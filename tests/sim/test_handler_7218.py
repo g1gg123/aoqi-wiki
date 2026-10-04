@@ -86,6 +86,6 @@ def test_hero_attributes_use_existing_heroes_input_without_duplicate_bonus():
         assert u.hp == u.max_hp == 51000
         assert u.stat("超物攻") == 50600
         assert u.stat("超魔攻") == u.stat("超物防") == u.stat("超魔防") == 50100
-        assert u.flat["伤害提升"] == 0.25
-        assert u.flat["受伤减少"] == 0.2
+        assert u.hero_up == 0.25 and u.hero_down == 0.2
+        assert u.flat["伤害提升"] == u.flat["受伤减少"] == 0
     assert eng.units["1:9"].max_hp == 1000

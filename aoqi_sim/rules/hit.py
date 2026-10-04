@@ -1,20 +1,25 @@
-"""单次攻击伤害：减法公式（部分验证）+ 暴击倍率（已验证 2.0）、格挡近似倍率。"""
+"""单次攻击伤害：其他增减伤按加法、英雄技增减伤独立乘算，含暴击与格挡倍率。"""
 import math
 
 from ..damage import damage
 
 
 def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critical, block, rules, *,
-               crit_bonus=0.0, restraint=1.0, vigour=1.0):
+               hero_up=0.0, hero_down=0.0, crit_bonus=0.0, restraint=1.0, vigour=1.0):
     """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。
 
-    暴伤提升怎么并入暴击倍率由规则 crit_bonus_mode 决定：add 是加算（已验证），mul 是乘算（保留作对照）。
+    英雄技增减伤由 hero_rates 选择独立乘区或旧加法模型；暴伤提升由 crit_bonus_mode 选择加算或乘算。
     """
     notes = []
     base = damage(attack, defense, multiplier, damage_up, damage_taken_down)
     if base < 0:
         base = 0.0
         notes.append("攻击低于防御，按 0 计（待验证）")
+    if rules.get("hero_rates", "mul") == "mul":
+        hero_factor = (1 + hero_up) * (1 - hero_down)
+        if hero_factor != 1:
+            base *= hero_factor
+            notes.append("英雄技增减伤 ×%.4f（独立乘区）" % hero_factor)
     if restraint != 1:
         base *= restraint
         notes.append("属性克制 ×%s" % restraint)

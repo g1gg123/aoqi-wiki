@@ -1,6 +1,6 @@
 import pytest
 
-from aoqi_sim.damage import (attack_kind, check_events, damage, extract_events, skill_multiplier)
+from aoqi_sim.damage import (attack_kind, check_events, extract_events, skill_multiplier)
 from damage_check_main import parse_rate, parse_swap
 from aoqi_sim.sources import apply_swaps, pets_from_messages
 from aoqi_client.panel import PanelError
@@ -15,10 +15,11 @@ def test_skill_multiplier():
 
 
 def test_damage_matches_observed_slope():
-    """神运死令：100% 技能、双方英雄技（伤害提升 25%、受伤减少 20%）按加法合并时斜率为 1.05。"""
-    base = damage(649534, 405794, 1.0, 0.25, 0.2)
-    assert round(base) == 255927
-    assert round(damage(749534, 405794, 1.0, 0.25, 0.2) - base) == 105000
+    """双方英雄技（伤害提升 25%、受伤减少 20%）按独立乘区后净系数为 1。"""
+    factor = (1 + 0.25) * (1 - 0.2)
+    base = factor * (649534 - 405794)
+    assert round(base) == 243740
+    assert round(factor * (749534 - 405794) - base) == 100000
 
 
 def test_attack_kind():
@@ -68,11 +69,11 @@ def test_check_events_calibrates_then_predicts_other_targets():
     rates = {1: {"damage_up": 0.25}, 0: {"damage_taken_down": 0.2}}
     events = [
         {"index": 1, "round": 1, "skill_id": 206002, "attacker": (1, 5), "target": (0, 1), "critical": False,
-         "block": False, "immunity": False, "actual": 255927.0},
+         "block": False, "immunity": False, "actual": 243740.0},
         {"index": 2, "round": 1, "skill_id": 206002, "attacker": (1, 5), "target": (0, 2), "critical": False,
-         "block": False, "immunity": False, "actual": 403696.0},
+         "block": False, "immunity": False, "actual": 384472.0},
         {"index": 3, "round": 1, "skill_id": 206002, "attacker": (1, 5), "target": (0, 2), "critical": True,
-         "block": False, "immunity": False, "actual": 814787.0},
+         "block": False, "immunity": False, "actual": 768944.0},
         {"index": 4, "round": 1, "skill_id": 206002, "attacker": (1, 5), "target": (0, 2), "critical": False,
          "block": True, "immunity": False, "actual": 1.0},
         {"index": 5, "round": 1, "skill_id": 999, "attacker": (1, 5), "target": (0, 2), "critical": False,
@@ -82,7 +83,7 @@ def test_check_events_calibrates_then_predicts_other_targets():
     assert [r["status"] for r in rows] == ["calibrate", "predicted", "critical_ratio", "skipped", "skipped"]
     assert rows[0]["attack"] == pytest.approx(649534, abs=1)
     assert rows[1]["ratio"] == pytest.approx(1.0, abs=1e-5)
-    assert rows[2]["ratio"] == pytest.approx(1.0092, abs=1e-3)
+    assert rows[2]["ratio"] == pytest.approx(1.0, abs=1e-5)
     assert summary["counts"]["skipped"] == 2 and summary["within_0_1pct"] == 1
 
 

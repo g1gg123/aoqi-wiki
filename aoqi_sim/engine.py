@@ -57,6 +57,8 @@ class UnitState(object):
         self.panel = dict(spec["panel"] or {})
         self.flat = defaultdict(float)
         self.rate = defaultdict(float)
+        self.hero_up = 0.0
+        self.hero_down = 0.0
         init = spec["initial"]
         if init is not None:
             self.max_hp, self.hp = init["max_hp"], init["hp"]
@@ -104,8 +106,11 @@ class Engine(object):
             if hero:
                 for k in STATS:
                     u.flat[k] += hero.get("stats") or 0
-                u.flat["伤害提升"] += hero.get("damage_up") or 0
-                u.flat["受伤减少"] += hero.get("damage_taken_down") or 0
+                u.hero_up = float(hero.get("damage_up") or 0.0)
+                u.hero_down = float(hero.get("damage_taken_down") or 0.0)
+                if self.rules["hero_rates"] == "add":
+                    u.flat["伤害提升"] += u.hero_up
+                    u.flat["受伤减少"] += u.hero_down
             self.units[u.uid] = u
         self.resources = {0: {}, 1: {}}
         self.turn_actors = {0: [], 1: []}
@@ -672,11 +677,14 @@ class Engine(object):
             "target_stats": stats_t,
             "kind": kind,
             "damage_up": a.mod("伤害提升"),
+            "hero_up": a.hero_up,
             "random_up": random_up,
             "random_up_range": ([sum(lo for lo, _ in a.random_up), sum(hi for _, hi in a.random_up)]
                                  if a.random_up else None),
             "random_up_mode": self.rules["random_up_mode"],
             "taken_down": t.mod("受伤减少"),
+            "hero_down": t.hero_down,
+            "hero_rates": self.rules["hero_rates"],
             "restraint": restraint,
             "attacker_element": a.element,
             "target_element": t.element,
@@ -711,10 +719,12 @@ class Engine(object):
         if self.rules["random_up_mode"] == "mul":
             value, notes = hit_damage(attack, defense, multiplier * (1 + random_up), a.mod("伤害提升"),
                                       t.mod("受伤减少"), j["critical"], j["block"], self.rules,
+                                      hero_up=a.hero_up, hero_down=t.hero_down,
                                       crit_bonus=a.mod("暴伤提升"), restraint=restraint, vigour=vigour)
         else:
             value, notes = hit_damage(attack, defense, multiplier, a.mod("伤害提升") + random_up,
                                       t.mod("受伤减少"), j["critical"], j["block"], self.rules,
+                                      hero_up=a.hero_up, hero_down=t.hero_down,
                                       crit_bonus=a.mod("暴伤提升"), restraint=restraint, vigour=vigour)
         return value, notes
 
