@@ -60,6 +60,7 @@ class UnitState(object):
         self.zone_flat = {}
         self.hero_up = 0.0
         self.hero_down = 0.0
+        self.final_down = []                     # 最终减伤 [(数值, 来源)]，作用于整段伤害
         init = spec["initial"]
         if init is not None:
             self.max_hp, self.hp = init["max_hp"], init["hp"]
@@ -700,6 +701,11 @@ class Engine(object):
         solid = self.statuses.get(t.uid, "坚固防御")
         solid_down = solid.params.get("value", 0) if solid is not None else 0
         zones_up, zones_down, zone_factor = self._source_zone_components(a, t)
+        final_down = [value for value, _source in t.final_down]
+        final_factor = 1.0
+        if self.rules["final_down"] == "mul":
+            for value in final_down:
+                final_factor *= 1 - value
         return {
             "multiplier": multiplier,
             "attacker_stats": stats_a,
@@ -716,6 +722,8 @@ class Engine(object):
             "zones_down": zones_down,
             "zone_factor": zone_factor,
             "source_zones": self.rules["source_zones"],
+            "final_down": final_down,
+            "final_factor": final_factor,
             "hero_down": t.hero_down,
             "hero_rates": self.rules["hero_rates"],
             "restraint": restraint,
@@ -904,6 +912,13 @@ class Engine(object):
                 if solid is not None:
                     value, notes = max(0, value - solid_down), list(notes) + [
                         "坚固防御降低定值伤害 %s" % solid_down]
+                if self.rules["final_down"] == "mul" and t.final_down:
+                    final_factor = components["final_factor"] if components is not None else 1.0
+                    if components is None:
+                        for final_value, _final_source in t.final_down:
+                            final_factor *= 1 - final_value
+                    value = math.floor(value * final_factor)
+                    notes = list(notes) + ["最终减伤 ×%.4f" % final_factor]
                 if self.statuses.has(target_uid, "免疫") and not power:
                     value, notes = 0, list(notes) + ["免疫攻击伤害"]
                     immune_clear = True
@@ -1083,6 +1098,11 @@ class Engine(object):
         if zone is not None:
             event["zone"] = zone
         self._emit(event)
+
+    def add_final_down(self, uid, value, source):
+        """追加一项整段伤害最后相乘的最终减伤。"""
+        self.units[uid].final_down.append((value, source))
+        self._emit({"type": "效果", "effect": "最终减伤", "unit": uid, "value": value, "source": source})
 
     def add_conditional(self, uid, key, value, when=None, unique=None, source=None, by=None, zone=None):
         """条件修正：整场挂在单位上，按本次结算的条件生效。

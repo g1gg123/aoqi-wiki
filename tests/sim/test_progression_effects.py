@@ -107,10 +107,12 @@ def test_random_up_multi_sources_add_up():
 
 
 def test_holy_guard_reduces_damage():
-    # 受伤减少 0.18 挂在被打的一方：550 × (1 - 0.18) = 451
-    eng = run(plugin("星神:神圣守护", [{"effect": "受伤减少", "value": 0.18}]), owner=1)
+    # 最终减伤 0.18 挂在被打的一方：550 × (1 - 0.18) = 451
+    eng = run(real("星神:神圣守护"), owner=1)
     value, _ = damage_of(eng, {"critical": False, "block": False})
     assert value == 451
+    assert [value for value, _ in eng.units["1:2"].final_down] == [0.18]
+    assert eng.units["1:2"].mod("受伤减少") == 0
 
 
 def test_actor_hp_full_condition():

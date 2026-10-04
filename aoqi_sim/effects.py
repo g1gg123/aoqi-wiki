@@ -26,6 +26,7 @@ IMPLEMENTED = {
     "属性加成": {"stat": "stat", "value": "number", "mode?": "mode", "unique?": "str"},
     "伤害提升": {"value": "number", "zone?": "str"},
     "受伤减少": {"value": "number", "zone?": "str"},
+    "最终减伤": {"value": "number"},
     "暴伤提升": {"value": "number"},
     "随机增伤": {"min": "number", "max": "number"},
     "条件修正": {"key": "mod_key", "value": "number", "when?": "when", "unique?": "str", "zone?": "str"},
@@ -43,7 +44,7 @@ IMPLEMENTED = {
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number"},
 }
-NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
+NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
                 "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害"}
 PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携")
@@ -193,6 +194,9 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name in ("伤害提升", "受伤减少"):
         for uid in targets:
             engine.add_bonus(uid, name, effect["value"], "flat", source, zone=effect.get("zone"))
+    elif name == "最终减伤":
+        for uid in targets:
+            engine.add_final_down(uid, effect["value"], source)
     elif name == "暴伤提升":
         for uid in targets:
             engine.add_bonus(uid, name, effect["value"], "flat", source)

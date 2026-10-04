@@ -1,0 +1,98 @@
+"""最终减伤积木：合成数据覆盖整段伤害最后相乘。"""
+import pytest
+
+from aoqi_sim.engine import Engine
+from aoqi_sim.plugins import load_dir
+from aoqi_sim.status import Status
+from tests.sim.simbuild import make_input, make_unit
+
+
+def engine(rules=None, target_plugins=None):
+    attacker = make_unit(0, 1, 0, hp=10000, pa=600, ma=100, pd=100, md=100)
+    target = make_unit(1, 2, 0, hp=10000000, pa=100, ma=50, pd=50, md=50)
+    target["plugins"] = list(target_plugins or [])
+    battle_input = make_input([attacker, target], max_rounds=1, rules=rules or {})
+    plugins = load_dir("plugins/stargods") if target_plugins else {}
+    result = Engine(battle_input, plugins)
+    result.begin()
+    return result
+
+
+def strike(result, multiplier=1.0):
+    value = result.strike("0:1", "1:2", multiplier, "测试",
+                          judgment={"critical": False, "block": False})
+    event = [item for item in result.log if item["type"] == "伤害"][-1]
+    return value, event
+
+
+def test_final_down_scales_core_and_break_extra_before_final_floor():
+    result = engine()
+    result.units["0:1"].panel["破击率"] = 0.037
+    result.add_final_down("1:2", 0.18, "测试")
+
+    value, event = strike(result)
+
+    # 核心 550 + 破击加伤 4070 = 4620；4620 × 0.82 = 3788.4，最终向下取整。
+    assert value == 3788
+    assert event["components"]["break_extra"] == pytest.approx(4070)
+    assert event["components"]["final_down"] == [0.18]
+    assert event["components"]["final_factor"] == pytest.approx(0.82)
+
+
+def test_final_down_scales_instant_kill_addition():
+    result = engine()
+    result.add_status("0:1", Status("瞬杀", "测试", params={"value": 3999999}), "测试")
+    result.add_final_down("1:2", 0.18, "测试")
+
+    value, event = strike(result)
+
+    # (核心 550 + 瞬杀 3999999) × 0.82 = 3280450.18，最终向下取整。
+    assert value == 3280450
+    assert event["components"]["instant_up"] == 3999999
+    assert event["components"]["final_factor"] == pytest.approx(0.82)
+
+
+def test_final_down_sources_multiply_together():
+    result = engine()
+    result.add_final_down("1:2", 0.18, "来源一")
+    result.add_final_down("1:2", 0.10, "来源二")
+
+    value, event = strike(result)
+
+    # 550 × 0.82 × 0.90 = 405.9，最终向下取整。
+    assert value == 405
+    assert event["components"]["final_down"] == [0.18, 0.10]
+    assert event["components"]["final_factor"] == pytest.approx(0.738)
+
+
+def test_final_down_rule_off_preserves_unscaled_damage():
+    result = engine(rules={"final_down": "off"})
+    result.add_final_down("1:2", 0.18, "测试")
+
+    value, event = strike(result)
+
+    assert value == 550
+    assert event["components"]["final_down"] == [0.18]
+    assert event["components"]["final_factor"] == 1.0
+
+
+def test_final_down_applies_without_injected_judgment():
+    result = engine()
+    result.add_final_down("1:2", 0.18, "测试")
+
+    value = result.strike("0:1", "1:2", 1.0, "测试")
+
+    assert value == 451
+    event = [item for item in result.log if item["type"] == "伤害"][-1]
+    assert event["components"]["final_factor"] == pytest.approx(0.82)
+
+
+def test_holy_guard_plugin_uses_final_down_instead_of_taken_down():
+    result = engine(target_plugins=["星神:神圣守护"])
+
+    target = result.units["1:2"]
+    assert [value for value, _ in target.final_down] == [0.18]
+    assert target.mod("受伤减少") == 0
+    assert any(event.get("effect") == "最终减伤" and event.get("unit") == "1:2"
+               and event.get("value") == 0.18 and event.get("source") == "插件 星神:神圣守护"
+               for event in result.log)
