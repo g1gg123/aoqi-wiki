@@ -2,12 +2,16 @@ import base64
 import logging
 from pathlib import Path
 
+import pytest
+
 from aoqi_sim.engine import Engine
 from aoqi_sim.inputs import from_formation, from_report
+from aoqi_sim.model import InputError, normalize_input
 from aoqi_sim.plugins import load_dir
+from aoqi_sim.presets import load_presets
 from aoqi_sim.sources import load_sources
 from tests.client.test_progression import CFG
-from tests.sim.simbuild import make_unit
+from tests.sim.simbuild import make_input, make_unit
 
 
 def adjust_config():
@@ -50,7 +54,7 @@ def plugins_by_uid(inp):
 
 def report_input(*units, **scene):
     battle = report_battle(*units)
-    scene_args = {"pvp": True, "challenger": 0}
+    scene_args = {"pvp": True, "arena_adjust": True, "challenger": 0}
     scene_args.update(scene)
     inp, warnings = from_report(source(), battle, {}, scene=scene_args)
     return inp, warnings
@@ -86,7 +90,7 @@ def test_challenger_uses_attack_list_and_minor_effect_is_self_only():
 def test_skin_race_maps_to_group_race_before_matching():
     src = source(dictionary={"9001": {"groupRaceId": 7319}})
     inp, _ = from_report(src, report_battle(report_fighter(0, 10, 1), report_fighter(1, 20, 9001)), {},
-                         scene={"pvp": True, "challenger": 0})
+                         scene={"pvp": True, "arena_adjust": True, "challenger": 0})
     assert value_by_uid(inp) == {"1:20": -50000}
 
 
@@ -102,7 +106,7 @@ def test_unparseable_description_skips_tier_and_warns():
     config[0]["value"] = None
     inp, warnings = from_report(dict(source(), arena_adjust=config),
                                 report_battle(report_fighter(0, 10, 1), report_fighter(1, 20, 7319)), {},
-                                scene={"pvp": True, "challenger": 0})
+                                scene={"pvp": True, "arena_adjust": True, "challenger": 0})
     assert value_by_uid(inp) == {}
     assert any("竞技场平衡调整「削弱」的 tabDesc 无法解析，已跳过" in warning for warning in warnings)
 
@@ -119,14 +123,14 @@ def test_report_bfs_cross_check_warns_on_mismatch_and_accepts_matching_reduction
     config = adjust_config()[2]
     _inp, warnings = from_report(dict(source(), arena_adjust=[config]),
                                  report_battle(report_fighter(0, 10, 1), report_fighter(1, 20, 7274)), {},
-                                 scene={"pvp": True, "challenger": 0})
+                                 scene={"pvp": True, "arena_adjust": True, "challenger": 0})
     assert any("竞技场平衡调整与战报开战状态不一致" in w
                and "50000" in w for w in warnings)
 
     _inp, warnings = from_report(dict(source(), arena_adjust=[config]),
                                  report_battle(report_fighter(0, 10, 1),
                                                report_fighter(1, 20, 7274, "目标", "40116,40118")), {},
-                                 scene={"pvp": True, "challenger": 0})
+                                 scene={"pvp": True, "arena_adjust": True, "challenger": 0})
     assert not any("竞技场平衡调整与战报开战状态不一致" in w
                    for w in warnings)
 
@@ -141,7 +145,7 @@ def test_from_formation_plugin_changes_engine_start_stats():
     enemy = make_unit(1, 30, 0, race_id=1)
     src = {"dictionary": dictionary, "skills": {}, "cfg": CFG, "arena_adjust": adjust_config()}
     inp, _ = from_formation(src, code, {"pets": [pet]}, {"units": [enemy], "hero": None, "sources": {}},
-                            scene={"pvp": True, "challenger": 0})
+                            scene={"pvp": True, "arena_adjust": True, "challenger": 0})
     # 本体 7319 会挂上专属精灵插件（精灵:5327:究），引擎需要能解析它
     engine = Engine(inp, load_dir(str(Path(__file__).resolve().parents[2] / "plugins" / "spirits")),
                     handlers={}, scene_handlers={})
@@ -151,6 +155,30 @@ def test_from_formation_plugin_changes_engine_start_stats():
     assert unit.stat("超魔攻") == 550000
     assert unit.stat("超物防") == 450000
     assert unit.stat("超魔防") == 350000
+
+
+def test_pvp_without_arena_adjust_does_not_attach_adjustments_or_warn():
+    inp, warnings = from_report(source(),
+                                report_battle(report_fighter(0, 10, 1), report_fighter(1, 20, 7319)), {},
+                                scene={"pvp": True})
+    assert all(not plugins for plugins in plugins_by_uid(inp).values())
+    assert inp["sources"]["arena_adjust"] == []
+    assert not any("竞技场平衡调整与战报开战状态不一致" in warning for warning in warnings)
+
+
+def test_arena_presets_enable_adjustment_but_ranked_preset_does_not():
+    root = Path(__file__).resolve().parents[2]
+    presets = load_presets(root / "presets")
+    assert presets["经典竞技场"]["scene"]["arena_adjust"] is True
+    assert presets["传奇竞技场"]["scene"]["arena_adjust"] is True
+    assert presets["排位赛"]["scene"].get("arena_adjust", False) is False
+
+
+def test_model_rejects_non_boolean_arena_adjust():
+    inp = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    inp["scene"]["arena_adjust"] = 1
+    with pytest.raises(InputError, match="scene.arena_adjust 应为 true 或 false"):
+        normalize_input(inp)
 
 
 def test_load_sources_tolerates_missing_optional_arena_resource(monkeypatch, caplog):

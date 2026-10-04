@@ -226,8 +226,8 @@ def _arena_adjust_plugin(uid, amount):
 
 
 def _arena_adjust_plugins(src, units, scene, warnings, battle=None):
-    """按 PVP 精灵名单生成开战插件；战报路径顺便与 bfs 开战状态核对。"""
-    if not scene.get("pvp"):
+    """只在场景开启 arena_adjust 时套用（竞技场预设开启，排位赛不开启）；战报路径顺便与 bfs 开战状态核对。"""
+    if not scene.get("arena_adjust"):
         return []
 
     source_tiers = src.get("arena_adjust") or []

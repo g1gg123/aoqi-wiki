@@ -29,7 +29,7 @@ PANEL_KEYS = ("生命", "速度", "超物攻", "超魔攻", "超物防", "超魔
 STATS = ("超物攻", "超魔攻", "超物防", "超魔防")
 SKILL_KINDS = ("normal", "ultimate")
 RELATIONS = ("契约", "召唤", "神使")
-DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "pvp": False,
+DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "pvp": False, "arena_adjust": False,
                  "plugins": {"0": [], "1": []},
                  "handlers": {"0": [], "1": []},
                  "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}},
@@ -258,6 +258,8 @@ def _check_scene(scene):
         raise InputError("scene.challenger 应为 0 或 1")
     if not isinstance(out["pvp"], bool):
         raise InputError("scene.pvp 应为 true 或 false")
+    if not isinstance(out["arena_adjust"], bool):
+        raise InputError("scene.arena_adjust 应为 true 或 false")
     out["plugins"] = _team_map(out["plugins"], "scene.plugins", list,
                                lambda key, v: _check_str_list(v, "scene.plugins.%s" % key))
     out["handlers"] = _team_map(out["handlers"], "scene.handlers", list, _check_scene_handlers)

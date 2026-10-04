@@ -3,6 +3,6 @@
   "name": "传奇竞技场",
   "kind": "pvp",
   "status": "待验证",
-  "note": "PVP 加成尚未抓包确认，暂不挂插件；回合上限沿用默认值。",
-  "scene": {"lineup": "5+1", "pvp": true}
+  "note": "竞技场平衡调整（arenav3service 名单）由 arena_adjust 开启；回合上限沿用默认值。",
+  "scene": {"lineup": "5+1", "pvp": true, "arena_adjust": true}
 }
