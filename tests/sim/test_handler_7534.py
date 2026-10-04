@@ -1,10 +1,14 @@
 """处理器 race7534（风雪夜归·极）的单元测试，全部用合成数据。"""
+import pytest
+
 from aoqi_sim.engine import Engine
 from tests.sim.simbuild import make_input, make_unit
 
 
 def _battle(mine=None, contract=False):
     ji = mine or make_unit(1, 9, 0, race_id=7534, handlers=["handler:7534"], hp=1000)
+    if mine is None:
+        ji["skills"]["ultimate"]["id"] = 207534
     units = [make_unit(0, 1, 0, hp=10 ** 7), ji]
     if contract:
         units.append(make_unit(1, 10, 1, race_id=7397, relation={"kind": "契约", "owner": ji["uid"]}))
@@ -21,6 +25,35 @@ def test_ultimate_grants_shield_and_actions():
     assert ji.shield == 1000                       # 自身 100% 基础生命值上限
     assert eng.pending_extra == [("1:9", "连携")]  # [连携]储备立刻被引擎换成 1 次额外出手
     assert eng.statuses.has("1:9", "回气储备")
+
+
+@pytest.mark.parametrize("skill_id", [207532, 207533, 207534, 207535, 207536])
+def test_only_own_ultimate_grants_rewards(skill_id):
+    eng, ji = _battle(contract=True)
+    eng.begin_round(1)
+    skill = dict(ji.spec["skills"]["ultimate"], id=skill_id)
+    eng.execute(ji, "ultimate", skill)
+    assert ji.shield == 1000
+    assert eng.pending_extra == [(ji.uid, "连携")]
+    assert eng.statuses.has(ji.uid, "回气储备")
+    assert eng.counter(ji.uid, "超杀灵盾") == 1
+
+
+def test_borrowed_ultimate_does_not_grant_rewards_or_spend_limit():
+    eng, ji = _battle(contract=True)
+    eng.begin_round(1)
+    borrowed = dict(ji.spec["skills"]["ultimate"], id=207397)
+    for _ in range(4):
+        eng.execute(ji, "ultimate", borrowed)
+    assert ji.shield == 0
+    assert eng.pending_extra == []
+    assert not eng.statuses.has(ji.uid, "回气储备")
+    assert eng.counter(ji.uid, "超杀灵盾") == 0
+    for _ in range(3):
+        eng.execute(ji, "ultimate", dict(ji.spec["skills"]["ultimate"], id=207535))
+        eng.clear_extra()
+    assert ji.shield == 3000
+    assert eng.counter(ji.uid, "超杀灵盾") == 3
 
 
 def test_ultimate_effects_stop_after_three():

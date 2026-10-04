@@ -132,6 +132,8 @@ class StatusBook(object):
 
     def remove(self, uid, name):
         """移除同名状态（VALUE_KEYED 的多份一并移除），返回第一份或 None。"""
+        if name == "克制变色":                   # 天命固有能力，不能驱散
+            return None
         found = self.get_all(uid, name)
         for s in found:
             self._by_unit[uid].remove(s)

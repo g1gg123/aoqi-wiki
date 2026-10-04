@@ -9,7 +9,8 @@
 
 已实现：契约精灵按输入关系查找，双方获得固伤提升/降低；携带五王时，装配阶段继承可翻译的天命，
 前 3 个大回合开始双方获得[生命补给·25%]，下个大回合开始消耗并恢复25%基础生命（生命上限封顶）。
-超杀后的灵盾（100% 基础生命值上限）、1 次[连携]与 1 次[回气储备]，整体可触发 3 次。
+仅自身超杀 207532–207536 出手后获得灵盾（100% 基础生命值上限）、1 次[连携]与 1 次[回气储备]，
+整体可触发 3 次；借用契约精灵超杀（如 207397）不触发这些奖励，也不消耗次数。
 未实现：动态召唤与变身契约精灵、契约天命中不可翻译的部分、元素师极/王者极的75%补给与200%灵盾分支。
 [灵初被动]、免疫气势降低由词条库插件负责。
 假定（待验证）：超杀分支仍保留原有100%灵盾、连携与回气储备行为；
@@ -25,6 +26,7 @@ KING_RACES = frozenset((6874, 7295, 6924, 7297, 6567, 6807, 6790, 6958, 7299,
                         6658, 6805, 7257, 7397))
 
 _ULTIMATE_LIMIT = 3            # 超杀全部效果可触发 3 次
+_OWN_ULTIMATES = frozenset((207532, 207533, 207534, 207535, 207536))
 _SUPPLY_ROUNDS = 3             # 前 3 个大回合开始时获得[生命补给]
 _SUPPLY_RATE = 0.25            # 携带灵初五王/灵初龙脉五王时的补给比例
 _FIXED_DAMAGE = 2000           # 天命技的[固伤提升·2000]
@@ -85,7 +87,8 @@ def on_round_start(api, ctx):
 
 def on_after_action(api, ctx):
     me, actor = ctx["owner"], ctx["actor"]
-    if actor is None or actor.uid != me.uid or api.current_kind != "ultimate":
+    if (actor is None or actor.uid != me.uid or api.current_kind != "ultimate"
+            or ctx.get("skill_id") not in _OWN_ULTIMATES):
         return
     if api.counter(me.uid, "超杀灵盾") >= _ULTIMATE_LIMIT:
         return

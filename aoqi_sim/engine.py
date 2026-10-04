@@ -51,6 +51,7 @@ class UnitState(object):
 
     def __init__(self, spec, hero):
         self.spec = spec
+        self.element = spec.get("element")       # 当前属性；战斗中改变不回写开战输入
         self.uid, self.team, self.slot = spec["uid"], spec["team"], spec["slot"]
         self.tags = set(spec["tags"])
         self.panel = dict(spec["panel"] or {})
@@ -673,6 +674,8 @@ class Engine(object):
             "random_up_mode": self.rules["random_up_mode"],
             "taken_down": t.mod("受伤减少"),
             "restraint": restraint,
+            "attacker_element": a.element,
+            "target_element": t.element,
             "vigour": vigour,
             "vigour_before": self.current_vigour_before,
             "skill_kind": self.current_kind,
@@ -722,7 +725,7 @@ class Engine(object):
                 self.reported_restraint.add(marker)
                 self.unsupported("场景没有属性克制表，单位 %s 的属性克制按 1 计" % a.uid, "属性克制")
             return 1.0
-        missing = [unit for unit in (a, t) if unit.spec.get("element") is None]
+        missing = [unit for unit in (a, t) if unit.element is None]
         if missing:
             for unit in missing:
                 marker = ("缺少属性", unit.uid)
@@ -730,18 +733,40 @@ class Engine(object):
                     self.reported_restraint.add(marker)
                     self.unsupported("单位 %s 没有属性（element），属性克制按 1 计" % unit.uid, "属性克制")
             return 1.0
-        row = table["coeffs"].get(a.spec["element"], {})
-        coefficient = row.get(t.spec["element"])
+        row = table["coeffs"].get(a.element, {})
+        coefficient = row.get(t.element)
         if coefficient is None:
             marker = ("未收录属性组合", a.uid)
             if report and marker not in self.reported_restraint:
                 self.reported_restraint.add(marker)
                 self.unsupported("单位 %s 对单位 %s 的属性组合（%s→%s）未收录，属性克制按 1 计" %
-                                 (a.uid, t.uid, a.spec["element"], t.spec["element"]), "属性克制")
+                                 (a.uid, t.uid, a.element, t.element), "属性克制")
             return 1.0
         if coefficient < 1.0 and self.statuses.has(a.uid, "逆克制不减伤"):
             return 1.0
         return coefficient
+
+    def _change_to_restraining_element(self, unit, target):
+        """克制变色：在自身当前属性档内选最大克制系数，并列按属性数值升序（待验证）。"""
+        status = self.statuses.get(unit.uid, "克制变色")
+        table = self.input["scene"]["restraint"]
+        if status is None or table is None or target.element is None:
+            return
+        candidates = ()
+        for start in (21, 10021):
+            tier = tuple(str(n) for n in range(start, start + 8))
+            if unit.element in tier:
+                candidates = tier
+                break
+        best, coefficient = unit.element, 1.0
+        for element in candidates:
+            value = table["coeffs"].get(element, {}).get(target.element, 1.0)
+            if value > coefficient:
+                best, coefficient = element, value
+        if best != unit.element:
+            old, unit.element = unit.element, best
+            self._emit({"type": "效果", "effect": "属性变化", "unit": unit.uid,
+                        "from": old, "to": best, "source": status.source})
 
     def _random_up(self, a, j):
         """本次攻击的随机增伤取值：判定注入（重放、对照）时取中值，否则按种子随机抽取。"""
@@ -763,6 +788,9 @@ class Engine(object):
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
             return None
+        # 每段预测前先攻方、后受击方变色；未知倍率的重放伤害也保持这个顺序（待验证）。
+        self._change_to_restraining_element(a, t)
+        self._change_to_restraining_element(t, a)
         power = self.statuses.has(actor_uid, "终湮灵力")
         # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]只在这种情况下把格挡之力换成免疫（见 RULE_STATUS「免疫之力」）
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
@@ -1089,7 +1117,8 @@ class Engine(object):
             for api in self.handler_bindings:     # 同一时机先插件、后处理器
                 owner = self.units[api.owner_uid] if api.owner_uid is not None else None
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
-                       "event_team": event_team, "params": {}, "round": self.round}
+                       "event_team": event_team, "params": {}, "round": self.round,
+                       "skill_id": self.current_skill_id}
                 for fn, when_dead in list(api.callbacks.get(timing, ())):
                     if owner is not None and not owner.alive and target is not owner and not when_dead:
                         continue

@@ -87,9 +87,9 @@ def _same_as_source(engine, item, unit, key):
                      source)
         return False
     if key == "same_element":
-        mine, theirs = unit.spec.get("element"), other.spec.get("element")
+        mine, theirs = unit.element, other.element
         if mine is None or theirs is None:
-            _report_once(engine, (key, unit.uid), "单位 %s 没有属性（spec.element）字段，条件 %s 无法判定"
+            _report_once(engine, (key, unit.uid), "单位 %s 没有当前属性（element）字段，条件 %s 无法判定"
                          % (unit.uid, key), source)
             return False
         return mine == theirs
