@@ -3,9 +3,12 @@ from aoqi_sim.engine import Engine
 from tests.sim.simbuild import make_input, make_unit
 
 
-def _battle(mine=None):
+def _battle(mine=None, contract=False):
     ji = mine or make_unit(1, 9, 0, race_id=7534, handlers=["handler:7534"], hp=1000)
-    eng = Engine(make_input([make_unit(0, 1, 0, hp=10 ** 7), ji]), {})
+    units = [make_unit(0, 1, 0, hp=10 ** 7), ji]
+    if contract:
+        units.append(make_unit(1, 10, 1, race_id=7397, relation={"kind": "契约", "owner": ji["uid"]}))
+    eng = Engine(make_input(units), {})
     eng.halt_on_end = False                        # 逐个核对效果时不让战斗提前结束
     eng.begin()
     return eng, eng.units["1:9"]
@@ -50,13 +53,13 @@ def test_other_units_do_not_trigger_my_ultimate():
 
 
 def test_legend_grants_fixed_damage_without_shield():
-    eng, ji = _battle()
+    eng, ji = _battle(contract=True)
     assert eng.statuses.get("1:9", "固伤提升").params["value"] == 2000
     assert ji.shield == 0                          # 灵盾只在超杀后获得
 
 
 def test_life_supply_heals_on_later_rounds_only():
-    eng, ji = _battle()
+    eng, ji = _battle(contract=True)
     ji.hp = 400
     eng.begin_round(1)
     assert ji.hp == 400                            # 获得补给的本回合不回血
@@ -70,7 +73,7 @@ def test_life_supply_heals_on_later_rounds_only():
 
 
 def test_life_supply_stops_after_three_rounds():
-    eng, ji = _battle()
+    eng, ji = _battle(contract=True)
     eng.begin_round(1)
     eng.begin_round(2)
     eng.begin_round(3)
@@ -85,7 +88,7 @@ def test_life_supply_stops_after_three_rounds():
 def test_unsupported_recorded_at_start():
     eng, _ = _battle()
     messages = "；".join(x["message"] for x in eng.unsupported_list)
-    for item in ("契约精灵", "变身", "神运技", "固伤降低"):
+    for item in ("契约精灵", "变身", "未找到契约精灵", "固伤提升/降低未发放"):
         assert item in messages
     assert all(x["source"] == "处理器 极 race7534" for x in eng.unsupported_list)
 

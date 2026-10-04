@@ -7,13 +7,12 @@
 并在前 3 个大回合开始时令自身与契约精灵获得 1 次[生命补给·25%]；若携带灵初元素师极、灵初王者极，
 则在前 3 个大回合开始时获得 1 次[生命补给·75%]。
 
-已实现：超杀后的灵盾（100% 基础生命值上限）、1 次[连携]与 1 次[回气储备]，整体可触发 3 次；
-天命技的[固伤提升·2000]；前 3 个大回合开始获得[生命补给·25%]，并在其后的每个大回合开始恢复
-25% 基础生命值上限的生命（生命上限封顶，恢复后消耗该状态）。
-未实现：召唤契约精灵、变身契约精灵（均没有契约精灵数据）、令自身获得契约精灵的神运技效果、
-[固伤降低·2000]（引擎不读取受击方的固伤降低）、携带灵初元素师极时的 200% 灵盾分支。
+已实现：契约精灵按输入关系查找，双方获得固伤提升/降低；携带五王时，装配阶段继承可翻译的天命，
+前 3 个大回合开始双方获得[生命补给·25%]，下个大回合开始消耗并恢复25%基础生命（生命上限封顶）。
+超杀后的灵盾（100% 基础生命值上限）、1 次[连携]与 1 次[回气储备]，整体可触发 3 次。
+未实现：动态召唤与变身契约精灵、契约天命中不可翻译的部分、元素师极/王者极的75%补给与200%灵盾分支。
 [灵初被动]、免疫气势降低由词条库插件负责。
-假定（待验证）：契约精灵按灵初五王/灵初龙脉五王处理，因此超杀灵盾取 100%、[生命补给] 取 25%；
+假定（待验证）：超杀分支仍保留原有100%灵盾、连携与回气储备行为；
 灵盾与回血数值一律向下取整（基础生命值上限较高时无差异）。
 """
 import math
@@ -21,7 +20,9 @@ import math
 from ..status import Status
 
 SOURCE = "处理器 极 race7534"
-RACE_IDS = (7534,)
+RACE_IDS = (7532, 7533, 7534, 7535, 7536)
+KING_RACES = frozenset((6874, 7295, 6924, 7297, 6567, 6807, 6790, 6958, 7299,
+                        6658, 6805, 7257, 7397))
 
 _ULTIMATE_LIMIT = 3            # 超杀全部效果可触发 3 次
 _SUPPLY_ROUNDS = 3             # 前 3 个大回合开始时获得[生命补给]
@@ -37,23 +38,49 @@ def register(api):
 
 def on_start(api, ctx):
     me = ctx["owner"]
-    for item in ("召唤契约精灵", "变身契约精灵", "契约精灵的神运技效果", "[固伤降低]",
+    for item in ("动态召唤契约精灵", "变身契约精灵",
                  "携带灵初元素师极时的 200% 灵盾分支"):
         api.unsupported("极：%s 未实现" % item, SOURCE)
-    if api.counter(me.uid, "固伤提升") == 0:
-        api.add_counter(me.uid, "固伤提升", 1, SOURCE)
-        api.add_status(me.uid, _status("固伤提升", params={"value": _FIXED_DAMAGE}), SOURCE)
+    contracts = _contracts(api, me)
+    if not contracts:
+        api.unsupported("极：未找到契约精灵，固伤提升/降低未发放", SOURCE)
+        return
+    for unit in [me] + contracts:
+        for name in ("固伤提升", "固伤降低"):
+            api.add_status(unit.uid, _status(name, max_stacks=1, tags=("灵初", "正面"),
+                                            params={"value": _FIXED_DAMAGE}), SOURCE)
+    if any(_element_ji(unit) for unit in contracts):
+        api.unsupported("极：元素师极/王者极契约的 75% 生命补给未实现", SOURCE)
+
+
+def _contracts(api, me):
+    return [unit for unit in api.units(team=me.team, alive=False)
+            if unit.spec.get("relation") == {"kind": "契约", "owner": me.uid}]
+
+
+def _king(unit):
+    return unit.spec["race_id"] in KING_RACES or unit.spec.get("base_race_id") in KING_RACES
+
+
+def _element_ji(unit):
+    return any(name in unit.spec.get("name", "") for name in ("元素师极", "王者极"))
 
 
 def on_round_start(api, ctx):
     me = ctx["owner"]
-    supply = api.status(me.uid, "生命补给")
-    if supply is not None:                       # 上个大回合获得的补给：本大回合开始恢复生命
-        api.consume_status(me.uid, "生命补给", SOURCE)
-        api.heal(me.uid, math.floor(api.base_hp(me.uid) * _SUPPLY_RATE), SOURCE)
-    if api.round <= _SUPPLY_ROUNDS and api.counter(me.uid, "生命补给") < _SUPPLY_ROUNDS:
-        api.add_counter(me.uid, "生命补给", 1, SOURCE)
-        api.add_status(me.uid, _status("生命补给", charges=1), SOURCE)   # 1 次：下个大回合开始时恢复
+    contracts = [unit for unit in _contracts(api, me) if _king(unit)]
+    if not contracts:
+        return
+    for unit in [me] + contracts:
+        if not unit.alive:
+            continue
+        supply = api.status(unit.uid, "生命补给")
+        if supply is not None:                   # 上个大回合的补给在本回合消耗
+            api.consume_status(unit.uid, "生命补给", SOURCE)
+            api.heal(unit.uid, math.floor(api.base_hp(unit.uid) * _SUPPLY_RATE), SOURCE)
+        if api.round <= _SUPPLY_ROUNDS and api.counter(unit.uid, "生命补给") < _SUPPLY_ROUNDS:
+            api.add_counter(unit.uid, "生命补给", 1, SOURCE)
+            api.add_status(unit.uid, _status("生命补给", charges=1, params={"value": _SUPPLY_RATE}), SOURCE)
 
 
 def on_after_action(api, ctx):

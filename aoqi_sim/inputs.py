@@ -7,6 +7,7 @@ from aoqi_client.formation_code import build_slots, decode, pets_by_base, race_i
 from aoqi_client.panel import progression_props
 
 from .assemble import assemble_unit
+from .handlers.race_7534 import RACE_IDS as JI_RACES, KING_RACES
 from .damage import skill_multiplier
 from .model import DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
@@ -101,8 +102,10 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
     codes = progressions or {}
     cfg = src.get("cfg")
     out = {}
+    race_bases = _report_race_bases(src)
     for u in units:
         pet = (src.get("dictionary") or {}).get(str(u["race_id"])) or {}
+        u["base_race_id"] = race_bases.get(u["race_id"], u["race_id"])
         u["job"] = pet.get("job")
         items, unmodeled = [], []
         if cfg is not None:
@@ -110,6 +113,30 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         r = assemble_unit(u, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, handler_races, items)
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
+    for owner in units:
+        if owner["race_id"] not in JI_RACES:
+            continue
+        for contract in units:
+            if (contract["team"] != owner["team"] or contract.get("relation") !=
+                    {"kind": "契约", "owner": owner["uid"]}):
+                continue
+            if not ({contract["race_id"], contract["base_race_id"]} & KING_RACES):
+                continue
+            pet = (src.get("dictionary") or {}).get(str(contract["race_id"])) or {}
+            if not pet.get("legendSkillNo"):
+                pet = (src.get("dictionary") or {}).get(str(contract["base_race_id"])) or {}
+            inherited = {"race_id": contract["race_id"], "skills": {"normal": {}, "ultimate": {}}}
+            result = assemble_unit(inherited, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, ())
+            # 单独翻译天命，避免复制契约精灵的普攻、超杀、养成或处理器。
+            for item in inherited["plugins"]:
+                if isinstance(item, dict) and "plugin" in item:
+                    item["id"] = "继承天命:%s:%s:%s" % (owner["uid"], contract["uid"], item["id"])
+                    item["plugin"]["id"] = item["id"]
+                if item not in owner["plugins"]:
+                    owner["plugins"].append(item)
+            for key in ("clauses", "entries"):
+                out[owner["uid"]][key].extend("继承自契约精灵天命（%s）：%s" % (contract["uid"], text)
+                                              for text in result[key])
     return out
 
 
@@ -350,12 +377,14 @@ def _vigour(unit):
 
 
 def _infer_relations(units, warnings):
-    """战报不含契约/召唤/神使关系：同一阵营同一格子有多个单位时，按起始气势推断主体，其余归为神使。
+    """未明确关联的同格单位按起始气势推断主体，其余归为神使。
 
     主体取起始气势最高者（并列时取先出现者）；同格超过两个单位时同样处理，不报错。
     """
     groups = {}
     for u in units:
+        if u.get("relation") is not None:
+            continue
         groups.setdefault((u["team"], u["slot"]), []).append(u)
     for (team, slot), group in sorted(groups.items()):
         if len(group) < 2:
@@ -365,7 +394,7 @@ def _infer_relations(units, warnings):
             if _vigour(u) > _vigour(main):
                 main = u
         for u in group:
-            if u is main:
+            if u is main or u.get("relation") is not None:
                 continue
             u["relation"] = {"kind": "神使", "owner": main["uid"]}
             warnings.append("队 %d 的 %d 号格有多个单位，战报不含关联信息，按同格推断 %s 为 %s 的神使（待验证）"
@@ -375,8 +404,8 @@ def _infer_relations(units, warnings):
 def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None,
                 entry_ids=(), handler_races=(), plugins=None, own_element_skills=(), opponent=None):
     """战报 → BattleInput。开战值（生命、气势、灵盾）直接取自战报；面板：我方按背包编码重算（可替换星神），
-    敌方依次取布阵模板（formation_id）、对手原始记录和用户提供的面板，都没有时为 None。战报不含契约/召唤/神使关系，
-    同格多个单位按起始气势推断（见 _infer_relations）。
+    敌方依次取布阵模板（formation_id）、对手原始记录和用户提供的面板，都没有时为 None。契约关系来自我方sppl、敌方sepi，
+    其余同格多个单位按起始气势推断（见 _infer_relations）。
 
     我方单位在 raws 中有原始记录时，取极限战斗力（xzdl）与三类养成编码；敌方单位从布阵模板或对手原始记录取编码，
     两方都用于自动装配养成插件。敌方元能技按战报中的改后属性挂[元素活化]；战报不记录我方元能技，
@@ -553,6 +582,26 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
             if not any(isinstance(item, dict) and item.get("id") == plugin["id"] for item in unit["plugins"]):
                 unit["plugins"].append(plugin)
+    contracts = []
+    fighters_by_team = {(u["team"], str(u["fighter_id"])): u for u in units}
+    for owner in units:
+        records = raws if owner["team"] == 0 else opponent_records
+        record = _opponent_record(records, owner["fighter_id"])
+        if record is None:
+            continue
+        sppl = record.get("sppl")
+        contract_id = sppl.get("id") if owner["team"] == 0 and isinstance(sppl, dict) else None
+        if owner["team"] == 1:
+            contract_id = record.get("sepi")
+        if contract_id is None or str(contract_id) == "-1":
+            continue
+        contract = fighters_by_team.get((owner["team"], str(contract_id)))
+        if contract is None:
+            warnings.append("队 %d 单位 %s 的契约精灵 %s 不在战报中"
+                            % (owner["team"], owner["fighter_id"], contract_id))
+            continue
+        contract["relation"] = {"kind": "契约", "owner": owner["uid"]}
+        contracts.append({"owner": owner["uid"], "contract": contract["uid"]})
     _infer_relations(units, warnings)
     units_by_uid = {unit["uid"]: unit for unit in units}
     for unit in units:
@@ -586,8 +635,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                                      "matched": opponent_matched if opponent else [],
                                      "unmatched": opponent_unmatched if opponent else [],
                                      "affix": opponent_affix, "element_skill": opponent_skill_id},
-                        "linked_units": linked_units,
-                        "note": "战报不含契约/召唤/神使关系，同格多个单位按起始气势推断："
+                        "linked_units": linked_units, "contracts": contracts,
+                        "note": "契约关系按原始记录建立；其余同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}, warnings
 
 

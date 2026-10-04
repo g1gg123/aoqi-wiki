@@ -1,0 +1,22 @@
+{
+  "id": "精灵:7108:倾心永恋",
+  "name": "倾心永恋",
+  "status": "文档确认",
+  "source": {
+    "kind": "技能子句",
+    "text": "技能107109/207109：出手前，根据当前大回合出手的次数获得额外效果：第2次及以上：获得[伤害提升·100%]（持续1次出手）"
+  },
+  "note": "出手前按本大回合此前出手次数判断；第一出手的气势降低带抵抗消耗，现有改气势积木不能直接表达，通灵之魂的单位资源语义未建模",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true, "skill.id": 107109, "owner.actions_round_gte": 1},
+     "target": "自身", "do": [
+      {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+       "params": {"value": 1.0}, "duration": {"unit": "出手", "left": 1}}
+    ]},
+    {"when": "出手前", "if": {"actor.is_owner": true, "skill.id": 207109, "owner.actions_round_gte": 1},
+     "target": "自身", "do": [
+      {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+       "params": {"value": 1.0}, "duration": {"unit": "出手", "left": 1}}
+    ]}
+  ]
+}

@@ -22,6 +22,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "target.status", "owner.has_contract", "owner.crit_rate_gte", "owner.hp_rate_gte",
               "owner.slot_in", "enemy.same_row_count_gte", "event.damage_positive", "target.status_in",
               "owner.status_stacks_gte",
+              "owner.actions_round_gte",
               "scene.pvp")
 FILTERS = ("tag", "not_tag", "target.base_job")
 STATUSES = ("文档确认", "实战验证", "待验证")
@@ -82,6 +83,9 @@ def _check_trigger(t, where, declared=()):
         if key == "owner.crit_rate_gte" and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
             raise PluginError("%s：条件 owner.crit_rate_gte 应为非负数" % where)
+        if key == "owner.actions_round_gte" and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+            raise PluginError("%s：条件 owner.actions_round_gte 应为非负整数" % where)
         if key == "owner.hp_rate_gte" and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1):
             raise PluginError("%s：条件 owner.hp_rate_gte 应为0到1之间的比例" % where)
@@ -179,6 +183,11 @@ def side_of(unit_team, binding_team):
 
 def matches(cond, ctx, report_unsupported=None):
     for key, want in cond.items():
+        if key == "owner.actions_round_gte":
+            owner, counters = ctx.get("owner"), ctx.get("unit_counters")
+            if owner is None or counters is None or counters.get((owner.uid, "本大回合出手次数"), 0) < want:
+                return False
+            continue
         if key == "scene.pvp":
             if bool((ctx.get("scene") or {}).get("pvp", False)) != want:
                 return False

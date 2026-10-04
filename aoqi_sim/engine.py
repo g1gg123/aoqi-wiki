@@ -307,6 +307,7 @@ class Engine(object):
         self._emit({"type": "大回合开始"})
         for u in self.units.values():
             self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
+            self.unit_counters[(u.uid, "本大回合出手次数")] = 0
         self._refill_powers()
         if self.first_team is None:              # 先手方在第一个大回合按全员速度决定，整场不变（2 种阵容配置实测）
             speed = {t: sum(u.speed or 0 for u in self.units.values()
@@ -435,6 +436,8 @@ class Engine(object):
         target = self.units[targets[0]] if targets else None
         # 假定：出手前先选目标；若钩子改变目标的可选性（例如获得隐身），本次不重新选，待验证。
         self.fire("出手前", actor=u, target=target)
+        # 出手前读取此前次数；额外出手也经过这里，不改变原有超杀计数。
+        self.unit_counters[(u.uid, "本大回合出手次数")] += 1
         predicted = []
         if not u.alive:                          # 出手前钩子里被打死：不结算气势、不触发「出手后」
             return predicted
@@ -1067,6 +1070,7 @@ class Engine(object):
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
                        "params": params, "round": self.round, "kind": self.current_kind,
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
+                       "unit_counters": self.unit_counters,
                        "scene": self.input["scene"], "event_damage": event_damage}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing:

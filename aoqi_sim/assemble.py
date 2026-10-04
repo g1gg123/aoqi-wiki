@@ -16,7 +16,11 @@ SPIRIT_PLUGINS = {
     6718: [("精灵:6718:尤列尔", "天命：首次出手前，若自身暴击率≥200%，则获得[暴伤提升·200%]（持续1次出手）")],
     6862: [("精灵:6862:正理", "超杀：出手前，根据[轮回灵力]的层数获得额外效果：\n"
                          "2层以上：令攻击目标永久获得[受伤提升·20%]（目标可消耗33点[抵抗之力]令该效果无效）")],
+    # 本体 7042（[灵初]星航·无限未来）；只有实际使用 107109/207109 的皮肤（如倾心永恋 7108）才装配
+    7042: [("精灵:7108:倾心永恋", "第2次及以上：获得[伤害提升·100%]（持续1次出手）")],
 }
+_LOVE_BASE = 7042
+_LOVE_SKILLS = frozenset((107109, 207109))
 
 # 这些词条由 Engine.begin 根据龙尊标签与极限战力统一发放权能状态。
 ENGINE_ENTRIES = frozenset(("龙尊觉醒",))
@@ -74,6 +78,12 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             _attach(unit, item)
             attached_ids.add(pid)
     clauses, entries, translated = [], [], []
+    base_race = unit.get("base_race_id", unit.get("race_id"))
+    spirit_plugins = SPIRIT_PLUGINS.get(base_race, ())
+    if base_race == _LOVE_BASE:
+        skills = list(unit["skills"].values()) + list((unit.get("skill_book") or {}).values())
+        if any(skill.get("id") in _LOVE_SKILLS for skill in skills):
+            _attach(unit, spirit_plugins[0][0])
     handled = unit.get("race_id") in handler_races
     if handled:
         unit["handlers"] = ["handler:%d" % unit["race_id"]]
@@ -81,7 +91,11 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     def take(label, source, n, clause):
         """能翻译的子句挂内联插件；有专属处理器的单位不翻译（处理器可能已实现同一句，避免重复生效）。"""
         if not handled:
-            for spirit_id, original in SPIRIT_PLUGINS.get(unit.get("race_id"), ()):
+            if base_race == _LOVE_BASE and unit["skills"].get(source, {}).get("id") in _LOVE_SKILLS:
+                clause = _love_remainder(clause)
+                if not clause:
+                    return
+            for spirit_id, original in spirit_plugins:
                 if _clause_text(original) == _clause_text(clause):
                     _attach(unit, spirit_id)
                     return
@@ -99,6 +113,10 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     for entry in (unit.get("skill_book") or {}).values():
         for n, clause in enumerate(entry.get("clauses") or [], 1):
             if not handled:
+                if base_race == _LOVE_BASE and entry["id"] in _LOVE_SKILLS:
+                    clause = _love_remainder(clause)
+                    if not clause:
+                        continue
                 pid = "子句:%s:%s:%d" % (unit.get("race_id"), entry["id"], n)
                 plugin, rest = translate_partial(clause, entry.get("kind_hint") or "normal", pid,
                                                  skill_id=entry["id"])
@@ -162,3 +180,8 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     for item in translated:                      # 子句插件排在词条插件之后，同一时机先结算常驻词条
         _attach(unit, item)
     return {"clauses": clauses, "entries": entries}
+
+
+def _love_remainder(clause):
+    """只移除插件已覆盖的分支，其余原文留给通用翻译与未建模清单。"""
+    return clause.replace(SPIRIT_PLUGINS[_LOVE_BASE][0][1], "").strip("；;，, \n")
