@@ -128,6 +128,35 @@ def _panel_keys(panel):
     return {k: panel[k] for k in PANEL_KEYS if k in panel}
 
 
+def _report_race_bases(src):
+    """战报匹配用 raceId → 本体 raceId 映射。"""
+    records = {}
+    for race_id, record in (src.get("dictionary") or {}).items():
+        if isinstance(record, dict):
+            normalized = dict(record)
+            normalized["raceId"] = race_id
+            records[str(race_id)] = normalized
+    return {race_id: info["base"] for race_id, info in race_info(records).items()}
+
+
+def _race_number(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def _same_race(first, second):
+    return _race_number(first) == _race_number(second)
+
+
+def _same_base_race(first, second, race_bases):
+    first_id, second_id = _race_number(first), _race_number(second)
+    first_base = race_bases.get(first_id, first_id)
+    second_base = race_bases.get(second_id, second_id)
+    return first_base == second_base
+
+
 def _dictionary_element(src, race_id):
     pet = (src.get("dictionary") or {}).get(str(race_id)) or {}
     element = pet.get("attributes")
@@ -404,6 +433,24 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     overrides = enemy_panel_overrides or {}
     opponent = opponent if isinstance(opponent, dict) else None
     opponent_records = opponent.get("records") if opponent and isinstance(opponent.get("records"), dict) else {}
+    contract_candidates = {0: [], 1: []}
+    for record in raws.values() if isinstance(raws, dict) else ():
+        if isinstance(record, dict) and isinstance(record.get("cppl"), dict):
+            contract_candidates[0].append({"record": record["cppl"], "owner": record.get("id"), "used": False})
+    matched_opponent_record_ids = set()
+    for fighter in battle.get("fighters") or []:
+        if fighter.get("team_id") == 1:
+            record = _opponent_record(opponent_records, fighter.get("fighter_id"))
+            if record is not None:
+                matched_opponent_record_ids.add(id(record))
+    for record in opponent_records.values():
+        if not isinstance(record, dict):
+            continue
+        if isinstance(record.get("cppl"), dict):
+            contract_candidates[1].append({"record": record["cppl"], "owner": record.get("id"), "used": False})
+        if id(record) not in matched_opponent_record_ids:
+            contract_candidates[1].append({"record": record, "owner": None, "used": False})
+    race_bases = _report_race_bases(src)
     opponent_cf = opponent.get("cf") if opponent and isinstance(opponent.get("cf"), dict) else {}
     addpi = opponent_cf.get("addpi")
     opponent_affix = addpi if type(addpi) is int and 0 <= addpi <= 9 else None
@@ -420,7 +467,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             opponent_matched.append(normalized_fid)
         else:
             opponent_unmatched.append(normalized_fid)
-    units, progressions = [], {}
+    units, progressions, linked_units = [], {}, []
     book = skill_book_from_report(src, battle)
     for f in battle.get("fighters") or []:
         team, fid = f["team_id"], f["fighter_id"]
@@ -442,8 +489,30 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                 panel = _panel_keys(p)
             elif str(fid) in overrides:
                 panel = dict(overrides[str(fid)])
-        if panel is None:
-            warnings.append("队 %d 单位 %s（%s）没有面板，涉及它的伤害将标记为不支持" % (team, fid, f.get("name")))
+        contract_candidate = None
+        if panel is None and team in contract_candidates:
+            candidates = [candidate for candidate in contract_candidates[team] if not candidate["used"]]
+            exact_candidates = [candidate for candidate in candidates
+                                if _same_race(candidate["record"].get("r"), f.get("race_id"))]
+            if exact_candidates:
+                matching_candidates = exact_candidates
+            else:
+                matching_candidates = [candidate for candidate in candidates
+                                       if _same_base_race(candidate["record"].get("r"), f.get("race_id"), race_bases)]
+            if len(matching_candidates) == 1:
+                contract_candidate = matching_candidates[0]
+                contract_candidate["used"] = True
+                record = contract_candidate["record"]
+                p, w = panel_from_raw(src, record)
+                warnings += ["契约兽 %s：%s" % (fid, warning) for warning in w]
+                panel = _panel_keys(p)
+                warnings.append("队 %d 单位 %s（%s）按天觉契约兽记录 %s 装配面板（主体 %s）"
+                                % (team, fid, f.get("name"), record.get("id"), contract_candidate["owner"]))
+            elif len(matching_candidates) > 1:
+                candidate_ids = ", ".join(str(candidate["record"].get("id"))
+                                          for candidate in matching_candidates)
+                warnings.append("队 %d 单位 %s（%s）匹配到多条天觉契约兽记录，候选 id：%s"
+                                % (team, fid, f.get("name"), candidate_ids))
         unit = {
             "uid": uid_of(team, fid), "team": team, "fighter_id": fid, "race_id": f.get("race_id"),
             "element": raw.get("attr") or None,
@@ -454,6 +523,10 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             "initial": {"max_hp": f.get("max_hp"), "hp": f.get("hp"), "vigour": f.get("vigour"),
                         "shield": raw.get("shp") or 0},
         }
+        if contract_candidate is not None:
+            unit["tags"].append("天觉契约兽")
+            linked_units.append({"uid": unit["uid"], "kind": "天觉契约兽",
+                                 "record_id": record.get("id"), "owner": contract_candidate["owner"]})
         if team == 1 and fid in enemies:
             reduction = (enemies[fid].get("stage") or {}).get("双防降低定值")
             if reduction:
@@ -481,6 +554,23 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             if not any(isinstance(item, dict) and item.get("id") == plugin["id"] for item in unit["plugins"]):
                 unit["plugins"].append(plugin)
     _infer_relations(units, warnings)
+    units_by_uid = {unit["uid"]: unit for unit in units}
+    for unit in units:
+        relation = unit.get("relation") or {}
+        owner = units_by_uid.get(relation.get("owner")) if relation.get("kind") == "神使" else None
+        if unit["panel"] is not None or owner is None or owner["panel"] is None:
+            continue
+        if not _same_base_race(unit.get("race_id"), owner.get("race_id"), race_bases):
+            continue
+        unit["panel"] = copy.deepcopy(owner["panel"])
+        unit["tags"].append("异灵")
+        warnings.append("队 %d 单位 %s（%s）为 %s 的异灵，复制本体面板（生命已核对，攻防待验证）"
+                        % (unit["team"], unit["fighter_id"], unit.get("name"), owner["uid"]))
+        linked_units.append({"uid": unit["uid"], "kind": "异灵", "record_id": None, "owner": owner["uid"]})
+    for unit in units:
+        if unit["panel"] is None:
+            warnings.append("队 %d 单位 %s（%s）没有面板，涉及它的伤害将标记为不支持"
+                            % (unit["team"], unit["fighter_id"], unit.get("name")))
     battle_scene = _scene(scene)
     arena_adjust_sources = _arena_adjust_plugins(src, units, battle_scene, warnings, battle=battle)
     unmodeled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
@@ -496,6 +586,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                                      "matched": opponent_matched if opponent else [],
                                      "unmatched": opponent_unmatched if opponent else [],
                                      "affix": opponent_affix, "element_skill": opponent_skill_id},
+                        "linked_units": linked_units,
                         "note": "战报不含契约/召唤/神使关系，同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}, warnings
 
