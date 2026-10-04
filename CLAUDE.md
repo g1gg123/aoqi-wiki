@@ -58,7 +58,7 @@ python battle_sim_main.py from-code --code "AQ…LEGEND" --enemy output/sim/enem
 - `capture.py`：调用 pktmon，开始前先 stop 掉残留的会话；stop 放在 `finally` 里，保证中断时也会执行。
 - `pcap.py`：解析 pcapng，按 TCP 序号重组数据流，去掉 pktmon 的重复包，缺口用 0 填充并记录在 `gaps` 中。
 - `amf3.py`、`gamemsg.py`：下行流开头是以 `\0` 结尾的跨域策略文本，后面是若干帧，每帧为 4 字节长度 + 1 字节标志 + AMF3。上行是加密的，不解析。精灵数据取最后一条 `2_1_10` 的 `pl` 与全部 `2_1_R` 的 `p`（同 id 按位置取最后）。缺口破坏切帧时，必须报「抓包不完整」，不能退回去使用更早的数据。
-- `formation_code.py`：阵型代码格式为 `AQ` + Base64(紧凑文本) + `LEGEND`。代码中的 `r` 是本体 raceId；背包精灵通过图鉴的 `groupRaceId` 对应到本体。`ar` 缺省表示契约，`1` 表示召唤，`2` 表示神使。界面第 r 行第 c 列对应格子编号 `(2-c)*3+r`。
+- `formation_code.py`：阵型代码格式为 `AQ` + Base64(紧凑文本) + `LEGEND`。代码中的 `r` 是本体 raceId；背包精灵通过图鉴的 `groupRaceId` 对应到本体。`ar` 缺省表示契约，`1` 表示召唤，`2` 表示神使。界面第 r 行第 c 列对应格子编号 `(2-c)*3+r`。`race_info` 的本体沿 `groupRaceId` 链走到根（存在两级链，如 7317 → 7315 → 7301），`sex` 取单位**自身**图鉴记录（0 女、1 男、其他「无」）：皮肤可以改性别（如逆时空神女皮肤），所以单位保留皮肤 `race_id`，另带 `base_race_id` 与 `sex`，不要把 race_id 换成本体号。
 - `progconfig.py`、`progression.py`：配置来自 4 个服务模块，其中 3 份是内嵌 XML，源兽神觉是 cinit 常量。强化之力 = floor(「强化之力」+「强化之力装备」)，只累加生效的项，抵抗之力同理。每个来源算出的特殊属性都要与服务器分项比对自检：星神对 `sgep`，元魂对 `bep`，星轮对 `aep`。某个来源解码异常时，强化、抵抗记为 None。
 - 降级原则：养成模块下载失败或解析失败时，只记 warning，第一期的输出照常生成。
 
