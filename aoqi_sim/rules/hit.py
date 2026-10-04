@@ -1,4 +1,4 @@
-"""单次攻击伤害：减法公式（部分验证）+ 暴击、格挡近似倍率。"""
+"""单次攻击伤害：减法公式（部分验证）+ 暴击倍率（已验证 2.0）、格挡近似倍率。"""
 import math
 
 from ..damage import damage
@@ -8,7 +8,7 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
                crit_bonus=0.0, restraint=1.0, vigour=1.0):
     """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。
 
-    暴伤提升怎么并入暴击倍率由规则 crit_bonus_mode 决定：add 是加算（现状），mul 是乘算。
+    暴伤提升怎么并入暴击倍率由规则 crit_bonus_mode 决定：add 是加算（已验证），mul 是乘算（保留作对照）。
     """
     notes = []
     base = damage(attack, defense, multiplier, damage_up, damage_taken_down)
@@ -26,9 +26,9 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
             base *= rules["crit_factor"] * (1 + crit_bonus)
         else:
             base *= rules["crit_factor"] + crit_bonus
-        notes.append("暴击倍率为近似值")
         if crit_bonus:
-            notes.append("暴伤提升按%s叠到暴击倍率（待验证）" % ("乘算" if rules["crit_bonus_mode"] == "mul" else "加算"))
+            notes.append("暴伤提升按乘算叠到暴击倍率（与已验证的加算不同）" if rules["crit_bonus_mode"] == "mul"
+                         else "暴伤提升按加算叠到暴击倍率")
     if block:
         base *= rules["block_factor"]
         notes.append("格挡倍率为近似值")

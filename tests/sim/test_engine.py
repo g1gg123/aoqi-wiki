@@ -106,7 +106,7 @@ def test_injected_judgement_forces_crit():
     judge = Judge(seed=0, injected={("0:1", "1:2", 1): {"critical": True, "block": False}})
     result = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), {}, judge=judge).run()
     first = kinds(result, "伤害")[0]
-    assert first["value"] == 980 and first["critical"] and first["injected"]
+    assert first["value"] == 1000 and first["critical"] and first["injected"]
 
 
 def test_resource_effect_respects_cap():
@@ -287,9 +287,9 @@ def test_strike_with_forced_judgment_and_applied_value():
     eng = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), {})
     predicted = eng.strike("0:1", "1:2", 1.0, "测试", judgment={"critical": True, "block": False},
                            applied_value=123)
-    assert predicted == 980                         # 500 × 1.96
+    assert predicted == 1000                        # 500 × 2.0
     hit = kinds({"log": eng.log}, "伤害")[0]
-    assert (hit["value"], hit["predicted"], hit["critical"], hit["injected"]) == (123, 980, True, True)
+    assert (hit["value"], hit["predicted"], hit["critical"], hit["injected"]) == (123, 1000, True, True)
     assert eng.units["1:2"].hp == 1000 - 123
 
 

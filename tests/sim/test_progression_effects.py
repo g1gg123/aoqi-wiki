@@ -39,18 +39,18 @@ def damage_of(eng, judgment=None, multiplier=1.0):
 
 
 def test_crit_bonus_add_mode():
-    # 暴击倍率 = crit_factor(1.96) + 0.32 = 2.28 → 550 × 2.28 = 1254
+    # 暴击倍率 = crit_factor(2.0) + 0.32 = 2.32 → 550 × 2.32 = 1276
     eng = run(plugin("星神:皇威破军", [{"effect": "暴伤提升", "value": 0.32}]))
     value, event = damage_of(eng, {"critical": True, "block": False})
-    assert value == 1254 and event["critical"] and "加算" in " ".join(event["notes"])
+    assert value == 1276 and event["critical"] and "加算" in " ".join(event["notes"])
 
 
 def test_crit_bonus_mul_mode():
-    # 暴击倍率 = 1.96 × (1 + 0.32) = 2.5872 → 550 × 2.5872 = 1422.96 → 1422
+    # 暴击倍率 = 2.0 × (1 + 0.32) = 2.64 → 550 × 2.64 = 1452
     eng = run(plugin("星神:皇威破军", [{"effect": "暴伤提升", "value": 0.32}]),
               rules={"crit_bonus_mode": "mul"})
     value, event = damage_of(eng, {"critical": True, "block": False})
-    assert value == 1422 and "乘算" in " ".join(event["notes"])
+    assert value == 1452 and "乘算" in " ".join(event["notes"])
 
 
 def test_crit_bonus_does_not_apply_without_critical():
@@ -155,10 +155,10 @@ def test_new_rules_and_status():
             merge_rules({key: value})
 
 
-def test_rule_status_marks_both_pending():
+def test_rule_status_marks_crit_bonus_partial_and_random_pending():
     from aoqi_sim.rules import RULE_STATUS
 
-    assert RULE_STATUS["暴伤提升"].startswith("待验证") and RULE_STATUS["随机增伤"].startswith("待验证")
+    assert RULE_STATUS["暴伤提升"].startswith("部分验证") and RULE_STATUS["随机增伤"].startswith("待验证")
 
 
 # ---- 真实插件（plugins/ 目录）----

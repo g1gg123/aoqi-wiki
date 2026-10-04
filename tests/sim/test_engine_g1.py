@@ -108,10 +108,10 @@ def test_critical_flat_and_anti_critical():
 
 def test_critical_bonus_damage():
     value, notes = hit_damage(600, 100, 2, 0, 0, True, False, DEFAULT_RULES, crit_bonus=1.5)
-    assert value == 3460 and any('暴伤提升' in note for note in notes)
+    assert value == 3500 and any('暴伤提升' in note for note in notes)
     engine = duel()
     engine.add_bonus('0:1', '暴伤提升', 1.5, 'flat', '测试')
-    assert engine.strike('0:1', '1:2', 2, '测试', judgment={'critical': True, 'block': False}) == 3460
+    assert engine.strike('0:1', '1:2', 2, '测试', judgment={'critical': True, 'block': False}) == 3500
 
 
 @pytest.mark.parametrize('value,expected', [(300, 700), (3000, 0)])

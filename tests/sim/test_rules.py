@@ -77,7 +77,7 @@ def test_judge_random_is_reproducible_and_injection_wins():
 def test_hit_damage_subtractive_and_approximations():
     assert hit_damage(649534, 405794, 1.0, 0.25, 0.2, False, False, DEFAULT_RULES) == (255927, [])
     value, notes = hit_damage(600, 100, 1.0, 0, 0, True, True, DEFAULT_RULES)
-    assert value == int(500 * 1.96 * 0.5) and notes == ["暴击倍率为近似值", "格挡倍率为近似值"]
+    assert value == int(500 * 2.0 * 0.5) and notes == ["格挡倍率为近似值"]
     assert hit_damage(100, 600, 1.0, 0, 0, False, False, DEFAULT_RULES) == (0, ["攻击低于防御，按 0 计（待验证）"])
 
 

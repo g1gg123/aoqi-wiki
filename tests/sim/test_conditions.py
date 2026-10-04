@@ -101,9 +101,9 @@ def test_damage_taken_down_key_applies_to_defender():
 
 
 def test_crit_bonus_key_merges_into_critical_multiplier():
-    # 暴击倍率 = 1.96 + 0.32 = 2.28 → 550 × 2.28 = 1254
+    # 暴击倍率 = 2.0 + 0.32 = 2.32 → 550 × 2.32 = 1276
     eng = build(conditional("p", [mod("暴伤提升", 0.32)]))
-    assert strike(eng, judgment=CRIT) == 1254
+    assert strike(eng, judgment=CRIT) == 1276
 
 
 def test_crit_rate_key_applies_to_attacker_probability():
@@ -128,7 +128,7 @@ def test_anti_crit_rate_key_applies_to_defender():
     eng.begin()
     assert strike(eng) == 550                      # 防暴率 1.0 抵消攻方 1.0：不暴击
     eng.units["1:2"].conditional = []
-    assert strike(eng) == 1078                     # 去掉修正后一定暴击（550 × 1.96）
+    assert strike(eng) == 1100                     # 去掉修正后一定暴击（550 × 2.0）
 
 
 def test_break_rate_key_adds_to_fixed_damage_and_judgment():
