@@ -14,7 +14,8 @@ from .rules.target import pick_single
 
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
-          ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"), ("vigour", "气势"),
+          ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"),
+          ("damage_lower", "伤害下限（截断样本）"), ("vigour", "气势"),
           ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"))
 MAX_DIFFS = 20
 
@@ -360,6 +361,16 @@ def replay(battle_input, battle, plugins, handlers=None):
             skip_reason = None
             if h["capped"] is not None:
                 skip_reason = "%s（只能当下限）" % h["capped"]
+                if kind == "other" and not in_book:
+                    checks["damage_lower"].skip("其他技能")
+                elif skill["multiplier"] is None:
+                    checks["damage_lower"].skip("技能倍率未知")
+                elif p is None:
+                    checks["damage_lower"].skip("缺少面板")
+                else:
+                    checks["damage_lower"].check(p >= h["value"], ctx, h["value"], p, target=h["uid"],
+                                                 capped=h["capped"], critical=h["critical"], block=h["block"],
+                                                 ratio=round(h["value"] / p, 4) if p else None)
             elif kind == "other" and not in_book:
                 skip_reason = "其他技能"
             elif skill["multiplier"] is None:
