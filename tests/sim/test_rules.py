@@ -39,7 +39,7 @@ def test_core_rounding_rule_defaults_to_staged_and_rejects_unknown_values():
 
 def test_rule_status_records_new_core_order_and_stacking_evidence():
     status = RULE_STATUS["核心取整"]
-    assert "英雄技伤害提升 → 伤害降低 → 倍率 → 英雄技受伤减少 → 受伤提升 → 随机增伤 → 暴击" in status
+    assert "英雄技伤害提升 → 伤害降低 → 倍率 → 受伤降低 → 觉醒减伤 → 英雄技受伤减少 → 受伤提升 → 随机增伤 → 暴击" in status
     assert "trial-17" in status and "trial-15" in status
     assert RULE_STATUS["同源增减伤叠加"].startswith("部分验证")
 

@@ -60,6 +60,13 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
             notes.append("伤害降低 ×%.4f" % (1 - damage_down))
         if multiplier != 1:
             base = step(multiplier)
+        # 倍率之后先乘受击方[受伤降低]与觉醒减伤（全部试用重放拟合：909 段中唯一提升的顺序；trial-17 白骑士打哆啦
+        # 1548871 只有觉醒减伤在英雄技受伤减少之前能对上）
+        if damage_taken_down != 0:
+            base = step(1 - damage_taken_down)
+        if zone_down != 1:
+            base = step(zone_down)
+            notes.append("来源减伤乘区 ×%.4f" % zone_down)
         # 倍率与暴击之间：英雄技受伤减少 → 受伤提升 → 随机增伤（trial-17 K2：白骑士 9578170 只有英雄技受伤减少在前
         # 能对上；K3：[受伤提升]叠满 ×2.5 后核心对 5 的余数 0～4 都有，随机增伤在其后；trial-11：随机增伤在倍率后、暴击前）
         if hero_down != 0:
@@ -78,11 +85,6 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
                 crit_factor = rules.get("crit_factor", 2.0) + crit_bonus
             base = step(crit_factor)
             _append_crit_note(notes, rules, crit_bonus)
-        if damage_taken_down != 0:
-            base = step(1 - damage_taken_down)
-        if zone_down != 1:
-            base = step(zone_down)
-            notes.append("来源减伤乘区 ×%.4f" % zone_down)
         if block:
             block_factor = rules.get("block_factor", 0.5)
             base = step(block_factor)
