@@ -13,8 +13,6 @@
 剩余次数，未模拟缺少分配规则的 3 次新增雷涌，因此并非完整超杀伤害。
 灵初被动与免疫由自动装配的词条库插件负责；攻击骨架由技能配置负责。
 """
-import math
-
 from ..status import Status
 
 SOURCE = "处理器 噩礼丝 race7231"
@@ -66,20 +64,11 @@ def _consume_mark(api, owner, target):
     status = api.status(target.uid, "惊霆雷涌")
     if status is None or status.params.get("owner_uid") != owner.uid or not status.charges:
         return
-    attack = _attack(owner)
-    if attack is None:                           # 缺少双攻面板：算不出毁灭伤害，不消耗雷涌
-        api.unsupported("噩礼丝：缺少双攻面板，无法计算毁灭伤害", SOURCE)
+    if owner.stat("超物攻") is None or owner.stat("超魔攻") is None:
+        api.destroy_rate(owner.uid, target.uid, 1.2, SOURCE)  # 缺少双攻面板时记录不支持，不消耗雷涌
         return
     api.consume_status(target.uid, "惊霆雷涌", SOURCE)
-    api.destroy(owner.uid, target.uid, math.floor(attack * 1.2), SOURCE)
-
-
-def _attack(owner):
-    """双攻最大值；任一项缺失时返回 None。"""
-    pa, ma = owner.stat("超物攻"), owner.stat("超魔攻")
-    if pa is None or ma is None:
-        return None
-    return max(pa, ma)
+    api.destroy_rate(owner.uid, target.uid, 1.2, SOURCE)
 
 
 def on_before_action(api, ctx):
@@ -98,8 +87,5 @@ def on_after_action(api, ctx):
         return
     status = api.status(target.uid, "惊霆雷涌")
     count = (status.charges or 0) if status is not None else 0
-    attack = _attack(owner)
-    if count and attack is None:
-        api.unsupported("噩礼丝：缺少双攻面板，无法计算毁灭伤害", SOURCE)
-    elif count:
-        api.destroy(owner.uid, target.uid, math.floor(attack * count), SOURCE)
+    if count:
+        api.destroy_rate(owner.uid, target.uid, count, SOURCE)

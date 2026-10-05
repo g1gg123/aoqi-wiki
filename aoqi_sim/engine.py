@@ -1056,15 +1056,29 @@ class Engine(object):
         self._check_end()
         return value
 
-    def destroy(self, actor_uid, target_uid, value, source):
+    def destroy(self, actor_uid, target_uid, value, source, notes=None):
         """毁灭伤害：不经过伤害公式与增减伤，先扣灵盾再扣生命（待验证）。"""
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
             return
         self._apply_damage(a, t, value, source, {"predicted": value, "critical": False, "block": False,
-                                                 "injected": False, "kind": None, "notes": [],
+                                                 "injected": False, "kind": None, "notes": list(notes or []),
                                                  "damage_type": "毁灭"})
         self._check_end()
+
+    def destroy_rate(self, actor_uid, target_uid, rate, source):
+        """按双攻最大值倍率造成毁灭伤害，并沿用直接攻击的破击加伤。"""
+        actor = self.units[actor_uid]
+        attack = (actor.stat("超物攻"), actor.stat("超魔攻"))
+        if attack[0] is None or attack[1] is None:
+            self.unsupported("毁灭伤害缺少攻击者双攻面板，无法计算", source)
+            return None
+        break_extra = self._break_extra(actor, rate)
+        value = math.floor(math.floor(rate * max(attack)) + break_extra)
+        break_note = "%g" % break_extra
+        notes = ["毁灭伤害 %s × 双攻最大值 + 破击加伤 %s" % (rate, break_note)]
+        self.destroy(actor_uid, target_uid, value, source, notes=notes)
+        return value
 
     def _apply_damage(self, a, t, dealt, source, info):
         """扣灵盾、扣生命并立即结算死亡（死亡复生在这里生效），嵌套反击不会留下 hp=0 却存活。"""

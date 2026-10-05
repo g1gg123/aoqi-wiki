@@ -7,13 +7,14 @@ from aoqi_sim.status import Status
 from tests.sim.simbuild import make_input, make_unit
 
 
-def battle(speed=400):
+def battle(speed=400, break_rate=0):
     units = [make_unit(0, 1, 0, race_id=7231, handlers=["handler:7231"],
                        hp=100000, pa=601, ma=901, speed=speed, normal=2, ultimate=2),
              make_unit(0, 2, 3, hp=100000, speed=200),
              make_unit(1, 3, 0, hp=100000, speed=300),
              make_unit(1, 4, 3, hp=200000, speed=300),
              make_unit(1, 5, 1, hp=50000, speed=100)]
+    units[0]["panel"]["破击率"] = break_rate
     engine = Engine(make_input(units), {})
     engine.halt_on_end = False
     engine.begin()
@@ -73,6 +74,21 @@ def test_ultimate_destruction_uses_remaining_charges(kind, damage):
     assert before - enemy.hp == math.floor(901 * 1.2) + damage
 
 
+def test_destroy_rate_marks_add_break_damage_for_each_multiplier():
+    engine = battle(break_rate=1.62)
+    engine.begin_round(1)
+    owner, enemy = engine.units["0:1"], engine.units["1:4"]
+    enemy.max_hp = enemy.hp = 1000000
+    before = enemy.hp
+    engine.execute(owner, "ultimate", owner.spec["skills"]["ultimate"],
+                   targets=[enemy.uid], applied=[0])
+    damages = [event["value"] for event in engine.log
+               if event.get("damage_type") == "毁灭" and event.get("actor") == owner.uid]
+    # 120% 与 100% 破击加伤分别是 120/100 × ceil(float32(1.62) × 1100)。
+    assert damages == [215041, 179201]
+    assert before - enemy.hp == sum(damages)
+
+
 def test_empty_targets_foreign_marks_and_unsupported_once():
     engine = battle()
     owner, enemy = engine.units["0:1"], engine.units["1:3"]
@@ -130,5 +146,9 @@ def test_missing_attack_panel_is_unsupported_not_zero():
                    initial={"max_hp": 1000, "hp": 1000, "vigour": 50})
     eng = Engine(make_input([me, make_unit(1, 2, 0, hp=10 ** 6)]), {})
     eng.begin()
-    from aoqi_sim.handlers.race_7231 import _attack
-    assert _attack(eng.units["0:1"]) is None
+    owner, enemy = eng.units["0:1"], eng.units["1:2"]
+    eng.add_status(enemy.uid, Status("惊霆雷涌", "测试", charges=1,
+                                    params={"owner_uid": owner.uid}), "测试")
+    eng.fire("出手前", actor=enemy)
+    assert eng.units["1:2"].hp == 10 ** 6
+    assert eng.unsupported_list[-1]["message"] == "毁灭伤害缺少攻击者双攻面板，无法计算"

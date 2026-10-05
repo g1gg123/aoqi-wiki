@@ -55,7 +55,7 @@ class HandlerAPI(object):
 
     _PASS = ("add_status", "consume_status", "remove_status", "remove_status_source", "status_source",
              "counter", "add_counter", "add_shield", "heal",
-             "strike", "destroy", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
+             "strike", "destroy", "destroy_rate", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
              "force_next_turn", "unsupported", "base_hp", "add_bonus", "set_skill", "revive", "change_element",
              "pay_power")
 

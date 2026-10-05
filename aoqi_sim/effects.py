@@ -33,7 +33,7 @@ IMPLEMENTED = {
     "改气势": {"value": "number"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side"},
     "百分比伤害": {"multiplier": "number"},
-    "毁灭伤害": {"value": "number"},
+    "毁灭伤害": {"value?": "number", "rate?": "number"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
               "panel_param?": "panel_param"},
@@ -94,6 +94,8 @@ def validate_effect(d, where, declared=()):
             _check_value(d[key], kind, "%s.%s" % (where, key))
     if name in ("加灵盾", "回血") and ("value" in d) == ("base_hp_rate" in d):
         raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
+    if name == "毁灭伤害" and ("value" in d) == ("rate" in d):
+        raise PluginError("%s：毁灭伤害的 value 与 rate 必须且只能有一个" % where)
     if name == "随机增伤" and all(not _is_ref(d[k]) for k in ("min", "max")) and d["min"] > d["max"]:
         raise PluginError("%s：随机增伤的 min 不能大于 max" % where)
     if name == "属性加成" and d["stat"] in SPECIAL_STATS and d.get("mode", "flat") != "flat":
@@ -216,7 +218,10 @@ def apply_effect(engine, effect, targets, ctx, source):
             return
         for uid in targets:
             if name == "毁灭伤害":
-                engine.destroy(owner.uid, uid, effect["value"], source)
+                if "rate" in effect:
+                    engine.destroy_rate(owner.uid, uid, effect["rate"], source)
+                else:
+                    engine.destroy(owner.uid, uid, effect["value"], source)
             else:
                 engine.strike(owner.uid, uid, effect["multiplier"], source)
     elif name == "加状态":

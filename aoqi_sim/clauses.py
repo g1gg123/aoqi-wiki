@@ -46,6 +46,7 @@ _SUBJECTS = (
 )
 _HEAL = re.compile(r"^恢复自身(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值$")
 _SHIELD = re.compile(r"^(?:自身)?(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
+_DESTROY_RATE = re.compile(r"^令目标受到自身(\d+(?:\.\d+)?)%双攻最大值的毁灭伤害$")
 _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
 _ENTRY = re.compile(r"^(?:(\d+)次)?\[([^\]·]+)(?:·([^\]]+))?\]$")
 # 「获得暴击率永久提升20%」：特殊属性提升有时不写方括号（究 927319 第 4 条），「永久」写在属性名之后
@@ -294,6 +295,11 @@ def _segment(seg, timing, leftovers=None):
     seg = seg.strip()
     if seg.startswith("并"):
         seg = seg[1:]
+    destroy_rate = _DESTROY_RATE.match(seg)
+    if destroy_rate is not None:
+        if timing != "出手结算后":
+            raise _Reject("双攻最大值毁灭伤害的时机")
+        return "目标", [{"effect": "毁灭伤害", "rate": float(destroy_rate.group(1)) / 100}], []
     bracket_at = seg.find("[")
     verb = seg if bracket_at < 0 else seg[:bracket_at]
     permanent_at = verb.find("永久获得")
@@ -675,6 +681,8 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
                         "note": "无时机的天命伤害状态按开战时获得、整场生效处理",
                         "triggers": [{"when": "开战", "target": selector, "do": effects}]}
         raise _Reject("没有时机")
+    if body.startswith("若") and "双攻最大值的毁灭伤害" in body:
+        raise _Reject("带条件的双攻最大值毁灭伤害选人规则未知")
     attack_jobs = None
     complete_head = re.match(r"^(己阵)?完整回合结束后（持续(\d+)个完整回合）$", head)
     if complete_head:
@@ -685,11 +693,14 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
             if m:
                 break
         else:
-            m = re.match(r"^攻击((?:神速|神攻|神平衡|神盾)(?:[、或](?:神速|神攻|神平衡|神盾))*)精灵前$", head)
-            if m is None:
-                raise _Reject(head)
-            attack_jobs = [job for job in re.split(r"[或、]", m.group(1)) if job]
-            when, m = "出手前", None
+            if head == "攻击后" and "双攻最大值的毁灭伤害" in body:
+                when, m = "出手结算后", None
+            else:
+                m = re.match(r"^攻击((?:神速|神攻|神平衡|神盾)(?:[、或](?:神速|神攻|神平衡|神盾))*)精灵前$", head)
+                if m is None:
+                    raise _Reject(head)
+                attack_jobs = [job for job in re.split(r"[或、]", m.group(1)) if job]
+                when, m = "出手前", None
     cond = {}
     if skill_id is not None and when not in ("出手前", "出手结算后"):
         raise _Reject("技能簿子句只支持出手时机")
