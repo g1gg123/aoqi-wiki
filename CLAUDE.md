@@ -17,7 +17,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `battle_init_main.py`：模拟器第一步。用官方资源和背包面板算出双方开战时的生命上限、生命、气势，与战报初始单位对账；敌方关卡精灵按布阵的养成模板重建完整面板。
 - `battle_sim_main.py`：通用对战模拟（骨架）。`from-report`/`from-code` 生成战斗输入（`--preset` 选关卡或 PVP 预设，`--scene-plugin`/`--scene-handler` 追加单项），`presets` 列出预设，`run` 运行，`compare` 注入战报判定后逐条对照、给出第一处差异，`replay` 逐步重放（按战报执行并同步，分模块统计一致率，可一次多场），`coverage` 汇总未建模子句与词条（`--lingchu` 对全部灵初逐只离线装配，输出建模状态与未建模句型排行）。规则多数待研究，结果不能当作可靠预测。
 
-对战模拟器的规划见 `docs/superpowers/plans/2026-10-01-battle-simulator-roadmap.md`，调查数据与真实样本笔记在 `docs/research/`。每方最多 9 只精灵，上阵数量按场景区分：PVE 我方常见 6+1、敌方 8–9 只；排位与经典竞技场 6+1；传奇竞技场 5+1。
+**伤害公式与词条机制以精灵试用（含白板精英）验证为主**，竞技场、排位、PVE 关卡数据不再作为公式依据（敌方面板靠估算、混入平衡调整与未建模机制）。对战模拟器的规划见 `docs/superpowers/plans/2026-10-01-battle-simulator-roadmap.md`，调查数据与真实样本笔记在 `docs/research/`。每方最多 9 只精灵，上阵数量按场景区分：PVE 我方常见 6+1、敌方 8–9 只；排位与经典竞技场 6+1；传奇竞技场 5+1。
 
 代码注释、日志和报错信息一律使用简体中文。代码需兼容 **Python 3.8**：不用 `list[int]` 这类运行时泛型注解，不用 `match` 语句，不用 `str.removeprefix`。
 
