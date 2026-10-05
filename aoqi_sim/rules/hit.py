@@ -51,14 +51,16 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
         if damage_down != 0:
             base = step(1 - damage_down)
             notes.append("伤害降低 ×%.4f" % (1 - damage_down))
-        if random_up != 0:
-            base = step(1 + random_up)
-            notes.append("随机增伤 ×%.4f" % (1 + random_up))
         if hero_up != 0:
+            # 英雄技伤害提升紧跟觉醒增伤、在倍率之前（精灵试用 trial-16：玄皇 + 哆啦英雄技打白板 51 击唯一位置）
             base = step(1 + hero_up)
             notes.append("英雄技伤害提升 ×%.4f（独立乘区）" % (1 + hero_up))
         if multiplier != 1:
             base = step(multiplier)
+        if random_up != 0:
+            # 随机增伤在倍率之后、暴击之前（trial-11：不暴击核心不被 4 整除，末炎 74 击暴击核心全为偶数）
+            base = step(1 + random_up)
+            notes.append("随机增伤 ×%.4f" % (1 + random_up))
         if damage_taken_up != 0:
             base = step(1 + damage_taken_up)
             notes.append("受伤提升 ×%.4f" % (1 + damage_taken_up))

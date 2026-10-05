@@ -188,9 +188,20 @@ def test_hit_damage_staged_random_up_is_a_separate_multiplier_step():
     value, notes = hit_damage(1000, 0, 2, 0.4, 0, False, False, merge_rules({}),
                               zone_up=1.05, random_up=0.1, hero_up=0.1)
 
-    # 1000 × 1.4 → 1400 × 1.05 → 1470 × 1.1 → 1617 × 1.1 → 1778 × 2。
-    assert value == 3556
+    # 1000 × 1.4 → 1400 × 1.05 → 1470 × 英雄技 1.1 → 1617 × 倍率 2 → 3234 × 随机增伤 1.1 = 3557.4 → 3557。
+    assert value == 3557
     assert "随机增伤 ×1.1000" in notes
+
+
+def test_hit_damage_staged_hero_up_after_awakening_before_multiplier():
+    # 精灵试用 trial-16：玄皇（攻 945640 + 英雄技 50000，[伤害提升·40%]、觉醒增伤）带哆啦英雄技（伤害提升 25%）打 10 万防白板
+    rules = merge_rules({})
+    assert hit_damage(995640, 100000, 4, 0.4, 0, False, False, rules, zone_up=1.05, hero_up=0.25)[0] == 6582948
+    assert hit_damage(995640, 100000, 4, 0.4, 0, True, False, rules, zone_up=1.05, hero_up=0.25)[0] == 13165896
+    assert hit_damage(995640, 100000, 4, 0.4, 0, False, False, rules, zone_up=1.05, hero_up=0.25,
+                      vigour=1.3)[0] == 8557832
+    # 坎德尔 200%：130 气势那击 2775326
+    assert hit_damage(953947, 100000, 2, 0, 0, False, False, rules, hero_up=0.25, vigour=1.3)[0] == 2775326
 
 
 def test_hit_damage_rounds_damage_up_before_applying_restraint():
