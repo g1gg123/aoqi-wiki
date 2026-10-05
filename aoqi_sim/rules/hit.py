@@ -7,8 +7,14 @@ from ..damage import damage
 def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critical, block, rules, *,
                hero_up=0.0, hero_down=0.0, zone_factor=1.0, zone_up=1.0, zone_down=1.0,
                random_up=0.0, damage_taken_up=0.0, damage_down=0.0,
-               crit_bonus=0.0, restraint=1.0, vigour=1.0):
-    """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。"""
+               crit_bonus=0.0, restraint=1.0, vigour=1.0, restraint_restore=False,
+               late_up=1.0, late_down=1.0):
+    """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。
+
+    restraint_restore：[逆克制不减伤]，restraint 传原克制系数（低于 1），先按它取整再除回去。
+    late_up / late_down：后置乘区（[元素活化]、技能增伤，见 mods.LATE_ZONES）的合并系数，只在逐乘区取整时单独成步；
+    zone_factor 已包含它们，末尾取整模式照旧整体相乘。
+    """
     notes = []
     staged_requested = rules.get("core_rounding", "staged") == "staged"
     staged = (staged_requested and rules.get("source_zones", "mul") == "mul"
@@ -42,6 +48,10 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
             # 白骑士打雷排除「增伤后」；trial-2 末炎打坎德尔排除「觉醒后」）
             base = step(restraint)
             notes.append("属性克制 ×%s" % restraint)
+            if restraint_restore:
+                # [逆克制不减伤]：照常乘克制并取整，再除回去（trial-22 星格打白骑士：奇数攻防差少 1）
+                base = math.floor(base / restraint)
+                notes.append("逆克制不减伤 ÷%s" % restraint)
         if vigour != 1:
             base = step(vigour)
             notes.append("超杀气势加成 ×%s" % vigour)
@@ -55,6 +65,9 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
             # 在[伤害降低]之前（trial-17 K1：玄皇 13 击）
             base = step(1 + hero_up)
             notes.append("英雄技伤害提升 ×%.4f（独立乘区）" % (1 + hero_up))
+        if late_up != 1:
+            base = step(late_up)
+            notes.append("后置增伤乘区 ×%.4f" % late_up)
         if damage_down != 0:
             base = step(1 - damage_down)
             notes.append("伤害降低 ×%.4f" % (1 - damage_down))
@@ -72,6 +85,9 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
         if hero_down != 0:
             base = step(1 - hero_down)
             notes.append("英雄技受伤减少 ×%.4f（独立乘区）" % (1 - hero_down))
+        if late_down != 1:
+            base = step(late_down)
+            notes.append("后置减伤乘区 ×%.4f" % late_down)
         if damage_taken_up != 0:
             base = step(1 + damage_taken_up)
             notes.append("受伤提升 ×%.4f" % (1 + damage_taken_up))
@@ -115,7 +131,7 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
         if hero_factor != 1:
             base *= hero_factor
             notes.append("英雄技增减伤 ×%.4f（独立乘区）" % hero_factor)
-    if restraint != 1:
+    if restraint != 1 and not restraint_restore:
         base *= restraint
         notes.append("属性克制 ×%s" % restraint)
     if vigour != 1:

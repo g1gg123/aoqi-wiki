@@ -89,6 +89,17 @@ def test_damage_not_reduced_by_inverse_restraint_only_raises_sub_one_to_one():
     assert engine.restraint_coef(engine.units["0:1"], engine.units["1:3"]) == 1.5
 
 
+def test_inverse_restraint_restore_floors_reduced_core_first():
+    """精灵试用 trial-22：星格打白骑士（0.5）攻防差 588981，先取整 294490 再 ÷0.5 = 588980。"""
+    plugin, _ = translate_partial("攻击逆属性克制的目标时，伤害不会减少", "legend", "子句:6802:legend:1")
+    attacker = _set_element(make_unit(0, 1, 0, pa=601, plugins=[{"id": plugin["id"], "plugin": plugin}]), "22")
+    target = _set_element(make_unit(1, 2, 0, hp=10 ** 9), "21")
+    table = {"coeffs": {"22": {"21": 0.5}}, "weak": 0.8, "strong": 1.2}
+    engine = _engine([attacker, target], table)
+    engine.begin()
+    assert engine.strike("0:1", "1:2", 1.0, "测试", {"critical": False, "block": False}) == 500
+
+
 @pytest.mark.parametrize("attacker_element,target_element,coefficient,owner_side,expected_ratio", [
     ("21", "22", 1.5, "attacker", 1.4),
     ("22", "21", 0.5, "defender", 0.7),
@@ -393,3 +404,38 @@ def test_timed_taken_up_from_same_source_stacks():
     assert engine.units["1:2"].mod("受伤提升") == pytest.approx(1.5)
     engine._tick("1:2", "大回合")
     assert engine.units["1:2"].mod("受伤提升") == pytest.approx(0.8)
+
+
+def _strike_with(attacker_statuses=(), target_statuses=(), hero_up=0.0, pa=1000100):
+    engine = _engine([make_unit(0, 1, 0, pa=pa), make_unit(1, 2, 0, hp=10 ** 9)])
+    engine.begin()
+    for s in attacker_statuses:
+        engine.statuses.add("0:1", s)
+    for s in target_statuses:
+        engine.statuses.add("1:2", s)
+    engine.units["0:1"].hero_up = hero_up
+    return engine.strike("0:1", "1:2", 1.0, "测试", {"critical": False, "block": False})
+
+
+def test_element_activation_is_its_own_zone_after_hero_up():
+    """精灵试用 trial-22 E1：玄皇[伤害提升·40%]带[元素活化]是 1.4 × 1.1，不是 1.5；位置在英雄技增伤之后。"""
+    up = Status("伤害提升", "测试", params={"value": 0.4})
+    active = Status("元素活化", "测试")
+    assert _strike_with([up, active]) == math.floor(math.floor(1000000 * 1.4) * 1.1)
+    # 英雄技增伤之后：1000000 × 1.25 → × 1.1
+    assert _strike_with([active], hero_up=0.25, pa=1000101) == math.floor(math.floor(1000001 * 1.25) * 1.1)
+
+
+def test_element_activation_damage_taken_is_its_own_zone():
+    """trial-22 E2：无限未来[受伤降低·30%]带[元素活化]是 0.7 × 0.9 = 0.63，不是 0.6。"""
+    down = Status("受伤降低", "测试", params={"value": 0.3})
+    active = Status("元素活化", "测试")
+    assert _strike_with(target_statuses=[down, active]) == math.floor(math.floor(1000000 * 0.7) * 0.9)
+
+
+def test_status_zone_param_routes_damage_up_to_late_zone():
+    """状态参数 zone：107043「第2次及以上 [伤害提升·100%]」在英雄技增伤之后单独乘（trial-21/22 拟合）。"""
+    boost = Status("伤害提升", "测试", params={"value": 1.0, "zone": "技能增伤"})
+    up = Status("伤害提升", "测试2", params={"value": 0.4})
+    assert _strike_with([boost, up], hero_up=0.25, pa=1000101) == \
+        math.floor(math.floor(math.floor(1000001 * 1.4) * 1.25) * 2.0)

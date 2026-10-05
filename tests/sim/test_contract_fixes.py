@@ -149,6 +149,11 @@ LOVE_BEFORE = ("出手前，根据当前大回合出手的次数获得额外效�
 LOVE_AFTER = "出手后，获得2点通灵之魂，并降低敌阵4点通灵之魂"
 
 
+def _love_bonus(actor):
+    """倾心永恋「第2次及以上」的加成：独立乘区「技能增伤」（trial-22），不并入普通伤害提升。"""
+    return actor.zone_mods().get("技能增伤", {}).get("伤害提升", 0) + actor.mod("伤害提升")
+
+
 @pytest.mark.parametrize("race", [7108, 8108])
 @pytest.mark.parametrize("sid,kind", [(107109, "normal"), (207109, "ultimate")])
 def test_love_second_action_bonus_expires_and_round_resets(race, sid, kind):
@@ -164,13 +169,13 @@ def test_love_second_action_bonus_expires_and_round_resets(race, sid, kind):
     observed = []
     from aoqi_sim.handlers import HandlerAPI
     observer = HandlerAPI(eng, actor.uid)
-    observer.on("出手前", lambda api, ctx: observed.append(actor.mod("伤害提升")))
+    observer.on("出手前", lambda api, ctx: observed.append(_love_bonus(actor)))
     eng.handler_bindings.append(observer)
     judgment = [{"critical": False, "block": False, "hit": True}]
     damages = []
     for extra in (None, "连击"):
         damages.extend(eng.execute(actor, kind, skill, targets=["1:2"], judgments=judgment, extra=extra))
-        assert actor.mod("伤害提升") == 0
+        assert _love_bonus(actor) == 0
     assert observed == [0, 1.0]
     assert damages[1] == damages[0] * 2
     assert eng.counter(actor.uid, "本大回合出手次数") == 2
@@ -214,7 +219,7 @@ def test_love_base_skill_book_second_action_bonus(sid, kind):
     observed = []
     from aoqi_sim.handlers import HandlerAPI
     observer = HandlerAPI(eng, actor.uid)
-    observer.on("出手前", lambda api, ctx: observed.append(actor.mod("伤害提升")))
+    observer.on("出手前", lambda api, ctx: observed.append(_love_bonus(actor)))
     eng.handler_bindings.append(observer)
     judgment = [{"critical": False, "block": False, "hit": True}]
     first = eng.execute(actor, kind, skill, targets=["1:2"], judgments=judgment)[0]
@@ -228,6 +233,48 @@ def test_love_base_skill_book_second_action_bonus(sid, kind):
     eng.begin_round(2)
     eng.execute(actor, kind, skill, targets=["1:2"], judgments=judgment)
     assert observed == [0, 1.0, 0]
+
+
+def test_love_bonus_counts_only_psychic_skill_actions():
+    """精灵试用 trial-22：本大回合先用 207042（通灵前超杀）再用 107043，后者没有加成；
+    同回合再用 107043 才有。「出手的次数」只数这几个技能的出手。"""
+    plain = {"id": 207042, "multiplier": 1.0, "kind_hint": "ultimate"}
+    psychic = {"id": 107043, "multiplier": 2.0, "kind_hint": "normal",
+               "clauses": ["第2次及以上：获得[伤害提升·100%]（持续1次出手）"]}
+    base = make_unit(0, 1, 0, hp=10 ** 8, race_id=7042,
+                     skill_book={"207042": plain, "107043": psychic})
+    _assemble({"dictionary": {"7042": {"groupRaceId": 7042}}}, [base], (), load_handlers())
+    eng = Engine(make_input([base, make_unit(1, 2, 0, hp=10 ** 8)]), load_dir("plugins"))
+    eng.halt_on_end = False
+    eng.begin()
+    eng.begin_round(1)
+    actor = eng.units["0:1"]
+    observed = []
+    from aoqi_sim.handlers import HandlerAPI
+    observer = HandlerAPI(eng, actor.uid)
+    observer.on("出手前", lambda api, ctx: observed.append(_love_bonus(actor)))
+    eng.handler_bindings.append(observer)
+    judgment = [{"critical": False, "block": False, "hit": True}]
+    eng.execute(actor, "ultimate", plain, targets=["1:2"], judgments=judgment)
+    eng.execute(actor, "normal", psychic, targets=["1:2"], judgments=judgment)
+    eng.execute(actor, "normal", psychic, targets=["1:2"], judgments=judgment)
+    assert observed == [0, 0, 1.0]
+    eng.begin_round(2)
+    eng.execute(actor, "normal", psychic, targets=["1:2"], judgments=judgment)
+    assert observed == [0, 0, 1.0, 0]
+
+
+def test_skill_action_count_condition_validation():
+    good = {"id": "测试", "name": "测试", "status": "待验证", "triggers": [{
+        "when": "出手前", "if": {"owner.actions_round_gte": {"gte": 1, "skills": [107043]}},
+        "target": "自身", "do": [{"effect": "伤害提升", "value": 1}]}]}
+    load_plugin(good)
+    for bad in ({"gte": 1}, {"gte": -1, "skills": [1]}, {"gte": 1, "skills": []},
+                {"gte": 1, "skills": ["1"]}, {"gte": 1, "skills": [1], "x": 1}):
+        plugin = copy.deepcopy(good)
+        plugin["triggers"][0]["if"]["owner.actions_round_gte"] = bad
+        with pytest.raises(PluginError):
+            load_plugin(plugin)
 
 
 def test_all_action_kinds_count_and_unrelated_skill_has_no_love_bonus():

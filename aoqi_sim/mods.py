@@ -39,12 +39,28 @@ STATUS_MODS = {
 # 由词条插件 plugins/entries/斗志昂扬.json 发放，状态本身不直接提供修正（否则会重复计算）
 FIXED_VALUES = {"元素活化": 0.1}
 CAPS = {"伤害提升": 1.5, "伤害降低": 0.6, "受伤降低": 0.6, "受伤提升": 1.5}   # 官方词条说明中的上限
+# 独立乘区的状态：状态名 → 乘区；插件「加状态」的 params.zone 也可以单独指定（如 107043 的「技能增伤」）。
+# 只在规则 source_zones=mul 时分开，add 模式照旧并入普通修正
+STATUS_ZONES = {"元素活化": "元素活化"}
+# 后置乘区：攻方在英雄技增伤之后、受击方在英雄技受伤减少之后（精灵试用 trial-22：[元素活化]增伤 112 段、
+# 107043「第2次及以上」加成 23 段唯一位置；减伤一侧在倍率与暴击之间都对得上，按对称放）。其余乘区（元魂觉醒）不变
+LATE_ZONES = ("元素活化", "技能增伤")
 
 
-def status_mods(statuses):
-    """一组状态 → {修正项: 合计值}。同名状态（可能有多份不同数值）先按名称相加，再按词条上限截断。"""
+def zone_of(status):
+    """状态所属的独立乘区；普通状态返回 None。"""
+    return (status.params or {}).get("zone") or STATUS_ZONES.get(status.name)
+
+
+def status_mods(statuses, zoned=False):
+    """一组状态 → {修正项: 合计值}。同名状态（可能有多份不同数值）先按名称相加，再按词条上限截断。
+
+    zoned=True 时跳过属于独立乘区的状态（由 status_zone_mods 汇总）。
+    """
     per_name = {}
     for s in statuses:
+        if zoned and zone_of(s):
+            continue
         spec = STATUS_MODS.get(s.name)
         if spec is None:
             continue
@@ -59,6 +75,19 @@ def status_mods(statuses):
         if cap is not None:
             value = min(value, cap)
         out[key] = out.get(key, 0.0) + sign * value
+    return out
+
+
+def status_zone_mods(statuses):
+    """属于独立乘区的状态 → {乘区: {修正项: 合计值}}。"""
+    out = {}
+    for s in statuses:
+        zone = zone_of(s)
+        if not zone:
+            continue
+        target = out.setdefault(zone, {})
+        for key, value in status_mods([s]).items():
+            target[key] = target.get(key, 0.0) + value
     return out
 
 

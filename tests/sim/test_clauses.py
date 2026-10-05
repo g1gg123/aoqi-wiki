@@ -79,6 +79,26 @@ def test_war_spirit_gain():
     assert tr("出手前，获得[战意激增·300]") is None      # 百分数写法不对
 
 
+def test_units_behind_owner_selector():
+    """薇斯佩拉超杀「令自身身后的存活精灵获得[战意激增·300%]」：同一横排（slot % 3）、纵深更大的存活单位。"""
+    t = only(tr("出手后，令自身身后的存活精灵获得[战意激增·300%]"))
+    assert t["target"] == "自身身后存活精灵"
+    owner = make_unit(0, 1, 0)                     # 横排 0、纵深 0
+    behind = make_unit(0, 2, 3)                    # 横排 0、纵深 1
+    farther = make_unit(0, 3, 6)                   # 横排 0、纵深 2
+    other_row = make_unit(0, 4, 4)                 # 横排 1
+    eng = Engine(make_input([owner, behind, farther, other_row, make_unit(1, 6, 0)]), {},
+                 handlers={}, scene_handlers={})
+    from aoqi_sim.plugins import select
+    ctx = {"owner": eng.units["0:1"], "team": 0}
+    assert select("自身身后存活精灵", {}, ctx, eng.units) == ["0:2", "0:3"]
+    eng.units["0:3"].hp = 0
+    eng.units["0:3"].alive = False
+    assert select("自身身后存活精灵", {}, ctx, eng.units) == ["0:2"]
+    ctx = {"owner": eng.units["0:2"], "team": 0}
+    assert select("自身身后存活精灵", {}, ctx, eng.units) == []
+
+
 def test_before_action_target_action_is_supported():
     t = only(tr("出手前，令目标获得[灵力枷锁]"))
     assert t["when"] == "出手前" and t["target"] == "目标"

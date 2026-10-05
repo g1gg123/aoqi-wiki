@@ -12,10 +12,11 @@ from .jobs import BASE_JOBS, base_job
 
 TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
            "完整回合结束", "完整回合结束后", "大回合结束", "通灵")
+ROUND_SKILL_COUNTER = "本大回合技能%d出手次数"   # 引擎每次出手按技能号累加，大回合开始清零
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "己阵神速", "己阵神攻",
              "己阵神平衡", "己阵神盾", "敌阵所有精灵", "目标神攻", "目标非神攻", "攻击目标全体",
              "自身契约精灵", "自身神平衡或神盾契约精灵", "自身神速或神攻契约精灵",
-             "自身及神平衡或神盾契约精灵")
+             "自身及神平衡或神盾契约精灵", "自身身后存活精灵")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full",
               "target.base_job_in", "target.base_job_not_in", "owner.status", "owner.no_status",
@@ -86,8 +87,14 @@ def _check_trigger(t, where, declared=()):
                 isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
             raise PluginError("%s：条件 owner.crit_rate_gte 应为非负数" % where)
         if key == "owner.actions_round_gte" and not (
-                isinstance(value, int) and not isinstance(value, bool) and value >= 0):
-            raise PluginError("%s：条件 owner.actions_round_gte 应为非负整数" % where)
+                (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+                or (isinstance(value, dict) and set(value) == {"gte", "skills"}
+                    and isinstance(value["gte"], int) and not isinstance(value["gte"], bool)
+                    and value["gte"] >= 0
+                    and isinstance(value["skills"], list) and value["skills"]
+                    and all(isinstance(s, int) and not isinstance(s, bool) and s >= 1
+                            for s in value["skills"]))):
+            raise PluginError("%s：条件 owner.actions_round_gte 应为非负整数或 {gte, skills}" % where)
         if key == "owner.psychic_nth" and not (
                 (isinstance(value, int) and not isinstance(value, bool) and value >= 1)
                 or (isinstance(value, dict) and set(value) == {"gte"}
@@ -203,7 +210,13 @@ def matches(cond, ctx, report_unsupported=None):
     for key, want in cond.items():
         if key == "owner.actions_round_gte":
             owner, counters = ctx.get("owner"), ctx.get("unit_counters")
-            if owner is None or counters is None or counters.get((owner.uid, "本大回合出手次数"), 0) < want:
+            if owner is None or counters is None:
+                return False
+            if isinstance(want, dict):           # 只数本大回合用指定技能的出手
+                done = sum(counters.get((owner.uid, ROUND_SKILL_COUNTER % sid), 0) for sid in want["skills"])
+                if done < want["gte"]:
+                    return False
+            elif counters.get((owner.uid, "本大回合出手次数"), 0) < want:
                 return False
             continue
         if key == "owner.psychic_nth":           # 本队第几次通灵；本次「通灵」时机里已包含本次
@@ -402,6 +415,12 @@ def select(selector, filt, ctx, units, allow_dead=()):
                           if (unit.spec.get("relation") or {}).get("kind") == "契约"
                           and (unit.spec.get("relation") or {}).get("owner") == owner.uid
                           and (allowed_jobs is None or base_job(unit.spec.get("job")) in allowed_jobs))
+    elif selector == "自身身后存活精灵":
+        # 同一横排（slot % 3）里纵深（slot // 3）更大的己阵单位；「身后且相邻1位」另有写法，这里不限相邻
+        owner = ctx.get("owner")
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if u.team == owner.team and u.slot % 3 == owner.slot % 3
+             and u.slot // 3 > owner.slot // 3), key=lambda u: (u.slot, u.uid))
     else:
         mine = selector.startswith("己阵")
         picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),

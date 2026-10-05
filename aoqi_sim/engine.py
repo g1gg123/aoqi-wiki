@@ -12,8 +12,8 @@ from .effects import NEEDS_TARGET, PluginError, apply_effect
 from .handlers import HandlerAPI, handler_for, load_handlers, load_scene_handlers
 from .initial import BASE_VIGOUR
 from .model import STATS, InputError, normalize_input
-from .mods import ULTIMATE_COUNTER, status_mods, when_ok
-from .plugins import load_plugin, matches, select
+from .mods import LATE_ZONES, ULTIMATE_COUNTER, status_mods, status_zone_mods, when_ok
+from .plugins import ROUND_SKILL_COUNTER, load_plugin, matches, select
 from .rules import RULE_STATUS, merge_rules
 from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
@@ -81,6 +81,7 @@ class UnitState(object):
         self.active_zone_mods = {}               # 本次结算中生效的来源乘区条件修正
         self.unique_bonuses = set()               # 已生效过的「不可叠加」属性加成（积木 unique 字段）
         self.status_mods = dict                  # 由引擎替换为「当前状态携带的修正」，见 mods.py
+        self.status_zone_mods = dict             # 由引擎替换为「独立乘区状态携带的修正」
 
     def mod(self, key):
         """战斗中修正项（伤害提升、受伤减少、暴伤提升、特殊属性等）= 定值 + 状态携带 + 本次生效的条件修正。"""
@@ -89,7 +90,7 @@ class UnitState(object):
     def zone_mods(self):
         """合并常驻与本次生效的来源乘区修正。"""
         out = {}
-        for source in (self.zone_flat, self.active_zone_mods):
+        for source in (self.zone_flat, self.active_zone_mods, self.status_zone_mods()):
             for zone, mods in source.items():
                 target = out.setdefault(zone, {})
                 for key, value in mods.items():
@@ -141,7 +142,10 @@ class Engine(object):
                 self.resources[team][name] = {"value": r.get("value", 0), "max": r.get("max")}
         self.statuses = StatusBook()
         for u in self.units.values():
-            u.status_mods = (lambda uid: lambda: status_mods(self.statuses.all(uid)))(u.uid)
+            zoned = self.rules["source_zones"] == "mul"
+            u.status_mods = (lambda uid: lambda: status_mods(self.statuses.all(uid), zoned=zoned))(u.uid)
+            if zoned:
+                u.status_zone_mods = (lambda uid: lambda: status_zone_mods(self.statuses.all(uid)))(u.uid)
         self.unit_counters = defaultdict(int)     # (uid, 名称) → 计数：战意、龙魂等
         self.block_observer = block_observer      # 重放读取扣除前的格挡之力；默认不收集
         self.crit_threshold_units = set()
@@ -341,6 +345,10 @@ class Engine(object):
             self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
             self.unit_counters[(u.uid, "本大回合出手次数")] = 0
             self.unit_counters[(u.uid, SHENSHEN_ROUND_COUNTER)] = 0
+        prefix, suffix = ROUND_SKILL_COUNTER.split("%d")
+        for key in list(self.unit_counters):
+            if key[1].startswith(prefix) and key[1].endswith(suffix):
+                self.unit_counters[key] = 0
         self._refill_powers()
         if self.first_team is None:              # 先手方在第一个大回合按全员速度决定，整场不变（2 种阵容配置实测）
             speed = {t: sum(u.speed or 0 for u in self.units.values()
@@ -473,6 +481,8 @@ class Engine(object):
         self.fire("出手前", actor=u, target=target)
         # 出手前读取此前次数；额外出手也经过这里，不改变原有超杀计数。
         self.unit_counters[(u.uid, "本大回合出手次数")] += 1
+        if isinstance(skill.get("id"), int):
+            self.unit_counters[(u.uid, ROUND_SKILL_COUNTER % skill["id"])] += 1
         predicted = []
         if not u.alive:                          # 出手前钩子里被打死：不结算气势、不触发「出手后」
             return predicted
@@ -802,17 +812,27 @@ class Engine(object):
     def _hit(self, attack, defense, multiplier, a, t, j, random_up):
         """一段伤害：把来源乘区拆开，并把随机增伤单独交给 hit_damage。"""
         restraint = self.restraint_coef(a, t)
+        raw = self.restraint_coef(a, t, report=False, raw=True)
+        restore = restraint == 1.0 and raw < 1.0
+        if restore:
+            restraint = raw
         vigour = 1.0
         if (self.current_kind == "ultimate" and self.rules["vigour_bonus"] == "mul"
                 and self.current_vigour_before is not None):
             vigour = 1 + max(0, self.current_vigour_before - 100) / 100.0
         zones_up, zones_down, zone_factor = self._source_zone_components(a, t)
-        zone_up = 1.0
-        for rate in zones_up.values():
-            zone_up *= 1 + rate
-        zone_down = 1.0
-        for rate in zones_down.values():
-            zone_down *= 1 - rate
+        zone_up = late_up = 1.0
+        for zone, rate in zones_up.items():
+            if zone in LATE_ZONES:
+                late_up *= 1 + rate
+            else:
+                zone_up *= 1 + rate
+        zone_down = late_down = 1.0
+        for zone, rate in zones_down.items():
+            if zone in LATE_ZONES:
+                late_down *= 1 - rate
+            else:
+                zone_down *= 1 - rate
         value, notes = hit_damage(attack, defense, multiplier, a.mod("伤害提升"),
                                   t.mod("受伤减少"), j["critical"], j["block"], self.rules,
                                   hero_up=a.hero_up, hero_down=t.hero_down,
@@ -820,11 +840,15 @@ class Engine(object):
                                   random_up=random_up, damage_taken_up=t.mod("受伤提升"),
                                   damage_down=a.mod("伤害降低"),
                                   crit_bonus=a.mod("暴伤提升"),
-                                  restraint=restraint, vigour=vigour)
+                                  restraint=restraint, vigour=vigour, restraint_restore=restore,
+                                  late_up=late_up, late_down=late_down)
         return value, notes
 
-    def restraint_coef(self, a, t, report=True):
-        """返回攻方属性对受击方属性的克制系数；缺数据时按 1 并记录一次原因。"""
+    def restraint_coef(self, a, t, report=True, raw=False):
+        """返回攻方属性对受击方属性的克制系数；缺数据时按 1 并记录一次原因。
+
+        raw=True 时不计[逆克制不减伤]，返回表中的原系数。
+        """
         if self.rules["restraint"] == "off":
             return 1.0
         table = self.input["scene"]["restraint"]
@@ -851,7 +875,7 @@ class Engine(object):
                 self.unsupported("单位 %s 对单位 %s 的属性组合（%s→%s）未收录，属性克制按 1 计" %
                                  (a.uid, t.uid, a.element, t.element), "属性克制")
             return 1.0
-        if coefficient < 1.0 and self.statuses.has(a.uid, "逆克制不减伤"):
+        if not raw and coefficient < 1.0 and self.statuses.has(a.uid, "逆克制不减伤"):
             return 1.0
         return coefficient
 
