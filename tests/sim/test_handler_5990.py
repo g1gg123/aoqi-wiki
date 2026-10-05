@@ -1,3 +1,4 @@
+"""处理器 race5990（虚构之神·奈非利塔）的合成测试。"""
 import pytest
 
 from aoqi_sim.engine import Engine
@@ -49,3 +50,30 @@ def test_unsupported_is_reported_once_at_start():
     eng.begin_round(1)
     eng.end_round()
     assert len(eng.unsupported_list) == count
+
+
+def _battle(has_panel):
+    owner = make_unit(0, 1, 0, hp=4000000, race_id=5990, handlers=["handler:5990"])
+    owner["initial"] = {"max_hp": 4050000, "hp": 4050000, "vigour": 0}
+    if not has_panel:
+        owner["panel"] = None
+    enemy = make_unit(1, 2, 0, hp=10000000)
+    eng = Engine(make_input([owner, enemy]), {})
+    eng.halt_on_end = False
+    eng.begin()
+    target = eng.units["0:1"]
+    eng.add_status(target.uid, Status("虚构神力", "测试", params={"owner": target.uid}), "测试")
+    eng.fire("受击后", actor=eng.units["1:2"], target=target)
+    return target
+
+
+def test_virtual_power_shield_uses_panel_life():
+    target = _battle(has_panel=True)
+
+    assert target.shield == 1000000       # floor(4,000,000 × 25%)
+
+
+def test_virtual_power_shield_falls_back_to_opening_max_hp_without_panel():
+    target = _battle(has_panel=False)
+
+    assert target.shield == 1012500       # floor(4,050,000 × 25%)

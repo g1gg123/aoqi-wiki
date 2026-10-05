@@ -77,6 +77,35 @@ def test_souls_grant_psychic_form_and_extra_turn():
     assert eng.resources[1]["通灵之魂"]["value"] == 0
 
 
+def test_psychic_shield_uses_panel_life_not_opening_max_hp():
+    eng, _ = _battle_with_life_snapshot(has_panel=True)
+
+    assert eng.units["1:9"].shield == 1200000       # floor(4,000,000 × 30%)
+
+
+def test_psychic_shield_falls_back_to_opening_max_hp_without_panel():
+    eng, _ = _battle_with_life_snapshot(has_panel=False)
+
+    assert eng.units["1:9"].shield == 1215000       # floor(4,050,000 × 30%)
+
+
+def _battle_with_life_snapshot(has_panel):
+    fu = make_unit(1, 9, 0, race_id=7127, handlers=["handler:7127"], hp=4000000)
+    fu["initial"] = {"max_hp": 4050000, "hp": 4050000, "vigour": 0}
+    if not has_panel:
+        fu["panel"] = None
+    mate = make_unit(1, 8, 1, hp=3000000)
+    enemy = make_unit(0, 1, 0, hp=10000000)
+    eng = Engine(make_input([enemy, fu, mate],
+                            resources={"0": {}, "1": {"通灵之魂": {"value": 10, "max": None}}}), {})
+    eng.halt_on_end = False
+    eng.begin()
+    dead = eng.units["1:8"]
+    dead.hp, dead.alive = 0, False
+    eng.fire("首次死亡", actor=eng.units["0:1"], target=dead)
+    return eng, eng.units["1:9"]
+
+
 def test_no_psychic_form_below_twelve_souls():
     eng, fu = _battle(souls=11)
     assert not eng.statuses.has("1:9", "通灵形态")
