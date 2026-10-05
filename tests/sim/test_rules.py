@@ -78,7 +78,11 @@ def test_hit_damage_subtractive_and_approximations():
     assert hit_damage(649534, 405794, 1.0, 0.25, 0.2, False, False, DEFAULT_RULES) == (255927, [])
     value, notes = hit_damage(600, 100, 1.0, 0, 0, True, True, DEFAULT_RULES)
     assert value == int(500 * 2.0 * 0.5) and notes == ["格挡倍率为近似值"]
-    assert hit_damage(100, 600, 1.0, 0, 0, False, False, DEFAULT_RULES) == (0, ["攻击低于防御，按 0 计（待验证）"])
+    # 攻击低于防御：核心取 1，暴击在其后（精灵试用：雷 333%/666% 打 300 万防白板核心 2，末炎 400% 不暴击 1、暴击 2）
+    note = "攻击不高于防御，核心取 1（精灵试用确认）"
+    assert hit_damage(100, 600, 1.0, 0, 0, False, False, DEFAULT_RULES) == (1, [note])
+    assert hit_damage(100, 600, 3.33, 0, 0, True, False, DEFAULT_RULES) == (2, [note])
+    assert hit_damage(100, 600, 4.0, 0, 0, False, False, DEFAULT_RULES, vigour=1.3)[0] == 1
 
 
 def test_hit_damage_applies_restraint_before_final_rounding():

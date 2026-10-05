@@ -12,9 +12,12 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
     """
     notes = []
     base = damage(attack, defense, multiplier, damage_up, damage_taken_down)
-    if base < 0:
+    # 攻击不高于防御时核心取 1，再乘暴击、格挡（精灵试用：雷 333%/666% 打 300 万防白板，扣掉破击与固伤后核心 2 = 1 × 暴击；
+    # 末炎 400% 不暴击 1、暴击 2；先取 1 再乘倍率会是 3.33/6.66，不符）。攻防正好相等的情况没有样本，按同样处理。
+    floor_one = base <= 0
+    if floor_one:
         base = 0.0
-        notes.append("攻击低于防御，按 0 计（待验证）")
+        notes.append("攻击不高于防御，核心取 1（精灵试用确认）")
     if rules.get("source_zones", "mul") == "mul" and zone_factor != 1:
         base *= zone_factor
         notes.append("来源乘区 ×%.4f" % zone_factor)
@@ -29,6 +32,8 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
     if vigour != 1:
         base *= vigour
         notes.append("超杀气势加成 ×%s" % vigour)
+    if floor_one:
+        base = 1.0
     if critical:
         if rules["crit_bonus_mode"] == "mul":
             base *= rules["crit_factor"] * (1 + crit_bonus)
