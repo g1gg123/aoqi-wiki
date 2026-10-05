@@ -28,7 +28,8 @@ def test_damage_down_status_reduces_attack_mod_and_caps_at_sixty_percent():
     mods = status_mods([
         Status("伤害降低", "测试", params={"value": 0.4}, stacks=2, max_stacks=None),
     ])
-    assert mods["伤害提升"] == pytest.approx(-0.6)
+    assert mods.get("伤害提升", 0) == 0
+    assert mods["伤害降低"] == pytest.approx(0.6)
 
 
 def test_douzhiyang_status_itself_has_no_mods_and_translates_with_duration():
@@ -196,7 +197,8 @@ def test_official_clause_coverage_count_matches_reported_unmodeled_count():
         result = assemble_unit(unit, legend_desc, library, ())
         unmodeled += bool(result["clauses"])
     assert len(data["clauses"]) == 81
-    assert unmodeled == 46
+    # 46 → 45：末尾括号的持续时间共用给前面的状态后，阿洛伊斯超杀「获得[伤害提升·50%]与[受伤降低·50%]（持续6个己阵完整回合）」可以翻译
+    assert unmodeled == 45
 
 
 def test_enemy_same_row_condition_grants_damage_modifiers():
@@ -325,13 +327,60 @@ def test_value_keyed_same_value_from_different_sources_stacks():
     assert len(engine.statuses.get_all("0:1", "伤害提升")) == 2
 
 
-def test_value_keyed_same_value_same_source_only_refreshes():
-    """同一来源再次获得同名同值状态只刷新持续时间，不叠成两份。"""
+def test_value_keyed_same_value_same_source_stacks_and_caps():
+    """哆啦 trial-15：同源限时[伤害降低·30%]每次获得都叠加，按 60% 上限截断。"""
     engine = _engine([make_unit(0, 1, 0), make_unit(1, 2, 0)])
     engine.begin()
     for left in (1, 3):
-        engine.add_status("0:1", Status("受伤降低", "技能A", max_stacks=1, params={"value": 0.3},
+        engine.add_status("0:1", Status("伤害降低", "技能A", max_stacks=1, params={"value": 0.3},
                                         duration={"unit": "大回合", "left": left}), "技能A")
-    found = engine.statuses.get_all("0:1", "受伤降低")
-    assert len(found) == 1 and found[0].duration["left"] == 3
-    assert engine.units["0:1"].mod("受伤减少") == pytest.approx(0.3)
+    found = engine.statuses.get_all("0:1", "伤害降低")
+    assert len(found) == 1 and found[0].stacks == 2 and found[0].duration["left"] == 3
+    assert engine.units["0:1"].mod("伤害降低") == pytest.approx(0.6)
+
+    engine.add_status("0:1", Status("伤害降低", "技能A", max_stacks=1, params={"value": 0.3},
+                                    duration={"unit": "大回合", "left": 2}), "技能A")
+    assert found[0].stacks == 3
+    assert engine.units["0:1"].mod("伤害降低") == pytest.approx(0.6)
+
+
+def test_timed_damage_up_from_same_source_stacks():
+    engine = _engine([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    engine.begin()
+    for left in (1, 2):
+        engine.add_status("0:1", Status("伤害提升", "技能A", max_stacks=1, params={"value": 0.4},
+                                        duration={"unit": "大回合", "left": left}), "技能A")
+
+    found = engine.statuses.get_all("0:1", "伤害提升")
+    assert len(found) == 1 and found[0].stacks == 2 and found[0].duration["left"] == 2
+    assert engine.units["0:1"].mod("伤害提升") == pytest.approx(0.8)
+
+
+def test_permanent_taken_up_from_same_source_stacks_and_caps():
+    clause = "出手前，令目标永久获得[受伤提升·80%]"
+    plugin = translate(clause, "ultimate", "子句:7218:ultimate:1")
+    owner = make_unit(0, 1, 0, plugins=[{"id": plugin["id"], "plugin": plugin}])
+    engine = _engine([owner, make_unit(1, 2, 0)])
+    engine.begin()
+    actor, target = engine.units["0:1"], engine.units["1:2"]
+    engine.current_kind = "ultimate"
+
+    engine.fire("出手前", actor=actor, target=target)
+    assert target.mod("受伤提升") == pytest.approx(0.8)
+    engine.fire("出手前", actor=actor, target=target)
+
+    found = engine.statuses.get_all(target.uid, "受伤提升")
+    assert len(found) == 1 and found[0].stacks == 2
+    assert target.mod("受伤提升") == pytest.approx(1.5)
+
+
+def test_timed_taken_up_from_same_source_stacks():
+    engine = _engine([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    engine.begin()
+    for left in (1, 2):
+        engine.add_status("1:2", Status("受伤提升", "技能A", max_stacks=1, params={"value": 0.8},
+                                        duration={"unit": "大回合", "left": left}), "技能A")
+
+    found = engine.statuses.get_all("1:2", "受伤提升")
+    assert len(found) == 1 and found[0].stacks == 2 and found[0].duration["left"] == 2
+    assert engine.units["1:2"].mod("受伤提升") == pytest.approx(1.5)

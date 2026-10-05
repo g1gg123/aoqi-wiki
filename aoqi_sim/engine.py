@@ -745,12 +745,14 @@ class Engine(object):
             "target_stats": stats_t,
             "kind": kind,
             "damage_up": a.mod("伤害提升"),
+            "damage_down": a.mod("伤害降低"),
             "hero_up": a.hero_up,
             "random_up": random_up,
             "random_up_range": ([sum(lo for lo, _ in a.random_up), sum(hi for _, hi in a.random_up)]
                                  if a.random_up else None),
             "random_up_mode": self.rules["random_up_mode"],
             "taken_down": t.mod("受伤减少"),
+            "taken_up": t.mod("受伤提升"),
             "zones_up": zones_up,
             "zones_down": zones_down,
             "zone_factor": zone_factor,
@@ -815,7 +817,9 @@ class Engine(object):
                                   t.mod("受伤减少"), j["critical"], j["block"], self.rules,
                                   hero_up=a.hero_up, hero_down=t.hero_down,
                                   zone_factor=zone_factor, zone_up=zone_up, zone_down=zone_down,
-                                  random_up=random_up, crit_bonus=a.mod("暴伤提升"),
+                                  random_up=random_up, damage_taken_up=t.mod("受伤提升"),
+                                  damage_down=a.mod("伤害降低"),
+                                  crit_bonus=a.mod("暴伤提升"),
                                   restraint=restraint, vigour=vigour)
         return value, notes
 

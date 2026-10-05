@@ -49,9 +49,8 @@ class Status(object):
                 "params": copy.deepcopy(self.params)}
 
 
-# 按「名称 + 数值」区分的增减伤状态：同名同值再次获得只刷新；同名不同值各自保存、各自计时，汇总时
-# 按名称相加再按词条上限截断（官方[受伤降低·30%]：「受到的攻击伤害降低30%，上限60%」；灵初路因加德
-# 战报中薄伽丘「拥有」与「获得」两份[受伤降低·30%]只生效一份）
+# 按「名称 + 数值」区分的增减伤状态：同源同值再次获得时叠层，不同来源或数值各存一份；汇总时按名称相加再按
+# 词条上限截断。同源永久与限时效果都叠加，层数合并后取较长持续时间（白骑士 trial-14、哆啦 trial-15）。
 VALUE_KEYED = frozenset(("伤害提升", "受伤降低", "受伤提升", "伤害降低", "暴伤提升",
                          "固伤提升", "全伤提升", "固伤降低"))
 
@@ -113,8 +112,8 @@ class StatusBook(object):
             old = next((s for s in self.get_all(uid, status.name)
                         if s.source == status.source and s.params.get("owner") == owner), None)
         elif status.name in VALUE_KEYED:
-            # 同名同值：同一来源再获得只刷新，不同来源各存一份、汇总时相加再按词条上限截断
-            # （精灵试用白板：尼莫妮两档[伤害提升·50%]相加，括号 1.0→1.5→2.0）
+            # 同名同值按来源合并，增减伤无视积木 max_stacks、同源重得一律叠层；持续时间取较长者
+            # （白骑士 trial-14、哆啦 trial-15）。不同来源各存一份，汇总时按词条上限截断。
             value = status.params.get("value")
             old = next((s for s in self.get_all(uid, status.name)
                         if s.params.get("value") == value and s.source == status.source), None)
@@ -123,7 +122,8 @@ class StatusBook(object):
         if old is None:
             self._list(uid).append(copy.deepcopy(status))
             return "added", status.name
-        cap = status.max_stacks if status.max_stacks is not None else old.max_stacks
+        cap = None if status.name in VALUE_KEYED else (
+            status.max_stacks if status.max_stacks is not None else old.max_stacks)
         old.max_stacks = cap
         old.stacks = old.stacks + status.stacks if cap is None else min(cap, old.stacks + status.stacks)
         old.charges = None if old.charges is None or status.charges is None else old.charges + status.charges

@@ -15,9 +15,12 @@ def engine(*units, plugins=None):
 
 def test_status_mods_sum_and_cap():
     mods = status_mods([Status("受伤降低", "a", params={"value": 0.3}, stacks=3, max_stacks=None),
+                        Status("伤害降低", "a", params={"value": 0.2}),
                         Status("受伤提升", "b", params={"value": 0.2}),
                         Status("元素活化", "c"), Status("其他", "d", params={"value": 9})])
-    assert mods["受伤减少"] == pytest.approx(0.6 - 0.2 + 0.1)
+    assert mods["受伤减少"] == pytest.approx(0.6 + 0.1)
+    assert mods["受伤提升"] == pytest.approx(0.2)
+    assert mods["伤害降低"] == pytest.approx(0.2)
     assert mods["伤害提升"] == pytest.approx(0.1)
 
 
@@ -38,6 +41,20 @@ def test_status_mod_changes_damage():
     e.add_status("1:2", Status("受伤降低", "测试", params={"value": 0.3}), "测试")
     reduced = e.strike("0:1", "1:2", 1.0, "测试", judgment={"critical": False, "block": False})
     assert reduced < base
+
+
+def test_hit_components_export_taken_up_separately_from_taken_down():
+    e = engine(make_unit(0, 1, 0), make_unit(1, 2, 0))
+    e.begin()
+    e.add_status("0:1", Status("伤害降低", "试用", params={"value": 0.3}), "试用")
+    e.add_status("1:2", Status("受伤提升", "试用", params={"value": 0.8}), "试用")
+
+    e.strike("0:1", "1:2", 1.0, "测试", judgment={"critical": False, "block": False})
+    event = [item for item in e.log if item.get("type") == "伤害"][-1]
+
+    assert event["components"]["taken_up"] == pytest.approx(0.8)
+    assert event["components"]["taken_down"] == 0
+    assert event["components"]["damage_down"] == pytest.approx(0.3)
 
 
 def test_whole_damage_up_adds_multiplier_times_value():

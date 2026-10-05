@@ -37,6 +37,12 @@ def test_core_rounding_rule_defaults_to_staged_and_rejects_unknown_values():
         merge_rules({"core_rounding": "middle"})
 
 
+def test_rule_status_records_new_core_order_and_stacking_evidence():
+    assert "白骑士 trial-14 确认[受伤提升]在倍率后、暴击前" in RULE_STATUS["核心取整"]
+    assert "[伤害降低]在觉醒增伤后、倍率前" in RULE_STATUS["核心取整"]
+    assert RULE_STATUS["同源增减伤叠加"].startswith("部分验证")
+
+
 def test_side_order_and_first_side():
     units = [U("0:1", 4, 300), U("0:2", 0, 100), U("0:3", 2, 200)]
     assert side_order(units, "slot") == ["0:2", "0:3", "0:1"]
@@ -120,6 +126,62 @@ def test_hit_damage_staged_trial_samples(attack, defense, multiplier, damage_up,
 
     assert value == expected
     assert "逐乘区向下取整" in notes
+
+
+@pytest.mark.parametrize("attack,defense,damage_up,zone_up,multiplier,critical,crit_bonus,vigour,taken_down,taken_up,expected", [
+    (939852, 100000, 0.4, 1.05, 3, True, 0, 1.0, 0, 0.8, 13333474),
+    (939852, 100000, 0.4, 1.05, 3, True, 0, 1.0, 0, 1.5, 18518714),
+    (939852, 100000, 0.4, 1.05, 3, True, 0, 1.3, 0, 0.8, 17333514),
+    (939852, 415736, 0.4, 1.05, 3, False, 0, 1.3, 0.3, 0.8, 3785983),
+])
+def test_hit_damage_staged_taken_up_trial_14(attack, defense, damage_up, zone_up, multiplier,
+                                              critical, crit_bonus, vigour, taken_down, taken_up, expected):
+    value, notes = hit_damage(
+        attack, defense, multiplier, damage_up, taken_down, critical, False, merge_rules({}),
+        zone_up=zone_up, crit_bonus=crit_bonus, vigour=vigour, damage_taken_up=taken_up,
+    )
+
+    assert value == expected
+    assert "逐乘区向下取整" in notes
+
+
+def test_hit_damage_final_taken_up_matches_old_negative_taken_down_semantics():
+    rules = merge_rules({"core_rounding": "final"})
+    with_taken_up, _ = hit_damage(939852, 100000, 3, 0.4, 0.3, True, False, rules,
+                                  zone_factor=1.05, damage_taken_up=0.8)
+    old_merged, _ = hit_damage(939852, 100000, 3, 0.4, -0.5, True, False, rules,
+                               zone_factor=1.05)
+
+    assert with_taken_up == old_merged
+
+
+@pytest.mark.parametrize("attack,defense,damage_up,zone_up,multiplier,hero_down,vigour,damage_down,critical,expected", [
+    (945640, 150000, 0.4, 1.05, 4, 0.2, 1.3, 0, True, 9730988),
+    (945640, 150000, 0.4, 1.05, 4, 0.2, 1.0, 0.3, False, 2619881),
+    (945640, 150000, 0.4, 1.05, 4, 0.2, 1.0, 0.6, False, 1497075),
+    (974339, 150000, 0.0, 1.05, 4, 0.2, 1.3, 0, True, 7201420),
+    (974339, 150000, 0.0, 1.05, 4, 0.2, 1.0, 0.3, True, 3877682),
+    (974339, 150000, 0.0, 1.05, 4, 0.2, 1.0, 0.6, True, 2215820),
+])
+def test_hit_damage_staged_trial_15_damage_down_and_hero_down_order(
+        attack, defense, damage_up, zone_up, multiplier, hero_down, vigour, damage_down, critical, expected):
+    value, notes = hit_damage(
+        attack, defense, multiplier, damage_up, 0, critical, False, merge_rules({}),
+        zone_up=zone_up, hero_down=hero_down, vigour=vigour, damage_down=damage_down,
+    )
+
+    assert value == expected
+    assert "逐乘区向下取整" in notes
+
+
+def test_hit_damage_final_damage_down_matches_old_negative_damage_up_semantics():
+    rules = merge_rules({"core_rounding": "final"})
+    with_damage_down, _ = hit_damage(945640, 150000, 4, 0.4, 0.2, True, False, rules,
+                                     zone_factor=1.05, damage_down=0.3, hero_down=0.2)
+    old_merged, _ = hit_damage(945640, 150000, 4, 0.1, 0.2, True, False, rules,
+                               zone_factor=1.05, hero_down=0.2)
+
+    assert with_damage_down == old_merged
 
 
 def test_hit_damage_staged_random_up_is_a_separate_multiplier_step():

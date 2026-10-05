@@ -35,7 +35,8 @@ def test_hit_damage_uses_independent_hero_rate_multipliers_by_default():
     )
 
     assert value == math.floor(2 * 1.1 * 600 * 1.25 * 0.8) == 1320
-    assert not any("英雄技增减伤" in note for note in notes)  # 合并系数正好为 1
+    assert "英雄技伤害提升 ×1.2500（独立乘区）" in notes
+    assert "英雄技受伤减少 ×0.8000（独立乘区）" in notes
 
 
 def test_hit_damage_add_mode_uses_values_already_in_other_rate_arguments():
@@ -53,7 +54,7 @@ def test_hit_damage_reports_non_unit_hero_factor_and_defaults_old_rules_to_mul()
     )
 
     assert value == 750
-    assert "英雄技增减伤 ×1.2500（独立乘区）" in notes
+    assert "英雄技伤害提升 ×1.2500（独立乘区）" in notes
 
 
 def test_engine_default_keeps_hero_rates_out_of_other_rate_components():

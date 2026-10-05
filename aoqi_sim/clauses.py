@@ -7,6 +7,7 @@ import re
 
 from .skills import PARAM_SCALE, parse_param
 from .jobs import BASE_JOBS
+from .status import VALUE_KEYED
 
 # 「出手后」映射到引擎的「出手结算后」：基础气势（超杀清零）与「持续N次出手」的递减都在「出手后」钩子之后，
 # 技能文字里的出手后效果应在它们之后生效（与雷 race6986 的处理一致）。
@@ -199,8 +200,12 @@ def _status_effect(name, arg, charges, notes, selector):
     elif charges is not None:
         effect["charges"] = charges
     for kind_, value in notes:
-        if kind_ == "permanent":                 # 「永久提升」：状态没有持续时间，与没有括号说明时相同
-            effect["duration"] = None
+        if kind_ in ("permanent", "permanent_gain"):
+            # 永久效果不写 duration 字段；加状态积木的校验只接受合法时长字典。
+            effect.pop("duration", None)
+            if kind_ == "permanent_gain" and name in VALUE_KEYED:
+                # trial-14 白骑士同源反复施加永久[受伤提升]会叠层；无上限状态才能由 StatusBook 累加层数。
+                effect.pop("max_stacks", None)
         elif kind_ == "duration":
             duration, side = value
             if side is not None:
@@ -289,6 +294,12 @@ def _segment(seg, timing, leftovers=None):
     seg = seg.strip()
     if seg.startswith("并"):
         seg = seg[1:]
+    bracket_at = seg.find("[")
+    verb = seg if bracket_at < 0 else seg[:bracket_at]
+    permanent_at = verb.find("永久获得")
+    permanent_gain = permanent_at >= 0
+    if permanent_gain:
+        seg = seg[:permanent_at] + "获得" + seg[permanent_at + len("永久获得"):]
     heal_text = _PAREN.sub("", seg).strip()
     if heal_text.startswith("令自身"):
         heal_text = heal_text[len("令自身"):].strip()
@@ -321,6 +332,8 @@ def _segment(seg, timing, leftovers=None):
                 break
     for index, part in enumerate(parts):
         notes = []
+        if permanent_gain:
+            notes.append(("permanent_gain", None))
         for paren in _PAREN.findall(part):
             notes += _annotations(paren)
         obj = _PAREN.sub("", part).strip()
@@ -334,6 +347,12 @@ def _segment(seg, timing, leftovers=None):
                 own_notes += _annotations(paren)
             if all(kind in ("duration", "permanent") for kind, _ in own_notes):
                 notes.extend(shared_notes)
+        # 末尾括号只写持续时间时，它属于前面没有自带说明的状态宾语（死令「获得[暴伤提升·100%]与[无视格挡]
+        # （持续1次完整出手）」：[无视格挡]翻译不了、整句部分翻译时，[暴伤提升]原先没有持续时间、变成永久状态）
+        elif (index < len(parts) - 1 and status_match and status_match.group(2) in _STATUSES
+                and not _PAREN.findall(part) and shared_notes
+                and all(kind == "duration" for kind, _ in shared_notes)):
+            notes.extend(shared_notes)
         try:
             effect = _object(obj, selector, notes)
         except _Reject:

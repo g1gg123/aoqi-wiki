@@ -59,6 +59,17 @@ def test_params_charges_and_stacking():
     assert "max_stacks" not in only(tr("出手后，获得[伤害提升·10%]（可叠加）"))["do"][0]
 
 
+def test_permanent_taken_up_gain_does_not_set_a_stack_cap():
+    trigger = only(tr(
+        "出手前，令目标永久获得[受伤提升·80%]（目标可消耗176点[抵抗之力]令该效果无效）"))
+    effect = trigger["do"][0]
+
+    assert effect["name"] == "受伤提升"
+    assert effect["params"] == {"value": 0.8}
+    assert "max_stacks" not in effect
+    assert effect["cost"] == {"kind": "抵抗之力", "value": 176}
+
+
 def test_war_spirit_gain():
     """[战意激增·X%] 翻成带百分数参数的状态（倍率增加由引擎读取，见 RULE_STATUS「战意激增」）。"""
     t = only(tr("出手前，获得[战意激增·300%]"))
@@ -301,3 +312,11 @@ def test_scoped_condition_leftover_rejects_whole_clause():
     clause = "出手后，获得[伤害提升·10%]，每有1位敌阵精灵死亡，额外获得[固伤提升·1000]"
     plugin, rest = translate_partial(clause, "normal", "子句:测试")
     assert plugin is None and rest == [clause]
+
+
+def test_trailing_duration_applies_to_status_before_untranslatable_one():
+    # 死令超杀：[无视格挡]翻译不了时，末尾括号的持续时间仍属于前面的[暴伤提升]，不能变成永久状态
+    plugin, leftovers = translate_partial("出手前，获得[暴伤提升·100%]与[无视格挡]（持续1次完整出手）", "ultimate", "x")
+    effect = plugin["triggers"][0]["do"][0]
+    assert effect["name"] == "暴伤提升" and effect["duration"] == {"unit": "出手", "left": 1}
+    assert leftovers == ["[无视格挡]（持续1次完整出手）"]

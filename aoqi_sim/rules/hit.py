@@ -6,7 +6,8 @@ from ..damage import damage
 
 def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critical, block, rules, *,
                hero_up=0.0, hero_down=0.0, zone_factor=1.0, zone_up=1.0, zone_down=1.0,
-               random_up=0.0, crit_bonus=0.0, restraint=1.0, vigour=1.0):
+               random_up=0.0, damage_taken_up=0.0, damage_down=0.0,
+               crit_bonus=0.0, restraint=1.0, vigour=1.0):
     """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。"""
     notes = []
     staged_requested = rules.get("core_rounding", "staged") == "staged"
@@ -47,16 +48,23 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
         if zone_up != 1:
             base = step(zone_up)
             notes.append("来源增伤乘区 ×%.4f" % zone_up)
+        if damage_down != 0:
+            base = step(1 - damage_down)
+            notes.append("伤害降低 ×%.4f" % (1 - damage_down))
         if random_up != 0:
             base = step(1 + random_up)
             notes.append("随机增伤 ×%.4f" % (1 + random_up))
         if hero_up != 0:
             base = step(1 + hero_up)
-        hero_factor = (1 + hero_up) * (1 - hero_down)
-        if hero_factor != 1:
-            notes.append("英雄技增减伤 ×%.4f（独立乘区）" % hero_factor)
+            notes.append("英雄技伤害提升 ×%.4f（独立乘区）" % (1 + hero_up))
         if multiplier != 1:
             base = step(multiplier)
+        if damage_taken_up != 0:
+            base = step(1 + damage_taken_up)
+            notes.append("受伤提升 ×%.4f" % (1 + damage_taken_up))
+        if hero_down != 0:
+            base = step(1 - hero_down)
+            notes.append("英雄技受伤减少 ×%.4f（独立乘区）" % (1 - hero_down))
         if critical:
             if rules.get("crit_bonus_mode", "add") == "mul":
                 crit_factor = rules.get("crit_factor", 2.0) * (1 + crit_bonus)
@@ -69,8 +77,6 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
         if zone_down != 1:
             base = step(zone_down)
             notes.append("来源减伤乘区 ×%.4f" % zone_down)
-        if hero_down != 0:
-            base = step(1 - hero_down)
         if block:
             block_factor = rules.get("block_factor", 0.5)
             base = step(block_factor)
@@ -78,13 +84,14 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
         return int(base), notes
 
     # final 模式以及旧加法选项均保留原来的整体公式和末尾取整。
-    legacy_damage_up = damage_up
+    legacy_damage_up = damage_up - damage_down
     legacy_multiplier = multiplier
     if rules.get("random_up_mode", "mul") == "mul":
         legacy_multiplier *= 1 + random_up
     else:
         legacy_damage_up += random_up
-    base = damage(attack, defense, legacy_multiplier, legacy_damage_up, damage_taken_down)
+    legacy_taken_down = damage_taken_down - damage_taken_up
+    base = damage(attack, defense, legacy_multiplier, legacy_damage_up, legacy_taken_down)
     # 攻击不高于防御时核心取 1，再乘暴击、格挡（精灵试用：雷 333%/666% 打 300 万防白板，扣掉破击与固伤后核心 2 = 1 × 暴击；
     # 末炎 400% 不暴击 1、暴击 2；先取 1 再乘倍率会是 3.33/6.66，不符）。攻防正好相等的情况没有样本，按同样处理。
     floor_one = base <= 0
