@@ -1,6 +1,7 @@
 """输入来源 → BattleInput：战报、阵型代码 + 背包导出、保存的敌方阵容。"""
 import copy
 import json
+import math
 import os
 import re
 
@@ -940,4 +941,50 @@ def apply_unit_plugins(inp, specs, library):
                                  % (spec["uid"], spec["plugin"], "、".join(map(str, ids)) or "无"))
             plugins.pop(ids.index(spec["plugin"]))
     inp.setdefault("sources", {})["unit_plugins"] = list(specs)
+    return inp
+
+
+_UNIT_PANEL = re.compile(r"^(\d+:\d+)=(.+)$")
+
+
+def parse_unit_panel(text):
+    """解析「阵营:单位ID=字段=数值,...」面板覆盖项。"""
+    raw = str(text)
+    normalized = re.sub(r"\s+", "", raw)
+    match = _UNIT_PANEL.match(normalized)
+    if not match:
+        raise ValueError("单位面板写法应为 阵营:单位ID=字段=数值,字段=数值,...：%s" % text)
+    panel = {}
+    for item in match.group(2).split(","):
+        pair = item.split("=")
+        if len(pair) != 2 or not pair[0] or not pair[1]:
+            raise ValueError("单位面板写法应为 阵营:单位ID=字段=数值,字段=数值,...：%s" % text)
+        key, raw_value = pair
+        if key not in PANEL_KEYS:
+            raise ValueError("未知面板字段 %s，合法字段：%s" % (key, "、".join(PANEL_KEYS)))
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            raise ValueError("面板字段 %s 的数值无法解析：%s" % (key, raw_value))
+        if not math.isfinite(value):
+            raise ValueError("面板字段 %s 的数值必须是有限数值：%s" % (key, raw_value))
+        if value < 0:
+            raise ValueError("面板字段 %s 不能为负数：%s" % (key, raw_value))
+        panel[key] = int(value) if value.is_integer() else value
+    return {"uid": match.group(1), "panel": panel}
+
+
+def apply_unit_panels(inp, specs):
+    """按 parse_unit_panel 的结果覆盖单位面板；原面板缺失时未指定字段补零。"""
+    units = {unit["uid"]: unit for unit in inp.get("units") or []}
+    for spec in specs:
+        unit = units.get(spec["uid"])
+        if unit is None:
+            raise ValueError("战斗输入里没有单位 %s（可用：%s）" % (spec["uid"], "、".join(units)))
+        panel = unit.get("panel")
+        if panel is None:
+            panel = dict((key, 0) for key in PANEL_KEYS)
+            unit["panel"] = panel
+        panel.update(spec["panel"])
+    inp.setdefault("sources", {})["unit_panels"] = list(specs)
     return inp
