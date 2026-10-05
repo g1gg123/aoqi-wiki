@@ -48,25 +48,27 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
         if zone_up != 1:
             base = step(zone_up)
             notes.append("来源增伤乘区 ×%.4f" % zone_up)
+        if hero_up != 0:
+            # 英雄技伤害提升紧跟觉醒增伤、在倍率之前（精灵试用 trial-16：玄皇 + 哆啦英雄技打白板 51 击唯一位置），
+            # 在[伤害降低]之前（trial-17 K1：玄皇 13 击）
+            base = step(1 + hero_up)
+            notes.append("英雄技伤害提升 ×%.4f（独立乘区）" % (1 + hero_up))
         if damage_down != 0:
             base = step(1 - damage_down)
             notes.append("伤害降低 ×%.4f" % (1 - damage_down))
-        if hero_up != 0:
-            # 英雄技伤害提升紧跟觉醒增伤、在倍率之前（精灵试用 trial-16：玄皇 + 哆啦英雄技打白板 51 击唯一位置）
-            base = step(1 + hero_up)
-            notes.append("英雄技伤害提升 ×%.4f（独立乘区）" % (1 + hero_up))
         if multiplier != 1:
             base = step(multiplier)
-        if random_up != 0:
-            # 随机增伤在倍率之后、暴击之前（trial-11：不暴击核心不被 4 整除，末炎 74 击暴击核心全为偶数）
-            base = step(1 + random_up)
-            notes.append("随机增伤 ×%.4f" % (1 + random_up))
-        if damage_taken_up != 0:
-            base = step(1 + damage_taken_up)
-            notes.append("受伤提升 ×%.4f" % (1 + damage_taken_up))
+        # 倍率与暴击之间：英雄技受伤减少 → 受伤提升 → 随机增伤（trial-17 K2：白骑士 9578170 只有英雄技受伤减少在前
+        # 能对上；K3：[受伤提升]叠满 ×2.5 后核心对 5 的余数 0～4 都有，随机增伤在其后；trial-11：随机增伤在倍率后、暴击前）
         if hero_down != 0:
             base = step(1 - hero_down)
             notes.append("英雄技受伤减少 ×%.4f（独立乘区）" % (1 - hero_down))
+        if damage_taken_up != 0:
+            base = step(1 + damage_taken_up)
+            notes.append("受伤提升 ×%.4f" % (1 + damage_taken_up))
+        if random_up != 0:
+            base = step(1 + random_up)
+            notes.append("随机增伤 ×%.4f" % (1 + random_up))
         if critical:
             if rules.get("crit_bonus_mode", "add") == "mul":
                 crit_factor = rules.get("crit_factor", 2.0) * (1 + crit_bonus)

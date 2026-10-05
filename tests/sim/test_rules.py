@@ -346,3 +346,16 @@ def test_combo_trigger_rule_choices():
     assert merge_rules({"combo_trigger": "ally"})["combo_trigger"] == "ally"
     with pytest.raises(InputError):
         merge_rules({"combo_trigger": "x"})
+
+
+def test_hit_damage_staged_order_trial17():
+    rules = merge_rules({})
+    # K1：玄皇（攻 995640）+ 我方哆啦英雄技 25%，打敌方英雄技加成后防御 20 万的白板，敌方哆啦挂[伤害降低]，
+    # 敌方英雄技受伤减少 0.2。英雄技伤害提升在[伤害降低]之前。
+    assert hit_damage(995640, 200000, 4, 0.4, 0, False, False, rules, zone_up=1.05, hero_up=0.25,
+                      damage_down=0.3, hero_down=0.2)[0] == 3988048 - 713200
+    assert hit_damage(995640, 200000, 4, 0.4, 0, True, False, rules, zone_up=1.05, hero_up=0.25,
+                      damage_down=0.6, hero_down=0.2)[0] == 4455880 - 713200
+    # K2：白骑士 300%，[伤害降低·30%]、[受伤提升]叠满 150%、英雄技受伤减少 0.2，暴击：英雄技受伤减少在[受伤提升]之前
+    assert hit_damage(939852, 200000, 3, 0.4, 0, True, False, rules, zone_up=1.05, damage_down=0.3,
+                      damage_taken_up=1.5, hero_down=0.2)[0] == 9578170 - 442500
