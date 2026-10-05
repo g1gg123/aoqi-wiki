@@ -880,6 +880,10 @@ class Engine(object):
         immune = False
         immune_clear = False
         unscaled_value = None
+        instant = self.statuses.get(actor_uid, "瞬杀")
+        probability_instant = instant is not None and "chance" in instant.params
+        instant_up = instant.params.get("value", 3999999) if instant is not None else 0
+        instant_roll = None
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
             value, notes, kind, j, ran, components = None, [], None, None, None, None
         else:
@@ -899,7 +903,6 @@ class Engine(object):
                 j["block"] = False
             fixed = self.statuses.get_all(actor_uid, "固伤提升")
             whole = self.statuses.get_all(actor_uid, "全伤提升")
-            instant = self.statuses.get(actor_uid, "瞬杀")
             reduction = self.statuses.get_all(target_uid, "固伤降低")
             solid = self.statuses.get(target_uid, "坚固防御")
             if components is not None:
@@ -916,7 +919,7 @@ class Engine(object):
                     value, notes = value + fixed_up, list(notes) + ["固伤提升 %s" % fixed_up]
                 if whole:                        # 全伤提升：伤害增加「攻击倍率(百分数) × ARG」，不受暴击、格挡影响
                     value, notes = value + whole_up, list(notes) + ["全伤提升 %s" % whole_up]
-                if instant is not None:
+                if instant is not None and not probability_instant:
                     value, notes = value + instant_up, list(notes) + ["瞬杀固伤提升 %s" % instant_up]
                     self.consume_status(actor_uid, "瞬杀", source)
                 if reduction:
@@ -924,6 +927,32 @@ class Engine(object):
                 if solid is not None:
                     value, notes = max(0, value - solid_down), list(notes) + [
                         "坚固防御降低定值伤害 %s" % solid_down]
+                if probability_instant:
+                    v0 = math.floor(value)
+                    if applied_value is not None:
+                        if components is not None:
+                            final_factor = components["final_factor"]
+                        else:
+                            final_factor = 1.0
+                            if self.rules["final_down"] == "mul":
+                                for final_value, _final_source in t.final_down:
+                                    final_factor *= 1 - final_value
+                        threshold = math.floor((v0 + instant_up / 2.0) * final_factor)
+                        instant_roll = applied_value >= threshold
+                        roll_source = "战报反推"
+                    else:
+                        instant_roll = self.judge.rng.random() < instant.params["chance"]
+                        roll_source = "随机"
+                    if instant_roll:
+                        value += instant_up
+                        notes = list(notes) + ["瞬杀固伤提升 %s" % instant_up]
+                    else:
+                        instant_up = 0
+                    if components is not None:
+                        components["instant_up"] = instant_up
+                    notes = list(notes) + ["概率瞬杀（%s）：%s" % (
+                        roll_source, "触发" if instant_roll else "未触发")]
+                    self.consume_status(actor_uid, "瞬杀", source)
                 unscaled_value = math.floor(value)
                 if self.rules["final_down"] == "mul" and t.final_down:
                     final_factor = components["final_factor"] if components is not None else 1.0
@@ -936,6 +965,12 @@ class Engine(object):
                     value, notes = 0, list(notes) + ["免疫攻击伤害"]
                     unscaled_value = 0
                     immune_clear = True
+            elif probability_instant and applied_value is not None:
+                instant_roll = False
+                notes.append("概率瞬杀（战报反推）：缺少不含瞬杀伤害的预测，按未触发处理")
+                if components is not None:
+                    components["instant_up"] = 0
+                self.consume_status(actor_uid, "瞬杀", source)
         if j is None:
             j = dict(judgment or {"critical": False, "block": False}, injected=judgment is not None)
             if power:
@@ -980,7 +1015,8 @@ class Engine(object):
         self._apply_damage(a, t, dealt, source, {"predicted": value, "unscaled_predicted": unscaled_value,
                                                  "critical": j["critical"], "block": j["block"],
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
-                                                 "range": ran, "damage_type": "直接", "components": components})
+                                                 "range": ran, "damage_type": "直接", "components": components,
+                                                 "instant_roll": instant_roll})
         self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
         self.fire("受击后", actor=a, target=t, event_damage=dealt)
         self._check_end()
@@ -1001,7 +1037,8 @@ class Engine(object):
         absorbed = min(t.shield, dealt)
         t.shield -= absorbed
         t.hp = max(0, t.hp - (dealt - absorbed))
-        self._emit(dict(info, type="伤害", actor=a.uid, target=t.uid, source=source, value=dealt,
+        self._emit(dict(info, instant_roll=info.get("instant_roll"), type="伤害",
+                        actor=a.uid, target=t.uid, source=source, value=dealt,
                         shield_damage=absorbed, hp_damage=dealt - absorbed, hp_after=t.hp))
         if t.hp > 0 or not t.alive:
             return

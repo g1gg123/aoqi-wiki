@@ -519,6 +519,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                 "regular": regular,
                 "hits_in_action": len(hits),
                 "actual": h["value"],
+                "instant_roll": event.get("instant_roll") if event is not None else None,
                 "critical": h["critical"],
                 "block": h["block"],
                 "capped": h["capped"],

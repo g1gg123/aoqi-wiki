@@ -94,6 +94,29 @@ _PERMANENT = "永久"
 _STRENGTHEN_ANY = re.compile(r"需消耗(?:目标)?(\d+)点\[强化之力\]，否则失效")
 _RESIST = re.compile(r"^目标可消耗(\d+)点\[抵抗之力\]令该效果无效$")
 _PAREN = re.compile(r"（([^（）]*)）")
+_PROB_INSTANT_ATTACK = re.compile(
+    r"^出手前，有(\d+(?:\.\d+)?)%概率获得\[瞬杀\]（持续1次攻击(?:）)?$")
+_PROB_INSTANT_SELF = re.compile(
+    r"^(出手前，.*?)(?:并)?有(\d+(?:\.\d+)?)%概率令自身获得\[瞬杀\]（持续1次出手）$")
+
+
+def _probability_instant(clause, source):
+    """只识别已确认的两种概率瞬杀句式，返回规范化原句与概率。"""
+    if source not in ("normal", "ultimate"):
+        return None
+    match = _PROB_INSTANT_ATTACK.match(clause)
+    if match is not None:
+        chance = float(match.group(1)) / 100
+        normalized = "出手前，获得[瞬杀·3999999]（持续1次攻击）"
+    else:
+        match = _PROB_INSTANT_SELF.match(clause)
+        if match is None:
+            return None
+        chance = float(match.group(2)) / 100
+        normalized = match.group(1) + "令自身获得[瞬杀·3999999]（持续1次出手）"
+    if not 0 <= chance <= 1:
+        return None
+    return normalized, chance
 
 
 class _Reject(Exception):
@@ -490,12 +513,43 @@ def _conditional_triggers(body, timing, cond, leftovers=None):
     return branch_triggers
 
 
+def _translate_probability_instant(clause, source, plugin_id, origin, skill_id, leftovers=None):
+    """翻译指定概率瞬杀句式；返回 (是否命中句式, 插件)。"""
+    parsed = _probability_instant(clause, source)
+    if parsed is None:
+        return False, None
+    normalized, chance = parsed
+    try:
+        plugin = _translate(normalized, source, plugin_id, origin, skill_id, leftovers)
+    except _Reject:
+        return True, None
+    if plugin is None:
+        return True, None
+    found = False
+    for trigger in plugin["triggers"]:
+        for effect in trigger["do"]:
+            if effect.get("effect") == "加状态" and effect.get("name") == "瞬杀":
+                effect["charges"] = 1
+                effect.setdefault("params", {})["chance"] = chance
+                found = True
+    if not found:
+        return True, None
+    plugin["source"]["text"] = clause
+    plugin["note"] += "；瞬杀触发概率为 %.1f%%" % (chance * 100)
+    return True, plugin
+
+
 def translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None):
     """能翻译的片段与宾语组成插件，不认识的留下：返回 (插件或 None, [未翻译的片段原文])。
 
     片段（逗号分隔）或并列宾语（与、和）不认识时单独留下，其余照常翻译；
     时机、整体条件或次数限制不明确时整条不翻译，返回 (None, [原文])。
     """
+    leftovers = []
+    matched, plugin = _translate_probability_instant(
+        clause, source, plugin_id, origin, skill_id, leftovers)
+    if matched:
+        return (plugin, leftovers) if plugin is not None else (None, [clause])
     if _WHOLE_CONDITIONS.search(_PAREN.sub("", clause)):
         leftovers = []
         try:
@@ -534,6 +588,9 @@ def translate(clause, source, plugin_id, origin=None, *, skill_id=None):
     source：normal / ultimate / legend，普攻与超杀的「出手前/出手后」只在对应技能出手时触发。
     skill_id：技能簿技能只按技能 ID 翻译出手时机，其他时机不翻译。
     """
+    matched, plugin = _translate_probability_instant(clause, source, plugin_id, origin, skill_id)
+    if matched:
+        return plugin
     try:
         return _translate(clause, source, plugin_id, origin, skill_id)
     except _Reject:
