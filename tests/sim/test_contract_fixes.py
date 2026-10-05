@@ -182,6 +182,54 @@ def test_love_second_action_bonus_expires_and_round_resets(race, sid, kind):
     assert observed == [0, 1.0, 0]
 
 
+@pytest.mark.parametrize("sid,kind", [(107043, "normal"), (207043, "ultimate")])
+def test_love_base_skill_book_second_action_bonus(sid, kind):
+    before = ("出手前，根据当前大回合出手的次数获得额外效果：\n"
+              "第1次：令攻击目标减少气势100点（目标可消耗165点[抵抗之力]令该效果无效）")
+    second = "第2次及以上：获得[伤害提升·100%]（持续1次出手）"
+    after = "出手后，获得2点通灵之魂，并降低敌阵4点通灵之魂"
+    attack = "攻击目标所在横排最后1位精灵，造成200%攻击伤害"
+    skill = {"id": sid, "multiplier": 2.0, "clauses": [before, second, after, attack],
+             "kind_hint": kind}
+    base = make_unit(0, 1, 0, hp=10 ** 8, race_id=7042, skill_book={str(sid): skill})
+    unmodeled = _assemble({"dictionary": {"7042": {"groupRaceId": 7042}}},
+                          [base], (), load_handlers())
+
+    spirit_id = "精灵:7108:倾心永恋"
+    assert base["plugins"].count(spirit_id) == 1
+    assert not any(item.get("id") == "子句:7042:%s:2" % sid
+                   for item in base["plugins"] if isinstance(item, dict))
+    spirit = load_dir("plugins")[spirit_id]
+    matching_bonuses = [trigger for trigger in spirit["triggers"]
+                        if trigger["if"].get("skill.id") == sid
+                        and any(effect.get("effect") == "加状态" and effect.get("name") == "伤害提升"
+                                for effect in trigger["do"])]
+    assert len(matching_bonuses) == 1
+
+    eng = Engine(make_input([base, make_unit(1, 2, 0, hp=10 ** 8)]), load_dir("plugins"))
+    eng.halt_on_end = False
+    eng.begin()
+    eng.begin_round(1)
+    actor = eng.units["0:1"]
+    observed = []
+    from aoqi_sim.handlers import HandlerAPI
+    observer = HandlerAPI(eng, actor.uid)
+    observer.on("出手前", lambda api, ctx: observed.append(actor.mod("伤害提升")))
+    eng.handler_bindings.append(observer)
+    judgment = [{"critical": False, "block": False, "hit": True}]
+    first = eng.execute(actor, kind, skill, targets=["1:2"], judgments=judgment)[0]
+    second_damage = eng.execute(actor, kind, skill, targets=["1:2"], judgments=judgment)[0]
+    assert observed == [0, 1.0]
+    assert second_damage == first * 2
+    assert not any("第2次及以上" in text for text in unmodeled[actor.uid]["clauses"])
+    assert any("第1次" in text for text in unmodeled[actor.uid]["clauses"])
+    assert any("通灵之魂" in text for text in unmodeled[actor.uid]["clauses"])
+
+    eng.begin_round(2)
+    eng.execute(actor, kind, skill, targets=["1:2"], judgments=judgment)
+    assert observed == [0, 1.0, 0]
+
+
 def test_all_action_kinds_count_and_unrelated_skill_has_no_love_bonus():
     skill = {"id": 107109, "multiplier": 2.0}
     love = make_unit(0, 1, 0, race_id=7108, hp=10 ** 8, skill_book={"107109": skill})

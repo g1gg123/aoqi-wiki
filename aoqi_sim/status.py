@@ -50,7 +50,8 @@ class Status(object):
 
 
 # 按「名称 + 数值」区分的增减伤状态：同源同值再次获得时叠层，不同来源或数值各存一份；汇总时按名称相加再按
-# 词条上限截断。同源永久与限时效果都叠加，层数合并后取较长持续时间（白骑士 trial-14、哆啦 trial-15）。
+# 词条上限截断。同源永久与限时效果都叠加（白骑士 trial-14、哆啦 trial-15）：永久的合并层数，限时的各存一份
+# 各自计时（希里欧斯 trial-21）。
 VALUE_KEYED = frozenset(("伤害提升", "受伤降低", "受伤提升", "伤害降低", "暴伤提升",
                          "固伤提升", "全伤提升", "固伤降低"))
 
@@ -112,8 +113,8 @@ class StatusBook(object):
             old = next((s for s in self.get_all(uid, status.name)
                         if s.source == status.source and s.params.get("owner") == owner), None)
         elif status.name in VALUE_KEYED:
-            # 同名同值按来源合并，增减伤无视积木 max_stacks、同源重得一律叠层；持续时间取较长者
-            # （白骑士 trial-14、哆啦 trial-15）。不同来源各存一份，汇总时按词条上限截断。
+            # 同名同值按来源查找，增减伤无视积木 max_stacks、同源重得一律叠加（白骑士 trial-14、哆啦 trial-15）；
+            # 不同来源各存一份，汇总时按词条上限截断。
             value = status.params.get("value")
             old = next((s for s in self.get_all(uid, status.name)
                         if s.params.get("value") == value and s.source == status.source), None)
@@ -122,6 +123,11 @@ class StatusBook(object):
         if old is None:
             self._list(uid).append(copy.deepcopy(status))
             return "added", status.name
+        if status.name in VALUE_KEYED and (old.duration is not None or status.duration is not None):
+            # 限时的同源增减伤每次获得各存一份、各自计时（精灵试用 trial-21：希里欧斯两次超杀的
+            # [固伤降低·5000]（持续6个己阵完整回合）先后到期，不是合并后一起到期）；永久的照旧合并层数
+            self._list(uid).append(copy.deepcopy(status))
+            return "stacked", status.name
         cap = None if status.name in VALUE_KEYED else (
             status.max_stacks if status.max_stacks is not None else old.max_stacks)
         old.max_stacks = cap

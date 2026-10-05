@@ -328,20 +328,25 @@ def test_value_keyed_same_value_from_different_sources_stacks():
 
 
 def test_value_keyed_same_value_same_source_stacks_and_caps():
-    """哆啦 trial-15：同源限时[伤害降低·30%]每次获得都叠加，按 60% 上限截断。"""
+    """哆啦 trial-15：同源限时[伤害降低·30%]每次获得都叠加，按 60% 上限截断；各份各自计时（trial-21）。"""
     engine = _engine([make_unit(0, 1, 0), make_unit(1, 2, 0)])
     engine.begin()
     for left in (1, 3):
         engine.add_status("0:1", Status("伤害降低", "技能A", max_stacks=1, params={"value": 0.3},
                                         duration={"unit": "大回合", "left": left}), "技能A")
     found = engine.statuses.get_all("0:1", "伤害降低")
-    assert len(found) == 1 and found[0].stacks == 2 and found[0].duration["left"] == 3
+    assert [s.duration["left"] for s in found] == [1, 3]
     assert engine.units["0:1"].mod("伤害降低") == pytest.approx(0.6)
 
     engine.add_status("0:1", Status("伤害降低", "技能A", max_stacks=1, params={"value": 0.3},
                                     duration={"unit": "大回合", "left": 2}), "技能A")
-    assert found[0].stacks == 3
+    assert len(engine.statuses.get_all("0:1", "伤害降低")) == 3
     assert engine.units["0:1"].mod("伤害降低") == pytest.approx(0.6)
+    engine._tick("0:1", "大回合")                # 第一份到期，其余两份照常
+    assert [s.duration["left"] for s in engine.statuses.get_all("0:1", "伤害降低")] == [2, 1]
+    assert engine.units["0:1"].mod("伤害降低") == pytest.approx(0.6)
+    engine._tick("0:1", "大回合")
+    assert engine.units["0:1"].mod("伤害降低") == pytest.approx(0.3)
 
 
 def test_timed_damage_up_from_same_source_stacks():
@@ -352,8 +357,10 @@ def test_timed_damage_up_from_same_source_stacks():
                                         duration={"unit": "大回合", "left": left}), "技能A")
 
     found = engine.statuses.get_all("0:1", "伤害提升")
-    assert len(found) == 1 and found[0].stacks == 2 and found[0].duration["left"] == 2
+    assert [s.duration["left"] for s in found] == [1, 2]
     assert engine.units["0:1"].mod("伤害提升") == pytest.approx(0.8)
+    engine._tick("0:1", "大回合")
+    assert engine.units["0:1"].mod("伤害提升") == pytest.approx(0.4)
 
 
 def test_permanent_taken_up_from_same_source_stacks_and_caps():
@@ -382,5 +389,7 @@ def test_timed_taken_up_from_same_source_stacks():
                                         duration={"unit": "大回合", "left": left}), "技能A")
 
     found = engine.statuses.get_all("1:2", "受伤提升")
-    assert len(found) == 1 and found[0].stacks == 2 and found[0].duration["left"] == 2
+    assert [s.duration["left"] for s in found] == [1, 2]
     assert engine.units["1:2"].mod("受伤提升") == pytest.approx(1.5)
+    engine._tick("1:2", "大回合")
+    assert engine.units["1:2"].mod("受伤提升") == pytest.approx(0.8)

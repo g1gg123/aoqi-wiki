@@ -18,7 +18,7 @@ SPIRIT_PLUGINS = {
     6718: [("精灵:6718:尤列尔", "天命：首次出手前，若自身暴击率≥200%，则获得[暴伤提升·200%]（持续1次出手）")],
     6862: [("精灵:6862:正理", "超杀：出手前，根据[轮回灵力]的层数获得额外效果：\n"
                          "2层以上：令攻击目标永久获得[受伤提升·20%]（目标可消耗33点[抵抗之力]令该效果无效）")],
-    # 本体 7042（[灵初]星航·无限未来）；只有实际使用 107109/207109 的皮肤（如倾心永恋 7108）才装配
+    # 本体 7042（[灵初]星航·无限未来）及实际使用对应技能号的皮肤，共用倾心永恋的第2次出手加成
     7042: [("精灵:7108:倾心永恋", "第2次及以上：获得[伤害提升·100%]（持续1次出手）")],
 }
 for _jiu_base in (5327, 5328, 5330, 5332, 5334, 5336, 5340, 5349,
@@ -29,7 +29,7 @@ for _jiu_base in (5327, 5328, 5330, 5332, 5334, 5336, 5340, 5349,
 SPIRIT_PLUGINS[6764] = [
     ("精灵:6764:薄伽丘", "吞噬自身书灵获得3点[吞噬灵力]，并获得[噬神灵界]")]
 _LOVE_BASE = 7042
-_LOVE_SKILLS = frozenset((107109, 207109))
+_LOVE_SKILLS = frozenset((107109, 207109, 107043, 207043))
 
 # 这些词条由 Engine.begin 根据龙尊标签与极限战力统一发放权能状态。
 ENGINE_ENTRIES = frozenset(("龙尊觉醒",))
@@ -158,7 +158,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     clauses, entries, translated = [], [], []
     base_race = unit.get("base_race_id", unit.get("race_id"))
     spirit_plugins = SPIRIT_PLUGINS.get(base_race, ())
-    if base_race == _LOVE_BASE:                  # 只有实际使用皮肤技能的实例才挂（不看本体归属）
+    if base_race == _LOVE_BASE:                  # 本体或皮肤实际使用覆盖技能时才挂（不看本体归属）
         skills = list(unit["skills"].values()) + list((unit.get("skill_book") or {}).values())
         if any(skill.get("id") in _LOVE_SKILLS for skill in skills):
             _attach(unit, spirit_plugins[0][0])
@@ -282,5 +282,5 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
 
 
 def _love_remainder(clause):
-    """只移除插件已覆盖的分支，其余原文留给通用翻译与未建模清单。"""
+    """移除插件覆盖的分支；技能簿单独成条时整条消耗，连写时仅留未覆盖原文。"""
     return clause.replace(SPIRIT_PLUGINS[_LOVE_BASE][0][1], "").strip("；;，, \n")
