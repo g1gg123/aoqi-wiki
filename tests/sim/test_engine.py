@@ -390,8 +390,8 @@ def test_ultimate_vigour_bonus_uses_pre_action_vigour_only():
     assert predicted("ultimate", 100) == 1000
     assert predicted("normal", 130) == 1000
     assert predicted("ultimate", 130, {"vigour_bonus": "off"}) == 1000
-    # 破击率加伤在伤害乘区之外：100 点固定加伤（破击率 × 100 × 1100）不随气势乘 1.3。
-    assert predicted("ultimate", 130, strike_rate=1.0 / 1100) == 1400
+    # 破击率加伤在伤害乘区之外：1100 点固定加伤（破击率 0.01，每 1% 单精度向上取整 11 × 100）不随气势乘 1.3。
+    assert predicted("ultimate", 130, strike_rate=0.01) == 2400
 
 
 def test_formation_affix_applies_to_all_team_units_before_block_conversion():

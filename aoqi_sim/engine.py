@@ -4,6 +4,7 @@
 具体规则由 aoqi_sim.rules 中的可替换模块决定，多数仍待研究，见 RULE_STATUS。
 """
 import math
+import struct
 from collections import defaultdict
 
 from .damage import KINDS, attack_kind
@@ -105,6 +106,11 @@ class UnitState(object):
             return None
         # 状态携带的修正按比例作用在面板属性上（「双防提升」这类百分比状态），flat 仍是定值
         return base * (1 + self.rate[key] + self.status_mods().get(key, 0.0)) + self.flat[key]
+
+
+def _f32(x):
+    """按单精度浮点存储再读回（服务器的破击率精度，见 Engine._break_extra）。"""
+    return struct.unpack("f", struct.pack("f", x))[0]
 
 
 class Engine(object):
@@ -646,25 +652,40 @@ class Engine(object):
         value, notes = self._hit(stats_a[akey], defense, multiplier, a, t, j, random_up)
         if power:
             notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
-        break_rate = (a.panel.get("破击率") or 0) + a.mod("破击率")
+        break_extra = self._break_extra(a, multiplier)
         if value is not None:
-            # 破击率加伤：攻击伤害增加「破击率 × 倍率(百分数) × 1100」，不受暴击、格挡影响（200% 技能倍率取 200，
+            # 破击率加伤：攻击伤害增加「倍率(百分数) × 每 1% 破击加伤」，不受暴击、格挡影响（200% 技能倍率取 200，
             # 与固伤同口径；灵初路因加德 12 场：我方高破击攻击者的残差正好等于这一项）。放在这里而不是
             # strike 里，是因为条件修正的破击率要同时用于判定与加伤，两处必须是同一个值。
-            if break_rate > 0:
-                extra = break_rate * multiplier * 100 * 1100
-                value, notes = value + extra, list(notes) + ["破击率加伤 %s" % extra]
+            if break_extra > 0:
+                value, notes = value + break_extra, list(notes) + ["破击率加伤 %s" % break_extra]
         if components is not None:
             if "破击率" not in a.panel and components["missing"]:
                 components["break_extra"] = None
             else:
-                components["break_extra"] = (break_rate * multiplier * 100 * 1100
-                                              if break_rate > 0 else 0)
+                components["break_extra"] = break_extra
         ran = self._random_range(a, t, stats_a[akey], defense, multiplier, j) if j["injected"] else None
-        if ran is not None and break_rate > 0:
+        if ran is not None and break_extra > 0:
             # 区间两端与预测值同口径：破击加伤不吃随机增伤，两端都加上同一份
-            ran = [x + break_rate * multiplier * 100 * 1100 if x is not None else None for x in ran]
+            ran = [x + break_extra if x is not None else None for x in ran]
         return value, notes, kind, j, ran, components
+
+    def _break_extra(self, a, multiplier):
+        """破击率加伤 = 倍率(百分数) × 每 1% 破击加伤，破击率不大于 0 时为 0。
+
+        规则 break_rounding=f32_ceil（默认）：每 1% 破击加伤 = ceil((float32(面板破击率) + float32(战斗中加成)) × 1100)。
+        服务器的破击率是单精度浮点：1.94 存成 1.9400000572…，乘 1100 后向上取整多 1，所以每击多「倍率 × 1」；
+        阵型加成等战斗中加成在面板单精度化之后才加上（精灵试用 trial-11/12 共 15 种破击率组合全部对上，
+        其中末炎 1.34 + 阵型 0.2 多 1、1.54 来自养成却不多，只有这种顺序能同时解释）。exact 为旧算法。
+        """
+        panel = a.panel.get("破击率") or 0
+        bonus = a.mod("破击率")
+        if panel + bonus <= 0:
+            return 0
+        percent = multiplier * 100
+        if self.rules["break_rounding"] == "f32_ceil":
+            return percent * math.ceil((_f32(panel) + _f32(bonus)) * 1100)
+        return (panel + bonus) * percent * 1100
 
     def _damage_components(self, a, t, multiplier, judgment, stats_a, stats_t, kind, random_up=None):
         """读取本段伤害分量；调用方在条件修正仍生效时使用。"""
@@ -697,9 +718,7 @@ class Engine(object):
         break_rate = None
         if "破击率" in a.panel:
             break_rate = (a.panel.get("破击率") or 0) + a.mod("破击率")
-        active_break_rate = (a.panel.get("破击率") or 0) + a.mod("破击率")
-        break_extra = (active_break_rate * multiplier * 100 * 1100
-                       if active_break_rate > 0 else 0)
+        break_extra = self._break_extra(a, multiplier)
         if "破击率" not in a.panel and missing:
             break_extra = None
         percent = multiplier * 100

@@ -28,7 +28,25 @@ def test_break_rate_fixed_damage(block, critical):
     base = engine().strike("0:1", "1:2", 2, "测试", judgment=j)
     e = engine(break_rate=0.5)
     assert e.strike("0:1", "1:2", 2, "测试", judgment=j) == base + 110000   # 0.5 × 200 × 1100
-    assert "破击率加伤 110000.0" in e.log[-1]["notes"]
+    assert "破击率加伤 110000" in e.log[-1]["notes"]
+
+
+@pytest.mark.parametrize("rate,bonus,per_percent", [
+    (1.94, 0, 2135),     # 单精度 1.9400000572… × 1100 向上取整多 1（末炎，精灵试用）
+    (1.54, 0, 1694),     # 单精度 1.5399999618… 不多（末炎 反守为攻 + 星灵·破击）
+    (1.50, 0, 1650),     # 单精度精确，不多（死令）
+    (1.34, 0.2, 1695),   # 面板 1.34 单精度化后再加阵型 0.2，多 1（末炎 F3）
+])
+def test_break_extra_uses_float32_ceil(rate, bonus, per_percent):
+    e = engine(break_rate=rate)
+    if bonus:
+        e.add_bonus("0:1", "破击率", bonus, "flat", "阵型加成")
+    assert e._break_extra(e.units["0:1"], 4.0) == 400 * per_percent
+
+
+def test_break_extra_exact_rule_keeps_old_formula():
+    e = engine(break_rate=1.94, rules={"break_rounding": "exact"})
+    assert e._break_extra(e.units["0:1"], 4.0) == pytest.approx(1.94 * 400 * 1100)
 
 
 @pytest.mark.parametrize("rate", [0, None, 0.123, 2.18])

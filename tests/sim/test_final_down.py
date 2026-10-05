@@ -27,14 +27,14 @@ def strike(result, multiplier=1.0):
 
 def test_final_down_scales_core_and_break_extra_before_final_floor():
     result = engine()
-    result.units["0:1"].panel["破击率"] = 0.037
+    result.units["0:1"].panel["破击率"] = 0.04
     result.add_final_down("1:2", 0.18, "测试")
 
     value, event = strike(result)
 
-    # 核心 550 + 破击加伤 4070 = 4620；4620 × 0.82 = 3788.4，最终向下取整。
-    assert value == 3788
-    assert event["components"]["break_extra"] == pytest.approx(4070)
+    # 核心 550 + 破击加伤 4400（单精度 0.04 × 1100 向上取整 44，× 100）= 4950；× 0.82 = 4059。
+    assert value == 4059
+    assert event["components"]["break_extra"] == 4400
     assert event["components"]["final_down"] == [0.18]
     assert event["components"]["final_factor"] == pytest.approx(0.82)
 
