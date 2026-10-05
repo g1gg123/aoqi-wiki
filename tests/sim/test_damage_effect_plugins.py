@@ -274,14 +274,18 @@ def test_enemy_same_row_condition_uses_slot_mod_3():
     assert engine.units["0:1"].mod("伤害提升") == pytest.approx(0.0)
 
 
-def test_owned_damage_reduction_entry_merges_with_same_name_status():
-    """「拥有[受伤降低·30%]」与「获得[受伤降低·30%]」是同名状态：合并为一份 30%，不叠成 60%。"""
+def test_owned_damage_reduction_entry_stacks_with_same_value_from_other_source():
+    """「拥有[受伤降低·30%]」与另一来源「获得[受伤降低·30%]」各存一份、相加为 60%（上限 60%）。
+
+    旧规则按「同名同值只生效一份」合并，依据是竞技场薄伽丘（面板为估算）；精灵试用白板实验确认
+    同名同值不同来源相加（尼莫妮两档[伤害提升·50%]：括号 1.0→1.5→2.0），竞技场薄伽丘样本改后 34 条中 20 条变好。
+    """
     owner = make_unit(0, 1, 0, plugins=[{"id": "词条:受伤降低", "params": {"value": 0.3}}])
     engine = _engine([owner, make_unit(1, 2, 0)])
     engine.begin()
     assert engine.units["0:1"].mod("受伤减少") == pytest.approx(0.3)
     engine.add_status("0:1", Status("受伤降低", "测试", max_stacks=1, params={"value": 0.3}), "测试")
-    assert engine.units["0:1"].mod("受伤减少") == pytest.approx(0.3)
+    assert engine.units["0:1"].mod("受伤减少") == pytest.approx(0.6)
 
 
 def test_value_keyed_damage_reduction_coexists_caps_and_expires_separately():
@@ -309,3 +313,25 @@ def test_fixed_damage_up_sums_different_values():
     for v in (8000, 2000):
         e.add_status("0:1", Status("固伤提升", "测试", max_stacks=1, params={"value": v}), "测试")
     assert e.strike("0:1", "1:2", 2.0, "测试", judgment={"critical": False, "block": False}) == plain + 2000000
+
+
+def test_value_keyed_same_value_from_different_sources_stacks():
+    """同名同值、不同来源的[伤害提升·50%]各存一份并相加（精灵试用白板：尼莫妮累计 24、48 点后括号 1.0→1.5→2.0）。"""
+    engine = _engine([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    engine.begin()
+    engine.add_status("0:1", Status("伤害提升", "通灵累计24", max_stacks=1, params={"value": 0.5}), "通灵累计24")
+    engine.add_status("0:1", Status("伤害提升", "通灵累计48", max_stacks=1, params={"value": 0.5}), "通灵累计48")
+    assert engine.units["0:1"].mod("伤害提升") == pytest.approx(1.0)
+    assert len(engine.statuses.get_all("0:1", "伤害提升")) == 2
+
+
+def test_value_keyed_same_value_same_source_only_refreshes():
+    """同一来源再次获得同名同值状态只刷新持续时间，不叠成两份。"""
+    engine = _engine([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    engine.begin()
+    for left in (1, 3):
+        engine.add_status("0:1", Status("受伤降低", "技能A", max_stacks=1, params={"value": 0.3},
+                                        duration={"unit": "大回合", "left": left}), "技能A")
+    found = engine.statuses.get_all("0:1", "受伤降低")
+    assert len(found) == 1 and found[0].duration["left"] == 3
+    assert engine.units["0:1"].mod("受伤减少") == pytest.approx(0.3)

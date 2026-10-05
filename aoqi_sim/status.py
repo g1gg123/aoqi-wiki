@@ -57,7 +57,7 @@ VALUE_KEYED = frozenset(("伤害提升", "受伤降低", "受伤提升", "伤害
 
 
 class StatusBook(object):
-    """全部单位的状态表。同名状态每个单位只有一份；VALUE_KEYED 中的状态按「名称 + 数值」各一份。"""
+    """全部单位的状态表。同名状态每个单位只有一份；VALUE_KEYED 中的状态按「名称 + 数值 + 来源」各一份。"""
 
     def __init__(self):
         self._by_unit = {}
@@ -108,8 +108,11 @@ class StatusBook(object):
         if status.name == "战意激增":
             old = self.get_source(uid, status.name, status.source)
         elif status.name in VALUE_KEYED:
+            # 同名同值：同一来源再获得只刷新，不同来源各存一份、汇总时相加再按词条上限截断
+            # （精灵试用白板：尼莫妮两档[伤害提升·50%]相加，括号 1.0→1.5→2.0）
             value = status.params.get("value")
-            old = next((s for s in self.get_all(uid, status.name) if s.params.get("value") == value), None)
+            old = next((s for s in self.get_all(uid, status.name)
+                        if s.params.get("value") == value and s.source == status.source), None)
         else:
             old = self.get(uid, status.name)
         if old is None:
