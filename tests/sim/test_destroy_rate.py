@@ -55,6 +55,16 @@ def test_destroy_rate_uses_double_attack_max_and_break_without_damage_modifiers(
     assert damage["notes"] == ["毁灭伤害 2.0 × 双攻最大值 + 破击加伤 356600"]
 
 
+def test_destroy_rate_adds_whole_damage_up():
+    # 精灵试用 trial-21：冥皇 200% 毁灭在[全伤提升·3000]下多 200 × 3000 = 600000
+    engine = _engine_with_effect({"effect": "毁灭伤害", "rate": 2.0})
+    engine.begin()
+    engine.add_status("0:1", Status("全伤提升", "测试", tags=("灵初", "正面"), params={"value": 3000}), "测试")
+    assert engine.destroy_rate("0:1", "1:2", 2.0, "测试") == 2158038 + 600000
+    damage = [item for item in engine.log if item.get("damage_type") == "毁灭"][-1]
+    assert damage["notes"][-1] == "全伤提升 600000"
+
+
 def test_destroy_rate_breaks_shield_before_hp():
     engine = _engine_with_effect({"effect": "毁灭伤害", "rate": 2.0})
     engine.add_shield("1:2", 1000000, "测试")

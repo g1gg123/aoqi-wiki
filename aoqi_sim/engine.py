@@ -1078,6 +1078,13 @@ class Engine(object):
         value = math.floor(math.floor(rate * max(attack)) + break_extra)
         break_note = "%g" % break_extra
         notes = ["毁灭伤害 %s × 双攻最大值 + 破击加伤 %s" % (rate, break_note)]
+        # [全伤提升]同样加到毁灭伤害：倍率百分数 × 数值（精灵试用 trial-21：冥皇 200% 毁灭在
+        # [全伤提升·3000]下正好多 600000）；定值毁灭没有倍率，是否加全伤未验证
+        whole = self.statuses.get_all(actor_uid, "全伤提升")
+        if whole:
+            whole_up = rate * 100 * sum((s.params.get("value") or 0) * s.stacks for s in whole)
+            value = math.floor(value + whole_up)
+            notes.append("全伤提升 %g" % whole_up)
         self.destroy(actor_uid, target_uid, value, source, notes=notes)
         return value
 

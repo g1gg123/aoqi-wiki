@@ -3,7 +3,10 @@ import re
 
 
 _ATTACK = re.compile(r"攻击(\d+)位精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
-_ATTACK_TOTAL = re.compile(r"攻击(\d+)位精灵，合计造成(\d+(?:\.\d+)?)%攻击伤害")
+# 合计倍率的攻击范围：K位、1横排K位、1横排、1纵列、敌阵所有；引擎按实际受击目标数平分
+_ATTACK_TOTAL = re.compile(r"攻击((\d+)位|1横排(\d+)位|1横排|1纵列|敌阵所有)精灵，合计造成(\d+(?:\.\d+)?)%攻击伤害")
+# 范围写法没有位数时的最多目标数（只用于 multiplier「满目标时每个目标的倍率」，引擎不按它选目标）
+_AREA_COUNT = {"1横排": 3, "1纵列": 3, "敌阵所有": 9}
 _NUMBER = re.compile(r"^\d+\.(?!\d)")
 _SPLIT = re.compile(r"[；;]")
 _ENTRY = re.compile(r"\[([^\]]+)\]")
@@ -45,16 +48,18 @@ def parse_skill(desc):
         if m is None:
             clauses.append(seg)
             continue
-        count = int(m.group(1))
         if total is not None:
-            split_total = float(total.group(2)) / 100
+            count = int(total.group(2) or total.group(3) or _AREA_COUNT[total.group(1)])
+            split_total = float(total.group(4)) / 100
             multiplier = split_total / count if count else None
             damage_word = "攻击伤害"
         else:
+            count = int(m.group(1))
             split_total = None
             multiplier = None if "合计" in text else float(m.group(2)) / 100
             damage_word = "攻击伤害" if m.group(3) else "伤害"
-        attack = {"count": count, "phrase": "攻击%s位精灵" % m.group(1),
+        phrase = "攻击%s精灵" % m.group(1) if total is not None else "攻击%s位精灵" % m.group(1)
+        attack = {"count": count, "phrase": phrase,
                   "multiplier": multiplier, "damage_word": damage_word}
         if total is not None:
             attack["split_total"] = split_total
