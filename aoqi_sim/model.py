@@ -189,6 +189,8 @@ def _check_skill(s, where):
             raise InputError("%s.multiplier 应为数值或 null" % where)
         if s["multiplier"] < 0:
             raise InputError("%s.multiplier 不能为负数" % where)
+    if "split_total" in s and (not _num(s["split_total"]) or s["split_total"] <= 0):
+        raise InputError("%s.split_total 应为正数" % where)
     s.setdefault("count", 1)
     s.setdefault("clauses", [])
     if not isinstance(s["count"], int) or isinstance(s["count"], bool) or s["count"] < 1:

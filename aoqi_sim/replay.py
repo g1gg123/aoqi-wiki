@@ -118,8 +118,20 @@ def _hits(rec, eng, diagnostics, where):
         # 击杀时战报记录的是完整伤害（17 场竞技场配对：215 次击杀中 213 次记录扣血大于挨打前生命），
         # 不是剩余生命，所以不再按「击杀截断」跳过；只有灵盾破碎无溢出才是下限。
         out.append({"uid": uid, "value": int(round(value)), "critical": bool(t.get("critical")),
-                    "block": bool(t.get("block")), "capped": capped})
+                    "block": bool(t.get("block")), "capped": capped, "killed": _num(tn.get("ahp")) == 0})
     return out
+
+
+def _reported_hit_count(rec):
+    """统计战报中有直接伤害字段的精灵目标，不受输入里是否存在该单位影响。"""
+    count = 0
+    for t in rec.get("targets") or []:
+        if t.get("kind", "fighter") != "fighter":
+            continue
+        tn = (t.get("raw") or {}).get("tn") or {}
+        if "att_hps" in tn or "att_shps" in tn:
+            count += 1
+    return count
 
 
 def _died(rec, actor):
@@ -416,6 +428,7 @@ def replay(battle_input, battle, plugins, handlers=None):
             pred = choose_skill(u.vigour, skills, eng.rules)
             checks["skill_choice"].check(pred == kind, dict(ctx, vigour=u.vigour), kind, pred)
         hits = _hits(rec, eng, diagnostics, where)
+        reported_hit_count = _reported_hit_count(rec)
         if not regular:
             checks["target"].skip("额外出手")
         elif len(hits) != 1:
@@ -433,19 +446,34 @@ def replay(battle_input, battle, plugins, handlers=None):
             predicted_hits = eng.execute(u, kind, skill, targets=[h["uid"] for h in hits],
                                          judgments=[{"critical": h["critical"], "block": h["block"]} for h in hits],
                                          applied=[h["value"] for h in hits], from_queue=regular,
-                                         extra=extra_kind)
+                                         extra=extra_kind, target_count=reported_hit_count)
         dkey = "damage_single" if len(hits) == 1 else "damage_multi"
         ranges = _damage_ranges(eng, log_start)
         damage_events = [e for e in eng.log[log_start:]
                          if e.get("type") == "伤害" and e.get("damage_type") == "直接"]
         for i, h in enumerate(hits):
             p = predicted_hits[i] if i < len(predicted_hits) else None
+            event = damage_events[i] if i < len(damage_events) else None
+            pair_reason = None
+            if event is None:
+                pair_reason = "未找到对应伤害事件"
+            elif event.get("target") != h["uid"]:
+                pair_reason = "事件目标不一致"
+                event = None
+            kill_unscaled = False
+            if h["killed"] and event is not None:
+                components = event.get("components") or {}
+                final_factor = _num(components.get("final_factor"))
+                unscaled = event.get("unscaled_predicted")
+                if final_factor is not None and final_factor < 1 and unscaled is not None:
+                    p = unscaled
+                    kill_unscaled = True
             skip_reason = None
             if h["capped"] is not None:
                 skip_reason = "%s（只能当下限）" % h["capped"]
                 if kind == "other" and not in_book:
                     checks["damage_lower"].skip("其他技能")
-                elif skill["multiplier"] is None:
+                elif skill["multiplier"] is None and skill.get("split_total") is None:
                     checks["damage_lower"].skip("技能倍率未知")
                 elif p is None:
                     checks["damage_lower"].skip("缺少面板")
@@ -455,7 +483,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                                                  ratio=round(h["value"] / p, 4) if p else None)
             elif kind == "other" and not in_book:
                 skip_reason = "其他技能"
-            elif skill["multiplier"] is None:
+            elif skill["multiplier"] is None and skill.get("split_total") is None:
                 skip_reason = "技能倍率未知"
             elif p is None:
                 skip_reason = "缺少面板"
@@ -468,18 +496,14 @@ def replay(battle_input, battle, plugins, handlers=None):
                 checks[dkey].skip(skip_reason)
             if not executed:
                 continue
-            event = damage_events[i] if i < len(damage_events) else None
-            pair_reason = None
-            if event is None:
-                pair_reason = "未找到对应伤害事件"
-            elif event.get("target") != h["uid"]:
-                pair_reason = "事件目标不一致"
-                event = None
             sample_skip = skip_reason
             if pair_reason is not None:
                 sample_skip = "%s；%s" % (sample_skip, pair_reason) if sample_skip else pair_reason
             actor_spec = unit_specs.get(actor)
             target_spec = unit_specs.get(h["uid"])
+            notes = list(event.get("notes") or []) if event is not None else []
+            if kill_unscaled:
+                notes.append("击杀：战报记录未乘最终减伤")
             damage_samples.append({
                 "battle_id": battle.get("battle_id"),
                 "action_index": rec.get("index"),
@@ -498,7 +522,9 @@ def replay(battle_input, battle, plugins, handlers=None):
                 "critical": h["critical"],
                 "block": h["block"],
                 "capped": h["capped"],
-                "predicted": event.get("predicted") if event is not None else None,
+                "predicted": p if event is not None else None,
+                "kill_unscaled": kill_unscaled,
+                "notes": notes,
                 "skip": sample_skip,
                 "components": event.get("components") if event is not None else None,
             })

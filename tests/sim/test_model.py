@@ -19,6 +19,8 @@ def test_skill_book_defaults_and_valid_entries():
         "106551": {"id": 106551, "multiplier": 2.0, "kind_hint": "normal"},
         "206634": {"id": 206634, "multiplier": None, "kind_hint": "ultimate"},
         "306634": {"id": 306634, "multiplier": 0, "count": 2, "clauses": ["测试"], "kind_hint": None},
+        "406634": {"id": 406634, "multiplier": 3.0, "split_total": 9.0,
+                    "count": 3, "clauses": [], "kind_hint": None},
     }
     before = copy.deepcopy(data)
     out, _ = normalize_input(data)
@@ -26,6 +28,7 @@ def test_skill_book_defaults_and_valid_entries():
     assert out["units"][1]["skill_book"] == {}
     entry = out["units"][0]["skill_book"]["106551"]
     assert entry["count"] == 1 and entry["clauses"] == []
+    assert out["units"][0]["skill_book"]["406634"]["split_total"] == 9.0
 
 
 @pytest.mark.parametrize("book", [
@@ -36,6 +39,8 @@ def test_skill_book_defaults_and_valid_entries():
          {"id": 106552}, {"id": "106551"}, {"id": 106551.0}, {"id": True},
          {"multiplier": -1}, {"multiplier": True}, {"multiplier": "2"},
          {"multiplier": float("nan")}, {"multiplier": float("inf")},
+         {"split_total": 0}, {"split_total": -1}, {"split_total": True},
+         {"split_total": "9"}, {"split_total": float("nan")}, {"split_total": float("inf")},
          {"count": 0}, {"count": True}, {"count": 1.5},
          {"clauses": "测试"}, {"clauses": [1]}, {"kind_hint": "other"}, {"kind_hint": []},
      ]])

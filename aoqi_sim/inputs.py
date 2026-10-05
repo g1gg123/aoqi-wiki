@@ -59,14 +59,21 @@ def _number(value):
 
 
 def skill_entry(src, sid):
-    """技能 ID（可能是逗号分隔的列表，取第一个）→ {"id", "multiplier", "count", "clauses"}；倍率读不出时为 None。"""
+    """技能 ID（可能是逗号分隔的列表，取第一个）→ 技能条目；倍率读不出时为 None。"""
     sid = None if sid in (None, "", 0, "0") else _first_int(sid)
     if sid is None:
         return {"id": None, "multiplier": None, "count": 1, "clauses": []}
     desc = _skill_desc(src, sid)
     parsed = parse_skill(desc)
-    return {"id": sid, "multiplier": skill_multiplier(desc),
-            "count": (parsed["attack"] or {}).get("count", 1), "clauses": parsed["clauses"]}
+    attack = parsed["attack"] or {}
+    entry = {"id": sid, "multiplier": skill_multiplier(desc),
+             "count": attack.get("count", 1), "clauses": parsed["clauses"]}
+    if "split_total" in attack:
+        # 合计倍率：引擎按实际受击目标数平分；multiplier 记满目标时每个目标的倍率。
+        # skill_multiplier 对「合计」仍返回 None（damage_check 不知道实际目标数，照旧跳过）
+        entry["multiplier"] = attack["multiplier"]
+        entry["split_total"] = attack["split_total"]
+    return entry
 
 
 def skill_book_from_report(src, battle):

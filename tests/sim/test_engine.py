@@ -324,6 +324,48 @@ def test_execute_with_given_targets_and_other_skill():
     assert eng.unsupported_list[-1]["message"] == "技能 999 的伤害倍率未知"
 
 
+@pytest.mark.parametrize("target_count,expected", [(1, [4500]), (3, [1500, 1500, 1500])])
+def test_split_total_uses_actual_target_count(target_count, expected):
+    targets = ["1:%d" % fid for fid in range(2, 2 + target_count)]
+    units = [make_unit(0, 1, 0, hp=10 ** 6)] + [
+        make_unit(1, fid, slot, hp=10 ** 6) for slot, fid in enumerate(range(2, 2 + target_count))]
+    eng = Engine(make_input(units), {})
+    eng.begin()
+    skill = {"id": 999, "multiplier": 3.0, "split_total": 9.0, "count": 3, "clauses": []}
+
+    predicted = eng.execute(eng.units["0:1"], "other", skill, targets=targets,
+                            judgments=[{"critical": False, "block": False} for _target in targets])
+
+    assert predicted == expected
+    assert [event["value"] for event in kinds({"log": eng.log}, "伤害")] == expected
+
+
+def test_split_total_with_no_targets_does_not_deal_damage_or_report_unknown():
+    eng = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), {})
+    eng.begin()
+    skill = {"id": 999, "multiplier": 3.0, "split_total": 9.0, "count": 3, "clauses": []}
+
+    predicted = eng.execute(eng.units["0:1"], "other", skill, targets=[])
+
+    assert predicted == []
+    assert kinds({"log": eng.log}, "伤害") == []
+    assert eng.unsupported_list == []
+
+
+def test_split_total_adds_frenzy_bonus_after_dividing():
+    units = [make_unit(0, 1, 0, hp=10 ** 6), make_unit(1, 2, 0, hp=10 ** 6)]
+    eng = Engine(make_input(units), {})
+    eng.begin()
+    eng.add_status("0:1", Status("战意激增", "测试", params={"value": 1.0}), "测试")
+    skill = {"id": 999, "multiplier": 3.0, "split_total": 9.0, "count": 3, "clauses": []}
+    targets = ["1:2"]
+
+    predicted = eng.execute(eng.units["0:1"], "other", skill, targets=targets,
+                            judgments=[{"critical": False, "block": False} for _target in targets])
+
+    assert predicted == [5000]
+
+
 def test_sync_unit_sets_values_and_revives():
     eng = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), {})
     eng.sync_unit("1:2", hp=0)

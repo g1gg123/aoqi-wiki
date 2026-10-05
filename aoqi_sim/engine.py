@@ -422,23 +422,25 @@ class Engine(object):
         kind = choose_skill(u.vigour, u.spec["skills"], self.rules)
         self.execute(u, kind, u.spec["skills"][kind], from_queue=from_queue, extra=extra)
 
-    def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None):
+    def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None,
+                target_count=None):
         """执行一次出手，返回每段预测伤害（算不出时为 None）。
 
         kind：normal / ultimate / other（other 不结算基础气势）。targets 为 None 时由选目标规则决定；
         judgments、applied 与 targets 一一对应，只供重放使用（判定与实际扣除取自战报）。
-        extra：额外出手的类型（连击、二段连击、连携），常规出手为 None。
+        extra：额外出手的类型（连击、二段连击、连携），常规出手为 None。target_count 为重放战报中的
+        受击目标总数；省略时按 targets 数量计算。
         """
         prev, self.acting_extra = self.acting_extra, extra
         prev_vigour_before = self.current_vigour_before
         self.turn_actors[u.team].append(u.uid)
         try:
-            return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra)
+            return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra, target_count)
         finally:
             self.acting_extra = prev
             self.current_vigour_before = prev_vigour_before
 
-    def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra):
+    def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra, target_count):
         self.current_vigour_before = u.vigour
         self.current_kind = kind
         self.current_skill_id = skill.get("id")
@@ -468,12 +470,17 @@ class Engine(object):
         # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
         # 攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
         bonus = self.statuses.get(u.uid, "战意激增")
-        multiplier = skill["multiplier"]
+        split_total = skill.get("split_total")
+        if split_total is not None:
+            denominator = len(targets) if target_count is None else target_count
+            multiplier = split_total / denominator if denominator else None
+        else:
+            multiplier = skill["multiplier"]
         if bonus is not None and multiplier is not None:
             multiplier = multiplier + bonus.params.get("value", 0)
         try:
             for i, tuid in enumerate(targets):
-                if skill["multiplier"] is None:
+                if skill["multiplier"] is None and split_total is None:
                     self.unsupported("技能 %s 的伤害倍率未知" % skill["id"], source)
                     if not applied:
                         predicted.append(None)
@@ -868,6 +875,7 @@ class Engine(object):
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
         immune = False
         immune_clear = False
+        unscaled_value = None
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
             value, notes, kind, j, ran, components = None, [], None, None, None, None
         else:
@@ -912,6 +920,7 @@ class Engine(object):
                 if solid is not None:
                     value, notes = max(0, value - solid_down), list(notes) + [
                         "坚固防御降低定值伤害 %s" % solid_down]
+                unscaled_value = math.floor(value)
                 if self.rules["final_down"] == "mul" and t.final_down:
                     final_factor = components["final_factor"] if components is not None else 1.0
                     if components is None:
@@ -921,6 +930,7 @@ class Engine(object):
                     notes = list(notes) + ["最终减伤 ×%.4f" % final_factor]
                 if self.statuses.has(target_uid, "免疫") and not power:
                     value, notes = 0, list(notes) + ["免疫攻击伤害"]
+                    unscaled_value = 0
                     immune_clear = True
         if j is None:
             j = dict(judgment or {"critical": False, "block": False}, injected=judgment is not None)
@@ -949,7 +959,8 @@ class Engine(object):
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
             return value
         dealt = value if applied_value is None else applied_value
-        self._apply_damage(a, t, dealt, source, {"predicted": value, "critical": j["critical"], "block": j["block"],
+        self._apply_damage(a, t, dealt, source, {"predicted": value, "unscaled_predicted": unscaled_value,
+                                                 "critical": j["critical"], "block": j["block"],
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
                                                  "range": ran, "damage_type": "直接", "components": components})
         self._tick(target_uid, "受击", preserve=("免疫",) if power else ())

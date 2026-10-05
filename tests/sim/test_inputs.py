@@ -53,6 +53,14 @@ def test_skill_and_hero_entries():
     assert hero_entry(src, 999)["parsed"] is False
 
 
+def test_skill_entry_includes_total_multiplier_metadata():
+    src = {"skills": dict(SKILLS)}
+    src["skills"]["207111"] = {"name": "合计伤害", "desc": "攻击3位精灵，合计造成900%攻击伤害"}
+
+    assert skill_entry(src, "207111") == {
+        "id": 207111, "multiplier": 3.0, "split_total": 9.0, "count": 3, "clauses": []}
+
+
 def test_skill_book_collects_ids_in_order_and_infers_kind():
     from aoqi_sim.inputs import skill_book_from_report
 

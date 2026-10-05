@@ -1,6 +1,8 @@
 """逐步重放：合成战报验证每个检查模块的一致、差异与跳过。"""
 import copy
 
+import pytest
+
 from aoqi_sim.plugins import load_plugin
 from aoqi_sim.engine import Engine
 from aoqi_sim.replay import _hits, _sum_num, replay
@@ -59,6 +61,36 @@ def test_skill_book_normal_uses_multiplier_and_spends_block_power():
     assert (c["block_power"]["checked"], c["block_power"]["matched"]) == (3, 2)
     d = c["block_power"]["differences"][0]
     assert (d["record"], d["block_power"], d["cost"]) == (3, 140, 200)
+
+
+@pytest.mark.parametrize("target_count,per_target", [(1, 4500), (3, 1500)])
+def test_replay_split_total_uses_reported_damage_target_count(target_count, per_target):
+    targets = [((1, fid), per_target, 100000 - per_target) for fid in range(2, 2 + target_count)]
+    modeled = [make_unit(0, 1, 0),
+               *[make_unit(1, fid, slot, hp=100000) for slot, fid in enumerate(range(2, 2 + target_count))]]
+    modeled[0]["skills"]["normal"].update(multiplier=None, split_total=9.0, count=3)
+    report = battle([rec(1, (0, 1), 101, targets)])
+
+    result = replay(make_input(modeled), report, {})
+
+    damage_key = "damage_single" if target_count == 1 else "damage_multi"
+    check = by_key(result)[damage_key]
+    assert (check["checked"], check["matched"]) == (target_count, target_count)
+    assert check["skipped"] == {}
+
+
+def test_replay_split_total_counts_reported_hits_missing_from_input():
+    modeled = [make_unit(0, 1, 0)] + [make_unit(1, fid, slot, hp=100000)
+                                      for slot, fid in enumerate((2, 3))]
+    modeled[0]["skills"]["normal"].update(multiplier=None, split_total=9.0, count=3)
+    hits = [((fid_side, fid), 1500, 98500) for fid_side, fid in ((1, 2), (1, 3), (1, 4))]
+    report = battle([rec(1, (0, 1), 101, hits)])
+
+    result = replay(make_input(modeled), report, {})
+
+    check = by_key(result)["damage_multi"]
+    assert (check["checked"], check["matched"]) == (2, 2)
+    assert any("1:4" in diagnostic for diagnostic in result["diagnostics"])
 
 
 def test_immune_power_predicts_no_block_in_replay():

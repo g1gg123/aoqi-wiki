@@ -5,6 +5,7 @@ import math
 import pytest
 
 from aoqi_sim.engine import Engine
+from aoqi_sim.plugins import load_plugin
 from aoqi_sim.replay import replay
 from battle_sim_main import main
 from tests.sim.simbuild import make_input, make_unit
@@ -86,6 +87,64 @@ def test_kill_damage_sample_is_full_damage_not_capped():
     assert sample["components"] is not None
 
 
+def _final_down_plugin():
+    plugin_id = "测试:最终减伤"
+    return plugin_id, load_plugin({
+        "id": plugin_id, "name": "合成最终减伤", "status": "待验证",
+        "triggers": [{"when": "开战", "target": "自身",
+                      "do": [{"effect": "最终减伤", "value": 0.18}]}],
+    })
+
+
+def test_kill_with_final_down_compares_unscaled_prediction():
+    plugin_id, plugin = _final_down_plugin()
+    units = [make_unit(0, 1, 0), make_unit(1, 2, 0, hp=400, plugins=[plugin_id])]
+    data, report = _single_hit(units, damage=500, hp_after=0)
+    report["actions"][0]["targets"][0]["raw"]["tn"]["ahp"] = 0
+
+    result = replay(data, report, {plugin_id: plugin})
+    sample = result["damage_samples"][0]
+    damage_check = {check["key"]: check for check in result["checks"]}["damage_single"]
+    damage_event = next(event for event in result["log"] if event.get("type") == "伤害")
+
+    assert (damage_check["checked"], damage_check["matched"]) == (1, 1)
+    assert sample["predicted"] == 500
+    assert sample["kill_unscaled"] is True
+    assert "击杀：战报记录未乘最终减伤" in sample["notes"]
+    assert (damage_event["value"], damage_event["predicted"]) == (sample["actual"], 410)
+
+
+def test_non_kill_with_final_down_keeps_scaled_prediction():
+    plugin_id, plugin = _final_down_plugin()
+    units = [make_unit(0, 1, 0), make_unit(1, 2, 0, hp=1000, plugins=[plugin_id])]
+    data, report = _single_hit(units, damage=410, hp_after=590)
+    report["actions"][0]["targets"][0]["raw"]["tn"]["ahp"] = 590
+
+    result = replay(data, report, {plugin_id: plugin})
+    sample = result["damage_samples"][0]
+    damage_check = {check["key"]: check for check in result["checks"]}["damage_single"]
+
+    assert (damage_check["checked"], damage_check["matched"]) == (1, 1)
+    assert sample["predicted"] == 410
+    assert sample["kill_unscaled"] is False
+    assert "击杀：战报记录未乘最终减伤" not in sample["notes"]
+
+
+def test_kill_without_final_down_keeps_prediction_and_marks_sample_false():
+    units = [make_unit(0, 1, 0), make_unit(1, 2, 0, hp=400)]
+    data, report = _single_hit(units, damage=500, hp_after=0)
+    report["actions"][0]["targets"][0]["raw"]["tn"]["ahp"] = 0
+
+    result = replay(data, report, {})
+    sample = result["damage_samples"][0]
+    damage_check = {check["key"]: check for check in result["checks"]}["damage_single"]
+
+    assert (damage_check["checked"], damage_check["matched"]) == (1, 1)
+    assert sample["predicted"] == 500
+    assert sample["kill_unscaled"] is False
+    assert "击杀：战报记录未乘最终减伤" not in sample["notes"]
+
+
 def test_missing_target_panel_does_not_consume_instant_status():
     instant = {"id": "测试:瞬杀", "name": "瞬杀样本", "status": "待验证", "triggers": [
         {"when": "开战", "if": {}, "target": "自身", "filter": {}, "limit": {"per_battle": 1}, "do": [
@@ -155,6 +214,7 @@ def test_replay_cli_writes_merged_damage_samples_for_multiple_battles(tmp_path):
     samples = [json.loads(line) for line in lines]
     assert code == 0
     assert len(samples) == 2
+    assert all(sample["kill_unscaled"] is False for sample in samples)
     assert all("单位1" in line for line in lines)
     assert [sample["replay_dir"] for sample in samples] == ["1-synthetic-1", "2-synthetic-2"]
     for directory in ("1-synthetic-1", "2-synthetic-2"):

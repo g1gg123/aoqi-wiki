@@ -1,4 +1,5 @@
 from aoqi_sim.skills import entry_refs, parse_param, parse_skill, split_clauses
+from aoqi_sim.damage import skill_multiplier
 
 
 LEI_ULT = ("出手前，若自身有[龙尊权能]，则根据当前大回合释放超杀的次数获得额外效果： 第1次：获得3点[战意]； "
@@ -28,10 +29,33 @@ def test_attack_in_middle_keeps_other_clauses():
 
 
 def test_total_damage_has_no_multiplier():
-    out = parse_skill("攻击3位精灵，造成合计300%攻击伤害")
+    desc = "攻击3位精灵，造成合计300%攻击伤害"
+    out = parse_skill(desc)
     assert out == {"attack": None, "clauses": ["攻击3位精灵，造成合计300%攻击伤害"]}
+    assert skill_multiplier(desc) is None
     out = parse_skill("攻击3位精灵，造成300%攻击伤害，伤害合计不超过上限")
     assert out["attack"]["count"] == 3 and out["attack"]["multiplier"] is None
+
+
+def test_fixed_total_attack_splits_total_by_declared_count():
+    desc = "攻击3位精灵，合计造成900%攻击伤害"
+
+    out = parse_skill(desc)
+
+    assert out == {"attack": {"count": 3, "phrase": "攻击3位精灵", "multiplier": 3.0,
+                              "split_total": 9.0, "damage_word": "攻击伤害"},
+                   "clauses": []}
+    # damage_check 不知道实际受击目标数，合计写法仍按倍率未知跳过
+    assert skill_multiplier(desc) is None
+
+
+def test_regular_attack_does_not_gain_split_total():
+    out = parse_skill("攻击1位精灵，造成200%攻击伤害")
+
+    assert out == {"attack": {"count": 1, "phrase": "攻击1位精灵", "multiplier": 2.0,
+                              "damage_word": "攻击伤害"},
+                   "clauses": []}
+    assert skill_multiplier("攻击1位精灵，造成200%攻击伤害") == 2.0
 
 
 def test_attack_with_suffix_in_same_segment():
