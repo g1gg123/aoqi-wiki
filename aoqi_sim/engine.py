@@ -23,6 +23,9 @@ from .status import Status, StatusBook
 
 MAX_EVENTS = 20000
 MAX_DEPTH = 30
+SHENSHEN_SHIELD = 1000000
+SHENSHEN_ROUND_LIMIT = 5
+SHENSHEN_ROUND_COUNTER = "噬神灵界本回合次数"
 FORMATION_AFFIXES = {
     1: (("超物攻", 0.05, "rate"),),
     2: (("超魔攻", 0.05, "rate"),),
@@ -331,6 +334,7 @@ class Engine(object):
         for u in self.units.values():
             self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
             self.unit_counters[(u.uid, "本大回合出手次数")] = 0
+            self.unit_counters[(u.uid, SHENSHEN_ROUND_COUNTER)] = 0
         self._refill_powers()
         if self.first_team is None:              # 先手方在第一个大回合按全员速度决定，整场不变（2 种阵容配置实测）
             speed = {t: sum(u.speed or 0 for u in self.units.values()
@@ -959,6 +963,20 @@ class Engine(object):
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
             return value
         dealt = value if applied_value is None else applied_value
+        if self.statuses.has(target_uid, "噬神灵界"):
+            count = self.counter(target_uid, SHENSHEN_ROUND_COUNTER)
+            incoming = value if value is not None else dealt
+            if count < SHENSHEN_ROUND_LIMIT:
+                absorbed = min(SHENSHEN_SHIELD, max(0, incoming))
+                self.unit_counters[(target_uid, SHENSHEN_ROUND_COUNTER)] = count + 1
+                if absorbed < SHENSHEN_SHIELD:
+                    self.add_counter(target_uid, "吞噬灵力", 1, "噬神灵界")
+                self._emit({"type": "效果", "effect": "噬神护盾", "unit": target_uid,
+                            "absorbed": absorbed, "source": "噬神灵界"})
+                if applied_value is None:
+                    dealt = max(0, dealt - absorbed)
+                if value is not None:
+                    value = max(0, value - absorbed)
         self._apply_damage(a, t, dealt, source, {"predicted": value, "unscaled_predicted": unscaled_value,
                                                  "critical": j["critical"], "block": j["block"],
                                                  "injected": j["injected"], "kind": kind, "notes": notes,

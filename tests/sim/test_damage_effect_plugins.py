@@ -196,7 +196,7 @@ def test_official_clause_coverage_count_matches_reported_unmodeled_count():
         result = assemble_unit(unit, legend_desc, library, ())
         unmodeled += bool(result["clauses"])
     assert len(data["clauses"]) == 81
-    assert unmodeled == 47
+    assert unmodeled == 46
 
 
 def test_enemy_same_row_condition_grants_damage_modifiers():

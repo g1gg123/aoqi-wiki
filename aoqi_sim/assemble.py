@@ -26,6 +26,8 @@ for _jiu_base in (5327, 5328, 5330, 5332, 5334, 5336, 5340, 5349,
     SPIRIT_PLUGINS[_jiu_base] = [("精灵:5327:究", "天命：攻击前与受到攻击前，变为克制目标的属性")]
 # 本体 7319（[灵初]血弑残阳·究）：第 4 条天命「通灵后，恢复…」由 clauses.py 的「通灵」时机 + [暴击率提升] 翻译，
 # 见 tests/sim/test_psychic.py；这里保留列表结构，同一本体可挂多个精灵插件（追加即可）。
+SPIRIT_PLUGINS[6764] = [
+    ("精灵:6764:薄伽丘", "吞噬自身书灵获得3点[吞噬灵力]，并获得[噬神灵界]")]
 _LOVE_BASE = 7042
 _LOVE_SKILLS = frozenset((107109, 207109))
 
@@ -45,6 +47,7 @@ UNMODELED_ENTRIES = {
     "最速之矛": "需要读取本回合敌方同横排未出手队列、动态指定攻击目标并处理抵抗之力。",
     "连携": "需要把连携发给极限战力最低的其他存活精灵，当前选择器不能按战力动态选目标。",
     "免疫": "同句含有己阵使用灵初战神时延长免疫次数的队伍条件，现有词条条件无法判断己阵是否含指定精灵。",
+    "吞噬灵力": "[尘渊新界]与封印移除未建模",
 }
 
 
@@ -191,6 +194,10 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 if _clause_text(original) == _clause_text(clause):
                     _attach(unit, spirit_id)
                     return
+                if original in clause:
+                    _attach(unit, spirit_id)
+                    clause = clause.replace(original, "", 1)
+                    break
             pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
             plugin, rest = translate_partial(clause, source, pid)
             if plugin is not None:
