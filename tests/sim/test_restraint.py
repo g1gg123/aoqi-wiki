@@ -21,7 +21,8 @@ def engine(restraint=None, rules=None, attacker_element="21", target_element="22
 def test_restraint_multiplies_base_damage_and_off_disables_it():
     enabled = engine(TABLE)
     enabled.units["0:1"].flat["伤害提升"] = 0.001
-    assert enabled.strike("0:1", "1:2", 1, "测试", judgment={"critical": False, "block": False}) == 752
+    # 伤害提升先把 501 × 1.001 向下取整为 501，再乘克制 1.5，结果为 751。
+    assert enabled.strike("0:1", "1:2", 1, "测试", judgment={"critical": False, "block": False}) == 751
     assert any(event.get("type") == "伤害" and "属性克制 ×1.5" in event["notes"] for event in enabled.log)
 
     disabled = engine(TABLE, rules={"restraint": "off"})

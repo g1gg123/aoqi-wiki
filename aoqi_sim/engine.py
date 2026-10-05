@@ -798,25 +798,25 @@ class Engine(object):
         return zones_up, zones_down, factor
 
     def _hit(self, attack, defense, multiplier, a, t, j, random_up):
-        """一段伤害：把随机增伤并入伤害提升或独立乘区，再交给 hit_damage。"""
+        """一段伤害：把来源乘区拆开，并把随机增伤单独交给 hit_damage。"""
         restraint = self.restraint_coef(a, t)
         vigour = 1.0
         if (self.current_kind == "ultimate" and self.rules["vigour_bonus"] == "mul"
                 and self.current_vigour_before is not None):
             vigour = 1 + max(0, self.current_vigour_before - 100) / 100.0
-        zone_factor = self._source_zone_components(a, t)[2]
-        if self.rules["random_up_mode"] == "mul":
-            value, notes = hit_damage(attack, defense, multiplier * (1 + random_up), a.mod("伤害提升"),
-                                      t.mod("受伤减少"), j["critical"], j["block"], self.rules,
-                                      hero_up=a.hero_up, hero_down=t.hero_down,
-                                      zone_factor=zone_factor,
-                                      crit_bonus=a.mod("暴伤提升"), restraint=restraint, vigour=vigour)
-        else:
-            value, notes = hit_damage(attack, defense, multiplier, a.mod("伤害提升") + random_up,
-                                      t.mod("受伤减少"), j["critical"], j["block"], self.rules,
-                                      hero_up=a.hero_up, hero_down=t.hero_down,
-                                      zone_factor=zone_factor,
-                                      crit_bonus=a.mod("暴伤提升"), restraint=restraint, vigour=vigour)
+        zones_up, zones_down, zone_factor = self._source_zone_components(a, t)
+        zone_up = 1.0
+        for rate in zones_up.values():
+            zone_up *= 1 + rate
+        zone_down = 1.0
+        for rate in zones_down.values():
+            zone_down *= 1 - rate
+        value, notes = hit_damage(attack, defense, multiplier, a.mod("伤害提升"),
+                                  t.mod("受伤减少"), j["critical"], j["block"], self.rules,
+                                  hero_up=a.hero_up, hero_down=t.hero_down,
+                                  zone_factor=zone_factor, zone_up=zone_up, zone_down=zone_down,
+                                  random_up=random_up, crit_bonus=a.mod("暴伤提升"),
+                                  restraint=restraint, vigour=vigour)
         return value, notes
 
     def restraint_coef(self, a, t, report=True):
@@ -981,7 +981,15 @@ class Engine(object):
                     if components is None:
                         for final_value, _final_source in t.final_down:
                             final_factor *= 1 - final_value
-                    value = math.floor(value * final_factor)
+                    staged_core = (self.rules["core_rounding"] == "staged"
+                                   and self.rules["source_zones"] == "mul"
+                                   and self.rules["hero_rates"] == "mul"
+                                   and self.rules["random_up_mode"] == "mul")
+                    if staged_core:
+                        final_reduction = round(1 - final_factor, 9)
+                        value = value - math.floor(value * final_reduction)
+                    else:
+                        value = math.floor(value * final_factor)
                     notes = list(notes) + ["最终减伤 ×%.4f" % final_factor]
                 if self.statuses.has(target_uid, "免疫") and not power:
                     value, notes = 0, list(notes) + ["免疫攻击伤害"]

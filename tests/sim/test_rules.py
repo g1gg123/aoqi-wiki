@@ -30,6 +30,13 @@ def test_merge_rules_validates():
     assert merge_rules({"vigour_bonus": "off"})["vigour_bonus"] == "off"
 
 
+def test_core_rounding_rule_defaults_to_staged_and_rejects_unknown_values():
+    assert merge_rules({})["core_rounding"] == "staged"
+    assert RULE_STATUS["核心取整"].startswith("已验证")
+    with pytest.raises(InputError, match="core_rounding"):
+        merge_rules({"core_rounding": "middle"})
+
+
 def test_side_order_and_first_side():
     units = [U("0:1", 4, 300), U("0:2", 0, 100), U("0:3", 2, 200)]
     assert side_order(units, "slot") == ["0:2", "0:3", "0:1"]
@@ -75,27 +82,67 @@ def test_judge_random_is_reproducible_and_injection_wins():
 
 
 def test_hit_damage_subtractive_and_approximations():
-    assert hit_damage(649534, 405794, 1.0, 0.25, 0.2, False, False, DEFAULT_RULES) == (255927, [])
+    # 旧加法括号和末尾取整由 final 模式保留：243740 × (1 + 0.25 - 0.2) = 255927。
+    assert hit_damage(649534, 405794, 1.0, 0.25, 0.2, False, False,
+                      merge_rules({"core_rounding": "final"})) == (255927, [])
+    # final 的随机增伤仍并入倍率：floor(2 × 1.12 × 0.9 × 600 × 0.95) = 1149。
+    assert hit_damage(1000, 400, 2, 0.1, 0.2, False, False,
+                      merge_rules({"core_rounding": "final"}),
+                      zone_factor=0.95, random_up=0.12)[0] == 1149
     value, notes = hit_damage(600, 100, 1.0, 0, 0, True, True, DEFAULT_RULES)
-    assert value == int(500 * 2.0 * 0.5) and notes == ["格挡倍率为近似值"]
+    assert value == int(500 * 2.0 * 0.5)
+    assert notes == ["逐乘区向下取整", "格挡倍率为近似值"]
     # 攻击低于防御：核心取 1，暴击在其后（精灵试用：雷 333%/666% 打 300 万防白板核心 2，末炎 400% 不暴击 1、暴击 2）
     note = "攻击不高于防御，核心取 1（精灵试用确认）"
-    assert hit_damage(100, 600, 1.0, 0, 0, False, False, DEFAULT_RULES) == (1, [note])
-    assert hit_damage(100, 600, 3.33, 0, 0, True, False, DEFAULT_RULES) == (2, [note])
+    assert hit_damage(100, 600, 1.0, 0, 0, False, False, DEFAULT_RULES) == (
+        1, [note, "逐乘区向下取整"])
+    assert hit_damage(100, 600, 3.33, 0, 0, True, False, DEFAULT_RULES) == (
+        2, [note, "逐乘区向下取整"])
     assert hit_damage(100, 600, 4.0, 0, 0, False, False, DEFAULT_RULES, vigour=1.3)[0] == 1
 
 
-def test_hit_damage_applies_restraint_before_final_rounding():
+@pytest.mark.parametrize("attack,defense,multiplier,damage_up,taken_down,kwargs,expected", [
+    (945640, 200000, 4, 0.4, 0, {"zone_up": 1.05}, 4384356),
+    (945640, 200000, 4, 0.4, 0, {"zone_up": 1.05, "critical": True}, 8768712),
+    (945640, 200000, 4, 0.4, 0, {"vigour": 1.3, "zone_up": 1.05}, 5699668),
+    (1055425, 100000, 8, 0, 0,
+     {"vigour": 1.3, "zone_up": 1.05, "critical": True, "crit_bonus": 1.32}, 34638330),
+    (523208, 100000, 2, 0, 0.3, {}, 592491),
+    (582307, 100000, 2, 0, 0.2, {"zone_down": 0.95}, 733106),
+    (582307, 100000, 2, 0, 0.2, {"zone_down": 0.95, "block": True}, 366553),
+])
+def test_hit_damage_staged_trial_samples(attack, defense, multiplier, damage_up, taken_down, kwargs, expected):
+    kwargs = dict(kwargs)
+    critical = kwargs.pop("critical", False)
+    block = kwargs.pop("block", False)
+    value, notes = hit_damage(attack, defense, multiplier, damage_up, taken_down,
+                              critical, block, merge_rules({}), **kwargs)
+
+    assert value == expected
+    assert "逐乘区向下取整" in notes
+
+
+def test_hit_damage_staged_random_up_is_a_separate_multiplier_step():
+    value, notes = hit_damage(1000, 0, 2, 0.4, 0, False, False, merge_rules({}),
+                              zone_up=1.05, random_up=0.1, hero_up=0.1)
+
+    # 1000 × 1.4 → 1400 × 1.05 → 1470 × 1.1 → 1617 × 1.1 → 1778 × 2。
+    assert value == 3556
+    assert "随机增伤 ×1.1000" in notes
+
+
+def test_hit_damage_rounds_damage_up_before_applying_restraint():
     value, notes = hit_damage(601, 100, 1.0, 0.001, 0, False, False, DEFAULT_RULES, restraint=1.5)
-    assert value == 752
-    assert notes == ["属性克制 ×1.5"]
+    # 501 × 1.5 = 751.5，伤害提升乘区已先向下取整为 501。
+    assert value == 751
+    assert notes == ["逐乘区向下取整", "属性克制 ×1.5"]
 
 
-def test_hit_damage_applies_vigour_after_restraint_before_crit_and_block():
+def test_hit_damage_applies_vigour_before_restraint_crit_and_block():
     value, notes = hit_damage(1100, 100, 1.0, 0, 0, False, False, DEFAULT_RULES,
                               restraint=1.5, vigour=1.3)
     assert value == 1950
-    assert notes == ["属性克制 ×1.5", "超杀气势加成 ×1.3"]
+    assert notes == ["逐乘区向下取整", "超杀气势加成 ×1.3", "属性克制 ×1.5"]
 
 
 @pytest.mark.parametrize("key,value", [

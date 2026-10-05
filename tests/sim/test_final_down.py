@@ -39,6 +39,29 @@ def test_final_down_scales_core_and_break_extra_before_final_floor():
     assert event["components"]["final_factor"] == pytest.approx(0.82)
 
 
+def test_staged_final_down_subtracts_the_floored_reduction_amount():
+    result = engine(rules={"restraint": "mul"})
+    attacker, target = result.units["0:1"], result.units["1:2"]
+    attacker.panel["超物攻"] = 616618
+    attacker.panel["破击率"] = 1.02
+    attacker.element, target.element = "21", "22"
+    result.input["scene"]["restraint"] = {
+        "coeffs": {"21": {"22": 1.5}}, "weak": 0.8, "strong": 1.2,
+    }
+    result.add_bonus("0:1", "伤害提升", 0.05, "flat", "测试", zone="元魂")
+    result.add_bonus("1:2", "受伤减少", 0.05, "flat", "测试", zone="元魂")
+    result.add_final_down("1:2", 0.18, "测试")
+
+    value = result.strike("0:1", "1:2", 1.0, "测试",
+                          judgment={"critical": False, "block": True})
+    event = [item for item in result.log if item["type"] == "伤害"][-1]
+
+    # 核心逐区取整为 461269；加破击 112200 后，573469 − floor(573469 × 0.18) = 470245。
+    assert value == 470245
+    assert event["components"]["break_extra"] == 112200
+    assert event["components"]["final_factor"] == pytest.approx(0.82)
+
+
 def test_final_down_scales_instant_kill_addition():
     result = engine()
     result.add_status("0:1", Status("瞬杀", "测试", params={"value": 3999999}), "测试")
@@ -46,8 +69,8 @@ def test_final_down_scales_instant_kill_addition():
 
     value, event = strike(result)
 
-    # (核心 550 + 瞬杀 3999999) × 0.82 = 3280450.18，最终向下取整。
-    assert value == 3280450
+    # t − floor(t × 0.18)：4000549 − floor(720098.82) = 3280451。
+    assert value == 3280451
     assert event["components"]["instant_up"] == 3999999
     assert event["components"]["final_factor"] == pytest.approx(0.82)
 
@@ -59,8 +82,8 @@ def test_final_down_sources_multiply_together():
 
     value, event = strike(result)
 
-    # 550 × 0.82 × 0.90 = 405.9，最终向下取整。
-    assert value == 405
+    # r = 1 − 0.82 × 0.90 = 0.262：550 − floor(144.1) = 406。
+    assert value == 406
     assert event["components"]["final_down"] == [0.18, 0.10]
     assert event["components"]["final_factor"] == pytest.approx(0.738)
 

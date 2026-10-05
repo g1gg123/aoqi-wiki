@@ -1,17 +1,90 @@
-"""单次攻击伤害：其他增减伤按加法，插件来源乘区与英雄技独立乘算，含暴击与格挡倍率。"""
+"""单次攻击伤害：按规则选择逐乘区或末尾取整，含暴击与格挡倍率。"""
 import math
 
 from ..damage import damage
 
 
 def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critical, block, rules, *,
-               hero_up=0.0, hero_down=0.0, zone_factor=1.0, crit_bonus=0.0, restraint=1.0, vigour=1.0):
-    """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。
-
-    来源乘区与英雄技分别由 source_zones、hero_rates 选择独立乘区或旧加法模型；暴伤提升由 crit_bonus_mode 选择加算或乘算。
-    """
+               hero_up=0.0, hero_down=0.0, zone_factor=1.0, zone_up=1.0, zone_down=1.0,
+               random_up=0.0, crit_bonus=0.0, restraint=1.0, vigour=1.0):
+    """返回 (向下取整的伤害, 说明列表)。说明列出本次用到的近似或假设。"""
     notes = []
-    base = damage(attack, defense, multiplier, damage_up, damage_taken_down)
+    staged_requested = rules.get("core_rounding", "staged") == "staged"
+    staged = (staged_requested and rules.get("source_zones", "mul") == "mul"
+              and rules.get("hero_rates", "mul") == "mul"
+              and rules.get("random_up_mode", "mul") == "mul")
+
+    if staged:
+        if attack <= defense:
+            base = 1.0
+            notes.append("攻击不高于防御，核心取 1（精灵试用确认）")
+            notes.append("逐乘区向下取整")
+            if critical:
+                if rules.get("crit_bonus_mode", "add") == "mul":
+                    base *= rules.get("crit_factor", 2.0) * (1 + crit_bonus)
+                else:
+                    base *= rules.get("crit_factor", 2.0) + crit_bonus
+                _append_crit_note(notes, rules, crit_bonus)
+            if block:
+                base *= rules.get("block_factor", 0.5)
+                notes.append("格挡倍率为近似值")
+            return int(math.floor(base)), notes
+
+        base = attack - defense
+        notes.append("逐乘区向下取整")
+
+        def step(factor):
+            return math.floor(base * factor)
+
+        if vigour != 1:
+            base = step(vigour)
+            notes.append("超杀气势加成 ×%s" % vigour)
+        if restraint != 1:
+            base = step(restraint)
+            notes.append("属性克制 ×%s" % restraint)
+        if damage_up != 0:
+            base = step(1 + damage_up)
+        if zone_up != 1:
+            base = step(zone_up)
+            notes.append("来源增伤乘区 ×%.4f" % zone_up)
+        if random_up != 0:
+            base = step(1 + random_up)
+            notes.append("随机增伤 ×%.4f" % (1 + random_up))
+        if hero_up != 0:
+            base = step(1 + hero_up)
+        hero_factor = (1 + hero_up) * (1 - hero_down)
+        if hero_factor != 1:
+            notes.append("英雄技增减伤 ×%.4f（独立乘区）" % hero_factor)
+        if multiplier != 1:
+            base = step(multiplier)
+        if critical:
+            if rules.get("crit_bonus_mode", "add") == "mul":
+                crit_factor = rules.get("crit_factor", 2.0) * (1 + crit_bonus)
+            else:
+                crit_factor = rules.get("crit_factor", 2.0) + crit_bonus
+            base = step(crit_factor)
+            _append_crit_note(notes, rules, crit_bonus)
+        if damage_taken_down != 0:
+            base = step(1 - damage_taken_down)
+        if zone_down != 1:
+            base = step(zone_down)
+            notes.append("来源减伤乘区 ×%.4f" % zone_down)
+        if hero_down != 0:
+            base = step(1 - hero_down)
+        if block:
+            block_factor = rules.get("block_factor", 0.5)
+            base = step(block_factor)
+            notes.append("格挡倍率为近似值")
+        return int(base), notes
+
+    # final 模式以及旧加法选项均保留原来的整体公式和末尾取整。
+    legacy_damage_up = damage_up
+    legacy_multiplier = multiplier
+    if rules.get("random_up_mode", "mul") == "mul":
+        legacy_multiplier *= 1 + random_up
+    else:
+        legacy_damage_up += random_up
+    base = damage(attack, defense, legacy_multiplier, legacy_damage_up, damage_taken_down)
     # 攻击不高于防御时核心取 1，再乘暴击、格挡（精灵试用：雷 333%/666% 打 300 万防白板，扣掉破击与固伤后核心 2 = 1 × 暴击；
     # 末炎 400% 不暴击 1、暴击 2；先取 1 再乘倍率会是 3.33/6.66，不符）。攻防正好相等的情况没有样本，按同样处理。
     floor_one = base <= 0
@@ -35,14 +108,21 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
     if floor_one:
         base = 1.0
     if critical:
-        if rules["crit_bonus_mode"] == "mul":
-            base *= rules["crit_factor"] * (1 + crit_bonus)
+        if rules.get("crit_bonus_mode", "add") == "mul":
+            base *= rules.get("crit_factor", 2.0) * (1 + crit_bonus)
         else:
-            base *= rules["crit_factor"] + crit_bonus
-        if crit_bonus:
-            notes.append("暴伤提升按乘算叠到暴击倍率（与已验证的加算不同）" if rules["crit_bonus_mode"] == "mul"
-                         else "暴伤提升按加算叠到暴击倍率")
+            base *= rules.get("crit_factor", 2.0) + crit_bonus
+        _append_crit_note(notes, rules, crit_bonus)
     if block:
-        base *= rules["block_factor"]
+        base *= rules.get("block_factor", 0.5)
         notes.append("格挡倍率为近似值")
+    if staged_requested:
+        notes.append("旧选项退回末尾取整")
     return int(math.floor(base)), notes
+
+
+def _append_crit_note(notes, rules, crit_bonus):
+    if crit_bonus:
+        notes.append("暴伤提升按乘算叠到暴击倍率（与已验证的加算不同）"
+                     if rules.get("crit_bonus_mode", "add") == "mul"
+                     else "暴伤提升按加算叠到暴击倍率")

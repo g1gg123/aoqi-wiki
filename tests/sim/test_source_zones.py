@@ -53,15 +53,16 @@ def hit(eng):
 
 def test_hit_damage_multiplies_source_zones_by_default_and_ignores_them_in_add_mode():
     value, notes = hit_damage(
-        1000, 400, 2, 0, 0.30, False, False, DEFAULT_RULES, zone_factor=0.95,
+        1000, 400, 2, 0, 0.30, False, False, DEFAULT_RULES, zone_down=0.95,
     )
-    old_value, _ = hit_damage(
+    old_value, old_notes = hit_damage(
         1000, 400, 2, 0, 0.30, False, False, {"source_zones": "add"}, zone_factor=0.95,
     )
 
-    assert value == math.floor(2 * 0.7 * 600 * 0.95) == 798
-    assert "来源乘区 ×0.9500" in notes
+    assert value == math.floor(600 * 2 * 0.7 * 0.95) == 798
+    assert "来源减伤乘区 ×0.9500" in notes
     assert old_value == 840
+    assert "旧选项退回末尾取整" in old_notes
 
 
 def test_awakening_reduction_multiplies_separately_from_status_reduction():

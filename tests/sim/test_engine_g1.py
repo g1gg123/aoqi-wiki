@@ -129,7 +129,8 @@ def test_solid_defense_after_fixed_reduction_before_immunity():
     assert engine.strike('0:1', '1:2', 2, '测试') == 500
     engine.add_status('1:2', Status('免疫', '测试'), '测试')
     assert engine.strike('0:1', '1:2', 2, '测试') == 0
-    assert [note.split()[0] for note in engine.log[-1]['notes']] == ['固伤降低', '坚固防御降低定值伤害', '免疫攻击伤害']
+    assert [note.split()[0] for note in engine.log[-1]['notes']] == [
+        '逐乘区向下取整', '固伤降低', '坚固防御降低定值伤害', '免疫攻击伤害']
 
 
 def test_zhongyan_power_bypasses_injected_block_and_immunity():
