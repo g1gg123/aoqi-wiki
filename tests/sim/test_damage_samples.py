@@ -18,6 +18,41 @@ def _single_hit(units=None, damage=500, hp_after=999500):
     return make_input(units), battle([record])
 
 
+def test_multisegment_damage_exports_and_compares_one_sample_per_segment():
+    data, report = _single_hit()
+    target = report["actions"][0]["targets"][0]["raw"]["tn"]
+    target["att_hps"] = "-500,-500,-500"
+    target["att_shps"] = "0,0,0"
+    target["ahp"] = 998500
+
+    result = replay(data, report, {})
+    samples = result["damage_samples"]
+    check = {item["key"]: item for item in result["checks"]}["damage_single"]
+
+    assert len(samples) == 3
+    assert [(item["segment"], item["segments"], item["actual"]) for item in samples] == [
+        (0, 3, 500), (1, 3, 500), (2, 3, 500)]
+    assert (check["checked"], check["matched"]) == (3, 3)
+
+
+def test_segment_count_mismatch_skips_comparison_and_applies_report_total():
+    data, report = _single_hit([make_unit(0, 1, 0), make_unit(1, 2, 0, hp=400)],
+                               damage=1500, hp_after=0)
+    target = report["actions"][0]["targets"][0]["raw"]["tn"]
+    target["att_hps"] = "-500,-500,-500"
+    target["att_shps"] = "0,0,0"
+
+    result = replay(data, report, {})
+    check = {item["key"]: item for item in result["checks"]}["damage_single"]
+    reason = "段数不一致（战报 3 段，引擎 1 段）"
+    damage_events = [item for item in result["log"]
+                     if item.get("type") == "伤害" and item.get("damage_type") == "直接"]
+
+    assert check["checked"] == 0 and check["skipped"] == {reason: 3}
+    assert [item["skip"] for item in result["damage_samples"]] == [reason] * 3
+    assert len(damage_events) == 1 and damage_events[0]["value"] == 1500
+
+
 def test_replay_exports_components_that_reproduce_supported_prediction():
     data, report = _single_hit()
 
@@ -176,7 +211,7 @@ def test_missing_corresponding_damage_event_is_reported_in_sample():
 
     assert sample["components"] is None
     assert sample["predicted"] is None
-    assert sample["skip"] == "缺少面板；未找到对应伤害事件"
+    assert sample["skip"] == "段数不一致（战报 1 段，引擎 0 段）"
 
 
 def test_destroy_damage_event_has_no_components():

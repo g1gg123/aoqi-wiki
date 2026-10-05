@@ -15,6 +15,7 @@ from .rules.target import pick_single
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
           ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"),
+          # 保留报告项：ashp 恒为 0 且不是灵盾余额，不能据此判断伤害是否被截断。
           ("damage_lower", "伤害下限（截断样本）"), ("vigour", "气势"),
           ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"))
 MAX_DIFFS = 20
@@ -66,6 +67,13 @@ def _sum_num(v):
         return None
 
 
+def _num_parts(v):
+    """把逗号分隔数值解析为列表；缺失字段由调用方按 0 补齐。"""
+    if v is None or v == "":
+        return []
+    return [(_num(part.strip()) or 0) for part in str(v).split(",")]
+
+
 def _queues(rec):
     """queue_after → {阵营: [uid]}；缺字段或队伍对应未知时返回 None。"""
     qa = rec.get("queue_after")
@@ -109,16 +117,20 @@ def _hits(rec, eng, diagnostics, where):
         if uid not in eng.units:
             diagnostics.append("%s：伤害目标 %s 不在输入中，这段伤害不执行" % (where, uid))
             continue
-        hp_damage = _sum_num(tn.get("att_hps"))
-        shield_damage = _sum_num(tn.get("att_shps"))
-        value = -((hp_damage or 0) + (shield_damage or 0))
-        capped = None
-        if (hp_damage == 0 and shield_damage not in (None, 0) and _num(tn.get("ashp")) == 0):
-            capped = "灵盾破碎无溢出"
-        # 击杀时战报记录的是完整伤害（17 场竞技场配对：215 次击杀中 213 次记录扣血大于挨打前生命），
-        # 不是剩余生命，所以不再按「击杀截断」跳过；只有灵盾破碎无溢出才是下限。
-        out.append({"uid": uid, "value": int(round(value)), "critical": bool(t.get("critical")),
-                    "block": bool(t.get("block")), "capped": capped, "killed": _num(tn.get("ahp")) == 0})
+        hp_damage = _num_parts(tn.get("att_hps"))
+        shield_damage = _num_parts(tn.get("att_shps"))
+        count = max(len(hp_damage), len(shield_damage))
+        killed = _num(tn.get("ahp")) == 0
+        segments = []
+        for i in range(count):
+            hp_value = hp_damage[i] if i < len(hp_damage) else 0
+            shield_value = shield_damage[i] if i < len(shield_damage) else 0
+            segments.append({"value": int(round(-(hp_value + shield_value))),
+                             "critical": bool(t.get("critical")), "block": bool(t.get("block")),
+                             "capped": None, "killed": killed and i == count - 1})
+        out.append({"uid": uid, "value": sum(segment["value"] for segment in segments),
+                    "segments": segments, "critical": bool(t.get("critical")),
+                    "block": bool(t.get("block")), "killed": killed})
     return out
 
 
@@ -152,7 +164,7 @@ def _handled(eng, uid):
 
 
 def _shield_gains(rec):
-    """本条记录中各单位获得的灵盾：cn/tn 的 ab_shps「-1_数值_序号」中数值为正的项，{uid: [数值]}。"""
+    """本条记录中各单位获得的灵盾：cn/tn 的 ab_shps、bb_shps 正数项，{uid: [数值]}。"""
     out = {}
     items = [(rec.get("source"), (rec.get("raw") or {}).get("cn") or {})]
     items += [(t, (t.get("raw") or {}).get("tn") or {}) for t in rec.get("targets") or []
@@ -160,11 +172,12 @@ def _shield_gains(rec):
     for who, numbers in items:
         if not who:
             continue
-        for part in str(numbers.get("ab_shps") or "").split(","):
-            fields = part.split("_")
-            value = _num(fields[1]) if len(fields) >= 2 else None
-            if value is not None and value > 0:
-                out.setdefault(_uid(who["team_id"], who["fighter_id"]), []).append(value)
+        for key in ("ab_shps", "bb_shps"):
+            for part in str(numbers.get(key) or "").split(","):
+                fields = part.split("_")
+                value = _num(fields[1]) if len(fields) >= 2 else None
+                if value is not None and value > 0:
+                    out.setdefault(_uid(who["team_id"], who["fighter_id"]), []).append(value)
     return out
 
 
@@ -188,11 +201,6 @@ def _close_shield_window(eng, window, check):
             continue
         exp, got = sorted(actual.get(uid, [])), sorted(predicted.get(uid, []))
         check.check(exp == got, dict(ctx, unit=uid), exp, got)
-
-
-def _damage_ranges(eng, start):
-    """本次出手产生的伤害事件里的随机增伤区间 [[下限, 上限], ...]，按事件顺序。"""
-    return [e.get("range") for e in eng.log[start:] if e["type"] == "伤害"]
 
 
 def _sp_first(team_speeds):
@@ -439,96 +447,104 @@ def replay(battle_input, battle, plugins, handlers=None):
             checks["target"].check(pred == hits[0]["uid"], ctx, hits[0]["uid"], pred)
         log_start = len(eng.log)
         executed = u.alive
+        execution_segments = []
+        for h in hits:
+            target = eng.units[h["uid"]]
+            segments = [dict(segment) for segment in h["segments"]]
+            applied_values = [segment["value"] for segment in segments]
+            # 战报最后记录目标死亡且首段已足以击杀时，合计伤害放在唯一能结算的引擎事件上。
+            # 后续战报段仍保留为独立样本，但引擎目标死亡后不会再产生事件。
+            if (len(segments) > 1 and h["killed"] and target.alive and applied_values
+                    and applied_values[0] >= target.hp + target.shield
+                    and not eng.statuses.has(target.uid, "死亡复生")):
+                applied_values[0] = sum(applied_values)
+            for segment, applied_value in zip(segments, applied_values):
+                execution_segments.append((h["uid"], segment, applied_value))
         if not executed:
             diagnostics.append("%s：出手者 %s 在同步状态下已死亡，本条不执行" % (where, actor))
-            predicted_hits = []
         else:
-            predicted_hits = eng.execute(u, kind, skill, targets=[h["uid"] for h in hits],
-                                         judgments=[{"critical": h["critical"], "block": h["block"]} for h in hits],
-                                         applied=[h["value"] for h in hits], from_queue=regular,
-                                         extra=extra_kind, target_count=reported_hit_count)
+            eng.execute(
+                u, kind, skill,
+                targets=[uid for uid, segment, value in execution_segments],
+                judgments=[{"critical": segment["critical"], "block": segment["block"]}
+                           for uid, segment, value in execution_segments],
+                applied=[value for uid, segment, value in execution_segments],
+                from_queue=regular, extra=extra_kind, target_count=reported_hit_count)
         dkey = "damage_single" if len(hits) == 1 else "damage_multi"
-        ranges = _damage_ranges(eng, log_start)
         damage_events = [e for e in eng.log[log_start:]
                          if e.get("type") == "伤害" and e.get("damage_type") == "直接"]
-        for i, h in enumerate(hits):
-            p = predicted_hits[i] if i < len(predicted_hits) else None
-            event = damage_events[i] if i < len(damage_events) else None
-            pair_reason = None
-            if event is None:
-                pair_reason = "未找到对应伤害事件"
-            elif event.get("target") != h["uid"]:
-                pair_reason = "事件目标不一致"
-                event = None
-            kill_unscaled = False
-            if h["killed"] and event is not None:
-                components = event.get("components") or {}
-                final_factor = _num(components.get("final_factor"))
-                unscaled = event.get("unscaled_predicted")
-                if final_factor is not None and final_factor < 1 and unscaled is not None:
-                    p = unscaled
-                    kill_unscaled = True
-            skip_reason = None
-            if h["capped"] is not None:
-                skip_reason = "%s（只能当下限）" % h["capped"]
-                if kind == "other" and not in_book:
-                    checks["damage_lower"].skip("其他技能")
+        events_by_target = {}
+        for event in damage_events:
+            events_by_target.setdefault(event.get("target"), []).append(event)
+        for h in hits:
+            segments = h["segments"]
+            target_events = events_by_target.get(h["uid"], [])
+            segment_count = len(segments)
+            event_count = len(target_events)
+            mismatch = event_count != segment_count
+            mismatch_reason = "段数不一致（战报 %d 段，引擎 %d 段）" % (segment_count, event_count)
+            for i, segment in enumerate(segments):
+                event = target_events[i] if not mismatch else None
+                p = event.get("predicted") if event is not None else None
+                kill_unscaled = False
+                if segment["killed"] and event is not None:
+                    components = event.get("components") or {}
+                    final_factor = _num(components.get("final_factor"))
+                    unscaled = event.get("unscaled_predicted")
+                    if final_factor is not None and final_factor < 1 and unscaled is not None:
+                        p = unscaled
+                        kill_unscaled = True
+                if mismatch:
+                    skip_reason = mismatch_reason
+                elif kind == "other" and not in_book:
+                    skip_reason = "其他技能"
                 elif skill["multiplier"] is None and skill.get("split_total") is None:
-                    checks["damage_lower"].skip("技能倍率未知")
+                    skip_reason = "技能倍率未知"
                 elif p is None:
-                    checks["damage_lower"].skip("缺少面板")
+                    skip_reason = "缺少面板"
                 else:
-                    checks["damage_lower"].check(p >= h["value"], ctx, h["value"], p, target=h["uid"],
-                                                 capped=h["capped"], critical=h["critical"], block=h["block"],
-                                                 ratio=round(h["value"] / p, 4) if p else None)
-            elif kind == "other" and not in_book:
-                skip_reason = "其他技能"
-            elif skill["multiplier"] is None and skill.get("split_total") is None:
-                skip_reason = "技能倍率未知"
-            elif p is None:
-                skip_reason = "缺少面板"
-            else:
-                checks[dkey].check(p == h["value"], ctx, h["value"], p, target=h["uid"],
-                                   critical=h["critical"], block=h["block"],
-                                   ratio=round(h["value"] / p, 4) if p else None,
-                                   range=ranges[i] if i < len(ranges) else None)
-            if skip_reason is not None:
-                checks[dkey].skip(skip_reason)
-            if not executed:
-                continue
-            sample_skip = skip_reason
-            if pair_reason is not None:
-                sample_skip = "%s；%s" % (sample_skip, pair_reason) if sample_skip else pair_reason
-            actor_spec = unit_specs.get(actor)
-            target_spec = unit_specs.get(h["uid"])
-            notes = list(event.get("notes") or []) if event is not None else []
-            if kill_unscaled:
-                notes.append("击杀：战报记录未乘最终减伤")
-            damage_samples.append({
-                "battle_id": battle.get("battle_id"),
-                "action_index": rec.get("index"),
-                "round": rec.get("reported_round_number"),
-                "actor": actor,
-                "actor_race": actor_spec.get("race_id") if actor_spec else None,
-                "actor_name": actor_spec.get("name") if actor_spec else None,
-                "target": h["uid"],
-                "target_race": target_spec.get("race_id") if target_spec else None,
-                "target_name": target_spec.get("name") if target_spec else None,
-                "skill_id": sid,
-                "skill_kind": kind,
-                "regular": regular,
-                "hits_in_action": len(hits),
-                "actual": h["value"],
-                "instant_roll": event.get("instant_roll") if event is not None else None,
-                "critical": h["critical"],
-                "block": h["block"],
-                "capped": h["capped"],
-                "predicted": p if event is not None else None,
-                "kill_unscaled": kill_unscaled,
-                "notes": notes,
-                "skip": sample_skip,
-                "components": event.get("components") if event is not None else None,
-            })
+                    skip_reason = None
+                    checks[dkey].check(p == segment["value"], ctx, segment["value"], p,
+                                       target=h["uid"], critical=segment["critical"],
+                                       block=segment["block"],
+                                       ratio=round(segment["value"] / p, 4) if p else None,
+                                       range=event.get("range"))
+                if skip_reason is not None:
+                    checks[dkey].skip(skip_reason)
+                if not executed:
+                    continue
+                actor_spec = unit_specs.get(actor)
+                target_spec = unit_specs.get(h["uid"])
+                notes = list(event.get("notes") or []) if event is not None else []
+                if kill_unscaled:
+                    notes.append("击杀：战报记录未乘最终减伤")
+                damage_samples.append({
+                    "battle_id": battle.get("battle_id"),
+                    "action_index": rec.get("index"),
+                    "round": rec.get("reported_round_number"),
+                    "actor": actor,
+                    "actor_race": actor_spec.get("race_id") if actor_spec else None,
+                    "actor_name": actor_spec.get("name") if actor_spec else None,
+                    "target": h["uid"],
+                    "target_race": target_spec.get("race_id") if target_spec else None,
+                    "target_name": target_spec.get("name") if target_spec else None,
+                    "skill_id": sid,
+                    "skill_kind": kind,
+                    "regular": regular,
+                    "hits_in_action": len(hits),
+                    "segment": i,
+                    "segments": segment_count,
+                    "actual": segment["value"],
+                    "instant_roll": event.get("instant_roll") if event is not None else None,
+                    "critical": segment["critical"],
+                    "block": segment["block"],
+                    "capped": segment["capped"],
+                    "predicted": p if event is not None else None,
+                    "kill_unscaled": kill_unscaled,
+                    "notes": notes,
+                    "skip": skip_reason,
+                    "components": event.get("components") if event is not None else None,
+                })
         cn = (rec.get("raw") or {}).get("cn") or {}
         window = (dict(ctx), _shield_gains(rec), log_start)
         actual_v = _num(cn.get("avg"))

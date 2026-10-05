@@ -198,7 +198,7 @@ def test_multisegment_damage_sums_each_report_value():
     eng = Engine(make_input(units()), {}, handlers={}, scene_handlers={})
     hit = _hits(r, eng, [], "测试")[0]
     assert _sum_num("-100,-200") == -300
-    assert hit["value"] == 300
+    assert [segment["value"] for segment in hit["segments"]] == [100, 200]
 
 
 def _truncated_record(tn):
@@ -208,14 +208,46 @@ def _truncated_record(tn):
     return r
 
 
-def test_shield_break_is_lower_bound_but_kill_is_full_damage():
+def test_pure_shield_damage_is_compared_and_kill_is_full_damage():
     shield = _truncated_record({"att_hps": "0", "att_shps": "-200", "ahp": 1000, "ashp": 0})
     killed = _truncated_record({"att_hps": "-50,-50", "att_shps": "0", "ahp": 0, "ashp": 0})
-    shield_check = by_key(replay(make_input(units()), battle([shield]), {}))["damage_single"]
+    shield_result = replay(make_input(units()), battle([shield]), {})
+    shield_check = by_key(shield_result)["damage_single"]
     kill_check = by_key(replay(make_input(units()), battle([killed]), {}))["damage_single"]
-    assert shield_check["checked"] == 0
-    assert shield_check["skipped"] == {"灵盾破碎无溢出（只能当下限）": 1}
-    assert kill_check["checked"] == 1 and kill_check["skipped"] == {}   # 击杀记录的是完整伤害
+    assert shield_check["checked"] == 1 and shield_check["skipped"] == {}
+    assert shield_result["damage_samples"][0]["capped"] is None
+    assert kill_check["checked"] == 2 and kill_check["skipped"] == {}   # 击杀记录的是完整伤害
+
+
+def test_representer_bb_shield_gain_is_counted_and_negative_ab_is_ignored():
+    modeled = units()
+    for unit in (modeled[0], modeled[1]):
+        unit["handlers"] = ["handler:7"]
+        unit["race_id"] = 7
+
+    def skill_shield(api, ctx):
+        if ctx["actor"] is ctx["owner"] and ctx["owner"].uid == "0:1":
+            api.add_shield(ctx["owner"].uid, 100, "测试")
+
+    def psychic_shield(api, ctx):
+        if ctx["actor"] is ctx["owner"]:
+            api.add_shield(ctx["owner"].uid, 50, "测试")
+
+    records = good_records()
+    records[0]["raw"]["cn"]["ab_shps"] = "-1_100_1"
+    representer = {"index": 2, "kind": "representer_event",
+                   "source": {"team_id": 0, "fighter_id": 3}, "execute_buffer_id": 123,
+                   "changes": [{"raw": {"t": 4, "isse": True, "proa": 0, "prob": 1}}],
+                   "raw": {"cn": {"bb_shps": "-1_50_2", "ab_shps": "-1_-999_3"}}}
+    records.insert(1, representer)
+    report = battle(records)
+    report["raw"] = {"or": {"team": [{"id": 0, "players": [{"ppbf": {"pbid": 123}}]}]}}
+
+    checks = by_key(replay(make_input(modeled), report, {},
+                           handlers=_handler(**{"出手后": skill_shield, "通灵": psychic_shield})))
+
+    assert checks["shield"]["checked"] == 2 and checks["shield"]["matched"] == 2, checks["shield"]
+    assert checks["shield"]["differences"] == []
 
 
 def test_later_records_do_not_change_earlier_predictions():
