@@ -22,11 +22,22 @@ def setup_engine(points=1000, observer=None):
     return e
 
 
-def test_block_preferred_over_immune_power_when_blockable():
+def test_immune_power_preferred_over_block_without_ignore_block():
+    # 精灵试用：白骑士（无[无视格挡]）打带[免疫之力]的玄皇，超杀与连击都是免疫而不是格挡
     e = setup_engine()
     e.remove_status("0:1", "无视格挡", "测试")
-    assert e.strike("0:1", "1:2", 2.0, "测试") == 500           # 格挡减半
-    assert e.counter("1:2", "格挡之力") == 800
+    assert e.strike("0:1", "1:2", 2.0, "测试") == 0             # 消耗 2.0 × 200 = 400 点换免疫
+    assert e.counter("1:2", "格挡之力") == 600
+    assert any(x.get("effect") == "免疫之力" for x in e.log)
+
+
+def test_block_when_points_not_enough_for_immune_power():
+    # 点数够格挡（倍率×100）但不够免疫（倍率×200）时照常格挡
+    e = setup_engine()
+    e.remove_status("0:1", "无视格挡", "测试")
+    e.add_counter("1:2", "格挡之力", -700, "测试")                 # 剩 300 点：够格挡 200，不够免疫 400
+    assert e.strike("0:1", "1:2", 2.0, "测试") == 500
+    assert e.counter("1:2", "格挡之力") == 100
     assert not any(x.get("effect") == "免疫之力" for x in e.log)
 
 

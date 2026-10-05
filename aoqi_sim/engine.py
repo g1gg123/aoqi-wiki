@@ -901,7 +901,7 @@ class Engine(object):
         self._change_to_restraining_element(a, t)
         self._change_to_restraining_element(t, a)
         power = self.statuses.has(actor_uid, "终湮灵力")
-        # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]只在这种情况下把格挡之力换成免疫（见 RULE_STATUS「免疫之力」）
+        # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]优先于格挡（见 RULE_STATUS「免疫之力」）
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
         immune = False
         immune_clear = False
@@ -914,10 +914,11 @@ class Engine(object):
             value, notes, kind, j, ran, components = None, [], None, None, None, None
         else:
             value, notes, kind, j, ran, components = self._predict(a, t, multiplier, source, judgment)
-            # 免疫之力：攻击无法格挡时消耗倍率×200 点换本段免疫，在本段免疫伤害检查前获得状态。
-            # 刷关战报中带免疫之力且格挡之力充足的女帝只出现格挡、从未出现免疫，所以能格挡时不触发。
+            # 免疫之力：格挡之力够「倍率×200」时优先消耗换本段免疫（不论攻击者有没有[无视格挡]），不够才看能否格挡。
+            # 精灵试用：白骑士 300% 打玄皇（1748 点）超杀与连击都是免疫、没有格挡。刷关战报里女帝只出现格挡、
+            # 从未免疫，可能是点数只够格挡（倍率×100）不够免疫，未核实。[终湮灵力]无视免疫，不触发。
             immune_cost = round(multiplier * 200)
-            if (no_block and self.statuses.has(target_uid, "免疫之力")
+            if (not power and self.statuses.has(target_uid, "免疫之力")
                     and self.counter(target_uid, "格挡之力") >= immune_cost):
                 immune = True
                 self.add_counter(target_uid, "格挡之力", -immune_cost, "免疫之力")
