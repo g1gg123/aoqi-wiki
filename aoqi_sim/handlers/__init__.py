@@ -95,6 +95,11 @@ class HandlerAPI(object):
     def current_kind(self):
         return self._engine.current_kind
 
+    @property
+    def current_targets(self):
+        """本次出手已选中的目标 uid（只读副本）。"""
+        return list(self._engine.current_targets)
+
     def unit(self, uid):
         return self._engine.units[uid]
 
@@ -136,6 +141,10 @@ class HandlerAPI(object):
 
     def status(self, uid, name):
         return self._engine.statuses.get(uid, name)
+
+    def statuses(self, uid, name):
+        """按名称读取单位身上的全部同名状态（只读副本）。"""
+        return self._engine.statuses.get_all(uid, name)
 
 
 def _skill_number(value):

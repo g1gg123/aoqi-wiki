@@ -107,6 +107,11 @@ class StatusBook(object):
             return "immune", rule
         if status.name == "战意激增":
             old = self.get_source(uid, status.name, status.source)
+        elif status.name == "决战之敌":
+            # 多只雷可将同一目标选为决战之敌；按处理器来源与 owner 分别保留标记。
+            owner = status.params.get("owner")
+            old = next((s for s in self.get_all(uid, status.name)
+                        if s.source == status.source and s.params.get("owner") == owner), None)
         elif status.name in VALUE_KEYED:
             # 同名同值：同一来源再获得只刷新，不同来源各存一份、汇总时相加再按词条上限截断
             # （精灵试用白板：尼莫妮两档[伤害提升·50%]相加，括号 1.0→1.5→2.0）

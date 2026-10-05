@@ -4,13 +4,125 @@ from aoqi_sim.engine import Engine
 from tests.sim.simbuild import make_input, make_unit
 
 
+NO_CRIT = {"critical": False, "block": False}
+
+
 def battle():
     units = [make_unit(0, 1, 0, hp=1000000, normal=3.33, ultimate=6.66,
                        race_id=6986, tags=["龙尊"], handlers=["handler:6986"]),
-             make_unit(0, 2, 3, hp=1000000), make_unit(1, 3, 0, hp=1000000)]
+             make_unit(0, 2, 3, hp=1000000), make_unit(1, 3, 0, hp=10 ** 9)]
     engine = Engine(make_input(units), {})
     engine.begin()
     return engine
+
+
+def decision_battle(foes, lei_count=1, handlers=True):
+    leis = [make_unit(0, i + 1, i, hp=10 ** 7, normal=3.33, ultimate=6.66,
+                      race_id=6986, tags=["龙尊"],
+                      handlers=["handler:6986"] if handlers else [])
+            for i in range(lei_count)]
+    engine = Engine(make_input(leis + foes, rules={"restraint": "off"}), {})
+    engine.begin()
+    return engine
+
+
+def marked_unit(engine, uid):
+    return engine.statuses.get(uid, "决战之敌")
+
+
+def action_damage(engine, uid, kind, target):
+    actor = engine.units[uid]
+    return engine.execute(actor, kind, actor.spec["skills"][kind], targets=[target],
+                          judgments=[dict(NO_CRIT)])[0]
+
+
+def decision_target(engine, uid="0:1"):
+    return next(unit.uid for unit in engine.units.values()
+                if unit.team != engine.units[uid].team and marked_unit(engine, unit.uid) is not None)
+
+
+def test_decision_enemy_prefers_job_before_power_max():
+    foes = [make_unit(1, 2, 0, job=4, power_max=10),
+            make_unit(1, 3, 1, job=2, power_max=1000)]
+    engine = decision_battle(foes)
+    assert decision_target(engine) == "1:2"
+    status = marked_unit(engine, "1:2")
+    assert status.source == "处理器 殛战神女 race6986"
+    assert status.params == {"owner": "0:1"}
+    assert status.duration is None
+
+
+def test_decision_enemy_picks_highest_power_max_within_job():
+    foes = [make_unit(1, 2, 0, job=4, power_max=10),
+            make_unit(1, 3, 1, job=4, power_max=20),
+            make_unit(1, 4, 2, job=3, power_max=1000)]
+    engine = decision_battle(foes)
+    assert decision_target(engine) == "1:3"
+
+
+def test_decision_enemy_uses_slot_order_if_job_group_lacks_power_max():
+    foes = [make_unit(1, 2, 4, job=4, power_max=20),
+            make_unit(1, 3, 1, job=4),
+            make_unit(1, 4, 0, job=4, power_max=100)]
+    engine = decision_battle(foes)
+    assert decision_target(engine) == "1:4"
+
+
+def test_multiple_lei_keep_owner_scoped_marks_on_same_target():
+    foes = [make_unit(1, 3, 0, job=4, power_max=20)]
+    engine = decision_battle(foes, lei_count=2)
+    marks = engine.statuses.get_all("1:3", "决战之敌")
+    assert [status.params["owner"] for status in marks] == ["0:1", "0:2"]
+
+
+def test_multi_target_action_with_marked_target_applies_bonus_to_all_targets():
+    foes = [make_unit(1, 2, 0, hp=10 ** 8, job=4, power_max=20),
+            make_unit(1, 3, 1, hp=10 ** 8, job=2, power_max=10)]
+    engine = decision_battle(foes)
+    plain = decision_battle(foes, handlers=False)
+    owner, plain_owner = engine.units["0:1"], plain.units["0:1"]
+    result = engine.execute(owner, "normal", owner.spec["skills"]["normal"],
+                            targets=["1:3", "1:2"], judgments=[dict(NO_CRIT), dict(NO_CRIT)])
+    baseline = plain.execute(plain_owner, "normal", plain_owner.spec["skills"]["normal"],
+                             targets=["1:3", "1:2"], judgments=[dict(NO_CRIT), dict(NO_CRIT)])
+    assert [actual - expected for actual, expected in zip(result, baseline)] == [999000, 999000]
+
+
+def test_marked_enemy_death_does_not_select_another_enemy():
+    foes = [make_unit(1, 2, 0, hp=1000, job=4, power_max=20),
+            make_unit(1, 3, 1, hp=1000, job=2, power_max=10)]
+    engine = decision_battle(foes)
+    engine.destroy("0:1", "1:2", 2000, "测试")
+    assert engine.statuses.get("1:2", "决战之敌") is not None
+    assert engine.statuses.get("1:3", "决战之敌") is None
+
+
+@pytest.mark.parametrize("kind,bonus", [("normal", 999000), ("ultimate", 1998000)])
+def test_lei_gets_fixed_damage_only_against_her_marked_enemy(kind, bonus):
+    foes = [make_unit(1, 2, 0, hp=10 ** 8, job=4, power_max=20),
+            make_unit(1, 3, 1, hp=10 ** 8, job=2, power_max=10)]
+    engine = decision_battle(foes)
+    plain = decision_battle(foes, handlers=False)
+    assert action_damage(engine, "0:1", kind, "1:2") == \
+        action_damage(plain, "0:1", kind, "1:2") + bonus
+    engine_other = decision_battle(foes)
+    plain_other = decision_battle(foes, handlers=False)
+    assert action_damage(engine_other, "0:1", kind, "1:3") == \
+        action_damage(plain_other, "0:1", kind, "1:3")
+
+
+def test_fixed_damage_expires_after_one_action():
+    foes = [make_unit(1, 2, 0, hp=10 ** 8, job=4, power_max=20),
+            make_unit(1, 3, 1, hp=10 ** 8, job=2, power_max=10)]
+    engine = decision_battle(foes)
+    plain = decision_battle(foes, handlers=False)
+    first = action_damage(engine, "0:1", "normal", "1:2")
+    first_plain = action_damage(plain, "0:1", "normal", "1:2")
+    assert first == first_plain + 999000
+    assert not engine.statuses.has("0:1", "固伤提升")
+    second = action_damage(engine, "0:1", "normal", "1:3")
+    second_plain = action_damage(plain, "0:1", "normal", "1:3")
+    assert second == second_plain
 
 
 def test_ultimate_sequence_and_round_reset():
@@ -67,8 +179,8 @@ def test_settled_vigour_after_normal_and_ultimate(kind, expected):
         assert engine.peek_extra() == (None, None)
     messages = [item["message"] for item in engine.unsupported_list]
     assert len(messages) == len(set(messages))
-    for text in ("暴击蓄力", "决战之敌"):
-        assert any(text in message for message in messages)
+    assert any("暴击蓄力" in message for message in messages)
+    assert not any("决战之敌" in message for message in messages)
 
 
 def test_combo_not_stacked_in_continuous_action():

@@ -11,17 +11,22 @@
 
 已实现：普攻、超杀出手结算后 50 气势；有龙尊权能时首超杀 3 战意、第三次及以后连击、
 战神领域每位精灵每大回合至多 1 战意、前 3 大回合累积战神不息；按不息点数
-追加大回合末基础完整回合；战意兑换诏令及狂潮，所有完整回合结束钩子后再判狂潮。
-未实现：龙尊觉醒按极限战力选人；决战之敌职业与极限战力选人及攻击该目标
-前固伤提升（出手前 ctx 无实际攻击目标，受击时伤害已预测）；第二次超杀
-暴击蓄力（API 无暴击加成，判定器只读面板）。
+追加大回合末基础完整回合；战意兑换诏令及狂潮，所有完整回合结束钩子后再判狂潮；
+开战按神盾、神平衡、神攻、神速及极限战力选择决战之敌，攻击带有本雷标记的目标前
+获得持续 1 次出手的固伤提升·3000。
+未实现：龙尊觉醒按极限战力选人；第二次超杀暴击蓄力（API 无暴击加成，判定器只读面板）。
 假定（待验证）：战神不息追加队尾的时序沿用雷试点；阵亡时诏令门槛 10 并以 100% 基础生命值复活（000551 敌方雷：记录 21 阵亡、记录 38 以 3668530 出手）；
-强制回合不跨大回合保留；雷阵亡期间战神领域照常累积、战神不息照常累积、阵亡时不追加回合（000551 第 2 大回合队列实测）；普攻的基础气势由引擎按灵初被动不加。
+强制回合不跨大回合保留；雷阵亡期间战神领域照常累积、战神不息照常累积、阵亡时不追加回合（000551 第 2 大回合队列实测）；
+组内有单位缺极限战力时按格子顺序选择；多目标出手只要目标包含本雷标记的决战之敌就获得固伤提升；决战之敌阵亡后不重新选人；普攻的基础气势由引擎按灵初被动不加。
 狂潮经过诏令与通灵的立即回合后保留、随后己方常规回合出手已用 1 场时序验证。
 灵初被动由词条库插件负责；攻击骨架由技能配置负责。
 """
+from ..jobs import base_job
+from ..status import Status
+
 SOURCE = "处理器 殛战神女 race6986"
 RACE_IDS = (6986, 7433)
+_JOB_PRIORITY = {"神盾": 0, "神平衡": 1, "神攻": 2, "神速": 3}
 
 
 def register(api):
@@ -34,9 +39,22 @@ def register(api):
 
 
 def on_start(api, ctx):
-    for item in ("[龙尊觉醒]按极限战力选人", "[决战之敌]选人及攻击该目标前[固伤提升·3000]",
-                 "第二次超杀[暴击蓄力·100%]"):
+    for item in ("[龙尊觉醒]按极限战力选人", "第二次超杀[暴击蓄力·100%]"):
         api.unsupported("殛战神女：%s 未实现" % item, SOURCE)
+    owner = ctx["owner"]
+    enemies = api.units(team=1 - owner.team, alive=True)
+    if not enemies:
+        return
+    priority = min(_JOB_PRIORITY.get(base_job(unit.spec.get("job")), len(_JOB_PRIORITY))
+                   for unit in enemies)
+    candidates = [unit for unit in enemies
+                  if _JOB_PRIORITY.get(base_job(unit.spec.get("job")), len(_JOB_PRIORITY)) == priority]
+    missing_power = [unit for unit in candidates if _power_max(unit) is None]
+    if missing_power:
+        target = min(candidates, key=lambda unit: (unit.slot, unit.uid))
+    else:
+        target = min(candidates, key=lambda unit: (-_power_max(unit), unit.slot, unit.uid))
+    api.add_status(target.uid, Status("决战之敌", SOURCE, params={"owner": owner.uid}), SOURCE)
 
 
 def on_round_start(api, ctx):
@@ -52,6 +70,14 @@ def on_round_start(api, ctx):
 
 def on_before_action(api, ctx):
     owner, actor = ctx["owner"], ctx["actor"]
+    if actor is None or actor.uid != owner.uid:
+        return
+    for target_uid in api.current_targets:
+        if any(status.params.get("owner") == owner.uid
+               for status in api.statuses(target_uid, "决战之敌")):
+            api.add_status(owner.uid, Status("固伤提升", SOURCE, duration={"unit": "出手", "left": 1},
+                                             params={"value": 3000}), SOURCE)
+            break
     if actor is None or actor.uid != owner.uid or api.current_kind != "ultimate":
         return
     if not api.has_status(owner.uid, "龙尊权能"):
@@ -108,3 +134,10 @@ def on_turn_end_after(api, ctx):
         return
     api.add_counter(owner.uid, "战斗狂潮", -1, SOURCE)
     api.force_next_turn(owner.team, SOURCE)
+
+
+def _power_max(unit):
+    value = unit.spec.get("power_max")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    return None
