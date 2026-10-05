@@ -4,6 +4,7 @@ import pytest
 from aoqi_sim.clauses import translate, translate_partial
 from aoqi_sim.assemble import assemble_unit
 from aoqi_sim.engine import Engine
+from aoqi_sim.effects import PluginError, validate_effect
 from aoqi_sim.plugins import load_plugin
 from tests.sim.simbuild import make_input, make_unit
 
@@ -205,6 +206,7 @@ def test_partial_translation_keeps_known_parts():
 
 @pytest.mark.parametrize("clause", [
     "出手后，获得[连击]，获得[暴击蓄力·50%]（可触发3次）",                    # 丢掉的部分带次数限制
+    "出手后，获得[连击]，获得[暴击蓄力·50%]（仅触发3次）",                    # 新写法同样不能把限制移给已翻译片段
     "出手后，获得[暴击蓄力·50%]",                                             # 没有可翻译的部分
 ])
 def test_partial_translation_rejects_whole(clause):
@@ -340,3 +342,148 @@ def test_trailing_duration_applies_to_status_before_untranslatable_one():
     effect = plugin["triggers"][0]["do"][0]
     assert effect["name"] == "暴伤提升" and effect["duration"] == {"unit": "出手", "left": 1}
     assert leftovers == ["[无视格挡]（持续1次完整出手）"]
+
+
+def test_trigger_limits_include_only_and_all_effects_forms():
+    trigger = only(tr("出手后，令自身获得自身80%基础生命值上限的灵盾值（仅触发1次）"))
+    assert trigger["limit"] == {"per_battle": 1}
+
+    for prefix in ("所有效果", "上述所有效果"):
+        trigger = only(tr("出手后，获得[免疫]（持续1次受击；%s仅触发2次）" % prefix))
+        assert trigger["limit"] == {"per_battle": 2}
+        assert trigger["do"][0]["duration"] == {"unit": "受击", "left": 1}
+
+    trigger = only(tr("出手后，获得[免疫]（每个大回合仅触发2次）"))
+    assert trigger["limit"] == {"per_round": 2}
+
+
+def test_per_affected_spirit_trigger_limit_stays_unrecognized():
+    clause = "己阵与敌阵精灵死亡后，令灵初正理获得1点[轮回灵力]（每位精灵仅触发1次）"
+    plugin, rest = translate_partial(clause, "legend", "子句:1:legend:1")
+    assert plugin is None or rest
+
+
+def test_unrecognized_status_is_not_accepted_with_new_trigger_limit():
+    clause = "出手前，获得[广域打击·1]（持续1次出手，仅触发1次）"
+    assert translate_partial(clause, "ultimate", "子句:1:ultimate:1") == (None, [clause])
+
+
+def test_contract_summon_prefix_is_normalized_for_translate_and_partial():
+    clause = "若携带契约精灵，则在进入战斗时召唤契约精灵，并令自身的契约精灵获得[免疫]（持续1次受击）"
+    plugin = translate(clause, "legend", "子句:1:legend:1")
+    assert plugin is not None
+    trigger = only(plugin)
+    assert trigger["when"] == "开战"
+    assert trigger["if"] == {"owner.has_contract": True}
+    assert trigger["target"] == "自身契约精灵"
+    assert trigger["do"][0]["duration"] == {"unit": "受击", "left": 1}
+
+    clause = "若携带契约精灵，则在进入战斗时召唤契约精灵，并令自身的契约精灵获得[受伤降低·30%]"
+    plugin, rest = translate_partial(clause, "legend", "子句:1:legend:2")
+    assert plugin is not None and rest == []
+    trigger = only(plugin)
+    assert trigger["when"] == "开战"
+    assert trigger["if"] == {"owner.has_contract": True}
+    assert trigger["do"][0]["params"] == {"value": 0.3}
+
+
+def test_contract_summon_prefix_supports_permanent_and_multiple_effects():
+    clause = "若携带契约精灵，则在进入战斗时召唤契约精灵，并令自身的契约精灵永久获得[固伤提升·1200]"
+    plugin, rest = translate_partial(clause, "legend", "子句:1:legend:3")
+    assert plugin is not None and rest == []
+    trigger = only(plugin)
+    assert trigger["when"] == "开战" and trigger["if"] == {"owner.has_contract": True}
+    assert trigger["do"][0]["name"] == "固伤提升"
+    assert trigger["do"][0]["params"] == {"value": 1200.0}
+    assert "duration" not in trigger["do"][0]
+
+    clause = ("若携带契约精灵，则在进入战斗时召唤契约精灵，并令自身与自身的神平衡或神盾契约精灵"
+              "获得[固伤降低·2000]，令自身的神速或神攻契约精灵获得[全伤提升·2000]")
+    plugin, rest = translate_partial(clause, "legend", "子句:1:legend:4")
+    assert plugin is not None and rest == []
+    assert len(plugin["triggers"]) == 2
+    assert all(trigger["when"] == "开战" for trigger in plugin["triggers"])
+    assert all(trigger["if"] == {"owner.has_contract": True} for trigger in plugin["triggers"])
+
+
+@pytest.mark.parametrize("source", ["normal", "ultimate", "legend"])
+def test_contract_summon_only_clause_is_registered_as_engine_managed(source):
+    clause = "若携带契约精灵，则在进入战斗时召唤契约精灵"
+    unit = make_unit(0, 1, 0)
+    legend = clause if source == "legend" else ""
+    if source != "legend":
+        unit["skills"][source]["clauses"] = [clause]
+
+    result = assemble_unit(unit, legend, set(), ())
+
+    assert result["clauses"] == []
+    assert not any(isinstance(item, dict) and item.get("id", "").startswith("子句:")
+                   for item in unit["plugins"])
+
+
+def test_strength_power_upgrade_annotation_requires_a_duration():
+    trigger = only(tr("进入战斗时，获得[战略闪避]（持续1个大回合；可消耗440点[强化之力]强化至永久生效）",
+                      "legend"))
+    assert trigger["do"][0]["duration"] == {"unit": "大回合", "left": 1}
+    assert trigger["do"][0]["upgrade"] == {"kind": "强化之力", "value": 440}
+
+    assert tr("进入战斗时，获得[战略闪避]（可消耗440点[强化之力]强化至永久生效）",
+              "legend") is None
+    assert tr("出手后，获得400点[格挡之力]（可消耗440点[强化之力]强化至永久生效）") is None
+
+
+@pytest.mark.parametrize("upgrade", [
+    {}, {"kind": "抵抗之力", "value": 1}, {"kind": "强化之力", "value": 0},
+    {"kind": "强化之力", "value": 1.5}, {"kind": "强化之力", "value": True},
+    {"kind": "强化之力", "value": 1, "extra": 0},
+])
+def test_status_upgrade_validation_rejects_invalid_values(upgrade):
+    with pytest.raises(PluginError):
+        validate_effect({"effect": "加状态", "name": "战略闪避", "duration": {"unit": "大回合", "left": 1},
+                         "upgrade": upgrade}, "测试")
+
+
+def test_status_upgrade_validation_requires_duration_and_status_effect():
+    with pytest.raises(PluginError):
+        validate_effect({"effect": "加状态", "name": "战略闪避",
+                         "upgrade": {"kind": "强化之力", "value": 440}}, "测试")
+    with pytest.raises(PluginError):
+        validate_effect({"effect": "改气势", "value": 1,
+                         "upgrade": {"kind": "强化之力", "value": 440}}, "测试")
+
+
+@pytest.mark.parametrize("pool,expected_duration,expected_left", [
+    (440, None, 0), (439, {"unit": "大回合", "left": 1}, 439),
+])
+def test_strength_power_upgrade_makes_status_permanent_when_paid(pool, expected_duration, expected_left):
+    plugin = tr("进入战斗时，获得[战略闪避]（持续1个大回合；可消耗440点[强化之力]强化至永久生效）",
+                "legend")
+    unit = make_unit(0, 1, 0, plugins=[{"id": plugin["id"], "plugin": plugin}])
+    unit["panel"]["强化之力"] = pool
+    engine = Engine(make_input([unit, make_unit(1, 2, 0)]), {}, handlers={}, scene_handlers={})
+
+    engine.begin()
+
+    status = engine.statuses.get("0:1", "战略闪避")
+    assert status is not None
+    assert status.duration == expected_duration
+    assert engine.powers[("0:1", "强化之力")] == expected_left
+
+
+def test_status_cost_is_paid_before_permanent_upgrade():
+    plugin = {"id": "子句:1:legend:1", "name": "子句", "status": "待验证", "triggers": [
+        {"when": "开战", "target": "自身", "do": [{
+            "effect": "加状态", "name": "战略闪避", "duration": {"unit": "大回合", "left": 1},
+            "cost": {"kind": "强化之力", "value": 100},
+            "upgrade": {"kind": "强化之力", "value": 440},
+        }]}
+    ]}
+    unit = make_unit(0, 1, 0, plugins=[{"id": plugin["id"], "plugin": plugin}])
+    unit["panel"]["强化之力"] = 539
+    engine = Engine(make_input([unit, make_unit(1, 2, 0)]), {}, handlers={}, scene_handlers={})
+
+    engine.begin()
+
+    status = engine.statuses.get("0:1", "战略闪避")
+    assert status is not None and status.duration == {"unit": "大回合", "left": 1}
+    assert engine.powers[("0:1", "强化之力")] == 439

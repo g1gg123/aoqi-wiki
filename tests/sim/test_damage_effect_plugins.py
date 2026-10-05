@@ -208,8 +208,8 @@ def test_official_clause_coverage_count_matches_reported_unmodeled_count():
         result = assemble_unit(unit, legend_desc, library, ())
         unmodeled += bool(result["clauses"])
     assert len(data["clauses"]) == 81
-    # 46 → 45：末尾括号的持续时间共用给前面的状态后，阿洛伊斯超杀「获得[伤害提升·50%]与[受伤降低·50%]（持续6个己阵完整回合）」可以翻译
-    assert unmodeled == 45
+    # 46 → 45：末尾持续时间共用；本批次再翻译 5 条契约精灵后续效果与 1 条「上述所有效果仅触发」句式
+    assert unmodeled == 39
 
 
 def test_enemy_same_row_condition_grants_damage_modifiers():

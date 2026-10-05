@@ -76,6 +76,7 @@ _STATUSES = {
     "免疫": (("正面",), None, None),
     "免疫之力": (("正面",), None, None),      # 玄皇「进入战斗时，获得800点[格挡之力]与[免疫之力]」
     "隐身": (("正面",), None, None),
+    "战略闪避": (("正面",), None, None),    # 闪避效果未实现（重放按战报判定），翻译用于强化之力消耗与状态判定
     "灵力枷锁": (("灵初", "负面"), None, None),
     "死亡复生": (("正面",), "hp_rate", "pct"),
     "逆克制不减伤": (("灵初", "正面"), None, None),
@@ -91,11 +92,13 @@ _DURATIONS = (
     (re.compile(r"^持续(\d+)个己阵完整回合$"), "完整回合", "己阵"),
     (re.compile(r"^持续(\d+)个敌阵完整回合$"), "完整回合", "敌阵"),
 )
-_LIMIT_WHOLE = re.compile(r"^上述(?:所有)?效果(.+)$")   # 「（上述所有效果每个大回合可触发3次）」限制整段子句
+_LIMIT_WHOLE = re.compile(r"^(?:上述(?:所有)?|所有)效果(.+)$")   # 限制整段子句
 _LIMIT_ROUND = re.compile(r"^每个大回合(?:可触发|仅触发)(\d+)次$")
-_LIMIT_BATTLE = re.compile(r"^可触发(\d+)次$")
+_LIMIT_BATTLE = re.compile(r"^(?:可触发|仅触发)(\d+)次$")
+_LIMIT_TEXT = re.compile(r"(?:可触发|仅触发)\d+次")
 _PERMANENT = "永久"
 _STRENGTHEN_ANY = re.compile(r"需消耗(?:目标)?(\d+)点\[强化之力\]，否则失效")
+_STRENGTHEN_UPGRADE = re.compile(r"可消耗(\d+)点\[强化之力\]强化至永久生效")
 _RESIST = re.compile(r"^目标可消耗(\d+)点\[抵抗之力\]令该效果无效$")
 _PAREN = re.compile(r"（([^（）]*)）")
 _PROB_INSTANT_ATTACK = re.compile(
@@ -145,11 +148,15 @@ def _split_top(text, seps):
 
 
 def _annotations(text):
-    """一段括号说明 → [(类别, 值)]；类别：duration / limit / cost / stack / permanent。"""
+    """一段括号说明 → [(类别, 值)]；类别：duration / limit / cost / upgrade / stack / permanent。"""
     out = []
     m = _STRENGTHEN_ANY.search(text)             # 「需消耗…，否则失效」本身带逗号，先整体取出
     if m is not None:
         out.append(("cost", {"kind": "强化之力", "value": int(m.group(1))}))
+        text = text[:m.start()] + text[m.end():]
+    m = _STRENGTHEN_UPGRADE.search(text)
+    if m is not None:
+        out.append(("upgrade", {"kind": "强化之力", "value": int(m.group(1))}))
         text = text[:m.start()] + text[m.end():]
     for item in re.split(r"[，；]", text):
         item = item.strip()
@@ -220,8 +227,12 @@ def _status_effect(name, arg, charges, notes, selector):
             effect["duration"] = duration
         elif kind_ == "cost":
             effect["cost"] = value
+        elif kind_ == "upgrade":
+            effect["upgrade"] = value
         elif kind_ == "stack":
             effect.pop("max_stacks")
+    if "upgrade" in effect and "duration" not in effect:
+        raise _Reject("强化至永久生效需要持续时间")
     return effect
 
 
@@ -566,46 +577,62 @@ def _translate_probability_instant(clause, source, plugin_id, origin, skill_id, 
     return True, plugin
 
 
+def _normalize_clause(clause, source):
+    """去掉契约精灵由引擎处理的召唤动作，保留携带契约精灵条件与后续效果。"""
+    if source != "legend":
+        return clause
+    match = re.match(r"^若携带契约精灵，则在进入战斗时召唤契约精灵，并(.+)$", clause.strip())
+    if match is None:
+        return clause
+    return "进入战斗时，若携带契约精灵，则" + match.group(1)
+
+
 def translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None):
     """能翻译的片段与宾语组成插件，不认识的留下：返回 (插件或 None, [未翻译的片段原文])。
 
     片段（逗号分隔）或并列宾语（与、和）不认识时单独留下，其余照常翻译；
     时机、整体条件或次数限制不明确时整条不翻译，返回 (None, [原文])。
     """
+    original_clause = clause
+    clause = _normalize_clause(clause, source)
     leftovers = []
     matched, plugin = _translate_probability_instant(
         clause, source, plugin_id, origin, skill_id, leftovers)
     if matched:
-        return (plugin, leftovers) if plugin is not None else (None, [clause])
+        if plugin is not None:
+            plugin["source"]["text"] = original_clause
+        return (plugin, leftovers) if plugin is not None else (None, [original_clause])
     if _WHOLE_CONDITIONS.search(_PAREN.sub("", clause)):
         leftovers = []
         try:
             plugin = _translate(clause, source, plugin_id, origin, skill_id, leftovers)
         except _Reject:
-            return None, [clause]
+            return None, [original_clause]
         # 剩下的片段里还有修饰其他片段的整体条件（概率、每…、根据…、直到…、期间…）时，
         # 已翻译的部分可能也受它约束，整条放弃；只有独立的「若…则…」分支可以单独留下。
         if any(_SCOPED_CONDITIONS.search(_PAREN.sub("", x)) for x in leftovers):
-            return None, [clause]
+            return None, [original_clause]
         if leftovers:
             plugin["note"] += "；部分翻译，未翻译：%s" % "；".join(leftovers)
+        plugin["source"]["text"] = original_clause
         return plugin, leftovers
     leftovers = []
     try:
         plugin = _translate(clause, source, plugin_id, origin, skill_id, leftovers)
     except _Reject:
-        return None, [clause]
-    if any("可触发" in x for x in leftovers):    # 未翻译部分的次数限制不能移给其他已翻译效果
+        return None, [original_clause]
+    if any(_LIMIT_TEXT.search(x) for x in leftovers):  # 未翻译部分的次数限制不能移给其他已翻译效果
         first_known = None
         for match in re.finditer(r"\[([^\]·]+)(?:·([^\]]+))?\]", clause):
             name = match.group(1)
             if name in _STATUSES or name in _EXTRA or name == "格挡之力":
                 first_known = match.start() if first_known is None else min(first_known, match.start())
-        limit_at = clause.find("可触发")
-        if first_known is None or limit_at > first_known:
-            return None, [clause]
+        limit_match = _LIMIT_TEXT.search(clause)
+        if first_known is None or (limit_match is not None and limit_match.start() > first_known):
+            return None, [original_clause]
     if leftovers:
         plugin["note"] += "；部分翻译，未翻译：%s" % "；".join(leftovers)
+    plugin["source"]["text"] = original_clause
     return plugin, leftovers
 
 
@@ -615,13 +642,19 @@ def translate(clause, source, plugin_id, origin=None, *, skill_id=None):
     source：normal / ultimate / legend，普攻与超杀的「出手前/出手后」只在对应技能出手时触发。
     skill_id：技能簿技能只按技能 ID 翻译出手时机，其他时机不翻译。
     """
+    original_clause = clause
+    clause = _normalize_clause(clause, source)
     matched, plugin = _translate_probability_instant(clause, source, plugin_id, origin, skill_id)
     if matched:
+        if plugin is not None:
+            plugin["source"]["text"] = original_clause
         return plugin
     try:
-        return _translate(clause, source, plugin_id, origin, skill_id)
+        plugin = _translate(clause, source, plugin_id, origin, skill_id)
     except _Reject:
         return None
+    plugin["source"]["text"] = original_clause
+    return plugin
 
 
 def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):

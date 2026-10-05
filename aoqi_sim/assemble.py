@@ -13,6 +13,11 @@ _BLOCK_POWER = re.compile(r"(\d+)点\[格挡之力\]")
 _SKILL_PREFIX = re.compile(r"^(?:普攻|超杀|天命)：")
 _LOG = logging.getLogger(__name__)
 
+# 契约关系与契约精灵单位来自战报和阵型，召唤动作由引擎处理，不生成插件或记入未建模清单。
+ENGINE_CLAUSES = (
+    re.compile(r"^若携带契约精灵，则在进入战斗时召唤契约精灵$"),
+)
+
 # 专属插件仅覆盖通用翻译器不能安全表达的少数句式；原文用于装配时精确去重。
 SPIRIT_PLUGINS = {
     6718: [("精灵:6718:尤列尔", "天命：首次出手前，若自身暴击率≥200%，则获得[暴伤提升·200%]（持续1次出手）")],
@@ -185,6 +190,9 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
 
     def take(label, source, n, clause):
         """能翻译的子句挂内联插件；有专属处理器的单位不翻译（处理器可能已实现同一句，避免重复生效）。"""
+        if source in ("normal", "ultimate", "legend") and any(
+                pattern.fullmatch(_clause_text(clause)) for pattern in ENGINE_CLAUSES):
+            return
         if not handled or translate_skills:
             if base_race == _LOVE_BASE and unit["skills"].get(source, {}).get("id") in _LOVE_SKILLS:
                 clause = _love_remainder(clause)

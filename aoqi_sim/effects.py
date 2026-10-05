@@ -36,6 +36,7 @@ IMPLEMENTED = {
     "毁灭伤害": {"value?": "number", "rate?": "number"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
+              "upgrade?": "upgrade",
               "panel_param?": "panel_param"},
     "移除状态": {"name": "str"},
     "加灵盾": {"value?": "number", "base_hp_rate?": "number"},
@@ -94,6 +95,8 @@ def validate_effect(d, where, declared=()):
             _check_value(d[key], kind, "%s.%s" % (where, key))
     if name in ("加灵盾", "回血") and ("value" in d) == ("base_hp_rate" in d):
         raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
+    if name == "加状态" and "upgrade" in d and "duration" not in d:
+        raise PluginError("%s：加状态带 upgrade 时必须提供 duration" % where)
     if name == "毁灭伤害" and ("value" in d) == ("rate" in d):
         raise PluginError("%s：毁灭伤害的 value 与 rate 必须且只能有一个" % where)
     if name == "随机增伤" and all(not _is_ref(d[k]) for k in ("min", "max")) and d["min"] > d["max"]:
@@ -157,6 +160,11 @@ def _check_value(v, kind, where):
                                and isinstance(v["value"], (int, float)) and not isinstance(v["value"], bool)
                                and v["value"] >= 0):
         raise PluginError("%s 应为 {kind: 强化之力/抵抗之力, value: 非负数值}" % where)
+    if kind == "upgrade" and not (isinstance(v, dict) and set(v) == {"kind", "value"}
+                                   and v["kind"] == "强化之力"
+                                   and isinstance(v["value"], int) and not isinstance(v["value"], bool)
+                                   and v["value"] >= 1):
+        raise PluginError("%s 应为 {kind: 强化之力, value: 正整数}" % where)
     if kind == "duration":
         left = v.get("left") if isinstance(v, dict) else None
         ok = (isinstance(v, dict) and set(v) == {"unit", "left"} and v["unit"] in DURATION_UNITS
@@ -231,6 +239,10 @@ def apply_effect(engine, effect, targets, ctx, source):
                 paid = engine.pay_power(uid, cost["kind"], cost["value"], source)
                 if paid != (cost["kind"] == "强化之力"):
                     continue
+            duration = effect.get("duration")
+            upgrade = effect.get("upgrade")
+            if upgrade is not None and engine.pay_power(uid, upgrade["kind"], upgrade["value"], source):
+                duration = None
             params = dict(effect.get("params") or {})
             panel_param = effect.get("panel_param")
             if panel_param is not None:
@@ -242,7 +254,7 @@ def apply_effect(engine, effect, targets, ctx, source):
                 params["value"] = math.floor(value * panel_param["factor"])
             engine.add_status(uid, Status(effect["name"], source, stacks=effect.get("stacks", 1),
                                           max_stacks=effect.get("max_stacks"), charges=effect.get("charges"),
-                                          duration=effect.get("duration"), tags=effect.get("tags") or (),
+                                          duration=duration, tags=effect.get("tags") or (),
                                           params=params), source)
     elif name == "移除状态":
         for uid in targets:
