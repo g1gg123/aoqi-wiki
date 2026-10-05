@@ -86,6 +86,7 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
             base = step(crit_factor)
             _append_crit_note(notes, rules, crit_bonus)
         if block:
+            # 格挡在暴击之后（精灵试用 trial-20：无限未来暴击打熊猫被格挡，872875；格挡在前会是 872874）
             block_factor = rules.get("block_factor", 0.5)
             base = step(block_factor)
             notes.append("格挡倍率为近似值")
