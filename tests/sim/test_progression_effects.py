@@ -67,18 +67,18 @@ def test_injected_judgment_takes_middle_of_random_range():
 
 
 def test_random_up_add_mode_merges_into_damage_up():
-    # 已有伤害提升 0.1，add 模式下随机增伤并入同一项：550 × (1 + 0.1 + 0.21) = 720.5 → 720
+    # 已有伤害提升 0.1，add 模式（旧算法）下随机增伤并入同一项：550 × (1 + 0.1 + 0.21) = 720.5 → 720
     eng = run(plugin("星神:弑戮无赦", [{"effect": "随机增伤", "min": 0.12, "max": 0.30},
-                                    {"effect": "伤害提升", "value": 0.1}]))
+                                    {"effect": "伤害提升", "value": 0.1}]),
+              rules={"random_up_mode": "add"})
     value, event = damage_of(eng, {"critical": False, "block": False})
     assert value == 720 and event["range"] == [671, 770]
 
 
 def test_random_up_mul_mode_is_separate_factor():
-    # mul 模式：550 × (1 + 0.1) × 1.21 = 732.05 → 732；区间 [677.6, 786.5]
+    # 默认 mul 模式：550 × (1 + 0.1) × 1.21 = 732.05 → 732；区间 [677.6, 786.5]
     eng = run(plugin("星神:弑戮无赦", [{"effect": "随机增伤", "min": 0.12, "max": 0.30},
-                                    {"effect": "伤害提升", "value": 0.1}]),
-              rules={"random_up_mode": "mul"})
+                                    {"effect": "伤害提升", "value": 0.1}]))
     value, event = damage_of(eng, {"critical": False, "block": False})
     assert value == 732 and event["range"] == [677, 786]
 
@@ -151,16 +151,25 @@ def test_random_up_effect_validation():
 def test_new_rules_and_status():
     rules = merge_rules({"crit_bonus_mode": "mul", "random_up_mode": "mul"})
     assert rules["crit_bonus_mode"] == "mul" and rules["random_up_mode"] == "mul"
-    assert merge_rules({})["crit_bonus_mode"] == "add" and merge_rules({})["random_up_mode"] == "add"
+    assert merge_rules({})["crit_bonus_mode"] == "add" and merge_rules({})["random_up_mode"] == "mul"
     for key, value in (("crit_bonus_mode", "x"), ("random_up_mode", "x")):
         with pytest.raises(Exception, match=key):
             merge_rules({key: value})
 
 
-def test_rule_status_marks_crit_bonus_partial_and_random_pending():
+def test_rule_status_marks_crit_bonus_and_random_verified():
     from aoqi_sim.rules import RULE_STATUS
 
-    assert RULE_STATUS["暴伤提升"].startswith("部分验证") and RULE_STATUS["随机增伤"].startswith("待验证")
+    assert RULE_STATUS["暴伤提升"].startswith("已验证") and RULE_STATUS["随机增伤"].startswith("已验证")
+
+
+def test_random_range_includes_break_extra():
+    # 破击率 0.01、倍率 100%：破击加伤 1100，不吃随机增伤；区间 [616, 715] 两端各加 1100
+    ours = make_unit(0, 1, 0, hp=10000, pa=600, ma=100, pd=100, md=100)
+    ours["panel"]["破击率"] = 0.01
+    eng = run(plugin("星神:弑戮无赦", [{"effect": "随机增伤", "min": 0.12, "max": 0.30}]), mine=ours)
+    value, event = damage_of(eng, {"critical": False, "block": False})
+    assert value == 665 + 1100 and event["range"] == [616 + 1100, 715 + 1100]
 
 
 # ---- 真实插件（plugins/ 目录）----

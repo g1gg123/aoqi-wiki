@@ -661,6 +661,9 @@ class Engine(object):
                 components["break_extra"] = (break_rate * multiplier * 100 * 1100
                                               if break_rate > 0 else 0)
         ran = self._random_range(a, t, stats_a[akey], defense, multiplier, j) if j["injected"] else None
+        if ran is not None and break_rate > 0:
+            # 区间两端与预测值同口径：破击加伤不吃随机增伤，两端都加上同一份
+            ran = [x + break_rate * multiplier * 100 * 1100 if x is not None else None for x in ran]
         return value, notes, kind, j, ran, components
 
     def _damage_components(self, a, t, multiplier, judgment, stats_a, stats_t, kind, random_up=None):
