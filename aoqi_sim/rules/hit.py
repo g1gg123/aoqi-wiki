@@ -37,12 +37,14 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
         def step(factor):
             return math.floor(base * factor)
 
+        if restraint != 1:
+            # 属性克制是攻防差之后的第一步（精灵试用 trial-18：末炎打诺雅 130 气势只有「开头」对得上，
+            # 白骑士打雷排除「增伤后」；trial-2 末炎打坎德尔排除「觉醒后」）
+            base = step(restraint)
+            notes.append("属性克制 ×%s" % restraint)
         if vigour != 1:
             base = step(vigour)
             notes.append("超杀气势加成 ×%s" % vigour)
-        if restraint != 1:
-            base = step(restraint)
-            notes.append("属性克制 ×%s" % restraint)
         if damage_up != 0:
             base = step(1 + damage_up)
         if zone_up != 1:

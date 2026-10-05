@@ -205,18 +205,19 @@ def test_hit_damage_staged_hero_up_after_awakening_before_multiplier():
     assert hit_damage(953947, 100000, 2, 0, 0, False, False, rules, hero_up=0.25, vigour=1.3)[0] == 2775326
 
 
-def test_hit_damage_rounds_damage_up_before_applying_restraint():
+def test_hit_damage_applies_restraint_first():
     value, notes = hit_damage(601, 100, 1.0, 0.001, 0, False, False, DEFAULT_RULES, restraint=1.5)
-    # 501 × 1.5 = 751.5，伤害提升乘区已先向下取整为 501。
+    # 克制是第一步：501 × 1.5 = 751.5 → 751，再 × 1.001 = 751.75 → 751。
     assert value == 751
     assert notes == ["逐乘区向下取整", "属性克制 ×1.5"]
 
 
-def test_hit_damage_applies_vigour_before_restraint_crit_and_block():
-    value, notes = hit_damage(1100, 100, 1.0, 0, 0, False, False, DEFAULT_RULES,
+def test_hit_damage_applies_restraint_before_vigour():
+    value, notes = hit_damage(1103, 100, 1.0, 0, 0, False, False, DEFAULT_RULES,
                               restraint=1.5, vigour=1.3)
-    assert value == 1950
-    assert notes == ["逐乘区向下取整", "超杀气势加成 ×1.3", "属性克制 ×1.5"]
+    # 1003 × 1.5 = 1504.5 → 1504，× 1.3 = 1955.2 → 1955；先乘气势会得到 1303 × 1.5 = 1954.5 → 1954。
+    assert value == 1955
+    assert notes == ["逐乘区向下取整", "属性克制 ×1.5", "超杀气势加成 ×1.3"]
 
 
 @pytest.mark.parametrize("key,value", [
