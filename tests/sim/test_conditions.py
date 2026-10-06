@@ -6,7 +6,7 @@ import pytest
 
 from aoqi_sim.effects import PluginError, validate_effect
 from aoqi_sim.engine import Engine
-from aoqi_sim.plugins import load_plugin
+from aoqi_sim.plugins import load_plugin, matches
 from aoqi_sim.rules.judge import _p
 from tests.sim.simbuild import make_input, make_unit
 
@@ -325,3 +325,32 @@ def test_rule_status_entry():
     from aoqi_sim.rules import RULE_STATUS
 
     assert RULE_STATUS["条件修正"] == "文档确认（官方星灵文字），叠加与上限待验证"
+
+
+@pytest.mark.parametrize("coefficient,expected", [(1.5, 1), (0.5, 0), (1.0, 0)])
+def test_target_restrained_condition_uses_raw_restraint_for_hit_context(coefficient, expected):
+    plugin = load_plugin({"id": "restrained", "name": "克制目标条件", "status": "待验证", "triggers": [
+        {"when": "受击后", "if": {"target.restrained": True}, "target": "自身", "do": [
+            {"effect": "改阵营资源", "resource": "通灵之魂", "value": 1, "side": "己阵"}]}
+    ]})
+    actor = make_unit(0, 1, 0, plugins=["restrained"])
+    target = make_unit(1, 2, 0)
+    actor["element"], target["element"] = "21", "22"
+    table = {"coeffs": {"21": {"22": coefficient}}, "weak": 0.8, "strong": 1.2}
+    engine = Engine(make_input([actor, target], restraint=table), {"restrained": plugin},
+                    handlers={}, scene_handlers={})
+    engine.begin()
+
+    engine.fire("受击后", actor=engine.units["0:1"], target=engine.units["1:2"], event_damage=10)
+
+    assert engine.resources[0].get("通灵之魂", {"value": 0})["value"] == expected
+    assert not matches({"target.restrained": True}, {})
+
+
+@pytest.mark.parametrize("value", [False, 1, "true"])
+def test_target_restrained_condition_only_accepts_true(value):
+    with pytest.raises(PluginError, match="target.restrained"):
+        load_plugin({"id": "restrained", "name": "克制目标条件", "status": "待验证", "triggers": [
+            {"when": "受击后", "if": {"target.restrained": value}, "target": "自身",
+             "do": [{"effect": "改阵营资源", "resource": "通灵之魂", "value": 1, "side": "己阵"}]}
+        ]})

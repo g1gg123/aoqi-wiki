@@ -17,7 +17,8 @@ CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn
           ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"),
           # 保留报告项：ashp 恒为 0 且不是灵盾余额，不能据此判断伤害是否被截断。
           ("damage_lower", "伤害下限（截断样本）"), ("vigour", "气势"),
-          ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"))
+          ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"),
+          ("psychic_soul", "通灵之魂"))
 MAX_DIFFS = 20
 
 
@@ -203,6 +204,29 @@ def _close_shield_window(eng, window, check):
         check.check(exp == got, dict(ctx, unit=uid), exp, got)
 
 
+def _close_psychic_soul_window(eng, window, check, actions, buffers, stop):
+    """逐技能记录对账引擎在记录窗口内发出的通灵之魂资源变化。"""
+    if window is None:
+        return
+    rec, position, start, ctx = window
+    for team, values in buffers.items():
+        predicted = 0
+        for event in eng.log[start:stop]:
+            if (event.get("type") != "阵营资源" or event.get("resource") != "通灵之魂"
+                    or event.get("team") != team or event.get("source") == "通灵消耗"):
+                continue
+            before, after = _num(event.get("before")), _num(event.get("after"))
+            if before is not None and after is not None:
+                predicted += after - before
+        if predicted == 0:
+            continue
+        actual = _psychic_soul_actual(actions, position, values["pbid"], values.get("mp"))
+        if actual is None:
+            check.skip("战报通灵之魂变化不可知")
+            continue
+        check.check(actual == predicted, dict(ctx, team=team), actual, predicted)
+
+
 def _sp_first(team_speeds):
     total = {}
     for s in team_speeds or []:
@@ -215,6 +239,11 @@ def _sp_first(team_speeds):
 
 def _psychic_buffer_ids(battle):
     """{阵营 id: 玩家层通灵 buffer id}；战报原始 or.team[].players[].ppbf.pbid 里的值（研究第 1 节）。"""
+    return {team_id: values["pbid"] for team_id, values in _psychic_buffer_values(battle).items()}
+
+
+def _psychic_buffer_values(battle):
+    """{阵营 id: {pbid, mp, cp}}；读取玩家层通灵资源初值与显示上限。"""
     out = {}
     raw = (battle.get("raw") or {}).get("or") or {}
     for team in raw.get("team") or []:
@@ -223,10 +252,40 @@ def _psychic_buffer_ids(battle):
         for player in team.get("players") or []:
             if not isinstance(player, dict):
                 continue
-            buffer = (player.get("ppbf") or {}).get("pbid")
-            if isinstance(buffer, int) and not isinstance(buffer, bool):
-                out.setdefault(team.get("id"), buffer)
+            buffer = player.get("ppbf") or {}
+            pbid = buffer.get("pbid")
+            if isinstance(pbid, int) and not isinstance(pbid, bool):
+                out.setdefault(team.get("id"), {"pbid": pbid, "mp": buffer.get("mp"),
+                                                  "cp": buffer.get("cp")})
     return out
+
+
+def _psychic_soul_entries(rec, pbid):
+    """记录中属于该阵营的 t=4 通灵之魂变化。"""
+    return [(change.get("raw") or {}) for change in rec.get("changes") or []
+            if (change.get("raw") or {}).get("t") == 4
+            and (change.get("raw") or {}).get("pbid") == pbid]
+
+
+def _psychic_soul_actual(actions, position, pbid, mp):
+    """按战报 t=4 变化计算该技能记录的通灵之魂变化；不可知时返回 None。"""
+    entries = _psychic_soul_entries(actions[position], pbid)
+    if not entries:
+        return 0
+    before = _num(entries[0].get("prob"))
+    if before is None:
+        return None
+    after = None
+    for later in actions[position + 1:]:
+        following = _psychic_soul_entries(later, pbid)
+        if following:
+            after = _num(following[0].get("prob"))
+            break
+    if after is None:
+        after = _num(entries[-1].get("proa"))
+        if after is None or (mp is not None and after == _num(mp)):
+            return None
+    return after - before
 
 
 def _psychic_consumed(rec):
@@ -283,6 +342,9 @@ def _fire_psychic(eng, event, psychic_log, diagnostics, where):
         diagnostics.append("%s：通灵师 %s 不在输入中，这次通灵不触发效果" % (where, uid))
         return
     eng.unit_counters[(uid, "通灵次数")] += 1      # 先计数：本次「通灵」时机里 owner.psychic_nth 已含本次
+    current = eng.resources.get(team, {}).get("通灵之魂", {}).get("value", 0)
+    if current:
+        eng.change_resource(team, "通灵之魂", -current, "通灵消耗")
     eng.fire("通灵", actor=eng.units[uid], target=None, event_team=team)
     event_log = {"type": "通灵", "unit": uid, "team": team,
                  "consumed": event["consumed"], "nth": event["nth"]}
@@ -315,10 +377,17 @@ def replay(battle_input, battle, plugins, handlers=None):
     eng.block_observer = observe_block
     unexplained, diagnostics, damage_samples = [], [], []
     psychics = psychic_events(battle)
+    actions = battle.get("actions") or []
+    psychic_buffers = _psychic_buffer_values(battle)
     psychic_log = []
     current_round, turns, prev_side, window = None, {}, None, None
+    for team_id, values in psychic_buffers.items():
+        cp = _num(values.get("cp"))
+        if cp is not None:
+            eng.resources.setdefault(team_id, {})["通灵之魂"] = {"value": cp, "max": None}
     eng.begin()
-    for rec in battle.get("actions") or []:
+    psychic_soul_window = None
+    for position, rec in enumerate(actions):
         where = "第 %s 条记录" % rec.get("index")
         if rec.get("kind") == "representer_event":
             if window is not None:               # 代表事件（如通灵触发）的灵盾获得并入上一条技能记录的窗口
@@ -394,6 +463,11 @@ def replay(battle_input, battle, plugins, handlers=None):
                 eng.queue.turns[team] = turn
         _close_shield_window(eng, window, checks["shield"])
         window = None
+        # 与灵盾同口径：战报把完整回合结束的变化记在结束该回合的那条记录里，引擎在处理下一条记录时才触发回合末，
+        # 所以上一条记录的窗口在这里（回合末处理之后）关闭，本条窗口从这里开始
+        _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],
+                                   actions, psychic_buffers, len(eng.log))
+        psychic_soul_window = (rec, position, len(eng.log), dict(ctx))
         pred_extra = eng.peek_extra()[0]
         if extra_turn_first:
             checks["extra_action"].skip("额外完整回合首次出手")
@@ -571,6 +645,8 @@ def replay(battle_input, battle, plugins, handlers=None):
         if after is not None:
             eng.queue.restore(after, eng.queue.last_side)
     _close_shield_window(eng, window, checks["shield"])
+    _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],
+                               actions, psychic_buffers, len(eng.log))
     return {"status": "诊断（对照模式）", "battle_id": battle.get("battle_id"),
             "checks": [checks[k].result() for k, _ in CHECKS],
             "damage_samples": damage_samples,

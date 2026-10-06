@@ -1364,7 +1364,7 @@ class Engine(object):
                        "params": params, "round": self.round, "kind": self.current_kind,
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
                        "unit_counters": self.unit_counters,
-                       "scene": self.input["scene"], "event_damage": event_damage}
+                       "scene": self.input["scene"], "event_damage": event_damage, "engine": self}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing:
                         continue

@@ -26,6 +26,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "owner.status_stacks_gte",
               "owner.actions_round_gte",
               "owner.psychic_nth",
+              "target.restrained",
               "scene.pvp")
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
 STATUSES = ("文档确认", "实战验证", "待验证")
@@ -120,6 +121,8 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 owner.team_sex_count_gte 应为 {sex: 女或男, count: 正整数}" % where)
         if key == "event.damage_positive" and value is not True:
             raise PluginError("%s：条件 event.damage_positive 只能写 true" % where)
+        if key == "target.restrained" and value is not True:
+            raise PluginError("%s：条件 target.restrained 只能写 true" % where)
         if key == "skill.kind" and value not in ("normal", "ultimate"):
             raise PluginError("%s：条件 skill.kind 应为 normal 或 ultimate" % where)
         if key.endswith(".side") and value not in ("己阵", "敌阵"):
@@ -208,6 +211,13 @@ def side_of(unit_team, binding_team):
 
 def matches(cond, ctx, report_unsupported=None):
     for key, want in cond.items():
+        if key == "target.restrained":
+            actor, target, engine = ctx.get("actor"), ctx.get("target"), ctx.get("engine")
+            if actor is None or target is None or engine is None:
+                return False
+            if engine.restraint_coef(actor, target, report=False, raw=True) <= 1:
+                return False
+            continue
         if key == "owner.actions_round_gte":
             owner, counters = ctx.get("owner"), ctx.get("unit_counters")
             if owner is None or counters is None:

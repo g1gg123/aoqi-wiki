@@ -487,3 +487,74 @@ def test_status_cost_is_paid_before_permanent_upgrade():
     status = engine.statuses.get("0:1", "战略闪避")
     assert status is not None and status.duration == {"unit": "大回合", "left": 1}
     assert engine.powers[("0:1", "强化之力")] == 439
+
+
+def test_psychic_soul_reduction_and_gain_clauses():
+    trigger = only(tr("出手后，降低敌阵4点通灵之魂"))
+    assert trigger["when"] == "出手结算后"
+    assert trigger["if"] == {"actor.is_owner": True, "skill.kind": "ultimate"}
+    assert trigger["target"] == "自身"
+    assert trigger["do"] == [{"effect": "改阵营资源", "resource": "通灵之魂", "value": -4, "side": "敌阵"}]
+
+    trigger = only(tr("攻击属性克制的目标后，降低敌阵1点通灵之魂", "legend"))
+    assert trigger["when"] == "受击后"
+    assert trigger["if"] == {"actor.is_owner": True, "target.restrained": True}
+    assert trigger["target"] == "自身"
+    assert trigger["do"][0]["value"] == -1 and trigger["do"][0]["side"] == "敌阵"
+
+    trigger = only(tr("出手后，吸收敌阵2点通灵之魂"))
+    assert trigger["target"] == "自身"
+    assert trigger["do"] == [
+        {"effect": "改阵营资源", "resource": "通灵之魂", "value": -2, "side": "敌阵"},
+        {"effect": "改阵营资源", "resource": "通灵之魂", "value": 2, "side": "己阵"},
+    ]
+
+    trigger = only(tr("出手后，降低敌阵1点通灵之魂、获得2点通灵之魂"))
+    assert [effect["value"] for effect in trigger["do"]] == [-1, 2]
+    assert [effect["side"] for effect in trigger["do"]] == ["敌阵", "己阵"]
+
+    trigger = only(tr("受到伤害后，获得2点通灵之魂（可触发3次）", "legend"))
+    assert trigger["when"] == "受击后"
+    assert trigger["if"] == {"target.is_owner": True, "event.damage_positive": True}
+    assert trigger["limit"] == {"per_battle": 3}
+    assert trigger["do"] == [{"effect": "改阵营资源", "resource": "通灵之魂", "value": 2, "side": "己阵"}]
+
+
+@pytest.mark.parametrize("clause", [
+    "出手后，获得自身50%基础生命值上限的灵盾值（可触发3次），获得4点通灵之魂",
+    "出手后，获得自身75%基础生命值上限的灵盾值（可触发3次），并降低敌阵3点通灵之魂",
+    "出手后，令自身获得自身50%基础生命值上限的灵盾值（可触发3次），并吸收敌阵2点通灵之魂",
+])
+def test_soul_actions_do_not_change_existing_mixed_trigger_limit_semantics(clause):
+    """只有灵盾写了「可触发3次」：限制是否也管通灵之魂不明确。整句翻译拒绝；部分翻译只翻带限制的灵盾，
+    通灵之魂片段留作未翻译（星宙超神·龙尊 7170 的「获得2点通灵之魂，令自身获得[免疫]（…可触发3次）」同理，
+    避免通灵之魂可翻译后整句被拒、覆盖倒退）。"""
+    assert translate(clause, "ultimate", "子句:0:ultimate:1") is None
+    plugin, rest = translate_partial(clause, "ultimate", "子句:0:ultimate:1")
+    load_plugin(plugin)
+    trigger = only(plugin)
+    assert trigger["limit"] == {"per_battle": 3}
+    assert [effect["effect"] for effect in trigger["do"]] == ["加灵盾"]
+    assert len(rest) == 1 and "通灵之魂" in rest[0]
+
+
+def test_incoming_attack_and_attack_after_conditions_stay_narrow():
+    for clause in (
+            "受到攻击后，若自身持有灵盾，降低敌阵1点通灵之魂",
+            "受到攻击后，若触发免疫，则获得2点通灵之魂（可触发2次）"):
+        plugin, rest = translate_partial(clause, "legend", "子句:0:legend:1")
+        assert plugin is None or rest
+
+    trigger = only(tr("受到攻击后，获得1点通灵之魂", "legend"))
+    assert trigger["when"] == "受击后"
+    assert trigger["if"] == {"target.is_owner": True}
+
+    plugin = tr("攻击后，获得1点通灵之魂", "ultimate")
+    trigger = only(plugin)
+    assert trigger["when"] == "受击后"
+    assert trigger["if"] == {"actor.is_owner": True, "skill.kind": "ultimate"}
+
+    plugin, rest = translate_partial(
+        "攻击后，令目标降低气势100点（目标可消耗165点[抵抗之力]令该效果无效；每个大回合仅触发1次）",
+        "legend", "子句:0:legend:2")
+    assert plugin is None or rest

@@ -180,7 +180,7 @@ def test_love_second_action_bonus_expires_and_round_resets(race, sid, kind):
     assert damages[1] == damages[0] * 2
     assert eng.counter(actor.uid, "本大回合出手次数") == 2
     assert any("第1次" in text for text in unmodeled[actor.uid]["clauses"])
-    assert any("通灵之魂" in text for text in unmodeled[actor.uid]["clauses"])
+    assert not any("通灵之魂" in text for text in unmodeled[actor.uid]["clauses"])
     assert not any("第2次及以上" in text for text in unmodeled[actor.uid]["clauses"])
     eng.begin_round(2)
     eng.execute(actor, kind, skill, targets=["1:2"], judgments=judgment)
@@ -228,7 +228,7 @@ def test_love_base_skill_book_second_action_bonus(sid, kind):
     assert second_damage == first * 2
     assert not any("第2次及以上" in text for text in unmodeled[actor.uid]["clauses"])
     assert any("第1次" in text for text in unmodeled[actor.uid]["clauses"])
-    assert any("通灵之魂" in text for text in unmodeled[actor.uid]["clauses"])
+    assert not any("通灵之魂" in text for text in unmodeled[actor.uid]["clauses"])
 
     eng.begin_round(2)
     eng.execute(actor, kind, skill, targets=["1:2"], judgments=judgment)

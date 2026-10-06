@@ -16,6 +16,10 @@ _TIMINGS = (
     (re.compile(r"^通灵后$"), "通灵"),
     (re.compile(r"^出手后$"), "出手结算后"),
     (re.compile(r"^出手前$"), "出手前"),
+    (re.compile(r"^受到攻击后$"), "受击后"),
+    (re.compile(r"^受到伤害后$"), "受击后"),
+    (re.compile(r"^攻击后$"), "受击后"),
+    (re.compile(r"^攻击属性克制的目标后$"), "受击后"),
     (re.compile(r"^首次受到伤害后$"), "受击后"),
     (re.compile(r"^完整回合结束后$"), "完整回合结束后"),
     (re.compile(r"^进入战斗时$"), "开战"),
@@ -49,6 +53,9 @@ _HEAL = re.compile(r"^恢复自身(\d+(?:\.\d+)?)%基础生命(?:值)?上限的�
 _SHIELD = re.compile(r"^(?:自身)?(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
 _DESTROY_RATE = re.compile(r"^令目标受到自身(\d+(?:\.\d+)?)%双攻最大值的毁灭伤害$")
 _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
+_PSYCHIC_SOUL_GAIN = re.compile(r"^(\d+)点通灵之魂$")
+_PSYCHIC_SOUL_LOSS = re.compile(r"^降低敌阵(\d+)点通灵之魂$")
+_PSYCHIC_SOUL_ABSORB = re.compile(r"^吸收敌阵(\d+)点通灵之魂$")
 _ENTRY = re.compile(r"^(?:(\d+)次)?\[([^\]·]+)(?:·([^\]]+))?\]$")
 # 「获得暴击率永久提升20%」：特殊属性提升有时不写方括号（究 927319 第 4 条），「永久」写在属性名之后
 _BARE_STAT = re.compile(r"^([\u4e00-\u9fa5]+?提升)(?:永久)?(\d+(?:\.\d+)?)%$")
@@ -297,6 +304,9 @@ def _object(obj, selector, notes):
     m = _VIGOUR.match(obj)
     if m:
         return {"effect": "改气势", "value": int(m.group(1) or m.group(2))}
+    m = _PSYCHIC_SOUL_GAIN.match(obj)
+    if m:
+        return {"effect": "改阵营资源", "resource": "通灵之魂", "value": int(m.group(1)), "side": "己阵"}
     m = _SHIELD.match(obj)
     if m and selector == "自身":
         return {"effect": "加灵盾", "base_hp_rate": float(m.group(1)) / 100}
@@ -308,6 +318,45 @@ def _segment(seg, timing, leftovers=None):
     seg = seg.strip()
     if seg.startswith("并"):
         seg = seg[1:]
+
+    def direct_psychic_action(text):
+        action = _PAREN.sub("", text).strip()
+        absorb = _PSYCHIC_SOUL_ABSORB.match(action)
+        reduction = _PSYCHIC_SOUL_LOSS.match(action)
+        if absorb is None and reduction is None:
+            return None
+        notes = []
+        for paren in _PAREN.findall(text):
+            notes.extend(_annotations(paren))
+        if any(kind != "limit" for kind, _ in notes):
+            raise _Reject("通灵之魂动作的说明")
+        if absorb is not None:
+            value = int(absorb.group(1))
+            effects = [
+                {"effect": "改阵营资源", "resource": "通灵之魂", "value": -value, "side": "敌阵"},
+                {"effect": "改阵营资源", "resource": "通灵之魂", "value": value, "side": "己阵"},
+            ]
+            return "自身", effects, [value for kind, value in notes if kind == "limit"]
+        if reduction is not None:
+            effect = {"effect": "改阵营资源", "resource": "通灵之魂",
+                      "value": -int(reduction.group(1)), "side": "敌阵"}
+            return "自身", [effect], [value for kind, value in notes if kind == "limit"]
+        return None
+
+    parallel = _split_top(seg, "、")
+    if len(parallel) > 1 and any(
+            _PSYCHIC_SOUL_ABSORB.match(_PAREN.sub("", part).strip())
+            or _PSYCHIC_SOUL_LOSS.match(_PAREN.sub("", part).strip()) for part in parallel):
+        parsed = [direct_psychic_action(part) or _segment(part, timing) for part in parallel]
+        selector = parsed[0][0]
+        if any(item[0] != selector for item in parsed):
+            raise _Reject("并列动作对象不一致")
+        return selector, [effect for _, effects, _ in parsed for effect in effects], \
+            [limit for _, _, limits in parsed for limit in limits]
+
+    direct = direct_psychic_action(seg)
+    if direct is not None:
+        return direct
     destroy_rate = _DESTROY_RATE.match(seg)
     if destroy_rate is not None:
         if timing != "出手结算后":
@@ -383,6 +432,8 @@ def _segment(seg, timing, leftovers=None):
         effects.append(effect)
     if not effects:
         raise _Reject("片段内没有可翻译的宾语")
+    if timing == "受击后" and any(effect.get("effect") == "额外出手" for effect in effects):
+        raise _Reject("受击时机不支持额外出手")
     if leftovers is not None:
         leftovers.extend(part_leftovers)
     # 片段末尾的括号说明属于片段内全部宾语（如「获得[A]与[B]（持续1个大回合）」）已随最后一个宾语处理；
@@ -736,6 +787,9 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
                     raise _Reject(head)
                 attack_jobs = [job for job in re.split(r"[或、]", m.group(1)) if job]
                 when, m = "出手前", None
+    if head == "攻击后" and "双攻最大值的毁灭伤害" in body:
+        # 已支持的毁灭伤害旧句式仍按出手结算时机处理；普通「攻击后」映射为受击后。
+        when, m = "出手结算后", None
     cond = {}
     if skill_id is not None and when not in ("出手前", "出手结算后"):
         raise _Reject("技能簿子句只支持出手时机")
@@ -749,6 +803,17 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
     if head == "首次受到伤害后":
         cond["target.is_owner"] = True
         cond["event.damage_positive"] = True
+    elif head == "受到攻击后":
+        cond["target.is_owner"] = True
+    elif head == "受到伤害后":
+        cond["target.is_owner"] = True
+        cond["event.damage_positive"] = True
+    elif head in ("攻击后", "攻击属性克制的目标后"):
+        cond["actor.is_owner"] = True
+        if source in ("normal", "ultimate"):
+            cond["skill.kind"] = source
+        if head == "攻击属性克制的目标后":
+            cond["target.restrained"] = True
     if complete_head:
         if complete_head.group(1):
             cond["actor.is_owner"] = True
@@ -766,7 +831,7 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
         return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
                 "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
                 "note": "由 aoqi_sim/clauses.py 自动翻译", "triggers": conditional}
-    limits, bare = [], 0
+    parts = []                                   # [(片段原文, 选择器, 积木, 次数限制)]
     for seg in _split_top(body, "，"):
         try:
             selector, effects, seg_limits = _segment(seg, when, leftovers)
@@ -775,14 +840,8 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
                 raise
             leftovers.append(seg.strip())
             continue
-        limits += seg_limits
-        bare += not seg_limits
-        if triggers and triggers[-1]["target"] == selector:
-            triggers[-1]["do"] += effects
-        else:
-            triggers.append({"when": when, "if": dict(cond), "target": selector, "do": effects})
-    if not triggers:
-        raise _Reject("没有动作")
+        parts.append((seg.strip(), selector, effects, seg_limits))
+    limits = [x for _, _, _, seg_limits in parts for x in seg_limits]
     unique = []
     whole = False
     for x in limits:
@@ -790,8 +849,20 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
         whole = whole or bool(x.pop("whole", False))
         if x not in unique:
             unique.append(x)
-    if whole:
-        bare = 0                                 # 「上述所有效果…」：限制本来就覆盖全部片段
+    bare = 0 if whole else sum(1 for _, _, _, seg_limits in parts if not seg_limits)
+    if len(unique) == 1 and bare and leftovers is not None:
+        # 只有部分片段写了次数限制，限制是否也管其他片段不明确：部分翻译时保守处理，
+        # 不带限制的片段退回为未翻译，带限制的照常翻译（不确定的范围宁可不建模）
+        leftovers.extend(seg for seg, _, _, seg_limits in parts if not seg_limits)
+        parts = [item for item in parts if item[3]]
+        bare = 0
+    for _, selector, effects, _ in parts:
+        if triggers and triggers[-1]["target"] == selector:
+            triggers[-1]["do"] += effects
+        else:
+            triggers.append({"when": when, "if": dict(cond), "target": selector, "do": effects})
+    if not triggers:
+        raise _Reject("没有动作")
     if len(unique) > 1 or (unique and bare):     # 只有部分片段写了次数限制：适用范围不明确
         raise _Reject("触发限制不一致")
     if unique:

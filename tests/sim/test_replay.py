@@ -567,3 +567,40 @@ def test_edict_frenzy_replay_keeps_own_regular_turn_after_psychic():
     assert (check["checked"], check["matched"]) == (6, 6)
     assert check["differences"] == []
     assert len([e for e in out["log"] if e.get("effect") == "强制下一回合"]) == 1
+
+
+@pytest.mark.parametrize("gain,matched", [(2, 1), (1, 0)])
+def test_replay_checks_psychic_soul_deltas_and_clears_on_psychic(gain, matched):
+    from aoqi_sim.clauses import translate
+
+    plugin = translate("出手后，获得%d点通灵之魂（可触发1次）" % gain, "normal", "子句:1:normal:1")
+    assert plugin is not None
+    actor = make_unit(0, 1, 0, plugins=[{"id": plugin["id"], "plugin": plugin}])
+    modeled = make_input([actor, make_unit(1, 2, 0, hp=1000000)])
+
+    skill = rec(1, (0, 1), 101, [((1, 2), 500, 999500)], turn=1)
+    skill["changes"] = [{"raw": {"t": 4, "pbid": 220481, "prob": 3, "proa": 5}}]
+    psychic = {"index": 2, "path": "$/fr/0/rl/2", "kind": "representer_event",
+               "execute_buffer_id": 220481, "source": {"team_id": 0, "fighter_id": 1},
+               "targets": [{"kind": "representer", "team_id": 0, "fighter_id": 1, "raw": {"tn": {}}}],
+               "changes": [{"raw": {"t": 4, "pbid": 220481, "prob": 5, "proa": 0, "isse": True}}],
+               "raw": {}}
+    psychic_skill = rec(3, (0, 1), 101, turn=2, regular=False)
+    report = battle([skill, psychic, psychic_skill])
+    report["raw"] = {"or": {"team": [
+        {"id": 0, "players": [{"ppbf": {"pbid": 220481, "mp": 14, "cp": 3}, "cts": []}]},
+        {"id": 1, "players": [{"cts": []}]},
+    ]}}
+
+    out = replay(modeled, report, {})
+
+    check = by_key(out)["psychic_soul"]
+    assert (check["checked"], check["matched"]) == (1, matched)
+    if not matched:
+        assert check["differences"][0]["expected"] == 2
+        assert check["differences"][0]["predicted"] == 1
+    assert any(e.get("type") == "阵营资源" and e.get("resource") == "通灵之魂"
+               and e.get("before") == 3 and e.get("after") == 3 + gain for e in out["log"])
+    assert any(e.get("type") == "阵营资源" and e.get("resource") == "通灵之魂"
+               and e.get("source") == "通灵消耗" and e.get("before") == 3 + gain and e.get("after") == 0
+               for e in out["log"])
