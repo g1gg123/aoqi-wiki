@@ -416,8 +416,7 @@ class Engine(object):
                 if self.units[uid].alive:
                     self.add_bonus(uid, "暴击率", 0.2, "flat", "暴击率阈值")
         for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
-            if u.team == side:
-                self._tick(u.uid, "完整回合")
+            self._tick(u.uid, "完整回合" if u.team == side else "对方完整回合")
         self.combo_used[side] = 0
         self.turn_actors[side].clear()
 
@@ -473,8 +472,22 @@ class Engine(object):
                 return True
         return False
 
+    def choose_kind(self, u, consume=True):
+        """按气势、回气储备与超杀封印决定本次出手的技能类别。"""
+        vigour = u.vigour
+        if self.statuses.has(u.uid, "回气储备") and u.vigour < 100:
+            vigour = 100
+            if consume:
+                self.change_vigour(u.uid, 100 - u.vigour, "回气储备")
+                self.consume_status(u.uid, "回气储备", "回气储备")
+        kind = choose_skill(vigour, u.spec["skills"], self.rules)
+        if kind == "ultimate" and self.statuses.has(u.uid, "超杀封印"):
+            kind = "normal"
+            self._emit({"type": "效果", "effect": "超杀封印", "unit": u.uid, "note": "只能释放普攻"})
+        return kind
+
     def _act(self, u, from_queue=False, extra=None):
-        kind = choose_skill(u.vigour, u.spec["skills"], self.rules)
+        kind = self.choose_kind(u)
         self.execute(u, kind, u.spec["skills"][kind], from_queue=from_queue, extra=extra)
 
     def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None,
@@ -1220,6 +1233,14 @@ class Engine(object):
         return False
 
     def add_status(self, uid, status, source):
+        if status.name.startswith("集中"):
+            team = self.units[uid].team
+            for ally in self.units.values():
+                if ally.team != team or ally.uid == uid:
+                    continue
+                for name in self.statuses.names(ally.uid):
+                    if name.startswith("集中"):
+                        self.remove_status(ally.uid, name, source)
         outcome, by = self.statuses.add(uid, status)
         self._emit({"type": "状态", "unit": uid, "name": status.name, "outcome": outcome, "by": by,
                     "source": source})

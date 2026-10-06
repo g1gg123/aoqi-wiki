@@ -87,6 +87,10 @@ _LOWER_BLOCK_POWER = re.compile(
     r"^令(目标|自身|%s)(?:降低|减少)(?:\[格挡之力\](\d+)点|(\d+)点\[格挡之力\])$" %
     "|".join(re.escape(subject) for subject, _ in _ENEMY_ROW_SUBJECTS))
 _LOWER_BLOCK_POWER_SELECTORS = dict(_ENEMY_ROW_SUBJECTS)
+_LOWER_VIGOUR = re.compile(
+    r"^令(目标|自身|%s)(?:降低|减少)气势(\d+)点$" %
+    "|".join(re.escape(subject) for subject, _ in _ENEMY_ROW_SUBJECTS))
+_LOWER_VIGOUR_SELECTORS = dict(_ENEMY_ROW_SUBJECTS)
 _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
 _PSYCHIC_SOUL_GAIN = re.compile(r"^(\d+)点通灵之魂$")
 _PSYCHIC_SOUL_LOSS = re.compile(r"^降低敌阵(\d+)点通灵之魂$")
@@ -108,6 +112,9 @@ _STATUSES = {
     "暴伤提升": (("灵初", "正面"), "value", "pct"),
     "暴击率提升": (("灵初", "正面"), "value", "pct"),
     "斗志昂扬": (("灵初", "正面"), None, None),
+    "回气储备": (("灵初", "正面"), None, None),
+    "超杀封印": (("灵初", "负面"), None, None),
+    "无视格挡": (("正面",), None, None),
     "元素活化": (("正面",), None, None),
     "固伤提升": (("灵初", "正面"), "value", "num"),
     "固伤降低": (("灵初", "正面"), "value", "num"),
@@ -234,17 +241,23 @@ def _annotations(text):
 
 
 def _status_effect(name, arg, charges, notes, selector):
-    spec = _STATUSES.get(name)
-    if spec is None:
-        raise _Reject(name)
-    tags, key, kind = spec
-    effect = {"effect": "加状态", "name": name, "tags": list(tags), "max_stacks": 1}
+    if name == "集中":
+        if arg != "全体":
+            raise _Reject("集中只支持全体")
+        status_name, tags, key, kind = "集中·全体", ("正面",), None, None
+    else:
+        spec = _STATUSES.get(name)
+        if spec is None:
+            raise _Reject(name)
+        status_name = name
+        tags, key, kind = spec
+    effect = {"effect": "加状态", "name": status_name, "tags": list(tags), "max_stacks": 1}
     if key is not None:
         value = parse_param(arg) if arg is not None else None
         if value is None or (kind == "pct" and "%" not in arg) or (kind == "num" and "%" in arg):
             raise _Reject("%s 的参数 %s" % (name, arg))
         effect["params"] = {key: value * PARAM_SCALE.get(name, 1)}
-    elif arg is not None:
+    elif name != "集中" and arg is not None:
         raise _Reject("%s 不应带参数" % name)
     if name == "死亡复生":                       # 恢复值按效果来源计算：只翻译给自己的复生
         if selector != "自身":
@@ -266,8 +279,11 @@ def _status_effect(name, arg, charges, notes, selector):
                           or selector.startswith("自身"))
                 enemy = selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体", "敌阵所有精灵",
                                      "敌阵同横排首位", "敌阵同横排末位")
-                if (side == "己阵" and not allied) or (side == "敌阵" and not enemy):
-                    raise _Reject("完整回合的计数方与对象阵营不一致")
+                if not allied and not enemy:
+                    raise _Reject("完整回合的计数方与对象阵营不明确")
+                if (side == "己阵") != allied:
+                    # 计数方与状态持有者不是同一阵营（例如给自己挂「持续2个敌阵完整回合」）：按对方完整回合递减
+                    duration = dict(duration, unit="对方完整回合")
             effect["duration"] = duration
         elif kind_ == "cost":
             effect["cost"] = value
@@ -325,7 +341,7 @@ def _object(obj, selector, notes):
             if arg is not None or charges not in (None, 1) or any(k != "limit" for k, _ in notes):
                 raise _Reject(name)
             return {"effect": "额外出手", "kind": name}
-        if name in _STATUSES:
+        if name in _STATUSES or name == "集中":
             return _status_effect(name, arg, charges, notes, selector)
     else:
         m = _BARE_STAT.match(obj)                # 「获得暴击率永久提升20%」：不写方括号的属性提升
@@ -450,6 +466,24 @@ def _segment(seg, timing, leftovers=None):
         selector = _LOWER_BLOCK_POWER_SELECTORS.get(lower_block.group(1), lower_block.group(1))
         return selector, [{"effect": "改计数", "name": "格挡之力", "value": -value}], \
             [value for kind, value in notes if kind == "limit"]
+    lower_vigour = _LOWER_VIGOUR.match(_PAREN.sub("", seg).strip())
+    if lower_vigour is not None:
+        notes = []
+        for paren in _PAREN.findall(seg):
+            notes.extend(_annotations(paren))
+        effect = {"effect": "改气势", "value": -int(lower_vigour.group(2))}
+        limits = []
+        for kind, value in notes:
+            if kind == "limit":
+                limits.append(value)
+            elif kind == "cost" and value.get("kind") == "抵抗之力":
+                effect["cost"] = value
+            else:
+                raise _Reject("降低气势的说明")
+        selector = _LOWER_VIGOUR_SELECTORS.get(lower_vigour.group(1), lower_vigour.group(1))
+        if selector == "目标" and timing not in ("出手前", "出手结算后", "攻击前"):
+            raise _Reject("只有出手前或出手后有目标")
+        return selector, [effect], limits
     for prefix, selector in _SUBJECTS:
         if seg.startswith(prefix):
             rest = seg[len(prefix):]
@@ -459,6 +493,7 @@ def _segment(seg, timing, leftovers=None):
     if selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体") and timing not in (
             "出手前", "出手结算后", "攻击前"):
         raise _Reject("只有出手前或出手后有目标")
+    explicit = []                                # 与 effects 对应：该宾语是否紧跟自己的括号说明
     effects, limits, part_leftovers = [], [], []
     parts = _split_top(rest, "与、和")
     shared_notes = []
@@ -486,8 +521,7 @@ def _segment(seg, timing, leftovers=None):
                 own_notes += _annotations(paren)
             if all(kind in ("duration", "permanent") for kind, _ in own_notes):
                 notes.extend(shared_notes)
-        # 末尾括号只写持续时间时，它属于前面没有自带说明的状态宾语（死令「获得[暴伤提升·100%]与[无视格挡]
-        # （持续1次完整出手）」：[无视格挡]翻译不了、整句部分翻译时，[暴伤提升]原先没有持续时间、变成永久状态）
+        # 末尾括号只写持续时间时，它属于前面没有自带说明的状态宾语；相邻状态都能翻译时，各自保留该持续时间。
         elif (index < len(parts) - 1 and status_match and status_match.group(2) in _STATUSES
                 and not _PAREN.findall(part) and shared_notes
                 and all(kind == "duration" for kind, _ in shared_notes)):
@@ -501,6 +535,7 @@ def _segment(seg, timing, leftovers=None):
             continue
         limits += [v for k, v in notes if k == "limit"]
         effects.append(effect)
+        explicit.append(bool(_PAREN.findall(part)))
     if not effects:
         raise _Reject("片段内没有可翻译的宾语")
     if timing in ("受击后", "攻击前", "受到攻击前") and any(
@@ -512,7 +547,9 @@ def _segment(seg, timing, leftovers=None):
     # 前面的宾语没有带说明时，状态持续时间不确定，拒绝翻译
     if len(effects) > 1:
         last = effects[-1]
-        for e in effects[:-1]:
+        for e, own in zip(effects[:-1], explicit[:-1]):
+            if own:                              # 宾语紧跟自己的括号说明（女帝「获得[集中·全体]（持续1次受击）与[免疫之力]」），归属明确
+                continue
             if e["effect"] == "加状态" and last["effect"] == "加状态" and e.get("duration") != last.get("duration"):
                 raise _Reject("并列状态的持续时间不明确")
     return selector, effects, limits
@@ -997,7 +1034,8 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
     whole = False
     for x in limits:
         x = dict(x)
-        whole = whole or bool(x.pop("whole", False))
+        popped = bool(x.pop("whole", False))     # 先取出再合并：写成 `whole or x.pop(...)` 会短路，后面的限制留着 whole 字段
+        whole = whole or popped
         if x not in unique:
             unique.append(x)
     bare = 0 if whole else sum(1 for _, _, _, seg_limits in parts if not seg_limits)

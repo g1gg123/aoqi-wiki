@@ -155,7 +155,9 @@ def test_enemy_row_position_counts_as_enemy_for_full_turn_duration():
         "出手前，令敌阵同横排首位精灵获得[疗愈衰减·60%]（持续1个敌阵完整回合）", "legend"))
     assert trigger["target"] == "敌阵同横排首位"
     assert trigger["do"][0]["duration"] == {"unit": "完整回合", "left": 1}
-    assert tr("出手前，令敌阵同横排末位精灵获得[疗愈衰减·60%]（持续1个己阵完整回合）", "legend") is None
+    # 计数方（己阵）与持有者（敌方）不同：按持有者的对方完整回合递减
+    other = only(tr("出手前，令敌阵同横排末位精灵获得[疗愈衰减·60%]（持续1个己阵完整回合）", "legend"))
+    assert other["do"][0]["duration"] == {"unit": "对方完整回合", "left": 1}
 
 
 def test_partial_translation_does_not_split_coordinated_unmodeled_action():
@@ -186,7 +188,6 @@ def test_multiple_segments_and_selectors():
 @pytest.mark.parametrize("clause", [
     "出手后，若自身拥有[连携]，则获得2点通灵之魂",            # 条件
     "出手后，获得[热血焚火]",                                # 不认识的状态
-    "出手后，令目标获得[灵力枷锁]（持续3个己阵完整回合）",      # 计数方与对象阵营不一致
     "出手后，令己阵所有精灵获得自身50%基础生命值上限的灵盾值",  # 灵盾基数是来源精灵
     "出手后，令己阵所有精灵获得1次[死亡复生·50%]",            # 复生基数是来源精灵
     "出手后，获得[受伤降低·30]",                              # 百分数写法不对
@@ -194,7 +195,6 @@ def test_multiple_segments_and_selectors():
     "攻击后，获得[连击]",                                     # 不认识的时机
     "[光之奇迹]：\n出手前，获得[连击]",                        # 多段
     "获得[连击]",                                             # 没有时机
-    "出手后，获得[暴伤提升·100%]与[无视格挡]（持续1次完整出手）",
 ])
 def test_rejected(clause):
     assert tr(clause) is None
@@ -400,12 +400,13 @@ def test_scoped_condition_leftover_rejects_whole_clause():
     assert plugin is None and rest == [clause]
 
 
-def test_trailing_duration_applies_to_status_before_untranslatable_one():
-    # 死令超杀：[无视格挡]翻译不了时，末尾括号的持续时间仍属于前面的[暴伤提升]，不能变成永久状态
+def test_trailing_duration_applies_to_adjacent_statuses():
+    # 末尾括号里的持续时间同时适用于前面的状态和后加的[无视格挡]
     plugin, leftovers = translate_partial("出手前，获得[暴伤提升·100%]与[无视格挡]（持续1次完整出手）", "ultimate", "x")
-    effect = plugin["triggers"][0]["do"][0]
-    assert effect["name"] == "暴伤提升" and effect["duration"] == {"unit": "出手", "left": 1}
-    assert leftovers == ["[无视格挡]（持续1次完整出手）"]
+    effects = plugin["triggers"][0]["do"]
+    assert effects[0]["name"] == "暴伤提升" and effects[0]["duration"] == {"unit": "出手", "left": 1}
+    assert effects[1]["name"] == "无视格挡" and effects[1]["duration"] == {"unit": "出手", "left": 1}
+    assert leftovers == []
 
 
 def test_trigger_limits_include_only_and_all_effects_forms():
@@ -809,3 +810,56 @@ def test_healing_decay_status_translates_with_percentage_value():
     assert trigger["target"] == "目标"
     assert trigger["do"] == [{"effect": "加状态", "name": "疗愈衰减", "tags": ["灵初", "负面"],
                               "max_stacks": 1, "params": {"value": 0.6}}]
+
+
+def test_concentration_vigour_reserve_superseal_and_ignore_block_translate():
+    concentration = only(tr("出手后，令自身获得[集中·全体]（持续2个敌阵完整回合）"))
+    assert concentration["do"] == [{"effect": "加状态", "name": "集中·全体", "tags": ["正面"],
+                                     "max_stacks": 1,
+                                     "duration": {"unit": "对方完整回合", "left": 2}}]
+    assert tr("出手后，令自身获得[集中·前排]") is None
+    seal = only(tr("出手后，令目标获得[灵力枷锁]（持续3个己阵完整回合）"))
+    assert seal["do"][0]["duration"] == {"unit": "对方完整回合", "left": 3}
+    reserve = only(tr("出手后，令自身获得1次[回气储备]"))
+    assert reserve["do"] == [{"effect": "加状态", "name": "回气储备", "tags": ["灵初", "正面"],
+                              "max_stacks": 1, "charges": 1}]
+    seal = only(tr("出手前，令目标获得[超杀封印]（持续1次出手，目标可消耗264点[抵抗之力]令该效果无效）"))
+    assert seal["do"] == [{"effect": "加状态", "name": "超杀封印", "tags": ["灵初", "负面"],
+                            "max_stacks": 1, "duration": {"unit": "出手", "left": 1},
+                            "cost": {"kind": "抵抗之力", "value": 264}}]
+    ignore = only(tr("进入战斗时，获得[无视格挡]", "legend"))
+    assert ignore["do"] == [{"effect": "加状态", "name": "无视格挡", "tags": ["正面"], "max_stacks": 1}]
+
+
+def test_lower_vigour_translates_with_resistance_and_enemy_row_selector():
+    lowered = only(tr("出手后，令目标降低气势100点（目标可消耗165点[抵抗之力]令该效果无效）"))
+    assert lowered["target"] == "目标"
+    assert lowered["do"] == [{"effect": "改气势", "value": -100,
+                               "cost": {"kind": "抵抗之力", "value": 165}}]
+    row = only(tr("前3个大回合开始时，令敌阵同横排站位最前的1位精灵降低气势100点"
+                  "（目标可消耗165点[抵抗之力]令该效果无效）", "legend"))
+    assert row["target"] == "敌阵同横排首位"
+    assert row["do"] == [{"effect": "改气势", "value": -100,
+                          "cost": {"kind": "抵抗之力", "value": 165}}]
+
+
+def test_lower_vigour_rejects_unknown_notes_and_target_without_action_timing():
+    assert tr("出手后，令目标降低气势100点（持续1次出手）") is None
+    assert tr("出手后，令目标降低气势100点（目标可消耗10点[强化之力]令该效果无效）") is None
+    assert tr("进入战斗时，令目标降低气势100点（目标可消耗165点[抵抗之力]令该效果无效）",
+              "legend") is None
+
+
+def test_status_with_its_own_paren_keeps_duration_beside_permanent_status():
+    # 女帝 6964：括号紧跟[集中·全体]，[免疫之力]是永久的，不算「并列持续时间不明确」
+    trigger = only(tr("进入战斗时，获得[集中·全体]（持续1次受击）与[免疫之力]", "legend"))
+    assert [(e["name"], e.get("duration")) for e in trigger["do"]] == [
+        ("集中·全体", {"unit": "受击", "left": 1}), ("免疫之力", None)]
+
+
+def test_whole_limit_shared_by_several_objects_is_one_limit():
+    # 「所有效果仅触发1次」作用在两个宾语上：合并后只有一个限制（曾因短路求值误判为两个不同限制）
+    plugin, rest = translate_partial(
+        "出手后，令自身变身为圣剑形态，并获得1次[回气储备]与1次[连携]（所有效果仅触发1次）", "ultimate", "x")
+    assert rest == ["令自身变身为圣剑形态"]
+    assert plugin["triggers"][0]["limit"] == {"per_battle": 1}

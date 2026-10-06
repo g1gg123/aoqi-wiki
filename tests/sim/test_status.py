@@ -81,7 +81,7 @@ def test_to_dict():
                            "tags": ["初级", "负面"], "params": {}}
     assert json.loads(json.dumps(s.to_dict())) == s.to_dict()
     assert isinstance(s.tags, frozenset)
-    assert DURATION_UNITS == ("大回合", "出手", "完整回合", "受击")
+    assert DURATION_UNITS == ("大回合", "出手", "完整回合", "对方完整回合", "受击")
     assert TAGS == ("正面", "负面", "初级", "高级", "控制", "灵初")
 
 

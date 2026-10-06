@@ -9,7 +9,6 @@ from collections import Counter
 
 from .engine import Engine
 from .model import uid_of
-from .rules.choice import choose_skill
 from .rules.target import pick_single
 
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
@@ -533,7 +532,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         elif kind == "other":
             checks["skill_choice"].skip("其他技能")
         else:
-            pred = choose_skill(u.vigour, skills, eng.rules)
+            pred = eng.choose_kind(u)
             checks["skill_choice"].check(pred == kind, dict(ctx, vigour=u.vigour), kind, pred)
         hits = _hits(rec, eng, diagnostics, where)
         reported_hit_count = _reported_hit_count(rec)

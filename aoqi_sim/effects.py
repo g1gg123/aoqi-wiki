@@ -30,7 +30,7 @@ IMPLEMENTED = {
     "暴伤提升": {"value": "number"},
     "随机增伤": {"min": "number", "max": "number"},
     "条件修正": {"key": "mod_key", "value": "number", "when?": "when", "unique?": "str", "zone?": "str"},
-    "改气势": {"value": "number"},
+    "改气势": {"value": "number", "cost?": "cost"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side"},
     "百分比伤害": {"multiplier": "number"},
     "毁灭伤害": {"value?": "number", "rate?": "number"},
@@ -108,6 +108,9 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：加状态 疗愈衰减 必须提供 params.value" % where)
         if not _is_ref(params["value"]):
             _check_value(params["value"], "number", "%s.params.value" % where)
+    if name == "改气势" and "cost" in d and not _is_ref(d["cost"]):
+        if d["cost"]["kind"] != "抵抗之力":
+            raise PluginError("%s：改气势的 cost 只支持抵抗之力" % where)
     if name == "加状态" and "upgrade" in d and "duration" not in d:
         raise PluginError("%s：加状态带 upgrade 时必须提供 duration" % where)
     if name == "毁灭伤害" and ("value" in d) == ("rate" in d):
@@ -230,6 +233,12 @@ def apply_effect(engine, effect, targets, ctx, source):
             engine.add_random_up(uid, effect["min"], effect["max"], source)
     elif name == "改气势":
         for uid in targets:
+            cost = effect.get("cost")
+            if cost is not None:
+                if cost["kind"] != "抵抗之力":
+                    raise PluginError("改气势的 cost 只支持抵抗之力")
+                if engine.pay_power(uid, "抵抗之力", cost["value"], source):
+                    continue
             engine.change_vigour(uid, effect["value"], source)
     elif name == "改阵营资源":
         team = ctx["team"] if effect["side"] == "己阵" else 1 - ctx["team"]
