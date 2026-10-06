@@ -863,3 +863,23 @@ def test_whole_limit_shared_by_several_objects_is_one_limit():
         "出手后，令自身变身为圣剑形态，并获得1次[回气储备]与1次[连携]（所有效果仅触发1次）", "ultimate", "x")
     assert rest == ["令自身变身为圣剑形态"]
     assert plugin["triggers"][0]["limit"] == {"per_battle": 1}
+
+
+def test_link_reserve_and_life_supply_entries_translate():
+    link = only(tr("出手后，令自身获得1次[连携储备]"))
+    assert link["do"] == [{"effect": "加状态", "name": "连携储备", "tags": ["灵初", "正面"],
+                           "max_stacks": 1, "charges": 1}]
+
+    rate = only(tr("出手后，获得[生命补给·25%]（可触发3次）"))
+    assert rate["do"][0]["name"] == "生命补给"
+    assert rate["do"][0]["tags"] == ["灵初", "正面"]
+    assert rate["do"][0]["params"] == {"rate": 0.25}
+    assert rate["limit"] == {"per_battle": 3}
+
+    fixed = only(tr("出手后，获得[生命补给·200000]"))
+    assert fixed["do"][0]["params"] == {"value": 200000}
+
+
+@pytest.mark.parametrize("arg", ["0", "0%", "-1", "-1%"])
+def test_life_supply_rejects_non_positive_parameters(arg):
+    assert tr("出手后，获得[生命补给·%s]" % arg) is None

@@ -103,7 +103,7 @@ _PANEL_FULL_DAMAGE = re.compile(
 _DAMAGE_STATUSES = frozenset(("伤害提升", "伤害降低", "受伤降低", "受伤提升", "暴伤提升", "斗志昂扬",
                               "固伤提升", "固伤降低", "全伤提升"))
 _EXTRA = ("连击", "二段连击", "连携")
-# 状态名 → (标签, 参数名, 参数写法)；参数写法：pct 百分数、num 数值、None 不带参数
+# 状态名 → (标签, 参数名, 参数写法)；参数写法：pct 百分数、num 数值、any 百分数或定值、None 不带参数
 _STATUSES = {
     "伤害提升": (("灵初", "正面"), "value", "pct"),
     "伤害降低": (("灵初", "负面"), "value", "pct"),
@@ -113,6 +113,8 @@ _STATUSES = {
     "暴击率提升": (("灵初", "正面"), "value", "pct"),
     "斗志昂扬": (("灵初", "正面"), None, None),
     "回气储备": (("灵初", "正面"), None, None),
+    "连携储备": (("灵初", "正面"), None, None),
+    "生命补给": (("灵初", "正面"), "value", "any"),
     "超杀封印": (("灵初", "负面"), None, None),
     "无视格挡": (("正面",), None, None),
     "元素活化": (("正面",), None, None),
@@ -254,14 +256,21 @@ def _status_effect(name, arg, charges, notes, selector):
     effect = {"effect": "加状态", "name": status_name, "tags": list(tags), "max_stacks": 1}
     if key is not None:
         value = parse_param(arg) if arg is not None else None
-        if value is None or (kind == "pct" and "%" not in arg) or (kind == "num" and "%" in arg):
+        if kind == "any":
+            if value is None or value <= 0:
+                raise _Reject("%s 的参数 %s" % (name, arg))
+            effect["params"] = {"rate": value} if "%" in arg else {"value": value}
+        elif value is None or (kind == "pct" and "%" not in arg) or (kind == "num" and "%" in arg):
             raise _Reject("%s 的参数 %s" % (name, arg))
-        effect["params"] = {key: value * PARAM_SCALE.get(name, 1)}
+        else:
+            effect["params"] = {key: value * PARAM_SCALE.get(name, 1)}
     elif name != "集中" and arg is not None:
         raise _Reject("%s 不应带参数" % name)
     if name == "死亡复生":                       # 恢复值按效果来源计算：只翻译给自己的复生
         if selector != "自身":
             raise _Reject("死亡复生的对象")
+        effect["charges"] = charges or 1
+    elif name == "连携储备":
         effect["charges"] = charges or 1
     elif charges is not None:
         effect["charges"] = charges

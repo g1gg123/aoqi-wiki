@@ -394,6 +394,24 @@ class Engine(object):
             for u in sorted(self.units.values(), key=lambda x: (x.team, x.slot, x.uid)):
                 if u.alive and self.statuses.has(u.uid, "灵初被动") and u.vigour < self.rules["ult_threshold"]:
                     self.change_vigour(u.uid, self.rules["ult_threshold"] - u.vigour, "灵初被动")
+        for u in self.units.values():
+            if not u.alive:
+                continue
+            supplies = self.statuses.get_all(u.uid, "生命补给")
+            if not supplies:
+                continue
+            for supply in supplies:
+                if "rate" in supply.params:
+                    # 百分数按面板生命（精灵试用：苍芜灵王 6790 上限 = 面板 × 3，[生命补给·50%] 回 floor(面板 × 50%)）
+                    base = self.known_base_hp(u.uid)
+                    if base is None:
+                        self.unsupported("%s 没有面板生命，无法计算生命补给" % u.uid, "生命补给")
+                        continue
+                    amount = math.floor(base * supply.params["rate"])
+                else:
+                    amount = supply.params.get("value", 0)
+                self.heal(u.uid, amount, "生命补给")
+            self.remove_status(u.uid, "生命补给", "生命补给")
         self.fire("大回合开始")
         return first
 
@@ -509,6 +527,7 @@ class Engine(object):
             self.current_vigour_before = prev_vigour_before
 
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra, target_count):
+        had_link_reserve = self.statuses.has(u.uid, "连携储备")
         self.current_vigour_before = u.vigour
         self.current_kind = kind
         self.current_skill_id = skill.get("id")
@@ -587,12 +606,16 @@ class Engine(object):
         if u.alive:
             self._tick(u.uid, "出手")
             self.fire("出手结算后", actor=u, target=target)
+            if u.alive:
+                if had_link_reserve and self.statuses.has(u.uid, "连携储备"):
+                    self.consume_status(u.uid, "连携储备", "连携储备")
+                    self.grant_extra_action(u.uid, "连携", "连携储备")
             self._trigger_links(u)
         return predicted
 
     # ---- 额外出手与额外完整回合 ----
     def grant_extra_action(self, uid, kind, source):
-        """连击/二段连击：本次出手后立即再出手（连续出手中不叠加）；连携：加一次连携储备。"""
+        """连击/二段连击：本次出手后立即再出手（连续出手中不叠加）；连携：加一次待发连携。"""
         if kind in ("连击", "二段连击"):
             pending = [k for x, k in self.pending_extra if x == uid and k in ("连击", "二段连击")]
             if self.acting_extra in ("连击", "二段连击") or pending:
@@ -603,24 +626,24 @@ class Engine(object):
             self.pending_extra = [(uid, kind)] * n + self.pending_extra
             self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind, "source": source})
         elif kind == "连携":
-            self.add_status(uid, Status("连携储备", source, charges=1), source)
+            self.add_status(uid, Status("待发连携", source, charges=1), source)
         else:
             self.unsupported("未知的额外出手类型 %s" % kind, source)
 
     def _trigger_links(self, actor):
-        """出手结束后结算连携储备：按格子编号，每个完整回合全阵最多 4 次（待验证）。"""
+        """出手结束后结算待发连携：按格子编号，每个完整回合全阵最多 4 次（待验证）。"""
         if self.rules["combo_trigger"] == "self":
             holders = [actor]
         else:
             holders = sorted((u for u in self.units.values() if u.team == actor.team), key=lambda u: (u.slot, u.uid))
         for u in holders:
-            if not u.alive or not self.statuses.has(u.uid, "连携储备"):
+            if not u.alive or not self.statuses.has(u.uid, "待发连携"):
                 continue
             if self.combo_used[u.team] >= 4:
                 self._emit({"type": "效果", "effect": "额外出手", "unit": u.uid, "kind": "连携",
-                            "note": "本完整回合连携已达 4 次", "source": "连携储备"})
+                            "note": "本完整回合连携已达 4 次", "source": "待发连携"})
                 break
-            self.consume_status(u.uid, "连携储备", "连携")
+            self.consume_status(u.uid, "待发连携", "待发连携")
             self.combo_used[u.team] += 1
             self.pending_extra.append((u.uid, "连携"))
 

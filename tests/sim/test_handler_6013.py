@@ -65,7 +65,7 @@ def test_contract_relation_requires_own_contract_and_not_summon():
              make_unit(1, 5, 0)]
     eng = Engine(make_input(units, rules={"combo_trigger": "ally"}), {})
     eng.begin()
-    assert not eng.statuses.has("0:1", "连携储备")
+    assert not eng.statuses.has("0:1", "待发连携")
 
 
 def test_dead_carried_contract_still_enables_links():

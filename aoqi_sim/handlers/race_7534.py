@@ -8,7 +8,7 @@
 则在前 3 个大回合开始时获得 1 次[生命补给·75%]。
 
 已实现：契约精灵按输入关系查找，双方获得固伤提升/降低；携带五王时，装配阶段继承可翻译的天命，
-前 3 个大回合开始双方获得[生命补给·25%]，下个大回合开始消耗并恢复25%基础生命（生命上限封顶）。
+前 3 个大回合开始双方获得[生命补给·25%]，下个大回合开始由引擎按面板生命的25%恢复。
 仅自身超杀 207532–207536 出手后获得灵盾（100% 基础生命值上限）、1 次[连携]与 1 次[回气储备]，
 整体可触发 3 次；借用契约精灵超杀（如 207397）不触发这些奖励，也不消耗次数。
 未实现：动态召唤与变身契约精灵、契约天命中不可翻译的部分、元素师极/王者极的75%补给与200%灵盾分支。
@@ -16,8 +16,6 @@
 假定（待验证）：超杀分支仍保留原有100%灵盾、连携与回气储备行为；
 灵盾与回血数值一律向下取整（基础生命值上限较高时无差异）。
 """
-import math
-
 from ..status import Status
 
 SOURCE = "处理器 极 race7534"
@@ -75,13 +73,9 @@ def on_round_start(api, ctx):
     for unit in [me] + contracts:
         if not unit.alive:
             continue
-        supply = api.status(unit.uid, "生命补给")
-        if supply is not None:                   # 上个大回合的补给在本回合消耗
-            api.consume_status(unit.uid, "生命补给", SOURCE)
-            api.heal(unit.uid, math.floor(api.base_hp(unit.uid) * _SUPPLY_RATE), SOURCE)
         if api.round <= _SUPPLY_ROUNDS and api.counter(unit.uid, "生命补给") < _SUPPLY_ROUNDS:
             api.add_counter(unit.uid, "生命补给", 1, SOURCE)
-            api.add_status(unit.uid, _status("生命补给", charges=1, params={"value": _SUPPLY_RATE}), SOURCE)
+            api.add_status(unit.uid, _status("生命补给", charges=1, params={"rate": _SUPPLY_RATE}), SOURCE)
 
 
 def on_after_action(api, ctx):

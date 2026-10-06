@@ -36,7 +36,7 @@ def _has_contract(api, me):
 
 
 def _link(api, me):
-    if _has_contract(api, me) and not api.has_status(me.uid, "连携储备"):
+    if _has_contract(api, me) and not api.has_status(me.uid, "待发连携"):
         api.grant_extra_action(me.uid, "连携", SOURCE)
 
 

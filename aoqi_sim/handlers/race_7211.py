@@ -23,7 +23,6 @@ RACE_IDS = (7211,)
 
 def register(api):
     api.on("开战", on_start)
-    api.on("大回合开始", on_round_start)
     api.on("出手后", on_after_action)
 
 
@@ -34,14 +33,6 @@ def on_start(api, ctx):
     if resistance is not None and resistance >= 200:
         api.add_status(me.uid, Status("生命补给", SOURCE, charges=1,
                                      tags=("正面", "灵初"), params={"value": 1000000}), SOURCE)
-
-
-def on_round_start(api, ctx):
-    me = ctx["owner"]
-    supply = api.status(me.uid, "生命补给")
-    if api.round >= 1 and supply is not None and supply.source == SOURCE:
-        api.heal(me.uid, math.floor(supply.params["value"]), SOURCE)
-        api.consume_status(me.uid, "生命补给", SOURCE)
 
 
 def on_after_action(api, ctx):

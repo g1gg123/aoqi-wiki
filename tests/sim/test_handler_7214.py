@@ -32,7 +32,7 @@ def test_links_require_contract_and_stop_after_round_three(contract):
     eng = battle(contract)
     for n in range(1, 5):
         eng.begin_round(n)
-        reserve = eng.statuses.get("0:1", "连携储备")
+        reserve = eng.statuses.get("0:1", "待发连携")
         assert (reserve.charges if reserve else 0) == (min(n, 3) if contract else 0)
     if contract:
         ally = eng.units["0:2"]
@@ -63,11 +63,11 @@ def test_contract_relation_is_owner_specific_and_carrying_survives_contract_deat
     eng.begin_round(1)
     assert not eng.statuses.has("0:3", "免疫")
     assert not eng.statuses.has("0:4", "免疫")
-    assert not eng.statuses.has("0:1", "连携储备")
+    assert not eng.statuses.has("0:1", "待发连携")
     eng = battle(True)
     eng.destroy("1:9", "0:3", 10000, "测试")
     eng.begin_round(1)
-    assert eng.statuses.get("0:1", "连携储备").charges == 1
+    assert eng.statuses.get("0:1", "待发连携").charges == 1
 
 
 def test_links_obey_engine_four_per_turn_limit():
@@ -77,7 +77,7 @@ def test_links_obey_engine_four_per_turn_limit():
     ally = eng.units["0:2"]
     eng.execute(ally, "normal", ally.spec["skills"]["normal"])
     assert eng.peek_extra() == (None, None)
-    assert eng.statuses.get("0:1", "连携储备").charges == 1
+    assert eng.statuses.get("0:1", "待发连携").charges == 1
     eng.end_turn(0)
     eng.execute(ally, "normal", ally.spec["skills"]["normal"])
     assert eng.take_extra() == ("0:1", "连携")

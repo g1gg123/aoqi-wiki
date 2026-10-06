@@ -43,7 +43,7 @@ def test_spent_vigour_250_refills_and_grants_combo():
     u.vigour = 300
     _ult(eng, u)
     assert u.vigour == 100
-    assert eng.peek_extra() == (u.uid, "连携")      # 连携储备已被引擎结算为一次待执行的额外出手
+    assert eng.peek_extra() == (u.uid, "连携")      # 待发连携已被引擎结算为一次待执行的额外出手
 
 
 def test_spent_vigour_below_250_no_refill_no_combo():

@@ -223,7 +223,7 @@ def test_after_settlement_precedes_link_reserve_consumption():
     engine.handler_bindings.append(api)
     act(engine)
     assert engine.peek_extra() == ("0:1", "连携")
-    assert not engine.statuses.has("0:1", "连携储备")
+    assert not engine.statuses.has("0:1", "待发连携")
 
 
 def test_dead_actor_does_not_fire_after_settlement():
@@ -352,3 +352,112 @@ def test_qiguan_stargod_skips_first_round_adds_twenty_second():
     assert engine.units["0:1"].vigour == 50
     engine.begin_round(2)
     assert engine.units["0:1"].vigour == 70
+
+
+@pytest.mark.parametrize("kind, extra", [("normal", None), ("normal", "连携"), ("other", "连击")])
+def test_game_link_reserve_triggers_after_holders_next_action(kind, extra):
+    engine = duel()
+    engine.begin()
+    owner = engine.units["0:1"]
+    skill = owner.spec["skills"]["normal"]
+    engine.add_status(owner.uid, Status("连携储备", "测试", charges=1,
+                                        tags=("灵初", "正面")), "测试")
+
+    engine.execute(owner, kind, skill, targets=[], extra=extra)
+
+    assert engine.peek_extra() == (owner.uid, "连携")
+    assert not engine.statuses.has(owner.uid, "连携储备")
+
+
+def test_link_reserve_gained_during_action_waits_for_next_action():
+    engine = duel()
+    owner = engine.units["0:1"]
+    api = HandlerAPI(engine, owner.uid)
+    granted = [False]
+
+    def grant_during_action(api, ctx):
+        if not granted[0]:
+            api.add_status(owner.uid, Status("连携储备", "测试", charges=1,
+                                             tags=("灵初", "正面")), "测试")
+            granted[0] = True
+
+    api.on("出手后", grant_during_action)
+    engine.handler_bindings.append(api)
+
+    engine.execute(owner, "normal", owner.spec["skills"]["normal"], targets=[])
+    assert engine.peek_extra() == (None, None)
+    assert engine.statuses.get(owner.uid, "连携储备").charges == 1
+
+    engine.execute(owner, "normal", owner.spec["skills"]["normal"], targets=[], extra="连携")
+    assert engine.peek_extra() == (owner.uid, "连携")
+    assert not engine.statuses.has(owner.uid, "连携储备")
+
+
+def test_link_reserve_does_not_trigger_if_holder_dies_during_settlement_hook():
+    engine = duel()
+    engine.begin()
+    engine.halt_on_end = False
+    owner = engine.units["0:1"]
+    engine.add_status(owner.uid, Status("连携储备", "测试", charges=1), "测试")
+    api = HandlerAPI(engine, owner.uid)
+    api.on("出手结算后", lambda api, ctx: api.destroy(owner.uid, owner.uid, owner.hp, "测试"))
+    engine.handler_bindings.append(api)
+
+    engine.execute(owner, "normal", owner.spec["skills"]["normal"], targets=[])
+
+    assert not owner.alive
+    assert engine.peek_extra() == (None, None)
+
+
+def test_life_supply_heals_by_panel_hp_rate_and_is_removed():
+    # 精灵试用 ly-vs-ars：苍芜灵王 6790 面板 3967473、上限 11902419（生命上限 +200%），
+    # [生命补给·50%] 在第 2 个大回合开始时回 1983736 = floor(面板 × 50%)，不是按上限
+    engine = Engine(make_input([make_unit(0, 1, 0, hp=3967473), make_unit(1, 2, 0)]), {}, handlers={})
+    me = engine.units["0:1"]
+    me.max_hp, me.hp = 11902419, 7233121          # 开战上限是面板的 3 倍，挨打后剩 7233121
+    engine.add_status("0:1", Status("生命补给", "测试", params={"rate": 0.5}), "测试")
+
+    engine.begin_round(2)
+
+    assert engine.units["0:1"].hp == 7233121 + 1983736
+    assert not engine.statuses.has("0:1", "生命补给")
+
+
+def test_life_supply_granted_by_round_start_hook_waits_until_next_round():
+    engine = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), {}, handlers={})
+    engine.destroy("1:2", "0:1", 600, "测试")
+    api = HandlerAPI(engine, "0:1")
+    granted = [False]
+
+    def grant_once(api, ctx):
+        if not granted[0]:
+            api.add_status("0:1", Status("生命补给", "大回合开始", params={"value": 250}), "大回合开始")
+            granted[0] = True
+
+    api.on("大回合开始", grant_once)
+    engine.handler_bindings.append(api)
+
+    engine.begin_round(1)
+    assert engine.units["0:1"].hp == 400
+    assert engine.statuses.has("0:1", "生命补给")
+
+    engine.begin_round(2)
+    assert engine.units["0:1"].hp == 650
+    assert not engine.statuses.has("0:1", "生命补给")
+
+
+def test_ally_link_trigger_still_runs_if_action_owner_dies_after_settlement_hook():
+    engine = Engine(make_input([make_unit(0, 1, 0), make_unit(0, 3, 1), make_unit(1, 2, 0)],
+                               rules={"combo_trigger": "ally"}), {}, handlers={})
+    engine.begin()
+    actor, ally = engine.units["0:1"], engine.units["0:3"]
+    engine.add_status(ally.uid, Status("待发连携", "测试", charges=1), "测试")
+    api = HandlerAPI(engine, actor.uid)
+    api.on("出手结算后", lambda api, ctx: api.destroy(actor.uid, actor.uid, actor.hp, "测试"))
+    engine.handler_bindings.append(api)
+
+    engine.execute(actor, "normal", actor.spec["skills"]["normal"], targets=[])
+
+    assert not actor.alive
+    assert engine.peek_extra() == (ally.uid, "连携")
+    assert not engine.statuses.has(ally.uid, "待发连携")
