@@ -10,6 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - `client_main.py`：解析官方服务器上的 SWF 静态资源，导出全部 `[灵初]` 本体精灵的技能表，输出 `output/lingchu.json` 和 `output/lingchu.xlsx`。
 - `roster_main.py`：调用 Windows pktmon **被动**抓取游戏长连接的下行数据，读取使用者本人账号背包精灵（登录时的 `2_1_10`）和精灵仓库中逐只点开的精灵（`2_1_R`，不用重新登录）的养成属性；可选解析阵型代码；再结合官方配置，解码星神、天迹星轮、源兽神觉、元魂，算出强化之力和抵抗之力。输出 `output/roster.json` 和 `output/roster.xlsx`。一次抓包只能拿到部分精灵，所以默认按实例 ID 并入已有导出（抓到的更新、没抓到的保留、新的追加到末尾，每只带 `last_seen`，顶层 `history` 记历次抓包；`aoqi_client/roster_merge.py`），已有文件读不了时拒绝写入，`--replace` 才覆盖。抓到仓库列表 `2_1_S` 时，在 `warehouse_pending` 列出仓库里还没有完整数据的灵初精灵。
+- `summon_main.py`：召唤图鉴。解析 PetDataService 的 `SummonConfig.POWER_COEFFS`（键「主精灵_契约精灵」，# 交叉展开，正系数即可召唤；`aoqi_client/summon.py`），皮肤归本体后写 `docs/research/召唤图鉴.md`（按召唤师 + 按契约精灵反查）与 `output/summon.json`。设计带契约的试用阵容前先查它。
 - `capture_battle_main.py`：被动采集一场战斗（需要管理员权限），用户在游戏里打完后按回车停止，抓包保存到 `capture/`。
 - `battle_report_main.py`：从抓包或 JSON 中找出服务器战报，输出 `battle-inspection.json` 和 `battle-log.txt`（默认目录 `output/battle/`）。这只是字段映射与诊断，还不是对战模拟器。
 - `battle_timeline_main.py`：把战报检查结果转成逐条记录的生命/气势观察轨迹，并对照两场战报的首个差异。
