@@ -439,3 +439,21 @@ def test_status_zone_param_routes_damage_up_to_late_zone():
     up = Status("伤害提升", "测试2", params={"value": 0.4})
     assert _strike_with([boost, up], hero_up=0.25, pa=1000101) == \
         math.floor(math.floor(math.floor(1000001 * 1.4) * 1.25) * 2.0)
+
+
+def test_xiaoyami_ultimate_puts_two_healing_decay_copies_on_target():
+    # 精灵试用：小亚咪超杀后路因加德一次回血少两份「小亚咪面板生命 × 45%」（各自取整）
+    library = load_dir("plugins")
+    owner = make_unit(0, 1, 0, race_id=7390)
+    owner["panel"]["生命"] = 3542379
+    owner["skills"]["ultimate"]["clauses"] = ["出手前，令目标获得[疗愈衰减·45%]", "出手后，获得[连击]"]
+    result = assemble_unit(owner, "", set(library), ())
+    assert "精灵:7390:小亚咪" in owner["plugins"]
+    assert not any("疗愈衰减" in clause for clause in result["clauses"])
+    target = make_unit(1, 2, 0, hp=4000000)
+    engine = Engine(make_input([owner, target]), library, handlers={}, scene_handlers={})
+    engine.begin()
+    engine.current_kind = "ultimate"
+    engine.fire("出手前", actor=engine.units["0:1"], target=engine.units["1:2"])
+    decays = engine.statuses.get_all("1:2", "疗愈衰减")
+    assert [d.params["amount"] for d in decays] == [1594070, 1594070]
