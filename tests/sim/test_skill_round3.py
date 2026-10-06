@@ -415,3 +415,23 @@ def test_ji_transforms_into_contract_for_one_link_action():
     assert eng.skill_for(u, "ultimate")["id"] == 207535
     shields = [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:1"]
     assert shields == [4000]                                        # 变身出手时自身超杀效果不再触发
+
+
+def test_ares_shield_form_does_not_attack_and_uses_form_skill():
+    ares = make_unit(0, 1, 0, hp=4000, job=24)
+    ares["skills"] = {"normal": {"id": 107397, "multiplier": 2.0}, "ultimate": {"id": 207397, "multiplier": 2.0}}
+    plugins = {pid: SPIRITS[pid] for pid in ("精灵:7397:圣盾形态", "精灵:7397:阿瑞斯")}
+    ares["plugins"] = ["精灵:7397:圣盾形态", "精灵:7397:阿瑞斯"]
+    mate = make_unit(0, 2, 1, hp=1000, job=22)
+    eng = _engine([ares, mate, make_unit(1, 9, 0, hp=10 ** 9)], plugins)
+    eng.begin()
+    eng.begin_round(1)
+    u = eng.units["0:1"]
+    eng.execute(u, "ultimate", eng.skill_for(u, "ultimate"))          # 第一次：照常攻击，出手后进入圣盾形态
+    assert eng.statuses.has("0:1", "圣盾形态")
+    form_skill = eng.skill_for(u, "ultimate")
+    assert form_skill["id"] == 207398 and form_skill["no_attack"] is True
+    hits_before = sum(1 for e in eng.log if e["type"] == "伤害")
+    eng.execute(u, "ultimate", form_skill)                             # 第二次（同回合）：不攻击，只辅助神攻
+    assert sum(1 for e in eng.log if e["type"] == "伤害") == hits_before
+    assert [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"] == [1500]

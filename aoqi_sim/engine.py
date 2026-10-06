@@ -548,7 +548,19 @@ class Engine(object):
             if contract is not None:
                 return contract.spec["skills"][kind]
             self.unsupported("%s 变身为契约精灵，但没有契约精灵，按自身技能出手" % u.uid, TRANSFORM_STATUS)
-        return u.spec["skills"][kind]
+        skill = u.spec["skills"][kind]
+        # 形态状态（参数 form_skill_offset/no_attack）：技能号换成形态技能号；no_attack 时只辅助、不攻击
+        # （阿瑞斯 7397 圣盾形态 → 7398，技能 107398/207398；用户说明圣盾形态不打人，只给队友上 buff）
+        for status in self.statuses.all(u.uid):
+            params = status.params or {}
+            if "form_skill_offset" in params or params.get("no_attack"):
+                skill = dict(skill)
+                if isinstance(skill.get("id"), int):
+                    skill["id"] = skill["id"] + int(params.get("form_skill_offset", 0))
+                if params.get("no_attack"):
+                    skill["no_attack"] = True
+                break
+        return skill
 
     def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None,
                 target_count=None):
@@ -586,8 +598,11 @@ class Engine(object):
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour,
                     "from_queue": from_queue, "extra": extra})
         if targets is None:
-            tuid = self.pick_target(u, skill)
-            targets = [tuid] if tuid else []
+            if skill.get("no_attack"):           # 只辅助的形态技能（圣盾形态）：不选敌方目标、不造成伤害
+                targets = []
+            else:
+                tuid = self.pick_target(u, skill)
+                targets = [tuid] if tuid else []
         self.current_targets = list(targets)
         target = self.units[targets[0]] if targets else None
         # 假定：出手前先选目标；若钩子改变目标的可选性（例如获得隐身），本次不重新选，待验证。

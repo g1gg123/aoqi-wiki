@@ -4,17 +4,68 @@
   "status": "待验证",
   "source": {
     "kind": "技能子句",
-    "text": "普攻/超杀：圣盾形态：辅助己阵气势最高的神攻精灵，令其获得自身50%/150%基础生命值上限的灵盾值"
+    "text": "天命：出手后，变身为圣盾形态（持续1个大回合）（上述所有效果每个大回合可触发1次，共可触发3次）；普攻/超杀：圣盾形态：辅助己阵气势最高的神攻精灵，令其获得自身50%/150%基础生命值上限的灵盾值"
   },
-  "note": "圣盾形态 = 阿瑞斯本体变为形态 7398（试用 longhuangars+神攻-vs-vspl、trial-27）。阿瑞斯每个大回合通常只出手一次，形态到下一个大回合开始即结束，尚无「圣盾形态下出手」的样本：是否仍攻击、灵盾按谁的生命（这里按被辅助者）均待验证。极 7532 继承阿瑞斯天命时不继承本插件（trial-27 B1/A1：极变身后是形态 7397，变身出手时神攻队友没有灵盾），见 assemble.INHERIT_SKIP。",
+  "note": "圣盾形态 = 阿瑞斯本体变为形态 7398（技能 107398/207398，战报 cn.rl 的 changeset），持续到下一个大回合开始；形态下普攻/超杀**不攻击**，只辅助己阵气势最高的神攻（用户说明），状态参数 no_attack、form_skill_offset 由 Engine.skill_for 处理。变身触发器排在辅助之后，变身的那次出手不辅助；次数与天命同为每回合 1 次、共 3 次。辅助灵盾按被辅助者基础生命（同坎德尔回血口径）待验证。阿瑞斯每个大回合通常只出手一次，形态下出手尚无战报样本。极 7532 继承阿瑞斯天命时不继承本插件（trial-27 B1/A1：极变身后是形态 7397、照常攻击、没有辅助灵盾），见 assemble.INHERIT_SKIP。",
   "triggers": [
-    {"when": "出手结算后", "if": {"actor.is_owner": true, "skill.kind": "normal", "owner.status": "圣盾形态"},
-     "target": "己阵气势最高神攻", "do": [
-      {"effect": "加灵盾", "base_hp_rate": 0.5}
-    ]},
-    {"when": "出手结算后", "if": {"actor.is_owner": true, "skill.kind": "ultimate", "owner.status": "圣盾形态"},
-     "target": "己阵气势最高神攻", "do": [
-      {"effect": "加灵盾", "base_hp_rate": 1.5}
-    ]}
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "normal",
+        "owner.status": "圣盾形态"
+      },
+      "target": "己阵气势最高神攻",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "base_hp_rate": 0.5
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "圣盾形态"
+      },
+      "target": "己阵气势最高神攻",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "base_hp_rate": 1.5
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "圣盾形态",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "大回合",
+            "left": 1
+          },
+          "params": {
+            "no_attack": 1,
+            "form_skill_offset": 1
+          }
+        }
+      ],
+      "limit": {
+        "per_round": 1,
+        "per_battle": 3
+      }
+    }
   ]
 }
