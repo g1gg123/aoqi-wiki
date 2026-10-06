@@ -428,6 +428,69 @@ def test_lowest_health_selectors_include_or_exclude_dead_allies():
     assert load_plugin(plugin(target="己阵生命值最低2位"))["triggers"][0]["target"] == "己阵生命值最低2位"
 
 
+def test_formation_position_selectors_pick_living_front_and_back_per_row():
+    from aoqi_sim.plugins import SELECTORS
+
+    front_selector, back_selector = "己阵各横排首位", "己阵各横排末位"
+    assert {front_selector, back_selector, "敌阵同横排首位", "敌阵同横排末位"} <= set(SELECTORS)
+    own = [U("0:%d" % slot, 0, slot) for slot in range(9)]
+    enemy = [U("1:%d" % slot, 1, slot) for slot in range(9)]
+    units = {unit.uid: unit for unit in own + enemy}
+    owner = units["0:4"]
+    ctx = {"owner": owner, "team": 0}
+
+    assert select(front_selector, {}, ctx, units) == ["0:0", "0:1", "0:2"]
+    assert select(back_selector, {}, ctx, units) == ["0:6", "0:7", "0:8"]
+
+    # 横排 1 全灭后跳过，横排 2 只有一只存活时首末位相同。
+    units["0:1"].alive = False
+    units["0:4"].alive = False
+    units["0:5"].alive = False
+    units["0:7"].alive = False
+    units["0:2"].alive = False
+    assert select(front_selector, {}, ctx, units) == ["0:0", "0:8"]
+    assert select(back_selector, {}, ctx, units) == ["0:6", "0:8"]
+
+    # 死亡单位不入选；持有者为空时四种站位选择都返回空。
+    for unit in own:
+        unit.alive = False
+    assert select(front_selector, {}, ctx, units) == []
+    assert select(back_selector, {}, ctx, units) == []
+    for selector in (front_selector, back_selector, "敌阵同横排首位", "敌阵同横排末位"):
+        assert select(selector, {}, {"owner": None, "team": 0}, units) == []
+
+
+def test_enemy_same_row_position_selectors_follow_owner_row_and_skip_dead():
+    enemy = [U("1:%d" % slot, 1, slot) for slot in range(9)]
+    owner = U("0:4", 0, 4)
+    units = {unit.uid: unit for unit in enemy + [owner]}
+    ctx = {"owner": owner, "team": 0}
+    front_selector, back_selector = "敌阵同横排首位", "敌阵同横排末位"
+
+    assert select(front_selector, {}, ctx, units) == ["1:1"]
+    assert select(back_selector, {}, ctx, units) == ["1:7"]
+    owner.slot = 2
+    assert select(front_selector, {}, ctx, units) == ["1:2"]
+    assert select(back_selector, {}, ctx, units) == ["1:8"]
+    units["1:2"].alive = False
+    units["1:5"].alive = False
+    assert select(front_selector, {}, ctx, units) == ["1:8"]
+    assert select(back_selector, {}, ctx, units) == ["1:8"]
+    units["1:8"].alive = False
+    assert select(front_selector, {}, ctx, units) == []
+
+
+def test_same_cell_position_ties_use_first_uid_for_front_and_back():
+    owner = U("0:owner", 0, 4)
+    units_list = [owner, U("0:z-front", 0, 0), U("0:a-front", 0, 0),
+                  U("0:z-back", 0, 6), U("0:a-back", 0, 6)]
+    units = {unit.uid: unit for unit in units_list}
+    ctx = {"owner": owner, "team": 0}
+
+    assert select("己阵各横排首位", {}, ctx, units) == ["0:a-front", "0:owner"]
+    assert select("己阵各横排末位", {}, ctx, units) == ["0:a-back", "0:owner"]
+
+
 def test_heal_and_shield_accept_owner_base_only_with_base_rate():
     valid_effects = [
         {"effect": "回血", "base_hp_rate": 0.3, "base": "owner"},

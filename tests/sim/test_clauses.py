@@ -100,6 +100,70 @@ def test_units_behind_owner_selector():
     assert select("自身身后存活精灵", {}, ctx, eng.units) == []
 
 
+def test_row_position_subjects_translate_permanent_gains():
+    clause = ("首次通灵时，令己阵各横排首位精灵永久获得[固伤降低·1000]"
+              "（需消耗目标100点[强化之力]，否则失效），令己阵各横排末位精灵永久获得"
+              "[暴伤提升·40%]（需消耗目标100点[强化之力]，否则失效）")
+    translated = tr(clause, "legend")
+    assert [trigger["target"] for trigger in translated["triggers"]] == ["己阵各横排首位", "己阵各横排末位"]
+    assert all(trigger["when"] == "通灵" for trigger in translated["triggers"])
+    assert all(trigger["if"] == {"actor.is_owner": True, "owner.psychic_nth": {"eq": 1}}
+               for trigger in translated["triggers"])
+    assert translated["triggers"][0]["do"] == [{
+        "effect": "加状态", "name": "固伤降低", "tags": ["灵初", "正面"],
+        "params": {"value": 1000.0}, "cost": {"kind": "强化之力", "value": 100}}]
+    assert translated["triggers"][1]["do"] == [{
+        "effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"],
+        "params": {"value": 0.4}, "cost": {"kind": "强化之力", "value": 100}}]
+
+
+@pytest.mark.parametrize("subject,selector", [
+    ("令敌阵同横排站位最前的1位精灵", "敌阵同横排首位"),
+    ("令敌阵同横排的首位精灵", "敌阵同横排首位"),
+    ("令敌阵与自身同横排的首位精灵", "敌阵同横排首位"),
+    ("令敌阵同横排首位精灵", "敌阵同横排首位"),
+    ("令敌阵同横排站位最后的1位精灵", "敌阵同横排末位"),
+    ("令敌阵同横排的末位精灵", "敌阵同横排末位"),
+    ("令敌阵与自身同横排的末位精灵", "敌阵同横排末位"),
+    ("令敌阵同横排末位精灵", "敌阵同横排末位"),
+])
+def test_enemy_row_position_subject_aliases(subject, selector):
+    trigger = only(tr("出手前，%s获得[疗愈衰减·60%%]" % subject, "legend"))
+    assert trigger["target"] == selector
+    assert load_plugin({"id": "子句:站位", "name": "测试", "status": "待验证", "triggers": [trigger]})
+
+
+@pytest.mark.parametrize("verb", ["降低", "减少"])
+@pytest.mark.parametrize("subject,selector", [
+    ("令敌阵同横排站位最前的1位精灵", "敌阵同横排首位"),
+    ("令敌阵同横排的首位精灵", "敌阵同横排首位"),
+    ("令敌阵与自身同横排的首位精灵", "敌阵同横排首位"),
+    ("令敌阵同横排首位精灵", "敌阵同横排首位"),
+    ("令敌阵同横排站位最后的1位精灵", "敌阵同横排末位"),
+    ("令敌阵同横排的末位精灵", "敌阵同横排末位"),
+    ("令敌阵与自身同横排的末位精灵", "敌阵同横排末位"),
+    ("令敌阵同横排末位精灵", "敌阵同横排末位"),
+])
+def test_enemy_row_position_lower_block_power(subject, selector, verb):
+    trigger = only(tr("出手前，%s%s800点[格挡之力]" % (subject, verb), "ultimate"))
+    assert trigger["target"] == selector
+    assert trigger["do"] == [{"effect": "改计数", "name": "格挡之力", "value": -800}]
+
+
+def test_enemy_row_position_counts_as_enemy_for_full_turn_duration():
+    trigger = only(tr(
+        "出手前，令敌阵同横排首位精灵获得[疗愈衰减·60%]（持续1个敌阵完整回合）", "legend"))
+    assert trigger["target"] == "敌阵同横排首位"
+    assert trigger["do"][0]["duration"] == {"unit": "完整回合", "left": 1}
+    assert tr("出手前，令敌阵同横排末位精灵获得[疗愈衰减·60%]（持续1个己阵完整回合）", "legend") is None
+
+
+def test_partial_translation_does_not_split_coordinated_unmodeled_action():
+    clause = ("前3个大回合开始时，令敌阵同横排站位最前的1位精灵降低气势100点"
+              "（目标可消耗165点[抵抗之力]令该效果无效）、获得[疗愈衰减·60%]")
+    assert translate_partial(clause, "legend", "子句:部分站位") == (None, [clause])
+
+
 def test_before_action_target_action_is_supported():
     t = only(tr("出手前，令目标获得[灵力枷锁]"))
     assert t["when"] == "出手前" and t["target"] == "目标"

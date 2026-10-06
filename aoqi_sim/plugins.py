@@ -20,7 +20,8 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
              "自身契约精灵", "自身神平衡或神盾契约精灵", "自身神速或神攻契约精灵",
              "自身及神平衡或神盾契约精灵", "自身身后存活精灵") + tuple(
                  selector % n for selector in ("己阵生命值最低%d位", "己阵存活生命值最低%d位")
-                 for n in range(1, 10))
+                 for n in range(1, 10)) + (
+                     "己阵各横排首位", "己阵各横排末位", "敌阵同横排首位", "敌阵同横排末位")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full",
               "target.base_job_in", "target.base_job_not_in", "owner.status", "owner.no_status",
@@ -482,6 +483,25 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.team == owner.team and u.slot % 3 == owner.slot % 3
              and u.slot // 3 > owner.slot // 3), key=lambda u: (u.slot, u.uid))
+    elif selector in ("己阵各横排首位", "己阵各横排末位"):
+        owner = ctx.get("owner")
+        picked = []
+        if owner is not None:
+            teammates = [u for u in units.values() if u.team == owner.team and u.alive]
+            for row in range(3):
+                in_row = [u for u in teammates if u.slot % 3 == row]
+                chosen = _row_position(in_row, selector == "己阵各横排首位")
+                if chosen is not None:
+                    picked.append(chosen)
+    elif selector in ("敌阵同横排首位", "敌阵同横排末位"):
+        owner = ctx.get("owner")
+        if owner is None:
+            picked = []
+        else:
+            in_row = [u for u in units.values() if u.team != owner.team and u.alive
+                      and u.slot % 3 == owner.slot % 3]
+            chosen = _row_position(in_row, selector == "敌阵同横排首位")
+            picked = [] if chosen is None else [chosen]
     elif lowest_health is not None:
         living_only = lowest_health.group(1) is not None
         count = int(lowest_health.group(2))
@@ -506,3 +526,13 @@ def select(selector, filt, ctx, units, allow_dead=()):
     if team_job is not None:
         picked = [u for u in picked if base_job(u.spec.get("job")) == team_job]
     return [u.uid for u in picked]
+
+
+def _row_position(units, first):
+    """取同一横排最前或最后的存活单位；同格时按 uid 升序取第一个。"""
+    if not units:
+        return None
+    if first:
+        return min(units, key=lambda unit: (unit.slot // 3, unit.uid))
+    deepest = max(unit.slot // 3 for unit in units)
+    return min((unit for unit in units if unit.slot // 3 == deepest), key=lambda unit: unit.uid)

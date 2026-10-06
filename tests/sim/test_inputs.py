@@ -588,3 +588,72 @@ def test_save_lineup_creates_parent_directories(tmp_path):
     path = tmp_path / "deep" / "dir" / "enemy.json"
     save_lineup(str(path), {"version": 1, "units": []})
     assert load_lineup(str(path)) == {"version": 1, "units": []}
+
+
+def test_psychic_form_falls_back_to_another_record_with_shared_skill():
+    from aoqi_sim.inputs import psychic_form
+
+    dictionary = {
+        "6270": {"raceId": 6270, "psychicsSkillNo": "806203", "legendSkillNo": "906203"},
+        "6271": {"raceId": 6271, "psychicsSkillNo": "806203", "legendSkillNo": "906271",
+                 "norSkillNo": "106271", "ultSkillNo": "206271"},
+        "6203": {"raceId": 6203, "psychicsSkillNo": "806203", "legendSkillNo": "906203"},
+        "6204": {"raceId": 6204, "legendSkillNo": "906203", "norSkillNo": "106204",
+                 "ultSkillNo": "206204"},
+    }
+    form = psychic_form({"dictionary": dictionary, "skills": {}}, 6270, dictionary["6270"])
+
+    assert form["race_id"] == 6204
+    assert form["normal"]["id"] == 106204
+    assert form["ultimate"]["id"] == 206204
+
+
+def test_psychic_form_does_not_borrow_form_across_different_legend_skills():
+    from aoqi_sim.inputs import psychic_form
+
+    # 真实图鉴：7413 与暗黑 6471 共用通灵技 806471，但天命技不同，不能借用暗黑的形态 6472
+    dictionary = {
+        "7413": {"raceId": 7413, "psychicsSkillNo": "806471", "legendSkillNo": "927413"},
+        "7414": {"raceId": 7414, "psychicsSkillNo": "0", "legendSkillNo": "927414",
+                 "norSkillNo": "107414", "ultSkillNo": "207414"},
+        "6471": {"raceId": 6471, "psychicsSkillNo": "806471", "legendSkillNo": "926471"},
+        "6472": {"raceId": 6472, "legendSkillNo": "926471", "norSkillNo": "106472",
+                 "ultSkillNo": "206472"},
+    }
+    assert psychic_form({"dictionary": dictionary, "skills": {}}, 7413, dictionary["7413"]) is None
+
+
+def test_psychic_form_falls_back_to_base_race_form():
+    from aoqi_sim.inputs import psychic_form
+
+    dictionary = {
+        "7000": {"raceId": 7000, "psychicsSkillNo": "807000", "legendSkillNo": "907000",
+                 "groupRaceId": 6990},
+        "7001": {"raceId": 7001, "psychicsSkillNo": "807001", "legendSkillNo": "907001",
+                 "norSkillNo": "107001", "ultSkillNo": "207001"},
+        "6990": {"raceId": 6990, "psychicsSkillNo": "807000", "legendSkillNo": "906990",
+                 "groupRaceId": 0},
+        "6991": {"raceId": 6991, "legendSkillNo": "906990", "norSkillNo": "106991",
+                 "ultSkillNo": "206991"},
+    }
+    form = psychic_form({"dictionary": dictionary, "skills": {}}, 7000, dictionary["7000"])
+
+    assert form["race_id"] == 6991
+    assert form["normal"]["id"] == 106991
+    assert form["ultimate"]["id"] == 206991
+
+
+def test_psychic_form_keeps_direct_race_plus_one_rule_first():
+    from aoqi_sim.inputs import psychic_form
+
+    dictionary = {
+        "7100": {"raceId": 7100, "psychicsSkillNo": "808100", "legendSkillNo": "908100"},
+        "7101": {"raceId": 7101, "legendSkillNo": "908100", "norSkillNo": "108101",
+                 "ultSkillNo": "208101"},
+        "7200": {"raceId": 7200, "psychicsSkillNo": "808100", "legendSkillNo": "908100"},
+        "7201": {"raceId": 7201, "legendSkillNo": "908100", "norSkillNo": "108201",
+                 "ultSkillNo": "208201"},
+    }
+    form = psychic_form({"dictionary": dictionary, "skills": {}}, 7100, dictionary["7100"])
+
+    assert form["race_id"] == 7101

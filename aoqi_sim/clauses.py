@@ -35,6 +35,16 @@ _TIMINGS = (
 )
 # 主语 + 动词 → 选择器
 _SUBJECTS = (
+    ("令己阵各横排首位精灵获得", "己阵各横排首位"),
+    ("令己阵各横排末位精灵获得", "己阵各横排末位"),
+    ("令敌阵同横排站位最前的1位精灵获得", "敌阵同横排首位"),
+    ("令敌阵同横排的首位精灵获得", "敌阵同横排首位"),
+    ("令敌阵与自身同横排的首位精灵获得", "敌阵同横排首位"),
+    ("令敌阵同横排首位精灵获得", "敌阵同横排首位"),
+    ("令敌阵同横排站位最后的1位精灵获得", "敌阵同横排末位"),
+    ("令敌阵同横排的末位精灵获得", "敌阵同横排末位"),
+    ("令敌阵与自身同横排的末位精灵获得", "敌阵同横排末位"),
+    ("令敌阵同横排末位精灵获得", "敌阵同横排末位"),
     ("令自身及神平衡或神盾契约精灵获得", "自身及神平衡或神盾契约精灵"),
     ("令自身与自身的神平衡或神盾契约精灵获得", "自身及神平衡或神盾契约精灵"),
     ("令自身的神平衡或神盾契约精灵获得", "自身神平衡或神盾契约精灵"),
@@ -63,7 +73,20 @@ _LOWEST_HEALTH_SHIELD = re.compile(
     r"^令己阵生命值最低的([1-9])位(?:存活)?精灵获得自身(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
 _SHIELD = re.compile(r"^(?:自身)?(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
 _DESTROY_RATE = re.compile(r"^令目标受到自身(\d+(?:\.\d+)?)%双攻最大值的毁灭伤害$")
-_LOWER_BLOCK_POWER = re.compile(r"^令(目标|自身)降低(?:\[格挡之力\](\d+)点|(\d+)点\[格挡之力\])$")
+_ENEMY_ROW_SUBJECTS = (
+    ("敌阵同横排站位最前的1位精灵", "敌阵同横排首位"),
+    ("敌阵同横排的首位精灵", "敌阵同横排首位"),
+    ("敌阵与自身同横排的首位精灵", "敌阵同横排首位"),
+    ("敌阵同横排首位精灵", "敌阵同横排首位"),
+    ("敌阵同横排站位最后的1位精灵", "敌阵同横排末位"),
+    ("敌阵同横排的末位精灵", "敌阵同横排末位"),
+    ("敌阵与自身同横排的末位精灵", "敌阵同横排末位"),
+    ("敌阵同横排末位精灵", "敌阵同横排末位"),
+)
+_LOWER_BLOCK_POWER = re.compile(
+    r"^令(目标|自身|%s)(?:降低|减少)(?:\[格挡之力\](\d+)点|(\d+)点\[格挡之力\])$" %
+    "|".join(re.escape(subject) for subject, _ in _ENEMY_ROW_SUBJECTS))
+_LOWER_BLOCK_POWER_SELECTORS = dict(_ENEMY_ROW_SUBJECTS)
 _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
 _PSYCHIC_SOUL_GAIN = re.compile(r"^(\d+)点通灵之魂$")
 _PSYCHIC_SOUL_LOSS = re.compile(r"^降低敌阵(\d+)点通灵之魂$")
@@ -241,7 +264,8 @@ def _status_effect(name, arg, charges, notes, selector):
             if side is not None:
                 allied = (selector == "自身" or selector.startswith("己阵")
                           or selector.startswith("自身"))
-                enemy = selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体", "敌阵所有精灵")
+                enemy = selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体", "敌阵所有精灵",
+                                     "敌阵同横排首位", "敌阵同横排末位")
                 if (side == "己阵" and not allied) or (side == "敌阵" and not enemy):
                     raise _Reject("完整回合的计数方与对象阵营不一致")
             effect["duration"] = duration
@@ -423,7 +447,8 @@ def _segment(seg, timing, leftovers=None):
         if any(kind != "limit" for kind, _ in notes):
             raise _Reject("降低格挡之力的说明")
         value = int(lower_block.group(2) or lower_block.group(3))
-        return lower_block.group(1), [{"effect": "改计数", "name": "格挡之力", "value": -value}], \
+        selector = _LOWER_BLOCK_POWER_SELECTORS.get(lower_block.group(1), lower_block.group(1))
+        return selector, [{"effect": "改计数", "name": "格挡之力", "value": -value}], \
             [value for kind, value in notes if kind == "limit"]
     for prefix, selector in _SUBJECTS:
         if seg.startswith(prefix):

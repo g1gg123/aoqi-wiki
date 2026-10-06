@@ -105,9 +105,8 @@ def _progression_codes(record, keys=("sgs", "badge", "astrolabe")):
     return {"stargod": record.get("sgs"), "astrolabe": record.get("astrolabe"), "badge": record.get("badge")}
 
 
-def psychic_form(src, race_id, pet):
-    """通灵形态：默认 raceId + 1，要求天命技相同且形态记录没有通灵技（全图鉴 747 条中 644 条符合）；
-    不符合时返回 None（形态技能未知，通灵时不换技能）。"""
+def _direct_psychic_form(src, race_id, pet):
+    """按 raceId + 1 查找天命技相同、没有通灵技且含普攻和超杀的形态。"""
     form_pet = (src.get("dictionary") or {}).get(str(_race_number(race_id) + 1))
     if (not isinstance(form_pet, dict) or form_pet.get("legendSkillNo") != pet.get("legendSkillNo")
             or form_pet.get("psychicsSkillNo") not in (None, "", 0, "0")):
@@ -118,6 +117,50 @@ def psychic_form(src, race_id, pet):
             return None
         out[kind] = skill_entry(src, form_pet.get(field))
     return out
+
+
+def _psychic_skill_number(pet):
+    skill_id = _first_int(pet.get("psychicsSkillNo")) if isinstance(pet, dict) else None
+    return None if skill_id in (None, 0) else skill_id
+
+
+def _psychic_form_with_shared_skill(src, race_id, pet):
+    """先按原规则查找，再查找持有相同通灵技且自身符合原规则的记录。"""
+    form = _direct_psychic_form(src, race_id, pet)
+    if form is not None:
+        return form
+    skill_id = _psychic_skill_number(pet)
+    if skill_id is None:
+        return None
+    dictionary = src.get("dictionary") or {}
+    race_id = _race_number(race_id)
+    for key, candidate in dictionary.items():
+        # 天命技也要相同：7413 与暗黑 6471 共用通灵技，但天命技不同（927413/926471），不能借用暗黑的形态
+        if (not isinstance(candidate, dict) or _psychic_skill_number(candidate) != skill_id
+                or candidate.get("legendSkillNo") != pet.get("legendSkillNo")):
+            continue
+        candidate_race = _race_number(candidate.get("raceId", key))
+        if candidate_race == race_id:
+            continue
+        form = _direct_psychic_form(src, candidate_race, candidate)
+        if form is not None:
+            return form
+    return None
+
+
+def psychic_form(src, race_id, pet):
+    """查找通灵形态：依次按原规则、共用通灵技、本体记录回退。"""
+    form = _psychic_form_with_shared_skill(src, race_id, pet)
+    if form is not None:
+        return form
+    dictionary = src.get("dictionary") or {}
+    base_race = _race_number(pet.get("groupRaceId")) if isinstance(pet, dict) else None
+    if base_race in (None, 0):
+        return None
+    base_pet = dictionary.get(str(base_race))
+    if not isinstance(base_pet, dict):
+        return None
+    return _psychic_form_with_shared_skill(src, base_race, base_pet)
 
 
 def _attach_psychic(src, unit, pet):
