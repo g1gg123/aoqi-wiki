@@ -422,14 +422,20 @@ def test_turn_end_fired_between_turns():
 
 def test_psychic_first_action_skips_extra_check_and_allows_links():
     modeled = _modeled_units()
+    from tests.sim.test_handler_7202 import FORM_7203, PSYCHIC_807202
+    from tests.sim.test_psychic import consumption, psychic_battle, repr_event
+    from aoqi_sim.psychic import parse_psychic
     modeled[0]["race_id"] = 7202
     modeled[0]["handlers"] = ["handler:7202"]
+    modeled[0]["psychic"] = {"skill_id": 807202, "spec": parse_psychic(PSYCHIC_807202)[0], "form": FORM_7203}
+    # 重放里通灵按战报的代表事件触发（研究：127/127 次通灵都有代表事件），通灵管理器不自行触发
     records = [rec(1, (0, 1), 101, turn=3, queues={0: [3], 1: [2]}),
-               rec(2, (0, 1), 107203, turn=4, regular=False, queues={0: [3], 1: [2]}),
+               repr_event(2, 220481, [consumption(4)]),
                rec(3, (0, 1), 107203, turn=4, regular=False, queues={0: [3], 1: [2]}),
-               rec(4, (1, 2), 102, turn=1, queues={0: [3], 1: []})]
+               rec(4, (0, 1), 107203, turn=4, regular=False, queues={0: [3], 1: [2]}),
+               rec(5, (1, 2), 102, turn=1, queues={0: [3], 1: []})]
     out = replay(make_input(modeled, resources={"0": {"通灵之魂": {"value": 4}}, "1": {}}),
-                 battle(records), {})
+                 psychic_battle(records), {})
     checks = by_key(out)
     assert checks["extra_action"]["skipped"]["额外完整回合首次出手"] == 1
     assert checks["extra_action"]["differences"] == []

@@ -341,21 +341,16 @@ def _fire_psychic(eng, event, psychic_log, diagnostics, where):
     if uid not in eng.units:
         diagnostics.append("%s：通灵师 %s 不在输入中，这次通灵不触发效果" % (where, uid))
         return
-    eng.unit_counters[(uid, "通灵次数")] += 1      # 先计数：本次「通灵」时机里 owner.psychic_nth 已含本次
-    current = eng.resources.get(team, {}).get("通灵之魂", {}).get("value", 0)
-    if current:
-        eng.change_resource(team, "通灵之魂", -current, "通灵消耗")
-    eng.fire("通灵", actor=eng.units[uid], target=None, event_team=team)
-    event_log = {"type": "通灵", "unit": uid, "team": team,
-                 "consumed": event["consumed"], "nth": event["nth"]}
-    eng._emit(event_log)
-    psychic_log.append(event_log)
+    fired = eng.trigger_psychic(team, uid, "战报通灵", consumed=event["consumed"])
+    psychic_log.append({"type": "通灵", "unit": uid, "team": team, "consumed": event["consumed"],
+                        "nth": event["nth"], "engine_value": fired["engine_value"]})
 
 
 def replay(battle_input, battle, plugins, handlers=None):
     inp = copy.deepcopy(battle_input)
     inp.setdefault("scene", {})["stop_on_unsupported"] = False
     eng = Engine(inp, plugins, handlers=handlers)
+    eng.psychic_external = True                  # 通灵按战报的代表事件触发，通灵管理器只收魂与执行效果
     eng.halt_on_end = False
     unit_specs = {unit["uid"]: unit for unit in eng.input["units"]}
     checks = {key: _Check(key, name) for key, name in CHECKS}

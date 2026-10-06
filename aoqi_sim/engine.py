@@ -9,6 +9,7 @@ from collections import defaultdict
 
 from .damage import KINDS, attack_kind
 from .effects import NEEDS_TARGET, PluginError, apply_effect
+from . import psychic_runtime
 from .handlers import HandlerAPI, handler_for, load_handlers, load_scene_handlers
 from .initial import BASE_VIGOUR
 from .model import STATS, InputError, normalize_input
@@ -164,7 +165,10 @@ class Engine(object):
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
         self.acting_extra = None                  # 正在执行的额外出手类型
         self.bindings = self._bind(plugins)
-        self.handler_bindings = self._bind_handlers(load_handlers() if handlers is None else handlers)
+        self.psychic_external = False             # 重放按战报触发通灵时为真：通灵管理器只收魂、不自行触发
+        # 通灵管理器排在专属处理器前面：同一完整回合末先判定通灵（研究：雷的诏令排在通灵之后）
+        self.handler_bindings = self._bind_psychics() + self._bind_handlers(
+            load_handlers() if handlers is None else handlers)
         registry = load_scene_handlers() if scene_handlers is None else scene_handlers
         for team in (0, 1):
             for sid in scene["handlers"][str(team)]:
@@ -215,6 +219,32 @@ class Engine(object):
                     raise InputError("阵营 %d 的场景插件 %s 不存在" % (team, pid))
                 out.append((plugins[pid], team, None, self._params(plugins[pid], {}, "阵营 %d" % team)))
         return out
+
+    def _bind_psychics(self):
+        """有通灵技规则（spec["psychic"]）的单位绑定通用通灵管理器，按 (格子, uid) 顺序。"""
+        out = []
+        for spec in sorted(self.input["units"], key=lambda s: (s["slot"], s["uid"])):
+            if spec.get("psychic"):
+                api = HandlerAPI(self, spec["uid"])
+                psychic_runtime.register(api, spec["psychic"])
+                out.append(api)
+        return out
+
+    def trigger_psychic(self, team, uid, source, consumed=None):
+        """触发通灵：消耗该阵营全部真实通灵之魂，计数，触发「通灵」时机（上下文带本次消耗量）。
+
+        consumed 为战报给出的消耗量（重放用）；不给时取引擎当前真实值。返回记录的事件。
+        """
+        value = self.resources.get(team, {}).get("通灵之魂", {}).get("value", 0)
+        if value:
+            self.change_resource(team, "通灵之魂", -value, "通灵消耗")
+        consumed = value if consumed is None else consumed
+        self.unit_counters[(uid, "通灵次数")] += 1   # 先计数：本次「通灵」时机里 owner.psychic_nth 已含本次
+        event = {"type": "通灵", "unit": uid, "team": team, "consumed": consumed, "engine_value": value,
+                 "nth": self.unit_counters[(uid, "通灵次数")], "source": source}
+        self._emit(event)
+        self.fire("通灵", actor=self.units[uid], target=None, event_team=team, event_psychic=consumed)
+        return event
 
     def _bind_handlers(self, registry):
         """按 (格子, uid) 顺序为单位登记专属处理器；raceId 不在注册表中时报错。"""
@@ -1349,7 +1379,7 @@ class Engine(object):
         self.unsupported(message, source)
 
     # ---- 钩子与安全保护 ----
-    def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None):
+    def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None, event_psychic=None):
         if self.depth >= MAX_DEPTH:
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
         # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
@@ -1364,7 +1394,8 @@ class Engine(object):
                        "params": params, "round": self.round, "kind": self.current_kind,
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
                        "unit_counters": self.unit_counters,
-                       "scene": self.input["scene"], "event_damage": event_damage, "engine": self}
+                       "scene": self.input["scene"], "event_damage": event_damage, "engine": self,
+                       "psychic_consumed": event_psychic}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing:
                         continue
@@ -1383,7 +1414,7 @@ class Engine(object):
                 owner = self.units[api.owner_uid] if api.owner_uid is not None else None
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
                        "event_team": event_team, "params": {}, "round": self.round,
-                       "skill_id": self.current_skill_id}
+                       "skill_id": self.current_skill_id, "psychic_consumed": event_psychic}
                 for fn, when_dead in list(api.callbacks.get(timing, ())):
                     if owner is not None and not owner.alive and target is not owner and not when_dead:
                         continue

@@ -1,0 +1,75 @@
+"""通灵技解析（官方通灵技原文，公开静态资源）。"""
+from aoqi_sim.psychic import parse_psychic
+
+EFFECT_MAX = ("化身为通灵形态，解除无法回血效果、[疗愈衰减]，获得30%生命值上限的灵盾值"
+              "（若自身死亡，则改为恢复20%生命值），然后立刻出手1次；")
+EFFECT_BASE = ("化身为通灵形态，解除无法回血效果、[疗愈衰减]，获得30%基础生命值上限的灵盾值"
+               "（若自身死亡，则改为恢复20%基础生命值上限的生命值），然后立刻出手1次；")
+
+KUNWU = ("每集齐14点通灵之魂，触发通灵：" + EFFECT_MAX + "\n通灵之魂收集方式：\n"
+         "1.己阵每位精灵首次死亡后，获得2点通灵之魂；\n"
+         "2.己阵完整回合结束后，若有任意神火、神草、神水、神无极精灵在完整回合内出手，获得5点通灵之魂；\n"
+         "3.进入战斗时，获得5点通灵之魂")
+DIANA = ("每3个己阵完整回合结束后，触发通灵：" + EFFECT_BASE + "\n可收集14点通灵之魂，通灵之魂收集方式：\n"
+         "1.己阵每位精灵首次死亡后，获得2点通灵之魂；\n"
+         "2.己阵精灵完整回合结束后，若有任意1位神速职业精灵在完整回合内出手，则获得2点通灵之魂"
+         "（若有2位及以上神速职业精灵在完整回合内出手，则强化至获得6点通灵之魂）")
+KUNLUN = ("每集齐12点通灵之魂，触发通灵：" + EFFECT_MAX + "\n通灵之魂收集方式：\n"
+          "1.己阵每位精灵首次死亡后，获得2点通灵之魂；\n"
+          "2.己阵完整回合结束后，根据全阵精灵在完整回合内的合计出手次数获得通灵之魂"
+          "（1次获得0点，2次获得2点，3次获得5点，4次获得8点，5次及以上获得12点）")
+SERBENA = ("每集齐12点通灵之魂，触发通灵：" + EFFECT_MAX + "\n通灵之魂收集方式：\n"
+           "1.己阵每位精灵首次死亡后，获得2点通灵之魂；\n"
+           "2.己阵精灵受到攻击后，全阵每合计令500%攻击伤害触发格挡，就获得6点通灵之魂；\n"
+           "3.己阵精灵出手后，全阵每合计令400%攻击伤害触发暴击，就获得4点通灵之魂")
+
+
+def test_threshold_trigger_and_max_hp_effect():
+    spec, unmodeled = parse_psychic(KUNWU)
+    assert unmodeled == []
+    assert spec["trigger"] == {"kind": "threshold", "n": 14}
+    assert spec["cap"] == 14
+    assert spec["effect"]["shield"] == {"rate": 0.3, "base": "max_hp"}
+    assert spec["effect"]["revive"] == {"rate": 0.2, "base": "max_hp"}
+    assert spec["rules"] == [
+        {"type": "首次死亡", "n": 2},
+        {"type": "回合内出手", "filter": {"elements": ["23", "21", "22", "27"]}, "n": 5},
+        {"type": "开战", "n": 5},
+    ]
+
+
+def test_period_trigger_cap_and_boost():
+    spec, unmodeled = parse_psychic(DIANA)
+    assert unmodeled == []
+    assert spec["trigger"] == {"kind": "period", "turns": 3}
+    assert spec["cap"] == 14
+    assert spec["effect"]["shield"]["base"] == "base_hp"
+    assert spec["rules"][1] == {"type": "回合内出手", "filter": {"job": "神速"}, "n": 2,
+                                "boost": {"count": 2, "n": 6}}
+
+
+def test_action_count_table_and_damage_accumulators():
+    spec, _ = parse_psychic(KUNLUN)
+    assert spec["rules"][1] == {"type": "出手次数表", "table": {1: 0, 2: 2, 3: 5, 4: 8, 5: 12, "max": 5}}
+    spec, _ = parse_psychic(SERBENA)
+    assert spec["rules"][1:] == [
+        {"type": "伤害累计", "side": "受击", "event": "格挡", "per": 5.0, "n": 6},
+        {"type": "伤害累计", "side": "攻击", "event": "暴击", "per": 4.0, "n": 4},
+    ]
+
+
+def test_unknown_rule_is_reported_not_dropped():
+    text = KUNWU.replace("3.进入战斗时，获得5点通灵之魂", "3.己阵精灵变身后，获得3点通灵之魂")
+    spec, unmodeled = parse_psychic(text)
+    assert [r["type"] for r in spec["rules"]] == ["首次死亡", "回合内出手"]
+    assert unmodeled == ["己阵精灵变身后，获得3点通灵之魂"]
+
+
+def test_unknown_trigger_or_effect_rejects_whole_skill():
+    shenyun = ("每个大回合的特定时机触发通灵：\n1.黛安娜首次出手后（不包括因触发通灵获得的出手）；\n"
+               "可收集12点通灵之魂，通灵之魂收集方式：\n1.己阵每位精灵首次死亡后，获得2点通灵之魂")
+    assert parse_psychic(shenyun) == (None, [shenyun])
+    full_heal = ("每集齐10点通灵之魂，触发通灵：解除初级负面效果、控制技、无法回血效果、[疗愈衰减]，"
+                 "恢复满血并化身为通灵形态，然后立刻出手1次；\n通灵之魂收集方式：\n"
+                 "1.己阵每位精灵首次死亡后，获得2点通灵之魂")
+    assert parse_psychic(full_heal)[0] is None

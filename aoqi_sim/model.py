@@ -14,7 +14,9 @@ BattleInput 是纯 dict（便于 JSON 往返）：
 }
 单位：{"uid", "team", "fighter_id", "race_id", "element", "name", "slot", "panel", "skills", "skill_book",
        "relation", "plugins", "handlers", "tags", "initial", "job"（整数、字符串或 None）, "base_hp",
-       "base_race_id"（图鉴 groupRaceId 链的根 raceId）, "sex"（女、男、无或 None；取单位自身 raceId）}
+       "base_race_id"（图鉴 groupRaceId 链的根 raceId）, "sex"（女、男、无或 None；取单位自身 raceId）,
+       "psychic"（可选，通灵技规则：{"skill_id", "spec"（psychic.parse_psychic 的结果）, "form"（通灵形态
+       {"race_id", "normal", "ultimate"} 或 None）}）}
 base_hp：可选，手填的基础生命值上限（没有面板的单位用；面板生命优先）。
 skill_book：可选，默认 {}；以技能 ID 的十进制字符串为键，记录实际技能及倍率、次数、子句和 kind_hint。
 initial：战报中的开战快照（生命、灵盾、气势已包含开战时机的效果，引擎不再重复叠加这些数值）。
@@ -98,7 +100,8 @@ def _check_unit(u, where):
     if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot <= 8:
         raise InputError("%s：slot 应为 0–8" % where)
     for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None),
-                         ("handlers", []), ("job", None), ("base_hp", None), ("skill_book", {})):
+                         ("handlers", []), ("job", None), ("base_hp", None), ("skill_book", {}),
+                         ("psychic", None)):
         u.setdefault(key, copy.deepcopy(default))
     if "sex" in u and not (u["sex"] is None or (isinstance(u["sex"], str) and u["sex"] in ("女", "男", "无"))):
         raise InputError("%s.sex 应为女、男、无或 null" % where)
@@ -107,6 +110,11 @@ def _check_unit(u, where):
         if isinstance(u["element"], bool) or not isinstance(u["element"], (int, str)) or u["element"] == "":
             raise InputError("%s.element 应为整数、非空字符串或 null" % where)
         u["element"] = str(u["element"])
+    psychic = u["psychic"]
+    if psychic is not None and not (isinstance(psychic, dict) and isinstance(psychic.get("spec"), dict)
+                                    and {"trigger", "effect", "rules"} <= set(psychic["spec"])
+                                    and (psychic.get("form") is None or isinstance(psychic["form"], dict))):
+        raise InputError("%s.psychic 应为 {skill_id, spec{trigger, effect, rules}, form} 或 null" % where)
     if u["base_hp"] is not None and not (_num(u["base_hp"]) and u["base_hp"] > 0):
         raise InputError("%s.base_hp 应为正数或 null" % where)
     if u["job"] is not None and (isinstance(u["job"], bool) or not isinstance(u["job"], (int, str))):

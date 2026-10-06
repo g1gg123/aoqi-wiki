@@ -1,13 +1,30 @@
 import pytest
 
 from aoqi_sim.engine import Engine
+from aoqi_sim.psychic import parse_psychic
 from aoqi_sim.status import Status
 from tests.sim.simbuild import make_input, make_unit
 
 
+# 通灵技 807202 原文：通灵部分由通用通灵管理器负责（aoqi_sim/psychic_runtime.py），本文件的用例原本测的是
+# 处理器内的实现，现在改由装配出的 psychic 规则驱动，用来证明通用实现与原处理器行为一致
+PSYCHIC_807202 = (
+    "每3个己阵完整回合结束后，触发通灵：化身为通灵形态，解除无法回血效果、[疗愈衰减]，获得30%基础生命值上限的灵盾值"
+    "（若自身死亡，则改为恢复20%基础生命值上限的生命值），然后立刻出手1次；\n可收集14点通灵之魂，通灵之魂收集方式：\n"
+    "1.己阵每位精灵首次死亡后，获得2点通灵之魂；\n"
+    "2.己阵精灵完整回合结束后，若有任意1位神速职业精灵在完整回合内出手，则获得2点通灵之魂"
+    "（若有2位及以上神速职业精灵在完整回合内出手，则强化至获得6点通灵之魂）")
+FORM_7203 = {"race_id": 7203,
+             "normal": {"id": 107203, "multiplier": 1.5, "count": 1, "clauses": []},
+             "ultimate": {"id": 207203, "multiplier": 1.5, "count": 1, "clauses": []}}
+
+
 def battle():
+    spec, unmodeled = parse_psychic(PSYCHIC_807202)
+    assert spec is not None and unmodeled == []
     units = [make_unit(0, 1, 0, hp=100000, normal=1, ultimate=1,
-                       race_id=7202, handlers=["handler:7202"]),
+                       race_id=7202, handlers=["handler:7202"],
+                       psychic={"skill_id": 807202, "spec": spec, "form": FORM_7203}),
              make_unit(0, 2, 3, hp=100000), make_unit(1, 3, 0, hp=100000)]
     resources = {"0": {"通灵之魂": {"value": 0, "max": 14}},
                  "1": {"通灵之魂": {"value": 5, "max": 14}}}

@@ -9,6 +9,8 @@ from aoqi_client.formation_code import build_slots, decode, pets_by_base, race_i
 from aoqi_client.panel import PanelError, progression_props, template_key
 
 from .assemble import assemble_unit
+from .psychic import parse_psychic
+from .psychic_runtime import IMPLEMENTED as PSYCHIC_IMPLEMENTED, unsupported_part as psychic_unsupported_part
 from .handlers.race_7534 import RACE_IDS as JI_RACES, KING_RACES
 from .damage import skill_multiplier
 from .model import DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
@@ -102,6 +104,42 @@ def _progression_codes(record, keys=("sgs", "badge", "astrolabe")):
     return {"stargod": record.get("sgs"), "astrolabe": record.get("astrolabe"), "badge": record.get("badge")}
 
 
+def psychic_form(src, race_id, pet):
+    """通灵形态：默认 raceId + 1，要求天命技相同且形态记录没有通灵技（全图鉴 747 条中 644 条符合）；
+    不符合时返回 None（形态技能未知，通灵时不换技能）。"""
+    form_pet = (src.get("dictionary") or {}).get(str(_race_number(race_id) + 1))
+    if (not isinstance(form_pet, dict) or form_pet.get("legendSkillNo") != pet.get("legendSkillNo")
+            or form_pet.get("psychicsSkillNo") not in (None, "", 0, "0")):
+        return None
+    out = {"race_id": _race_number(race_id) + 1}
+    for kind, field in (("normal", "norSkillNo"), ("ultimate", "ultSkillNo")):
+        if form_pet.get(field) in (None, "", 0, "0"):
+            return None
+        out[kind] = skill_entry(src, form_pet.get(field))
+    return out
+
+
+def _attach_psychic(src, unit, pet):
+    """有通灵技的单位挂 unit["psychic"]（通用通灵管理器读取），返回未建模的说明（「通灵技：…」）。"""
+    skill_id = pet.get("psychicsSkillNo")
+    if skill_id in (None, "", 0, "0"):
+        return []
+    skill_id = _first_int(skill_id)
+    desc = _skill_desc(src, skill_id)
+    spec, unmodeled = parse_psychic(desc)
+    if spec is None:
+        return ["通灵技：%s" % (desc or skill_id)]
+    form = psychic_form(src, unit["race_id"], pet)
+    unit["psychic"] = {"skill_id": skill_id, "spec": spec, "form": form}
+    out = ["通灵技：%s" % text for text in unmodeled]
+    for rule in spec["rules"]:
+        if rule["type"] not in PSYCHIC_IMPLEMENTED or psychic_unsupported_part(rule):
+            out.append("通灵技：收集规则「%s」未实现" % rule["type"])
+    if form is None:
+        out.append("通灵技：通灵形态（raceId+1）不符合规律，通灵时不换技能")
+    return out
+
+
 def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=None):
     """给每个单位挂词条/养成插件与专属处理器，返回 {uid: 未建模清单}。
 
@@ -150,6 +188,7 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
             items, unmodeled, _w = progression_items(codes.get(u["uid"]), cfg, plugins)
         r = assemble_unit(u, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, handler_races, items,
                           texts_of=texts_of, base_of=base_of, handler_aliases=handler_aliases)
+        r["clauses"].extend(_attach_psychic(src, u, pet))
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
     for owner in units:
