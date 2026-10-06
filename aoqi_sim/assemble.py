@@ -123,6 +123,11 @@ def _handler_translates_skills(race_id):
     return bool(getattr(load_handlers().get(race_id), "TRANSLATE_SKILLS", False))
 
 
+def _handler_translate_clauses(race_id):
+    from .handlers import load_handlers
+    return tuple(getattr(load_handlers().get(race_id), "TRANSLATE_CLAUSES", ()))
+
+
 def _attach(unit, item):
     if item not in unit["plugins"]:
         unit["plugins"].append(item)
@@ -181,6 +186,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     handled = handled_race is not None
     # 处理器声明 TRANSLATE_SKILLS 时只负责天命，普攻/超杀/技能簿子句照常翻译（如昆吾的「出手后，获得[连击]」）
     translate_skills = handled and _handler_translates_skills(handled_race)
+    handler_translate_clauses = _handler_translate_clauses(handled_race) if handled else ()
     if handled:
         unit["handlers"] = ["handler:%d" % handled_race]
     elif spirit_plugins and base_race != _LOVE_BASE:
@@ -189,11 +195,11 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             _attach(unit, spirit_id)
 
     def take(label, source, n, clause):
-        """能翻译的子句挂内联插件；有专属处理器的单位不翻译（处理器可能已实现同一句，避免重复生效）。"""
+        """能翻译的子句挂内联插件；处理器仅放行明确交给翻译器的原句。"""
         if source in ("normal", "ultimate", "legend") and any(
                 pattern.fullmatch(_clause_text(clause)) for pattern in ENGINE_CLAUSES):
             return
-        if not handled or translate_skills:
+        if not handled or translate_skills or clause in handler_translate_clauses:
             if base_race == _LOVE_BASE and unit["skills"].get(source, {}).get("id") in _LOVE_SKILLS:
                 clause = _love_remainder(clause)
                 if not clause:
@@ -234,7 +240,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             clauses.append("技能%s：%s" % (entry["id"], clause))
     for n, clause in enumerate(split_clauses(legend_desc), 1):
         if not clause.startswith("拥有"):
-            if not handled:
+            if not handled or clause in handler_translate_clauses:
                 take("天命", "legend", n, clause)
             continue
         if "免疫气势降低" in clause and "词条:免疫气势降低" in entry_ids:

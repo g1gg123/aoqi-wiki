@@ -61,13 +61,14 @@ def test_revive_to_higher_hp_still_counts_as_damage():
 def test_missing_capabilities_reported_once_and_no_fake_seed_or_absorption():
     eng = battle()
     messages = [x["message"] for x in eng.unsupported_list]
-    assert len(messages) == len(set(messages)) == 5
-    for word in ("神速", "极限战斗力", "圣庭之种", "吸收", "非直接伤害"):
+    assert len(messages) == len(set(messages)) == 4
+    for word in ("神速", "极限战斗力", "圣庭之种", "非直接伤害"):
         assert any(word in message for message in messages)
+    assert not any("吸收敌阵2点通灵之魂" in message for message in messages)
     me = eng.units["0:1"]
     for _ in range(4):
         eng.execute(me, "ultimate", me.spec["skills"]["ultimate"])
-    assert len(eng.unsupported_list) == 5
+    assert len(eng.unsupported_list) == 4
     assert eng.resources[0]["通灵之魂"]["value"] == 0
     assert eng.resources[1]["通灵之魂"]["value"] == 9
     assert not eng.statuses.has(me.uid, "圣庭之种")
