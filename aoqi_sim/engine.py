@@ -1082,6 +1082,11 @@ class Engine(object):
         if components is not None:
             components["critical"], components["block"], components["immune"] = (
                 j["critical"], j["block"], immune_clear)
+        event_hit = {"critical": bool(j.get("critical")), "block": bool(j.get("block")),
+                     "immune": bool(immune or immune_clear or
+                                    (self.statuses.has(target_uid, "免疫") and not power)),
+                     "multiplier": multiplier,
+                     "restraint": self.restraint_coef(a, t, report=False, raw=True)}
         # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
         self.fire("受击", actor=a, target=t)
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
@@ -1107,7 +1112,7 @@ class Engine(object):
                                                  "range": ran, "damage_type": "直接", "components": components,
                                                  "instant_roll": instant_roll})
         self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
-        self.fire("受击后", actor=a, target=t, event_damage=dealt)
+        self.fire("受击后", actor=a, target=t, event_damage=dealt, event_hit=event_hit)
         self._check_end()
         return value
 
@@ -1379,7 +1384,8 @@ class Engine(object):
         self.unsupported(message, source)
 
     # ---- 钩子与安全保护 ----
-    def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None, event_psychic=None):
+    def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None, event_psychic=None,
+             event_hit=None):
         if self.depth >= MAX_DEPTH:
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
         # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
@@ -1394,7 +1400,8 @@ class Engine(object):
                        "params": params, "round": self.round, "kind": self.current_kind,
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
                        "unit_counters": self.unit_counters,
-                       "scene": self.input["scene"], "event_damage": event_damage, "engine": self,
+                       "scene": self.input["scene"], "event_damage": event_damage, "event_hit": event_hit,
+                       "engine": self,
                        "psychic_consumed": event_psychic}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing:
@@ -1414,7 +1421,8 @@ class Engine(object):
                 owner = self.units[api.owner_uid] if api.owner_uid is not None else None
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
                        "event_team": event_team, "params": {}, "round": self.round,
-                       "skill_id": self.current_skill_id, "psychic_consumed": event_psychic}
+                       "skill_id": self.current_skill_id, "psychic_consumed": event_psychic,
+                       "event_hit": event_hit}
                 for fn, when_dead in list(api.callbacks.get(timing, ())):
                     if owner is not None and not owner.alive and target is not owner and not when_dead:
                         continue

@@ -10,16 +10,24 @@ docs/research/2026-10-02-psychic-mechanics.md。每位通灵师绑定一个 Hand
   永久换成通灵形态技能；立即获得不占常规队列的额外完整回合。消耗全部真实魂由 engine.trigger_psychic 负责。
 - 灵盾与恢复的基数：原文「基础生命值上限」与「生命值上限」两种写法实测都按面板生命（伏妖处理器的实测结论），
   没有面板时退回开战生命上限（待验证）。
+- 伤害累计：每个受击段按攻击倍率的百分数累计，攻击侧在出手结算后、受击侧在当前受击后结算；跨整场保留余数，
+  不按回合清零。R4/R5 的事件倍率累计口径尚待战报验证。
+- 存活属性计数：开战记录阵营单位属性，己方完整回合结束按记录属性统计当前存活单位。
+- 出手目标数：出手前记录当时存活的敌方单位，出手结算后对目标 uid 去重并比较是否覆盖该集合。
+- 出手次数表：己方完整回合结束按全阵完整回合内出手记录的条目数查表，重复出手分别计数。
+- 阵营资源阈值：己方完整回合结束读取同名阵营资源。
+- 神平衡增减伤：本回合至少一位神平衡出手后，己方完整回合结束统计存活神平衡单位的两种状态。
 """
 import math
 
-from .jobs import is_speed
+from .jobs import base_job, is_speed
 from .status import Status
 
 SOURCE = "通灵技"
 # 「无法行动」的近似判定：引擎还没有这一状态，只能按控制类状态名判断（沿用伏妖处理器）
 CONTROL_STATUSES = ("无法行动", "灵力枷锁", "眩晕", "冰冻", "封印", "混乱", "睡眠", "石化")
-IMPLEMENTED = ("首次死亡", "开战", "回合内出手", "敌方无法行动")
+IMPLEMENTED = ("首次死亡", "开战", "回合内出手", "敌方无法行动", "伤害累计", "存活属性计数",
+               "出手目标数", "出手次数表", "阵营资源阈值", "神平衡增减伤")
 
 
 def register(api, psychic):
@@ -27,8 +35,13 @@ def register(api, psychic):
     spec = psychic["spec"]
     source = "%s %s" % (SOURCE, psychic.get("skill_id"))
     rules = spec["rules"]
+    opening_elements = {}
+    action_enemies = {}
 
     def on_start(api, ctx):
+        # 在开战钩子期间保存初始属性，后续改变属性不影响 R6 的属性判定。
+        opening_elements.clear()
+        opening_elements.update((unit.uid, unit.element) for unit in api.units(api.team, alive=False))
         for rule in rules:
             if rule["type"] not in IMPLEMENTED or unsupported_part(rule):
                 api.unsupported("通灵之魂收集规则「%s」未实现" % rule["type"], source)
@@ -60,6 +73,86 @@ def register(api, psychic):
             boost = rule.get("boost")
             gain = boost["n"] if boost is not None and count >= boost["count"] else rule["n"]
             api.change_resource(api.team, "通灵之魂", gain, source)
+
+        for rule in rules:
+            kind = rule["type"]
+            if kind == "存活属性计数":
+                count = sum(1 for unit in api.units(api.team, alive=True)
+                            if opening_elements.get(unit.uid) in rule["elements"])
+                gain = min(count * rule["n"], rule["max"])
+                if gain:
+                    api.change_resource(api.team, "通灵之魂", gain, source)
+            elif kind == "出手次数表":
+                table = rule["table"]
+                count = len(api.turn_actors(api.team))
+                maximum = table["max"]
+                gain = table.get(maximum, 0) if count >= maximum else table.get(count, 0)
+                if gain:
+                    api.change_resource(api.team, "通灵之魂", gain, source)
+            elif kind == "阵营资源阈值":
+                if api.resource(api.team, rule["resource"]) >= rule["gte"]:
+                    api.change_resource(api.team, "通灵之魂", rule["n"], source)
+            elif kind == "神平衡增减伤":
+                if not any(base_job(unit.spec.get("job")) == "神平衡" for unit in actors):
+                    continue
+                gain = 0
+                for unit in api.units(api.team, alive=True):
+                    if base_job(unit.spec.get("job")) != "神平衡":
+                        continue
+                    has_up = api.has_status(unit.uid, "伤害提升")
+                    has_down = api.has_status(unit.uid, "受伤降低")
+                    if has_up and has_down:
+                        gain += rule["both"]
+                    elif has_up or has_down:
+                        gain += rule["n"]
+                gain = min(gain, rule["max"])
+                if gain:
+                    api.change_resource(api.team, "通灵之魂", gain, source)
+
+    def on_before_action(api, ctx):
+        actor = ctx["actor"]
+        if actor is None or actor.team != api.team:
+            return
+        action_enemies[actor.uid] = set(unit.uid for unit in api.units(team=1 - api.team, alive=True))
+
+    def on_action_settled(api, ctx):
+        actor = ctx["actor"]
+        if actor is None or actor.team != api.team:
+            return
+        targets = set(api.current_targets)
+        before = action_enemies.pop(actor.uid, set())
+        if targets:
+            for index, rule in enumerate(rules, 1):
+                if rule["type"] == "伤害累计" and rule["side"] == "攻击":
+                    _settle_damage_rule(api, rule, index, source)
+                elif rule["type"] == "出手目标数":
+                    gain = len(targets) * rule["per"]
+                    if len(targets) >= rule["many"]["count"]:
+                        gain += rule["many"]["n"]
+                    if before and before <= targets:
+                        gain += rule["all"]
+                    if gain:
+                        api.change_resource(api.team, "通灵之魂", gain, source)
+
+    def on_after_hit(api, ctx):
+        actor, target = ctx["actor"], ctx["target"]
+        hit = ctx.get("event_hit") or {}
+        for index, rule in enumerate(rules, 1):
+            if rule["type"] != "伤害累计" or not _hit_matches(rule["event"], hit):
+                continue
+            multiplier = hit.get("multiplier")
+            if multiplier is None:
+                continue
+            if rule["side"] == "攻击":
+                if actor is None or actor.team != api.team:
+                    continue
+            elif target is None or target.team != api.team:
+                continue
+            points = int(round(multiplier * 100))
+            if points:
+                api.add_counter(api.owner_uid, _damage_counter(index), points, source)
+            if rule["side"] == "受击":
+                _settle_damage_rule(api, rule, index, source)
 
     def on_enemy_struck(api, ctx):
         target = ctx["target"]
@@ -112,6 +205,9 @@ def register(api, psychic):
     api.on("首次死亡", on_first_death, when_dead=True)
     api.on("完整回合结束", on_turn_end, when_dead=True)
     api.on("完整回合结束后", on_turn_end_after, when_dead=True)
+    api.on("出手前", on_before_action, when_dead=True)
+    api.on("出手结算后", on_action_settled, when_dead=True)
+    api.on("受击后", on_after_hit, when_dead=True)
     api.on("受击", on_enemy_struck, when_dead=True)
     api.on("击杀", on_enemy_struck, when_dead=True)
     api.on("通灵", on_psychic, when_dead=True)
@@ -131,9 +227,47 @@ def psychic_gaps(desc):
 
 
 def unsupported_part(rule):
-    """规则里第一期没实现的部分（按灵初梦之队标签筛选、按人数额外加点）。"""
+    """规则里尚未实现的部分（灵初梦之队筛选、闪避判定等）。"""
     if rule["type"] == "回合内出手":
         return "tag" in rule["filter"] or "extra_per" in rule
+    if rule["type"] == "伤害累计" and rule.get("event") == "闪避":
+        return True
+    if rule["type"] == "阵营资源阈值":
+        # 引擎里还没有任何来源产生[闪避灵力]（法纳斯技能的「令己阵获得N点[闪避灵力]」未翻译），读到的永远是 0；
+        # 读取逻辑保留，来源建模后再去掉这一条
+        return True
+    return False
+
+
+def _damage_counter(index):
+    return "通灵累计·%d" % index
+
+
+def _settle_damage_rule(api, rule, index, source):
+    """累计值按整数百分数保存；R4/R5 按攻击倍率累加、余数跨回合保留的口径待验证。"""
+    threshold = int(round(rule["per"] * 100))
+    if threshold <= 0:
+        return
+    name = _damage_counter(index)
+    accumulated = api.counter(api.owner_uid, name)
+    count = accumulated // threshold
+    if count <= 0:
+        return
+    api.change_resource(api.team, "通灵之魂", count * rule["n"], source)
+    api.add_counter(api.owner_uid, name, -(count * threshold), source)
+
+
+def _hit_matches(event, hit):
+    if event == "属性克制":
+        return hit.get("restraint", 1.0) > 1
+    if event == "暴击":
+        return bool(hit.get("critical"))
+    if event == "格挡":
+        return bool(hit.get("block"))
+    if event == "免疫":
+        return bool(hit.get("immune"))
+    if event == "闪避":
+        return bool(hit.get("dodge"))
     return False
 
 
