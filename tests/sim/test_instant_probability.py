@@ -20,7 +20,7 @@ PROBABILITY_CLAUSES = [
     ("出手前，有25%概率获得[瞬杀]（持续1次攻击", 0.25, []),
     ("出手前，有75%概率获得[瞬杀]（持续1次攻击）", 0.75, []),
     ("出手前，令目标获得[疗愈衰减·60%]，并有75%概率令自身获得[瞬杀]（持续1次出手）",
-     0.75, ["令目标获得[疗愈衰减·60%]"]),
+     0.75, []),
 ]
 
 
@@ -58,6 +58,8 @@ def test_probability_instant_translates_only_the_four_supported_clauses():
         assert plugin["triggers"][0]["when"] == "出手前"
         assert plugin["triggers"][0]["if"]["skill.kind"] == "ultimate"
         assert rest == expected_rest
+        if chance == 0.75 and index == 4:
+            assert plugin["triggers"][0]["do"][0]["name"] == "疗愈衰减"
 
 
 def test_unrelated_probability_clause_stays_untranslated():

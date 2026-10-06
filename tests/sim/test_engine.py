@@ -506,6 +506,66 @@ def test_shield_heal_destroy():
     assert hit["damage_type"] == "毁灭" and hit["predicted"] == 500
 
 
+def test_heal_revive_effect_restores_dead_unit_by_healing_amount():
+    from aoqi_sim.effects import apply_effect
+
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0, hp=500)])
+    target = eng.units["1:2"]
+    target.alive, target.hp = False, 0
+
+    apply_effect(eng, {"effect": "回血", "value": 120, "revive": True}, ["1:2"],
+                 {"owner": eng.units["0:1"]}, "测试回血")
+
+    assert target.alive and target.hp == 120
+    assert [event["type"] for event in eng.log if event["unit"] == "1:2"][-1] == "复生"
+
+
+def test_non_reviving_heal_does_not_consume_healing_decay_on_dead_unit():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    target = eng.units["1:2"]
+    target.alive, target.hp = False, 0
+    eng.add_status("1:2", Status("疗愈衰减", "状态来源", params={"amount": 40}), "状态来源")
+
+    eng.heal("1:2", 100, "普通回血")
+
+    assert not target.alive and target.hp == 0
+    assert eng.statuses.has("1:2", "疗愈衰减")
+    assert not [event for event in eng.log if event["type"] == "疗愈衰减"]
+
+
+def test_healing_decay_can_block_revival_and_is_consumed_once():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0, hp=500)])
+    target = eng.units["1:2"]
+    target.alive, target.hp = False, 0
+    eng.add_status("1:2", Status("疗愈衰减", "状态来源", params={"amount": 60}), "状态来源")
+
+    eng.heal("1:2", 40, "第一次回血", revive=True)
+
+    assert not target.alive and target.hp == 0
+    assert not eng.statuses.has("1:2", "疗愈衰减")
+    decay = [event for event in eng.log if event["type"] == "疗愈衰减"][-1]
+    assert {key: decay[key] for key in ("unit", "reduce", "after_value", "source")} == {
+        "unit": "1:2", "reduce": 60, "after_value": 0, "source": "第一次回血"}
+    assert [event for event in eng.log if event["type"] == "状态结束"][-1]["name"] == "疗愈衰减"
+
+    eng.heal("1:2", 150, "第二次回血", revive=True)
+
+    assert target.alive and target.hp == 150
+
+
+def test_healing_decay_subtracts_amount_from_next_heal():
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0, hp=300)])
+    target = eng.units["1:2"]
+    target.hp = 100
+    eng.add_status("1:2", Status("疗愈衰减", "状态来源", params={"amount": 25}), "状态来源")
+
+    eng.heal("1:2", 100, "治疗")
+
+    assert target.hp == 175
+    decay = [event for event in eng.log if event["type"] == "疗愈衰减"][-1]
+    assert (decay["reduce"], decay["after_value"]) == (25, 75)
+
+
 def test_revive_keeps_queue_and_skips_kill_hooks():
     killed = load_plugin({"id": "k", "name": "k", "status": "待验证", "triggers": [
         {"when": "击杀", "target": "行动者", "do": [{"effect": "改气势", "value": 7}]}]})
@@ -694,7 +754,7 @@ def test_before_action_hidden_target_is_not_reselected():
     assert engine.current_targets == ["1:2"]
 
 
-def test_owner_base_heal_targets_lowest_two_and_uses_owner_panel_hp():
+def test_lowest_health_heal_targets_two_and_uses_each_target_panel_hp():
     from aoqi_sim.clauses import translate
 
     plugin_data = translate(
@@ -710,8 +770,8 @@ def test_owner_base_heal_targets_lowest_two_and_uses_owner_panel_hp():
     enemy = make_unit(1, 4, 0, hp=100000, speed=1)
     result = Engine(make_input([owner, lowest, second, enemy], max_rounds=1), {plugin["id"]: plugin}).run()
 
-    assert result["final"]["0:2"]["hp"] == 300                # 按目标生命上限封顶
-    assert result["final"]["0:3"]["hp"] == 570                # floor(1234 × 30%)，不取目标面板 2000
+    assert result["final"]["0:2"]["hp"] == 190                # 100 + floor(300 × 30%)
+    assert result["final"]["0:3"]["hp"] == 800                # 200 + floor(2000 × 30%)
     healed = [event for event in kinds(result, "回血")]
     assert [event["unit"] for event in healed] == ["0:2", "0:3"]
 
@@ -734,6 +794,31 @@ def test_owner_base_effect_reports_missing_owner_or_owner_base_hp():
     apply_effect(engine, effect, ["1:4"], {"owner": engine.units["0:3"]}, "插件 owner-base")
     assert engine.unsupported_list and "效果来源 0:3 没有基础生命值上限" in engine.unsupported_list[-1]["message"]
     assert engine.units["1:4"].hp == engine.units["1:4"].max_hp
+
+
+def test_healing_decay_effect_uses_owner_base_hp_and_rejects_missing_base():
+    from aoqi_sim.effects import apply_effect
+
+    effect = {"effect": "加状态", "name": "疗愈衰减", "params": {"value": 0.25}}
+    owner = make_unit(0, 1, 0, hp=1234)
+    target = make_unit(0, 2, 1)
+    engine = _eng([owner, target, make_unit(1, 3, 0)])
+    apply_effect(engine, effect, ["0:2"], {"owner": engine.units["0:1"]}, "疗愈衰减插件")
+    assert engine.statuses.get("0:2", "疗愈衰减").params["amount"] == 308
+
+    no_base_owner = make_unit(0, 4, 1, panel=None,
+                              initial={"max_hp": 1000, "hp": 1000, "vigour": 0, "shield": 0})
+    target = make_unit(0, 5, 2)
+    engine = _eng([no_base_owner, target, make_unit(1, 6, 0)])
+    apply_effect(engine, effect, ["0:5"], {"owner": engine.units["0:4"]}, "疗愈衰减插件")
+    assert engine.unsupported_list and "没有基础生命值上限" in engine.unsupported_list[-1]["message"]
+    assert not engine.statuses.has("0:5", "疗愈衰减")
+
+    target = make_unit(0, 7, 1)
+    engine = _eng([target, make_unit(1, 8, 0)])
+    apply_effect(engine, effect, ["0:7"], {"owner": None}, "疗愈衰减插件")
+    assert engine.unsupported_list and "没有基础生命值上限" in engine.unsupported_list[-1]["message"]
+    assert not engine.statuses.has("0:7", "疗愈衰减")
 
 
 def test_owner_base_shield_uses_effect_source_panel_hp():

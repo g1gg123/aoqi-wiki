@@ -1254,9 +1254,23 @@ class Engine(object):
         u.shield += value
         self._emit({"type": "灵盾", "unit": uid, "value": value, "after": u.shield, "source": source})
 
-    def heal(self, uid, value, source):
+    def heal(self, uid, value, source, revive=False):
         u = self.units[uid]
-        if not u.alive or value <= 0 or self._snapshot_hold(uid, "回血", source):
+        if self._snapshot_hold(uid, "回血", source):
+            return
+        if not u.alive and not revive:
+            return
+        decay = self.statuses.get(uid, "疗愈衰减")
+        if decay is not None:
+            value = max(0, value - decay.params.get("amount", 0))
+            self.remove_status(uid, "疗愈衰减", source)
+            self._emit({"type": "疗愈衰减", "unit": uid, "reduce": decay.params.get("amount", 0),
+                        "after_value": value, "source": source})
+        if not u.alive:
+            if revive and value > 0:
+                self.revive(uid, value, source)
+            return
+        if value <= 0:
             return
         before = u.hp
         u.hp = min(u.max_hp, u.hp + value)

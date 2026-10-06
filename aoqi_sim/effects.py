@@ -40,7 +40,7 @@ IMPLEMENTED = {
               "panel_param?": "panel_param"},
     "移除状态": {"name": "str"},
     "加灵盾": {"value?": "number", "base_hp_rate?": "number", "base?": "str"},
-    "回血": {"value?": "number", "base_hp_rate?": "number", "base?": "str"},
+    "回血": {"value?": "number", "base_hp_rate?": "number", "base?": "str", "revive?": "bool"},
     "额外出手": {"kind": "extra_kind"},
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number"},
@@ -102,6 +102,12 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：积木 %s 的 base=owner 只能与 base_hp_rate 一起使用" % (where, name))
         if "value" in d:
             raise PluginError("%s：积木 %s 的 base=owner 不能与 value 同时出现" % (where, name))
+    if name == "加状态" and d.get("name") == "疗愈衰减":
+        params = d.get("params")
+        if not isinstance(params, dict) or "value" not in params:
+            raise PluginError("%s：加状态 疗愈衰减 必须提供 params.value" % where)
+        if not _is_ref(params["value"]):
+            _check_value(params["value"], "number", "%s.params.value" % where)
     if name == "加状态" and "upgrade" in d and "duration" not in d:
         raise PluginError("%s：加状态带 upgrade 时必须提供 duration" % where)
     if name == "毁灭伤害" and ("value" in d) == ("rate" in d):
@@ -136,6 +142,8 @@ def validate_effect(d, where, declared=()):
 def _check_value(v, kind, where):
     if kind == "number" and not (isinstance(v, (int, float)) and not isinstance(v, bool)):
         raise PluginError("%s 应为数值" % where)
+    if kind == "bool" and not isinstance(v, bool):
+        raise PluginError("%s 应为布尔值" % where)
     if kind == "str" and not (isinstance(v, str) and v):
         raise PluginError("%s 应为非空字符串" % where)
     if kind == "stat" and not (isinstance(v, str) and v in STAT_GROUPS):
@@ -240,8 +248,16 @@ def apply_effect(engine, effect, targets, ctx, source):
             else:
                 engine.strike(owner.uid, uid, effect["multiplier"], source)
     elif name == "加状态":
-        cost = effect.get("cost")
         for uid in targets:
+            params = dict(effect.get("params") or {})
+            if effect["name"] == "疗愈衰减":
+                owner = ctx.get("owner")
+                base = engine.known_base_hp(owner.uid) if owner is not None else None
+                if base is None:
+                    engine.unsupported("效果来源没有基础生命值上限，无法计算疗愈衰减", source)
+                    continue
+                params["amount"] = math.floor(base * params["value"])
+            cost = effect.get("cost")
             if cost is not None:             # 强化之力：够才生效；抵抗之力：够则令效果无效
                 paid = engine.pay_power(uid, cost["kind"], cost["value"], source)
                 if paid != (cost["kind"] == "强化之力"):
@@ -250,7 +266,6 @@ def apply_effect(engine, effect, targets, ctx, source):
             upgrade = effect.get("upgrade")
             if upgrade is not None and engine.pay_power(uid, upgrade["kind"], upgrade["value"], source):
                 duration = None
-            params = dict(effect.get("params") or {})
             panel_param = effect.get("panel_param")
             if panel_param is not None:
                 owner = ctx.get("owner")
@@ -287,7 +302,10 @@ def apply_effect(engine, effect, targets, ctx, source):
                         engine.unsupported("%s 没有基础生命值上限（无面板），无法计算%s" % (uid, name), source)
                     continue
                 amount = math.floor(base * effect["base_hp_rate"])
-            (engine.add_shield if name == "加灵盾" else engine.heal)(uid, amount, source)
+            if name == "加灵盾":
+                engine.add_shield(uid, amount, source)
+            else:
+                engine.heal(uid, amount, source, revive=effect.get("revive", False))
     elif name == "额外出手":
         for uid in targets:
             engine.grant_extra_action(uid, effect["kind"], source)

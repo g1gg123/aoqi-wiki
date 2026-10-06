@@ -34,6 +34,25 @@ def test_translatable_clauses_become_inline_plugins_after_entries():
     assert out["clauses"] == ["超杀：出手后，获得[战意]"]
 
 
+def test_assemble_uses_caster_base_for_mirui_heals_in_both_translation_paths():
+    heal = "出手后，令己阵生命值最低的1位精灵恢复自身30%基础生命值上限的生命值"
+    shield = "出手后，令己阵生命值最低的1位存活精灵获得自身30%基础生命值上限的灵盾值"
+
+    for race, uses_caster_base in ((7282, True), (6799, False)):
+        unit = _unit(race, ult_clauses=[heal])
+        unit["base_race_id"] = race
+        unit["skill_book"] = {"300": {"id": 300, "kind_hint": "ultimate", "clauses": [shield]}}
+
+        assemble_unit(unit, "", set(), ())
+
+        inline = [item["plugin"] for item in unit["plugins"]
+                  if isinstance(item, dict) and "plugin" in item]
+        assert len(inline) == 2
+        for plugin in inline:
+            effect = plugin["triggers"][0]["do"][0]
+            assert effect.get("base") == ("owner" if uses_caster_base else None)
+
+
 def test_assemble_rewrites_only_following_psychic_consumption_tiers():
     header = "通灵时，根据消耗通灵之魂的数量获得额外效果："
     supported = "消耗8点及以上：自身获得[连击]"

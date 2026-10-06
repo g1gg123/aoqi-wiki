@@ -91,6 +91,7 @@ _STATUSES = {
     "战略闪避": (("正面",), None, None),    # 闪避效果未实现（重放按战报判定），翻译用于强化之力消耗与状态判定
     "灵力枷锁": (("灵初", "负面"), None, None),
     "死亡复生": (("正面",), "hp_rate", "pct"),
+    "疗愈衰减": (("灵初", "负面"), "value", "pct"),
     "逆克制不减伤": (("灵初", "正面"), None, None),
 }
 _STACKABLE = "可叠加"
@@ -395,13 +396,17 @@ def _segment(seg, timing, leftovers=None):
         if any(kind != "limit" for kind, _ in notes):
             raise _Reject("己阵生命值最低目标的回血或灵盾说明")
         match = lowest_heal or lowest_shield
-        selector = "己阵生命值最低%s位" % match.group(1)
         if lowest_heal is not None:
             rate = lowest_heal.group(2) or lowest_heal.group(3)
-            effect = {"effect": "回血", "base_hp_rate": float(rate) / 100, "base": "owner"}
+            living_only = "存活" in heal_text
+            selector = "己阵存活生命值最低%s位" % match.group(1) if living_only else (
+                "己阵生命值最低%s位" % match.group(1))
+            effect = {"effect": "回血", "base_hp_rate": float(rate) / 100}
+            if not living_only:
+                effect["revive"] = True
         else:
-            effect = {"effect": "加灵盾", "base_hp_rate": float(lowest_shield.group(2)) / 100,
-                      "base": "owner"}
+            selector = "己阵存活生命值最低%s位" % match.group(1)
+            effect = {"effect": "加灵盾", "base_hp_rate": float(lowest_shield.group(2)) / 100}
         return selector, [effect], limits
     for prefix, selector in _SUBJECTS:
         if seg.startswith(prefix):

@@ -14,12 +14,13 @@ from .jobs import BASE_JOBS, base_job
 TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
            "完整回合结束", "完整回合结束后", "大回合结束", "通灵")
 ROUND_SKILL_COUNTER = "本大回合技能%d出手次数"   # 引擎每次出手按技能号累加，大回合开始清零
-_LOWEST_HEALTH_SELECTOR = re.compile(r"^己阵生命值最低([1-9])位$")
+_LOWEST_HEALTH_SELECTOR = re.compile(r"^己阵(存活)?生命值最低([1-9])位$")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "己阵神速", "己阵神攻",
              "己阵神平衡", "己阵神盾", "敌阵所有精灵", "目标神攻", "目标非神攻", "攻击目标全体",
              "自身契约精灵", "自身神平衡或神盾契约精灵", "自身神速或神攻契约精灵",
              "自身及神平衡或神盾契约精灵", "自身身后存活精灵") + tuple(
-                 "己阵生命值最低%d位" % n for n in range(1, 10))
+                 selector % n for selector in ("己阵生命值最低%d位", "己阵存活生命值最低%d位")
+                 for n in range(1, 10))
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full",
               "target.base_job_in", "target.base_job_not_in", "owner.status", "owner.no_status",
@@ -454,14 +455,17 @@ def select(selector, filt, ctx, units, allow_dead=()):
             (u for u in units.values() if u.team == owner.team and u.slot % 3 == owner.slot % 3
              and u.slot // 3 > owner.slot // 3), key=lambda u: (u.slot, u.uid))
     elif lowest_health is not None:
-        count = int(lowest_health.group(1))
-        picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive),
-                        key=lambda u: (u.hp, u.slot, u.uid))[:count]
+        living_only = lowest_health.group(1) is not None
+        count = int(lowest_health.group(2))
+        candidates = (u for u in units.values() if u.team == ctx["team"] and (u.alive or not living_only))
+        picked = sorted(candidates, key=lambda u: (u.hp if u.alive else 0, u.slot, u.uid))[:count]
     else:
         mine = selector.startswith("己阵")
         picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),
                         key=lambda u: (u.slot, u.uid))
-    picked = [u for u in picked if u is not None and (u.alive or (explicit and u.uid in allow_dead))]
+    include_dead = lowest_health is not None and lowest_health.group(1) is None
+    picked = [u for u in picked if u is not None and
+              (u.alive or (explicit and u.uid in allow_dead) or include_dead)]
     if "tag" in filt:
         picked = [u for u in picked if filt["tag"] in u.tags]
     if "not_tag" in filt:

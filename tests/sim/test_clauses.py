@@ -588,19 +588,19 @@ def test_incoming_attack_and_attack_after_conditions_stay_narrow():
 @pytest.mark.parametrize("clause,source,when,selector,effect,limit", [
     ("出手后，令己阵生命值最低的2位精灵恢复自身30%基础生命值上限的生命值（可触发3次）",
      "ultimate", "出手结算后", "己阵生命值最低2位",
-     {"effect": "回血", "base_hp_rate": 0.3, "base": "owner"}, {"per_battle": 3}),
+     {"effect": "回血", "base_hp_rate": 0.3, "revive": True}, {"per_battle": 3}),
     ("受到伤害后，令己阵生命值最低的1位精灵恢复自身100%基础生命值上限的生命值（可触发2次）",
      "legend", "受击后", "己阵生命值最低1位",
-     {"effect": "回血", "base_hp_rate": 1.0, "base": "owner"}, {"per_battle": 2}),
+     {"effect": "回血", "base_hp_rate": 1.0, "revive": True}, {"per_battle": 2}),
     ("出手后，令己阵生命值最低的1位精灵恢复自身50%基础生命值上限的生命值（可触发3次）",
      "ultimate", "出手结算后", "己阵生命值最低1位",
-     {"effect": "回血", "base_hp_rate": 0.5, "base": "owner"}, {"per_battle": 3}),
+     {"effect": "回血", "base_hp_rate": 0.5, "revive": True}, {"per_battle": 3}),
     ("出手后，令己阵生命值最低的2位存活精灵恢复自身基础生命值上限20%的生命值",
-     "ultimate", "出手结算后", "己阵生命值最低2位",
-     {"effect": "回血", "base_hp_rate": 0.2, "base": "owner"}, None),
-    ("出手后，令己阵生命值最低的1位存活精灵获得自身30%基础生命值上限的灵盾值",
-     "ultimate", "出手结算后", "己阵生命值最低1位",
-     {"effect": "加灵盾", "base_hp_rate": 0.3, "base": "owner"}, None),
+     "ultimate", "出手结算后", "己阵存活生命值最低2位",
+     {"effect": "回血", "base_hp_rate": 0.2}, None),
+    ("出手后，令己阵生命值最低的1位精灵获得自身30%基础生命值上限的灵盾值",
+     "ultimate", "出手结算后", "己阵存活生命值最低1位",
+     {"effect": "加灵盾", "base_hp_rate": 0.3}, None),
 ])
 def test_lowest_health_heal_and_shield_sentences_translate_to_valid_plugins(
         clause, source, when, selector, effect, limit):
@@ -648,3 +648,10 @@ def test_self_heal_keeps_both_base_hp_rate_writings(heal_text, rate):
 def test_lowest_health_heal_rejects_non_limit_annotation():
     clause = "出手后，令己阵生命值最低的1位精灵恢复自身30%基础生命值上限的生命值（持续1次出手）"
     assert translate(clause, "ultimate", "skill.lowest-health.duration") is None
+
+
+def test_healing_decay_status_translates_with_percentage_value():
+    trigger = only(tr("出手前，令目标获得[疗愈衰减·60%]", "ultimate"))
+    assert trigger["target"] == "目标"
+    assert trigger["do"] == [{"effect": "加状态", "name": "疗愈衰减", "tags": ["灵初", "负面"],
+                              "max_stacks": 1, "params": {"value": 0.6}}]

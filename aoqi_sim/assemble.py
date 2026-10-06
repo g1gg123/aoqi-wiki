@@ -35,6 +35,22 @@ SPIRIT_PLUGINS[6764] = [
     ("精灵:6764:薄伽丘", "吞噬自身书灵获得3点[吞噬灵力]，并获得[噬神灵界]")]
 _LOVE_BASE = 7042
 _LOVE_SKILLS = frozenset((107109, 207109, 107043, 207043))
+# 精灵试用 trial-23：蜜蕊可的「恢复自身X%」按施放者基础生命，坎德尔按被治疗者，两者文字相同。
+HEAL_BY_CASTER = frozenset((7274, 7282))
+
+
+def _apply_caster_base_to_lowest_health_effects(plugin, base_race):
+    """蜜蕊可按来源精灵的基础生命计算最低生命目标的治疗与灵盾。"""
+    if base_race not in HEAL_BY_CASTER:
+        return plugin
+    for trigger in plugin.get("triggers", ()):
+        target = trigger.get("target") or ""
+        if not target.startswith(("己阵生命值最低", "己阵存活生命值最低")):
+            continue
+        for effect in trigger.get("do", ()):
+            if effect.get("effect") in ("回血", "加灵盾"):
+                effect["base"] = "owner"
+    return plugin
 
 # 这些词条由 Engine.begin 根据龙尊标签与极限战力统一发放权能状态。
 ENGINE_ENTRIES = frozenset(("龙尊觉醒",))
@@ -222,6 +238,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             if plugin is not None:
                 if translation_clause is not None:
                     plugin["source"]["text"] = source_clause
+                plugin = _apply_caster_base_to_lowest_health_effects(plugin, base_race)
                 translated.append({"id": pid, "plugin": plugin})
                 clauses.extend("%s：%s（部分未翻译）" % (label, x) for x in rest)
                 return
@@ -241,6 +258,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 plugin, rest = translate_partial(clause, entry.get("kind_hint") or "normal", pid,
                                                  skill_id=entry["id"])
                 if plugin is not None:
+                    plugin = _apply_caster_base_to_lowest_health_effects(plugin, base_race)
                     translated.append({"id": pid, "plugin": plugin})
                     clauses.extend("技能%s：%s（部分未翻译）" % (entry["id"], x) for x in rest)
                     continue
