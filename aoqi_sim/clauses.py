@@ -13,6 +13,12 @@ from .status import VALUE_KEYED
 # 技能文字里的出手后效果应在它们之后生效（与雷 race6986 的处理一致）。
 # 「通灵后」由重放识别出通灵事件后触发引擎时机「通灵」（见 aoqi_sim/replay.py 的 psychic_events）。
 _TIMINGS = (
+    (re.compile(r"^攻击前$"), "攻击前"),
+    (re.compile(r"^受到攻击前$"), "攻击前"),
+    (re.compile(r"^完整出手后$"), "出手结算后"),
+    (re.compile(r"^己阵完整回合结束后$"), "完整回合结束后"),
+    (re.compile(r"^首次通灵时$"), "通灵"),
+    (re.compile(r"^后续通灵时$"), "通灵"),
     (re.compile(r"^通灵后$"), "通灵"),
     (re.compile(r"^出手后$"), "出手结算后"),
     (re.compile(r"^出手前$"), "出手前"),
@@ -57,6 +63,7 @@ _LOWEST_HEALTH_SHIELD = re.compile(
     r"^令己阵生命值最低的([1-9])位(?:存活)?精灵获得自身(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
 _SHIELD = re.compile(r"^(?:自身)?(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
 _DESTROY_RATE = re.compile(r"^令目标受到自身(\d+(?:\.\d+)?)%双攻最大值的毁灭伤害$")
+_LOWER_BLOCK_POWER = re.compile(r"^令(目标|自身)降低(?:\[格挡之力\](\d+)点|(\d+)点\[格挡之力\])$")
 _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
 _PSYCHIC_SOUL_GAIN = re.compile(r"^(\d+)点通灵之魂$")
 _PSYCHIC_SOUL_LOSS = re.compile(r"^降低敌阵(\d+)点通灵之魂$")
@@ -408,13 +415,24 @@ def _segment(seg, timing, leftovers=None):
             selector = "己阵存活生命值最低%s位" % match.group(1)
             effect = {"effect": "加灵盾", "base_hp_rate": float(lowest_shield.group(2)) / 100}
         return selector, [effect], limits
+    lower_block = _LOWER_BLOCK_POWER.match(_PAREN.sub("", seg).strip())
+    if lower_block is not None:
+        notes = []
+        for paren in _PAREN.findall(seg):
+            notes.extend(_annotations(paren))
+        if any(kind != "limit" for kind, _ in notes):
+            raise _Reject("降低格挡之力的说明")
+        value = int(lower_block.group(2) or lower_block.group(3))
+        return lower_block.group(1), [{"effect": "改计数", "name": "格挡之力", "value": -value}], \
+            [value for kind, value in notes if kind == "limit"]
     for prefix, selector in _SUBJECTS:
         if seg.startswith(prefix):
             rest = seg[len(prefix):]
             break
     else:
         raise _Reject(seg)
-    if selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体") and timing not in ("出手前", "出手结算后"):
+    if selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体") and timing not in (
+            "出手前", "出手结算后", "攻击前"):
         raise _Reject("只有出手前或出手后有目标")
     effects, limits, part_leftovers = [], [], []
     parts = _split_top(rest, "与、和")
@@ -460,7 +478,8 @@ def _segment(seg, timing, leftovers=None):
         effects.append(effect)
     if not effects:
         raise _Reject("片段内没有可翻译的宾语")
-    if timing == "受击后" and any(effect.get("effect") == "额外出手" for effect in effects):
+    if timing in ("受击后", "攻击前", "受到攻击前") and any(
+            effect.get("effect") == "额外出手" for effect in effects):
         raise _Reject("受击时机不支持额外出手")
     if leftovers is not None:
         leftovers.extend(part_leftovers)
@@ -688,6 +707,8 @@ def translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None):
             plugin = _translate(clause, source, plugin_id, origin, skill_id, leftovers)
         except _Reject:
             return None, [original_clause]
+        if "上述所有效果" in clause and leftovers:
+            return None, [original_clause]
         # 剩下的片段里还有修饰其他片段的整体条件（概率、每…、根据…、直到…、期间…）时，
         # 已翻译的部分可能也受它约束，整条放弃；只有独立的「若…则…」分支可以单独留下。
         if any(_SCOPED_CONDITIONS.search(_PAREN.sub("", x)) for x in leftovers):
@@ -700,6 +721,8 @@ def translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None):
     try:
         plugin = _translate(clause, source, plugin_id, origin, skill_id, leftovers)
     except _Reject:
+        return None, [original_clause]
+    if "上述所有效果" in clause and leftovers:
         return None, [original_clause]
     if any(_LIMIT_TEXT.search(x) for x in leftovers):  # 未翻译部分的次数限制不能移给其他已翻译效果
         first_known = None
@@ -838,8 +861,14 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
         raise _Reject("带条件的双攻最大值毁灭伤害选人规则未知")
     attack_jobs = None
     complete_head = re.match(r"^(己阵)?完整回合结束后（持续(\d+)个完整回合）$", head)
+    team_turn_mod = re.match(r"^每([1-9]\d*)个己阵完整回合结束后$", head)
     if complete_head:
         when, m = "完整回合结束后", None
+    elif team_turn_mod is not None:
+        when, m = "完整回合结束后", None
+    elif head == "攻击带有灵初负面的精灵后":
+        when = "出手结算后" if "双攻最大值的毁灭伤害" in body else "受击后"
+        m = None
     else:
         for pattern, when in _TIMINGS:
             m = pattern.match(head)
@@ -854,20 +883,43 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
                     raise _Reject(head)
                 attack_jobs = [job for job in re.split(r"[或、]", m.group(1)) if job]
                 when, m = "出手前", None
+    protection_timing = "受到攻击前" if head == "受到攻击前" else when
     if head == "攻击后" and "双攻最大值的毁灭伤害" in body:
         # 已支持的毁灭伤害旧句式仍按出手结算时机处理；普通「攻击后」映射为受击后。
         when, m = "出手结算后", None
+        protection_timing = when
+    if body.startswith("就"):
+        body = body[1:].lstrip()
     cond = {}
-    if skill_id is not None and when not in ("出手前", "出手结算后"):
+    if skill_id is not None and (when not in ("出手前", "攻击前", "出手结算后")
+                                 or head == "受到攻击前"):
         raise _Reject("技能簿子句只支持出手时机")
-    if when in ("出手前", "出手结算后", "通灵"):
+    if when in ("出手前", "出手结算后", "通灵") or (when == "攻击前" and head == "攻击前"):
         # 「通灵后」的效果只属于通灵的那只精灵：行动者必须是插件持有者（与出手时机同一口径）
         cond["actor.is_owner"] = True
         if when != "通灵" and skill_id is not None:
             cond["skill.id"] = skill_id
-        elif when != "通灵" and source in ("normal", "ultimate"):
+        elif (when != "通灵" and source in ("normal", "ultimate")
+              and head not in ("完整出手后", "攻击前")):
             cond["skill.kind"] = source
-    if head == "首次受到伤害后":
+    if head == "攻击前":
+        cond["actor.is_owner"] = True
+    elif head == "受到攻击前":
+        cond["target.is_owner"] = True
+    elif head == "完整出手后":
+        cond["actor.is_owner"] = True
+    elif head == "己阵完整回合结束后":
+        cond["event.side"] = "己阵"
+    elif team_turn_mod is not None:
+        cond["event.side"] = "己阵"
+        cond["event.team_turns_mod"] = int(team_turn_mod.group(1))
+    elif head == "首次通灵时":
+        cond["actor.is_owner"] = True
+        cond["owner.psychic_nth"] = {"eq": 1}
+    elif head == "后续通灵时":
+        cond["actor.is_owner"] = True
+        cond["owner.psychic_nth"] = {"gte": 2}
+    elif head == "首次受到伤害后":
         cond["target.is_owner"] = True
         cond["event.damage_positive"] = True
     elif head == "受到攻击后":
@@ -881,6 +933,11 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
             cond["skill.kind"] = source
         if head == "攻击属性克制的目标后":
             cond["target.restrained"] = True
+    elif head == "攻击带有灵初负面的精灵后":
+        cond["actor.is_owner"] = True
+        cond["target.status_tags"] = ["灵初", "负面"]
+        if source in ("normal", "ultimate"):
+            cond["skill.kind"] = source
     if complete_head:
         if complete_head.group(1):
             cond["actor.is_owner"] = True
@@ -894,14 +951,16 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
             cond["round.gte"] = n
     triggers = []
     if body.startswith("若"):
-        conditional = _conditional_triggers(body, when, cond, leftovers)
+        conditional = _conditional_triggers(body, protection_timing, cond, leftovers)
+        for trigger in conditional:
+            trigger["when"] = when
         return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
                 "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
                 "note": "由 aoqi_sim/clauses.py 自动翻译", "triggers": conditional}
     parts = []                                   # [(片段原文, 选择器, 积木, 次数限制)]
     for seg in _split_top(body, "，"):
         try:
-            selector, effects, seg_limits = _segment(seg, when, leftovers)
+            selector, effects, seg_limits = _segment(seg, protection_timing, leftovers)
         except _Reject:
             if leftovers is None:
                 raise

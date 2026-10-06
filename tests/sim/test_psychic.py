@@ -128,7 +128,8 @@ def test_psychic_timing_is_a_known_timing():
     from aoqi_sim.plugins import TIMINGS
 
     assert "通灵" in TIMINGS
-    for value in ("2", True, 1.5, {"gt": 1}, {"gte": 0}, {"gte": 1, "lte": 2}, {}, [1]):
+    for value in ("2", True, 1.5, {"gt": 1}, {"eq": 0}, {"eq": True}, {"gte": 0},
+                  {"gte": 1, "lte": 2}, {}, [1]):
         with pytest.raises(PluginError, match="owner.psychic_nth"):
             load_plugin({"id": "x", "name": "x", "status": "待验证", "triggers": [
                 {"when": "通灵", "if": {"owner.psychic_nth": value}, "target": "自身",
@@ -147,6 +148,8 @@ def test_psychic_nth_condition_reads_unit_counters():
     assert not matches({"owner.psychic_nth": 3}, ctx)
     assert matches({"owner.psychic_nth": {"gte": 2}}, ctx)
     assert not matches({"owner.psychic_nth": {"gte": 3}}, ctx)
+    assert matches({"owner.psychic_nth": {"eq": 2}}, ctx)
+    assert not matches({"owner.psychic_nth": {"eq": 1}}, ctx)
     assert not matches({"owner.psychic_nth": 1}, {"owner": owner})       # 没有计数器时按 0 计
     assert not matches({"owner.psychic_nth": 1}, {"unit_counters": counters})
     plugin = load_plugin({"id": "nth", "name": "第2次通灵起", "status": "待验证", "triggers": [
@@ -154,6 +157,10 @@ def test_psychic_nth_condition_reads_unit_counters():
          "do": [{"effect": "属性加成", "stat": "暴击率", "value": 0.2}]}]})
     assert select("自身", {}, ctx, {owner.uid: owner}) == ["0:1"]
     assert plugin["triggers"][0]["if"] == {"owner.psychic_nth": {"gte": 2}}
+    first = load_plugin({"id": "first", "name": "首次通灵", "status": "待验证", "triggers": [
+        {"when": "通灵", "if": {"owner.psychic_nth": {"eq": 1}}, "target": "自身",
+         "do": [{"effect": "属性加成", "stat": "暴击率", "value": 0.2}]}]})
+    assert first["triggers"][0]["if"] == {"owner.psychic_nth": {"eq": 1}}
 
 
 def test_psychic_total_consumption_awards_each_threshold_once():

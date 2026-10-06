@@ -152,6 +152,7 @@ class Engine(object):
         self.block_observer = block_observer      # 重放读取扣除前的格挡之力；默认不收集
         self.crit_threshold_units = set()
         self.complete_turns = 0                   # 双方完整回合合计
+        self.team_turns = {0: 0, 1: 0}            # 各阵营自己的完整回合数
         self._in_start = False                    # 正在执行开战钩子（见 _snapshot_hold）
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
@@ -404,6 +405,7 @@ class Engine(object):
 
     def end_turn(self, side):
         """一方的一个完整回合结束：结束钩子 → 所有结束钩子结算后的钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
+        self.team_turns[side] += 1
         self.fire("完整回合结束", event_team=side)
         self.fire("完整回合结束后", event_team=side)
         if self.psychic_report_callback is not None:
@@ -974,6 +976,9 @@ class Engine(object):
         # 每段预测前先攻方、后受击方变色；未知倍率的重放伤害也保持这个顺序（待验证）。
         self._change_to_restraining_element(a, t)
         self._change_to_restraining_element(t, a)
+        self.fire("攻击前", actor=a, target=t)
+        if not t.alive:
+            return None
         power = self.statuses.has(actor_uid, "终湮灵力")
         # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]优先于格挡（见 RULE_STATUS「免疫之力」）
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power

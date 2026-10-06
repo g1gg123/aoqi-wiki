@@ -11,7 +11,7 @@ import re
 from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job
 
-TIMINGS = ("开战", "大回合开始", "出手前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
+TIMINGS = ("开战", "大回合开始", "出手前", "攻击前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
            "完整回合结束", "完整回合结束后", "大回合结束", "通灵")
 ROUND_SKILL_COUNTER = "本大回合技能%d出手次数"   # 引擎每次出手按技能号累加，大回合开始清零
 _LOWEST_HEALTH_SELECTOR = re.compile(r"^己阵(存活)?生命值最低([1-9])位$")
@@ -30,6 +30,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "owner.status_stacks_gte",
               "owner.actions_round_gte",
               "owner.psychic_nth",
+              "event.team_turns_mod", "target.status_tags",
               "event.psychic_consumed_gte", "owner.psychic_total_gte",
               "target.restrained",
               "scene.pvp")
@@ -103,10 +104,15 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 owner.actions_round_gte 应为非负整数或 {gte, skills}" % where)
         if key == "owner.psychic_nth" and not (
                 (isinstance(value, int) and not isinstance(value, bool) and value >= 1)
-                or (isinstance(value, dict) and set(value) == {"gte"}
-                    and isinstance(value["gte"], int) and not isinstance(value["gte"], bool)
-                    and value["gte"] >= 1)):
-            raise PluginError("%s：条件 owner.psychic_nth 应为正整数或 {gte: 正整数}" % where)
+                or (isinstance(value, dict) and len(value) == 1
+                    and next(iter(value)) in ("gte", "eq")
+                    and isinstance(next(iter(value.values())), int)
+                    and not isinstance(next(iter(value.values())), bool)
+                    and next(iter(value.values())) >= 1)):
+            raise PluginError("%s：条件 owner.psychic_nth 应为正整数、{gte: 正整数} 或 {eq: 正整数}" % where)
+        if key == "event.team_turns_mod" and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 event.team_turns_mod 应为正整数" % where)
         if key in ("event.psychic_consumed_gte", "owner.psychic_total_gte") and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 %s 应为正整数" % (where, key))
@@ -154,6 +160,9 @@ def _check_trigger(t, where, declared=()):
         if key == "target.status_in" and (not isinstance(value, list) or not value
                                            or not all(isinstance(status, str) and status for status in value)):
             raise PluginError("%s：条件 target.status_in 应为非空状态名列表" % where)
+        if key == "target.status_tags" and (not isinstance(value, list) or not value
+                                             or not all(isinstance(tag, str) and tag for tag in value)):
+            raise PluginError("%s：条件 target.status_tags 应为非空标签名列表" % where)
         if key == "owner.status_stacks_gte" and not (
                 isinstance(value, dict) and set(value) == {"name", "stacks"}
                 and isinstance(value["name"], str) and value["name"]
@@ -240,7 +249,20 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "owner.psychic_nth":           # 本队第几次通灵；本次「通灵」时机里已包含本次
             owner, counters = ctx.get("owner"), ctx.get("unit_counters")
             nth = counters.get((owner.uid, "通灵次数"), 0) if owner is not None and counters else 0
-            if nth < (want if isinstance(want, int) else want["gte"]):
+            if isinstance(want, dict):
+                if "eq" in want:
+                    if nth != want["eq"]:
+                        return False
+                elif nth < want["gte"]:
+                    return False
+            elif nth < want:
+                return False
+            continue
+        if key == "event.team_turns_mod":
+            engine, event_team = ctx.get("engine"), ctx.get("event_team")
+            if engine is None or event_team is None:
+                return False
+            if engine.team_turns.get(event_team, 0) % want != 0:
                 return False
             continue
         if key == "event.psychic_consumed_gte":
@@ -350,6 +372,12 @@ def matches(cond, ctx, report_unsupported=None):
             target, statuses = ctx.get("target"), ctx.get("statuses")
             if target is None or statuses is None or not any(
                     statuses.has(target.uid, name) for name in want):
+                return False
+            continue
+        if key == "target.status_tags":
+            target, statuses = ctx.get("target"), ctx.get("statuses")
+            if target is None or statuses is None or not any(
+                    set(want) <= status.tags for status in statuses.all(target.uid)):
                 return False
             continue
         if key == "owner.status_stacks_gte":

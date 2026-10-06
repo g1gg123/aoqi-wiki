@@ -54,6 +54,40 @@ def test_psychic_consumption_conditions_validate_and_match_thresholds():
             load_plugin(plugin(**{"when": "通灵", "if": {"event.psychic_consumed_gte": value}}))
 
 
+def test_team_turn_mod_condition_validates_and_matches():
+    cond = {"event.team_turns_mod": 3}
+    p = load_plugin(plugin(**{"when": "完整回合结束后", "if": cond}))
+    engine = type("E", (), {"team_turns": {0: 2, 1: 3}})()
+    ctx = {"engine": engine, "event_team": 0, "team": 0}
+    assert not matches(cond, ctx)
+    engine.team_turns[0] = 3
+    assert matches(cond, ctx)
+    ctx["event_team"] = 1
+    assert matches(cond, ctx)
+    ctx["event_team"] = None
+    assert not matches(cond, ctx)
+    for value in (0, -1, True, 3.0, "3", None):
+        with pytest.raises(PluginError, match="event.team_turns_mod 应为正整数"):
+            load_plugin(plugin(**{"if": {"event.team_turns_mod": value}}))
+
+
+def test_target_status_tags_requires_all_tags_on_one_current_status():
+    cond = {"target.status_tags": ["灵初", "负面"]}
+    p = load_plugin(plugin(**{"if": cond}))
+    ctx = _condition_context()
+    assert not matches(cond, ctx)
+    ctx["statuses"].add(ctx["target"].uid, Status("仅灵初", "测试", tags=("灵初",)))
+    assert not matches(cond, ctx)
+    ctx["statuses"].add(ctx["target"].uid, Status("灵初负面", "测试", tags=("灵初", "负面")))
+    assert matches(cond, ctx)
+    ctx["statuses"].add(ctx["target"].uid, Status("另一负面", "测试", tags=("负面",)))
+    ctx["statuses"].remove(ctx["target"].uid, "灵初负面")
+    assert not matches(cond, ctx)             # 两个状态各有一个标签，不能拼成完整条件
+    for value in ([], "负面", ["负面", ""], ["灵初", 1], None):
+        with pytest.raises(PluginError, match="target.status_tags 应为非空标签名列表"):
+            load_plugin(plugin(**{"if": {"target.status_tags": value}}))
+
+
 def test_psychic_total_condition_validates_and_reads_owner_team_total():
     p = load_plugin(plugin(**{"when": "通灵", "if": {"owner.psychic_total_gte": 24}}))
     cond = p["triggers"][0]["if"]

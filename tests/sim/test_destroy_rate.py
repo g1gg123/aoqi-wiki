@@ -122,6 +122,7 @@ def test_destroy_effect_requires_exactly_one_numeric_value_or_rate(effect, valid
     ("ultimate", "出手后，令目标受到自身200%双攻最大值的毁灭伤害", 2.0),
     ("ultimate", "出手后，令目标受到自身100%双攻最大值的毁灭伤害", 1.0),
     ("legend", "攻击后，令目标受到自身35%双攻最大值的毁灭伤害", 0.35),
+    ("ultimate", "攻击带有灵初负面的精灵后，令目标受到自身25%双攻最大值的毁灭伤害", 0.25),
 ])
 def test_destroy_rate_clauses_translate(source, clause, rate):
     plugin = translate(clause, source, "子句:测试")
@@ -136,7 +137,6 @@ def test_destroy_rate_clauses_translate(source, clause, rate):
     "出手后，令横排精灵合计受到自身300%双攻最大值的毁灭伤害",
     "出手后，令敌阵生命值最少的精灵受到自身200%双攻最大值的毁灭伤害",
     "出手后，令敌阵气势最高的精灵受到自身200%双攻最大值的毁灭伤害",
-    "攻击带有灵初负面的精灵后，令目标受到自身25%双攻最大值的毁灭伤害",
 ])
 def test_destroy_rate_clause_with_unknown_scope_or_selection_stays_untranslated(clause):
     assert translate(clause, "ultimate", "子句:测试") is None

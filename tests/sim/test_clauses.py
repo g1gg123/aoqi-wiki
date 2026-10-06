@@ -635,6 +635,96 @@ def test_same_row_lowest_health_other_spirit_remains_untranslated():
     assert translate(clause, "ultimate", "skill.same-row-lowest") is None
 
 
+@pytest.mark.parametrize("clause,source,when,condition", [
+    ("攻击前，获得400点[格挡之力]", "ultimate", "攻击前", {"actor.is_owner": True}),
+    ("受到攻击前，获得400点[格挡之力]", "legend", "攻击前", {"target.is_owner": True}),
+    ("完整出手后，获得400点[格挡之力]", "ultimate", "出手结算后", {"actor.is_owner": True}),
+    ("己阵完整回合结束后，获得400点[格挡之力]", "legend", "完整回合结束后",
+     {"event.side": "己阵"}),
+    ("每5个己阵完整回合结束后，就获得400点[格挡之力]", "legend", "完整回合结束后",
+     {"event.side": "己阵", "event.team_turns_mod": 5}),
+    ("首次通灵时，获得400点[格挡之力]", "legend", "通灵",
+     {"actor.is_owner": True, "owner.psychic_nth": {"eq": 1}}),
+    ("后续通灵时，获得400点[格挡之力]", "legend", "通灵",
+     {"actor.is_owner": True, "owner.psychic_nth": {"gte": 2}}),
+])
+def test_additional_timing_heads(clause, source, when, condition):
+    trigger = only(tr(clause, source))
+    assert trigger["when"] == when
+    assert trigger["if"] == condition
+
+
+def test_attack_before_partial_status_translation_keeps_unknown_status():
+    clause = "攻击前，令目标获得[疗愈衰减·75%]和1次[冥翼诅咒]"
+    plugin, rest = translate_partial(clause, "legend", "clause.attack-before.partial")
+    assert plugin is not None
+    assert plugin["triggers"][0]["when"] == "攻击前"
+    assert plugin["triggers"][0]["if"] == {"actor.is_owner": True}
+    assert plugin["triggers"][0]["do"] == [
+        {"effect": "加状态", "name": "疗愈衰减", "params": {"value": 0.75},
+         "tags": ["灵初", "负面"], "max_stacks": 1}]
+    assert rest == ["1次[冥翼诅咒]"]
+
+
+@pytest.mark.parametrize("clause,selector", [
+    ("攻击前，令目标降低[格挡之力]400点", "目标"),
+    ("攻击前，令目标降低400点[格挡之力]", "目标"),
+    ("攻击前，令自身降低[格挡之力]400点", "自身"),
+    ("攻击前，令自身降低400点[格挡之力]", "自身"),
+])
+def test_lower_block_power_translates(clause, selector):
+    trigger = only(tr(clause, "legend"))
+    assert trigger["target"] == selector
+    assert trigger["do"] == [{"effect": "改计数", "name": "格挡之力", "value": -400}]
+
+
+def test_lower_block_power_allows_only_trigger_limit_annotation():
+    trigger = only(tr("攻击前，令目标降低[格挡之力]400点（可触发3次）", "legend"))
+    assert trigger["limit"] == {"per_battle": 3}
+    assert tr("攻击前，令目标降低400点[格挡之力]（持续1个大回合）", "legend") is None
+
+
+def test_exact_team_turn_sentences_translate_with_limit_and_revive():
+    trigger = only(tr("己阵完整回合结束后，获得暴击率永久提升10%（可触发6次）", "legend"))
+    assert trigger["when"] == "完整回合结束后"
+    assert trigger["if"] == {"event.side": "己阵"}
+    assert trigger["limit"] == {"per_battle": 6}
+    assert trigger["do"][0]["name"] == "暴击率提升"
+    assert trigger["do"][0]["params"] == {"value": 0.1}
+
+    trigger = only(tr(
+        "每5个己阵完整回合结束后，就令己阵生命值最低的1位精灵恢复自身基础生命值上限30%的生命值"
+        "（可触发3次）", "legend"))
+    assert trigger["when"] == "完整回合结束后"
+    assert trigger["if"] == {"event.side": "己阵", "event.team_turns_mod": 5}
+    assert trigger["target"] == "己阵生命值最低1位"
+    assert trigger["do"] == [{"effect": "回血", "base_hp_rate": 0.3, "revive": True}]
+    assert trigger["limit"] == {"per_battle": 3}
+
+
+def test_new_heads_keep_attack_status_condition_and_choose_damage_timing():
+    damage = only(tr("攻击带有灵初负面的精灵后，令目标受到自身25%双攻最大值的毁灭伤害", "legend"))
+    assert damage["when"] == "出手结算后"
+    assert damage["if"] == {"actor.is_owner": True, "target.status_tags": ["灵初", "负面"]}
+    assert damage["do"] == [{"effect": "毁灭伤害", "rate": 0.25}]
+    resource = only(tr("攻击带有灵初负面的精灵后，降低敌阵1点通灵之魂", "legend"))
+    assert resource["when"] == "受击后"
+    assert resource["if"] == {"actor.is_owner": True, "target.status_tags": ["灵初", "负面"]}
+    normal = only(tr("攻击带有灵初负面的精灵后，降低敌阵1点通灵之魂", "normal"))
+    assert normal["if"]["skill.kind"] == "normal"
+
+
+def test_attack_before_extra_action_is_rejected():
+    assert tr("攻击前，获得[二段连击]", "legend") is None
+
+
+def test_shared_effect_limit_with_untranslated_target_rejects_whole_clause():
+    clause = ("受到攻击前，令自身获得200点[格挡之力]，令目标降低200点[格挡之力]"
+              "（上述所有效果可触发3次）")
+    assert translate(clause, "legend", "clause.attack-taken-before") is None
+    assert translate_partial(clause, "legend", "clause.attack-taken-before") == (None, [clause])
+
+
 @pytest.mark.parametrize("heal_text,rate", [
     ("恢复自身30%基础生命值上限的生命值", 0.3),
     ("恢复自身基础生命值上限20%的生命值", 0.2),
