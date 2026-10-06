@@ -194,12 +194,15 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
         for spirit_id, _original in spirit_plugins:
             _attach(unit, spirit_id)
 
-    def take(label, source, n, clause):
+    def take(label, source, n, clause, translation_clause=None):
         """能翻译的子句挂内联插件；处理器仅放行明确交给翻译器的原句。"""
+        source_clause = clause
+        if translation_clause is not None:
+            clause = translation_clause
         if source in ("normal", "ultimate", "legend") and any(
-                pattern.fullmatch(_clause_text(clause)) for pattern in ENGINE_CLAUSES):
+                pattern.fullmatch(_clause_text(source_clause)) for pattern in ENGINE_CLAUSES):
             return
-        if not handled or translate_skills or clause in handler_translate_clauses:
+        if not handled or translate_skills or source_clause in handler_translate_clauses:
             if base_race == _LOVE_BASE and unit["skills"].get(source, {}).get("id") in _LOVE_SKILLS:
                 clause = _love_remainder(clause)
                 if not clause:
@@ -214,11 +217,15 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     break
             pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
             plugin, rest = translate_partial(clause, source, pid)
+            if translation_clause is not None and rest:
+                plugin = None                 # 分档动作只接受整档翻译，未翻译项保留原始天命子句
             if plugin is not None:
+                if translation_clause is not None:
+                    plugin["source"]["text"] = source_clause
                 translated.append({"id": pid, "plugin": plugin})
                 clauses.extend("%s：%s（部分未翻译）" % (label, x) for x in rest)
                 return
-        clauses.append("%s：%s" % (label, clause))
+        clauses.append("%s：%s" % (label, source_clause))
 
     for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
         for n, c in enumerate(unit["skills"][kind].get("clauses") or [], 1):
@@ -238,10 +245,16 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     clauses.extend("技能%s：%s（部分未翻译）" % (entry["id"], x) for x in rest)
                     continue
             clauses.append("技能%s：%s" % (entry["id"], clause))
+    psychic_tier_context = False
     for n, clause in enumerate(split_clauses(legend_desc), 1):
+        translation_clause = None
+        if psychic_tier_context and re.match(r"^消耗\d+点及以上：", clause):
+            translation_clause = "通灵时，根据消耗通灵之魂的数量获得额外效果：\n" + clause
+        if "根据消耗通灵之魂的数量获得额外效果" in clause:
+            psychic_tier_context = True
         if not clause.startswith("拥有"):
             if not handled or clause in handler_translate_clauses:
-                take("天命", "legend", n, clause)
+                take("天命", "legend", n, clause, translation_clause=translation_clause)
             continue
         if "免疫气势降低" in clause and "词条:免疫气势降低" in entry_ids:
             _attach(unit, "词条:免疫气势降低")

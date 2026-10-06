@@ -26,6 +26,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "owner.status_stacks_gte",
               "owner.actions_round_gte",
               "owner.psychic_nth",
+              "event.psychic_consumed_gte", "owner.psychic_total_gte",
               "target.restrained",
               "scene.pvp")
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
@@ -102,6 +103,9 @@ def _check_trigger(t, where, declared=()):
                     and isinstance(value["gte"], int) and not isinstance(value["gte"], bool)
                     and value["gte"] >= 1)):
             raise PluginError("%s：条件 owner.psychic_nth 应为正整数或 {gte: 正整数}" % where)
+        if key in ("event.psychic_consumed_gte", "owner.psychic_total_gte") and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 %s 应为正整数" % (where, key))
         if key == "owner.hp_rate_gte" and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1):
             raise PluginError("%s：条件 owner.hp_rate_gte 应为0到1之间的比例" % where)
@@ -233,6 +237,20 @@ def matches(cond, ctx, report_unsupported=None):
             owner, counters = ctx.get("owner"), ctx.get("unit_counters")
             nth = counters.get((owner.uid, "通灵次数"), 0) if owner is not None and counters else 0
             if nth < (want if isinstance(want, int) else want["gte"]):
+                return False
+            continue
+        if key == "event.psychic_consumed_gte":
+            consumed = ctx.get("psychic_consumed")
+            if consumed is None or consumed < want:
+                return False
+            continue
+        if key == "owner.psychic_total_gte":
+            owner, total = ctx.get("owner"), ctx.get("psychic_total")
+            if owner is None or total is None:
+                return False
+            if isinstance(total, dict):
+                total = total.get(owner.team, 0)
+            if total < want:
                 return False
             continue
         if key == "scene.pvp":

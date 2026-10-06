@@ -208,8 +208,8 @@ def test_official_clause_coverage_count_matches_reported_unmodeled_count():
         result = assemble_unit(unit, legend_desc, library, ())
         unmodeled += bool(result["clauses"])
     assert len(data["clauses"]) == 81
-    # 46 → 45：末尾持续时间共用；本批次再翻译 5 条契约精灵后续效果与 1 条「上述所有效果仅触发」句式
-    assert unmodeled == 39
+    # 46 → 45：末尾持续时间共用；另新增 4 条通灵累计消耗句式翻译。
+    assert unmodeled == 35
 
 
 def test_enemy_same_row_condition_grants_damage_modifiers():

@@ -420,6 +420,52 @@ def test_turn_end_fired_between_turns():
     assert seen == [0, 1] and c["status"] == "诊断（对照模式）"
 
 
+def _periodic_psychic_units():
+    from aoqi_sim.psychic import parse_psychic
+    from tests.sim.test_handler_7202 import FORM_7203, PSYCHIC_807202
+
+    modeled = units()
+    modeled[0]["psychic"] = {"skill_id": 807202,
+                             "spec": parse_psychic(PSYCHIC_807202)[0], "form": FORM_7203}
+    return modeled
+
+
+def _periodic_psychic_records(trigger_turn):
+    from tests.sim.test_psychic import consumption, psychic_battle, repr_event
+
+    records = []
+    index = 1
+    for turn in range(1, trigger_turn + 1):
+        records.append(rec(index, (0, 1), 101, turn=turn))
+        index += 1
+        if turn < trigger_turn:
+            records.append(rec(index, (1, 2), 102, turn=turn))
+            index += 1
+    records.append(repr_event(index, 220481, [consumption(4)]))
+    index += 1
+    records.append(rec(index, (0, 1), 101, turn=trigger_turn + 1, regular=False))
+    return psychic_battle(records)
+
+
+def test_psychic_trigger_check_matches_periodic_prediction_at_turn_end():
+    out = replay(make_input(_periodic_psychic_units()), _periodic_psychic_records(3), {})
+    check = by_key(out)["psychic_trigger"]
+    assert check["checked"] == 1 and check["matched"] == 1
+    assert check["differences"] == []
+
+
+def test_psychic_trigger_check_reports_unpredicted_report_event():
+    out = replay(make_input(_periodic_psychic_units()), _periodic_psychic_records(2), {})
+    check = by_key(out)["psychic_trigger"]
+    assert check["checked"] == 1 and check["matched"] == 0
+    assert check["differences"][0]["expected"] is True
+    assert check["differences"][0]["predicted"] is False
+    assert check["differences"][0]["team"] == 0
+    # 文字报告要能输出这条差异（曾因差异缺 round/turn/unit 字段崩溃，13 场试用重放失败）
+    from aoqi_sim.replay import replay_text
+    assert "通灵触发" in replay_text(out)
+
+
 def test_psychic_first_action_skips_extra_check_and_allows_links():
     modeled = _modeled_units()
     from tests.sim.test_handler_7202 import FORM_7203, PSYCHIC_807202

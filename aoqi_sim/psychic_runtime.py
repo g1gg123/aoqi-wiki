@@ -169,18 +169,23 @@ def register(api, psychic):
     def on_turn_end_after(api, ctx):
         """触发判定放在「完整回合结束后」：同一回合末的收魂（含其他单位的来源）先结算。"""
         engine = api._engine
-        if engine.psychic_external:
-            return
         trigger = spec["trigger"]
+        should_trigger = False
         if trigger["kind"] == "threshold":
-            if api.resource(api.team, "通灵之魂") >= trigger["n"]:
-                engine.trigger_psychic(api.team, api.owner_uid, source)
+            should_trigger = api.resource(api.team, "通灵之魂") >= trigger["n"]
         elif trigger["kind"] == "period":
-            if ctx["event_team"] != api.team:
-                return
             turn = api.turn_number(api.team)
-            if turn > 0 and turn % trigger["turns"] == 0:
+            should_trigger = ctx["event_team"] == api.team and turn > 0 and turn % trigger["turns"] == 0
+        if not engine.psychic_external:
+            if should_trigger:
                 engine.trigger_psychic(api.team, api.owner_uid, source)
+            return
+        if should_trigger:
+            engine._emit({"type": "通灵预测", "team": api.team, "unit": api.owner_uid})
+        # 重放：预测之后立刻应用战报通灵。管理器绑定在专属处理器前面，通灵回合因此排在同一回合末其他额外回合
+        # （如雷的诏令）之前，与正常模拟时的顺序一致（研究：诏令排在同一时刻的通灵之后；104320 记录 76–82）
+        if engine.psychic_report_callback is not None:
+            engine.psychic_report_callback(ctx["event_team"])
 
     def on_psychic(api, ctx):
         actor = ctx["actor"]

@@ -34,6 +34,73 @@ def test_translatable_clauses_become_inline_plugins_after_entries():
     assert out["clauses"] == ["超杀：出手后，获得[战意]"]
 
 
+def test_assemble_rewrites_only_following_psychic_consumption_tiers():
+    header = "通灵时，根据消耗通灵之魂的数量获得额外效果："
+    supported = "消耗8点及以上：自身获得[连击]"
+    unsupported = "消耗12点及以上：令敌阵神通灵师获得[灵力迷惑]（持续1次出手）"
+    legend = header + "\n消耗4点及以上：获得[连携]；" + supported + "；" + unsupported
+    unit = make_unit(0, 1, 0)
+
+    result = assemble_unit(unit, legend, set(), ())
+
+    translated = [item["plugin"] for item in unit["plugins"]
+                  if isinstance(item, dict) and "plugin" in item]
+    assert [item["triggers"][0]["if"]["event.psychic_consumed_gte"] for item in translated] == [4, 8]
+    assert translated[0]["triggers"][0]["if"] == {
+        "actor.is_owner": True, "event.psychic_consumed_gte": 4}
+    assert result["clauses"] == ["天命：" + unsupported]
+
+
+def test_assemble_does_not_rewrite_psychic_tier_without_header_context():
+    clause = "消耗8点及以上：获得[连携]"
+    unit = make_unit(0, 1, 0)
+
+    result = assemble_unit(unit, clause, set(), ())
+
+    assert not any(isinstance(item, dict) and "plugin" in item for item in unit["plugins"])
+    assert result["clauses"] == ["天命：" + clause]
+
+
+def test_assemble_translates_own_action_alias_but_preserves_unsupported_tiers():
+    header = "通灵时，根据消耗通灵之魂的数量获得额外效果："
+    unsupported = "消耗8点及以上：自身下1次出手获得强化：攻击1纵列精灵，合计造成450%攻击伤害"
+    legend = header + "\n消耗4点及以上：自身获得[连击]；" + unsupported
+    unit = make_unit(0, 1, 0)
+
+    result = assemble_unit(unit, legend, set(), ())
+
+    translated = [item["plugin"] for item in unit["plugins"]
+                  if isinstance(item, dict) and "plugin" in item]
+    assert translated[0]["triggers"][0]["if"]["event.psychic_consumed_gte"] == 4
+    assert translated[0]["triggers"][0]["do"] == [{"effect": "额外出手", "kind": "连击"}]
+    assert result["clauses"] == ["天命：" + unsupported]
+
+
+def test_assemble_handles_both_official_psychic_consumption_groups():
+    header = "通灵时，根据消耗通灵之魂的数量获得额外效果："
+    groups = (
+        (header + "\n消耗4点及以上：获得[连携]；"
+         "消耗8点及以上：令敌阵神通灵师获得[灵力迷惑]（持续1次出手，目标可消耗264点[抵抗之力]令该效果无效）；"
+         "消耗12点及以上：令敌阵下1位出手的精灵获得[超杀封印]（持续1次出手，目标可消耗264点[抵抗之力]令该效果无效）",
+         "连携"),
+        (header + "\n消耗4点及以上：自身获得[连击]；"
+         "消耗8点及以上：自身下1次出手获得强化：攻击1纵列精灵，合计造成450%攻击伤害；"
+         "消耗12点及以上：令己阵生命值最低的2位精灵（包含死亡精灵）恢复自身30%基础生命值上限的生命值",
+         "连击"),
+    )
+    for legend, extra_kind in groups:
+        unit = make_unit(0, 1, 0)
+        result = assemble_unit(unit, legend, set(), ())
+        translated = [item["plugin"] for item in unit["plugins"]
+                      if isinstance(item, dict) and "plugin" in item]
+        assert len(translated) == 1
+        assert translated[0]["triggers"][0]["if"]["event.psychic_consumed_gte"] == 4
+        assert translated[0]["triggers"][0]["do"] == [
+            {"effect": "额外出手", "kind": extra_kind}]
+        assert result["clauses"] == ["天命：" + clause
+                                     for clause in legend.split("；")[1:]]
+
+
 def test_handled_unit_clauses_not_translated():
     u = _unit(7396, ult_clauses=["出手后，获得50点气势"])
     out = assemble_unit(u, JI, LIB, (7396,))

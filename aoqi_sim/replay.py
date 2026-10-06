@@ -18,7 +18,7 @@ CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn
           # 保留报告项：ashp 恒为 0 且不是灵盾余额，不能据此判断伤害是否被截断。
           ("damage_lower", "伤害下限（截断样本）"), ("vigour", "气势"),
           ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"),
-          ("psychic_soul", "通灵之魂"))
+          ("psychic_soul", "通灵之魂"), ("psychic_trigger", "通灵触发"))
 MAX_DIFFS = 20
 
 
@@ -375,6 +375,36 @@ def replay(battle_input, battle, plugins, handlers=None):
     actions = battle.get("actions") or []
     psychic_buffers = _psychic_buffer_values(battle)
     psychic_log = []
+    pending_psychic_reports = []
+    pending_psychic_events = []
+
+    def apply_reported_psychics(side):
+        """在通灵管理器回合末预测之后、回合状态递减之前执行战报通灵。"""
+        events = list(pending_psychic_events)
+        pending_psychic_events[:] = []
+        for event, where in events:
+            _fire_psychic(eng, event, psychic_log, diagnostics, where)
+
+    eng.psychic_report_callback = apply_reported_psychics
+
+    def end_turn_with_psychic_check(side, record_index):
+        """在重放实际处理回合末时，对账此前窗口的战报通灵与本次引擎预测。"""
+        log_start = len(eng.log)
+        eng.end_turn(side)
+        predicted = set(event.get("team") for event in eng.log[log_start:]
+                        if event.get("type") == "通灵预测")
+        reports = list(pending_psychic_reports)
+        pending_psychic_reports[:] = []
+        reported = set(event["team"] for event in reports)
+        for team in sorted(reported | predicted):
+            report_records = [event["record"] for event in reports if event["team"] == team]
+            check_record = report_records[0] if report_records else record_index
+            checks["psychic_trigger"].check(
+                (team in reported) == (team in predicted),
+                {"record": check_record, "round": eng.round, "turn": None, "unit": "阵营 %d" % team,
+                 "team": team},
+                team in reported, team in predicted)
+
     current_round, turns, prev_side, window = None, {}, None, None
     for team_id, values in psychic_buffers.items():
         cp = _num(values.get("cp"))
@@ -391,7 +421,8 @@ def replay(battle_input, battle, plugins, handlers=None):
             _sync_targets(eng, rec, diagnostics, where)
             event = psychics.get(rec.get("index"))
             if event is not None:
-                _fire_psychic(eng, event, psychic_log, diagnostics, where)
+                pending_psychic_reports.append({"record": rec.get("index"), "team": event["team"]})
+                pending_psychic_events.append((event, where))
             continue
         src = rec.get("source")
         if rec.get("kind") != "skill" or not src:
@@ -411,7 +442,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         extra_turn_first = False
         if round_start:
             if prev_side is not None:
-                eng.end_turn(prev_side)
+                end_turn_with_psychic_check(prev_side, rec.get("index"))
             if current_round is not None:
                 eng.end_round()
             current_round = rnd
@@ -444,7 +475,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                 eng.queue.immediate.clear()
         elif turn != turns.get(team):
             if prev_side is not None:
-                eng.end_turn(prev_side)
+                end_turn_with_psychic_check(prev_side, rec.get("index"))
             side = eng.queue.next_side()
             checks["turn_side"].check(side == team, ctx, team, side)
             if eng.queue.immediate:
@@ -639,6 +670,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         _sync_targets(eng, rec, diagnostics, where)
         if after is not None:
             eng.queue.restore(after, eng.queue.last_side)
+    apply_reported_psychics(None)               # 战斗在代表事件后结束、之后没有回合末：收尾时补执行暂存的通灵
     _close_shield_window(eng, window, checks["shield"])
     _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],
                                actions, psychic_buffers, len(eng.log))

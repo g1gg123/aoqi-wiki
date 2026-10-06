@@ -41,6 +41,31 @@ def test_skill_id_validates_and_matches():
     assert not matches(cond, {})
 
 
+def test_psychic_consumption_conditions_validate_and_match_thresholds():
+    condition = {"event.psychic_consumed_gte": 4}
+    p = load_plugin(plugin(**{"when": "通灵", "if": condition}))
+    cond = p["triggers"][0]["if"]
+    assert not matches(cond, {"psychic_consumed": 3})
+    assert matches(cond, {"psychic_consumed": 4})
+    assert matches(cond, {"psychic_consumed": 8})
+    assert not matches(cond, {})
+    for value in (0, -1, True, 4.0, "4", None):
+        with pytest.raises(PluginError, match="event.psychic_consumed_gte 应为正整数"):
+            load_plugin(plugin(**{"when": "通灵", "if": {"event.psychic_consumed_gte": value}}))
+
+
+def test_psychic_total_condition_validates_and_reads_owner_team_total():
+    p = load_plugin(plugin(**{"when": "通灵", "if": {"owner.psychic_total_gte": 24}}))
+    cond = p["triggers"][0]["if"]
+    owner = U("0:1", 0, 0)
+    assert not matches(cond, {"owner": owner, "psychic_total": 23})
+    assert matches(cond, {"owner": owner, "psychic_total": 24})
+    assert not matches(cond, {"owner": owner})
+    for value in (0, -1, True, 24.0, "24", None):
+        with pytest.raises(PluginError, match="owner.psychic_total_gte 应为正整数"):
+            load_plugin(plugin(**{"when": "通灵", "if": {"owner.psychic_total_gte": value}}))
+
+
 def test_scene_pvp_condition_validates_and_matches():
     p = load_plugin(plugin(**{"if": {"scene.pvp": True}}))
     cond = p["triggers"][0]["if"]

@@ -137,6 +137,7 @@ class Engine(object):
                     u.flat["受伤减少"] += u.hero_down
             self.units[u.uid] = u
         self.resources = {0: {}, 1: {}}
+        self.psychic_total = {0: 0, 1: 0}          # 阵营整场累计消耗的通灵之魂（通灵累计消耗条件使用）
         self.turn_actors = {0: [], 1: []}
         for team in (0, 1):
             for name, r in scene["resources"][str(team)].items():
@@ -166,6 +167,7 @@ class Engine(object):
         self.acting_extra = None                  # 正在执行的额外出手类型
         self.bindings = self._bind(plugins)
         self.psychic_external = False             # 重放按战报触发通灵时为真：通灵管理器只收魂、不自行触发
+        self.psychic_report_callback = None        # 重放在回合末预测后、状态递减前应用战报通灵事件
         # 通灵管理器排在专属处理器前面：同一完整回合末先判定通灵（研究：雷的诏令排在通灵之后）
         self.handler_bindings = self._bind_psychics() + self._bind_handlers(
             load_handlers() if handlers is None else handlers)
@@ -239,6 +241,7 @@ class Engine(object):
         if value:
             self.change_resource(team, "通灵之魂", -value, "通灵消耗")
         consumed = value if consumed is None else consumed
+        self.psychic_total[team] += consumed  # 重放时累计战报消耗量，正常模拟时累计实际消耗量
         self.unit_counters[(uid, "通灵次数")] += 1   # 先计数：本次「通灵」时机里 owner.psychic_nth 已含本次
         event = {"type": "通灵", "unit": uid, "team": team, "consumed": consumed, "engine_value": value,
                  "nth": self.unit_counters[(uid, "通灵次数")], "source": source}
@@ -403,6 +406,8 @@ class Engine(object):
         """一方的一个完整回合结束：结束钩子 → 所有结束钩子结算后的钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
         self.fire("完整回合结束", event_team=side)
         self.fire("完整回合结束后", event_team=side)
+        if self.psychic_report_callback is not None:
+            self.psychic_report_callback(side)
         self.complete_turns += 1
         if self.complete_turns in (10, 20):
             for uid in sorted(self.crit_threshold_units):
@@ -1402,7 +1407,8 @@ class Engine(object):
                        "unit_counters": self.unit_counters,
                        "scene": self.input["scene"], "event_damage": event_damage, "event_hit": event_hit,
                        "engine": self,
-                       "psychic_consumed": event_psychic}
+                       "psychic_consumed": event_psychic,
+                       "psychic_total": self.psychic_total.get(team, 0)}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing:
                         continue

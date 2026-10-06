@@ -721,6 +721,44 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
                               "if": {"round.gte": 1, "round.lte": 1, "owner.slot_in": [0, 1, 3, 4, 6, 7]},
                               "target": "自身",
                               "do": [status, {"effect": "改计数", "name": "格挡之力", "value": 600}]}]}
+    if source == "legend":
+        tier = re.match(
+            r"^通灵时，根据消耗通灵之魂的数量获得额外效果：\s*\n消耗(\d+)点及以上：(.+)$",
+            text, re.S)
+        if tier is not None:
+            threshold, action = int(tier.group(1)), tier.group(2).strip()
+            if action.startswith("自身获得"):
+                action = "令" + action
+            try:
+                selector, effects, limits = _segment(action, "通灵")
+                if limits or not effects:
+                    raise _Reject("通灵消耗分档的动作说明")
+            except _Reject:
+                raise
+            return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+                    "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+                    "note": "按本次通灵消耗量判断分档效果",
+                    "triggers": [{"when": "通灵",
+                                  "if": {"actor.is_owner": True,
+                                         "event.psychic_consumed_gte": threshold},
+                                  "target": selector, "do": effects}]}
+        cumulative = re.match(r"^通灵累计消耗(\d+)点通灵之魂后，(.+)$", text)
+        if cumulative is not None:
+            threshold, action = int(cumulative.group(1)), cumulative.group(2).strip()
+            try:
+                selector, effects, limits = _segment(action, "通灵")
+                if limits or not effects:
+                    raise _Reject("通灵累计消耗的动作说明")
+            except _Reject:
+                raise
+            return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+                    "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+                    "note": "通灵累计消耗达到阈值后触发一次，状态按永久效果处理",
+                    "triggers": [{"when": "通灵",
+                                  "if": {"actor.is_owner": True,
+                                         "owner.psychic_total_gte": threshold},
+                                  "target": selector, "do": effects,
+                                  "limit": {"per_battle": 1}}]}
     if "\n" in text and leftovers is not None:
         lines = text.splitlines()
         leftovers.extend(line.strip() for line in lines[1:] if line.strip())

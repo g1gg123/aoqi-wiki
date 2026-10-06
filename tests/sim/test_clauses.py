@@ -357,6 +357,31 @@ def test_trigger_limits_include_only_and_all_effects_forms():
     assert trigger["limit"] == {"per_round": 2}
 
 
+def test_psychic_consumption_tier_translates_first_band():
+    clause = "通灵时，根据消耗通灵之魂的数量获得额外效果：\n消耗4点及以上：获得[连携]"
+    plugin, rest = translate_partial(clause, "legend", "子句:1:legend:1")
+    assert plugin is not None and rest == []
+    trigger = only(plugin)
+    assert trigger["when"] == "通灵"
+    assert trigger["if"] == {"actor.is_owner": True, "event.psychic_consumed_gte": 4}
+    assert trigger["do"] == [{"effect": "额外出手", "kind": "连携"}]
+
+
+def test_psychic_cumulative_consumption_translates_permanent_statuses_once():
+    for clause, threshold, names in (
+            ("通灵累计消耗24点通灵之魂后，获得[伤害提升·50%]", 24, ["伤害提升"]),
+            ("通灵累计消耗48点通灵之魂后，获得[受伤降低·20%]与[伤害提升·50%]", 48,
+             ["受伤降低", "伤害提升"])):
+        plugin, rest = translate_partial(clause, "legend", "子句:1:legend:%d" % threshold)
+        assert plugin is not None and rest == []
+        trigger = only(plugin)
+        assert trigger["when"] == "通灵"
+        assert trigger["if"] == {"actor.is_owner": True, "owner.psychic_total_gte": threshold}
+        assert trigger["limit"] == {"per_battle": 1}
+        assert [effect["name"] for effect in trigger["do"]] == names
+        assert all("duration" not in effect for effect in trigger["do"])
+
+
 def test_per_affected_spirit_trigger_limit_stays_unrecognized():
     clause = "己阵与敌阵精灵死亡后，令灵初正理获得1点[轮回灵力]（每位精灵仅触发1次）"
     plugin, rest = translate_partial(clause, "legend", "子句:1:legend:1")

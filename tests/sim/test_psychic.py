@@ -156,6 +156,47 @@ def test_psychic_nth_condition_reads_unit_counters():
     assert plugin["triggers"][0]["if"] == {"owner.psychic_nth": {"gte": 2}}
 
 
+def test_psychic_total_consumption_awards_each_threshold_once():
+    from aoqi_sim.assemble import assemble_unit
+
+    unit = make_unit(0, 1, 0)
+    legend = ("通灵累计消耗24点通灵之魂后，获得[伤害提升·50%]；"
+              "通灵累计消耗48点通灵之魂后，获得[受伤降低·20%]与[伤害提升·50%]")
+    result = assemble_unit(unit, legend, set(), ())
+    assert result["clauses"] == []
+    engine = Engine(make_input([unit, make_unit(1, 2, 1)]), {})
+    engine.begin()
+
+    engine.trigger_psychic(0, "0:1", "测试", consumed=23)
+    assert engine.psychic_total[0] == 23
+    assert engine.statuses.get_all("0:1", "伤害提升") == []
+    engine.trigger_psychic(0, "0:1", "测试", consumed=1)
+    assert len(engine.statuses.get_all("0:1", "伤害提升")) == 1
+    engine.trigger_psychic(0, "0:1", "测试", consumed=1)
+    assert len(engine.statuses.get_all("0:1", "伤害提升")) == 1
+    engine.trigger_psychic(0, "0:1", "测试", consumed=23)
+    assert engine.psychic_total[0] == 48
+    assert len(engine.statuses.get_all("0:1", "伤害提升")) == 2
+    assert len(engine.statuses.get_all("0:1", "受伤降低")) == 1
+
+
+def test_psychic_consumed_tier_uses_the_reported_amount_in_engine_context():
+    unit = make_unit(0, 1, 0)
+    legend = ("通灵时，根据消耗通灵之魂的数量获得额外效果：\n"
+              "消耗4点及以上：自身获得[连击]")
+    assert assemble_unit(unit, legend, set(), ())["clauses"] == []
+    engine = Engine(make_input([unit, make_unit(1, 2, 1)]), {})
+    engine.begin()
+
+    engine.trigger_psychic(0, "0:1", "测试", consumed=3)
+    assert engine.pending_extra == []
+    engine.trigger_psychic(0, "0:1", "测试", consumed=4)
+    assert engine.pending_extra == [("0:1", "连击")]
+    engine.take_extra()
+    engine.trigger_psychic(0, "0:1", "测试", consumed=8)
+    assert engine.pending_extra == [("0:1", "连击")]
+
+
 # ---- 3. 昆吾（7560）----
 
 def kunwu_battle(mine, foes):
