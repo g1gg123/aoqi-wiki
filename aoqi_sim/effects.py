@@ -39,8 +39,8 @@ IMPLEMENTED = {
               "upgrade?": "upgrade",
               "panel_param?": "panel_param"},
     "移除状态": {"name": "str"},
-    "加灵盾": {"value?": "number", "base_hp_rate?": "number"},
-    "回血": {"value?": "number", "base_hp_rate?": "number"},
+    "加灵盾": {"value?": "number", "base_hp_rate?": "number", "base?": "str"},
+    "回血": {"value?": "number", "base_hp_rate?": "number", "base?": "str"},
     "额外出手": {"kind": "extra_kind"},
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number"},
@@ -95,6 +95,13 @@ def validate_effect(d, where, declared=()):
             _check_value(d[key], kind, "%s.%s" % (where, key))
     if name in ("加灵盾", "回血") and ("value" in d) == ("base_hp_rate" in d):
         raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
+    if name in ("加灵盾", "回血") and "base" in d:
+        if d["base"] != "owner":
+            raise PluginError("%s：积木 %s 的 base 只支持 owner" % (where, name))
+        if "base_hp_rate" not in d:
+            raise PluginError("%s：积木 %s 的 base=owner 只能与 base_hp_rate 一起使用" % (where, name))
+        if "value" in d:
+            raise PluginError("%s：积木 %s 的 base=owner 不能与 value 同时出现" % (where, name))
     if name == "加状态" and "upgrade" in d and "duration" not in d:
         raise PluginError("%s：加状态带 upgrade 时必须提供 duration" % where)
     if name == "毁灭伤害" and ("value" in d) == ("rate" in d):
@@ -264,9 +271,20 @@ def apply_effect(engine, effect, targets, ctx, source):
             if "value" in effect:
                 amount = effect["value"]
             else:
-                base = engine.known_base_hp(uid)
-                if base is None:             # 没有面板：开战生命上限含关卡加成，不能当基础生命
-                    engine.unsupported("%s 没有基础生命值上限（无面板），无法计算%s" % (uid, name), source)
+                owner_based = effect.get("base") == "owner"
+                base_uid = uid
+                if owner_based:
+                    owner = ctx.get("owner")
+                    if owner is None:
+                        engine.unsupported("插件效果来源缺少单位（owner），无法计算%s" % name, source)
+                        continue
+                    base_uid = owner.uid
+                base = engine.known_base_hp(base_uid)
+                if base is None:
+                    if owner_based:
+                        engine.unsupported("效果来源 %s 没有基础生命值上限，无法计算%s" % (base_uid, name), source)
+                    else:                    # 没有面板：开战生命上限含关卡加成，不能当基础生命
+                        engine.unsupported("%s 没有基础生命值上限（无面板），无法计算%s" % (uid, name), source)
                     continue
                 amount = math.floor(base * effect["base_hp_rate"])
             (engine.add_shield if name == "加灵盾" else engine.heal)(uid, amount, source)

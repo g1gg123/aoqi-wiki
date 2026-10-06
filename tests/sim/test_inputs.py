@@ -61,6 +61,14 @@ def test_skill_entry_includes_total_multiplier_metadata():
         "id": 207111, "multiplier": 3.0, "split_total": 9.0, "count": 3, "clauses": []}
 
 
+def test_skill_entry_copies_target_rule():
+    src = {"skills": {"209001": {"name": "指定目标", "desc":
+            "优先攻击敌阵极限战斗力最高的1位精灵，造成200%攻击伤害"}}}
+    assert skill_entry(src, "209001") == {
+        "id": 209001, "multiplier": 2.0, "count": 1, "clauses": [],
+        "target_rule": {"kind": "战力最高"}}
+
+
 def test_skill_book_collects_ids_in_order_and_infers_kind():
     from aoqi_sim.inputs import skill_book_from_report
 

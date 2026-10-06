@@ -583,3 +583,68 @@ def test_incoming_attack_and_attack_after_conditions_stay_narrow():
         "攻击后，令目标降低气势100点（目标可消耗165点[抵抗之力]令该效果无效；每个大回合仅触发1次）",
         "legend", "子句:0:legend:2")
     assert plugin is None or rest
+
+
+@pytest.mark.parametrize("clause,source,when,selector,effect,limit", [
+    ("出手后，令己阵生命值最低的2位精灵恢复自身30%基础生命值上限的生命值（可触发3次）",
+     "ultimate", "出手结算后", "己阵生命值最低2位",
+     {"effect": "回血", "base_hp_rate": 0.3, "base": "owner"}, {"per_battle": 3}),
+    ("受到伤害后，令己阵生命值最低的1位精灵恢复自身100%基础生命值上限的生命值（可触发2次）",
+     "legend", "受击后", "己阵生命值最低1位",
+     {"effect": "回血", "base_hp_rate": 1.0, "base": "owner"}, {"per_battle": 2}),
+    ("出手后，令己阵生命值最低的1位精灵恢复自身50%基础生命值上限的生命值（可触发3次）",
+     "ultimate", "出手结算后", "己阵生命值最低1位",
+     {"effect": "回血", "base_hp_rate": 0.5, "base": "owner"}, {"per_battle": 3}),
+    ("出手后，令己阵生命值最低的2位存活精灵恢复自身基础生命值上限20%的生命值",
+     "ultimate", "出手结算后", "己阵生命值最低2位",
+     {"effect": "回血", "base_hp_rate": 0.2, "base": "owner"}, None),
+    ("出手后，令己阵生命值最低的1位存活精灵获得自身30%基础生命值上限的灵盾值",
+     "ultimate", "出手结算后", "己阵生命值最低1位",
+     {"effect": "加灵盾", "base_hp_rate": 0.3, "base": "owner"}, None),
+])
+def test_lowest_health_heal_and_shield_sentences_translate_to_valid_plugins(
+        clause, source, when, selector, effect, limit):
+    plugin_data = translate(clause, source, "skill.lowest-health")
+    assert plugin_data is not None
+    loaded = load_plugin(plugin_data)
+    trigger = only(loaded)
+    assert trigger["when"] == when
+    assert trigger["target"] == selector
+    assert trigger["do"] == [effect]
+    assert trigger.get("limit") == limit
+
+
+def test_lowest_health_heal_rejects_included_dead_annotation():
+    clause = "出手后，令己阵生命值最低的2位精灵（包含死亡精灵）恢复自身30%基础生命值上限的生命值"
+    assert translate(clause, "ultimate", "skill.lowest-health.dead") is None
+    assert translate_partial(clause, "ultimate", "skill.lowest-health.dead") == (None, [clause])
+
+
+@pytest.mark.parametrize("condition", ["自身有[龙尊权能]", "自身拥有[龙尊权能]"])
+def test_owner_status_condition_without_status_suffix(condition):
+    clause = "出手前，若%s，则令己阵生命值最低的1位精灵恢复自身30%%基础生命值上限的生命值" % condition
+    plugin_data = translate(clause, "ultimate", "skill.lowest-health.condition")
+    assert plugin_data is not None
+    trigger = only(load_plugin(plugin_data))
+    assert trigger["if"]["owner.status"] == "龙尊权能"
+    assert trigger["target"] == "己阵生命值最低1位"
+
+
+def test_same_row_lowest_health_other_spirit_remains_untranslated():
+    clause = "出手后，令自身与同横排生命值最低1位其他精灵恢复自身30%基础生命值上限的生命值"
+    assert translate(clause, "ultimate", "skill.same-row-lowest") is None
+
+
+@pytest.mark.parametrize("heal_text,rate", [
+    ("恢复自身30%基础生命值上限的生命值", 0.3),
+    ("恢复自身基础生命值上限20%的生命值", 0.2),
+])
+def test_self_heal_keeps_both_base_hp_rate_writings(heal_text, rate):
+    trigger = only(tr("出手后，%s" % heal_text))
+    assert trigger["target"] == "自身"
+    assert trigger["do"] == [{"effect": "回血", "base_hp_rate": rate}]
+
+
+def test_lowest_health_heal_rejects_non_limit_annotation():
+    clause = "出手后，令己阵生命值最低的1位精灵恢复自身30%基础生命值上限的生命值（持续1次出手）"
+    assert translate(clause, "ultimate", "skill.lowest-health.duration") is None

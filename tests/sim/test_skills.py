@@ -131,3 +131,44 @@ def test_split_ignores_semicolons_inside_parens():
     assert split_clauses(text) == [
         "出手后，获得[固伤提升·1200]（持续2次出手；可消耗440点[强化之力]强化至永久生效）", "获得50点气势"]
     assert split_clauses("A(x;y);B") == ["A(x;y)", "B"]
+
+
+def test_target_rule_attacks_preserve_phrase_count_and_damage_word():
+    examples = [
+        ("攻击目标所在横排最后1位精灵，造成100%伤害", "攻击目标所在横排最后1位精灵",
+         1, 1.0, "伤害", "横排最后"),
+        ("攻击目标所在横排最后2位精灵，造成200%攻击伤害", "攻击目标所在横排最后2位精灵",
+         2, 2.0, "攻击伤害", "横排最后"),
+        ("攻击敌阵极限战斗力最高1位精灵，造成200%攻击伤害", "攻击敌阵极限战斗力最高1位精灵",
+         1, 2.0, "攻击伤害", "战力最高"),
+        ("优先攻击敌阵极限战斗力最高的2位精灵，造成300%伤害", "优先攻击敌阵极限战斗力最高的2位精灵",
+         2, 3.0, "伤害", "战力最高"),
+        ("攻击敌阵极限战斗力最低的1位精灵，造成200%攻击伤害", "攻击敌阵极限战斗力最低的1位精灵",
+         1, 2.0, "攻击伤害", "战力最低"),
+        ("攻击目标身后且相邻2位精灵，造成200%攻击伤害", "攻击目标身后且相邻2位精灵",
+         2, 2.0, "攻击伤害", "身后相邻"),
+        ("优先攻击带有隐身状态的精灵，造成200%攻击伤害", "优先攻击带有隐身状态的精灵",
+         1, 2.0, "攻击伤害", "优先隐身"),
+        ("优先攻击属性克制的2位精灵，造成400%攻击伤害", "优先攻击属性克制的2位精灵",
+         2, 4.0, "攻击伤害", "优先克制"),
+        ("优先攻击属性克制的1位精灵1位精灵，造成200%攻击伤害",
+         "优先攻击属性克制的1位精灵1位精灵", 1, 2.0, "攻击伤害", "优先克制"),
+    ]
+    for desc, phrase, count, multiplier, damage_word, rule_kind in examples:
+        out = parse_skill(desc)
+        assert out["attack"] == {
+            "count": count, "phrase": phrase, "multiplier": multiplier,
+            "damage_word": damage_word, "target_rule": {"kind": rule_kind}}
+        assert out["clauses"] == []
+
+
+def test_target_rule_attack_keeps_parenthetical_explanation_as_clause():
+    desc = "攻击敌阵极限战斗力最高1位精灵，造成300%攻击伤害（若自身[斩神使命]次数耗尽，则强化至600%攻击伤害）"
+    out = parse_skill(desc)
+    assert out["attack"]["target_rule"] == {"kind": "战力最高"}
+    assert out["clauses"] == ["（若自身[斩神使命]次数耗尽，则强化至600%攻击伤害）"]
+
+
+def test_actionable_target_sentence_remains_unmodeled():
+    desc = "优先攻击1位可以行动的精灵，造成200%攻击伤害"
+    assert parse_skill(desc) == {"attack": None, "clauses": [desc]}

@@ -20,7 +20,7 @@ from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
 from .rules.judge import Judge
 from .rules.order import TurnQueue, first_side, queue_members
-from .rules.target import pick_with_status
+from .rules.target import pick_by_rule, pick_with_status
 from .status import Status, StatusBook
 
 MAX_EVENTS = 20000
@@ -508,7 +508,22 @@ class Engine(object):
             focus = {uid for uid, slot in enemies
                      if any(name.startswith("集中") for name in self.statuses.names(uid))}
             hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
-            tuid = pick_with_status(u.slot, enemies, focus, hidden)
+            target_rule = skill.get("target_rule")
+            if target_rule:
+                power, restrained = {}, set()
+                for uid, slot in enemies:
+                    enemy = self.units[uid]
+                    value = enemy.spec.get("power_max")
+                    power[uid] = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+                    if self.restraint_coef(u, enemy, report=False) > 1:
+                        restrained.add(uid)
+                tuid = pick_by_rule(target_rule, u.slot, enemies, focus, hidden, power, restrained)
+                if tuid is None:
+                    self.unsupported("技能 %s 的选目标规则需要极限战斗力，按默认规则选目标" % skill["id"],
+                                     "技能 %s" % skill["id"])
+                    tuid = pick_with_status(u.slot, enemies, focus, hidden)
+            else:
+                tuid = pick_with_status(u.slot, enemies, focus, hidden)
             targets = [tuid] if tuid else []
         self.current_targets = list(targets)
         target = self.units[targets[0]] if targets else None

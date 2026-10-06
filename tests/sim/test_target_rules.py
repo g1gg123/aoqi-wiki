@@ -1,0 +1,51 @@
+from aoqi_sim.rules import RULE_STATUS
+from aoqi_sim.rules import target as target_rules
+
+
+def choose(rule, attacker_slot, enemies, focus=None, hidden=None, power=None, restrained=None):
+    picker = getattr(target_rules, "pick_by_rule", None)
+    assert callable(picker)
+    return picker(rule, attacker_slot, enemies, focus or set(), hidden or set(), power or {}, restrained or set())
+
+
+def test_target_rule_picker_is_registered_as_unverified():
+    assert "技能选目标规则" in RULE_STATUS
+    assert RULE_STATUS["技能选目标规则"].startswith("待验证（")
+    assert "未经战报验证" in RULE_STATUS["技能选目标规则"]
+
+
+def test_horizontal_last_uses_base_row_and_farthest_depth_then_uid():
+    enemies = [("base", 0), ("far-b", 6), ("far-a", 6), ("other-row", 7)]
+    assert choose({"kind": "横排最后"}, 0, enemies) == "far-a"
+
+
+def test_behind_adjacent_uses_cell_after_base_or_returns_base():
+    enemies = [("base", 0), ("behind-b", 3), ("behind-a", 3), ("other", 4)]
+    assert choose({"kind": "身后相邻"}, 0, enemies) == "behind-a"
+    assert choose({"kind": "身后相邻"}, 0, [("base", 0), ("other", 4)]) == "base"
+
+
+def test_power_rules_ignore_hidden_when_possible_and_sort_by_power_slot_uid():
+    enemies = [("b", 1), ("a", 0), ("hidden", 2)]
+    power = {"a": 50, "b": 50, "hidden": 999}
+    assert choose({"kind": "战力最高"}, 0, enemies, hidden={"hidden"}, power=power) == "a"
+    assert choose({"kind": "战力最低"}, 0, enemies, hidden={"hidden"}, power=power) == "a"
+    assert choose({"kind": "战力最高"}, 0, [("hidden", 2)], hidden={"hidden"}, power=power) == "hidden"
+
+
+def test_power_rules_return_none_when_any_candidate_power_is_missing_or_bool():
+    enemies = [("known", 0), ("unknown", 1)]
+    assert choose({"kind": "战力最高"}, 0, enemies, power={"known": 100, "unknown": None}) is None
+    assert choose({"kind": "战力最低"}, 0, enemies, power={"known": 100, "unknown": True}) is None
+
+
+def test_hidden_and_restrained_rules_prioritize_matching_enemies():
+    enemies = [("near", 0), ("far", 8)]
+    assert choose({"kind": "优先隐身"}, 0, enemies, hidden={"far"}) == "far"
+    assert choose({"kind": "优先隐身"}, 0, enemies) == "near"
+    assert choose({"kind": "优先克制"}, 0, enemies, restrained={"far"}) == "far"
+    assert choose({"kind": "优先克制"}, 0, enemies) == "near"
+
+
+def test_target_rules_return_none_without_enemies():
+    assert choose({"kind": "横排最后"}, 0, []) is None

@@ -2,6 +2,7 @@
 
 格子编号 = y*3 + x（战报坐标）；横排为 x = slot % 3，纵深为 y = slot // 3。
 首版假设：优先攻击同横排中纵深最浅的单位；同排没有时，按横排距离、横排编号、纵深依次选。
+技能选目标规则「横排最后、身后相邻、战力最高/最低、优先隐身、优先克制」全部待验证。
 """
 
 
@@ -26,3 +27,40 @@ def pick_with_status(slot, enemies, focus, hidden):
     candidates = visible or enemies
     focused = [enemy for enemy in candidates if enemy[0] in focus]
     return pick_single(slot, focused or candidates)
+
+
+def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained):
+    """按技能目标规则选一个敌方单位；所有规则均待验证。"""
+    focus = focus or set()
+    hidden = hidden or set()
+    power = power or {}
+    restrained = restrained or set()
+    base = pick_with_status(attacker_slot, enemies, focus, hidden)
+    if base is None:
+        return None
+    kind = rule.get("kind") if isinstance(rule, dict) else None
+    base_slot = next(slot for uid, slot in enemies if uid == base)
+    if kind == "横排最后":
+        candidates = [enemy for enemy in enemies if row_of(enemy[1]) == row_of(base_slot)]
+        return min(candidates, key=lambda e: (-depth_of(e[1]), e[0]))[0]
+    if kind == "身后相邻":
+        depth = depth_of(base_slot) + 1
+        candidates = [enemy for enemy in enemies
+                      if row_of(enemy[1]) == row_of(base_slot) and depth_of(enemy[1]) == depth]
+        return min(candidates, key=lambda e: e[0])[0] if candidates else base
+    if kind in ("战力最高", "战力最低"):
+        visible = [enemy for enemy in enemies if enemy[0] not in hidden]
+        candidates = visible or enemies
+        if any(not isinstance(power.get(uid), (int, float)) or isinstance(power.get(uid), bool)
+               for uid, slot in candidates):
+            return None
+        if kind == "战力最高":
+            return min(candidates, key=lambda e: (-power[e[0]], e[1], e[0]))[0]
+        return min(candidates, key=lambda e: (power[e[0]], e[1], e[0]))[0]
+    if kind == "优先隐身":
+        candidates = [enemy for enemy in enemies if enemy[0] in hidden]
+        return pick_single(attacker_slot, candidates) if candidates else base
+    if kind == "优先克制":
+        candidates = [enemy for enemy in enemies if enemy[0] in restrained]
+        return pick_single(attacker_slot, candidates) if candidates else base
+    return base

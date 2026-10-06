@@ -371,3 +371,41 @@ def test_shield_effect_needs_one_amount():
     with pytest.raises(PluginError, match="value 与 base_hp_rate 只能写一个"):
         load_plugin({"id": "x", "name": "x", "status": "待验证", "triggers": [
             {"when": "开战", "target": "自身", "do": [{"effect": "加灵盾"}]}]})
+
+
+def test_lowest_health_selector_orders_living_allies_by_hp_slot_and_uid():
+    from aoqi_sim.plugins import SELECTORS
+
+    selectors = {"己阵生命值最低%d位" % n for n in range(1, 10)}
+    assert selectors <= set(SELECTORS)
+    units_list = [
+        U("0:z", 0, 8), U("0:a", 0, 4), U("0:aa", 0, 4), U("0:low", 0, 7),
+        U("0:dead", 0, 0, alive=False), U("0:other", 0, 6), U("1:enemy", 1, 1),
+    ]
+    for unit, hp in zip(units_list, (100, 100, 100, 20, 0, 200, 1)):
+        unit.hp = hp
+    ctx = {"owner": units_list[0], "team": 0}
+    units = {unit.uid: unit for unit in units_list}
+    assert select("己阵生命值最低3位", {}, ctx, units, allow_dead=("0:dead",)) == [
+        "0:low", "0:a", "0:aa"]
+    assert load_plugin(plugin(target="己阵生命值最低2位"))["triggers"][0]["target"] == "己阵生命值最低2位"
+
+
+def test_heal_and_shield_accept_owner_base_only_with_base_rate():
+    valid_effects = [
+        {"effect": "回血", "base_hp_rate": 0.3, "base": "owner"},
+        {"effect": "加灵盾", "base_hp_rate": 0.3, "base": "owner"},
+    ]
+    for effect in valid_effects:
+        try:
+            load_plugin(plugin(do=[effect]))
+        except PluginError as error:
+            pytest.fail("按效果来源的基础生命写法未通过校验：%s" % error)
+
+    for effect in (
+            {"effect": "回血", "base_hp_rate": 0.3, "base": "target"},
+            {"effect": "回血", "value": 10, "base": "owner"},
+            {"effect": "回血", "value": 10, "base_hp_rate": 0.3, "base": "owner"},
+            {"effect": "加灵盾", "base": "owner"}):
+        with pytest.raises(PluginError):
+            load_plugin(plugin(do=[effect]))

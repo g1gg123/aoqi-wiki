@@ -31,6 +31,27 @@ def test_skill_book_defaults_and_valid_entries():
     assert out["units"][0]["skill_book"]["406634"]["split_total"] == 9.0
 
 
+def test_skill_entry_accepts_target_rule():
+    data = base()
+    data["units"][0]["skill_book"] = {
+        "106551": {"id": 106551, "multiplier": 2.0, "target_rule": {"kind": "战力最高"}}
+    }
+    out, _ = normalize_input(data)
+    assert out["units"][0]["skill_book"]["106551"]["target_rule"] == {"kind": "战力最高"}
+
+
+@pytest.mark.parametrize("target_rule", [
+    None, [], {}, {"kind": "不支持"}, {"kind": "横排最后", "extra": 1}, {"name": "战力最高"},
+])
+def test_skill_entry_rejects_invalid_target_rule(target_rule):
+    data = base()
+    data["units"][0]["skill_book"] = {
+        "106551": {"id": 106551, "multiplier": 2.0, "target_rule": target_rule}
+    }
+    with pytest.raises(InputError, match=re.escape("target_rule")):
+        normalize_input(data)
+
+
 @pytest.mark.parametrize("book", [
     None, [], {106551: {}}, {"abc": {}}, {"106551\n": {}}, {"-106551": {}},
     {"106551": []}, {"106551": {}},

@@ -3,6 +3,14 @@ import re
 
 
 _ATTACK = re.compile(r"攻击(\d+)位精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
+# 带选目标规则的单体攻击；括号里的说明不属于攻击骨架，留给后续子句处理。
+_TARGET_RULE_ATTACK = re.compile(
+    r"(?P<phrase>(?:攻击目标所在横排最后(?P<last_count>\d+)位精灵"
+    r"|(?:优先)?攻击敌阵极限战斗力(?P<power_kind>最高|最低)(?:的)?(?P<power_count>\d+)位精灵"
+    r"|攻击目标身后且相邻(?P<behind_count>\d+)位精灵"
+    r"|优先攻击带有隐身状态的精灵"
+    r"|优先攻击属性克制的(?P<restrained_count>\d+)位精灵(?:\d+位精灵)?))，"
+    r"造成(?P<multiplier>\d+(?:\.\d+)?)%(?P<attack_word>攻击)?伤害")
 # 合计倍率的攻击范围：K位、1横排K位、1横排、1纵列、敌阵所有；引擎按实际受击目标数平分
 _ATTACK_TOTAL = re.compile(r"攻击((\d+)位|1横排(\d+)位|1横排|1纵列|敌阵所有)精灵，合计造成(\d+(?:\.\d+)?)%攻击伤害")
 # 范围写法没有位数时的最多目标数（只用于 multiplier「满目标时每个目标的倍率」，引擎不按它选目标）
@@ -45,25 +53,48 @@ def parse_skill(desc):
     for seg in split_clauses(text):
         total = _ATTACK_TOTAL.search(seg) if attack is None else None
         m = total or (_ATTACK.search(seg) if attack is None else None)
-        if m is None:
+        rule_attack = _TARGET_RULE_ATTACK.search(seg) if attack is None and m is None else None
+        if m is None and rule_attack is None:
             clauses.append(seg)
             continue
-        if total is not None:
+        if rule_attack is not None:
+            if rule_attack.group("last_count") is not None:
+                count, rule_kind = int(rule_attack.group("last_count")), "横排最后"
+            elif rule_attack.group("power_count") is not None:
+                count = int(rule_attack.group("power_count"))
+                rule_kind = "战力最高" if rule_attack.group("power_kind") == "最高" else "战力最低"
+            elif rule_attack.group("behind_count") is not None:
+                count, rule_kind = int(rule_attack.group("behind_count")), "身后相邻"
+            elif rule_attack.group("restrained_count") is not None:
+                count, rule_kind = int(rule_attack.group("restrained_count")), "优先克制"
+            else:
+                count, rule_kind = 1, "优先隐身"
+            match = rule_attack
+            multiplier = float(rule_attack.group("multiplier")) / 100
+            damage_word = "攻击伤害" if rule_attack.group("attack_word") else "伤害"
+            phrase = rule_attack.group("phrase")
+            target_rule = {"kind": rule_kind}
+        elif total is not None:
             count = int(total.group(2) or total.group(3) or _AREA_COUNT[total.group(1)])
             split_total = float(total.group(4)) / 100
             multiplier = split_total / count if count else None
             damage_word = "攻击伤害"
+            match = total
         else:
             count = int(m.group(1))
             split_total = None
             multiplier = None if "合计" in text else float(m.group(2)) / 100
             damage_word = "攻击伤害" if m.group(3) else "伤害"
-        phrase = "攻击%s精灵" % m.group(1) if total is not None else "攻击%s位精灵" % m.group(1)
+            match = m
+        if rule_attack is None:
+            phrase = "攻击%s精灵" % total.group(1) if total is not None else "攻击%s位精灵" % m.group(1)
         attack = {"count": count, "phrase": phrase,
                   "multiplier": multiplier, "damage_word": damage_word}
+        if rule_attack is not None:
+            attack["target_rule"] = target_rule
         if total is not None:
             attack["split_total"] = split_total
-        rest = (seg[:m.start()] + seg[m.end():]).strip().strip("，,").strip()
+        rest = (seg[:match.start()] + seg[match.end():]).strip().strip("，,").strip()
         if rest:
             clauses.append(rest)
     return {"attack": attack, "clauses": clauses}

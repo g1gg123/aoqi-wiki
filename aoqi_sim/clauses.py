@@ -49,7 +49,12 @@ _SUBJECTS = (
     ("令攻击目标获得", "目标"), ("令受击者获得", "目标"), ("令目标获得", "目标"),
     ("令自身获得", "自身"), ("获得", "自身"),
 )
-_HEAL = re.compile(r"^恢复自身(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值$")
+_HEAL = re.compile(r"^恢复自身(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|基础生命值上限(\d+(?:\.\d+)?)%的生命值)$")
+_LOWEST_HEALTH_HEAL = re.compile(
+    r"^令己阵生命值最低的([1-9])位(?:存活)?精灵恢复自身"
+    r"(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|基础生命值上限(\d+(?:\.\d+)?)%的生命值)$")
+_LOWEST_HEALTH_SHIELD = re.compile(
+    r"^令己阵生命值最低的([1-9])位(?:存活)?精灵获得自身(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
 _SHIELD = re.compile(r"^(?:自身)?(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
 _DESTROY_RATE = re.compile(r"^令目标受到自身(\d+(?:\.\d+)?)%双攻最大值的毁灭伤害$")
 _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
@@ -379,7 +384,25 @@ def _segment(seg, timing, leftovers=None):
         limits = [value for kind, value in notes if kind == "limit"]
         if any(kind != "limit" for kind, _ in notes):
             raise _Reject("回血说明")
-        return "自身", [{"effect": "回血", "base_hp_rate": float(m.group(1)) / 100}], limits
+        return "自身", [{"effect": "回血", "base_hp_rate": float(m.group(1) or m.group(2)) / 100}], limits
+    lowest_heal = _LOWEST_HEALTH_HEAL.match(heal_text)
+    lowest_shield = _LOWEST_HEALTH_SHIELD.match(heal_text)
+    if lowest_heal is not None or lowest_shield is not None:
+        notes = []
+        for paren in _PAREN.findall(seg):
+            notes += _annotations(paren)
+        limits = [value for kind, value in notes if kind == "limit"]
+        if any(kind != "limit" for kind, _ in notes):
+            raise _Reject("己阵生命值最低目标的回血或灵盾说明")
+        match = lowest_heal or lowest_shield
+        selector = "己阵生命值最低%s位" % match.group(1)
+        if lowest_heal is not None:
+            rate = lowest_heal.group(2) or lowest_heal.group(3)
+            effect = {"effect": "回血", "base_hp_rate": float(rate) / 100, "base": "owner"}
+        else:
+            effect = {"effect": "加灵盾", "base_hp_rate": float(lowest_shield.group(2)) / 100,
+                      "base": "owner"}
+        return selector, [effect], limits
     for prefix, selector in _SUBJECTS:
         if seg.startswith(prefix):
             rest = seg[len(prefix):]
@@ -485,8 +508,9 @@ def _conditional_conditions(text):
                 raise _Reject(atom)
             key, value, inverse = "target.base_job_in", jobs, "target.base_job_not_in"
         else:
-            m = re.match(r"^自身(?:有|拥有)\[([^\]·]+)\]状态$", atom)
-            if m:
+            # 连击、连携等不带「状态」时指额外出手，不按状态条件翻译。
+            m = re.match(r"^自身(?:有|拥有)\[([^\]·]+)\](状态)?$", atom)
+            if m and (m.group(2) is not None or m.group(1) not in _EXTRA):
                 key, value, inverse = "owner.status", m.group(1), "owner.no_status"
             else:
                 m = re.match(r"^目标有\[([^\]·]+)\]状态$", atom)

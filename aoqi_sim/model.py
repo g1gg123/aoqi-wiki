@@ -199,6 +199,11 @@ def _check_skill(s, where):
             raise InputError("%s.multiplier 不能为负数" % where)
     if "split_total" in s and (not _num(s["split_total"]) or s["split_total"] <= 0):
         raise InputError("%s.split_total 应为正数" % where)
+    if "target_rule" in s:
+        target_rule = s["target_rule"]
+        kinds = ("横排最后", "战力最高", "战力最低", "身后相邻", "优先隐身", "优先克制")
+        if not isinstance(target_rule, dict) or set(target_rule) != {"kind"} or target_rule.get("kind") not in kinds:
+            raise InputError("%s.target_rule 应为 {kind: 横排最后/战力最高/战力最低/身后相邻/优先隐身/优先克制}" % where)
     s.setdefault("count", 1)
     s.setdefault("clauses", [])
     if not isinstance(s["count"], int) or isinstance(s["count"], bool) or s["count"] < 1:

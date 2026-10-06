@@ -75,6 +75,8 @@ def skill_entry(src, sid):
         # skill_multiplier 对「合计」仍返回 None（damage_check 不知道实际目标数，照旧跳过）
         entry["multiplier"] = attack["multiplier"]
         entry["split_total"] = attack["split_total"]
+    if "target_rule" in attack:
+        entry["target_rule"] = dict(attack["target_rule"])
     return entry
 
 

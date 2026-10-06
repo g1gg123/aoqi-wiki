@@ -12,6 +12,42 @@ def kinds(result, t):
     return [e for e in result["log"] if e["type"] == t]
 
 
+def run_target_rule(kind, enemies, **scene):
+    attacker = make_unit(0, 1, 0, speed=10000)
+    attacker["skills"]["normal"]["target_rule"] = {"kind": kind}
+    return Engine(make_input([attacker] + enemies, max_rounds=1, **scene), {}).run()
+
+
+def test_skill_target_rule_selects_highest_power_enemy():
+    result = run_target_rule("战力最高", [
+        make_unit(1, 2, 0, hp=100000, power_max=100),
+        make_unit(1, 3, 1, hp=100000, power_max=999),
+    ])
+    hit = next(event for event in kinds(result, "伤害") if event["actor"] == "0:1")
+    assert hit["target"] == "1:3"
+
+
+def test_skill_target_rule_without_complete_power_falls_back_and_reports_unsupported():
+    result = run_target_rule("战力最高", [
+        make_unit(1, 2, 0, hp=100000, power_max=100),
+        make_unit(1, 3, 1, hp=100000),
+    ])
+    hit = next(event for event in kinds(result, "伤害") if event["actor"] == "0:1")
+    assert hit["target"] == "1:2"
+    assert any("技能 101 的选目标规则需要极限战斗力" in item["message"] for item in result["unsupported"])
+
+
+def test_skill_target_rule_prioritizes_enemy_restrained_by_attacker():
+    attacker = make_unit(0, 1, 0, speed=10000, element="21")
+    attacker["skills"]["normal"]["target_rule"] = {"kind": "优先克制"}
+    enemies = [make_unit(1, 2, 0, hp=100000, element="22"),
+               make_unit(1, 3, 1, hp=100000, element="23")]
+    restraint = {"coeffs": {"21": {"22": 0.8, "23": 1.5}}, "weak": 0.8, "strong": 1.2}
+    result = Engine(make_input([attacker] + enemies, max_rounds=1, restraint=restraint), {}).run()
+    hit = next(event for event in kinds(result, "伤害") if event["actor"] == "0:1")
+    assert hit["target"] == "1:3"
+
+
 def test_basic_duel_runs_to_victory():
     result = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), {}).run()
     hits = kinds(result, "伤害")
@@ -656,3 +692,56 @@ def test_before_action_hidden_target_is_not_reselected():
     assert engine.statuses.has("1:2", "隐身")
     assert next(e for e in engine.log if e["type"] == "伤害" and e["actor"] == "0:1")["target"] == "1:2"
     assert engine.current_targets == ["1:2"]
+
+
+def test_owner_base_heal_targets_lowest_two_and_uses_owner_panel_hp():
+    from aoqi_sim.clauses import translate
+
+    plugin_data = translate(
+        "出手后，令己阵生命值最低的2位精灵恢复自身30%基础生命值上限的生命值",
+        "legend", "skill.lowest-health.heal")
+    assert plugin_data is not None
+    plugin = load_plugin(plugin_data)
+    owner = make_unit(0, 1, 0, hp=1234, speed=10000, plugins=[plugin["id"]])
+    lowest = make_unit(0, 2, 1, hp=300, speed=10,
+                       initial={"max_hp": 300, "hp": 100, "vigour": 0, "shield": 0})
+    second = make_unit(0, 3, 2, hp=2000, speed=10,
+                       initial={"max_hp": 2000, "hp": 200, "vigour": 0, "shield": 0})
+    enemy = make_unit(1, 4, 0, hp=100000, speed=1)
+    result = Engine(make_input([owner, lowest, second, enemy], max_rounds=1), {plugin["id"]: plugin}).run()
+
+    assert result["final"]["0:2"]["hp"] == 300                # 按目标生命上限封顶
+    assert result["final"]["0:3"]["hp"] == 570                # floor(1234 × 30%)，不取目标面板 2000
+    healed = [event for event in kinds(result, "回血")]
+    assert [event["unit"] for event in healed] == ["0:2", "0:3"]
+
+
+def test_owner_base_effect_reports_missing_owner_or_owner_base_hp():
+    from aoqi_sim.effects import apply_effect
+
+    effect = {"effect": "回血", "base_hp_rate": 0.3, "base": "owner"}
+    owner = make_unit(0, 1, 0)
+    target = make_unit(1, 2, 0)
+    engine = _eng([owner, target])
+    apply_effect(engine, effect, ["1:2"], {"owner": None}, "插件 owner-base")
+    assert engine.unsupported_list and "插件效果来源缺少单位" in engine.unsupported_list[-1]["message"]
+    assert engine.units["1:2"].hp == engine.units["1:2"].max_hp
+
+    no_base = make_unit(0, 3, 1, panel=None,
+                        initial={"max_hp": 1000, "hp": 1000, "vigour": 0, "shield": 0})
+    target = make_unit(1, 4, 1)
+    engine = _eng([no_base, target])
+    apply_effect(engine, effect, ["1:4"], {"owner": engine.units["0:3"]}, "插件 owner-base")
+    assert engine.unsupported_list and "效果来源 0:3 没有基础生命值上限" in engine.unsupported_list[-1]["message"]
+    assert engine.units["1:4"].hp == engine.units["1:4"].max_hp
+
+
+def test_owner_base_shield_uses_effect_source_panel_hp():
+    from aoqi_sim.effects import apply_effect
+
+    owner = make_unit(0, 1, 0, hp=1234)
+    target = make_unit(0, 2, 1, hp=5000)
+    engine = _eng([owner, target, make_unit(1, 3, 0)])
+    apply_effect(engine, {"effect": "加灵盾", "base_hp_rate": 0.3, "base": "owner"},
+                 ["0:2"], {"owner": engine.units["0:1"]}, "插件 owner-base")
+    assert engine.units["0:2"].shield == 370
