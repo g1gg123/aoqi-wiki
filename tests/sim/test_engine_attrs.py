@@ -81,15 +81,6 @@ def test_judge_injection_consumes_power():
     assert e.counter("1:2", "格挡之力") == 0
 
 
-@pytest.mark.parametrize("injected", [False, True])
-def test_zhongyan_does_not_consume(injected):
-    e = engine(block_rate=1)
-    e.add_status("0:1", Status("终湮灵力", "测试"), "测试")
-    e.strike("0:1", "1:2", 2, "测试", judgment={"critical": False, "block": True} if injected else None)
-    assert e.log[-1]["block"] is False
-    assert e.counter("1:2", "格挡之力") == 600
-
-
 @pytest.mark.parametrize("rate,points,block", [(1, 0, True), (0, 600, False)])
 def test_chance_mode_ignores_power(rate, points, block):
     e = engine(block_rate=rate, rules={"block_mode": "chance"})

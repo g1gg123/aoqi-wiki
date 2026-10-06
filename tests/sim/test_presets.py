@@ -64,7 +64,7 @@ def test_load_missing_directory(tmp_path):
 
 @pytest.mark.parametrize("text, expected", [
     ("1:scene.shenyunsiling-4", ("1", "scene.shenyunsiling-4")),
-    ("1:scene:终湮降临", ("1", "scene:终湮降临")),
+    ("1:scene:专职强化", ("1", "scene:专职强化")),
 ])
 def test_parse_team_item(text, expected):
     assert parse_team_item(text) == expected
@@ -124,10 +124,9 @@ def test_build_empty():
 def test_real_presets():
     root = Path(__file__).resolve().parents[2]
     data = load_presets(root / "presets")
-    assert set(data) == {"光殒终章-路因加德", "神运死令-4", "排位赛", "经典竞技场", "传奇竞技场"}
+    assert set(data) == {"神运死令-4", "排位赛", "经典竞技场", "传奇竞技场"}
     plugins = load_dir(root / "plugins")
     handlers = set(load_scene_handlers())
     for item in data.values():
         build_scene(item, known_plugins=plugins, known_handlers=handlers)
     assert all(data[name]["scene"]["pvp"] is True for name in ("排位赛", "经典竞技场", "传奇竞技场"))
-    assert data["光殒终章-路因加德"]["scene"].get("pvp", False) is False

@@ -19,7 +19,7 @@ RACE_IDS 只写本体 7560：处理器按单位输入里的 base_race_id（图�
 `aoqi_client/formation_code.py` 的 race_info）判断归属，皮肤即使 raceId 不同也走同一套回调——装配侧
 （`assemble_unit` 按 race_id 判断是否有处理器、`lingchu_status` 把皮肤归到本体）与绑定侧
 （`handlers.handler_for` 的 BASE_RACE_IDS 回退）都按这个口径解析。皮肤数量随版本变化，写死列表会在每次
-出新皮肤后漏挂处理器（对比：aoqi_sim/handlers/race_7534.py 也用 spec["base_race_id"] 判断）。取得与该
+出新皮肤后漏挂处理器。取得与该
 皮肤列表等价信息的做法（需要 output/lingchu.json 或图鉴缓存，本任务按约定不读 output/）：
     import json
     pets = json.load(open("output/lingchu.json", encoding="utf-8"))   # 或 cache/ 下的图鉴导出

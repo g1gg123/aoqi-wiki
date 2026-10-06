@@ -70,14 +70,6 @@ def test_insufficient_immune_power_cannot_block_either():
     assert not any(x.get("effect") == "免疫之力" for x in e.log)
 
 
-def test_final_power_disables_immune_power():
-    e = setup_engine()
-    e.add_status("0:1", Status("终湮灵力", "测试"), "测试")
-    assert e.strike("0:1", "1:2", 2.0, "测试") == 1000
-    assert e.counter("1:2", "格挡之力") == 1000
-    assert not any(x.get("effect") == "免疫之力" for x in e.log)
-
-
 @pytest.mark.parametrize("block, remaining", [(False, 600), (True, 600)])   # 免疫之力优先：不再扣格挡点
 def test_injected_block_observer_receives_immune(block, remaining):
     calls = []

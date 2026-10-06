@@ -101,7 +101,7 @@ def test_template_codes_for_challenge_template():
 
 
 def test_template_key_prefers_group_race():
-    d = {"7534": {"groupRaceId": 7532}, "7396": {"groupRaceId": 0}}
-    assert template_key(7534, d) == "7532"
-    assert template_key(7396, d) == "7396"
+    d = {"9004": {"groupRaceId": 9002}, "9005": {"groupRaceId": 0}}
+    assert template_key(9004, d) == "9002"
+    assert template_key(9005, d) == "9005"
     assert template_key(9999, d) == "9999"

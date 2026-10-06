@@ -1,9 +1,0 @@
-{
-  "id": "光殒终章-路因加德",
-  "name": "光殒终章 灵初路因加德挑战（终湮降临）",
-  "kind": "pve",
-  "status": "待验证",
-  "source": {"type": "关卡", "ref": "挑战规则截图；aoqi_sim/handlers/scene_zhongyan.py"},
-  "note": "敌方生命上限 +200% 已在战报或敌方阵容的 initial 中体现，预设不重复叠加。精灵封印、神运时代、全阵存活要求·70 尚未建模。",
-  "scene": {"handlers": {"0": [], "1": ["scene:终湮降临"]}}
-}

@@ -10,7 +10,6 @@ from aoqi_client.panel import PanelError, progression_props, template_key
 
 from .assemble import assemble_unit
 from .psychic_runtime import psychic_gaps
-from .handlers.race_7534 import RACE_IDS as JI_RACES, KING_RACES
 from .damage import skill_multiplier
 from .model import DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
@@ -231,30 +230,6 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         r["clauses"].extend(_attach_psychic(src, u, pet))
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
-    for owner in units:
-        if not ({owner["race_id"], owner["base_race_id"]} & set(JI_RACES)):
-            continue
-        for contract in units:
-            if (contract["team"] != owner["team"] or contract.get("relation") !=
-                    {"kind": "契约", "owner": owner["uid"]}):
-                continue
-            if not ({contract["race_id"], contract["base_race_id"]} & KING_RACES):
-                continue
-            pet = (src.get("dictionary") or {}).get(str(contract["race_id"])) or {}
-            if not pet.get("legendSkillNo"):
-                pet = (src.get("dictionary") or {}).get(str(contract["base_race_id"])) or {}
-            inherited = {"race_id": contract["race_id"], "skills": {"normal": {}, "ultimate": {}}}
-            result = assemble_unit(inherited, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, ())
-            # 单独翻译天命，避免复制契约精灵的普攻、超杀、养成或处理器。
-            for item in inherited["plugins"]:
-                if isinstance(item, dict) and "plugin" in item:
-                    item["id"] = "继承天命:%s:%s:%s" % (owner["uid"], contract["uid"], item["id"])
-                    item["plugin"]["id"] = item["id"]
-                if item not in owner["plugins"]:
-                    owner["plugins"].append(item)
-            for key in ("clauses", "entries"):
-                out[owner["uid"]][key].extend("继承自契约精灵天命（%s）：%s" % (contract["uid"], text)
-                                              for text in result[key])
     return _AssemblyResult(out, handler_aliases)
 
 

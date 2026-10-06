@@ -20,7 +20,5 @@ def test_is_speed(job, expected):
 @pytest.mark.parametrize("job, expected", [("38-31", "神速"), ("19,29-23", "神平衡"),
     (22, "神攻"), (34, "神盾"), (11, "神速"), ("24-21", "神盾"),
     (None, None), (True, None), ("21-x", None), (38, None), (-9, None)])
-def test_base_job_preserves_scene_behavior(job, expected):
-    from aoqi_sim.handlers.scene_zhongyan import base_job as scene_base_job
+def test_base_job_maps_job_codes(job, expected):
     assert base_job(job) == expected
-    assert scene_base_job(job) == expected

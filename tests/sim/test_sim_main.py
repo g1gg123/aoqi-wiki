@@ -72,7 +72,7 @@ def test_unknown_preset_without_network(tmp_path, monkeypatch, capsys):
 def test_presets_command(capsys):
     assert app.main(["presets"]) == 0
     output = capsys.readouterr().out
-    for name in ("光殒终章-路因加德", "神运死令-4", "排位赛", "经典竞技场", "传奇竞技场"):
+    for name in ("神运死令-4", "排位赛", "经典竞技场", "传奇竞技场"):
         assert name in output
 
 
@@ -91,9 +91,9 @@ def test_from_code_scene_file(tmp_path, monkeypatch):
                                               "status": "实战验证", "scene": {"lineup": "5+1"}})
     assert app.main(["from-code", "--code", "测试阵型", "--enemy", enemy, "--roster", roster,
                      "--out", str(tmp_path / "in.json"), "--cache", str(tmp_path / "临时资源"),
-                     "--preset", preset, "--scene-handler", "1:scene:终湮降临", "--affix", "7"]) == 0
+                     "--preset", preset, "--scene-handler", "1:scene:专职强化", "--affix", "7"]) == 0
     assert captured["scene"] == {"lineup": "5+1", "plugins": {"0": [], "1": []},
-                                 "handlers": {"0": [], "1": ["scene:终湮降临"]},
+                                 "handlers": {"0": [], "1": ["scene:专职强化"]},
                                  "formation_affix": {"0": 7, "1": 0}}
 
 

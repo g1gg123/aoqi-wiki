@@ -17,9 +17,9 @@ HERO_DESC = ("属性效果：己阵精灵获得超物攻、超魔攻、超物防
 
 
 def test_parse_stage_buffs_keeps_unknown_codes():
-    effects, unknown = parse_stage_buffs("40121:1:200#73329:1:55#40110:1:80#73306:1:1#坏")
-    assert effects == {"生命上限率": 2.0, "终湮降临结束阈值": 55, "暴击率": 0.8}
-    assert unknown == ["73306:1:1", "坏"]
+    effects, unknown = parse_stage_buffs("40121:1:200#40110:1:80#73329:1:55#73306:1:1#坏")
+    assert effects == {"生命上限率": 2.0, "暴击率": 0.8}
+    assert unknown == ["73329:1:55", "73306:1:1", "坏"]
     assert parse_stage_buffs(None) == ({}, [])
 
 
@@ -37,8 +37,8 @@ def test_hero_and_legend_text():
     assert legend_hp_rate("") == 0.0
 
 
-def test_initial_state_order_matches_real_report():
-    """龙炎 7148：先乘关卡 200%，再乘天命技 60%，最后加英雄技定值。"""
+def test_initial_state_applies_stage_legend_and_hero_rates_in_order():
+    """用合成数值检查阶段、天命技和英雄技的计算顺序。"""
     panel = {"生命": 3938182, "超物攻": 1, "超魔攻": 2, "超物防": 3, "超魔防": 4, "起始气势": 80}
     s = initial_state(panel, 2.0, 0.6, 50000)
     t = initial_state(panel, 0.05, 0, 50000, 25000)
@@ -71,22 +71,22 @@ def _src(strengthen=5):
     recipe = ["120", "3#1#1#1#1#1#1#3#2#2#2#2", "", "", "", "65,67", "70", "", "",
               "", "615:7#403:1|616:7#404:1", "", "0:1|1:1#357:1:1", "", "1042#1#12", ""]
     return {
-        "dictionary": {"6982": {"groupRaceId": 0, "legendSkillNo": 927148}, "7000": {"groupRaceId": 0}},
-        "skills": {"307148": {"name": "狮魂震岳", "desc": HERO_DESC},
-                   "927148": {"name": "天命技", "desc": "3.生命值和生命上限提升60%；"}},
+        "dictionary": {"6982": {"groupRaceId": 0, "legendSkillNo": 909001}, "7000": {"groupRaceId": 0}},
+        "skills": {"309001": {"name": "合成英雄技", "desc": HERO_DESC},
+                   "909001": {"name": "天命技", "desc": "3.生命值和生命上限提升60%；"}},
         "cfg": CFG,
         "base": parse_base_stats(XML, PROP_NAMES),
         "gift_names": GIFT_NAMES, "equip_names": EQUIP_NAMES,
         "star_plans": sacred_plans(STAR), "stage_plans": sacred_plans(STAGE),
         "ideals": {"PET_CONFIGS": {"6982": recipe}},
-        "formations": {"1": {"id": 9, "heroSkill": 307148, "pets": [
+        "formations": {"1": {"id": 9, "heroSkill": 309001, "pets": [
             {"id": 4, "r": 6982, "n": "敌", "strengthenId": strengthen, "buff": "40121:1:200#73306:1:1"}]}},
     }
 
 
 def _battle():
-    return {"raw": {"or": {"team": [{"id": 0, "players": [{"hs": 307148}]},
-                                   {"id": 1, "players": [{"hs": 307148}]}]}},
+    return {"raw": {"or": {"team": [{"id": 0, "players": [{"hs": 309001}]},
+                                   {"id": 1, "players": [{"hs": 309001}]}]}},
             "fighters": [fighter(0, 11, 0), fighter(1, 4, 0)]}
 
 
@@ -118,7 +118,7 @@ def test_expected_initial_rejects_unsupported_template():
 
 
 def test_team_heroes():
-    assert team_heroes(_battle()) == {0: 307148, 1: 307148}
+    assert team_heroes(_battle()) == {0: 309001, 1: 309001}
     assert team_heroes({}) == {}
 
 
@@ -139,7 +139,7 @@ def test_book_spirit_rate_applied_before_stage():
     assert companion_hp_rate(6764, 6761) == 0.0 and companion_hp_rate(6764, None) == 0.0
     stats = {"超物攻": 1, "超魔攻": 1, "超物防": 1, "超魔防": 1, "起始气势": 80}
     state = initial_state(dict(stats, 生命=4053101), stage_hp_rate=2.0, hero_hp=50000, book_rate=0.5)
-    assert state["max_hp"] == 18288953            # 刷关战报：再无世间·薄伽丘 + 塔梨
+    assert state["max_hp"] == 18288953            # 合成数值测试：薄伽丘与塔梨
     assert initial_state(dict(stats, 生命=4523524), hero_hp=50000, book_rate=0.5)["max_hp"] == 6835286
 
 
@@ -148,9 +148,9 @@ def test_anti_crit_threshold_hp_bonus_after_hero(anti_crit, expected):
     panel = {"生命": 4167125, "超物攻": 1, "超魔攻": 1, "超物防": 1, "超魔防": 1}
     if anti_crit is not None:
         panel["防暴率"] = anti_crit
-    assert initial_state(panel, hero_hp=50000)["max_hp"] == expected   # 刷关战报：甜蜜餐车·爱心 218%
+    assert initial_state(panel, hero_hp=50000)["max_hp"] == expected   # 合成数值测试：防暴率 218%
 
 
 def test_anti_crit_bonus_after_legend_and_hero():
     panel = {"生命": 4625968, "防暴率": 2.18, "超物攻": 1, "超魔攻": 1, "超物防": 1, "超魔防": 1}
-    assert initial_state(panel, legend_rate=0.3, hero_hp=50000)["max_hp"] == 7579697   # 宅宅天堂·哆啦
+    assert initial_state(panel, legend_rate=0.3, hero_hp=50000)["max_hp"] == 7579697   # 合成精灵

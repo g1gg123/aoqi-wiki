@@ -19,7 +19,7 @@ def adjust_config():
         {"name": "削弱", "desc": "每上阵1位削弱精灵，己阵全阵精灵双攻和双防降低5万点",
          "attack": [7228], "defend": [7301, 7319], "value": -50000},
         {"name": "小幅削弱", "desc": "双攻降低5万点，双防降低5万点",
-         "attack": [7301, 7319], "defend": [7228, 7213, 7211, 7217, 7238, 7396], "value": -50000},
+         "attack": [7301, 7319], "defend": [7228, 7213, 9001, 7217, 7238, 9002], "value": -50000},
         {"name": "小幅加强", "desc": "双攻提升5万点，双防提升5万点",
          "attack": [6645, 7237, 7514], "defend": [7274, 7282], "value": 50000},
         {"name": "加强", "desc": "每上阵1位加强精灵，己阵全阵精灵双攻和双防提升5万点",
@@ -76,7 +76,7 @@ def test_defend_severe_tier_reduces_the_whole_team_per_matching_pet():
 
 def test_minor_and_severe_tiers_stack_on_the_matching_unit():
     inp, _ = report_input(report_fighter(0, 10, 1), report_fighter(1, 20, 7319),
-                          report_fighter(1, 21, 7396), report_fighter(1, 22, 7000))
+                          report_fighter(1, 21, 9002), report_fighter(1, 22, 7000))
     assert value_by_uid(inp) == {"1:20": -50000, "1:21": -100000, "1:22": -50000}
     assert next(x for x in inp["sources"]["arena_adjust"] if x["uid"] == "1:21")["tiers"] == ["削弱", "小幅削弱"]
 

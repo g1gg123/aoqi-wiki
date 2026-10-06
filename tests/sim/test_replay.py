@@ -152,19 +152,12 @@ def test_block_power_matches_and_differences_before_each_hit():
     assert "格挡判定" in summary_text(summarize([out]))
 
 
-def test_block_power_skips_modes_unknown_multiplier_and_zhongyan():
+def test_block_power_skips_modes_and_unknown_multiplier():
     r = rec(1, (0, 1), 999, [((1, 2), 50, 999950)])
     c = by_key(replay(make_input(units()), battle([r]), {}))["block_power"]
     assert c["skipped"] == {"倍率未知": 1}
     c = by_key(replay(make_input(units(), rules={"block_mode": "chance"}), battle([r]), {}))["block_power"]
     assert c["skipped"] == {"格挡模式不是 power": 1}
-    p = load_plugin({"id": "power", "name": "终湮", "status": "待验证", "triggers": [
-        {"when": "开战", "target": "自身", "do": [{"effect": "加状态", "name": "终湮灵力"}]}]})
-    us = units()
-    us[0]["plugins"] = ["power"]
-    r["skill_id"] = 101
-    c = by_key(replay(make_input(us), battle([r]), {"power": p}))["block_power"]
-    assert c["skipped"] == {"终湮灵力": 1}
 
 
 def test_all_modules_match_on_a_consistent_battle():
@@ -420,13 +413,24 @@ def test_turn_end_fired_between_turns():
     assert seen == [0, 1] and c["status"] == "诊断（对照模式）"
 
 
+_PERIODIC_PSYCHIC_TEXT = (
+    "每3个己阵完整回合结束后，触发通灵：化身为通灵形态，解除无法回血效果、[疗愈衰减]，获得30%生命值上限的灵盾值"
+    "（若自身死亡，则改为恢复20%生命值），然后立刻出手1次；\n"
+    "可收集14点通灵之魂，通灵之魂收集方式：\n"
+    "1.进入战斗时，获得2点通灵之魂"
+)
+_PERIODIC_FORM = {"race_id": 9001,
+                  "normal": {"id": 109001, "multiplier": 1.5, "count": 1, "clauses": []},
+                  "ultimate": {"id": 209001, "multiplier": 1.5, "count": 1, "clauses": []}}
+
+
 def _periodic_psychic_units():
     from aoqi_sim.psychic import parse_psychic
-    from tests.sim.test_handler_7202 import FORM_7203, PSYCHIC_807202
 
+    spec, unmodeled = parse_psychic(_PERIODIC_PSYCHIC_TEXT)
+    assert spec is not None and unmodeled == []
     modeled = units()
-    modeled[0]["psychic"] = {"skill_id": 807202,
-                             "spec": parse_psychic(PSYCHIC_807202)[0], "form": FORM_7203}
+    modeled[0]["psychic"] = {"skill_id": 808001, "spec": spec, "form": _PERIODIC_FORM}
     return modeled
 
 
@@ -443,7 +447,7 @@ def _periodic_psychic_records(trigger_turn):
             index += 1
     records.append(repr_event(index, 220481, [consumption(4)]))
     index += 1
-    records.append(rec(index, (0, 1), 101, turn=trigger_turn + 1, regular=False))
+    records.append(rec(index, (0, 1), 109001, turn=trigger_turn + 1, regular=False))
     return psychic_battle(records)
 
 
@@ -461,35 +465,9 @@ def test_psychic_trigger_check_reports_unpredicted_report_event():
     assert check["differences"][0]["expected"] is True
     assert check["differences"][0]["predicted"] is False
     assert check["differences"][0]["team"] == 0
-    # 文字报告要能输出这条差异（曾因差异缺 round/turn/unit 字段崩溃，13 场试用重放失败）
+    # 文字报告应输出这条差异（曾因差异缺 round/turn/unit 字段崩溃）
     from aoqi_sim.replay import replay_text
     assert "通灵触发" in replay_text(out)
-
-
-def test_psychic_first_action_skips_extra_check_and_allows_links():
-    modeled = _modeled_units()
-    from tests.sim.test_handler_7202 import FORM_7203, PSYCHIC_807202
-    from tests.sim.test_psychic import consumption, psychic_battle, repr_event
-    from aoqi_sim.psychic import parse_psychic
-    modeled[0]["race_id"] = 7202
-    modeled[0]["handlers"] = ["handler:7202"]
-    modeled[0]["psychic"] = {"skill_id": 807202, "spec": parse_psychic(PSYCHIC_807202)[0], "form": FORM_7203}
-    # 重放里通灵按战报的代表事件触发（研究：127/127 次通灵都有代表事件），通灵管理器不自行触发
-    records = [rec(1, (0, 1), 101, turn=3, queues={0: [3], 1: [2]}),
-               repr_event(2, 220481, [consumption(4)]),
-               rec(3, (0, 1), 107203, turn=4, regular=False, queues={0: [3], 1: [2]}),
-               rec(4, (0, 1), 107203, turn=4, regular=False, queues={0: [3], 1: [2]}),
-               rec(5, (1, 2), 102, turn=1, queues={0: [3], 1: []})]
-    out = replay(make_input(modeled, resources={"0": {"通灵之魂": {"value": 4}}, "1": {}}),
-                 psychic_battle(records), {})
-    checks = by_key(out)
-    assert checks["extra_action"]["skipped"]["额外完整回合首次出手"] == 1
-    assert checks["extra_action"]["differences"] == []
-    assert (checks["extra_action"]["checked"], checks["extra_action"]["matched"]) == (1, 1)
-    assert checks["turn_side"]["differences"] == []
-    actions = [event for event in out["log"] if event["type"] == "出手"]
-    assert [event["extra"] for event in actions] == [None, None, "连携", None]
-    assert out["unexplained_count"] == 0
 
 
 def test_turn_number_synchronizes_report_pr_at_every_new_turn():

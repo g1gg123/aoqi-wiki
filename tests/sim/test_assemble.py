@@ -1,7 +1,5 @@
 from aoqi_sim.clauses import translate
 from aoqi_sim.assemble import assemble_unit
-from aoqi_sim.clauses import translate_partial
-from aoqi_sim.handlers import load_handlers
 from aoqi_sim.plugins import load_plugin
 from tests.sim.simbuild import make_unit
 
@@ -120,65 +118,6 @@ def test_assemble_handles_both_official_psychic_consumption_groups():
                                      for clause in legend.split("；")[1:]]
 
 
-def test_handled_unit_clauses_not_translated():
-    u = _unit(7396, ult_clauses=["出手后，获得50点气势"])
-    out = assemble_unit(u, JI, LIB, (7396,))
-    assert not any(isinstance(p, dict) and "plugin" in p for p in u["plugins"])
-    assert out["clauses"] == ["超杀：出手后，获得50点气势"]
-
-
-def test_handler_allowlist_translates_only_exact_unimplemented_clause():
-    soul_absorb = "出手后，吸收敌阵2点通灵之魂"
-    other_translatable = "出手后，获得1点通灵之魂"
-    implemented_legend = "受到伤害后，降低敌阵2点通灵之魂（可触发3次）"
-    u = _unit(7218, normal_clauses=[other_translatable], ult_clauses=[soul_absorb])
-    u["skills"]["ultimate"]["id"] = 207218
-
-    out = assemble_unit(u, implemented_legend, set(), load_handlers())
-
-    inline = [item["plugin"] for item in u["plugins"]
-              if isinstance(item, dict) and "plugin" in item]
-    assert len(inline) == 1
-    trigger = inline[0]["triggers"][0]
-    assert trigger["do"] == [
-        {"effect": "改阵营资源", "resource": "通灵之魂", "value": -2, "side": "敌阵"},
-        {"effect": "改阵营资源", "resource": "通灵之魂", "value": 2, "side": "己阵"},
-    ]
-    assert out["clauses"] == ["普攻：" + other_translatable]
-    assert not any("天命：" in clause for clause in out["clauses"])
-
-
-def test_each_handler_translate_clause_loads_as_a_plugin():
-    expected = {
-        "race_6193": ("ultimate", "出手后，令目标减少气势100点，并吸收敌阵1点通灵之魂"),
-        "race_7218": ("ultimate", "出手后，吸收敌阵2点通灵之魂"),
-        "race_7548": ("legend", "进入战斗时，若自身有[龙尊权能]状态，则令自身获得[隐身]（持续3个大回合）与[解神掌控]，令敌阵极限战斗力最高1位神攻或神速精灵（若没有神攻或神速精灵则选择其他职业）获得[解神印记]"),
-    }
-    found = {}
-    for module in set(load_handlers().values()):
-        clauses = getattr(module, "TRANSLATE_CLAUSES", ())
-        assert isinstance(clauses, tuple)
-        if not clauses:
-            continue
-        name = module.__name__.rsplit(".", 1)[-1]
-        found[name] = clauses
-        source, expected_clause = expected[name]
-        assert clauses == (expected_clause,)
-        for clause in clauses:
-            plugin, _ = translate_partial(clause, source, "测试处理器子句")
-            assert plugin is not None, (module.__name__, clause)
-            load_plugin(plugin)
-    assert found == {name: (clause,) for name, (_, clause) in expected.items()}
-
-
-def test_handler_takes_legend_clauses():
-    u = _unit(7396)
-    out = assemble_unit(u, JI, LIB, (7396,))
-    assert u["handlers"] == ["handler:7396"]
-    assert out["clauses"] == []
-    assert "词条:灵初被动" in u["plugins"]
-
-
 def test_unknown_owned_entry_listed():
     u = _unit(1)
     out = assemble_unit(u, "1.拥有[灵初被动]和[龙尊觉醒]", LIB, ())
@@ -282,15 +221,6 @@ def test_skill_book_clauses_in_insertion_order():
     assert [p["id"] for p in u["plugins"][1:]] == ["子句:1:106551:1", "子句:1:106550:1"]
     assert u["plugins"][1]["plugin"]["triggers"][0]["if"] == {"actor.is_owner": True, "skill.id": 106551}
     assert out == {"clauses": ["技能106551：出手后，获得[战意]"], "entries": []}
-
-
-def test_handled_skill_book_clauses_not_translated():
-    u = _unit(7396)
-    u["skill_book"] = {"106551": {"id": 106551, "kind_hint": "normal",
-                                  "clauses": ["出手后，获得[连击]"]}}
-    out = assemble_unit(u, "", LIB, (7396,))
-    assert u["plugins"] == []
-    assert out["clauses"] == ["技能106551：出手后，获得[连击]"]
 
 
 def test_generic_entry_keeps_duration_from_clause():

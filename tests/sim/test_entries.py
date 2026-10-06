@@ -74,7 +74,7 @@ def test_pvp_entry_only_adds_specialization_in_pvp_scene():
     scene_handlers = load_scene_handlers()
     presets = load_presets(os.path.join(root, "presets"))
     cases = ((presets["排位赛"]["scene"], True),
-             (presets["光殒终章-路因加德"]["scene"], False))
+             ({"pvp": False}, False))
     for scene, expected in cases:
         mine = make_unit(0, 1, 0)
         out = assemble_unit(mine, "拥有[竞技模式]", set(lib), ())

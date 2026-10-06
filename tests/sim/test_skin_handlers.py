@@ -147,21 +147,6 @@ def test_skill_role_and_race_6568_skin_gets_instant_kill_before_ultimate():
     assert engine.statuses.has("0:2", "瞬杀")
 
 
-def test_race_7534_uses_skill_role_for_aliased_skin_ultimate():
-    from aoqi_sim.handlers import race_7534
-
-    skin = make_unit(0, 2, 0, race_id=9002, handlers=["handler:9001"])
-    skin["skills"]["ultimate"]["id"] = 209002
-    engine = Engine(make_input([skin, make_unit(1, 3, 8)]), {}, handlers={9001: race_7534})
-    engine.begin()
-    api = next(api for api in engine.handler_bindings if api.owner_uid == "0:2")
-    engine.current_kind = "ultimate"
-    callback = api.callbacks["出手后"][0][0]
-    callback(api, {"owner": engine.units["0:2"], "actor": engine.units["0:2"], "skill_id": 209002})
-
-    assert engine.statuses.has("0:2", "回气储备")
-
-
 def test_lingchu_status_labels_matching_skin_handler_reason():
     texts = _text_map()
 

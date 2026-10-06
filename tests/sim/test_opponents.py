@@ -145,7 +145,7 @@ def test_from_report_cli_uses_opponent_json_addpi_and_reports_warning(tmp_path, 
 def test_ranked_opponent_command_is_read():
     """排位赛查看对手下发 16_6_11，结构与 16_24_F 相同。"""
     message = {"_cmd": "16_6_11", "r": 1, "p": {"uid": 7, "n": "对手", "cf": {"addpi": 2},
-                                                 "cl": [{"id": 744, "race": 7532}]}}
+                                                 "cl": [{"id": 744, "race": 9002}]}}
     opponents = opponents_from_messages([message])
-    assert opponents[7]["records"][744]["race"] == 7532
+    assert opponents[7]["records"][744]["race"] == 9002
     assert opponents[7]["cf"]["addpi"] == 2

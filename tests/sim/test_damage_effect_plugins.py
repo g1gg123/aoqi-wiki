@@ -207,9 +207,9 @@ def test_official_clause_coverage_count_matches_reported_unmodeled_count():
             legend_desc = body
         result = assemble_unit(unit, legend_desc, library, ())
         unmodeled += bool(result["clauses"])
-    assert len(data["clauses"]) == 81
+    assert len(data["clauses"]) == 80
     # 46 → 45：末尾持续时间共用；另新增 4 条通灵累计消耗、2 条横排首末位和 1 条无视格挡句式翻译。
-    assert unmodeled == 32
+    assert unmodeled == 31
 
 
 def test_enemy_same_row_condition_grants_damage_modifiers():
@@ -376,7 +376,7 @@ def test_timed_damage_up_from_same_source_stacks():
 
 def test_permanent_taken_up_from_same_source_stacks_and_caps():
     clause = "出手前，令目标永久获得[受伤提升·80%]"
-    plugin = translate(clause, "ultimate", "子句:7218:ultimate:1")
+    plugin = translate(clause, "ultimate", "子句:测试:ultimate:1")
     owner = make_unit(0, 1, 0, plugins=[{"id": plugin["id"], "plugin": plugin}])
     engine = _engine([owner, make_unit(1, 2, 0)])
     engine.begin()

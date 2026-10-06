@@ -18,7 +18,7 @@ def duel(**scene):
 
 def test_scene_load_bind_order_and_context():
     from aoqi_sim.handlers import load_handlers, load_scene_handlers
-    assert 'scene:终湮降临' in load_scene_handlers()
+    assert 'scene:专职强化' in load_scene_handlers()
     assert all(isinstance(key, int) for key in load_handlers())
     seen = []
     def register(api):
@@ -133,16 +133,6 @@ def test_solid_defense_after_fixed_reduction_before_immunity():
         '逐乘区向下取整', '固伤降低', '坚固防御降低定值伤害', '免疫攻击伤害']
 
 
-def test_zhongyan_power_bypasses_injected_block_and_immunity():
-    engine = duel()
-    engine.add_status('0:1', Status('终湮灵力', '测试'), '测试')
-    engine.add_status('1:2', Status('免疫', '测试', charges=2), '测试')
-    assert engine.strike('0:1', '1:2', 2, '测试', judgment={'critical': False, 'block': True}) == 1000
-    assert engine.statuses.get('1:2', '免疫').charges == 2
-    assert engine.log[-1]['block'] is False
-    assert any('终湮灵力' in note for note in engine.log[-1]['notes'])
-
-
 def test_handler_random_reproducible():
     apis = [HandlerAPI(duel(seed=25), None, team=1) for _ in range(2)]
     assert [apis[0].random() for _ in range(10)] == [apis[1].random() for _ in range(10)]
@@ -157,7 +147,7 @@ def test_inputs_write_dictionary_job_both_teams():
     assert all(u['job'] == '38-31' for u in inp['units'])
     src = formation_src()
     src['dictionary'] = {key: dict(pet, job=22) for key, pet in src['dictionary'].items()}
-    src['dictionary']['155482'] = {'job': 24}
+    src['dictionary']['9000'] = {'job': 24}
     inp, _ = from_formation(src, CODE, ROSTER, LINEUP)
     assert all(u['job'] == (22 if u['team'] == 0 else 24) for u in inp['units'])
 
@@ -166,29 +156,10 @@ def test_rule_status_g1():
     assert all(key in RULE_STATUS for key in ('暴伤提升', '坚固防御', '场景处理器'))
 
 
-def test_zhongyan_power_preserves_immunity_hit_duration():
-    engine = duel()
-    engine.add_status('0:1', Status('终湮灵力', '测试'), '测试')
-    engine.add_status('1:2', Status('免疫', '测试', duration={'unit': '受击', 'left': 1}), '测试')
-    engine.add_status('1:2', Status('其他效果', '测试', duration={'unit': '受击', 'left': 1}), '测试')
-    engine.strike('0:1', '1:2', 2, '测试')
-    assert engine.statuses.has('1:2', '免疫')
-    assert engine.statuses.get('1:2', '免疫').duration['left'] == 1
-    assert not engine.statuses.has('1:2', '其他效果')
-    assert not any(e['type'] == '状态结束' and e['name'] == '免疫' for e in engine.log)
-
-
-def test_zhongyan_power_unknown_multiplier_replay_block():
-    engine = duel()
-    engine.add_status('0:1', Status('终湮灵力', '测试'), '测试')
-    engine.strike('0:1', '1:2', None, '测试', judgment={'critical': False, 'block': True}, applied_value=30)
-    assert engine.log[-1]['block'] is False and engine.units['1:2'].hp == 10000000 - 30
-
-
-def test_replay_default_loads_scene_handlers():
+def test_replay_default_loads_retained_scene_handlers():
     from aoqi_sim.replay import replay
     from tests.sim.test_replay import units, battle, good_records
-    out = replay(make_input(units(), handlers={'1': ['scene:终湮降临']}), battle(good_records()), {})
+
+    out = replay(make_input(units(), handlers={'1': ['scene:专职强化']}),
+                 battle(good_records()), {})
     assert out['status'] == '诊断（对照模式）'
-    assert any(e['type'] == '效果' and e.get('key') == '暴击率' and e['unit'] == '1:2' for e in out['log'])
-    assert any(e['type'] == '计数' and e['name'] == '终湮降临' and e['after'] == 1 for e in out['log'])

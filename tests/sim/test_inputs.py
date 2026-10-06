@@ -37,7 +37,7 @@ def battle():
 
 
 def test_slot_from_xy_matches_formation_ps():
-    # 灵初路因加德第三阵：ps 第 n 项的单位在战报坐标 (x, y)，n = y*3 + x
+    # 合成阵型中，ps 第 n 项对应的战报坐标满足 n = y*3 + x
     assert [slot_from_xy(x, y) for x, y in [(0, 0), (2, 0), (0, 1), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2)]] == \
         [0, 2, 3, 4, 5, 6, 7, 8]
 
@@ -372,10 +372,10 @@ def formation_code(text):
     return "AQ" + base64.b64encode(text.encode("ascii")).decode("ascii") + "LEGEND"
 
 
-CODE = formation_code("{v0sc{h{i306260}p{i806250}}ps[{p0r7505}{ar2p1r7580a{p1r7573}}"
-                      "{ar1p5r7532a{p8r7397}}{p4r6248}]a6i17}")
+CODE = formation_code("{v0sc{h{i306260}p{i808001}}ps[{p0r7505}{ar2p1r7580a{p1r7573}}"
+                      "{ar1p5r9002a{p8r9003}}{p4r6248}]a6i17}")
 DICTIONARY = {str(r): {"raceId": r, "orgName": "精灵%d" % r, "groupRaceId": 0, "quality": ""}
-              for r in (7505, 7580, 7573, 7532, 7397, 6248)}
+              for r in (7505, 7580, 7573, 9002, 9003, 6248)}
 
 
 def roster_pet(iid, race, power=10, sgs="66:8:66"):
@@ -387,10 +387,10 @@ def roster_pet(iid, race, power=10, sgs="66:8:66"):
 
 
 ROSTER = {"pets": [roster_pet(1, 7505, power=10), roster_pet(2, 7505, power=20), roster_pet(3, 7580),
-                   roster_pet(4, 7573), roster_pet(5, 7532), roster_pet(6, 7397)]}
+                   roster_pet(4, 7573), roster_pet(5, 9002), roster_pet(6, 9003)]}
 LINEUP = {"version": 1, "units": [{
-    "uid": "1:5", "team": 1, "fighter_id": 5, "race_id": 155482, "name": "极渊恶灵", "slot": 7, "panel": None,
-    "skills": {"normal": {"id": 115482, "multiplier": None}, "ultimate": {"id": 215482, "multiplier": None}},
+    "uid": "1:5", "team": 1, "fighter_id": 5, "race_id": 9000, "name": "合成敌人", "slot": 7, "panel": None,
+    "skills": {"normal": {"id": 109000, "multiplier": None}, "ultimate": {"id": 209000, "multiplier": None}},
     "relation": None, "plugins": [], "tags": ["精英"],
     "initial": {"max_hp": 12050000, "hp": 12050000, "vigour": 50, "shield": 0}}],
     "hero": None, "sources": {"kind": "report"}}
@@ -429,7 +429,7 @@ def test_from_formation_builds_units_relations_and_warnings():
     assert mine["0:2"]["panel"]["生命"] == 3000000 and mine["0:2"]["panel"]["起始气势"] == 80
     assert mine["0:2"]["skills"]["normal"] == {"id": 107505, "multiplier": None, "count": 1, "clauses": []}
     assert out["heroes"]["0"]["hp"] == 50000 and out["heroes"]["1"] is None
-    assert out["sources"]["formation_index"] == 17 and out["sources"]["extra"] == {"i": 806250}
+    assert out["sources"]["formation_index"] == 17 and out["sources"]["extra"] == {"i": 808001}
     assert any("4 号格的 精灵6248 未拥有" in w for w in warnings)
     assert any("另有候选" in w for w in warnings)        # 7505 有两只，默认取战斗力高的并提示
     assert [u["uid"] for u in out["units"] if u["team"] == 1] == ["1:5"]

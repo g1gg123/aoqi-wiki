@@ -10,7 +10,7 @@ from tests.sim.simbuild import make_input, make_unit
 
 def test_registry_has_pilots():
     reg = load_handlers()
-    assert 7433 in reg and 7396 in reg
+    assert set(reg) == {6568, 6986, 7433, 7560}
 
 
 def test_unknown_handler_rejected():
@@ -49,30 +49,6 @@ def test_lei_appends_round_end_turns():
         tails.append(eng.queue.snapshot()[1])
         eng.end_round()
     assert tails == [["1:9", "1:9"], ["1:9"] * 3, ["1:9"] * 4, ["1:9"] * 4]
-
-
-def test_ji_shields():
-    ji = make_unit(1, 9, 0, race_id=7396, handlers=["handler:7396"], hp=1000)
-    eng = Engine(make_input([make_unit(0, 1, 0, hp=10 ** 7), ji]), {})
-    eng.begin()
-    eng.begin_round(1)
-    u = eng.units["1:9"]
-    eng.execute(u, "ultimate", u.spec["skills"]["ultimate"])
-    assert u.shield == 500
-    eng.end_turn(1)
-    assert u.shield == 750 and eng.statuses.stacks("1:9", "无极灵力") == 1
-    eng.end_turn(0)
-    assert u.shield == 750                       # 敌方完整回合不触发
-    for _ in range(3):
-        eng.execute(u, "ultimate", u.spec["skills"]["ultimate"])
-    assert u.shield == 750 + 500 * 2             # 超杀灵盾最多 3 次
-    eng.end_turn(1)
-    eng.end_turn(1)
-    shield = u.shield
-    eng.end_turn(1)                              # 「无极护盾」持续 3 个己方完整回合，已到期
-    assert u.shield == shield
-    eng.begin_round(2)
-    assert eng.statuses.stacks("1:9", "无极灵力") == 0
 
 
 def test_api_units_listing():
