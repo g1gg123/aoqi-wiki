@@ -3,6 +3,7 @@ import re
 
 from .assemble import UNMODELED_ENTRIES, assemble_unit
 from .assemble import sibling_handler_race
+from .psychic_runtime import psychic_gaps
 from .skills import parse_skill
 
 
@@ -32,6 +33,8 @@ def spirit_status(spirit, entry_ids, handler_races, group_of, texts_of=None):
             "skills": {"normal": parse_skill(descriptions.get("普通技", "")),
                        "ultimate": parse_skill(descriptions.get("超杀技", ""))}}
     unmodeled = assemble_unit(unit, descriptions.get("神运技", ""), entry_ids, handler_races)
+    if descriptions.get("通灵技"):                 # 通灵技由通用通灵管理器负责，列出解析不了或未实现的规则
+        unmodeled["clauses"].extend(psychic_gaps(descriptions["通灵技"])[1])
     plugins = unit["plugins"]
     if not unmodeled["clauses"] and not unmodeled["entries"]:
         state = "已覆盖"

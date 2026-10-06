@@ -117,6 +117,19 @@ def register(api, psychic):
     api.on("通灵", on_psychic, when_dead=True)
 
 
+def psychic_gaps(desc):
+    """通灵技原文 → (规则数据或 None, 未建模说明列表)。输入装配与灵初覆盖统计共用。"""
+    from .psychic import parse_psychic
+    spec, unmodeled = parse_psychic(desc)
+    if spec is None:
+        return None, ["通灵技：%s" % desc] if desc else []
+    notes = ["通灵技：%s" % text for text in unmodeled]
+    for rule in spec["rules"]:
+        if rule["type"] not in IMPLEMENTED or unsupported_part(rule):
+            notes.append("通灵技：收集规则「%s」未实现" % rule["type"])
+    return spec, notes
+
+
 def unsupported_part(rule):
     """规则里第一期没实现的部分（按灵初梦之队标签筛选、按人数额外加点）。"""
     if rule["type"] == "回合内出手":

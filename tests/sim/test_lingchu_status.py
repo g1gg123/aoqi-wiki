@@ -58,10 +58,17 @@ def test_states_and_plugins_with_parameters():
 def test_missing_categories_and_ignored_skills():
     item = {"race_id": 1, "name": "缺少技能", "quality": "S", "skills": [
         {"category": category, "desc": "拥有[未知]；出手后，获得效果"}
-        for category in ("英雄技", "通灵技", "元素技", "元力技")]}
+        for category in ("英雄技", "元素技", "元力技")]}
     result = spirit_status(item, set(), set(), {})
     assert result["state"] == "已覆盖"
     assert result["clauses"] == result["entries"] == result["plugins"] == []
+
+
+def test_psychic_skill_gaps_are_listed():
+    """通灵技由通用通灵管理器负责：解析不了的整段原文、没实现的收集规则都要列入未建模。"""
+    item = {"race_id": 1, "name": "通灵师", "quality": "S",
+            "skills": [{"category": "通灵技", "desc": "拥有[未知]；出手后，获得效果"}]}
+    assert spirit_status(item, set(), set(), {})["clauses"] == ["通灵技：拥有[未知]；出手后，获得效果"]
 
 
 def ranking_report():
