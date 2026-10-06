@@ -1,0 +1,67 @@
+{
+  "id": "精灵:6645:御界次元",
+  "name": "灵初御界次元·龙尊",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "普攻：连续出手2次；超杀：连续出手3次；[御界次元]：敌阵精灵死亡后（每位精灵每个大回合仅触发1次），灵初次元获得暴击率永久提升20%与1次[连携储备]"
+  },
+  "note": "连续出手 = 本次出手后立即再用同类技能出手（普攻共 2 次、超杀共 3 次，Engine.grant_extra_action「连续出手」），重复的那几次不再触发新的连续出手；[御界次元]在任一敌方单位死亡时给暴击率 +20%（定值加到面板）与 1 次[连携储备]。均待验证。",
+  "triggers": [
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "normal"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "额外出手",
+          "kind": "连续出手",
+          "times": 2
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "额外出手",
+          "kind": "连续出手",
+          "times": 3
+        }
+      ]
+    },
+    {
+      "when": "击杀",
+      "if": {
+        "target.side": "敌阵",
+        "owner.status": "御界次元"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "属性加成",
+          "stat": "暴击率",
+          "value": 0.2
+        },
+        {
+          "effect": "加状态",
+          "name": "连携储备",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "charges": 1
+        }
+      ]
+    }
+  ]
+}

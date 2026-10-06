@@ -1,0 +1,137 @@
+{
+  "id": "精灵:7238:天刑罪裁",
+  "name": "灵初天刑罪裁·龙尊",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "超杀：出手后，若自身有[龙尊权能]状态，则令敌阵气势最高的1位精灵受到自身300%双攻最大值的毁灭伤害，并获得[免伤]（持续1次受击，可触发3次）；天命：若自身有[龙尊权能]状态，则每个大回合开始时获得[抢占先机]与3点[罪裁灵力]；[罪裁灵力]：攻击后，若目标存活，则消耗1点[罪裁灵力]令目标受到自身200%双攻最大值的毁灭伤害"
+  },
+  "note": "[免伤]按词条:免伤 复用[免疫]（持续1次受击）；「可触发3次」按毁灭伤害与免伤各自整场 3 次。[抢占先机]由引擎在大回合开始钩子之后给 1 个立即开始的完整回合并固定普攻（Engine.begin_round / choose_kind）。[罪裁灵力]是计数器，每大回合 +3 且不清零（是否有上限、是否清空待验证），「攻击后」按每个受击目标各一次（受击后时机）。均待验证。触发顺序：目标存活时先扣 1 点并记「罪裁待发」，再按待发打毁灭伤害，最后清除待发（避免毁灭伤害打死目标后漏扣或多扣）。",
+  "triggers": [
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "敌阵气势最高1位",
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "rate": 3.0
+        }
+      ],
+      "limit": {
+        "per_battle": 3
+      }
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "免疫",
+          "tags": [
+            "正面"
+          ],
+          "duration": {
+            "unit": "受击",
+            "left": 1
+          }
+        }
+      ],
+      "limit": {
+        "per_battle": 3
+      }
+    },
+    {
+      "when": "大回合开始",
+      "if": {
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "抢占先机",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1
+        },
+        {
+          "effect": "改计数",
+          "name": "罪裁灵力",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "actor.is_owner": true,
+        "target.alive": true,
+        "owner.counter_gte": {
+          "name": "罪裁灵力",
+          "value": 1
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "罪裁灵力",
+          "value": -1
+        },
+        {
+          "effect": "改计数",
+          "name": "罪裁待发",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.counter_gte": {
+          "name": "罪裁待发",
+          "value": 1
+        }
+      },
+      "target": "目标",
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "rate": 2.0
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.counter_gte": {
+          "name": "罪裁待发",
+          "value": 1
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "罪裁待发",
+          "value": 0,
+          "set": true
+        }
+      ]
+    }
+  ]
+}

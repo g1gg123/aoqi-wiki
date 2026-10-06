@@ -30,6 +30,8 @@ _TIMINGS = (
     (re.compile(r"^完整回合结束后$"), "完整回合结束后"),
     (re.compile(r"^进入战斗时$"), "开战"),
     (re.compile(r"^大回合开始时$"), "大回合开始"),
+    (re.compile(r"^每个大回合开始时$"), "大回合开始"),
+    (re.compile(r"^击杀目标后$"), "击杀"),
     (re.compile(r"^前(\d+)个大回合开始时$"), "大回合开始"),
     (re.compile(r"^第(\d+)个大回合开始时$"), "大回合开始"),
 )
@@ -135,6 +137,8 @@ _STATUSES = {
     "疗愈衰减": (("灵初", "负面"), "value", "pct"),
     "逆克制不减伤": (("灵初", "正面"), None, None),
     "终湮灵力": (("正面",), None, None),      # 攻击不触发格挡、闪避、免疫、免伤（引擎按状态名处理）
+    "次元锋刃": (("正面",), None, None),      # 攻击神速、神攻时不触发格挡（引擎按状态名处理）
+    "御界次元": (("正面",), None, None),      # 敌阵精灵死亡后的暴击率与连携储备由精灵插件 精灵:6645:御界次元 实现
 }
 _STACKABLE = "可叠加"
 _DURATIONS = (
@@ -1013,6 +1017,8 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
     elif head == "首次受到伤害后":
         cond["target.is_owner"] = True
         cond["event.damage_positive"] = True
+    elif head == "击杀目标后":                     # 引擎「击杀」时机：行动者是击杀者、目标是刚死亡的单位
+        cond["actor.is_owner"] = True
     elif head == "受到攻击后":
         cond["target.is_owner"] = True
     elif head == "受到伤害后":

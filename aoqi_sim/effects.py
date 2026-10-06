@@ -41,15 +41,18 @@ IMPLEMENTED = {
     "移除状态": {"name": "str"},
     "加灵盾": {"value?": "number", "base_hp_rate?": "number", "base?": "str"},
     "回血": {"value?": "number", "base_hp_rate?": "number", "base?": "str", "revive?": "bool"},
-    "额外出手": {"kind": "extra_kind"},
+    "额外出手": {"kind": "extra_kind", "times?": "count"},
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool"},
     "生命上限提升": {"rate": "number"},
+    "消耗状态": {"name": "str", "n?": "count"},
+    "变为克制属性": {},
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
-                "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升"}
+                "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升",
+                "消耗状态", "变为克制属性"}
 PLANNED = ("固定伤害", "变身")
-EXTRA_KINDS = ("连击", "二段连击", "连携")
+EXTRA_KINDS = ("连击", "二段连击", "连携", "连续出手")   # 连续出手：times 为总出手次数（含本次）
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
 
 
@@ -324,7 +327,7 @@ def apply_effect(engine, effect, targets, ctx, source):
                 engine.heal(uid, amount, source, revive=effect.get("revive", False))
     elif name == "额外出手":
         for uid in targets:
-            engine.grant_extra_action(uid, effect["kind"], source)
+            engine.grant_extra_action(uid, effect["kind"], source, times=effect.get("times", 1))
     elif name == "额外回合":
         for uid in targets:
             engine.grant_extra_turn(engine.units[uid].team, uid, effect["when"], source)
@@ -337,3 +340,13 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name == "生命上限提升":
         for uid in targets:
             engine.raise_max_hp(uid, effect["rate"], source)
+    elif name == "消耗状态":                    # 用掉 n 次（次数用完或没有次数的状态整份移除）
+        for uid in targets:
+            engine.consume_status(uid, effect["name"], source, effect.get("n", 1))
+    elif name == "变为克制属性":                # 选中的单位变为克制事件目标（ctx target）的属性
+        target = ctx.get("target")
+        if target is None:
+            engine.unsupported("变为克制属性没有事件目标", source)
+            return
+        for uid in targets:
+            engine.switch_to_restrain(uid, target.uid, source)

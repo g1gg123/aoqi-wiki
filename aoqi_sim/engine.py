@@ -12,6 +12,7 @@ from .effects import NEEDS_TARGET, PluginError, apply_effect
 from . import psychic_runtime
 from .handlers import HandlerAPI, handler_for, load_handlers, load_scene_handlers
 from .initial import BASE_VIGOUR
+from .jobs import base_job
 from .model import CONTRACT_KINDS, STATS, InputError, normalize_input
 from .mods import LATE_ZONES, ULTIMATE_COUNTER, status_mods, status_zone_mods, when_ok
 from .plugins import ROUND_SKILL_COUNTER, TRANSFORM_STATUS, load_plugin, matches, select
@@ -23,6 +24,7 @@ from .rules.order import TurnQueue, first_side, queue_members
 from .rules.target import pick_by_rule, pick_with_status
 from .status import Status, StatusBook
 
+REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「连续出手」带上原技能类别，如 连续出手:ultimate
 MAX_EVENTS = 20000
 MAX_DEPTH = 30
 SHENSHEN_SHIELD = 1000000
@@ -415,6 +417,13 @@ class Engine(object):
                 self.heal(u.uid, amount, "生命补给")
             self.remove_status(u.uid, "生命补给", "生命补给")
         self.fire("大回合开始")
+        # [抢占先机]：大回合开始时立刻普攻 1 次（大回合开始钩子里获得的当回合生效，其他时机获得的留到下 1 个
+        # 大回合开始）；按完整回合计（社区资料「抢占先机：大回合初先手+1」），立即开始、优先于常规队列（待验证）
+        for u in sorted(self.units.values(), key=lambda x: (x.team, x.slot, x.uid)):
+            if u.alive and self.statuses.has(u.uid, "抢占先机"):
+                self.queue.grant_now(u.team, u.uid)
+                self._emit({"type": "效果", "effect": "额外回合", "unit": u.uid, "team": u.team,
+                            "when": "大回合开始", "source": "抢占先机"})
         return first
 
     def end_round(self):
@@ -479,7 +488,11 @@ class Engine(object):
             uid, kind = self.take_extra()
             u = self.units[uid]
             if u.alive and not self._skip_action(uid):
-                self._act(u, extra=kind)
+                if kind.startswith(REPEAT_PREFIX):  # 连续出手：沿用原技能类别，不按气势重选
+                    skill_kind = kind[len(REPEAT_PREFIX):]
+                    self.execute(u, skill_kind, self.skill_for(u, skill_kind), extra="连续出手")
+                else:
+                    self._act(u, extra=kind)
 
     def _skip_action(self, uid):
         for name in self.statuses.names(uid):
@@ -496,6 +509,10 @@ class Engine(object):
 
     def choose_kind(self, u, consume=True):
         """按气势、回气储备与超杀封印决定本次出手的技能类别。"""
+        if self.statuses.has(u.uid, "抢占先机"):  # 抢占先机的那次出手固定普攻，用掉状态（不消耗回气储备）
+            if consume:
+                self.remove_status(u.uid, "抢占先机", "抢占先机")
+            return "normal"
         vigour = u.vigour
         if self.statuses.has(u.uid, "回气储备") and u.vigour < 100:
             vigour = 100
@@ -662,7 +679,7 @@ class Engine(object):
         return predicted
 
     # ---- 额外出手与额外完整回合 ----
-    def grant_extra_action(self, uid, kind, source):
+    def grant_extra_action(self, uid, kind, source, times=1):
         """连击/二段连击：本次出手后立即再出手（连续出手中不叠加）；连携：加一次待发连携。"""
         if kind in ("连击", "二段连击"):
             pending = [k for x, k in self.pending_extra if x == uid and k in ("连击", "二段连击")]
@@ -675,6 +692,15 @@ class Engine(object):
             self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind, "source": source})
         elif kind == "连携":
             self.add_status(uid, Status("待发连携", source, charges=1), source)
+        elif kind == "连续出手":
+            # 「连续出手N次」：本次出手后立即再用同一类技能出手 N-1 次（御界次元·龙尊 6645，待验证）；
+            # 重复的那几次不再触发新的连续出手
+            if (self.acting_extra or "").startswith("连续出手"):
+                return
+            repeat = REPEAT_PREFIX + (self.current_kind or "normal")
+            self.pending_extra = [(uid, repeat)] * max(0, int(times) - 1) + self.pending_extra
+            self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind, "times": times,
+                        "source": source})
         else:
             self.unsupported("未知的额外出手类型 %s" % kind, source)
 
@@ -1018,8 +1044,14 @@ class Engine(object):
     def _change_to_restraining_element(self, unit, target):
         """克制变色：在自身当前属性档内选最大克制系数，并列按属性数值升序（待验证）。"""
         status = self.statuses.get(unit.uid, "克制变色")
+        if status is not None:
+            self.switch_to_restrain(unit.uid, target.uid, status.source)
+
+    def switch_to_restrain(self, uid, target_uid, source):
+        """变为克制目标的属性：在自身当前属性档内选最大克制系数，大于 1 才变，并列按属性数值升序（待验证）。"""
+        unit, target = self.units[uid], self.units[target_uid]
         table = self.input["scene"]["restraint"]
-        if status is None or table is None or target.element is None:
+        if table is None or target.element is None:
             return
         candidates = ()
         for start in (21, 10021):
@@ -1035,7 +1067,7 @@ class Engine(object):
         if best != unit.element:
             old, unit.element = unit.element, best
             self._emit({"type": "效果", "effect": "属性变化", "unit": unit.uid,
-                        "from": old, "to": best, "source": status.source})
+                        "from": old, "to": best, "source": source})
 
     def _random_up(self, a, j):
         """本次攻击的随机增伤取值：判定注入（重放、对照）时取中值，否则按种子随机抽取。"""
@@ -1066,6 +1098,9 @@ class Engine(object):
         power = self.statuses.has(actor_uid, "终湮灵力")
         # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]优先于格挡（见 RULE_STATUS「免疫之力」）
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
+        if (not no_block and self.statuses.has(actor_uid, "次元锋刃")
+                and base_job(t.spec.get("job")) in ("神速", "神攻")):
+            no_block = True                      # [次元锋刃]：攻击神速、神攻精灵时不会触发格挡（御界次元·龙尊 6645）
         immune = False
         immune_clear = False
         unscaled_value = None
@@ -1258,8 +1293,17 @@ class Engine(object):
 
     def _apply_damage(self, a, t, dealt, source, info):
         """扣灵盾、扣生命并立即结算死亡（死亡复生在这里生效），嵌套反击不会留下 hp=0 却存活。"""
+        if (t.alive and dealt >= t.hp + t.shield and self.statuses.has(t.uid, "虚构灵力")
+                and not self._snapshot_hold(t.uid, "灵盾", "虚构灵力")):
+            # [虚构灵力]：受到致命伤害前获得 200 万点灵盾值（奈非利塔 7403；每次致命都触发，次数待验证）
+            self.add_shield(t.uid, 2000000, "虚构灵力")
         absorbed = min(t.shield, dealt)
         t.shield -= absorbed
+        if absorbed and t.shield <= 0:
+            # 「自身灵盾值归0时移除」的状态（状态参数 until_shield_zero；奈非利塔 7403 的[集中·全体]）
+            for status in list(self.statuses.all(t.uid)):
+                if (status.params or {}).get("until_shield_zero"):
+                    self.remove_status(t.uid, status.name, "灵盾归零")
         t.hp = max(0, t.hp - (dealt - absorbed))
         self._emit(dict(info, instant_roll=info.get("instant_roll"), type="伤害",
                         actor=a.uid, target=t.uid, source=source, value=dealt,
