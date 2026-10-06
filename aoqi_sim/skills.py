@@ -12,6 +12,9 @@ _TARGET_RULE_ATTACK = re.compile(
     r"|优先攻击属性克制的(?P<restrained_count>\d+)位精灵(?:\d+位精灵)?))，"
     r"造成(?P<multiplier>\d+(?:\.\d+)?)%(?P<attack_word>攻击)?伤害")
 # 合计倍率的攻击范围：K位、1横排K位、1横排、1纵列、敌阵所有；引擎按实际受击目标数平分
+# 「攻击N位精灵，对首位攻击目标造成X%攻击伤害，对其他攻击目标造成Y%攻击伤害」（天刑罪裁·龙尊 7238）
+_ATTACK_FIRST_REST = re.compile(r"攻击(\d+)位精灵，对首位攻击目标造成(\d+(?:\.\d+)?)%攻击伤害，"
+                                r"对其他攻击目标造成(\d+(?:\.\d+)?)%攻击伤害")
 _ATTACK_TOTAL = re.compile(r"攻击((\d+)位|1横排(\d+)位|1横排|1纵列|敌阵所有)精灵，合计造成(\d+(?:\.\d+)?)%攻击伤害")
 # 范围写法没有位数时的最多目标数（只用于 multiplier「满目标时每个目标的倍率」，引擎不按它选目标）
 _AREA_COUNT = {"1横排": 3, "1纵列": 3, "敌阵所有": 9}
@@ -51,6 +54,16 @@ def parse_skill(desc):
     text = desc or ""
     attack, clauses = None, []
     for seg in split_clauses(text):
+        first_rest = _ATTACK_FIRST_REST.search(seg) if attack is None else None
+        if first_rest is not None:
+            # 首位目标用 multiplier，其他目标用 rest_multiplier（Engine._execute 按目标顺序取）
+            attack = {"count": int(first_rest.group(1)), "phrase": "攻击%s位精灵" % first_rest.group(1),
+                      "multiplier": float(first_rest.group(2)) / 100, "damage_word": "攻击伤害",
+                      "rest_multiplier": float(first_rest.group(3)) / 100}
+            rest = (seg[:first_rest.start()] + seg[first_rest.end():]).strip().strip("，,").strip()
+            if rest:
+                clauses.append(rest)
+            continue
         total = _ATTACK_TOTAL.search(seg) if attack is None else None
         m = total or (_ATTACK.search(seg) if attack is None else None)
         rule_attack = _TARGET_RULE_ATTACK.search(seg) if attack is None and m is None else None

@@ -76,6 +76,9 @@ def skill_entry(src, sid):
         entry["split_total"] = attack["split_total"]
     if "target_rule" in attack:
         entry["target_rule"] = dict(attack["target_rule"])
+    if "rest_multiplier" in attack:              # 首位目标与其他目标倍率不同
+        entry["multiplier"] = attack["multiplier"]
+        entry["rest_multiplier"] = attack["rest_multiplier"]
     return entry
 
 

@@ -435,3 +435,19 @@ def test_ares_shield_form_does_not_attack_and_uses_form_skill():
     eng.execute(u, "ultimate", form_skill)                             # 第二次（同回合）：不攻击，只辅助神攻
     assert sum(1 for e in eng.log if e["type"] == "伤害") == hits_before
     assert [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"] == [1500]
+
+
+def test_first_and_rest_target_multipliers():
+    from aoqi_sim.skills import parse_skill
+    parsed = parse_skill("攻击2位精灵，对首位攻击目标造成400%攻击伤害，对其他攻击目标造成200%攻击伤害；出手后，获得[连击]")
+    assert parsed["attack"]["count"] == 2
+    assert (parsed["attack"]["multiplier"], parsed["attack"]["rest_multiplier"]) == (4.0, 2.0)
+    assert parsed["clauses"] == ["出手后，获得[连击]"]
+    me = make_unit(0, 1, 0, pa=600)
+    eng = _engine([me, make_unit(1, 8, 0, hp=10 ** 9, pd=100, md=100), make_unit(1, 9, 1, hp=10 ** 9, pd=100, md=100)])
+    eng.begin()
+    skill = {"id": 207238, "multiplier": 4.0, "rest_multiplier": 2.0, "count": 2}
+    no_crit = {"critical": False, "block": False}
+    hits = eng.execute(eng.units["0:1"], "ultimate", skill, targets=["1:8", "1:9"],
+                       judgments=[dict(no_crit), dict(no_crit)], applied=[0, 0])
+    assert hits[0] == 2 * hits[1]

@@ -633,7 +633,11 @@ class Engine(object):
                     if not applied:
                         predicted.append(None)
                         continue
-                predicted.append(self.strike(u.uid, tuid, multiplier, source,
+                segment_multiplier = multiplier
+                if i > 0 and skill.get("rest_multiplier") is not None:   # 其他攻击目标的倍率（首位用 multiplier）
+                    segment_multiplier = skill["rest_multiplier"] + (
+                        bonus.params.get("value", 0) if bonus is not None else 0)
+                predicted.append(self.strike(u.uid, tuid, segment_multiplier, source,
                                              judgment=judgments[i] if judgments else None,
                                              applied_value=applied[i] if applied else None))
                 if not u.alive:                  # 受击反击里被打死：不再结算自身气势，也不触发「出手后」

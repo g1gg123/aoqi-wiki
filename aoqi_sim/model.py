@@ -201,6 +201,8 @@ def _check_skill(s, where):
             raise InputError("%s.multiplier 不能为负数" % where)
     if "split_total" in s and (not _num(s["split_total"]) or s["split_total"] <= 0):
         raise InputError("%s.split_total 应为正数" % where)
+    if "rest_multiplier" in s and (not _num(s["rest_multiplier"]) or s["rest_multiplier"] < 0):
+        raise InputError("%s.rest_multiplier 应为非负数" % where)
     if "target_rule" in s:
         target_rule = s["target_rule"]
         kinds = ("横排最后", "战力最高", "战力最低", "身后相邻", "优先隐身", "优先克制")
