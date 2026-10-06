@@ -12,9 +12,9 @@ from .effects import NEEDS_TARGET, PluginError, apply_effect
 from . import psychic_runtime
 from .handlers import HandlerAPI, handler_for, load_handlers, load_scene_handlers
 from .initial import BASE_VIGOUR
-from .model import STATS, InputError, normalize_input
+from .model import CONTRACT_KINDS, STATS, InputError, normalize_input
 from .mods import LATE_ZONES, ULTIMATE_COUNTER, status_mods, status_zone_mods, when_ok
-from .plugins import ROUND_SKILL_COUNTER, load_plugin, matches, select
+from .plugins import ROUND_SKILL_COUNTER, TRANSFORM_STATUS, load_plugin, matches, select
 from .rules import RULE_STATUS, merge_rules
 from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
@@ -510,7 +510,18 @@ class Engine(object):
 
     def _act(self, u, from_queue=False, extra=None):
         kind = self.choose_kind(u)
-        self.execute(u, kind, u.spec["skills"][kind], from_queue=from_queue, extra=extra)
+        self.execute(u, kind, self.skill_for(u, kind), from_queue=from_queue, extra=extra)
+
+    def skill_for(self, u, kind):
+        """本次出手用的技能：「变身为契约精灵」期间用契约精灵的同类技能（极 7532，待验证），否则用自己的。"""
+        if self.statuses.has(u.uid, TRANSFORM_STATUS):
+            contract = next((c for c in sorted(self.units.values(), key=lambda c: (c.slot, c.uid))
+                             if (c.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
+                             and c.spec["relation"].get("owner") == u.uid), None)
+            if contract is not None:
+                return contract.spec["skills"][kind]
+            self.unsupported("%s 变身为契约精灵，但没有契约精灵，按自身技能出手" % u.uid, TRANSFORM_STATUS)
+        return u.spec["skills"][kind]
 
     def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None,
                 target_count=None):
@@ -524,11 +535,16 @@ class Engine(object):
         prev, self.acting_extra = self.acting_extra, extra
         prev_vigour_before = self.current_vigour_before
         self.turn_actors[u.team].append(u.uid)
+        # 「变身为契约精灵（持续1次完整出手）」：出手开始时已变身的，整次出手（含出手结算后钩子）结束后变回；
+        # 本次出手中才获得的留到下一次出手
+        transformed = self.statuses.has(u.uid, TRANSFORM_STATUS)
         try:
             return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra, target_count)
         finally:
             self.acting_extra = prev
             self.current_vigour_before = prev_vigour_before
+            if transformed:
+                self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
 
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra, target_count):
         had_link_reserve = self.statuses.has(u.uid, "连携储备")

@@ -516,7 +516,7 @@ def replay(battle_input, battle, plugins, handlers=None):
             else:
                 head = before[team][0] if before[team] else None
                 checks["regular_actor"].check(head == actor, ctx, actor, head)
-        skills = u.spec["skills"]
+        skills = {k: eng.skill_for(u, k) for k in ("normal", "ultimate")}   # 变身为契约精灵时是契约的技能
         sid = rec.get("skill_id")
         kind = ("normal" if sid == skills["normal"]["id"] else
                 "ultimate" if sid == skills["ultimate"]["id"] else "other")

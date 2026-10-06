@@ -351,3 +351,64 @@ def test_ares_7397_legend_shield_limit_and_ult_support():
     assert revive is not None and revive.charges == 3 and revive.params["base_hp"] == 4000
     # 同回合第二次超杀时阿瑞斯在圣盾形态（只有前 3 个大回合会变身）：辅助气势最高神攻，150% 被辅助者基础生命
     assert [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"] == [1500] * 3
+
+
+# ---- 极 7532：继承契约天命、变身为契约精灵 ----
+
+def _ji_units():
+    ji = make_unit(0, 1, 0, hp=4000, race_id=7535, base_race_id=7532)
+    ji["skills"] = {"normal": {"id": 107535, "multiplier": 2.0}, "ultimate": {"id": 207535, "multiplier": 4.0}}
+    ares = make_unit(0, 2, 1, hp=3000, race_id=7397, base_race_id=7397, job=24,
+                     relation={"kind": "召唤", "owner": "0:1"})
+    ares["skills"] = {"normal": {"id": 107397, "multiplier": 2.0}, "ultimate": {"id": 207397, "multiplier": 2.0}}
+    return ji, ares
+
+
+def test_inherit_contract_copies_skills_and_legend_but_not_progression():
+    from aoqi_sim.inputs import _inherit_contract
+    ji, ares = _ji_units()
+    ji["plugins"] = ["精灵:7532:极", "词条:灵初被动"]
+    ares["plugins"] = ["星神:天煞孤星", "精灵:7397:阿瑞斯", "词条:灵初被动", {"id": "词条:受伤降低", "params": {"value": 0.4}}]
+    library = load_dir(os.path.join(ROOT, "plugins"))
+    out = {"0:1": {"entries": []}, "0:2": {"entries": []}}
+    _inherit_contract(ji, [ji, ares], library, out)
+    inherited = [p for p in ji["plugins"] if isinstance(p, dict)]
+    assert [p["id"] for p in inherited] == ["继承:0:2:精灵:7397:阿瑞斯", "继承:0:2:词条:受伤降低"]
+    assert inherited[1]["params"] == {"value": 0.4}
+    triggers = inherited[0]["plugin"]["triggers"]
+    skill_triggers = [t for t in triggers if "skill.kind" in t["if"]]
+    assert skill_triggers and all(t["if"]["owner.transformed"] is True for t in skill_triggers)
+    legend = [t for t in triggers if "skill.kind" not in t["if"]]
+    assert legend and all("owner.transformed" not in t["if"] for t in legend)
+    for p in inherited:
+        load_plugin(p["plugin"])
+
+
+def test_inherit_contract_skipped_for_other_contracts():
+    from aoqi_sim.inputs import _inherit_contract
+    ji, other = _ji_units()
+    other["race_id"] = other["base_race_id"] = 7396
+    other["plugins"] = ["精灵:7397:阿瑞斯"]
+    ji["plugins"] = []
+    _inherit_contract(ji, [ji, other], load_dir(os.path.join(ROOT, "plugins")), {"0:1": {"entries": []}})
+    assert ji["plugins"] == []
+
+
+def test_ji_transforms_into_contract_for_one_link_action():
+    ji, ares = _ji_units()
+    plugins = _with_spirit("精灵:7532:极", ji)
+    eng = _engine([ji, ares, make_unit(1, 9, 0, hp=10 ** 9)], plugins)
+    eng.begin()
+    eng.begin_round(1)
+    u = eng.units["0:1"]
+    u.vigour = 130
+    eng.execute(u, "ultimate", eng.skill_for(u, "ultimate"), targets=["1:9"], applied=[0])
+    assert eng.statuses.has("0:1", "变身契约") and eng.statuses.has("0:1", "回气储备")
+    assert eng.skill_for(u, "ultimate")["id"] == 207397            # 变身期间用契约的技能
+    eng._drain_extra()                                              # 连携：回气储备补到 100 → 契约超杀
+    acts = [e for e in eng.log if e["type"] == "出手" and e["actor"] == "0:1"]
+    assert [(e["skill_id"], e["extra"]) for e in acts] == [(207535, None), (207397, "连携")]
+    assert not eng.statuses.has("0:1", "变身契约")                  # 那次出手结束后变回
+    assert eng.skill_for(u, "ultimate")["id"] == 207535
+    shields = [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:1"]
+    assert shields == [4000]                                        # 变身出手时自身超杀效果不再触发

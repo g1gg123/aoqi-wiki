@@ -31,6 +31,8 @@ PANEL_KEYS = ("生命", "速度", "超物攻", "超魔攻", "超物防", "超魔
 STATS = ("超物攻", "超魔攻", "超物防", "超魔防")
 SKILL_KINDS = ("normal", "ultimate")
 RELATIONS = ("契约", "召唤", "神使")
+# 契约精灵：战报路径记作「契约」，阵型代码路径记作「召唤」（背包 sppl 召唤契约精灵），两者同指
+CONTRACT_KINDS = ("契约", "召唤")
 DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "pvp": False, "arena_adjust": False,
                  "plugins": {"0": [], "1": []},
                  "handlers": {"0": [], "1": []},

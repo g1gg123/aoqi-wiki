@@ -117,6 +117,10 @@ class StatusBook(object):
             # 每次获得各存一份，回血时全部份数的扣减量相加后一并移除（精灵试用 trial-24：路因加德一次回血正好少
             # 小亚咪两份 45%，两份从哪来未定；trial-25 伊丽莎白每次只少一份，且上一份已在回血时用掉）
             old = None
+        elif status.name == "生命补给":
+            # 每次获得各存一份，下一个大回合开始时逐份回血后全部移除（Engine.begin_round）；
+            # 不同来源同时持有（极 25% + 继承阿瑞斯 50%）时合并会让后者参数覆盖前者（各份分别生效待验证）
+            old = None
         elif status.name in VALUE_KEYED:
             # 同名同值按来源查找，增减伤无视积木 max_stacks、同源重得一律叠加（白骑士 trial-14、哆啦 trial-15）；
             # 不同来源各存一份，汇总时按词条上限截断。

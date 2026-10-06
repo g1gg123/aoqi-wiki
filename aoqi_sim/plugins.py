@@ -10,6 +10,7 @@ import re
 
 from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job
+from .model import CONTRACT_KINDS
 
 TIMINGS = ("开战", "大回合开始", "出手前", "攻击前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
            "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后")
@@ -39,7 +40,8 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "target.restrained",
               "scene.pvp",
               "team.dead_count_gte", "team.dead_count_lt", "owner.resist_power_gte", "owner.counter_eq", "team.has_other_race",
-              "owner.contract_race_in", "actor.first_element_ult_round")
+              "owner.contract_race_in", "actor.first_element_ult_round", "owner.transformed")
+TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params")
@@ -194,6 +196,8 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 %s 应为 raceId 列表" % (where, key))
         if key == "actor.first_element_ult_round" and value is not True:
             raise PluginError("%s：条件 actor.first_element_ult_round 只能写 true" % where)
+        if key == "owner.transformed" and not isinstance(value, bool):
+            raise PluginError("%s：条件 owner.transformed 应为 true/false" % where)
     target = t.get("target")
     if target is not None and target not in SELECTORS:
         raise PluginError("%s：未知选择器 %r" % (where, target))
@@ -286,9 +290,14 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "owner.contract_race_in":      # 自身的契约精灵（召唤）是指定精灵之一
             owner, units = ctx.get("owner"), ctx.get("units") or {}
             if owner is None or not any(
-                    (u.spec.get("relation") or {}).get("kind") == "契约"
+                    (u.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
                     and u.spec["relation"].get("owner") == owner.uid and _race_ids(u) & set(want)
                     for u in units.values()):
+                return False
+            continue
+        if key == "owner.transformed":           # 持有者正处于「变身为契约精灵」的那次出手
+            owner, statuses = ctx.get("owner"), ctx.get("statuses")
+            if owner is None or statuses is None or statuses.has(owner.uid, TRANSFORM_STATUS) != want:
                 return False
             continue
         if key == "actor.first_element_ult_round":   # 行动者是该阵营本大回合第一个放超杀的同种神属性精灵
@@ -467,7 +476,7 @@ def matches(cond, ctx, report_unsupported=None):
                     report_unsupported("owner.has_contract", None, "缺少单位关系数据，无法判断契约精灵")
                 return False
             has_contract = owner.alive and any(
-                unit.alive and (unit.spec.get("relation") or {}).get("kind") == "契约"
+                unit.alive and (unit.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
                 and unit.spec["relation"].get("owner") == owner.uid for unit in members)
             if has_contract != want:
                 return False
@@ -544,7 +553,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [owner] if include_owner else []
         if owner is not None:
             picked.extend(unit for unit in units.values()
-                          if (unit.spec.get("relation") or {}).get("kind") == "契约"
+                          if (unit.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
                           and (unit.spec.get("relation") or {}).get("owner") == owner.uid
                           and (allowed_jobs is None or base_job(unit.spec.get("job")) in allowed_jobs))
     elif selector == "自身身后存活精灵":
@@ -594,7 +603,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif selector == "自身及契约精灵":
         owner = ctx.get("owner")
         picked = [] if owner is None else [owner] + sorted(
-            (u for u in units.values() if (u.spec.get("relation") or {}).get("kind") == "契约"
+            (u for u in units.values() if (u.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
              and u.spec["relation"].get("owner") == owner.uid), key=lambda u: (u.slot, u.uid))
     elif lowest_health is not None:
         living_only = lowest_health.group(1) is not None

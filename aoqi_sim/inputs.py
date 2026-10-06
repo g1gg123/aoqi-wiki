@@ -8,10 +8,10 @@ import re
 from aoqi_client.formation_code import build_slots, decode, pets_by_base, race_info
 from aoqi_client.panel import PanelError, progression_props, template_key
 
-from .assemble import assemble_unit
+from .assemble import INHERIT_CONTRACT, assemble_unit
 from .psychic_runtime import psychic_gaps
 from .damage import skill_multiplier
-from .model import DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
+from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
 from .skills import parse_skill
 from .sources import (_skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw,
@@ -230,7 +230,60 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         r["clauses"].extend(_attach_psychic(src, u, pet))
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
+    for u in units:
+        _inherit_contract(u, units, plugins or {}, out)
     return _AssemblyResult(out, handler_aliases)
+
+
+_SKILL_CONDITIONS = ("skill.kind", "skill.id")
+_INHERITED_PREFIXES = ("词条:", "子句:", "精灵:")
+
+
+def _inherit_contract(unit, units, library, out):
+    """极 7532 这类「获得契约精灵的神运技效果」「变身为契约精灵」：把契约精灵的插件复制到本体上。
+
+    不看技能的触发器（天命、词条）原样继承；看技能类别/技能号的触发器（契约的普攻、超杀子句）
+    加条件 owner.transformed=true，只在本体「变身为契约精灵」的那次出手生效。灵初被动不重复挂，
+    契约的专属处理器无法复制，记入未建模。
+    """
+    names = INHERIT_CONTRACT.get(unit.get("base_race_id"))
+    if not names:
+        return
+    contract = next((c for c in units if (c.get("relation") or {}).get("kind") in CONTRACT_KINDS
+                     and c["relation"].get("owner") == unit["uid"]), None)
+    if contract is None or not ({contract.get("race_id"), contract.get("base_race_id")} & set(names)):
+        return
+    for item in contract.get("plugins") or []:
+        pid = item if isinstance(item, str) else item["id"]
+        # 只继承技能与天命：词条、子句翻译、精灵插件；星神/元魂/星轮/元素技是契约自己的养成与阵容效果
+        if pid == "词条:灵初被动" or not pid.startswith(_INHERITED_PREFIXES):
+            continue
+        body = item.get("plugin") if isinstance(item, dict) else None
+        if body is None:
+            body = library.get(pid)
+        if body is None:
+            out[unit["uid"]]["entries"].append("继承契约插件 %s（插件库中没有）" % pid)
+            continue
+        triggers = []
+        for trigger in body["triggers"]:
+            # 插件库里的插件已规范化（无限制时 limit 为 None），内联插件要按原始格式写
+            copy = {k: v for k, v in json.loads(json.dumps(trigger)).items() if v is not None}
+            if any(key in (copy.get("if") or {}) for key in _SKILL_CONDITIONS):
+                copy["if"] = dict(copy.get("if") or {}, **{"owner.transformed": True})
+            triggers.append(copy)
+        new_id = "继承:%s:%s" % (contract["uid"], pid)
+        plugin = {"id": new_id, "name": "继承契约·%s" % body.get("name", pid), "status": "待验证",
+                  "source": dict(body.get("source") or {}, inherited_from=contract["uid"]),
+                  "note": "从契约精灵 %s 复制：天命原样继承，技能触发器只在变身出手时生效" % contract["uid"],
+                  "triggers": triggers}
+        if body.get("params"):
+            plugin["params"] = dict(body["params"])
+        entry = {"id": new_id, "plugin": plugin}
+        if isinstance(item, dict) and item.get("params"):
+            entry["params"] = dict(item["params"])
+        unit["plugins"].append(entry)
+    for handler in contract.get("handlers") or []:
+        out[unit["uid"]]["entries"].append("继承契约专属处理器 %s（未实现）" % handler)
 
 
 class _AssemblyResult(dict):
