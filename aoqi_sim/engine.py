@@ -1265,11 +1265,12 @@ class Engine(object):
             return
         if not u.alive and not revive:
             return
-        decay = self.statuses.get(uid, "疗愈衰减")
-        if decay is not None:
-            value = max(0, value - decay.params.get("amount", 0))
+        decays = self.statuses.get_all(uid, "疗愈衰减")
+        if decays:                               # 多份各自取整后相加，一次回血全部用掉（trial-24/25）
+            reduce = sum(d.params.get("amount", 0) for d in decays)
+            value = max(0, value - reduce)
             self.remove_status(uid, "疗愈衰减", source)
-            self._emit({"type": "疗愈衰减", "unit": uid, "reduce": decay.params.get("amount", 0),
+            self._emit({"type": "疗愈衰减", "unit": uid, "reduce": reduce, "count": len(decays),
                         "after_value": value, "source": source})
         if not u.alive:
             if revive and value > 0:

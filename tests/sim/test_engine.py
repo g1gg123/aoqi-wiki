@@ -566,6 +566,25 @@ def test_healing_decay_subtracts_amount_from_next_heal():
     assert (decay["reduce"], decay["after_value"]) == (25, 75)
 
 
+def test_healing_decay_copies_stack_and_are_all_consumed_by_one_heal():
+    # 精灵试用 trial-24：同一来源先后挂两份，一次回血减两份（各自取整后相加），之后全部移除
+    eng = _eng([make_unit(0, 1, 0), make_unit(1, 2, 0, hp=4000)])
+    target = eng.units["1:2"]
+    target.hp = 1000
+    for _ in range(2):
+        eng.add_status("1:2", Status("疗愈衰减", "小亚咪", params={"value": 0.45, "amount": 1594}), "小亚咪")
+    assert len(eng.statuses.get_all("1:2", "疗愈衰减")) == 2
+
+    eng.heal("1:2", 3964, "回血")
+
+    assert target.hp == 1000 + 3964 - 2 * 1594
+    decay = [event for event in eng.log if event["type"] == "疗愈衰减"][-1]
+    assert (decay["reduce"], decay["count"]) == (3188, 2)
+    assert not eng.statuses.has("1:2", "疗愈衰减")
+    eng.heal("1:2", 100, "再次回血")
+    assert target.hp == 1000 + 3964 - 2 * 1594 + 100
+
+
 def test_revive_keeps_queue_and_skips_kill_hooks():
     killed = load_plugin({"id": "k", "name": "k", "status": "待验证", "triggers": [
         {"when": "击杀", "target": "行动者", "do": [{"effect": "改气势", "value": 7}]}]})

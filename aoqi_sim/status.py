@@ -112,6 +112,10 @@ class StatusBook(object):
             owner = status.params.get("owner")
             old = next((s for s in self.get_all(uid, status.name)
                         if s.source == status.source and s.params.get("owner") == owner), None)
+        elif status.name == "疗愈衰减":
+            # 每次获得各存一份，回血时全部份数的扣减量相加后一并移除（精灵试用 trial-24：小亚咪超杀与随后的
+            # [连击]各挂一份，路因加德一次回血正好少两份；trial-25 伊丽莎白无连击时只少一份）
+            old = None
         elif status.name in VALUE_KEYED:
             # 同名同值按来源查找，增减伤无视积木 max_stacks、同源重得一律叠加（白骑士 trial-14、哆啦 trial-15）；
             # 不同来源各存一份，汇总时按词条上限截断。
