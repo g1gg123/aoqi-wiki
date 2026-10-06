@@ -1,0 +1,129 @@
+{
+  "id": "精灵:7237:圣裁灵力",
+  "name": "灵初天刑圣裁·龙尊·圣裁灵力",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "进入战斗时，若自身有[龙尊权能]状态，则令己阵使用的所有精灵获得以下效果：每个大回合首次出手后，获得1点[圣裁灵力]，然后根据己阵拥有[圣裁灵力]的点数触发效果：拥有1~4点：获得2点通灵之魂；拥有5~6点：令极限战斗力最低的1位其他存活精灵获得1次[连携]；（[圣裁灵力]点数将在每个大回合开始时清空）"
+  },
+  "note": "[圣裁灵力]用己阵阵营资源保存，每个大回合开始设为0；每位己阵单位本大回合首次结算出手后加1，并按加点后的资源值发放通灵之魂或给其他单位连携。圣裁灵力在回合开始清零、触发顺序与点数区间均待验证。",
+  "triggers": [
+    {
+      "when": "开战",
+      "if": {
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "圣裁之令",
+          "tags": ["正面"],
+          "max_stacks": 1
+        }
+      ]
+    },
+    {
+      "when": "大回合开始",
+      "if": {
+        "owner.status": "圣裁之令"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "圣裁灵力",
+          "value": 0,
+          "side": "己阵",
+          "set": true
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "actor.first_action_round": true,
+        "owner.status": "圣裁之令"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "圣裁灵力",
+          "value": 1,
+          "side": "己阵"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "actor.first_action_round": true,
+        "owner.status": "圣裁之令",
+        "team.resource_between": {
+          "name": "圣裁灵力",
+          "min": 1,
+          "max": 4
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": 2,
+          "side": "己阵"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "actor.first_action_round": true,
+        "owner.status": "圣裁之令",
+        "team.resource_between": {
+          "name": "圣裁灵力",
+          "min": 5,
+          "max": 6
+        }
+      },
+      "target": "己阵其他存活极限战斗力最低1位",
+      "do": [
+        {
+          "effect": "额外出手",
+          "kind": "连携"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能",
+        "team.resource_between": {
+          "name": "圣裁灵力",
+          "min": 6,
+          "max": 99
+        }
+      },
+      "target": "己阵其他存活极限战斗力最高1位",
+      "do": [
+        {
+          "effect": "额外出手",
+          "kind": "连携"
+        },
+        {
+          "effect": "加状态",
+          "name": "回气储备",
+          "charges": 1,
+          "tags": ["灵初", "正面"],
+          "max_stacks": 1
+        }
+      ]
+    }
+  ]
+}

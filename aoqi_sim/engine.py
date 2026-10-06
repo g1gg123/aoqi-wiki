@@ -21,7 +21,7 @@ from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
 from .rules.judge import Judge
 from .rules.order import TurnQueue, first_side, queue_members
-from .rules.target import pick_by_rule, pick_with_status
+from .rules.target import pick_by_rule, pick_single, pick_with_status
 from .status import Status, StatusBook
 
 REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「连续出手」带上原技能类别，如 连续出手:ultimate
@@ -163,6 +163,7 @@ class Engine(object):
         self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
         self.current_targets = []                 # 当前出手的目标 uid（含出手前钩子）
         self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
+        self.current_restrained_multiplier = 0.0  # 本次出手全部克制攻击段的倍率合计
         self.reported_conditions = set()          # 已经报过「不支持」的（条件, 单位），避免重复刷屏
         self.reported_restraint = set()            # 属性克制的同一原因、同一单位只报一次
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
@@ -532,6 +533,14 @@ class Engine(object):
     def pick_target(self, u, skill, report=True):
         """单体技能的默认目标：[集中]（全体/横向/纵向）、[隐身]与技能选目标规则（rules/target）。没有可选目标时返回 None。"""
         enemies = [(e.uid, e.slot) for e in self.units.values() if e.team != u.team and e.alive]
+        if self.statuses.has(u.uid, "解神掌控"):
+            marked = [enemy for enemy in enemies if self.statuses.has(enemy[0], "解神印记")]
+            if marked:
+                return pick_single(u.slot, marked)
+        if self.statuses.has(u.uid, "解神印记"):
+            controlled = [enemy for enemy in enemies if self.statuses.has(enemy[0], "解神掌控")]
+            if controlled:
+                return pick_single(u.slot, controlled)
         focus = {}                               # [集中·全体]/[集中·横向]/[集中·纵向] → 改写范围
         for uid, slot in enemies:
             for name in self.statuses.names(uid):
@@ -603,6 +612,7 @@ class Engine(object):
                 self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
 
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra, target_count):
+        self.current_restrained_multiplier = 0.0
         had_link_reserve = self.statuses.has(u.uid, "连携储备")
         self.current_vigour_before = u.vigour
         self.current_kind = kind
@@ -1092,6 +1102,8 @@ class Engine(object):
         # 每段预测前先攻方、后受击方变色；未知倍率的重放伤害也保持这个顺序（待验证）。
         self._change_to_restraining_element(a, t)
         self._change_to_restraining_element(t, a)
+        if multiplier is not None and self.restraint_coef(a, t, report=False, raw=True) > 1:
+            self.current_restrained_multiplier += multiplier
         self.fire("攻击前", actor=a, target=t)
         if not t.alive:
             return None
@@ -1317,6 +1329,18 @@ class Engine(object):
             self.statuses.consume(t.uid, "死亡复生")
             if t.hp > 0:
                 self._emit({"type": "复生", "unit": t.uid, "hp": t.hp, "source": revive.source})
+                return
+        crit_rate = (t.panel.get("暴击率") or 0) + t.mod("暴击率")
+        luck_revives = self.unit_counters[(t.uid, "气运纵横复活")]
+        if (self.statuses.has(t.uid, "气运纵横") and crit_rate >= 0.3 and luck_revives < 3):
+            self.add_bonus(t.uid, "暴击率", -0.3, "flat", "气运纵横")
+            base = self.known_base_hp(t.uid)
+            if base is None:
+                base = self.base_hp(t.uid)
+            t.hp = min(t.max_hp, math.floor(base * 0.45))
+            self.add_counter(t.uid, "气运纵横复活", 1, "气运纵横", cap=3)
+            if t.hp > 0:
+                self._emit({"type": "复生", "unit": t.uid, "hp": t.hp, "source": "气运纵横"})
                 return
         t.alive = False
         self.queue.remove(t.uid)
@@ -1605,7 +1629,7 @@ class Engine(object):
                     targets = select(trig["target"], trig["filter"], ctx, self.units, allow_dead)
                     if not targets and all(eff["effect"] in NEEDS_TARGET for eff in trig["do"]):
                         continue          # 需要目标的积木没有有效目标：整条触发器不执行，也不消耗限额
-                    if not self._take_limit(bi, ti, trig["limit"]):
+                    if not self._take_limit(bi, ti, trig["limit"], actor.uid if actor is not None else None):
                         continue
                     for eff in trig["do"]:
                         apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
@@ -1622,15 +1646,18 @@ class Engine(object):
         finally:
             self.depth -= 1
 
-    def _take_limit(self, bi, ti, limit):
+    def _take_limit(self, bi, ti, limit, actor_uid=None):
         if limit is None:
             return True
         slot = ("group", limit["group"]) if limit.get("group") else ti   # 同组触发器共用计数
+        actor_key = ("actor", actor_uid) if limit.get("per_actor") else None
         caps = []
         if "per_battle" in limit:
-            caps.append(((bi, slot, "battle"), limit["per_battle"]))
+            key = (bi, slot, "battle") + ((actor_key,) if actor_key is not None else ())
+            caps.append((key, limit["per_battle"]))
         if "per_round" in limit:
-            caps.append(((bi, slot, "round", self.round), limit["per_round"]))
+            key = (bi, slot, "round", self.round) + ((actor_key,) if actor_key is not None else ())
+            caps.append((key, limit["per_round"]))
         if any(self.counters[key] >= cap for key, cap in caps):
             return False
         for key, _ in caps:

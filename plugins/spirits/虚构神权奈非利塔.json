@@ -6,7 +6,7 @@
     "kind": "技能子句",
     "text": "超杀：出手后，若自身有[龙尊权能]状态，则获得自身200%基础生命值上限的灵盾值、400点[格挡之力]、获得[集中·全体]（自身灵盾值归0时移除），并令己阵获得[虚构神域]（上述所有效果可触发3次）；天命：进入战斗时，若自身有[龙尊权能]状态，则获得[虚构灵力]（持续3个大回合），且前3个大回合开始前，获得自身200%基础生命上限的灵盾值；[虚构灵力]：受到致命伤害前，获得200万点灵盾值；己阵完整回合结束后，若灵初奈非利塔存活且拥有灵盾值与生命值之和大于等于基础生命上限的100%，则获得1点通灵之魂"
   },
-  "note": "[集中·全体]带状态参数 until_shield_zero，灵盾归零时由引擎移除；[虚构灵力]的致命伤害前 200 万灵盾由引擎按状态名处理（Engine._apply_damage）。[虚构神域]（按队友职业给暴击蓄力/暴伤或灵盾）未建模。「前3个大回合开始前」按大回合开始时机。均待验证。",
+  "note": "[集中·全体]带状态参数 until_shield_zero，灵盾归零时由引擎移除；[虚构灵力]的致命伤害前 200 万灵盾由引擎按状态名处理（Engine._apply_damage）。[虚构神域]以奈非利塔持有状态作为己阵标记，队友出手前按基础职业触发效果；暴击蓄力近似为持续1次出手的[暴击率提升·100%]，神平衡/神盾的灵盾按行动者基础生命计算。以上口径待验证。「前3个大回合开始前」按大回合开始时机。",
   "triggers": [
     {
       "when": "出手结算后",
@@ -36,6 +36,12 @@
           "params": {
             "until_shield_zero": 1
           }
+        },
+        {
+          "effect": "加状态",
+          "name": "虚构神域",
+          "tags": ["正面"],
+          "max_stacks": 1
         }
       ],
       "limit": {
@@ -91,6 +97,90 @@
           "resource": "通灵之魂",
           "value": 1,
           "side": "己阵"
+        }
+      ]
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.side": "己阵",
+        "actor.is_owner": false,
+        "owner.status": "虚构神域",
+        "owner.hp_shield_base_gte": 1.0,
+        "actor.base_job_in": ["神速", "神攻"]
+      },
+      "target": "行动者",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "暴击率提升",
+          "params": {"value": 1.0},
+          "duration": {"unit": "出手", "left": 1},
+          "tags": ["灵初", "正面"],
+          "max_stacks": 1
+        },
+        {
+          "effect": "加状态",
+          "name": "暴伤提升",
+          "params": {"value": 0.5},
+          "duration": {"unit": "出手", "left": 1},
+          "tags": ["灵初", "正面"],
+          "max_stacks": 1
+        }
+      ],
+      "limit": {"per_round": 1, "per_actor": true}
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.side": "己阵",
+        "actor.is_owner": false,
+        "owner.status": "虚构神域",
+        "owner.hp_shield_base_gte": 1.0,
+        "actor.base_job_in": ["神平衡", "神盾"]
+      },
+      "target": "行动者",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "base_hp_rate": 0.5,
+          "base": "actor"
+        }
+      ],
+      "limit": {"per_round": 1, "per_actor": true}
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.side": "己阵",
+        "actor.is_owner": false,
+        "owner.status": "虚构神域",
+        "owner.hp_shield_base_gte": 1.0,
+        "actor.base_job_in": ["神平衡", "神盾"]
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "base_hp_rate": 0.5,
+          "base": "actor"
+        }
+      ],
+      "limit": {"per_round": 1, "per_actor": true}
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.side": "己阵",
+        "actor.is_owner": false,
+        "owner.status": "虚构神域",
+        "owner.hp_shield_base_lt": 1.0
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "移除状态",
+          "name": "虚构神域"
         }
       ]
     }

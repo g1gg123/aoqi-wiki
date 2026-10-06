@@ -209,8 +209,8 @@ def test_official_clause_coverage_count_matches_reported_unmodeled_count():
         unmodeled += bool(result["clauses"])
     assert len(data["clauses"]) == 80
     # 46 → 45：末尾持续时间共用；另新增 4 条通灵累计消耗、2 条横排首末位和 1 条无视格挡句式翻译。
-    # 31 → 30：技能建模第 3 轮新增精灵插件/翻译句式又覆盖 1 条。
-    assert unmodeled == 30
+    # 31 → 30 → 29：技能建模第 3 轮新增精灵插件/翻译句式（含 SP 第二批我自不休通灵师辅助）又覆盖 2 条。
+    assert unmodeled == 29
 
 
 def test_enemy_same_row_condition_grants_damage_modifiers():

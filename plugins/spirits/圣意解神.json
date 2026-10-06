@@ -1,0 +1,155 @@
+{
+  "id": "精灵:7545:解神",
+  "name": "灵初圣意解神·解神机制",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "超杀：出手后，获得1次[死亡复生·50%]（可触发3次），若自身有[龙尊权能]状态，则额外获得[二段连击]并吸收敌阵3点通灵之魂；天命：3.进入战斗时，若自身有[龙尊权能]状态，则令自身获得[隐身]（持续3个大回合）与[解神掌控]，令敌阵极限战斗力最高1位神攻或神速精灵（若没有神攻或神速精灵则选择其他职业）获得[解神印记]"
+  },
+  "note": "[解神掌控]/[解神印记]的优先攻击由引擎实现，开战选标记目标优先选神攻/神速并回退全职业；击杀与被标记者放超杀前给解神持有者死亡复生和[解神灵力]。完整回合结束后每2点灵力降低敌阵4点通灵之魂。[灵力迷惑]尚未实现，敌阵下位出手攻击己方与抵抗之力免疫均未建模。超杀按敌阵-3、己阵+3处理。均待验证。",
+  "triggers": [
+    {
+      "when": "开战",
+      "if": {
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "隐身",
+          "duration": {
+            "unit": "大回合",
+            "left": 3
+          },
+          "tags": ["正面"],
+          "max_stacks": 1
+        },
+        {
+          "effect": "加状态",
+          "name": "解神掌控",
+          "tags": ["正面"],
+          "max_stacks": 1
+        }
+      ]
+    },
+    {
+      "when": "开战",
+      "if": {
+        "owner.status": "龙尊权能"
+      },
+      "target": "敌阵极限战斗力最高神攻或神速优先",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "解神印记",
+          "tags": ["负面"],
+          "max_stacks": 1
+        }
+      ]
+    },
+    {
+      "when": "击杀",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "解神掌控",
+        "target.status": "解神印记"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "死亡复生",
+          "params": {
+            "hp_rate": 1.0
+          },
+          "charges": 1,
+          "tags": ["正面"],
+          "max_stacks": 1
+        },
+        {
+          "effect": "改计数",
+          "name": "解神灵力",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.side": "敌阵",
+        "skill.kind": "ultimate",
+        "actor.status": "解神印记",
+        "owner.status": "解神掌控"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "死亡复生",
+          "params": {
+            "hp_rate": 1.0
+          },
+          "charges": 1,
+          "tags": ["正面"],
+          "max_stacks": 1
+        },
+        {
+          "effect": "改计数",
+          "name": "解神灵力",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "when": "完整回合结束后",
+      "if": {
+        "owner.counter_gte": {
+          "name": "解神灵力",
+          "value": 2
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "解神灵力",
+          "value": -2
+        },
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -4,
+          "side": "敌阵"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "额外出手",
+          "kind": "二段连击"
+        },
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -3,
+          "side": "敌阵"
+        },
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": 3,
+          "side": "己阵"
+        }
+      ]
+    }
+  ]
+}

@@ -26,7 +26,9 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                  for n in range(1, 10)) + (
                      "己阵各横排首位", "己阵各横排末位", "敌阵同横排首位", "敌阵同横排末位",
                      "己阵同横排和同纵列", "己阵气势最高神攻", "己阵优先神攻极限战斗力最高1位", "自身及契约精灵",
-                     "敌阵气势最高1位")
+                     "敌阵气势最高1位", "己阵神平衡或神盾通灵师", "己阵神攻或神速通灵师",
+                     "己阵其他存活极限战斗力最低1位", "己阵其他存活极限战斗力最高1位",
+                     "敌阵极限战斗力最高神攻或神速优先")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full",
               "target.base_job_in", "target.base_job_not_in", "owner.status", "owner.no_status",
@@ -42,7 +44,9 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "scene.pvp",
               "team.dead_count_gte", "team.dead_count_lt", "owner.resist_power_gte", "owner.counter_eq", "team.has_other_race",
               "owner.contract_race_in", "actor.first_element_ult_round", "owner.transformed",
-              "owner.counter_gte", "target.alive", "owner.hp_shield_base_gte")
+              "owner.counter_gte", "target.alive", "owner.hp_shield_base_gte",
+              "actor.base_job_in", "actor.status", "owner.hp_shield_base_lt",
+              "actor.first_action_round", "team.resource_between")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
 STATUSES = ("文档确认", "实战验证", "待验证")
@@ -164,7 +168,12 @@ def _check_trigger(t, where, declared=()):
                     or not all(isinstance(job, str) and job in BASE_JOBS for job in value)):
                 raise PluginError("%s：条件 %s 应为基础职业名列表（%s）" %
                                   (where, key, "、".join(BASE_JOBS)))
-        if key in ("owner.status", "owner.no_status", "target.status"):
+        if key == "actor.base_job_in" and (
+                not isinstance(value, list) or not value
+                or not all(isinstance(job, str) and job in BASE_JOBS for job in value)):
+            raise PluginError("%s：条件 actor.base_job_in 应为基础职业名列表（%s）" %
+                              (where, "、".join(BASE_JOBS)))
+        if key in ("owner.status", "owner.no_status", "target.status", "actor.status"):
             if not isinstance(value, str) or not value:
                 raise PluginError("%s：条件 %s 应为非空状态名" % (where, key))
         if key == "target.status_in" and (not isinstance(value, list) or not value
@@ -208,6 +217,18 @@ def _check_trigger(t, where, declared=()):
         if key == "owner.hp_shield_base_gte" and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0):
             raise PluginError("%s：条件 owner.hp_shield_base_gte 应为正数比例" % where)
+        if key == "owner.hp_shield_base_lt" and not (
+                isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0):
+            raise PluginError("%s：条件 owner.hp_shield_base_lt 应为正数比例" % where)
+        if key == "actor.first_action_round" and value is not True:
+            raise PluginError("%s：条件 actor.first_action_round 只能写 true" % where)
+        if key == "team.resource_between" and not (
+                isinstance(value, dict) and set(value) == {"name", "min", "max"}
+                and isinstance(value["name"], str) and value["name"]
+                and isinstance(value["min"], int) and not isinstance(value["min"], bool) and value["min"] >= 0
+                and isinstance(value["max"], int) and not isinstance(value["max"], bool)
+                and value["max"] >= value["min"]):
+            raise PluginError("%s：条件 team.resource_between 应为 {name: 资源名, min/max: 非负整数且 min≤max}" % where)
         if key == "owner.transformed" and not isinstance(value, bool):
             raise PluginError("%s：条件 owner.transformed 应为 true/false" % where)
     target = t.get("target")
@@ -234,11 +255,12 @@ def _check_trigger(t, where, declared=()):
         # per_battle、per_round 至少一项（可同时写：「每个大回合可触发1次，共可触发3次」）；
         # group 让同一插件里的多个触发器共用计数（「上述所有效果可触发6次」跨条件分支）
         caps = {k: v for k, v in limit.items() if k in ("per_battle", "per_round")} if isinstance(limit, dict) else {}
-        ok = (isinstance(limit, dict) and caps and set(limit) <= {"per_battle", "per_round", "group"}
+        ok = (isinstance(limit, dict) and caps and set(limit) <= {"per_battle", "per_round", "group", "per_actor"}
               and all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in caps.values())
+              and ("per_actor" not in limit or limit["per_actor"] is True)
               and (isinstance(limit.get("group"), str) and limit["group"] if "group" in limit else True))
         if not ok:
-            raise PluginError("%s：limit 应为 {per_battle: 正整数, per_round: 正整数, group: 名称}（次数至少一项）"
+            raise PluginError("%s：limit 应为 per_battle/per_round 正整数，per_actor 只能与次数上限同写且为 true"
                               % where)
     return {"when": t["when"], "if": dict(cond), "target": target, "filter": dict(filt), "do": effects,
             "limit": dict(limit) if limit else None}
@@ -283,6 +305,15 @@ def matches(cond, ctx, report_unsupported=None):
             if (dead >= want) != (key == "team.dead_count_gte"):
                 return False
             continue
+        if key == "team.resource_between":
+            engine = ctx.get("engine")
+            if engine is None:
+                return False
+            resource = engine.resources.get(ctx["team"], {}).get(want["name"], {})
+            value = resource.get("value", 0)
+            if not want["min"] <= value <= want["max"]:
+                return False
+            continue
         if key == "owner.resist_power_gte":      # 当前剩余的抵抗之力（开战时即面板值）
             owner, engine = ctx.get("owner"), ctx.get("engine")
             if owner is None or engine is None or engine.powers.get((owner.uid, "抵抗之力"), 0) < want:
@@ -318,6 +349,12 @@ def matches(cond, ctx, report_unsupported=None):
             if owner is None or not owner.alive or base is None or owner.hp + owner.shield < want * base:
                 return False
             continue
+        if key == "owner.hp_shield_base_lt":
+            owner, engine = ctx.get("owner"), ctx.get("engine")
+            base = engine.known_base_hp(owner.uid) if owner is not None and engine is not None else None
+            if owner is None or not owner.alive or base is None or owner.hp + owner.shield >= want * base:
+                return False
+            continue
         if key == "target.alive":                # 事件目标此刻是否存活（「攻击后，若目标存活」）
             target = ctx.get("target")
             if target is None or bool(target.alive) != want:
@@ -334,6 +371,11 @@ def matches(cond, ctx, report_unsupported=None):
                 return False
             element = actor.element
             if element not in GOD_ELEMENTS or engine.round_element_ults.get((actor.team, element), 0) != 1:
+                return False
+            continue
+        if key == "actor.first_action_round":
+            actor, counters = ctx.get("actor"), ctx.get("unit_counters")
+            if actor is None or counters is None or counters.get((actor.uid, "本大回合出手次数"), 0) != 1:
                 return False
             continue
         if key == "target.restrained":
@@ -457,17 +499,19 @@ def matches(cond, ctx, report_unsupported=None):
             if who is None or want != (who.alive and who.hp >= who.max_hp):
                 return False
             continue
-        if key in ("target.base_job_in", "target.base_job_not_in"):
-            target = ctx.get("target")
+        if key in ("target.base_job_in", "target.base_job_not_in", "actor.base_job_in"):
+            target = ctx.get("actor") if key == "actor.base_job_in" else ctx.get("target")
             job = base_job(target.spec.get("job")) if target is not None else None
             if job is None:
                 if report_unsupported is not None:
-                    report_unsupported("target.base_job", target, "事件目标的基础职业无法识别")
+                    condition = "actor.base_job_in" if key == "actor.base_job_in" else "target.base_job"
+                    subject = "事件行动者" if key == "actor.base_job_in" else "事件目标"
+                    report_unsupported(condition, target, "%s的基础职业无法识别" % subject)
                 return False
-            if (job in want) != (key == "target.base_job_in"):
+            if (job in want) != (key != "target.base_job_not_in"):
                 return False
             continue
-        if key in ("owner.status", "owner.no_status", "target.status"):
+        if key in ("owner.status", "owner.no_status", "target.status", "actor.status"):
             who = ctx.get(key.split(".", 1)[0])
             statuses = ctx.get("statuses")
             if who is None or statuses is None:
@@ -619,6 +663,35 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif selector == "敌阵气势最高1位":           # 并列按格子、uid
         alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
         picked = sorted(alive, key=lambda u: (-u.vigour, u.slot, u.uid))[:1]
+    elif selector in ("己阵神平衡或神盾通灵师", "己阵神攻或神速通灵师"):
+        owner = ctx.get("owner")
+        allowed = ("神平衡", "神盾") if selector == "己阵神平衡或神盾通灵师" else ("神攻", "神速")
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if u.team == ctx["team"] and u.alive
+             and isinstance(u.spec.get("psychic"), dict) and bool(u.spec["psychic"])
+             and base_job(u.spec.get("job")) in allowed), key=lambda u: (u.slot, u.uid))
+    elif selector in ("己阵其他存活极限战斗力最低1位", "己阵其他存活极限战斗力最高1位"):
+        actor = ctx.get("actor")
+        excluded = actor.uid if actor is not None else getattr(ctx.get("owner"), "uid", None)
+        candidates = [u for u in units.values() if u.team == ctx["team"] and u.alive and u.uid != excluded]
+
+        def power(u):
+            value = u.spec.get("power_max")
+            return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+        reverse = selector.endswith("最高1位")
+        picked = sorted(candidates, key=lambda u: ((-power(u) if reverse else power(u)), u.slot, u.uid))[:1]
+    elif selector == "敌阵极限战斗力最高神攻或神速优先":
+        if ctx.get("owner") is None:
+            picked = []
+        else:
+            candidates = [u for u in units.values() if u.team != ctx["team"] and u.alive]
+            preferred = [u for u in candidates if base_job(u.spec.get("job")) in ("神攻", "神速")]
+            pool = preferred or candidates
+
+            def power(u):
+                value = u.spec.get("power_max")
+                return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+            picked = sorted(pool, key=lambda u: (-power(u), u.slot, u.uid))[:1]
     elif selector == "己阵气势最高神攻":
         alive = [u for u in units.values() if u.team == ctx["team"] and u.alive
                  and base_job(u.spec.get("job")) == "神攻"]

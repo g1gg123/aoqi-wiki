@@ -30,7 +30,9 @@ for _jiu_base in (5327, 5328, 5330, 5332, 5334, 5336, 5340, 5349,
                   5700, 6710, 7301, 7302, 7315, 7319):
     SPIRIT_PLUGINS[_jiu_base] = [("精灵:5327:究", "天命：攻击前与受到攻击前，变为克制目标的属性")]
 # 本体 7319（[灵初]血弑残阳·究）：第 4 条天命「通灵后，恢复…」由 clauses.py 的「通灵」时机 + [暴击率提升] 翻译，
-# 见 tests/sim/test_psychic.py；这里保留列表结构，同一本体可挂多个精灵插件（追加即可）。
+# 完整出手克制倍率降魂由精灵插件实现；两项只追加到究本体，不影响同名天命的其他本体。
+SPIRIT_PLUGINS[7319].append(
+    ("精灵:7319:克制降魂", "完整出手后，每造成200%属性克制的攻击伤害，就降低敌阵1点通灵之魂"))
 # 本体 7390（[灵初]奥秘栖心·小亚咪）：超杀出手前的[疗愈衰减·45%]实测一次挂两份（见插件说明）
 SPIRIT_PLUGINS[7390] = [("精灵:7390:小亚咪", "出手前，令目标获得[疗愈衰减·45%]")]
 SPIRIT_PLUGINS[6764] = [
@@ -46,7 +48,6 @@ SPIRIT_PLUGINS[6645] = [
     ("精灵:6645:御界次元", "连续出手3次")]
 SPIRIT_PLUGINS[7170] = [
     ("精灵:7170:超星龙息", "若自身有[龙尊权能]状态，则额外获得1次[超星龙息]")]
-# 7403 超杀里的[虚构神域]未建模，见插件说明
 SPIRIT_PLUGINS[7403] = [
     ("精灵:7403:奈非利塔", "出手后，若自身有[龙尊权能]状态，则获得自身200%基础生命值上限的灵盾值、400点[格挡之力]、"
                         "获得[集中·全体]（自身灵盾值归0时移除），并令己阵获得[虚构神域]（上述所有效果可触发3次）"),
@@ -54,6 +55,27 @@ SPIRIT_PLUGINS[7403] = [
                         "且前3个大回合开始前，获得自身200%基础生命上限的灵盾值")]
 for _wozibuxiu in (6576, 6581, 6586, 6591):
     SPIRIT_PLUGINS[_wozibuxiu] = [("精灵:6576:我自不休", "出手前，若自身有[龙尊权能]状态，则变为克制首位攻击目标的属性")]
+    SPIRIT_PLUGINS[_wozibuxiu].append(("精灵:6576:气运纵横", "进入战斗时，获得[气运纵横]"))
+SPIRIT_PLUGINS[6586].append((
+    "精灵:6586:命运辅助",
+    "出手后，令己阵神平衡或神盾的神通灵师获得自身100%基础生命值上限的灵盾值，"
+    "令己阵神攻或神速的神通灵师获得[全伤提升·6600]（持续1次完整出手）"))
+# 7237 天刑圣裁·龙尊：超杀特殊条件与天命拆分出的三条圣裁灵力子句。
+SPIRIT_PLUGINS[7237] = [
+    ("精灵:7237:圣裁灵力", "若自身有[龙尊权能]状态且己阵拥有的[圣裁灵力]大于等于6点，则令极限战斗力最高的1位其他存活精灵获得1次[连携]与1次[回气储备]"),
+    ("精灵:7237:圣裁灵力", "进入战斗时，若自身有[龙尊权能]状态，则令己阵使用的所有精灵获得以下效果：\n"
+                        "每个大回合首次出手后，获得1点[圣裁灵力]，然后根据己阵拥有[圣裁灵力]的点数触发效果：\n"
+                        "拥有1~4点：获得2点通灵之魂"),
+    ("精灵:7237:圣裁灵力", "拥有5~6点：令极限战斗力最低的1位其他存活精灵获得1次[连携]"),
+    ("精灵:7237:圣裁灵力", "（[圣裁灵力]点数将在每个大回合开始时清空）")]
+# 7545/7546 圣意解神：超杀的专属片段交插件，其余死亡复生交子句翻译器。
+_jieshen_ultimate = "若自身有[龙尊权能]状态，则额外获得[二段连击]并吸收敌阵3点通灵之魂"
+_jieshen_legend = ("进入战斗时，若自身有[龙尊权能]状态，则令自身获得[隐身]（持续3个大回合）与[解神掌控]，"
+                    "令敌阵极限战斗力最高1位神攻或神速精灵（若没有神攻或神速精灵则选择其他职业）获得[解神印记]")
+for _jieshen_base in (7545, 7546):
+    SPIRIT_PLUGINS[_jieshen_base] = [
+        ("精灵:7545:解神", _jieshen_ultimate),
+        ("精灵:7545:解神", _jieshen_legend)]
 # 本体 7573（[灵初]终湮魔誓·路因加德）：开战条件「己阵使用了另一只灵初路因加德」与「恢复生命值后」时机
 SPIRIT_PLUGINS[7573] = [
     ("精灵:7573:路因加德", "进入战斗时，若己阵使用了灵初路因加德，则获得以下效果：\n"
@@ -261,6 +283,8 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     elif spirit_plugins and base_race != _LOVE_BASE:
         # 有专属插件又没有专属处理器的本体：按本体挂插件，覆盖的原文在 take() 里不再进未建模清单
         for spirit_id, _original in spirit_plugins:
+            if spirit_id == "精灵:7319:克制降魂":
+                continue                  # 只在实际出现克制降魂子句时附加，避免究的通灵子句混挂该效果
             _attach(unit, spirit_id)
 
     def take(label, source, n, clause, translation_clause=None):
@@ -282,7 +306,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     return
                 if original in clause:
                     _attach(unit, spirit_id)
-                    clause = clause.replace(original, "", 1)
+                    clause = clause.replace(original, "", 1).strip("，,；; ")
                     break
             pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
             plugin, rest = translate_partial(clause, source, pid)

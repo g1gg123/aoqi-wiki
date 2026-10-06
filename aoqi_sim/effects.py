@@ -31,7 +31,9 @@ IMPLEMENTED = {
     "随机增伤": {"min": "number", "max": "number"},
     "条件修正": {"key": "mod_key", "value": "number", "when?": "when", "unique?": "str", "zone?": "str"},
     "改气势": {"value": "number", "cost?": "cost"},
-    "改阵营资源": {"resource": "str", "value": "number", "side": "side"},
+    "改阵营资源": {"resource": "str", "value": "number", "side": "side", "set?": "bool"},
+    "吸收": {"what": "str", "max": "number"},
+    "按克制倍率降魂": {"per": "number"},
     "百分比伤害": {"multiplier": "number"},
     "毁灭伤害": {"value?": "number", "rate?": "number"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
@@ -50,7 +52,7 @@ IMPLEMENTED = {
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
                 "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升",
-                "消耗状态", "变为克制属性"}
+                "消耗状态", "变为克制属性", "吸收"}
 PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携", "连续出手")   # 连续出手：times 为总出手次数（含本次）
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
@@ -100,12 +102,18 @@ def validate_effect(d, where, declared=()):
     if name in ("加灵盾", "回血") and ("value" in d) == ("base_hp_rate" in d):
         raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
     if name in ("加灵盾", "回血") and "base" in d:
-        if d["base"] != "owner":
-            raise PluginError("%s：积木 %s 的 base 只支持 owner" % (where, name))
+        if d["base"] not in ("owner", "actor"):
+            raise PluginError("%s：积木 %s 的 base 只支持 owner 或 actor" % (where, name))
         if "base_hp_rate" not in d:
-            raise PluginError("%s：积木 %s 的 base=owner 只能与 base_hp_rate 一起使用" % (where, name))
+            raise PluginError("%s：积木 %s 的 base 只能与 base_hp_rate 一起使用" % (where, name))
         if "value" in d:
-            raise PluginError("%s：积木 %s 的 base=owner 不能与 value 同时出现" % (where, name))
+            raise PluginError("%s：积木 %s 的 base 不能与 value 同时出现" % (where, name))
+    if name == "吸收" and d.get("what") not in ("暴击率", "格挡之力"):
+        raise PluginError("%s：吸收的 what 只支持暴击率或格挡之力" % where)
+    if name == "吸收" and not _is_ref(d.get("max")) and d["max"] <= 0:
+        raise PluginError("%s：吸收的 max 应为正数" % where)
+    if name == "按克制倍率降魂" and not _is_ref(d.get("per")) and d["per"] <= 0:
+        raise PluginError("%s：按克制倍率降魂的 per 应为正数" % where)
     if name == "加状态" and d.get("name") == "疗愈衰减":
         params = d.get("params")
         if not isinstance(params, dict) or "value" not in params:
@@ -246,7 +254,33 @@ def apply_effect(engine, effect, targets, ctx, source):
             engine.change_vigour(uid, effect["value"], source)
     elif name == "改阵营资源":
         team = ctx["team"] if effect["side"] == "己阵" else 1 - ctx["team"]
-        engine.change_resource(team, effect["resource"], effect["value"], source)
+        delta = effect["value"]
+        if effect.get("set"):
+            before = engine.resources.get(team, {}).get(effect["resource"], {}).get("value", 0)
+            delta -= before
+        engine.change_resource(team, effect["resource"], delta, source)
+    elif name == "吸收":
+        owner = ctx.get("owner")
+        if owner is None:
+            engine.unsupported("场景插件的吸收效果没有持有者", source)
+            return
+        for uid in targets:
+            target = engine.units[uid]
+            if effect["what"] == "暴击率":
+                current = (target.panel.get("暴击率") or 0) + target.mod("暴击率")
+                amount = min(effect["max"], max(0, current))
+                if amount:
+                    engine.add_bonus(uid, "暴击率", -amount, "flat", source)
+                    engine.add_bonus(owner.uid, "暴击率", amount, "flat", source)
+            else:
+                amount = min(effect["max"], engine.counter(uid, "格挡之力"))
+                if amount:
+                    engine.add_counter(uid, "格挡之力", -amount, source)
+                    engine.add_counter(owner.uid, "格挡之力", amount, source)
+    elif name == "按克制倍率降魂":
+        value = math.floor(engine.current_restrained_multiplier / effect["per"])
+        if value > 0:
+            engine.change_resource(1 - ctx["team"], "通灵之魂", -value, source)
     elif name in ("百分比伤害", "毁灭伤害"):
         owner = ctx.get("owner")
         if owner is None:
@@ -305,17 +339,21 @@ def apply_effect(engine, effect, targets, ctx, source):
             if "value" in effect:
                 amount = effect["value"]
             else:
-                owner_based = effect.get("base") == "owner"
                 base_uid = uid
-                if owner_based:
-                    owner = ctx.get("owner")
-                    if owner is None:
-                        engine.unsupported("插件效果来源缺少单位（owner），无法计算%s" % name, source)
+                based_on = effect.get("base")
+                if based_on is not None:
+                    base_unit = ctx.get(based_on)
+                    if base_unit is None:
+                        if based_on == "owner":
+                            message = "插件效果来源缺少单位（owner），无法计算%s" % name
+                        else:
+                            message = "插件效果缺少单位（%s），无法计算%s" % (based_on, name)
+                        engine.unsupported(message, source)
                         continue
-                    base_uid = owner.uid
+                    base_uid = base_unit.uid
                 base = engine.known_base_hp(base_uid)
                 if base is None:
-                    if owner_based:
+                    if based_on is not None:
                         engine.unsupported("效果来源 %s 没有基础生命值上限，无法计算%s" % (base_uid, name), source)
                     else:                    # 没有面板：开战生命上限含关卡加成，不能当基础生命
                         engine.unsupported("%s 没有基础生命值上限（无面板），无法计算%s" % (uid, name), source)
