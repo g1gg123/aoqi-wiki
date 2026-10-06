@@ -173,12 +173,13 @@ def test_first_element_ult_round_condition_counts_per_element():
 
 # ---- 选择器 ----
 
-def test_row_and_column_cross_selector_excludes_self():
+def test_row_and_column_cross_selector_includes_self():
     units = [make_unit(0, n, slot) for n, slot in ((1, 4), (2, 1), (3, 3), (4, 0), (5, 7))] + [make_unit(1, 9, 0)]
     eng = _engine(units)
     ctx = {"owner": eng.units["0:1"], "team": 0}
     # slot 4：横排 1（slot 1、7）、纵深 1（slot 3）
-    assert select("己阵同横排和同纵列", {}, ctx, eng.units) == ["0:2", "0:3", "0:5"]   # trial-27 C1：不含自身
+    # 含自身（试用 ledi-vs-vspl：乐蒂两次超杀后自己复活两次）
+    assert select("己阵同横排和同纵列", {}, ctx, eng.units) == ["0:2", "0:3", "0:1", "0:5"]
 
 
 def test_highest_vigour_attacker_and_preferred_attacker_power_selectors():

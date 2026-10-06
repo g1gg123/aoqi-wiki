@@ -582,10 +582,11 @@ def select(selector, filt, ctx, units, allow_dead=()):
             chosen = _row_position(in_row, selector == "敌阵同横排首位")
             picked = [] if chosen is None else [chosen]
     elif selector == "己阵同横排和同纵列":
-        # 与自身同横排（slot % 3）或同纵列（slot // 3）的其他己阵单位，不含自身（精灵试用 trial-27 C1 乐蒂超杀）
+        # 与自身同横排（slot % 3）或同纵列（slot // 3）的己阵单位，含自身。精灵试用 ledi-vs-vspl：乐蒂两次超杀
+        # 后自己复活两次、同横排尼莫妮也复活两次，都回乐蒂生命 × 40%；给自己的那份不出现在超杀 trl 里（trial-27 C1 因此误判过）
         owner = ctx.get("owner")
         picked = [] if owner is None else sorted(
-            (u for u in units.values() if u.team == owner.team and u.uid != owner.uid
+            (u for u in units.values() if u.team == owner.team
              and (u.slot % 3 == owner.slot % 3 or u.slot // 3 == owner.slot // 3)), key=lambda u: (u.slot, u.uid))
     elif selector == "己阵气势最高神攻":
         alive = [u for u in units.values() if u.team == ctx["team"] and u.alive
