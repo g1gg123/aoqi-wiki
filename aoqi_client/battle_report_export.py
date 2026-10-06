@@ -34,6 +34,25 @@ def render_log(result):
                       "初始单位：%d；行动记录：%d" %
                       (len(battle["fighters"]), len(battle["actions"])),
                       "记录类型统计：%r" % battle.get("action_counts", {})])
+        for player in battle.get("players", []):
+            lines.append("  队 %r / 玩家 %r：英雄技 %r；阵型 %r / 等级 %r" %
+                         (player["team_id"], player["player_name"], player["hero_skill_id"],
+                          player["formation_id"], player["formation_level"]))
+        summary = battle.get("final_state")
+        if summary is not None:
+            lines.append("末尾状态（各单位最近报告值；不是活动计分）：")
+            lines.append("  抓包完整性 %r；最后行动覆盖全部生命 %r" %
+                         (summary["capture_complete"], summary["final_snapshot_covers_all"]))
+            for team in summary["teams"]:
+                lines.append("  队 %r：存活 %d；死亡 %d；待入场 %d；未知 %d" %
+                             (team["team_id"], team["alive_count"], team["dead_count"],
+                              team["awaiting_entry_count"], team["unknown_count"]))
+            for warning in summary["warnings"]:
+                lines.append("  提示：%s" % warning)
+            for fighter in summary["fighters"]:
+                lines.append("  单位 %r / 队 %r / 玩家 %r：生命 %r；%s；最近生命记录 #%d" %
+                             (fighter["fighter_id"], fighter["team_id"], fighter["player_name"],
+                              fighter["hp"], fighter["status"], fighter["last_action_index"]))
         for f in battle["fighters"]:
             lines.append("  初始：队 %r / 玩家 %r / 单位 %r / raceId %r / 生命 %r/%r / 气势 %r / 坐标 %r" %
                          (f["team_id"], f["player_name"], f["fighter_id"], f["race_id"],

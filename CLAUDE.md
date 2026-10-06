@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `capture_battle_main.py`：被动采集一场战斗（需要管理员权限），用户在游戏里打完后按回车停止，抓包保存到 `capture/`。
 - `battle_report_main.py`：从抓包或 JSON 中找出服务器战报，输出 `battle-inspection.json` 和 `battle-log.txt`（默认目录 `output/battle/`）。这只是字段映射与诊断，还不是对战模拟器。
 
-对战模拟器的规划见 `docs/superpowers/plans/2026-10-01-battle-simulator-roadmap.md`，调查数据与真实样本笔记在 `docs/research/`。每方最多 9 只精灵，上阵数量按场景区分：PVE 我方常见 6+1、敌方 8–9 只；排位与经典竞技场 6+1；传奇竞技场 5+1。
+对战模拟器的规划见 `docs/superpowers/plans/2026-10-01-battle-simulator-roadmap.md`，调查数据与真实样本笔记在 `docs/research/`。上阵数量按场景区分：PVE 我方常见 6+1，敌方按实际关卡与战报处理，不设数量校验；排位与经典竞技场 6+1；传奇竞技场 5+1。PVE 敌方登场数量不是异常或阻塞项。
 
 代码注释、日志和报错信息一律使用简体中文。代码需兼容 **Python 3.8**：不用 `list[int]` 这类运行时泛型注解，不用 `match` 语句，不用 `str.removeprefix`。
 
@@ -53,6 +53,7 @@ python battle_report_main.py --pcap capture/roster-日期-时间.pcapng --out ou
 - `battle_report.py`：在下行消息中递归查找同时含 `or`、`fr` 的对象（常包在 `br` 里，也可能在活动专用命令中，例如首份样本的 `1019_1_0`），不按命令白名单筛选。按客户端 `BattleResult` 的读取路径映射初始单位（`or.team[].players[].cts[]`）和行动记录（`fr[].rl[]`）：`orrt=2` 是虚拟代表事件，不能算作精灵出手；`cn/tn.rl[].t` 的变化类型取自官方 `SkillNumUnitType` 常量。只支持 `ver=1`，其他版本只保留原始数据。所有映射结果都标为 `client_mapped_unverified`，`simulation_ready` 一律为 false。
 - 完整性检查与 roster 相同：pcapng 块损坏、包被截短、TCP 缺口、帧截断、AMF3 解码失败都会把状态标为 `incomplete_capture`。已找到的战报仍保留供诊断，但不能当作完整战报使用。
 - `battle_report_export.py`：原始字段完整保留，二进制值转为 base64；JSON 和日志都先生成再写临时文件后替换，失败时不覆盖旧结果。
+- `battle_summary.py`：按队伍、玩家名、单位 ID 跟踪最后报告的生命与气势，汇总存活、死亡、待入场与未知；用 SUMMON 和真实出手保留入场证据。缺失生命沿用前值，非法/显式空的新生命转未知。末尾状态与关卡计分分开，抓包不完整时标注，不推算活动累计存活分数。
 
 **导出**：`export.py`（灵初）和 `roster_export.py`（roster）共用 `_fill_sheet` 和 `_safe`。`_safe` 用于清除 Excel 不接受的控制字符。
 

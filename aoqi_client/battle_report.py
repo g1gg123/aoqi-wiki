@@ -5,6 +5,7 @@ import struct
 from aoqi_client.amf3 import Amf3Error, decode
 from aoqi_client.gamemsg import iter_frames
 from aoqi_client.pcap import BYTE_ORDER_MAGIC, PcapError, SHB, server_streams
+from aoqi_client.battle_summary import summarize_state
 
 
 def _walk(value, path="$", seen=None):
@@ -55,7 +56,7 @@ def _changes(numbers, path):
 
 def _mapped(raw, path):
     """按客户端读取路径映射字段，保留原值，不推算伤害或行动规则。"""
-    fighters, actions = [], []
+    fighters, actions, players = [], [], []
     initial = _object(raw["or"], path + "/or")
     teams = _array(initial.get("team"), path + "/or/team")
     for ti, team in enumerate(teams):
@@ -64,6 +65,9 @@ def _mapped(raw, path):
         for pi, player in enumerate(_array(team.get("players"), tp + "/players")):
             pp = "%s/players/%d" % (tp, pi)
             player = _object(player, pp)
+            players.append({"path": pp, "team_id": team.get("id"),
+                            "player_name": player.get("name"), "hero_skill_id": player.get("hs"),
+                            "formation_id": player.get("fm"), "formation_level": player.get("fl")})
             for fi, fighter in enumerate(_array(player.get("cts"), pp + "/cts")):
                 fp = "%s/cts/%d" % (pp, fi)
                 fighter = _object(fighter, fp)
@@ -112,7 +116,7 @@ def _mapped(raw, path):
                 "reported_round_number": action.get("csn"),
                 "reported_player_round_number": action.get("pr"),
                 "targets": targets, "changes": changes, "raw": action})
-    return fighters, actions
+    return fighters, actions, players
 
 
 def inspect_messages(messages):
@@ -128,7 +132,8 @@ def inspect_messages(messages):
             battle = {"message_index": message_index, "command": command, "path": path,
                       "battle_id": raw.get("bi"), "version": raw.get("ver"),
                       "reported_winner": raw.get("win"), "raw": raw,
-                      "fighters": [], "actions": [], "action_counts": {}, "simulation_ready": False,
+                      "fighters": [], "actions": [], "players": [], "final_state": None,
+                      "action_counts": {}, "simulation_ready": False,
                       "limitations": ["尚未验证真实战斗的完整语义",
                                       "尚未补齐双方面板、按场景的上阵规则及契约关系"]}
             if type(raw.get("ver")) is not int or raw["ver"] != 1:
@@ -137,8 +142,9 @@ def inspect_messages(messages):
                                 (message_index, path, raw.get("ver")))
             else:
                 try:
-                    battle["fighters"], battle["actions"] = _mapped(raw, path)
+                    battle["fighters"], battle["actions"], battle["players"] = _mapped(raw, path)
                     battle["action_counts"] = dict(Counter(a["kind"] for a in battle["actions"]))
+                    battle["final_state"] = summarize_state(battle["fighters"], battle["actions"])
                     battle["protocol_status"] = "client_mapped_unverified"
                 except ValueError as e:
                     battle["protocol_status"] = "invalid_structure"
@@ -194,6 +200,9 @@ def inspect_streams(streams):
         result["warnings"].append("其它帧标志尚未解析；没有发现战报不等于流量中绝无战斗信息")
     result["status"] = ("incomplete_capture" if not result["capture_complete"] else
                         "found" if result["battles"] else "not_found")
+    for battle in result["battles"]:
+        if battle.get("final_state") is not None:
+            battle["final_state"]["capture_complete"] = result["capture_complete"]
     return result
 
 
@@ -236,4 +245,7 @@ def inspect_pcap(data, port=8000):
         result["status"] = "incomplete_capture"
     if not streams:
         result["warnings"].append("没有找到端口 %d 的下行流，请确认实际连接端口" % port)
+    for battle in result["battles"]:
+        if battle.get("final_state") is not None:
+            battle["final_state"]["capture_complete"] = result["capture_complete"]
     return result
