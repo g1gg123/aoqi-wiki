@@ -582,24 +582,25 @@ def select(selector, filt, ctx, units, allow_dead=()):
             chosen = _row_position(in_row, selector == "敌阵同横排首位")
             picked = [] if chosen is None else [chosen]
     elif selector == "己阵同横排和同纵列":
-        # 与自身同横排（slot % 3）或同纵列（slot // 3）的己阵单位，含自身（是否含自身待验证）
+        # 与自身同横排（slot % 3）或同纵列（slot // 3）的其他己阵单位，不含自身（精灵试用 trial-27 C1 乐蒂超杀）
         owner = ctx.get("owner")
         picked = [] if owner is None else sorted(
-            (u for u in units.values() if u.team == owner.team
+            (u for u in units.values() if u.team == owner.team and u.uid != owner.uid
              and (u.slot % 3 == owner.slot % 3 or u.slot // 3 == owner.slot // 3)), key=lambda u: (u.slot, u.uid))
     elif selector == "己阵气势最高神攻":
         alive = [u for u in units.values() if u.team == ctx["team"] and u.alive
                  and base_job(u.spec.get("job")) == "神攻"]
         picked = sorted(alive, key=lambda u: (-u.vigour, u.slot, u.uid))[:1]
     elif selector == "己阵优先神攻极限战斗力最高1位":
-        # 优先存活神攻；没有神攻时在其他存活精灵中选。缺极限战斗力的按 0 计、再按格子（待验证）
-        alive = [u for u in units.values() if u.team == ctx["team"] and u.alive]
-        attackers = [u for u in alive if base_job(u.spec.get("job")) == "神攻"]
+        # 只在存活神攻里选；没有神攻时不选任何人（精灵试用 trial-27 B1：极与阿瑞斯都不是神攻，
+        # 阿瑞斯超杀后谁也没获得[连携储备]）。缺极限战斗力的按 0 计、再按格子（待验证）
+        attackers = [u for u in units.values() if u.team == ctx["team"] and u.alive
+                     and base_job(u.spec.get("job")) == "神攻"]
 
         def power(u):
             value = u.spec.get("power_max")
             return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
-        picked = sorted(attackers or alive, key=lambda u: (-power(u), u.slot, u.uid))[:1]
+        picked = sorted(attackers, key=lambda u: (-power(u), u.slot, u.uid))[:1]
     elif selector == "自身及契约精灵":
         owner = ctx.get("owner")
         picked = [] if owner is None else [owner] + sorted(

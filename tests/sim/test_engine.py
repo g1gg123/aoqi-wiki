@@ -700,6 +700,7 @@ def test_combo_link_cap_four_per_turn():
 
 def test_combo_link_self_trigger_waits_for_owner():
     eng = _eng([make_unit(0, 1, 0), make_unit(0, 2, 1), make_unit(1, 9, 0, hp=10 ** 7)])
+    eng.rules["combo_trigger"] = "self"              # 默认已改为 ally（trial-27），这里专测 self
     eng.begin()
     eng.begin_round(1)
     eng.grant_extra_action("0:2", "连携", "t")

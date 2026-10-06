@@ -344,7 +344,7 @@ def test_queue_empty_take_turn_resets_extra():
 
 
 def test_combo_trigger_rule_choices():
-    assert merge_rules({})["combo_trigger"] == "self"
+    assert merge_rules({})["combo_trigger"] == "ally"
     assert merge_rules({"combo_trigger": "ally"})["combo_trigger"] == "ally"
     with pytest.raises(InputError):
         merge_rules({"combo_trigger": "x"})

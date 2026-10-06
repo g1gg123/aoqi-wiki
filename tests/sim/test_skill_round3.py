@@ -173,12 +173,12 @@ def test_first_element_ult_round_condition_counts_per_element():
 
 # ---- 选择器 ----
 
-def test_row_and_column_cross_selector_includes_self():
+def test_row_and_column_cross_selector_excludes_self():
     units = [make_unit(0, n, slot) for n, slot in ((1, 4), (2, 1), (3, 3), (4, 0), (5, 7))] + [make_unit(1, 9, 0)]
     eng = _engine(units)
     ctx = {"owner": eng.units["0:1"], "team": 0}
     # slot 4：横排 1（slot 1、7）、纵深 1（slot 3）
-    assert select("己阵同横排和同纵列", {}, ctx, eng.units) == ["0:2", "0:3", "0:1", "0:5"]
+    assert select("己阵同横排和同纵列", {}, ctx, eng.units) == ["0:2", "0:3", "0:5"]   # trial-27 C1：不含自身
 
 
 def test_highest_vigour_attacker_and_preferred_attacker_power_selectors():
@@ -191,8 +191,8 @@ def test_highest_vigour_attacker_and_preferred_attacker_power_selectors():
     ctx = {"owner": eng.units["0:3"], "team": 0}
     assert select("己阵气势最高神攻", {}, ctx, eng.units) == ["0:1"]
     assert select("己阵优先神攻极限战斗力最高1位", {}, ctx, eng.units) == ["0:2"]
-    eng.units["0:1"].alive = eng.units["0:2"].alive = False   # 没有存活神攻：在其他存活精灵中选
-    assert select("己阵优先神攻极限战斗力最高1位", {}, ctx, eng.units) == ["0:3"]
+    eng.units["0:1"].alive = eng.units["0:2"].alive = False   # 没有存活神攻：谁也不选（trial-27 B1）
+    assert select("己阵优先神攻极限战斗力最高1位", {}, ctx, eng.units) == []
     assert select("己阵气势最高神攻", {}, ctx, eng.units) == []
 
 
@@ -335,7 +335,8 @@ def test_ledi_song_points_grant_link_at_three_and_reserve_at_six():
 
 def test_ares_7397_legend_shield_limit_and_ult_support():
     ares = make_unit(0, 1, 0, hp=4000, job=24)
-    plugins = _with_spirit("精灵:7397:阿瑞斯", ares)
+    plugins = {pid: SPIRITS[pid] for pid in ("精灵:7397:圣盾形态", "精灵:7397:阿瑞斯")}
+    ares["plugins"] = ["精灵:7397:圣盾形态", "精灵:7397:阿瑞斯"]   # 与装配顺序一致：圣盾辅助先于天命变身
     mate = make_unit(0, 2, 1, hp=1000, job=22, power_max=30000)
     eng = _engine([ares, mate, make_unit(1, 9, 0, hp=10 ** 9)], plugins)
     eng.begin()
@@ -368,7 +369,8 @@ def test_inherit_contract_copies_skills_and_legend_but_not_progression():
     from aoqi_sim.inputs import _inherit_contract
     ji, ares = _ji_units()
     ji["plugins"] = ["精灵:7532:极", "词条:灵初被动"]
-    ares["plugins"] = ["星神:天煞孤星", "精灵:7397:阿瑞斯", "词条:灵初被动", {"id": "词条:受伤降低", "params": {"value": 0.4}}]
+    ares["plugins"] = ["星神:天煞孤星", "精灵:7397:圣盾形态", "精灵:7397:阿瑞斯", "词条:灵初被动",
+                       {"id": "词条:受伤降低", "params": {"value": 0.4}}]   # 圣盾辅助不继承（trial-27 B1/A1）
     library = load_dir(os.path.join(ROOT, "plugins"))
     out = {"0:1": {"entries": []}, "0:2": {"entries": []}}
     _inherit_contract(ji, [ji, ares], library, out)

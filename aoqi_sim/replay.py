@@ -9,7 +9,6 @@ from collections import Counter
 
 from .engine import Engine
 from .model import uid_of
-from .rules.target import pick_single
 
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
@@ -541,8 +540,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         elif len(hits) != 1:
             checks["target"].skip("非单一伤害目标")
         else:
-            enemies = [(e.uid, e.slot) for e in eng.units.values() if e.team != u.team and e.alive]
-            pred = pick_single(u.slot, enemies)
+            pred = eng.pick_target(u, skill, report=False)   # 与独立运行同一口径：集中、隐身、技能选目标规则
             checks["target"].check(pred == hits[0]["uid"], ctx, hits[0]["uid"], pred)
         log_start = len(eng.log)
         executed = u.alive

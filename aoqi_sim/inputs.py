@@ -8,7 +8,7 @@ import re
 from aoqi_client.formation_code import build_slots, decode, pets_by_base, race_info
 from aoqi_client.panel import PanelError, progression_props, template_key
 
-from .assemble import INHERIT_CONTRACT, assemble_unit
+from .assemble import INHERIT_CONTRACT, INHERIT_SKIP, assemble_unit
 from .psychic_runtime import psychic_gaps
 from .damage import skill_multiplier
 from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
@@ -256,7 +256,7 @@ def _inherit_contract(unit, units, library, out):
     for item in contract.get("plugins") or []:
         pid = item if isinstance(item, str) else item["id"]
         # 只继承技能与天命：词条、子句翻译、精灵插件；星神/元魂/星轮/元素技是契约自己的养成与阵容效果
-        if pid == "词条:灵初被动" or not pid.startswith(_INHERITED_PREFIXES):
+        if pid == "词条:灵初被动" or pid in INHERIT_SKIP or not pid.startswith(_INHERITED_PREFIXES):
             continue
         body = item.get("plugin") if isinstance(item, dict) else None
         if body is None:
@@ -535,6 +535,28 @@ def _vigour(unit):
     return (unit.get("initial") or {}).get("vigour") or 0
 
 
+def _summon_records(battle, fighters_by_team):
+    """战报里的召唤记录 → [(召唤者 uid, 被召唤单位)]。
+
+    变化类型 t=3 是官方 SkillNumUnitType 的 summon：记在召唤者的 tn.rl 里，ci 是被召唤单位 ID
+    （精灵试用 trial-27 B1：极 3375 的开战代表事件带 {t: 3, ci: 3361}，3361 即契约阿瑞斯）。
+    """
+    out = []
+    for frame in ((battle.get("raw") or {}).get("fr") or []):
+        for record in frame.get("rl") or []:
+            for entry in (record.get("trl") or []) + (record.get("prl") or []):
+                holder = entry.get("tci", entry.get("tti"))
+                for change in (entry.get("tn") or {}).get("rl") or []:
+                    if not isinstance(change, dict) or change.get("t") != 3 or change.get("ci") is None:
+                        continue
+                    for team in (0, 1):
+                        owner = fighters_by_team.get((team, str(_first_int(holder))))
+                        contract = fighters_by_team.get((team, str(_first_int(change["ci"]))))
+                        if owner is not None and contract is not None:
+                            out.append((owner["uid"], contract))
+    return out
+
+
 def _infer_relations(units, warnings):
     """未明确关联的同格单位按起始气势推断主体，其余归为神使。
 
@@ -786,6 +808,10 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             continue
         contract["relation"] = {"kind": "契约", "owner": owner["uid"]}
         contracts.append({"owner": owner["uid"], "contract": contract["uid"]})
+    for owner_uid, contract in _summon_records(battle, fighters_by_team):
+        if contract.get("relation") is None:      # 背包/对手记录没给出时，按战报召唤记录补（精灵试用没有这两种记录）
+            contract["relation"] = {"kind": "契约", "owner": owner_uid}
+            contracts.append({"owner": owner_uid, "contract": contract["uid"]})
     _infer_relations(units, warnings)
     units_by_uid = {unit["uid"]: unit for unit in units}
     for unit in units:

@@ -512,6 +512,33 @@ class Engine(object):
         kind = self.choose_kind(u)
         self.execute(u, kind, self.skill_for(u, kind), from_queue=from_queue, extra=extra)
 
+    def pick_target(self, u, skill, report=True):
+        """单体技能的默认目标：[集中]（全体/横向/纵向）、[隐身]与技能选目标规则（rules/target）。没有可选目标时返回 None。"""
+        enemies = [(e.uid, e.slot) for e in self.units.values() if e.team != u.team and e.alive]
+        focus = {}                               # [集中·全体]/[集中·横向]/[集中·纵向] → 改写范围
+        for uid, slot in enemies:
+            for name in self.statuses.names(uid):
+                if name.startswith("集中"):
+                    scope = name.partition("·")[2]
+                    focus[uid] = scope if scope in ("横向", "纵向") else "全体"
+        hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
+        target_rule = skill.get("target_rule")
+        if target_rule:
+            power, restrained = {}, set()
+            for uid, slot in enemies:
+                enemy = self.units[uid]
+                value = enemy.spec.get("power_max")
+                power[uid] = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+                if self.restraint_coef(u, enemy, report=False) > 1:
+                    restrained.add(uid)
+            tuid = pick_by_rule(target_rule, u.slot, enemies, focus, hidden, power, restrained)
+            if tuid is not None:
+                return tuid
+            if report:
+                self.unsupported("技能 %s 的选目标规则需要极限战斗力，按默认规则选目标" % skill["id"],
+                                 "技能 %s" % skill["id"])
+        return pick_with_status(u.slot, enemies, focus, hidden)
+
     def skill_for(self, u, kind):
         """本次出手用的技能：「变身为契约精灵」期间用契约精灵的同类技能（极 7532，待验证），否则用自己的。"""
         if self.statuses.has(u.uid, TRANSFORM_STATUS):
@@ -559,30 +586,7 @@ class Engine(object):
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour,
                     "from_queue": from_queue, "extra": extra})
         if targets is None:
-            enemies = [(e.uid, e.slot) for e in self.units.values() if e.team != u.team and e.alive]
-            focus = {}                           # [集中·全体]/[集中·横向]/[集中·纵向] → 改写范围
-            for uid, slot in enemies:
-                for name in self.statuses.names(uid):
-                    if name.startswith("集中"):
-                        scope = name.partition("·")[2]
-                        focus[uid] = scope if scope in ("横向", "纵向") else "全体"
-            hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
-            target_rule = skill.get("target_rule")
-            if target_rule:
-                power, restrained = {}, set()
-                for uid, slot in enemies:
-                    enemy = self.units[uid]
-                    value = enemy.spec.get("power_max")
-                    power[uid] = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-                    if self.restraint_coef(u, enemy, report=False) > 1:
-                        restrained.add(uid)
-                tuid = pick_by_rule(target_rule, u.slot, enemies, focus, hidden, power, restrained)
-                if tuid is None:
-                    self.unsupported("技能 %s 的选目标规则需要极限战斗力，按默认规则选目标" % skill["id"],
-                                     "技能 %s" % skill["id"])
-                    tuid = pick_with_status(u.slot, enemies, focus, hidden)
-            else:
-                tuid = pick_with_status(u.slot, enemies, focus, hidden)
+            tuid = self.pick_target(u, skill)
             targets = [tuid] if tuid else []
         self.current_targets = list(targets)
         target = self.units[targets[0]] if targets else None
@@ -1350,8 +1354,10 @@ class Engine(object):
         before = u.hp
         u.hp = min(u.max_hp, u.hp + value)
         self._emit({"type": "回血", "unit": uid, "before": before, "after": u.hp, "source": source})
-        # 「自身恢复生命值后」：回血量大于 0 即触发，满血时回血量被截断也算（待验证）；复活不触发
-        self.fire("回血后", target=u)
+        # 「自身恢复生命值后」：生命实际增加才触发；满血回 0 不触发（精灵试用 trial-27 D1：小路因满血超杀后
+        # 没有抢走另一只的[集中·全体]）；复活不触发
+        if u.hp > before:
+            self.fire("回血后", target=u)
 
     def raise_max_hp(self, uid, rate, source):
         """「生命与生命上限提升X%」：生命上限与当前生命各乘 (1+X%) 向下取整；带战报开战快照时不再叠加。"""
