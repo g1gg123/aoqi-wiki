@@ -43,10 +43,11 @@ IMPLEMENTED = {
     "回血": {"value?": "number", "base_hp_rate?": "number", "base?": "str", "revive?": "bool"},
     "额外出手": {"kind": "extra_kind"},
     "额外回合": {"when": "turn_when"},
-    "改计数": {"name": "str", "value": "number", "cap?": "number"},
+    "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool"},
+    "生命上限提升": {"rate": "number"},
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
-                "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害"}
+                "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升"}
 PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携")
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
@@ -266,6 +267,12 @@ def apply_effect(engine, effect, targets, ctx, source):
                     engine.unsupported("效果来源没有基础生命值上限，无法计算疗愈衰减", source)
                     continue
                 params["amount"] = math.floor(base * params["value"])
+            elif effect["name"] == "死亡复生" and "base_hp" not in params:
+                # 词条说明：恢复值 = 效果来源精灵基础生命值上限 × 比例；来源没有面板时沿用持有者自身（旧行为）
+                owner = ctx.get("owner")
+                base = engine.known_base_hp(owner.uid) if owner is not None else None
+                if base is not None:
+                    params["base_hp"] = base
             cost = effect.get("cost")
             if cost is not None:             # 强化之力：够才生效；抵抗之力：够则令效果无效
                 paid = engine.pay_power(uid, cost["kind"], cost["value"], source)
@@ -323,4 +330,10 @@ def apply_effect(engine, effect, targets, ctx, source):
             engine.grant_extra_turn(engine.units[uid].team, uid, effect["when"], source)
     elif name == "改计数":
         for uid in targets:
-            engine.add_counter(uid, effect["name"], effect["value"], source, cap=effect.get("cap"))
+            delta = effect["value"]
+            if effect.get("set"):                # 设为指定值（例如大回合开始清空点数）
+                delta = effect["value"] - engine.counter(uid, effect["name"])
+            engine.add_counter(uid, effect["name"], delta, source, cap=effect.get("cap"))
+    elif name == "生命上限提升":
+        for uid in targets:
+            engine.raise_max_hp(uid, effect["rate"], source)

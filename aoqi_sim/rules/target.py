@@ -23,10 +23,24 @@ def pick_single(attacker_slot, enemies):
 
 
 def pick_with_status(slot, enemies, focus, hidden):
+    """focus：带[集中]的单位。集合按「全体」处理；字典 {uid: 全体/横向/纵向} 时，
+    横向只改写默认目标与持有者同一横排（slot % 3）的攻击，纵向只改写同一纵列（slot // 3）的攻击。"""
     visible = [enemy for enemy in enemies if enemy[0] not in hidden]
     candidates = visible or enemies
-    focused = [enemy for enemy in candidates if enemy[0] in focus]
-    return pick_single(slot, focused or candidates)
+    scopes = focus if isinstance(focus, dict) else {uid: "全体" for uid in (focus or ())}
+    focused = [enemy for enemy in candidates if scopes.get(enemy[0]) == "全体"]
+    if focused:
+        return pick_single(slot, focused)
+    base = pick_single(slot, candidates)
+    if base is None:
+        return None
+    base_slot = next(s for uid, s in candidates if uid == base)
+    for uid, s in candidates:
+        scope = scopes.get(uid)
+        if (scope == "横向" and row_of(s) == row_of(base_slot)) or (
+                scope == "纵向" and depth_of(s) == depth_of(base_slot)):
+            return uid
+    return base
 
 
 def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained):

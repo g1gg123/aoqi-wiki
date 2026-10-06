@@ -45,6 +45,8 @@ _SUBJECTS = (
     ("令敌阵同横排的末位精灵获得", "敌阵同横排末位"),
     ("令敌阵与自身同横排的末位精灵获得", "敌阵同横排末位"),
     ("令敌阵同横排末位精灵获得", "敌阵同横排末位"),
+    ("令己阵与自身同横排和同纵列的精灵获得", "己阵同横排和同纵列"),
+    ("令自身与自身的契约精灵获得", "自身及契约精灵"),
     ("令自身及神平衡或神盾契约精灵获得", "自身及神平衡或神盾契约精灵"),
     ("令自身与自身的神平衡或神盾契约精灵获得", "自身及神平衡或神盾契约精灵"),
     ("令自身的神平衡或神盾契约精灵获得", "自身神平衡或神盾契约精灵"),
@@ -132,6 +134,7 @@ _STATUSES = {
     "死亡复生": (("正面",), "hp_rate", "pct"),
     "疗愈衰减": (("灵初", "负面"), "value", "pct"),
     "逆克制不减伤": (("灵初", "正面"), None, None),
+    "终湮灵力": (("正面",), None, None),      # 攻击不触发格挡、闪避、免疫、免伤（引擎按状态名处理）
 }
 _STACKABLE = "可叠加"
 _DURATIONS = (
@@ -266,9 +269,7 @@ def _status_effect(name, arg, charges, notes, selector):
             effect["params"] = {key: value * PARAM_SCALE.get(name, 1)}
     elif name != "集中" and arg is not None:
         raise _Reject("%s 不应带参数" % name)
-    if name == "死亡复生":                       # 恢复值按效果来源计算：只翻译给自己的复生
-        if selector != "自身":
-            raise _Reject("死亡复生的对象")
+    if name == "死亡复生":                       # 恢复值按效果来源（插件持有者）的基础生命计算，见 effects.apply_effect
         effect["charges"] = charges or 1
     elif name == "连携储备":
         effect["charges"] = charges or 1
@@ -591,7 +592,13 @@ def _conditional_conditions(text):
             raise _Reject("空条件")
         row_count = re.match(r"^敌阵同横排存在(\d+)位精灵$", atom)
         hp_rate = re.match(r"^自身当前生命值(?:比例)?大于等于(\d+(?:\.\d+)?)%$", atom)
-        if row_count:
+        dead_count = re.match(r"^己阵死亡的精灵数量大于等于(\d+)位$", atom)
+        resist = re.match(r"^自身拥有的\[抵抗之力\]大于等于(\d+)点$", atom)
+        if dead_count:
+            key, value, inverse = "team.dead_count_gte", int(dead_count.group(1)), "team.dead_count_lt"
+        elif resist:
+            key, value, inverse = "owner.resist_power_gte", int(resist.group(1)), None
+        elif row_count:
             key, value, inverse = "enemy.same_row_count_gte", int(row_count.group(1)), None
         elif atom == "自身满血":
             key, value, inverse = "actor.hp_full", True, "actor.hp_full"
@@ -626,6 +633,8 @@ def _conditional_conditions(text):
         atoms.append((key, value))
     # 多个「且」的否则是逻辑「或」，当前插件条件只能表示「且」，不能安全地取反。
     if len(set((key, repr(value)) for key, value in atoms)) != 1:
+        false_if = None
+    elif not false_if:                           # 条件没有可用的反面写法：否则分支不翻译（否则会无条件触发）
         false_if = None
     elif any(key == "target.status" for key, _ in atoms):
         false_if = None
@@ -716,6 +725,17 @@ def _conditional_triggers(body, timing, cond, leftovers=None):
                 branch_leftovers.append("否则" + else_action)
     if not branch_triggers:
         raise _Reject("没有可翻译的条件分支")
+    # 「上述所有效果可触发N次」写在最后一个分支末尾，管的是整句：各分支共用同一个计数（limit.group）
+    whole = [dict(t["limit"]) for t in branch_triggers if t.get("limit") and t["limit"].get("whole")]
+    if whole:
+        if any(x != whole[0] for x in whole) or branch_leftovers:
+            raise _Reject("整句次数限制与分支不一致")
+        shared = dict(whole[0], group="上述所有效果")
+        shared.pop("whole")
+        for trigger in branch_triggers:
+            if trigger.get("limit") and not trigger["limit"].get("whole"):
+                raise _Reject("分支自带次数限制")
+            trigger["limit"] = dict(shared)
     if leftovers is not None:
         leftovers.extend(branch_leftovers)
     return branch_triggers

@@ -153,6 +153,7 @@ class Engine(object):
         self.crit_threshold_units = set()
         self.complete_turns = 0                   # 双方完整回合合计
         self.team_turns = {0: 0, 1: 0}            # 各阵营自己的完整回合数
+        self.round_element_ults = defaultdict(int)  # (阵营, 属性) → 本大回合超杀次数（大回合开始清零）
         self._in_start = False                    # 正在执行开战钩子（见 _snapshot_hold）
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
@@ -375,6 +376,7 @@ class Engine(object):
         """大回合开始：按存活单位建队，灵初被动回满气势，再触发钩子（钩子可以改队列）。返回先手方。"""
         self.round = n
         self._emit({"type": "大回合开始"})
+        self.round_element_ults.clear()
         for u in self.units.values():
             self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
             self.unit_counters[(u.uid, "本大回合出手次数")] = 0
@@ -465,7 +467,9 @@ class Engine(object):
             if u.alive and not self._skip_action(uid):
                 self._act(u, from_queue=not self.queue.extra)
                 self._drain_extra()
-            self.end_turn(side)                   # 本方一个回合结束
+            # 本方一个回合结束；被控制跳过出手也计 1 个完整回合
+            # （精灵试用 ft-vs-wspl：薇斯佩拉首回合 ses=-1 被跳过，下一回合 pr=2）
+            self.end_turn(side)
         self.end_round()
         self._check_end()
 
@@ -535,12 +539,17 @@ class Engine(object):
         if kind == "ultimate":
             self.unit_counters[(u.uid, "本大回合超杀次数")] += 1
             self.unit_counters[(u.uid, ULTIMATE_COUNTER)] += 1
+            self.round_element_ults[(u.team, u.element)] += 1
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour,
                     "from_queue": from_queue, "extra": extra})
         if targets is None:
             enemies = [(e.uid, e.slot) for e in self.units.values() if e.team != u.team and e.alive]
-            focus = {uid for uid, slot in enemies
-                     if any(name.startswith("集中") for name in self.statuses.names(uid))}
+            focus = {}                           # [集中·全体]/[集中·横向]/[集中·纵向] → 改写范围
+            for uid, slot in enemies:
+                for name in self.statuses.names(uid):
+                    if name.startswith("集中"):
+                        scope = name.partition("·")[2]
+                        focus[uid] = scope if scope in ("横向", "纵向") else "全体"
             hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
             target_rule = skill.get("target_rule")
             if target_rule:
@@ -1325,6 +1334,19 @@ class Engine(object):
         before = u.hp
         u.hp = min(u.max_hp, u.hp + value)
         self._emit({"type": "回血", "unit": uid, "before": before, "after": u.hp, "source": source})
+        # 「自身恢复生命值后」：回血量大于 0 即触发，满血时回血量被截断也算（待验证）；复活不触发
+        self.fire("回血后", target=u)
+
+    def raise_max_hp(self, uid, rate, source):
+        """「生命与生命上限提升X%」：生命上限与当前生命各乘 (1+X%) 向下取整；带战报开战快照时不再叠加。"""
+        u = self.units[uid]
+        if not u.alive or rate <= 0 or self._snapshot_hold(uid, "生命上限提升", source):
+            return
+        before = (u.hp, u.max_hp)
+        u.max_hp = math.floor(u.max_hp * (1 + rate))
+        u.hp = math.floor(u.hp * (1 + rate))
+        self._emit({"type": "效果", "effect": "生命上限提升", "unit": uid, "rate": rate,
+                    "before": before, "after": (u.hp, u.max_hp), "source": source})
 
     def sync_unit(self, uid, hp=None, shield=None, vigour=None):
         """按给定值设置单位状态（重放同步用）。生命大于 0 视为存活，包括复活。"""
@@ -1518,13 +1540,16 @@ class Engine(object):
     def _take_limit(self, bi, ti, limit):
         if limit is None:
             return True
+        slot = ("group", limit["group"]) if limit.get("group") else ti   # 同组触发器共用计数
+        caps = []
         if "per_battle" in limit:
-            key, cap = (bi, ti, "battle"), limit["per_battle"]
-        else:
-            key, cap = (bi, ti, "round", self.round), limit["per_round"]
-        if self.counters[key] >= cap:
+            caps.append(((bi, slot, "battle"), limit["per_battle"]))
+        if "per_round" in limit:
+            caps.append(((bi, slot, "round", self.round), limit["per_round"]))
+        if any(self.counters[key] >= cap for key, cap in caps):
             return False
-        self.counters[key] += 1
+        for key, _ in caps:
+            self.counters[key] += 1
         return True
 
     def _check_end(self):

@@ -1,0 +1,26 @@
+{
+  "id": "精灵:7211:乐颂灵愿",
+  "name": "灵初乐蒂·乐颂灵愿",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "天命：己阵每种神属性精灵每个大回合首次释放超杀后，令灵初乐蒂获得1点[乐颂灵愿]；[乐颂灵愿]：累计获得3点时，灵初乐蒂获得1次[连携]；累计获得6点时，灵初乐蒂获得1次[回气储备]；大回合开始时，清空[乐颂灵愿]的点数"
+  },
+  "note": "按属性计：己阵某种神属性（21–27）在本大回合第一次放超杀，在该次出手结算后给乐蒂 1 点（乐蒂自己也算；连携、连击放的超杀也计入该属性次数）。点数用计数器，大回合开始清零；到 3 点给 1 次[连携]、到 6 点给 1 次[回气储备]。均待验证。",
+  "triggers": [
+    {"when": "大回合开始", "target": "自身", "do": [
+      {"effect": "改计数", "name": "乐颂灵愿", "value": 0, "set": true}
+    ]},
+    {"when": "出手结算后", "if": {"actor.side": "己阵", "actor.first_element_ult_round": true}, "target": "自身", "do": [
+      {"effect": "改计数", "name": "乐颂灵愿", "value": 1}
+    ]},
+    {"when": "出手结算后", "if": {"actor.side": "己阵", "actor.first_element_ult_round": true,
+                              "owner.counter_eq": {"name": "乐颂灵愿", "value": 3}}, "target": "自身", "do": [
+      {"effect": "额外出手", "kind": "连携"}
+    ]},
+    {"when": "出手结算后", "if": {"actor.side": "己阵", "actor.first_element_ult_round": true,
+                              "owner.counter_eq": {"name": "乐颂灵愿", "value": 6}}, "target": "自身", "do": [
+      {"effect": "加状态", "name": "回气储备", "tags": ["灵初", "正面"], "max_stacks": 1, "charges": 1}
+    ]}
+  ]
+}
