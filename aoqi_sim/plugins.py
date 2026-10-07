@@ -51,7 +51,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "owner.counter_gte", "target.alive", "owner.hp_shield_base_gte",
               "actor.base_job_in", "actor.status", "owner.hp_shield_base_lt",
               "actor.first_action_round", "team.resource_between",
-              "event.immune", "event.restraint_lt", "event.restraint_lte", "event.hp_unchanged",
+              "event.immune", "event.dodged", "event.restraint_lt", "event.restraint_lte", "event.hp_unchanged",
               "owner.shield_gt0", "target.power_gte_owner_plus")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
@@ -182,7 +182,7 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 owner.team_sex_count_gte 应为 {sex: 女或男, count: 正整数}" % where)
         if key == "event.damage_positive" and value is not True:
             raise PluginError("%s：条件 event.damage_positive 只能写 true" % where)
-        if key in ("event.immune", "event.hp_unchanged", "owner.shield_gt0") and value is not True:
+        if key in ("event.immune", "event.dodged", "event.hp_unchanged", "owner.shield_gt0") and value is not True:
             raise PluginError("%s：条件 %s 只能写 true" % (where, key))
         if key in ("event.restraint_lt", "event.restraint_lte") and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0):
@@ -348,6 +348,10 @@ def matches(cond, ctx, report_unsupported=None):
     for key, want in cond.items():
         if key == "event.immune":
             if not (ctx.get("event_hit") or {}).get("immune"):
+                return False
+            continue
+        if key == "event.dodged":
+            if not (ctx.get("event_hit") or {}).get("dodged"):
                 return False
             continue
         if key in ("event.restraint_lt", "event.restraint_lte"):

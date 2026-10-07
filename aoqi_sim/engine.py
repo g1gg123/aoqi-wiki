@@ -152,6 +152,7 @@ class Engine(object):
                 u.status_zone_mods = (lambda uid: lambda: status_zone_mods(self.statuses.all(uid)))(u.uid)
         self.unit_counters = defaultdict(int)     # (uid, 名称) → 计数：战意、龙魂等
         self.block_observer = block_observer      # 重放读取扣除前的格挡之力；默认不收集
+        self.dodge_observer = None                # 重放比较注入前的闪避概率；默认不收集
         self.crit_threshold_units = set()
         self.complete_turns = 0                   # 双方完整回合合计
         self.team_turns = {0: 0, 1: 0}            # 各阵营自己的完整回合数
@@ -454,6 +455,13 @@ class Engine(object):
         self.combo_used[side] = 0
         self.turn_actors[side].clear()
 
+    def begin_turn(self, side):
+        """一方完整回合开始前，按规则消耗闪避灵力；为零时不生成无意义的资源事件。"""
+        value = self.resources.get(side, {}).get("闪避灵力", {}).get("value", 0)
+        if value > 0:
+            cost = max(400, math.floor(value * 0.5))
+            self.change_resource(side, "闪避灵力", -cost, "完整回合开始前")
+
     def _tick(self, uid, unit, preserve=()):
         # 绕过的免疫效果不消耗受击次数；其余状态仍按原计法递减。
         suspended = []
@@ -477,6 +485,7 @@ class Engine(object):
             if side is None:
                 break
             self.turn = self.queue.turns[side]
+            self.begin_turn(side)
             u = self.units[uid]
             if u.alive and not self._skip_action(uid):
                 self._act(u, from_queue=not self.queue.extra)
@@ -788,6 +797,31 @@ class Engine(object):
         return {"attacker": a, "defender": t, "kind": self.current_kind,
                 "targets": len(self.current_targets), "from_queue": self.current_from_queue}
 
+    def _dodge_bonus(self, target):
+        """汇总限时闪避率提升与有闪避灵力支持的战略/联袂闪避。"""
+        bonus = sum(status.params.get("value", 0.0)
+                    for status in self.statuses.get_all(target.uid, "闪避率提升"))
+        resource = self.resources.get(target.team, {}).get("闪避灵力", {}).get("value", 0)
+        if resource <= 0:
+            return bonus
+        strategic = self.statuses.has(target.uid, "战略闪避")
+        coordinated = self.statuses.has(target.uid, "联袂闪避")
+        if coordinated:
+            row, depth = target.slot % 3, target.slot // 3
+            for ally in self.units.values():
+                if (ally.team == target.team and ally.uid != target.uid and ally.alive
+                        and abs(ally.slot % 3 - row) + abs(ally.slot // 3 - depth) == 1
+                        and self.statuses.has(ally.uid, "战略闪避")):
+                    coordinated = True
+                    break
+            else:
+                coordinated = False
+        else:
+            coordinated = False
+        if strategic or coordinated:
+            bonus += 5.0
+        return bonus
+
     def conditional_mods(self, u, ctx):
         """该单位在本次结算中生效的条件修正合计 {修正项: 值}。"""
         out = {}
@@ -810,7 +844,8 @@ class Engine(object):
                 mods[item["key"]] = mods.get(item["key"], 0.0) + item["value"]
         return out
 
-    def _predict(self, a, t, multiplier, source, judgment):
+    def _predict(self, a, t, multiplier, source, judgment, decision=None, dodge_bonus=0.0,
+                 skip_dodge=False):
         """返回预测伤害、说明、伤害类型、判定、区间与本段分量。
 
         条件修正在这里按本次结算的条件生效（写进单位的 active_mods，判定与伤害读取的是同一份值），
@@ -822,11 +857,13 @@ class Engine(object):
         a.active_zone_mods = self.conditional_zone_mods(a, ctx)
         t.active_zone_mods = self.conditional_zone_mods(t, ctx)
         try:
-            return self._predict_with_conditions(a, t, multiplier, source, judgment)
+            return self._predict_with_conditions(a, t, multiplier, source, judgment, decision,
+                                                 dodge_bonus, skip_dodge)
         finally:
             a.active_mods, t.active_mods, a.active_zone_mods, t.active_zone_mods = saved
 
-    def _predict_with_conditions(self, a, t, multiplier, source, judgment):
+    def _predict_with_conditions(self, a, t, multiplier, source, judgment, decision=None,
+                                 dodge_bonus=0.0, skip_dodge=False):
         stats_a = {k: a.stat(k) for k in STATS}
         stats_t = {k: t.stat(k) for k in STATS}
         kind = (attack_kind(stats_a) if stats_a["超物攻"] is not None and stats_a["超魔攻"] is not None
@@ -845,7 +882,9 @@ class Engine(object):
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % t.uid, source)
             components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
             return None, [], kind, None, None, components
-        j = dict(judgment, injected=True) if judgment is not None else self.judge.decide(a, t)
+        j = (dict(decision) if decision is not None else
+             dict(judgment, injected=True) if judgment is not None else
+             self.judge.decide(a, t, dodge_bonus=dodge_bonus, skip_dodge=skip_dodge))
         power = self.statuses.has(a.uid, "终湮灵力")
         if power:
             j["block"] = False
@@ -1164,6 +1203,48 @@ class Engine(object):
         if not t.alive:
             return None
         power = self.statuses.has(actor_uid, "终湮灵力")
+        dodge_bonus = self._dodge_bonus(t)
+        dodge_context = self.strike_context(a, t)
+        saved_mods = (a.active_mods, t.active_mods)
+        a.active_mods, t.active_mods = (self.conditional_mods(a, dodge_context),
+                                        self.conditional_mods(t, dodge_context))
+        try:
+            dodge_probability = (0.0 if power else
+                                 self.judge.dodge_probability(a, t, dodge_bonus))
+            if self.dodge_observer is not None:
+                expected = bool(judgment.get("dodge")) if judgment is not None else None
+                self.dodge_observer(a, t, dodge_probability, expected)
+            if judgment is not None:
+                j = dict(judgment)
+                j.update({"critical": bool(judgment.get("critical")),
+                          "block": bool(judgment.get("block")),
+                          "dodge": bool(judgment.get("dodge")) and not power,
+                          "injected": True})
+            else:
+                judge_key = (a.uid, t.uid)
+                next_count = self.judge.counts.get(judge_key, 0) + 1
+                forced = self.judge.injected.get(judge_key + (next_count,))
+                j = (self.judge.decide(a, t, dodge_bonus=dodge_bonus, skip_dodge=power)
+                     if dodge_probability > 0 or forced is not None else None)
+        finally:
+            a.active_mods, t.active_mods = saved_mods
+        if j is not None and j.get("dodge"):
+            # 闪避发生在免疫兑换与格挡之前：只递减受击时限并触发受击钩子，不生成伤害事件。
+            j["critical"] = j["block"] = False
+            event_hit = {"critical": False, "block": False, "immune": False, "dodged": True,
+                         "multiplier": multiplier, "dodge_probability": dodge_probability,
+                         "restraint": self.restraint_coef(a, t, report=False, raw=True)}
+            self._emit({"type": "效果", "effect": "闪避", "unit": target_uid, "actor": actor_uid,
+                        "multiplier": multiplier})
+            if multiplier is not None:
+                self.change_resource(t.team, "闪避灵力", -multiplier * 100, "闪避")
+            self.fire("受击", actor=a, target=t, event_hit=event_hit)
+            hp_before = t.hp
+            self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
+            self.fire("受击后", actor=a, target=t, event_damage=0, event_hit=event_hit,
+                      event_hp_loss=max(0, hp_before - t.hp))
+            self._check_end()
+            return 0
         # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]优先于格挡（见 RULE_STATUS「免疫之力」）
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
         if (not no_block and self.statuses.has(actor_uid, "次元锋刃")
@@ -1179,7 +1260,8 @@ class Engine(object):
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
             value, notes, kind, j, ran, components = None, [], None, None, None, None
         else:
-            value, notes, kind, j, ran, components = self._predict(a, t, multiplier, source, judgment)
+            value, notes, kind, j, ran, components = self._predict(
+                a, t, multiplier, source, judgment, decision=j, dodge_bonus=dodge_bonus, skip_dodge=power)
             # 免疫之力：格挡之力够「倍率×200」时优先消耗换本段免疫（不论攻击者有没有[无视格挡]），不够才看能否格挡。
             # 精灵试用：白骑士 300% 打玄皇（1748 点）超杀与连击都是免疫、没有格挡。刷关战报里女帝只出现格挡、
             # 从未免疫，可能是点数只够格挡（倍率×100）不够免疫，未核实。[终湮灵力]无视免疫，不触发。
@@ -1276,6 +1358,7 @@ class Engine(object):
             j = dict(judgment or {"critical": False, "block": False}, injected=judgment is not None)
             if power:
                 notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
+        j.setdefault("dodge", False)
         # 预测不扣资源；每段实际受击在此收集判定并且只扣一次。
         # 点数够本次消耗时即使判定不格挡也照扣（7 场刷关重放显示「自动消耗」，见 RULE_STATUS「格挡之力」）。
         points = self.counter(target_uid, "格挡之力")
@@ -1297,6 +1380,7 @@ class Engine(object):
         event_hit = {"critical": bool(j.get("critical")), "block": bool(j.get("block")),
                      "immune": bool(immune or immune_clear or
                                     (self.statuses.has(target_uid, "免疫") and not power)),
+                     "dodged": False, "dodge_probability": dodge_probability,
                      "multiplier": multiplier,
                      "restraint": self.restraint_coef(a, t, report=False, raw=True)}
         # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
@@ -1705,7 +1789,7 @@ class Engine(object):
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
                        "event_team": event_team, "params": {}, "round": self.round,
                        "skill_id": self.current_skill_id, "psychic_consumed": event_psychic,
-                       "event_hit": event_hit, "event_hp_loss": event_hp_loss}
+                       "event_damage": event_damage, "event_hit": event_hit, "event_hp_loss": event_hp_loss}
                 for fn, when_dead in list(api.callbacks.get(timing, ())):
                     if owner is not None and not owner.alive and target is not owner and not when_dead:
                         continue

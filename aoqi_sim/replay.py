@@ -16,7 +16,7 @@ CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn
           # 保留报告项：ashp 恒为 0 且不是灵盾余额，不能据此判断伤害是否被截断。
           ("damage_lower", "伤害下限（截断样本）"), ("vigour", "气势"),
           ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"),
-          ("psychic_soul", "通灵之魂"), ("psychic_trigger", "通灵触发"))
+          ("dodge", "闪避判定"), ("psychic_soul", "通灵之魂"), ("psychic_trigger", "通灵触发"))
 MAX_DIFFS = 20
 
 
@@ -110,7 +110,9 @@ def _hits(rec, eng, diagnostics, where):
         if t.get("kind", "fighter") != "fighter":
             continue
         tn = (t.get("raw") or {}).get("tn") or {}
-        if "att_hps" not in tn and "att_shps" not in tn:
+        has_damage = "att_hps" in tn or "att_shps" in tn
+        dodged = (tn.get("isse") is True and tn.get("ishit") is False and tn.get("isIm") is False)
+        if not has_damage and not dodged:
             continue
         uid = _uid(t["team_id"], t["fighter_id"])
         if uid not in eng.units:
@@ -118,14 +120,15 @@ def _hits(rec, eng, diagnostics, where):
             continue
         hp_damage = _num_parts(tn.get("att_hps"))
         shield_damage = _num_parts(tn.get("att_shps"))
-        count = max(len(hp_damage), len(shield_damage))
+        count = 1 if dodged and not has_damage else max(len(hp_damage), len(shield_damage))
         killed = _num(tn.get("ahp")) == 0
         segments = []
         for i in range(count):
             hp_value = hp_damage[i] if i < len(hp_damage) else 0
             shield_value = shield_damage[i] if i < len(shield_damage) else 0
-            segments.append({"value": int(round(-(hp_value + shield_value))),
+            segments.append({"value": 0 if dodged and not has_damage else int(round(-(hp_value + shield_value))),
                              "critical": bool(t.get("critical")), "block": bool(t.get("block")),
+                             "dodge": bool(dodged and not has_damage),
                              "capped": None, "killed": killed and i == count - 1})
         out.append({"uid": uid, "value": sum(segment["value"] for segment in segments),
                     "segments": segments, "critical": bool(t.get("critical")),
@@ -367,8 +370,23 @@ def replay(battle_input, battle, plugins, handlers=None):
             check.check(predicted == expected, dict(ctx, unit=target.uid), expected, predicted,
                         block_power=points, cost=cost)
 
+    def observe_dodge(actor, target, probability, expected):
+        check = checks["dodge"]
+        dodge_observed_targets.append((target.uid, expected))
+        if expected is None:
+            check.skip("未注入战报判定")
+            return
+        possible = probability > 0
+        inconsistent = (expected and not possible) or (not expected and probability >= 1)
+        check.check(not inconsistent, dict(ctx, unit=target.uid), expected,
+                    "可能" if possible else "不可能", probability=probability)
+        if expected:
+            checks["block_power"].skip("闪避")
+
     eng.block_observer = observe_block
+    eng.dodge_observer = observe_dodge
     unexplained, diagnostics, damage_samples = [], [], []
+    dodge_observed_targets = []
     psychics = psychic_events(battle)
     actions = battle.get("actions") or []
     psychic_buffers = _psychic_buffer_values(battle)
@@ -432,6 +450,11 @@ def replay(battle_input, battle, plugins, handlers=None):
         ctx = {"record": rec.get("index"), "path": rec.get("path"), "round": rnd, "turn": turn, "unit": actor}
         if actor not in eng.units:
             diagnostics.append("%s：出手者 %s 不在输入中，跳过整条记录" % (where, actor))
+            for target_report in rec.get("targets") or []:
+                tn = ((target_report.get("raw") or {}).get("tn") or {})
+                if (target_report.get("kind", "fighter") == "fighter" and tn.get("isse") is True
+                        and tn.get("ishit") is False and tn.get("isIm") is False):
+                    checks["dodge"].skip("出手者不在输入")
             _sync_targets(eng, rec, diagnostics, where)
             if after is not None:
                 eng.queue.restore(after, team)
@@ -469,6 +492,8 @@ def replay(battle_input, battle, plugins, handlers=None):
             turns[team], prev_side = turn, team
             if isinstance(turn, int):
                 eng.queue.turns[team] = turn
+            eng.turn = turn if isinstance(turn, int) else eng.turn
+            eng.begin_turn(team)
             if eng.queue.immediate:
                 eng.queue.immediate.clear()
         elif turn != turns.get(team):
@@ -485,6 +510,8 @@ def replay(battle_input, battle, plugins, handlers=None):
             turns[team], prev_side = turn, team
             if isinstance(turn, int):
                 eng.queue.turns[team] = turn
+            eng.turn = turn if isinstance(turn, int) else eng.turn
+            eng.begin_turn(team)
         _close_shield_window(eng, window, checks["shield"])
         window = None
         # 与灵盾同口径：战报把完整回合结束的变化记在结束该回合的那条记录里，引擎在处理下一条记录时才触发回合末，
@@ -537,18 +564,29 @@ def replay(battle_input, battle, plugins, handlers=None):
             pred = eng.choose_kind(u)
             checks["skill_choice"].check(pred == kind, dict(ctx, vigour=u.vigour), kind, pred)
         hits = _hits(rec, eng, diagnostics, where)
+        for target_report in rec.get("targets") or []:
+            tn = ((target_report.get("raw") or {}).get("tn") or {})
+            target_uid = _uid(target_report.get("team_id"), target_report.get("fighter_id"))
+            if (target_report.get("kind", "fighter") == "fighter" and tn.get("isse") is True
+                    and tn.get("ishit") is False and tn.get("isIm") is False
+                    and target_uid not in eng.units):
+                checks["dodge"].skip("目标不在输入")
+        damage_hits = [hit for hit in hits if not (hit["segments"] and hit["segments"][0].get("dodge"))]
         reported_hit_count = _reported_hit_count(rec)
         if not regular:
             checks["target"].skip("额外出手")
-        elif len(hits) != 1:
+        elif len(damage_hits) != 1:
             checks["target"].skip("非单一伤害目标")
         else:
             pred = eng.pick_target(u, skill, report=False)   # 与独立运行同一口径：集中、隐身、技能选目标规则
-            checks["target"].check(pred == hits[0]["uid"], ctx, hits[0]["uid"], pred)
+            checks["target"].check(pred == damage_hits[0]["uid"], ctx, damage_hits[0]["uid"], pred)
         log_start = len(eng.log)
         # 战报同格异灵是生命为 0 的神使，跟随本体的额外出手照常执行
         executed = u.alive or (extra_kind in ("跟随出手", "随从超杀") and eng._is_servant(u))
         execution_segments = []
+        dodge_targets = [h["uid"] for h in hits
+                         if h["segments"] and h["segments"][0].get("dodge")]
+        dodge_observation_start = len(dodge_observed_targets)
         for h in hits:
             target = eng.units[h["uid"]]
             segments = [dict(segment) for segment in h["segments"]]
@@ -567,11 +605,19 @@ def replay(battle_input, battle, plugins, handlers=None):
             eng.execute(
                 u, kind, skill,
                 targets=[uid for uid, segment, value in execution_segments],
-                judgments=[{"critical": segment["critical"], "block": segment["block"]}
+                judgments=[{"critical": segment["critical"], "block": segment["block"],
+                            "dodge": segment.get("dodge", False)}
                            for uid, segment, value in execution_segments],
                 applied=[value for uid, segment, value in execution_segments],
                 from_queue=regular, extra=extra_kind, target_count=reported_hit_count)
-        dkey = "damage_single" if len(hits) == 1 else "damage_multi"
+        observed = Counter(uid for uid, expected in dodge_observed_targets[dodge_observation_start:]
+                           if expected is True)
+        for uid in dodge_targets:
+            if observed[uid]:
+                observed[uid] -= 1
+            else:
+                checks["dodge"].skip("出手者已死亡" if not executed else "目标已死亡或未执行")
+        dkey = "damage_single" if len(damage_hits) == 1 else "damage_multi"
         damage_events = [e for e in eng.log[log_start:]
                          if e.get("type") == "伤害" and e.get("damage_type") == "直接"]
         events_by_target = {}
@@ -579,6 +625,10 @@ def replay(battle_input, battle, plugins, handlers=None):
             events_by_target.setdefault(event.get("target"), []).append(event)
         for h in hits:
             segments = h["segments"]
+            if segments and segments[0].get("dodge"):
+                for _segment in segments:
+                    checks[dkey].skip("闪避")
+                continue
             target_events = events_by_target.get(h["uid"], [])
             segment_count = len(segments)
             event_count = len(target_events)

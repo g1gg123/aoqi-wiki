@@ -97,6 +97,7 @@ _LOWER_VIGOUR = re.compile(
 _LOWER_VIGOUR_SELECTORS = dict(_ENEMY_ROW_SUBJECTS)
 _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
 _PSYCHIC_SOUL_GAIN = re.compile(r"^(\d+)点通灵之魂$")
+_DODGE_SOUL_GAIN = re.compile(r"^(?:令己阵)?获得(\d+)点\[闪避灵力\]$")
 _PSYCHIC_SOUL_LOSS = re.compile(r"^降低敌阵(\d+)点通灵之魂$")
 _PSYCHIC_SOUL_ABSORB = re.compile(r"^吸收敌阵(\d+)点通灵之魂$")
 _ENTRY = re.compile(r"^(?:(\d+)次)?\[([^\]·]+)(?:·([^\]]+))?\]$")
@@ -115,6 +116,7 @@ _STATUSES = {
     "受伤提升": (("灵初", "负面"), "value", "pct"),
     "暴伤提升": (("灵初", "正面"), "value", "pct"),
     "暴击率提升": (("灵初", "正面"), "value", "pct"),
+    "闪避率提升": (("正面",), "value", "pct"),
     "斗志昂扬": (("灵初", "正面"), None, None),
     "回气储备": (("灵初", "正面"), None, None),
     "连携储备": (("灵初", "正面"), None, None),
@@ -131,7 +133,8 @@ _STATUSES = {
     "免疫": (("正面",), None, None),
     "免疫之力": (("正面",), None, None),      # 玄皇「进入战斗时，获得800点[格挡之力]与[免疫之力]」
     "隐身": (("正面",), None, None),
-    "战略闪避": (("正面",), None, None),    # 闪避效果未实现（重放按战报判定），翻译用于强化之力消耗与状态判定
+    "战略闪避": (("正面",), None, None),
+    "联袂闪避": (("正面",), None, None),
     "灵力枷锁": (("灵初", "负面"), None, None),
     "死亡复生": (("正面",), "hp_rate", "pct"),
     "疗愈衰减": (("灵初", "负面"), "value", "pct"),
@@ -424,6 +427,16 @@ def _segment(seg, timing, leftovers=None):
     direct = direct_psychic_action(seg)
     if direct is not None:
         return direct
+    dodge_gain = _DODGE_SOUL_GAIN.match(_PAREN.sub("", seg).strip())
+    if dodge_gain is not None:
+        notes = []
+        for paren in _PAREN.findall(seg):
+            notes.extend(_annotations(paren))
+        if any(kind != "limit" for kind, _ in notes):
+            raise _Reject("闪避灵力动作的说明")
+        return "自身", [{"effect": "改阵营资源", "resource": "闪避灵力",
+                         "value": int(dodge_gain.group(1)), "side": "己阵"}], \
+            [value for kind, value in notes if kind == "limit"]
     destroy_rate = _DESTROY_RATE.match(seg)
     if destroy_rate is not None:
         if timing != "出手结算后":
@@ -598,14 +611,22 @@ def _conditional_conditions(text):
         hp_rate = re.match(r"^自身当前生命值(?:比例)?大于等于(\d+(?:\.\d+)?)%$", atom)
         dead_count = re.match(r"^己阵死亡的精灵数量大于等于(\d+)位$", atom)
         resist = re.match(r"^自身拥有的\[抵抗之力\]大于等于(\d+)点$", atom)
+        resource_lte = re.match(r"^己阵\[([^\]]+)\]小于等于(\d+)点$", atom)
         if dead_count:
             key, value, inverse = "team.dead_count_gte", int(dead_count.group(1)), "team.dead_count_lt"
         elif resist:
             key, value, inverse = "owner.resist_power_gte", int(resist.group(1)), None
+        elif resource_lte:
+            key, value, inverse = "team.resource_between", {
+                "name": resource_lte.group(1), "min": 0, "max": int(resource_lte.group(2))}, None
         elif row_count:
             key, value, inverse = "enemy.same_row_count_gte", int(row_count.group(1)), None
         elif atom == "自身满血":
             key, value, inverse = "actor.hp_full", True, "actor.hp_full"
+        elif atom == "触发闪避":
+            key, value, inverse = "event.dodged", True, None
+        elif atom == "触发免疫":
+            key, value, inverse = "event.immune", True, None
         elif hp_rate:
             key, value, inverse = "owner.hp_rate_gte", float(hp_rate.group(1)) / 100, None
         elif atom.startswith("攻击") and atom.endswith("精灵"):
@@ -686,7 +707,7 @@ def _conditional_action(action, timing, cond, leftovers=None):
     return triggers
 
 
-def _conditional_triggers(body, timing, cond, leftovers=None):
+def _conditional_triggers(body, timing, cond, leftovers=None, allow_hit_result=False):
     """识别受支持的「若…则…，否则…」句式。"""
     if not body.startswith("若"):
         raise _Reject("不是条件句")
@@ -705,6 +726,8 @@ def _conditional_triggers(body, timing, cond, leftovers=None):
         then_action = branches[:split_else].strip()
         else_action = branches[split_else + len("，否则"):].strip()
     true_cond, false_cond = _conditional_conditions(condition_text)
+    if not allow_hit_result and any(key in ("event.dodged", "event.immune") for key in true_cond):
+        raise _Reject("触发闪避或免疫的条件只支持受到攻击后")
     if else_action is not None and any(key == "target.status" for key in true_cond):
         raise _Reject("目标状态条件不支持否则")
     then_if = dict(cond)
@@ -1048,7 +1071,8 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
             cond["round.gte"] = n
     triggers = []
     if body.startswith("若"):
-        conditional = _conditional_triggers(body, protection_timing, cond, leftovers)
+        conditional = _conditional_triggers(body, protection_timing, cond, leftovers,
+                                            allow_hit_result=head == "受到攻击后")
         for trigger in conditional:
             trigger["when"] = when
         return {"id": plugin_id, "name": "子句翻译", "status": "待验证",

@@ -629,11 +629,11 @@ def test_soul_fragment_is_not_bound_by_neighbour_limit(clause):
 
 
 def test_incoming_attack_and_attack_after_conditions_stay_narrow():
-    for clause in (
-            "受到攻击后，若自身持有灵盾，降低敌阵1点通灵之魂",
-            "受到攻击后，若触发免疫，则获得2点通灵之魂（可触发2次）"):
-        plugin, rest = translate_partial(clause, "legend", "子句:0:legend:1")
-        assert plugin is None or rest
+    plugin, rest = translate_partial("受到攻击后，若自身持有灵盾，降低敌阵1点通灵之魂", "legend", "子句:0:legend:1")
+    assert plugin is None or rest
+    # 闪避建模后「若触发免疫/闪避」按受击结果条件翻译（event.immune / event.dodged）
+    plugin, rest = translate_partial("受到攻击后，若触发免疫，则获得2点通灵之魂（可触发2次）", "legend", "子句:0:legend:1")
+    assert rest == [] and only(plugin)["if"]["event.immune"] is True
 
     trigger = only(tr("受到攻击后，获得1点通灵之魂", "legend"))
     assert trigger["when"] == "受击后"

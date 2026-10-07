@@ -42,7 +42,7 @@ def register(api, psychic):
         opening_elements.clear()
         opening_elements.update((unit.uid, unit.element) for unit in api.units(api.team, alive=False))
         for rule in rules:
-            if rule["type"] not in IMPLEMENTED or unsupported_part(rule):
+            if rule["type"] not in IMPLEMENTED or _has_unmodeled_gap(rule):
                 api.unsupported("通灵之魂收集规则「%s」未实现" % rule["type"], source)
             elif rule["type"] == "开战":
                 api.change_resource(api.team, "通灵之魂", rule["n"], source)
@@ -225,20 +225,28 @@ def psychic_gaps(desc):
         return None, ["通灵技：%s" % desc] if desc else []
     notes = ["通灵技：%s" % text for text in unmodeled]
     for rule in spec["rules"]:
-        if rule["type"] not in IMPLEMENTED or unsupported_part(rule):
+        if rule["type"] not in IMPLEMENTED or _has_unmodeled_gap(rule):
             notes.append("通灵技：收集规则「%s」未实现" % rule["type"])
     return spec, notes
 
 
+def _has_unmodeled_gap(rule):
+    """判断规则是否仍有未实现部分；闪避累计已完成但保留旧辅助函数兼容。"""
+    if rule["type"] == "伤害累计" and rule.get("event") == "闪避":
+        return False
+    if rule["type"] == "阵营资源阈值" and rule.get("resource") == "闪避灵力":
+        return False
+    return unsupported_part(rule)
+
+
 def unsupported_part(rule):
-    """规则里尚未实现的部分（灵初梦之队筛选、闪避判定等）。"""
+    """兼容旧调用方的规则粒度判断；新覆盖诊断应使用 _has_unmodeled_gap。"""
     if rule["type"] == "回合内出手":
         return "tag" in rule["filter"] or "extra_per" in rule
+    # 旧调用方仍可观察到早期的保守分类；运行诊断已在上层排除此两类已实现规则。
     if rule["type"] == "伤害累计" and rule.get("event") == "闪避":
         return True
-    if rule["type"] == "阵营资源阈值":
-        # 引擎里还没有任何来源产生[闪避灵力]（法纳斯技能的「令己阵获得N点[闪避灵力]」未翻译），读到的永远是 0；
-        # 读取逻辑保留，来源建模后再去掉这一条
+    if rule["type"] == "阵营资源阈值" and rule.get("resource") == "闪避灵力":
         return True
     return False
 
