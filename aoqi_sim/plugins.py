@@ -11,6 +11,7 @@ import re
 from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job
 from .model import CONTRACT_KINDS
+from .status import is_no_action_status
 
 TIMINGS = ("开战", "大回合开始", "出手前", "攻击前", "受击", "受击后", "获得无法行动", "击杀", "首次死亡",
            "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后")
@@ -37,7 +38,9 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "敌阵首位", "目标与身后相邻1位", "敌阵同横排站位靠前2位",
                      "目标所在横排双攻最高1位", "自身与己阵同行生命值最低其他1位",
                      "敌阵与自身同站位",
-                     "攻击者同横排首位", "敌阵神通灵师")
+                     "攻击者同横排首位", "敌阵神通灵师", "身前相邻女性", "敌阵同横排双攻最高",
+                     "目标同横排生命上限最低1位", "自身同横排生命值上限最高1位",
+                     "赋能目标", "敌阵下1位出手")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
               "owner_vs_actor.restrained", "owner_vs_actor.not_restrained", "event.multiplier_gte",
@@ -62,7 +65,10 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "event.target_count_gte", "owner.actions_turn_gte", "owner.is_contract_of_caster",
               "owner.shield_gt0", "target.power_gte_owner_plus", "team.active_psychic_in",
               "team.alive_lt_enemy", "enemy.has_dead", "team.job_count_cmp", "event.blocked", "event.crit",
-              "owner.target_same_row")
+              "owner.target_same_row", "owner.front_adjacent_female", "team.god_element_kinds_gte",
+              "enemy.dead_count_lte", "enemy.dead_count_gt", "enemy.any_status", "enemy.same_row_all_dead",
+              "owner.hp_full", "owner.is_servant", "targets.any_shield", "owner.element_target_alive",
+              "enemy.no_action_count_gte", "owner.first_action_battle")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
 STATUSES = ("文档确认", "实战验证", "待验证")
@@ -284,6 +290,18 @@ def _check_trigger(t, where, declared=()):
         if key in ("team.dead_count_gte", "team.dead_count_lt") and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 %s 应为正整数" % (where, key))
+        if key in ("enemy.dead_count_lte", "enemy.dead_count_gt") and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+            raise PluginError("%s：条件 %s 应为非负整数" % (where, key))
+        if key in ("team.god_element_kinds_gte", "enemy.no_action_count_gte") and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 %s 应为正整数" % (where, key))
+        if key == "enemy.any_status" and not (isinstance(value, str) and value):
+            raise PluginError("%s：条件 enemy.any_status 应为非空状态名" % where)
+        if key in ("enemy.same_row_all_dead", "owner.front_adjacent_female", "owner.hp_full",
+                   "owner.is_servant", "targets.any_shield", "owner.element_target_alive",
+                   "owner.first_action_battle") and not isinstance(value, bool):
+            raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
         if key == "owner.resist_power_gte" and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
             raise PluginError("%s：条件 owner.resist_power_gte 应为非负数" % where)
@@ -448,6 +466,15 @@ def matches(cond, ctx, report_unsupported=None):
             if ctx.get("event_target_count", 0) < want:
                 return False
             continue
+        if key == "targets.any_shield":
+            units = ctx.get("units") or {}
+            targets = ctx.get("targets") or ([ctx.get("target")] if ctx.get("target") is not None else [])
+            found = any((units.get(uid) if isinstance(uid, str) else uid) is not None
+                        and (units.get(uid) if isinstance(uid, str) else uid).shield > 0
+                        for uid in targets)
+            if found != want:
+                return False
+            continue
         if key == "owner.actions_turn_gte":
             owner, engine = ctx.get("owner"), ctx.get("engine")
             if owner is None or engine is None or engine.turn_actors[owner.team].count(owner.uid) < want:
@@ -494,6 +521,87 @@ def matches(cond, ctx, report_unsupported=None):
             units = ctx.get("units") or {}
             dead = sum(1 for u in units.values() if u.team == ctx["team"] and not u.alive)
             if (dead >= want) != (key == "team.dead_count_gte"):
+                return False
+            continue
+        if key in ("enemy.dead_count_lte", "enemy.dead_count_gt"):
+            units = ctx.get("units") or {}
+            dead = sum(1 for unit in units.values() if unit.team != ctx["team"] and not unit.alive)
+            if (dead <= want) != (key == "enemy.dead_count_lte"):
+                return False
+            continue
+        if key == "team.god_element_kinds_gte":
+            units = ctx.get("units") or {}
+            elements = {str(unit.spec.get("element")) for unit in units.values()
+                        if unit.team == ctx["team"] and unit.spec.get("relation") is None
+                        and str(unit.spec.get("element")) in GOD_ELEMENTS}
+            if len(elements) < want:
+                return False
+            continue
+        if key == "enemy.any_status":
+            units, statuses = ctx.get("units") or {}, ctx.get("statuses")
+            if statuses is None or not any(unit.team != ctx["team"] and unit.alive
+                                           and statuses.has(unit.uid, want)
+                                           for unit in units.values()):
+                return False
+            continue
+        if key == "enemy.same_row_all_dead":
+            owner, dead_target, units = ctx.get("owner"), ctx.get("target"), ctx.get("units") or {}
+            if (owner is None or dead_target is None or dead_target.team == owner.team
+                    or dead_target.slot % 3 != owner.slot % 3 or dead_target.alive
+                    or any(unit.team != owner.team and unit.alive
+                           and unit.slot % 3 == owner.slot % 3 for unit in units.values())):
+                return False
+            continue
+        if key == "enemy.no_action_count_gte":
+            units, statuses = ctx.get("units") or {}, ctx.get("statuses")
+            if statuses is None:
+                return False
+            count = sum(1 for unit in units.values() if unit.team != ctx["team"] and unit.alive
+                        and any(is_no_action_status(status) for status in statuses.all(unit.uid)))
+            if count < want:
+                return False
+            continue
+        if key == "owner.front_adjacent_female":
+            owner, units = ctx.get("owner"), ctx.get("units") or {}
+            if owner is None:
+                return False
+            found = any(unit.team == owner.team and unit.slot % 3 == owner.slot % 3
+                        and unit.slot // 3 == owner.slot // 3 - 1 and unit.spec.get("sex") == "女"
+                        for unit in units.values())
+            if found != want:
+                return False
+            continue
+        if key == "owner.hp_full":
+            owner = ctx.get("owner")
+            if owner is None or (owner.alive and owner.hp >= owner.max_hp) != want:
+                return False
+            continue
+        if key == "owner.is_servant":
+            owner = ctx.get("owner")
+            if owner is None:
+                return False
+            relation = (owner.spec.get("relation") or {}) if owner is not None else {}
+            if (relation.get("kind") == "神使") != want:
+                return False
+            continue
+        if key == "owner.element_target_alive":
+            owner, engine = ctx.get("owner"), ctx.get("engine")
+            sources = engine.input.get("sources", {}) if engine is not None else {}
+            code = sources.get("formation_code") or {}
+            rows = code.get("element_skills") or []
+            found = False
+            if owner is not None:
+                found = any(row.get("caster_uid") == owner.uid
+                            and row.get("target_uid") in (engine.units if engine is not None else {})
+                            and engine.units[row["target_uid"]].alive for row in rows)
+            if found != want:
+                return False
+            continue
+        if key == "owner.first_action_battle":
+            owner, counters = ctx.get("owner"), ctx.get("unit_counters")
+            if owner is None or counters is None:
+                return False
+            if (counters.get((owner.uid, "本场出手次数"), 0) == 1) != want:
                 return False
             continue
         if key == "team.job_count_cmp":
@@ -929,6 +1037,42 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.team != owner.team and u.alive
              and u.slot % 3 == owner.slot % 3), key=lambda u: (u.slot // 3, u.slot, u.uid))[:2]
+    elif selector == "身前相邻女性":
+        owner = ctx.get("owner")
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if u.team == owner.team and u.alive and u.spec.get("sex") == "女"
+             and u.slot % 3 == owner.slot % 3 and u.slot // 3 == owner.slot // 3 - 1),
+            key=lambda u: (u.slot, u.uid))
+    elif selector == "敌阵同横排双攻最高":
+        owner = ctx.get("owner")
+        candidates = [] if owner is None else [u for u in units.values()
+                                               if u.team != owner.team and u.alive
+                                               and u.slot % 3 == owner.slot % 3]
+        picked = sorted(candidates,
+                        key=lambda u: (-max((u.stat("超物攻") or 0, u.stat("超魔攻") or 0)), u.slot, u.uid))[:1]
+    elif selector.startswith("目标同横排生命上限最低"):
+        target = ctx.get("target")
+        count = int(selector[len("目标同横排生命上限最低"):-1])
+        candidates = [] if target is None else [u for u in units.values() if u.team == target.team and u.alive
+                                                and u.slot % 3 == target.slot % 3]
+        picked = sorted(candidates, key=lambda u: (u.max_hp, u.slot, u.uid))[:count]
+    elif selector == "自身同横排生命值上限最高1位":
+        owner = ctx.get("owner")
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if u.team == owner.team and u.alive
+             and u.slot % 3 == owner.slot % 3), key=lambda u: (-u.max_hp, u.slot, u.uid))[:1]
+    elif selector == "赋能目标":
+        owner, engine = ctx.get("owner"), ctx.get("engine")
+        sources = engine.input.get("sources", {}) if engine is not None else {}
+        rows = ((sources.get("formation_code") or {}).get("element_skills") or [])
+        row = next((item for item in rows if owner is not None and item.get("caster_uid") == owner.uid), None)
+        target = units.get(row.get("target_uid")) if row is not None else None
+        picked = [target] if target is not None else []
+    elif selector == "敌阵下1位出手":
+        owner, engine = ctx.get("owner"), ctx.get("engine")
+        side = 1 - owner.team if owner is not None else 1 - ctx["team"]
+        queue = engine.queue.queues[side] if engine is not None else []
+        picked = [units[uid] for uid in queue if uid in units and units[uid].alive][:1]
     elif selector == "目标所在横排双攻最高1位":
         target = ctx.get("target")
         candidates = [] if target is None else [

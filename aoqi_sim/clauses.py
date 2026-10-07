@@ -4,15 +4,27 @@
 翻译结果一律标为「待验证」。
 """
 import re
+import copy
 
 from .skills import PARAM_SCALE, parse_param
 from .jobs import BASE_JOBS
+from .mods import ULTIMATE_COUNTER
 from .status import VALUE_KEYED
 
 # 「出手后」映射到引擎的「出手结算后」：基础气势（超杀清零）与「持续N次出手」的递减都在「出手后」钩子之后，
 # 技能文字里的出手后效果应在它们之后生效（与雷 race6986 的处理一致）。
 # 「通灵后」由重放识别出通灵事件后触发引擎时机「通灵」（见 aoqi_sim/replay.py 的 psychic_events）。
 _TIMINGS = (
+    (re.compile(r"^首次死亡后$"), "首次死亡"),
+    (re.compile(r"^首次受到攻击后$"), "受击后"),
+    (re.compile(r"^自身首次出手后$"), "出手结算后"),
+    (re.compile(r"^首次出手前$"), "出手前"),
+    (re.compile(r"^己阵精灵触发暴击后$"), "受击后"),
+    (re.compile(r"^敌阵同横排的精灵都死亡时$"), "首次死亡"),
+    (re.compile(r"^恢复生命值后或获得\[灵力枷锁\]后$"), "回血后"),
+    (re.compile(r"^攻击后或受到攻击后$"), "受击后"),
+    (re.compile(r"^累计释放(\d+)次超杀后$"), "出手结算后"),
+    (re.compile(r"^第(\d+)、(\d+)个大回合开始时$"), "大回合开始"),
     (re.compile(r"^攻击前$"), "攻击前"),
     (re.compile(r"^受到攻击前$"), "攻击前"),
     (re.compile(r"^完整出手后$"), "出手结算后"),
@@ -39,6 +51,15 @@ _TIMINGS = (
 # 主语 + 动词 → 选择器
 _SUBJECTS = (
     ("令灵初正理获得", "自身"),
+    ("灵初金玉获得", "自身"),
+    ("令自身与自身存活的契约精灵获得", "自身及契约精灵"),
+    ("令身前相邻站位的女性精灵获得", "身前相邻女性"),
+    ("令敌阵同横排双攻最大值最高的1位精灵获得", "敌阵同横排双攻最高"),
+    ("令目标同横排生命上限最低且存活的1位精灵获得", "目标同横排生命上限最低1位"),
+    ("令自身同横排生命值上限最高的1位存活精灵获得", "自身同横排生命值上限最高1位"),
+    ("令自身的赋能目标获得", "赋能目标"),
+    ("令其获得", "赋能目标"),
+    ("令敌阵下1位出手的精灵获得", "敌阵下1位出手"),
     ("令敌阵与自身站位相同的精灵获得", "敌阵与自身同站位"),
     ("令敌阵首位精灵获得", "敌阵首位"),
     ("令目标所在横排双攻最大值最高的1位精灵获得", "目标所在横排双攻最高1位"),
@@ -68,10 +89,12 @@ _SUBJECTS = (
     ("令敌阵神通灵师获得", "敌阵神通灵师"),
     ("令敌阵所有精灵获得", "敌阵所有精灵"), ("令敌阵全体精灵获得", "敌阵所有精灵"),
     ("令己阵所有存活精灵获得", "己阵全体"), ("令己阵所有精灵获得", "己阵全体"),
+    ("令契约精灵获得", "自身契约精灵"), ("自身获得", "自身"),
     ("令己阵全体精灵获得", "己阵全体"),
     ("令己阵全阵女性精灵获得", "己阵女性目标"),
     ("令己阵女性精灵获得", "己阵女性目标"),
     ("令所有攻击目标获得", "攻击目标全体"),
+    ("令所有攻击目标永久获得", "攻击目标全体"),
     ("令自身身后的存活精灵获得", "自身身后存活精灵"),
     ("令非神攻目标获得", "目标非神攻"), ("令神攻目标获得", "目标神攻"),
     ("令攻击目标永久获得", "目标"), ("令目标永久获得", "目标"),
@@ -96,10 +119,12 @@ def _trigger_target(when, cond, selector, effects):
     return trigger
 
 
-_HEAL = re.compile(r"^恢复自身(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|基础生命值上限(\d+(?:\.\d+)?)%的生命值)$")
+_HEAL = re.compile(
+    r"^恢复(?:自身)?(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|"
+    r"基础生命(?:值)?上限(\d+(?:\.\d+)?)%的生命值)$")
 _LOWEST_HEALTH_HEAL = re.compile(
     r"^令己阵生命值最低的([1-9])位(?:存活)?精灵恢复自身"
-    r"(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|基础生命值上限(\d+(?:\.\d+)?)%的生命值)$")
+    r"(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|基础生命(?:值)?上限(\d+(?:\.\d+)?)%的生命值)$")
 _LOWEST_HEALTH_SHIELD = re.compile(
     r"^令己阵生命值最低的([1-9])位(?:存活)?精灵获得自身(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
 _SHIELD = re.compile(
@@ -140,6 +165,8 @@ _ENTRY = re.compile(r"^(?:(\d+)次)?\[([^\]·]+)(?:·([^\]]+))?\]$")
 _BARE_STAT = re.compile(r"^([\u4e00-\u9fa5]+?提升)(?:永久)?(\d+(?:\.\d+)?)%$")
 _PANEL_FULL_DAMAGE = re.compile(
     r"^进入战斗时，获得x点\[全伤提升\]（x等于自身(暴击率|格挡率)乘以(388|288)）$")
+_PANEL_BLOCK_POWER = re.compile(r"^(?:获得)?x点\[格挡之力\]（x等于自身(暴击率|格挡率)乘以(\d+)）$")
+_LIFE_MAX_UP = re.compile(r"^(?:获得)?生命值和生命上限提升(\d+(?:\.\d+)?)%$")
 _DAMAGE_STATUSES = frozenset(("伤害提升", "伤害降低", "受伤降低", "受伤提升", "暴伤提升", "斗志昂扬",
                               "固伤提升", "固伤降低", "全伤提升"))
 _EXTRA = ("连击", "二段连击", "连携")
@@ -374,8 +401,8 @@ def _status_effect(name, arg, charges, notes, selector):
             effect["params"] = {key: value * PARAM_SCALE.get(name, 1)}
     elif name != "集中" and arg is not None:
         raise _Reject("%s 不应带参数" % name)
-    if name in ("死亡复生", "连携储备", "暴击蓄力"):
-        # 这三类效果按次数储存；暴击蓄力每次完整出手最多消耗一层。
+    if name in ("死亡复生", "连携储备", "暴击蓄力", "回气储备"):
+        # 这些效果按次数储存；暴击蓄力每次完整出手最多消耗一层。
         effect["charges"] = charges or 1
     elif charges is not None:
         effect["charges"] = charges
@@ -394,7 +421,8 @@ def _status_effect(name, arg, charges, notes, selector):
                 allied = (selector == "自身" or selector.startswith("己阵")
                           or selector.startswith("自身"))
                 enemy = selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体", "敌阵所有精灵",
-                                     "敌阵同横排首位", "敌阵同横排末位")
+                                     "敌阵同横排首位", "敌阵同横排末位", "敌阵同横排双攻最高",
+                                     "敌阵下1位出手", "目标同横排生命上限最低1位", "行动者")
                 if not allied and not enemy:
                     raise _Reject("完整回合的计数方与对象阵营不明确")
                 if (side == "己阵") != allied:
@@ -464,8 +492,17 @@ def _object(obj, selector, notes):
     m = _ENTRY.match(obj)
     if m:
         charges, name, arg = (int(m.group(1)) if m.group(1) else None), m.group(2), m.group(3)
+        if name in ("焚寂之力", "曼陀罗尖啸"):
+            if arg is not None or any(kind not in ("limit", "duration") for kind, _ in notes):
+                raise _Reject(name)
+            converted = _status_effect("暴伤提升", "100%", None, (), selector)
+            converted["duration"] = {"unit": "出手", "left": 1}
+            return converted
         if name in _EXTRA:
-            if arg is not None or any(k != "limit" for k, _ in notes):
+            optional_recharge = (name == "连携" and all(
+                kind == "limit" or (kind == "unknown" and value.startswith((
+                    "有40%概率额外获得", "未获得则下次获得概率增加至100%"))) for kind, value in notes))
+            if arg is not None or (any(k != "limit" for k, _ in notes) and not optional_recharge):
                 raise _Reject(name)
             effect = {"effect": "额外出手", "kind": name}
             if charges is not None:
@@ -487,7 +524,10 @@ def _object(obj, selector, notes):
         if m is not None:
             name = _status_name(m.group(1))
             if name is not None:
-                return _status_effect(name, m.group(2) + "%", None, notes, selector)
+                stat_notes = list(notes)
+                if "永久" in m.group(1):
+                    stat_notes.append(("permanent_gain", None))
+                return _status_effect(name, m.group(2) + "%", None, stat_notes, selector)
     non_limit = [(kind, value) for kind, value in notes if kind != "limit"]
     shield_supplement = (_SHIELD.match(obj) is not None
                          and (selector == "自身" or selector.startswith("自身与己阵"))
@@ -587,9 +627,14 @@ def _segment(seg, timing, leftovers=None):
         if any(kind != "per_dead_unit_once" for kind, _ in notes):
             raise _Reject("首次死亡计数的说明无法识别")
         return "自身", [{"effect": "改计数", "name": "轮回灵力", "value": int(death_gain.group(1))}], []
+    panel_block = _PANEL_BLOCK_POWER.match(seg.strip())
+    if panel_block is not None:
+        return "自身", [{"effect": "改计数", "name": "格挡之力", "value": 0,
+                         "panel_value": {"stat": panel_block.group(1),
+                                         "factor": int(panel_block.group(2))}}], []
     destroy_rate = _DESTROY_RATE.match(_strip_parentheticals(seg).strip())
     if destroy_rate is not None:
-        if timing != "出手结算后":
+        if timing not in ("出手结算后", "受击后"):
             raise _Reject("双攻最大值毁灭伤害的时机")
         if destroy_rate.group("lowest"):
             selector = "敌阵生命值最低%s位" % destroy_rate.group("lowest")
@@ -602,6 +647,8 @@ def _segment(seg, timing, leftovers=None):
         effect = {"effect": "毁灭伤害", "rate": float(destroy_rate.group("rate")) / 100}
         if split_total:
             effect["split_total"] = True
+        if timing in ("受到攻击前", "首次受到攻击后", "受到攻击后") and selector == "目标":
+            selector = "行动者"
         return selector, [effect], []
     bracket_at = seg.find("[")
     verb = seg if bracket_at < 0 else seg[:bracket_at]
@@ -616,11 +663,26 @@ def _segment(seg, timing, leftovers=None):
     if m:
         notes = []
         for paren in _parentheticals(seg):
-            notes += _annotations(paren)
+            notes += _annotations(paren, allow_unknown=leftovers is not None)
         limits = [value for kind, value in notes if kind == "limit"]
-        if any(kind != "limit" for kind, _ in notes):
+        ignored_scaling = [value for kind, value in notes
+                           if kind == "unknown" and (value.startswith("每使用1位女性精灵就令该数值提升")
+                                                      or value.startswith("上限100%"))]
+        if any(kind != "limit" and value not in ignored_scaling for kind, value in notes):
             raise _Reject("回血说明")
         return "自身", [{"effect": "回血", "base_hp_rate": float(m.group(1) or m.group(2)) / 100}], limits
+    life_up = _LIFE_MAX_UP.match(_strip_parentheticals(seg).strip())
+    if life_up is not None:
+        notes = []
+        for paren in _parentheticals(seg):
+            notes.extend(_annotations(paren, allow_unknown=leftovers is not None))
+        limits = [value for kind, value in notes if kind == "limit"]
+        ignored_scaling = [value for kind, value in notes
+                           if kind == "unknown" and (value.startswith("每使用1位女性精灵就令该数值提升")
+                                                      or value.startswith("上限100%"))]
+        if any(kind != "limit" and value not in ignored_scaling for kind, value in notes):
+            raise _Reject("生命上限提升说明")
+        return "自身", [{"effect": "生命上限提升", "rate": float(life_up.group(1)) / 100}], limits
     lowest_heal = _LOWEST_HEALTH_HEAL.match(heal_text)
     lowest_shield = _LOWEST_HEALTH_SHIELD.match(heal_text)
     if lowest_heal is not None or lowest_shield is not None:
@@ -654,6 +716,8 @@ def _segment(seg, timing, leftovers=None):
                     or lower_block.group("remove"))
         subject = lower_block.group("subject") or "目标"
         selector = _LOWER_BLOCK_POWER_SELECTORS.get(subject, subject)
+        if selector == "目标" and timing in ("受到攻击前", "首次受到攻击后", "受到攻击后"):
+            selector = "行动者"
         if selector == "目标" and timing not in ("出手前", "出手结算后", "攻击前"):
             raise _Reject("只有出手前或出手后有目标")
         return selector, [{"effect": "改计数", "name": "格挡之力", "value": -value}], \
@@ -674,6 +738,8 @@ def _segment(seg, timing, leftovers=None):
                 raise _Reject("降低气势的说明")
         subject = lower_vigour.group("subject")
         selector = _LOWER_VIGOUR_SELECTORS.get(subject, subject)
+        if selector == "目标" and timing in ("受到攻击前", "首次受到攻击后", "受到攻击后"):
+            selector = "行动者"
         if selector == "目标" and timing not in ("出手前", "出手结算后", "攻击前", "受击后"):
             raise _Reject("只有出手前或出手后有目标")
         return selector, [effect], limits
@@ -683,6 +749,8 @@ def _segment(seg, timing, leftovers=None):
             break
     else:
         raise _Reject(seg)
+    if selector == "目标" and timing in ("受到攻击前", "首次受到攻击后", "受到攻击后"):
+        selector = "行动者"
     if selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体") and timing not in (
             "出手前", "出手结算后", "攻击前"):
         raise _Reject("只有出手前或出手后有目标")
@@ -726,7 +794,12 @@ def _segment(seg, timing, leftovers=None):
                 raise
             part_leftovers.append(part.strip())  # 部分翻译：这个宾语留作未建模
             continue
-        part_leftovers.extend(value for kind, value in notes if kind == "unknown")
+        optional_recharge_notes = (effect.get("effect") == "额外出手" and effect.get("kind") == "连携"
+                                   and all(kind == "limit" or (kind == "unknown" and value.startswith((
+                                       "有40%概率额外获得", "未获得则下次获得概率增加至100%")))
+                                           for kind, value in notes))
+        if not optional_recharge_notes:
+            part_leftovers.extend(value for kind, value in notes if kind == "unknown")
         limits += [v for k, v in notes if k == "limit"]
         effects.append(effect)
         explicit.append(bool(_parentheticals(part)))
@@ -783,11 +856,31 @@ def _conditional_conditions(text):
         row_count = re.match(r"^敌阵同横排存在(\d+)位精灵$", atom)
         hp_rate = re.match(r"^自身当前生命值(?:比例)?大于等于(\d+(?:\.\d+)?)%$", atom)
         dead_count = re.match(r"^己阵死亡的精灵数量大于等于(\d+)位$", atom)
+        own_dead_count = re.match(r"^己阵死亡精灵数大于等于(\d+)$", atom)
+        enemy_dead_lte = re.match(r"^敌阵死亡精灵数量小于等于(\d+)位$", atom)
+        god_kinds = re.match(r"^己阵使用精灵的神属性种类大于等于(\d+)种$", atom)
+        no_action_count = re.match(r"^敌阵带有无法行动状态的精灵数量大于等于(\d+)$", atom)
+        enemy_status = re.match(r"^敌阵存在有\[([^\]]+)\]的存活精灵$", atom)
+        target_count = re.match(r"^攻击(\d+)位不同的目标$", atom)
         resist = re.match(r"^自身拥有的\[抵抗之力\]大于等于(\d+)点$", atom)
         base_crit = re.match(r"^自身基础暴击率大于等于(\d+(?:\.\d+)?)%$", atom)
         resource_lte = re.match(r"^己阵\[([^\]]+)\]小于等于(\d+)点$", atom)
         if dead_count:
             key, value, inverse = "team.dead_count_gte", int(dead_count.group(1)), "team.dead_count_lt"
+        elif own_dead_count:
+            key, value, inverse = "team.dead_count_gte", int(own_dead_count.group(1)), "team.dead_count_lt"
+        elif enemy_dead_lte:
+            key, value, inverse = "enemy.dead_count_lte", int(enemy_dead_lte.group(1)), "enemy.dead_count_gt"
+        elif god_kinds:
+            key, value, inverse = "team.god_element_kinds_gte", int(god_kinds.group(1)), None
+        elif no_action_count:
+            key, value, inverse = "enemy.no_action_count_gte", int(no_action_count.group(1)), None
+        elif enemy_status:
+            key, value, inverse = "enemy.any_status", enemy_status.group(1), None
+        elif target_count:
+            key, value, inverse = "event.target_count_gte", int(target_count.group(1)), None
+        elif atom == "自身身前相邻站位有使用女性精灵":
+            key, value, inverse = "owner.front_adjacent_female", True, "owner.front_adjacent_female"
         elif base_crit:
             key, value, inverse = "owner.base_crit_gte", float(base_crit.group(1)) / 100, None
         elif resist:
@@ -798,7 +891,18 @@ def _conditional_conditions(text):
         elif row_count:
             key, value, inverse = "enemy.same_row_count_gte", int(row_count.group(1)), None
         elif atom == "自身满血":
+            # 保留旧句式既有的插件条件结构；新句式使用明确的 owner 条件。
             key, value, inverse = "actor.hp_full", True, "actor.hp_full"
+        elif atom == "自身生命值为满":
+            key, value, inverse = "owner.hp_full", True, "owner.hp_full"
+        elif atom == "自身不是神使":
+            key, value, inverse = "owner.is_servant", False, None
+        elif atom == "自身的赋能目标存活":
+            key, value, inverse = "owner.element_target_alive", True, None
+        elif atom == "攻击目标中有任意目标拥有灵盾值":
+            key, value, inverse = "targets.any_shield", True, "targets.any_shield"
+        elif atom == "攻击男性精灵":
+            key, value, inverse = "target.sex", "男", "target.sex"
         elif atom == "触发闪避":
             key, value, inverse = "event.dodged", True, None
         elif atom == "触发免疫":
@@ -827,7 +931,11 @@ def _conditional_conditions(text):
             raise _Reject("同一条件无法重复表示")
         true_if[key] = value
         if inverse is not None:
-            inverse_value = (not value) if key in ("owner.has_contract", "actor.hp_full") else value
+            inverse_value = (not value) if key in (
+                "owner.has_contract", "actor.hp_full", "owner.hp_full", "owner.front_adjacent_female",
+                "targets.any_shield") else value
+            if key == "target.sex":
+                inverse_value = "女" if value == "男" else "男"
             if inverse in false_if and false_if[inverse] != inverse_value:
                 raise _Reject("同一条件无法重复表示")
             false_if[inverse] = inverse_value
@@ -845,6 +953,9 @@ def _conditional_conditions(text):
 def _conditional_action(action, timing, cond, leftovers=None):
     """一个条件分支的动作 → 按不同对象生成一个或多个触发器。"""
     action = action.strip()
+    approximate_third = re.match(r"^在攻击第3位目标前", action)
+    if approximate_third is not None:
+        action = action[approximate_third.end():].lstrip("，, ")
     if action.startswith("额外"):
         action = action[len("额外"):].lstrip()
     if not action:
@@ -878,6 +989,8 @@ def _conditional_action(action, timing, cond, leftovers=None):
         raise _Reject("条件分支内没有可翻译的动作")
     if leftovers is not None:
         leftovers.extend(part_leftovers)
+        if approximate_third is not None:
+            leftovers.append("在攻击第3位目标前（按出手前处理）")
     if unique:
         if len(triggers) > 1:
             raise _Reject("多个对象共享触发限制")
@@ -933,7 +1046,7 @@ def _conditional_triggers(body, timing, cond, leftovers=None, allow_hit_result=F
     # 「上述所有效果可触发N次」写在最后一个分支末尾，管的是整句：各分支共用同一个计数（limit.group）
     whole = [dict(t["limit"]) for t in branch_triggers if t.get("limit") and t["limit"].get("whole")]
     if whole:
-        if any(x != whole[0] for x in whole) or branch_leftovers:
+        if any(x != whole[0] for x in whole):
             raise _Reject("整句次数限制与分支不一致")
         shared = dict(whole[0], group="上述所有效果")
         shared.pop("whole")
@@ -970,6 +1083,94 @@ def _translate_probability_instant(clause, source, plugin_id, origin, skill_id, 
     plugin["source"]["text"] = clause
     plugin["note"] += "；瞬杀触发概率为 %.1f%%" % (chance * 100)
     return True, plugin
+
+
+def _translate_cumulative_damage_clause(clause, source, plugin_id, origin):
+    pattern = re.compile(
+        r"^自身受到攻击后，每累计令(\d+(?:\.\d+)?)%攻击伤害触发格挡，获得\[曼陀罗尖啸\]"
+        r"（持续1次攻击）、暴击率永久提升(\d+(?:\.\d+)?)%（上述所有效果可触发(\d+)次）$")
+    match = pattern.match(clause.strip())
+    if match is None or source != "legend":
+        return None
+    threshold, crit, limit = float(match.group(1)), float(match.group(2)) / 100, int(match.group(3))
+    effects = [
+        {"effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+         "params": {"value": 1.0}, "duration": {"unit": "出手", "left": 1}},
+        {"effect": "加状态", "name": "暴击率提升", "tags": ["灵初", "正面"],
+         "params": {"value": crit}},
+    ]
+    return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+            "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+            "note": "只累计持有者成功格挡的受击段倍率百分数；每满阈值触发一次效果，单段超额可连续触发，最多触发%d次；不模拟额外格挡判定" % limit,
+            "triggers": [{"when": "受击后", "if": {"target.is_owner": True, "event.blocked": True}, "target": "自身",
+                          "do": [{"effect": "累计伤害触发", "counter": "曼陀罗累计", "threshold": int(threshold),
+                                  "max_triggers": limit, "effects": effects}]}]}
+
+
+def _finalize_batch2_triggers(triggers, head, text, round_pair=None):
+    """落实本批需要跨时机或特殊计数口径的触发器形状。"""
+    if head == "首次死亡后":
+        for trigger in triggers:
+            trigger.setdefault("limit", {})["per_battle"] = 1
+            for effect in trigger["do"]:
+                if effect.get("effect") == "回血":
+                    effect["revive"] = True
+    elif head == "首次受到攻击后":
+        for trigger in triggers:
+            trigger.setdefault("limit", {})["per_battle"] = 1
+    elif head == "己阵精灵触发暴击后":
+        for trigger in triggers:
+            limit = trigger.setdefault("limit", {})
+            limit.update({"per_battle": 1, "per_actor": True})
+    elif round_pair is not None:
+        first, second = int(round_pair.group(1)), int(round_pair.group(2))
+        result = []
+        for round_number in (first, second):
+            for trigger in triggers:
+                item = copy.deepcopy(trigger)
+                item.setdefault("if", {}).update({"round.gte": round_number,
+                                                   "round.lte": round_number})
+                result.append(item)
+        triggers[:] = result
+    if head == "攻击后或受到攻击后":
+        result = []
+        for trigger in triggers:
+            attack = copy.deepcopy(trigger)
+            attack["limit"] = dict(attack.get("limit") or {}, per_round=2,
+                                   group="攻击后或受到攻击后", group_mode="same_event")
+            result.append(attack)
+            received = copy.deepcopy(trigger)
+            received["if"] = dict(received.get("if") or {})
+            received["if"].pop("actor.is_owner", None)
+            received["if"].pop("skill.kind", None)
+            received["if"]["target.is_owner"] = True
+            if received.get("target") == "目标":
+                received["target"] = "行动者"
+            received["limit"] = dict(received.get("limit") or {}, per_round=2,
+                                      group="攻击后或受到攻击后", group_mode="same_event")
+            result.append(received)
+        triggers[:] = result
+    elif head == "恢复生命值后或获得[灵力枷锁]后":
+        result = []
+        for trigger in triggers:
+            recovery = copy.deepcopy(trigger)
+            recovery["limit"] = dict(recovery.get("limit") or {},
+                                     group="恢复生命值或获得灵力枷锁")
+            result.append(recovery)
+            lock = copy.deepcopy(trigger)
+            lock["when"] = "获得无法行动"
+            lock["limit"] = dict(lock.get("limit") or {},
+                                 group="恢复生命值或获得灵力枷锁")
+            result.append(lock)
+        triggers[:] = result
+    if "每使用1位女性精灵" in text:
+        # 按题面允许先只采用基础值；注记要明确动态上阵人数未纳入。
+        return "女性精灵数量带来的数值提升未建模，按基础数值处理"
+    if "有40%概率额外获得1次[回气储备]" in text:
+        return "额外获得回气储备的概率及失败后概率递增未建模，仅翻译连携"
+    if "攻击第3位目标前" in text:
+        return "在攻击第3位目标前按出手前处理"
+    return None
 
 
 def _normalize_clause(clause, source):
@@ -1137,6 +1338,9 @@ def _translate_action_tier(clause, source, plugin_id, origin, leftovers):
 
 def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
     text = clause.strip()
+    cumulative = _translate_cumulative_damage_clause(text, source, plugin_id, origin)
+    if cumulative is not None:
+        return cumulative
     tier = _translate_action_tier(text, source, plugin_id, origin, leftovers)
     if tier is not None:
         return tier
@@ -1220,7 +1424,35 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
                 "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
                 "note": "开战时按自身面板属性乘以系数后向下取整赋予全伤提升",
                 "triggers": [{"when": "开战", "target": "自身", "do": [effect]}]}
-    head, sep, body = text.partition("，")
+    if (source in ("normal", "ultimate") and text.startswith("若")
+            and _find_top_separator(text, "，则") is not None):
+        # 无明确时机的条件子句沿用原子句所在技能的出手前时机。
+        # 先按完整「若…，则…」识别，避免把条件内的逗号误当成时机分隔。
+        implicit_condition_timing = "出手结算后" if "赋能目标存活" in text else "出手前"
+        head, sep, body = ("出手后" if implicit_condition_timing == "出手结算后" else "出手前"), "，", text
+    else:
+        head, sep, body = text.partition("，")
+    implicit_condition_timing = None
+    if not sep:
+        if source in ("normal", "ultimate") and text.startswith("若"):
+            implicit_condition_timing = "出手结算后" if "赋能目标存活" in text else "出手前"
+            head = "出手后" if implicit_condition_timing == "出手结算后" else "出手前"
+            body, sep = text, "，"
+        life_up = _LIFE_MAX_UP.match(_strip_parentheticals(text).strip()) if source == "legend" else None
+        if life_up is not None:
+            try:
+                selector, effects, limits = _segment(text, "开战", leftovers)
+            except _Reject:
+                raise _Reject("生命上限提升无法解析")
+            trigger = {"when": "开战", "target": selector, "do": effects}
+            if limits:
+                if len(limits) != 1:
+                    raise _Reject("生命上限提升次数限制冲突")
+                trigger["limit"] = dict((key, value) for key, value in limits[0].items() if key != "whole")
+            return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+                    "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+                    "note": "无时机的天命生命值和生命上限提升按开战时生效处理",
+                    "triggers": [trigger]}
     if not sep:
         if source == "legend" and text.startswith("获得"):
             try:
@@ -1237,10 +1469,22 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
         raise _Reject("没有时机")
     if body.startswith("若") and "双攻最大值的毁灭伤害" in body:
         raise _Reject("带条件的双攻最大值毁灭伤害选人规则未知")
+    attack_or_received = head == "攻击后或受到攻击后"
+    recover_or_lock = head == "恢复生命值后或获得[灵力枷锁]后"
+    cumulative_ult = re.match(r"^累计释放(\d+)次超杀后$", head)
+    round_pair = re.match(r"^第(\d+)、(\d+)个大回合开始时$", head)
     attack_jobs = None
     complete_head = re.match(r"^(己阵)?完整回合结束后（持续(\d+)个完整回合）$", head)
     team_turn_mod = re.match(r"^每([1-9]\d*)个己阵完整回合结束后$", head)
-    if complete_head:
+    if attack_or_received:
+        when, m = "受击后", None
+    elif recover_or_lock:
+        when, m = "回血后", None
+    elif cumulative_ult is not None:
+        when, m = "出手结算后", None
+    elif round_pair is not None:
+        when, m = "大回合开始", None
+    elif complete_head:
         when, m = "完整回合结束后", None
     elif team_turn_mod is not None:
         when, m = "完整回合结束后", None
@@ -1261,11 +1505,14 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
                     raise _Reject(head)
                 attack_jobs = [job for job in re.split(r"[或、]", m.group(1)) if job]
                 when, m = "出手前", None
-    protection_timing = "受到攻击前" if head == "受到攻击前" else when
+    protection_timing = head if head in ("受到攻击前", "首次受到攻击后", "受到攻击后") else when
     if head == "攻击后" and "双攻最大值的毁灭伤害" in body:
         # 已支持的毁灭伤害旧句式仍按出手结算时机处理；普通「攻击后」映射为受击后。
         when, m = "出手结算后", None
         protection_timing = when
+    per_attacker_once = head == "己阵精灵触发暴击后" and "每位精灵仅触发1次" in body
+    if per_attacker_once:
+        body = body.replace("（每位精灵仅触发1次）", "")
     if body.startswith("就"):
         body = body[1:].lstrip()
     cond = {}
@@ -1284,6 +1531,27 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
         cond["actor.is_owner"] = True
     elif head == "受到攻击前":
         cond["target.is_owner"] = True
+    elif head == "首次死亡后":
+        cond["target.is_owner"] = True
+    elif head == "首次受到攻击后":
+        cond["target.is_owner"] = True
+    elif head in ("自身首次出手后", "首次出手前"):
+        cond["actor.is_owner"] = True
+        cond["owner.first_action_battle"] = True
+    elif head == "己阵精灵触发暴击后":
+        cond["actor.side"] = "己阵"
+        cond["event.crit"] = True
+    elif head == "敌阵同横排的精灵都死亡时":
+        cond["enemy.same_row_all_dead"] = True
+    elif recover_or_lock:
+        cond["target.is_owner"] = True
+    elif attack_or_received:
+        cond["actor.is_owner"] = True
+        if source in ("normal", "ultimate"):
+            cond["skill.kind"] = source
+    elif cumulative_ult is not None:
+        cond["actor.is_owner"] = True
+        cond["owner.counter_eq"] = {"name": ULTIMATE_COUNTER, "value": int(cumulative_ult.group(1))}
     elif head == "完整出手后":
         cond["actor.is_owner"] = True
     elif head == "己阵完整回合结束后":
@@ -1335,9 +1603,11 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
                                             allow_hit_result=head == "受到攻击后")
         for trigger in conditional:
             trigger["when"] = when
+        note = _finalize_batch2_triggers(conditional, head, text, round_pair)
         return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
                 "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
-                "note": "由 aoqi_sim/clauses.py 自动翻译", "triggers": conditional}
+                "note": "由 aoqi_sim/clauses.py 自动翻译" + ("；" + note if note else ""),
+                "triggers": conditional}
     parts = []                                   # [(片段原文, 选择器, 积木, 次数限制)]
     action_segments = []
     for segment in _split_top(body, "，"):
@@ -1404,6 +1674,8 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
                 if key in actual_limit and actual_limit[key] != value:
                     raise _Reject("整体与片段的触发限制冲突")
                 actual_limit[key] = value
+        if head == "受到攻击前" and whole_limit and len(parts) > 1:
+            actual_limit.update({"group": "受到攻击前上述效果", "group_mode": "same_event"})
         if not actual_limit:
             actual_limit = None
         if (triggers and triggers[-1]["target"] == target
@@ -1421,11 +1693,16 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
         if len(triggers) != 1:
             raise _Reject("首次受到伤害后的次数限制只能用于一个对象")
         triggers[0].setdefault("limit", {})["per_battle"] = 1
+    if per_attacker_once:
+        for trigger in triggers:
+            trigger.setdefault("limit", {}).update({"per_battle": 1, "per_actor": True})
+    note = _finalize_batch2_triggers(triggers, head, text, round_pair)
     for seg, selector, effects, _ in local_soul:
         triggers.append({"when": when, "if": dict(cond), "target": selector, "do": effects})
     return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
             "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
-            "note": "由 aoqi_sim/clauses.py 自动翻译", "triggers": triggers}
+            "note": "由 aoqi_sim/clauses.py 自动翻译" + ("；" + note if note else ""),
+            "triggers": triggers}
 
 
 def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):

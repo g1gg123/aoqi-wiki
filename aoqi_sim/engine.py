@@ -762,6 +762,7 @@ class Engine(object):
         self.current_kind = kind
         self.current_skill_id = skill.get("id")
         self.current_from_queue = from_queue
+        self.unit_counters[(u.uid, "本场出手次数")] += 1
         if kind == "ultimate":
             self.unit_counters[(u.uid, "本大回合超杀次数")] += 1
             self.unit_counters[(u.uid, ULTIMATE_COUNTER)] += 1
@@ -1972,6 +1973,7 @@ class Engine(object):
                        "unit_counters": self.unit_counters,
                        "scene": self.input["scene"], "event_damage": event_damage, "event_hit": event_hit,
                        "event_hp_loss": event_hp_loss, "event_target_count": self.current_target_count,
+                       "targets": list(self.current_targets),
                        "engine": self,
                        "psychic_consumed": event_psychic,
                        "psychic_total": self.psychic_total.get(team, 0)}

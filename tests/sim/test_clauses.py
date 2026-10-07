@@ -814,11 +814,16 @@ def test_attack_before_extra_action_is_rejected():
     assert tr("攻击前，获得[二段连击]", "legend") is None
 
 
-def test_shared_effect_limit_with_untranslated_target_rejects_whole_clause():
+def test_shared_effect_limit_on_attack_taken_before_shares_three_uses():
     clause = ("受到攻击前，令自身获得200点[格挡之力]，令目标降低200点[格挡之力]"
               "（上述所有效果可触发3次）")
-    assert translate(clause, "legend", "clause.attack-taken-before") is None
-    assert translate_partial(clause, "legend", "clause.attack-taken-before") == (None, [clause])
+    plugin = translate(clause, "legend", "clause.attack-taken-before")
+    assert plugin is not None
+    assert len(plugin["triggers"]) == 2
+    assert all(trigger["limit"] == {"per_battle": 3, "group": "受到攻击前上述效果",
+                                    "group_mode": "same_event"}
+               for trigger in plugin["triggers"])
+    assert [trigger["target"] for trigger in plugin["triggers"]] == ["自身", "行动者"]
 
 
 @pytest.mark.parametrize("heal_text,rate", [

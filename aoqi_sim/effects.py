@@ -49,7 +49,9 @@ IMPLEMENTED = {
     "额外出手": {"kind": "extra_kind", "times?": "count"},
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool",
-             "value_from_hit?": "hit_value"},
+             "value_from_hit?": "hit_value", "panel_value?": "panel_param"},
+    "累计伤害触发": {"counter": "str", "threshold": "count", "max_triggers": "count",
+                    "effects": "effects"},
     "生命上限提升": {"rate": "number"},
     "消耗状态": {"name": "str", "n?": "count"},
     "结算欣欣蒸荣": {},
@@ -61,6 +63,7 @@ IMPLEMENTED = {
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
                 "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升",
                 "消耗状态", "变为克制属性", "变为被克制属性", "变为己阵最高战力神攻属性", "减层", "吸收"}
+NEEDS_TARGET.add("累计伤害触发")
 PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携", "连续出手", "跟随出手", "随从超杀")
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
@@ -107,6 +110,10 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：积木 %s 缺少 %s" % (where, name, key))
         if not _is_ref(d[key]):
             _check_value(d[key], kind, "%s.%s" % (where, key))
+    if name == "累计伤害触发":
+        d = dict(d)
+        d["effects"] = [validate_effect(item, "%s.effects[%d]" % (where, index), declared)
+                         for index, item in enumerate(d["effects"])]
     if name == "回血" and (("value" in d) == ("base_hp_rate" in d)):
         raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
     if name == "加灵盾" and sum(key in d for key in ("value", "base_hp_rate", "value_from_hit")) != 1:
@@ -211,6 +218,8 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为 {multiplier_pct: 正数}" % where)
     if kind == "dict" and not isinstance(v, dict):
         raise PluginError("%s 应为对象" % where)
+    if kind == "effects" and not (isinstance(v, list) and v and all(isinstance(item, dict) for item in v)):
+        raise PluginError("%s 应为非空积木列表" % where)
     if kind == "panel_param" and not (
             isinstance(v, dict) and set(v) == {"stat", "factor"}
             and v["stat"] in ("暴击率", "格挡率")
@@ -453,6 +462,14 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name == "改计数":
         for uid in targets:
             delta = effect["value"]
+            panel_value = effect.get("panel_value")
+            if panel_value is not None:
+                owner = ctx.get("owner")
+                value = owner.panel.get(panel_value["stat"]) if owner is not None else None
+                if value is None:
+                    engine.unsupported("效果来源没有%s面板，无法计算计数" % panel_value["stat"], source)
+                    continue
+                delta += math.floor(value * panel_value["factor"])
             if "value_from_hit" in effect:
                 hit = ctx.get("event_hit") or {}
                 multiplier = hit.get("multiplier")
@@ -463,6 +480,26 @@ def apply_effect(engine, effect, targets, ctx, source):
             if effect.get("set"):                # 设为指定值（例如大回合开始清空点数）
                 delta = effect["value"] - engine.counter(uid, effect["name"])
             engine.add_counter(uid, effect["name"], delta, source, cap=effect.get("cap"))
+    elif name == "累计伤害触发":
+        multiplier = (ctx.get("event_hit") or {}).get("multiplier")
+        if multiplier is None:
+            engine.unsupported("本次受击事件没有攻击倍率，无法累计伤害", source)
+            return
+        for uid in targets:
+            points = int(round(multiplier * 100))
+            before = engine.counter(uid, effect["counter"])
+            total = before + points
+            times, remainder = divmod(total, effect["threshold"])
+            if remainder != before:
+                engine.add_counter(uid, effect["counter"], remainder - before, source)
+            used_key = effect["counter"] + "·已触发"
+            used = engine.counter(uid, used_key)
+            times = min(times, max(0, effect["max_triggers"] - used))
+            if times:
+                engine.add_counter(uid, used_key, times, source, cap=effect["max_triggers"])
+                for _ in range(times):
+                    for nested in effect["effects"]:
+                        apply_effect(engine, nested, [uid], ctx, source)
     elif name == "生命上限提升":
         for uid in targets:
             engine.raise_max_hp(uid, effect["rate"], source)

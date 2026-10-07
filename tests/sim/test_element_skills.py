@@ -65,7 +65,7 @@ def test_from_report_code_maps_example_grid_and_records_active_skills():
         {"id": "元素技:506917", "params": {"caster": "0:14"}}]
     assert inp["sources"]["formation_code"] == {
         "code": code, "hero_skill": 306913, "psychic_skill": 806898,
-        "element_skills": [{"skill_id": 506917, "target_uid": "0:13"}],
+        "element_skills": [{"skill_id": 506917, "caster_uid": "0:14", "target_uid": "0:13"}],
     }
     assert inp["scene"]["active_psychic"]["0"] == 806898
     assert not any("我方元能技未提供" in warning for warning in warnings)
@@ -89,7 +89,7 @@ def test_from_report_code_pairs_duplicate_base_races_by_slots_and_warns_unmatche
     inp, warnings = from_report(src, battle, {}, formation_code=code, plugins=ability_library())
 
     assert inp["sources"]["formation_code"]["element_skills"] == [
-        {"skill_id": 506917, "target_uid": "0:103"}]
+        {"skill_id": 506917, "caster_uid": "0:104", "target_uid": "0:103"}]
     assert any("本体 6913" in warning and "依次配对" in warning for warning in warnings)
     assert any("代码格 8" in warning and "9999" in warning for warning in warnings)
     assert any("战报单位 0:105" in warning and "8000" in warning for warning in warnings)

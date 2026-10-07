@@ -715,7 +715,7 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
             warnings.append("元素技 %s 选择的代码格 %s 对应不上我方单位" %
                             (skill_id, target_slot if target_slot is not None else "未知"))
         metadata["element_skills"].append({"skill_id": skill_id if skill_id is not None else raw_skill_id,
-                                           "target_uid": target_uid})
+                                           "caster_uid": None, "target_uid": target_uid})
         slots = [target_slot] if target_slot is not None else []
         element_skills.append({"skill_id": skill_id if skill_id is not None else raw_skill_id, "slots": slots})
         if skill_id is None:
@@ -735,6 +735,7 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
             caster = caster_candidates[min(offset, len(caster_candidates) - 1)]
             caster_offsets[source_base] = offset + 1
             caster_uid = caster["uid"]
+        metadata["element_skills"][-1]["caster_uid"] = caster_uid
 
         if skill_id in ELEMENT_SKILLS:
             skill = ELEMENT_SKILLS[skill_id]
