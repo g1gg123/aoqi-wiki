@@ -8,7 +8,7 @@ import re
 from aoqi_client.formation_code import FormationCodeError, build_slots, decode, pets_by_base, race_info
 from aoqi_client.panel import PanelError, progression_props, template_key
 
-from .assemble import INHERIT_CONTRACT, INHERIT_SKIP, assemble_unit
+from .assemble import INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, assemble_unit
 from .psychic_runtime import psychic_gaps
 from .damage import skill_multiplier
 from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
@@ -535,10 +535,9 @@ ELEMENT_SKILLS = {
                "text": "1.将一只精灵的属性变为神草；\n2.令全阵神草精灵获得元素活化：伤害提升10%，受伤减少10%"},
 }
 
-ELEMENT_EMPOWERMENT_SKILLS = frozenset((506917, 507011, 506919, 506861, 506699, 506694))
+ELEMENT_EMPOWERMENT_SKILLS = frozenset((506917, 507011, 506919, 506861, 506699, 506694, 506496))
 UNMODELED_ELEMENT_SKILLS = {
     507096: "己阵下1位存活的精灵的含义未定",
-    506496: "梦之队机制未建模",
     507560: "所选属性在阵型代码中的位置未知",
     507552: "所选属性在阵型代码中的位置未知",
     507471: "所选属性在阵型代码中的位置未知",
@@ -771,6 +770,31 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
                           "label": warning, "unit_name": unmodeled_unit.get("name") if unmodeled_unit else None})
 
     return {"formation_code": metadata, "element_skills": element_skills, "unmodeled": unmodeled}
+
+
+def _add_dora_dream_hero_skill(skill_id, units):
+    """阵型选择哆啦英雄技且上阵至少五位梦之队成员时，给站位最后两位发放效果。"""
+    if skill_id != 306486:
+        return
+    members = [unit for unit in units if unit.get("team") == 0
+               and unit.get("base_race_id", unit.get("race_id")) in LINGCHU_DREAM_TEAM]
+    if len(members) < 5:
+        return
+    recipients = sorted(members, key=lambda unit: (unit["slot"] // 3, unit["slot"] % 3,
+                                                    str(unit.get("uid", ""))))[-2:]
+    text = "己阵使用灵初梦之队精灵大于等于5只时触发：进入战斗时，己阵站位最后的2位灵初梦之队精灵获得[幻梦成真]"
+    for unit in recipients:
+        plugin_id = "英雄技:306486:灵初梦之队"
+        plugin = {"id": plugin_id, "name": "哆啦英雄技", "status": "待验证",
+                  "source": {"kind": "英雄技", "skill_id": 306486, "text": text},
+                  "note": "按上阵成员数量与 slot 的纵深、横排顺序选人",
+                  "triggers": [{"when": "开战", "target": "自身", "do": [
+                      {"effect": "加状态", "name": "幻梦成真", "max_stacks": 1,
+                       "tags": ["正面", "灵初"]}]}]}
+        item = {"id": plugin_id, "plugin": plugin}
+        if not any((existing.get("id") if isinstance(existing, dict) else existing) == plugin_id
+                   for existing in unit.setdefault("plugins", [])):
+            unit["plugins"].append(item)
 
 
 def _scene(scene):
@@ -1109,6 +1133,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         element_skill_sources.extend(formation_result["element_skills"])
     arena_adjust_sources = _arena_adjust_plugins(src, units, battle_scene, warnings, battle=battle)
     assembled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
+    if formation_result is not None:
+        _add_dora_dream_hero_skill(formation_result["formation_code"].get("hero_skill"), units)
     _infer_active_psychics(units, battle_scene, warnings)
     unmodeled = dict(assembled)
     if formation_result is not None:
@@ -1262,6 +1288,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             unit["element"] = _dictionary_element(src, unit.get("race_id"))
     arena_adjust_sources = _arena_adjust_plugins(src, units + enemy, battle_scene, warnings)
     assembled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
+    _add_dora_dream_hero_skill(formation_result["formation_code"].get("hero_skill"), units)
     _infer_active_psychics(units + enemy, battle_scene, warnings)
     unmodeled = dict(assembled)
     _record_formation_unmodeled(unmodeled, formation_result["unmodeled"])

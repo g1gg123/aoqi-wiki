@@ -33,7 +33,9 @@ IMPLEMENTED = {
     "改气势": {"value": "number", "cost?": "cost", "to_full?": "bool"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side", "set?": "bool"},
     "吸收": {"what": "str", "max": "number"},
-    "吸收阵营资源": {"resource": "str", "value": "number"},
+    "吸收阵营资源": {"resource": "str", "value?": "number", "value_from_team_count?": "team_count"},
+    "按状态种类加阵营资源": {"resource": "str", "side": "side", "tags_all": "string_list",
+                         "tags_any": "string_list"},
     "按克制倍率降魂": {"per": "number"},
     "百分比伤害": {"multiplier": "number"},
     "毁灭伤害": {"value?": "number", "rate?": "number", "rate_of_hit?": "number", "value_of_hit?": "bool",
@@ -41,11 +43,15 @@ IMPLEMENTED = {
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
               "upgrade?": "upgrade", "shared?": "count",
-              "panel_param?": "panel_param"},
+              "panel_param?": "panel_param", "record_source?": "bool"},
     "移除状态": {"name": "str"},
     "加灵盾": {"value?": "number", "base_hp_rate?": "number", "base?": "str",
-             "value_from_hit?": "hit_multiplier_pct"},
-    "回血": {"value?": "number", "base_hp_rate?": "number", "base?": "str", "revive?": "bool"},
+             "value_from_hit?": "hit_multiplier_pct", "split_total?": "bool"},
+    "重新触发状态获得": {"name": "str"},
+    "加单位标签": {"tag": "str"},
+    "增加强化之力上限": {"value": "count"},
+    "回血": {"value?": "number", "base_hp_rate?": "number", "base_hp_rate_by_target_hp?": "hp_rate_map",
+             "base?": "str", "revive?": "bool"},
     "额外出手": {"kind": "extra_kind", "times?": "count"},
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool",
@@ -62,7 +68,8 @@ IMPLEMENTED = {
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
                 "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升",
-                "消耗状态", "变为克制属性", "变为被克制属性", "变为己阵最高战力神攻属性", "减层", "吸收"}
+                "消耗状态", "变为克制属性", "变为被克制属性", "变为己阵最高战力神攻属性", "减层", "吸收",
+                "重新触发状态获得", "加单位标签", "增加强化之力上限"}
 NEEDS_TARGET.add("累计伤害触发")
 PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携", "连续出手", "跟随出手", "随从超杀")
@@ -114,8 +121,8 @@ def validate_effect(d, where, declared=()):
         d = dict(d)
         d["effects"] = [validate_effect(item, "%s.effects[%d]" % (where, index), declared)
                          for index, item in enumerate(d["effects"])]
-    if name == "回血" and (("value" in d) == ("base_hp_rate" in d)):
-        raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
+    if name == "回血" and sum(key in d for key in ("value", "base_hp_rate", "base_hp_rate_by_target_hp")) != 1:
+        raise PluginError("%s：回血必须且只能填写 value、base_hp_rate 或 base_hp_rate_by_target_hp" % where)
     if name == "加灵盾" and sum(key in d for key in ("value", "base_hp_rate", "value_from_hit")) != 1:
         raise PluginError("%s：value 与 base_hp_rate 只能写一个；含 value_from_hit 时也只能写一种" % where)
     if name == "加状态" and "shared" in d:
@@ -134,8 +141,14 @@ def validate_effect(d, where, declared=()):
         raise PluginError("%s：吸收的 what 只支持暴击率或格挡之力" % where)
     if name == "吸收" and not _is_ref(d.get("max")) and d["max"] <= 0:
         raise PluginError("%s：吸收的 max 应为正数" % where)
-    if name == "吸收阵营资源" and not _is_ref(d.get("value")) and d["value"] <= 0:
+    if name == "吸收阵营资源" and "value" in d and not _is_ref(d.get("value")) and d["value"] <= 0:
         raise PluginError("%s：吸收阵营资源的 value 应为正数" % where)
+    if name == "吸收阵营资源" and sum(key in d for key in ("value", "value_from_team_count")) != 1:
+        raise PluginError("%s：吸收阵营资源必须且只能填写 value 或 value_from_team_count" % where)
+    if name == "加灵盾" and "split_total" in d and not isinstance(d["split_total"], bool):
+        raise PluginError("%s：加灵盾的 split_total 应为布尔值" % where)
+    if name == "加状态" and "record_source" in d and not isinstance(d["record_source"], bool):
+        raise PluginError("%s：加状态的 record_source 应为布尔值" % where)
     if name == "按克制倍率降魂" and not _is_ref(d.get("per")) and d["per"] <= 0:
         raise PluginError("%s：按克制倍率降魂的 per 应为正数" % where)
     if name == "加状态" and d.get("name") == "疗愈衰减":
@@ -220,6 +233,20 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为对象" % where)
     if kind == "effects" and not (isinstance(v, list) and v and all(isinstance(item, dict) for item in v)):
         raise PluginError("%s 应为非空积木列表" % where)
+    if kind == "string_list" and not (isinstance(v, list) and v
+                                       and all(isinstance(item, str) and item for item in v)):
+        raise PluginError("%s 应为非空字符串列表" % where)
+    if kind == "team_count" and not (
+            isinstance(v, dict) and set(v) == {"tag", "max", "alive"}
+            and isinstance(v.get("tag"), str) and v["tag"]
+            and isinstance(v.get("max"), int) and not isinstance(v["max"], bool) and v["max"] >= 1
+            and isinstance(v.get("alive"), bool)):
+        raise PluginError("%s 应为 {tag: 标签名, max: 正整数, alive: true/false}" % where)
+    if kind == "hp_rate_map" and not (
+            isinstance(v, dict) and set(v) == {"threshold", "at_or_below", "above"}
+            and all(isinstance(v[key], (int, float)) and not isinstance(v[key], bool)
+                    and 0 <= v[key] <= 1 for key in v)):
+        raise PluginError("%s 应为 {threshold: 0到1, at_or_below: 0到1, above: 0到1}" % where)
     if kind == "panel_param" and not (
             isinstance(v, dict) and set(v) == {"stat", "factor"}
             and v["stat"] in ("暴击率", "格挡率")
@@ -310,10 +337,28 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name == "吸收阵营资源":
         enemy_team = 1 - ctx["team"]
         current = engine.resources.get(enemy_team, {}).get(effect["resource"], {}).get("value", 0)
-        amount = min(effect["value"], max(0, current))
+        if "value_from_team_count" in effect:
+            count_spec = effect["value_from_team_count"]
+            count = sum(1 for unit in engine.units.values()
+                        if unit.team == ctx["team"] and count_spec["tag"] in unit.tags
+                        and (unit.alive or not count_spec["alive"]))
+            value = min(count, count_spec["max"])
+        else:
+            value = effect["value"]
+        amount = min(value, max(0, current))
         if amount:
             engine.change_resource(enemy_team, effect["resource"], -amount, source)
             engine.change_resource(ctx["team"], effect["resource"], amount, source)
+    elif name == "按状态种类加阵营资源":
+        owner, statuses = ctx.get("owner"), ctx.get("statuses")
+        names = set()
+        if owner is not None and statuses is not None:
+            names = {status.name for status in statuses.all(owner.uid)
+                     if set(effect["tags_all"]) <= status.tags
+                     and (not effect["tags_any"] or set(effect["tags_any"]) & status.tags)}
+        team = ctx["team"] if effect["side"] == "己阵" else 1 - ctx["team"]
+        if names:
+            engine.change_resource(team, effect["resource"], len(names), source)
     elif name == "吸收":
         owner = ctx.get("owner")
         if owner is None:
@@ -412,6 +457,8 @@ def apply_effect(engine, effect, targets, ctx, source):
                             max_stacks=effect.get("max_stacks"), charges=effect.get("charges"),
                             duration=duration, tags=effect.get("tags") or (), params=params,
                             shared_key=shared_key)
+            if effect.get("record_source") and ctx.get("owner") is not None:
+                status.params["source_uid"] = ctx["owner"].uid
             engine.add_status(uid, status, source)
         if shared_key is not None:
             engine.discard_empty_shared_status_pool(shared_key)
@@ -422,6 +469,16 @@ def apply_effect(engine, effect, targets, ctx, source):
         for uid in targets:
             if "value" in effect:
                 amount = effect["value"]
+            elif name == "回血" and "base_hp_rate_by_target_hp" in effect:
+                unit = engine.units[uid]
+                rates = effect["base_hp_rate_by_target_hp"]
+                ratio = unit.hp / float(unit.max_hp) if unit.max_hp > 0 else 0
+                rate = rates["at_or_below"] if ratio <= rates["threshold"] else rates["above"]
+                base = engine.known_base_hp(uid)
+                if base is None:
+                    engine.unsupported("%s 没有基础生命值上限，无法计算回血" % uid, source)
+                    continue
+                amount = math.floor(base * rate)
             elif name == "加灵盾" and "value_from_hit" in effect:
                 multiplier = (ctx.get("event_hit") or {}).get("multiplier")
                 if multiplier is None:
@@ -448,11 +505,34 @@ def apply_effect(engine, effect, targets, ctx, source):
                     else:                    # 没有面板：开战生命上限含关卡加成，不能当基础生命
                         engine.unsupported("%s 没有基础生命值上限（无面板），无法计算%s" % (uid, name), source)
                     continue
-                amount = math.floor(base * effect["base_hp_rate"])
+                amount = math.floor(base * effect["base_hp_rate"]
+                                    / (len(targets) if name == "加灵盾" and effect.get("split_total")
+                                       and targets else 1))
             if name == "加灵盾":
                 engine.add_shield(uid, amount, source)
             else:
                 engine.heal(uid, amount, source, revive=effect.get("revive", False))
+    elif name == "重新触发状态获得":
+        for uid in targets:
+            engine.refire_status_gain(uid, effect["name"])
+    elif name == "加单位标签":
+        for uid in targets:
+            unit = engine.units[uid]
+            unit.tags.add(effect["tag"])
+            if effect["tag"] not in unit.spec["tags"]:
+                unit.spec["tags"].append(effect["tag"])
+            engine._emit({"type": "单位标签", "unit": uid, "tag": effect["tag"], "source": source})
+    elif name == "增加强化之力上限":
+        for uid in targets:
+            unit = engine.units[uid]
+            old_cap = unit.panel.get("强化之力") or 0
+            new_cap = old_cap + effect["value"]
+            unit.panel["强化之力"] = new_cap
+            before = engine.powers.get((uid, "强化之力"), 0)
+            after = min(new_cap, before + effect["value"])
+            engine.powers[(uid, "强化之力")] = after
+            engine._emit({"type": "力量上限", "unit": uid, "name": "强化之力", "before": before,
+                          "after": after, "cap": new_cap, "source": source})
     elif name == "额外出手":
         for uid in targets:
             engine.grant_extra_action(uid, effect["kind"], source, times=effect.get("times", 1))

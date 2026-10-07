@@ -1,0 +1,13 @@
+{
+  "id": "精灵:6506:幻梦成真",
+  "name": "炼金幻梦成真",
+  "status": "待验证",
+  "source": {"kind": "官方天命", "text": "获得[幻梦成真]后，令己阵所有存活精灵合计获得自身270%基础生命值上限的灵盾值"},
+  "note": "灵盾总值按存活己阵单位数平分，基数取炼金的面板生命。",
+  "register": [{"races": [6506], "text": "获得[幻梦成真]后，令己阵所有存活精灵合计获得自身270%基础生命值上限的灵盾值"}],
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "幻梦成真", "target.is_owner": true},
+     "target": "己阵全体", "do": [{"effect": "加灵盾", "base_hp_rate": 2.7,
+       "base": "owner", "split_total": true}]}
+  ]
+}

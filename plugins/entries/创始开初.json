@@ -1,0 +1,42 @@
+{
+  "id": "词条:创始开初",
+  "name": "创始开初",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "创始开初"},
+  "note": "通灵获得[战意激增·400%]；指定神属性存活种类足够时增加灵盾、全阵暴击与暴伤，并削减敌阵格挡之力",
+  "triggers": [
+    {
+      "when": "通灵",
+      "if": {"actor.is_owner": true, "owner.status": "创始开初"},
+      "target": "自身",
+      "do": [{"effect": "加状态", "name": "战意激增", "tags": ["灵初", "正面"],
+              "max_stacks": 1, "params": {"value": 4.0}}]
+    },
+    {
+      "when": "通灵",
+      "if": {"actor.is_owner": true, "owner.status": "创始开初",
+              "team.alive_god_element_kinds_gte": {"elements": ["23", "21", "22", "27"], "value": 3}},
+      "target": "自身",
+      "do": [{"effect": "加灵盾", "base_hp_rate": 0.65, "base": "owner"}]
+    },
+    {
+      "when": "通灵",
+      "if": {"actor.is_owner": true, "owner.status": "创始开初",
+              "team.alive_god_element_kinds_gte": {"elements": ["23", "21", "22", "27"], "value": 3}},
+      "target": "己阵全体",
+      "do": [
+        {"effect": "加状态", "name": "暴击率提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+         "params": {"value": 1.0}, "duration": {"unit": "完整回合", "left": 2}},
+        {"effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+         "params": {"value": 1.0}, "duration": {"unit": "完整回合", "left": 2}}
+      ]
+    },
+    {
+      "when": "通灵",
+      "if": {"actor.is_owner": true, "owner.status": "创始开初",
+              "team.alive_god_element_kinds_gte": {"elements": ["23", "21", "22", "27"], "value": 3}},
+      "target": "敌阵格挡之力最多2位",
+      "do": [{"effect": "改计数", "name": "格挡之力", "value": -400}]
+    }
+  ]
+}

@@ -62,6 +62,12 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained)
         candidates = [enemy for enemy in enemies
                       if row_of(enemy[1]) == row_of(base_slot) and depth_of(enemy[1]) == depth]
         return min(candidates, key=lambda e: e[0])[0] if candidates else base
+    if kind == "纵列":
+        candidates = [enemy for enemy in enemies if depth_of(enemy[1]) == depth_of(base_slot)]
+        return min(candidates, key=lambda e: (e[1], e[0]))[0] if candidates else base
+    if kind == "横排":
+        candidates = [enemy for enemy in enemies if row_of(enemy[1]) == row_of(base_slot)]
+        return min(candidates, key=lambda e: (e[1], e[0]))[0] if candidates else base
     if kind in ("战力最高", "战力最低"):
         visible = [enemy for enemy in enemies if enemy[0] not in hidden]
         candidates = visible or enemies

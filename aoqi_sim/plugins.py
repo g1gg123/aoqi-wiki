@@ -11,16 +11,18 @@ import re
 from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job
 from .model import CONTRACT_KINDS
-from .status import is_no_action_status
+from .status import DURATION_UNITS, is_no_action_status
 
-TIMINGS = ("开战", "大回合开始", "出手前", "攻击前", "受击", "受击后", "获得无法行动", "击杀", "首次死亡",
+TIMINGS = ("开战", "大回合开始", "出手前", "攻击前", "受击", "受击后", "获得无法行动", "获得状态后", "击杀", "首次死亡",
            "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后")
 # 神属性（神草、神水、神火、神暗、神光、神灵、神无极），与 psychic.ELEMENTS 一致
 GOD_ELEMENTS = frozenset(("21", "22", "23", "24", "25", "26", "27"))
 ROUND_SKILL_COUNTER = "本大回合技能%d出手次数"   # 引擎每次出手按技能号累加，大回合开始清零
 _LOWEST_HEALTH_SELECTOR = re.compile(r"^己阵(存活)?生命值最低([1-9])位$")
+_ENEMY_BLOCK_POWER_SELECTOR = re.compile(r"^敌阵格挡之力最多([1-9])位$")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "己阵神速", "己阵神攻",
              "自身神使", "敌阵站位最前1位", "敌阵站位最前1位所在横排",
+             "己阵站位最前", "己阵事件目标以外随机3位", "敌阵随机4位",
              "敌阵与目标同属性生命上限最高2位其他", "目标同阵营其他元素环链", "全场元素环链",
              "己阵神平衡", "己阵神盾", "敌阵所有精灵", "目标神攻", "目标非神攻", "攻击目标全体",
              "自身契约精灵", "自身神平衡或神盾契约精灵", "自身神速或神攻契约精灵",
@@ -40,7 +42,7 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "敌阵与自身同站位",
                      "攻击者同横排首位", "敌阵神通灵师", "身前相邻女性", "敌阵同横排双攻最高",
                      "目标同横排生命上限最低1位", "自身同横排生命值上限最高1位",
-                     "赋能目标", "敌阵下1位出手")
+                     "赋能目标", "敌阵下1位出手", "己阵同神属性")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
               "owner_vs_actor.restrained", "owner_vs_actor.not_restrained", "event.multiplier_gte",
@@ -68,12 +70,16 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "owner.target_same_row", "owner.front_adjacent_female", "team.god_element_kinds_gte",
               "enemy.dead_count_lte", "enemy.dead_count_gt", "enemy.any_status", "enemy.same_row_all_dead",
               "owner.hp_full", "owner.is_servant", "targets.any_shield", "owner.element_target_alive",
-              "enemy.no_action_count_gte", "owner.first_action_battle")
+              "enemy.no_action_count_gte", "owner.first_action_battle", "team.same_god_element_gte",
+              "team.god_elements_each_and_max_lte", "team.alive_god_element_kinds_gte",
+              "event.vigour_before_gte", "event.status", "owner.tag", "owner.not_tag",
+              "team.tagged_status_all", "owner.status_duration_left")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
-FILTERS = ("tag", "not_tag", "target.base_job", "sex")
+FILTERS = ("tag", "not_tag", "target.base_job", "sex", "no_status", "status_from_owner",
+           "hp_rate_lte", "hp_rate_gt")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", "register", "requires")
-_TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit", "allow_dead_owner")
+_TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit", "allow_dead_owner", "pay")
 
 
 def load_plugin(data, where="插件"):
@@ -296,6 +302,36 @@ def _check_trigger(t, where, declared=()):
         if key in ("team.god_element_kinds_gte", "enemy.no_action_count_gte") and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 %s 应为正整数" % (where, key))
+        if key in ("team.same_god_element_gte", "team.alive_god_element_kinds_gte") and not (
+                isinstance(value, dict) and set(value) == {"elements", "value"}
+                and _valid_god_element_list(value["elements"])
+                and isinstance(value["value"], int) and not isinstance(value["value"], bool)
+                and value["value"] >= 1):
+            raise PluginError("%s：条件 %s 应为 {elements: 神属性编号列表, value: 正整数}" % (where, key))
+        if key == "team.god_elements_each_and_max_lte" and not (
+                isinstance(value, dict) and set(value) == {"elements", "max"}
+                and _valid_god_element_list(value["elements"])
+                and isinstance(value["max"], int) and not isinstance(value["max"], bool)
+                and value["max"] >= 1):
+            raise PluginError("%s：条件 team.god_elements_each_and_max_lte 应为 {elements: 神属性编号列表, max: 正整数}" % where)
+        if key == "event.vigour_before_gte" and not (
+                isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
+            raise PluginError("%s：条件 event.vigour_before_gte 应为非负数" % where)
+        if key == "event.status" and not (isinstance(value, str) and value):
+            raise PluginError("%s：条件 event.status 应为非空状态名" % where)
+        if key in ("owner.tag", "owner.not_tag") and not (isinstance(value, str) and value):
+            raise PluginError("%s：条件 %s 应为非空标签名" % (where, key))
+        if key == "team.tagged_status_all" and not (
+                isinstance(value, dict) and set(value) == {"tag", "status"}
+                and all(isinstance(value.get(part), str) and value[part] for part in ("tag", "status"))):
+            raise PluginError("%s：条件 team.tagged_status_all 应为 {tag: 标签名, status: 状态名}" % where)
+        if key == "owner.status_duration_left" and not (
+                isinstance(value, dict) and set(value) == {"name", "unit", "left"}
+                and isinstance(value.get("name"), str) and value["name"]
+                and value.get("unit") in DURATION_UNITS
+                and isinstance(value.get("left"), int) and not isinstance(value["left"], bool)
+                and value["left"] >= 1):
+            raise PluginError("%s：条件 owner.status_duration_left 应为 {name, unit, left}" % where)
         if key == "enemy.any_status" and not (isinstance(value, str) and value):
             raise PluginError("%s：条件 enemy.any_status 应为非空状态名" % where)
         if key in ("enemy.same_row_all_dead", "owner.front_adjacent_female", "owner.hp_full",
@@ -361,12 +397,23 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 %s 只能写 true" % (where, key))
     if "allow_dead_owner" in t and not isinstance(t["allow_dead_owner"], bool):
         raise PluginError("%s：allow_dead_owner 应为 true/false" % where)
+    pay = t.get("pay")
+    if pay is not None and not (
+            isinstance(pay, dict) and set(pay) == {"kind", "value"}
+            and pay.get("kind") == "强化之力"
+            and isinstance(pay.get("value"), int) and not isinstance(pay["value"], bool)
+            and pay["value"] >= 1):
+        raise PluginError("%s：pay 应为 {kind: 强化之力, value: 正整数}" % where)
     target = t.get("target")
-    if target is not None and target not in SELECTORS:
+    if (target is not None and target not in SELECTORS
+            and (not isinstance(target, str) or _ENEMY_BLOCK_POWER_SELECTOR.fullmatch(target) is None)):
         raise PluginError("%s：未知选择器 %r" % (where, target))
     filt = t.get("filter", {})
     for key, value in filt.items():
-        ok = key in FILTERS and isinstance(value, str) and value
+        ok = key in FILTERS and ((isinstance(value, str) and value)
+                                 or (key in ("hp_rate_lte", "hp_rate_gt")
+                                     and isinstance(value, (int, float)) and not isinstance(value, bool)
+                                     and 0 <= value <= 1))
         if key == "target.base_job":
             ok = value in ("神速", "神攻", "神平衡", "神盾")
         if key == "sex":
@@ -399,6 +446,8 @@ def _check_trigger(t, where, declared=()):
                               % where)
     result = {"when": t["when"], "if": dict(cond), "target": target, "filter": dict(filt), "do": effects,
               "limit": dict(limit) if limit else None}
+    if pay is not None:
+        result["pay"] = dict(pay)
     if t.get("allow_dead_owner"):
         result["allow_dead_owner"] = True
     return result
@@ -429,6 +478,12 @@ def side_of(unit_team, binding_team):
     return "己阵" if unit_team == binding_team else "敌阵"
 
 
+def _valid_god_element_list(elements):
+    return (isinstance(elements, list) and bool(elements)
+            and all(isinstance(element, str) and element in GOD_ELEMENTS for element in elements)
+            and len(set(elements)) == len(elements))
+
+
 def _race_ids(unit):
     """单位的 raceId 与本体 raceId（皮肤按本体也能匹配）。"""
     spec = getattr(unit, "spec", None) or {}
@@ -437,6 +492,10 @@ def _race_ids(unit):
 
 def matches(cond, ctx, report_unsupported=None):
     for key, want in cond.items():
+        if key == "event.status":
+            if ctx.get("event_status") != want:
+                return False
+            continue
         if key == "event.immune":
             if not (ctx.get("event_hit") or {}).get("immune"):
                 return False
@@ -535,6 +594,34 @@ def matches(cond, ctx, report_unsupported=None):
                         if unit.team == ctx["team"] and unit.spec.get("relation") is None
                         and str(unit.spec.get("element")) in GOD_ELEMENTS}
             if len(elements) < want:
+                return False
+            continue
+        if key == "team.same_god_element_gte":
+            counts = {}
+            wanted = set(want["elements"])
+            for unit in (ctx.get("units") or {}).values():
+                element = str(unit.spec.get("element"))
+                if (unit.team == ctx["team"] and unit.spec.get("relation") is None and element in wanted):
+                    counts[element] = counts.get(element, 0) + 1
+            if max(counts.values() or [0]) < want["value"]:
+                return False
+            continue
+        if key == "team.god_elements_each_and_max_lte":
+            counts = {}
+            wanted = set(want["elements"])
+            for unit in (ctx.get("units") or {}).values():
+                element = str(unit.spec.get("element"))
+                if (unit.team == ctx["team"] and unit.spec.get("relation") is None and element in wanted):
+                    counts[element] = counts.get(element, 0) + 1
+            if len(counts) != len(wanted) or max(counts.values() or [0]) > want["max"]:
+                return False
+            continue
+        if key == "team.alive_god_element_kinds_gte":
+            wanted = set(want["elements"])
+            elements = {str(unit.spec.get("element")) for unit in (ctx.get("units") or {}).values()
+                        if unit.team == ctx["team"] and unit.alive
+                        and str(unit.spec.get("element")) in wanted}
+            if len(elements) < want["value"]:
                 return False
             continue
         if key == "enemy.any_status":
@@ -801,6 +888,19 @@ def matches(cond, ctx, report_unsupported=None):
             if consumed is None or consumed < want:
                 return False
             continue
+        if key == "team.tagged_status_all":
+            units, statuses = ctx.get("units") or {}, ctx.get("statuses")
+            tagged = [unit for unit in units.values()
+                      if unit.team == ctx.get("team") and want["tag"] in unit.tags]
+            if not tagged or statuses is None or any(
+                    not statuses.has(unit.uid, want["status"]) for unit in tagged):
+                return False
+            continue
+        if key == "event.vigour_before_gte":
+            engine = ctx.get("engine")
+            if engine is None or engine.current_vigour_before is None or engine.current_vigour_before < want:
+                return False
+            continue
         if key == "owner.psychic_total_gte":
             owner, total = ctx.get("owner"), ctx.get("psychic_total")
             if owner is None or total is None:
@@ -923,6 +1023,15 @@ def matches(cond, ctx, report_unsupported=None):
             if owner is None or statuses is None or statuses.stacks(owner.uid, want["name"]) < want["stacks"]:
                 return False
             continue
+        if key == "owner.status_duration_left":
+            owner, statuses = ctx.get("owner"), ctx.get("statuses")
+            if owner is None or statuses is None or not any(
+                    status.name == want["name"] and status.duration is not None
+                    and status.duration.get("unit") == want["unit"]
+                    and status.duration.get("left") == want["left"]
+                    for status in statuses.all(owner.uid)):
+                return False
+            continue
         if key == "owner.has_contract":
             owner = ctx.get("owner")
             units = ctx.get("units")
@@ -955,6 +1064,11 @@ def matches(cond, ctx, report_unsupported=None):
         if who == "event":
             team = ctx.get("event_team")
             if team is None or side_of(team, ctx["team"]) != want:
+                return False
+            continue
+        if key == "owner.not_tag":
+            owner = ctx.get("owner")
+            if owner is None or want in owner.tags:
                 return False
             continue
         unit = ctx.get(who)
@@ -1004,6 +1118,27 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.spec.get("relation") == {"kind": "神使", "owner": owner.uid}),
             key=lambda u: (u.slot, u.uid))
+    elif selector == "己阵同神属性":
+        owner = ctx.get("owner")
+        element = str(owner.spec.get("element")) if owner is not None else None
+        picked = [] if element not in GOD_ELEMENTS else sorted(
+            (u for u in units.values() if owner is not None and u.team == owner.team and u.alive
+             and str(u.spec.get("element")) == element), key=lambda u: (u.slot, u.uid))
+    elif selector == "己阵站位最前":
+        picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive),
+                        key=lambda u: (u.slot // 3, u.slot % 3, u.uid))
+    elif selector == "己阵事件目标以外随机3位":
+        target = ctx.get("target")
+        # 原文未限定存活状态；只排除刚获得标记的单位，随机范围包含阵亡队员。
+        candidates = sorted((u for u in units.values() if u.team == ctx["team"]
+                             and (target is None or u.uid != target.uid)), key=lambda u: (u.slot, u.uid))
+        engine = ctx.get("engine")
+        picked = engine.judge.rng.sample(candidates, min(3, len(candidates))) if engine is not None else []
+    elif selector == "敌阵随机4位":
+        candidates = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
+                            key=lambda u: (u.slot, u.uid))
+        engine = ctx.get("engine")
+        picked = engine.judge.rng.sample(candidates, min(4, len(candidates))) if engine is not None else []
     elif selector in ("敌阵站位最前1位", "敌阵站位最前1位所在横排"):
         enemies = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
                          key=lambda u: (u.slot // 3, u.slot % 3, u.uid))
@@ -1092,6 +1227,12 @@ def select(selector, filt, ctx, units, allow_dead=()):
         count = int(selector[len("敌阵生命值最低"):-1])
         picked = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
                         key=lambda u: (u.hp, u.slot, u.uid))[:count]
+    elif _ENEMY_BLOCK_POWER_SELECTOR.fullmatch(selector):
+        count = int(_ENEMY_BLOCK_POWER_SELECTOR.fullmatch(selector).group(1))
+        engine = ctx.get("engine")
+        picked = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
+                        key=lambda u: (-(engine.counter(u.uid, "格挡之力") if engine is not None else 0),
+                                       u.slot, u.uid))[:count]
     elif selector.startswith("己阵生命值上限最高"):
         count = int(selector[len("己阵生命值上限最高"):-1])
         picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive),
@@ -1251,7 +1392,8 @@ def select(selector, filt, ctx, units, allow_dead=()):
         mine = selector.startswith("己阵")
         picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),
                         key=lambda u: (u.slot, u.uid))
-    include_dead = selector == "自身神使" or (lowest_health is not None and lowest_health.group(1) is None)
+    include_dead = (selector in ("自身神使", "己阵事件目标以外随机3位")
+                    or (lowest_health is not None and lowest_health.group(1) is None))
     picked = [u for u in picked if u is not None and
               (u.alive or (explicit and u.uid in allow_dead) or include_dead)]
     if "tag" in filt:
@@ -1262,9 +1404,23 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [u for u in picked if base_job(u.spec.get("job")) == filt["target.base_job"]]
     if "sex" in filt:
         picked = [u for u in picked if u.spec.get("sex") == filt["sex"]]
+    if "no_status" in filt:
+        statuses = ctx.get("statuses")
+        picked = [u for u in picked if statuses is not None and not statuses.has(u.uid, filt["no_status"])]
+    if "status_from_owner" in filt:
+        owner, statuses = ctx.get("owner"), ctx.get("statuses")
+        picked = [u for u in picked if owner is not None and statuses is not None and any(
+            status.name == filt["status_from_owner"]
+            and status.params.get("source_uid") == owner.uid for status in statuses.all(u.uid))]
+    if "hp_rate_lte" in filt:
+        picked = [u for u in picked if u.max_hp > 0 and u.hp / float(u.max_hp) <= filt["hp_rate_lte"]]
+    if "hp_rate_gt" in filt:
+        picked = [u for u in picked if u.max_hp > 0 and u.hp / float(u.max_hp) > filt["hp_rate_gt"]]
     team_job = {"己阵神速": "神速", "己阵神攻": "神攻", "己阵神平衡": "神平衡", "己阵神盾": "神盾"}.get(selector)
     if team_job is not None:
         picked = [u for u in picked if base_job(u.spec.get("job")) == team_job]
+    if selector == "己阵站位最前":
+        picked = picked[:1]
     return [u.uid for u in picked]
 
 

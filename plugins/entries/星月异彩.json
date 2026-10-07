@@ -1,0 +1,29 @@
+{
+  "id": "词条:星月异彩",
+  "name": "星月异彩",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "星月异彩"},
+  "note": "通灵获得气势；存活神属性种类足够时额外获得气势；高气势超杀后增加通灵之魂",
+  "triggers": [
+    {
+      "when": "通灵",
+      "if": {"actor.is_owner": true, "owner.status": "星月异彩"},
+      "target": "自身",
+      "do": [{"effect": "改气势", "value": 200}]
+    },
+    {
+      "when": "通灵",
+      "if": {"actor.is_owner": true, "owner.status": "星月异彩",
+              "team.alive_god_element_kinds_gte": {"elements": ["25", "24", "26", "27"], "value": 3}},
+      "target": "自身",
+      "do": [{"effect": "改气势", "value": 200}]
+    },
+    {
+      "when": "出手结算后",
+      "if": {"actor.is_owner": true, "owner.status": "星月异彩", "skill.kind": "ultimate",
+              "event.vigour_before_gte": 400},
+      "target": "自身",
+      "do": [{"effect": "改阵营资源", "resource": "通灵之魂", "value": 4, "side": "己阵"}]
+    }
+  ]
+}

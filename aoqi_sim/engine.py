@@ -188,7 +188,8 @@ class Engine(object):
         self.first_team = None                    # 整场的先手方（第一个大回合决定）
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
         self.acting_extra = None                  # 正在执行的额外出手类型
-        self.bindings = self._bind(plugins)
+        self.plugin_registry = plugins or {}
+        self.bindings = self._bind(self.plugin_registry)
         self.psychic_external = False             # 重放按战报触发通灵时为真：通灵管理器只收魂、不自行触发
         self.psychic_report_callback = None        # 重放在回合末预测后、状态递减前应用战报通灵事件
         # 通灵管理器排在专属处理器前面：同一完整回合末先判定通灵（研究：雷的诏令排在通灵之后）
@@ -685,6 +686,20 @@ class Engine(object):
 
     def pick_targets(self, u, skill, count, report=True, exclude=()):
         """按单体技能原有选目标规则逐个补选不同的存活敌方。"""
+        rule = skill.get("target_rule") or {}
+        if rule.get("kind") in ("纵列", "横排"):
+            first = self.pick_target(u, skill, report=report, exclude=exclude)
+            if first is None:
+                return []
+            first_slot = self.units[first].slot
+            # 格子编号按项目的横排/纵列口径分组：纵列用 slot//3，横排用 slot%3。
+            same_line = (lambda slot: slot // 3 == first_slot // 3) if rule["kind"] == "纵列" else (
+                lambda slot: slot % 3 == first_slot % 3)
+            excluded = set(exclude or ())
+            candidates = sorted((enemy for enemy in self.units.values()
+                                 if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
+                                 and same_line(enemy.slot)), key=lambda enemy: (enemy.slot, enemy.uid))
+            return [enemy.uid for enemy in candidates[:count]]
         picked = []
         for index in range(count):
             target = self.pick_target(u, skill, report=report and index == 0,
@@ -701,7 +716,7 @@ class Engine(object):
                              if (c.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
                              and c.spec["relation"].get("owner") == u.uid), None)
             if contract is not None:
-                return contract.spec["skills"][kind]
+                return self._reinforced_skill(u, contract.spec["skills"][kind])
             self.unsupported("%s 变身为契约精灵，但没有契约精灵，按自身技能出手" % u.uid, TRANSFORM_STATUS)
         skill = u.spec["skills"][kind]
         # 形态状态（参数 form_skill_offset/no_attack）：技能号换成形态技能号；no_attack 时只辅助、不攻击
@@ -715,7 +730,20 @@ class Engine(object):
                 if params.get("no_attack"):
                     skill["no_attack"] = True
                 break
-        return skill
+        return self._reinforced_skill(u, skill)
+
+    def _reinforced_skill(self, unit, skill):
+        """按[强化出手]保存的攻击骨架复制技能；技能号和其他字段保持原样。"""
+        status = self.statuses.get(unit.uid, "强化出手")
+        attack = status.params.get("skill") if status is not None else None
+        if not isinstance(attack, dict):
+            return skill
+        result = dict(skill)
+        for key in ("count", "target_rule", "multiplier", "split_total", "rest_multiplier",
+                    "phrase", "damage_word"):
+            result.pop(key, None)
+        result.update(attack)
+        return result
 
     def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None,
                 target_count=None):
@@ -726,6 +754,10 @@ class Engine(object):
         extra：额外出手的类型（连击、二段连击、连携），常规出手为 None。target_count 为重放战报中的
         受击目标总数；省略时按 targets 数量计算。
         """
+        reinforced = self.statuses.get(u.uid, "强化出手")
+        if reinforced is not None:
+            skill = self._reinforced_skill(u, skill)
+            self.remove_status_source(u.uid, "强化出手", reinforced.source, "强化出手")
         prev, self.acting_extra = self.acting_extra, extra
         prev_vigour_before = self.current_vigour_before
         prev_crit_bonus = u.active_crit_bonus
@@ -1723,9 +1755,38 @@ class Engine(object):
                     "source": source})
         if status.shared_key is not None and outcome != "immune":
             self.add_shared_status_holder(status.shared_key, uid)
+        if status.name == "元素共鸣" and outcome != "immune":
+            self._activate_status_entry(uid, status.name)
         if outcome != "immune" and is_no_action_status(status):
             self.fire("获得无法行动", target=self.units[uid])
+        if outcome != "immune":
+            self.fire("获得状态后", target=self.units[uid], event_team=self.units[uid].team,
+                      event_status=status.name)
         return outcome
+
+    def refire_status_gain(self, uid, name):
+        """重新发出状态获得事件；用于再次获得效果，不要求状态被移除或重新添加。"""
+        unit = self.units[uid]
+        self._emit({"type": "状态获得效果重触发", "unit": uid, "name": name})
+        self.fire("获得状态后", target=unit, event_team=unit.team, event_status=name)
+
+    def _activate_status_entry(self, uid, name):
+        """动态获得词条状态时，按词条插件定义挂上它的战斗效果。"""
+        plugin = self.plugin_registry.get("词条:" + name)
+        if plugin is None:
+            return
+        unit = self.units[uid]
+        ctx = {"actor": unit, "target": None, "owner": unit, "team": unit.team,
+               "event_team": unit.team, "params": {}, "round": self.round,
+               "kind": None, "timing": "开战", "skill_id": None,
+               "statuses": self.statuses, "units": self.units, "unit_counters": self.unit_counters,
+               "scene": self.input["scene"], "engine": self}
+        for trigger in plugin["triggers"]:
+            if trigger["when"] != "开战" or not matches(trigger["if"], ctx):
+                continue
+            targets = select(trigger["target"], trigger["filter"], ctx, self.units)
+            for effect in trigger["do"]:
+                apply_effect(self, effect, targets, ctx, "词条:" + name)
 
     def consume_status(self, uid, name, source, n=1):
         if self.statuses.consume(uid, name, n):
@@ -1950,7 +2011,7 @@ class Engine(object):
 
     # ---- 钩子与安全保护 ----
     def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None, event_psychic=None,
-             event_hit=None, event_hp_loss=None):
+             event_hit=None, event_hp_loss=None, event_status=None):
         if self.depth >= MAX_DEPTH:
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
         # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
@@ -1976,7 +2037,7 @@ class Engine(object):
                        "targets": list(self.current_targets),
                        "engine": self,
                        "psychic_consumed": event_psychic,
-                       "psychic_total": self.psychic_total.get(team, 0)}
+                       "psychic_total": self.psychic_total.get(team, 0), "event_status": event_status}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing:
                         continue
@@ -2002,6 +2063,10 @@ class Engine(object):
                         continue
                     elif same_event_group is not None:
                         same_event_groups.add(same_event_group)
+                    pay = trig.get("pay")
+                    if pay is not None and (owner is None or not self.pay_power(
+                            owner.uid, pay["kind"], pay["value"], "插件 " + plugin["id"])):
+                        continue
                     for eff in trig["do"]:
                         apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
             for api in self.handler_bindings:     # 同一时机先插件、后处理器

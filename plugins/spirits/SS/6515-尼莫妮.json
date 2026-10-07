@@ -1,0 +1,16 @@
+{
+  "id": "精灵:6515:强化出手",
+  "name": "尼莫妮强化出手",
+  "status": "待验证",
+  "source": {"kind": "技能子句", "text": "消耗8点及以上：自身下1次出手获得强化：攻击1纵列精灵，合计造成300%攻击伤害"},
+  "note": "消耗达到8点时记录攻击骨架，下一次出手（含额外出手）替换攻击部分",
+  "triggers": [
+    {"when": "通灵", "if": {"actor.is_owner": true, "event.psychic_consumed_gte": 8},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "强化出手", "params": {"skill": {
+         "count": 3, "target_rule": {"kind": "纵列"}, "multiplier": 1.0,
+         "split_total": 3.0, "phrase": "攻击1纵列精灵", "damage_word": "攻击伤害"}}}
+     ]}
+  ],
+  "register": [{"races": [6515], "text": "消耗8点及以上：自身下1次出手获得强化：攻击1纵列精灵，合计造成300%攻击伤害"}]
+}

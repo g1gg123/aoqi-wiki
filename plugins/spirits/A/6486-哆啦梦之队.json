@@ -1,0 +1,20 @@
+{
+  "id": "精灵:6486:幻梦成真",
+  "name": "哆啦幻梦成真",
+  "status": "待验证",
+  "source": {"kind": "官方天命", "text": "获得[幻梦成真]后，获得[受伤降低·45%]、[集中·全体]、[极睿反制]"},
+  "note": "三项效果持续4个敌阵完整回合；[极睿反制]每次受击后降低敌阵2点通灵之魂。",
+  "register": [{"races": [6486], "text": "获得[幻梦成真]后，获得[受伤降低·45%]、[集中·全体]、[极睿反制]（上述所有效果持续4个敌阵完整回合）"}],
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "幻梦成真", "target.is_owner": true},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "受伤降低", "params": {"value": 0.45}, "max_stacks": 1,
+        "duration": {"unit": "对方完整回合", "left": 4}, "tags": ["正面", "灵初"]},
+       {"effect": "加状态", "name": "集中·全体", "max_stacks": 1,
+        "duration": {"unit": "对方完整回合", "left": 4}, "tags": ["正面", "灵初"]},
+       {"effect": "加状态", "name": "极睿反制", "max_stacks": 1,
+        "duration": {"unit": "对方完整回合", "left": 4}, "tags": ["正面", "灵初"]}]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.status": "极睿反制"},
+     "target": "自身", "do": [{"effect": "改阵营资源", "resource": "通灵之魂", "value": -2, "side": "敌阵"}]}
+  ]
+}

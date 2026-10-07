@@ -206,9 +206,9 @@ def _check_skill(s, where):
         raise InputError("%s.rest_multiplier 应为非负数" % where)
     if "target_rule" in s:
         target_rule = s["target_rule"]
-        kinds = ("横排最后", "战力最高", "战力最低", "身后相邻", "优先隐身", "优先克制")
+        kinds = ("横排最后", "战力最高", "战力最低", "身后相邻", "优先隐身", "优先克制", "纵列", "横排")
         if not isinstance(target_rule, dict) or set(target_rule) != {"kind"} or target_rule.get("kind") not in kinds:
-            raise InputError("%s.target_rule 应为 {kind: 横排最后/战力最高/战力最低/身后相邻/优先隐身/优先克制}" % where)
+            raise InputError("%s.target_rule 应为 {kind: 横排最后/战力最高/战力最低/身后相邻/优先隐身/优先克制/纵列/横排}" % where)
     s.setdefault("count", 1)
     s.setdefault("clauses", [])
     if not isinstance(s["count"], int) or isinstance(s["count"], bool) or s["count"] < 1:

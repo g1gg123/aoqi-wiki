@@ -1,0 +1,25 @@
+{
+  "id": "精灵:6491:幻梦成真",
+  "name": "热血幻梦成真",
+  "status": "待验证",
+  "source": {"kind": "官方天命与超杀", "text": "获得[幻梦成真]后给敌阵同横排首位施加[热血焚火]和[灵力枷锁]；超杀给目标施加[热血焚火]"},
+  "note": "[热血焚火]记录施放者 uid；持有者完整回合末造成施放者75%双攻最大值的毁灭伤害。",
+  "register": [
+    {"races": [6491], "text": "获得[幻梦成真]后，令敌阵同横排的首位精灵获得[热血焚火]（持续3个己阵完整回合）与[灵力枷锁]（持续1次出手，目标可消耗264点[抵抗之力]令该效果无效）"},
+    {"races": [6491], "text": "出手前，令目标获得[热血焚火]（持续3个己阵完整回合）"}
+  ],
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "幻梦成真", "target.is_owner": true},
+     "target": "敌阵同横排首位", "do": [
+       {"effect": "加状态", "name": "热血焚火", "duration": {"unit": "对方完整回合", "left": 3},
+        "tags": ["负面", "灵初"], "record_source": true},
+       {"effect": "加状态", "name": "灵力枷锁", "duration": {"unit": "出手", "left": 1},
+        "cost": {"kind": "抵抗之力", "value": 264}, "tags": ["负面", "控制", "灵初"]}]},
+    {"when": "出手前", "if": {"actor.is_owner": true, "skill.kind": "ultimate"}, "target": "目标",
+     "do": [{"effect": "加状态", "name": "热血焚火", "duration": {"unit": "对方完整回合", "left": 3},
+       "tags": ["负面", "灵初"], "record_source": true}]},
+    {"when": "完整回合结束后", "if": {"event.side": "敌阵"}, "target": "敌阵全体",
+     "filter": {"status_from_owner": "热血焚火"},
+     "do": [{"effect": "毁灭伤害", "rate": 0.75}], "allow_dead_owner": true}
+  ]
+}

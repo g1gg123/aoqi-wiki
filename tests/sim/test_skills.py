@@ -53,7 +53,8 @@ def test_area_total_attack_parses_split_total():
     # 精灵试用 trial-21：冥皇「攻击1纵列精灵，合计造成300%」只打到 1 个目标时按 300% 结算
     out = parse_skill("攻击1纵列精灵，合计造成300%攻击伤害；出手后，令目标受到自身200%双攻最大值的毁灭伤害")
     assert out["attack"] == {"count": 3, "phrase": "攻击1纵列精灵", "multiplier": 1.0,
-                             "split_total": 3.0, "damage_word": "攻击伤害"}
+                             "split_total": 3.0, "damage_word": "攻击伤害",
+                             "target_rule": {"kind": "纵列"}}
     assert out["clauses"] == ["出手后，令目标受到自身200%双攻最大值的毁灭伤害"]
     assert parse_skill("攻击1横排2位精灵，合计造成400%攻击伤害")["attack"]["count"] == 2
     assert parse_skill("攻击1横排精灵，合计造成300%攻击伤害")["attack"]["split_total"] == 3.0

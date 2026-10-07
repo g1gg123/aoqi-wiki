@@ -62,13 +62,19 @@ def register(api, psychic):
             return
         actors = [api.unit(uid) for uid in set(api.turn_actors(api.team))]
         for rule in rules:
-            if rule["type"] != "回合内出手" or unsupported_part(rule):
+            if rule["type"] != "回合内出手":
                 continue
             count = sum(1 for u in actors if _matches(u, rule["filter"]))
             if count == 0:
                 continue
             boost = rule.get("boost")
             gain = boost["n"] if boost is not None and count >= boost["count"] else rule["n"]
+            extra = rule.get("extra_per")
+            if extra is not None:
+                unmarked = sum(1 for unit in api.units(api.team, alive=False)
+                               if _matches(unit, {"tag": extra["tag"]})
+                               and not api.has_status(unit.uid, extra["no_status"]))
+                gain += unmarked * extra["n"]
             api.change_resource(api.team, "通灵之魂", gain, source)
 
         for rule in rules:
@@ -240,8 +246,6 @@ def _has_unmodeled_gap(rule):
 
 def unsupported_part(rule):
     """兼容旧调用方的规则粒度判断；新覆盖诊断应使用 _has_unmodeled_gap。"""
-    if rule["type"] == "回合内出手":
-        return "tag" in rule["filter"] or "extra_per" in rule
     # 旧调用方仍可观察到早期的保守分类；运行诊断已在上层排除此两类已实现规则。
     if rule["type"] == "伤害累计" and rule.get("event") == "闪避":
         return True
@@ -283,13 +287,15 @@ def _hit_matches(event, hit):
 
 
 def _matches(unit, flt):
-    if "elements" in flt:
-        return unit.element in flt["elements"]
-    if "sex" in flt:
-        return unit.spec.get("sex") == flt["sex"]
-    if "job" in flt:
-        return flt["job"] == "神速" and is_speed(unit.spec.get("job"))
-    return False
+    if "elements" in flt and unit.element not in flt["elements"]:
+        return False
+    if "sex" in flt and unit.spec.get("sex") != flt["sex"]:
+        return False
+    if "job" in flt and not (flt["job"] == "神速" and is_speed(unit.spec.get("job"))):
+        return False
+    if "tag" in flt and flt["tag"] not in unit.tags:
+        return False
+    return True
 
 
 def _base(api, uid):

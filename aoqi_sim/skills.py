@@ -93,6 +93,8 @@ def parse_skill(desc):
             multiplier = split_total / count if count else None
             damage_word = "攻击伤害"
             match = total
+            if total.group(1) == "1纵列":
+                target_rule = {"kind": "纵列"}
         else:
             count = int(m.group(1))
             split_total = None
@@ -104,6 +106,8 @@ def parse_skill(desc):
         attack = {"count": count, "phrase": phrase,
                   "multiplier": multiplier, "damage_word": damage_word}
         if rule_attack is not None:
+            attack["target_rule"] = target_rule
+        elif total is not None and total.group(1) == "1纵列":
             attack["target_rule"] = target_rule
         if total is not None:
             attack["split_total"] = split_total

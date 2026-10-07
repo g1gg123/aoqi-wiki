@@ -141,6 +141,11 @@ class StatusBook(object):
             old = next((s for s in self.get_all(uid, status.name)
                         if s.params.get("value") == value and s.source == status.source
                         and s.shared_key is None), None)
+        elif status.params.get("source_uid") is not None:
+            # 带明确施放者的状态按施放者分别计时，避免不同来源覆盖彼此。
+            old = next((s for s in self.get_all(uid, status.name)
+                        if s.source == status.source and s.params.get("source_uid") == status.params["source_uid"]
+                        and s.shared_key is None), None)
         else:
             old = next((s for s in self.get_all(uid, status.name) if s.shared_key is None), None)
         if old is None:

@@ -1,0 +1,23 @@
+{
+  "id": "词条:创始合一",
+  "name": "创始合一",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "创始合一"},
+  "note": "首次通灵按开战属性给同属性精灵发放[元素共鸣]；后续通灵获得[战意激增·400%]",
+  "triggers": [
+    {
+      "when": "通灵",
+      "if": {"actor.is_owner": true, "owner.status": "创始合一", "owner.psychic_nth": {"eq": 1}},
+      "target": "己阵同神属性",
+      "do": [{"effect": "加状态", "name": "元素共鸣", "max_stacks": 1,
+              "cost": {"kind": "强化之力", "value": 100}}]
+    },
+    {
+      "when": "通灵",
+      "if": {"actor.is_owner": true, "owner.status": "创始合一", "owner.psychic_nth": {"gte": 2}},
+      "target": "自身",
+      "do": [{"effect": "加状态", "name": "战意激增", "tags": ["灵初", "正面"],
+              "max_stacks": 1, "params": {"value": 4.0}}]
+    }
+  ]
+}

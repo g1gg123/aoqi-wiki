@@ -1,0 +1,28 @@
+{
+  "id": "精灵:6496:幻梦成真",
+  "name": "王者幻梦成真",
+  "status": "待验证",
+  "source": {"kind": "官方天命与超杀", "text": "获得[幻梦成真]后获得[无限幻梦]；出手前按不同负面状态种类获得通灵之魂；超杀支援赋能目标"},
+  "note": "负面效果按不同状态名计数；超杀忽略“效果降低时失效”，变身精灵通过状态条件排除。",
+  "register": [
+    {"races": [6496], "text": "获得[幻梦成真]后，获得[无限幻梦]（持续2个己阵完整回合）"},
+    {"races": [6496], "text": "出手前，自身每有1种灵初负面效果与高级负面效果，就获得1点通灵之魂"},
+    {"races": [6496], "text": "出手后，令自身的赋能目标获得1次[回气储备]（消耗110点[强化之力]，效果降低时失效），并获得1次[连携]（上述所有效果无法被变身精灵使用）"}
+  ],
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "幻梦成真", "target.is_owner": true},
+     "target": "自身", "do": [{"effect": "加状态", "name": "无限幻梦",
+       "duration": {"unit": "完整回合", "left": 2}, "tags": ["正面", "灵初"]}]},
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.status": "无限幻梦"},
+     "target": "敌阵随机4位", "do": [{"effect": "毁灭伤害", "rate": 1.0}]},
+    {"when": "出手前", "if": {"actor.is_owner": true},
+     "do": [{"effect": "按状态种类加阵营资源", "resource": "通灵之魂", "side": "己阵",
+       "tags_all": ["负面"], "tags_any": ["灵初", "高级"]}]},
+    {"when": "出手结算后", "if": {"actor.is_owner": true, "skill.kind": "ultimate",
+       "owner.transformed": false},
+     "target": "赋能目标", "pay": {"kind": "强化之力", "value": 110},
+     "do": [
+       {"effect": "加状态", "name": "回气储备", "charges": 1, "tags": ["正面", "灵初"]},
+       {"effect": "额外出手", "kind": "连携"}]}
+  ]
+}

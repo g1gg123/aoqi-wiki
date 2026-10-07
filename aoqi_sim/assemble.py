@@ -60,6 +60,8 @@ def build_spirit_registry(path=None):
 SPIRIT_PLUGINS, ON_CLAUSE_PLUGINS = build_spirit_registry()
 # 灵初五王与灵初龙脉五王（用户提供，图鉴与技能配置里都没有标记）
 LINGCHU_FIVE_KINGS = (6874, 7295, 6924, 7297, 6567, 6807, 6790, 6958, 7299, 6658, 6805, 7257, 7397)
+# 灵初梦之队按本体 raceId 识别，皮肤由 base_race_id 归一。
+LINGCHU_DREAM_TEAM = (6471, 6496, 6501, 6510, 6506, 6491, 6486)
 # 本体 → 可继承其神运技（天命）效果、并在变身时使用其技能的契约精灵名单（inputs._inherit_contract）
 INHERIT_CONTRACT = {7532: LINGCHU_FIVE_KINGS}
 # 继承时跳过的契约插件：阿瑞斯圣盾形态辅助只属于阿瑞斯本体形态 7398（trial-27 B1/A1：极变身为 7397、无辅助灵盾）
@@ -68,6 +70,7 @@ _LOVE_BASE = 7042
 _LOVE_SKILLS = frozenset((107109, 207109, 107043, 207043))
 # 精灵试用 trial-23：蜜蕊可的「恢复自身X%」按施放者基础生命，坎德尔按被治疗者，两者文字相同。
 HEAL_BY_CASTER = frozenset((7274, 7282))
+ENTRY_STATUS_NAMES = frozenset(("星月同辉", "星月异彩", "创始合一", "创始开初"))
 
 
 def _apply_caster_base_to_lowest_health_effects(plugin, base_race):
@@ -211,6 +214,9 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     unit.setdefault("plugins", [])
     unit.setdefault("handlers", [])
     unit.setdefault("tags", [])
+    base_race = unit.get("base_race_id", unit.get("race_id"))
+    if base_race in LINGCHU_DREAM_TEAM and "灵初梦之队" not in unit["tags"]:
+        unit["tags"].append("灵初梦之队")
     if _DRAGON in (legend_desc or "") and "龙尊" not in unit["tags"]:
         unit["tags"].append("龙尊")
     attached_ids = {item if isinstance(item, str) else item.get("id") for item in unit["plugins"]}
@@ -220,7 +226,6 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             _attach(unit, item)
             attached_ids.add(pid)
     clauses, entries, translated = [], [], []
-    base_race = unit.get("base_race_id", unit.get("race_id"))
     spirit_plugins = SPIRIT_PLUGINS.get(base_race, ())
     if base_race == _LOVE_BASE:                  # 本体或皮肤实际使用覆盖技能时才挂（不看本体归属）
         skills = list(unit["skills"].values()) + list((unit.get("skill_book") or {}).values())
@@ -264,11 +269,13 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 if not clause:
                     return
             for spirit_id, original in spirit_plugins:
-                if _clause_text(original) == _clause_text(clause):
+                if (_clause_text(original) == _clause_text(source_clause)
+                        or _clause_text(original) == _clause_text(clause)):
                     _attach_spirit(unit, spirit_id)
                     return
-                if original in clause:
+                if original in source_clause or original in clause:
                     _attach_spirit(unit, spirit_id)
+                    source_clause = source_clause.replace(original, "", 1).strip("，,；; ")
                     clause = clause.replace(original, "", 1).strip("，,；; ")
                     break
             pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
@@ -279,6 +286,12 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 if translation_clause is not None:
                     plugin["source"]["text"] = source_clause
                 plugin = _apply_caster_base_to_lowest_health_effects(plugin, base_race)
+                for trigger in plugin.get("triggers", ()):
+                    for effect in trigger.get("do", ()):
+                        if effect.get("effect") == "加状态" and effect.get("name") in ENTRY_STATUS_NAMES:
+                            entry_id = "词条:" + effect["name"]
+                            if entry_id in entry_ids:
+                                _attach(unit, entry_id)
                 translated.append({"id": pid, "plugin": plugin})
                 clauses.extend("%s：%s（部分未翻译）" % (label, x) for x in rest)
                 return

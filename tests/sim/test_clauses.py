@@ -710,10 +710,16 @@ def test_lowest_health_heal_and_shield_sentences_translate_to_valid_plugins(
     assert trigger.get("limit") == limit
 
 
-def test_lowest_health_heal_rejects_included_dead_annotation():
+def test_lowest_health_heal_accepts_only_included_dead_annotation_on_supported_selector():
     clause = "出手后，令己阵生命值最低的2位精灵（包含死亡精灵）恢复自身30%基础生命值上限的生命值"
-    assert translate(clause, "ultimate", "skill.lowest-health.dead") is None
-    assert translate_partial(clause, "ultimate", "skill.lowest-health.dead") == (None, [clause])
+    plugin = translate(clause, "ultimate", "skill.lowest-health.dead")
+    trigger = only(load_plugin(plugin))
+    assert trigger["target"] == "己阵生命值最低2位"
+    assert trigger["do"] == [{"effect": "回血", "base_hp_rate": 0.3, "revive": True}]
+
+    other = "出手后，令己阵所有精灵（包含死亡精灵）获得[暴击率提升·100%]"
+    assert translate(other, "ultimate", "skill.lowest-health.other") is None
+    assert translate_partial(other, "ultimate", "skill.lowest-health.other") == (None, [other])
 
 
 @pytest.mark.parametrize("condition", ["自身有[龙尊权能]", "自身拥有[龙尊权能]"])

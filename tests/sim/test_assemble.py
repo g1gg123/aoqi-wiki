@@ -115,13 +115,13 @@ def test_assemble_handles_both_official_psychic_consumption_groups():
         translated = [item["plugin"] for item in unit["plugins"]
                       if isinstance(item, dict) and "plugin" in item]
         thresholds = [plugin["triggers"][0]["if"]["event.psychic_consumed_gte"] for plugin in translated]
-        expected = ([4, 8, 12] if "敌阵神通灵师" in legend else [4])
+        expected = ([4, 8, 12] if "敌阵神通灵师" in legend else [4, 12])
         assert thresholds == expected
         assert translated[0]["triggers"][0]["do"] == [
             {"effect": "额外出手", "kind": extra_kind}]
         expected_leftovers = ([] if "敌阵下1位出手" in legend else
                               legend.split("；")[2:] if "敌阵神通灵师" in legend
-                              else legend.split("；")[1:])
+                              else legend.split("；")[1:2])
         assert result["clauses"] == ["天命：" + clause for clause in expected_leftovers]
 
 

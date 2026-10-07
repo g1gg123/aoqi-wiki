@@ -1,0 +1,21 @@
+{
+  "id": "精灵:6510:幻梦成真",
+  "name": "超能幻梦成真",
+  "status": "待验证",
+  "source": {"kind": "官方天命", "text": "获得[幻梦成真]后，获得[超级蓄能]"},
+  "note": "从获得[超级蓄能]起计3个己阵完整回合，发放回气储备、连携与50%暴击蓄力后移除。",
+  "register": [{"races": [6510], "text": "获得[幻梦成真]后，获得[超级蓄能]"}],
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "幻梦成真", "target.is_owner": true},
+     "target": "自身", "do": [{"effect": "加状态", "name": "超级蓄能",
+       "duration": {"unit": "完整回合", "left": 3}, "tags": ["正面", "灵初"]}]},
+    {"when": "完整回合结束后", "if": {"event.side": "己阵",
+       "owner.status_duration_left": {"name": "超级蓄能", "unit": "完整回合", "left": 1}},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "回气储备", "charges": 1, "tags": ["正面", "灵初"]},
+       {"effect": "额外出手", "kind": "连携"},
+       {"effect": "加状态", "name": "暴击蓄力", "charges": 1, "params": {"value": 0.5},
+        "tags": ["正面", "灵初"]},
+       {"effect": "移除状态", "name": "超级蓄能"}]}
+  ]
+}

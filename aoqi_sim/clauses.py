@@ -31,6 +31,8 @@ _TIMINGS = (
     (re.compile(r"^己阵完整回合结束后$"), "完整回合结束后"),
     (re.compile(r"^首次通灵时$"), "通灵"),
     (re.compile(r"^后续通灵时$"), "通灵"),
+    (re.compile(r"^通灵时$"), "通灵"),
+    (re.compile(r"^释放超杀后$"), "出手结算后"),
     (re.compile(r"^通灵后$"), "通灵"),
     (re.compile(r"^出手后$"), "出手结算后"),
     (re.compile(r"^出手前$"), "出手前"),
@@ -123,7 +125,7 @@ _HEAL = re.compile(
     r"^恢复(?:自身)?(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|"
     r"基础生命(?:值)?上限(\d+(?:\.\d+)?)%的生命值)$")
 _LOWEST_HEALTH_HEAL = re.compile(
-    r"^令己阵生命值最低的([1-9])位(?:存活)?精灵恢复自身"
+    r"^令己阵生命值最低的([1-9])位(?:存活|（包含死亡精灵）)?精灵恢复自身"
     r"(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|基础生命(?:值)?上限(\d+(?:\.\d+)?)%的生命值)$")
 _LOWEST_HEALTH_SHIELD = re.compile(
     r"^令己阵生命值最低的([1-9])位(?:存活)?精灵获得自身(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
@@ -136,6 +138,7 @@ _DESTROY_RATE = re.compile(
     r"自身(?P<rate>\d+(?:\.\d+)?)%双攻最大值的毁灭伤害$")
 _DEATH_COUNTER_GAIN = re.compile(r"^(?:令灵初正理|令自身)获得(\d+)点\[轮回灵力\]$")
 _ENEMY_ROW_SUBJECTS = (
+    ("敌阵拥有[格挡之力]最多的2位精灵", "敌阵格挡之力最多2位"),
     ("敌阵同横排站位靠前的2位精灵", "敌阵同横排站位靠前2位"),
     ("敌阵同横排站位最前的1位精灵", "敌阵同横排首位"),
     ("敌阵同横排的首位精灵", "敌阵同横排首位"),
@@ -208,6 +211,11 @@ _STATUSES = {
     "御界次元": (("正面",), None, None),      # 敌阵精灵死亡后的暴击率与连携储备由精灵插件 精灵:6645:御界次元 实现
     "暴击蓄力": (("灵初", "正面"), "value", "pct"),
     "广域打击": (("正面",), "value", "num"),
+    "元素共鸣": (("正面",), None, None),
+    "星月同辉": (("灵初", "正面"), None, None),
+    "星月异彩": (("灵初", "正面"), None, None),
+    "创始合一": (("灵初", "正面"), None, None),
+    "创始开初": (("灵初", "正面"), None, None),
 }
 _STACKABLE = "可叠加"
 _DURATIONS = (
@@ -687,7 +695,12 @@ def _segment(seg, timing, leftovers=None):
     lowest_shield = _LOWEST_HEALTH_SHIELD.match(heal_text)
     if lowest_heal is not None or lowest_shield is not None:
         notes = []
+        allow_dead_annotation = (lowest_heal is not None
+                                 and "包含死亡精灵" in _parentheticals(seg)
+                                 and "存活" not in heal_text)
         for paren in _parentheticals(seg):
+            if allow_dead_annotation and paren == "包含死亡精灵":
+                continue
             notes += _annotations(paren)
         limits = [value for kind, value in notes if kind == "limit"]
         if any(kind != "limit" for kind, _ in notes):
@@ -849,8 +862,9 @@ def _find_top_separator(text, separator):
 def _conditional_conditions(text):
     """条件文本 → (成立条件, 否则条件或 None)。"""
     true_if, false_if, atoms = {}, {}, []
+    each_elements, max_same_element = None, None
     for atom in text.split("且"):
-        atom = atom.strip()
+        atom = atom.strip().strip("，,")
         if not atom:
             raise _Reject("空条件")
         row_count = re.match(r"^敌阵同横排存在(\d+)位精灵$", atom)
@@ -865,6 +879,18 @@ def _conditional_conditions(text):
         resist = re.match(r"^自身拥有的\[抵抗之力\]大于等于(\d+)点$", atom)
         base_crit = re.match(r"^自身基础暴击率大于等于(\d+(?:\.\d+)?)%$", atom)
         resource_lte = re.match(r"^己阵\[([^\]]+)\]小于等于(\d+)点$", atom)
+        same_element = re.match(r"^己阵使用(.+?)精灵中相同神属性精灵数量大于等于(\d+)位$", atom)
+        elements_each = re.match(r"^己阵使用(.+?)精灵分别至少1位$", atom)
+        same_element_lte = re.match(r"^相同神属性精灵数量小于等于(\d+)位$", atom)
+        alive_god_kinds = re.match(r"^己阵存活精灵中，包含(.+?)的神属性种类大于等于(\d+)种$", atom)
+        if elements_each is not None:
+            each_elements = _god_element_codes(elements_each.group(1))
+            if each_elements is None:
+                raise _Reject(atom)
+            continue
+        if same_element_lte is not None:
+            max_same_element = int(same_element_lte.group(1))
+            continue
         if dead_count:
             key, value, inverse = "team.dead_count_gte", int(dead_count.group(1)), "team.dead_count_lt"
         elif own_dead_count:
@@ -873,6 +899,18 @@ def _conditional_conditions(text):
             key, value, inverse = "enemy.dead_count_lte", int(enemy_dead_lte.group(1)), "enemy.dead_count_gt"
         elif god_kinds:
             key, value, inverse = "team.god_element_kinds_gte", int(god_kinds.group(1)), None
+        elif same_element:
+            elements = _god_element_codes(same_element.group(1))
+            if elements is None:
+                raise _Reject(atom)
+            key, value, inverse = "team.same_god_element_gte", {
+                "elements": elements, "value": int(same_element.group(2))}, None
+        elif alive_god_kinds:
+            elements = _god_element_codes(alive_god_kinds.group(1))
+            if elements is None:
+                raise _Reject(atom)
+            key, value, inverse = "team.alive_god_element_kinds_gte", {
+                "elements": elements, "value": int(alive_god_kinds.group(2))}, None
         elif no_action_count:
             key, value, inverse = "enemy.no_action_count_gte", int(no_action_count.group(1)), None
         elif enemy_status:
@@ -940,6 +978,13 @@ def _conditional_conditions(text):
                 raise _Reject("同一条件无法重复表示")
             false_if[inverse] = inverse_value
         atoms.append((key, value))
+    if each_elements is not None or max_same_element is not None:
+        if each_elements is None or max_same_element is None:
+            raise _Reject("相同神属性数量条件不完整")
+        true_if["team.god_elements_each_and_max_lte"] = {
+            "elements": each_elements, "max": max_same_element}
+        atoms.append(("team.god_elements_each_and_max_lte", true_if[
+            "team.god_elements_each_and_max_lte"]))
     # 多个「且」的否则是逻辑「或」，当前插件条件只能表示「且」，不能安全地取反。
     if len(set((key, repr(value)) for key, value in atoms)) != 1:
         false_if = None
@@ -948,6 +993,16 @@ def _conditional_conditions(text):
     elif any(key == "target.status" for key, _ in atoms):
         false_if = None
     return true_if, false_if
+
+
+def _god_element_codes(text):
+    """神属性名称列表 → 与开战属性一致的数字字符串。"""
+    from .psychic import ELEMENTS
+
+    names = text.split("、")
+    if not names or any(name not in ELEMENTS for name in names) or len(set(names)) != len(names):
+        return None
+    return [ELEMENTS[name] for name in names]
 
 
 def _conditional_action(action, timing, cond, leftovers=None):
@@ -1338,6 +1393,29 @@ def _translate_action_tier(clause, source, plugin_id, origin, leftovers):
 
 def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
     text = clause.strip()
+    status_gain = re.match(r"^获得\[([^\]]+)\]后，(.+)$", text, re.S)
+    if status_gain is not None:
+        name, action = status_gain.group(1), status_gain.group(2).strip()
+        if action.startswith("令自身"):
+            action = action[len("令自身"):]
+        elif action.startswith("自身"):
+            action = action[len("自身"):]
+        try:
+            selector, effects, limits = _segment(action, "获得状态后", leftovers)
+        except _Reject:
+            effects, limits = [], []
+            selector = None
+        if effects:
+            if len(limits) > 1:
+                raise _Reject("获得状态后的触发限制冲突")
+            trigger = {"when": "获得状态后", "if": {"event.status": name, "target.is_owner": True},
+                       "target": selector, "do": effects}
+            if limits:
+                trigger["limit"] = limits[0]
+            return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+                    "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+                    "note": "状态实际挂上后触发；按事件状态名与持有者匹配",
+                    "triggers": [trigger]}
     cumulative = _translate_cumulative_damage_clause(text, source, plugin_id, origin)
     if cumulative is not None:
         return cumulative
@@ -1408,6 +1486,21 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
                 "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
                 "note": "带条件的开战效果逐段翻译，召唤等未支持效果保留未建模",
                 "triggers": triggers}
+    if source == "legend" and text.startswith("若"):
+        separator = _find_top_separator(text, "，则")
+        if separator is not None:
+            condition = text[1:separator].strip()
+            try:
+                true_if, _ = _conditional_conditions(condition)
+            except _Reject:
+                true_if = {}
+            if set(true_if) & {"team.same_god_element_gte", "team.god_elements_each_and_max_lte"}:
+                action = text[separator + len("，则"):].strip()
+                triggers = _conditional_action(action, "开战", true_if, leftovers)
+                return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+                        "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+                        "note": "无时机的天命条件按进入战斗时翻译",
+                        "triggers": triggers}
     if source == "legend" and text in (
             "攻击逆属性克制的目标时，伤害不会减少", "攻击非属性克制的目标伤害不会减少"):
         effect = _status_effect("逆克制不减伤", None, None, (), "自身")
@@ -1527,6 +1620,8 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
         elif (when != "通灵" and source in ("normal", "ultimate")
               and head not in ("完整出手后", "攻击前")):
             cond["skill.kind"] = source
+    if head == "释放超杀后":
+        cond["skill.kind"] = "ultimate"
     if head == "攻击前":
         cond["actor.is_owner"] = True
     elif head == "受到攻击前":
