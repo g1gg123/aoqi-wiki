@@ -11,3 +11,7 @@ for trial, count in ((11, 8), (12, 8), (13, 1), (14, 4), (15, 2), (16, 2), (17, 
 for name in ("anmoyan", "siling", "weilai"):
     base = "output/精灵试用/10-05/inspect-%s" % name
     CASES.append(("10-05-" + name, base + "/input.json", base + "/battle-inspection.json", 1))
+# trial-28（2026-10-07 免疫与闪避实验）：A 玄皇[免疫之力]分档、B 女帝+玄皇、C 法纳斯+月影王+冥皇、D 加末炎与弥梦离（强化之力按 440）
+for tag in ("A", "b", "c", "d"):
+    CASES.append(("trial-28-" + tag, "output/sim/trial-28/in-%s.json" % tag,
+                  "output/battle/trial-28-%s/battle-inspection.json" % tag, 1))
