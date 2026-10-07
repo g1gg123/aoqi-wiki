@@ -460,8 +460,13 @@ class Engine(object):
         self.combo_used[side] = 0
         self.turn_actors[side].clear()
 
-    def begin_turn(self, side):
-        """常规完整回合开始前按规则消耗闪避灵力；为零时不生成无意义的资源事件。"""
+    def begin_turn(self, side, uid=None):
+        """常规完整回合开始前按规则消耗闪避灵力；为零时不生成无意义的资源事件。
+
+        契约精灵单独出手的完整回合不扣（试用 trial-30：月影王带契约冥皇时，冥皇回合扣则 47 处不符、不扣则 0 处，
+        以玩家层 buff 200141「通用-闪避灵力」挂上/移除时刻为准）。"""
+        if uid is not None and ((self.units[uid].spec.get("relation") or {}).get("kind") in CONTRACT_KINDS):
+            return
         value = self.resources.get(side, {}).get("闪避灵力", {}).get("value", 0)
         if value > 0:
             cost = max(400, math.floor(value * 0.5))
@@ -560,7 +565,7 @@ class Engine(object):
                 break
             self.turn = self.queue.turns[side]
             if not self.queue.extra:
-                self.begin_turn(side)
+                self.begin_turn(side, uid)
             u = self.units[uid]
             if u.alive and not self._skip_action(uid):
                 self._act(u, from_queue=not self.queue.extra)

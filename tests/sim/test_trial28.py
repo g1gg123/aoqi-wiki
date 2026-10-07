@@ -39,7 +39,7 @@ def test_extra_complete_turn_does_not_spend_dodge_resource():
     assert engine.resources[1]["闪避灵力"]["value"] == 500
 
 
-def test_moon_king_ultimate_grants_unlimited_dodge_power_but_limited_concentration():
+def test_moon_king_ultimate_grants_dodge_power_and_concentration_three_times():
     owner = make_unit(0, 1, 0, race_id=6913)
     clauses = split_clauses(MOON_CLAUSE)
     assert clauses == [MOON_CLAUSE]
@@ -106,3 +106,14 @@ def test_replay_psychic_revives_dead_owner_before_syncing_representer_hp():
     assert next(event for event in out["log"] if event.get("type") == "通灵")["unit"] == "0:1"
     assert not any(event.get("type") == "阵营资源" and event.get("team") == 0
                    and event.get("resource") == "闪避灵力" for event in out["log"])
+
+def test_contract_unit_turn_does_not_spend_dodge_resource():
+    """契约精灵单独出手的完整回合不扣闪避灵力（试用 trial-30 月影王带契约冥皇）。"""
+    owner = make_unit(0, 1, 0)
+    contract = make_unit(0, 3, 1, relation={"kind": "契约", "owner": "0:1"})
+    engine = Engine(make_input([owner, contract, make_unit(1, 2, 0, hp=10 ** 7)],
+                               resources={"0": {"闪避灵力": {"value": 1000}}, "1": {}}), {})
+    engine.begin_turn(0, "0:3")
+    assert engine.resources[0]["闪避灵力"]["value"] == 1000
+    engine.begin_turn(0, "0:1")
+    assert engine.resources[0]["闪避灵力"]["value"] == 500

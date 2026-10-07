@@ -8,6 +8,9 @@ import copy
 from collections import Counter
 
 from .engine import REPEAT_PREFIX, Engine
+
+# 精灵试用的白板精英（战报 raceId；外观为御界次元·龙尊）：特殊属性全为 0
+WHITEBOARD_RACES = (166645,)
 from .model import uid_of
 
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
@@ -401,6 +404,14 @@ def replay(battle_input, battle, plugins, handlers=None):
         if expected is None:
             check.skip("未注入战报判定")
             return
+        if ((not actor.panel or actor.panel.get("超物攻") is None)
+                and actor.spec.get("race_id") not in WHITEBOARD_RACES):
+            # 攻击方没有面板（非灵初精灵等）：命中率未知，概率按 0 命中算不可信，不计入一致率。
+            # 试用白板精英特殊属性为 0（命中为 0 已由试用验证），没输入面板也照常检查
+            check.skip("攻击方缺少面板")
+            if expected:
+                checks["block_power"].skip("闪避")
+            return
         possible = probability > 0
         inconsistent = (expected and not possible) or (not expected and probability >= 1)
         check.check(not inconsistent, dict(ctx, unit=target.uid), expected,
@@ -537,7 +548,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                 eng.queue.turns[team] = turn
             eng.turn = turn if isinstance(turn, int) else eng.turn
             if not extra_turn_first:
-                eng.begin_turn(team)
+                eng.begin_turn(team, actor if actor in eng.units else None)
             if eng.queue.immediate:
                 eng.queue.immediate.clear()
         elif turn != turns.get(team):
@@ -556,7 +567,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                 eng.queue.turns[team] = turn
             eng.turn = turn if isinstance(turn, int) else eng.turn
             if not extra_turn_first:
-                eng.begin_turn(team)
+                eng.begin_turn(team, actor if actor in eng.units else None)
         _close_shield_window(eng, window, checks["shield"])
         window = None
         # 与灵盾同口径：战报把完整回合结束的变化记在结束该回合的那条记录里，引擎在处理下一条记录时才触发回合末，

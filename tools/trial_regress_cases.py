@@ -15,3 +15,10 @@ for name in ("anmoyan", "siling", "weilai"):
 for tag in ("A", "b", "c", "d"):
     CASES.append(("trial-28-" + tag, "output/sim/trial-28/in-%s.json" % tag,
                   "output/battle/trial-28-%s/battle-inspection.json" % tag, 1))
+# trial-29（月影王单只对白板 + 龙尊/王者）、trial-30（月影王 + 法纳斯，再加契约冥皇）：校准[闪避灵力]扣减（强化之力按 440）
+for tag in ("qycy", "wzmm"):
+    CASES.append(("trial-29-" + tag, "output/sim/trial-29/in-%s.json" % tag,
+                  "output/battle/trial-29-%s/battle-inspection.json" % tag, 1))
+for tag in ("yyw+fns-vs-wzmm", "yyw+fns+ng-vs-wzmm"):
+    CASES.append(("trial-30-" + tag, "output/sim/trial-30/in-%s.json" % tag,
+                  "output/battle/trial-30-%s/battle-inspection.json" % tag, 1))
