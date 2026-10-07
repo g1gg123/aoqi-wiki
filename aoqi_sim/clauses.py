@@ -1074,6 +1074,14 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
         if x not in unique:
             unique.append(x)
     bare = 0 if whole else sum(1 for _, _, _, seg_limits in parts if not seg_limits)
+    local_soul = []
+    if not whole and len(unique) == 1 and bare:
+        # 次数限制只管紧跟它的那段效果（通灵师第一批口径，待验证）：没写次数、只改通灵之魂的片段
+        # 单独成一个不带限制的触发器，其余片段仍按下面的保守规则处理
+        local_soul = [item for item in parts if not item[3] and item[2] and all(
+            effect.get("resource") == "通灵之魂" for effect in item[2])]
+        parts = [item for item in parts if item not in local_soul]
+        bare = sum(1 for _, _, _, seg_limits in parts if not seg_limits)
     if len(unique) == 1 and bare and leftovers is not None:
         # 只有部分片段写了次数限制，限制是否也管其他片段不明确：部分翻译时保守处理，
         # 不带限制的片段退回为未翻译，带限制的照常翻译（不确定的范围宁可不建模）
@@ -1097,6 +1105,8 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
         if len(triggers) != 1:
             raise _Reject("首次受到伤害后的次数限制只能用于一个对象")
         triggers[0]["limit"] = {"per_battle": 1}
+    for seg, selector, effects, _ in local_soul:
+        triggers.append({"when": when, "if": dict(cond), "target": selector, "do": effects})
     return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
             "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
             "note": "由 aoqi_sim/clauses.py 自动翻译", "triggers": triggers}

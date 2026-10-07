@@ -1,0 +1,37 @@
+{
+  "id": "精灵:7061:盖西瑞",
+  "name": "绮梦沉沦盖西瑞",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "受到伤害后，若自身有灵盾值，则获得1点通灵之魂"
+  },
+  "note": "「有灵盾值」按本次受击结算后仍有灵盾判断；受到伤害按本次伤害大于0，每段每次受击各判定一次（待验证）",
+  "triggers": [
+    {
+      "when": "受击后",
+      "if": {
+        "target.is_owner": true,
+        "owner.shield_gt0": true,
+        "event.damage_positive": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": 1,
+          "side": "己阵"
+        }
+      ]
+    }
+  ],
+  "register": [
+    {
+      "races": [
+        7061
+      ],
+      "text": "受到伤害后，若自身有灵盾值，则获得1点通灵之魂"
+    }
+  ]
+}

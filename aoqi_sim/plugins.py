@@ -30,7 +30,7 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "己阵同横排和同纵列", "己阵气势最高神攻", "己阵优先神攻极限战斗力最高1位", "自身及契约精灵",
                      "敌阵气势最高1位", "己阵神平衡或神盾通灵师", "己阵神攻或神速通灵师",
                      "己阵其他存活极限战斗力最低1位", "己阵其他存活极限战斗力最高1位",
-                     "敌阵极限战斗力最高神攻或神速优先")
+                     "敌阵极限战斗力最高神攻或神速优先", "己阵气势最高且站位最后1位")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
               "owner_vs_actor.restrained", "owner_vs_actor.not_restrained", "event.multiplier_gte",
@@ -50,7 +50,9 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "owner.contract_race_in", "actor.first_element_ult_round", "owner.transformed",
               "owner.counter_gte", "target.alive", "owner.hp_shield_base_gte",
               "actor.base_job_in", "actor.status", "owner.hp_shield_base_lt",
-              "actor.first_action_round", "team.resource_between")
+              "actor.first_action_round", "team.resource_between",
+              "event.immune", "event.restraint_lt", "event.restraint_lte", "event.hp_unchanged",
+              "owner.shield_gt0", "target.power_gte_owner_plus")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
 STATUSES = ("文档确认", "实战验证", "待验证")
@@ -180,6 +182,14 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 owner.team_sex_count_gte 应为 {sex: 女或男, count: 正整数}" % where)
         if key == "event.damage_positive" and value is not True:
             raise PluginError("%s：条件 event.damage_positive 只能写 true" % where)
+        if key in ("event.immune", "event.hp_unchanged", "owner.shield_gt0") and value is not True:
+            raise PluginError("%s：条件 %s 只能写 true" % (where, key))
+        if key in ("event.restraint_lt", "event.restraint_lte") and not (
+                isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0):
+            raise PluginError("%s：条件 %s 应为正数" % (where, key))
+        if key == "target.power_gte_owner_plus" and not (
+                isinstance(value, int) and not isinstance(value, bool)):
+            raise PluginError("%s：条件 target.power_gte_owner_plus 应为整数" % where)
         if key in ("target.restrained", "target.not_restrained", "owner_vs_actor.restrained",
                    "owner_vs_actor.not_restrained", "actor.is_owner_or_servant") and value is not True:
             raise PluginError("%s：条件 %s 只能写 true" % (where, key))
@@ -336,6 +346,31 @@ def _race_ids(unit):
 
 def matches(cond, ctx, report_unsupported=None):
     for key, want in cond.items():
+        if key == "event.immune":
+            if not (ctx.get("event_hit") or {}).get("immune"):
+                return False
+            continue
+        if key in ("event.restraint_lt", "event.restraint_lte"):
+            restraint = (ctx.get("event_hit") or {}).get("restraint")
+            if restraint is None or not (restraint < want if key == "event.restraint_lt" else restraint <= want):
+                return False
+            continue
+        if key == "event.hp_unchanged":
+            if ctx.get("event_hp_loss") != 0:
+                return False
+            continue
+        if key == "owner.shield_gt0":
+            owner = ctx.get("owner")
+            if owner is None or owner.shield <= 0:
+                return False
+            continue
+        if key == "target.power_gte_owner_plus":
+            owner, target = ctx.get("owner"), ctx.get("target")
+            owner_power = owner.spec.get("power_max") if owner is not None else None
+            target_power = target.spec.get("power_max") if target is not None else None
+            if owner_power is None or target_power is None or target_power < owner_power + want:
+                return False
+            continue
         if key in ("team.dead_count_gte", "team.dead_count_lt"):   # 己阵（插件绑定阵营）已死亡单位数，含契约/神使
             units = ctx.get("units") or {}
             dead = sum(1 for u in units.values() if u.team == ctx["team"] and not u.alive)
@@ -742,6 +777,9 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.team == owner.team
              and (u.slot % 3 == owner.slot % 3 or u.slot // 3 == owner.slot // 3)), key=lambda u: (u.slot, u.uid))
+    elif selector == "己阵气势最高且站位最后1位":
+        allies = [u for u in units.values() if u.team == ctx["team"] and u.alive]
+        picked = sorted(allies, key=lambda u: (u.vigour, u.slot // 3, u.slot, u.uid), reverse=True)[:1]
     elif selector == "敌阵气势最高1位":           # 并列按格子、uid
         alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
         picked = sorted(alive, key=lambda u: (-u.vigour, u.slot, u.uid))[:1]

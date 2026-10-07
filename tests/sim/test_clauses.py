@@ -614,17 +614,18 @@ def test_psychic_soul_reduction_and_gain_clauses():
     "出手后，获得自身75%基础生命值上限的灵盾值（可触发3次），并降低敌阵3点通灵之魂",
     "出手后，令自身获得自身50%基础生命值上限的灵盾值（可触发3次），并吸收敌阵2点通灵之魂",
 ])
-def test_soul_actions_do_not_change_existing_mixed_trigger_limit_semantics(clause):
-    """只有灵盾写了「可触发3次」：限制是否也管通灵之魂不明确。整句翻译拒绝；部分翻译只翻带限制的灵盾，
-    通灵之魂片段留作未翻译（星宙超神·龙尊 7170 的「获得2点通灵之魂，令自身获得[免疫]（…可触发3次）」同理，
-    避免通灵之魂可翻译后整句被拒、覆盖倒退）。"""
-    assert translate(clause, "ultimate", "子句:0:ultimate:1") is None
-    plugin, rest = translate_partial(clause, "ultimate", "子句:0:ultimate:1")
-    load_plugin(plugin)
-    trigger = only(plugin)
-    assert trigger["limit"] == {"per_battle": 3}
-    assert [effect["effect"] for effect in trigger["do"]] == ["加灵盾"]
-    assert len(rest) == 1 and "通灵之魂" in rest[0]
+def test_soul_fragment_is_not_bound_by_neighbour_limit(clause):
+    """只有灵盾写了「可触发3次」：次数限制只管紧跟它的灵盾（通灵师第一批口径，待验证）；
+    通灵之魂片段单独成一个不带限制的触发器，整句与部分翻译都不再留下未翻译片段。"""
+    for plugin in (translate(clause, "ultimate", "子句:0:ultimate:1"),
+                   translate_partial(clause, "ultimate", "子句:0:ultimate:1")[0]):
+        load_plugin(plugin)
+        shield, soul = plugin["triggers"]
+        assert shield["limit"] == {"per_battle": 3}
+        assert [effect["effect"] for effect in shield["do"]] == ["加灵盾"]
+        assert "limit" not in soul
+        assert all(effect["resource"] == "通灵之魂" for effect in soul["do"])
+    assert translate_partial(clause, "ultimate", "子句:0:ultimate:1")[1] == []
 
 
 def test_incoming_attack_and_attack_after_conditions_stay_narrow():

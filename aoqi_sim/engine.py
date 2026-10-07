@@ -1318,13 +1318,15 @@ class Engine(object):
                     dealt = max(0, dealt - absorbed)
                 if value is not None:
                     value = max(0, value - absorbed)
+        hp_before = t.hp
         self._apply_damage(a, t, dealt, source, {"predicted": value, "unscaled_predicted": unscaled_value,
                                                  "critical": j["critical"], "block": j["block"],
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
                                                  "range": ran, "damage_type": "直接", "components": components,
                                                  "instant_roll": instant_roll})
         self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
-        self.fire("受击后", actor=a, target=t, event_damage=dealt, event_hit=event_hit)
+        self.fire("受击后", actor=a, target=t, event_damage=dealt, event_hit=event_hit,
+                  event_hp_loss=max(0, hp_before - t.hp))
         self._check_end()
         return value
 
@@ -1662,7 +1664,7 @@ class Engine(object):
 
     # ---- 钩子与安全保护 ----
     def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None, event_psychic=None,
-             event_hit=None):
+             event_hit=None, event_hp_loss=None):
         if self.depth >= MAX_DEPTH:
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
         # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
@@ -1680,6 +1682,7 @@ class Engine(object):
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
                        "unit_counters": self.unit_counters,
                        "scene": self.input["scene"], "event_damage": event_damage, "event_hit": event_hit,
+                       "event_hp_loss": event_hp_loss,
                        "engine": self,
                        "psychic_consumed": event_psychic,
                        "psychic_total": self.psychic_total.get(team, 0)}
@@ -1702,7 +1705,7 @@ class Engine(object):
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
                        "event_team": event_team, "params": {}, "round": self.round,
                        "skill_id": self.current_skill_id, "psychic_consumed": event_psychic,
-                       "event_hit": event_hit}
+                       "event_hit": event_hit, "event_hp_loss": event_hp_loss}
                 for fn, when_dead in list(api.callbacks.get(timing, ())):
                     if owner is not None and not owner.alive and target is not owner and not when_dead:
                         continue
