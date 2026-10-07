@@ -216,7 +216,7 @@ def test_replay_injects_missing_direct_damage_as_one_dodge_segment():
     record = rec(1, (0, 1), 101, hits=(), queues={0: [], 1: [2]})
     record["targets"] = [{"kind": "fighter", "team_id": 1, "fighter_id": 2,
                           "critical": False, "block": False,
-                          "raw": {"tn": {"isse": True, "ishit": False, "isIm": False, "ahp": 1000}}}]
+                          "raw": {"isse": True, "ishit": False, "isIm": False, "tn": {"ahp": 1000}}}]
 
     result = replay(make_input(units), battle([record]), {})
     checks = by_key(result)
@@ -242,7 +242,7 @@ def test_replay_dodge_check_uses_probability_lower_bound():
     record = rec(1, (0, 1), 101, hits=(), queues={0: [], 1: [2]})
     record["targets"] = [{"kind": "fighter", "team_id": 1, "fighter_id": 2,
                           "critical": False, "block": False,
-                          "raw": {"tn": {"isse": True, "ishit": False, "isIm": False, "ahp": 1000}}}]
+                          "raw": {"isse": True, "ishit": False, "isIm": False, "tn": {"ahp": 1000}}}]
 
     result = replay(make_input(units), battle([record]), {})
 

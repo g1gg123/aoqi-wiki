@@ -38,7 +38,7 @@ IMPLEMENTED = {
     "毁灭伤害": {"value?": "number", "rate?": "number", "rate_of_hit?": "number", "value_of_hit?": "bool"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
-              "upgrade?": "upgrade",
+              "upgrade?": "upgrade", "shared?": "count",
               "panel_param?": "panel_param"},
     "移除状态": {"name": "str"},
     "加灵盾": {"value?": "number", "base_hp_rate?": "number", "base?": "str"},
@@ -104,6 +104,11 @@ def validate_effect(d, where, declared=()):
             _check_value(d[key], kind, "%s.%s" % (where, key))
     if name in ("加灵盾", "回血") and ("value" in d) == ("base_hp_rate" in d):
         raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
+    if name == "加状态" and "shared" in d:
+        duration = d.get("duration")
+        if duration is not None and (_is_ref(duration) or not isinstance(duration, dict)
+                                     or duration.get("unit") not in ("受击", "受到攻击")):
+            raise PluginError("%s：全阵共享状态只支持受击、受到攻击或不写持续时间" % where)
     if name in ("加灵盾", "回血") and "base" in d:
         if d["base"] not in ("owner", "actor"):
             raise PluginError("%s：积木 %s 的 base 只支持 owner 或 actor" % (where, name))
@@ -325,6 +330,8 @@ def apply_effect(engine, effect, targets, ctx, source):
             else:
                 engine.strike(owner.uid, uid, effect["multiplier"], source)
     elif name == "加状态":
+        shared_key = (engine.new_shared_status_pool(source, effect["name"], effect["shared"])
+                      if "shared" in effect else None)
         for uid in targets:
             params = dict(effect.get("params") or {})
             if effect["name"] == "疗愈衰减":
@@ -357,10 +364,13 @@ def apply_effect(engine, effect, targets, ctx, source):
                     engine.unsupported("效果来源没有%s面板，无法计算状态参数" % panel_param["stat"], source)
                     continue
                 params["value"] = math.floor(value * panel_param["factor"])
-            engine.add_status(uid, Status(effect["name"], source, stacks=effect.get("stacks", 1),
-                                          max_stacks=effect.get("max_stacks"), charges=effect.get("charges"),
-                                          duration=duration, tags=effect.get("tags") or (),
-                                          params=params), source)
+            status = Status(effect["name"], source, stacks=effect.get("stacks", 1),
+                            max_stacks=effect.get("max_stacks"), charges=effect.get("charges"),
+                            duration=duration, tags=effect.get("tags") or (), params=params,
+                            shared_key=shared_key)
+            engine.add_status(uid, status, source)
+        if shared_key is not None:
+            engine.discard_empty_shared_status_pool(shared_key)
     elif name == "移除状态":
         for uid in targets:
             engine.remove_status(uid, effect["name"], source)

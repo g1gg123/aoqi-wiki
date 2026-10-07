@@ -61,6 +61,8 @@ _SUBJECTS = (
     ("令敌阵所有精灵获得", "敌阵所有精灵"), ("令敌阵全体精灵获得", "敌阵所有精灵"),
     ("令己阵所有存活精灵获得", "己阵全体"), ("令己阵所有精灵获得", "己阵全体"),
     ("令己阵全体精灵获得", "己阵全体"),
+    ("令己阵全阵女性精灵获得", "己阵女性目标"),
+    ("令己阵女性精灵获得", "己阵女性目标"),
     ("令所有攻击目标获得", "攻击目标全体"),
     ("令自身身后的存活精灵获得", "自身身后存活精灵"),
     ("令非神攻目标获得", "目标非神攻"), ("令神攻目标获得", "目标神攻"),
@@ -69,6 +71,23 @@ _SUBJECTS = (
     ("令攻击目标获得", "目标"), ("令受击者获得", "目标"), ("令目标获得", "目标"),
     ("令自身获得", "自身"), ("获得", "自身"),
 )
+
+
+def _target_filter(selector):
+    """把自然语言选择器映射到既有目标选择器与筛选条件。"""
+    if selector == "己阵女性目标":
+        return "己阵全体", {"sex": "女"}
+    return selector, None
+
+
+def _trigger_target(when, cond, selector, effects):
+    target, filt = _target_filter(selector)
+    trigger = {"when": when, "if": dict(cond), "target": target, "do": effects}
+    if filt is not None:
+        trigger["filter"] = filt
+    return trigger
+
+
 _HEAL = re.compile(r"^恢复自身(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|基础生命值上限(\d+(?:\.\d+)?)%的生命值)$")
 _LOWEST_HEALTH_HEAL = re.compile(
     r"^令己阵生命值最低的([1-9])位(?:存活)?精灵恢复自身"
@@ -117,6 +136,7 @@ _STATUSES = {
     "暴伤提升": (("灵初", "正面"), "value", "pct"),
     "暴击率提升": (("灵初", "正面"), "value", "pct"),
     "闪避率提升": (("正面",), "value", "pct"),
+    "免伤": (("正面",), None, None),
     "斗志昂扬": (("灵初", "正面"), None, None),
     "回气储备": (("灵初", "正面"), None, None),
     "连携储备": (("灵初", "正面"), None, None),
@@ -158,6 +178,7 @@ _LIMIT_WHOLE = re.compile(r"^(?:上述(?:所有)?|所有)效果(.+)$")   # 限�
 _LIMIT_ROUND = re.compile(r"^每个大回合(?:可触发|仅触发)(\d+)次$")
 _LIMIT_BATTLE = re.compile(r"^(?:可触发|仅触发)(\d+)次$")
 _LIMIT_TEXT = re.compile(r"(?:可触发|仅触发)\d+次")
+_SHARED_COUNT = re.compile(r"^全阵共享(\d+)次$")
 _PERMANENT = "永久"
 _STRENGTHEN_ANY = re.compile(r"需消耗(?:目标)?(\d+)点\[强化之力\]，否则失效")
 _STRENGTHEN_UPGRADE = re.compile(r"可消耗(\d+)点\[强化之力\]强化至永久生效")
@@ -210,7 +231,7 @@ def _split_top(text, seps):
 
 
 def _annotations(text):
-    """一段括号说明 → [(类别, 值)]；类别：duration / limit / cost / upgrade / stack / permanent。"""
+    """一段括号说明 → [(类别, 值)]；包含时长、次数限制和全阵共享次数。"""
     out = []
     m = _STRENGTHEN_ANY.search(text)             # 「需消耗…，否则失效」本身带逗号，先整体取出
     if m is not None:
@@ -223,6 +244,13 @@ def _annotations(text):
     for item in re.split(r"[，；]", text):
         item = item.strip()
         if not item:
+            continue
+        shared_count = _SHARED_COUNT.match(item)
+        if shared_count is not None:
+            out.append(("shared", int(shared_count.group(1))))
+            continue
+        if item == "全阵共享受击次数":
+            out.append(("shared", None))
             continue
         if item == _STACKABLE:
             out.append(("stack", True))
@@ -264,6 +292,9 @@ def _status_effect(name, arg, charges, notes, selector):
         status_name = name
         tags, key, kind = spec
     effect = {"effect": "加状态", "name": status_name, "tags": list(tags), "max_stacks": 1}
+    shared_notes = [value for kind_, value in notes if kind_ == "shared"]
+    if len(shared_notes) > 1:
+        raise _Reject("全阵共享次数重复")
     if key is not None:
         value = parse_param(arg) if arg is not None else None
         if kind == "any":
@@ -291,6 +322,8 @@ def _status_effect(name, arg, charges, notes, selector):
                 effect.pop("max_stacks", None)
         elif kind_ == "duration":
             duration, side = value
+            if duration["unit"] == "出手" and name in ("免疫", "免伤", "闪避率提升"):
+                duration = dict(duration, unit="受到攻击")
             if side is not None:
                 allied = (selector == "自身" or selector.startswith("己阵")
                           or selector.startswith("自身"))
@@ -308,6 +341,14 @@ def _status_effect(name, arg, charges, notes, selector):
             effect["upgrade"] = value
         elif kind_ == "stack":
             effect.pop("max_stacks")
+    if shared_notes:
+        shared_count = shared_notes[0]
+        if shared_count is None:
+            duration = effect.get("duration")
+            if duration is None or duration["unit"] not in ("受击", "受到攻击"):
+                raise _Reject("全阵共享受击次数需要受击持续次数")
+            shared_count = duration["left"]
+        effect["shared"] = shared_count
     if "upgrade" in effect and "duration" not in effect:
         raise _Reject("强化至永久生效需要持续时间")
     return effect
@@ -682,10 +723,12 @@ def _conditional_action(action, timing, cond, leftovers=None):
                 raise
             part_leftovers.append(seg.strip())
             continue
-        if triggers and triggers[-1]["target"] == part_selector:
+        target, filt = _target_filter(part_selector)
+        if (triggers and triggers[-1]["target"] == target
+                and triggers[-1].get("filter") == filt):
             triggers[-1]["do"].extend(part_effects)
         else:
-            triggers.append({"when": timing, "if": dict(cond), "target": part_selector, "do": part_effects})
+            triggers.append(_trigger_target(timing, cond, part_selector, part_effects))
         if part_limits:
             limits.extend(part_limits)
         else:
@@ -1113,10 +1156,12 @@ def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
         parts = [item for item in parts if item[3]]
         bare = 0
     for _, selector, effects, _ in parts:
-        if triggers and triggers[-1]["target"] == selector:
+        target, filt = _target_filter(selector)
+        if (triggers and triggers[-1]["target"] == target
+                and triggers[-1].get("filter") == filt):
             triggers[-1]["do"] += effects
         else:
-            triggers.append({"when": when, "if": dict(cond), "target": selector, "do": effects})
+            triggers.append(_trigger_target(when, cond, selector, effects))
     if not triggers:
         raise _Reject("没有动作")
     if len(unique) > 1 or (unique and bare):     # 只有部分片段写了次数限制：适用范围不明确

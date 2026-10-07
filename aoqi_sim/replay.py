@@ -16,7 +16,8 @@ CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn
           # 保留报告项：ashp 恒为 0 且不是灵盾余额，不能据此判断伤害是否被截断。
           ("damage_lower", "伤害下限（截断样本）"), ("vigour", "气势"),
           ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"),
-          ("dodge", "闪避判定"), ("psychic_soul", "通灵之魂"), ("psychic_trigger", "通灵触发"))
+          ("dodge", "闪避判定"), ("immune", "免疫判定"),
+          ("psychic_soul", "通灵之魂"), ("psychic_trigger", "通灵触发"))
 MAX_DIFFS = 20
 
 
@@ -104,6 +105,18 @@ def _sync_targets(eng, rec, diagnostics, where):
               diagnostics, where)
 
 
+def _hit_flags(target):
+    """战报受击目标（trl[] 一层）的判定标记：isse 攻击生效、ishit 命中、isIm 免疫。不在 tn 里。"""
+    raw = target.get("raw") or {}
+    return raw.get("isse"), raw.get("ishit"), raw.get("isIm")
+
+
+def _reported_dodge(target):
+    """isse 真、ishit 假、isIm 假 = 被闪避（只认受击精灵）。"""
+    isse, ishit, immune = _hit_flags(target)
+    return target.get("kind", "fighter") == "fighter" and isse is True and ishit is False and immune is False
+
+
 def _hits(rec, eng, diagnostics, where):
     out = []
     for t in rec.get("targets") or []:
@@ -111,7 +124,7 @@ def _hits(rec, eng, diagnostics, where):
             continue
         tn = (t.get("raw") or {}).get("tn") or {}
         has_damage = "att_hps" in tn or "att_shps" in tn
-        dodged = (tn.get("isse") is True and tn.get("ishit") is False and tn.get("isIm") is False)
+        dodged = _reported_dodge(t)
         if not has_damage and not dodged:
             continue
         uid = _uid(t["team_id"], t["fighter_id"])
@@ -121,6 +134,8 @@ def _hits(rec, eng, diagnostics, where):
         hp_damage = _num_parts(tn.get("att_hps"))
         shield_damage = _num_parts(tn.get("att_shps"))
         count = 1 if dodged and not has_damage else max(len(hp_damage), len(shield_damage))
+        if dodged and not has_damage:
+            diagnostics.append("%s：目标 %s 的闪避未提供伤害段，按1段处理（多段段数未知）" % (where, uid))
         killed = _num(tn.get("ahp")) == 0
         segments = []
         for i in range(count):
@@ -129,6 +144,8 @@ def _hits(rec, eng, diagnostics, where):
             segments.append({"value": 0 if dodged and not has_damage else int(round(-(hp_value + shield_value))),
                              "critical": bool(t.get("critical")), "block": bool(t.get("block")),
                              "dodge": bool(dodged and not has_damage),
+                             "immune_reported": _hit_flags(t)[2] if isinstance(_hit_flags(t)[2], bool) else None,
+                             "segment_index": i + 1,
                              "capped": None, "killed": killed and i == count - 1})
         out.append({"uid": uid, "value": sum(segment["value"] for segment in segments),
                     "segments": segments, "critical": bool(t.get("critical")),
@@ -383,8 +400,25 @@ def replay(battle_input, battle, plugins, handlers=None):
         if expected:
             checks["block_power"].skip("闪避")
 
+    immune_observed_segments = []
+
+    def observe_immune(actor, target, event_hit, expected, skill_id, segment):
+        check = checks["immune"]
+        immune_observed_segments.append((target.uid, segment))
+        if event_hit.get("dodged"):
+            check.skip("闪避")
+            return
+        if expected is None:
+            check.skip("缺少战报免疫标记")
+            return
+        predicted = bool(event_hit.get("immune"))
+        check.check(predicted == expected,
+                    dict(ctx, unit=target.uid, skill_id=skill_id, segment=segment),
+                    expected, predicted)
+
     eng.block_observer = observe_block
     eng.dodge_observer = observe_dodge
+    eng.immune_observer = observe_immune
     unexplained, diagnostics, damage_samples = [], [], []
     dodge_observed_targets = []
     psychics = psychic_events(battle)
@@ -452,8 +486,7 @@ def replay(battle_input, battle, plugins, handlers=None):
             diagnostics.append("%s：出手者 %s 不在输入中，跳过整条记录" % (where, actor))
             for target_report in rec.get("targets") or []:
                 tn = ((target_report.get("raw") or {}).get("tn") or {})
-                if (target_report.get("kind", "fighter") == "fighter" and tn.get("isse") is True
-                        and tn.get("ishit") is False and tn.get("isIm") is False):
+                if _reported_dodge(target_report):
                     checks["dodge"].skip("出手者不在输入")
             _sync_targets(eng, rec, diagnostics, where)
             if after is not None:
@@ -567,9 +600,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         for target_report in rec.get("targets") or []:
             tn = ((target_report.get("raw") or {}).get("tn") or {})
             target_uid = _uid(target_report.get("team_id"), target_report.get("fighter_id"))
-            if (target_report.get("kind", "fighter") == "fighter" and tn.get("isse") is True
-                    and tn.get("ishit") is False and tn.get("isIm") is False
-                    and target_uid not in eng.units):
+            if _reported_dodge(target_report) and target_uid not in eng.units:
                 checks["dodge"].skip("目标不在输入")
         damage_hits = [hit for hit in hits if not (hit["segments"] and hit["segments"][0].get("dodge"))]
         reported_hit_count = _reported_hit_count(rec)
@@ -587,6 +618,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         dodge_targets = [h["uid"] for h in hits
                          if h["segments"] and h["segments"][0].get("dodge")]
         dodge_observation_start = len(dodge_observed_targets)
+        immune_observation_start = len(immune_observed_segments)
         for h in hits:
             target = eng.units[h["uid"]]
             segments = [dict(segment) for segment in h["segments"]]
@@ -606,7 +638,9 @@ def replay(battle_input, battle, plugins, handlers=None):
                 u, kind, skill,
                 targets=[uid for uid, segment, value in execution_segments],
                 judgments=[{"critical": segment["critical"], "block": segment["block"],
-                            "dodge": segment.get("dodge", False)}
+                            "dodge": segment.get("dodge", False),
+                            "immune_reported": segment.get("immune_reported"),
+                            "segment_index": segment.get("segment_index")}
                            for uid, segment, value in execution_segments],
                 applied=[value for uid, segment, value in execution_segments],
                 from_queue=regular, extra=extra_kind, target_count=reported_hit_count)
@@ -617,6 +651,13 @@ def replay(battle_input, battle, plugins, handlers=None):
                 observed[uid] -= 1
             else:
                 checks["dodge"].skip("出手者已死亡" if not executed else "目标已死亡或未执行")
+        immune_observed = Counter(immune_observed_segments[immune_observation_start:])
+        for uid, segment, _value in execution_segments:
+            key = (uid, segment.get("segment_index"))
+            if immune_observed[key]:
+                immune_observed[key] -= 1
+            else:
+                checks["immune"].skip("出手者已死亡" if not executed else "目标已死亡或未执行")
         dkey = "damage_single" if len(damage_hits) == 1 else "damage_multi"
         damage_events = [e for e in eng.log[log_start:]
                          if e.get("type") == "伤害" and e.get("damage_type") == "直接"]

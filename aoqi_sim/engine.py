@@ -153,6 +153,11 @@ class Engine(object):
         self.unit_counters = defaultdict(int)     # (uid, 名称) → 计数：战意、龙魂等
         self.block_observer = block_observer      # 重放读取扣除前的格挡之力；默认不收集
         self.dodge_observer = None                # 重放比较注入前的闪避概率；默认不收集
+        self.immune_observer = None               # 重放只比较免疫标记；不注入免疫结果
+        self.execute_target_stack = []            # 每层出手实际受击的唯一目标
+        self.execute_preserve_status_stack = []   # 每层出手中被绕过或被免疫优先挡下的防御状态
+        self.shared_status_sequence = 0            # 同来源每次发放全阵共享状态的序号
+        self.shared_status_pools = {}              # (来源, 序号) → 状态名、剩余次数、持有者
         self.crit_threshold_units = set()
         self.complete_turns = 0                   # 双方完整回合合计
         self.team_turns = {0: 0, 1: 0}            # 各阵营自己的完整回合数
@@ -462,8 +467,77 @@ class Engine(object):
             cost = max(400, math.floor(value * 0.5))
             self.change_resource(side, "闪避灵力", -cost, "完整回合开始前")
 
+    def new_shared_status_pool(self, source, name, count):
+        """为一次「加状态」积木执行建立独立共享次数池。"""
+        self.shared_status_sequence += 1
+        key = (source, self.shared_status_sequence)
+        self.shared_status_pools[key] = {"source": source, "name": name, "remaining": count,
+                                         "holders": set()}
+        return key
+
+    def add_shared_status_holder(self, key, uid):
+        pool = self.shared_status_pools.get(key)
+        if pool is not None:
+            pool["holders"].add(uid)
+
+    def discard_empty_shared_status_pool(self, key):
+        pool = self.shared_status_pools.get(key)
+        if pool is not None and not pool["holders"]:
+            self.shared_status_pools.pop(key, None)
+
+    def _forget_shared_status_holder(self, key, uid):
+        pool = self.shared_status_pools.get(key)
+        if pool is None:
+            return
+        pool["holders"].discard(uid)
+        if not pool["holders"]:
+            self.shared_status_pools.pop(key, None)
+
+    def _remove_shared_pool(self, key):
+        pool = self.shared_status_pools.pop(key, None)
+        if pool is None:
+            return
+        for uid in sorted(pool["holders"]):
+            if self.statuses.remove_shared(uid, key):
+                self._emit({"type": "状态结束", "unit": uid, "name": pool["name"],
+                            "source": pool["source"]})
+
+    def _consume_shared_statuses(self, uid, unit, preserve=()):
+        """按共享状态自身的持续单位消耗次数池。"""
+        preserve = set(preserve)
+        keys = {status.shared_key for status in self.statuses.all(uid)
+                if status.shared_key is not None and status.name not in preserve
+                and ((unit == "受击" and (status.duration is None
+                                         or status.duration["unit"] == "受击"))
+                     or (unit == "受到攻击" and status.duration is not None
+                         and status.duration["unit"] == "受到攻击"))}
+        for key in sorted(keys):
+            pool = self.shared_status_pools.get(key)
+            if pool is None:
+                self.statuses.remove_shared(uid, key)
+                continue
+            pool["remaining"] -= 1
+            if pool["remaining"] <= 0:
+                self._remove_shared_pool(key)
+
+    def _finish_received_attack(self, uid, preserve=()):
+        """一次出手的所有段结算后，按目标消耗「受到攻击」共享次数并递减时长。"""
+        self._consume_shared_statuses(uid, "受到攻击", preserve=preserve)
+        self._tick(uid, "受到攻击", preserve=preserve)
+
+    def _preserve_received_attack_status(self, uid, name, preserve):
+        if not self.execute_preserve_status_stack:
+            return
+        statuses = self.execute_preserve_status_stack[-1].setdefault(uid, set())
+        if preserve:
+            statuses.add(name)
+        else:
+            statuses.discard(name)
+            if not statuses:
+                self.execute_preserve_status_stack[-1].pop(uid, None)
+
     def _tick(self, uid, unit, preserve=()):
-        # 绕过的免疫效果不消耗受击次数；其余状态仍按原计法递减。
+        # 被[终湮灵力]绕过或被[免疫]优先挡下的效果不消耗受击次数；其余状态照常递减。
         suspended = []
         for name in preserve:
             status = self.statuses.get(uid, name)
@@ -619,13 +693,23 @@ class Engine(object):
         # 「变身为契约精灵（持续1次完整出手）」：出手开始时已变身的，整次出手（含出手结算后钩子）结束后变回；
         # 本次出手中才获得的留到下一次出手
         transformed = self.statuses.has(u.uid, TRANSFORM_STATUS)
+        hit_targets = set()
+        preserved_statuses = {}
+        self.execute_target_stack.append(hit_targets)
+        self.execute_preserve_status_stack.append(preserved_statuses)
         try:
             return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra, target_count)
         finally:
-            self.acting_extra = prev
-            self.current_vigour_before = prev_vigour_before
-            if transformed:
-                self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
+            self.execute_target_stack.pop()
+            self.execute_preserve_status_stack.pop()
+            try:
+                for target_uid in sorted(hit_targets):
+                    self._finish_received_attack(target_uid, preserved_statuses.get(target_uid, ()))
+            finally:
+                self.acting_extra = prev
+                self.current_vigour_before = prev_vigour_before
+                if transformed:
+                    self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
 
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra, target_count):
         # 战报同格异灵可为生命0的神使；只放行这两类明确排队的神使行动，不将单位复活。
@@ -1202,6 +1286,8 @@ class Engine(object):
         self.fire("攻击前", actor=a, target=t)
         if not t.alive:
             return None
+        if self.execute_target_stack:
+            self.execute_target_stack[-1].add(target_uid)
         power = self.statuses.has(actor_uid, "终湮灵力")
         dodge_bonus = self._dodge_bonus(t)
         dodge_context = self.strike_context(a, t)
@@ -1231,16 +1317,23 @@ class Engine(object):
         if j is not None and j.get("dodge"):
             # 闪避发生在免疫兑换与格挡之前：只递减受击时限并触发受击钩子，不生成伤害事件。
             j["critical"] = j["block"] = False
-            event_hit = {"critical": False, "block": False, "immune": False, "dodged": True,
+            event_hit = {"critical": False, "block": False, "immune": False,
+                         "damage_nullified": False, "dodged": True,
                          "multiplier": multiplier, "dodge_probability": dodge_probability,
                          "restraint": self.restraint_coef(a, t, report=False, raw=True)}
+            if self.immune_observer is not None:
+                expected = judgment.get("immune_reported") if judgment is not None else None
+                segment = judgment.get("segment_index") if judgment is not None else None
+                self.immune_observer(a, t, event_hit, expected, self.current_skill_id, segment)
             self._emit({"type": "效果", "effect": "闪避", "unit": target_uid, "actor": actor_uid,
                         "multiplier": multiplier})
             if multiplier is not None:
                 self.change_resource(t.team, "闪避灵力", -multiplier * 100, "闪避")
             self.fire("受击", actor=a, target=t, event_hit=event_hit)
             hp_before = t.hp
-            self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
+            preserve = ("免疫", "免伤") if power else ()
+            self._tick(target_uid, "受击", preserve=preserve)
+            self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
             self.fire("受击后", actor=a, target=t, event_damage=0, event_hit=event_hit,
                       event_hp_loss=max(0, hp_before - t.hp))
             self._check_end()
@@ -1252,6 +1345,7 @@ class Engine(object):
             no_block = True                      # [次元锋刃]：攻击神速、神攻精灵时不会触发格挡（御界次元·龙尊 6645）
         immune = False
         immune_clear = False
+        damage_nullified = False
         unscaled_value = None
         instant = self.statuses.get(actor_uid, "瞬杀")
         probability_instant = instant is not None and "chance" in instant.params
@@ -1354,6 +1448,12 @@ class Engine(object):
                 if components is not None:
                     components["instant_up"] = 0
                 self.consume_status(actor_uid, "瞬杀", source)
+        damage_nullified = (not power and not immune and not immune_clear
+                            and not self.statuses.has(target_uid, "免疫")
+                            and self.statuses.has(target_uid, "免伤"))
+        if damage_nullified and value is not None:
+            value, unscaled_value = 0, 0
+            notes = list(notes) + ["免伤：受到的攻击伤害降为0"]
         if j is None:
             j = dict(judgment or {"critical": False, "block": False}, injected=judgment is not None)
             if power:
@@ -1380,9 +1480,17 @@ class Engine(object):
         event_hit = {"critical": bool(j.get("critical")), "block": bool(j.get("block")),
                      "immune": bool(immune or immune_clear or
                                     (self.statuses.has(target_uid, "免疫") and not power)),
+                     "damage_nullified": damage_nullified,
                      "dodged": False, "dodge_probability": dodge_probability,
                      "multiplier": multiplier,
                      "restraint": self.restraint_coef(a, t, report=False, raw=True)}
+        self._preserve_received_attack_status(target_uid, "免疫", power)
+        self._preserve_received_attack_status(target_uid, "免伤",
+                                              power or (event_hit["immune"] and not damage_nullified))
+        if self.immune_observer is not None:
+            expected = judgment.get("immune_reported") if judgment is not None else None
+            segment = judgment.get("segment_index") if judgment is not None else None
+            self.immune_observer(a, t, event_hit, expected, self.current_skill_id, segment)
         # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
         self.fire("受击", actor=a, target=t, event_hit=event_hit)
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
@@ -1408,7 +1516,10 @@ class Engine(object):
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
                                                  "range": ran, "damage_type": "直接", "components": components,
                                                  "instant_roll": instant_roll})
-        self._tick(target_uid, "受击", preserve=("免疫",) if power else ())
+        preserve = (("免疫", "免伤") if power else
+                    (("免伤",) if event_hit["immune"] and not damage_nullified else ()))
+        self._tick(target_uid, "受击", preserve=preserve)
+        self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
         self.fire("受击后", actor=a, target=t, event_damage=dealt, event_hit=event_hit,
                   event_hp_loss=max(0, hp_before - t.hp))
         self._check_end()
@@ -1531,6 +1642,8 @@ class Engine(object):
         outcome, by = self.statuses.add(uid, status)
         self._emit({"type": "状态", "unit": uid, "name": status.name, "outcome": outcome, "by": by,
                     "source": source})
+        if status.shared_key is not None and outcome != "immune":
+            self.add_shared_status_holder(status.shared_key, uid)
         return outcome
 
     def consume_status(self, uid, name, source, n=1):
@@ -1538,13 +1651,21 @@ class Engine(object):
             self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
 
     def remove_status(self, uid, name, source):
+        shared_keys = {status.shared_key for status in self.statuses.get_all(uid, name)
+                       if status.shared_key is not None}
         if self.statuses.remove(uid, name) is not None:
             self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
+            for key in shared_keys:
+                self._forget_shared_status_holder(key, uid)
 
     def remove_status_source(self, uid, name, status_source, source=None):
+        shared_keys = {status.shared_key for status in self.statuses.get_all(uid, name)
+                       if status.source == status_source and status.shared_key is not None}
         if self.statuses.remove_source(uid, name, status_source) is not None:
             self._emit({"type": "状态结束", "unit": uid, "name": name,
                         "source": status_source if source is None else source})
+            for key in shared_keys:
+                self._forget_shared_status_holder(key, uid)
 
     def status_source(self, uid, name, source):
         return self.statuses.get_source(uid, name, source)

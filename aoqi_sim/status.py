@@ -2,7 +2,7 @@
 import copy
 
 # 「对方完整回合」：在持有者对方阵营的完整回合结束时递减（如给自己挂「持续2个敌阵完整回合」）
-DURATION_UNITS = ("大回合", "出手", "完整回合", "对方完整回合", "受击")
+DURATION_UNITS = ("大回合", "出手", "完整回合", "对方完整回合", "受击", "受到攻击")
 TAGS = ("正面", "负面", "初级", "高级", "控制", "灵初")
 
 
@@ -16,7 +16,7 @@ def _pos_int(v):
 
 class Status(object):
     def __init__(self, name, source, stacks=1, max_stacks=None, charges=None, duration=None, tags=(),
-                 params=None):
+                 params=None, shared_key=None):
         if not (isinstance(name, str) and name):
             raise StatusError("状态名应为非空字符串")
         if not _pos_int(stacks):
@@ -43,6 +43,7 @@ class Status(object):
         self.stacks = stacks if max_stacks is None else min(stacks, max_stacks)
         self.max_stacks, self.charges, self.duration = max_stacks, charges, duration
         self.tags, self.params = tags, copy.deepcopy(params or {})
+        self.shared_key = shared_key
 
     def to_dict(self):
         return {"name": self.name, "source": self.source, "stacks": self.stacks, "max_stacks": self.max_stacks,
@@ -106,13 +107,18 @@ class StatusBook(object):
         rule = self._immune_by(uid, status)
         if rule is not None:
             return "immune", rule
-        if status.name == "战意激增":
-            old = self.get_source(uid, status.name, status.source)
+        if status.shared_key is not None:
+            old = next((s for s in self.get_all(uid, status.name)
+                        if s.shared_key == status.shared_key), None)
+        elif status.name == "战意激增":
+            old = next((s for s in self.get_all(uid, status.name)
+                        if s.source == status.source and s.shared_key is None), None)
         elif status.name == "决战之敌":
             # 多只雷可将同一目标选为决战之敌；按处理器来源与 owner 分别保留标记。
             owner = status.params.get("owner")
             old = next((s for s in self.get_all(uid, status.name)
-                        if s.source == status.source and s.params.get("owner") == owner), None)
+                        if s.source == status.source and s.params.get("owner") == owner
+                        and s.shared_key is None), None)
         elif status.name == "疗愈衰减":
             # 每次获得各存一份，回血时全部份数的扣减量相加后一并移除（精灵试用 trial-24：路因加德一次回血正好少
             # 小亚咪两份 45%，两份从哪来未定；trial-25 伊丽莎白每次只少一份，且上一份已在回血时用掉）
@@ -126,9 +132,10 @@ class StatusBook(object):
             # 不同来源各存一份，汇总时按词条上限截断。
             value = status.params.get("value")
             old = next((s for s in self.get_all(uid, status.name)
-                        if s.params.get("value") == value and s.source == status.source), None)
+                        if s.params.get("value") == value and s.source == status.source
+                        and s.shared_key is None), None)
         else:
-            old = self.get(uid, status.name)
+            old = next((s for s in self.get_all(uid, status.name) if s.shared_key is None), None)
         if old is None:
             self._list(uid).append(copy.deepcopy(status))
             return "added", status.name
@@ -179,10 +186,17 @@ class StatusBook(object):
             self._by_unit[uid].remove(status)
         return found[0] if found else None
 
+    def remove_shared(self, uid, shared_key):
+        """只移除指定共享池发放的状态实例。"""
+        found = [s for s in self._by_unit.get(uid, ()) if s.shared_key == shared_key]
+        for status in found:
+            self._by_unit[uid].remove(status)
+        return found
+
     def tick(self, uid, unit):
         expired = []
         for s in list(self._by_unit.get(uid, ())):
-            if s.duration is None or s.duration["unit"] != unit:
+            if s.shared_key is not None or s.duration is None or s.duration["unit"] != unit:
                 continue
             s.duration["left"] -= 1
             if s.duration["left"] <= 0:

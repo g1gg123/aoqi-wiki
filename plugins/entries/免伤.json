@@ -7,13 +7,13 @@
     "name": "免伤",
     "where": "battleconfig EntryConfigXML"
   },
-  "note": "受到的攻击伤害降为0；复用引擎现有[免疫]状态，持续1次受击。",
+  "note": "独立状态[免伤]：受到的攻击伤害降为0，持续1次受击。",
   "triggers": [
     {
       "when": "开战",
       "target": "自身",
       "do": [
-        {"effect": "加状态", "name": "免疫", "tags": ["正面"],
+        {"effect": "加状态", "name": "免伤", "tags": ["正面"],
          "duration": {"unit": "受击", "left": 1}}
       ]
     }
