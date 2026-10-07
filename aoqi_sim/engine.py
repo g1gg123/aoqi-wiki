@@ -117,6 +117,14 @@ def _f32(x):
     return struct.unpack("f", struct.pack("f", x))[0]
 
 
+def _int_or_none(value):
+    """技能号可能是整数或数字字符串；不能转换时返回 None。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class Engine(object):
     def __init__(self, battle_input, plugins, judge=None, max_events=MAX_EVENTS, handlers=None, scene_handlers=None,
                  block_observer=None):
@@ -236,9 +244,16 @@ class Engine(object):
         return out
 
     def _bind_psychics(self):
-        """有通灵技规则（spec["psychic"]）的单位绑定通用通灵管理器，按 (格子, uid) 顺序。"""
+        """有通灵技规则（spec["psychic"]）的单位绑定通用通灵管理器，按 (格子, uid) 顺序。
+
+        阵营的生效通灵技已知（scene.active_psychic）时只绑定这一位：未选中的通灵师不收魂、不通灵
+        （试用 2026-10-07 B1/B2：法纳斯 + 伏妖，只有选中的一方通灵）。未知时全部绑定。"""
+        active = (self.input.get("scene") or {}).get("active_psychic") or {}
         out = []
         for spec in sorted(self.input["units"], key=lambda s: (s["slot"], s["uid"])):
+            chosen = active.get(str(spec.get("team")))
+            if spec.get("psychic") and chosen is not None and _int_or_none(spec["psychic"].get("skill_id")) != chosen:
+                continue
             if spec.get("psychic"):
                 api = HandlerAPI(self, spec["uid"])
                 psychic_runtime.register(api, spec["psychic"])

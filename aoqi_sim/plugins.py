@@ -50,7 +50,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "scene.pvp",
               "team.dead_count_gte", "team.dead_count_lt", "owner.resist_power_gte", "owner.counter_eq", "team.has_other_race",
               "owner.contract_race_in", "actor.first_element_ult_round", "owner.transformed",
-              "owner.counter_gte", "target.alive", "owner.hp_shield_base_gte",
+              "owner.counter_gte", "owner.counter_lt", "target.alive", "owner.hp_shield_base_gte",
               "actor.base_job_in", "actor.status", "owner.hp_shield_base_lt",
               "actor.first_action_round", "team.resource_between",
               "event.immune", "event.dodged", "event.restraint_lt", "event.restraint_lte", "event.hp_unchanged",
@@ -276,11 +276,11 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 %s 应为 raceId 列表" % (where, key))
         if key == "actor.first_element_ult_round" and value is not True:
             raise PluginError("%s：条件 actor.first_element_ult_round 只能写 true" % where)
-        if key == "owner.counter_gte" and not (
+        if key in ("owner.counter_gte", "owner.counter_lt") and not (
                 isinstance(value, dict) and set(value) == {"name", "value"}
                 and isinstance(value["name"], str) and value["name"]
                 and isinstance(value["value"], int) and not isinstance(value["value"], bool) and value["value"] >= 1):
-            raise PluginError("%s：条件 owner.counter_gte 应为 {name: 计数名, value: 正整数}" % where)
+            raise PluginError("%s：条件 %s 应为 {name: 计数名, value: 正整数}" % (where, key))
         if key == "target.alive" and not isinstance(value, bool):
             raise PluginError("%s：条件 target.alive 应为 true/false" % where)
         if key == "owner.hp_shield_base_gte" and not (
@@ -526,6 +526,11 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "owner.counter_gte":
             owner, counters = ctx.get("owner"), ctx.get("unit_counters")
             if owner is None or counters is None or counters.get((owner.uid, want["name"]), 0) < want["value"]:
+                return False
+            continue
+        if key == "owner.counter_lt":             # 计数小于给定值（点数有上限的「之力」用它判断能否再获得）
+            owner, counters = ctx.get("owner"), ctx.get("unit_counters")
+            if owner is None or counters is None or counters.get((owner.uid, want["name"]), 0) >= want["value"]:
                 return False
             continue
         if key == "owner.hp_shield_base_gte":     # 持有者存活且 生命 + 灵盾 ≥ 比例 × 基础生命上限（面板生命）

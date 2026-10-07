@@ -184,7 +184,7 @@ def test_spirit_plugins_attach_power_entry_and_grant_expected_counters(race, ski
     expected = {
         6631: [3, 6, 9, 12], 6623: [2, 3, 4, 5],
         6821: [2, 4, 6, 8], 6809: [1, 2, 3, 4],
-        7123: [1, 2, 3, 3], 7115: [1, 1, 1, 1],
+        7123: [1, 1, 1, 1], 7115: [1, 1, 1, 1],   # 伏妖之力最多 1 点（试用 A2）
     }[race]
     for round_no, total in enumerate(expected, 1):
         eng.begin_round(round_no)
@@ -281,7 +281,7 @@ def test_wide_attack_adds_targets_for_group_skills_but_not_single_or_replay_targ
     assert replay.current_targets == ["1:10", "1:11"]
 
 
-def test_fuyao_power_applies_resistible_lock_after_survived_hit_without_consuming():
+def test_fuyao_power_applies_resistible_lock_after_survived_hit_and_consumes_point():
     eng = _engine(["词条:伏妖之力"], enemies=1)
     owner, attacker = eng.units["0:1"], eng.units["1:10"]
     eng.add_counter(owner.uid, "伏妖之力", 1, "测试")
@@ -289,7 +289,10 @@ def test_fuyao_power_applies_resistible_lock_after_survived_hit_without_consumin
     lock = eng.statuses.get(attacker.uid, "灵力枷锁")
     assert lock.duration == {"unit": "出手", "left": 1}
     assert eng.powers[(attacker.uid, "抵抗之力")] == 0
-    assert eng.counter(owner.uid, "伏妖之力") == 1
+    assert eng.counter(owner.uid, "伏妖之力") == 0          # 触发即扣点（试用 A：7115 只触发 1 次）
+    eng.remove_status(attacker.uid, "灵力枷锁", "测试")
+    eng.fire("受击后", actor=attacker, target=owner, event_damage=1, event_hp_loss=1)
+    assert not eng.statuses.has(attacker.uid, "灵力枷锁")      # 没有点数不再触发
 
     resisted = _engine(["词条:伏妖之力"], enemies=1)
     target = resisted.units["0:1"]
@@ -298,7 +301,7 @@ def test_fuyao_power_applies_resistible_lock_after_survived_hit_without_consumin
     resisted.add_counter(target.uid, "伏妖之力", 1, "测试")
     resisted.fire("受击后", actor=resisted.units["1:10"], target=target, event_damage=1, event_hp_loss=1)
     assert not resisted.statuses.has("1:10", "灵力枷锁")
-    assert resisted.counter(target.uid, "伏妖之力") == 1
+    assert resisted.counter(target.uid, "伏妖之力") == 0     # 被抵抗之力抵消也扣点（未验证，按扣点处理）
 
     dead = _engine(["词条:伏妖之力"], enemies=1)
     dead_owner = dead.units["0:1"]
@@ -361,3 +364,40 @@ def test_psychic_soul_uses_successful_incapacitation_timing_first_then_later():
     assert eng.resources[0]["通灵之魂"]["value"] == 4
     eng.add_status(target["uid"], Status("眩晕", "测试", params={"no_action": True}), "测试")
     assert eng.resources[0]["通灵之魂"]["value"] == 6
+
+
+def _psychic_spec(skill_id):
+    return {"skill_id": skill_id, "spec": {"rules": [{"type": "开战", "n": 1}],
+            "trigger": {"kind": "period", "turns": 99},
+            "effect": {"clear": [], "shield": {"rate": 0}, "revive": {"rate": 0}}}}
+
+
+@pytest.mark.parametrize("active, bound", [(806898, ["0:1"]), (807115, ["0:2"]), (None, ["0:1", "0:2"])])
+def test_only_active_psychic_master_binds(active, bound):
+    """阵型代码选中的通灵技才生效；未知时全部绑定（试用 2026-10-07 B1/B2）。"""
+    first, second = make_unit(0, 1, 0), make_unit(0, 2, 1)
+    first["psychic"], second["psychic"] = _psychic_spec(806898), _psychic_spec("807115")
+    eng = Engine(make_input([first, second, make_unit(1, 10, 0)], active_psychic={"0": active, "1": None}),
+                 LIBRARY, handlers={}, scene_handlers={})
+    eng.halt_on_end = False
+    assert sorted(api.owner_uid for api in eng.handler_bindings[:len(bound)]) == bound
+    eng.begin()
+    assert eng.resources[0]["通灵之魂"]["value"] == len(bound)       # 每位绑定的通灵师开战各收 1 点
+
+
+@pytest.mark.parametrize("table", [{1: 0, 2: 2, 3: 5, 4: 8, 5: 12, "max": 5},
+                                   {"1": 0, "2": 2, "3": 5, "4": 8, "5": 12, "max": 5}])
+def test_action_count_table_accepts_json_string_keys(table):
+    """昆仑收魂表：输入经 JSON 往返后键是字符串，也要按出手次数取值（试用 2026-10-07 C1 曾因此 0 收魂）。"""
+    owner = make_unit(0, 1, 0)
+    owner["psychic"] = {"skill_id": 806623, "spec": {"rules": [{"type": "出手次数表", "table": table}],
+                        "trigger": {"kind": "threshold", "n": 99},
+                        "effect": {"clear": [], "shield": {"rate": 0}, "revive": {"rate": 0}}}}
+    eng = Engine(make_input([owner, make_unit(1, 10, 0)], active_psychic={"0": 806623, "1": None}),
+                 LIBRARY, handlers={}, scene_handlers={})
+    eng.halt_on_end = False
+    eng.begin()
+    api = eng.handler_bindings[0]
+    api.turn_actors = lambda team: ["0:1", "0:1"]       # 本完整回合合计出手 2 次 → 2 点
+    eng.fire("完整回合结束", event_team=0)
+    assert eng.resources[0]["通灵之魂"]["value"] == 2

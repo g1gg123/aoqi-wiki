@@ -25,3 +25,10 @@ for tag in ("yyw+fns-vs-wzmm", "yyw+fns+ng-vs-wzmm"):
 # trial-31：末炎 + 法纳斯 + 月影王（不带契约）+ 弥梦离，对白板 + 王者；确认[闪避灵力]「换边才扣」
 CASES.append(("trial-31-nocontract", "output/sim/trial-31/in-nocontract.json",
               "output/battle/trial-31-nocontract/battle-inspection.json", 1))
+# trial-32（2026-10-07 昆仑/无敌/伏妖之力）：A 伏妖 7115 单只、A2 伏妖 7123 单只、B1/B2 法纳斯 + 伏妖（无阵型代码，
+# 输入里手工指定生效通灵技：B1 法纳斯、B2 伏妖）、C1 昆仑 1 对 2、C2 昆仑 2 对 2、D 无敌 6821 + 5 只对敌方 6 只
+for tag, insp, n in (("A", "kwf-172725", 1), ("A2", "kwf-172725", 2), ("B1", "kwf-172725", 3),
+                     ("B2", "kwf-172725", 4), ("C1", "kwf-173022", 1), ("C2", "kwf-173022", 2),
+                     ("D", "kwf-173604", 1)):
+    CASES.append(("trial-32-" + tag, "output/sim/trial-32/in-%s.json" % tag,
+                  "output/battle/%s/battle-inspection.json" % insp, n))

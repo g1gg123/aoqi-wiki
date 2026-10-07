@@ -83,7 +83,9 @@ def register(api, psychic):
                 table = rule["table"]
                 count = len(api.turn_actors(api.team))
                 maximum = table["max"]
-                gain = table.get(maximum, 0) if count >= maximum else table.get(count, 0)
+                key = maximum if count >= maximum else count
+                # 输入经 JSON 往返后表的键是字符串（"2"），解析直出时是整数：两种都认
+                gain = table.get(key, table.get(str(key), 0))
                 if gain:
                     api.change_resource(api.team, "通灵之魂", gain, source)
             elif kind == "阵营资源阈值":

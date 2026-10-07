@@ -55,6 +55,18 @@ def _affix(old):
     return str(affix or 0)
 
 
+def _keep_active_psychic(old, new):
+    """没有阵型代码时，沿用旧输入里手工指定的生效通灵技（多位通灵师的试用场次靠它）；有改动返回真。"""
+    kept = ((old.get("scene") or {}).get("active_psychic") or {})
+    fresh = new.setdefault("scene", {}).setdefault("active_psychic", {"0": None, "1": None})
+    changed = False
+    for team, skill in kept.items():
+        if skill is not None and fresh.get(team) is None:
+            fresh[team] = skill
+            changed = True
+    return changed
+
+
 def _generate(code, insp, n, out, extra):
     cmd = [sys.executable, os.path.join(code, "battle_sim_main.py"), "from-report", "--inspection", insp,
            "--battle", str(n), "--trial", "--out", out] + extra
@@ -87,6 +99,8 @@ def main():
             report[name] = {"error": str(e)}
             print("失败", name, str(e)[-200:])
             continue
+        if not formation and _keep_active_psychic(old, new):
+            json.dump(new, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         diff = {}
         new_units = {u["uid"]: u for u in new.get("units") or []}
         for unit in old.get("units") or []:
