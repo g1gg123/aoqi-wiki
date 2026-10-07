@@ -28,5 +28,13 @@
       {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"], "max_stacks": 1,
        "params": {"value": 1.0, "zone": "技能增伤"}, "duration": {"unit": "出手", "left": 1}}
     ]}
+  ],
+  "register": [
+    {
+      "races": [
+        7042
+      ],
+      "text": "第2次及以上：获得[伤害提升·100%]（持续1次出手）"
+    }
   ]
 }

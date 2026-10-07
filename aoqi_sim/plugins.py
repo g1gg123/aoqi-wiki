@@ -54,7 +54,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
 STATUSES = ("文档确认", "实战验证", "待验证")
-_PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params")
+_PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", "register")
 _TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit")
 
 
@@ -87,7 +87,34 @@ def load_plugin(data, where="插件"):
     label = "%s（%s）" % (where, data["id"])
     return {"id": data["id"], "name": data["name"], "status": data["status"],
             "source": data.get("source") or {}, "params": dict(params),
+            "register": _check_register(data.get("register", []), "%s.register" % label),
             "triggers": [_check_trigger(t, "%s.triggers[%d]" % (label, n), params) for n, t in enumerate(triggers)]}
+
+
+def _check_register(entries, where):
+    """校验精灵登记并补齐排序与挂载方式的默认值。"""
+    if not isinstance(entries, list):
+        raise PluginError("%s 应为列表" % where)
+    result = []
+    for index, entry in enumerate(entries):
+        label = "%s[%d]" % (where, index)
+        if not isinstance(entry, dict):
+            raise PluginError("%s 应为对象" % label)
+        races = entry.get("races")
+        if not (isinstance(races, list) and races and all(
+                isinstance(race, int) and not isinstance(race, bool) for race in races)):
+            raise PluginError("%s：races 应为非空整数列表" % label)
+        text = entry.get("text")
+        if not (isinstance(text, str) and text):
+            raise PluginError("%s：text 应为非空字符串" % label)
+        order = entry.get("order", 0)
+        if not (isinstance(order, int) and not isinstance(order, bool)):
+            raise PluginError("%s：order 应为整数" % label)
+        attach = entry.get("attach", "always")
+        if attach not in ("always", "on_clause"):
+            raise PluginError("%s：attach 应为 always 或 on_clause" % label)
+        result.append({"races": list(races), "text": text, "order": order, "attach": attach})
+    return result
 
 
 def _check_trigger(t, where, declared=()):

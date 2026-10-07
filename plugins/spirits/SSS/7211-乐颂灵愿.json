@@ -22,5 +22,13 @@
                               "owner.counter_eq": {"name": "乐颂灵愿", "value": 6}}, "target": "自身", "do": [
       {"effect": "加状态", "name": "回气储备", "tags": ["灵初", "正面"], "max_stacks": 1, "charges": 1}
     ]}
+  ],
+  "register": [
+    {
+      "races": [
+        7211
+      ],
+      "text": "己阵每种神属性精灵每个大回合首次释放超杀后，令灵初乐蒂获得1点[乐颂灵愿]"
+    }
   ]
 }
