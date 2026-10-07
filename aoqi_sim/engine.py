@@ -754,6 +754,9 @@ class Engine(object):
                 targets = []
             else:
                 targets = self.pick_targets(u, skill, skill.get("count", 1))
+        if targets and applied is None and self.statuses.has(u.uid, "灵力迷惑"):
+            # 独立运行时把本次出手原定的每个目标逐个替换成持有者；保留目标数量与多段结算。
+            targets = [u.uid] * len(targets)
         self.current_targets = list(targets)
         self.current_target_count = len(self.current_targets) if target_count is None else target_count
         target = self.units[targets[0]] if targets else None
@@ -1314,8 +1317,6 @@ class Engine(object):
         # 每段预测前先攻方、后受击方变色；未知倍率的重放伤害也保持这个顺序（待验证）。
         self._change_to_restraining_element(a, t)
         self._change_to_restraining_element(t, a)
-        if multiplier is not None and self.restraint_coef(a, t, report=False, raw=True) > 1:
-            self.current_restrained_multiplier += multiplier
         self.fire("攻击前", actor=a, target=t)
         if not t.alive:
             return None
@@ -1324,8 +1325,9 @@ class Engine(object):
         power = self.statuses.has(actor_uid, "终湮灵力")
         immune = False
         if multiplier is not None:
-            # 免疫之力先于闪避结算；格挡之力够「倍率×200」时换取本段免疫。
-            immune_cost = round(multiplier * 200)
+            # 免疫之力先于闪避结算；神命启示按层减少兑换点数，最低仍需100点。
+            revelation_stacks = self.statuses.stacks(target_uid, "神命启示")
+            immune_cost = max(100, round(multiplier * 200) - revelation_stacks * 100)
             if (not power and self.statuses.has(target_uid, "免疫之力")
                     and self.counter(target_uid, "格挡之力") >= immune_cost):
                 immune = True
@@ -1391,6 +1393,8 @@ class Engine(object):
                       event_hp_loss=max(0, hp_before - t.hp))
             self._check_end()
             return 0
+        if multiplier is not None and self.restraint_coef(a, t, report=False, raw=True) > 1:
+            self.current_restrained_multiplier += multiplier
         # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]优先于格挡（见 RULE_STATUS「免疫之力」）
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
         if (not no_block and self.statuses.has(actor_uid, "次元锋刃")
@@ -1923,7 +1927,9 @@ class Engine(object):
             same_event_groups = set()
             for bi, (plugin, team, owner_uid, params) in enumerate(self.bindings):
                 owner = self.units.get(owner_uid) if owner_uid else None
-                if owner is not None and not owner.alive and target is not owner:
+                if owner is not None and not owner.alive and target is not owner and not any(
+                        trig["when"] == timing and trig.get("allow_dead_owner")
+                        for trig in plugin["triggers"]):
                     continue
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
                        "params": params, "round": self.round, "kind": self.current_kind,
@@ -1937,11 +1943,17 @@ class Engine(object):
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing:
                         continue
+                    if owner is not None and not owner.alive and target is not owner \
+                            and not trig.get("allow_dead_owner"):
+                        continue
                     report = lambda condition, unit, message: self._condition_unsupported(
                         condition, unit, "插件 %s" % plugin["id"], message)
                     if not matches(trig["if"], ctx, report_unsupported=report):
                         continue
-                    targets = select(trig["target"], trig["filter"], ctx, self.units, allow_dead)
+                    trigger_allow_dead = allow_dead
+                    if owner is not None and not owner.alive and trig.get("allow_dead_owner"):
+                        trigger_allow_dead += (owner.uid,)
+                    targets = select(trig["target"], trig["filter"], ctx, self.units, trigger_allow_dead)
                     if not targets and all(eff["effect"] in NEEDS_TARGET for eff in trig["do"]):
                         continue          # 需要目标的积木没有有效目标：整条触发器不执行，也不消耗限额
                     limit = trig["limit"]

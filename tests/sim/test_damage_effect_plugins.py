@@ -211,7 +211,8 @@ def test_official_clause_coverage_count_matches_reported_unmodeled_count():
     # 46 → 45：末尾持续时间共用；另新增 4 条通灵累计消耗、2 条横排首末位和 1 条无视格挡句式翻译。
     # 31 → 30 → 29：技能建模第 3 轮新增精灵插件/翻译句式（含 SP 第二批我自不休通灵师辅助）又覆盖 2 条。
     # 29 → 28：新增独立状态[免伤]翻译，7337 天命从整条未翻译变为部分翻译。
-    assert unmodeled == 28
+    # 28 → 27：登记[灵力迷惑]状态后，已有的弥梦离超杀句子也可完整翻译。
+    assert unmodeled == 27
 
 
 def test_enemy_same_row_condition_grants_damage_modifiers():

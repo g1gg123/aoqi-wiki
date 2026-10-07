@@ -1,0 +1,29 @@
+{
+  "id": "精灵:7131:御神同横排收魂",
+  "name": "御神同横排收魂",
+  "status": "待验证",
+  "source": {
+    "kind": "天命",
+    "text": "敌阵与自身同横排的精灵首次合计获得3次无法行动效果后，吸收敌阵3点通灵之魂"
+  },
+  "note": "只累计敌阵与持有者同横排的获得无法行动事件；达到3次后每场战斗吸收一次，实际扣除量转给己阵。",
+  "triggers": [
+    {
+      "when": "获得无法行动",
+      "if": {"target.side": "敌阵", "owner.target_same_row": true},
+      "target": "自身",
+      "do": [{"effect": "改计数", "name": "御神同横排无法行动次数", "value": 1}]
+    },
+    {
+      "when": "获得无法行动",
+      "if": {"target.side": "敌阵", "owner.target_same_row": true,
+             "owner.counter_gte": {"name": "御神同横排无法行动次数", "value": 3}},
+      "target": "自身",
+      "do": [{"effect": "吸收阵营资源", "resource": "通灵之魂", "value": 3}],
+      "limit": {"per_battle": 1}
+    }
+  ],
+  "register": [
+    {"races": [7131], "text": "敌阵与自身同横排的精灵首次合计获得3次无法行动效果后，吸收敌阵3点通灵之魂"}
+  ]
+}

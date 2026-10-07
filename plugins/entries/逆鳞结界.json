@@ -1,0 +1,15 @@
+{
+  "id": "词条:逆鳞结界",
+  "name": "逆鳞结界",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "逆鳞结界"},
+  "note": "持有者己方任意精灵受到攻击并触发格挡后，敌阵双攻最大值最高的存活精灵受到本段倍率百分数×5000的定值毁灭伤害。",
+  "triggers": [
+    {
+      "when": "受击后",
+      "if": {"target.side": "己阵", "event.blocked": true, "owner.status": "逆鳞结界"},
+      "target": "敌阵双攻最高",
+      "do": [{"effect": "毁灭伤害", "value_from_hit": {"multiplier_pct": 5000}}]
+    }
+  ]
+}

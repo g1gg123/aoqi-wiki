@@ -1,0 +1,36 @@
+{
+  "id": "精灵:6701:瑟柏娜结界",
+  "name": "瑟柏娜结界",
+  "status": "待验证",
+  "source": {
+    "kind": "天命",
+    "text": "后续通灵时，若己阵使用的神盾精灵数量大于等于神速与神攻精灵，则获得[逆鳞结界]（持续3个己阵完整回合），否则获得[獠牙结界]（持续3个己阵完整回合）"
+  },
+  "note": "职业人数按本阵全部上阵单位计算，包含死亡单位并排除relation非空的附属单位；持续时间按持有者己阵完整回合递减。数量比较及两个结界效果均待验证。",
+  "requires": ["词条:逆鳞结界", "词条:獠牙结界"],
+  "triggers": [
+    {
+      "when": "通灵",
+      "if": {
+        "actor.is_owner": true,
+        "owner.psychic_nth": {"gte": 2},
+        "team.job_count_cmp": {"left": ["神盾"], "op": "gte", "right": ["神速", "神攻"]}
+      },
+      "target": "自身",
+      "do": [{"effect": "加状态", "name": "逆鳞结界", "duration": {"unit": "完整回合", "left": 3}}]
+    },
+    {
+      "when": "通灵",
+      "if": {
+        "actor.is_owner": true,
+        "owner.psychic_nth": {"gte": 2},
+        "team.job_count_cmp": {"left": ["神盾"], "op": "lt", "right": ["神速", "神攻"]}
+      },
+      "target": "自身",
+      "do": [{"effect": "加状态", "name": "獠牙结界", "duration": {"unit": "完整回合", "left": 3}}]
+    }
+  ],
+  "register": [
+    {"races": [6701, 6705], "text": "后续通灵时，若己阵使用的神盾精灵数量大于等于神速与神攻精灵，则获得[逆鳞结界]（持续3个己阵完整回合），否则获得[獠牙结界]（持续3个己阵完整回合）"}
+  ]
+}

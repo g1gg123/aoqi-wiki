@@ -1,0 +1,15 @@
+{
+  "id": "词条:獠牙结界",
+  "name": "獠牙结界",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "獠牙结界"},
+  "note": "持有者己方精灵攻击并触发暴击后，令攻击者同横排站位最前的存活精灵获得本段倍率百分数×5000点灵盾值；同横排按攻击者而非持有者判定。",
+  "triggers": [
+    {
+      "when": "受击后",
+      "if": {"actor.side": "己阵", "event.crit": true, "owner.status": "獠牙结界"},
+      "target": "攻击者同横排首位",
+      "do": [{"effect": "加灵盾", "value_from_hit": {"multiplier_pct": 5000}}]
+    }
+  ]
+}

@@ -51,21 +51,25 @@ def test_assemble_uses_caster_base_for_mirui_heals_in_both_translation_paths():
             assert effect.get("base") == ("owner" if uses_caster_base else None)
 
 
-def test_assemble_rewrites_only_following_psychic_consumption_tiers():
+def test_assemble_translates_the_enemy_psychic_charm_tier():
     header = "通灵时，根据消耗通灵之魂的数量获得额外效果："
     supported = "消耗8点及以上：自身获得[连击]"
-    unsupported = "消耗12点及以上：令敌阵神通灵师获得[灵力迷惑]（持续1次出手）"
-    legend = header + "\n消耗4点及以上：获得[连携]；" + supported + "；" + unsupported
+    charm = ("消耗12点及以上：令敌阵神通灵师获得[灵力迷惑]（持续1次出手，"
+             "目标可消耗264点[抵抗之力]令该效果无效）")
+    legend = header + "\n消耗4点及以上：获得[连携]；" + supported + "；" + charm
     unit = make_unit(0, 1, 0)
 
     result = assemble_unit(unit, legend, set(), ())
 
     translated = [item["plugin"] for item in unit["plugins"]
                   if isinstance(item, dict) and "plugin" in item]
-    assert [item["triggers"][0]["if"]["event.psychic_consumed_gte"] for item in translated] == [4, 8]
+    assert [item["triggers"][0]["if"]["event.psychic_consumed_gte"] for item in translated] == [4, 8, 12]
     assert translated[0]["triggers"][0]["if"] == {
         "actor.is_owner": True, "event.psychic_consumed_gte": 4}
-    assert result["clauses"] == ["天命：" + unsupported]
+    assert translated[2]["triggers"][0]["target"] == "敌阵神通灵师"
+    assert translated[2]["triggers"][0]["do"][0]["name"] == "灵力迷惑"
+    assert translated[2]["triggers"][0]["do"][0]["cost"] == {"kind": "抵抗之力", "value": 264}
+    assert result["clauses"] == []
 
 
 def test_assemble_does_not_rewrite_psychic_tier_without_header_context():
@@ -110,12 +114,14 @@ def test_assemble_handles_both_official_psychic_consumption_groups():
         result = assemble_unit(unit, legend, set(), ())
         translated = [item["plugin"] for item in unit["plugins"]
                       if isinstance(item, dict) and "plugin" in item]
-        assert len(translated) == 1
-        assert translated[0]["triggers"][0]["if"]["event.psychic_consumed_gte"] == 4
+        thresholds = [plugin["triggers"][0]["if"]["event.psychic_consumed_gte"] for plugin in translated]
+        expected = [4, 8] if "敌阵神通灵师" in legend else [4]
+        assert thresholds == expected
         assert translated[0]["triggers"][0]["do"] == [
             {"effect": "额外出手", "kind": extra_kind}]
-        assert result["clauses"] == ["天命：" + clause
-                                     for clause in legend.split("；")[1:]]
+        expected_leftovers = (legend.split("；")[2:] if "敌阵神通灵师" in legend
+                              else legend.split("；")[1:])
+        assert result["clauses"] == ["天命：" + clause for clause in expected_leftovers]
 
 
 def test_unknown_owned_entry_listed():

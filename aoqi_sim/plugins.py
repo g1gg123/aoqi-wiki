@@ -31,7 +31,8 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "敌阵气势最高1位", "己阵神平衡或神盾通灵师", "己阵神攻或神速通灵师",
                      "己阵其他存活极限战斗力最低1位", "己阵其他存活极限战斗力最高1位",
                      "敌阵极限战斗力最高神攻或神速优先", "己阵气势最高且站位最后1位",
-                     "施放者", "敌阵与施放者同格", "己阵随机2位神攻")
+                     "施放者", "敌阵与施放者同格", "己阵随机2位神攻", "敌阵双攻最高",
+                     "攻击者同横排首位", "敌阵神通灵师")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
               "owner_vs_actor.restrained", "owner_vs_actor.not_restrained", "event.multiplier_gte",
@@ -55,12 +56,13 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "event.immune", "event.dodged", "event.restraint_lt", "event.restraint_lte", "event.hp_unchanged",
               "event.target_count_gte", "owner.actions_turn_gte", "owner.is_contract_of_caster",
               "owner.shield_gt0", "target.power_gte_owner_plus", "team.active_psychic_in",
-              "team.alive_lt_enemy", "enemy.has_dead")
+              "team.alive_lt_enemy", "enemy.has_dead", "team.job_count_cmp", "event.blocked", "event.crit",
+              "owner.target_same_row")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", "register", "requires")
-_TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit")
+_TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit", "allow_dead_owner")
 
 
 def load_plugin(data, where="插件"):
@@ -305,6 +307,20 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 team.active_psychic_in 应为正整数技能号列表" % where)
         if key in ("team.alive_lt_enemy", "enemy.has_dead") and not isinstance(value, bool):
             raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
+        if key == "team.job_count_cmp" and not (
+                isinstance(value, dict) and set(value) == {"left", "op", "right"}
+                and value["op"] in ("gte", "lt")
+                and isinstance(value["left"], list) and value["left"]
+                and isinstance(value["right"], list) and value["right"]
+                and all(isinstance(job, str) and job in BASE_JOBS
+                        for job in value["left"] + value["right"])
+                and len(set(value["left"])) == len(value["left"])
+                and len(set(value["right"])) == len(value["right"])):
+            raise PluginError("%s：条件 team.job_count_cmp 应为 {left: 职业列表, op: gte/lt, right: 职业列表}" % where)
+        if key in ("event.blocked", "event.crit", "owner.target_same_row") and value is not True:
+            raise PluginError("%s：条件 %s 只能写 true" % (where, key))
+    if "allow_dead_owner" in t and not isinstance(t["allow_dead_owner"], bool):
+        raise PluginError("%s：allow_dead_owner 应为 true/false" % where)
     target = t.get("target")
     if target is not None and target not in SELECTORS:
         raise PluginError("%s：未知选择器 %r" % (where, target))
@@ -341,8 +357,11 @@ def _check_trigger(t, where, declared=()):
         if not ok:
             raise PluginError("%s：limit 应为 per_battle/per_round/per_turn 正整数，per_actor 只能与次数上限同写且为 true"
                               % where)
-    return {"when": t["when"], "if": dict(cond), "target": target, "filter": dict(filt), "do": effects,
-            "limit": dict(limit) if limit else None}
+    result = {"when": t["when"], "if": dict(cond), "target": target, "filter": dict(filt), "do": effects,
+              "limit": dict(limit) if limit else None}
+    if t.get("allow_dead_owner"):
+        result["allow_dead_owner"] = True
+    return result
 
 
 def load_dir(path):
@@ -380,6 +399,14 @@ def matches(cond, ctx, report_unsupported=None):
     for key, want in cond.items():
         if key == "event.immune":
             if not (ctx.get("event_hit") or {}).get("immune"):
+                return False
+            continue
+        if key == "event.blocked":
+            if not (ctx.get("event_hit") or {}).get("block"):
+                return False
+            continue
+        if key == "event.crit":
+            if not (ctx.get("event_hit") or {}).get("critical"):
                 return False
             continue
         if key == "event.dodged":
@@ -445,6 +472,22 @@ def matches(cond, ctx, report_unsupported=None):
             units = ctx.get("units") or {}
             dead = sum(1 for u in units.values() if u.team == ctx["team"] and not u.alive)
             if (dead >= want) != (key == "team.dead_count_gte"):
+                return False
+            continue
+        if key == "team.job_count_cmp":
+            units = ctx.get("units") or {}
+            roster = [u for u in units.values()
+                      if u.team == ctx.get("team") and u.spec.get("relation") is None]
+            counts = {job: sum(1 for u in roster if base_job(u.spec.get("job")) == job)
+                      for job in BASE_JOBS}
+            left = sum(counts[job] for job in want["left"])
+            right = sum(counts[job] for job in want["right"])
+            if (left >= right) != (want["op"] == "gte"):
+                return False
+            continue
+        if key == "owner.target_same_row":
+            owner, target = ctx.get("owner"), ctx.get("target")
+            if owner is None or target is None or owner.slot % 3 != target.slot % 3:
                 return False
             continue
         if key == "team.resource_between":
@@ -853,6 +896,23 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif selector == "敌阵气势最高1位":           # 并列按格子、uid
         alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
         picked = sorted(alive, key=lambda u: (-u.vigour, u.slot, u.uid))[:1]
+    elif selector == "敌阵双攻最高":
+        alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
+        def double_attack(unit):
+            values = [unit.stat(name) for name in ("超物攻", "超魔攻")]
+            return max((value for value in values if value is not None), default=0)
+        picked = sorted(alive, key=lambda u: (-double_attack(u), u.slot, u.uid))[:1]
+    elif selector == "攻击者同横排首位":
+        actor = ctx.get("actor")
+        row = actor.slot % 3 if actor is not None else None
+        in_row = [u for u in units.values() if row is not None and u.team == actor.team
+                  and u.alive and u.slot % 3 == row]
+        chosen = _row_position(in_row, True)
+        picked = [] if chosen is None else [chosen]
+    elif selector == "敌阵神通灵师":
+        picked = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive
+                         and isinstance(u.spec.get("psychic"), dict) and bool(u.spec["psychic"])
+                         and u.element in GOD_ELEMENTS), key=lambda u: (u.slot, u.uid))
     elif selector in ("己阵神平衡或神盾通灵师", "己阵神攻或神速通灵师"):
         owner = ctx.get("owner")
         allowed = ("神平衡", "神盾") if selector == "己阵神平衡或神盾通灵师" else ("神攻", "神速")

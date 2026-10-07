@@ -33,15 +33,18 @@ IMPLEMENTED = {
     "改气势": {"value": "number", "cost?": "cost", "to_full?": "bool"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side", "set?": "bool"},
     "吸收": {"what": "str", "max": "number"},
+    "吸收阵营资源": {"resource": "str", "value": "number"},
     "按克制倍率降魂": {"per": "number"},
     "百分比伤害": {"multiplier": "number"},
-    "毁灭伤害": {"value?": "number", "rate?": "number", "rate_of_hit?": "number", "value_of_hit?": "bool"},
+    "毁灭伤害": {"value?": "number", "rate?": "number", "rate_of_hit?": "number", "value_of_hit?": "bool",
+              "value_from_hit?": "hit_multiplier_pct"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
               "upgrade?": "upgrade", "shared?": "count",
               "panel_param?": "panel_param"},
     "移除状态": {"name": "str"},
-    "加灵盾": {"value?": "number", "base_hp_rate?": "number", "base?": "str"},
+    "加灵盾": {"value?": "number", "base_hp_rate?": "number", "base?": "str",
+             "value_from_hit?": "hit_multiplier_pct"},
     "回血": {"value?": "number", "base_hp_rate?": "number", "base?": "str", "revive?": "bool"},
     "额外出手": {"kind": "extra_kind", "times?": "count"},
     "额外回合": {"when": "turn_when"},
@@ -49,6 +52,7 @@ IMPLEMENTED = {
              "value_from_hit?": "hit_value"},
     "生命上限提升": {"rate": "number"},
     "消耗状态": {"name": "str", "n?": "count"},
+    "结算欣欣蒸荣": {},
     "变为克制属性": {},
     "变为被克制属性": {"by?": "str", "duration?": "duration"},
     "变为己阵最高战力神攻属性": {},
@@ -103,8 +107,10 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：积木 %s 缺少 %s" % (where, name, key))
         if not _is_ref(d[key]):
             _check_value(d[key], kind, "%s.%s" % (where, key))
-    if name in ("加灵盾", "回血") and ("value" in d) == ("base_hp_rate" in d):
+    if name == "回血" and (("value" in d) == ("base_hp_rate" in d)):
         raise PluginError("%s：value 与 base_hp_rate 只能写一个" % where)
+    if name == "加灵盾" and sum(key in d for key in ("value", "base_hp_rate", "value_from_hit")) != 1:
+        raise PluginError("%s：value 与 base_hp_rate 只能写一个；含 value_from_hit 时也只能写一种" % where)
     if name == "加状态" and "shared" in d:
         duration = d.get("duration")
         if duration is not None and (_is_ref(duration) or not isinstance(duration, dict)
@@ -121,6 +127,8 @@ def validate_effect(d, where, declared=()):
         raise PluginError("%s：吸收的 what 只支持暴击率或格挡之力" % where)
     if name == "吸收" and not _is_ref(d.get("max")) and d["max"] <= 0:
         raise PluginError("%s：吸收的 max 应为正数" % where)
+    if name == "吸收阵营资源" and not _is_ref(d.get("value")) and d["value"] <= 0:
+        raise PluginError("%s：吸收阵营资源的 value 应为正数" % where)
     if name == "按克制倍率降魂" and not _is_ref(d.get("per")) and d["per"] <= 0:
         raise PluginError("%s：按克制倍率降魂的 per 应为正数" % where)
     if name == "加状态" and d.get("name") == "疗愈衰减":
@@ -135,8 +143,8 @@ def validate_effect(d, where, declared=()):
     if name == "加状态" and "upgrade" in d and "duration" not in d:
         raise PluginError("%s：加状态带 upgrade 时必须提供 duration" % where)
     if name == "毁灭伤害":
-        if sum(key in d for key in ("value", "rate", "rate_of_hit", "value_of_hit")) != 1:
-            raise PluginError("%s：毁灭伤害的 value、rate、rate_of_hit、value_of_hit 必须且只能有一个" % where)
+        if sum(key in d for key in ("value", "rate", "rate_of_hit", "value_of_hit", "value_from_hit")) != 1:
+            raise PluginError("%s：毁灭伤害的 value、rate、rate_of_hit、value_of_hit、value_from_hit 必须且只能有一个" % where)
         if "rate_of_hit" in d and not _is_ref(d["rate_of_hit"]) and d["rate_of_hit"] <= 0:
             raise PluginError("%s：rate_of_hit 应为正数" % where)
         if "value_of_hit" in d and d["value_of_hit"] is not True:
@@ -194,6 +202,11 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为正整数" % where)
     if kind == "hit_value" and v != "multiplier_pct":
         raise PluginError("%s 应为 multiplier_pct" % where)
+    if kind == "hit_multiplier_pct" and not (
+            isinstance(v, dict) and set(v) == {"multiplier_pct"}
+            and isinstance(v["multiplier_pct"], (int, float)) and not isinstance(v["multiplier_pct"], bool)
+            and v["multiplier_pct"] > 0):
+        raise PluginError("%s 应为 {multiplier_pct: 正数}" % where)
     if kind == "dict" and not isinstance(v, dict):
         raise PluginError("%s 应为对象" % where)
     if kind == "panel_param" and not (
@@ -283,6 +296,13 @@ def apply_effect(engine, effect, targets, ctx, source):
             before = engine.resources.get(team, {}).get(effect["resource"], {}).get("value", 0)
             delta -= before
         engine.change_resource(team, effect["resource"], delta, source)
+    elif name == "吸收阵营资源":
+        enemy_team = 1 - ctx["team"]
+        current = engine.resources.get(enemy_team, {}).get(effect["resource"], {}).get("value", 0)
+        amount = min(effect["value"], max(0, current))
+        if amount:
+            engine.change_resource(enemy_team, effect["resource"], -amount, source)
+            engine.change_resource(ctx["team"], effect["resource"], amount, source)
     elif name == "吸收":
         owner = ctx.get("owner")
         if owner is None:
@@ -312,7 +332,14 @@ def apply_effect(engine, effect, targets, ctx, source):
             return
         for uid in targets:
             if name == "毁灭伤害":
-                if "rate_of_hit" in effect or effect.get("value_of_hit"):
+                if "value_from_hit" in effect:
+                    multiplier = (ctx.get("event_hit") or {}).get("multiplier")
+                    if multiplier is None:
+                        engine.unsupported("本次受击事件没有攻击倍率，无法计算毁灭伤害", source)
+                        continue
+                    amount = math.floor(multiplier * 100 * effect["value_from_hit"]["multiplier_pct"])
+                    engine.destroy(owner.uid, uid, amount, source)
+                elif "rate_of_hit" in effect or effect.get("value_of_hit"):
                     multiplier = (ctx.get("event_hit") or {}).get("multiplier")
                     if multiplier is None:
                         engine.unsupported("本次受击事件没有攻击倍率，无法计算毁灭伤害", source)
@@ -381,6 +408,12 @@ def apply_effect(engine, effect, targets, ctx, source):
         for uid in targets:
             if "value" in effect:
                 amount = effect["value"]
+            elif name == "加灵盾" and "value_from_hit" in effect:
+                multiplier = (ctx.get("event_hit") or {}).get("multiplier")
+                if multiplier is None:
+                    engine.unsupported("本次受击事件没有攻击倍率，无法计算灵盾值", source)
+                    continue
+                amount = math.floor(multiplier * 100 * effect["value_from_hit"]["multiplier_pct"])
             else:
                 base_uid = uid
                 based_on = effect.get("base")
@@ -431,6 +464,16 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name == "消耗状态":                    # 用掉 n 次（次数用完或没有次数的状态整份移除）
         for uid in targets:
             engine.consume_status(uid, effect["name"], source, effect.get("n", 1))
+    elif name == "结算欣欣蒸荣":
+        owner, actor = ctx.get("owner"), ctx.get("actor")
+        if owner is None or actor is None:
+            engine.unsupported("欣欣蒸荣结算缺少青云持有者或通灵行动者", source)
+            return
+        if owner.alive:
+            engine.grant_extra_action(owner.uid, "连携", source)
+        else:
+            engine.heal(owner.uid, 1000000, source, revive=True)
+        engine.consume_status(actor.uid, "欣欣蒸荣", source)
     elif name == "变为克制属性":                # 选中的单位变为克制事件目标（ctx target）的属性
         target = ctx.get("target")
         if target is None:

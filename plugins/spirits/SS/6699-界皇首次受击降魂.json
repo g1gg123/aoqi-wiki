@@ -1,0 +1,30 @@
+{
+  "id": "精灵:6699:界皇首次受击降魂",
+  "name": "界皇首次受击降魂",
+  "status": "待验证",
+  "source": {
+    "kind": "天命",
+    "text": "首次受到伤害后，获得2点通灵之魂；若自身拥有的[抵抗之力]大于等于132点，则额外降低敌阵2点通灵之魂"
+  },
+  "note": "首个正伤害受击时获得2点通灵之魂；若该次受击时当前剩余抵抗之力达132点，再降低敌阵2点通灵之魂。两个效果共用首次触发限额。",
+  "triggers": [
+    {
+      "when": "受击后",
+      "if": {"target.is_owner": true, "event.damage_positive": true},
+      "target": "自身",
+      "do": [{"effect": "改阵营资源", "resource": "通灵之魂", "value": 2, "side": "己阵"}],
+      "limit": {"per_battle": 1, "group": "界皇首次受击", "group_mode": "same_event"}
+    },
+    {
+      "when": "受击后",
+      "if": {"target.is_owner": true, "event.damage_positive": true, "owner.resist_power_gte": 132},
+      "target": "自身",
+      "do": [{"effect": "改阵营资源", "resource": "通灵之魂", "value": -2, "side": "敌阵"}],
+      "limit": {"per_battle": 1, "group": "界皇首次受击", "group_mode": "same_event"}
+    }
+  ],
+  "register": [
+    {"races": [6699], "text": "首次受到伤害后，获得2点通灵之魂"},
+    {"races": [6699], "text": "若自身拥有的[抵抗之力]大于等于132点，则额外降低敌阵2点通灵之魂"}
+  ]
+}
