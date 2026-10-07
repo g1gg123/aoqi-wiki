@@ -47,5 +47,15 @@ def test_hidden_and_restrained_rules_prioritize_matching_enemies():
     assert choose({"kind": "优先克制"}, 0, enemies) == "near"
 
 
+def test_each_row_front_rule_skips_hidden_rows_and_applies_focus():
+    rule = {"kind": "各横排首位"}
+    enemies = [("row0-hidden", 0), ("row0-visible", 3),
+               ("row1-hidden-front", 1), ("row1-hidden-back", 4), ("row2-focus", 2)]
+    hidden = {"row0-hidden", "row1-hidden-front", "row1-hidden-back"}
+    assert choose(rule, 0, enemies, hidden=hidden) == "row0-visible"
+    assert choose(rule, 0, enemies, focus={"row2-focus": "全体"}, hidden=hidden) == "row2-focus"
+    assert choose(rule, 0, [("hidden-a", 0), ("hidden-b", 3)], hidden={"hidden-a", "hidden-b"}) is None
+
+
 def test_target_rules_return_none_without_enemies():
     assert choose({"kind": "横排最后"}, 0, []) is None

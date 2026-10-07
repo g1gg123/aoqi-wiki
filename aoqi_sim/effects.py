@@ -57,7 +57,20 @@ IMPLEMENTED = {
     "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool",
              "value_from_hit?": "hit_value", "panel_value?": "panel_param"},
     "累计伤害触发": {"counter": "str", "threshold": "count", "max_triggers": "count",
-                    "effects": "effects"},
+                    "effects": "effects", "reset_excess?": "bool"},
+    "分配状态": {"name": "str", "count": "count", "charges?": "count", "duration?": "duration",
+              "tags?": "tags", "params?": "dict"},
+    "复制状态汇总": {"names": "string_list", "caps": "number_map"},
+    "借出暴击率": {"max": "number"},
+    "献祭生命": {"value": "number"},
+    "创建回合资源": {"resource": "str", "value": "number", "turns": "count"},
+    "付费后执行": {"kind": "str", "value": "count", "effects": "effects"},
+    "随机选择执行": {"selector": "str", "effects": "effects"},
+    "转移同横排灵盾": {},
+    "触发天权圣令": {},
+    "结算气势之种": {},
+    "结算灵盾之种": {},
+    "无操作": {"note": "str"},
     "生命上限提升": {"rate": "number"},
     "消耗状态": {"name": "str", "n?": "count"},
     "结算欣欣蒸荣": {},
@@ -71,6 +84,8 @@ NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", 
                 "消耗状态", "变为克制属性", "变为被克制属性", "变为己阵最高战力神攻属性", "减层", "吸收",
                 "重新触发状态获得", "加单位标签", "增加强化之力上限"}
 NEEDS_TARGET.add("累计伤害触发")
+NEEDS_TARGET.update(("分配状态", "复制状态汇总", "创建回合资源", "付费后执行", "随机选择执行",
+                     "转移同横排灵盾", "触发天权圣令", "献祭生命"))
 PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携", "连续出手", "跟随出手", "随从超杀")
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
@@ -121,6 +136,27 @@ def validate_effect(d, where, declared=()):
         d = dict(d)
         d["effects"] = [validate_effect(item, "%s.effects[%d]" % (where, index), declared)
                          for index, item in enumerate(d["effects"])]
+    if name in ("付费后执行", "随机选择执行"):
+        d = dict(d)
+        d["effects"] = [validate_effect(item, "%s.effects[%d]" % (where, index), declared)
+                         for index, item in enumerate(d["effects"])]
+    if name == "复制状态汇总":
+        if (not isinstance(d.get("names"), list) or not d["names"]
+                or not all(isinstance(item, str) and item for item in d["names"])):
+            raise PluginError("%s：复制状态汇总的 names 应为状态名列表" % where)
+        if (not isinstance(d.get("caps"), dict)
+                or not all(isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
+                           and v >= 0 for k, v in d["caps"].items())):
+            raise PluginError("%s：复制状态汇总的 caps 应为非负上限映射" % where)
+    if name == "付费后执行" and d.get("kind") not in ("强化之力", "抵抗之力"):
+        raise PluginError("%s：付费后执行的 kind 无效" % where)
+    if name == "随机选择执行":
+        if not isinstance(d.get("selector"), str):
+            raise PluginError("%s：随机选择执行的 selector 应为字符串" % where)
+        # 延迟导入以避开 plugins 对效果校验器的模块级依赖。
+        from .plugins import is_registered_selector
+        if not is_registered_selector(d["selector"]):
+            raise PluginError("%s：随机选择执行的 selector 未知选择器 %r" % (where, d["selector"]))
     if name == "回血" and sum(key in d for key in ("value", "base_hp_rate", "base_hp_rate_by_target_hp")) != 1:
         raise PluginError("%s：回血必须且只能填写 value、base_hp_rate 或 base_hp_rate_by_target_hp" % where)
     if name == "加灵盾" and sum(key in d for key in ("value", "base_hp_rate", "value_from_hit")) != 1:
@@ -236,6 +272,10 @@ def _check_value(v, kind, where):
     if kind == "string_list" and not (isinstance(v, list) and v
                                        and all(isinstance(item, str) and item for item in v)):
         raise PluginError("%s 应为非空字符串列表" % where)
+    if kind == "number_map" and not (isinstance(v, dict) and all(
+            isinstance(k, str) and isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value >= 0 for k, value in v.items())):
+        raise PluginError("%s 应为非负数值映射" % where)
     if kind == "team_count" and not (
             isinstance(v, dict) and set(v) == {"tag", "max", "alive"}
             and isinstance(v.get("tag"), str) and v["tag"]
@@ -300,6 +340,117 @@ def apply_effect(engine, effect, targets, ctx, source):
             engine.add_conditional(uid, effect["key"], effect["value"], effect.get("when"),
                                    effect.get("unique"), source, by=owner.uid if owner else None,
                                    zone=effect.get("zone"))
+    elif name == "无操作":
+        return
+    elif name == "分配状态":
+        ordered = sorted((engine.units[uid] for uid in targets if uid in engine.units and engine.units[uid].alive),
+                         key=lambda unit: (unit.slot, unit.uid))
+        if not ordered:
+            return
+        for index in range(effect["count"]):
+            unit = ordered[index % len(ordered)]
+            engine.add_status(unit.uid, Status(effect["name"], source, charges=effect.get("charges", 1),
+                                               duration=effect.get("duration"), tags=effect.get("tags") or (),
+                                               params=effect.get("params") or {}), source)
+    elif name == "复制状态汇总":
+        owner = ctx.get("owner")
+        if owner is None:
+            return
+        from .mods import status_mods
+        statuses = engine.statuses.all(owner.uid)
+        totals = status_mods(statuses)
+        values = {"伤害提升": totals.get("伤害提升", 0), "受伤降低": totals.get("受伤减少", 0)}
+        for uid in targets:
+            for status_name in effect["names"]:
+                value = min(effect["caps"].get(status_name, float("inf")), max(0, values.get(status_name, 0)))
+                if value:
+                    tags = ("灵初", "正面")
+                    engine.add_status(uid, Status(status_name, source, tags=tags,
+                                                  params={"value": value, "source_uid": owner.uid}), source)
+    elif name == "借出暴击率":
+        owner, actor = ctx.get("owner"), ctx.get("actor")
+        if owner is None or actor is None or owner.uid == actor.uid or not engine.statuses.has(owner.uid, "金玉团子"):
+            return
+        value = max(0, (owner.panel.get("暴击率") or 0) + owner.mod("暴击率"))
+        amount = min(effect["max"], value)
+        if amount > 0:
+            engine.add_bonus(owner.uid, "暴击率", -amount, "flat", source)
+            engine.add_bonus(actor.uid, "暴击率", amount, "flat", source)
+            engine.add_counter(actor.uid, "金玉借出暴击率", amount, source)
+        engine.consume_status(owner.uid, "金玉团子", source)
+    elif name == "献祭生命":
+        owner = ctx.get("owner")
+        if owner is None or not owner.alive or owner.hp <= 1:
+            return
+        before = owner.hp
+        owner.hp = max(1, owner.hp - int(effect["value"]))
+        engine._emit({"type": "效果", "effect": "献祭生命", "unit": owner.uid,
+                      "before": before, "after": owner.hp, "source": source})
+    elif name == "创建回合资源":
+        engine.team_round_effects.append({"team": ctx["team"], "resource": effect["resource"],
+                                          "value": effect["value"], "turns": effect["turns"],
+                                          "source": source})
+    elif name == "付费后执行":
+        for uid in targets:
+            if engine.pay_power(uid, effect["kind"], effect["value"], source):
+                for nested in effect["effects"]:
+                    apply_effect(engine, nested, [uid], ctx, source)
+    elif name == "随机选择执行":
+        from .plugins import select
+        picked = select(effect["selector"], {}, ctx, engine.units)
+        if picked:
+            for nested in effect["effects"]:
+                apply_effect(engine, nested, picked[:1], ctx, source)
+    elif name == "转移同横排灵盾":
+        hit = ctx.get("event_hit") or {}
+        damage = max(0, ctx.get("event_damage") or 0)
+        if damage <= 0 or hit.get("dodged"):
+            return
+        for uid in targets:
+            target = engine.units[uid]
+            marker = next((s for s in engine.statuses.get_all(uid, "擎天庇佑")
+                           if s.params.get("source_uid") in engine.units), None)
+            source_uid = marker.params.get("source_uid") if marker is not None else None
+            owner = engine.units.get(source_uid)
+            if (owner is None or not owner.alive or target.slot % 3 != owner.slot % 3):
+                continue
+            amount = min(damage, max(0, owner.shield))
+            if amount:
+                owner.shield -= amount
+                engine._emit({"type": "灵盾", "unit": owner.uid, "delta": -amount, "value": owner.shield,
+                              "source": source})
+            engine.add_shield(uid, amount, source)
+    elif name == "结算气势之种":
+        owner, actor = ctx.get("owner"), ctx.get("actor")
+        if owner is not None and actor is not None and engine.statuses.has(owner.uid, "气势之种"):
+            engine.add_status(actor.uid, Status("气势补给", source, tags=("灵初", "正面"),
+                                                params={"value": 50}), source)
+            engine.consume_status(owner.uid, "气势之种", source)
+    elif name == "结算灵盾之种":
+        owner, actor = ctx.get("owner"), ctx.get("actor")
+        if owner is not None and actor is not None and engine.statuses.has(owner.uid, "灵盾之种"):
+            engine.add_shield(actor.uid, 500000, source)
+            engine.consume_status(owner.uid, "灵盾之种", source)
+    elif name == "触发天权圣令":
+        owner = ctx.get("owner")
+        if owner is None:
+            return
+        for status in list(engine.statuses.get_all(owner.uid, "天权圣令")):
+            if status.duration != {"unit": "对方完整回合", "left": 1}:
+                continue
+            contracts = [unit for unit in engine.units.values()
+                         if unit.alive and (unit.spec.get("relation") or {}).get("kind") in ("契约", "召唤")
+                         and (unit.spec.get("relation") or {}).get("owner") == owner.uid]
+            if owner.shield > 0:
+                for contract in contracts:
+                    job = base_job(contract.spec.get("job"))
+                    if job in ("神平衡", "神盾"):
+                        base = engine.known_base_hp(owner.uid)
+                        if base is not None:
+                            engine.add_shield(contract.uid, math.floor(base * 0.5), source)
+                    elif job in ("神速", "神攻"):
+                        engine.grant_extra_action(contract.uid, "连携", source)
+            engine.remove_status_instance(owner.uid, status, source)
     elif name == "属性加成":
         for uid in targets:
             for stat in STAT_GROUPS[effect["stat"]]:
@@ -569,7 +720,12 @@ def apply_effect(engine, effect, targets, ctx, source):
             points = int(round(multiplier * 100))
             before = engine.counter(uid, effect["counter"])
             total = before + points
-            times, remainder = divmod(total, effect["threshold"])
+            if effect.get("reset_excess"):
+                # 这类词条每次跨过阈值只结算一次，并清空累计值，不保留本段溢出。
+                times = 1 if total >= effect["threshold"] else 0
+                remainder = 0 if times else total
+            else:
+                times, remainder = divmod(total, effect["threshold"])
             if remainder != before:
                 engine.add_counter(uid, effect["counter"], remainder - before, source)
             used_key = effect["counter"] + "·已触发"

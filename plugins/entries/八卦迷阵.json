@@ -1,0 +1,20 @@
+{
+  "id": "词条:八卦迷阵",
+  "name": "八卦迷阵",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "八卦迷阵"},
+  "activate_on_gain": true,
+  "note": "受击后降低敌阵4点通灵之魂；本次格挡时改为吸收敌阵4点并给己阵，消耗一份（待验证）",
+  "triggers": [
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.status": "八卦迷阵", "event.blocked": true},
+      "target": "自身", "do": [
+        {"effect": "吸收阵营资源", "resource": "通灵之魂", "value": 4},
+        {"effect": "消耗状态", "name": "八卦迷阵"}
+      ]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.status": "八卦迷阵", "event.blocked": false},
+      "target": "自身", "do": [
+        {"effect": "改阵营资源", "resource": "通灵之魂", "value": -4, "side": "敌阵"},
+        {"effect": "消耗状态", "name": "八卦迷阵"}
+      ]}
+  ]
+}

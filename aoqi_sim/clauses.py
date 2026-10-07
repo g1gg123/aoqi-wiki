@@ -65,6 +65,9 @@ _SUBJECTS = (
     ("令敌阵与自身站位相同的精灵获得", "敌阵与自身同站位"),
     ("令敌阵首位精灵获得", "敌阵首位"),
     ("令目标所在横排双攻最大值最高的1位精灵获得", "目标所在横排双攻最高1位"),
+    ("令目标同横排气势最高的1位存活精灵获得", "目标同横排气势最高1位"),
+    ("令自身同横排使用的精灵中双防最大值最低的其他1位精灵获得", "同横排双防最大值最低其他1位"),
+    ("令敌阵使用的精灵中存活且极限战斗力最低的1位获得", "敌阵存活极限战斗力最低1位"),
     ("令己阵生命值上限最高的2位精灵获得", "己阵生命值上限最高2位"),
     ("令自身与同横排生命值最低1位其他精灵获得", "自身与己阵同行生命值最低其他1位"),
     ("令己阵各横排首位精灵获得", "己阵各横排首位"),
@@ -185,6 +188,16 @@ _STATUSES = {
     "免伤": (("正面",), None, None),
     "斗志昂扬": (("灵初", "正面"), None, None),
     "回气储备": (("灵初", "正面"), None, None),
+    "气势补给": (("灵初", "正面"), "value", "any"),
+    "气势之种": (("灵初", "负面"), None, None),
+    "灵盾之种": (("灵初", "负面"), None, None),
+    "金玉团子": (("灵初", "正面"), None, None),
+    "八卦迷阵": (("灵初", "正面"), None, None),
+    "天权圣令": (("灵初", "正面"), None, None),
+    "擎天庇佑": (("灵初", "正面"), None, None),
+    "苍芜灵力": (("灵初", "正面"), None, None),
+    "轮回跃境": (("灵初", "正面"), None, None),
+    "轮回止境": (("灵初", "负面"), None, None),
     "连携储备": (("灵初", "正面"), None, None),
     "生命补给": (("灵初", "正面"), "value", "any"),
     "超杀封印": (("灵初", "负面"), None, None),
@@ -414,6 +427,13 @@ def _status_effect(name, arg, charges, notes, selector):
         effect["charges"] = charges or 1
     elif charges is not None:
         effect["charges"] = charges
+    if name in ("气势之种", "灵盾之种", "八卦迷阵"):
+        # 受击后钩子在受击时长递减之后运行，这几种一次性词条用次数表示，确保最后一次受击仍能结算。
+        effect["charges"] = charges or 1
+        effect.pop("duration", None)
+    if name == "天权圣令":
+        # 词条本身的两次计时独立于持有者其他天权圣令。
+        effect["duration"] = {"unit": "对方完整回合", "left": 2}
     for kind_, value in notes:
         if kind_ in ("permanent", "permanent_gain"):
             # 永久效果不写 duration 字段；加状态积木的校验只接受合法时长字典。
@@ -423,6 +443,8 @@ def _status_effect(name, arg, charges, notes, selector):
                 effect.pop("max_stacks", None)
         elif kind_ == "duration":
             duration, side = value
+            if name in ("气势之种", "灵盾之种", "八卦迷阵") and duration["unit"] == "受击":
+                continue
             if duration["unit"] == "出手" and name in ("免疫", "免伤", "闪避率提升"):
                 duration = dict(duration, unit="受到攻击")
             if side is not None:
@@ -451,6 +473,9 @@ def _status_effect(name, arg, charges, notes, selector):
                 raise _Reject("全阵共享受击次数需要受击持续次数")
             shared_count = duration["left"]
         effect["shared"] = shared_count
+    if name in ("气势之种", "灵盾之种", "八卦迷阵"):
+        effect["charges"] = charges or 1
+        effect.pop("duration", None)
     if "upgrade" in effect and "duration" not in effect:
         raise _Reject("强化至永久生效需要持续时间")
     return effect
@@ -756,12 +781,21 @@ def _segment(seg, timing, leftovers=None):
         if selector == "目标" and timing not in ("出手前", "出手结算后", "攻击前", "受击后"):
             raise _Reject("只有出手前或出手后有目标")
         return selector, [effect], limits
-    for prefix, selector in _SUBJECTS:
-        if seg.startswith(prefix):
-            rest = seg[len(prefix):]
-            break
+    row_vigour = re.match(r"^令目标同横排气势最高的([1-9])位存活精灵获得", seg)
+    row_defense = re.match(r"^令自身同横排使用的精灵中双防最大值最低的其他([1-9])位精灵获得", seg)
+    if row_vigour is not None:
+        selector = "目标同横排气势最高%s位" % row_vigour.group(1)
+        rest = seg[row_vigour.end():]
+    elif row_defense is not None:
+        selector = "同横排双防最大值最低其他%s位" % row_defense.group(1)
+        rest = seg[row_defense.end():]
     else:
-        raise _Reject(seg)
+        for prefix, selector in _SUBJECTS:
+            if seg.startswith(prefix):
+                rest = seg[len(prefix):]
+                break
+        else:
+            raise _Reject(seg)
     if selector == "目标" and timing in ("受到攻击前", "首次受到攻击后", "受到攻击后"):
         selector = "行动者"
     if selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体") and timing not in (
@@ -1800,8 +1834,152 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
             "triggers": triggers}
 
 
+def _batch1_plugin(clause, plugin_id, origin, source, note, triggers):
+    return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+            "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+            "note": note, "triggers": triggers}
+
+
+def _batch1_skill_condition(source, skill_id):
+    cond = {"actor.is_owner": True}
+    if skill_id is not None:
+        cond["skill.id"] = skill_id
+    elif source in ("normal", "ultimate"):
+        cond["skill.kind"] = source
+    return cond
+
+
+def _translate_batch1_clause(clause, source, plugin_id, origin, skill_id):
+    """第一批新增的通用句式；按句式翻译，不依赖精灵 raceId。"""
+    text = clause.strip()
+    if source == "ultimate":
+        match = re.match(
+            r"^出手前，令目标所在纵列所有存活精灵合计获得(\d+)次\[气势之种\]与\[灵盾之种\]"
+            r"（分别持续1次受击）$", text)
+        if match:
+            count = int(match.group(1))
+            return _batch1_plugin(text, plugin_id, origin, source,
+                                  "按目标纵列从前到后轮流发放，每种状态各发%d次；每份受击后生效并消耗（待验证）" % count,
+                                  [{"when": "出手前", "if": _batch1_skill_condition(source, skill_id),
+                                    "target": "目标同纵列所有存活", "do": [
+                                        {"effect": "分配状态", "name": "气势之种", "count": count,
+                                         "charges": 1, "tags": ["灵初", "负面"]},
+                                        {"effect": "分配状态", "name": "灵盾之种", "count": count,
+                                         "charges": 1, "tags": ["灵初", "负面"]}]}])
+
+        match = re.match(
+            r"^出手后，令自身获得自身(\d+(?:\.\d+)?)%基础生命值上限的灵盾值"
+            r"（可触发(\d+)次；首次触发时额外令己阵生命值最低的1位存活精灵获得自身"
+            r"(\d+(?:\.\d+)?)%基础生命值上限的灵盾值）$", text)
+        if match:
+            own, extra, first = float(match.group(1)) / 100, int(match.group(2)), float(match.group(3)) / 100
+            cond = _batch1_skill_condition(source, skill_id)
+            return _batch1_plugin(text, plugin_id, origin, source,
+                                  "自身灵盾最多触发%d次；独立的首触发器给己阵当前生命最低存活者同样按施放者基础生命计算的灵盾（待验证）" % extra,
+                                  [{"when": "出手结算后", "if": dict(cond), "target": "自身",
+                                    "limit": {"per_battle": extra}, "do": [
+                                        {"effect": "加灵盾", "base": "owner", "base_hp_rate": own}]},
+                                   {"when": "出手结算后", "if": dict(cond),
+                                    "target": "己阵存活生命值最低1位", "limit": {"per_battle": 1}, "do": [
+                                        {"effect": "加灵盾", "base": "owner", "base_hp_rate": first}]}])
+
+        match = re.match(
+            r"^出手后，获得自身100%基础生命值上限的灵盾值（可触发3次）、"
+            r"\[集中·全体\]（持续2个敌阵完整回合）、1次\[天权圣令\]$", text)
+        if match:
+            cond = _batch1_skill_condition(source, skill_id)
+            return _batch1_plugin(text, plugin_id, origin, source,
+                                  "三项超杀效果分别处理：灵盾最多3次；全体集中和每份天权圣令独立计两个敌阵完整回合（待验证）",
+                                  [{"when": "出手结算后", "if": dict(cond), "target": "自身",
+                                    "limit": {"per_battle": 3}, "do": [
+                                        {"effect": "加灵盾", "base": "owner", "base_hp_rate": 1.0}]},
+                                   {"when": "出手结算后", "if": dict(cond), "target": "自身", "do": [
+                                        {"effect": "加状态", "name": "集中·全体", "tags": ["正面"],
+                                         "max_stacks": 1,
+                                         "duration": {"unit": "对方完整回合", "left": 2}}]},
+                                   {"when": "出手结算后", "if": dict(cond), "target": "自身", "do": [
+                                        {"effect": "加状态", "name": "天权圣令", "tags": ["灵初", "正面"],
+                                         "duration": {"unit": "对方完整回合", "left": 2}}]}])
+
+        match = re.match(r"^出手后，获得1次\[苍芜灵力\]（可触发3次）$", text)
+        if match:
+            return _batch1_plugin(text, plugin_id, origin, source,
+                                  "每次超杀建立一份三次受击累计触发容量；累计达到600%倍率时发一次奖励并清零，不保留溢出（待验证）",
+                                  [{"when": "出手结算后", "if": _batch1_skill_condition(source, skill_id),
+                                    "target": "自身", "do": [
+                                        {"effect": "加状态", "name": "苍芜灵力", "charges": 3,
+                                         "tags": ["灵初", "正面"]}]}])
+
+        match = re.match(
+            r"^出手后，(?P<prior>.*?)(?:，)?(?:并)?令己阵在每个己阵完整回合结束后获得"
+            r"(?P<value>\d+)点\[闪避灵力\]（持续3个完整回合，可触发3次）$", text)
+        if match:
+            triggers = []
+            prior = match.group("prior").rstrip("，")
+            if prior:
+                prior_plugin = _translate_raw("出手后，" + prior, source, plugin_id, origin, skill_id)
+                triggers.extend(prior_plugin["triggers"])
+            triggers.append({"when": "出手结算后", "if": _batch1_skill_condition(source, skill_id),
+                             "target": "自身", "limit": {"per_battle": 3}, "do": [
+                                 {"effect": "创建回合资源", "resource": "闪避灵力",
+                                  "value": int(match.group("value")), "turns": 3}]})
+            return _batch1_plugin(text, plugin_id, origin, source,
+                                  "每次触发独立建立一个实例；己阵完整回合结束时加资源，持续3次，最多建立3个实例（待验证）",
+                                  triggers)
+
+    if source == "legend":
+        match = re.match(
+            r"^前3个大回合开始时，献祭自身50万点生命值令敌阵使用的精灵中存活且"
+            r"极限战斗力最低的1位获得\[灵力枷锁\]（持续1次出手，目标可消耗264点"
+            r"\[抵抗之力\]令该效果无效）$", text)
+        if match:
+            return _batch1_plugin(text, plugin_id, origin, source,
+                                  "前3个大回合开始时先献祭50万当前生命，最低保留1且不走伤害/灵盾；仅存活生命大于1时对敌阵power_max最低者施加枷锁（待验证）",
+                                  [{"when": "大回合开始", "if": {"round.lte": 3, "owner.hp_gt": 1},
+                                    "target": "敌阵存活极限战斗力最低1位", "do": [
+                                        {"effect": "献祭生命", "value": 500000},
+                                        {"effect": "加状态", "name": "灵力枷锁", "tags": ["灵初", "负面"],
+                                         "duration": {"unit": "出手", "left": 1},
+                                         "cost": {"kind": "抵抗之力", "value": 264}}]}])
+
+        match = re.match(
+            r"^进入战斗时，令自身获得自身100%基础生命值上限的灵盾值，令自身同横排使用的精灵中"
+            r"双防最大值最低的其他1位精灵获得\[擎天庇佑\]和\[伤害提升·40%\]"
+            r"（需消耗目标220点\[强化之力\]，否则失效）$", text)
+        if match:
+            return _batch1_plugin(text, plugin_id, origin, source,
+                                  "开战时双防按超物防、超魔防面板较大值排序；选中目标一次扣220强化之力后同时获得两种状态，庇佑记录阿特拉斯来源（待验证）",
+                                  [{"when": "开战", "target": "自身", "do": [
+                                      {"effect": "加灵盾", "base": "owner", "base_hp_rate": 1.0}]},
+                                   {"when": "开战", "target": "同横排双防最大值最低其他1位", "do": [
+                                      {"effect": "付费后执行", "kind": "强化之力", "value": 220,
+                                       "effects": [
+                                           {"effect": "加状态", "name": "擎天庇佑", "tags": ["灵初", "正面"],
+                                            "record_source": True},
+                                           {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"],
+                                            "params": {"value": 0.4}}]}]}])
+
+        if text == "进入战斗时，令己阵所有精灵获得[轮回跃境]":
+            return _batch1_plugin(text, plugin_id, origin, source,
+                                  "开战时给己阵存活单位发放；首次死亡收魂时由通灵师运行时结算该状态（待验证）",
+                                  [{"when": "开战", "target": "己阵全体", "do": [
+                                      {"effect": "加状态", "name": "轮回跃境", "tags": ["灵初", "正面"]}]}])
+
+    if source == "ultimate" and text == "辅助己阵所有精灵，获得1次[暴击蓄力·40%]":
+        return _batch1_plugin(text, plugin_id, origin, source,
+                              "辅助超杀不做目标选择或伤害结算；出手前给己阵所有存活精灵各一份40%暴击蓄力（待验证）",
+                              [{"when": "出手前", "if": _batch1_skill_condition(source, skill_id),
+                                "target": "己阵全体", "do": [
+                                    {"effect": "加状态", "name": "暴击蓄力", "charges": 1,
+                                     "tags": ["灵初", "正面"], "params": {"value": 0.4}}]}])
+    return None
+
+
 def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
     """翻译子句并附上本批明确忽略的状态说明。"""
+    special = _translate_batch1_clause(clause, source, plugin_id, origin, skill_id)
+    if special is not None:
+        return special
     plugin = _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers)
     if (plugin is not None and "[集中·全体]" in clause
             and "自身生命值低于生命值上限的50%时移除" in clause):

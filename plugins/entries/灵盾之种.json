@@ -1,0 +1,10 @@
+{
+  "id": "词条:灵盾之种",
+  "name": "灵盾之种",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "灵盾之种"},
+  "activate_on_gain": true,
+  "note": "持有者受击后令攻击者获得50万灵盾并消耗一份；用受击后事件结算（待验证）",
+  "triggers": [{"when": "受击后", "if": {"target.is_owner": true, "owner.status": "灵盾之种"},
+    "target": "行动者", "do": [{"effect": "结算灵盾之种"}]}]
+}

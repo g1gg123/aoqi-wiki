@@ -180,6 +180,8 @@ class Engine(object):
         self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
         self.current_targets = []                 # 当前出手的目标 uid（含出手前钩子）
         self.current_target_count = 0             # 本次出手的实际受击目标数量（重放时可取战报值）
+        self.current_action_critical = False       # 本次完整出手是否至少触发一次暴击
+        self.team_round_effects = []               # 独立计数的阵营回合末效果实例
         self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
         self.current_restrained_multiplier = 0.0  # 本次出手全部克制攻击段的倍率合计
         self.reported_conditions = set()          # 已经报过「不支持」的（条件, 单位），避免重复刷屏
@@ -428,6 +430,15 @@ class Engine(object):
         for u in self.units.values():
             if not u.alive:
                 continue
+            vigour_supplies = self.statuses.get_all(u.uid, "气势补给")
+            for supply in vigour_supplies:
+                amount = supply.params.get("value", 0)
+                if "rate" in supply.params:
+                    amount = math.floor(self.rules["ult_threshold"] * supply.params["rate"])
+                if amount:
+                    self.change_vigour(u.uid, amount, "气势补给")
+            if vigour_supplies:
+                self.remove_status(u.uid, "气势补给", "气势补给")
             supplies = self.statuses.get_all(u.uid, "生命补给")
             if not supplies:
                 continue
@@ -468,6 +479,13 @@ class Engine(object):
         self.team_turns[side] += 1
         self.fire("完整回合结束", event_team=side)
         self.fire("完整回合结束后", event_team=side)
+        for item in list(self.team_round_effects):
+            if item["team"] != side:
+                continue
+            self.change_resource(side, item["resource"], item["value"], item["source"])
+            item["turns"] -= 1
+            if item["turns"] <= 0:
+                self.team_round_effects.remove(item)
         if self.psychic_report_callback is not None:
             self.psychic_report_callback(side)
         self.complete_turns += 1
@@ -687,6 +705,32 @@ class Engine(object):
     def pick_targets(self, u, skill, count, report=True, exclude=()):
         """按单体技能原有选目标规则逐个补选不同的存活敌方。"""
         rule = skill.get("target_rule") or {}
+        if rule.get("kind") == "各横排首位":
+            excluded = set(exclude or ())
+            picked = []
+            enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
+                       if enemy.team != u.team and enemy.alive]
+            focus = {}
+            for uid, slot in enemies:
+                for name in self.statuses.names(uid):
+                    if name.startswith("集中"):
+                        scope = name.partition("·")[2]
+                        focus[uid] = scope if scope in ("横向", "纵向") else "全体"
+            hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
+            for row in range(3):
+                candidates = [enemy for enemy in enemies if enemy[1] % 3 == row
+                              and enemy[0] not in hidden and enemy[0] not in excluded]
+                if not candidates:
+                    continue
+                front = min(candidates, key=lambda enemy: (enemy[1] // 3, enemy[0]))
+                available = [enemy for enemy in enemies if enemy[0] not in excluded]
+                target = pick_with_status(u.slot, available, focus, hidden, base_uid=front[0])
+                if target is not None:
+                    picked.append(target)
+                    excluded.add(target)
+                    if len(picked) >= count:
+                        break
+            return picked
         if rule.get("kind") in ("纵列", "横排"):
             first = self.pick_target(u, skill, report=report, exclude=exclude)
             if first is None:
@@ -708,6 +752,15 @@ class Engine(object):
                 break
             picked.append(target)
         return picked
+
+    def _settle_borrowed_crit(self, unit):
+        """完成金玉团子的借用暴击清算；没暴击时借入数值从行动者身上消失。"""
+        amount = self.counter(unit.uid, "金玉借出暴击率")
+        if amount <= 0:
+            return
+        if not self.current_action_critical:
+            self.add_bonus(unit.uid, "暴击率", -amount, "flat", "金玉团子")
+        self.add_counter(unit.uid, "金玉借出暴击率", -amount, "金玉团子")
 
     def skill_for(self, u, kind):
         """本次出手用的技能：「变身为契约精灵」期间用契约精灵的同类技能（极 7532，待验证），否则用自己的。"""
@@ -801,6 +854,9 @@ class Engine(object):
             self.round_element_ults[(u.team, u.element)] += 1
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour,
                     "from_queue": from_queue, "extra": extra})
+        if skill.get("no_attack"):
+            # 战报可能带有辅助出手的目标字段；这类技能只发辅助效果，不进入任何伤害结算。
+            targets = []
         auto_targeting = targets is None
         if targets is None:
             if skill.get("no_attack"):           # 只辅助的形态技能（圣盾形态）：不选敌方目标、不造成伤害
@@ -814,6 +870,7 @@ class Engine(object):
         self.current_target_count = len(self.current_targets) if target_count is None else target_count
         target = self.units[targets[0]] if targets else None
         # 假定：出手前先选目标；若钩子改变目标的可选性（例如获得隐身），本次不重新选，待验证。
+        self.current_action_critical = False
         self.fire("出手前", actor=u, target=target)
         if auto_targeting and not skill.get("no_attack") and skill.get("count", 1) > 1:
             wide = self.statuses.get(u.uid, WIDE_ATTACK_STATUS)
@@ -832,7 +889,8 @@ class Engine(object):
         predicted = []
         if not u.alive and not servant_action:   # 出手前钩子里被打死：不结算气势、不触发「出手后」
             return predicted
-        self._consume_critical_charge(u)
+        if not skill.get("no_attack"):
+            self._consume_critical_charge(u)
         source = "技能 %s" % skill["id"]
         # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
         # 攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
@@ -860,6 +918,7 @@ class Engine(object):
                                              judgment=judgments[i] if judgments else None,
                                              applied_value=applied[i] if applied else None))
                 if not u.alive and not servant_action:
+                    self._settle_borrowed_crit(u)
                     return predicted
         finally:
             if targets and bonus is not None:
@@ -878,6 +937,7 @@ class Engine(object):
                     self.consume_status(u.uid, "连携储备", "连携储备")
                     self.grant_extra_action(u.uid, "连携", "连携储备")
             self._trigger_links(u)
+        self._settle_borrowed_crit(u)
         return predicted
 
     # ---- 额外出手与额外完整回合 ----
@@ -1595,6 +1655,8 @@ class Engine(object):
                      "dodged": False, "dodge_probability": dodge_probability,
                      "multiplier": multiplier,
                      "restraint": self.restraint_coef(a, t, report=False, raw=True)}
+        if event_hit["critical"]:
+            self.current_action_critical = True
         self._preserve_received_attack_status(target_uid, "免疫", power)
         self._preserve_received_attack_status(target_uid, "免伤",
                                               power or (event_hit["immune"] and not damage_nullified))
@@ -1755,6 +1817,17 @@ class Engine(object):
                     "source": source})
         if status.shared_key is not None and outcome != "immune":
             self.add_shared_status_holder(status.shared_key, uid)
+        entry_id = "词条:" + status.name
+        entry = self.plugin_registry.get(entry_id)
+        if outcome != "immune" and entry is not None and entry.get("activate_on_gain") and not any(
+                plugin["id"] == entry_id and owner_uid == uid
+                for plugin, _team, owner_uid, _params in self.bindings):
+            given = {key: status.params.get(key, value) for key, value in entry.get("params", {}).items()}
+            # 有些旧词条需要由另一个事件提供必需参数（如免疫剩余次数）；
+            # 参数未齐时不要在获得状态阶段提前绑定。
+            if all(value is not None for value in given.values()):
+                self.bindings.append((entry, self.units[uid].team, uid,
+                                      self._params(entry, given, "动态状态 %s" % status.name)))
         if status.name == "元素共鸣" and outcome != "immune":
             self._activate_status_entry(uid, status.name)
         if outcome != "immune" and is_no_action_status(status):
@@ -1809,8 +1882,23 @@ class Engine(object):
             for key in shared_keys:
                 self._forget_shared_status_holder(key, uid)
 
+    def remove_status_instance(self, uid, status, source):
+        """只移除一个指定状态实例，供各自计时的独立效果使用。"""
+        statuses = self.statuses._by_unit.get(uid, [])
+        if status not in statuses:
+            return False
+        statuses.remove(status)
+        self._emit({"type": "状态结束", "unit": uid, "name": status.name, "source": source})
+        if status.shared_key is not None:
+            self._forget_shared_status_holder(status.shared_key, uid)
+        return True
+
     def status_source(self, uid, name, source):
         return self.statuses.get_source(uid, name, source)
+
+    def has_status(self, uid, name):
+        """判断单位是否持有指定状态。"""
+        return self.statuses.has(uid, name)
 
     def counter(self, uid, name):
         return self.unit_counters[(uid, name)]

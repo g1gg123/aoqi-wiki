@@ -22,7 +22,7 @@ def pick_single(attacker_slot, enemies):
     return min(enemies, key=lambda e: (abs(row_of(e[1]) - r), row_of(e[1]), depth_of(e[1]), e[0]))[0]
 
 
-def pick_with_status(slot, enemies, focus, hidden):
+def pick_with_status(slot, enemies, focus, hidden, base_uid=None):
     """focus：带[集中]的单位。集合按「全体」处理；字典 {uid: 全体/横向/纵向} 时，
     横向只改写默认目标与持有者同一横排（slot % 3）的攻击，纵向只改写同一纵列（slot // 3）的攻击。"""
     visible = [enemy for enemy in enemies if enemy[0] not in hidden]
@@ -31,7 +31,8 @@ def pick_with_status(slot, enemies, focus, hidden):
     focused = [enemy for enemy in candidates if scopes.get(enemy[0]) == "全体"]
     if focused:
         return pick_single(slot, focused)
-    base = pick_single(slot, candidates)
+    base = base_uid if base_uid is not None and any(uid == base_uid for uid, _ in candidates) else (
+        pick_single(slot, candidates))
     if base is None:
         return None
     base_slot = next(s for uid, s in candidates if uid == base)
@@ -49,10 +50,18 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained)
     hidden = hidden or set()
     power = power or {}
     restrained = restrained or set()
+    kind = rule.get("kind") if isinstance(rule, dict) else None
+    if kind == "各横排首位":
+        for row in range(3):
+            candidates = [enemy for enemy in enemies
+                          if row_of(enemy[1]) == row and enemy[0] not in hidden]
+            if candidates:
+                front = min(candidates, key=lambda e: (depth_of(e[1]), e[0]))
+                return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=front[0])
+        return None
     base = pick_with_status(attacker_slot, enemies, focus, hidden)
     if base is None:
         return None
-    kind = rule.get("kind") if isinstance(rule, dict) else None
     base_slot = next(slot for uid, slot in enemies if uid == base)
     if kind == "横排最后":
         candidates = [enemy for enemy in enemies if row_of(enemy[1]) == row_of(base_slot)]

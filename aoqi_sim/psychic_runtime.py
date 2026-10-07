@@ -53,9 +53,22 @@ def register(api, psychic):
         if api.counter(api.owner_uid, mark) > 0:
             return
         api.add_counter(api.owner_uid, mark, 1, source)
+        leap = api.has_status(target.uid, "轮回跃境")
+        stop = api.has_status(target.uid, "轮回止境")
+        if leap or stop:
+            # 首次死亡收魂只发生一次；两种轮回状态同时持有时互相抵消，仍按基础2点结算。
+            api.remove_status(target.uid, "轮回跃境", source)
+            api.remove_status(target.uid, "轮回止境", source)
         for rule in rules:
             if rule["type"] == "首次死亡":
-                api.change_resource(api.team, "通灵之魂", rule["n"], source)
+                amount = rule["n"]
+                if amount == 2:
+                    if leap and not stop:
+                        amount = 4
+                    elif stop and not leap:
+                        amount = 0
+                if amount:
+                    api.change_resource(api.team, "通灵之魂", amount, source)
 
     def on_turn_end(api, ctx):
         if ctx["event_team"] != api.team:

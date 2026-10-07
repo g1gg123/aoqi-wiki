@@ -1,0 +1,11 @@
+{
+  "id": "词条:金玉团子",
+  "name": "金玉团子",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "金玉团子"},
+  "activate_on_gain": true,
+  "note": "己阵其他精灵每完整回合最多借用一次，转移至多20%当前暴击率；完整出手未暴击时借入值消失，暴击率转移细节待验证",
+  "triggers": [{"when": "出手前", "if": {"actor.side": "己阵", "actor.is_owner": false,
+      "owner.status": "金玉团子"}, "target": "自身", "limit": {"per_turn": 1},
+    "do": [{"effect": "借出暴击率", "max": 0.2}]}]
+}

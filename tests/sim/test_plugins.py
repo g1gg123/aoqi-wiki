@@ -266,6 +266,33 @@ def test_load_plugin_rejects_with_location(trigger, message):
     assert "测试文件" in str(e.value)
 
 
+def test_random_select_execute_validates_registered_and_dynamic_selectors():
+    nested = {"effect": "加状态", "name": "合成标记"}
+    static = {"effect": "随机选择执行", "selector": "自身", "effects": [nested]}
+    dynamic = dict(static, selector="目标同横排生命上限最低2位")
+    assert load_plugin(plugin(do=[static]))["triggers"][0]["do"][0]["selector"] == "自身"
+    assert load_plugin(plugin(do=[dynamic]))["triggers"][0]["do"][0]["selector"] == "目标同横排生命上限最低2位"
+    invalid = dict(static, selector="未知随机选择器")
+    with pytest.raises(PluginError, match="未知选择器"):
+        load_plugin(plugin(do=[invalid]))
+
+
+@pytest.mark.parametrize("crit,same_row,want_crit,want_same_row,expected", [
+    (False, False, False, False, True),
+    (True, False, False, False, False),
+    (False, True, False, False, False),
+    (True, True, True, True, True),
+])
+def test_boolean_event_and_owner_conditions_compare_true_and_false(
+        crit, same_row, want_crit, want_same_row, expected):
+    owner = U("0:1", 0, 0)
+    target = U("1:2", 1, 3 if same_row else 1)
+    condition = {"event.crit": want_crit, "owner.target_same_row": want_same_row}
+    load_plugin(plugin(**{"if": condition}))
+    context = {"owner": owner, "target": target, "event_hit": {"critical": crit}}
+    assert matches(condition, context) is expected
+
+
 def test_planned_effect_loads():
     p = load_plugin(plugin(do=[{"effect": "变身", "value": 1}]))
     assert p["triggers"][0]["do"][0]["effect"] == "变身"

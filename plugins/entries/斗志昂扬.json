@@ -3,9 +3,10 @@
   "name": "斗志昂扬",
   "status": "待验证",
   "source": {"kind": "官方词条", "name": "斗志昂扬"},
-  "note": "完整回合结束时赋予伤害提升20%与受伤降低10%；重复获得的叠层规则待验证，按同名状态刷新处理",
+  "activate_on_gain": true,
+  "note": "持有者每个己方或敌方完整回合结束时都获得一份永久伤害提升20%与受伤降低10%；同源叠加并按官方上限截断，持续时长由[斗志昂扬]状态控制（待验证）",
   "triggers": [
-    {"when": "完整回合结束后", "if": {"actor.is_owner": true}, "target": "自身", "do": [
+    {"when": "完整回合结束后", "if": {"owner.status": "斗志昂扬"}, "target": "自身", "do": [
       {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"], "max_stacks": 1,
        "params": {"value": 0.2}},
       {"effect": "加状态", "name": "受伤降低", "tags": ["灵初", "正面"], "max_stacks": 1,

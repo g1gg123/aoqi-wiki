@@ -1,0 +1,10 @@
+{
+  "id": "词条:天权圣令",
+  "name": "天权圣令",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "天权圣令"},
+  "activate_on_gain": true,
+  "note": "每份效果分别等待两个敌阵完整回合结束；持有灵盾时按契约职业给盾或连携，之后移除（待验证）",
+  "triggers": [{"when": "完整回合结束后", "if": {"event.side": "敌阵", "owner.status": "天权圣令"},
+    "target": "自身", "do": [{"effect": "触发天权圣令"}]}]
+}

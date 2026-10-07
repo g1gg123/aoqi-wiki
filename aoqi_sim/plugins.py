@@ -17,9 +17,13 @@ TIMINGS = ("开战", "大回合开始", "出手前", "攻击前", "受击", "受
            "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后")
 # 神属性（神草、神水、神火、神暗、神光、神灵、神无极），与 psychic.ELEMENTS 一致
 GOD_ELEMENTS = frozenset(("21", "22", "23", "24", "25", "26", "27"))
+# 用户 2026-10-07 确认：「神运或灵初终湮神」只指本体 raceId 7580，皮肤通过 base_race_id 匹配。
+TERMINAL_GOD_RACES = frozenset((7580,))
 ROUND_SKILL_COUNTER = "本大回合技能%d出手次数"   # 引擎每次出手按技能号累加，大回合开始清零
 _LOWEST_HEALTH_SELECTOR = re.compile(r"^己阵(存活)?生命值最低([1-9])位$")
 _ENEMY_BLOCK_POWER_SELECTOR = re.compile(r"^敌阵格挡之力最多([1-9])位$")
+_ROW_VIGOUR_SELECTOR = re.compile(r"^目标同横排气势最高([1-9])位$")
+_ROW_DEFENSE_SELECTOR = re.compile(r"^同横排双防最大值最低其他([1-9])位$")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "己阵神速", "己阵神攻",
              "自身神使", "敌阵站位最前1位", "敌阵站位最前1位所在横排",
              "己阵站位最前", "己阵事件目标以外随机3位", "敌阵随机4位",
@@ -42,7 +46,23 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "敌阵与自身同站位",
                      "攻击者同横排首位", "敌阵神通灵师", "身前相邻女性", "敌阵同横排双攻最高",
                      "目标同横排生命上限最低1位", "自身同横排生命值上限最高1位",
-                     "赋能目标", "敌阵下1位出手", "己阵同神属性")
+                     "赋能目标", "敌阵下1位出手", "己阵同神属性", "目标同纵列所有存活",
+                     "敌阵存活极限战斗力最低1位",
+                     "自身身后随机1位存活精灵",
+                     "己阵存活终湮神")
+SELECTORS = SELECTORS + tuple("目标同横排气势最高%d位" % n for n in range(1, 10)) + tuple(
+    "同横排双防最大值最低其他%d位" % n for n in range(1, 10))
+_DYNAMIC_SELECTORS = tuple(re.compile(pattern) for pattern in (
+    r"^己阵(存活)?生命值最低([1-9])位$", r"^敌阵生命值最低([1-9])位$",
+    r"^己阵生命值上限最高([1-9])位$", r"^目标同横排生命上限最低([1-9])位$"))
+
+
+def is_registered_selector(selector):
+    """检查插件可用的静态选择器和按数量展开的动态选择器。"""
+    return isinstance(selector, str) and (selector in SELECTORS or any(
+        pattern.fullmatch(selector) is not None
+        for pattern in (_ENEMY_BLOCK_POWER_SELECTOR, _ROW_VIGOUR_SELECTOR, _ROW_DEFENSE_SELECTOR)
+        + _DYNAMIC_SELECTORS))
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
               "owner_vs_actor.restrained", "owner_vs_actor.not_restrained", "event.multiplier_gte",
@@ -74,11 +94,13 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "team.god_elements_each_and_max_lte", "team.alive_god_element_kinds_gte",
               "event.vigour_before_gte", "event.status", "owner.tag", "owner.not_tag",
               "team.tagged_status_all", "owner.status_duration_left")
+CONDITIONS = CONDITIONS + ("owner.alive", "owner.hp_gt")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex", "no_status", "status_from_owner",
            "hp_rate_lte", "hp_rate_gt")
 STATUSES = ("文档确认", "实战验证", "待验证")
-_PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", "register", "requires")
+_PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", "register", "requires",
+                "activate_on_gain")
 _TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit", "allow_dead_owner", "pay")
 
 
@@ -98,6 +120,8 @@ def load_plugin(data, where="插件"):
         raise PluginError("%s：source 应为对象" % where)
     if "note" in data and not isinstance(data["note"], str):
         raise PluginError("%s：note 应为字符串" % where)
+    if "activate_on_gain" in data and not isinstance(data["activate_on_gain"], bool):
+        raise PluginError("%s：activate_on_gain 应为 true/false" % where)
     requires = data.get("requires", [])
     if not (isinstance(requires, list) and all(isinstance(pid, str) and pid for pid in requires)):
         raise PluginError("%s：requires 应为插件 ID 字符串列表" % where)
@@ -119,6 +143,8 @@ def load_plugin(data, where="插件"):
               "register": _check_register(data.get("register", []), "%s.register" % label),
               "triggers": [_check_trigger(t, "%s.triggers[%d]" % (label, n), params)
                            for n, t in enumerate(triggers)]}
+    if "activate_on_gain" in data:
+        result["activate_on_gain"] = data["activate_on_gain"]
     if "requires" in data:
         result["requires"] = list(requires)
     return result
@@ -393,8 +419,11 @@ def _check_trigger(t, where, declared=()):
                 and len(set(value["left"])) == len(value["left"])
                 and len(set(value["right"])) == len(value["right"])):
             raise PluginError("%s：条件 team.job_count_cmp 应为 {left: 职业列表, op: gte/lt, right: 职业列表}" % where)
-        if key in ("event.blocked", "event.crit", "owner.target_same_row") and value is not True:
-            raise PluginError("%s：条件 %s 只能写 true" % (where, key))
+        if key in ("event.blocked", "event.crit", "owner.target_same_row") and not isinstance(value, bool):
+            raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
+        if key == "owner.hp_gt" and not (
+                isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
+            raise PluginError("%s：条件 owner.hp_gt 应为非负数" % where)
     if "allow_dead_owner" in t and not isinstance(t["allow_dead_owner"], bool):
         raise PluginError("%s：allow_dead_owner 应为 true/false" % where)
     pay = t.get("pay")
@@ -405,8 +434,7 @@ def _check_trigger(t, where, declared=()):
             and pay["value"] >= 1):
         raise PluginError("%s：pay 应为 {kind: 强化之力, value: 正整数}" % where)
     target = t.get("target")
-    if (target is not None and target not in SELECTORS
-            and (not isinstance(target, str) or _ENEMY_BLOCK_POWER_SELECTOR.fullmatch(target) is None)):
+    if target is not None and not is_registered_selector(target):
         raise PluginError("%s：未知选择器 %r" % (where, target))
     filt = t.get("filter", {})
     for key, value in filt.items():
@@ -501,11 +529,11 @@ def matches(cond, ctx, report_unsupported=None):
                 return False
             continue
         if key == "event.blocked":
-            if not (ctx.get("event_hit") or {}).get("block"):
+            if bool((ctx.get("event_hit") or {}).get("block")) != want:
                 return False
             continue
         if key == "event.crit":
-            if not (ctx.get("event_hit") or {}).get("critical"):
+            if bool((ctx.get("event_hit") or {}).get("critical")) != want:
                 return False
             continue
         if key == "event.dodged":
@@ -691,6 +719,16 @@ def matches(cond, ctx, report_unsupported=None):
             if (counters.get((owner.uid, "本场出手次数"), 0) == 1) != want:
                 return False
             continue
+        if key == "owner.alive":
+            owner = ctx.get("owner")
+            if owner is None or bool(owner.alive) != want:
+                return False
+            continue
+        if key == "owner.hp_gt":
+            owner = ctx.get("owner")
+            if owner is None or owner.hp <= want:
+                return False
+            continue
         if key == "team.job_count_cmp":
             units = ctx.get("units") or {}
             roster = [u for u in units.values()
@@ -704,7 +742,8 @@ def matches(cond, ctx, report_unsupported=None):
             continue
         if key == "owner.target_same_row":
             owner, target = ctx.get("owner"), ctx.get("target")
-            if owner is None or target is None or owner.slot % 3 != target.slot % 3:
+            same_row = owner is not None and target is not None and owner.slot % 3 == target.slot % 3
+            if same_row != want:
                 return False
             continue
         if key == "team.resource_between":
@@ -1271,6 +1310,43 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.team == owner.team and u.slot % 3 == owner.slot % 3
              and u.slot // 3 > owner.slot // 3), key=lambda u: (u.slot, u.uid))
+    elif selector == "自身身后随机1位存活精灵":
+        owner = ctx.get("owner")
+        candidates = [] if owner is None else sorted(
+            (u for u in units.values() if u.team == owner.team and u.alive
+             and u.slot % 3 == owner.slot % 3 and u.slot // 3 > owner.slot // 3),
+            key=lambda u: (u.slot, u.uid))
+        engine = ctx.get("engine")
+        picked = [engine.judge.rng.choice(candidates)] if candidates and engine is not None else []
+    elif selector == "己阵存活终湮神":
+        picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive
+                         and _race_ids(u) & TERMINAL_GOD_RACES), key=lambda u: (u.slot, u.uid))
+    elif selector == "目标同纵列所有存活":
+        target = ctx.get("target")
+        picked = [] if target is None else sorted(
+            (u for u in units.values() if u.team != ctx["team"] and u.alive
+             and u.slot % 3 == target.slot % 3), key=lambda u: (u.slot, u.uid))
+    elif _ROW_VIGOUR_SELECTOR.fullmatch(selector):
+        target = ctx.get("target")
+        count = int(_ROW_VIGOUR_SELECTOR.fullmatch(selector).group(1))
+        candidates = [] if target is None else [u for u in units.values()
+                                                if u.team == target.team and u.alive
+                                                and u.slot % 3 == target.slot % 3]
+        picked = sorted(candidates, key=lambda u: (-u.vigour, u.slot, u.uid))[:count]
+    elif _ROW_DEFENSE_SELECTOR.fullmatch(selector):
+        owner = ctx.get("owner")
+        count = int(_ROW_DEFENSE_SELECTOR.fullmatch(selector).group(1))
+        candidates = [] if owner is None else [u for u in units.values()
+                                               if u.team == owner.team and u.alive and u.uid != owner.uid
+                                               and u.slot % 3 == owner.slot % 3]
+        def double_defense(unit):
+            return max(unit.stat("超物防") or 0, unit.stat("超魔防") or 0)
+        picked = sorted(candidates, key=lambda u: (double_defense(u), u.slot, u.uid))[:count]
+    elif selector == "敌阵存活极限战斗力最低1位":
+        candidates = [u for u in units.values() if u.team != ctx["team"] and u.alive
+                      and isinstance(u.spec.get("power_max"), (int, float))
+                      and not isinstance(u.spec.get("power_max"), bool)]
+        picked = sorted(candidates, key=lambda u: (u.spec["power_max"], u.slot, u.uid))[:1]
     elif selector in ("己阵各横排首位", "己阵各横排末位"):
         owner = ctx.get("owner")
         picked = []

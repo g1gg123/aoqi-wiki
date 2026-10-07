@@ -1,0 +1,23 @@
+{
+  "id": "词条:苍芜灵力",
+  "name": "苍芜灵力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "苍芜灵力"},
+  "activate_on_gain": true,
+  "note": "累计受击倍率百分数达到600、持有者存活时触发；包括闪避与免疫，每次触发后累计清零且不保留超出部分。奖励目标从身后存活精灵随机选，强化之力不足220时仅不获得回气储备，其他奖励仍发放（待验证）",
+  "triggers": [{"when": "受击后", "if": {"target.is_owner": true, "owner.alive": true,
+      "owner.status": "苍芜灵力"}, "target": "自身", "do": [
+    {"effect": "累计伤害触发", "counter": "苍芜累计", "threshold": 600, "max_triggers": 9999,
+      "reset_excess": true,
+      "effects": [
+        {"effect": "随机选择执行", "selector": "自身身后随机1位存活精灵", "effects": [
+          {"effect": "付费后执行", "kind": "强化之力", "value": 220, "effects": [
+            {"effect": "加状态", "name": "回气储备", "tags": ["灵初", "正面"], "charges": 1}
+          ]},
+          {"effect": "额外出手", "kind": "连携"},
+          {"effect": "加状态", "name": "生命补给", "params": {"value": 1000000}}
+        ]},
+        {"effect": "消耗状态", "name": "苍芜灵力"}
+      ]}
+  ]}]
+}

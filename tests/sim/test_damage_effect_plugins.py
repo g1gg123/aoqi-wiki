@@ -47,6 +47,7 @@ def test_douzhiyang_entry_grants_both_modifiers_at_allied_turn_end():
     engine = _engine([owner, make_unit(1, 2, 0)])
     engine.begin()
     actor = engine.units["0:1"]
+    engine.add_status(actor.uid, Status("斗志昂扬", "测试"), "测试")
     engine.fire("完整回合结束后", actor=actor)
     assert actor.mod("伤害提升") == pytest.approx(0.2)
     assert actor.mod("受伤减少") == pytest.approx(0.1)
@@ -214,7 +215,8 @@ def test_official_clause_coverage_count_matches_reported_unmodeled_count():
     # 28 → 27：登记[灵力迷惑]后覆盖弥梦离；27 → 22：前序通用规则覆盖5条。
     # 22 → 17：本批通用规则在覆盖集中再整句覆盖5条；其余新增句式由合成原文测试覆盖。
     # 17 → 16：新增梦之队插件完整覆盖哆啦的[幻梦成真]获得后效果。
-    assert unmodeled == 16
+    # 16→15：本批次为泰德新增的整句翻译覆盖了原来未建模的一条图鉴子句。
+    assert unmodeled == 15
 
 
 def test_enemy_same_row_condition_grants_damage_modifiers():

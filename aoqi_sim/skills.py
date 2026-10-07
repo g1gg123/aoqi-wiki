@@ -6,6 +6,7 @@ _ATTACK = re.compile(r"攻击(\d+)位精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤
 # 带选目标规则的单体攻击；括号里的说明不属于攻击骨架，留给后续子句处理。
 _TARGET_RULE_ATTACK = re.compile(
     r"(?P<phrase>(?:攻击目标所在横排最后(?P<last_count>\d+)位精灵"
+    r"|攻击各横排最靠前的敌人"
     r"|(?:优先)?攻击敌阵极限战斗力(?P<power_kind>最高|最低)(?:的)?(?P<power_count>\d+)位精灵"
     r"|攻击目标身后且相邻(?P<behind_count>\d+)位精灵"
     r"|优先攻击带有隐身状态的精灵"
@@ -54,6 +55,12 @@ def parse_skill(desc):
     text = desc or ""
     attack, clauses = None, []
     for seg in split_clauses(text):
+        if attack is None and re.match(r"^辅助己阵所有精灵，", seg):
+            attack = {"count": 1, "phrase": "辅助己阵所有精灵", "multiplier": 0.0,
+                      "damage_word": "攻击伤害", "target_rule": {"kind": "辅助己阵所有"},
+                      "no_attack": True}
+            clauses.append(seg)
+            continue
         first_rest = _ATTACK_FIRST_REST.search(seg) if attack is None else None
         if first_rest is not None:
             # 首位目标用 multiplier，其他目标用 rest_multiplier（Engine._execute 按目标顺序取）
@@ -73,6 +80,8 @@ def parse_skill(desc):
         if rule_attack is not None:
             if rule_attack.group("last_count") is not None:
                 count, rule_kind = int(rule_attack.group("last_count")), "横排最后"
+            elif rule_attack.group("phrase") == "攻击各横排最靠前的敌人":
+                count, rule_kind = 3, "各横排首位"
             elif rule_attack.group("power_count") is not None:
                 count = int(rule_attack.group("power_count"))
                 rule_kind = "战力最高" if rule_attack.group("power_kind") == "最高" else "战力最低"
