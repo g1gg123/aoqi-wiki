@@ -169,11 +169,14 @@ def test_strategic_dodge_is_suppressed_without_resource_but_active_with_resource
 def test_begin_turn_spends_max_of_400_or_half_current_with_zero_floor():
     engine = make_engine(resources={"0": {"闪避灵力": {"value": 1000}}, "1": {}})
 
+    # 只在换边时扣：每次己方回合前插一个对方回合（trial-28～31 口径）
     engine.begin_turn(0)
     assert engine.resources[0]["闪避灵力"]["value"] == 500
     engine.resources[0]["闪避灵力"]["value"] = 600
+    engine.begin_turn(1)
     engine.begin_turn(0)
     assert engine.resources[0]["闪避灵力"]["value"] == 200
+    engine.begin_turn(1)
     engine.begin_turn(0)
     assert engine.resources[0]["闪避灵力"]["value"] == 0
 

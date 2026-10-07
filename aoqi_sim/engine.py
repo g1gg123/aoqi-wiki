@@ -161,6 +161,7 @@ class Engine(object):
         self.crit_threshold_units = set()
         self.complete_turns = 0                   # 双方完整回合合计
         self.team_turns = {0: 0, 1: 0}            # 各阵营自己的完整回合数
+        self.last_turn_side = None                 # 上一个开始完整回合的阵营（闪避灵力只在换边时扣）
         self.round_element_ults = defaultdict(int)  # (阵营, 属性) → 本大回合超杀次数（大回合开始清零）
         self._in_start = False                    # 正在执行开战钩子（见 _snapshot_hold）
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
@@ -462,12 +463,14 @@ class Engine(object):
         self.turn_actors[side].clear()
 
     def begin_turn(self, side, uid=None):
-        """常规完整回合开始前按规则消耗闪避灵力；为零时不生成无意义的资源事件。
+        """一方完整回合开始前：只在从对方切换到这一方时消耗闪避灵力（己阵连续的完整回合，含额外完整回合、
+        契约精灵的回合，不再重复扣）；为零时不生成无意义的资源事件。
 
-        契约精灵单独出手的完整回合不扣（试用 trial-30：月影王带契约冥皇时，冥皇回合扣则 47 处不符、不扣则 0 处，
-        以玩家层 buff 200141「通用-闪避灵力」挂上/移除时刻为准）。"""
-        if uid is not None and ((self.units[uid].spec.get("relation") or {}).get("kind") in CONTRACT_KINDS):
+        依据：以战报玩家层 buff 200141「通用-闪避灵力」挂上/移除时刻为准，试用 trial-28～31 七场里
+        「换边才扣」6 场 0 处不符、1 场 5 处；「每个常规完整回合都扣」在无契约版一场 46 处不符。"""
+        if side == self.last_turn_side:
             return
+        self.last_turn_side = side
         value = self.resources.get(side, {}).get("闪避灵力", {}).get("value", 0)
         if value > 0:
             cost = max(400, math.floor(value * 0.5))
@@ -565,8 +568,7 @@ class Engine(object):
             if side is None:
                 break
             self.turn = self.queue.turns[side]
-            if not self.queue.extra:
-                self.begin_turn(side, uid)
+            self.begin_turn(side, uid)
             u = self.units[uid]
             if u.alive and not self._skip_action(uid):
                 self._act(u, from_queue=not self.queue.extra)

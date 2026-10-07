@@ -547,8 +547,7 @@ def replay(battle_input, battle, plugins, handlers=None):
             if isinstance(turn, int):
                 eng.queue.turns[team] = turn
             eng.turn = turn if isinstance(turn, int) else eng.turn
-            if not extra_turn_first:
-                eng.begin_turn(team, actor if actor in eng.units else None)
+            eng.begin_turn(team, actor if actor in eng.units else None)
             if eng.queue.immediate:
                 eng.queue.immediate.clear()
         elif turn != turns.get(team):
@@ -566,8 +565,7 @@ def replay(battle_input, battle, plugins, handlers=None):
             if isinstance(turn, int):
                 eng.queue.turns[team] = turn
             eng.turn = turn if isinstance(turn, int) else eng.turn
-            if not extra_turn_first:
-                eng.begin_turn(team, actor if actor in eng.units else None)
+            eng.begin_turn(team, actor if actor in eng.units else None)
         _close_shield_window(eng, window, checks["shield"])
         window = None
         # 与灵盾同口径：战报把完整回合结束的变化记在结束该回合的那条记录里，引擎在处理下一条记录时才触发回合末，

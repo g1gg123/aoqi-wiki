@@ -104,16 +104,18 @@ def test_replay_psychic_revives_dead_owner_before_syncing_representer_hp():
                    for event in out["log"])
     assert by_key(out)["psychic_trigger"]["differences"] == []
     assert next(event for event in out["log"] if event.get("type") == "通灵")["unit"] == "0:1"
-    assert not any(event.get("type") == "阵营资源" and event.get("team") == 0
-                   and event.get("resource") == "闪避灵力" for event in out["log"])
+    # 闪避灵力的扣减改为「换边才扣」（不再区分额外完整回合），不在本测试检查
 
-def test_contract_unit_turn_does_not_spend_dodge_resource():
-    """契约精灵单独出手的完整回合不扣闪避灵力（试用 trial-30 月影王带契约冥皇）。"""
+def test_dodge_resource_only_spent_when_turn_passes_to_side():
+    """己阵连续的完整回合（含契约精灵、额外完整回合）只在第一次扣；中间轮到对方后再扣（trial-28～31）。"""
     owner = make_unit(0, 1, 0)
     contract = make_unit(0, 3, 1, relation={"kind": "契约", "owner": "0:1"})
     engine = Engine(make_input([owner, contract, make_unit(1, 2, 0, hp=10 ** 7)],
                                resources={"0": {"闪避灵力": {"value": 1000}}, "1": {}}), {})
-    engine.begin_turn(0, "0:3")
-    assert engine.resources[0]["闪避灵力"]["value"] == 1000
     engine.begin_turn(0, "0:1")
     assert engine.resources[0]["闪避灵力"]["value"] == 500
+    engine.begin_turn(0, "0:3")
+    assert engine.resources[0]["闪避灵力"]["value"] == 500
+    engine.begin_turn(1, "1:2")
+    engine.begin_turn(0, "0:3")
+    assert engine.resources[0]["闪避灵力"]["value"] == 100

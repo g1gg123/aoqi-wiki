@@ -22,3 +22,6 @@ for tag in ("qycy", "wzmm"):
 for tag in ("yyw+fns-vs-wzmm", "yyw+fns+ng-vs-wzmm"):
     CASES.append(("trial-30-" + tag, "output/sim/trial-30/in-%s.json" % tag,
                   "output/battle/trial-30-%s/battle-inspection.json" % tag, 1))
+# trial-31：末炎 + 法纳斯 + 月影王（不带契约）+ 弥梦离，对白板 + 王者；确认[闪避灵力]「换边才扣」
+CASES.append(("trial-31-nocontract", "output/sim/trial-31/in-nocontract.json",
+              "output/battle/trial-31-nocontract/battle-inspection.json", 1))
