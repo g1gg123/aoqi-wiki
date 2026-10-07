@@ -112,9 +112,9 @@ def _hit_flags(target):
 
 
 def _reported_dodge(target):
-    """isse 真、ishit 假、isIm 假 = 被闪避（只认受击精灵）。"""
-    isse, ishit, immune = _hit_flags(target)
-    return target.get("kind", "fighter") == "fighter" and isse is True and ishit is False and immune is False
+    """isse 真且 ishit 假记为闪避，免疫目标也可能同时闪避。"""
+    isse, ishit, _immune = _hit_flags(target)
+    return target.get("kind", "fighter") == "fighter" and isse is True and ishit is False
 
 
 def _hits(rec, eng, diagnostics, where):
@@ -124,8 +124,9 @@ def _hits(rec, eng, diagnostics, where):
             continue
         tn = (t.get("raw") or {}).get("tn") or {}
         has_damage = "att_hps" in tn or "att_shps" in tn
+        isse, ishit, immune = _hit_flags(t)
         dodged = _reported_dodge(t)
-        if not has_damage and not dodged:
+        if isse is not True or not (has_damage or ishit is False or immune is True):
             continue
         uid = _uid(t["team_id"], t["fighter_id"])
         if uid not in eng.units:
@@ -133,15 +134,22 @@ def _hits(rec, eng, diagnostics, where):
             continue
         hp_damage = _num_parts(tn.get("att_hps"))
         shield_damage = _num_parts(tn.get("att_shps"))
-        count = 1 if dodged and not has_damage else max(len(hp_damage), len(shield_damage))
-        if dodged and not has_damage:
-            diagnostics.append("%s：目标 %s 的闪避未提供伤害段，按1段处理（多段段数未知）" % (where, uid))
+        count = 1 if not has_damage else max(len(hp_damage), len(shield_damage))
+        if not has_damage:
+            if dodged and immune is True:
+                reason = "免疫且闪避"
+            elif dodged:
+                reason = "闪避"
+            else:
+                reason = "免疫"
+            diagnostics.append("%s：目标 %s 的%s未提供伤害段，按1段处理（多段段数未知）" % (
+                where, uid, reason))
         killed = _num(tn.get("ahp")) == 0
         segments = []
         for i in range(count):
             hp_value = hp_damage[i] if i < len(hp_damage) else 0
             shield_value = shield_damage[i] if i < len(shield_damage) else 0
-            segments.append({"value": 0 if dodged and not has_damage else int(round(-(hp_value + shield_value))),
+            segments.append({"value": 0 if not has_damage else int(round(-(hp_value + shield_value))),
                              "critical": bool(t.get("critical")), "block": bool(t.get("block")),
                              "dodge": bool(dodged and not has_damage),
                              "immune_reported": _hit_flags(t)[2] if isinstance(_hit_flags(t)[2], bool) else None,
@@ -405,7 +413,7 @@ def replay(battle_input, battle, plugins, handlers=None):
     def observe_immune(actor, target, event_hit, expected, skill_id, segment):
         check = checks["immune"]
         immune_observed_segments.append((target.uid, segment))
-        if event_hit.get("dodged"):
+        if event_hit.get("dodged") and not event_hit.get("immune"):
             check.skip("闪避")
             return
         if expected is None:

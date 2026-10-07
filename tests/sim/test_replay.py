@@ -12,7 +12,9 @@ from tests.sim.simbuild import make_input, make_unit
 def rec(index, actor, skill, hits=(), rnd=1, turn=1, regular=True, queues=None, avg=100, ahp=None):
     """一条精灵出手。hits：[((队, 单位), 伤害, 受击后生命)]；queues：出手后队列 {队: [单位 id]}。"""
     targets = [{"kind": "fighter", "team_id": t, "fighter_id": f, "critical": False, "block": False,
-                "raw": {"tn": {"att_hps": str(-v), "att_shps": "0", "ahp": hp}}} for (t, f), v, hp in hits]
+                "raw": {"isse": True, "ishit": True, "isIm": False,
+                        "tn": {"att_hps": str(-v), "att_shps": "0", "ahp": hp}}}
+               for (t, f), v, hp in hits]
     qa = None
     if queues is not None:
         qa = [{"side": "left", "team_id": 0, "fighter_ids": list(queues.get(0, []))},
@@ -197,7 +199,7 @@ def test_multisegment_damage_sums_each_report_value():
 def _truncated_record(tn):
     r = rec(1, (0, 1), 101)
     r["targets"] = [{"kind": "fighter", "team_id": 1, "fighter_id": 2, "critical": False, "block": False,
-                     "raw": {"tn": tn}}]
+                     "raw": {"isse": True, "ishit": True, "isIm": False, "tn": tn}}]
     return r
 
 

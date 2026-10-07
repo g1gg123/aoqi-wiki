@@ -279,7 +279,7 @@ def _hit_matches(event, hit):
     if event == "免疫":
         return bool(hit.get("immune"))
     if event == "闪避":
-        return bool(hit.get("dodge"))
+        return bool(hit.get("dodged"))
     return False
 
 

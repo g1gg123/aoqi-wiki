@@ -1289,6 +1289,19 @@ class Engine(object):
         if self.execute_target_stack:
             self.execute_target_stack[-1].add(target_uid)
         power = self.statuses.has(actor_uid, "终湮灵力")
+        immune = False
+        if multiplier is not None:
+            # 免疫之力先于闪避结算；格挡之力够「倍率×200」时换取本段免疫。
+            immune_cost = round(multiplier * 200)
+            if (not power and self.statuses.has(target_uid, "免疫之力")
+                    and self.counter(target_uid, "格挡之力") >= immune_cost):
+                immune = True
+                self.add_counter(target_uid, "格挡之力", -immune_cost, "免疫之力")
+                self.add_status(target_uid, Status("免疫", "免疫之力", tags=("正面",),
+                                                  duration={"unit": "受击", "left": 1}), "免疫之力")
+                self._emit({"type": "效果", "effect": "免疫之力", "unit": target_uid,
+                            "cost": immune_cost, "source": "免疫之力"})
+        immune_active = not power and self.statuses.has(target_uid, "免疫")
         dodge_bonus = self._dodge_bonus(t)
         dodge_context = self.strike_context(a, t)
         saved_mods = (a.active_mods, t.active_mods)
@@ -1315,12 +1328,18 @@ class Engine(object):
         finally:
             a.active_mods, t.active_mods = saved_mods
         if j is not None and j.get("dodge"):
-            # 闪避发生在免疫兑换与格挡之前：只递减受击时限并触发受击钩子，不生成伤害事件。
+            # 免疫已先结算；闪避仍独立成立，可与免疫同时记录，且不生成伤害事件。
             j["critical"] = j["block"] = False
-            event_hit = {"critical": False, "block": False, "immune": False,
-                         "damage_nullified": False, "dodged": True,
+            dodge_immune = bool(immune or immune_active)
+            damage_nullified = bool(not power and not dodge_immune
+                                    and self.statuses.has(target_uid, "免伤"))
+            event_hit = {"critical": False, "block": False, "immune": dodge_immune,
+                         "damage_nullified": damage_nullified, "dodged": True,
                          "multiplier": multiplier, "dodge_probability": dodge_probability,
                          "restraint": self.restraint_coef(a, t, report=False, raw=True)}
+            self._preserve_received_attack_status(target_uid, "免疫", power)
+            self._preserve_received_attack_status(
+                target_uid, "免伤", power or (dodge_immune and not damage_nullified))
             if self.immune_observer is not None:
                 expected = judgment.get("immune_reported") if judgment is not None else None
                 segment = judgment.get("segment_index") if judgment is not None else None
@@ -1331,7 +1350,8 @@ class Engine(object):
                 self.change_resource(t.team, "闪避灵力", -multiplier * 100, "闪避")
             self.fire("受击", actor=a, target=t, event_hit=event_hit)
             hp_before = t.hp
-            preserve = ("免疫", "免伤") if power else ()
+            preserve = (("免疫", "免伤") if power else
+                        (("免伤",) if dodge_immune and not damage_nullified else ()))
             self._tick(target_uid, "受击", preserve=preserve)
             self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
             self.fire("受击后", actor=a, target=t, event_damage=0, event_hit=event_hit,
@@ -1343,7 +1363,6 @@ class Engine(object):
         if (not no_block and self.statuses.has(actor_uid, "次元锋刃")
                 and base_job(t.spec.get("job")) in ("神速", "神攻")):
             no_block = True                      # [次元锋刃]：攻击神速、神攻精灵时不会触发格挡（御界次元·龙尊 6645）
-        immune = False
         immune_clear = False
         damage_nullified = False
         unscaled_value = None
@@ -1356,18 +1375,6 @@ class Engine(object):
         else:
             value, notes, kind, j, ran, components = self._predict(
                 a, t, multiplier, source, judgment, decision=j, dodge_bonus=dodge_bonus, skip_dodge=power)
-            # 免疫之力：格挡之力够「倍率×200」时优先消耗换本段免疫（不论攻击者有没有[无视格挡]），不够才看能否格挡。
-            # 精灵试用：白骑士 300% 打玄皇（1748 点）超杀与连击都是免疫、没有格挡。刷关战报里女帝只出现格挡、
-            # 从未免疫，可能是点数只够格挡（倍率×100）不够免疫，未核实。[终湮灵力]无视免疫，不触发。
-            immune_cost = round(multiplier * 200)
-            if (not power and self.statuses.has(target_uid, "免疫之力")
-                    and self.counter(target_uid, "格挡之力") >= immune_cost):
-                immune = True
-                self.add_counter(target_uid, "格挡之力", -immune_cost, "免疫之力")
-                self.add_status(target_uid, Status("免疫", "免疫之力", tags=("正面",),
-                                                  duration={"unit": "受击", "left": 1}), "免疫之力")
-                self._emit({"type": "效果", "effect": "免疫之力", "unit": target_uid,
-                            "cost": immune_cost, "source": "免疫之力"})
             if no_block and j is not None and not j["injected"]:
                 j["block"] = False
             fixed = self.statuses.get_all(actor_uid, "固伤提升")

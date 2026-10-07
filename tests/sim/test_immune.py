@@ -81,6 +81,52 @@ def test_immune_takes_precedence_over_damage_nullification():
     assert list(shared_pool_values(engine).values()) == [2]
 
 
+def test_immunity_and_dodge_can_both_apply_and_consume_the_immunity():
+    target_spec = make_unit(1, 2, 0)
+    target_spec["psychic"] = {"skill_id": 800001, "spec": {
+        "rules": [
+            {"type": "伤害累计", "side": "受击", "event": "免疫", "per": 2.0, "n": 1},
+            {"type": "伤害累计", "side": "受击", "event": "闪避", "per": 2.0, "n": 2}],
+        "trigger": {"kind": "period", "turns": 99},
+        "effect": {"clear": [], "shield": {"rate": 0}, "revive": {"rate": 0}}}}
+    engine = make_engine([make_unit(0, 1, 0), target_spec],
+                         resources={"0": {}, "1": {"闪避灵力": {"value": 500}}})
+    actor, target = engine.units["0:1"], engine.units["1:2"]
+    engine.add_status(target.uid, Status("免疫", "测试", tags=("正面",),
+                                         duration={"unit": "受击", "left": 1}), "测试")
+    seen = []
+    engine.immune_observer = lambda a, t, hit, expected, skill, segment: seen.append(dict(hit))
+    hp, shield = target.hp, target.shield
+
+    result = engine.strike(actor.uid, target.uid, 2.0, "测试", judgment={
+        "critical": True, "block": True, "dodge": True}, applied_value=0)
+
+    assert result == 0
+    assert (target.hp, target.shield) == (hp, shield)
+    assert seen[0]["immune"] is True and seen[0]["dodged"] is True
+    assert not engine.statuses.has(target.uid, "免疫")
+    assert engine.resources[1]["闪避灵力"]["value"] == 300
+    assert engine.resources[1]["通灵之魂"]["value"] == 3
+    assert any(e.get("effect") == "闪避" and e.get("unit") == target.uid for e in engine.log)
+
+
+def test_immunity_power_exchange_happens_before_an_injected_dodge():
+    engine = make_engine(resources={"0": {}, "1": {"闪避灵力": {"value": 500}}})
+    actor, target = engine.units["0:1"], engine.units["1:2"]
+    engine.add_status(target.uid, Status("免疫之力", "测试", tags=("正面",)), "测试")
+    engine.add_counter(target.uid, "格挡之力", 500, "测试")
+    seen = []
+    engine.immune_observer = lambda a, t, hit, expected, skill, segment: seen.append(dict(hit))
+
+    engine.strike(actor.uid, target.uid, 2.0, "测试", judgment={
+        "critical": False, "block": False, "dodge": True}, applied_value=0)
+
+    assert engine.counter(target.uid, "格挡之力") == 100
+    assert seen[0]["immune"] is True and seen[0]["dodged"] is True
+    assert not engine.statuses.has(target.uid, "免疫")
+    assert engine.resources[1]["闪避灵力"]["value"] == 300
+
+
 def test_terminal_power_ignores_but_does_not_consume_damage_nullification_and_destroy_is_unaffected():
     engine = make_engine()
     actor, target = engine.units["0:1"], engine.units["1:2"]
@@ -346,3 +392,38 @@ def test_replay_immune_check_counts_each_segment_and_skips_dodge_segments():
     units[1]["panel"]["闪避率"] = 1.0
     skipped = by_key(replay(make_input(units), battle([dodge]), {}))["immune"]
     assert skipped["checked"] == 0 and skipped["skipped"]["闪避"] == 1
+
+
+def test_replay_executes_immune_targets_without_damage_fields_with_both_raw_flags():
+    immune_plugin = load_plugin({"id": "test:two-hit-immune", "name": "测试两次免疫", "status": "待验证",
+                                 "triggers": [{"when": "开战", "target": "自身",
+                                               "do": [{"effect": "加状态", "name": "免疫",
+                                                       "tags": ["正面"],
+                                                       "duration": {"unit": "受击", "left": 2}}]}]})
+    units = [make_unit(0, 1, 0), make_unit(1, 2, 0), make_unit(0, 3, 1)]
+    units[1]["plugins"] = ["test:two-hit-immune"]
+    units[1]["panel"]["闪避率"] = 0.5
+
+    first = rec(1, (0, 1), 101, hits=(), turn=1)
+    first["targets"] = [{"kind": "fighter", "team_id": 1, "fighter_id": 2,
+                          "critical": False, "block": False,
+                          "raw": {"isse": True, "ishit": True, "isIm": True,
+                                  "tn": {"ahp": 1000000}}}]
+    filler_a = rec(2, (1, 2), 102, hits=(), turn=1)
+    second = rec(3, (0, 1), 101, hits=(), turn=2)
+    second["targets"] = [{"kind": "fighter", "team_id": 1, "fighter_id": 2,
+                           "critical": False, "block": False,
+                           "raw": {"isse": True, "ishit": False, "isIm": True,
+                                   "tn": {"ahp": 1000000}}}]
+    filler_b = rec(4, (1, 2), 102, hits=(), turn=2)
+    third = rec(5, (0, 1), 101, [((1, 2), 0, 1000000)], turn=3)
+    third["targets"][0]["raw"].update(isse=True, ishit=True, isIm=False)
+
+    result = replay(make_input(units), battle([first, filler_a, second, filler_b, third]),
+                    {"test:two-hit-immune": immune_plugin})
+    checks = by_key(result)
+
+    assert checks["immune"]["checked"] == 3
+    assert checks["immune"]["matched"] == 3
+    assert checks["dodge"]["checked"] == 3
+    assert checks["dodge"]["matched"] == 3

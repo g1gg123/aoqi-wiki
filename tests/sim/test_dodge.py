@@ -64,7 +64,7 @@ def test_terminal_power_hits_through_dodge_and_destroy_ignores_dodge():
     assert target.hp == before - 25
 
 
-def test_dodge_skips_damage_block_and_immune_exchange_but_fires_after_hit_hook():
+def test_dodge_follows_immunity_exchange_and_fires_after_hit_hook():
     seen = []
     target_spec = make_unit(1, 2, 0, hp=5000, race_id=8)
     engine = make_engine(
@@ -77,7 +77,8 @@ def test_dodge_skips_damage_block_and_immune_exchange_but_fires_after_hit_hook()
                                          params={"value": 0.5}), "测试")
 
     def after_hit(api, ctx):
-        seen.append((ctx.get("event_damage"), ctx["event_hit"].get("dodged")))
+        seen.append((ctx.get("event_damage"), ctx["event_hit"].get("immune"),
+                     ctx["event_hit"].get("dodged")))
 
     api = HandlerAPI(engine, target.uid)
     api.on("受击后", after_hit)
@@ -88,12 +89,32 @@ def test_dodge_skips_damage_block_and_immune_exchange_but_fires_after_hit_hook()
 
     assert result == 0
     assert (target.hp, target.shield) == (hp, shield)
-    assert engine.counter(target.uid, "格挡之力") == 500
+    assert engine.counter(target.uid, "格挡之力") == 100
     assert engine.statuses.has(target.uid, "免疫之力")
+    assert not engine.statuses.has(target.uid, "免疫")
     assert engine.resources[1]["闪避灵力"]["value"] == 300
     assert engine.statuses.get(target.uid, "闪避率提升").duration["left"] == 1
-    assert seen == [(0, True)]
+    assert seen == [(0, True, True)]
+    assert any(e.get("effect") == "免疫之力" and e.get("unit") == target.uid for e in engine.log)
     assert any(e.get("effect") == "闪避" and e.get("unit") == target.uid for e in engine.log)
+
+
+def test_received_attack_without_immunity_or_dodge_keeps_normal_damage_path():
+    engine = make_engine()
+    actor, target = engine.units["0:1"], engine.units["1:2"]
+    seen = []
+    engine.immune_observer = lambda a, t, hit, expected, skill, segment: seen.append(
+        (hit["immune"], hit["dodged"]))
+    hp_before, shield_before = target.hp, target.shield
+
+    dealt = engine.strike(actor.uid, target.uid, 1.0, "测试", judgment={
+        "critical": False, "block": False, "dodge": False})
+
+    assert dealt == 500
+    assert hp_before - target.hp == dealt
+    assert target.shield == shield_before
+    assert seen == [(False, False)]
+    assert not any(e.get("effect") == "闪避" for e in engine.log)
 
 
 def test_strategic_and_coordinated_dodge_require_power_and_live_adjacent_ally():
@@ -262,7 +283,7 @@ def test_psychic_dodge_accumulator_and_dodge_power_threshold_are_supported():
     engine = make_engine([owner, make_unit(1, 2, 0)],
                          resources={"0": {"闪避灵力": {"value": 500}}, "1": {}})
     psychic = engine.units["0:1"]
-    hit = {"dodge": True, "multiplier": 2.0}
+    hit = {"dodged": True, "multiplier": 2.0}
     engine.fire("受击后", actor=engine.units["1:2"], target=psychic, event_hit=hit, event_damage=0)
     assert engine.counter(psychic.uid, "通灵累计·1") == 200
     hit["multiplier"] = 3.0
