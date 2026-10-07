@@ -1,0 +1,233 @@
+{
+  "id": "精灵:7355:秩序",
+  "name": "恒规秩序·龙尊·异灵与秩序灵力",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句"
+  },
+  "note": "同格异灵由输入神使关系提供，生命为0亦可跟随出手；本体普攻、超杀后以同类技能跟随1次，不要求权能。龙魂上限3；「己阵其他精灵」排除本体与异灵；异灵超杀排在已待发额外出手之后（trial-23-ef 第 2 场）；按指定口径仅在尚无异灵超杀时兑换，不限制完整回合次数，排队后立即消耗该状态。秩序灵力临时改属性持续1个大回合，末尾恢复最初属性；攻击前获得战意激增，本段倍率是否加成待验证。本体超杀降6魂交子句翻译器，异灵超杀降3魂由本插件处理；不创造额外单位。",
+  "triggers": [
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true
+      },
+      "target": "自身神使",
+      "do": [
+        {
+          "effect": "额外出手",
+          "kind": "跟随出手"
+        }
+      ]
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "秩序龙魂",
+          "value": 2,
+          "cap": 3
+        },
+        {
+          "effect": "加状态",
+          "name": "秩序灵力",
+          "charges": 1,
+          "tags": [
+            "正面"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身神使",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "秩序灵力",
+          "charges": 1,
+          "tags": [
+            "正面"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "大回合开始",
+      "if": {
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "秩序龙魂",
+          "value": 2,
+          "cap": 3
+        }
+      ]
+    },
+    {
+      "when": "大回合开始",
+      "if": {
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身神使",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "秩序灵力",
+          "charges": 1,
+          "tags": [
+            "正面"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "actor.is_owner": false,
+        "actor.is_servant": false,
+        "skill.kind": "ultimate",
+        "owner.counter_gte": {
+          "name": "秩序龙魂",
+          "value": 1
+        },
+        "owner.no_status": "异灵超杀"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "秩序龙魂",
+          "value": -1
+        },
+        {
+          "effect": "加状态",
+          "name": "异灵超杀",
+          "charges": 1,
+          "tags": [
+            "正面"
+          ]
+        }
+      ],
+      "limit": {
+        "per_battle": 99
+      }
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "owner.status": "异灵超杀"
+      },
+      "target": "自身神使",
+      "do": [
+        {
+          "effect": "额外出手",
+          "kind": "随从超杀"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "owner.status": "异灵超杀"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗状态",
+          "name": "异灵超杀"
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "actor.is_owner_or_servant": true,
+        "actor.status": "秩序灵力",
+        "target.restrained": true
+      },
+      "target": "行动者",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "战意激增",
+          "params": {
+            "value": 2.0
+          },
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "actor.is_owner_or_servant": true,
+        "actor.status": "秩序灵力",
+        "target.not_restrained": true
+      },
+      "target": "目标",
+      "do": [
+        {
+          "effect": "变为被克制属性",
+          "duration": {
+            "unit": "大回合",
+            "left": 1
+          }
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "actor.is_owner_or_servant": true,
+        "actor.status": "秩序灵力"
+      },
+      "target": "行动者",
+      "do": [
+        {
+          "effect": "消耗状态",
+          "name": "秩序灵力"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "actor.is_servant": true,
+        "skill.kind": "ultimate"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -3,
+          "side": "敌阵"
+        }
+      ]
+    }
+  ]
+}

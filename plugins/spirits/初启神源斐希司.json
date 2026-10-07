@@ -1,0 +1,247 @@
+{
+  "id": "精灵:7264:斐希司",
+  "name": "初启神源·斐希司·元素",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句"
+  },
+  "note": "开战按己阵全部单位基础职业神攻、极限战斗力最高者变属性，缺战力按0，并列按站位和uid。元素之心按持有者对另一方的raw克制判断，改属性永久；火种在每次dealt>0时计数，3次伤害后消耗1次并回复100%基础生命，是否限攻击伤害、是否含毁灭伤害待验证。环链按受击倍率≥400%联动，伤害取本次伤害与倍率百分数×10000的较大值，之后双方存活环链各减1层。超杀火种仅触发3次，其余超杀效果不共用限额；生命上限与气势免疫交既有装配。",
+  "triggers": [
+    {
+      "when": "开战",
+      "if": {
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "变为己阵最高战力神攻属性"
+        }
+      ]
+    },
+    {
+      "when": "大回合开始",
+      "if": {
+        "owner.status": "龙尊权能",
+        "round.lte": 3
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元素之心",
+          "charges": 3
+        },
+        {
+          "effect": "加状态",
+          "name": "元素火种",
+          "charges": 1
+        },
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "duration": {
+            "unit": "对方完整回合",
+            "left": 2
+          }
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元素火种",
+          "charges": 1
+        }
+      ],
+      "limit": {
+        "per_battle": 3
+      }
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "duration": {
+            "unit": "对方完整回合",
+            "left": 2
+          }
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "目标",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元素环链",
+          "stacks": 1,
+          "tags": [
+            "负面"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "敌阵与目标同属性生命上限最高2位其他",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元素环链",
+          "stacks": 1,
+          "tags": [
+            "负面"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "元素之心",
+        "target.restrained": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元素火种",
+          "charges": 1
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "元素之心",
+        "target.not_restrained": true
+      },
+      "target": "目标",
+      "do": [
+        {
+          "effect": "变为被克制属性",
+          "by": "actor"
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "元素之心"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗状态",
+          "name": "元素之心"
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "元素之心",
+        "owner_vs_actor.restrained": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元素火种",
+          "charges": 1
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "元素之心",
+        "owner_vs_actor.not_restrained": true
+      },
+      "target": "行动者",
+      "do": [
+        {
+          "effect": "变为被克制属性",
+          "by": "owner"
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "元素之心"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗状态",
+          "name": "元素之心"
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "target.status": "元素环链",
+        "target.side": "敌阵",
+        "event.multiplier_gte": 4.0
+      },
+      "target": "目标同阵营其他元素环链",
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "value_of_hit": true
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "target.status": "元素环链",
+        "target.side": "敌阵",
+        "event.multiplier_gte": 4.0
+      },
+      "target": "全场元素环链",
+      "do": [
+        {
+          "effect": "减层",
+          "name": "元素环链"
+        }
+      ]
+    }
+  ]
+}

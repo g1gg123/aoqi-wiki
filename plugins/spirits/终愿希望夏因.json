@@ -1,0 +1,104 @@
+{
+  "id": "精灵:7078:夏因",
+  "name": "终愿希望·夏因·希望领域与神使",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句"
+  },
+  "note": "神使由同格输入提供，不创建单位；希望领域下己阵通灵事件累计祈愿，先给神使满气势和连携，再回血扣3点。继承仅复制符合条件的神使子句:raceId:legend:3内联插件；装配以龙尊标签近似权能，神使极限战斗力缺失视为满足并在未建模entries告警，第3项天命没有翻译插件也告警。超杀吸魂与天命大回合加魂交通用翻译器；待验证。",
+  "triggers": [
+    {
+      "when": "开战",
+      "if": {
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "希望领域",
+          "tags": [
+            "正面"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "通灵",
+      "if": {
+        "actor.side": "己阵",
+        "owner.status": "希望领域"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "希望祈愿",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "when": "通灵",
+      "if": {
+        "owner.counter_gte": {
+          "name": "希望祈愿",
+          "value": 3
+        }
+      },
+      "target": "自身神使",
+      "do": [
+        {
+          "effect": "改气势",
+          "value": 0,
+          "to_full": true
+        },
+        {
+          "effect": "额外出手",
+          "kind": "连携"
+        }
+      ]
+    },
+    {
+      "when": "通灵",
+      "if": {
+        "owner.counter_gte": {
+          "name": "希望祈愿",
+          "value": 3
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "回血",
+          "base_hp_rate": 0.3
+        },
+        {
+          "effect": "改计数",
+          "name": "希望祈愿",
+          "value": -3
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.status": "龙尊权能"
+      },
+      "target": "自身神使",
+      "do": [
+        {
+          "effect": "改气势",
+          "value": 0,
+          "to_full": true
+        },
+        {
+          "effect": "额外出手",
+          "kind": "连携"
+        }
+      ]
+    }
+  ]
+}

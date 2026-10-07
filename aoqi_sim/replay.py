@@ -7,7 +7,7 @@
 import copy
 from collections import Counter
 
-from .engine import Engine
+from .engine import REPEAT_PREFIX, Engine
 from .model import uid_of
 
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
@@ -503,6 +503,9 @@ def replay(battle_input, battle, plugins, handlers=None):
         extra_kind = None if regular or extra_turn_first else "未知"
         if not regular and not extra_turn_first and pred_extra == actor:
             extra_kind = eng.take_extra()[1]
+            if extra_kind.startswith(REPEAT_PREFIX):     # 队列里是「连续出手:类别[:名称]」，引擎按名称区分跟随出手/随从超杀
+                parts = extra_kind[len(REPEAT_PREFIX):].split(":", 1)
+                extra_kind = parts[1] if len(parts) > 1 else "连续出手"
         elif not extra_turn_first:
             eng.clear_extra()                    # 与战报不符：清空，不把错误带到后面的记录
         before = eng.queue.snapshot()
@@ -543,7 +546,8 @@ def replay(battle_input, battle, plugins, handlers=None):
             pred = eng.pick_target(u, skill, report=False)   # 与独立运行同一口径：集中、隐身、技能选目标规则
             checks["target"].check(pred == hits[0]["uid"], ctx, hits[0]["uid"], pred)
         log_start = len(eng.log)
-        executed = u.alive
+        # 战报同格异灵是生命为 0 的神使，跟随本体的额外出手照常执行
+        executed = u.alive or (extra_kind in ("跟随出手", "随从超杀") and eng._is_servant(u))
         execution_segments = []
         for h in hits:
             target = eng.units[h["uid"]]

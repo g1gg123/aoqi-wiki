@@ -5,7 +5,7 @@
 """
 import math
 
-from .jobs import BASE_JOBS
+from .jobs import BASE_JOBS, base_job
 from .model import STATS
 from .mods import MOD_KEYS, WHEN_KEYS, WHEN_TRUE_KEYS
 from .status import DURATION_UNITS, TAGS, Status
@@ -30,12 +30,12 @@ IMPLEMENTED = {
     "暴伤提升": {"value": "number"},
     "随机增伤": {"min": "number", "max": "number"},
     "条件修正": {"key": "mod_key", "value": "number", "when?": "when", "unique?": "str", "zone?": "str"},
-    "改气势": {"value": "number", "cost?": "cost"},
+    "改气势": {"value": "number", "cost?": "cost", "to_full?": "bool"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side", "set?": "bool"},
     "吸收": {"what": "str", "max": "number"},
     "按克制倍率降魂": {"per": "number"},
     "百分比伤害": {"multiplier": "number"},
-    "毁灭伤害": {"value?": "number", "rate?": "number"},
+    "毁灭伤害": {"value?": "number", "rate?": "number", "rate_of_hit?": "number", "value_of_hit?": "bool"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
               "upgrade?": "upgrade",
@@ -49,12 +49,15 @@ IMPLEMENTED = {
     "生命上限提升": {"rate": "number"},
     "消耗状态": {"name": "str", "n?": "count"},
     "变为克制属性": {},
+    "变为被克制属性": {"by?": "str", "duration?": "duration"},
+    "变为己阵最高战力神攻属性": {},
+    "减层": {"name": "str"},
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
                 "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升",
-                "消耗状态", "变为克制属性", "吸收"}
+                "消耗状态", "变为克制属性", "变为被克制属性", "变为己阵最高战力神攻属性", "减层", "吸收"}
 PLANNED = ("固定伤害", "变身")
-EXTRA_KINDS = ("连击", "二段连击", "连携", "连续出手")   # 连续出手：times 为总出手次数（含本次）
+EXTRA_KINDS = ("连击", "二段连击", "连携", "连续出手", "跟随出手", "随从超杀")
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
 
 
@@ -125,8 +128,20 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：改气势的 cost 只支持抵抗之力" % where)
     if name == "加状态" and "upgrade" in d and "duration" not in d:
         raise PluginError("%s：加状态带 upgrade 时必须提供 duration" % where)
-    if name == "毁灭伤害" and ("value" in d) == ("rate" in d):
-        raise PluginError("%s：毁灭伤害的 value 与 rate 必须且只能有一个" % where)
+    if name == "毁灭伤害":
+        if sum(key in d for key in ("value", "rate", "rate_of_hit", "value_of_hit")) != 1:
+            raise PluginError("%s：毁灭伤害的 value、rate、rate_of_hit、value_of_hit 必须且只能有一个" % where)
+        if "rate_of_hit" in d and not _is_ref(d["rate_of_hit"]) and d["rate_of_hit"] <= 0:
+            raise PluginError("%s：rate_of_hit 应为正数" % where)
+        if "value_of_hit" in d and d["value_of_hit"] is not True:
+            raise PluginError("%s：value_of_hit 只能写 true" % where)
+    if name == "改气势" and "to_full" in d and (d["to_full"] is not True or d["value"] != 0):
+        raise PluginError("%s：to_full 只能写 true，且 value 必须为 0" % where)
+    if name == "变为被克制属性":
+        if d.get("by", "actor") not in ("actor", "owner"):
+            raise PluginError("%s：by 只支持 owner 或 actor" % where)
+        if "duration" in d and d["duration"] != {"unit": "大回合", "left": 1}:
+            raise PluginError("%s：临时被克制属性只支持持续1个大回合" % where)
     if name == "随机增伤" and all(not _is_ref(d[k]) for k in ("min", "max")) and d["min"] > d["max"]:
         raise PluginError("%s：随机增伤的 min 不能大于 max" % where)
     if name == "属性加成" and d["stat"] in SPECIAL_STATS and d.get("mode", "flat") != "flat":
@@ -251,7 +266,8 @@ def apply_effect(engine, effect, targets, ctx, source):
                     raise PluginError("改气势的 cost 只支持抵抗之力")
                 if engine.pay_power(uid, "抵抗之力", cost["value"], source):
                     continue
-            engine.change_vigour(uid, effect["value"], source)
+            delta = max(0, engine.rules["ult_threshold"] - engine.units[uid].vigour) if effect.get("to_full") else effect["value"]
+            engine.change_vigour(uid, delta, source)
     elif name == "改阵营资源":
         team = ctx["team"] if effect["side"] == "己阵" else 1 - ctx["team"]
         delta = effect["value"]
@@ -288,7 +304,21 @@ def apply_effect(engine, effect, targets, ctx, source):
             return
         for uid in targets:
             if name == "毁灭伤害":
-                if "rate" in effect:
+                if "rate_of_hit" in effect or effect.get("value_of_hit"):
+                    multiplier = (ctx.get("event_hit") or {}).get("multiplier")
+                    if multiplier is None:
+                        engine.unsupported("本次受击事件没有攻击倍率，无法计算毁灭伤害", source)
+                        continue
+                    if effect.get("value_of_hit"):
+                        if ctx.get("event_damage") is None:
+                            engine.unsupported("本次受击事件没有伤害值，无法计算元素环链", source)
+                            continue
+                        engine.destroy(owner.uid, uid, max(ctx["event_damage"], multiplier * 100 * 10000), source)
+                    else:
+                        # 区分同插件里的固定倍率效果与受击倍率效果，来源仍保留完整插件ID。
+                        hit_source = "受击倍率毁灭伤害·" + (source[3:] if source.startswith("插件 ") else source)
+                        engine.destroy_rate(owner.uid, uid, multiplier * effect["rate_of_hit"], hit_source)
+                elif "rate" in effect:
                     engine.destroy_rate(owner.uid, uid, effect["rate"], source)
                 else:
                     engine.destroy(owner.uid, uid, effect["value"], source)
@@ -388,3 +418,26 @@ def apply_effect(engine, effect, targets, ctx, source):
             return
         for uid in targets:
             engine.switch_to_restrain(uid, target.uid, source)
+    elif name == "变为被克制属性":
+        by = ctx.get(effect.get("by", "actor"))
+        if by is None:
+            engine.unsupported("变为被克制属性缺少克制方", source)
+            return
+        for uid in targets:
+            engine.switch_to_restrained(uid, by.uid, source, temporary=bool(effect.get("duration")))
+    elif name == "变为己阵最高战力神攻属性":
+        for uid in targets:
+            unit = engine.units[uid]
+            candidates = [u for u in engine.units.values() if u.team == unit.team and base_job(u.spec.get("job")) == "神攻"]
+            candidates.sort(key=lambda u: (-(u.spec.get("power_max") or 0), u.slot, u.uid))
+            if candidates and candidates[0].element is not None:
+                engine.change_element(uid, candidates[0].element, source)
+    elif name == "减层":
+        for uid in targets:
+            for status in list(engine.statuses.get_all(uid, effect["name"])):
+                status.stacks -= 1
+                if status.stacks <= 0:
+                    engine.remove_status_source(uid, effect["name"], status.source, source)
+                else:
+                    engine._emit({"type": "效果", "effect": "减层", "unit": uid, "name": effect["name"],
+                                  "stacks": status.stacks, "source": source})

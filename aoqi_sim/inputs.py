@@ -235,7 +235,45 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
                          "entries": list(r["entries"]) + unmodeled}
     for u in units:
         _inherit_contract(u, units, plugins or {}, out)
+        _inherit_servant_legend3(u, units, plugins or {}, out)
     return _AssemblyResult(out, handler_aliases)
+
+
+def _inherit_servant_legend3(unit, units, library, out):
+    """夏因以龙尊标签近似开战权能，继承战力不超过30000的神使第3项天命。"""
+    if 7078 not in (unit.get("race_id"), unit.get("base_race_id")) or "龙尊" not in unit.get("tags", ()):
+        return
+    for servant in units:
+        if servant.get("relation") != {"kind": "神使", "owner": unit["uid"]}:
+            continue
+        entries = out[unit["uid"]]["entries"]
+        power = servant.get("power_max")
+        if power is None:
+            entries.append("神使 %s 缺少极限战斗力，按满足≤30000继承条件处理（待验证）" % servant["uid"])
+        elif power > 30000:
+            continue
+        pid = "子句:%s:legend:3" % servant["race_id"]
+        found = False
+        for item in servant.get("plugins") or []:
+            if not isinstance(item, dict) or item.get("id") != pid:
+                continue
+            body = item.get("plugin") or library.get(pid)
+            if body is None:
+                continue
+            copy = json.loads(json.dumps(body, ensure_ascii=False))
+            new_id = "继承神使:%s:%s" % (servant["uid"], pid)
+            copy.update(id=new_id, name="继承神使·%s" % body.get("name", pid), status="待验证",
+                        note="复制神使第3项天命；装配时以龙尊标签近似龙尊权能（待验证）")
+            copy["source"] = dict(copy.get("source") or {}, inherited_from=servant["uid"])
+            copy["triggers"] = [{k: v for k, v in t.items() if v is not None} for t in copy["triggers"]]
+            entry = {"id": new_id, "plugin": copy}
+            if item.get("params"):
+                entry["params"] = dict(item["params"])
+            if not any(isinstance(p, dict) and p.get("id") == new_id for p in unit["plugins"]):
+                unit["plugins"].append(entry)
+            found = True
+        if not found:
+            entries.append("神使第3项天命未建模：%s（%s）" % (servant["uid"], pid))
 
 
 _SKILL_CONDITIONS = ("skill.kind", "skill.id")

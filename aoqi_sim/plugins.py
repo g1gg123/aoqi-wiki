@@ -19,6 +19,8 @@ GOD_ELEMENTS = frozenset(("21", "22", "23", "24", "25", "26", "27"))
 ROUND_SKILL_COUNTER = "本大回合技能%d出手次数"   # 引擎每次出手按技能号累加，大回合开始清零
 _LOWEST_HEALTH_SELECTOR = re.compile(r"^己阵(存活)?生命值最低([1-9])位$")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "己阵神速", "己阵神攻",
+             "自身神使", "敌阵站位最前1位", "敌阵站位最前1位所在横排",
+             "敌阵与目标同属性生命上限最高2位其他", "目标同阵营其他元素环链", "全场元素环链",
              "己阵神平衡", "己阵神盾", "敌阵所有精灵", "目标神攻", "目标非神攻", "攻击目标全体",
              "自身契约精灵", "自身神平衡或神盾契约精灵", "自身神速或神攻契约精灵",
              "自身及神平衡或神盾契约精灵", "自身身后存活精灵") + tuple(
@@ -30,6 +32,8 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "己阵其他存活极限战斗力最低1位", "己阵其他存活极限战斗力最高1位",
                      "敌阵极限战斗力最高神攻或神速优先")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
+              "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
+              "owner_vs_actor.restrained", "owner_vs_actor.not_restrained", "event.multiplier_gte",
               "target.is_owner", "round.gte", "round.lte", "skill.kind", "skill.id", "actor.hp_full",
               "target.base_job_in", "target.base_job_not_in", "owner.status", "owner.no_status",
               "target.status", "owner.has_contract", "owner.crit_rate_gte", "owner.hp_rate_gte",
@@ -149,8 +153,14 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 owner.team_sex_count_gte 应为 {sex: 女或男, count: 正整数}" % where)
         if key == "event.damage_positive" and value is not True:
             raise PluginError("%s：条件 event.damage_positive 只能写 true" % where)
-        if key == "target.restrained" and value is not True:
-            raise PluginError("%s：条件 target.restrained 只能写 true" % where)
+        if key in ("target.restrained", "target.not_restrained", "owner_vs_actor.restrained",
+                   "owner_vs_actor.not_restrained", "actor.is_owner_or_servant") and value is not True:
+            raise PluginError("%s：条件 %s 只能写 true" % (where, key))
+        if key == "actor.is_servant" and not isinstance(value, bool):
+            raise PluginError("%s：条件 %s 只能写 true" % (where, key))
+        if key == "event.multiplier_gte" and not (
+                isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0):
+            raise PluginError("%s：条件 event.multiplier_gte 应为正数" % where)
         if key == "skill.kind" and value not in ("normal", "ultimate"):
             raise PluginError("%s：条件 skill.kind 应为 normal 或 ultimate" % where)
         if key.endswith(".side") and value not in ("己阵", "敌阵"):
@@ -378,11 +388,31 @@ def matches(cond, ctx, report_unsupported=None):
             if actor is None or counters is None or counters.get((actor.uid, "本大回合出手次数"), 0) != 1:
                 return False
             continue
-        if key == "target.restrained":
+        if key in ("actor.is_owner_or_servant", "actor.is_servant"):
+            actor, owner = ctx.get("actor"), ctx.get("owner")
+            if actor is None or owner is None:
+                return False
+            servant = actor.spec.get("relation") == {"kind": "神使", "owner": owner.uid}
+            if key == "actor.is_servant":
+                if servant != want:
+                    return False
+            elif not (servant or actor.uid == owner.uid):
+                return False
+            continue
+        if key == "event.multiplier_gte":
+            multiplier = (ctx.get("event_hit") or {}).get("multiplier")
+            if multiplier is None or multiplier < want:
+                return False
+            continue
+        if key in ("target.restrained", "target.not_restrained", "owner_vs_actor.restrained",
+                   "owner_vs_actor.not_restrained"):
             actor, target, engine = ctx.get("actor"), ctx.get("target"), ctx.get("engine")
+            if key.startswith("owner_vs_actor."):
+                actor, target = ctx.get("owner"), actor
             if actor is None or target is None or engine is None:
                 return False
-            if engine.restraint_coef(actor, target, report=False, raw=True) <= 1:
+            restrained = engine.restraint_coef(actor, target, report=False, raw=True) > 1
+            if restrained != key.endswith(".restrained"):
                 return False
             continue
         if key == "owner.actions_round_gte":
@@ -613,6 +643,31 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif selector == "攻击目标全体":
         targets = ctx.get("targets") or ([ctx.get("target")] if ctx.get("target") is not None else [])
         picked = [units.get(uid) if isinstance(uid, str) else uid for uid in targets]
+    elif selector == "自身神使":
+        owner = ctx.get("owner")
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if u.spec.get("relation") == {"kind": "神使", "owner": owner.uid}),
+            key=lambda u: (u.slot, u.uid))
+    elif selector in ("敌阵站位最前1位", "敌阵站位最前1位所在横排"):
+        enemies = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
+                         key=lambda u: (u.slot // 3, u.slot % 3, u.uid))
+        picked = enemies[:1]
+        if picked and selector.endswith("所在横排"):
+            row = picked[0].slot % 3
+            picked = sorted((u for u in enemies if u.slot % 3 == row), key=lambda u: (u.slot, u.uid))
+    elif selector == "敌阵与目标同属性生命上限最高2位其他":
+        target = ctx.get("target")
+        picked = [] if target is None else sorted(
+            (u for u in units.values() if u.team != ctx["team"] and u.alive
+             and u.uid != target.uid and u.element == target.element),
+            key=lambda u: (-u.max_hp, u.slot, u.uid))[:2]
+    elif selector in ("目标同阵营其他元素环链", "全场元素环链"):
+        target, statuses = ctx.get("target"), ctx.get("statuses")
+        picked = sorted((u for u in units.values() if u.alive and statuses is not None
+                         and statuses.has(u.uid, "元素环链")
+                         and (selector == "全场元素环链" or (target is not None
+                              and u.team == target.team and u.uid != target.uid))),
+                        key=lambda u: (u.slot, u.uid))
     elif selector in ("自身契约精灵", "自身神平衡或神盾契约精灵",
                       "自身神速或神攻契约精灵", "自身及神平衡或神盾契约精灵"):
         owner = ctx.get("owner")
@@ -720,7 +775,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
         mine = selector.startswith("己阵")
         picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),
                         key=lambda u: (u.slot, u.uid))
-    include_dead = lowest_health is not None and lowest_health.group(1) is None
+    include_dead = selector == "自身神使" or (lowest_health is not None and lowest_health.group(1) is None)
     picked = [u for u in picked if u is not None and
               (u.alive or (explicit and u.uid in allow_dead) or include_dead)]
     if "tag" in filt:

@@ -431,7 +431,11 @@ class Engine(object):
         self._emit({"type": "大回合结束"})
         self.fire("大回合结束")
         for uid in sorted(self.units):
+            changed = self.statuses.get(uid, "属性被改")
+            original = changed.params.get("orig") if changed is not None else None
             self._tick(uid, "大回合")
+            if changed is not None and not self.statuses.has(uid, "属性被改"):
+                self.change_element(uid, original, "属性被改到期")
 
     def end_turn(self, side):
         """一方的一个完整回合结束：结束钩子 → 所有结束钩子结算后的钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
@@ -488,10 +492,13 @@ class Engine(object):
         while self.pending_extra:
             uid, kind = self.take_extra()
             u = self.units[uid]
-            if u.alive and not self._skip_action(uid):
+            repeat = kind[len(REPEAT_PREFIX):].split(":", 1) if kind.startswith(REPEAT_PREFIX) else None
+            extra = repeat[1] if repeat is not None and len(repeat) > 1 else "连续出手"
+            servant_action = repeat is not None and extra in ("跟随出手", "随从超杀") and self._is_servant(u)
+            if (u.alive or servant_action) and not self._skip_action(uid):
                 if kind.startswith(REPEAT_PREFIX):  # 连续出手：沿用原技能类别，不按气势重选
-                    skill_kind = kind[len(REPEAT_PREFIX):]
-                    self.execute(u, skill_kind, self.skill_for(u, skill_kind), extra="连续出手")
+                    skill_kind = repeat[0]
+                    self.execute(u, skill_kind, self.skill_for(u, skill_kind), extra=extra)
                 else:
                     self._act(u, extra=kind)
 
@@ -612,6 +619,8 @@ class Engine(object):
                 self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
 
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra, target_count):
+        # 战报同格异灵可为生命0的神使；只放行这两类明确排队的神使行动，不将单位复活。
+        servant_action = not u.alive and extra in ("跟随出手", "随从超杀") and self._is_servant(u)
         self.current_restrained_multiplier = 0.0
         had_link_reserve = self.statuses.has(u.uid, "连携储备")
         self.current_vigour_before = u.vigour
@@ -639,7 +648,7 @@ class Engine(object):
         if isinstance(skill.get("id"), int):
             self.unit_counters[(u.uid, ROUND_SKILL_COUNTER % skill["id"])] += 1
         predicted = []
-        if not u.alive:                          # 出手前钩子里被打死：不结算气势、不触发「出手后」
+        if not u.alive and not servant_action:   # 出手前钩子里被打死：不结算气势、不触发「出手后」
             return predicted
         source = "技能 %s" % skill["id"]
         # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
@@ -667,7 +676,7 @@ class Engine(object):
                 predicted.append(self.strike(u.uid, tuid, segment_multiplier, source,
                                              judgment=judgments[i] if judgments else None,
                                              applied_value=applied[i] if applied else None))
-                if not u.alive:                  # 受击反击里被打死：不再结算自身气势，也不触发「出手后」
+                if not u.alive and not servant_action:
                     return predicted
         finally:
             if targets and bonus is not None:
@@ -678,7 +687,7 @@ class Engine(object):
             before = u.vigour
             u.vigour = vigour_after(u.vigour, kind, self.rules)
             self._emit({"type": "气势", "unit": u.uid, "before": before, "after": u.vigour, "source": "出手"})
-        if u.alive:
+        if u.alive or servant_action:
             self._tick(u.uid, "出手")
             self.fire("出手结算后", actor=u, target=target)
             if u.alive:
@@ -689,6 +698,10 @@ class Engine(object):
         return predicted
 
     # ---- 额外出手与额外完整回合 ----
+    def _is_servant(self, unit):
+        relation = unit.spec.get("relation") or {}
+        return relation.get("kind") == "神使" and relation.get("owner") in self.units
+
     def grant_extra_action(self, uid, kind, source, times=1):
         """连击/二段连击：本次出手后立即再出手（连续出手中不叠加）；连携：加一次待发连携。"""
         if kind in ("连击", "二段连击"):
@@ -702,6 +715,17 @@ class Engine(object):
             self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind, "source": source})
         elif kind == "连携":
             self.add_status(uid, Status("待发连携", source, charges=1), source)
+        elif kind in ("跟随出手", "随从超杀"):
+            if kind == "跟随出手" and self.acting_extra in ("跟随出手", "连续出手"):
+                return
+            skill_kind = "ultimate" if kind == "随从超杀" else (self.current_kind or "normal")
+            repeat = REPEAT_PREFIX + skill_kind + ":" + kind
+            if kind == "随从超杀":
+                # 排在已待发的额外出手之后（trial-23-ef 第 2 场：究通灵超杀及其后两次额外出手结束后异灵才超杀）
+                self.pending_extra.append((uid, repeat))
+            else:
+                self.pending_extra = [(uid, repeat)] + self.pending_extra
+            self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind, "source": source})
         elif kind == "连续出手":
             # 「连续出手N次」：本次出手后立即再用同一类技能出手 N-1 次（御界次元·龙尊 6645，待验证）；
             # 重复的那几次不再触发新的连续出手
@@ -1079,6 +1103,38 @@ class Engine(object):
             self._emit({"type": "效果", "effect": "属性变化", "unit": unit.uid,
                         "from": old, "to": best, "source": source})
 
+    def switch_to_restrained(self, uid, by_uid, source, temporary=False):
+        """受击方在当前属性档内变为克制方最克制的属性；并列按属性数值升序。"""
+        unit, by = self.units[uid], self.units[by_uid]
+        table = self.input["scene"]["restraint"]
+        if table is None or by.element is None:
+            return
+        candidates = ()
+        for start in (21, 10021):
+            tier = tuple(str(n) for n in range(start, start + 8))
+            if unit.element in tier:
+                candidates = tier
+                break
+        best, coefficient = unit.element, 1.0
+        for element in candidates:
+            value = table["coeffs"].get(by.element, {}).get(element, 1.0)
+            if value > coefficient:
+                best, coefficient = element, value
+        changed = self.statuses.get(uid, "属性被改")
+        if best == unit.element:
+            if not temporary and changed is not None:
+                # 永久改成的属性与临时属性相同：同样取消回合末恢复。
+                self.remove_status(uid, "属性被改", source)
+            return
+        original = changed.params["orig"] if changed is not None else unit.element
+        if temporary:
+            self.add_status(uid, Status("属性被改", source, max_stacks=1,
+                                        duration={"unit": "大回合", "left": 1}, params={"orig": original}), source)
+        elif changed is not None:
+            # 后续永久改属性覆盖临时效果，不在回合末恢复。
+            self.remove_status(uid, "属性被改", source)
+        self.change_element(uid, best, source)
+
     def _random_up(self, a, j):
         """本次攻击的随机增伤取值：判定注入（重放、对照）时取中值，否则按种子随机抽取。"""
         total = 0.0
@@ -1244,7 +1300,7 @@ class Engine(object):
                      "multiplier": multiplier,
                      "restraint": self.restraint_coef(a, t, report=False, raw=True)}
         # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
-        self.fire("受击", actor=a, target=t)
+        self.fire("受击", actor=a, target=t, event_hit=event_hit)
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
             return value
         dealt = value if applied_value is None else applied_value
@@ -1320,6 +1376,12 @@ class Engine(object):
         self._emit(dict(info, instant_roll=info.get("instant_roll"), type="伤害",
                         actor=a.uid, target=t.uid, source=source, value=dealt,
                         shield_damage=absorbed, hp_damage=dealt - absorbed, hp_after=t.hp))
+        if dealt > 0 and t.alive and self.statuses.has(t.uid, "元素火种"):
+            self.add_counter(t.uid, "元素火种受伤", 1, "元素火种")
+            if self.counter(t.uid, "元素火种受伤") >= 3:
+                self.unit_counters[(t.uid, "元素火种受伤")] = 0
+                self.consume_status(t.uid, "元素火种", "元素火种")
+                self.heal(t.uid, math.floor(self.base_hp(t.uid)), "元素火种")
         if t.hp > 0 or not t.alive:
             return
         revive = self.statuses.get(t.uid, "死亡复生")
@@ -1605,6 +1667,8 @@ class Engine(object):
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
         # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
         allow_dead = (target.uid,) if timing in ("击杀", "首次死亡") and target is not None else ()
+        if actor is not None and not actor.alive and self._is_servant(actor) and self.acting_extra in ("跟随出手", "随从超杀"):
+            allow_dead += (actor.uid,)
         self.depth += 1
         try:
             for bi, (plugin, team, owner_uid, params) in enumerate(self.bindings):
