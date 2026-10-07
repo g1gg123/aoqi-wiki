@@ -59,7 +59,8 @@ def test_moon_king_ultimate_grants_unlimited_dodge_power_but_limited_concentrati
         engine.execute(actor, "ultimate", actor.spec["skills"]["ultimate"],
                        targets=["1:2"], judgments=[{"critical": False, "block": False,
                                                     "dodge": False}], applied=[1])
-        assert engine.resources[0]["闪避灵力"]["value"] == attempt * 800
+        # 800 点闪避灵力与[集中·全体]都只给前 3 次（试用 trial-29 yyw-vs-wzmm：第 4 次起不再挂闪避灵力 buff 200141）
+        assert engine.resources[0]["闪避灵力"]["value"] == min(attempt, 3) * 800
         assert engine.statuses.has(actor.uid, "集中·全体") is (attempt <= 3)
         engine.remove_status(actor.uid, "集中·全体", "测试")
 
