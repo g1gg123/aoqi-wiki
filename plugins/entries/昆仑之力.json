@@ -1,0 +1,23 @@
+{
+  "id": "词条:昆仑之力",
+  "name": "昆仑之力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "昆仑之力"},
+  "note": "出手前在己阵存活精灵少于敌阵时自动消耗1点并赋予持有者1次待发连携；每个完整回合限触发1次。",
+  "triggers": [
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "owner.counter_gte": {"name": "昆仑之力", "value": 1},
+        "team.alive_lt_enemy": true
+      },
+      "target": "自身",
+      "do": [
+        {"effect": "改计数", "name": "昆仑之力", "value": -1},
+        {"effect": "额外出手", "kind": "连携"}
+      ],
+      "limit": {"per_turn": 1}
+    }
+  ]
+}

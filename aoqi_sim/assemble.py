@@ -15,6 +15,7 @@ _DAMAGE_REDUCTION_ALIAS = re.compile(r"^受伤降低(\d+(?:\.\d+)?%)$")
 _BLOCK_POWER = re.compile(r"(\d+)点\[格挡之力\]")
 _SKILL_PREFIX = re.compile(r"^(?:普攻|超杀|天命)：")
 _LOG = logging.getLogger(__name__)
+SPIRIT_REQUIREMENTS = {}
 
 # 契约关系与契约精灵单位来自战报和阵型，召唤动作由引擎处理，不生成插件或记入未建模清单。
 ENGINE_CLAUSES = (
@@ -28,6 +29,7 @@ def build_spirit_registry(path=None):
     entries = {}
     on_clause = set()
     seen = set()
+    requirements = {}
     for full in sorted(root.rglob("*.json")):
         relative = full.relative_to(root).as_posix()
         try:
@@ -37,6 +39,7 @@ def build_spirit_registry(path=None):
             raise PluginError("插件 %s 读取失败：%s" % (full, exc))
         plugin = load_plugin(data, str(full))
         pid = plugin["id"]
+        requirements[pid] = list(plugin.get("requires") or [])
         if pid in seen:
             raise PluginError("插件 ID %s 重复：%s" % (pid, full))
         seen.add(pid)
@@ -46,6 +49,9 @@ def build_spirit_registry(path=None):
             for race in entry["races"]:
                 entries.setdefault(race, []).append(
                     ((entry["order"], relative, index), (pid, entry["text"])))
+    if path is None:
+        SPIRIT_REQUIREMENTS.clear()
+        SPIRIT_REQUIREMENTS.update(requirements)
     return {race: [pair for key, pair in sorted(items, key=lambda item: item[0])]
             for race, items in entries.items()}, on_clause
 
@@ -174,6 +180,13 @@ def _attach(unit, item):
         unit["plugins"].append(item)
 
 
+def _attach_spirit(unit, plugin_id):
+    """挂载精灵插件及其声明的通用依赖插件。"""
+    _attach(unit, plugin_id)
+    for dependency in SPIRIT_REQUIREMENTS.get(plugin_id, ()):
+        _attach(unit, dependency)
+
+
 def _attach_inline_entry(unit, name, effect, note):
     """把一个精确可表达的开战词条生成为内联插件。"""
     pid = "词条:" + name
@@ -212,7 +225,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     if base_race == _LOVE_BASE:                  # 本体或皮肤实际使用覆盖技能时才挂（不看本体归属）
         skills = list(unit["skills"].values()) + list((unit.get("skill_book") or {}).values())
         if any(skill.get("id") in _LOVE_SKILLS for skill in skills):
-            _attach(unit, spirit_plugins[0][0])
+            _attach_spirit(unit, spirit_plugins[0][0])
     race_id = unit.get("race_id")
     handled_race = race_id if race_id in handler_races else None
     if handled_race is None and base_race in handler_races and base_race in _base_handler_races():
@@ -235,7 +248,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
         for spirit_id, _original in spirit_plugins:
             if spirit_id in ON_CLAUSE_PLUGINS:
                 continue                  # 只在实际出现克制降魂子句时附加，避免究的通灵子句混挂该效果
-            _attach(unit, spirit_id)
+            _attach_spirit(unit, spirit_id)
 
     def take(label, source, n, clause, translation_clause=None):
         """能翻译的子句挂内联插件；处理器仅放行明确交给翻译器的原句。"""
@@ -252,10 +265,10 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     return
             for spirit_id, original in spirit_plugins:
                 if _clause_text(original) == _clause_text(clause):
-                    _attach(unit, spirit_id)
+                    _attach_spirit(unit, spirit_id)
                     return
                 if original in clause:
-                    _attach(unit, spirit_id)
+                    _attach_spirit(unit, spirit_id)
                     clause = clause.replace(original, "", 1).strip("，,；; ")
                     break
             pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)

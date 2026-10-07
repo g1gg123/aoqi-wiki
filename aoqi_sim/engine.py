@@ -22,7 +22,7 @@ from .rules.hit import hit_damage
 from .rules.judge import Judge
 from .rules.order import TurnQueue, first_side, queue_members
 from .rules.target import pick_by_rule, pick_single, pick_with_status
-from .status import Status, StatusBook
+from .status import (WIDE_ATTACK_STATUS, Status, StatusBook, is_no_action_status)
 
 REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「连续出手」带上原技能类别，如 连续出手:ultimate
 MAX_EVENTS = 20000
@@ -597,7 +597,7 @@ class Engine(object):
     def _skip_action(self, uid):
         for name in self.statuses.names(uid):
             status = self.statuses.get(uid, name)
-            if name in ("无法行动", "灵力枷锁") or status.params.get("no_action") is True:
+            if is_no_action_status(status):
                 if self.statuses.has(uid, "免疫无法行动"):     # 免疫无法行动：不跳过出手，状态照旧递减
                     self._emit({"type": "免疫", "unit": uid, "what": name, "source": "免疫无法行动"})
                     self._tick(uid, "出手")
@@ -629,9 +629,11 @@ class Engine(object):
         kind = self.choose_kind(u)
         self.execute(u, kind, self.skill_for(u, kind), from_queue=from_queue, extra=extra)
 
-    def pick_target(self, u, skill, report=True):
+    def pick_target(self, u, skill, report=True, exclude=()):
         """单体技能的默认目标：[集中]（全体/横向/纵向）、[隐身]与技能选目标规则（rules/target）。没有可选目标时返回 None。"""
-        enemies = [(e.uid, e.slot) for e in self.units.values() if e.team != u.team and e.alive]
+        excluded = set(exclude or ())
+        enemies = [(e.uid, e.slot) for e in self.units.values()
+                   if e.team != u.team and e.alive and e.uid not in excluded]
         if self.statuses.has(u.uid, "解神掌控"):
             marked = [enemy for enemy in enemies if self.statuses.has(enemy[0], "解神印记")]
             if marked:
@@ -663,6 +665,17 @@ class Engine(object):
                 self.unsupported("技能 %s 的选目标规则需要极限战斗力，按默认规则选目标" % skill["id"],
                                  "技能 %s" % skill["id"])
         return pick_with_status(u.slot, enemies, focus, hidden)
+
+    def pick_targets(self, u, skill, count, report=True, exclude=()):
+        """按单体技能原有选目标规则逐个补选不同的存活敌方。"""
+        picked = []
+        for index in range(count):
+            target = self.pick_target(u, skill, report=report and index == 0,
+                                      exclude=tuple(exclude) + tuple(picked))
+            if target is None:
+                break
+            picked.append(target)
+        return picked
 
     def skill_for(self, u, kind):
         """本次出手用的技能：「变身为契约精灵」期间用契约精灵的同类技能（极 7532，待验证），否则用自己的。"""
@@ -735,17 +748,27 @@ class Engine(object):
             self.round_element_ults[(u.team, u.element)] += 1
         self._emit({"type": "出手", "actor": u.uid, "skill_id": skill["id"], "kind": kind, "vigour": u.vigour,
                     "from_queue": from_queue, "extra": extra})
+        auto_targeting = targets is None
         if targets is None:
             if skill.get("no_attack"):           # 只辅助的形态技能（圣盾形态）：不选敌方目标、不造成伤害
                 targets = []
             else:
-                tuid = self.pick_target(u, skill)
-                targets = [tuid] if tuid else []
+                targets = self.pick_targets(u, skill, skill.get("count", 1))
         self.current_targets = list(targets)
         self.current_target_count = len(self.current_targets) if target_count is None else target_count
         target = self.units[targets[0]] if targets else None
         # 假定：出手前先选目标；若钩子改变目标的可选性（例如获得隐身），本次不重新选，待验证。
         self.fire("出手前", actor=u, target=target)
+        if auto_targeting and not skill.get("no_attack") and skill.get("count", 1) > 1:
+            wide = self.statuses.get(u.uid, WIDE_ATTACK_STATUS)
+            if wide is not None:
+                extra_count = wide.params.get("value", 0)
+                if isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0:
+                    targets.extend(self.pick_targets(u, skill, extra_count, report=False, exclude=targets))
+                self.remove_status(u.uid, WIDE_ATTACK_STATUS, "广域打击")
+                self.current_targets = list(targets)
+                if target_count is None:
+                    self.current_target_count = len(targets)
         # 出手前读取此前次数；额外出手也经过这里，不改变原有超杀计数。
         self.unit_counters[(u.uid, "本大回合出手次数")] += 1
         if isinstance(skill.get("id"), int):
@@ -1661,6 +1684,8 @@ class Engine(object):
                     "source": source})
         if status.shared_key is not None and outcome != "immune":
             self.add_shared_status_holder(status.shared_key, uid)
+        if outcome != "immune" and is_no_action_status(status):
+            self.fire("获得无法行动", target=self.units[uid])
         return outcome
 
     def consume_status(self, uid, name, source, n=1):
@@ -1955,6 +1980,11 @@ class Engine(object):
         if "per_round" in limit:
             key = (bi, slot, "round", self.round) + ((actor_key,) if actor_key is not None else ())
             caps.append((key, limit["per_round"]))
+        if "per_turn" in limit:
+            team = self.bindings[bi][1]
+            key = (bi, slot, "turn", team, self.queue.turns[team]) + (
+                (actor_key,) if actor_key is not None else ())
+            caps.append((key, limit["per_turn"]))
         if any(self.counters[key] >= cap for key, cap in caps):
             return False
         for key, _ in caps:

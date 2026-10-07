@@ -12,8 +12,8 @@ from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job
 from .model import CONTRACT_KINDS
 
-TIMINGS = ("开战", "大回合开始", "出手前", "攻击前", "受击", "受击后", "击杀", "首次死亡", "出手后", "出手结算后",
-           "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后")
+TIMINGS = ("开战", "大回合开始", "出手前", "攻击前", "受击", "受击后", "获得无法行动", "击杀", "首次死亡",
+           "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后")
 # 神属性（神草、神水、神火、神暗、神光、神灵、神无极），与 psychic.ELEMENTS 一致
 GOD_ELEMENTS = frozenset(("21", "22", "23", "24", "25", "26", "27"))
 ROUND_SKILL_COUNTER = "本大回合技能%d出手次数"   # 引擎每次出手按技能号累加，大回合开始清零
@@ -54,11 +54,12 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "actor.first_action_round", "team.resource_between",
               "event.immune", "event.dodged", "event.restraint_lt", "event.restraint_lte", "event.hp_unchanged",
               "event.target_count_gte", "owner.actions_turn_gte", "owner.is_contract_of_caster",
-              "owner.shield_gt0", "target.power_gte_owner_plus")
+              "owner.shield_gt0", "target.power_gte_owner_plus", "team.active_psychic_in",
+              "team.alive_lt_enemy", "enemy.has_dead")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
 STATUSES = ("文档确认", "实战验证", "待验证")
-_PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", "register")
+_PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", "register", "requires")
 _TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit")
 
 
@@ -78,6 +79,9 @@ def load_plugin(data, where="插件"):
         raise PluginError("%s：source 应为对象" % where)
     if "note" in data and not isinstance(data["note"], str):
         raise PluginError("%s：note 应为字符串" % where)
+    requires = data.get("requires", [])
+    if not (isinstance(requires, list) and all(isinstance(pid, str) and pid for pid in requires)):
+        raise PluginError("%s：requires 应为插件 ID 字符串列表" % where)
     params = data.get("params") or {}
     if not isinstance(params, dict) or not all(
             isinstance(k, str) and k and (
@@ -91,10 +95,14 @@ def load_plugin(data, where="插件"):
     if not isinstance(triggers, list) or not triggers:
         raise PluginError("%s：triggers 应为非空列表" % where)
     label = "%s（%s）" % (where, data["id"])
-    return {"id": data["id"], "name": data["name"], "status": data["status"],
-            "source": data.get("source") or {}, "params": dict(params),
-            "register": _check_register(data.get("register", []), "%s.register" % label),
-            "triggers": [_check_trigger(t, "%s.triggers[%d]" % (label, n), params) for n, t in enumerate(triggers)]}
+    result = {"id": data["id"], "name": data["name"], "status": data["status"],
+              "source": data.get("source") or {}, "params": dict(params),
+              "register": _check_register(data.get("register", []), "%s.register" % label),
+              "triggers": [_check_trigger(t, "%s.triggers[%d]" % (label, n), params)
+                           for n, t in enumerate(triggers)]}
+    if "requires" in data:
+        result["requires"] = list(requires)
+    return result
 
 
 def _check_register(entries, where):
@@ -290,6 +298,13 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 team.resource_between 应为 {name: 资源名, min/max: 非负整数且 min≤max}" % where)
         if key == "owner.transformed" and not isinstance(value, bool):
             raise PluginError("%s：条件 owner.transformed 应为 true/false" % where)
+        if key == "team.active_psychic_in" and (
+                not isinstance(value, list) or not value
+                or not all(isinstance(skill_id, int) and not isinstance(skill_id, bool) and skill_id >= 1
+                           for skill_id in value)):
+            raise PluginError("%s：条件 team.active_psychic_in 应为正整数技能号列表" % where)
+        if key in ("team.alive_lt_enemy", "enemy.has_dead") and not isinstance(value, bool):
+            raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
     target = t.get("target")
     if target is not None and target not in SELECTORS:
         raise PluginError("%s：未知选择器 %r" % (where, target))
@@ -311,11 +326,12 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：积木 %s 需要 target" % (where, e["effect"]))
     limit = t.get("limit")
     if limit is not None:
-        # per_battle、per_round 至少一项（可同时写：「每个大回合可触发1次，共可触发3次」）；
+        # per_battle、per_round、per_turn 至少一项；
         # group 让同一插件里的多个触发器共用计数（「上述所有效果可触发6次」跨条件分支）
-        caps = {k: v for k, v in limit.items() if k in ("per_battle", "per_round")} if isinstance(limit, dict) else {}
+        caps = {k: v for k, v in limit.items()
+                if k in ("per_battle", "per_round", "per_turn")} if isinstance(limit, dict) else {}
         ok = (isinstance(limit, dict) and caps and set(limit) <= {
-                  "per_battle", "per_round", "group", "per_actor", "group_mode"}
+                  "per_battle", "per_round", "per_turn", "group", "per_actor", "group_mode"}
               and all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in caps.values())
               and ("per_actor" not in limit or limit["per_actor"] is True)
               and ("group_mode" not in limit or
@@ -323,7 +339,7 @@ def _check_trigger(t, where, declared=()):
                     and bool(limit.get("group"))))
               and (isinstance(limit.get("group"), str) and limit["group"] if "group" in limit else True))
         if not ok:
-            raise PluginError("%s：limit 应为 per_battle/per_round 正整数，per_actor 只能与次数上限同写且为 true"
+            raise PluginError("%s：limit 应为 per_battle/per_round/per_turn 正整数，per_actor 只能与次数上限同写且为 true"
                               % where)
     return {"when": t["when"], "if": dict(cond), "target": target, "filter": dict(filt), "do": effects,
             "limit": dict(limit) if limit else None}
@@ -405,6 +421,24 @@ def matches(cond, ctx, report_unsupported=None):
             owner_power = owner.spec.get("power_max") if owner is not None else None
             target_power = target.spec.get("power_max") if target is not None else None
             if owner_power is None or target_power is None or target_power < owner_power + want:
+                return False
+            continue
+        if key == "team.active_psychic_in":
+            active = (ctx.get("scene") or {}).get("active_psychic") or {}
+            if active.get(str(ctx.get("team"))) not in want:
+                return False
+            continue
+        if key == "team.alive_lt_enemy":
+            units = ctx.get("units") or {}
+            alive = sum(1 for unit in units.values() if unit.alive and unit.team == ctx.get("team"))
+            enemy_alive = sum(1 for unit in units.values() if unit.alive and unit.team != ctx.get("team"))
+            if (alive < enemy_alive) != want:
+                return False
+            continue
+        if key == "enemy.has_dead":
+            units = ctx.get("units") or {}
+            has_dead = any(not unit.alive and unit.team != ctx.get("team") for unit in units.values())
+            if has_dead != want:
                 return False
             continue
         if key in ("team.dead_count_gte", "team.dead_count_lt"):   # 己阵（插件绑定阵营）已死亡单位数，含契约/神使

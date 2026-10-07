@@ -4,6 +4,8 @@ import copy
 # 「对方完整回合」：在持有者对方阵营的完整回合结束时递减（如给自己挂「持续2个敌阵完整回合」）
 DURATION_UNITS = ("大回合", "出手", "完整回合", "对方完整回合", "受击", "受到攻击")
 TAGS = ("正面", "负面", "初级", "高级", "控制", "灵初")
+NO_ACTION_STATUS_NAMES = frozenset(("无法行动", "灵力枷锁"))
+WIDE_ATTACK_STATUS = "广域打击"
 
 
 class StatusError(ValueError):
@@ -49,6 +51,11 @@ class Status(object):
         return {"name": self.name, "source": self.source, "stacks": self.stacks, "max_stacks": self.max_stacks,
                 "charges": self.charges, "duration": copy.deepcopy(self.duration), "tags": sorted(self.tags),
                 "params": copy.deepcopy(self.params)}
+
+
+def is_no_action_status(status):
+    """状态名或参数表明获得后会令持有者跳过出手。"""
+    return status.name in NO_ACTION_STATUS_NAMES or status.params.get("no_action") is True
 
 
 # 按「名称 + 数值」区分的增减伤状态：同源同值再次获得时叠层，不同来源或数值各存一份；汇总时按名称相加再按

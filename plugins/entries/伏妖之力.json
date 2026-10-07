@@ -1,0 +1,22 @@
+{
+  "id": "词条:伏妖之力",
+  "name": "伏妖之力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "伏妖之力"},
+  "note": "持有者受到攻击后仍存活且计数不少于1时，令攻击者获得持续1次出手的灵力枷锁；效果可被264点抵抗之力抵消。是否消耗伏妖之力待试用验证，当前不扣点。",
+  "triggers": [
+    {
+      "when": "受击后",
+      "if": {
+        "target.is_owner": true,
+        "target.alive": true,
+        "owner.counter_gte": {"name": "伏妖之力", "value": 1}
+      },
+      "target": "行动者",
+      "do": [
+        {"effect": "加状态", "name": "灵力枷锁", "duration": {"unit": "出手", "left": 1},
+         "cost": {"kind": "抵抗之力", "value": 264}}
+      ]
+    }
+  ]
+}

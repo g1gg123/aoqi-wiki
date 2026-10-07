@@ -778,6 +778,24 @@ def _scene(scene):
     return sc
 
 
+def _infer_active_psychics(units, scene, warnings):
+    """阵型代码缺少生效通灵技时，仅在该阵营恰好有一位通灵师时推定。"""
+    active = scene.setdefault("active_psychic", {"0": None, "1": None})
+    for team in (0, 1):
+        key = str(team)
+        if active.get(key) is not None:
+            continue
+        psychics = [unit.get("psychic") for unit in units
+                    if unit.get("team") == team and isinstance(unit.get("psychic"), dict)]
+        if len(psychics) == 1:
+            skill_id = _first_int(psychics[0].get("skill_id"))
+            if skill_id is not None:
+                active[key] = skill_id
+                warnings.append("阵营%d没有阵型代码，生效通灵技按唯一通灵师推定为 %d" % (team, skill_id))
+        elif len(psychics) > 1:
+            warnings.append("阵营%d有多位通灵师且没有阵型代码，生效通灵技未知" % team)
+
+
 def _vigour(unit):
     return (unit.get("initial") or {}).get("vigour") or 0
 
@@ -1090,6 +1108,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         element_skill_sources.extend(formation_result["element_skills"])
     arena_adjust_sources = _arena_adjust_plugins(src, units, battle_scene, warnings, battle=battle)
     assembled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
+    _infer_active_psychics(units, battle_scene, warnings)
     unmodeled = dict(assembled)
     if formation_result is not None:
         _record_formation_unmodeled(unmodeled, formation_result["unmodeled"])
@@ -1242,6 +1261,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             unit["element"] = _dictionary_element(src, unit.get("race_id"))
     arena_adjust_sources = _arena_adjust_plugins(src, units + enemy, battle_scene, warnings)
     assembled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
+    _infer_active_psychics(units + enemy, battle_scene, warnings)
     unmodeled = dict(assembled)
     _record_formation_unmodeled(unmodeled, formation_result["unmodeled"])
     handler_aliases = list(getattr(assembled, "handler_aliases", ()))

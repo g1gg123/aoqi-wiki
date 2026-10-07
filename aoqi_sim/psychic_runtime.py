@@ -23,8 +23,6 @@ from .jobs import base_job, is_speed
 from .status import Status
 
 SOURCE = "通灵技"
-# 「无法行动」的近似判定：引擎还没有这一状态，只能按控制类状态名判断（沿用伏妖处理器）
-CONTROL_STATUSES = ("无法行动", "灵力枷锁", "眩晕", "冰冻", "封印", "混乱", "睡眠", "石化")
 IMPLEMENTED = ("首次死亡", "开战", "回合内出手", "敌方无法行动", "伤害累计", "存活属性计数",
                "出手目标数", "出手次数表", "阵营资源阈值", "神平衡增减伤")
 
@@ -153,9 +151,9 @@ def register(api, psychic):
             if rule["side"] == "受击":
                 _settle_damage_rule(api, rule, index, source)
 
-    def on_enemy_struck(api, ctx):
-        target = ctx["target"]
-        if target is None or target.team == api.team or not _incapacitated(api, target.uid):
+    def on_incapacitated(api, ctx):
+        target = ctx.get("target")
+        if target is None or target.team == api.team:
             return
         for rule in rules:
             if rule["type"] != "敌方无法行动":
@@ -212,8 +210,7 @@ def register(api, psychic):
     api.on("出手前", on_before_action, when_dead=True)
     api.on("出手结算后", on_action_settled, when_dead=True)
     api.on("受击后", on_after_hit, when_dead=True)
-    api.on("受击", on_enemy_struck, when_dead=True)
-    api.on("击杀", on_enemy_struck, when_dead=True)
+    api.on("获得无法行动", on_incapacitated, when_dead=True)
     api.on("通灵", on_psychic, when_dead=True)
 
 
@@ -291,10 +288,6 @@ def _matches(unit, flt):
     if "job" in flt:
         return flt["job"] == "神速" and is_speed(unit.spec.get("job"))
     return False
-
-
-def _incapacitated(api, uid):
-    return any(api.has_status(uid, name) for name in CONTROL_STATUSES)
 
 
 def _base(api, uid):
