@@ -461,7 +461,7 @@ class Engine(object):
         self.turn_actors[side].clear()
 
     def begin_turn(self, side):
-        """一方完整回合开始前，按规则消耗闪避灵力；为零时不生成无意义的资源事件。"""
+        """常规完整回合开始前按规则消耗闪避灵力；为零时不生成无意义的资源事件。"""
         value = self.resources.get(side, {}).get("闪避灵力", {}).get("value", 0)
         if value > 0:
             cost = max(400, math.floor(value * 0.5))
@@ -559,7 +559,8 @@ class Engine(object):
             if side is None:
                 break
             self.turn = self.queue.turns[side]
-            self.begin_turn(side)
+            if not self.queue.extra:
+                self.begin_turn(side)
             u = self.units[uid]
             if u.alive and not self._skip_action(uid):
                 self._act(u, from_queue=not self.queue.extra)

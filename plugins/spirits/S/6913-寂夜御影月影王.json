@@ -1,0 +1,57 @@
+{
+  "id": "精灵:6913:月影王",
+  "name": "寂夜御影月影王",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "出手后，令自身获得[集中·全体]（持续2个己阵完整回合），并令己阵获得800点[闪避灵力]（可触发3次）"
+  },
+  "note": "试用观察：第4、5次超杀仍获得800点[闪避灵力]；第6、12大回合各一次超杀后似乎未增加，原因未明，待验证。",
+  "triggers": [
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "tags": ["正面"],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "完整回合",
+            "left": 2
+          }
+        }
+      ],
+      "limit": {
+        "per_battle": 3
+      }
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "闪避灵力",
+          "value": 800,
+          "side": "己阵"
+        }
+      ]
+    }
+  ],
+  "register": [
+    {
+      "races": [6913],
+      "text": "出手后，令自身获得[集中·全体]（持续2个己阵完整回合），并令己阵获得800点[闪避灵力]（可触发3次）"
+    }
+  ]
+}

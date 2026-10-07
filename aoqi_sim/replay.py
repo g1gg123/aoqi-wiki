@@ -440,8 +440,9 @@ def replay(battle_input, battle, plugins, handlers=None):
         """在通灵管理器回合末预测之后、回合状态递减之前执行战报通灵。"""
         events = list(pending_psychic_events)
         pending_psychic_events[:] = []
-        for event, where in events:
+        for event, where, rec in events:
             _fire_psychic(eng, event, psychic_log, diagnostics, where)
+            _sync_targets(eng, rec, diagnostics, where)
 
     eng.psychic_report_callback = apply_reported_psychics
 
@@ -476,11 +477,12 @@ def replay(battle_input, battle, plugins, handlers=None):
             if window is not None:               # 代表事件（如通灵触发）的灵盾获得并入上一条技能记录的窗口
                 for uid, values in _shield_gains(rec).items():
                     window[1].setdefault(uid, []).extend(values)
-            _sync_targets(eng, rec, diagnostics, where)
             event = psychics.get(rec.get("index"))
             if event is not None:
                 pending_psychic_reports.append({"record": rec.get("index"), "team": event["team"]})
-                pending_psychic_events.append((event, where))
+                pending_psychic_events.append((event, where, rec))
+            else:
+                _sync_targets(eng, rec, diagnostics, where)
             continue
         src = rec.get("source")
         if rec.get("kind") != "skill" or not src:
@@ -534,7 +536,8 @@ def replay(battle_input, battle, plugins, handlers=None):
             if isinstance(turn, int):
                 eng.queue.turns[team] = turn
             eng.turn = turn if isinstance(turn, int) else eng.turn
-            eng.begin_turn(team)
+            if not extra_turn_first:
+                eng.begin_turn(team)
             if eng.queue.immediate:
                 eng.queue.immediate.clear()
         elif turn != turns.get(team):
@@ -552,7 +555,8 @@ def replay(battle_input, battle, plugins, handlers=None):
             if isinstance(turn, int):
                 eng.queue.turns[team] = turn
             eng.turn = turn if isinstance(turn, int) else eng.turn
-            eng.begin_turn(team)
+            if not extra_turn_first:
+                eng.begin_turn(team)
         _close_shield_window(eng, window, checks["shield"])
         window = None
         # 与灵盾同口径：战报把完整回合结束的变化记在结束该回合的那条记录里，引擎在处理下一条记录时才触发回合末，
