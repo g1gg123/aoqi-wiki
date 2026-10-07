@@ -5,7 +5,7 @@
     python tools/trial_regress.py <代码目录> <输出目录> --inputs <新输入目录>
 
 旧输入（tools/trial_regress.py 的 CASES）是当时的装配结果，插件与子句翻译的后续改动不会进入它们。
-本脚本按旧输入 scene.formation_affix 还原 --affix、sources.unit_panels 还原 --unit-panel；旧输入里养成插件（星神:/元魂:/星轮:）与
+本脚本按旧输入 scene.formation_affix 还原 --affix、sources.unit_panels 还原 --unit-panel、sources.formation_code.code 还原 --code；旧输入里养成插件（星神:/元魂:/星轮:）与
 重新装配结果的差异视为当时用 --unit-plugin 手工增减，补成同样的参数后再生成一次。
 """
 import json
@@ -75,6 +75,9 @@ def main():
         old = json.load(open(inp, encoding="utf-8"))
         out = os.path.join(out_root, name + ".json")
         base_args = ["--affix", _affix(old)] + _panel_args(old)
+        formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
+        if formation:                             # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
+            base_args += ["--code", formation]
         try:
             new = _generate(code, insp, n, out, base_args)
             plugin_args = _plugin_args(old, new)
