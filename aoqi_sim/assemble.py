@@ -250,7 +250,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 continue                  # 只在实际出现克制降魂子句时附加，避免究的通灵子句混挂该效果
             _attach_spirit(unit, spirit_id)
 
-    def take(label, source, n, clause, translation_clause=None):
+    def take(label, source, n, clause, translation_clause=None, strict_translation_clause=False):
         """能翻译的子句挂内联插件；处理器仅放行明确交给翻译器的原句。"""
         source_clause = clause
         if translation_clause is not None:
@@ -273,7 +273,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     break
             pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
             plugin, rest = translate_partial(clause, source, pid)
-            if translation_clause is not None and rest:
+            if strict_translation_clause and rest:
                 plugin = None                 # 分档动作只接受整档翻译，未翻译项保留原始天命子句
             if plugin is not None:
                 if translation_clause is not None:
@@ -284,9 +284,25 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 return
         clauses.append("%s：%s" % (label, source_clause))
 
+    tier_header = {"normal": None, "ultimate": None}
+    tier_header_re = re.compile(
+        r"^(?:出手前|出手后)，(?:若.+?，则)?根据(?:当前大回合(?:释放超杀|出手)的次数|"
+        r"\[[^\]]+\]的层数)获得额外效果：$")
+    tier_line_re = re.compile(r"^(?:第\d+次(?:及以上|及以后)?|\d+层以上)：")
     for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
         for n, c in enumerate(unit["skills"][kind].get("clauses") or [], 1):
-            take(label, kind, n, c)
+            translation_clause = None
+            lines = c.splitlines()
+            if len(lines) > 1 and tier_header_re.match(lines[0].strip()):
+                tier_header[kind] = lines[0].strip()
+            elif tier_header_re.match(c.strip()):
+                tier_header[kind] = c.strip()
+                continue                        # 分档表头只提供上下文，不是可执行子句
+            elif tier_header[kind] and tier_line_re.match(c.strip()):
+                translation_clause = tier_header[kind] + "\n" + c.strip()
+            else:
+                tier_header[kind] = None
+            take(label, kind, n, c, translation_clause=translation_clause)
     for entry in (unit.get("skill_book") or {}).values():
         for n, clause in enumerate(entry.get("clauses") or [], 1):
             if not handled or translate_skills:
@@ -304,15 +320,26 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     continue
             clauses.append("技能%s：%s" % (entry["id"], clause))
     psychic_tier_context = False
+    action_tier_context = None
     for n, clause in enumerate(split_clauses(legend_desc), 1):
         translation_clause = None
+        strict_translation_clause = False
         if psychic_tier_context and re.match(r"^消耗\d+点及以上：", clause):
             translation_clause = "通灵时，根据消耗通灵之魂的数量获得额外效果：\n" + clause
+            strict_translation_clause = True
         if "根据消耗通灵之魂的数量获得额外效果" in clause:
             psychic_tier_context = True
+        elif tier_header_re.match(clause.strip()):
+            action_tier_context = clause.strip()
+            continue                            # 分档表头只提供上下文，不是可执行子句
+        elif action_tier_context and tier_line_re.match(clause.strip()):
+            translation_clause = action_tier_context + "\n" + clause.strip()
+        elif not psychic_tier_context:
+            action_tier_context = None
         if not clause.startswith("拥有"):
             if not handled or clause in handler_translate_clauses:
-                take("天命", "legend", n, clause, translation_clause=translation_clause)
+                take("天命", "legend", n, clause, translation_clause=translation_clause,
+                     strict_translation_clause=strict_translation_clause)
             continue
         if "免疫气势降低" in clause and "词条:免疫气势降低" in entry_ids:
             _attach(unit, "词条:免疫气势降低")

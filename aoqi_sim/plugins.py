@@ -24,7 +24,8 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
              "己阵神平衡", "己阵神盾", "敌阵所有精灵", "目标神攻", "目标非神攻", "攻击目标全体",
              "自身契约精灵", "自身神平衡或神盾契约精灵", "自身神速或神攻契约精灵",
              "自身及神平衡或神盾契约精灵", "自身身后存活精灵") + tuple(
-                 selector % n for selector in ("己阵生命值最低%d位", "己阵存活生命值最低%d位")
+                 selector % n for selector in ("己阵生命值最低%d位", "己阵存活生命值最低%d位",
+                                                "敌阵生命值最低%d位", "己阵生命值上限最高%d位")
                  for n in range(1, 10)) + (
                      "己阵各横排首位", "己阵各横排末位", "敌阵同横排首位", "敌阵同横排末位",
                      "己阵同横排和同纵列", "己阵气势最高神攻", "己阵优先神攻极限战斗力最高1位", "自身及契约精灵",
@@ -32,6 +33,10 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "己阵其他存活极限战斗力最低1位", "己阵其他存活极限战斗力最高1位",
                      "敌阵极限战斗力最高神攻或神速优先", "己阵气势最高且站位最后1位",
                      "施放者", "敌阵与施放者同格", "己阵随机2位神攻", "敌阵双攻最高",
+                     "目标同横排存活单位", "攻击目标所在横排存活单位",
+                     "敌阵首位", "目标与身后相邻1位", "敌阵同横排站位靠前2位",
+                     "目标所在横排双攻最高1位", "自身与己阵同行生命值最低其他1位",
+                     "敌阵与自身同站位",
                      "攻击者同横排首位", "敌阵神通灵师")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
@@ -42,7 +47,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "owner.slot_in", "enemy.same_row_count_gte", "event.damage_positive", "target.status_in",
               "actor.sex", "target.sex", "owner.sex", "owner.team_sex_count_gte",
               "owner.status_stacks_gte",
-              "owner.actions_round_gte",
+              "owner.actions_round_gte", "owner.actions_round_eq", "owner.base_crit_gte",
               "owner.psychic_nth",
               "event.team_turns_mod", "target.status_tags",
               "event.psychic_consumed_gte", "owner.psychic_total_gte",
@@ -154,6 +159,9 @@ def _check_trigger(t, where, declared=()):
         if key == "owner.crit_rate_gte" and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
             raise PluginError("%s：条件 owner.crit_rate_gte 应为非负数" % where)
+        if key == "owner.base_crit_gte" and not (
+                isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
+            raise PluginError("%s：条件 owner.base_crit_gte 应为非负数" % where)
         if key == "owner.actions_round_gte" and not (
                 (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
                 or (isinstance(value, dict) and set(value) == {"gte", "skills"}
@@ -161,8 +169,22 @@ def _check_trigger(t, where, declared=()):
                     and value["gte"] >= 0
                     and isinstance(value["skills"], list) and value["skills"]
                     and all(isinstance(s, int) and not isinstance(s, bool) and s >= 1
-                            for s in value["skills"]))):
-            raise PluginError("%s：条件 owner.actions_round_gte 应为非负整数或 {gte, skills}" % where)
+                            for s in value["skills"]))
+                or (isinstance(value, dict) and set(value) == {"gte", "skill_kind"}
+                    and isinstance(value["gte"], int) and not isinstance(value["gte"], bool)
+                    and value["gte"] >= 0 and value["skill_kind"] in ("normal", "ultimate", "all"))):
+            raise PluginError("%s：条件 owner.actions_round_gte 应为非负整数、{gte, skills} 或 {gte, skill_kind}" % where)
+        if key == "owner.actions_round_eq" and not (
+                (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+                or (isinstance(value, dict) and set(value) in (
+                    frozenset(("eq", "skills")), frozenset(("eq", "skill_kind")))
+                    and isinstance(value["eq"], int) and not isinstance(value["eq"], bool)
+                    and value["eq"] >= 0
+                    and (("skills" in value and isinstance(value["skills"], list) and value["skills"]
+                          and all(isinstance(s, int) and not isinstance(s, bool) and s >= 1
+                                  for s in value["skills"]))
+                         or ("skill_kind" in value and value["skill_kind"] in ("normal", "ultimate"))))):
+            raise PluginError("%s：条件 owner.actions_round_eq 应为非负整数或 {eq, skills/skill_kind}" % where)
         if key == "owner.actions_turn_gte" and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 owner.actions_turn_gte 应为正整数" % where)
@@ -599,11 +621,52 @@ def matches(cond, ctx, report_unsupported=None):
             owner, counters = ctx.get("owner"), ctx.get("unit_counters")
             if owner is None or counters is None:
                 return False
-            if isinstance(want, dict):           # 只数本大回合用指定技能的出手
+            if isinstance(want, dict) and "skills" in want:  # 只数本大回合用指定技能的出手
                 done = sum(counters.get((owner.uid, ROUND_SKILL_COUNTER % sid), 0) for sid in want["skills"])
                 if done < want["gte"]:
                     return False
+            elif isinstance(want, dict):
+                kind = want["skill_kind"]
+                total = counters.get((owner.uid, "本大回合出手次数"), 0)
+                ultimates = counters.get((owner.uid, "本大回合超杀次数"), 0)
+                done = total if kind == "all" else (ultimates if kind == "ultimate" else total - ultimates)
+                if (kind != "ultimate" and ctx.get("timing") == "出手前"
+                        and ctx.get("actor") is owner
+                        and (kind == "all" or ctx.get("kind") == "normal")):
+                    done += 1
+                if done < want["gte"]:
+                    return False
             elif counters.get((owner.uid, "本大回合出手次数"), 0) < want:
+                return False
+            continue
+        if key == "owner.actions_round_eq":
+            owner, counters = ctx.get("owner"), ctx.get("unit_counters")
+            if owner is None or counters is None:
+                return False
+            if isinstance(want, dict):
+                expected = want["eq"]
+                if "skills" in want:
+                    done = sum(counters.get((owner.uid, ROUND_SKILL_COUNTER % sid), 0)
+                               for sid in want["skills"])
+                    if (ctx.get("timing") == "出手前" and ctx.get("actor") is owner
+                            and ctx.get("skill_id") in want["skills"]):
+                        done += 1
+                else:
+                    kind = want["skill_kind"]
+                    if kind == "ultimate":
+                        done = counters.get((owner.uid, "本大回合超杀次数"), 0)
+                    else:
+                        done = (counters.get((owner.uid, "本大回合出手次数"), 0)
+                                - counters.get((owner.uid, "本大回合超杀次数"), 0))
+                        if (ctx.get("timing") == "出手前" and ctx.get("actor") is owner
+                                and ctx.get("kind") == "normal"):
+                            done += 1
+            else:
+                expected = want
+                done = counters.get((owner.uid, "本大回合出手次数"), 0)
+                if ctx.get("timing") == "出手前" and ctx.get("actor") is owner:
+                    done += 1
+            if done != expected:
                 return False
             continue
         if key == "owner.psychic_nth":           # 本队第几次通灵；本次「通灵」时机里已包含本次
@@ -644,6 +707,11 @@ def matches(cond, ctx, report_unsupported=None):
                 return False
             continue
         if key == "owner.crit_rate_gte":
+            owner = ctx.get("owner")
+            if owner is None or (owner.panel.get("暴击率") or 0) < want:
+                return False
+            continue
+        if key == "owner.base_crit_gte":
             owner = ctx.get("owner")
             if owner is None or (owner.panel.get("暴击率") or 0) < want:
                 return False
@@ -835,6 +903,55 @@ def select(selector, filt, ctx, units, allow_dead=()):
         if picked and selector.endswith("所在横排"):
             row = picked[0].slot % 3
             picked = sorted((u for u in enemies if u.slot % 3 == row), key=lambda u: (u.slot, u.uid))
+    elif selector == "敌阵首位":
+        enemies = [u for u in units.values() if u.team != ctx["team"] and u.alive]
+        picked = sorted(enemies, key=lambda u: (u.slot, u.uid))[:1]
+    elif selector == "敌阵与自身同站位":
+        owner = ctx.get("owner")
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if u.team != owner.team and u.alive and u.slot == owner.slot),
+            key=lambda u: (u.slot, u.uid))
+    elif selector == "目标同横排存活单位" or selector == "攻击目标所在横排存活单位":
+        target = ctx.get("target")
+        picked = [] if target is None else sorted(
+            (u for u in units.values() if u.team != ctx["team"] and u.alive
+             and u.slot % 3 == target.slot % 3), key=lambda u: (u.slot, u.uid))
+    elif selector == "目标与身后相邻1位":
+        target = ctx.get("target")
+        picked = []
+        if target is not None:
+            picked = [target] + sorted(
+                (u for u in units.values() if u.team == target.team and u.alive
+                 and u.slot % 3 == target.slot % 3 and u.slot // 3 == target.slot // 3 + 1),
+                key=lambda u: (u.slot, u.uid))[:1]
+    elif selector == "敌阵同横排站位靠前2位":
+        owner = ctx.get("owner")
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if u.team != owner.team and u.alive
+             and u.slot % 3 == owner.slot % 3), key=lambda u: (u.slot // 3, u.slot, u.uid))[:2]
+    elif selector == "目标所在横排双攻最高1位":
+        target = ctx.get("target")
+        candidates = [] if target is None else [
+            u for u in units.values() if u.team != ctx["team"] and u.alive
+            and u.slot % 3 == target.slot % 3]
+
+        def row_attack(unit):
+            values = [unit.stat(name) for name in ("超物攻", "超魔攻")]
+            return max((value for value in values if value is not None), default=0)
+        picked = sorted(candidates, key=lambda u: (-row_attack(u), u.slot, u.uid))[:1]
+    elif selector == "自身与己阵同行生命值最低其他1位":
+        owner = ctx.get("owner")
+        picked = [] if owner is None else [owner] + sorted(
+            (u for u in units.values() if u.team == owner.team and u.alive and u.uid != owner.uid
+             and u.slot % 3 == owner.slot % 3), key=lambda u: (u.hp, u.slot, u.uid))[:1]
+    elif selector.startswith("敌阵生命值最低"):
+        count = int(selector[len("敌阵生命值最低"):-1])
+        picked = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
+                        key=lambda u: (u.hp, u.slot, u.uid))[:count]
+    elif selector.startswith("己阵生命值上限最高"):
+        count = int(selector[len("己阵生命值上限最高"):-1])
+        picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive),
+                        key=lambda u: (-u.max_hp, u.slot, u.uid))[:count]
     elif selector == "敌阵与目标同属性生命上限最高2位其他":
         target = ctx.get("target")
         picked = [] if target is None else sorted(

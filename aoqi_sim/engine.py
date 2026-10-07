@@ -82,13 +82,15 @@ class UnitState(object):
         self.conditional = []                    # 条件修正（整场有效，按本次结算的条件生效）
         self.active_mods = {}                    # 本次结算中生效的条件修正，引擎在 _predict 期间填入
         self.active_zone_mods = {}               # 本次结算中生效的来源乘区条件修正
+        self.active_crit_bonus = 0.0              # 本次完整出手消耗的最高暴击蓄力
         self.unique_bonuses = set()               # 已生效过的「不可叠加」属性加成（积木 unique 字段）
         self.status_mods = dict                  # 由引擎替换为「当前状态携带的修正」，见 mods.py
         self.status_zone_mods = dict             # 由引擎替换为「独立乘区状态携带的修正」
 
     def mod(self, key):
         """战斗中修正项（伤害提升、受伤减少、暴伤提升、特殊属性等）= 定值 + 状态携带 + 本次生效的条件修正。"""
-        return self.flat[key] + self.status_mods().get(key, 0.0) + self.active_mods.get(key, 0.0)
+        bonus = self.active_crit_bonus if key == "暴击率" else 0.0
+        return self.flat[key] + self.status_mods().get(key, 0.0) + self.active_mods.get(key, 0.0) + bonus
 
     def zone_mods(self):
         """合并常驻与本次生效的来源乘区修正。"""
@@ -726,6 +728,8 @@ class Engine(object):
         """
         prev, self.acting_extra = self.acting_extra, extra
         prev_vigour_before = self.current_vigour_before
+        prev_crit_bonus = u.active_crit_bonus
+        u.active_crit_bonus = 0.0
         self.turn_actors[u.team].append(u.uid)
         # 「变身为契约精灵（持续1次完整出手）」：出手开始时已变身的，整次出手（含出手结算后钩子）结束后变回；
         # 本次出手中才获得的留到下一次出手
@@ -745,6 +749,7 @@ class Engine(object):
             finally:
                 self.acting_extra = prev
                 self.current_vigour_before = prev_vigour_before
+                u.active_crit_bonus = prev_crit_bonus
                 if transformed:
                     self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
 
@@ -794,6 +799,7 @@ class Engine(object):
         predicted = []
         if not u.alive and not servant_action:   # 出手前钩子里被打死：不结算气势、不触发「出手后」
             return predicted
+        self._consume_critical_charge(u)
         source = "技能 %s" % skill["id"]
         # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
         # 攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
@@ -858,7 +864,7 @@ class Engine(object):
             self.pending_extra = [(uid, kind)] * n + self.pending_extra
             self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind, "source": source})
         elif kind == "连携":
-            self.add_status(uid, Status("待发连携", source, charges=1), source)
+            self.add_status(uid, Status("待发连携", source, charges=max(1, int(times))), source)
         elif kind in ("跟随出手", "随从超杀"):
             if kind == "跟随出手" and self.acting_extra in ("跟随出手", "连续出手"):
                 return
@@ -881,6 +887,19 @@ class Engine(object):
                         "source": source})
         else:
             self.unsupported("未知的额外出手类型 %s" % kind, source)
+
+    def _consume_critical_charge(self, unit):
+        """每次出手最多消耗一份暴击蓄力，并选数值最高的一份用于本次出手。"""
+        charges = [status for status in self.statuses.get_all(unit.uid, "暴击蓄力")
+                   if status.charges is not None and status.charges > 0]
+        if not charges:
+            return
+        status = max(charges, key=lambda item: (item.params.get("value", 0), item.source))
+        unit.active_crit_bonus = status.params.get("value", 0)
+        if self.statuses.consume_instance(unit.uid, status):
+            self._emit({"type": "状态结束", "unit": unit.uid, "name": "暴击蓄力", "source": status.source})
+        self._emit({"type": "效果", "effect": "暴击蓄力", "unit": unit.uid,
+                    "value": unit.active_crit_bonus, "source": status.source})
 
     def _trigger_links(self, actor):
         """出手结束后结算待发连携：按格子编号，每个完整回合全阵最多 4 次（待验证）。"""
@@ -1948,6 +1967,7 @@ class Engine(object):
                     continue
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": team, "event_team": event_team,
                        "params": params, "round": self.round, "kind": self.current_kind,
+                       "timing": timing,
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
                        "unit_counters": self.unit_counters,
                        "scene": self.input["scene"], "event_damage": event_damage, "event_hit": event_hit,

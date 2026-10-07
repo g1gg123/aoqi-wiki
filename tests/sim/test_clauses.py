@@ -160,10 +160,18 @@ def test_enemy_row_position_counts_as_enemy_for_full_turn_duration():
     assert other["do"][0]["duration"] == {"unit": "对方完整回合", "left": 1}
 
 
-def test_partial_translation_does_not_split_coordinated_unmodeled_action():
+def test_tier_batch_translates_coordinated_row_vigour_and_status():
     clause = ("前3个大回合开始时，令敌阵同横排站位最前的1位精灵降低气势100点"
               "（目标可消耗165点[抵抗之力]令该效果无效）、获得[疗愈衰减·60%]")
-    assert translate_partial(clause, "legend", "子句:部分站位") == (None, [clause])
+    plugin, rest = translate_partial(clause, "legend", "子句:部分站位")
+    assert plugin is not None and rest == []
+    trigger = only(plugin)
+    assert trigger["target"] == "敌阵同横排首位"
+    assert trigger["if"] == {"round.lte": 3}
+    assert trigger["do"][0]["effect"] == "改气势"
+    assert trigger["do"][0]["value"] == -100
+    assert trigger["do"][0]["cost"] == {"kind": "抵抗之力", "value": 165}
+    assert trigger["do"][1]["name"] == "疗愈衰减"
 
 
 def test_before_action_target_action_is_supported():
@@ -263,8 +271,10 @@ def test_partial_translation_keeps_known_parts():
     assert p["triggers"][0]["if"] == {"actor.is_owner": True, "skill.id": 106983}
     assert rest == ["并获得[集中·全体]（受到攻击后，若没有触发格挡或免疫，则移除[集中·全体]）"]
     p, rest = translate_partial("出手前，获得200点[格挡之力]与1次[暴击蓄力·300%]", "normal", "x", skill_id=1)
-    assert p["triggers"][0]["do"] == [{"effect": "改计数", "name": "格挡之力", "value": 200}]
-    assert rest == ["1次[暴击蓄力·300%]"]
+    assert p["triggers"][0]["do"][0] == {"effect": "改计数", "name": "格挡之力", "value": 200}
+    assert p["triggers"][0]["do"][1]["name"] == "暴击蓄力"
+    assert p["triggers"][0]["do"][1]["charges"] == 1
+    assert rest == []
 
 
 @pytest.mark.parametrize("clause", [
@@ -272,9 +282,17 @@ def test_partial_translation_keeps_known_parts():
     "出手后，获得[连击]，获得[暴击蓄力·50%]（仅触发3次）",                    # 新写法同样不能把限制移给已翻译片段
     "出手后，获得[暴击蓄力·50%]",                                             # 没有可翻译的部分
 ])
-def test_partial_translation_rejects_whole(clause):
+def test_critical_charge_and_extra_action_translate_with_local_limits(clause):
     from aoqi_sim.clauses import translate_partial
-    assert translate_partial(clause, "ultimate", "x") == (None, [clause])
+    plugin, rest = translate_partial(clause, "ultimate", "x")
+    assert plugin is not None and rest == []
+    triggers = plugin["triggers"]
+    assert any(effect.get("name") == "暴击蓄力" for row in triggers for effect in row["do"])
+    if "连击" in clause:
+        assert any(effect.get("kind") == "连击" for row in triggers for effect in row["do"])
+        charge = next(row for row in triggers if any(effect.get("name") == "暴击蓄力" for effect in row["do"]))
+        if "触发3次" in clause:
+            assert charge["limit"] == {"per_battle": 3}
 
 
 def test_conditional_attack_job_with_else_branch():
@@ -446,15 +464,22 @@ def test_psychic_cumulative_consumption_translates_permanent_statuses_once():
         assert all("duration" not in effect for effect in trigger["do"])
 
 
-def test_per_affected_spirit_trigger_limit_stays_unrecognized():
+def test_first_death_clause_counts_each_spirit_once():
     clause = "己阵与敌阵精灵死亡后，令灵初正理获得1点[轮回灵力]（每位精灵仅触发1次）"
     plugin, rest = translate_partial(clause, "legend", "子句:1:legend:1")
-    assert plugin is None or rest
+    assert plugin is not None and rest == []
+    assert plugin["triggers"][0]["when"] == "首次死亡"
+    assert plugin["triggers"][0]["do"] == [{"effect": "改计数", "name": "轮回灵力", "value": 1}]
 
 
-def test_unrecognized_status_is_not_accepted_with_new_trigger_limit():
+def test_wide_strike_status_is_accepted_with_duration_and_trigger_limit():
     clause = "出手前，获得[广域打击·1]（持续1次出手，仅触发1次）"
-    assert translate_partial(clause, "ultimate", "子句:1:ultimate:1") == (None, [clause])
+    plugin, rest = translate_partial(clause, "ultimate", "子句:1:ultimate:1")
+    assert plugin is not None and rest == []
+    trigger = only(plugin)
+    assert trigger["do"][0]["name"] == "广域打击"
+    assert trigger["do"][0]["duration"] == {"unit": "出手", "left": 1}
+    assert trigger["limit"] == {"per_battle": 1}
 
 
 def test_contract_summon_prefix_is_normalized_for_translate_and_partial():
@@ -628,7 +653,7 @@ def test_soul_fragment_is_not_bound_by_neighbour_limit(clause):
     assert translate_partial(clause, "ultimate", "子句:0:ultimate:1")[1] == []
 
 
-def test_incoming_attack_and_attack_after_conditions_stay_narrow():
+def test_incoming_attack_and_attack_after_conditions_use_distinct_owners():
     plugin, rest = translate_partial("受到攻击后，若自身持有灵盾，降低敌阵1点通灵之魂", "legend", "子句:0:legend:1")
     assert plugin is None or rest
     # 闪避建模后「若触发免疫/闪避」按受击结果条件翻译（event.immune / event.dodged）
@@ -647,7 +672,13 @@ def test_incoming_attack_and_attack_after_conditions_stay_narrow():
     plugin, rest = translate_partial(
         "攻击后，令目标降低气势100点（目标可消耗165点[抵抗之力]令该效果无效；每个大回合仅触发1次）",
         "legend", "子句:0:legend:2")
-    assert plugin is None or rest
+    assert plugin is not None and rest == []
+    trigger = only(plugin)
+    assert trigger["when"] == "受击后"
+    assert trigger["if"] == {"actor.is_owner": True}
+    assert trigger["target"] == "目标"
+    assert trigger["limit"] == {"per_round": 1}
+    assert trigger["do"][0]["cost"] == {"kind": "抵抗之力", "value": 165}
 
 
 @pytest.mark.parametrize("clause,source,when,selector,effect,limit", [

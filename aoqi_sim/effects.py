@@ -37,7 +37,7 @@ IMPLEMENTED = {
     "按克制倍率降魂": {"per": "number"},
     "百分比伤害": {"multiplier": "number"},
     "毁灭伤害": {"value?": "number", "rate?": "number", "rate_of_hit?": "number", "value_of_hit?": "bool",
-              "value_from_hit?": "hit_multiplier_pct"},
+              "value_from_hit?": "hit_multiplier_pct", "split_total?": "bool"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
               "upgrade?": "upgrade", "shared?": "count",
@@ -149,6 +149,8 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：rate_of_hit 应为正数" % where)
         if "value_of_hit" in d and d["value_of_hit"] is not True:
             raise PluginError("%s：value_of_hit 只能写 true" % where)
+        if "split_total" in d and (d["split_total"] is not True or "rate" not in d):
+            raise PluginError("%s：split_total 只能与 rate 一起写 true" % where)
     if name == "改气势" and "to_full" in d and (d["to_full"] is not True or d["value"] != 0):
         raise PluginError("%s：to_full 只能写 true，且 value 必须为 0" % where)
     if name == "变为被克制属性":
@@ -354,7 +356,10 @@ def apply_effect(engine, effect, targets, ctx, source):
                         hit_source = "受击倍率毁灭伤害·" + (source[3:] if source.startswith("插件 ") else source)
                         engine.destroy_rate(owner.uid, uid, multiplier * effect["rate_of_hit"], hit_source)
                 elif "rate" in effect:
-                    engine.destroy_rate(owner.uid, uid, effect["rate"], source)
+                    rate = effect["rate"]
+                    if effect.get("split_total") and targets:
+                        rate /= len(targets)
+                    engine.destroy_rate(owner.uid, uid, rate, source)
                 else:
                     engine.destroy(owner.uid, uid, effect["value"], source)
             else:

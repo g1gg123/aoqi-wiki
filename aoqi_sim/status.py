@@ -62,7 +62,7 @@ def is_no_action_status(status):
 # 词条上限截断。同源永久与限时效果都叠加（白骑士 trial-14、哆啦 trial-15）：永久的合并层数，限时的各存一份
 # 各自计时（希里欧斯 trial-21）。
 VALUE_KEYED = frozenset(("伤害提升", "受伤降低", "受伤提升", "伤害降低", "暴伤提升",
-                         "固伤提升", "全伤提升", "固伤降低", "闪避率提升"))
+                         "固伤提升", "全伤提升", "固伤降低", "闪避率提升", "暴击蓄力"))
 
 
 class StatusBook(object):
@@ -172,6 +172,16 @@ class StatusBook(object):
         s.charges -= n
         if s.charges <= 0:
             self.remove(uid, name)
+            return True
+        return False
+
+    def consume_instance(self, uid, status, n=1):
+        """只消耗指定的状态实例，供同名不同数值的蓄力效果各自计次。"""
+        if status not in self._by_unit.get(uid, ()) or status.charges is None:
+            return False
+        status.charges -= n
+        if status.charges <= 0:
+            self._by_unit[uid].remove(status)
             return True
         return False
 
