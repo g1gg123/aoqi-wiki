@@ -1,0 +1,34 @@
+{
+  "id": "元素技:507011",
+  "name": "玄皇赋能技",
+  "status": "待验证",
+  "source": {
+    "kind": "赋能技",
+    "skill_id": 507011,
+    "text": "选择己阵1位精灵，令其获得[玄皇之力]（持续1个大回合）；[玄皇之力]：自身受到攻击后，若累计令1000%攻击伤害触发免疫，则令敌阵与己阵灵初玄皇站位相同的精灵获得[灵力枷锁]（持续1次出手；目标可消耗264点[抵抗之力]令该效果无效；仅触发1次）"
+  },
+  "params": {"caster": null},
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [{"effect": "加状态", "name": "玄皇之力", "duration": {"unit": "大回合", "left": 1}}]
+    },
+    {
+      "when": "受击后",
+      "if": {"target.is_owner": true, "event.immune": true, "owner.status": "玄皇之力"},
+      "target": "自身",
+      "do": [{"effect": "改计数", "name": "玄皇之力累计", "value": 0, "value_from_hit": "multiplier_pct"}]
+    },
+    {
+      "when": "受击后",
+      "if": {"target.is_owner": true, "event.immune": true, "owner.status": "玄皇之力",
+             "owner.counter_gte": {"name": "玄皇之力累计", "value": 1000}},
+      "target": "敌阵与施放者同格",
+      "do": [{"effect": "加状态", "name": "灵力枷锁",
+              "duration": {"unit": "出手", "left": 1},
+              "cost": {"kind": "抵抗之力", "value": 264}}],
+      "limit": {"per_battle": 1}
+    }
+  ]
+}

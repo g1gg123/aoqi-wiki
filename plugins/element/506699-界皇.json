@@ -1,0 +1,25 @@
+{
+  "id": "元素技:506699",
+  "name": "界皇赋能技",
+  "status": "待验证",
+  "source": {
+    "kind": "赋能技",
+    "skill_id": 506699,
+    "text": "选择己阵1位精灵，令其获得[界皇之力]；[界皇之力]：完整出手后，若自身在完整回合内的出手次数大于等于3次，则降低敌阵5点通灵之魂，仅触发1次"
+  },
+  "params": {"caster": null},
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [{"effect": "加状态", "name": "界皇之力"}]
+    },
+    {
+      "when": "出手结算后",
+      "if": {"actor.is_owner": true, "owner.status": "界皇之力", "owner.actions_turn_gte": 3},
+      "target": "自身",
+      "do": [{"effect": "改阵营资源", "resource": "通灵之魂", "value": -5, "side": "敌阵"}],
+      "limit": {"per_battle": 1}
+    }
+  ]
+}

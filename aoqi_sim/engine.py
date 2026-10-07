@@ -168,6 +168,7 @@ class Engine(object):
         self.current_vigour_before = None         # 当前这次出手开始时的气势，额外出手各自重新记录
         self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
         self.current_targets = []                 # 当前出手的目标 uid（含出手前钩子）
+        self.current_target_count = 0             # 本次出手的实际受击目标数量（重放时可取战报值）
         self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
         self.current_restrained_multiplier = 0.0  # 本次出手全部克制攻击段的倍率合计
         self.reported_conditions = set()          # 已经报过「不支持」的（条件, 单位），避免重复刷屏
@@ -739,6 +740,7 @@ class Engine(object):
                 tuid = self.pick_target(u, skill)
                 targets = [tuid] if tuid else []
         self.current_targets = list(targets)
+        self.current_target_count = len(self.current_targets) if target_count is None else target_count
         target = self.units[targets[0]] if targets else None
         # 假定：出手前先选目标；若钩子改变目标的可选性（例如获得隐身），本次不重新选，待验证。
         self.fire("出手前", actor=u, target=target)
@@ -1891,6 +1893,7 @@ class Engine(object):
             allow_dead += (actor.uid,)
         self.depth += 1
         try:
+            same_event_groups = set()
             for bi, (plugin, team, owner_uid, params) in enumerate(self.bindings):
                 owner = self.units.get(owner_uid) if owner_uid else None
                 if owner is not None and not owner.alive and target is not owner:
@@ -1900,7 +1903,7 @@ class Engine(object):
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
                        "unit_counters": self.unit_counters,
                        "scene": self.input["scene"], "event_damage": event_damage, "event_hit": event_hit,
-                       "event_hp_loss": event_hp_loss,
+                       "event_hp_loss": event_hp_loss, "event_target_count": self.current_target_count,
                        "engine": self,
                        "psychic_consumed": event_psychic,
                        "psychic_total": self.psychic_total.get(team, 0)}
@@ -1914,8 +1917,15 @@ class Engine(object):
                     targets = select(trig["target"], trig["filter"], ctx, self.units, allow_dead)
                     if not targets and all(eff["effect"] in NEEDS_TARGET for eff in trig["do"]):
                         continue          # 需要目标的积木没有有效目标：整条触发器不执行，也不消耗限额
-                    if not self._take_limit(bi, ti, trig["limit"], actor.uid if actor is not None else None):
+                    limit = trig["limit"]
+                    same_event_group = ((bi, limit["group"]) if limit and
+                                        limit.get("group_mode") == "same_event" else None)
+                    if same_event_group is not None and same_event_group in same_event_groups:
+                        pass
+                    elif not self._take_limit(bi, ti, limit, actor.uid if actor is not None else None):
                         continue
+                    elif same_event_group is not None:
+                        same_event_groups.add(same_event_group)
                     for eff in trig["do"]:
                         apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
             for api in self.handler_bindings:     # 同一时机先插件、后处理器

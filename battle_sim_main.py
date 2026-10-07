@@ -18,7 +18,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from aoqi_client.formation_code import FormationCodeError
+from aoqi_client.formation_code import FormationCodeError, decode
 from aoqi_client.gamemsg import MessageError
 from aoqi_client.panel import PanelError
 from aoqi_client.pcap import PcapError
@@ -139,6 +139,8 @@ def compare_text(report, inp):
 
 def cmd_from_report(a, downloader):
     target = _out_file(a.out)
+    if getattr(a, "code", None) is not None:
+        decode(a.code)
     plugins = load_dir(a.plugins)
     scene, scene_warnings = _scene_options(a, plugins)
     scene = dict(scene or {})
@@ -173,7 +175,8 @@ def cmd_from_report(a, downloader):
     inp, warnings = from_report(src, battle, raws, [] if trial else a.swap or [],
                                 None if trial else a.formation, overrides,
                                 scene=scene, own_element_skills=a.element_skill or (), opponent=opponent,
-                                trial=trial, **_assembly(a, plugins))
+                                trial=trial, formation_code=getattr(a, "code", None),
+                                **_assembly(a, plugins))
     if a.unit_plugin:
         apply_unit_plugins(inp, a.unit_plugin, plugins)
     unit_panel_notices = []
@@ -400,9 +403,13 @@ def cmd_coverage(a):
         print("灵初建模状态：%s；已写入 %s" % (text.splitlines()[0], a.out))
         return 0
     merged = {}
+    formation_code_unmodeled = []
     for path in a.input:
         inp = _read_json(path)
         for item in ((inp.get("sources") or {}).get("unmodeled") or {}).values():
+            if item.get("kind") == "formation_code":
+                formation_code_unmodeled.extend(item.get("items") or [])
+                continue
             key = str(item["race_id"])
             m = merged.setdefault(key, {"name": item["name"], "units": 0, "clauses": [], "entries": []})
             m["units"] += 1
@@ -414,7 +421,12 @@ def cmd_coverage(a):
     for key, m in sorted(merged.items(), key=lambda kv: int(kv[0])):
         lines.append("race%s %s（%d 个单位）" % (key, m["name"], m["units"]))
         lines += ["  子句：" + x for x in m["clauses"]] + ["  词条：" + x for x in m["entries"]]
-    _write(Path(a.out), {"coverage.json": _dump(merged), "coverage.txt": "\n".join(lines) + "\n"})
+    report = dict(merged)
+    if formation_code_unmodeled:
+        report["formation_code"] = {"items": formation_code_unmodeled}
+        lines.append("阵型代码未建模")
+        lines += ["  " + item["text"] for item in formation_code_unmodeled]
+    _write(Path(a.out), {"coverage.json": _dump(report), "coverage.txt": "\n".join(lines) + "\n"})
     print("未建模清单：%d 个 raceId，已写入 %s" % (len(merged), a.out))
     return 0
 
@@ -436,6 +448,7 @@ def main(argv=None):
     r.add_argument("--save-enemy", help="同时把敌方阵容保存到该文件")
     r.add_argument("--affix", type=int, choices=range(10), help="我方阵型加成编号（0–9）")
     r.add_argument("--element-skill", type=int, action="append", help="我方元能技技能号（战报不记录，可重复）")
+    r.add_argument("--code", help="阵型代码（读取我方元素技目标、英雄技与通灵技）")
     r.add_argument("--trial", action="store_true",
                    help="精灵试用战报：双方都按养成模板 5 装配面板，忽略背包与对手记录")
     r.add_argument("--unit-plugin", action="append", type=parse_unit_plugin,

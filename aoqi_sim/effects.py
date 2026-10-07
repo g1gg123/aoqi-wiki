@@ -45,7 +45,8 @@ IMPLEMENTED = {
     "回血": {"value?": "number", "base_hp_rate?": "number", "base?": "str", "revive?": "bool"},
     "额外出手": {"kind": "extra_kind", "times?": "count"},
     "额外回合": {"when": "turn_when"},
-    "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool"},
+    "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool",
+             "value_from_hit?": "hit_value"},
     "生命上限提升": {"rate": "number"},
     "消耗状态": {"name": "str", "n?": "count"},
     "变为克制属性": {},
@@ -191,6 +192,8 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为己阵或敌阵" % where)
     if kind == "count" and not (isinstance(v, int) and not isinstance(v, bool) and v >= 1):
         raise PluginError("%s 应为正整数" % where)
+    if kind == "hit_value" and v != "multiplier_pct":
+        raise PluginError("%s 应为 multiplier_pct" % where)
     if kind == "dict" and not isinstance(v, dict):
         raise PluginError("%s 应为对象" % where)
     if kind == "panel_param" and not (
@@ -412,6 +415,13 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name == "改计数":
         for uid in targets:
             delta = effect["value"]
+            if "value_from_hit" in effect:
+                hit = ctx.get("event_hit") or {}
+                multiplier = hit.get("multiplier")
+                if effect["value_from_hit"] != "multiplier_pct" or multiplier is None:
+                    engine.unsupported("本次受击事件没有攻击倍率，无法增加计数", source)
+                    continue
+                delta += multiplier * 100
             if effect.get("set"):                # 设为指定值（例如大回合开始清空点数）
                 delta = effect["value"] - engine.counter(uid, effect["name"])
             engine.add_counter(uid, effect["name"], delta, source, cap=effect.get("cap"))

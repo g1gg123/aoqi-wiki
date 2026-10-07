@@ -1,0 +1,30 @@
+{
+  "id": "元素技:506694",
+  "name": "伊西多赋能技",
+  "status": "待验证",
+  "source": {
+    "kind": "赋能技",
+    "skill_id": 506694,
+    "text": "选择己方1位精灵，令其获得气势30点；若其是自身的契约精灵，则额外获得[永久气势补给·30]；[永久气势补给·ARG]：大回合开始时，灵初精灵额外获得ARG的气势（第1个大回合除外）"
+  },
+  "params": {"caster": null},
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [{"effect": "改气势", "value": 30}]
+    },
+    {
+      "when": "开战",
+      "if": {"owner.is_contract_of_caster": true},
+      "target": "自身",
+      "do": [{"effect": "加状态", "name": "永久气势补给", "params": {"value": 30}}]
+    },
+    {
+      "when": "大回合开始",
+      "if": {"round.gte": 2, "owner.status": "永久气势补给"},
+      "target": "自身",
+      "do": [{"effect": "改气势", "value": 30}]
+    }
+  ]
+}

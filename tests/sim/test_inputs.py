@@ -325,7 +325,7 @@ def test_from_formation_records_unknown_element_skill():
         "7505": dict(DICTIONARY["7505"], attributes="26")}))
     code = formation_code("{v0sc{ts{s[{i123456s[]}]}}ps[{p4r7505}]}")
     inp, warnings = from_formation(src, code, ROSTER, LINEUP)
-    assert "元能技 123456 未建模" in warnings
+    assert "元素技 123456 未建模" in warnings
     assert inp["sources"]["element_skills"] == [{"skill_id": 123456, "slots": []}]
 
 

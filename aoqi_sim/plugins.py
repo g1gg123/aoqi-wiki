@@ -30,7 +30,8 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "己阵同横排和同纵列", "己阵气势最高神攻", "己阵优先神攻极限战斗力最高1位", "自身及契约精灵",
                      "敌阵气势最高1位", "己阵神平衡或神盾通灵师", "己阵神攻或神速通灵师",
                      "己阵其他存活极限战斗力最低1位", "己阵其他存活极限战斗力最高1位",
-                     "敌阵极限战斗力最高神攻或神速优先", "己阵气势最高且站位最后1位")
+                     "敌阵极限战斗力最高神攻或神速优先", "己阵气势最高且站位最后1位",
+                     "施放者", "敌阵与施放者同格", "己阵随机2位神攻")
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
               "owner_vs_actor.restrained", "owner_vs_actor.not_restrained", "event.multiplier_gte",
@@ -52,6 +53,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "actor.base_job_in", "actor.status", "owner.hp_shield_base_lt",
               "actor.first_action_round", "team.resource_between",
               "event.immune", "event.dodged", "event.restraint_lt", "event.restraint_lte", "event.hp_unchanged",
+              "event.target_count_gte", "owner.actions_turn_gte", "owner.is_contract_of_caster",
               "owner.shield_gt0", "target.power_gte_owner_plus")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex")
@@ -78,9 +80,11 @@ def load_plugin(data, where="插件"):
         raise PluginError("%s：note 应为字符串" % where)
     params = data.get("params") or {}
     if not isinstance(params, dict) or not all(
-            isinstance(k, str) and k and (v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)))
+            isinstance(k, str) and k and (
+                v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+                or (k == "caster" and isinstance(v, str) and re.fullmatch(r"\d+:\d+", v) is not None))
             for k, v in params.items()):
-        raise PluginError("%s：params 应为 {参数名: 默认数值或 null}" % where)
+        raise PluginError("%s：params 应为 {参数名: 默认数值、施放者 uid 或 null}" % where)
     if data["status"] not in STATUSES:
         raise PluginError("%s：status 应为 %s 之一" % (where, "、".join(STATUSES)))
     triggers = data["triggers"]
@@ -149,6 +153,14 @@ def _check_trigger(t, where, declared=()):
                     and all(isinstance(s, int) and not isinstance(s, bool) and s >= 1
                             for s in value["skills"]))):
             raise PluginError("%s：条件 owner.actions_round_gte 应为非负整数或 {gte, skills}" % where)
+        if key == "owner.actions_turn_gte" and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 owner.actions_turn_gte 应为正整数" % where)
+        if key == "event.target_count_gte" and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 event.target_count_gte 应为正整数" % where)
+        if key == "owner.is_contract_of_caster" and value is not True:
+            raise PluginError("%s：条件 owner.is_contract_of_caster 只能写 true" % where)
         if key == "owner.psychic_nth" and not (
                 (isinstance(value, int) and not isinstance(value, bool) and value >= 1)
                 or (isinstance(value, dict) and len(value) == 1
@@ -302,9 +314,13 @@ def _check_trigger(t, where, declared=()):
         # per_battle、per_round 至少一项（可同时写：「每个大回合可触发1次，共可触发3次」）；
         # group 让同一插件里的多个触发器共用计数（「上述所有效果可触发6次」跨条件分支）
         caps = {k: v for k, v in limit.items() if k in ("per_battle", "per_round")} if isinstance(limit, dict) else {}
-        ok = (isinstance(limit, dict) and caps and set(limit) <= {"per_battle", "per_round", "group", "per_actor"}
+        ok = (isinstance(limit, dict) and caps and set(limit) <= {
+                  "per_battle", "per_round", "group", "per_actor", "group_mode"}
               and all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in caps.values())
               and ("per_actor" not in limit or limit["per_actor"] is True)
+              and ("group_mode" not in limit or
+                   (limit.get("group_mode") == "same_event" and isinstance(limit.get("group"), str)
+                    and bool(limit.get("group"))))
               and (isinstance(limit.get("group"), str) and limit["group"] if "group" in limit else True))
         if not ok:
             raise PluginError("%s：limit 应为 per_battle/per_round 正整数，per_actor 只能与次数上限同写且为 true"
@@ -361,6 +377,22 @@ def matches(cond, ctx, report_unsupported=None):
             continue
         if key == "event.hp_unchanged":
             if ctx.get("event_hp_loss") != 0:
+                return False
+            continue
+        if key == "event.target_count_gte":
+            if ctx.get("event_target_count", 0) < want:
+                return False
+            continue
+        if key == "owner.actions_turn_gte":
+            owner, engine = ctx.get("owner"), ctx.get("engine")
+            if owner is None or engine is None or engine.turn_actors[owner.team].count(owner.uid) < want:
+                return False
+            continue
+        if key == "owner.is_contract_of_caster":
+            owner = ctx.get("owner")
+            relation = (owner.spec.get("relation") or {}) if owner is not None else {}
+            if (owner is None or relation.get("owner") != (ctx.get("params") or {}).get("caster")
+                    or relation.get("kind") not in CONTRACT_KINDS):
                 return False
             continue
         if key == "owner.shield_gt0":
@@ -820,6 +852,21 @@ def select(selector, filt, ctx, units, allow_dead=()):
         alive = [u for u in units.values() if u.team == ctx["team"] and u.alive
                  and base_job(u.spec.get("job")) == "神攻"]
         picked = sorted(alive, key=lambda u: (-u.vigour, u.slot, u.uid))[:1]
+    elif selector == "施放者":
+        caster_uid = (ctx.get("params") or {}).get("caster")
+        picked = [units.get(caster_uid)]
+    elif selector == "敌阵与施放者同格":
+        caster_uid = (ctx.get("params") or {}).get("caster")
+        caster = units.get(caster_uid)
+        picked = [] if caster is None else sorted(
+            (u for u in units.values() if u.team != ctx["team"] and u.alive and u.slot == caster.slot),
+            key=lambda u: (u.slot, u.uid))
+    elif selector == "己阵随机2位神攻":
+        candidates = sorted(
+            (u for u in units.values() if u.team == ctx["team"] and u.alive
+             and base_job(u.spec.get("job")) == "神攻"), key=lambda u: (u.slot, u.uid))
+        engine = ctx.get("engine")
+        picked = engine.judge.rng.sample(candidates, min(2, len(candidates))) if engine else []
     elif selector == "己阵优先神攻极限战斗力最高1位":
         # 只在存活神攻里选；没有神攻时不选任何人（精灵试用 trial-27 B1：极与阿瑞斯都不是神攻，
         # 阿瑞斯超杀后谁也没获得[连携储备]）。缺极限战斗力的按 0 计、再按格子（待验证）

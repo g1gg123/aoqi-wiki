@@ -36,6 +36,7 @@ CONTRACT_KINDS = ("契约", "召唤")
 DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "pvp": False, "arena_adjust": False,
                  "plugins": {"0": [], "1": []},
                  "handlers": {"0": [], "1": []},
+                 "active_psychic": {"0": None, "1": None},
                  "rules": {}, "lineup": None, "resources": {"0": {}, "1": {}},
                  "restraint": None, "formation_affix": {"0": None, "1": None}, "stop_on_unsupported": False}
 _LINEUP = re.compile(r"^(\d)\+(\d)$")
@@ -282,6 +283,8 @@ def _check_scene(scene):
     out["plugins"] = _team_map(out["plugins"], "scene.plugins", list,
                                lambda key, v: _check_str_list(v, "scene.plugins.%s" % key))
     out["handlers"] = _team_map(out["handlers"], "scene.handlers", list, _check_scene_handlers)
+    out["active_psychic"] = _team_map(out["active_psychic"], "scene.active_psychic", lambda: None,
+                                      _check_active_psychic)
     out["formation_affix"] = _team_map(out["formation_affix"], "scene.formation_affix", lambda: None,
                                        _check_formation_affix)
     if not isinstance(out["rules"], dict):
@@ -334,6 +337,12 @@ def _check_scene_handlers(key, value):
             isinstance(s, str) and s.startswith("scene:") and len(s) > 6 for s in value):
         raise InputError("scene.handlers.%s 应为 scene: 开头且名称非空的字符串列表" % key)
     return list(value)
+
+
+def _check_active_psychic(key, value):
+    if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
+        raise InputError("scene.active_psychic.%s 应为正整数或 null" % key)
+    return value
 
 
 def _check_str_list(v, where):

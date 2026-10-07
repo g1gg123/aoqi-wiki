@@ -1,0 +1,31 @@
+{
+  "id": "元素技:506917",
+  "name": "弥梦离赋能技",
+  "status": "待验证",
+  "source": {
+    "kind": "赋能技",
+    "skill_id": 506917,
+    "text": "选择己阵1位精灵，前3个大回合开始时，若其存活，则令其获得[联袂闪避]（持续1个大回合）与1次[幽忆灵力]；[幽忆灵力]：释放超杀后，令己阵获得600点[闪避灵力]"
+  },
+  "params": {"caster": null},
+  "triggers": [
+    {
+      "when": "大回合开始",
+      "if": {"round.lte": 3},
+      "target": "自身",
+      "do": [
+        {"effect": "加状态", "name": "联袂闪避", "duration": {"unit": "大回合", "left": 1}},
+        {"effect": "加状态", "name": "幽忆灵力", "charges": 1, "max_stacks": 1}
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {"actor.is_owner": true, "skill.kind": "ultimate", "owner.status": "幽忆灵力"},
+      "target": "自身",
+      "do": [
+        {"effect": "改阵营资源", "resource": "闪避灵力", "value": 600, "side": "己阵"},
+        {"effect": "消耗状态", "name": "幽忆灵力"}
+      ]
+    }
+  ]
+}
