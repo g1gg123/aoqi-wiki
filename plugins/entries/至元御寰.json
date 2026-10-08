@@ -1,0 +1,15 @@
+{
+  "id": "词条:至元御寰",
+  "name": "至元御寰",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "至元御寰"},
+  "activate_on_gain": true,
+  "note": "大回合内首次出手后，令灵初元素极获得 1 层[无极灵力]（按持有者本大回合第 1 次出手判断）；非元素极单位由元素技 507396 同时挂上该状态也不产生层数（需要同时持有[无极灵力]，见词条:无极灵力）；持续 3 个大回合（待验证）",
+  "triggers": [
+    {"when": "出手结算后", "if": {"actor.is_owner": true, "actor.first_action_round": true,
+                                  "owner.status": "无极灵力"},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "无极灵力", "stacks": 1, "max_stacks": 6, "tags": ["灵初", "正面"]}
+     ]}
+  ]
+}

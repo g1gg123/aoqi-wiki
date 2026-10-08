@@ -18,9 +18,12 @@ def _unit(race, normal_clauses=(), ult_clauses=()):
 def test_owned_entries_attached_and_rest_listed():
     u = _unit(1, ult_clauses=["出手后，获得[战意]"])
     out = assemble_unit(u, JI, LIB, ())
-    assert u["plugins"] == ["词条:灵初被动", "词条:免疫气势降低", {"id": "词条:受伤降低", "params": {"value": 0.3}}]
+    assert u["plugins"][:3] == ["词条:灵初被动", "词条:免疫气势降低",
+                                {"id": "词条:受伤降低", "params": {"value": 0.3}}]
+    # 天命的「前3个大回合开始时」分句在本批（A2）里也能整句翻译（元素极 7396）
+    assert u["plugins"][3]["id"] == "子句:1:legend:3"
     assert out["entries"] == []
-    assert out["clauses"] == ["超杀：出手后，获得[战意]", "天命：" + JI.split("； 3.")[1]]
+    assert out["clauses"] == ["超杀：出手后，获得[战意]"]
 
 
 def test_translatable_clauses_become_inline_plugins_after_entries():

@@ -1,0 +1,16 @@
+{
+  "id": "词条:净邪断魄",
+  "name": "净邪断魄",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "净邪断魄"},
+  "activate_on_gain": true,
+  "note": "己阵全体精灵累计出手次数（含额外出手，从开战算）首次达到 6 时，持有者获得 1 次[连携]和[回气储备]；只触发 1 次（待验证）",
+  "triggers": [
+    {"when": "出手结算后", "if": {"actor.side": "己阵", "team.actions_gte": 6,
+                                  "owner.status": "净邪断魄"},
+     "target": "自身", "limit": {"per_battle": 1}, "do": [
+       {"effect": "额外出手", "kind": "连携", "times": 1},
+       {"effect": "加状态", "name": "回气储备", "charges": 1, "max_stacks": 1, "tags": ["灵初", "正面"]}
+     ]}
+  ]
+}

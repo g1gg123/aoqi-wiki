@@ -429,7 +429,7 @@ def test_bad_param_reference_rejected():
 
 
 def test_shield_effect_needs_one_amount():
-    with pytest.raises(PluginError, match="value 与 base_hp_rate 只能写一个"):
+    with pytest.raises(PluginError, match="只能写一个"):
         load_plugin({"id": "x", "name": "x", "status": "待验证", "triggers": [
             {"when": "开战", "target": "自身", "do": [{"effect": "加灵盾"}]}]})
 

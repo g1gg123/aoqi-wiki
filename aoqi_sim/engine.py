@@ -30,6 +30,8 @@ MAX_DEPTH = 30
 SHENSHEN_SHIELD = 1000000
 SHENSHEN_ROUND_LIMIT = 5
 SHENSHEN_ROUND_COUNTER = "噬神灵界本回合次数"
+# 每个大回合开始时清零的计数名前缀（[净穹灵力]的移除额度、[无极灵力]的层数标记）
+ROUND_RESET_PREFIXES = ("阵营净穹", "净穹", "无极")
 FORMATION_AFFIXES = {
     1: (("超物攻", 0.05, "rate"),),
     2: (("超魔攻", 0.05, "rate"),),
@@ -83,6 +85,7 @@ class UnitState(object):
         self.active_mods = {}                    # 本次结算中生效的条件修正，引擎在 _predict 期间填入
         self.active_zone_mods = {}               # 本次结算中生效的来源乘区条件修正
         self.active_crit_bonus = 0.0              # 本次完整出手消耗的最高暴击蓄力
+        self.active_multiplier = 0.0              # 本次出手的攻击倍率强化值（积木「强化倍率」，出手前赋值、出手结束清零）
         self.unique_bonuses = set()               # 已生效过的「不可叠加」属性加成（积木 unique 字段）
         self.status_mods = dict                  # 由引擎替换为「当前状态携带的修正」，见 mods.py
         self.status_zone_mods = dict             # 由引擎替换为「独立乘区状态携带的修正」
@@ -417,6 +420,10 @@ class Engine(object):
             if key[1].startswith(prefix) and key[1].endswith(suffix):
                 self.unit_counters[key] = 0
         self._refill_powers()
+        # 每大回合清零的单位/阵营计数（[净穹灵力]的移除额度、[无极灵力]的层数标记）
+        for key in list(self.unit_counters):
+            if key[1].startswith(ROUND_RESET_PREFIXES):
+                self.unit_counters[key] = 0
         if self.first_team is None:              # 先手方在第一个大回合按全员速度决定，整场不变（2 种阵容配置实测）
             speed = {t: sum(u.speed or 0 for u in self.units.values()
                             if u.team == t and u.alive and u.spec["relation"] is None) for t in (0, 1)}
@@ -814,7 +821,9 @@ class Engine(object):
         prev, self.acting_extra = self.acting_extra, extra
         prev_vigour_before = self.current_vigour_before
         prev_crit_bonus = u.active_crit_bonus
+        prev_multiplier = u.active_multiplier
         u.active_crit_bonus = 0.0
+        u.active_multiplier = 0.0
         self.turn_actors[u.team].append(u.uid)
         # 「变身为契约精灵（持续1次完整出手）」：出手开始时已变身的，整次出手（含出手结算后钩子）结束后变回；
         # 本次出手中才获得的留到下一次出手
@@ -835,6 +844,7 @@ class Engine(object):
                 self.acting_extra = prev
                 self.current_vigour_before = prev_vigour_before
                 u.active_crit_bonus = prev_crit_bonus
+                u.active_multiplier = prev_multiplier
                 if transformed:
                     self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
 
@@ -895,6 +905,7 @@ class Engine(object):
         # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
         # 攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
         bonus = self.statuses.get(u.uid, "战意激增")
+        enhancement = u.active_multiplier
         split_total = skill.get("split_total")
         if split_total is not None:
             denominator = len(targets) if target_count is None else target_count
@@ -903,6 +914,9 @@ class Engine(object):
             multiplier = skill["multiplier"]
         if bonus is not None and multiplier is not None:
             multiplier = multiplier + bonus.params.get("value", 0)
+        if enhancement and skill["multiplier"] is not None:
+            # [强化倍率]：出手前钩子写入的倍率加强值，直接加到本次出手的每段倍率上
+            multiplier = (multiplier or 0.0) + enhancement
         try:
             for i, tuid in enumerate(targets):
                 if skill["multiplier"] is None and split_total is None:
@@ -1532,6 +1546,19 @@ class Engine(object):
         unscaled_value = None
         instant = self.statuses.get(actor_uid, "瞬杀")
         probability_instant = instant is not None and "chance" in instant.params
+        # 「若<条件>，则触发概率提升」：判定时按条件替换概率（莉莉丝 7090 无男性精灵时为 100%）
+        instant_chance = None
+        if probability_instant:
+            instant_chance = instant.params["chance"]
+            upgrade = instant.params.get("chance_if")
+            if isinstance(upgrade, dict):
+                instant_condition = {"actor": a, "target": t, "owner": a, "team": a.team,
+                                     "statuses": self.statuses, "units": self.units,
+                                     "unit_counters": self.unit_counters, "engine": self,
+                                     "scene": self.input["scene"], "round": self.round,
+                                     "kind": self.current_kind, "skill_id": self.current_skill_id}
+                if matches(upgrade.get("if") or {}, instant_condition):
+                    instant_chance = upgrade["chance"]
         instant_up = instant.params.get("value", 3999999) if instant is not None else 0
         instant_roll = None
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
@@ -1581,7 +1608,7 @@ class Engine(object):
                         instant_roll = applied_value >= threshold
                         roll_source = "战报反推"
                     else:
-                        instant_roll = self.judge.rng.random() < instant.params["chance"]
+                        instant_roll = self.judge.rng.random() < instant_chance
                         roll_source = "随机"
                     if instant_roll:
                         value += instant_up
@@ -1684,6 +1711,7 @@ class Engine(object):
                 if value is not None:
                     value = max(0, value - absorbed)
         hp_before = t.hp
+        shield_before = t.shield
         self._apply_damage(a, t, dealt, source, {"predicted": value, "unscaled_predicted": unscaled_value,
                                                  "critical": j["critical"], "block": j["block"],
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
@@ -1694,7 +1722,8 @@ class Engine(object):
         self._tick(target_uid, "受击", preserve=preserve)
         self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
         self.fire("受击后", actor=a, target=t, event_damage=dealt, event_hit=event_hit,
-                  event_hp_loss=max(0, hp_before - t.hp))
+                  event_hp_loss=max(0, hp_before - t.hp),
+                  event_shield_loss=max(0, shield_before - t.shield))
         self._check_end()
         return value
 
@@ -1903,6 +1932,11 @@ class Engine(object):
     def counter(self, uid, name):
         return self.unit_counters[(uid, name)]
 
+    def team_action_count(self, team):
+        """一个阵营整场累计的出手次数（含额外出手，从开战算）。"""
+        return sum(value for (uid, name), value in self.unit_counters.items()
+                   if name == "本场出手次数" and uid in self.units and self.units[uid].team == team)
+
     def add_counter(self, uid, name, delta, source, cap=None):
         before = self.unit_counters[(uid, name)]
         value = max(0, before + delta)
@@ -2099,7 +2133,7 @@ class Engine(object):
 
     # ---- 钩子与安全保护 ----
     def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None, event_psychic=None,
-             event_hit=None, event_hp_loss=None, event_status=None):
+             event_hit=None, event_hp_loss=None, event_status=None, event_shield_loss=None):
         if self.depth >= MAX_DEPTH:
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
         # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
@@ -2121,8 +2155,8 @@ class Engine(object):
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
                        "unit_counters": self.unit_counters,
                        "scene": self.input["scene"], "event_damage": event_damage, "event_hit": event_hit,
-                       "event_hp_loss": event_hp_loss, "event_target_count": self.current_target_count,
-                       "targets": list(self.current_targets),
+                       "event_hp_loss": event_hp_loss, "event_shield_loss": event_shield_loss,
+                       "event_target_count": self.current_target_count, "targets": list(self.current_targets),
                        "engine": self,
                        "psychic_consumed": event_psychic,
                        "psychic_total": self.psychic_total.get(team, 0), "event_status": event_status}
@@ -2162,7 +2196,8 @@ class Engine(object):
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
                        "event_team": event_team, "params": {}, "round": self.round,
                        "skill_id": self.current_skill_id, "psychic_consumed": event_psychic,
-                       "event_damage": event_damage, "event_hit": event_hit, "event_hp_loss": event_hp_loss}
+                       "event_damage": event_damage, "event_hit": event_hit, "event_hp_loss": event_hp_loss,
+                       "event_shield_loss": event_shield_loss}
                 for fn, when_dead in list(api.callbacks.get(timing, ())):
                     if owner is not None and not owner.alive and target is not owner and not when_dead:
                         continue

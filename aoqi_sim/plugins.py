@@ -49,7 +49,8 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "赋能目标", "敌阵下1位出手", "己阵同神属性", "目标同纵列所有存活",
                      "敌阵存活极限战斗力最低1位",
                      "自身身后随机1位存活精灵",
-                     "己阵存活终湮神")
+                     "己阵存活终湮神", "自身横排最前神速", "己阵生命比例不高于自身随机1位其他存活精灵",
+                     "目标同格子编号", "己阵存活持有者", "身前女性目标")
 SELECTORS = SELECTORS + tuple("目标同横排气势最高%d位" % n for n in range(1, 10)) + tuple(
     "同横排双防最大值最低其他%d位" % n for n in range(1, 10))
 _DYNAMIC_SELECTORS = tuple(re.compile(pattern) for pattern in (
@@ -93,7 +94,8 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "enemy.no_action_count_gte", "owner.first_action_battle", "team.same_god_element_gte",
               "team.god_elements_each_and_max_lte", "team.alive_god_element_kinds_gte",
               "event.vigour_before_gte", "event.status", "owner.tag", "owner.not_tag",
-              "team.tagged_status_all", "owner.status_duration_left")
+              "team.tagged_status_all", "owner.status_duration_left", "owner.status_unshared",
+              "owner.team_sex_count_lte", "owner.team_same_element_count_gte", "team.actions_gte")
 CONDITIONS = CONDITIONS + ("owner.alive", "owner.hp_gt")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex", "no_status", "status_from_owner",
@@ -302,9 +304,22 @@ def _check_trigger(t, where, declared=()):
                 or not all(isinstance(job, str) and job in BASE_JOBS for job in value)):
             raise PluginError("%s：条件 actor.base_job_in 应为基础职业名列表（%s）" %
                               (where, "、".join(BASE_JOBS)))
-        if key in ("owner.status", "owner.no_status", "target.status", "actor.status"):
+        if key in ("owner.status", "owner.no_status", "target.status", "actor.status",
+                   "owner.status_unshared"):
             if not isinstance(value, str) or not value:
                 raise PluginError("%s：条件 %s 应为非空状态名" % (where, key))
+        if key == "owner.team_sex_count_lte" and not (
+                isinstance(value, dict) and set(value) == {"sex", "count"}
+                and value.get("sex") in ("男", "女")
+                and isinstance(value.get("count"), int) and not isinstance(value["count"], bool)
+                and value["count"] >= 0):
+            raise PluginError("%s：条件 owner.team_sex_count_lte 应为 {sex: 男/女, count: 非负整数}" % where)
+        if key == "owner.team_same_element_count_gte" and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 owner.team_same_element_count_gte 应为正整数" % where)
+        if key == "team.actions_gte" and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 team.actions_gte 应为正整数" % where)
         if key == "target.status_in" and (not isinstance(value, list) or not value
                                            or not all(isinstance(status, str) and status for status in value)):
             raise PluginError("%s：条件 target.status_in 应为非空状态名列表" % where)
@@ -411,14 +426,17 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
         if key == "team.job_count_cmp" and not (
                 isinstance(value, dict) and set(value) == {"left", "op", "right"}
-                and value["op"] in ("gte", "lt")
+                and value["op"] in ("gte", "lte", "lt")
                 and isinstance(value["left"], list) and value["left"]
-                and isinstance(value["right"], list) and value["right"]
-                and all(isinstance(job, str) and job in BASE_JOBS
-                        for job in value["left"] + value["right"])
+                and all(isinstance(job, str) and job in BASE_JOBS for job in value["left"])
                 and len(set(value["left"])) == len(value["left"])
-                and len(set(value["right"])) == len(value["right"])):
-            raise PluginError("%s：条件 team.job_count_cmp 应为 {left: 职业列表, op: gte/lt, right: 职业列表}" % where)
+                and ((isinstance(value["right"], list) and value["right"]
+                      and all(isinstance(job, str) and job in BASE_JOBS for job in value["right"])
+                      and len(set(value["right"])) == len(value["right"]))
+                     or (isinstance(value["right"], int) and not isinstance(value["right"], bool)
+                         and value["right"] >= 0))):
+            raise PluginError("%s：条件 team.job_count_cmp 应为 "
+                              "{left: 职业列表, op: gte/lte/lt, right: 职业列表或非负整数}" % where)
         if key in ("event.blocked", "event.crit", "owner.target_same_row") and not isinstance(value, bool):
             raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
         if key == "owner.hp_gt" and not (
@@ -736,8 +754,11 @@ def matches(cond, ctx, report_unsupported=None):
             counts = {job: sum(1 for u in roster if base_job(u.spec.get("job")) == job)
                       for job in BASE_JOBS}
             left = sum(counts[job] for job in want["left"])
-            right = sum(counts[job] for job in want["right"])
-            if (left >= right) != (want["op"] == "gte"):
+            right = (sum(counts[job] for job in want["right"])
+                     if isinstance(want["right"], list) else want["right"])
+            op = want["op"]
+            ok = {"gte": left >= right, "lte": left <= right, "lt": left < right}[op]
+            if not ok:
                 return False
             continue
         if key == "owner.target_same_row":
@@ -1045,6 +1066,38 @@ def matches(cond, ctx, report_unsupported=None):
             if (key == "owner.no_status" and has_status) or (key != "owner.no_status" and not has_status):
                 return False
             continue
+        if key == "owner.status_unshared":       # 有该状态，且不是全阵共享次数池发放的那份
+            owner, statuses = ctx.get("owner"), ctx.get("statuses")
+            if owner is None or statuses is None or not any(
+                    status.shared_key is None for status in statuses.get_all(owner.uid, want)):
+                return False
+            continue
+        if key == "owner.team_sex_count_lte":    # 己阵上阵单位中该性别数量小于等于 count
+            owner, units = ctx.get("owner"), ctx.get("units")
+            if owner is None or units is None:
+                return False
+            count = sum(1 for unit in units.values() if unit.team == owner.team
+                        and unit.spec.get("relation") is None
+                        and unit.spec.get("sex") == want["sex"])
+            if count > want["count"]:
+                return False
+            continue
+        if key == "owner.team_same_element_count_gte":   # 己阵与持有者同神属性的其他上阵单位数
+            owner, units = ctx.get("owner"), ctx.get("units")
+            element = str(owner.spec.get("element")) if owner is not None else None
+            if owner is None or units is None:
+                return False
+            count = sum(1 for unit in units.values() if unit.team == owner.team and unit.uid != owner.uid
+                        and unit.spec.get("relation") is None
+                        and str(unit.spec.get("element")) == element)
+            if count < want:
+                return False
+            continue
+        if key == "team.actions_gte":            # 己阵整场累计出手次数（含额外出手）
+            engine = ctx.get("engine")
+            if engine is None or engine.team_action_count(ctx["team"]) < want:
+                return False
+            continue
         if key == "target.status_in":
             target, statuses = ctx.get("target"), ctx.get("statuses")
             if target is None or statuses is None or not any(
@@ -1342,6 +1395,35 @@ def select(selector, filt, ctx, units, allow_dead=()):
         def double_defense(unit):
             return max(unit.stat("超物防") or 0, unit.stat("超魔防") or 0)
         picked = sorted(candidates, key=lambda u: (double_defense(u), u.slot, u.uid))[:count]
+    elif selector == "己阵存活持有者":
+        # 「存活的<名字>获得…」：效果对象就是持有者自己（存活时生效），与插件条件 owner.alive 配合
+        owner = ctx.get("owner")
+        picked = [owner] if owner is not None and owner.alive else []
+    elif selector == "自身横排最前神速":
+        # 「自身所在横排站位最前的神速精灵」：己方、同横排（slot % 3）、神速职业、存活、纵深最小；可以是自身
+        owner = ctx.get("owner")
+        candidates = [] if owner is None else [u for u in units.values()
+                                               if u.team == owner.team and u.alive
+                                               and u.slot % 3 == owner.slot % 3
+                                               and base_job(u.spec.get("job")) == "神速"]
+        chosen = min(candidates, key=lambda u: (u.slot // 3, u.slot, u.uid)) if candidates else None
+        picked = [] if chosen is None else [chosen]
+    elif selector == "己阵生命比例不高于自身随机1位其他存活精灵":
+        # 「己阵生命值比例少于等于持有者的随机1位其他精灵」：按 当前生命/上限 比较，随机取 1 位
+        owner = ctx.get("owner")
+        engine = ctx.get("engine")
+        ratio = (owner.hp / float(owner.max_hp)
+                 if owner is not None and owner.alive and owner.max_hp > 0 else None)
+        candidates = [] if ratio is None else sorted(
+            (u for u in units.values() if u.team == owner.team and u.alive and u.uid != owner.uid
+             and u.max_hp > 0 and u.hp / float(u.max_hp) <= ratio), key=lambda u: (u.slot, u.uid))
+        picked = [engine.judge.rng.choice(candidates)] if candidates and engine is not None else []
+    elif selector == "目标同格子编号":
+        # 「敌阵与自身相同格子编号（slot）的存活精灵」，用于[危机信号]
+        owner = ctx.get("owner")
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if u.team != owner.team and u.alive and u.slot == owner.slot),
+            key=lambda u: (u.slot, u.uid))
     elif selector == "敌阵存活极限战斗力最低1位":
         candidates = [u for u in units.values() if u.team != ctx["team"] and u.alive
                       and isinstance(u.spec.get("power_max"), (int, float))

@@ -1,0 +1,16 @@
+{
+  "id": "词条:终答智慧",
+  "name": "终答智慧",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "终答智慧"},
+  "activate_on_gain": true,
+  "note": "受到攻击后若本次触发免疫，则令自身获得[瞬杀]（持续 1 次攻击）（待验证）",
+  "triggers": [
+    {"when": "受击后", "if": {"target.is_owner": true, "event.immune": true,
+                              "owner.status": "终答智慧"},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "瞬杀", "max_stacks": 1, "charges": 1,
+        "duration": {"unit": "出手", "left": 1}, "params": {"value": 3999999}}
+     ]}
+  ]
+}

@@ -232,7 +232,7 @@ def test_from_report_assembles_enemy_progressions_and_elements(monkeypatch):
     assert engine.units["1:5"].mod("受伤减少") == pytest.approx(0.05)
     assert engine.units["1:5"].zone_mods()["元素活化"]["受伤减少"] == pytest.approx(0.1)
     assert "我方元能技未提供（战报不记录），如有请用 --element-skill 指定" in warnings
-    assert "元能技 507396 的[至元御寰]部分未建模" in warnings
+    assert not any("507396" in warning for warning in warnings)      # [至元御寰]已建模
     assert "队 0 单位 2102（单位2102）没有面板，涉及它的伤害将标记为不支持" in warnings
 
     lineup = lineup_from_input(inp)

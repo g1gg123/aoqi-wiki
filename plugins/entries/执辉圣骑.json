@@ -1,0 +1,16 @@
+{
+  "id": "词条:执辉圣骑",
+  "name": "执辉圣骑",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "执辉圣骑"},
+  "activate_on_gain": true,
+  "note": "受到伤害后：生命值不高于生命上限 50% 时恢复自身 20% 基础生命值上限的生命，否则获得自身 50% 基础生命值上限的灵盾值；「可触发3次」限制的是本状态的获得次数，由超杀子句限制（待验证）",
+  "triggers": [
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.status": "执辉圣骑",
+                              "event.damage_positive": true, "owner.hp_rate_gte": 0.5},
+     "target": "自身", "do": [{"effect": "加灵盾", "base_hp_rate": 0.5}]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.status": "执辉圣骑",
+                              "event.damage_positive": true},
+     "target": "自身", "do": [{"effect": "回血", "base_hp_rate": 0.2}]}
+  ]
+}

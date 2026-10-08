@@ -130,9 +130,10 @@ class StatusBook(object):
             # 每次获得各存一份，回血时全部份数的扣减量相加后一并移除（精灵试用 trial-24：路因加德一次回血正好少
             # 小亚咪两份 45%，两份从哪来未定；trial-25 伊丽莎白每次只少一份，且上一份已在回血时用掉）
             old = None
-        elif status.name in ("生命补给", "气势补给", "天权圣令"):
-            # 每次获得各存一份，下一个大回合开始时逐份回血后全部移除（Engine.begin_round）；
-            # 不同来源同时持有（极 25% + 继承阿瑞斯 50%）时合并会让后者参数覆盖前者（各份分别生效待验证）
+        elif status.name in ("生命补给", "气势补给", "天权圣令") or status.name.endswith("·计时"):
+            # 每次获得各存一份，各自计时（生命补给等在下一个大回合开始时逐份结算后移除）；
+            # 「·计时」是「前N个大回合各挂一份、每份持续N个完整回合」写法用的独立计时状态，
+            # 多份必须分别倒计时（合并后只留 max 剩余，后面几个完整回合会少触发）。
             old = None
         elif status.name in VALUE_KEYED:
             # 同名同值按来源查找，增减伤无视积木 max_stacks、同源重得一律叠加（白骑士 trial-14、哆啦 trial-15）；
@@ -168,6 +169,9 @@ class StatusBook(object):
         else:
             old.duration = dict(status.duration)
         old.params.update(copy.deepcopy(status.params))
+        # 把合并结果回写到传入的这份状态上：「获得状态后」的条件（层数、次数）要读到累计值
+        status.stacks, status.max_stacks = old.stacks, old.max_stacks
+        status.charges, status.duration = old.charges, copy.deepcopy(old.duration)
         return "stacked", status.name
 
     def consume(self, uid, name, n=1):

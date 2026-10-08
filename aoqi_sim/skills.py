@@ -17,7 +17,11 @@ _TARGET_RULE_ATTACK = re.compile(
 _ATTACK_FIRST_REST = re.compile(r"攻击(\d+)位精灵，对首位攻击目标造成(\d+(?:\.\d+)?)%攻击伤害，"
                                 r"对其他攻击目标造成(\d+(?:\.\d+)?)%攻击伤害")
 _ATTACK_TOTAL = re.compile(r"攻击((\d+)位|1横排(\d+)位|1横排|1纵列|敌阵所有)精灵，合计造成(\d+(?:\.\d+)?)%攻击伤害")
-# 范围写法没有位数时的最多目标数（只用于 multiplier「满目标时每个目标的倍率」，引擎不按它选目标）
+# 「选取目标」与「攻击/造成伤害」被全角逗号断成两条公开子句时的对应写法
+# （官方数据：普攻「攻击敌阵极限战斗力最高1位精灵」＋「造成300%攻击伤害」，超杀「令目标」＋「令目标造成210%攻击伤害」）
+_TARGET_ONLY = re.compile(r"^攻击敌阵极限战斗力(?:最高|最低)(\d+)位精灵$")
+_DAMAGE_TAIL = re.compile(r"^造成(\d+(?:\.\d+)?)%(攻击)?伤害$")
+_TARGET_DAMAGE_TAIL = re.compile(r"^令目标造成(\d+(?:\.\d+)?)%(攻击)?伤害$")
 _AREA_COUNT = {"1横排": 3, "1纵列": 3, "敌阵所有": 9}
 _NUMBER = re.compile(r"^\d+\.(?!\d)")
 _SPLIT = re.compile(r"[；;]")
@@ -51,10 +55,36 @@ def split_clauses(text):
     return out
 
 
+def _split_attack(segments):
+    """找出公开数据里被全角逗号断成两条的攻击写法，返回 (攻击骨架, 用掉的子句下标)。"""
+    for index in range(len(segments) - 1):
+        head, tail = segments[index].strip(), segments[index + 1].strip()
+        target = _TARGET_ONLY.match(head)
+        damage = _DAMAGE_TAIL.match(tail)
+        if target is not None and damage is not None:
+            return ({"count": int(target.group(1)), "phrase": head,
+                     "multiplier": float(damage.group(1)) / 100,
+                     "damage_word": "攻击伤害" if damage.group(2) else "伤害",
+                     "target_rule": {"kind": "战力最高" if "最高" in head else "战力最低"}},
+                    (index, index + 1))
+        damage = _TARGET_DAMAGE_TAIL.match(tail)
+        if head == "令目标" and damage is not None:
+            return ({"count": 1, "phrase": "令目标造成伤害",
+                     "multiplier": float(damage.group(1)) / 100,
+                     "damage_word": "攻击伤害" if damage.group(2) else "伤害"},
+                    (index, index + 1))
+    return None, None
+
+
 def parse_skill(desc):
     text = desc or ""
     attack, clauses = None, []
-    for seg in split_clauses(text):
+    segments = split_clauses(text)
+    # 先处理跨子句的攻击写法；这两条子句不再作为普通子句处理
+    attack, used = _split_attack(segments)
+    if used is not None:
+        segments = [seg for position, seg in enumerate(segments) if position not in used]
+    for seg in segments:
         if attack is None and re.match(r"^辅助己阵所有精灵，", seg):
             attack = {"count": 1, "phrase": "辅助己阵所有精灵", "multiplier": 0.0,
                       "damage_word": "攻击伤害", "target_rule": {"kind": "辅助己阵所有"},

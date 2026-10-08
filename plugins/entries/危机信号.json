@@ -1,0 +1,17 @@
+{
+  "id": "词条:危机信号",
+  "name": "危机信号",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "危机信号"},
+  "note": "开战即持有 5 次[hits]份[危机信号]（次数取天命原句的「N次」）；持有者受到伤害后，对敌阵与自身相同格子编号（slot）的存活精灵按顺序做第一项能做的：移除1次[免疫]（非共享、持续1次受击）、移除1次[免伤]、移除400点[格挡之力]（不足则清零）；该位置没人或三项都做不了时不消耗次数（待验证）",
+  "params": {"hits": 5},
+  "triggers": [
+    {"when": "开战", "target": "自身", "do": [
+      {"effect": "加状态", "name": "危机信号", "tags": ["灵初", "正面"], "stacks": 1,
+       "charges": "$hits"}
+    ]},
+    {"when": "受击后", "if": {"target.is_owner": true, "event.damage_positive": true,
+                              "owner.status": "危机信号"},
+     "target": "目标同格子编号", "do": [{"effect": "结算危机信号"}]}
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "id": "词条:圣庭之种",
+  "name": "圣庭之种",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "圣庭之种"},
+  "activate_on_gain": true,
+  "note": "获得时立即获得 1 次[免伤]；持有者获得后的首次出手结算后，令效果来源（卡雅）获得 1 次[连携]，来源已阵亡时改为令其恢复 100 万点生命（可复活），然后移除[圣庭之种]（待验证）",
+  "params": {"caster": null},
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "圣庭之种", "target.is_owner": true},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "免伤", "tags": ["正面"], "duration": {"unit": "受击", "left": 1}}
+     ]},
+    {"when": "出手结算后", "if": {"actor.is_owner": true, "owner.status": "圣庭之种",
+                                  "owner.counter_eq": {"name": "获得·圣庭之种", "value": 1}},
+     "target": "自身", "do": [
+       {"effect": "结算欣欣蒸荣", "target": "caster", "name": "圣庭之种"}
+     ]}
+  ]
+}

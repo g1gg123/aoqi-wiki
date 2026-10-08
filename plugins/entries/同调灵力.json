@@ -1,0 +1,16 @@
+{
+  "id": "词条:同调灵力",
+  "name": "同调灵力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "同调灵力"},
+  "activate_on_gain": true,
+  "note": "受到攻击前（每次出手每个受击者各一次）消耗 1 点：持有者变为克制攻击者的属性，并获得自身 30% 基础生命值上限的灵盾值（待验证）",
+  "triggers": [
+    {"when": "攻击前", "if": {"target.is_owner": true, "owner.status_stacks_gte": {"name": "同调灵力", "stacks": 1}},
+     "target": "自身", "do": [
+       {"effect": "变为克制属性"},
+       {"effect": "加灵盾", "base_hp_rate": 0.3},
+       {"effect": "消耗状态", "name": "同调灵力", "n": 1}
+     ]}
+  ]
+}

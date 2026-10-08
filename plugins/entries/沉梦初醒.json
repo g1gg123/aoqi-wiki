@@ -1,0 +1,31 @@
+{
+  "id": "词条:沉梦初醒",
+  "name": "沉梦初醒",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "沉梦初醒"},
+  "activate_on_gain": true,
+  "note": "状态本身带 4 次计时（每次敌阵完整回合结束递减一份，用完即移除）；计时归零或累计受到 2 次单次不少于 400 万的攻击伤害（单次 = 一段受击的伤害，含被灵盾吸收的部分）时，移除持有者的全部灵盾值与[集中]类状态；单次伤害按事件伤害 + 本次被灵盾吸收值计算。发放时 charges=4（待验证）",
+  "triggers": [
+    {"when": "完整回合结束后", "if": {"event.side": "敌阵", "owner.status": "沉梦初醒"},
+     "target": "自身", "do": [
+       {"effect": "有状态时", "name": "沉梦初醒", "effects": [
+         {"effect": "移除状态", "name": "沉梦初醒", "charges": 1},
+         {"effect": "有状态时", "name": "沉梦初醒", "effects": [
+           {"effect": "清空灵盾"},
+           {"effect": "移除状态", "name": "集中", "prefix": true}
+         ]}
+       ]}
+     ]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.status": "沉梦初醒",
+                              "event.damage_positive": true},
+     "target": "自身", "do": [
+       {"effect": "累计伤害触发", "counter": "沉梦受击累计", "threshold": 4000000, "max_triggers": 2,
+        "reset_excess": true, "damage": "含灵盾",
+        "effects": [
+          {"effect": "清空灵盾"},
+          {"effect": "移除状态", "name": "集中", "prefix": true},
+          {"effect": "移除状态", "name": "沉梦初醒"}
+        ]}
+     ]}
+  ]
+}

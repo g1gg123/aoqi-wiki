@@ -510,8 +510,9 @@ def _arena_adjust_plugins(src, units, scene, warnings, battle=None):
 
 ELEMENT_SKILLS = {
     507396: {"element": "27", "target": "全阵神无极", "name": "灵初元素极转换技",
-               "text": "1.将1位精灵的属性变为神无极；\n2.令全阵神无极精灵获得[元素活化]，并获得[至元御寰]（持续3个大回合）",
-               "unmodeled": "[至元御寰]部分"},
+              "text": "1.将1位精灵的属性变为神无极；\n2.令全阵神无极精灵获得[元素活化]，并获得[至元御寰]（持续3个大回合）",
+              "extra_statuses": (("元素活化", None, None),
+                                 ("至元御寰", {"unit": "大回合", "left": 3}, None))},
     507517: {"element": "25", "target": "己阵神光", "name": "灵初王诺转换技",
                "text": "1.将1位精灵的属性变为神光；\n2.进入战斗时，令己阵所有神光精灵获得[元素活化]"},
     507495: {"element": "25", "target": "己阵神光", "name": "灵初启元素技",
@@ -553,12 +554,22 @@ def _element_skill_plugin(skill_id, uid, skill):
     note = original
     if skill.get("unmodeled"):
         note += "；未建模：" + skill["unmodeled"]
+    effects = [{"effect": "加状态", "name": "元素活化"}]
+    extra = skill.get("extra_statuses") or ()
+    if extra:
+        # 「令全阵神无极精灵获得[元素活化]，并获得[至元御寰]（持续3个大回合）」（元素极 507396）
+        effects = []
+        for name, duration, extra_unmodeled in extra:
+            if extra_unmodeled:
+                note += "；未建模：" + extra_unmodeled
+            effect = {"effect": "加状态", "name": name}
+            if duration is not None:
+                effect["duration"] = dict(duration)
+            effects.append(effect)
     return {"id": plugin_id, "plugin": {
         "id": plugin_id, "name": "元素活化", "status": "待验证",
         "source": {"kind": "官方元能技", "skill_id": skill_id, "text": original}, "note": note,
-        "triggers": [{"when": "开战", "target": "自身", "do": [
-            {"effect": "加状态", "name": "元素活化"},
-        ]}],
+        "triggers": [{"when": "开战", "target": "自身", "do": effects}],
     }}
 
 

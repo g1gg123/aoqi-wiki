@@ -1,0 +1,16 @@
+{
+  "id": "词条:色彩同调",
+  "name": "色彩同调",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "色彩同调"},
+  "activate_on_gain": true,
+  "note": "前 3 个大回合开始时各获得一份[集中·横向]（持续 4 个己阵完整回合）与 3 点[同调灵力]（待验证）",
+  "triggers": [
+    {"when": "大回合开始", "if": {"round.lte": 3, "owner.status": "色彩同调"},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "集中·横向", "tags": ["正面"], "max_stacks": 1,
+        "duration": {"unit": "完整回合", "left": 4}},
+       {"effect": "加状态", "name": "同调灵力", "stacks": 3, "max_stacks": 3, "tags": ["灵初", "正面"]}
+     ]}
+  ]
+}

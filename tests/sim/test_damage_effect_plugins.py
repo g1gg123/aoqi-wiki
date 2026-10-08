@@ -216,7 +216,8 @@ def test_official_clause_coverage_count_matches_reported_unmodeled_count():
     # 22 → 17：本批通用规则在覆盖集中再整句覆盖5条；其余新增句式由合成原文测试覆盖。
     # 17 → 16：新增梦之队插件完整覆盖哆啦的[幻梦成真]获得后效果。
     # 16→15：本批次为泰德新增的整句翻译覆盖了原来未建模的一条图鉴子句。
-    assert unmodeled == 15
+    # 15→14：把「攻击敌阵极限战斗力最高1位精灵，造成N%攻击伤害」的选目标写法接进技能骨架（白骑士 7188）。
+    assert unmodeled == 14
 
 
 def test_enemy_same_row_condition_grants_damage_modifiers():

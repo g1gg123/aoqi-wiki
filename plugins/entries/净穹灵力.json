@@ -1,0 +1,18 @@
+{
+  "id": "词条:净穹灵力",
+  "name": "净穹灵力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "净穹灵力"},
+  "activate_on_gain": true,
+  "note": "攻击前（每段每个受击目标各一次）：令敌阵移除[闪避灵力]（每个大回合最多 600 点）、令目标移除[格挡之力]（每个大回合最多 1600 点）；两者分别计数，额度在每个大回合开始时重置；不能移除时记录「不支持」（待验证）",
+  "triggers": [
+    {"when": "攻击前", "if": {"actor.is_owner": true, "owner.status": "净穹灵力"},
+     "target": "自身", "do": [
+       {"effect": "移除阵营资源", "resource": "闪避灵力", "value": 600, "cap_name": "阵营净穹闪避额度"}
+     ]},
+    {"when": "攻击前", "if": {"actor.is_owner": true, "owner.status": "净穹灵力"},
+     "target": "目标", "do": [
+       {"effect": "移除格挡之力", "value": 1600, "cap_name": "净穹格挡额度"}
+     ]}
+  ]
+}

@@ -2,7 +2,7 @@
 
 
 def make_unit(team, fid, slot, hp=1000, pa=600, ma=100, pd=100, md=100, speed=100,
-              normal=1.0, ultimate=2.0, start_vigour=0, **extra):
+              normal=1.0, ultimate=2.0, start_vigour=0, job=None, **extra):
     unit = {
         "uid": "%d:%s" % (team, fid), "team": team, "fighter_id": fid, "race_id": 1,
         "name": "单位%s" % fid, "slot": slot,
@@ -12,6 +12,8 @@ def make_unit(team, fid, slot, hp=1000, pa=600, ma=100, pd=100, md=100, speed=10
                    "ultimate": {"id": 200 + fid, "multiplier": ultimate}},
         "relation": None, "plugins": [], "tags": [], "initial": None,
     }
+    if job is not None:
+        unit["job"] = job
     unit.update(extra)
     return unit
 

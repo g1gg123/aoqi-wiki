@@ -71,6 +71,14 @@ _LOVE_SKILLS = frozenset((107109, 207109, 107043, 207043))
 # 精灵试用 trial-23：蜜蕊可的「恢复自身X%」按施放者基础生命，坎德尔按被治疗者，两者文字相同。
 HEAL_BY_CASTER = frozenset((7274, 7282))
 ENTRY_STATUS_NAMES = frozenset(("星月同辉", "星月异彩", "创始合一", "创始开初"))
+# 「拥有N次[X]」里的 N 是状态自身份数（开战即持有）的词条；其余词条的 N 是触发次数
+ENTRY_CHARGE_STATUSES = frozenset(("危机信号",))
+CRISIS_CHARGES = 5                    # 天命没写次数时按词条默认份数（clauses.CRISIS_CHARGES 同值）
+# 内联发放这些状态时还要挂上它们的「获得后」词条插件，负责把状态转成实际效果
+ENTRY_ON_GAIN_STATUSES = frozenset(("色彩同调", "同调灵力", "执辉圣骑", "无极灵力",
+                                    "净穹灵力", "净邪断魄", "沉梦初醒", "终答智慧", "至元御寰"))
+# 独立计时状态的名后缀（「前N个大回合各挂一份」用）：挂插件时按前缀找词条
+ENTRY_TIMER_SUFFIX = "·计时"
 
 
 def _apply_caster_base_to_lowest_health_effects(plugin, base_race):
@@ -87,6 +95,7 @@ def _apply_caster_base_to_lowest_health_effects(plugin, base_race):
     return plugin
 
 # 这些词条由 Engine.begin 根据龙尊标签与极限战力统一发放权能状态。
+# 其余词条（含本批新增的 12 个）一律走正常装配：`plugins/entries/` 里有插件就挂上。
 ENGINE_ENTRIES = frozenset(("龙尊觉醒",))
 
 # 机制需要当前插件选择器不具备的分段、动态目标或战斗队列判定，本任务保留未建模并给出原因。
@@ -98,9 +107,7 @@ UNMODELED_ENTRIES = {
     "星之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
     "灵之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
     "炎之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
-    "危机信号": "需要按站位找到敌方目标，再依次判断并移除多个可用效果。",
     "最速之矛": "需要读取本回合敌方同横排未出手队列、动态指定攻击目标并处理抵抗之力。",
-    "连携": "需要把连携发给极限战力最低的其他存活精灵，当前选择器不能按战力动态选目标。",
     "免疫": "同句含有己阵使用灵初战神时延长免疫次数的队伍条件，现有词条条件无法判断己阵是否含指定精灵。",
     "吞噬灵力": "[尘渊新界]与封印移除未建模",
 }
@@ -255,7 +262,8 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 continue                  # 只在实际出现克制降魂子句时附加，避免究的通灵子句混挂该效果
             _attach_spirit(unit, spirit_id)
 
-    def take(label, source, n, clause, translation_clause=None, strict_translation_clause=False):
+    def take(label, source, n, clause, translation_clause=None, strict_translation_clause=False,
+             multiplier=None):
         """能翻译的子句挂内联插件；处理器仅放行明确交给翻译器的原句。"""
         source_clause = clause
         if translation_clause is not None:
@@ -279,7 +287,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     clause = clause.replace(original, "", 1).strip("，,；; ")
                     break
             pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
-            plugin, rest = translate_partial(clause, source, pid)
+            plugin, rest = translate_partial(clause, source, pid, multiplier=multiplier)
             if strict_translation_clause and rest:
                 plugin = None                 # 分档动作只接受整档翻译，未翻译项保留原始天命子句
             if plugin is not None:
@@ -288,10 +296,21 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 plugin = _apply_caster_base_to_lowest_health_effects(plugin, base_race)
                 for trigger in plugin.get("triggers", ()):
                     for effect in trigger.get("do", ()):
-                        if effect.get("effect") == "加状态" and effect.get("name") in ENTRY_STATUS_NAMES:
-                            entry_id = "词条:" + effect["name"]
-                            if entry_id in entry_ids:
-                                _attach(unit, entry_id)
+                        # 内联发这些状态时必须挂上它们的词条插件：
+                        # 「获得后」类（[连携]、[色彩同调]）靠插件把状态转成实际效果，
+                        # 独立计时（<状态名>·计时）靠插件在每个完整回合结束后逐份结算；
+                        # 不带插件的状态（[免疫]等）由对应词条自己处理参数，这里不额外挂。
+                        if effect.get("effect") != "加状态":
+                            continue
+                        name = effect["name"]
+                        with_timer = name.endswith(ENTRY_TIMER_SUFFIX)
+                        candidate = name[:-len(ENTRY_TIMER_SUFFIX)] if with_timer else name
+                        if not (with_timer or name in ENTRY_STATUS_NAMES
+                                or effect.get("gain_counter") or name in ENTRY_ON_GAIN_STATUSES):
+                            continue
+                        entry_id = "词条:" + candidate
+                        if entry_id in entry_ids:
+                            _attach(unit, entry_id)
                 translated.append({"id": pid, "plugin": plugin})
                 clauses.extend("%s：%s（部分未翻译）" % (label, x) for x in rest)
                 return
@@ -315,7 +334,10 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 translation_clause = tier_header[kind] + "\n" + c.strip()
             else:
                 tier_header[kind] = None
-            take(label, kind, n, c, translation_clause=translation_clause)
+            skill = unit["skills"][kind]
+            # 战斗输入的技能条目带顶层 multiplier；覆盖统计直接用 parse_skill 结果，倍率在 attack 下
+            multiplier = skill.get("multiplier") or (skill.get("attack") or {}).get("multiplier")
+            take(label, kind, n, c, translation_clause=translation_clause, multiplier=multiplier)
     for entry in (unit.get("skill_book") or {}).values():
         for n, clause in enumerate(entry.get("clauses") or [], 1):
             if not handled or translate_skills:
@@ -349,7 +371,8 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             translation_clause = action_tier_context + "\n" + clause.strip()
         elif not psychic_tier_context:
             action_tier_context = None
-        if not clause.startswith("拥有"):
+        # 「拥有[X]」句式才按词条装配；「拥有5~6点：…」这类分档行（带冒号）照常翻译
+        if not clause.startswith("拥有") or re.match(r"^拥有[^：\[]*：", clause):
             if not handled or clause in handler_translate_clauses:
                 take("天命", "legend", n, clause, translation_clause=translation_clause,
                      strict_translation_clause=strict_translation_clause)
@@ -388,7 +411,14 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     continue
                 _attach(unit, {"id": pid, "params": {"value": value * PARAM_SCALE.get(name, 1)}})
             elif pid in entry_ids:
-                _attach(unit, pid)
+                # 「拥有N次[X]」里的 N 是状态自身份数时（[危机信号]），把份数作为插件参数传下去：
+                # 插件在开战时机按参数挂上 N 次的状态，光挂插件文件会按默认值发放。
+                if name in ENTRY_CHARGE_STATUSES:
+                    m = _HITS.search(clause)
+                    hits = int(m.group(1)) if m is not None else CRISIS_CHARGES
+                    _attach(unit, {"id": pid, "params": {"hits": hits}})
+                else:
+                    _attach(unit, pid)
             elif arg is not None:
                 effect = make_status_effect(name, arg, clause)
                 if effect is None:
