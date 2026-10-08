@@ -1,0 +1,39 @@
+{
+  "id": "精灵:7009:天道封魔",
+  "name": "灵初帝皇侠·天道封魔",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "出手前，令自身与己阵下1位神火/光/幻存活精灵、神草/灵/水存活精灵、神暗/无极精灵分别获得[天道封魔]（持续1次攻击）"
+  },
+  "note": "「己阵下1位<神属性组>精灵」按己方当前出手队列里下一个属于该组的存活单位（与「敌阵下1位出手」同口径，待验证）；神属性编号取图鉴映射（神草21、神水22、神火23、神暗24、神光25、神灵26、神无极27），神幻没有编号按 28 参与匹配；「神暗/无极精灵」原文没写存活，按存活处理。",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true, "skill.kind": "ultimate"},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "天道封魔", "tags": ["灵初", "正面"],
+        "duration": {"unit": "出手", "left": 1}}
+     ]},
+    {"when": "出手前", "if": {"actor.is_owner": true, "skill.kind": "ultimate"},
+     "target": "己阵下1位神火光幻存活精灵", "do": [
+       {"effect": "加状态", "name": "天道封魔", "tags": ["灵初", "正面"],
+        "duration": {"unit": "出手", "left": 1}}
+     ]},
+    {"when": "出手前", "if": {"actor.is_owner": true, "skill.kind": "ultimate"},
+     "target": "己阵下1位神草灵水存活精灵", "do": [
+       {"effect": "加状态", "name": "天道封魔", "tags": ["灵初", "正面"],
+        "duration": {"unit": "出手", "left": 1}}
+     ]},
+    {"when": "出手前", "if": {"actor.is_owner": true, "skill.kind": "ultimate"},
+     "target": "己阵下1位神暗无极存活精灵", "do": [
+       {"effect": "加状态", "name": "天道封魔", "tags": ["灵初", "正面"],
+        "duration": {"unit": "出手", "left": 1}}
+     ]}
+  ],
+  "requires": ["词条:天道封魔"],
+  "register": [
+    {
+      "races": [7009],
+      "text": "出手前，令自身与己阵下1位神火/光/幻存活精灵、神草/灵/水存活精灵、神暗/无极精灵分别获得[天道封魔]（持续1次攻击）"
+    }
+  ]
+}

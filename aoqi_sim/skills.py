@@ -3,9 +3,17 @@ import re
 
 
 _ATTACK = re.compile(r"攻击(\d+)位精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
+# 「攻击1横排2位精灵，造成100%攻击伤害」（星格 6802 普攻）：没有「合计」，每位各按该倍率结算
+_ATTACK_ROW_COUNT = re.compile(r"攻击1横排(\d+)位精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
+# 「攻击1纵列精灵，造成150%攻击伤害」（茜茜 7156 超杀）：没有「合计」，每位各按该倍率结算
+_ATTACK_COLUMN = re.compile(r"攻击1纵列精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
+# 「连续出手2次，攻击1位精灵，造成100%攻击伤害」（次元龙 6847 普攻）：
+# 同一次出手里对同一选目标规则执行 N 次攻击（出手前/出手结算后各只触发一次），见 Engine._execute 的 repeat
+_REPEAT_PREFIX = re.compile(r"^连续出手(\d+)次，")
 # 带选目标规则的单体攻击；括号里的说明不属于攻击骨架，留给后续子句处理。
 _TARGET_RULE_ATTACK = re.compile(
     r"(?P<phrase>(?:攻击目标所在横排最后(?P<last_count>\d+)位精灵"
+    r"|攻击敌阵最后(?P<last_enemy_count>\d+)位精灵"
     r"|攻击各横排最靠前的敌人"
     r"|(?:优先)?攻击敌阵极限战斗力(?P<power_kind>最高|最低)(?:的)?(?P<power_count>\d+)位精灵"
     r"|攻击目标身后且相邻(?P<behind_count>\d+)位精灵"
@@ -85,6 +93,11 @@ def parse_skill(desc):
     if used is not None:
         segments = [seg for position, seg in enumerate(segments) if position not in used]
     for seg in segments:
+        repeat_match = _REPEAT_PREFIX.match(seg)
+        repeat = None
+        if repeat_match is not None and attack is None:
+            repeat = int(repeat_match.group(1))
+            seg = seg[repeat_match.end():]
         if attack is None and re.match(r"^辅助己阵所有精灵，", seg):
             attack = {"count": 1, "phrase": "辅助己阵所有精灵", "multiplier": 0.0,
                       "damage_word": "攻击伤害", "target_rule": {"kind": "辅助己阵所有"},
@@ -102,7 +115,9 @@ def parse_skill(desc):
                 clauses.append(rest)
             continue
         total = _ATTACK_TOTAL.search(seg) if attack is None else None
-        m = total or (_ATTACK.search(seg) if attack is None else None)
+        row_count = _ATTACK_ROW_COUNT.search(seg) if attack is None else None
+        column = _ATTACK_COLUMN.search(seg) if attack is None else None
+        m = total or row_count or column or (_ATTACK.search(seg) if attack is None else None)
         rule_attack = _TARGET_RULE_ATTACK.search(seg) if attack is None and m is None else None
         if m is None and rule_attack is None:
             clauses.append(seg)
@@ -110,6 +125,8 @@ def parse_skill(desc):
         if rule_attack is not None:
             if rule_attack.group("last_count") is not None:
                 count, rule_kind = int(rule_attack.group("last_count")), "横排最后"
+            elif rule_attack.group("last_enemy_count") is not None:
+                count, rule_kind = int(rule_attack.group("last_enemy_count")), "敌阵最后"
             elif rule_attack.group("phrase") == "攻击各横排最靠前的敌人":
                 count, rule_kind = 3, "各横排首位"
             elif rule_attack.group("power_count") is not None:
@@ -126,6 +143,22 @@ def parse_skill(desc):
             damage_word = "攻击伤害" if rule_attack.group("attack_word") else "伤害"
             phrase = rule_attack.group("phrase")
             target_rule = {"kind": rule_kind}
+        elif row_count is not None:
+            # 「攻击1横排2位精灵，造成100%攻击伤害」：没有「合计」，每位各按 100% 结算
+            count = int(row_count.group(1))
+            split_total = None
+            multiplier = float(row_count.group(2)) / 100
+            damage_word = "攻击伤害" if row_count.group(3) else "伤害"
+            match = row_count
+            target_rule = {"kind": "横排"}
+        elif column is not None:
+            # 「攻击1纵列精灵，造成150%攻击伤害」：没有「合计」，每位各按 150% 结算
+            count = 3
+            split_total = None
+            multiplier = float(column.group(1)) / 100
+            damage_word = "攻击伤害" if column.group(2) else "伤害"
+            match = column
+            target_rule = {"kind": "纵列"}
         elif total is not None:
             count = int(total.group(2) or total.group(3) or _AREA_COUNT[total.group(1)])
             split_total = float(total.group(4)) / 100
@@ -141,15 +174,26 @@ def parse_skill(desc):
             damage_word = "攻击伤害" if m.group(3) else "伤害"
             match = m
         if rule_attack is None:
-            phrase = "攻击%s精灵" % total.group(1) if total is not None else "攻击%s位精灵" % m.group(1)
+            if total is not None:
+                phrase = "攻击%s精灵" % total.group(1)
+            elif row_count is not None:
+                phrase = "攻击1横排%s位精灵" % row_count.group(1)
+            elif column is not None:
+                phrase = "攻击1纵列精灵"
+            else:
+                phrase = "攻击%s位精灵" % m.group(1)
         attack = {"count": count, "phrase": phrase,
                   "multiplier": multiplier, "damage_word": damage_word}
         if rule_attack is not None:
+            attack["target_rule"] = target_rule
+        elif row_count is not None or column is not None:
             attack["target_rule"] = target_rule
         elif total is not None and total.group(1) == "1纵列":
             attack["target_rule"] = target_rule
         if total is not None:
             attack["split_total"] = split_total
+        if repeat is not None:
+            attack["repeat"] = repeat
         rest = (seg[:match.start()] + seg[match.end():]).strip().strip("，,").strip()
         if rest:
             clauses.append(rest)

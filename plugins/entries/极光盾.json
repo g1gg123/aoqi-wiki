@@ -1,0 +1,16 @@
+{
+  "id": "词条:极光盾",
+  "name": "极光盾",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "极光盾"},
+  "activate_on_gain": true,
+  "note": "前 3 个大回合开始时各获得 600 点[格挡之力]；自身受到攻击后若本次触发免疫，则降低敌阵 2 点通灵之魂，每个大回合最多 3 次。",
+  "triggers": [
+    {"when": "大回合开始", "if": {"round.lte": 3, "owner.alive": true, "owner.status": "极光盾"},
+     "target": "自身", "do": [{"effect": "改计数", "name": "格挡之力", "value": 600}]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.status": "极光盾", "event.immune": true},
+     "target": "自身", "limit": {"per_round": 3}, "do": [
+       {"effect": "改阵营资源", "resource": "通灵之魂", "value": -2, "side": "敌阵"}
+     ]}
+  ]
+}

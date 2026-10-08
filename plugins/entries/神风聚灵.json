@@ -1,0 +1,18 @@
+{
+  "id": "词条:神风聚灵",
+  "name": "神风聚灵",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "神风聚灵"},
+  "activate_on_gain": true,
+  "note": "己阵精灵受到攻击后（被闪避的受击段也算「受到攻击后」，与[伏妖之力]同一口径），持有者立即消耗 1 点[神风聚灵]，令敌阵随机 1 位存活精灵获得[灵力枷锁]（持续 1 次出手，目标可消耗 264 点[抵抗之力]令该效果无效）。点数用单位计数器表示（原件写「获得2点」），一次受击只触发 1 点。待验证。",
+  "triggers": [
+    {"when": "受击后", "if": {"target.side": "己阵", "owner.alive": true,
+                              "owner.counter_gte": {"name": "神风聚灵", "value": 1}},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "神风聚灵", "value": -1},
+       {"effect": "随机选择执行", "selector": "敌阵随机1位", "effects": [
+         {"effect": "加状态", "name": "灵力枷锁", "tags": ["灵初", "负面"], "max_stacks": 1,
+          "duration": {"unit": "出手", "left": 1},
+          "cost": {"kind": "抵抗之力", "value": 264}}]}]}
+  ]
+}

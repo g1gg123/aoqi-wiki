@@ -15,7 +15,8 @@ from .initial import BASE_VIGOUR
 from .jobs import base_job
 from .model import CONTRACT_KINDS, STATS, InputError, normalize_input
 from .mods import LATE_ZONES, ULTIMATE_COUNTER, status_mods, status_zone_mods, when_ok
-from .plugins import ATTACKED_COUNTER, ROUND_SKILL_COUNTER, TRANSFORM_STATUS, load_plugin, matches, select
+from .plugins import (ATTACKED_COUNTER, ROUND_SKILL_COUNTER, TRANSFORM_STATUS, _race_ids, load_plugin,
+                      matches, select)
 from .rules import RULE_STATUS, merge_rules
 from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
@@ -156,10 +157,14 @@ class Engine(object):
         self.resources = {0: {}, 1: {}}
         self.psychic_total = {0: 0, 1: 0}          # 阵营整场累计消耗的通灵之魂（通灵累计消耗条件使用）
         self.turn_actors = {0: [], 1: []}
+        self.team_action_history = {0: [], 1: []}     # 各阵营整场的出手单位顺序（不随完整回合清空）
         for team in (0, 1):
             for name, r in scene["resources"][str(team)].items():
                 self.resources[team][name] = {"value": r.get("value", 0), "max": r.get("max")}
         self.statuses = StatusBook()
+        # 每个阵营「曾经持有过某状态」的单位（获得时记录，死亡或状态被移除后仍保留）：
+        # 供条件 team.status_all_dead（「己阵所有带有[X]的精灵都死亡」）判断
+        self.status_holders = {0: {}, 1: {}}
         for u in self.units.values():
             zoned = self.rules["source_zones"] == "mul"
             u.status_mods = (lambda uid: lambda: status_mods(self.statuses.all(uid), zoned=zoned))(u.uid)
@@ -174,6 +179,10 @@ class Engine(object):
         self.shared_status_sequence = 0            # 同来源每次发放全阵共享状态的序号
         self.shared_status_pools = {}              # (来源, 序号) → 状态名、剩余次数、持有者
         self.crit_threshold_units = set()
+        # 「变为克制…的属性（持续1次出手）」（灵初亚咪 7390 天命）：登记属性改写，出手结束后变回
+        self.pending_element_restores = []
+        # 最近一段直接攻击的预测伤害（[杀神戮魂]「等于本次攻击伤害50%」在独立运行时用它兜底）
+        self.last_predicted_damage = None
         self.complete_turns = 0                   # 双方完整回合合计
         self.team_turns = {0: 0, 1: 0}            # 各阵营自己的完整回合数
         self.last_turn_side = None                 # 上一个开始完整回合的阵营（闪避灵力只在换边时扣）
@@ -184,6 +193,7 @@ class Engine(object):
         self.current_vigour_before = None         # 当前这次出手开始时的气势，额外出手各自重新记录
         self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
         self.current_targets = []                 # 当前出手的目标 uid（含出手前钩子）
+        self.current_skill = None                 # 当前（最近一次）出手的技能条目
         self.current_target_count = 0             # 本次出手的实际受击目标数量（重放时可取战报值）
         self.current_action_critical = False       # 本次完整出手是否至少触发一次暴击
         self.team_round_effects = []               # 独立计数的阵营回合末效果实例
@@ -479,6 +489,7 @@ class Engine(object):
     def end_round(self):
         self._emit({"type": "大回合结束"})
         self.fire("大回合结束")
+        self._restore_pending_elements("大回合")
         for uid in sorted(self.units):
             changed = self.statuses.get(uid, "属性被改")
             original = changed.params.get("orig") if changed is not None else None
@@ -847,6 +858,7 @@ class Engine(object):
         u.active_crit_bonus = 0.0
         u.active_multiplier = 0.0
         self.turn_actors[u.team].append(u.uid)
+        self.team_action_history[u.team].append(u.uid)
         # 「变身为契约精灵（持续1次完整出手）」：出手开始时已变身的，整次出手（含出手结算后钩子）结束后变回；
         # 本次出手中才获得的留到下一次出手
         transformed = self.statuses.has(u.uid, TRANSFORM_STATUS)
@@ -867,8 +879,22 @@ class Engine(object):
                 self.current_vigour_before = prev_vigour_before
                 u.active_crit_bonus = prev_crit_bonus
                 u.active_multiplier = prev_multiplier
+                self.last_predicted_damage = None
+                self._restore_pending_elements("出手")
                 if transformed:
                     self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
+
+    def _restore_pending_elements(self, duration):
+        """「持续1次出手」的属性改写到期：变回原属性（[灵初亚咪]的「变为克制…的属性」）。"""
+        remaining = []
+        for item in self.pending_element_restores:
+            if item["duration"] != duration:
+                remaining.append(item)
+                continue
+            unit = self.units.get(item["uid"])
+            if unit is not None and item["original"] is not None and unit.element != item["original"]:
+                self.change_element(unit.uid, item["original"], item["source"])
+        self.pending_element_restores = remaining
 
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra, target_count):
         # 战报同格异灵可为生命0的神使；只放行这两类明确排队的神使行动，不将单位复活。
@@ -878,6 +904,7 @@ class Engine(object):
         self.current_vigour_before = u.vigour
         self.current_kind = kind
         self.current_skill_id = skill.get("id")
+        self.current_skill = skill                 # 本次出手的技能条目（积木「倍率封顶」等要读原倍率）
         self.current_from_queue = from_queue
         self.unit_counters[(u.uid, "本场出手次数")] += 1
         if kind == "ultimate":
@@ -939,23 +966,41 @@ class Engine(object):
         if enhancement and skill["multiplier"] is not None:
             # [强化倍率]：出手前钩子写入的倍率加强值，直接加到本次出手的每段倍率上
             multiplier = (multiplier or 0.0) + enhancement
+        # 「连续出手N次，攻击1位精灵，造成100%攻击伤害」（次元龙 6847 普攻）：一次出手里执行 N 轮攻击，
+        # 每轮各自按选目标规则重新选目标；出手前/出手结算后各只触发一次（重放按战报逐段给值，不启用）
+        repeat = max(1, int(skill.get("repeat") or 1))
+        rounds = [list(targets)]
+        if repeat > 1 and applied is None and not skill.get("no_attack"):
+            for _ in range(repeat - 1):
+                rounds.append(self.pick_targets(u, skill, skill.get("count", 1), report=False)
+                              if auto_targeting else list(targets))
+            merged = list(targets)
+            for extra_round in rounds[1:]:
+                merged.extend(uid for uid in extra_round if uid not in merged)
+            self.current_targets = merged
+            if target_count is None:
+                self.current_target_count = len(merged)
         try:
-            for i, tuid in enumerate(targets):
-                if skill["multiplier"] is None and split_total is None:
-                    self.unsupported("技能 %s 的伤害倍率未知" % skill["id"], source)
-                    if not applied:
-                        predicted.append(None)
-                        continue
-                segment_multiplier = multiplier
-                if i > 0 and skill.get("rest_multiplier") is not None:   # 其他攻击目标的倍率（首位用 multiplier）
-                    segment_multiplier = skill["rest_multiplier"] + (
-                        bonus.params.get("value", 0) if bonus is not None else 0)
-                predicted.append(self.strike(u.uid, tuid, segment_multiplier, source,
-                                             judgment=judgments[i] if judgments else None,
-                                             applied_value=applied[i] if applied else None))
-                if not u.alive and not servant_action:
-                    self._settle_borrowed_crit(u)
-                    return predicted
+            for round_index, round_targets in enumerate(rounds):
+                for i, tuid in enumerate(round_targets):
+                    if skill["multiplier"] is None and split_total is None:
+                        self.unsupported("技能 %s 的伤害倍率未知" % skill["id"], source)
+                        if not applied:
+                            predicted.append(None)
+                            continue
+                    segment_multiplier = multiplier
+                    if i > 0 and skill.get("rest_multiplier") is not None:   # 其他攻击目标的倍率（首位用 multiplier）
+                        segment_multiplier = skill["rest_multiplier"] + (
+                            bonus.params.get("value", 0) if bonus is not None else 0)
+                    predicted.append(self.strike(u.uid, tuid, segment_multiplier, source,
+                                                 judgment=judgments[i] if judgments else None,
+                                                 applied_value=applied[i] if applied else None))
+                    if not u.alive and not servant_action:
+                        self._settle_borrowed_crit(u)
+                        return predicted
+                if round_index == 0 and len(rounds) > 1:
+                    # 第二轮的重复攻击必须换一组索引：judgments/applied 只对应第一轮（重放不启用 repeat）
+                    judgments, applied = None, None
         finally:
             if targets and bonus is not None:
                 self.remove_status_source(u.uid, "战意激增", bonus.source, source)
@@ -1480,7 +1525,12 @@ class Engine(object):
         # 每段预测前先攻方、后受击方变色；未知倍率的重放伤害也保持这个顺序（待验证）。
         self._change_to_restraining_element(a, t)
         self._change_to_restraining_element(t, a)
-        self.fire("攻击前", actor=a, target=t)
+        # 「在攻击第N位目标前」：本次出手里按受击顺序第几个不同目标（含当前这个，重复目标不递增）；
+        # 「攻击前」也带上本段倍率，「受到攻击前」的条件（如[渡劫金丹]的「倍率大于等于400%」）要用
+        seen_targets = self.execute_target_stack[-1] if self.execute_target_stack else ()
+        self.fire("攻击前", actor=a, target=t,
+                  event_hit={"multiplier": multiplier},
+                  event_distinct_index=len(seen_targets) + (0 if target_uid in seen_targets else 1))
         if not t.alive:
             return None
         if self.execute_target_stack:
@@ -1568,6 +1618,7 @@ class Engine(object):
         immune_clear = False
         damage_nullified = False
         unscaled_value = None
+        self.last_predicted_damage = None
         instant = self.statuses.get(actor_uid, "瞬杀")
         probability_instant = instant is not None and "chance" in instant.params
         # 「若<条件>，则触发概率提升」：判定时按条件替换概率（莉莉丝 7090 无男性精灵时为 100%）
@@ -1676,6 +1727,7 @@ class Engine(object):
         if damage_nullified and value is not None:
             value, unscaled_value = 0, 0
             notes = list(notes) + ["免伤：受到的攻击伤害降为0"]
+        self.last_predicted_damage = None if value is None else math.floor(value)
         if j is None:
             j = dict(judgment or {"critical": False, "block": False}, injected=judgment is not None)
             if power:
@@ -1761,17 +1813,18 @@ class Engine(object):
                                                  "damage_type": "毁灭"})
         self._check_end()
 
-    def destroy_rate(self, actor_uid, target_uid, rate, source):
-        """按双攻最大值倍率造成毁灭伤害，并沿用直接攻击的破击加伤。"""
+    def destroy_rate(self, actor_uid, target_uid, rate, source, of="双攻"):
+        """按双攻（或双防）最大值倍率造成毁灭伤害，并沿用直接攻击的破击加伤。"""
         actor = self.units[actor_uid]
-        attack = (actor.stat("超物攻"), actor.stat("超魔攻"))
+        attack = ((actor.stat("超物攻"), actor.stat("超魔攻")) if of == "双攻"
+                  else (actor.stat("超物防"), actor.stat("超魔防")))
         if attack[0] is None or attack[1] is None:
             self.unsupported("毁灭伤害缺少攻击者双攻面板，无法计算", source)
             return None
         break_extra = self._break_extra(actor, rate)
         value = math.floor(math.floor(rate * max(attack)) + break_extra)
         break_note = "%g" % break_extra
-        notes = ["毁灭伤害 %s × 双攻最大值 + 破击加伤 %s" % (rate, break_note)]
+        notes = ["毁灭伤害 %s × %s最大值 + 破击加伤 %s" % (rate, of, break_note)]
         # [全伤提升]同样加到毁灭伤害：倍率百分数 × 数值（精灵试用 trial-21：冥皇 200% 毁灭在
         # [全伤提升·3000]下正好多 600000）；定值毁灭没有倍率，是否加全伤未验证
         whole = self.statuses.get_all(actor_uid, "全伤提升")
@@ -1781,6 +1834,30 @@ class Engine(object):
             notes.append("全伤提升 %g" % whole_up)
         self.destroy(actor_uid, target_uid, value, source, notes=notes)
         return value
+
+    def destroy_by_race(self, race_ids, target_uid, *, rate=None, value=None,
+                        multiplier=None, min_value=None, source="词条", faction="敌阵"):
+        """按指定本体的单位结算毁灭伤害（[惊霆雷涌]、[幻奏迷心·咒]这类「敌阵灵初X」写法）。
+
+        来源单位取「持有者阵营里该本体的存活单位」，没有时退到任意该本体单位；都没有时记一条未支持。
+        rate_of_hit / min_rate_of_hit 用不上时传 multiplier 与 min_value（两者相乘取大再与定值取大）。
+        """
+        wanted = set(race_ids)
+        team = 0 if faction == "己阵" else 1
+        candidates = [unit for unit in sorted(self.units.values(), key=lambda u: (u.slot, u.uid))
+                      if _race_ids(unit) & wanted and unit.alive]
+        actor = next((unit for unit in candidates if unit.team != team), None) or (
+            candidates[0] if candidates else None)
+        if actor is None:
+            self.unsupported("找不到本体 %s 的存活单位，无法结算毁灭伤害"
+                             % "、".join(str(r) for r in sorted(wanted)), source)
+            return None
+        if rate is not None:
+            return self.destroy_rate(actor.uid, target_uid, rate, source)
+        amount = value or 0
+        if multiplier is not None and min_value:
+            amount = max(amount, multiplier * min_value)
+        return self.destroy(actor.uid, target_uid, math.floor(amount), source)
 
     def _apply_damage(self, a, t, dealt, source, info):
         """扣灵盾、扣生命并立即结算死亡（死亡复生在这里生效），嵌套反击不会留下 hp=0 却存活。"""
@@ -1868,6 +1945,9 @@ class Engine(object):
         outcome, by = self.statuses.add(uid, status)
         self._emit({"type": "状态", "unit": uid, "name": status.name, "outcome": outcome, "by": by,
                     "source": source})
+        if outcome != "immune":
+            # 记录「持有过」该状态的单位（用于「己阵所有带有[X]的精灵都死亡」）
+            self.status_holders[self.units[uid].team].setdefault(status.name, set()).add(uid)
         if status.shared_key is not None and outcome != "immune":
             self.add_shared_status_holder(status.shared_key, uid)
         entry_id = "词条:" + status.name
@@ -2175,7 +2255,8 @@ class Engine(object):
 
     # ---- 钩子与安全保护 ----
     def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None, event_psychic=None,
-             event_hit=None, event_hp_loss=None, event_status=None, event_shield_loss=None):
+             event_hit=None, event_hp_loss=None, event_status=None, event_shield_loss=None,
+             event_distinct_index=None):
         if self.depth >= MAX_DEPTH:
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
         # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
@@ -2195,10 +2276,11 @@ class Engine(object):
                        "params": params, "round": self.round, "kind": self.current_kind,
                        "timing": timing,
                        "skill_id": self.current_skill_id, "statuses": self.statuses, "units": self.units,
-                       "unit_counters": self.unit_counters,
+                       "unit_counters": self.unit_counters, "skill": self.current_skill,
                        "scene": self.input["scene"], "event_damage": event_damage, "event_hit": event_hit,
                        "event_hp_loss": event_hp_loss, "event_shield_loss": event_shield_loss,
                        "event_target_count": self.current_target_count, "targets": list(self.current_targets),
+                       "event_distinct_index": event_distinct_index,
                        "engine": self,
                        "psychic_consumed": event_psychic,
                        "psychic_total": self.psychic_total.get(team, 0), "event_status": event_status}

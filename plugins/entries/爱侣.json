@@ -1,0 +1,16 @@
+{
+  "id": "词条:爱侣",
+  "name": "爱侣",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "爱侣"},
+  "activate_on_gain": true,
+  "note": "持有者出手后，令[爱侣]的效果来源（灵初恋人）获得 1 次[连携]（每个完整回合仅触发 1 次）；持有者首次死亡后失去[爱侣]。待验证。",
+  "triggers": [
+    {"when": "出手结算后", "if": {"actor.is_owner": true, "owner.status": "爱侣"},
+     "target": "施放者", "limit": {"per_turn": 1}, "do": [
+       {"effect": "额外出手", "kind": "连携", "times": 1}]},
+    {"when": "首次死亡", "if": {"target.is_owner": true, "owner.status": "爱侣"},
+     "target": "自身", "allow_dead_owner": true, "do": [
+       {"effect": "移除状态", "name": "爱侣"}]}
+  ]
+}

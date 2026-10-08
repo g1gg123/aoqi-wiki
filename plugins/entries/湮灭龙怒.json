@@ -1,0 +1,16 @@
+{
+  "id": "词条:湮灭龙怒",
+  "name": "湮灭龙怒",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "湮灭龙怒"},
+  "activate_on_gain": true,
+  "note": "出手后，令目标所在横排随机 2 位存活精灵获得[灵力枷锁]（持续 1 次出手，目标可消耗 264 点[抵抗之力]令该效果无效）；整场仅触发 1 次。",
+  "triggers": [
+    {"when": "出手结算后", "if": {"actor.is_owner": true, "owner.status": "湮灭龙怒"},
+     "target": "目标所在横排随机2位存活精灵", "limit": {"per_battle": 1}, "do": [
+       {"effect": "加状态", "name": "灵力枷锁", "tags": ["灵初", "负面"], "max_stacks": 1,
+        "duration": {"unit": "出手", "left": 1},
+        "cost": {"kind": "抵抗之力", "value": 264}}
+     ]}
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "词条:幻奏迷心",
+  "name": "幻奏迷心",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "幻奏迷心"},
+  "activate_on_gain": true,
+  "note": "获得时按「x 种效果」结算（x = 自身获得[幻奏迷心]的次数）：原文是「随机获得下列效果中的 x 种」，这里对每次获得各等概率（1/3）抽 1 种效果执行（多次获得之间允许重复抽到同一种，即实现为「x 次随机效果」而非严格去重的「x 种」）。效果 1 与效果 3 各自挂独立状态（[幻奏迷心·魂]/[幻奏迷心·咒]）按完整回合计时，效果 2 立刻结算。待验证。",
+  "requires": ["词条:幻奏迷心·魂", "词条:幻奏迷心·咒"],
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "幻奏迷心", "target.is_owner": true,
+                                  "owner.status": "幻奏迷心"},
+     "target": "自身", "do": [
+       {"effect": "概率执行", "chance": 0.3333333333333333, "effects": [
+         {"effect": "加状态", "name": "幻奏迷心·魂", "tags": ["灵初", "负面"], "max_stacks": 1,
+          "duration": {"unit": "完整回合", "left": 3}}],
+        "otherwise": [
+          {"effect": "概率执行", "chance": 0.5, "effects": [
+            {"effect": "毁灭伤害", "value": 1000000},
+            {"effect": "改计数", "name": "格挡之力", "value": -400}],
+           "otherwise": [
+            {"effect": "加状态", "name": "幻奏迷心·咒", "tags": ["灵初", "负面"], "max_stacks": 1,
+             "duration": {"unit": "完整回合", "left": 1}}]}]}]}
+  ]
+}

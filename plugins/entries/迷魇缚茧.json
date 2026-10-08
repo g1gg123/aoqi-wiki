@@ -1,0 +1,36 @@
+{
+  "id": "词条:迷魇缚茧",
+  "name": "迷魇缚茧",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "迷魇缚茧"},
+  "activate_on_gain": true,
+  "note": "受到攻击后，若累计受到 600% 攻击伤害（受击段倍率百分数累加），或累计令 300% 攻击伤害触发闪避（只累加被闪避的受击段），则令敌阵各横排站位最前的存活精灵合计受到来源自身 450% 双攻最大值的毁灭伤害（按实际受击人数平分），随后把对应累计清零；两条累计各自独立、可反复触发。两种累计口径与共享结算待验证。",
+  "triggers": [
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.alive": true,
+                              "owner.status": "迷魇缚茧"},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "迷魇缚茧累计受击", "value": 0,
+        "value_from_hit": "multiplier_pct"}
+     ]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.alive": true,
+                              "owner.status": "迷魇缚茧", "event.dodged": true},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "迷魇缚茧累计闪避", "value": 0,
+        "value_from_hit": "multiplier_pct"}
+     ]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.alive": true,
+                              "owner.status": "迷魇缚茧",
+                              "owner.counter_gte": {"name": "迷魇缚茧累计受击", "value": 600}},
+     "target": "敌阵各横排首位", "do": [
+       {"effect": "毁灭伤害", "rate": 4.5, "split_total": true},
+       {"effect": "改计数", "name": "迷魇缚茧累计受击", "value": 0, "set": true}
+     ]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.alive": true,
+                              "owner.status": "迷魇缚茧",
+                              "owner.counter_gte": {"name": "迷魇缚茧累计闪避", "value": 300}},
+     "target": "敌阵各横排首位", "do": [
+       {"effect": "毁灭伤害", "rate": 4.5, "split_total": true},
+       {"effect": "改计数", "name": "迷魇缚茧累计闪避", "value": 0, "set": true}
+     ]}
+  ]
+}

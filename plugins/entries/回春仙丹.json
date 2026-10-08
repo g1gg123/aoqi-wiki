@@ -1,0 +1,16 @@
+{
+  "id": "词条:回春仙丹",
+  "name": "回春仙丹",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "回春仙丹"},
+  "activate_on_gain": true,
+  "note": "下 1 个大回合开始时，令己阵生命值最低的 1 位精灵恢复灵初药郎（效果来源）30% 基础生命值上限的生命值。每份独立结算一次后移除（与[生命补给]同口径），治疗量按效果来源的面板生命。",
+  "triggers": [
+    {"when": "大回合开始", "if": {"round.gte": 2, "owner.alive": true,
+                                  "owner.status": "回春仙丹"},
+     "target": "己阵生命值最低1位", "limit": {"per_battle": 1}, "do": [
+       {"effect": "回血", "base_hp_rate": 0.3, "base": "owner", "revive": true},
+       {"effect": "消耗状态", "name": "回春仙丹"}
+     ]}
+  ]
+}

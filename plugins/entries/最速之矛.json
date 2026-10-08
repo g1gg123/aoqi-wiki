@@ -1,0 +1,13 @@
+{
+  "id": "词条:最速之矛",
+  "name": "最速之矛",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "最速之矛"},
+  "note": "持有者出手前，数敌方存活单位中与持有者同横排、且本大回合还没出手（仍留在该阵营常规出手队列里）的人数 K，令本次攻击目标各获得 K 份永久[受伤提升·20%]（每份各自可被 88 点[抵抗之力]抵消；同源叠加照 VALUE_KEYED 规则，汇总时按 150% 上限截断）。攻击目标取本次出手的全部目标。待验证。",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true}, "target": "攻击目标全体", "do": [
+       {"effect": "按数量加状态", "name": "受伤提升", "tags": ["灵初", "负面"],
+        "params": {"value": 0.2}, "permanent": true, "cost": {"kind": "抵抗之力", "value": 88},
+        "count_enemy_pending": true}]}
+  ]
+}

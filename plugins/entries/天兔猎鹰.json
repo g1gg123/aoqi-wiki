@@ -1,0 +1,20 @@
+{
+  "id": "词条:天兔猎鹰",
+  "name": "天兔猎鹰",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "天兔猎鹰"},
+  "activate_on_gain": true,
+  "note": "每累计受到 400% 倍率的攻击（受击段倍率百分数累加，不含毁灭伤害）后，获得自身 30% 基础生命值上限的灵盾值并永久获得[伤害提升·30%]，最多触发 3 次；每次跨过阈值只结算一次、不保留溢出。原句限定「来自敌阵精英」，代码与配置里没有精英标记，按所有敌阵单位的攻击都算（假定，待验证）。",
+  "triggers": [
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.alive": true,
+                              "owner.status": "天兔猎鹰"},
+     "target": "自身", "do": [
+       {"effect": "累计伤害触发", "counter": "天兔猎鹰累计", "threshold": 400,
+        "max_triggers": 3, "reset_excess": true, "effects": [
+          {"effect": "加灵盾", "base_hp_rate": 0.3},
+          {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"],
+           "params": {"value": 0.3}}
+        ]}
+     ]}
+  ]
+}

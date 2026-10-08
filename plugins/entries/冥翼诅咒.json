@@ -1,0 +1,56 @@
+{
+  "id": "词条:冥翼诅咒",
+  "name": "冥翼诅咒",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "冥翼诅咒"
+  },
+  "activate_on_gain": true,
+  "note": "持有者（被艾希诅咒的单位）死亡时，若自身拥有[疗愈衰减]，则降低己阵（持有者所在阵营）4 点通灵之魂，并令与自身同阵营、同纵列（同纵深）的其他存活精灵各获得[疗愈衰减·45%]（扣减量按来源灵初艾希 7505 的面板生命算）。两条触发器都以「自身拥有[疗愈衰减]」为条件；绑定到持有者本身来自 activate_on_gain。待验证。",
+  "triggers": [
+    {
+      "when": "首次死亡",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "疗愈衰减"
+      },
+      "target": "自身",
+      "allow_dead_owner": true,
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -4,
+          "side": "己阵"
+        }
+      ]
+    },
+    {
+      "when": "首次死亡",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "疗愈衰减"
+      },
+      "target": "自身同纵列其他存活",
+      "allow_dead_owner": true,
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "疗愈衰减",
+          "tags": [
+            "灵初",
+            "负面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 0.45
+          },
+          "source_race": [
+            7505
+          ]
+        }
+      ]
+    }
+  ]
+}

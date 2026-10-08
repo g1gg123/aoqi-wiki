@@ -1,0 +1,20 @@
+{
+  "id": "词条:渡劫金丹",
+  "name": "渡劫金丹",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "渡劫金丹"},
+  "activate_on_gain": true,
+  "note": "受到攻击前：本次攻击倍率大于等于 400% 时获得[免疫]（持续 1 次受击），否则获得 200 点[格挡之力]。每次受击段判定一次，按获得的份数（「2次[渡劫金丹]」= 2 份各自持续 3 个敌阵完整回合）由状态自身的持续时间控制，不在触发时消耗。待验证。",
+  "triggers": [
+    {"when": "攻击前", "if": {"target.is_owner": true, "owner.status": "渡劫金丹",
+                              "event.multiplier_gte": 4},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "免疫", "tags": ["正面"], "duration": {"unit": "受击", "left": 1}}
+     ]},
+    {"when": "攻击前", "if": {"target.is_owner": true, "owner.status": "渡劫金丹",
+                              "event.multiplier_lt": 4},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "格挡之力", "value": 200}
+     ]}
+  ]
+}

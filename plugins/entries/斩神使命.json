@@ -1,0 +1,22 @@
+{
+  "id": "词条:斩神使命",
+  "name": "斩神使命",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "斩神使命"},
+  "activate_on_gain": true,
+  "note": "己阵有[龙尊权能]的精灵释放超杀后，或敌阵有[龙尊权能]的精灵受到攻击后，令己阵存活的灵初 L 女士获得 1 次[连携]，每个己阵完整回合仅触发 1 次，并消耗 1 次[斩神使命]；次数用尽（状态移除）后超杀倍率强化到 600%（由 clauses 翻译的「次数耗尽」条件判定）。「次数由本效果消耗」与「受击后按受击段触发」为假定，待验证。",
+  "triggers": [
+    {"when": "出手结算后", "if": {"owner.status": "斩神使命", "owner.alive": true,
+                                  "actor.status": "龙尊权能", "skill.kind": "ultimate"},
+     "target": "自身", "limit": {"per_turn": 1}, "do": [
+       {"effect": "额外出手", "kind": "连携"},
+       {"effect": "消耗状态", "name": "斩神使命"}
+     ]},
+    {"when": "受击后", "if": {"owner.status": "斩神使命", "owner.alive": true,
+                              "target.status": "龙尊权能", "target.side": "敌阵"},
+     "target": "自身", "limit": {"per_turn": 1}, "do": [
+       {"effect": "额外出手", "kind": "连携"},
+       {"effect": "消耗状态", "name": "斩神使命"}
+     ]}
+  ]
+}

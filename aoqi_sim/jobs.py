@@ -29,3 +29,8 @@ def base_job(job):
 
 def is_speed(job):
     return any(number in (21, 31) for number in job_codes(job))
+
+
+def has_job_code(job, codes):
+    """复合职业里是否包含指定职业编号（两位数写法，如神召唤师 26/36、超级英雄 29/39）。"""
+    return any(number in codes for number in job_codes(job))

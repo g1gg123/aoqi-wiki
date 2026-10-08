@@ -1,0 +1,66 @@
+{
+  "id": "词条:奇迹天穹",
+  "name": "奇迹天穹",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "奇迹天穹"
+  },
+  "activate_on_gain": true,
+  "note": "己阵精灵受到攻击前，若该受击者本大回合尚未出手（仍留在己阵常规出手队列里），则令其获得[免疫]（持续 1 次受击）。「全阵共享 2 次」：每次获得[奇迹天穹]给持有者记 2 次触发额度（单位计数器「奇迹天穹次数」，全阵共用，任何己阵受击者触发都扣 1 次），用完不再触发；多次获得（前 3 个大回合各一次）额度累加。待验证。",
+  "triggers": [
+    {
+      "when": "获得状态后",
+      "if": {
+        "event.status": "奇迹天穹",
+        "target.is_owner": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "奇迹天穹次数",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "target.side": "己阵",
+        "owner.alive": true,
+        "owner.status": "奇迹天穹",
+        "owner.counter_gte": {
+          "name": "奇迹天穹次数",
+          "value": 1
+        },
+        "target.pending_action": true
+      },
+      "target": "目标",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "免疫",
+          "tags": [
+            "正面"
+          ],
+          "duration": {
+            "unit": "受击",
+            "left": 1
+          }
+        },
+        {
+          "effect": "随机选择执行",
+          "selector": "自身",
+          "effects": [
+            {
+              "effect": "改计数",
+              "name": "奇迹天穹次数",
+              "value": -1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

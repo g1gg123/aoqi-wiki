@@ -1,0 +1,17 @@
+{
+  "id": "词条:愚者冒险",
+  "name": "愚者冒险",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "愚者冒险"},
+  "activate_on_gain": true,
+  "note": "受到伤害后，令敌阵随机 1 位存活精灵受到来源自身「60%双防最大值」的毁灭伤害（双防取超物防与超魔防的较大值，沿用毁灭伤害的破击加伤与[全伤提升]口径）。官方只写「随机目标」，待验证。",
+  "triggers": [
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.alive": true,
+                              "owner.status": "愚者冒险"},
+     "target": "自身", "do": [
+       {"effect": "随机选择执行", "selector": "敌阵随机1位", "effects": [
+         {"effect": "毁灭伤害", "rate": 0.6, "of": "双防"}
+       ]}
+     ]}
+  ]
+}

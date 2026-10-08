@@ -1,0 +1,16 @@
+{
+  "id": "词条:凛冬灵力",
+  "name": "凛冬灵力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "凛冬灵力"},
+  "activate_on_gain": true,
+  "note": "攻击或受到攻击后，消耗全部[凛冬灵力]（单位计数器，每个大回合最多获得 6 点），每消耗 1 点就吸收敌阵 2 点通灵之魂（敌阵剩余不足时按剩余量吸收；若自身是天觉契约兽则每点只吸收 1 点——天觉者身份条件未建模，这里按 2 点/点记，写明假设）。「受到攻击后」按每个受击段判定，第一段就会把点数全部消耗，因此同一出手的后续段不再触发。待验证。",
+  "triggers": [
+    {"when": "受击后", "if": {"actor.is_owner": true, "owner.counter_gte":
+                              {"name": "凛冬灵力", "value": 1}},
+     "target": "自身", "do": [{"effect": "消耗计数并吸收", "name": "凛冬灵力", "per": 2}]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.counter_gte":
+                              {"name": "凛冬灵力", "value": 1}},
+     "target": "自身", "do": [{"effect": "消耗计数并吸收", "name": "凛冬灵力", "per": 2}]}
+  ]
+}

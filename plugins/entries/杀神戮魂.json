@@ -1,0 +1,14 @@
+{
+  "id": "词条:杀神戮魂",
+  "name": "杀神戮魂",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "杀神戮魂"},
+  "activate_on_gain": true,
+  "note": "攻击后，令目标所在横排生命值上限最高的存活精灵受到等于本次攻击伤害 50% 的毁灭伤害（且至少为本次攻击倍率（百分数）× 5000 点），重复触发 2 次（同一目标各结算 2 次，两份各自带最低值下限）。每次攻击段结算一次，并受「每个大回合仅触发 1 次」的字面约束未写明，按每段都触发处理（原文没写次数限制）。待验证。",
+  "triggers": [
+    {"when": "受击后", "if": {"actor.is_owner": true, "owner.status": "杀神戮魂"},
+     "target": "目标同横排生命上限最高1位", "do": [
+       {"effect": "毁灭伤害", "value_of_hit": true, "rate_of_hit": 0.5, "min_rate_of_hit": 5000},
+       {"effect": "毁灭伤害", "value_of_hit": true, "rate_of_hit": 0.5, "min_rate_of_hit": 5000}]}
+  ]
+}

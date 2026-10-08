@@ -1,0 +1,23 @@
+{
+  "id": "词条:圣冠之力",
+  "name": "圣冠之力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "圣冠之力"},
+  "activate_on_gain": true,
+  "note": "出手前消耗全部[圣冠之力]（层数即点数）换额外效果：达到 4 点时令本次攻击目标中站位最后的 2 位获得[疗愈衰减·45%]；达到 7 点时额外获得[广域打击·2]（持续 1 次出手，独立运行会补选 2 个目标）。消耗在最后一条触发器执行。待验证。",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true,
+                              "owner.status_stacks_gte": {"name": "圣冠之力", "stacks": 4}},
+     "target": "攻击目标中站位最后2位", "do": [
+       {"effect": "加状态", "name": "疗愈衰减", "tags": ["灵初", "负面"], "params": {"value": 0.45}}
+     ]},
+    {"when": "出手前", "if": {"actor.is_owner": true,
+                              "owner.status_stacks_gte": {"name": "圣冠之力", "stacks": 7}},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "广域打击", "tags": ["正面"], "params": {"value": 2},
+        "duration": {"unit": "出手", "left": 1}}
+     ]},
+    {"when": "出手前", "if": {"actor.is_owner": true, "owner.status": "圣冠之力"},
+     "target": "自身", "do": [{"effect": "消耗状态", "name": "圣冠之力"}]}
+  ]
+}

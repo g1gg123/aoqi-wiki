@@ -63,6 +63,15 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained)
     if base is None:
         return None
     base_slot = next(slot for uid, slot in enemies if uid == base)
+    if kind == "敌阵最后":
+        # 「攻击敌阵最后1位精灵」（眠月王者诺雅 7056 普攻/超杀）：敌方存活单位中纵深最大的一位，
+        # 同纵深取格子编号（slot）最大；[隐身]跳过、[集中]照常改目标（都交给 pick_with_status）。
+        visible = [enemy for enemy in enemies if enemy[0] not in hidden]
+        candidates = visible or enemies
+        deepest = max(depth_of(enemy[1]) for enemy in candidates)
+        pool = [enemy for enemy in candidates if depth_of(enemy[1]) == deepest]
+        base = min(pool, key=lambda e: (-e[1], e[0]))[0]
+        return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=base)
     if kind == "横排最后":
         candidates = [enemy for enemy in enemies if row_of(enemy[1]) == row_of(base_slot)]
         return min(candidates, key=lambda e: (-depth_of(e[1]), e[0]))[0]

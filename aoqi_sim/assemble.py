@@ -78,7 +78,22 @@ CRISIS_CHARGES = 5                    # 天命没写次数时按词条默认份�
 ENTRY_ON_GAIN_STATUSES = frozenset(("色彩同调", "同调灵力", "执辉圣骑", "无极灵力",
                                     "净穹灵力", "净邪断魄", "沉梦初醒", "终答智慧", "至元御寰",
                                     "魔术变幻", "月相轮转", "强化消除", "铁驭征伐", "孤灯寻秘",
-                                    "命运领域·空", "命运领域·诛", "命运领域·降", "命运领域·劫"))
+                                    "命运领域·空", "命运领域·诛", "命运领域·降", "命运领域·劫",
+                                    # 第 2 批 C1：内联发放这些状态时同样要挂上它们的词条插件
+                                    "愚者冒险", "天兔猎鹰", "力量试炼", "守护骑士", "渡劫金丹",
+                                    "回春仙丹", "迷魇缚茧", "炎统之力", "斩神使命", "极光盾",
+                                    "湮灭龙息", "湮灭龙怒", "天道封魔", "圣冠之力",
+                                    # 第 2 批 C2：内联发放这些状态时同样要挂上它们的词条插件
+                                    "莲座祝福", "神风聚灵", "女仆助力·茜茜", "命运审判", "幻奏迷心",
+                                    "最速之矛", "奇迹天穹", "圣火助力", "奥秘灵力", "冥翼诅咒",
+                                    "天虹幻渊", "爱侣", "杀神戮魂", "凛冬灵力",
+                                    "暴击乏力", "惊霆雷涌", "命运之轮", "奥秘灵力", "群星闪避"))
+# 官方原文「出手后，A；若X，则B」被分号拆开后，后半句没有时机头；这里登记的句子明确属于「出手后」
+# （专用状态第 2 批 C2：力量 7337、夕 7410）。其余无时机条件句保持原有的出手前时机，翻译结果不变。
+AFTER_ATTACK_CONTINUATIONS = frozenset((
+    "若自身拥有[竞技专精]状态，则额外获得2次[圣火助力]",
+    "若己阵没有拥有[集中]的存活精灵，则获得[集中·全体]（持续2个敌阵完整回合）",
+))
 # 独立计时状态的名后缀（「前N个大回合各挂一份」用）：挂插件时按前缀找词条
 ENTRY_TIMER_SUFFIX = "·计时"
 
@@ -109,7 +124,6 @@ UNMODELED_ENTRIES = {
     "星之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
     "灵之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
     "炎之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
-    "最速之矛": "需要读取本回合敌方同横排未出手队列、动态指定攻击目标并处理抵抗之力。",
     "免疫": "同句含有己阵使用灵初战神时延长免疫次数的队伍条件，现有词条条件无法判断己阵是否含指定精灵。",
     "吞噬灵力": "[尘渊新界]与封印移除未建模",
 }
@@ -187,6 +201,15 @@ def _handler_translate_clauses(race_id):
     return tuple(getattr(load_handlers().get(race_id), "TRANSLATE_CLAUSES", ()))
 
 
+def _handler_covered_clauses(race_id):
+    """处理器已经实现了同样效果、由装配处登记为「已由处理器覆盖」的原句。
+
+    这些原句既不生成子句插件（避免与处理器重复发放），也不计入未建模清单。
+    """
+    from .handlers import load_handlers
+    return tuple(getattr(load_handlers().get(race_id), "HANDLER_COVERED_CLAUSES", ()))
+
+
 def _attach(unit, item):
     if item not in unit["plugins"]:
         unit["plugins"].append(item)
@@ -223,6 +246,8 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     unit.setdefault("plugins", [])
     unit.setdefault("handlers", [])
     unit.setdefault("tags", [])
+    # 词条库可以是集合，也可以是 load_dir 返回的「ID → 插件」字典：统一按 ID 判断
+    entry_ids = set(entry_ids.keys()) if isinstance(entry_ids, dict) else set(entry_ids)
     base_race = unit.get("base_race_id", unit.get("race_id"))
     if base_race in LINGCHU_DREAM_TEAM and "灵初梦之队" not in unit["tags"]:
         unit["tags"].append("灵初梦之队")
@@ -255,6 +280,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     # 处理器声明 TRANSLATE_SKILLS 时只负责天命，普攻/超杀/技能簿子句照常翻译（如昆吾的「出手后，获得[连击]」）
     translate_skills = handled and _handler_translates_skills(handled_race)
     handler_translate_clauses = _handler_translate_clauses(handled_race) if handled else ()
+    handler_covered_clauses = _handler_covered_clauses(handled_race) if handled else ()
     if handled:
         unit["handlers"] = ["handler:%d" % handled_race]
     elif spirit_plugins and base_race != _LOVE_BASE:
@@ -273,6 +299,9 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
         if source in ("normal", "ultimate", "legend") and any(
                 pattern.fullmatch(_clause_text(source_clause)) for pattern in ENGINE_CLAUSES):
             return
+        if any(covered in (_clause_text(source_clause), source_clause)
+               for covered in handler_covered_clauses):
+            return                            # 处理器已实现同样效果：不重复发放，也不计入未建模
         if not handled or translate_skills or source_clause in handler_translate_clauses:
             if base_race == _LOVE_BASE and unit["skills"].get(source, {}).get("id") in _LOVE_SKILLS:
                 clause = _love_remainder(clause)
@@ -303,16 +332,20 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                         # 独立计时（<状态名>·计时）靠插件在每个完整回合结束后逐份结算；
                         # 不带插件的状态（[免疫]等）由对应词条自己处理参数，这里不额外挂。
                         if effect.get("effect") != "加状态":
-                            continue
-                        name = effect["name"]
-                        with_timer = name.endswith(ENTRY_TIMER_SUFFIX)
-                        candidate = name[:-len(ENTRY_TIMER_SUFFIX)] if with_timer else name
-                        if not (with_timer or name in ENTRY_STATUS_NAMES
-                                or effect.get("gain_counter") or name in ENTRY_ON_GAIN_STATUSES):
-                            continue
-                        entry_id = "词条:" + candidate
-                        if entry_id in entry_ids:
-                            _attach(unit, entry_id)
+                            # 「获得N次[X]」用单位计数器表示的点数状态（[圣火助力]等）也可能是
+                            # 「获得后」类词条，这里一并按名字挂上
+                            names = [effect.get("name")] if effect.get("effect") == "改计数" else []
+                        else:
+                            names = [effect["name"]]
+                        for name in names:
+                            with_timer = name.endswith(ENTRY_TIMER_SUFFIX)
+                            candidate = name[:-len(ENTRY_TIMER_SUFFIX)] if with_timer else name
+                            if not (with_timer or name in ENTRY_STATUS_NAMES
+                                    or effect.get("gain_counter") or name in ENTRY_ON_GAIN_STATUSES):
+                                continue
+                            entry_id = "词条:" + candidate
+                            if entry_id in entry_ids:
+                                _attach(unit, entry_id)
                 translated.append({"id": pid, "plugin": plugin})
                 clauses.extend("%s：%s（部分未翻译）" % (label, x) for x in rest)
                 return
@@ -336,6 +369,11 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 translation_clause = tier_header[kind] + "\n" + c.strip()
             else:
                 tier_header[kind] = None
+            if (translation_clause is None and c in AFTER_ATTACK_CONTINUATIONS and n > 1
+                    and (unit["skills"][kind].get("clauses") or [])[n - 2].startswith("出手后，")):
+                # 官方原文「出手后，A；若X，则B」：分号后的条件句仍属于「出手后」，补回时机头再翻译。
+                # 只对登记过的句子这样处理（其余无时机的「若…则…」仍按原有的出手前时机，翻译结果不变）
+                translation_clause = "出手后，" + c
             skill = unit["skills"][kind]
             # 战斗输入的技能条目带顶层 multiplier；覆盖统计直接用 parse_skill 结果，倍率在 attack 下
             multiplier = skill.get("multiplier") or (skill.get("attack") or {}).get("multiplier")

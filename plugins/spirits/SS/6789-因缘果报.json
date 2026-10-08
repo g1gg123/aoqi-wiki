@@ -1,0 +1,42 @@
+{
+  "id": "精灵:6789:因缘果报",
+  "name": "灵初满月·因缘果报",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "进入战斗时，令自身获得[隐身]（持续1个大回合），令己阵存活的神召唤师、超级英雄、灵初金玉、灵初药郎、灵初青云获得[因缘果报]"
+  },
+  "note": "对象名单里没有可用的职业/标签字段：神召唤师 = PetJob 26/36（物理/魔法神召唤师，interfaces 资源 PetJob 枚举核实；25/35 是神英雄），超级英雄按图鉴 job 29/39（docs/research/2026-10-02-psychic-mechanics.md），灵初金玉 6547、灵初药郎 6995、灵初青云 7094 用本体 raceId 常量。死亡奖励与[因缘之力]的出手前消耗属于「效果来源是满月」的部分，一并放在这里实现。均待验证。",
+  "triggers": [
+    {"when": "开战", "target": "自身", "do": [
+      {"effect": "加状态", "name": "隐身", "tags": ["正面"], "duration": {"unit": "大回合", "left": 1}}
+    ]},
+    {"when": "开战", "target": "己阵全体", "filter": {"race_in": [6547, 6995, 7094]}, "do": [
+      {"effect": "加状态", "name": "因缘果报", "tags": ["灵初", "正面"]}
+    ]},
+    {"when": "开战", "target": "己阵全体", "filter": {"job_code_in": [29, 39, 26, 36]}, "do": [
+      {"effect": "加状态", "name": "因缘果报", "tags": ["灵初", "正面"]}
+    ]},
+    {"when": "首次死亡", "if": {"target.status": "因缘果报"}, "target": "自身", "do": [
+      {"effect": "改计数", "name": "因缘之力", "value": 1}
+    ]},
+    {"when": "出手前", "if": {"actor.is_owner": true,
+                              "owner.counter_gte": {"name": "因缘之力", "value": 1}},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "因缘之力", "value": -1},
+       {"effect": "概率执行", "chance": 0.4, "effects": [
+         {"effect": "加状态", "name": "瞬杀", "params": {"value": 3999999}, "charges": 1,
+          "duration": {"unit": "出手", "left": 1}}
+       ], "otherwise": [
+         {"effect": "加状态", "name": "暴击蓄力", "tags": ["灵初", "正面"], "charges": 1,
+          "params": {"value": 0.5}}
+       ]}
+     ]}
+  ],
+  "register": [
+    {
+      "races": [6789],
+      "text": "进入战斗时，令自身获得[隐身]（持续1个大回合），令己阵存活的神召唤师、超级英雄、灵初金玉、灵初药郎、灵初青云获得[因缘果报]"
+    }
+  ]
+}

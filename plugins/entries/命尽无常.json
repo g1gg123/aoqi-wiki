@@ -1,0 +1,14 @@
+{
+  "id": "词条:命尽无常",
+  "name": "命尽无常",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "命尽无常"},
+  "activate_on_gain": true,
+  "note": "持有者击杀目标后，令拥有[葬神不息]的所有精灵获得[生命补给·200000]（双方持有者都给），每个大回合仅触发 1 次。",
+  "triggers": [
+    {"when": "击杀", "if": {"actor.is_owner": true, "owner.status": "命尽无常"},
+     "target": "拥有[葬神不息]的所有精灵", "limit": {"per_round": 1}, "do": [
+       {"effect": "加状态", "name": "生命补给", "tags": ["灵初", "正面"], "params": {"value": 200000}}
+     ]}
+  ]
+}

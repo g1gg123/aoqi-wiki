@@ -1,0 +1,22 @@
+{
+  "id": "词条:莲座祝福",
+  "name": "莲座祝福",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "莲座祝福"},
+  "activate_on_gain": true,
+  "note": "己阵完整回合结束时，持有者若死亡则恢复自身 30% 基础生命值上限的生命值（可复活）；敌阵带有无法行动状态的精灵数量大于等于 2 时，恢复比例提升至 100%。两份[莲座祝福]共用一个次数池（「共享触发次数」），任一位持有者触发时扣整个池 1 次。恢复量按被治疗者自己的面板生命（技能文字写「自身」）。待验证。",
+  "triggers": [
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.alive": false,
+                                      "owner.status": "莲座祝福",
+                                      "enemy.no_action_count_lte": 1},
+     "target": "自身", "allow_dead_owner": true, "do": [
+       {"effect": "消耗状态", "name": "莲座祝福"},
+       {"effect": "回血", "base_hp_rate": 0.3, "revive": true}]},
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.alive": false,
+                                      "owner.status": "莲座祝福",
+                                      "enemy.no_action_count_gte": 2},
+     "target": "自身", "allow_dead_owner": true, "do": [
+       {"effect": "消耗状态", "name": "莲座祝福"},
+       {"effect": "回血", "base_hp_rate": 1.0, "revive": true}]}
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "id": "词条:天虹幻渊",
+  "name": "天虹幻渊",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "天虹幻渊"},
+  "activate_on_gain": true,
+  "note": "自身同横排的其他精灵死亡后，令持有者获得[集中·全体]（持续 1 个敌阵完整回合）并降低敌阵 2 点通灵之魂。每份[天虹幻渊]在该单位死亡时各触发一次（按份数表示「获得 3 次」的剩余份数，触发未写消耗说明，按不消耗处理）。待验证。",
+  "triggers": [
+    {"when": "首次死亡", "if": {"owner.status": "天虹幻渊", "owner.same_row_dead": true},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "集中·全体", "tags": ["正面"], "max_stacks": 1,
+        "duration": {"unit": "对方完整回合", "left": 1}},
+       {"effect": "改阵营资源", "resource": "通灵之魂", "value": -2, "side": "敌阵"}]}
+  ]
+}

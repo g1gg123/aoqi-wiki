@@ -1,0 +1,18 @@
+{
+  "id": "词条:惊霆雷涌",
+  "name": "惊霆雷涌",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "惊霆雷涌"},
+  "activate_on_gain": true,
+  "note": "持有者出手前或受到攻击后，消耗 1 次[惊霆雷涌]，受到 1 次敌阵灵初噩礼丝（本体 raceId 7228，皮肤按本体归一）120% 双攻最大值的毁灭伤害。伤害来源按场景里该本体的存活单位（优先敌阵）确定，找不到时只记录「未支持」。待验证。",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true, "owner.status": "惊霆雷涌"},
+     "target": "自身", "do": [
+       {"effect": "消耗状态", "name": "惊霆雷涌"},
+       {"effect": "毁灭伤害", "rate": 1.2, "by_race": [7228]}]},
+    {"when": "受击后", "if": {"target.is_owner": true, "owner.status": "惊霆雷涌"},
+     "target": "自身", "do": [
+       {"effect": "消耗状态", "name": "惊霆雷涌"},
+       {"effect": "毁灭伤害", "rate": 1.2, "by_race": [7228]}]}
+  ]
+}

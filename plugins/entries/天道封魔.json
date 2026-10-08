@@ -1,0 +1,33 @@
+{
+  "id": "词条:天道封魔",
+  "name": "天道封魔",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "天道封魔"},
+  "activate_on_gain": true,
+  "note": "出手前把本次出手的攻击倍率降低至 100%（原倍率不足 100% 时不改），并把降低掉的倍率百分数记进「天道封魔降低」；攻击后按自身神属性给额外效果：神光/神火/神幻令目标受到「降低量%双攻最大值」的毁灭伤害；神草/神灵/神水令自身获得[生命补给·降低量×20000]；神暗/神无极令敌阵降低「降低量×0.02 向下取整」点通灵之魂。神幻在图鉴映射里没有编号，按 28 参与匹配；「攻击后」按第一次受击段判定（多段攻击时每次受击都会结算一次，待验证）。",
+  "triggers": [
+    {"when": "出手前", "if": {"actor.is_owner": true, "owner.status": "天道封魔"},
+     "target": "自身", "do": [
+       {"effect": "倍率封顶", "cap": 1.0, "counter": "天道封魔降低"}
+     ]},
+    {"when": "受击后", "if": {"actor.is_owner": true, "owner.status": "天道封魔",
+                              "owner.element_in": ["25", "23", "28"]},
+     "target": "目标", "do": [
+       {"effect": "毁灭伤害", "rate": 0, "value_from_counter": {
+         "name": "天道封魔降低", "factor": 0.01, "field": "rate"}}
+     ]},
+    {"when": "受击后", "if": {"actor.is_owner": true, "owner.status": "天道封魔",
+                              "owner.element_in": ["21", "26", "22"]},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "生命补给", "tags": ["灵初", "正面"], "params": {"value": 0},
+        "value_from_counter": {"name": "天道封魔降低", "factor": 20000, "field": "params.value"}}
+     ]},
+    {"when": "受击后", "if": {"actor.is_owner": true, "owner.status": "天道封魔",
+                              "owner.element_in": ["24", "27"]},
+     "target": "自身", "do": [
+       {"effect": "改阵营资源", "resource": "通灵之魂", "value": 0, "side": "敌阵",
+        "value_from_counter": {"name": "天道封魔降低", "factor": -0.02, "field": "value",
+                               "floor": true}}
+     ]}
+  ]
+}

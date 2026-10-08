@@ -761,6 +761,7 @@ def test_additional_timing_heads(clause, source, when, condition):
 
 
 def test_attack_before_partial_status_translation_keeps_unknown_status():
+    # [冥翼诅咒]在专用状态第 2 批 C2 里登记并实现了词条插件，因此两项宾语现在都能翻译
     clause = "攻击前，令目标获得[疗愈衰减·75%]和1次[冥翼诅咒]"
     plugin, rest = translate_partial(clause, "legend", "clause.attack-before.partial")
     assert plugin is not None
@@ -768,8 +769,10 @@ def test_attack_before_partial_status_translation_keeps_unknown_status():
     assert plugin["triggers"][0]["if"] == {"actor.is_owner": True}
     assert plugin["triggers"][0]["do"] == [
         {"effect": "加状态", "name": "疗愈衰减", "params": {"value": 0.75},
+         "tags": ["灵初", "负面"], "max_stacks": 1},
+        {"effect": "加状态", "name": "冥翼诅咒", "charges": 1,
          "tags": ["灵初", "负面"], "max_stacks": 1}]
-    assert rest == ["1次[冥翼诅咒]"]
+    assert rest == []
 
 
 @pytest.mark.parametrize("clause,selector", [

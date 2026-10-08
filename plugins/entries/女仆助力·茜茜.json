@@ -1,0 +1,21 @@
+{
+  "id": "词条:女仆助力·茜茜",
+  "name": "女仆助力·茜茜",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "女仆助力·茜茜"},
+  "activate_on_gain": true,
+  "note": "两段效果都只有灵初茜茜本人能完成，因此效果只挂在茜茜自己那份状态上（王者龙炎那份是标记：引擎会给每个持有者绑一份本插件，所以两个触发器都加了 owner.race_in=[7156（灵初茜茜本体）]，王者那份不触发；照 6933/7523 的写法）：灵初王者龙炎累计受到 3 次攻击后，茜茜获得 1 次[连携]与 1 次[回气储备]；茜茜首次释放超杀后，给己阵全体各挂一份[固伤降低·5000]（持续 1 次受击，全阵共享次数）。「累计受到 3 次攻击」按受击段计数。待验证。",
+  "triggers": [
+    {"when": "受击后", "if": {"target.race_in": [7148], "owner.race_in": [7156], "owner.status": "女仆助力·茜茜"},
+     "target": "自身", "do": [
+       {"effect": "按次数触发", "name": "女仆助力累计", "count": 3, "max_triggers": 1,
+        "effects": [
+          {"effect": "额外出手", "kind": "连携", "times": 1},
+          {"effect": "加状态", "name": "回气储备", "tags": ["灵初", "正面"], "charges": 1}]}]},
+    {"when": "出手结算后", "if": {"actor.is_owner": true, "skill.kind": "ultimate",
+                                  "owner.race_in": [7156], "owner.status": "女仆助力·茜茜"},
+     "target": "己阵全体", "limit": {"per_battle": 1}, "do": [
+       {"effect": "加状态", "name": "固伤降低", "tags": ["灵初", "正面"], "max_stacks": 1,
+        "params": {"value": 5000}, "duration": {"unit": "受击", "left": 1}, "shared": 1}]}
+  ]
+}

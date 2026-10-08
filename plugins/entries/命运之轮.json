@@ -1,0 +1,100 @@
+{
+  "id": "词条:命运之轮",
+  "name": "命运之轮",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "命运之轮",
+    "text": "攻击前，若攻击目标与己阵上1位出手的精灵都是神平衡、神盾职业，则令自身获得[固伤提升·10000]（持续1次攻击）；若攻击目标与己阵上1位出手的精灵都是神速、神攻职业，则令自身获得1次[连携]（上述所有效果每次完整出手仅触发1次，可触发3次）"
+  },
+  "activate_on_gain": true,
+  "note": "攻击前判定两个职业条件：本次攻击目标的基础职业，与「己阵上1位出手的精灵」（本方最近一次出手的其他单位，Engine.team_action_history 跨完整回合记录）的职业，必须同属神平衡/神盾（个位 3、4）或同属神速/神攻（个位 1、2）。前者令持有者获得[固伤提升·10000]（持续 1 次攻击），后者令持有者获得 1 次[连携]。两条触发器共用「上述所有效果」的限额：每个己阵完整回合（per_turn）最多 1 次，整场最多 3 次（同一事件内两条只记一次）。待验证。",
+  "triggers": [
+    {
+      "when": "攻击前",
+      "if": {
+        "actor.is_owner": true,
+        "target.base_job_in": [
+          "神平衡",
+          "神盾"
+        ]
+      },
+      "target": "己阵上1位出手的精灵",
+      "filter": {
+        "job_code_in": [
+          23,
+          24,
+          33,
+          34
+        ]
+      },
+      "limit": {
+        "per_battle": 3,
+        "per_turn": 1,
+        "group": "命运之轮上述所有效果",
+        "group_mode": "same_event"
+      },
+      "do": [
+        {
+          "effect": "随机选择执行",
+          "selector": "自身",
+          "effects": [
+            {
+              "effect": "加状态",
+              "name": "固伤提升",
+              "tags": [
+                "灵初",
+                "正面"
+              ],
+              "params": {
+                "value": 10000
+              },
+              "duration": {
+                "unit": "出手",
+                "left": 1
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "when": "攻击前",
+      "if": {
+        "actor.is_owner": true,
+        "target.base_job_in": [
+          "神速",
+          "神攻"
+        ]
+      },
+      "target": "己阵上1位出手的精灵",
+      "filter": {
+        "job_code_in": [
+          21,
+          22,
+          31,
+          32
+        ]
+      },
+      "limit": {
+        "per_battle": 3,
+        "per_turn": 1,
+        "group": "命运之轮上述所有效果",
+        "group_mode": "same_event"
+      },
+      "do": [
+        {
+          "effect": "随机选择执行",
+          "selector": "自身",
+          "effects": [
+            {
+              "effect": "额外出手",
+              "kind": "连携",
+              "times": 1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

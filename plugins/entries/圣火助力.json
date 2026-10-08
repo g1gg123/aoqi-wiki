@@ -1,0 +1,17 @@
+{
+  "id": "词条:圣火助力",
+  "name": "圣火助力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "圣火助力"},
+  "activate_on_gain": true,
+  "note": "己阵精灵攻击前，若该行动者的神属性与灵初力量（本体 raceId 7337，皮肤按本体归一）相同，则灵初力量消耗 1 次[圣火助力]，令该攻击者（原句「自身」指发动攻击的己阵精灵）获得[战意激增·200%]（下 1 次攻击提升 200% 攻击伤害倍率，用一次消耗）。每次攻击各自判定一次，点数不够时不触发。待验证。",
+  "triggers": [
+    {"when": "攻击前", "if": {"actor.side": "己阵", "owner.alive": true,
+                              "owner.counter_gte": {"name": "圣火助力", "value": 1},
+                              "actor.same_element_race": [7337]},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "圣火助力", "value": -1},
+       {"effect": "随机选择执行", "selector": "行动者", "effects": [
+         {"effect": "加状态", "name": "战意激增", "tags": ["灵初", "正面"], "params": {"value": 2.0}}]}]}
+  ]
+}

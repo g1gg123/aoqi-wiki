@@ -1,0 +1,16 @@
+{
+  "id": "词条:群星闪避",
+  "name": "群星闪避",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "群星闪避"},
+  "activate_on_gain": true,
+  "note": "受到攻击前，若攻击者是神攻精灵（原句「若目标是神攻精灵」按「对方出手者」理解，待验证），持有者消耗 1 次[群星闪避]并获得[闪避率提升·500%]（持续 1 次受击）。「触发次数全阵共享」：本次实现按持有者各自的次数记账，没有跨持有者合并成一个池（超神自己发放时只有自身一位持有者）；待验证。",
+  "triggers": [
+    {"when": "攻击前", "if": {"target.is_owner": true, "owner.alive": true, "owner.status": "群星闪避",
+                              "actor.base_job_in": ["神攻"]},
+     "target": "自身", "do": [
+       {"effect": "消耗状态", "name": "群星闪避"},
+       {"effect": "加状态", "name": "闪避率提升", "tags": ["灵初", "正面"], "params": {"value": 5.0},
+        "duration": {"unit": "受击", "left": 1}}]}
+  ]
+}
