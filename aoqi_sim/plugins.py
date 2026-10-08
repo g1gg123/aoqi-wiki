@@ -10,13 +10,16 @@ import re
 
 from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job, has_job_code, job_codes
+from .miracle import MIRACLE_NAMES
 from .model import CONTRACT_KINDS
 from .status import DURATION_UNITS, is_no_action_status
 
 TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻击前", "受击", "受击后", "闪避后", "获得无法行动", "获得状态后",
            "击杀", "首次死亡", "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后",
            # 「灵盾减少」：灵盾被攻击吸收或被其他效果扣减时触发（[钥启神光]按累计减少量结算）
-           "灵盾减少")
+           "灵盾减少",
+           # 「出手开始」：每次出手开始、决定段序之前（[灵初·奇迹共缔]的首次出手前，见 Engine.prepare_action）
+           "出手开始")
 # 神属性（神草、神水、神火、神暗、神光、神灵、神无极、神幻），与 psychic.ELEMENTS 一致；
 # 神幻编号 28 与 battleconfig 的 RaceTypeConfigXML 克制表一致（2026-10-08 核实）
 GOD_ELEMENTS = frozenset(("21", "22", "23", "24", "25", "26", "27", "28"))
@@ -68,6 +71,10 @@ _SAME_ELEMENT_ADJACENT_SELECTOR = re.compile(r"^己阵与自身同神属性优�
 _ENEMY_HIGHEST_HP_SELECTOR = re.compile(r"^敌阵生命值上限最高的?([1-9])位存活精灵$")
 # 「令自身与[爱侣]精灵获得…」（恋人 7255 超杀）：[X] 为状态名，选持有者与该状态的己方存活持有者
 _SELF_AND_STATUS_HOLDERS = re.compile(r"^自身及持有\[([^\]]+)\]的存活精灵$")
+# 「己阵存活带[灵初奇迹团队]生命值上限最高1位」（阿瑞斯的灵之奇迹）：先按标签筛存活单位，再取生命上限最高的 N 位
+_TAG_HIGHEST_HP_SELECTOR = re.compile(r"^己阵存活带\[([^\]]+)\]生命值上限最高([1-9])位$")
+# 「己阵死亡且气势满带[灵初奇迹团队]站位最前1位」（龙炎的炽煌不熄）：先按标签与死亡、气势筛，再取站位最前的 N 位
+_DEAD_FULL_VIGOUR_FRONT_SELECTOR = re.compile(r"^己阵死亡且气势满带\[([^\]]+)\]站位最前([1-9])位$")
 SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "己阵神速", "己阵神攻",
              "自身神使", "敌阵站位最前1位", "敌阵站位最前1位所在横排",
              "己阵站位最前", "己阵事件目标以外随机3位", "敌阵随机4位",
@@ -132,7 +139,8 @@ def is_registered_selector(selector):
                         _ENEMY_RANDOM_SELECTOR, _SAME_ROW_DEFENSE_SELECTOR,
                         _ENEMY_SAME_ROW_EDGE_SELECTOR, _ENEMY_SAME_COLUMN_SELECTOR,
                         _SAME_ELEMENT_ADJACENT_SELECTOR, _ENEMY_HIGHEST_HP_SELECTOR,
-                        _SELF_AND_STATUS_HOLDERS)
+                        _SELF_AND_STATUS_HOLDERS, _TAG_HIGHEST_HP_SELECTOR,
+                        _DEAD_FULL_VIGOUR_FRONT_SELECTOR)
         + _DYNAMIC_SELECTORS))
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
@@ -182,6 +190,9 @@ CONDITIONS = CONDITIONS + ("actor.pending_action", "target.pending_action", "own
                            "actor.element_in", "owner.row_speed_gt_enemy", "enemy.same_row_status")
 # 第 3 批 D1 新增：己阵上阵单位里的本体 raceId（含契约）、事件目标在本完整回合内受到的攻击段数
 CONDITIONS = CONDITIONS + ("team.race_in", "team.no_race_in", "target.attacked_round_gte")
+# 第 4 批（奇迹五王）新增：奇迹连打当前段的奇迹名与额外效果次数 c；己阵已死亡且气势满的标签单位数
+CONDITIONS = CONDITIONS + ("skill.miracle", "miracle.extra_eq", "miracle.extra_gte",
+                           "team.dead_tagged_full_vigour_gte")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex", "no_status", "status_from_owner",
            "hp_rate_lte", "hp_rate_gt", "race_in", "job_code_in")
@@ -579,6 +590,17 @@ def _check_trigger(t, where, declared=()):
                 not isinstance(value, list) or not value
                 or not all(isinstance(r, int) and not isinstance(r, bool) and r >= 1 for r in value)):
             raise PluginError("%s：条件 %s 应为 raceId 列表" % (where, key))
+        if key == "skill.miracle" and not (isinstance(value, str) and value in MIRACLE_NAMES):
+            raise PluginError("%s：条件 skill.miracle 应为奇迹名（%s）" % (where, "、".join(MIRACLE_NAMES)))
+        if key in ("miracle.extra_eq", "miracle.extra_gte") and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+            raise PluginError("%s：条件 %s 应为非负整数" % (where, key))
+        if key == "team.dead_tagged_full_vigour_gte" and not (
+                isinstance(value, dict) and set(value) == {"tag", "value"}
+                and isinstance(value["tag"], str) and value["tag"]
+                and isinstance(value["value"], int) and not isinstance(value["value"], bool)
+                and value["value"] >= 1):
+            raise PluginError("%s：条件 team.dead_tagged_full_vigour_gte 应为 {tag: 标签名, value: 正整数}" % where)
         if key == "target.attacked_round_gte" and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 target.attacked_round_gte 应为正整数" % where)
@@ -1337,6 +1359,25 @@ def matches(cond, ctx, report_unsupported=None):
             if used != (key == "team.race_in"):
                 return False
             continue
+        if key == "skill.miracle":               # 奇迹连打当前段的奇迹名（引擎在段执行时写入 ctx）
+            if ctx.get("miracle") != want:
+                return False
+            continue
+        if key in ("miracle.extra_eq", "miracle.extra_gte"):   # 当前段的额外效果次数 c（见 miracle.extra_count）
+            extra = ctx.get("miracle_extra") or 0
+            if (extra != want) if key == "miracle.extra_eq" else (extra < want):
+                return False
+            continue
+        if key == "team.dead_tagged_full_vigour_gte":
+            # 己阵已死亡且气势满（≥100）、带指定标签的单位数量不少于 value（[炽煌不熄]的触发条件）
+            units, team = ctx.get("units") or {}, ctx.get("team")
+            if team is None:
+                return False
+            count = sum(1 for u in units.values() if u.team == team and not u.alive
+                        and u.vigour >= 100 and want["tag"] in u.tags)
+            if count < want["value"]:
+                return False
+            continue
         if key == "target.attacked_round_gte":
             # 「攻击目标在完整回合内受到攻击次数大于等于N次」（[生灵赐福]）：引擎按单位记录、每个大回合开始清零
             target, counters = ctx.get("target"), ctx.get("unit_counters")
@@ -1904,6 +1945,19 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = sorted(
             (u for u in units.values() if statuses is not None and statuses.has(u.uid, name)),
             key=lambda u: (u.team, u.slot, u.uid))
+    elif _TAG_HIGHEST_HP_SELECTOR.fullmatch(selector):
+        # 「己阵存活带[X]生命值上限最高N位」：先按标签筛存活的己方单位，再按生命上限从大到小取 N 位
+        match = _TAG_HIGHEST_HP_SELECTOR.fullmatch(selector)
+        tag, count = match.group(1), int(match.group(2))
+        picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive and tag in u.tags),
+                        key=lambda u: (-u.max_hp, u.slot, u.uid))[:count]
+    elif _DEAD_FULL_VIGOUR_FRONT_SELECTOR.fullmatch(selector):
+        # 「己阵死亡且气势满带[X]站位最前N位」：已死亡、气势 ≥100、带标签的己方单位，按纵深、格子编号取站位最前的 N 位
+        match = _DEAD_FULL_VIGOUR_FRONT_SELECTOR.fullmatch(selector)
+        tag, count = match.group(1), int(match.group(2))
+        picked = sorted((u for u in units.values()
+                         if u.team == ctx["team"] and not u.alive and u.vigour >= 100 and tag in u.tags),
+                        key=lambda u: (u.slot // 3, u.slot, u.uid))[:count]
     elif _DEAD_HIGHEST_HP_SELECTOR.fullmatch(selector):
         # 「己阵生命值上限最高N位且死亡的精灵」：只取已死亡单位，按生命上限从大到小
         count = int(_DEAD_HIGHEST_HP_SELECTOR.fullmatch(selector).group(1))
@@ -2273,6 +2327,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
                         key=lambda u: (u.slot, u.uid))
     include_dead = (selector in ("自身神使", "己阵事件目标以外随机3位", "自身及契约精灵生命比例较低1位")
                     or _DEAD_HIGHEST_HP_SELECTOR.fullmatch(selector) is not None
+                    or _DEAD_FULL_VIGOUR_FRONT_SELECTOR.fullmatch(selector) is not None
                     or (lowest_health is not None and lowest_health.group(1) is None))
     picked = [u for u in picked if u is not None and
               (u.alive or (explicit and u.uid in allow_dead) or include_dead)]

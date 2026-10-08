@@ -1,0 +1,101 @@
+{
+  "id": "奇迹:灵",
+  "name": "灵之奇迹",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "灵之奇迹",
+    "where": "超杀 207272「巨木蕴灵」（按奇迹连打分段）"
+  },
+  "note": "[灵之奇迹]：攻击 1 位 100%；出手后获得[生命补给·25%]（可触发 3 次，按施放者整场计数）；若可触发额外效果，则额外令己阵生命上限最高的 1 位存活灵初奇迹团队精灵获得施放者 100% 基础生命值上限的灵盾值（可触发 3 次）与[集中·全体]（持续 2 个敌阵完整回合）；c=2 时灵盾这一项执行两次（各占一次额度，待验证）。待验证。",
+  "triggers": [
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "灵"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "生命补给",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "rate": 0.25
+          }
+        }
+      ],
+      "limit": {
+        "per_battle": 3
+      }
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "灵",
+        "miracle.extra_gte": 1
+      },
+      "target": "己阵存活带[灵初奇迹团队]生命值上限最高1位",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "base_hp_rate": 1.0,
+          "base": "owner"
+        }
+      ],
+      "limit": {
+        "per_battle": 3,
+        "group": "灵盾"
+      }
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "灵",
+        "miracle.extra_gte": 1
+      },
+      "target": "己阵存活带[灵初奇迹团队]生命值上限最高1位",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "对方完整回合",
+            "left": 2
+          }
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "灵",
+        "miracle.extra_gte": 2
+      },
+      "target": "己阵存活带[灵初奇迹团队]生命值上限最高1位",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "base_hp_rate": 1.0,
+          "base": "owner"
+        }
+      ],
+      "limit": {
+        "per_battle": 3,
+        "group": "灵盾"
+      }
+    }
+  ]
+}

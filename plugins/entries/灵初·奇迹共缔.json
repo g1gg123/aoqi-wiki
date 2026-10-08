@@ -1,0 +1,45 @@
+{
+  "id": "词条:灵初·奇迹共缔",
+  "name": "灵初·奇迹共缔",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "灵初·奇迹共缔"
+  },
+  "note": "首次出手前（出手开始时机，决定段序之前）或首次死亡后（先到者，只触发一次）：把自己的专属奇迹追加到本阵营释放顺序表末尾，并让己阵其他灵初奇迹五王获得该奇迹（不论存活）；蜜蕊可不获得。待验证。",
+  "triggers": [
+    {
+      "when": "出手开始",
+      "if": {
+        "actor.is_owner": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "奇迹共缔"
+        }
+      ],
+      "limit": {
+        "per_battle": 1,
+        "group": "共缔"
+      }
+    },
+    {
+      "when": "首次死亡",
+      "if": {
+        "target.is_owner": true
+      },
+      "target": "自身",
+      "allow_dead_owner": true,
+      "do": [
+        {
+          "effect": "奇迹共缔"
+        }
+      ],
+      "limit": {
+        "per_battle": 1,
+        "group": "共缔"
+      }
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "id": "奇迹:星",
+  "name": "星之奇迹",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "星之奇迹",
+    "where": "超杀 207271「星渊沉落」（按奇迹连打分段）"
+  },
+  "note": "[星之奇迹]：出手前，若可触发额外效果，则额外获得[战意激增·500%]（数值 × c，c=2 时 1000%）；攻击 1 位 100%（骨架在 miracle.py）；出手后降低敌阵 2 点通灵之魂（每段都有）。待验证。",
+  "triggers": [
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "星",
+        "miracle.extra_eq": 1
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "战意激增",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 5.0
+          }
+        }
+      ]
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "星",
+        "miracle.extra_eq": 2
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "战意激增",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 10.0
+          }
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "星"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -2,
+          "side": "敌阵"
+        }
+      ]
+    }
+  ]
+}

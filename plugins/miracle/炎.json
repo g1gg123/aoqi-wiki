@@ -1,0 +1,59 @@
+{
+  "id": "奇迹:炎",
+  "name": "炎之奇迹",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "炎之奇迹",
+    "where": "超杀 207269「狂焰摧锋」（按奇迹连打分段）"
+  },
+  "note": "[炎之奇迹]：攻击 1 位 100%；出手后令目标受到施放者 100% 双攻最大值的毁灭伤害；若可触发额外效果，则额外令目标同横排所有存活精灵合计受到 300% 双攻最大值的毁灭伤害（按人数平分），执行 c 次（c=2 时两次各 300%，证据见规格第一节第 5 条）。待验证。",
+  "triggers": [
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "炎"
+      },
+      "target": "目标",
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "rate": 1.0
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "炎",
+        "miracle.extra_gte": 1
+      },
+      "target": "目标同横排存活单位",
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "rate": 3.0,
+          "split_total": true
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "炎",
+        "miracle.extra_gte": 2
+      },
+      "target": "目标同横排存活单位",
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "rate": 3.0,
+          "split_total": true
+        }
+      ]
+    }
+  ]
+}

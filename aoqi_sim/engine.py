@@ -9,6 +9,7 @@ from collections import defaultdict
 
 from .damage import KINDS, attack_kind
 from .effects import NEEDS_TARGET, PluginError, apply_effect
+from . import miracle as miracle_rules
 from . import psychic_runtime
 from .handlers import HandlerAPI, handler_for, load_handlers, load_scene_handlers
 from .initial import BASE_VIGOUR
@@ -182,6 +183,14 @@ class Engine(object):
         self.crit_threshold_units = set()
         # 「变为克制…的属性（持续1次出手）」（灵初亚咪 7390 天命）：登记属性改写，出手结束后变回
         self.pending_element_restores = []
+        # 奇迹五王（aoqi_sim/miracle.py）：阵营释放顺序表、单位持有的奇迹与专属奇迹、当前段的奇迹与额外效果次数。
+        # 释放顺序表只记已经共缔过的奇迹（[灵初·奇迹共缔]），段序 = 释放顺序表里本单位持有的奇迹
+        self.miracle_release = {0: [], 1: []}
+        self.miracle_held = defaultdict(set)
+        self.miracle_own = {}
+        self.current_miracle = None
+        self.current_miracle_extra = 0
+        self._miracle_depth = 0                   # 奇迹连打串未结束的层数：串内的「出手」变色等到串结束后才恢复
         # 最近一段直接攻击的预测伤害（[杀神戮魂]「等于本次攻击伤害50%」在独立运行时用它兜底）
         self.last_predicted_damage = None
         self.complete_turns = 0                   # 双方完整回合合计
@@ -852,9 +861,117 @@ class Engine(object):
         result.update(attack)
         return result
 
+    # ---- 奇迹五王（aoqi_sim/miracle.py）----
+    def prepare_action(self, u):
+        """出手开始（决定段序之前）：[灵初·奇迹共缔]等 [出手开始] 时机的效果；每个单位的共缔由插件限次只结算一次。"""
+        self.fire("出手开始", actor=u)
+
+    def miracle_plan(self, u):
+        """超杀按持有的奇迹拆段的段序：持有词条[奇迹连打]的单位，按阵营释放顺序表取其持有的奇迹；否则为空。"""
+        if not self.statuses.has(u.uid, miracle_rules.MIRACLE_STATUS):
+            return []
+        held = self.miracle_held.get(u.uid, set())
+        return [name for name in self.miracle_release[u.team] if name in held]
+
+    def grant_own_miracle(self, uid, name, source):
+        """开战持有自己的专属奇迹（词条「X之奇迹」）：持有但尚未释放，不进释放顺序表。"""
+        self.miracle_own[uid] = name
+        self.miracle_held[uid].add(name)
+        self._emit({"type": "效果", "effect": "奇迹持有", "unit": uid, "miracle": name, "source": source})
+
+    def bond_miracle(self, uid, source):
+        """[灵初·奇迹共缔]：自己的专属奇迹追加到本阵营释放顺序表末尾，并让己阵其他五王获得它（不论存活与否）。"""
+        own = self.miracle_own.get(uid)
+        if own is None:
+            self.unsupported("灵初奇迹共缔的单位没有专属奇迹", source)
+            return
+        team = self.units[uid].team
+        if own not in self.miracle_release[team]:
+            self.miracle_release[team].append(own)
+        self.miracle_held[uid].add(own)
+        for mate in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
+            if mate.team == team and mate.uid != uid and mate.uid in self.miracle_own:
+                self.miracle_held[mate.uid].add(own)
+        self._emit({"type": "效果", "effect": "奇迹共缔", "unit": uid, "miracle": own,
+                    "release": list(self.miracle_release[team]), "source": source})
+
+    def open_miracle_chain(self):
+        """开始一串奇迹连打（同一次超杀的多段）：串内的「出手」元素变化等到串结束后才恢复。"""
+        self._miracle_depth += 1
+
+    def close_miracle_chain(self):
+        self._miracle_depth = max(0, self._miracle_depth - 1)
+        if self._miracle_depth == 0:
+            self._restore_pending_elements("出手")
+
+    def _execute_miracle_segment(self, u, name, index, total, skill, targets, judgments, applied, from_queue,
+                                 extra, target_count):
+        """执行奇迹连打的一段：攻击骨架取该奇迹所属五王的超杀，上下文带本段奇迹名与额外效果次数 c。
+
+        非末段结算后气势回到 100（「奇迹团队回气势」），下一段仍是超杀；末段照常按超杀清零。
+        """
+        seg = miracle_rules.build_segment_skill(skill, name)
+        own = self.miracle_own.get(u.uid)
+        held = len(self.miracle_held.get(u.uid, ()))
+        prev = (self.current_miracle, self.current_miracle_extra)
+        self.current_miracle = name
+        self.current_miracle_extra = miracle_rules.extra_count(index, total, name, own, held)
+        self._emit({"type": "奇迹段", "unit": u.uid, "miracle": name, "index": index + 1, "total": total,
+                    "extra": self.current_miracle_extra})
+        try:
+            predicted = self._execute_action(u, "ultimate", seg, targets, judgments, applied, from_queue, extra,
+                                             target_count)
+        finally:
+            self.current_miracle, self.current_miracle_extra = prev
+        if index < total - 1 and u.alive and u.vigour < 100:
+            self.change_vigour(u.uid, 100 - u.vigour, "奇迹连打")
+        return predicted
+
+    def _execute_miracle_chain(self, u, names, skill, targets, from_queue, extra, target_count):
+        """按段序连续执行奇迹连打：第 1 段沿用本次出手的来源，之后各段是紧跟其后的额外出手（不进常规队列）。
+
+        段与段之间不插入其他行动；本次出手引出的连携、连击等额外出手在整串结束后才处理（由 _drain_extra 执行）。
+        owner 中途死亡则不再执行后面的段（待验证）。
+        """
+        predicted = []
+        total = len(names)
+        self.open_miracle_chain()
+        try:
+            for index, name in enumerate(names):
+                if index > 0 and not u.alive:
+                    self._emit({"type": "效果", "effect": "奇迹连打中止", "unit": u.uid,
+                                "remaining": total - index, "source": "奇迹连打"})
+                    break
+                first = index == 0
+                predicted.extend(self._execute_miracle_segment(
+                    u, name, index, total, skill, targets if first else None, None, None,
+                    from_queue if first else False, extra if first else miracle_rules.EXTRA_KIND,
+                    target_count if first else None))
+        finally:
+            self.close_miracle_chain()
+        return predicted
+
     def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None,
-                target_count=None):
+                target_count=None, miracle_segment=None):
         """执行一次出手，返回每段预测伤害（算不出时为 None）。
+
+        先触发[出手开始]时机（奇迹共缔）。超杀且持有[奇迹连打]时按持有的奇迹拆成多段（见 _execute_miracle_chain）；
+        重放逐段传入 miracle_segment=(奇迹名, 段序从 0 起, 段数)，此时只执行这一段。
+        """
+        self.prepare_action(u)
+        if miracle_segment is not None:
+            name, index, total = miracle_segment
+            return self._execute_miracle_segment(u, name, index, total, skill, targets, judgments, applied,
+                                                 from_queue, extra, target_count)
+        if kind == "ultimate" and applied is None and judgments is None:
+            names = self.miracle_plan(u)
+            if names:
+                return self._execute_miracle_chain(u, names, skill, targets, from_queue, extra, target_count)
+        return self._execute_action(u, kind, skill, targets, judgments, applied, from_queue, extra, target_count)
+
+    def _execute_action(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False,
+                        extra=None, target_count=None):
+        """执行一次出手（一段），返回每段预测伤害（算不出时为 None）。
 
         kind：normal / ultimate / other（other 不结算基础气势）。targets 为 None 时由选目标规则决定；
         judgments、applied 与 targets 一一对应，只供重放使用（判定与实际扣除取自战报）。
@@ -900,6 +1017,8 @@ class Engine(object):
 
     def _restore_pending_elements(self, duration):
         """「持续1次出手」的属性改写到期：变回原属性（[灵初亚咪]的「变为克制…的属性」）。"""
+        if duration == "出手" and self._miracle_depth > 0:
+            return                                 # 奇迹连打的整串段共用这次变色，串结束（close_miracle_chain）后才变回（待验证）
         remaining = []
         for item in self.pending_element_restores:
             if item["duration"] != duration:
@@ -2340,7 +2459,9 @@ class Engine(object):
                        "event_distinct_index": event_distinct_index,
                        "engine": self,
                        "psychic_consumed": event_psychic,
-                       "psychic_total": self.psychic_total.get(team, 0), "event_status": event_status}
+                       "psychic_total": self.psychic_total.get(team, 0), "event_status": event_status,
+                       # 奇迹连打的当前段：本段奇迹名与额外效果次数 c（非奇迹段为 None / 0）
+                       "miracle": self.current_miracle, "miracle_extra": self.current_miracle_extra}
                 for ti, trig in enumerate(plugin["triggers"]):
                     if trig["when"] != timing:
                         continue

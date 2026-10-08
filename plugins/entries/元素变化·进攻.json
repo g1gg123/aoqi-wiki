@@ -1,0 +1,33 @@
+{
+  "id": "词条:元素变化·进攻",
+  "name": "元素变化·进攻",
+  "status": "待验证",
+  "activate_on_gain": true,
+  "source": {
+    "kind": "官方词条",
+    "name": "元素变化·进攻"
+  },
+  "note": "出手前，变为克制首位攻击目标的属性（持续1次完整出手）；每次出手消耗1次。奇迹连打的整串段共用这次变色，串结束后才变回（待验证）。",
+  "triggers": [
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "元素变化·进攻"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "变为克制属性",
+          "of": "target",
+          "duration": "出手"
+        },
+        {
+          "effect": "消耗状态",
+          "name": "元素变化·进攻",
+          "n": 1
+        }
+      ]
+    }
+  ]
+}

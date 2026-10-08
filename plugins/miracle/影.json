@@ -1,0 +1,90 @@
+{
+  "id": "奇迹:影",
+  "name": "影之奇迹",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "影之奇迹",
+    "where": "超杀 207268「邃影咒灭」（按奇迹连打分段）"
+  },
+  "note": "[影之奇迹]：出手前降低目标 200 点[格挡之力]；若可触发额外效果，则额外令己阵精灵获得闪避率提升 500%（持续 1 次受击，全阵共享受击次数；可触发 3 次）；c=2 时仍只发一份、共享受击次数 × 2（待验证）；攻击 1 位 100%。待验证。",
+  "triggers": [
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "影"
+      },
+      "target": "目标",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "格挡之力",
+          "value": -200
+        }
+      ]
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "影",
+        "miracle.extra_eq": 1
+      },
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "闪避率提升",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 5.0
+          },
+          "duration": {
+            "unit": "受击",
+            "left": 1
+          },
+          "shared": 1
+        }
+      ],
+      "limit": {
+        "per_battle": 3,
+        "group": "闪避"
+      }
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "影",
+        "miracle.extra_eq": 2
+      },
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "闪避率提升",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 5.0
+          },
+          "duration": {
+            "unit": "受击",
+            "left": 1
+          },
+          "shared": 2
+        }
+      ],
+      "limit": {
+        "per_battle": 3,
+        "group": "闪避"
+      }
+    }
+  ]
+}

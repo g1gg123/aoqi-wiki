@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 import re
 
+from . import miracle as miracle_rules
 from .clauses import (is_position_option_clause, is_position_option_tail, make_status_effect,
                       translate_partial)
 from .plugins import PluginError, load_plugin
@@ -123,13 +124,6 @@ ENGINE_ENTRIES = frozenset(("龙尊觉醒",))
 
 # 机制需要当前插件选择器不具备的分段、动态目标或战斗队列判定，本任务保留未建模并给出原因。
 UNMODELED_ENTRIES = {
-    "奇迹连打": "需要按奇迹种类拆分超杀阶段并处理首段、末段与专属奇迹的额外效果。",
-    "灵初·奇迹共缔": "需要在首次出手或首次死亡后筛选己阵奇迹五王，并按持有者发放专属奇迹。",
-    "光之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
-    "影之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
-    "星之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
-    "灵之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
-    "炎之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
     "吞噬灵力": "[尘渊新界]与封印移除未建模",
 }
 
@@ -288,6 +282,13 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     base_race = unit.get("base_race_id", unit.get("race_id"))
     if base_race in LINGCHU_DREAM_TEAM and "灵初梦之队" not in unit["tags"]:
         unit["tags"].append("灵初梦之队")
+    if base_race in miracle_rules.TEAM_RACES and miracle_rules.TEAM_TAG not in unit["tags"]:
+        unit["tags"].append(miracle_rules.TEAM_TAG)
+    # 灵初奇迹五王：五种奇迹的效果插件都挂上（只在 skill.miracle 命中的那一段生效），超杀子句由奇迹机制覆盖
+    is_king = base_race in miracle_rules.KING_RACES
+    if is_king:
+        for pid in miracle_rules.PLUGIN_IDS:
+            _attach(unit, pid)
     if _DRAGON in (legend_desc or "") and "龙尊" not in unit["tags"]:
         unit["tags"].append("龙尊")
     attached_ids = {item if isinstance(item, str) else item.get("id") for item in unit["plugins"]}
@@ -395,6 +396,8 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     tier_line_re = re.compile(r"^(?:第\d+次(?:及以上|及以后)?|\d+层以上)：")
     for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
         for n, c in enumerate(unit["skills"][kind].get("clauses") or [], 1):
+            if kind == "ultimate" and is_king:
+                continue                        # 奇迹五王的超杀由奇迹机制覆盖（[奇迹连打]分段 + 奇迹插件），不再逐句翻译
             translation_clause = None
             lines = c.splitlines()
             if len(lines) > 1 and tier_header_re.match(lines[0].strip()):

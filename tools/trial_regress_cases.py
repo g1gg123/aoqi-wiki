@@ -32,3 +32,7 @@ for tag, insp, n in (("A", "kwf-172725", 1), ("A2", "kwf-172725", 2), ("B1", "kw
                      ("D", "kwf-173604", 1)):
     CASES.append(("trial-32-" + tag, "output/sim/trial-32/in-%s.json" % tag,
                   "output/battle/%s/battle-inspection.json" % insp, n))
+# trial-33（2026-10-08 奇迹队打白板）：奇迹五王 + 蜜蕊可 7282 + 昆仑，对白板（四项超属性各 10 万，无阵型代码）；
+# 校验[奇迹连打]分段、额外效果次数与各段倍率
+CASES.append(("trial-33-miracle", "output/sim/trial-33/in-miracle.json",
+              "output/battle/trial-33-miracle/battle-inspection.json", 1))

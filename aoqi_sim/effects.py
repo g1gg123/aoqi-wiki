@@ -6,6 +6,7 @@
 import math
 
 from .jobs import BASE_JOBS, base_job
+from .miracle import MIRACLE_NAMES
 from .model import STATS
 from .mods import MOD_KEYS, WHEN_KEYS, WHEN_TRUE_KEYS
 from .status import DURATION_UNITS, TAGS, Status, is_no_action_status
@@ -99,7 +100,7 @@ IMPLEMENTED = {
     "生命上限提升": {"rate": "number"},
     "消耗状态": {"name": "str", "n?": "count"},
     "结算欣欣蒸荣": {"target?": "reward_target", "name?": "str"},
-    "变为克制属性": {"of?": "str"},
+    "变为克制属性": {"of?": "str", "duration?": "str"},
     "变为被克制属性": {"by?": "str", "duration?": "duration"},
     "变为己阵最高战力神攻属性": {},
     "减层": {"name": "str"},
@@ -121,12 +122,19 @@ IMPLEMENTED = {
     "按持有份数毁灭": {"name": "str", "factor": "number", "times?": "count"},
     # 「超杀的攻击伤害倍率永久提升N%」（炎龙侠 7004 天命）：该单位该类技能的每段倍率永久加上 value（按倍率小数记）
     "提升技能倍率": {"kind": "skill_kind", "value": "number"},
+    # ---- 第 4 批：灵初奇迹五王（aoqi_sim/miracle.py）----
+    # 开战持有自己的专属奇迹（词条「X之奇迹」）；[灵初·奇迹共缔]把专属奇迹共享给己阵其他五王
+    "奇迹持有": {"miracle": "str"},
+    "奇迹共缔": {},
+    # 永久改属性（灵初奇迹团队在英雄技 307266 下变为神无极）
+    "改属性": {"element": "str"},
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
                 "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升",
                 "消耗状态", "变为克制属性", "变为被克制属性", "变为己阵最高战力神攻属性", "减层", "吸收",
                 "重新触发状态获得", "加单位标签", "增加强化之力上限"}
 NEEDS_TARGET.add("累计伤害触发")
+NEEDS_TARGET.update(("奇迹持有", "奇迹共缔", "改属性"))
 NEEDS_TARGET.update(("分配状态", "复制状态汇总", "创建回合资源", "付费后执行", "随机选择执行",
                      "转移同横排灵盾", "触发天权圣令", "献祭生命", "移除格挡之力", "改灵盾",
                      "强化倍率", "结算危机信号", "清空灵盾", "独立计时触发", "通灵控制状态",
@@ -451,6 +459,10 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：临时被克制属性只支持持续1个大回合" % where)
     if name == "变为克制属性" and d.get("of", "target") not in ("actor", "target"):
         raise PluginError("%s：变为克制属性的 of 只支持 actor 或 target" % where)
+    if name == "变为克制属性" and "duration" in d and d["duration"] != "出手":
+        raise PluginError("%s：变为克制属性的 duration 只支持 出手" % where)
+    if name == "奇迹持有" and d["miracle"] not in MIRACLE_NAMES:
+        raise PluginError("%s：奇迹持有的 miracle 应为 %s 之一" % (where, "、".join(MIRACLE_NAMES)))
     if name == "随机增伤" and all(not _is_ref(d[k]) for k in ("min", "max")) and d["min"] > d["max"]:
         raise PluginError("%s：随机增伤的 min 不能大于 max" % where)
     if name == "属性加成" and d["stat"] in SPECIAL_STATS and d.get("mode", "flat") != "flat":
@@ -1515,7 +1527,21 @@ def apply_effect(engine, effect, targets, ctx, source):
             engine.unsupported("变为克制属性没有事件目标", source)
             return
         for uid in targets:
+            original = engine.units[uid].element
             engine.switch_to_restrain(uid, other.uid, source)
+            if effect.get("duration") and engine.units[uid].element != original:
+                # 「变为克制…的属性（持续1次出手）」（[元素变化·进攻]）：该次出手结束后变回原属性
+                engine.pending_element_restores.append(
+                    {"uid": uid, "original": original, "duration": effect["duration"], "source": source})
+    elif name == "奇迹持有":                    # 开战持有自己的专属奇迹（词条「X之奇迹」）
+        for uid in targets:
+            engine.grant_own_miracle(uid, effect["miracle"], source)
+    elif name == "奇迹共缔":                    # [灵初·奇迹共缔]：专属奇迹进释放顺序表，并给己阵其他五王
+        for uid in targets:
+            engine.bond_miracle(uid, source)
+    elif name == "改属性":                      # 永久改为指定神属性（英雄技 307266）
+        for uid in targets:
+            engine.change_element(uid, effect["element"], source)
     elif name == "变为被克制属性":
         by = ctx.get(effect.get("by", "actor"))
         if by is None:

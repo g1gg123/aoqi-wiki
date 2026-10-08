@@ -11,6 +11,7 @@ from aoqi_client.panel import PanelError, progression_props, template_key
 from .assemble import INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, assemble_unit
 from .psychic_runtime import psychic_gaps
 from .damage import skill_multiplier
+from .miracle import TEAM_RACES as MIRACLE_TEAM_RACES
 from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
 from .skills import parse_skill
@@ -869,10 +870,44 @@ def _add_weaver_hero_skill(skill_id, units):
                 unit["plugins"].append(item)
 
 
+# 灵初诺亚英雄技 307266「光辉圣仪」：「己阵使用灵初奇迹团队精灵大于等于5位时触发：进入战斗时，己阵所有灵初奇迹团队精灵
+# 永久变为神无极属性，并获得220点[强化之力]」（规格第三节）。上阵人数按本体计，契约精灵也算（规格「含契约」）。
+NOAH_HERO_SKILL = 307266
+NOAH_HERO_REQUIRED = 5
+NOAH_HERO_ELEMENT = "27"               # 神无极（官方属性编号，见 CLAUDE.md）
+NOAH_HERO_POWER = 220
+
+
+def _add_noah_hero_skill(skill_id, units):
+    """阵型选择诺亚英雄技 307266、且己阵上阵的灵初奇迹团队精灵（含契约，按本体）≥ 5 位时：
+    每位团队成员开战时永久变为神无极，并获得 220 点[强化之力]（实现为「增加强化之力上限」：面板上限与当前值同时 +220，
+    引擎每个大回合按面板恢复强化之力，所以这笔加成整场有效，待验证）。
+    """
+    if skill_id != NOAH_HERO_SKILL:
+        return
+    base_of = lambda unit: unit.get("base_race_id", unit.get("race_id"))
+    members = [unit for unit in units if unit.get("team") == 0 and base_of(unit) in MIRACLE_TEAM_RACES]
+    if len(members) < NOAH_HERO_REQUIRED:
+        return
+    text = "己阵使用灵初奇迹团队精灵大于等于5位时触发：进入战斗时，己阵所有灵初奇迹团队精灵永久变为神无极属性，并获得220点[强化之力]"
+    for unit in members:
+        plugin_id = "英雄技:307266:奇迹团队"
+        plugin = {"id": plugin_id, "name": "诺亚英雄技", "status": "待验证",
+                  "source": {"kind": "英雄技", "skill_id": NOAH_HERO_SKILL, "text": text},
+                  "note": "开战把己阵灵初奇迹团队精灵永久变为神无极，并获得 %d 点强化之力（待验证）" % NOAH_HERO_POWER,
+                  "triggers": [{"when": "开战", "target": "自身", "do": [
+                      {"effect": "改属性", "element": NOAH_HERO_ELEMENT},
+                      {"effect": "增加强化之力上限", "value": NOAH_HERO_POWER}]}]}
+        if not any((existing.get("id") if isinstance(existing, dict) else existing) == plugin_id
+                   for existing in unit.setdefault("plugins", [])):
+            unit["plugins"].append({"id": plugin_id, "plugin": plugin})
+
+
 def _add_hero_skill_effects(skill_id, units):
-    """阵型代码选中的英雄技 → 需要额外发状态的英雄技效果（哆啦、女娲）。"""
+    """阵型代码选中的英雄技 → 需要额外发状态的英雄技效果（哆啦、女娲、诺亚）。"""
     _add_dora_dream_hero_skill(skill_id, units)
     _add_weaver_hero_skill(skill_id, units)
+    _add_noah_hero_skill(skill_id, units)
 
 
 def _scene(scene):

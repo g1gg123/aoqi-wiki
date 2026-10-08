@@ -1,0 +1,65 @@
+{
+  "id": "奇迹:光",
+  "name": "光之奇迹",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "光之奇迹",
+    "where": "超杀 207266「圣迹破晓」（按奇迹连打分段）"
+  },
+  "note": "[光之奇迹]：出手前，若可触发额外效果，则获得[广域打击·2]（持续1次出手）；数值 × c（c=2 时 4，待验证）；攻击 2 位 220%。待验证。",
+  "triggers": [
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "光",
+        "miracle.extra_eq": 1
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "广域打击",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 2
+          },
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          }
+        }
+      ]
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.miracle": "光",
+        "miracle.extra_eq": 2
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "广域打击",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 4
+          },
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          }
+        }
+      ]
+    }
+  ]
+}

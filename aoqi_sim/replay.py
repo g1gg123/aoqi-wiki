@@ -7,6 +7,7 @@
 import copy
 from collections import Counter
 
+from . import miracle as miracle_rules
 from .engine import REPEAT_PREFIX, Engine
 
 # 精灵试用的白板精英（战报 raceId；外观为御界次元·龙尊）：特殊属性全为 0
@@ -482,6 +483,9 @@ def replay(battle_input, battle, plugins, handlers=None):
             eng.resources.setdefault(team_id, {})["通灵之魂"] = {"value": cp, "max": None}
     eng.begin()
     psychic_soul_window = None
+    # 奇迹连打的段串：超杀按持有的奇迹拆段，战报里紧接的同施放者同技能记录依次对应各段（规格第二节「重放」）
+    miracle_run = None
+    last_closed = None                           # 刚结束的段串（施放者, 技能号）：紧接着的同类非常规记录是段数多出来的
     for position, rec in enumerate(actions):
         where = "第 %s 条记录" % rec.get("index")
         if rec.get("kind") == "representer_event":
@@ -573,22 +577,42 @@ def replay(battle_input, battle, plugins, handlers=None):
         _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],
                                    actions, psychic_buffers, len(eng.log))
         psychic_soul_window = (rec, position, len(eng.log), dict(ctx))
+        miracle_seg = None
+        if last_closed is not None and not (not regular and not extra_turn_first and (
+                actor, rec.get("skill_id")) == last_closed):
+            last_closed = None
+        if miracle_run is not None:
+            if (not regular and not extra_turn_first and actor == miracle_run["uid"]
+                    and rec.get("skill_id") == miracle_run["sid"]):
+                miracle_seg = (miracle_run["names"][miracle_run["index"]], miracle_run["index"],
+                               len(miracle_run["names"]))
+                miracle_run["index"] += 1
+            else:
+                # 战报里的段数少于引擎的段序：记诊断并结束段串，本条按普通记录处理
+                diagnostics.append("%s：奇迹连打段数与战报不一致（引擎 %d 段，战报缺少第 %d 段）"
+                                   % (where, len(miracle_run["names"]), miracle_run["index"] + 1))
+                eng.close_miracle_chain()
+                miracle_run = None
         pred_extra = eng.peek_extra()[0]
-        if extra_turn_first:
-            checks["extra_action"].skip("额外完整回合首次出手")
-        elif pred_extra is None and (regular or not _handled(eng, actor)):
-            checks["extra_action"].skip("无预测的常规出手" if regular else "未建模")
+        if miracle_seg is not None:
+            checks["extra_action"].skip("奇迹连打的后续段")
+            extra_kind = "奇迹连打"
         else:
-            expected_extra = None if regular else actor
-            checks["extra_action"].check(pred_extra == expected_extra, ctx, expected_extra, pred_extra)
-        extra_kind = None if regular or extra_turn_first else "未知"
-        if not regular and not extra_turn_first and pred_extra == actor:
-            extra_kind = eng.take_extra()[1]
-            if extra_kind.startswith(REPEAT_PREFIX):     # 队列里是「连续出手:类别[:名称]」，引擎按名称区分跟随出手/随从超杀
-                parts = extra_kind[len(REPEAT_PREFIX):].split(":", 1)
-                extra_kind = parts[1] if len(parts) > 1 else "连续出手"
-        elif not extra_turn_first:
-            eng.clear_extra()                    # 与战报不符：清空，不把错误带到后面的记录
+            if extra_turn_first:
+                checks["extra_action"].skip("额外完整回合首次出手")
+            elif pred_extra is None and (regular or not _handled(eng, actor)):
+                checks["extra_action"].skip("无预测的常规出手" if regular else "未建模")
+            else:
+                expected_extra = None if regular else actor
+                checks["extra_action"].check(pred_extra == expected_extra, ctx, expected_extra, pred_extra)
+            extra_kind = None if regular or extra_turn_first else "未知"
+            if not regular and not extra_turn_first and pred_extra == actor:
+                extra_kind = eng.take_extra()[1]
+                if extra_kind.startswith(REPEAT_PREFIX):     # 队列里是「连续出手:类别[:名称]」，引擎按名称区分跟随出手/随从超杀
+                    parts = extra_kind[len(REPEAT_PREFIX):].split(":", 1)
+                    extra_kind = parts[1] if len(parts) > 1 else "连续出手"
+            elif not extra_turn_first:
+                eng.clear_extra()                    # 与战报不符：清空，不把错误带到后面的记录
         before = eng.queue.snapshot()
         u = eng.units[actor]
         if regular:
@@ -610,7 +634,11 @@ def replay(battle_input, battle, plugins, handlers=None):
             kind = skill["kind_hint"] or "other"
         else:
             skill = skills[kind] if kind != "other" else {"id": sid, "multiplier": None}
-        if not regular:
+        if miracle_seg is not None:
+            skill = miracle_rules.build_segment_skill(skill, miracle_seg[0])
+        if miracle_seg is not None:
+            checks["skill_choice"].skip("奇迹连打的后续段")
+        elif not regular:
             checks["skill_choice"].skip("额外出手")
         elif kind == "other":
             checks["skill_choice"].skip("其他技能")
@@ -625,7 +653,9 @@ def replay(battle_input, battle, plugins, handlers=None):
                 checks["dodge"].skip("目标不在输入")
         damage_hits = [hit for hit in hits if not (hit["segments"] and hit["segments"][0].get("dodge"))]
         reported_hit_count = _reported_hit_count(rec)
-        if not regular:
+        if miracle_seg is not None:
+            checks["target"].skip("奇迹连打的后续段")
+        elif not regular:
             checks["target"].skip("额外出手")
         elif len(damage_hits) != 1:
             checks["target"].skip("非单一伤害目标")
@@ -655,6 +685,21 @@ def replay(battle_input, battle, plugins, handlers=None):
         if not executed:
             diagnostics.append("%s：出手者 %s 在同步状态下已死亡，本条不执行" % (where, actor))
         else:
+            chain_segment = miracle_seg
+            if chain_segment is None and kind == "ultimate":
+                # 超杀且持有奇迹：本条是段串的第 1 段（段序 = 引擎的释放顺序表里本单位持有的奇迹）
+                eng.prepare_action(u)
+                names = eng.miracle_plan(u)
+                if names and last_closed == (actor, sid) and not regular:
+                    # 战报段数多于引擎段序：多出的记录按普通出手执行，不再开新的段串
+                    diagnostics.append("%s：奇迹连打段数多于战报前一串（引擎 %d 段）" % (where, len(names)))
+                    last_closed = None
+                    names = []
+                if names:
+                    eng.open_miracle_chain()
+                    miracle_run = {"uid": actor, "sid": sid, "names": names, "index": 1}
+                    chain_segment = (names[0], 0, len(names))
+                    skill = miracle_rules.build_segment_skill(skill, names[0])   # 倍率检查按段骨架
             eng.execute(
                 u, kind, skill,
                 targets=[uid for uid, segment, value in execution_segments],
@@ -664,7 +709,12 @@ def replay(battle_input, battle, plugins, handlers=None):
                             "segment_index": segment.get("segment_index")}
                            for uid, segment, value in execution_segments],
                 applied=[value for uid, segment, value in execution_segments],
-                from_queue=regular, extra=extra_kind, target_count=reported_hit_count)
+                from_queue=regular, extra=extra_kind, target_count=reported_hit_count,
+                miracle_segment=chain_segment)
+            if miracle_run is not None and miracle_run["index"] >= len(miracle_run["names"]):
+                eng.close_miracle_chain()        # 段串的最后一段执行完：结束串（串内的元素变色到此才变回）
+                last_closed = (miracle_run["uid"], miracle_run["sid"])
+                miracle_run = None
         observed = Counter(uid for uid, expected in dodge_observed_targets[dodge_observation_start:]
                            if expected is True)
         for uid in dodge_targets:
@@ -783,6 +833,11 @@ def replay(battle_input, battle, plugins, handlers=None):
         _sync_targets(eng, rec, diagnostics, where)
         if after is not None:
             eng.queue.restore(after, eng.queue.last_side)
+    if miracle_run is not None:
+        diagnostics.append("奇迹连打段数与战报不一致（引擎 %d 段，战报只有 %d 段）"
+                           % (len(miracle_run["names"]), miracle_run["index"]))
+        eng.close_miracle_chain()
+        miracle_run = None
     apply_reported_psychics(None)               # 战斗在代表事件后结束、之后没有回合末：收尾时补执行暂存的通灵
     _close_shield_window(eng, window, checks["shield"])
     _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],

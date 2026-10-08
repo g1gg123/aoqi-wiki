@@ -110,14 +110,11 @@ def test_status_text_contains_summary_rankings_and_details():
 
 
 def test_registered_unmodeled_entries_include_reasons():
-    # [最速之矛]已在专用状态第 2 批 C2 里实现（词条插件），这里改用仍登记未建模的[光之奇迹]
-    report = lingchu_status({"spirits": [spirit(1, legend="拥有[奇迹连打]；拥有[灵初·奇迹共缔]；拥有[光之奇迹]")]},
-                            set(), set(), {})
+    # 奇迹五王的[奇迹连打]、[灵初·奇迹共缔]与专属奇迹已在第 4 批里建模（aoqi_sim/miracle.py），这里改用仍登记未建模的[吞噬灵力]
+    report = lingchu_status({"spirits": [spirit(1, legend="拥有[吞噬灵力]")]}, set(), set(), {})
     assert all(item.get("reason") for item in report["entries"])
     text = status_text(report)
-    assert "奇迹连打（未建模原因：" in text
-    assert "灵初·奇迹共缔（未建模原因：" in text
-    assert "光之奇迹（未建模原因：" in text
+    assert "吞噬灵力（未建模原因：" in text
 
 
 def test_empty_report_and_text_pattern_limit():
