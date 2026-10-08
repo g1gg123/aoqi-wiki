@@ -5,11 +5,21 @@ import logging
 from pathlib import Path
 import re
 
-from .clauses import make_status_effect, translate_partial
+from .clauses import (is_position_option_clause, is_position_option_tail, make_status_effect,
+                      translate_partial)
 from .plugins import PluginError, load_plugin
 from .skills import PARAM_SCALE, entry_refs, parse_param, split_clauses
 
 _HITS = re.compile(r"\[免疫\][^）]*?持续(\d+)次受击")
+_WAR_GOD_UPGRADE = re.compile(r"强化至持续(\d+)次受击")
+# 「若己阵使用灵初战神」（影月 6989 的[免疫]词条强化）：本体 6984 灵初雷，以及与之共用天命技 926984 的
+# 6986 逆时空·殛战神女、皮肤 7433 夕辉映影·雷（三者同一天命技，按本体 raceId 常量判断）
+WAR_GOD_RACES = (6984, 6986, 7433)
+# 「优先攻击隐身状态的精灵」（女娲 6643 天命）/「优先攻击敌阵带有[X]的精灵」（撼空龙皇 7257 天命）：
+# 装配时写进该单位的普攻与超杀骨架，作为选目标偏好
+_STEALTH_PREFERENCE = re.compile(r"^优先攻击隐身状态的精灵$")
+_STATUS_PREFERENCE = re.compile(r"^优先攻击敌阵带有\[([^\]]+)\]的精灵")
+_PREFERENCE_SKILLS = ("normal", "ultimate")
 _DRAGON = "[龙尊觉醒]"
 _DAMAGE_REDUCTION_ALIAS = re.compile(r"^受伤降低(\d+(?:\.\d+)?%)$")
 _BLOCK_POWER = re.compile(r"(\d+)点\[格挡之力\]")
@@ -87,7 +97,9 @@ ENTRY_ON_GAIN_STATUSES = frozenset(("色彩同调", "同调灵力", "执辉圣�
                                     "莲座祝福", "神风聚灵", "女仆助力·茜茜", "命运审判", "幻奏迷心",
                                     "最速之矛", "奇迹天穹", "圣火助力", "奥秘灵力", "冥翼诅咒",
                                     "天虹幻渊", "爱侣", "杀神戮魂", "凛冬灵力",
-                                    "暴击乏力", "惊霆雷涌", "命运之轮", "奥秘灵力", "群星闪避"))
+                                    "暴击乏力", "惊霆雷涌", "命运之轮", "奥秘灵力", "群星闪避",
+                                    # 第 3 批 D1：内联发放这些状态时同样要挂上它们的词条插件
+                                    "焚烬封魔", "钥启神光"))
 # 独立计时状态的名后缀（「前N个大回合各挂一份」用）：挂插件时按前缀找词条
 ENTRY_TIMER_SUFFIX = "·计时"
 
@@ -118,7 +130,6 @@ UNMODELED_ENTRIES = {
     "星之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
     "灵之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
     "炎之奇迹": "专属奇迹效果依赖多段超杀阶段与奇迹状态映射，当前未建模。",
-    "免疫": "同句含有己阵使用灵初战神时延长免疫次数的队伍条件，现有词条条件无法判断己阵是否含指定精灵。",
     "吞噬灵力": "[尘渊新界]与封印移除未建模",
 }
 
@@ -223,6 +234,38 @@ def _attach_inline_entry(unit, name, effect, note):
               "source": {"kind": "官方词条", "name": name}, "note": note,
               "triggers": [{"when": "开战", "target": "自身", "do": [effect]}]}
     _attach(unit, {"id": pid, "plugin": plugin})
+
+
+def _war_god_immunity_entry(clause, hits):
+    """「拥有[免疫]（持续N次受击；若己阵使用灵初战神，则强化至持续M次受击）」的条件词条。
+
+    己阵上阵单位（含契约）里有灵初战神（本体 6984，或共用天命技 926984 的 6986/7433）时免疫取强化值，
+    否则取原值；两条互斥的开战触发器各发一次（影月 6989 天命；待验证）。
+    """
+    upgraded = _WAR_GOD_UPGRADE.search(clause)
+    strong = int(upgraded.group(1)) if upgraded is not None else hits
+
+    def gain(count):
+        return {"effect": "加状态", "name": "免疫", "tags": ["正面"],
+                "duration": {"unit": "受击", "left": count}}
+
+    return {"id": "词条:免疫", "name": "免疫", "status": "待验证",
+            "source": {"kind": "官方词条", "name": "免疫"},
+            "note": "开战时按己阵是否使用灵初战神（本体 %s）决定免疫次数：有则 %d 次、无则 %d 次（待验证）"
+                    % ("、".join(str(race) for race in WAR_GOD_RACES), strong, hits),
+            "triggers": [
+                {"when": "开战", "if": {"team.race_in": list(WAR_GOD_RACES)}, "target": "自身",
+                 "do": [gain(strong)]},
+                {"when": "开战", "if": {"team.no_race_in": list(WAR_GOD_RACES)}, "target": "自身",
+                 "do": [gain(hits)]}]}
+
+
+def _apply_target_preference(unit, rule):
+    """把选目标偏好写进该单位的普攻与超杀骨架；技能已有其他 target_rule 时不覆盖。"""
+    for kind in _PREFERENCE_SKILLS:
+        skill = (unit.get("skills") or {}).get(kind)
+        if isinstance(skill, dict) and not skill.get("target_rule"):
+            skill["target_rule"] = dict(rule)
 
 
 def _clause_text(text):
@@ -390,6 +433,7 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             clauses.append("技能%s：%s" % (entry["id"], clause))
     psychic_tier_context = False
     action_tier_context = None
+    position_option_seen = False
     for n, clause in enumerate(split_clauses(legend_desc), 1):
         translation_clause = None
         strict_translation_clause = False
@@ -405,6 +449,22 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             translation_clause = action_tier_context + "\n" + clause.strip()
         elif not psychic_tier_context:
             action_tier_context = None
+        # 选目标偏好：「优先攻击隐身状态的精灵」「优先攻击敌阵带有[X]的精灵」写进普攻与超杀骨架
+        stealth_preference = _STEALTH_PREFERENCE.match(clause.strip()) is not None
+        status_preference = _STATUS_PREFERENCE.match(clause.strip())
+        if stealth_preference:
+            _apply_target_preference(unit, {"kind": "优先隐身"})
+        elif status_preference is not None:
+            _apply_target_preference(unit, {"kind": "优先状态", "status": status_preference.group(1)})
+        if stealth_preference:
+            continue                            # 这条没有时机，效果已由 target_rule 表达
+        # 站位选项：「第N纵列：<动作>」由各自的第 1／第 2 大回合触发器覆盖，
+        # 末尾的「第2个大回合开始时，获得上述效果中未获得的选项」不再单独生成触发器
+        if is_position_option_tail(clause):
+            if position_option_seen:
+                continue
+        elif is_position_option_clause(clause):
+            position_option_seen = True
         # 「拥有[X]」句式才按词条装配；「拥有5~6点：…」这类分档行（带冒号）照常翻译
         if not clause.startswith("拥有") or re.match(r"^拥有[^：\[]*：", clause):
             if not handled or clause in handler_translate_clauses:
@@ -435,9 +495,11 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 if m is None:
                     entries.append(full_name)
                     continue
-                _attach(unit, {"id": pid, "params": {"hits": int(m.group(1))}})
                 if "若己阵使用灵初战神" in clause:
-                    entries.append(full_name)
+                    # 队伍条件（己阵是否使用灵初战神）改成开战时的两条互斥触发器
+                    _attach(unit, {"id": pid, "plugin": _war_god_immunity_entry(clause, int(m.group(1)))})
+                else:
+                    _attach(unit, {"id": pid, "params": {"hits": int(m.group(1))}})
             elif pid in entry_ids and arg is not None:
                 value = parse_param(arg)
                 if value is None:

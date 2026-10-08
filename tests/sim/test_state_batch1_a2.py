@@ -299,14 +299,14 @@ def test_hilod_heals_lowest_ratio_ally_each_enemy_turn_end():
     unit = _unit(7110, "legend", CLAUSES[6][3])
     unit["panel"]["生命"] = 1000
     unit["sex"] = "女"
-    unit["slot"] = 0                                   # 第 1 纵列最前排（格子编号 0/3/6）
+    unit["slot"] = 0                                   # 第 1 纵列最前排（纵列编号修正后 = 格子 0/1/2）
     plugin = _assemble_inline(unit, CLAUSES[6][3])
     # 第 1 个触发器在「大回合开始」各挂一份独立计时；第 2 个在敌阵完整回合结束后逐份触发回血
     assert [t["when"] for t in plugin["triggers"]] == ["大回合开始", "完整回合结束后"]
     timer_effect = plugin["triggers"][0]["do"][0]
     assert timer_effect["params"]["独立计时的完整回合数"] == 3
     assert timer_effect["slot_boost"] == {
-        "params": {"独立计时的完整回合数": 6}, "owner.slot_in": [0, 3, 6]}
+        "params": {"独立计时的完整回合数": 6}, "owner.slot_in": [0, 1, 2]}
     registry = dict(ENTRY_PLUGINS, **{plugin["id"]: load_plugin(plugin)})
     females = [make_unit(0, n, n, sex="女", hp=1000) for n in range(2, 9)]
     engine = _engine([unit] + females + [make_unit(1, 9, 0, hp=1000)], registry)
@@ -333,7 +333,7 @@ def test_hilod_non_first_column_keeps_three_enemy_turns():
     unit = _unit(7110, "legend", CLAUSES[6][3])
     unit["panel"]["生命"] = 1000
     unit["sex"] = "女"
-    unit["slot"] = 4                                   # 第 2 纵列（格子编号 1/4/7），不强化
+    unit["slot"] = 4                                   # 第 2 纵列（格子 3/4/5），不是强化纵列，不强化
     plugin = _assemble_inline(unit, CLAUSES[6][3])
     assert plugin["triggers"][0]["do"][0]["params"]["独立计时的完整回合数"] == 3
 
@@ -356,8 +356,8 @@ def test_hilod_first_column_gets_longer_duration():
     assert [t["when"] for t in plugin["triggers"]] == ["大回合开始", "完整回合结束后"]
     assert plugin["triggers"][1]["if"]["event.side"] == "敌阵"
     assert plugin["triggers"][1]["if"]["owner.status"] == "效果·计时"
-    assert "第1纵列（纵深0，即最前排，对应格子编号 0/3/6）额外挂一份加长计时" in plugin["note"]
-    owner = make_unit(0, 1, 0, sex="女")               # slot 0 = 第 1 纵列最前排
+    assert "第1纵列（纵深0，即最前排，对应格子编号 0/1/2）额外挂一份加长计时" in plugin["note"]
+    owner = make_unit(0, 1, 0, sex="女")               # slot 0 = 第 1 纵列（格子 0/1/2）
     registry = _inline(plugin, owner)
     females = [make_unit(0, n, n, sex="女") for n in range(2, 9)]
     engine = _engine([owner] + females + [make_unit(1, 9, 0)], registry)

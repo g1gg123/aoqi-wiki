@@ -1,0 +1,37 @@
+{
+  "id": "词条:钥启神光",
+  "name": "钥启神光",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "钥启神光"},
+  "activate_on_gain": true,
+  "note": "持有者身上按「次数」存放：只在持有[钥启神光]期间累计「累计减少灵盾值」（灵盾被攻击吸收或被其他效果扣减都算，没有次数时不累计）。累计达到300万点时消耗1次[钥启神光]：令自身获得[生命补给·50%]，令自身的神平衡契约精灵获得[生命补给·50%]，令自身的神攻契约精灵获得[抢占先机]与[固伤提升·4000]（持续1次完整出手）；累计值减去300万点后继续累计。消耗放在最后一条触发器，前三条先按同一条件结算。待验证。",
+  "triggers": [
+    {"when": "灵盾减少",
+     "if": {"target.is_owner": true, "owner.status": "钥启神光"},
+     "target": "自身",
+     "do": [
+       {"effect": "改计数", "name": "累计减少灵盾值", "value": 0, "value_from_shield_loss": true}]},
+    {"when": "灵盾减少",
+     "if": {"target.is_owner": true, "owner.status": "钥启神光",
+            "owner.counter_gte": {"name": "累计减少灵盾值", "value": 3000000}},
+     "target": "自身神平衡契约精灵",
+     "do": [
+       {"effect": "加状态", "name": "生命补给", "tags": ["灵初", "正面"], "params": {"rate": 0.5}}]},
+    {"when": "灵盾减少",
+     "if": {"target.is_owner": true, "owner.status": "钥启神光",
+            "owner.counter_gte": {"name": "累计减少灵盾值", "value": 3000000}},
+     "target": "自身神攻契约精灵",
+     "do": [
+       {"effect": "加状态", "name": "抢占先机", "tags": ["灵初", "正面"]},
+       {"effect": "加状态", "name": "固伤提升", "tags": ["灵初", "正面"], "params": {"value": 4000},
+        "duration": {"unit": "出手", "left": 1}}]},
+    {"when": "灵盾减少",
+     "if": {"target.is_owner": true, "owner.status": "钥启神光",
+            "owner.counter_gte": {"name": "累计减少灵盾值", "value": 3000000}},
+     "target": "自身",
+     "do": [
+       {"effect": "加状态", "name": "生命补给", "tags": ["灵初", "正面"], "params": {"rate": 0.5}},
+       {"effect": "改计数", "name": "累计减少灵盾值", "value": -3000000},
+       {"effect": "消耗状态", "name": "钥启神光"}]}
+  ]
+}

@@ -14,10 +14,12 @@ from .jobs import BASE_JOBS, base_job
 
 # 条件修正允许的修正项：攻击方（伤害提升、伤害降低、暴伤提升、暴击率、命中率、破击率）在
 # `Engine._predict` 与 `rules.judge` 里读取，受击方（受伤减少、受伤提升、格挡率、防暴率、闪避率）同理。
+# 「无视防御」是攻击方的比例（核心伤害里受击方有效防御 ×(1−比例)），
+# 「无视格挡」是攻击方的开关（本次攻击不做格挡判定、也不消耗[格挡之力]）（撼空龙皇 7257 天命）。
 MOD_KEYS = ("伤害提升", "伤害降低", "暴伤提升", "暴击率", "命中率", "破击率",
-            "受伤减少", "受伤提升", "格挡率", "防暴率", "闪避率")
+            "受伤减少", "受伤提升", "格挡率", "防暴率", "闪避率", "无视防御", "无视格挡")
 # 条件修正的 when 支持的条件；不支持的键在加载插件时报错（effects.validate_effect）
-WHEN_KEYS = ("self.hp_full", "skill.kind", "target.base_job", "multi_target", "first_ultimate",
+WHEN_KEYS = ("self.hp_full", "skill.kind", "target.base_job", "target.status", "multi_target", "first_ultimate",
              "extra_action", "same_element", "same_base_job", "restraint.outgoing", "restraint.incoming")
 WHEN_TRUE_KEYS = ("self.hp_full", "multi_target", "first_ultimate", "extra_action",
                   "same_element", "same_base_job")
@@ -153,6 +155,10 @@ def when_ok(engine, item, unit, ctx):
                 _report_once(engine, (key, other.uid), "单位 %s 的基础职业读不出（job=%r），条件 %s 无法判定"
                              % (other.uid, other.spec.get("job"), key), item.get("source") or "条件修正")
             ok = job == want
+        elif key == "target.status":
+            # 「攻击带有[X]的精灵时…」（撼空龙皇 7257 天命）：本次结算的受击方持有该状态
+            other = _other_side(unit, ctx)
+            ok = other is not None and engine.statuses.has(other.uid, want)
         elif key == "restraint.outgoing":
             other = ctx.get("defender") if ctx.get("attacker") is unit else None
             ok = (other is not None and want == "neutral_or_favorable"

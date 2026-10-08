@@ -14,7 +14,9 @@ from .model import CONTRACT_KINDS
 from .status import DURATION_UNITS, is_no_action_status
 
 TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻击前", "受击", "受击后", "闪避后", "获得无法行动", "获得状态后",
-           "击杀", "首次死亡", "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后")
+           "击杀", "首次死亡", "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后",
+           # 「灵盾减少」：灵盾被攻击吸收或被其他效果扣减时触发（[钥启神光]按累计减少量结算）
+           "灵盾减少")
 # 神属性（神草、神水、神火、神暗、神光、神灵、神无极、神幻），与 psychic.ELEMENTS 一致；
 # 神幻编号 28 与 battleconfig 的 RaceTypeConfigXML 克制表一致（2026-10-08 核实）
 GOD_ELEMENTS = frozenset(("21", "22", "23", "24", "25", "26", "27", "28"))
@@ -25,6 +27,13 @@ _SCENT_RACES = frozenset((7210,))
 ROUND_SKILL_COUNTER = "本大回合技能%d出手次数"   # 引擎每次出手按技能号累加，大回合开始清零
 # 受到过一次直接攻击（含被闪避、被免疫的段）的标记：引擎在每段攻击结算前记一次（「己阵精灵受到攻击后」）
 ATTACKED_COUNTER = "已受到攻击"
+# 每个大回合内受到的攻击段数（含被闪避、被免疫的段），引擎在每个大回合开始时清零：
+# 供「攻击目标在完整回合内受到攻击次数大于等于N次」（[生灵赐福]）判定（引擎的「完整回合」是一次单位行动，
+# 按大回合清零才等价于「当前回合内受到的攻击次数」，见 Engine.begin_round，待验证）
+ROUND_ATTACKED_COUNTER = "完整回合内受到攻击次数"
+# 累计减少的灵盾值：由「灵盾减少」时机的词条插件累加（[钥启神光]每 300 万点结算一次）；
+# 引擎只发事件，不在这里重复计数
+SHIELD_LOSS_COUNTER = "累计减少灵盾值"
 _LOWEST_HEALTH_SELECTOR = re.compile(r"^己阵(存活)?生命值最低([1-9])位$")
 _ENEMY_BLOCK_POWER_SELECTOR = re.compile(r"^敌阵格挡之力最多([1-9])位$")
 _ROW_VIGOUR_SELECTOR = re.compile(r"^目标同横排气势最高([1-9])位$")
@@ -100,7 +109,9 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "行动者同横排末位", "敌阵本大回合未出手1位", "自身及持有[X]的存活精灵",
                      "自身身后神攻1位", "敌阵同横排最前和最后",
                      "敌阵与自身站位相同的精灵",
-                     "自身同横排使用的精灵中双防最大值最低的其他1位精灵")
+                     "自身同横排使用的精灵中双防最大值最低的其他1位精灵",
+                     # 第 3 批 D1 新增
+                     "自身与己阵下1位相同神属性存活精灵", "自身神平衡契约精灵", "自身神攻契约精灵")
 SELECTORS = SELECTORS + tuple("目标同横排气势最高%d位" % n for n in range(1, 10)) + tuple(
     "同横排双防最大值最低其他%d位" % n for n in range(1, 10))
 _DYNAMIC_SELECTORS = tuple(re.compile(pattern) for pattern in (
@@ -169,6 +180,8 @@ CONDITIONS = CONDITIONS + ("actor.pending_action", "target.pending_action", "own
                            "owner.team_no_status", "owner.team_has_status",
                            "target.hp_rate_gte_owner", "target.element_in", "actor.same_element_race",
                            "actor.element_in", "owner.row_speed_gt_enemy", "enemy.same_row_status")
+# 第 3 批 D1 新增：己阵上阵单位里的本体 raceId（含契约）、事件目标在本完整回合内受到的攻击段数
+CONDITIONS = CONDITIONS + ("team.race_in", "team.no_race_in", "target.attacked_round_gte")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex", "no_status", "status_from_owner",
            "hp_rate_lte", "hp_rate_gt", "race_in", "job_code_in")
@@ -562,10 +575,13 @@ def _check_trigger(t, where, declared=()):
                            for code in value)):
             raise PluginError("%s：条件 owner.jobs_in 应为正整数职业编号列表" % where)
         if key in ("owner.same_element_race", "actor.same_element_race", "owner.race_in",
-                   "any_race_alive") and (
+                   "any_race_alive", "team.race_in", "team.no_race_in") and (
                 not isinstance(value, list) or not value
                 or not all(isinstance(r, int) and not isinstance(r, bool) and r >= 1 for r in value)):
             raise PluginError("%s：条件 %s 应为 raceId 列表" % (where, key))
+        if key == "target.attacked_round_gte" and not (
+                isinstance(value, int) and not isinstance(value, bool) and value >= 1):
+            raise PluginError("%s：条件 target.attacked_round_gte 应为正整数" % where)
         if key in ("both_sides.row_element_kinds_gte", "both_sides.row_god_element_kinds_gte") and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 %s 应为正整数" % (where, key))
@@ -1313,6 +1329,21 @@ def matches(cond, ctx, report_unsupported=None):
             if owner is None or not has_job_code(owner.spec.get("job"), set(want)):
                 return False
             continue
+        if key in ("team.race_in", "team.no_race_in"):
+            # 「己阵使用灵初战神」（[免疫]词条强化）：上阵单位（含契约）里有指定本体的单位，
+            # 或没有；team 取插件绑定阵营，race_in 按本体归一对齐（race_id 或 base_race_id 命中即算）
+            units = ctx.get("units") or {}
+            used = any(u.team == ctx["team"] and _race_ids(u) & set(want) for u in units.values())
+            if used != (key == "team.race_in"):
+                return False
+            continue
+        if key == "target.attacked_round_gte":
+            # 「攻击目标在完整回合内受到攻击次数大于等于N次」（[生灵赐福]）：引擎按单位记录、每个大回合开始清零
+            target, counters = ctx.get("target"), ctx.get("unit_counters")
+            if target is None or counters is None or counters.get(
+                    (target.uid, ROUND_ATTACKED_COUNTER), 0) < want:
+                return False
+            continue
         if key == "owner.same_element_race":
             # 效果来源的持有者与场景里指定本体的单位神属性相同（[圣火助力]）；比较当前属性（战斗中可改）
             owner, units = ctx.get("owner"), ctx.get("units") or {}
@@ -1715,15 +1746,19 @@ def select(selector, filt, ctx, units, allow_dead=()):
                          and (selector == "全场元素环链" or (target is not None
                               and u.team == target.team and u.uid != target.uid))),
                         key=lambda u: (u.slot, u.uid))
-    elif selector in ("自身契约精灵", "自身神平衡或神盾契约精灵",
-                      "自身神速或神攻契约精灵", "自身及神平衡或神盾契约精灵"):
+    elif selector in ("自身契约精灵", "自身神平衡或神盾契约精灵", "自身神平衡契约精灵",
+                      "自身神速或神攻契约精灵", "自身神攻契约精灵", "自身及神平衡或神盾契约精灵"):
         owner = ctx.get("owner")
         allowed_jobs = None
         include_owner = selector == "自身及神平衡或神盾契约精灵"
         if selector in ("自身神平衡或神盾契约精灵", "自身及神平衡或神盾契约精灵"):
             allowed_jobs = ("神平衡", "神盾")
+        elif selector == "自身神平衡契约精灵":
+            allowed_jobs = ("神平衡",)
         elif selector == "自身神速或神攻契约精灵":
             allowed_jobs = ("神速", "神攻")
+        elif selector == "自身神攻契约精灵":
+            allowed_jobs = ("神攻",)
         picked = [owner] if include_owner else []
         if owner is not None:
             picked.extend(unit for unit in units.values()
@@ -1748,10 +1783,11 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive
                          and _race_ids(u) & TERMINAL_GOD_RACES), key=lambda u: (u.slot, u.uid))
     elif selector == "目标同纵列所有存活":
+        # 「目标所在纵列」按项目的纵列口径：同一纵深（slot // 3）；横排是 slot % 3（用户 2026-10-08 确认）
         target = ctx.get("target")
         picked = [] if target is None else sorted(
             (u for u in units.values() if u.team != ctx["team"] and u.alive
-             and u.slot % 3 == target.slot % 3), key=lambda u: (u.slot, u.uid))
+             and u.slot // 3 == target.slot // 3), key=lambda u: (u.slot, u.uid))
     elif _ROW_VIGOUR_SELECTOR.fullmatch(selector):
         target = ctx.get("target")
         count = int(_ROW_VIGOUR_SELECTOR.fullmatch(selector).group(1))
@@ -2097,6 +2133,18 @@ def select(selector, filt, ctx, units, allow_dead=()):
                 unit = units.get(uid)
                 if unit is not None and unit.alive and base_job(unit.spec.get("job")) == "神攻":
                     picked = [unit]
+                    break
+    elif selector == "自身与己阵下1位相同神属性存活精灵":
+        # 「令自身与己阵下1位相同神属性的存活精灵获得[焚烬封魔]」（炎龙侠 7004 超杀）：
+        # 持有者 + 己方出手队列里下一个与持有者神属性相同的存活单位；找不到符合条件的队友时只给自己（待验证）
+        owner, engine = ctx.get("owner"), ctx.get("engine")
+        picked = [owner] if owner is not None else []
+        if owner is not None and engine is not None and owner.element is not None:
+            for uid in list(getattr(engine.queue, "queues", {}).get(owner.team, ())):
+                unit = units.get(uid)
+                if (unit is not None and unit.alive and unit.uid != owner.uid
+                        and str(unit.element) == str(owner.element)):
+                    picked = [owner, unit]
                     break
     elif selector == "拥有者及契约精灵":
         # 「令自身与自身的契约精灵获得[X]」（末炎 7136 天命）：持有者 + 它的契约/召唤单位（含已死亡）

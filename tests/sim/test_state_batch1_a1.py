@@ -167,7 +167,8 @@ def test_vertical_seed_distribution_and_both_hit_rewards():
     plugin = _translated_plugin(clause, "ultimate")
     owner = make_unit(0, 1, 0, hp=1000000, pa=2, ma=1, ultimate=0.1)
     first = make_unit(1, 2, 0, hp=1000000, pa=1, ma=1)
-    behind = make_unit(1, 3, 3, hp=1000000, pa=1, ma=1)
+    # 「目标所在纵列」= 同一纵深（slot // 3），第 1 纵列是格子 0/1/2（用户 2026-10-08 确认的纵列编号修正）
+    behind = make_unit(1, 3, 1, hp=1000000, pa=1, ma=1)
     engine = _engine_with_plugin(plugin, owner, enemies=(first, behind))
     engine.begin()
     actor = engine.units["0:1"]

@@ -179,7 +179,8 @@ def test_settled_vigour_after_normal_and_ultimate(kind, expected):
         assert engine.peek_extra() == (None, None)
     messages = [item["message"] for item in engine.unsupported_list]
     assert len(messages) == len(set(messages))
-    assert any("暴击蓄力" in message for message in messages)
+    # 第 2 次超杀的[暴击蓄力·100%]已实现（原先报「未实现」，见 test_state_batch3_d1.py 的正向用例）
+    assert not any("暴击蓄力" in message for message in messages)
     assert not any("决战之敌" in message for message in messages)
 
 

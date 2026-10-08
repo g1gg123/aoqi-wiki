@@ -2,7 +2,7 @@
 
 格子编号 = y*3 + x（战报坐标）；横排为 x = slot % 3，纵深为 y = slot // 3。
 首版假设：优先攻击同横排中纵深最浅的单位；同排没有时，按横排距离、横排编号、纵深依次选。
-技能选目标规则「横排最后、身后相邻、战力最高/最低、优先隐身、优先克制」全部待验证。
+技能选目标规则「横排最后、身后相邻、战力最高/最低、优先隐身、优先克制、生命值最少、优先状态」全部待验证。
 """
 
 
@@ -44,13 +44,33 @@ def pick_with_status(slot, enemies, focus, hidden, base_uid=None):
     return base
 
 
-def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained):
-    """按技能目标规则选一个敌方单位；所有规则均待验证。"""
+def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained, health=None, marked=None):
+    """按技能目标规则选一个敌方单位；所有规则均待验证。
+
+    health：{uid: 当前生命}，供「生命值最少N位」按当前生命升序选人；
+    marked：带指定状态的敌方 uid 集合，供「优先状态」优先选人（两个规则都还是待验证）。
+    """
     focus = focus or set()
     hidden = hidden or set()
     power = power or {}
     restrained = restrained or set()
+    health = health or {}
+    marked = marked or set()
     kind = rule.get("kind") if isinstance(rule, dict) else None
+    if kind == "生命值最少":
+        # 「攻击生命值最少的N位存活精灵」（正理 6862 超杀）：敌方存活且可被攻击的单位按当前生命升序，
+        # 同值按格子编号（slot）小者优先；[隐身]跳过（全部隐身时按既有口径退回全部候选）、[集中]照常改目标。
+        visible = [enemy for enemy in enemies if enemy[0] not in hidden]
+        candidates = visible or enemies
+        if any(not isinstance(health.get(uid), (int, float)) or isinstance(health.get(uid), bool)
+               for uid, slot in candidates):
+            return None
+        base = min(candidates, key=lambda e: (health[e[0]], e[1], e[0]))[0]
+        return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=base)
+    if kind == "优先状态":
+        candidates = [enemy for enemy in enemies if enemy[0] in marked]
+        return pick_single(attacker_slot, candidates) if candidates else pick_with_status(
+            attacker_slot, enemies, focus, hidden)
     if kind == "各横排首位":
         for row in range(3):
             candidates = [enemy for enemy in enemies

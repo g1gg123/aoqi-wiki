@@ -145,10 +145,18 @@ def test_immune_hits_param():
 
 
 def test_immune_hits_param_allows_following_condition():
+    """「若己阵使用灵初战神，则强化至持续2次受击」：改成开战时的两条互斥触发器（D1 起已建模）。"""
     u = _unit(1)
     out = assemble_unit(u, "拥有[免疫]（持续1次受击；若己阵使用灵初战神，则强化至持续2次受击）", LIB, ())
-    assert out["entries"] == ["免疫"]
-    assert u["plugins"] == [{"id": "词条:免疫", "params": {"hits": 1}}]
+    assert out["entries"] == []
+    assert len(u["plugins"]) == 1 and u["plugins"][0]["id"] == "词条:免疫"
+    plugin = u["plugins"][0]["plugin"]
+    load_plugin(plugin)
+    strong, weak = plugin["triggers"]
+    assert strong["if"] == {"team.race_in": [6984, 6986, 7433]}
+    assert strong["do"][0]["duration"] == {"unit": "受击", "left": 2}
+    assert weak["if"] == {"team.no_race_in": [6984, 6986, 7433]}
+    assert weak["do"][0]["duration"] == {"unit": "受击", "left": 1}
 
 
 def test_owned_status_entries_build_permanent_inline_plugins():

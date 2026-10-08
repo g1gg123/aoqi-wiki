@@ -208,9 +208,16 @@ def _check_skill(s, where):
     if "target_rule" in s:
         target_rule = s["target_rule"]
         kinds = ("横排最后", "战力最高", "战力最低", "身后相邻", "优先隐身", "优先克制", "纵列", "横排",
-                 "各横排首位", "辅助己阵所有")
-        if not isinstance(target_rule, dict) or set(target_rule) != {"kind"} or target_rule.get("kind") not in kinds:
+                 "各横排首位", "辅助己阵所有", "生命值最少", "优先状态")
+        if not isinstance(target_rule, dict) or target_rule.get("kind") not in kinds:
             raise InputError("%s.target_rule 的 kind 未登记" % where)
+        # 「优先状态」按状态名参数化（撼空龙皇 7257 天命「优先攻击敌阵带有[断业标记]的精灵」）
+        allowed = {"kind", "status"} if target_rule["kind"] == "优先状态" else {"kind"}
+        if set(target_rule) - allowed:
+            raise InputError("%s.target_rule 有未登记字段" % where)
+        if target_rule["kind"] == "优先状态" and not (
+                isinstance(target_rule.get("status"), str) and target_rule["status"]):
+            raise InputError("%s.target_rule 的 status 应为非空字符串" % where)
     s.setdefault("count", 1)
     s.setdefault("clauses", [])
     if not isinstance(s["count"], int) or isinstance(s["count"], bool) or s["count"] < 1:

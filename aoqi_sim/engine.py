@@ -15,7 +15,8 @@ from .initial import BASE_VIGOUR
 from .jobs import base_job
 from .model import CONTRACT_KINDS, STATS, InputError, normalize_input
 from .mods import LATE_ZONES, ULTIMATE_COUNTER, status_mods, status_zone_mods, when_ok
-from .plugins import (ATTACKED_COUNTER, ROUND_SKILL_COUNTER, TRANSFORM_STATUS, _race_ids, load_plugin,
+from .plugins import (ATTACKED_COUNTER, ROUND_ATTACKED_COUNTER, ROUND_SKILL_COUNTER,
+                      TRANSFORM_STATUS, _race_ids, load_plugin,
                       matches, select)
 from .rules import RULE_STATUS, merge_rules
 from .rules.choice import choose_skill, vigour_after
@@ -500,6 +501,9 @@ class Engine(object):
     def end_turn(self, side):
         """一方的一个完整回合结束：结束钩子 → 所有结束钩子结算后的钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
         self.team_turns[side] += 1
+        # 「持续N个完整回合（双方完整回合都计）」的状态先递减：钩子里新获得的这类状态因此能活到下一个完整回合结束
+        for unit in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
+            self._tick(unit.uid, "双方完整回合")
         self.fire("完整回合结束", event_team=side)
         self.fire("完整回合结束后", event_team=side)
         for item in list(self.team_round_effects):
@@ -528,6 +532,10 @@ class Engine(object):
 
         依据：以战报玩家层 buff 200141「通用-闪避灵力」挂上/移除时刻为准，试用 trial-28～31 七场里
         「换边才扣」6 场 0 处不符、1 场 5 处；「每个常规完整回合都扣」在无契约版一场 46 处不符。"""
+        # 「完整回合内受到攻击次数」（[生灵赐福]判定）：每个完整回合开始清零；同一完整回合里的
+        # 多段攻击、连携、连击都累加（女娲超杀自带 2 次[连携]），待验证
+        for unit in self.units.values():
+            self.unit_counters[(unit.uid, ROUND_ATTACKED_COUNTER)] = 0
         self.fire("完整回合开始", event_team=side)
         if side == self.last_turn_side:
             return
@@ -599,7 +607,9 @@ class Engine(object):
         """标记该单位受到过一次直接攻击（含被闪避、被免疫的段）；只记第一次。
 
         「己阵精灵受到攻击后」与「己阵已受到攻击的精灵」都按这个标记选人（国王 6906 的[血冠之力]）。
+        另外每段各累加一次「完整回合内受到攻击次数」（[生灵赐福]判定），在每个完整回合开始清零。
         """
+        self.add_counter(uid, ROUND_ATTACKED_COUNTER, 1, "受击")
         if self.unit_counters[(uid, ATTACKED_COUNTER)] > 0:
             return
         self.add_counter(uid, ATTACKED_COUNTER, 1, "受击")
@@ -727,14 +737,18 @@ class Engine(object):
             target_rule = {"kind": "横排最后"}
             overridden = True
         if target_rule:
-            power, restrained = {}, set()
+            power, restrained, health, marked = {}, set(), {}, set()
             for uid, slot in enemies:
                 enemy = self.units[uid]
                 value = enemy.spec.get("power_max")
                 power[uid] = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+                health[uid] = enemy.hp
                 if self.restraint_coef(u, enemy, report=False) > 1:
                     restrained.add(uid)
-            tuid = pick_by_rule(target_rule, u.slot, enemies, focus, hidden, power, restrained)
+                if target_rule.get("status") and self.statuses.has(uid, target_rule["status"]):
+                    marked.add(uid)
+            tuid = pick_by_rule(target_rule, u.slot, enemies, focus, hidden, power, restrained,
+                                health=health, marked=marked)
             if tuid is not None:
                 return tuid
             if report and not overridden:
@@ -963,6 +977,9 @@ class Engine(object):
             multiplier = skill["multiplier"]
         if bonus is not None and multiplier is not None:
             multiplier = multiplier + bonus.params.get("value", 0)
+        if multiplier is not None:
+            # 「超杀的攻击伤害倍率永久提升N%」（炎龙侠 7004 天命）：先加永久提升，再叠加出手前的强化倍率
+            multiplier = multiplier + self.unit_counters[(u.uid, "技能倍率提升·" + str(kind))]
         if enhancement and skill["multiplier"] is not None:
             # [强化倍率]：出手前钩子写入的倍率加强值，直接加到本次出手的每段倍率上
             multiplier = (multiplier or 0.0) + enhancement
@@ -1206,6 +1223,11 @@ class Engine(object):
             return None, [], None, None, None, components
         akey, dkey = KINDS[kind]
         defense = stats_t[dkey]
+        # 「攻击带有[X]的精灵时无视其N%防御」（撼空龙皇 7257 天命）：条件修正按本次结算生效，
+        # 有效防御 ×(1−比例)，比例按 0–1 截断；默认 0 不影响任何现有结果
+        ignore_defense = min(1.0, max(0.0, a.active_mods.get("无视防御", 0.0)))
+        if ignore_defense and defense is not None:
+            defense = defense * (1 - ignore_defense)
         if defense is None:
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % t.uid, source)
             components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
@@ -1612,6 +1634,10 @@ class Engine(object):
             self.current_restrained_multiplier += multiplier
         # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]优先于格挡（见 RULE_STATUS「免疫之力」）
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
+        if not no_block and self.conditional_mods(a, self.strike_context(a, t)).get("无视格挡"):
+            # 「攻击带有[X]的精灵时…不会触发格挡」（撼空龙皇 7257 天命）：条件修正按本次结算生效，
+            # 本次攻击不做格挡判定、也不消耗[格挡之力]
+            no_block = True
         if (not no_block and self.statuses.has(actor_uid, "次元锋刃")
                 and base_job(t.spec.get("job")) in ("神速", "神攻")):
             no_block = True                      # [次元锋刃]：攻击神速、神攻精灵时不会触发格挡（御界次元·龙尊 6645）
@@ -1866,7 +1892,8 @@ class Engine(object):
             # [虚构灵力]：受到致命伤害前获得 200 万点灵盾值（奈非利塔 7403；每次致命都触发，次数待验证）
             self.add_shield(t.uid, 2000000, "虚构灵力")
         absorbed = min(t.shield, dealt)
-        t.shield -= absorbed
+        if absorbed:
+            self.lose_shield(t.uid, absorbed, source)
         if absorbed and t.shield <= 0:
             # 「自身灵盾值归0时移除」的状态（状态参数 until_shield_zero；奈非利塔 7403 的[集中·全体]）
             for status in list(self.statuses.all(t.uid)):
@@ -1905,6 +1932,10 @@ class Engine(object):
                 self._emit({"type": "复生", "unit": t.uid, "hp": t.hp, "source": "气运纵横"})
                 return
         t.alive = False
+        for status in list(self.statuses.all(t.uid)):
+            # 「（下1次死亡后解除）」的状态（[断业标记] 7257）：死亡即移除，之后复活也不再有
+            if (status.params or {}).get("remove_on_death"):
+                self.remove_status_instance(t.uid, status, "死亡解除")
         self.queue.remove(t.uid)
         self._emit({"type": "死亡", "unit": t.uid, "by": a.uid})
         self.fire("击杀", actor=a, target=t)
@@ -1952,6 +1983,10 @@ class Engine(object):
             self.add_shared_status_holder(status.shared_key, uid)
         entry_id = "词条:" + status.name
         entry = self.plugin_registry.get(entry_id)
+        if entry is None and status.name.endswith("·计时"):
+            # 「<名>·计时」是独立计时实例：按前缀找它对应的词条插件（影月幽华 6989）并动态绑定到获得者
+            entry_id = "词条:" + status.name[:-len("·计时")]
+            entry = self.plugin_registry.get(entry_id)
         if outcome != "immune" and entry is not None and entry.get("activate_on_gain") and not any(
                 plugin["id"] == entry_id and owner_uid == uid
                 for plugin, _team, owner_uid, _params in self.bindings):
@@ -2073,6 +2108,28 @@ class Engine(object):
             return
         u.shield += value
         self._emit({"type": "灵盾", "unit": uid, "value": value, "after": u.shield, "source": source})
+
+    def lose_shield(self, uid, value, source):
+        """减少灵盾值并触发「灵盾减少」时机（[钥启神光]按累计减少量结算）。
+
+        「累计减少灵盾值」由[钥启神光]的词条插件在持有该状态时累加（原词条写明「没有次数时不累计」），
+        引擎只负责发事件，不在这里重复计数（待验证）。
+        """
+        u = self.units[uid]
+        amount = min(max(0, value), max(0, u.shield))
+        if amount <= 0:
+            return 0
+        u.shield -= amount
+        # 用单独的「灵盾减少」事件：重放的灵盾对账只收集「灵盾」事件的获得值，不能被扣减事件污染
+        self._emit({"type": "灵盾减少", "unit": uid, "amount": amount, "after": u.shield, "source": source})
+        self.fire("灵盾减少", target=u, event_shield_loss=amount)
+        return amount
+
+    def add_skill_multiplier(self, uid, kind, value, source):
+        """「超杀的攻击伤害倍率永久提升N%」（炎龙侠 7004 天命）：按技能类别累加每段倍率的永久加值。"""
+        self.add_counter(uid, "技能倍率提升·" + kind, value, source)
+        self._emit({"type": "效果", "effect": "提升技能倍率", "unit": uid, "kind": kind,
+                    "value": value, "source": source})
 
     def heal(self, uid, value, source, revive=False):
         u = self.units[uid]

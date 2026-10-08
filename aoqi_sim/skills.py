@@ -7,6 +7,8 @@ _ATTACK = re.compile(r"攻击(\d+)位精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤
 _ATTACK_ROW_COUNT = re.compile(r"攻击1横排(\d+)位精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
 # 「攻击1纵列精灵，造成150%攻击伤害」（茜茜 7156 超杀）：没有「合计」，每位各按该倍率结算
 _ATTACK_COLUMN = re.compile(r"攻击1纵列精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
+# 「攻击生命值最少的2位存活精灵，造成220%攻击伤害」（正理 6862 超杀）：没有「合计」，每位各按该倍率结算
+_ATTACK_LOWEST_HEALTH = re.compile(r"攻击生命值最少的(\d+)位存活精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
 # 「连续出手2次，攻击1位精灵，造成100%攻击伤害」（次元龙 6847 普攻）：
 # 同一次出手里对同一选目标规则执行 N 次攻击（出手前/出手结算后各只触发一次），见 Engine._execute 的 repeat
 _REPEAT_PREFIX = re.compile(r"^连续出手(\d+)次，")
@@ -117,7 +119,9 @@ def parse_skill(desc):
         total = _ATTACK_TOTAL.search(seg) if attack is None else None
         row_count = _ATTACK_ROW_COUNT.search(seg) if attack is None else None
         column = _ATTACK_COLUMN.search(seg) if attack is None else None
-        m = total or row_count or column or (_ATTACK.search(seg) if attack is None else None)
+        lowest_health = _ATTACK_LOWEST_HEALTH.search(seg) if attack is None else None
+        m = total or row_count or column or lowest_health or (
+            _ATTACK.search(seg) if attack is None else None)
         rule_attack = _TARGET_RULE_ATTACK.search(seg) if attack is None and m is None else None
         if m is None and rule_attack is None:
             clauses.append(seg)
@@ -159,6 +163,14 @@ def parse_skill(desc):
             damage_word = "攻击伤害" if column.group(2) else "伤害"
             match = column
             target_rule = {"kind": "纵列"}
+        elif lowest_health is not None:
+            # 「攻击生命值最少的N位存活精灵，造成X%攻击伤害」（正理 6862）：每位各按 X% 结算，按当前生命选人
+            count = int(lowest_health.group(1))
+            split_total = None
+            multiplier = float(lowest_health.group(2)) / 100
+            damage_word = "攻击伤害" if lowest_health.group(3) else "伤害"
+            match = lowest_health
+            target_rule = {"kind": "生命值最少"}
         elif total is not None:
             count = int(total.group(2) or total.group(3) or _AREA_COUNT[total.group(1)])
             split_total = float(total.group(4)) / 100
@@ -180,13 +192,15 @@ def parse_skill(desc):
                 phrase = "攻击1横排%s位精灵" % row_count.group(1)
             elif column is not None:
                 phrase = "攻击1纵列精灵"
+            elif lowest_health is not None:
+                phrase = "攻击生命值最少的%s位存活精灵" % lowest_health.group(1)
             else:
                 phrase = "攻击%s位精灵" % m.group(1)
         attack = {"count": count, "phrase": phrase,
                   "multiplier": multiplier, "damage_word": damage_word}
         if rule_attack is not None:
             attack["target_rule"] = target_rule
-        elif row_count is not None or column is not None:
+        elif row_count is not None or column is not None or lowest_health is not None:
             attack["target_rule"] = target_rule
         elif total is not None and total.group(1) == "1纵列":
             attack["target_rule"] = target_rule

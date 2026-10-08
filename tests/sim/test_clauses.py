@@ -336,27 +336,28 @@ def test_conditional_contract_forms_and_conjunction():
 def test_conditional_partial_translation_keeps_supported_branch():
     from aoqi_sim.clauses import translate_partial
 
-    clause = "出手前，若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[影月幽华]"
+    # 「幽月影华」是没有登记的状态名（D1 起 [影月幽华] 已建模，这里改用未登记名做占位）
+    clause = "出手前，若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[幽月影华]"
     p, rest = translate_partial(clause, "normal", "conditional.partial")
     assert len(p["triggers"]) == 1
-    assert rest == ["否则获得[影月幽华]"]
+    assert rest == ["否则获得[幽月影华]"]
     assert "部分翻译" in p["note"]
 
 
 def test_conditional_partial_translation_can_keep_either_branch():
     from aoqi_sim.clauses import translate_partial
 
-    clause = "出手前，若攻击神盾精灵，则获得[影月幽华]，否则获得[二段连击]"
+    clause = "出手前，若攻击神盾精灵，则获得[幽月影华]，否则获得[二段连击]"
     p, rest = translate_partial(clause, "normal", "conditional.partial")
     assert len(p["triggers"]) == 1
     assert p["triggers"][0]["if"]["target.base_job_not_in"] == ["神盾"]
-    assert rest == ["则获得[影月幽华]"]
-    both_unknown = "出手前，若攻击神盾精灵，则获得[影月幽华]，否则获得[未知状态]"
+    assert rest == ["则获得[幽月影华]"]
+    both_unknown = "出手前，若攻击神盾精灵，则获得[幽月影华]，否则获得[未知状态]"
     assert translate_partial(both_unknown, "normal", "conditional.partial") == (None, [both_unknown])
 
 
 def test_conditional_unknown_action_and_unknown_grammar_remain_untranslated():
-    assert tr("出手前，若自身有[龙尊权能]状态，则额外获得[影月幽华]") is None
+    assert tr("出手前，若自身有[龙尊权能]状态，则额外获得[幽月影华]") is None
     assert tr("出手前，若自身生命值高于目标，则获得[战意激增·450%]") is None
     assert tr("若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[二段连击]", "legend") is None
 

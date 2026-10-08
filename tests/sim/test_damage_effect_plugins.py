@@ -262,7 +262,11 @@ def test_position_clause_keeps_its_damage_status_in_a_slot_condition():
     clause = "第1个大回合开始时，根据自身的站位获得额外效果：\n第1或第2纵列：获得[受伤降低·30%]与600点[格挡之力]"
     plugin = translate(clause, "legend", "子句:7004:legend:2")
     assert plugin is not None
-    assert plugin["triggers"][0]["if"]["owner.slot_in"] == [0, 1, 3, 4, 6, 7]
+    # 纵列编号修正（用户 2026-10-08 确认）：第 1 纵列 = 纵深 0 = 格子 0/1/2，第 2 纵列 = 3/4/5
+    assert plugin["triggers"][0]["if"]["owner.slot_in"] == [0, 1, 2, 3, 4, 5]
+    # 「第2个大回合开始时，获得上述效果中未获得的选项」由同一插件的第 2 条触发器补上（互补的格子 6/7/8）
+    assert plugin["triggers"][1]["if"]["owner.slot_in"] == [6, 7, 8]
+    assert plugin["triggers"][1]["if"]["round.gte"] == 2
     load_plugin(plugin)
 
 

@@ -808,6 +808,73 @@ def _add_dora_dream_hero_skill(skill_id, units):
             unit["plugins"].append(item)
 
 
+# 灵初女娲英雄技 306643：「己阵使用神草、神无极精灵大于等于4位时触发：己阵获得3次[生灵赐福]」。
+# 神草 21、神无极 27（官方神属性编号，见 CLAUDE.md）；「己阵获得3次」是全阵共享的阵营资源池。
+WEAVER_HERO_SKILL = 306643
+WEAVER_HERO_ELEMENTS = ("21", "27")
+WEAVER_HERO_REQUIRED = 4
+WEAVER_CHARGES = 3
+WEAVER_POOL = "生灵赐福"
+WEAVER_FIXED_DAMAGE = 5000          # [生灵赐福]触发时给攻击者的[固伤提升·5000]（持续1次攻击）
+
+
+def _add_weaver_hero_skill(skill_id, units):
+    """阵型选择女娲英雄技 306643、且己阵上阵单位（不含契约）里神草+神无极合计 ≥ 4 位时：
+
+    己阵获得 3 次[生灵赐福]（用阵营资源表示全阵共享的次数池）。池由第一位上阵单位在开战时发放一次；
+    每个上阵单位各挂一条「攻击前」触发器：本次攻击目标在本完整回合内已受到攻击 ≥ 2 次时消耗 1 次，
+    令攻击者获得[固伤提升·5000]（持续1次攻击），并给攻击者挂一份[生灵赐福]标记状态——
+    女娲天命的「己阵精灵触发[生灵赐福]后…」按「获得状态后 + 事件状态名」接住这次触发（待验证）。
+    """
+    if skill_id != WEAVER_HERO_SKILL:
+        return
+    members = [unit for unit in units if unit.get("team") == 0 and unit.get("relation") is None]
+    if sum(1 for unit in members if str(unit.get("element")) in WEAVER_HERO_ELEMENTS) \
+            < WEAVER_HERO_REQUIRED:
+        return
+    text = "己阵使用神草、神无极精灵大于等于4位时触发：己阵获得3次[生灵赐福]"
+    for index, unit in enumerate(members):
+        plugins = []
+        if index == 0:
+            plugins.append({
+                "id": "英雄技:306643:生灵赐福池", "name": "女娲英雄技", "status": "待验证",
+                "source": {"kind": "英雄技", "skill_id": WEAVER_HERO_SKILL, "text": text},
+                "note": "开战给己阵发放 %d 次[生灵赐福]（阵营资源池，全阵共享）；只有第一位上阵单位发放一次"
+                        % WEAVER_CHARGES,
+                "triggers": [{"when": "开战", "target": "自身", "do": [
+                    {"effect": "改阵营资源", "resource": WEAVER_POOL, "value": WEAVER_CHARGES,
+                     "side": "己阵"}]}]})
+        plugins.append({
+            "id": "英雄技:306643:生灵赐福消耗", "name": "女娲英雄技", "status": "待验证",
+            "source": {"kind": "英雄技", "skill_id": WEAVER_HERO_SKILL, "text": text},
+            "note": "己阵任一精灵攻击前，若本次攻击目标在完整回合内受到攻击次数大于等于2次，"
+                    "消耗 1 次[生灵赐福]（阵营资源）令攻击者获得[固伤提升·%d]（持续1次攻击）；待验证"
+                    % WEAVER_FIXED_DAMAGE,
+            "triggers": [{"when": "攻击前",
+                          "if": {"actor.is_owner": True,
+                                 "team.resource_gte": {"name": WEAVER_POOL, "value": 1},
+                                 "target.attacked_round_gte": 2},
+                          "target": "自身", "do": [
+                              {"effect": "改阵营资源", "resource": WEAVER_POOL, "value": -1,
+                               "side": "己阵"},
+                              {"effect": "加状态", "name": "固伤提升", "tags": ["灵初", "正面"],
+                               "params": {"value": WEAVER_FIXED_DAMAGE},
+                               "duration": {"unit": "出手", "left": 1}},
+                              {"effect": "加状态", "name": WEAVER_POOL, "tags": ["灵初", "正面"],
+                               "charges": 1, "duration": {"unit": "受击", "left": 1}}]}]})
+        for plugin in plugins:
+            item = {"id": plugin["id"], "plugin": plugin}
+            if not any((existing.get("id") if isinstance(existing, dict) else existing) == plugin["id"]
+                       for existing in unit.setdefault("plugins", [])):
+                unit["plugins"].append(item)
+
+
+def _add_hero_skill_effects(skill_id, units):
+    """阵型代码选中的英雄技 → 需要额外发状态的英雄技效果（哆啦、女娲）。"""
+    _add_dora_dream_hero_skill(skill_id, units)
+    _add_weaver_hero_skill(skill_id, units)
+
+
 def _scene(scene):
     sc = copy.deepcopy(DEFAULT_SCENE)
     sc.update(scene or {})
@@ -1145,7 +1212,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     arena_adjust_sources = _arena_adjust_plugins(src, units, battle_scene, warnings, battle=battle)
     assembled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
     if formation_result is not None:
-        _add_dora_dream_hero_skill(formation_result["formation_code"].get("hero_skill"), units)
+        _add_hero_skill_effects(formation_result["formation_code"].get("hero_skill"), units)
     _infer_active_psychics(units, battle_scene, warnings)
     unmodeled = dict(assembled)
     if formation_result is not None:
@@ -1299,7 +1366,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             unit["element"] = _dictionary_element(src, unit.get("race_id"))
     arena_adjust_sources = _arena_adjust_plugins(src, units + enemy, battle_scene, warnings)
     assembled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
-    _add_dora_dream_hero_skill(formation_result["formation_code"].get("hero_skill"), units)
+    _add_hero_skill_effects(formation_result["formation_code"].get("hero_skill"), units)
     _infer_active_psychics(units + enemy, battle_scene, warnings)
     unmodeled = dict(assembled)
     _record_formation_unmodeled(unmodeled, formation_result["unmodeled"])

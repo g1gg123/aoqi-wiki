@@ -1,0 +1,21 @@
+{
+  "id": "词条:影月幽华",
+  "name": "影月幽华",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "影月幽华"},
+  "activate_on_gain": true,
+  "note": "持有者身上按「影月幽华·计时」的独立计时实例逐份结算（超杀与天命各挂一份；「重复获得[影月幽华]时效果可叠加」= 每份各自结算）：每个敌阵完整回合结束后，每份各判一次——持有者拥有非全阵共享的[免疫]，或[格挡之力]大于等于600点时，降低敌阵4点通灵之魂（「或」只结算一次）；然后该份倒计时 1。待验证。",
+  "triggers": [
+    {"when": "完整回合结束后",
+     "if": {"event.side": "敌阵", "owner.alive": true, "owner.status": "影月幽华·计时"},
+     "target": "自身",
+     "do": [
+       {"effect": "独立计时触发", "name": "影月幽华·计时", "turns": 1,
+        "effects": [
+          {"effect": "条件执行", "if": {"owner.status_unshared": "免疫"},
+           "effects": [{"effect": "改阵营资源", "resource": "通灵之魂", "value": -4, "side": "敌阵"}],
+           "otherwise": [
+             {"effect": "条件执行", "if": {"owner.counter_gte": {"name": "格挡之力", "value": 600}},
+              "effects": [{"effect": "改阵营资源", "resource": "通灵之魂", "value": -4, "side": "敌阵"}]}]}]}]}
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "id": "词条:焚烬封魔",
+  "name": "焚烬封魔",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "焚烬封魔"},
+  "activate_on_gain": true,
+  "note": "持有者每次出手前：若持有[焚烬封魔]，把本次出手的攻击倍率降低至100%（原倍率不高于100%时降低量为0），把降低掉的倍率百分数记进「焚烬降低倍率」，并用「焚烬本次出手」标记这次出手已经检查过。攻击后（每个受击目标的受击结算时）按降低量结算「降低量%双攻最大值的毁灭伤害」；整次出手结算后移除[焚烬封魔]并清标记（「1次攻击」按一次出手理解，多目标出手每个目标都结算，待验证）。持续「1次攻击」= 由本词条在攻击后移除；发放给自身时（炎龙侠超杀「焚烬封魔矢」）由发放它的子句补一条同效果触发器，作用于这次超杀本身（两条用「焚烬本次出手」标记互斥）。官方说明写「攻击前」，引擎在「出手前」就把倍率封顶，本次出手每段都用降低后的倍率结算（待验证）。",
+  "triggers": [
+    {"when": "出手前",
+     "if": {"actor.is_owner": true, "owner.status": "焚烬封魔",
+            "owner.counter_lt": {"name": "焚烬本次出手", "value": 1}},
+     "target": "自身",
+     "do": [
+       {"effect": "改计数", "name": "焚烬降低倍率", "value": 0, "set": true},
+       {"effect": "倍率封顶", "cap": 1.0, "counter": "焚烬降低倍率"},
+       {"effect": "改计数", "name": "焚烬本次出手", "value": 1, "set": true}]},
+    {"when": "受击后",
+     "if": {"actor.is_owner": true, "owner.status": "焚烬封魔",
+            "owner.counter_gte": {"name": "焚烬本次出手", "value": 1}},
+     "target": "目标",
+     "do": [
+       {"effect": "条件执行",
+        "if": {"owner.counter_gte": {"name": "焚烬降低倍率", "value": 1}},
+        "effects": [
+          {"effect": "毁灭伤害", "rate": 0,
+           "value_from_counter": {"name": "焚烬降低倍率", "factor": 0.01, "field": "rate"}}]}]},
+    {"when": "出手结算后",
+     "if": {"actor.is_owner": true, "owner.status": "焚烬封魔",
+            "owner.counter_gte": {"name": "焚烬本次出手", "value": 1}},
+     "target": "自身",
+     "do": [
+       {"effect": "移除状态", "name": "焚烬封魔"},
+       {"effect": "改计数", "name": "焚烬本次出手", "value": 0, "set": true}]}
+  ]
+}
