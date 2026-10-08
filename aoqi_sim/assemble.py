@@ -88,12 +88,6 @@ ENTRY_ON_GAIN_STATUSES = frozenset(("色彩同调", "同调灵力", "执辉圣�
                                     "最速之矛", "奇迹天穹", "圣火助力", "奥秘灵力", "冥翼诅咒",
                                     "天虹幻渊", "爱侣", "杀神戮魂", "凛冬灵力",
                                     "暴击乏力", "惊霆雷涌", "命运之轮", "奥秘灵力", "群星闪避"))
-# 官方原文「出手后，A；若X，则B」被分号拆开后，后半句没有时机头；这里登记的句子明确属于「出手后」
-# （专用状态第 2 批 C2：力量 7337、夕 7410）。其余无时机条件句保持原有的出手前时机，翻译结果不变。
-AFTER_ATTACK_CONTINUATIONS = frozenset((
-    "若自身拥有[竞技专精]状态，则额外获得2次[圣火助力]",
-    "若己阵没有拥有[集中]的存活精灵，则获得[集中·全体]（持续2个敌阵完整回合）",
-))
 # 独立计时状态的名后缀（「前N个大回合各挂一份」用）：挂插件时按前缀找词条
 ENTRY_TIMER_SUFFIX = "·计时"
 
@@ -369,10 +363,10 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 translation_clause = tier_header[kind] + "\n" + c.strip()
             else:
                 tier_header[kind] = None
-            if (translation_clause is None and c in AFTER_ATTACK_CONTINUATIONS and n > 1
+            if (translation_clause is None and c.startswith("若") and n > 1
                     and (unit["skills"][kind].get("clauses") or [])[n - 2].startswith("出手后，")):
-                # 官方原文「出手后，A；若X，则B」：分号后的条件句仍属于「出手后」，补回时机头再翻译。
-                # 只对登记过的句子这样处理（其余无时机的「若…则…」仍按原有的出手前时机，翻译结果不变）
+                # 官方原文「出手后，A；若X，则B」：分号后没有时机头的条件句仍属于「出手后」，补回时机头再翻译
+                # （用户 2026-10-08 确认统一按出手后处理）
                 translation_clause = "出手后，" + c
             skill = unit["skills"][kind]
             # 战斗输入的技能条目带顶层 multiplier；覆盖统计直接用 parse_skill 结果，倍率在 attack 下

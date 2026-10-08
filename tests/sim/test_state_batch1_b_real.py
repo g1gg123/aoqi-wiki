@@ -160,3 +160,14 @@ def test_real_text_plugins_are_valid(race):
     for item in inline:
         load_plugin(item["plugin"])
     assert REAL_TEXTS[race]["legend"]
+
+
+def test_real_hermit_semicolon_condition_continues_after_attack():
+    """「出手后，A；若X，则B」：分号后无时机头的条件句沿用「出手后」（用户 2026-10-08 确认统一处理）。"""
+    unit = real_unit(7411)
+    attach_real(unit, 7411, ENTRY_PLUGINS)
+    inline = [item["plugin"] for item in unit["plugins"]
+              if isinstance(item, dict) and "plugin" in item
+              and item["plugin"]["source"]["text"].startswith("若自身拥有[竞技专精]状态，则额外令己阵")]
+    assert len(inline) == 1
+    assert {trigger["when"] for trigger in inline[0]["triggers"]} == {"出手结算后"}
