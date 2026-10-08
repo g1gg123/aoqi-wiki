@@ -1,0 +1,36 @@
+{
+  "id": "词条:命运领域·劫",
+  "name": "命运领域·劫",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "命运领域·劫"},
+  "activate_on_gain": true,
+  "note": "己阵完整回合结束后，持有者存活时获得 8% 暴击率（永久累加）与 22 点抵抗之力；若己阵累计通灵次数 ≤ 敌阵且 > 0，额外获得 1 点[劫变之力]与自身 10% 基础生命值上限的灵盾值。持有者出手结算后[劫变之力] ≥ 3 时消耗 3 点获得[连携]与[回气储备]。「累计通灵次数」沿用引擎累计消耗的通灵之魂（psychic_total）。均待验证。",
+  "triggers": [
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.alive": true,
+                                      "owner.status": "命运领域·劫"},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "暴击率提升", "tags": ["灵初", "正面"],
+        "params": {"value": 0.08}}
+     ]},
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.alive": true,
+                                      "owner.status": "命运领域·劫"},
+     "target": "自身", "do": [
+       {"effect": "加力量", "kind": "抵抗之力", "value": 22}
+     ]},
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.alive": true,
+                                      "owner.status": "命运领域·劫",
+                                      "team.psychic_count_lte_enemy": true},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "劫变之力", "tags": ["灵初", "正面"], "stacks": 1},
+       {"effect": "加灵盾", "base_hp_rate": 0.1, "base": "owner"}
+     ]},
+    {"when": "出手结算后", "if": {"actor.is_owner": true,
+                                  "owner.status_stacks_gte": {"name": "劫变之力", "stacks": 3}},
+     "target": "自身", "do": [
+       {"effect": "消耗状态", "name": "劫变之力", "n": 3},
+       {"effect": "额外出手", "kind": "连携"},
+       {"effect": "加状态", "name": "回气储备", "tags": ["灵初", "正面"], "charges": 1,
+        "max_stacks": 1}
+     ]}
+  ]
+}

@@ -15,7 +15,7 @@ from .initial import BASE_VIGOUR
 from .jobs import base_job
 from .model import CONTRACT_KINDS, STATS, InputError, normalize_input
 from .mods import LATE_ZONES, ULTIMATE_COUNTER, status_mods, status_zone_mods, when_ok
-from .plugins import ROUND_SKILL_COUNTER, TRANSFORM_STATUS, load_plugin, matches, select
+from .plugins import ATTACKED_COUNTER, ROUND_SKILL_COUNTER, TRANSFORM_STATUS, load_plugin, matches, select
 from .rules import RULE_STATUS, merge_rules
 from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
@@ -27,6 +27,8 @@ from .status import (WIDE_ATTACK_STATUS, Status, StatusBook, is_no_action_status
 REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「连续出手」带上原技能类别，如 连续出手:ultimate
 MAX_EVENTS = 20000
 MAX_DEPTH = 30
+# [血冠之力]首次达到 3 点给国王的选目标覆盖（持续 1 个完整回合）：按默认目标的横排打纵深最大的 1 位
+ROW_LAST_STATUS = "末位追击"
 SHENSHEN_SHIELD = 1000000
 SHENSHEN_ROUND_LIMIT = 5
 SHENSHEN_ROUND_COUNTER = "噬神灵界本回合次数"
@@ -255,9 +257,11 @@ class Engine(object):
         """有通灵技规则（spec["psychic"]）的单位绑定通用通灵管理器，按 (格子, uid) 顺序。
 
         阵营的生效通灵技已知（scene.active_psychic）时只绑定这一位：未选中的通灵师不收魂、不通灵
-        （试用 2026-10-07 B1/B2：法纳斯 + 伏妖，只有选中的一方通灵）。未知时全部绑定。"""
+        （试用 2026-10-07 B1/B2：法纳斯 + 伏妖，只有选中的一方通灵）。未知时全部绑定。
+        绑定的 uid 记在 bound_psychics 里，供「己阵/敌阵生效通灵师」这类选择器使用。"""
         active = (self.input.get("scene") or {}).get("active_psychic") or {}
         out = []
+        self.bound_psychics = {0: [], 1: []}
         for spec in sorted(self.input["units"], key=lambda s: (s["slot"], s["uid"])):
             chosen = active.get(str(spec.get("team")))
             if spec.get("psychic") and chosen is not None and _int_or_none(spec["psychic"].get("skill_id")) != chosen:
@@ -266,6 +270,7 @@ class Engine(object):
                 api = HandlerAPI(self, spec["uid"])
                 psychic_runtime.register(api, spec["psychic"])
                 out.append(api)
+                self.bound_psychics[spec["team"]].append(spec["uid"])
         return out
 
     def trigger_psychic(self, team, uid, source, consumed=None):
@@ -506,11 +511,13 @@ class Engine(object):
         self.turn_actors[side].clear()
 
     def begin_turn(self, side, uid=None):
-        """一方完整回合开始前：只在从对方切换到这一方时消耗闪避灵力（己阵连续的完整回合，含额外完整回合、
+        """一方完整回合开始前：先触发「完整回合开始」时机（[命运渺远]解除计数用它递减），
+        再只在从对方切换到这一方时消耗闪避灵力（己阵连续的完整回合，含额外完整回合、
         契约精灵的回合，不再重复扣）；为零时不生成无意义的资源事件。
 
         依据：以战报玩家层 buff 200141「通用-闪避灵力」挂上/移除时刻为准，试用 trial-28～31 七场里
         「换边才扣」6 场 0 处不符、1 场 5 处；「每个常规完整回合都扣」在无契约版一场 46 处不符。"""
+        self.fire("完整回合开始", event_team=side)
         if side == self.last_turn_side:
             return
         self.last_turn_side = side
@@ -576,6 +583,15 @@ class Engine(object):
         """一次出手的所有段结算后，按目标消耗「受到攻击」共享次数并递减时长。"""
         self._consume_shared_statuses(uid, "受到攻击", preserve=preserve)
         self._tick(uid, "受到攻击", preserve=preserve)
+
+    def _mark_attacked(self, uid):
+        """标记该单位受到过一次直接攻击（含被闪避、被免疫的段）；只记第一次。
+
+        「己阵精灵受到攻击后」与「己阵已受到攻击的精灵」都按这个标记选人（国王 6906 的[血冠之力]）。
+        """
+        if self.unit_counters[(uid, ATTACKED_COUNTER)] > 0:
+            return
+        self.add_counter(uid, ATTACKED_COUNTER, 1, "受击")
 
     def _preserve_received_attack_status(self, uid, name, preserve):
         if not self.execute_preserve_status_stack:
@@ -693,6 +709,12 @@ class Engine(object):
                     focus[uid] = scope if scope in ("横向", "纵向") else "全体"
         hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
         target_rule = skill.get("target_rule")
+        overridden = False
+        if self.statuses.get(u.uid, ROW_LAST_STATUS) is not None:
+            # [血冠之力]首次达到 3 点给国王的「优先攻击同横排最后1位精灵」（持续 1 个完整回合）：
+            # 覆盖技能原有的选目标规则，按默认目标的横排取纵深最大的 1 位（rules/target 的「横排最后」）。
+            target_rule = {"kind": "横排最后"}
+            overridden = True
         if target_rule:
             power, restrained = {}, set()
             for uid, slot in enemies:
@@ -704,7 +726,7 @@ class Engine(object):
             tuid = pick_by_rule(target_rule, u.slot, enemies, focus, hidden, power, restrained)
             if tuid is not None:
                 return tuid
-            if report:
+            if report and not overridden:
                 self.unsupported("技能 %s 的选目标规则需要极限战斗力，按默认规则选目标" % skill["id"],
                                  "技能 %s" % skill["id"])
         return pick_with_status(u.slot, enemies, focus, hidden)
@@ -1463,6 +1485,7 @@ class Engine(object):
             return None
         if self.execute_target_stack:
             self.execute_target_stack[-1].add(target_uid)
+        self._mark_attacked(target_uid)
         power = self.statuses.has(actor_uid, "终湮灵力")
         immune = False
         if multiplier is not None:
@@ -1532,6 +1555,7 @@ class Engine(object):
             self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
             self.fire("受击后", actor=a, target=t, event_damage=0, event_hit=event_hit,
                       event_hp_loss=max(0, hp_before - t.hp))
+            self.fire("闪避后", actor=a, target=t)
             self._check_end()
             return 0
         if multiplier is not None and self.restraint_coef(a, t, report=False, raw=True) > 1:
@@ -1894,6 +1918,19 @@ class Engine(object):
         if self.statuses.consume(uid, name, n):
             self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
 
+    def reduce_status_stacks(self, uid, name, n, source):
+        """按层数递减状态（没有「可触发次数」的计数状态用它）；层数减到 0 时整份移除。"""
+        status = self.statuses.get(uid, name)
+        if status is None:
+            return False
+        status.stacks -= n
+        if status.stacks <= 0:
+            self.remove_status_source(uid, name, status.source, source)
+        else:
+            self._emit({"type": "效果", "effect": "减层", "unit": uid, "name": name,
+                        "stacks": status.stacks, "source": source})
+        return True
+
     def remove_status(self, uid, name, source):
         shared_keys = {status.shared_key for status in self.statuses.get_all(uid, name)
                        if status.shared_key is not None}
@@ -1936,6 +1973,11 @@ class Engine(object):
         """一个阵营整场累计的出手次数（含额外出手，从开战算）。"""
         return sum(value for (uid, name), value in self.unit_counters.items()
                    if name == "本场出手次数" and uid in self.units and self.units[uid].team == team)
+
+    def team_psychic_count(self, team):
+        """一个阵营整场累计的通灵次数（各通灵师的「通灵次数」计数相加；不是消耗的魂数）。"""
+        return sum(value for (uid, name), value in self.unit_counters.items()
+                   if name == "通灵次数" and uid in self.units and self.units[uid].team == team)
 
     def add_counter(self, uid, name, delta, source, cap=None):
         before = self.unit_counters[(uid, name)]
@@ -2181,7 +2223,8 @@ class Engine(object):
                                         limit.get("group_mode") == "same_event" else None)
                     if same_event_group is not None and same_event_group in same_event_groups:
                         pass
-                    elif not self._take_limit(bi, ti, limit, actor.uid if actor is not None else None):
+                    elif not self._take_limit(bi, ti, limit, actor.uid if actor is not None else None,
+                                              target.uid if target is not None else None):
                         continue
                     elif same_event_group is not None:
                         same_event_groups.add(same_event_group)
@@ -2196,6 +2239,7 @@ class Engine(object):
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
                        "event_team": event_team, "params": {}, "round": self.round,
                        "skill_id": self.current_skill_id, "psychic_consumed": event_psychic,
+                       "event_status": event_status,
                        "event_damage": event_damage, "event_hit": event_hit, "event_hp_loss": event_hp_loss,
                        "event_shield_loss": event_shield_loss}
                 for fn, when_dead in list(api.callbacks.get(timing, ())):
@@ -2205,23 +2249,22 @@ class Engine(object):
         finally:
             self.depth -= 1
 
-    def _take_limit(self, bi, ti, limit, actor_uid=None):
+    def _take_limit(self, bi, ti, limit, actor_uid=None, target_uid=None):
         if limit is None:
             return True
         slot = ("group", limit["group"]) if limit.get("group") else ti   # 同组触发器共用计数
-        actor_key = ("actor", actor_uid) if limit.get("per_actor") else None
+        # per_actor 按事件行动者分开计数；per_target 按事件目标分开计数（「每位精灵仅触发1次」）
+        extra = tuple(k for k in (
+            ("actor", actor_uid) if limit.get("per_actor") else None,
+            ("target", target_uid) if limit.get("per_target") else None) if k is not None)
         caps = []
         if "per_battle" in limit:
-            key = (bi, slot, "battle") + ((actor_key,) if actor_key is not None else ())
-            caps.append((key, limit["per_battle"]))
+            caps.append(((bi, slot, "battle") + extra, limit["per_battle"]))
         if "per_round" in limit:
-            key = (bi, slot, "round", self.round) + ((actor_key,) if actor_key is not None else ())
-            caps.append((key, limit["per_round"]))
+            caps.append(((bi, slot, "round", self.round) + extra, limit["per_round"]))
         if "per_turn" in limit:
             team = self.bindings[bi][1]
-            key = (bi, slot, "turn", team, self.queue.turns[team]) + (
-                (actor_key,) if actor_key is not None else ())
-            caps.append((key, limit["per_turn"]))
+            caps.append(((bi, slot, "turn", team, self.queue.turns[team]) + extra, limit["per_turn"]))
         if any(self.counters[key] >= cap for key, cap in caps):
             return False
         for key, _ in caps:

@@ -1,0 +1,27 @@
+{
+  "id": "词条:铁驭征伐",
+  "name": "铁驭征伐",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "铁驭征伐"},
+  "activate_on_gain": true,
+  "note": "己阵完整回合结束时：自身格挡之力 ≥ 400 时先记一分「本轮已结算」标记并消耗自身 400 点，再令敌阵格挡之力最多的 2 位各减少 400 点；不足 400 时改为自身获得 400 点。分支用「持续1个完整回合」的标记状态保存，避免扣点后条件被重新判定成「不足400」。待验证。",
+  "triggers": [
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.status": "铁驭征伐",
+                                      "owner.counter_gte": {"name": "格挡之力", "value": 400},
+                                      "owner.no_status": "铁驭本轮已结算"},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "铁驭本轮已结算", "tags": ["正面"], "max_stacks": 1,
+        "duration": {"unit": "完整回合", "left": 1}},
+       {"effect": "改计数", "name": "格挡之力", "value": -400}
+     ]},
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.status": "铁驭本轮已结算"},
+     "target": "敌阵格挡之力最多2位", "do": [
+       {"effect": "改计数", "name": "格挡之力", "value": -400}
+     ]},
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.status": "铁驭征伐",
+                                      "owner.no_status": "铁驭本轮已结算"},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "格挡之力", "value": 400}
+     ]}
+  ]
+}

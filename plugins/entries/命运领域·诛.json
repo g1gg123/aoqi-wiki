@@ -1,0 +1,19 @@
+{
+  "id": "词条:命运领域·诛",
+  "name": "命运领域·诛",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "命运领域·诛"},
+  "activate_on_gain": true,
+  "note": "获得领域时持有者获得 1 点[诛命之力]；敌阵单位死亡后持有者再获得 1 点（每个敌方单位每个大回合只算 1 次）。[诛命之力]达到 3 点后的消耗由 plugins/entries/诛命之力.json 结算。均待验证。",
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "命运领域·诛", "target.is_owner": true},
+     "target": "自身", "do": [
+       {"effect": "加状态", "name": "诛命之力", "tags": ["灵初", "正面"], "stacks": 1}
+     ]},
+    {"when": "首次死亡", "if": {"owner.status": "命运领域·诛", "owner.alive": true,
+                                "target.side": "敌阵"},
+     "target": "自身", "limit": {"per_round": 1, "per_target": true}, "do": [
+       {"effect": "加状态", "name": "诛命之力", "tags": ["灵初", "正面"], "stacks": 1}
+     ]}
+  ]
+}

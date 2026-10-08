@@ -1,0 +1,25 @@
+{
+  "id": "词条:诛命之力",
+  "name": "诛命之力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "诛命之力"},
+  "activate_on_gain": true,
+  "note": "获得点数时，若持有者存活且点数 ≥ 3，消耗 3 点：己阵生效通灵师获得[命运骤临]（立刻通灵），敌阵生效通灵师获得[命运渺远]（2 个完整回合后的下 1 个完整回合开始时解除）。先发两个控制状态、最后消耗点数，避免扣点后条件不再成立。待验证。",
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "诛命之力", "owner.alive": true,
+                                  "owner.status_stacks_gte": {"name": "诛命之力", "stacks": 3}},
+     "target": "己阵生效通灵师", "do": [
+       {"effect": "通灵控制状态", "name": "命运骤临"}
+     ]},
+    {"when": "获得状态后", "if": {"event.status": "诛命之力", "owner.alive": true,
+                                  "owner.status_stacks_gte": {"name": "诛命之力", "stacks": 3}},
+     "target": "敌阵生效通灵师", "do": [
+       {"effect": "通灵控制状态", "name": "命运渺远", "turns": 2}
+     ]},
+    {"when": "获得状态后", "if": {"event.status": "诛命之力", "owner.alive": true,
+                                  "owner.status_stacks_gte": {"name": "诛命之力", "stacks": 3}},
+     "target": "自身", "do": [
+       {"effect": "消耗状态", "name": "诛命之力", "n": 3}
+     ]}
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "id": "词条:强化消除",
+  "name": "强化消除",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "强化消除"},
+  "activate_on_gain": true,
+  "note": "获得时立即移除自身一份[受伤降低·10%]，没有则移除一份[伤害提升·25%]，都没有则无效果；只认这两个精确数值，不同来源同值时取最早获得的（待验证）。",
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "强化消除", "target.is_owner": true},
+     "target": "自身", "do": [
+       {"effect": "按顺序移除状态", "options": [
+         {"name": "受伤降低", "value": 0.1},
+         {"name": "伤害提升", "value": 0.25}
+       ]}
+     ]}
+  ]
+}

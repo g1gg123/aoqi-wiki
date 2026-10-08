@@ -1,0 +1,26 @@
+{
+  "id": "词条:血冠之力",
+  "name": "血冠之力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "血冠之力"},
+  "activate_on_gain": true,
+  "note": "点数按状态层数保存（己阵每位精灵首次受到攻击后各加 1 点）。首次达到 3 点：获得[末位追击]（选目标覆盖「优先攻击同横排最后1位精灵」，持续 1 个完整回合）；首次达到 5 点：己阵已受到攻击的存活精灵永久获得[固伤提升·2000]（各自消耗 100 点强化之力，不足则失效）。两个档位整场各只结算一次。均待验证。",
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "血冠之力",
+                                  "owner.status_stacks_gte": {"name": "血冠之力", "stacks": 3},
+                                  "owner.counter_lt": {"name": "血冠三层已结算", "value": 1}},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "血冠三层已结算", "value": 1},
+       {"effect": "加状态", "name": "末位追击", "tags": ["灵初", "正面"], "max_stacks": 1,
+        "duration": {"unit": "完整回合", "left": 1}}
+     ]},
+    {"when": "获得状态后", "if": {"event.status": "血冠之力",
+                                  "owner.status_stacks_gte": {"name": "血冠之力", "stacks": 5},
+                                  "owner.counter_lt": {"name": "血冠五层已结算", "value": 1}},
+     "target": "己阵已受到攻击的存活单位", "do": [
+       {"effect": "改计数", "name": "血冠五层已结算", "value": 1},
+       {"effect": "加状态", "name": "固伤提升", "tags": ["灵初", "正面"],
+        "params": {"value": 2000}, "cost": {"kind": "强化之力", "value": 100}}
+     ]}
+  ]
+}

@@ -3,13 +3,18 @@
   "name": "月相轮转",
   "status": "待验证",
   "source": {"kind": "官方词条", "name": "月相轮转"},
-  "note": "实现目标已有受伤降低或伤害提升时自身获得伤害提升10%；目标获得强化消除部分未建模",
+  "activate_on_gain": true,
+  "note": "攻击前（每段每个目标各一次）：目标有[受伤降低]或[伤害提升]时，令自身获得[伤害提升·10%]（永久，同源叠加），并令目标获得[强化消除]（目标可消耗88点[抵抗之力]令该效果无效）。自身的伤害提升排在前面结算，避免[强化消除]先移走目标状态后条件不再成立。不按持有者状态名限定，挂上本词条的精灵即视为拥有[月相轮转]。均待验证。",
   "triggers": [
-    {"when": "出手前", "if": {"actor.is_owner": true,
-                                "target.status_in": ["受伤降低", "伤害提升"]},
+    {"when": "攻击前", "if": {"actor.is_owner": true, "target.status_in": ["受伤降低", "伤害提升"]},
      "target": "自身", "do": [
-      {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"], "max_stacks": 1,
-       "params": {"value": 0.1}}
-    ]}
+       {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"],
+        "params": {"value": 0.1}}
+     ]},
+    {"when": "攻击前", "if": {"actor.is_owner": true, "target.status_in": ["受伤降低", "伤害提升"]},
+     "target": "目标", "do": [
+       {"effect": "加状态", "name": "强化消除", "tags": ["灵初", "负面"], "max_stacks": 1,
+        "cost": {"kind": "抵抗之力", "value": 88}}
+     ]}
   ]
 }

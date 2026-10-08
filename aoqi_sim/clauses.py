@@ -289,6 +289,18 @@ _STATUSES = {
     "危机信号": (("灵初", "正面"), None, None),
     # 「前N个大回合各挂一份、持续N个完整回合」的写法用的独立计时状态（元素极 7396）
     "无极灵力·计时": (("灵初", "正面"), None, None),
+    # 本批（B）新增的专用状态：效果由 plugins/entries 或精灵插件实现，这里只登记名称与参数写法
+    "魔术变幻": (("灵初", "正面"), None, None),
+    "月相轮转": (("灵初", "正面"), None, None),
+    "强化消除": (("灵初", "负面"), None, None),
+    "铁驭征伐": (("灵初", "正面"), None, None),
+    "孤灯寻秘": (("灵初", "正面"), None, None),
+    "血冠之力": (("灵初", "正面"), None, None),
+    "信仰之力": (("灵初", "正面"), None, None),
+    "命运领域·空": (("灵初", "正面"), None, None),
+    "命运领域·诛": (("灵初", "正面"), None, None),
+    "命运领域·降": (("灵初", "正面"), None, None),
+    "命运领域·劫": (("灵初", "正面"), None, None),
 }
 # 这些词条状态本身永久（原句的持续时间只修饰同句的其他状态，白骑士 7188 的[净邪断魄]）
 PERMANENT_ENTRY_STATUSES = frozenset(("净邪断魄",))
@@ -319,6 +331,8 @@ _BLOCK_POWER_FORMULA = re.compile(r"^x等于目标持有的\[格挡之力\]乘�
 _PERMANENT = "永久"
 # 上一次 _segment 的宾语是否写了「存活的…」（只有 1 位持有者时按「持有者存活」条件处理）
 _SEGMENT_ALIVE_OWNER = False
+# 天命无时机条件句里承接前半段「进入战斗时」的动作写法（四只我自不休的[命运领域]）
+_IMPLICIT_OPEN_EXTRA = re.compile(r"^额外获得\[[^\]]+\]$")
 _STRENGTHEN_ANY = re.compile(r"需消耗(?:目标)?(\d+)点\[强化之力\]，否则失效")
 _STRENGTHEN_UPGRADE = re.compile(r"可消耗(\d+)点\[强化之力\]强化至永久生效")
 _RESIST = re.compile(r"^目标可消耗(\d+)点\[抵抗之力\]令该效果无效$")
@@ -804,6 +818,10 @@ def _object(obj, selector, notes, raw=None):
     if m:
         charges, name, arg = (int(m.group(1)) if m.group(1) else None), m.group(3), m.group(4)
         stacks = charges if m.group(2) == "层" else None
+        full = name if arg is None else "%s·%s" % (name, arg)
+        if arg is not None and name not in _STATUSES and full in _STATUSES:
+            # 状态名自身带「·」的（[命运领域·空]）：整名匹配状态表，不拆成「名·参数」
+            name, arg = full, None
         if name in ("焚寂之力", "曼陀罗尖啸"):
             if arg is not None or any(kind not in ("limit", "duration") for kind, _ in notes):
                 raise _Reject(name)
@@ -877,6 +895,11 @@ def _object(obj, selector, notes, raw=None):
                                  for kind, value in non_limit))
     if non_limit and not shield_supplement and not block_power_shield:
         raise _Reject("说明不适用于 %s" % obj)
+    attack_up = re.match(r"^双攻提升(\d+(?:\.\d+)?)(万?)点$", obj)
+    if attack_up is not None:
+        # 「获得双攻提升20万点」：开战后加到双攻战斗属性上，不改面板（隐士 7411）
+        value = float(attack_up.group(1)) * (10000 if attack_up.group(2) else 1)
+        return {"effect": "属性加成", "stat": "双攻", "value": int(value), "mode": "flat"}
     m = re.match(r"^(\d+)点\[格挡之力\]$", obj)
     if m:
         return {"effect": "改计数", "name": "格挡之力", "value": int(m.group(1))}
@@ -1984,17 +2007,31 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
         separator = _find_top_separator(text, "，则")
         if separator is not None:
             condition = text[1:separator].strip()
+            action = text[separator + len("，则"):].strip()
             try:
                 true_if, _ = _conditional_conditions(condition)
             except _Reject:
-                true_if = {}
-            if set(true_if) & {"team.same_god_element_gte", "team.god_elements_each_and_max_lte"}:
-                action = text[separator + len("，则"):].strip()
-                triggers = _conditional_action(action, "开战", true_if, leftovers)
-                return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
-                        "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
-                        "note": "无时机的天命条件按进入战斗时翻译",
-                        "triggers": triggers}
+                true_if = None
+            if true_if:
+                if set(true_if) & {"team.same_god_element_gte", "team.god_elements_each_and_max_lte"}:
+                    triggers = _conditional_action(action, "开战", true_if, leftovers)
+                    return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+                            "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+                            "note": "无时机的天命条件按进入战斗时翻译",
+                            "triggers": triggers}
+                if _IMPLICIT_OPEN_EXTRA.match(action):
+                    # 「若<条件>，则额外获得[X]」：整条天命句没有自己的时机，「额外」承接同句前半段的
+                    # 「进入战斗时」（如「进入战斗时，获得[气运纵横]；若自身有[龙尊权能]状态，则额外获得[命运领域·空]」）。
+                    # 没有「额外」二字、时机不明确的条件句按原规则不翻译。
+                    try:
+                        triggers = _conditional_action(action, "开战", true_if, leftovers)
+                    except _Reject:
+                        triggers = []
+                    if triggers:
+                        return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+                                "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+                                "note": "无时机的天命条件按进入战斗时翻译",
+                                "triggers": triggers}
     if source == "legend" and text in (
             "攻击逆属性克制的目标时，伤害不会减少", "攻击非属性克制的目标伤害不会减少"):
         effect = _status_effect("逆克制不减伤", None, None, (), "自身")

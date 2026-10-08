@@ -1,0 +1,32 @@
+{
+  "id": "精灵:6933:女仆助力",
+  "name": "灵初伊丽莎白·女仆助力",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "进入战斗时，若己阵使用了灵初王者修尔，则令双方获得[女仆助力·伊丽莎白]（持续1个大回合）"
+  },
+  "note": "灵初王者修尔指本体 raceId 6909（夜影狼主·修尔，皮肤按 base_race_id 归一比对）。双方各得一份状态，效果只挂在伊丽莎白自己那份上（王者那份是标记），因此不会重复触发。闪避后：本体 6909 触发闪避时伊丽莎白获得 50 点气势；伊丽莎白释放超杀后令己阵获得 200 点[闪避灵力]。均待验证。",
+  "triggers": [
+    {"when": "开战", "if": {"team.has_other_race": [6909]}, "target": "自身", "do": [
+      {"effect": "加状态", "name": "女仆助力·伊丽莎白", "tags": ["灵初", "正面"], "max_stacks": 1,
+       "duration": {"unit": "大回合", "left": 1}}
+    ]},
+    {"when": "开战", "if": {"team.has_other_race": [6909]}, "target": "己阵全体",
+     "filter": {"race_in": [6909]}, "do": [
+      {"effect": "加状态", "name": "女仆助力·伊丽莎白", "tags": ["灵初", "正面"], "max_stacks": 1,
+       "duration": {"unit": "大回合", "left": 1}}
+    ]},
+    {"when": "闪避后", "if": {"owner.status": "女仆助力·伊丽莎白", "target.race_in": [6909]},
+     "target": "自身", "do": [
+      {"effect": "改气势", "value": 50}
+    ]},
+    {"when": "出手结算后", "if": {"actor.is_owner": true, "skill.kind": "ultimate",
+                                  "owner.status": "女仆助力·伊丽莎白"}, "target": "自身", "do": [
+      {"effect": "改阵营资源", "resource": "闪避灵力", "value": 200, "side": "己阵"}
+    ]}
+  ],
+  "register": [
+    {"races": [6933], "text": "进入战斗时，若己阵使用了灵初王者修尔，则令双方获得[女仆助力·伊丽莎白]（持续1个大回合）"}
+  ]
+}

@@ -25,6 +25,27 @@ from .status import Status
 SOURCE = "通灵技"
 IMPLEMENTED = ("首次死亡", "开战", "回合内出手", "敌方无法行动", "伤害累计", "存活属性计数",
                "出手目标数", "出手次数表", "阵营资源阈值", "神平衡增减伤")
+# [命运领域·空/诛/降]给通灵师挂的两个控制状态（四只我自不休）：[命运渺远]阻止通灵、[命运骤临]立刻通灵。
+# 两者相抵；[命运渺远]的解除计数存在状态的层数里（N+1 层，持有者所在阵营完整回合开始时递减）。
+MIAOYUAN = "命运渺远"
+ZOULIN = "命运骤临"
+CONTROL_STATUSES = (MIAOYUAN, ZOULIN)
+
+
+def install_control(engine, uid, name, source, turns=None):
+    """给通灵师挂通灵控制状态：已持有另一个时两者同时移除、都不生效。"""
+    other = ZOULIN if name == MIAOYUAN else MIAOYUAN
+    if engine.statuses.has(uid, other):
+        engine.remove_status(uid, other, source)
+        engine._emit({"type": "效果", "effect": "通灵控制相抵", "unit": uid, "name": name,
+                      "removed": other, "source": source})
+        return
+    if name == MIAOYUAN:
+        # 解除计数从 N+1 开始：经过 N 个该阵营完整回合后，在下 1 个完整回合开始时解除
+        count = max(1, int(turns or 0) + 1)
+        engine.add_status(uid, Status(MIAOYUAN, source, stacks=count, tags=("灵初", "负面")), source)
+    else:
+        engine.add_status(uid, Status(ZOULIN, source, tags=("灵初", "正面")), source)
 
 
 def register(api, psychic):
@@ -194,8 +215,15 @@ def register(api, psychic):
         elif trigger["kind"] == "period":
             turn = api.turn_number(api.team)
             should_trigger = ctx["event_team"] == api.team and turn > 0 and turn % trigger["turns"] == 0
+        blocked = should_trigger and api.has_status(api.owner_uid, MIAOYUAN)
+        if blocked:
+            # [命运渺远]：满足条件也不触发通灵（魂照常收集）；重放只记录、不改变战报触发
+            engine._emit({"type": "通灵控制", "unit": api.owner_uid, "name": MIAOYUAN,
+                          "blocked": True, "external": engine.psychic_external, "source": source})
+            if engine.psychic_external:
+                blocked = False
         if not engine.psychic_external:
-            if should_trigger:
+            if should_trigger and not blocked:
                 engine.trigger_psychic(api.team, api.owner_uid, source)
             return
         if should_trigger:
@@ -204,6 +232,28 @@ def register(api, psychic):
         # （如雷的诏令）之前，与正常模拟时的顺序一致（研究：诏令排在同一时刻的通灵之后；104320 记录 76–82）
         if engine.psychic_report_callback is not None:
             engine.psychic_report_callback(ctx["event_team"])
+
+    def on_turn_start(api, ctx):
+        """[命运渺远]的解除计数：持有者所在阵营完整回合开始时递减，减到 0 时移除。"""
+        if ctx.get("event_team") != api.team or not api.has_status(api.owner_uid, MIAOYUAN):
+            return
+        api._engine.reduce_status_stacks(api.owner_uid, MIAOYUAN, 1, source)
+
+    def on_status_gain(api, ctx):
+        """[命运骤临]：获得时立刻触发通灵（仍有通灵次数时；引擎不设通灵次数上限，视为始终可触发）。
+
+        重放时按战报触发通灵，这里只记录一条事件、不改变触发。"""
+        if ctx.get("event_status") != ZOULIN:
+            return
+        target = ctx.get("target")
+        if target is None or target.uid != api.owner_uid:
+            return
+        engine = api._engine
+        if engine.psychic_external:
+            engine._emit({"type": "通灵控制", "unit": api.owner_uid, "name": ZOULIN,
+                          "external": True, "source": source})
+            return
+        engine.trigger_psychic(api.team, api.owner_uid, source)
 
     def on_psychic(api, ctx):
         actor = ctx["actor"]
@@ -228,6 +278,8 @@ def register(api, psychic):
     api.on("首次死亡", on_first_death, when_dead=True)
     api.on("完整回合结束", on_turn_end, when_dead=True)
     api.on("完整回合结束后", on_turn_end_after, when_dead=True)
+    api.on("完整回合开始", on_turn_start, when_dead=True)
+    api.on("获得状态后", on_status_gain, when_dead=True)
     api.on("出手前", on_before_action, when_dead=True)
     api.on("出手结算后", on_action_settled, when_dead=True)
     api.on("受击后", on_after_hit, when_dead=True)

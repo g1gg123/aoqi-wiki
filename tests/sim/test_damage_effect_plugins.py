@@ -281,7 +281,8 @@ def test_moon_phase_entry_damage_increase_checks_either_target_status():
     engine = _engine([actor, target])
     engine.begin()
     engine.add_status("1:2", Status("受伤降低", "测试", params={"value": 0.1}), "测试")
-    engine.fire("出手前", actor=engine.units["0:1"], target=engine.units["1:2"])
+    # 官方词条说明的时机是「攻击前」（每段每个受击目标各一次），不是「出手前」
+    engine.fire("攻击前", actor=engine.units["0:1"], target=engine.units["1:2"])
     assert engine.units["0:1"].mod("伤害提升") == pytest.approx(0.1)
 
 

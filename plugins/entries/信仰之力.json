@@ -1,0 +1,27 @@
+{
+  "id": "词条:信仰之力",
+  "name": "信仰之力",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "信仰之力"},
+  "activate_on_gain": true,
+  "note": "点数按状态层数保存。首次达到 2 点：获得[广域打击·1]（持续 1 个完整回合）；首次达到 4 点：获得 1 次[连携]与[回气储备]。两个档位整场各只结算一次（待验证）。",
+  "triggers": [
+    {"when": "获得状态后", "if": {"event.status": "信仰之力",
+                                  "owner.status_stacks_gte": {"name": "信仰之力", "stacks": 2},
+                                  "owner.counter_lt": {"name": "信仰二层已结算", "value": 1}},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "信仰二层已结算", "value": 1},
+       {"effect": "加状态", "name": "广域打击", "tags": ["正面"], "max_stacks": 1,
+        "params": {"value": 1}, "duration": {"unit": "完整回合", "left": 1}}
+     ]},
+    {"when": "获得状态后", "if": {"event.status": "信仰之力",
+                                  "owner.status_stacks_gte": {"name": "信仰之力", "stacks": 4},
+                                  "owner.counter_lt": {"name": "信仰四层已结算", "value": 1}},
+     "target": "自身", "do": [
+       {"effect": "改计数", "name": "信仰四层已结算", "value": 1},
+       {"effect": "额外出手", "kind": "连携"},
+       {"effect": "加状态", "name": "回气储备", "tags": ["灵初", "正面"], "charges": 1,
+        "max_stacks": 1}
+     ]}
+  ]
+}

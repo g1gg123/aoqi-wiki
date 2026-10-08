@@ -1,0 +1,20 @@
+{
+  "id": "词条:魔术变幻",
+  "name": "魔术变幻",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "魔术变幻"},
+  "activate_on_gain": true,
+  "note": "持有者攻击前（每段每个目标各一次）变为克制本段目标的属性，受到攻击前变为克制攻击者的属性，各消耗 1 次；次数由天命发放的 7 次决定。均待验证。",
+  "triggers": [
+    {"when": "攻击前", "if": {"actor.is_owner": true, "owner.status": "魔术变幻"},
+     "target": "自身", "do": [
+       {"effect": "变为克制属性"},
+       {"effect": "消耗状态", "name": "魔术变幻", "n": 1}
+     ]},
+    {"when": "攻击前", "if": {"target.is_owner": true, "owner.status": "魔术变幻"},
+     "target": "自身", "do": [
+       {"effect": "变为克制属性", "of": "actor"},
+       {"effect": "消耗状态", "name": "魔术变幻", "n": 1}
+     ]}
+  ]
+}

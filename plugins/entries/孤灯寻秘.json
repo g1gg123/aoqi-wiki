@@ -1,0 +1,15 @@
+{
+  "id": "词条:孤灯寻秘",
+  "name": "孤灯寻秘",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "孤灯寻秘"},
+  "activate_on_gain": true,
+  "note": "己阵完整回合结束后，持有者存活时获得自身 25% 基础生命值上限的灵盾值（待验证）。",
+  "triggers": [
+    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.alive": true,
+                                      "owner.status": "孤灯寻秘"},
+     "target": "自身", "do": [
+       {"effect": "加灵盾", "base_hp_rate": 0.25, "base": "owner"}
+     ]}
+  ]
+}

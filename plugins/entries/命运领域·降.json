@@ -1,0 +1,15 @@
+{
+  "id": "词条:命运领域·降",
+  "name": "命运领域·降",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "命运领域·降"},
+  "activate_on_gain": true,
+  "note": "持有者释放超杀后（每个大回合仅 1 次）给己阵生效通灵师挂[命运骤临·待发]：该通灵师下 1 次出手结算后获得[命运骤临]，并按当时己阵通灵之魂数量降低敌阵等量通灵之魂（取出手结算那一刻的数，早于通灵消耗）。待验证。",
+  "triggers": [
+    {"when": "出手结算后", "if": {"actor.is_owner": true, "skill.kind": "ultimate",
+                                  "owner.alive": true, "owner.status": "命运领域·降"},
+     "limit": {"per_round": 1}, "target": "己阵生效通灵师", "do": [
+       {"effect": "加状态", "name": "命运骤临·待发", "tags": ["灵初", "正面"]}
+     ]}
+  ]
+}

@@ -13,13 +13,15 @@ from .jobs import BASE_JOBS, base_job
 from .model import CONTRACT_KINDS
 from .status import DURATION_UNITS, is_no_action_status
 
-TIMINGS = ("开战", "大回合开始", "出手前", "攻击前", "受击", "受击后", "获得无法行动", "获得状态后", "击杀", "首次死亡",
-           "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后")
+TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻击前", "受击", "受击后", "闪避后", "获得无法行动", "获得状态后",
+           "击杀", "首次死亡", "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后")
 # 神属性（神草、神水、神火、神暗、神光、神灵、神无极），与 psychic.ELEMENTS 一致
 GOD_ELEMENTS = frozenset(("21", "22", "23", "24", "25", "26", "27"))
 # 用户 2026-10-07 确认：「神运或灵初终湮神」只指本体 raceId 7580，皮肤通过 base_race_id 匹配。
 TERMINAL_GOD_RACES = frozenset((7580,))
 ROUND_SKILL_COUNTER = "本大回合技能%d出手次数"   # 引擎每次出手按技能号累加，大回合开始清零
+# 受到过一次直接攻击（含被闪避、被免疫的段）的标记：引擎在每段攻击结算前记一次（「己阵精灵受到攻击后」）
+ATTACKED_COUNTER = "已受到攻击"
 _LOWEST_HEALTH_SELECTOR = re.compile(r"^己阵(存活)?生命值最低([1-9])位$")
 _ENEMY_BLOCK_POWER_SELECTOR = re.compile(r"^敌阵格挡之力最多([1-9])位$")
 _ROW_VIGOUR_SELECTOR = re.compile(r"^目标同横排气势最高([1-9])位$")
@@ -50,7 +52,8 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "敌阵存活极限战斗力最低1位",
                      "自身身后随机1位存活精灵",
                      "己阵存活终湮神", "自身横排最前神速", "己阵生命比例不高于自身随机1位其他存活精灵",
-                     "目标同格子编号", "己阵存活持有者", "身前女性目标")
+                     "目标同格子编号", "己阵存活持有者", "身前女性目标",
+                     "己阵生效通灵师", "敌阵生效通灵师", "己阵已受到攻击的存活单位")
 SELECTORS = SELECTORS + tuple("目标同横排气势最高%d位" % n for n in range(1, 10)) + tuple(
     "同横排双防最大值最低其他%d位" % n for n in range(1, 10))
 _DYNAMIC_SELECTORS = tuple(re.compile(pattern) for pattern in (
@@ -95,11 +98,12 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "team.god_elements_each_and_max_lte", "team.alive_god_element_kinds_gte",
               "event.vigour_before_gte", "event.status", "owner.tag", "owner.not_tag",
               "team.tagged_status_all", "owner.status_duration_left", "owner.status_unshared",
-              "owner.team_sex_count_lte", "owner.team_same_element_count_gte", "team.actions_gte")
+              "owner.team_sex_count_lte", "owner.team_same_element_count_gte", "team.actions_gte",
+              "target.race_in", "team.psychic_count_lte_enemy")
 CONDITIONS = CONDITIONS + ("owner.alive", "owner.hp_gt")
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex", "no_status", "status_from_owner",
-           "hp_rate_lte", "hp_rate_gt")
+           "hp_rate_lte", "hp_rate_gt", "race_in")
 STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", "register", "requires",
                 "activate_on_gain")
@@ -387,10 +391,12 @@ def _check_trigger(t, where, declared=()):
                 and isinstance(value["name"], str) and value["name"]
                 and isinstance(value["value"], int) and not isinstance(value["value"], bool) and value["value"] >= 0):
             raise PluginError("%s：条件 owner.counter_eq 应为 {name: 计数名, value: 非负整数}" % where)
-        if key in ("team.has_other_race", "owner.contract_race_in") and (
+        if key in ("team.has_other_race", "owner.contract_race_in", "target.race_in") and (
                 not isinstance(value, list) or not value
                 or not all(isinstance(r, int) and not isinstance(r, bool) and r >= 1 for r in value)):
             raise PluginError("%s：条件 %s 应为 raceId 列表" % (where, key))
+        if key == "team.psychic_count_lte_enemy" and value is not True:
+            raise PluginError("%s：条件 team.psychic_count_lte_enemy 只能写 true" % where)
         if key == "actor.first_element_ult_round" and value is not True:
             raise PluginError("%s：条件 actor.first_element_ult_round 只能写 true" % where)
         if key in ("owner.counter_gte", "owner.counter_lt") and not (
@@ -464,6 +470,9 @@ def _check_trigger(t, where, declared=()):
             ok = value in ("神速", "神攻", "神平衡", "神盾")
         if key == "sex":
             ok = value in ("女", "男")
+        if key == "race_in":
+            ok = (isinstance(value, list) and value
+                  and all(isinstance(r, int) and not isinstance(r, bool) and r >= 1 for r in value))
         if not ok:
             raise PluginError("%s：未知筛选 %s" % (where, key))
     do = t.get("do")
@@ -480,16 +489,17 @@ def _check_trigger(t, where, declared=()):
         caps = {k: v for k, v in limit.items()
                 if k in ("per_battle", "per_round", "per_turn")} if isinstance(limit, dict) else {}
         ok = (isinstance(limit, dict) and caps and set(limit) <= {
-                  "per_battle", "per_round", "per_turn", "group", "per_actor", "group_mode"}
+                  "per_battle", "per_round", "per_turn", "group", "per_actor", "per_target", "group_mode"}
               and all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in caps.values())
               and ("per_actor" not in limit or limit["per_actor"] is True)
+              and ("per_target" not in limit or limit["per_target"] is True)
               and ("group_mode" not in limit or
                    (limit.get("group_mode") == "same_event" and isinstance(limit.get("group"), str)
                     and bool(limit.get("group"))))
               and (isinstance(limit.get("group"), str) and limit["group"] if "group" in limit else True))
         if not ok:
-            raise PluginError("%s：limit 应为 per_battle/per_round/per_turn 正整数，per_actor 只能与次数上限同写且为 true"
-                              % where)
+            raise PluginError("%s：limit 应为 per_battle/per_round/per_turn 正整数，"
+                              "per_actor/per_target 只能与次数上限同写且为 true" % where)
     result = {"when": t["when"], "if": dict(cond), "target": target, "filter": dict(filt), "do": effects,
               "limit": dict(limit) if limit else None}
     if pay is not None:
@@ -790,6 +800,20 @@ def matches(cond, ctx, report_unsupported=None):
             owner, units = ctx.get("owner"), ctx.get("units") or {}
             if not any(u.team == ctx["team"] and (owner is None or u.uid != owner.uid)
                        and _race_ids(u) & set(want) for u in units.values()):
+                return False
+            continue
+        if key == "target.race_in":              # 事件目标的本体在指定精灵之列（含皮肤，按本体归一对齐）
+            target = ctx.get("target")
+            if target is None or not (_race_ids(target) & set(want)):
+                return False
+            continue
+        if key == "team.psychic_count_lte_enemy":    # 0 < 己阵累计通灵次数 ≤ 敌阵累计通灵次数
+            engine = ctx.get("engine")
+            team = ctx.get("team")
+            if engine is None or team is None:
+                return False
+            mine, theirs = engine.team_psychic_count(team), engine.team_psychic_count(1 - team)
+            if not 0 < mine <= theirs:
                 return False
             continue
         if key == "owner.contract_race_in":      # 自身的契约精灵（召唤）是指定精灵之一
@@ -1424,6 +1448,20 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.team != owner.team and u.alive and u.slot == owner.slot),
             key=lambda u: (u.slot, u.uid))
+    elif selector in ("己阵生效通灵师", "敌阵生效通灵师"):
+        # 「己阵/敌阵生效通灵师」：引擎实际绑定通灵管理器的那一位（scene.active_psychic 选中的）；
+        # 没有生效通灵师时不选任何人（四只我自不休的[命运领域]按它发放控制状态）
+        engine = ctx.get("engine")
+        team = ctx["team"] if selector == "己阵生效通灵师" else 1 - ctx["team"]
+        bound = getattr(engine, "bound_psychics", {}).get(team, ()) if engine is not None else ()
+        picked = [units[uid] for uid in bound if uid in units and units[uid].alive]
+    elif selector == "己阵已受到攻击的存活单位":
+        # 「己阵所有已受到攻击的精灵」：引擎在每段直接攻击结算前记一次标记（含被闪避、被免疫的段）
+        engine = ctx.get("engine")
+        picked = sorted(
+            (u for u in units.values() if u.team == ctx["team"] and u.alive
+             and engine is not None and engine.counter(u.uid, ATTACKED_COUNTER) > 0),
+            key=lambda u: (u.slot, u.uid))
     elif selector == "敌阵存活极限战斗力最低1位":
         candidates = [u for u in units.values() if u.team != ctx["team"] and u.alive
                       and isinstance(u.spec.get("power_max"), (int, float))
@@ -1562,6 +1600,8 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [u for u in picked if base_job(u.spec.get("job")) == filt["target.base_job"]]
     if "sex" in filt:
         picked = [u for u in picked if u.spec.get("sex") == filt["sex"]]
+    if "race_in" in filt:
+        picked = [u for u in picked if _race_ids(u) & set(filt["race_in"])]
     if "no_status" in filt:
         statuses = ctx.get("statuses")
         picked = [u for u in picked if statuses is not None and not statuses.has(u.uid, filt["no_status"])]

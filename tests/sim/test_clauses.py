@@ -336,27 +336,27 @@ def test_conditional_contract_forms_and_conjunction():
 def test_conditional_partial_translation_keeps_supported_branch():
     from aoqi_sim.clauses import translate_partial
 
-    clause = "出手前，若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[命运领域·空]"
+    clause = "出手前，若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[影月幽华]"
     p, rest = translate_partial(clause, "normal", "conditional.partial")
     assert len(p["triggers"]) == 1
-    assert rest == ["否则获得[命运领域·空]"]
+    assert rest == ["否则获得[影月幽华]"]
     assert "部分翻译" in p["note"]
 
 
 def test_conditional_partial_translation_can_keep_either_branch():
     from aoqi_sim.clauses import translate_partial
 
-    clause = "出手前，若攻击神盾精灵，则获得[命运领域·空]，否则获得[二段连击]"
+    clause = "出手前，若攻击神盾精灵，则获得[影月幽华]，否则获得[二段连击]"
     p, rest = translate_partial(clause, "normal", "conditional.partial")
     assert len(p["triggers"]) == 1
     assert p["triggers"][0]["if"]["target.base_job_not_in"] == ["神盾"]
-    assert rest == ["则获得[命运领域·空]"]
-    both_unknown = "出手前，若攻击神盾精灵，则获得[命运领域·空]，否则获得[未知状态]"
+    assert rest == ["则获得[影月幽华]"]
+    both_unknown = "出手前，若攻击神盾精灵，则获得[影月幽华]，否则获得[未知状态]"
     assert translate_partial(both_unknown, "normal", "conditional.partial") == (None, [both_unknown])
 
 
 def test_conditional_unknown_action_and_unknown_grammar_remain_untranslated():
-    assert tr("出手前，若自身有[龙尊权能]状态，则额外获得[命运领域·空]") is None
+    assert tr("出手前，若自身有[龙尊权能]状态，则额外获得[影月幽华]") is None
     assert tr("出手前，若自身生命值高于目标，则获得[战意激增·450%]") is None
     assert tr("若攻击神盾或神平衡精灵，则获得[战意激增·450%]，否则获得[二段连击]", "legend") is None
 
@@ -369,9 +369,13 @@ def test_real_lingchu_conditional_clauses():
     assert len(attack["triggers"]) == 2
     raw = "3.进入战斗时，获得[气运纵横]；若自身有[龙尊权能]状态，则额外获得[命运领域·空]；"
     condition = next(part for part in split_clauses(raw) if part.startswith("若"))
-    assert "命运领域·空" not in _STATUSES
-    assert tr("出手前，" + condition, "legend") is None
-    assert tr(condition, "legend") is None        # 实际天命子句没有独立时机，沿用现有缺省规则
+    assert "命运领域·空" in _STATUSES
+    # 「则额外获得[X]」承接同句前半段的「进入战斗时」：按开战翻译（四只我自不休的[命运领域]）
+    only_clause = tr(condition, "legend")
+    assert only_clause["triggers"][0]["when"] == "开战"
+    assert only_clause["triggers"][0]["if"] == {"owner.status": "龙尊权能"}
+    assert only_clause["triggers"][0]["do"] == [
+        {"effect": "加状态", "name": "命运领域·空", "tags": ["灵初", "正面"], "max_stacks": 1}]
 
 
 def test_conditional_target_status_actions_run_before_attack():

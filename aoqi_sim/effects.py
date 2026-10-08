@@ -44,7 +44,8 @@ IMPLEMENTED = {
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
               "upgrade?": "upgrade", "shared?": "count", "slot_boost?": "slot_boost",
               "panel_param?": "panel_param", "record_source?": "bool", "gain_counter?": "str"},
-    "移除状态": {"name": "str", "prefix?": "bool", "charges?": "count"},
+    "移除状态": {"name": "str", "prefix?": "bool", "charges?": "count", "value?": "number"},
+    "按顺序移除状态": {"options": "status_options"},
     "有状态时": {"name": "str", "effects": "effects"},
     "清空灵盾": {},
     "移除格挡之力": {"value": "count", "cap_name?": "str"},
@@ -83,10 +84,15 @@ IMPLEMENTED = {
     "生命上限提升": {"rate": "number"},
     "消耗状态": {"name": "str", "n?": "count"},
     "结算欣欣蒸荣": {"target?": "reward_target", "name?": "str"},
-    "变为克制属性": {},
+    "变为克制属性": {"of?": "str"},
     "变为被克制属性": {"by?": "str", "duration?": "duration"},
     "变为己阵最高战力神攻属性": {},
     "减层": {"name": "str"},
+    # 通灵控制：[命运渺远]（阻止通灵，带解除计数）/ [命运骤临]（立刻通灵），两者相抵
+    "通灵控制状态": {"name": "psychic_control", "turns?": "count", "turns_step?": "number",
+                "turns_min?": "number", "stage?": "str"},
+    "加力量": {"kind": "str", "value": "number"},
+    "按阵营资源减少": {"resource": "str", "side": "side", "from?": "side"},
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
                 "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升",
@@ -95,7 +101,8 @@ NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", 
 NEEDS_TARGET.add("累计伤害触发")
 NEEDS_TARGET.update(("分配状态", "复制状态汇总", "创建回合资源", "付费后执行", "随机选择执行",
                      "转移同横排灵盾", "触发天权圣令", "献祭生命", "移除格挡之力", "改灵盾",
-                     "强化倍率", "结算危机信号", "清空灵盾", "独立计时触发"))
+                     "强化倍率", "结算危机信号", "清空灵盾", "独立计时触发", "通灵控制状态",
+                     "加力量", "按顺序移除状态"))
 PLANNED = ("固定伤害", "变身")
 EXTRA_KINDS = ("连击", "二段连击", "连携", "连续出手", "跟随出手", "随从超杀")
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
@@ -183,6 +190,31 @@ def validate_effect(d, where, declared=()):
         raise PluginError("%s：结算欣欣蒸荣的 name 应为状态名" % where)
     if name == "移除状态" and "prefix" in d and d["prefix"] is not True:
         raise PluginError("%s：移除状态的 prefix 只能写 true（按名称前缀移除整类状态）" % where)
+    if name == "按顺序移除状态":
+        options = d.get("options")
+        if not (isinstance(options, list) and options and all(
+                isinstance(item, dict) and set(item) <= {"name", "value"}
+                and isinstance(item.get("name"), str) and item["name"]
+                and ("value" not in item or (isinstance(item["value"], (int, float))
+                                             and not isinstance(item["value"], bool)))
+                for item in options)):
+            raise PluginError("%s：按顺序移除状态的 options 应为 [{name, value?}, …]" % where)
+    if name == "通灵控制状态":
+        # 延迟导入以避开 plugins/psychic_runtime 对效果校验器的模块级依赖。
+        from .psychic_runtime import CONTROL_STATUSES
+        if d["name"] not in CONTROL_STATUSES:
+            raise PluginError("%s：通灵控制状态的 name 应为 %s 之一"
+                              % (where, "、".join(CONTROL_STATUSES)))
+        if d["name"] == "命运渺远" and "turns" not in d:
+            raise PluginError("%s：[命运渺远]必须写解除计数的初始回合数 turns" % where)
+        if ("turns_step" in d or "turns_min" in d) and "stage" not in d:
+            raise PluginError("%s：turns_step/turns_min 只能与 stage（递减用的计数名）一起写" % where)
+        if "stage" in d and not (isinstance(d["stage"], str) and d["stage"]):
+            raise PluginError("%s：通灵控制状态的 stage 应为计数名" % where)
+    if name == "加力量" and d["kind"] not in ("强化之力", "抵抗之力"):
+        raise PluginError("%s：加力量的 kind 应为强化之力或抵抗之力" % where)
+    if name == "加力量" and not _is_ref(d["value"]) and d["value"] <= 0:
+        raise PluginError("%s：加力量的 value 应为正数" % where)
     if name == "强化倍率" and "add_rate" in d and not _is_ref(d["add_rate"]) and d["add_rate"] <= 0:
         raise PluginError("%s：强化倍率的 add_rate 应为正数" % where)
     if name == "加状态" and "shared" in d:
@@ -238,6 +270,8 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：by 只支持 owner 或 actor" % where)
         if "duration" in d and d["duration"] != {"unit": "大回合", "left": 1}:
             raise PluginError("%s：临时被克制属性只支持持续1个大回合" % where)
+    if name == "变为克制属性" and d.get("of", "target") not in ("actor", "target"):
+        raise PluginError("%s：变为克制属性的 of 只支持 actor 或 target" % where)
     if name == "随机增伤" and all(not _is_ref(d[k]) for k in ("min", "max")) and d["min"] > d["max"]:
         raise PluginError("%s：随机增伤的 min 不能大于 max" % where)
     if name == "属性加成" and d["stat"] in SPECIAL_STATS and d.get("mode", "flat") != "flat":
@@ -339,6 +373,10 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为 %s 之一" % (where, "、".join(EXTRA_KINDS)))
     if kind == "turn_when" and v not in TURN_WHEN:
         raise PluginError("%s 应为 %s 之一" % (where, "、".join(TURN_WHEN)))
+    if kind == "psychic_control" and not (isinstance(v, str) and v):
+        raise PluginError("%s 应为通灵控制状态名" % where)
+    if kind == "status_options" and not (isinstance(v, list) and v):
+        raise PluginError("%s 应为状态选项列表" % where)
     if kind == "cost" and not (isinstance(v, dict) and set(v) == {"kind", "value"}
                                and v["kind"] in ("强化之力", "抵抗之力")
                                and isinstance(v["value"], (int, float)) and not isinstance(v["value"], bool)
@@ -775,7 +813,26 @@ def apply_effect(engine, effect, targets, ctx, source):
                 # 只递减一份的次数（「经过N个敌阵完整回合后移除」）；次数用完时整份移除
                 if not engine.statuses.consume(uid, effect["name"], effect["charges"]):
                     continue
+            if "value" in effect:
+                # 只移除参数值相同的状态实例（[强化消除]只认[受伤降低·10%]与[伤害提升·25%]），
+                # 不同来源同值时取最早获得的那份
+                target = next((s for s in engine.statuses.get_all(uid, effect["name"])
+                               if s.params.get("value") == effect["value"]), None)
+                if target is None:
+                    continue
+                engine.remove_status_instance(uid, target, source)
+                continue
             engine.remove_status(uid, effect["name"], source)
+    elif name == "按顺序移除状态":
+        # 「移除[A]或[B]」：按顺序做第一项能做的，只移除一份
+        for uid in targets:
+            for option in effect["options"]:
+                match = next((s for s in engine.statuses.get_all(uid, option["name"])
+                              if "value" not in option or s.params.get("value") == option["value"]), None)
+                if match is None:
+                    continue
+                engine.remove_status_instance(uid, match, source)
+                break
     elif name == "有状态时":
         # 「…则移除…」：只有在目标单位仍持有该状态时才执行后续积木
         for uid in targets:
@@ -961,13 +1018,13 @@ def apply_effect(engine, effect, targets, ctx, source):
         else:
             engine.heal(reward.uid, 1000000, source, revive=True)
         engine.consume_status(actor.uid, effect.get("name") or "欣欣蒸荣", source)
-    elif name == "变为克制属性":                # 选中的单位变为克制事件目标（ctx target）的属性
-        target = ctx.get("target")
-        if target is None:
+    elif name == "变为克制属性":                # 选中的单位变为克制事件目标（ctx target，默认）的属性
+        other = ctx.get(effect.get("of", "target"))
+        if other is None:
             engine.unsupported("变为克制属性没有事件目标", source)
             return
         for uid in targets:
-            engine.switch_to_restrain(uid, target.uid, source)
+            engine.switch_to_restrain(uid, other.uid, source)
     elif name == "变为被克制属性":
         by = ctx.get(effect.get("by", "actor"))
         if by is None:
@@ -984,10 +1041,33 @@ def apply_effect(engine, effect, targets, ctx, source):
                 engine.change_element(uid, candidates[0].element, source)
     elif name == "减层":
         for uid in targets:
-            for status in list(engine.statuses.get_all(uid, effect["name"])):
-                status.stacks -= 1
-                if status.stacks <= 0:
-                    engine.remove_status_source(uid, effect["name"], status.source, source)
-                else:
-                    engine._emit({"type": "效果", "effect": "减层", "unit": uid, "name": effect["name"],
-                                  "stacks": status.stacks, "source": source})
+            engine.reduce_status_stacks(uid, effect["name"], 1, source)
+    elif name == "通灵控制状态":
+        # [命运渺远]/[命运骤临]：由 psychic_runtime 负责相抵、叠加与「立刻通灵」；
+        # turns_step/turns_min 按 stage 计数逐次递减（「首次3个完整回合，之后每次减1」）
+        from . import psychic_runtime
+        owner = ctx.get("owner")
+        turns = None
+        if "turns" in effect:
+            stage = effect.get("stage")
+            count = engine.counter(owner.uid, stage) if stage is not None and owner is not None else 0
+            turns = effect["turns"] + effect.get("turns_step", 0) * count
+            turns = max(effect.get("turns_min", 0), turns)
+            if stage is not None and owner is not None:
+                engine.add_counter(owner.uid, stage, 1, source)
+        for uid in targets:
+            psychic_runtime.install_control(engine, uid, effect["name"], source, turns=turns)
+    elif name == "加力量":
+        # 「获得N点[抵抗之力]」：加到本大回合的力量池（引擎每个大回合开始按面板重设）
+        for uid in targets:
+            before = engine.powers.get((uid, effect["kind"]), 0)
+            engine.powers[(uid, effect["kind"])] = before + effect["value"]
+            engine._emit({"type": "力量", "unit": uid, "name": effect["kind"], "before": before,
+                          "after": engine.powers[(uid, effect["kind"])], "source": source})
+    elif name == "按阵营资源减少":
+        # 「根据己阵当前通灵之魂数量，降低敌阵等量通灵之魂」：按 from 阵营的当前值扣 side 阵营
+        from_team = ctx["team"] if effect.get("from", "己阵") == "己阵" else 1 - ctx["team"]
+        team = ctx["team"] if effect["side"] == "己阵" else 1 - ctx["team"]
+        amount = engine.resources.get(from_team, {}).get(effect["resource"], {}).get("value", 0)
+        if amount > 0:
+            engine.change_resource(team, effect["resource"], -amount, source)
