@@ -35,24 +35,29 @@ web/js/replay.js 等        复用第一阶段组件（mountReplay、board、tim
 
 ### 布阵（一方）`Side`
 
+**写计划时修正（2026-10-09）**：原稿把契约/召唤精灵写成与主人同格，不对——阵型代码里契约、召唤精灵占自己的格子（`{p6 r6506 a{p8 r6486}}`：6 号格的契约精灵在 8 号格，即「6+1」的 +1），只有神使与主人同格。所以一方阵容**直接采用阵型代码解码后的结构**，另附代码表达不了的部分：
+
 ```json
-{"slots": [
-   {"slot": 0, "race_id": 7271, "plugins_add": ["星神:诛敌不息"], "plugins_remove": ["星灵:…"]},
-   {"slot": 4, "whiteboard": {"生命": 1000000000, "超物攻": 100000, "超魔攻": 100000,
-                               "超物防": 100000, "超魔防": 100000, "element": "26", "attack_kind": "物"}},
-   {"slot": 2, "race_id": 7272, "relation": {"kind": "契约", "owner_slot": 0}}],
- "hero_skill": 307266, "active_psychic": null,
- "element_skills": [{"skill_id": 507396, "target_slot": 3}],
+{"formation": {"ps": [{"p": 0, "r": 7271},
+                      {"p": 6, "r": 6506, "ar": 1, "a": {"p": 8, "r": 6486}},
+                      {"p": 3, "r": 7580, "ar": 2, "a": {"p": 3, "r": 7573}},
+                      {"p": 4, "r": 166645}],
+               "sc": {"h": {"i": 307266}, "p": {"i": 806477},
+                      "ts": {"s": [{"s": [{"p": 4, "i": 0}], "i": 506496}]}}},
+ "extras": {"p0": {"plugins_add": ["星神:诛敌不息"], "plugins_remove": []},
+            "p4": {"whiteboard": {"生命": 1000000000, "超物攻": 100000, "超魔攻": 100000,
+                                  "超物防": 100000, "超魔防": 100000, "element": "27", "attack_kind": "魔"}}},
  "affix": 0, "scene_plugins_off": [], "scene_plugins_add": [],
  "pvp": null}
 ```
 
-- `slot` 0–8（`slot // 3` 纵深、`slot % 3` 横排，与引擎一致）。契约/召唤/神使单位与主人同格，用 `relation.kind`（`契约`/`召唤`/`神使`）与 `owner_slot` 表示。
-- 白板 `whiteboard`：生命 1000 万～10 亿，四项攻防各 10 万～300 万（不能为 0，超出范围拒绝）；每方最多 1 只；`element` 属性编号；`attack_kind` 为 `物`/`魔`：默认按图鉴职业编号十位（2 物理、3 魔法），取不到时必须由用户选择——双攻相等时引擎无法判断伤害类型（trial-35-1 独立运行时白板攻击全部记「不支持」）。白板面板按现有 `apply_unit_panels` 口径（攻防基础为 0，生命另有 5544 基础）。
-- `plugins_add`/`plugins_remove`：养成插件 ID（`plugins/stargods/`、`plugins/badges/` 等），套用现有 `apply_unit_plugins` 的增减逻辑。
-- `hero_skill`、`active_psychic`（通灵师的格子或 raceId）、`element_skills`：与阵型代码 `sc.h`、`sc.p`、`sc.ts` 同义，复用 `_apply_formation_code` 的处理（必要时把 Side 先转成解码后的阵型代码结构再交给它）。
+- `formation`：与 `formation_code.decode` 的结果同构（`ps` 站位与关联、`sc.h` 英雄技、`sc.p` 生效通灵技、`sc.ts` 元能技与目标格）。`p` 就是引擎格子编号 0–8（`slot // 3` 纵深、`slot % 3` 横排）；`ar` 缺省 = 契约、1 = 召唤、2 = 神使；`r` 可以是本体或皮肤 raceId。导入导出直接 `decode`/`encode`。
+- `extras`：键 `p<格>` 指该格主精灵，`a<格>` 指位于该格的关联精灵（契约/召唤在自己的格子，神使与主人同格）。
+- 白板 = `r` 为 166645（图鉴「[灵初]御界次元·龙尊」，`sign` 精英，`job` 32 → 魔法，属性 27）的精灵，`extras` 必须带 `whiteboard`：生命 1000 万～10 亿，四项攻防各 10 万～300 万（不能为 0，超出范围拒绝）；每方最多 1 只；`element` 默认 27；`attack_kind` 为 `物`/`魔`，默认按图鉴职业编号十位（2 物理、3 魔法；白板 32 → 魔）——双攻相等时引擎无法判断伤害类型（trial-35-1 独立运行时白板攻击全部记「不支持」）。面板口径同 `--unit-panel`：攻防等于设定值，开战生命 = 设定值 + 5544（实测试用战报在 3632～5608 之间浮动，原因未明，差额相对设定值可忽略）。
+- `plugins_add`/`plugins_remove`：养成插件 ID，套用现有 `apply_unit_plugins` 的增减逻辑。
 - `affix`：阵型加成 0–9（0 为无加成，1–9 见 `engine.FORMATION_AFFIXES`：超物攻+5%、超魔攻+5%、双防+10%、暴击率+15%、防暴率+20%、命中率+20%与抵抗之力+20、闪避率+20%与强化之力+50、破击率+20%、格挡率+20%；编号同现有 `--affix`）。
-- `pvp`：PVP 模式下我方为 `{"code": "AQ…LEGEND", "instance_choice": {本体: 实例ID}}`，敌方为 `{"pcap": "capture/….pcapng", "uid": 对手UID}`；此时 `slots` 等字段由导入结果填充、只读。
+- `pvp`：PVP 模式下我方为 `{"code": "AQ…LEGEND", "instance_choice": {本体: 实例ID}}`，敌方为 `{"pcap": "capture/….pcapng", "uid": 对手UID}`；此时 `formation` 由导入结果填充、只读。
+- 对手消息（`16_24_F`/`16_6_11` 的 `p`）的结构已用真实抓包核对（2026-10-09，capture/roster-20261004-213055 的 10 场战报）：`cf.ps` 是 9 项 `#` 分隔的记录号，**第 i 项就是 i 号格**（0 为空格）；`cf.hs` 英雄技、`cf.pcs` 生效通灵技、`cf.tsd` 元能技（`技能号&目标记录号:…$`）、`cf.addpi` 阵型加成；`cl[]` 是精灵原始记录（`id`、`r` 等，与背包同格式），`sepi` 指向契约精灵记录（契约精灵在 `ps` 里占自己的格子，自身 `srpi` 回指主人），`cepi` 指向同格附属精灵（神使、书灵，不在 `ps` 里）。
 
 ### 模拟请求 `POST /api/simulate`
 
