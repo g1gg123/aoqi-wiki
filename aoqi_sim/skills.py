@@ -26,6 +26,10 @@ _TARGET_RULE_ATTACK = re.compile(
 # 「攻击N位精灵，对首位攻击目标造成X%攻击伤害，对其他攻击目标造成Y%攻击伤害」（天刑罪裁·龙尊 7238）
 _ATTACK_FIRST_REST = re.compile(r"攻击(\d+)位精灵，对首位攻击目标造成(\d+(?:\.\d+)?)%攻击伤害，"
                                 r"对其他攻击目标造成(\d+(?:\.\d+)?)%攻击伤害")
+# 「优先攻击1位可以行动的精灵，造成200%攻击伤害」（黯轨巡弋 7152 普攻/超杀）：每次 1 位，优先没有无法行动状态的敌人
+_ABLE_ATTACK = re.compile(r"优先攻击1位可以行动的精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
+# 「异灵：」之后的子句属于伴生的异灵（秩序 6855），不属于本体；装配时由 assemble 生成异灵的骨架与子句
+_ALIEN_PREFIX = re.compile(r"^异灵：")
 _ATTACK_TOTAL = re.compile(r"攻击((\d+)位|1横排(\d+)位|1横排|1纵列|敌阵所有)精灵，合计造成(\d+(?:\.\d+)?)%攻击伤害")
 # 「选取目标」与「攻击/造成伤害」被全角逗号断成两条公开子句时的对应写法
 # （官方数据：普攻「攻击敌阵极限战斗力最高1位精灵」＋「造成300%攻击伤害」，超杀「令目标」＋「令目标造成210%攻击伤害」）
@@ -87,9 +91,16 @@ def _split_attack(segments):
 
 
 def parse_skill(desc):
-    text = desc or ""
     attack, clauses = None, []
-    segments = split_clauses(text)
+    segments = split_clauses(desc or "")
+    alter = None
+    alter_at = next((index for index, seg in enumerate(segments) if _ALIEN_PREFIX.match(seg)), None)
+    if alter_at is not None:
+        tail = [_ALIEN_PREFIX.sub("", seg, count=1) if index == alter_at else seg
+                for index, seg in enumerate(segments) if index >= alter_at]
+        alter = parse_skill("；".join(tail))      # 递归：异灵部分不再含「异灵：」，只解析一次
+        segments = segments[:alter_at]
+    text = "；".join(segments)
     # 先处理跨子句的攻击写法；这两条子句不再作为普通子句处理
     attack, used = _split_attack(segments)
     if used is not None:
@@ -120,7 +131,8 @@ def parse_skill(desc):
         row_count = _ATTACK_ROW_COUNT.search(seg) if attack is None else None
         column = _ATTACK_COLUMN.search(seg) if attack is None else None
         lowest_health = _ATTACK_LOWEST_HEALTH.search(seg) if attack is None else None
-        m = total or row_count or column or lowest_health or (
+        able = _ABLE_ATTACK.search(seg) if attack is None else None
+        m = total or row_count or column or lowest_health or able or (
             _ATTACK.search(seg) if attack is None else None)
         rule_attack = _TARGET_RULE_ATTACK.search(seg) if attack is None and m is None else None
         if m is None and rule_attack is None:
@@ -171,6 +183,14 @@ def parse_skill(desc):
             damage_word = "攻击伤害" if lowest_health.group(3) else "伤害"
             match = lowest_health
             target_rule = {"kind": "生命值最少"}
+        elif able is not None:
+            # 「优先攻击1位可以行动的精灵，造成X%攻击伤害」（黯轨 7152）：只选 1 位，优先没有无法行动状态的敌人
+            count = 1
+            split_total = None
+            multiplier = float(able.group(1)) / 100
+            damage_word = "攻击伤害" if able.group(2) else "伤害"
+            match = able
+            target_rule = {"kind": "可行动优先"}
         elif total is not None:
             count = int(total.group(2) or total.group(3) or _AREA_COUNT[total.group(1)])
             split_total = float(total.group(4)) / 100
@@ -194,13 +214,15 @@ def parse_skill(desc):
                 phrase = "攻击1纵列精灵"
             elif lowest_health is not None:
                 phrase = "攻击生命值最少的%s位存活精灵" % lowest_health.group(1)
+            elif able is not None:
+                phrase = "优先攻击1位可以行动的精灵"
             else:
                 phrase = "攻击%s位精灵" % m.group(1)
         attack = {"count": count, "phrase": phrase,
                   "multiplier": multiplier, "damage_word": damage_word}
         if rule_attack is not None:
             attack["target_rule"] = target_rule
-        elif row_count is not None or column is not None or lowest_health is not None:
+        elif row_count is not None or column is not None or lowest_health is not None or able is not None:
             attack["target_rule"] = target_rule
         elif total is not None and total.group(1) == "1纵列":
             attack["target_rule"] = target_rule
@@ -211,7 +233,10 @@ def parse_skill(desc):
         rest = (seg[:match.start()] + seg[match.end():]).strip().strip("，,").strip()
         if rest:
             clauses.append(rest)
-    return {"attack": attack, "clauses": clauses}
+    out = {"attack": attack, "clauses": clauses}
+    if alter is not None:
+        out["alter"] = alter
+    return out
 
 
 def entry_refs(text):

@@ -44,18 +44,23 @@ def pick_with_status(slot, enemies, focus, hidden, base_uid=None):
     return base
 
 
-def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained, health=None, marked=None):
+def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained, health=None, marked=None,
+                 no_action=None):
     """按技能目标规则选一个敌方单位；所有规则均待验证。
 
     health：{uid: 当前生命}，供「生命值最少N位」按当前生命升序选人；
-    marked：带指定状态的敌方 uid 集合，供「优先状态」优先选人（两个规则都还是待验证）。
+    marked：带指定状态的敌方 uid 集合，供「优先状态」优先选人（两个规则都还是待验证）；
+    no_action：带无法行动类状态的敌方 uid 集合，供「可行动优先」跳过（黯轨 7152 普攻/超杀，规格第三节 B2）。
     """
+    if not enemies:                          # 没有可选的敌方存活单位（如多段选目标时已全部选过）：不选
+        return None
     focus = focus or set()
     hidden = hidden or set()
     power = power or {}
     restrained = restrained or set()
     health = health or {}
     marked = marked or set()
+    no_action = no_action or set()
     kind = rule.get("kind") if isinstance(rule, dict) else None
     if kind == "生命值最少":
         # 「攻击生命值最少的N位存活精灵」（正理 6862 超杀）：敌方存活且可被攻击的单位按当前生命升序，
@@ -66,6 +71,15 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
                for uid, slot in candidates):
             return None
         base = min(candidates, key=lambda e: (health[e[0]], e[1], e[0]))[0]
+        return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=base)
+    if kind == "可行动优先":
+        # 「优先攻击1位可以行动的精灵」：敌方存活且没有无法行动类状态的单位优先，同样跳过[隐身]（全部隐身时退回全部）；
+        # [集中]照常改目标；没有可行动的单位时退回普通选目标（待验证）
+        candidates = [enemy for enemy in enemies if enemy[0] not in no_action]
+        pool = [enemy for enemy in candidates if enemy[0] not in hidden] or candidates
+        if not pool:
+            return pick_with_status(attacker_slot, enemies, focus, hidden)
+        base = pick_single(attacker_slot, pool)
         return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=base)
     if kind == "优先状态":
         candidates = [enemy for enemy in enemies if enemy[0] in marked]

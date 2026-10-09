@@ -200,14 +200,17 @@ def test_mirui_is_not_a_miracle_holder_and_chain_plan_is_empty():
 
 
 def test_xiuer_shadow_chain_shares_dodge_pool_and_lowers_block_power():
-    """[影之奇迹]：c=2 时闪避率提升只发一份，共享受击次数为 2；目标的格挡之力降低 200。"""
+    """[影之奇迹]：c=2 时闪避率提升只发一份，共享受击次数仍为 1（规格第一节第 2 条，旧值为 2）；目标的格挡之力降低 200。"""
     eng = _engine(_five())
     for race in (TIANSHENG, NUOYA, ARUI, LONGYAN):
         _act(eng, race)
     eng.add_counter("1:9", "格挡之力", 5000, "测试")              # 足够的格挡之力，扣减不被截到 0
     _, start = _act(eng, XIUER)                                   # 影段在末段且持有 5 种 → c=2
     pools = [pool for pool in eng.shared_status_pools.values() if pool["name"] == "闪避率提升"]
-    assert [pool["remaining"] for pool in pools] == [2]
+    assert [pool["remaining"] for pool in pools] == [1]
+    # 额外效果执行 c=2 次，两次各占「闪避」组的一次额度（计数键为 (插件下标, ("group", 组名), 计数范围)）
+    used = sum(value for key, value in eng.counters.items() if len(key) >= 2 and key[1] == ("group", "闪避"))
+    assert used == 2
     # 目标的格挡之力：影段出手前扣 200（其他段的攻击各自消耗格挡之力，不在这里比较最终值）
     lowered = [e for e in eng.log[start:] if e.get("type") == "计数" and e.get("name") == "格挡之力"
                and e.get("unit") == "1:9" and e["after"] - e["before"] == -200]
@@ -293,20 +296,26 @@ def test_round_ultimate_counter_counts_each_segment():
 
 # ---- 天命与英雄技 ----
 
-def test_element_change_holds_across_chain_segments_then_restores():
-    """[元素变化·进攻]：首段出手前变为克制，串内后续段仍保持，整串（末段）结束后才变回。"""
+def test_element_change_each_segment_changes_and_reverts_then_consumed_once():
+    """[元素变化·进攻]（规格第一节第 3 条）：连打的每一段出手前都按本段首位目标变色，本段结束即变回；
+    整串结束后才消耗 1 次（旧实现是整串共用一次变色，串结束才变回）。"""
     eng = _engine(_five(element="23"))
     _act(eng, TIANSHENG)                                          # 第 1 大回合：帝释天先共缔（只有星）
     nuoya = eng.units["0:%d" % NUOYA]
+    eng.remove_status(nuoya.uid, "元素变化·进攻", "测试")          # 去掉第 1 大回合开始时发的那一份，只留测试的 1 次
     eng.add_status(nuoya.uid, Status("元素变化·进攻", "测试", charges=1, tags=("正面",)), "测试")
     _, start = _act(eng, NUOYA)                                   # 诺亚的链：星、光两段
     events = eng.log[start:]
     acts = [i for i, e in enumerate(events) if e.get("type") == "出手"]
-    changes = [(i, e["from"], e["to"]) for i, e in enumerate(events) if e.get("effect") == "属性变化"]
-    assert [(f, t) for i, f, t in changes] == [("23", "21"), ("21", "23")]
-    assert acts[0] < changes[0][0] < acts[1]                      # 变色在首段出手之后，第 2 段仍在变色中
-    assert changes[1][0] > acts[1]                                # 串结束后才变回
+    changes = [i for i, e in enumerate(events) if e.get("effect") == "属性变化"]
+    assert len(acts) == 2 and len(changes) == 4                   # 每段一次变色、一次变回
+    assert acts[0] < changes[0] < changes[1] < acts[1]            # 第 1 段：出手后变色，段结束即变回
+    assert acts[1] < changes[2] < changes[3]                      # 第 2 段：重新变色，段结束再变回
+    assert events[changes[1]]["to"] == "23" and events[changes[3]]["to"] == "23"
     assert nuoya.element == "23"
+    ended = [i for i, e in enumerate(events) if e.get("type") == "状态结束" and e.get("name") == "元素变化·进攻"]
+    assert len(ended) == 1 and ended[0] > changes[3]              # 整串结束后才消耗掉唯一的一次
+    assert eng.statuses.get(nuoya.uid, "元素变化·进攻") is None
 
 
 def test_element_change_three_rounds_gives_each_target_three_charges():

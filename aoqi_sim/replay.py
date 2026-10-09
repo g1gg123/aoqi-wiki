@@ -97,7 +97,13 @@ def _sync(eng, uid, numbers, diagnostics, where):
     if uid not in eng.units:
         diagnostics.append("%s：单位 %s 不在输入中，跳过同步" % (where, uid))
         return
-    eng.sync_unit(uid, hp=_num(numbers.get("ahp")), shield=_num(numbers.get("ashp")),
+    hp = _num(numbers.get("ahp"))
+    relation = eng.units[uid].spec.get("relation") or {}
+    if relation.get("kind") == "异灵" and hp == 0 and eng.units[uid].alive:
+        # 战报把同格的异灵列在目标列表里时生命记为 0（与同格神使同一种表示），不是死亡；
+        # 异灵自己出手的记录里生命是真实值（trial-34-zx6855：目标列表 0，出手记录 3544873）
+        hp = None
+    eng.sync_unit(uid, hp=hp, shield=_num(numbers.get("ashp")),
                   vigour=_num(numbers.get("avg")))
 
 
@@ -591,7 +597,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                 # 战报里的段数少于引擎的段序：记诊断并结束段串，本条按普通记录处理
                 diagnostics.append("%s：奇迹连打段数与战报不一致（引擎 %d 段，战报缺少第 %d 段）"
                                    % (where, len(miracle_run["names"]), miracle_run["index"] + 1))
-                eng.close_miracle_chain()
+                eng.close_miracle_chain(miracle_run["uid"])
                 miracle_run = None
         pred_extra = eng.peek_extra()[0]
         if miracle_seg is not None:
@@ -696,7 +702,6 @@ def replay(battle_input, battle, plugins, handlers=None):
                     last_closed = None
                     names = []
                 if names:
-                    eng.open_miracle_chain()
                     miracle_run = {"uid": actor, "sid": sid, "names": names, "index": 1}
                     chain_segment = (names[0], 0, len(names))
                     skill = miracle_rules.build_segment_skill(skill, names[0])   # 倍率检查按段骨架
@@ -712,7 +717,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                 from_queue=regular, extra=extra_kind, target_count=reported_hit_count,
                 miracle_segment=chain_segment)
             if miracle_run is not None and miracle_run["index"] >= len(miracle_run["names"]):
-                eng.close_miracle_chain()        # 段串的最后一段执行完：结束串（串内的元素变色到此才变回）
+                eng.close_miracle_chain(miracle_run["uid"])   # 段串的最后一段执行完：结束串（整串消耗的效果在此结算）
                 last_closed = (miracle_run["uid"], miracle_run["sid"])
                 miracle_run = None
         observed = Counter(uid for uid, expected in dodge_observed_targets[dodge_observation_start:]
@@ -836,7 +841,7 @@ def replay(battle_input, battle, plugins, handlers=None):
     if miracle_run is not None:
         diagnostics.append("奇迹连打段数与战报不一致（引擎 %d 段，战报只有 %d 段）"
                            % (len(miracle_run["names"]), miracle_run["index"]))
-        eng.close_miracle_chain()
+        eng.close_miracle_chain(miracle_run["uid"])
         miracle_run = None
     apply_reported_psychics(None)               # 战斗在代表事件后结束、之后没有回合末：收尾时补执行暂存的通灵
     _close_shield_window(eng, window, checks["shield"])

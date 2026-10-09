@@ -21,8 +21,9 @@ def first_side(speed_sum, rule, challenger):
 
 
 def queue_members(units):
-    """可进入常规队列的单位：存活且不是神使（战报中同格的神使不进队列，待验证）。"""
-    return [u for u in units if u.alive and (u.spec.get("relation") or {}).get("kind") != "神使"]
+    """可进入常规队列的单位：存活且不是神使（战报中同格的神使不进队列，待验证）、不是异灵（只靠[异灵超杀]出手，规格第二节）。
+    克隆体是普通单位，在常规队列里正常出手。"""
+    return [u for u in units if u.alive and (u.spec.get("relation") or {}).get("kind") not in ("神使", "异灵")]
 
 
 class TurnQueue(object):

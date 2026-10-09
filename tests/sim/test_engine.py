@@ -272,10 +272,10 @@ def test_empty_selection_keeps_targetless_effect_running():
 
 def test_empty_selection_still_reports_planned_effect():
     p = load_plugin({"id": "scene.planned", "name": "空筛选未实现", "status": "待验证", "triggers": [
-        {"when": "大回合开始", "target": "行动者", "do": [{"effect": "变身", "value": 1}]}]})
+        {"when": "大回合开始", "target": "行动者", "do": [{"effect": "固定伤害", "value": 1}]}]})
     data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)], plugins={"0": ["scene.planned"], "1": []})
     result = Engine(data, {"scene.planned": p}).run()
-    assert result["unsupported"][0]["message"] == "积木 变身 尚未实现"
+    assert result["unsupported"][0]["message"] == "积木 固定伤害 尚未实现"
 
 
 def test_after_action_self_damage_kill_skips_basic_vigour():

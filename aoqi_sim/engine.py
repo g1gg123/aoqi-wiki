@@ -3,7 +3,9 @@
 流程：开战 → 大回合（大回合开始 → 双方按常规队列轮流出手 → 大回合结束）→ 胜负。
 具体规则由 aoqi_sim.rules 中的可替换模块决定，多数仍待研究，见 RULE_STATUS。
 """
+import copy
 import math
+import re
 import struct
 from collections import defaultdict
 
@@ -28,6 +30,12 @@ from .rules.target import pick_by_rule, pick_single, pick_with_status
 from .status import (WIDE_ATTACK_STATUS, Status, StatusBook, is_no_action_status)
 
 REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「连续出手」带上原技能类别，如 连续出手:ultimate
+# 变身为某单位的状态名（参数 source 为来源单位 uid，revert 为「出手」时在持有者本次出手结束后变回）
+MORPH_STATUS = "变身"
+# 技能子句插件 ID（装配时为 子句:<raceId>:<normal/ultimate>:N）：变身时复制来源单位的、关闭持有者自身的
+SKILL_CLAUSE_ID = re.compile(r"^子句:\d+:(normal|ultimate):")
+# 异灵超杀的额外出手类型（规格第二节 A2）：不消耗异灵自身的气势
+ALIEN_EXTRA = "异灵超杀"
 MAX_EVENTS = 20000
 MAX_DEPTH = 30
 # [血冠之力]首次达到 3 点给国王的选目标覆盖（持续 1 个完整回合）：按默认目标的横排打纵深最大的 1 位
@@ -145,17 +153,7 @@ class Engine(object):
         self.max_events = max_events
         self.units = {}
         for spec in self.input["units"]:
-            hero = self.input["heroes"].get(str(spec["team"]))
-            u = UnitState(spec, hero)
-            if hero:
-                for k in STATS:
-                    u.flat[k] += hero.get("stats") or 0
-                u.hero_up = float(hero.get("damage_up") or 0.0)
-                u.hero_down = float(hero.get("damage_taken_down") or 0.0)
-                if self.rules["hero_rates"] == "add":
-                    u.flat["伤害提升"] += u.hero_up
-                    u.flat["受伤减少"] += u.hero_down
-            self.units[u.uid] = u
+            self._new_unit(spec)
         self.resources = {0: {}, 1: {}}
         self.psychic_total = {0: 0, 1: 0}          # 阵营整场累计消耗的通灵之魂（通灵累计消耗条件使用）
         self.turn_actors = {0: [], 1: []}
@@ -167,11 +165,6 @@ class Engine(object):
         # 每个阵营「曾经持有过某状态」的单位（获得时记录，死亡或状态被移除后仍保留）：
         # 供条件 team.status_all_dead（「己阵所有带有[X]的精灵都死亡」）判断
         self.status_holders = {0: {}, 1: {}}
-        for u in self.units.values():
-            zoned = self.rules["source_zones"] == "mul"
-            u.status_mods = (lambda uid: lambda: status_mods(self.statuses.all(uid), zoned=zoned))(u.uid)
-            if zoned:
-                u.status_zone_mods = (lambda uid: lambda: status_zone_mods(self.statuses.all(uid)))(u.uid)
         self.unit_counters = defaultdict(int)     # (uid, 名称) → 计数：战意、龙魂等
         self.block_observer = block_observer      # 重放读取扣除前的格挡之力；默认不收集
         self.dodge_observer = None                # 重放比较注入前的闪避概率；默认不收集
@@ -190,7 +183,12 @@ class Engine(object):
         self.miracle_own = {}
         self.current_miracle = None
         self.current_miracle_extra = 0
-        self._miracle_depth = 0                   # 奇迹连打串未结束的层数：串内的「出手」变色等到串结束后才恢复
+        # 变身为他人（规格第三节）：被关闭的插件绑定下标、每个持有者当前开启的变身绑定与自身技能子句绑定。
+        # 绑定列表只追加、不删除（限次计数按下标记录），关闭时记入 _binding_off，见 begin_morph / _sync_morphs
+        self._binding_off = set()
+        self._morph_on = {}
+        self._morph_off = {}
+        self._morph_index = {}
         # 最近一段直接攻击的预测伤害（[杀神戮魂]「等于本次攻击伤害50%」在独立运行时用它兜底）
         self.last_predicted_damage = None
         self.complete_turns = 0                   # 双方完整回合合计
@@ -245,32 +243,55 @@ class Engine(object):
         self.unsupported_list = []
         self._formation_affix_applied = False
 
-    def _bind(self, plugins):
-        """绑定插件：返回 [(插件, 阵营, 持有者 uid 或 None, 参数)]。
+    def _new_unit(self, spec):
+        """按单位输入（开战输入或伴生单位模板）建立战斗状态：英雄技的定值/比例修正、状态修正的读取函数。"""
+        hero = self.input["heroes"].get(str(spec["team"]))
+        u = UnitState(spec, hero)
+        if hero:
+            for k in STATS:
+                u.flat[k] += hero.get("stats") or 0
+            u.hero_up = float(hero.get("damage_up") or 0.0)
+            u.hero_down = float(hero.get("damage_taken_down") or 0.0)
+            if self.rules["hero_rates"] == "add":
+                u.flat["伤害提升"] += u.hero_up
+                u.flat["受伤减少"] += u.hero_down
+        zoned = self.rules["source_zones"] == "mul"
+        u.status_mods = (lambda uid: lambda: status_mods(self.statuses.all(uid), zoned=zoned))(u.uid)
+        if zoned:
+            u.status_zone_mods = (lambda uid: lambda: status_zone_mods(self.statuses.all(uid)))(u.uid)
+        self.units[u.uid] = u
+        return u
 
-        单位插件可写成 {"id", "params"}；带 "plugin" 的是内联插件，按插件格式校验后直接使用。
-        """
+    def _bind(self, plugins):
+        """绑定插件：返回 [(插件, 阵营, 持有者 uid 或 None, 参数)]。"""
         out = []
         for spec in self.input["units"]:
-            for item in spec["plugins"]:
-                pid, given = (item, {}) if isinstance(item, str) else (item["id"], item.get("params") or {})
-                if isinstance(item, dict) and "plugin" in item:
-                    try:
-                        plugin = load_plugin(item["plugin"], "单位 %s 的内联插件" % spec["uid"])
-                    except PluginError as e:
-                        raise InputError(str(e)) from None
-                    if plugin["id"] != pid:
-                        raise InputError("单位 %s 的内联插件 ID %s 与 %s 不一致" % (spec["uid"], plugin["id"], pid))
-                elif pid in plugins:
-                    plugin = plugins[pid]
-                else:
-                    raise InputError("单位 %s 引用了不存在的插件 %s" % (spec["uid"], pid))
-                out.append((plugin, spec["team"], spec["uid"], self._params(plugin, given, "单位 %s" % spec["uid"])))
+            out.extend(self._bind_spec(spec, plugins))
         for team in (0, 1):
             for pid in self.input["scene"]["plugins"][str(team)]:
                 if pid not in plugins:
                     raise InputError("阵营 %d 的场景插件 %s 不存在" % (team, pid))
                 out.append((plugins[pid], team, None, self._params(plugins[pid], {}, "阵营 %d" % team)))
+        return out
+
+    def _bind_spec(self, spec, plugins=None):
+        """一只单位的插件绑定：单位插件可写成 {"id", "params"}；带 "plugin" 的是内联插件，按插件格式校验后直接使用。"""
+        plugins = self.plugin_registry if plugins is None else plugins
+        out = []
+        for item in spec["plugins"]:
+            pid, given = (item, {}) if isinstance(item, str) else (item["id"], item.get("params") or {})
+            if isinstance(item, dict) and "plugin" in item:
+                try:
+                    plugin = load_plugin(item["plugin"], "单位 %s 的内联插件" % spec["uid"])
+                except PluginError as e:
+                    raise InputError(str(e)) from None
+                if plugin["id"] != pid:
+                    raise InputError("单位 %s 的内联插件 ID %s 与 %s 不一致" % (spec["uid"], plugin["id"], pid))
+            elif pid in plugins:
+                plugin = plugins[pid]
+            else:
+                raise InputError("单位 %s 引用了不存在的插件 %s" % (spec["uid"], pid))
+            out.append((plugin, spec["team"], spec["uid"], self._params(plugin, given, "单位 %s" % spec["uid"])))
         return out
 
     def _bind_psychics(self):
@@ -451,7 +472,8 @@ class Engine(object):
                 self.unit_counters[key] = 0
         if self.first_team is None:              # 先手方在第一个大回合按全员速度决定，整场不变（2 种阵容配置实测）
             speed = {t: sum(u.speed or 0 for u in self.units.values()
-                            if u.team == t and u.alive and u.spec["relation"] is None) for t in (0, 1)}
+                            if u.team == t and u.alive
+                            and (u.spec["relation"] or {}).get("kind") in (None, "克隆")) for t in (0, 1)}
             self.first_team = first_side(speed, self.rules["first"], self.input["scene"]["challenger"])
         first = self.first_team
         self.queue.start_round(queue_members(self.units.values()), self.rules["order"], first)
@@ -649,6 +671,7 @@ class Engine(object):
                 status.duration = duration
         for name in expired:
             self._emit({"type": "状态结束", "unit": uid, "name": name})
+        self._sync_morphs()
 
     def _play_round(self, n):
         self.begin_round(n)
@@ -679,7 +702,10 @@ class Engine(object):
             if (u.alive or servant_action) and not self._skip_action(uid):
                 if kind.startswith(REPEAT_PREFIX):  # 连续出手：沿用原技能类别，不按气势重选
                     skill_kind = repeat[0]
+                    vigour_before = u.vigour if extra == ALIEN_EXTRA else None
                     self.execute(u, skill_kind, self.skill_for(u, skill_kind), extra=extra)
+                    if vigour_before is not None:    # 异灵超杀不消耗异灵自身的气势（规格第二节 A2）
+                        u.vigour = vigour_before
                 else:
                     self._act(u, extra=kind)
 
@@ -718,11 +744,16 @@ class Engine(object):
         kind = self.choose_kind(u)
         self.execute(u, kind, self.skill_for(u, kind), from_queue=from_queue, extra=extra)
 
+    def _attackable(self, unit):
+        """能否被选为攻击目标：秩序 6855 的异灵不会被攻击（trial-32-D 白板两次都没选它；trial-34-zx6855 里
+        异灵只以 0 生命出现在目标列表里、从未受到伤害），待验证。"""
+        return (unit.spec.get("relation") or {}).get("kind") != "异灵"
+
     def pick_target(self, u, skill, report=True, exclude=()):
         """单体技能的默认目标：[集中]（全体/横向/纵向）、[隐身]与技能选目标规则（rules/target）。没有可选目标时返回 None。"""
         excluded = set(exclude or ())
         enemies = [(e.uid, e.slot) for e in self.units.values()
-                   if e.team != u.team and e.alive and e.uid not in excluded]
+                   if e.team != u.team and e.alive and e.uid not in excluded and self._attackable(e)]
         if self.statuses.has(u.uid, "解神掌控"):
             marked = [enemy for enemy in enemies if self.statuses.has(enemy[0], "解神印记")]
             if marked:
@@ -746,7 +777,7 @@ class Engine(object):
             target_rule = {"kind": "横排最后"}
             overridden = True
         if target_rule:
-            power, restrained, health, marked = {}, set(), {}, set()
+            power, restrained, health, marked, no_action = {}, set(), {}, set(), set()
             for uid, slot in enemies:
                 enemy = self.units[uid]
                 value = enemy.spec.get("power_max")
@@ -756,8 +787,10 @@ class Engine(object):
                     restrained.add(uid)
                 if target_rule.get("status") and self.statuses.has(uid, target_rule["status"]):
                     marked.add(uid)
+                if any(is_no_action_status(self.statuses.get(uid, name)) for name in self.statuses.names(uid)):
+                    no_action.add(uid)
             tuid = pick_by_rule(target_rule, u.slot, enemies, focus, hidden, power, restrained,
-                                health=health, marked=marked)
+                                health=health, marked=marked, no_action=no_action)
             if tuid is not None:
                 return tuid
             if report and not overridden:
@@ -772,7 +805,7 @@ class Engine(object):
             excluded = set(exclude or ())
             picked = []
             enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
-                       if enemy.team != u.team and enemy.alive]
+                       if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
             focus = {}
             for uid, slot in enemies:
                 for name in self.statuses.names(uid):
@@ -826,7 +859,12 @@ class Engine(object):
         self.add_counter(unit.uid, "金玉借出暴击率", -amount, "金玉团子")
 
     def skill_for(self, u, kind):
-        """本次出手用的技能：「变身为契约精灵」期间用契约精灵的同类技能（极 7532，待验证），否则用自己的。"""
+        """本次出手用的技能：「变身为某单位」期间用来源单位的同类技能（规格第三节），「变身为契约精灵」期间用契约
+        精灵的同类技能（极 7532，待验证），否则用自己的。"""
+        morph = self.statuses.get(u.uid, MORPH_STATUS)
+        if morph is not None and morph.params.get("source") in self.units:
+            source = self.units[morph.params["source"]]
+            return self._reinforced_skill(u, dict(source.spec["skills"][kind]))
         if self.statuses.has(u.uid, TRANSFORM_STATUS):
             contract = next((c for c in sorted(self.units.values(), key=lambda c: (c.slot, c.uid))
                              if (c.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
@@ -868,8 +906,8 @@ class Engine(object):
 
     def miracle_plan(self, u):
         """超杀按持有的奇迹拆段的段序：持有词条[奇迹连打]的单位，按阵营释放顺序表取其持有的奇迹；否则为空。"""
-        if not self.statuses.has(u.uid, miracle_rules.MIRACLE_STATUS):
-            return []
+        if not self.statuses.has(u.uid, miracle_rules.MIRACLE_STATUS) or self.statuses.has(u.uid, MORPH_STATUS):
+            return []                             # 变身中用的是来源单位的技能，不按自己的奇迹拆段
         held = self.miracle_held.get(u.uid, set())
         return [name for name in self.miracle_release[u.team] if name in held]
 
@@ -894,15 +932,6 @@ class Engine(object):
                 self.miracle_held[mate.uid].add(own)
         self._emit({"type": "效果", "effect": "奇迹共缔", "unit": uid, "miracle": own,
                     "release": list(self.miracle_release[team]), "source": source})
-
-    def open_miracle_chain(self):
-        """开始一串奇迹连打（同一次超杀的多段）：串内的「出手」元素变化等到串结束后才恢复。"""
-        self._miracle_depth += 1
-
-    def close_miracle_chain(self):
-        self._miracle_depth = max(0, self._miracle_depth - 1)
-        if self._miracle_depth == 0:
-            self._restore_pending_elements("出手")
 
     def _execute_miracle_segment(self, u, name, index, total, skill, targets, judgments, applied, from_queue,
                                  extra, target_count):
@@ -935,7 +964,6 @@ class Engine(object):
         """
         predicted = []
         total = len(names)
-        self.open_miracle_chain()
         try:
             for index, name in enumerate(names):
                 if index > 0 and not u.alive:
@@ -948,8 +976,15 @@ class Engine(object):
                     from_queue if first else False, extra if first else miracle_rules.EXTRA_KIND,
                     target_count if first else None))
         finally:
-            self.close_miracle_chain()
+            self.close_miracle_chain(u.uid)
         return predicted
+
+    def close_miracle_chain(self, uid):
+        """一串奇迹连打结束（含中途死亡中止、重放逐段执行的段串）：触发「奇迹连打结束」时机。
+
+        [元素变化·进攻]等「整串消耗一次」的效果在这里结算（规格第一节第 3 条）；段内的变色已在各段结束时变回。
+        """
+        self.fire("奇迹连打结束", actor=self.units[uid])
 
     def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None,
                 target_count=None, miracle_segment=None):
@@ -993,6 +1028,8 @@ class Engine(object):
         # 「变身为契约精灵（持续1次完整出手）」：出手开始时已变身的，整次出手（含出手结算后钩子）结束后变回；
         # 本次出手中才获得的留到下一次出手
         transformed = self.statuses.has(u.uid, TRANSFORM_STATUS)
+        morph = self.statuses.get(u.uid, MORPH_STATUS)
+        morph_revert = morph is not None and morph.params.get("revert") == "出手"
         hit_targets = set()
         preserved_statuses = {}
         self.execute_target_stack.append(hit_targets)
@@ -1014,11 +1051,11 @@ class Engine(object):
                 self._restore_pending_elements("出手")
                 if transformed:
                     self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
+                if morph_revert and self.statuses.get(u.uid, MORPH_STATUS) is morph:
+                    self.end_morph(u.uid, "出手结束")
 
     def _restore_pending_elements(self, duration):
         """「持续1次出手」的属性改写到期：变回原属性（[灵初亚咪]的「变为克制…的属性」）。"""
-        if duration == "出手" and self._miracle_depth > 0:
-            return                                 # 奇迹连打的整串段共用这次变色，串结束（close_miracle_chain）后才变回（待验证）
         remaining = []
         for item in self.pending_element_restores:
             if item["duration"] != duration:
@@ -1157,6 +1194,147 @@ class Engine(object):
         self._settle_borrowed_crit(u)
         return predicted
 
+    # ---- 伴生单位（克隆体、异灵，规格第二节）----
+    def _free_slot(self, team):
+        """己阵最靠前的空位：纵深 slot // 3 最小，同纵深取格子编号小者（即 slot 最小的空位）；没有时为 None。"""
+        taken = {u.slot for u in self.units.values() if u.team == team}
+        free = [slot for slot in range(9) if slot not in taken]
+        return free[0] if free else None
+
+    def create_companion(self, owner_uid, kind, source_uid=None, virtual_contract=None, source="伴生"):
+        """开战时创建伴生单位（规格第二节）。
+
+        克隆：复制被克隆单位（source_uid）的技能与天命插件，面板与开战值取持有者（以撒）的；落在己阵最靠前的空位，
+        仍在常规队列里出手。异灵：复制持有者的「异灵」模板（装配时由「异灵：」原文得出），同格、不进常规队列。
+        virtual_contract 是只参与契约种族判断的虚拟契约（克隆极时为元素极 7396，不生成单位）。
+        战报里已有同类伴生单位（from-report 已认出）时不重复创建。
+        """
+        owner = self.units[owner_uid]
+        existing = next((u for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid))
+                         if (u.spec.get("relation") or {}).get("kind") == kind
+                         and (u.spec.get("relation") or {}).get("owner") == owner_uid), None)
+        if existing is not None:
+            self._emit({"type": "伴生", "unit": existing.uid, "kind": kind, "owner": owner_uid,
+                        "note": "战报已有该伴生单位，不重复创建", "source": source})
+            return existing
+        if kind == "克隆":
+            if source_uid not in self.units:
+                self.unsupported("克隆没有可克隆的精灵", source)
+                return None
+            template = copy.deepcopy(self.units[source_uid].spec)
+            # 继承契约复制来的插件（「继承:」前缀）属于契约精灵的天命，克隆体没有该契约，不带过去
+            template["plugins"] = [item for item in template["plugins"]
+                                   if not (item if isinstance(item, str) else item["id"]).startswith("继承:")]
+            template["name"] = owner.spec.get("name") or template.get("name")
+            slot = self._free_slot(owner.team)
+            if slot is None:
+                self.unsupported("己阵没有空位，无法创建克隆体", source)
+                return None
+        elif kind == "异灵":
+            template = owner.spec.get("companion")
+            if not isinstance(template, dict):
+                self.unsupported("%s 没有异灵模板，无法创建异灵" % owner_uid, source)
+                return None
+            template = copy.deepcopy(template)
+            slot = owner.slot                    # 异灵与本体同格（同格不占新格）
+        else:
+            self.unsupported("未知的伴生单位类型 %s" % kind, source)
+            return None
+        uid = "%s#%s" % (owner_uid, kind)
+        relation = {"kind": kind, "owner": owner_uid}
+        if source_uid is not None:
+            relation["source"] = source_uid
+        template.update({"uid": uid, "team": owner.team, "fighter_id": uid, "slot": slot,
+                         "panel": copy.deepcopy(owner.spec["panel"]), "relation": relation,
+                         "initial": None, "handlers": []})
+        if kind == "异灵":
+            template["element"] = owner.spec.get("element")
+            template["tags"] = list(dict.fromkeys(list(template.get("tags") or []) + ["异灵"]))
+        if virtual_contract is not None:
+            template["virtual_contract"] = int(virtual_contract)
+        unit = self._new_unit(template)
+        self.bindings.extend(self._bind_spec(template))
+        self._emit({"type": "伴生", "unit": uid, "kind": kind, "owner": owner_uid, "slot": slot,
+                    "source": source, "source_unit": source_uid, "race_id": template.get("race_id"),
+                    "virtual_contract": template.get("virtual_contract")})
+        return unit
+
+    def grant_alien_ultimate(self, owner_uid, source):
+        """[异灵超杀]：消耗持有者的 1 次[异灵超杀]，令其异灵立刻超杀 1 次（排在本次出手的额外出手之后）。"""
+        alien = next((u for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid))
+                      if (u.spec.get("relation") or {}).get("kind") == "异灵"
+                      and (u.spec.get("relation") or {}).get("owner") == owner_uid), None)
+        if alien is None or not alien.alive or not self.statuses.has(owner_uid, "异灵超杀"):
+            return
+        self.consume_status(owner_uid, "异灵超杀", source)
+        self.grant_extra_action(alien.uid, ALIEN_EXTRA, source)
+
+    # ---- 变身为某单位（规格第三节）----
+    def begin_morph(self, holder_uid, source_uid, until, source):
+        """「变身为某单位」：持有者保留生命、面板与状态，技能骨架与技能子句插件换成来源单位的，天命与词条不带过来。
+
+        until 为「大回合」：持续到本大回合结束（帝释天 6658）；为「出手」：持有者下一次出手结束后变回（黯轨 7152）。
+        来源单位的技能子句插件（子句:<raceId>:normal|ultimate:N）动态绑定到持有者，持有者自己的技能子句在变身期间关闭；
+        同一持有者再次变身时先变回，再换成新的来源。
+        """
+        if until not in ("大回合", "出手"):
+            self.unsupported("变身持续单位 %s 未建模" % until, source)
+            return
+        holder, source_unit = self.units[holder_uid], self.units[source_uid]
+        self.end_morph(holder_uid, "变身替换")
+        duration = {"unit": "大回合", "left": 1} if until == "大回合" else None
+        revert = "出手" if until == "出手" else None
+        self.add_status(holder_uid, Status(MORPH_STATUS, source, duration=duration,
+                                           params={"source": source_uid, "revert": revert}), source)
+        off = []
+        for bi, (plugin, _team, owner_uid, _params) in enumerate(self.bindings):
+            if owner_uid == holder_uid and bi not in self._binding_off and SKILL_CLAUSE_ID.match(plugin["id"]):
+                self._binding_off.add(bi)
+                off.append(bi)
+        on = []
+        for item in source_unit.spec["plugins"]:
+            pid = item if isinstance(item, str) else item["id"]
+            if not SKILL_CLAUSE_ID.match(pid):
+                continue                          # 天命、词条与精灵插件不随变身带过来（技能子句插件含注册表中的）
+            for plugin, team, owner_uid, params in self._bind_spec({"uid": holder_uid, "team": holder.team,
+                                                                   "plugins": [item]}):
+                key = (holder_uid, pid)
+                bi = self._morph_index.get(key)
+                if bi is None:
+                    self.bindings.append((plugin, team, owner_uid, params))
+                    bi = len(self.bindings) - 1
+                    self._morph_index[key] = bi
+                else:
+                    self.bindings[bi] = (plugin, team, owner_uid, params)
+                self._binding_off.discard(bi)
+                on.append(bi)
+        self._morph_off[holder_uid] = off
+        self._morph_on[holder_uid] = on
+        self._emit({"type": "变身", "unit": holder_uid, "source_unit": source_uid, "until": until,
+                    "bindings": len(on), "source": source})
+
+    def end_morph(self, holder_uid, source):
+        """变回本体：移除变身状态，关闭来源单位的技能子句绑定，恢复持有者自己的技能子句绑定。"""
+        if self.statuses.has(holder_uid, MORPH_STATUS):
+            self.remove_status(holder_uid, MORPH_STATUS, source)
+        self._unbind_morph(holder_uid)
+
+    def _unbind_morph(self, holder_uid):
+        on = self._morph_on.pop(holder_uid, None)
+        if on is None:
+            return
+        for bi in on:
+            self._binding_off.add(bi)
+        for bi in self._morph_off.pop(holder_uid, []):
+            self._binding_off.discard(bi)
+        self._emit({"type": "变身结束", "unit": holder_uid})
+
+    def _sync_morphs(self):
+        """变身状态已不存在（到期、被移除）的持有者立刻变回：绑定随之关闭。"""
+        for holder_uid in list(self._morph_on):
+            if not self.statuses.has(holder_uid, MORPH_STATUS):
+                self._unbind_morph(holder_uid)
+
     # ---- 额外出手与额外完整回合 ----
     def _is_servant(self, unit):
         relation = unit.spec.get("relation") or {}
@@ -1185,6 +1363,10 @@ class Engine(object):
                 self.pending_extra.append((uid, repeat))
             else:
                 self.pending_extra = [(uid, repeat)] + self.pending_extra
+            self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind, "source": source})
+        elif kind == ALIEN_EXTRA:
+            # [异灵超杀]：排在已待发的额外出手之后执行（见 _drain_extra），不消耗异灵自身的气势
+            self.pending_extra.append((uid, REPEAT_PREFIX + "ultimate:" + ALIEN_EXTRA))
             self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind, "source": source})
         elif kind == "连续出手":
             # 「连续出手N次」：本次出手后立即再用同一类技能出手 N-1 次（御界次元·龙尊 6645，待验证）；
@@ -2019,6 +2201,12 @@ class Engine(object):
                 if (status.params or {}).get("until_shield_zero"):
                     self.remove_status(t.uid, status.name, "灵盾归零")
         t.hp = max(0, t.hp - (dealt - absorbed))
+        if t.hp > 0 and t.max_hp > 0:
+            # 「自身生命值低于生命值上限的X%时移除」的状态（参数 until_hp_below_rate；克隆体的[集中·全体]）
+            for status in list(self.statuses.all(t.uid)):
+                rate = (status.params or {}).get("until_hp_below_rate")
+                if rate is not None and t.hp < t.max_hp * rate:
+                    self.remove_status_instance(t.uid, status, "生命值低于阈值")
         self._emit(dict(info, instant_roll=info.get("instant_roll"), type="伤害",
                         actor=a.uid, target=t.uid, source=source, value=dealt,
                         shield_damage=absorbed, hp_damage=dealt - absorbed, hp_after=t.hp))
@@ -2443,6 +2631,8 @@ class Engine(object):
         try:
             same_event_groups = set()
             for bi, (plugin, team, owner_uid, params) in enumerate(self.bindings):
+                if bi in self._binding_off:          # 变身结束后关闭的技能子句绑定（见 begin_morph）
+                    continue
                 owner = self.units.get(owner_uid) if owner_uid else None
                 if owner is not None and not owner.alive and target is not owner and not any(
                         trig["when"] == timing and trig.get("allow_dead_owner")
@@ -2494,6 +2684,7 @@ class Engine(object):
                         continue
                     for eff in trig["do"]:
                         apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
+            self._sync_morphs()
             for api in self.handler_bindings:     # 同一时机先插件、后处理器
                 owner = self.units[api.owner_uid] if api.owner_uid is not None else None
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,

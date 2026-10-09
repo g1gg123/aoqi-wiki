@@ -8,7 +8,7 @@ import re
 from aoqi_client.formation_code import FormationCodeError, build_slots, decode, pets_by_base, race_info
 from aoqi_client.panel import PanelError, progression_props, template_key
 
-from .assemble import INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, assemble_unit
+from .assemble import INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, SPIRIT_COMPANIONS, assemble_unit
 from .psychic_runtime import psychic_gaps
 from .damage import skill_multiplier
 from .miracle import TEAM_RACES as MIRACLE_TEAM_RACES
@@ -80,6 +80,8 @@ def skill_entry(src, sid):
     if "rest_multiplier" in attack:              # 首位目标与其他目标倍率不同
         entry["multiplier"] = attack["multiplier"]
         entry["rest_multiplier"] = attack["rest_multiplier"]
+    if parsed.get("alter") is not None:          # 「异灵：」之后的原文属于伴生的异灵（装配时生成异灵模板）
+        entry["alter"] = parsed["alter"]
     return entry
 
 
@@ -217,6 +219,8 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         return tuple(texts)
 
     for u in units:
+        if (u.get("relation") or {}).get("kind") == "异灵":
+            continue                             # 异灵的技能与插件来自本体的「异灵：」原文，见下面第二遍
         pet = (src.get("dictionary") or {}).get(str(u["race_id"])) or {}
         race_id = _race_number(u["race_id"])
         info = race_infos.get(race_id)
@@ -234,6 +238,18 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         r["clauses"].extend(_attach_psychic(src, u, pet))
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
+    for u in units:
+        if (u.get("relation") or {}).get("kind") != "异灵":
+            continue
+        owner = next((o for o in units if o["uid"] == u["relation"].get("owner")), None)
+        template = (owner or {}).get("companion")
+        if template is None:
+            out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": [], "entries": []}
+            continue
+        u["skills"] = copy.deepcopy(template["skills"])
+        u["plugins"] = copy.deepcopy(template["plugins"])
+        u["tags"] = list(dict.fromkeys(list(u.get("tags") or []) + ["异灵"]))
+        out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": [], "entries": []}
     for u in units:
         _inherit_contract(u, units, plugins or {}, out)
         _inherit_servant_legend3(u, units, plugins or {}, out)
@@ -960,6 +976,65 @@ def _summon_records(battle, fighters_by_team):
     return out
 
 
+def _identify_aliens(units, warnings):
+    """声明了伴生种类「异灵」的本体（秩序 6855）的异灵：同格、种族号为本体 +1 的未关联单位（规格第二节 A2）。
+
+    先于同格神使推断认出，否则会被当成神使。技能与插件在 _assemble 第二遍改用本体的异灵模板。
+    只认精灵插件声明了 companion 的本体；恒规秩序龙尊 7355 的异灵仍按同格神使处理（其插件自行建模）。
+    """
+    for owner in units:
+        companion = SPIRIT_COMPANIONS.get(_race_number(owner.get("base_race_id", owner.get("race_id"))))
+        if not companion or companion.get("kind") != "异灵":
+            continue
+        skills = owner.get("skills") or {}
+        if not any(isinstance(skills.get(kind), dict) and skills[kind].get("alter") for kind in ("normal", "ultimate")):
+            continue
+        for u in units:
+            if (u is owner or u["team"] != owner["team"] or u["slot"] != owner["slot"]
+                    or u.get("relation") is not None):
+                continue
+            if _race_number(u.get("race_id")) == _race_number(owner.get("race_id")) + 1:
+                u["relation"] = {"kind": "异灵", "owner": owner["uid"]}
+                warnings.append("队 %d 单位 %s（%s）为 %s 的异灵（同格，按「异灵：」原文装配，待验证）"
+                                % (u["team"], u["fighter_id"], u.get("name"), owner["uid"]))
+
+
+def _identify_clones(units, warnings, linked_units):
+    """克隆体（规格第二节 A1）：与己阵某位精灵同名、种族号不同的未关联单位，克隆的是同横排最前的敌方同种族精灵。
+
+    持有者由精灵插件声明的伴生种类（SPIRIT_COMPANIONS）判断；克隆体的面板取持有者的（生命、双攻、双防、破击率等），
+    虚拟契约按声明的映射（克隆极 → 元素极 7396）。
+    """
+    for owner in units:
+        companion = SPIRIT_COMPANIONS.get(_race_number(owner.get("base_race_id", owner.get("race_id"))))
+        if not companion or companion.get("kind") != "克隆":
+            continue
+        for clone in units:
+            if (clone is owner or clone["team"] != owner["team"] or clone.get("relation") is not None
+                    or clone.get("name") != owner.get("name")
+                    or _race_number(clone.get("race_id")) == _race_number(owner.get("race_id"))):
+                continue
+            enemies = [e for e in units if e["team"] != clone["team"]
+                       and _race_number(e.get("race_id")) == _race_number(clone.get("race_id"))]
+            same_row = [e for e in enemies if e["slot"] % 3 == owner["slot"] % 3] or enemies
+            source = min(same_row, key=lambda e: (e["slot"] // 3, e["slot"]), default=None)
+            relation = {"kind": "克隆", "owner": owner["uid"]}
+            if source is not None:
+                relation["source"] = source["uid"]
+            clone["relation"] = relation
+            if owner.get("panel") is not None:
+                clone["panel"] = copy.deepcopy(owner["panel"])
+            virtual = {str(k): int(v) for k, v in (companion.get("virtual_contract") or {}).items()}
+            if source is not None and str(_race_number(source.get("race_id"))) in virtual:
+                clone["virtual_contract"] = virtual[str(_race_number(source.get("race_id")))]
+            clone["tags"] = list(dict.fromkeys(list(clone.get("tags") or []) + ["克隆"]))
+            linked_units.append({"uid": clone["uid"], "kind": "克隆", "record_id": None, "owner": owner["uid"],
+                                 "source": source["uid"] if source is not None else None})
+            warnings.append("队 %d 单位 %s（%s）为 %s 的克隆体，克隆 %s（面板取本体，属性待验证）"
+                            % (clone["team"], clone["fighter_id"], clone.get("name"), owner["uid"],
+                               source["uid"] if source is not None else "无"))
+
+
 def _infer_relations(units, warnings):
     """未明确关联的同格单位按起始气势推断主体，其余归为神使。
 
@@ -1218,16 +1293,20 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         if contract.get("relation") is None:      # 背包/对手记录没给出时，按战报召唤记录补（精灵试用没有这两种记录）
             contract["relation"] = {"kind": "契约", "owner": owner_uid}
             contracts.append({"owner": owner_uid, "contract": contract["uid"]})
+    _identify_aliens(units, warnings)
     _infer_relations(units, warnings)
+    _identify_clones(units, warnings, linked_units)     # 克隆体的面板取本体，须先于下面的「没有面板」告警
     units_by_uid = {unit["uid"]: unit for unit in units}
     for unit in units:
-        if trial:
-            continue
         relation = unit.get("relation") or {}
-        owner = units_by_uid.get(relation.get("owner")) if relation.get("kind") == "神使" else None
+        kind = relation.get("kind")
+        # 异灵（秩序 6855）没有养成模板，试用模式下同样复制本体面板（生命与本体相同，trial-34-zx6855）
+        if trial and kind != "异灵":
+            continue
+        owner = units_by_uid.get(relation.get("owner")) if kind in ("神使", "异灵") else None
         if unit["panel"] is not None or owner is None or owner["panel"] is None:
             continue
-        if not _same_base_race(unit.get("race_id"), owner.get("race_id"), race_bases):
+        if kind != "异灵" and not _same_base_race(unit.get("race_id"), owner.get("race_id"), race_bases):
             continue
         unit["panel"] = copy.deepcopy(owner["panel"])
         unit["tags"].append("异灵")

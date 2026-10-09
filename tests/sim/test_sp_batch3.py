@@ -350,7 +350,8 @@ def test_actual_skill_clauses_are_registered_without_unmodeled_remainder(race, n
     owner["skills"]["ultimate"]["clauses"] = parse_skill(ultimate)["clauses"]
     out = assemble_unit(owner, legend, set(), ())
     assert out["clauses"] == []
-    all_clauses = parse_skill(normal)["clauses"] + parse_skill(ultimate)["clauses"] + split_clauses(legend)
+    # 「异灵：」之后的原文不再是本体子句（属于伴生的异灵），注册文本对照原始分段
+    all_clauses = split_clauses(normal) + split_clauses(ultimate) + split_clauses(legend)
     for _, text in SPIRIT_PLUGINS[race]:
         if race == 7170 and "超星龙息" in text:
             continue

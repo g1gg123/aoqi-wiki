@@ -294,8 +294,8 @@ def test_boolean_event_and_owner_conditions_compare_true_and_false(
 
 
 def test_planned_effect_loads():
-    p = load_plugin(plugin(do=[{"effect": "变身", "value": 1}]))
-    assert p["triggers"][0]["do"][0]["effect"] == "变身"
+    p = load_plugin(plugin(do=[{"effect": "固定伤害", "value": 1}]))
+    assert p["triggers"][0]["do"][0]["effect"] == "固定伤害"
 
 
 def test_load_dir_and_duplicate_ids(tmp_path):
@@ -362,11 +362,11 @@ def test_apply_effect_dispatches():
     apply_effect(eng, {"effect": "属性加成", "stat": "双攻", "value": 5}, ["0:1"], ctx, "插件 x")
     apply_effect(eng, {"effect": "改阵营资源", "resource": "通灵之魂", "value": -3, "side": "敌阵"}, [], ctx, "插件 x")
     apply_effect(eng, {"effect": "百分比伤害", "multiplier": 0.5}, ["1:2"], ctx, "插件 x")
-    apply_effect(eng, {"effect": "变身", "value": 1}, ["0:1"], ctx, "插件 x")
+    apply_effect(eng, {"effect": "固定伤害", "value": 1}, ["0:1"], ctx, "插件 x")
     assert eng.calls == [
         ("add_bonus", "0:1", "超物攻", 5, "flat", "插件 x"), ("add_bonus", "0:1", "超魔攻", 5, "flat", "插件 x"),
         ("change_resource", 1, "通灵之魂", -3, "插件 x"), ("strike", "0:1", "1:2", 0.5, "插件 x"),
-        ("unsupported", "积木 变身 尚未实现", "插件 x")]
+        ("unsupported", "积木 固定伤害 尚未实现", "插件 x")]
     eng.calls = []
     apply_effect(eng, {"effect": "百分比伤害", "multiplier": 0.5}, ["1:2"], dict(ctx, owner=None), "插件 y")
     assert eng.calls == [("unsupported", "场景插件的百分比伤害没有攻击者", "插件 y")]

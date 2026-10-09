@@ -1,5 +1,6 @@
 """自动装配：按技能描述、raceId 与养成编码给单位挂上词条插件、专属处理器、养成插件和子句翻译插件，
 并列出未建模的子句与词条。"""
+import copy
 import json
 import logging
 from pathlib import Path
@@ -27,6 +28,8 @@ _BLOCK_POWER = re.compile(r"(\d+)点\[格挡之力\]")
 _SKILL_PREFIX = re.compile(r"^(?:普攻|超杀|天命)：")
 _LOG = logging.getLogger(__name__)
 SPIRIT_REQUIREMENTS = {}
+# 精灵插件声明的伴生单位（本体 raceId → {"kind", "virtual_contract"}），由 build_spirit_registry 填入
+SPIRIT_COMPANIONS = {}
 
 # 契约关系与契约精灵单位来自战报和阵型，召唤动作由引擎处理，不生成插件或记入未建模清单。
 ENGINE_CLAUSES = (
@@ -41,6 +44,7 @@ def build_spirit_registry(path=None):
     on_clause = set()
     seen = set()
     requirements = {}
+    companions = {}
     for full in sorted(root.rglob("*.json")):
         relative = full.relative_to(root).as_posix()
         try:
@@ -51,6 +55,10 @@ def build_spirit_registry(path=None):
         plugin = load_plugin(data, str(full))
         pid = plugin["id"]
         requirements[pid] = list(plugin.get("requires") or [])
+        if plugin.get("companion"):
+            for entry in plugin["register"]:
+                for race in entry["races"]:
+                    companions[race] = dict(plugin["companion"])
         if pid in seen:
             raise PluginError("插件 ID %s 重复：%s" % (pid, full))
         seen.add(pid)
@@ -63,6 +71,8 @@ def build_spirit_registry(path=None):
     if path is None:
         SPIRIT_REQUIREMENTS.clear()
         SPIRIT_REQUIREMENTS.update(requirements)
+        SPIRIT_COMPANIONS.clear()
+        SPIRIT_COMPANIONS.update(companions)
     return {race: [pair for key, pair in sorted(items, key=lambda item: item[0])]
             for race, items in entries.items()}, on_clause
 
@@ -298,6 +308,9 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             _attach(unit, item)
             attached_ids.add(pid)
     clauses, entries, translated = [], [], []
+    companion = _alien_companion(unit, entry_ids, handler_races, clauses, entries)
+    if companion is not None:
+        unit["companion"] = companion
     spirit_plugins = SPIRIT_PLUGINS.get(base_race, ())
     if base_race == _LOVE_BASE:                  # 本体或皮肤实际使用覆盖技能时才挂（不看本体归属）
         skills = list(unit["skills"].values()) + list((unit.get("skill_book") or {}).values())
@@ -533,6 +546,37 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     for item in translated:                      # 子句插件排在词条插件之后，同一时机先结算常驻词条
         _attach(unit, item)
     return {"clauses": clauses, "entries": entries}
+
+
+def _alien_companion(unit, entry_ids, handler_races, clauses, entries):
+    """「异灵：」原文得出的异灵模板（规格第二节 A2）：异灵与本体同格，技能号为本体技能号 +1，种族号为本体 +1。
+
+    异灵的普攻、超杀骨架与子句按「异灵：」之后的原文装配（子句插件挂在异灵上）；本体的子句里已不含这些原文。
+    返回模板字典（不含单位 uid、阵营与格子，由引擎开战时补全），没有异灵原文时返回 None。
+    """
+    skills = unit.get("skills") or {}
+    alters = {kind: (skills.get(kind) or {}).get("alter") for kind in ("normal", "ultimate")}
+    if not any(alters.values()):
+        return None
+    base_race = unit.get("base_race_id", unit.get("race_id"))
+    race = int(base_race) + 1
+    template = {"uid": "%s#异灵" % unit.get("uid"), "team": unit.get("team"), "fighter_id": "异灵",
+                "race_id": race, "base_race_id": race, "name": "异灵", "slot": None, "tags": ["异灵"],
+                "plugins": [], "skills": {}, "relation": None, "initial": None, "panel": None}
+    for kind in ("normal", "ultimate"):
+        owner_skill = skills.get(kind) or {}
+        alter = alters[kind] or {"attack": None, "clauses": []}
+        skill = {key: copy.deepcopy(value) for key, value in (alter.get("attack") or {}).items()}
+        skill["id"] = (owner_skill.get("id") or 0) + 1 if isinstance(owner_skill.get("id"), int) else None
+        skill["clauses"] = list(alter.get("clauses") or [])
+        template["skills"][kind] = skill
+    companion_unit = {"uid": template["uid"], "team": template["team"], "race_id": race, "base_race_id": race,
+                      "skills": template["skills"], "plugins": [], "tags": ["异灵"]}
+    result = assemble_unit(companion_unit, "", entry_ids, handler_races)
+    clauses.extend("异灵：%s" % clause for clause in result["clauses"])
+    entries.extend(result["entries"])
+    template["plugins"] = companion_unit["plugins"]
+    return template
 
 
 def _love_remainder(clause):

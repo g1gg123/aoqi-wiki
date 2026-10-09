@@ -128,6 +128,13 @@ IMPLEMENTED = {
     "奇迹共缔": {},
     # 永久改属性（灵初奇迹团队在英雄技 307266 下变为神无极）
     "改属性": {"element": "str"},
+    # ---- 第 5 批：最后五只（规格第二、三节）----
+    # 开战创建伴生单位：克隆体（复制 source 选择器选中的敌方精灵的技能与天命）或异灵（复制持有者的异灵模板）
+    "创建伴生": {"kind": "str", "source?": "str", "virtual_contract?": "dict"},
+    # 「变身为某单位」：持有者保留生命与面板，技能换成 source 选择器选中的单位的；until 为「大回合」或「出手」
+    "变身": {"source": "str", "until?": "str"},
+    # [异灵超杀]：消耗持有者的 1 次[异灵超杀]，令其异灵立刻超杀 1 次
+    "异灵超杀": {},
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
                 "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升",
@@ -135,6 +142,7 @@ NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", 
                 "重新触发状态获得", "加单位标签", "增加强化之力上限"}
 NEEDS_TARGET.add("累计伤害触发")
 NEEDS_TARGET.update(("奇迹持有", "奇迹共缔", "改属性"))
+NEEDS_TARGET.update(("创建伴生", "变身", "异灵超杀"))
 NEEDS_TARGET.update(("分配状态", "复制状态汇总", "创建回合资源", "付费后执行", "随机选择执行",
                      "转移同横排灵盾", "触发天权圣令", "献祭生命", "移除格挡之力", "改灵盾",
                      "强化倍率", "结算危机信号", "清空灵盾", "独立计时触发", "通灵控制状态",
@@ -144,7 +152,7 @@ NEEDS_TARGET.update(("分配状态", "复制状态汇总", "创建回合资源",
                      "按条件改属性", "按计数改状态", "按持有份数毁灭",
                      # 第 3 批 D1
                      "提升技能倍率"))
-PLANNED = ("固定伤害", "变身")
+PLANNED = ("固定伤害",)
 EXTRA_KINDS = ("连击", "二段连击", "连携", "连续出手", "跟随出手", "随从超杀")
 TURN_WHEN = ("大回合初", "完整回合后", "大回合末")
 
@@ -250,6 +258,13 @@ def validate_effect(d, where, declared=()):
         from .plugins import is_registered_selector
         if not is_registered_selector(d["selector"]):
             raise PluginError("%s：随机选择执行的 selector 未知选择器 %r" % (where, d["selector"]))
+    if name == "变身" and d.get("until", "大回合") not in ("大回合", "出手"):
+        raise PluginError("%s：变身的 until 应为 大回合 或 出手" % where)
+    if name in ("变身", "创建伴生") and "source" in d and d["source"] is not None:
+        # 延迟导入以避开 plugins 对效果校验器的模块级依赖。
+        from .plugins import is_registered_selector
+        if not is_registered_selector(d["source"]):
+            raise PluginError("%s：%s 的 source 未知选择器 %r" % (where, name, d["source"]))
     if name == "回血" and sum(key in d for key in ("value", "base_hp_rate", "base_hp_rate_by_target_hp")) != 1:
         raise PluginError("%s：回血必须且只能填写 value、base_hp_rate 或 base_hp_rate_by_target_hp" % where)
     if name == "加灵盾" and sum(key in d for key in ("value", "base_hp_rate", "value_from_hit",
@@ -1533,6 +1548,36 @@ def apply_effect(engine, effect, targets, ctx, source):
                 # 「变为克制…的属性（持续1次出手）」（[元素变化·进攻]）：该次出手结束后变回原属性
                 engine.pending_element_restores.append(
                     {"uid": uid, "original": original, "duration": effect["duration"], "source": source})
+    elif name == "创建伴生":                    # 开战创建伴生单位（克隆体、异灵，规格第二节）：targets 为持有者
+        from .plugins import select as select_units
+        for uid in targets:
+            source_uid = None
+            if effect["kind"] == "克隆":
+                picked = select_units(effect.get("source") or "敌阵同横排首位", {}, ctx, engine.units)
+                if not picked:
+                    engine.unsupported("克隆没有可克隆的敌方精灵", source)
+                    continue
+                source_uid = picked[0]
+            virtual = effect.get("virtual_contract")
+            if isinstance(virtual, dict):        # {被克隆的种族: 虚拟契约种族}：只参与契约种族判断（克隆极 → 元素极 7396）
+                source_unit = engine.units.get(source_uid)
+                races = {str(race) for race in (source_unit.spec.get("race_id"), source_unit.spec.get("base_race_id"))
+                         } if source_unit is not None else set()
+                virtual = next((value for key, value in virtual.items() if str(key) in races), None)
+            engine.create_companion(uid, effect["kind"], source_uid=source_uid, virtual_contract=virtual,
+                                    source=source)
+    elif name == "变身":                        # 「变身为某单位」（规格第三节）：targets 为持有者，source 选择器给出来源单位
+        from .plugins import select as select_units
+        dead = tuple(unit.uid for unit in engine.units.values() if not unit.alive)
+        for uid in targets:
+            picked = select_units(effect["source"], {}, ctx, engine.units, allow_dead=dead)
+            if not picked:
+                engine.unsupported("变身没有可用的来源单位", source)
+                continue
+            engine.begin_morph(uid, picked[0], effect.get("until", "大回合"), source)
+    elif name == "异灵超杀":                    # [异灵超杀]：targets 为持有者（规格第二节 A2）
+        for uid in targets:
+            engine.grant_alien_ultimate(uid, source)
     elif name == "奇迹持有":                    # 开战持有自己的专属奇迹（词条「X之奇迹」）
         for uid in targets:
             engine.grant_own_miracle(uid, effect["miracle"], source)

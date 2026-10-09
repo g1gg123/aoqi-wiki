@@ -170,6 +170,9 @@ def test_target_rule_attack_keeps_parenthetical_explanation_as_clause():
     assert out["clauses"] == ["（若自身[斩神使命]次数耗尽，则强化至600%攻击伤害）"]
 
 
-def test_actionable_target_sentence_remains_unmodeled():
+def test_actionable_target_sentence_is_attack_with_actionable_rule():
+    """「优先攻击1位可以行动的精灵，造成200%攻击伤害」（黯轨巡弋 7152）：原先未建模，现解析为 1 位的可行动优先攻击。"""
     desc = "优先攻击1位可以行动的精灵，造成200%攻击伤害"
-    assert parse_skill(desc) == {"attack": None, "clauses": [desc]}
+    assert parse_skill(desc) == {"attack": {"count": 1, "phrase": "优先攻击1位可以行动的精灵", "multiplier": 2.0,
+                                            "damage_word": "攻击伤害", "target_rule": {"kind": "可行动优先"}},
+                                 "clauses": []}

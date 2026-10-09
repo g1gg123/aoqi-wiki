@@ -30,7 +30,8 @@ PANEL_KEYS = ("生命", "速度", "超物攻", "超魔攻", "超物防", "超魔
               "闪避率", "破击率", "格挡率", "强化之力", "抵抗之力", "起始气势")
 STATS = ("超物攻", "超魔攻", "超物防", "超魔防")
 SKILL_KINDS = ("normal", "ultimate")
-RELATIONS = ("契约", "召唤", "神使")
+# 关联单位：契约/召唤（契约精灵）、神使（同格）、克隆（以撒的克隆体）、异灵（秩序的异灵，同格）
+RELATIONS = ("契约", "召唤", "神使", "克隆", "异灵")
 # 契约精灵：战报路径记作「契约」，阵型代码路径记作「召唤」（背包 sppl 召唤契约精灵），两者同指
 CONTRACT_KINDS = ("契约", "召唤")
 DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "pvp": False, "arena_adjust": False,
@@ -174,7 +175,7 @@ def _check_unit(u, where):
     if rel is not None:
         if (not isinstance(rel, dict) or rel.get("kind") not in RELATIONS
                 or not isinstance(rel.get("owner"), str) or not rel["owner"]):
-            raise InputError("%s.relation 应为 {kind: 契约/召唤/神使, owner: uid}" % where)
+            raise InputError("%s.relation 应为 {kind: 契约/召唤/神使/克隆/异灵, owner: uid}" % where)
         if rel["owner"] == u["uid"]:
             raise InputError("%s.relation 不能指向自身" % where)
     if not isinstance(u["tags"], list) or not all(isinstance(x, str) for x in u["tags"]):
@@ -208,7 +209,7 @@ def _check_skill(s, where):
     if "target_rule" in s:
         target_rule = s["target_rule"]
         kinds = ("横排最后", "战力最高", "战力最低", "身后相邻", "优先隐身", "优先克制", "纵列", "横排",
-                 "各横排首位", "辅助己阵所有", "生命值最少", "优先状态")
+                 "各横排首位", "辅助己阵所有", "生命值最少", "优先状态", "可行动优先")
         if not isinstance(target_rule, dict) or target_rule.get("kind") not in kinds:
             raise InputError("%s.target_rule 的 kind 未登记" % where)
         # 「优先状态」按状态名参数化（撼空龙皇 7257 天命「优先攻击敌阵带有[断业标记]的精灵」）
