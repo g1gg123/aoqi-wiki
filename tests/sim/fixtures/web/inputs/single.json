@@ -1,0 +1,172 @@
+{
+ "version": 1,
+ "units": [
+  {
+   "uid": "0:1",
+   "team": 0,
+   "fighter_id": 1,
+   "race_id": 1,
+   "name": "[灵初]甲",
+   "slot": 0,
+   "panel": {
+    "生命": 1000,
+    "速度": 100,
+    "超物攻": 600,
+    "超魔攻": 100,
+    "超物防": 100,
+    "超魔防": 100,
+    "暴击率": 0.0,
+    "防暴率": 0.0,
+    "格挡率": 0.0,
+    "破击率": 0.0,
+    "起始气势": 0
+   },
+   "skills": {
+    "normal": {
+     "id": 101,
+     "multiplier": 1.0
+    },
+    "ultimate": {
+     "id": 201,
+     "multiplier": 2.0
+    }
+   },
+   "relation": null,
+   "plugins": [
+    "测试:随机增伤"
+   ],
+   "tags": [],
+   "initial": null
+  },
+  {
+   "uid": "0:3",
+   "team": 0,
+   "fighter_id": 3,
+   "race_id": 1,
+   "name": "[灵初]丙",
+   "slot": 4,
+   "panel": {
+    "生命": 1000,
+    "速度": 100,
+    "超物攻": 600,
+    "超魔攻": 100,
+    "超物防": 100,
+    "超魔防": 100,
+    "暴击率": 0.0,
+    "防暴率": 0.0,
+    "格挡率": 0.0,
+    "破击率": 0.0,
+    "起始气势": 0
+   },
+   "skills": {
+    "normal": {
+     "id": 103,
+     "multiplier": 1.0
+    },
+    "ultimate": {
+     "id": 203,
+     "multiplier": 2.0
+    }
+   },
+   "relation": null,
+   "plugins": [],
+   "tags": [],
+   "initial": null
+  },
+  {
+   "uid": "1:2",
+   "team": 1,
+   "fighter_id": 2,
+   "race_id": 1,
+   "name": "[灵初]乙",
+   "slot": 0,
+   "panel": {
+    "生命": 1000000,
+    "速度": 100,
+    "超物攻": 600,
+    "超魔攻": 100,
+    "超物防": 100,
+    "超魔防": 100,
+    "暴击率": 0.0,
+    "防暴率": 0.0,
+    "格挡率": 0.0,
+    "破击率": 0.0,
+    "起始气势": 0
+   },
+   "skills": {
+    "normal": {
+     "id": 102,
+     "multiplier": 1.0
+    },
+    "ultimate": {
+     "id": 202,
+     "multiplier": 2.0
+    }
+   },
+   "relation": null,
+   "plugins": [],
+   "tags": [],
+   "initial": null
+  },
+  {
+   "uid": "1:4",
+   "team": 1,
+   "fighter_id": 4,
+   "race_id": 1,
+   "name": "[灵初]丁",
+   "slot": 7,
+   "panel": {
+    "生命": 1000000,
+    "速度": 100,
+    "超物攻": 600,
+    "超魔攻": 100,
+    "超物防": 100,
+    "超魔防": 100,
+    "暴击率": 0.0,
+    "防暴率": 0.0,
+    "格挡率": 0.0,
+    "破击率": 0.0,
+    "起始气势": 0
+   },
+   "skills": {
+    "normal": {
+     "id": 104,
+     "multiplier": 1.0
+    },
+    "ultimate": {
+     "id": 204,
+     "multiplier": 2.0
+    }
+   },
+   "relation": null,
+   "plugins": [],
+   "tags": [],
+   "initial": null
+  }
+ ],
+ "heroes": {
+  "0": null,
+  "1": null
+ },
+ "scene": {
+  "seed": 0,
+  "max_rounds": 20,
+  "challenger": 0,
+  "plugins": {
+   "0": [],
+   "1": []
+  },
+  "rules": {},
+  "lineup": null,
+  "resources": {
+   "0": {},
+   "1": {}
+  },
+  "formation_affix": {
+   "0": 0,
+   "1": 0
+  },
+  "stop_on_unsupported": false
+ },
+ "sources": {}
+}

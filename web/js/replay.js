@@ -1,0 +1,143 @@
+// 单场重放：标题 + 模块标签 + 差异列表 + 九宫格 + 时间轴 + 详情。mountReplay 只依赖传入数据，可复用。
+import { api } from "./api.js";
+import { el, fmt, rateClass, shortName } from "./util.js";
+import { foldState } from "./state.js";
+import { renderBoard } from "./board.js";
+import { createTimeline } from "./timeline.js";
+import { renderDetail } from "./detail.js";
+
+const DAMAGE_KEYS = ["damage_single", "damage_multi", "damage_range"];
+
+function damageDiffs(samples, key) {
+  return (samples || []).filter((s) => {
+    if (key === "damage_range") return s.range && !(s.range[0] <= s.actual && s.actual <= s.range[1]);
+    if (s.skip || s.predicted === null || s.predicted === undefined) return false;
+    if (Math.abs(s.actual - s.predicted) < 0.5) return false;
+    return key === "damage_single" ? s.hits_in_action === 1 : s.hits_in_action !== 1;
+  }).map((s) => ({ module: key, record: s.action_index, round: s.round, unit: s.actor, target: s.target,
+    expected: s.actual, predicted: s.predicted, range: s.range, sample: s }));
+}
+
+function allDiffs(data) {
+  const out = [];
+  for (const c of data.checks || []) {
+    if (DAMAGE_KEYS.includes(c.key)) out.push(...damageDiffs(data.damage_samples, c.key));
+    else for (const d of c.differences || []) out.push(Object.assign({ module: c.key }, d));
+  }
+  return out.sort((a, b) => (a.record ?? -1) - (b.record ?? -1));
+}
+
+export function mountReplay(c, data, options) {
+  const log = data.log || [];
+  const legacy = log.length > 0 && !("record" in log[0]);
+  const units = data.units || [];
+  const names = Object.fromEntries(units.map((u) => [u.uid, shortName(u.name)]));
+  const nameOf = (uid) => names[uid] || uid;
+  const checks = data.checks || [];
+  const moduleName = Object.fromEntries(checks.map((x) => [x.key, x.name]));
+  const diffs = allDiffs(data);
+  let module = options.module || null;
+  let selectedDiff = null;
+
+  const samples = data.damage_samples || [];
+  const exact = samples.filter((s) => !s.skip && s.predicted != null && Math.abs(s.actual - s.predicted) < 0.5).length;
+  const total = samples.filter((s) => !s.skip && s.predicted != null).length;
+  const fit = samples.filter((s) => !s.skip && s.predicted != null && (Math.abs(s.actual - s.predicted) < 0.5 ||
+    (s.range && s.range[0] <= s.actual && s.actual <= s.range[1]))).length;
+
+  c.append(el("h2", {}, (options.title || "") + "　战报 " + (data.battle_id ?? "—") + "　" + (data.status || "")),
+    el("div", {}, "伤害逐点 " + fmt(exact) + " / " + fmt(total) + "　落在区间 " + fmt(fit) + " / " + fmt(total)));
+  if (legacy) c.append(el("div", { class: "notice" }, "这份重放结果是旧版生成的，差异定位按大回合/完整回合近似，请用新版 replay 重新生成"));
+  if (data.units_error) c.append(el("div", { class: "notice" }, "九宫格缺开战状态：" + data.units_error));
+
+  const chips = el("div", { class: "chips" });
+  const diffBox = el("div", { class: "pane difflist" });
+  const boardBox = el("div", { class: "pane" });
+  const timelineBox = el("div", { class: "pane" });
+  const detailBox = el("div", { class: "pane detail" });
+  // DOM 的 append/replaceChildren 会把 null 插成文字「null」，没有模块标签时不传
+  if (checks.length) c.append(chips);
+  c.append(el("div", { class: "replay" }, checks.length ? diffBox : el("div"),
+    el("div", {}, boardBox, timelineBox), detailBox));
+
+  // 当前可见差异涉及的 (记录, 单位) 与伤害 (记录, 出手者, 目标)
+  const visibleDiffs = () => diffs.filter((d) => !module || d.module === module);
+  const flagSet = () => {
+    const s = new Set();
+    for (const d of visibleDiffs()) s.add(d.record + "|" + d.unit + "|" + (d.target ?? ""));
+    return s;
+  };
+  let flags = flagSet();
+  const recOf = (e) => (legacy ? null : e.record);
+  const flagged = (i) => {
+    const e = log[i];
+    if (e.type === "伤害") return flags.has(recOf(e) + "|" + e.actor + "|" + e.target);
+    return flags.has(recOf(e) + "|" + e.unit + "|");
+  };
+
+  let highlight = { actor: null, targets: new Set() };
+  const showState = (i) => {
+    const state = foldState(units, log, i);
+    renderBoard(boardBox, state, highlight, (uid) => renderDetail(detailBox, { kind: "unit", data: state.units[uid] }));
+  };
+  const timeline = createTimeline(timelineBox, log, nameOf, {
+    legacy, flagged, hidden: new Set(["计数", "同步", "阵营资源", "效果", "通灵预测"]),
+    onSelect: (i) => {
+      const e = log[i];
+      if (!selectedDiff) highlight = { actor: e.actor || null, targets: new Set([e.target || e.unit].filter(Boolean)) };
+      showState(i);
+      const sample = e.type === "伤害" ? samples.find((s) => s.action_index === e.record && s.actor === e.actor && s.target === e.target) : null;
+      renderDetail(detailBox, { kind: "event", data: e, sample });
+      selectedDiff = null;
+    },
+  });
+
+  function locate(d) {
+    let idx = -1;
+    if (!legacy) {
+      idx = log.findIndex((e) => e.record === d.record && (d.target ? e.type === "伤害" && e.actor === d.unit && e.target === d.target : true));
+      if (idx < 0) idx = log.findIndex((e) => e.record === d.record);
+    } else {
+      idx = log.findIndex((e) => e.round === d.round && (d.turn === undefined || e.turn === d.turn));
+    }
+    return idx;
+  }
+
+  function drawDiffs() {
+    flags = flagSet();
+    const list = visibleDiffs();
+    diffBox.replaceChildren(el("div", { class: "muted" }, (module ? moduleName[module] : "全部模块") + "：" + list.length + " 条差异"),
+      ...list.map((d) => el("div", { class: "diff" + (d === selectedDiff ? " selected" : ""), onclick: () => {
+        selectedDiff = d;
+        highlight = { actor: d.unit || null, targets: new Set([d.target].filter(Boolean)) };
+        const idx = locate(d);
+        drawDiffs();
+        if (idx >= 0) timeline.select(idx); else showState(log.length - 1);
+        selectedDiff = d;
+        renderDetail(detailBox, { kind: d.sample ? "event" : "diff",
+          data: d.sample ? Object.assign({ type: "伤害", value: d.sample.actual }, d.sample) : d, sample: d.sample });
+      } },
+        el("div", {}, el("span", { class: "mod" }, moduleName[d.module] + "　"), "#" + (d.record ?? "—") + " R" + (d.round ?? "?") + (d.turn !== undefined ? " T" + d.turn : "")),
+        el("div", {}, nameOf(d.unit) + (d.target ? " → " + nameOf(d.target) : "")),
+        el("div", {}, "战报 " + fmt(d.expected) + "　预测 " + fmt(d.predicted) +
+          (d.range ? "　区间 " + fmt(d.range[0]) + "～" + fmt(d.range[1]) : "")))));
+    timeline.redraw();
+  }
+
+  function drawChips() {
+    chips.replaceChildren(...checks.map((x) => el("span", {
+      class: "chip " + rateClass(x.matched, x.checked) + (module === x.key ? " active" : ""),
+      onclick: () => { module = module === x.key ? null : x.key; drawChips(); drawDiffs(); },
+    }, x.name + " " + x.matched + "/" + x.checked)));
+  }
+
+  drawChips();
+  drawDiffs();
+  if (log.length) timeline.select(0); else showState(-1);
+}
+
+export async function render(c, params) {
+  const path = params.get("path");
+  const data = await api.replay(path);
+  mountReplay(c, data, { module: params.get("module"), title: path });
+}

@@ -1,0 +1,43 @@
+// 通用小工具：建元素、数字格式、一致率着色
+export function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (k === "class") node.className = v;
+    else if (k === "style") node.style.cssText = v;
+    else node.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    node.append(c instanceof Node ? c : String(c));
+  }
+  return node;
+}
+
+export function fmt(n) {
+  if (n === null || n === undefined || Number.isNaN(n)) return "—";
+  if (typeof n !== "number") return String(n);
+  return Number.isInteger(n) ? n.toLocaleString("zh-CN") : n.toLocaleString("zh-CN", { maximumFractionDigits: 4 });
+}
+
+export function pct(m, c) {
+  return c ? (m / c * 100).toFixed(1) + "%" : "—";
+}
+
+export function rateClass(m, c) {
+  if (!c) return "rate-none";
+  const r = m / c;
+  if (r >= 1) return "rate-full";
+  if (r >= 0.95) return "rate-good";
+  if (r >= 0.8) return "rate-mid";
+  return "rate-bad";
+}
+
+export function shortName(name) {
+  return String(name || "").replace(/^\[灵初\]/, "");
+}
+
+export function showError(container, err) {
+  container.append(el("div", { class: "error" }, "出错：" + (err && err.message ? err.message : err)));
+}

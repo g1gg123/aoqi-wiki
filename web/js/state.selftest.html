@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>局面折叠自检</title>
+<pre id="out"></pre>
+<script type="module">
+import { foldState, summarize } from "./state.js";
+const out = [];
+const check = (name, ok) => out.push((ok ? "通过 " : "失败 ") + name);
+const units = [
+  { uid: "0:1", team: 0, slot: 0, name: "甲", initial: { max_hp: 100, hp: 100, vigour: 50 } },
+  { uid: "1:2", team: 1, slot: 4, name: "乙", initial: null, max_hp: 80 },
+];
+const log = [
+  { type: "开战" },
+  { type: "伤害", actor: "0:1", target: "1:2", hp_after: 60, shield_damage: 0, value: 20, predicted: 20 },
+  { type: "灵盾", unit: "0:1", value: 30, after: 30 },
+  { type: "伤害", actor: "1:2", target: "0:1", hp_after: 90, shield_damage: 25, value: 35, predicted: 30 },
+  { type: "状态", unit: "0:1", name: "免疫", outcome: "added" },
+  { type: "状态", unit: "0:1", name: "免疫", outcome: "stacked" },
+  { type: "状态结束", unit: "0:1", name: "免疫" },
+  { type: "伴生", unit: "1:9", kind: "异灵", owner: "1:2" },
+  { type: "阵营资源", team: 0, resource: "通灵之魂", before: 0, after: 4 },
+  { type: "同步", unit: "1:2", hp: 0, shield: 0, vigour: 0, alive: false },
+];
+let s = foldState(units, log, -1);
+check("初始：initial 为空按面板生命", s.units["1:2"].hp === 80 && s.units["1:2"].maxHp === 80 && s.units["1:2"].vigour === 0);
+s = foldState(units, log, 3);
+check("伤害扣灵盾与生命", s.units["0:1"].shield === 5 && s.units["0:1"].hp === 90 && s.units["1:2"].hp === 60);
+s = foldState(units, log, 6);
+check("状态份数", s.units["0:1"].statuses["免疫"] === 1);
+s = foldState(units, log, 9);
+check("未知 uid 进未定位", s.unplaced.includes("1:9") && s.units["1:9"].companion === true);
+check("阵营资源", s.resources[0]["通灵之魂"] === 4);
+check("同步以战报为准", s.units["1:2"].alive === false && s.units["1:2"].hp === 0);
+check("越界下标不报错", foldState(units, log, 999).units["1:2"].alive === false);
+check("摘要", summarize(log[1], (u) => u).startsWith("伤害 0:1 → 1:2"));
+document.getElementById("out").textContent = out.join("\n");
+</script>

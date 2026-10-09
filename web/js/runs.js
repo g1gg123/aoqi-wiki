@@ -1,0 +1,40 @@
+// 首页：回归输出与单份重放列表；勾选两个回归可对比
+import { api } from "./api.js";
+import { el, fmt } from "./util.js";
+
+function when(t) {
+  return new Date(t * 1000).toLocaleString("zh-CN", { hour12: false });
+}
+
+export async function render(c) {
+  const data = await api.runs();
+  const picked = [];
+  const btn = el("button", { disabled: true, onclick: () => {
+    location.hash = "#/compare?a=" + encodeURIComponent(picked[0]) + "&b=" + encodeURIComponent(picked[1]);
+  } }, "对比所选两个回归");
+  const update = () => { btn.disabled = picked.length !== 2; };
+
+  c.append(el("h2", {}, "回归输出 ", el("span", { class: "muted" }, "（勾选两个后对比；先勾的作为 A）")), btn);
+  const rows = data.regressions.map((r) => el("tr", {},
+    el("td", {}, el("input", { type: "checkbox", onchange: (e) => {
+      if (e.target.checked) picked.push(r.path); else picked.splice(picked.indexOf(r.path), 1);
+      update();
+    } })),
+    el("td", {}, el("a", { href: "#/run?run=" + encodeURIComponent(r.path) }, r.path)),
+    el("td", {}, when(r.mtime)),
+    el("td", { class: "num" }, fmt(r.cases)),
+    el("td", { class: "num" }, r.total === null ? "—" : fmt(r.exact) + " / " + fmt(r.total)),
+    el("td", { class: "num" }, r.fit === null ? "—" : fmt(r.fit) + " / " + fmt(r.total))));
+  c.append(el("div", { class: "scroll" }, el("table", {},
+    el("tr", {}, el("th", {}, ""), el("th", {}, "目录"), el("th", {}, "时间"), el("th", { class: "num" }, "场次"),
+      el("th", { class: "num" }, "伤害逐点相等"), el("th", { class: "num" }, "含随机区间")),
+    rows.length ? rows : el("tr", {}, el("td", { colspan: 6, class: "muted" }, "没有找到回归输出")))));
+
+  c.append(el("h2", {}, "单份重放"));
+  const singles = data.replays.map((r) => el("tr", {},
+    el("td", {}, el("a", { href: "#/replay?path=" + encodeURIComponent(r.path) }, r.path)),
+    el("td", {}, when(r.mtime))));
+  c.append(el("div", { class: "scroll" }, el("table", {},
+    el("tr", {}, el("th", {}, "目录"), el("th", {}, "时间")),
+    singles.length ? singles : el("tr", {}, el("td", { colspan: 2, class: "muted" }, "没有找到单份重放")))));
+}

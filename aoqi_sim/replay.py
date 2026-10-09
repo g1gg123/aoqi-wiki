@@ -24,7 +24,7 @@ CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn
           ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"),
           ("dodge", "闪避判定"), ("immune", "免疫判定"),
           ("psychic_soul", "通灵之魂"), ("psychic_trigger", "通灵触发"))
-MAX_DIFFS = 20
+MAX_DIFFS = 500                                  # 每个检查模块最多保存的差异条数（查看器要能列出全部）
 
 
 class _Check(object):
@@ -491,10 +491,21 @@ def replay(battle_input, battle, plugins, handlers=None):
             eng.resources.setdefault(team_id, {})["通灵之魂"] = {"value": cp, "max": None}
     eng.begin()
     psychic_soul_window = None
+    # 查看器按战报记录号把日志与差异对齐：每处理完一条记录，把这段新增的日志标上它的记录号；
+    # 开战到第一条记录之前的日志标 None。暂存后执行的通灵等效果记在执行时所在的那条记录上（近似）。
+    tag_state = {"tagged": 0, "record": None}
+
+    def tag_log(next_record):
+        for event in eng.log[tag_state["tagged"]:]:
+            event.setdefault("record", tag_state["record"])
+        tag_state["tagged"] = len(eng.log)
+        tag_state["record"] = next_record
+
     # 奇迹连打的段串：超杀按持有的奇迹拆段，战报里紧接的同施放者同技能记录依次对应各段（规格第二节「重放」）
     miracle_run = None
     last_closed = None                           # 刚结束的段串（施放者, 技能号）：紧接着的同类非常规记录是段数多出来的
     for position, rec in enumerate(actions):
+        tag_log(rec.get("index"))
         where = "第 %s 条记录" % rec.get("index")
         if rec.get("kind") == "representer_event":
             if window is not None:               # 代表事件（如通灵触发）的灵盾获得并入上一条技能记录的窗口
@@ -855,6 +866,7 @@ def replay(battle_input, battle, plugins, handlers=None):
     _close_shield_window(eng, window, checks["shield"])
     _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],
                                actions, psychic_buffers, len(eng.log))
+    tag_log(None)                                # 收尾阶段（暂存的通灵、最后一条记录的回合末）仍记在最后一条记录上
     return {"status": "诊断（对照模式）", "battle_id": battle.get("battle_id"),
             "checks": [checks[k].result() for k, _ in CHECKS],
             "damage_samples": damage_samples,

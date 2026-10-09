@@ -1,15 +1,23 @@
 """对比两次 tools/trial_regress.py 输出目录里每场 replay.json 的各检查模块一致数，只打印有变化的。
 
 用法：python tools/compare_replay_checks.py <旧输出目录> <新输出目录>
+逻辑在 aoqi_sim/webdata.compare_runs（查看器共用）。
 """
-import json, os, sys
-a_root, b_root = sys.argv[1], sys.argv[2]
-for name in sorted(os.listdir(a_root)):
-    pa, pb = os.path.join(a_root, name, "replay.json"), os.path.join(b_root, name, "replay.json")
-    if not (os.path.exists(pa) and os.path.exists(pb)):
-        continue
-    ca = {c["name"]: c for c in json.load(open(pa, encoding="utf-8"))["checks"]}; cb = {c["name"]: c for c in json.load(open(pb, encoding="utf-8"))["checks"]}
-    for key in ca:
-        x, y = ca[key], cb.get(key, {})
-        if (x.get("matched"), x.get("checked")) != (y.get("matched"), y.get("checked")):
-            print(name, key, "%s/%s → %s/%s" % (x.get("matched"), x.get("checked"), y.get("matched"), y.get("checked")))
+import os, sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from aoqi_sim.webdata import compare_runs  # noqa: E402
+
+
+def main(argv=None):
+    a_root, b_root = (argv or sys.argv[1:])[:2]
+    result = compare_runs(os.path.abspath(a_root), os.path.abspath(b_root))
+    for item in sorted(result["changes"], key=lambda x: (x["case"], x["key"])):
+        if item["a"] is None:
+            continue
+        b = item["b"] or [None, None]
+        print(item["case"], item["name"], "%s/%s → %s/%s" % (item["a"][0], item["a"][1], b[0], b[1]))
+
+
+if __name__ == "__main__":
+    main()

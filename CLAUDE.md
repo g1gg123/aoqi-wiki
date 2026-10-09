@@ -17,6 +17,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `damage_check_main.py`：伤害对照。用减法模型（待验证）逐条预测战报中的直接伤害；敌方面板未知时先反推再预测。
 - `battle_init_main.py`：模拟器第一步。用官方资源和背包面板算出双方开战时的生命上限、生命、气势，与战报初始单位对账；敌方关卡精灵按布阵的养成模板重建完整面板。
 - `battle_sim_main.py`：通用对战模拟（骨架）。`from-report`/`from-code` 生成战斗输入（`--preset` 选关卡或 PVP 预设，`--scene-plugin`/`--scene-handler` 追加单项），`presets` 列出预设，`run` 运行，`compare` 注入战报判定后逐条对照、给出第一处差异，`replay` 逐步重放（按战报执行并同步，分模块统计一致率，可一次多场），`coverage` 汇总未建模子句与词条（`--lingchu` 对全部灵初逐只离线装配，输出建模状态与未建模句型排行）。规则多数待研究，结果不能当作可靠预测。
+- `web_main.py`：战报重放查看器（本地网页，只读，只监听 127.0.0.1，默认端口 8765、数据根目录 `output/`）。首页列回归输出（有 `summary.json` 或 ≥2 场的目录）与单份重放；回归总览（模块失分排序 + 场次 × 模块矩阵）、两次回归对比（只列变化，退步在前，缺失模块视同 0/0）、单场重放（差异列表、九宫格、时间轴、乘区详情；点差异跳到对应战报记录）。数据层 `aoqi_sim/webdata.py`（纯函数，`tools/regress_summary.py`、`compare_replay_checks.py` 共用），HTTP 层 `aoqi_sim/webserver.py`（跳过主机名反向解析：本机中文主机名会让标准库绑定失败），前端 `web/`（原生 ES 模块；`board.js`/`timeline.js`/`state.js`/`detail.js` 与 `replay.mountReplay` 只依赖传入数据，供后续试用模拟器复用；DOM 的 `append`/`replaceChildren` 会把 null 插成文字，传参前要滤掉）。重放日志事件带 `record`（战报记录号），每个检查模块最多存 500 条差异；旧版 replay.json 没有 `record` 时按大回合/完整回合近似定位；输入文件相对路径依次按 replay.json 目录、程序目录、数据根目录上一级解析。九宫格的状态只是「名称 × 份数」（状态事件不带层数和时长）。规格 `docs/superpowers/specs/2026-10-09-replay-viewer-design.md`；联调样例 `tests/sim/fixtures/web/`（`build_fixture.py` 重新生成）。
 
 **伤害公式与词条机制以精灵试用（含白板精英）验证为主**，竞技场、排位、PVE 关卡数据不再作为公式依据（敌方面板靠估算、混入平衡调整与未建模机制）。对战模拟器的规划见 `docs/superpowers/plans/2026-10-01-battle-simulator-roadmap.md`，调查数据与真实样本笔记在 `docs/research/`。每方最多 9 只精灵，上阵数量按场景区分：PVE 我方常见 6+1、敌方 8–9 只；排位与经典竞技场 6+1；传奇竞技场 5+1。
 
@@ -42,6 +43,7 @@ python battle_sim_main.py replay --input output/sim/input.json --inspection outp
 python battle_sim_main.py coverage --input output/sim/input.json --out output/sim/coverage
 python battle_sim_main.py coverage --lingchu output/lingchu.json --out output/sim/lingchu-status
 python battle_sim_main.py from-code --code "AQ…LEGEND" --enemy output/sim/enemy.json --preset 排位赛 --out output/sim/mine.json
+python web_main.py                       # 重放查看器：浏览器打开 http://127.0.0.1:8765/
 ```
 
 战报工具的退出码：0 找到版本 1 战报，1 读取或导出失败，2 抓包不完整、结构错误或版本不支持，3 没有找到战报。
