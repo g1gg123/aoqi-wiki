@@ -2,6 +2,8 @@
 
 后半部分是真实插件（plugins/stargods、plugins/astrolabe）的效果测试：按 JSON 里的参数与条件核对。
 """
+import math
+
 import pytest
 
 from aoqi_sim.effects import PluginError, validate_effect
@@ -170,6 +172,25 @@ def test_random_range_includes_break_extra():
     eng = run(plugin("星神:弑戮无赦", [{"effect": "随机增伤", "min": 0.12, "max": 0.30}]), mine=ours)
     value, event = damage_of(eng, {"critical": False, "block": False})
     assert value == 665 + 1100 and event["range"] == [616 + 1100, 715 + 1100]
+
+
+
+def test_random_range_includes_fixed_damage_up():
+    # 区间与中值预测同口径：[固伤提升·5] 在 100% 技能上加 500，区间两端都加（之前漏加，trial-35 中值都落在区间外）
+    eng = run(plugin("星神:弑戮无赦", [{"effect": "随机增伤", "min": 0.12, "max": 0.30}]))
+    eng.add_status("0:1", Status("固伤提升", "测试", params={"value": 5}), "测试")
+    value, event = damage_of(eng, {"critical": False, "block": False})
+    assert value == 665 + 500 and event["range"] == [616 + 500, 715 + 500]
+
+
+def test_random_range_applies_final_damage_reduction():
+    # 最终减伤 0.18：整段 − floor(整段 × 0.18)，区间两端各自按同样方式减；击杀用的未减区间另存
+    eng = run(plugin("星神:弑戮无赦", [{"effect": "随机增伤", "min": 0.12, "max": 0.30}]))
+    eng.units["1:2"].final_down.append((0.18, "测试"))
+    value, event = damage_of(eng, {"critical": False, "block": False})
+    cut = [x - math.floor(x * 0.18) for x in (665, 616, 715)]
+    assert value == cut[0] and event["range"] == cut[1:]
+    assert event["range_unscaled"] == [616, 715]
 
 
 # ---- 真实插件（plugins/ 目录）----

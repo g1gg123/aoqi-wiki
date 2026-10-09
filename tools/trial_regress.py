@@ -1,6 +1,8 @@
 """全部试用回归：逐场 replay，统计伤害逐点相等的段数（66 场）。
 
-基线（2026-10-07，含 trial-28～32 共 82 场）：重新生成的输入（--inputs）2339/2759（前 75 场仍 2302/2639；通用翻译第 1 批后 D 场 31→37）；旧的固定输入 2254/2601。
+基线（2026-10-09，89 场，8da0b69）：--inputs 2550/3406（不含 trial-35 六场 2368/2902）。
+「逐点相等或落在随机增伤区间」3325/3406（区间与中值同口径之后）。
+旧基线（2026-10-07，含 trial-28～32 共 82 场）：重新生成的输入（--inputs）2339/2759（前 75 场仍 2302/2639；通用翻译第 1 批后 D 场 31→37）；旧的固定输入 2254/2601。
 固定输入是当时的装配结果，插件与子句翻译的改动不会进入；验收插件/翻译类改动必须先跑
 tools/regen_trial_inputs.py 再用 --inputs。
 
@@ -19,7 +21,7 @@ inputs_dir = None
 if "--inputs" in sys.argv:
     inputs_dir = os.path.abspath(sys.argv[sys.argv.index("--inputs") + 1])
 
-total_ok = total = 0
+total_ok = total = total_fit = 0
 fails = []
 per = {}
 for name, inp, insp, n in CASES:
@@ -33,18 +35,24 @@ for name, inp, insp, n in CASES:
     if r.returncode != 0 or not os.path.exists(path):
         fails.append((name, r.returncode, (r.stderr or r.stdout)[-300:]))
         continue
-    ok = cnt = 0
+    ok = cnt = fit = 0
     for line in open(path, encoding="utf-8"):
         s = json.loads(line)
         if s.get("predicted") is None or s.get("skip"):
             continue
         cnt += 1
-        if abs(s["actual"] - s["predicted"]) < 0.5:
+        exact = abs(s["actual"] - s["predicted"]) < 0.5
+        if exact:
             ok += 1
-    per[name] = (ok, cnt)
+        # 带随机增伤的样本：落在预测区间内（含端点）也算对上
+        rng = s.get("range")
+        if exact or (rng is not None and rng[0] <= s["actual"] <= rng[1]):
+            fit += 1
+    per[name] = (ok, cnt, fit)
     total_ok += ok
+    total_fit += fit
     total += cnt
-print("场次", len(per), "/", len(CASES), "逐点相等", total_ok, "/", total)
+print("场次", len(per), "/", len(CASES), "逐点相等", total_ok, "/", total, "逐点相等或落在区间", total_fit, "/", total)
 for f in fails:
     print("失败", f)
 json.dump(per, open(os.path.join(out_root, "summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=0)

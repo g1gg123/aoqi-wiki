@@ -255,3 +255,30 @@ def test_replay_cli_writes_merged_damage_samples_for_multiple_battles(tmp_path):
     for directory in ("1-synthetic-1", "2-synthetic-2"):
         replay_json = json.loads((out_dir / directory / "replay.json").read_text(encoding="utf-8"))
         assert len(replay_json["damage_samples"]) == 1
+
+
+def _random_up_plugin():
+    return {"测试:随机增伤": load_plugin({"id": "测试:随机增伤", "name": "随机增伤", "status": "待验证", "triggers": [
+        {"when": "开战", "target": "自身", "do": [{"effect": "随机增伤", "min": 0.1, "max": 0.3}]}]})}
+
+
+def test_random_up_samples_are_checked_against_range():
+    # 带随机增伤的样本：中值对不上时另计「伤害区间」检查，实际值落在区间两端（含端点）就算一致
+    attacker = make_unit(0, 1, 0, plugins=["测试:随机增伤"])
+    data, report = _single_hit([attacker, make_unit(1, 2, 0, hp=10 ** 6)])
+    probe = replay(data, report, _random_up_plugin())
+    lo, hi = probe["damage_samples"][0]["range"]
+    assert lo < probe["damage_samples"][0]["predicted"] < hi
+
+    for damage, matched in ((lo, 1), (hi, 1), (lo - 1, 0), (hi + 1, 0)):
+        data, report = _single_hit([attacker, make_unit(1, 2, 0, hp=10 ** 6)],
+                                   damage=damage, hp_after=10 ** 6 - damage)
+        checks = {c["key"]: c for c in replay(data, report, _random_up_plugin())["checks"]}
+        assert (checks["damage_range"]["checked"], checks["damage_range"]["matched"]) == (1, matched)
+
+
+def test_samples_without_random_up_skip_range_check():
+    result = replay(*_single_hit(), {})
+    checks = {c["key"]: c for c in result["checks"]}
+    assert result["damage_samples"][0]["range"] is None
+    assert checks["damage_range"]["checked"] == 0

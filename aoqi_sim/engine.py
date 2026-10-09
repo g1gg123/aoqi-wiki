@@ -1850,6 +1850,18 @@ class Engine(object):
                for total in (sum(x[0] for x in a.random_up), sum(x[1] for x in a.random_up))]
         return sorted(out)
 
+    @staticmethod
+    def _apply_ops(ran, ops):
+        """把预测值的后处理按顺序套到区间两端；任一端为 None 时整个区间作废。"""
+        if any(x is None for x in ran):
+            return None
+        out = []
+        for x in ran:
+            for op in ops:
+                x = op(x)
+            out.append(x)
+        return sorted(out)
+
     def strike(self, actor_uid, target_uid, multiplier, source, judgment=None, applied_value=None):
         """一段直接伤害，返回引擎算出的伤害（算不出时为 None）。applied_value 不为 None 时按它扣血（重放用）。"""
         a, t = self.units[actor_uid], self.units[target_uid]
@@ -1973,6 +1985,10 @@ class Engine(object):
                     instant_chance = upgrade["chance"]
         instant_up = instant.params.get("value", 3999999) if instant is not None else 0
         instant_roll = None
+        # 预测值的每一步后处理（加减定值、最终减伤、免疫等）同时记在 post_ops 里，最后原样套到随机增伤区间两端，
+        # 保证区间与中值预测同口径（之前区间漏了固伤提升等，trial-35 秩序连中值都落在区间外）
+        post_ops = []
+        unscaled_ops = None
         if multiplier is None:                   # 倍率未知：只按给定的实际伤害扣血（重放用）
             value, notes, kind, j, ran, components = None, [], None, None, None, None
         else:
@@ -1996,16 +2012,21 @@ class Engine(object):
                 # 同名不同数值的固伤/全伤各自保存（status.VALUE_KEYED），这里逐份相加
                 if fixed:                        # 固伤提升：伤害增加「攻击倍率(百分数) × ARG」
                     value, notes = value + fixed_up, list(notes) + ["固伤提升 %s" % fixed_up]
+                    post_ops.append(lambda v, d=fixed_up: v + d)
                 if whole:                        # 全伤提升：伤害增加「攻击倍率(百分数) × ARG」，不受暴击、格挡影响
                     value, notes = value + whole_up, list(notes) + ["全伤提升 %s" % whole_up]
+                    post_ops.append(lambda v, d=whole_up: v + d)
                 if instant is not None and not probability_instant:
                     value, notes = value + instant_up, list(notes) + ["瞬杀固伤提升 %s" % instant_up]
+                    post_ops.append(lambda v, d=instant_up: v + d)
                     self.consume_status(actor_uid, "瞬杀", source)
                 if reduction:
                     value, notes = max(0, value - fixed_down), list(notes) + ["固伤降低 %s" % fixed_down]
+                    post_ops.append(lambda v, d=fixed_down: max(0, v - d))
                 if solid is not None:
                     value, notes = max(0, value - solid_down), list(notes) + [
                         "坚固防御降低定值伤害 %s" % solid_down]
+                    post_ops.append(lambda v, d=solid_down: max(0, v - d))
                 if probability_instant:
                     v0 = math.floor(value)
                     if applied_value is not None:
@@ -2025,6 +2046,7 @@ class Engine(object):
                     if instant_roll:
                         value += instant_up
                         notes = list(notes) + ["瞬杀固伤提升 %s" % instant_up]
+                        post_ops.append(lambda v, d=instant_up: v + d)
                     else:
                         instant_up = 0
                     if components is not None:
@@ -2033,6 +2055,7 @@ class Engine(object):
                         roll_source, "触发" if instant_roll else "未触发")]
                     self.consume_status(actor_uid, "瞬杀", source)
                 unscaled_value = math.floor(value)
+                unscaled_ops = list(post_ops) + [math.floor]
                 if self.rules["final_down"] == "mul" and t.final_down:
                     final_factor = components["final_factor"] if components is not None else 1.0
                     if components is None:
@@ -2045,12 +2068,16 @@ class Engine(object):
                     if staged_core:
                         final_reduction = round(1 - final_factor, 9)
                         value = value - math.floor(value * final_reduction)
+                        post_ops.append(lambda v, r=final_reduction: v - math.floor(v * r))
                     else:
                         value = math.floor(value * final_factor)
+                        post_ops.append(lambda v, f=final_factor: math.floor(v * f))
                     notes = list(notes) + ["最终减伤 ×%.4f" % final_factor]
                 if self.statuses.has(target_uid, "免疫") and not power:
                     value, notes = 0, list(notes) + ["免疫攻击伤害"]
                     unscaled_value = 0
+                    post_ops.append(lambda v: 0)
+                    unscaled_ops = [lambda v: 0]
                     immune_clear = True
             elif probability_instant and applied_value is not None:
                 instant_roll = False
@@ -2063,6 +2090,8 @@ class Engine(object):
                             and self.statuses.has(target_uid, "免伤"))
         if damage_nullified and value is not None:
             value, unscaled_value = 0, 0
+            post_ops.append(lambda v: 0)
+            unscaled_ops = [lambda v: 0]
             notes = list(notes) + ["免伤：受到的攻击伤害降为0"]
         self.last_predicted_damage = None if value is None else math.floor(value)
         if j is None:
@@ -2123,12 +2152,18 @@ class Engine(object):
                     dealt = max(0, dealt - absorbed)
                 if value is not None:
                     value = max(0, value - absorbed)
+                    post_ops.append(lambda v, d=absorbed: max(0, v - d))
         hp_before = t.hp
+        ran_unscaled = None
+        if ran is not None and value is not None:
+            ran_unscaled = (self._apply_ops(ran, unscaled_ops) if unscaled_ops is not None else None)
+            ran = self._apply_ops(ran, post_ops)
         shield_before = t.shield
         self._apply_damage(a, t, dealt, source, {"predicted": value, "unscaled_predicted": unscaled_value,
                                                  "critical": j["critical"], "block": j["block"],
                                                  "injected": j["injected"], "kind": kind, "notes": notes,
-                                                 "range": ran, "damage_type": "直接", "components": components,
+                                                 "range": ran, "range_unscaled": ran_unscaled,
+                                                 "damage_type": "直接", "components": components,
                                                  "instant_roll": instant_roll})
         preserve = (("免疫", "免伤") if power else
                     (("免伤",) if event_hit["immune"] and not damage_nullified else ()))

@@ -18,7 +18,9 @@ CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
           ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"),
           # 保留报告项：ashp 恒为 0 且不是灵盾余额，不能据此判断伤害是否被截断。
-          ("damage_lower", "伤害下限（截断样本）"), ("vigour", "气势"),
+          ("damage_lower", "伤害下限（截断样本）"),
+          # 带随机增伤（星神诛敌不息等）的样本按中值预测永远对不上，另计「实际值落在区间内」
+          ("damage_range", "伤害区间（随机增伤）"), ("vigour", "气势"),
           ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"),
           ("dodge", "闪避判定"), ("immune", "免疫判定"),
           ("psychic_soul", "通灵之魂"), ("psychic_trigger", "通灵触发"))
@@ -754,6 +756,7 @@ def replay(battle_input, battle, plugins, handlers=None):
             for i, segment in enumerate(segments):
                 event = target_events[i] if not mismatch else None
                 p = event.get("predicted") if event is not None else None
+                rng = event.get("range") if event is not None else None
                 kill_unscaled = False
                 if segment["killed"] and event is not None:
                     components = event.get("components") or {}
@@ -761,6 +764,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                     unscaled = event.get("unscaled_predicted")
                     if final_factor is not None and final_factor < 1 and unscaled is not None:
                         p = unscaled
+                        rng = event.get("range_unscaled")
                         kill_unscaled = True
                 if mismatch:
                     skip_reason = mismatch_reason
@@ -776,7 +780,10 @@ def replay(battle_input, battle, plugins, handlers=None):
                                        target=h["uid"], critical=segment["critical"],
                                        block=segment["block"],
                                        ratio=round(segment["value"] / p, 4) if p else None,
-                                       range=event.get("range"))
+                                       range=rng)
+                    if rng is not None:
+                        checks["damage_range"].check(rng[0] <= segment["value"] <= rng[1], ctx,
+                                                     segment["value"], p, target=h["uid"], range=rng)
                 if skip_reason is not None:
                     checks[dkey].skip(skip_reason)
                 if not executed:
@@ -808,6 +815,7 @@ def replay(battle_input, battle, plugins, handlers=None):
                     "block": segment["block"],
                     "capped": segment["capped"],
                     "predicted": p if event is not None else None,
+                    "range": rng,
                     "kill_unscaled": kill_unscaled,
                     "notes": notes,
                     "skip": skip_reason,
