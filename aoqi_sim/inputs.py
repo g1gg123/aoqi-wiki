@@ -982,10 +982,10 @@ def _summon_records(battle, fighters_by_team):
 
 
 def _identify_aliens(units, warnings):
-    """声明了伴生种类「异灵」的本体（秩序 6855）的异灵：同格、种族号为本体 +1 的未关联单位（规格第二节 A2）。
+    """声明了伴生种类「异灵」的本体（秩序 6855、恒规秩序龙尊 7355）的异灵：同格、种族号为本体 +1 的未关联单位。
 
     先于同格神使推断认出，否则会被当成神使。技能与插件在 _assemble 第二遍改用本体的异灵模板。
-    只认精灵插件声明了 companion 的本体；恒规秩序龙尊 7355 的异灵仍按同格神使处理（其插件自行建模）。
+    只认精灵插件声明了 companion 的本体；7355 由插件在本体开战（有[龙尊权能]）时创建，战报里已有的那个异灵在这里认出。
     """
     for owner in units:
         companion = SPIRIT_COMPANIONS.get(_race_number(owner.get("base_race_id", owner.get("race_id"))))

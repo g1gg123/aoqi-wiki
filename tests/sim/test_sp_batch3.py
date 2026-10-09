@@ -46,6 +46,26 @@ def servant(hp=1000, **extra):
                      element="21", **extra)
 
 
+def order_engine(extra=(), **kwargs):
+    """恒规秩序龙尊 7355 的引擎：本体按公开原文装配，异灵由插件在开战时创建（需要[龙尊权能]）。
+
+    7355 的异灵不再是同格神使（2026-10-09 秩序异灵修正规格 A），uid 为「0:1#异灵」。
+    """
+    owner = make_unit(0, 1, 0, race_id=7355, base_race_id=7355, tags=["龙尊"], element="21")
+    owner["skills"]["normal"]["id"] = 107355
+    owner["skills"]["ultimate"]["id"] = 207355
+    for kind, text in (("normal", ORDER_NORMAL), ("ultimate", ORDER_ULT)):
+        parsed = parse_skill(text)
+        owner["skills"][kind].update(parsed["attack"] or {})
+        owner["skills"][kind]["clauses"] = parsed["clauses"]
+        if parsed.get("alter") is not None:
+            owner["skills"][kind]["alter"] = parsed["alter"]
+    assemble_unit(owner, ORDER_LEGEND, set(load_dir(os.path.join(ROOT, "plugins"))), ())
+    kwargs.setdefault("resources", {"0": {}, "1": {"通灵之魂": {"value": 20, "max": None}}})
+    return engine([owner] + list(extra) + [make_unit(1, 9, 0, hp=10**9, element="22")],
+                  load_dir(os.path.join(ROOT, "plugins")), **kwargs)
+
+
 def test_servant_and_front_selectors_include_dead_servant_only():
     eng = engine([make_unit(0, 1, 0), servant(), make_unit(1, 9, 4),
                   make_unit(1, 8, 1), make_unit(1, 7, 7), make_unit(1, 6, 0)])
@@ -167,47 +187,63 @@ def test_highest_power_god_attack_element_includes_dead_units():
 
 
 @pytest.mark.parametrize("kind", ["normal", "ultimate"])
-def test_order_follow_uses_same_kind_with_zero_hp_servant_and_no_loop(kind):
-    eng = spirit_engine(7355, "精灵:7355:秩序", [servant()])
+def test_order_follow_uses_same_kind_with_zero_hp_alien_and_no_loop(kind):
+    """本体出手后异灵用同类技能跟随 1 次；异灵生命为 0（战报里的表示）时照常放行（规格 A3）。"""
+    eng = order_engine()
     eng.remove_status("0:1", "龙尊权能", "测试跟随不依赖权能")
-    eng.units["0:2"].alive = False
-    eng.units["0:2"].hp = 0
+    alien = eng.units["0:1#异灵"]
+    alien.alive = False
+    alien.hp = 0
     actor = eng.units["0:1"]
     eng.execute(actor, kind, actor.spec["skills"][kind], targets=["1:9"], applied=[0])
     eng._drain_extra()
     actions = [e for e in eng.log if e["type"] == "出手"]
     assert [(e["actor"], e["kind"], e["extra"]) for e in actions] == [
-        ("0:1", kind, None), ("0:2", kind, "跟随出手")]
-    assert any(e["type"] == "伤害" and e["actor"] == "0:2" for e in eng.log)
+        ("0:1", kind, None), ("0:1#异灵", kind, "跟随出手")]
+    assert any(e["type"] == "伤害" and e["actor"] == "0:1#异灵" for e in eng.log)
     for extra in ("跟随出手", "连续出手"):
         eng.acting_extra = extra
-        eng.grant_extra_action("0:2", "跟随出手", "测试")
+        eng.grant_extra_action("0:1#异灵", "跟随出手", "测试")
         assert eng.pending_extra == []
 
 
-def test_order_ally_ultimate_forces_servant_ultimate_and_consumes_soul():
-    eng = spirit_engine(7355, "精灵:7355:秩序", [servant(), make_unit(0, 3, 1)])
+def test_order_ally_ultimate_forces_alien_ultimate_and_consumes_soul():
+    eng = order_engine([make_unit(0, 3, 1)])
     eng.add_counter("0:1", "秩序龙魂", 1, "测试")
     ally = eng.units["0:3"]
     eng.execute(ally, "ultimate", ally.spec["skills"]["ultimate"], targets=["1:9"], applied=[0])
     assert eng.counter("0:1", "秩序龙魂") == 0
-    assert not eng.statuses.has("0:1", "异灵超杀")
+    assert eng.statuses.has("0:1", "异灵超杀")              # 待出手标记：保留到异灵超杀出手后
+    assert not eng.statuses.has("0:1", "龙魂兑换")
     eng._drain_extra()
-    assert any(e["type"] == "出手" and e["actor"] == "0:2" and e["kind"] == "ultimate"
+    assert any(e["type"] == "出手" and e["actor"] == "0:1#异灵" and e["kind"] == "ultimate"
                and e["extra"] == "随从超杀" for e in eng.log)
+    assert not eng.statuses.has("0:1", "异灵超杀")
 
 
-def test_order_servant_own_ultimate_does_not_trade_soul_and_forced_ultimate_queues_last():
+def test_order_trades_soul_only_once_while_alien_ultimate_pending():
+    """双秩序试用（2026-10-09 都活第 5～7 条）：两位己阵精灵接连超杀，龙魂 2 点，异灵只随从超杀 1 次。"""
+    eng = order_engine([make_unit(0, 3, 1), make_unit(0, 4, 2)])
+    eng.add_counter("0:1", "秩序龙魂", 2, "测试")
+    for uid in ("0:3", "0:4"):
+        ally = eng.units[uid]
+        eng.execute(ally, "ultimate", ally.spec["skills"]["ultimate"], targets=["1:9"], applied=[0])
+    assert eng.counter("0:1", "秩序龙魂") == 1
+    assert [uid for uid, kind in eng.pending_extra] == ["0:1#异灵"]
+
+
+def test_order_alien_own_ultimate_does_not_trade_soul_and_forced_ultimate_queues_last():
     """「己阵其他精灵」不含异灵；随从超杀排在已待发的额外出手之后（trial-23-ef 第 2 场）。"""
-    eng = spirit_engine(7355, "精灵:7355:秩序", [servant(), make_unit(0, 3, 1)])
+    eng = order_engine([make_unit(0, 3, 1)])
     eng.add_counter("0:1", "秩序龙魂", 1, "测试")
-    sv = eng.units["0:2"]
-    eng.execute(sv, "ultimate", sv.spec["skills"]["ultimate"], targets=["1:9"], applied=[0], extra="跟随出手")
+    alien = eng.units["0:1#异灵"]
+    eng.execute(alien, "ultimate", alien.spec["skills"]["ultimate"], targets=["1:9"], applied=[0],
+                extra="跟随出手")
     assert eng.counter("0:1", "秩序龙魂") == 1
     assert eng.pending_extra == []
     eng.pending_extra = [("0:3", "连击")]
-    eng.grant_extra_action("0:2", "随从超杀", "测试")
-    assert [uid for uid, kind in eng.pending_extra] == ["0:3", "0:2"]
+    eng.grant_extra_action(alien.uid, "随从超杀", "测试")
+    assert [uid for uid, kind in eng.pending_extra] == ["0:3", alien.uid]
 
 
 def test_super_dragon_marks_front_row_then_uses_hit_multiplier_before_tick():
@@ -314,22 +350,24 @@ def test_new_plugins_registered_loadable_and_pending():
 
 
 def test_order_lingli_consumes_one_charge_and_temporary_color_restores():
-    eng = spirit_engine(7355, "精灵:7355:秩序", [servant()])
-    eng.add_status("0:2", Status("秩序灵力", "测试", charges=3), "测试")
-    eng.fire("攻击前", actor=eng.units["0:2"], target=eng.units["1:9"])
-    assert eng.statuses.get("0:2", "秩序灵力").charges == 2
-    assert eng.statuses.has("0:2", "战意激增")
+    eng = order_engine()
+    alien = eng.units["0:1#异灵"]
+    eng.add_status(alien.uid, Status("秩序灵力", "测试", charges=3), "测试")
+    eng.fire("攻击前", actor=alien, target=eng.units["1:9"])
+    assert eng.statuses.get(alien.uid, "秩序灵力").charges == 2
+    assert eng.statuses.has(alien.uid, "战意激增")
     eng.units["1:9"].element = "21"
-    eng.fire("攻击前", actor=eng.units["0:2"], target=eng.units["1:9"])
+    eng.fire("攻击前", actor=alien, target=eng.units["1:9"])
     assert eng.units["1:9"].element == "22"
-    assert eng.statuses.get("0:2", "秩序灵力").charges == 1
+    assert eng.statuses.get(alien.uid, "秩序灵力").charges == 1
     eng.end_round()
     assert eng.units["1:9"].element == "21"
 
 
 ORDER_NORMAL = "攻击1位精灵，造成200%攻击伤害；异灵：攻击1位精灵，造成200%攻击伤害"
 ORDER_ULT = ("出手前，若自身有[龙尊权能]状态，则令自身获得2点[秩序龙魂]与1次[秩序灵力]，令异灵获得1次[秩序灵力]；"
-             "攻击1位精灵，造成200%攻击伤害；出手后，降低敌阵6点通灵之魂；异灵：攻击1位精灵，造成400%攻击伤害；出手后，降低敌阵3点通灵之魂")
+             "攻击1位精灵，造成200%攻击伤害；出手后，降低敌阵6点通灵之魂\n"
+             "异灵：攻击1位精灵，造成400%攻击伤害；\n出手后，降低敌阵3点通灵之魂")
 ORDER_LEGEND = "3.若自身有[龙尊权能]状态，则进入战斗时，创造异灵加入战斗，并在大回合开始时获得2点[秩序龙魂]，令异灵获得1次[秩序灵力]"
 XIAYIN_ULT = "出手后，吸收敌阵2点通灵之魂；若自身有[龙尊权能]状态，则额外令自身的神使恢复满气势并获得[连携]"
 XIAYIN_LEGEND = ("2.大回合开始时，获得2点通灵之魂；3.进入战斗时，携同1位神使进入战斗；"
@@ -358,13 +396,8 @@ def test_actual_skill_clauses_are_registered_without_unmodeled_remainder(race, n
         assert any(text in c for c in all_clauses)
 
 
-def test_order_assembly_keeps_six_souls_translation_and_servant_three_souls():
-    owner = make_unit(0, 1, 0, race_id=7355)
-    owner["skills"]["normal"]["clauses"] = parse_skill(ORDER_NORMAL)["clauses"]
-    owner["skills"]["ultimate"]["clauses"] = parse_skill(ORDER_ULT)["clauses"]
-    assemble_unit(owner, ORDER_LEGEND, set(), ())
-    eng = engine([owner, servant(), make_unit(1, 9, 0, hp=10**9)], load_dir("plugins"),
-                 resources={"0": {}, "1": {"通灵之魂": {"value": 20}}})
+def test_order_assembly_keeps_six_souls_translation_and_alien_three_souls():
+    eng = order_engine()
     actor = eng.units["0:1"]
     eng.execute(actor, "ultimate", actor.spec["skills"]["ultimate"], targets=["1:9"], applied=[0])
     assert eng.resources[1]["通灵之魂"]["value"] == 14

@@ -126,6 +126,8 @@ SELECTORS = SELECTORS + tuple("目标同横排气势最高%d位" % n for n in ra
 # 第 5 批（最后五只）新增：伴生单位（克隆体、异灵）、变身的来源与下一位站位、星冕之力的同横排格挡之力
 SELECTORS = SELECTORS + ("己阵克隆体", "克隆体或自身", "克隆对象存活", "己阵气势最高1位",
                          "敌阵同横排末位神攻神速或目标", "己阵下1位存活精灵", "敌阵同横排格挡之力最多1位")
+# 秩序异灵修正（2026-10-09）：持有者的伴生异灵（恒规秩序龙尊 7355；与「自身神使」一样可选中生命为 0 的异灵）
+SELECTORS = SELECTORS + ("自身异灵",)
 _DYNAMIC_SELECTORS = tuple(re.compile(pattern) for pattern in (
     (r"^己阵(存活)?生命值最低([1-9])位$", r"^敌阵生命值最低([1-9])位$",
      r"^己阵生命值上限最高([1-9])位$", r"^目标同横排生命上限最低([1-9])位$",
@@ -204,6 +206,8 @@ CONDITIONS = CONDITIONS + ("miracle.active",)
 # 敌阵同横排的格挡之力最多者的数量阈值（星冕之力「若不足400点」）
 CONDITIONS = CONDITIONS + ("owner.morphed", "actor.relation_kind_not", "owner.top_power_same_race",
                            "enemy.row_block_power_max_gte", "enemy.row_block_power_max_lt")
+# 秩序异灵修正（2026-10-09）：行动者是某个持有者的异灵、或是持有者本人与其异灵（不改 actor.is_servant 的含义）
+CONDITIONS = CONDITIONS + ("actor.is_alien", "actor.is_owner_or_alien")
 MORPH_STATUS = "变身"                              # 「变身为某单位」的状态名（见 Engine.begin_morph）
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 FILTERS = ("tag", "not_tag", "target.base_job", "sex", "no_status", "status_from_owner",
@@ -390,10 +394,11 @@ def _check_trigger(t, where, declared=()):
                 isinstance(value, int) and not isinstance(value, bool)):
             raise PluginError("%s：条件 target.power_gte_owner_plus 应为整数" % where)
         if key in ("target.restrained", "target.not_restrained", "owner_vs_actor.restrained",
-                   "owner_vs_actor.not_restrained", "actor.is_owner_or_servant") and value is not True:
+                   "owner_vs_actor.not_restrained", "actor.is_owner_or_servant",
+                   "actor.is_owner_or_alien") and value is not True:
             raise PluginError("%s：条件 %s 只能写 true" % (where, key))
-        if key == "actor.is_servant" and not isinstance(value, bool):
-            raise PluginError("%s：条件 %s 只能写 true" % (where, key))
+        if key in ("actor.is_servant", "actor.is_alien") and not isinstance(value, bool):
+            raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
         if key == "event.multiplier_gte" and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0):
             raise PluginError("%s：条件 event.multiplier_gte 应为正数" % where)
@@ -1074,15 +1079,23 @@ def matches(cond, ctx, report_unsupported=None):
             if actor is None or counters is None or counters.get((actor.uid, "本大回合出手次数"), 0) != 1:
                 return False
             continue
-        if key in ("actor.is_owner_or_servant", "actor.is_servant"):
+        if key in ("actor.is_owner_or_servant", "actor.is_servant", "actor.is_owner_or_alien", "actor.is_alien"):
             actor, owner = ctx.get("actor"), ctx.get("owner")
             if actor is None or owner is None:
                 return False
-            servant = actor.spec.get("relation") == {"kind": "神使", "owner": owner.uid}
+            relation = actor.spec.get("relation") or {}
+            servant = relation == {"kind": "神使", "owner": owner.uid}
+            alien = relation.get("kind") == "异灵" and relation.get("owner") == owner.uid
             if key == "actor.is_servant":
                 if servant != want:
                     return False
-            elif not (servant or actor.uid == owner.uid):
+            elif key == "actor.is_alien":
+                if alien != want:
+                    return False
+            elif key == "actor.is_owner_or_servant":
+                if not (servant or actor.uid == owner.uid):
+                    return False
+            elif not (alien or actor.uid == owner.uid):
                 return False
             continue
         if key == "event.multiplier_gte":
@@ -1704,6 +1717,12 @@ def select(selector, filt, ctx, units, allow_dead=()):
         owner = ctx.get("owner")
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.spec.get("relation") == {"kind": "神使", "owner": owner.uid}),
+            key=lambda u: (u.slot, u.uid))
+    elif selector == "自身异灵":                  # 持有者的伴生异灵（同格，见 Engine.create_companion）
+        owner = ctx.get("owner")
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if (u.spec.get("relation") or {}).get("kind") == "异灵"
+             and (u.spec.get("relation") or {}).get("owner") == owner.uid),
             key=lambda u: (u.slot, u.uid))
     elif selector == "己阵同神属性":
         owner = ctx.get("owner")
@@ -2434,7 +2453,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
         mine = selector.startswith("己阵")
         picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),
                         key=lambda u: (u.slot, u.uid))
-    include_dead = (selector in ("自身神使", "己阵事件目标以外随机3位", "自身及契约精灵生命比例较低1位")
+    include_dead = (selector in ("自身神使", "自身异灵", "己阵事件目标以外随机3位", "自身及契约精灵生命比例较低1位")
                     or _DEAD_HIGHEST_HP_SELECTOR.fullmatch(selector) is not None
                     or _DEAD_FULL_VIGOUR_FRONT_SELECTOR.fullmatch(selector) is not None
                     or (lowest_health is not None and lowest_health.group(1) is None))

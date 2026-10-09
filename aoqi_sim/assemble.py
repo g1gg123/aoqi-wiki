@@ -318,7 +318,9 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     if is_king:
         for pid in miracle_rules.PLUGIN_IDS:
             _attach(unit, pid)
-    if _DRAGON in (legend_desc or "") and "龙尊" not in unit["tags"]:
+    if _DRAGON in (legend_desc or "") and "龙尊" not in unit["tags"] \
+            and (unit.get("relation") or {}).get("kind") != "异灵":
+        # 异灵不参与龙尊（2026-10-09 秩序异灵修正规格 A5）：不打「龙尊」标签，也就分不到[龙尊权能]
         unit["tags"].append("龙尊")
     attached_ids = {item if isinstance(item, str) else item.get("id") for item in unit["plugins"]}
     for item in progression_items_list:
@@ -327,7 +329,8 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             _attach(unit, item)
             attached_ids.add(pid)
     clauses, entries, translated = [], [], []
-    companion = _alien_companion(unit, entry_ids, handler_races, clauses, entries)
+    companion = _alien_companion(unit, entry_ids, handler_races, clauses, entries,
+                                 registered=SPIRIT_PLUGINS.get(base_race, ()))
     if companion is not None:
         unit["companion"] = companion
     spirit_plugins = SPIRIT_PLUGINS.get(base_race, ())
@@ -567,16 +570,19 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     return {"clauses": clauses, "entries": entries}
 
 
-def _alien_companion(unit, entry_ids, handler_races, clauses, entries):
+def _alien_companion(unit, entry_ids, handler_races, clauses, entries, registered=()):
     """「异灵：」原文得出的异灵模板（规格第二节 A2）：异灵与本体同格，技能号为本体技能号 +1，种族号为本体 +1。
 
     异灵的普攻、超杀骨架与子句按「异灵：」之后的原文装配（子句插件挂在异灵上）；本体的子句里已不含这些原文。
+    本体的精灵插件登记（register）已覆盖的原文不再翻成异灵的子句插件：那一条由本体的插件结算
+    （恒规秩序龙尊 7355 的异灵「出手后，降低敌阵3点通灵之魂」由 精灵:7355:秩序 处理），否则会降两次魂。
     返回模板字典（不含单位 uid、阵营与格子，由引擎开战时补全），没有异灵原文时返回 None。
     """
     skills = unit.get("skills") or {}
     alters = {kind: (skills.get(kind) or {}).get("alter") for kind in ("normal", "ultimate")}
     if not any(alters.values()):
         return None
+    covered = {_clause_text(text) for _pid, text in registered if text}
     base_race = unit.get("base_race_id", unit.get("race_id"))
     race = int(base_race) + 1
     template = {"uid": "%s#异灵" % unit.get("uid"), "team": unit.get("team"), "fighter_id": "异灵",
@@ -587,7 +593,8 @@ def _alien_companion(unit, entry_ids, handler_races, clauses, entries):
         alter = alters[kind] or {"attack": None, "clauses": []}
         skill = {key: copy.deepcopy(value) for key, value in (alter.get("attack") or {}).items()}
         skill["id"] = (owner_skill.get("id") or 0) + 1 if isinstance(owner_skill.get("id"), int) else None
-        skill["clauses"] = list(alter.get("clauses") or [])
+        skill["clauses"] = [clause for clause in (alter.get("clauses") or [])
+                            if _clause_text(clause) not in covered]
         template["skills"][kind] = skill
     companion_unit = {"uid": template["uid"], "team": template["team"], "race_id": race, "base_race_id": race,
                       "skills": template["skills"], "plugins": [], "tags": ["异灵"]}

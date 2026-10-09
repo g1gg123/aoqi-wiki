@@ -411,7 +411,9 @@ class Engine(object):
         # 按养成面板判断，不含关卡与阵型加成（同类的防暴率≥200% 规则已核对：关卡加成不计入）
         self.crit_threshold_units = {u.uid for u in self.units.values() if (u.panel.get("暴击率") or 0) >= 1.5}
         for team in (0, 1):
-            dragons = [u for u in self.units.values() if u.team == team and "龙尊" in u.tags]
+            # 异灵不参与龙尊：只按本体分配权能（2026-10-09 秩序异灵修正规格 A5 的双保险）
+            dragons = [u for u in self.units.values() if u.team == team and "龙尊" in u.tags
+                       and (u.spec.get("relation") or {}).get("kind") != "异灵"]
             if all(isinstance(u.spec.get("power_max"), (int, float))
                    and not isinstance(u.spec.get("power_max"), bool) for u in dragons):
                 dragons = sorted(dragons, key=lambda u: (-u.spec["power_max"], u.slot, u.uid))[:2]
@@ -1068,7 +1070,7 @@ class Engine(object):
         self.pending_element_restores = remaining
 
     def _execute(self, u, kind, skill, targets, judgments, applied, from_queue, extra, target_count):
-        # 战报同格异灵可为生命0的神使；只放行这两类明确排队的神使行动，不将单位复活。
+        # 战报同格异灵可为生命0的神使；只放行这两类明确排队的神使/异灵行动，不将单位复活。
         servant_action = not u.alive and extra in ("跟随出手", "随从超杀") and self._is_servant(u)
         self.current_restrained_multiplier = 0.0
         had_link_reserve = self.statuses.has(u.uid, "连携储备")
@@ -1345,8 +1347,13 @@ class Engine(object):
 
     # ---- 额外出手与额外完整回合 ----
     def _is_servant(self, unit):
+        """同格关联单位（神使、异灵）：本体阵亡后仍可跟随出手（异灵见 2026-10-09 秩序异灵修正规格 A3）。
+
+        异灵同样按神使看待：它的额外出手只有「跟随出手」「随从超杀」两类，与神使一致；只有[异灵超杀]
+        这类不等同（见 _drain_extra 的气势处理）。
+        """
         relation = unit.spec.get("relation") or {}
-        return relation.get("kind") == "神使" and relation.get("owner") in self.units
+        return relation.get("kind") in ("神使", "异灵") and relation.get("owner") in self.units
 
     def grant_extra_action(self, uid, kind, source, times=1):
         """连击/二段连击：本次出手后立即再出手（连续出手中不叠加）；连携：加一次待发连携。"""
@@ -2773,7 +2780,10 @@ class Engine(object):
     def _check_end(self):
         if not self.halt_on_end:
             return
-        alive = {t: any(u.alive for u in self.units.values() if u.team == t) for t in (0, 1)}
+        # 存活判定不计异灵（2026-10-09 秩序异灵修正规格 D）：一方只剩异灵时判负（异灵不可被攻击，
+        # 不应让战斗继续）；其他伴生（克隆体）照常计入。
+        alive = {t: any(u.alive and (u.spec.get("relation") or {}).get("kind") != "异灵"
+                        for u in self.units.values() if u.team == t) for t in (0, 1)}
         if not alive[0] and not alive[1]:
             raise _BattleOver(1 - self.input["scene"]["challenger"], "双方同时全灭（挑战方判负，待验证）")
         if not alive[0]:

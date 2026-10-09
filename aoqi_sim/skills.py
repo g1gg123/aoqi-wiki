@@ -28,8 +28,12 @@ _ATTACK_FIRST_REST = re.compile(r"攻击(\d+)位精灵，对首位攻击目标�
                                 r"对其他攻击目标造成(\d+(?:\.\d+)?)%攻击伤害")
 # 「优先攻击1位可以行动的精灵，造成200%攻击伤害」（黯轨巡弋 7152 普攻/超杀）：每次 1 位，优先没有无法行动状态的敌人
 _ABLE_ATTACK = re.compile(r"优先攻击1位可以行动的精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
-# 「异灵：」之后的子句属于伴生的异灵（秩序 6855），不属于本体；装配时由 assemble 生成异灵的骨架与子句
+# 「异灵：」之后的子句属于伴生的异灵（秩序 6855、恒规秩序龙尊 7355），不属于本体；装配时由 assemble 生成
+# 异灵的骨架与子句
 _ALIEN_PREFIX = re.compile(r"^异灵：")
+# 恒规秩序龙尊 7355 的超杀原文在「异灵：」前只有换行、没有「；」（2026-10-09 秩序异灵修正规格 A0），
+# 拆句前先把「换行 + 异灵：」规范成「；异灵：」，否则会与上一句粘成一段（只针对「异灵：」，不改通用拆句）
+_ALIEN_LINE_BREAK = re.compile(r"[\r\n]+\s*(?=异灵：)")
 _ATTACK_TOTAL = re.compile(r"攻击((\d+)位|1横排(\d+)位|1横排|1纵列|敌阵所有)精灵，合计造成(\d+(?:\.\d+)?)%攻击伤害")
 # 「选取目标」与「攻击/造成伤害」被全角逗号断成两条公开子句时的对应写法
 # （官方数据：普攻「攻击敌阵极限战斗力最高1位精灵」＋「造成300%攻击伤害」，超杀「令目标」＋「令目标造成210%攻击伤害」）
@@ -92,7 +96,7 @@ def _split_attack(segments):
 
 def parse_skill(desc):
     attack, clauses = None, []
-    segments = split_clauses(desc or "")
+    segments = split_clauses(_ALIEN_LINE_BREAK.sub("；", desc or ""))
     alter = None
     alter_at = next((index for index, seg in enumerate(segments) if _ALIEN_PREFIX.match(seg)), None)
     if alter_at is not None:
