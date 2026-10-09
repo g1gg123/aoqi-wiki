@@ -1,0 +1,103 @@
+// 试用主界面：场景、批量参数、左右阵卡片、开始战斗、已存阵容、历次运行
+import { api } from "../api.js";
+import { el, fmt, shortName, showError } from "../util.js";
+import { AFFIXES, TRIAL_SCENE } from "./consts.js";
+import { lineupErrors, normalizeSide } from "./side.js";
+import { getState, rememberRequest, setSide, setState, sideOf } from "./store.js";
+import { renderGrid } from "./grid.js";
+import { loadCatalog } from "./library.js";
+import { openAffix } from "./affix.js";
+import { openOpponentImport } from "./pvp.js";
+
+const speedCache = new Map();
+
+async function teamSpeed(side) {
+  let total = 0, partial = false;
+  const races = [];
+  side.formation.ps.forEach((e) => { races.push(e.r); if (e.a) races.push(e.a.r); });
+  for (const r of races) {
+    if (r === 166645) continue;
+    if (!speedCache.has(r)) {
+      try { speedCache.set(r, (await api.unitPreview(r)).panel["速度"] || 0); } catch (e) { speedCache.set(r, null); }
+    }
+    const v = speedCache.get(r);
+    if (v == null) partial = true; else total += v;
+  }
+  return fmt(Math.round(total)) + (partial ? "*" : "");
+}
+
+export async function render(c) {
+  let scenes = [{ name: TRIAL_SCENE, lineup: null, plugins: { "0": [], "1": [] } }];
+  let names = {};
+  const top = el("div", {});
+  c.replaceChildren(el("h2", {}, "试用模拟　", el("a", { href: "#/" }, "← 返回查看器")),
+    el("div", { class: "notice" }, "独立运行结果未经整场验证，仅供参考"), top);
+  try { scenes = (await api.presets()).scenes; names = Object.fromEntries((await loadCatalog()).map((p) => [p.race_id, p.name])); }
+  catch (err) { showError(top, err); return; }
+  const body = el("div", {});
+  top.append(body);
+
+  async function draw() {
+    const st = getState();
+    const scene = scenes.find((s) => s.name === st.scene) || scenes[0];
+    const pvp = scene.name !== TRIAL_SCENE;
+    const reasons = [];
+    for (const team of [0, 1]) lineupErrors(sideOf(team), scene.lineup).forEach((e) => reasons.push((team ? "右阵：" : "左阵：") + e));
+    if (pvp && !(sideOf(0).pvp && sideOf(0).pvp.code)) reasons.push("左阵：先导入我方阵型代码");
+    if (pvp && !(sideOf(1).pvp && sideOf(1).pvp.pcap)) reasons.push("右阵：先从抓包导入对手");
+    if (!sideOf(0).formation.ps.length || !sideOf(1).formation.ps.length) reasons.push("双方都要至少上阵 1 只");
+    const msg = el("div", {});
+    const startBtn = el("button", { class: "big-link", disabled: reasons.length > 0, title: reasons.join("；"), onclick: async () => {
+      const body2 = { scene: st.scene, left: sideOf(0), right: sideOf(1), n: st.n, seed: st.seed };
+      startBtn.disabled = true; startBtn.textContent = "运行中…"; msg.replaceChildren();
+      try {
+        const result = await api.simulate(body2);
+        rememberRequest(result.run, body2);
+        location.hash = "#/sim/result?run=" + encodeURIComponent(result.run);
+      } catch (err) { showError(msg, err); startBtn.disabled = false; startBtn.textContent = "开始战斗"; }
+    } }, "开始战斗");
+    const card = async (team) => {
+      const side = sideOf(team);
+      const buttons = [];
+      if (!pvp || team === 0) buttons.push(el("button", { onclick: () => { location.hash = "#/sim/edit?side=" + team; } }, "布阵"));
+      if (pvp && team === 1) buttons.push(el("button", { onclick: () => openOpponentImport(draw) }, "从抓包导入对手"));
+      buttons.push(el("button", { onclick: () => openAffix(team, draw) }, "加成设置"));
+      const errors = lineupErrors(side, scene.lineup);
+      return el("div", { class: "sim-card" },
+        el("h3", {}, team === 0 ? "左阵（我方）" : "右阵（敌方）"),
+        renderGrid(team, side, { size: "small", names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}) }),
+        el("div", {}, "英雄技：" + ((side.formation.sc.h || {}).i || "无") + "　全阵速度：" + (await teamSpeed(side))),
+        el("div", {}, "阵型加成：" + AFFIXES[side.affix || 0] + (pvp && team === 0 ? "（PVP 我方加成暂不生效）" : "")
+          + (side.pvp && side.pvp.uid ? "　对手 UID " + side.pvp.uid : "")),
+        errors.length ? el("div", { class: "sim-warn" }, errors.join("；")) : null,
+        el("div", { class: "controls" }, buttons));
+    };
+    const [leftCard, rightCard] = [await card(0), await card(1)];
+    let saved = { left: [null, null, null, null, null], right: [null, null, null, null, null] };
+    try { saved = await api.lineups(); } catch (e) { /* 读不到就显示空槽 */ }
+    const slots = (key, team) => el("div", {}, (team ? "右阵" : "左阵") + "：", saved[key].map((s, i) => el("span", { class: "chip" },
+      (i + 1) + "号 " + (s ? s.formation.ps.length + " 只" : "空") + " ",
+      s ? el("a", { onclick: () => { setSide(team, normalizeSide(s)); draw(); } }, "载入") : null, " ",
+      el("a", { onclick: async () => { saved[key][i] = sideOf(team); try { await api.saveLineups(saved); draw(); } catch (err) { showError(msg, err); } } }, "存到此槽"))));
+    let runs = [];
+    try { runs = (await api.simRuns()).runs.slice(0, 10); } catch (e) { runs = []; }
+    body.replaceChildren(
+      el("div", { class: "sim-top" },
+        "场景：", el("select", { onchange: (e) => { setState({ scene: e.target.value }); draw(); } },
+          scenes.map((s) => el("option", { value: s.name, selected: s.name === st.scene }, s.name))),
+        "批量：", el("input", { type: "number", min: 1, max: 200, value: st.n, style: "width:70px",
+          onchange: (e) => { const n = Math.min(200, Math.max(1, parseInt(e.target.value, 10) || 10)); setState({ n }); draw(); } }), "场",
+        "种子：", el("input", { type: "number", value: st.seed == null ? "" : st.seed, placeholder: "随机", style: "width:110px",
+          onchange: (e) => { const v = e.target.value.trim(); setState({ seed: v === "" ? null : parseInt(v, 10) }); } })),
+      el("div", { class: "sim-sides" }, leftCard, el("div", { style: "align-self:center;text-align:center" }, startBtn,
+        reasons.length ? el("div", { class: "muted" }, reasons.join("；")) : null), rightCard),
+      msg,
+      el("h3", {}, "已保存阵容"), slots("left", 0), slots("right", 1),
+      el("h3", {}, "历次运行"),
+      runs.length ? el("table", {}, el("tr", {}, el("th", {}, "运行"), el("th", {}, "场景"), el("th", {}, "场数"), el("th", {}, "左胜 / 右胜")),
+        runs.map((r) => el("tr", {}, el("td", {}, el("a", { href: "#/sim/result?run=" + encodeURIComponent(r.run) }, r.run.split("/").pop())),
+          el("td", {}, r.scene || "—"), el("td", { class: "num" }, r.n), el("td", { class: "num" }, (r.wins || ["—", "—"]).join(" / "))))) :
+        el("div", { class: "muted" }, "还没有运行过"));
+  }
+  await draw();
+}

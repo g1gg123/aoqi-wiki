@@ -249,6 +249,52 @@ def test_lineups_roundtrip(tmp_path):
         srv.server_close()
 
 
+def test_catalog_has_psychic_and_hero_skill(tmp_path):
+    from tests.sim.test_lineup import trial_src
+
+    def loader():
+        src = trial_src()
+        src["dictionary"]["6982"]["psychicsSkillNo"] = 806477
+        src["dictionary"]["6982"]["heroSkillNo"] = 306486
+        return src, {}
+    srv, base = sim_server(tmp_path, loader=loader)
+    try:
+        status, _, body = get(base + "/api/catalog")
+        pets = {p["race_id"]: p for p in json.loads(body)["pets"]}
+        assert status == 200
+        assert pets[6982]["psychic_skill"] == 806477 and pets[6982]["hero_skill"] == 306486
+        assert pets[166645]["psychic_skill"] is None and pets[166645]["hero_skill"] is None
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_sim_static_files_served(tmp_path):
+    srv, base = sim_server(tmp_path)
+    try:
+        for name in ("consts.js", "side.js", "store.js", "grid.js", "home.js", "library.js", "editor.js",
+                     "unit.js", "affix.js", "pvp.js", "result.js"):
+            status, ctype, _ = get(base + "/js/sim/" + name)
+            assert status == 200 and "javascript" in ctype, name
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_sim_summary_endpoint(tmp_path):
+    from tests.sim.test_lineup import WB, side
+    srv, base = sim_server(tmp_path)
+    try:
+        body = {"scene": "精灵试用", "left": side([{"p": 0, "r": 6982}]),
+                "right": side([{"p": 4, "r": 166645}], {"p4": WB}), "n": 1, "seed": 3}
+        status, data = post(base + "/api/simulate", body)
+        assert status == 200
+        status, _, raw = get(base + "/api/sim-summary?run=" + data["run"])
+        assert status == 200 and json.loads(raw)["run"] == data["run"] and json.loads(raw)["n"] == 1
+        assert get(base + "/api/sim-summary?run=regress/x")[0] == 400
+        assert get(base + "/api/sim-summary?run=sim/web/runs/none")[0] == 404
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
 def test_readonly_option_endpoints(tmp_path):
     from tests.sim.test_lineup import trial_src
 
@@ -281,3 +327,11 @@ def test_readonly_option_endpoints(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_formation_names_includes_skins_and_links():
+    from aoqi_sim.webserver import _formation_names
+    src = {"dictionary": {"7095": {"orgName": "[皮肤]某皮肤"}, "6982": {"orgName": "[灵初]本体"},
+                          "7573": {"orgName": "[灵初]神使"}}}
+    formation = {"ps": [{"p": 0, "r": 7095}, {"p": 3, "r": 6982, "ar": 2, "a": {"p": 3, "r": 7573}}, {"p": 4, "r": 1}]}
+    assert _formation_names(src, formation) == {"7095": "[皮肤]某皮肤", "6982": "[灵初]本体", "7573": "[灵初]神使"}

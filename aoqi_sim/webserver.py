@@ -111,6 +111,15 @@ class SimContext(object):
         return self._pairs or None
 
 
+def _skill_no(pet, field):
+    """图鉴里的技能号：取不到或为 0 时返回 None（前端下拉用「不指定」表示）。"""
+    try:
+        value = int(pet.get(field) or 0)
+    except (TypeError, ValueError):
+        return None
+    return value or None
+
+
 def _catalog(sim):
     """图鉴里全部 [灵初] 记录（含白板），按 raceId 升序。"""
     src = sim.src()
@@ -125,7 +134,9 @@ def _catalog(sim):
         pets.append({"race_id": race, "base_race_id": int(pet.get("groupRaceId") or 0) or race, "name": name,
                      "element": pet.get("attributes"), "job": pet.get("job"), "sex": pet.get("sex"),
                      "has_template5": template_key(race, dictionary) in configs,
-                     "is_whiteboard": race == WHITEBOARD_RACE})
+                     "is_whiteboard": race == WHITEBOARD_RACE,
+                     "psychic_skill": _skill_no(pet, "psychicsSkillNo"),
+                     "hero_skill": _skill_no(pet, "heroSkillNo")})
     pets.sort(key=lambda p: p["race_id"])
     return {"pets": pets}
 
@@ -300,8 +311,20 @@ def _opponents(sim, name, port):
     for uid, opp in _opponent_messages(sim, name, port).items():
         formation, _units, _p, extra, warnings = lineup_from_opponent(sim.src(), opp)
         out.append({"uid": uid, "name": opp.get("name"), "formation": formation, "extra": extra,
-                    "warnings": warnings})
+                    "warnings": warnings, "names": _formation_names(sim.src(), formation)})
     return {"opponents": out}
+
+
+def _formation_names(src, formation):
+    """阵容里各 raceId 的图鉴名称（对手常用皮肤记录，前端的灵初图鉴里查不到）。"""
+    dictionary = src.get("dictionary") or {}
+    names = {}
+    for entry in (formation or {}).get("ps") or []:
+        for race in (entry.get("r"), (entry.get("a") or {}).get("r")):
+            pet = dictionary.get(str(race)) if race is not None else None
+            if pet and pet.get("orgName"):
+                names[str(race)] = pet["orgName"]
+    return names
 
 
 def _read_json(path):
@@ -472,6 +495,19 @@ def _unit_max_hp(unit):
     return hp
 
 
+def _sim_summary(root, run):
+    """GET /api/sim-summary：读某次运行的 summary.json（即 /api/simulate 的返回体）。"""
+    if not isinstance(run, str) or not run.startswith("sim/web/runs/"):
+        raise WebDataError("run 必须是 sim/web/runs/ 下的相对路径：%s" % run)
+    path = os.path.join(webdata.resolve(root, run), "summary.json")
+    if not os.path.isfile(path):
+        raise NotFound("找不到运行结果：%s" % run)
+    try:
+        return _read_json(path)
+    except (OSError, ValueError) as e:
+        raise WebDataError("运行结果读取失败：%s" % e)
+
+
 def _sim_runs(root):
     """历次模拟运行（读各运行的 summary.json），按修改时间倒序。"""
     base = webdata.resolve(root, "sim/web/runs")
@@ -602,6 +638,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _sim_battle(sim, root, param(query, "run"), param(query, "i"))
         if path == "/api/sim-runs":
             return _sim_runs(root)
+        if path == "/api/sim-summary":
+            return _sim_summary(root, param(query, "run"))
         if path == "/api/lineups":
             return _lineups_get(root)
         raise NotFound("未知接口：%s" % path)
@@ -656,6 +694,10 @@ def make_handler(root, web_dir, program_dir, sim=None):
             except (TypeError, ValueError):
                 raise WebDataError("请求体过大或缺少长度")
             if size < 0 or size > POST_LIMIT:
+                # 先读掉（有上限）再回 400：没读完就回复时 Windows 客户端偶尔收到「连接被中断」
+                if 0 < size <= POST_LIMIT * 8:
+                    self.rfile.read(size)
+                self.close_connection = True
                 raise WebDataError("请求体过大或缺少长度")
             ctype = self.headers.get("Content-Type") or ""
             if "application/json" not in ctype:

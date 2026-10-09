@@ -45,9 +45,11 @@ export function mountReplay(c, data, options) {
   const fit = samples.filter((s) => !s.skip && s.predicted != null && (Math.abs(s.actual - s.predicted) < 0.5 ||
     (s.range && s.range[0] <= s.actual && s.actual <= s.range[1]))).length;
 
-  c.append(el("h2", {}, (options.title || "") + "　战报 " + (data.battle_id ?? "—") + "　" + (data.status || "")),
-    el("div", {}, "伤害逐点 " + fmt(exact) + " / " + fmt(total) + "　落在区间 " + fmt(fit) + " / " + fmt(total)));
-  if (legacy) c.append(el("div", { class: "notice" }, "这份重放结果是旧版生成的，差异定位按大回合/完整回合近似，请用新版 replay 重新生成"));
+  // simulated：试用模拟的独立运行，没有战报可对照，不显示一致率与旧版提示
+  const simulated = !!options.simulated;
+  c.append(el("h2", {}, (options.title || "") + (simulated ? "　" : "　战报 ") + (data.battle_id ?? "—") + "　" + (data.status || "")));
+  if (!simulated) c.append(el("div", {}, "伤害逐点 " + fmt(exact) + " / " + fmt(total) + "　落在区间 " + fmt(fit) + " / " + fmt(total)));
+  if (legacy && !simulated) c.append(el("div", { class: "notice" }, "这份重放结果是旧版生成的，差异定位按大回合/完整回合近似，请用新版 replay 重新生成"));
   if (data.units_error) c.append(el("div", { class: "notice" }, "九宫格缺开战状态：" + data.units_error));
 
   const chips = el("div", { class: "chips" });

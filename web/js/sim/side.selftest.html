@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Side 自检</title>
+<pre id="out"></pre>
+<script type="module">
+import * as S from "./side.js";
+const out = [];
+const check = (name, ok) => out.push((ok ? "通过 " : "失败 ") + name);
+const throws = (fn) => { try { fn(); return false; } catch (e) { return true; } };
+let s = S.emptySide();
+s = S.placeMain(s, 0, 6855);
+s = S.placeMain(s, 1, 7355);
+check("放主精灵", S.occupantsAt(s, 0)[0].race === 6855 && s.formation.ps.length === 2);
+s = S.setLink(s, 0, 7272, "契约", 8);
+check("契约占自己的格子", S.occupantsAt(s, 8)[0].role === "link" && s.formation.ps[0].a.p === 8 && !("ar" in s.formation.ps[0]));
+check("契约格不能再放主精灵", throws(() => S.placeMain(s, 8, 6982)));
+check("契约格不能当别人的契约格", throws(() => S.setLink(s, 1, 6982, "召唤", 8)));
+s = S.setLink(s, 1, 7573, "神使", 5);
+check("神使强制同格", s.formation.ps[1].a.p === 1 && s.formation.ps[1].ar === 2);
+s = S.setExtra(s, "a8", { plugins_add: ["星神:诛敌不息"] });
+s = S.removeAt(s, 0);
+check("删主精灵连带删契约与 extras", S.occupantsAt(s, 8).length === 0 && !("a8" in s.extras) && s.formation.ps.length === 1);
+s = S.placeMain(s, 4, 166645);
+s = S.setExtra(s, "p4", { whiteboard: { "生命": 10000000 } });
+s = S.placeMain(s, 4, 6982);
+check("替换主精灵清掉旧 extras", !("p4" in s.extras) && S.occupantsAt(s, 4)[0].race === 6982);
+s = S.togglePlugin(s, "p4", "星神:x", "add");
+s = S.togglePlugin(s, "p4", "星神:x", "remove");
+check("增减插件互斥", s.extras.p4.plugins_remove.includes("星神:x") && !(s.extras.p4.plugins_add || []).includes("星神:x"));
+s = S.setHero(s, 306486); s = S.setPsychic(s, 806477); s = S.setElementSkill(s, 506496, 4);
+check("英雄技/通灵技/元能技", S.heroOf(s) === 306486 && S.psychicOf(s) === 806477
+  && S.elementSkillOf(s).targetSlot === 4 && s.formation.sc.ts.s[0].i === 506496);
+s = S.setHero(s, null);
+check("清英雄技", S.heroOf(s) === null && !("h" in s.formation.sc));
+check("格子换算 我方", S.gridSlot(0, 0, 2) === 0 && S.gridSlot(0, 2, 0) === 8);
+check("格子换算 敌方", S.gridSlot(1, 0, 0) === 0 && S.gridSlot(1, 2, 2) === 8);
+let big = S.emptySide();
+for (let i = 0; i < 7; i++) big = S.placeMain(big, i, 6982);
+check("人数超限", S.lineupErrors(big, "6+1").length === 1 && S.lineupErrors(big, null).length === 0);
+let wb = S.placeMain(S.placeMain(S.emptySide(), 0, 166645), 1, 166645);
+check("白板最多 1 只", S.lineupErrors(wb, null).some((e) => e.includes("白板")));
+check("不改入参", S.emptySide().formation.ps.length === 0 && S.placeMain(S.emptySide(), 0, 1) !== null);
+check("规范化坏数据", S.normalizeSide({ formation: "坏", extras: [], affix: "x" }).formation.ps.length === 0
+  && S.normalizeSide(null).affix === 0);
+document.getElementById("out").textContent = out.join("\n");
+</script>

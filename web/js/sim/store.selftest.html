@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Store 自检</title>
+<pre id="out"></pre>
+<script type="module">
+import * as St from "./store.js";
+const out = [];
+const check = (name, ok) => out.push((ok ? "通过 " : "失败 ") + name);
+const mem = (init) => { const d = Object.assign({}, init); return { getItem: (k) => (k in d ? d[k] : null), setItem: (k, v) => { d[k] = v; }, d }; };
+St._resetForTest(mem({ "aoqi-sim-state": "{坏的 JSON" }));
+check("坏数据用默认值", St.getState().scene === "精灵试用" && St.getState().n === 10 && St.sideOf(0).formation.ps.length === 0);
+const broken = { getItem: () => { throw new Error("禁用"); }, setItem: () => { throw new Error("禁用"); } };
+St._resetForTest(broken);
+St.setState({ n: 20 });
+check("存储不可用照常工作", St.getState().n === 20);
+const m = mem({});
+St._resetForTest(m);
+St.setSide(1, { formation: { ps: [{ p: 0, r: 166645 }] }, extras: { p0: { whiteboard: { "生命": 10000000 } } } });
+check("写入并规范化", St.sideOf(1).formation.ps[0].r === 166645 && JSON.parse(m.d["aoqi-sim-state"]).right.formation.ps.length === 1);
+for (let i = 0; i < 25; i++) St.rememberRequest("sim/web/runs/" + i, { i });
+check("请求最多 20 条", Object.keys(St.getState().lastRequests).length === 20 && St.requestOf("sim/web/runs/24").i === 24 && !St.requestOf("sim/web/runs/0"));
+St._resetForTest(mem({ "aoqi-sim-state": JSON.stringify({ left: { formation: "坏" }, n: "x" }) }));
+check("旧格式字段丢弃", St.sideOf(0).formation.ps.length === 0 && St.getState().n === 10);
+document.getElementById("out").textContent = out.join("\n");
+</script>

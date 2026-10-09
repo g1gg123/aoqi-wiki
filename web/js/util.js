@@ -39,5 +39,15 @@ export function shortName(name) {
 }
 
 export function showError(container, err) {
-  container.append(el("div", { class: "error" }, "出错：" + (err && err.message ? err.message : err)));
+  // ApiError 可能带后端的逐条原因（details），一条一行列出，不只显示「布阵不合法」
+  const details = err && Array.isArray(err.details) ? err.details : [];
+  container.append(el("div", { class: "error" },
+    "出错：" + (err && err.message ? err.message : err),
+    details.length ? el("ul", {}, details.map((d) => el("li", {}, d))) : null));
+}
+
+// 替换子节点：先展平数组、去掉 null/undefined/false（原生 replaceChildren 会把它们插成文字）
+export function fill(node, ...children) {
+  node.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
+  return node;
 }
