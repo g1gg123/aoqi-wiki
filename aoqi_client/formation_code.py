@@ -96,6 +96,35 @@ def decode(code):
     return value
 
 
+def _compact(value, where="代码"):
+    """dict/list/int → 紧凑文本；数组只允许对象元素（相邻整数会粘连，解不回来）。"""
+    if isinstance(value, bool) or isinstance(value, float):
+        raise FormationCodeError("%s里有无法编码的值 %r" % (where, value))
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, dict):
+        parts = []
+        for key, item in value.items():
+            if not isinstance(key, str) or not _KEY.fullmatch(key):
+                raise FormationCodeError("%s里的键 %r 只能由小写字母组成" % (where, key))
+            parts.append(key + _compact(item, "%s.%s" % (where, key)))
+        return "{" + "".join(parts) + "}"
+    if isinstance(value, list):
+        for item in value:
+            if not isinstance(item, dict):
+                raise FormationCodeError("%s的数组元素必须是对象（相邻整数无法区分）" % where)
+        return "[" + "".join(_compact(item, where) for item in value) + "]"
+    raise FormationCodeError("%s里有无法编码的值 %r" % (where, value))
+
+
+def encode(decoded):
+    """解析后的 dict → 阵型代码（AQ + Base64(紧凑文本) + LEGEND），是 decode 的逆运算。"""
+    if not isinstance(decoded, dict):
+        raise FormationCodeError("阵型代码的顶层必须是对象")
+    text = _compact(decoded)
+    return PREFIX + base64.b64encode(text.encode("ascii")).decode("ascii") + SUFFIX
+
+
 def slot_of(row, col):
     """游戏界面第 row 行第 col 列（从 0 开始）对应的格子编号。"""
     return (2 - col) * 3 + row

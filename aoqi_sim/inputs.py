@@ -658,15 +658,18 @@ def _record_formation_unmodeled(unmodeled, items):
             row["entries"].append(label)
 
 
-def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, report_units=False):
-    """共用阵型格子映射与 ts 分流：元能技改属性，赋能技给所选单位挂插件。"""
+def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, report_units=False, team=0):
+    """共用阵型格子映射与 ts 分流：元能技改属性，赋能技给所选单位挂插件。
+
+    team 指定按哪一方的单位配对（默认我方 0）：生效通灵技写进该阵营，[元素活化]只挂给该阵营的单位。
+    """
     race_info_by_id = race_info(src.get("dictionary") or {})
     occupants = _formation_occupants(decoded)
     code_by_base, units_by_base = {}, {}
     for occupant in occupants:
         code_by_base.setdefault(occupant["base_race_id"], []).append(occupant)
     for unit in units:
-        if unit.get("team") != 0:
+        if unit.get("team") != team:
             continue
         base = _unit_base_race(unit, race_info_by_id)
         if base is not None:
@@ -713,7 +716,7 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
     metadata = {"code": raw_code, "hero_skill": hero_skill, "psychic_skill": psychic_skill,
                 "element_skills": []}
     if scene is not None and psychic_skill is not None:
-        scene.setdefault("active_psychic", {"0": None, "1": None})["0"] = psychic_skill
+        scene.setdefault("active_psychic", {"0": None, "1": None})[str(team)] = psychic_skill
 
     element_skills, unmodeled = [], []
     ts_part = sc_part.get("ts") if isinstance(sc_part, dict) else None
@@ -773,7 +776,7 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
                 target_unit = next(unit for unit in units if unit["uid"] == target_uid)
                 target_unit["element"] = skill["element"]
             for unit in units:
-                if unit.get("team") != 0 or str(unit.get("element")) != skill["element"]:
+                if unit.get("team") != team or str(unit.get("element")) != skill["element"]:
                     continue
                 plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
                 if not any(isinstance(item, dict) and item.get("id") == plugin["id"]

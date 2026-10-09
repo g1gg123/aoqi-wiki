@@ -4,6 +4,7 @@ import os
 import socket
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -89,3 +90,194 @@ def test_main_port_in_use(tmp_path, capsys):
     finally:
         sock.close()
     assert code == 1 and "端口" in capsys.readouterr().err
+
+
+def sim_server(tmp_path, loader=None, program_dir=None):
+    from aoqi_sim.webserver import SimContext
+    from tests.sim.test_lineup import trial_src
+    root = str(tmp_path / "output")
+    os.makedirs(root, exist_ok=True)
+    program = program_dir or str(tmp_path)
+    ctx = SimContext(program, str(tmp_path / "cache"), 8001,
+                     loader=loader or (lambda: (trial_src(), {})))
+    srv = make_server(root, 0, WEB_DIR, program, sim=ctx)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, "http://127.0.0.1:%d" % srv.server_address[1]
+
+
+def post(url, body, ctype="application/json"):
+    data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": ctype}, method="POST")
+    try:
+        with OPENER.open(req) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode("utf-8"))
+
+
+def test_catalog_and_formation_roundtrip(tmp_path):
+    srv, base = sim_server(tmp_path)
+    try:
+        status, _, body = get(base + "/api/catalog")
+        pets = json.loads(body)["pets"]
+        assert status == 200 and any(p["race_id"] == 166645 and p["is_whiteboard"] for p in pets)
+        status, data = post(base + "/api/formation/encode", {"formation": {"ps": [{"p": 0, "r": 6982}]}})
+        assert status == 200 and data["code"].startswith("AQ")
+        status, data = post(base + "/api/formation/decode", {"code": data["code"]})
+        assert status == 200 and data["formation"] == {"ps": [{"p": 0, "r": 6982}]}
+        status, data = post(base + "/api/formation/decode", {"code": "坏"})
+        assert status == 400 and data["error"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_sim_unavailable_is_503(tmp_path):
+    def broken():
+        raise OSError("断网")
+    srv, base = sim_server(tmp_path, loader=broken)
+    try:
+        status, _, body = get(base + "/api/catalog")
+        assert status == 503 and "断网" in json.loads(body)["error"]
+        status, _, _ = get(base + "/api/runs")                # 查看器接口不受影响
+        assert status == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_post_rejects_non_json_and_large(tmp_path):
+    srv, base = sim_server(tmp_path)
+    try:
+        assert post(base + "/api/formation/decode", b"code=1", "text/plain")[0] == 400
+        assert post(base + "/api/formation/decode", b"{" + b" " * (1024 * 1024 + 1) + b"}")[0] == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_captures_and_opponents_path_guard(tmp_path):
+    os.makedirs(str(tmp_path / "capture"))
+    (tmp_path / "capture" / "a.pcapng").write_bytes(b"")
+    srv, base = sim_server(tmp_path)
+    try:
+        status, _, body = get(base + "/api/captures")
+        assert status == 200 and [f["name"] for f in json.loads(body)["files"]] == ["a.pcapng"]
+        assert get(base + "/api/opponents?pcap=../x.pcapng")[0] == 400
+        assert get(base + "/api/opponents?pcap=a.txt")[0] == 400
+        status, _, body = get(base + "/api/opponents?pcap=a.pcapng")
+        # 空文件不是 pcapng：实际走 400「抓包无法解析」（不是没有对手消息的 404）
+        assert status in (400, 404) and json.loads(body)["error"]
+        if status == 404:
+            assert "16_24_F" in json.loads(body)["error"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_roster_missing_is_404(tmp_path):
+    srv, base = sim_server(tmp_path)
+    try:
+        status, _, body = get(base + "/api/roster")
+        assert status == 404 and "roster_main.py" in json.loads(body)["error"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_simulate_trial_writes_run_and_battle(tmp_path):
+    from tests.sim.test_lineup import WB, side
+    srv, base = sim_server(tmp_path)
+    try:
+        body = {"scene": "精灵试用", "left": side([{"p": 0, "r": 6982}]),
+                "right": side([{"p": 4, "r": 166645}], {"p4": WB}), "n": 2, "seed": 5}
+        status, data = post(base + "/api/simulate", body)
+        assert status == 200, data
+        assert data["n"] == 2 and [b["seed"] for b in data["battles"]] == [5, 6]
+        assert data["run"].startswith("sim/web/runs/")
+        run_dir = os.path.join(str(tmp_path / "output"), *data["run"].split("/"))
+        assert os.path.isfile(os.path.join(run_dir, "input.json"))
+        status, _, raw_body = get(base + "/api/sim-battle?run=%s&i=1" % data["run"])
+        battle = json.loads(raw_body)
+        assert status == 200 and battle["log"] and {u["uid"] for u in battle["units"]} == {"0:100", "1:104"}
+        status, _, raw_body = get(base + "/api/sim-runs")
+        assert json.loads(raw_body)["runs"][0]["run"] == data["run"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_simulate_rejects_bad_body(tmp_path):
+    from tests.sim.test_lineup import side
+    srv, base = sim_server(tmp_path)
+    try:
+        good = {"scene": "精灵试用", "left": side([{"p": 0, "r": 6982}]), "right": side([{"p": 0, "r": 6982}])}
+        for bad in (dict(good, n=0), dict(good, n=201), dict(good, n="3"), dict(good, seed="x")):
+            assert post(base + "/api/simulate", bad)[0] == 400
+        status, data = post(base + "/api/simulate", dict(good, right=side([{"p": 4, "r": 166645}])))
+        assert status == 400 and any("白板" in d for d in data["details"])
+        assert not os.path.exists(os.path.join(str(tmp_path / "output"), "sim", "web", "runs"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_sim_battle_path_guard(tmp_path):
+    srv, base = sim_server(tmp_path)
+    try:
+        assert get(base + "/api/sim-battle?run=regress/x&i=0")[0] == 400
+        assert get(base + "/api/sim-battle?run=../x&i=0")[0] == 400
+        assert get(base + "/api/sim-battle?run=sim/web/runs/none&i=0")[0] == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_lineups_roundtrip(tmp_path):
+    from tests.sim.test_lineup import side
+    srv, base = sim_server(tmp_path)
+    try:
+        status, _, raw_body = get(base + "/api/lineups")
+        assert json.loads(raw_body) == {"left": [None] * 5, "right": [None] * 5}
+        payload = {"left": [side([{"p": 0, "r": 6982}])] + [None] * 4, "right": [None] * 5}
+        assert post(base + "/api/lineups", payload) == (200, payload)
+        assert post(base + "/api/lineups", {"left": [], "right": []})[0] == 400
+        status, _, raw_body = get(base + "/api/lineups")
+        assert json.loads(raw_body) == payload
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_readonly_option_endpoints(tmp_path):
+    from tests.sim.test_lineup import trial_src
+
+    def loader():
+        src = trial_src()
+        src["dictionary"]["6982"]["heroSkillNo"] = 306486
+        src["skills"]["306486"] = {"name": "测试英雄技", "desc": "己阵精灵增加全属性25000点、生命50000点"}
+        return src, {}
+    srv, base = sim_server(tmp_path, loader=loader)
+    try:
+        status, _, body = get(base + "/api/presets")
+        scenes = json.loads(body)["scenes"]
+        assert status == 200 and scenes[0]["name"] == "精灵试用" and scenes[0]["lineup"] is None
+        assert get(base + "/api/plugins?kind=" + urllib.parse.quote("养成"))[0] == 200
+        status, _, body = get(base + "/api/plugins?kind=" + urllib.parse.quote("养成"))
+        assert json.loads(body) == {"plugins": []}           # 合成程序目录里没有 plugins/
+        assert get(base + "/api/plugins?kind=" + urllib.parse.quote("场景"))[0] == 200
+        assert get(base + "/api/plugins?kind=" + urllib.parse.quote("未知"))[0] == 400
+        status, _, body = get(base + "/api/hero-skills")
+        assert json.loads(body)["skills"] == [{"id": 306486, "name": "测试英雄技",
+                                               "desc": "己阵精灵增加全属性25000点、生命50000点"}]
+        status, _, body = get(base + "/api/element-skills")
+        skills = json.loads(body)["skills"]
+        assert status == 200 and any(s["id"] == 507396 and s["modeled"] for s in skills)
+        status, _, body = get(base + "/api/unit-preview?race_id=6982")
+        preview = json.loads(body)
+        assert status == 200 and preview["race_id"] == 6982 and preview["panel"]["生命"] > 0
+        assert get(base + "/api/unit-preview?race_id=166645")[0] == 404      # 白板没有模板 5
+        assert get(base + "/api/summon?owner=6982")[0] == 503                # 合成 loader 没有召唤表
+    finally:
+        srv.shutdown()
+        srv.server_close()

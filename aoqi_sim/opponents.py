@@ -37,12 +37,15 @@ def opponents_from_messages(messages):
     return opponents
 
 
-def opponents_from_pcap(path):
-    """读取 pcapng 下行流中的对手阵容消息；帧解码策略与 pcap_pets 一致。"""
+def opponents_from_pcap(path, port=8000):
+    """读取 pcapng 下行流中的对手阵容消息；帧解码策略与 pcap_pets 一致。
+
+    port 是游戏服务器端口（2026-10-09 起为 8001）。
+    """
     with open(path, "rb") as stream:
         data = stream.read()
     messages = []
-    for server_stream in server_streams(data):
+    for server_stream in server_streams(data, port):
         decoded, _warnings = decode_messages(server_stream)
         messages.extend(message for _start, _end, message in decoded)
     return opponents_from_messages(messages)

@@ -1522,8 +1522,11 @@ class Engine(object):
         stats_t = {k: t.stat(k) for k in STATS}
         kind = (attack_kind(stats_a) if stats_a["超物攻"] is not None and stats_a["超魔攻"] is not None
                 else None)
-        if kind is not None and a.spec.get("attack_kind") in ("物", "魔"):
-            kind = a.spec["attack_kind"]          # 克隆体：攻击类型跟随被克隆者（trial-35）
+        # 单位指定的攻击类型优先：克隆体跟随被克隆者（trial-35）；白板精英按图鉴职业（双攻常设成相等，
+        # 引擎无法自行判断，之前会整场记「不支持」）
+        if (a.spec.get("attack_kind") in ("物", "魔") and stats_a["超物攻"] is not None
+                and stats_a["超魔攻"] is not None):
+            kind = a.spec["attack_kind"]
         if stats_a["超物攻"] is None or stats_a["超魔攻"] is None:
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % a.uid, source)
             components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)

@@ -2,7 +2,7 @@ import base64
 
 import pytest
 
-from aoqi_client.formation_code import (FormationCodeError, build_slots, decode, pets_by_base,
+from aoqi_client.formation_code import (FormationCodeError, build_slots, decode, encode, pets_by_base,
                                         race_info, slot_of, ui_pos)
 
 CODE1 = ("AQe3YwcHNbe3Awcjc0MDN9e3AycjY0OTZ9e3Azcjc1ODBhcjJhe3Azcjc1NzN9fXtwNHI2NTAxfXtwNXI2NDcxfXtw"
@@ -235,3 +235,26 @@ def test_decode_reports_original_position_of_unrecognized_character():
         decode(code)
     assert "中" in str(exc_info.value)
     assert "第 %d 个字符" % expected_position in str(exc_info.value)
+
+
+@pytest.mark.parametrize("code", [CODE1, CODE2])
+def test_encode_round_trips_real_codes(code):
+    d = decode(code)
+    assert decode(encode(d)) == d
+
+
+def test_encode_matches_compact_text_and_padding():
+    d = {"v": 0, "ps": [{"p": 0, "r": 7403}, {"p": 6, "r": 6506, "ar": 1, "a": {"p": 8, "r": 6486}}],
+         "sc": {"h": {"i": 306486}, "ts": {"s": [{"s": [{"p": 4, "i": 0}], "i": 506496}]}}, "a": 1, "i": 17}
+    code = encode(d)
+    assert code.startswith("AQ") and code.endswith("LEGEND")
+    body = code[2:-6]
+    assert len(body) % 4 == 0                      # 保留 = 填充，与游戏导出一致
+    assert base64.b64decode(body).decode("ascii") == (
+        "{v0ps[{p0r7403}{p6r6506ar1a{p8r6486}}]sc{h{i306486}ts{s[{s[{p4i0}]i506496}]}}a1i17}")
+
+
+@pytest.mark.parametrize("bad", [{"ps": "x"}, {"Ab": 1}, {"ps": [1.5]}, {"ps": [True]}, [], {"ps": [[1, 2]]}])
+def test_encode_rejects_unencodable(bad):
+    with pytest.raises(FormationCodeError):
+        encode(bad)

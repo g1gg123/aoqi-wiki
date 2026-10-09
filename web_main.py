@@ -1,34 +1,41 @@
-"""战报重放查看器：本地网页查看回归总览、两次回归对比与单场重放。
+"""战报重放查看器与试用模拟器：本地网页查看回归总览、两次回归对比、单场重放，以及摆阵容跑模拟。
 
-用法：python web_main.py [--port 8765] [--root output]
+用法：python web_main.py [--port 8765] [--root output] [--port-game 8001] [--cache cache]
 --root 默认是程序所在目录下的 output（管理员 PowerShell 的默认目录是 system32，所以相对程序目录）。
+--port-game 是解析对手抓包时的游戏服务器端口；--cache 是官方资源缓存目录（第一次调用模拟接口时才加载）。
 """
 import argparse
 import os
 import sys
 
-from aoqi_sim.webserver import make_server
+from aoqi_sim.webserver import SimContext, make_server
 
 PROGRAM_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="战报重放查看器（只读，只监听本机）")
+    p = argparse.ArgumentParser(description="战报重放查看器与试用模拟器（只读，只监听本机）")
     p.add_argument("--port", type=int, default=8765, help="端口，默认 8765")
     p.add_argument("--root", default=None, help="数据根目录，默认是程序目录下的 output")
+    p.add_argument("--port-game", type=int, default=8001, help="解析抓包时的游戏服务器端口，默认 8001")
+    p.add_argument("--cache", default=None, help="官方资源缓存目录，默认程序目录下的 cache")
     a = p.parse_args(argv)
     root = a.root if a.root is not None else os.path.join(PROGRAM_DIR, "output")
     root = root if os.path.isabs(root) else os.path.join(PROGRAM_DIR, root)
     if not os.path.isdir(root):
         print("数据根目录不存在：%s" % root, file=sys.stderr)
         return 1
+    cache = a.cache if a.cache is not None else os.path.join(PROGRAM_DIR, "cache")
+    cache = cache if os.path.isabs(cache) else os.path.join(PROGRAM_DIR, cache)
+    sim = SimContext(PROGRAM_DIR, cache, a.port_game)
     try:
-        server = make_server(root, a.port, os.path.join(PROGRAM_DIR, "web"), PROGRAM_DIR)
+        server = make_server(root, a.port, os.path.join(PROGRAM_DIR, "web"), PROGRAM_DIR, sim=sim)
     except OSError as e:
         print("端口 %d 无法使用（可能已被占用）：%s" % (a.port, e), file=sys.stderr)
         return 1
-    print("重放查看器已启动：http://127.0.0.1:%d/ （数据根目录 %s，按 Ctrl+C 停止）"
+    print("重放查看器与试用模拟器已启动：http://127.0.0.1:%d/ （数据根目录 %s，按 Ctrl+C 停止）"
           % (server.server_address[1], root))
+    print("官方资源在第一次调用模拟接口时加载（缓存目录 %s，游戏端口 %d）" % (cache, a.port_game))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

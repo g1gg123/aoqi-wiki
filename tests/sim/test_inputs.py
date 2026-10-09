@@ -400,6 +400,20 @@ def formation_src():
     return {"dictionary": DICTIONARY, "skills": SKILLS, "cfg": CFG}
 
 
+def test_apply_formation_code_for_team_one():
+    from aoqi_sim.inputs import _apply_formation_code
+    src = formation_src()
+    decoded = {"ps": [{"p": 0, "r": 7505}], "sc": {"p": {"i": 806477}}}
+    mine = {"uid": "0:1", "team": 0, "race_id": 7505, "slot": 0, "plugins": []}
+    theirs = {"uid": "1:1", "team": 1, "race_id": 7505, "slot": 0, "plugins": []}
+    scene, warnings = {}, []
+    result = _apply_formation_code(src, "X", decoded, [mine, theirs], warnings, scene=scene, team=1)
+    assert scene["active_psychic"] == {"0": None, "1": 806477}
+    assert not any("对应不上" in w for w in warnings)
+    result0 = _apply_formation_code(src, "X", decoded, [mine, theirs], [], scene={}, team=0)
+    assert result0["formation_code"]["psychic_skill"] == 806477
+
+
 def test_from_code_uses_dictionary_elements_and_preserves_saved_enemy_element():
     restraint = {"coeffs": {"21": {"22": 1.5}}, "weak": 0.8, "strong": 1.2}
     dictionary = {key: dict(item, attributes="21") for key, item in DICTIONARY.items()}

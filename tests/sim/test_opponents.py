@@ -142,6 +142,16 @@ def test_from_report_cli_uses_opponent_json_addpi_and_reports_warning(tmp_path, 
     assert "敌方阵型加成取自对手阵容 addpi=3（编号对应待验证）" in capsys.readouterr().out
 
 
+def test_opponents_from_pcap_uses_given_port(tmp_path, monkeypatch):
+    import aoqi_sim.opponents as mod
+    seen = []
+    monkeypatch.setattr(mod, "server_streams", lambda data, port=8000: seen.append(port) or [])
+    path = tmp_path / "x.pcapng"
+    path.write_bytes(b"")
+    assert mod.opponents_from_pcap(str(path), port=8001) == {}
+    assert seen == [8001]
+
+
 def test_ranked_opponent_command_is_read():
     """排位赛查看对手下发 16_6_11，结构与 16_24_F 相同。"""
     message = {"_cmd": "16_6_11", "r": 1, "p": {"uid": 7, "n": "对手", "cf": {"addpi": 2},
