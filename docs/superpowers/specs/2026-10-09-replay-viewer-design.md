@@ -55,8 +55,8 @@ web/js/timeline.js         时间轴渲染与单步
  "replays": [{"path": "sim/trial-35/replay-1", "mtime": 1760000000.0}]}
 ```
 
-- **回归目录**：自身没有 `replay.json`，但至少有一个直接子目录含 `replay.json`。`cases` 为这类子目录个数。`exact/total/fit` 读该目录的 `summary.json`（`tools/trial_regress.py` 写的，格式 `{场次名: [逐点相等, 样本数, 逐点相等或落在区间]}`；旧格式只有 2 个数，此时 `fit` 为 `null`）；没有 `summary.json` 时三项都为 `null`。
-- **单份重放**：目录直接含 `replay.json`，且其父目录不是已列出的回归目录（即回归目录下的各场不重复列为单份重放）。
+- **回归目录**：自身没有 `replay.json`，且（有 `summary.json` 且至少一个直接子目录含 `replay.json`，或至少两个这样的子目录）。`cases` 为这类子目录个数。`exact/total/fit` 读该目录的 `summary.json`（`tools/trial_regress.py` 写的，格式 `{场次名: [逐点相等, 样本数, 逐点相等或落在区间]}`；旧格式只有 2 个数，此时 `fit` 为 `null`）；没有 `summary.json` 时三项都为 `null`。
+- **单份重放**：目录直接含 `replay.json`，且其父目录没有 `summary.json`（`trial_regress.py` 的回归各场不重复列出；没有 summary 的分组里各场也单独列出）。
 - 两组各按 `mtime`（`replay.json` 或目录的修改时间）倒序。
 
 ### `/api/summary?run=<回归目录>`
