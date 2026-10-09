@@ -8,9 +8,10 @@ import re
 from aoqi_client.formation_code import FormationCodeError, build_slots, decode, pets_by_base, race_info
 from aoqi_client.panel import PanelError, progression_props, template_key
 
-from .assemble import INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, SPIRIT_COMPANIONS, assemble_unit
+from .assemble import (INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, SPIRIT_COMPANIONS, assemble_unit,
+                       companion_inherited_plugins)
 from .psychic_runtime import psychic_gaps
-from .damage import skill_multiplier
+from .damage import clone_attack_kind, skill_multiplier
 from .miracle import TEAM_RACES as MIRACLE_TEAM_RACES
 from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
@@ -248,6 +249,7 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
             continue
         u["skills"] = copy.deepcopy(template["skills"])
         u["plugins"] = copy.deepcopy(template["plugins"])
+        u["plugins"].extend(companion_inherited_plugins(owner.get("plugins"), u["plugins"]))
         u["tags"] = list(dict.fromkeys(list(u.get("tags") or []) + ["异灵"]))
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": [], "entries": []}
     for u in units:
@@ -1024,6 +1026,12 @@ def _identify_clones(units, warnings, linked_units):
             clone["relation"] = relation
             if owner.get("panel") is not None:
                 clone["panel"] = copy.deepcopy(owner["panel"])
+            if source is not None:
+                # 攻击类型跟随被克隆者，数值取持有者面板里对应的那项攻击（精灵试用 trial-35：克隆物理的阿特拉斯时
+                # 用以撒超物攻打对方物防，4 种情况逐点相等；克隆魔法的盖西瑞时用以撒超魔攻）
+                kind = clone_attack_kind(source)
+                if kind is not None:
+                    clone["attack_kind"] = kind
             virtual = {str(k): int(v) for k, v in (companion.get("virtual_contract") or {}).items()}
             if source is not None and str(_race_number(source.get("race_id"))) in virtual:
                 clone["virtual_contract"] = virtual[str(_race_number(source.get("race_id")))]

@@ -9,7 +9,8 @@ import re
 import struct
 from collections import defaultdict
 
-from .damage import KINDS, attack_kind
+from .assemble import companion_inherited_plugins
+from .damage import KINDS, attack_kind, clone_attack_kind
 from .effects import NEEDS_TARGET, PluginError, apply_effect
 from . import miracle as miracle_rules
 from . import psychic_runtime
@@ -1226,6 +1227,10 @@ class Engine(object):
             template["plugins"] = [item for item in template["plugins"]
                                    if not (item if isinstance(item, str) else item["id"]).startswith("继承:")]
             template["name"] = owner.spec.get("name") or template.get("name")
+            # 攻击类型跟随被克隆者，数值取持有者面板对应的攻击（精灵试用 trial-35）
+            kind_of_source = clone_attack_kind(self.units[source_uid].spec)
+            if kind_of_source is not None:
+                template["attack_kind"] = kind_of_source
             slot = self._free_slot(owner.team)
             if slot is None:
                 self.unsupported("己阵没有空位，无法创建克隆体", source)
@@ -1248,6 +1253,9 @@ class Engine(object):
                          "panel": copy.deepcopy(owner.spec["panel"]), "relation": relation,
                          "initial": None, "handlers": []})
         if kind == "异灵":
+            # 继承本体的养成插件与天命词条（精灵试用 trial-35：破击率、[固伤提升·1200]、随机增伤都与秩序一致）
+            template["plugins"] = list(template.get("plugins") or []) + companion_inherited_plugins(
+                owner.spec.get("plugins"), template.get("plugins"))
             template["element"] = owner.spec.get("element")
             template["tags"] = list(dict.fromkeys(list(template.get("tags") or []) + ["异灵"]))
         if virtual_contract is not None:
@@ -1514,6 +1522,8 @@ class Engine(object):
         stats_t = {k: t.stat(k) for k in STATS}
         kind = (attack_kind(stats_a) if stats_a["超物攻"] is not None and stats_a["超魔攻"] is not None
                 else None)
+        if kind is not None and a.spec.get("attack_kind") in ("物", "魔"):
+            kind = a.spec["attack_kind"]          # 克隆体：攻击类型跟随被克隆者（trial-35）
         if stats_a["超物攻"] is None or stats_a["超魔攻"] is None:
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % a.uid, source)
             components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
@@ -1578,7 +1588,7 @@ class Engine(object):
         bonus = a.mod("破击率")
         if panel + bonus <= 0:
             return 0
-        percent = multiplier * 100
+        percent = round(multiplier * 100, 6)    # 去掉浮点尾数（2.2 × 100 = 220.00000000000003）
         if self.rules["break_rounding"] == "f32_ceil":
             return percent * math.ceil((_f32(panel) + _f32(bonus)) * 1100)
         return (panel + bonus) * percent * 1100
@@ -1617,7 +1627,7 @@ class Engine(object):
         break_extra = self._break_extra(a, multiplier)
         if "破击率" not in a.panel and missing:
             break_extra = None
-        percent = multiplier * 100
+        percent = round(multiplier * 100, 6)    # 去掉浮点尾数（2.2 × 100 = 220.00000000000003）
         fixed = self.statuses.get_all(a.uid, "固伤提升")
         fixed_up = percent * sum((s.params.get("value") or 0) * s.stacks for s in fixed) if fixed else 0
         whole = self.statuses.get_all(a.uid, "全伤提升")
@@ -2156,7 +2166,7 @@ class Engine(object):
         # [全伤提升·3000]下正好多 600000）；定值毁灭没有倍率，是否加全伤未验证
         whole = self.statuses.get_all(actor_uid, "全伤提升")
         if whole:
-            whole_up = rate * 100 * sum((s.params.get("value") or 0) * s.stacks for s in whole)
+            whole_up = round(rate * 100, 6) * sum((s.params.get("value") or 0) * s.stacks for s in whole)
             value = math.floor(value + whole_up)
             notes.append("全伤提升 %g" % whole_up)
         self.destroy(actor_uid, target_uid, value, source, notes=notes)

@@ -108,6 +108,16 @@ def test_clone_copies_front_enemy_of_same_row_with_owner_panel():
     assert clone in queue_members(eng.units.values())          # 克隆体在常规队列里正常出手
 
 
+def test_clone_attack_kind_follows_source():
+    """克隆体的攻击类型跟随被克隆者，数值取以撒面板对应的攻击（精灵试用 trial-35：克隆物理的阿特拉斯 4 种情况逐点相等）。"""
+    from aoqi_sim.damage import clone_attack_kind
+    assert clone_attack_kind({"panel": {"超物攻": 2, "超魔攻": 1}}) == "物"
+    assert clone_attack_kind({"panel": {"超物攻": 1, "超魔攻": 2}}) == "魔"
+    assert clone_attack_kind({"job": "24"}) == "物" and clone_attack_kind({"job": "29-33"}) == "魔"
+    eng, owner, ji = clone_engine()
+    assert eng.units["0:1#克隆"].spec.get("attack_kind") == clone_attack_kind(ji.spec)
+
+
 def test_clone_placed_at_front_empty_slot():
     """克隆落在己阵最靠前的空位（纵深最小，同纵深取格子编号小者）：己阵占用 0 与 4，空位最前是 1。"""
     eng, owner, ji = clone_engine()
@@ -195,6 +205,19 @@ def test_alien_is_not_an_attack_target():
     alien = eng.units["0:1#异灵"]
     assert not eng._attackable(alien)
     assert eng._attackable(owner)
+
+
+def test_alien_inherits_owner_progression_and_entry_plugins():
+    """异灵继承秩序的养成插件与天命词条（如[固伤提升·1200]），不继承秩序自己的精灵插件、技能子句与[异灵超杀]
+    （精灵试用 trial-35：异灵破击率、固伤提升、随机增伤都与秩序一致）。"""
+    eng, owner, ally = alien_engine()
+    pid = lambda item: item if isinstance(item, str) else item.get("id")
+    owner_ids = [pid(x) for x in owner.spec["plugins"]]
+    alien_ids = [pid(x) for x in eng.units["0:1#异灵"].spec["plugins"]]
+    expected = [x for x in owner_ids if x.startswith(("星神:", "元魂:", "星轮:", "词条:")) and x != "词条:异灵超杀"]
+    assert expected and all(x in alien_ids for x in expected)
+    assert "词条:异灵超杀" not in alien_ids
+    assert not any(x.startswith(("精灵:", "子句:6855")) for x in alien_ids)
 
 
 def test_alien_uses_alter_skills_and_targets_lowest_health():

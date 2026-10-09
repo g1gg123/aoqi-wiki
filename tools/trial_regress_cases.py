@@ -1,4 +1,4 @@
-"""试用回归的 66 场：(名称, 旧输入, 战报检查结果, 场次)。trial_regress.py 与 regen_trial_inputs.py 共用。"""
+"""试用回归的场次：(名称, 旧输入, 战报检查结果, 场次)。trial_regress.py 与 regen_trial_inputs.py 共用。"""
 CASES = []
 for n in range(1, 12):
     CASES.append(("t3-%d" % n, "output/sim/t3/in-%d.json" % n, "output/battle/trial-3/battle-inspection.json", n))
@@ -36,3 +36,8 @@ for tag, insp, n in (("A", "kwf-172725", 1), ("A2", "kwf-172725", 2), ("B1", "kw
 # 校验[奇迹连打]分段、额外效果次数与各段倍率
 CASES.append(("trial-33-miracle", "output/sim/trial-33/in-miracle.json",
               "output/battle/trial-33-miracle/battle-inspection.json", 1))
+# trial-35（2026-10-09 异灵与克隆体面板，抓包端口 8001）：1～2 秩序单只打白板（四项防御 10 万）、3 同上白板防御 300 万、
+# 4 以撒克隆盖西瑞（魔法）、5 以撒克隆阿特拉斯（物理）、6 秩序 + 昆仑打白板；均不选英雄技
+for n in range(1, 7):
+    CASES.append(("trial-35-%d" % n, "output/sim/trial-35/in-%d.json" % n,
+                  "output/battle/trial-35/battle-inspection.json", n))

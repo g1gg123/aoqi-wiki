@@ -30,6 +30,25 @@ _LOG = logging.getLogger(__name__)
 SPIRIT_REQUIREMENTS = {}
 # 精灵插件声明的伴生单位（本体 raceId → {"kind", "virtual_contract"}），由 build_spirit_registry 填入
 SPIRIT_COMPANIONS = {}
+# 异灵从本体继承的插件：养成插件（星神/元魂/星轮）与天命词条（如秩序的[固伤提升·1200]）；本体自己的精灵插件、
+# 技能子句与[异灵超杀]不继承。精灵试用 trial-35：异灵与秩序破击率相同（1.94）、带[固伤提升·1200]、
+# 每击随机增伤的波动范围与秩序（星神[诛敌不息]）一致
+_COMPANION_INHERIT_PREFIXES = ("星神:", "元魂:", "星轮:", "词条:")
+_COMPANION_INHERIT_SKIP = frozenset(("词条:异灵超杀",))
+
+
+def companion_inherited_plugins(owner_plugins, existing=()):
+    """异灵从本体继承的插件项（深拷贝）；已有同 ID 的不重复。"""
+    have = {item if isinstance(item, str) else item.get("id") for item in existing or ()}
+    out = []
+    for item in owner_plugins or ():
+        pid = item if isinstance(item, str) else item.get("id")
+        if (not isinstance(pid, str) or pid in have or pid in _COMPANION_INHERIT_SKIP
+                or not pid.startswith(_COMPANION_INHERIT_PREFIXES)):
+            continue
+        have.add(pid)
+        out.append(copy.deepcopy(item))
+    return out
 
 # 契约关系与契约精灵单位来自战报和阵型，召唤动作由引擎处理，不生成插件或记入未建模清单。
 ENGINE_CLAUSES = (

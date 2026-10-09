@@ -44,6 +44,15 @@ def attack_kind(stats):
     return "物" if pa > ma else "魔"
 
 
+def clone_attack_kind(source_spec):
+    """被克隆者的攻击类型：按其面板较高的超攻；没有面板时按图鉴职业十位（2 物理、3 魔法）。"""
+    kind = attack_kind((source_spec or {}).get("panel"))
+    if kind is not None:
+        return kind
+    tens = str((source_spec or {}).get("job") or "").split("-")[-1].split(",")[0][:1]
+    return {"2": "物", "3": "魔"}.get(tens)
+
+
 def extract_events(battle):
     """战报中的直接伤害记录：每个目标一条，伤害 = −(att_hps + att_shps)。"""
     out = []
