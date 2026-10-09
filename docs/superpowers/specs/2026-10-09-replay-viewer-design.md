@@ -178,6 +178,8 @@ web/js/timeline.js         时间轴渲染与单步
 - 选中其他事件：键值对原样显示。
 - 点九宫格中的单位：显示该单位当前局面（生命、灵盾、气势、状态列表、计数列表）与 `units` 里的静态字段。
 
+**可复用**：九宫格（`board.js`）、时间轴（`timeline.js`）、局面折叠（`state.js`）、详情面板只依赖「units + log（+ 可选的 checks/damage_samples）」，不依赖 URL 或回归目录结构，第二阶段的试用模拟器直接拿来做「开始战斗」后的回放；没有 checks 时差异列表与模块标签隐藏。
+
 **旧数据兼容**：日志事件没有 `record` 键时，页面顶部提示「这份重放结果是旧版生成的，差异定位按大回合/完整回合近似，请用新版 replay 重新生成」，并改用 `(round, turn)` 分组与定位。
 
 ## 六、测试与验收
@@ -192,7 +194,19 @@ web/js/timeline.js         时间轴渲染与单步
 
 **验收（Claude 用真实数据）**：内置浏览器打开 `regress/2026-10-09-range/out` 总览、`trial-32-D` 与 `trial-35-1` 单场页、与 `2026-10-09-baseline/out` 的对比页；逐项核对第五节功能并截图给用户。
 
-## 七、执行约定（给 DeepSeek Harness）
+## 七、后续：试用模拟器（第二阶段，另写规格）
+
+用户 2026-10-09 提出、确认按「先查看器、后模拟器」的顺序做。已收集的需求（截图为游戏「精灵试用」与布阵器）：
+
+- 左右两个 3×3 布阵；空格显示格子编号；右侧精灵库从灵初图鉴列出（含皮肤），汉字搜索、属性/职业筛选、翻页（拼音搜索第一版不做）。
+- 左栏：通灵技（`sc.p`）、英雄技（`h`）、契约兽、元能技（`sc.ts` 元素技 + 目标格子）、幻元技（灵初之后，第一版不做）、加成。
+- 加成设置 = 插拔场景规则：阵型加成 10 选 1、关卡挑战规则、排位/竞技场预设（`presets/`），按 PVP/PVE 预置并可单项开关。
+- 导入阵型代码（已有 `formation_code.decode`）；导出需要新写编码，并在游戏里导入一次确认格式。
+- **敌方阵容的来源**：试用场景双方都手摆；PVE/PVP 场景先用 My 登录器保存战报 JSON，再从战报导入敌方（站位、精灵、面板；关卡敌人按布阵模板 + 关卡规则 + 英雄技 buff 计算），复用 `from-report --save-enemy`。
+- 后端新增「布阵 → 战斗输入」`from_lineup`（试用养成模板 5，白板精英手填面板）与运行接口（仍只监听本机）；回放复用本规格的组件。
+- 独立运行结果未经整场验证，界面标注「待验证」；同阵容「游戏试用打一场 + 模拟器跑一场 + compare」可测独立运行准确度。
+
+## 八、执行约定（给 DeepSeek Harness）
 
 - 在 `codex/web-viewer` 分支的工作树里改；**禁止读取 `capture/`、`output/`；不联网；不要提交**。
 - 改动文件：新增 `web_main.py`、`aoqi_sim/webdata.py`、`aoqi_sim/webserver.py`、`web/**`、`tests/sim/test_webdata.py`、`tests/sim/test_webserver.py`、`tests/sim/fixtures/web/**`；修改 `aoqi_sim/replay.py`（第四节两处）、`tools/regress_summary.py`、`tools/compare_replay_checks.py`（改为调用 webdata，输出不变）。不改其他引擎代码。
