@@ -23,8 +23,15 @@ CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn
           ("damage_range", "伤害区间（随机增伤）"), ("vigour", "气势"),
           ("extra_action", "额外出手"), ("shield", "灵盾获得"), ("block_power", "格挡判定"),
           ("dodge", "闪避判定"), ("immune", "免疫判定"),
-          ("psychic_soul", "通灵之魂"), ("psychic_trigger", "通灵触发"))
+          ("psychic_soul", "通灵之魂"), ("psychic_trigger", "通灵触发"),
+          # 观察同步是「按战报同步元数据」，不是预测，因此永远不进一致率（规格 C2 / T08）：
+          # checked/matched 恒为 0，事件单独记在 replay 结果的 observation_sync 里。
+          ("observation_sync", "观察同步（不计入一致率）"))
 MAX_DIFFS = 500                                  # 每个检查模块最多保存的差异条数（查看器要能列出全部）
+MORPH_STATUS = "变身"
+# 变化记录里会改身份／技能／属性的类型：t=1（transform）与 t=6（transform_attr）。
+# t=3/5 只让已有单位登场，不改身份（2026-10-10 客户端调研 2.3 / 2.10）。
+IDENTITY_CHANGE_TYPES = (1, 6)
 
 
 class _Check(object):
@@ -194,6 +201,99 @@ def _died(rec, actor):
         if t.get("kind", "fighter") == "fighter" and _num(((t.get("raw") or {}).get("tn") or {}).get("ahp")) == 0:
             dead.add(_uid(t["team_id"], t["fighter_id"]))
     return dead
+
+
+def _identity_changes(rec):
+    """本条记录里的身份／技能／属性变化（t=1 与 t=6），按出现顺序返回规范化记录。"""
+    out = []
+    for change in rec.get("changes") or []:
+        raw = change.get("raw") or {}
+        if raw.get("t") not in IDENTITY_CHANGE_TYPES:
+            continue
+        out.append({"path": change.get("path"), "kind": change.get("kind"),
+                    "normalized": change.get("normalized") or {}, "raw": raw,
+                    "type": raw.get("t"), "subject": change.get("subject")})
+    return out
+
+
+def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
+    """把 t=1/t=6 的观察元数据同步到重放侧，并记录与引擎变身／形态事件的对照。
+
+    这里**只做观察同步**：先看引擎自己有没有产生变身事件，再按 `o` 时机（1=技能前、2=技能后）
+    记下协议观察，绝不因为战报说「变身了」就去调 `begin_morph`／`end_morph`，
+    也不改写单位的面板、技能子句与持续时间（规格 C2）。因此：
+    - 没有对应预测能力的项目记为「未验证」，单独进 observation ledger，不进任何一致率；
+    - 同一个 (单位, 变化, 时机) 只记一次，重复记录幂等。
+    """
+    for change in _identity_changes(rec):
+        normalized = change["normalized"]
+        if normalized.get("timing") != phase:
+            continue
+        subject = change.get("subject")
+        if subject is None:  # 兼容旧检查结果：按数值记录所属路径定位，不能统一当施放者。
+            targets = [t for t in rec.get("targets") or []
+                       if t.get("path") and (change.get("path") or "").startswith(t["path"] + "/tn/")]
+            subject = targets[0] if len(targets) == 1 else rec["source"]
+        uid = _uid(subject.get("team_id"), subject.get("fighter_id"))
+        if uid not in eng.units:
+            diagnostics.append("%s：变化记录 %s 的单位 %s 不在输入中，未同步观察" % (where, change.get("path"), uid))
+            continue
+        # changeset 不是全场唯一事件号；只能在同一行动内对相同 payload 去重。
+        key = (rec.get("index"), uid, change["type"], phase, repr(sorted(change["raw"].items())))
+        if key in ledger["seen"]:
+            ledger["duplicate_skipped"] += 1
+            continue
+        ledger["seen"].add(key)
+        unit = eng.units.get(uid)
+        engine_morph = bool(unit is not None and eng.statuses.has(uid, MORPH_STATUS))
+        timing = normalized.get("timing")
+        entry = {"record": rec.get("index"), "path": change.get("path"), "unit": uid,
+                 "type": change["type"], "kind": change["kind"],
+                 "timing": timing, "timing_name": normalized.get("timing_name"),
+                 "timing_confirmed": timing is not None,
+                 "engine_morph": engine_morph,
+                 "race_id": normalized.get("race_id"),
+                 "face_id": normalized.get("face_id"),
+                 "normal_skill_id": normalized.get("normal_skill_id"),
+                 "effective_super_skill_id": normalized.get("effective_super_skill_id"),
+                 "race_type_ids": normalized.get("race_type_ids"),
+                 # 协议给了 cr/cf/cn/cu/ca，但引擎的变身机制不是由它驱动的：没有预测能力
+                 "prediction_supported": False,
+                 "note": "观察同步：协议记录的变身／属性变化；不由它触发引擎变身钩子，不计入一致率"}
+        for problem in normalized.get("diagnostics") or []:
+            entry.setdefault("diagnostics", []).append(problem)
+            diagnostics.append("%s：%s 变化记录 %s" % (where, change["kind"], problem))
+        if timing is None:
+            entry["timing_note"] = "o 缺失或未知：时机按未确认处理，不默认成技能前"
+            diagnostics.append("%s：%s 变化记录没有可确认的时机（o 缺失或未知）" % (where, change["kind"]))
+        states = ledger.setdefault("states", {})
+        state = states.setdefault(uid, dict(unit.spec.get("observation") or {}, race_id=unit.spec.get("race_id")))
+        entry["before"] = dict(state)
+        if timing is not None:
+            if change["type"] == 1:
+                state.setdefault("trans_from_race_id", state.get("race_id"))
+                for field in ("race_id", "face_id", "normal_skill_id", "effective_super_skill_id"):
+                    if normalized.get(field) is not None:
+                        state[field] = normalized[field]
+            if "ca" in change["raw"]:
+                state["race_type_ids"] = list(normalized.get("race_type_ids") or [])
+        entry["after"] = dict(state)
+        ledger["events"].append(entry)
+        ledger["counts"][change["kind"]] = ledger["counts"].get(change["kind"], 0) + 1
+        if engine_morph:
+            ledger["engine_morph_matched"].append(entry)
+        elif change["type"] == 1 and normalized.get("race_id") is not None:
+            ledger["unpredicted"].append(entry)
+
+
+def _observation_result(ledger):
+    """观察同步的独立结果：不计入一致率的证据（checked/matched 恒为 0）。"""
+    return {"events": list(ledger["events"]), "counts": dict(ledger["counts"]),
+            "duplicate_skipped": ledger["duplicate_skipped"],
+            "engine_morph_matched": len(ledger["engine_morph_matched"]),
+            "unpredicted": len(ledger["unpredicted"]),
+            "prediction_supported": False, "states": dict(ledger.get("states") or {}),
+            "note": "按战报同步的观察元数据；没有预测能力的项记为未验证，不增加任何一致项"}
 
 
 def _handled(eng, uid):
@@ -449,6 +549,9 @@ def replay(battle_input, battle, plugins, handlers=None):
     eng.immune_observer = observe_immune
     unexplained, diagnostics, damage_samples = [], [], []
     dodge_observed_targets = []
+    # 观察同步的独立台账：使用说明见 _apply_identity_observation
+    observation_ledger = {"events": [], "seen": set(), "counts": {}, "duplicate_skipped": 0,
+                          "engine_morph_matched": [], "unpredicted": []}
     psychics = psychic_events(battle)
     actions = battle.get("actions") or []
     psychic_buffers = _psychic_buffer_values(battle)
@@ -613,6 +716,8 @@ def replay(battle_input, battle, plugins, handlers=None):
                 eng.close_miracle_chain(miracle_run["uid"])
                 miracle_run = None
         pred_extra = eng.peek_extra()[0]
+        # 观察同步：t=1/t=6 的元数据只登记与对照，不驱动引擎的变身钩子（规格 C2 / T08）
+        _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where)
         if miracle_seg is not None:
             checks["extra_action"].skip("奇迹连打的后续段")
             extra_kind = "奇迹连打"
@@ -853,6 +958,8 @@ def replay(battle_input, battle, plugins, handlers=None):
                     removed += list((Counter(expected[t]) - Counter(after[t])).elements())
                     added += list((Counter(after[t]) - Counter(expected[t])).elements())
                 unexplained.append(dict(ctx, removed=removed, added=added))
+        _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where, phase=2)
+        _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where, phase=None)
         _sync(eng, actor, cn, diagnostics, where)
         _sync_targets(eng, rec, diagnostics, where)
         if after is not None:
@@ -870,6 +977,8 @@ def replay(battle_input, battle, plugins, handlers=None):
     return {"status": "诊断（对照模式）", "battle_id": battle.get("battle_id"),
             "checks": [checks[k].result() for k, _ in CHECKS],
             "damage_samples": damage_samples,
+            # 观察同步与预测分开：这些是「按战报同步的元数据」，没有预测能力的项记为未验证
+            "observation_sync": _observation_result(observation_ledger),
             "psychic_events": [dict(e, record=r["index"]) for r, e in
                                ((rec, psychics.get(rec.get("index"))) for rec in battle.get("actions") or [])
                                if e is not None and e.get("unit") is not None],
@@ -897,6 +1006,18 @@ def replay_text(result):
                                               _skipped_text(c["skipped"])))
     lines.append("待解释的队列变化：%d 条" % result["unexplained_count"])
     lines.append("未实现机制记录：%d 处" % result["unsupported_count"])
+    observed = result.get("observation_sync") or {}
+    if observed.get("events"):
+        lines.append("观察同步（按战报同步的元数据，不计入一致率）：%d 条，其中重复记录幂等跳过 %d 条；"
+                     "引擎已有变身事件对应 %d 条，无预测能力 %d 条"
+                     % (len(observed["events"]), observed.get("duplicate_skipped", 0),
+                        observed.get("engine_morph_matched", 0), observed.get("unpredicted", 0)))
+        for entry in observed["events"][:5]:
+            lines.append("  第 %s 条记录（%s，%s）：%s，时机 %s（%s），引擎变身 %s"
+                         % (entry.get("record"), entry.get("unit"), entry.get("kind"),
+                            entry.get("path"), entry.get("timing_name") or "未确认",
+                            "已确认" if entry.get("timing_confirmed") else "未确认",
+                            "有" if entry.get("engine_morph") else "无"))
     for c in result["checks"]:
         if not c["differences"]:
             continue

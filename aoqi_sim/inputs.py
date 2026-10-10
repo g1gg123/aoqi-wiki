@@ -7,6 +7,7 @@ import re
 
 from aoqi_client.formation_code import FormationCodeError, build_slots, decode, pets_by_base, race_info
 from aoqi_client.panel import PanelError, progression_props, template_key
+from aoqi_client.protocol import legacy_kind_hint, skill_kind_fields, skill_owner
 
 from .assemble import (INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, SPIRIT_COMPANIONS, assemble_unit,
                        companion_inherited_plugins)
@@ -62,7 +63,11 @@ def _number(value):
 
 
 def skill_entry(src, sid):
-    """技能 ID（可能是逗号分隔的列表，取第一个）→ 技能条目；倍率读不出时为 None。"""
+    """技能 ID（可能是逗号分隔的列表，取第一个）→ 技能条目；倍率读不出时为 None。
+
+    只放引擎执行需要的字段，避免改动既有调用者依赖的结构；官方分类与技能号归属见
+    classify_skill_entry（技能簿条目的 kind_hint 优先取官方 skillBaseType）。
+    """
     sid = None if sid in (None, "", 0, "0") else _first_int(sid)
     if sid is None:
         return {"id": None, "multiplier": None, "count": 1, "clauses": []}
@@ -86,9 +91,16 @@ def skill_entry(src, sid):
     return entry
 
 
-def skill_book_from_report(src, battle):
-    """按单位收集战报实际技能，去重并保留首次出现顺序；首位 1/2 推断类别（待验证）。"""
+def skill_book_from_report(src, battle, owner_race=None):
+    """按单位收集战报实际技能，去重并保留首次出现顺序。
+
+    kind_hint 优先取官方 SkillDescConfigXML 的 skillBaseType，缺表或表里没有该技能时回退
+    技能号首位启发式（kind_source 说明来源）；官方类别是「召唤技/恢复技」这类非攻击基类时
+    kind_hint 为 None，不冒充普攻/超杀（T09）。kind_conflict 标记两种口径不一致。
+    owner_race 为 {uid: 单位 raceId}，用于技能号归属（D2）。
+    """
     book = {}
+    owner_race = owner_race or {}
     for action in battle.get("actions") or []:
         source = action.get("source")
         sid = action.get("skill_id")
@@ -99,7 +111,8 @@ def skill_book_from_report(src, battle):
         key = str(sid)
         if key not in entries:
             entry = skill_entry(src, sid)
-            entry["kind_hint"] = {"1": "normal", "2": "ultimate"}.get(key[0])
+            entry.update(skill_kind_fields(sid, src.get("skill_class"), legacy_kind_hint(sid)))
+            entry["skill_owner"] = skill_owner(src, sid, owner_race.get(uid))
             entries[key] = entry
     return book
 
@@ -566,6 +579,37 @@ UNMODELED_ELEMENT_SKILLS = {
 }
 
 
+def observation_fields(mapped):
+    """战报初始单位（battle_report 的 fighters 记录）→ 观察元数据。
+
+    只放「客户端观察到什么」：头像、原始身份、身份标记、初始技能号、属性组、初始 buffId、灵盾。
+    这些是观察，不是引擎规则：不据此构造面板属性，也不据此改变队列、目标资格或速度（规格 A2、B2）。
+    """
+    observed = {
+        "face_id": mapped.get("face_id"),
+        "original_race_id": mapped.get("original_race_id"),
+        "original_face_id": mapped.get("original_face_id"),
+        "original_race_present": mapped.get("original_race_present"),
+        "original_face_present": mapped.get("original_face_present"),
+        "shield": mapped.get("shield"),
+        "shield_present": mapped.get("shield_present"),
+        "ias": (mapped.get("identity_flags") or {}).get("ias"),
+        "ibs": (mapped.get("identity_flags") or {}).get("ibs"),
+        "ics": (mapped.get("identity_flags") or {}).get("ics"),
+        "is": (mapped.get("identity_flags") or {}).get("is"),
+        "identity_flag_names": dict(mapped.get("identity_flag_names") or {}),
+        "normal_skill_id": mapped.get("normal_skill_id"),
+        "unique_skill_ids": mapped.get("unique_skill_ids"),
+        "super_unique_skill_id": mapped.get("super_unique_skill_id"),
+        "race_type_ids": mapped.get("race_type_ids"),
+        "initial_buff_ids": mapped.get("initial_buff_ids"),
+        "level": mapped.get("level"),
+        "is_chaser": mapped.get("is_chaser"),
+        "note": "观察元数据：供诊断与重放同步；不参与引擎规则，不据此构造面板属性",
+    }
+    return observed
+
+
 def _element_skill_plugin(skill_id, uid, skill):
     """给匹配属性的单位挂整场[元素活化]；未实现的同技效果保留在插件说明中。"""
     plugin_id = "元素技:%s:%s" % (skill_id, uid)
@@ -955,30 +999,87 @@ def _infer_active_psychics(units, scene, warnings):
             warnings.append("阵营%d有多位通灵师且没有阵型代码，生效通灵技未知" % team)
 
 
+def identity_summary(units, warnings):
+    """身份标记的汇总观察（规格 B1）：只记录与诊断，不据此编造 owner/source。
+
+    客户端标记的真实含义按 2026-10-10 验收更正：`ias` 真 = 克隆体；`ias` 假而 `ibs` 真 =
+    开战后登场（天觉一类）；`ics` 真 = 契约/召唤精灵；异灵没有标记位。
+    `ibs` 的客户端命名不等于完整机制语义，所以这里不做「ibs 真一律天觉」的全局规则。
+    """
+    summary = {"clone": [], "appeared_after_start": [], "contract_or_summon": [],
+               "unflagged_pairs": [], "by_team": {"0": {}, "1": {}}}
+    for unit in units:
+        observation = unit.get("observation") or {}
+        team = str(unit.get("team"))
+        bucket = summary["by_team"].setdefault(team, {})
+        for key in ("ias", "ibs", "ics", "is"):
+            if observation.get(key) is True:
+                bucket[key] = bucket.get(key, 0) + 1
+        if observation.get("ias") is True:
+            summary["clone"].append(unit["uid"])
+        elif observation.get("ibs") is True:
+            summary["appeared_after_start"].append(unit["uid"])
+        if observation.get("ics") is True:
+            summary["contract_or_summon"].append(unit["uid"])
+        relation = unit.get("relation") or {}
+        if observation.get("ibs") is True and observation.get("ias") is not True \
+                and relation.get("kind") not in ("克隆",):
+            # 只记录「开战后登场」的观察；归属仍由契约/召唤配置与已有机制决定
+            summary["unflagged_pairs"].append({"uid": unit["uid"], "relation": relation.get("kind")})
+    ambiguous = [unit["uid"] for unit in units if unit.get("clone_source_ambiguous")]
+    summary["ambiguous_clone_sources"] = ambiguous
+    for uid in ambiguous:
+        warnings.append("单位 %s 的克隆来源无法唯一确定，已记在 sources.identity.ambiguous_clone_sources" % uid)
+    return summary
+
+
 def _vigour(unit):
     return (unit.get("initial") or {}).get("vigour") or 0
 
 
-def _summon_records(battle, fighters_by_team):
-    """战报里的召唤记录 → [(召唤者 uid, 被召唤单位)]。
+SUMMON_CHANGE_TYPES = (3, 5)          # 官方 SkillNumUnitType：3=SUMMON、5=SELF_REPLICATION
 
-    变化类型 t=3 是官方 SkillNumUnitType 的 summon：记在召唤者的 tn.rl 里，ci 是被召唤单位 ID
-    （精灵试用 trial-27 B1：极 3375 的开战代表事件带 {t: 3, ci: 3361}，3361 即契约阿瑞斯）。
-    """
-    out = []
+
+def _summon_records(battle, fighters_by_team, warnings=None):
+    """登场记录引用已有单位；以显式阵营和所属数值记录定位，不推断克隆契约关系。"""
+    events, seen = [], set()
+    def note(message):
+        if warnings is not None:
+            warnings.append(message)
     for frame in ((battle.get("raw") or {}).get("fr") or []):
         for record in frame.get("rl") or []:
-            for entry in (record.get("trl") or []) + (record.get("prl") or []):
-                holder = entry.get("tci", entry.get("tti"))
-                for change in (entry.get("tn") or {}).get("rl") or []:
-                    if not isinstance(change, dict) or change.get("t") != 3 or change.get("ci") is None:
+            if not isinstance(record, dict):
+                continue
+            contexts = [(record.get("cti"), record.get("cci"), record.get("cn") or {})]
+            for target in (record.get("trl") or []) + (record.get("prl") or []):
+                if isinstance(target, dict):
+                    contexts.append((target.get("tti"), target.get("tci"), target.get("tn") or {}))
+            for holder_team, holder, numbers in contexts:
+                for change in numbers.get("rl") or []:
+                    if not isinstance(change, dict) or change.get("t") not in SUMMON_CHANGE_TYPES:
                         continue
-                    for team in (0, 1):
-                        owner = fighters_by_team.get((team, str(_first_int(holder))))
-                        contract = fighters_by_team.get((team, str(_first_int(change["ci"]))))
-                        if owner is not None and contract is not None:
-                            out.append((owner["uid"], contract))
-    return out
+                    ci = _first_int(change.get("ci"))
+                    target_team = change.get("ti", holder_team)
+                    candidates = []
+                    for (team, fid), target in fighters_by_team.items():
+                        if fid != str(ci) or (target_team is not None and team != target_team):
+                            continue
+                        owner_team = holder_team if holder_team is not None else team
+                        owner = fighters_by_team.get((owner_team, str(_first_int(holder))))
+                        if owner is not None:
+                            candidates.append((owner, target))
+                    if len(candidates) != 1:
+                        note("登场事件（t=%s）引用的单位 %s 不在战报初始单位里或归属不唯一，保留记录但不创建单位"
+                             % (change["t"], ci))
+                        continue
+                    owner, target = candidates[0]
+                    key = (owner["uid"], target["uid"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    events.append((owner["uid"], target, {"t": change["t"], "holder": holder,
+                                  "ci": ci, "ti": target_team, "timing": change.get("o")}))
+    return events
 
 
 def _identify_aliens(units, warnings):
@@ -1004,29 +1105,78 @@ def _identify_aliens(units, warnings):
                                 % (u["team"], u["fighter_id"], u.get("name"), owner["uid"]))
 
 
+def _clone_flag(unit, key):
+    """单位观察元数据里的身份标记；没有观察元数据时返回 None 表示缺失。"""
+    observation = unit.get("observation")
+    if not isinstance(observation, dict) or key not in observation:
+        return None
+    return observation.get(key)
+
+
 def _identify_clones(units, warnings, linked_units):
-    """克隆体（规格第二节 A1）：与己阵某位精灵同名、种族号不同的未关联单位，克隆的是同横排最前的敌方同种族精灵。
+    """克隆体（规格第二节 A1 / 2026-10-10 客户端调研第三节）：与己阵某位精灵同名、种族号不同的未关联单位，
+    克隆的是同横排最前的敌方同种族精灵。
 
     持有者由精灵插件声明的伴生种类（SPIRIT_COMPANIONS）判断；克隆体的面板取持有者的（生命、双攻、双防、破击率等），
     虚拟契约按声明的映射（克隆极 → 元素极 7396）。
+
+    身份标记口径（客户端读 `cts[].ias`）：
+    - 显式 `ias=True`：视为克隆身份候选，即使名称变化也不能漏识别（名称/种族兜底同时成立时优先记为标记识别）；
+    - 显式 `ias=False`：不触发名称／raceId 兜底；
+    - `ias` 缺失：沿用旧启发式，来源记为「旧数据推断」。
+    多个候选来源无法唯一确定时给出可追溯警告，并记在 `clone_source_ambiguous`；已有 relation 不覆盖。
     """
     for owner in units:
         companion = SPIRIT_COMPANIONS.get(_race_number(owner.get("base_race_id", owner.get("race_id"))))
         if not companion or companion.get("kind") != "克隆":
             continue
         for clone in units:
-            if (clone is owner or clone["team"] != owner["team"] or clone.get("relation") is not None
-                    or clone.get("name") != owner.get("name")
-                    or _race_number(clone.get("race_id")) == _race_number(owner.get("race_id"))):
+            if (clone is owner or clone["team"] != owner["team"] or clone.get("relation") is not None):
+                continue
+            name_matches = clone.get("name") == owner.get("name")
+            race_differs = _race_number(clone.get("race_id")) != _race_number(owner.get("race_id"))
+            flagged = _clone_flag(clone, "ias")
+            if flagged is True:
+                identity_source = "客户端 ias=true"
+            elif flagged is False:
+                # 显式 false：明确不是克隆，不再用名称／raceId 兜底（规格 B1）
+                if name_matches and race_differs:
+                    warnings.append("队 %d 单位 %s（%s）与 %s 同名但 ias=false，不按克隆处理"
+                                    % (clone["team"], clone["fighter_id"], clone.get("name"), owner["uid"]))
+                continue
+            elif name_matches and race_differs:
+                identity_source = "旧数据推断（战报没有 ias 字段）"
+            else:
+                continue
+            possible_owners = [u for u in units if u is not clone and u["team"] == clone["team"]
+                               and (SPIRIT_COMPANIONS.get(_race_number(u.get("base_race_id", u.get("race_id")))) or {}).get("kind") == "克隆"
+                               and (_clone_flag(clone, "ias") is True or
+                                    (u.get("name") == clone.get("name") and _race_number(u.get("race_id")) != _race_number(clone.get("race_id"))))]
+            if len(possible_owners) != 1:
+                clone["clone_source_ambiguous"] = True
+                clone.setdefault("observation", {})["unresolved_clone"] = True
+                warnings.append("单位 %s 的克隆主人不唯一，候选 %s；不按遍历顺序绑定"
+                                % (clone["uid"], "、".join(u["uid"] for u in possible_owners)))
                 continue
             enemies = [e for e in units if e["team"] != clone["team"]
                        and _race_number(e.get("race_id")) == _race_number(clone.get("race_id"))]
             same_row = [e for e in enemies if e["slot"] % 3 == owner["slot"] % 3] or enemies
-            source = min(same_row, key=lambda e: (e["slot"] // 3, e["slot"]), default=None)
+            front = min((e["slot"] // 3 for e in same_row), default=None)
+            nearest = [e for e in same_row if e["slot"] // 3 == front] if front is not None else []
+            if len(nearest) > 1:
+                clone["clone_source_ambiguous"] = True
+                clone.setdefault("observation", {})["unresolved_clone"] = True
+                warnings.append("单位 %s 的克隆来源不唯一，候选 %s；不绑定任意来源"
+                                % (clone["uid"], "、".join(e["uid"] for e in nearest)))
+                continue
+            source = nearest[0] if nearest else None
             relation = {"kind": "克隆", "owner": owner["uid"]}
+            clone["clone_source_ambiguous"] = len(nearest) > 1
             if source is not None:
                 relation["source"] = source["uid"]
             clone["relation"] = relation
+            observation = clone.setdefault("observation", {})
+            observation["clone_identity_source"] = identity_source
             if owner.get("panel") is not None:
                 clone["panel"] = copy.deepcopy(owner["panel"])
             if source is not None:
@@ -1039,11 +1189,15 @@ def _identify_clones(units, warnings, linked_units):
             if source is not None and str(_race_number(source.get("race_id"))) in virtual:
                 clone["virtual_contract"] = virtual[str(_race_number(source.get("race_id")))]
             clone["tags"] = list(dict.fromkeys(list(clone.get("tags") or []) + ["克隆"]))
-            linked_units.append({"uid": clone["uid"], "kind": "克隆", "record_id": None, "owner": owner["uid"],
-                                 "source": source["uid"] if source is not None else None})
-            warnings.append("队 %d 单位 %s（%s）为 %s 的克隆体，克隆 %s（面板取本体，属性待验证）"
+            linked_units.append({"uid": clone["uid"], "kind": "克隆", "record_id": None,
+                                 "owner": owner["uid"],
+                                 "source": source["uid"] if source is not None else None,
+                                 "identity_source": identity_source,
+                                 "source_ambiguous": len(nearest) > 1})
+            warnings.append("队 %d 单位 %s（%s）为 %s 的克隆体（%s），克隆 %s（面板取本体，属性待验证）"
                             % (clone["team"], clone["fighter_id"], clone.get("name"), owner["uid"],
-                               source["uid"] if source is not None else "无"))
+                               identity_source, source["uid"] if source is not None else "无"))
+
 
 
 def _infer_relations(units, warnings):
@@ -1053,7 +1207,7 @@ def _infer_relations(units, warnings):
     """
     groups = {}
     for u in units:
-        if u.get("relation") is not None:
+        if u.get("relation") is not None or _clone_flag(u, "ias") is True or (u.get("observation") or {}).get("unresolved_clone"):
             continue
         groups.setdefault((u["team"], u["slot"]), []).append(u)
     for (team, slot), group in sorted(groups.items()):
@@ -1178,7 +1332,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         else:
             opponent_unmatched.append(normalized_fid)
     units, progressions, linked_units = [], {}, []
-    book = skill_book_from_report(src, battle)
+    book = skill_book_from_report(src, battle, {uid_of(f["team_id"], f["fighter_id"]): f.get("race_id")
+                                                for f in battle.get("fighters") or []})
     for f in battle.get("fighters") or []:
         team, fid = f["team_id"], f["fighter_id"]
         raw = f.get("raw") or {}
@@ -1249,6 +1404,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             "relation": None, "plugins": [], "tags": [],
             "initial": {"max_hp": f.get("max_hp"), "hp": f.get("hp"), "vigour": f.get("vigour"),
                         "shield": raw.get("shp") or 0},
+            # 观察元数据：身份标记、头像、原始身份、初始技能／属性、初始 buffId（不参与引擎规则）
+            "observation": observation_fields(f),
         }
         if contract_candidate is not None:
             unit["tags"].append("天觉契约兽")
@@ -1300,13 +1457,20 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             continue
         contract["relation"] = {"kind": "契约", "owner": owner["uid"]}
         contracts.append({"owner": owner["uid"], "contract": contract["uid"]})
-    for owner_uid, contract in _summon_records(battle, fighters_by_team):
-        if contract.get("relation") is None:      # 背包/对手记录没给出时，按战报召唤记录补（精灵试用没有这两种记录）
+    for owner_uid, contract, event in _summon_records(battle, fighters_by_team, warnings):
+        # t=5 是克隆登场，不是契约关系证据；显式克隆也不能被 t=3 抢先设为契约。
+        if event["t"] == 5 or _clone_flag(contract, "ias") is True:
+            contract.setdefault("observation", {})["appearance_event"] = dict(event, owner=owner_uid)
+            continue
+        if contract.get("relation") is None:      # 保留既有 t=3 契约识别兼容路径
             contract["relation"] = {"kind": "契约", "owner": owner_uid}
             contracts.append({"owner": owner_uid, "contract": contract["uid"]})
+            observation = contract.setdefault("observation", {})
+            observation["summon_event"] = {"t": event["t"], "owner": owner_uid,
+                                           "timing": event["timing"]}
     _identify_aliens(units, warnings)
-    _infer_relations(units, warnings)
-    _identify_clones(units, warnings, linked_units)     # 克隆体的面板取本体，须先于下面的「没有面板」告警
+    _identify_clones(units, warnings, linked_units)
+    _infer_relations(units, warnings)     # 克隆体的面板取本体，须先于下面的「没有面板」告警
     units_by_uid = {unit["uid"]: unit for unit in units}
     for unit in units:
         relation = unit.get("relation") or {}
@@ -1343,6 +1507,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     if formation_result is not None:
         _record_formation_unmodeled(unmodeled, formation_result["unmodeled"])
     handler_aliases = list(getattr(assembled, "handler_aliases", ()))
+    identity = identity_summary(units, warnings)
     heroes = {"0": None, "1": None}
     for team, sid in team_heroes(battle).items():
         heroes[str(team)] = hero_entry(src, sid)
@@ -1357,6 +1522,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                                      "unmatched": opponent_unmatched if opponent else [],
                                      "affix": opponent_affix, "element_skill": opponent_skill_id},
                         "linked_units": linked_units, "contracts": contracts,
+                        "identity": identity,
                         "handler_aliases": handler_aliases,
                         "note": "契约关系按原始记录建立；其余同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}

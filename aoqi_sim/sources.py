@@ -10,7 +10,7 @@ import re
 
 from aoqi_client.avm import evaluate_cinit
 from aoqi_client.extract import (_classes, create_param_names, extract_pets, extract_restraint,
-                                 extract_skills)
+                                 extract_skill_desc, extract_skill_execute, extract_skills)
 from aoqi_client.lingchu import clean_desc
 from aoqi_client.panel import (PanelError, compute_panel, panel_from_codes, parse_base_stats,
                                progression_props, sacred_plans, sacred_props, template_codes, template_key)
@@ -32,6 +32,18 @@ def class_constants(swf_bytes, name):
         if cname == name:
             return evaluate_cinit(abc, cl["cinit"])
     raise PanelError("资源中没有找到类 %s" % name)
+
+
+def _optional_table(files, key, extractor, label):
+    """可选配置表：资源缺失或解析失败时明确诊断并返回 None，不静默当作已生效。"""
+    if key not in files:
+        _LOG.warning("%s 资源缺失（%s），该项未装配", label, key)
+        return None
+    try:
+        return extractor(files[key])
+    except Exception as exc:                                   # noqa: BLE001
+        _LOG.warning("%s 解析失败，该项未装配：%s", label, exc)
+        return None
 
 
 def _arena_adjust_sources(files):
@@ -81,10 +93,18 @@ def load_sources(files):
         raise PanelError("PetDataService 中没有精灵基础数据")
     se = files["sacredequipmentservice"]
     arena_adjust = _arena_adjust_sources(files)
+    skill_class = _optional_table(files, "battleconfig", extract_skill_desc,
+                                  "官方技能分类表 SkillDescConfigXML")
+    skill_execute = _optional_table(files, "battleconfig", extract_skill_execute,
+                                    "技能执行返回码表 SkillExecuteXML")
     return {
         "dictionary": {str(p.get("raceId") or k): p for k, p in dictionary.items()},
         "skills": extract_skills(files["battleconfig"]),
         "restraint": extract_restraint(files["battleconfig"]),
+        # 官方技能分类（SkillDescConfigXML 六字段）；缺表时为 None，调用方回退旧启发式并记来源
+        "skill_class": skill_class,
+        # 服务器技能执行返回码（SkillExecuteXML，解释战报 rl[].ses）；缺表时为 None
+        "skill_execute": skill_execute,
         "cfg": load_config(files),
         "base": parse_base_stats(blobs[PETDATA_XML].decode("utf-8", "replace"),
                                  class_constants(interfaces, "PetDataBaseStats")["PROPS"]),
