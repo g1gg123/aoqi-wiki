@@ -95,7 +95,9 @@ def test_元魂编码与解码互为逆通用加专属激活标记():
         == "615:7#403:1"
     assert encode_badge([{"id": 615, "level": 7, "exclusive_id": 403, "exclusive_active": False}]) \
         == "615:7#403:0"
-    assert encode_badge([{"exclusive_id": 403, "exclusive_active": True}]) == "403:1"
+    # 只装专属元魂时必须保留通用位置的 0:0 占位，否则解码会把专属读成第一段（通用）元魂
+    assert encode_badge([{"exclusive_id": 403, "exclusive_active": True}]) == "0:0#403:1"
+    assert [i["category"] for i in decode_badge("0:0#403:1", CFG)[0]] == ["专属元魂"]
     assert encode_badge([{"id": 615, "level": 7}]) == "615:7"
     assert encode_badge([None, {"id": 616, "level": 7}]) == "616:7"
 

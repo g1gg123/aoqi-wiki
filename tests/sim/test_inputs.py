@@ -411,8 +411,24 @@ def formation_code(text):
 
 CODE = formation_code("{v0sc{h{i306260}p{i808001}}ps[{p0r7505}{ar2p1r7580a{p1r7573}}"
                       "{ar1p5r9002a{p8r9003}}{p4r6248}]a6i17}")
-DICTIONARY = {str(r): {"raceId": r, "orgName": "精灵%d" % r, "groupRaceId": 0, "quality": ""}
+# 图鉴桩：7505 带官方「超级英雄」职业成分与非零英雄技（代码里的 sc.h.i = 306260 由它授予）；
+# 其余单位不带英雄技，用于「无授予者/错误资格必须被拒」的负例（Codex 验收 F04）。
+DICTIONARY = {str(r): {"raceId": r, "orgName": "精灵%d" % r, "groupRaceId": 0, "quality": "",
+                       "job": None, "heroSkillNo": 0}
               for r in (7505, 7580, 7573, 9002, 9003, 6248)}
+DICTIONARY["7505"].update({"job": "29-21", "heroSkillNo": 306260})
+# 官方职业表的最小桩（29=魔法超级英雄，21=物理神速，26/36=神召唤师 等）
+JOB_TYPES = {"29": {"nm": "物理超级英雄", "type": "3", "jobType": "2", "raw": {}},
+             "39": {"nm": "魔法超级英雄", "type": "4", "jobType": "2", "raw": {}},
+             "21": {"nm": "物理神速", "type": "3", "jobType": "1", "raw": {}},
+             "31": {"nm": "魔法神速", "type": "4", "jobType": "1", "raw": {}},
+             "26": {"nm": "物理神召唤师", "type": "3", "jobType": "1", "raw": {}},
+             "36": {"nm": "魔法神召唤师", "type": "4", "jobType": "1", "raw": {}}}
+# 官方携带关系桩：7580（本体）→ 7573（神使）。仅用于 PVP 我方合法性校验的正例。
+CARRY_ROWS = [{"type": "4", "c": "7580", "ced": "7573", "sdes": "携同测试神使出战", "gimmick": ""}]
+# 召唤契约桩：9002 → 9003 是官方召唤关系（其余组合不在表里，必须被拒）。
+SUMMON_COEFFS = {"summoners": {9002: {9003: 1.0}}, "contracts": {9003: {9002: 1.0}},
+                 "raw_count": 1, "pair_count": 1}
 
 
 def roster_pet(iid, race, power=10, sgs="66:8:66"):
@@ -434,7 +450,12 @@ LINEUP = {"version": 1, "units": [{
 
 
 def formation_src():
-    return {"dictionary": DICTIONARY, "skills": SKILLS, "cfg": CFG}
+    from aoqi_sim.carry import build_carry
+
+    return {"dictionary": DICTIONARY, "skills": SKILLS, "cfg": CFG,
+            "job_types": JOB_TYPES,
+            "carry": build_carry(CARRY_ROWS, DICTIONARY),
+            "summon_coeffs": SUMMON_COEFFS}
 
 
 def test_apply_formation_code_for_team_one():

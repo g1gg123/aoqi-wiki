@@ -258,11 +258,18 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     aborter = new AbortController();
     const signal = aborter.signal;
     state.loading = true;
+    // 加载开始时立刻丢掉上一份预览：切换方案/单位后，旧快照属于**别的**方案或单位，
+    // 留着会被「从当前装备另存」按新索引写进新方案（Codex 验收 F14）。
+    // 另外记住这份请求对应的上下文，回填时再核对一次，防止任何路径拿到过期快照。
+    state.preview = null;
+    state.previewKey = key;
+    state.previewScheme = null;
     if (reason) state.msg = reason;
     render();
     const side = sideNow();
     const extra = side.extras[key] || {};
     const st = schemeState(side, key);
+    state.previewScheme = st.index;
     const pets = await loadPets().catch(() => []);
     if (my !== seq) return;                        // 过期响应：忽略，不覆盖新选择
     const petRow = pets.find((p) => p.race_id === occ.race) || null;
@@ -293,6 +300,14 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     state.loading = false;
     state.error = null;
     render();
+  }
+
+  /** 预览快照是否**属于当前上下文**：方案索引与格号都对得上才允许依赖它写入。 */
+  function previewFor(schemeIndex) {
+    if (state.loading || !state.preview || !state.preview.scheme) return null;
+    if (state.previewKey !== key) return null;
+    if (Number(state.previewScheme) !== Number(schemeIndex)) return null;
+    return state.preview;
   }
 
   function editScheme(part, value) {
@@ -478,9 +493,17 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
           } catch (err) { state.msg = err.message; render(); }
         } }, "复制"),
         el("button", { title: "把后端回填的当前装备（模板／背包）存成这一套方案",
+          disabled: !previewFor(st.index),
           onclick: () => {
-            if (!preview || !preview.scheme) { state.msg = "预览接口没有返回 scheme（当前装备结构），无法另存"; render(); return; }
-            onChange(writeScheme(sideNow(), key, st.index, preview.scheme));
+            const snap = previewFor(st.index);
+            if (!snap || !snap.scheme) {
+              state.msg = state.loading
+                ? "正在加载预览，请等加载完成后再「从当前装备另存」（避免把别的方案的装备写进来）"
+                : "预览不属于当前方案或没有返回 scheme（当前装备结构），无法另存";
+              render();
+              return;
+            }
+            onChange(writeScheme(sideNow(), key, st.index, snap.scheme));
             load("已把当前装备另存为方案 " + (st.index + 1));
           } }, "从当前装备另存"),
         el("button", { title: "清空这一套方案，回落到基础来源",

@@ -25,6 +25,9 @@ def rich_src():
     src["dictionary"]["6982"] = dict(src["dictionary"]["6982"], stargodSlotMaxLevel=8,
                                      astrolabeDefine="0|1#357|1#353|1#351|1#355|420",
                                      recBadgeIdStr="615#403|616#404")
+    # 6982 带官方「超级英雄」职业成分与非零英雄技：PVP 我方英雄技资格校验（Codex 验收 F04）
+    # 要求「上阵的主精灵里有人能授予这个英雄技」，否则合法阵容会被误判。
+    src["dictionary"]["6982"].update({"job": "29-21", "heroSkillNo": 306260})
     return src
 
 

@@ -42,7 +42,9 @@ def pet(race, name, job, element, **more):
 def rich_src(carry=True):
     src = trial_src()
     src["dictionary"].update({
-        "6982": pet(6982, "甲", "31", "22"),
+        # 6982 带官方「超级英雄」职业成分（39）与非零英雄技 306260：
+        # PVP 我方英雄技资格必须由它授予，否则合法阵容会被判非法（Codex 验收 F04）。
+        "6982": pet(6982, "甲", "39,31", "22", heroSkillNo=306260),
         "7577": pet(7577, "乙", "38", "23"),
         "7001": pet(7001, "元素英雄", "19-29", "24", stargodSlotMaxLevel=0, astrolabeDefine="",
                     recBadgeIdStr=""),
@@ -52,12 +54,25 @@ def rich_src(carry=True):
         "7004": pet(7004, "元素通灵", "38-31", "25", stargodSlotMaxLevel=0, astrolabeDefine="",
                     recBadgeIdStr=""),
     })
+    # test_inputs.CODE 用到的本体与关联精灵也要在图鉴里（PVP 合法性校验按实际代码 + 背包，
+    # 图鉴缺项会让资格/关系无从判定）。这些只为「代码可解析」而加，**故意不带 `[灵初]` 前缀**，
+    # 所以不会进 `/api/catalog`（它只列 `[灵初]` 记录），不影响目录筛选断言。
+    # 与 tests/sim/test_inputs.py 的 DICTIONARY 保持一致：7505 授予代码里的英雄技 306260。
+    for race in (7505, 7580, 7573, 9002, 9003, 6248):
+        if str(race) not in src["dictionary"]:
+            item = pet(race, "代码%d" % race, None, "22", groupRaceId=0, heroSkillNo=0)
+            item["orgName"] = "代码%d" % race          # 去掉 [灵初] 前缀，避免进 /api/catalog
+            src["dictionary"][str(race)] = item
+    src["dictionary"]["7505"].update({"job": "29-21", "heroSkillNo": 306260})
     src["job_types"] = JOB_TYPES
     src["ideals"] = {"SET": SET, "PET_CONFIGS": {"6982": RECIPE, "7577": RECIPE}}
-    src["carry"] = (build_carry([{"c": "6982", "ced": "7577", "type": "4", "sdes": "携同乙出战"}],
+    # 携带表同时覆盖 6982→7577（本模块的用例）与 CODE 里的 7580→7573，
+    # 否则「按实际代码校验携带关系」会把 CODE 里的合法神使判成非法。
+    src["carry"] = (build_carry([{"c": "6982", "ced": "7577", "type": "4", "sdes": "携同乙出战"},
+                                 {"c": "7580", "ced": "7573", "type": "4", "sdes": "携同测试神使出战"}],
                                 src["dictionary"]) if carry else None)
     src["summon_coeffs"] = {"summoners": {6982: {"7577": 1.0}, 7002: {"7577": 1.0},
-                                          7003: {"7577": 1.0}}}
+                                          7003: {"7577": 1.0}, 9002: {9003: 1.0}}}
     return src
 
 
@@ -88,9 +103,9 @@ def test_catalog筛选与旧字段保留(api):
     for key in ("race_id", "base_race_id", "name", "element", "job", "sex", "has_template5",
                 "is_whiteboard", "psychic_skill", "hero_skill"):
         assert key in pets[6982], key
-    assert pets[6982]["job_codes"] == [31] and pets[6982]["base_job"] == "神速"
+    assert pets[6982]["job_codes"] == [39, 31] and pets[6982]["base_job"] == "神速"
     assert pets[6982]["attack"] == "魔" and pets[6982]["job_groups"] == {
-        "基础": ["神速"], "特殊": [], "双职": []}
+        "基础": ["神速"], "特殊": ["超级英雄"], "双职": []}
     assert pets[6982]["stargod_slot_max_level"] == 8 and pets[6982]["astrolabe_slot_count"] == 6
     assert pets[6982]["badge_slot_count"] == 2
     assert pets[7001]["job_groups"]["双职"] == ["元素英雄"]           # 19-29：元素师 + 超级英雄

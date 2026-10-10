@@ -12,28 +12,30 @@ import { showError } from "./util.js";
 const PAGES = { "": runs, "run": overview, "compare": compare, "replay": replayPage,
   "sim": simHome, "sim/edit": simEditor, "sim/result": simResult };
 
-// 视图序号：route() 先清空 #app 再 await render；如果上一个视图的 render 还没结束就切了 hash，
-// 它回来时会继续往同一个 #app 追加自己的 DOM（两页叠影）。用自增序号把过期视图丢弃。
-let viewToken = 0;
+// 视图序号：只有最后一次 route() 的结果才允许出现在 #app 里。
+// 每个视图渲染进**自己的容器**，所以过期视图（异步 render 还没结束就切了 hash）
+// 只能清空自己的容器，绝不能动已经渲染好的新页面（Codex 验收 F12）。
+let routeToken = 0;
 
 async function route() {
   const app = document.getElementById("app");
   const hash = location.hash.replace(/^#\/?/, "");
   const [name, query] = hash.split("?");
   const page = PAGES[name || ""];
-  const token = ++viewToken;
-  app.replaceChildren();
-  if (!page) { showError(app, "未知页面：" + name); return; }
+  const token = ++routeToken;
+  const box = document.createElement("div");
+  app.replaceChildren(box);
+  if (!page) { showError(box, "未知页面：" + name); return; }
   try {
-    await page.render(app, new URLSearchParams(query || ""));
-    if (token !== viewToken) {
-      app.replaceChildren();          // 过期视图：清掉它刚写进去的节点，不显示半页内容
+    await page.render(box, new URLSearchParams(query || ""));
+    if (token !== routeToken) {
+      box.replaceChildren();          // 过期视图：只清自己的容器，不碰当前页
       return;
     }
   } catch (err) {
-    if (token !== viewToken) return;  // 过期视图的错误也不报，避免盖住当前页
+    if (token !== routeToken) return;  // 过期视图的错误也不报，避免盖住当前页
     console.error(err);
-    showError(app, err);
+    showError(box, err);
   }
 }
 

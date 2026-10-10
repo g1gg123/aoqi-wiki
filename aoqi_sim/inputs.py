@@ -1674,10 +1674,19 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     slots, warnings = build_slots(decoded, by_base, info)
     units, placed, progressions = [], {}, {}
 
-    def take_progression(pet, unit):
-        raw = pet.get("raw") or {}
-        progressions[unit["uid"]] = {"stargod": pet.get("stargod") or raw.get("sgs"),
-                                     "astrolabe": raw.get("astrolabe"), "badge": raw.get("badge")}
+    def take_progression(pet, unit, detail=None):
+        """把单位最终生效的三类养成编码交给装配：**必须用 `_roster_unit` 返回的最终 codes**。
+
+        直接用背包原始 `raw` 会让「当前方案显式卸空某来源」失效（例如星神卸成 `''`，装配仍按原背包
+        装回 `星神:气贯星河`）。`detail` 是 `build_one` 给出的最终编码与面板明细。
+        """
+        final = (detail or {}).get("codes")
+        if not final:
+            raw = pet.get("raw") or {}
+            final = {"stargod": pet.get("stargod") or raw.get("sgs"),
+                     "astrolabe": raw.get("astrolabe"), "badge": raw.get("badge")}
+        progressions[unit["uid"]] = {"stargod": final.get("stargod"), "astrolabe": final.get("astrolabe"),
+                                     "badge": final.get("badge")}
 
     def build_one(pet, slot):
         """按实例 ID 取附加项；返回 (单位, 预览明细)。"""
@@ -1701,7 +1710,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
         unit, detail = build_one(s["pet"], s["slot"])
         units.append(unit)
         placed[s["pet"]["instance_id"]] = unit
-        take_progression(s["pet"], unit)
+        take_progression(s["pet"], unit, detail)
         if panel_info is not None:
             panel_info[s["pet"]["instance_id"]] = detail
     for s in slots:
@@ -1716,7 +1725,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             linked, detail = build_one(s["link_pet"], s["slot"])
             units.append(linked)
             placed[s["link_pet"]["instance_id"]] = linked
-            take_progression(s["link_pet"], linked)
+            take_progression(s["link_pet"], linked, detail)
             if panel_info is not None:
                 panel_info[s["link_pet"]["instance_id"]] = detail
         linked["relation"] = {"kind": s["link_type"], "owner": owner["uid"]}

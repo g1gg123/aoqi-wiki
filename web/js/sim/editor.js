@@ -193,7 +193,9 @@ export async function render(c, params) {
     const ele = S.elementSkillOf(side) || {};
 
     const heroSelect = el("select", {
-      disabled: !hero.list.length,
+      // 没有候选时禁用下拉，但**只要当前有值就必须可用**：否则导入/旧存档里的无资格原值
+      // 无处修正（Codex 验收 F13）。此时下拉里只有「无」+「原值无资格」，改选或清空都能走通。
+      disabled: !hero.list.length && !curHero,
       onchange: (e) => { change(S.setHero(sideOf(team), e.target.value || null)); },
     },
       el("option", { value: "" }, "无"),

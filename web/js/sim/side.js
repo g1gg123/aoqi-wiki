@@ -11,6 +11,69 @@ export function emptySide() {
   return { formation: { ps: [], sc: {} }, extras: {}, affix: 0, scene_plugins_off: [], scene_plugins_add: [], pvp: null };
 }
 
+// ---- 阵型代码与 formation 的同源（Codex 验收 F01）-----------------------------------------
+// 运行时的权威阵型由后端**解码 `side.pvp.code`** 得到，而编辑页改的是 `side.formation`。
+// 两者必须始终一致：只改 formation 会让运行仍按旧代码布阵（移动/交换后 uid 与格位对不上）。
+// 本函数必须与后端 `aoqi_client/formation_code._compact` **逐字等价**，否则镜像出来的代码后端解不开：
+//   - **保持键的插入顺序**（后端遍历 Python dict 的插入顺序；`formation` 是从阵型代码解出来后原样保存的，
+//     所以两边顺序天然一致。不要排序——排序会打乱 `{v, sc, ps, a, i}` 的顺序）；
+//   - 数组元素只能是对象，收尾只补一个 `]`（曾多写一个 `}`，导致整串代码错位、后端 400）；
+//   - 出错（键名非法/数组含非对象/非 ASCII）返回 null，调用方保留原代码并给中文提示。
+const COMPACT_KEY = /^[a-z]+$/;
+const compactOf = (value) => {
+  if (typeof value === "number" && Number.isInteger(value)) return String(value);
+  if (isPlain(value)) {
+    let out = "{";
+    for (const k of Object.keys(value)) {
+      if (!COMPACT_KEY.test(k)) return null;
+      const inner = compactOf(value[k]);
+      if (inner === null) return null;
+      out += k + inner;
+    }
+    return out + "}";
+  }
+  if (Array.isArray(value)) {
+    let out = "[";
+    for (const item of value) {
+      if (!isPlain(item)) return null;           // 相邻整数会粘连，解不回来
+      const inner = compactOf(item);
+      if (inner === null) return null;
+      out += inner;
+    }
+    return out + "]";
+  }
+  return null;
+};
+
+export function encodeFormation(formation) {
+  const text = compactOf(formation === undefined || formation === null ? {} : formation);
+  if (text === null) return null;
+  let binary = "";
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code > 127) return null;                 // 阵型代码只允许 ASCII
+    binary += String.fromCharCode(code);
+  }
+  const b64 = typeof btoa === "function" ? btoa(binary)
+    : Buffer.from(binary, "binary").toString("base64");     // Node（自检）环境
+  return "AQ" + b64 + "LEGEND";
+}
+
+/** 让 `side.pvp.code` 镜像当前 `formation`（PVP 阵容用；非 PVP 或没有 pvp 字段时原样返回）。
+
+ *  编辑页每次改阵容都会走 `store.setSide`，所以在这里统一同步一次，任何入口（拖拽、下阵、
+ *  交换、导入、载入存档）都不会漏。编码失败时保留原代码并给出中文原因，不静默改成空。 */
+export function syncPvpCode(side) {
+  // 只在「这一方本来就有阵型代码」时镜像（右阵是从抓包导入的对手，没有 code，不要凭空加）
+  if (!side || !isPlain(side.pvp) || typeof side.pvp.code !== "string") return side;
+  const code = encodeFormation(side.formation);
+  if (!code) return side;
+  if (side.pvp.code === code) return side;
+  const out = clone(side);
+  out.pvp.code = code;
+  return out;
+}
+
 const isSlot = (v) => Number.isInteger(v) && v >= 0 && v <= 8;
 const isPlain = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 

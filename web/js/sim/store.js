@@ -1,6 +1,6 @@
 // 试用模拟器当前状态：内存为准，镜像到 localStorage（读写失败不影响使用）
 // 兼容策略（P08/V23）：缺新字段按旧版本默认处理；未知字段原样保留；坏数据留下可见诊断，不静默丢精灵或字段。
-import { emptySide, normalizeSide } from "./side.js";
+import { emptySide, normalizeSide, syncPvpCode } from "./side.js";
 import { TRIAL_SCENE } from "./consts.js";
 
 const KEY = "aoqi-sim-state";
@@ -37,7 +37,7 @@ function load() {
   const bad = [];
   for (const key of ["left", "right"]) {
     if (data[key] !== undefined && (!data[key] || typeof data[key] !== "object")) bad.push(key === "left" ? "左阵" : "右阵");
-    out[key] = normalizeSide(data[key]);
+    out[key] = syncPvpCode(normalizeSide(data[key]));
   }
   if (bad.length) loadWarnings.push(bad.join("、") + "的存档结构不合法，已按空阵容处理（其余字段保留）");
   if (data.lastRequests && typeof data.lastRequests === "object") out.lastRequests = data.lastRequests;
@@ -53,8 +53,9 @@ export const getLoadWarnings = () => loadWarnings.slice();
 
 export function setState(patch) {
   const next = Object.assign({}, state, patch);
-  if ("left" in patch) next.left = normalizeSide(patch.left);
-  if ("right" in patch) next.right = normalizeSide(patch.right);
+  // PVP 阵容：`pvp.code` 始终镜像当前 formation，运行按代码解码时不会用到过期布阵（F01）
+  if ("left" in patch) next.left = syncPvpCode(normalizeSide(patch.left));
+  if ("right" in patch) next.right = syncPvpCode(normalizeSide(patch.right));
   state = next;
   save();
 }

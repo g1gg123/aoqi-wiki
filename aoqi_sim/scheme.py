@@ -25,6 +25,9 @@ from aoqi_client.progression import (decode_astrolabe, decode_badge, decode_star
 SCHEME_COUNT = 6                       # 每个上阵单位 6 套方案
 SCHEME_KEYS = ("stargod", "astrolabe", "badge", "sacred")
 UNCLASSIFIED_COLOR = "未分类"
+# 官方「万变」星神：79 万变金星、80 万变红星（`HypoPetTermStargod.DEFAULT_C_GOLD/RED`）。
+# 它们在编码里只作第三段（原星神），实际生效的是目标星神。
+WANDER_STARGOD_IDS = (79, 80)
 
 # 官方预设入口：名称 → IdealProductionContents.SET 的模板号（证据见验收文档「配置证据」）
 # 界面文案用 SET 里的官方名称，不自己造名；模板 6「boss精灵专用」不是完整养成，不进预设入口。
@@ -307,62 +310,142 @@ def _validate_stargod(slots, race_id, cfg, errors):
         if str(level) not in [str(x) for x in levels]:
             errors.append("星神槽 %d：%s 没有 %d 级" % (pos + 1, item.get("name") or did, level))
         star_id = int(slot.get("star_id") or did)
+        if star_id in WANDER_STARGOD_IDS and did not in WANDER_STARGOD_IDS:
+            continue                       # 目标在 id、原星神是万变：合法写法，目标已校验
         if star_id != did and not _stargod_table(star_id, cfg):
             errors.append("星神槽 %d：万变目标星神 %d 不在配置里" % (pos + 1, star_id))
 
 
 def _validate_astrolabe(segments, src, race_id, cfg, errors):
-    """星轮校验：编号必须在配置里，且只能装在该位置允许的编号集合里（图鉴 astrolabeDefine）。
+    """星轮校验：位置数量、每个位置**最多一个星灵**（核心/连结基座不占名额）、编号与重复。
 
-    每个位置的允许集合来自 `astrolabeDefine` 该段列出的全部编号（官方没有给「任意通用星灵都能装」
-    的旁证，所以按配置逐个位置核对；缺 `astrolabeDefine` 时才只校验编号存在性）。
+    位置结构与允许集合都来自图鉴 `astrolabeDefine`。实测口径：`astrolabeDefine` 的每一段是一个
+    位置，段内编号 = 该位置的基座（如 `1` 星迹·连结）或星灵/专属星灵；编码里一个位置形如
+    `0:1`（只核心）、`1:1#357:1:1`（基座 + 一个星灵）、`420:1:1`（专属星灵）。
+    所以**一个位置最多一个星灵**；同段无限重复曾经能通过（面板生命率 +400%，Codex 验收 F09），
+    这里按「段内星灵数 ≤ 1」「跨位置不得重复同一个星灵」拒绝。
+    缺 `astrolabeDefine` 时退化为「编号存在 + 段内星灵 ≤ 1 + 不重复」。
     """
     slots = astrolabe_slots(src, race_id, cfg)
-    if not slots:
-        for pos, seg in enumerate(segments or []):
-            for item in seg or []:
-                if item and not _astrolabe_table(int(item.get("id") or 0), cfg):
-                    errors.append("星轮位置 %d：配置里没有星灵 %s" % (pos + 1, item.get("id")))
-        return
+    limit = len(slots) if slots else None
+    seen = {}
     for pos, seg in enumerate(segments or []):
-        slot = slots[pos] if pos < len(slots) else None
-        for item in seg or []:
-            if not item:
-                continue
+        items = [item for item in (seg or []) if item]
+        slot = slots[pos] if slots and pos < len(slots) else None
+        if limit is not None and pos >= limit:
+            errors.append("星轮位置 %d：该精灵的星轮只有 %d 个位置（图鉴 astrolabeDefine）" % (pos + 1, limit))
+            continue
+        allowed = set(slot["allowed"]) if slot else None
+        stars = []
+        for item in items:
             did = int(item.get("id") or 0)
             # 编号 0 是星迹·核心（官方 defineId=0），必须照常校验，不能当空槽跳过
             entry = _astrolabe_table(did, cfg)
             if not entry:
                 errors.append("星轮位置 %d：配置里没有星灵 %d" % (pos + 1, did))
                 continue
-            if slot is None:
-                errors.append("星轮位置 %d：该精灵的星轮只有 %d 个位置（图鉴 astrolabeDefine）"
-                              % (pos + 1, len(slots)))
-                continue
-            if did not in slot["allowed"]:
+            if allowed is not None and did not in allowed:
                 errors.append("星轮位置 %d（%s）：%s 不属于该位置（图鉴 astrolabeDefine 允许：%s）"
                               % (pos + 1, slot.get("slot_role") or slot.get("kind"),
                                  entry.get("name") or did,
                                  "、".join(str(x) for x in slot["allowed"]) or "无"))
+                continue
+            # 段内编号是「基座 + 星灵」的组合：基座（核心/连结）不占星灵名额
+            if (entry.get("kind") or "") in ("核心", "连结"):
+                continue
+            stars.append((did, entry))
+        if len(stars) > 1:
+            errors.append("星轮位置 %d：同一位置最多装 1 个星灵，实际 %d 个（%s）"
+                          % (pos + 1, len(stars), "、".join(str(d) for d, _e in stars)))
+            continue
+        for did, entry in stars:
+            if did in seen:
+                errors.append("星灵 %s（%d）已在星轮位置 %d，不能在不同位置重复装"
+                              % (entry.get("name") or did, did, seen[did] + 1))
+            else:
+                seen[did] = pos
 
 
-def _validate_badge(slots, cfg, errors):
+def _badge_allowed(slot_config, key):
+    """该槽的推荐编号集合；`badge_slots` 给的是单个编号（`generic`/`exclusive`），也兼容列表。"""
+    value = (slot_config or {}).get(key)
+    if value is None:
+        return set()
+    if isinstance(value, int):
+        return {value}
+    return set(value)
+
+
+def _validate_badge(slots, cfg, errors, src=None, race_id=None):
+    """元魂校验：槽位数量、编号/等级/类别、专属绑定与重复。
+
+    结构来自图鉴 `recBadgeIdStr`（`通用#专属|…`）：一个精灵有几个槽、每槽推荐哪个通用元魂/哪条专属。
+    曾经只验编号与等级，20 个同类元魂能通过并把强化/抵抗堆到 2000/1680（Codex 验收 F08）。
+    这里按槽数量设上限，并校验「通用字段只放通用元魂、专属字段只放专属元魂」与专属绑定；
+    槽位号无法从模板解析时只做编号/类别/重复校验（配置缺信息时不当成合法硬放行）。
+    """
+    configured = badge_slots(src, race_id, cfg) if (src is not None and race_id is not None) else []
+    if configured and len(slots or []) > len(configured):
+        errors.append("元魂槽最多 %d 个（图鉴 recBadgeIdStr），实际 %d 个"
+                      % (len(configured), len(slots)))
+    seen = {}
     for pos, slot in enumerate(slots or []):
         if not slot:
             continue
+        expect = configured[pos] if pos < len(configured) else {}
         did = int(slot.get("id") or 0)
         if did:
             item = _badge_table(did, cfg)
             if not item:
                 errors.append("元魂槽 %d：配置里没有元魂 %d" % (pos + 1, did))
             else:
+                if _is_exclusive_badge(item, cfg, did):
+                    errors.append("元魂槽 %d：%s 是专属元魂，只能放在专属位置（不能当通用元魂）"
+                                  % (pos + 1, item.get("name") or did))
                 levels = [str(x) for x in (item.get("levels") or {})]
                 if levels and str(int(slot.get("level") or 0)) not in levels:
                     errors.append("元魂槽 %d：%s 没有 %d 级" % (pos + 1, item.get("name") or did,
                                                               int(slot.get("level") or 0)))
+                if did in seen:
+                    errors.append("元魂 %s（%d）已在元魂槽 %d，不能重复装备"
+                                  % (item.get("name") or did, did, seen[did] + 1))
+                else:
+                    seen[did] = pos
+            allowed = _badge_allowed(expect, "generic")
+            if allowed and did not in allowed:
+                errors.append("元魂槽 %d：该精灵这一槽的通用元魂是 %s（图鉴 recBadgeIdStr），不能装 %d"
+                              % (pos + 1, "、".join(str(x) for x in sorted(allowed)), did))
         ex = int(slot.get("exclusive_id") or 0)
-        if ex and not _badge_table(ex, cfg):
-            errors.append("元魂槽 %d：配置里没有专属元魂 %d" % (pos + 1, ex))
+        if ex:
+            item = _badge_table(ex, cfg)
+            if not item:
+                errors.append("元魂槽 %d：配置里没有专属元魂 %d" % (pos + 1, ex))
+            else:
+                if not _is_exclusive_badge(item, cfg, ex):
+                    errors.append("元魂槽 %d：%s 是通用元魂，不能放进专属位置" % (pos + 1, item.get("name") or ex))
+                allowed = _badge_allowed(expect, "exclusive")
+                if allowed and ex not in allowed:
+                    errors.append("元魂槽 %d：该精灵这一槽的专属元魂是 %s（图鉴 recBadgeIdStr），不能装 %d"
+                                  % (pos + 1, "、".join(str(x) for x in sorted(allowed)), ex))
+                if ex in seen:
+                    errors.append("专属元魂 %s（%d）已在元魂槽 %d，不能重复装备"
+                                  % (item.get("name") or ex, ex, seen[ex] + 1))
+                else:
+                    seen[ex] = pos
+
+
+def _is_exclusive_badge(item, cfg, did):
+    """配置里的元魂是通用还是专属。
+
+    官方 `PetBadgeConfig` 的 `type` 就是判据（离线缓存实测：652 条里 type=0 的 37 条全部有等级表、
+    type=1 的 615 条全部没有等级表）：`type=1` 是专属元魂唤醒、`type=0` 是通用元魂。
+    `type` 缺失时才退回 `progression_catalog` 的既有口径（有等级表 = 通用）。
+    """
+    kind = item.get("type")
+    if kind is not None:
+        return int(kind) != 0
+    levels = item.get("levels") or {}
+    return not any(str(x).lstrip("-").isdigit() for x in levels)
 
 
 def validate_scheme(scheme, src, race_id, cfg):
@@ -392,7 +475,7 @@ def validate_scheme(scheme, src, race_id, cfg):
         if not isinstance(badge, list):
             errors.append("元魂槽应为数组：%r" % (badge,))
         else:
-            _validate_badge(badge, cfg, errors)
+            _validate_badge(badge, cfg, errors, src=src, race_id=race_id)
     return errors
 
 
@@ -400,16 +483,40 @@ def scheme_codes(scheme, base_codes):
     """方案叠加到基础编码上：只替换方案里显式给出的来源，其余沿用基础（模板/背包）编码。
 
     星神/星轮/元魂用结构化字段重新组合成官方编码；`sacred` 沿用基础编码。
+    星神槽支持两种等价写法（Codex 验收 F10）：
+    - `{"id": 66, "level": 8, "star_id": 79}`（目标星神 = id，第三段 = 原星神）→ `66:8:79`；
+    - `{"id": 79, "level": 8, "star_id": 66}`（原星神 = id，目标在 star_id）→ 也会归一成 `66:8:79`，
+      与原背包/阵型代码的写法一致，避免把目标写在第三段导致实际无效果。
     """
     codes = dict(base_codes or {})
     scheme = normalize_scheme(scheme)
     if scheme.get("stargod") is not None:
-        codes["stargod"] = encode_stargod(scheme["stargod"])
+        codes["stargod"] = encode_stargod([_normalize_stargod_slot(x) for x in scheme["stargod"]])
     if scheme.get("astrolabe") is not None:
         codes["astrolabe"] = encode_astrolabe(scheme["astrolabe"])
     if scheme.get("badge") is not None:
         codes["badge"] = encode_badge(scheme["badge"])
     return codes
+
+
+def _normalize_stargod_slot(slot):
+    """把「原星神 / 目标星神」两种写法统一成官方编码要求的 (did=目标, star_id=原星神)。
+
+    官方编码 `did:level:star_id` 里 `did` 是**生效目标**、第三段是**原星神**（万变槽本身没有效果，
+    见 `decode_stargod`/`progression_catalog`）。所以当 `id` 是万变星神（79 金 / 80 红）而
+    `star_id` 指向真实星神时，两者对调，否则会编出 `79:8:66`（面板与战斗都拿不到效果）。
+    """
+    if not isinstance(slot, dict):
+        return slot
+    did = int(slot.get("id") or 0)
+    if did not in WANDER_STARGOD_IDS or slot.get("star_id") is None:
+        return slot
+    target = int(slot.get("star_id") or 0)
+    if not target or target in WANDER_STARGOD_IDS:
+        return slot
+    out = dict(slot)
+    out["id"], out["star_id"] = target, did
+    return out
 
 
 def scheme_from_codes(src, race_id, codes, cfg):

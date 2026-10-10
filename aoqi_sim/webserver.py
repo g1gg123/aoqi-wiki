@@ -1071,6 +1071,74 @@ def _preview_fallback(src, plugins, unit, codes, item, unknown):
             "warnings": list(warnings)}
 
 
+def _preview_pvp_instance(sim, src, race_id, base_race_id, explicit, where):
+    """PVP 预览：解析这次预览要用**哪一个背包实例**（与运行同一套选择规则）。
+
+    - 显式 `instance_id`：必须属于该本体（沿 `groupRaceId` 归一），否则报中文错误；
+    - 不显式给：按 `formation_code.pets_by_base` 的既有规则取**战斗力最高**的实例，
+      也就是 `from_formation` 在同样请求下会选中的那一只，保证预览与运行同源。
+    返回 (实例记录 或 None, 中文说明 或 None)；背包读不到时返回 (None, 原因)。
+    """
+    from aoqi_client.formation_code import pets_by_base, race_info
+
+    info = race_info(src.get("dictionary") or {})
+    try:
+        pets = list((_roster_file(sim) or {}).get("pets") or [])
+    except (NotFound, WebDataError) as e:
+        return None, "%s：%s" % (where, e)
+    by_base = pets_by_base(pets, info)
+    if explicit is not None:
+        chosen = [p for p in pets if p.get("instance_id") == explicit]
+        if not chosen:
+            raise WebDataError("%s：背包里没有实例 %s" % (where, explicit))
+        if int(base_race_id) not in [_base_of_race(info, p.get("race_id")) for p in chosen]:
+            raise WebDataError("%s：背包里实例 %s 的本体不是 %s（PVP 实例必须属于该本体）"
+                               % (where, explicit, base_race_id))
+        return chosen[0], None
+    group = by_base.get(int(base_race_id)) or []
+    if not group:
+        return None, "%s：背包里没有本体 %s 的实例，无法按背包预览（PVP 预览必须用真实背包实例）" % (where, base_race_id)
+    return max(group, key=lambda p: p.get("power") or 0), None
+
+
+def _base_of_race(info, race_id):
+    item = info.get(race_id) or {}
+    return item.get("base") or race_id
+
+
+def _preview_pvp_unit(sim, src, race_id, base_race_id, explicit, key, item, team, slot, plugins):
+    """按**真实背包实例**预览（PVP）：与 `/api/simulate` 共用 `from_formation` 的同一条链路。
+
+    返回 (unit, codes, info, warnings)。实例不存在/不在某个本体时由调用方转成错误或空态。
+    """
+    from aoqi_client.formation_code import encode, pets_by_base, race_info
+
+    from . import lineup as lineup_mod
+    from .inputs import from_formation
+    from .model import uid_of
+
+    pet, reason = _preview_pvp_instance(sim, src, race_id, base_race_id, explicit, "PVP 预览")
+    if pet is None:
+        return None, {}, {}, [reason]
+    extras = {pet["instance_id"]: item}
+    code = encode({"v": 0, "sc": {}, "ps": [{"p": slot, "r": race_id}]})
+    lineup = {"version": 1, "units": [], "hero": None, "sources": {"kind": "preview"}}
+    panel_info = {}
+    inp, warnings = from_formation(src, code, _roster_file(sim), lineup, {int(base_race_id): pet["instance_id"]},
+                                   scene=None, entry_ids=set(), handler_races=(), plugins=plugins,
+                                   extras=extras, panel_info=panel_info)
+    found = [u for u in inp["units"] if u.get("uid") == uid_of(0, pet["instance_id"])]
+    if not found:
+        return None, {}, {}, list(warnings) + ["PVP 预览：实例 %s 没有被构建出来" % pet["instance_id"]]
+    unit = found[0]
+    detail = panel_info.get(pet["instance_id"]) or {}
+    codes = detail.get("codes") or {}
+    info = {"panel": detail.get("panel"), "overridden": unit.get("panel"),
+            "panel_source": detail.get("panel_source") or {}, "override": detail.get("override") or {},
+            "scheme_used": detail.get("scheme_used"), "unmodeled": [], "warnings": []}
+    return unit, codes, info, list(warnings)
+
+
 def _unit_preview(sim, query, race):
     """单位预览：模板 5／背包面板 + 当前养成方案 + 手工覆盖 + 插件（布阵器与精灵设置页用）。
 
@@ -1124,8 +1192,29 @@ def _unit_preview(sim, query, race):
     if base_race_id is None:
         base_race_id = int(pet.get("groupRaceId") or 0) or race_id
     is_whiteboard = race_id == WHITEBOARD_RACE
+    is_pvp = scene in PVP_SCENES
+    explicit_instance = _int_arg(query, "instance_id", "instance_id")
     template = None
-    if is_whiteboard:
+    pvp_unit = None
+    warnings = []
+    used_instance_id = None
+    if is_pvp and not is_whiteboard:
+        # PVP：预览必须与运行同源——用**真实背包实例**（与运行同一套选择规则），
+        # 不能拿模板 5 面板冒充背包（Codex 验收 F03）。
+        pvp_unit, codes, info, extra_warnings = _preview_pvp_unit(
+            sim, src, race_id, base_race_id, explicit_instance, key, item, team, slot, plugins)
+        if pvp_unit is None:
+            raise NotFound("；".join(extra_warnings) or "PVP 预览无法构建单位")
+        unit_info = info
+        units = [pvp_unit]
+        progressions = {pvp_unit["uid"]: codes}
+        # `info` 在下面按 uid 取值，所以这里必须按同一种形状（uid → 明细）挂上去，
+        # 否则会退回过渡实现 `_preview_fallback` 并多出一条「尚未返回 info」的假警告。
+        info = {pvp_unit["uid"]: info}
+        warnings = list(warnings) + extra_warnings
+        used_instance_id = pvp_unit.get("fighter_id")
+        template = None
+    elif is_whiteboard:
         if not isinstance(item.get("whiteboard"), dict):
             # 既有行为：只传 race_id 的白板没有养成模板 5；给了 whiteboard 面板设置才能预览
             raise NotFound("raceId %s 是白板精英，没有养成模板 5；请先提供 extras.whiteboard 面板设置" % race_id)
@@ -1134,9 +1223,11 @@ def _unit_preview(sim, query, race):
         if template.get("panel") is None:
             raise NotFound("raceId %s 没有养成模板 5：%s"
                            % (race_id, "；".join(template.get("warnings") or [])))
-    side = {"formation": {"ps": [{"p": slot, "r": race_id}]}, "extras": extras, "affix": 0,
-            "scene_plugins_off": [], "scene_plugins_add": [], "pvp": None}
-    units, progressions, warnings, info = _side_units(src, side, team, plugins)
+    if pvp_unit is None:
+        side = {"formation": {"ps": [{"p": slot, "r": race_id}]}, "extras": extras, "affix": 0,
+                "scene_plugins_off": [], "scene_plugins_add": [], "pvp": None}
+        units, progressions, warnings, info = _side_units(src, side, team, plugins)
+        warnings = list(warnings)
     if not units:
         raise NotFound("raceId %s 无法构建预览单位" % race_id)
     unit = units[0]
@@ -1150,8 +1241,9 @@ def _unit_preview(sim, query, race):
                                      "overridden/panel_source 由本模块按面板与覆盖推算"]
     info_panel = unit_info.get("panel")
     info_overridden = unit_info.get("overridden")
-    # panel 保持旧口径：基础来源（模板 5／背包）的面板，不含当前养成方案与手工覆盖
-    if is_whiteboard:
+    # panel 保持旧口径：基础来源的面板，不含当前养成方案与手工覆盖。
+    # PVP 的基础来源是**真实背包实例**（unit.panel 已含 server 面板），试用是模板 5（panel=None）。
+    if is_whiteboard or is_pvp:
         base_panel = dict(info_panel) if isinstance(info_panel, dict) else dict(unit.get("panel") or {})
     elif template is not None and isinstance(template.get("panel"), dict):
         base_panel = dict(template["panel"])
@@ -1172,7 +1264,7 @@ def _unit_preview(sim, query, race):
     if scheme_used is None and using_fallback and given_scheme and item.get("schemes"):
         # 过渡实现拿不到 lineup 的 scheme_used：按请求里给的方案判断主来源
         scheme_used = item["schemes"][scheme_mod.active_index(item)]
-    base_label = "背包" if scene in PVP_SCENES else "模板5"
+    base_label = "背包" if is_pvp else "模板5"
     if override:
         panel_source = "手工覆盖"
     elif scheme_used:
@@ -1227,7 +1319,7 @@ def _unit_preview(sim, query, race):
     unmodeled = unit_info.get("unmodeled") or prog_unmodeled
     warnings = list(warnings) + [w for w in prog_warnings if w not in warnings]
     result = {"race_id": race_id, "team": team, "slot": slot, "role": role, "scene": scene,
-              "base_race_id": base_race_id,
+              "base_race_id": base_race_id, "instance_id": used_instance_id,
               "panel": base_panel, "overridden": overridden, "panel_source": panel_source,
               "override_sources": override_sources, "unknown_reasons": unknown,
               "initial": ({"hp": initial.get("hp"), "max_hp": initial.get("max_hp"),

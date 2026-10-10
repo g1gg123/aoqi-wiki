@@ -19,9 +19,23 @@ BASE_PRESET = {"id": "排位赛", "name": "排位赛", "kind": "pvp", "status": 
 
 
 def pvp_src():
+    """PVP 我方测试用的 src：自带 CODE 用到的图鉴记录、职业表、携带表与召唤表。
+
+    **必须自带**：PVP 我方的合法性按「实际阵型代码 + 背包」校验（英雄技资格、携带/召唤关系、
+    本体去重、白板数量），图鉴缺项会让这些校验无从判定。早先这里依赖
+    `test_fifth_review_webserver.rich_src` 往共享 `DICTIONARY` 里补记录，单独跑本模块就会失败；
+    现在两边都引用 `tests.sim.test_inputs` 的同一份桩，不再有隐式顺序依赖。
+    """
+    from aoqi_sim.carry import build_carry
+
+    from tests.sim.test_inputs import CARRY_ROWS, DICTIONARY, JOB_TYPES, SUMMON_COEFFS
+
     src = formation_src()
     src.update({k: v for k, v in opp_src().items() if k not in ("dictionary", "skills")})
-    src["dictionary"] = dict(src["dictionary"], **opp_src()["dictionary"])
+    src["dictionary"] = dict(src["dictionary"], **DICTIONARY, **opp_src()["dictionary"])
+    src["job_types"] = JOB_TYPES
+    src["carry"] = build_carry(CARRY_ROWS, src["dictionary"])
+    src["summon_coeffs"] = SUMMON_COEFFS
     return src
 
 

@@ -166,20 +166,21 @@ def encode_badge(slots):
 
     slots 是 [{"id", "level", "exclusive_id"?, "exclusive_active"?}]：每槽第 1 项是通用元魂
     （`did:level`），第 2 项是专属元魂（`did:0/1`，0 表示未激活）。
+    **只装专属元魂时必须保留通用位置的 `0:0` 占位**（`0:0#403:1`）：省略占位会让解码器把
+    专属元魂当成第一段读成通用元魂（Codex 验收 F11，速度 +10 会丢）。
     """
     out = []
     for slot in slots or []:
         if not slot:
             continue
-        parts = []
         did = int(slot.get("id") or 0)
-        if did:
-            parts.append("%d:%d" % (did, int(slot.get("level") or 0)))
         ex = int(slot.get("exclusive_id") or 0)
+        if not did and not ex:
+            continue
+        parts = ["%d:%d" % (did, int(slot.get("level") or 0)) if did else "0:0"]
         if ex:
             parts.append("%d:%d" % (ex, 1 if slot.get("exclusive_active") else 0))
-        if parts:
-            out.append("#".join(parts))
+        out.append("#".join(parts))
     return "|".join(out)
 
 
