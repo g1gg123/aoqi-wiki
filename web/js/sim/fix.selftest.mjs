@@ -88,6 +88,19 @@ await check("F01 没有 pvp 的一方不会被凭空加 code", () => {
   assert(synced.pvp.code === undefined, "对手那一方不该出现 code");
 });
 
+await check("F01 真实代码导入后保留阵型加成 a（并同步到 affix）", () => {
+  // 真实阵型代码里 `a` 是阵型加成档位、`i` 是保留字段；以前 normalizeSide 只留 ps/sc，
+  // 导入后加成被丢掉（首页显示「无加成」、运行 affix=0）。
+  const raw = { formation: { ps: [{ p: 0, r: 100 }], sc: {}, a: 6, i: 17 }, pvp: { code: "" } };
+  const side2 = side.normalizeSide(raw);
+  assert(side2.formation.a === 6, "formation.a 被丢掉了");
+  assert(side2.formation.i === 17, "formation.i 被丢掉了");
+  assert(side2.affix === 6, "没有按代码的档位初始化 affix");
+  // 编码必须逐字带上 a 与 i（由 pytest 用后端 encode 对照，这里是前置自检）
+  const text = side.formationText(side2.formation);
+  assert(text.indexOf("a6") >= 0 && text.indexOf("i17") >= 0, "紧凑文本里没有 a6/i17：" + text);
+});
+
 // ------------------------------- F01 前后端编码逐字一致（由 pytest 传入真实用例）
 // 后端用 aoqi_client.formation_code.encode 生成期望值；前端必须给出完全相同的字符串，
 // 否则镜像出来的 pvp.code 后端解不开（曾经：数组收尾多一个 `}`、键顺序被打乱 → 400）。

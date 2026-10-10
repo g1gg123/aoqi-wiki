@@ -50,6 +50,8 @@ export const api = {
   presets: () => getJSON("/api/presets"),
   plugins: (kind) => getJSON("/api/plugins?kind=" + q(kind)),
   heroSkills: () => getJSON("/api/hero-skills"),
+  // 当前上阵的合法英雄技候选（后端按 lineup.hero_candidates 从整个图鉴判定，不限 [灵初] 记录）
+  heroCandidates: (params) => getJSON("/api/hero-candidates" + query(params)),
   elementSkills: () => getJSON("/api/element-skills"),
   summon: (owner) => getJSON("/api/summon?owner=" + q(owner)),
   carry: (owner) => getJSON("/api/carry?owner=" + q(owner)),

@@ -86,8 +86,14 @@ export async function renderPvpLeft(container, onDone, opts) {
   // ---------------------------------------------------------------- 阵型加成 0–9
   const cur = sideOf(team);
   body.append(el("div", {}, el("b", {}, "阵型加成（PVP 我方）"),
-    el("select", { onchange: (e) => commit(Object.assign({}, sideOf(team), { affix: Number(e.target.value) }),
-      "阵型加成已保存：" + AFFIXES[Number(e.target.value)]) },
+    el("select", { onchange: (e) => {
+      const level = Number(e.target.value);
+      const side = sideOf(team);
+      // 阵型加成同时写进 formation.a：阵型代码里这一档就是 `a`，不写会出现
+      // 「界面显示有加成、导出的代码却丢了」（浏览器验收第 5 条的反向）。
+      commit(Object.assign({}, side, { affix: level, formation: Object.assign({}, side.formation, { a: level }) }),
+        "阵型加成已保存：" + AFFIXES[level]);
+    } },
       AFFIXES.map((name, i) => el("option", { value: i, selected: Number(cur.affix || 0) === i }, (i === 0 ? "" : i + "、") + name)))));
 
   // ---------------------------------------------------------------- 场景插件

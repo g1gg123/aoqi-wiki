@@ -217,7 +217,8 @@ pvpSide = S.setExtra(pvpSide, "p0", { schemes: [null, { stargod: [{ id: 3, level
 pvpSide.affix = 7;
 pvpSide.scene_plugins_off = ["场景:禁疗"];
 pvpSide.scene_plugins_add = ["场景:加速"];
-pvpSide.pvp = { code: "AQ…LEGEND", instance_choice: { 6855: 4321 } };
+pvpSide.pvp = { code: S.encodeFormation(pvpSide.formation), instance_choice: { 6855: 4321 } };
+const codeBeforeStore = pvpSide.pvp.code;
 const fakeStorage = (() => {
   let box = {};
   return { getItem: (k) => (k in box ? box[k] : null), setItem: (k, v) => { box[k] = String(v); }, removeItem: (k) => { delete box[k]; }, _box: box };
@@ -226,11 +227,16 @@ St._resetForTest(fakeStorage);
 St.setState({ scene: "排位赛", n: 3, left: pvpSide });
 St._resetForTest(fakeStorage);
 const restored = St.sideOf(0);
+// F01：存档恢复时 `pvp.code` 必须镜像 `formation`（可解码且再同步一次结果不变），
+// 而不是原样留一个可能与 formation 不一致的旧代码。
+const codeMirrors = restored.pvp.code === codeBeforeStore
+  && S.encodeFormation(restored.formation) === restored.pvp.code
+  && S.syncPvpCode(restored).pvp.code === restored.pvp.code;
 check("PVP extras 经 localStorage 保存恢复（affix/场景插件/方案/覆盖/实例）",
   restored.affix === 7 && restored.scene_plugins_off[0] === "场景:禁疗" && restored.scene_plugins_add[0] === "场景:加速"
   && restored.extras.p0.schemes[1].stargod[0].id === 3 && restored.extras.p0.scheme === 1
   && restored.extras.p0.panel_override["抵抗之力"] === 0 && restored.pvp.instance_choice["6855"] === 4321
-  && restored.pvp.code === "AQ…LEGEND" && St.getState().scene === "排位赛");
+  && codeMirrors && St.getState().scene === "排位赛");
 check("localStorage 里确实写了这些字段", JSON.parse(fakeStorage._box["aoqi-sim-state"]).left.extras.p0.scheme === 1);
 fakeStorage.setItem("aoqi-sim-state", JSON.stringify({ scene: "精灵试用", n: 5, left: { formation: { ps: [{ p: 0, r: 6855 }] } } }));
 St._resetForTest(fakeStorage);

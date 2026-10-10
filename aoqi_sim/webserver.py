@@ -685,6 +685,81 @@ def _hero_skills(sim, query=None):
     return {"skills": out}
 
 
+def _hero_candidates_for(sim, query):
+    """当前上阵的**合法英雄技候选**（P03 唯一权威口径）：按 `lineup.hero_candidates` 从整个图鉴算。
+
+    前端以前只从 `/api/catalog`（只列 `[灵初]` 记录）推算候选，非灵初授予者
+    （例如 `[神运]苍鹰掠空·阿瑞斯` 5972 授予的 305972）看不到，于是把合法原值误标成「原值无资格」
+    （浏览器验收第 4 条）。这里按与后端校验**同一套规则**给出候选与授予者。
+
+    入参二选一：
+    - `code=<阵型代码>`：PVP 我方按代码解出的站位算（与 `pvp_input` 的校验同源）；
+    - `formation=<JSON>`：试用按请求里的 `formation.ps` 算。
+    返回 `{"list": [{"id", "name", "desc", "granters": [{"slot", "name"}]}],
+          "unqualified": [{"id", "name", "granters"}]}`。
+    """
+    from .lineup import hero_candidates
+
+    src = sim.src()
+    skills = src.get("skills") or {}
+    dictionary = src.get("dictionary") or {}
+    code = _first(query, "code")
+    entries = []
+    if code:
+        decoded = decode(code)
+        entries = [{"p": e["p"], "r": e["r"]} for e in decoded.get("ps") or []
+                   if isinstance(e.get("p"), int) and isinstance(e.get("r"), int)]
+    else:
+        formation = _json_arg(query, "formation", "formation")
+        if not isinstance(formation, dict):
+            raise WebDataError("请给 code（PVP 阵型代码）或 formation（试用阵容 JSON）之一")
+        entries = [{"p": e["p"], "r": e["r"]} for e in formation.get("ps") or []
+                   if isinstance(e, dict) and isinstance(e.get("p"), int) and isinstance(e.get("r"), int)]
+
+    def skill_row(sid, where):
+        item = skills.get(str(sid)) or {}
+        return {"id": int(sid), "name": item.get("name") or "未知", "desc": item.get("desc") or "",
+                "granters": [{"slot": slot, "name": name} for slot, name in sorted(where)]}
+
+    granted, all_skills = hero_candidates(src, entries)
+    out = []
+    for sid, where in sorted(granted.items()):
+        out.append(skill_row(sid, _granter_slots(src, entries, sid, dictionary) or []))
+    unqualified = []
+    for sid, names in sorted(all_skills.items()):
+        if sid in granted:
+            continue
+        item = skills.get(str(sid)) or {}
+        unqualified.append({"id": int(sid), "name": item.get("name") or "未知",
+                            "holders": list(names)})
+    return {"list": out, "unqualified": unqualified,
+            "note": "候选按 lineup.hero_candidates 从整个图鉴判定（不限 [灵初] 记录）"}
+
+
+def _granter_slots(src, entries, sid, dictionary):
+    """某个合法英雄技的授予者（格号 + 名称），与 `hero_candidates` 的判定一致。"""
+    from .jobs import hero_grantor
+    from .lineup import _base_of, _pet_of
+
+    out = []
+    for entry in entries:
+        race = entry.get("r")
+        pet = _pet_of(src, race)
+        base_pet = _pet_of(src, _base_of(src, race))
+        try:
+            skill = int(pet.get("heroSkillNo") or base_pet.get("heroSkillNo") or 0)
+        except (TypeError, ValueError):
+            skill = 0
+        if skill != int(sid):
+            continue
+        job = pet.get("job") or base_pet.get("job")
+        ok, _why = hero_grantor(job, skill, src.get("job_types"))
+        if ok:
+            name = pet.get("orgName") or base_pet.get("orgName") or str(race)
+            out.append((entry.get("p", -1), name))
+    return out
+
+
 def _element_skills(sim):
     """元能技与赋能技选项；modeled=false 表示只建模了一部分。"""
     from .inputs import ELEMENT_EMPOWERMENT_SKILLS, ELEMENT_SKILLS
@@ -1106,6 +1181,34 @@ def _base_of_race(info, race_id):
     return item.get("base") or race_id
 
 
+def _preview_opponent_unit(sim, src, race_id, explicit_uid, payload, plugins, query=None):
+    """按**对手抓包重建的单位**预览（PVP 右阵）：与 `/api/simulate` 的敌方同一套 `lineup_from_opponent`。
+
+    以前 PVP 分支不区分 `team`，右阵也去背包找实例，于是 `GET /api/unit-preview?team=1&scene=排位赛`
+    报 404「实例 xxx 没有被构建出来」，首页右阵的「全阵速度」有 4/6 只算不出来（先手不可信）。
+    返回 (unit, codes, info, warnings)；没有对手消息或该单位不在其中时报中文原因。
+    """
+    from . import lineup as lineup_mod
+
+    # 注意：查询串里的 `uid` 是**对手 UID**（用于取对手消息），不是单位 id；
+    # 要指定具体单位用 `instance_id`（与左阵同一参数名）。
+    opponent = _opponent_of(sim, payload, query)
+    if opponent is None:
+        return None, {}, {}, ["右阵预览需要对手抓包：请带 ?pcap=<文件名>&uid=<对手UID>（先从抓包导入对手）"]
+    _formation, units, progressions, _extra, warnings = lineup_mod.lineup_from_opponent(src, opponent)
+    wanted = int(race_id)
+    picked = [u for u in units if u.get("race_id") == wanted
+              and (explicit_uid is None or u.get("fighter_id") == explicit_uid)]
+    if not picked:
+        return None, {}, {}, list(warnings) + ["右阵预览：对手阵容里没有 raceId %s 的单位" % race_id]
+    unit = picked[0]
+    codes = (progressions or {}).get(unit["uid"]) or {}
+    info = {"panel": unit.get("panel"), "overridden": unit.get("panel"),
+            "panel_source": {}, "override": {}, "scheme_used": None, "unmodeled": [],
+            "warnings": list(warnings)}
+    return unit, codes, info, list(warnings)
+
+
 def _preview_pvp_unit(sim, src, race_id, base_race_id, explicit, key, item, team, slot, plugins):
     """按**真实背包实例**预览（PVP）：与 `/api/simulate` 共用 `from_formation` 的同一条链路。
 
@@ -1139,7 +1242,30 @@ def _preview_pvp_unit(sim, src, race_id, base_race_id, explicit, key, item, team
     return unit, codes, info, list(warnings)
 
 
-def _unit_preview(sim, query, race):
+def _opponent_of(sim, payload, query=None):
+    """从预览请求里取出对手消息（与 `/api/simulate` 同一个 `_opponent_messages` 口径）。
+
+    右阵预览是 GET，所以对手参数既可以从请求体的 `right.pvp` 取，也可以从查询串
+    （`pcap`/`uid`/`port`）取——前端右阵卡片走后者。
+    """
+    pcap = uid = port = None
+    right = payload.get("right") if isinstance(payload, dict) else None
+    right_pvp = (right or {}).get("pvp") if isinstance(right, dict) else None
+    if isinstance(right_pvp, dict):
+        pcap, uid, port = right_pvp.get("pcap"), right_pvp.get("uid"), right_pvp.get("port")
+    if not isinstance(pcap, str) or not pcap:
+        pcap = _first(query or {}, "pcap")
+    if isinstance(uid, bool) or not isinstance(uid, int):
+        uid = _int_arg(query or {}, "uid", "uid")
+    if port is None:
+        port = _int_arg(query or {}, "port", "port")
+    if not isinstance(pcap, str) or not pcap or isinstance(uid, bool) or not isinstance(uid, int):
+        return None
+    found = _opponent_messages(sim, pcap, port)
+    return found.get(uid)
+
+
+def _unit_preview(sim, query, race, payload=None):
     """单位预览：模板 5／背包面板 + 当前养成方案 + 手工覆盖 + 插件（布阵器与精灵设置页用）。
 
     旧调用（只传 race_id）行为不变：模板 5 面板 + 自动装配的养成插件，没有模板 5 → 404。
@@ -1196,10 +1322,25 @@ def _unit_preview(sim, query, race):
     explicit_instance = _int_arg(query, "instance_id", "instance_id")
     template = None
     pvp_unit = None
+    is_opponent_preview = False
     warnings = []
     used_instance_id = None
-    if is_pvp and not is_whiteboard:
-        # PVP：预览必须与运行同源——用**真实背包实例**（与运行同一套选择规则），
+    if is_pvp and not is_whiteboard and team == 1:
+        # PVP 右阵是抓包导入的对手：面板必须从对手记录重建（不能去背包找实例，那会 404）。
+        pvp_unit, codes, info, extra_warnings = _preview_opponent_unit(
+            sim, src, race_id, explicit_instance, payload, plugins, query)
+        if pvp_unit is None:
+            raise NotFound("；".join(extra_warnings) or "右阵预览无法构建单位")
+        unit_info = info
+        units = [pvp_unit]
+        progressions = {pvp_unit["uid"]: codes}
+        info = {pvp_unit["uid"]: info}
+        warnings = list(warnings) + extra_warnings
+        used_instance_id = pvp_unit.get("fighter_id")
+        is_opponent_preview = True
+        template = None
+    elif is_pvp and not is_whiteboard:
+        # PVP 我方：预览必须与运行同源——用**真实背包实例**（与运行同一套选择规则），
         # 不能拿模板 5 面板冒充背包（Codex 验收 F03）。
         pvp_unit, codes, info, extra_warnings = _preview_pvp_unit(
             sim, src, race_id, base_race_id, explicit_instance, key, item, team, slot, plugins)
@@ -1264,7 +1405,7 @@ def _unit_preview(sim, query, race):
     if scheme_used is None and using_fallback and given_scheme and item.get("schemes"):
         # 过渡实现拿不到 lineup 的 scheme_used：按请求里给的方案判断主来源
         scheme_used = item["schemes"][scheme_mod.active_index(item)]
-    base_label = "背包" if is_pvp else "模板5"
+    base_label = "对手抓包" if is_opponent_preview else ("背包" if is_pvp else "模板5")
     if override:
         panel_source = "手工覆盖"
     elif scheme_used:
@@ -1278,7 +1419,7 @@ def _unit_preview(sim, query, race):
         elif scheme_used and overridden.get(field) != base_panel.get(field):
             override_sources[field] = "当前养成"
         else:
-            override_sources[field] = "模板" if base_label == "模板5" else "背包"
+            override_sources[field] = "模板" if base_label == "模板5" else base_label
     initial = unit.get("initial")
     if initial is None:
         from . import lineup as lineup_mod
@@ -1287,7 +1428,8 @@ def _unit_preview(sim, query, race):
     if initial is None:
         unknown["initial"] = "面板生命为 0，无法计算开战状态（白板请提供 whiteboard 面板设置）"
     powers = _roster_powers(sim)
-    roster_power = (powers or {}).get(base_race_id) if scene in PVP_SCENES else None
+    # 对手的战斗力/等级不能用我方背包记录冒充
+    roster_power = None if is_opponent_preview else ((powers or {}).get(base_race_id) if is_pvp else None)
     level = codes.get("level")
     if roster_power and roster_power.get("level") is not None:
         level = roster_power["level"]
@@ -1296,7 +1438,9 @@ def _unit_preview(sim, query, race):
     for field, label in (("power", "战斗力"), ("power_max", "极限战斗力")):
         value = roster_power.get(field) if roster_power else None
         if value is None:
-            if scene not in PVP_SCENES:
+            if is_opponent_preview:
+                unknown[field] = "对手抓包记录里没有%s（不按我方背包或图鉴默认值冒充）" % label
+            elif not is_pvp:
                 unknown[field] = ("当前按模板 5 预览，没有真实%s记录（图鉴里的默认极限战斗力 100 不采用；"
                                   "PVP 场景才会读背包导出）" % label)
             else:
@@ -1745,6 +1889,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _plugin_list(need_sim(), param(query, "kind"))
         if path == "/api/hero-skills":
             return _hero_skills(need_sim(), flat)
+        if path == "/api/hero-candidates":
+            return _hero_candidates_for(need_sim(), flat)
         if path == "/api/element-skills":
             return _element_skills(need_sim())
         if path == "/api/summon":
@@ -1754,7 +1900,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
         if path == "/api/progression":
             return _progression(need_sim(), param(query, "race_id"))
         if path == "/api/unit-preview":
-            return _unit_preview(need_sim(), flat, param(query, "race_id"))
+            # GET 没有请求体：右阵的对手参数从查询串取（pcap/uid/port）
+            return _unit_preview(need_sim(), flat, param(query, "race_id"), None)
         if path == "/api/roster":
             return _roster(need_sim())
         if path == "/api/captures":

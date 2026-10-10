@@ -65,21 +65,39 @@ export async function render(c, params) {
   }
 
   // ------------------------------------------------------------ 英雄技资格（P03）
-  function heroCandidates(side) {
-    const out = [];
-    let missingGroups = 0;
-    for (const e of side.formation.ps.slice().sort((a, b) => a.p - b.p)) {
-      const p = byRace[e.r];
-      if (!p) continue;
-      const g = (p.job_groups || {})["特殊"];
-      if (!Array.isArray(g)) { missingGroups += 1; continue; }   // 后端没给 job_groups 时无法判资格
-      if (!g.includes("超级英雄")) continue;
-      if (!p.hero_skill) continue;
-      const cur = out.find((x) => Number(x.id) === Number(p.hero_skill));
-      if (cur) { cur.granters.push({ slot: e.p, name: p.name }); continue; }   // 按技能 ID 去重
-      out.push({ id: p.hero_skill, granters: [{ slot: e.p, name: p.name }] });
+  // 候选必须来自后端的权威判定（`/api/hero-candidates`，内部就是 `lineup.hero_candidates`，
+  // 从**整个图鉴**算）。以前前端只从 `/api/catalog`（只列 `[灵初]` 记录）推算，非灵初授予者
+  // （例如 `[神运]苍鹰掠空·阿瑞斯` 5972 授予的 305972）看不到，于是把合法原值误标成
+  // 「原值无资格」（浏览器验收第 4 条）。**取不到时是「未知」，不等于「无资格」**。
+  let heroInfo = { key: null, list: [], unqualified: [], loading: false, error: null };
+  const heroKey = (side) => {
+    const pvp = (side && side.pvp) || {};
+    if (isPvp() && typeof pvp.code === "string" && pvp.code) return "code:" + pvp.code;
+    return "formation:" + JSON.stringify((side && side.formation) || {});
+  };
+  async function refreshHero(side) {
+    const key = heroKey(side);
+    if (heroInfo.key === key && (heroInfo.loading || !heroInfo.error)) return heroInfo;
+    heroInfo = { key, list: [], unqualified: [], loading: true, error: null };
+    const params = key.indexOf("code:") === 0
+      ? { code: key.slice(5) }
+      : { formation: JSON.stringify((side && side.formation) || {}) };
+    try {
+      const data = await api.heroCandidates(params);
+      heroInfo = { key, list: data.list || [], unqualified: data.unqualified || [], loading: false, error: null };
+    } catch (err) {
+      heroInfo = { key, list: [], unqualified: [], loading: false, error: (err && err.message) || String(err) };
     }
-    return { list: out, missingGroups: missingGroups > 0 };
+    if (heroKey(sideOf(team)) === key) redraw();
+    return heroInfo;
+  }
+  function heroCandidates(side) {
+    const key = heroKey(side);
+    if (heroInfo.key !== key) {
+      refreshHero(side);                                   // 后台取权威候选，拿到后自动重绘
+      return { list: [], loading: true, error: null };     // 未知 ≠ 无资格
+    }
+    return { list: heroInfo.list, loading: heroInfo.loading, error: heroInfo.error };
   }
 
   // ------------------------------------------------------------ 六套养成方案（P08 前端入口）
@@ -189,7 +207,9 @@ export async function render(c, params) {
     const hero = heroCandidates(side);
     const curHero = S.heroOf(side);
     const heroIds = hero.list.map((x) => x.id);
-    const heroInvalid = !!curHero && !heroIds.some((id) => Number(id) === Number(curHero));
+    // 候选还在取或取失败时是「未知」，不能判成「无资格」（否则非灵初授予者会被误标）
+    const heroKnown = !hero.loading && !hero.error;
+    const heroInvalid = !!curHero && heroKnown && !heroIds.some((id) => Number(id) === Number(curHero));
     const ele = S.elementSkillOf(side) || {};
 
     const heroSelect = el("select", {
@@ -200,15 +220,17 @@ export async function render(c, params) {
     },
       el("option", { value: "" }, "无"),
       hero.list.map((x) => el("option", { value: x.id, selected: Number(curHero) === Number(x.id) },
-        (heroSkills.find((s) => Number(s.id) === Number(x.id)) || {}).name || ("英雄技 " + x.id),
+        x.name || (heroSkills.find((s) => Number(s.id) === Number(x.id)) || {}).name || ("英雄技 " + x.id),
         "（授予者：" + x.granters.map((g) => (g.slot + 1) + " 号格 " + shortName(g.name)).join("、")
         + (x.granters.length > 1 ? " 等 " + x.granters.length + " 只" : "") + "）")),
-      heroInvalid ? keepCurrent(curHero, heroIds, "原值无资格") : null);
+      heroInvalid || (curHero && !heroKnown) ? keepCurrent(curHero, heroIds, "原值无资格") : null);
 
     const heroReason = hero.list.length ? null
-      : el("div", { class: "muted" }, hero.missingGroups
-        ? "当前后端 /api/catalog 未提供 job_groups，无法判定超级英雄资格（英雄技已禁用）。"
-        : "本方上阵主精灵里没有「超级英雄职业成分 + 非零英雄技」的授予者，英雄技不可选。");
+      : el("div", { class: "muted" }, hero.loading
+        ? "正在向后端询问本方的英雄技候选（按整个图鉴判定资格）…"
+        : (hero.error
+          ? "英雄技候选接口不可用（" + hero.error + "），无法判定资格：既不能声称合法，也不按「无资格」处理。"
+          : "本方上阵主精灵里没有「超级英雄职业成分 + 非零英雄技」的授予者，英雄技不可选。"));
     const heroWarn = heroInvalid ? el("div", { class: "sim-warn" },
       "存档/代码里的英雄技 " + curHero + " 不属于当前上阵授予者（原值无资格），可以保留查看，但运行会被后端拒绝；请改选或清空。") : null;
 
@@ -396,17 +418,25 @@ export async function render(c, params) {
     }
   }
 
-  function change(side) {
+  async function change(side) {
     // 英雄技：只在「改之前是合法的、改完不再有授予者」时清除并提示（下阵/替换最后一名授予者）。
     // 导入代码/旧存档里本来就没资格的原值保留下来，界面显示「原值无资格」供修正，不静默删掉。
-    const prevHero = S.heroOf(sideOf(team));
-    const prevOk = !!prevHero && heroCandidates(sideOf(team)).list.some((h) => Number(h.id) === Number(prevHero));
+    // 判定必须用**后端的权威候选**（非灵初授予者也在内），所以先等一下候选刷新。
+    const prevSide = sideOf(team);
+    const prevHero = S.heroOf(prevSide);
+    const prevInfo = heroInfo.key === heroKey(prevSide) ? heroInfo : await refreshHero(prevSide);
+    const prevOk = !!prevHero && !prevInfo.loading && !prevInfo.error
+      && prevInfo.list.some((h) => Number(h.id) === Number(prevHero));
     setSide(team, side);
     const cur = S.heroOf(side);
-    if (cur && prevOk && !heroCandidates(side).list.some((h) => Number(h.id) === Number(cur))) {
-      setSide(team, S.setHero(sideOf(team), null));
-      info("英雄技 " + cur + " 已失效：没有上阵的超级英雄再授予这个技能，已清除该选择。");
+    if (cur && prevOk) {
+      const nextInfo = heroInfo.key === heroKey(side) ? heroInfo : await refreshHero(side);
+      if (!nextInfo.loading && !nextInfo.error && !nextInfo.list.some((h) => Number(h.id) === Number(cur))) {
+        setSide(team, S.setHero(sideOf(team), null));
+        info("英雄技 " + cur + " 已失效：没有上阵的超级英雄再授予这个技能，已清除该选择。");
+      }
     }
+    refreshHero(sideOf(team));       // 阵容变了，候选也要重算
     redraw();
   }
 
@@ -453,9 +483,9 @@ export async function render(c, params) {
         if (target == null) { fail(new Error("先点一个格子（或把精灵拖到格子上）")); return; }
         try {
           const next = S.placeFromLibrary(sideOf(team), target, pet.race_id, { baseOf });
-          setSide(team, next);
-          selected = nextEmpty(next);
-          redraw();
+          // 必须走 change()：库点击也是「替换主精灵」的一种，绕过它就不会触发失效英雄技的清理与提示（F13）
+          change(next);
+          selected = nextEmpty(sideOf(team));
           info("已把 " + shortName(pet.name || pet.race_id) + " 放到 " + (target + 1) + " 号格");
         } catch (err) { fail(err); }
       },

@@ -23,8 +23,11 @@ async function mainSpeed(team, entry, side, sceneName) {
   if (speedCache.has(cacheKey)) return speedCache.get(cacheKey);
   let out;
   try {
-    const preview = await api.unitPreview({ race_id: entry.r, team, slot: entry.p, role: "main",
-      scene: sceneName, extras: JSON.stringify(extra), scheme: schemeIndex });
+    // 右阵是对手：预览要带抓包与 UID（后端按对手记录重建面板），不能去我方背包找实例
+    const opp = (side.pvp && team === 1)
+      ? { pcap: side.pvp.pcap, uid: side.pvp.uid, port: side.pvp.port } : {};
+    const preview = await api.unitPreview(Object.assign({ race_id: entry.r, team, slot: entry.p, role: "main",
+      scene: sceneName, extras: JSON.stringify(extra), scheme: schemeIndex }, opp));
     const panel = preview.overridden || preview.panel || {};
     const value = panel["速度"];
     out = value === null || value === undefined || typeof value !== "number"

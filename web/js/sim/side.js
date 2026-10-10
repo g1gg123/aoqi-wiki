@@ -45,6 +45,10 @@ const compactOf = (value) => {
   return null;
 };
 
+export function formationText(formation) {
+  return compactOf(formation === undefined || formation === null ? {} : formation);
+}
+
 export function encodeFormation(formation) {
   const text = compactOf(formation === undefined || formation === null ? {} : formation);
   if (text === null) return null;
@@ -94,8 +98,16 @@ export function normalizeSide(x) {
     });
   }
   if (isPlain(f.sc)) out.formation.sc = clone(f.sc);
+  // 阵型代码里除 ps/sc 还有阵型加成 `a`（阵型加成档位）与 `i`（忘了含义的保留字段）。
+  // 以前只留 ps/sc，导入真实代码后加成被丢掉：首页显示「无加成」、运行 left_spec.affix=0（浏览器验收第 5 条）。
+  if (Number.isInteger(f.a)) out.formation.a = f.a;
+  if (Number.isInteger(f.i)) out.formation.i = f.i;
   if (isPlain(x.extras)) out.extras = clone(x.extras);
   if (Number.isInteger(x.affix) && x.affix >= 0 && x.affix <= 9) out.affix = x.affix;
+  else if (Number.isInteger(out.formation.a) && out.formation.a >= 0 && out.formation.a <= 9) {
+    // 代码里带了阵型加成而这一方还没单独选过：按代码的档位初始化，之后用户改「加成设置」以 affix 为准
+    out.affix = out.formation.a;
+  }
   for (const k of ["scene_plugins_off", "scene_plugins_add"]) {
     if (Array.isArray(x[k])) out[k] = x[k].filter((v) => typeof v === "string");
   }

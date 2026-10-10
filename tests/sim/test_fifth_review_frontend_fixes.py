@@ -25,7 +25,7 @@ def test_F01_F12_前端行为自检全部通过():
                           cwd=ROOT, capture_output=True, text=True, errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "前端自检失败：\n" + out
-    assert "通过 4/4" in out, out
+    assert "通过 5/5" in out, out
 
 
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node，前端自检无法执行")
@@ -62,7 +62,7 @@ def test_F01_前端阵型代码编码与后端逐字一致():
                           cwd=ROOT, capture_output=True, text=True, errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "前后端编码不一致：\n" + out
-    assert "通过 7/7" in out, out                      # 4 条行为断言 + 3 条编码一致性
+    assert "通过 8/8" in out, out                      # 5 条行为断言 + 3 条编码一致性
 
 
 def _read(rel):
@@ -77,10 +77,15 @@ def test_F13_英雄技下拉在没有候选但有当前值时可用():
 
 
 def test_F13_所有替换与下阵入口都走同一个change():
-    """handleDrop / doRemove 等入口必须经 `change(...)`，才能触发失效英雄技的清理。"""
+    """handleDrop / doRemove / 库点击替换等入口必须经 `change(...)`，才能触发失效英雄技的清理。"""
     src = _read(os.path.join("web", "js", "sim", "editor.js"))
     assert "change(result.side);" in src, "拖拽落点没有走 change()"
     assert "function change(side)" in src and "prevOk" in src, "change() 里的资格清理被删了"
+    # 精灵库点击放入/替换曾经直接 setSide，绕过了资格清理（浏览器验收 F13 复现）
+    start = src.index("onPick: (pet) => {")
+    pick = src[start:src.index("\n      },", start)]
+    assert "change(next)" in pick, "库点击替换没有走 change()"
+    assert "setSide(team, next)" not in pick, "库点击替换还在直接 setSide"
 
 
 def test_F14_加载中不得依赖旧预览快照():
