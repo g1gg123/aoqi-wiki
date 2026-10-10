@@ -21,3 +21,82 @@ export function jobLabel(job) {
   const s = String(job || "");
   return s ? s.split("-").map(oneJob).join("、") : "";
 }
+
+// 界面职业名去掉「物理／魔法」前缀（P04）：内部仍用原 job 编号与攻击类型，不改任何条件引擎
+function oneJobPlain(s) {
+  if (JOB_EXTRA[s]) return JOB_EXTRA[s];
+  return JOB_ROLE[s[1]] ? JOB_ROLE[s[1]] : "职业" + s;
+}
+export function jobLabelPlain(job) {
+  const s = String(job || "");
+  return s ? s.split("-").map(oneJobPlain).join("、") : "";
+}
+// 攻击类型取自 job 十位（2 物理、3 魔法），与展示用的职业名分开
+export function attackKindOf(job) {
+  const s = String(job || "");
+  return JOB_KIND[s[0]] || "";
+}
+
+// ---------------------------------------------------------------- P07 面板分组
+// 面板里的比例项：内部 0.6 = 60%（服务器口径），显示必须乘 100，绝不能把 0.6 显示成 0.6%
+export const PANEL_RATE_KEYS = ["暴击率", "防暴率", "命中率", "闪避率", "破击率", "格挡率"];
+export const PANEL_ATTACK_KEYS = ["超物攻", "超魔攻"];
+export const PANEL_DEFENSE_KEYS = ["超物防", "超魔防"];
+// 强化之力／抵抗之力是定值，单独列出（不是比例）
+export const PANEL_POWER_KEYS = ["强化之力", "抵抗之力"];
+export const OVERRIDE_FIELDS = PANEL_POWER_KEYS.slice();
+// 官方颜色分类在离线缓存里没有直接字段（见 aoqi_sim/scheme.py 顶部证据），一律标「未分类」，不按名字猜红金
+export const UNCLASSIFIED_COLOR = "未分类";
+
+// 比例数值 → 百分数文本；未知返回 null（调用方显示「未知」并给原因）
+export function percentText(value, digits) {
+  if (value === null || value === undefined || typeof value !== "number" || !Number.isFinite(value)) return null;
+  const n = value * 100;
+  const text = Math.abs(n - Math.round(n)) < 1e-9 ? String(Math.round(n)) : n.toFixed(digits == null ? 1 : digits);
+  return text + "%";
+}
+
+// 定值 → 整数文本；未知返回 null
+export function intText(value) {
+  if (value === null || value === undefined || typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.round(value).toLocaleString("zh-CN");
+}
+
+// ---------------------------------------------------------------- P06 覆盖值
+// 覆盖值解析：空输入 = 清除覆盖（不是 0）；只接受有限非负整数；
+// 拒绝布尔、负数、小数、NaN/Infinity、非数字文本。返回 {ok:true,value} 或 {ok:true,clear} 或 {ok:false,reason}
+export function parseOverrideValue(raw) {
+  if (typeof raw === "boolean") return { ok: false, reason: "覆盖值不能是布尔值" };
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return { ok: false, reason: "覆盖值必须是有限数值（不接受 NaN／Infinity）" };
+    if (raw < 0) return { ok: false, reason: "覆盖值不能为负数" };
+    if (!Number.isInteger(raw)) return { ok: false, reason: "强化／抵抗之力是定值，覆盖值应为整数" };
+    if (!Number.isSafeInteger(raw)) return { ok: false, reason: "覆盖值超出可精确表示的范围" };
+    return { ok: true, value: raw };
+  }
+  const text = String(raw === null || raw === undefined ? "" : raw).trim();
+  if (text === "") return { ok: true, clear: true };                 // 空输入表示清除覆盖，不是 0
+  if (!/^\+?\d+$/.test(text)) {
+    if (/^[-+]?\d*\.\d+$/.test(text) || /^[-+]?\d+(\.\d+)?[eE][-+]?\d+$/.test(text)) {
+      return { ok: false, reason: "强化／抵抗之力是定值，覆盖值应为整数（不接受小数）" };
+    }
+    if (text.startsWith("-")) return { ok: false, reason: "覆盖值不能为负数" };
+    return { ok: false, reason: "覆盖值应为非负整数（0 允许；留空表示清除覆盖）" };
+  }
+  const value = Number(text);
+  if (!Number.isFinite(value)) return { ok: false, reason: "覆盖值必须是有限数值" };
+  if (!Number.isSafeInteger(value)) return { ok: false, reason: "覆盖值超出可精确表示的范围" };
+  return { ok: true, value };
+}
+
+// 写入一个覆盖字段：字段名必须在 OVERRIDE_FIELDS 内（错误字段拒绝），返回 {ok, override, cleared?, value?, reason?}
+export function setOverrideField(override, field, raw) {
+  const out = Object.assign({}, override || {});
+  if (!OVERRIDE_FIELDS.includes(field)) {
+    return { ok: false, reason: "面板覆盖只支持 " + OVERRIDE_FIELDS.join("、") + "（收到 " + field + "）", override: out };
+  }
+  const parsed = parseOverrideValue(raw);
+  if (!parsed.ok) return { ok: false, reason: field + "：" + parsed.reason, override: out };
+  if (parsed.clear) delete out[field]; else out[field] = parsed.value;
+  return { ok: true, override: out, cleared: !!parsed.clear, value: parsed.value };
+}

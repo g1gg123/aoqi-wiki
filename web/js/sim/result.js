@@ -3,9 +3,41 @@ import { api } from "../api.js";
 import { el, fmt, pct, shortName, showError } from "../util.js";
 import { mountReplay } from "../replay.js";
 import { AFFIXES, ELEMENTS, WHITEBOARD_RACE } from "./consts.js";
-import { occupantsAt } from "./side.js";
+import { occupantsAt, schemeState } from "./side.js";
 import { requestOf } from "./store.js";
 import { loadCatalog } from "./library.js";
+
+// P09：全阵速度明细（batch.summary.speed，口径与引擎判先手一致）
+function speedNode(sp) {
+  if (!sp) return el("div", { class: "muted" }, "全阵速度：本次运行没有返回 speed 明细（后端未接线或旧运行结果）。");
+  if (!sp.available) {
+    return el("div", { class: "muted" }, "全阵速度：取不到明细（" + (sp.reason || "原因未知") + "）。" + (sp.note || ""));
+  }
+  const teamItem = (team) => (sp.teams || {})[String(team)] || {};
+  const total = (team) => {
+    const item = teamItem(team);
+    return fmt(item.total === null || item.total === undefined ? 0 : item.total) + "（" + ((item.contributors || []).length) + " 只）";
+  };
+  const unknownAll = [].concat(teamItem(0).unknown || [], teamItem(1).unknown || []);
+  const rows = [];
+  for (const team of [0, 1]) {
+    const item = teamItem(team);
+    (item.contributors || []).forEach((c) => rows.push(el("tr", {}, el("td", {}, team ? "右" : "左"),
+      el("td", {}, shortName(c.name || c.uid)), el("td", { class: "num" }, c.slot == null ? "—" : c.slot + 1),
+      el("td", {}, c.relation || "主体"), el("td", { class: "num" }, fmt(c.speed)))));
+    (item.unknown || []).forEach((c) => rows.push(el("tr", {}, el("td", {}, team ? "右" : "左"),
+      el("td", {}, shortName(c.name || c.uid)), el("td", { class: "num" }, c.slot == null ? "—" : c.slot + 1),
+      el("td", {}, c.relation || "主体"), el("td", {}, "未知：" + (c.reason || "缺面板速度")))));
+  }
+  return el("div", { class: "sim-card" },
+    "全阵速度（与先手同一口径，不计契约／召唤精灵、神使、异灵）：左 " + total(0) + "　右 " + total(1)
+      + "　先手：" + (sp.first_team === 0 ? "左" : sp.first_team === 1 ? "右" : "—（未判定）"),
+    unknownAll.length ? el("span", { class: "sim-warn" }, "　未知贡献 " + unknownAll.length + " 只：不能据此宣称确定先手") : null,
+    el("details", {}, el("summary", {}, "贡献明细（取自第 " + ((sp.sample_i == null ? 0 : sp.sample_i) + 1) + " 场，" + (sp.phase || "—") + "）"),
+      el("table", {}, el("tr", {}, ["阵营", "单位", "格号", "关系", "速度"].map((h) => el("th", {}, h))), rows),
+      el("div", { class: "muted" }, sp.note || ""),
+      el("div", { class: "muted" }, "口径来源：" + (sp.basis || "—"))));
+}
 
 async function experimentText(req, seed) {
   const names = Object.fromEntries((await loadCatalog()).map((p) => [p.race_id, shortName(p.name)]));
@@ -22,6 +54,16 @@ async function experimentText(req, seed) {
           line += "　生命 " + fmt(w["生命"]) + "，物攻 " + fmt(w["超物攻"]) + "，魔攻 " + fmt(w["超魔攻"]) + "，物防 " + fmt(w["超物防"]) + "，魔防 " + fmt(w["超魔防"])
             + "，" + (ELEMENTS[w.element] || "神无极") + "，" + (w.attack_kind === "物" ? "物理" : "魔法");
         }
+        // 自定义养成方案与手工覆盖必须写进实验单，否则重跑复现不了（V17）
+        const st = schemeState(side, o.key);
+        if (st.schemes[st.index]) {
+          line += "　方案" + (st.index + 1) + "「" + st.names[st.index] + "」=" + JSON.stringify(st.schemes[st.index]);
+        }
+        const override = extra.panel_override || {};
+        const overrideKeys = Object.keys(override);
+        if (overrideKeys.length) line += "　手工覆盖 " + overrideKeys.map((k) => k + "=" + override[k]).join("、");
+        const saved = st.schemes.map((s, i) => (s && i !== st.index ? i + 1 : null)).filter(Boolean);
+        if (saved.length) line += "　（另有已保存方案：" + saved.join("、") + "）";
         if ((extra.plugins_add || []).length) line += "　加插件 " + extra.plugins_add.join("、");
         if ((extra.plugins_remove || []).length) line += "　去插件 " + extra.plugins_remove.join("、");
         lines.push(line);
@@ -32,7 +74,7 @@ async function experimentText(req, seed) {
       + "　元能技 " + (((sc.ts || {}).s || [])[0] ? sc.ts.s[0].i + "（目标 " + (sc.ts.s[0].s[0].p + 1) + " 号格）" : "无"));
     if (side.scene_plugins_off.length) lines.push("  关闭场景插件：" + side.scene_plugins_off.join("、"));
     if (side.scene_plugins_add.length) lines.push("  追加场景插件：" + side.scene_plugins_add.join("、"));
-    try { lines.push("  阵型代码：" + (await api.encodeCode(side.formation)).code + "（待游戏验证）"); }
+    try { lines.push("  阵型代码：" + (await api.encodeCode(side.formation)).code + "（待游戏验证；不含自定义养成方案与手工覆盖）"); }
     catch (e) { lines.push("  阵型代码：无法导出"); }
   }
   return lines.join("\n");
@@ -51,6 +93,7 @@ export async function render(c, params) {
       "场景 " + data.scene + "　共 " + data.n + " 场　种子 " + data.seed + "　左胜 " + s.wins[0] + "（" + pct(s.wins[0], n) + "）　右胜 " + s.wins[1]
         + "（" + pct(s.wins[1], n) + "）　平均回合 " + fmt(s.avg_rounds) + "　平均存活 " + (s.avg_alive || []).map(fmt).join(" : ")
         + (s.failed ? "　失败 " + s.failed + " 场" : "")));
+    c.append(speedNode(s.speed));
     if (s.unsupported_total > 0) {
       c.append(el("details", { class: "sim-warn" }, el("summary", {}, "有 " + s.unsupported_total + " 处「不支持」的机制，结果可能失真（点开查看）"),
         el("ul", {}, Object.entries(s.unsupported_by_unit).map(([k, v]) => el("li", {}, k + "：" + v + " 次")))));

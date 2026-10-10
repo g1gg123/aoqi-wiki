@@ -9,8 +9,9 @@ import logging
 import re
 
 from aoqi_client.avm import evaluate_cinit
-from aoqi_client.extract import (_classes, create_param_names, extract_pets, extract_restraint,
-                                 extract_skill_desc, extract_skill_execute, extract_skills)
+from aoqi_client.extract import (_classes, create_param_names, extract_carry_rows, extract_job_types,
+                                 extract_pets, extract_restraint, extract_skill_desc, extract_skill_execute,
+                                 extract_skills)
 from aoqi_client.lingchu import clean_desc
 from aoqi_client.panel import (PanelError, compute_panel, panel_from_codes, parse_base_stats,
                                progression_props, sacred_plans, sacred_props, template_codes, template_key)
@@ -93,6 +94,13 @@ def _arena_adjust_sources(files):
         return []
 
 
+def carry_from_rows(carry_rows, dictionary):
+    """CarryConfigXML 行 + 图鉴 → `src["carry"]`（规格 2026-10-09 第三节）；没有表时返回 None。"""
+    from .carry import build_carry
+
+    return build_carry(carry_rows, dictionary)
+
+
 def load_sources(files, provenance=None):
     """files 为 resources.fetch_all(keys=KEYS) 的结果（或同结构的离线字典）。
 
@@ -115,12 +123,27 @@ def load_sources(files, provenance=None):
     skill_execute = _optional_table(files, "battleconfig", extract_skill_execute,
                                     "技能执行返回码表 SkillExecuteXML", execute_notes)
     skills = extract_skills(files["battleconfig"])
+    job_notes, carry_notes = [], []
+    job_types = _optional_table(files, "battleconfig", extract_job_types,
+                                "官方职业表 JobTypeConfigXML", job_notes)
+    carry_rows = _optional_table(files, "battleconfig", extract_carry_rows,
+                                 "官方携带关系表 CarryConfigXML", carry_notes)
     tables = [
         provenance_mod.table_record("PetDictionaryDataItem", "已提取",
                                     resource_key="petdictionarydata+petdictionarydataupdate",
                                     rows=len(dictionary)),
         provenance_mod.table_record("SkillConfigSimple*.MAP", "已提取",
                                     resource_key="battleconfig", rows=len(skills)),
+        provenance_mod.table_record("JobTypeConfigXML", job_notes[0]["status"] if job_notes
+                                    else "未读取", symbol="mmo.battleconfig.data.JobTypeConfigXML__xmlClass",
+                                    resource_key="battleconfig",
+                                    rows=(job_notes[0].get("rows") if job_notes else None),
+                                    note=(job_notes[0].get("reason") if job_notes else None)),
+        provenance_mod.table_record("CarryConfigXML", carry_notes[0]["status"] if carry_notes
+                                    else "未读取", symbol="mmo.battleconfig.data.CarryConfigXML__xmlClass",
+                                    resource_key="battleconfig",
+                                    rows=(carry_notes[0].get("rows") if carry_notes else None),
+                                    note=(carry_notes[0].get("reason") if carry_notes else None)),
         provenance_mod.table_record("SkillDescConfigXML", class_notes[0]["status"] if class_notes
                                     else "未读取", symbol="mmo.battleconfig.data.SkillDescConfigXML__xmlClass",
                                     resource_key="battleconfig",
@@ -136,9 +159,23 @@ def load_sources(files, provenance=None):
     if provenance is not None:
         snapshot = dict(provenance)
         snapshot["tables"] = list(snapshot.get("tables") or []) + tables
+    dictionary_by_id = {str(p.get("raceId") or k): p for k, p in dictionary.items()}
+    try:
+        from aoqi_client.summon import build_atlas, load_power_coeffs
+
+        summon_atlas = build_atlas(load_power_coeffs(files["petdataservice"]), dictionary_by_id)
+    except Exception as exc:                                   # noqa: BLE001 - 召唤表是可选来源
+        _LOG.warning("召唤契约表 SummonConfig.POWER_COEFFS 解析失败，契约合法性检查将跳过：%s", exc)
+        summon_atlas = None
     return {
-        "dictionary": {str(p.get("raceId") or k): p for k, p in dictionary.items()},
+        "dictionary": dictionary_by_id,
         "skills": skills,
+        # 官方职业表（JobTypeConfigXML）：职业名称与物魔类型的唯一来源；缺表时为 None
+        "job_types": job_types,
+        # 官方携带关系（CarryConfigXML，规格 2026-10-09 第三节）；缺表时为 None（表示「无法确认」）
+        "carry": carry_from_rows(carry_rows, dictionary_by_id),
+        # 召唤契约表 SummonConfig.POWER_COEFFS（{summoners: {主人本体: {契约本体: 系数}}}）
+        "summon_coeffs": summon_atlas,
         "restraint": extract_restraint(files["battleconfig"]),
         # 官方技能分类（SkillDescConfigXML 六字段）；缺表时为 None，调用方回退旧启发式并记来源
         "skill_class": skill_class,

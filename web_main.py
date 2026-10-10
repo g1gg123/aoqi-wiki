@@ -19,6 +19,8 @@ def main(argv=None):
     p.add_argument("--root", default=None, help="数据根目录，默认是程序目录下的 output")
     p.add_argument("--port-game", type=int, default=8001, help="解析抓包时的游戏服务器端口，默认 8001")
     p.add_argument("--cache", default=None, help="官方资源缓存目录，默认程序目录下的 cache")
+    p.add_argument("--roster-dir", default=None, help="只读资产目录（含 output/roster.json），默认程序目录")
+    p.add_argument("--capture-dir", default=None, help="只读抓包目录（含 capture/），默认程序目录")
     a = p.parse_args(argv)
     root = a.root if a.root is not None else os.path.join(PROGRAM_DIR, "output")
     root = root if os.path.isabs(root) else os.path.join(PROGRAM_DIR, root)
@@ -27,7 +29,11 @@ def main(argv=None):
         return 1
     cache = a.cache if a.cache is not None else os.path.join(PROGRAM_DIR, "cache")
     cache = cache if os.path.isabs(cache) else os.path.join(PROGRAM_DIR, cache)
-    sim = SimContext(PROGRAM_DIR, cache, a.port_game)
+    roster_dir = a.roster_dir if a.roster_dir is not None else PROGRAM_DIR
+    roster_dir = roster_dir if os.path.isabs(roster_dir) else os.path.join(PROGRAM_DIR, roster_dir)
+    capture_dir = a.capture_dir if a.capture_dir is not None else PROGRAM_DIR
+    capture_dir = capture_dir if os.path.isabs(capture_dir) else os.path.join(PROGRAM_DIR, capture_dir)
+    sim = SimContext(PROGRAM_DIR, cache, a.port_game, roster_dir=roster_dir, capture_dir=capture_dir)
     try:
         server = make_server(root, a.port, os.path.join(PROGRAM_DIR, "web"), PROGRAM_DIR, sim=sim)
     except OSError as e:

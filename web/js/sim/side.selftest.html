@@ -1,46 +1,283 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Side 自检</title>
+<style>
+  body { font: 13px/1.5 "Microsoft YaHei", system-ui, sans-serif; margin: 12px; }
+  #summary { font-size: 16px; font-weight: 600; padding: 8px 10px; border: 1px solid #ccc; margin-bottom: 8px; }
+  #summary.ok { background: #e3f4e6; border-color: #3fa34d; }
+  #summary.bad { background: #fbe1df; border-color: #dc2626; }
+  #out { white-space: pre-wrap; }
+  .fail { color: #dc2626; font-weight: 600; }
+</style>
+<div id="summary">运行中…</div>
 <pre id="out"></pre>
 <script type="module">
 import * as S from "./side.js";
+import * as St from "./store.js";
+import * as L from "./library.js";
+
 const out = [];
-const check = (name, ok) => out.push((ok ? "通过 " : "失败 ") + name);
+const failed = [];
+const check = (name, ok) => { out.push((ok ? "通过 " : "失败 ") + name); if (!ok) failed.push(name); };
 const throws = (fn) => { try { fn(); return false; } catch (e) { return true; } };
-let s = S.emptySide();
-s = S.placeMain(s, 0, 6855);
-s = S.placeMain(s, 1, 7355);
-check("放主精灵", S.occupantsAt(s, 0)[0].race === 6855 && s.formation.ps.length === 2);
-s = S.setLink(s, 0, 7272, "契约", 8);
-check("契约占自己的格子", S.occupantsAt(s, 8)[0].role === "link" && s.formation.ps[0].a.p === 8 && !("ar" in s.formation.ps[0]));
-check("契约格不能再放主精灵", throws(() => S.placeMain(s, 8, 6982)));
-check("契约格不能当别人的契约格", throws(() => S.setLink(s, 1, 6982, "召唤", 8)));
-s = S.setLink(s, 1, 7573, "神使", 5);
-check("神使强制同格", s.formation.ps[1].a.p === 1 && s.formation.ps[1].ar === 2);
-s = S.setExtra(s, "a8", { plugins_add: ["星神:诛敌不息"] });
-s = S.removeAt(s, 0);
-check("删主精灵连带删契约与 extras", S.occupantsAt(s, 8).length === 0 && !("a8" in s.extras) && s.formation.ps.length === 1);
-s = S.placeMain(s, 4, 166645);
-s = S.setExtra(s, "p4", { whiteboard: { "生命": 10000000 } });
-s = S.placeMain(s, 4, 6982);
-check("替换主精灵清掉旧 extras", !("p4" in s.extras) && S.occupantsAt(s, 4)[0].race === 6982);
-s = S.togglePlugin(s, "p4", "星神:x", "add");
-s = S.togglePlugin(s, "p4", "星神:x", "remove");
-check("增减插件互斥", s.extras.p4.plugins_remove.includes("星神:x") && !(s.extras.p4.plugins_add || []).includes("星神:x"));
-s = S.setHero(s, 306486); s = S.setPsychic(s, 806477); s = S.setElementSkill(s, 506496, 4);
-check("英雄技/通灵技/元能技", S.heroOf(s) === 306486 && S.psychicOf(s) === 806477
-  && S.elementSkillOf(s).targetSlot === 4 && s.formation.sc.ts.s[0].i === 506496);
-s = S.setHero(s, null);
-check("清英雄技", S.heroOf(s) === null && !("h" in s.formation.sc));
-check("格子换算 我方", S.gridSlot(0, 0, 2) === 0 && S.gridSlot(0, 2, 0) === 8);
-check("格子换算 敌方", S.gridSlot(1, 0, 0) === 0 && S.gridSlot(1, 2, 2) === 8);
-let big = S.emptySide();
-for (let i = 0; i < 7; i++) big = S.placeMain(big, i, 6982);
-check("人数超限", S.lineupErrors(big, "6+1").length === 1 && S.lineupErrors(big, null).length === 0);
-let wb = S.placeMain(S.placeMain(S.emptySide(), 0, 166645), 1, 166645);
-check("白板最多 1 只", S.lineupErrors(wb, null).some((e) => e.includes("白板")));
-check("不改入参", S.emptySide().formation.ps.length === 0 && S.placeMain(S.emptySide(), 0, 1) !== null);
-check("规范化坏数据", S.normalizeSide({ formation: "坏", extras: [], affix: "x" }).formation.ps.length === 0
-  && S.normalizeSide(null).affix === 0);
-document.getElementById("out").textContent = out.join("\n");
+const errText = (fn) => { try { fn(); return ""; } catch (e) { return String(e.message || e); } };
+const snap = (x) => JSON.stringify(x);
+// 原子性：操作抛错后入参必须一字不变
+const atomic = (name, side, fn, expectText) => {
+  const before = snap(side);
+  let text = "";
+  try { fn(); } catch (e) { text = String(e.message || e); }
+  check(name + "（拒绝且状态不变）", text.includes(expectText) && snap(side) === before);
+};
+
+/* ---------------------------------------------------------- A. 旧存档迁移与规范化 */
+check("空/坏输入的默认值", S.normalizeSide(null).affix === 0 && S.normalizeSide("坏").formation.ps.length === 0);
+const oldSave = {
+  formation: { ps: [{ p: 0, r: 6855 }, { p: 1, r: 7355, a: { p: 1, r: 7573 }, ar: 2 }], sc: { h: { i: 306486 } } },
+  extras: { p0: { whiteboard: { "生命": 10000000 }, plugins_add: ["星神:x"] } },
+  affix: 3, scene_plugins_off: ["场景:x"], scene_plugins_add: [],
+};
+const migrated = S.normalizeSide(oldSave);
+check("旧存档缺新字段按旧版本默认（无自定义方案、序号 0、方案名默认）",
+  S.schemeState(migrated, "p0").schemes.every((x) => x === null) && S.schemeState(migrated, "p0").index === 0
+  && S.schemeState(migrated, "p0").names[0] === "方案1");
+check("旧存档既有字段照常保留", migrated.extras.p0.whiteboard["生命"] === 10000000
+  && migrated.extras.p0.plugins_add[0] === "星神:x" && migrated.affix === 3 && migrated.scene_plugins_off[0] === "场景:x"
+  && migrated.formation.ps[1].ar === 2);
+const unknownTop = S.normalizeSide(Object.assign({ 未来字段: { a: 1 }, 另一字段: [1, 2] }, oldSave));
+check("未知顶层字段原样保留", unknownTop["未来字段"].a === 1 && unknownTop["另一字段"].length === 2);
+const unknownExtra = S.normalizeSide({ extras: { p3: { 未来键: 1, panel_override: { "强化之力": 10 } } } });
+check("extras 里的未知字段保留", unknownExtra.extras.p3["未来键"] === 1 && unknownExtra.extras.p3.panel_override["强化之力"] === 10);
+const dirty = S.normalizeSide({ formation: { ps: [{ p: 99, r: 1 }, { p: 2, r: 6855 }, "坏"], sc: 5 }, affix: 99, scene_plugins_off: ["a", 3] });
+check("坏数据只过滤非法项、不炸掉整份存档", dirty.formation.ps.length === 1 && dirty.affix === 0 && dirty.scene_plugins_off.length === 1);
+const orphan = S.normalizeSide({ formation: { ps: [{ p: 0, r: 6855 }] }, extras: { p5: { plugins: ["x"] } } });
+check("残留 extras 有可见诊断", S.diagnoseSide(orphan).some((m) => m.includes("p5")));
+check("神使不同格的记录有诊断", S.diagnoseSide({ formation: { ps: [{ p: 0, r: 1, a: { p: 4, r: 2 }, ar: 2 }] } }).some((m) => m.includes("神使")));
+
+/* ---------------------------------------------------------- B. 按本体去重（皮肤/多实例） */
+const baseOf = S.baseOfMap([
+  { race_id: 6855, base_race_id: 6855 }, { race_id: 7001, base_race_id: 6855 },     // 皮肤
+  { race_id: 166645, base_race_id: 166645 }, { race_id: 7272, base_race_id: 7272 },
+  { race_id: 7573, base_race_id: 7573 }, { race_id: 7355, base_race_id: 7355 },
+]);
+check("本体映射把皮肤归到本体", baseOf(7001) === 6855 && baseOf(6855) === 6855 && baseOf(999999) === 999999);
+let dup = S.placeMain(S.emptySide(), 0, 6855);
+check("同本体同 race 再放另一格：命中重复并在提示里给出格号",
+  errText(() => S.placeFromLibrary(dup, 3, 6855, { baseOf })).includes("已在 1 号格"));
+check("同本体不同皮肤也算重复",
+  errText(() => S.placeFromLibrary(dup, 3, 7001, { baseOf })).includes("已在 1 号格"));
+check("替换自身不算重复", S.occupantsAt(S.placeFromLibrary(dup, 0, 7001, { baseOf }), 0)[0].race === 7001);
+let skinDup = S.placeMain(S.emptySide(), 0, 6855);
+skinDup = S.placeMain(skinDup, 2, 7001);
+check("多皮肤同时上阵被诊断为重复本体", S.duplicatesIn(skinDup, baseOf).length === 1
+  && S.lineupErrors(skinDup, null, { baseOf }).some((m) => m.includes("重复")));
+let linkDup = S.placeMain(S.emptySide(), 0, 7355);
+linkDup = S.setLink(linkDup, 0, 6855, "契约", 4);
+check("主精灵与契约兽同本体：阻止", errText(() => S.placeFromLibrary(linkDup, 8, 6855, { baseOf })).includes("重复")
+  || errText(() => S.placeFromLibrary(linkDup, 8, 6855, { baseOf })).includes("已在"));
+check("神使与主人同本体：阻止", errText(() => S.setLink(linkDup, 0, 7355, "神使", 0, { baseOf })).includes("已在 1 号格"));
+const otherSide = S.placeMain(S.emptySide(), 0, 6855);
+check("双方可各上一只同本体", otherSide.formation.ps.length === 1 && dup.formation.ps.length === 1);
+const whiteOne = S.placeMain(S.emptySide(), 0, 166645);
+check("第二只白板精英非法（重复 + 白板两条校验）",
+  errText(() => S.placeFromLibrary(whiteOne, 1, 166645, { baseOf: (r) => r })).includes("已在 1 号格")
+  && S.lineupErrors(S.placeMain(whiteOne, 1, 166645), null).some((m) => m.includes("白板")));
+
+/* ---------------------------------------------------------- C. 拖拽移动/交换/原子性 */
+function fixture() {
+  let s = S.emptySide();
+  s = S.placeMain(s, 0, 6855);
+  s = S.placeMain(s, 4, 7355);
+  s = S.setLink(s, 0, 7272, "契约", 8);                     // 独立占格的契约兽（主人 0 号格）
+  s = S.setLink(s, 4, 7573, "神使", 4);                     // 神使与主人同格
+  s = S.setExtra(s, "p0", {
+    whiteboard: { "生命": 10000000 }, panel_override: { "强化之力": 12 }, plugins: ["星神:a"],
+    schemes: [{ stargod: [{ id: 1, level: 8 }] }, null, null, null, null, null], scheme: 1, scheme_names: ["快攻", "肉盾"],
+  });
+  s = S.setExtra(s, "a8", { plugins_add: ["星神:契约"] });
+  s = S.setExtra(s, "a4", { plugins_add: ["星神:神使"] });
+  s = S.setElementSkill(s, 506496, 0);
+  s = S.setInstanceChoice(s, 6855, 12345, (r) => r);
+  return s;
+}
+const fx = fixture();
+const moved = S.moveMain(fx, 0, 5);
+check("移动：本体 extras（白板/覆盖/插件/六方案）跟着走",
+  moved.extras.p5 && moved.extras.p5.schemes[0].stargod[0].id === 1 && moved.extras.p5.scheme === 1
+  && moved.extras.p5.scheme_names[0] === "快攻" && moved.extras.p5.panel_override["强化之力"] === 12
+  && moved.extras.p5.plugins[0] === "星神:a" && !moved.extras.p0);
+const movedServant = S.moveMain(fx, 4, 6);
+check("移动：同格神使及其 aN extras 跟着换格号",
+  S.occupantsAt(movedServant, 6).some((o) => o.kind === "神使" && o.race === 7573) && movedServant.extras.a6
+  && !movedServant.extras.a4 && !S.occupantsAt(movedServant, 4).length);
+check("移动：独立占格的契约兽保持原格，主人引用改成新格",
+  moved.formation.ps.find((e) => e.a && e.a.p === 8).p === 5 && moved.extras.a8
+  && S.occupantsAt(moved, 8)[0].ownerSlot === 5);
+check("移动：元能技目标格跟着改", S.elementSkillOf(moved).targetSlot === 5);
+check("移动：PVP 实例选择按本体保持", S.instanceChoiceOf(moved, 6855, (r) => r) === 12345);
+check("移动：入参不被修改", fx.formation.ps.find((e) => e.p === 0) && S.elementSkillOf(fx).targetSlot === 0);
+check("拖到原格无变化", snap(S.moveMain(fx, 0, 0)) === snap(fx));
+atomic("移动目标格已有主精灵", fx, () => S.moveMain(fx, 0, 4), "已有主精灵");
+atomic("移动目标格被契约兽占着", fx, () => S.moveMain(fx, 4, 8), "占的格");
+atomic("移动不存在的格", fx, () => S.moveMain(fx, 3, 6), "没有主精灵");
+const swapped = S.swapMain(fx, 0, 4);
+check("交换：两个本体换格，各自 extras 跟着主人",
+  swapped.formation.ps.find((e) => e.p === 4).r === 6855 && swapped.formation.ps.find((e) => e.p === 0).r === 7355
+  && swapped.extras.p4.whiteboard["生命"] === 10000000 && !swapped.extras.p0);
+check("交换：神使跟各自的主人走", swapped.formation.ps.find((e) => e.p === 0).a.r === 7573
+  && swapped.extras.a0 && !swapped.extras.a4);
+check("交换：契约兽主人引用互换", swapped.formation.ps.find((e) => e.a && e.a.p === 8).p === 4);
+check("交换：元能技目标格 a↔b 互换", S.elementSkillOf(swapped).targetSlot === 4);
+atomic("交换需要两格都有主精灵", fx, () => S.swapMain(fx, 0, 2), "都有主精灵");
+check("swapLink 明确拒绝", errText(() => S.swapLink(fx, 0, 8)).includes("不支持交换"));
+const linkMoved = S.moveLink(fx, 8, 6);
+check("独立契约拖到空格：保持主人与养成", linkMoved.formation.ps.find((e) => e.a && e.a.p === 6).p === 0
+  && linkMoved.extras.a6.plugins_add[0] === "星神:契约" && !linkMoved.extras.a8);
+check("独立契约拖到空格：位置引用跟着改", S.elementSkillOf(S.moveLink(S.setElementSkill(fx, 506496, 8), 8, 6)).targetSlot === 6);
+atomic("契约拖到已有主精灵格", fx, () => S.moveLink(fx, 8, 0), "已有主精灵");
+atomic("神使不能单独拖", fx, () => S.moveLink(fx, 4, 8), "神使与主人同格");
+atomic("库精灵放到契约兽占的格", fx, () => S.placeFromLibrary(fx, 8, 6982), "契约/召唤精灵占的格");
+check("extraKeysOf：主精灵+同格神使两个键", S.extraKeysOf(fx, 4).join(",") === "p4,a4"
+  && S.extraKeysOf(fx, 8).join(",") === "a8" && S.extraKeysOf(fx, 0).join(",") === "p0");
+const removed = S.removeAt(fx, 0);
+check("下阵：连带契约兽、extras、位置引用一起清", !removed.extras.p0 && !removed.extras.a8
+  && !S.occupantsAt(removed, 8).length && S.elementSkillOf(removed) === null);
+check("下阵只删目标格，不动别人", removed.extras.a4 && S.occupantsAt(removed, 4).length === 2);
+
+/* ---------------------------------------------------------- D. 职业三组多选与组合筛选 */
+const defs = L.normalizeGroups({
+  基础: [{ key: "神速", codes: [21, 31] }, { key: "神攻", codes: [22, 32] }, { key: "神平衡", codes: [23, 33] }, { key: "神盾", codes: [24, 34] }],
+  特殊: [{ key: "赋能师", codes: [17, 18] }, { key: "元素师", codes: [19, 20] }, { key: "神召唤师", codes: [26, 36] },
+    { key: "通灵师", codes: [28, 38] }, { key: "超级英雄", codes: [29, 39] }, { key: "天觉者", codes: [40] }, { key: "幻元师", codes: [19, 20] }],
+  双职: [{ key: "元素英雄", codes: [19, 29] }, { key: "元素召唤", codes: [19, 26] }],
+});
+check("groups 解析出三组选项", defs.基础.length === 4 && defs.特殊.length === 7 && defs.双职.length === 2);
+const pets = [
+  { race_id: 1, name: "[灵初]甲", element: "21", job_groups: { 基础: ["神速"], 特殊: [], 双职: [] } },
+  { race_id: 2, name: "[灵初]乙", element: "22", job_groups: { 基础: ["神攻"], 特殊: ["通灵师"], 双职: [] } },
+  { race_id: 3, name: "[灵初]丙", element: "23", job_groups: { 基础: ["神平衡"], 特殊: ["神召唤师", "元素师"], 双职: [] } },
+  { race_id: 4, name: "[灵初]丁", element: "24", job_groups: { 基础: ["神盾"], 特殊: ["超级英雄"], 双职: ["元素英雄"] } },
+  { race_id: 5, name: "[灵初]戊", element: "23", job_groups: { 基础: ["神攻"], 特殊: ["元素师"], 双职: [] } },
+];
+const pick = (sel) => L.filterPets(pets, Object.assign(L.emptyFilter(), sel), defs).map((p) => p.race_id);
+check("同组取或（神速 或 神攻）", pick({ base: ["神速", "神攻"] }).join(",") === "1,2,5");
+check("跨组取且（神攻 且 通灵师）", pick({ base: ["神攻"], special: ["通灵师"] }).join(",") === "2");
+check("空组不限制", pick({ base: ["神平衡"] }).join(",") === "3" && pick({}).length === 5);
+check("双职按两种成分同时具备（元素英雄不命中只有元素师的）",
+  pick({ dual: ["元素英雄"] }).join(",") === "4" && pick({ dual: ["元素召唤"] }).length === 0);
+check("属性与搜索也取且", pick({ base: ["神攻"], element: "22", text: "乙" }).join(",") === "2"
+  && pick({ base: ["神攻"], element: "23" }).join(",") === "5");
+check("条件概览文本", L.conditionText({ base: ["神速", "神攻"], special: ["通灵师"] }, defs) === "（神速 或 神攻） 且 通灵师"
+  && L.conditionText(L.emptyFilter(), defs) === "不限");
+check("条件计数与清空", L.filterCount({ base: ["神速"], element: "21", text: "甲" }) === 3
+  && L.filterCount(L.emptyFilter()) === 0);
+check("后端缺 groups 时从 job_groups 反推选项", L.hasGroups(L.groupsFromPets(pets))
+  && L.groupsFromPets(pets).特殊.some((d) => d.key === "超级英雄"));
+check("UI 职业名去掉物魔前缀", L.uiJobLabel("29") === "超级英雄" && L.uiJobLabel("31") === "神速");
+const fakePets = [{ race_id: 9, job: "38-32", job_codes: [38, 32] }];
+const approx = L.filterPets(fakePets, { base: ["神攻"], special: ["通灵师"], dual: [] }, defs);
+check("缺 job_groups 时按 groups 编号近似匹配", approx.length === 1);
+
+/* ---------------------------------------------------------- E. 六套方案隔离与复制 */
+let sc = S.emptySide();
+sc = S.placeMain(sc, 0, 6855);
+check("方案默认 6 套、序号 0、默认名 方案1–6", S.schemeState(sc, "p0").schemes.length === 6
+  && S.schemeState(sc, "p0").names[5] === "方案6" && S.schemeState(sc, "p0").index === 0);
+sc = S.writeScheme(sc, "p0", 0, { stargod: [{ id: 11, level: 8 }] });
+sc = S.writeScheme(sc, "p0", 1, { stargod: [{ id: 22, level: 6 }], astrolabe: [[{ id: 350, lit: true }]] });
+check("方案之间互相隔离", S.schemeState(sc, "p0").schemes[0].stargod[0].id === 11
+  && S.schemeState(sc, "p0").schemes[1].stargod[0].id === 22);
+const edited = S.setExtra(sc, "p0", { schemes: S.schemeState(sc, "p0").schemes.map((x, i) => (i === 1 ? { stargod: [{ id: 99, level: 1 }] } : x)) });
+check("改一套不影响另一套", S.schemeState(edited, "p0").schemes[0].stargod[0].id === 11);
+const copied = S.copyScheme(sc, "p0", 0, 2);
+check("复制方案并切到目标方案", S.schemeState(copied, "p0").schemes[2].stargod[0].id === 11
+  && S.schemeState(copied, "p0").index === 2 && S.activeScheme(copied, "p0").stargod[0].id === 11);
+check("复制后修改副本不影响来源", S.schemeState(S.writeScheme(copied, "p0", 2, { stargod: [{ id: 77, level: 2 }] }), "p0").schemes[0].stargod[0].id === 11);
+check("复制空方案报错", throws(() => S.copyScheme(sc, "p0", 4, 5)) && errText(() => S.copyScheme(sc, "p0", 4, 5)).includes("空的"));
+check("复制到自己报错", throws(() => S.copyScheme(sc, "p0", 0, 0)));
+const renamed = S.renameScheme(sc, "p0", 1, "  肉盾流  ");
+sc = renamed;
+check("重命名方案（去首尾空格）", S.schemeState(sc, "p0").names[1] === "肉盾流");
+check("重命名清空回默认名", S.schemeState(S.renameScheme(sc, "p0", 1, "  "), "p0").names[1] === "方案2");
+check("切换方案立即生效（activeScheme 跟随）", S.activeScheme(S.setSchemeIndex(sc, "p0", 1), "p0").stargod[0].id === 22);
+check("清空方案回到「沿用基础来源」", S.activeScheme(S.clearScheme(sc, "p0", 0), "p0") === null);
+check("方案序号越界报错", throws(() => S.setSchemeIndex(sc, "p0", 6)) && throws(() => S.setSchemeIndex(sc, "p0", -1)));
+let two = S.placeMain(sc, 3, 7355);
+two = S.writeScheme(two, "p3", 0, { stargod: [{ id: 55, level: 3 }] });
+check("不同单位的方案互不污染", S.schemeState(two, "p0").schemes[0].stargod[0].id === 11
+  && S.schemeState(two, "p3").schemes[0].stargod[0].id === 55);
+const roundTrip = S.normalizeSide(JSON.parse(JSON.stringify(two)));
+check("方案经 JSON 往返完整保留", roundTrip.extras.p0.schemes[1].stargod[0].id === 22
+  && roundTrip.extras.p0.scheme_names[1] === "肉盾流" && roundTrip.extras.p3.schemes[0].stargod[0].id === 55);
+
+/* ---------------------------------------------------------- F. PVP extras 与 localStorage 往返 */
+let pvpSide = S.emptySide();
+pvpSide = S.placeMain(pvpSide, 0, 6855);
+pvpSide = S.setExtra(pvpSide, "p0", { schemes: [null, { stargod: [{ id: 3, level: 4 }] }, null, null, null, null], scheme: 1, panel_override: { "抵抗之力": 0 } });
+pvpSide.affix = 7;
+pvpSide.scene_plugins_off = ["场景:禁疗"];
+pvpSide.scene_plugins_add = ["场景:加速"];
+pvpSide.pvp = { code: "AQ…LEGEND", instance_choice: { 6855: 4321 } };
+const fakeStorage = (() => {
+  let box = {};
+  return { getItem: (k) => (k in box ? box[k] : null), setItem: (k, v) => { box[k] = String(v); }, removeItem: (k) => { delete box[k]; }, _box: box };
+})();
+St._resetForTest(fakeStorage);
+St.setState({ scene: "排位赛", n: 3, left: pvpSide });
+St._resetForTest(fakeStorage);
+const restored = St.sideOf(0);
+check("PVP extras 经 localStorage 保存恢复（affix/场景插件/方案/覆盖/实例）",
+  restored.affix === 7 && restored.scene_plugins_off[0] === "场景:禁疗" && restored.scene_plugins_add[0] === "场景:加速"
+  && restored.extras.p0.schemes[1].stargod[0].id === 3 && restored.extras.p0.scheme === 1
+  && restored.extras.p0.panel_override["抵抗之力"] === 0 && restored.pvp.instance_choice["6855"] === 4321
+  && restored.pvp.code === "AQ…LEGEND" && St.getState().scene === "排位赛");
+check("localStorage 里确实写了这些字段", JSON.parse(fakeStorage._box["aoqi-sim-state"]).left.extras.p0.scheme === 1);
+fakeStorage.setItem("aoqi-sim-state", JSON.stringify({ scene: "精灵试用", n: 5, left: { formation: { ps: [{ p: 0, r: 6855 }] } } }));
+St._resetForTest(fakeStorage);
+check("旧版 localStorage（缺新字段）按旧版本默认载入",
+  St.sideOf(0).extras.p0 === undefined && St.sideOf(0).affix === 0
+  && S.schemeState(St.sideOf(0), "p0").schemes.every((x) => x === null) && S.schemeState(St.sideOf(0), "p0").index === 0);
+fakeStorage.setItem("aoqi-sim-state", "{坏 JSON");
+St._resetForTest(fakeStorage);
+check("坏 JSON 有可见诊断且不炸", St.getLoadWarnings().length === 1 && St.sideOf(0).formation.ps.length === 0);
+fakeStorage.setItem("aoqi-sim-state", JSON.stringify({ left: "坏", right: null, 未来字段: { x: 1 } }));
+St._resetForTest(fakeStorage);
+check("单侧坏数据保留诊断、未知顶层字段保留", St.getLoadWarnings().some((m) => m.includes("左阵"))
+  && St.getState()["未来字段"].x === 1);
+
+/* ---------------------------------------------------------- G. 拖拽落点（applyDrop 纯函数） */
+const drop = (side, slot, payload, opts) => S.applyDrop(side, slot, payload, Object.assign({ team: 0, baseOf, nameOf: (r) => "精灵" + r }, opts));
+let d0 = S.emptySide();
+const r1 = drop(d0, 0, { kind: "library", team: 0, pet: { race_id: 6855 }, label: "终湮神" });
+check("落点：库 → 空格＝放入", S.occupantsAt(r1.side, 0)[0].race === 6855 && r1.message.includes("放到 1 号格"));
+const r2 = drop(r1.side, 0, { kind: "library", team: 0, pet: { race_id: 7355 }, label: "秩序" });
+check("落点：库 → 已有主精灵格＝替换（不是移动既有副本）",
+  r2.message.includes("替换") && S.occupantsAt(r2.side, 0)[0].race === 7355);
+check("落点：同本体再放别格＝拒绝且不复制",
+  errText(() => drop(r1.side, 5, { kind: "library", team: 0, pet: { race_id: 6855 } })).includes("已在 1 号格"));
+const r3 = drop(r1.side, 0, { kind: "library", team: 0, pet: { race_id: 6855, instance_id: 777 } });
+check("落点：背包实例编号写进 pvp.instance_choice", S.instanceChoiceOf(r3.side, 6855, (r) => r) === 777);
+const r4 = drop(r1.side, 4, { kind: "cell", team: 0, slot: 0, role: "main" });
+check("落点：主精灵 → 空格＝移动", S.occupantsAt(r4.side, 4)[0].race === 6855 && r4.message.includes("移动到 5 号格"));
+let d1 = S.placeMain(r1.side, 4, 7355);
+const r5 = drop(d1, 4, { kind: "cell", team: 0, slot: 0, role: "main" });
+check("落点：主精灵 → 另一主精灵格＝交换", r5.message.includes("已交换 1 号格与 5 号格"));
+const r6 = drop(d1, 0, { kind: "cell", team: 0, slot: 0, role: "main" });
+check("落点：拖到原格＝无变化", r6.message.includes("没有变化") && snap(r6.side) === snap(d1));
+let d2 = S.setLink(d1, 0, 7272, "契约", 8);
+const r7 = drop(d2, 6, { kind: "cell", team: 0, slot: 8, role: "link", kind2: "契约" });
+check("落点：契约 → 空格＝保持主人与养成", r7.side.formation.ps.find((e) => e.a && e.a.p === 6).p === 0);
+atomic("落点：神使不能当主精灵拖动", d2, () => drop(d2, 3, { kind: "cell", team: 0, slot: 0, role: "link", kind2: "神使" }), "神使与主人同格");
+atomic("落点：跨左右阵拒绝", d2, () => drop(d2, 3, { kind: "library", team: 1, pet: { race_id: 6982 } }), "跨左右阵");
+atomic("落点：库精灵放到契约兽占的格", d2, () => drop(d2, 8, { kind: "library", team: 0, pet: { race_id: 6982 } }), "占的格");
+atomic("落点：不认识的拖拽类型", d2, () => drop(d2, 3, { kind: "什么" }), "不认识的拖拽类型");
+check("落点：失败时入参一字不变（原子性）", snap(d2) === snap(S.setLink(d1, 0, 7272, "契约", 8)));
+
+/* ---------------------------------------------------------- 汇总 */
+const summary = document.getElementById("summary");
+summary.className = failed.length ? "bad" : "ok";
+summary.textContent = "通过 " + (out.length - failed.length) + " / 共 " + out.length + " 项"
+  + (failed.length ? "，失败 " + failed.length + " 项：" + failed.join("；") : "，全部通过");
+document.getElementById("out").innerHTML = out.map((line) => (line.startsWith("失败") ? '<span class="fail">' + line + "</span>" : line)).join("\n");
+document.title = (failed.length ? "失败 " + failed.length : "全部通过") + "（" + (out.length - failed.length) + "/" + out.length + "）";
 </script>

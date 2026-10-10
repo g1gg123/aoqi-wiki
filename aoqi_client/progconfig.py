@@ -74,7 +74,13 @@ def parse_astrolabe(root):
             kind = "专属星灵" if s.get("exclusive") == "1" else "星灵"
         out[did] = {"name": s.get("name") or "", "kind": kind, "basic": s.get("basicBuff") or "",
                     "twinkle_desc": s.get("twinkleBuff") or "",
-                    "twinkle_props": s.get("twinkleProps") or ""}
+                    "twinkle_props": s.get("twinkleProps") or "",
+                    # 官方槽位类型原值与功能分类（allSigns 是攻击/防御/辅助/boss克星/专属，
+                    # 不是红色/金色分类；颜色在本轮缓存里没有直接字段，见 scheme.py 顶部说明）
+                    "located_type_id": _int(s.get("locatedTypeId")),
+                    "exclusive": s.get("exclusive") == "1",
+                    "all_signs": s.get("allSigns") or "",
+                    "battle_power": _int(s.get("battlePower"))}
     return out
 
 

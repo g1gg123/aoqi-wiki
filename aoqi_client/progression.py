@@ -115,6 +115,74 @@ def decode_badge(code, cfg):
     return items, warnings
 
 
+def encode_stargod(slots):
+    """星神槽列表 → 官方星神编码（`did:level` 或 `did:level:star_id`，`#` 分隔）。
+
+    slots 是 [{"id", "level", "star_id"?}]，允许 None 或 {"id": 0} 表示空槽。
+    至少要有 `did:level` 两段；万变槽的 `id != star_id` 时写第三段（见 decode_stargod）。
+    """
+    parts = []
+    for slot in slots or []:
+        if not slot:
+            continue
+        did = int(slot.get("id") or 0)
+        level = int(slot.get("level") or 0)
+        if did == 0:
+            continue
+        star_id = int(slot.get("star_id") or did)
+        if star_id != did:
+            parts.append("%d:%d:%d" % (did, level, star_id))
+        else:
+            parts.append("%d:%d" % (did, level))
+    return "#".join(parts)
+
+
+def encode_astrolabe(segments):
+    """天迹星轮 → 官方编码（段内 `#`，段间 `|`）。
+
+    segments 是 [[{"id", "lit", "twinkle"?}]]，每段一个位置的星灵；核心/连结只有 `lit`
+    （写成两段），普通星灵带 `twinkle`（写成三段）。
+    **编号 0 是「星迹·核心」（官方配置里 defineId=0），不是空槽**：只有 None 才表示不写这一项。
+    """
+    out = []
+    for seg in segments or []:
+        parts = []
+        for item in seg or []:
+            if not item:
+                continue
+            did = int(item.get("id") or 0)
+            lit = 1 if item.get("lit") else 0
+            if item.get("twinkle") is None:
+                parts.append("%d:%d" % (did, lit))
+            else:
+                parts.append("%d:%d:%d" % (did, lit, 1 if item.get("twinkle") else 0))
+        if parts:
+            out.append("#".join(parts))
+    return "|".join(out)
+
+
+def encode_badge(slots):
+    """元魂槽列表 → 官方元魂编码（槽内 `#`，槽间 `|`）。
+
+    slots 是 [{"id", "level", "exclusive_id"?, "exclusive_active"?}]：每槽第 1 项是通用元魂
+    （`did:level`），第 2 项是专属元魂（`did:0/1`，0 表示未激活）。
+    """
+    out = []
+    for slot in slots or []:
+        if not slot:
+            continue
+        parts = []
+        did = int(slot.get("id") or 0)
+        if did:
+            parts.append("%d:%d" % (did, int(slot.get("level") or 0)))
+        ex = int(slot.get("exclusive_id") or 0)
+        if ex:
+            parts.append("%d:%d" % (ex, 1 if slot.get("exclusive_active") else 0))
+        if parts:
+            out.append("#".join(parts))
+    return "|".join(out)
+
+
 def decode_shenjue(code, cfg):
     if not code:
         return None, []
