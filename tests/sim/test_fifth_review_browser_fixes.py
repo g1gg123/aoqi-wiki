@@ -94,15 +94,22 @@ def test_英雄技候选缺参数报中文错误(tmp_path):
 # ---------------------------------------------------------------- 阵型加成保留
 
 def test_导入真实代码保留阵型加成与保留字段():
-    """`normalizeSide` 曾经只留 ps/sc，真实代码的 `a6`/`i17` 被丢掉（首页显示「无加成」）。"""
+    """`normalizeSide` 曾经只留 ps/sc，真实代码的 `a6`/`i17` 被丢掉（首页显示「无加成」）。
+
+    第二个坑：`emptySide()` 的 `affix: 0` 会让「按代码档位初始化」的分支永不执行——
+    `0` 与「未选」必须区分开（浏览器验收第 5 项只修了一半的根因）。
+    """
     js = """
 import fs from "node:fs";
 const root = process.argv[2].replace(/\\\\/g, "/");
 const side = await import("file:///" + root + "/web/js/sim/side.js");
-const out = side.normalizeSide({ formation: { ps: [{ p: 0, r: 100 }], sc: {}, a: 6, i: 17 },
-                                 pvp: { code: "" } });
-console.log(JSON.stringify({ a: out.formation.a, i: out.formation.i, affix: out.affix,
-                             text: side.formationText(out.formation) }));
+const code = side.normalizeSide({ formation: { ps: [{ p: 0, r: 100 }], sc: {}, a: 6, i: 17 },
+                                  pvp: { code: "" } });
+const explicit0 = side.normalizeSide({ formation: { ps: [], sc: {}, a: 0 }, affix: 0 });
+const explicit3 = side.normalizeSide({ formation: { ps: [], sc: {}, a: 6 }, affix: 3 });
+console.log(JSON.stringify({ a: code.formation.a, i: code.formation.i, affix: code.affix,
+                             text: side.formationText(code.formation),
+                             zero: explicit0.affix, three: explicit3.affix }));
 """
     import shutil
     import subprocess
@@ -117,5 +124,17 @@ console.log(JSON.stringify({ a: out.formation.a, i: out.formation.i, affix: out.
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     assert out["a"] == 6 and out["i"] == 17, "formation 的 a/i 被丢掉"
-    assert out["affix"] == 6, "没有按代码档位初始化 affix"
+    assert out["affix"] == 6, "没有按代码档位初始化 affix（emptySide 的 affix:0 挡住了）"
     assert "a6" in out["text"] and "i17" in out["text"], out["text"]
+    # 显式 1–9 优先于代码；两边都是 0（用户在「加成设置」里选「无加成」时的写法）才是 0
+    assert out["three"] == 3, "显式档位没有优先"
+    assert out["zero"] == 0, "两边都是 0 时不该被别的档位顶掉"
+
+
+def test_两个导入入口都带上代码里的阵型加成():
+    """`editor.js` 与 `pvp.js` 两个导入分支都要把 `formation.a` 写进 `affix`。"""
+    for rel in (os.path.join("web", "js", "sim", "editor.js"), os.path.join("web", "js", "sim", "pvp.js")):
+        with open(os.path.join(ROOT, rel), encoding="utf-8") as stream:
+            src = stream.read()
+        assert "codeAffix" in src, rel + " 的导入分支没有读代码里的阵型加成"
+        assert "affix: affix" in src or "affix: affix," in src, rel + " 没有把档位写进 affix"

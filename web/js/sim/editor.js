@@ -446,8 +446,15 @@ export async function render(c, params) {
       box.append(ta, el("div", { class: "muted" }, "阵型代码只包含官方字段；自定义养成方案与面板覆盖不随代码导入，重新导入后需要重新设置。"),
         el("div", { class: "controls" }, el("button", { onclick: async () => {
           try { const data = await api.decodeCode(ta.value); const s = sideOf(team);
-            change(Object.assign(S.emptySide(), { formation: { ps: data.formation.ps || [], sc: data.formation.sc || {} },
-              affix: s.affix, scene_plugins_off: s.scene_plugins_off, scene_plugins_add: s.scene_plugins_add, pvp: s.pvp })); close(); }
+            // 阵型代码里的 `a` 是阵型加成档位：导入时必须一起带过来（`formation.a` + `affix` 同步），
+            // 否则首页显示「无加成」、运行 left_spec.affix=0（浏览器验收第 5 项）。
+            const codeAffix = Number(data.formation.a);
+            const affix = codeAffix >= 1 && codeAffix <= 9 ? codeAffix : s.affix;
+            const formation = Object.assign({}, data.formation,
+              { ps: data.formation.ps || [], sc: data.formation.sc || {} }, affix ? { a: affix } : {});
+            change(Object.assign(S.emptySide(), { formation: formation, affix: affix,
+              scene_plugins_off: s.scene_plugins_off, scene_plugins_add: s.scene_plugins_add, pvp: s.pvp }));
+            close(); }
           catch (err) { showError(box, err); }
         } }, "导入"), el("button", { onclick: close }, "取消")));
     });

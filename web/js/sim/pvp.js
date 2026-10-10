@@ -71,9 +71,13 @@ export async function renderPvpLeft(container, onDone, opts) {
     el("button", { onclick: async () => {
       try {
         const data = await api.decodeCode(ta.value);
-        setSide(0, normalizeSide(Object.assign({}, sideOf(0), { formation: data.formation, extras: {},
-          pvp: Object.assign({}, sideOf(0).pvp, { code: ta.value.trim(), instance_choice: {} }) })));
-        info("已导入我方阵型代码（自定义养成方案与面板覆盖不随代码恢复）。");
+        // 阵型代码里的 `a` 是阵型加成档位：导入时把 formation.a 与 affix 一起带过来
+        const codeAffix = Number(data.formation.a);
+        const affix = codeAffix >= 1 && codeAffix <= 9 ? codeAffix : sideOf(0).affix;
+        setSide(0, normalizeSide(Object.assign({}, sideOf(0),
+          { formation: Object.assign({}, data.formation, affix ? { a: affix } : {}), affix: affix,
+            extras: {}, pvp: Object.assign({}, sideOf(0).pvp, { code: ta.value.trim(), instance_choice: {} }) })));
+        info("已导入我方阵型代码（含代码里的阵型加成；自定义养成方案与面板覆盖不随代码恢复）。");
         refresh();
       } catch (err) { showError(msg, err); }
     } }, "导入"),
@@ -81,7 +85,8 @@ export async function renderPvpLeft(container, onDone, opts) {
       setSide(0, normalizeSide(Object.assign({}, sideOf(0), { pvp: Object.assign({}, sideOf(0).pvp, { code: ta.value.trim() }) })));
       info("已保存代码文本。"); refresh();
     } }, "只保存文本"))),
-    el("div", { class: "muted" }, "阵型代码只含官方字段；阵型加成、场景插件、单位插件与实例选择都存在项目存档里，导出代码不含它们。"));
+    el("div", { class: "muted" }, "阵型代码只含官方字段；阵型加成（代码里的 a）随导入恢复，"
+      + "场景插件、单位插件与实例选择仍存在项目存档里，导出代码不含它们。"));
 
   // ---------------------------------------------------------------- 阵型加成 0–9
   const cur = sideOf(team);

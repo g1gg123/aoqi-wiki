@@ -103,11 +103,14 @@ export function normalizeSide(x) {
   if (Number.isInteger(f.a)) out.formation.a = f.a;
   if (Number.isInteger(f.i)) out.formation.i = f.i;
   if (isPlain(x.extras)) out.extras = clone(x.extras);
-  if (Number.isInteger(x.affix) && x.affix >= 0 && x.affix <= 9) out.affix = x.affix;
-  else if (Number.isInteger(out.formation.a) && out.formation.a >= 0 && out.formation.a <= 9) {
-    // 代码里带了阵型加成而这一方还没单独选过：按代码的档位初始化，之后用户改「加成设置」以 affix 为准
-    out.affix = out.formation.a;
-  }
+  // 有效加成档位：显式给了 1–9 以 `affix` 为准；否则用阵型代码里的 `a`。
+  // **不能把 `affix: 0` 当成「用户显式选了无加成」**——`emptySide()` 的默认值就是 0，
+  // 导入时代码里带的 `a6` 会被它挡住（浏览器验收第 5 项只修了一半的根因）。
+  // 用户在「加成设置」里选 0 时 `pvp.js` 会同时把 `formation.a` 写成 0，两边一致，不会被改回来。
+  const affixGiven = Number.isInteger(x.affix) && x.affix >= 1 && x.affix <= 9;
+  const codeAffix = Number.isInteger(f.a) && f.a >= 1 && f.a <= 9 ? f.a : null;
+  if (affixGiven) out.affix = x.affix;
+  else if (codeAffix !== null) out.affix = codeAffix;
   for (const k of ["scene_plugins_off", "scene_plugins_add"]) {
     if (Array.isArray(x[k])) out[k] = x[k].filter((v) => typeof v === "string");
   }
