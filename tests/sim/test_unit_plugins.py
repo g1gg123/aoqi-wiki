@@ -59,7 +59,7 @@ def test_from_report_cli_applies_unit_plugins(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "load_battle", lambda *_args: {})
     monkeypatch.setattr(app, "load_dir", lambda _path: dict(LIBRARY))
     monkeypatch.setattr(app, "fetch_all", lambda *_args, **_kwargs: type("Fetched", (), {"files": {}})())
-    monkeypatch.setattr(app, "load_sources", lambda _files: {})
+    monkeypatch.setattr(app, "load_sources", lambda _files, provenance=None: {})
     monkeypatch.setattr(app, "from_report", lambda *_args, **_kwargs: (sample_input(), []))
     monkeypatch.setattr(app, "_write", lambda _dir, files: written.update(files))
 

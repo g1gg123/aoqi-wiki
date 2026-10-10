@@ -1,5 +1,6 @@
 """验证战报入口与采集入口的错误处理和离线输出。"""
 import json
+import os
 
 from tests.client.test_battle_report import report
 from tests.client.netbuild import POLICY, frame, ip_tcp, ether, pcapng
@@ -110,3 +111,39 @@ def test_binary_change_values_can_be_written_to_both_artifacts(tmp_path):
     write_inspection(str(tmp_path), inspect_messages([raw]))
     assert '"data": "AA=="' in (tmp_path / "battle-log.txt").read_text(encoding="utf-8")
     assert (tmp_path / "battle-inspection.json").exists()
+
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+
+
+def test_optional_skill_execute_table_reaches_the_cli_output(tmp_path):
+    """`--skill-execute` 把真实返回码表带进检查结果与可读日志；不传时只保留原码（U13）。"""
+    import battle_report_main
+    raw = report()
+    raw["fr"][0]["rl"][0]["ses"] = 1
+    source = tmp_path / "input.json"
+    source.write_text(json.dumps(raw), encoding="utf-8")
+    out = tmp_path / "out"
+
+    assert battle_report_main.main(["--json", str(source), "--out", str(out)]) == 0
+    plain = json.loads((out / "battle-inspection.json").read_text(encoding="utf-8"))
+    assert plain["skill_execute_table"] is None
+    assert "缺少 SkillExecuteXML 小表" in plain["skill_execute_source"]
+    assert "缺少 SkillExecuteXML 小表" in (out / "battle-log.txt").read_text(encoding="utf-8")
+
+    out2 = tmp_path / "out2"
+    swf = os.path.join(FIXTURES, "battleconfig.swf")
+    assert battle_report_main.main(["--json", str(source), "--out", str(out2),
+                                    "--skill-execute", swf]) == 0
+    result = json.loads((out2 / "battle-inspection.json").read_text(encoding="utf-8"))
+    assert result["skill_execute_table"]["1"]["name"] == "正常执行"
+    explained = result["battles"][0]["actions"][0]["skill_execute"]
+    assert explained["known"] is True and explained["name"] == "正常执行"
+    assert explained["code"] == 1 and explained["type"] == 1
+    assert "正常执行" in (out2 / "battle-log.txt").read_text(encoding="utf-8")
+    # 表读不了时只警告，仍按缺表处理（旧调用与坏路径都不失败）
+    out3 = tmp_path / "out3"
+    assert battle_report_main.main(["--json", str(source), "--out", str(out3),
+                                    "--skill-execute", str(tmp_path / "无.swf")]) == 0
+    assert json.loads((out3 / "battle-inspection.json").read_text(
+        encoding="utf-8"))["skill_execute_table"] is None

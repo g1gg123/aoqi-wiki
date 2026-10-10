@@ -6,8 +6,10 @@
 固定输入是当时的装配结果，插件与子句翻译的改动不会进入；验收插件/翻译类改动必须先跑
 tools/regen_trial_inputs.py 再用 --inputs。
 
-用法：python tools/trial_regress.py <代码目录（通常是 .）> <输出目录> [--inputs <新输入目录>]
+用法：python tools/trial_regress.py <代码目录（通常是 .）> <输出目录> [--inputs <新输入目录>] [--cases <用例 JSON>]
 在主仓库目录下运行（用主仓库的 output/、cache/、roster）。
+`--cases` 可换成外部用例清单（`[{"name","input","inspection","battle"}, …]`），
+配合 `tools/remap_inspections.py` + `tools/regen_trial_inputs.py --cases` 做「原始 br 重新映射」回归。
 """
 import json, os, subprocess, sys
 
@@ -15,16 +17,18 @@ code = os.path.abspath(sys.argv[1])
 out_root = os.path.abspath(sys.argv[2])
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from trial_regress_cases import CASES  # noqa: E402
+from regen_trial_inputs import load_cases  # noqa: E402
 
 # --inputs <目录>：改用 regen_trial_inputs.py 重新生成的输入（<目录>/<名称>.json），插件与翻译的改动才会进入回归
 inputs_dir = None
 if "--inputs" in sys.argv:
     inputs_dir = os.path.abspath(sys.argv[sys.argv.index("--inputs") + 1])
+cases = load_cases(sys.argv[sys.argv.index("--cases") + 1]) if "--cases" in sys.argv else CASES
 
 total_ok = total = total_fit = 0
 fails = []
 per = {}
-for name, inp, insp, n in CASES:
+for name, inp, insp, n in cases:
     if inputs_dir is not None:
         inp = os.path.join(inputs_dir, name + ".json")
     out = os.path.join(out_root, name)
@@ -52,7 +56,7 @@ for name, inp, insp, n in CASES:
     total_ok += ok
     total_fit += fit
     total += cnt
-print("场次", len(per), "/", len(CASES), "逐点相等", total_ok, "/", total, "逐点相等或落在区间", total_fit, "/", total)
+print("场次", len(per), "/", len(cases), "逐点相等", total_ok, "/", total, "逐点相等或落在区间", total_fit, "/", total)
 for f in fails:
     print("失败", f)
 json.dump(per, open(os.path.join(out_root, "summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=0)

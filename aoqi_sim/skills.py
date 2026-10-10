@@ -94,7 +94,14 @@ def _split_attack(segments):
     return None, None
 
 
-def parse_skill(desc):
+def parse_skill(desc, classification=None):
+    """技能原文 → {attack, clauses[, alter]}；可选官方分类上下文只作元数据。
+
+    `parse_skill(desc)` 的旧接口与旧结果保持兼容：不传分类时输出键与含义不变。
+    传 `classification`（`aoqi_client.protocol.skill_kind_fields` 一类的结果）时另外附上
+    `skill_class`（官方六字段原值）、`kind_hint`、`kind_source` 与 `class_note`，
+    **分类不产生倍率、不产生目标规则**：倍率与目标仍只从文案解析或专属处理器取得。
+    """
     attack, clauses = None, []
     segments = split_clauses(_ALIEN_LINE_BREAK.sub("；", desc or ""))
     alter = None
@@ -240,6 +247,17 @@ def parse_skill(desc):
     out = {"attack": attack, "clauses": clauses}
     if alter is not None:
         out["alter"] = alter
+    if classification is not None:
+        out["classification"] = dict(classification)
+        out["skill_class"] = classification.get("skill_class")
+        out["kind_hint"] = classification.get("kind_hint")
+        out["kind_source"] = classification.get("kind_source")
+        if attack is not None and classification.get("kind_hint") is None:
+            # 官方类别不是普攻/超杀基类（或类别未确定）却有攻击文案：保留两者并说明，
+            # 既不删掉文案证据，也不因为文案就把类别改成普攻/超杀（规格 A2）。
+            out["class_note"] = ("官方分类未认定普攻/超杀（%s），但文案里有攻击骨架："
+                                 "分类只作元数据，不据此改类别或倍率"
+                                 % (classification.get("kind_source") or "来源未知"))
     return out
 
 

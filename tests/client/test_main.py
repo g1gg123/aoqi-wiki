@@ -136,7 +136,8 @@ def test_main_catches_unexpected_errors(monkeypatch, capsys):
 def test_default_overrides_relative_to_script(monkeypatch):
     # 审查 Important #3：从其他目录运行时也能找到修正表
     seen = {}
-    monkeypatch.setattr(app, "run", lambda d, out, ov, log=print: seen.setdefault("ov", ov) and 0)
+    monkeypatch.setattr(app, "run",
+                        lambda d, out, ov, log=print, offline_cache=False: seen.setdefault("ov", ov) and 0)
     monkeypatch.chdir(os.path.dirname(FIX))
     app.main([])
     assert seen["ov"] == os.path.join(os.path.dirname(os.path.abspath(app.__file__)), "overrides.json")

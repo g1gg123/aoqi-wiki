@@ -1,12 +1,17 @@
 """用当前代码重新生成试用回归的战斗输入，并沿用旧输入里的白板面板与手工增减的养成插件。
 
 用法：python tools/regen_trial_inputs.py <代码目录> <新输入目录>
+      [--cases <用例 JSON>] [--offline-cache] [--cache <官方缓存目录>]
 在主仓库目录下运行（读主仓库的 output/、cache/）。生成后：
-    python tools/trial_regress.py <代码目录> <输出目录> --inputs <新输入目录>
+    python tools/trial_regress.py <代码目录> <输出目录> --inputs <新输入目录> [--cases <用例 JSON>]
 
 旧输入（tools/trial_regress.py 的 CASES）是当时的装配结果，插件与子句翻译的后续改动不会进入它们。
 本脚本按旧输入 scene.formation_affix 还原 --affix、sources.unit_panels 还原 --unit-panel、sources.formation_code.code 还原 --code；旧输入里养成插件（星神:/元魂:/星轮:）与
 重新装配结果的差异视为当时用 --unit-plugin 手工增减，补成同样的参数后再生成一次。
+
+`--cases <用例 JSON>`：改用外部用例清单（`[{"name","input","inspection","battle"}, …]`，
+可由 `tools/remap_inspections.py` 生成），用于「从原始 br 重新映射 inspection」后的回归。
+`--offline-cache`：只读 `--cache` 指向的本地缓存读官方资源，不联网。
 """
 import json
 import os
@@ -17,6 +22,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from trial_regress_cases import CASES  # noqa: E402
 
 PROGRESSION_PREFIXES = ("星神:", "元魂:", "星轮:")
+
+
+def load_cases(path):
+    """用例清单 → [(名称, 旧输入, 检查结果, 场次)]；兼容字典与列表两种写法。"""
+    with open(path, encoding="utf-8-sig") as stream:
+        data = json.load(stream)
+    items = data.get("cases") if isinstance(data, dict) else data
+    out = []
+    for item in items or []:
+        if isinstance(item, dict):
+            out.append((item["name"], item["input"], item["inspection"], int(item.get("battle") or 1)))
+        else:
+            out.append(tuple(item))
+    return out
 
 
 def _ids(unit):
@@ -79,14 +98,23 @@ def _generate(code, insp, n, out, extra):
 
 
 def main():
-    code = os.path.abspath(sys.argv[1])
-    out_root = os.path.abspath(sys.argv[2])
+    argv = sys.argv[1:]
+    code = os.path.abspath(argv[0])
+    out_root = os.path.abspath(argv[1])
+    cases = CASES
+    if "--cases" in argv:
+        cases = load_cases(argv[argv.index("--cases") + 1])
+    resource_args = []
+    if "--offline-cache" in argv:
+        resource_args.append("--offline-cache")
+    if "--cache" in argv:
+        resource_args += ["--cache", argv[argv.index("--cache") + 1]]
     os.makedirs(out_root, exist_ok=True)
     report = {}
-    for name, inp, insp, n in CASES:
+    for name, inp, insp, n in cases:
         old = json.load(open(inp, encoding="utf-8"))
         out = os.path.join(out_root, name + ".json")
-        base_args = ["--affix", _affix(old)] + _panel_args(old)
+        base_args = ["--affix", _affix(old)] + _panel_args(old) + resource_args
         formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
         if formation:                             # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
             base_args += ["--code", formation]

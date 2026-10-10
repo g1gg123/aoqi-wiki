@@ -1,10 +1,11 @@
-// 单场重放：标题 + 模块标签 + 差异列表 + 九宫格 + 时间轴 + 详情。mountReplay 只依赖传入数据，可复用。
+// 单场重放：标题 + 模块标签 + 协议诊断 + 差异列表 + 九宫格 + 时间轴 + 详情。mountReplay 只依赖传入数据，可复用。
 import { api } from "./api.js";
 import { el, fmt, rateClass, shortName } from "./util.js";
 import { foldState } from "./state.js";
 import { renderBoard } from "./board.js";
 import { createTimeline } from "./timeline.js";
 import { renderDetail } from "./detail.js";
+import { buildDiagnostics, locateRecordIndex, renderDiagnostics } from "./diagnostics.js";
 
 const DAMAGE_KEYS = ["damage_single", "damage_multi", "damage_range"];
 
@@ -57,6 +58,12 @@ export function mountReplay(c, data, options) {
   const boardBox = el("div", { class: "pane" });
   const timelineBox = el("div", { class: "pane" });
   const detailBox = el("div", { class: "pane detail" });
+  const diagBox = el("div", { class: "pane diagnostics" });
+  // 协议诊断：独立于预测的观察区块（不进 log，也不参与一致率）
+  const diagnostics = buildDiagnostics(data);
+  if (!simulated || diagnostics.available) {
+    c.append(el("div", { class: "diag-block" }, el("h3", {}, "协议诊断"), diagBox));
+  }
   // DOM 的 append/replaceChildren 会把 null 插成文字「null」，没有模块标签时不传
   if (checks.length) c.append(chips);
   c.append(el("div", { class: "replay" }, checks.length ? diffBox : el("div"),
@@ -90,6 +97,17 @@ export function mountReplay(c, data, options) {
       showState(i);
       const sample = e.type === "伤害" ? samples.find((s) => s.action_index === e.record && s.actor === e.actor && s.target === e.target) : null;
       renderDetail(detailBox, { kind: "event", data: e, sample });
+      selectedDiff = null;
+    },
+  });
+
+  // 点一条诊断：按 record 找 log 下标并定位；找不到时写「未定位」，不报错
+  renderDiagnostics(diagBox, diagnostics, {
+    nameOf,
+    locate: (record) => locateRecordIndex(log, record),
+    onSelect: (rec, located) => {
+      if (located >= 0) timeline.select(located);
+      renderDetail(detailBox, { kind: "diagnostics", data: rec, located: located >= 0 });
       selectedDiff = null;
     },
   });

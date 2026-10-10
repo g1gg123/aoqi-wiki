@@ -65,14 +65,15 @@ def _number(value):
 def skill_entry(src, sid):
     """技能 ID（可能是逗号分隔的列表，取第一个）→ 技能条目；倍率读不出时为 None。
 
-    只放引擎执行需要的字段，避免改动既有调用者依赖的结构；官方分类与技能号归属见
-    classify_skill_entry（技能簿条目的 kind_hint 优先取官方 skillBaseType）。
+    常规技能位与 `skill_book` 走**同一个分类入口**（`skill_kind_fields`）：条目带官方六字段、
+    规范化类别、近身/远程、物理/魔法/未知与逐项来源。分类只作元数据，不产生倍率或目标规则。
     """
     sid = None if sid in (None, "", 0, "0") else _first_int(sid)
     if sid is None:
         return {"id": None, "multiplier": None, "count": 1, "clauses": []}
     desc = _skill_desc(src, sid)
-    parsed = parse_skill(desc)
+    fields = skill_kind_fields(sid, src.get("skill_class"), legacy_kind_hint(sid))
+    parsed = parse_skill(desc, fields)
     attack = parsed["attack"] or {}
     entry = {"id": sid, "multiplier": skill_multiplier(desc),
              "count": attack.get("count", 1), "clauses": parsed["clauses"]}
@@ -88,19 +89,27 @@ def skill_entry(src, sid):
         entry["rest_multiplier"] = attack["rest_multiplier"]
     if parsed.get("alter") is not None:          # 「异灵：」之后的原文属于伴生的异灵（装配时生成异灵模板）
         entry["alter"] = parsed["alter"]
+    if parsed.get("class_note"):
+        entry["class_note"] = parsed["class_note"]
+    entry.update(fields)
     return entry
 
 
-def skill_book_from_report(src, battle, owner_race=None):
+def skill_book_from_report(src, battle, owner_race=None, known_owners=None):
     """按单位收集战报实际技能，去重并保留首次出现顺序。
 
     kind_hint 优先取官方 SkillDescConfigXML 的 skillBaseType，缺表或表里没有该技能时回退
     技能号首位启发式（kind_source 说明来源）；官方类别是「召唤技/恢复技」这类非攻击基类时
     kind_hint 为 None，不冒充普攻/超杀（T09）。kind_conflict 标记两种口径不一致。
-    owner_race 为 {uid: 单位 raceId}，用于技能号归属（D2）。
+
+    `owner_race` 是 {uid: 单位当前 raceId}，只作为**执行者种族**记录（`executor_race`）：
+    变身、克隆、借用技能时「该单位执行了这个技能」不构成技能归属证据，因此它不再被当成
+    权威来源传给 `skill_owner`。真正的权威归属走 `known_owners`（{uid: raceId}，来自配置或
+    既有机制），`skill_owner` 的 `existing` 参数仍保留给历史调用者。
     """
     book = {}
     owner_race = owner_race or {}
+    known_owners = known_owners or {}
     for action in battle.get("actions") or []:
         source = action.get("source")
         sid = action.get("skill_id")
@@ -112,7 +121,9 @@ def skill_book_from_report(src, battle, owner_race=None):
         if key not in entries:
             entry = skill_entry(src, sid)
             entry.update(skill_kind_fields(sid, src.get("skill_class"), legacy_kind_hint(sid)))
-            entry["skill_owner"] = skill_owner(src, sid, owner_race.get(uid))
+            entry["executor_race"] = _first_int(owner_race.get(uid))
+            entry["skill_owner"] = skill_owner(src, sid, existing=known_owners.get(uid),
+                                               executor_race=owner_race.get(uid))
             entries[key] = entry
     return book
 
@@ -1530,6 +1541,9 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         result["sources"]["formation_code"] = formation_result["formation_code"]
     if trial:
         result["sources"]["trial"] = {"template_id": 5, "units": trial_units}
+    if src.get("provenance"):
+        # 线上 fetch 的真实 Resources 来源清单（版本选择依据、指纹、表提取状态）随输入留档
+        result["sources"]["provenance"] = copy.deepcopy(src["provenance"])
     return result, warnings
 
 

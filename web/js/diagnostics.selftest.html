@@ -1,0 +1,119 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>协议诊断自检</title>
+<pre id="out"></pre>
+<div id="host"></div>
+<script type="module">
+// 浏览器自检（写法与 state.selftest.html 一致）：真实执行 diagnostics.js 与 replay.js 的接线。
+// 打开方式：python web_main.py --root <有 replay.json 的目录>，再访问 http://127.0.0.1:8765/js/diagnostics.selftest.html
+import { buildDiagnostics, locateRecordIndex, renderDiagnostics, text } from "./diagnostics.js";
+import { mountReplay } from "./replay.js";
+import { foldState } from "./state.js";
+
+const out = [];
+const check = (name, ok, extra) => out.push((ok ? "通过 " : "失败 ") + name + (ok || !extra ? "" : "：" + extra));
+
+const EVIL = '<img src=x onerror="alert(1)">';
+
+// 一份带协议诊断的重放 JSON（字段名与 aoqi_sim/replay.py 的 protocol_diagnostics 一致）
+function replayData() {
+  return {
+    battle_id: "自检-1", status: "诊断（对照模式）",
+    units: [{ uid: "0:1", team: 0, slot: 0, name: "甲", initial: { max_hp: 100, hp: 100, vigour: 50 } }],
+    log: [{ type: "开战" }, { type: "状态", unit: "0:1", name: "免疫", outcome: "added", record: 1 }],
+    checks: [], damage_samples: [],
+    protocol_diagnostics: {
+      prediction_supported: false, observation_label: "战报观察，不计入预测一致率",
+      note: "结构化协议诊断：不写入 log、不进棋盘，也不计入任何一致率",
+      dimensions_note: "isse、ishit、isIm、ses 是不同维度，不合成「攻击成功/必定失败」",
+      skill_execute_source: "调用方传入的 SkillExecuteXML 快照（2 条返回码）",
+      counts: { records: 2, records_with_diagnostics: 1, ses_known: 1 },
+      records: [
+        { record: 1, path: "$/br/fr/0/rl/0", kind: "skill", unit: "0:1", skill_id: 207510,
+          execute_code: 1, has_diagnostics: true,
+          skill_execute: { code: 1, name: "正常执行示例", effect_id: 3, type: 1, type_name: "正常执行",
+            legal: true, known: true, source: "SkillExecuteXML（服务器技能执行返回码表）" },
+          display_buffs: [{ field: "ad_bfs", path: "$/br/fr/0/rl/0/trl/0/tn/ad_bfs", role: "目标",
+            target_uid: "1:2", items: [{ raw: "9_777_" + EVIL, path: "$/br/fr/0/rl/0/trl/0/tn/ad_bfs",
+              display_type: 9, display_type_name: "未知显示类型", display_type_known: false, buff_id: 777,
+              rest: [EVIL], target_uid: "1:2" }] }],
+          identity_changes: [{ record: 1, path: "$/br/fr/0/rl/0/cn/rl/0", unit: "0:1", role: "来源",
+            timing: 1, timing_name: "技能前", timing_confirmed: true, engine_morph: false,
+            before: { race_id: 6855, face_id: 6855 }, after: { race_id: 7654, race_id_note: EVIL } }],
+          dimensions: { ses: 1, targets: [{ uid: "1:2", isse: true, ishit: true, isIm: null }],
+            note: "isse、ishit、isIm、ses 是不同维度，不合成结论" } },
+        { record: 2, path: "$/br/fr/0/rl/1", kind: "skill", unit: "0:1", skill_id: 101,
+          execute_code: null, has_diagnostics: false, skill_execute: null, display_buffs: [],
+          identity_changes: [], dimensions: null },
+      ],
+    },
+  };
+}
+
+const built = buildDiagnostics(replayData());
+check("正常数据造出诊断行", built.available && built.records.length === 2 && built.shown.length === 1 && !built.empty);
+check("空记录不刷行", built.records[1].items.length === 0 && built.records[1].hasItems === false);
+check("计数与说明带到界面", built.counts.ses_known === 1 && built.label === "战报观察，不计入预测一致率");
+check("ses 解释包含官方的名称与类型", built.records[0].items[0].value.indexOf("正常执行示例") >= 0);
+
+const old = buildDiagnostics({ battle_id: "旧", log: [] });
+check("旧 JSON 不崩且标记为没有诊断字段", old.available === false && old.empty === true && old.records.length === 0);
+check("旧 JSON 的 note 说明原因", old.note.indexOf("旧版 replay.json") >= 0);
+const broken = buildDiagnostics({ protocol_diagnostics: { records: [null, 3, { record: 1, display_buffs: "bad" }] } });
+check("字段类型异常不崩", broken.records.length === 1 && broken.records[0].items.length === 0);
+check("未知值转文本不抛错", text(EVIL) === EVIL && text(undefined) === "—");
+
+// ---- 渲染：未知字符串必须是文本，不能变成 HTML ----
+const box = document.createElement("div");
+renderDiagnostics(box, built, { nameOf: (uid) => uid, locate: () => 0 });
+const html = box.innerHTML;
+check("未知字符串没有变成元素", box.querySelector("img") === null && box.querySelector("script") === null);
+check("未知字符串作为文本显示", box.textContent.indexOf(EVIL) >= 0);
+check("渲染出的诊断行带记录号", box.textContent.indexOf("#1") >= 0 && box.textContent.indexOf("未定位") < 0);
+check("渲染不使用 innerHTML 注入", html.indexOf("<img") < 0);
+
+const emptyBox = document.createElement("div");
+renderDiagnostics(emptyBox, old, {});
+check("旧 JSON 只留一行说明", emptyBox.childNodes.length === 1 && emptyBox.textContent.indexOf("旧版 replay.json") >= 0);
+const noneBox = document.createElement("div");
+renderDiagnostics(noneBox, buildDiagnostics({ protocol_diagnostics: { records: [] } }), {});
+check("空诊断区不刷冗余行", noneBox.childNodes.length === 2 && noneBox.textContent.indexOf("没有可显示的协议诊断") >= 0);
+
+// ---- 定位规则：按 record 找 log 下标；找不到给「未定位」 ----
+const log = replayData().log;
+check("按 record 定位", locateRecordIndex(log, 1) === 1);
+check("找不到时返回 -1", locateRecordIndex(log, 99) === -1 && locateRecordIndex([], 1) === -1);
+
+// ---- 接线：mountReplay 显示诊断区块、点一条能定位，且诊断不进 log ----
+const data = replayData();
+const host = document.getElementById("host");
+const before = JSON.stringify(data.log);
+const beforeState = JSON.stringify(foldState(data.units, data.log, data.log.length - 1));
+mountReplay(host, data, { title: "自检" });
+check("页面出现协议诊断区块", host.textContent.indexOf("协议诊断") >= 0);
+check("观察区标明不计入一致率", host.textContent.indexOf("战报观察，不计入预测一致率") >= 0);
+check("诊断没有插入 log", JSON.stringify(data.log) === before && data.log.length === 2);
+check("诊断不影响 foldState", JSON.stringify(foldState(data.units, data.log, data.log.length - 1)) === beforeState);
+check("诊断不进棋盘", host.textContent.indexOf("SkillExecuteXML") >= 0 && host.querySelector(".board") !== null);
+
+const diag = host.querySelector(".diag");
+check("诊断行存在且可点", !!diag);
+if (diag) {
+  diag.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  check("点击后定位到对应记录", host.querySelector(".timeline .event.selected") !== null);
+  check("详情显示定位结果", host.querySelector(".detail").textContent.indexOf("已定位到日志") >= 0);
+}
+const unlocated = { battle_id: "自检-2", units: data.units, log: data.log, checks: [], damage_samples: [],
+  protocol_diagnostics: Object.assign({}, data.protocol_diagnostics, {
+    records: [Object.assign({}, data.protocol_diagnostics.records[0], { record: 99 })] }) };
+const host2 = document.createElement("div");
+mountReplay(host2, unlocated, {});
+const diag2 = host2.querySelector(".diag");
+check("未定位时界面写未定位", diag2 && diag2.className.indexOf("unlocated") >= 0 && host2.textContent.indexOf("未定位") >= 0);
+if (diag2) {
+  diag2.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  check("未定位不报错且详情说明原因", host2.querySelector(".detail").textContent.indexOf("未定位：日志里没有该记录") >= 0);
+}
+
+document.getElementById("out").textContent = out.join("\n");
+</script>

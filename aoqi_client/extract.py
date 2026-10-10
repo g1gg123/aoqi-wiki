@@ -1,4 +1,5 @@
 """从 SWF 中抽取图鉴记录、技能表与词条说明。"""
+import logging
 import re
 import xml.etree.ElementTree as ET
 
@@ -6,6 +7,8 @@ from aoqi_client.abc import AbcFile
 from aoqi_client.avm import Call, Ref, evaluate_cinit
 from aoqi_client.lingchu import clean_desc
 from aoqi_client.swf import abc_blocks, binary_blobs
+
+_LOG = logging.getLogger(__name__)
 
 ENTRY_XML = "mmo.battleconfig.data.EntryConfigXML__xmlClass"
 BUFFER_DESC_XML = "mmo.battleconfig.data.BufferDescConfigXML__xmlClass"
@@ -76,24 +79,50 @@ def extract_skills(battleconfig_swf):
     return skills
 
 
-def _xml_root(swf_bytes, symbol):
+def _xml_root(swf_bytes, symbol, repairs=None):
+    """内嵌 XML → 根节点：优先标准 XML 解析，只有登记的坏数据规则才修复。
+
+    两处已知不合法 XML（注释里有 `--` 连续短横）属于 `SkillEmbedEffectXML`（见
+    `protocol.KNOWN_XML_REPAIRS`），**不属于 SkillDescConfigXML 等其他表**：
+    未登记的坏 XML 一律抛 ExtractError，不用全局正则吞错。修复时记录表名、规则、次数与片段
+    （日志 + 可选的 repairs 列表，供来源清单与导出复用）。
+    """
+    from aoqi_client import protocol
     blob = binary_blobs(swf_bytes).get(symbol)
     if blob is None:
         raise ExtractError("没有找到内嵌配置 %s" % symbol)
+    text = blob.decode("utf-8", "replace").lstrip("﻿ \r\n\t")
     try:
-        return ET.fromstring(blob.decode("utf-8", "replace").lstrip("﻿ \r\n\t"))
-    except ET.ParseError as e:
-        raise ExtractError("%s 不是有效的 XML：%s" % (symbol, e))
+        return ET.fromstring(text)
+    except ET.ParseError as first:
+        rules = protocol.KNOWN_XML_REPAIRS.get(symbol) or ()
+        if not rules:
+            raise ExtractError("%s 不是有效的 XML：%s（该表没有登记的修复规则，不用正则吞错）"
+                               % (symbol, first))
+        for rule, note, origin in rules:
+            fixed, count, sample = protocol._apply_xml_repair(rule, text)
+            record = {"table": symbol, "rule": rule, "count": count, "note": note,
+                      "origin": origin, "sample": sample}
+            _LOG.warning("内嵌配置 %s：按既知坏数据规则 %s 修复 %d 处（%s）；片段 %r",
+                         symbol, rule, count, origin, (sample or "")[:80])
+            if repairs is not None:
+                repairs.append(record)
+            try:
+                return ET.fromstring(fixed)
+            except ET.ParseError as second:
+                raise ExtractError("%s 修好后仍不是有效的 XML：%s（原错误：%s）"
+                                   % (symbol, second, first))
+    raise ExtractError("%s 没有解析出根节点" % symbol)
 
 
-def extract_entries(battleconfig_swf):
+def extract_entries(battleconfig_swf, repairs=None):
     """战斗配置 EntryConfigXML 的词条说明：{词条名: {"desc": 说明, "type": "1"/"2"}}。
 
     type 为原值：从样本看 "2" 是通用词条（隐身、连携、暴伤提升），"1" 是精灵专属词条（无敌之力）。
     带参数的词条在说明里用 ARG 占位，由技能中的「[词条·参数]」代入。
     """
     entries = {}
-    for s in _xml_root(battleconfig_swf, ENTRY_XML).iter("s"):
+    for s in _xml_root(battleconfig_swf, ENTRY_XML, repairs).iter("s"):
         name = (s.get("n") or "").strip()
         if name:
             entries[name] = {"desc": clean_desc(s.get("d")), "type": (s.get("t") or "").strip()}
@@ -102,9 +131,10 @@ def extract_entries(battleconfig_swf):
     return entries
 
 
-def extract_buffer_names(battleconfig_swf):
+def extract_buffer_names(battleconfig_swf, repairs=None):
     """状态说明表 BufferDescConfigXML 中的状态名称集合（只有名称，没有效果说明）。"""
-    return {s.get("nm") for s in _xml_root(battleconfig_swf, BUFFER_DESC_XML).iter("s") if s.get("nm")}
+    return {s.get("nm") for s in _xml_root(battleconfig_swf, BUFFER_DESC_XML, repairs).iter("s")
+            if s.get("nm")}
 
 
 def extract_skill_desc(battleconfig_swf):
@@ -114,31 +144,45 @@ def extract_skill_desc(battleconfig_swf):
     skillBaseType（普攻技/超杀技/超必杀技/召唤技）、skillType（物攻/魔攻/超物攻/超魔攻/超攻/召唤）。
     表缺失或一行都解析不出时抛 ExtractError，不能静默当作官方分类已生效。
     """
-    # 延迟导入：protocol 依赖本模块的常量，这里在函数内导入避免循环。
-    from aoqi_client.protocol import SkillDescError, parse_skill_desc_xml
+    return extract_skill_desc_report(battleconfig_swf)["rows"]
+
+
+def extract_skill_desc_report(battleconfig_swf):
+    """同 `extract_skill_desc`，另返回原始属性、解析诊断、修复记录与重复 id（规格 E2）。
+
+    每次解析都写明来源：`source` 为「标准 XML 解析」或「已登记修复规则 + 标准 XML 解析」。
+    """
+    from aoqi_client.protocol import SKILL_DESC_XML as _SYMBOL, SkillDescError, parse_skill_desc_report
     blob = binary_blobs(battleconfig_swf).get(SKILL_DESC_XML)
     if blob is None:
         raise ExtractError("没有找到内嵌配置 %s" % SKILL_DESC_XML)
     try:
-        return parse_skill_desc_xml(blob.decode("utf-8", "replace"))
+        return parse_skill_desc_report(blob.decode("utf-8", "replace"), _SYMBOL)
     except SkillDescError as e:
         raise ExtractError("%s：%s" % (SKILL_DESC_XML, e))
 
 
-def extract_skill_execute(battleconfig_swf):
+def extract_skill_execute(battleconfig_swf, repairs=None):
     """SkillExecuteXML → {返回码: {"name", "effect_id", "type"}}。
 
     官方注释：code 是「服务器技能执行的返回码」，type=1 正常执行、type=2 技能受限不能发出。
     只用于把战报 rl[].ses 翻成人话；未知码保持未知，不据此新增服务端概率规则。
     """
+    return {key: row["normalized"] for key, row in
+            extract_skill_execute_report(battleconfig_swf, repairs).items()}
+
+
+def extract_skill_execute_report(battleconfig_swf, repairs=None):
+    """返回码行快照：XML 全部原始属性与规范值分开，旧提取入口保持原结果。"""
     rows = {}
-    for s in _xml_root(battleconfig_swf, SKILL_EXECUTE_XML).iter("s"):
+    for s in _xml_root(battleconfig_swf, SKILL_EXECUTE_XML, repairs).iter("s"):
         raw = (s.get("code") or "").strip()
         if raw == "" or not re.match(r"^[+-]?\d+$", raw):
             continue
-        rows[str(int(raw))] = {"name": (s.get("nm") or "").strip() or None,
+        rows[str(int(raw))] = {"raw": dict(s.attrib), "normalized": {
+                               "name": (s.get("nm") or "").strip() or None,
                                "effect_id": _optional_int(s.get("eid")),
-                               "type": _optional_int(s.get("type"))}
+                               "type": _optional_int(s.get("type"))}}
     if not rows:
         raise ExtractError("SkillExecuteXML 中没有技能执行返回码")
     return rows
@@ -149,9 +193,9 @@ def _optional_int(value):
     return int(text) if re.match(r"^[+-]?\d+$", text) else None
 
 
-def extract_restraint(battleconfig_swf):
+def extract_restraint(battleconfig_swf, repairs=None):
     """战斗配置属性克制表：按进攻方属性映射受击方属性及系数。"""
-    root = _xml_root(battleconfig_swf, RESTRAINT_XML)
+    root = _xml_root(battleconfig_swf, RESTRAINT_XML, repairs)
     map_node = root.find("map")
     mappings = {}
     if map_node is not None:

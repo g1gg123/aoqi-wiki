@@ -23,7 +23,7 @@ from aoqi_client.gamemsg import MessageError
 from aoqi_client.panel import PanelError
 from aoqi_client.pcap import PcapError
 from aoqi_client.progconfig import ConfigError
-from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_all
+from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_all, offline_fetch
 from aoqi_sim.compare import compare, injected_judgements
 from aoqi_sim.effects import PluginError
 from aoqi_sim.engine import Engine, SimulationError
@@ -137,6 +137,13 @@ def compare_text(report, inp):
     return "\n".join(lines) + "\n"
 
 
+def _fetch_sources(a):
+    """读官方资源：默认走 fetch_all（会联网取 start.xml）；--offline-cache 时只读本地缓存。"""
+    if getattr(a, "offline_cache", False):
+        return offline_fetch(a.cache, keys=KEYS)
+    return fetch_all(Downloader(a.cache), keys=KEYS)
+
+
 def cmd_from_report(a, downloader):
     target = _out_file(a.out)
     if getattr(a, "code", None) is not None:
@@ -170,7 +177,8 @@ def cmd_from_report(a, downloader):
     scene["formation_affix"] = {"0": a.affix, "1": opponent_affix}
     if opponent and has_opponent_affix:
         selection_warnings.append("敌方阵型加成取自对手阵容 addpi=%d（编号对应待验证）" % opponent_addpi)
-    src = load_sources(fetch_all(downloader, keys=KEYS).files)
+    fetched = _fetch_sources(a)
+    src = load_sources(fetched.files, provenance=getattr(fetched, "provenance", None))
     overrides = _read_json(a.enemy_panels) if not trial and a.enemy_panels else None
     inp, warnings = from_report(src, battle, raws, [] if trial else a.swap or [],
                                 None if trial else a.formation, overrides,
@@ -301,7 +309,8 @@ def cmd_from_code(a, downloader):
     for item in a.pick or []:
         base, iid = item.split("=")
         choice[int(base)] = int(iid)
-    src = load_sources(fetch_all(downloader, keys=KEYS).files)
+    fetched = _fetch_sources(a)
+    src = load_sources(fetched.files, provenance=getattr(fetched, "provenance", None))
     inp, warnings = from_formation(src, a.code, roster, lineup, choice, scene=scene, **_assembly(a, plugins))
     _write(target.resolve().parent, {target.name: _dump(inp)})
     for w in scene_warnings + warnings:
@@ -457,6 +466,8 @@ def main(argv=None):
                    help="按单位覆盖面板（精灵试用白板精英等）：阵营:单位ID=字段=数值,…，可重复")
     r.add_argument("--out", required=True, help="输出的战斗输入 JSON")
     r.add_argument("--cache", default=str(HERE / "cache"))
+    r.add_argument("--offline-cache", action="store_true",
+                   help="只读本地缓存读官方资源（不联网取 start.xml）；离线回归用")
     r.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
     c = sub.add_parser("from-code", help="从阵型代码 + 背包 + 敌方阵容生成战斗输入")
     c.add_argument("--code", required=True)
@@ -466,6 +477,8 @@ def main(argv=None):
     c.add_argument("--affix", type=int, choices=range(10), help="我方阵型加成编号（0–9）")
     c.add_argument("--out", required=True)
     c.add_argument("--cache", default=str(HERE / "cache"))
+    c.add_argument("--offline-cache", action="store_true",
+                   help="只读本地缓存读官方资源（不联网取 start.xml）；离线回归用")
     c.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
     for parser in (r, c):
         parser.add_argument("--preset", help="预设 ID 或以 .json 结尾的预设文件路径")

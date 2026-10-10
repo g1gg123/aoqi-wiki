@@ -430,9 +430,16 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
         r"\[[^\]]+\]的层数)获得额外效果：$")
     tier_line_re = re.compile(r"^(?:第\d+次(?:及以上|及以后)?|\d+层以上)：")
     for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
-        for n, c in enumerate(unit["skills"][kind].get("clauses") or [], 1):
+        skill = unit["skills"][kind]
+        for n, c in enumerate(skill.get("clauses") or [], 1):
             if kind == "ultimate" and is_king:
                 continue                        # 奇迹五王的超杀由奇迹机制覆盖（[奇迹连打]分段 + 奇迹插件），不再逐句翻译
+            # 旧输入没有分类字段，仍按原技能位装配；显式未知/非攻击类别不能套用该位的攻击触发器。
+            if ("kind_hint" in skill and skill["kind_hint"] is None
+                    and ("skill_class" not in skill or skill["skill_class"] is not None)):
+                clauses.append("%s：%s（不按普攻/超杀翻译：%s）"
+                               % (label, c, skill.get("kind_source") or "类别未确定"))
+                continue
             translation_clause = None
             lines = c.splitlines()
             if len(lines) > 1 and tier_header_re.match(lines[0].strip()):
@@ -454,15 +461,23 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             multiplier = skill.get("multiplier") or (skill.get("attack") or {}).get("multiplier")
             take(label, kind, n, c, translation_clause=translation_clause, multiplier=multiplier)
     for entry in (unit.get("skill_book") or {}).values():
+        # 官方类别是「召唤技／恢复技」这类非攻击基类，或类别未确定（kind_hint 为 None）时，
+        # 不能默认按普攻翻译（旧实现写的是 entry.get("kind_hint") or "normal"）。
+        # 保留未建模子句与原因；重放侧对这些技能同样记「其他技能」、不做技能预测，两边口径一致。
+        book_kind = entry.get("kind_hint", "normal")
         for n, clause in enumerate(entry.get("clauses") or [], 1):
+            if book_kind is None:
+                clauses.append("技能%s：%s（不按普攻/超杀翻译：%s）"
+                               % (entry["id"], clause,
+                                  entry.get("kind_source") or "类别未确定"))
+                continue
             if not handled or translate_skills:
                 if base_race == _LOVE_BASE and entry["id"] in _LOVE_SKILLS:
                     clause = _love_remainder(clause)
                     if not clause:
                         continue
                 pid = "子句:%s:%s:%d" % (unit.get("race_id"), entry["id"], n)
-                plugin, rest = translate_partial(clause, entry.get("kind_hint") or "normal", pid,
-                                                 skill_id=entry["id"])
+                plugin, rest = translate_partial(clause, book_kind, pid, skill_id=entry["id"])
                 if plugin is not None:
                     plugin = _apply_caster_base_to_lowest_health_effects(plugin, base_race)
                     translated.append({"id": pid, "plugin": plugin})

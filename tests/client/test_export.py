@@ -11,9 +11,11 @@ def spirit(rid, name, skills, form=""):
             "obtain": "活动", "desc": "简介", "form": form, "skills": skills}
 
 
-def skill(sid, name, overridden=False, desc="效果"):
-    return {"category": "普通技", "field": "norSkillNo", "skill_id": sid, "name": name,
+def skill(sid, name, overridden=False, desc="效果", **extra):
+    item = {"category": "普通技", "field": "norSkillNo", "skill_id": sid, "name": name,
             "desc": desc, "overridden": overridden}
+    item.update(extra)
+    return item
 
 
 SPIRITS = [spirit(7605, "[灵初]万血之冠·薇斯佩拉", [skill("107605", "荆冠敕令"),
@@ -63,10 +65,30 @@ def test_write_xlsx(tmp_path):
     ov, sk = wb["精灵总览"], wb["技能表"]
     assert [c.value for c in ov[1]] == ["raceId", "名字", "称号", "精灵名", "品质", "形态", "获取方式", "技能数"]
     assert ov.max_row == 3 and ov["F3"].value == "同名第1形态" and ov["H2"].value == 2
-    assert [c.value for c in sk[1]] == ["raceId", "名字", "序号", "分类", "技能ID", "技能名", "描述", "人工修正"]
+    assert [c.value for c in sk[1]] == ["raceId", "名字", "序号", "分类", "技能ID", "技能名", "描述", "人工修正",
+                                        "官方类别", "官方表", "攻击距离", "伤害类型", "类别来源", "技能位冲突",
+                                        "名字来源", "原文来源", "官方原值"]
     assert sk.max_row == 4
     assert sk["F3"].value == "自致血誓" and sk["H3"].value == "是" and sk["H2"].value in (None, "")
     assert ov.freeze_panes == "A2" and sk.freeze_panes == "A2"
+
+
+def test_write_xlsx_has_the_official_classification_columns(tmp_path):
+    """新列追加在末尾：旧列与旧表单不变，官方分类、来源与原始属性都能在 Excel 里查到（U08）。"""
+    classified = skill("107605", "荆冠敕令", official_class="普攻技/远程/超物攻/伤害",
+                       official_source="SkillDescConfigXML", attack_range="远程", damage_kind="physical",
+                       kind_source="官方 skillBaseType=普攻技", slot_conflict=True,
+                       name_source="人工修正", desc_source="官方配置",
+                       raw={"SkillDescConfigXML": {"attributes": {"id": "107605", "attackType": "远程",
+                                                                  "extra": "未知属性"}}})
+    p = tmp_path / "lingchu.xlsx"
+    write_xlsx(str(p), [spirit(7605, "[灵初]万血之冠·薇斯佩拉", [classified])])
+    sk = load_workbook(str(p))["技能表"]
+    row = [c.value for c in sk[2]]
+    assert row[3:8] == ["普通技", "107605", "荆冠敕令", "效果", None]
+    assert row[8:16] == ["普攻技/远程/超物攻/伤害", "SkillDescConfigXML", "远程", "physical",
+                         "官方 skillBaseType=普攻技", "是", "人工修正", "官方配置"]
+    assert "未知属性" in row[16]
 
 
 def test_write_xlsx_strips_illegal_chars(tmp_path):

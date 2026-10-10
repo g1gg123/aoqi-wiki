@@ -4,7 +4,7 @@
 观察同步只登记协议里的身份／技能／属性变化，不驱动引擎的变身钩子，也不增加任何一致项。
 """
 from aoqi_client.protocol import normalize_change_record
-from aoqi_sim.replay import CHECKS, replay, replay_text
+from aoqi_sim.replay import CHECKS, replay, replay_text, summarize
 from tests.sim.simbuild import make_input
 from tests.sim.test_replay import battle, by_key, good_records, rec, units
 
@@ -118,3 +118,41 @@ def test_t08_observation_is_stable_across_two_runs():
     first = replay(make_input(units()), battle(identity_battle()), {})["observation_sync"]
     second = replay(make_input(units()), battle(identity_battle()), {})["observation_sync"]
     assert first == second
+
+
+# ---- D1 追加：观察事件带角色；协议诊断不改变汇总指标与 observation_sync ----
+
+def test_d1_observation_events_carry_the_role_of_the_source_record():
+    """带 subject 的观察按「来源 cn / 目标 tn」记角色；缺 subject 的旧结果写明主人怎么定的。"""
+    records = identity_battle()
+    records[0]["changes"][0]["subject"] = {"role": "来源", "role_field": "cn", "team_id": 0,
+                                           "fighter_id": 1, "uid": "0:1"}
+    result = replay(make_input(units()), battle(records), {})
+    entry = result["observation_sync"]["events"][0]
+    assert entry["role"] == "来源" and entry["role_field"] == "cn"
+    assert entry["subject"]["uid"] == "0:1"
+    assert entry["record"] == 1 and entry["path"].endswith("/cn/rl/0")
+    assert entry["engine_morph"] is False and entry["timing_confirmed"] is True
+
+    legacy = replay(make_input(units()), battle(identity_battle()), {})["observation_sync"]["events"][0]
+    assert legacy["role"] == "来源" and "没有 subject" in legacy["subject_note"]
+
+
+def test_d1_protocol_diagnostics_do_not_touch_the_summary_metrics():
+    records = identity_battle()
+    records[0]["raw"]["ses"] = 1
+    records[0]["execute_code"] = 1
+    report = battle(records)
+    report["skill_execute_table"] = {"1": {"name": "正常执行示例", "effect_id": 3, "type": 1}}
+    with_diag = replay(make_input(units()), report, {})
+    without = replay(make_input(units()), battle(identity_battle()), {})
+
+    assert with_diag["protocol_diagnostics"]["empty"] is False
+    assert with_diag["protocol_diagnostics"]["prediction_supported"] is False
+    assert summarize([with_diag])["checks"] == summarize([without])["checks"]
+    assert with_diag["log"] == without["log"]
+    check = by_key(with_diag)["observation_sync"]
+    assert (check["checked"], check["matched"]) == (0, 0)
+    assert "不计入预测一致率" in with_diag["protocol_diagnostics"]["observation_label"]
+    text = replay_text(with_diag)
+    assert "协议诊断（战报观察，不计入预测一致率）" in text

@@ -413,7 +413,11 @@ def test_t12_frontend_buff_upper_limits_are_not_engine_rules():
     entry = parse_display_buff("1_40128_99_99")
     assert entry["buff_id"] == 40128
     assert entry["parts"][2:] == ["99", "99"]
-    assert set(entry) == {"display_type", "buff_id", "parts", "raw", "display_flag"}
+    assert set(entry) == {"display_type", "buff_id", "parts", "rest", "raw", "display_flag",
+                          "display_type_name", "display_type_known"}
+    # 新增的只是展示用的名称与原样保留的尾段，仍然没有被当成层数或上限
+    assert entry["rest"] == ["99", "99"] and entry["display_type_name"] == "出现"
+    assert entry["display_type_known"] is True and "99" not in str(entry["display_type"])
 
 
 # ---- D1 的常量口径（分类映射与技能号归属在 test_skill_classify.py 里详测） ----
