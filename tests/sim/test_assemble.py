@@ -236,9 +236,24 @@ def test_skill_book_clauses_in_insertion_order():
         "106550": {"id": 106550, "kind_hint": None, "clauses": ["出手前，获得50点气势"]}}
     out = assemble_unit(u, "拥有[免疫之力]", {"词条:免疫之力"}, ())
     assert u["plugins"][0] == "词条:免疫之力"
-    assert [p["id"] for p in u["plugins"][1:]] == ["子句:1:106551:1", "子句:1:106550:1"]
+    assert [p["id"] for p in u["plugins"][1:]] == ["子句:1:106551:1"]
     assert u["plugins"][1]["plugin"]["triggers"][0]["if"] == {"actor.is_owner": True, "skill.id": 106551}
-    assert out == {"clauses": ["技能106551：出手后，获得[战意]"], "entries": []}
+    assert out == {"clauses": ["技能106551：出手后，获得[战意]",
+                               "技能106550：出手前，获得50点气势（不按普攻/超杀翻译：类别未确定）"],
+                   "entries": []}
+
+
+def test_skill_book_without_a_confirmed_kind_is_not_translated_as_normal():
+    """kind_hint 为 None（官方非攻击基类或类别未确定）时不再默认按普攻翻译，只留未建模原因。"""
+    u = _unit(1)
+    u["skill_book"] = {"106550": {"id": 106550, "kind_hint": None,
+                                  "kind_source": "官方 skillBaseType=召唤技（不是普攻/超杀基类）",
+                                  "clauses": ["出手前，获得50点气势"]}}
+    out = assemble_unit(u, "", set(), ())
+    assert u["plugins"] == []                        # 没有内联子句插件，也没有默认普攻骨架
+    assert out["clauses"] == [
+        "技能106550：出手前，获得50点气势"
+        "（不按普攻/超杀翻译：官方 skillBaseType=召唤技（不是普攻/超杀基类））"]
 
 
 def test_generic_entry_keeps_duration_from_clause():

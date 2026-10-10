@@ -1,0 +1,458 @@
+{
+  "baseline_commit": "7e7e5ff",
+  "cases": 89,
+  "totals": {
+    "exact": 2550,
+    "total": 3406,
+    "fit": 3325
+  },
+  "damage_regressions": [],
+  "existing_check_regressions": [],
+  "per_case": {
+    "t3-1": {
+      "exact": 1,
+      "total": 1,
+      "fit": 1
+    },
+    "t3-2": {
+      "exact": 1,
+      "total": 14,
+      "fit": 1
+    },
+    "t3-3": {
+      "exact": 10,
+      "total": 10,
+      "fit": 10
+    },
+    "t3-4": {
+      "exact": 10,
+      "total": 10,
+      "fit": 10
+    },
+    "t3-5": {
+      "exact": 11,
+      "total": 11,
+      "fit": 11
+    },
+    "t3-6": {
+      "exact": 11,
+      "total": 11,
+      "fit": 11
+    },
+    "t3-7": {
+      "exact": 11,
+      "total": 11,
+      "fit": 11
+    },
+    "t3-8": {
+      "exact": 5,
+      "total": 5,
+      "fit": 5
+    },
+    "t3-9": {
+      "exact": 4,
+      "total": 9,
+      "fit": 9
+    },
+    "t3-10": {
+      "exact": 4,
+      "total": 9,
+      "fit": 9
+    },
+    "t3-11": {
+      "exact": 4,
+      "total": 9,
+      "fit": 9
+    },
+    "t4-1": {
+      "exact": 6,
+      "total": 6,
+      "fit": 6
+    },
+    "t4-2": {
+      "exact": 18,
+      "total": 18,
+      "fit": 18
+    },
+    "t4-3": {
+      "exact": 1,
+      "total": 1,
+      "fit": 1
+    },
+    "t4-4": {
+      "exact": 18,
+      "total": 18,
+      "fit": 18
+    },
+    "t4-5": {
+      "exact": 18,
+      "total": 18,
+      "fit": 18
+    },
+    "t4-6": {
+      "exact": 18,
+      "total": 18,
+      "fit": 18
+    },
+    "trial-11-1": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-11-2": {
+      "exact": 36,
+      "total": 36,
+      "fit": 36
+    },
+    "trial-11-3": {
+      "exact": 34,
+      "total": 34,
+      "fit": 34
+    },
+    "trial-11-4": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-11-5": {
+      "exact": 0,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-11-6": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-11-7": {
+      "exact": 0,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-11-8": {
+      "exact": 0,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-12-1": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-12-2": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-12-3": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-12-4": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-12-5": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-12-6": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-12-7": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-12-8": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-13-1": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-14-1": {
+      "exact": 4,
+      "total": 4,
+      "fit": 4
+    },
+    "trial-14-2": {
+      "exact": 54,
+      "total": 54,
+      "fit": 54
+    },
+    "trial-14-3": {
+      "exact": 1,
+      "total": 1,
+      "fit": 1
+    },
+    "trial-14-4": {
+      "exact": 1,
+      "total": 1,
+      "fit": 1
+    },
+    "trial-15-1": {
+      "exact": 16,
+      "total": 16,
+      "fit": 16
+    },
+    "trial-15-2": {
+      "exact": 12,
+      "total": 12,
+      "fit": 12
+    },
+    "trial-16-1": {
+      "exact": 101,
+      "total": 101,
+      "fit": 101
+    },
+    "trial-16-2": {
+      "exact": 101,
+      "total": 101,
+      "fit": 101
+    },
+    "trial-17-1": {
+      "exact": 61,
+      "total": 83,
+      "fit": 61
+    },
+    "trial-17-2": {
+      "exact": 83,
+      "total": 83,
+      "fit": 83
+    },
+    "trial-17-3": {
+      "exact": 0,
+      "total": 47,
+      "fit": 47
+    },
+    "trial-18-1": {
+      "exact": 1,
+      "total": 1,
+      "fit": 1
+    },
+    "trial-18-2": {
+      "exact": 1,
+      "total": 1,
+      "fit": 1
+    },
+    "trial-18-3": {
+      "exact": 1,
+      "total": 1,
+      "fit": 1
+    },
+    "trial-18-4": {
+      "exact": 1,
+      "total": 1,
+      "fit": 1
+    },
+    "trial-19-1": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-19-2": {
+      "exact": 4,
+      "total": 4,
+      "fit": 4
+    },
+    "trial-19-3": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-21-1": {
+      "exact": 20,
+      "total": 20,
+      "fit": 20
+    },
+    "trial-21-2": {
+      "exact": 20,
+      "total": 20,
+      "fit": 20
+    },
+    "trial-21-3": {
+      "exact": 22,
+      "total": 22,
+      "fit": 22
+    },
+    "trial-21-4": {
+      "exact": 22,
+      "total": 22,
+      "fit": 22
+    },
+    "trial-21-5": {
+      "exact": 5,
+      "total": 5,
+      "fit": 5
+    },
+    "trial-21-6": {
+      "exact": 5,
+      "total": 5,
+      "fit": 5
+    },
+    "trial-21-7": {
+      "exact": 8,
+      "total": 8,
+      "fit": 8
+    },
+    "trial-21-8": {
+      "exact": 5,
+      "total": 5,
+      "fit": 5
+    },
+    "trial-21-9": {
+      "exact": 101,
+      "total": 101,
+      "fit": 101
+    },
+    "trial-21-10": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "trial-21-11": {
+      "exact": 101,
+      "total": 101,
+      "fit": 101
+    },
+    "10-05-anmoyan": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "10-05-siling": {
+      "exact": 76,
+      "total": 76,
+      "fit": 76
+    },
+    "10-05-weilai": {
+      "exact": 13,
+      "total": 13,
+      "fit": 13
+    },
+    "trial-28-A": {
+      "exact": 1,
+      "total": 3,
+      "fit": 1
+    },
+    "trial-28-b": {
+      "exact": 0,
+      "total": 0,
+      "fit": 0
+    },
+    "trial-28-c": {
+      "exact": 5,
+      "total": 5,
+      "fit": 5
+    },
+    "trial-28-d": {
+      "exact": 5,
+      "total": 15,
+      "fit": 13
+    },
+    "trial-29-qycy": {
+      "exact": 0,
+      "total": 0,
+      "fit": 0
+    },
+    "trial-29-wzmm": {
+      "exact": 4,
+      "total": 4,
+      "fit": 4
+    },
+    "trial-30-yyw+fns-vs-wzmm": {
+      "exact": 3,
+      "total": 3,
+      "fit": 3
+    },
+    "trial-30-yyw+fns+ng-vs-wzmm": {
+      "exact": 2,
+      "total": 2,
+      "fit": 2
+    },
+    "trial-31-nocontract": {
+      "exact": 5,
+      "total": 5,
+      "fit": 5
+    },
+    "trial-32-A": {
+      "exact": 0,
+      "total": 0,
+      "fit": 0
+    },
+    "trial-32-A2": {
+      "exact": 0,
+      "total": 0,
+      "fit": 0
+    },
+    "trial-32-B1": {
+      "exact": 0,
+      "total": 0,
+      "fit": 0
+    },
+    "trial-32-B2": {
+      "exact": 0,
+      "total": 0,
+      "fit": 0
+    },
+    "trial-32-C1": {
+      "exact": 0,
+      "total": 0,
+      "fit": 0
+    },
+    "trial-32-C2": {
+      "exact": 0,
+      "total": 0,
+      "fit": 0
+    },
+    "trial-32-D": {
+      "exact": 39,
+      "total": 126,
+      "fit": 108
+    },
+    "trial-33-miracle": {
+      "exact": 27,
+      "total": 137,
+      "fit": 137
+    },
+    "trial-35-1": {
+      "exact": 0,
+      "total": 77,
+      "fit": 77
+    },
+    "trial-35-2": {
+      "exact": 0,
+      "total": 77,
+      "fit": 77
+    },
+    "trial-35-3": {
+      "exact": 75,
+      "total": 77,
+      "fit": 75
+    },
+    "trial-35-4": {
+      "exact": 69,
+      "total": 93,
+      "fit": 72
+    },
+    "trial-35-5": {
+      "exact": 38,
+      "total": 49,
+      "fit": 48
+    },
+    "trial-35-6": {
+      "exact": 0,
+      "total": 131,
+      "fit": 131
+    }
+  }
+}

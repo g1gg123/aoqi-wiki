@@ -1,4 +1,5 @@
 """资源版本解析（start.xml + versiondata）与带缓存的下载器。"""
+import glob
 import os
 import time
 import xml.etree.ElementTree as ET
@@ -7,6 +8,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from aoqi_client import provenance as provenance_mod
 from aoqi_client.swf import SwfError, binary_blobs
 
 BASE = "https://aoqi.100bt.com/play/"
@@ -29,7 +31,13 @@ NEEDED = {
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
-Resources = namedtuple("Resources", "files version urls")
+class Resources(namedtuple("_Resources", "files version urls")):
+    """保留三字段元组合同；来源信息是可选附加属性，不参与解包。"""
+
+    def __new__(cls, files, version, urls, provenance=None):
+        result = super(Resources, cls).__new__(cls, files, version, urls)
+        result.provenance = provenance
+        return result
 
 
 class ResourceError(Exception):
@@ -69,6 +77,20 @@ def parse_versiondata(swf_bytes):
             raise ResourceError("版本清单 XML 无效：%s" % e)
         return {f.get("n"): f.get("v") for f in root.iter("f") if f.get("n") and f.get("v")}
     raise ResourceError("版本清单 SWF 中没有 <version> 数据")
+
+
+def resolve_version(path, overrides, manifest):
+    """资源路径 → (有效版本, 选择依据)；找不到时 (None, None)。
+
+    `start.xml` 的热更新覆盖项优先于 versiondata 清单，依据逐条返回而不是只给版本号。
+    """
+    version = overrides.get(path)
+    if version:
+        return version, provenance_mod.BASIS_OVERRIDE
+    version = manifest.get(path)
+    if version:
+        return version, provenance_mod.BASIS_MANIFEST
+    return None, None
 
 
 def resolve(path, overrides, manifest):
@@ -130,21 +152,143 @@ class Downloader:
         self._last = self.clock()
 
 
-def fetch_all(downloader, now_ms=None, log=print, keys=None):
+def _cached_path(cache_dir, path):
+    return os.path.join(cache_dir, "play", *path.split("/"))
+
+
+def _only_candidate(pattern, label, explicit=None):
+    """在缓存里找唯一的 `<路径>~<版本>.swf`；多个候选时要求显式指定，不按时间或文件名猜。"""
+    candidates = sorted(glob.glob(pattern))
+    if not candidates:
+        raise ResourceError("缓存里没有 %s（%s）" % (label, pattern))
+    if explicit is not None:
+        target = "%s~%s.swf" % (pattern[:-len("~*.swf")], explicit)
+        if target not in candidates:
+            raise ResourceError("缓存里没有 %s 的显式版本 %s（候选：%s）"
+                                % (label, explicit, "、".join(os.path.basename(x) for x in candidates)))
+        return target
+    if len(candidates) > 1:
+        raise ResourceError("缓存里 %s 有多个版本：%s；请用显式版本指定（不按时间或文件名大小猜）"
+                            % (label, "、".join(os.path.basename(x) for x in candidates)))
+    return candidates[0]
+
+
+def offline_fetch(cache_dir, keys=None, log=print, start=None, versions=None, provenance=None):
+    """**不联网**从本地缓存读资源（规格 E1 的「显式离线输入」）。
+
+    - `start`：可选的 start.xml 内容（bytes/str）或路径；不传时在缓存里找唯一的 `start~*.xml`，
+      都没有就不用覆盖表（版本依据写「版本清单（versiondata）」）；
+    - 版本清单：按 start 里的版本找 `versiondata~<v>.swf`，找不到即报错；
+      没有 start 时才使用缓存里唯一的 `versiondata~*.swf`；
+    - `versions`：{key: 版本} 显式指定时优先，依据写「显式版本」；
+    - 每个资源必须能在缓存里找到对应的 `<路径>~<版本>.swf`，否则报错并列出候选，
+      **不按 mtime 或文件名大小猜版本**；本函数只读，不写缓存、不联网。
+    """
+    overrides, manifest, start_note = {}, {}, "离线未提供 start.xml：版本只按 versiondata 清单"
+    if start is None:
+        found = sorted(glob.glob(os.path.join(cache_dir, "play", "start~*.xml")))
+        if len(found) == 1:
+            start = found[0]
+        elif len(found) > 1:
+            raise ResourceError("缓存里有多个 start.xml：%s；请用 start 显式指定"
+                                % "、".join(os.path.basename(x) for x in found))
+    if start is not None:
+        if isinstance(start, bytes):
+            text = start.decode("utf-8", "replace")
+        elif isinstance(start, str) and os.path.exists(start):
+            with open(start, "rb") as stream:
+                text = stream.read().decode("utf-8", "replace")
+        else:
+            text = str(start)
+        version, overrides = parse_start(text)
+        manifest_file = os.path.join(cache_dir, "play", "versiondata~%s.swf" % version)
+        if not os.path.exists(manifest_file):
+            raise ResourceError("start.xml 指定的版本清单不存在：%s；不能改用其他版本" % manifest_file)
+        manifest = parse_versiondata(_read(manifest_file))
+        start_note = "离线 start.xml（热更新覆盖 %d 项）+ 版本清单 %s" % (len(overrides), version)
+        log("离线资源：%s" % start_note)
+    else:
+        manifest_file = _only_candidate(os.path.join(cache_dir, "play", "versiondata~*.swf"),
+                                        "版本清单 versiondata")
+        manifest = parse_versiondata(_read(manifest_file))
+        log("离线资源：%s（%s）" % (start_note, os.path.basename(manifest_file)))
+    files, urls, records = {}, {}, []
+    for key, path in NEEDED.items():
+        if keys is not None and key not in keys:
+            continue
+        explicit = (versions or {}).get(key)
+        if explicit:
+            version, basis = explicit, provenance_mod.BASIS_EXPLICIT
+        else:
+            version, basis = resolve_version(path, overrides, manifest)
+            if not version:
+                raise ResourceError("版本清单中找不到资源 %s" % path)
+        target = _only_candidate(_cached_path(cache_dir, path) + "~*.swf", path, explicit=version)
+        data = _read(target)
+        files[key] = data
+        record = provenance_mod.resource_record(
+            key, path, data, "%s%s~%s.swf" % (BASE, path, version), version, basis,
+            source=provenance_mod.SOURCE_OFFLINE)
+        records.append(record)
+        urls[key] = record["url"]
+        log("离线读取 %s（%s）" % (urls[key], basis))
+    version_of_manifest = (manifest_file.rsplit("~", 1)[-1].split(".")[0]
+                           if "~" in os.path.basename(manifest_file) else None)
+    snap = provenance_mod.snapshot(records, [], note=start_note + "；只读本地缓存，未联网",
+                                   manifest_version=version_of_manifest)
+    if provenance is not None:
+        provenance.update(snap)
+    return Resources(files, version_of_manifest, urls, snap)
+
+
+def _read(path):
+    with open(path, "rb") as stream:
+        return stream.read()
+
+
+def fetch_all(downloader, now_ms=None, log=print, keys=None, provenance=None):
     """按 start.xml → versiondata → 各资源 的顺序下载，返回 Resources。
 
     keys 为 NEEDED 中的键名列表，只下载这些资源；为 None 时全部下载。
+
+    `Resources.provenance` 是新追加的可选字段（来源清单：版本选择依据、最终 URL、SHA-256、
+    大小、来源），旧的三元组用法不受影响。`provenance` 参数可再传一个 dict，函数会把同一份
+    清单写进去，便于旧调用点按原样取 `files` 的同时拿到来源信息。
     """
     stamp = now_ms if now_ms is not None else int(time.time() * 1000)
     start = downloader.get_bytes("%sstart~%d.xml" % (BASE, stamp), cache=False)
     version, overrides = parse_start(start.decode("utf-8", "replace"))
     log("资源版本：%s（热更新覆盖 %d 项）" % (version, len(overrides)))
     manifest = parse_versiondata(downloader.get_bytes("%sversiondata~%s.swf" % (BASE, version)))
-    files, urls = {}, {}
+    files, urls, records = {}, {}, []
     for key, path in NEEDED.items():
         if keys is not None and key not in keys:
             continue
-        urls[key] = resolve(path, overrides, manifest)
+        resolved, basis = resolve_version(path, overrides, manifest)
+        if not resolved:
+            raise ResourceError("版本清单中找不到资源 %s" % path)
+        url = "%s%s~%s.swf" % (BASE, path, resolved)
+        urls[key] = url
         log("下载 %s" % urls[key])
-        files[key] = downloader.get_bytes(urls[key])
-    return Resources(files, version, urls)
+        try:
+            data = downloader.get_bytes(url)
+        except FetchError as exc:
+            # 关键资源失败仍要失败，但把资源路径、状态与原因留在来源清单里（传了 provenance 时）
+            records.append(provenance_mod.resource_record(
+                key, path, None, url, resolved, basis, source=provenance_mod.SOURCE_ONLINE,
+                extra={"status": "下载失败", "reason": str(exc)}))
+            snap = provenance_mod.snapshot(records, [], note="线上 fetch 中断：%s" % exc)
+            if provenance is not None:
+                provenance.update(snap)
+            raise
+        files[key] = data
+        records.append(provenance_mod.resource_record(
+            key, path, data, url, resolved, basis, source=provenance_mod.SOURCE_ONLINE,
+            extra={"status": "已下载"}))
+    snap = provenance_mod.snapshot(
+        records, [], note="线上 fetch：start.xml 热更新覆盖优先于 versiondata 清单；"
+                          "版本取覆盖/清单值，不用文件时间或最大文件名推断",
+        manifest_version=version)
+    if provenance is not None:
+        provenance.update(snap)
+    return Resources(files, version, urls, snap)

@@ -95,3 +95,14 @@ button { font: inherit; padding: 4px 10px; cursor: pointer; }
 .sim-modal h3 { margin: 0 0 10px; }
 .sim-slider { display: grid; grid-template-columns: 70px 1fr 130px; gap: 8px; align-items: center; margin: 6px 0; }
 .sim-warn { border: 1px solid var(--warn); color: var(--warn); padding: 6px 10px; margin: 6px 0; }
+
+/* ---- 协议诊断（增量 D：战报观察，独立于预测） ---- */
+.diag-block { margin: 10px 0; }
+.diag-block h3 { margin: 6px 0; }
+.diagnostics { max-height: 320px; overflow: auto; }
+.diag { border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: 4px 8px; margin: 4px 0; cursor: pointer; }
+.diag:hover { border-color: var(--accent); }
+.diag.unlocated { border-left-color: var(--muted); cursor: default; }
+.diag-head { font-weight: 600; }
+.diag-line { font-size: 12px; word-break: break-all; }
+.diag-line .muted { margin-right: 4px; }

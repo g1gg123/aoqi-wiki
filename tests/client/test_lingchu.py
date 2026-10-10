@@ -91,6 +91,61 @@ def test_missing_skills():
         {"race_id": 7605, "name": "[灵初]万血之冠·薇斯佩拉", "field": "yuanLiSkillNo", "skill_id": "706799"}]
 
 
+CLASS_TABLE = {
+    "107605": {"id": 107605, "attackType": "远程", "bossSkill": 0, "ft": "伤害",
+               "skillBaseType": "普攻技", "skillType": "超物攻"},
+    "207605": {"id": 207605, "attackType": "近身", "bossSkill": 0, "ft": "伤害",
+               "skillBaseType": "超杀技", "skillType": "超魔攻"},
+}
+CLASS_RAW = {"107605": {"attributes": {"id": "107605", "attackType": "远程", "extra": "未知属性"}}}
+
+
+def test_skills_carry_official_classification_and_keep_overrides_apart():
+    """图鉴技能条目带官方分类与来源；人工修正不冒充官方分类（U08）。"""
+    pets = {"7605": pet(7605, "[灵初]万血之冠·薇斯佩拉", norSkillNo=107605, ultSkillNo=207605)}
+    out = build_spirits(pets, SKILLS, {"207605": {"name": "自致血誓"}}, CLASS_TABLE, CLASS_RAW)
+    normal, ultimate = out[0]["skills"]
+    assert normal["official"] == CLASS_TABLE["107605"]
+    assert normal["official_source"] == "SkillDescConfigXML"
+    assert normal["official_class"] == "普攻技/远程/超物攻/伤害"
+    assert normal["kind"] == "normal" and normal["kind_source"] == "官方 skillBaseType=普攻技"
+    assert normal["attack_range"] == "远程" and normal["damage_kind"] == "physical"
+    assert normal["raw"]["SkillDescConfigXML"]["attributes"]["extra"] == "未知属性"
+    assert normal["source_tables"] == ["SkillConfigSimple*.MAP", "SkillDescConfigXML"]
+    assert normal["name_source"] == "官方配置" and normal["desc_source"] == "官方配置"
+    # 人工修正只改名字，官方分类仍来自官方表，两者分开记
+    assert ultimate["name"] == "自致血誓" and ultimate["name_source"] == "人工修正"
+    assert ultimate["desc_source"] == "官方配置" and ultimate["official"] == CLASS_TABLE["207605"]
+    assert ultimate["kind"] == "ultimate" and ultimate["damage_kind"] == "magic"
+    assert normal["legacy_kind"] == "normal" and normal["slot_conflict"] is False
+    assert normal["slot_expectation"] == ["普攻技"]
+
+
+def test_slot_conflict_keeps_both_sides_without_swapping_fields():
+    """官方分类与技能位矛盾时两者都保留，不交换技能位、不改写技能号（U08）。"""
+    table = dict(CLASS_TABLE, **{"207605": {"id": 207605, "attackType": "远程", "bossSkill": 0,
+                                            "ft": "伤害", "skillBaseType": "普攻技",
+                                            "skillType": "超物攻"}})
+    pets = {"7605": pet(7605, "[灵初]万血之冠·薇斯佩拉", norSkillNo=107605, ultSkillNo=207605)}
+    out = build_spirits(pets, SKILLS, None, table)
+    ultimate = out[0]["skills"][1]
+    assert ultimate["field"] == "ultSkillNo" and ultimate["skill_id"] == "207605"
+    assert ultimate["kind"] == "normal" and ultimate["kind_conflict"] is True
+    assert ultimate["slot_conflict"] is True and "不交换技能位" in ultimate["slot_conflict_note"]
+
+
+def test_missing_classification_table_is_marked_as_fallback():
+    """没有官方分类表时照常导出，但每条技能写明兜底来源（U08）。"""
+    pets = {"7605": pet(7605, "[灵初]万血之冠·薇斯佩拉", norSkillNo=107605)}
+    out = build_spirits(pets, SKILLS)
+    skill = out[0]["skills"][0]
+    assert skill["official"] is None and skill["official_source"] is None
+    assert skill["kind"] == "normal" and "技能号首位启发式" in skill["kind_source"]
+    assert skill["attack_range"] is None and skill["damage_kind"] is None
+    assert "缺少 SkillDescConfigXML 分类表" in skill["class_diagnostics"][0]
+    assert skill["source_tables"] == ["SkillConfigSimple*.MAP"]
+
+
 def test_load_overrides(tmp_path):
     assert load_overrides(str(tmp_path / "无.json")) == {}
     p = tmp_path / "o.json"

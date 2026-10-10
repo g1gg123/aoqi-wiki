@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
-"""离线分类差异清单与面板公式差异清单（规格 D1、F 的交付物）。
+"""离线分类差异清单、技能归属索引、面板公式差异清单与配置快照（规格 A/B/C/E 的交付物）。
 
 用法：
     python tools/protocol_diagnostics.py --battleconfig <battleconfig SWF 路径> \
-        --dictionary <图鉴 JSON 路径> --out <输出目录>
+        --dictionary <图鉴 JSON 路径> --out <输出目录> [--snapshot <快照 JSON 路径>]
 
-两份清单：
-1. 技能分类差异：技能号、旧分类（技能号首位启发式）、官方分类（SkillDescConfigXML）、来源与兜底原因；
-2. 面板公式差异：`.survey/面板公式.md` 的直译 vs `aoqi_client/panel.py`，含覆盖缺口与未确认项。
+产物：
+1. 技能分类差异：技能号、旧分类（技能号首位启发式）、官方分类（SkillDescConfigXML）、来源与兜底原因，
+   以及技能归属（候选 raceId、是否在图鉴、依据、是否多个图鉴关联）；
+2. 技能归属索引（`skill-ownership-index.json`）：技能号、原分类、候选 raceId、依据、执行者/借用来源；
+3. 面板公式差异：`.survey/面板公式.md` 的直译 vs `aoqi_client/panel.py`，含覆盖缺口与未确认项；
+4. 可选 `--snapshot`：本项目实际消费的两张表的配置快照（配合 `tools/config_diff.py diff` 使用）。
 
 只读输入，结果写到 `--out`。缺资源或解析失败时明确报错，不静默当作官方分类已生效。
 """
@@ -18,13 +21,18 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
+from aoqi_client import snapshot as snapshot_mod  # noqa: E402
 from aoqi_client.extract import ExtractError, extract_skill_desc, extract_skill_execute  # noqa: E402
 from aoqi_client.panel_check import (BASIC_ATTRIBUTES, DIFFERENCE_NOTES, LEDGER,  # noqa: E402
                                      isolate, official_panel)
-from aoqi_client.protocol import (legacy_kind_hint, resolve_skill_kind, skill_class_name)  # noqa: E402
+from aoqi_client.protocol import (AUTO_CHESS_NOTE, dictionary_skill_index, legacy_kind_hint,  # noqa: E402
+                                  resolve_skill_kind, skill_class_name, skill_ownership,
+                                  skill_ownership_index)
 
 # 技能分类差异清单里保留的最大行数（完整清单写到 JSON）
 MAX_ROWS = 500
+# 技能快照里的表名（与 tools/config_diff.py 的 snapshot 子命令一致）
+SNAPSHOT_TABLES = ("SkillDescConfigXML", "SkillExecuteXML")
 
 
 def _read_swf(path):
@@ -43,12 +51,15 @@ def load_dictionary(path):
     return {str(k): v for k, v in (data or {}).items() if isinstance(v, dict)}
 
 
-def skill_class_diff(table, dictionary, fields=("norSkillNo", "ultSkillNo")):
-    """技能分类差异清单。
+def skill_class_diff(table, dictionary, fields=("norSkillNo", "ultSkillNo"), index=None):
+    """技能分类差异清单（含技能归属）。
 
-    对每只精灵的每个技能位给出：技能号、旧分类、官方分类、来源与兜底原因。
-    官方表里没有该技能号时来源写「缺表兜底」；官方类别不是普攻/超杀基类时写「不冒充攻击骨架」。
+    对每只精灵的每个技能位给出：技能号、旧分类、官方分类、来源与兜底原因，以及归属信息
+    （候选 raceId、是否在图鉴、依据、是否多个图鉴关联）。归属只说明编号属于谁，
+    **不证明技能可用或触发条件**；执行者种族不是归属证据（这里没有执行者上下文）。
+    `index` 可传入 `protocol.dictionary_skill_index` 的结果，避免逐行重扫图鉴。
     """
+    index = index if index is not None else dictionary_skill_index(dictionary)
     rows = []
     for race_id, pet in sorted(dictionary.items()):
         for field in fields:
@@ -62,6 +73,8 @@ def skill_class_diff(table, dictionary, fields=("norSkillNo", "ultSkillNo")):
             official = table.get(str(skill_id))
             legacy = legacy_kind_hint(skill_id)
             kind, source, conflict = resolve_skill_kind(skill_id, official, legacy)
+            owner = skill_ownership(skill_id, table, dictionary,
+                                    associations=index.get(str(skill_id)) or [])
             reason = None
             if official is None:
                 reason = "官方分类表里没有该技能号，按技能号首位启发式兜底"
@@ -77,7 +90,12 @@ def skill_class_diff(table, dictionary, fields=("norSkillNo", "ultSkillNo")):
                          "official_ft": (official or {}).get("ft"),
                          "official_boss_skill": (official or {}).get("bossSkill"),
                          "resolved_kind": kind, "kind_source": source,
-                         "conflict": conflict, "fallback_reason": reason})
+                         "conflict": conflict, "fallback_reason": reason,
+                         "candidate_race_id": owner["candidate_race_id"],
+                         "candidates": owner["candidates"], "owned": owner["owned"],
+                         "ownership_source": owner["source"], "ownership_basis": owner["basis"],
+                         "associations": owner["associations"], "ambiguous_owner": owner["ambiguous"],
+                         "executor_race": owner["executor_race"]})
     return rows
 
 
@@ -149,19 +167,35 @@ def panel_formula_report(cases=PANEL_CASES):
     return out
 
 
-def render_text(classification, panel, table_size):
+def render_text(classification, panel, table_size, ownership_rows=None):
     lines = ["协议诊断离线清单（只读官方缓存生成）", ""]
     lines.append("一、技能分类差异（官方 SkillDescConfigXML，共 %d 行）" % table_size)
-    lines.append("技能号 | 旧分类 | 官方类别 | 官方分类 | 最终类别 | 来源 | 兜底原因")
+    lines.append("技能号 | 旧分类 | 官方类别 | 官方分类 | 最终类别 | 来源 | 兜底原因 | 归属候选 | 归属依据")
     for row in classification[:MAX_ROWS]:
-        lines.append("%s | %s | %s | %s | %s | %s | %s" % (
+        lines.append("%s | %s | %s | %s | %s | %s | %s | %s | %s" % (
             row["skill_id"], row["legacy_kind"] or "—", row["official_base_type"] or "—",
             row["official_class"] or "—", row["resolved_kind"] or "—", row["kind_source"],
-            row["fallback_reason"] or "—"))
+            row["fallback_reason"] or "—",
+            ("多个：%s" % "、".join(map(str, row["candidates"]))) if row["ambiguous_owner"]
+            else (row["candidate_race_id"] if row["candidate_race_id"] is not None else "—"),
+            row["ownership_basis"] or "—"))
     if len(classification) > MAX_ROWS:
         lines.append("…… 其余 %d 行见 JSON" % (len(classification) - MAX_ROWS))
+    if ownership_rows:
+        ambiguous = [r for r in ownership_rows if r["ambiguous"]]
+        lines.append("")
+        lines.append("二、技能归属索引（图鉴技能位共 %d 个技能号；同一技能号多个关联 %d 个）"
+                     % (len(ownership_rows), len(ambiguous)))
+        for row in ownership_rows[:MAX_ROWS]:
+            if not row["ambiguous"] and row["candidate_race_id"] is not None:
+                continue
+            lines.append("%s | %s | 候选 %s | %s | %s" % (
+                row["skill_id"], row["kind"] or "未确定",
+                "、".join(map(str, row["candidates"])) or "无",
+                row["source"] or "无依据", row["note"] or "—"))
+        lines.append("自走棋：%s" % AUTO_CHESS_NOTE)
     lines.append("")
-    lines.append("二、面板公式差异（`.survey/面板公式.md` 直译 vs aoqi_client/panel.py）")
+    lines.append("三、面板公式差异（`.survey/面板公式.md` 直译 vs aoqi_client/panel.py）")
     for case in panel["cases"]:
         lines.append("用例：%s" % case["case"])
         for name, item in case["variants"].items():
@@ -179,10 +213,13 @@ def render_text(classification, panel, table_size):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="离线协议诊断清单（技能分类 + 面板公式）")
+    parser = argparse.ArgumentParser(description="离线协议诊断清单（技能分类/归属索引 + 面板公式）")
     parser.add_argument("--battleconfig", required=True, help="battleconfig SWF 路径（只读）")
     parser.add_argument("--dictionary", help="图鉴 JSON 路径（可选，用于技能号归属清单）")
     parser.add_argument("--out", required=True, help="输出目录")
+    parser.add_argument("--snapshot", help="可选：把 SkillDescConfigXML/SkillExecuteXML 写成配置快照 JSON")
+    parser.add_argument("--snapshot-all-tables", action="store_true",
+                        help="快照额外收录 EntryConfigXML 与 BufferDescConfigXML")
     args = parser.parse_args()
 
     data = _read_swf(args.battleconfig)
@@ -196,8 +233,10 @@ def main():
         execute = None
         print("警告：技能执行返回码表未提取（%s）" % e)
     dictionary = load_dictionary(args.dictionary)
-    rows = skill_class_diff(table, dictionary)
+    index = dictionary_skill_index(dictionary)
+    rows = skill_class_diff(table, dictionary, index=index)
     summary = classification_summary(rows, table)
+    ownership_rows = skill_ownership_index(table, dictionary) if dictionary else []
     panel = panel_formula_report()
 
     os.makedirs(args.out, exist_ok=True)
@@ -205,6 +244,7 @@ def main():
     class_md = os.path.join(args.out, "skill-classification.md")
     panel_json = os.path.join(args.out, "panel-formula-diff.json")
     panel_md = os.path.join(args.out, "panel-formula-diff.md")
+    ownership_json = os.path.join(args.out, "skill-ownership-index.json")
     with open(class_json, "w", encoding="utf-8") as stream:
         json.dump({"summary": summary, "rows": rows,
                    "source": {"file": os.path.abspath(args.battleconfig),
@@ -212,13 +252,28 @@ def main():
                               "skill_execute_rows": len(execute or {})}},
                   stream, ensure_ascii=False, indent=2)
     with open(class_md, "w", encoding="utf-8") as stream:
-        stream.write(render_text(rows, panel, len(table)))
+        stream.write(render_text(rows, panel, len(table), ownership_rows))
+    with open(ownership_json, "w", encoding="utf-8") as stream:
+        json.dump({"summary": {"total": len(ownership_rows),
+                               "ambiguous": sum(1 for r in ownership_rows if r["ambiguous"]),
+                               "owned": sum(1 for r in ownership_rows if r["owned"])},
+                   "context_note": AUTO_CHESS_NOTE, "rows": ownership_rows},
+                  stream, ensure_ascii=False, indent=2)
     with open(panel_json, "w", encoding="utf-8") as stream:
         json.dump(panel, stream, ensure_ascii=False, indent=2)
     with open(panel_md, "w", encoding="utf-8") as stream:
         stream.write("".join("    " + line + "\n" if line.startswith("    ") else line + "\n"
-                             for line in render_text(rows, panel, len(table)).splitlines()))
+                             for line in render_text(rows, panel, len(table), ownership_rows).splitlines()))
+    if args.snapshot:
+        from tools.config_diff import build_snapshot_from_swf
+        snap = build_snapshot_from_swf(args.battleconfig, "protocol_diagnostics",
+                                       args.snapshot_all_tables)
+        with open(args.snapshot, "w", encoding="utf-8") as stream:
+            json.dump(snap, stream, ensure_ascii=False, indent=1, sort_keys=True)
+        print("配置快照：%s" % args.snapshot)
     print("技能分类行数 %d（官方表 %d 行）：%s" % (len(rows), len(table), class_json))
+    print("技能归属索引 %d 个技能号（多关联 %d）：%s" % (
+        len(ownership_rows), sum(1 for r in ownership_rows if r["ambiguous"]), ownership_json))
     print("面板公式差异用例 %d 组：%s" % (len(panel["cases"]), panel_json))
     print("分类摘要：%s" % json.dumps(summary, ensure_ascii=False))
 

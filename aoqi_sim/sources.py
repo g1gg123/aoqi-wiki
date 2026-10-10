@@ -15,6 +15,7 @@ from aoqi_client.lingchu import clean_desc
 from aoqi_client.panel import (PanelError, compute_panel, panel_from_codes, parse_base_stats,
                                progression_props, sacred_plans, sacred_props, template_codes, template_key)
 from aoqi_client.progconfig import load_config
+from aoqi_client import provenance as provenance_mod
 from aoqi_client.swf import binary_blobs
 
 from .initial import (COMPANION_NAMES, companion_hp_rate, hero_bonus, initial_state, legend_hp_rate,
@@ -34,15 +35,25 @@ def class_constants(swf_bytes, name):
     raise PanelError("资源中没有找到类 %s" % name)
 
 
-def _optional_table(files, key, extractor, label):
-    """可选配置表：资源缺失或解析失败时明确诊断并返回 None，不静默当作已生效。"""
+def _optional_table(files, key, extractor, label, notes=None):
+    """可选配置表：资源缺失或解析失败时明确诊断并返回 None，不静默当作已生效。
+
+    notes 传入列表时追加一条 {status, reason}，供来源清单记录提取状态（规格 E1）。
+    """
     if key not in files:
         _LOG.warning("%s 资源缺失（%s），该项未装配", label, key)
+        if notes is not None:
+            notes.append({"status": "资源缺失", "reason": "%s 资源缺失" % key})
         return None
     try:
-        return extractor(files[key])
+        table = extractor(files[key])
+        if notes is not None:
+            notes.append({"status": "已提取", "reason": None, "rows": len(table)})
+        return table
     except Exception as exc:                                   # noqa: BLE001
         _LOG.warning("%s 解析失败，该项未装配：%s", label, exc)
+        if notes is not None:
+            notes.append({"status": "解析失败", "reason": str(exc)})
         return None
 
 
@@ -82,8 +93,13 @@ def _arena_adjust_sources(files):
         return []
 
 
-def load_sources(files):
-    """files 为 resources.fetch_all(keys=KEYS) 的结果。"""
+def load_sources(files, provenance=None):
+    """files 为 resources.fetch_all(keys=KEYS) 的结果（或同结构的离线字典）。
+
+    provenance 为 `resources.fetch_all` 的 `Resources.provenance`（可选）：传了就把各表的
+    提取状态追加进去，并在返回值里写 `src["provenance"]`，供输入 sources 与导出复用；
+    不传时行为与以前一致，只是没有来源清单（旧调用者与合成 src 不受影响）。
+    """
     interfaces = files["interfaces"]
     names = create_param_names(interfaces)
     dictionary = extract_pets(files["petdictionarydata"], names)
@@ -93,18 +109,43 @@ def load_sources(files):
         raise PanelError("PetDataService 中没有精灵基础数据")
     se = files["sacredequipmentservice"]
     arena_adjust = _arena_adjust_sources(files)
+    class_notes, execute_notes = [], []
     skill_class = _optional_table(files, "battleconfig", extract_skill_desc,
-                                  "官方技能分类表 SkillDescConfigXML")
+                                  "官方技能分类表 SkillDescConfigXML", class_notes)
     skill_execute = _optional_table(files, "battleconfig", extract_skill_execute,
-                                    "技能执行返回码表 SkillExecuteXML")
+                                    "技能执行返回码表 SkillExecuteXML", execute_notes)
+    skills = extract_skills(files["battleconfig"])
+    tables = [
+        provenance_mod.table_record("PetDictionaryDataItem", "已提取",
+                                    resource_key="petdictionarydata+petdictionarydataupdate",
+                                    rows=len(dictionary)),
+        provenance_mod.table_record("SkillConfigSimple*.MAP", "已提取",
+                                    resource_key="battleconfig", rows=len(skills)),
+        provenance_mod.table_record("SkillDescConfigXML", class_notes[0]["status"] if class_notes
+                                    else "未读取", symbol="mmo.battleconfig.data.SkillDescConfigXML__xmlClass",
+                                    resource_key="battleconfig",
+                                    rows=(class_notes[0].get("rows") if class_notes else None),
+                                    note=(class_notes[0].get("reason") if class_notes else None)),
+        provenance_mod.table_record("SkillExecuteXML", execute_notes[0]["status"] if execute_notes
+                                    else "未读取", symbol="mmo.battleconfig.data.SkillExecuteXML__xmlClass",
+                                    resource_key="battleconfig",
+                                    rows=(execute_notes[0].get("rows") if execute_notes else None),
+                                    note=(execute_notes[0].get("reason") if execute_notes else None)),
+    ]
+    snapshot = None
+    if provenance is not None:
+        snapshot = dict(provenance)
+        snapshot["tables"] = list(snapshot.get("tables") or []) + tables
     return {
         "dictionary": {str(p.get("raceId") or k): p for k, p in dictionary.items()},
-        "skills": extract_skills(files["battleconfig"]),
+        "skills": skills,
         "restraint": extract_restraint(files["battleconfig"]),
         # 官方技能分类（SkillDescConfigXML 六字段）；缺表时为 None，调用方回退旧启发式并记来源
         "skill_class": skill_class,
         # 服务器技能执行返回码（SkillExecuteXML，解释战报 rl[].ses）；缺表时为 None
         "skill_execute": skill_execute,
+        # 配置来源清单（schema/版本依据/指纹/表提取状态）；没有传入 provenance 时为 None
+        "provenance": snapshot,
         "cfg": load_config(files),
         "base": parse_base_stats(blobs[PETDATA_XML].decode("utf-8", "replace"),
                                  class_constants(interfaces, "PetDataBaseStats")["PROPS"]),

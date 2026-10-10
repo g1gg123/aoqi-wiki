@@ -7,6 +7,8 @@
 import copy
 from collections import Counter
 
+from aoqi_client.protocol import explain_execute_code
+
 from . import miracle as miracle_rules
 from .engine import REPEAT_PREFIX, Engine
 
@@ -216,6 +218,38 @@ def _identity_changes(rec):
     return out
 
 
+def _explain_ses(rec, table):
+    """ses 的解释：战报检查里已解释过就沿用，否则用传入的 SkillExecuteXML 快照现算。
+
+    没有快照、没有 ses 字段都只保留原值并写明原因，不猜含义（规格 D1）。
+    """
+    raw = rec.get("raw") if isinstance(rec.get("raw"), dict) else {}
+    # 明确提供的小表可补齐旧的缺表解释，也可替换历史快照的解释。
+    if isinstance(table, dict) and ("ses" in raw or rec.get("execute_code") is not None):
+        return explain_execute_code(raw.get("ses") if "ses" in raw else rec.get("execute_code"), table)
+    explained = rec.get("skill_execute")
+    if isinstance(explained, dict):
+        return dict(explained)
+    if "ses" not in raw:
+        return {"code": None, "name": None, "effect_id": None, "type": None, "type_name": None,
+                "legal": None, "known": False,
+                "source": "本条记录没有 ses 字段：只保留原值，不猜含义"}
+    return explain_execute_code(raw.get("ses"), table)
+
+
+def _dimensions(rec):
+    """isse / ishit / isIm / ses 并列展示：它们是不同维度，不合成「攻击成功/必定失败」。"""
+    targets = []
+    for target in rec.get("targets") or []:
+        raw = target.get("raw") or {}
+        targets.append({"uid": _uid(target.get("team_id"), target.get("fighter_id")),
+                        "role": "目标", "kind": target.get("kind", "fighter"),
+                        "isse": raw.get("isse"), "ishit": raw.get("ishit"), "isIm": raw.get("isIm")})
+    return {"targets": targets, "ses": rec.get("execute_code"),
+            "note": "isse（是否真正受击）、ishit（是否命中）、isIm（是否免疫）、ses（服务器执行返回码）"
+                    "是不同维度，不合成「攻击成功/必定失败」的结论"}
+
+
 def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
     """把 t=1/t=6 的观察元数据同步到重放侧，并记录与引擎变身／形态事件的对照。
 
@@ -230,25 +264,62 @@ def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
         if normalized.get("timing") != phase:
             continue
         subject = change.get("subject")
+        role, subject_note = None, None
         if subject is None:  # 兼容旧检查结果：按数值记录所属路径定位，不能统一当施放者。
             targets = [t for t in rec.get("targets") or []
                        if t.get("path") and (change.get("path") or "").startswith(t["path"] + "/tn/")]
-            subject = targets[0] if len(targets) == 1 else rec["source"]
+            subject = targets[0] if len(targets) == 1 else (rec.get("source") or {})
+            if len(targets) == 1:
+                role = "目标"
+                subject_note = "旧检查结果没有 subject：按数值路径定位到唯一目标（%s）" % subject.get("path")
+            elif len(targets) > 1:
+                subject = {}
+                role = None
+                subject_note = ("旧检查结果没有 subject，且有多条目标记录的路径匹配，主人不唯一，"
+                                "只登记未定位观察；可按 path 与 record 定位原始记录")
+            else:
+                role = "来源"
+                subject_note = "旧检查结果没有 subject：未匹配到目标路径，按施放者记录"
+            subject = dict(subject, role=role, role_field="cn" if role == "来源" else "tn",
+                           uid=_uid(subject.get("team_id"), subject.get("fighter_id")))
+        else:
+            role = subject.get("role")
         uid = _uid(subject.get("team_id"), subject.get("fighter_id"))
-        if uid not in eng.units:
-            diagnostics.append("%s：变化记录 %s 的单位 %s 不在输入中，未同步观察" % (where, change.get("path"), uid))
-            continue
-        # changeset 不是全场唯一事件号；只能在同一行动内对相同 payload 去重。
+        entry_subject = {"role": role, "role_field": subject.get("role_field"),
+                         "team_id": subject.get("team_id"), "fighter_id": subject.get("fighter_id"),
+                         "uid": uid, "target_uid": subject.get("uid")}
+        # changeset 不是全场唯一事件号；只能在同一行动内对相同 payload 去重（未知单位同样幂等）。
         key = (rec.get("index"), uid, change["type"], phase, repr(sorted(change["raw"].items())))
         if key in ledger["seen"]:
             ledger["duplicate_skipped"] += 1
             continue
         ledger["seen"].add(key)
+        if uid not in eng.units:
+            diagnostics.append("%s：变化记录 %s 的单位 %s 不在输入中，未同步观察（单位号 %r / 队伍号 %r）"
+                               % (where, change.get("path"), uid, subject.get("fighter_id"),
+                                  subject.get("team_id")))
+            ledger["events"].append({
+                "record": rec.get("index"), "path": change.get("path"), "unit": uid,
+                "role": role, "role_field": subject.get("role_field"),
+                "team_id": subject.get("team_id"), "fighter_id": subject.get("fighter_id"),
+                "subject": dict(entry_subject),
+                "type": change["type"], "kind": change["kind"],
+                "timing": normalized.get("timing"), "timing_name": normalized.get("timing_name"),
+                "timing_confirmed": normalized.get("timing") is not None,
+                "before": None, "after": None, "engine_morph": False,
+                "prediction_supported": False,
+                "unit_note": "单位不在输入中：只登记观察与原始 path/record，不同步、不驱动引擎",
+                "note": "观察同步：协议记录的变身／属性变化；不由它触发引擎变身钩子，不计入一致率"})
+            ledger["counts"][change["kind"]] = ledger["counts"].get(change["kind"], 0) + 1
+            continue
         unit = eng.units.get(uid)
         engine_morph = bool(unit is not None and eng.statuses.has(uid, MORPH_STATUS))
         timing = normalized.get("timing")
         entry = {"record": rec.get("index"), "path": change.get("path"), "unit": uid,
                  "type": change["type"], "kind": change["kind"],
+                 "role": role, "role_field": subject.get("role_field"),
+                 "team_id": subject.get("team_id"), "fighter_id": subject.get("fighter_id"),
+                 "subject": dict(entry_subject),
                  "timing": timing, "timing_name": normalized.get("timing_name"),
                  "timing_confirmed": timing is not None,
                  "engine_morph": engine_morph,
@@ -260,6 +331,11 @@ def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
                  # 协议给了 cr/cf/cn/cu/ca，但引擎的变身机制不是由它驱动的：没有预测能力
                  "prediction_supported": False,
                  "note": "观察同步：协议记录的变身／属性变化；不由它触发引擎变身钩子，不计入一致率"}
+        if subject_note:
+            entry["subject_note"] = subject_note
+            diagnostics.append("%s：%s 变化记录 %s 的%s（path %s）"
+                               % (where, change["kind"], change.get("path"), subject_note,
+                                  change.get("path")))
         for problem in normalized.get("diagnostics") or []:
             entry.setdefault("diagnostics", []).append(problem)
             diagnostics.append("%s：%s 变化记录 %s" % (where, change["kind"], problem))
@@ -294,6 +370,94 @@ def _observation_result(ledger):
             "unpredicted": len(ledger["unpredicted"]),
             "prediction_supported": False, "states": dict(ledger.get("states") or {}),
             "note": "按战报同步的观察元数据；没有预测能力的项记为未验证，不增加任何一致项"}
+
+
+def _display_buff_groups(groups, role_default):
+    """显示串解析结果 → 结构化诊断用的精简副本（原值、显示类型、buffId、其余段、目标 UID、path）。"""
+    out = []
+    for group in groups or []:
+        if not isinstance(group, dict):
+            continue
+        out.append({
+            "field": group.get("field"), "path": group.get("path"),
+            "role": group.get("role") or role_default, "role_field": group.get("role_field"),
+            "target_uid": group.get("target_uid"),
+            "items": [{"raw": item.get("raw"), "path": item.get("path"),
+                       "display_type": item.get("display_type"),
+                       "display_type_name": item.get("display_type_name"),
+                       "display_type_known": item.get("display_type_known"),
+                       "buff_id": item.get("buff_id"), "rest": item.get("rest"),
+                       "target_uid": item.get("target_uid")}
+                      for item in group.get("items") or [] if isinstance(item, dict)]})
+    return out
+
+
+def protocol_diagnostics(battle, table=None, observation_events=None):
+    """重放结果里的结构化协议诊断（独立于预测）：ses 解释、显示串解析、身份变化 before/after。
+
+    这些全是战报观察：`prediction_supported` 恒为 False，不插进引擎 log（`foldState`/九宫格不会把它
+    当成预测状态），也不计入任何一致率。缺字段、旧版战报 JSON 都只写「缺少…、只保留原值」。
+    """
+    by_record = {}
+    for event in observation_events or []:
+        if isinstance(event, dict):
+            by_record.setdefault(event.get("record"), []).append(dict(event))
+    counts = {"records": 0, "records_with_diagnostics": 0, "ses_present": 0, "ses_known": 0,
+              "ses_unknown": 0, "ses_illegal": 0, "ses_missing_table": 0,
+              "display_buff_items": 0, "identity_changes": 0, "identity_unknown_units": 0}
+    records = []
+    for rec in battle.get("actions") or []:
+        if not isinstance(rec, dict):
+            continue
+        raw = rec.get("raw") if isinstance(rec.get("raw"), dict) else {}
+        source = rec.get("source") if isinstance(rec.get("source"), dict) else {}
+        explained = None
+        if "ses" in raw or rec.get("execute_code") is not None:
+            explained = _explain_ses(rec, table)
+        display = _display_buff_groups(rec.get("display_buffs"), "来源")
+        for target in rec.get("targets") or []:
+            if isinstance(target, dict):
+                display.extend(_display_buff_groups(target.get("display_buffs"), "目标"))
+        identities = by_record.get(rec.get("index"), [])
+        entry = {"record": rec.get("index"), "path": rec.get("path"), "kind": rec.get("kind"),
+                 "unit": _uid(source.get("team_id"), source.get("fighter_id")) if source else None,
+                 "skill_id": rec.get("skill_id"), "execute_code": rec.get("execute_code"),
+                 # ses 解释：原码仍在 execute_code 与 raw 里；缺表/未登记/非法都照实写，不猜含义
+                 "skill_execute": explained, "display_buffs": display,
+                 "identity_changes": identities, "dimensions": _dimensions(rec),
+                 "prediction_supported": False}
+        entry["has_diagnostics"] = bool(rec.get("execute_code") is not None or display or identities)
+        counts["records"] += 1
+        if entry["has_diagnostics"]:
+            counts["records_with_diagnostics"] += 1
+        if explained is not None:
+            counts["ses_present"] += 1
+            if explained.get("known"):
+                counts["ses_known"] += 1
+            elif explained.get("legal") is False:
+                counts["ses_illegal"] += 1
+            elif explained.get("legal") is True:
+                counts["ses_unknown"] += 1
+            if "缺少 SkillExecuteXML 小表" in (explained.get("source") or ""):
+                counts["ses_missing_table"] += 1
+        counts["display_buff_items"] += sum(len(group["items"]) for group in display)
+        counts["identity_changes"] += len(identities)
+        counts["identity_unknown_units"] += len([e for e in identities if not e.get("unit")])
+        records.append(entry)
+    source_note = ("调用方传入的 SkillExecuteXML 快照（%d 条返回码）" % len(table)
+                   if isinstance(table, dict) else battle.get("skill_execute_source"))
+    if not isinstance(source_note, str):
+        source_note = ("调用方传入的 SkillExecuteXML 快照（%d 条返回码）" % len(table)
+                       if isinstance(table, dict) else "缺少 SkillExecuteXML 小表：只保留原码，不猜含义")
+    return {"records": records, "counts": counts,
+            "empty": counts["records_with_diagnostics"] == 0,
+            "prediction_supported": False,
+            "observation_label": "战报观察，不计入预测一致率",
+            "skill_execute_source": source_note,
+            "note": "结构化协议诊断：ses 解释、状态显示串、身份变化 before/after；与引擎预测分开，"
+                    "不写入 log、不进棋盘，也不计入任何一致率",
+            "dimensions_note": "isse（真正受击）、ishit（命中）、isIm（免疫）、ses（执行返回码）"
+                               "是不同维度，不合成「攻击成功/必定失败」"}
 
 
 def _handled(eng, uid):
@@ -484,12 +648,22 @@ def _fire_psychic(eng, event, psychic_log, diagnostics, where):
                         "nth": event["nth"], "engine_value": fired["engine_value"]})
 
 
-def replay(battle_input, battle, plugins, handlers=None):
+def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
+    """逐步重放一场战报。
+
+    `skill_execute` 是可选的 SkillExecuteXML 快照（{返回码: {name, effect_id, type}}），用来解释
+    每条出手记录的 ses：不传时依次用战报检查结果里的小表快照（`battle["skill_execute_table"]`，
+    旧版检查结果没有该键）与已算好的解释；都没有就只保留原码并写明缺表。旧调用不受影响。
+    """
     inp = copy.deepcopy(battle_input)
     inp.setdefault("scene", {})["stop_on_unsupported"] = False
     eng = Engine(inp, plugins, handlers=handlers)
     eng.psychic_external = True                  # 通灵按战报的代表事件触发，通灵管理器只收魂与执行效果
     eng.halt_on_end = False
+    # SkillExecuteXML 小表：显式参数优先，其次用战报检查结果里的快照（旧版没有该键 → 只保留原码）
+    execute_table = skill_execute if isinstance(skill_execute, dict) else None
+    if execute_table is None and isinstance(battle.get("skill_execute_table"), dict):
+        execute_table = battle["skill_execute_table"]
     unit_specs = {unit["uid"]: unit for unit in eng.input["units"]}
     checks = {key: _Check(key, name) for key, name in CHECKS}
 
@@ -607,10 +781,17 @@ def replay(battle_input, battle, plugins, handlers=None):
     # 奇迹连打的段串：超杀按持有的奇迹拆段，战报里紧接的同施放者同技能记录依次对应各段（规格第二节「重放」）
     miracle_run = None
     last_closed = None                           # 刚结束的段串（施放者, 技能号）：紧接着的同类非常规记录是段数多出来的
+
+    def observe_skipped_record(rec, where):
+        # 不执行预测的记录仍有可追溯的协议观察；仅修改独立观察台账。
+        for phase in (1, 2, None):
+            _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where, phase=phase)
+
     for position, rec in enumerate(actions):
         tag_log(rec.get("index"))
         where = "第 %s 条记录" % rec.get("index")
         if rec.get("kind") == "representer_event":
+            observe_skipped_record(rec, where)
             if window is not None:               # 代表事件（如通灵触发）的灵盾获得并入上一条技能记录的窗口
                 for uid, values in _shield_gains(rec).items():
                     window[1].setdefault(uid, []).extend(values)
@@ -623,6 +804,7 @@ def replay(battle_input, battle, plugins, handlers=None):
             continue
         src = rec.get("source")
         if rec.get("kind") != "skill" or not src:
+            observe_skipped_record(rec, where)
             continue
         team, actor = src["team_id"], _uid(src["team_id"], src["fighter_id"])
         rnd, turn = rec.get("reported_round_number"), rec.get("reported_player_round_number")
@@ -630,6 +812,7 @@ def replay(battle_input, battle, plugins, handlers=None):
         after = _queues(rec)
         ctx = {"record": rec.get("index"), "path": rec.get("path"), "round": rnd, "turn": turn, "unit": actor}
         if actor not in eng.units:
+            observe_skipped_record(rec, where)
             diagnostics.append("%s：出手者 %s 不在输入中，跳过整条记录" % (where, actor))
             for target_report in rec.get("targets") or []:
                 tn = ((target_report.get("raw") or {}).get("tn") or {})
@@ -755,9 +938,14 @@ def replay(battle_input, battle, plugins, handlers=None):
         in_book = kind == "other" and str(sid) in book
         if in_book:
             skill = book[str(sid)]
-            kind = skill["kind_hint"] or "other"
+            kind = skill.get("kind_hint") or "other"
         else:
             skill = skills[kind] if kind != "other" else {"id": sid, "multiplier": None}
+        # 官方非攻击/未知类别不能因匹配到常规槽位就变成普攻/超杀。
+        # 缺表的旧输入仍按原技能位重放；倍率与目标骨架不由分类生成。
+        if ("kind_hint" in skill and skill["kind_hint"] is None
+                and ("skill_class" not in skill or skill["skill_class"] is not None)):
+            kind = "other"
         if miracle_seg is not None:
             skill = miracle_rules.build_segment_skill(skill, miracle_seg[0])
         if miracle_seg is not None:
@@ -979,6 +1167,9 @@ def replay(battle_input, battle, plugins, handlers=None):
             "damage_samples": damage_samples,
             # 观察同步与预测分开：这些是「按战报同步的元数据」，没有预测能力的项记为未验证
             "observation_sync": _observation_result(observation_ledger),
+            # 结构化协议诊断（独立于预测，也不插进 log）：ses 解释、显示串、身份变化 before/after
+            "protocol_diagnostics": protocol_diagnostics(battle, execute_table,
+                                                         observation_ledger["events"]),
             "psychic_events": [dict(e, record=r["index"]) for r, e in
                                ((rec, psychics.get(rec.get("index"))) for rec in battle.get("actions") or [])
                                if e is not None and e.get("unit") is not None],
@@ -993,6 +1184,67 @@ def _rate(c):
 
 def _skipped_text(skipped):
     return "；".join("%s %d" % (k, v) for k, v in sorted(skipped.items())) or "—"
+
+
+def _ses_text(ses):
+    """ses 解释的一句话：缺表、未登记、非法值都照实写，不猜含义。"""
+    if not isinstance(ses, dict):
+        return "没有 ses 解释（只保留原码）"
+    if ses.get("known"):
+        type_name = ses.get("type_name")
+        return "解释：%s（type=%r%s，effect_id=%r）" % (
+            ses.get("name"), ses.get("type"), "" if not type_name else " %s" % type_name,
+            ses.get("effect_id"))
+    return ses.get("source") or "只保留原码，不猜含义"
+
+
+def _identity_block_text(block):
+    if not isinstance(block, dict):
+        return "—"
+    parts = ["%s=%r" % (key, block[key])
+             for key in ("race_id", "face_id", "normal_skill_id", "effective_super_skill_id",
+                         "race_type_ids", "trans_from_race_id") if key in block]
+    return "，".join(parts) or "—"
+
+
+def _protocol_text(lines, protocol, limit=20):
+    """replay.txt 里可读的协议诊断段：ses 解释、状态显示串、身份变化（含 before/after）。"""
+    records = [entry for entry in protocol.get("records") or []
+               if isinstance(entry, dict) and entry.get("has_diagnostics")]
+    if not records:
+        return
+    lines += ["", "协议诊断（%s）：" % protocol.get("observation_label", "战报观察，不计入预测一致率"),
+              "  SkillExecuteXML：%s" % protocol.get("skill_execute_source")]
+    for entry in records[:limit]:
+        lines.append("  第 %s 条记录（%s；单位 %s；技能 %r）：ses 原值 %r；%s" % (
+            entry.get("record"), entry.get("path"), entry.get("unit") or "未定位",
+            entry.get("skill_id"), entry.get("execute_code"), _ses_text(entry.get("skill_execute"))))
+        for group in entry.get("display_buffs") or []:
+            for item in group.get("items") or []:
+                lines.append("    状态显示串 %s（%s %s）：原值 %r → %s%s" % (
+                    group.get("path"), group.get("role") or "角色未确认",
+                    group.get("target_uid") or "目标 UID 缺失", item.get("raw"),
+                    "未知显示类型" if not item.get("display_type_known")
+                    else (item.get("display_type_name") or "显示类型未解析"),
+                    "；buffId %r；其余段 %r" % (item.get("buff_id"), item.get("rest") or [])))
+        for event in entry.get("identity_changes") or []:
+            lines.append("    身份变化 %s（%s；%s；时机 %s %s）：before %s → after %s" % (
+                event.get("path"), event.get("unit") or "单位未定位",
+                event.get("role") or "角色未确认", event.get("timing_name") or "未确认",
+                "已确认" if event.get("timing_confirmed") else "未确认",
+                _identity_block_text(event.get("before")), _identity_block_text(event.get("after"))))
+            if event.get("unit_note"):
+                lines.append("      %s" % event["unit_note"])
+            if event.get("subject_note"):
+                lines.append("      %s" % event["subject_note"])
+    counts = protocol.get("counts") or {}
+    if len(records) > limit:
+        lines.append("  ……其余 %d 条带诊断的记录从略（完整内容见 replay.json 的 protocol_diagnostics）"
+                     % (len(records) - limit))
+    lines.append("  以上均为战报观察（ses 已知 %d / 未知 %d / 非法 %d；显示串 %d 条；身份变化 %d 条）；"
+                 "%s" % (counts.get("ses_known", 0), counts.get("ses_unknown", 0),
+                         counts.get("ses_illegal", 0), counts.get("display_buff_items", 0),
+                         counts.get("identity_changes", 0), protocol.get("dimensions_note", "")))
 
 
 def replay_text(result):
@@ -1018,6 +1270,8 @@ def replay_text(result):
                             entry.get("path"), entry.get("timing_name") or "未确认",
                             "已确认" if entry.get("timing_confirmed") else "未确认",
                             "有" if entry.get("engine_morph") else "无"))
+    # 协议诊断（ses 解释、状态显示串、身份变化 before/after）：与预测分开，空时不刷行
+    _protocol_text(lines, result.get("protocol_diagnostics") or {})
     for c in result["checks"]:
         if not c["differences"]:
             continue

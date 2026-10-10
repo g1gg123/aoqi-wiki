@@ -5,6 +5,8 @@ import os
 import re
 from collections import defaultdict
 
+from aoqi_client.protocol import legacy_kind_hint, skill_class_name, skill_kind_fields
+
 LINGCHU_PREFIX = "[灵初]"
 NOT_FOUND = "未找到"
 SKILL_FIELDS = [
@@ -19,6 +21,16 @@ SKILL_FIELDS = [
     ("largeSkillNo", "大招"),
     ("legendSkillNo", "神运技"),
 ]
+# 技能位 → 官方 skillBaseType 的期望值。只对普攻/超杀两个攻击位判「技能位与官方分类矛盾」，
+# 其他技能位（英雄技、通灵技…）本来就不是普攻/超杀基类，不据此判冲突。
+SLOT_EXPECTED_BASE = {
+    "普通技": ("普攻技",),
+    "超杀技": ("超杀技", "超必杀技"),
+    "超级超杀技": ("超杀技", "超必杀技"),
+}
+# 技能出口径：人工修正表提供名字/文案时，与官方原始配置分开记，不冒充官方分类
+NAME_SOURCE_OFFICIAL = "官方配置"
+NAME_SOURCE_MANUAL = "人工修正"
 
 
 def _empty(v):
@@ -133,7 +145,16 @@ def collect_entries(spirits, entries, buffer_names=()):
     return table, warnings
 
 
-def _skills_of(pet, skills, overrides):
+def _skills_of(pet, skills, overrides, skill_class=None, skill_raw=None):
+    """图鉴技能位 → 技能条目：保留既有 category/技能ID/原文/人工修正，并追加官方分类与来源。
+
+    - 官方分类走与模拟器同一个入口（`protocol.skill_kind_fields`），六字段原值放 `official`，
+      规范化结果放 `kind`/`kind_source`/`attack_range`/`damage_kind`；
+    - `raw` 保留技能表里的原始行（含未知属性），`source_tables` 记来源表名；
+    - 人工修正的名字/文案与官方原始配置分开记（`name_source`/`desc_source`），
+      不得把人工修正冒充官方分类；
+    - 官方分类与技能位矛盾时两者都保留，另记 `slot_conflict` 与说明，**不交换技能位**。
+    """
     out = []
     for field, category in SKILL_FIELDS:
         value = pet.get(field)
@@ -141,6 +162,7 @@ def _skills_of(pet, skills, overrides):
             continue
         sid = str(value).strip()
         found = skills.get(sid)
+        fields = skill_kind_fields(sid, skill_class, legacy_kind_hint(sid))
         item = {
             "category": category,
             "field": field,
@@ -148,15 +170,51 @@ def _skills_of(pet, skills, overrides):
             "name": (found.get("name") or NOT_FOUND) if found else NOT_FOUND,
             "desc": clean_desc(found.get("desc")) if found else "",
             "overridden": False,
+            "name_source": NAME_SOURCE_OFFICIAL if found else "未找到",
+            "desc_source": NAME_SOURCE_OFFICIAL if found else "未找到",
         }
         fix = overrides.get(sid)
         if fix:
             if "name" in fix:
                 item["name"] = fix["name"]
+                item["name_source"] = NAME_SOURCE_MANUAL
             if "desc" in fix:
                 item["desc"] = fix["desc"]
+                item["desc_source"] = NAME_SOURCE_MANUAL
             item["overridden"] = True
         item["entries"] = referenced_terms(item["desc"])
+        # 官方分类与逐项来源（新列；旧键与旧表单不变）
+        item.update({
+            "official": fields.get("skill_class"),
+            "official_source": fields.get("skill_class_source"),
+            "official_class": skill_class_name(fields.get("skill_class")),
+            "kind": fields.get("kind_hint"),
+            "kind_source": fields.get("kind_source"),
+            "kind_conflict": fields.get("kind_conflict", False),
+            "legacy_kind": fields.get("legacy_kind"),
+            "attack_range": fields.get("attack_range"),
+            "attack_range_source": fields.get("attack_range_source"),
+            "damage_kind": fields.get("damage_kind"),
+            "damage_kind_source": fields.get("damage_kind_source"),
+            "class_diagnostics": list(fields.get("class_diagnostics") or []),
+        })
+        # 原始字段（含官方表里的未知属性）与规范化字段分开存，便于热更新后比对
+        item["raw"] = {"SkillConfigSimple": dict(found) if found else None}
+        tables = ["SkillConfigSimple*.MAP"] if found else []
+        if fields.get("skill_class") is not None:
+            tables.append("SkillDescConfigXML")
+            item["raw"]["SkillDescConfigXML"] = dict(
+                (skill_raw or {}).get(sid) or {"attributes": dict(fields["skill_class"])})
+        item["source_tables"] = tables
+        expected = SLOT_EXPECTED_BASE.get(category)
+        base = fields.get("skill_base_type")
+        conflict = bool(expected and base and base not in expected)
+        item["slot_expectation"] = list(expected) if expected else None
+        item["slot_conflict"] = conflict
+        if conflict:
+            item["slot_conflict_note"] = (
+                "技能位「%s」期望官方类别 %s，官方表写 %s：两者都保留，不交换技能位、不改写技能号"
+                % (category, "/".join(expected), base))
         out.append(item)
     return out
 
@@ -168,7 +226,7 @@ def _race_id(pet):
         raise ValueError("图鉴记录 %s 的 raceId 无效：%r" % (pet.get("orgName"), pet.get("raceId")))
 
 
-def build_spirits(pets, skills, overrides=None):
+def build_spirits(pets, skills, overrides=None, skill_class=None, skill_raw=None):
     overrides = overrides or {}
     mains = [p for p in pets.values() if is_lingchu_main(p)]
     ids_by_name = defaultdict(list)
@@ -193,7 +251,7 @@ def build_spirits(pets, skills, overrides=None):
             "obtain": p.get("birthPlace") or "",
             "desc": clean_desc(p.get("desc")),
             "form": form_of.get(rid, ""),
-            "skills": _skills_of(p, skills, overrides),
+            "skills": _skills_of(p, skills, overrides, skill_class, skill_raw),
         })
     return spirits
 

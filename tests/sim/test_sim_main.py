@@ -20,7 +20,8 @@ def stub_source(monkeypatch):
     """把 from-report 的资源来源换成桩：禁止联网，只验证输出路径处理。"""
     import types
     monkeypatch.setattr(app, "fetch_all", lambda downloader, keys=None: types.SimpleNamespace(files={}))
-    monkeypatch.setattr(app, "load_sources", lambda files: {"skills": {}, "cfg": None})
+    monkeypatch.setattr(app, "load_sources",
+                        lambda files, provenance=None: {"skills": {}, "cfg": None})
     monkeypatch.setattr(app, "from_report",
                         lambda *a, **k: (make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), []))
 
@@ -322,7 +323,7 @@ def test_coverage_progression_writes_catalog(tmp_path, monkeypatch, capsys):
          "shared": None, "reason": "面板属性", "effect": "暴击率+21%", "props": {"暴击率": 0.21}}]
     monkeypatch.setattr(app, "load_dir", lambda path: {})
     monkeypatch.setattr(app, "fetch_all", lambda downloader, keys: types.SimpleNamespace(files={}))
-    monkeypatch.setattr(app, "load_sources", lambda files: {"cfg": "合成配置"})
+    monkeypatch.setattr(app, "load_sources", lambda files, provenance=None: {"cfg": "合成配置"})
     monkeypatch.setattr(app, "catalog", lambda cfg, plugins: items)
     monkeypatch.setattr(app, "progression_summary",
                         lambda xs: {"counts": {}, "modeled": {}, "unmodeled": {}, "total": len(xs)})

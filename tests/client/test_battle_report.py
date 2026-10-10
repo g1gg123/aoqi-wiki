@@ -287,3 +287,39 @@ def test_malformed_queue_is_invalid_structure():
     raw["fr"][0]["rl"][0]["seqa"] = "1,2"
     battle = inspect_messages([raw])["battles"][0]
     assert battle["protocol_status"] == "invalid_structure"
+
+
+# ---- D1：ses 小表是可选的；身份台账与判定维度只增键，不改既有键 ----
+
+def test_default_call_without_the_skill_execute_table_still_maps_the_report():
+    result = inspect_messages([{"br": report()}])
+    battle = result["battles"][0]
+    assert result["skill_execute_table"] is None
+    assert "缺少 SkillExecuteXML 小表" in result["skill_execute_source"]
+    assert battle["skill_execute_source"] == result["skill_execute_source"]
+    assert battle["actions"][0]["skill_execute"]["known"] is False
+    assert battle["actions"][0]["execute_code"] == 1
+    observed = battle["identity_observations"]
+    assert observed["events"] == [] and observed["counts"] == {}
+    assert observed["prediction_supported"] is False
+    assert "不计入任何一致率" in observed["note"]
+    # 没有变化记录时台账只有初始单位状态（不驱动引擎，只供 before/after 对照）
+    assert observed["states"]["0:10"]["race_id"] == 6510
+    assert observed["states"]["1:20"]["source"] == "初始单位（or.team[].players[].cts[]）"
+    assert "不合成" in battle["judgment_dimensions"]["note"]
+
+
+def test_identity_observations_do_not_change_actions_or_the_raw_report():
+    raw = report()
+    raw["fr"][0]["rl"][0]["trl"][0]["tn"]["rl"] = [{"t": 1, "o": 2, "cr": 7654}]
+    before = copy.deepcopy(raw)
+    battle = inspect_messages([{"br": raw}])["battles"][0]
+    assert raw == before                                   # 观察不修改原始战报
+    assert battle["actions"][0]["targets"][0]["reported_hp"] == 800
+    event = battle["identity_observations"]["events"][0]
+    assert event["role"] == "目标" and event["role_field"] == "tn"
+    assert event["timing_name"] == "技能后" and event["timing_confirmed"] is True
+    assert event["after"]["race_id"] == 7654
+    # 出手记录本身不受观察影响：没有新增的执行规则或判定结论
+    action = battle["actions"][0]
+    assert action["targets"][0]["hit"] is True and action["kind"] == "skill"

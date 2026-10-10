@@ -130,7 +130,7 @@ def test_from_report_cli_uses_opponent_json_addpi_and_reports_warning(tmp_path, 
     opponent_path = tmp_path / "opponent.json"
     opponent_path.write_text(json.dumps(opponent_message(records=[enemy_raw()])), encoding="utf-8")
     monkeypatch.setattr(app, "fetch_all", lambda *_args, **_kwargs: types.SimpleNamespace(files={}))
-    monkeypatch.setattr(app, "load_sources", lambda _files: src_stub())
+    monkeypatch.setattr(app, "load_sources", lambda _files, provenance=None: src_stub())
     monkeypatch.setattr(app, "load_dir", lambda _path: {})
     monkeypatch.setattr(app, "load_handlers", lambda: {})
     out = tmp_path / "input.json"

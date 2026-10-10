@@ -94,7 +94,7 @@ def test_from_report_cli_applies_unit_panels_and_reports_completed_trial_panel(t
     monkeypatch.setattr(app, "load_battle", lambda *_args: {})
     monkeypatch.setattr(app, "load_dir", lambda _path: {})
     monkeypatch.setattr(app, "fetch_all", lambda *_args, **_kwargs: type("Fetched", (), {"files": {}})())
-    monkeypatch.setattr(app, "load_sources", lambda _files: {})
+    monkeypatch.setattr(app, "load_sources", lambda _files, provenance=None: {})
     monkeypatch.setattr(app, "from_report", lambda *_args, **_kwargs: (
         trial_input, ["试用单位 3999（白板精灵）没有养成模板 5"]
     ))

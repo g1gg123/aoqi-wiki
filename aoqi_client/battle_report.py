@@ -5,8 +5,22 @@ import struct
 from aoqi_client.amf3 import Amf3Error, decode
 from aoqi_client.gamemsg import iter_frames
 from aoqi_client.pcap import BYTE_ORDER_MAGIC, PcapError, SHB, server_streams
-from aoqi_client.protocol import (change_kind, identity_flags, normalize_change_record,
-                                  parse_display_buff, parse_int_list)
+from aoqi_client.protocol import (change_kind, display_buff_note, explain_execute_code,
+                                  identity_flags, normalize_change_record, parse_display_buff,
+                                  parse_int_list)
+
+# 会改身份／技能／属性的变化类型：t=1（transform）与 t=6（transform_attr，只改属性组）。
+# t=3/5 只让已有单位登场，不改身份（规格第 3 节第 2、4 条）。
+IDENTITY_CHANGE_TYPES = (1, 6)
+
+# isse/ishit/isIm/ses 是四个不同维度：这里只并列展示原值，不合成「攻击成功/必定失败」结论。
+JUDGMENT_DIMENSIONS = {
+    "isse": "是否真正受击（战报 trl[] 一层的 SkillResultKeys.EFFECT）",
+    "ishit": "是否命中（客户端命中判定的结果，与「真正受击」不是同一维度）",
+    "isIm": "是否免疫（免疫判定的结果，与命中、受击不是同一维度）",
+    "ses": "服务器技能执行返回码（SkillExecuteXML；只说明执行返回，不等于命中/受击/免疫）",
+    "note": "四个维度互相独立，任何组合都不合成「攻击成功」或「必定失败」的结论；本工具也不修改执行规则",
+}
 
 
 def _walk(value, path="$", seen=None):
@@ -41,8 +55,44 @@ def _object(value, path):
     return value
 
 
+def _uid_text(team_id, fighter_id):
+    """`tti:tci` 形式的单位标识；任一项缺失时返回 None（可缺失，不拼半个 UID）。"""
+    if team_id is None or fighter_id is None:
+        return None
+    return "%s:%s" % (team_id, fighter_id)
+
+
+def _subject(role, role_field, team_id, fighter_id):
+    """一条数值／变化属于谁：角色（来源/目标）、原始字段名、原始队伍号与单位号、拼好的 uid。
+
+    `role_field` 是原始字段名（cn 属于来源、tn 属于目标），`team_id`/`fighter_id` 是原值；
+    缺字段时 uid 为 None，消费方仍可用 path 与 record 定位原始记录（规格 D1）。
+    """
+    return {"role": role, "role_field": role_field, "team_id": team_id, "fighter_id": fighter_id,
+            "uid": _uid_text(team_id, fighter_id)}
+
+
+def _explain_ses(action, table=None):
+    """ses（技能执行返回码）的解释：字段缺失与表缺失都只保留原值，不猜含义。"""
+    if not isinstance(action, dict) or "ses" not in action:
+        return {"code": None, "name": None, "effect_id": None, "type": None, "type_name": None,
+                "legal": None, "known": False,
+                "source": "本条记录没有 ses 字段：只保留原值，不猜含义"}
+    return explain_execute_code(action.get("ses"), table)
+
+
+def _skill_execute_source(table):
+    """SkillExecuteXML 小表的来源说明：缺表时明确写出来，不假装已经解释。"""
+    if not isinstance(table, dict):
+        return "缺少 SkillExecuteXML 小表：只保留原码，不猜含义"
+    return "调用方传入的 SkillExecuteXML 快照（%d 条返回码；服务器技能执行返回码表）" % len(table)
+
+
 def _changes(numbers, path, diagnostics=None, subject=None):
-    """按官方 SkillNumUnitType 常量标注变化类型；每种记录另给 normalized，原值一律保留。"""
+    """按官方 SkillNumUnitType 常量标注变化类型；每种记录另给 normalized，原值一律保留。
+
+    subject 记这条数值属于谁（见 `_subject`）：来源 cn 是「来源」、目标 tn 是「目标」。
+    """
     changes = []
     for index, value in enumerate(_array(numbers.get("rl", []), path + "/rl")):
         cp = "%s/rl/%d" % (path, index)
@@ -80,28 +130,40 @@ def _int_field(raw, key, path, diagnostics, label=None):
     return None
 
 
-def _display_buff_diagnostics(numbers, path, diagnostics):
-    """显示用状态串（bd_bfs/ad_bfs）按「显示类型_buffId_…」解析；结果只作诊断与观察元数据。"""
+def _display_buff_diagnostics(numbers, path, diagnostics, subject=None):
+    """显示用状态串（bd_bfs/ad_bfs）按「显示类型_buffId_…」解析；结果只作诊断与观察元数据。
+
+    初始 `bfs` 是普通整数 buffId 列表，不走这里（`parse_int_list` 那条路照旧），两种格式继续分开。
+    每条 item 都带 path、目标 UID（`tti:tci` 之类，可缺失）与角色；未知显示类型照录
+    （`display_type_known=False`），不默默当「出现」。
+    """
+    subject = subject or {}
     out = []
     for key in ("bd_bfs", "ad_bfs"):
         value = numbers.get(key)
         if value in (None, ""):
             continue
+        field_path = "%s/%s" % (path, key)
         items = value if isinstance(value, list) else str(value).split(",")
         parsed = []
         for item in items:
             if not isinstance(item, str):
-                _note(diagnostics, "%s/%s 的项 %r 不是状态显示串" % (path, key, item))
+                _note(diagnostics, "%s 的项 %r 不是状态显示串" % (field_path, item))
                 continue
             entry = parse_display_buff(item)
             if entry is None:
                 continue
             if entry["buff_id"] is None:
-                _note(diagnostics, "%s/%s 的状态显示串 %r 缺少可解析的 buffId（第 1 段）"
-                      % (path, key, item))
+                _note(diagnostics, "%s 的状态显示串 %r 缺少可解析的 buffId（第 1 段）"
+                      % (field_path, item))
+            entry = dict(entry, path=field_path, role=subject.get("role"),
+                         role_field=subject.get("role_field"), team_id=subject.get("team_id"),
+                         fighter_id=subject.get("fighter_id"), target_uid=subject.get("uid"))
             parsed.append(entry)
         if parsed:
-            out.append({"field": key, "path": "%s/%s" % (path, key), "items": parsed})
+            out.append({"field": key, "path": field_path, "role": subject.get("role"),
+                        "role_field": subject.get("role_field"), "target_uid": subject.get("uid"),
+                        "items": parsed})
     return out
 
 
@@ -163,8 +225,12 @@ def _fighter_fields(fighter, fp, diagnostics):
     }
 
 
-def _mapped(raw, path, diagnostics=None):
-    """按客户端读取路径映射字段，保留原值，不推算伤害或行动规则。"""
+def _mapped(raw, path, diagnostics=None, skill_execute=None):
+    """按客户端读取路径映射字段，保留原值，不推算伤害或行动规则。
+
+    `skill_execute` 是可选的 SkillExecuteXML 快照（{返回码: {name, effect_id, type}}）：
+    传了就解释 ses（保留原码），不传就明确写「缺少小表、只保留原码」，旧调用行为不变。
+    """
     fighters, actions = [], []
     initial = _object(raw["or"], path + "/or")
     teams = _array(initial.get("team"), path + "/or/team")
@@ -195,15 +261,15 @@ def _mapped(raw, path, diagnostics=None):
             action = _object(action, ap)
             targets = []
             source_numbers = _object(action.get("cn", {}), ap + "/cn")
-            changes = _changes(source_numbers, ap + "/cn", diagnostics,
-                               {"team_id": action.get("cti"), "fighter_id": action.get("cci")})
+            source_subject = _subject("来源", "cn", action.get("cti"), action.get("cci"))
+            changes = _changes(source_numbers, ap + "/cn", diagnostics, source_subject)
             for field, kind in [("trl", "fighter"), ("prl", "representer")]:
                 for index, target in enumerate(_array(action.get(field, []), ap + "/" + field)):
                     target_path = "%s/%s/%d" % (ap, field, index)
                     target = _object(target, target_path)
                     numbers = _object(target.get("tn", {}), target_path + "/tn")
-                    changes.extend(_changes(numbers, target_path + "/tn", diagnostics,
-                                            {"team_id": target.get("tti"), "fighter_id": target.get("tci")}))
+                    target_subject = _subject("目标", "tn", target.get("tti"), target.get("tci"))
+                    changes.extend(_changes(numbers, target_path + "/tn", diagnostics, target_subject))
                     if "isse" not in target:
                         _note(diagnostics, "%s：目标记录缺少 isse（是否真正受击），记为未观察"
                               % target_path)
@@ -219,7 +285,7 @@ def _mapped(raw, path, diagnostics=None):
                         # isse 是「是否真正受击」（SkillResultKeys.EFFECT），与 ishit/免疫是不同维度
                         "effect": target.get("isse"),
                         "display_buffs": _display_buff_diagnostics(numbers, target_path + "/tn",
-                                                                   diagnostics),
+                                                                   diagnostics, target_subject),
                         "reported_hp": numbers.get("ahp"),
                         "reported_vigour": numbers.get("avg"), "raw": target})
             kind = ("representer_event" if action.get("orrt") == 2 else
@@ -244,7 +310,10 @@ def _mapped(raw, path, diagnostics=None):
                            "reported_hp": source_numbers.get("ahp"),
                            "reported_vigour": source_numbers.get("avg")},
                 "skill_id": action.get("si"), "execute_code": action.get("ses"),
-                "display_buffs": _display_buff_diagnostics(source_numbers, ap + "/cn", diagnostics),
+                # ses 的解释（SkillExecuteXML）；原码仍保留在 execute_code 与 raw 里
+                "skill_execute": _explain_ses(action, skill_execute),
+                "display_buffs": _display_buff_diagnostics(source_numbers, ap + "/cn", diagnostics,
+                                                           source_subject),
                 "reported_round_number": action.get("csn"),
                 # fr[] 层没有回合号：rl[].pr 才是玩家回合号（fr[] 层的 pr 是位移结果对象）。
                 # 这里显式区分命名与路径：round_number_path 指向 rl[] 层，player_round_source 记来源。
@@ -358,8 +427,104 @@ def _safe_actions(raw):
     return out
 
 
-def inspect_messages(messages):
-    """检查消息中的战报，不导出与战斗无关的账号或活动字段。"""
+_IDENTITY_FIELDS = ("race_id", "face_id", "normal_skill_id", "effective_super_skill_id",
+                    "race_type_ids")
+
+
+def _identity_state(source, path, race_id=None, face_id=None, normal_skill_id=None,
+                    super_skill_id=None, race_type_ids=None):
+    return {"race_id": race_id, "face_id": face_id, "normal_skill_id": normal_skill_id,
+            "effective_super_skill_id": super_skill_id, "race_type_ids": list(race_type_ids or []),
+            "source": source, "path": path}
+
+
+def _identity_observations(fighters, actions, diagnostics=None):
+    """t=1/t=6 的身份台账：同 UID 的 before/after、角色（来源/目标）、时机与可定位的 path/record。
+
+    只做观察记录：不用它推断服务端规则、不判定「变身成功」，也不参与任何一致率（规格第 3 节第 6 条）。
+    未知单位、缺队伍号/单位号、无法确认时机的记录仍然登记，并带 record 与 path 供定位。
+    """
+    states, events, counts = {}, [], {}
+    for fighter in fighters:
+        uid = _uid_text(fighter.get("team_id"), fighter.get("fighter_id"))
+        if uid is None:
+            continue
+        states[uid] = _identity_state("初始单位（or.team[].players[].cts[]）", fighter.get("path"),
+                                      race_id=fighter.get("race_id"), face_id=fighter.get("face_id"),
+                                      normal_skill_id=fighter.get("normal_skill_id"),
+                                      super_skill_id=fighter.get("super_unique_skill_id"),
+                                      race_type_ids=fighter.get("race_type_ids"))
+    for action in actions:
+        event_start = len(events)
+        payload_order = {change.get("path"): index
+                         for index, change in enumerate(action.get("changes") or [])}
+        # cn/tn 的载荷排列不代表发生时机：先处理技能前，再处理技能后；
+        # 未确认时机最后只登记观察，不改变台账。相同时机保留原始顺序。
+        ordered_changes = sorted(action.get("changes") or [],
+                                 key=lambda c: {1: 0, 2: 1}.get(
+                                     (c.get("normalized") or {}).get("timing"), 2))
+        for change in ordered_changes:
+            raw = change.get("raw") or {}
+            if raw.get("t") not in IDENTITY_CHANGE_TYPES:
+                continue
+            normalized = change.get("normalized") or {}
+            subject = dict(change.get("subject") or {})
+            uid = subject.get("uid")
+            counts[change.get("kind")] = counts.get(change.get("kind"), 0) + 1
+            entry = {"record": action.get("index"), "path": change.get("path"), "unit": uid,
+                     "role": subject.get("role"), "role_field": subject.get("role_field"),
+                     "team_id": subject.get("team_id"), "fighter_id": subject.get("fighter_id"),
+                     "type": raw.get("t"), "kind": change.get("kind"),
+                     "timing": normalized.get("timing"),
+                     "timing_name": normalized.get("timing_name"),
+                     "timing_confirmed": normalized.get("timing") is not None,
+                     "race_id": normalized.get("race_id"), "face_id": normalized.get("face_id"),
+                     "normal_skill_id": normalized.get("normal_skill_id"),
+                     "effective_super_skill_id": normalized.get("effective_super_skill_id"),
+                     "race_type_ids": normalized.get("race_type_ids"),
+                     "payload": normalized,
+                     "prediction_supported": False,
+                     "note": "战报观察：协议记录的身份变化，不驱动模拟器，不计入任何一致率"}
+            if uid is None:
+                entry["before"] = None
+                entry["after"] = None
+                entry["unit_note"] = "记录里没有可用的队伍号/单位号，无法定位单位（按 record 与 path 定位原始记录）"
+                _note(diagnostics, "第 %s 条记录 %s：身份变化记录%r 缺少可用的队伍号/单位号，"
+                                   "无法定位单位（只保留原值与 path）"
+                      % (action.get("index"), change.get("path"), change.get("kind")))
+                events.append(entry)
+                continue
+            state = states.setdefault(uid, {"source": "记录里首次出现的单位", "path": change.get("path")})
+            entry["before"] = dict(state)
+            if normalized.get("timing") is not None:
+                if raw.get("t") == 1:
+                    state.setdefault("trans_from_race_id", state.get("race_id"))
+                    for field in ("race_id", "face_id", "normal_skill_id", "effective_super_skill_id"):
+                        if normalized.get(field) is not None:
+                            state[field] = normalized[field]
+                if "ca" in raw:
+                    state["race_type_ids"] = list(normalized.get("race_type_ids") or [])
+            entry["after"] = dict(state)
+            if normalized.get("timing") is None:
+                entry["timing_note"] = "o 缺失或未知：时机按未确认处理，不默认成技能前（台账不更新）"
+            events.append(entry)
+        # 对外仍按原载荷排列供 path 定位，before/after 已按实际时机计算。
+        events[event_start:] = sorted(events[event_start:],
+                                      key=lambda e: payload_order.get(e.get("path"), 0))
+    return {"events": events, "counts": counts, "states": states,
+            "prediction_supported": False,
+            "note": "战报观察（同 UID 的 before/after 台账）：不驱动引擎、不计入任何一致率"}
+
+
+def inspect_messages(messages, skill_execute=None):
+    """检查消息中的战报，不导出与战斗无关的账号或活动字段。
+
+    `skill_execute` 是可选的 SkillExecuteXML 快照（{返回码: {name, effect_id, type}}）：
+    传了就把 ses 解释写进每条出手记录，并把小表快照与来源写进结果（顶层 `skill_execute_table`
+    与 `skill_execute_source`，每份战报也各带一份），让重放无需联网也能解释；不传时一切照旧。
+    """
+    source_note = _skill_execute_source(skill_execute)
+    table = skill_execute if isinstance(skill_execute, dict) else None
     battles, warnings = [], []
     for message_index, message in enumerate(messages):
         command = message.get("_cmd") if isinstance(message, dict) else None
@@ -374,6 +539,8 @@ def inspect_messages(messages):
                       "reported_winner": raw.get("win"), "raw": raw,
                       "fighters": [], "actions": [], "action_counts": {}, "simulation_ready": False,
                       "team_speeds": [], "diagnostics": diagnostics,
+                      "skill_execute_table": table, "skill_execute_source": source_note,
+                      "judgment_dimensions": dict(JUDGMENT_DIMENSIONS),
                       "limitations": ["尚未验证真实战斗的完整语义",
                                       "尚未补齐双方面板、按场景的上阵规则及契约关系"]}
             if type(raw.get("ver")) is not int or raw["ver"] != 1:
@@ -382,9 +549,11 @@ def inspect_messages(messages):
                                 (message_index, path, raw.get("ver")))
             else:
                 try:
-                    battle["fighters"], battle["actions"] = _mapped(raw, path, diagnostics)
+                    battle["fighters"], battle["actions"] = _mapped(raw, path, diagnostics, table)
                     battle["team_speeds"] = _team_speeds(raw)
                     battle["team_numbers"] = _team_number_observations(raw, diagnostics)
+                    battle["identity_observations"] = _identity_observations(
+                        battle["fighters"], battle["actions"], diagnostics)
                     note = _assign_queues(battle["fighters"], battle["actions"])
                     if note:
                         battle["limitations"].append(note)
@@ -401,13 +570,21 @@ def inspect_messages(messages):
                     warnings.append(problem)
             battles.append(battle)
     return {"status": "found" if battles else "not_found", "battles": battles,
-            "warnings": warnings}
+            "warnings": warnings, "skill_execute_table": table,
+            "skill_execute_source": source_note,
+            "judgment_dimensions": dict(JUDGMENT_DIMENSIONS)}
 
 
-def inspect_streams(streams):
-    """检查下行流完整性；缺帧/解码失败时仍保存已发现结果供诊断。"""
+def inspect_streams(streams, skill_execute=None):
+    """检查下行流完整性；缺帧/解码失败时仍保存已发现结果供诊断。
+
+    `skill_execute` 与 `inspect_messages` 同义（可选的小表快照），不传时只保留原码。
+    """
     result = {"status": "not_found", "battles": [], "warnings": [],
-              "commands": {}, "ignored_flags": {}, "capture_complete": True}
+              "commands": {}, "ignored_flags": {}, "capture_complete": True,
+              "skill_execute_table": skill_execute if isinstance(skill_execute, dict) else None,
+              "skill_execute_source": _skill_execute_source(skill_execute),
+              "judgment_dimensions": dict(JUDGMENT_DIMENSIONS)}
     commands, ignored = Counter(), Counter()
     for stream_index, stream in enumerate(streams):
         if stream.gaps:
@@ -435,7 +612,7 @@ def inspect_streams(streams):
                 continue
             if isinstance(message, dict) and isinstance(message.get("_cmd"), str):
                 commands[message["_cmd"]] += 1
-            part = inspect_messages([message])
+            part = inspect_messages([message], skill_execute)
             result["warnings"].extend(part["warnings"])
             for battle in part["battles"]:
                 battle.update({"stream_index": stream_index, "frame_offset": offset})
@@ -453,8 +630,11 @@ def inspect_streams(streams):
     return result
 
 
-def inspect_pcap(data, port=8000):
-    """同时检查 pcapng 外层块与游戏消息，防止丢掉文件尾后假报完整。"""
+def inspect_pcap(data, port=8000, skill_execute=None):
+    """同时检查 pcapng 外层块与游戏消息，防止丢掉文件尾后假报完整。
+
+    `skill_execute` 是可选的 SkillExecuteXML 快照，透传给 `inspect_streams`（旧调用不传即可）。
+    """
     if len(data) < 12 or struct.unpack_from("<I", data, 0)[0] != SHB:
         raise PcapError("不是 pcapng 文件（文件头不对）")
     if struct.unpack_from("<I", data, 8)[0] != BYTE_ORDER_MAGIC:
@@ -482,7 +662,7 @@ def inspect_pcap(data, port=8000):
         offset += length
     # 只交给旧解析器读取已通过结构检查的前缀，损坏的后续块不抹掉先前结果。
     streams = server_streams(data[:offset], port=port) if offset else []
-    result = inspect_streams(streams)
+    result = inspect_streams(streams, skill_execute)
     result["stream_count"] = len(streams)
     if offset != len(data):
         warnings.append("pcapng 在偏移 %d 处有不完整或损坏的块，不能视为完整战斗" % offset)

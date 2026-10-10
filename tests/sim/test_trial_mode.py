@@ -118,7 +118,7 @@ def test_from_report_cli_trial_does_not_read_roster_or_pcap(tmp_path, monkeypatc
     monkeypatch.setattr(app, "load_battle", lambda *_args: battle(fighter(0), fighter(1, x=1, y=2)))
     monkeypatch.setattr(app, "load_dir", lambda _path: {})
     monkeypatch.setattr(app, "fetch_all", lambda *_args, **_kwargs: type("Fetched", (), {"files": {}})())
-    monkeypatch.setattr(app, "load_sources", lambda _files: src_stub())
+    monkeypatch.setattr(app, "load_sources", lambda _files, provenance=None: src_stub())
     monkeypatch.setattr(app, "_read_json", lambda path: pytest.fail("不应读取试用模式来源：%s" % path))
     monkeypatch.setattr(app, "pcap_pets", lambda _path: pytest.fail("不应读取试用模式抓包背包"))
     monkeypatch.setattr(app, "opponents_from_pcap", lambda _path: pytest.fail("不应读取试用模式对手阵容"))

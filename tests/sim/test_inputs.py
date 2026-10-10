@@ -16,6 +16,27 @@ SKILLS = {"306260": {"name": "彗矢天狩", "desc": HERO_DESC},
           "106982": {"name": "普攻", "desc": "攻击1位精灵，造成100%伤害"},
           "206982": {"name": "超杀", "desc": "攻击1位精灵，造成200%伤害"},
           "100713": {"name": "疾风", "desc": "冲天疾风破"}}
+# 技能条目上的官方分类元数据键（常规技能位与 skill_book 共用同一套，见 protocol.skill_kind_fields）
+CLASS_KEYS = ("kind_hint", "kind_source", "kind_conflict", "skill_class", "skill_class_source",
+              "legacy_kind", "attack_range", "attack_range_source", "damage_kind",
+              "damage_kind_source", "skill_base_type", "official_skill_type", "official_ft",
+              "official_boss_skill", "class_missing", "class_unknown", "class_diagnostics")
+
+
+def bare(entry):
+    """只保留旧口径的四个键，便于继续用字面量断言引擎执行字段没变。"""
+    return {k: v for k, v in entry.items() if k not in CLASS_KEYS}
+
+
+def test_classification_without_the_table_falls_back_and_says_so():
+    """没有官方分类表时：回退技能号首位启发式，逐项写明兜底来源（U05/U06）。"""
+    entry = skill_entry(src_stub(), "206982")
+    assert entry["kind_hint"] == "ultimate" and entry["legacy_kind"] == "ultimate"
+    assert entry["kind_conflict"] is False and entry["skill_class"] is None
+    assert entry["skill_class_source"] is None
+    assert entry["attack_range"] is None and entry["damage_kind"] is None
+    assert entry["class_diagnostics"] == ["缺少 SkillDescConfigXML 分类表：按旧输入行为处理"]
+    assert sorted(CLASS_KEYS) == sorted(set(entry) - {"id", "multiplier", "count", "clauses"})
 
 
 def src_stub():
@@ -44,8 +65,9 @@ def test_slot_from_xy_matches_formation_ps():
 
 def test_skill_and_hero_entries():
     src = src_stub()
-    assert skill_entry(src, "206982") == {"id": 206982, "multiplier": 2.0, "count": 1, "clauses": []}
-    assert skill_entry(src, "200713,200714") == {"id": 200713, "multiplier": None, "count": 1, "clauses": []}
+    assert bare(skill_entry(src, "206982")) == {"id": 206982, "multiplier": 2.0, "count": 1, "clauses": []}
+    assert bare(skill_entry(src, "200713,200714")) == {"id": 200713, "multiplier": None, "count": 1,
+                                                       "clauses": []}
     assert skill_entry(src, 0) == {"id": None, "multiplier": None, "count": 1, "clauses": []}
     assert hero_entry(src, 306260) == {"skill_id": 306260, "stats": 25000, "hp": 50000, "damage_up": 0.25,
                                        "damage_taken_down": 0.2, "parsed": True}
@@ -57,16 +79,23 @@ def test_skill_entry_includes_total_multiplier_metadata():
     src = {"skills": dict(SKILLS)}
     src["skills"]["207111"] = {"name": "合计伤害", "desc": "攻击3位精灵，合计造成900%攻击伤害"}
 
-    assert skill_entry(src, "207111") == {
+    assert bare(skill_entry(src, "207111")) == {
         "id": 207111, "multiplier": 3.0, "split_total": 9.0, "count": 3, "clauses": []}
 
 
 def test_skill_entry_copies_target_rule():
     src = {"skills": {"209001": {"name": "指定目标", "desc":
             "优先攻击敌阵极限战斗力最高的1位精灵，造成200%攻击伤害"}}}
-    assert skill_entry(src, "209001") == {
+    assert bare(skill_entry(src, "209001")) == {
         "id": 209001, "multiplier": 2.0, "count": 1, "clauses": [],
         "target_rule": {"kind": "战力最高"}}
+    # 分类只作元数据：不产生目标规则，也不改倍率（U07）
+    official = {"209001": {"id": 209001, "attackType": "近身", "bossSkill": 1, "ft": "伤害",
+                           "skillBaseType": "超杀技", "skillType": "超魔攻"}}
+    entry = skill_entry({"skills": src["skills"], "skill_class": official}, "209001")
+    assert entry["target_rule"] == {"kind": "战力最高"} and entry["multiplier"] == 2.0
+    assert entry["attack_range"] == "近身" and entry["damage_kind"] == "magic"
+    assert entry["kind_hint"] == "ultimate" and entry["skill_class"] == official["209001"]
 
 
 def test_skill_book_collects_ids_in_order_and_infers_kind():
@@ -119,7 +148,9 @@ def test_from_report_builds_valid_input_with_recomputed_panel():
     out, _ = normalize_input(inp)
     me, boss = out["units"]
     assert me["uid"] == "0:2102" and me["slot"] == 0 and me["panel"]["生命"] == 4461586
-    assert me["skills"]["ultimate"] == {"id": 206982, "multiplier": 2.0, "count": 1, "clauses": []}
+    assert bare(me["skills"]["ultimate"]) == {"id": 206982, "multiplier": 2.0, "count": 1, "clauses": []}
+    assert me["skills"]["ultimate"]["kind_hint"] == "ultimate"
+    assert me["skills"]["ultimate"]["class_diagnostics"][0].startswith("缺少 SkillDescConfigXML")
     assert boss["slot"] == 7 and boss["panel"] is None and boss["initial"]["shield"] == 800000.0
     assert out["heroes"]["0"]["stats"] == 25000 and out["heroes"]["1"] is None
     assert warnings == ["我方元能技未提供（战报不记录），如有请用 --element-skill 指定",
@@ -447,7 +478,8 @@ def test_from_formation_builds_units_relations_and_warnings():
     assert mine["0:4"]["slot"] == 1 and mine["0:4"]["relation"] == {"kind": "神使", "owner": "0:3"}
     assert mine["0:6"]["slot"] == 8 and mine["0:6"]["relation"] == {"kind": "召唤", "owner": "0:5"}
     assert mine["0:2"]["panel"]["生命"] == 3000000 and mine["0:2"]["panel"]["起始气势"] == 80
-    assert mine["0:2"]["skills"]["normal"] == {"id": 107505, "multiplier": None, "count": 1, "clauses": []}
+    assert bare(mine["0:2"]["skills"]["normal"]) == {"id": 107505, "multiplier": None, "count": 1,
+                                                     "clauses": []}
     assert out["heroes"]["0"]["hp"] == 50000 and out["heroes"]["1"] is None
     assert out["sources"]["formation_index"] == 17 and out["sources"]["extra"] == {"i": 808001}
     assert any("4 号格的 精灵6248 未拥有" in w for w in warnings)
