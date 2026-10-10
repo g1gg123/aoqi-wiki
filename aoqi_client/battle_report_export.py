@@ -38,6 +38,11 @@ def render_log(result):
             lines.append("  初始：队 %r / 玩家 %r / 单位 %r / raceId %r / 生命 %r/%r / 气势 %r / 坐标 %r" %
                          (f["team_id"], f["player_name"], f["fighter_id"], f["race_id"],
                           f["hp"], f["max_hp"], f["vigour"], f["position"]))
+            lines.append("    规范字段：face_id %r / 原始 raceId %r（字段存在 %r）/ 原始 faceId %r"
+                         "（字段存在 %r）/ 灵盾 %r（字段存在 %r）/ 身份标记 %r / 初始 buffId %r" %
+                         (f.get("face_id"), f.get("original_race_id"), f.get("original_race_present"),
+                          f.get("original_face_id"), f.get("original_face_present"), f.get("shield"),
+                          f.get("shield_present"), f.get("identity_flags"), f.get("initial_buff_ids")))
         for action in battle["actions"]:
             s = action["source"]
             if action["kind"] == "representer_event":
@@ -45,19 +50,30 @@ def render_log(result):
                              (action["index"], s["team_id"], action["execute_buffer_id"],
                               action["reported_round_number"]))
             else:
-                lines.append("  #%d：队 %r / 玩家 %r / 单位 %r → 技能 %r；执行码 %r；记录序号 %r" %
+                lines.append("  #%d：队 %r / 玩家 %r / 单位 %r → 技能 %r；执行码 %r；记录序号 %r"
+                             "；本方回合号 %r" %
                              (action["index"], s["team_id"], s["player_name"], s["fighter_id"],
-                              action["skill_id"], action["execute_code"], action["reported_round_number"]))
+                              action["skill_id"], action["execute_code"], action["reported_round_number"],
+                              action["reported_player_round_number"]))
             if s["reported_hp"] is not None or s["reported_vigour"] is not None:
                 lines.append("    来源报告生命 %r 气势 %r" % (s["reported_hp"], s["reported_vigour"]))
             for t in action["targets"]:
-                lines.append("    目标：队 %r / 玩家 %r / 单位 %r；命中 %r 暴击 %r 格挡 %r 免疫 %r；报告生命 %r 气势 %r" %
+                lines.append("    目标：队 %r / 玩家 %r / 单位 %r；命中 %r 暴击 %r 格挡 %r 免疫 %r；"
+                             "真正受击 %r；报告生命 %r 气势 %r" %
                              (t["team_id"], t["player_name"], t["fighter_id"], t["hit"],
-                              t["critical"], t["block"], t["immunity"],
+                              t["critical"], t["block"], t["immunity"], t.get("effect"),
                               t["reported_hp"], t["reported_vigour"]))
             for change in action["changes"]:
                 lines.append("    单位/状态变化 %s：%s" %
                              (change["kind"], json.dumps(_serializable(change["raw"]), ensure_ascii=False)))
+                normalized = change.get("normalized") or {}
+                if normalized.get("kind") in ("transform", "transform_attr", "summon", "self_replication"):
+                    lines.append("      规范化：%s" %
+                                 json.dumps(_serializable(normalized), ensure_ascii=False))
+    if result.get("diagnostics"):
+        lines.append("")
+        lines.append("协议诊断：")
+        lines.extend("  %s" % item for item in result["diagnostics"])
     return "\n".join(lines) + "\n"
 
 

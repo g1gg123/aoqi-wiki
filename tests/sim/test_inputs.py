@@ -83,7 +83,13 @@ def test_skill_book_collects_ids_in_order_and_infers_kind():
     book = skill_book_from_report({"skills": SKILLS}, report)
     assert list(book["0:2102"]) == ["206982", "106982", "306260", "100713"]
     assert [e["kind_hint"] for e in book["0:2102"].values()] == ["ultimate", "normal", None, "normal"]
-    assert book["0:2102"]["206982"] == dict(skill_entry({"skills": SKILLS}, 206982), kind_hint="ultimate")
+    # 缺官方分类表（SkillDescConfigXML）时沿用旧启发式，并标明来源（T09）
+    assert [e["kind_source"] for e in book["0:2102"].values()] == \
+        ["技能号首位启发式（官方分类里没有该技能）", "技能号首位启发式（官方分类里没有该技能）",
+         "类别未确定", "技能号首位启发式（官方分类里没有该技能）"]
+    assert all(e["skill_class"] is None for e in book["0:2102"].values())
+    base = dict(skill_entry({"skills": SKILLS}, 206982), kind_hint="ultimate")
+    assert {k: book["0:2102"]["206982"][k] for k in base} == base
     assert book["0:2102"]["100713"]["multiplier"] is None
     assert list(book["1:2102"]) == ["106982"]
     assert skill_book_from_report({}, {}) == {}

@@ -1,4 +1,5 @@
 """从 SWF 中抽取图鉴记录、技能表与词条说明。"""
+import re
 import xml.etree.ElementTree as ET
 
 from aoqi_client.abc import AbcFile
@@ -9,6 +10,10 @@ from aoqi_client.swf import abc_blocks, binary_blobs
 ENTRY_XML = "mmo.battleconfig.data.EntryConfigXML__xmlClass"
 BUFFER_DESC_XML = "mmo.battleconfig.data.BufferDescConfigXML__xmlClass"
 RESTRAINT_XML = "mmo.battleconfig.data.RaceTypeConfigXML__xmlClass"
+# 技能分类表（attackType/bossSkill/ft/skillBaseType/skillType），不是文案表
+SKILL_DESC_XML = "mmo.battleconfig.data.SkillDescConfigXML__xmlClass"
+# 服务器技能执行返回码表（code/nm/eid/type），用于解释战报 rl[].ses
+SKILL_EXECUTE_XML = "mmo.battleconfig.data.SkillExecuteXML__xmlClass"
 
 
 class ExtractError(Exception):
@@ -100,6 +105,48 @@ def extract_entries(battleconfig_swf):
 def extract_buffer_names(battleconfig_swf):
     """状态说明表 BufferDescConfigXML 中的状态名称集合（只有名称，没有效果说明）。"""
     return {s.get("nm") for s in _xml_root(battleconfig_swf, BUFFER_DESC_XML).iter("s") if s.get("nm")}
+
+
+def extract_skill_desc(battleconfig_swf):
+    """battleconfig 内嵌 SkillDescConfigXML → {技能号: 六个分类字段}。
+
+    官方分类字段：id、attackType（近身/远程）、bossSkill（0/1）、ft（伤害/恢复/召唤/BuffOnly）、
+    skillBaseType（普攻技/超杀技/超必杀技/召唤技）、skillType（物攻/魔攻/超物攻/超魔攻/超攻/召唤）。
+    表缺失或一行都解析不出时抛 ExtractError，不能静默当作官方分类已生效。
+    """
+    # 延迟导入：protocol 依赖本模块的常量，这里在函数内导入避免循环。
+    from aoqi_client.protocol import SkillDescError, parse_skill_desc_xml
+    blob = binary_blobs(battleconfig_swf).get(SKILL_DESC_XML)
+    if blob is None:
+        raise ExtractError("没有找到内嵌配置 %s" % SKILL_DESC_XML)
+    try:
+        return parse_skill_desc_xml(blob.decode("utf-8", "replace"))
+    except SkillDescError as e:
+        raise ExtractError("%s：%s" % (SKILL_DESC_XML, e))
+
+
+def extract_skill_execute(battleconfig_swf):
+    """SkillExecuteXML → {返回码: {"name", "effect_id", "type"}}。
+
+    官方注释：code 是「服务器技能执行的返回码」，type=1 正常执行、type=2 技能受限不能发出。
+    只用于把战报 rl[].ses 翻成人话；未知码保持未知，不据此新增服务端概率规则。
+    """
+    rows = {}
+    for s in _xml_root(battleconfig_swf, SKILL_EXECUTE_XML).iter("s"):
+        raw = (s.get("code") or "").strip()
+        if raw == "" or not re.match(r"^[+-]?\d+$", raw):
+            continue
+        rows[str(int(raw))] = {"name": (s.get("nm") or "").strip() or None,
+                               "effect_id": _optional_int(s.get("eid")),
+                               "type": _optional_int(s.get("type"))}
+    if not rows:
+        raise ExtractError("SkillExecuteXML 中没有技能执行返回码")
+    return rows
+
+
+def _optional_int(value):
+    text = (value or "").strip()
+    return int(text) if re.match(r"^[+-]?\d+$", text) else None
 
 
 def extract_restraint(battleconfig_swf):
