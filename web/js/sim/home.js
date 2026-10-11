@@ -12,14 +12,18 @@ import { openOpponentImport } from "./pvp.js";
 const speedCache = new Map();
 
 // 单只主精灵的面板速度：请求带当前养成方案与覆盖，保证与运行时的输入一致
-async function mainSpeed(team, entry, side, sceneName) {
+export async function mainSpeed(team, entry, side, sceneName) {
   if (entry.r === WHITEBOARD_RACE) {
     return { speed: 0, source: "白板面板（后端固定 0）", reason: null };
   }
   const key = "p" + entry.p;
   const extra = side.extras[key] || {};
   const schemeIndex = schemeState(side, key).index;
-  const cacheKey = [entry.r, team, sceneName, schemeIndex, JSON.stringify(extra)].join("|");
+  // PVP 我方按**手选的背包实例**预览（R11）：与运行的 `pvp.instance_choice` 同一来源（键是本体 raceId，
+  // 阵型代码里的 r 就是本体）；没手选时后端按战力最高的默认实例。实例进缓存键，换实例必须重新取。
+  const choice = team === 0 && side.pvp && side.pvp.instance_choice ? side.pvp.instance_choice[String(entry.r)] : undefined;
+  const instance = choice === undefined || choice === null || choice === "" ? null : Number(choice);
+  const cacheKey = [entry.r, team, sceneName, schemeIndex, JSON.stringify(extra), instance].join("|");
   if (speedCache.has(cacheKey)) return speedCache.get(cacheKey);
   let out;
   try {
@@ -27,7 +31,8 @@ async function mainSpeed(team, entry, side, sceneName) {
     const opp = (side.pvp && team === 1)
       ? { pcap: side.pvp.pcap, uid: side.pvp.uid, port: side.pvp.port } : {};
     const preview = await api.unitPreview(Object.assign({ race_id: entry.r, team, slot: entry.p, role: "main",
-      scene: sceneName, extras: JSON.stringify(extra), scheme: schemeIndex }, opp));
+      scene: sceneName, extras: JSON.stringify(extra), scheme: schemeIndex },
+      instance === null ? {} : { instance_id: instance }, opp));
     const panel = preview.overridden || preview.panel || {};
     const value = panel["速度"];
     out = value === null || value === undefined || typeof value !== "number"
@@ -79,7 +84,9 @@ export async function render(c) {
   const body = el("div", {});
   top.append(body);
 
+  let drawSeq = 0;
   async function draw() {
+    const mySeq = ++drawSeq;                       // 旧的 draw（例如换实例前发出的速度请求）返回后不能覆盖新页面
     const st = getState();
     const scene = scenes.find((s) => s.name === st.scene) || scenes[0];
     const pvp = scene.name !== TRIAL_SCENE;
@@ -125,6 +132,7 @@ export async function render(c) {
       el("a", { onclick: async () => { saved[key][i] = sideOf(team); try { await api.saveLineups(saved); draw(); } catch (err) { showError(msg, err); } } }, "存到此槽"))));
     let runs = [];
     try { runs = (await api.simRuns()).runs.slice(0, 10); } catch (e) { runs = []; }
+    if (mySeq !== drawSeq) return;
     body.replaceChildren(
       el("div", { class: "sim-top" },
         "场景：", el("select", { onchange: (e) => { setState({ scene: e.target.value }); draw(); } },

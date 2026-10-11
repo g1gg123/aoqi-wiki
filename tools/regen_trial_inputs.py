@@ -124,6 +124,10 @@ def main():
             if plugin_args:
                 new = _generate(code, insp, n, out, base_args + plugin_args)
         except RuntimeError as e:
+            # 第二次装配（带手工养成插件）失败时，第一次装配写下的文件不含手工插件，留着会被当成新输入重放
+            # （第五点复验：t3-5、trial-11-2 因此逐点相等大幅下降），失败一律删掉输出文件。
+            if os.path.exists(out):
+                os.remove(out)
             report[name] = {"error": str(e)}
             print("失败", name, str(e)[-200:])
             continue

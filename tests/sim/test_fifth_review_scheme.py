@@ -57,7 +57,10 @@ def test_星神编码与解码互为逆含万变第三段():
     assert encode_stargod([{"id": 74, "level": 8, "star_id": 80}]) == "74:8:80"
     assert encode_stargod([{"id": 66, "level": 8}]) == "66:8"          # star_id 缺省等于 id，不写第三段
     assert encode_stargod([{"id": 66, "level": 8, "star_id": 66}]) == "66:8"
-    assert encode_stargod([None, {"id": 0, "level": 8}, {"id": 65, "level": 8}]) == "65:8"
+    # 中间空槽写 0:0 占位，65 仍在第 3 槽（R07）；末尾空槽省略
+    assert encode_stargod([None, {"id": 0, "level": 8}, {"id": 65, "level": 8}]) == "0:0#0:0#65:8"
+    assert [i["index"] for i in decode_stargod("0:0#0:0#65:8", CFG)[0]] == [3]
+    assert encode_stargod([{"id": 65, "level": 8}, None]) == "65:8"
     assert encode_stargod(None) == "" and encode_stargod([]) == ""
 
     slots = slots_from(RAW["sgs"])
@@ -99,7 +102,8 @@ def test_元魂编码与解码互为逆通用加专属激活标记():
     assert encode_badge([{"exclusive_id": 403, "exclusive_active": True}]) == "0:0#403:1"
     assert [i["category"] for i in decode_badge("0:0#403:1", CFG)[0]] == ["专属元魂"]
     assert encode_badge([{"id": 615, "level": 7}]) == "615:7"
-    assert encode_badge([None, {"id": 616, "level": 7}]) == "616:7"
+    assert encode_badge([None, {"id": 616, "level": 7}]) == "0:0|616:7"
+    assert [i["slot"] for i in decode_badge("0:0|616:7", CFG)[0]] == [2]
 
     encoded = encode_badge(_badge_slots_from(RAW["badge"]))
     assert encoded == RAW["badge"]
@@ -160,8 +164,8 @@ def test_不存在的编号与等级被拒():
     assert any("神圣魔魂" in e and "没有 7 级" in e for e in errors)
     assert validate_scheme({"stargod": [{"id": 66, "level": 8}, {"id": 74, "level": 8, "star_id": 80}]},
                            src(), 6982, CFG) == []
-    # 万变槽的目标星神也要在配置里
-    assert any("万变目标星神 999" in e for e in
+    # 第三段（原星神）只能是万变金星 79 / 万变红星 80
+    assert any("第三段原星神只能是万变金星 79 或万变红星 80" in e for e in
                validate_scheme({"stargod": [{"id": 74, "level": 8, "star_id": 999}]}, src(), 6982, CFG))
     assert any("配置里没有星灵 999" in e for e in
                validate_scheme({"astrolabe": [[{"id": 999, "lit": True}]]}, src(), 6982, CFG))
@@ -194,11 +198,14 @@ def test_星灵必须属于该位置的astrolabeDefine():
                          [{"id": 1, "lit": True}, {"id": 420, "lit": True, "twinkle": True}]]}
     errors = validate_scheme(bad, src(), 6982, CFG)
     assert any("不属于该位置" in e and "星灵·女帝" in e and "位置 2" in e for e in errors), errors
-    # 普通星灵也按位置核对：353 只属于第 3 个位置
-    other = {"astrolabe": [[{"id": 0, "lit": True}],
-                           [{"id": 1, "lit": True}, {"id": 353, "lit": True, "twinkle": True}]]}
-    assert any("不属于该位置" in e and "星灵·闪避与强化" in e
-               for e in validate_scheme(other, src(), 6982, CFG))
+    # 连结位置的星灵不按推荐位置锁死（官方模板会互换连结星灵、也会装推荐外的星灵，R06 同理）：
+    # 353 放第 2 个位置合法；但核心不能放进连结位置
+    swapped = {"astrolabe": [[{"id": 0, "lit": True}],
+                             [{"id": 1, "lit": True}, {"id": 353, "lit": True, "twinkle": True}]]}
+    assert validate_scheme(swapped, src(), 6982, CFG) == []
+    core_in_link = {"astrolabe": [[{"id": 0, "lit": True}], [{"id": 0, "lit": True}]]}
+    assert any("不属于该位置" in e and "星迹·核心" in e and "位置 2" in e
+               for e in validate_scheme(core_in_link, src(), 6982, CFG))
     # 另一只精灵的位置集合不同：420 不在 7000 的任何位置里
     elsewhere = {"astrolabe": [[{"id": 0, "lit": True}],
                                [{"id": 1, "lit": True}, {"id": 420, "lit": True, "twinkle": True}]]}

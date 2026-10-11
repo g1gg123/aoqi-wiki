@@ -1450,7 +1450,7 @@ def _unit_preview(sim, query, race, payload=None):
     if gifts is None:
         unknown["talent"] = "养成编码里没有天赋档位（只有模板 5 的编码带 gifts；白板没有模板）"
     catalog_items = progression_catalog.catalog(cfg, plugins)
-    active_scheme = scheme_mod.scheme_from_codes(src, race_id, codes, cfg)
+    active_scheme = scheme_mod.scheme_from_codes(src, race_id, codes, cfg, empty_as_unloaded=True)
     if all(active_scheme.get(key) is None for key in SCHEME_SOURCES) and given_scheme and item.get("schemes"):
         active_scheme = item["schemes"][scheme_mod.active_index(item)]
     # 已装配的养成插件（与 simulate 同一份清单）+ 手动增减插件；未建模名由装配阶段的同一函数给出
@@ -1503,11 +1503,27 @@ def _roster_file(sim):
 
 
 def _roster(sim):
-    """背包精灵摘要（实例 ID、本体、名称、战斗力）。"""
+    """背包精灵摘要（实例 ID、种族、**本体**、名称、战斗力）。
+
+    `base_race_id` 由服务端按图鉴 `groupRaceId` 链算出（与 `_preview_pvp_instance`/`from_formation`
+    同一套 `race_info`）：背包多是皮肤（如 6986 逆时空·殛战神女 → 本体 6984），前端图鉴只有灵初本体，
+    自己归不了组，PVP 实例下拉会把皮肤实例漏掉（复验 R11）。官方资源读不到时不给该字段，前端按原 raceId。
+    """
+    pets_file = _roster_file(sim).get("pets") or []
+    info = {}
+    try:
+        from aoqi_client.formation_code import race_info
+
+        info = race_info(sim.src().get("dictionary") or {})
+    except Exception:                                    # 资源加载失败只影响归组，不影响背包列表
+        info = {}
     pets = []
-    for pet in _roster_file(sim).get("pets") or []:
-        pets.append({"instance_id": pet.get("instance_id"), "race_id": pet.get("race_id"),
-                     "name": pet.get("name"), "power_max": pet.get("power_max") or pet.get("power")})
+    for pet in pets_file:
+        row = {"instance_id": pet.get("instance_id"), "race_id": pet.get("race_id"),
+               "name": pet.get("name"), "power_max": pet.get("power_max") or pet.get("power")}
+        if info:
+            row["base_race_id"] = _base_of_race(info, pet.get("race_id"))
+        pets.append(row)
     return {"pets": pets}
 
 

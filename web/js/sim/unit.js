@@ -15,7 +15,24 @@ import { getState, sideOf } from "./store.js";
 
 const PANEL_STAT_KEYS = PANEL_ATTACK_KEYS.concat(PANEL_DEFENSE_KEYS);
 const WB_HP_BASE = 5544;                     // 白板开战生命 = 设定值 + 5544（实测 3632～5608 浮动）
-const WANDER_STARGOD = 79;                   // 万变金星（编码 79:8，见 aoqi_client/panel.py）
+// 万变星神 → 只能变成的官方颜色（79 万变金星 → 金，80 万变红星 → 红；后端 scheme.WANDER_TARGET_COLORS 同口径）
+const WANDER_COLORS = { 79: "金", 80: "红" };
+const isWanderId = (id) => Object.prototype.hasOwnProperty.call(WANDER_COLORS, Number(id));
+// 槽值 → { origin: 选择框里的星神（万变时是 79/80）, target: 万变目标或 null }。
+// 后端回填用官方编码口径（id = 生效目标、star_id = 原万变星神），这里认出来源编号再显示，不丢 79/80。
+export function wanderParts(value) {
+  if (!value) return { origin: null, target: null };
+  const id = Number(value.id), star = Number(value.star_id || 0);
+  if (isWanderId(star) && star !== id) return { origin: star, target: id };
+  if (isWanderId(id)) return { origin: id, target: star && star !== id ? star : null };
+  return { origin: id, target: null };
+}
+// 万变来源可选的目标：同颜色、不是万变本身（颜色未分类的不列入，后端也会拒绝）
+export function wanderTargets(origin, entries) {
+  const want = WANDER_COLORS[Number(origin)];
+  if (!want) return [];
+  return (entries || []).filter((e) => !isWanderId(e.id) && e.color === want);
+}
 
 export function openModal(title, build, opts) {
   const box = el("div", { class: "sim-modal" });
@@ -251,6 +268,13 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
 
   const sideNow = () => sideOf(team);
   const extraNow = () => sideNow().extras[key] || {};
+  // PVP 我方手选的背包实例（R11）：键是本体 raceId（阵型里的 r）；预览、「从当前装备另存」与运行读同一个实例
+  const instanceNow = () => {
+    const side = sideNow();
+    const table = team === 0 && side.pvp && side.pvp.instance_choice ? side.pvp.instance_choice : null;
+    const v = table ? table[String(occ.race)] : undefined;
+    return v === undefined || v === null || v === "" ? null : Number(v);
+  };
 
   async function load(reason) {
     const my = ++seq;
@@ -264,6 +288,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     state.preview = null;
     state.previewKey = key;
     state.previewScheme = null;
+    state.previewInstance = instanceNow();
     if (reason) state.msg = reason;
     render();
     const side = sideNow();
@@ -276,11 +301,11 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     state.pets = pets;
     let preview = null;
     try {
-      preview = await fetchJSON("/api/unit-preview" + qs({
+      preview = await fetchJSON("/api/unit-preview" + qs(Object.assign({
         race_id: occ.race, team, slot, role: occ.role || "main",
         base_race_id: petRow && petRow.base_race_id, scene: getState().scene,
         extras: JSON.stringify(extra), scheme: st.index,
-      }), signal);
+      }, state.previewInstance === null ? {} : { instance_id: state.previewInstance })), signal);
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (my !== seq) return;
@@ -307,6 +332,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     if (state.loading || !state.preview || !state.preview.scheme) return null;
     if (state.previewKey !== key) return null;
     if (Number(state.previewScheme) !== Number(schemeIndex)) return null;
+    if (state.previewInstance !== instanceNow()) return null;      // 实例换过：旧快照是另一只的装备
     return state.preview;
   }
 
@@ -499,7 +525,9 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
             if (!snap || !snap.scheme) {
               state.msg = state.loading
                 ? "正在加载预览，请等加载完成后再「从当前装备另存」（避免把别的方案的装备写进来）"
-                : "预览不属于当前方案或没有返回 scheme（当前装备结构），无法另存";
+                : (state.previewInstance !== instanceNow()
+                  ? "PVP 实例已切换，当前预览是另一只的装备；请关闭后重新打开精灵设置再另存"
+                  : "预览不属于当前方案或没有返回 scheme（当前装备结构），无法另存");
               render();
               return;
             }
@@ -680,55 +708,69 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
 
   function stargodSlot(st, index, list, optionsFor, rebuilders, part, table) {
     const value = list[index];
+    const parts = wanderParts(value);
     const select = el("select", {});
     const fillOptions = () => {
       const pool = optionsFor();
       const options = pool.map((e) => el("option", { value: e.id,
-        selected: value && Number(value.id) === Number(e.id) }, (e.name || ("编号 " + e.id)) + "（" + e.id + "）　"
+        selected: value && Number(parts.origin) === Number(e.id) }, (e.name || ("编号 " + e.id)) + "（" + e.id + "）　"
         + (e.color || "未分类") + (e.lingchu === false ? "　灵初前" : "") + (e.plugin ? "　" + e.plugin : "")));
       // 已装备的条目即使被筛选条件挡掉也要保留，避免「装备／更新」误改成别的星神
-      if (value && !pool.some((e) => Number(e.id) === Number(value.id))) {
+      if (value && !pool.some((e) => Number(e.id) === Number(parts.origin))) {
         const item = asList(state.prog && state.prog.entries && state.prog.entries.stargod)
-          .find((e) => Number(e.id) === Number(value.id)) || { id: value.id, name: "当前装备" };
-        options.unshift(el("option", { value: value.id, selected: true },
-          (item.name || ("编号 " + value.id)) + "（" + value.id + "，当前装备，不在筛选结果里）"));
+          .find((e) => Number(e.id) === Number(parts.origin)) || { id: parts.origin, name: "当前装备" };
+        options.unshift(el("option", { value: parts.origin, selected: true },
+          (item.name || ("编号 " + parts.origin)) + "（" + parts.origin + "，当前装备，不在筛选结果里）"));
       }
       fill(select, el("option", { value: "" }, options.length ? "选择星神…" : "后端未返回可选星神（/api/progression）"), options);
     };
     rebuilders.push(fillOptions);
     fillOptions();
+    const allStargods = () => asList(state.prog && state.prog.entries && state.prog.entries.stargod);
     const entryOf = () => optionsFor().find((e) => Number(e.id) === Number(select.value))
-      || (value ? optionsFor().find((e) => Number(e.id) === Number(value.id)) : null)
-      || asList(state.prog && state.prog.entries && state.prog.entries.stargod).find((e) => Number(e.id) === Number(select.value));
+      || (value ? optionsFor().find((e) => Number(e.id) === Number(parts.origin)) : null)
+      || allStargods().find((e) => Number(e.id) === Number(select.value));
     const levelSelect = el("select", {});
     const wanderSelect = el("select", {});
-    const sync = () => {
-      const entry = entryOf();
-      const levels = levelsOf(entry);
+    // 等级按**生效星神**：万变选了目标时取目标的等级表（后端按目标校验等级）
+    const fillLevels = () => {
+      const target = isWanderId(select.value) && wanderSelect.value
+        ? allStargods().find((e) => Number(e.id) === Number(wanderSelect.value)) : null;
+      const levels = levelsOf(target || entryOf());
       fill(levelSelect, levels.length
         ? levels.map((lv) => el("option", { value: lv, selected: value && Number(value.level) === lv }, lv + " 级"))
         : el("option", { value: "" }, "无等级表"));
-      const isWander = entry && Number(entry.id) === WANDER_STARGOD;
-      fill(wanderSelect, el("option", { value: "" }, isWander ? "万变目标（默认自身）" : "万变目标（非万变星神）"),
-        isWander ? asList(state.prog && state.prog.entries && state.prog.entries.stargod)
-          .filter((e) => Number(e.id) !== WANDER_STARGOD)
-          .map((e) => el("option", { value: e.id, selected: value && Number(value.star_id) === Number(e.id) },
-            (e.name || ("编号 " + e.id)) + "（" + e.id + "）")) : []);
-      wanderSelect.disabled = !isWander;
+    };
+    const sync = () => {
+      const entry = entryOf();
+      const wander = entry && isWanderId(entry.id);
+      const colour = wander ? WANDER_COLORS[Number(entry.id)] : null;
+      const targets = wander ? wanderTargets(entry.id, allStargods()) : [];
+      fill(wanderSelect, el("option", { value: "" }, wander
+        ? "万变目标（" + colour + "星，未选 = 无效果）" : "万变目标（非万变星神）"),
+        targets.map((e) => el("option", { value: e.id,
+          selected: Number(parts.origin) === Number(entry.id) && Number(parts.target) === Number(e.id) },
+          (e.name || ("编号 " + e.id)) + "（" + e.id + "）")));
+      wanderSelect.disabled = !wander;
+      fillLevels();
     };
     select.addEventListener("change", sync);
+    wanderSelect.addEventListener("change", fillLevels);
     sync();
     const msg = el("span", { class: "muted" });
     return el("div", { style: "border-top:1px solid var(--line);padding:4px 0" },
       el("div", {}, "格 " + (index + 1) + "：", select, " ", levelSelect, " ", wanderSelect,
         value ? tag("已装备", "来自" + (part.from === "base" ? "基础来源（模板／背包）" : "当前方案")) : null),
-      value ? el("div", { class: "muted" }, "当前：" + itemText(table.stargod, value.id, value.level,
-        value.star_id && Number(value.star_id) !== Number(value.id) ? "万变目标 " + value.star_id : null)) : null,
+      value ? el("div", { class: "muted" }, "当前：" + (parts.target
+        ? itemText(table.stargod, parts.origin, value.level, "万变目标 " + parts.target)
+        : itemText(table.stargod, value.id, value.level, null))) : null,
       el("div", { class: "controls" },
         el("button", { onclick: () => {
           const id = Number(select.value);
           if (!id) { msg.className = "error"; msg.textContent = "先选择星神"; return; }
-          const entry = entryOf() || {};
+          const target = isWanderId(id) && Number(wanderSelect.value)
+            ? allStargods().find((e) => Number(e.id) === Number(wanderSelect.value)) : null;
+          const entry = target || entryOf() || {};
           const levels = levelsOf(entry);
           if (!levels.length) {
             // 碎片/星元这类没有等级表的条目不能装备：写进方案会被后端拒绝
@@ -741,7 +783,8 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
           const level = Number(levelSelect.value) || levels[levels.length - 1];
           const next = list.slice();
           next[index] = { id, level };
-          if (Number(id) === WANDER_STARGOD) next[index].star_id = Number(wanderSelect.value) || id;
+          // 万变槽保留来源编号（79/80）作 id、目标写 star_id；后端归一成「目标:等级:原星神」并按颜色校验
+          if (isWanderId(id) && Number(wanderSelect.value)) next[index].star_id = Number(wanderSelect.value);
           setPart(st, "stargod", next);
         } }, "装备／更新"),
         el("button", { onclick: () => { const next = list.slice(); next[index] = null; setPart(st, "stargod", next); } }, "卸下"),

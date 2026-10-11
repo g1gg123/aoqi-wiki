@@ -41,7 +41,6 @@ def test_F08_通用元魂放进专属字段被拒():
     errors = errors_of({"badge": [{"id": 615, "level": 7, "exclusive_id": 615,
                                    "exclusive_active": True}]})
     assert any("是通用元魂，不能放进专属位置" in e for e in errors)
-    assert any("专属元魂是 403" in e for e in errors)
 
 
 def test_F08_专属元魂放进通用字段被拒():
@@ -50,10 +49,16 @@ def test_F08_专属元魂放进通用字段被拒():
 
 
 def test_F08_专属元魂不绑定该精灵被拒():
-    """第二槽的专属是 404，放 403 属于跨槽绑定错误。"""
+    """推荐专属（403/404）只说明归属，不限定槽位；不属于该精灵的专属元魂（别家的 999）必须拒绝。"""
+    cfg = copy.deepcopy(CFG)
+    cfg.badge[999] = {"name": "别家元魂-增伤", "type": 1, "effect": "", "props": "", "levels": {}}
+    src = dict(SRC, cfg=cfg)
+    errors = errors_of({"badge": [{"id": 615, "level": 7, "exclusive_id": 999, "exclusive_active": True}]},
+                       src=src)
+    assert any("不是该精灵的专属元魂" in e for e in errors), errors
+    # 同一条专属装两次仍拒绝
     errors = errors_of({"badge": [{"id": 615, "level": 7, "exclusive_id": 403, "exclusive_active": True},
                                   {"id": 616, "level": 7, "exclusive_id": 403, "exclusive_active": True}]})
-    assert any("专属元魂是 404" in e for e in errors)
     assert any("不能重复装备" in e for e in errors)
 
 
@@ -157,7 +162,8 @@ def test_F11_只装专属元魂保留通用占位():
 
 def test_F11_只通用只专属两者与均空的往返():
     assert scheme_codes({"badge": [{"id": 615, "level": 7}]}, {})["badge"] == "615:7"
-    assert scheme_codes({"badge": [None, {"id": 616, "level": 7}]}, {})["badge"] == "616:7"
+    # 空的第一槽写 `0:0` 占位，616 仍在第二槽（R07：不能把后面的槽压到前面）
+    assert scheme_codes({"badge": [None, {"id": 616, "level": 7}]}, {})["badge"] == "0:0|616:7"
     both = scheme_codes({"badge": [{"id": 615, "level": 7, "exclusive_id": 403,
                                     "exclusive_active": True}]}, {})["badge"]
     assert both == "615:7#403:1"

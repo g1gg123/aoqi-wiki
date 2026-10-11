@@ -35,12 +35,22 @@ async function rosterOnce() {
   }
   return cache.roster;
 }
-async function previewOnce(race) {
-  if (!cache.preview.has(race)) {
-    try { cache.preview.set(race, await api.unitPreview(race)); }
-    catch (err) { cache.preview.set(race, { plugins: [], unmodeled: [], error: (err && err.message) || String(err) }); }
+// 自动装配的插件按**本次 PVP 场景 + 手选实例**预览（R11：以前只传 raceId，拿到的是模板 5 的插件清单，
+// 与运行用的背包实例不同源）；实例与场景都进缓存键，换实例后重新取。
+async function previewOnce(u, side) {
+  const table = (side.pvp || {}).instance_choice || {};
+  const choice = table[String(u.race)];
+  const instance = choice === undefined || choice === null || choice === "" ? null : Number(choice);
+  const scene = getState().scene;
+  const key = [u.race, u.slot, u.role || "main", scene, instance].join("|");
+  if (!cache.preview.has(key)) {
+    try {
+      cache.preview.set(key, await api.unitPreview(Object.assign(
+        { race_id: u.race, team: 0, slot: u.slot, role: u.role || "main", scene },
+        instance === null ? {} : { instance_id: instance })));
+    } catch (err) { cache.preview.set(key, { plugins: [], unmodeled: [], error: (err && err.message) || String(err) }); }
   }
-  return cache.preview.get(race);
+  return cache.preview.get(key);
 }
 
 export async function renderPvpLeft(container, onDone, opts) {
@@ -54,7 +64,11 @@ export async function renderPvpLeft(container, onDone, opts) {
   const roster = await rosterOnce();
   const sceneById = Object.fromEntries(sceneLib.map((p) => [p.id, p]));
   const growthById = Object.fromEntries(growthLib.map((p) => [p.id, p]));
-  const baseOf = o.baseOf || ((r) => r);
+  // 本体归组：图鉴（灵初本体）之外再并入背包接口给的 base_race_id（皮肤实例，复验 R11）
+  const catalogBase = o.baseOf || ((r) => r);
+  const rosterBase = {};
+  for (const p of await rosterOnce()) if (Number.isInteger(p.base_race_id)) rosterBase[p.race_id] = p.base_race_id;
+  const baseOf = (r) => (Number.isInteger(rosterBase[r]) ? rosterBase[r] : catalogBase(r));
 
   const msg = el("div", {});
   const body = el("div", { class: "sim-pvp" });
@@ -144,7 +158,7 @@ export async function renderPvpLeft(container, onDone, opts) {
       const extra = (sideOf(team).extras || {})[u.key] || {};
       const removed = extra.plugins_remove || [];
       const added = extra.plugins_add || [];
-      const preview = await previewOnce(u.race);
+      const preview = await previewOnce(u, sideOf(team));
       const auto = (preview.plugins || []).filter((pid) => growthById[pid]);
       const known = new Set(growthLib.map((p) => p.id));
       const missing = unknownPlugins(added.concat(removed), growthLib);
@@ -222,7 +236,8 @@ export async function renderPvpLeft(container, onDone, opts) {
         } },
           el("div", { class: "item-name" }, el("span", { class: "sim-drag-handle", title: "按住这里拖到阵格" }, "⣿"), shortName(p.name)),
           el("div", { class: "muted" }, "实例 " + p.instance_id + "　战斗力 " + fmt(p.power_max)));
-        if (o.handleDrop) makeDraggable(row, { kind: "library", team, pet: { race_id: p.race_id, instance_id: p.instance_id, name: p.name }, label: shortName(p.name) },
+        // 阵型代码里的 r 是本体：皮肤实例拖上阵时放本体号，实例选择记在本体键下（复验 R11）
+        if (o.handleDrop) makeDraggable(row, { kind: "library", team, pet: { race_id: baseOf(p.race_id), instance_id: p.instance_id, name: p.name }, label: shortName(p.name) },
           { onDrop: o.handleDrop, touchHandle: ".sim-drag-handle" });
         return row;
       }));

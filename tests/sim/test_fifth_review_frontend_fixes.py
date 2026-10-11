@@ -80,7 +80,9 @@ def test_F13_所有替换与下阵入口都走同一个change():
     """handleDrop / doRemove / 库点击替换等入口必须经 `change(...)`，才能触发失效英雄技的清理。"""
     src = _read(os.path.join("web", "js", "sim", "editor.js"))
     assert "change(result.side);" in src, "拖拽落点没有走 change()"
-    assert "function change(side)" in src and "prevOk" in src, "change() 里的资格清理被删了"
+    # 复验 R10 起资格清理抽到 hero.js（行为由 reverify.selftest.mjs 驱动），editor 用 createHeroChange 建 change
+    assert "const change = createHeroChange(" in src, "editor 的 change() 没有用 hero.js 的资格清理"
+    assert "prevOk" in _read(os.path.join("web", "js", "sim", "hero.js")), "hero.js 里的资格清理被删了"
     # 精灵库点击放入/替换曾经直接 setSide，绕过了资格清理（浏览器验收 F13 复现）
     start = src.index("onPick: (pet) => {")
     pick = src[start:src.index("\n      },", start)]

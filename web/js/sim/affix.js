@@ -30,7 +30,11 @@ export function openAffix(team, onDone) {
       fill(body,
         el("h4", {}, "阵型加成"),
         AFFIXES.map((name, i) => el("label", { class: "sim-affix" }, el("input", { type: "radio", name: "affix", checked: side.affix === i,
-          onchange: () => { side.affix = i; } }), name)),
+          onchange: () => {
+            // 加成档位只有一个来源：`affix` 与阵型代码里的 `formation.a` 同时写（R09：选「无加成」不能被代码里的旧 a 改回）
+            side.affix = i;
+            if (side.formation && Number.isInteger(side.formation.a)) side.formation.a = i;
+          } }), name)),
         el("h4", {}, "场景规则（" + getState().scene + "）"),
         scenePlugins.length ? scenePlugins.map((pid) => el("label", { class: "sim-affix", title: title(byId[pid]) },
           el("input", { type: "checkbox", checked: !off.includes(pid), onchange: (e) => {

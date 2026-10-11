@@ -103,14 +103,16 @@ export function normalizeSide(x) {
   if (Number.isInteger(f.a)) out.formation.a = f.a;
   if (Number.isInteger(f.i)) out.formation.i = f.i;
   if (isPlain(x.extras)) out.extras = clone(x.extras);
-  // 有效加成档位：显式给了 1–9 以 `affix` 为准；否则用阵型代码里的 `a`。
-  // **不能把 `affix: 0` 当成「用户显式选了无加成」**——`emptySide()` 的默认值就是 0，
-  // 导入时代码里带的 `a6` 会被它挡住（浏览器验收第 5 项只修了一半的根因）。
-  // 用户在「加成设置」里选 0 时 `pvp.js` 会同时把 `formation.a` 写成 0，两边一致，不会被改回来。
-  const affixGiven = Number.isInteger(x.affix) && x.affix >= 1 && x.affix <= 9;
-  const codeAffix = Number.isInteger(f.a) && f.a >= 1 && f.a <= 9 ? f.a : null;
-  if (affixGiven) out.affix = x.affix;
-  else if (codeAffix !== null) out.affix = codeAffix;
+  // 有效加成档位（R09）：`affix` 字段**存在**（0–9 整数，含 0「无加成」）就是用户的权威选择，
+  // 同时把 `formation.a` 改成同一值，阵型代码导出与 PVP 代码镜像都跟着走；
+  // 只有缺 `affix` 字段的旧存档才退回阵型代码里的 `a`。导入代码的入口会同时写 `affix` 与 `formation.a`，
+  // 所以不会再出现「默认 0 挡住代码 a6」；选了「无加成」后也不会被旧的 `formation.a=6` 改回来。
+  const affixGiven = Number.isInteger(x.affix) && x.affix >= 0 && x.affix <= 9;
+  const codeAffix = Number.isInteger(f.a) && f.a >= 0 && f.a <= 9 ? f.a : null;
+  if (affixGiven) {
+    out.affix = x.affix;
+    if (codeAffix !== null || x.affix > 0) out.formation.a = x.affix;
+  } else if (codeAffix !== null) out.affix = codeAffix;
   for (const k of ["scene_plugins_off", "scene_plugins_add"]) {
     if (Array.isArray(x[k])) out[k] = x[k].filter((v) => typeof v === "string");
   }

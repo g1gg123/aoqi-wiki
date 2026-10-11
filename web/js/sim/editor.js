@@ -11,6 +11,7 @@ import { createLibrary, loadCatalog, loadCatalogData } from "./library.js";
 import { openModal, openUnit } from "./unit.js";
 import { openAffix } from "./affix.js";
 import { renderPvpLeft } from "./pvp.js";
+import { createHeroChange, createHeroTracker } from "./hero.js";
 
 // 下拉里保留「代码/存档原值」这一项，避免显示成「无」而丢掉原值
 function keepCurrent(current, ids, label) {
@@ -69,36 +70,22 @@ export async function render(c, params) {
   // 从**整个图鉴**算）。以前前端只从 `/api/catalog`（只列 `[灵初]` 记录）推算，非灵初授予者
   // （例如 `[神运]苍鹰掠空·阿瑞斯` 5972 授予的 305972）看不到，于是把合法原值误标成
   // 「原值无资格」（浏览器验收第 4 条）。**取不到时是「未知」，不等于「无资格」**。
-  let heroInfo = { key: null, list: [], unqualified: [], loading: false, error: null };
+  let heroInfo = { key: null, list: [], unqualified: [], loading: false, error: null };   // 最近一次取到的候选
+  // 按阵容键缓存（R10，逻辑在 hero.js，Node 自检直接驱动）：乱序返回的旧响应只写回它自己的键
   const heroKey = (side) => {
     const pvp = (side && side.pvp) || {};
     if (isPvp() && typeof pvp.code === "string" && pvp.code) return "code:" + pvp.code;
     return "formation:" + JSON.stringify((side && side.formation) || {});
   };
-  async function refreshHero(side) {
-    const key = heroKey(side);
-    if (heroInfo.key === key && (heroInfo.loading || !heroInfo.error)) return heroInfo;
-    heroInfo = { key, list: [], unqualified: [], loading: true, error: null };
-    const params = key.indexOf("code:") === 0
-      ? { code: key.slice(5) }
-      : { formation: JSON.stringify((side && side.formation) || {}) };
-    try {
-      const data = await api.heroCandidates(params);
-      heroInfo = { key, list: data.list || [], unqualified: data.unqualified || [], loading: false, error: null };
-    } catch (err) {
-      heroInfo = { key, list: [], unqualified: [], loading: false, error: (err && err.message) || String(err) };
-    }
-    if (heroKey(sideOf(team)) === key) redraw();
-    return heroInfo;
-  }
-  function heroCandidates(side) {
-    const key = heroKey(side);
-    if (heroInfo.key !== key) {
-      refreshHero(side);                                   // 后台取权威候选，拿到后自动重绘
-      return { list: [], loading: true, error: null };     // 未知 ≠ 无资格
-    }
-    return { list: heroInfo.list, loading: heroInfo.loading, error: heroInfo.error };
-  }
+  const heroTracker = createHeroTracker({
+    fetchCandidates: (params) => api.heroCandidates(params),
+    keyOf: heroKey,
+    paramsOf: (key, side) => (key.indexOf("code:") === 0
+      ? { code: key.slice(5) } : { formation: JSON.stringify((side && side.formation) || {}) }),
+    currentKey: () => heroKey(sideOf(team)),
+    onReady: (entry) => { heroInfo = entry; redraw(); },
+  });
+  const heroCandidates = (side) => heroTracker.candidates(side);
 
   // ------------------------------------------------------------ 六套养成方案（P08 前端入口）
   async function openSchemes(slot) {
@@ -418,27 +405,13 @@ export async function render(c, params) {
     }
   }
 
-  async function change(side) {
-    // 英雄技：只在「改之前是合法的、改完不再有授予者」时清除并提示（下阵/替换最后一名授予者）。
-    // 导入代码/旧存档里本来就没资格的原值保留下来，界面显示「原值无资格」供修正，不静默删掉。
-    // 判定必须用**后端的权威候选**（非灵初授予者也在内），所以先等一下候选刷新。
-    const prevSide = sideOf(team);
-    const prevHero = S.heroOf(prevSide);
-    const prevInfo = heroInfo.key === heroKey(prevSide) ? heroInfo : await refreshHero(prevSide);
-    const prevOk = !!prevHero && !prevInfo.loading && !prevInfo.error
-      && prevInfo.list.some((h) => Number(h.id) === Number(prevHero));
-    setSide(team, side);
-    const cur = S.heroOf(side);
-    if (cur && prevOk) {
-      const nextInfo = heroInfo.key === heroKey(side) ? heroInfo : await refreshHero(side);
-      if (!nextInfo.loading && !nextInfo.error && !nextInfo.list.some((h) => Number(h.id) === Number(cur))) {
-        setSide(team, S.setHero(sideOf(team), null));
-        info("英雄技 " + cur + " 已失效：没有上阵的超级英雄再授予这个技能，已清除该选择。");
-      }
-    }
-    refreshHero(sideOf(team));       // 阵容变了，候选也要重算
-    redraw();
-  }
+  // 英雄技：只在「改之前是合法的、改完不再有授予者」时清除并提示（下阵/替换最后一名授予者）。
+  // 导入代码/旧存档里本来就没资格的原值保留下来，界面显示「原值无资格」供修正，不静默删掉。
+  // R10：阵容立即原子保存；旧响应不能清掉之后重新上阵得到的合法英雄技，也不能把阵容改回旧状态（hero.js）。
+  const change = createHeroChange({
+    tracker: heroTracker, getSide: () => sideOf(team), setSide: (s) => setSide(team, s),
+    heroOf: S.heroOf, setHero: S.setHero, redraw: () => redraw(), info: (msg) => info(msg),
+  });
 
   function importCode() {
     openModal("导入阵型代码", (box, close) => {
@@ -448,10 +421,12 @@ export async function render(c, params) {
           try { const data = await api.decodeCode(ta.value); const s = sideOf(team);
             // 阵型代码里的 `a` 是阵型加成档位：导入时必须一起带过来（`formation.a` + `affix` 同步），
             // 否则首页显示「无加成」、运行 left_spec.affix=0（浏览器验收第 5 项）。
-            const codeAffix = Number(data.formation.a);
-            const affix = codeAffix >= 1 && codeAffix <= 9 ? codeAffix : s.affix;
+            // 代码显式写 a=0 就是「无加成」（R09），不能退回旧档位；代码没写 a 才沿用当前档位。
+            const codeAffix = data.formation.a;
+            const hasCodeAffix = Number.isInteger(codeAffix) && codeAffix >= 0 && codeAffix <= 9;
+            const affix = hasCodeAffix ? codeAffix : s.affix;
             const formation = Object.assign({}, data.formation,
-              { ps: data.formation.ps || [], sc: data.formation.sc || {} }, affix ? { a: affix } : {});
+              { ps: data.formation.ps || [], sc: data.formation.sc || {} }, hasCodeAffix || affix ? { a: affix } : {});
             change(Object.assign(S.emptySide(), { formation: formation, affix: affix,
               scene_plugins_off: s.scene_plugins_off, scene_plugins_add: s.scene_plugins_add, pvp: s.pvp }));
             close(); }

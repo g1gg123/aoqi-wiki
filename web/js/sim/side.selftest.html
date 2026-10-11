@@ -229,7 +229,8 @@ St._resetForTest(fakeStorage);
 const restored = St.sideOf(0);
 // F01：存档恢复时 `pvp.code` 必须镜像 `formation`（可解码且再同步一次结果不变），
 // 而不是原样留一个可能与 formation 不一致的旧代码。
-const codeMirrors = restored.pvp.code === codeBeforeStore
+// 复验 R09：加成档位只有一个来源，affix=7 同步写进 formation.a，所以代码里也带 a=7（不再等于不含加成的旧代码）。
+const codeMirrors = restored.formation.a === 7 && restored.pvp.code !== codeBeforeStore
   && S.encodeFormation(restored.formation) === restored.pvp.code
   && S.syncPvpCode(restored).pvp.code === restored.pvp.code;
 check("PVP extras 经 localStorage 保存恢复（affix/场景插件/方案/覆盖/实例）",

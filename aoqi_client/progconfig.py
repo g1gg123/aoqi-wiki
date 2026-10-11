@@ -57,8 +57,10 @@ def parse_badge(root):
             if lv is not None:
                 levels[lv] = {"name": l.get("name") or "", "effect": l.get("effectDesc") or "",
                               "props": l.get("propsStr") or ""}
+        # materialStrToActivate：专属元魂的激活材料，同一精灵的几条专属元魂共用同一材料（官方归属依据）
         out[did] = {"name": s.get("name") or "", "type": _int(s.get("type")) or 0,
                     "effect": s.get("effectDesc") or "", "props": s.get("propsStr") or "",
+                    "material": s.get("materialStrToActivate") or "",
                     "levels": levels}
     return out
 
