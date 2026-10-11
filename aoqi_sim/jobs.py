@@ -1,9 +1,28 @@
-"""图鉴职业编号解析与基础职业判定。"""
+"""图鉴职业编号解析、官方职业表与统一职业分组（P04）。
+
+官方职业表 `JobTypeConfigXML`（battleconfig 内嵌 XML）是职业名称的唯一来源：编号两位，
+十位 `type` 表示攻击类型（1/3 物理、2/4 魔法、0 无），个位是同一种职业的物魔两版；
+`jcs` 是 30 项职业克制系数，不是本模块的内容。
+
+职业编号（来自 `JobTypeConfigXML` 全表，见验收文档「配置证据」）：
+    1 利爪/2 魔法/3 射击/4 治疗/5 平衡/6 肉盾 —— 普通攻击类型
+    21/31 神速、22/32 神攻、23/33 神平衡、24/34 神盾 —— 基础职业
+    26/36 神召唤师、28/38 神通灵师、29/39 超级英雄、40 天觉者
+    17/18 赋能师、19/20 五行师（幻元师）
+    16 神职BOSS、25/35 神英雄、27/37 神巨人、30 备用7、7/8 英雄物理/魔法、9/10 召唤师物理/魔法、
+    11/12 巨人物理/魔法、13 世界BOSS、14/15 龙骑物理/魔法、42/43 功能位
+
+图鉴记录的 `job` 字段是「-」分隔的多段复合职业（如 `38-32` = 魔法神通灵师 + 魔法神攻），
+`base_job` 已有语义是「从左往右第一个基础职业」，本模块不改它，只在其上加分组与筛选。
+"""
 import re
 
 # 基础职业名（job 编号个位 1–4）；插件条件与筛选里写的也是这几个名字
 BASE_JOBS = ("神速", "神攻", "神平衡", "神盾")
 _BASE_NAMES = {1: "神速", 2: "神攻", 3: "神平衡", 4: "神盾"}
+
+# 攻击类型：官方 `JobTypeConfigXML.type` 的十位。1/3 物理，2/4 魔法，0 无。
+_ATTACK_OF_TENS = {"1": "物", "2": "魔", "3": "物", "4": "魔"}
 
 
 def job_codes(job):
@@ -34,3 +53,210 @@ def is_speed(job):
 def has_job_code(job, codes):
     """复合职业里是否包含指定职业编号（两位数写法，如神召唤师 26/36、超级英雄 29/39）。"""
     return any(number in codes for number in job_codes(job))
+
+
+# ---------------------------------------------------------------- 官方职业表
+
+# 取不到 JobTypeConfigXML 时的兜底名称（只覆盖本仓库会用到的编号；缺的编号保留「未知职业 N」）。
+FALLBACK_JOB_NAMES = {
+    21: "物理神速", 31: "魔法神速", 22: "物理神攻", 32: "魔法神攻",
+    23: "物理神平衡", 33: "魔法神平衡", 24: "物理神盾", 34: "魔法神盾",
+    26: "物理神召唤师", 36: "魔法神召唤师", 28: "物理神通灵师", 38: "魔法神通灵师",
+    29: "物理超级英雄", 39: "魔法超级英雄", 40: "物理天觉者",
+    17: "物理赋能师", 18: "魔法赋能师", 19: "物理五行师", 20: "魔法五行师",
+}
+
+
+def job_name(code, job_types=None):
+    """职业编号 → 官方名称；表里没有或没有表时用兜底名称，仍没有则「未知职业 N」。"""
+    table = job_types or FALLBACK_JOB_NAMES
+    item = table.get(code) or table.get(str(code))
+    if isinstance(item, dict):
+        name = item.get("nm") or item.get("name")
+    else:
+        name = item
+    return str(name) if name else "未知职业 %s" % code
+
+
+def attack_kind(job, job_types=None):
+    """职业编号 → 「物」「魔」或 None（官方 type 十位；表缺项时退回编号十位）。"""
+    table = job_types or {}
+    item = table.get(str(job)) or table.get(job)
+    tens = None
+    if isinstance(item, dict):
+        tens = str(item.get("type") or "")
+    if not tens:
+        tens = str(job)[:1] if len(str(job)) > 1 else ""
+    return _ATTACK_OF_TENS.get(tens)
+
+
+def base_job_of_code(code):
+    """单个职业编号 → 基础职业名或 None（例如 31 → 神速）。"""
+    return _BASE_NAMES.get(int(code) % 10) if int(code) > 0 else None
+
+
+# ---------------------------------------------------------------- UI 职业分组
+
+# 基础组：官方基础职业（编号个位 1–4），UI 统一去掉物魔前缀
+BASE_GROUP = (
+    {"key": "神速", "codes": (21, 31)},
+    {"key": "神攻", "codes": (22, 32)},
+    {"key": "神平衡", "codes": (23, 33)},
+    {"key": "神盾", "codes": (24, 34)},
+)
+# 特殊组：截图「特殊职业」的 7 项，编号取自 JobTypeConfigXML
+SPECIAL_GROUP = (
+    {"key": "赋能师", "codes": (17, 18)},
+    {"key": "元素师", "codes": (19, 20)},
+    {"key": "神召唤师", "codes": (26, 36)},
+    {"key": "通灵师", "codes": (28, 38)},
+    {"key": "超级英雄", "codes": (29, 39)},
+    {"key": "天觉者", "codes": (40,)},
+    {"key": "幻元师", "codes": (19, 20)},
+)
+# 双职组：截图「双职」的 7 项，按「同时具备两种特殊职业成分」匹配
+DUAL_GROUP = (
+    {"key": "元素英雄", "codes": ((19, 20), (29, 39))},
+    {"key": "召唤英雄", "codes": ((26, 36), (29, 39))},
+    {"key": "元素召唤", "codes": ((19, 20), (26, 36))},
+    {"key": "元素通灵", "codes": ((19, 20), (28, 38))},
+    {"key": "赋能通灵", "codes": ((17, 18), (28, 38))},
+    {"key": "赋能召唤", "codes": ((17, 18), (26, 36))},
+    {"key": "幻元通灵", "codes": ((19, 20), (28, 38))},
+)
+GROUP_NAMES = {"基础": tuple(x["key"] for x in BASE_GROUP),
+               "特殊": tuple(x["key"] for x in SPECIAL_GROUP),
+               "双职": tuple(x["key"] for x in DUAL_GROUP)}
+
+
+def group_spec(kind, key):
+    """按组别与名称取分组定义；不存在时返回 None。"""
+    table = {"基础": BASE_GROUP, "特殊": SPECIAL_GROUP, "双职": DUAL_GROUP}.get(kind)
+    for item in table or ():
+        if item["key"] == key:
+            return item
+    return None
+
+
+def pet_jobs(job, job_types=None):
+    """图鉴 job 字段 → 结构化职业信息。
+
+    返回 {"codes": [编号...], "base": 基础职业名或 None, "attack": 「物」/「魔」/None,
+          "names": [官方名称...], "groups": {"基础": [...], "特殊": [...], "双职": [...]},
+          "unknown": [表里查不到的编号...]}。
+    `groups` 是**该单位命中的所有分组名**，供筛选直接使用；UI 与后端共用这一份规则。
+    """
+    codes = [c for c in job_codes(job) if c > 0]
+    groups = {"基础": [], "特殊": [], "双职": []}
+    for item in BASE_GROUP:
+        if any(code in item["codes"] for code in codes):
+            groups["基础"].append(item["key"])
+    for item in SPECIAL_GROUP:
+        if any(code in item["codes"] for code in codes):
+            groups["特殊"].append(item["key"])
+    for item in DUAL_GROUP:
+        if all(any(code in part for code in codes) for part in item["codes"]):
+            groups["双职"].append(item["key"])
+    unknown = sorted(code for code in codes if not is_known_code(code, job_types))
+    return {"codes": codes, "base": base_job(job), "attack": _attack_of(codes, job_types),
+            "names": [job_name(code, job_types) for code in codes], "groups": groups,
+            "unknown": unknown}
+
+
+def is_known_code(code, job_types=None):
+    """编号是否在官方职业表（或兜底表）里；未知编号不能猜名称。"""
+    if job_types:
+        return str(code) in job_types or code in job_types
+    return code in FALLBACK_JOB_NAMES or code % 10 in _BASE_NAMES
+
+
+def _attack_of(codes, job_types=None):
+    for code in codes:
+        kind = attack_kind(code, job_types)
+        if kind:
+            return kind
+    return None
+
+
+def hero_grantor(job, hero_skill, job_types=None):
+    """是否具有官方超级英雄职业成分并带非零英雄技；返回 (是否, 原因)。"""
+    info = pet_jobs(job, job_types)
+    if "超级英雄" not in info["groups"]["特殊"]:
+        return False, "没有官方超级英雄职业成分"
+    if not hero_skill:
+        return False, "没有非零英雄技"
+    return True, ""
+
+
+def summoner_rank(job, job_types=None):
+    """召唤师资格排序键：官方神召唤师 0（优先），其他 1，非召唤师不返回。
+
+    `summon_atlas` 里有官方召唤关系的其他特殊主体排在职业召唤师之后，由调用方判断。
+    """
+    info = pet_jobs(job, job_types)
+    if "神召唤师" in info["groups"]["特殊"]:
+        return 0
+    if info["codes"]:
+        return 1
+    return None
+
+
+def profession_options(job_types=None):
+    """三组多选选项（UI 与后端共用）：[{kind, key, codes, names}]。"""
+    out = []
+    for kind, table in (("基础", BASE_GROUP), ("特殊", SPECIAL_GROUP), ("双职", DUAL_GROUP)):
+        for item in table:
+            codes = item["codes"]
+            flat = []
+            for part in codes:
+                flat.extend(part if isinstance(part, tuple) else (part,))
+            out.append({"kind": kind, "key": item["key"], "codes": list(flat),
+                        "names": [job_name(code, job_types) for code in flat]})
+    return out
+
+
+def match_filter(info, base=(), special=(), dual=(), elements=None, element=None, text=None, name=""):
+    """职业三组多选 + 属性 + 搜索词的组合筛选（UI 与后端共用同一规则）。
+
+    - 同组多选取「或」，非空组之间取「且」，空组不限制；
+    - 属性和搜索条件也取「且」；
+    - `base`/`special`/`dual` 写分组名；`elements` 是允许的属性编号集合。
+    """
+    if base and not any(key in info["groups"]["基础"] for key in base):
+        return False
+    if special and not any(key in info["groups"]["特殊"] for key in special):
+        return False
+    if dual and not any(key in info["groups"]["双职"] for key in dual):
+        return False
+    if element is not None and elements is not None and str(element) not in elements:
+        return False
+    if text:
+        if text.strip().lower() not in str(name or "").lower():
+            return False
+    return True
+
+
+def parse_filter(query):
+    """查询参数 → 筛选条件（`base`/`special`/`dual` 逗号分隔，`element` 逗号分隔，`q` 搜索词）。
+
+    未知的分组名直接报错，避免拼错时静默返回全部。
+    """
+    out = {"base": [], "special": [], "dual": [], "elements": None, "element": None, "text": None}
+
+    def pick(kind, key):
+        if group_spec(kind, key) is None:
+            raise ValueError("未知的%s分组：%s（可用：%s）" % (kind, key, "、".join(GROUP_NAMES[kind])))
+        return key
+
+    for field, kind in (("base", "基础"), ("special", "特殊"), ("dual", "双职")):
+        for part in str(query.get(field) or "").split(","):
+            part = part.strip()
+            if part:
+                out[field].append(pick(kind, part))
+    raw = str(query.get("element") or "").strip()
+    if raw:
+        out["element"] = [x.strip() for x in raw.split(",") if x.strip()]
+    q = str(query.get("q") or "").strip()
+    if q:
+        out["text"] = q
+    return out

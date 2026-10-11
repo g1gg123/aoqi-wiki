@@ -1,12 +1,19 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Store 自检</title>
-<pre id="out"></pre>
+<title>Store / Side / 覆盖 自检</title>
+<pre id="out">运行中…</pre>
 <script type="module">
+// 浏览器自检：旧存档迁移、六套方案隔离与复制、覆盖值合法性、未知字段保留、显示格式（P06/P07/P08/V13/V14/V23）
 import * as St from "./store.js";
-const out = [];
-const check = (name, ok) => out.push((ok ? "通过 " : "失败 ") + name);
+import * as S from "./side.js";
+import { attackKindOf, jobLabel, jobLabelPlain, parseOverrideValue, percentText, setOverrideField } from "./consts.js";
+
+const results = [];
+const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail: detail === undefined ? null : String(detail) });
 const mem = (init) => { const d = Object.assign({}, init); return { getItem: (k) => (k in d ? d[k] : null), setItem: (k, v) => { d[k] = v; }, d }; };
+const clone = (x) => JSON.parse(JSON.stringify(x));
+
+// ---------------------------------------------------------------- 既有行为
 St._resetForTest(mem({ "aoqi-sim-state": "{坏的 JSON" }));
 check("坏数据用默认值", St.getState().scene === "精灵试用" && St.getState().n === 10 && St.sideOf(0).formation.ps.length === 0);
 const broken = { getItem: () => { throw new Error("禁用"); }, setItem: () => { throw new Error("禁用"); } };
@@ -21,5 +28,110 @@ for (let i = 0; i < 25; i++) St.rememberRequest("sim/web/runs/" + i, { i });
 check("请求最多 20 条", Object.keys(St.getState().lastRequests).length === 20 && St.requestOf("sim/web/runs/24").i === 24 && !St.requestOf("sim/web/runs/0"));
 St._resetForTest(mem({ "aoqi-sim-state": JSON.stringify({ left: { formation: "坏" }, n: "x" }) }));
 check("旧格式字段丢弃", St.sideOf(0).formation.ps.length === 0 && St.getState().n === 10);
-document.getElementById("out").textContent = out.join("\n");
+
+// ---------------------------------------------------------------- V23 迁移与未知字段保留
+St._resetForTest(mem({ "aoqi-sim-state": JSON.stringify({
+  scene: "精灵试用", n: 5, 未来字段: { 保留: true },
+  left: { formation: { ps: [{ p: 0, r: 7001 }], sc: {} }, affix: 3,
+    未来侧字段: "keep", extras: { p0: { whiteboard: null, 未知extra键: [1, 2] } } },
+}) }));
+check("旧存档未知顶层字段保留", St.getState()["未来字段"] && St.getState()["未来字段"].保留 === true);
+check("旧存档未知侧字段保留", St.sideOf(0)["未来侧字段"] === "keep");
+check("旧存档 extras 未知键保留", JSON.stringify((St.sideOf(0).extras.p0 || {})["未知extra键"]) === "[1,2]");
+const legacy = St.sideOf(0);
+const legacyScheme = S.schemeState(legacy, "p0");
+check("缺 schemes 字段按 6 套空方案迁移", legacyScheme.schemes.length === 6 && legacyScheme.schemes.every((s) => s === null) && legacyScheme.index === 0);
+check("缺 scheme_names 字段按「方案1…6」", legacyScheme.names.join(",") === "方案1,方案2,方案3,方案4,方案5,方案6");
+check("未知字段在读写方案后仍保留", (() => {
+  const next = S.writeScheme(legacy, "p0", 0, { stargod: [{ id: 70, level: 8 }] });
+  return next.extras.p0["未知extra键"] !== undefined && next.extras.p0.scheme === 0;
+})());
+St.setSide(0, legacy);
+
+// ---------------------------------------------------------------- V14 六套方案隔离与复制
+let side = S.emptySide();
+side = S.setExtra(side, "p0", { schemes: [null, null, null, null, null, null] });
+side = S.writeScheme(side, "p0", 0, { stargod: [{ id: 70, level: 8 }, null], badge: [{ id: 611, level: 7 }] });
+check("写方案 0 后序号为 0 且长度 6", S.schemeState(side, "p0").schemes.length === 6 && S.schemeState(side, "p0").index === 0);
+side = S.setSchemeIndex(side, "p0", 1);
+side = S.writeScheme(side, "p0", 1, { stargod: [{ id: 81, level: 8 }] });
+const st1 = S.schemeState(side, "p0");
+check("方案 1 与方案 0 互不污染", JSON.stringify(st1.schemes[0]) === JSON.stringify({ stargod: [{ id: 70, level: 8 }, null], badge: [{ id: 611, level: 7 }] })
+  && JSON.stringify(st1.schemes[1]) === JSON.stringify({ stargod: [{ id: 81, level: 8 }] }) && st1.schemes[2] === null);
+side = S.copyScheme(side, "p0", 1, 2);
+const st2 = S.schemeState(side, "p0");
+check("复制到指定槽：内容相同且自动切过去", JSON.stringify(st2.schemes[2]) === JSON.stringify(st2.schemes[1]) && st2.index === 2);
+const before = clone(st2.schemes[2]);
+side = S.writeScheme(side, "p0", 1, { stargod: [{ id: 82, level: 8 }] });
+check("复制是深拷贝：改源方案不影响目标", JSON.stringify(S.schemeState(side, "p0").schemes[2]) === JSON.stringify(before));
+check("复制不动其他方案", S.schemeState(side, "p0").schemes[3] === null && S.schemeState(side, "p0").schemes[0] !== null);
+check("复制空方案报中文错", (() => { try { S.copyScheme(side, "p0", 5, 3); return false; } catch (e) { return /空的/.test(e.message); } })());
+check("复制到自身报错", (() => { try { S.copyScheme(side, "p0", 1, 1); return false; } catch (e) { return /不能是同一/.test(e.message); } })());
+check("方案序号越界报错", (() => { try { S.setSchemeIndex(side, "p0", 6); return false; } catch (e) { return /1–6/.test(e.message); } })());
+check("方案重命名：空名回落默认", S.schemeState(S.renameScheme(side, "p0", 3, "  "), "p0").names[3] === "方案4");
+check("方案重命名生效", S.schemeState(S.renameScheme(side, "p0", 3, "至尊方案"), "p0").names[3] === "至尊方案");
+check("清空方案：该槽回空、其他不动", (() => { const s2 = S.clearScheme(side, "p0", 2);
+  return S.schemeState(s2, "p0").schemes[2] === null && S.schemeState(s2, "p0").schemes[1] !== null; })());
+check("左右阵与不同格子的方案互不污染", (() => {
+  let two = S.emptySide();
+  const a = S.writeScheme(two, "p0", 0, { stargod: [{ id: 70, level: 8 }] });
+  const b = S.writeScheme(a, "a3", 0, { stargod: [{ id: 81, level: 8 }] });
+  return JSON.stringify(S.schemeState(b, "p0").schemes[0]) !== JSON.stringify(S.schemeState(b, "a3").schemes[0])
+    && S.schemeState(b, "p0").schemes[0].stargod[0].id === 70;
+})());
+check("方案里的未知字段保留（后端 normalize_scheme 同样保留）", (() => {
+  const s2 = S.writeScheme(S.emptySide(), "p0", 0, { stargod: [{ id: 70, level: 8 }], 未来键: { a: 1 } });
+  return S.schemeState(s2, "p0").schemes[0]["未来键"].a === 1;
+})());
+
+// ---------------------------------------------------------------- P06 覆盖值合法性
+check("覆盖 0 合法", JSON.stringify(parseOverrideValue("0")) === JSON.stringify({ ok: true, value: 0 }));
+check("覆盖正整数合法", parseOverrideValue("123").value === 123);
+check("覆盖 +7 合法", parseOverrideValue("+7").value === 7);
+check("覆盖 number 3 合法", parseOverrideValue(3).value === 3);
+check("空输入＝清除覆盖（不是 0）", parseOverrideValue("").clear === true && parseOverrideValue("   ").clear === true);
+check("拒绝小数", parseOverrideValue("1.5").ok === false && /整数/.test(parseOverrideValue("1.5").reason));
+check("拒绝负数", parseOverrideValue("-1").ok === false && /负数/.test(parseOverrideValue("-1").reason));
+check("拒绝非数字文本", parseOverrideValue("abc").ok === false);
+check("拒绝 Infinity", parseOverrideValue("Infinity").ok === false && typeof parseOverrideValue(Infinity) === "object" && parseOverrideValue(Infinity).ok === false);
+check("拒绝 NaN", parseOverrideValue(NaN).ok === false && /有限/.test(parseOverrideValue(NaN).reason));
+check("拒绝布尔", parseOverrideValue(true).ok === false && /布尔/.test(parseOverrideValue(true).reason));
+check("拒绝 1e3 记数法（只收整数串）", parseOverrideValue("1e3").ok === false);
+check("拒绝错误字段（如「攻击力」）", (() => { const r = setOverrideField({}, "攻击力", "5"); return !r.ok && /只支持/.test(r.reason); })());
+check("setOverrideField 写值", (() => { const r = setOverrideField({}, "强化之力", "120");
+  return r.ok && r.override["强化之力"] === 120; })());
+check("setOverrideField 空输入清除该键", (() => { const r = setOverrideField({ "强化之力": 120, "抵抗之力": 30 }, "强化之力", "");
+  return r.ok && r.cleared && r.override["强化之力"] === undefined && r.override["抵抗之力"] === 30; })());
+check("setOverrideField 非法值不落库", (() => { const r = setOverrideField({ "强化之力": 120 }, "强化之力", "-3");
+  return !r.ok && r.override["强化之力"] === 120; })());
+
+// 覆盖随 side 存档往返保留；清除后键消失
+let s3 = S.setExtra(S.emptySide(), "p0", { panel_override: { "强化之力": 0, "抵抗之力": 30 } });
+s3 = S.normalizeSide(JSON.parse(JSON.stringify(s3)));
+check("覆盖值 0 也能随存档保留（不是「没有」）", s3.extras.p0.panel_override["强化之力"] === 0 && s3.extras.p0.panel_override["抵抗之力"] === 30);
+s3 = S.setExtra(s3, "p0", { panel_override: { "抵抗之力": 30 } });
+check("清除一个字段后只剩另一个", s3.extras.p0.panel_override["强化之力"] === undefined && s3.extras.p0.panel_override["抵抗之力"] === 30);
+s3 = S.setExtra(s3, "p0", { panel_override: undefined });
+check("清空覆盖后 panel_override 键整体移除", s3.extras.p0 === undefined || s3.extras.p0.panel_override === undefined);
+check("覆盖与方案可以共存", (() => {
+  let s4 = S.setExtra(S.emptySide(), "p0", { panel_override: { "强化之力": 5 } });
+  s4 = S.writeScheme(s4, "p0", 0, { stargod: [{ id: 70, level: 8 }] });
+  return s4.extras.p0.panel_override["强化之力"] === 5 && S.schemeState(s4, "p0").schemes[0].stargod[0].id === 70;
+})());
+
+// ---------------------------------------------------------------- P07 显示格式与职业
+check("百分数：0.6 → 60%", percentText(0.6) === "60%");
+check("百分数：1.94 → 194%", percentText(1.94) === "194%");
+check("百分数：0.005 → 0.5%", percentText(0.005) === "0.5%");
+check("百分数：未知返回 null（不显示 0.6%）", percentText(null) === null && percentText(undefined) === null);
+check("职业显示去物魔前缀", jobLabelPlain("21") === "神速" && jobLabelPlain("32") === "神攻" && jobLabelPlain("40-22") === "天觉者、神攻");
+check("原有 jobLabel 语义不变（内部仍带物魔）", jobLabel("21") === "物理神速" && jobLabel("32") === "魔法神攻");
+check("攻击类型取自 job 十位", attackKindOf("21") === "物理" && attackKindOf("32") === "魔法");
+
+// ---------------------------------------------------------------- 汇总
+const failed = results.filter((r) => !r.ok);
+document.getElementById("out").textContent = "通过 " + (results.length - failed.length) + "/" + results.length + "\n"
+  + results.map((r) => (r.ok ? "通过 " : "失败 ") + r.name + (r.detail ? "　" + r.detail : "")).join("\n")
+  + (failed.length ? "\n\n失败项：" + failed.map((r) => r.name).join("；") : "");
+window.__selftest = { passed: results.length - failed.length, total: results.length, failures: failed.map((r) => r.name) };
 </script>

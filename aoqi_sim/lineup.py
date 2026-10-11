@@ -2,19 +2,32 @@
 
 一方阵容 Side = {"formation": 阵型代码解码结构（ps、sc）, "extras": {"p<格>"/"a<格>": {...}},
 "affix": 0–9, "scene_plugins_off": [...], "scene_plugins_add": [...], "pvp": None 或 {...}}。
-设计见 docs/superpowers/specs/2026-10-09-trial-simulator-design.md 第三、五节。
+设计见 docs/superpowers/specs/2026-10-09-trial-simulator-design.md 第三、五节；
+第五点产品优化的数据契约（extras 的 schemes/scheme/panel_override/plugins）见
+docs/2026-10-10-第五点-接口契约.md 第 2 节。
+
+统一有效值顺序（严格）：
+    基础来源（试用模板 5／PVP 背包）→ 当前养成方案替换其对应来源 → 面板覆盖 → 战斗插件装配。
+面板只算一次、插件只装配一次；阵型加成与场景临时效果仍由引擎按既有时机应用。
 """
-from aoqi_client.formation_code import FormationCodeError, encode
-from aoqi_client.panel import template_key
+import math
+
+from aoqi_client.formation_code import (FormationCodeError, base_race_of, build_slots, decode,
+                                        encode, pets_by_base, race_info)
+from aoqi_client.panel import panel_from_codes, template_key
 from aoqi_client.summon import base_race
 
-from .initial import companion_hp_rate, initial_state
+from .carry import carry_kind, owner_has_carry
+from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
 from .inputs import (ELEMENT_SKILLS, _add_hero_skill_effects, _apply_formation_code, _assemble,
                      _dictionary_element, _element_skill_plugin, _infer_active_psychics, _number,
                      _panel_keys, _progression_codes, _scene, apply_unit_plugins, from_formation,
                      hero_entry, skill_entry)
+from .jobs import hero_grantor, pet_jobs, summoner_rank
 from .model import PANEL_KEYS, InputError, normalize_input, uid_of
 from .presets import PresetError, build_scene
+from .scheme import (SCHEME_COUNT, SCHEME_KEYS, SchemeError, active_index, normalize_scheme,
+                     normalize_schemes, scheme_codes, validate_scheme)
 from .sources import _legend, panel_from_raw, template_panel
 
 WHITEBOARD_RACE = 166645                  # [灵初]御界次元·龙尊（白板精英），图鉴 job 32 → 魔法、属性 27
@@ -23,6 +36,16 @@ WHITEBOARD_RANGES = {"生命": (10000000, 1000000000), "超物攻": (100000, 300
                      "超物防": (100000, 3000000), "超魔防": (100000, 3000000)}
 LINK_KINDS = {None: "契约", 1: "召唤", 2: "神使"}
 SIDE_NAMES = {0: "左阵", 1: "右阵"}
+# 面板覆盖只接受这些字段；强化之力/抵抗之力是定值整数（P06），其余是有限非负数值
+OVERRIDE_KEYS = tuple(PANEL_KEYS)
+OVERRIDE_INT_KEYS = ("强化之力", "抵抗之力")
+EXTRA_KEYS = ("whiteboard", "plugins_add", "plugins_remove", "plugins", "panel_override",
+              "schemes", "scheme", "scheme_names")
+ROLE_NAMES = {None: "主精灵", "main": "主精灵", "link": "契约/召唤精灵", "servant": "神使", "clone": "克隆"}
+# 单位插件允许的前缀（养成条目与词条、精灵/子句内联插件）；`场景:` 只能作为场景开关
+UNIT_PLUGIN_PREFIXES = ("词条:", "星神:", "星灵:", "元魂:", "精灵:", "子句:")
+# 全阵速度（先手判定）计入的 relation 种类：主体与克隆；契约/召唤、神使、异灵都不计（P09）
+TEAM_SPEED_KINDS = (None, "克隆")
 
 
 class LineupError(ValueError):
@@ -138,19 +161,39 @@ def _unit_skeleton(src, entry, team, fid, panel):
             "relation": None, "plugins": [], "tags": [], "initial": None}
 
 
-def _whiteboard_unit(src, entry, extra, team, fid, hero):
-    """白板精英：面板全 0、开战生命直接写 initial（与 --unit-panel 的表示一致）。"""
-    data = (extra or {}).get("whiteboard") or {}
+def _whiteboard_unit(src, entry, extra, team, fid, hero, errors=None):
+    """白板精英：面板除「强化/抵抗/起始气势」外全 0，开战生命 = 设定值 + 5544 + 英雄技定值。
+
+    覆盖（`extras.<key>.panel_override`）在这里参与计算，且**支持的字段必须真的生效**：
+    - `生命`：白板语义是「设定的开战生命基数」（面板生命固定记 0，见 WHITEBOARD_RANGES 注释），
+      覆盖会进 `initial.max_hp`；
+    - `强化之力`/`抵抗之力`：**必须**写进面板，引擎按面板值恢复力量池、插件按它判定消耗；
+    - `起始气势`：写进面板，并按 `50 + 起始气势` 算开战气势（引擎的 BASE_VIGOUR）。
+    不在白板支持范围（`WHITEBOARD_RANGES + 强化/抵抗 + 起始气势`）的字段一律拒绝，见 `_panel_override_raw`。
+    """
+    override, messages = _panel_override_raw(extra or {}, entry["r"], "%d 号格白板" % entry["p"])
+    if messages and errors is not None:
+        errors += messages
+    data = dict((extra or {}).get("whiteboard") or {})
+    for key, value in override.items():
+        data[key] = value
     panel = dict((k, 0) for k in PANEL_KEYS)
     for key in WHITEBOARD_RANGES:
         panel[key] = data.get(key)
+    for key in OVERRIDE_INT_KEYS + ("起始气势",):
+        if key in override:
+            panel[key] = override[key]
     pet = (src.get("dictionary") or {}).get(str(entry["r"])) or {}
     hp = int(data.get("生命") or 0) + WHITEBOARD_HP_BASE + int((hero or {}).get("hp") or 0)
     panel["生命"] = 0                              # 开战生命直接写 initial；面板生命只作「基础生命」用，白板记 0
     unit = _unit_skeleton(src, entry, team, fid, panel)
     unit["element"] = str(data.get("element") or pet.get("attributes") or "27")
     unit["attack_kind"] = data.get("attack_kind") or _attack_kind_of(pet)
-    unit["initial"] = {"max_hp": hp, "hp": hp, "vigour": 50, "shield": 0}
+    vigour = BASE_VIGOUR + int(panel.get("起始气势") or 0)
+    unit["initial"] = {"max_hp": hp, "hp": hp, "vigour": vigour, "shield": 0}
+    if override:
+        unit["panel_override"] = dict(override)
+        unit["panel_source"] = dict((k, "手工覆盖") for k in override)
     return unit
 
 
@@ -165,47 +208,292 @@ def _template_unit(src, entry, team, fid, errors, where):
     return unit, template.get("codes") or {}
 
 
-def side_units(src, side, team):
+def _is_num(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _base_of(src, race):
+    """raceId → 本体 raceId（沿图鉴 groupRaceId 链；查不到时用自身）。"""
+    records = {}
+    for key, rec in (src.get("dictionary") or {}).items():
+        if isinstance(rec, dict):
+            try:
+                records[int(rec.get("raceId") or key)] = rec
+            except (TypeError, ValueError):
+                continue
+    return base_race_of(records, int(race))
+
+
+def check_panel_override(override, where):
+    """面板覆盖校验；返回 (清洗后的覆盖, 中文错误列表)。
+
+    规则（P06）：只接受已知面板字段；`强化之力`/`抵抗之力` 必须是有限非负整数（P07 显示整数）；
+    其余字段是有限非负数值。拒绝布尔、负数、非整数、NaN/Infinity 与错误字段；空 dict 表示清除覆盖。
+    """
+    errors = []
+    if override is None:
+        return {}, errors
+    if not isinstance(override, dict):
+        return {}, ["%s的面板覆盖应为对象（字段→数值）" % where]
+    clean = {}
+    for key, value in override.items():
+        if key not in OVERRIDE_KEYS:
+            errors.append("%s的面板覆盖字段 %r 不是面板字段（合法：%s）" % (where, key, "、".join(OVERRIDE_KEYS)))
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append("%s的%s覆盖值应为数值（可用 0；空表示清除覆盖）" % (where, key))
+            continue
+        if not math.isfinite(value):
+            errors.append("%s的%s覆盖值必须是有限数值" % (where, key))
+            continue
+        if value < 0:
+            errors.append("%s的%s覆盖值不能为负数" % (where, key))
+            continue
+        if key in OVERRIDE_INT_KEYS and not float(value).is_integer():
+            errors.append("%s的%s覆盖值应为整数（强化/抵抗是定值）" % (where, key))
+            continue
+        clean[key] = int(value) if float(value).is_integer() else float(value)
+    return clean, errors
+
+
+def apply_panel_override(panel, override):
+    """面板覆盖：直接替换对应字段（不叠加到计算值），并返回来源说明。"""
+    out = dict(panel or {})
+    for key, value in (override or {}).items():
+        out[key] = value
+    return out
+
+
+def _panel_override_of(extras, key, src, race):
+    """单个格子的覆盖：白板只允许明确支持的字段（沿用原白板范围）。"""
+    raw = (extras.get(key) or {}).get("panel_override") or {}
+    if not raw:
+        return {}, []
+    if int(race) == WHITEBOARD_RACE:
+        allowed = set(WHITEBOARD_RANGES) | set(OVERRIDE_INT_KEYS) | {"起始气势"}
+        bad = sorted(k for k in raw if k not in allowed)
+        if bad:
+            return {}, ["白板精英的面板覆盖只支持 %s（收到 %s）"
+                        % ("、".join(sorted(allowed)), "、".join(bad))]
+    return check_panel_override(raw, "面板覆盖")
+
+
+def check_scheme(extra, src, race, cfg, where):
+    """单个格子的六套方案校验；返回 (方案列表, 当前序号, 中文错误列表)。"""
+    errors = []
+    try:
+        schemes = normalize_schemes((extra or {}).get("schemes"))
+    except SchemeError as e:
+        return [], 0, ["%s：%s" % (where, e)]
+    index = active_index(extra or {})
+    if not 0 <= index < SCHEME_COUNT:
+        errors.append("%s：当前方案序号 %d 超出 1–%d" % (where, index + 1, SCHEME_COUNT))
+        index = 0
+    if race is not None and cfg is not None:
+        for n, scheme in enumerate(schemes):
+            for message in validate_scheme(scheme, src, race, cfg):
+                errors.append("%s 方案 %d：%s" % (where, n + 1, message))
+    return schemes, index, errors
+
+
+def _rebuild_panel(src, race, codes, where, errors, warnings):
+    """按最终养成编码重算面板；没有基础数据/编码时返回 None 并记原因。"""
+    base = (src.get("base") or {}).get(int(race))
+    if base is None:
+        errors.append("%s raceId %s 没有基础数据，无法按当前养成方案重算面板" % (where, race))
+        return None
+    panel, w = panel_from_codes(codes, base, src["cfg"], src.get("star_plans"), src.get("stage_plans"),
+                                src.get("equip_names"))
+    warnings += ["%s：%s" % (where, x) for x in w]
+    return panel
+
+
+def unit_build(src, key, extra, race, codes, where=""):
+    """单个单位（主精灵或关联精灵）→ (最终编码, info)；不合法时抛 LineupError。
+
+    `key` 是该单位的 extras 键（`p<格>` 或 `a<格>`），`codes` 是基础来源的养成编码
+    （模板 5 或背包；白板为 None）。`info`：
+        {"panel": 基础面板, "overridden": 覆盖后面板, "override": 清洗后的覆盖,
+         "panel_source": {字段: 来源}, "plugins": 手动插件清单, "schemes": 六套方案,
+         "scheme": 当前序号, "scheme_used": 本方案替换的来源或 None, "unmodeled": [...]}
+    未建模名由装配阶段补充；插件清单的库内校验由调用方（side_build）做。
+    """
+    where = where or "%s" % key
+    errors, warnings = [], []
+    scheme, scheme_used = normalize_scheme(None), None
+    if codes is not None:
+        schemes, index, messages = check_scheme(extra, src, race, src.get("cfg"), where)
+        errors += messages
+        scheme = schemes[index] if schemes else normalize_scheme(None)
+        used = dict((k, scheme[k]) for k in SCHEME_KEYS if scheme.get(k) is not None)
+        if used:
+            codes = scheme_codes(scheme, codes)
+            scheme_used = used
+    override, messages = _panel_override_raw(extra, race, where)
+    errors += messages
+    if errors:
+        raise LineupError("；".join(errors), errors)
+    # 基础面板与覆盖后面板都要算出来：只要**有方案或覆盖**就按最终编码重算面板（不能只在有方案时算，
+    # 否则「只给 panel_override」会被静默丢弃，预览与运行不一致）。
+    panel = None
+    if codes is not None:
+        panel = _rebuild_panel(src, race, codes, where, errors, warnings)
+        if errors:
+            raise LineupError("；".join(errors), errors)
+    source = dict((k, "手工覆盖") for k in override)
+    return codes, {"key": key, "panel": panel, "overridden": apply_panel_override(panel, override)
+                   if panel is not None else None, "override": override, "panel_source": source,
+                   "schemes": normalize_schemes((extra or {}).get("schemes")),
+                   "scheme": active_index(extra or {}), "scheme_used": scheme_used,
+                   "unmodeled": [], "warnings": warnings}
+
+
+def _panel_override_raw(extra, race, where):
+    """单个单位的覆盖清洗；白板只允许**明确支持并且真的生效**的字段。
+
+    白板支持集合 = `WHITEBOARD_RANGES`（攻防与开战生命基数）+「强化之力」「抵抗之力」+「起始气势」；
+    表内其余字段（速度、暴击率…）一律拒绝——不能一边记「手工覆盖」一边不消费（Codex 验收 F07）。
+    """
+    raw = (extra or {}).get("panel_override") or {}
+    if not raw:
+        return {}, []
+    if race is not None and int(race) == WHITEBOARD_RACE:
+        allowed = set(WHITEBOARD_RANGES) | set(OVERRIDE_INT_KEYS) | {"起始气势"}
+        bad = sorted(k for k in raw if k not in allowed)
+        if bad:
+            return {}, ["%s：白板精英的面板覆盖只支持 %s（收到 %s）"
+                        % (where, "、".join(sorted(allowed)), "、".join(bad))]
+        clean, messages = check_panel_override(raw, where)
+        if messages:
+            return {}, messages
+        return clean, []
+    return check_panel_override(raw, where)
+
+
+def _is_scene_plugin(pid):
+    """场景插件的 id 前缀：插件库与预设用 `scene.`（如 `scene.shenyunsiling-4`），兼容旧写法 `场景:`。
+
+    「场景开关」与「单位插件」两处校验必须用同一个判定，否则会出现「库里选得到、校验说不存在」的错配。
+    """
+    return pid.startswith("scene.") or pid.startswith("场景:")
+
+
+def _plugin_specs_of(extra, where, plugins, errors):
+    """extras[key].plugins（P01 单位增减插件的最终清单）：去重、查库、种类校验。
+
+    单位插件只能是养成类（`词条:`/`星神:`/`星灵:`/`元魂:` 等已建模条目），**不能**把场景插件
+    当单位插件加：场景插件走 `scene_plugins_add`。非法 ID、错误种类、不存在都报中文错误。
+    """
+    value = (extra or {}).get("plugins") or []
+    if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
+        errors.append("%s的 plugins 应为插件 ID 字符串数组" % where)
+        return []
+    seen, out = set(), []
+    for pid in value:
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if _is_scene_plugin(pid):
+            errors.append("%s 的插件 %s 不是养成插件（场景插件前缀是 `scene.`），不能作为单位插件"
+                          "（单位插件只支持 %s 开头的养成/词条插件）"
+                          % (where, pid, "／".join(UNIT_PLUGIN_PREFIXES)))
+            continue
+        if plugins is not None and pid not in plugins:
+            errors.append("%s 的插件 %s 不在插件库里" % (where, pid))
+            continue
+        out.append(pid)
+    return out
+
+
+def _check_unit_plugin_id(pid, where, field, plugins, errors):
+    """单位插件的增减（`plugins_add`/`plugins_remove`）也要做种类与存在性校验。"""
+    if _is_scene_plugin(pid):
+        errors.append("%s 的 %s 里的 %s 不是养成插件（场景插件前缀是 `scene.`），不能作为单位插件"
+                      "（单位插件只支持 %s 开头的养成/词条插件）"
+                      % (where, field, pid, "／".join(UNIT_PLUGIN_PREFIXES)))
+        return
+    if plugins is not None and pid not in plugins:
+        errors.append("%s 的 %s 里的插件 %s 不在插件库里" % (where, field, pid))
+
+
+def side_units(src, side, team, plugins=None):
     """一方阵容 → (单位列表, 养成编码 {uid: codes}, warnings)；不合法时抛 LineupError（逐格列出）。"""
+    units, progressions, warnings, _info = side_build(src, side, team, plugins)
+    return units, progressions, warnings
+
+
+def side_build(src, side, team, plugins=None):
+    """一方阵容 → (单位列表, 养成编码, warnings, info)；统一有效值入口（P06/P08）。
+
+    info 以 uid 为键，见 `unit_build`。方案只替换对应来源、覆盖直接替换面板值（不叠加），
+    手动插件清单在装配前先做库内校验。
+    """
     dictionary = src.get("dictionary") or {}
     formation = side.get("formation") or {}
     extras = side.get("extras") or {}
     hero_sid = ((formation.get("sc") or {}).get("h") or {}).get("i")
     hero = hero_entry(src, hero_sid) if hero_sid else None
-    units, progressions, warnings, errors = [], {}, [], []
+    units, progressions, warnings, errors, info = [], {}, [], [], {}
     pending = []                                   # (主精灵 entry, 关联 entry, 关联种类)
     for entry in formation.get("ps") or []:
         pending.append((entry, None, None))
         if isinstance(entry.get("a"), dict):
             pending.append((entry["a"], entry, LINK_KINDS.get(entry.get("ar"), "契约")))
-    owners = {}
+    owners, templates = {}, {}
     for entry, owner_entry, kind in pending:
         linked = owner_entry is not None
         fid = (200 if linked else 100) + int(entry["p"])
         key = ("a%d" if linked else "p%d") % entry["p"]
-        where = "%s %d 号格" % (SIDE_NAMES[team], entry["p"])
+        where = "%s %s 号格单位（%s）" % (SIDE_NAMES[team], entry["p"], ROLE_NAMES.get("link" if linked else None))
+        extra = extras.get(key) or {}
         if str(entry.get("r")) not in dictionary:
-            errors.append("%s raceId %s 不在图鉴" % (where, entry.get("r")))
+            errors.append("%s：raceId %s 不在图鉴" % (where, entry.get("r")))
             continue
+        codes = None
         if int(entry["r"]) == WHITEBOARD_RACE:
-            unit = _whiteboard_unit(src, entry, extras.get(key), team, fid, hero)
+            unit = _whiteboard_unit(src, entry, extra, team, fid, hero, errors)
+            override = dict(unit.get("panel_override") or {})
+            built = {"key": key, "panel": unit.get("panel"), "overridden": unit.get("panel"),
+                     "override": override,
+                     "panel_source": dict(unit.get("panel_source") or {}),
+                     "schemes": normalize_schemes(extra.get("schemes")),
+                     "scheme": active_index(extra), "scheme_used": None, "unmodeled": [],
+                     "warnings": []}
         else:
             unit, codes = _template_unit(src, entry, team, fid, errors, where)
             if unit is None:
                 continue
             progressions[unit["uid"]] = codes
             warnings += unit.pop("_template_warnings", [])      # 模板面板的解析警告（与 from_report --trial 一致）
+            try:
+                codes, built = unit_build(src, key, extra, entry["r"], codes, where)
+            except LineupError as e:
+                errors += e.details
+                continue
+            progressions[unit["uid"]] = codes
+            warnings += built.get("warnings") or []
+            if built.get("panel") is not None:
+                unit["panel"] = _panel_keys(built["panel"])
+            if built.get("overridden") is not None:
+                unit["panel"] = _panel_keys(built["overridden"])
+            if built.get("override"):
+                # 空 dict 表示清除覆盖；来源逐字段标注，保证预览与运行读到同一份面板
+                unit["panel_source"] = dict(built["panel_source"])
+                unit["panel_override"] = dict(built["override"])
+        for pid in _plugin_specs_of(extra, where, plugins, errors):
+            unit.setdefault("plugins", []).append(pid)
         if linked:
             owner = owners.get(id(owner_entry))
             if owner is not None:
                 unit["relation"] = {"kind": kind, "owner": owner["uid"]}
         else:
             owners[id(entry)] = unit
+        templates[unit["uid"]] = built
         units.append(unit)
     if errors:
         raise LineupError("；".join(errors), errors)
     fill_initial(src, units, hero)
-    return units, progressions, warnings
+    return units, progressions, warnings, templates
 
 
 def fill_initial(src, units, hero):
@@ -241,8 +529,322 @@ def _is_num(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def validate_side(src, side, team, lineup=None, summon_pairs=None):
-    """一方阵容的结构、白板、人数、契约合法性检查；返回中文错误列表（空即通过）。"""
+def _unselected(value):
+    """`sc.h.i`/`sc.p.i` 的 -1（或 0）= 未选择（规格 2026-10-09 第三节第 5 条）。"""
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value in (-1, 0))
+
+
+def _pet_of(src, race):
+    return (src.get("dictionary") or {}).get(str(race)) or {}
+
+
+def hero_candidates(src, team_entries):
+    """本方主精灵中「具有官方超级英雄职业成分且有非零英雄技」的单位 → {技能号: [授予说明]}（P03）。
+
+    返回 (候选, 无资格集合)：候选里的键是合法英雄技号，值是授予者描述列表（按技能号去重）；
+    同技能多个授予者只列一次。皮肤按本体的英雄技解析（灵初皮肤 `heroSkillNo` 常为 0，
+    真正带英雄技的是本体记录），但**单位保留自己的 race_id**。
+    """
+    job_types = src.get("job_types")
+    granted, all_skills = {}, {}
+    for entry in team_entries:
+        race = entry.get("r")
+        pet = _pet_of(src, race)
+        base_pet = _pet_of(src, _base_of(src, race))
+        skill = pet.get("heroSkillNo") or base_pet.get("heroSkillNo") or 0
+        try:
+            skill = int(skill)
+        except (TypeError, ValueError):
+            skill = 0
+        job = pet.get("job") or base_pet.get("job")
+        where = "%d 号格 %s" % (entry.get("p", -1), pet.get("orgName") or base_pet.get("orgName") or race)
+        if skill:
+            all_skills.setdefault(skill, []).append(where)
+        ok, _why = hero_grantor(job, skill, job_types)
+        if ok and where not in granted.setdefault(skill, []):
+            granted[skill].append(where)
+    return granted, all_skills
+
+
+def summoner_report(src):
+    """有官方召唤关系的主体 → {本体 raceId: {"rank", "has_relation", "is_summoner"}}（P10）。"""
+    out = {}
+    for owner, row in ((src.get("summon_coeffs") or {}).get("summoners") or {}).items():
+        pet = _pet_of(src, owner)
+        rank = summoner_rank(pet.get("job"), src.get("job_types"))
+        out[int(owner)] = {"rank": 0 if rank == 0 else 1, "has_relation": bool(row),
+                           "is_summoner": rank == 0}
+    return out
+
+
+def _validate_side_entries(src, side, team, errors, plugins):
+    """结构化校验（P02/P03/P06/P08/P10/P11）：
+    本体去重、英雄技资格、召唤契约、携带关系、养成方案、面板覆盖、附加项与插件合法性。
+    返回 (主精灵 entry 列表, 关联 entry 列表)，供上层复用。
+    """
+    name = SIDE_NAMES[team]
+    dictionary = src.get("dictionary") or {}
+    formation = (side.get("formation") or {}) if isinstance(side, dict) else {}
+    extras = (side.get("extras") or {}) if isinstance(side, dict) else {}
+    entries, links = [], []
+    for entry in formation.get("ps") or []:
+        if not isinstance(entry, dict) or not _is_slot(entry.get("p")) or not isinstance(entry.get("r"), int):
+            continue
+        entries.append(entry)
+        if isinstance(entry.get("a"), dict) and _is_slot(entry["a"].get("p")) \
+                and isinstance(entry["a"].get("r"), int):
+            links.append((entry, entry["a"], LINK_KINDS.get(entry.get("ar")) or "契约"))
+
+    # 1) 按本体（base_race）归一去重：主精灵 + 契约/召唤 + 神使合并计算
+    seats = []
+    for entry in entries:
+        seats.append((entry["p"], entry["r"], "%d 号格主精灵" % entry["p"], "p%d" % entry["p"]))
+    for entry, a, kind in links:
+        seats.append((a["p"], a["r"], "%d 号格%s精灵（%d 号格的关联）" % (a["p"], kind, entry["p"]),
+                      "a%d" % a["p"]))
+    by_base = {}
+    for slot, race, where, extra_key in seats:
+        base = _base_of(src, race)
+        by_base.setdefault(base, []).append({"slot": slot, "race": race, "where": where, "key": extra_key,
+                                             "name": _pet_of(src, race).get("orgName") or str(race)})
+    for base, items in sorted(by_base.items()):
+        if len(items) < 2:
+            continue
+        first = items[0]
+        for item in items[1:]:
+            errors.append("%s：本体 %s（%s）重复上阵——%s 已在 %d 号格，%s 不能再上（每方同一本体只能上一只；"
+                          "皮肤与背包实例都算同一本体）"
+                          % (name, base, first["name"], first["where"], first["slot"] + 1, item["where"]))
+
+    # 2) 每方最多一只白板精英，包括关联位置（去重后仍要按本体计数）
+    whiteboards = [it for items in by_base.values() for it in items if it["race"] == WHITEBOARD_RACE]
+    if len(whiteboards) > 1:
+        errors.append("%s：白板精英每方最多 1 只（现有 %d 只：%s）"
+                      % (name, len(whiteboards), "、".join(x["where"] for x in whiteboards)))
+
+    # 3) 英雄技资格（P03）：必须由本方主精灵中具有官方超级英雄职业成分且有非零英雄技者授予
+    hero_sid = ((formation.get("sc") or {}).get("h") or {}).get("i")
+    errors += _hero_errors(src, entries, hero_sid, name)
+
+    # 4) 关联合法性：契约/召唤按召唤表；携带（ar=2）按 CarryConfigXML 精确匹配
+    errors += _relation_errors(src, entries, links, name)
+
+    # 5) 附加项：字段结构、面板覆盖、养成方案、插件清单
+    keys = set(it["key"] for items in by_base.values() for it in items)
+    cfg = src.get("cfg")
+    for key, extra in (extras or {}).items():
+        if key not in keys:
+            errors.append("%s：附加项 %s 对应的格子没有精灵" % (name, key))
+            continue
+        if not isinstance(extra, dict):
+            errors.append("%s：附加项 %s 应为对象" % (name, key))
+            continue
+        unknown = sorted(set(extra) - set(EXTRA_KEYS))
+        if unknown:
+            errors.append("%s %s 的附加项字段 %s 不认识（合法：%s）"
+                          % (name, key, "、".join(unknown), "、".join(EXTRA_KEYS)))
+        for field in ("plugins_add", "plugins_remove"):
+            value = extra.get(field, [])
+            if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
+                errors.append("%s %s 的 %s 应为字符串列表" % (name, key, field))
+                continue
+            for pid in value:
+                _check_unit_plugin_id(pid, "%s %s" % (name, key), field, plugins, errors)
+        race = next((it["race"] for items in by_base.values() for it in items if it["key"] == key), None)
+        if race is not None:
+            _clean, messages = _panel_override_raw(extra, race, "%s %s" % (name, key))
+            errors += messages
+            _schemes, _index, messages = check_scheme(extra, src, race, cfg, "%s %s" % (name, key))
+            errors += messages
+        _plugin_specs_of(extra, "%s %s" % (name, key), plugins, errors)
+
+    # 6) 场景插件开关（P01/P02）：同项去重、不存在的 ID 与错误种类报中文错误
+    for field in ("scene_plugins_add", "scene_plugins_off"):
+        value = (side.get(field) if isinstance(side, dict) else None) or []
+        if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
+            errors.append("%s：%s 应为插件 ID 字符串数组" % (name, field))
+            continue
+        seen = set()
+        for pid in value:
+            if pid in seen:
+                errors.append("%s：%s 里的插件 %s 重复" % (name, field, pid))
+                continue
+            seen.add(pid)
+            if plugins is not None and pid not in plugins:
+                errors.append("%s：%s 里的插件 %s 不存在（场景开关只支持场景插件：%s）"
+                              % (name, field, pid,
+                                 "、".join(sorted(k for k in plugins if _is_scene_plugin(k))) or "无"))
+            elif plugins is not None and not _is_scene_plugin(pid):
+                errors.append("%s：%s 里的 %s 不是场景插件（场景插件前缀是 `scene.`）" % (name, field, pid))
+    return entries, links
+
+
+def _hero_errors(src, entries, hero_sid, name):
+    """英雄技资格错误（试用与 PVP 共用同一套判定）。"""
+    if _unselected(hero_sid):
+        return []
+    granted, all_skills = hero_candidates(src, entries)
+    try:
+        hero_sid = int(hero_sid)
+    except (TypeError, ValueError):
+        return ["%s：英雄技号 %r 不是整数" % (name, hero_sid)]
+    if hero_sid in granted:
+        return []
+    if hero_sid in all_skills:
+        return ["%s：英雄技 %d 的精灵 %s 没有官方超级英雄职业成分，不能授予英雄技"
+                % (name, hero_sid, "、".join(all_skills[hero_sid]))]
+    return ["%s：英雄技 %d 没有对应的上阵超级英雄（候选：%s）"
+            % (name, hero_sid,
+               "、".join("%d（%s）" % (k, "、".join(v)) for k, v in sorted(granted.items())) or "无")]
+
+
+def _relation_errors(src, entries, links, name, warnings=None):
+    """关联关系合法性（试用与 PVP 共用）：`ar=2` 按 CarryConfigXML；契约/召唤按召唤表。
+
+    召唤表整张不可用（`None`/空）时**跳过该项**并往 `warnings` 记「关系未知」——不能因为读不到配置
+    就把合法阵容判成非法；表已加载时它就是完整的官方证据：主人没有行、或行里没有该契约都要拒绝。
+    `links` 里的 raceId 必须是**实际实例**的 raceId（PVP 我方是背包实例，不是代码里的本体号）。
+    """
+    errors = []
+    for entry, a, kind in links:
+        owner_race, linked_race = entry["r"], a["r"]
+        if entry.get("ar") == 2:
+            found = carry_kind(src, owner_race, linked_race)
+            if found is None:
+                errors.append("%s %d 号格：%s 不能携带 %s（不在官方携带配置 CarryConfigXML）"
+                              % (name, entry["p"], owner_race, linked_race))
+            elif found != "神使":
+                errors.append("%s %d 号格：%s 携带 %s 的官方类型是「%s」，本轮还没建模（只能作为神使上场）"
+                              % (name, entry["p"], owner_race, linked_race, found))
+            continue
+        summoners = ((src.get("summon_coeffs") or {}).get("summoners") or {})
+        if not summoners:
+            if warnings is not None:
+                warnings.append("%s %d 号格：召唤表 SummonConfig 不可用，%s 与 %s 的%s关系未知（未校验）"
+                                % (name, entry["p"], owner_race, linked_race, kind))
+            continue
+        owner_base = _base_of(src, owner_race)
+        if owner_base not in summoners:
+            # 召唤表已完整加载（正系数配对都在里面）却没有这位主人的行 = 官方没有给它任何召唤关系
+            errors.append("%s %d 号格：%s 在召唤表里没有任何召唤关系，不能%s %s（不在召唤表 SummonConfig）"
+                          % (name, entry["p"], owner_race, kind, linked_race))
+            continue
+        if _base_of(src, linked_race) not in summoners[owner_base]:
+            errors.append("%s %d 号格：%s 的召唤表里没有 %s，不能%s（不在召唤表 SummonConfig）"
+                          % (name, entry["p"], owner_race, linked_race, kind))
+    return errors
+
+
+def _resolve_formation(src, decoded, roster, instance_choice=None):
+    """阵型代码 + 背包（含 `instance_choice`）→ build_slots 的 9 个格子（与 `from_formation` 同一套实例规则）。"""
+    from aoqi_client.formation_code import build_slots
+
+    info = race_info(src.get("dictionary") or {})
+    pets = list((roster or {}).get("pets") or [])
+    by_base = pets_by_base(pets, info)
+    for base, iid in (instance_choice or {}).items():
+        chosen = [p for p in pets if p["instance_id"] == iid]
+        if chosen:
+            by_base[int(base)] = chosen
+    slots, _warnings = build_slots(decoded, by_base, info)
+    return slots
+
+
+def actual_formation(src, decoded, roster, instance_choice=None):
+    """按**实际解析出的背包实例**列出我方主精灵与关联（`from_formation` 真正会上场的单位）。
+
+    返回 (主精灵 entries, 关联 links)：
+    - 主精灵：有实例、且不是被其他格关联进来的独立占格契约/召唤精灵（同格神使不影响主人身份）；
+    - 关联：主人与关联精灵**都有实例**时才建立（与 `from_formation` 一致），raceId 一律取实例自身的
+      raceId（皮肤保留皮肤号），携带资格据此按 CarryConfigXML 精确匹配，不用本体号代替。
+    entries 里的每项带 `iid`；links 是 `(主人 entry, 关联 entry, 关系)`，关联 entry 的 `p` 是它实际占的格。
+    """
+    slots = _resolve_formation(src, decoded, roster, instance_choice)
+    ar_of = {e.get("p"): e.get("ar") for e in decoded.get("ps") or [] if isinstance(e, dict)}
+    slot_of_instance = {s["pet"]["instance_id"]: s["slot"] for s in slots if s["pet"] is not None}
+    entries, links = [], []
+    for s in slots:
+        if s["pet"] is None:
+            continue
+        called_by_other = [o for o, _k in (s.get("link_owners") or []) if o != s["slot"]]
+        if not called_by_other:
+            entries.append({"p": s["slot"], "r": s["pet"]["race_id"], "iid": s["pet"]["instance_id"]})
+    for s in slots:
+        if not s.get("link_type") or s.get("link_pet") is None or s["pet"] is None:
+            continue
+        link_pet = s["link_pet"]
+        owner = {"p": s["slot"], "r": s["pet"]["race_id"], "iid": s["pet"]["instance_id"],
+                 "ar": ar_of.get(s["slot"])}
+        linked = {"p": slot_of_instance.get(link_pet["instance_id"], s["slot"]), "r": link_pet["race_id"],
+                  "iid": link_pet["instance_id"]}
+        links.append((owner, linked, s["link_type"]))
+    return entries, links
+
+
+def _validate_decoded_formation(src, code, roster, instance_choice=None, name="左阵", warnings=None):
+    """**按实际阵型代码 + 背包**校验 PVP 我方：英雄技资格、携带/召唤关系、本体去重、白板数量。
+
+    与 `validate_side` 是同一套判定，区别只是数据来源：PVP 我方没有请求里的 `formation.ps`，
+    站位由阵型代码 + 背包（含 `instance_choice`）决定。英雄技资格与关联关系都按**最终解析出的实例**
+    判定（未拥有的授予者不能授予；皮肤主人按皮肤自己的 raceId 查携带配置）。返回中文错误列表（空即通过）。
+    """
+    try:
+        decoded = decode(code)
+    except FormationCodeError as e:
+        return ["%s：阵型代码无法解析：%s" % (name, e)]
+    dictionary = src.get("dictionary") or {}
+    errors = []
+    # 代码里的编号必须在图鉴：伪造的编号解析不出实例，不检查就会绕过一切校验
+    for entry in decoded.get("ps") or []:
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("r"), int) and str(entry["r"]) not in dictionary:
+            errors.append("%s %s 号格：raceId %s 不在图鉴" % (name, entry.get("p"), entry["r"]))
+        a = entry.get("a")
+        if isinstance(a, dict) and isinstance(a.get("r"), int) and str(a["r"]) not in dictionary:
+            errors.append("%s %s 号格：关联精灵 raceId %s 不在图鉴" % (name, entry.get("p"), a["r"]))
+    entries, links = actual_formation(src, decoded, roster, instance_choice)
+    seats, seen = [], set()
+    for e in entries:
+        seats.append((e["p"], e["r"], "%d 号格主精灵" % e["p"]))
+        seen.add(e["iid"])
+    for _owner, linked, kind in links:
+        if linked["iid"] in seen:
+            continue
+        seen.add(linked["iid"])
+        seats.append((linked["p"], linked["r"], "%d 号格%s精灵" % (linked["p"], kind)))
+    by_base_seats = {}
+    for slot, race, where in seats:
+        by_base_seats.setdefault(_base_of(src, race), []).append((slot, race, where))
+    for base, items in sorted(by_base_seats.items()):
+        if len(items) < 2:
+            continue
+        first = items[0]
+        for slot, race, where in items[1:]:
+            errors.append("%s：本体 %s（%s）重复上阵——%s 已在 %d 号格，%s 不能再上（每方同一本体只能上一只）"
+                          % (name, base, _pet_of(src, race).get("orgName") or base, first[2],
+                             first[0] + 1, where))
+    whiteboards = [x for x in seats if x[1] == WHITEBOARD_RACE]
+    if len(whiteboards) > 1:
+        errors.append("%s：白板精英每方最多 1 只（现有 %d 只）" % (name, len(whiteboards)))
+    errors += _hero_errors(src, entries, ((decoded.get("sc") or {}).get("h") or {}).get("i"), name)
+    errors += _relation_errors(src, entries, links, name, warnings)
+    # 主人或关联精灵未拥有时实际不会建立关系，但代码本身声明的组合仍要合法（伪造组合不能因「未拥有」放行）；
+    # 这里只能用代码里的本体号，已经按实例校验过的格不再重复检查。
+    formed = {owner["p"] for owner, _linked, _kind in links}
+    code_links = []
+    for entry in decoded.get("ps") or []:
+        a = entry.get("a") if isinstance(entry, dict) else None
+        if not isinstance(a, dict) or not isinstance(a.get("r"), int) or not isinstance(entry.get("r"), int) \
+                or entry.get("p") in formed or str(a["r"]) not in dictionary:
+            continue
+        code_links.append((entry, a, LINK_KINDS.get(entry.get("ar")) or "契约"))
+    errors += _relation_errors(src, entries, code_links, name, warnings)
+    return errors
+
+
+def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None):
+    """一方阵容的结构、白板、人数、关系、资格与养成合法性检查；返回中文错误列表（空即通过）。"""
     name = SIDE_NAMES[team]
     errors = []
     formation = side.get("formation") if isinstance(side, dict) else None
@@ -281,6 +883,8 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None):
     for key in extras:
         if key not in keys:
             errors.append("%s：附加项 %s 对应的格子没有精灵" % (name, key))
+        elif not isinstance(extras[key], dict):
+            errors.append("%s：附加项 %s 应为对象" % (name, key))
         else:
             for field in ("plugins_add", "plugins_remove"):
                 value = extras[key].get(field, [])
@@ -310,7 +914,7 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None):
     if len(mains) > main_limit:
         errors.append("%s：主精灵最多 %d 只（现有 %d 只）" % (name, main_limit, len(mains)))
     if len(contract_links) > link_limit:
-        errors.append("%s：契约/召唤精灵最多 %d 只（现有 %d 只）" % (name, link_limit, len(contract_links)))
+        errors.append("%s：契约/召唤精灵最多 %d 只（现有 %d 只）" % (name, len(contract_links)))
     if summon_pairs is not None:
         for entry, a, kind in contract_links:
             pair = (base_race(entry["r"], dictionary), base_race(a["r"], dictionary))
@@ -319,7 +923,63 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None):
     affix = side.get("affix", 0)
     if not (isinstance(affix, int) and not isinstance(affix, bool) and 0 <= affix <= 9):
         errors.append("%s：阵型加成应为 0–9 的整数" % name)
+    # ---- 第五点新增：结构性校验（本体去重、英雄技资格、携带关系、方案、覆盖、插件）----
+    _validate_side_entries(src, side, team, errors, plugins)
     return errors
+
+
+def team_speed(units):
+    """全阵速度（先手判定口径）：relation kind ∈ TEAM_SPEED_KINDS 且存活的单位速度求和（P09）。
+
+    与 `engine.begin_round` 的先手求和同一谓词：契约/召唤兽不计，神使与异灵不计，克隆计入。
+    返回 {阵营: 合计}；缺失/非数值的速度按 0 累加，未知明细见 `team_speed_detail`。
+    """
+    out = {}
+    for team in (0, 1):
+        out[team] = sum(_speed_of(u) or 0 for u in units
+                        if u.get("team") == team and _counts_for_speed(u))
+    return out
+
+
+def team_speed_detail(units):
+    """全阵速度明细：{阵营: {"total", "contributors", "unknown"}}（P09）。
+
+    `contributors` 是参与先手的单位与各自贡献；`unknown` 是缺速度或面板速度不是有限数值的单位
+    （记为未知并给中文原因，**不用 0 冒充**，也不计入 `total`）。
+    """
+    out = {}
+    for team in (0, 1):
+        contributors, unknown = [], []
+        total = 0
+        for unit in sorted((u for u in units if u.get("team") == team), key=lambda u: (u.get("slot") or 0, u.get("uid") or "")):
+            relation = (unit.get("relation") or {}).get("kind")
+            if not (unit.get("alive", True) and relation in TEAM_SPEED_KINDS):
+                continue
+            speed = _speed_of(unit)
+            item = {"uid": unit.get("uid"), "name": unit.get("name"), "slot": unit.get("slot"),
+                    "relation": relation, "speed": speed}
+            if speed is None:
+                item["reason"] = "缺少面板速度" if not (unit.get("panel") or {}) else "面板速度不是有限数值"
+                unknown.append(item)
+            else:
+                total += speed
+                contributors.append(item)
+        out[team] = {"total": total, "contributors": contributors, "unknown": unknown}
+    return out
+
+
+def _speed_of(unit):
+    value = (unit.get("panel") or {}).get("速度")
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    return value
+
+
+def _counts_for_speed(unit):
+    return (unit.get("relation") or {}).get("kind") in TEAM_SPEED_KINDS and bool(unit.get("alive", True))
+
 
 
 ENTRY_PREFIXES = ("词条:", "星神:", "星灵:", "元魂:")
@@ -373,8 +1033,9 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
     lineup_text = SCENE_LINEUPS.get(scene_name)
     if scene_name != "精灵试用" and scene_name in (presets or {}):
         lineup_text = (presets[scene_name].get("scene") or {}).get("lineup") or lineup_text
-    errors = (validate_side(src, left, 0, lineup_text, summon_pairs)
-              + validate_side(src, right, 1, lineup_text, summon_pairs))
+    pairs = summon_pairs if summon_pairs is not None else _summon_pairs(src)
+    errors = (validate_side(src, left, 0, lineup_text, pairs)
+              + validate_side(src, right, 1, lineup_text, pairs))
     if errors:
         raise LineupError("布阵不合法", errors)
     scene, warnings = _scene_for(scene_name, presets, left, right, plugins)
@@ -382,7 +1043,7 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
     errors = []
     for team, s in ((0, left), (1, right)):
         try:
-            u, p, w = side_units(src, s, team)
+            u, p, w, _info = side_build(src, s, team, plugins)
         except LineupError as e:
             errors += e.details
             continue
@@ -420,11 +1081,233 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
 PVP_SCENES = ("排位赛", "经典竞技场", "传奇竞技场")
 
 
+def _summon_pairs(src):
+    """`src["summon_coeffs"]` → {(主人本体, 契约本体)}；召唤表不可用时 None（跳过该项检查）。"""
+    atlas = src.get("summon_coeffs") or {}
+    summoners = atlas.get("summoners") or {}
+    if not summoners:
+        return None
+    return {(int(owner), int(contract)) for owner, row in summoners.items() for contract in row}
+
+
+def _empty_side(affix=0):
+    return {"formation": {"ps": [], "sc": {}}, "extras": {}, "affix": affix,
+            "scene_plugins_off": [], "scene_plugins_add": []}
+
+
+def _side_of(spec, affix=0):
+    """把外部传入的一方设置收敛成 Side（缺字段按旧版本默认）。"""
+    if not isinstance(spec, dict):
+        return _empty_side(affix)
+    out = _empty_side(spec.get("affix", affix))
+    out["formation"] = spec.get("formation") if isinstance(spec.get("formation"), dict) else {"ps": [], "sc": {}}
+    out["extras"] = spec.get("extras") if isinstance(spec.get("extras"), dict) else {}
+    out["affix"] = spec.get("affix", affix)
+    for field in ("scene_plugins_off", "scene_plugins_add"):
+        value = spec.get(field)
+        out[field] = [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+    return out
+
+
+# extras 的角色前缀：`p<格>` 是主精灵，`a<格>` 是关联精灵（契约/召唤/神使/克隆/异灵）
+ROLE_PREFIXES = {"main": "p", "link": "a", "servant": "a", "clone": "a", "alien": "a", None: "p"}
+
+
+def validate_pvp_left(src, spec, code, roster, plugins, instance_choice=None):
+    """PVP 左阵校验：affix、场景插件开关、extras 的键与角色、方案、覆盖、插件清单。
+
+    PVP 我方的站位不在请求里（它由阵型代码 + 背包决定），所以 extras 的合法性以 **`unit_roles` 解析出的
+    实际格位与实例**为准（`p<格>` 主精灵、`a<格>` 关联精灵），不按试用的 `100+格/200+格` 推断。
+    返回 (角色表, 中文错误列表)。
+    """
+    spec = _side_of(spec, 0)
+    errors = []
+    affix = spec.get("affix", 0)
+    if not (isinstance(affix, int) and not isinstance(affix, bool) and 0 <= affix <= 9):
+        errors.append("左阵：阵型加成应为 0–9 的整数")
+    try:
+        roles = unit_roles(src, code, roster, instance_choice)
+    except (ValueError, FormationCodeError) as e:
+        return {}, ["左阵：无法解析我方阵型代码与背包：%s" % e]
+
+    def check_switches(field):
+        value = spec.get(field) or []
+        if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
+            errors.append("左阵：%s 应为插件 ID 字符串数组" % field)
+            return
+        seen = set()
+        for pid in value:
+            if pid in seen:
+                errors.append("左阵：%s 里的插件 %s 重复" % (field, pid))
+                continue
+            seen.add(pid)
+            if plugins is not None and pid not in plugins:
+                errors.append("左阵：%s 里的插件 %s 不存在（场景开关只支持场景插件：%s）"
+                              % (field, pid, "、".join(sorted(k for k in plugins if _is_scene_plugin(k))) or "无"))
+            elif plugins is not None and not _is_scene_plugin(pid):
+                errors.append("左阵：%s 里的 %s 不是场景插件（场景插件前缀是 `scene.`）" % (field, pid))
+
+    for field in ("scene_plugins_add", "scene_plugins_off"):
+        check_switches(field)
+    extras = spec.get("extras") or {}
+    if not isinstance(extras, dict):
+        errors.append("左阵：extras 应为对象")
+        extras = {}
+    seen_instances = {}
+    for key, extra in extras.items():
+        if not isinstance(extra, dict):
+            errors.append("左阵：附加项 %s 应为对象" % key)
+            continue
+        role = roles.get(key)
+        if role is None:
+            errors.append("左阵：附加项 %s 不对应任何格位（可用：%s）"
+                          % (key, "、".join(sorted(roles)) or "无"))
+            continue
+        if role.get("uid") is None:
+            errors.append("左阵：附加项 %s 的精灵不可用：%s" % (key, role.get("reason") or "未知原因"))
+            continue
+        iid = role["instance_id"]
+        if iid in seen_instances:
+            errors.append("左阵：实例 %s 被附加项 %s 与 %s 同时引用（同一实例只能由一格引用）"
+                          % (iid, seen_instances[iid], key))
+        seen_instances[iid] = key
+        unknown = sorted(set(extra) - set(EXTRA_KEYS))
+        if unknown:
+            errors.append("左阵 %s 的附加项字段 %s 不认识（合法：%s）"
+                          % (key, "、".join(unknown), "、".join(EXTRA_KEYS)))
+        race = role.get("race_id")
+        if race is not None:
+            _clean, messages = _panel_override_raw(extra, race, "左阵 %s" % key)
+            errors += messages
+            _s, _i, messages = check_scheme(extra, src, race, src.get("cfg"), "左阵 %s" % key)
+            errors += messages
+        for field in ("plugins_add", "plugins_remove"):
+            value = extra.get(field, [])
+            if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
+                errors.append("左阵 %s 的 %s 应为字符串列表" % (key, field))
+                continue
+            for pid in value:
+                _check_unit_plugin_id(pid, "左阵 %s" % key, field, plugins, errors)
+        _plugin_specs_of(extra, "左阵 %s" % key, plugins, errors)
+    return roles, errors
+
+
+def unit_roles(src, code, roster, instance_choice=None):
+    """阵型代码 + 背包 → `{extras键: (team, uid, 角色)}`（P01/P03/P05 的位置引用解析）。
+
+    键的口径与试用侧一致（`p<格>` / `a<格>`），但 uid 按**阵型与实例选择**解析成 PVP 实际的
+    `0:<实例ID>`，禁止套用试用的 `100+格 / 200+格`。某格没有精灵或有多个候选时给出 `None` 并在
+    `reason` 里说明，调用方据此报中文错误。
+    """
+    slots = _resolve_formation(src, decode(code), roster, instance_choice)
+    out = {}
+    linked_slots = {}
+    for s in slots:
+        pet_id = (s.get("pet") or {}).get("instance_id")
+        race_id = (s.get("pet") or {}).get("race_id")
+        owners = s.get("link_owners") or []
+        entry = {"team": 0, "uid": uid_of(0, pet_id) if pet_id else None,
+                 "instance_id": pet_id, "role": "main", "race_id": race_id, "slot": s["slot"],
+                 # 关联格（召唤/契约/神使）额外标记：extras 的 `a<格>` 与 `p<格>` 都落到同一个实例
+                 "link_roles": sorted({k for _o, k in owners}) if owners else [],
+                 "owner_slots": sorted({o for o, _k in owners}) if owners else [],
+                 "reason": None if pet_id else "该格没有可用精灵（未拥有或未指定实例）"}
+        if owners:
+            entry["role"] = "main"
+            entry["kind"] = entry["link_roles"][0] if len(entry["link_roles"]) == 1 else None
+            entry["owner_slot"] = entry["owner_slots"][0] if len(entry["owner_slots"]) == 1 else None
+            if not pet_id:
+                entry["reason"] = "该格是 %s 的关联精灵，但背包里没有可用实例（未拥有或未指定实例）" % (
+                    "、".join("%d 号格" % (o + 1) for o in entry["owner_slots"]))
+        out["p%d" % s["slot"]] = entry
+        # 关联精灵的 extras 键是它**自己占的格**（契约/召唤占独立格，神使与主人同格），
+        # 所以键必须按 link_pet 实际落在哪个格来建，不能一律套主人的格号。
+        if s.get("link_type") and s.get("link_pet") is not None:
+            link_pet = s["link_pet"]
+            linked_slots.setdefault(link_pet["instance_id"], {"slot": None, "kind": s["link_type"],
+                                                              "owner_slot": s["slot"],
+                                                              "race_id": link_pet.get("race_id")})
+    for s in slots:
+        pet_id = (s.get("pet") or {}).get("instance_id")
+        if pet_id in linked_slots:
+            linked_slots[pet_id]["slot"] = s["slot"]
+    for instance_id, info_ in linked_slots.items():
+        slot = info_["slot"]
+        if slot is None:
+            # 与主人同格的神使：link_pet 不进自己的格子，仍由主人格承载
+            slot = info_["owner_slot"]
+        key = "a%d" % slot
+        owner_pet = None
+        for s in slots:
+            if s["slot"] == info_["owner_slot"]:
+                owner_pet = (s.get("pet") or {}).get("instance_id")
+        # 关联条目同样带实例自身的 raceId：pN/aN 指同一实例时养成槽位、等级、专属与覆盖校验必须一致
+        out[key] = {"team": 0, "uid": uid_of(0, instance_id), "instance_id": instance_id,
+                    "race_id": info_["race_id"],
+                    "role": "link", "kind": info_["kind"], "slot": slot,
+                    "owner_slot": info_["owner_slot"],
+                    "owner_uid": uid_of(0, owner_pet) if owner_pet else None,
+                    "owner_instance_id": owner_pet, "reason": None}
+    return out
+
+
+def extras_by_instance(src, left_spec, roles, plugins=None):
+    """把左阵的 `extras`（`p<格>`/`a<格>`）解析成按**实例 ID** 的附加项，供 `from_formation` 消费。
+
+    返回 (按实例的 extras, 要额外应用的插件规格, 中文错误列表)。同一实例被引用多次时报错（已在上层
+    校验过，这里再挡一次）；未知键、不可用格位、插件不在库里一律拒绝，不静默改到别的单位。
+    """
+    errors, out, specs = [], {}, []
+    extras = (left_spec or {}).get("extras") or {}
+    known_plugins = plugins or {}
+    for key, extra in extras.items():
+        if not isinstance(extra, dict):
+            errors.append("左阵：附加项 %s 应为对象" % key)
+            continue
+        role = (roles or {}).get(key)
+        if role is None:
+            errors.append("左阵：附加项 %s 不对应任何格位" % key)
+            continue
+        if role.get("uid") is None:
+            errors.append("左阵：附加项 %s 的精灵不可用：%s" % (key, role.get("reason") or "未知原因"))
+            continue
+        iid = role["instance_id"]
+        if iid in out:
+            errors.append("左阵：实例 %s 被附加项 %s 与 %s 同时引用" % (iid, out[iid]["_key"], key))
+        out[iid] = {"_key": key, "schemes": extra.get("schemes"), "scheme": extra.get("scheme"),
+                    "panel_override": extra.get("panel_override")}
+        for pid in _plugin_specs_of(extra, "左阵 %s" % key, known_plugins, errors):
+            specs.append({"uid": role["uid"], "op": "add", "plugin": pid})
+        for pid in extra.get("plugins_remove") or []:
+            specs.append({"uid": role["uid"], "op": "remove", "plugin": pid})
+        for pid in extra.get("plugins_add") or []:
+            specs.append({"uid": role["uid"], "op": "add", "plugin": pid})
+    return out, specs, errors
+
+
 def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instance_choice=None,
-              handler_races=(), left_extras=None):
-    """PVP：我方阵型代码 + 背包，敌方对手阵容消息 → (战斗输入, warnings, 敌方 formation)。"""
+              handler_races=(), left_extras=None, left_spec=None):
+    """PVP：我方阵型代码 + 背包，敌方对手阵容消息 → (战斗输入, warnings, 敌方 formation)。
+
+    `left_spec` 是左阵 Side（`affix`/`scene_plugins_off`/`scene_plugins_add`/`extras`）：
+    阵型加成写进 `scene.formation_affix`、场景开关按左阵解释、extras 按阵型与实例选择映射到实际 uid。
+    不传 `left_spec` 时行为与旧版本完全一致（affix=0、无场景开关）；`left_extras`（旧形态）继续支持。
+    """
     if scene_name not in PVP_SCENES:
         raise LineupError("PVP 场景只能是：%s" % "、".join(PVP_SCENES))
+    # 我方合法性必须按**实际阵型代码 + 背包**校验（与左阵 extras 无关）：英雄技资格、携带/召唤关系、
+    # 本体去重、白板数量。`left_spec` 缺失时也要跑——旧调用同样不能绕过。
+    relation_warnings = []
+    decoded_errors = _validate_decoded_formation(src, code, roster, instance_choice, warnings=relation_warnings)
+    if decoded_errors:
+        raise LineupError("左阵不合法", decoded_errors)
+    spec = _side_of(left_spec, 0) if left_spec is not None else None
+    roles = None
+    if spec is not None:
+        # extras 的合法性按 unit_roles 解析出的实际格位与实例校验（不能按试用的 100+格/200+格 推断）。
+        roles, errors = validate_pvp_left(src, spec, code, roster, plugins, instance_choice)
+        if errors:
+            raise LineupError("左阵不合法", errors)
     formation, enemy, progressions, extra, warnings = lineup_from_opponent(src, opponent)
     entry_ids = {k for k in plugins if k.startswith(ENTRY_PREFIXES)}
     _assemble(src, enemy, entry_ids, handler_races, progressions, plugins)
@@ -439,23 +1322,29 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
         for unit in enemy:
             if str(unit.get("element")) == skill["element"]:
                 unit["plugins"].append(_element_skill_plugin(skill_id, unit["uid"], skill))
-    left = {"affix": 0, "scene_plugins_off": [], "scene_plugins_add": []}
+    left = spec if spec is not None else {"affix": 0, "scene_plugins_off": [], "scene_plugins_add": []}
     right = {"affix": extra["affix"], "scene_plugins_off": [], "scene_plugins_add": []}
     scene, scene_warnings = _scene_for(scene_name, presets, left, right, plugins)
-    warnings = scene_warnings + warnings
+    warnings = scene_warnings + relation_warnings + warnings
     if extra["psychic_skill"] is not None:
         scene.setdefault("active_psychic", {"0": None, "1": None})["1"] = extra["psychic_skill"]
     enemy_lineup = {"version": 1, "units": enemy, "hero": hero_entry(src, extra["hero_skill"]),
                     "sources": {"kind": "opponent", "uid": opponent.get("uid"), "name": opponent.get("name")}}
+    roles, roster_extras, specs = roles, None, []
+    if spec is not None:
+        roster_extras, specs, messages = extras_by_instance(src, spec, roles, plugins)
+        if messages:
+            raise LineupError("左阵附加项不合法", messages)
+    panel_info = {}
     try:
         inp, w = from_formation(src, code, roster, enemy_lineup, instance_choice, scene=scene,
-                                entry_ids=entry_ids, handler_races=handler_races, plugins=plugins)
+                                entry_ids=entry_ids, handler_races=handler_races, plugins=plugins,
+                                extras=roster_extras, panel_info=panel_info)
     except (ValueError, FormationCodeError) as e:
         raise LineupError("我方阵型代码或背包无法使用：%s" % e)
     warnings += w
     for team in (0, 1):                            # from_formation 不写开战状态，补上天命与防暴率生命加成
         fill_initial(src, [u for u in inp["units"] if u["team"] == team], inp["heroes"].get(str(team)))
-    specs = []
     for uid, item in (left_extras or {}).items():
         specs += [{"uid": uid, "op": "remove", "plugin": p} for p in item.get("plugins_remove") or []]
         specs += [{"uid": uid, "op": "add", "plugin": p} for p in item.get("plugins_add") or []]
@@ -464,4 +1353,9 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
             apply_unit_plugins(inp, specs, plugins)
         except ValueError as e:
             raise LineupError(str(e))
+    inp.setdefault("sources", {})["left_spec"] = {"affix": left.get("affix", 0),
+                                                  "scene_plugins_off": list(left.get("scene_plugins_off") or []),
+                                                  "scene_plugins_add": list(left.get("scene_plugins_add") or []),
+                                                  "extras": sorted((left.get("extras") or {}).keys()),
+                                                  "unit_roles": roles, "panel_info": panel_info}
     return inp, warnings, formation

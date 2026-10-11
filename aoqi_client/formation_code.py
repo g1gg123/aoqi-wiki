@@ -214,7 +214,10 @@ def _new_slot(n):
     row, col = ui_pos(n)
     return {"slot": n, "row": row + 1, "col": col + 1, "base_race_id": None, "base_name": "",
             "pet": None, "link_type": "", "link_base_race_id": None, "link_name": "",
-            "link_pet": None, "notes": []}
+            "link_pet": None, "notes": [],
+            # 关联关系落在这一格上的 (主人格号, 关联种类) 列表：契约/召唤占独立格、神使与主人同格，
+            # 所以「这一格是被谁关联的」必须单独记，不能只看 link_type（它是挂在主人格上的）。
+            "link_owners": []}
 
 
 def _base_name(base, info, warnings):
@@ -272,6 +275,8 @@ def build_slots(decoded, by_base, info):
         owner["link_name"] = _base_name(a["r"], info, warnings)
         owner["link_pet"], _ = _match(a["r"], by_base)
         if ap == p:
+            # 神使与主人同格：这一格的关联就是它自己
+            owner["link_owners"].append((p, kind))
             continue
         target = slots[ap]
         if target["base_race_id"] is None:
@@ -285,4 +290,5 @@ def build_slots(decoded, by_base, info):
             target["notes"].append("契约于 %d 号格" % p)
         else:
             target["notes"].append("%s：关联于 %d 号格" % (kind, p))
+        target["link_owners"].append((p, kind))
     return slots, warnings

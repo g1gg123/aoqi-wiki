@@ -17,6 +17,10 @@ RESTRAINT_XML = "mmo.battleconfig.data.RaceTypeConfigXML__xmlClass"
 SKILL_DESC_XML = "mmo.battleconfig.data.SkillDescConfigXML__xmlClass"
 # 服务器技能执行返回码表（code/nm/eid/type），用于解释战报 rl[].ses
 SKILL_EXECUTE_XML = "mmo.battleconfig.data.SkillExecuteXML__xmlClass"
+# 官方职业表（id/nm/type/jobType/jcs）：职业名称与物魔攻击类型的唯一来源
+JOB_TYPE_XML = "mmo.battleconfig.data.JobTypeConfigXML__xmlClass"
+# 官方携带关系表（c/ced/bpr/sdes/gimmick/type）：同格附属（神使）、唤梦之湮、不朽书灵
+CARRY_XML = "mmo.battleconfig.data.CarryConfigXML__xmlClass"
 
 
 class ExtractError(Exception):
@@ -191,6 +195,44 @@ def extract_skill_execute_report(battleconfig_swf, repairs=None):
 def _optional_int(value):
     text = (value or "").strip()
     return int(text) if re.match(r"^[+-]?\d+$", text) else None
+
+
+def extract_job_types(battleconfig_swf, repairs=None):
+    """官方职业表 JobTypeConfigXML → {编号: {"nm", "type", "jobType", "raw"}}。
+
+    编号两位：十位 type 表示攻击类型（1/3 物理、2/4 魔法、0 无），个位是同一职业的物魔两版。
+    表缺失或一行都解析不出时抛 ExtractError，不能静默当作职业表已生效（UI 会退回兜底名称）。
+    """
+    rows = {}
+    for s in _xml_root(battleconfig_swf, JOB_TYPE_XML, repairs).iter("s"):
+        raw = (s.get("id") or "").strip()
+        if not re.match(r"^[+-]?\d+$", raw):
+            continue
+        rows[str(int(raw))] = {"nm": (s.get("nm") or "").strip(), "type": (s.get("type") or "").strip(),
+                               "jobType": (s.get("jobType") or "").strip(), "raw": dict(s.attrib)}
+    if not rows:
+        raise ExtractError("JobTypeConfigXML 中没有职业行")
+    return rows
+
+
+def extract_carry_rows(battleconfig_swf, repairs=None):
+    """官方携带关系表 CarryConfigXML → 行列表（保留原始属性）。
+
+    `c` 是携带者（主人的本体与其皮肤，`#` 分隔），`ced` 是可携带的精灵（同样含皮肤），
+    `sdes` 是官方说明原文，`type` 是携带类型（4 携同、8 唤梦之湮、16 不朽书灵）。
+    这张表**不是** SummonConfig（召唤契约表），两者不能混用。
+    """
+    rows = []
+    for s in _xml_root(battleconfig_swf, CARRY_XML, repairs).iter("s"):
+        if not (s.get("c") or "").strip():
+            continue
+        rows.append({"c": (s.get("c") or "").strip(), "ced": (s.get("ced") or "").strip(),
+                     "type": (s.get("type") or "").strip(), "sdes": clean_desc(s.get("sdes")),
+                     "gimmick": clean_desc(s.get("gimmick")), "bpr": (s.get("bpr") or "").strip(),
+                     "raw": dict(s.attrib)})
+    if not rows:
+        raise ExtractError("CarryConfigXML 中没有携带关系行")
+    return rows
 
 
 def extract_restraint(battleconfig_swf, repairs=None):

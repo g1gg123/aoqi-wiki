@@ -64,11 +64,13 @@ def decode_stargod(code, cfg):
 
 def decode_astrolabe(code, cfg):
     items, warnings = [], []
+    # 段号按编码里的原始位置计（空段 = 该位置没装，后面的位置不前移）
     try:
-        segs = [[_ints(x, ":", 2, 3) for x in seg.split("#")] for seg in (code or "").split("|") if seg]
+        segs = [(n, [_ints(x, ":", 2, 3) for x in seg.split("#")])
+                for n, seg in enumerate((code or "").split("|"), 1) if seg]
     except ValueError:
         return [], ["天迹星轮编码格式不对：%r" % code]
-    for n, seg in enumerate(segs, 1):
+    for n, seg in segs:
         for f in seg:
             did, lit = f[0], f[1] == 1
             d = cfg.astrolabe.get(did)
@@ -88,13 +90,15 @@ def decode_astrolabe(code, cfg):
 
 def decode_badge(code, cfg):
     items, warnings = [], []
+    # 槽号按编码里的原始位置计（空槽或 `0:0` 占位都不让后面的槽前移）
     try:
-        slots = [[_ints(x, ":", 2, 2) for x in slot.split("#")] for slot in (code or "").split("|") if slot]
-        if any(len(s) > 2 for s in slots):
+        slots = [(n, [_ints(x, ":", 2, 2) for x in slot.split("#")])
+                 for n, slot in enumerate((code or "").split("|"), 1) if slot]
+        if any(len(s) > 2 for _n, s in slots):
             raise ValueError(code)
     except ValueError:
         return [], ["元魂编码格式不对：%r" % code]
-    for n, slot in enumerate(slots, 1):
+    for n, slot in slots:
         for pos, (did, level) in enumerate(slot):
             if did == 0:
                 continue
@@ -113,6 +117,78 @@ def decode_badge(code, cfg):
                               "effect": d["effect"] if d else "",
                               "props": parse_props(d["props"]) if d else {}, "active": level != 0})
     return items, warnings
+
+
+def encode_stargod(slots):
+    """星神槽列表 → 官方星神编码（`did:level` 或 `did:level:star_id`，`#` 分隔）。
+
+    slots 是 [{"id", "level", "star_id"?}]，允许 None 或 {"id": 0} 表示空槽。
+    至少要有 `did:level` 两段；万变槽的 `id != star_id` 时写第三段（见 decode_stargod）。
+    中间的空槽写 `0:0` 占位（`decode_stargod` 按位置编号、跳过 0），后面的槽不前移；末尾空槽省略。
+    """
+    parts = []
+    for slot in slots or []:
+        did = int((slot or {}).get("id") or 0)
+        if did == 0:
+            parts.append("0:0")
+            continue
+        level = int(slot.get("level") or 0)
+        star_id = int(slot.get("star_id") or did)
+        if star_id != did:
+            parts.append("%d:%d:%d" % (did, level, star_id))
+        else:
+            parts.append("%d:%d" % (did, level))
+    while parts and parts[-1] == "0:0":
+        parts.pop()
+    return "#".join(parts)
+
+
+def encode_astrolabe(segments):
+    """天迹星轮 → 官方编码（段内 `#`，段间 `|`）。
+
+    segments 是 [[{"id", "lit", "twinkle"?}]]，每段一个位置的星灵；核心/连结只有 `lit`
+    （写成两段），普通星灵带 `twinkle`（写成三段）。
+    **编号 0 是「星迹·核心」（官方配置里 defineId=0），不是空槽**：只有 None 才表示不写这一项。
+    空位置写成空段（`|1:1#357:1:1`），`decode_astrolabe` 按原始段号解码，后面的位置不前移；末尾空段省略。
+    """
+    out = []
+    for seg in segments or []:
+        parts = []
+        for item in seg or []:
+            if not item:
+                continue
+            did = int(item.get("id") or 0)
+            lit = 1 if item.get("lit") else 0
+            if item.get("twinkle") is None:
+                parts.append("%d:%d" % (did, lit))
+            else:
+                parts.append("%d:%d:%d" % (did, lit, 1 if item.get("twinkle") else 0))
+        out.append("#".join(parts))
+    while out and not out[-1]:
+        out.pop()
+    return "|".join(out)
+
+
+def encode_badge(slots):
+    """元魂槽列表 → 官方元魂编码（槽内 `#`，槽间 `|`）。
+
+    slots 是 [{"id", "level", "exclusive_id"?, "exclusive_active"?}]：每槽第 1 项是通用元魂
+    （`did:level`），第 2 项是专属元魂（`did:0/1`，0 表示未激活）。
+    **只装专属元魂时必须保留通用位置的 `0:0` 占位**（`0:0#403:1`）：省略占位会让解码器把
+    专属元魂当成第一段读成通用元魂（Codex 验收 F11，速度 +10 会丢）。
+    中间的空槽同样写 `0:0` 占位（`decode_badge` 按原始槽号解码），后面的槽不前移；末尾空槽省略。
+    """
+    out = []
+    for slot in slots or []:
+        did = int((slot or {}).get("id") or 0)
+        ex = int((slot or {}).get("exclusive_id") or 0)
+        parts = ["%d:%d" % (did, int(slot.get("level") or 0)) if did else "0:0"]
+        if ex:
+            parts.append("%d:%d" % (ex, 1 if slot.get("exclusive_active") else 0))
+        out.append("#".join(parts))
+    while out and out[-1] == "0:0":
+        out.pop()
+    return "|".join(out)
 
 
 def decode_shenjue(code, cfg):

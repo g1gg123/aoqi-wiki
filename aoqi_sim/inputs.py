@@ -1578,23 +1578,66 @@ PANEL_FROM_ROSTER = {"生命": "hp", "速度": "speed", "超物攻": "super_phy_
                      "强化之力": "strengthen_power", "抵抗之力": "resist_power"}
 
 
-def _roster_unit(src, pet, slot, warnings):
+def _roster_unit(src, pet, slot, warnings, extra=None, cfg_out=None):
     """背包导出的一只精灵 → 我方单位。面板直接用服务器最终面板（已含养成），起始气势从养成编码重算。
 
     养成编码解码的警告按「我方 <实例ID>：…」追加到 warnings，避免未知养成被当成起始气势 0。
     背包记录里的极限战斗力（power_max）为数值时一并写入，供按极限战力选人的规则使用；
     星神编码不在单位里落地，由 from_formation 收集后交给 _assemble。
+
+    `extra` 是该单位的附加项（`side.extras["p<格>"]`）：给了并且带 `schemes`/`scheme` 时，
+    先按当前方案替换三类养成编码再重算面板（P08）；带 `panel_override` 时再覆盖对应字段（P06）。
+    有效值顺序与试用侧一致：基础（背包）→ 当前养成方案替换 → 面板覆盖。
+    `cfg_out` 传入 dict 时写入 `{"codes", "panel", "panel_source", "override", "scheme_used"}` 供预览复用。
     """
-    raw = pet.get("raw") or {}
+    raw = dict(pet.get("raw") or {})
+    codes = {"stargod": raw.get("sgs"), "astrolabe": raw.get("astrolabe"), "badge": raw.get("badge")}
+    panel_source, scheme_used, override = {}, None, {}
+    if extra:
+        from .scheme import active_index, normalize_schemes, scheme_codes
+
+        schemes = normalize_schemes(extra.get("schemes"))
+        index = active_index(extra)
+        if 0 <= index < len(schemes):
+            used = dict((k, schemes[index][k]) for k in ("stargod", "astrolabe", "badge")
+                        if schemes[index].get(k) is not None)
+            if used:
+                codes = scheme_codes(schemes[index], codes)
+                scheme_used = used
+        raw = dict(raw, sgs=codes["stargod"], astrolabe=codes["astrolabe"], badge=codes["badge"])
+        override = dict(extra.get("panel_override") or {})
     props, w = progression_props(raw.get("sgs"), raw.get("badge"), raw.get("astrolabe"), src["cfg"])
     warnings += ["我方 %s：%s" % (pet["instance_id"], x) for x in w]
-    panel = {k: pet.get(v) for k, v in PANEL_FROM_ROSTER.items()}
+    panel = None
+    if scheme_used:
+        try:
+            panel, w2 = panel_from_raw(src, raw)
+            warnings += ["我方 %s：%s" % (pet["instance_id"], x) for x in w2]
+            panel_source["来源"] = "当前养成方案"
+        except PanelError as e:
+            warnings.append("我方 %s：按当前养成方案重算面板失败，仍用背包面板：%s" % (pet["instance_id"], e))
+            panel = None
+    if panel is None:
+        panel = {k: pet.get(v) for k, v in PANEL_FROM_ROSTER.items()}
+        if not scheme_used:
+            panel_source["来源"] = "背包"
     panel["起始气势"] = props.get("起始气势", 0.0)
+    for key, value in override.items():
+        if key in PANEL_KEYS:
+            panel[key] = value
+            panel_source[key] = "手工覆盖"
     unit = {"uid": uid_of(0, pet["instance_id"]), "team": 0, "fighter_id": pet["instance_id"],
             "race_id": pet["race_id"], "element": _dictionary_element(src, pet["race_id"]),
-            "name": pet.get("name") or "", "slot": slot, "panel": panel,
+            "name": pet.get("name") or "", "slot": slot, "panel": {k: panel.get(k) for k in PANEL_KEYS},
             "skills": {"normal": skill_entry(src, raw.get("ns")), "ultimate": skill_entry(src, raw.get("us"))},
             "relation": None, "plugins": [], "tags": [], "initial": None}
+    if panel_source:
+        unit["panel_source"] = panel_source
+    if override:
+        unit["panel_override"] = dict(override)
+    if cfg_out is not None:
+        cfg_out.update({"codes": codes, "panel": unit["panel"], "panel_source": panel_source,
+                        "override": override, "scheme_used": scheme_used})
     power_max = _number(pet.get("power_max"))
     if power_max is not None:
         unit["power_max"] = power_max
@@ -1602,7 +1645,7 @@ def _roster_unit(src, pet, slot, warnings):
 
 
 def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, entry_ids=(), handler_races=(),
-                   plugins=None):
+                   plugins=None, extras=None, panel_info=None):
     """阵型代码 + 背包导出 + 敌方阵容 → BattleInput。
 
     站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
@@ -1610,6 +1653,10 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     否则抛 ValueError。阵型代码中的 sc.ts 元能技按所选格改写我方属性并挂[元素活化]，赋能技为所选单位挂插件；
     sc.h、sc.p 与原始代码记入 sources.formation_code，生效通灵技记入 scene.active_psychic。
     我方三类养成编码（星神/星轮/元魂）取自背包记录；敌方已保存的插件保留，并按插件 ID 避免重复装配。
+
+    `extras` 是 PVP 我方按**实例 ID**给出的附加项（`{实例ID: {"schemes"/"scheme"/"panel_override"/"plugins"}}`，
+    第五点 P06/P08）：方案替换对应来源、覆盖替换面板字段，与试用侧同一顺序；`panel_info` 传入 dict 时
+    写入每个实例的最终面板与插件明细，供 `/api/unit-preview` 复用同一构建结果。
     """
     decoded = decode(code)
     info = race_info(src["dictionary"])
@@ -1627,10 +1674,27 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     slots, warnings = build_slots(decoded, by_base, info)
     units, placed, progressions = [], {}, {}
 
-    def take_progression(pet, unit):
-        raw = pet.get("raw") or {}
-        progressions[unit["uid"]] = {"stargod": pet.get("stargod") or raw.get("sgs"),
-                                     "astrolabe": raw.get("astrolabe"), "badge": raw.get("badge")}
+    def take_progression(pet, unit, detail=None):
+        """把单位最终生效的三类养成编码交给装配：**必须用 `_roster_unit` 返回的最终 codes**。
+
+        直接用背包原始 `raw` 会让「当前方案显式卸空某来源」失效（例如星神卸成 `''`，装配仍按原背包
+        装回 `星神:气贯星河`）。`detail` 是 `build_one` 给出的最终编码与面板明细。
+        """
+        final = (detail or {}).get("codes")
+        if not final:
+            raw = pet.get("raw") or {}
+            final = {"stargod": pet.get("stargod") or raw.get("sgs"),
+                     "astrolabe": raw.get("astrolabe"), "badge": raw.get("badge")}
+        progressions[unit["uid"]] = {"stargod": final.get("stargod"), "astrolabe": final.get("astrolabe"),
+                                     "badge": final.get("badge")}
+
+    def build_one(pet, slot):
+        """按实例 ID 取附加项；返回 (单位, 预览明细)。"""
+        extra = (extras or {}).get(pet["instance_id"])
+        detail = {}
+        unit = _roster_unit(src, pet, slot, warnings, extra=extra, cfg_out=detail)
+        detail["extras"] = extra
+        return unit, detail
 
     for s in slots:
         for note in s["notes"]:
@@ -1643,10 +1707,12 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             continue
         if s["pet"]["instance_id"] in placed:
             continue
-        unit = _roster_unit(src, s["pet"], s["slot"], warnings)
+        unit, detail = build_one(s["pet"], s["slot"])
         units.append(unit)
         placed[s["pet"]["instance_id"]] = unit
-        take_progression(s["pet"], unit)
+        take_progression(s["pet"], unit, detail)
+        if panel_info is not None:
+            panel_info[s["pet"]["instance_id"]] = detail
     for s in slots:
         if not s["link_type"] or s["link_pet"] is None or s["pet"] is None:
             continue
@@ -1656,10 +1722,12 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
         owner = placed[s["pet"]["instance_id"]]
         linked = placed.get(s["link_pet"]["instance_id"])
         if linked is None:                    # 与主体同格的关联精灵（神使）
-            linked = _roster_unit(src, s["link_pet"], s["slot"], warnings)
+            linked, detail = build_one(s["link_pet"], s["slot"])
             units.append(linked)
             placed[s["link_pet"]["instance_id"]] = linked
-            take_progression(s["link_pet"], linked)
+            take_progression(s["link_pet"], linked, detail)
+            if panel_info is not None:
+                panel_info[s["link_pet"]["instance_id"]] = detail
         linked["relation"] = {"kind": s["link_type"], "owner": owner["uid"]}
     battle_scene = _scene(scene)
     formation_result = _apply_formation_code(src, code, decoded, units, warnings, scene=battle_scene)

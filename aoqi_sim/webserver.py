@@ -3,9 +3,12 @@
 模拟接口（`/api/catalog`、`/api/simulate` 等）由 `SimContext` 提供官方资源：第一次用到时加载并常驻，
 加载失败只影响模拟接口（503），查看器不受影响。
 """
+import inspect
 import json
+import math
 import mimetypes
 import os
+import re
 import socketserver
 import threading
 import time
@@ -19,7 +22,9 @@ from aoqi_client.pcap import PcapError
 from aoqi_client.summon import base_race
 
 from . import webdata
-from .lineup import PVP_SCENES, SCENE_LINEUPS, WHITEBOARD_RACE, LineupError, lineup_from_opponent
+from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
+                     lineup_from_opponent)
+from .model import PANEL_KEYS
 from .webdata import WebDataError
 
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -41,8 +46,11 @@ class SimUnavailable(Exception):
 class SimContext(object):
     """试用模拟器的常驻资源：第一次用到时加载，之后复用；加载失败不影响查看器接口。"""
 
-    def __init__(self, program_dir, cache_dir, game_port=8001, loader=None):
+    def __init__(self, program_dir, cache_dir, game_port=8001, loader=None, roster_dir=None, capture_dir=None):
         self.program_dir, self.cache_dir, self.game_port = program_dir, cache_dir, game_port
+        # 只读资产可以指向别处（在工作树里运行、资产在另一个目录）：写操作仍只落在 <root>/sim/web/
+        self.roster_dir = roster_dir or program_dir
+        self.capture_dir = capture_dir or program_dir
         self._loader = loader or self._default_loader
         self._lock = threading.Lock()
         self._loaded = None
@@ -120,25 +128,487 @@ def _skill_no(pet, field):
     return value or None
 
 
-def _catalog(sim):
-    """图鉴里全部 [灵初] 记录（含白板），按 raceId 升序。"""
+# ---------------------------------------------------------------- 查询参数与校验
+
+EXTRA_KEY = re.compile(r"^[pa][0-8]$")
+ROLE_ALIASES = {"主": "主", "main": "主", "契约": "契约", "contract": "契约", "召唤": "召唤",
+                "summon": "召唤", "神使": "神使", "servant": "神使", "书灵": "神使"}
+# 手工覆盖允许写的字段：与引擎面板字段一致（model.PANEL_KEYS）
+OVERRIDE_FIELDS = tuple(PANEL_KEYS)
+# 单位插件允许的前缀（与 lineup.UNIT_PLUGIN_PREFIXES 同一口径）；场景插件只能走 scene_plugins_add/off
+UNIT_PLUGIN_PREFIXES = ("词条:", "星神:", "星灵:", "元魂:", "精灵:", "子句:")
+
+
+def _unit_plugin_prefixes():
+    """取 lineup 里的前缀表（Lead 维护的同一份规则），取不到时用本模块的兜底表。"""
+    from . import lineup
+    return tuple(getattr(lineup, "UNIT_PLUGIN_PREFIXES", None) or UNIT_PLUGIN_PREFIXES)
+
+
+def _flat_query(query):
+    """查询参数 → 每项取第一个值（`jobs.parse_filter` 等按字符串读参数）。
+
+    `parse_qs` 给的是「名 → 值列表」；已经是字符串的输入原样保留，所以可以重复调用。
+    """
+    out = {}
+    for key, value in (query or {}).items():
+        if isinstance(value, (list, tuple)):
+            if value:
+                out[key] = value[0]
+        else:
+            out[key] = value
+    return out
+
+
+def _first(query, name):
+    """查询参数取第一个值：`parse_qs` 给的是列表，直接 str() 会带上方括号。"""
+    value = (query or {}).get(name)
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else None
+    return value
+
+
+def _int_arg(query, name, label, low=None, high=None):
+    """查询参数里的整数：缺省返回 None；不是整数或超出范围时报中文 400。"""
+    raw = _first(query, name)
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise WebDataError("%s 应为整数：%s" % (label, raw))
+    if low is not None and value < low or high is not None and value > high:
+        raise WebDataError("%s 应在 %s～%s 之间：%s" % (label, low, high, value))
+    return value
+
+
+def _json_arg(query, name, label=None):
+    """查询参数里的 JSON（字符串）→ 对象/数组；缺省返回 None；不是合法 JSON 时报中文 400。"""
+    raw = _first(query, name)
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError) as e:
+        raise WebDataError("%s 应为 JSON：%s" % (label or name, e))
+
+
+def _signature_params(func):
+    try:
+        return inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return {}
+
+
+def _supported_kwargs(func, wanted):
+    """只挑目标函数签名里存在的关键字参数（Lead 并行接线期间的兼容层）。
+
+    旧签名（没有这些参数）时对应的项会被丢掉，调用方据此追加警告，不静默改语义。
+    """
+    params = _signature_params(func)
+    if not params:
+        return {}
+    if any(item.kind == inspect.Parameter.VAR_KEYWORD for item in params.values()):
+        return dict(wanted)
+    return {key: value for key, value in wanted.items() if key in params}
+
+
+def _override_number(value):
+    """手工覆盖的单个数值：接受整数、整数值浮点或整数值字符串；拒绝布尔、负数、非整数、NaN/无穷。"""
+    if isinstance(value, bool):
+        raise ValueError("不能是布尔值")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            raise ValueError("不是数值：%r" % (value,))
+    if isinstance(value, int):
+        return value
+    if not isinstance(value, float) or not math.isfinite(value):
+        raise ValueError("必须是有限数值：%r" % (value,))
+    if value < 0:
+        raise ValueError("不能为负数：%s" % value)
+    if value != int(value):
+        raise ValueError("必须是整数：%s" % value)
+    return int(value)
+
+
+def _checked_override(value, where):
+    """panel_override 校验：只接受面板字段的有限非负整数；空值表示清除覆盖（不是 0）。"""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("%s 的 panel_override 应为对象" % where)
+    out = {}
+    for key, raw in value.items():
+        if key not in OVERRIDE_FIELDS:
+            raise ValueError("%s 的 panel_override 有未知字段 %s（可用：%s）"
+                             % (where, key, "、".join(OVERRIDE_FIELDS)))
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue                                  # 空值 = 清除覆盖，不写进面板
+        try:
+            number = _override_number(raw)
+        except ValueError as e:
+            raise ValueError("%s 的 panel_override.%s %s" % (where, key, e))
+        if number is not None:
+            out[key] = number
+    return out
+
+
+def _checked_extras(extras, name):
+    """extras 结构与范围校验；返回 (规范化后的 extras, 中文错误列表)。
+
+    只做结构与范围校验（键名、类型、插件清单去重、覆盖数值、方案序号），
+    格子是否真的有精灵、身份去重、资格与方案内容由 lineup 的权威校验负责。
+    """
+    from .scheme import SCHEME_COUNT
+    if extras is None:
+        return {}, []
+    if not isinstance(extras, dict):
+        return {}, ["%s：extras 应为对象（现为 %r）" % (name, extras)]
+    out, errors = {}, []
+    for key, value in extras.items():
+        if not isinstance(key, str) or not EXTRA_KEY.match(key):
+            errors.append("%s：附加项 %r 的键应为 p0–p8（主精灵）或 a0–a8（关联位）" % (name, key))
+            continue
+        where = "%s %d 号格%s" % (name, int(key[1:]), "关联位" if key[0] == "a" else "")
+        if not isinstance(value, dict):
+            errors.append("%s：附加项应为对象（现为 %r）" % (where, value))
+            continue
+        item = dict(value)
+        for field in ("plugins_add", "plugins_remove", "plugins"):
+            if field not in item:
+                continue
+            ids = item[field]
+            if not isinstance(ids, list) or not all(isinstance(x, str) and x.strip() for x in ids):
+                errors.append("%s 的 %s 应为插件 ID 字符串列表" % (where, field))
+                continue
+            ids = list(dict.fromkeys(x.strip() for x in ids))               # 同项去重（P01）
+            # 种类校验（P01「错误种类拒绝」）：场景插件只能走 scene_plugins_add/off
+            for pid in ids:
+                if pid.startswith("场景:"):
+                    errors.append("%s 的 %s 里的 %s 是场景插件，不能作为单位插件（单位插件只支持 %s 开头的"
+                                  "养成/词条插件；场景插件请用 scene_plugins_add/scene_plugins_off）"
+                                  % (where, field, pid, "／".join(_unit_plugin_prefixes())))
+            item[field] = [pid for pid in ids if not pid.startswith("场景:")]
+        if "panel_override" in item:
+            try:
+                item["panel_override"] = _checked_override(item["panel_override"], where)
+            except ValueError as e:
+                errors.append(str(e))
+        if "schemes" in item:
+            schemes = item["schemes"]
+            if not isinstance(schemes, list) or len(schemes) > SCHEME_COUNT:
+                errors.append("%s 的 schemes 应为最多 %d 项的对象列表" % (where, SCHEME_COUNT))
+            elif not all(x is None or isinstance(x, dict) for x in schemes):
+                errors.append("%s 的 schemes 里每项应为养成方案对象或 null" % where)
+        if "scheme" in item:
+            index = item["scheme"]
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < SCHEME_COUNT:
+                errors.append("%s 的 scheme 应为 0–%d 的方案序号" % (where, SCHEME_COUNT - 1))
+        if "whiteboard" in item and not isinstance(item["whiteboard"], dict):
+            errors.append("%s 的 whiteboard 应为面板对象" % where)
+        out[key] = item
+    return out, errors
+
+
+def _checked_side(side, team):
+    """校验并规范化一方阵容里本轮新增的字段：阵型加成、场景插件开关、单位 extras。
+
+    不合法时抛 LineupError（中文、带左右阵与格号）；合法时返回规范化副本。
+    """
+    name = SIDE_NAMES[team]
+    errors = []
+    out = dict(side)
+    affix = side.get("affix", 0)
+    if isinstance(affix, bool) or not isinstance(affix, int) or not 0 <= affix <= 9:
+        errors.append("%s：阵型加成 affix 应为 0–9 的整数（现为 %r）" % (name, affix))
+    else:
+        out["affix"] = affix
+    for field in ("scene_plugins_off", "scene_plugins_add"):
+        value = side.get(field) or []
+        if not isinstance(value, list) or not all(isinstance(x, str) and x.strip() for x in value):
+            errors.append("%s：%s 应为场景插件 ID 字符串列表" % (name, field))
+            continue
+        out[field] = list(dict.fromkeys(x.strip() for x in value))
+    extras, extra_errors = _checked_extras(side.get("extras"), name)
+    errors += extra_errors
+    out["extras"] = extras
+    if errors:
+        raise LineupError("布阵不合法", errors)
+    return out
+
+
+def _table_record(src, table):
+    """来源清单里的某张配置表记录（`src["provenance"]["tables"]`）。"""
+    for record in ((src or {}).get("provenance") or {}).get("tables") or []:
+        if isinstance(record, dict) and record.get("table") == table:
+            return record
+    return None
+
+
+def _roster_powers(sim):
+    """背包导出里的真实等级/战斗力/极限战斗力（按本体合并，多实例取最大值）。
+
+    读不到背包导出时返回 None：前端显示「未知」，不能伪造（图鉴里的默认极限战斗力 100 不采用）。
+    """
+    try:
+        data = _roster_file(sim)
+    except (NotFound, WebDataError):
+        return None
+    dictionary = sim.src().get("dictionary") or {}
+    out = {}
+    for pet in data.get("pets") or []:
+        if not isinstance(pet, dict):
+            continue
+        try:
+            race = int(pet.get("race_id"))
+        except (TypeError, ValueError):
+            continue
+        item = out.setdefault(base_race(race, dictionary), {})
+        for field, source in (("level", "level"), ("power", "power"), ("power_max", "power_max")):
+            value = pet.get(source)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            item[field] = max(item.get(field) or 0, int(value))
+    return out or None
+
+
+def _catalog(sim, query):
+    """图鉴里全部 [灵初] 记录（含白板），按 raceId 升序。
+
+    支持 P04 的三组职业多选（`base`/`special`/`dual`）+ 属性（`element`）+ 搜索（`q`）筛选；
+    每只精灵带官方职业编号、命中分组、攻击类型与养成槽位数量（完整槽位明细走 /api/progression）。
+    背包导出可读时合并真实等级与战斗力，读不到就不给这几个字段（前端显示未知）。
+    """
+    from . import jobs
+    from . import scheme as scheme_mod
     src = sim.src()
+    try:
+        condition = jobs.parse_filter(_flat_query(query))
+    except ValueError as e:
+        raise WebDataError(str(e))                      # 未知分组名 → 400 中文错误
+    job_types = src.get("job_types")
+    cfg = src.get("cfg")
     configs = (src.get("ideals") or {}).get("PET_CONFIGS") or {}
     dictionary = src.get("dictionary") or {}
+    elements = set(condition["element"]) if condition["element"] else None
+    powers = _roster_powers(sim)
     pets = []
     for key, pet in dictionary.items():
         name = pet.get("orgName") or ""
         if not name.startswith("[灵初]"):
             continue
         race = int(key)
-        pets.append({"race_id": race, "base_race_id": int(pet.get("groupRaceId") or 0) or race, "name": name,
-                     "element": pet.get("attributes"), "job": pet.get("job"), "sex": pet.get("sex"),
-                     "has_template5": template_key(race, dictionary) in configs,
-                     "is_whiteboard": race == WHITEBOARD_RACE,
-                     "psychic_skill": _skill_no(pet, "psychicsSkillNo"),
-                     "hero_skill": _skill_no(pet, "heroSkillNo")})
+        info = jobs.pet_jobs(pet.get("job"), job_types)
+        if not jobs.match_filter(info, base=condition["base"], special=condition["special"],
+                                 dual=condition["dual"], elements=elements, element=pet.get("attributes"),
+                                 text=condition["text"], name=name):
+            continue
+        base = int(pet.get("groupRaceId") or 0) or race
+        entry = {"race_id": race, "base_race_id": base, "name": name,
+                 "element": pet.get("attributes"), "job": pet.get("job"), "sex": pet.get("sex"),
+                 "has_template5": template_key(race, dictionary) in configs,
+                 "is_whiteboard": race == WHITEBOARD_RACE,
+                 "psychic_skill": _skill_no(pet, "psychicsSkillNo"),
+                 "hero_skill": _skill_no(pet, "heroSkillNo"),
+                 "job_codes": info["codes"], "job_groups": info["groups"], "attack": info["attack"],
+                 "base_job": info["base"],
+                 "stargod_slot_max_level": _int_of(pet.get("stargodSlotMaxLevel")),
+                 "astrolabe_slot_count": len(scheme_mod.astrolabe_slots(src, race, cfg)),
+                 "badge_slot_count": len(scheme_mod.badge_slots(src, race, cfg))}
+        if powers and base in powers:
+            entry.update(powers[base])                  # level/power/power_max：只有背包单位有真实值
+        pets.append(entry)
     pets.sort(key=lambda p: p["race_id"])
-    return {"pets": pets}
+    return {"pets": pets, "groups": jobs.profession_options(job_types),
+            "filter": {"base": condition["base"], "special": condition["special"],
+                       "dual": condition["dual"], "element": condition["element"] or [],
+                       "q": condition["text"]}}
+
+
+def _int_of(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _carry_reason(src):
+    """携带表不可用时的中文原因（读来源清单里的提取状态，不猜）。"""
+    record = _table_record(src, "CarryConfigXML")
+    if record is None:
+        return "官方携带关系表 CarryConfigXML 不可用（资源缺失或解析失败），无法给出神使候选"
+    detail = str(record.get("note") or record.get("status") or "不可用")
+    return "官方携带关系表 CarryConfigXML 不可用：%s" % detail
+
+
+def _carry(sim, owner):
+    """官方携带关系（CarryConfigXML）候选：主人 → 可携带的神使/天觉召唤/书灵（P11）。
+
+    携带表不可用时 `available=false` + 原因，**不回退全图鉴**；没有合法候选时给空数组 + 原因。
+    资格按主人原值精确命中配置（`carry.carry_candidates`），候选按本体合并皮肤并判断是否可构建
+    （有图鉴记录与养成模板 5），缺模板时 buildable=false + 原因。
+    """
+    from .carry import carry_candidates
+    src = sim.src()
+    dictionary = src.get("dictionary") or {}
+    try:
+        owner_id = int(owner)
+    except (TypeError, ValueError):
+        raise WebDataError("owner 应为 raceId 整数：%s" % owner)
+    if str(owner_id) not in dictionary:
+        raise NotFound("图鉴里没有 raceId %s" % owner_id)
+    owner_base = base_race(owner_id, dictionary)
+    rows = carry_candidates(src, owner_id, dictionary)
+    if rows is None:
+        return {"owner": owner_id, "owner_base": owner_base, "candidates": [],
+                "available": False, "reason": _carry_reason(src)}
+    configs = (src.get("ideals") or {}).get("PET_CONFIGS") or {}
+    candidates = []
+    for item in rows:
+        base = int(item["base_race_id"])
+        pet = dictionary.get(str(base))
+        entry = {"base_race_id": base, "races": list(item.get("races") or []),
+                 "kind": item.get("kind"), "label": item.get("label"), "desc": item.get("desc") or "",
+                 "gimmick": item.get("gimmick") or "", "name": item.get("name") or ""}
+        if pet is None:
+            entry.update({"buildable": False, "reason": "图鉴里没有 raceId %d（无法构建）" % base})
+        else:
+            key = template_key(base, dictionary)
+            if key not in configs:
+                entry.update({"buildable": False, "reason": "缺少养成模板 5（模板键 %s）" % key})
+            else:
+                entry.update({"buildable": True, "reason": None})
+        candidates.append(entry)
+    reason = None if candidates else "官方携带表里没有 raceId %s 的可携带精灵" % owner_id
+    return {"owner": owner_id, "owner_base": owner_base, "candidates": candidates,
+            "available": True, "reason": reason}
+
+
+# 星灵位置：配置里的 kind（含「专属星灵」）→ 界面位置名
+ASTROLABE_POSITIONS = {"核心": "核心", "连结": "连结", "星灵": "星灵", "专属星灵": "星灵"}
+COLOR_NOTE = ("星神颜色来自官方道具品质（`aoqi_sim/stargod_color.py`，证据：Sgsv3Config 的 "
+              "STAR_GOD_NAME_COLORS 与 StarGodItem 品质枚举、推荐红星/推荐星神/礼包点名的编号集合）；"
+              "离线缓存里没有依据的编号一律「未分类」并给 reason，不按名字猜")
+
+
+def _presets_with_scheme(src, race_id, cfg):
+    """官方预设入口 + 结构化方案（P08「应用预设」用）。
+
+    `scheme` 是可直接套用的结构化方案（与 /api/unit-preview 同结构）；没有官方配方、或本轮还没实现
+    该模板的编码链（目前只核对过模板 5）时给 `available=false` + 中文 `reason` + `scheme=null`，
+    **不 500、也不谎报可应用**（V18）。
+    """
+    from . import scheme as scheme_mod
+    presets = []
+    for item in scheme_mod.official_presets(src, race_id):
+        entry = dict(item)
+        entry["scheme"] = None
+        entry["scheme_reason"] = None
+        if entry.get("available") is False:
+            entry["scheme_reason"] = entry.get("reason") or "没有养成配方"
+            presets.append(entry)
+            continue
+        try:
+            codes = scheme_mod.preset_codes(src, race_id, entry["template_id"])["codes"]
+            entry["scheme"] = scheme_mod.scheme_from_codes(src, race_id, codes, cfg)
+        except Exception as e:                                   # noqa: BLE001 - 配置残缺/模板未实现时降级
+            detail = "；".join(getattr(e, "details", None) or [str(e)])
+            entry["available"] = False
+            entry["reason"] = detail
+            entry["scheme"] = None
+            entry["scheme_reason"] = detail
+        presets.append(entry)
+    return presets
+
+
+def _keep_astrolabe_entry(item):
+    """星灵的灵初时代口径：只保留「星灵·」前缀、已建模项与显式保留的旧条目。"""
+    from . import progression_catalog
+    name = str(item.get("name") or "")
+    if name.startswith(progression_catalog.LINGCHU_STAR_PREFIX):
+        return True
+    if name in progression_catalog.KEPT_OLD_STARS:
+        return True
+    return bool(item.get("plugin"))
+
+
+def _progression(sim, race):
+    """该精灵的养成槽位、可选条目与官方预设（P08 选择区）。
+
+    条目分类用 `progression_catalog.catalog`（modeled/plugin/lingchu），槽位口径与颜色用
+    `scheme.stargod_entries/astrolabe_entries/badge_entries`（颜色有官方品质证据，缺依据给原因）；
+    `lingchu=False` 是灵初时代以前的条目（仍返回，前端折叠）；星灵只保留灵初时代口径。
+    """
+    from . import progression_catalog
+    from . import scheme as scheme_mod
+    src = sim.src()
+    cfg = src.get("cfg")
+    dictionary = src.get("dictionary") or {}
+    try:
+        race_id = int(race)
+    except (TypeError, ValueError):
+        raise WebDataError("race_id 应为 raceId 整数：%s" % race)
+    if str(race_id) not in dictionary:
+        raise NotFound("图鉴里没有 raceId %s" % race_id)
+    details = {"星神": {x["id"]: x for x in scheme_mod.stargod_entries(cfg)},
+               "星灵": {x["id"]: x for x in scheme_mod.astrolabe_entries(cfg)},
+               "元魂": {x["id"]: x for x in scheme_mod.badge_entries(cfg)}}
+    items = progression_catalog.catalog(cfg, sim.plugins())
+    entries = {"stargod": [], "astrolabe": [], "badge": []}
+    unmodeled = []
+    colors = {}
+    for item in items:
+        source = item["source"]
+        if source == "星灵" and not _keep_astrolabe_entry(item):
+            continue
+        conf = details[source].get(item["id"]) or {}
+        levels = list(conf.get("levels") or [])
+        modeled = bool(item["category"] == "战斗效果" and item["plugin"])
+        color = conf.get("color") or scheme_mod.UNCLASSIFIED_COLOR
+        if source == "星神":
+            colors[color] = colors.get(color, 0) + 1        # 颜色分类只对星神有依据
+        row = {"id": item["id"], "name": item["name"], "level": conf.get("max_level"),
+               "levels": levels, "effect": item["effect"] or "", "props": item["props"] or {},
+               "modeled": modeled, "plugin": item["plugin"], "color": color,
+               "quality": conf.get("quality"), "color_reason": conf.get("color_reason"),
+               "category": item["category"], "lingchu": item["category"] != "灵初前",
+               "reason": item["reason"] or None, "shared": item.get("shared")}
+        if not conf:
+            row["reason"] = row["reason"] or "配置条目表里没有编号 %s" % item["id"]
+            row["color_reason"] = row["color_reason"] or COLOR_NOTE
+        if source == "星灵":
+            row["position"] = conf.get("slot_role") or ASTROLABE_POSITIONS.get(
+                conf.get("kind") or "", conf.get("kind") or "星灵")
+            row["basic"] = conf.get("basic") or ""
+            row["twinkle_desc"] = conf.get("twinkle_desc") or ""
+            row["exclusive"] = bool(conf.get("exclusive"))
+        if source == "元魂":
+            row["kind"] = conf.get("kind") or "通用"
+        entries[{"星神": "stargod", "星灵": "astrolabe", "元魂": "badge"}[source]].append(row)
+        if item["category"] == "战斗效果" and not item["plugin"]:
+            unmodeled.append({"source": source, "id": item["id"], "name": item["name"],
+                              "reason": item["reason"] or "未建模"})
+    slot_details = {"stargod": scheme_mod.stargod_slots(src, race_id, cfg),
+                    "astrolabe": scheme_mod.astrolabe_slots(src, race_id, cfg),
+                    "badge": scheme_mod.badge_slots(src, race_id, cfg)}
+    return {"race_id": race_id,
+            # 界面口径：星神槽数量、星轮位置名数组、元魂槽数量；结构化明细在 slot_details 里
+            "slots": {"stargod": len(slot_details["stargod"]),
+                      "astrolabe": [x.get("kind") for x in slot_details["astrolabe"]],
+                      "badge": len(slot_details["badge"])},
+            "slot_details": slot_details,
+            "entries": entries,
+            "presets": _presets_with_scheme(src, race_id, cfg),
+            "unmodeled": unmodeled,
+            # value/note 说明「没有官方依据时的取值与原因」，counts 是实际分类分布，每条 entry.color 是真值
+            "colors": {"value": scheme_mod.UNCLASSIFIED_COLOR, "reason": COLOR_NOTE,
+                       "note": COLOR_NOTE, "counts": colors}}
+
 
 
 def _scene_list(sim):
@@ -158,21 +628,42 @@ def _scene_list(sim):
 
 
 def _plugin_list(sim, kind):
-    """可增减的插件列表：kind=养成 → 星神/星灵/元魂，kind=场景 → 场景插件。"""
-    prefixes = {"养成": ("星神:", "星灵:", "元魂:"), "场景": ("场景:",)}.get(kind)
-    if prefixes is None:
+    """可增减的插件列表：kind=养成 → 星神/星灵/元魂，kind=场景 → 场景插件。
+
+    场景插件的 id 前缀是 **`scene.`**（插件库与预设里就是 `scene.shenyunsiling-4` 这种写法），
+    旧写法 `场景:` 也一并放行；单位插件用养成/词条前缀。两处前缀与 `lineup._is_scene_plugin` 保持一致。
+    """
+    from .lineup import _is_scene_plugin
+
+    if kind not in ("养成", "场景"):
         raise WebDataError("kind 只能是 养成 或 场景：%s" % kind)
     plugins = sim.plugins() or {}
-    items = [{"id": pid, "name": plugin.get("name"), "status": plugin.get("status")}
-             for pid, plugin in plugins.items() if pid.startswith(prefixes)]
+    if kind == "场景":
+        items = [{"id": pid, "name": plugin.get("name"), "status": plugin.get("status")}
+                 for pid, plugin in plugins.items() if _is_scene_plugin(pid)]
+    else:
+        prefixes = ("星神:", "星灵:", "元魂:")
+        items = [{"id": pid, "name": plugin.get("name"), "status": plugin.get("status")}
+                 for pid, plugin in plugins.items()
+                 if pid.startswith(prefixes) and not _is_scene_plugin(pid)]
     items.sort(key=lambda item: item["id"])
     return {"plugins": items}
 
 
-def _hero_skills(sim):
-    """图鉴灵初记录里非 0 的英雄技，去重后按技能号升序。"""
+def _hero_skills(sim, query=None):
+    """图鉴灵初记录里非 0 的英雄技，去重后按技能号升序。
+
+    可选 `team`（本方上阵主体及格号）给出后，按 P03 附 `granted_by`（合法授予者说明）
+    与 `qualified`（当前上阵是否有合法授予者；没给 team 时为 null，表示无法判定）。
+    """
     src = sim.src()
     skills = src.get("skills") or {}
+    entries = _team_entries(query or {}, src.get("dictionary") or {})
+    granted = {}
+    if entries is not None:
+        from .lineup import hero_candidates
+        granted, _all_skills = hero_candidates(
+            src, [{"p": entry["slot"], "r": entry["race_id"]} for entry in entries])
     ids = []
     for pet in (src.get("dictionary") or {}).values():
         if not (pet.get("orgName") or "").startswith("[灵初]"):
@@ -186,8 +677,87 @@ def _hero_skills(sim):
     out = []
     for sid in sorted(ids):
         item = skills.get(str(sid)) or {}
-        out.append({"id": sid, "name": item.get("name") or "未知", "desc": item.get("desc") or ""})
+        row = {"id": sid, "name": item.get("name") or "未知", "desc": item.get("desc") or ""}
+        if entries is not None:
+            # 旧调用（不带 team）保持原有字段，只有给了上阵主体才附资格信息（P03）
+            row.update({"granted_by": list(granted.get(sid) or []), "qualified": sid in granted})
+        out.append(row)
     return {"skills": out}
+
+
+def _hero_candidates_for(sim, query):
+    """当前上阵的**合法英雄技候选**（P03 唯一权威口径）：按 `lineup.hero_candidates` 从整个图鉴算。
+
+    前端以前只从 `/api/catalog`（只列 `[灵初]` 记录）推算候选，非灵初授予者
+    （例如 `[神运]苍鹰掠空·阿瑞斯` 5972 授予的 305972）看不到，于是把合法原值误标成「原值无资格」
+    （浏览器验收第 4 条）。这里按与后端校验**同一套规则**给出候选与授予者。
+
+    入参二选一：
+    - `code=<阵型代码>`：PVP 我方按代码解出的站位算（与 `pvp_input` 的校验同源）；
+    - `formation=<JSON>`：试用按请求里的 `formation.ps` 算。
+    返回 `{"list": [{"id", "name", "desc", "granters": [{"slot", "name"}]}],
+          "unqualified": [{"id", "name", "granters"}]}`。
+    """
+    from .lineup import hero_candidates
+
+    src = sim.src()
+    skills = src.get("skills") or {}
+    dictionary = src.get("dictionary") or {}
+    code = _first(query, "code")
+    entries = []
+    if code:
+        decoded = decode(code)
+        entries = [{"p": e["p"], "r": e["r"]} for e in decoded.get("ps") or []
+                   if isinstance(e.get("p"), int) and isinstance(e.get("r"), int)]
+    else:
+        formation = _json_arg(query, "formation", "formation")
+        if not isinstance(formation, dict):
+            raise WebDataError("请给 code（PVP 阵型代码）或 formation（试用阵容 JSON）之一")
+        entries = [{"p": e["p"], "r": e["r"]} for e in formation.get("ps") or []
+                   if isinstance(e, dict) and isinstance(e.get("p"), int) and isinstance(e.get("r"), int)]
+
+    def skill_row(sid, where):
+        item = skills.get(str(sid)) or {}
+        return {"id": int(sid), "name": item.get("name") or "未知", "desc": item.get("desc") or "",
+                "granters": [{"slot": slot, "name": name} for slot, name in sorted(where)]}
+
+    granted, all_skills = hero_candidates(src, entries)
+    out = []
+    for sid, where in sorted(granted.items()):
+        out.append(skill_row(sid, _granter_slots(src, entries, sid, dictionary) or []))
+    unqualified = []
+    for sid, names in sorted(all_skills.items()):
+        if sid in granted:
+            continue
+        item = skills.get(str(sid)) or {}
+        unqualified.append({"id": int(sid), "name": item.get("name") or "未知",
+                            "holders": list(names)})
+    return {"list": out, "unqualified": unqualified,
+            "note": "候选按 lineup.hero_candidates 从整个图鉴判定（不限 [灵初] 记录）"}
+
+
+def _granter_slots(src, entries, sid, dictionary):
+    """某个合法英雄技的授予者（格号 + 名称），与 `hero_candidates` 的判定一致。"""
+    from .jobs import hero_grantor
+    from .lineup import _base_of, _pet_of
+
+    out = []
+    for entry in entries:
+        race = entry.get("r")
+        pet = _pet_of(src, race)
+        base_pet = _pet_of(src, _base_of(src, race))
+        try:
+            skill = int(pet.get("heroSkillNo") or base_pet.get("heroSkillNo") or 0)
+        except (TypeError, ValueError):
+            skill = 0
+        if skill != int(sid):
+            continue
+        job = pet.get("job") or base_pet.get("job")
+        ok, _why = hero_grantor(job, skill, src.get("job_types"))
+        if ok:
+            name = pet.get("orgName") or base_pet.get("orgName") or str(race)
+            out.append((entry.get("p", -1), name))
+    return out
 
 
 def _element_skills(sim):
@@ -204,45 +774,722 @@ def _element_skills(sim):
     return {"skills": out}
 
 
-def _summon(sim, owner):
-    """该本体允许的契约精灵（读召唤表）。"""
+def _summoners(sim, src):
+    """召唤表（SummonConfig 正系数，皮肤归本体）→ {主人本体(int): {契约本体(int): 系数}}。
+
+    优先用 `src["summon_coeffs"]`（Lead 接线），缺失时退回 SimContext.atlas()；
+    两种来源的键都可能是字符串（合成数据常见），统一转成 int，避免契约列表里 raceId 变字符串。
+    """
+    atlas = src.get("summon_coeffs")
+    if not (isinstance(atlas, dict) and atlas.get("summoners") is not None):
+        atlas = sim.atlas()
+    out = {}
+    for owner, row in (atlas.get("summoners") or {}).items():
+        try:
+            owner_id = int(owner)
+        except (TypeError, ValueError):
+            continue
+        bucket = out.setdefault(owner_id, {})
+        for contract, coeff in (row or {}).items():
+            try:
+                bucket[int(contract)] = coeff
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _summoner_rank_of(src, race_base, summoners):
+    """召唤师资格（P10）：0=官方神召唤师且有正系数召唤关系，1=其他有官方召唤关系的主体，None=无。"""
+    from . import jobs
+    if race_base not in summoners:
+        return None
+    job = ((src.get("dictionary") or {}).get(str(race_base)) or {}).get("job")
+    return 0 if jobs.summoner_rank(job, src.get("job_types")) == 0 else 1
+
+
+def _team_entries(query, dictionary):
+    """`team` 参数 → [{"slot", "race_id"}]（按格号升序）；没有给时返回 None。
+
+    接受 [{"p": 0, "r": 6982}, …]、[6982, 7577]（按下标当格号）或 {"ps": […]}/{"units": […]}
+    三种写法；格号与 raceId 不合法时报中文 400。
+    """
+    raw = _json_arg(query, "team", "team")
+    if raw is None or str(raw).strip() in ("0", "1"):
+        return None                                     # 只给了阵营号时没有上阵主体列表
+    if isinstance(raw, dict):
+        raw = raw.get("ps") if raw.get("ps") is not None else raw.get("units")
+    if not isinstance(raw, list):
+        raise WebDataError("team 应为上阵主体数组（[{p, r}, …] 或 [raceId, …]）")
+    out = []
+    for index, item in enumerate(raw):
+        if isinstance(item, dict):
+            place = item.get("p", item.get("slot", index))
+            race = item.get("r", item.get("race_id"))
+        elif isinstance(item, bool) or not isinstance(item, (int, str)):
+            raise WebDataError("team 第 %d 项应为 {p, r} 或 raceId：%r" % (index + 1, item))
+        else:
+            place, race = index, item
+        try:
+            place, race = int(place), int(race)
+        except (TypeError, ValueError):
+            raise WebDataError("team 第 %d 项的格号与 raceId 应为整数：%r" % (index + 1, item))
+        if not 0 <= place <= 8:
+            raise WebDataError("team 第 %d 项的格号应在 0–8：%d" % (index + 1, place))
+        if str(race) not in dictionary:
+            raise WebDataError("team 第 %d 项的 raceId %s 不在图鉴" % (index + 1, race))
+        out.append({"slot": place, "race_id": race})
+    out.sort(key=lambda row: row["slot"])
+    return out
+
+
+def _default_owner(sim, src, query, contract):
+    """建议主人（P10）：契约精灵由 `contract` 给出，主人只从 `team`（本方上阵主体）里选。
+
+    只认官方召唤关系（SummonConfig 正系数，皮肤归本体）；官方神召唤师优先，其余按格号稳定排序。
+    无法判断（缺 contract 或 team、上阵主体里没有合法关系）时返回 (None, 中文原因)。
+    """
+    dictionary = src.get("dictionary") or {}
+    contract_id = _int_arg(query, "contract", "contract（契约精灵 raceId）")
+    if contract_id is None:
+        return None, "未提供 contract（契约精灵 raceId）或 team（本方上阵主体及格号），无法给出建议主人"
+    if str(contract_id) not in dictionary:
+        raise NotFound("图鉴里没有 raceId %s" % contract_id)
+    entries = _team_entries(query, dictionary)
+    if entries is None:
+        return None, "未提供 team（本方上阵主体及格号），无法按格号给出建议主人"
+    summoners = _summoners(sim, src)
+    contract_base = base_race(contract_id, dictionary)
+    candidates = []
+    for entry in entries:
+        owner_base = base_race(entry["race_id"], dictionary)
+        if contract_base not in (summoners.get(owner_base) or {}):
+            continue
+        rank = _summoner_rank_of(src, owner_base, summoners)
+        candidates.append({"race_id": entry["race_id"], "base_race_id": owner_base, "slot": entry["slot"],
+                           "rank": 1 if rank is None else rank,
+                           "name": (dictionary.get(str(owner_base)) or {}).get("orgName") or ""})
+    if not candidates:
+        return None, "上阵主体里没有能召唤 raceId %s（本体 %s）的官方召唤关系" % (contract_id, contract_base)
+    candidates.sort(key=lambda row: (row["rank"], row["slot"], row["base_race_id"]))
+    return candidates[0], None
+
+
+def _summon(sim, owner, query=None):
+    """该本体允许的契约精灵（读召唤表）；并给出召唤师资格与建议主人（P10）。
+
+    `contract`/`team` 是可选参数，只影响 `default_owner`；不传时旧调用行为不变。
+    """
     src = sim.src()
     try:
         owner_id = int(owner)
     except (TypeError, ValueError):
         raise WebDataError("owner 应为 raceId 整数：%s" % owner)
-    from aoqi_client.summon import base_race
-    owner_id = base_race(owner_id, src.get("dictionary") or {})
     dictionary = src.get("dictionary") or {}
-    row = (sim.atlas().get("summoners") or {}).get(owner_id) or {}
+    if str(owner_id) not in dictionary:
+        raise NotFound("图鉴里没有 raceId %s" % owner_id)
+    owner_base = base_race(owner_id, dictionary)
+    summoners = _summoners(sim, src)
+    row = summoners.get(owner_base) or {}
     contracts = []
     for race, coeff in sorted(row.items()):
         pet = dictionary.get(str(race)) or {}
         contracts.append({"race_id": race, "name": pet.get("orgName") or "", "coeff": coeff})
-    return {"owner": owner_id, "contracts": contracts}
+    default_owner, reason = _default_owner(sim, src, query or {}, owner_id)
+    return {"owner": owner_base, "contracts": contracts,
+            "summoner_rank": _summoner_rank_of(src, owner_base, summoners),
+            "default_owner": default_owner, "reason": reason}
 
 
-def _unit_preview(sim, race):
-    """模板 5 面板与自动装配的养成插件（布阵器设置面板用）；没有模板 5 → 404。"""
+# 技能展示：普攻、超杀、天命之外的专属技能字段（图鉴记录里的非 0 技能号）
+EXTRA_SKILL_FIELDS = (("psychicsSkillNo", "通灵技"), ("heroSkillNo", "英雄技"),
+                      ("dragonJobSkillNo", "龙尊技"), ("transformSkillNo", "变身技"),
+                      ("ultSuperSkillNo", "超杀强化技"), ("yuanLiSkillNo", "元力技"),
+                      ("largeSkillNo", "大型技能"))
+SCHEME_SOURCES = ("stargod", "astrolabe", "badge", "sacred")
+
+
+def _skill_modeled(src, skill_id):
+    """技能是否已建模的保守判定：技能要出现在官方技能分类表 SkillDescConfigXML 里。"""
+    table = src.get("skill_class")
+    if not table:
+        return False, "官方技能分类表 SkillDescConfigXML 不可用，无法判定技能 %s 是否已建模" % skill_id
+    if str(skill_id) not in table and skill_id not in table:
+        return False, "技能 %s 不在官方技能分类表里，按未建模处理" % skill_id
+    return True, None
+
+
+def _skill_row(src, skill_id, unknown, where, text_key="desc"):
+    item = (src.get("skills") or {}).get(str(skill_id)) or {}
+    modeled, reason = _skill_modeled(src, skill_id)
+    if reason:
+        unknown[where] = reason
+    row = {"id": skill_id, "name": item.get("name") or None, text_key: item.get("desc") or "",
+           "modeled": modeled}
+    return row
+
+
+def _skills(src, pet, unknown):
+    """普攻/超杀/天命与已具备的专属技能；取不到或未建模都在 unknown 里写明原因。"""
+    out = {}
+    for key, field, label in (("normal", "norSkillNo", "普攻"), ("super", "ultSkillNo", "超杀")):
+        skill_id = _skill_no(pet, field)
+        if skill_id is None:
+            out[key] = None
+            unknown["skills.%s" % key] = "图鉴记录没有%s技能号" % label
+            continue
+        out[key] = _skill_row(src, skill_id, unknown, "skills.%s.modeled" % key)
+    legend_id = _skill_no(pet, "legendSkillNo")
+    if legend_id is None:
+        out["legend"] = None
+        unknown["skills.legend"] = "图鉴记录没有天命技号"
+    else:
+        out["legend"] = _skill_row(src, legend_id, unknown, "skills.legend.modeled", text_key="text")
+    extras = []
+    for field, kind in EXTRA_SKILL_FIELDS:
+        skill_id = _skill_no(pet, field)
+        if skill_id is None:
+            continue
+        row = _skill_row(src, skill_id, unknown, "skills.%s.modeled" % field)
+        row["kind"] = kind
+        extras.append(row)
+    out["extras"] = extras
+    return out
+
+
+def _catalog_index(items):
+    """养成条目清单 → {插件 ID: 条目}，用于装备区判定 modeled/plugin。"""
+    return {("%s:%s" % (item["source"], item["name"])): item for item in items}
+
+
+def _equipment(src, codes, catalog_items, unknown):
+    """当前生效编码 → 结构化装备（星神/星轮/元魂/源兽神觉）；解码失败只记原因，不抛。"""
+    from aoqi_client.progression import decode_astrolabe, decode_badge, decode_stargod
+    from . import scheme as scheme_mod
+    cfg = src.get("cfg")
+    index = _catalog_index(catalog_items or [])
+
+    def mark(entry, pid):
+        item = index.get(pid)
+        if item is None:
+            entry["modeled"] = False
+            entry["plugin"] = None
+            unknown["equipment.%s" % pid] = "养成条目清单里没有 %s（配置与清单不一致）" % pid
+            return
+        entry["modeled"] = bool(item["category"] == "战斗效果" and item["plugin"])
+        entry["plugin"] = item["plugin"]
+
+    def decode(kind, fn, code):
+        if not code:
+            return []
+        try:
+            items, _warnings = fn(code, cfg)
+            return items
+        except Exception as e:                      # noqa: BLE001 - 配置残缺时按空处理并记原因
+            unknown["equipment.%s" % kind] = "%s编码无法解析：%s" % (kind, e)
+            return []
+
+    out = {"stargod": [], "astrolabe": [], "badge": [], "sacred": None}
+    from .stargod_color import color_of
+    for item in decode("stargod", decode_stargod, codes.get("stargod")):
+        entry = {"id": item["id"], "name": item.get("name") or "", "level": item.get("level"),
+                 "star_id": item.get("star_id"), "active": item.get("active"),
+                 "effect": item.get("effect") or "",
+                 "color": color_of(item["id"], item.get("name"))}
+        mark(entry, "星神:%s" % entry["name"])
+        out["stargod"].append(entry)
+    astrolabe_cfg = getattr(cfg, "astrolabe", None) or {}
+    for item in decode("astrolabe", decode_astrolabe, codes.get("astrolabe")):
+        conf = astrolabe_cfg.get(item["id"]) or astrolabe_cfg.get(str(item["id"])) or {}
+        kind = item.get("kind") or conf.get("kind") or "星灵"
+        entry = {"id": item["id"], "name": item.get("name") or conf.get("name") or "",
+                 "position": ASTROLABE_POSITIONS.get(kind, kind), "lit": bool(item.get("lit")),
+                 "twinkle": bool(item.get("twinkle")),
+                 "effect": item.get("effect") or conf.get("basic") or ""}
+        mark(entry, "星灵:%s" % entry["name"])
+        out["astrolabe"].append(entry)
+    for item in decode("badge", decode_badge, codes.get("badge")):
+        exclusive = item.get("category") == "专属元魂"
+        entry = {"id": item["id"], "name": item.get("name") or "",
+                 "kind": "专属" if exclusive else "通用", "level": item.get("level"),
+                 "exclusive_active": bool(item.get("active")) if exclusive else None,
+                 "effect": item.get("effect") or ""}
+        mark(entry, "元魂:%s" % entry["name"])
+        out["badge"].append(entry)
+    head = codes.get("sacred")
+    if head:
+        parts = str(head).split("#")
+        star_level = stage_level = None
+        if len(parts) == 3:
+            stars = (src.get("star_plans") or {}).get(parts[1]) or {}
+            stages = (src.get("stage_plans") or {}).get(parts[2]) or {}
+            star_level = max(int(x) for x in stars) if stars else None
+            stage_level = max(int(x) for x in stages) if stages else None
+        else:
+            unknown["equipment.sacred"] = "源兽神觉编码 %r 不是「源兽ID#星级方案#阶级方案」" % head
+        out["sacred"] = {"id": head, "name": None, "star_level": star_level, "stage_level": stage_level}
+        unknown["equipment.sacred.name"] = "源兽神觉配置只有方案编号与星级/阶数，没有源兽名称表"
+    return out
+
+
+def _merge_scheme(base, top):
+    """两个方案叠加：`top` 里显式给出的来源替换 `base` 的对应来源（None 表示沿用）。"""
+    if base is None:
+        return top
+    if top is None:
+        return base
+    out = dict(base)
+    for key in SCHEME_SOURCES:
+        if top.get(key) is not None:
+            out[key] = top[key]
+    return out
+
+
+def _preview_scheme(src, race_id, query, extras_item):
+    """预览请求里的养成方案：`progression`（覆盖编码或方案结构）+ `scheme`（序号或方案）。
+
+    返回 (生效方案或 None, 是否真的带了方案)；方案不合法时抛 LineupError（中文逐条原因）。
+    """
+    from . import scheme as scheme_mod
+    cfg = src.get("cfg")
+    scheme_value = None
+    raw_scheme = _first(query, "scheme")
+    if raw_scheme is not None and str(raw_scheme).strip() != "":
+        text = str(raw_scheme).strip()
+        if text.isdigit():
+            index = int(text)
+            if not 0 <= index < scheme_mod.SCHEME_COUNT:
+                raise WebDataError("scheme 应为 0–%d 的方案序号：%s"
+                                   % (scheme_mod.SCHEME_COUNT - 1, raw_scheme))
+            extras_item["schemes"] = scheme_mod.normalize_schemes(extras_item.get("schemes"))
+            extras_item["scheme"] = index
+        else:
+            scheme_value = _json_arg({"scheme": raw_scheme}, "scheme")
+    progression = _json_arg(query, "progression", "progression")
+    if progression is not None and not isinstance(progression, dict):
+        raise WebDataError("progression 应为对象：养成方案结构或养成编码")
+    if isinstance(scheme_value, list):
+        extras_item["schemes"] = scheme_mod.normalize_schemes(scheme_value)
+        extras_item.setdefault("scheme", 0)
+    elif isinstance(scheme_value, dict):
+        extras_item["schemes"] = scheme_mod.normalize_schemes([scheme_value])
+        extras_item.setdefault("scheme", 0)
+    if not extras_item.get("schemes") and progression is None:
+        return None, False
+    schemes = scheme_mod.normalize_schemes(extras_item.get("schemes"))
+    index = scheme_mod.active_index(extras_item)
+    if not 0 <= index < scheme_mod.SCHEME_COUNT:
+        raise WebDataError("scheme 应为 0–%d 的方案序号" % (scheme_mod.SCHEME_COUNT - 1))
+    base = None
+    if progression is not None:
+        values = [value for value in progression.values() if value is not None]
+        if values and all(isinstance(value, str) for value in values):
+            # 「覆盖编码」：只替换给了非空编码的来源，空字符串表示沿用基础来源（模板 5／背包）。
+            # 要显式卸空某个来源，请用结构化方案里的空数组（schemes[].stargod = []）。
+            base = scheme_mod.scheme_from_codes(src, race_id, progression, cfg)
+        else:
+            base = scheme_mod.normalize_scheme(progression)
+    merged = _merge_scheme(base, schemes[index])
+    errors = scheme_mod.validate_scheme(merged, src, race_id, cfg)
+    if errors:
+        raise LineupError("养成方案不合法", errors)
+    schemes[index] = merged
+    extras_item["schemes"] = schemes
+    extras_item["scheme"] = index
+    return merged, any(merged.get(key) is not None for key in SCHEME_SOURCES)
+
+
+
+def _preview_extras(extras_arg, key, name):
+    """预览的 extras：既接受单个单位的 extras（Lead v2），也接受按格号键控的写法（旧契约）。"""
+    if extras_arg is None:
+        return {}
+    if not isinstance(extras_arg, dict):
+        raise WebDataError("extras 应为对象（单个单位的 extras 或 {p0/a0: extras}）")
+    if extras_arg and all(isinstance(k, str) and EXTRA_KEY.match(k) for k in extras_arg):
+        extras, errors = _checked_extras(extras_arg, name)
+    else:
+        extras, errors = _checked_extras({key: extras_arg}, name)
+    if errors:
+        raise LineupError("单位 extras 不合法", errors)
+    return extras
+
+
+def _side_units(src, side, team, plugins):
+    """调用统一的单位构建入口：优先 `lineup.side_build`（4 元组，info 按 uid 为键）。
+
+    `side_build` 是 P06/P08 的统一有效值入口；它不在时退回旧 `lineup.side_units`（3 元组），
+    此时 info 为空 dict，由本模块的过渡实现给出 overridden/panel_source。
+    """
+    from . import lineup
+    builder = getattr(lineup, "side_build", None) or getattr(lineup, "side_units")
+    params = _signature_params(builder)
+    kwargs = {"plugins": plugins} if ("plugins" in params or
+                                      any(p.kind == inspect.Parameter.VAR_KEYWORD
+                                          for p in params.values())) else {}
+    result = builder(src, side, team, **kwargs)
+    if isinstance(result, tuple) and len(result) >= 4:
+        return result[0], result[1], result[2], result[3] or {}
+    return result[0], result[1], result[2], {}
+
+
+def _preview_fallback(src, plugins, unit, codes, item, unknown):
+    """`lineup.side_units` 尚未返回 info 时的过渡实现（Lead 接线后不再走这里）。"""
+    from .progression_plugins import progression_items
+    items, unmodeled, warnings = progression_items(codes, src.get("cfg"), plugins)
+    ids = [x.get("id") if isinstance(x, dict) else x for x in items]
+    panel = dict(unit.get("panel") or {})
+    overridden = dict(panel)
+    for key, value in (item.get("panel_override") or {}).items():
+        if value is not None:
+            overridden[key] = value
+    return {"panel": panel, "overridden": overridden, "plugins": ids, "unmodeled": unmodeled,
+            "warnings": list(warnings)}
+
+
+def _preview_pvp_instance(sim, src, race_id, base_race_id, explicit, where):
+    """PVP 预览：解析这次预览要用**哪一个背包实例**（与运行同一套选择规则）。
+
+    - 显式 `instance_id`：必须属于该本体（沿 `groupRaceId` 归一），否则报中文错误；
+    - 不显式给：按 `formation_code.pets_by_base` 的既有规则取**战斗力最高**的实例，
+      也就是 `from_formation` 在同样请求下会选中的那一只，保证预览与运行同源。
+    返回 (实例记录 或 None, 中文说明 或 None)；背包读不到时返回 (None, 原因)。
+    """
+    from aoqi_client.formation_code import pets_by_base, race_info
+
+    info = race_info(src.get("dictionary") or {})
+    try:
+        pets = list((_roster_file(sim) or {}).get("pets") or [])
+    except (NotFound, WebDataError) as e:
+        return None, "%s：%s" % (where, e)
+    by_base = pets_by_base(pets, info)
+    if explicit is not None:
+        chosen = [p for p in pets if p.get("instance_id") == explicit]
+        if not chosen:
+            raise WebDataError("%s：背包里没有实例 %s" % (where, explicit))
+        if int(base_race_id) not in [_base_of_race(info, p.get("race_id")) for p in chosen]:
+            raise WebDataError("%s：背包里实例 %s 的本体不是 %s（PVP 实例必须属于该本体）"
+                               % (where, explicit, base_race_id))
+        return chosen[0], None
+    group = by_base.get(int(base_race_id)) or []
+    if not group:
+        return None, "%s：背包里没有本体 %s 的实例，无法按背包预览（PVP 预览必须用真实背包实例）" % (where, base_race_id)
+    return max(group, key=lambda p: p.get("power") or 0), None
+
+
+def _base_of_race(info, race_id):
+    item = info.get(race_id) or {}
+    return item.get("base") or race_id
+
+
+def _preview_opponent_unit(sim, src, race_id, explicit_uid, payload, plugins, query=None):
+    """按**对手抓包重建的单位**预览（PVP 右阵）：与 `/api/simulate` 的敌方同一套 `lineup_from_opponent`。
+
+    以前 PVP 分支不区分 `team`，右阵也去背包找实例，于是 `GET /api/unit-preview?team=1&scene=排位赛`
+    报 404「实例 xxx 没有被构建出来」，首页右阵的「全阵速度」有 4/6 只算不出来（先手不可信）。
+    返回 (unit, codes, info, warnings)；没有对手消息或该单位不在其中时报中文原因。
+    """
+    from . import lineup as lineup_mod
+
+    # 注意：查询串里的 `uid` 是**对手 UID**（用于取对手消息），不是单位 id；
+    # 要指定具体单位用 `instance_id`（与左阵同一参数名）。
+    opponent = _opponent_of(sim, payload, query)
+    if opponent is None:
+        return None, {}, {}, ["右阵预览需要对手抓包：请带 ?pcap=<文件名>&uid=<对手UID>（先从抓包导入对手）"]
+    _formation, units, progressions, _extra, warnings = lineup_mod.lineup_from_opponent(src, opponent)
+    wanted = int(race_id)
+    picked = [u for u in units if u.get("race_id") == wanted
+              and (explicit_uid is None or u.get("fighter_id") == explicit_uid)]
+    if not picked:
+        return None, {}, {}, list(warnings) + ["右阵预览：对手阵容里没有 raceId %s 的单位" % race_id]
+    unit = picked[0]
+    codes = (progressions or {}).get(unit["uid"]) or {}
+    info = {"panel": unit.get("panel"), "overridden": unit.get("panel"),
+            "panel_source": {}, "override": {}, "scheme_used": None, "unmodeled": [],
+            "warnings": list(warnings)}
+    return unit, codes, info, list(warnings)
+
+
+def _preview_pvp_unit(sim, src, race_id, base_race_id, explicit, key, item, team, slot, plugins):
+    """按**真实背包实例**预览（PVP）：与 `/api/simulate` 共用 `from_formation` 的同一条链路。
+
+    返回 (unit, codes, info, warnings)。实例不存在/不在某个本体时由调用方转成错误或空态。
+    """
+    from aoqi_client.formation_code import encode, pets_by_base, race_info
+
+    from . import lineup as lineup_mod
+    from .inputs import from_formation
+    from .model import uid_of
+
+    pet, reason = _preview_pvp_instance(sim, src, race_id, base_race_id, explicit, "PVP 预览")
+    if pet is None:
+        return None, {}, {}, [reason]
+    extras = {pet["instance_id"]: item}
+    code = encode({"v": 0, "sc": {}, "ps": [{"p": slot, "r": race_id}]})
+    lineup = {"version": 1, "units": [], "hero": None, "sources": {"kind": "preview"}}
+    panel_info = {}
+    inp, warnings = from_formation(src, code, _roster_file(sim), lineup, {int(base_race_id): pet["instance_id"]},
+                                   scene=None, entry_ids=set(), handler_races=(), plugins=plugins,
+                                   extras=extras, panel_info=panel_info)
+    found = [u for u in inp["units"] if u.get("uid") == uid_of(0, pet["instance_id"])]
+    if not found:
+        return None, {}, {}, list(warnings) + ["PVP 预览：实例 %s 没有被构建出来" % pet["instance_id"]]
+    unit = found[0]
+    detail = panel_info.get(pet["instance_id"]) or {}
+    codes = detail.get("codes") or {}
+    info = {"panel": detail.get("panel"), "overridden": unit.get("panel"),
+            "panel_source": detail.get("panel_source") or {}, "override": detail.get("override") or {},
+            "scheme_used": detail.get("scheme_used"), "unmodeled": [], "warnings": []}
+    return unit, codes, info, list(warnings)
+
+
+def _opponent_of(sim, payload, query=None):
+    """从预览请求里取出对手消息（与 `/api/simulate` 同一个 `_opponent_messages` 口径）。
+
+    右阵预览是 GET，所以对手参数既可以从请求体的 `right.pvp` 取，也可以从查询串
+    （`pcap`/`uid`/`port`）取——前端右阵卡片走后者。
+    """
+    pcap = uid = port = None
+    right = payload.get("right") if isinstance(payload, dict) else None
+    right_pvp = (right or {}).get("pvp") if isinstance(right, dict) else None
+    if isinstance(right_pvp, dict):
+        pcap, uid, port = right_pvp.get("pcap"), right_pvp.get("uid"), right_pvp.get("port")
+    if not isinstance(pcap, str) or not pcap:
+        pcap = _first(query or {}, "pcap")
+    if isinstance(uid, bool) or not isinstance(uid, int):
+        uid = _int_arg(query or {}, "uid", "uid")
+    if port is None:
+        port = _int_arg(query or {}, "port", "port")
+    if not isinstance(pcap, str) or not pcap or isinstance(uid, bool) or not isinstance(uid, int):
+        return None
+    found = _opponent_messages(sim, pcap, port)
+    return found.get(uid)
+
+
+def _unit_preview(sim, query, race, payload=None):
+    """单位预览：模板 5／背包面板 + 当前养成方案 + 手工覆盖 + 插件（布阵器与精灵设置页用）。
+
+    旧调用（只传 race_id）行为不变：模板 5 面板 + 自动装配的养成插件，没有模板 5 → 404。
+    新参数：team/slot/role/base_race_id/scene/extras/scheme/progression；与 /api/simulate
+    共用同一条构建链路（`lineup.side_units`）。`role=link` 只是回显：关联单位的养成与面板
+    和主精灵一致，只有与主人的关系与书灵生命加成不同，单独预览时按主精灵位置计算。
+    """
+    from . import jobs as jobs_mod
+    from . import progression_catalog
+    from . import scheme as scheme_mod
+    from .sources import template_panel
     src = sim.src()
+    plugins = sim.plugins()
+    cfg = src.get("cfg")
+    dictionary = src.get("dictionary") or {}
     try:
         race_id = int(race)
     except (TypeError, ValueError):
         raise WebDataError("race_id 应为 raceId 整数：%s" % race)
+    if str(race_id) not in dictionary:
+        raise NotFound("图鉴里没有 raceId %s" % race_id)
+    team = _int_arg(query, "team", "team（0 左阵 / 1 右阵）", 0, 1)
+    team = 0 if team is None else team
+    slot = _int_arg(query, "slot", "slot", 0, 8)
+    slot = 0 if slot is None else slot
+    role = None
+    raw_role = _first(query, "role")
+    if raw_role not in (None, ""):
+        role = ROLE_ALIASES.get(str(raw_role))
+        if role is None:
+            raise WebDataError("role 只能是 main/link（或 主/契约/召唤/神使）：%s" % raw_role)
+    scene = None
+    raw_scene = _first(query, "scene")
+    if raw_scene not in (None, ""):
+        scene = str(raw_scene)
+        known = [item["name"] for item in _scene_list(sim).get("scenes") or []]
+        if scene not in known:
+            raise WebDataError("未知场景：%s（可用：%s）" % (scene, "、".join(known)))
+    key = "p%d" % slot
+    extras = _preview_extras(_json_arg(query, "extras", "extras"), key, SIDE_NAMES[team])
+    item = dict(extras.get(key) or {})
+    given_scheme = False
+    if ("schemes" in item or "scheme" in item or _first(query, "progression")
+            or _first(query, "scheme")):
+        _merged, given_scheme = _preview_scheme(src, race_id, query, item)
+    if item:
+        extras[key] = item
+    pet = dictionary.get(str(race_id)) or {}
+    base_race_id = _int_arg(query, "base_race_id", "base_race_id")
+    if base_race_id is None:
+        base_race_id = int(pet.get("groupRaceId") or 0) or race_id
+    is_whiteboard = race_id == WHITEBOARD_RACE
+    is_pvp = scene in PVP_SCENES
+    explicit_instance = _int_arg(query, "instance_id", "instance_id")
+    template = None
+    pvp_unit = None
+    is_opponent_preview = False
+    warnings = []
+    used_instance_id = None
+    if is_pvp and not is_whiteboard and team == 1:
+        # PVP 右阵是抓包导入的对手：面板必须从对手记录重建（不能去背包找实例，那会 404）。
+        pvp_unit, codes, info, extra_warnings = _preview_opponent_unit(
+            sim, src, race_id, explicit_instance, payload, plugins, query)
+        if pvp_unit is None:
+            raise NotFound("；".join(extra_warnings) or "右阵预览无法构建单位")
+        unit_info = info
+        units = [pvp_unit]
+        progressions = {pvp_unit["uid"]: codes}
+        info = {pvp_unit["uid"]: info}
+        warnings = list(warnings) + extra_warnings
+        used_instance_id = pvp_unit.get("fighter_id")
+        is_opponent_preview = True
+        template = None
+    elif is_pvp and not is_whiteboard:
+        # PVP 我方：预览必须与运行同源——用**真实背包实例**（与运行同一套选择规则），
+        # 不能拿模板 5 面板冒充背包（Codex 验收 F03）。
+        pvp_unit, codes, info, extra_warnings = _preview_pvp_unit(
+            sim, src, race_id, base_race_id, explicit_instance, key, item, team, slot, plugins)
+        if pvp_unit is None:
+            raise NotFound("；".join(extra_warnings) or "PVP 预览无法构建单位")
+        unit_info = info
+        units = [pvp_unit]
+        progressions = {pvp_unit["uid"]: codes}
+        # `info` 在下面按 uid 取值，所以这里必须按同一种形状（uid → 明细）挂上去，
+        # 否则会退回过渡实现 `_preview_fallback` 并多出一条「尚未返回 info」的假警告。
+        info = {pvp_unit["uid"]: info}
+        warnings = list(warnings) + extra_warnings
+        used_instance_id = pvp_unit.get("fighter_id")
+        template = None
+    elif is_whiteboard:
+        if not isinstance(item.get("whiteboard"), dict):
+            # 既有行为：只传 race_id 的白板没有养成模板 5；给了 whiteboard 面板设置才能预览
+            raise NotFound("raceId %s 是白板精英，没有养成模板 5；请先提供 extras.whiteboard 面板设置" % race_id)
+    else:
+        template = template_panel(src, race_id, 5, wildcard_converted=False)
+        if template.get("panel") is None:
+            raise NotFound("raceId %s 没有养成模板 5：%s"
+                           % (race_id, "；".join(template.get("warnings") or [])))
+    if pvp_unit is None:
+        side = {"formation": {"ps": [{"p": slot, "r": race_id}]}, "extras": extras, "affix": 0,
+                "scene_plugins_off": [], "scene_plugins_add": [], "pvp": None}
+        units, progressions, warnings, info = _side_units(src, side, team, plugins)
+        warnings = list(warnings)
+    if not units:
+        raise NotFound("raceId %s 无法构建预览单位" % race_id)
+    unit = units[0]
+    codes = (progressions or {}).get(unit["uid"]) or {}
+    unknown = {}
+    unit_info = info.get(unit["uid"]) if isinstance(info, dict) else None
+    using_fallback = not isinstance(unit_info, dict)
+    if using_fallback:
+        unit_info = _preview_fallback(src, plugins, unit, codes, item, unknown)
+        warnings = list(warnings) + ["lineup.side_build 尚未返回该单位的 info（Lead 接线中）："
+                                     "overridden/panel_source 由本模块按面板与覆盖推算"]
+    info_panel = unit_info.get("panel")
+    info_overridden = unit_info.get("overridden")
+    # panel 保持旧口径：基础来源的面板，不含当前养成方案与手工覆盖。
+    # PVP 的基础来源是**真实背包实例**（unit.panel 已含 server 面板），试用是模板 5（panel=None）。
+    if is_whiteboard or is_pvp:
+        base_panel = dict(info_panel) if isinstance(info_panel, dict) else dict(unit.get("panel") or {})
+    elif template is not None and isinstance(template.get("panel"), dict):
+        base_panel = dict(template["panel"])
+    else:
+        base_panel = dict(unit.get("panel") or {})
+    if isinstance(info_overridden, dict):
+        overridden = dict(info_overridden)                 # lineup 统一链路给出的最终面板
+    elif isinstance(info_panel, dict):
+        overridden = dict(info_panel)
+    else:
+        overridden = dict(unit.get("panel") or base_panel)
+        if item.get("panel_override"):
+            warnings = list(warnings) + ["lineup 没有返回覆盖后的面板（面板为空），本次预览按基础面板显示"]
+    override = unit_info.get("override") if isinstance(unit_info.get("override"), dict) else {}
+    if not override:
+        override = item.get("panel_override") or {}
+    scheme_used = unit_info.get("scheme_used")
+    if scheme_used is None and using_fallback and given_scheme and item.get("schemes"):
+        # 过渡实现拿不到 lineup 的 scheme_used：按请求里给的方案判断主来源
+        scheme_used = item["schemes"][scheme_mod.active_index(item)]
+    base_label = "对手抓包" if is_opponent_preview else ("背包" if is_pvp else "模板5")
+    if override:
+        panel_source = "手工覆盖"
+    elif scheme_used:
+        panel_source = "当前养成方案"
+    else:
+        panel_source = base_label
+    override_sources = {}
+    for field in PANEL_KEYS:
+        if field in override:
+            override_sources[field] = "手工覆盖"
+        elif scheme_used and overridden.get(field) != base_panel.get(field):
+            override_sources[field] = "当前养成"
+        else:
+            override_sources[field] = "模板" if base_label == "模板5" else base_label
+    initial = unit.get("initial")
+    if initial is None:
+        from . import lineup as lineup_mod
+        lineup_mod.fill_initial(src, [unit], None)
+        initial = unit.get("initial")
+    if initial is None:
+        unknown["initial"] = "面板生命为 0，无法计算开战状态（白板请提供 whiteboard 面板设置）"
+    powers = _roster_powers(sim)
+    # 对手的战斗力/等级不能用我方背包记录冒充
+    roster_power = None if is_opponent_preview else ((powers or {}).get(base_race_id) if is_pvp else None)
+    level = codes.get("level")
+    if roster_power and roster_power.get("level") is not None:
+        level = roster_power["level"]
+    if level is None:
+        unknown["level"] = "养成编码里没有等级（白板没有养成模板）"
+    for field, label in (("power", "战斗力"), ("power_max", "极限战斗力")):
+        value = roster_power.get(field) if roster_power else None
+        if value is None:
+            if is_opponent_preview:
+                unknown[field] = "对手抓包记录里没有%s（不按我方背包或图鉴默认值冒充）" % label
+            elif not is_pvp:
+                unknown[field] = ("当前按模板 5 预览，没有真实%s记录（图鉴里的默认极限战斗力 100 不采用；"
+                                  "PVP 场景才会读背包导出）" % label)
+            else:
+                unknown[field] = "背包导出（output/roster.json）里没有该精灵的真实%s" % label
+    job_info = jobs_mod.pet_jobs(pet.get("job"), src.get("job_types"))
+    gifts = codes.get("gifts") or None
+    if gifts is None:
+        unknown["talent"] = "养成编码里没有天赋档位（只有模板 5 的编码带 gifts；白板没有模板）"
+    catalog_items = progression_catalog.catalog(cfg, plugins)
+    active_scheme = scheme_mod.scheme_from_codes(src, race_id, codes, cfg, empty_as_unloaded=True)
+    if all(active_scheme.get(key) is None for key in SCHEME_SOURCES) and given_scheme and item.get("schemes"):
+        active_scheme = item["schemes"][scheme_mod.active_index(item)]
+    # 已装配的养成插件（与 simulate 同一份清单）+ 手动增减插件；未建模名由装配阶段的同一函数给出
     from .progression_plugins import progression_items
-    from .sources import template_panel
-    template = template_panel(src, race_id, 5, wildcard_converted=False)
-    if template.get("panel") is None:
-        raise NotFound("raceId %s 没有养成模板 5" % race_id)
-    items, unmodeled, warnings = progression_items(template.get("codes"), src.get("cfg"), sim.plugins())
-    return {"race_id": race_id, "panel": template["panel"], "template_key": template["template_key"],
-            "plugins": [item.get("id") if isinstance(item, dict) else item for item in items],
-            "unmodeled": unmodeled, "warnings": warnings}
+    prog_items, prog_unmodeled, prog_warnings = progression_items(codes, cfg, plugins)
+    plugin_ids = [entry.get("id") if isinstance(entry, dict) else entry for entry in prog_items]
+    for pid in item.get("plugins") or []:
+        if pid not in plugin_ids:
+            plugin_ids.append(pid)
+    unmodeled = unit_info.get("unmodeled") or prog_unmodeled
+    warnings = list(warnings) + [w for w in prog_warnings if w not in warnings]
+    result = {"race_id": race_id, "team": team, "slot": slot, "role": role, "scene": scene,
+              "base_race_id": base_race_id, "instance_id": used_instance_id,
+              "panel": base_panel, "overridden": overridden, "panel_source": panel_source,
+              "override_sources": override_sources, "unknown_reasons": unknown,
+              "initial": ({"hp": initial.get("hp"), "max_hp": initial.get("max_hp"),
+                           "vigour": initial.get("vigour")} if initial else None),
+              "level": level, "power": (roster_power or {}).get("power"),
+              "power_max": (roster_power or {}).get("power_max"),
+              "talent": gifts, "gifts": gifts,
+              "name": pet.get("orgName") or "", "element": pet.get("attributes"),
+              "job": pet.get("job"), "attack": job_info["attack"], "base_job": job_info["base"],
+              "job_codes": job_info["codes"], "job_groups": job_info["groups"], "sex": pet.get("sex"),
+              "equipment": _equipment(src, codes, catalog_items, unknown),
+              "skills": _skills(src, pet, unknown),
+              "plugins": plugin_ids,
+              "unmodeled": unmodeled, "warnings": list(warnings),
+              "template_key": unit.get("trial_template") or template_key(race_id, dictionary),
+              "slots": {"stargod": scheme_mod.stargod_slots(src, race_id, cfg),
+                        "astrolabe": scheme_mod.astrolabe_slots(src, race_id, cfg),
+                        "badge": scheme_mod.badge_slots(src, race_id, cfg)},
+              "presets": scheme_mod.official_presets(src, race_id),
+              "scheme": active_scheme}
+    return result
 
 
 def _roster_file(sim):
     """读取背包导出原始 JSON；没有文件时提示先运行 roster_main.py。"""
-    path = os.path.join(sim.program_dir, "output", "roster.json")
+    path = os.path.join(sim.roster_dir, "output", "roster.json")
     if not os.path.isfile(path):
         raise NotFound("找不到背包导出，请先运行 roster_main.py 导出背包")
     try:
@@ -256,17 +1503,33 @@ def _roster_file(sim):
 
 
 def _roster(sim):
-    """背包精灵摘要（实例 ID、本体、名称、战斗力）。"""
+    """背包精灵摘要（实例 ID、种族、**本体**、名称、战斗力）。
+
+    `base_race_id` 由服务端按图鉴 `groupRaceId` 链算出（与 `_preview_pvp_instance`/`from_formation`
+    同一套 `race_info`）：背包多是皮肤（如 6986 逆时空·殛战神女 → 本体 6984），前端图鉴只有灵初本体，
+    自己归不了组，PVP 实例下拉会把皮肤实例漏掉（复验 R11）。官方资源读不到时不给该字段，前端按原 raceId。
+    """
+    pets_file = _roster_file(sim).get("pets") or []
+    info = {}
+    try:
+        from aoqi_client.formation_code import race_info
+
+        info = race_info(sim.src().get("dictionary") or {})
+    except Exception:                                    # 资源加载失败只影响归组，不影响背包列表
+        info = {}
     pets = []
-    for pet in _roster_file(sim).get("pets") or []:
-        pets.append({"instance_id": pet.get("instance_id"), "race_id": pet.get("race_id"),
-                     "name": pet.get("name"), "power_max": pet.get("power_max") or pet.get("power")})
+    for pet in pets_file:
+        row = {"instance_id": pet.get("instance_id"), "race_id": pet.get("race_id"),
+               "name": pet.get("name"), "power_max": pet.get("power_max") or pet.get("power")}
+        if info:
+            row["base_race_id"] = _base_of_race(info, pet.get("race_id"))
+        pets.append(row)
     return {"pets": pets}
 
 
 def _captures(sim):
     """capture/ 下的抓包文件，按修改时间倒序。"""
-    directory = os.path.join(sim.program_dir, "capture")
+    directory = os.path.join(sim.capture_dir, "capture")
     files = []
     if os.path.isdir(directory):
         for name in os.listdir(directory):
@@ -285,7 +1548,7 @@ def _opponent_messages(sim, name, port):
     """按接口规则定位并解析抓包里的对手消息，返回 {uid: 对手}。"""
     if not name or "/" in name or "\\" in name or not name.endswith(".pcapng"):
         raise WebDataError("抓包文件名不合法：%s" % name)
-    path = os.path.join(sim.program_dir, "capture", name)
+    path = os.path.join(sim.capture_dir, "capture", name)
     if not os.path.isfile(path):
         raise NotFound("找不到抓包：%s" % name)
     if port in (None, ""):
@@ -383,6 +1646,8 @@ def _simulate(sim, root, body):
         left, right = body.get("left"), body.get("right")
         if not isinstance(left, dict) or not isinstance(right, dict):
             raise WebDataError("精灵试用需要 left 与 right 两方阵容")
+        left = _checked_side(left, 0)               # 新增字段（extras/阵型加成/场景插件）先做结构与范围校验
+        right = _checked_side(right, 1)
         pairs = sim.summon_pairs()
         inp, warnings = trial_input(sim.src(), left, right, scene_name, sim.presets(), plugins,
                                     sim.handler_races(), pairs)
@@ -410,11 +1675,16 @@ def _simulate(sim, root, body):
 
 
 def _pvp_simulate(sim, body, scene_name, plugins):
-    """PVP：left.pvp = {code, instance_choice?}、right.pvp = {pcap, uid, port?}。"""
+    """PVP：left.pvp = {code, instance_choice?}、right.pvp = {pcap, uid, port?}。
+
+    P01：左阵的阵型加成、场景插件增删与单位 extras 一并传进 `pvp_input`（不传时行为与以前一致）；
+    右阵仍沿用抓包导入的加成，我方修改不影响敌方。校验在调用前完成，非法请求不会建运行目录。
+    """
     from .lineup import pvp_input
     left, right = body.get("left"), body.get("right")
     if not isinstance(left, dict) or not isinstance(right, dict):
         raise WebDataError("PVP 需要 left 与 right 两方阵容")
+    left = _checked_side(left, 0)
     left_pvp = left.get("pvp") if isinstance(left.get("pvp"), dict) else {}
     right_pvp = right.get("pvp") if isinstance(right.get("pvp"), dict) else {}
     code = left_pvp.get("code")
@@ -431,8 +1701,21 @@ def _pvp_simulate(sim, body, scene_name, plugins):
     opponent = found.get(uid)
     if opponent is None:
         raise NotFound("抓包中没有该对手：%s" % uid)
+    wanted = {"left_spec": left}
+    kwargs = _supported_kwargs(pvp_input, wanted)
+    if "left_spec" not in kwargs:
+        # 旧形态：按 left_extras + 三个兼容参数传；签名里没有的项会被丢掉并记警告
+        kwargs.update(_supported_kwargs(pvp_input, {
+            "left_extras": left.get("extras") or {}, "left_affix": left.get("affix", 0),
+            "left_scene_off": left.get("scene_plugins_off") or [],
+            "left_scene_add": left.get("scene_plugins_add") or []}))
     inp, warnings, formation = pvp_input(sim.src(), code, roster, opponent, scene_name, sim.presets(),
-                                         plugins, left_pvp.get("instance_choice"), sim.handler_races())
+                                         plugins, left_pvp.get("instance_choice"), sim.handler_races(),
+                                         **kwargs)
+    missing = [name for name in ("left_affix", "left_scene_off", "left_scene_add")
+               if name not in kwargs and "left_spec" not in kwargs]
+    if missing and (left.get("affix", 0) or left.get("scene_plugins_off") or left.get("scene_plugins_add")):
+        warnings.append("lineup.pvp_input 尚未支持 %s，本次左阵该项已忽略（接线中）" % "、".join(missing))
     return inp, warnings, formation
 
 
@@ -598,6 +1881,7 @@ def make_handler(root, web_dir, program_dir, sim=None):
         return sim
 
     def api(path, query):
+        flat = _flat_query(query)                    # 查询参数统一取第一个值，下游按字符串读
         if path == "/api/runs":
             return webdata.list_runs(root)
         if path == "/api/summary":
@@ -614,19 +1898,26 @@ def make_handler(root, web_dir, program_dir, sim=None):
             rel = param(query, "path")
             return webdata.load_replay(root, existing_dir(rel, True), program_dir)
         if path == "/api/catalog":
-            return _catalog(need_sim())
+            return _catalog(need_sim(), flat)
         if path == "/api/presets":
             return _scene_list(need_sim())
         if path == "/api/plugins":
             return _plugin_list(need_sim(), param(query, "kind"))
         if path == "/api/hero-skills":
-            return _hero_skills(need_sim())
+            return _hero_skills(need_sim(), flat)
+        if path == "/api/hero-candidates":
+            return _hero_candidates_for(need_sim(), flat)
         if path == "/api/element-skills":
             return _element_skills(need_sim())
         if path == "/api/summon":
-            return _summon(need_sim(), param(query, "owner"))
+            return _summon(need_sim(), param(query, "owner"), flat)
+        if path == "/api/carry":
+            return _carry(need_sim(), param(query, "owner"))
+        if path == "/api/progression":
+            return _progression(need_sim(), param(query, "race_id"))
         if path == "/api/unit-preview":
-            return _unit_preview(need_sim(), param(query, "race_id"))
+            # GET 没有请求体：右阵的对手参数从查询串取（pcap/uid/port）
+            return _unit_preview(need_sim(), flat, param(query, "race_id"), None)
         if path == "/api/roster":
             return _roster(need_sim())
         if path == "/api/captures":

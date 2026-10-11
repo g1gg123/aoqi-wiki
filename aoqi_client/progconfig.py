@@ -57,8 +57,10 @@ def parse_badge(root):
             if lv is not None:
                 levels[lv] = {"name": l.get("name") or "", "effect": l.get("effectDesc") or "",
                               "props": l.get("propsStr") or ""}
+        # materialStrToActivate：专属元魂的激活材料，同一精灵的几条专属元魂共用同一材料（官方归属依据）
         out[did] = {"name": s.get("name") or "", "type": _int(s.get("type")) or 0,
                     "effect": s.get("effectDesc") or "", "props": s.get("propsStr") or "",
+                    "material": s.get("materialStrToActivate") or "",
                     "levels": levels}
     return out
 
@@ -74,7 +76,13 @@ def parse_astrolabe(root):
             kind = "专属星灵" if s.get("exclusive") == "1" else "星灵"
         out[did] = {"name": s.get("name") or "", "kind": kind, "basic": s.get("basicBuff") or "",
                     "twinkle_desc": s.get("twinkleBuff") or "",
-                    "twinkle_props": s.get("twinkleProps") or ""}
+                    "twinkle_props": s.get("twinkleProps") or "",
+                    # 官方槽位类型原值与功能分类（allSigns 是攻击/防御/辅助/boss克星/专属，
+                    # 不是红色/金色分类；颜色在本轮缓存里没有直接字段，见 scheme.py 顶部说明）
+                    "located_type_id": _int(s.get("locatedTypeId")),
+                    "exclusive": s.get("exclusive") == "1",
+                    "all_signs": s.get("allSigns") or "",
+                    "battle_power": _int(s.get("battlePower"))}
     return out
 
 

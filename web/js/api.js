@@ -29,18 +29,37 @@ export async function postJSON(path, body) {
 
 const q = encodeURIComponent;
 
+// 对象 → 查询串（数组用逗号连接；null/undefined/空串跳过；对象值按 JSON 编码）
+function query(params) {
+  const parts = [];
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v === null || v === undefined || v === "") continue;
+    const text = Array.isArray(v) ? v.join(",") : (typeof v === "object" ? JSON.stringify(v) : String(v));
+    if (text === "") continue;
+    parts.push(q(k) + "=" + q(text));
+  }
+  return parts.length ? "?" + parts.join("&") : "";
+}
+
 export const api = {
   runs: () => getJSON("/api/runs"),
   summary: (run) => getJSON("/api/summary?run=" + q(run)),
   compare: (a, b) => getJSON("/api/compare?a=" + q(a) + "&b=" + q(b)),
   replay: (path) => getJSON("/api/replay?path=" + q(path)),
-  catalog: () => getJSON("/api/catalog"),
+  catalog: (params) => getJSON("/api/catalog" + query(params)),
   presets: () => getJSON("/api/presets"),
   plugins: (kind) => getJSON("/api/plugins?kind=" + q(kind)),
   heroSkills: () => getJSON("/api/hero-skills"),
+  // 当前上阵的合法英雄技候选（后端按 lineup.hero_candidates 从整个图鉴判定，不限 [灵初] 记录）
+  heroCandidates: (params) => getJSON("/api/hero-candidates" + query(params)),
   elementSkills: () => getJSON("/api/element-skills"),
   summon: (owner) => getJSON("/api/summon?owner=" + q(owner)),
-  unitPreview: (raceId) => getJSON("/api/unit-preview?race_id=" + q(raceId)),
+  carry: (owner) => getJSON("/api/carry?owner=" + q(owner)),
+  progression: (raceId, params) => getJSON("/api/progression" + query(Object.assign({ race_id: raceId }, params || {}))),
+  // 兼容旧调用 unitPreview(raceId)，也接受完整单位上下文对象（race_id/team/slot/role/base_race_id/progression/scheme/extras）
+  unitPreview: (params) => (params && typeof params === "object"
+    ? getJSON("/api/unit-preview" + query(params))
+    : getJSON("/api/unit-preview?race_id=" + q(params))),
   roster: () => getJSON("/api/roster"),
   captures: () => getJSON("/api/captures"),
   opponents: (pcap, port) => getJSON("/api/opponents?pcap=" + q(pcap) + (port ? "&port=" + q(port) : "")),
