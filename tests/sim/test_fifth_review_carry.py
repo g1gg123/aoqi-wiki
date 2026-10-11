@@ -137,8 +137,8 @@ def test_真实表的携带类型分布(offline_src):
     assert {row["type"] for row in offline_src["carry"]} == {"神使", "天觉召唤", "书灵"}
 
 
-def test_天觉召唤与书灵本轮只作为候选不参与构建():
-    """P11 降级：本轮只把 type=4 神使当同格附属构建；8/16 的引擎实现不在本轮范围。"""
+def test_天觉召唤缺少运行配置时拒绝而神使仍可构建():
+    """官方配对仍需具备可执行配置；开放类型不能让不完整数据通过。"""
     from aoqi_sim import lineup
     from tests.sim.test_lineup import side, trial_src
 
@@ -148,7 +148,7 @@ def test_天觉召唤与书灵本轮只作为候选不参与构建():
     src["carry"] = build_carry([{"c": "7001", "ced": "6982", "type": "8", "sdes": "唤梦之湮"}],
                                src["dictionary"])
     errors = lineup.validate_side(src, side([{"p": 0, "r": 7001, "ar": 2, "a": {"p": 0, "r": 6982}}]), 0)
-    assert any("官方类型是「天觉召唤」" in e and "还没建模" in e for e in errors)
+    assert any("超级英雄效果暂未支持" in e for e in errors)
     assert owner_has_carry(src, 7001, 6982) is True            # 候选与拒绝都按真实配置来
     src["carry"] = build_carry([{"c": "7001", "ced": "6982", "type": "4", "sdes": "携同"}],
                                src["dictionary"])

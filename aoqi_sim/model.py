@@ -31,9 +31,9 @@ PANEL_KEYS = ("生命", "速度", "超物攻", "超魔攻", "超物防", "超魔
 STATS = ("超物攻", "超魔攻", "超物防", "超魔防")
 SKILL_KINDS = ("normal", "ultimate")
 # 关联单位：契约/召唤（契约精灵）、神使（同格）、克隆（以撒的克隆体）、异灵（秩序的异灵，同格）
-RELATIONS = ("契约", "召唤", "神使", "克隆", "异灵")
+RELATIONS = ("契约", "召唤", "神使", "克隆", "异灵", "天觉契约")
 # 契约精灵：战报路径记作「契约」，阵型代码路径记作「召唤」（背包 sppl 召唤契约精灵），两者同指
-CONTRACT_KINDS = ("契约", "召唤")
+CONTRACT_KINDS = ("契约", "召唤", "天觉契约")
 DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "pvp": False, "arena_adjust": False,
                  "elite_hunt": False,
                  "plugins": {"0": [], "1": []},
@@ -91,7 +91,7 @@ def normalize_input(data):
     return out, _lineup_warnings(units, out["scene"])
 
 
-def _check_unit(u, where):
+def _check_unit(u, where, pending=False):
     if not isinstance(u, dict):
         raise InputError("%s 应为对象" % where)
     for key in ("uid", "team", "fighter_id", "race_id", "name", "slot", "skills"):
@@ -102,7 +102,7 @@ def _check_unit(u, where):
     if u["team"] not in (0, 1):
         raise InputError("%s：team 应为 0 或 1" % where)
     slot = u["slot"]
-    if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot <= 8:
+    if not (pending and slot is None) and (not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot <= 8):
         raise InputError("%s：slot 应为 0–8" % where)
     for key, default in (("panel", None), ("relation", None), ("plugins", []), ("tags", []), ("initial", None),
                          ("handlers", []), ("job", None), ("base_hp", None), ("skill_book", {}),
@@ -150,6 +150,16 @@ def _check_unit(u, where):
         initial.setdefault("shield", 0)
         if not _num(initial["shield"]) or initial["shield"] < 0:
             raise InputError("%s.initial.shield 应为不小于 0 的有限数值" % where)
+        for key in ("computed", "defer_hp"):
+            if key in initial and not isinstance(initial[key], bool):
+                raise InputError("%s.initial.%s 应为 true/false" % (where, key))
+        for key in ("runtime_max_hp", "runtime_hp", "hero_hp", "anti_crit_hp_rate"):
+            if key in initial and (not _num(initial[key]) or initial[key] < 0):
+                raise InputError("%s.initial.%s 应为有限非负数" % (where, key))
+        if "runtime_max_hp" in initial and initial["runtime_max_hp"] <= 0:
+            raise InputError("%s.initial.runtime_max_hp 应为正数" % where)
+        if "runtime_hp" in initial and initial["runtime_hp"] > initial.get("runtime_max_hp", initial["max_hp"]):
+            raise InputError("%s.initial.runtime_hp 不能高于运行初始生命上限" % where)
     has_hp = panel is not None and _num(panel.get("生命")) and panel["生命"] > 0
     if not has_hp and initial is None:
         raise InputError("%s：需要面板生命或开战值 initial" % where)
@@ -175,7 +185,7 @@ def _check_unit(u, where):
     if rel is not None:
         if (not isinstance(rel, dict) or rel.get("kind") not in RELATIONS
                 or not isinstance(rel.get("owner"), str) or not rel["owner"]):
-            raise InputError("%s.relation 应为 {kind: 契约/召唤/神使/克隆/异灵, owner: uid}" % where)
+            raise InputError("%s.relation 应为 {kind: 契约/召唤/天觉契约/神使/克隆/异灵, owner: uid}" % where)
         if rel["owner"] == u["uid"]:
             raise InputError("%s.relation 不能指向自身" % where)
     if not isinstance(u["tags"], list) or not all(isinstance(x, str) for x in u["tags"]):
@@ -188,6 +198,22 @@ def _check_unit(u, where):
             and isinstance(p.get("params", {}), dict) and isinstance(p.get("plugin", {}), dict))
         if not ok:
             raise InputError("%s.plugins[%d] 应为插件 ID 或 {id, params, plugin}" % (where, n))
+    if u.get("summon") is not None:
+        if pending:
+            raise InputError("%s：待召唤模板不能再嵌套 summon" % where)
+        _check_unit(u["summon"], where + ".summon", pending=True)
+        if u["summon"]["team"] != u["team"]:
+            raise InputError("%s.summon：天觉必须与主人同阵营" % where)
+        relation = u["summon"].get("relation")
+        if relation is not None and (relation["kind"] != "天觉契约" or relation["owner"] != u["uid"]):
+            raise InputError("%s.summon：关系必须是本单位的天觉契约" % where)
+    if u.get("almighty") is not None and not isinstance(u["almighty"], dict):
+        raise InputError("%s.almighty 应为官方原文对象" % where)
+    if u.get("form_skills") is not None:
+        if not isinstance(u["form_skills"], dict):
+            raise InputError("%s.form_skills 应为技能对象" % where)
+        for kind in SKILL_KINDS:
+            _check_skill(u["form_skills"].get(kind), where + ".form_skills." + kind)
     if not isinstance(u["handlers"], list) or not all(
             isinstance(h, str) and _HANDLER.match(h) for h in u["handlers"]):
         raise InputError("%s.handlers 应为形如 handler:<raceId> 的字符串列表" % where)
@@ -408,7 +434,8 @@ def _lineup_warnings(units, scene):
     mains_max, related_max = [int(x) for x in _LINEUP.match(scene["lineup"]).groups()]
     team = scene["challenger"]
     mains = [u for u in units if u["team"] == team and u["relation"] is None]
-    related = [u for u in units if u["team"] == team and u["relation"] is not None]
+    related = [u for u in units if u["team"] == team and u["relation"] is not None
+               and u["relation"]["kind"] not in ("神使", "天觉契约", "异灵")]
     warnings = []
     if len(mains) > mains_max:
         warnings.append("阵营 %d 的主体单位有 %d 个，超过上阵规则 %s" % (team, len(mains), scene["lineup"]))

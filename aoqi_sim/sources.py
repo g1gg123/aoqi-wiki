@@ -9,7 +9,7 @@ import logging
 import re
 
 from aoqi_client.avm import evaluate_cinit
-from aoqi_client.extract import (_classes, create_param_names, extract_carry_rows, extract_job_types,
+from aoqi_client.extract import (_classes, create_param_names, extract_almighty, extract_carry_rows, extract_job_types,
                                  extract_pets, extract_restraint, extract_skill_desc, extract_skill_execute,
                                  extract_skills)
 from aoqi_client.lingchu import clean_desc
@@ -128,6 +128,9 @@ def load_sources(files, provenance=None):
                                 "官方职业表 JobTypeConfigXML", job_notes)
     carry_rows = _optional_table(files, "battleconfig", extract_carry_rows,
                                  "官方携带关系表 CarryConfigXML", carry_notes)
+    almighty_notes = []
+    almighty = _optional_table(files, "battleconfig", extract_almighty,
+                              "龙尊专属技能表 AlmightyConfigXML", almighty_notes)
     tables = [
         provenance_mod.table_record("PetDictionaryDataItem", "已提取",
                                     resource_key="petdictionarydata+petdictionarydataupdate",
@@ -156,6 +159,10 @@ def load_sources(files, provenance=None):
                                     note=(execute_notes[0].get("reason") if execute_notes else None)),
     ]
     snapshot = None
+    tables.append(provenance_mod.table_record("AlmightyConfigXML", almighty_notes[0]["status"] if almighty_notes
+                    else "未读取", symbol="mmo.battleconfig.data.AlmightyConfigXML__xmlClass",
+                    resource_key="battleconfig", rows=(almighty_notes[0].get("rows") if almighty_notes else None),
+                    note=(almighty_notes[0].get("reason") if almighty_notes else None)))
     if provenance is not None:
         snapshot = dict(provenance)
         snapshot["tables"] = list(snapshot.get("tables") or []) + tables
@@ -174,6 +181,7 @@ def load_sources(files, provenance=None):
         "job_types": job_types,
         # 官方携带关系（CarryConfigXML，规格 2026-10-09 第三节）；缺表时为 None（表示「无法确认」）
         "carry": carry_from_rows(carry_rows, dictionary_by_id),
+        "almighty": almighty,
         # 召唤契约表 SummonConfig.POWER_COEFFS（{summoners: {主人本体: {契约本体: 系数}}}）
         "summon_coeffs": summon_atlas,
         "restraint": extract_restraint(files["battleconfig"]),

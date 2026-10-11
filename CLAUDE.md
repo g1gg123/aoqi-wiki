@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
+**2026-10-11 携带机制更新**：下文旧版本的「龙尊专属技能未建模」描述已由本次实现取代。`CarryConfigXML` 精确区分神使、天觉召唤和书灵，界面统一放在「神使」入口；`AlmightyConfigXML` 装配7580系列的超级英雄生命、权能条件召唤及第2/3大回合龙形态。天觉使用独立模板并召唤至最大空格，书灵不创建战斗单位。书灵生命、格挡和强化受伤降低已接入；强化减伤沿用自身受伤降低数值作用于毁灭，普通攻击不重复减伤。计算初值与战报快照分开，预览按全队计算。规格与验收见 `docs/research/2026-10-11-天觉召唤与书灵功能补齐规格.md`、`docs/research/2026-10-11-天觉召唤与书灵功能验收.md`；天觉阵型作用范围按既有契约单位一致推定，真实战报尚未单独核验。
+
 本仓库是奥奇传说（百田，Flash 游戏，通过 My奥奇传说Pro 运行）的数据工具，纯 Python 实现，没有构建步骤。包含以下命令行入口：
 
 - `client_main.py`：解析官方服务器上的 SWF 静态资源，导出全部 `[灵初]` 本体精灵的技能表，输出 `output/lingchu.json` 和 `output/lingchu.xlsx`。

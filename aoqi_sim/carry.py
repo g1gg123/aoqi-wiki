@@ -19,6 +19,8 @@
 2. 「这就是同一只精灵」的**去重与皮肤归组**按本体（沿 `groupRaceId` 链到根）判定。
 第 1 步不能用本体归并替代（那会让配置里没写的皮肤也通过），第 2 步才是拿来去重的。
 """
+import re
+
 from aoqi_client.formation_code import base_race_of
 
 # 携带类型（官方 type 字段）→ 本仓库的关联种类与中文说明（与 docs/research/2026-10-09-携带配置与终湮神召唤规格.md 一致）
@@ -28,6 +30,11 @@ CARRY_KINDS = {
     "16": {"kind": "书灵", "label": "不朽书灵"},
 }
 UNKNOWN_KIND_LABEL = "未登记携带类型"
+# 已实现的携带种类；具体配对还须通过 carry_support_reason 检查执行配置。
+# 神使同格出战，天觉保存独立召唤模板，书灵给主人效果。buildable 只表示养成模板可构建。
+MODELED_KINDS = ("神使", "天觉召唤", "书灵")
+# 官方 type 4/8/16 的种类顺序（合并候选时按它排序 `kinds`；也用于展示顺序）
+KIND_ORDER = [CARRY_KINDS[type_id]["kind"] for type_id in sorted(CARRY_KINDS, key=int)]
 
 
 def _records(dictionary):
@@ -107,6 +114,42 @@ def carry_rows_for(src, owner_race):
     return [row for row in rows if owner in row["carriers"]]
 
 
+def book_effects_for(src, owner_race, carried_race):
+    """从精确命中的书灵官方原文读取效果；未知效果留诊断，不猜倍率。"""
+    for row in carry_rows_for(src, owner_race) or []:
+        if row["type"] != "书灵" or int(carried_race) not in row["carried"]:
+            continue
+        text = row.get("desc") or ""
+        hp = re.search(r"生命值与生命上限提升\s*(\d+(?:\.\d+)?)%", text)
+        block = re.search(r"每个大回合开始时获得\s*(\d+)点\[格挡之力\]", text)
+        return {"hp_rate": float(hp.group(1)) / 100 if hp else 0.0,
+                "block_per_round": int(block.group(1)) if block else 0,
+                "enhanced_reduction": "强化受伤降低" in text,
+                "unsupported": [], "desc": text}
+    return None
+
+
+def carry_support_reason(src, owner_race, carried_race):
+    """是否具有实际执行该配对所需的配置，返回不可用原因或 None。"""
+    kind = carry_kind(src, owner_race, carried_race)
+    if kind not in MODELED_KINDS:
+        return "当前尚不支持此携带效果"
+    if kind == "天觉召唤":
+        meta = (src.get("almighty") or {}).get(int(owner_race)) or {}
+        from .carry_runtime import almighty_support_reason
+        reason = almighty_support_reason(meta)
+        if reason:
+            return reason
+        records = _records(src.get("dictionary"))
+        if base_race_of(records, int(owner_race)) != 7580:
+            return "暂未支持此版本的天觉召唤"
+    if kind == "书灵":
+        effects = book_effects_for(src, owner_race, carried_race)
+        if not effects or not (effects.get("hp_rate") or effects.get("block_per_round")):
+            return "尚未识别此书灵的官方效果"
+    return None
+
+
 def owner_has_carry(src, owner_race, carried_race):
     """官方携带配置里是否存在「主人 → 携带精灵」这一对（精确 raceId；无法确认时返回 None）。"""
     rows = carry_rows_for(src, owner_race)
@@ -120,9 +163,12 @@ def owner_has_carry(src, owner_race, carried_race):
 
 
 def carry_candidates(src, owner_race, dictionary=None):
-    """前端候选：按本体合并多种皮肤，返回 [{base_race_id, races, kind, label, desc, gimmick}]。
+    """前端候选：按本体合并多种皮肤，返回 [{base_race_id, races, kind, kinds, label, desc, gimmick}]。
 
     `dictionary` 给出时附带 `name`（本体名称）；携带表不可用时返回 None。没有合法候选时返回 []。
+    `kind` 是合并到的**第一条**配置行的种类（展示用，向后兼容），`kinds` 是这一本体在这个主人名下的
+    **全部**携带种类（按官方 type 4/8/16 排序）：同一本体被两种 type 携带时不能因为按本体合并而
+    丢掉其中一类（规格：按本体去重但不得丢失携带种类信息）。真实表里目前每个本体只有一种。
     """
     rows = carry_rows_for(src, owner_race)
     if rows is None:
@@ -133,14 +179,18 @@ def carry_candidates(src, owner_race, dictionary=None):
         for race in row["carried"]:
             base = base_race_of(records, race)
             entry = merged.setdefault(base, {"base_race_id": base, "races": [], "kind": row["type"],
-                                             "label": row["label"], "desc": row["desc"],
+                                             "kinds": [], "label": row["label"], "desc": row["desc"],
                                              "gimmick": row["gimmick"],
                                              "name": (records.get(base) or {}).get("orgName") or ""})
             if race not in entry["races"]:
                 entry["races"].append(race)
+            if row["type"] not in entry["kinds"]:
+                entry["kinds"].append(row["type"])
             if not entry["desc"] and row["desc"]:
                 entry["desc"] = row["desc"]
     out = [merged[key] for key in sorted(merged)]
     for entry in out:
         entry["races"].sort()
+        known = [kind for kind in KIND_ORDER if kind in entry["kinds"]]
+        entry["kinds"] = known + [kind for kind in entry["kinds"] if kind not in KIND_ORDER]
     return out

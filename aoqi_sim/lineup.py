@@ -11,24 +11,26 @@ docs/2026-10-10-第五点-接口契约.md 第 2 节。
 面板只算一次、插件只装配一次；阵型加成与场景临时效果仍由引擎按既有时机应用。
 """
 import math
+import re
 
 from aoqi_client.formation_code import (FormationCodeError, base_race_of, build_slots, decode,
                                         encode, pets_by_base, race_info)
 from aoqi_client.panel import panel_from_codes, template_key
 from aoqi_client.summon import base_race
 
-from .carry import carry_kind, owner_has_carry
+from .carry import MODELED_KINDS, carry_kind, owner_has_carry, carry_support_reason, book_effects_for
 from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
 from .inputs import (ELEMENT_SKILLS, _add_hero_skill_effects, _apply_formation_code, _assemble,
                      _dictionary_element, _element_skill_plugin, _infer_active_psychics, _number,
                      _panel_keys, _progression_codes, _scene, apply_unit_plugins, from_formation,
                      hero_entry, skill_entry)
+from .inputs import attach_carry, carried_units
 from .jobs import hero_grantor, pet_jobs, summoner_rank
 from .model import PANEL_KEYS, InputError, normalize_input, uid_of
 from .presets import PresetError, build_scene
 from .scheme import (SCHEME_COUNT, SCHEME_KEYS, SchemeError, active_index, normalize_scheme,
                      normalize_schemes, scheme_codes, validate_scheme)
-from .sources import _legend, panel_from_raw, template_panel
+from .sources import _legend, _skill_desc, panel_from_raw, template_panel
 
 WHITEBOARD_RACE = 166645                  # [灵初]御界次元·龙尊（白板精英），图鉴 job 32 → 魔法、属性 27
 WHITEBOARD_HP_BASE = 5544                 # 开战生命 = 设定值 + 5544（实测 3632～5608 浮动，原因未明）
@@ -115,9 +117,19 @@ def lineup_from_opponent(src, opponent):
             if crec is None:
                 warnings.append("对手精灵 %d 的附属精灵 %d 不在消息里" % (rid, companion))
             else:
-                unit = _opponent_unit(src, crec, owner["slot"], warnings)
-                unit["relation"] = {"kind": "神使", "owner": owner["uid"]}
-                units.append(unit)
+                unit = by_id.get(companion) or _opponent_unit(src, crec, owner["slot"], warnings)
+                kind = carry_kind(src, owner["race_id"], unit["race_id"])
+                if "carry" not in src:
+                    kind = "神使"             # 旧输入资源没有携带表时保留既有兼容路径
+                if kind is None:
+                    warnings.append("对手精灵 %d 不能携带 %d（不在官方携带配置）" % (rid, unit["race_id"]))
+                    continue
+                if attach_carry(src, owner, unit, kind):
+                    if unit not in units:
+                        units.append(unit)
+                elif unit in units:
+                    units.remove(unit)
+                    entries.pop(companion, None)
                 progressions[unit["uid"]] = _progression_codes(crec)
                 entries[rid].update({"ar": 2, "a": {"p": owner["slot"], "r": unit["race_id"]}})
     sc = {}
@@ -190,7 +202,8 @@ def _whiteboard_unit(src, entry, extra, team, fid, hero, errors=None):
     unit["element"] = str(data.get("element") or pet.get("attributes") or "27")
     unit["attack_kind"] = data.get("attack_kind") or _attack_kind_of(pet)
     vigour = BASE_VIGOUR + int(panel.get("起始气势") or 0)
-    unit["initial"] = {"max_hp": hp, "hp": hp, "vigour": vigour, "shield": 0}
+    unit["initial"] = {"max_hp": hp, "hp": hp, "vigour": vigour, "shield": 0,
+                       "computed": True, "runtime_max_hp": hp, "runtime_hp": hp}
     if override:
         unit["panel_override"] = dict(override)
         unit["panel_source"] = dict((k, "手工覆盖") for k in override)
@@ -431,14 +444,22 @@ def side_build(src, side, team, plugins=None):
     dictionary = src.get("dictionary") or {}
     formation = side.get("formation") or {}
     extras = side.get("extras") or {}
-    hero_sid = ((formation.get("sc") or {}).get("h") or {}).get("i")
+    hero_sid = _int_or_none(((formation.get("sc") or {}).get("h") or {}).get("i"))
     hero = hero_entry(src, hero_sid) if hero_sid else None
     units, progressions, warnings, errors, info = [], {}, [], [], {}
     pending = []                                   # (主精灵 entry, 关联 entry, 关联种类)
     for entry in formation.get("ps") or []:
         pending.append((entry, None, None))
         if isinstance(entry.get("a"), dict):
-            pending.append((entry["a"], entry, LINK_KINDS.get(entry.get("ar"), "契约")))
+            kind = LINK_KINDS.get(entry.get("ar"), "契约")
+            if entry.get("ar") == 2:
+                kind = carry_kind(src, entry.get("r"), entry["a"].get("r"))
+                if "carry" not in src:
+                    kind = "神使"
+                if kind is None:
+                    errors.append("%s %s 号格：不能携带该精灵（不在官方携带配置）" % (SIDE_NAMES[team], entry["p"]))
+                    continue
+            pending.append((entry["a"], entry, kind))
     owners, templates = {}, {}
     for entry, owner_entry, kind in pending:
         linked = owner_entry is not None
@@ -482,14 +503,17 @@ def side_build(src, side, team, plugins=None):
                 unit["panel_override"] = dict(built["override"])
         for pid in _plugin_specs_of(extra, where, plugins, errors):
             unit.setdefault("plugins", []).append(pid)
+        visible = True
         if linked:
             owner = owners.get(id(owner_entry))
             if owner is not None:
-                unit["relation"] = {"kind": kind, "owner": owner["uid"]}
+                visible = attach_carry(src, owner, unit, kind)
+                built.update({"carry_kind": kind, "owner_uid": owner["uid"], "unit": unit})
         else:
             owners[id(entry)] = unit
         templates[unit["uid"]] = built
-        units.append(unit)
+        if not linked or visible:
+            units.append(unit)
     if errors:
         raise LineupError("；".join(errors), errors)
     fill_initial(src, units, hero)
@@ -497,25 +521,66 @@ def side_build(src, side, team, plugins=None):
 
 
 def fill_initial(src, units, hero):
-    """给 initial 为空的单位补开战状态：面板生命 × 天命生命加成（书灵另乘）+ 英雄技定值，防暴率 ≥200% 再 +25%。
+    """补计算开战值与执行基值，并区别于战报快照。
 
-    引擎在 initial 为空时只按「面板生命 + 英雄技定值」推算，漏了天命技与防暴率加成，所以模拟器显式算好再交给引擎。
+    显示值含常驻天命、书灵、英雄技和防暴率；runtime 基值只含面板生命，
+    computed 允许条件开战插件继续结算，英雄定值与防暴率由 defer_hp 元数据延后处理。
+    天觉模板同样保留自己的面板和养成；超级英雄由引擎按时序加入。
     hero 是该阵营的 hero_entry（可为 None）；units 只放同一阵营的单位。
     """
     dictionary = src.get("dictionary") or {}
-    for unit in units:
+    all_units = carried_units(units)
+    from .carry_runtime import hero_hp_value
+    super_hp = 0
+    for owner in units:
+        if _base_of(src, owner["race_id"]) != 7580:
+            continue
+        meta = (src.get("almighty") or {}).get(owner["race_id"]) or owner.get("almighty")
+        amount = hero_hp_value(meta)
+        if amount is not None:
+            super_hp = amount
+            break
+    for unit in all_units:
+        initial = unit.get("initial")
+        if unit["race_id"] == WHITEBOARD_RACE and initial and initial.get("computed"):
+            # 白板基数含自己的5544与普通英雄，不是战报快照；超级英雄只加在展示值。
+            previous = initial.get("display_super_hp", 0)
+            initial["max_hp"] += super_hp - previous
+            initial["hp"] += super_hp - previous
+            initial["display_super_hp"] = super_hp
+            continue
         if unit.get("initial") is not None or not (unit.get("panel") or {}).get("生命"):
             continue                               # 白板等已写开战状态；没有面板的交给引擎报告
         _legend_id, legend_rate = _legend(src, unit["race_id"])
+        # 该条件生命来自已登记的7573天命原文，展示同样采用实际阵容判断。
+        if _base_of(src, unit["race_id"]) == 7573 and any(
+                other is not unit and _base_of(src, other["race_id"]) in (7573, 7580) for other in units):
+            text = _skill_desc(src, _legend_id)
+            if "若己阵使用了灵初路因加德" in text:
+                rate = re.search(r"生命值?[和与]生命值?上限提升(\d+)%", text)
+                if rate:
+                    legend_rate += int(rate.group(1)) / 100.0
         book_rate = 0.0
+        if unit.get("book_race") is not None:
+            book_rate = (book_effects_for(src, unit["race_id"], unit["book_race"]) or {}).get("hp_rate", 0.0)
         for other in units:
             rel = other.get("relation") or {}
             if rel.get("kind") == "神使" and rel.get("owner") == unit["uid"]:
                 book_rate = companion_hp_rate(int(template_key(unit["race_id"], dictionary)),
                                               int(template_key(other["race_id"], dictionary)))
-        state = initial_state(unit["panel"], 0.0, legend_rate, int((hero or {}).get("hp") or 0),
+        hp_bonus = int((hero or {}).get("hp") or 0) + super_hp
+        display_panel = dict(unit["panel"])
+        if (unit.get("relation") or {}).get("kind") == "天觉契约":
+            display_panel["生命"] += hp_bonus
+            hp_bonus = 0
+        state = initial_state(display_panel, 0.0, legend_rate, hp_bonus,
                               int((hero or {}).get("stats") or 0), book_rate=book_rate)
-        unit["initial"] = {"max_hp": state["max_hp"], "hp": state["hp"], "vigour": state["vigour"], "shield": 0}
+        runtime_hp = math.floor(unit["panel"]["生命"])
+        anti_crit_rate = 0.25 if (unit["panel"].get("防暴率") or 0) >= 2.0 - 1e-9 else 0.0
+        unit["initial"] = {"max_hp": state["max_hp"], "hp": state["hp"], "vigour": state["vigour"], "shield": 0,
+                           "computed": True, "runtime_max_hp": runtime_hp, "runtime_hp": runtime_hp,
+                           "defer_hp": True, "hero_hp": int((hero or {}).get("hp") or 0),
+                           "anti_crit_hp_rate": anti_crit_rate}
 
 
 SCENE_LINEUPS = {"精灵试用": None, "排位赛": "6+1", "经典竞技场": "6+1", "传奇竞技场": "5+1"}
@@ -713,9 +778,13 @@ def _relation_errors(src, entries, links, name, warnings=None):
             if found is None:
                 errors.append("%s %d 号格：%s 不能携带 %s（不在官方携带配置 CarryConfigXML）"
                               % (name, entry["p"], owner_race, linked_race))
-            elif found != "神使":
-                errors.append("%s %d 号格：%s 携带 %s 的官方类型是「%s」，本轮还没建模（只能作为神使上场）"
-                              % (name, entry["p"], owner_race, linked_race, found))
+            elif found not in MODELED_KINDS:
+                errors.append("%s %d 号格：%s 携带 %s 的官方类型是「%s」，本轮还没建模（只能作为%s上场）"
+                              % (name, entry["p"], owner_race, linked_race, found, "、".join(MODELED_KINDS)))
+            elif found in ("天觉召唤", "书灵"):
+                reason = carry_support_reason(src, owner_race, linked_race)
+                if reason:
+                    errors.append("%s %d 号格：%s" % (name, entry["p"], reason))
             continue
         summoners = ((src.get("summon_coeffs") or {}).get("summoners") or {})
         if not summoners:
@@ -986,7 +1055,7 @@ ENTRY_PREFIXES = ("词条:", "星神:", "星灵:", "元魂:")
 
 
 def _hero_id(side):
-    return (((side.get("formation") or {}).get("sc") or {}).get("h") or {}).get("i")
+    return _int_or_none((((side.get("formation") or {}).get("sc") or {}).get("h") or {}).get("i"))
 
 
 def _scene_for(scene_name, presets, left, right, plugins):
@@ -1224,7 +1293,10 @@ def unit_roles(src, code, roster, instance_choice=None):
         # 所以键必须按 link_pet 实际落在哪个格来建，不能一律套主人的格号。
         if s.get("link_type") and s.get("link_pet") is not None:
             link_pet = s["link_pet"]
-            linked_slots.setdefault(link_pet["instance_id"], {"slot": None, "kind": s["link_type"],
+            kind = s["link_type"]
+            if kind == "神使" and s.get("pet") is not None:
+                kind = carry_kind(src, s["pet"]["race_id"], link_pet["race_id"]) or kind
+            linked_slots.setdefault(link_pet["instance_id"], {"slot": None, "kind": kind,
                                                               "owner_slot": s["slot"],
                                                               "race_id": link_pet.get("race_id")})
     for s in slots:

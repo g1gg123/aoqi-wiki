@@ -23,12 +23,15 @@ def _mean(values):
 def _companions(inp, results):
     """运行中由插件生成的伴生单位（异灵、克隆体）：不在输入里，从日志「伴生」事件补出名称与阵营。"""
     names = {u["uid"]: u.get("name") for u in inp["units"]}
+    templates = {u["uid"]: u.get("summon") for u in inp["units"] if u.get("summon")}
     found = {}
     for result in results:
         for e in result.get("log") or []:
             uid = e.get("unit")
             if e.get("type") == "伴生" and uid and uid not in names and uid not in found:
                 owner = names.get(e.get("owner"), e.get("owner"))
+                if e.get("kind") == "天觉契约":
+                    owner = (templates.get(e.get("owner")) or {}).get("name") or owner
                 found[uid] = {"uid": uid, "team": int(str(uid).split(":")[0]),
                               "name": "%s（%s）" % (owner, e.get("kind") or "伴生")}
     return list(found.values())

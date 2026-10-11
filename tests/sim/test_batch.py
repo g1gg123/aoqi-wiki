@@ -46,6 +46,16 @@ def test_summarize_units_counts():
     assert them["avg_damage_taken"] == 350 and them["avg_death_round"] == 2 and them["alive_rate"] == 0.0
 
 
+def test_summarize_summon_uses_own_name():
+    data = inp()
+    data["units"][0]["name"] = "主人"
+    data["units"][0]["summon"] = {"uid": "0:200", "name": "天觉自身"}
+    result = {"log": [{"type": "伴生", "unit": "0:200", "owner": "0:1",
+                       "kind": "天觉契约", "slot": 8}], "final": {"0:200": {"alive": True}}}
+    child = batch.summarize_units(data, [result])[-1]
+    assert child["name"] == "天觉自身（天觉契约）"
+
+
 def test_attack_kind_resolves_equal_attack_stats():
     # 白板双攻常设成相等：单位指定 attack_kind 时按它算，不再记「无法判断伤害类型」
     from aoqi_sim.engine import Engine

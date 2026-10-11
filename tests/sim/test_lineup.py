@@ -93,8 +93,10 @@ def test_side_units_template_whiteboard_and_relations():
     wb = by["1:104"]
     assert wb["panel"]["超物攻"] == 100000 and wb["panel"]["生命"] == 0
     assert wb["attack_kind"] == "魔" and wb["element"] == "27"
-    assert wb["initial"] == {"max_hp": 10000000 + lineup.WHITEBOARD_HP_BASE,
-                             "hp": 10000000 + lineup.WHITEBOARD_HP_BASE, "vigour": 50, "shield": 0}
+    assert {key: wb["initial"][key] for key in ("max_hp", "hp", "vigour", "shield")} == {
+        "max_hp": 10000000 + lineup.WHITEBOARD_HP_BASE,
+        "hp": 10000000 + lineup.WHITEBOARD_HP_BASE, "vigour": 50, "shield": 0}
+    assert wb["initial"]["computed"] is True
     assert by["1:100"]["initial"]["max_hp"] == by["1:100"]["initial"]["hp"] > 0
 
 
