@@ -238,7 +238,7 @@ export async function renderPvpLeft(container, onDone, opts) {
           el("div", { class: "muted" }, "实例 " + p.instance_id + "　战斗力 " + fmt(p.power_max)));
         // 阵型代码里的 r 是本体：皮肤实例拖上阵时放本体号，实例选择记在本体键下（复验 R11）
         if (o.handleDrop) makeDraggable(row, { kind: "library", team, pet: { race_id: baseOf(p.race_id), instance_id: p.instance_id, name: p.name }, label: shortName(p.name) },
-          { onDrop: o.handleDrop, touchHandle: ".sim-drag-handle" });
+          { onDropTarget: o.handleDrop, touchHandle: ".sim-drag-handle" });
         return row;
       }));
       if (!rows.length) list.append(el("div", { class: "muted" }, "没有匹配的背包精灵"));

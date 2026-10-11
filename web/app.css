@@ -136,6 +136,13 @@ input.wide, select.wide { width: 100%; max-width: 100%; box-sizing: border-box; 
   background: var(--panel); border: 1px solid var(--accent); padding: 2px 8px; font-size: 12px; max-width: 40vw;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sim-dragging { user-select: none; }
+/* 「拖到这里下阵」区域：鼠标与触屏共用同一落点，拖动中高亮 */
+.sim-dropzone { margin-top: 6px; border: 2px dashed var(--line); padding: 8px 10px; text-align: center;
+  color: var(--muted); background: var(--bg); }
+.sim-dropzone .dropzone-title { display: block; font-weight: 600; color: var(--fg); }
+.sim-dropzone .dropzone-note { display: block; font-size: 11px; margin-top: 2px; }
+.sim-dropzone.drop-hover { border-color: var(--accent); color: var(--accent); background: var(--panel); }
+.sim-dropzone.drop-hover .dropzone-title { color: var(--accent); }
 /* 页面级兜底：任何控件、长名称、表格都不许把页面撑出横向滚动 */
 .topbar { flex-wrap: wrap; }
 main { max-width: 100%; }

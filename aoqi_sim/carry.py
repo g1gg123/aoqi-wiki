@@ -163,7 +163,7 @@ def owner_has_carry(src, owner_race, carried_race):
 
 
 def carry_candidates(src, owner_race, dictionary=None):
-    """前端候选：按本体合并多种皮肤，返回 [{base_race_id, races, kind, kinds, label, desc, gimmick}]。
+    """前端候选：按本体合并多种皮肤，返回 [{base_race_id, races, race_kinds, kind, kinds, label, desc, gimmick}]。
 
     `dictionary` 给出时附带 `name`（本体名称）；携带表不可用时返回 None。没有合法候选时返回 []。
     `kind` 是合并到的**第一条**配置行的种类（展示用，向后兼容），`kinds` 是这一本体在这个主人名下的
@@ -179,11 +179,13 @@ def carry_candidates(src, owner_race, dictionary=None):
         for race in row["carried"]:
             base = base_race_of(records, race)
             entry = merged.setdefault(base, {"base_race_id": base, "races": [], "kind": row["type"],
-                                             "kinds": [], "label": row["label"], "desc": row["desc"],
+                                             "kinds": [], "race_kinds": {}, "label": row["label"], "desc": row["desc"],
                                              "gimmick": row["gimmick"],
                                              "name": (records.get(base) or {}).get("orgName") or ""})
             if race not in entry["races"]:
                 entry["races"].append(race)
+            # 精确 raceId 的类型与 carry_kind 一样取首命中，不能用合并本体的展示类型代替。
+            entry["race_kinds"].setdefault(str(race), row["type"])
             if row["type"] not in entry["kinds"]:
                 entry["kinds"].append(row["type"])
             if not entry["desc"] and row["desc"]:

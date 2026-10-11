@@ -8,6 +8,7 @@ import { renderGrid } from "./grid.js";
 import { loadCatalog } from "./library.js";
 import { openAffix } from "./affix.js";
 import { openOpponentImport } from "./pvp.js";
+import { carryResolver, carryWarnings } from "./link.js";
 
 const speedCache = new Map();
 
@@ -85,13 +86,23 @@ export async function render(c) {
   top.append(body);
 
   let drawSeq = 0;
+  const carryCache = new Map();
+  const carryResults = new Map();
+  const carryKindOf = carryResolver(carryResults);
   async function draw() {
     const mySeq = ++drawSeq;                       // 旧的 draw（例如换实例前发出的速度请求）返回后不能覆盖新页面
     const st = getState();
     const scene = scenes.find((s) => s.name === st.scene) || scenes[0];
     const pvp = scene.name !== TRIAL_SCENE;
     const reasons = [];
-    for (const team of [0, 1]) lineupErrors(sideOf(team), scene.lineup).forEach((e) => reasons.push((team ? "右阵：" : "左阵：") + e));
+    const owners = [0, 1].flatMap((team) => sideOf(team).formation.ps.filter((e) => e.a && Number(e.ar) === 2).map((e) => e.r));
+    await Promise.all(owners.map((race) => {
+      if (!carryCache.has(race)) carryCache.set(race, api.carry(race).catch(() => ({ available: false, candidates: [] }))
+        .then((info) => { carryResults.set(race, info); }));
+      return carryCache.get(race);
+    }));
+    if (mySeq !== drawSeq) return;
+    for (const team of [0, 1]) lineupErrors(sideOf(team), scene.lineup, { team, pvp, carryKindOf }).forEach((e) => reasons.push((team ? "右阵：" : "左阵：") + e));
     if (pvp && !(sideOf(0).pvp && sideOf(0).pvp.code)) reasons.push("左阵：先导入我方阵型代码");
     if (pvp && !(sideOf(1).pvp && sideOf(1).pvp.pcap)) reasons.push("右阵：先从抓包导入对手");
     if (!sideOf(0).formation.ps.length || !sideOf(1).formation.ps.length) reasons.push("双方都要至少上阵 1 只");
@@ -111,7 +122,8 @@ export async function render(c) {
       if (!pvp || team === 0) buttons.push(el("button", { onclick: () => { location.hash = "#/sim/edit?side=" + team; } }, "布阵"));
       if (pvp && team === 1) buttons.push(el("button", { onclick: () => openOpponentImport(draw) }, "从抓包导入对手"));
       buttons.push(el("button", { onclick: () => openAffix(team, draw) }, "加成设置"));
-      const errors = lineupErrors(side, scene.lineup);
+      const errors = lineupErrors(side, scene.lineup, { team, pvp, carryKindOf });
+      errors.push(...carryWarnings(side, carryKindOf));
       const speed = await teamSpeed(team, side, st.scene);
       return el("div", { class: "sim-card" },
         el("h3", {}, team === 0 ? "左阵（我方）" : "右阵（敌方）"),

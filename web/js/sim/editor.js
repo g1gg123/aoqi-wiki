@@ -6,7 +6,7 @@ import { el, fill, shortName, showError } from "../util.js";
 import { AFFIXES, TRIAL_SCENE } from "./consts.js";
 import * as S from "./side.js";
 import { getLoadWarnings, getState, setSide, sideOf } from "./store.js";
-import { renderGrid, carryOccupants, longTextSelect as longText, selectedOptionText } from "./grid.js";
+import { renderGrid, renderDropZone, carryOccupants, longTextSelect as longText, selectedOptionText } from "./grid.js";
 import { createLibrary, loadCatalog, loadCatalogData } from "./library.js";
 import { openModal, openUnit } from "./unit.js";
 import { openAffix } from "./affix.js";
@@ -50,6 +50,8 @@ export async function render(c, params) {
   const info = (text) => { msg.replaceChildren(el("div", { class: "notice" }, text)); };
   // 用户选择存在组件状态里：重建界面（drawLeft）不把它重置成首项
   const ui = Object.assign(LINK.createLinkState(), { summonCache: new Map(), carryCache: new Map() });
+  const carryResults = new Map();
+  const carryKindOf = LINK.carryResolver(carryResults);
 
   // 候选请求按 race 记忆（缓存的是 Promise）：同一 race 的并发调用只发一次请求，乱序返回也不会互相覆盖；
   // 失败按「接口不可用」记下来（不伪造候选），由 link.js 决定是否还有资格与怎么解释。
@@ -63,7 +65,8 @@ export async function render(c, params) {
   function carryInfo(race) {
     if (!ui.carryCache.has(race)) {
       ui.carryCache.set(race, api.carry(race)
-        .catch((err) => ({ candidates: [], available: false, reason: (err && err.message) || String(err) })));
+        .catch((err) => ({ candidates: [], available: false, reason: (err && err.message) || String(err) }))
+        .then((info) => { carryResults.set(race, info); return info; }));
     }
     return ui.carryCache.get(race);
   }
@@ -177,11 +180,12 @@ export async function render(c, params) {
 
   // ------------------------------------------------------------ 拖拽落点（P02）
   // 落点规则全在 side.js 的纯函数 applyDrop 里（好测、与自检页共用），这里只负责显示结果或中文原因。
-  function handleDrop(targetTeam, slot, payload) {
+  // target 是格号数字或 DROP_ZONE（下阵区）；鼠标 HTML5 drag 与触屏指针拖拽走**同一个**回调。
+  function handleDrop(target, payload) {
     try {
-      const result = S.applyDrop(sideOf(targetTeam), slot, payload,
-        { team: targetTeam, baseOf, nameOf: (race) => shortName(names[race] || race) });
-      selected = slot;
+      const result = S.applyDrop(sideOf(team), target, payload,
+        { team, pvp: isPvp(), baseOf, carryKindOf, nameOf: (race) => shortName(names[race] || race) });
+      if (target !== S.DROP_ZONE) selected = target;
       change(result.side);
       info(result.message);
     } catch (err) { fail(err); }
@@ -263,7 +267,7 @@ export async function render(c, params) {
   function linkBoxFor(side) {
     const box = el("div", { class: "sim-link" });
     mountLinkBox(box, {
-      state: ui, side, names, byRace, baseOf, team,
+      state: ui, side, names, byRace, baseOf, carryKindOf, team, pvp: isPvp(),
       load: { carry: carryInfo, summon: summonInfo },
       onChange: (next) => change(next), onInfo: info, onFail: fail,
     }).catch(fail);
@@ -273,14 +277,16 @@ export async function render(c, params) {
   // ------------------------------------------------------------ 中栏
   function drawMid() {
     const side = sideOf(team);
-    const errors = S.lineupErrors(side, scene().lineup, { baseOf });
+    const errors = S.lineupErrors(side, scene().lineup, { baseOf, carryKindOf, team, pvp: isPvp() });
+    errors.push(...LINK.carryWarnings(side, carryKindOf));
     const diag = S.diagnoseSide(side);
+    const c = S.counts(side);
     fill(mid,
       renderGrid(team, side, {
         size: "large",
         selected,
         names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}),
-        onDropTo: (slot, payload) => handleDrop(team, slot, payload),
+        onDropTarget: (target, payload) => handleDrop(target, payload),
         onCell: async (slot) => {
           const occ = await carryOccupants(side, slot);
           if (occ.some((o) => o.role === "main")) schemeSlot = slot;      // 养成方案面板跟着最近点过的主精灵格
@@ -293,6 +299,9 @@ export async function render(c, params) {
           selected = slot; redraw();
         },
       }),
+      renderDropZone({ onDropTarget: (target, payload) => handleDrop(target, payload) }),
+      el("div", { class: "muted" }, "已上阵 " + c.occupied + "/" + S.occupancyLimit({ team, pvp: isPvp() }) + " 个独立占格单位（主精灵 " + c.mains
+        + " ＋ 独立契约/召唤 " + c.links + "；同格神使 " + c.servants + " 只不计）　九格都可自由布置"),
       el("div", { class: "controls" },
         el("button", { onclick: importCode }, "导入代码"),
         el("button", { onclick: exportCode }, "导出代码"),
@@ -302,7 +311,7 @@ export async function render(c, params) {
         el("button", { onclick: () => { location.hash = "#/sim"; } }, "返回主界面")),
       errors.length ? el("div", { class: "sim-warn" }, errors.join("；")) : null,
       diag.length ? el("div", { class: "sim-warn" }, "存档诊断：" + diag.join("；")) : null,
-      el("div", { class: "muted" }, "点格子选中，再点右侧精灵放入；再点一次已选中的格子打开设置。也可以把库里的精灵拖到格子上：拖到空格是放入，拖到已有主精灵的格是替换；拖动格内的精灵到空格＝移动，到另一主精灵格＝交换。"));
+      el("div", { class: "muted" }, "点格子选中，再点右侧精灵放入；再点一次已选中的格子打开设置。也可以拖动：库里的精灵拖到空格是放入、拖到已有主精灵的格是替换；拖动格内的精灵到空格＝移动、到另一主精灵格＝交换、到「拖到这里下阵」＝下阵。神使与它的同一本体可以一起上阵（神使与主人同格）。"));
   }
 
   function doRemove(slot) {
@@ -366,17 +375,17 @@ export async function render(c, params) {
   }
 
   async function drawRight() {
-    if (isPvp() && team === 0) { await renderPvpLeft(right, redraw, { handleDrop: (slot, payload) => handleDrop(0, slot, payload), baseOf }); return; }
+    if (isPvp() && team === 0) { await renderPvpLeft(right, redraw, { handleDrop, baseOf }); return; }
     if (isPvp() && team === 1) { right.replaceChildren(el("div", { class: "muted" }, "敌方阵容来自抓包，请回主界面「从抓包导入对手」。")); return; }
     await createLibrary(right, {
       team,
       groups: data.groups,
-      onDropTo: (slot, payload) => handleDrop(team, slot, payload),
+      onDropTarget: handleDrop,
       onPick: (pet) => {
         const target = selected == null ? nextEmpty(sideOf(team)) : selected;
         if (target == null) { fail(new Error("先点一个格子（或把精灵拖到格子上）")); return; }
         try {
-          const next = S.placeFromLibrary(sideOf(team), target, pet.race_id, { baseOf });
+          const next = S.placeFromLibrary(sideOf(team), target, pet.race_id, { baseOf, carryKindOf, team, pvp: isPvp() });
           // 必须走 change()：库点击也是「替换主精灵」的一种，绕过它就不会触发失效英雄技的清理与提示（F13）
           change(next);
           selected = nextEmpty(sideOf(team));
@@ -391,7 +400,11 @@ export async function render(c, params) {
     return null;
   }
 
-  function redraw() { drawWarnings(); drawLeft(); drawMid(); }
+  function redraw() {
+    drawWarnings(); drawLeft(); drawMid();
+    const pending = sideOf(team).formation.ps.filter((e) => e.a && Number(e.ar) === 2 && !carryResults.has(e.r));
+    if (pending.length) Promise.all(pending.map((e) => carryInfo(e.r))).then(() => drawMid());
+  }
   redraw();
   await drawRight();
 }
@@ -444,7 +457,7 @@ export async function mountLinkBox(box, opts) {
       // 也不会把旧主人或旧入口的种类提交出去。种类：合并入口新建是契约（省略 ar），
       // 已有 ar=1 的召唤继续保留召唤；神使入口写 ar=2。
       const kind = LINK.kindToWrite(vm.entry, vm.current);
-      o.onChange(S.setLink(o.side, vm.owner, ui.race, kind, ui.target, { baseOf: o.baseOf }));
+      o.onChange(S.setLink(o.side, vm.owner, ui.race, kind, ui.target, { baseOf: o.baseOf, carryKindOf: vm.carryKindOf, team: o.team, pvp: o.pvp }));
       at("已设定" + kind + "：" + (vm.owner + 1) + " 号格");
     } catch (err) { bad(err); }
   } }, "设定");

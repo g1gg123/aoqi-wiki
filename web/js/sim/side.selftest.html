@@ -12,7 +12,15 @@
 <div id="summary">运行中…</div>
 <pre id="out"></pre>
 <script type="module">
-import * as S from "./side.js";
+import * as RawSide from "./side.js";
+const fixtureKinds = { carryKindOf: () => "神使" };
+const S = Object.assign({}, RawSide, {
+  setLink: (s, p, r, k, t, o) => RawSide.setLink(s, p, r, k, t, { ...fixtureKinds, ...o }),
+  placeFromLibrary: (s, p, r, o) => RawSide.placeFromLibrary(s, p, r, { ...fixtureKinds, ...o }),
+  applyDrop: (s, t, p, o) => RawSide.applyDrop(s, t, p, { ...fixtureKinds, ...o }),
+  duplicatesIn: (s, b, o) => RawSide.duplicatesIn(s, b, { ...fixtureKinds, ...o }),
+  lineupErrors: (s, l, o) => RawSide.lineupErrors(s, l, { ...fixtureKinds, ...o }),
+});
 import * as St from "./store.js";
 import * as L from "./library.js";
 
@@ -75,7 +83,13 @@ let linkDup = S.placeMain(S.emptySide(), 0, 7355);
 linkDup = S.setLink(linkDup, 0, 6855, "契约", 4);
 check("主精灵与契约兽同本体：阻止", errText(() => S.placeFromLibrary(linkDup, 8, 6855, { baseOf })).includes("重复")
   || errText(() => S.placeFromLibrary(linkDup, 8, 6855, { baseOf })).includes("已在"));
-check("神使与主人同本体：阻止", errText(() => S.setLink(linkDup, 0, 7355, "神使", 0, { baseOf })).includes("已在 1 号格"));
+check("神使与主人同本体：结构合法（同格同源，合法配对由官方携带表把关）",
+  (() => { const s = S.setLink(linkDup, 0, 7355, "神使", 0, { baseOf });
+    const e = s.formation.ps.find((x) => x.p === 0);
+    return e.a && e.a.r === 7355 && e.a.p === 0 && S.lineupErrors(s, null, { baseOf }).length === 0; })());
+check("神使本体另有一只独立单位：允许共存",
+  (() => { const two = S.setLink(S.placeMain(S.emptySide(), 0, 7355), 0, 7573, "神使", 0, { baseOf });
+    return S.placeFromLibrary(two, 3, 7573, { baseOf }).formation.ps.length === 2; })());
 const otherSide = S.placeMain(S.emptySide(), 0, 6855);
 check("双方可各上一只同本体", otherSide.formation.ps.length === 1 && dup.formation.ps.length === 1);
 const whiteOne = S.placeMain(S.emptySide(), 0, 166645);
@@ -274,7 +288,8 @@ check("落点：拖到原格＝无变化", r6.message.includes("没有变化") &
 let d2 = S.setLink(d1, 0, 7272, "契约", 8);
 const r7 = drop(d2, 6, { kind: "cell", team: 0, slot: 8, role: "link", kind2: "契约" });
 check("落点：契约 → 空格＝保持主人与养成", r7.side.formation.ps.find((e) => e.a && e.a.p === 6).p === 0);
-atomic("落点：神使不能当主精灵拖动", d2, () => drop(d2, 3, { kind: "cell", team: 0, slot: 0, role: "link", kind2: "神使" }), "神使与主人同格");
+const dServant = S.setLink(d1, 0, 7272, "神使", 0);
+atomic("落点：神使不能当主精灵拖动", dServant, () => drop(dServant, 3, { kind: "cell", team: 0, slot: 0, role: "link", kind2: "神使", race: 7272 }), "神使与主人同格");
 atomic("落点：跨左右阵拒绝", d2, () => drop(d2, 3, { kind: "library", team: 1, pet: { race_id: 6982 } }), "跨左右阵");
 atomic("落点：库精灵放到契约兽占的格", d2, () => drop(d2, 8, { kind: "library", team: 0, pet: { race_id: 6982 } }), "占的格");
 atomic("落点：不认识的拖拽类型", d2, () => drop(d2, 3, { kind: "什么" }), "不认识的拖拽类型");

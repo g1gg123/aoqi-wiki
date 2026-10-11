@@ -1758,7 +1758,12 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             actual = [b for b, group in by_base.items() if chosen[0] in group]
             raise ValueError("背包里实例 %s 的本体是 %s，不是 %s" % (iid, actual[0] if actual else "未知", base))
         by_base[base] = chosen
-    slots, warnings = build_slots(decoded, by_base, info)
+    # 独立占格单位（主精灵 + 独立契约/召唤）先认领背包实例，携带单位改挑同一本体的另一只：
+    # 同一个实体在本方最多当**一个**单位（规格第 3 节），否则两个身份会落成同一个 uid。
+    from aoqi_client.formation_code import independent_instance_ids
+
+    avoid = independent_instance_ids(decoded, info, by_base)
+    slots, warnings = build_slots(decoded, by_base, info, avoid)
     units, placed, progressions = [], {}, {}
 
     def take_progression(pet, unit, detail=None):

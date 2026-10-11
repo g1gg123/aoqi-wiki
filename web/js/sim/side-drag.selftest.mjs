@@ -1,0 +1,536 @@
+#!/usr/bin/env node
+// 布阵共存、拖拽上下阵的**前端行为**自检（2026-10-11 规格第 3、4 节的 R1/R2）。
+// 用最小 DOM stub 真实执行 side.js 的纯函数、grid.js 的 renderGrid / renderDropZone /
+// startPointerDrag，断言「真实拖拽事件 + 真实落点解析 + 真实状态变更」，不匹配源码字符串。
+// 由 tests/sim/test_side_drag_frontend.py 调用；也可单独运行：
+//   node web/js/sim/side-drag.selftest.mjs
+// 退出码 0 = 全部通过。
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const load = (name) => import(pathToFileURL(path.join(here, name)).href);
+
+// ---------------------------------------------------------------- 最小 DOM stub
+class StubNode {}
+class StubElement extends StubNode {
+  constructor(tag) {
+    super();
+    this.tagName = String(tag).toUpperCase();
+    this.childNodes = [];
+    this.parentNode = null;
+    this.className = "";
+    this.style = { cssText: "" };
+    this._attributes = {};
+    this._listeners = {};
+  }
+  get children() { return this.childNodes.filter((c) => c instanceof StubNode); }
+  get dataset() { return this._dataset || (this._dataset = {}); }
+  get textContent() { return this.childNodes.map((c) => (c instanceof StubNode ? c.textContent : String(c))).join(""); }
+  set textContent(v) { this.replaceChildren(String(v)); }
+  get classList() {
+    const own = () => String(this.className || "").split(/\s+/).filter(Boolean);
+    const set = (list) => { this.className = list.join(" "); };
+    return {
+      contains: (c) => own().includes(c),
+      add: (c) => { const l = own(); if (!l.includes(c)) { l.push(c); set(l); } },
+      remove: (c) => set(own().filter((x) => x !== c)),
+      toggle: (c) => { const l = own(); if (l.includes(c)) set(l.filter((x) => x !== c)); else { l.push(c); set(l); } },
+    };
+  }
+  append(...children) {
+    for (const child of children) {
+      const node = child instanceof StubNode ? child : String(child);
+      if (node instanceof StubNode) node.parentNode = this;
+      this.childNodes.push(node);
+    }
+  }
+  replaceChildren(...children) {
+    for (const child of this.childNodes) if (child instanceof StubNode) child.parentNode = null;
+    this.childNodes = [];
+    this.append(...children);
+  }
+  addEventListener(type, handler) { (this._listeners[type] = this._listeners[type] || []).push(handler); }
+  dispatchEvent(event) {
+    const ev = Object.assign({ type: "click", target: this, preventDefault() {} }, event);
+    for (const handler of (this._listeners[ev.type] || []).slice()) handler.call(this, ev);
+    return true;
+  }
+  setAttribute(key, value) {
+    this._attributes[key] = String(value);
+    if (key === "class") this.className = String(value);
+    if (key.indexOf("data-") === 0) this.dataset[key.slice(5).replace(/-([a-z])/g, (m, c) => c.toUpperCase())] = String(value);
+  }
+  getAttribute(key) { return key in this._attributes ? this._attributes[key] : null; }
+  // class 选择器子集：.a.b 与标签名；够 renderGrid / renderDropZone 用，不做完整选择器引擎
+  matches(sel) {
+    const text = String(sel).trim();
+    const parts = text.split(".").filter(Boolean);
+    if (parts.length) {
+      const tag = text.indexOf(".") === 0 ? "" : parts.shift();
+      if (tag && this.tagName !== tag.toUpperCase()) return false;
+      return parts.every((c) => this.classList.contains(c));
+    }
+    return this.tagName === text.toUpperCase();
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (!(c instanceof StubNode)) continue;
+        if (c.matches(sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  closest(sel) {
+    let node = this;
+    while (node instanceof StubElement) {
+      if (node.matches(sel)) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+  remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this); }
+  removeChild(child) { this.childNodes = this.childNodes.filter((c) => c !== child); }
+  insertBefore(child, before) { if (before) before.parentNode.insertBefore(child, before); else this.append(child); }
+  scrollIntoView() {}
+  focus() {}
+}
+
+globalThis.Node = StubNode;
+let pointed = null;                          // elementFromPoint 的返回（测试里按需设置）
+globalThis.document = {
+  body: new StubElement("body"),
+  createElement: (tag) => new StubElement(tag),
+  addEventListener: (type, handler) => { (documentEvents[type] = documentEvents[type] || []).push(handler); },
+  removeEventListener: (type, handler) => {
+    documentEvents[type] = (documentEvents[type] || []).filter((h) => h !== handler);
+  },
+  getElementById: () => null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  elementFromPoint: () => pointed,
+};
+const documentEvents = {};
+const memory = new Map();
+globalThis.window = {
+  localStorage: {
+    getItem: (k) => (memory.has(k) ? memory.get(k) : null),
+    setItem: (k, v) => { memory.set(k, String(v)); },
+    removeItem: (k) => { memory.delete(k); },
+  },
+  addEventListener: () => {},
+  location: { hash: "" },
+};
+globalThis.fetch = () => Promise.reject(new Error("自检不联网"));
+
+const rawSide = await load("side.js");
+// Explicit authoritative kind for the synthetic servant fixtures; unknown-data cases
+// below call rawSide with their own resolver instead of inheriting this fixture.
+const fixtureKinds = { carryKindOf: () => "神使" };
+const side = Object.assign({}, rawSide, {
+  setLink: (s, p, r, k, t, o) => rawSide.setLink(s, p, r, k, t, { ...fixtureKinds, ...o }),
+  placeFromLibrary: (s, p, r, o) => rawSide.placeFromLibrary(s, p, r, { ...fixtureKinds, ...o }),
+  applyDrop: (s, t, p, o) => rawSide.applyDrop(s, t, p, { ...fixtureKinds, ...o }),
+  duplicatesIn: (s, b, o) => rawSide.duplicatesIn(s, b, { ...fixtureKinds, ...o }),
+  lineupErrors: (s, l, o) => rawSide.lineupErrors(s, l, { ...fixtureKinds, ...o }),
+});
+const grid = await load("grid.js");
+const link = await load("link.js");
+const consts = await load("consts.js");
+
+// ---------------------------------------------------------------- 断言脚手架
+const results = [];
+const assert = (cond, why) => { if (!cond) throw new Error(why); };
+async function check(name, fn) {
+  try { await fn(); results.push({ name, ok: true }); }
+  catch (err) { results.push({ name, ok: false, why: (err && err.message) ? err.message : String(err) }); }
+}
+const snap = (x) => JSON.stringify(x);
+const errText = (fn) => { try { fn(); return ""; } catch (e) { return String((e && e.message) || e); } };
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const flush = async () => { for (let i = 0; i < 6; i++) await tick(); };
+
+// 原子性：操作抛错后入参必须一字不变
+function atomic(name, s, fn, expectText) {
+  return check(name + "（中文拒绝且状态不变）", () => {
+    const before = snap(s);
+    const text = errText(fn);
+    assert(text.indexOf(expectText) >= 0, "拒绝原因不对：" + text);
+    assert(snap(s) === before, "失败后入参被改动了");
+  });
+}
+
+// ---------------------------------------------------------------- 夹具
+// 真实本体关系：6855 是本体，7001 是它的皮肤；7573 是真实神使；7272 是契约精灵。
+const CATALOG = [
+  { race_id: 6855, base_race_id: 6855, name: "[灵初]本体甲" },
+  { race_id: 7001, base_race_id: 6855, name: "[灵初]皮肤甲" },
+  { race_id: 7272, base_race_id: 7272, name: "[灵初]契约乙" },
+  { race_id: 7573, base_race_id: 7573, name: "[灵初]神使丙" },
+  { race_id: 7355, base_race_id: 7355, name: "[灵初]本体丁" },
+  { race_id: 166645, base_race_id: 166645, name: "[灵初]白板" },
+];
+const baseOf = side.baseOfMap(CATALOG);
+const NAMES = Object.fromEntries(CATALOG.map((p) => [p.race_id, p.name]));
+const names = (race) => NAMES[race] || String(race);
+
+const fixture = () => {
+  let s = side.emptySide();
+  s = side.placeMain(s, 0, 6855);                       // 1 号格：本体甲
+  s = side.placeMain(s, 4, 7355);                       // 5 号格：本体丁
+  s = side.setLink(s, 0, 7272, "契约", 8);              // 9 号格：甲的契约精灵
+  s = side.setLink(s, 4, 7573, "神使", 4);              // 5 号格：丁的同格神使
+  s = side.setExtra(s, "p0", { schemes: [{ stargod: [{ id: 66, level: 8 }] }], scheme: 0,
+    panel_override: { "强化之力": 12 }, plugins: ["星神:气贯星河"] });
+  s = side.setExtra(s, "a4", { plugins_add: ["星神:神使"] });
+  s = side.setExtra(s, "a8", { plugins_add: ["星神:契约"] });
+  s = side.setElementSkill(s, 506496, 0);
+  return s;
+};
+const drop = (s, target, payload, opts) => side.applyDrop(s, target, payload,
+  Object.assign({ team: 0, baseOf, nameOf: names }, opts || {}));
+const cellPayload = (slot, role, kind2, race) => ({ kind: "cell", team: 0, slot, role, kind2, race, label: "x" });
+
+// ---------------------------------------------------------------- A. 神使与独立本体共存（R1）
+await check("A01 先上独立本体 X，再给主人设真实神使 X：成功且身份、uid、养成互不覆盖", () => {
+  let s = side.placeMain(side.emptySide(), 2, 6855);                    // 独立本体甲占 3 号格
+  s = side.setExtra(s, "p2", { schemes: [{ stargod: [{ id: 66, level: 8 }] }], scheme: 0 });
+  s = side.placeMain(s, 0, 7355);                                        // 主人（本体丁）1 号格
+  s = side.setLink(s, 0, 6855, "神使", 0, { baseOf });                   // 丁携带本体甲作神使
+  const indep = side.occupantsAt(s, 2);
+  const serv = side.occupantsAt(s, 0);
+  assert(indep.length === 1 && indep[0].race === 6855 && indep[0].identity === side.IDENTITY_INDEPENDENT, "独立单位没保住");
+  assert(serv.length === 2 && serv[1].race === 6855 && serv[1].identity === side.IDENTITY_SERVANT, "神使没设上");
+  assert(serv[1].key === "a0" && serv[0].key === "p0", "两个身份没有各自的 extras 键");
+  assert(side.schemeState(s, "p2").schemes[0].stargod[0].id === 66
+    && !(s.extras.a0 && s.extras.a0.schemes), "独立单位的养成被神使覆盖了");
+  assert(side.lineupErrors(s, null, { baseOf }).length === 0, "合法共存被判成错误："
+    + side.lineupErrors(s, null, { baseOf }).join("；"));
+});
+
+await check("A02 先设真实神使 X，再独立上 X 的皮肤：成功，且重复诊断不报错", () => {
+  let s = side.placeMain(side.emptySide(), 0, 7355);
+  s = side.setLink(s, 0, 6855, "神使", 0, { baseOf });
+  s = side.placeFromLibrary(s, 3, 7001, { baseOf });                     // 甲的皮肤作为独立单位
+  const occ = side.occupantsAt(s, 3);
+  assert(occ.length === 1 && occ[0].race === 7001, "皮肤独立单位没上阵");
+  assert(side.occupantsAt(s, 0).some((o) => o.identity === side.IDENTITY_SERVANT && o.race === 6855), "神使丢了");
+  assert(side.duplicatesIn(s, baseOf).length === 0, "共存被误判重复：" + side.duplicatesIn(s, baseOf).join("；"));
+  // 存档往返（normalizeSide 后仍然合法）
+  const restored = side.normalizeSide(JSON.parse(snap(s)));
+  assert(side.duplicatesIn(restored, baseOf).length === 0, "刷新/存档恢复后变成重复");
+});
+
+await check("A03 两个独立单位用同一本体的不同皮肤：拒绝并给出已有位置", () => {
+  let s = side.placeMain(side.emptySide(), 0, 6855);
+  const text = errText(() => side.placeFromLibrary(s, 3, 7001, { baseOf }));
+  assert(text.indexOf("已在 1 号格") >= 0, "没有指出已有位置：" + text);
+});
+
+await check("A04 两位主人携带同一本体神使：拒绝；替换自己的原神使仍可操作", () => {
+  let s = side.placeMain(side.emptySide(), 0, 7355);
+  s = side.placeMain(s, 1, 7001);                                        // 第二位主人（皮肤甲）
+  s = side.setLink(s, 0, 6855, "神使", 0, { baseOf });                   // 1 号格先带神使甲
+  const text = errText(() => side.setLink(s, 1, 6855, "神使", 1, { baseOf }));
+  assert(text.indexOf("已在 1 号格") >= 0, "同一只神使挂两位主人没有被拒绝：" + text);
+  // 替换自己的原神使：允许（7355 主人换成 7573 神使）
+  const replaced = side.setLink(s, 0, 7573, "神使", 0, { baseOf });
+  assert(replaced.formation.ps.find((e) => e.p === 0).a.r === 7573, "替换自己的神使失败");
+});
+
+await check("A04b 同一主人先挂神使再换成契约（同本体）：仍是替换自己，不判重复", () => {
+  let s = side.placeMain(side.emptySide(), 0, 7355);
+  s = side.setLink(s, 0, 6855, "神使", 0, { baseOf });
+  const next = side.setLink(s, 0, 6855, "契约", 8, { baseOf });
+  const e = next.formation.ps.find((x) => x.p === 0);
+  assert(e.a.r === 6855 && e.a.p === 8 && e.ar === undefined, "换种类失败：" + snap(e));
+});
+
+await check("A05 独立单位与神使同本体、主人自己的神使本体与主人相同：合法（不靠 raceId 绕过组内限制）", () => {
+  // 丁当主人携带丁自己这个本体：神使组内只有一只，合法
+  let s = side.placeMain(side.emptySide(), 4, 7355);
+  s = side.setLink(s, 4, 7355, "神使", 4, { baseOf });
+  assert(side.lineupErrors(s, null, { baseOf }).length === 0, "自己带自己的本体被误判："
+    + side.lineupErrors(s, null, { baseOf }).join("；"));
+  // 但同一本体作为**独立单位**再上一只仍然拒绝
+  const text = errText(() => side.placeFromLibrary(s, 0, 7355, { baseOf }));
+  assert(text.indexOf("已在 5 号格") >= 0, "独立组内重复没有被拒绝：" + text);
+});
+
+// ---------------------------------------------------------------- B. 拖拽上阵/移动/交换（R2）
+await check("A06 图鉴拖到空格＝上阵、拖到已有主精灵格＝替换；契约兽占的格与跨阵拒绝", () => {
+  const fx = fixture();
+  const placed = drop(fx, 3, { kind: "library", team: 0, pet: { race_id: 7573 }, label: "神使丙" });
+  assert(side.occupantsAt(placed.side, 3)[0].race === 7573 && placed.message.indexOf("放到 4 号格") >= 0, "上阵失败：" + placed.message);
+  const replaced = drop(fx, 4, { kind: "library", team: 0, pet: { race_id: 7573 }, label: "神使丙" });
+  assert(replaced.message.indexOf("替换") >= 0 && side.occupantsAt(replaced.side, 4)[0].race === 7573, "替换失败");
+  assert(!replaced.side.extras.a4, "替换后旧神使的 extras 没清理");
+  const text = errText(() => drop(fx, 8, { kind: "library", team: 0, pet: { race_id: 7573 } }));
+  assert(text.indexOf("占的格") >= 0, "契约兽占的格没有被拒绝：" + text);
+  const cross = errText(() => drop(fx, 3, { kind: "library", team: 1, pet: { race_id: 7573 } }));
+  assert(cross.indexOf("跨左右阵") >= 0, "跨阵没有被拒绝：" + cross);
+});
+
+await check("A07 主精灵移动到空格：同格神使、extras、元能技引用一起迁移", () => {
+  const fx = fixture();
+  const moved = drop(fx, 6, cellPayload(4, "main"));
+  assert(side.occupantsAt(moved.side, 6).some((o) => o.identity === side.IDENTITY_SERVANT && o.race === 7573), "同格神使没跟着走");
+  assert(moved.side.extras.p6 === undefined && moved.side.extras.a6 && !moved.side.extras.a4,
+    "神使的 extras 键没跟着换：" + JSON.stringify(Object.keys(moved.side.extras)));
+  assert(moved.side.extras.a6.plugins_add[0] === "星神:神使", "神使的养成没跟着走");
+  assert(moved.side.extras.p0 && moved.side.extras.p0.schemes, "没动的那一格 extras 被改动了");
+  const swapped = drop(moved.side, 0, cellPayload(6, "main"));
+  assert(swapped.message.indexOf("已交换") >= 0, "交换失败：" + swapped.message);
+  // 元能技目标格随身份走：0 号格 → 6 号格
+  const target = drop(fx, 6, cellPayload(0, "main"));
+  assert(side.elementSkillOf(target.side).targetSlot === 6, "元能技目标格没有跟着迁移");
+  assert(side.elementSkillOf(fx).targetSlot === 0, "原阵容被改动了");
+});
+
+await check("A07b 独立契约精灵拖到空格：主人与养成不变", () => {
+  const fx = fixture();
+  const moved = drop(fx, 6, cellPayload(8, "link", "契约", 7272));
+  assert(moved.side.formation.ps.find((e) => e.a && e.a.p === 6).p === 0, "主人引用变了");
+  assert(moved.side.extras.a6.plugins_add[0] === "星神:契约" && !moved.side.extras.a8, "养成没跟着走");
+});
+
+// ---------------------------------------------------------------- C. 拖到下阵区（R2 下阵）
+await check("A08 主精灵拖到下阵区：移除主体、同格神使、独立契约与 extras/位置引用", () => {
+  const fx = fixture();
+  const out = drop(fx, side.DROP_ZONE, cellPayload(0, "main"));
+  assert(!side.occupantsAt(out.side, 0).length, "主体没下阵");
+  assert(!side.occupantsAt(out.side, 8).length, "独立契约兽没一起下阵");
+  assert(!out.side.extras.p0 && !out.side.extras.a8, "extras 没清理");
+  assert(side.elementSkillOf(out.side) === null, "失效的元能技目标引用没清理");
+  assert(out.side.extras.a4 && side.occupantsAt(out.side, 4).length === 2, "动了别人格子的单位");
+  assert(out.message.indexOf("下阵") >= 0, "没有成功提示：" + out.message);
+});
+
+await check("A09 独立契约拖到下阵区：只解除关联，主人保留", () => {
+  const fx = fixture();
+  const out = drop(fx, side.DROP_ZONE, cellPayload(8, "link", "契约", 7272));
+  assert(side.occupantsAt(out.side, 0).length === 1 && side.occupantsAt(out.side, 0)[0].role === "main", "主人被删了");
+  assert(!out.side.formation.ps.find((e) => e.a && e.a.p === 8), "关联没解除");
+  assert(!out.side.extras.a8 && out.side.extras.p0, "extras 清理不对");
+  assert(out.message.indexOf("主人保留") >= 0, "提示没说明主人保留：" + out.message);
+});
+
+await check("A09b 同格神使单独拖到下阵区：只解除神使，主人保留、主人的技能目标引用保留", () => {
+  const fx = fixture();
+  const out = drop(fx, side.DROP_ZONE, cellPayload(4, "link", "神使", 7573));
+  const owner = out.side.formation.ps.find((e) => e.p === 4);
+  assert(owner && owner.r === 7355 && !owner.a, "主人被误删或被清成空：" + snap(owner));
+  assert(out.side.extras.p0 && side.elementSkillOf(out.side).targetSlot === 0, "主人的技能目标引用被误清");
+  assert(!out.side.extras.a4, "神使的 extras 没清理");
+  assert(out.message.indexOf("神使") >= 0 && out.message.indexOf("主人保留") >= 0, "提示不对：" + out.message);
+  const ownerTarget = side.setElementSkill(fx, 506496, 4);
+  const removed = drop(ownerTarget, side.DROP_ZONE, cellPayload(4, "link", "神使", 7573));
+  assert(side.elementSkillOf(removed.side).targetSlot === 4, "解除同格神使误清仍在场主人目标");
+});
+
+await check("A10 落空/取消/载荷缺失不删任何东西；库条目拖到下阵区不删已有单位", () => {
+  const fx = fixture();
+  const before = snap(fx);
+  assert(errText(() => drop(fx, side.DROP_ZONE, { kind: "library", team: 0, pet: { race_id: 7573 } })).indexOf("精灵库") >= 0,
+    "库条目拖到下阵区没有中文说明");
+  assert(errText(() => drop(fx, side.DROP_ZONE, null)).indexOf("拖拽数据不合法") >= 0, "空载荷没有拒绝");
+  assert(errText(() => drop(fx, side.DROP_ZONE, { kind: "cell", team: 0, slot: 99 })).indexOf("格号不合法") >= 0,
+    "非法来源格号没有拒绝");
+  assert(errText(() => drop(fx, 3, { kind: "cell", team: 0, slot: 4, role: "link", kind2: "神使" })).indexOf("神使与主人同格") >= 0,
+    "神使拖到阵格没有被明确拒绝");
+  assert(snap(fx) === before, "失败路径改动了阵容");
+});
+
+// ---------------------------------------------------------------- D. 真实拖拽事件（鼠标 HTML5 + 触屏指针）
+function renderLarge(s, onDropTarget) {
+  const box = new StubElement("div");
+  box.append(grid.renderGrid(0, s, { size: "large", names: NAMES, onDropTarget, onCell: () => {} }));
+  const zone = grid.renderDropZone({ onDropTarget });
+  if (zone) box.append(zone);
+  return box;
+}
+const cellOf = (box, slot) => box.querySelectorAll(".sim-cell").find((c) => Number(c.dataset.slot) === slot);
+const unitOf = (cell, name) => cell.querySelectorAll(".sim-unit").find((u) => u.textContent.indexOf(name) >= 0);
+const fakeDataTransfer = () => ({ types: [grid.DRAG_MIME], getData: () => "null", setData: () => {} });
+
+await check("A10b 鼠标 HTML5：库条目拖到空格上阵；单位拖到下阵区下阵；高亮与载荷都清理", async () => {
+  let s = side.placeMain(side.emptySide(), 0, 6855);
+  const calls = [];
+  const box = renderLarge(s, (target, payload) => calls.push([target, payload]));
+  const zone = box.querySelectorAll(".sim-dropzone");
+  assert(zone.length === 1, "没有渲染下阵区");
+  // 库 → 空格：载荷由 dragstart 写入（自检里直接写入同一个模块变量）
+  grid.setDragPayload({ kind: "library", team: 0, pet: { race_id: 7573 }, label: "神使丙" });
+  const target = cellOf(box, 3);
+  target.classList.add("drop-hover");
+  target.dispatchEvent({ type: "drop", dataTransfer: fakeDataTransfer() });
+  assert(calls.length === 1 && calls[0][0] === 3, "格子上阵落点不对：" + snap(calls));
+  assert(calls[0][1].pet.race_id === 7573, "载荷丢了");
+  assert(!target.classList.contains("drop-hover"), "落点高亮没清理");
+  assert(grid.getDragPayload() === null, "拖拽载荷没清理");
+  // 单位 → 下阵区
+  const calls2 = [];
+  const box2 = renderLarge(s, (t, p) => calls2.push([t, p]));
+  const zone2 = box2.querySelectorAll(".sim-dropzone")[0];
+  grid.setDragPayload(cellPayload(0, "main", undefined, 6855));
+  zone2.dispatchEvent({ type: "drop", dataTransfer: fakeDataTransfer() });
+  assert(calls2.length === 1 && calls2[0][0] === grid.DROP_ZONE, "下阵区落点不是 DROP_ZONE：" + snap(calls2));  assert(grid.getDragPayload() === null, "下阵后载荷没清理");
+  assert(zone2.classList.contains("drop-hover") === false, "下阵区高亮没清理：" + zone2.className);
+});
+
+await check("A10c 触屏指针拖拽：超过阈值才算拖拽、落点用 pointerId 那根手指、另一根手指不结束", async () => {
+  const s = side.placeMain(side.emptySide(), 0, 6855);
+  const calls = [];
+  const box = renderLarge(s, (t, p) => calls.push([t, p]));
+  const source = unitOf(cellOf(box, 0), "本体甲");
+  assert(source, "没有找到可拖拽的单位节点");
+  pointed = cellOf(box, 5);
+  // 1) 不足阈值：抬起时什么都不做（保留点击）
+  grid.startPointerDrag({ pointerId: 1, button: 0, clientX: 10, clientY: 10, preventDefault() {} },
+    cellPayload(0, "main"), { onDropTarget: (t, p) => calls.push([t, p]) });
+  documentEvents.pointerup.slice().forEach((h) => h({ pointerId: 1, clientX: 12, clientY: 12 }));
+  assert(calls.length === 0, "没超过阈值也触发了落点");
+  // 2) 另一根手指抬起：当前拖拽继续
+  grid.startPointerDrag({ pointerId: 7, button: 0, clientX: 10, clientY: 10, preventDefault() {} },
+    cellPayload(0, "main"), { onDropTarget: (t, p) => calls.push([t, p]) });
+  documentEvents.pointermove.slice().forEach((h) => h({ pointerId: 7, clientX: 40, clientY: 40, cancelable: true, preventDefault() {} }));
+  documentEvents.pointerup.slice().forEach((h) => h({ pointerId: 9, clientX: 40, clientY: 40 }));
+  assert(calls.length === 0, "别的 pointerId 结束了当前拖拽");
+  assert(cellOf(box, 5).classList.contains("drop-hover"), "拖拽中落点没有高亮");
+  documentEvents.pointerup.slice().forEach((h) => h({ pointerId: 7, clientX: 40, clientY: 40 }));
+  assert(calls.length === 1 && calls[0][0] === 5, "触屏落点不对：" + snap(calls));
+  assert(!cellOf(box, 5).classList.contains("drop-hover"), "触屏落点高亮没清理");
+  assert(document.body.classList.contains("sim-dragging") === false, "拖拽中的 body 类没清理");
+  // 3) 触屏拖到下阵区
+  const calls3 = [];
+  pointed = box.querySelectorAll(".sim-dropzone")[0];
+  grid.startPointerDrag({ pointerId: 3, button: 0, clientX: 100, clientY: 100, preventDefault() {} },
+    cellPayload(4, "main"), { onDropTarget: (t, p) => calls3.push([t, p]) });
+  documentEvents.pointermove.slice().forEach((h) => h({ pointerId: 3, clientX: 100, clientY: 140, cancelable: true, preventDefault() {} }));
+  documentEvents.pointerup.slice().forEach((h) => h({ pointerId: 3, clientX: 100, clientY: 140 }));
+  assert(calls3.length === 1 && calls3[0][0] === grid.DROP_ZONE, "触屏下阵落点不对：" + snap(calls3));
+  // 4) pointercancel：不删、不改
+  const calls4 = [];
+  grid.startPointerDrag({ pointerId: 5, button: 0, clientX: 0, clientY: 0, preventDefault() {} },
+    cellPayload(0, "main"), { onDropTarget: (t, p) => calls4.push([t, p]) });
+  documentEvents.pointermove.slice().forEach((h) => h({ pointerId: 5, clientX: 60, clientY: 60, cancelable: true, preventDefault() {} }));
+  documentEvents.pointercancel.slice().forEach((h) => h({ pointerId: 5 }));
+  assert(calls4.length === 0, "取消拖拽仍然触发了落点");
+  assert(documentEvents.pointerup.length === 0 && documentEvents.pointermove.length === 0
+    && documentEvents.pointercancel.length === 0, "取消后监听没有清理：" + JSON.stringify(Object.keys(documentEvents)));
+});
+
+await check("A10d 触屏下阵后合成 click 不误触选格/重新上阵", async () => {
+  let s = side.placeMain(side.emptySide(), 0, 6855);
+  const picked = [];
+  const box = new StubElement("div");
+  box.append(grid.renderGrid(0, s, { size: "large", names: NAMES, onCell: (slot) => picked.push(slot),
+    onDropTarget: () => {} }));
+  const source = unitOf(cellOf(box, 0), "本体甲");
+  pointed = box.querySelectorAll(".sim-dropzone")[0] || null;
+  const zone = grid.renderDropZone({ onDropTarget: () => {} });
+  box.append(zone);
+  pointed = zone;
+  grid.startPointerDrag({ pointerId: 2, button: 0, clientX: 5, clientY: 5, preventDefault() {} },
+    cellPayload(0, "main"), { onDropTarget: () => {} });
+  documentEvents.pointermove.slice().forEach((h) => h({ pointerId: 2, clientX: 5, clientY: 60, cancelable: true, preventDefault() {} }));
+  documentEvents.pointerup.slice().forEach((h) => h({ pointerId: 2, clientX: 5, clientY: 60 }));
+  let blocked = false;
+  const clickEvent = { pointerId: 2, detail: 1, preventDefault() {}, stopImmediatePropagation() { blocked = true; } };
+  // Dispatch the actual compatibility click through document capture, then bubble.
+  documentEvents.click.slice().forEach((h) => h(clickEvent));
+  if (!blocked) cellOf(box, 0).dispatchEvent({ type: "click" });
+  assert(blocked, "合成 click 未被拦截");
+  assert(picked.length === 0, "拖拽结束时的 click 误触了选格：" + JSON.stringify(picked));
+  assert(source, "拖拽源节点缺失");
+  cellOf(box, 0).dispatchEvent({ type: "click" });
+  assert(picked.length === 1, "正常后续点击也被屏蔽");
+});
+
+await check("R4 旧拖拽载荷不能下阵、移动、交换已替换的主精灵或关联", () => {
+  const original = fixture();
+  const replaced = side.placeMain(original, 0, 9999);
+  const oldMain = cellPayload(0, "main", undefined, 6855);
+  for (const target of [side.DROP_ZONE, 3, 4, 0]) {
+    assert(errText(() => drop(replaced, target, oldMain)).includes("来源已变化"), "过期主体载荷被接受：" + target);
+  }
+  const changedLink = side.setLink(original, 4, 9999, "神使", 4);
+  const oldLink = cellPayload(4, "link", "神使", 7573);
+  assert(errText(() => drop(changedLink, side.DROP_ZONE, oldLink)).includes("来源已变化"), "过期神使载荷误删新神使");
+  const changedOwner = side.placeMain(original, 0, 9999);
+  const newContract = side.setLink(changedOwner, 0, 7272, "契约", 8);
+  const oldContract = { ...cellPayload(8, "link", "契约", 7272), ownerSlot: 0, ownerRace: 6855 };
+  assert(errText(() => drop(newContract, 3, oldContract)).includes("来源已变化"), "旧主人关联载荷被接受");
+  assert(side.mainAt(replaced, 0).r === 9999 && side.mainAt(changedLink, 4).a.r === 9999, "拒绝时修改状态");
+});
+
+await check("R5 仅官方真实神使放行；天觉、书灵、旧缺kind存档及接口失败保守去重", () => {
+  let s = rawSide.placeMain(rawSide.emptySide(), 0, 7355);
+  s = rawSide.setLink(s, 0, 7573, "神使", 0);
+  for (const kind of ["天觉召唤", "书灵", null]) {
+    const opts = { baseOf, carryKindOf: () => kind };
+    assert(errText(() => rawSide.placeFromLibrary(s, 3, 7573, opts)).includes("已在"), "非真实神使放行：" + kind);
+    const dup = rawSide.placeMain(s, 3, 7573);
+    assert(rawSide.duplicatesIn(dup, baseOf, opts).length === 1, "导入旧存档漏诊断：" + kind);
+  }
+  assert(rawSide.placeFromLibrary(s, 3, 7573, { baseOf, carryKindOf: () => "神使" }).formation.ps.length === 2,
+    "真实神使未放行");
+  assert(link.carryKindFromInfo({ available: false, candidates: [{ races: [7573], kind: "神使" }] }, 7573) === null,
+    "接口失败伪造合法神使");
+  const merged = { candidates: [{ races: [7573, 7001], kinds: ["神使", "书灵"], kind: "神使" }] };
+  assert(link.carryKindFromInfo(merged, 7573) === null, "旧多类响应把展示kind当实际kind");
+  merged.candidates[0].race_kinds = { 7573: "神使", 7001: "书灵" };
+  assert(link.carryKindFromInfo(merged, 7573) === "神使" && link.carryKindFromInfo(merged, 7001) === "书灵",
+    "逐race实际kind解析错误");
+  assert(link.carryWarnings(s, () => null).length === 1, "缺实际kind未给诊断");
+  assert(!s.formation.ps[0].a.kind, "污染官方formation字段");
+});
+
+await check("A10e 只读迷你棋盘（没有 onDropTarget）不渲染下阵区", () => {
+  const s = side.placeMain(side.emptySide(), 0, 6855);
+  const box = new StubElement("div");
+  box.append(grid.renderGrid(0, s, { size: "small", names: NAMES }));
+  assert(box.querySelectorAll(".sim-dropzone").length === 0, "只读棋盘出现了下阵区");
+  assert(grid.renderDropZone({}) === null, "没有落点回调时不该返回下阵区");
+});
+
+// ---------------------------------------------------------------- E. 统计与诊断
+await check("E1 counts 只把独立占格单位计入 occupied，同格神使不计；重复诊断按身份分组", () => {
+  const s = fixture();
+  const c = side.counts(s);
+  assert(c.mains === 2 && c.links === 1 && c.servants === 1 && c.occupied === 3, "统计不对：" + snap(c));
+  const dup = side.placeMain(side.placeMain(side.emptySide(), 0, 6855), 3, 7001);
+  const msgs = side.duplicatesIn(dup, baseOf);
+  assert(msgs.length === 1 && msgs[0].indexOf("1号格主精灵") >= 0 && msgs[0].indexOf("4号格主精灵") >= 0,
+    "重复诊断文本不对：" + JSON.stringify(msgs));
+});
+
+await check("R3 我方七人，PVE敌方九人；满员可移动替换和设置同格神使", () => {
+  const full = side.emptySide();
+  full.formation.ps = Array.from({ length: 7 }, (_, p) => ({ p, r: 10000 + p }));
+  const before = snap(full);
+  assert(errText(() => side.placeFromLibrary(full, 7, 11000)).includes("最多上阵 7 人"), "第八主体未拦截");
+  assert(errText(() => side.setLink(full, 0, 11000, "契约", 8)).includes("最多上阵 7 人"), "第八独立关联未拦截");
+  assert(snap(full) === before, "超员操作修改了入参");
+  assert(side.counts(side.moveMain(full, 0, 8)).occupied === 7, "满员移动被阻止");
+  assert(side.counts(side.placeFromLibrary(full, 0, 11000)).occupied === 7, "满员替换被阻止");
+  assert(side.counts(side.setLink(full, 0, 11000, "神使", 0)).occupied === 7, "神使占人数");
+  const nine = side.emptySide();
+  nine.formation.ps = Array.from({ length: 9 }, (_, p) => ({ p, r: 10000 + p }));
+  assert(side.lineupErrors(nine, null, { team: 0 }).some((e) => e.includes("最多上阵 7 人")), "导入超员我方未诊断");
+  assert(side.lineupErrors(nine, null, { team: 1, pvp: false }).length === 0, "PVE敌方九人误拦截");
+  assert(side.lineupErrors(nine, null, { team: 1, pvp: true }).some((e) => e.includes("最多上阵 7 人")), "PVP敌方漏校验");
+});
+
+// ---------------------------------------------------------------- 汇总
+const failed = results.filter((r) => !r.ok);
+for (const r of results) {
+  if (!r.ok) console.log("失败  " + r.name + "：" + r.why);
+}
+console.log("通过 " + (results.length - failed.length) + "/" + results.length);
+process.exit(failed.length ? 1 : 0);

@@ -22,6 +22,26 @@ export const NO_CARRY_OWNER_NOTE = "本方没有可携带神使、天觉召唤�
 export const NO_SUMMON_OWNER_NOTE = "本方没有具备官方召唤关系的主人；请先上阵召唤师或与契约精灵有官方关系的主体";
 const UNKNOWN_KIND = "未登记携带类型";
 
+// Only an exact, authoritative relation may enable the servant coexistence exception.
+// Older merged responses with several kinds cannot identify a particular skin safely.
+export function carryKindFromInfo(info, race) {
+  if (!info || info.available === false) return null;
+  const row = (info.candidates || []).find((c) => (c.races || []).includes(race));
+  if (!row) return null;
+  if (row.race_kinds && row.race_kinds[String(race)]) return row.race_kinds[String(race)];
+  const kinds = row.kinds && row.kinds.length ? row.kinds : [row.kind];
+  return kinds.length === 1 && CARRY_KINDS.includes(kinds[0]) ? kinds[0] : null;
+}
+
+export function carryResolver(infos) {
+  return (owner, race) => carryKindFromInfo(infos.get(owner), race);
+}
+
+export function carryWarnings(side, resolve) {
+  return (((side || {}).formation || {}).ps || []).filter((e) => e.a && Number(e.ar) === 2
+    && !resolve(e.r, e.a.r)).map((e) => (e.p + 1) + " 号格携带关系尚未确认，暂不放行同本体共存");
+}
+
 export function createLinkState() {
   return { entry: ENTRY_CONTRACT, owner: null, ownerTouched: false, race: null, target: null, token: 0 };
 }
@@ -84,10 +104,13 @@ function finishOptions(list) {
 /** 携带入口的候选：三类全保留，真实精灵名开头 + 具体种类后缀 + 可用性/原因。
  *
  *  同一本体多类时按 `kinds` 全部标出，可提交 race 必须由后端 modeled_races 精确确认。
- *  旧接口只有单一已建模种类时保持兼容；多类信息不足时保守禁用。 */
-export function carryOptions(info, names) {
+ *  旧接口只有单一已建模种类时保持兼容；多类信息不足时保守禁用。
+ *  `already`（{本体raceId: "3 号格"}）是**别人的神使**已占的本体：同一只神使不能挂两位主人
+ *  （规格第 3 节），这里同样禁用并写明位置，与后端 `_seat_duplicate_errors` 同一口径。 */
+export function carryOptions(info, names, already) {
   const rows = (info && Array.isArray(info.candidates)) ? info.candidates : [];
   const modeled = modeledKinds(info);
+  const taken = already || {};
   const out = rows.map((c) => {
     const kind = String((c && c.kind) || "").trim() || UNKNOWN_KIND;
     const kinds = (c && Array.isArray(c.kinds) && c.kinds.length) ? c.kinds.slice() : [kind];
@@ -98,10 +121,12 @@ export function carryOptions(info, names) {
     const exact = c && Array.isArray(c.modeled_races) ? c.modeled_races.filter((r) => races.includes(r))
       : (kinds.length === 1 && modeled.includes(kind) ? races : []);
     const race = exact.length ? exact[0] : (races.length ? races[0] : identity);
+    const occupied = carryKindFromInfo(info, race) === "神使" ? (taken[identity] || taken[race]) : null;
     const reasons = [];
     if (c && c.buildable === false) reasons.push("缺少养成模板 5");
     if (!exact.length) reasons.push(UNMODELED_REASON);
     if (info && info.available === false) reasons.push("携带关系暂不可用");
+    if (occupied) reasons.push("已是 " + occupied + "的神使（同一只神使不能挂两位主人）");
     return {
       race,
       name, short: shortName(name), kind, kinds, identity, tail: kinds.join("、"),
@@ -110,6 +135,24 @@ export function carryOptions(info, names) {
     };
   });
   return finishOptions(out);
+}
+
+/** 本方**别的格子**已经占用的神使本体 → 位置说明（同一只神使不能挂两位主人，规格第 3 节）。
+ *
+ *  只看 `ar=2` 的同格携带关系；主人自己原有的那只不算（替换自己是允许的）。 */
+export function servantsOnOtherOwners(side, ownerSlot, names, baseOf, carryKindOf) {
+  const table = {};
+  const asBase = (race) => (baseOf ? baseOf(race) : race);
+  for (const e of ((side || {}).formation || {}).ps || []) {
+    if (!e || !e.a || Number(e.ar) !== 2 || e.p === ownerSlot) continue;
+    if (e.a.p !== e.p || !carryKindOf || carryKindOf(e.r, e.a.r) !== "神使") continue;
+    const key = asBase(e.a.r);
+    if (table[key] === undefined) {
+      const name = (names || {})[e.a.r] || e.a.r;
+      table[key] = (e.p + 1) + " 号格 " + shortName(name);
+    }
+  }
+  return table;
 }
 
 /** 「契约 / 召唤」入口的候选（召唤表 SummonConfig，正系数）。 */
@@ -266,7 +309,10 @@ export async function buildLinkView(state, ctx) {
       optionsNote = NO_SUMMON_OWNER_NOTE;
     }
   } else if (chosen) {
-    options = isServant ? carryOptions(chosen.info, names) : summonOptions(chosen.info, names);
+    // 神使入口：先标出「已是别的主人的神使」的本体（同一只神使不能挂两位主人）
+    const resolve = carryResolver(new Map(rows.map((r) => [r.race, r.info])));
+    const taken = isServant ? servantsOnOtherOwners(side, owner, names, o.baseOf, resolve) : null;
+    options = isServant ? carryOptions(chosen.info, names, taken) : summonOptions(chosen.info, names);
     const raw = isServant ? ((chosen.info.candidates || []).length) : ((chosen.info.contracts || []).length);
     optionsNote = isServant
       ? (chosen.info.available === false ? (chosen.info.reason || "官方携带表不可用")
@@ -304,6 +350,7 @@ export async function buildLinkView(state, ctx) {
   }
   return {
     mainless: false, entry: state.entry, owner, owners: eligible, rows, chosen, options, optionsNote,
+    carryKindOf: isServant ? carryResolver(new Map(rows.map((r) => [r.race, r.info]))) : o.carryKindOf,
     canSet: options.some((x) => x.usable),
     current: cur && cur.a ? { ownerSlot: cur.p, linkSlot: cur.a.p, race: cur.a.r, ar: cur.ar } : null,
     currentText: currentLinkText(cur, { names, carry: carryInfo, summon: summonInfo }),

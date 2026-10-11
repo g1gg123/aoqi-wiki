@@ -22,7 +22,7 @@ def _node():
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node，前端自检无法执行（保留命令：node web/js/sim/fix.selftest.mjs）")
 def test_F01_F12_前端行为自检全部通过():
     proc = subprocess.run([_node(), os.path.join("web", "js", "sim", "fix.selftest.mjs")],
-                          cwd=ROOT, capture_output=True, text=True, errors="replace")
+                          cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "前端自检失败：\n" + out
     assert "通过 5/5" in out, out
@@ -59,7 +59,7 @@ def test_F01_前端阵型代码编码与后端逐字一致():
                   "expect": encode({"ps": [{"p": 0, "r": 7532, "ar": 1, "a": {"p": 5, "r": 7397}}], "sc": {}})})
     proc = subprocess.run([_node(), os.path.join("web", "js", "sim", "fix.selftest.mjs"),
                            "--parity", json.dumps(cases, ensure_ascii=False)],
-                          cwd=ROOT, capture_output=True, text=True, errors="replace")
+                          cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "前后端编码不一致：\n" + out
     assert "通过 8/8" in out, out                      # 5 条行为断言 + 3 条编码一致性

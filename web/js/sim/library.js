@@ -210,7 +210,7 @@ export async function createLibrary(container, opts) {
           it.noTemplate ? el("span", { class: "badge" }, "无模板") : null),
         el("div", { class: "muted" }, it.sub));
       if (!o.roster) makeDraggable(row, { kind: "library", team: o.team, pet: it.pick, label: it.label },
-        { onDrop: o.onDropTo, touchHandle: ".sim-drag-handle" });
+        { onDropTarget: o.onDropTarget, touchHandle: ".sim-drag-handle" });
       return row;
     }));
     if (!all.length) listBox.append(el("div", { class: "muted" }, "没有符合条件的精灵"));

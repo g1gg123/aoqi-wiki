@@ -1,0 +1,199 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>布阵拖拽真实浏览器验收</title>
+<!-- 真实浏览器验收用的静态页：**直接 import 仓库里的真实模块**（side.js / grid.js / consts.js），
+     用真实的 HTML5 drag 事件与真实的 pointer 事件驱动，页面只做「显示结果」。
+     不复制任何落点/去重逻辑；断言在 tmp/e2e/drive.mjs 里用 CDP 输入事件做。 -->
+<style>
+  body { font: 13px/1.5 "Microsoft YaHei", system-ui, sans-serif; margin: 10px; }
+  #grid { width: 620px; }
+  .sim-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+  .sim-grid-large .sim-cell { min-height: 84px; border: 1px dashed #999; padding: 4px; position: relative; cursor: pointer; }
+  .sim-cell.selected { outline: 2px solid #06c; }
+  .sim-cell.drop-hover { outline: 2px dashed #06c; background: #dff; }
+  .sim-cell .slotno { position: absolute; right: 4px; top: 2px; color: #888; font-size: 11px; }
+  .sim-unit { border: 1px solid #bbb; background: #fff; padding: 2px 4px; margin-top: 2px; cursor: grab; touch-action: none; }
+  .badge { background: #eee; margin-left: 4px; font-size: 11px; }
+  .sim-dropzone { margin-top: 6px; border: 2px dashed #999; padding: 8px; text-align: center; color: #555; background: #fafafa; }
+  .sim-dropzone.drop-hover { border-color: #06c; color: #06c; background: #dff; }
+  .sim-drag-ghost { position: fixed; z-index: 40; pointer-events: none; background: #fff; border: 1px solid #06c; padding: 2px 8px; }
+  #log { white-space: pre-wrap; font-family: Consolas, monospace; margin-top: 10px; max-width: 900px; }
+  .ok { color: #0a0; } .bad { color: #c00; }
+  h3 { margin: 12px 0 4px; }
+  #library { margin-top: 10px; }
+  .sim-lib-item { border: 1px solid #bbb; background: #fff; padding: 2px 6px; margin: 2px 0; cursor: grab; display: inline-block; }
+  .sim-drag-handle { color: #888; margin-right: 4px; touch-action: none; }
+</style>
+
+<h3>布阵拖拽真实浏览器验收（真实模块 + 真实事件）</h3>
+<div id="grid"></div>
+<div id="library"></div>
+<pre id="log"></pre>
+
+<script type="module">
+import * as S from "/js/sim/side.js";
+import * as G from "/js/sim/grid.js";
+import { makeDraggable } from "/js/sim/grid.js";
+
+// 真实本体关系（与 Node 自检同一份夹具）：6855 本体、7001 皮肤、7272 契约、7573 神使、7355 本体
+const CATALOG = [
+  { race_id: 6855, base_race_id: 6855, name: "[灵初]本体甲" },
+  { race_id: 7001, base_race_id: 6855, name: "[灵初]皮肤甲" },
+  { race_id: 7272, base_race_id: 7272, name: "[灵初]契约乙" },
+  { race_id: 7573, base_race_id: 7573, name: "[灵初]神使丙" },
+  { race_id: 7355, base_race_id: 7355, name: "[灵初]本体丁" },
+];
+const baseOf = S.baseOfMap(CATALOG);
+const NAMES = Object.fromEntries(CATALOG.map((p) => [p.race_id, p.name]));
+const log = [];
+const say = (cls, text) => { log.push('<span class="' + cls + '">' + text + '</span>'); draw(); };
+const draw = () => { document.getElementById("log").innerHTML = log.join("\n"); };
+
+function fixture() {
+  let s = S.emptySide();
+  s = S.placeMain(s, 0, 6855);
+  s = S.placeMain(s, 4, 7355);
+  s = S.setLink(s, 0, 7272, "契约", 8);
+  s = S.setLink(s, 4, 7573, "神使", 4);
+  s = S.setExtra(s, "p0", { schemes: [{ stargod: [{ id: 66, level: 8 }] }], scheme: 0,
+    panel_override: { "强化之力": 12 }, plugins: ["星神:气贯星河"] });
+  s = S.setElementSkill(s, 506496, 0);
+  return s;
+}
+let state = fixture();
+// 拖动过程诊断（只用于真实浏览器验收）：记录拖拽事件序列与实际落点命中
+const diag = [];
+const tag = (n) => (n && n.className ? n.className : String(n && n.tagName));
+for (const ev of ["dragstart", "dragenter", "dragleave", "drop", "dragend"]) {
+  document.addEventListener(ev, (e) => {
+    const types = e.dataTransfer && e.dataTransfer.types ? Array.from(e.dataTransfer.types) : [];
+    diag.push(ev + " on " + tag(e.target) + " types=" + JSON.stringify(types));
+  }, true);
+}
+// dragover 在**冒泡末端**记录（capture=false 的 document 监听最后触发）：
+// 这样 defaultPrevented 才能反映落点处理器有没有真的调用 preventDefault。
+document.addEventListener("dragover", (e) => {
+  const types = e.dataTransfer && e.dataTransfer.types ? Array.from(e.dataTransfer.types) : [];
+  diag.push("dragover on " + tag(e.target) + " types=" + JSON.stringify(types)
+    + " prevented=" + (e.defaultPrevented ? "y" : "n") + " payload=" + (G.getDragPayload() ? "y" : "n"));
+});
+document.addEventListener("pointerdown", (e) => diag.push("pointerdown " + e.pointerType + " btn=" + e.button), true);
+window.addEventListener("error", (e) => diag.push("ERROR " + e.message + " @" + (e.filename || "") + ":" + e.lineno));
+window.addEventListener("unhandledrejection", (e) => diag.push("REJECT " + e.reason));
+const zoneProbe = new MutationObserver(() => diag.push("MUTATION"));
+
+// 直接给**当前**下阵区元素挂一组监听（在 renderDropZone 的监听之后）：用来判断 zone 到底收没收到 dragover
+function probeZone(zone) {
+  zone.addEventListener("dragover", () => diag.push("probe zone dragover"), true);
+  const mo = new MutationObserver((recs) => {
+    for (const r of recs) diag.push("mutation " + r.type + " 在 " + tag(r.target) + "，下阵区还在吗="
+      + (document.contains(zone) ? "y" : "n"));
+  });
+  mo.observe(document.getElementById("grid"), { childList: true, subtree: true });
+  void zoneProbe;
+}
+// 指针真实位置（用于诊断「松手前落点元素是否已被换掉」）
+document.addEventListener("dragover", (e) => {
+  diag.push("ptr=" + e.clientX + "," + e.clientY + " hit="
+    + document.elementsFromPoint(e.clientX, e.clientY).slice(0, 3).map(tag).join("<"));
+}, true);
+
+function handleDrop(target, payload) {
+  try {
+    const out = S.applyDrop(state, target, payload, { team: 0, baseOf, carryKindOf: () => "神使", nameOf: (r) => NAMES[r] || String(r) });
+    state = out.side;
+    say("ok", "落点 " + JSON.stringify(target) + " → " + out.message);
+    // 与真实编辑器一致：落点成功后同步重绘（真实编辑器走 hero.js 的 change() → 改阵容 → 重绘）。
+    // 重绘发生在 drop 事件处理内部、会换掉落点与来源元素，真实用户不受影响（dragend 的载荷清理由
+    // dropPayload 已完成）；验收驱动后续的拖拽依赖重绘后的新 DOM（否则拿到的是过期元素与过期身份）。
+    render();
+  } catch (err) {
+    say("bad", "落点 " + JSON.stringify(target) + " 拒绝：" + err.message);
+  }
+}
+
+function render() {
+  const box = document.getElementById("grid");
+  const gridEl = G.renderGrid(0, state, {
+    size: "large", names: NAMES, onDropTarget: handleDrop,
+    onCell: (slot) => say("", "点击 " + (slot + 1) + " 号格"),
+  });
+  // 诊断：给每个格与下阵区各挂一组记录监听（不改产品逻辑，只观察是否收到事件）
+  for (const n of gridEl.querySelectorAll(".sim-cell")) {
+    n.addEventListener("dragenter", () => diag.push("cell#" + n.dataset.slot + " dragenter"));
+    n.addEventListener("dragover", () => diag.push("cell#" + n.dataset.slot + " dragover"));
+    n.addEventListener("drop", () => diag.push("cell#" + n.dataset.slot + " drop"));
+  }
+  const zone = G.renderDropZone({ onDropTarget: handleDrop });
+  zone.addEventListener("dragenter", () => diag.push("zone dragenter"));
+  zone.addEventListener("dragover", (e) => diag.push("zone dragover prevented=" + (e.defaultPrevented ? "y" : "n")
+    + " types=" + JSON.stringify(e.dataTransfer ? Array.from(e.dataTransfer.types) : null)));
+  zone.addEventListener("drop", () => diag.push("zone drop"));
+  probeZone(zone);
+  box.replaceChildren(gridEl, zone);
+  // 精灵库（真实 makeDraggable，触屏只认手柄区域）
+  const lib = document.getElementById("library");
+  lib.replaceChildren(...[6855, 7001, 7573].map((race) => {
+    const row = document.createElement("div");
+    row.className = "sim-lib-item";
+    row.innerHTML = '<span class="sim-drag-handle" title="按住这里拖到阵格">⣿</span>' + NAMES[race];
+    return makeDraggable(row, { kind: "library", team: 0, pet: { race_id: race }, label: NAMES[race] },
+      { onDropTarget: handleDrop, touchHandle: ".sim-drag-handle" });
+  }));
+  const c = S.counts(state);
+  say("", "统计：独立占格 " + c.occupied + "（主精灵 " + c.mains + " ＋ 独立契约/召唤 " + c.links
+    + "），同格神使 " + c.servants + "；九格都可自由布置");
+}
+
+// 给驱动脚本（CDP）用的读写接口
+window.__aoqi = {
+  state: () => JSON.parse(JSON.stringify(state)),
+  dump: () => S.unitList(state).map((u) => (u.slot + 1) + "号格 " + u.label + " " + NAMES[u.race] + "(" + u.race + ")"),
+  extrasKeys: () => Object.keys(state.extras).sort(),
+  occupied: () => S.counts(state).occupied,
+  errors: () => S.lineupErrors(state, null, { baseOf, carryKindOf: () => "神使" }),
+  log: () => log.map((x) => x.replace(/<[^>]+>/g, "")),
+  setState: (s) => { state = S.normalizeSide(s); render(); },
+  reset: () => { state = fixture(); log.length = 0; render(); },
+  elemCenter: (sel) => { const n = document.querySelector(sel); if (!n) return null; const r = n.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; },
+  cellCenter: (slot) => {
+    const n = document.querySelector('.sim-cell[data-slot="' + slot + '"]');
+    if (!n) return null;
+    const r = n.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  },
+  unitCenter: (name) => {
+    const n = [...document.querySelectorAll(".sim-unit")].find((u) => u.textContent.indexOf(name) >= 0);
+    if (!n) return null;
+    const r = n.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(r.height / 2, 12)) };
+  },
+  libCenter: (name) => {
+    const n = [...document.querySelectorAll(".sim-lib-item")].find((u) => u.textContent.indexOf(name) >= 0);
+    if (!n) return null;
+    const r = n.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  },
+  libHandleCenter: (name) => {
+    const row = [...document.querySelectorAll(".sim-lib-item")].find((u) => u.textContent.indexOf(name) >= 0);
+    if (!row) return null;
+    const n = row.querySelector(".sim-drag-handle");
+    const r = n.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  },
+  dropState: () => ({
+    ghost: !!document.querySelector(".sim-drag-ghost"),
+    dragging: document.body.classList.contains("sim-dragging"),
+    hover: [...document.querySelectorAll(".drop-hover")].map((n) => n.className),
+    payload: G.getDragPayload(),
+  }),
+  redraw: () => render(),
+  diag: () => diag.slice(),
+  diagClear: () => { diag.length = 0; },
+  at: (x, y) => { const n = document.elementFromPoint(x, y); return n ? (n.className + "|" + n.tagName) : null; },
+};
+
+render();
+document.title = "ready";
+</script>

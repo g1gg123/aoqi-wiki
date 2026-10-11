@@ -7,6 +7,7 @@
 import pytest
 
 from aoqi_sim import lineup
+from aoqi_sim.carry import build_carry
 from aoqi_sim.inputs import _panel_keys
 from aoqi_sim.lineup import LineupError
 from aoqi_sim.plugins import load_dir
@@ -46,13 +47,19 @@ def test_同本体不同皮肤与多实例都阻止():
     assert "重复上阵" in text and "本体 6982" in text and "1 号格" in text
     same = lineup.validate_side(src, side([{"p": 0, "r": 6982}, {"p": 2, "r": 6982}]), 0)
     assert any("重复上阵" in e for e in same)
-    # 主精灵与关联位（神使）重复同样只占一次
+    # 2026-10-11 规格第 3 节：神使与独立本体允许共存（两组之间不去重，官方携带配对仍要核验）
+    src["carry"] = build_carry([{"type": "4", "c": "6982", "ced": "7095", "sdes": "携同测试神使出战"}],
+                               src["dictionary"])
     linked = side([{"p": 0, "r": 6982, "ar": 2, "a": {"p": 0, "r": SKIN}}])
-    assert any("重复上阵" in e and "关联" in e for e in lineup.validate_side(src, linked, 0))
-    # 主精灵与独立占格的契约精灵同本体
+    assert lineup.validate_side(src, linked, 0) == []
+    # 主精灵与独立占格的契约精灵同本体仍要阻止（同属独立占格单位）
     contract = side([{"p": 0, "r": 6982, "a": {"p": 8, "r": SKIN}}])
     assert any("重复上阵" in e for e in lineup.validate_side(src, contract, 0, "6+1", None))
-
+    # 同一只真实神使不能同时挂在两位主人身上；两位主人各自带**不同**神使则合法
+    two_owners = side([{"p": 0, "r": 6982, "ar": 2, "a": {"p": 0, "r": 166645}},
+                       {"p": 1, "r": 7577, "ar": 2, "a": {"p": 1, "r": 166645}}],
+                      {"a0": WB, "a1": WB})
+    assert any("重复上阵" in e for e in lineup.validate_side(src, two_owners, 0))
 
 def test_双方各一只合法且单只不算重复():
     src = rich_src()
@@ -64,12 +71,19 @@ def test_双方各一只合法且单只不算重复():
 
 def test_第二只白板非法含关联位置():
     src = rich_src()
+    src["carry"] = build_carry([{"type": "4", "c": "6982", "ced": "166645", "sdes": "携同白板"}],
+                               src["dictionary"])
     both = side([{"p": 4, "r": 166645}, {"p": 0, "r": 6982, "ar": 2, "a": {"p": 0, "r": 166645}}],
                 {"p4": WB, "a0": WB})
     errors = lineup.validate_side(src, both, 0)
     text = "；".join(errors)
     assert "白板精英每方最多 1 只" in text and "关联" in text
-    assert any("重复上阵" in e for e in errors)          # 两只白板同本体，本体去重同样拦下
+    # 规格第 3 节后白板主精灵与同格白板神使不再判「本体重复」，白板数量上限仍独立生效
+    assert any("白板精英每方最多 1 只" in e for e in errors)
+    assert not any("重复上阵" in e for e in errors)
+    # 独立占格位出现第二只白板（含关联位置）依旧被白板上限拦下
+    contract = side([{"p": 4, "r": 166645, "a": {"p": 8, "r": 166645}}], {"p4": WB, "a8": WB})
+    assert any("白板精英每方最多 1 只" in e for e in lineup.validate_side(src, contract, 0))
     # 关联位是唯一白板时不再报白板数量错
     one = side([{"p": 0, "r": 6982, "ar": 2, "a": {"p": 0, "r": 166645}}, {"p": 1, "r": 7577}],
                {"a0": WB})

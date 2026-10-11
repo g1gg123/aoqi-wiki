@@ -644,7 +644,7 @@ def summoner_report(src):
 
 def _validate_side_entries(src, side, team, errors, plugins):
     """结构化校验（P02/P03/P06/P08/P10/P11）：
-    本体去重、英雄技资格、召唤契约、携带关系、养成方案、面板覆盖、附加项与插件合法性。
+    按身份分组去重、英雄技资格、召唤契约、携带关系、养成方案、面板覆盖、附加项与插件合法性。
     返回 (主精灵 entry 列表, 关联 entry 列表)，供上层复用。
     """
     name = SIDE_NAMES[team]
@@ -660,26 +660,28 @@ def _validate_side_entries(src, side, team, errors, plugins):
                 and isinstance(entry["a"].get("r"), int):
             links.append((entry, entry["a"], LINK_KINDS.get(entry.get("ar")) or "契约"))
 
-    # 1) 按本体（base_race）归一去重：主精灵 + 契约/召唤 + 神使合并计算
+    # 1) 按**身份分组**（base_race）归一去重：独立占格单位之间、真实神使之间各自去重，
+    #    两组之间允许同本体共存（规格第 3 节）。「神使」须 ar=2、同格且官方类型为神使；
+    #    `ar=2` 却写了别的格（畸形/导入数据）实际会独立占格，按独立单位计入并另报结构错误。
+    #    seats 每项 = (格号, raceId, 位置说明, 身份组, extras 键)；
+    #    extras 键的口径：主精灵与同格神使都是 p<格>，独立占格的契约/召唤是 a<自己的格>。
     seats = []
     for entry in entries:
-        seats.append((entry["p"], entry["r"], "%d 号格主精灵" % entry["p"], "p%d" % entry["p"]))
+        seats.append((entry["p"], entry["r"], "%d 号格主精灵" % entry["p"], "独立", "p%d" % entry["p"]))
     for entry, a, kind in links:
+        same_cell = (entry.get("ar") == 2 and a["p"] == entry["p"]
+                     and carry_kind(src, entry["r"], a["r"]) == "神使")
+        if entry.get("ar") == 2 and a["p"] != entry["p"]:
+            errors.append("%s %d 号格的神使应与主人同格，记录写的是 %d 号格（会当成独立占格单位处理）"
+                          % (name, entry["p"], a["p"]))
         seats.append((a["p"], a["r"], "%d 号格%s精灵（%d 号格的关联）" % (a["p"], kind, entry["p"]),
-                      "a%d" % a["p"]))
+                      "神使" if same_cell else "独立", "a%d" % a["p"]))
+    errors += _seat_duplicate_errors(src, name, seats)
     by_base = {}
-    for slot, race, where, extra_key in seats:
+    for slot, race, where, _group, key in seats:
         base = _base_of(src, race)
-        by_base.setdefault(base, []).append({"slot": slot, "race": race, "where": where, "key": extra_key,
+        by_base.setdefault(base, []).append({"slot": slot, "race": race, "where": where, "key": key,
                                              "name": _pet_of(src, race).get("orgName") or str(race)})
-    for base, items in sorted(by_base.items()):
-        if len(items) < 2:
-            continue
-        first = items[0]
-        for item in items[1:]:
-            errors.append("%s：本体 %s（%s）重复上阵——%s 已在 %d 号格，%s 不能再上（每方同一本体只能上一只；"
-                          "皮肤与背包实例都算同一本体）"
-                          % (name, base, first["name"], first["where"], first["slot"] + 1, item["where"]))
 
     # 2) 每方最多一只白板精英，包括关联位置（去重后仍要按本体计数）
     whiteboards = [it for items in by_base.values() for it in items if it["race"] == WHITEBOARD_RACE]
@@ -804,9 +806,12 @@ def _relation_errors(src, entries, links, name, warnings=None):
     return errors
 
 
-def _resolve_formation(src, decoded, roster, instance_choice=None):
-    """阵型代码 + 背包（含 `instance_choice`）→ build_slots 的 9 个格子（与 `from_formation` 同一套实例规则）。"""
-    from aoqi_client.formation_code import build_slots
+def _formation_slots(src, decoded, roster, instance_choice=None):
+    """阵型代码 + 背包（含 `instance_choice`）→ build_slots 的 9 个格子。
+
+    与 `from_formation` 共用实例分配口径；背包实例不足时保留冲突供校验诊断。
+    """
+    from aoqi_client.formation_code import build_slots, independent_instance_ids
 
     info = race_info(src.get("dictionary") or {})
     pets = list((roster or {}).get("pets") or [])
@@ -815,7 +820,7 @@ def _resolve_formation(src, decoded, roster, instance_choice=None):
         chosen = [p for p in pets if p["instance_id"] == iid]
         if chosen:
             by_base[int(base)] = chosen
-    slots, _warnings = build_slots(decoded, by_base, info)
+    slots, _warnings = build_slots(decoded, by_base, info, independent_instance_ids(decoded, info, by_base))
     return slots
 
 
@@ -828,7 +833,7 @@ def actual_formation(src, decoded, roster, instance_choice=None):
       raceId（皮肤保留皮肤号），携带资格据此按 CarryConfigXML 精确匹配，不用本体号代替。
     entries 里的每项带 `iid`；links 是 `(主人 entry, 关联 entry, 关系)`，关联 entry 的 `p` 是它实际占的格。
     """
-    slots = _resolve_formation(src, decoded, roster, instance_choice)
+    slots = _formation_slots(src, decoded, roster, instance_choice)
     ar_of = {e.get("p"): e.get("ar") for e in decoded.get("ps") or [] if isinstance(e, dict)}
     slot_of_instance = {s["pet"]["instance_id"]: s["slot"] for s in slots if s["pet"] is not None}
     entries, links = [], []
@@ -850,6 +855,89 @@ def actual_formation(src, decoded, roster, instance_choice=None):
     return entries, links
 
 
+def _seat_duplicate_errors(src, name, seats):
+    """同身份组内按本体去重；组间（独立单位 ↔ 同格神使）允许同本体共存。
+
+    `seats` 是 `(格号, raceId, 位置说明, 身份组)`；身份组 `独立` = 主精灵与独立占格的契约/召唤精灵，
+    `神使` = 与主人同格且官方携带类型确认为神使的单位；天觉召唤/书灵仍参与原本体去重。
+    规格第 3 节：独立占格单位之间仍按本体去重，真实神使之间仍按本体去重，两组之间允许共存；
+    皮肤与多实例都归到本体，不能靠 raceId 不同绕过组内限制。
+    """
+    errors = []
+    groups = {}
+    for seat in seats:
+        slot, race, where, group = seat[:4]           # extras 键等附加项不参与去重
+        groups.setdefault(group, {}).setdefault(_base_of(src, race), []).append({"slot": slot, "where": where})
+    for group in sorted(groups):
+        for base, items in sorted(groups[group].items()):
+            if len(items) < 2:
+                continue
+            first = items[0]
+            for item in items[1:]:
+                errors.append("%s：本体 %s 重复上阵——%s 已在 %d 号格，%s 不能再上"
+                              "（每方每个身份下同一本体只能上一只；皮肤与背包实例都算同一本体）"
+                              % (name, base, first["where"], first["slot"] + 1, item["where"]))
+    return errors
+
+
+def _instance_reuse_errors(src, decoded, slots, name):
+    """同一背包实例被两个不同身份引用时拒绝（规格第 3 节最后一段）。
+
+    校验和构建共用实例避让分配；背包不足时仍可能退回已占实例，必须阻止两个身份落成同一 uid。
+    判定口径：
+    - 主精灵与独立占格的契约/召唤：实例按**自己占的格**登记（独立关联记 `a.p`，它与该格主站位
+      是同一只、同一个身份），同一个实例落在**两个不同的格**才是撞车；
+    - 与主人同格的携带单位：不能复用任何独立单位的实例，包括主人自身。
+    """
+    slots_by_instance = {}
+    for s in slots:
+        if s.get("base_race_id") is None:
+            continue
+        pet = s.get("pet") or {}
+        if pet.get("instance_id") is not None:
+            slots_by_instance.setdefault(pet["instance_id"], set()).add(s["slot"])
+    carry = []                                        # (主人格, 实例ID) 同格携带单位
+    for e in decoded.get("ps") or []:
+        if not isinstance(e, dict) or not isinstance(e.get("a"), dict):
+            continue
+        p = e.get("p")
+        if not isinstance(p, int) or not 0 <= p <= 8:
+            continue
+        link = slots[p].get("link_pet") or {}
+        iid = link.get("instance_id")
+        if iid is None or not slots[p].get("link_type"):
+            continue
+        ap = e["a"].get("p")
+        if ap == p:
+            carry.append((p, iid))
+        else:
+            # 独立占格的关联精灵站在 a.p（缺失按主人格兜底，畸形结构另有报错）
+            slots_by_instance.setdefault(iid, set()).add(ap if isinstance(ap, int) else p)
+    errors = []
+    for iid, at in sorted(slots_by_instance.items(), key=lambda kv: str(kv[0])):
+        if len(at) < 2:
+            continue
+        errors.append("%s：同一个背包实例 %s 被 %s 同时当作两个身份（实例只能解析出一个身份）："
+                      "同一本体在本方既作独立占格单位又作携带单位时，需要背包里有两只，"
+                      "并确保「PVP 实例选择」未把该本体限制为单只实例"
+                      % (name, iid, "、".join("%d 号格" % (x + 1) for x in sorted(at))))
+    # 同格携带单位与主人也必须拥有不同的 uid。
+    for p, iid in carry:
+        others = sorted(slots_by_instance.get(iid) or set())
+        if not others:
+            continue
+        errors.append("%s：%d 号格的携带单位与 %d 号格用了同一个背包实例 %s（实例只能解析出一个身份）："
+                      "同一本体在本方既作独立占格单位又作携带单位时，需要背包里有两只，"
+                      "并确保「PVP 实例选择」未把该本体限制为单只实例" % (name, p + 1, others[0] + 1, iid))
+    carry_owners = {}
+    for p, iid in carry:
+        carry_owners.setdefault(iid, set()).add(p)
+    for iid, owners in carry_owners.items():
+        if len(owners) > 1:
+            errors.append("%s：多个主人携带了同一个背包实例 %s（实例只能解析出一个身份）" % (name, iid))
+    return errors
+
+
 def _validate_decoded_formation(src, code, roster, instance_choice=None, name="左阵", warnings=None):
     """**按实际阵型代码 + 背包**校验 PVP 我方：英雄技资格、携带/召唤关系、本体去重、白板数量。
 
@@ -864,6 +952,7 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
     dictionary = src.get("dictionary") or {}
     errors = []
     # 代码里的编号必须在图鉴：伪造的编号解析不出实例，不检查就会绕过一切校验
+    errors += _occupancy_errors(decoded, 0, name=name)
     for entry in decoded.get("ps") or []:
         if not isinstance(entry, dict):
             continue
@@ -875,24 +964,17 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
     entries, links = actual_formation(src, decoded, roster, instance_choice)
     seats, seen = [], set()
     for e in entries:
-        seats.append((e["p"], e["r"], "%d 号格主精灵" % e["p"]))
+        seats.append((e["p"], e["r"], "%d 号格主精灵" % e["p"], "独立"))
         seen.add(e["iid"])
     for _owner, linked, kind in links:
         if linked["iid"] in seen:
             continue
         seen.add(linked["iid"])
-        seats.append((linked["p"], linked["r"], "%d 号格%s精灵" % (linked["p"], kind)))
-    by_base_seats = {}
-    for slot, race, where in seats:
-        by_base_seats.setdefault(_base_of(src, race), []).append((slot, race, where))
-    for base, items in sorted(by_base_seats.items()):
-        if len(items) < 2:
-            continue
-        first = items[0]
-        for slot, race, where in items[1:]:
-            errors.append("%s：本体 %s（%s）重复上阵——%s 已在 %d 号格，%s 不能再上（每方同一本体只能上一只）"
-                          % (name, base, _pet_of(src, race).get("orgName") or base, first[2],
-                             first[0] + 1, where))
+        actual_kind = carry_kind(src, _owner["r"], linked["r"]) if _owner.get("ar") == 2 else kind
+        seats.append((linked["p"], linked["r"], "%d 号格%s精灵" % (linked["p"], kind),
+                      "神使" if actual_kind == "神使" else "独立"))
+    errors += _seat_duplicate_errors(src, name, seats)
+    errors += _instance_reuse_errors(src, decoded, _formation_slots(src, decoded, roster, instance_choice), name)
     whiteboards = [x for x in seats if x[1] == WHITEBOARD_RACE]
     if len(whiteboards) > 1:
         errors.append("%s：白板精英每方最多 1 只（现有 %d 只）" % (name, len(whiteboards)))
@@ -912,6 +994,25 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
     return errors
 
 
+def _occupancy_errors(formation, team, lineup=None, name=None):
+    """按占格位置计数；我方最多七人，PVE 敌方九人，重复声明的关联格只计一次。"""
+    occupied = set()
+    for entry in (formation or {}).get("ps") or []:
+        if not isinstance(entry, dict):
+            continue
+        if _is_slot(entry.get("p")):
+            occupied.add(entry["p"])
+        a = entry.get("a")
+        if isinstance(a, dict) and _is_slot(a.get("p")):
+            if entry.get("ar") != 2 or a["p"] != entry.get("p"):
+                occupied.add(a["p"])
+    limit = 7 if team == 0 or lineup else 9
+    if len(occupied) > limit:
+        return ["%s：最多上阵 %d 人（主精灵与契约/召唤精灵合计；现有 %d 人）"
+                % (name or SIDE_NAMES[team], limit, len(occupied))]
+    return []
+
+
 def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None):
     """一方阵容的结构、白板、人数、关系、资格与养成合法性检查；返回中文错误列表（空即通过）。"""
     name = SIDE_NAMES[team]
@@ -920,6 +1021,7 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None)
     ps = (formation or {}).get("ps")
     if not isinstance(ps, list):
         return ["%s：缺少站位列表 formation.ps" % name]
+    errors += _occupancy_errors(formation, team, lineup)
     dictionary = src.get("dictionary") or {}
     mains, links, keys, whiteboards = {}, [], set(), []
     for entry in ps:
@@ -983,7 +1085,7 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None)
     if len(mains) > main_limit:
         errors.append("%s：主精灵最多 %d 只（现有 %d 只）" % (name, main_limit, len(mains)))
     if len(contract_links) > link_limit:
-        errors.append("%s：契约/召唤精灵最多 %d 只（现有 %d 只）" % (name, len(contract_links)))
+        errors.append("%s：契约/召唤精灵最多 %d 只（现有 %d 只）" % (name, link_limit, len(contract_links)))
     if summon_pairs is not None:
         for entry, a, kind in contract_links:
             pair = (base_race(entry["r"], dictionary), base_race(a["r"], dictionary))
@@ -1103,8 +1205,10 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
     if scene_name != "精灵试用" and scene_name in (presets or {}):
         lineup_text = (presets[scene_name].get("scene") or {}).get("lineup") or lineup_text
     pairs = summon_pairs if summon_pairs is not None else _summon_pairs(src)
+    preset = (presets or {}).get(scene_name) or {}
+    is_pvp = scene_name in PVP_SCENES or (preset.get("scene") or {}).get("pvp") is True
     errors = (validate_side(src, left, 0, lineup_text, pairs)
-              + validate_side(src, right, 1, lineup_text, pairs))
+              + validate_side(src, right, 1, lineup_text if is_pvp else None, pairs))
     if errors:
         raise LineupError("布阵不合法", errors)
     scene, warnings = _scene_for(scene_name, presets, left, right, plugins)
@@ -1268,7 +1372,7 @@ def unit_roles(src, code, roster, instance_choice=None):
     `0:<实例ID>`，禁止套用试用的 `100+格 / 200+格`。某格没有精灵或有多个候选时给出 `None` 并在
     `reason` 里说明，调用方据此报中文错误。
     """
-    slots = _resolve_formation(src, decode(code), roster, instance_choice)
+    slots = _formation_slots(src, decode(code), roster, instance_choice)
     out = {}
     linked_slots = {}
     for s in slots:
@@ -1415,6 +1519,25 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     except (ValueError, FormationCodeError) as e:
         raise LineupError("我方阵型代码或背包无法使用：%s" % e)
     warnings += w
+    # PVP 双方按实际解析单位检查人数及场景限制，不能用代码或抓包导入绕过。
+    lineup_text = scene.get("lineup") or SCENE_LINEUPS.get(scene_name)
+    main_limit, link_limit = (int(x) for x in lineup_text.split("+"))
+    count_errors = []
+    for team in (0, 1):
+        independent = [u for u in inp["units"] if u["team"] == team
+                       and (u.get("relation") or {}).get("kind") in (None, "契约", "召唤")]
+        mains = [u for u in independent if not u.get("relation")]
+        links = [u for u in independent if u.get("relation")]
+        if len(independent) > 7:
+            count_errors.append("%s：最多上阵 7 人（主精灵与契约/召唤精灵合计；现有 %d 人）"
+                                % (SIDE_NAMES[team], len(independent)))
+        if len(mains) > main_limit:
+            count_errors.append("%s：主精灵最多 %d 只（现有 %d 只）" % (SIDE_NAMES[team], main_limit, len(mains)))
+        if len(links) > link_limit:
+            count_errors.append("%s：契约/召唤精灵最多 %d 只（现有 %d 只）"
+                                % (SIDE_NAMES[team], link_limit, len(links)))
+    if count_errors:
+        raise LineupError("PVP 布阵不合法", count_errors)
     for team in (0, 1):                            # from_formation 不写开战状态，补上天命与防暴率生命加成
         fill_initial(src, [u for u in inp["units"] if u["team"] == team], inp["heroes"].get(str(team)))
     for uid, item in (left_extras or {}).items():

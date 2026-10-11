@@ -443,10 +443,10 @@ await check("R8 新建契约省略 ar；已有 ar=1 的召唤改候选后仍是�
 });
 
 // ---------------------------------------------------------------- R9 不改阵容
-await check("R8 满阵仍可在已有召唤的原格更换候选", async () => {
+await check("R8 PVE敌方九人满阵仍可在已有召唤的原格更换候选", async () => {
   const ps = [{ p: 0, r: 7001, ar: 1, a: { p: 2, r: 6982 } }];
   for (const p of [1, 3, 4, 5, 6, 7, 8]) ps.push({ p, r: 9000 + p });
-  const h = harness(mkSide(ps), stateFor("契约 / 召唤"));
+  const h = harness(mkSide(ps), stateFor("契约 / 召唤"), { team: 1 });
   await h.run();
   assert(targetSelect(h.box).options.some((o) => o.getAttribute("value") === "2"), "满阵没有提供原关联格");
   change(raceSelect(h.box), 6983);

@@ -33,6 +33,19 @@ def src(carry="default", dictionary=None):
             "dictionary": dictionary if dictionary is not None else DICTIONARY}
 
 
+def test_合并本体候选保留每个皮肤实际携带类型():
+    rows = [{"c": "100", "ced": "200", "type": "4"},
+            {"c": "100", "ced": "201", "type": "8"},
+            {"c": "100", "ced": "200", "type": "16"}]
+    data = src(carry=build_carry(rows, DICTIONARY))
+    candidate = carry_candidates(data, 100)[0]
+    assert candidate["races"] == [200, 201]
+    assert candidate["kinds"] == ["神使", "天觉召唤", "书灵"]
+    assert candidate["race_kinds"] == {"200": "神使", "201": "天觉召唤"}
+    for race in candidate["races"]:
+        assert candidate["race_kinds"][str(race)] == carry_kind(data, 100, race)
+
+
 def test_携带表缺失是_无法确认_而不是没有候选():
     assert build_carry(None, DICTIONARY) is None
     assert build_carry(None, None) is None
