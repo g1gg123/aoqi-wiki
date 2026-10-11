@@ -26,6 +26,12 @@ class StubElement extends StubNode {
   }
   get children() { return this.childNodes.filter((c) => c instanceof StubNode); }
   get dataset() { return this._dataset || (this._dataset = {}); }
+  // 真实 DOM 的反映属性：`node.draggable = true` 会写成 `draggable="true"` 属性（Chromium 实测），
+  // 自检里要断言「哪些节点真的可拖」，就必须和浏览器同一口径。
+  get draggable() { return this.getAttribute("draggable") === "true"; }
+  set draggable(v) { this.setAttribute("draggable", v ? "true" : "false"); }
+  get touchAction() { return this.style.touchAction || ""; }
+  set touchAction(v) { this.style.touchAction = String(v); }
   get textContent() { return this.childNodes.map((c) => (c instanceof StubNode ? c.textContent : String(c))).join(""); }
   set textContent(v) { this.replaceChildren(String(v)); }
   get classList() {
@@ -383,7 +389,83 @@ await check("A10b 鼠标 HTML5：库条目拖到空格上阵；单位拖到下�
   assert(zone2.classList.contains("drop-hover") === false, "下阵区高亮没清理：" + zone2.className);
 });
 
-await check("A10c 触屏指针拖拽：超过阈值才算拖拽、落点用 pointerId 那根手指、另一根手指不结束", async () => {
+await check("A10c 从格子空白处起拖（真实鼠标起点不在单位行上）：整格可拖，载荷是这一格的主精灵，拖到下阵区能下阵", async () => {
+  // 现场（真实浏览器实测，1500×1000，5 号格）：格子 293.7×84，单位行只有 19 高、宽 283.7（名称只占 87），
+  // 格子下方 48 高全是空白。此前只有 `.sim-unit` 有 draggable，从空白处按下浏览器压根不开始拖拽
+  // → 「拖到下阵区」没有任何反应。这条用例让 dragstart 的 target 落到格子上（空白区的真实命中），
+  // 断言整格可拖、载荷正确、并把载荷真的交给 applyDrop(DROP_ZONE) 验证单位确实下阵。
+  const s = fixture();
+  const calls = [];
+  const box = renderLarge(s, (target, payload) => calls.push([target, payload]));
+  const cell = cellOf(box, 0);
+  assert(cell.getAttribute("draggable") === "true", "格子的空白区不能起拖（格子本身不可拖）");
+  assert(cell._listeners.dragstart && cell._listeners.dragstart.length, "格子没有 dragstart 处理");
+  assert(unitOf(cell, "本体甲"), "这一格的主体行不见了");
+  // 起拖前载荷是干净的（上一次拖拽必须已经清干净）
+  assert(grid.getDragPayload() === null, "起拖前还残留着上一次的载荷");
+  cell.dispatchEvent({ type: "dragstart", dataTransfer: { setData: () => {} } });
+  const data = grid.getDragPayload();
+  assert(data && data.kind === "cell" && data.slot === 0 && data.role === "main" && data.race === 6855,
+    "空白区起拖的载荷不对：" + snap(data));
+  assert(cell.classList.contains("dragging"), "拖动中整格没有标记");
+  // 载荷一路走到真实落点：拖到下阵区 → 主体连同同格神使、独立契约一起下阵
+  const zone = box.querySelectorAll(".sim-dropzone")[0];
+  zone.dispatchEvent({ type: "drop", dataTransfer: fakeDataTransfer() });
+  assert(calls.length === 1 && calls[0][0] === grid.DROP_ZONE, "空白区起拖的落点不是下阵区：" + snap(calls));
+  const out = drop(s, grid.DROP_ZONE, calls[0][1]);
+  assert(!side.occupantsAt(out.side, 0).length && !side.occupantsAt(out.side, 8).length,
+    "空白区起拖拖到下阵区没有把主体连同关联下阵：" + snap(out.side.formation));
+  assert(out.message.indexOf("下阵") >= 0, "没有下阵提示：" + out.message);
+  assert(grid.getDragPayload() === null, "落点之后载荷没清理");
+  cell.dispatchEvent({ type: "dragend" });
+  assert(!cell.classList.contains("dragging"), "dragend 之后整格标记没清理");
+});
+
+await check("A10d 空白区起拖不覆盖单位行自己的载荷；纯关联格与只读棋盘的空白区不参与拖拽", async () => {
+  const s = fixture();
+  // 1) 拖的是单位行（载荷已由那一行写入）：格子的处理必须原样放行，不能改成主精灵
+  const calls = [];
+  const box = renderLarge(s, (t, p) => calls.push([t, p]));
+  const linkPayload = cellPayload(8, "link", "契约", 7272);
+  grid.setDragPayload(linkPayload);
+  cellOf(box, 0).dispatchEvent({ type: "dragstart", dataTransfer: { setData: () => {} } });
+  assert(snap(grid.getDragPayload()) === snap(linkPayload), "格子的 dragstart 覆盖了单位行的载荷");
+  grid.clearDragPayload();
+  // 2) 纯关联格（8 号格只有契约精灵）：整格不可拖，空白区不会悄悄拖走别人的关联单位
+  const linkCell = cellOf(box, 8);
+  assert(!linkCell.getAttribute("draggable"), "纯关联格的空白区变成了可拖");
+  linkCell.dispatchEvent({ type: "dragstart", dataTransfer: { setData: () => {} } });
+  assert(grid.getDragPayload() === null, "纯关联格的空白区写了载荷");
+  // 3) 空格子：整格也不可拖
+  const emptyCell = cellOf(box, 5);
+  assert(!emptyCell.getAttribute("draggable"), "空格子的空白区变成了可拖");
+  emptyCell.dispatchEvent({ type: "dragstart", dataTransfer: { setData: () => {} } });
+  assert(grid.getDragPayload() === null, "空格子的空白区写了载荷");
+  // 4) 只读迷你棋盘（首页左/右阵卡片）：没有落点回调，整格不可拖
+  const mini = new StubElement("div");
+  mini.append(grid.renderGrid(0, s, { size: "small", names: NAMES }));
+  const miniCell = mini.querySelectorAll(".sim-cell").find((c) => Number(c.dataset.slot) === 0);
+  assert(!miniCell.getAttribute("draggable"), "只读棋盘的格子变成了可拖");
+  assert(!miniCell._listeners.dragstart, "只读棋盘的格子挂上了 dragstart");
+});
+
+await check("A10f 触屏从同格神使行起拖：冒泡到整格后只提交神使载荷一次", async () => {
+  const calls = [];
+  const box = renderLarge(fixture(), (t, p) => calls.push([t, p]));
+  const cell = cellOf(box, 4);
+  const row = cell.querySelectorAll(".sim-unit")[1];
+  assert(row, "同格神使行缺失");
+  const ev = { type: "pointerdown", target: row, pointerType: "touch", pointerId: 42,
+    button: 0, clientX: 5, clientY: 5 };
+  row.dispatchEvent(ev);
+  cell.dispatchEvent(ev); // 模拟真实 pointerdown 从单位行冒泡至整格。
+  pointed = box.querySelector(".sim-dropzone");
+  documentEvents.pointermove.slice().forEach((h) => h({ pointerId: 42, clientX: 5, clientY: 60, cancelable: true, preventDefault() {} }));
+  documentEvents.pointerup.slice().forEach((h) => h({ pointerId: 42, clientX: 5, clientY: 60 }));
+  assert(calls.length === 1 && calls[0][1].role === "link", "触屏神使拖拽重复提交或误拖主人：" + snap(calls));
+});
+
+await check("A10e 触屏指针拖拽：超过阈值才算拖拽、落点用 pointerId 那根手指、另一根手指不结束", async () => {
   const s = side.placeMain(side.emptySide(), 0, 6855);
   const calls = [];
   const box = renderLarge(s, (t, p) => calls.push([t, p]));

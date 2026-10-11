@@ -157,6 +157,9 @@ export function makeDraggable(node, data, opts) {
     node.style.touchAction = "none";
   }
   node.addEventListener("dragstart", (e) => {
+    // 整格与格内单位行都能起拖，事件冒泡时这两个处理按「先行后格」依次执行：
+    // 行已经写好载荷时（keepRowPayload）不能再用整格的载荷覆盖它。
+    if (o.keepRowPayload && getDragPayload()) return;
     setDragPayload(data);
     try { e.dataTransfer.setData(DRAG_MIME, JSON.stringify(data)); e.dataTransfer.effectAllowed = "move"; } catch (err) { /* 老浏览器 */ }
     node.classList.add("dragging");
@@ -164,6 +167,8 @@ export function makeDraggable(node, data, opts) {
   node.addEventListener("dragend", () => { node.classList.remove("dragging"); clearDragPayload(); });
   node.addEventListener("pointerdown", (e) => {
     if (e.pointerType === "mouse") return;                     // 鼠标交给 HTML5 drag
+    // 单位行已处理本次触屏拖拽，冒泡至整格时不能再启动主精灵拖拽。
+    if (o.keepRowPayload && e.target && e.target.closest && e.target.closest(".sim-unit")) return;
     if (o.touchHandle && !(e.target.closest && e.target.closest(o.touchHandle))) return;
     startPointerDrag(e, data, { onDropTarget: o.onDropTarget, dropTargetAt: o.dropTargetAt, dropNodeAt: o.dropNodeAt });
   });
@@ -246,6 +251,21 @@ export function renderGrid(team, side, opts) {
           makeDraggable(row2, drag, { onDropTarget: o.onDropTarget });
           return row2;
         }));
+      // 整格可拖：格子里单位行只占一行文字的高度，剩下大半个格子是空白——用户从空白处按下时
+      // 浏览器不会开始拖拽（`.sim-unit` 之外的节点都不可拖），于是「拖着单位去下阵区」完全没反应。
+      // 这里把整格也做成拖拽项（`makeDraggable` 统一设 draggable / touch-action，不另起一套协议），
+      // 载荷是这一格的**主体行**，语义与直接拖主体行完全一致（主体 + 同格神使 + 独立契约/召唤一起走）；
+      // 拖到某个关联单位的行上时，载荷已由那一行自己的 dragstart 写好，这里原样放行。
+      // 没有主精灵的格（纯关联格、空格）不参与：空白区不该悄悄拖走别人的关联单位。
+      // 只读棋盘（没有 onDropTarget）不设可拖，迷你棋盘保持原样。
+      const main = o.onDropTarget ? occ.find((u) => u.role === "main") : null;
+      if (main) {
+        const mainDrag = {
+          kind: "cell", team, slot, role: "main", race: main.race,
+          label: main.race === WHITEBOARD_RACE ? "白板精英" : shortName(names[main.race] || String(main.race)),
+        };
+        makeDraggable(cell, mainDrag, { onDropTarget: o.onDropTarget, keepRowPayload: true });
+      }
       g.append(cell);
     }
   }

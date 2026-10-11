@@ -311,7 +311,7 @@ export async function render(c, params) {
         el("button", { onclick: () => { location.hash = "#/sim"; } }, "返回主界面")),
       errors.length ? el("div", { class: "sim-warn" }, errors.join("；")) : null,
       diag.length ? el("div", { class: "sim-warn" }, "存档诊断：" + diag.join("；")) : null,
-      el("div", { class: "muted" }, "点格子选中，再点右侧精灵放入；再点一次已选中的格子打开设置。也可以拖动：库里的精灵拖到空格是放入、拖到已有主精灵的格是替换；拖动格内的精灵到空格＝移动、到另一主精灵格＝交换、到「拖到这里下阵」＝下阵。神使与它的同一本体可以一起上阵（神使与主人同格）。"));
+      el("div", { class: "muted" }, "点格子选中，再点右侧精灵放入；再点一次已选中的格子打开设置。也可以拖动：库里的精灵拖到空格是放入、拖到已有主精灵的格是替换；拖动格内的精灵到空格＝移动、到另一主精灵格＝交换、到「拖到这里下阵」＝下阵（格子里任意位置都能起拖，抓着单位名或格子空白拖都可以；单独拖关联精灵那一行只解除它自己）。神使与它的同一本体可以一起上阵（神使与主人同格）。"));
   }
 
   function doRemove(slot) {
