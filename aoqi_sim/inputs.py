@@ -17,6 +17,7 @@ from .miracle import TEAM_RACES as MIRACLE_TEAM_RACES
 from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
 from .skills import parse_skill
+from .carry import carry_kind
 from .sources import (_skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw,
                       team_heroes, template_panel)
 
@@ -210,6 +211,48 @@ def _attach_psychic(src, unit, pet):
     return out
 
 
+def carried_units(units):
+    """战斗单位及其尚未登场的独立召唤模板。"""
+    out = list(units)
+    for unit in units:
+        if isinstance(unit.get("summon"), dict):
+            out.extend(carried_units([unit["summon"]]))
+    return out
+
+
+def attach_carry(src, owner, linked, kind):
+    """按官方类型挂携带资料，返回关联是否占初始战斗单位。"""
+    if kind == "天觉召唤":
+        linked["relation"] = {"kind": "天觉契约", "owner": owner["uid"]}
+        linked["slot"] = None
+        owner["summon"] = linked
+        return False
+    if kind == "书灵":
+        owner["book_race"] = linked["race_id"]
+        owner["book_uid"] = linked["uid"]
+        owner["book_spec"] = linked
+        owner["book_effects"] = [row.get("desc") or "" for row in src.get("carry") or []
+                                 if row.get("type") == "书灵"
+                                 and owner["race_id"] in row.get("carriers", [])
+                                 and linked["race_id"] in row.get("carried", [])]
+        return False
+    linked["relation"] = {"kind": kind, "owner": owner["uid"]}
+    return True
+
+
+def _attach_almighty(src, unit):
+    """龙尊原文与对应皮肤的龙形态技能。"""
+    almighty = (src.get("almighty") or {}).get(unit["race_id"])
+    if almighty is None:
+        almighty = (src.get("almighty") or {}).get(str(unit["race_id"]))
+    if not almighty or unit.get("base_race_id") != 7580:
+        return
+    unit["almighty"] = copy.deepcopy(almighty)
+    pet = (src.get("dictionary") or {}).get(str(almighty.get("form"))) or {}
+    unit["form_skills"] = {"normal": skill_entry(src, pet.get("norSkillNo")),
+                           "ultimate": skill_entry(src, pet.get("ultSkillNo"))}
+
+
 def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=None):
     """给每个单位挂词条/养成插件与专属处理器，返回 {uid: 未建模清单}。
 
@@ -217,6 +260,7 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
     未建模的养成条目按「星神：<名称>（N级）」追加到该单位的 entries，与词条一起进入 sources.unmodeled。
     敌方关卡单位的养成编码来自布阵模板，与我方一样交给养成插件解码器。
     """
+    units = carried_units(units)
     codes = progressions or {}
     cfg = src.get("cfg")
     out = {}
@@ -250,6 +294,7 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         race_id = _race_number(u["race_id"])
         info = race_infos.get(race_id)
         u["base_race_id"] = race_bases.get(race_id, race_id)
+        _attach_almighty(src, u)
         u["sex"] = info["sex"] if info is not None else None
         u["job"] = pet.get("job")
         legend_skill_id = pet.get("legendSkillNo")
@@ -768,6 +813,8 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
     psychic = sc_part.get("p") if isinstance(sc_part, dict) else None
     hero_skill = hero.get("i") if isinstance(hero, dict) else None
     psychic_skill = psychic.get("i") if isinstance(psychic, dict) else None
+    hero_skill = None if hero_skill in (-1, 0, "-1", "0") else hero_skill
+    psychic_skill = None if psychic_skill in (-1, 0, "-1", "0") else psychic_skill
     metadata = {"code": raw_code, "hero_skill": hero_skill, "psychic_skill": psychic_skill,
                 "element_skills": []}
     if scene is not None and psychic_skill is not None:
@@ -1479,9 +1526,49 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             observation = contract.setdefault("observation", {})
             observation["summon_event"] = {"t": event["t"], "owner": owner_uid,
                                            "timing": event["timing"]}
+    # 官方精确配对识别独立登场的天觉；书灵只给主人挂效果。
+    for owner in list(units):
+        records = raws if owner["team"] == 0 else opponent_records
+        record = _opponent_record(records, owner["fighter_id"]) or {}
+        carried_record = record.get("cppl")
+        if not isinstance(carried_record, dict):
+            candidate_id = record.get("cepi")
+            carried_record = _opponent_record(records, candidate_id) if candidate_id is not None else None
+        if isinstance(carried_record, dict):
+            race = _race_number(carried_record.get("r"))
+            if carry_kind(src, owner["race_id"], race) == "书灵":
+                attach_carry(src, owner, {"uid": uid_of(owner["team"], carried_record.get("id") or 0),
+                                        "race_id": race}, "书灵")
+        for linked in units:
+            if linked is owner or linked["team"] != owner["team"]:
+                continue
+            if _clone_flag(linked, "ias") is True:
+                continue                         # 客户端明确克隆标记优先于开战后登场标记
+            if carry_kind(src, owner["race_id"], linked["race_id"]) != "天觉召唤":
+                continue
+            relation = linked.get("relation") or {}
+            relation_owner = relation.get("owner")
+            if relation and (relation.get("kind") not in ("契约", "天觉契约")
+                             or relation_owner != owner["uid"]):
+                continue                         # 不抢占已有其他单位建立的关系
+            linked_evidence = any(item.get("uid") == linked["uid"]
+                                  and item.get("owner") in (owner["uid"], owner["fighter_id"])
+                                  for item in linked_units)
+            if relation_owner == owner["uid"] or linked_evidence or _clone_flag(linked, "ibs") is True:
+                linked["relation"] = {"kind": "天觉契约", "owner": owner["uid"]}
     _identify_aliens(units, warnings)
     _identify_clones(units, warnings, linked_units)
     _infer_relations(units, warnings)     # 克隆体的面板取本体，须先于下面的「没有面板」告警
+    if decoded_formation is not None:
+        for entry in decoded_formation.get("ps") or []:
+            linked_entry = entry.get("a") or {}
+            if entry.get("ar") != 2 or carry_kind(src, entry.get("r"), linked_entry.get("r")) != "书灵":
+                continue
+            owner = next((u for u in units if u["team"] == 0 and u["slot"] == entry.get("p")
+                          and u["race_id"] == entry.get("r")), None)
+            if owner is not None:
+                attach_carry(src, owner, {"uid": uid_of(0, 200 + entry["p"]),
+                                        "race_id": linked_entry["r"]}, "书灵")
     units_by_uid = {unit["uid"]: unit for unit in units}
     for unit in units:
         relation = unit.get("relation") or {}
@@ -1716,7 +1803,15 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     for s in slots:
         if not s["link_type"] or s["link_pet"] is None or s["pet"] is None:
             continue
-        if s["link_type"] not in RELATIONS:
+        kind = s["link_type"]
+        if kind == "神使":
+            kind = carry_kind(src, s["pet"]["race_id"], s["link_pet"]["race_id"])
+            if "carry" not in src:
+                kind = "神使"
+            if kind is None:
+                warnings.append("%d 号格的附属不在官方携带配置，已忽略" % s["slot"])
+                continue
+        if kind not in RELATIONS and kind not in ("天觉召唤", "书灵"):
             warnings.append("%d 号格的关联类型 %s 未知，未建立关联" % (s["slot"], s["link_type"]))
             continue
         owner = placed[s["pet"]["instance_id"]]
@@ -1728,7 +1823,8 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             take_progression(s["link_pet"], linked, detail)
             if panel_info is not None:
                 panel_info[s["link_pet"]["instance_id"]] = detail
-        linked["relation"] = {"kind": s["link_type"], "owner": owner["uid"]}
+        if not attach_carry(src, owner, linked, kind):
+            units.remove(linked)
     battle_scene = _scene(scene)
     formation_result = _apply_formation_code(src, code, decoded, units, warnings, scene=battle_scene)
     sc_part = decoded.get("sc") or {}
@@ -1777,7 +1873,10 @@ def apply_unit_plugins(inp, specs, library):
     单位不存在、插件库里没有要加的插件、要去的插件没挂、要加的插件已经挂了，都直接报错，
     不静默跳过；只加面板的星神不是插件，不能用这种方式改。改动记在 sources.unit_plugins。
     """
-    units = {unit["uid"]: unit for unit in inp.get("units") or []}
+    units = {unit["uid"]: unit for unit in carried_units(inp.get("units") or [])}
+    for owner in inp.get("units") or []:
+        if isinstance(owner.get("book_spec"), dict):
+            units[owner["book_spec"]["uid"]] = owner["book_spec"]
     for spec in specs:
         unit = units.get(spec["uid"])
         if unit is None:

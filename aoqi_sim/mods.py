@@ -80,6 +80,18 @@ def status_mods(statuses, zoned=False):
     return out
 
 
+def enhanced_destroy_reduction(statuses):
+    """强化受伤降低扩展到毁灭的比例：仅取[受伤降低]本身，沿用其60%上限。
+
+    官方 EntryConfigXML：x等于拥有者的[受伤降低]数值。英雄技、常驻减伤、元素活化均不属于x。
+    攻击伤害已有普通受伤降低处理，不再追加第二次乘区。
+    """
+    statuses = list(statuses)
+    if not any(status.name == "强化受伤降低" for status in statuses):
+        return 0.0
+    return max(0.0, status_mods(status for status in statuses if status.name == "受伤降低").get("受伤减少", 0.0))
+
+
 def status_zone_mods(statuses):
     """属于独立乘区的状态 → {乘区: {修正项: 合计值}}。"""
     out = {}

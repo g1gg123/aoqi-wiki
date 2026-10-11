@@ -3,6 +3,7 @@
 模拟接口（`/api/catalog`、`/api/simulate` 等）由 `SimContext` 提供官方资源：第一次用到时加载并常驻，
 加载失败只影响模拟接口（503），查看器不受影响。
 """
+import copy
 import inspect
 import json
 import math
@@ -132,7 +133,7 @@ def _skill_no(pet, field):
 
 EXTRA_KEY = re.compile(r"^[pa][0-8]$")
 ROLE_ALIASES = {"主": "主", "main": "主", "契约": "契约", "contract": "契约", "召唤": "召唤",
-                "summon": "召唤", "神使": "神使", "servant": "神使", "书灵": "神使"}
+                "summon": "召唤", "神使": "神使", "servant": "神使", "书灵": "神使", "link": "link", "天觉召唤": "link"}
 # 手工覆盖允许写的字段：与引擎面板字段一致（model.PANEL_KEYS）
 OVERRIDE_FIELDS = tuple(PANEL_KEYS)
 # 单位插件允许的前缀（与 lineup.UNIT_PLUGIN_PREFIXES 同一口径）；场景插件只能走 scene_plugins_add/off
@@ -452,8 +453,12 @@ def _carry(sim, owner):
     携带表不可用时 `available=false` + 原因，**不回退全图鉴**；没有合法候选时给空数组 + 原因。
     资格按主人原值精确命中配置（`carry.carry_candidates`），候选按本体合并皮肤并判断是否可构建
     （有图鉴记录与养成模板 5），缺模板时 buildable=false + 原因。
+
+    候选里三类（神使 / 天觉召唤 / 书灵）都保留并各带 `kind`；`modeled_kinds` 是**已建模**的种类
+    （`carry.MODELED_KINDS`，与 `lineup` 的校验同一份），前端据此禁用尚未建模的种类——
+    `buildable` 只表示养成模板可构建，不能当作「可设定」。
     """
-    from .carry import carry_candidates
+    from .carry import MODELED_KINDS, carry_candidates, carry_kind, carry_support_reason
     src = sim.src()
     dictionary = src.get("dictionary") or {}
     try:
@@ -466,15 +471,22 @@ def _carry(sim, owner):
     rows = carry_candidates(src, owner_id, dictionary)
     if rows is None:
         return {"owner": owner_id, "owner_base": owner_base, "candidates": [],
-                "available": False, "reason": _carry_reason(src)}
+                "available": False, "reason": _carry_reason(src),
+                "modeled_kinds": list(MODELED_KINDS)}
     configs = (src.get("ideals") or {}).get("PET_CONFIGS") or {}
     candidates = []
     for item in rows:
         base = int(item["base_race_id"])
         pet = dictionary.get(str(base))
         entry = {"base_race_id": base, "races": list(item.get("races") or []),
-                 "kind": item.get("kind"), "label": item.get("label"), "desc": item.get("desc") or "",
+                 "kind": item.get("kind"), "kinds": list(item.get("kinds") or []),
+                 "label": item.get("label"), "desc": item.get("desc") or "",
                  "gimmick": item.get("gimmick") or "", "name": item.get("name") or ""}
+        # 与提交校验采用同一次精确 race/type 判定，不能由聚合 kinds 推断某个皮肤可用。
+        entry["modeled_races"] = [race for race in entry["races"]
+                                  if carry_support_reason(src, owner_id, race) is None]
+        entry["support_reason"] = (None if entry["modeled_races"] else
+                                   carry_support_reason(src, owner_id, entry["races"][0]))
         if pet is None:
             entry.update({"buildable": False, "reason": "图鉴里没有 raceId %d（无法构建）" % base})
         else:
@@ -486,7 +498,7 @@ def _carry(sim, owner):
         candidates.append(entry)
     reason = None if candidates else "官方携带表里没有 raceId %s 的可携带精灵" % owner_id
     return {"owner": owner_id, "owner_base": owner_base, "candidates": candidates,
-            "available": True, "reason": reason}
+            "available": True, "reason": reason, "modeled_kinds": list(MODELED_KINDS)}
 
 
 # 星灵位置：配置里的 kind（含「专属星灵」）→ 界面位置名
@@ -1181,6 +1193,19 @@ def _base_of_race(info, race_id):
     return item.get("base") or race_id
 
 
+def _preview_carried(units, src):
+    """预览包含未上场的天觉与书灵资料，保持初始战斗单位列表不变。"""
+    from .carry import carry_kind
+    result = [(unit, {}) for unit in units]
+    for owner in units:
+        for field in ("summon", "book_spec"):
+            linked = owner.get(field)
+            if isinstance(linked, dict):
+                result.append((linked, {"carry_kind": carry_kind(src, owner["race_id"], linked["race_id"]),
+                                       "owner_uid": owner["uid"], "book_effects": owner.get("book_effects") or []}))
+    return result
+
+
 def _preview_opponent_unit(sim, src, race_id, explicit_uid, payload, plugins, query=None):
     """按**对手抓包重建的单位**预览（PVP 右阵）：与 `/api/simulate` 的敌方同一套 `lineup_from_opponent`。
 
@@ -1196,8 +1221,11 @@ def _preview_opponent_unit(sim, src, race_id, explicit_uid, payload, plugins, qu
     if opponent is None:
         return None, {}, {}, ["右阵预览需要对手抓包：请带 ?pcap=<文件名>&uid=<对手UID>（先从抓包导入对手）"]
     _formation, units, progressions, _extra, warnings = lineup_mod.lineup_from_opponent(src, opponent)
+    from .inputs import hero_entry
+    lineup_mod.fill_initial(src, units, hero_entry(src, _extra.get("hero_skill")) if _extra.get("hero_skill") else None)
     wanted = int(race_id)
-    picked = [u for u in units if u.get("race_id") == wanted
+    candidates = _preview_carried(units, src)
+    picked = [u for u, _detail in candidates if u.get("race_id") == wanted
               and (explicit_uid is None or u.get("fighter_id") == explicit_uid)]
     if not picked:
         return None, {}, {}, list(warnings) + ["右阵预览：对手阵容里没有 raceId %s 的单位" % race_id]
@@ -1206,10 +1234,11 @@ def _preview_opponent_unit(sim, src, race_id, explicit_uid, payload, plugins, qu
     info = {"panel": unit.get("panel"), "overridden": unit.get("panel"),
             "panel_source": {}, "override": {}, "scheme_used": None, "unmodeled": [],
             "warnings": list(warnings)}
+    info.update(next((detail for candidate, detail in candidates if candidate is unit), {}))
     return unit, codes, info, list(warnings)
 
 
-def _preview_pvp_unit(sim, src, race_id, base_race_id, explicit, key, item, team, slot, plugins):
+def _preview_pvp_unit(sim, src, race_id, base_race_id, explicit, key, item, team, slot, plugins, side=None):
     """按**真实背包实例**预览（PVP）：与 `/api/simulate` 共用 `from_formation` 的同一条链路。
 
     返回 (unit, codes, info, warnings)。实例不存在/不在某个本体时由调用方转成错误或空态。
@@ -1224,13 +1253,17 @@ def _preview_pvp_unit(sim, src, race_id, base_race_id, explicit, key, item, team
     if pet is None:
         return None, {}, {}, [reason]
     extras = {pet["instance_id"]: item}
-    code = encode({"v": 0, "sc": {}, "ps": [{"p": slot, "r": race_id}]})
+    code = encode(side["formation"]) if side and side.get("formation") else encode({"v": 0, "sc": {}, "ps": [{"p": slot, "r": race_id}]})
+    choices = dict(((side or {}).get("pvp") or {}).get("instance_choice") or {})
+    choices[int(base_race_id)] = pet["instance_id"]
     lineup = {"version": 1, "units": [], "hero": None, "sources": {"kind": "preview"}}
     panel_info = {}
-    inp, warnings = from_formation(src, code, _roster_file(sim), lineup, {int(base_race_id): pet["instance_id"]},
+    inp, warnings = from_formation(src, code, _roster_file(sim), lineup, choices,
                                    scene=None, entry_ids=set(), handler_races=(), plugins=plugins,
                                    extras=extras, panel_info=panel_info)
-    found = [u for u in inp["units"] if u.get("uid") == uid_of(0, pet["instance_id"])]
+    lineup_mod.fill_initial(src, inp["units"], (inp.get("heroes") or {}).get("0"))
+    candidates = _preview_carried(inp["units"], src)
+    found = [u for u, _detail in candidates if u.get("uid") == uid_of(0, pet["instance_id"])]
     if not found:
         return None, {}, {}, list(warnings) + ["PVP 预览：实例 %s 没有被构建出来" % pet["instance_id"]]
     unit = found[0]
@@ -1239,6 +1272,7 @@ def _preview_pvp_unit(sim, src, race_id, base_race_id, explicit, key, item, team
     info = {"panel": detail.get("panel"), "overridden": unit.get("panel"),
             "panel_source": detail.get("panel_source") or {}, "override": detail.get("override") or {},
             "scheme_used": detail.get("scheme_used"), "unmodeled": [], "warnings": []}
+    info.update(next((detail for candidate, detail in candidates if candidate is unit), {}))
     return unit, codes, info, list(warnings)
 
 
@@ -1269,9 +1303,9 @@ def _unit_preview(sim, query, race, payload=None):
     """单位预览：模板 5／背包面板 + 当前养成方案 + 手工覆盖 + 插件（布阵器与精灵设置页用）。
 
     旧调用（只传 race_id）行为不变：模板 5 面板 + 自动装配的养成插件，没有模板 5 → 404。
-    新参数：team/slot/role/base_race_id/scene/extras/scheme/progression；与 /api/simulate
-    共用同一条构建链路（`lineup.side_units`）。`role=link` 只是回显：关联单位的养成与面板
-    和主精灵一致，只有与主人的关系与书灵生命加成不同，单独预览时按主精灵位置计算。
+    新参数：team/slot/role/base_race_id/scene/extras/scheme/progression/side；与 /api/simulate
+    共用同一条构建链路。提供 side 时按当前阵容取指定格与关联，天觉与书灵从嵌套资料中取，
+    分别说明召唤条件与给予主人的效果；没有 side 的旧请求沿用独立预览。
     """
     from . import jobs as jobs_mod
     from . import progression_catalog
@@ -1304,7 +1338,12 @@ def _unit_preview(sim, query, race, payload=None):
         known = [item["name"] for item in _scene_list(sim).get("scenes") or []]
         if scene not in known:
             raise WebDataError("未知场景：%s（可用：%s）" % (scene, "、".join(known)))
-    key = "p%d" % slot
+    side_context = _json_arg(query, "side", "当前阵容")
+    if side_context is not None and not isinstance(side_context, dict):
+        raise WebDataError("当前阵容 side 应为对象")
+    owner_slot = _int_arg(query, "owner_slot", "owner_slot", 0, 8)
+    key = ("a%d" % slot
+           if role == "link" and side_context is not None else "p%d" % slot)
     extras = _preview_extras(_json_arg(query, "extras", "extras"), key, SIDE_NAMES[team])
     item = dict(extras.get(key) or {})
     given_scheme = False
@@ -1326,6 +1365,8 @@ def _unit_preview(sim, query, race, payload=None):
     warnings = []
     used_instance_id = None
     if is_pvp and not is_whiteboard and team == 1:
+        if side_context is not None and payload is None:
+            payload = {"right": side_context}
         # PVP 右阵是抓包导入的对手：面板必须从对手记录重建（不能去背包找实例，那会 404）。
         pvp_unit, codes, info, extra_warnings = _preview_opponent_unit(
             sim, src, race_id, explicit_instance, payload, plugins, query)
@@ -1343,7 +1384,7 @@ def _unit_preview(sim, query, race, payload=None):
         # PVP 我方：预览必须与运行同源——用**真实背包实例**（与运行同一套选择规则），
         # 不能拿模板 5 面板冒充背包（Codex 验收 F03）。
         pvp_unit, codes, info, extra_warnings = _preview_pvp_unit(
-            sim, src, race_id, base_race_id, explicit_instance, key, item, team, slot, plugins)
+            sim, src, race_id, base_race_id, explicit_instance, key, item, team, slot, plugins, side_context)
         if pvp_unit is None:
             raise NotFound("；".join(extra_warnings) or "PVP 预览无法构建单位")
         unit_info = info
@@ -1365,13 +1406,22 @@ def _unit_preview(sim, query, race, payload=None):
             raise NotFound("raceId %s 没有养成模板 5：%s"
                            % (race_id, "；".join(template.get("warnings") or [])))
     if pvp_unit is None:
-        side = {"formation": {"ps": [{"p": slot, "r": race_id}]}, "extras": extras, "affix": 0,
-                "scene_plugins_off": [], "scene_plugins_add": [], "pvp": None}
+        side = copy.deepcopy(side_context) if side_context is not None else {
+            "formation": {"ps": [{"p": slot, "r": race_id}]}, "extras": {}, "affix": 0,
+            "scene_plugins_off": [], "scene_plugins_add": [], "pvp": None}
+        side.setdefault("extras", {}).update(extras)
         units, progressions, warnings, info = _side_units(src, side, team, plugins)
         warnings = list(warnings)
     if not units:
         raise NotFound("raceId %s 无法构建预览单位" % race_id)
     unit = units[0]
+    if side_context is not None and not is_pvp:
+        from .model import uid_of
+        wanted_uid = uid_of(team, (200 if role == "link" else 100) + slot)
+        detail = info.get(wanted_uid) or {}
+        unit = next((u for u in units if u["uid"] == wanted_uid), None) or detail.get("unit")
+        if not isinstance(unit, dict) or unit.get("race_id") != race_id:
+            raise NotFound("当前阵容里没有该位置的预览精灵（raceId %s）" % race_id)
     codes = (progressions or {}).get(unit["uid"]) or {}
     unknown = {}
     unit_info = info.get(unit["uid"]) if isinstance(info, dict) else None
@@ -1484,6 +1534,20 @@ def _unit_preview(sim, query, race, payload=None):
                         "badge": scheme_mod.badge_slots(src, race_id, cfg)},
               "presets": scheme_mod.official_presets(src, race_id),
               "scheme": active_scheme}
+    carry_kind = unit_info.get("carry_kind")
+    result["carry_kind"] = carry_kind
+    result["book_effects"] = list(unit.get("book_effects") or [])
+    if carry_kind == "天觉召唤":
+        result["carry_note"] = "待召唤：开战时主人有[龙尊权能]且己阵有空格，才召唤到编号最大的空格；使用自身面板和养成。"
+    elif carry_kind == "书灵":
+        result["initial"] = None
+        result["carry_note"] = "书灵给主人提供效果，不作为战斗单位上场。"
+        owner = next((u for u in units if u.get("uid") == unit_info.get("owner_uid")), {})
+        result["book_effects"] = list(owner.get("book_effects") or unit_info.get("book_effects") or [])
+    elif unit.get("summon"):
+        result["carry_note"] = "携带天觉召唤：开战时有[龙尊权能]且己阵有空格才召唤到编号最大的空格。"
+    elif unit.get("book_race"):
+        result["carry_note"] = "携带书灵：效果施加给本精灵，书灵不上场。"
     return result
 
 
@@ -1740,6 +1804,7 @@ def _sim_battle(sim, root, run, index):
     if data.get("error") is not None:
         raise NotFound("该场运行失败：%s" % data["error"])
     units = []
+    raw = []
     input_path = os.path.join(run_dir, "input.json")
     if os.path.isfile(input_path):
         try:
@@ -1763,6 +1828,14 @@ def _sim_battle(sim, root, run, index):
                      "name": "%s（%s）" % (owner.get("name") or e.get("owner"), e.get("kind") or "伴生"),
                      "relation": {"kind": e.get("kind"), "owner": e.get("owner")},
                      "max_hp": owner.get("max_hp")})
+        if e.get("kind") == "天觉契约":
+            source_owner = next((u for u in raw if u.get("uid") == e.get("owner")), {})
+            summon = source_owner.get("summon")
+            if isinstance(summon, dict):
+                item = {key: copy.deepcopy(summon.get(key)) for key in webdata.UNIT_FIELDS}
+                item.update({"uid": uid, "team": int(str(uid).split(":")[0]), "slot": e.get("slot"),
+                             "relation": {"kind": "天觉契约", "owner": e.get("owner")},
+                             "max_hp": (summon.get("initial") or {}).get("max_hp") or _unit_max_hp(summon)})
         units.append(item)
         known[uid] = item
     return {"units": units, "log": data.get("log") or [], "winner": data.get("winner"),

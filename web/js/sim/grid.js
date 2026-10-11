@@ -3,8 +3,23 @@
 import { el, shortName } from "../util.js";
 import { WHITEBOARD_RACE } from "./consts.js";
 import { gridSlot, occupantsAt } from "./side.js";
+import { api } from "../api.js";
 
-const LINK_BADGE = { 契约: "契", 召唤: "召", 神使: "神" };
+const LINK_BADGE = { 契约: "契", 召唤: "召", 神使: "神", 天觉召唤: "觉", 书灵: "书" };
+export async function carryOccupants(side, slot) {
+  const occ = occupantsAt(side, slot);
+  for (const unit of occ) {
+    if (unit.role !== "link" || Number(unit.entry.ar) !== 2) continue;
+    try {
+      const info = await api.carry(unit.entry.r);
+      const hit = (info.candidates || []).find((c) => (c.races || []).includes(unit.race));
+      unit.kind = hit ? hit.kind : "未登记携带";
+    } catch (_) { unit.kind = "携带关系未知"; }
+  }
+  return occ;
+}
+const carryHint = (kind) => kind === "天觉召唤" ? "待召唤：开战时有[龙尊权能]才召唤到编号最大的空格"
+  : kind === "书灵" ? "书灵给主人提供效果，不上场" : kind;
 export const DRAG_MIME = "application/x-aoqi-sim";
 const DRAG_THRESHOLD = 8;      // 触屏：移动超过这么多像素才算拖拽，否则算点击
 
@@ -154,6 +169,14 @@ export function renderGrid(team, side, opts) {
             el("span", { class: "unit-name" }, label),
             u.race === WHITEBOARD_RACE ? el("span", { class: "badge" }, "白") : null,
             u.role === "link" ? el("span", { class: "badge" }, LINK_BADGE[u.kind] || "关") : null);
+          if (u.role === "link" && Number(u.entry.ar) === 2) {
+            const badge = row2.lastChild || row2.childNodes[row2.childNodes.length - 1];
+            badge.textContent = "关";
+            carryOccupants(side, slot).then((items) => {
+              const found = items.find((x) => x.role === "link" && x.race === u.race);
+              if (found) { badge.textContent = LINK_BADGE[found.kind] || "关"; row2.title = label + "：" + carryHint(found.kind); }
+            });
+          }
           // 主精灵整格可拖；独立占格的契约/召唤兽也允许拖到空格；神使与主人同格，拖它会明确拒绝
           if (u.role === "main") {
             makeDraggable(row2, { kind: "cell", team, slot, role: "main", race: u.race, label }, { onDrop: o.onDropTo });

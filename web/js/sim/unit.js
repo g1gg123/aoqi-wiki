@@ -49,7 +49,7 @@ export function openModal(title, build, opts) {
 export function openUnit(team, slot, occ, onChange) {
   const isWb = occ.race === WHITEBOARD_RACE;
   const roleName = occ.role === "main" ? "主精灵" : (occ.kind || "关联精灵");
-  const isServant = occ.role === "link" && occ.kind === "神使";
+  const isServant = occ.role === "link" && Number(occ.entry && occ.entry.ar) === 2;
   const key = occ.key || (occ.role === "main" ? "p" + slot : "a" + slot);
   openModal((isWb ? "白板精英" : "精灵设置") + "（" + (slot + 1) + " 号格，" + roleName + "）", (box, close) => {
     const body = el("div", {});
@@ -305,6 +305,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
         race_id: occ.race, team, slot, role: occ.role || "main",
         base_race_id: petRow && petRow.base_race_id, scene: getState().scene,
         extras: JSON.stringify(extra), scheme: st.index,
+        side: JSON.stringify(sideOf(team)), owner_slot: occ.ownerSlot,
       }, state.previewInstance === null ? {} : { instance_id: state.previewInstance })), signal);
     } catch (err) {
       if (err && err.name === "AbortError") return;
@@ -357,6 +358,8 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     const table = entryTable(state.prog);
     fill(body,
       headBlock(preview, petRow, extra),
+      preview && preview.carry_note ? muted(preview.carry_note) : null,
+      preview && preview.book_effects && preview.book_effects.length ? muted("书灵效果：" + preview.book_effects.join("；")) : null,
       state.loading ? muted("正在加载面板（/api/unit-preview + /api/progression）…") : null,
       state.error ? el("div", { class: "error" }, "面板加载失败：" + state.error
         + "　（方案与覆盖仍可编辑保存，但预览值不可信）") : null,
@@ -425,7 +428,8 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
             effHp !== baseHp && baseHp !== null ? el("span", { class: "muted" }, "　基础生命 " + fmt(baseHp) + "，当前生效 " + fmt(effHp)) : null,
             el("span", { class: "muted" }, "　（面板生命，不含开战加成）"))
           : unknown(reasonOf(preview, "生命", "预览接口未返回面板生命"))),
-        row("开战生命", openHp === null || openHp === undefined
+        row(preview && preview.carry_kind === "天觉召唤" ? "预计召唤生命" : "开战生命", preview && preview.carry_kind === "书灵"
+          ? el("span", { class: "muted" }, "不上场，效果提供给主人") : openHp === null || openHp === undefined
           ? unknown(reasonOf(preview, "开战生命", "预览接口未返回 initial（开战值由 lineup.fill_initial 计算）"))
           : el("span", {}, el("b", {}, fmt(openHp)), el("span", { class: "muted" },
             "（开战值" + (initial && initial.vigour !== undefined ? "，气势 " + fmt(initial.vigour) : "") + "；与基础生命分开标注）"))),

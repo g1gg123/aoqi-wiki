@@ -21,6 +21,7 @@ SKILL_EXECUTE_XML = "mmo.battleconfig.data.SkillExecuteXML__xmlClass"
 JOB_TYPE_XML = "mmo.battleconfig.data.JobTypeConfigXML__xmlClass"
 # 官方携带关系表（c/ced/bpr/sdes/gimmick/type）：同格附属（神使）、唤梦之湮、不朽书灵
 CARRY_XML = "mmo.battleconfig.data.CarryConfigXML__xmlClass"
+ALMIGHTY_XML = "mmo.battleconfig.data.AlmightyConfigXML__xmlClass"
 
 
 class ExtractError(Exception):
@@ -232,6 +233,22 @@ def extract_carry_rows(battleconfig_swf, repairs=None):
                      "raw": dict(s.attrib)})
     if not rows:
         raise ExtractError("CarryConfigXML 中没有携带关系行")
+    return rows
+
+
+def extract_almighty(battleconfig_swf, repairs=None):
+    """龙尊专属英雄/召唤/龙形态技能：原始 raceId 精确索引，不替皮肤猜形态。"""
+    rows = {}
+    for s in _xml_root(battleconfig_swf, ALMIGHTY_XML, repairs).iter("s"):
+        raw = (s.get("id") or "").strip()
+        if not raw.isdigit():
+            continue
+        form = (s.get("psci") or "").strip()
+        rows[int(raw)] = {"hero": clean_desc(s.get("hd")), "summon": clean_desc(s.get("sd")),
+                          "psychic": clean_desc(s.get("pd")), "form": int(form) if form.isdigit() else None,
+                          "raw": dict(s.attrib)}
+    if not rows:
+        raise ExtractError("AlmightyConfigXML 中没有龙尊专属技能行")
     return rows
 
 

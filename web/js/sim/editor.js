@@ -6,12 +6,13 @@ import { el, fill, shortName, showError } from "../util.js";
 import { AFFIXES, TRIAL_SCENE } from "./consts.js";
 import * as S from "./side.js";
 import { getLoadWarnings, getState, setSide, sideOf } from "./store.js";
-import { renderGrid, longTextSelect as longText, selectedOptionText } from "./grid.js";
+import { renderGrid, carryOccupants, longTextSelect as longText, selectedOptionText } from "./grid.js";
 import { createLibrary, loadCatalog, loadCatalogData } from "./library.js";
 import { openModal, openUnit } from "./unit.js";
 import { openAffix } from "./affix.js";
 import { renderPvpLeft } from "./pvp.js";
 import { createHeroChange, createHeroTracker } from "./hero.js";
+import * as LINK from "./link.js";
 
 // 下拉里保留「代码/存档原值」这一项，避免显示成「无」而丢掉原值
 function keepCurrent(current, ids, label) {
@@ -48,19 +49,21 @@ export async function render(c, params) {
   const fail = (err) => { msg.replaceChildren(); showError(msg, err); };
   const info = (text) => { msg.replaceChildren(el("div", { class: "notice" }, text)); };
   // 用户选择存在组件状态里：重建界面（drawLeft）不把它重置成首项
-  const ui = { owner: null, ownerTouched: false, kind: "契约", race: null, target: null, summonCache: new Map(), carryCache: new Map() };
+  const ui = Object.assign(LINK.createLinkState(), { summonCache: new Map(), carryCache: new Map() });
 
-  async function summonInfo(race) {
+  // 候选请求按 race 记忆（缓存的是 Promise）：同一 race 的并发调用只发一次请求，乱序返回也不会互相覆盖；
+  // 失败按「接口不可用」记下来（不伪造候选），由 link.js 决定是否还有资格与怎么解释。
+  function summonInfo(race) {
     if (!ui.summonCache.has(race)) {
-      try { ui.summonCache.set(race, await api.summon(race)); }
-      catch (err) { ui.summonCache.set(race, { contracts: [], error: (err && err.message) || String(err) }); }
+      ui.summonCache.set(race, api.summon(race)
+        .catch((err) => ({ contracts: [], error: (err && err.message) || String(err) })));
     }
     return ui.summonCache.get(race);
   }
-  async function carryInfo(race) {
+  function carryInfo(race) {
     if (!ui.carryCache.has(race)) {
-      try { ui.carryCache.set(race, await api.carry(race)); }
-      catch (err) { ui.carryCache.set(race, { candidates: [], available: false, reason: (err && err.message) || String(err) }); }
+      ui.carryCache.set(race, api.carry(race)
+        .catch((err) => ({ candidates: [], available: false, reason: (err && err.message) || String(err) })));
     }
     return ui.carryCache.get(race);
   }
@@ -240,7 +243,7 @@ export async function render(c, params) {
     fill(left,
       el("div", {}, el("b", {}, "通灵技"), longText(psychicsSelect, selectedText(psychicsSelect))),
       el("div", {}, el("b", {}, "英雄技"), longText(heroSelect, selectedText(heroSelect)), heroReason, heroWarn),
-      el("div", {}, el("b", {}, "契约兽 / 召唤兽 / 神使"), mains.length ? linkBoxFor(side, mains) : el("div", { class: "muted" }, "先放主精灵")),
+      el("div", {}, el("b", {}, "契约 / 召唤 / 神使"), mains.length ? linkBoxFor(side) : el("div", { class: "muted" }, "先放主精灵")),
       el("div", {}, el("b", {}, "元能技"), longText(eleSelect, selectedText(eleSelect)), eleReason,
         ele.skillId ? el("select", { onchange: (e) => change(S.setElementSkillTarget(sideOf(team), Number(e.target.value))) },
           [...new Set(occupants.map((o) => o.slot))].map((slot) => el("option", { value: slot, selected: ele.targetSlot === slot }, "目标 " + (slot + 1) + " 号格"))) : null),
@@ -257,105 +260,14 @@ export async function render(c, params) {
   }
 
   // 契约/召唤/神使：主人候选按 P10/P11 规则排序，选择保存在 ui 里，重建界面不重置
-  function linkBoxFor(side, mains) {
-    const box = el("div", {});
-    drawLink(box, side, mains);
+  function linkBoxFor(side) {
+    const box = el("div", { class: "sim-link" });
+    mountLinkBox(box, {
+      state: ui, side, names, byRace, baseOf, team,
+      load: { carry: carryInfo, summon: summonInfo },
+      onChange: (next) => change(next), onInfo: info, onFail: fail,
+    }).catch(fail);
     return box;
-  }
-
-  async function drawLink(box, sideInput, mainsInput) {
-    const side = sideOf(team);
-    const mains = side.formation.ps.slice().sort((a, b) => a.p - b.p);
-    if (!mains.length) { fill(box, el("div", { class: "muted" }, "先放主精灵")); return; }
-    const isCarry = ui.kind === "神使";
-    const table = [];
-    for (const e of mains) {
-      const p = byRace[e.r] || {};
-      const info = isCarry ? await carryInfo(e.r) : await summonInfo(e.r);
-      const hasRelation = isCarry ? (info.candidates || []).length > 0 : (info.contracts || []).length > 0;
-      const isSummoner = (((p.job_groups || {})["特殊"]) || []).includes("神召唤师");
-      // 职业召唤师 + 官方关系排最前；其他确有官方关系的特殊主体随后；其余不列为合法主人。
-      // 后端给了 summoner_rank（0/1/null）就直接采信，缺字段时按 job_groups + 召唤关系回退。
-      const rankRaw = info.summoner_rank;
-      const rank = isCarry ? (hasRelation ? 0 : 1)
-        : (typeof rankRaw === "number" ? rankRaw : (isSummoner && hasRelation ? 0 : (hasRelation ? 1 : 2)));
-      table.push({ slot: e.p, race: e.r, name: names[e.r] || e.r, rank, hasRelation, isSummoner,
-        reason: isCarry ? (info.available === false ? (info.reason || "携带表不可用") : (hasRelation ? "" : "没有官方可携带的神使"))
-          : (hasRelation ? "" : (info.error ? ("读取召唤表失败：" + info.error) : "没有官方召唤关系")) });
-    }
-    const eligible = table.filter((t) => t.rank < 2).sort((a, b) => a.rank - b.rank || a.slot - b.slot);
-    // 用户手动选过的主人才保留（仍合法时）；没手动选过就按当前模式的最佳候选重新默认，
-    // 这样切换契约/召唤/神使会刷新候选与默认主人，而不是沿用上一个模式的默认值。
-    const best = eligible.length ? eligible[0].slot : null;
-    const keep = eligible.some((t) => t.slot === ui.owner) ? ui.owner : null;
-    const owner = ui.ownerTouched && keep != null ? keep : best;
-    if (owner !== ui.owner) ui.owner = owner;
-    const chosen = table.find((t) => t.slot === ui.owner) || null;
-
-    const ownerRow = el("div", {}, "主人：", el("select", { onchange: (e) => {
-      ui.owner = Number(e.target.value); ui.ownerTouched = true; ui.race = null; drawLink(box, side, mains);
-    } },
-      eligible.length ? eligible.map((t) => el("option", { value: t.slot, selected: t.slot === ui.owner },
-        (t.slot + 1) + " 号 " + shortName(t.name) + (t.isSummoner ? "（神召唤师）" : "") + (t.rank === 1 ? "（其他有官方关系）" : "")))
-        : el("option", { value: "" }, isCarry ? "没有可当主人的主体" : "没有合法主人")));
-    const kindRow = el("div", { class: "controls" }, ["契约", "召唤", "神使"].map((k) => el("label", {},
-      el("input", { type: "radio", name: "linkkind" + team, checked: ui.kind === k,
-        onchange: () => { ui.kind = k; ui.race = null; drawLink(box, side, mains); } }), k)));
-
-    let options = [];
-    let optionsNote = "";
-    if (!eligible.length) {
-      optionsNote = isCarry ? "本方没有可携带神使的主人（需要官方携带关系）" : "本方没有具备官方召唤关系的主人；请先上阵召唤师或与契约精灵有官方关系的主体";
-    } else if (chosen) {
-      if (isCarry) {
-        const info = await carryInfo(chosen.race);
-        options = (info.candidates || []).map((c) => ({
-          race: (Array.isArray(c.races) && c.races.length ? c.races[0] : c.base_race_id),
-          label: (c.label || names[c.base_race_id] || c.base_race_id) + (c.kind ? "（" + c.kind + "）" : ""),
-          disabled: c.buildable === false, reason: c.reason || "",
-        }));
-        optionsNote = info.available === false
-          ? (info.reason || "官方携带表不可用")
-          : (options.length ? "" : (info.reason || (shortName(chosen.name) + " 没有官方可携带的神使")));
-      } else {
-        const info = await summonInfo(chosen.race);
-        options = (info.contracts || []).map((o) => ({
-          race: o.race_id, label: shortName(o.name || o.race_id) + (o.coeff ? "（系数 " + o.coeff + "）" : ""), disabled: false, reason: "",
-        }));
-        optionsNote = info.error ? ("读取召唤表失败：" + info.error)
-          : (options.length ? "" : (info.reason || (shortName(chosen.name) + " 没有官方召唤关系")));
-      }
-    }
-    if (!options.some((o) => o.race === ui.race)) ui.race = null;
-    const cur = chosen && ui.owner != null ? mains.find((e) => e.p === ui.owner) : null;
-    const currentText = cur && cur.a
-      ? "当前：" + shortName(names[cur.a.r] || cur.a.r) + "（" + (cur.ar === 1 ? "召唤" : cur.ar === 2 ? "神使" : "契约") + "，" + (cur.a.p + 1) + " 号格）"
-      : "当前：无";
-    const empty = [];
-    for (let slot = 0; slot < 9; slot++) if (!S.occupantsAt(side, slot).length) empty.push(slot);
-    const raceSelect = el("select", { onchange: (e) => { ui.race = Number(e.target.value) || null; } },
-      el("option", { value: "" }, options.length ? "选择精灵…" : (optionsNote || "没有可选精灵")),
-      options.map((o) => el("option", { value: o.race, selected: Number(ui.race) === Number(o.race), disabled: o.disabled },
-        o.label + (o.disabled ? "（不可用：" + (o.reason || "缺模板/面板") + "）" : ""))));
-    const targetSelect = ui.kind === "神使" ? null : el("select", { onchange: (e) => { ui.target = Number(e.target.value); } },
-      el("option", { value: "" }, "放到哪个空格…"), empty.map((s) => el("option", { value: s, selected: ui.target === s }, (s + 1) + " 号格")));
-
-    fill(box,
-      ownerRow, kindRow,
-      optionsNote ? el("div", { class: "muted" }, optionsNote) : null,
-      el("div", { class: "controls" }, longText(raceSelect, selectedText(raceSelect))),
-      targetSelect,
-      el("div", { class: "controls" },
-        el("button", { onclick: () => {
-          if (!ui.race) { fail(new Error("先选择精灵")); return; }
-          try {
-            const next = S.setLink(sideOf(team), ui.owner, ui.race, ui.kind, ui.target, { baseOf });
-            change(next);
-            info("已设定" + ui.kind + "：" + (ui.owner + 1) + " 号格");
-          } catch (err) { fail(err); }
-        } }, "设定"),
-        cur && cur.a ? el("button", { onclick: () => change(S.clearLink(sideOf(team), cur.p)) }, "解除") : null),
-      el("div", { class: "muted" }, currentText));
   }
 
   // ------------------------------------------------------------ 中栏
@@ -369,8 +281,8 @@ export async function render(c, params) {
         selected,
         names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}),
         onDropTo: (slot, payload) => handleDrop(team, slot, payload),
-        onCell: (slot) => {
-          const occ = S.occupantsAt(side, slot);
+        onCell: async (slot) => {
+          const occ = await carryOccupants(side, slot);
           if (occ.some((o) => o.role === "main")) schemeSlot = slot;      // 养成方案面板跟着最近点过的主精灵格
           if (selected === slot && occ.length) {
             if (occ.length === 1) openUnit(team, slot, occ[0], change);
@@ -482,4 +394,74 @@ export async function render(c, params) {
   function redraw() { drawWarnings(); drawLeft(); drawMid(); }
   redraw();
   await drawRight();
+}
+
+// ---------------------------------------------------------------- 关联选择器
+// 逻辑（资格、名称回退、候选可用性、过期保护）全在 link.js 的 buildLinkView 里；这里只把视图模型
+// 画成 DOM，并把「设定/解除」交回 change()。注入式参数让 Node 自检（web/js/sim/link.selftest.mjs）
+// 能真实执行这段渲染与状态逻辑。
+export async function mountLinkBox(box, opts) {
+  const o = opts || {};
+  const ui = o.state;
+  const isServant = () => ui.entry === LINK.ENTRY_SERVANT;
+  const at = (text) => { if (o.onInfo) o.onInfo(text); };
+  const bad = (err) => { if (o.onFail) o.onFail(err); };
+  // 重画（换入口/换主人）是「再来一次」：不 await，但先把「设定」禁用，别让用户点到旧快照
+  let setButton = null;
+  const again = () => { if (setButton) setButton.disabled = true; mountLinkBox(box, o).catch(bad); };
+  const vm = await LINK.buildLinkView(ui, { side: o.side, names: o.names, byRace: o.byRace, load: o.load });
+  if (!vm) return;                                     // 过期结果：不改状态、不覆盖新界面
+  if (vm.mainless) { fill(box, el("div", { class: "muted" }, "先放主精灵")); return; }
+
+  const ownerRow = el("div", {}, "主人：", el("select", { onchange: (e) => {
+    ui.owner = Number(e.target.value); ui.ownerTouched = true; ui.race = null; again();
+  } },
+    vm.owners.length ? vm.owners.map((t) => el("option", { value: t.slot, selected: t.slot === ui.owner },
+      (t.slot + 1) + " 号 " + shortName(t.name) + ownerSuffix(t, isServant())))
+      : el("option", { value: "" }, isServant() ? "没有可当主人的主体" : "没有合法主人")));
+  // 两个主入口：「契约 / 召唤」合并（候选只请求一次 /api/summon）、「神使」（携带入口，含天觉召唤与书灵）
+  const entryRow = el("div", { class: "controls" }, LINK.ENTRIES.map((k) => el("label", {},
+    el("input", { type: "radio", name: "linkkind" + o.team, checked: ui.entry === k,
+      onchange: () => { ui.entry = k; ui.race = null; ui.target = null; again(); } }), k)));
+
+  const raceSelect = el("select", { onchange: (e) => { ui.race = e.target.value === "" ? null : Number(e.target.value); } },
+    el("option", { value: "" }, vm.options.length ? "选择精灵…" : (vm.optionsNote || "没有可选精灵")),
+    vm.options.map((x) => el("option", { value: x.race, selected: Number(ui.race) === Number(x.race),
+      disabled: !x.usable, title: x.title || "" }, x.label)));
+  const targetSelect = isServant() ? null
+    : el("select", { onchange: (e) => { ui.target = e.target.value === "" ? null : Number(e.target.value); } },
+      el("option", { value: "" }, "放到哪个空格…"),
+      vm.empty.map((s) => el("option", { value: s, selected: ui.target === s }, (s + 1) + " 号格")));
+
+  setButton = el("button", { disabled: !vm.canSet, onclick: () => {
+    // 界面正在重画（换主人/换入口）时旧按钮上的选择已经失效：明确提示，不提交旧主人/旧候选
+    if (vm.owner !== ui.owner || vm.entry !== ui.entry) {
+      bad(new Error("选择刚变化，候选还没刷新完，请稍候再点「设定」")); return;
+    }
+    if (!ui.race) { bad(new Error("先选择精灵")); return; }
+    try {
+      // 写盘用**这次渲染的快照**（vm 就是画在屏幕上的那一份）：换主人/换入口的异步重画还没回来时，
+      // 也不会把旧主人或旧入口的种类提交出去。种类：合并入口新建是契约（省略 ar），
+      // 已有 ar=1 的召唤继续保留召唤；神使入口写 ar=2。
+      const kind = LINK.kindToWrite(vm.entry, vm.current);
+      o.onChange(S.setLink(o.side, vm.owner, ui.race, kind, ui.target, { baseOf: o.baseOf }));
+      at("已设定" + kind + "：" + (vm.owner + 1) + " 号格");
+    } catch (err) { bad(err); }
+  } }, "设定");
+
+  fill(box,
+    ownerRow, entryRow,
+    vm.optionsNote ? el("div", { class: "muted" }, vm.optionsNote) : null,
+    el("div", { class: "controls" }, longText(raceSelect)),
+    targetSelect,
+    el("div", { class: "controls" },
+      setButton,
+      vm.current ? el("button", { onclick: () => o.onChange(S.clearLink(o.side, vm.current.ownerSlot)) }, "解除") : null),
+    el("div", { class: "muted" }, vm.currentText));
+}
+
+// 主人下拉的补充说明：携带入口标出该主人有哪些携带种类，契约/召唤入口沿用 P10 的排序标记
+function ownerSuffix(t, isServant) {
+  if (isServant) return t.kinds.length ? "（" + t.kinds.join("、") + "）" : "";
+  return (t.isSummoner ? "（神召唤师）" : "") + (t.rank === 1 ? "（其他有官方关系）" : "");
 }

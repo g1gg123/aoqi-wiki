@@ -18,7 +18,7 @@ from .handlers import HandlerAPI, handler_for, load_handlers, load_scene_handler
 from .initial import BASE_VIGOUR
 from .jobs import base_job
 from .model import CONTRACT_KINDS, STATS, InputError, normalize_input
-from .mods import LATE_ZONES, ULTIMATE_COUNTER, status_mods, status_zone_mods, when_ok
+from .mods import LATE_ZONES, ULTIMATE_COUNTER, enhanced_destroy_reduction, status_mods, status_zone_mods, when_ok
 from .plugins import (ATTACKED_COUNTER, ROUND_ATTACKED_COUNTER, ROUND_SKILL_COUNTER,
                       TRANSFORM_STATUS, _race_ids, load_plugin,
                       matches, select)
@@ -85,7 +85,14 @@ class UnitState(object):
         self.hero_down = 0.0
         self.final_down = []                     # 最终减伤 [(数值, 来源)]，作用于整段伤害
         init = spec["initial"]
-        if init is not None:
+        if init is not None and init.get("computed"):
+            # 计算预览不是战报快照：从开战插件执行前的基值开始，后续生命效果正常结算。
+            base = self.panel.get("生命")
+            fallback = math.floor(base) + ((hero or {}).get("hp") or 0) if base is not None else init["max_hp"]
+            self.max_hp = init.get("runtime_max_hp", fallback)
+            self.hp = init.get("runtime_hp", self.max_hp)
+            self.vigour, self.shield = init["vigour"], init.get("shield", 0)
+        elif init is not None:
             self.max_hp, self.hp = init["max_hp"], init["hp"]
             self.vigour, self.shield = init["vigour"], init.get("shield", 0)
         else:
@@ -219,8 +226,8 @@ class Engine(object):
         self.psychic_external = False             # 重放按战报触发通灵时为真：通灵管理器只收魂、不自行触发
         self.psychic_report_callback = None        # 重放在回合末预测后、状态递减前应用战报通灵事件
         # 通灵管理器排在专属处理器前面：同一完整回合末先判定通灵（研究：雷的诏令排在通灵之后）
-        self.handler_bindings = self._bind_psychics() + self._bind_handlers(
-            load_handlers() if handlers is None else handlers)
+        self._handler_registry = load_handlers() if handlers is None else handlers
+        self.handler_bindings = self._bind_psychics() + self._bind_handlers(self._handler_registry)
         registry = load_scene_handlers() if scene_handlers is None else scene_handlers
         for team in (0, 1):
             for sid in scene["handlers"][str(team)]:
@@ -243,6 +250,7 @@ class Engine(object):
         self.log = []
         self.unsupported_list = []
         self._formation_affix_applied = False
+        self._formation_units = set()
 
     def _new_unit(self, spec):
         """按单位输入（开战输入或伴生单位模板）建立战斗状态：英雄技的定值/比例修正、状态修正的读取函数。"""
@@ -421,7 +429,10 @@ class Engine(object):
                 self.add_status(u.uid, Status("龙尊权能", "龙尊觉醒", tags=("正面",)), "龙尊觉醒")
         self._in_start = True
         try:
+            from . import carry_runtime
+            carry_runtime.before_opening(self)
             self.fire("开战")
+            carry_runtime.after_opening(self)
         finally:
             self._in_start = False
         # 格挡之力只在开战按面板换算一次，放在开战钩子之后：团队格挡这类开战属性加成要算进来
@@ -446,19 +457,41 @@ class Engine(object):
             for unit in self.units.values():
                 if unit.team != team:
                     continue
-                for stat, value, mode in FORMATION_AFFIXES[affix]:
-                    if mode == "power":
-                        unit.panel[stat] = (unit.panel.get(stat) or 0) + value
-                        self._emit({"type": "效果", "effect": "属性加成", "unit": unit.uid, "key": stat,
-                                    "value": value, "mode": "flat", "source": "阵型加成"})
-                    else:
-                        self.add_bonus(unit.uid, stat, value, mode, "阵型加成")
+                self._apply_unit_formation_affix(unit)
         self._formation_affix_applied = True
+
+    def _apply_unit_formation_affix(self, unit):
+        """单单位应用本方阵型，不继承主人修正，也不重复处理已在场单位。"""
+        if unit.uid in self._formation_units:
+            return
+        self._formation_units.add(unit.uid)
+        affix = self.input["scene"]["formation_affix"][str(unit.team)]
+        for stat, value, mode in FORMATION_AFFIXES.get(affix, ()):
+            if mode == "power":
+                unit.panel[stat] = (unit.panel.get(stat) or 0) + value
+                self._emit({"type": "效果", "effect": "属性加成", "unit": unit.uid, "key": stat,
+                            "value": value, "mode": "flat", "source": "阵型加成"})
+            else:
+                self.add_bonus(unit.uid, stat, value, mode, "阵型加成")
+
+    def initialize_entry(self, unit):
+        """开战后登场的独立单位补齐通用初始化；格挡仍在全部开战钩子后统一折算。
+
+        天觉按普通契约的阵型作用范围处理，尚无天觉单独作用范围的真实战报证据。
+        暴击阈值读取自身养成面板，阵型的暴击定值保存在 flat 中，不参与资格判断。
+        """
+        self._apply_unit_formation_affix(unit)
+        for kind in self.POWERS:
+            self.powers[(unit.uid, kind)] = unit.panel.get(kind) or 0
+        if (unit.panel.get("暴击率") or 0) >= 1.5:
+            self.crit_threshold_units.add(unit.uid)
 
     def begin_round(self, n):
         """大回合开始：按存活单位建队，灵初被动回满气势，再触发钩子（钩子可以改队列）。返回先手方。"""
         self.round = n
         self._emit({"type": "大回合开始"})
+        from . import carry_runtime
+        carry_runtime.begin_round(self)
         self.round_element_ults.clear()
         for u in self.units.values():
             self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
@@ -862,6 +895,8 @@ class Engine(object):
         self.add_counter(unit.uid, "金玉借出暴击率", -amount, "金玉团子")
 
     def skill_for(self, u, kind):
+        if self.statuses.has(u.uid, "龙形态") and u.spec.get("form_skills"):
+            return self._reinforced_skill(u, u.spec["form_skills"][kind])
         """本次出手用的技能：「变身为某单位」期间用来源单位的同类技能（规格第三节），「变身为契约精灵」期间用契约
         精灵的同类技能（极 7532，待验证），否则用自己的。"""
         morph = self.statuses.get(u.uid, MORPH_STATUS)
@@ -1213,6 +1248,9 @@ class Engine(object):
         战报里已有同类伴生单位（from-report 已认出）时不重复创建。
         """
         owner = self.units[owner_uid]
+        if kind == "天觉契约":
+            from .carry_runtime import create_summon
+            return create_summon(self, owner)
         existing = next((u for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid))
                          if (u.spec.get("relation") or {}).get("kind") == kind
                          and (u.spec.get("relation") or {}).get("owner") == owner_uid), None)
@@ -2186,12 +2224,17 @@ class Engine(object):
         return value
 
     def destroy(self, actor_uid, target_uid, value, source, notes=None):
-        """毁灭伤害：不经过伤害公式与增减伤，先扣灵盾再扣生命（待验证）。"""
+        """毁灭伤害：仅[强化受伤降低]将自身受伤降低比例扩展至此，先扣灵盾再扣生命。"""
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
             return
+        notes = list(notes or [])
+        reduction = enhanced_destroy_reduction(self.statuses.all(target_uid))
+        if reduction:
+            value = math.floor(value * (1 - reduction))
+            notes.append("强化受伤降低：毁灭伤害降低%g%%" % (reduction * 100))
         self._apply_damage(a, t, value, source, {"predicted": value, "critical": False, "block": False,
-                                                 "injected": False, "kind": None, "notes": list(notes or []),
+                                                 "injected": False, "kind": None, "notes": notes,
                                                  "damage_type": "毁灭"})
         self._check_end()
 
@@ -2320,7 +2363,8 @@ class Engine(object):
 
     def _snapshot_hold(self, uid, what, source):
         """开战钩子期间，带战报开战快照的单位不再叠加生命、灵盾、气势（快照已包含）。"""
-        if self._in_start and self.units[uid].spec["initial"] is not None:
+        initial = self.units[uid].spec["initial"]
+        if self._in_start and initial is not None and not initial.get("computed"):
             self._emit({"type": "效果", "effect": what, "unit": uid, "source": source,
                         "note": "开战快照已包含，不重复叠加"})
             return True
@@ -2675,7 +2719,7 @@ class Engine(object):
     # ---- 钩子与安全保护 ----
     def fire(self, timing, actor=None, target=None, event_team=None, event_damage=None, event_psychic=None,
              event_hit=None, event_hp_loss=None, event_status=None, event_shield_loss=None,
-             event_distinct_index=None):
+             event_distinct_index=None, owner_only=None):
         if self.depth >= MAX_DEPTH:
             raise SimulationError("效果触发链超过 %d 层，可能存在循环" % MAX_DEPTH)
         # 「击杀」「首次死亡」的目标是刚死亡的单位：明确选择器（自身/目标）可以选中它
@@ -2686,6 +2730,8 @@ class Engine(object):
         try:
             same_event_groups = set()
             for bi, (plugin, team, owner_uid, params) in enumerate(self.bindings):
+                if owner_only is not None and owner_uid != owner_only:
+                    continue
                 if bi in self._binding_off:          # 变身结束后关闭的技能子句绑定（见 begin_morph）
                     continue
                 owner = self.units.get(owner_uid) if owner_uid else None
@@ -2741,6 +2787,8 @@ class Engine(object):
                         apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
             self._sync_morphs()
             for api in self.handler_bindings:     # 同一时机先插件、后处理器
+                if owner_only is not None and api.owner_uid != owner_only:
+                    continue
                 owner = self.units[api.owner_uid] if api.owner_uid is not None else None
                 ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
                        "event_team": event_team, "params": {}, "round": self.round,

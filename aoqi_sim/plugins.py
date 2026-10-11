@@ -127,7 +127,7 @@ SELECTORS = SELECTORS + tuple("目标同横排气势最高%d位" % n for n in ra
 SELECTORS = SELECTORS + ("己阵克隆体", "克隆体或自身", "克隆对象存活", "己阵气势最高1位",
                          "敌阵同横排末位神攻神速或目标", "己阵下1位存活精灵", "敌阵同横排格挡之力最多1位")
 # 秩序异灵修正（2026-10-09）：持有者的伴生异灵（恒规秩序龙尊 7355；与「自身神使」一样可选中生命为 0 的异灵）
-SELECTORS = SELECTORS + ("自身异灵",)
+SELECTORS = SELECTORS + ("自身异灵", "自身天觉契约精灵")
 _DYNAMIC_SELECTORS = tuple(re.compile(pattern) for pattern in (
     (r"^己阵(存活)?生命值最低([1-9])位$", r"^敌阵生命值最低([1-9])位$",
      r"^己阵生命值上限最高([1-9])位$", r"^目标同横排生命上限最低([1-9])位$",
@@ -1063,7 +1063,8 @@ def matches(cond, ctx, report_unsupported=None):
             continue
         if key == "owner.transformed":           # 持有者正处于「变身为契约精灵」的那次出手
             owner, statuses = ctx.get("owner"), ctx.get("statuses")
-            if owner is None or statuses is None or statuses.has(owner.uid, TRANSFORM_STATUS) != want:
+            if owner is None or statuses is None or (statuses.has(owner.uid, TRANSFORM_STATUS)
+                                                     or statuses.has(owner.uid, "龙形态")) != want:
                 return False
             continue
         if key == "actor.first_element_ult_round":   # 行动者是该阵营本大回合第一个放超杀的同种神属性精灵
@@ -1718,10 +1719,11 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.spec.get("relation") == {"kind": "神使", "owner": owner.uid}),
             key=lambda u: (u.slot, u.uid))
-    elif selector == "自身异灵":                  # 持有者的伴生异灵（同格，见 Engine.create_companion）
+    elif selector in ("自身异灵", "自身天觉契约精灵"):
         owner = ctx.get("owner")
+        kind = "异灵" if selector == "自身异灵" else "天觉契约"
         picked = [] if owner is None else sorted(
-            (u for u in units.values() if (u.spec.get("relation") or {}).get("kind") == "异灵"
+            (u for u in units.values() if (u.spec.get("relation") or {}).get("kind") == kind
              and (u.spec.get("relation") or {}).get("owner") == owner.uid),
             key=lambda u: (u.slot, u.uid))
     elif selector == "己阵同神属性":
@@ -2453,7 +2455,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
         mine = selector.startswith("己阵")
         picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),
                         key=lambda u: (u.slot, u.uid))
-    include_dead = (selector in ("自身神使", "自身异灵", "己阵事件目标以外随机3位", "自身及契约精灵生命比例较低1位")
+    include_dead = (selector in ("自身神使", "自身异灵", "自身天觉契约精灵", "己阵事件目标以外随机3位", "自身及契约精灵生命比例较低1位")
                     or _DEAD_HIGHEST_HP_SELECTOR.fullmatch(selector) is not None
                     or _DEAD_FULL_VIGOUR_FRONT_SELECTOR.fullmatch(selector) is not None
                     or (lowest_health is not None and lowest_health.group(1) is None))
