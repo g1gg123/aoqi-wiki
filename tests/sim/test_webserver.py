@@ -98,8 +98,11 @@ def sim_server(tmp_path, loader=None, program_dir=None):
     root = str(tmp_path / "output")
     os.makedirs(root, exist_ok=True)
     program = program_dir or str(tmp_path)
+    # 背包与抓包目录一律指向临时目录：program_dir=仓库根时默认会读到使用者真实的 output/roster.json、capture/，
+    # 测试结果就随本机数据变化（主仓库有背包、工作树没有，「读不到背包就不给战斗力」一类断言只在工作树通过）
     ctx = SimContext(program, str(tmp_path / "cache"), 8001,
-                     loader=loader or (lambda: (trial_src(), {})))
+                     loader=loader or (lambda: (trial_src(), {})),
+                     roster_dir=str(tmp_path), capture_dir=str(tmp_path))
     srv = make_server(root, 0, WEB_DIR, program, sim=ctx)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, "http://127.0.0.1:%d" % srv.server_address[1]
