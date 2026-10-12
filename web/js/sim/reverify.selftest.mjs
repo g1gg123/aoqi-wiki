@@ -176,6 +176,26 @@ await check("R12 星神可选白名单：wanderTargets 只出白名单金/红、
   const firstOpt = optsWithUnlisted[0];
   assert(firstOpt && firstOpt.value === 29, "当前已装备的白名单外星神没有保留在下拉第一项：" + JSON.stringify(firstOpt));
   assert(firstOpt.label.includes("原值（不在可选列表）"), "当前已装备的白名单外星神没有标记「原值（不在可选列表）」：" + firstOpt.label);
+
+  // 5. 按颜色筛选星神：先选颜色，下拉候选只出该颜色的可选星神
+  assert(Array.isArray(unit.STARGOD_COLOR_OPTIONS), "STARGOD_COLOR_OPTIONS 必须是数组");
+  assert(unit.STARGOD_COLOR_OPTIONS.some((o) => o.value === "红"), "颜色选项必须包含红星");
+  assert(unit.STARGOD_COLOR_OPTIONS.some((o) => o.value === "金"), "颜色选项必须包含金星");
+  assert(unit.STARGOD_COLOR_OPTIONS.some((o) => o.value === "紫"), "颜色选项必须包含紫星");
+
+  const optsRed = unit.buildStargodOptions(mixedEntries, mixedEntries, null, null, "红");
+  const redIds = optsRed.map((o) => o.value);
+  assert(redIds.includes(66) && redIds.includes(86) && redIds.includes(80), "红色筛选应包含红星");
+  assert(!redIds.includes(54) && !redIds.includes(33) && !redIds.includes(79), "红色筛选不应包含金星");
+
+  const optsGold = unit.buildStargodOptions(mixedEntries, mixedEntries, null, null, "金");
+  const goldIds = optsGold.map((o) => o.value);
+  assert(goldIds.includes(54) && goldIds.includes(33) && goldIds.includes(79), "金色筛选应包含金星");
+  assert(!goldIds.includes(66) && !goldIds.includes(86) && !goldIds.includes(80), "金色筛选不应包含红星");
+
+  const optsAll = unit.buildStargodOptions(mixedEntries, mixedEntries, null, null, "all");
+  const allIds = optsAll.map((o) => o.value);
+  assert(allIds.includes(54) && allIds.includes(33) && allIds.includes(66) && allIds.includes(86), "全部颜色筛选应包含全部可选");
 });
 
 const failed = results.filter((r) => !r.ok);

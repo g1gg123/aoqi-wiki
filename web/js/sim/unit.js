@@ -43,9 +43,21 @@ export function isSelectableStargod(item) {
   return !item || item.selectable === undefined || item.selectable === null || item.selectable === true;
 }
 
+// 星神颜色选项：先选颜色，再选具体星神
+export const STARGOD_COLOR_OPTIONS = [
+  { value: "", label: "选择星神颜色…" },
+  { value: "红", label: "红色星神" },
+  { value: "金", label: "金色星神" },
+  { value: "紫", label: "紫色星神" },
+  { value: "all", label: "全部颜色" },
+];
+
 // 供 stargodPicker 生成下拉条目（纯函数，方便单测与复用）
-export function buildStargodOptions(pool, allEntries, value, parts) {
-  const selectablePool = (pool || []).filter((e) => e.selectable !== false);
+export function buildStargodOptions(pool, allEntries, value, parts, colorFilter) {
+  let selectablePool = (pool || []).filter((e) => isSelectableStargod(e));
+  if (colorFilter && colorFilter !== "all") {
+    selectablePool = selectablePool.filter((e) => (e.color || "未分类") === colorFilter);
+  }
   const options = selectablePool.map((e) => ({
     value: e.id,
     selected: Boolean(value && Number(parts && parts.origin) === Number(e.id)),
@@ -56,13 +68,17 @@ export function buildStargodOptions(pool, allEntries, value, parts) {
   if (value && parts && !selectablePool.some((e) => Number(e.id) === Number(parts.origin))) {
     const item = (allEntries || []).find((e) => Number(e.id) === Number(parts.origin))
       || { id: parts.origin, name: "当前装备" };
-    const notSelectable = item.selectable === false;
-    const note = notSelectable ? "，原值（不在可选列表）" : "，当前装备，不在筛选结果里";
-    options.unshift({
-      value: parts.origin,
-      selected: true,
-      label: (item.name || ("编号 " + parts.origin)) + "（" + parts.origin + note + "）",
-    });
+    const itemColor = item.color || "未分类";
+    const matchesColor = !colorFilter || colorFilter === "all" || itemColor === colorFilter;
+    if (matchesColor) {
+      const notSelectable = item.selectable === false;
+      const note = notSelectable ? "，原值（不在可选列表）" : "，当前装备，不在筛选结果里";
+      options.unshift({
+        value: parts.origin,
+        selected: true,
+        label: (item.name || ("编号 " + parts.origin)) + "（" + parts.origin + note + "）",
+      });
+    }
   }
   return options;
 }
@@ -1047,24 +1063,70 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
   function stargodPicker(st, index, part, optionsFor, rebuilders, table, value) {
     const list = part.list;
     const parts = wanderParts(value);
-    const select = el("select", {});
     const allStargods = () => asList(state.prog && state.prog.entries && state.prog.entries.stargod);
+    const equippedItem = (value && parts.origin && (allStargods().find((e) => Number(e.id) === Number(parts.origin))
+      || (table.stargod || {})[String(parts.origin)])) || null;
+    const initialColor = (equippedItem && equippedItem.color) || "";
+    let currentColor = initialColor || "";
+
+    const colorSelect = el("select", { class: "sim-stargod-color-select", title: "先选择星神颜色" });
+    const select = el("select", { class: "sim-stargod-select", title: "具体选择星神" });
+
+    const fillColorOptions = () => {
+      const opts = STARGOD_COLOR_OPTIONS.slice();
+      if (initialColor && !opts.some((o) => o.value === initialColor)) {
+        opts.splice(opts.length - 1, 0, { value: initialColor, label: initialColor + "星神" });
+      }
+      fill(colorSelect, opts.map((o) => el("option", {
+        value: o.value,
+        selected: o.value === currentColor ? true : null,
+      }, o.label)));
+    };
+    fillColorOptions();
+
     const fillOptions = () => {
-      const items = buildStargodOptions(optionsFor(), allStargods(), value, parts);
-      const options = items.map((it) => el("option", { value: it.value,
-        selected: it.selected ? true : null }, it.label));
-      fill(select, el("option", { value: "" }, options.length ? "选择星神…" : "后端未返回可选星神（/api/progression）"), options);
+      if (!currentColor) {
+        select.disabled = true;
+        fill(select, el("option", { value: "" }, "请先选择星神颜色…"));
+        return;
+      }
+      select.disabled = false;
+      const currentSelectedId = Number(select.value);
+      const items = buildStargodOptions(optionsFor(), allStargods(), value, parts, currentColor);
+      const colorLabel = currentColor === "红" ? "红色"
+        : currentColor === "金" ? "金色"
+        : currentColor === "紫" ? "紫色"
+        : currentColor === "all" ? "" : currentColor;
+      const placeholder = items.length
+        ? (colorLabel ? "选择" + colorLabel + "星神…" : "选择星神…")
+        : "该颜色下无可选星神";
+      const options = items.map((it) => el("option", {
+        value: it.value,
+        selected: currentSelectedId ? Number(it.value) === currentSelectedId : (it.selected ? true : null),
+      }, it.label));
+      fill(select, el("option", { value: "" }, options.length ? placeholder : "后端未返回可选星神（/api/progression）"), options);
     };
     rebuilders.push(fillOptions);
     fillOptions();
-    const entryOf = () => optionsFor().find((e) => Number(e.id) === Number(select.value))
-      || (value ? optionsFor().find((e) => Number(e.id) === Number(parts.origin)) : null)
-      || allStargods().find((e) => Number(e.id) === Number(select.value));
+
+    const entryOf = () => {
+      const selId = Number(select.value);
+      if (!selId) return null;
+      return allStargods().find((e) => Number(e.id) === selId)
+        || optionsFor().find((e) => Number(e.id) === selId)
+        || (table.stargod || {})[String(selId)]
+        || null;
+    };
     const levelSelect = el("select", {});
     const wanderSelect = el("select", {});
     // 等级按**生效星神**：万变选了目标时取目标的等级表（后端按目标校验等级）
     const fillLevels = () => {
-      const target = isWanderId(select.value) && wanderSelect.value
+      const selId = Number(select.value);
+      if (!selId) {
+        fill(levelSelect, el("option", { value: "" }, "无等级表"));
+        return;
+      }
+      const target = isWanderId(selId) && wanderSelect.value
         ? allStargods().find((e) => Number(e.id) === Number(wanderSelect.value)) : null;
       const levels = levelsOf(target || entryOf());
       fill(levelSelect, levels.length
@@ -1073,7 +1135,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     };
     const sync = () => {
       const entry = entryOf();
-      const wander = entry && isWanderId(entry.id);
+      const wander = Boolean(entry && isWanderId(entry.id));
       const colour = wander ? WANDER_COLORS[Number(entry.id)] : null;
       const targets = wander ? wanderTargets(entry.id, allStargods()) : [];
       if (wander && parts.target && !targets.some((e) => Number(e.id) === Number(parts.target))) {
@@ -1084,14 +1146,23 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
       fill(wanderSelect, el("option", { value: "" }, wander
         ? "万变目标（" + colour + "星，未选 = 无效果）" : "万变目标（非万变星神）"),
         targets.map((e) => el("option", { value: e.id,
-          selected: Number(parts.origin) === Number(entry.id) && Number(parts.target) === Number(e.id) },
+          selected: Number(parts.origin) === Number(entry && entry.id) && Number(parts.target) === Number(e.id) },
           (e.name || ("编号 " + e.id)) + "（" + e.id + (e._unlistedNote || "") + "）")));
       wanderSelect.disabled = !wander;
       fillLevels();
     };
+
+    colorSelect.addEventListener("change", () => {
+      currentColor = colorSelect.value;
+      select.value = "";
+      fillOptions();
+      sync();
+      refresh();
+    });
     select.addEventListener("change", sync);
     wanderSelect.addEventListener("change", fillLevels);
     sync();
+
     const msg = pickerNote("");
     const btn = el("button", {}, value ? "确认更换" : "装备");
     // 选了万变星神时，生效条目是「万变目标」那一条（等级表也按它取）
@@ -1100,9 +1171,12 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     const refresh = () => {
       const id = Number(select.value);
       btn.disabled = !id;
-      if (!id) return;
+      if (!id) {
+        setPickerMsg(msg, "");
+        return;
+      }
       setPickerMsg(msg, "");
-      // 没有等级表的条目（碎片/星元）装上会被后端拒绝：先把原因说清楚
+      // 没有等级表的条目（碎片/星元类）装上会被后端拒绝：先把原因说清楚
       const entry = targetOf(id) || entryOf() || {};
       if (!levelsOf(entry).length) {
         setPickerMsg(msg, "「" + (entry.name || ("编号 " + id)) + "」没有等级表（碎片/星元类），不能装备；"
@@ -1135,6 +1209,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
       setPart(st, "stargod", next);
     });
     return el("div", { class: "sim-equip-picker" },
+      colorSelect,
       select,
       el("div", { class: "sim-picker-row" }, levelSelect, wanderSelect),
       el("div", { class: "sim-picker-row" }, btn,

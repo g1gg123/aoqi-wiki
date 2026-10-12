@@ -123,3 +123,22 @@ def test_progression_stargod_selectable_field():
     assert by_id[79]["selectable"] is True
     assert by_id[1]["selectable"] is False        # 碎片未删除但 selectable 为 False
     assert by_id[41]["selectable"] is False       # 星元未删除但 selectable 为 False
+
+
+def test_frontend_stargod_color_picker_cascade():
+    """验证前端 unit.js 中星神下拉已优化为两级联动（先选颜色，再具体选星神）。"""
+    import io
+    import os
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    with io.open(os.path.join(root, "web", "js", "sim", "unit.js"), encoding="utf-8") as f:
+        src = f.read()
+
+    assert "export const STARGOD_COLOR_OPTIONS" in src
+    assert "colorSelect" in src
+    assert "sim-stargod-color-select" in src
+    assert "sim-stargod-select" in src
+    assert "buildStargodOptions(pool, allEntries, value, parts, colorFilter)" in src
+    # 检查 DOM 组装顺序：colorSelect 位于 select 之前
+    color_idx = src.find("colorSelect,")
+    select_idx = src.find("select,", color_idx)
+    assert color_idx != -1 and select_idx != -1 and color_idx < select_idx
