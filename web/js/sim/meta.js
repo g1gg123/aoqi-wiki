@@ -135,10 +135,18 @@ export function metaOf(index, race, opts) {
 
 const text = (v) => (v === null || v === undefined || v === "" ? UNKNOWN : String(v));
 
-/** 属性／基础职业一行文本。 */
-export function elementLine(meta) {
+/** 属性／基础职业一行文本。override: 可选 { name: "神暗" }，当幻元技生效时显示变换后属性与原属性。 */
+export function elementLine(meta, override) {
   const m = meta || {};
-  return "属性：" + (m.element ? text(m.element) : UNKNOWN)
+  let eleStr = m.element ? text(m.element) : UNKNOWN;
+  if (override && override.name) {
+    if (m.element && override.name === m.element) {
+      eleStr = override.name;
+    } else {
+      eleStr = override.name + "（幻元，原" + eleStr + "）";
+    }
+  }
+  return "属性：" + eleStr
     + "　基础：" + (m.base ? text(m.base) : UNKNOWN);
 }
 

@@ -10,6 +10,7 @@ docs/2026-10-10-第五点-接口契约.md 第 2 节。
     基础来源（试用模板 5／PVP 背包）→ 当前养成方案替换其对应来源 → 面板覆盖 → 战斗插件装配。
 面板只算一次、插件只装配一次；阵型加成与场景临时效果仍由引擎按既有时机应用。
 """
+import logging
 import math
 import re
 
@@ -32,8 +33,10 @@ from .scheme import (SCHEME_COUNT, SCHEME_KEYS, SchemeError, active_index, astro
                      astrolabe_quota_from_code, normalize_scheme,
                      normalize_schemes, scheme_codes, validate_astrolabe_code, validate_scheme)
 from .sources import _legend, _skill_desc, panel_from_raw, template_panel
-from .transform import (SELF_ELEMENT_SKILL, self_element_skill_ids, self_element_skill_of,
-                        transform_skill, transform_type)
+from .transform import (SELF_ELEMENT_SKILL, element_skill_of, self_element_skill_ids,
+                        self_element_skill_of, transform_skill, transform_type)
+
+_LOG = logging.getLogger(__name__)
 
 WHITEBOARD_RACE = 166645                  # [灵初]御界次元·龙尊（白板精英），图鉴 job 32 → 魔法、属性 27
 WHITEBOARD_HP_BASE = 5544                 # 开战生命 = 设定值 + 5544（实测 3632～5608 浮动，原因未明）
@@ -144,6 +147,7 @@ def lineup_from_opponent(src, opponent):
         sc["p"] = {"i": psychic}
     element = None
     self_element = None
+    self_elements = []
     tsd = str(cf.get("tsd") or "")
     if tsd:
         # 按 `$` 拆段、逐段查官方 `TransformSkillConfig.type` 分流（**不按段的位置猜类型**）：
@@ -167,7 +171,9 @@ def lineup_from_opponent(src, opponent):
                         where=lambda unit, text=entry["raw_key"]: "精灵实例 %s" % text,
                         overrides=overrides, record=record)
                     if changed:
-                        self_element = record
+                        self_elements.append(record)
+                        if self_element is None:
+                            self_element = record
                         if element is not None and element[1] == caster["uid"]:
                             # 同一只精灵不能同时被元素技与幻元技改属性：按**后出现**的那条为准
                             warning = "对手幻元技 %s：%s，以本条为准" % (skill_id, SELF_ELEMENT_CONFLICT)
@@ -196,7 +202,8 @@ def lineup_from_opponent(src, opponent):
     extra = {"affix": addpi if type(addpi) is int and 0 <= addpi <= 9 else 0,
              "hero_skill": hero, "psychic_skill": psychic, "element_skill": element,
              # 对手幻元技摘要，供 PVP 敌方卡片显示「昆吾 幻元：神草」
-             "self_element": self_element}
+             "self_element": self_element,
+             "self_elements": self_elements}
     formation = {"ps": [entries[rid] for rid in ids if rid in entries], "sc": sc}
     return formation, units, progressions, extra, warnings
 
@@ -1059,7 +1066,8 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
     # 幻元技：按**实际解析出的背包实例**校验施放者与下标（皮肤按皮肤自己的 transformSkillNo，不按本体猜）
     mains = {e["p"]: {"r": e["r"]} for e in entries}
     side = {"formation": {"ps": decoded.get("ps"), "sc": decoded.get("sc")}}
-    transform_errors, _found = _side_transform_errors(src, side, name, mains, self_element_skill_ids(src))
+    transform_errors, _found = _side_transform_errors(src, side, name, mains, self_element_skill_ids(src),
+                                                      warnings=warnings)
     errors += transform_errors
     return errors
 
@@ -1123,22 +1131,28 @@ def _entry_slot(entry):
     return slot if _is_slot(slot) else None
 
 
-def _side_transform_errors(src, side, name, mains, self_skill_ids):
-    """幻元技条目校验（试用与 PVP 我方都是**拒绝**，不是警告）。
+def _side_transform_errors(src, side, name, mains, self_skill_ids, warnings=None):
+    """转换技条目校验（试用与 PVP 我方都是**拒绝**，不是警告）。
 
-    规则（规格 2026-10-12 第 3.1 / 3.3 节）：
-    - `p` 必须是本方主精灵所在格（幻元技的 `p` 是施放者自己），且该格精灵按**实际 raceId** 的
+    规则：
+    - 元能技（元素技/赋能技，非幻元技）：必须被本方某只上阵主精灵按实际 raceId 的 element_skill_of 持有；
+      否则拒绝。转换技配置表不可用时不能判定：只给警告，不拒绝。
+    - 幻元技：`p` 必须是本方主精灵所在格（幻元技的 `p` 是施放者自己），且该格精灵按实际 raceId 的
       `transformSkillNo` 恰好持有这个幻元技；
-    - `i` 必须是配置可选属性列表里的下标；
+    - 幻元技：同一施放者格至多一条，出现两条则拒绝（「幻元技施放者 N 号格重复」）；
+    - 幻元技：`i` 必须是配置可选属性列表里的下标；
     - 同一只精灵不能同时被元素技与幻元技改属性（元素技目标格 ∩ 幻元技施放者格 = 空）。
 
-    返回 (错误列表, 幻元技技能号集合)。`self_skill_ids` 是后端给的幻元技技能号集合（前端与后端同一口径）。
+    返回 (错误列表, 幻元技技能号集合)。`self_skill_ids` 是后端给的幻元技技能号集合。
     """
     specs = _transform_entries(side)
     if specs is None:
         return ["%s：阵型代码里的元素技列表 ts.s 格式不对" % name], set()
     errors, found = [], set()
     element_slots, self_slots = set(), set()
+    caster_seen = set()
+    transform_skills = (src or {}).get("transform_skills")
+    warned_missing_cfg = False
     for entry in specs:
         if not isinstance(entry, dict):
             errors.append("%s：元素技条目不是对象" % name)
@@ -1150,6 +1164,22 @@ def _side_transform_errors(src, side, name, mains, self_skill_ids):
         if skill_id not in self_skill_ids:
             if slot is not None:
                 element_slots.add(slot)
+            if not transform_skills:
+                if not warned_missing_cfg:
+                    warned_missing_cfg = True
+                    warn_msg = "%s：转换技配置不可用，无法校验元能技施放者" % name
+                    if warnings is not None and warn_msg not in warnings:
+                        warnings.append(warn_msg)
+                    _LOG.warning("%s：转换技配置不可用，无法校验元能技施放者", name)
+                continue
+            has_holder = any(
+                (element_skill_of(src, occupant.get("r")) or {}).get("id") == skill_id
+                for occupant in mains.values()
+                if isinstance(occupant, dict) and occupant.get("r") is not None
+            )
+            if not has_holder:
+                errors.append("%s：元能技 %s 需要上阵持有它的元素师（本方上阵主精灵里没有）"
+                              % (name, skill_id))
             continue
         found.add(skill_id)
         item = transform_skill(src, skill_id)
@@ -1159,6 +1189,10 @@ def _side_transform_errors(src, side, name, mains, self_skill_ids):
         if slot is None:
             errors.append("%s：幻元技 %s 的施放者格子编号应为 0–8 的整数" % (name, skill_id))
             continue
+        if slot in caster_seen:
+            errors.append("%s：幻元技施放者 %d 号格重复" % (name, slot + 1))
+        else:
+            caster_seen.add(slot)
         self_slots.add(slot)
         selected = entry.get("s")
         first = selected[0] if selected and isinstance(selected[0], dict) else {}
@@ -1203,7 +1237,7 @@ def _occupancy_errors(formation, team, lineup=None, name=None):
     return []
 
 
-def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None):
+def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None, warnings=None):
     """一方阵容的结构、白板、人数、关系、资格与养成合法性检查；返回中文错误列表（空即通过）。"""
     name = SIDE_NAMES[team]
     errors = []
@@ -1284,8 +1318,9 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None)
     affix = side.get("affix", 0)
     if not (isinstance(affix, int) and not isinstance(affix, bool) and 0 <= affix <= 9):
         errors.append("%s：阵型加成应为 0–9 的整数" % name)
-    # 幻元技条目（按官方类型 2 的技能号集合判定）：非法一律**拒绝**（试用与 PVP 我方同口径）
-    transform_errors, _found = _side_transform_errors(src, side, name, mains, self_element_skill_ids(src))
+    # 幻元技与元能技条目（按官方类型判定）：非法一律**拒绝**（试用与 PVP 我方同口径）
+    transform_errors, _found = _side_transform_errors(src, side, name, mains, self_element_skill_ids(src),
+                                                      warnings=warnings)
     errors += transform_errors
     # ---- 第五点新增：结构性校验（本体去重、英雄技资格、携带关系、方案、覆盖、插件）----
     _validate_side_entries(src, side, team, errors, plugins)
@@ -1400,11 +1435,13 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
     pairs = summon_pairs if summon_pairs is not None else _summon_pairs(src)
     preset = (presets or {}).get(scene_name) or {}
     is_pvp = scene_name in PVP_SCENES or (preset.get("scene") or {}).get("pvp") is True
-    errors = (validate_side(src, left, 0, lineup_text, pairs)
-              + validate_side(src, right, 1, lineup_text if is_pvp else None, pairs))
+    lineup_warnings = []
+    errors = (validate_side(src, left, 0, lineup_text, pairs, warnings=lineup_warnings)
+              + validate_side(src, right, 1, lineup_text if is_pvp else None, pairs, warnings=lineup_warnings))
     if errors:
         raise LineupError("布阵不合法", errors)
     scene, warnings = _scene_for(scene_name, presets, left, right, plugins)
+    warnings += lineup_warnings
     units, progressions = [], {}
     errors = []
     for team, s in ((0, left), (1, right)):

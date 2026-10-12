@@ -59,7 +59,7 @@ DICTIONARY = {
     "7553": {"raceId": 7553, "orgName": "昆吾皮肤", "job": "42,28-23", "attributes": "23",
              "groupRaceId": 7560, "transformSkillNo": 0},
     "7505": {"raceId": 7505, "orgName": "以撒", "job": "29-21", "attributes": "21",
-             "groupRaceId": 0, "transformSkillNo": 0},
+             "groupRaceId": 0, "transformSkillNo": ELEMENT_SKILL},
 }
 
 

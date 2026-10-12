@@ -235,7 +235,9 @@ export function renderGrid(team, side, opts) {
           const meta = metaForUnit(o.meta, u, side, { names, fallbackName: label,
             from: u.race === WHITEBOARD_RACE ? "白板精英（图鉴无记录）" : "缺少图鉴资料" });
           const fullName = (meta && meta.name) ? shortName(meta.name) : label;
-          const title = (meta && meta.name ? meta.name : label) + "　" + elementLine(meta)
+          const override = (u.role === "main" && o.elementOverrides) ? o.elementOverrides[slot] : null;
+          const eleText = override ? elementLine(meta, override) : elementLine(meta);
+          const title = (meta && meta.name ? meta.name : label) + "　" + eleText
             + "　" + specialText(meta);
           const small = o.size !== "large";
           const linkBadge = u.role === "link"
@@ -244,7 +246,7 @@ export function renderGrid(team, side, opts) {
             el("span", { class: "unit-name" }, fullName),
             u.race === WHITEBOARD_RACE ? el("span", { class: "badge" }, "白") : null,
             linkBadge,
-            el("div", { class: "unit-meta" + (small ? " compact" : "") }, elementLine(meta)),
+            el("div", { class: "unit-meta" + (small ? " compact" : "") }, eleText),
             el("div", { class: "unit-meta special" + (small ? " compact" : "") }, specialLine(meta)));
           // 特殊职业用紧凑标签（缩略格允许换行），文字名称始终在，不用图标代替
           const tags = specialLabels(meta);

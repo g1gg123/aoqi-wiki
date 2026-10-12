@@ -696,15 +696,31 @@ export function setElementSkill(side, skillId, targetSlot, selfSkillIds) {
   return writeTransformSegs(side, element.concat(rest));
 }
 
-// 幻元技条目（同一阵只能有一条：客户端 `_selfTransformSkillInfo` 只有一个）
+// 幻元技条目（每个施放者格至多一条，按施放者格号升序排在元素技之后）
 export function setSelfElementSkill(side, skillId, casterSlot, index, selfSkillIds) {
   const ids = selfIdsSet(selfSkillIds);
-  const rest = transformSegs(side).filter((seg) => !isSelfElementSeg(seg, ids));
+  const allSegs = transformSegs(side);
+  const elementSegs = allSegs.filter((seg) => !isSelfElementSeg(seg, ids));
+  const cSlot = Number(casterSlot);
+  // 保留其他格的幻元技条目
+  const otherSelfSegs = allSegs.filter((seg) => {
+    if (!isSelfElementSeg(seg, ids)) return false;
+    const first = (seg.s || [])[0] || {};
+    return Number(first.p) !== cSlot;
+  });
   const idx = Number(index);
-  const self = skillId
-    ? [{ s: [{ p: Number(casterSlot), i: Number.isInteger(idx) ? idx : 0 }], i: Number(skillId) }]
-    : [];
-  return writeTransformSegs(side, rest.concat(self));
+  if (skillId) {
+    otherSelfSegs.push({
+      s: [{ p: cSlot, i: Number.isInteger(idx) ? idx : 0 }],
+      i: Number(skillId),
+    });
+  }
+  otherSelfSegs.sort((a, b) => {
+    const pa = Number(((a.s || [])[0] || {}).p);
+    const pb = Number(((b.s || [])[0] || {}).p);
+    return pa - pb;
+  });
+  return writeTransformSegs(side, elementSegs.concat(otherSelfSegs));
 }
 
 export function setElementSkillTarget(side, targetSlot, selfSkillIds) {
@@ -713,10 +729,20 @@ export function setElementSkillTarget(side, targetSlot, selfSkillIds) {
   return setElementSkill(side, cur.skillId, targetSlot, selfSkillIds);
 }
 
-export function setSelfElementIndex(side, index, selfSkillIds) {
-  const cur = selfElementSkillOf(side, selfSkillIds);
-  if (!cur || !cur.skillId) return clone(side);
-  return setSelfElementSkill(side, cur.skillId, cur.casterSlot, index, selfSkillIds);
+export function setSelfElementIndex(side, index, selfSkillIds, casterSlot) {
+  let targetSlot = casterSlot;
+  let targetSkillId = null;
+  const list = selfElementSkillsOf(side, selfSkillIds);
+  if (targetSlot == null) {
+    if (!list.length) return clone(side);
+    targetSlot = list[0].casterSlot;
+    targetSkillId = list[0].skillId;
+  } else {
+    const cur = list.find((x) => Number(x.casterSlot) === Number(targetSlot));
+    if (!cur || !cur.skillId) return clone(side);
+    targetSkillId = cur.skillId;
+  }
+  return setSelfElementSkill(side, targetSkillId, targetSlot, index, selfSkillIds);
 }
 
 export const heroOf = (side) => ((side.formation.sc || {}).h || {}).i || null;
@@ -727,12 +753,73 @@ export function elementSkillOf(side, selfSkillIds) {
   if (!seg) return null;
   return { skillId: seg.i, targetSlot: ((seg.s || [])[0] || {}).p };
 }
-export function selfElementSkillOf(side, selfSkillIds) {
+
+export function selfElementSkillsOf(side, selfSkillIds) {
   const ids = selfIdsSet(selfSkillIds);
-  const seg = transformSegs(side).find((x) => isSelfElementSeg(x, ids));
-  if (!seg) return null;
-  const first = (seg.s || [])[0] || {};
-  return { skillId: seg.i, casterSlot: first.p, index: first.i };
+  const out = [];
+  for (const seg of transformSegs(side)) {
+    if (!isSelfElementSeg(seg, ids)) continue;
+    const first = (seg.s || [])[0] || {};
+    out.push({ skillId: seg.i, casterSlot: first.p, index: first.i });
+  }
+  return out.sort((a, b) => (Number(a.casterSlot) || 0) - (Number(b.casterSlot) || 0));
+}
+
+export function selfElementSkillOf(side, selfSkillIds) {
+  const list = selfElementSkillsOf(side, selfSkillIds);
+  return list.length ? list[0] : null;
+}
+
+// ---------------------------------------------------------------- 元能技资格纯函数
+export function elementSkillCandidates(side, byRace, elementSkills) {
+  const mains = ((side && side.formation && side.formation.ps) || []).slice().sort((a, b) => a.p - b.p);
+  const grantorsBySkill = {};
+  for (const m of mains) {
+    const meta = (byRace && byRace[m.r]) || {};
+    const skillId = meta.element_skill;
+    if (skillId != null) {
+      const list = grantorsBySkill[skillId] || (grantorsBySkill[skillId] = []);
+      list.push({ slot: m.p, race: m.r, name: meta.name || "" });
+    }
+  }
+  const out = [];
+  for (const s of (elementSkills || [])) {
+    const sid = Number(s.id);
+    const granters = grantorsBySkill[sid] || grantorsBySkill[String(sid)];
+    if (granters && granters.length) {
+      out.push(Object.assign({}, s, { granters }));
+    }
+  }
+  return out;
+}
+
+export function isElementSkillValid(side, skillId, byRace) {
+  if (skillId == null || skillId === "") return false;
+  const targetId = Number(skillId);
+  const mains = ((side && side.formation && side.formation.ps) || []);
+  return mains.some((m) => {
+    const meta = (byRace && byRace[m.r]) || {};
+    return Number(meta.element_skill) === targetId;
+  });
+}
+
+export function cleanInvalidElementSkill(nextSide, prevSide, byRace, selfSkillIds) {
+  const prevEle = elementSkillOf(prevSide, selfSkillIds);
+  if (!prevEle || !prevEle.skillId) return { side: nextSide, cleared: false, skillId: null, clearedSkillId: null };
+  const prevValid = isElementSkillValid(prevSide, prevEle.skillId, byRace);
+  if (!prevValid) return { side: nextSide, cleared: false, skillId: null, clearedSkillId: null };
+
+  const curEle = elementSkillOf(nextSide, selfSkillIds);
+  if (!curEle || !curEle.skillId || Number(curEle.skillId) !== Number(prevEle.skillId)) {
+    return { side: nextSide, cleared: false, skillId: null, clearedSkillId: null };
+  }
+
+  const curValid = isElementSkillValid(nextSide, curEle.skillId, byRace);
+  if (!curValid) {
+    const clearedSide = setElementSkill(nextSide, null, null, selfSkillIds);
+    return { side: clearedSide, cleared: true, skillId: curEle.skillId, clearedSkillId: curEle.skillId };
+  }
+  return { side: nextSide, cleared: false, skillId: null, clearedSkillId: null };
 }
 
 // ---------------------------------------------------------------- extras 与插件

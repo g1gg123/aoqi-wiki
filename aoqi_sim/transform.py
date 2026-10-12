@@ -239,6 +239,64 @@ def self_element_holders(src):
     return dict((skill_id, sorted(races)) for skill_id, races in out.items())
 
 
+def element_skill_of(src, race_id):
+    """图鉴一条记录的元素技/赋能技配置（官方类型 0 或 1）；没有则返回 None。
+
+    按 `transformSkillNo` 判定，皮肤自己的记录优先，缺失再看 `groupRaceId` 本体。
+    配置表缺失、或该技能号不是类型 0/1 时返回 None。
+    """
+    pet = _pet_of(src, race_id)
+    if pet is None:
+        return None
+    item = _element_skill_of_pet(src, pet)
+    if item is not None:
+        return item
+    base = _pet_of(src, pet.get("groupRaceId"))
+    if base is None or base is pet:
+        return None
+    return _element_skill_of_pet(src, base)
+
+
+def _element_skill_of_pet(src, pet):
+    if not pet.get("transformSkillNo"):
+        return None
+    item = transform_skill(src, pet.get("transformSkillNo"))
+    if item is None or item.get("type") not in (ELEMENT_SKILL, ENERGIZE_SKILL):
+        return None
+    return item
+
+
+def element_skill_no(src, race_id):
+    """图鉴一条记录的元素技/赋能技技能号；没有则 None（供 `/api/catalog` 直接用）。"""
+    item = element_skill_of(src, race_id)
+    return item["id"] if item else None
+
+
+def element_skill_holders(src):
+    """元素技/赋能技 → 持有它的**本体** raceId 列表（`/api/element-skills` 给前端筛选用）。
+
+    皮肤按 `groupRaceId` 归到本体；同一本体只出现一次，列表按 raceId 升序。
+    只收类型 0/1，皮肤归本体去重。
+    """
+    table = (src or {}).get("transform_skills") or {}
+    if not table:
+        return {}
+    out = {}
+    for key, pet in ((src or {}).get("dictionary") or {}).items():
+        if not isinstance(pet, dict):
+            continue
+        item = _element_skill_of_pet(src, pet)
+        if item is None:
+            continue
+        try:
+            base = int(pet.get("groupRaceId") or pet.get("raceId") or key)
+        except (TypeError, ValueError):
+            continue
+        holders = out.setdefault(item["id"], set())
+        holders.add(base)
+    return dict((skill_id, sorted(races)) for skill_id, races in out.items())
+
+
 def load_transform_skills(files, notes=None, constants=None):
     """可选配置表：资源缺失或解析失败时记 warning 并返回 None（降级原则，不回退写死的表）。
 

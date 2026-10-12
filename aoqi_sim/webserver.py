@@ -389,7 +389,7 @@ def _catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod):
     显示名（按 `jobs.display_job_name` 逐个编号映射，例如 19/20 显示「元素师」），精灵库副标题用它。
     """
     from . import jobs
-    from .transform import self_element_skill_no
+    from .transform import self_element_skill_no, element_skill_no
     pet = dictionary.get(str(race)) or {}
     name = pet.get("orgName") or pet.get("name") or ""
     info = jobs.pet_jobs(pet.get("job"), job_types)
@@ -405,7 +405,8 @@ def _catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod):
              "is_whiteboard": race == WHITEBOARD_RACE,
              "psychic_skill": _skill_no(pet, "psychicsSkillNo"),
              "hero_skill": _skill_no(pet, "heroSkillNo"),
-             # 幻元技技能号（图鉴 transformSkillNo，皮肤自己的记录优先、再看本体）；没有则 None
+             # 元能技（元素技/赋能技，官方类型 0/1）与幻元技（官方类型 2）技能号
+             "element_skill": element_skill_no(src, race),
              "self_element_skill": self_element_skill_no(src, race),
              "job_codes": info["codes"], "job_groups": info["groups"], "attack": info["attack"],
              "base_job": shown["base"], "base_job_known": shown["base"] is not None,
@@ -846,15 +847,17 @@ def _element_skills(sim):
     """
     from . import jobs
     from .inputs import ELEMENT_EMPOWERMENT_SKILLS, ELEMENT_SKILLS
-    from .transform import self_element_holders
+    from .transform import self_element_holders, element_skill_holders
     src = sim.src()
     skills = src.get("skills") or {}
+    ele_holders = element_skill_holders(src)
     out = []
     for sid in sorted(set(ELEMENT_SKILLS) | set(ELEMENT_EMPOWERMENT_SKILLS)):
         skill = ELEMENT_SKILLS.get(sid) or {}
         item = skills.get(str(sid)) or {}
         modeled = (sid in ELEMENT_SKILLS and not skill.get("unmodeled")) or sid in ELEMENT_EMPOWERMENT_SKILLS
-        out.append({"id": sid, "name": item.get("name") or skill.get("name") or "未知", "modeled": bool(modeled)})
+        out.append({"id": sid, "name": item.get("name") or skill.get("name") or "未知", "modeled": bool(modeled),
+                    "holders": list(ele_holders.get(sid) or [])})
     holders = self_element_holders(src)
     self_skills = []
     for skill_id, item in (src.get("transform_skills") or {}).items():

@@ -697,18 +697,24 @@ await check("G2 elementSkillOf 只看非幻元技条目，selfElementSkillOf 只
   assert(side.elementSkillOf(s).skillId === 507496, "不传集合时旧行为变了");
 });
 
-await check("G3 同一阵只能有一条幻元技：重复设置替换而不是追加", () => {
+await check("G3 每只幻元师各自设置幻元技：不同格共存、同一格重复设置替换该格、清空只删该格", () => {
   let s = side.emptySide();
   s = side.placeMain(s, 0, 7560);
   s = side.placeMain(s, 4, 7560);
   s = side.setSelfElementSkill(s, 507560, 0, 0, SELF_IDS);
   s = side.setSelfElementSkill(s, 507560, 4, 1, SELF_IDS);
-  assert(s.formation.sc.ts.s.length === 1, "幻元技应只有一条：" + JSON.stringify(s.formation.sc.ts.s));
-  assert(side.selfElementSkillOf(s, SELF_IDS).casterSlot === 4 && side.selfElementSkillOf(s, SELF_IDS).index === 1,
-    "后设置的幻元技没有替换前一条");
-  // 清空
-  assert(side.selfElementSkillOf(side.setSelfElementSkill(s, null, null, 0, SELF_IDS), SELF_IDS) === null,
-    "清空幻元技失败");
+  // 新口径：不同格的幻元技条目共存
+  assert(s.formation.sc.ts.s.length === 2, "不同格幻元技条目应共存：" + JSON.stringify(s.formation.sc.ts.s));
+  const list = side.selfElementSkillsOf(s, SELF_IDS);
+  assert(list.length === 2 && list[0].casterSlot === 0 && list[1].casterSlot === 4, "多条幻元技按格号升序");
+  // 同一格重复设置：替换该格那一条而不是追加
+  const sReplaced = side.setSelfElementSkill(s, 507560, 0, 1, SELF_IDS);
+  assert(sReplaced.formation.sc.ts.s.length === 2, "同一格重复设置应替换而不是追加");
+  assert(side.selfElementSkillsOf(sReplaced, SELF_IDS)[0].index === 1, "同一格重复设置应更新 index");
+  // 清空指定格：只删该格
+  const cleared0 = side.setSelfElementSkill(s, null, 0, 0, SELF_IDS);
+  const remaining = side.selfElementSkillsOf(cleared0, SELF_IDS);
+  assert(remaining.length === 1 && remaining[0].casterSlot === 4, "清空 0 号格后 4 号格条目应保留");
 });
 
 await check("G4 幻元技施放者移动/交换跟着换格号，下阵即删除该条", () => {

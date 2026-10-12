@@ -48,7 +48,8 @@ def test_lineup_from_opponent_slots_relations_and_extra():
     # 旧断言只列 4 项；规格 2026-10-12 第 3.2 节要求 extra 增加对手幻元技摘要 `self_element`
     # （本场 tsd 只有元素技段，所以是 None）
     assert extra == {"affix": 2, "hero_skill": 306486, "psychic_skill": 806477,
-                     "element_skill": (507396, "1:12"), "self_element": None}
+                     "element_skill": (507396, "1:12"), "self_element": None,
+                     "self_elements": []}
     assert formation["ps"] == [{"p": 0, "r": 6982, "ar": 2, "a": {"p": 0, "r": 7577}},
                                {"p": 8, "r": 7577}]
     assert formation["sc"]["h"] == {"i": 306486}

@@ -118,6 +118,7 @@ console.log(JSON.stringify({ a: code.formation.a, i: code.formation.i, affix: co
     if node is None:
         pytest.skip("环境里没有 node")
     script = os.path.join(ROOT, "tmp", "check_affix.mjs")
+    os.makedirs(os.path.dirname(script), exist_ok=True)
     with open(script, "w", encoding="utf-8") as stream:
         stream.write(js)
     proc = subprocess.run([node, script, ROOT], capture_output=True, text=True, errors="replace")
