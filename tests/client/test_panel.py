@@ -94,8 +94,17 @@ def test_template_codes_for_challenge_template():
     assert plain["stargod"] == "51:8#61:8#54:8#79:8"
     assert {k: v for k, v in plain.items() if k != "stargod"} == \
         {k: v for k, v in codes.items() if k != "stargod"}
-    with pytest.raises(PanelError):
+    # 模板 2「完美极品」：推荐金星各 8 级，不配万变
+    c2 = template_codes(recipe, 2, GIFT_NAMES)
+    assert c2["stargod"] == "51:8#61:8#54:8"
+    assert c2["level"] == 120 and c2["badge"] == recipe[10] and c2["sacred"] == recipe[14]
+    # 模板 3「超完美极品」：推荐红星各 8 级，不配万变
+    c3 = template_codes(recipe, 3, GIFT_NAMES)
+    assert c3["stargod"] == "66:8#71:8"
+    assert c3["level"] == 120 and c3["badge"] == recipe[10] and c3["sacred"] == recipe[14]
+    with pytest.raises(PanelError) as exc_info:
         template_codes(recipe, 6, GIFT_NAMES)
+    assert "暂不支持养成模板 6，目前支持模板 2「完美极品」、3「超完美极品」、5「挑战用完美极品」" in str(exc_info.value)
     with pytest.raises(PanelError):
         template_codes(["120"], 5, GIFT_NAMES)
 

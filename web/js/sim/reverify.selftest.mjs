@@ -140,6 +140,44 @@ await check("R11 实例选择按本体保存（皮肤/关联精灵都用本体�
   assert(side.instanceChoiceOf(s, 6986, baseOf) === 55, "皮肤实例没有记到本体键下");
 });
 
+// ---------------------------------------------------------------- R12 星神白名单
+await check("R12 星神可选白名单：wanderTargets 只出白名单金/红、缺字段按 true、已装备非白名单保留原值", () => {
+  const mixedEntries = [
+    { id: 54, name: "命魂", color: "金", selectable: true },
+    { id: 29, name: "旧金星29", color: "金", selectable: false }, // 旧金星，白名单外
+    { id: 33, name: "命中注定", color: "金" },                   // 缺 selectable 字段，按 true 处理
+    { id: 66, name: "气贯星河", color: "红", selectable: true },
+    { id: 86, name: "守御圣印", color: "红", selectable: true },
+    { id: 1, name: "小碎片", color: "红", selectable: false },   // 碎片/不可选
+    { id: 80, name: "万变红星", color: "红", selectable: true },   // 万变红星本身不入候选
+    { id: 79, name: "万变金星", color: "金", selectable: true },   // 万变金星本身不入候选
+  ];
+  // 1. wanderTargets 候选只出白名单内的金/红
+  const gold = unit.wanderTargets(79, mixedEntries).map((e) => e.id);
+  const red = unit.wanderTargets(80, mixedEntries).map((e) => e.id);
+  assert(JSON.stringify(gold) === "[54,33]", "万变金星候选包含不可选或漏了缺字段：" + JSON.stringify(gold));
+  assert(JSON.stringify(red) === "[66,86]", "万变红星候选包含不可选或漏了缺字段：" + JSON.stringify(red));
+
+  // 2. 缺字段按 true，明确 false 为 false
+  assert(unit.isSelectableStargod({ id: 66, selectable: true }) === true, "selectable: true 应为 true");
+  assert(unit.isSelectableStargod({ id: 29, selectable: false }) === false, "selectable: false 应为 false");
+  assert(unit.isSelectableStargod({ id: 33 }) === true, "缺 selectable 字段应按 true 处理");
+
+  // 3. buildStargodOptions 生成的选项列表只含可选条目
+  const optsNormal = unit.buildStargodOptions(mixedEntries, mixedEntries, null, null);
+  const optIds = optsNormal.map((o) => o.value);
+  assert(optIds.includes(54) && optIds.includes(33) && optIds.includes(66) && optIds.includes(86), "可选星神必须出现在候选下拉");
+  assert(!optIds.includes(29) && !optIds.includes(1), "不可选星神（29/1）不应出现在候选下拉");
+
+  // 4. 当前已装备的值不在白名单里时，保留一项「原值（不在可选列表）」让它照常显示，可以换掉但不会被自动清除
+  const unlistedEquippedValue = { id: 29, level: 8 };
+  const parts29 = unit.wanderParts(unlistedEquippedValue);
+  const optsWithUnlisted = unit.buildStargodOptions(mixedEntries, mixedEntries, unlistedEquippedValue, parts29);
+  const firstOpt = optsWithUnlisted[0];
+  assert(firstOpt && firstOpt.value === 29, "当前已装备的白名单外星神没有保留在下拉第一项：" + JSON.stringify(firstOpt));
+  assert(firstOpt.label.includes("原值（不在可选列表）"), "当前已装备的白名单外星神没有标记「原值（不在可选列表）」：" + firstOpt.label);
+});
+
 const failed = results.filter((r) => !r.ok);
 for (const r of results) console.log((r.ok ? "通过" : "失败") + "  " + r.name + (r.ok ? "" : "：" + r.why));
 console.log("通过 " + (results.length - failed.length) + "/" + results.length);

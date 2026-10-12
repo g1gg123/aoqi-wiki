@@ -189,7 +189,8 @@ def test_progression接口槽位条目与预设(api):
     assert stargod[66]["color"] == "红" and stargod[66]["quality"] == 6      # 官方推荐红星证据
     assert stargod[65]["color"] == "红"
     assert stargod[69]["color"] == "红"                                     # 推荐红星 65–78 含 69
-    assert stargod[86]["color"] == "未分类" and "materialservice" in stargod[86]["color_reason"]
+    assert stargod[86]["color"] == "红" and "截图" in stargod[86]["color_reason"]
+    assert stargod[86]["selectable"] is True
     assert stargod[65]["category"] == "面板" and stargod[65]["modeled"] is False
     badge = {e["id"]: e for e in data["entries"]["badge"]}
     assert badge[615]["kind"] == "通用" and badge[403]["kind"] == "专属"
@@ -207,9 +208,9 @@ def test_progression接口槽位条目与预设(api):
     assert data["colors"]["counts"].get("红") and data["colors"]["value"] == "未分类"
     assert "未分类" in data["colors"]["reason"]
     presets = {p["key"]: p for p in data["presets"]}
-    assert presets["基础方案"]["name"] == "巅峰极品"
-    assert presets["挑战用完美"]["name"] == "挑战用完美极品"          # 模板 5 不是「超完美」
-    assert len(data["presets"]) == 6                                  # boss 专用不进预设入口
+    assert len(data["presets"]) == 2                                  # 预设入口只留完美/超完美
+    assert presets["完美"]["name"] == "完美极品" and presets["完美"]["template_id"] == 2
+    assert presets["超完美"]["name"] == "超完美极品" and presets["超完美"]["template_id"] == 3
     # 名称与模板号有官方证据；能用的预设必须给出结构化方案，禁用的必须解释原因（V18）
     for entry in data["presets"]:
         assert entry["name"] and entry["template_id"]
@@ -218,7 +219,8 @@ def test_progression接口槽位条目与预设(api):
         else:
             assert entry["scheme"] is None and entry["reason"], entry
             assert "模板" in entry["reason"] or "配方" in entry["reason"], entry
-    assert presets["挑战用完美"]["available"] is True                  # 模板 5 已验证，必须可用
+    assert presets["完美"]["available"] is True
+    assert presets["超完美"]["available"] is True
     assert get(base + "/api/progression?race_id=9999")[0] == 404
     assert get(base + "/api/progression?race_id=abc")[0] == 400
 
@@ -229,7 +231,7 @@ def test_unit_preview旧调用不变(api):
     assert data["race_id"] == 6982 and data["panel"]["生命"] > 0
     assert data["template_key"] == "6982" and "元魂:觉醒减伤" in data["plugins"]
     assert data["slots"]["stargod"][0]["index"] == 0
-    assert data["presets"][0]["key"] == "基础方案"
+    assert data["presets"][0]["key"] == "完美" and len(data["presets"]) == 2
     assert data["initial"]["max_hp"] >= data["panel"]["生命"]
     assert get(base + "/api/unit-preview?race_id=166645")[0] == 404      # 旧行为
 

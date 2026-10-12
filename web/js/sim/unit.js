@@ -31,11 +31,40 @@ export function wanderParts(value) {
   if (isWanderId(id)) return { origin: id, target: star && star !== id ? star : null };
   return { origin: id, target: null };
 }
-// 万变来源可选的目标：同颜色、不是万变本身（颜色未分类的不列入，后端也会拒绝）
+// 万变来源可选的目标：同颜色、不是万变本身、且在可选白名单内（selectable !== false）
 export function wanderTargets(origin, entries) {
   const want = WANDER_COLORS[Number(origin)];
   if (!want) return [];
-  return (entries || []).filter((e) => !isWanderId(e.id) && e.color === want);
+  return (entries || []).filter((e) => !isWanderId(e.id) && e.color === want && e.selectable !== false);
+}
+
+// 星神是否在可选白名单内：后端没给 selectable 字段时按 true 处理
+export function isSelectableStargod(item) {
+  return !item || item.selectable === undefined || item.selectable === null || item.selectable === true;
+}
+
+// 供 stargodPicker 生成下拉条目（纯函数，方便单测与复用）
+export function buildStargodOptions(pool, allEntries, value, parts) {
+  const selectablePool = (pool || []).filter((e) => e.selectable !== false);
+  const options = selectablePool.map((e) => ({
+    value: e.id,
+    selected: Boolean(value && Number(parts && parts.origin) === Number(e.id)),
+    label: (e.name || ("编号 " + e.id)) + "（" + e.id + "）　"
+      + (e.color || "未分类") + (e.lingchu === false ? "　灵初前" : "") + (e.plugin ? "　" + e.plugin : ""),
+  }));
+  // 已装备的条目即使不在可选列表里或被筛选条件挡掉也要保留，避免「确认」误改成别的星神
+  if (value && parts && !selectablePool.some((e) => Number(e.id) === Number(parts.origin))) {
+    const item = (allEntries || []).find((e) => Number(e.id) === Number(parts.origin))
+      || { id: parts.origin, name: "当前装备" };
+    const notSelectable = item.selectable === false;
+    const note = notSelectable ? "，原值（不在可选列表）" : "，当前装备，不在筛选结果里";
+    options.unshift({
+      value: parts.origin,
+      selected: true,
+      label: (item.name || ("编号 " + parts.origin)) + "（" + parts.origin + note + "）",
+    });
+  }
+  return options;
 }
 
 export function openModal(title, build, opts) {
@@ -706,14 +735,15 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     const stargodCount = stargodSlots ? stargodSlots.length
       : Math.max(stgCount, stargodFlat.length);
     const stargodEntries = asList(state.prog && state.prog.entries && state.prog.entries.stargod);
+    const selectableStargods = stargodEntries.filter((e) => e.selectable !== false);
     const stgFilter = el("input", { type: "text", placeholder: "按名称筛选", style: "width:120px" });
     const stgLevelFilter = el("select", {}, el("option", { value: "" }, "全部等级"),
-      uniqueLevels(stargodEntries).map((lv) => el("option", { value: lv }, lv + " 级")));
+      uniqueLevels(selectableStargods).map((lv) => el("option", { value: lv }, lv + " 级")));
     const stgRebuilders = [];
     const stgRefresh = () => stgRebuilders.forEach((fn) => fn());
     stgFilter.addEventListener("input", stgRefresh);
     stgLevelFilter.addEventListener("change", stgRefresh);
-    const stgOptionsFor = () => stargodEntries
+    const stgOptionsFor = () => selectableStargods
       .filter((e) => !stgFilter.value || String(e.name || "").includes(stgFilter.value))
       .filter((e) => !stgLevelFilter.value || levelsOf(e).includes(Number(stgLevelFilter.value)));
     const stargodCards = [];
@@ -1018,23 +1048,15 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     const list = part.list;
     const parts = wanderParts(value);
     const select = el("select", {});
+    const allStargods = () => asList(state.prog && state.prog.entries && state.prog.entries.stargod);
     const fillOptions = () => {
-      const pool = optionsFor();
-      const options = pool.map((e) => el("option", { value: e.id,
-        selected: value && Number(parts.origin) === Number(e.id) }, (e.name || ("编号 " + e.id)) + "（" + e.id + "）　"
-        + (e.color || "未分类") + (e.lingchu === false ? "　灵初前" : "") + (e.plugin ? "　" + e.plugin : "")));
-      // 已装备的条目即使被筛选条件挡掉也要保留，避免「确认」误改成别的星神
-      if (value && !pool.some((e) => Number(e.id) === Number(parts.origin))) {
-        const item = asList(state.prog && state.prog.entries && state.prog.entries.stargod)
-          .find((e) => Number(e.id) === Number(parts.origin)) || { id: parts.origin, name: "当前装备" };
-        options.unshift(el("option", { value: parts.origin, selected: true },
-          (item.name || ("编号 " + parts.origin)) + "（" + parts.origin + "，当前装备，不在筛选结果里）"));
-      }
+      const items = buildStargodOptions(optionsFor(), allStargods(), value, parts);
+      const options = items.map((it) => el("option", { value: it.value,
+        selected: it.selected ? true : null }, it.label));
       fill(select, el("option", { value: "" }, options.length ? "选择星神…" : "后端未返回可选星神（/api/progression）"), options);
     };
     rebuilders.push(fillOptions);
     fillOptions();
-    const allStargods = () => asList(state.prog && state.prog.entries && state.prog.entries.stargod);
     const entryOf = () => optionsFor().find((e) => Number(e.id) === Number(select.value))
       || (value ? optionsFor().find((e) => Number(e.id) === Number(parts.origin)) : null)
       || allStargods().find((e) => Number(e.id) === Number(select.value));
@@ -1054,11 +1076,16 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
       const wander = entry && isWanderId(entry.id);
       const colour = wander ? WANDER_COLORS[Number(entry.id)] : null;
       const targets = wander ? wanderTargets(entry.id, allStargods()) : [];
+      if (wander && parts.target && !targets.some((e) => Number(e.id) === Number(parts.target))) {
+        const item = allStargods().find((e) => Number(e.id) === Number(parts.target)) || { id: parts.target, name: "目标星神" };
+        const notSel = item.selectable === false;
+        targets.unshift(Object.assign({}, item, { _unlistedNote: notSel ? "，原值（不在可选列表）" : "，不在候选列表" }));
+      }
       fill(wanderSelect, el("option", { value: "" }, wander
         ? "万变目标（" + colour + "星，未选 = 无效果）" : "万变目标（非万变星神）"),
         targets.map((e) => el("option", { value: e.id,
           selected: Number(parts.origin) === Number(entry.id) && Number(parts.target) === Number(e.id) },
-          (e.name || ("编号 " + e.id)) + "（" + e.id + "）")));
+          (e.name || ("编号 " + e.id)) + "（" + e.id + (e._unlistedNote || "") + "）")));
       wanderSelect.disabled = !wander;
       fillLevels();
     };

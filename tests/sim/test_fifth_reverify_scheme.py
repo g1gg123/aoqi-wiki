@@ -171,7 +171,11 @@ def test_R08_同色目标合法且目标等级按目标星神校验():
 
 
 def test_R08_品质未分类的目标明确报出():
-    errors = errors_of({"stargod": [{"id": 86, "level": 8, "star_id": 80}]}, wander_src())
+    src = wander_src()
+    # 86 已在 2026-10-12 归为红星（合法同色），用仍未分类的编号（如 4）断言品质未知
+    assert errors_of({"stargod": [{"id": 86, "level": 8, "star_id": 80}]}, src) == []
+    src["cfg"].stargod[4] = dict(src["cfg"].stargod[66], name="战星")
+    errors = errors_of({"stargod": [{"id": 4, "level": 8, "star_id": 80}]}, src)
     assert any("品质未知" in e for e in errors), errors
 
 

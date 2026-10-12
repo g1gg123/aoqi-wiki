@@ -29,15 +29,25 @@ UNCLASSIFIED_COLOR = "未分类"
 # 它们在编码里只作第三段（原星神），实际生效的是目标星神。
 WANDER_STARGOD_IDS = (79, 80)
 
-# 官方预设入口：名称 → IdealProductionContents.SET 的模板号（证据见验收文档「配置证据」）
-# 界面文案用 SET 里的官方名称，不自己造名；模板 6「boss精灵专用」不是完整养成，不进预设入口。
+# 用户按游戏星神面板截图指定（2026-10-12）；62 圣魔魂、65 神圣魔魂是截图里 61/71 的魔攻版，按同理补入
+RED_SELECTABLE_STARGOD_IDS = (
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 80, 81, 84, 86, 89, 92,
+)
+GOLD_SELECTABLE_STARGOD_IDS = (
+    33, 34, 35, 45, 49, 51, 52, 54, 61, 62, 63, 64, 79, 85, 87, 88, 91,
+)
+PURPLE_SELECTABLE_STARGOD_IDS = (
+    23, 24,
+)
+SELECTABLE_STARGOD_IDS = frozenset(
+    RED_SELECTABLE_STARGOD_IDS + GOLD_SELECTABLE_STARGOD_IDS + PURPLE_SELECTABLE_STARGOD_IDS
+)
+
+# 官方预设入口：名称 → IdealProductionContents.SET 的模板号
+# 仅保留「完美」「超完美」（模板 2/3），官方名称从 SET 取（完美极品、超完美极品）。
 PRESET_TEMPLATES = {
-    "基础方案": 1,
     "完美": 2,
     "超完美": 3,
-    "荣耀": 4,
-    "挑战用完美": 5,
-    "至尊": 7,
 }
 
 
@@ -133,7 +143,8 @@ def stargod_entries(cfg):
                     "levels": available, "max_level": max(available) if available else None,
                     "desc": (top or {}).get("desc") or "", "props": (top or {}).get("props") or "",
                     "color": color["color"], "quality": color["quality"],
-                    "color_reason": color["reason"]})
+                    "color_reason": color["reason"],
+                    "selectable": bool(int(did) in SELECTABLE_STARGOD_IDS)})
     return out
 
 

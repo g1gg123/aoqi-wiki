@@ -266,13 +266,10 @@ def test_scheme_codes是替换对应来源而不是叠加():
 
 def test_官方预设名称取SET并对缺失配方禁用():
     races = official_presets(src(), 6982)
+    assert len(races) == 2
     by_key = {x["key"]: x for x in races}
-    assert by_key["基础方案"]["name"] == "巅峰极品" and by_key["基础方案"]["template_id"] == 1
-    assert by_key["完美"]["name"] == "完美极品"
-    assert by_key["超完美"]["name"] == "超完美极品"
-    assert by_key["荣耀"]["name"] == "荣耀极品"
-    assert by_key["挑战用完美"]["name"] == "挑战用完美极品"                # 模板 5 不是「超完美」
-    assert by_key["至尊"]["name"] == "至尊极品"
+    assert by_key["完美"]["name"] == "完美极品" and by_key["完美"]["template_id"] == 2
+    assert by_key["超完美"]["name"] == "超完美极品" and by_key["超完美"]["template_id"] == 3
     assert "6" not in [str(x["template_id"]) for x in races]            # boss 专用不是完整养成
     assert all(x["available"] is True and x["reason"] is None for x in races)
     assert all(x["contains"] for x in races)
@@ -327,7 +324,7 @@ def test_scheme_from_codes_回填结构化方案():
 
 
 def test_星神颜色按官方品质证据分类缺证据标未分类():
-    """V16：红/金来自官方品质证据（推荐红星/推荐星神/道具文案）；没有依据的编号一律未分类，不按名字猜。"""
+    """V16：红/金来自官方品质证据（推荐红星/推荐星神/道具文案/用户截图）；没有依据的编号一律未分类，不按名字猜。"""
     from aoqi_sim.stargod_color import classify
 
     assert classify(66, "气贯星河")["color"] == "红"
@@ -335,7 +332,10 @@ def test_星神颜色按官方品质证据分类缺证据标未分类():
     assert classify(51, "气吞山河")["color"] == "金"
     assert classify(79, "万变金星")["color"] == "金"
     assert classify(18, "长生诀")["color"] == "紫"
-    plain = classify(91, "皇威破军")
+    gold91 = classify(91, "皇威破军")
+    assert gold91["color"] == "金" and gold91["quality"] == 5
+    assert "截图" in gold91["reason"]
+    plain = classify(4, "战星")
     assert plain["color"] == "未分类" and plain["quality"] is None
     assert "materialservice" in plain["reason"]            # 说清缺哪份缓存，不按名字推断
 

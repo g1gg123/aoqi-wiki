@@ -20,7 +20,7 @@ def test_R08_R11_前端行为自检全部通过():
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "前端自检失败：\n" + out
-    assert "通过 7/7" in out, out
+    assert "通过 8/8" in out, out
 
 
 def _read(*parts):

@@ -642,6 +642,8 @@ def _progression(sim, race):
                "quality": conf.get("quality"), "color_reason": conf.get("color_reason"),
                "category": item["category"], "lingchu": item["category"] != "灵初前",
                "reason": item["reason"] or None, "shared": item.get("shared")}
+        if source == "星神":
+            row["selectable"] = bool(int(item["id"]) in scheme_mod.SELECTABLE_STARGOD_IDS)
         if not conf:
             row["reason"] = row["reason"] or "配置条目表里没有编号 %s" % item["id"]
             row["color_reason"] = row["color_reason"] or COLOR_NOTE
