@@ -13,7 +13,7 @@ import {
 } from "./side.js";
 import { getState, sideOf } from "./store.js";
 import {
-  STAR_LIMIT, basesAt, canAddStar, clearStars, equipmentPanelNote, quotaDetail, quotaFrom,
+  STAR_LIMIT, basesAt, canTwinkle, clearStars, equipmentPanelNote, litOnlyText, quotaDetail, quotaFrom,
   quotaText, removeStarAt, segmentsOf, setStarAt, starCandidates, starsAt, toggleActiveAt,
 } from "./quota.js";
 
@@ -266,7 +266,7 @@ function drawWhiteboard(body, team, key, onChange) {
 
 async function drawSpirit(body, team, slot, occ, key, onChange) {
   const state = { loading: true, error: null, preview: null, prog: null, progError: null, pets: null,
-    library: [], msg: null, expanded: false };
+    library: [], msg: null };
   let seq = 0;
   let aborter = null;
 
@@ -370,8 +370,8 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
       preview && preview.valid === false ? el("div", { class: "sim-warn" },
         "配置超限／草稿状态：" + ((preview.errors || []).join("；") || "接口标记为无效配置")
         + "。这份配置**不是可运行配置**：面板显示为「配置超限，仅供查看」，运行会被后端拒绝；"
-        + "请在下面的「天迹星轮」里逐颗卸下到 " + ((preview.astrolabe_quota || {}).limit || STAR_LIMIT)
-        + " 颗后再保存／运行。") : null,
+        + "请在天迹星轮卡片里把闪耀取消到 " + ((preview.astrolabe_quota || {}).limit || STAR_LIMIT)
+        + " 颗以内（取消闪耀不会卸下星灵）。") : null,
       state.msg ? muted(state.msg) : null,
       sectionIdentity(preview, petRow, panel, overridden),
       sectionStats(preview, panel, overridden, override),
@@ -515,19 +515,14 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
   function sectionGrowth(st, preview, table) {
     const slots = slotInfo(state.prog, preview, (state.pets || []).find((p) => p.race_id === occ.race));
     const scheme = st.schemes[st.index];
-    const details = el("details", { open: state.expanded, ontoggle: (e) => { state.expanded = e.target.open; } },
-      el("summary", {}, "编辑装备（星神／天迹星轮／元魂；与上面的一览同一份卡片层次）"),
-      stargodEditor(st, preview, slots, table),
-      astrolabeEditor(st, preview, slots, table),
-      badgeEditor(st, preview, slots, table),
-      sacredView(st, preview));
+    // 装配操作**直接放进「当前装备一览」的卡片**（规格 §2）：不再有单独的收起式编辑区块。
+    const part = currentPart(st, preview, "stargod", numOr(slots.stargod));
     return el("div", {},
       el("h4", {}, "养成"),
       schemeBar(st, preview, slots),
       muted("当前方案：" + st.names[st.index] + "（第 " + (st.index + 1) + " 套）"
         + (scheme ? "，已自定义" : "，为空方案：沿用基础来源（模板／背包）")),
-      equipmentView(preview, table, slots),
-      details);
+      equipmentView(preview, table, slots, st));
   }
 
   function schemeBar(st, preview, slots) {
@@ -619,11 +614,12 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     return el("div", { class: "controls" }, el("b", {}, "官方预设"), select, applyBtn, desc);
   }
 
-  // ------------------------------------------------------------ 当前装备一览（规格 §4：四类分组 + 独立卡片 + 展开详情）
+  // ------------------------------------------------------------ 当前装备一览（规格 §2：装配操作并入卡片）
   //
-  // 每张卡三层：标题（槽位/位置、名称、等级）→ 摘要（简短效果与状态标签）→ 展开详情
-  // （完整效果、当前计入情况、战斗支持状态、颜色依据、编号与来源）。展开用原生 <details>，
-  // 键盘与触屏都能用，不依赖 hover；插件 ID／配置字段名只出现在详情里。
+  // 每张卡三层：标题（槽位/位置、名称、等级、状态标签）→ 摘要（简短效果与状态标签）→ 展开详情
+  // （完整效果、当前计入情况、战斗支持状态、颜色依据、编号与来源），操作区在摘要下方、详情之上。
+  // 展开用原生 <details>，键盘与触屏都能用、不依赖 hover；**展开详情不触发任何装备变更**，
+  // 每次写入都是一次原子变更（`setPart`/`editScheme`，纯函数在 side.js/quota.js 里）。
 
   function equipCard(opts) {
     const o = opts || {};
@@ -639,7 +635,14 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
       el("summary", {}, o.detailsLabel || "查看完整效果"),
       el("div", { class: "sim-equip-full" }, o.details || "接口没有返回该条目的完整效果与来源（不猜）。"));
     return el("div", { class: "sim-equip-card" + (o.empty ? " empty" : "") + (o.over ? " over" : "") },
-      head, summary, details);
+      head, summary, o.controls || null, details);
+  }
+
+  // 卡内展开的操作区：默认收起，展开不写入任何东西（真正的写入只在按钮/复选框上）
+  function inCardPanel(label, nodes) {
+    return el("details", { class: "sim-equip-details" },
+      el("summary", {}, label),
+      el("div", { class: "sim-equip-full" }, nodes));
   }
 
   function itemLines(table, id, extraNotes) {
@@ -679,7 +682,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     return tags;
   }
 
-  function equipmentView(preview, table, slots) {
+  function equipmentView(preview, table, slots, st) {
     if (!preview) return el("div", {}, el("h4", {}, "当前装备一览"), muted("加载中…"));
     const equip = preview.equipment || null;
     const scheme = preview.scheme || null;
@@ -689,17 +692,39 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     }
     const q = quotaFrom(preview, state.prog);
     const groups = [];
-    // ---- 星神：八槽各占一张卡，空槽显示「未装备」，编号不压缩
+    // 三组共用的方案槽位结构：星神卡、星轮卡、元魂卡各自按自己的来源回填（不用编辑器外壳）
+    const stgCount = numOr(slots.stargod);
+    const stgPart = currentPart(st, preview, "stargod", stgCount);
+    const astroCount = asList(slots.astrolabe).length;
+    const astroPart = currentPart(st, preview, "astrolabe", astroCount);
+    const badgeCountSlots = numOr(slots.badge);
+    const badgePart = currentPart(st, preview, "badge", badgeCountSlots);
+
+    // ---- 星神：每格一张卡，卡内「更换／卸下」；名称与等级筛选放在分组标题旁（对所有卡生效）
     const stargodSlots = (scheme && Array.isArray(scheme.stargod) && scheme.stargod) || null;
     const stargodFlat = (equip && Array.isArray(equip.stargod) && equip.stargod) || [];
     const stargodCount = stargodSlots ? stargodSlots.length
-      : Math.max(numOr(slots.stargod), stargodFlat.length);
+      : Math.max(stgCount, stargodFlat.length);
+    const stargodEntries = asList(state.prog && state.prog.entries && state.prog.entries.stargod);
+    const stgFilter = el("input", { type: "text", placeholder: "按名称筛选", style: "width:120px" });
+    const stgLevelFilter = el("select", {}, el("option", { value: "" }, "全部等级"),
+      uniqueLevels(stargodEntries).map((lv) => el("option", { value: lv }, lv + " 级")));
+    const stgRebuilders = [];
+    const stgRefresh = () => stgRebuilders.forEach((fn) => fn());
+    stgFilter.addEventListener("input", stgRefresh);
+    stgLevelFilter.addEventListener("change", stgRefresh);
+    const stgOptionsFor = () => stargodEntries
+      .filter((e) => !stgFilter.value || String(e.name || "").includes(stgFilter.value))
+      .filter((e) => !stgLevelFilter.value || levelsOf(e).includes(Number(stgLevelFilter.value)));
     const stargodCards = [];
     for (let i = 0; i < stargodCount; i++) {
-      const value = stargodSlots ? stargodSlots[i] : stargodFlat[i] || null;
+      const value = stargodSlots ? stargodSlots[i] : (stargodFlat[i] || null);
       if (!value) {
         stargodCards.push(equipCard({ slot: "格 " + (i + 1), name: "未装备", empty: true,
           summary: el("span", { class: "muted" }, "空槽（编号保留，不压缩重排）"),
+          controls: slots.known.stargod
+            ? inCardPanel("装备", [stargodPicker(st, i, stgPart, stgOptionsFor, stgRebuilders, table)])
+            : null,
           details: el("div", { class: "muted" }, "该星神槽当前为空。") }));
         continue;
       }
@@ -713,79 +738,143 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
         slot: "格 " + (i + 1), name, fullName: name, level: value.level,
         status: tags.length ? tags.join("·") : null,
         summary: item && item.effect ? item.effect : null,
+        controls: slots.known.stargod
+          ? inCardPanel("更换", [stargodPicker(st, i, stgPart, stgOptionsFor, stgRebuilders, table, value)])
+          : null,
         detailsLabel: "查看完整效果与依据",
         details: equipDetails(item, "（槽位 " + (i + 1) + (parts.target ? "，万变来源 " + parts.origin : "") + "）"),
       }));
     }
     groups.push(el("div", { class: "sim-equip-group" },
-      el("h5", {}, "星神（" + numOr(slots.stargod) + " 格）",
-        el("span", { class: "muted" }, "　已装 " + stargodFlat.filter(Boolean).length + " 项；八槽各占一张卡")),
+      el("h5", {}, "星神（" + stgCount + " 格）",
+        el("span", { class: "muted" }, "　已装 " + stargodFlat.filter(Boolean).length + " 项；每格一张卡，操作在卡内"),
+        stgPart.from === "base" ? tag("基础来源", "以下装备来自模板／背包；改动后整套星神槽按本方案装备（替换，不叠加）") : null),
+      slots.known.stargod
+        ? el("div", { class: "controls" }, "筛选：", stgFilter, stgLevelFilter,
+          stgCount ? null : el("span", { class: "muted" }, "该精灵星神槽上限为 0，不能装备星神"))
+        : muted("槽位信息不可用：/api/progression 的 slots.stargod 与图鉴 stargod_slot_max_level 都没有返回，编辑入口禁用（不按截图硬编码格数）。"),
       el("details", { class: "sim-equip-details" }, el("summary", {}, "颜色与分类说明"),
-        muted(colorNote(asList(state.prog && state.prog.entries && state.prog.entries.stargod), state.prog))),
+        muted(colorNote(stargodEntries, state.prog))),
       el("div", { class: "sim-equip-cards" }, stargodCards)));
 
-    // ---- 天迹星轮：标题常显 星灵 X/3；位置按真实索引，基座与星灵分开
-    const segments = segmentsOf(scheme || {});
+    // ---- 天迹星轮：标题常显 闪耀 X/3　已装备 Y/位置数；基座固定计入、只为核心以外的星灵位置出卡
+    const segments = segmentsOf(astroPart.list ? { astrolabe: astroPart.list } : (scheme || {}));
     const flatAstro = (equip && Array.isArray(equip.astrolabe) && equip.astrolabe) || [];
-    const positionCount = Math.max(segments.length, flatAstro.reduce((m, it) => Math.max(m, (it.position_index || 0) + 1), 0),
-      asList(slots.astrolabe).length);
+    const positionCount = Math.max(segments.length, astroCount,
+      flatAstro.reduce((m, it) => Math.max(m, (it.position_index || 0) + 1), 0));
     const positions = (state.prog && state.prog.astrolabe_positions) || [];
+    const entries = astrolabeEntries(state.prog);
     const astroCards = [];
     for (let i = 0; i < positionCount; i++) {
       const posName = positionName(slots, i);
+      const pos = positions.find((p) => Number(p.index) === Number(i)) || null;
+      const editable = pos ? pos.editable !== false : true;
+      const isCore = (pos && pos.slot_role === "核心") || (i === 0 && !pos);
+      if (isCore) continue;                       // 核心不是星灵位置，也不再单独出「未装备星灵」卡
       const bases = basesAt(segments, i, q);
       const stars = starsAt(segments, i, q);
       const baseText = bases.length
         ? bases.map((it) => ((table.astrolabe || {})[String(it.id)] || {}).name || ("编号 " + it.id)).join("、")
         : "无基座记录";
+      const cand = starCandidates(positions, i, entries, segments, q);
+      const cardSlot = posName + "（位置 " + (i + 1) + "）";
       if (!stars.length) {
-        astroCards.push(equipCard({ slot: posName, name: "未装备星灵", empty: true,
-          summary: el("span", { class: "muted" }, "基座：" + baseText),
+        astroCards.push(equipCard({ slot: cardSlot, name: "未装备", empty: true,
+          summary: el("span", { class: "muted" }, "基座：" + baseText
+            + "　装上默认点亮、不闪耀（不受闪耀上限限制）"),
+          controls: editable
+            ? inCardPanel("装上", [astrolabePicker(st, i, astroPart, entries, cand, q, baseText, pos)])
+            : null,
           detailsLabel: "查看位置说明",
-          details: el("div", { class: "muted" }, "该位置当前没有星灵（基座保留）。星灵名额见上方计数；"
-            + "编辑器里可用「装上」按该位置许可集合装入。") }));
+          details: el("div", { class: "muted" }, "该位置当前没有星灵（基座保留）。每位置最多 1 颗星灵、跨位置不得重复；"
+            + "接口未返回该位置许可集合时不能越界装备。") }));
         continue;
       }
       for (const star of stars) {
         const eq = flatAstro.find((x) => Number(x.position_index) === i && Number(x.id) === Number(star.id)) || null;
         const item = eq || (table.astrolabe || {})[String(star.id)] || null;
+        // 未闪耀时「点亮计入什么」取官方条目的 `basic`：普通星灵 +2%、专属星灵 +5%
+        // （装备条目 `equipment.astrolabe` 不带 basic，所以按 id 从 /api/progression 条目里取）
+        const meta = (table.astrolabe || {})[String(star.id)] || null;
+        const litNote = litOnlyText(meta);
         const name = (item && item.name) || ("编号 " + star.id);
         const tags = [];
-        if (star.active === false) tags.push("未点亮");
+        tags.push(star.twinkled ? "闪耀" : (star.lit === false ? "未点亮" : "未闪耀（" + litNote + "）"));
         if (item && item.exclusive === true) tags.push("专属星灵");
-        if (eq && eq.counted === false) tags.push("基座");
         for (const t of statusTags(eq, [])) tags.push(t);
+        const can = canTwinkle(q, star);
+        const twinkleBox = el("input", { type: "checkbox", checked: !!star.twinkled,
+          disabled: !can.ok && !star.twinkled,
+          title: can.ok ? "闪耀：星灵效果计入面板（闪耀必须点亮）"
+            : can.reason });
+        twinkleBox.addEventListener("change", (e) => {
+          if (!can.ok && e.target.checked) {
+            state.msg = can.reason;
+            e.target.checked = false;
+            return;
+          }
+          setPart(st, "astrolabe", toggleActiveAt(segments, i, star.id, e.target.checked));
+        });
         astroCards.push(equipCard({
-          slot: posName + "（位置 " + (i + 1) + "）", name, level: null,
+          slot: cardSlot, name, level: null,
           status: tags.length ? tags.join("·") : null,
-          summary: (eq && eq.effect) || (item && item.effect) || null,
+          summary: (eq && eq.effect) || (item && item.twinkle_desc)
+            || (item && item.effect) || null,
+          over: !!star.twinkled && !!q && !!q.over,
+          controls: el("div", { class: "controls" },
+            el("label", {}, twinkleBox, "闪耀"),
+            !can.ok && !star.twinkled ? el("span", { class: "muted" }, can.reason) : null,
+            editable ? el("button", { title: "取消闪耀不会卸下星灵",
+              onclick: () => setPart(st, "astrolabe", removeStarAt(segments, q, i, star.id)) }, "卸下") : null,
+            editable ? inCardPanel("更换", [astrolabePicker(st, i, astroPart, entries, cand, q, baseText, pos, true)]) : null),
           detailsLabel: "查看完整效果与依据",
-          details: equipDetails(Object.assign({}, item, { active: star.active }),
-            "（星轮位置 " + (i + 1) + "，基座：" + baseText + "）"),
+          details: equipDetails(Object.assign({}, item, { active: !!star.twinkled }),
+            "（星轮位置 " + (i + 1) + "，基座：" + baseText + "；"
+            + (star.twinkled ? "闪耀中，计入 twinkle 效果" : (star.lit === false ? "未点亮，面板不计入" : "未闪耀，" + litNote)) + "）"),
         }));
       }
     }
+    // 标题下一行固定说明：基础结构（不是卡片、没有操作），名称与数值取 /api/progression 的
+    // `astrolabe_bases` 条目（核心 `astrolabe[0]`、连结 `astrolabe[1]` 的 name/basic），取不到写「未返回」。
+    const baseLine = [0, 1].map((did) => {
+      const entry = astroEntryOf(state.prog, did);
+      if (!entry || !entry.name) return "编号 " + did + " 未返回";
+      return entry.name + " " + (entry.basic || "未返回");
+    }).join("；");
     groups.push(el("div", { class: "sim-equip-group" },
-      el("h5", {}, "天迹星轮（" + positionCount + " 个位置）",
-        el("span", { class: q && q.over ? "sim-equip-over" : "muted" }, "　" + quotaText(q))),
+      el("h5", {}, "天迹星轮　",
+        el("span", { class: q && q.over ? "sim-equip-over" : "muted" }, quotaText(q))),
+      muted("基础结构（始终计入面板）：" + baseLine),
       muted(quotaDetail(q) + (q && q.over
-        ? "　超限草稿：这里完整显示真实装备，可用「编辑装备」逐颗卸下（不会自动截断）。"
+        ? "　超限草稿：这里完整显示真实装备，可用卡内「闪耀」开关取消到 3 颗以内（取消闪耀不会卸下星灵）。"
         : "　面板与运行按同一份生效配置。")),
-      el("div", { class: "sim-equip-cards" }, astroCards)));
+      slots.known.astrolabe
+        ? el("div", { class: "sim-equip-cards" }, astroCards)
+        : muted("位置信息不可用：/api/progression 的 slots.astrolabe 与图鉴 astrolabeDefine 都没有返回，编辑入口禁用（不按截图硬编码格数）。"),
+      slots.known.astrolabe && editableAny(positions)
+        ? el("div", { class: "controls" },
+          el("button", { title: "只清可选星灵，核心／连结基座原样保留（基座由方案自动补齐）",
+            onclick: () => setPart(st, "astrolabe", clearStars(segments, q)) }, "卸下全部星灵"))
+        : null));
 
-    // ---- 元魂：按真实槽位显示通用与专属，不压缩空槽后重排编号
+    // ---- 元魂：按真实槽位显示通用与专属，卡内「更换／卸下」+「激活」开关
     const badgeSlots = (scheme && Array.isArray(scheme.badge) && scheme.badge) || null;
     const flatBadge = (equip && Array.isArray(equip.badge) && equip.badge) || [];
-    const badgeCount = badgeSlots ? badgeSlots.length : Math.max(numOr(slots.badge), flatBadge.length);
+    const badgeCount = badgeSlots ? badgeSlots.length : Math.max(badgeCountSlots, flatBadge.length);
+    const badgeEntriesList = badgeEntries(state.prog);
     const badgeCards = [];
     for (let i = 0; i < badgeCount; i++) {
-      const slotValue = badgeSlots ? badgeSlots[i] : null;
+      const slotValue = (badgePart.list ? badgePart.list[i] : null) || null;
       const parts = [];
+      const picker = () => inCardPanel("更换／装备",
+        [badgePicker(st, i, badgePart, badgeEntriesList, table, !slotValue || (!slotValue.id && !slotValue.exclusive_id))]);
       if (slotValue && slotValue.id) {
         const item = (table.badge || {})[String(slotValue.id)] || null;
         parts.push(equipCard({ slot: "槽 " + (i + 1), name: (item && item.name) || ("编号 " + slotValue.id),
           level: slotValue.level, status: statusTags(item, ["通用元魂"]).join("·") || null,
-          summary: item && item.effect ? item.effect : null, detailsLabel: "查看完整效果与依据",
+          summary: item && item.effect ? item.effect : null,
+          controls: picker(),
+          detailsLabel: "查看完整效果与依据",
           details: equipDetails(item, "（元魂槽 " + (i + 1) + "，类别：通用）") }));
       }
       if (slotValue && slotValue.exclusive_id) {
@@ -793,7 +882,9 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
         const active = !!slotValue.exclusive_active;
         parts.push(equipCard({ slot: "槽 " + (i + 1), name: (item && item.name) || ("编号 " + slotValue.exclusive_id),
           status: active ? "专属元魂·已激活" : "专属元魂·未激活（属性未计入）",
-          summary: item && item.effect ? item.effect : null, detailsLabel: "查看完整效果与依据",
+          summary: item && item.effect ? item.effect : null,
+          controls: picker(),
+          detailsLabel: "查看完整效果与依据",
           details: equipDetails(Object.assign({}, item, { active }), "（元魂槽 " + (i + 1) + "，类别：专属；"
             + (active ? "激活标记已生效" : "第二段为 0 = 未激活，面板不计入") + "）") }));
       }
@@ -811,14 +902,20 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
         } else {
           parts.push(equipCard({ slot: "槽 " + (i + 1), name: "未装备", empty: true,
             summary: el("span", { class: "muted" }, "空槽（编号保留，不压缩重排）"),
+            controls: slots.known.badge ? picker() : null,
             details: el("div", { class: "muted" }, "该元魂槽当前为空。") }));
         }
       }
       badgeCards.push(...parts);
     }
     groups.push(el("div", { class: "sim-equip-group" },
-      el("h5", {}, "元魂（" + numOr(slots.badge) + " 槽）",
-        el("span", { class: "muted" }, "　通用与专属分开显示，槽号按真实位置")),
+      el("h5", {}, "元魂（" + badgeCountSlots + " 槽）",
+        el("span", { class: "muted" }, "　通用与专属分开显示，槽号按真实位置；操作在卡内"),
+        badgePart.from === "base" ? tag("基础来源", "改动后整套元魂按本方案装备（替换，不叠加）") : null),
+      slots.known.badge
+        ? (badgeCountSlots ? null
+          : muted("该精灵没有可用的元魂槽（图鉴 recBadgeIdStr 为空）。"))
+        : muted("槽位信息不可用：/api/progression 的 slots.badge 与图鉴 recBadgeIdStr 都没有返回，编辑入口禁用。"),
       el("div", { class: "sim-equip-cards" }, badgeCards)));
 
     // ---- 源兽神觉：单独一张来源卡；名称未知时如实显示，编码等技术信息进入详情
@@ -828,8 +925,25 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
       el("div", { class: "sim-equip-cards" }, [sacredCard(sacred)])));
 
     return el("div", {}, el("h4", {}, "当前装备一览"),
-      muted("分四组显示当前**生效**配置（点击卡片里的「查看完整效果」展开详情；详情不会装备/卸下/提交）。"),
+      muted("分四组显示当前**生效**配置，装配操作就在卡片里（「查看完整效果」展开详情不会装备/卸下/提交；"
+        + "改动后整套来源替换、不叠加）。"),
       ...groups);
+  }
+
+  /** 星轮位置里是否有可编辑项（决定「卸下全部星灵」按钮是否出现）。 */
+  function editableAny(positions) {
+    return (positions || []).some((p) => p && p.editable !== false && p.slot_role !== "核心");
+  }
+
+  /** /api/progression 的星灵条目：可选条目在 `entries.astrolabe`，核心/连结基座在 `astrolabe_bases`。 */
+  function astroEntryOf(prog, id) {
+    if (!prog) return null;
+    const bases = Array.isArray(prog.astrolabe_bases) ? prog.astrolabe_bases.filter(isPlain) : [];
+    const hit = bases.find((e) => Number(e.id) === Number(id));
+    if (hit) return hit;
+    const raw = prog.entries && prog.entries.astrolabe;
+    const list = Array.isArray(raw) ? raw.filter(isPlain) : astrolabeEntries(prog);
+    return list.find((e) => Number(e.id) === Number(id)) || null;
   }
 
   function sacredCard(sacred) {
@@ -857,29 +971,6 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
         el("div", { class: "muted" }, "本轮不开放编辑：编码与星级／阶数按当前方案原样沿用。")) });
   }
 
-  function itemText(table, id, level, extraText) {
-    const item = (table && table[String(id)]) || {};
-    const notes = [];
-    if (level !== undefined && level !== null) notes.push(level + " 级");
-    if (extraText) notes.push(extraText);
-    if (item.active === false) notes.push("当前未生效");
-    if (item.effect) notes.push("效果：" + item.effect);
-    if (item.modeled === false) notes.push("面板已计入、战斗效果未支持" + (item.reason ? "（" + item.reason + "）" : ""));
-    if (item.modeled === true) notes.push("已建模");
-    if (item.plugin) notes.push("插件 " + item.plugin);
-    notes.push("颜色：" + (item.color || "未分类"));
-    return (item.name || ("编号 " + id)) + "（" + notes.join("；") + "）";
-  }
-
-  function badgeText(table, slot) {
-    if (!slot) return "空";
-    const parts = [];
-    if (slot.id) parts.push("通用 " + itemText(table, slot.id, slot.level));
-    if (slot.exclusive_id) parts.push("专属 " + itemText(table, slot.exclusive_id, null,
-      slot.exclusive_active ? "已激活" : "未激活"));
-    return parts.length ? parts.join("；") : "空";
-  }
-
   function positionName(slots, i) {
     const item = asList(slots.astrolabe)[i];
     if (!item) return "位置 " + (i + 1);
@@ -903,39 +994,28 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     editScheme(part, list.some((x) => x !== null) ? list : null);
   }
 
-  function stargodEditor(st, preview, slots, table) {
-    const count = numOr(slots.stargod);
-    const part = currentPart(st, preview, "stargod", count);
-    const list = part.list;
-    const entries = asList(state.prog && state.prog.entries && state.prog.entries.stargod);
-    const filter = el("input", { type: "text", placeholder: "按名称筛选", style: "width:120px" });
-    const levelFilter = el("select", {}, el("option", { value: "" }, "全部等级"),
-      uniqueLevels(entries).map((lv) => el("option", { value: lv }, lv + " 级")));
-    const rebuilders = [];
-    const refresh = () => rebuilders.forEach((fn) => fn());
-    filter.addEventListener("input", refresh);
-    levelFilter.addEventListener("change", refresh);
-    const optionsFor = () => entries
-      .filter((e) => !filter.value || String(e.name || "").includes(filter.value))
-      .filter((e) => !levelFilter.value || levelsOf(e).includes(Number(levelFilter.value)));
-    if (!slots.known.stargod) {
-      return el("div", {}, el("h5", {}, "星神槽"),
-        muted("槽位信息不可用：/api/progression 的 slots.stargod 与图鉴 stargod_slot_max_level 都没有返回，编辑入口禁用（不按截图硬编码格数）。"));
-    }
-    const rows = [];
-    for (let i = 0; i < count; i++) rows.push(stargodSlot(st, i, list, optionsFor, rebuilders, part, table));
-    const colors = colorNote(entries, state.prog);
-    return el("div", {},
-      el("h5", {}, "星神槽（" + count + " 格；槽数来自图鉴 stargodSlotMaxLevel）",
-        part.from === "base" ? tag("基础来源", "以下装备来自模板／背包；改动后整套星神槽按本方案装备（替换，不叠加）") : null),
-      muted(colors),
-      el("div", { class: "controls" }, "筛选：", filter, levelFilter,
-        count ? null : el("span", { class: "muted" }, "该精灵星神槽上限为 0，不能装备星神")),
-      ...rows);
+  // ------------------------------------------------------------ 卡内装配控件（规格 §2）
+  //
+  // 每个「更换／装备／装上」都是卡片内的一个收起面板（`inCardPanel`）：控件与按钮只在面板里，
+  // 展开面板本身不写入任何东西；真正的写入都是**一次原子变更**（整份列表一起写回，`setPart`），
+  // 让后端按同一份规则复核。星轮候选按该位置的实际许可集合过滤（`starCandidates`）。
+  //
+  // 排版（第一轮验收修正 3）：选择器区域用 `.sim-equip-picker` **纵向分行**——下拉占满卡宽、
+  // 勾选与按钮单独一行、提示与位置许可说明各自成行，避免窄卡里逐字竖排或横向溢出。
+
+  /** 卡内提示：成功/中性用 `.sim-picker-msg`，错误加 `.error` 但保留布局类（不与 .error 的盒子样式混用）。 */
+  function pickerNote(text, isError) {
+    return el("div", { class: "sim-picker-msg" + (isError ? " error" : " muted") }, text || "");
   }
 
-  function stargodSlot(st, index, list, optionsFor, rebuilders, part, table) {
-    const value = list[index];
+  function setPickerMsg(node, text) {
+    node.className = "sim-picker-msg" + (text ? " error" : " muted");
+    node.textContent = text || "";
+    return !text;
+  }
+
+  function stargodPicker(st, index, part, optionsFor, rebuilders, table, value) {
+    const list = part.list;
     const parts = wanderParts(value);
     const select = el("select", {});
     const fillOptions = () => {
@@ -943,7 +1023,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
       const options = pool.map((e) => el("option", { value: e.id,
         selected: value && Number(parts.origin) === Number(e.id) }, (e.name || ("编号 " + e.id)) + "（" + e.id + "）　"
         + (e.color || "未分类") + (e.lingchu === false ? "　灵初前" : "") + (e.plugin ? "　" + e.plugin : "")));
-      // 已装备的条目即使被筛选条件挡掉也要保留，避免「装备／更新」误改成别的星神
+      // 已装备的条目即使被筛选条件挡掉也要保留，避免「确认」误改成别的星神
       if (value && !pool.some((e) => Number(e.id) === Number(parts.origin))) {
         const item = asList(state.prog && state.prog.entries && state.prog.entries.stargod)
           .find((e) => Number(e.id) === Number(parts.origin)) || { id: parts.origin, name: "当前装备" };
@@ -985,179 +1065,102 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     select.addEventListener("change", sync);
     wanderSelect.addEventListener("change", fillLevels);
     sync();
-    const msg = el("span", { class: "muted" });
-    return el("div", { class: "sim-equip-card" },
-      el("div", { class: "sim-equip-head" }, el("span", { class: "sim-equip-slot" }, "格 " + (index + 1)),
-        value ? tag("已装备", "来自" + (part.from === "base" ? "基础来源（模板／背包）" : "当前方案")) : tag("未装备")),
-      el("div", { class: "controls" }, select, levelSelect, wanderSelect),
-      value ? el("div", { class: "sim-equip-summary" }, "当前：" + (parts.target
-        ? itemText(table.stargod, parts.origin, value.level, "万变目标 " + parts.target)
-        : itemText(table.stargod, value.id, value.level, null))) : null,
-      el("div", { class: "controls" },
-        el("button", { onclick: () => {
-          const id = Number(select.value);
-          if (!id) { msg.className = "error"; msg.textContent = "先选择星神"; return; }
-          const target = isWanderId(id) && Number(wanderSelect.value)
-            ? allStargods().find((e) => Number(e.id) === Number(wanderSelect.value)) : null;
-          const entry = target || entryOf() || {};
-          const levels = levelsOf(entry);
-          if (!levels.length) {
-            // 碎片/星元这类没有等级表的条目不能装备：写进方案会被后端拒绝
-            // （「星神槽 1：小碎片 没有 0 级」），这里先拦住并说明。
-            msg.className = "error";
-            msg.textContent = "「" + (entry.name || ("编号 " + id)) + "」没有等级表（碎片/星元类），不能装备；"
-              + "可选带等级的星神。";
-            return;
-          }
-          const level = Number(levelSelect.value) || levels[levels.length - 1];
-          const next = list.slice();
-          next[index] = { id, level };
-          // 万变槽保留来源编号（79/80）作 id、目标写 star_id；后端归一成「目标:等级:原星神」并按颜色校验
-          if (isWanderId(id) && Number(wanderSelect.value)) next[index].star_id = Number(wanderSelect.value);
-          setPart(st, "stargod", next);
-        } }, "装备／更新"),
-        el("button", { onclick: () => { const next = list.slice(); next[index] = null; setPart(st, "stargod", next); } }, "卸下"),
-        msg));
+    const msg = pickerNote("");
+    const btn = el("button", {}, value ? "确认更换" : "装备");
+    // 选了万变星神时，生效条目是「万变目标」那一条（等级表也按它取）
+    const targetOf = (id) => (isWanderId(id) && Number(wanderSelect.value)
+      ? allStargods().find((e) => Number(e.id) === Number(wanderSelect.value)) : null);
+    const refresh = () => {
+      const id = Number(select.value);
+      btn.disabled = !id;
+      if (!id) return;
+      setPickerMsg(msg, "");
+      // 没有等级表的条目（碎片/星元）装上会被后端拒绝：先把原因说清楚
+      const entry = targetOf(id) || entryOf() || {};
+      if (!levelsOf(entry).length) {
+        setPickerMsg(msg, "「" + (entry.name || ("编号 " + id)) + "」没有等级表（碎片/星元类），不能装备；"
+          + "可选带等级的星神。");
+      }
+    };
+    select.addEventListener("change", refresh);
+    select.addEventListener("input", refresh);
+    wanderSelect.addEventListener("change", refresh);
+    refresh();
+    btn.addEventListener("click", () => {
+      const id = Number(select.value);
+      if (!id) { setPickerMsg(msg, "先选择星神"); return; }
+      const target = targetOf(id);
+      const entry = target || entryOf() || {};
+      const levels = levelsOf(entry);
+      if (!levels.length) {
+        // 碎片/星元这类没有等级表的条目不能装备：写进方案会被后端拒绝
+        // （「星神槽 1：小碎片 没有 0 级」），这里先拦住并说明。
+        setPickerMsg(msg, "「" + (entry.name || ("编号 " + id)) + "」没有等级表（碎片/星元类），不能装备；"
+          + "可选带等级的星神。");
+        return;
+      }
+      const level = Number(levelSelect.value) || levels[levels.length - 1];
+      const next = list.slice();
+      next[index] = { id, level };
+      // 万变槽保留来源编号（79/80）作 id、目标写 star_id；后端归一成「目标:等级:原星神」并按颜色校验
+      if (isWanderId(id) && Number(wanderSelect.value)) next[index].star_id = Number(wanderSelect.value);
+      setPickerMsg(msg, "");
+      setPart(st, "stargod", next);
+    });
+    return el("div", { class: "sim-equip-picker" },
+      select,
+      el("div", { class: "sim-picker-row" }, levelSelect, wanderSelect),
+      el("div", { class: "sim-picker-row" }, btn,
+        value ? el("button", { onclick: () => { const next = list.slice(); next[index] = null; setPart(st, "stargod", next); } }, "卸下") : null),
+      msg);
   }
 
-  // ------------------------------------------------------------ 天迹星轮选择与三颗上限（规格 §5）
-  //
-  // 顶部常显「已装备星灵 X/3（普通与专属合计）」；核心／连结基座放进默认收起的「基础结构」；
-  // 可编辑区只列真实支持星灵的位置，每位置一张卡。写入永远是**一次原子变更**（整份星轮列表一起
-  // 替换），不先 append 再让后端报超限；候选按该位置的实际许可集合过滤。
-
-  function astrolabeEditor(st, preview, slots, table) {
-    const positions = asList(slots.astrolabe);
-    const count = positions.length;
-    const part = currentPart(st, preview, "astrolabe", count);
-    const entries = astrolabeEntries(state.prog);
-    const progPositions = (state.prog && state.prog.astrolabe_positions) || [];
-    const q = quotaFrom(preview, state.prog);
-    if (!slots.known.astrolabe) {
-      return el("div", {}, el("h5", {}, "天迹星轮位置"),
-        muted("位置信息不可用：/api/progression 的 slots.astrolabe 与图鉴 astrolabeDefine 都没有返回，编辑入口禁用（不按截图硬编码三格）。"));
-    }
-    const segments = segmentsOf(part.list ? { astrolabe: part.list } : {});
-    const add = canAddStar(q);
-    const over = !!(q && q.over);
-    const rows = [];
-    for (let i = 0; i < count; i++) {
-      rows.push(astrolabePosition(st, i, part, entries, positionName(slots, i), table, q, progPositions, add));
-    }
-    const baseRows = [];
-    for (let i = 0; i < count; i++) {
-      const bases = basesAt(segments, i, q);
-      const names = bases.map((it) => {
-        const item = (table.astrolabe || {})[String(it.id)] || {};
-        return (item.name || ("编号 " + it.id)) + (it.lit === false ? "（未点亮）" : "");
-      });
-      baseRows.push(el("div", { class: "sim-equip-base" }, positionName(slots, i) + "："
-        + (names.length ? names.join("、") : "无基座记录（配置未给出）")));
-    }
-    return el("div", {},
-      el("h5", {}, "天迹星轮（" + count + " 个位置）",
-        el("span", { class: q && q.over ? "sim-equip-over" : "" }, "　" + quotaText(q)),
-        part.from === "base" ? tag("基础来源", "以下装备来自模板／背包；改动后整套星轮按本方案装备（替换，不叠加）") : null),
-      q ? muted(quotaDetail(q)) : muted("星灵名额：接口未返回上限，按 3 颗处理；编辑仍受后端校验。"),
-      over ? el("div", { class: "sim-warn" },
-        "已装备 " + q.used + "/" + q.limit + "，超过上限：这是**可修正草稿**，装备一览与面板都按超限处理，"
-        + "运行会被后端拒绝。请逐颗点「卸下」减少到 " + q.limit + " 颗（核心与连结基座不会被删除，也不会自动截断）。") : null,
-      !over && q && q.used >= q.limit ? el("div", { class: "sim-warn" },
-        "最多装备 " + q.limit + " 个星灵，请先卸下一颗或替换已有星灵；已装备位置仍可替换、卸下、切换点亮。") : null,
-      muted("每位置最多 1 颗星灵、跨位置不得重复；未点亮的星灵也占名额。位置编号按图鉴 astrolabeDefine，"
-        + "空位不压缩。"),
-      el("details", { class: "sim-equip-bases" },
-        el("summary", {}, "基础结构（核心与连结基座，默认收起；不占三个名额）"),
-        ...baseRows),
-      ...rows,
-      el("div", { class: "controls" },
-        el("button", { title: "只清可选星灵，核心／连结基座原样保留",
-          onclick: () => setPart(st, "astrolabe", clearStars(segments, q)) }, "卸下全部星灵")));
-  }
-
-  function astrolabePosition(st, index, part, entries, label, table, q, progPositions, add) {
+  function astrolabePicker(st, index, part, entries, cand, q, baseText, pos, replace) {
     const segments = segmentsOf(part.list ? { astrolabe: part.list } : {});
     const stars = starsAt(segments, index, q);
-    const bases = basesAt(segments, index, q);
-    const pos = progPositions.find((p) => Number(p.index) === Number(index)) || null;
-    const editable = pos ? pos.editable !== false : true;
-    const cand = starCandidates(progPositions, index, entries, segments, q);
-    // 名额规则：**空位置新增**受三颗上限约束；**已装备位置替换**不增加数量，3/3（或超限草稿）时仍可用，
-    // 与「已装备位置仍可替换、卸下、切换点亮」一致（规格 §5.2）。
-    const occupied = stars.length > 0;
-    const canWrite = editable && cand.free.length > 0 && (occupied || add.ok);
-    const writeHint = !editable ? (pos ? pos.note : "该位置不可编辑")
-      : (!cand.free.length ? (cand.reason || "没有可用候选")
-        : (!occupied && !add.ok ? add.reason : ""));
+    // 装备数量不设上限：空位置装入只看「有候选」；已装备位置替换不增加数量（规格 §2.3）。
+    const canWrite = cand.free.length > 0;
     const select = el("select", { disabled: !canWrite },
       el("option", { value: "" }, cand.free.length ? "选择星灵…" : (cand.reason || "没有可用候选")),
       cand.free.map((e) => el("option", { value: e.id },
         (e.name || ("编号 " + e.id)) + "（" + e.id + "）"
         + (e.exclusive ? "　专属" : "") + (e.modeled === true ? "　有战斗插件" : ""))));
-    const msg = el("span", { class: "muted" });
-    const baseText = bases.length
-      ? bases.map((it) => ((table.astrolabe || {})[String(it.id)] || {}).name || ("编号 " + it.id)).join("、")
-      : "无基座";
-    const cards = stars.map((star) => {
-      const item = (table.astrolabe || {})[String(star.id)] || {};
-      const litBox = el("input", { type: "checkbox", checked: star.active !== false,
-        title: "取消点亮不会释放名额（未点亮的星灵仍然占名额）",
-        onchange: (e) => setPart(st, "astrolabe", toggleActiveAt(segments, index, star.id, e.target.checked)) });
-      return el("div", { class: "sim-equip-card" },
-        el("div", { class: "sim-equip-head" },
-          el("span", { class: "sim-equip-slot" }, label + "（位置 " + (index + 1) + "）"),
-          el("b", { class: "sim-equip-name" }, item.name || ("编号 " + star.id)),
-          el("span", { class: "sim-equip-status" }, star.active === false ? "未点亮（仍占名额）" : "已点亮")),
-        el("div", { class: "sim-equip-summary" }, item.effect || el("span", { class: "muted" }, "接口没有返回该星灵的短效果")),
-        el("div", { class: "controls" },
-          el("label", {}, litBox, "点亮"),
-          el("button", { onclick: () => setPart(st, "astrolabe", removeStarAt(segments, q, index, star.id)) }, "卸下"),
-          star.id !== undefined ? el("span", { class: "muted" }, "编号 " + star.id) : null),
-        el("details", { class: "sim-equip-details" }, el("summary", {}, "查看完整效果与依据"),
-          el("div", { class: "sim-equip-full" },
-            el("div", {}, "完整效果：" + (item.effect || "接口未返回")),
-            el("div", { class: "muted" }, "基座保留：" + baseText + "；" + (pos ? pos.note : "位置许可来自配置")))));
+    const twinkleBox = el("input", { type: "checkbox" });
+    const canFirst = canTwinkle(q || null, null);
+    twinkleBox.disabled = !canFirst.ok;
+    const msg = pickerNote("");
+    const btn = el("button", { title: canWrite ? "" : (cand.reason || "没有可用候选") },
+      replace ? "确认更换" : "装上");
+    // 选好星灵后提示消失、按钮可用：不能只依赖 `change`（键盘/程序化改动都要刷新）
+    const refresh = () => {
+      const id = Number(select.value);
+      btn.disabled = !(canWrite && id && !stars.some((it) => Number(it.id) === id));
+      if (id) setPickerMsg(msg, "");
+    };
+    select.addEventListener("change", refresh);
+    select.addEventListener("input", refresh);
+    refresh();
+    btn.addEventListener("click", () => {
+      const id = Number(select.value);
+      if (!id) { setPickerMsg(msg, "先选择星灵"); return; }
+      if (stars.some((it) => Number(it.id) === id)) { setPickerMsg(msg, "该位置已经装了这颗星灵"); return; }
+      const pick = cand.free.find((e) => Number(e.id) === id);
+      if (!pick) { setPickerMsg(msg, "该星灵不在本位置的许可集合里（不提供越界装备）"); return; }
+      if (twinkleBox.checked && !canFirst.ok) { setPickerMsg(msg, canFirst.reason); return; }
+      setPickerMsg(msg, "");
+      // 一次原子变更；新星灵默认点亮=1、闪耀=0（勾了「装上并闪耀」才闪耀）
+      setPart(st, "astrolabe", setStarAt(segments, q, index, { id, lit: true, twinkle: twinkleBox.checked }));
     });
-    return el("div", { class: "sim-equip-position" + (editable ? "" : " locked") },
-      el("div", { class: "sim-equip-poshead" }, label + "（位置 " + (index + 1) + "）",
-        bases.length ? el("span", { class: "muted" }, "　基座：" + baseText) : null,
-        !editable ? tag("不可编辑", pos && pos.note) : null),
-      cards.length ? el("div", { class: "sim-equip-cards" }, cards)
-        : el("div", { class: "muted" }, "未装备星灵（基座：" + baseText + "）"),
-      editable ? el("div", { class: "controls" }, select,
-        el("button", { disabled: !canWrite, title: writeHint || "",
-          onclick: () => {
-            const id = Number(select.value);
-            if (!id) { msg.className = "error"; msg.textContent = "先选择星灵"; return; }
-            if (stars.some((it) => Number(it.id) === id)) { msg.className = "error"; msg.textContent = "该位置已经装了这颗星灵"; return; }
-            const pick = cand.free.find((e) => Number(e.id) === id);
-            if (!pick) { msg.className = "error"; msg.textContent = "该星灵不在本位置的许可集合里（不提供越界装备）"; return; }
-            setPart(st, "astrolabe", setStarAt(segments, q, index, { id, lit: true }));   // 一次原子变更
-          } }, occupied ? "替换" : "装上"),
-        writeHint && !occupied ? el("span", { class: "muted" }, writeHint) : null,
-        msg)
-        : el("div", { class: "muted" }, pos ? pos.note : "该位置不可编辑"));
+    return el("div", { class: "sim-equip-picker" },
+      select,
+      el("div", { class: "sim-picker-row" }, el("label", {}, twinkleBox, "装上并闪耀"), btn),
+      canFirst.ok ? null : pickerNote(canFirst.reason),
+      pickerNote("位置许可：" + ((pos && pos.note) || "来自后端 astrolabe_positions") + "；基座：" + baseText),
+      msg);
   }
 
-  function badgeEditor(st, preview, slots, table) {
-    const count = numOr(slots.badge);
-    const part = currentPart(st, preview, "badge", count);
-    const entries = badgeEntries(state.prog);
-    if (!slots.known.badge) {
-      return el("div", {}, el("h5", {}, "元魂槽"),
-        muted("槽位信息不可用：/api/progression 的 slots.badge 与图鉴 recBadgeIdStr 都没有返回，编辑入口禁用。"));
-    }
-    const rows = [];
-    for (let i = 0; i < count; i++) rows.push(badgeSlot(st, i, part.list, entries, table, part));
-    return el("div", {},
-      el("h5", {}, "元魂槽（" + count + " 个；来自图鉴 recBadgeIdStr）",
-        part.from === "base" ? tag("基础来源", "改动后整套元魂按本方案装备（替换，不叠加）") : null),
-      count ? muted("通用＋专属两类；专属第二段 0 表示未激活（沿用既有 decode_badge 口径）。")
-        : muted("该精灵没有可用的元魂槽（图鉴 recBadgeIdStr 为空）。"),
-      ...rows);
-  }
-
-  function badgeSlot(st, index, list, entries, table, part) {
+  function badgePicker(st, index, part, entries, table, emptySlot) {
+    const list = part.list;
     const value = list[index];
     const generic = entries.filter((e) => (e.kind || "通用") !== "专属");
     const exclusive = entries.filter((e) => e.kind === "专属");
@@ -1173,47 +1176,46 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
       fill(lsel, levels.length ? levels.map((lv) => el("option", { value: lv, selected: value && Number(value.level) === lv }, lv + " 级"))
         : el("option", { value: "" }, "无等级表"));
     };
-    gsel.addEventListener("change", sync);
     sync();
     const esel = el("select", {}, el("option", { value: "" }, exclusive.length ? "专属元魂…" : "后端未返回专属元魂"),
       exclusive.map((e) => el("option", { value: e.id, selected: value && Number(value.exclusive_id) === Number(e.id) }, label(e))));
     const act = el("input", { type: "checkbox", checked: !!(value && value.exclusive_active) });
-    const msg = el("span", { class: "muted" });
+    const msg = pickerNote("");
     const set = (next) => { const copy = list.slice(); copy[index] = next; setPart(st, "badge", copy); };
-    return el("div", { class: "sim-equip-card" },
-      el("div", { class: "sim-equip-head" }, el("span", { class: "sim-equip-slot" }, "槽 " + (index + 1)),
-        value ? tag("已装备", "来自" + (part.from === "scheme" ? "当前方案" : "基础来源（模板／背包）")) : tag("空槽")),
-      el("div", { class: "controls" }, gsel, lsel, el("span", { class: "muted" }, "专属："), esel,
+    const btn = el("button", {}, emptySlot ? "装备" : "确认更换");
+    // 改动后刷新提示：选好了就把旧提示清掉（不只看 change，键盘/程序化改动也要刷新）
+    const refresh = () => {
+      if (Number(gsel.value) || Number(esel.value) || act.checked) setPickerMsg(msg, "");
+      sync();
+    };
+    gsel.addEventListener("change", refresh);
+    gsel.addEventListener("input", refresh);
+    esel.addEventListener("change", refresh);
+    btn.addEventListener("click", () => {
+      const genericId = Number(gsel.value) || 0;
+      if (genericId) {
+        const entry = generic.find((e) => Number(e.id) === genericId);
+        const levels = levelsOf(entry);
+        if (!levels.length) {
+          setPickerMsg(msg, "「" + ((entry && entry.name) || ("编号 " + genericId))
+            + "」没有等级表，不能作为通用元魂装备。");
+          return;
+        }
+      }
+      const item = { id: genericId, level: Number(lsel.value) || 0,
+        exclusive_id: Number(esel.value) || 0, exclusive_active: act.checked };
+      if (!item.id && !item.exclusive_id) { setPickerMsg(msg, "至少选择通用或专属元魂"); return; }
+      setPickerMsg(msg, "");
+      set(item);
+    });
+    return el("div", { class: "sim-equip-picker" },
+      gsel,
+      lsel,
+      el("div", { class: "sim-picker-row" }, el("span", { class: "muted" }, "专属元魂"), esel,
         el("label", {}, act, "激活")),
-      value ? el("div", { class: "sim-equip-summary" }, "当前：" + badgeText(table.badge, value)) : null,
-      el("div", { class: "controls" },
-        el("button", { onclick: () => {
-          const genericId = Number(gsel.value) || 0;
-          if (genericId) {
-            const entry = generic.find((e) => Number(e.id) === genericId);
-            const levels = levelsOf(entry);
-            if (!levels.length) {
-              msg.className = "error";
-              msg.textContent = "「" + ((entry && entry.name) || ("编号 " + genericId))
-                + "」没有等级表，不能作为通用元魂装备。";
-              return;
-            }
-          }
-          const item = { id: genericId, level: Number(lsel.value) || 0,
-            exclusive_id: Number(esel.value) || 0, exclusive_active: act.checked };
-          if (!item.id && !item.exclusive_id) { msg.className = "error"; msg.textContent = "至少选择通用或专属元魂"; return; }
-          set(item);
-        } }, "装备／更新"),
-        el("button", { onclick: () => set(null) }, "卸下"),
-        msg));
-  }
-
-  function sacredView(st, preview) {
-    const active = st.schemes[st.index];
-    const sacred = (active && active.sacred) || (preview && preview.scheme && preview.scheme.sacred);
-    return el("div", {}, el("h5", {}, "源兽神觉"),
-      muted(sacred ? "编码 " + (typeof sacred === "string" ? sacred : JSON.stringify(sacred)) + "（沿用基础来源／方案快照，本轮不开放编辑）"
-        : "接口未返回编码；沿用基础来源，本轮不开放编辑。"));
+      el("div", { class: "sim-picker-row" }, btn,
+        value ? el("button", { onclick: () => set(null) }, "卸下") : null),
+      msg);
   }
 
   // ------------------------------------------------------------ 技能与插件

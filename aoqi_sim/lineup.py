@@ -295,9 +295,9 @@ def _panel_override_of(extras, key, src, race):
 def check_scheme(extra, src, race, cfg, where):
     """单个格子的六套方案校验；返回 (方案列表, 当前序号, 阻断错误, 草稿诊断)。
 
-    用户 2026-10-11 的三颗上限口径：**只有当前方案**的问题阻断构建（预览/保存/运行），
-    其余方案各自独立计数、可以留作**超限草稿**（规格 §5.1「各方案分别合法」+ §6.7「无效备选方案可
-    作为草稿保留，但不能切换为有效方案」）；草稿诊断放在返回值第 4 项，由界面提示「方案 N 是超限草稿」。
+    用户 2026-10-12 的闪耀上限口径：**只有当前方案**的问题阻断构建（预览/保存/运行），
+    其余方案各自独立计数、可以留作**超限草稿**（规格 §1.5「各方案分别合法」；草稿诊断放在返回值
+    第 4 项，由界面提示「方案 N 是超限草稿」）。
     """
     errors, drafts = [], []
     try:
@@ -350,10 +350,10 @@ def unit_build(src, key, extra, race, codes, where=""):
         scheme = schemes[index] if schemes else normalize_scheme(None)
         used = dict((k, scheme[k]) for k in SCHEME_KEYS if scheme.get(k) is not None)
         if used:
-            codes = scheme_codes(scheme, codes)
+            codes = scheme_codes(scheme, codes, src, race, src.get("cfg"))
             scheme_used = used
-        # 星灵三颗上限对**最终生效编码**生效（规格 §5.1、§6.5）：默认模板、背包与「沿用基础来源」
-        # 都不能绕过；方案自己给了 astrolabe 时由 validate_scheme 报过，这里不重复报。
+        # 星轮闪耀上限（闪耀 ≤ 3、闪耀必须点亮）对**最终生效编码**生效：默认模板、背包与「沿用基础
+        # 来源」都不能绕过；方案自己给了 astrolabe 时由 validate_scheme 报过，这里不重复报。
         if codes is not None and scheme.get("astrolabe") is None:
             errors += validate_astrolabe_code(codes.get("astrolabe"), src, race, src.get("cfg"),
                                               where="%s（沿用基础来源的星灵）" % where)
@@ -963,7 +963,7 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
     站位由阵型代码 + 背包（含 `instance_choice`）决定。英雄技资格与关联关系都按**最终解析出的实例**
     判定（未拥有的授予者不能授予；皮肤主人按皮肤自己的 raceId 查携带配置）。返回中文错误列表（空即通过）。
 
-    `extras`（左阵 Side 的附加项）给出时，星灵三颗上限按「背包实例的星轮编码 → 当前方案的 astrolabe
+    `extras`（左阵 Side 的附加项）给出时，星轮闪耀上限按「背包实例的星轮编码 → 当前方案的 astrolabe
     替换」这条**最终生效**链路检查（方案没给 astrolabe 时就是背包来源，不能绕过）。
     """
     try:
@@ -1017,10 +1017,10 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
 
 
 def _pvp_astrolabe_quota_errors(src, roster, instance_choice, decoded, extras, name):
-    """PVP 我方每只上阵单位的星灵三颗上限（按背包实例的**最终生效**编码算）。
+    """PVP 我方每只上阵单位的星轮闪耀上限（按背包实例的**最终生效**编码算）。
 
     方案给了 `astrolabe` 时以方案为准（`validate_pvp_left` 的方案校验已经覆盖），这里只补
-    「沿用背包来源」的情况：默认背包、导入代码、localStorage 都不能绕过三颗上限（规格 §6.5/§6.7）。
+    「沿用背包来源」的情况：默认背包、导入代码、localStorage 都不能绕过闪耀上限（规格 §1.3/§1.5）。
     """
     extras = extras if isinstance(extras, dict) else {}
     pets = {p.get("instance_id"): p for p in ((roster or {}).get("pets") or [])

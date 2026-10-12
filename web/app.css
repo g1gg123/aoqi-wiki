@@ -129,7 +129,7 @@ button { font: inherit; padding: 4px 10px; cursor: pointer; }
 .sim-modal table { display: block; max-width: 100%; overflow-x: auto; }
 .sim-modal td, .sim-modal th { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
 .sim-modal .sim-equip-cards, .sim-modal .sim-equip-card { min-width: 0; max-width: 100%; }
-/* ---- 装备分组卡片（规格 §4） ---- */
+/* ---- 装备分组卡片（规格 §2：装配操作并入卡片） ---- */
 .sim-equip-group { margin: 16px 0; min-width: 0; }
 .sim-equip-group h5 { margin: 6px 0; }
 .sim-equip-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; min-width: 0; }
@@ -145,12 +145,15 @@ button { font: inherit; padding: 4px 10px; cursor: pointer; }
   -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .sim-equip-details summary { cursor: pointer; font-size: 12px; color: var(--accent); }
 .sim-equip-full { margin-top: 6px; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
-.sim-equip-base { font-size: 12px; padding: 2px 0; overflow-wrap: anywhere; }
-.sim-equip-bases { margin: 8px 0; }
-.sim-equip-bases summary { cursor: pointer; }
-.sim-equip-position { border-top: 1px solid var(--line); padding: 8px 0; min-width: 0; }
-.sim-equip-position.locked { opacity: 0.85; }
-.sim-equip-poshead { font-weight: 600; margin-bottom: 6px; overflow-wrap: anywhere; }
+/* 卡内装配控件：**纵向分行**排布，避免下拉＋勾选＋按钮＋提示挤在一行把窄卡压成逐字竖排。
+   第一行下拉占满卡宽；第二行勾选 + 按钮；提示文字（含红字）单独成行、正常横排。 */
+.sim-equip-picker { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sim-equip-picker > select { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.sim-equip-picker .sim-picker-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.sim-equip-picker .sim-picker-row > select { flex: 1 1 120px; min-width: 0; max-width: 100%; }
+.sim-equip-picker .sim-picker-note { font-size: 12px; overflow-wrap: anywhere; line-height: 1.4; }
+.sim-equip-picker .sim-picker-msg { overflow-wrap: anywhere; line-height: 1.4; }
+.sim-equip-picker .sim-picker-msg.error { display: block; border: 0; margin: 0; padding: 0; background: none; }
 .sim-equip-over { color: var(--warn); font-weight: 600; }
 .sim-slider { display: grid; grid-template-columns: 70px minmax(0, 1fr) 130px; gap: 8px; align-items: center; margin: 6px 0; }
 @media (max-width: 480px) { .sim-slider { grid-template-columns: 60px minmax(0, 1fr); } .sim-slider input[type=number] { grid-column: 1 / -1; } }

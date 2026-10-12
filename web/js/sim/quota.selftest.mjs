@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 布阵格元信息与星灵三颗上限的**前端行为**自检（2026-10-11 规格 §3、§5，验收 U01–U03/U07–U11）。
+// 布阵格元信息与星轮**闪耀上限**的**前端行为**自检（2026-10-12 规格 §1.3/§2.3；U01–U03 沿用）。
 // 用最小 DOM stub 真实执行 grid.js 的 renderGrid 与 meta.js / quota.js 的纯函数，
 // 断言「真实渲染 + 真实计数 + 真实原子替换」，不匹配源码字符串。
 // 由 tests/sim/test_astrolabe_quota_frontend.py 调用；也可单独运行：
@@ -192,36 +192,53 @@ await check("U01 首页缩略格同样显示名称、属性、基础职业与紧
   assert(compact.length >= 2, "缩略格元信息没有紧凑类：" + compact.length);
 });
 
-// ---------------------------------------------------------------- 三颗上限（U07–U11）
-// 后端预览的权威形状：stars[] 里基座 counted=false，星灵 counted=true（含未点亮）。
-// 测试里按同一口径造数据（0 = 星迹·核心、1 = 星迹·连结基座不占名额）。
+// ---------------------------------------------------------------- 闪耀上限（U07–U11 现口径）
+// 后端预览的权威形状：stars[] 里基座 base=true/counted=false，星灵 counted=是否闪耀。
+// 测试里按同一口径造数据（0 = 星迹·核心、1 = 星迹·连结基座不占闪耀名额）。
 function fakeQuota(segments) {
   const stars = [];
-  let used = 0, normal = 0, exclusive = 0;
+  let twinkled = 0, equipped = 0, normal = 0, exclusive = 0;
   segments.forEach((seg, pos) => {
     (seg || []).forEach((it) => {
-      const counted = !(Number(it.id) === 0 || Number(it.id) === 1);
+      const base = Number(it.id) === 0 || Number(it.id) === 1;
       const excl = Number(it.id) === 420;
-      if (counted) { used += 1; if (excl) exclusive += 1; else normal += 1; }
-      stars.push({ position: pos, id: Number(it.id), counted, lit: it.lit !== false, exclusive: excl });
-    });
+      const tw = !base && it.twinkle === true;
+      if (!base) equipped += 1;
+      if (tw) { twinkled += 1; if (excl) exclusive += 1; else normal += 1; }
+      stars.push({ position: pos, id: Number(it.id), base, counted: tw, twinkled: tw,
+        twinkle: it.twinkle === undefined ? null : it.twinkle, lit: it.lit !== false, exclusive: excl });    });
   });
-  return { limit: 3, used, normal, exclusive, over: used > 3, errors: [], stars, bases: [] };
+  return { limit: 3, used: twinkled, twinkle: twinkled, equipped, positions: 5, normal, exclusive,
+    over: twinkled > 3, draft: twinkled > 3, errors: [], stars, bases: [] };
 }
+// 模板 5 的真实形状：核心 + 4 个连结位置各一颗星灵 + 专属星灵，其中恰好 2 颗闪耀
 const SEG5 = [[{ id: 0, lit: true }],
-  [{ id: 1, lit: true }, { id: 357, lit: true }],
-  [{ id: 1, lit: true }, { id: 350, lit: true }],
-  [{ id: 1, lit: true }, { id: 352, lit: true }],
-  [{ id: 1, lit: true }, { id: 354, lit: true }],
-  [{ id: 420, lit: true }]];
-function seg3() {
-  let segs = SEG5.map((s) => s.slice());
-  segs = quota.removeStarAt(segs, fakeQuota(SEG5), 4, 354);
-  segs = quota.removeStarAt(segs, fakeQuota(SEG5), 3, 352);
+  [{ id: 1, lit: true }, { id: 357, lit: true, twinkle: true }],
+  [{ id: 1, lit: true }, { id: 350, lit: true, twinkle: true }],
+  [{ id: 1, lit: true }, { id: 352, lit: true, twinkle: false }],
+  [{ id: 1, lit: true }, { id: 354, lit: true, twinkle: false }],
+  [{ id: 420, lit: true, twinkle: false }]];
+// 三颗闪耀（合法上限）与四颗闪耀（超限草稿）
+function segTwinkled(count) {
+  const segs = SEG5.map((s) => s.map((it) => Object.assign({}, it)));
+  const spots = [[1, 357], [2, 350], [3, 352], [4, 354], [5, 420]];
+  spots.forEach(([pos, id], i) => {
+    const at = segs[pos].findIndex((it) => Number(it.id) === id);
+    if (at >= 0) segs[pos][at].twinkle = i < count;
+  });
   return segs;
 }
-const FIVE = fakeQuota(SEG5);
-const THREE = fakeQuota(seg3());
+const FIVE = fakeQuota(SEG5);                       // 5 颗装备、2 颗闪耀：合法，不是草稿
+const THREE = fakeQuota(segTwinkled(3));            // 5 颗装备、3 颗闪耀：合法
+const FOUR = fakeQuota(segTwinkled(4));             // 4 颗闪耀：超限草稿
+// 位置 3、4 的星灵已卸下（候选过滤用；基座保留）
+function segRemoved() {
+  let segs = SEG5.map((s) => s.map((it) => Object.assign({}, it)));
+  segs = quota.removeStarAt(segs, FIVE, 4, 354);
+  segs = quota.removeStarAt(segs, FIVE, 3, 352);
+  return segs;
+}
+const TWO = fakeQuota(segRemoved());                // 卸到 3 颗装备（2 颗闪耀）
 const POSITIONS = [
   { index: 0, name: "星迹·核心", slot_role: "核心", editable: false, allowed: [0], note: "核心位置只放星迹·核心" },
   { index: 1, name: "星迹·连结", slot_role: "连结", editable: true, allowed: [1, 357, 350], note: "连结位置允许任意官方非专属星灵" },
@@ -235,63 +252,64 @@ const ENTRIES = [
   { id: 354, name: "星灵·破击" }, { id: 420, name: "星灵·女帝", exclusive: true },
 ];
 
-await check("U07 三颗合法并准确显示 3/3，基座不占配额", () => {
-  const text = quota.quotaText(THREE);
-  assert(text.indexOf("3/3") >= 0, "计数不对：" + text);
-  assert(quota.canAddStar(THREE).ok === false, "3/3 还允许新增");
-  assert(quota.canAddStar(THREE).reason.indexOf("最多装备 3 个星灵") >= 0,
-    "3/3 的中文原因不对：" + quota.canAddStar(THREE).reason);
-  const bases = quota.baseIdsOf(THREE, 1);
+await check("U07 默认模板的 5 颗装备/2 颗闪耀合法，标题显示 闪耀 2/3 与 已装备 5/5", () => {
+  const text = quota.quotaText(FIVE);
+  assert(text.indexOf("闪耀 2/3") >= 0, "计数不对：" + text);
+  assert(text.indexOf("已装备 5/5") >= 0, "没有并列显示装备数量：" + text);
+  assert(FIVE.over === false && FIVE.draft === false, "默认模板不该被当成超限草稿");
+  const bases = quota.baseIdsOf(FIVE, 1);
   assert(bases.length === 1 && bases[0] === 1, "基座识别不对：" + bases);
-  assert(quota.starsAt(seg3(), 1, THREE).length === 1, "该位置星灵数不对");
-  assert(quota.checkSegments(seg3(), THREE).over === false, "三颗被误判超限");
+  assert(quota.starsAt(SEG5, 1, FIVE).length === 1, "该位置星灵数不对");
+  assert(quota.checkSegments(SEG5, FIVE).over === false, "默认模板被误判超限");
 });
 
-await check("U08 未点亮仍占名额：三颗中一颗未点亮时拒绝第四颗", () => {
-  const segs = seg3();
-  segs[2][1] = Object.assign({}, segs[2][1], { lit: false });        // 一颗未点亮
-  const q = fakeQuota(segs);
-  assert(q.used === 3, "未点亮的星灵没有被算进名额：" + q.used);
-  const add = quota.setStarAt(segs, q, 3, { id: 352, lit: true });
-  const after = quota.checkSegments(add, q);
-  assert(after.counted === 4, "第四颗没有被计数：" + after.counted);
-  assert(after.over === true && after.errors.join("；").indexOf("最多装备 3 个星灵") >= 0,
-    "第四颗应当被本地预告拒绝：" + JSON.stringify(after));
+await check("U08 未闪耀不占名额：装备 5 颗但只闪耀 2 颗时还能再闪耀一颗", () => {
+  const segs = SEG5.map((s) => s.map((it) => Object.assign({}, it)));
+  const can = quota.canTwinkle(FIVE, { id: 352, twinkle: false });
+  assert(can.ok === true, "未满 3 颗时不该禁用闪耀：" + can.reason);
+  const next = quota.toggleActiveAt(segs, 3, 352, true);
+  const after = quota.checkSegments(next, FIVE);
+  assert(after.twinkled === 3 && after.over === false, "闪耀第三颗不该超限：" + JSON.stringify(after));
+  assert(after.equipped === 5, "装备数量不该跟着变：" + after.equipped);
+  // 打开闪耀必须同时点亮
+  assert(next[3][1].twinkle === true && next[3][1].lit === true, "闪耀没有点亮：" + JSON.stringify(next[3]));
   // 失败操作不改动原数组（无副作用）
-  assert(segs[3].length === 1, "预告检查改动了原星轮数据：" + JSON.stringify(segs[3]));
+  assert(segs[3][1].twinkle === false, "预告检查改动了原星轮数据：" + JSON.stringify(segs[3]));
 });
 
-await check("U11 旧四至五颗完整显示、可逐次卸到三颗、基座不丢", () => {
-  let segs = SEG5.map((s) => s.slice());
-  assert(quota.checkSegments(segs, FIVE).counted === 5, "五颗没有被完整计数");
-  const order = [[4, 354], [3, 352]];                       // 逐颗卸下（保留基座）
-  for (const [pos, id] of order) {
-    segs = quota.removeStarAt(segs, FIVE, pos, id);
-    assert(quota.basesAt(segs, pos, FIVE).length === 1, "卸下星灵时把基座一起删了：" + JSON.stringify(segs[pos]));
-  }
-  assert(quota.checkSegments(segs, FIVE).counted === 3, "逐次卸下后不是三颗：" + quota.checkSegments(segs, FIVE).counted);
-  assert(quota.checkSegments(segs, FIVE).over === false, "卸到三颗仍然超限");
-  assert(segs[0][0].id === 0 && segs[1][0].id === 1, "核心/连结基座没保留：" + JSON.stringify(segs));
+await check("U11 第四颗闪耀超限、可逐颗取消闪耀、基座与位置不丢", () => {
+  assert(FOUR.over === true && FOUR.draft === true, "四颗闪耀没有被判超限");
+  assert(quota.canTwinkle(FOUR, { id: 420, twinkle: false }).ok === false, "已满 3 颗还允许继续闪耀");
+  assert(quota.canTwinkle(FOUR, { id: 420, twinkle: false }).reason.indexOf("闪耀已满 3 颗") >= 0,
+    "满额时的中文原因不对：" + quota.canTwinkle(FOUR, { id: 420, twinkle: false }).reason);
+  const cancelled = quota.toggleActiveAt(segTwinkled(4), 1, 357, false);
+  assert(quota.checkSegments(cancelled, FOUR).twinkled === 3, "取消一颗闪耀后不是三颗");
+  assert(quota.checkSegments(cancelled, FOUR).over === false, "取消到三颗仍然超限");
+  assert(cancelled[0][0].id === 0 && cancelled[1][0].id === 1, "核心/连结基座没保留：" + JSON.stringify(cancelled));
   // 位置索引不变（不把后面的段压到前面）
-  const encoded = segs.map((s) => s.map((i) => i.id).join("#")).join("|");
-  assert(encoded === "0|1#357|1#350|1|1|420", "位置索引被压缩重排：" + encoded);
-});
+  const encoded = segTwinkled(3).map((s) => s.map((i) => i.id).join("#")).join("|");
+  assert(encoded === "0|1#357|1#350|1#352|1#354|420", "位置索引被压缩重排：" + encoded);
+  // 专属位置（第 6 段）只有一颗专属星灵、没有连结基座，段号不能被前移
+  assert(encoded.split("|").length === 6, "位置数量被改变：" + encoded);});
 
 await check("U09 替换是一次原子变更：不 append 后再让后端报超限", () => {
-  const base = seg3();
-  const replaced = quota.setStarAt(base, THREE, 1, { id: 350, lit: true });
+  const base = SEG5.map((s) => s.map((it) => Object.assign({}, it)));
+  const replaced = quota.setStarAt(base, FIVE, 1, { id: 350, lit: true });
   const seg = replaced[1];
   assert(seg.length === 2, "替换后该位置不是「基座 + 一颗星灵」：" + JSON.stringify(seg));
   assert(seg[0].id === 1 && seg[1].id === 350, "替换结果不对：" + JSON.stringify(seg));
-  assert(replaced[3].length === 1, "替换影响了别的位置：" + JSON.stringify(replaced[3]));
+  assert(seg[1].twinkle === false, "新装上的星灵默认不该闪耀：" + JSON.stringify(seg[1]));
+  assert(replaced[3].length === 2, "替换影响了别的位置：" + JSON.stringify(replaced[3]));
   assert(replaced.length === 6, "替换改变了位置数量：" + replaced.length);
-  assert(quota.checkSegments(replaced, THREE).counted === 3, "替换后计数变了");
-  // 一次写入：只产生一份新的方案结构，原数据不被就地修改
   assert(base[1][1].id === 357, "替换就地改动了原数组（不是原子替换）");
+  // 装备数量不设上限：已装 5 颗时仍能往空位置装（本样例每位置已满，这里用空位置验证 canAddStar）
+  assert(quota.canAddStar(FIVE, POSITIONS, 1, { free: ENTRIES }).ok === true,
+    "装备数量不该受闪耀上限约束");
 });
 
 await check("U10 候选按位置许可过滤，越界与重复不提供", () => {
-  const cand = quota.starCandidates(POSITIONS, 3, ENTRIES, seg3(), THREE);
+  const segs = segRemoved();
+  const cand = quota.starCandidates(POSITIONS, 3, ENTRIES, segs, TWO);
   assert(cand.editable === true, "连结位置应可编辑");
   assert(cand.free.map((e) => e.id).join(",") === "352,354",
     "候选没有按「位置许可 + 未装在别处」过滤：" + JSON.stringify(cand.free.map((e) => e.id)));
@@ -314,19 +332,40 @@ await check("U11 卸下全部星灵只清可选星灵，核心/连结基座原�
   assert(cleared.length === 6, "位置数量被改变：" + cleared.length);
   assert(cleared[0][0].id === 0, "核心基座被删：" + JSON.stringify(cleared[0]));
   assert(cleared[1].length === 1 && cleared[1][0].id === 1, "连结基座被删：" + JSON.stringify(cleared[1]));
-  assert(quota.checkSegments(cleared, FIVE).counted === 0, "卸下全部后还有星灵");
+  assert(quota.checkSegments(cleared, FIVE).twinkled === 0, "卸下全部后还有闪耀星灵");
   assert(quota.checkSegments(cleared, FIVE).over === false, "卸下全部后仍超限");
 });
 
-await check("U08 超限草稿的显示文案与「不是可运行配置」明确", () => {
-  const text = quota.quotaText(FIVE);
-  assert(text.indexOf("5/3") >= 0 && text.indexOf("超过上限") >= 0, "超限文案不对：" + text);
-  const detail = quota.quotaDetail(FIVE);
-  assert(detail.indexOf("未点亮的星灵也占名额") >= 0 && detail.indexOf("基座不占名额") >= 0,
-    "超限说明缺少口径：" + detail);
-  const fromPreview = quota.quotaFrom({ astrolabe_quota: FIVE, quota_enforced: true }, null);
-  assert(fromPreview.used === 5 && fromPreview.over === true, "从预览读名额失败：" + JSON.stringify(fromPreview));
+await check("U08 超限草稿的口径：闪耀 X/3、取消闪耀不卸下星灵", () => {
+  const text = quota.quotaText(FOUR);
+  assert(text.indexOf("闪耀 4/3") >= 0 && text.indexOf("超过上限") >= 0, "超限文案不对：" + text);
+  const detail = quota.quotaDetail(FOUR);
+  assert(detail.indexOf("未闪耀不占名额") >= 0 && detail.indexOf("闪耀必须点亮") >= 0,
+    "说明缺少新口径：" + detail);
+  const fromPreview = quota.quotaFrom({ astrolabe_quota: FOUR, quota_enforced: true }, null);
+  assert(fromPreview.used === 4 && fromPreview.over === true, "从预览读配额失败：" + JSON.stringify(fromPreview));
+  assert(fromPreview.equipped === 5, "装备数量没有读出来：" + JSON.stringify(fromPreview));
   assert(quota.quotaFrom({}, null) === null, "没有后端数据时应返回 null 而不是猜 0");
+});
+
+await check("修正4 未闪耀提示按 official basic 取数值：专属星灵 +5% 不是 +2%", () => {
+  // 官方 AstrolabeConfig：普通星灵 basic 是「全属性率+0.02」、专属星灵是「全属性率+0.05」
+  assert(quota.litOnlyText({ basic: "全属性率+0.02" }) === "只计全属性 +2%",
+    "普通星灵：" + quota.litOnlyText({ basic: "全属性率+0.02" }));
+  assert(quota.litOnlyText({ basic: "全属性率+0.05" }) === "只计全属性 +5%",
+    "专属星灵：" + quota.litOnlyText({ basic: "全属性率+0.05" }));
+  // 多段 basic 里挑「全属性率」那一项
+  assert(quota.litOnlyText({ basic: "生命率+0.2#全属性率+0.05" }) === "只计全属性 +5%",
+    "多段 basic：" + quota.litOnlyText({ basic: "生命率+0.2#全属性率+0.05" }));
+  // 拿不到 basic 时不写死数字
+  assert(quota.litOnlyText({}) === "只计点亮的全属性加成", "缺 basic：" + quota.litOnlyText({}));
+  assert(quota.litOnlyText(null) === "只计点亮的全属性加成", "null：" + quota.litOnlyText(null));
+  assert(quota.litOnlyText({ basic: "全属性率+0" }) === "只计全属性 +0%", "0 值照实显示");
+  assert(quota.litOnlyText({ basic: "全属性率坏值" }) === "只计点亮的全属性加成", "解析不出时兜底");
+  // starBasicRate 是同一个口径的出口
+  assert(quota.starBasicRate({ basic: "全属性率+0.05" }) === 0.05
+    && quota.starBasicRate({ basic: "全属性率+0.02" }) === 0.02
+    && quota.starBasicRate({}) === null, "starBasicRate 口径不一致");
 });
 
 const failed = results.filter((r) => !r.ok);

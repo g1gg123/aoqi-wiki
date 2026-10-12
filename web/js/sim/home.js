@@ -56,9 +56,9 @@ export async function mainSpeed(team, entry, side, sceneName) {
   return { speed: value, source: preview.panel_source || null, reason: null };
 }
 
-// 星灵三颗上限的首页检查：超限（含默认模板/背包的 4–5 颗）不能启动模拟——后端也会拒绝，
+// 星轮闪耀上限的首页检查：闪耀超过 3 颗（或闪耀未点亮）不能启动模拟——后端也会拒绝，
 // 这里提前给出**短**中文原因（完整后端逐条原因仍放在按钮 title 里），不让用户点完才发现；
-// 也避免把长文案塞进中间列把左右阵卡挤变形（规格 §6.3/§6.5）。
+// 也避免把长文案塞进中间列把左右阵卡挤变形（规格 §1.5/§2）。
 async function unitQuota(team, entry, side, sceneName) {
   if (entry.r === WHITEBOARD_RACE) return { quota: null, errors: [] };
   const { preview, error } = await previewOf(team, entry, side, sceneName);
@@ -67,14 +67,14 @@ async function unitQuota(team, entry, side, sceneName) {
   const errors = [];
   if (preview.valid === false) {
     if (quota && quota.used !== null && quota.over) {
-      errors.push((entry.p + 1) + " 号格：星灵超限 " + quota.used + "/" + quota.limit
-        + "，请在精灵设置里逐颗卸到 " + quota.limit + " 颗");
+      errors.push((entry.p + 1) + " 号格：闪耀星灵超限 " + quota.used + "/" + quota.limit
+        + "，请在精灵设置里取消闪耀到 " + quota.limit + " 颗以内");
     } else {
       const first = (preview.errors || [])[0] || "配置无效";
       errors.push((entry.p + 1) + " 号格：" + String(first).slice(0, 60) + "…（详见按钮提示）");
     }
   } else if (quota && quota.over) {
-    errors.push((entry.p + 1) + " 号格：星灵超限 " + quota.used + "/" + quota.limit);
+    errors.push((entry.p + 1) + " 号格：闪耀星灵超限 " + quota.used + "/" + quota.limit);
   }
   return { quota, errors, error: null, detail: (preview.errors || []).join("；") };
 }
@@ -150,7 +150,7 @@ export async function render(c) {
     metaIndex = await ensureMeta(metaIndex, races, (miss) => api.catalog({ race: miss.join(",") }));
     if (mySeq !== drawSeq) return;
     for (const team of [0, 1]) lineupErrors(sideOf(team), scene.lineup, { team, pvp, carryKindOf }).forEach((e) => addReason((team ? "右阵：" : "左阵：") + e, null));
-    // 星灵三颗上限：默认模板／背包／沿用基础来源的四至五颗会被后端拒绝，首页提前给**短**中文原因
+    // 星轮闪耀上限：模板／背包／「沿用基础来源」的闪耀超过 3 颗会被后端拒绝，首页提前给**短**中文原因
     for (const team of [0, 1]) {
       for (const entry of sideOf(team).formation.ps || []) {
         const info = await unitQuota(team, entry, sideOf(team), st.scene);
@@ -193,8 +193,8 @@ export async function render(c) {
         el("h3", {}, team === 0 ? "左阵（我方）" : "右阵（敌方）"),
         renderGrid(team, side, { size: "small", names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}), meta: metaIndex }),
         el("div", {}, "英雄技：" + ((side.formation.sc.h || {}).i || "无")),
-        quotas.length ? el("div", { class: "muted" }, "星灵：" + quotas.join("；")
-          + "（普通与专属合计上限 3；核心与连结基座不占名额）") : null,
+        quotas.length ? el("div", { class: "muted" }, "星轮：" + quotas.join("；")
+          + "（闪耀上限 3；装备数量不限，核心与连结基座始终计入面板）") : null,
         speedSummaryNode(speed),
         el("div", {}, "阵型加成：" + AFFIXES[side.affix || 0]
           + (side.pvp && side.pvp.uid ? "　对手 UID " + side.pvp.uid : "")),

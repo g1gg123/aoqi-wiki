@@ -187,8 +187,8 @@ def test_不存在的编号与等级被拒():
 def test_星灵必须属于该位置的astrolabeDefine():
     """V16：位置允许集合来自 `astrolabeDefine` 每段列出的全部编号，逐位置核对。
 
-    2026-10-11 起叠加用户确认的产品规则「普通星灵 ＋ 专属星灵 ≤ 3」（核心/连结基座不占名额）：
-    下面这个「合法」样例因此只装 3 颗星灵；原 5 颗的写法作为**超限草稿**另有断言。
+    2026-10-12 起叠加用户确认的产品规则「闪耀的星灵（普通＋专属）≤ 3，装备数量不设上限」：
+    官方模板形状（5 颗装备、2 颗闪耀）是**合法**的；4–5 颗闪耀才是超限草稿。
     """
     ok = {"astrolabe": [[{"id": 0, "lit": True}],
                         [{"id": 1, "lit": True}, {"id": 357, "lit": True, "twinkle": True}],
@@ -197,14 +197,26 @@ def test_星灵必须属于该位置的astrolabeDefine():
                         [{"id": 1, "lit": True}, {"id": 355, "lit": True, "twinkle": False}],
                         [{"id": 420, "lit": True, "twinkle": True}]]}
     assert validate_scheme(ok, src(), 6982, CFG) == []
-    # 旧模板口径的四至五颗是超限草稿（不静默截断，报中文原因供逐颗卸下）
+    # 官方模板形状：5 颗装备、2 颗闪耀，装备数量不再是阻断条件
+    template_shape = {"astrolabe": [[{"id": 0, "lit": True}],
+                                    [{"id": 1, "lit": True}, {"id": 357, "lit": True, "twinkle": True}],
+                                    [{"id": 1, "lit": True}, {"id": 353, "lit": True, "twinkle": True}],
+                                    [{"id": 1, "lit": True}, {"id": 351, "lit": True, "twinkle": False}],
+                                    [{"id": 1, "lit": True}, {"id": 355, "lit": True, "twinkle": False}],
+                                    [{"id": 420, "lit": True, "twinkle": False}]]}
+    assert validate_scheme(template_shape, src(), 6982, CFG) == []
+    # 四至五颗闪耀是超限草稿（不静默截断，报中文原因供逐颗取消闪耀）
     five = {"astrolabe": [[{"id": 0, "lit": True}],
                           [{"id": 1, "lit": True}, {"id": 357, "lit": True, "twinkle": True}],
                           [{"id": 1, "lit": True}, {"id": 353, "lit": True, "twinkle": True}],
                           [{"id": 1, "lit": True}, {"id": 351, "lit": True, "twinkle": True}],
-                          [{"id": 1, "lit": True}, {"id": 355, "lit": True, "twinkle": False}],
+                          [{"id": 1, "lit": True}, {"id": 355, "lit": True, "twinkle": True}],
                           [{"id": 420, "lit": True, "twinkle": True}]]}
-    assert any("已装备 5/3 颗星灵" in e for e in validate_scheme(five, src(), 6982, CFG))
+    assert any("闪耀星灵 5/3" in e for e in validate_scheme(five, src(), 6982, CFG))
+    # 闪耀必须点亮（真实背包 714 条星灵记录里 0 例外）
+    unlit = {"astrolabe": [[{"id": 0, "lit": True}],
+                           [{"id": 1, "lit": True}, {"id": 357, "lit": False, "twinkle": True}]]}
+    assert any("闪耀但没有点亮" in e for e in validate_scheme(unlit, src(), 6982, CFG))
     # 专属星灵 420 只属于第 6 个位置；放到第 2 个位置（连结，允许 1、357）要报错
     bad = {"astrolabe": [[{"id": 0, "lit": True}],
                          [{"id": 1, "lit": True}, {"id": 420, "lit": True, "twinkle": True}]]}

@@ -12,16 +12,19 @@ export const WB_RANGES = { "生命": [10000000, 1000000000], "超物攻": [10000
 export const TRIAL_SCENE = "精灵试用";
 // 拖拽落点：阵格用数字格号，下阵区用这个常量（side.applyDrop 与 grid 的下阵区共用同一口径）
 export const DROP_ZONE = "zone";
-// 两位编号之外的职业（官方 PetJob 枚举）；双职业写作「40-22」这样的组合
+// 两位编号之外的职业（官方 PetJob 枚举）；双职业写作「40-22」或「19,29-23」这样的组合
 export const JOB_EXTRA = { "17": "赋能师", "18": "赋能师", "19": "元素师", "20": "元素师",
   "40": "天觉者", "41": "天觉者", "42": "幻元师", "43": "幻元师" };
+// 复合职业的分隔符：图鉴 `job` 用 `-`（物魔两段）与 `,`（多职业组合，如 `19,29-23`）混写；
+// 只按 `-` 拆会把 `19,26` 整串当成一个编号、显示成「职业19,26」。两种分隔符都要拆。
+const JOB_SEP = /[-,]/;
 function oneJob(s) {
   if (JOB_EXTRA[s]) return JOB_EXTRA[s];
   return JOB_KIND[s[0]] && JOB_ROLE[s[1]] ? JOB_KIND[s[0]] + JOB_ROLE[s[1]] : "职业" + s;
 }
 export function jobLabel(job) {
   const s = String(job || "");
-  return s ? s.split("-").map(oneJob).join("、") : "";
+  return s ? s.split(JOB_SEP).map(oneJob).join("、") : "";
 }
 
 // 界面职业名去掉「物理／魔法」前缀（P04）：内部仍用原 job 编号与攻击类型，不改任何条件引擎
@@ -31,7 +34,7 @@ function oneJobPlain(s) {
 }
 export function jobLabelPlain(job) {
   const s = String(job || "");
-  return s ? s.split("-").map(oneJobPlain).join("、") : "";
+  return s ? s.split(JOB_SEP).map(oneJobPlain).join("、") : "";
 }
 // 攻击类型取自 job 十位（2 物理、3 魔法），与展示用的职业名分开
 export function attackKindOf(job) {

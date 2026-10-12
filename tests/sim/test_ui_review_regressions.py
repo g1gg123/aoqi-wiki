@@ -44,13 +44,23 @@ const complete = await meta.ensureMeta(index,[166645],()=>{throw Error('unneeded
 assert.equal(complete,index);
 const noRecords = await meta.ensureMeta(index,[999],async()=>({pets:[]}));
 assert.equal(noRecords,index);
-const q={stars:[{id:1,position:1,counted:false},{id:357,position:1,counted:true}]};
-const segments=[[],[{id:1,lit:true},{id:357,lit:true,twinkle:true}]];
+const q={stars:[{id:1,position:1,base:true,counted:false,twinkled:false},
+  {id:357,position:1,base:false,counted:false,twinkled:false}]};
+const segments=[[],[{id:1,lit:true},{id:357,lit:true,twinkle:false}]];
 const replacement=quota.setStarAt(segments,q,1,{id:353,lit:true});
 assert.equal(replacement[1][0].id,1);
-assert.equal(replacement[1][1].twinkle,true);
-const unlit=quota.setStarAt(segments,q,1,{id:353,lit:true,twinkle:false});
-assert.equal(unlit[1][1].twinkle,false);
+assert.equal(replacement[1][1].twinkle,false);          // 新装上的星灵默认不闪耀（规格 §2.3）
+const twinkled=quota.setStarAt(segments,q,1,{id:353,lit:true,twinkle:true});
+assert.equal(twinkled[1][1].twinkle,true);              // 显式「装上并闪耀」
+// 基座识别按 base，不能按新的 counted（= 是否闪耀）
+assert.deepEqual(quota.baseIdsOf(q,1),[1]);
+assert.equal(quota.starsAt(segments,1,q).length,1);
+// 闪耀上限：未满 3 颗可以闪耀；已满 3 颗时未闪耀的禁用（中文原因）
+const full={limit:3,used:3,twinkle:3,over:false,stars:[],bases:[]};
+assert.equal(quota.canTwinkle({limit:3,used:2,over:false}, {twinkle:false}).ok,true);
+assert.equal(quota.canTwinkle(full, {twinkle:false}).ok,false);
+assert.match(quota.canTwinkle(full, {twinkle:false}).reason,/闪耀已满 3 颗/);
+assert.equal(quota.canTwinkle(full, {twinkled:true}).ok,true);   // 已闪耀的可以保持/取消
 console.log('review behavior regressions passed');
 '''
     result = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script],

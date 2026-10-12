@@ -301,15 +301,23 @@ def active_index(extra):
 # 万变星神只能变成同品质的星神：79 万变金星 → 金星，80 万变红星 → 红星（HypoPetTermStargod.DEFAULT_C_GOLD/RED）
 WANDER_TARGET_COLORS = {79: "金", 80: "红"}
 
-# ---------------------------------------------------------------- 星灵三颗上限（用户 2026-10-11 确认的产品规则）
+# ---------------------------------------------------------------- 星轮闪耀上限（用户 2026-10-12 确认的产品规则）
 #
-# 每只精灵、每套独立方案：**普通星灵 ＋ 专属星灵 ≤ 3**。核心与连结**基座**不占名额；
-# 未点亮（`lit=False`）仍然算「装备了」，取消点亮不能规避上限。位置数量（图鉴 astrolabeDefine
-# 的段数）与这个名额无关：段数可以超过 3，名额仍是 3，所以不能把编码数组截成前三段。
-ASTROLABE_STAR_LIMIT = 3
+# 每只精灵、每套独立方案：**闪耀的星灵（普通＋专属）≤ 3**。装备数量不设上限——每个星灵位置
+# 最多 1 颗（既有规则保留），所以最多 = 星灵位置数（典型 5 个）；未闪耀的星灵不占名额、点亮也不占
+# 名额，闪耀则必须点亮（`闪耀=1 且 点亮=0` 一律拒绝；真实背包 714 条星灵记录里 0 例外）。
+# 核心（编号 0）与连结（编号 1）是**基座**：始终计入面板，由方案编码出的星轮会自动补齐基座
+# （见 `normalize_astrolabe_bases`），基础来源（模板 5／背包原始编码）不改写。
+# 位置数量（图鉴 astrolabeDefine 的段数）与这个名额无关：段数可以超过 3，名额仍是 3，
+# 所以不能把编码数组截成前几段。
+ASTROLABE_TWINKLE_LIMIT = 3
+# 旧名保留为别名（调用点不必逐个改名；语义已按闪耀口径）
+ASTROLABE_STAR_LIMIT = ASTROLABE_TWINKLE_LIMIT
 ASTROLABE_QUOTA_PREFIX = "星灵配额："
-# 基座类型：这两个 kind 不算星灵名额（官方 locatedTypeId 0=核心、1=连结）
+# 基座类型：这两个 kind 不是星灵（官方 locatedTypeId 0=核心、1=连结），始终计入面板
 ASTROLABE_BASE_KINDS = ("核心", "连结")
+# 基座的官方编号：0 星迹·核心、1 星迹·连结（astrolabe_slots 的 define_id 同口径）
+ASTROLABE_BASE_IDS = {"核心": 0, "连结": 1}
 
 
 def segments_from_astrolabe_code(code, cfg):
@@ -326,13 +334,49 @@ def segments_from_astrolabe_code(code, cfg):
     return [groups.get(k, []) for k in range(1, max(groups) + 1)]
 
 
-def astrolabe_stars(segments, src=None, race_id=None, cfg=None):
-    """按真实位置列出星轮段里的每一个条目，并标出它是否占三颗名额。
+def normalize_astrolabe_bases(segments, src=None, race_id=None, cfg=None):
+    """给**方案编码出的**星轮补齐核心／连结基座（规格 §1.2）。
 
-    - 核心／连结基座：`counted=False`（不占名额，位置与编码原样保留）；
-    - 星灵／专属星灵：`counted=True`，**与是否点亮无关**；
-    - 配置里查不到的编号：`known=False` 且照样 `counted=True`——不能因为「认不出来」就
-      悄悄当基座放行（规格 §5.1 最后一条）。
+    - 核心位置写 `0:1`、每个连结位置写 `1:1`；该位置已有基座时把点亮强制为 1（不新增、不重复）；
+    - 星灵原样保留（含第二段点亮与第三段闪耀标记），并排在基座之后（官方编码顺序）；
+    - 位置结构只取图鉴 `astrolabeDefine`；拿不到位置信息时**原样返回**，不猜段数、不硬编码；
+    - 只处理基座，所以「卸下全部星灵」（`scheme.astrolabe = []`）会得到「只剩基座」的编码，
+      而不是空编码；基础来源（模板 5／背包原始编码）不经这个函数，保持原样。
+    """
+    if segments is None:
+        return None
+    rows = [[item for item in (seg or []) if item] for seg in segments]
+    if src is None or race_id is None or cfg is None:
+        return rows
+    slots = astrolabe_slots(src, race_id, cfg)
+    if not slots:
+        return rows
+    for pos, slot in enumerate(slots):
+        role = slot.get("slot_role")
+        if role not in ASTROLABE_BASE_KINDS:
+            continue
+        while len(rows) <= pos:
+            rows.append([])
+        bases, stars = [], []
+        for item in rows[pos]:
+            kind = (_astrolabe_table(item.get("id"), cfg).get("kind") or "")
+            if kind in ASTROLABE_BASE_KINDS:
+                bases.append({"id": int(item.get("id") or 0), "lit": True})
+            else:
+                stars.append(item)
+        if not bases:
+            bases = [{"id": ASTROLABE_BASE_IDS[role], "lit": True}]
+        rows[pos] = bases + stars
+    return rows
+
+
+def astrolabe_stars(segments, src=None, race_id=None, cfg=None):
+    """按真实位置列出星轮段里的每一个条目，并标出它是否占**闪耀**名额。
+
+    - 核心／连结基座：`base=True`、`counted=False`（位置与编码原样保留）；
+    - 星灵／专属星灵：`counted = twinkled`（官方编码第三段 = 1 才算闪耀；两段写法按**未闪耀**
+      处理，点亮照旧看第二段）；
+    - 配置里查不到的编号：`known=False`，闪耀标记**原样**计数——不能因为「认不出来」就少算。
     """
     slots = astrolabe_slots(src, race_id, cfg) if (src is not None and race_id is not None) else []
     out = []
@@ -351,51 +395,64 @@ def astrolabe_stars(segments, src=None, race_id=None, cfg=None):
             exclusive = bool(exclusive)
             lit = bool(item.get("lit"))
             twinkle = item.get("twinkle")
-            # 「点亮／生效」口径：星灵的第三段（twinkle）才是闪耀标记；只有两段（编辑器新建的条目）
-            # 时才看 lit。**两者都不影响名额**：未点亮的星灵照样占一个位置。
-            active = lit if twinkle is None else bool(twinkle)
+            # 两段写法（twinkle 为 None，只在旧方案或基座里出现）按未闪耀处理；
+            # 基座不是星灵，永远不占闪耀名额。
+            twinkled = bool(twinkle) if (twinkle is not None and not base) else False
             out.append({"position": pos, "index": index, "id": did,
                         "name": entry.get("name") or "",
                         "kind": kind or ("星灵" if entry else "未知"),
                         "position_name": (slot or {}).get("kind") or ("位置 %d" % (pos + 1)),
                         "slot_role": (slot or {}).get("slot_role") or ("核心" if pos == 0 else "星灵"),
-                        "counted": not base, "exclusive": exclusive,
-                        "lit": lit, "twinkle": twinkle, "active": active,
-                        "known": bool(entry)})
+                        "base": base, "counted": twinkled, "exclusive": exclusive,
+                        "lit": lit, "twinkle": twinkle, "twinkled": twinkled,
+                        "active": twinkled, "known": bool(entry)})
     return out
 
 
-def astrolabe_quota_message(used, normal, exclusive):
+def astrolabe_quota_message(twinkled, limit=None):
     """超限时的中文原因（同时给出可操作的下一步）。"""
-    return ("%s已装备 %d/%d 颗星灵（普通 %d ＋ 专属 %d；未点亮的星灵也占名额），超过上限 %d 颗。"
-            "请逐颗卸下到 %d 颗：核心与连结基座不占名额、也不会被自动截断"
-            % (ASTROLABE_QUOTA_PREFIX, used, ASTROLABE_STAR_LIMIT, normal, exclusive,
-               used - ASTROLABE_STAR_LIMIT, ASTROLABE_STAR_LIMIT))
+    cap = ASTROLABE_TWINKLE_LIMIT if limit is None else int(limit)
+    return ("%s闪耀星灵 %d/%d，超过上限：请取消闪耀到 %d 颗以内（取消闪耀不会卸下星灵）"
+            % (ASTROLABE_QUOTA_PREFIX, twinkled, cap, cap))
 
 
 def astrolabe_quota(segments, src=None, race_id=None, cfg=None, where=None):
-    """星灵名额统计：返回 limit/used/normal/exclusive/over/stars/errors（纯函数，预览与校验共用）。"""
+    """星轮配额统计：闪耀数量、装备数量与位置数（纯函数，预览与校验共用）。
+
+    返回 `limit`/`used`/`twinkle`/`equipped`/`positions`/`normal`/`exclusive`/`over`/
+    `draft`/`stars`/`bases`/`errors`；`where` 是错误前缀（沿用既有写法）。
+    """
     stars = astrolabe_stars(segments, src, race_id, cfg)
-    counted = [x for x in stars if x["counted"]]
-    normal = [x for x in counted if not x["exclusive"]]
-    exclusive = [x for x in counted if x["exclusive"]]
+    twinkles = [x for x in stars if x["counted"]]
+    equipped = [x for x in stars if not x["base"]]
+    normal = [x for x in twinkles if not x["exclusive"]]
+    exclusive = [x for x in twinkles if x["exclusive"]]
     unknown = [x for x in stars if not x["known"]]
-    over = len(counted) > ASTROLABE_STAR_LIMIT
+    unlit = [x for x in twinkles if not x["lit"]]
+    over = len(twinkles) > ASTROLABE_TWINKLE_LIMIT
     errors = []
     if over:
-        message = astrolabe_quota_message(len(counted), len(normal), len(exclusive))
+        message = astrolabe_quota_message(len(twinkles))
         errors.append(("%s%s" % (where, message)) if where else message)
+    for item in unlit:
+        errors.append("%s星灵「%s」（%d，位置 %d）闪耀但没有点亮：闪耀必须点亮（可以取消闪耀或改回点亮）"
+                      % (("%s" % where) if where else "", item["name"] or item["id"], item["id"],
+                         item["position"] + 1))
     if unknown:
-        errors.append("%s无法识别的星轮编号：%s（按占名额处理，不能当成基座绕过上限）"
+        errors.append("%s无法识别的星轮编号：%s（闪耀标记按原样计数，不能当成基座绕过）"
                       % (("%s" % where) if where else "",
                          "、".join(str(x["id"]) for x in unknown)))
-    return {"limit": ASTROLABE_STAR_LIMIT, "used": len(counted), "normal": len(normal),
-            "exclusive": len(exclusive), "over": over, "stars": stars,
-            "bases": [x for x in stars if not x["counted"]], "errors": errors}
+    slots = astrolabe_slots(src, race_id, cfg) if (src is not None and race_id is not None) else []
+    positions = len([x for x in slots if x.get("slot_role") != "核心"]) if slots else None
+    return {"limit": ASTROLABE_TWINKLE_LIMIT, "used": len(twinkles), "twinkle": len(twinkles),
+            "equipped": len(equipped), "positions": positions,
+            "normal": len(normal), "exclusive": len(exclusive), "over": over,
+            "draft": bool(over or unlit or unknown), "stars": stars,
+            "bases": [x for x in stars if x["base"]], "errors": errors}
 
 
 def astrolabe_quota_from_code(code, src=None, race_id=None, cfg=None, where=None):
-    """最终生效的星轮编码 → 名额统计；编码非空但解析不出时**不当作 0 颗**放行。"""
+    """最终生效的星轮编码 → 配额统计；编码非空但解析不出时**不当作 0 颗**放行。"""
     if not code:
         return astrolabe_quota([], src, race_id, cfg, where=where)
     segments = segments_from_astrolabe_code(code, cfg)
@@ -563,7 +620,7 @@ def _validate_astrolabe(segments, src, race_id, cfg, errors):
                               % (entry.get("name") or did, did, seen[did] + 1))
             else:
                 seen[did] = pos
-    # 用户 2026-10-11 确认的产品规则：普通星灵 ＋ 专属星灵 ≤ 3（基座不占名额、未点亮也占）；
+    # 用户 2026-10-12 确认的产品规则：闪耀的星灵 ≤ 3、闪耀必须点亮；装备数量不设上限。
     # 位置错误（越界/重复/专属不符）照常逐条报，配额单独统计，不被前一条 `continue` 吞掉。
     errors += astrolabe_quota(segments, src, race_id, cfg)["errors"]
 
@@ -675,7 +732,11 @@ def _is_exclusive_badge(item, cfg, did):
 
 
 def validate_scheme(scheme, src, race_id, cfg):
-    """方案合法性：槽位数量、编号存在、等级存在、专属绑定；返回中文错误列表（空即通过）。"""
+    """方案合法性：槽位数量、编号存在、等级存在、专属绑定；返回中文错误列表（空即通过）。
+
+    星轮按 `normalize_astrolabe_bases` 补齐基座后再校验（核心／连结固定计入面板，用户不能卸下），
+    所以「卸下全部星灵」得到的「只有基座」方案照常合法。
+    """
     errors = []
     scheme = normalize_scheme(scheme)
     slots = stargod_slots(src, race_id, cfg)
@@ -695,7 +756,8 @@ def validate_scheme(scheme, src, race_id, cfg):
         if not isinstance(astrolabe, list):
             errors.append("星轮应为数组：%r" % (astrolabe,))
         else:
-            _validate_astrolabe(astrolabe, src, race_id, cfg, errors)
+            _validate_astrolabe(normalize_astrolabe_bases(astrolabe, src, race_id, cfg),
+                                src, race_id, cfg, errors)
     badge = scheme.get("badge")
     if badge is not None:
         if not isinstance(badge, list):
@@ -705,7 +767,7 @@ def validate_scheme(scheme, src, race_id, cfg):
     return errors
 
 
-def scheme_codes(scheme, base_codes):
+def scheme_codes(scheme, base_codes, src=None, race_id=None, cfg=None):
     """方案叠加到基础编码上：只替换方案里显式给出的来源，其余沿用基础（模板/背包）编码。
 
     星神/星轮/元魂用结构化字段重新组合成官方编码；`sacred` 沿用基础编码。
@@ -713,13 +775,19 @@ def scheme_codes(scheme, base_codes):
     - `{"id": 66, "level": 8, "star_id": 79}`（目标星神 = id，第三段 = 原星神）→ `66:8:79`；
     - `{"id": 79, "level": 8, "star_id": 66}`（原星神 = id，目标在 star_id）→ 也会归一成 `66:8:79`，
       与原背包/阵型代码的写法一致，避免把目标写在第三段导致实际无效果。
+
+    给了 `src`/`race_id` 时，方案里的星轮先按 `normalize_astrolabe_bases` 补齐核心／连结基座
+    （核心 0:1、连结 1:1，用户不能卸下）；**所有产出方案编码的路径都传这两个参数**，只有纯编码
+    单元测试（不涉及位置结构）可以省略。基础来源的原始编码永远不改写。
     """
     codes = dict(base_codes or {})
     scheme = normalize_scheme(scheme)
     if scheme.get("stargod") is not None:
         codes["stargod"] = encode_stargod([_normalize_stargod_slot(x) for x in scheme["stargod"]])
     if scheme.get("astrolabe") is not None:
-        codes["astrolabe"] = encode_astrolabe(scheme["astrolabe"])
+        segments = normalize_astrolabe_bases(scheme["astrolabe"], src, race_id,
+                                             cfg if cfg is not None else (src or {}).get("cfg"))
+        codes["astrolabe"] = encode_astrolabe(segments)
     if scheme.get("badge") is not None:
         codes["badge"] = encode_badge(scheme["badge"])
     return codes

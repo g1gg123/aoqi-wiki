@@ -123,8 +123,18 @@ export function filterCount(sel) {
   return s.base.length + s.special.length + s.dual.length + (s.element ? 1 : 0) + (String(s.text || "").trim() ? 1 : 0);
 }
 
-// UI 职业名去掉物理/魔法前缀（内部仍保留 job 原值与攻击类型）
+// UI 职业名去掉物理/魔法前缀（内部仍保留 job 原值与攻击类型）。
+// 后端给了 `job_display_names`（游戏界面显示名，如 19/20 → 元素师）就优先用它；
+// 旧接口只有官方原名 `job_names` 时，去掉物魔前缀后再把「五行师」换成「元素师」（规格 §3）。
 export const uiJobLabel = (job) => jobLabel(job).replace(/物理|魔法/g, "");
+export function jobDisplayText(pet) {
+  const display = pet && Array.isArray(pet.job_display_names)
+    ? pet.job_display_names.filter((x) => x) : [];
+  if (display.length) return display.join("、");
+  const official = pet && Array.isArray(pet.job_names) ? pet.job_names.filter((x) => x) : [];
+  if (official.length) return official.join("、").replace(/物理|魔法/g, "").replace(/五行师/g, "元素师");
+  return uiJobLabel(pet && pet.job);
+}
 
 // ---------------------------------------------------------------- 界面
 
@@ -194,8 +204,7 @@ export async function createLibrary(container, opts) {
         && (!st.job || String(p.job) === String(st.job))
         && (!st.whiteboardOnly || p.is_whiteboard) && (!st.hideNoTemplate || p.has_template5 || p.is_whiteboard))
       .map((p) => ({ key: p.race_id, label: p.is_whiteboard ? "白板精英" : shortName(p.name),
-        sub: (ELEMENTS[p.element] || "") + " " + (Array.isArray(p.job_names) && p.job_names.length
-          ? p.job_names.join("、").replace(/物理|魔法/g, "") : uiJobLabel(p.job)),
+        sub: (ELEMENTS[p.element] || "") + " " + jobDisplayText(p),
         noTemplate: !p.has_template5 && !p.is_whiteboard, pick: p }));
   }
 

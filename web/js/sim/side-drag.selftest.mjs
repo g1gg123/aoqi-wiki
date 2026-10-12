@@ -148,6 +148,7 @@ const side = Object.assign({}, rawSide, {
 const grid = await load("grid.js");
 const link = await load("link.js");
 const consts = await load("consts.js");
+const library = await load("library.js");
 
 // ---------------------------------------------------------------- 断言脚手架
 const results = [];
@@ -592,8 +593,7 @@ await check("E1 counts 只把独立占格单位计入 occupied，同格神使不
     "重复诊断文本不对：" + JSON.stringify(msgs));
 });
 
-await check("R3 我方七人，PVE敌方九人；满员可移动替换和设置同格神使", () => {
-  const full = side.emptySide();
+await check("R3 我方七人，PVE敌方九人；满员可移动替换和设置同格神使", () => {  const full = side.emptySide();
   full.formation.ps = Array.from({ length: 7 }, (_, p) => ({ p, r: 10000 + p }));
   const before = snap(full);
   assert(errText(() => side.placeFromLibrary(full, 7, 11000)).includes("最多上阵 7 人"), "第八主体未拦截");
@@ -607,6 +607,52 @@ await check("R3 我方七人，PVE敌方九人；满员可移动替换和设置�
   assert(side.lineupErrors(nine, null, { team: 0 }).some((e) => e.includes("最多上阵 7 人")), "导入超员我方未诊断");
   assert(side.lineupErrors(nine, null, { team: 1, pvp: false }).length === 0, "PVE敌方九人误拦截");
   assert(side.lineupErrors(nine, null, { team: 1, pvp: true }).some((e) => e.includes("最多上阵 7 人")), "PVP敌方漏校验");
+});
+
+// ---------------------------------------------------------------- F. 职业显示（第一轮验收修正 1、2）
+await check("F1 复合职业按「-」和「,」两种分隔符都拆开显示，认不出的编号单独保留", () => {
+  // 图鉴 `job` 混用两种分隔符：只按 `-` 拆会把 `19,26` 整串显示成「职业19,26」
+  // 「职业原值」下拉用的是 uiJobLabel（先取官方名再统一去掉物魔前缀），所以这里也按它断言
+  assert(library.uiJobLabel("19,26") === "元素师、神召唤师", "19,26 → " + library.uiJobLabel("19,26"));
+  assert(library.uiJobLabel("20,39") === "元素师、超级英雄", "20,39 → " + library.uiJobLabel("20,39"));
+  assert(library.uiJobLabel("17") === "赋能师", "17 → " + library.uiJobLabel("17"));
+  // 旧写法的单数字片段：认不出就单独写「职业N」，后面的编号照常翻译（不整串丢掉）
+  assert(library.uiJobLabel("2-31") === "职业2、神速", "2-31 → " + library.uiJobLabel("2-31"));
+  assert(library.uiJobLabel("19,29-23") === "元素师、超级英雄、神平衡",
+    "19,29-23 → " + library.uiJobLabel("19,29-23"));
+  assert(library.uiJobLabel("42,28-23") === "幻元师、通灵师、神平衡",
+    "42,28-23 → " + library.uiJobLabel("42,28-23"));
+  assert(library.uiJobLabel("43,38-33") === "幻元师、通灵师、神平衡",
+    "43,38-33 → " + library.uiJobLabel("43,38-33"));
+  // 底层 jobLabel 保留物魔前缀（两者只差这一层），同样两种分隔符都拆
+  assert(consts.jobLabel("19,26") === "元素师、物理神召唤师", "jobLabel 19,26 → " + consts.jobLabel("19,26"));
+  assert(consts.jobLabel("2-31") === "职业2、魔法神速", "jobLabel 2-31 → " + consts.jobLabel("2-31"));
+  assert(consts.jobLabelPlain("20,39-32") === "元素师、超级英雄、神攻",
+    "plain 20,39-32 → " + consts.jobLabelPlain("20,39-32"));
+  // 认不出的编号只把它自己显示成「职业N」，不整串丢掉
+  assert(library.uiJobLabel("19,77") === "元素师、职业77", "19,77 → " + library.uiJobLabel("19,77"));
+  assert(consts.jobLabelPlain("42,90") === "幻元师、职业90", "42,90 → " + consts.jobLabelPlain("42,90"));
+  assert(consts.jobLabel("") === "" && consts.jobLabel(null) === "", "空值应返回空串");
+});
+
+await check("F2 精灵库副标题优先用 job_display_names，旧接口退回官方名并映射别名", () => {
+  // 新接口：直接用后端给的显示名（19/20 → 元素师）
+  assert(library.jobDisplayText({ job: "19", job_names: ["物理五行师"],
+    job_display_names: ["元素师"] }) === "元素师", "新接口没有优先用显示名");
+  assert(library.jobDisplayText({ job: "19,29-23",
+    job_names: ["物理五行师", "物理超级英雄", "物理神平衡"],
+    job_display_names: ["元素师", "超级英雄", "神平衡"] }) === "元素师、超级英雄、神平衡",
+    "复合职业的显示名不对");
+  // 旧接口：没有 job_display_names 时用官方原名去前缀，再把「五行师」换成「元素师」
+  assert(library.jobDisplayText({ job: "19", job_names: ["物理五行师"] }) === "元素师",
+    "旧接口没有映射五行师 → 元素师：" + library.jobDisplayText({ job: "19", job_names: ["物理五行师"] }));
+  assert(library.jobDisplayText({ job: "20", job_names: ["魔法五行师"] }) === "元素师",
+    "旧接口 20 号没映射");
+  assert(library.jobDisplayText({ job: "39,31", job_names: ["魔法超级英雄", "魔法神速"] }) === "超级英雄、神速",
+    "旧接口没有去掉物魔前缀");
+  // 两个字段都缺时退回 job 原值解析（仍按两种分隔符）
+  assert(library.jobDisplayText({ job: "19,26" }) === "元素师、神召唤师", "缺字段时退回 job 原值失败");
+  assert(library.jobDisplayText(null) === "", "空条目应返回空串");
 });
 
 // ---------------------------------------------------------------- 汇总

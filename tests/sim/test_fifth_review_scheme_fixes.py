@@ -107,8 +107,8 @@ def test_F09_位置超出图鉴数量被拒():
 def test_F09_合法星轮方案照常通过():
     """一个位置「基座 + 星灵」是官方写法（`1:1#357:1:1`），不能误判成两个星灵。
 
-    2026-10-11 起叠加用户确认的三颗上限：合法样例只装 3 颗；编码断言（纯编码，不校验）
-    仍用旧模板口径的 5 颗，保证编码逐字不变。
+    2026-10-12 起叠加用户确认的闪耀上限：官方模板形状（5 颗装备、2 颗闪耀）合法；
+    编码断言（纯编码，不校验位置结构）仍用 5 颗的模板口径，保证星灵编码逐字不变。
     """
     ok = {"astrolabe": [[{"id": 0, "lit": True}],
                         [{"id": 1, "lit": True}, {"id": 357, "lit": True, "twinkle": True}],
@@ -117,15 +117,26 @@ def test_F09_合法星轮方案照常通过():
                         [{"id": 1, "lit": True}, {"id": 355, "lit": True, "twinkle": False}],
                         [{"id": 420, "lit": True, "twinkle": True}]]}
     assert errors_of(ok) == []
-    # 旧模板的 4–5 颗是超限草稿：完整保留、报中文原因，不静默截断
+    # 官方模板形状（5 颗装备）也是合法的：装备数量不设上限，只数闪耀
+    full = {"astrolabe": [[{"id": 0, "lit": True}],
+                          [{"id": 1, "lit": True}, {"id": 357, "lit": True, "twinkle": True}],
+                          [{"id": 1, "lit": True}, {"id": 353, "lit": True, "twinkle": True}],
+                          [{"id": 1, "lit": True}, {"id": 351, "lit": True, "twinkle": False}],
+                          [{"id": 1, "lit": True}, {"id": 355, "lit": True, "twinkle": False}],
+                          [{"id": 420, "lit": True, "twinkle": False}]]}
+    assert errors_of(full) == []
+    assert scheme_codes(full, {}, SRC, 6982, CFG)["astrolabe"] \
+        == "0:1|1:1#357:1:1|1:1#353:1:1|1:1#351:1:0|1:1#355:1:0|420:1:0"
+    # 5 颗闪耀才是超限草稿（编码口径仍按 5 颗）
     five = {"astrolabe": [[{"id": 0, "lit": True}],
                           [{"id": 1, "lit": True}, {"id": 357, "lit": True, "twinkle": True}],
                           [{"id": 1, "lit": True}, {"id": 353, "lit": True, "twinkle": True}],
                           [{"id": 1, "lit": True}, {"id": 351, "lit": True, "twinkle": True}],
-                          [{"id": 1, "lit": True}, {"id": 355, "lit": True, "twinkle": False}],
+                          [{"id": 1, "lit": True}, {"id": 355, "lit": True, "twinkle": True}],
                           [{"id": 420, "lit": True, "twinkle": True}]]}
-    assert any("已装备 5/3 颗星灵" in e for e in errors_of(five))
-    assert scheme_codes(five, {})["astrolabe"] == "0:1|1:1#357:1:1|1:1#353:1:1|1:1#351:1:1|1:1#355:1:0|420:1:1"
+    assert any("闪耀星灵 5/3" in e for e in errors_of(five))
+    assert scheme_codes(five, {}, SRC, 6982, CFG)["astrolabe"] \
+        == "0:1|1:1#357:1:1|1:1#353:1:1|1:1#351:1:1|1:1#355:1:1|420:1:1"
 
 
 # ------------------------------------------------------------------ F10 万变目标编码

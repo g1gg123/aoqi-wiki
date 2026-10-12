@@ -8,7 +8,7 @@
     1 利爪/2 魔法/3 射击/4 治疗/5 平衡/6 肉盾 —— 普通攻击类型
     21/31 神速、22/32 神攻、23/33 神平衡、24/34 神盾 —— 基础职业
     26/36 神召唤师、28/38 神通灵师、29/39 超级英雄、40 天觉者
-    17/18 赋能师、19/20 五行师（幻元师）
+    17/18 赋能师、19/20 元素师（官方表名五行师）
     16 神职BOSS、25/35 神英雄、27/37 神巨人、30 备用7、7/8 英雄物理/魔法、9/10 召唤师物理/魔法、
     11/12 巨人物理/魔法、13 世界BOSS、14/15 龙骑物理/魔法、42/43 功能位
 
@@ -189,15 +189,24 @@ def element_name(value):
     return ELEMENT_NAMES.get(text) or None
 
 
+# 显示别名：官方表名 → 游戏界面叫法（去掉物魔前缀之后再映射）。
+# 19/20 官方叫「物理/魔法五行师」，游戏界面叫「元素师」，是同一个职业（用户 2026-10-12 确认）。
+DISPLAY_ALIASES = {"五行师": "元素师"}
+
+
 def display_job_name(code, job_types=None):
-    """职业编号 → 显示名（官方名称去掉「物理／魔法」前缀）；表里没有时保留「未知职业 N」。"""
+    """职业编号 → 显示名（官方名称去掉「物理／魔法」前缀，再按 `DISPLAY_ALIASES` 映射别名）。
+
+    `job_name`（官方原名）不改，内部规则不改；表里没有时保留「未知职业 N」，也不做别名映射。
+    """
     name = job_name(code, job_types)
     if name.startswith("未知职业"):
         return name
     for prefix in ("物理", "魔法"):
         if name.startswith(prefix) and len(name) > len(prefix):
-            return name[len(prefix):]
-    return name
+            name = name[len(prefix):]
+            break
+    return DISPLAY_ALIASES.get(name, name)
 
 
 def display_jobs(job, job_types=None):

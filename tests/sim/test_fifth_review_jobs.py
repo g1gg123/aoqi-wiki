@@ -6,12 +6,13 @@
 """
 import pytest
 
-from aoqi_sim.jobs import (BASE_GROUP, DUAL_GROUP, SPECIAL_GROUP, attack_kind, base_job, group_spec,
-                           hero_grantor, is_known_code, job_name, match_filter, parse_filter, pet_jobs,
-                           profession_options, summoner_rank)
+from aoqi_sim.jobs import (BASE_GROUP, DUAL_GROUP, FALLBACK_JOB_NAMES, SPECIAL_GROUP, attack_kind,
+                           base_job, group_spec, hero_grantor, is_known_code, job_name, match_filter,
+                           parse_filter, pet_jobs, profession_options, summoner_rank)
 
 # 官方 JobTypeConfigXML 的实测内容（编号 → 名称、十位 type）：21/31 神速、22/32 神攻、23/33 神平衡、
-# 24/34 神盾、26/36 神召唤师、28/38 神通灵师、29/39 超级英雄、40 天觉者、17/18 赋能师、19/20 五行师
+# 24/34 神盾、26/36 神召唤师、28/38 神通灵师、29/39 超级英雄、40 天觉者、17/18 赋能师、
+# 19/20 五行师（游戏界面叫元素师，显示层映射见 test_五行师在显示层叫元素师官方名不变）
 JOB_TYPES = {
     "21": {"nm": "物理神速", "type": "3"}, "31": {"nm": "魔法神速", "type": "4"},
     "22": {"nm": "物理神攻", "type": "3"}, "32": {"nm": "魔法神攻", "type": "4"},
@@ -91,7 +92,7 @@ def test_双职组必须同时具备两种特殊职业成分():
     assert only_element["groups"]["双职"] == []
     assert match_filter(only_element, dual=("元素英雄",)) is False
 
-    dual = pet_jobs("19-29", JOB_TYPES)                    # 五行师 + 超级英雄
+    dual = pet_jobs("19-29", JOB_TYPES)                    # 元素师 + 超级英雄
     assert "元素英雄" in dual["groups"]["双职"]
     assert match_filter(dual, dual=("元素英雄",)) is True
     assert match_filter(dual, dual=("召唤英雄",)) is False
@@ -146,6 +147,30 @@ def test_职业表存在时优先于兜底名称():
     assert job_name(21, {"21": {"nm": "表内神速"}}) == "表内神速"
     assert job_name(21, {"21": "字符串名称"}) == "字符串名称"
     assert attack_kind(21, {"21": {"type": "2"}}) == "魔"     # 官方 type 十位优先
+
+
+def test_五行师在显示层叫元素师官方名不变():
+    """规格 §3：官方 `JobTypeConfigXML` 的 19/20 是「物理/魔法五行师」，游戏界面叫「元素师」，
+    是同一个职业。`job_name`（官方原名）与内部规则不改，只在**显示层**映射别名。"""
+    from aoqi_sim.jobs import DISPLAY_ALIASES, display_job_name, display_jobs
+
+    assert DISPLAY_ALIASES == {"五行师": "元素师"}
+    # 官方原名照旧（配置核对、兜底名称都不受影响）
+    assert job_name(19, JOB_TYPES) == "物理五行师"
+    assert job_name(20, JOB_TYPES) == "魔法五行师"
+    # 显示名去掉物魔前缀之后再映射到游戏界面叫法
+    assert display_job_name(19, JOB_TYPES) == "元素师"
+    assert display_job_name(20, JOB_TYPES) == "元素师"
+    assert display_jobs("19", JOB_TYPES)["special_names"] == ["元素师"]
+    assert display_jobs("20-29", JOB_TYPES)["special_names"] == ["元素师", "超级英雄"]
+    # 无表时的兜底名称同样只在显示层映射（兜底表本身仍是官方原名）
+    assert display_job_name(19) == "元素师"
+    assert FALLBACK_JOB_NAMES[19] == "物理五行师" and FALLBACK_JOB_NAMES[20] == "魔法五行师"
+    # 其他职业与未知编号不做别名映射
+    assert display_job_name(21, JOB_TYPES) == "神速"
+    assert display_job_name(99, JOB_TYPES) == "未知职业 99"
+    # 内部规则（是否神召唤师等）不受显示别名影响
+    assert pet_jobs("19", JOB_TYPES)["names"] == ["物理五行师"]
 
 
 def test_parse_filter_解析条件并对未知分组名报错():

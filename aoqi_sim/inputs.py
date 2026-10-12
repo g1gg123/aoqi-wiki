@@ -1689,7 +1689,7 @@ def _roster_unit(src, pet, slot, warnings, extra=None, cfg_out=None):
             used = dict((k, schemes[index][k]) for k in ("stargod", "astrolabe", "badge")
                         if schemes[index].get(k) is not None)
             if used:
-                codes = scheme_codes(schemes[index], codes)
+                codes = scheme_codes(schemes[index], codes, src, pet.get("race_id"), src.get("cfg"))
                 scheme_used = used
         raw = dict(raw, sgs=codes["stargod"], astrolabe=codes["astrolabe"], badge=codes["badge"])
         override = dict(extra.get("panel_override") or {})
