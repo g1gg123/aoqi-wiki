@@ -33,8 +33,9 @@ from .scheme import (SCHEME_COUNT, SCHEME_KEYS, SchemeError, active_index, astro
                      astrolabe_quota_from_code, normalize_scheme,
                      normalize_schemes, scheme_codes, validate_astrolabe_code, validate_scheme)
 from .sources import _legend, _skill_desc, panel_from_raw, template_panel
-from .transform import (SELF_ELEMENT_SKILL, element_skill_of, self_element_skill_ids,
-                        self_element_skill_of, transform_skill, transform_type)
+from .transform import (SELF_ELEMENT_SKILL, element_skill_attribute, element_skill_of,
+                        self_element_skill_ids, self_element_skill_of, transform_skill,
+                        transform_type)
 
 _LOG = logging.getLogger(__name__)
 
@@ -164,6 +165,10 @@ def lineup_from_opponent(src, opponent):
                         warnings.append("对手幻元技 %s 的精灵实例 %s 不在阵容里，未改属性"
                                         % (skill_id, entry["raw_key"]))
                         continue
+                    if self_elements:
+                        where_str = ("%d 号格" % (caster["slot"] + 1)) if caster.get("slot") is not None else ("精灵实例 %s" % entry.get("raw_key"))
+                        warnings.append("一阵只能有一个幻元技生效，已忽略 %s（%s）" % (skill_id, where_str))
+                        continue
                     record = {"skill_id": skill_id, "instance_id": entry["key"], "caster_uid": caster["uid"],
                               "index": None, "element": None}
                     changed, _info = _apply_self_element(
@@ -196,7 +201,15 @@ def lineup_from_opponent(src, opponent):
                     warning = "对手元素技 %s：%s，以本条为准" % (skill_id, SELF_ELEMENT_CONFLICT)
                     if warning not in warnings:
                         warnings.append(warning)
-                target["element"] = skill["element"]
+                official_elem = element_skill_attribute(src, skill_id)
+                if official_elem is not None:
+                    if str(skill.get("element")) != str(official_elem):
+                        warnings.append("元素技 %s 内置属性 %s 与官方配置 %s 不一致，按官方配置"
+                                        % (skill_id, skill.get("element"), official_elem))
+                    effective_elem = official_elem
+                else:
+                    effective_elem = skill["element"]
+                target["element"] = effective_elem
                 overrides[target["uid"]] = "元素技"
     addpi = cf.get("addpi")
     extra = {"affix": addpi if type(addpi) is int and 0 <= addpi <= 9 else 0,
@@ -1150,9 +1163,32 @@ def _side_transform_errors(src, side, name, mains, self_skill_ids, warnings=None
         return ["%s：阵型代码里的元素技列表 ts.s 格式不对" % name], set()
     errors, found = [], set()
     element_slots, self_slots = set(), set()
-    caster_seen = set()
     transform_skills = (src or {}).get("transform_skills")
     warned_missing_cfg = False
+    self_entries = [
+        entry for entry in specs
+        if isinstance(entry, dict)
+        and not isinstance(entry.get("i"), bool)
+        and isinstance(entry.get("i"), int)
+        and entry.get("i") in self_skill_ids
+    ]
+    if len(self_entries) > 1:
+        grid_items = []
+        for entry in self_entries:
+            slot = _entry_slot(entry)
+            if slot is not None:
+                grid_items.append((slot + 1, "%d 号格" % (slot + 1)))
+            else:
+                selected = entry.get("s") if isinstance(entry, dict) else None
+                first = selected[0] if isinstance(selected, list) and selected and isinstance(selected[0], dict) else {}
+                p = first.get("p")
+                if isinstance(p, int) and not isinstance(p, bool):
+                    grid_items.append((p + 1, "%d 号格" % (p + 1)))
+                else:
+                    grid_items.append((999, "未知格"))
+        grid_items.sort(key=lambda x: x[0])
+        grids_str = "、".join(t for _, t in grid_items)
+        errors.append("%s：一阵只能有一个幻元技生效（现有 %d 条：%s）" % (name, len(self_entries), grids_str))
     for entry in specs:
         if not isinstance(entry, dict):
             errors.append("%s：元素技条目不是对象" % name)
@@ -1189,10 +1225,6 @@ def _side_transform_errors(src, side, name, mains, self_skill_ids, warnings=None
         if slot is None:
             errors.append("%s：幻元技 %s 的施放者格子编号应为 0–8 的整数" % (name, skill_id))
             continue
-        if slot in caster_seen:
-            errors.append("%s：幻元技施放者 %d 号格重复" % (name, slot + 1))
-        else:
-            caster_seen.add(slot)
         self_slots.add(slot)
         selected = entry.get("s")
         first = selected[0] if selected and isinstance(selected[0], dict) else {}

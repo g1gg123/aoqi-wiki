@@ -119,41 +119,71 @@ await check("元能技失效清除：下阵最后一名授予者时清除，幻�
   assert(side.elementSkillOf(res2.side, selfSkillIds) !== null, "原无资格元能技被误删");
 });
 
-// ---------------------------------------------------------------- 3. 幻元技多条共存与同格替换
-await check("幻元技多条共存、同格替换、删除指定格", () => {
+// ---------------------------------------------------------------- 3. 幻元技整阵只保留一条、设第二只替换第一只、清空只删该格
+await check("幻元技整阵只保留一条：设第二只替换第一只、同格替换、清空只删该格", () => {
   const selfSkillIds = new Set([744701, 756001]);
   let s = side.emptySide();
 
   // 设置格 1 幻元技
   s = side.setSelfElementSkill(s, 744701, 1, 0, selfSkillIds);
-  // 设置格 4 幻元技
+  let list = side.selfElementSkillsOf(s, selfSkillIds);
+  assert(list.length === 1 && list[0].casterSlot === 1 && list[0].skillId === 744701 && list[0].index === 0, "设置格 1 幻元技异常");
+
+  // 设置格 4 幻元技：设第二只替换第一只，只剩一条
   s = side.setSelfElementSkill(s, 756001, 4, 1, selfSkillIds);
+  list = side.selfElementSkillsOf(s, selfSkillIds);
+  assert(list.length === 1, "幻元技条目数应为 1，实际：" + list.length);
+  assert(list[0].casterSlot === 4 && list[0].skillId === 756001 && list[0].index === 1, "格 4 条目异常");
 
-  const list = side.selfElementSkillsOf(s, selfSkillIds);
-  assert(list.length === 2, "幻元技条目数应为 2，实际：" + list.length);
-  assert(list[0].casterSlot === 1 && list[0].skillId === 744701 && list[0].index === 0, "格 1 条目异常");
-  assert(list[1].casterSlot === 4 && list[1].skillId === 756001 && list[1].index === 1, "格 4 条目异常");
-
-  // 同格替换：修改格 1 的 index
-  s = side.setSelfElementSkill(s, 744701, 1, 2, selfSkillIds);
+  // 同格替换：修改格 4 的 index
+  s = side.setSelfElementSkill(s, 756001, 4, 2, selfSkillIds);
   const list2 = side.selfElementSkillsOf(s, selfSkillIds);
-  assert(list2.length === 2, "同格替换后条目数应依然为 2");
-  assert(list2[0].casterSlot === 1 && list2[0].index === 2, "格 1 下标未更新");
-  assert(list2[1].casterSlot === 4 && list2[1].index === 1, "格 4 条目被破坏");
+  assert(list2.length === 1, "同格替换后条目数应依然为 1");
+  assert(list2[0].casterSlot === 4 && list2[0].index === 2, "格 4 下标未更新");
 
-  // 删除格 1
-  s = side.setSelfElementSkill(s, null, 1, 0, selfSkillIds);
-  const list3 = side.selfElementSkillsOf(s, selfSkillIds);
-  assert(list3.length === 1, "删除格 1 后应只剩 1 条");
-  assert(list3[0].casterSlot === 4, "剩余的条目不是格 4");
+  // 删除格 4
+  const cleared4 = side.setSelfElementSkill(s, null, 4, 0, selfSkillIds);
+  assert(side.selfElementSkillsOf(cleared4, selfSkillIds).length === 0, "删除格 4 后应为 0 条");
+
+  // 导入存在多条时清空指定格：只删该格
+  const multi = side.normalizeSide({
+    formation: {
+      ps: [{ p: 1, r: 7447 }, { p: 4, r: 7560 }],
+      sc: {
+        ts: {
+          s: [
+            { i: 744701, s: [{ p: 1, i: 0 }] },
+            { i: 756001, s: [{ p: 4, i: 1 }] },
+          ],
+        },
+      },
+    },
+  });
+  const cleared1 = side.setSelfElementSkill(multi, null, 1, 0, selfSkillIds);
+  const list4 = side.selfElementSkillsOf(cleared1, selfSkillIds);
+  assert(list4.length === 1 && list4[0].casterSlot === 4, "多条时清空格 1 应保留格 4");
+
+  // casterSlot 为 null 时删全部
+  const clearedAll = side.setSelfElementSkill(multi, null, null, 0, selfSkillIds);
+  assert(side.selfElementSkillsOf(clearedAll, selfSkillIds).length === 0, "casterSlot 为 null 时应删全部幻元技");
 });
 
 // ---------------------------------------------------------------- 4. selfElementSkillsOf 排序与单条兼容
 await check("selfElementSkillsOf 按格号升序返回，selfElementSkillOf 返回第一条", () => {
   const selfSkillIds = new Set([744701, 756001]);
-  let s = side.emptySide();
-  s = side.setSelfElementSkill(s, 756001, 6, 1, selfSkillIds);
-  s = side.setSelfElementSkill(s, 744701, 2, 0, selfSkillIds);
+  const s = side.normalizeSide({
+    formation: {
+      ps: [{ p: 2, r: 7447 }, { p: 6, r: 7560 }],
+      sc: {
+        ts: {
+          s: [
+            { i: 756001, s: [{ p: 6, i: 1 }] },
+            { i: 744701, s: [{ p: 2, i: 0 }] },
+          ],
+        },
+      },
+    },
+  });
 
   const all = side.selfElementSkillsOf(s, selfSkillIds);
   assert(all.length === 2, "条目数应为 2");
@@ -166,18 +196,23 @@ await check("selfElementSkillsOf 按格号升序返回，selfElementSkillOf 返�
 // ---------------------------------------------------------------- 5. 移动、交换、下阵对多条幻元技的影响
 await check("moveMain/swapMain/removeAt 正确维护多条幻元技的格号或清除", () => {
   const selfSkillIds = new Set([744701, 756001]);
-  let s = side.normalizeSide({
+  const s = side.normalizeSide({
     formation: {
       ps: [
         { p: 1, r: 7447 },
         { p: 4, r: 7560 },
         { p: 8, r: 1000 },
       ],
-      sc: {},
+      sc: {
+        ts: {
+          s: [
+            { i: 744701, s: [{ p: 1, i: 0 }] },
+            { i: 756001, s: [{ p: 4, i: 1 }] },
+          ],
+        },
+      },
     },
   });
-  s = side.setSelfElementSkill(s, 744701, 1, 0, selfSkillIds);
-  s = side.setSelfElementSkill(s, 756001, 4, 1, selfSkillIds);
 
   // 1) 移动格 1 到格 2
   const sMove = side.moveMain(s, 1, 2);
@@ -202,20 +237,126 @@ await check("moveMain/swapMain/removeAt 正确维护多条幻元技的格号或�
 });
 
 // ---------------------------------------------------------------- 6. elementLine 格子属性覆盖渲染
-await check("elementLine 属性覆盖格式化：幻元覆盖与原属性同异判定", () => {
+await check("elementLine 属性覆盖格式化：带 source（元素技/缺省幻元）与原属性同异判定", () => {
   const metaObj = { element: "神光", base: "神平衡" };
 
-  // 变换成不同属性
+  // 元素技转换属性
+  const lineEle = meta.elementLine(metaObj, { name: "神无极", source: "元素技" });
+  assert(lineEle === "属性：神无极（元素技，原神光）　基础：神平衡", "元素技转换文字不符合预期：" + lineEle);
+
+  // 幻元技转换属性（缺省 source 为「幻元」）
   const lineDiff = meta.elementLine(metaObj, { name: "神暗" });
   assert(lineDiff === "属性：神暗（幻元，原神光）　基础：神平衡", "变换不同属性文字不符合预期：" + lineDiff);
 
+  // 幻元技显式 source 为「幻元」
+  const linePhantom = meta.elementLine(metaObj, { name: "神暗", source: "幻元" });
+  assert(linePhantom === "属性：神暗（幻元，原神光）　基础：神平衡", "显式幻元来源文字不符合预期：" + linePhantom);
+
   // 变换成相同属性（不带括号）
-  const lineSame = meta.elementLine(metaObj, { name: "神光" });
+  const lineSame = meta.elementLine(metaObj, { name: "神光", source: "元素技" });
   assert(lineSame === "属性：神光　基础：神平衡", "变换相同属性文字不符合预期：" + lineSame);
 
   // 无覆盖
   const lineNone = meta.elementLine(metaObj, null);
   assert(lineNone === "属性：神光　基础：神平衡", "无覆盖文字不符合预期：" + lineNone);
+});
+
+// ---------------------------------------------------------------- 7. elementOverridesOf 属性覆盖映射
+await check("elementOverridesOf 纯函数：元素技目标格生效、赋能技不产生覆盖、幻元技施放者格生效且优先", () => {
+  const selfSkillIds = new Set([744701]);
+  const elementSkills = [
+    { id: 507396, name: "灵初元素极转化技", element_name: "神无极" },
+    { id: 506496, name: "王者赋能技", element_name: null },
+  ];
+  const selfSkills = [
+    { id: 744701, name: "诺雅幻元技", attributes: [{ index: 0, name: "神暗" }, { index: 1, name: "神光" }] },
+  ];
+
+  // 1) 元素技生效目标格 0，幻元技施放者格 4
+  const s1 = side.normalizeSide({
+    formation: {
+      ps: [{ p: 0, r: 7396 }, { p: 4, r: 7447 }],
+      sc: {
+        ts: {
+          s: [
+            { i: 507396, s: [{ p: 0, i: 0 }] },
+            { i: 744701, s: [{ p: 4, i: 0 }] },
+          ],
+        },
+      },
+    },
+  });
+  const ov1 = side.elementOverridesOf(s1, selfSkillIds, elementSkills, selfSkills);
+  assert(ov1[0] && ov1[0].name === "神无极" && ov1[0].source === "元素技", "元素技目标格覆盖异常：" + JSON.stringify(ov1[0]));
+  assert(ov1[4] && ov1[4].name === "神暗" && ov1[4].source === "幻元", "幻元技施放者格覆盖异常：" + JSON.stringify(ov1[4]));
+
+  // 2) 赋能技（element_name 为 null）不产生覆盖
+  const s2 = side.normalizeSide({
+    formation: {
+      ps: [{ p: 2, r: 6496 }],
+      sc: {
+        ts: {
+          s: [{ i: 506496, s: [{ p: 2, i: 0 }] }],
+        },
+      },
+    },
+  });
+  const ov2 = side.elementOverridesOf(s2, selfSkillIds, elementSkills, selfSkills);
+  assert(!ov2[2], "赋能技不应产生属性覆盖：" + JSON.stringify(ov2[2]));
+
+  // 3) 元素技与幻元技同格时以幻元技为准
+  const s3 = side.normalizeSide({
+    formation: {
+      ps: [{ p: 1, r: 7447 }],
+      sc: {
+        ts: {
+          s: [
+            { i: 507396, s: [{ p: 1, i: 0 }] },
+            { i: 744701, s: [{ p: 1, i: 1 }] },
+          ],
+        },
+      },
+    },
+  });
+  const ov3 = side.elementOverridesOf(s3, selfSkillIds, elementSkills, selfSkills);
+  assert(ov3[1] && ov3[1].name === "神光" && ov3[1].source === "幻元", "同格时未以幻元技为准：" + JSON.stringify(ov3[1]));
+});
+
+// ---------------------------------------------------------------- 8. gridHighlights 格子高亮纯函数
+await check("gridHighlights 纯函数：契约/召唤进 summon、神使不进；元素技目标格与幻元技施放者格进 effect", () => {
+  const selfSkillIds = new Set([744701]);
+  // 格 0: 主精灵 + 同格神使 (ar=2, a.p=0)
+  // 格 1: 主精灵，其契约精灵独立占格 3 (ar=0, a.p=3)
+  // 格 4: 主精灵，其召唤精灵独立占格 7 (ar=1, a.p=7)
+  // 格 8: 幻元师，施放者格 8
+  // 元素技：目标格 3
+  const s = side.normalizeSide({
+    formation: {
+      ps: [
+        { p: 0, r: 1000, a: { p: 0, r: 2000 }, ar: 2 },
+        { p: 1, r: 1001, a: { p: 3, r: 2001 }, ar: 0 },
+        { p: 4, r: 1002, a: { p: 7, r: 2002 }, ar: 1 },
+        { p: 8, r: 7447 },
+      ],
+      sc: {
+        ts: {
+          s: [
+            { i: 507396, s: [{ p: 3, i: 0 }] },
+            { i: 744701, s: [{ p: 8, i: 0 }] },
+          ],
+        },
+      },
+    },
+  });
+
+  const hl = side.gridHighlights(s, selfSkillIds);
+  // summon: 格 3 (契约)、格 7 (召唤)；格 0 是神使，不进 summon
+  assert(JSON.stringify(hl.summon) === JSON.stringify([3, 7]), "summon 高亮格异常：" + JSON.stringify(hl.summon));
+  // effect: 元素技目标格 3 + 幻元技施放者格 8
+  assert(JSON.stringify(hl.effect) === JSON.stringify([3, 8]), "effect 高亮格异常：" + JSON.stringify(hl.effect));
+
+  // 同一格两种都成立：元素技目标格刚好是契约格 3
+  assert(hl.summon.includes(3) && hl.effect.includes(3), "格 3 应同时具备 summon 与 effect 高亮");
 });
 
 const failed = results.filter((r) => !r.ok);

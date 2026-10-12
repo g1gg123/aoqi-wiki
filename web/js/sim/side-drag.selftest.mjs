@@ -697,24 +697,34 @@ await check("G2 elementSkillOf 只看非幻元技条目，selfElementSkillOf 只
   assert(side.elementSkillOf(s).skillId === 507496, "不传集合时旧行为变了");
 });
 
-await check("G3 每只幻元师各自设置幻元技：不同格共存、同一格重复设置替换该格、清空只删该格", () => {
+await check("G3 幻元技整阵只保留一条：设第二只替换第一只、同一格重复设置替换该格、清空只删该格", () => {
   let s = side.emptySide();
   s = side.placeMain(s, 0, 7560);
   s = side.placeMain(s, 4, 7560);
   s = side.setSelfElementSkill(s, 507560, 0, 0, SELF_IDS);
+  assert(side.selfElementSkillsOf(s, SELF_IDS).length === 1, "初次设置后应为 1 条");
   s = side.setSelfElementSkill(s, 507560, 4, 1, SELF_IDS);
-  // 新口径：不同格的幻元技条目共存
-  assert(s.formation.sc.ts.s.length === 2, "不同格幻元技条目应共存：" + JSON.stringify(s.formation.sc.ts.s));
+  // 新口径：设第二只替换第一只，整阵只保留一条
+  assert(s.formation.sc.ts.s.length === 1, "整阵只保留一条幻元技条目：" + JSON.stringify(s.formation.sc.ts.s));
   const list = side.selfElementSkillsOf(s, SELF_IDS);
-  assert(list.length === 2 && list[0].casterSlot === 0 && list[1].casterSlot === 4, "多条幻元技按格号升序");
+  assert(list.length === 1 && list[0].casterSlot === 4 && list[0].index === 1, "设第二只替换第一只，只保留 4 号格");
   // 同一格重复设置：替换该格那一条而不是追加
-  const sReplaced = side.setSelfElementSkill(s, 507560, 0, 1, SELF_IDS);
-  assert(sReplaced.formation.sc.ts.s.length === 2, "同一格重复设置应替换而不是追加");
-  assert(side.selfElementSkillsOf(sReplaced, SELF_IDS)[0].index === 1, "同一格重复设置应更新 index");
+  const sReplaced = side.setSelfElementSkill(s, 507560, 4, 2, SELF_IDS);
+  assert(sReplaced.formation.sc.ts.s.length === 1, "同一格重复设置应依然只有 1 条");
+  assert(side.selfElementSkillsOf(sReplaced, SELF_IDS)[0].index === 2, "同一格重复设置应更新 index");
   // 清空指定格：只删该格
-  const cleared0 = side.setSelfElementSkill(s, null, 0, 0, SELF_IDS);
+  const cleared4 = side.setSelfElementSkill(sReplaced, null, 4, 0, SELF_IDS);
+  assert(side.selfElementSkillsOf(cleared4, SELF_IDS).length === 0, "清空 4 号格后应无幻元技");
+  // 导入存在多条时清空指定格：只删该格
+  const multi = side.normalizeSide({
+    formation: {
+      ps: [{ p: 0, r: 7560 }, { p: 4, r: 7560 }],
+      sc: { ts: { s: [{ i: 507560, s: [{ p: 0, i: 0 }] }, { i: 507560, s: [{ p: 4, i: 1 }] }] } },
+    },
+  });
+  const cleared0 = side.setSelfElementSkill(multi, null, 0, 0, SELF_IDS);
   const remaining = side.selfElementSkillsOf(cleared0, SELF_IDS);
-  assert(remaining.length === 1 && remaining[0].casterSlot === 4, "清空 0 号格后 4 号格条目应保留");
+  assert(remaining.length === 1 && remaining[0].casterSlot === 4, "多条时清空 0 号格后 4 号格条目应保留");
 });
 
 await check("G4 幻元技施放者移动/交换跟着换格号，下阵即删除该条", () => {

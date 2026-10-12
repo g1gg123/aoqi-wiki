@@ -20,8 +20,8 @@ from .skills import parse_skill
 from .carry import carry_kind
 from .sources import (_skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw,
                       team_heroes, template_panel)
-from .transform import (SELF_ELEMENT_SKILL, self_element_attribute, self_element_skill_of,
-                        transform_skill, transform_type)
+from .transform import (SELF_ELEMENT_SKILL, element_skill_attribute, self_element_attribute,
+                        self_element_skill_of, transform_skill, transform_type)
 
 
 def slot_from_xy(x, y):
@@ -872,7 +872,11 @@ def _apply_transform_string(src, raw, units, warnings, team, metadata=None,
                     where_text = "%d 号格" % entry["key"]
                 elif entry["key"] is not None:
                     caster = by_instance.get(entry["key"])
-                    where_text = "精灵实例 %s" % entry["raw_key"]
+                    where_text = ("%d 号格" % (caster["slot"] + 1)) if (caster and caster.get("slot") is not None) else ("精灵实例 %s" % entry["raw_key"])
+                if self_segments:
+                    warnings.append("一阵只能有一个幻元技生效，已忽略 %s（%s）" %
+                                    (skill_id, where_text or "未知格"))
+                    continue
                 record = {"skill_id": skill_id, "name": None, "caster_uid": None,
                           "index": None, "element": None}
                 changed, info = _apply_self_element(
@@ -1078,7 +1082,13 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
 
         # 幻元技（官方类型 2）：`p` 是**施放者自己**所在格，`i` 是所选属性下标。
         # 只认明确带下标的那一条：客户端写幻元技时 `s[0]` 一定有 `i`（下标可以为 0）。
-        if skill_id is not None and transform_type(src, skill_id) == SELF_ELEMENT_SKILL and "i" in first:
+        if skill_id is not None and transform_type(src, skill_id) == SELF_ELEMENT_SKILL:
+            if self_element_skills:
+                where_str = ("%d 号格" % (target_slot + 1)) if target_slot is not None else "未知格"
+                warnings.append("一阵只能有一个幻元技生效，已忽略 %s（%s）" % (skill_id, where_str))
+                continue
+            if "i" not in first:
+                continue
             record = {"skill_id": skill_id, "name": None, "caster_uid": None, "index": None, "element": None}
             target_occupants = by_slot.get(target_slot, []) if target_slot is not None else []
             caster_unit = target_occupants[0]["unit"] if target_occupants else None
@@ -1123,15 +1133,23 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
         if skill_id in ELEMENT_SKILLS:
             skill = ELEMENT_SKILLS[skill_id]
             _warn_element_skill_unmodeled(skill_id, skill, warnings)
+            official_elem = element_skill_attribute(src, skill_id)
+            if official_elem is not None:
+                if str(skill.get("element")) != str(official_elem):
+                    warnings.append("元素技 %s 内置属性 %s 与官方配置 %s 不一致，按官方配置"
+                                    % (skill_id, skill.get("element"), official_elem))
+                effective_elem = official_elem
+            else:
+                effective_elem = skill["element"]
             if target_uid is not None:
                 target_unit = next(unit for unit in units if unit["uid"] == target_uid)
                 if target_unit["uid"] in role_of and role_of[target_unit["uid"]] != "元素技":
                     warning = "元素技 %s：%s，以本条为准" % (skill_id, SELF_ELEMENT_CONFLICT)
                     if warning not in warnings:
                         warnings.append(warning)
-                target_unit["element"] = skill["element"]
+                target_unit["element"] = effective_elem
                 role_of[target_unit["uid"]] = "元素技"
-                transform_ops.append({"uid": target_unit["uid"], "element": skill["element"]})
+                transform_ops.append({"uid": target_unit["uid"], "element": effective_elem})
             continue
 
         if skill_id in ELEMENT_EMPOWERMENT_SKILLS and target_uid is not None and caster_uid is not None:
@@ -1154,8 +1172,9 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
 
     # 第二遍：按**最终属性**给本方匹配单位挂元素技插件（[元素活化] 等）
     for skill_id, skill in _element_activation_skills(src, metadata["element_skills"]):
+        eff_elem = element_skill_attribute(src, skill_id) or skill["element"]
         for unit in units:
-            if unit.get("team") != team or str(unit.get("element")) != skill["element"]:
+            if unit.get("team") != team or str(unit.get("element")) != str(eff_elem):
                 continue
             plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
             if not any(isinstance(item, dict) and item.get("id") == plugin["id"]

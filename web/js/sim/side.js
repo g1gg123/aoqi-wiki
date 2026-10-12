@@ -696,31 +696,31 @@ export function setElementSkill(side, skillId, targetSlot, selfSkillIds) {
   return writeTransformSegs(side, element.concat(rest));
 }
 
-// 幻元技条目（每个施放者格至多一条，按施放者格号升序排在元素技之后）
+// 幻元技条目（整阵只保留一条：设置时删掉所有已有幻元技条目再写新的一条，元素技条目保留且排在前面；
+// skillId 为空时只删 casterSlot 那一条，casterSlot 为 null 时删全部）
 export function setSelfElementSkill(side, skillId, casterSlot, index, selfSkillIds) {
   const ids = selfIdsSet(selfSkillIds);
   const allSegs = transformSegs(side);
   const elementSegs = allSegs.filter((seg) => !isSelfElementSeg(seg, ids));
+  if (skillId) {
+    const cSlot = Number(casterSlot);
+    const idx = Number(index);
+    const newSelf = {
+      s: [{ p: cSlot, i: Number.isInteger(idx) ? idx : 0 }],
+      i: Number(skillId),
+    };
+    return writeTransformSegs(side, elementSegs.concat([newSelf]));
+  }
+  if (casterSlot == null) {
+    return writeTransformSegs(side, elementSegs);
+  }
   const cSlot = Number(casterSlot);
-  // 保留其他格的幻元技条目
-  const otherSelfSegs = allSegs.filter((seg) => {
+  const remainingSelf = allSegs.filter((seg) => {
     if (!isSelfElementSeg(seg, ids)) return false;
     const first = (seg.s || [])[0] || {};
     return Number(first.p) !== cSlot;
   });
-  const idx = Number(index);
-  if (skillId) {
-    otherSelfSegs.push({
-      s: [{ p: cSlot, i: Number.isInteger(idx) ? idx : 0 }],
-      i: Number(skillId),
-    });
-  }
-  otherSelfSegs.sort((a, b) => {
-    const pa = Number(((a.s || [])[0] || {}).p);
-    const pb = Number(((b.s || [])[0] || {}).p);
-    return pa - pb;
-  });
-  return writeTransformSegs(side, elementSegs.concat(otherSelfSegs));
+  return writeTransformSegs(side, elementSegs.concat(remainingSelf));
 }
 
 export function setElementSkillTarget(side, targetSlot, selfSkillIds) {
@@ -768,6 +768,57 @@ export function selfElementSkillsOf(side, selfSkillIds) {
 export function selfElementSkillOf(side, selfSkillIds) {
   const list = selfElementSkillsOf(side, selfSkillIds);
   return list.length ? list[0] : null;
+}
+
+// 转换属性覆盖（纯函数）：计算布阵格中因元素技/幻元技发生属性覆盖的映射
+// 元素技：若当前技能有 element_name，则目标格得到 { name: element_name, source: "元素技" }（赋能技 element_name 为 null，不产生覆盖）
+// 幻元技：施放者格得到 { name: matched.name, source: "幻元" }
+// 两者同格时以幻元技为准
+export function elementOverridesOf(side, selfSkillIds, elementSkills, selfSkills) {
+  const out = {};
+  const ele = elementSkillOf(side, selfSkillIds);
+  if (ele && ele.skillId != null && ele.targetSlot != null) {
+    const eleDef = (elementSkills || []).find((s) => Number(s.id) === Number(ele.skillId));
+    if (eleDef && eleDef.element_name) {
+      out[Number(ele.targetSlot)] = { name: eleDef.element_name, source: "元素技" };
+    }
+  }
+  for (const seg of selfElementSkillsOf(side, selfSkillIds)) {
+    if (seg.casterSlot == null) continue;
+    const sDef = (selfSkills || []).find((s) => Number(s.id) === Number(seg.skillId));
+    const attrs = (sDef && sDef.attributes) || [];
+    const matched = attrs.find((a) => Number(a.index) === Number(seg.index));
+    if (matched && matched.name) {
+      out[Number(seg.casterSlot)] = { name: matched.name, source: "幻元" };
+    }
+  }
+  return out;
+}
+
+// 布阵格高亮目标（纯函数，升序去重）:
+// summon: 被召唤的目标 = 格里有独立占格的契约/召唤精灵（occupantsAt 里 role === "link" 且 kind 为「契约」或「召唤」的单位所在格）
+// effect: 元能技、幻元技的生效目标 = 元素技/赋能技条目的目标格（elementSkillOf.targetSlot）+ 幻元技条目的施放者格（selfElementSkillsOf 全部）
+export function gridHighlights(side, selfSkillIds) {
+  if (!side || !side.formation) return { summon: [], effect: [] };
+  const summon = [];
+  for (let slot = 0; slot < 9; slot++) {
+    const occ = occupantsAt(side, slot);
+    if (occ.some((u) => u.role === "link" && (u.kind === "契约" || u.kind === "召唤"))) {
+      summon.push(slot);
+    }
+  }
+  const effectSlots = [];
+  const ele = elementSkillOf(side, selfSkillIds);
+  if (ele && ele.skillId != null && ele.targetSlot != null && Number.isInteger(Number(ele.targetSlot))) {
+    effectSlots.push(Number(ele.targetSlot));
+  }
+  for (const seg of selfElementSkillsOf(side, selfSkillIds)) {
+    if (seg.casterSlot != null && Number.isInteger(Number(seg.casterSlot))) {
+      effectSlots.push(Number(seg.casterSlot));
+    }
+  }
+  const effect = [...new Set(effectSlots)].sort((a, b) => a - b);
+  return { summon, effect };
 }
 
 // ---------------------------------------------------------------- 元能技资格纯函数

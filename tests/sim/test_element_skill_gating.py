@@ -6,10 +6,10 @@
    `element_skill_holders` 皮肤归本体去重；
 2. 试用与 PVP 我方：上阵持有者 → 通过；未上阵 → 拒绝（中文错误含技能号）；
    配置不可用 → 只警告；
-3. 两只幻元师各一条幻元技条目 → 通过，并且 `_apply_formation_code` 后两只的开战属性都改了；
+3. 两只幻元师各一条幻元技条目 → 拒绝；`_apply_formation_code` 收到两条幻元技时只改第一只的属性；
    同一格两条 → 拒绝；
 4. `/api/catalog` 行带 `element_skill`、`/api/element-skills` 的 `skills[]` 带 `holders`；
-5. 对手 tsd 含两只幻元师时 `extra["self_elements"]` 有两条、`self_element` 是第一条。
+5. 对手 tsd 含两只幻元师时 `extra["self_elements"]` 只有一条、`self_element` 是第一条。
 """
 import base64
 import copy
@@ -288,11 +288,12 @@ def test_试用与_PVP_我方校验元能技持有者():
 
 
 # ---------------------------------------------------------------- 3. 多幻元师生效与同格拒绝
-def test_多只幻元师各自生效与同格两条拒绝():
-    """覆盖条目 3：
+def test_多只幻元师只生效第一只与同格两条拒绝():
+    """覆盖条目 3（更新为一阵只能一个幻元技生效）：
 
-    - 两只幻元师各一条幻元技条目 → 通过，并且 `_apply_formation_code` 后两只的开战属性都改了；
-    - 同一格两条 → 拒绝。
+    - 两只幻元师各一条幻元技条目 → 校验拒绝（报错含两个格号）；
+    - `_apply_formation_code` 收到两条幻元技时只改第一只的属性、第二只忽略并警告、`self_element_skills` 只有 1 条；
+    - 同一格两条 → 拒绝（报错含两个格号）。
     """
     src = make_src()
 
@@ -303,7 +304,8 @@ def test_多只幻元师各自生效与同格两条拒绝():
     decoded_two = decode(code_two)
 
     side_two = {"formation": decoded_two, "extras": {}, "affix": 0}
-    assert validate_side(src, side_two, 0) == []
+    errors = validate_side(src, side_two, 0)
+    assert any("一阵只能有一个幻元技生效（现有 2 条：1 号格、2 号格）" in e for e in errors), errors
 
     # 运行 _apply_formation_code
     units = [
@@ -315,25 +317,24 @@ def test_多只幻元师各自生效与同格两条拒绝():
     warnings = []
     metadata = _apply_formation_code(src, code_two, decoded_two, units, warnings)
 
-    # 两只的开战属性都改了
+    # 只有第一只的开战属性改了，第二只未改且有忽略警告
     assert units[0]["element"] == "21"
-    assert units[1]["element"] == "24"
+    assert units[1]["element"] == "26"
+    assert any("一阵只能有一个幻元技生效，已忽略 507390（2 号格）" in w for w in warnings), warnings
 
-    # metadata["self_element_skills"] 记录了全部生效条目
+    # metadata["self_element_skills"] 只记录第一条生效条目
     self_skills = metadata.get("self_element_skills") or []
-    assert len(self_skills) == 2
+    assert len(self_skills) == 1
     assert self_skills[0]["skill_id"] == SKILL_SELF_KHUNWU
     assert self_skills[0]["element"] == "21"
-    assert self_skills[1]["skill_id"] == SKILL_SELF_YAMI
-    assert self_skills[1]["element"] == "24"
 
-    # 2. 同一施放者格两条幻元技条目 → 拒绝（「幻元技施放者 N 号格重复」）
+    # 2. 同一施放者格两条幻元技条目 → 拒绝（「一阵只能有一个幻元技生效（现有 2 条：1 号格、1 号格）」）
     text_dup = "{v0ps[{p0r7560}]sc{ts{s[{s[{p0i0}]i507560}{s[{p0i1}]i507560}]}}}"
     code_dup = formation_code(text_dup)
     decoded_dup = decode(code_dup)
     side_dup = {"formation": decoded_dup, "extras": {}, "affix": 0}
     dup_errors = validate_side(src, side_dup, 0)
-    assert any("幻元技施放者 1 号格重复" in e for e in dup_errors), dup_errors
+    assert any("一阵只能有一个幻元技生效（现有 2 条：1 号格、1 号格）" in e for e in dup_errors), dup_errors
 
 
 # ---------------------------------------------------------------- 4. 接口字段测试
@@ -383,11 +384,11 @@ def test_接口字段带_element_skill_与_holders(tmp_path):
 
 
 # ---------------------------------------------------------------- 5. 对手两只幻元师 tsd 测试
-def test_对手_tsd_含两只幻元师时_self_elements_有两条且_self_element_为第一条():
-    """覆盖条目 5：
+def test_对手_tsd_含两只幻元师时_self_elements_只有一条且_self_element_为第一条():
+    """覆盖条目 5（更新为一阵只能一个幻元技生效）：
 
-    - 对手 tsd 含两只幻元师时 `extra["self_elements"]` 有两条；
-    - `self_element` 是第一条（兼容旧代码）。
+    - 对手 tsd 含两只幻元师时 `extra["self_elements"]` 只有一条；
+    - `self_element` 是第一条，第二条被忽略并警告。
     """
     opp = opponent(
         "$507560&1317:0$507390&1318:3",
@@ -411,9 +412,9 @@ def test_对手_tsd_含两只幻元师时_self_elements_有两条且_self_elemen
 
     _formation, units, _progressions, extra, _warnings = lineup_from_opponent(src, opp)
 
-    # 验证 self_elements 包含两条
+    # 验证 self_elements 只有一条
     self_elements = extra.get("self_elements") or []
-    assert len(self_elements) == 2
+    assert len(self_elements) == 1
 
     # self_element 是第一条
     assert extra.get("self_element") == self_elements[0]
@@ -424,8 +425,6 @@ def test_对手_tsd_含两只幻元师时_self_elements_有两条且_self_elemen
     assert self_elements[0]["element"] == "21"
     assert next(u for u in units if u["uid"] == "1:1317")["element"] == "21"
 
-    # 第二条对应 1318 亚咪（507390 下标 3 → 24 神暗）
-    assert self_elements[1]["skill_id"] == SKILL_SELF_YAMI
-    assert self_elements[1]["instance_id"] == 1318
-    assert self_elements[1]["element"] == "24"
-    assert next(u for u in units if u["uid"] == "1:1318")["element"] == "24"
+    # 第二条 1318 亚咪被忽略，保持原属性 26，并追加警告
+    assert next(u for u in units if u["uid"] == "1:1318")["element"] == "26"
+    assert any("一阵只能有一个幻元技生效，已忽略 507390（2 号格）" in w for w in _warnings), _warnings

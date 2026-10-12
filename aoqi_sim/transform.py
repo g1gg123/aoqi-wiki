@@ -32,7 +32,8 @@ ELEMENT_SKILL = 0
 ENERGIZE_SKILL = 1
 SELF_ELEMENT_SKILL = 2
 
-# 幻元技效果串前缀：`SELF_RACE_TYPE:<属性编号>:SELF:`
+# 转换技效果串前缀
+ARR_RACE_TYPE_PREFIX = "ARR_RACE_TYPE:"
 SELF_RACE_TYPE_PREFIX = "SELF_RACE_TYPE:"
 
 
@@ -94,6 +95,24 @@ def self_element_attributes(effects):
         if number is not None and number not in attributes:
             attributes.append(number)
     return attributes
+
+
+def element_attribute_of_effects(effects):
+    """效果串列表 → 元素技固定转换的目标属性编号字符串（如 '27'）。
+
+    只认 `ARR_RACE_TYPE:<属性编号>:ALL:` 前缀且第 3 段（下标 2）是 'ALL'。
+    找不到或不认识时返回 None。
+    """
+    for effect in effects or ():
+        text = str(effect or "")
+        if not text.startswith(ARR_RACE_TYPE_PREFIX):
+            continue
+        parts = text.split(":")
+        if len(parts) >= 3 and parts[2] == "ALL":
+            raw = parts[1].strip()
+            if raw:
+                return raw
+    return None
 
 
 def parse_transform_table(data):
@@ -270,6 +289,17 @@ def element_skill_no(src, race_id):
     """图鉴一条记录的元素技/赋能技技能号；没有则 None（供 `/api/catalog` 直接用）。"""
     item = element_skill_of(src, race_id)
     return item["id"] if item else None
+
+
+def element_skill_attribute(src, skill_id):
+    """技能号 → 官方类型 0 元素技转换属性编号字符串（如 '27'）。
+
+    技能号是类型 0 时解析效果串；类型 1、类型 2、不在配置、效果串不认识时返回 None。
+    """
+    item = transform_skill(src, skill_id)
+    if item is None or item.get("type") != ELEMENT_SKILL:
+        return None
+    return element_attribute_of_effects(item.get("effects"))
 
 
 def element_skill_holders(src):

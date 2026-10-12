@@ -847,7 +847,7 @@ def _element_skills(sim):
     """
     from . import jobs
     from .inputs import ELEMENT_EMPOWERMENT_SKILLS, ELEMENT_SKILLS
-    from .transform import self_element_holders, element_skill_holders
+    from .transform import self_element_holders, element_skill_holders, transform_type, element_skill_attribute
     src = sim.src()
     skills = src.get("skills") or {}
     ele_holders = element_skill_holders(src)
@@ -856,8 +856,12 @@ def _element_skills(sim):
         skill = ELEMENT_SKILLS.get(sid) or {}
         item = skills.get(str(sid)) or {}
         modeled = (sid in ELEMENT_SKILLS and not skill.get("unmodeled")) or sid in ELEMENT_EMPOWERMENT_SKILLS
+        official_type = transform_type(src, sid)
+        elem = element_skill_attribute(src, sid)
+        elem_name = jobs.element_name(elem) if elem is not None else None
         out.append({"id": sid, "name": item.get("name") or skill.get("name") or "未知", "modeled": bool(modeled),
-                    "holders": list(ele_holders.get(sid) or [])})
+                    "holders": list(ele_holders.get(sid) or []),
+                    "type": official_type, "element": elem, "element_name": elem_name})
     holders = self_element_holders(src)
     self_skills = []
     for skill_id, item in (src.get("transform_skills") or {}).items():

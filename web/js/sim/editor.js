@@ -304,7 +304,13 @@ export async function render(c, params) {
           if (val === "") {
             changeTransform(S.setSelfElementSkill(sideOf(team), null, holder.slot, 0, selfSkillIds), "self", holder.slot);
           } else {
-            changeTransform(S.setSelfElementSkill(sideOf(team), holder.skill, holder.slot, Number(val), selfSkillIds), "self", holder.slot);
+            const curSide = sideOf(team);
+            const existingOther = S.selfElementSkillsOf(curSide, selfSkillIds).filter((cs) => Number(cs.casterSlot) !== Number(holder.slot));
+            if (existingOther.length > 0) {
+              const otherSlotsStr = existingOther.map((x) => (x.casterSlot + 1) + " 号格").join("、");
+              info("一阵只能有一个幻元技生效：已改为 " + (holder.slot + 1) + " 号格 " + shortName(names[holder.race] || holder.race) + "，清掉了 " + otherSlotsStr + " 的选择。");
+            }
+            changeTransform(S.setSelfElementSkill(curSide, holder.skill, holder.slot, Number(val), selfSkillIds), "self", holder.slot);
           }
         },
       },
@@ -330,7 +336,13 @@ export async function render(c, params) {
           if (val === "") {
             changeTransform(S.setSelfElementSkill(sideOf(team), null, orphan.casterSlot, 0, selfSkillIds), "self", orphan.casterSlot);
           } else {
-            changeTransform(S.setSelfElementSkill(sideOf(team), orphan.skillId, orphan.casterSlot, Number(val), selfSkillIds), "self", orphan.casterSlot);
+            const curSide = sideOf(team);
+            const existingOther = S.selfElementSkillsOf(curSide, selfSkillIds).filter((cs) => Number(cs.casterSlot) !== Number(orphan.casterSlot));
+            if (existingOther.length > 0) {
+              const otherSlotsStr = existingOther.map((x) => (x.casterSlot + 1) + " 号格").join("、");
+              info("一阵只能有一个幻元技生效：已改为 " + (orphan.casterSlot + 1) + " 号格 " + orphan.skillId + "，清掉了 " + otherSlotsStr + " 的选择。");
+            }
+            changeTransform(S.setSelfElementSkill(curSide, orphan.skillId, orphan.casterSlot, Number(val), selfSkillIds), "self", orphan.casterSlot);
           }
         },
       },
@@ -349,13 +361,16 @@ export async function render(c, params) {
 
     const phantomReason = phantomRows.length ? null
       : el("div", { class: "muted" }, "本方没有幻元师（上阵主精灵里没有持有幻元技的精灵）。");
+    const phantomNote = el("div", { class: "muted" }, "一阵只能有一个幻元技生效");
+    const phantomWarn = curSelfSkills.length > 1 ? el("div", { class: "sim-warn" },
+      "现有 " + curSelfSkills.length + " 条幻元技，一阵只能有一个生效，运行会被后端拒绝；请只保留一个。") : null;
 
     fill(left,
       el("div", {}, el("b", {}, "通灵技"), longText(psychicsSelect, selectedText(psychicsSelect))),
       el("div", {}, el("b", {}, "英雄技"), longText(heroSelect, selectedText(heroSelect)), heroReason, heroWarn),
       el("div", {}, el("b", {}, "契约 / 召唤 / 神使"), mains.length ? linkBoxFor(side) : el("div", { class: "muted" }, "先放主精灵")),
       el("div", {}, el("b", {}, "元能技"), longText(eleSelect, selectedText(eleSelect)), eleReason, eleWarn, eleTargetSelect),
-      el("div", {}, el("b", {}, "幻元技"), phantomRows.length ? phantomRows : phantomReason),
+      el("div", {}, el("b", {}, "幻元技"), phantomNote, phantomWarn, phantomRows.length ? phantomRows : phantomReason),
       el("div", {}, el("b", {}, "加成"), "　" + AFFIXES[side.affix || 0] + "　", el("button", { onclick: () => openAffix(team, redraw) }, "设置")),
       el("div", {}, el("b", {}, "养成方案"),
         el("button", { onclick: () => {
@@ -385,15 +400,8 @@ export async function render(c, params) {
     errors.push(...LINK.carryWarnings(side, carryKindOf));
     const diag = S.diagnoseSide(side);
     const c = S.counts(side);
-    const elementOverrides = {};
-    for (const seg of S.selfElementSkillsOf(side, selfSkillIds)) {
-      const sDef = selfSkills.find((s) => Number(s.id) === Number(seg.skillId));
-      const attrs = (sDef && sDef.attributes) || [];
-      const matched = attrs.find((a) => Number(a.index) === Number(seg.index));
-      if (matched && matched.name) {
-        elementOverrides[seg.casterSlot] = { name: matched.name };
-      }
-    }
+    const elementOverrides = S.elementOverridesOf(side, selfSkillIds, elementSkills, selfSkills);
+    const highlights = S.gridHighlights(side, selfSkillIds);
     fill(mid,
       renderGrid(team, side, {
         size: "large",
@@ -401,6 +409,7 @@ export async function render(c, params) {
         names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}),
         meta: metaIndex,
         elementOverrides,
+        highlights,
         onDropTarget: (target, payload) => handleDrop(target, payload),
         onCell: async (slot) => {
           const occ = await carryOccupants(side, slot);
@@ -417,6 +426,9 @@ export async function render(c, params) {
       renderDropZone({ onDropTarget: (target, payload) => handleDrop(target, payload) }),
       el("div", { class: "muted" }, "已上阵 " + c.occupied + "/" + S.occupancyLimit({ team, pvp: isPvp() }) + " 个独立占格单位（主精灵 " + c.mains
         + " ＋ 独立契约/召唤 " + c.links + "；同格神使 " + c.servants + " 只不计）　九格都可自由布置"),
+      el("div", { class: "sim-legend" },
+        el("span", { class: "sim-legend-item" }, el("span", { class: "sim-legend-swatch summon" }), "契约/召唤精灵"),
+        el("span", { class: "sim-legend-item" }, el("span", { class: "sim-legend-swatch effect" }), "元能技/幻元技生效目标")),
       el("div", { class: "controls" },
         el("button", { onclick: importCode }, "导入代码"),
         el("button", { onclick: exportCode }, "导出代码"),

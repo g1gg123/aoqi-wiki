@@ -202,6 +202,8 @@ export const selectedOptionText = (select) => {
 export function renderGrid(team, side, opts) {
   const o = opts || {};
   const names = o.names || {};
+  const hlSummon = new Set(((o.highlights && o.highlights.summon) || []).map(Number));
+  const hlEffect = new Set(((o.highlights && o.highlights.effect) || []).map(Number));
   const g = el("div", { class: "sim-grid " + (o.size === "large" ? "sim-grid-large" : "sim-grid-small") });
   for (let row = 0; row < 3; row++) {
     for (let col = 0; col < 3; col++) {
@@ -209,6 +211,8 @@ export function renderGrid(team, side, opts) {
       const occ = occupantsAt(side, slot);
       const cls = ["sim-cell"];
       if (o.selected === slot) cls.push("selected");
+      if (hlSummon.has(slot)) cls.push("hl-summon");
+      if (hlEffect.has(slot)) cls.push("hl-effect");
       if (!occ.length) cls.push("empty");
       const cell = el("div", {
         class: cls.join(" "), "data-team": team, "data-slot": slot,
@@ -230,12 +234,12 @@ export function renderGrid(team, side, opts) {
         },
       },
         el("span", { class: "slotno" }, String(slot + 1)),
-        occ.map((u) => {
+        occ.map((u, uIdx) => {
           const label = u.race === WHITEBOARD_RACE ? "白板精英" : shortName(names[u.race] || String(u.race));
           const meta = metaForUnit(o.meta, u, side, { names, fallbackName: label,
             from: u.race === WHITEBOARD_RACE ? "白板精英（图鉴无记录）" : "缺少图鉴资料" });
           const fullName = (meta && meta.name) ? shortName(meta.name) : label;
-          const override = (u.role === "main" && o.elementOverrides) ? o.elementOverrides[slot] : null;
+          const override = (uIdx === 0 && o.elementOverrides) ? o.elementOverrides[slot] : null;
           const eleText = override ? elementLine(meta, override) : elementLine(meta);
           const title = (meta && meta.name ? meta.name : label) + "　" + eleText
             + "　" + specialText(meta);
