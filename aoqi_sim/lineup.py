@@ -20,10 +20,10 @@ from aoqi_client.summon import base_race
 
 from .carry import MODELED_KINDS, carry_kind, owner_has_carry, carry_support_reason, book_effects_for
 from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
-from .inputs import (ELEMENT_SKILLS, _add_hero_skill_effects, _apply_formation_code, _assemble,
-                     _dictionary_element, _element_skill_plugin, _infer_active_psychics, _number,
-                     _panel_keys, _progression_codes, _scene, apply_unit_plugins, from_formation,
-                     hero_entry, skill_entry)
+from .inputs import (ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT, _add_hero_skill_effects, _apply_formation_code,
+                     _apply_self_element, _assemble, _dictionary_element, _element_skill_plugin,
+                     _infer_active_psychics, _number, _panel_keys, _parse_transform_segments,
+                     _progression_codes, _scene, apply_unit_plugins, from_formation, hero_entry, skill_entry)
 from .inputs import attach_carry, carried_units
 from .jobs import hero_grantor, pet_jobs, summoner_rank
 from .model import PANEL_KEYS, InputError, normalize_input, uid_of
@@ -32,6 +32,8 @@ from .scheme import (SCHEME_COUNT, SCHEME_KEYS, SchemeError, active_index, astro
                      astrolabe_quota_from_code, normalize_scheme,
                      normalize_schemes, scheme_codes, validate_astrolabe_code, validate_scheme)
 from .sources import _legend, _skill_desc, panel_from_raw, template_panel
+from .transform import (SELF_ELEMENT_SKILL, self_element_skill_ids, self_element_skill_of,
+                        transform_skill, transform_type)
 
 WHITEBOARD_RACE = 166645                  # [灵初]御界次元·龙尊（白板精英），图鉴 job 32 → 魔法、属性 27
 WHITEBOARD_HP_BASE = 5544                 # 开战生命 = 设定值 + 5544（实测 3632～5608 浮动，原因未明）
@@ -141,19 +143,60 @@ def lineup_from_opponent(src, opponent):
     if psychic is not None:
         sc["p"] = {"i": psychic}
     element = None
+    self_element = None
     tsd = str(cf.get("tsd") or "")
     if tsd:
-        head, _sep, rest = tsd.partition("&")
-        target_id = rest.split(":", 1)[0] if rest else ""
-        try:
-            skill = int(head)
-            target = by_id.get(int(target_id)) if target_id else None
-            element = (skill, target["uid"] if target else None)
-        except ValueError:
-            warnings.append("对手元能技 tsd 格式不认识：%s" % tsd)
+        # 按 `$` 拆段、逐段查官方 `TransformSkillConfig.type` 分流（**不按段的位置猜类型**）：
+        # 类型 2 幻元技的键是精灵实例 id（`cf.ps` 里的 id），值 = 所选属性下标；其余段仍是元素技/赋能技
+        # （键的含义沿用既有实现，本轮不改）。空段跳过：`"$507560&1317:0"` 的前一段为空 = 没有元素技。
+        overrides = {}
+        for segment in _parse_transform_segments(tsd):
+            skill_id = segment["skill_id"]
+            picks = segment["entries"]
+            if transform_type(src, skill_id) == SELF_ELEMENT_SKILL:
+                for entry in picks:
+                    caster = by_id.get(entry["key"]) if entry["key"] is not None else None
+                    if caster is None:
+                        warnings.append("对手幻元技 %s 的精灵实例 %s 不在阵容里，未改属性"
+                                        % (skill_id, entry["raw_key"]))
+                        continue
+                    record = {"skill_id": skill_id, "instance_id": entry["key"], "caster_uid": caster["uid"],
+                              "index": None, "element": None}
+                    changed, _info = _apply_self_element(
+                        src, skill_id, caster, entry["index"], warnings,
+                        where=lambda unit, text=entry["raw_key"]: "精灵实例 %s" % text,
+                        overrides=overrides, record=record)
+                    if changed:
+                        self_element = record
+                        if element is not None and element[1] == caster["uid"]:
+                            # 同一只精灵不能同时被元素技与幻元技改属性：按**后出现**的那条为准
+                            warning = "对手幻元技 %s：%s，以本条为准" % (skill_id, SELF_ELEMENT_CONFLICT)
+                            if warning not in warnings:
+                                warnings.append(warning)
+                            element = None
+                continue
+            if element is not None:
+                continue                       # 元素技/赋能技只取第一段（既有口径不变）
+            if not isinstance(skill_id, int):
+                warnings.append("对手元能技 tsd 格式不认识：%s" % tsd)
+                continue
+            target = by_id.get(picks[0]["key"]) if picks and picks[0]["key"] is not None else None
+            element = (skill_id, target["uid"] if target else None)
+            # 第一遍改属性：元素技段在这里就把目标变成所选属性（幻元技段已经在上面改过自己）。
+            # [元素活化] 等插件由 pvp_input 在**装配后**按最终属性挂（两遍顺序与阵型代码一致）。
+            skill = ELEMENT_SKILLS.get(skill_id)
+            if skill is not None and target is not None:
+                if overrides.get(target["uid"]) == "幻元技":
+                    warning = "对手元素技 %s：%s，以本条为准" % (skill_id, SELF_ELEMENT_CONFLICT)
+                    if warning not in warnings:
+                        warnings.append(warning)
+                target["element"] = skill["element"]
+                overrides[target["uid"]] = "元素技"
     addpi = cf.get("addpi")
     extra = {"affix": addpi if type(addpi) is int and 0 <= addpi <= 9 else 0,
-             "hero_skill": hero, "psychic_skill": psychic, "element_skill": element}
+             "hero_skill": hero, "psychic_skill": psychic, "element_skill": element,
+             # 对手幻元技摘要，供 PVP 敌方卡片显示「昆吾 幻元：神草」
+             "self_element": self_element}
     formation = {"ps": [entries[rid] for rid in ids if rid in entries], "sc": sc}
     return formation, units, progressions, extra, warnings
 
@@ -1013,6 +1056,11 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
         code_links.append((entry, a, LINK_KINDS.get(entry.get("ar")) or "契约"))
     errors += _relation_errors(src, entries, code_links, name, warnings)
     errors += _pvp_astrolabe_quota_errors(src, roster, instance_choice, decoded, extras, name)
+    # 幻元技：按**实际解析出的背包实例**校验施放者与下标（皮肤按皮肤自己的 transformSkillNo，不按本体猜）
+    mains = {e["p"]: {"r": e["r"]} for e in entries}
+    side = {"formation": {"ps": decoded.get("ps"), "sc": decoded.get("sc")}}
+    transform_errors, _found = _side_transform_errors(src, side, name, mains, self_element_skill_ids(src))
+    errors += transform_errors
     return errors
 
 
@@ -1054,6 +1102,86 @@ def _pvp_astrolabe_quota_errors(src, roster, instance_choice, decoded, extras, n
         errors += validate_astrolabe_code(code, src, pet.get("race_id"),
                                           src.get("cfg"), where=where)
     return errors
+
+
+def _transform_entries(side):
+    """Side 的 `formation.sc.ts.s` → 条目列表（结构不对时返回 None，由调用方按既有校验报错）。"""
+    formation = side.get("formation") if isinstance(side, dict) else None
+    sc = (formation or {}).get("sc")
+    ts = sc.get("ts") if isinstance(sc, dict) else None
+    specs = ts.get("s") if isinstance(ts, dict) else None
+    if specs is None:
+        return []
+    return specs if isinstance(specs, list) else None
+
+
+def _entry_slot(entry):
+    """转换技条目选中的格子编号；不是 0–8 的整数时返回 None。"""
+    selected = entry.get("s") if isinstance(entry, dict) else None
+    first = selected[0] if isinstance(selected, list) and selected and isinstance(selected[0], dict) else {}
+    slot = first.get("p")
+    return slot if _is_slot(slot) else None
+
+
+def _side_transform_errors(src, side, name, mains, self_skill_ids):
+    """幻元技条目校验（试用与 PVP 我方都是**拒绝**，不是警告）。
+
+    规则（规格 2026-10-12 第 3.1 / 3.3 节）：
+    - `p` 必须是本方主精灵所在格（幻元技的 `p` 是施放者自己），且该格精灵按**实际 raceId** 的
+      `transformSkillNo` 恰好持有这个幻元技；
+    - `i` 必须是配置可选属性列表里的下标；
+    - 同一只精灵不能同时被元素技与幻元技改属性（元素技目标格 ∩ 幻元技施放者格 = 空）。
+
+    返回 (错误列表, 幻元技技能号集合)。`self_skill_ids` 是后端给的幻元技技能号集合（前端与后端同一口径）。
+    """
+    specs = _transform_entries(side)
+    if specs is None:
+        return ["%s：阵型代码里的元素技列表 ts.s 格式不对" % name], set()
+    errors, found = [], set()
+    element_slots, self_slots = set(), set()
+    for entry in specs:
+        if not isinstance(entry, dict):
+            errors.append("%s：元素技条目不是对象" % name)
+            continue
+        skill_id = entry.get("i")
+        if isinstance(skill_id, bool) or not isinstance(skill_id, int):
+            continue
+        slot = _entry_slot(entry)
+        if skill_id not in self_skill_ids:
+            if slot is not None:
+                element_slots.add(slot)
+            continue
+        found.add(skill_id)
+        item = transform_skill(src, skill_id)
+        if item is None or item.get("type") != SELF_ELEMENT_SKILL:
+            errors.append("%s：幻元技 %s 不在官方转换技配置里" % (name, skill_id))
+            continue
+        if slot is None:
+            errors.append("%s：幻元技 %s 的施放者格子编号应为 0–8 的整数" % (name, skill_id))
+            continue
+        self_slots.add(slot)
+        selected = entry.get("s")
+        first = selected[0] if selected and isinstance(selected[0], dict) else {}
+        if "i" not in first:
+            errors.append("%s：幻元技 %s 缺少所选属性下标" % (name, skill_id))
+            continue
+        occupant = mains.get(slot)
+        if occupant is None:
+            errors.append("%s：幻元技 %s 的施放者 %d 号格没有主精灵" % (name, skill_id, slot + 1))
+            continue
+        index = first.get("i")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0 \
+                or index >= len(item.get("attributes") or []):
+            errors.append("%s：幻元技 %s 所选属性下标 %s 不在配置列表里" % (name, skill_id, index))
+            continue
+        holder = self_element_skill_of(src, occupant.get("r"))
+        if holder is None or holder.get("id") != skill_id:
+            errors.append("%s：幻元技 %s 的施放者 %d 号格不是持有该幻元技的精灵"
+                          % (name, skill_id, slot + 1))
+    for slot in sorted(element_slots & self_slots):
+        errors.append("%s：%s（%d 号格既是元素技目标又是幻元技施放者）"
+                      % (name, SELF_ELEMENT_CONFLICT, slot + 1))
+    return errors, found
 
 
 def _occupancy_errors(formation, team, lineup=None, name=None):
@@ -1156,6 +1284,9 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None)
     affix = side.get("affix", 0)
     if not (isinstance(affix, int) and not isinstance(affix, bool) and 0 <= affix <= 9):
         errors.append("%s：阵型加成应为 0–9 的整数" % name)
+    # 幻元技条目（按官方类型 2 的技能号集合判定）：非法一律**拒绝**（试用与 PVP 我方同口径）
+    transform_errors, _found = _side_transform_errors(src, side, name, mains, self_element_skill_ids(src))
+    errors += transform_errors
     # ---- 第五点新增：结构性校验（本体去重、英雄技资格、携带关系、方案、覆盖、插件）----
     _validate_side_entries(src, side, team, errors, plugins)
     return errors
@@ -1560,15 +1691,14 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     if enemy_errors:
         raise LineupError("右阵星灵配置不合法", enemy_errors)
     entry_ids = {k for k in plugins if k.startswith(ENTRY_PREFIXES)}
+    # 对手元能技：改属性在 `lineup_from_opponent` 里按 tsd 段完成（元素技 + 幻元技），
+    # 这里只按**最终属性**挂[元素活化]等插件，两遍顺序与阵型代码一致（先全部改属性，再生效）。
     _assemble(src, enemy, entry_ids, handler_races, progressions, plugins)
-    skill_id, target_uid = extra["element_skill"] or (None, None)
+    skill_id = (extra["element_skill"] or (None, None))[0]
     skill = ELEMENT_SKILLS.get(skill_id) if skill_id is not None else None
     if skill_id is not None and skill is None:
         warnings.append("对手元能技 %s 未建模" % skill_id)
     if skill is not None:
-        for unit in enemy:
-            if unit["uid"] == target_uid:
-                unit["element"] = skill["element"]
         for unit in enemy:
             if str(unit.get("element")) == skill["element"]:
                 unit["plugins"].append(_element_skill_plugin(skill_id, unit["uid"], skill))

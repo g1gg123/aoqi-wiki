@@ -26,6 +26,8 @@ NEEDED = {
     "petdataservice": "pet/petdataservice",
     "idealpetservice": "idealpet/idealpetservice",
     "configureformation": "configureformation/configureformation",
+    # 转换技配置（元素技 / 赋能技 / 幻元技）：formationservice 的 cinit 常量 TransformSkillConfig
+    "formationservice": "formation/formationservice",
     "arenav3service": "arenav3/arenav3service",
 }
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

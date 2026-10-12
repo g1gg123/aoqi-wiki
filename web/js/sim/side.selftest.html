@@ -162,7 +162,7 @@ check("下阵只删目标格，不动别人", removed.extras.a4 && S.occupantsAt
 const defs = L.normalizeGroups({
   基础: [{ key: "神速", codes: [21, 31] }, { key: "神攻", codes: [22, 32] }, { key: "神平衡", codes: [23, 33] }, { key: "神盾", codes: [24, 34] }],
   特殊: [{ key: "赋能师", codes: [17, 18] }, { key: "元素师", codes: [19, 20] }, { key: "神召唤师", codes: [26, 36] },
-    { key: "通灵师", codes: [28, 38] }, { key: "超级英雄", codes: [29, 39] }, { key: "天觉者", codes: [40] }, { key: "幻元师", codes: [19, 20] }],
+    { key: "通灵师", codes: [28, 38] }, { key: "超级英雄", codes: [29, 39] }, { key: "天觉者", codes: [40, 41] }, { key: "幻元师", codes: [42, 43] }],
   双职: [{ key: "元素英雄", codes: [19, 29] }, { key: "元素召唤", codes: [19, 26] }],
 });
 check("groups 解析出三组选项", defs.基础.length === 4 && defs.特殊.length === 7 && defs.双职.length === 2);

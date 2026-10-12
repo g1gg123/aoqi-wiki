@@ -42,9 +42,15 @@ export async function render(c, params) {
     if (my === metaSeq) metaIndex = next;
     return my === metaSeq && changed;
   }
-  let heroSkills = [], elementSkills = [], scenes = [];
+  let heroSkills = [], elementSkills = [], selfSkills = [], scenes = [];
   try { heroSkills = (await api.heroSkills()).skills; } catch (e) { /* 留空 */ }
-  try { elementSkills = (await api.elementSkills()).skills; } catch (e) { /* 留空 */ }
+  try {
+    const options = await api.elementSkills();
+    elementSkills = options.skills;
+    selfSkills = options.self_skills || [];
+  } catch (e) { /* 留空 */ }
+  // 幻元技的技能号集合（后端按官方 TransformSkillConfig 的类型 2 给）：前端只用它判定类型，不写死编号
+  const selfSkillIds = new Set(selfSkills.map((s) => Number(s.id)));
   try { scenes = (await api.presets()).scenes; } catch (e) { /* 留空 */ }
   let selected = null;
   let schemeSlot = null;                       // 养成方案面板作用的格号
@@ -216,7 +222,8 @@ export async function render(c, params) {
     // 候选还在取或取失败时是「未知」，不能判成「无资格」（否则非灵初授予者会被误标）
     const heroKnown = !hero.loading && !hero.error;
     const heroInvalid = !!curHero && heroKnown && !heroIds.some((id) => Number(id) === Number(curHero));
-    const ele = S.elementSkillOf(side) || {};
+    const ele = S.elementSkillOf(side, selfSkillIds) || {};
+    const selfEle = S.selfElementSkillOf(side, selfSkillIds) || {};
 
     const heroSelect = el("select", {
       // 没有候选时禁用下拉，但**只要当前有值就必须可用**：否则导入/旧存档里的无资格原值
@@ -248,22 +255,68 @@ export async function render(c, params) {
 
     const eleSelect = el("select", {
       disabled: !mains.length,                       // 元能技要指定本方目标格，没有主精灵时先禁用
-      onchange: (e) => change(S.setElementSkill(sideOf(team), e.target.value || null,
-        ele.targetSlot != null ? ele.targetSlot : mains[0].p)),
+      onchange: (e) => changeTransform(S.setElementSkill(sideOf(team), e.target.value || null,
+        ele.targetSlot != null ? ele.targetSlot : mains[0].p, selfSkillIds), "element",
+        ele.targetSlot != null ? ele.targetSlot : mains[0].p),
     },
       el("option", { value: "" }, "无"),
       elementSkills.map((s) => el("option", { value: s.id, selected: ele.skillId === s.id }, s.name + (s.modeled ? "" : "（部分建模）"))),
       keepCurrent(ele.skillId, elementSkills.map((s) => s.id), "代码原值"));
     const eleReason = mains.length ? null : el("div", { class: "muted" }, "先上阵主精灵才能选元能技（需要指定目标格）。");
 
+    // 幻元技（规格 2026-10-12 第 4 节）：候选只有「本方上阵主精灵里持有幻元技」的精灵
+    // （catalog 的 `self_element_skill`，前端不写死技能号）；同一阵只能有一条。
+    const phantomHolders = mains
+      .map((entry) => ({ slot: entry.p, race: entry.r, skill: (byRace[entry.r] || {}).self_element_skill }))
+      .filter((x) => x.skill != null);
+    const phantomCaster = phantomHolders.find((x) => x.slot === selfEle.casterSlot);
+    const phantomSkillDef = selfSkills.find((s) => Number(s.id) === Number(selfEle.skillId));
+    const phantomAttrs = (phantomSkillDef && phantomSkillDef.attributes) || [];
+    const phantomCandidates = phantomHolders
+      .filter((x) => !selfEle.skillId || Number(x.skill) === Number(selfEle.skillId) || x === phantomCaster);
+    const phantomCasterSelect = el("select", {
+      // 没有候选时禁用，但**只要当前有值就必须可用**：否则导入代码/旧存档里的非法原值
+      // 无处修正（与英雄技下拉同一口径，见 Codex 验收 F13）。
+      disabled: !phantomCandidates.length && !selfEle.skillId,
+      onchange: (e) => {
+        const slot = e.target.value === "" ? null : Number(e.target.value);
+        const holder = phantomHolders.find((x) => x.slot === slot);
+        if (holder == null) { change(S.setSelfElementSkill(sideOf(team), null, null, 0, selfSkillIds)); return; }
+        changeTransform(S.setSelfElementSkill(sideOf(team), holder.skill, slot, 0, selfSkillIds), "self", slot);
+      },
+    },
+      el("option", { value: "" }, "无"),
+      phantomCandidates.map((x) => el("option", { value: x.slot,
+        selected: selfEle.casterSlot === x.slot }, (x.slot + 1) + " 号格 " + shortName(names[x.race] || x.race))),
+      // 代码原值：施放者格上没有持有幻元技的主精灵时保留原值，让用户能看清并改掉
+      selfEle.skillId && !phantomCaster
+        ? el("option", { value: String(selfEle.casterSlot), selected: true },
+          "代码原值 " + selfEle.skillId + "（" + (selfEle.casterSlot + 1) + " 号格）") : null);
+    const phantomAttrSelect = selfEle.skillId ? el("select", {
+      onchange: (e) => change(S.setSelfElementIndex(sideOf(team), Number(e.target.value), selfSkillIds)),
+    }, phantomAttrs.map((a) => el("option", { value: a.index,
+      selected: Number(selfEle.index) === Number(a.index) },
+      (a.name || ("属性 " + a.element)) + (a.name ? "" : "（未知）"))),
+      // 下标不在配置列表里（旧存档/篡改）时保留原值显示，后端会拒绝
+      phantomAttrs.some((a) => Number(a.index) === Number(selfEle.index)) ? null
+        : el("option", { value: String(selfEle.index), selected: true }, "代码原值下标 " + selfEle.index))
+      : null;
+    const phantomReason = phantomHolders.length ? null
+      : el("div", { class: "muted" }, phantomCandidates.length || selfEle.skillId
+        ? "本方没有持有该幻元技的主精灵。"
+        : "本方没有幻元师（上阵主精灵里没有持有幻元技的精灵）。");
+
     fill(left,
       el("div", {}, el("b", {}, "通灵技"), longText(psychicsSelect, selectedText(psychicsSelect))),
       el("div", {}, el("b", {}, "英雄技"), longText(heroSelect, selectedText(heroSelect)), heroReason, heroWarn),
       el("div", {}, el("b", {}, "契约 / 召唤 / 神使"), mains.length ? linkBoxFor(side) : el("div", { class: "muted" }, "先放主精灵")),
       el("div", {}, el("b", {}, "元能技"), longText(eleSelect, selectedText(eleSelect)), eleReason,
-        ele.skillId ? el("select", { onchange: (e) => change(S.setElementSkillTarget(sideOf(team), Number(e.target.value))) },
+        ele.skillId ? el("select", { onchange: (e) => changeTransform(
+          S.setElementSkillTarget(sideOf(team), Number(e.target.value), selfSkillIds), "element",
+          Number(e.target.value)) },
           [...new Set(occupants.map((o) => o.slot))].map((slot) => el("option", { value: slot, selected: ele.targetSlot === slot }, "目标 " + (slot + 1) + " 号格"))) : null),
-      el("div", { class: "muted" }, el("b", {}, "幻元技"), "　第一版不做"),
+      el("div", {}, el("b", {}, "幻元技"),
+        longText(phantomCasterSelect, selectedText(phantomCasterSelect)), phantomAttrSelect, phantomReason),
       el("div", {}, el("b", {}, "加成"), "　" + AFFIXES[side.affix || 0] + "　", el("button", { onclick: () => openAffix(team, redraw) }, "设置")),
       el("div", {}, el("b", {}, "养成方案"),
         el("button", { onclick: () => {
@@ -346,6 +399,31 @@ export async function render(c, params) {
     tracker: heroTracker, getSide: () => sideOf(team), setSide: (s) => setSide(team, s),
     heroOf: S.heroOf, setHero: S.setHero, redraw: () => redraw(), info: (msg) => info(msg),
   });
+
+  // 转换技互斥（规格 2026-10-12 第 4 节）：同一只精灵不能同时被元素技改属性又用幻元技改属性。
+  // 客户端是「后设置的清掉前一个」，这里也按同一口径：写入后若两者指向同一格，清掉**另一条**并中文提示。
+  // `kind` 指明本次改的是哪一条（"element" 元素技/赋能技、"self" 幻元技），`slot` 是它的格
+  // （元素技=目标格，幻元技=施放者格）。后端仍会独立拒绝非法组合。
+  function changeTransform(next, kind, slot) {
+    if (next && slot != null) {
+      if (kind === "element") {
+        const selfCur = S.selfElementSkillOf(next, selfSkillIds);
+        if (selfCur && Number(selfCur.casterSlot) === Number(slot)) {
+          change(S.setSelfElementSkill(next, null, null, 0, selfSkillIds));
+          info("同一精灵不能同时被元素技与幻元技改属性：已清掉幻元技条目。");
+          return;
+        }
+      } else if (kind === "self") {
+        const eleCur = S.elementSkillOf(next, selfSkillIds);
+        if (eleCur && eleCur.skillId && Number(eleCur.targetSlot) === Number(slot)) {
+          change(S.setElementSkill(next, null, null, selfSkillIds));
+          info("同一精灵不能同时被元素技与幻元技改属性：已清掉元能技（元素技）条目。");
+          return;
+        }
+      }
+    }
+    change(next);
+  }
 
   function importCode() {
     openModal("导入阵型代码", (box, close) => {

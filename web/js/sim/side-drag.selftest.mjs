@@ -655,6 +655,103 @@ await check("F2 精灵库副标题优先用 job_display_names，旧接口退回�
   assert(library.jobDisplayText(null) === "", "空条目应返回空串");
 });
 
+// ------------------------------------------- G. 幻元技（sc.ts.s 的两条条目，规格 2026-10-12 第 4 节）
+// 幻元技 507560（黑金昆吾）：可选属性 21 神草、22 神水。类型判定用后端给的幻元技技能号集合，
+// 前端不写死编号；`ts.s` 顺序必须是 [元素技/赋能技条目, 幻元技条目]。
+const SELF_IDS = new Set([507560]);
+
+await check("G1 setElementSkill 只替换元素技那一条，不吞掉幻元技条目", () => {
+  let s = side.emptySide();
+  s = side.placeMain(s, 0, 7560);
+  s = side.setSelfElementSkill(s, 507560, 0, 1, SELF_IDS);
+  assert(s.formation.sc.ts.s.length === 1 && s.formation.sc.ts.s[0].i === 507560, "幻元技没写进去");
+  s = side.setElementSkill(s, 507496, 4, SELF_IDS);
+  const segs = s.formation.sc.ts.s;
+  assert(segs.length === 2, "写元素技后应同时保留两条：" + JSON.stringify(segs));
+  assert(segs[0].i === 507496 && segs[0].s[0].p === 4, "元素技条目应在第 1 条");
+  assert(segs[1].i === 507560 && segs[1].s[0].p === 0 && segs[1].s[0].i === 1, "幻元技条目应在第 2 条且保留下标");
+  // 再换一次元素技：幻元技条目仍然在，顺序不变
+  s = side.setElementSkill(s, 507148, 5, SELF_IDS);
+  assert(s.formation.sc.ts.s.length === 2 && s.formation.sc.ts.s[1].i === 507560, "二次替换吞掉了幻元技");
+  // 清掉元素技只留幻元技
+  s = side.setElementSkill(s, null, null, SELF_IDS);
+  assert(s.formation.sc.ts.s.length === 1 && s.formation.sc.ts.s[0].i === 507560, "清元素技时连幻元技一起清了");
+});
+
+await check("G2 elementSkillOf 只看非幻元技条目，selfElementSkillOf 只看幻元技条目", () => {
+  let s = side.emptySide();
+  s = side.placeMain(s, 0, 7560);
+  s = side.setSelfElementSkill(s, 507560, 0, 1, SELF_IDS);
+  s = side.setElementSkill(s, 507496, 4, SELF_IDS);
+  assert(side.elementSkillOf(s, SELF_IDS).skillId === 507496, "elementSkillOf 取错了条目");
+  assert(side.elementSkillOf(s, SELF_IDS).targetSlot === 4, "元素技目标格错");
+  assert(side.selfElementSkillOf(s, SELF_IDS).skillId === 507560, "selfElementSkillOf 取错了条目");
+  assert(side.selfElementSkillOf(s, SELF_IDS).casterSlot === 0 && side.selfElementSkillOf(s, SELF_IDS).index === 1,
+    "幻元技施放者格或下标错");
+  // 只有幻元技时 elementSkillOf 为 null（不能把幻元技当成元素技）
+  const only = side.setElementSkill(side.setSelfElementSkill(side.emptySide(), 507560, 0, 0, SELF_IDS),
+    null, null, SELF_IDS);
+  assert(side.elementSkillOf(only, SELF_IDS) === null, "只有幻元技时 elementSkillOf 应为 null");
+  assert(side.selfElementSkillOf(only, SELF_IDS).index === 0, "下标 0 不能被当成缺失");
+  // 不传集合时保持旧行为（把第一条当元素技），保证旧调用不受影响
+  assert(side.elementSkillOf(s).skillId === 507496, "不传集合时旧行为变了");
+});
+
+await check("G3 同一阵只能有一条幻元技：重复设置替换而不是追加", () => {
+  let s = side.emptySide();
+  s = side.placeMain(s, 0, 7560);
+  s = side.placeMain(s, 4, 7560);
+  s = side.setSelfElementSkill(s, 507560, 0, 0, SELF_IDS);
+  s = side.setSelfElementSkill(s, 507560, 4, 1, SELF_IDS);
+  assert(s.formation.sc.ts.s.length === 1, "幻元技应只有一条：" + JSON.stringify(s.formation.sc.ts.s));
+  assert(side.selfElementSkillOf(s, SELF_IDS).casterSlot === 4 && side.selfElementSkillOf(s, SELF_IDS).index === 1,
+    "后设置的幻元技没有替换前一条");
+  // 清空
+  assert(side.selfElementSkillOf(side.setSelfElementSkill(s, null, null, 0, SELF_IDS), SELF_IDS) === null,
+    "清空幻元技失败");
+});
+
+await check("G4 幻元技施放者移动/交换跟着换格号，下阵即删除该条", () => {
+  let s = side.emptySide();
+  s = side.placeMain(s, 0, 7560);
+  s = side.placeMain(s, 4, 6982);
+  s = side.setSelfElementSkill(s, 507560, 0, 1, SELF_IDS);
+  s = side.setElementSkill(s, 507496, 4, SELF_IDS);
+  const moved = side.moveMain(s, 0, 7);
+  assert(side.selfElementSkillOf(moved, SELF_IDS).casterSlot === 7, "移动后施放者格没跟着改");
+  assert(side.elementSkillOf(moved, SELF_IDS).targetSlot === 4, "移动误改了元素技目标格");
+  const swapped = side.swapMain(s, 0, 4);
+  assert(side.selfElementSkillOf(swapped, SELF_IDS).casterSlot === 4, "交换后施放者格没互换");
+  assert(side.elementSkillOf(swapped, SELF_IDS).targetSlot === 0, "交换后元素技目标格没互换");
+  // 幻元技施放者下阵：整条删除（只剩元素技）
+  const removed = side.removeAt(s, 0);
+  assert(side.selfElementSkillOf(removed, SELF_IDS) === null, "施放者下阵后幻元技条目没删");
+  assert(side.elementSkillOf(removed, SELF_IDS).skillId === 507496, "下阵误删了元素技条目");
+  // 入参不被修改
+  assert(side.selfElementSkillOf(s, SELF_IDS).casterSlot === 0, "原阵容被就地修改了");
+});
+
+await check("G5 编码逐字等于后端 encode（ts.s 两条条目的紧凑文本与字段顺序）", () => {
+  let s = side.emptySide();
+  s = side.placeMain(s, 0, 7560);
+  s = side.setSelfElementSkill(s, 507560, 0, 1, SELF_IDS);
+  s = side.setElementSkill(s, 507496, 4, SELF_IDS);
+  s = side.placeMain(s, 4, 6982);
+  // 期望文本/代码由 **Python 侧 `formation_code.encode`** 对同一结构算出（独立基准，不是同一份实现自证）：
+  //   {ps[{p0r7560}{p4r6982}]sc{ts{s[{s[{p4i0}]i507496}{s[{p0i1}]i507560}]}}}
+  const text = "{ps[{p0r7560}{p4r6982}]sc{ts{s[{s[{p4i0}]i507496}{s[{p0i1}]i507560}]}}}";
+  const code = "AQ" + Buffer.from(text, "ascii").toString("base64") + "LEGEND";
+  assert(side.formationText(s.formation) === text,
+    "紧凑文本不一致：" + side.formationText(s.formation));
+  assert(side.encodeFormation(s.formation) === code, "编码不一致：" + side.encodeFormation(s.formation));
+  // ts.s 结构：先元素技/赋能技、后幻元技，字段名 {i, s:[{p, i}]}
+  assert(JSON.stringify(s.formation.sc.ts) === JSON.stringify({ s: [
+    { s: [{ p: 4, i: 0 }], i: 507496 }, { s: [{ p: 0, i: 1 }], i: 507560 }] }),
+    "ts.s 结构不对：" + JSON.stringify(s.formation.sc.ts));
+  // 同一结构二次编码稳定
+  assert(side.encodeFormation(JSON.parse(JSON.stringify(s.formation))) === code, "二次编码不稳定");
+});
+
 // ---------------------------------------------------------------- 汇总
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {

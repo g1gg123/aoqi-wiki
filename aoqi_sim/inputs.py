@@ -20,6 +20,8 @@ from .skills import parse_skill
 from .carry import carry_kind
 from .sources import (_skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw,
                       team_heroes, template_panel)
+from .transform import (SELF_ELEMENT_SKILL, self_element_attribute, self_element_skill_of,
+                        transform_skill, transform_type)
 
 
 def slot_from_xy(x, y):
@@ -472,8 +474,18 @@ def _same_base_race(first, second, race_bases):
     return first_base == second_base
 
 
+def _dictionary_pet(src, race_id):
+    """图鉴记录；编号无效或查不到时返回 None（不猜）。"""
+    try:
+        number = int(race_id)
+    except (TypeError, ValueError):
+        return None
+    pet = ((src or {}).get("dictionary") or {}).get(str(number))
+    return pet if isinstance(pet, dict) else None
+
+
 def _dictionary_element(src, race_id):
-    pet = (src.get("dictionary") or {}).get(str(race_id)) or {}
+    pet = _dictionary_pet(src, race_id) or {}
     element = pet.get("attributes")
     return None if element in (None, "", "0", 0) else element
 
@@ -627,12 +639,12 @@ ELEMENT_SKILLS = {
 ELEMENT_EMPOWERMENT_SKILLS = frozenset((506917, 507011, 506919, 506861, 506699, 506694, 506496))
 UNMODELED_ELEMENT_SKILLS = {
     507096: "己阵下1位存活的精灵的含义未定",
-    507560: "所选属性在阵型代码中的位置未知",
-    507552: "所选属性在阵型代码中的位置未知",
-    507471: "所选属性在阵型代码中的位置未知",
-    507447: "所选属性在阵型代码中的位置未知",
-    507390: "所选属性在阵型代码中的位置未知",
 }
+# 互斥提示：同一只精灵不能同时被元素技改属性又用幻元技改属性（客户端后设置的清掉前一个）
+SELF_ELEMENT_CONFLICT = "同一精灵不能同时被元素技与幻元技改属性"
+# 幻元技 / 元素技 改属性后的生效时机说明（写进状态来源与元数据，便于核对）
+ELEMENT_TRANSFORM_NOTE = ("先结算全部改属性（元素技目标 + 幻元技），再按最终属性挂[元素活化]；"
+                          "与客户端「先全部 transformEffect 再生效」一致，待试用验证")
 
 
 def observation_fields(mapped):
@@ -704,6 +716,223 @@ def _warn_element_skill_unmodeled(skill_id, skill, warnings):
         warning = "元能技 %s 的%s未建模" % (skill_id, omission)
         if warning not in warnings:
             warnings.append(warning)
+
+
+# ---------------------------------------------------------------- 转换技（元素技 / 赋能技 / 幻元技）
+#
+# 官方 `TransformSkillConfig` 的 `type` 决定走哪条分支：0 元素技、1 赋能技、2 幻元技（`aoqi_sim/transform.py`）。
+# **不按段的位置猜类型**：阵型代码 `ts.s` 与对手 `tsd` 都按技能号查表。
+# 结算顺序：先完成所有改属性（元素技目标 + 幻元技），再按**最终属性**挂[元素活化]等元素技插件
+# （客户端是先全部 transformEffect 再生效；口径待试用验证）。
+
+
+def _int_or_none(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _race_info_of(src):
+    """`race_info(src["dictionary"])`；图鉴缺失时返回空表（只影响按本体兜底的展示口径）。"""
+    try:
+        return race_info(src.get("dictionary") or {})
+    except Exception:                                          # noqa: BLE001 - 只用于兜底，失败不影响建模
+        return {}
+
+
+def _units_by_instance(units, team=None):
+    """实例 id（战报/对手消息里的 `id`）→ 单位；用于对手 `tsd` 的键。"""
+    out = {}
+    for unit in units or ():
+        if team is not None and unit.get("team") != team:
+            continue
+        iid = _int_or_none(unit.get("instance_id", unit.get("fighter_id")))
+        if iid is not None:
+            out.setdefault(iid, unit)
+    return out
+
+
+def _race_for_element(unit, race_info_by_id):
+    """改属性要用的**实际** raceId；查不到本体时退回自身 raceId（不猜）。"""
+    base = _unit_base_race(unit, race_info_by_id)
+    return unit.get("race_id") if base is None else base
+
+
+def _warn_unknown_transform(warnings, skill_id, kind):
+    warning = "%s %s 不在官方转换技配置里" % (kind, skill_id)
+    if warning not in warnings:
+        warnings.append(warning)
+
+
+def _apply_self_element(src, skill_id, caster, index_raw, warnings, where, race_info_by_id=None,
+                        overrides=None, record=None):
+    """幻元技一条：校验施放者与下标，改单位开战属性；返回 `(是否改了属性, 记录或 None)`。
+
+    - 技能号查不到、或该单位的 `transformSkillNo` 不是同一个技能 → 中文警告并跳过（不改属性）；
+    - 下标越界或缺失 → 中文警告并跳过；
+    - `where(unit)` 给出「x 号格」这类位置描述；`overrides` 记录每个单位最后一次改属性的来源，
+      元素技与幻元技同指一只时按**后出现**的那条为准（客户端「后设置的清掉前一个」）。
+    """
+    where_text = where(caster)
+    item = transform_skill(src, skill_id)
+    if item is None or item.get("type") != SELF_ELEMENT_SKILL:
+        _warn_unknown_transform(warnings, skill_id, "幻元技")
+        return False, None
+    if caster is None:
+        warning = "幻元技 %s 的施放者 %s对应不上本方单位" % (skill_id, where_text)
+        if warning not in warnings:
+            warnings.append(warning)
+        return False, None
+    holder = self_element_skill_of(src, _race_for_element(caster, race_info_by_id))
+    if holder is None or holder.get("id") != skill_id:
+        warning = "幻元技 %s 的施放者 %s不是持有该幻元技的精灵，未改属性" % (skill_id, where_text)
+        if warning not in warnings:
+            warnings.append(warning)
+        return False, None
+    index = _int_or_none(index_raw)
+    if index is None or index < 0 or index >= len(item.get("attributes") or []):
+        warning = "幻元技 %s 所选属性下标 %s 不在配置列表里，未改属性" % (skill_id, index_raw)
+        if warning not in warnings:
+            warnings.append(warning)
+        return False, None
+    element = self_element_attribute(src, skill_id, index)
+    if element is None:
+        warning = "幻元技 %s 所选属性下标 %s 不在配置列表里，未改属性" % (skill_id, index_raw)
+        if warning not in warnings:
+            warnings.append(warning)
+        return False, None
+    element_text = str(element)
+    if overrides is not None and caster.get("uid") in overrides and overrides[caster["uid"]] != "幻元技":
+        warning = "幻元技 %s：%s，以本条为准" % (skill_id, SELF_ELEMENT_CONFLICT)
+        if warning not in warnings:
+            warnings.append(warning)
+    caster["element"] = element_text
+    if overrides is not None:
+        overrides[caster["uid"]] = "幻元技"
+    if record is not None:
+        record.update({"caster_uid": caster.get("uid"), "index": index, "element": element_text})
+    return True, {"skill_id": item["id"], "name": item.get("name"),
+                  "caster_uid": caster.get("uid"), "index": index, "element": element_text}
+
+
+def _parse_transform_segments(raw):
+    """转换技字符串 → `[{skill_id, entries: [{key, index}]}]`（按原顺序）。
+
+    格式（官方 `TransformSkillInfo.toString` / `FormationBase.transformSkillToString`）：
+    `技能号&键:下标#键:下标`，多段用 `$` 连接（先元素技/赋能技、后幻元技；空段表示没有）。
+    **键的含义按调用方上下文解释**：阵型代码 `ts.s` 的 `p` 是格号，`cf.tsd` 的键是精灵实例 id。
+    """
+    out = []
+    for segment in str(raw or "").split("$"):
+        segment = segment.strip()
+        if not segment:
+            continue
+        head, _sep, rest = segment.partition("&")
+        skill_id = _int_or_none(head)
+        if skill_id is None:
+            out.append({"skill_id": head, "entries": []})
+            continue
+        entries = []
+        for chunk in rest.split("#"):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            key_text, _colon, index_text = chunk.partition(":")
+            entries.append({"key": _int_or_none(key_text),
+                            "raw_key": key_text.strip(),
+                            "index": _int_or_none(index_text)})
+        out.append({"skill_id": skill_id, "entries": entries})
+    return out
+
+
+def _apply_transform_string(src, raw, units, warnings, team, metadata=None,
+                            race_info_by_id=None, by_slot=None, by_instance=None, overrides=None):
+    """对手 `cf.tsd` / 布阵 `transformSkill` / 阵型代码 `ts.s` → 逐段按**类型**分流并改开战属性。
+
+    - 技能号在官方配置里且 `type == 2` → 幻元技分支（键是施放者格号或实例 id）；
+    - 其余交给调用方既有的元素技/赋能技分支（这里只返回 `element_segments`）。
+    - `metadata` 传入时写 `self_element_skills`（真正生效的那几条）。
+
+    返回 `{"element_segments": [...], "self_element_segments": [...]}`。
+    """
+    element_segments, self_segments, ops = [], [], []
+    by_slot = by_slot or {}
+    by_instance = by_instance if by_instance is not None else {}
+    for segment in _parse_transform_segments(raw):
+        skill_id = segment["skill_id"]
+        if transform_type(src, skill_id) == SELF_ELEMENT_SKILL:
+            for entry in segment["entries"]:
+                caster = None
+                where_text = ""
+                if entry["key"] is not None and entry["key"] in by_slot:
+                    caster = by_slot[entry["key"]]
+                    where_text = "%d 号格" % entry["key"]
+                elif entry["key"] is not None:
+                    caster = by_instance.get(entry["key"])
+                    where_text = "精灵实例 %s" % entry["raw_key"]
+                record = {"skill_id": skill_id, "name": None, "caster_uid": None,
+                          "index": None, "element": None}
+                changed, info = _apply_self_element(
+                    src, skill_id, caster, entry["index"], warnings,
+                    where=lambda unit: where_text or "未知格",
+                    race_info_by_id=race_info_by_id, overrides=overrides, record=record)
+                if changed:
+                    record["name"] = (info or {}).get("name")
+                    self_segments.append(record)
+                    ops.append({"uid": caster.get("uid"), "element": record["element"]})
+            continue
+        element_segments.append({"skill_id": skill_id, "entries": list(segment["entries"])})
+    if metadata is not None:
+        if self_segments:
+            metadata["self_element_skills"] = list(metadata.get("self_element_skills") or []) + self_segments
+        if ops:
+            metadata["element_transforms"] = list(metadata.get("element_transforms") or []) + ops
+            metadata["element_transform_note"] = ELEMENT_TRANSFORM_NOTE
+    return {"element_segments": element_segments, "self_element_segments": self_segments}
+
+
+def _self_element_observed(src, units, race_info_by_id, observed_elements=None):
+    """`from-report` 的观察诊断：战报属性 ≠ 图鉴属性、且战报属性在该单位幻元技的可选列表里。
+
+    **只记录，不参与引擎规则**（重放照旧用 `cts[].attr`，见规格 2026-10-12 第 0.4 节）。
+    `observed_elements` 是应用转换技**之前**的战报属性（uid → 属性）；不传时用单位当前属性。
+    单位同时可能是元素技目标时写「来源不唯一」。
+    """
+    out = []
+    observed_elements = observed_elements if observed_elements is not None else {}
+    for unit in units or ():
+        item = self_element_skill_of(src, _race_for_element(unit, race_info_by_id))
+        if item is None:
+            continue
+        pet = _dictionary_pet(src, _race_for_element(unit, race_info_by_id))
+        original = str((pet or {}).get("attributes") or "")
+        seen = observed_elements.get(unit.get("uid"), unit.get("element"))
+        observed = str(seen if seen is not None else "")
+        if not original or observed == original:
+            continue
+        attributes = [str(x) for x in item.get("attributes") or []]
+        if observed not in attributes:
+            continue
+        other_skill = _unit_element_skill_number(unit)
+        out.append({"uid": unit.get("uid"), "skill_id": item["id"], "from": original,
+                    "to": observed, "index": attributes.index(observed),
+                    "source_ambiguous": other_skill is not None,
+                    "note": "观察诊断：战报属性已是幻元技变换后的属性，重放不据此再改一次"})
+    return out
+
+
+def _unit_element_skill_number(unit):
+    """单位自带的元素技/赋能技编号（观察记录里用于判断「来源不唯一」）；没有则 None。"""
+    for item in unit.get("plugins") or ():
+        plugin_id = item.get("id") if isinstance(item, dict) else item
+        if isinstance(plugin_id, str) and plugin_id.startswith("元素技:"):
+            number = _int_or_none(plugin_id.split(":")[1])
+            if number is not None:
+                return number
+    return None
 
 
 def _formation_occupants(decoded):
@@ -820,14 +1049,17 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
     if scene is not None and psychic_skill is not None:
         scene.setdefault("active_psychic", {"0": None, "1": None})[str(team)] = psychic_skill
 
-    element_skills, unmodeled = [], []
+    element_skills, self_element_skills, unmodeled = [], [], []
     ts_part = sc_part.get("ts") if isinstance(sc_part, dict) else None
     specs = ts_part.get("s") if isinstance(ts_part, dict) else []
     if specs is None:
         specs = []
     if not isinstance(specs, list):
         raise FormationCodeError("阵型代码里的元素技列表 ts.s 格式不对")
+    # 第一遍：分流并立刻完成**所有**改属性（元素技目标 + 幻元技）；[元素活化] 等插件留到第二遍按最终属性挂。
     caster_offsets = {}
+    transform_ops = []
+    role_of = {}
     for entry in specs:
         if not isinstance(entry, dict):
             warnings.append("元素技条目不是对象，未建模")
@@ -837,12 +1069,29 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
             skill_id = int(raw_skill_id)
         except (TypeError, ValueError):
             skill_id = None
-        target_slot = None
         selected = entry.get("s") or []
-        if isinstance(selected, list) and selected and isinstance(selected[0], dict):
-            slot_value = selected[0].get("p")
-            if isinstance(slot_value, int) and not isinstance(slot_value, bool) and 0 <= slot_value <= 8:
-                target_slot = slot_value
+        first = selected[0] if isinstance(selected, list) and selected and isinstance(selected[0], dict) else {}
+        slot_value = first.get("p")
+        target_slot = slot_value if isinstance(slot_value, int) and not isinstance(slot_value, bool) \
+            and 0 <= slot_value <= 8 else None
+        index = first.get("i")
+
+        # 幻元技（官方类型 2）：`p` 是**施放者自己**所在格，`i` 是所选属性下标。
+        # 只认明确带下标的那一条：客户端写幻元技时 `s[0]` 一定有 `i`（下标可以为 0）。
+        if skill_id is not None and transform_type(src, skill_id) == SELF_ELEMENT_SKILL and "i" in first:
+            record = {"skill_id": skill_id, "name": None, "caster_uid": None, "index": None, "element": None}
+            target_occupants = by_slot.get(target_slot, []) if target_slot is not None else []
+            caster_unit = target_occupants[0]["unit"] if target_occupants else None
+            changed, info = _apply_self_element(
+                src, skill_id, caster_unit, index, warnings,
+                where=lambda unit: ("%d 号格" % target_slot) if target_slot is not None else "未知格",
+                race_info_by_id=race_info_by_id, overrides=role_of, record=record)
+            if changed and caster_unit is not None:
+                record["name"] = (info or {}).get("name")
+                self_element_skills.append(record)
+                transform_ops.append({"uid": caster_unit["uid"], "element": record["element"]})
+            continue
+
         target_occupants = by_slot.get(target_slot, []) if target_slot is not None else []
         target_uid = target_occupants[0]["uid"] if target_occupants else None
         if target_uid is None and skill_id is not None:
@@ -876,14 +1125,13 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
             _warn_element_skill_unmodeled(skill_id, skill, warnings)
             if target_uid is not None:
                 target_unit = next(unit for unit in units if unit["uid"] == target_uid)
+                if target_unit["uid"] in role_of and role_of[target_unit["uid"]] != "元素技":
+                    warning = "元素技 %s：%s，以本条为准" % (skill_id, SELF_ELEMENT_CONFLICT)
+                    if warning not in warnings:
+                        warnings.append(warning)
                 target_unit["element"] = skill["element"]
-            for unit in units:
-                if unit.get("team") != team or str(unit.get("element")) != skill["element"]:
-                    continue
-                plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
-                if not any(isinstance(item, dict) and item.get("id") == plugin["id"]
-                           for item in unit.setdefault("plugins", [])):
-                    unit["plugins"].append(plugin)
+                role_of[target_unit["uid"]] = "元素技"
+                transform_ops.append({"uid": target_unit["uid"], "element": skill["element"]})
             continue
 
         if skill_id in ELEMENT_EMPOWERMENT_SKILLS and target_uid is not None and caster_uid is not None:
@@ -904,7 +1152,39 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
         unmodeled.append({"uid": unmodeled_uid, "race_id": source_base, "skill_id": skill_id,
                           "label": warning, "unit_name": unmodeled_unit.get("name") if unmodeled_unit else None})
 
-    return {"formation_code": metadata, "element_skills": element_skills, "unmodeled": unmodeled}
+    # 第二遍：按**最终属性**给本方匹配单位挂元素技插件（[元素活化] 等）
+    for skill_id, skill in _element_activation_skills(src, metadata["element_skills"]):
+        for unit in units:
+            if unit.get("team") != team or str(unit.get("element")) != skill["element"]:
+                continue
+            plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
+            if not any(isinstance(item, dict) and item.get("id") == plugin["id"]
+                       for item in unit.setdefault("plugins", [])):
+                unit["plugins"].append(plugin)
+    if transform_ops:
+        metadata["element_transforms"] = transform_ops
+        metadata["element_transform_note"] = ELEMENT_TRANSFORM_NOTE
+    if self_element_skills:
+        # 只记**真正生效**的幻元技条目；没有幻元技时不写这个键（旧断言与旧输入结构不受影响）
+        metadata["self_element_skills"] = self_element_skills
+    return {"formation_code": metadata, "element_skills": element_skills,
+            "self_element_skills": self_element_skills, "unmodeled": unmodeled}
+
+
+def _element_activation_skills(src, element_skill_rows):
+    """元素技条目 → [(技能号, 技能定义)]，供第二遍按最终属性挂[元素活化]。"""
+    out, seen = [], set()
+    for row in element_skill_rows or ():
+        skill_id = row.get("skill_id")
+        if skill_id in seen:
+            continue
+        skill = ELEMENT_SKILLS.get(skill_id)
+        if skill is None:
+            continue
+        seen.add(skill_id)
+        out.append((skill_id, skill))
+    return out
+
 
 
 def _add_dora_dream_hero_skill(skill_id, units):
@@ -1294,6 +1574,10 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     两方都用于自动装配养成插件。敌方元能技按战报中的改后属性挂[元素活化]；战报不记录我方元能技，
     own_element_skills 可指定一个或多个技能号，为我方匹配属性的单位挂[元素活化]；formation_code 可额外提供
     阵型代码，以代码格子配对我方单位，并分流元能技与赋能技。
+
+    敌方转换技（布阵 `transformSkill` / 对手 `tsd`）按 `$` 拆段、逐段查官方 `TransformSkillConfig` 的 `type`
+    分流：类型 2 是幻元技，键是**精灵实例 id**（布阵 `pets[].id` = 战报 fighter_id），按 3.1 的规则改开战属性；
+    其余段仍是元素技（属性转换 + [元素活化]）。战报初始属性已是最终属性，观察诊断只记录不再改一次。
     """
     decoded_formation = decode(formation_code) if formation_code is not None else None
     warnings = []
@@ -1316,19 +1600,19 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         if opponent_cf.get("tsd") not in (None, "", 0, "0"):
             formation_info = {"transformSkill": opponent_cf.get("tsd")}
     transform = formation_info.get("transformSkill") if isinstance(formation_info, dict) else None
-    transform_id = None
-    enemy_skill = None
+    element_segments = []
     opponent_skill_id = None
     if transform not in (None, "", 0, "0"):
-        transform_text = str(transform).split("&", 1)[0].strip()
-        try:
-            transform_id = int(transform_text)
-        except ValueError:
-            warnings.append("元能技 %s 未建模" % transform_text)
-        if transform_id is not None:
+        for segment in _parse_transform_segments(transform):
+            if transform_type(src, segment["skill_id"]) == SELF_ELEMENT_SKILL:
+                continue                                       # 幻元技段在下面按实例 id 处理
+            element_segments.append(segment)
+        first = element_segments[0] if element_segments else None
+        if first is not None:
+            transform_id = first["skill_id"]
             if opponent and not formation_id:
                 opponent_skill_id = transform_id
-            enemy_skill = ELEMENT_SKILLS.get(transform_id)
+            enemy_skill = ELEMENT_SKILLS.get(transform_id) if isinstance(transform_id, int) else None
             if enemy_skill is None:
                 warnings.append("元能技 %s %s 未建模" % (transform_id, _element_skill_name(src, transform_id)))
             else:
@@ -1473,8 +1757,6 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             reduction = (enemies[fid].get("stage") or {}).get("双防降低定值")
             if reduction:
                 unit["plugins"].append(_stage_defense_plugin(unit["uid"], reduction))
-        if team == 1 and enemy_skill and str(unit["element"]) == enemy_skill["element"]:
-            unit["plugins"].append(_element_skill_plugin(transform_id, unit["uid"], enemy_skill))
         catalog_ids = (unit["skills"]["normal"]["id"], unit["skills"]["ultimate"]["id"])
         unit["skill_book"] = {k: v for k, v in book.get(unit["uid"], {}).items() if int(k) not in catalog_ids}
         if record is not None:
@@ -1485,6 +1767,26 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         elif team == 1 and fid in enemies:
             progressions[unit["uid"]] = enemies[fid].get("codes") or {}
         units.append(unit)
+    # 敌方转换技：按 `$` 拆段后逐段按类型分流（幻元技改开战属性；元素技在第二遍按最终属性挂[元素活化]）。
+    # 战报 `cts[].attr` 已经是最终属性，这里的观察诊断只记录、不再改一次（规格 2026-10-12 第 0.4 节）。
+    transform_metadata = None
+    race_info_by_id = _race_info_of(src)
+    # 应用任何转换技**之前**的战报属性（`cts[].attr`），供幻元技观察诊断比对
+    observed_elements = {u["uid"]: u.get("element") for u in units}
+    if transform not in (None, "", 0, "0"):
+        transform_metadata = {}
+        _apply_transform_string(src, transform, units, warnings, 1, metadata=transform_metadata,
+                                race_info_by_id=race_info_by_id,
+                                by_instance=_units_by_instance([u for u in units if u["team"] == 1]))
+        rows = [{"skill_id": seg["skill_id"], "target_uid": True} for seg in element_segments]
+        for skill_id, skill in _element_activation_skills(src, rows):
+            for unit in units:
+                if unit["team"] != 1 or str(unit.get("element")) != skill["element"]:
+                    continue
+                plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
+                if not any(isinstance(item, dict) and item.get("id") == plugin["id"]
+                           for item in unit.setdefault("plugins", [])):
+                    unit["plugins"].append(plugin)
     for skill_id in own_skill_ids:
         skill = ELEMENT_SKILLS.get(skill_id)
         if skill is None:
@@ -1626,6 +1928,12 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}
     if formation_result is not None:
         result["sources"]["formation_code"] = formation_result["formation_code"]
+    # 幻元技观察诊断：单位持有幻元技、战报属性 ≠ 图鉴属性、且战报属性在可选列表里时逐条记录
+    observed = _self_element_observed(src, units, race_info_by_id, observed_elements)
+    if observed:
+        result["sources"]["self_element_observed"] = observed
+    if transform_metadata:
+        result["sources"]["enemy_transform"] = transform_metadata
     if trial:
         result["sources"]["trial"] = {"template_id": 5, "units": trial_units}
     if src.get("provenance"):

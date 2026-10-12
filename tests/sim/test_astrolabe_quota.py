@@ -470,16 +470,31 @@ def test_catalog补足属性与职业显示信息():
     assert [x["code"] for x in row["special_jobs"]] == [39]
 
 
-def test_元素师与幻元师同编号只显示一项():
+def test_元素师与幻元师是不同职业只显示各自那一项():
+    """规格 2026-10-12 第 1 节：19/20 是元素师（官方表名五行师）、42/43 是幻元师。
+
+    旧断言把 19/20 同时当成「元素师」与「幻元师」（同编号别名），已按新口径更正：
+    19 只显示元素师、42 只显示幻元师，筛选也互不命中。
+    """
     src = quota_src()
     src["dictionary"]["7002"] = pet(7002, "元素师", "19", "22", astrolabeDefine="")
+    src["dictionary"]["7007"] = pet(7007, "幻元师", "42,28-23", "23", astrolabeDefine="")
     rows = {p["race_id"]: p for p in _catalog(_Sim(src), {})["pets"]}
-    row = rows[7002]
-    # 筛选分组里两个别名都命中（19/20 同一批编号）；显示层给游戏界面名「元素师」
-    # （官方表名是「物理/魔法五行师」，规格 §3 按显示别名映射）
-    assert row["job_groups"]["特殊"] == ["元素师", "幻元师"]
-    assert row["special_names"] == ["元素师"], row["special_names"]
-    assert row["dual_groups"] == []
+    element, phantom = rows[7002], rows[7007]
+    # 筛选分组各命中自己的职业，不互相命中
+    assert element["job_groups"]["特殊"] == ["元素师"]
+    assert element["special_names"] == ["元素师"], element["special_names"]
+    assert element["dual_groups"] == []
+    assert phantom["job_groups"]["特殊"] == ["通灵师", "幻元师"]   # 分组名顺序按分组定义表
+    assert phantom["special_names"] == ["幻元师", "神通灵师"], phantom["special_names"]
+    assert phantom["dual_groups"] == ["幻元通灵"]
+    # 按分组名筛选也互不命中（其余精灵用桩图鉴里已有的，只断言这两只的归属）
+    phantom_hits = {p["race_id"] for p in _catalog(_Sim(src), {"special": "幻元师"})["pets"]}
+    element_hits = {p["race_id"] for p in _catalog(_Sim(src), {"special": "元素师"})["pets"]}
+    assert 7007 in phantom_hits and 7002 not in phantom_hits
+    assert 7002 in element_hits and 7007 not in element_hits
+    assert 7007 in {p["race_id"] for p in _catalog(_Sim(src), {"dual": "幻元通灵"})["pets"]}
+    assert 7007 not in {p["race_id"] for p in _catalog(_Sim(src), {"dual": "元素通灵"})["pets"]}
 
 
 def test_图鉴条目的职业官方名与显示名分开():

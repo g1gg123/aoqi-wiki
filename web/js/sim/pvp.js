@@ -3,7 +3,7 @@
 // P01：这些设置都存在 side 里（affix / scene_plugins_off / scene_plugins_add / extras / pvp），随阵容存档与 localStorage 保留。
 import { api } from "../api.js";
 import { el, fill, fmt, shortName, showError } from "../util.js";
-import { AFFIXES } from "./consts.js";
+import { AFFIXES, ELEMENTS } from "./consts.js";
 import { normalizeSide, setInstanceChoice, togglePlugin, unknownPlugins, unitList } from "./side.js";
 import { getState, setSide, sideOf } from "./store.js";
 import { openModal } from "./unit.js";
@@ -13,6 +13,16 @@ import { loadCatalog } from "./library.js";
 const pluginLabel = (p) => (p && p.name ? p.name + "（" + p.id + "）" : (p ? p.id : ""));
 const pluginTitle = (p) => (p && p.effect ? p.effect : "");
 const pluginText = (p, id) => (p ? pluginLabel(p) : id + "（插件库里没有）");
+
+// 对手幻元技摘要（后端按 `cf.tsd` 的 type 2 段解析出的 `extra.self_element`）。
+// 只显示后端给的事实；拿不到精灵名时不猜，返回 null 由 `el` 滤掉。
+function selfElementLine(opponent) {
+  const info = (opponent.extra || {}).self_element;
+  if (!info) return null;
+  const element = ELEMENTS[String(info.element)] || ("属性 " + info.element);
+  return el("div", { class: "muted" }, "幻元：" + element + "　技能 " + info.skill_id
+    + "　下标 " + info.index + "　精灵实例 " + info.instance_id);
+}
 
 // 面板内的只读数据缓存（跨重绘复用，避免每次交互都重新拉一遍）
 const cache = { scenes: null, plugins: {}, roster: null, catalog: null, preview: new Map() };
@@ -272,6 +282,8 @@ export function openOpponentImport(onDone) {
         const opps = (await api.opponents(select.value, port.value)).opponents;
         listBox.replaceChildren(...opps.map((o) => el("div", { class: "sim-card" },
           el("div", {}, el("b", {}, o.name || "（无名）"), "　UID " + o.uid + (o.warnings.length ? "　警告 " + o.warnings.length + " 条" : "")),
+          // 对手幻元技摘要（`cf.tsd` 的幻元技段）：显示成「幻元：神草（技能 507560）」
+          selfElementLine(o),
           renderGrid(1, normalizeSide({ formation: o.formation }), { size: "small", names: Object.assign({}, names, o.names || {}) }),
           el("button", { onclick: () => {
             setSide(1, normalizeSide({ formation: o.formation, affix: (o.extra || {}).affix || 0,

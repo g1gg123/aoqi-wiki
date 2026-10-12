@@ -24,7 +24,8 @@ from .initial import (COMPANION_NAMES, companion_hp_rate, hero_bonus, initial_st
 
 KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate", "battleconfig",
         "petbadgeservice", "astrolabeservice", "stargodservice", "sacredequipmentservice",
-        "petdataservice", "idealpetservice", "configureformation", "arenav3service")
+        "petdataservice", "idealpetservice", "configureformation", "formationservice",
+        "arenav3service")
 PETDATA_XML = "mmo.pet.dataservice.PetDataService__xmlClass"
 _LOG = logging.getLogger(__name__)
 
@@ -131,6 +132,10 @@ def load_sources(files, provenance=None):
     almighty_notes = []
     almighty = _optional_table(files, "battleconfig", extract_almighty,
                               "龙尊专属技能表 AlmightyConfigXML", almighty_notes)
+    transform_notes = []
+    from .transform import load_transform_skills
+    # 用**既有**的 `class_constants` 取 `TransformSkillConfig.DATA`（规格 2026-10-12 第 2 节）
+    transform_skills = load_transform_skills(files, transform_notes, constants=class_constants)
     tables = [
         provenance_mod.table_record("PetDictionaryDataItem", "已提取",
                                     resource_key="petdictionarydata+petdictionarydataupdate",
@@ -163,6 +168,11 @@ def load_sources(files, provenance=None):
                     else "未读取", symbol="mmo.battleconfig.data.AlmightyConfigXML__xmlClass",
                     resource_key="battleconfig", rows=(almighty_notes[0].get("rows") if almighty_notes else None),
                     note=(almighty_notes[0].get("reason") if almighty_notes else None)))
+    tables.append(provenance_mod.table_record("TransformSkillConfig", transform_notes[0]["status"] if transform_notes
+                    else "未读取", symbol="TransformSkillConfig",
+                    resource_key="formationservice",
+                    rows=(transform_notes[0].get("rows") if transform_notes else None),
+                    note=(transform_notes[0].get("reason") if transform_notes else None)))
     if provenance is not None:
         snapshot = dict(provenance)
         snapshot["tables"] = list(snapshot.get("tables") or []) + tables
@@ -182,6 +192,9 @@ def load_sources(files, provenance=None):
         # 官方携带关系（CarryConfigXML，规格 2026-10-09 第三节）；缺表时为 None（表示「无法确认」）
         "carry": carry_from_rows(carry_rows, dictionary_by_id),
         "almighty": almighty,
+        # 官方转换技配置（TransformSkillConfig，规格 2026-10-12 第 2 节）：
+        # {技能号: {id, name, desc, type, effects, attributes}}；缺表时为 None（不得回退写死的表）
+        "transform_skills": transform_skills,
         # 召唤契约表 SummonConfig.POWER_COEFFS（{summoners: {主人本体: {契约本体: 系数}}}）
         "summon_coeffs": summon_atlas,
         "restraint": extract_restraint(files["battleconfig"]),

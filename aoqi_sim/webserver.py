@@ -389,6 +389,7 @@ def _catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod):
     显示名（按 `jobs.display_job_name` 逐个编号映射，例如 19/20 显示「元素师」），精灵库副标题用它。
     """
     from . import jobs
+    from .transform import self_element_skill_no
     pet = dictionary.get(str(race)) or {}
     name = pet.get("orgName") or pet.get("name") or ""
     info = jobs.pet_jobs(pet.get("job"), job_types)
@@ -404,6 +405,8 @@ def _catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod):
              "is_whiteboard": race == WHITEBOARD_RACE,
              "psychic_skill": _skill_no(pet, "psychicsSkillNo"),
              "hero_skill": _skill_no(pet, "heroSkillNo"),
+             # 幻元技技能号（图鉴 transformSkillNo，皮肤自己的记录优先、再看本体）；没有则 None
+             "self_element_skill": self_element_skill_no(src, race),
              "job_codes": info["codes"], "job_groups": info["groups"], "attack": info["attack"],
              "base_job": shown["base"], "base_job_known": shown["base"] is not None,
              "job_names": info["names"],
@@ -835,8 +838,15 @@ def _granter_slots(src, entries, sid, dictionary):
 
 
 def _element_skills(sim):
-    """元能技与赋能技选项；modeled=false 表示只建模了一部分。"""
+    """元能技、赋能技与**幻元技**选项；modeled=false 表示只建模了一部分。
+
+    `self_skills` 是官方 `TransformSkillConfig` 里类型 2（幻元技）的条目：`attributes` 的下标就是
+    阵型代码 / 对手 `tsd` 里的 `i`，`name` 用 `jobs.ELEMENT_NAMES`；`holders` 是持有它的本体 raceId
+    （皮肤归本体）。前端按这一份判定与候选，**不写死技能号与属性表**（规格 2026-10-12 第 3.3 节）。
+    """
+    from . import jobs
     from .inputs import ELEMENT_EMPOWERMENT_SKILLS, ELEMENT_SKILLS
+    from .transform import self_element_holders
     src = sim.src()
     skills = src.get("skills") or {}
     out = []
@@ -845,7 +855,18 @@ def _element_skills(sim):
         item = skills.get(str(sid)) or {}
         modeled = (sid in ELEMENT_SKILLS and not skill.get("unmodeled")) or sid in ELEMENT_EMPOWERMENT_SKILLS
         out.append({"id": sid, "name": item.get("name") or skill.get("name") or "未知", "modeled": bool(modeled)})
-    return {"skills": out}
+    holders = self_element_holders(src)
+    self_skills = []
+    for skill_id, item in (src.get("transform_skills") or {}).items():
+        if not isinstance(item, dict) or item.get("type") != 2:
+            continue
+        number = item.get("id")
+        attributes = [{"index": index, "element": str(element), "name": jobs.element_name(element)}
+                      for index, element in enumerate(item.get("attributes") or [])]
+        self_skills.append({"id": number, "name": item.get("name") or "未知",
+                            "attributes": attributes, "holders": list(holders.get(number) or [])})
+    self_skills.sort(key=lambda row: row["id"] if isinstance(row["id"], int) else 0)
+    return {"skills": out, "self_skills": self_skills}
 
 
 def _summoners(sim, src):

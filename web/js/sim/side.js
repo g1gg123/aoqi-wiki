@@ -645,7 +645,7 @@ export function setLink(side, ownerSlot, race, kind, linkSlot, opts) {
   return s;
 }
 
-// ---------------------------------------------------------------- 英雄技/通灵技/元能技
+// ---------------------------------------------------------------- 英雄技/通灵技/元能技/幻元技
 
 function setSc(side, key, value) {
   const s = clone(side);
@@ -656,22 +656,83 @@ function setSc(side, key, value) {
 
 export const setHero = (side, id) => setSc(side, "h", id ? { i: Number(id) } : null);
 export const setPsychic = (side, id) => setSc(side, "p", id ? { i: Number(id) } : null);
-export function setElementSkill(side, skillId, targetSlot) {
-  if (!skillId) return setSc(side, "ts", null);
-  return setSc(side, "ts", { s: [{ s: [{ p: Number(targetSlot), i: 0 }], i: Number(skillId) }] });
+
+// `sc.ts.s` 的**两条**条目（规格 2026-10-12 第 4 节）：
+//   第 1 条 = 元素技/赋能技（`s[0].p` 是目标格、`s[0].i` 是效果下标），第 2 条 = 幻元技
+//   （`s[0].p` 是**施放者格**、`s[0].i` 是所选属性下标）。两者都是 `{i: 技能号, s: [{p, i}]}`，
+//   所以只能按**后端给的幻元技技能号集合**区分类型，前端不写死编号、也不按段的位置猜。
+function transformSegs(side) {
+  const sc = (side.formation || {}).sc;
+  const ts = sc && sc.ts;
+  return ts && Array.isArray(ts.s) ? ts.s : [];
 }
-export function setElementSkillTarget(side, targetSlot) {
-  const cur = elementSkillOf(side);
+
+function selfIdsSet(selfSkillIds) {
+  if (selfSkillIds instanceof Set) return selfSkillIds;
+  return new Set((selfSkillIds || []).map(Number));
+}
+
+function isSelfElementSeg(seg, ids) {
+  return isPlain(seg) && ids.has(Number(seg.i));
+}
+
+// 写回 `ts.s`：空数组时删掉 ts（与客户端「没有转换技就不写这一项」一致）
+function writeTransformSegs(side, segs) {
+  const s = clone(side);
+  if (!isPlain(s.formation)) s.formation = {};
+  if (!isPlain(s.formation.sc)) s.formation.sc = {};
+  if (segs.length) s.formation.sc.ts = { s: segs };
+  else delete s.formation.sc.ts;
+  return s;
+}
+
+// 元素技/赋能技条目（只有一条；`setElementSkill` 只替换这一条，保留幻元技条目）
+export function setElementSkill(side, skillId, targetSlot, selfSkillIds) {
+  const ids = selfIdsSet(selfSkillIds);
+  const rest = transformSegs(side).filter((seg) => isSelfElementSeg(seg, ids));
+  const element = skillId
+    ? [{ s: [{ p: Number(targetSlot), i: 0 }], i: Number(skillId) }]
+    : [];
+  return writeTransformSegs(side, element.concat(rest));
+}
+
+// 幻元技条目（同一阵只能有一条：客户端 `_selfTransformSkillInfo` 只有一个）
+export function setSelfElementSkill(side, skillId, casterSlot, index, selfSkillIds) {
+  const ids = selfIdsSet(selfSkillIds);
+  const rest = transformSegs(side).filter((seg) => !isSelfElementSeg(seg, ids));
+  const idx = Number(index);
+  const self = skillId
+    ? [{ s: [{ p: Number(casterSlot), i: Number.isInteger(idx) ? idx : 0 }], i: Number(skillId) }]
+    : [];
+  return writeTransformSegs(side, rest.concat(self));
+}
+
+export function setElementSkillTarget(side, targetSlot, selfSkillIds) {
+  const cur = elementSkillOf(side, selfSkillIds);
   if (!cur || !cur.skillId) return clone(side);
-  return setElementSkill(side, cur.skillId, targetSlot);
+  return setElementSkill(side, cur.skillId, targetSlot, selfSkillIds);
+}
+
+export function setSelfElementIndex(side, index, selfSkillIds) {
+  const cur = selfElementSkillOf(side, selfSkillIds);
+  if (!cur || !cur.skillId) return clone(side);
+  return setSelfElementSkill(side, cur.skillId, cur.casterSlot, index, selfSkillIds);
 }
 
 export const heroOf = (side) => ((side.formation.sc || {}).h || {}).i || null;
 export const psychicOf = (side) => ((side.formation.sc || {}).p || {}).i || null;
-export function elementSkillOf(side) {
-  const first = (((side.formation.sc || {}).ts || {}).s || [])[0];
-  if (!first) return null;
-  return { skillId: first.i, targetSlot: ((first.s || [])[0] || {}).p };
+export function elementSkillOf(side, selfSkillIds) {
+  const ids = selfIdsSet(selfSkillIds);
+  const seg = transformSegs(side).find((x) => !isSelfElementSeg(x, ids));
+  if (!seg) return null;
+  return { skillId: seg.i, targetSlot: ((seg.s || [])[0] || {}).p };
+}
+export function selfElementSkillOf(side, selfSkillIds) {
+  const ids = selfIdsSet(selfSkillIds);
+  const seg = transformSegs(side).find((x) => isSelfElementSeg(x, ids));
+  if (!seg) return null;
+  const first = (seg.s || [])[0] || {};
+  return { skillId: seg.i, casterSlot: first.p, index: first.i };
 }
 
 // ---------------------------------------------------------------- extras 与插件

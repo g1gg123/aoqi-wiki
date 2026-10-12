@@ -12,7 +12,8 @@ from aoqi_sim.jobs import (BASE_GROUP, DUAL_GROUP, FALLBACK_JOB_NAMES, SPECIAL_G
 
 # 官方 JobTypeConfigXML 的实测内容（编号 → 名称、十位 type）：21/31 神速、22/32 神攻、23/33 神平衡、
 # 24/34 神盾、26/36 神召唤师、28/38 神通灵师、29/39 超级英雄、40 天觉者、17/18 赋能师、
-# 19/20 五行师（游戏界面叫元素师，显示层映射见 test_五行师在显示层叫元素师官方名不变）
+# 19/20 五行师（游戏界面叫元素师，显示层映射见 test_五行师在显示层叫元素师官方名不变）、
+# 42/43 幻元师（**与元素师是不同职业**，规格 2026-10-12 第 0.1 节）
 JOB_TYPES = {
     "21": {"nm": "物理神速", "type": "3"}, "31": {"nm": "魔法神速", "type": "4"},
     "22": {"nm": "物理神攻", "type": "3"}, "32": {"nm": "魔法神攻", "type": "4"},
@@ -21,9 +22,10 @@ JOB_TYPES = {
     "26": {"nm": "物理神召唤师", "type": "3"}, "36": {"nm": "魔法神召唤师", "type": "4"},
     "28": {"nm": "物理神通灵师", "type": "3"}, "38": {"nm": "魔法神通灵师", "type": "4"},
     "29": {"nm": "物理超级英雄", "type": "3"}, "39": {"nm": "魔法超级英雄", "type": "4"},
-    "40": {"nm": "物理天觉者", "type": "3"},
+    "40": {"nm": "物理天觉者", "type": "3"}, "41": {"nm": "魔法天觉者", "type": "4"},
     "17": {"nm": "物理赋能师", "type": "3"}, "18": {"nm": "魔法赋能师", "type": "4"},
     "19": {"nm": "物理五行师", "type": "3"}, "20": {"nm": "魔法五行师", "type": "4"},
+    "42": {"nm": "物理幻元师", "type": "3"}, "43": {"nm": "魔法幻元师", "type": "4"},
     "16": {"nm": "神职BOSS", "type": "3"},
 }
 
@@ -39,6 +41,7 @@ JOB_TYPES = {
     (40, "物理天觉者", "物"),
     (17, "物理赋能师", "物"), (18, "魔法赋能师", "魔"),
     (19, "物理五行师", "物"), (20, "魔法五行师", "魔"),
+    (42, "物理幻元师", "物"), (43, "魔法幻元师", "魔"),
 ])
 def test_官方编号的名称与物魔类型(code, name, attack):
     """V10：职业名称与攻击类型只能来自官方表，编号表不能各自维护。"""
@@ -55,10 +58,11 @@ def test_官方编号的名称与物魔类型(code, name, attack):
     (24, "基础", "神盾"), (34, "基础", "神盾"),
     (17, "特殊", "赋能师"), (18, "特殊", "赋能师"),
     (19, "特殊", "元素师"), (20, "特殊", "元素师"),
-    (19, "特殊", "幻元师"), (26, "特殊", "神召唤师"), (36, "特殊", "神召唤师"),
+    (42, "特殊", "幻元师"), (43, "特殊", "幻元师"),
+    (26, "特殊", "神召唤师"), (36, "特殊", "神召唤师"),
     (28, "特殊", "通灵师"), (38, "特殊", "通灵师"),
     (29, "特殊", "超级英雄"), (39, "特殊", "超级英雄"),
-    (40, "特殊", "天觉者"),
+    (40, "特殊", "天觉者"), (41, "特殊", "天觉者"),
 ])
 def test_官方编号命中的分组(code, kind, key):
     info = pet_jobs(str(code), JOB_TYPES)
@@ -81,14 +85,17 @@ def test_三组选项的编号与去物魔前缀():
     base = {x["key"]: x["codes"] for x in profession_options(JOB_TYPES) if x["kind"] == "基础"}
     assert base == {"神速": [21, 31], "神攻": [22, 32], "神平衡": [23, 33], "神盾": [24, 34]}
     special = {x["key"]: x["codes"] for x in profession_options(JOB_TYPES) if x["kind"] == "特殊"}
-    assert special["赋能师"] == [17, 18] and special["元素师"] == [19, 20] and special["幻元师"] == [19, 20]
-    assert special["天觉者"] == [40] and special["超级英雄"] == [29, 39]
+    # 19/20 元素师（官方表名五行师）与 42/43 幻元师是**不同职业**，各自只有自己的编号
+    assert special["赋能师"] == [17, 18] and special["元素师"] == [19, 20]
+    assert special["幻元师"] == [42, 43]
+    assert special["天觉者"] == [40, 41] and special["超级英雄"] == [29, 39]
 
 
 def test_双职组必须同时具备两种特殊职业成分():
     """V10：双职组按两种特殊职业组成匹配；只有元素师的精灵不能命中「元素英雄」。"""
     only_element = pet_jobs("19", JOB_TYPES)
-    assert only_element["groups"]["特殊"] == ["元素师", "幻元师"]
+    # 19/20 只命中「元素师」（旧口径把 19/20 也算成幻元师，已按规格 2026-10-12 第 1 节更正）
+    assert only_element["groups"]["特殊"] == ["元素师"]
     assert only_element["groups"]["双职"] == []
     assert match_filter(only_element, dual=("元素英雄",)) is False
 
@@ -100,6 +107,34 @@ def test_双职组必须同时具备两种特殊职业成分():
     assert "元素召唤" in pet_jobs("19-26", JOB_TYPES)["groups"]["双职"]
     assert "赋能通灵" in pet_jobs("38-18", JOB_TYPES)["groups"]["双职"]
     assert "元素通灵" in pet_jobs("28-20", JOB_TYPES)["groups"]["双职"]
+
+
+def test_幻元师与元素师是不同职业筛选互不命中():
+    """规格 2026-10-12 第 1 节：图鉴实例的元素通灵写 20,38-33、幻元通灵写 42,28-23/43,38-33。
+
+    筛选「幻元师」只命中 42/43，「元素师」只命中 19/20，二者不互相命中；双职同理。
+    """
+    element_psychic = pet_jobs("20,38-33", JOB_TYPES)      # 元素通灵（154 条的真实写法）
+    phantom_psychic = pet_jobs("42,28-23", JOB_TYPES)      # 幻元通灵（灵初昆吾 7552/7560）
+    phantom_psychic_mage = pet_jobs("43,38-33", JOB_TYPES)  # 幻元通灵（灵初诺雅 7447/7471）
+    phantom_only = pet_jobs("43-31", JOB_TYPES)            # 单幻元（灵初亚咪 7390、137394）
+
+    assert match_filter(phantom_only, special=("幻元师",)) is True
+    assert match_filter(phantom_psychic, special=("幻元师",)) is True
+    assert match_filter(element_psychic, special=("幻元师",)) is False
+    assert match_filter(element_psychic, special=("元素师",)) is True
+    assert match_filter(phantom_only, special=("元素师",)) is False
+    assert match_filter(phantom_psychic, special=("元素师",)) is False
+
+    assert match_filter(phantom_psychic, dual=("幻元通灵",)) is True
+    assert match_filter(phantom_psychic_mage, dual=("幻元通灵",)) is True
+    assert match_filter(element_psychic, dual=("幻元通灵",)) is False
+    assert match_filter(element_psychic, dual=("元素通灵",)) is True
+    assert match_filter(phantom_psychic, dual=("元素通灵",)) is False
+    assert match_filter(phantom_only, dual=("幻元通灵",)) is False
+    # 假「幻元通灵」（元素通灵 + 通灵师）不能被算成幻元通灵
+    assert match_filter(pet_jobs("19,38", JOB_TYPES), dual=("幻元通灵",)) is False
+    assert match_filter(pet_jobs("19,38", JOB_TYPES), dual=("元素通灵",)) is True
 
 
 def test_同组取或跨组取且空组不限制():
@@ -138,9 +173,12 @@ def test_未知编号保留未知职业不能猜名称():
     assert info["unknown"] == [99] and "32" not in [str(x) for x in info["unknown"]]
     assert "未知职业 99" in info["names"] and "魔法神攻" in info["names"]
     assert info["base"] == "神攻"                          # 未知编号不阻断基础职业识别
-    # 没有官方表时用兜底名称，仍不得编造编号
-    assert job_name(21) == "物理神速" and job_name(43) == "未知职业 43"
-    assert is_known_code(43, JOB_TYPES) is False and job_name(43, JOB_TYPES) == "未知职业 43"
+    # 没有官方表时用兜底名称，仍不得编造编号（42/43 已补进兜底表，见规格 2026-10-12 第 1 节）
+    assert job_name(21) == "物理神速" and job_name(42) == "物理幻元师"
+    assert job_name(43) == "魔法幻元师" and job_name(41) == "魔法天觉者"
+    assert job_name(44) == "未知职业 44"
+    assert is_known_code(43, JOB_TYPES) is True and job_name(43, JOB_TYPES) == "魔法幻元师"
+    assert is_known_code(44, JOB_TYPES) is False and job_name(44, JOB_TYPES) == "未知职业 44"
 
 
 def test_职业表存在时优先于兜底名称():
