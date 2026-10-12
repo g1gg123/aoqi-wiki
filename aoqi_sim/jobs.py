@@ -170,6 +170,66 @@ def is_known_code(code, job_types=None):
     return code in FALLBACK_JOB_NAMES or code % 10 in _BASE_NAMES
 
 
+# ---------------------------------------------------------------- 布阵格显示（规格 §3.2）
+#
+# 显示层只做两件事：把编号翻成官方名称、把同一职业的物魔两版/别名合并成一项。
+# **不复用 `groups`**：`groups` 是筛选分组，`元素师` 与 `幻元师` 都写 (19, 20)（同一批编号），
+# 直接把分组名当职业名会凭空多出一个职业，也就是规格禁止的「虚构双职」。
+
+# 神属性名称：与 `aoqi_sim/psychic.py::ELEMENTS` 同一份官方编号（21–28，含神幻 28）
+ELEMENT_NAMES = {"21": "神草", "22": "神水", "23": "神火", "24": "神暗",
+                 "25": "神光", "26": "神灵", "27": "神无极", "28": "神幻"}
+
+
+def element_name(value):
+    """属性编号 → 中文全称；空值或未知编号返回 None（显示层写「未知」，不猜）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return ELEMENT_NAMES.get(text) or None
+
+
+def display_job_name(code, job_types=None):
+    """职业编号 → 显示名（官方名称去掉「物理／魔法」前缀）；表里没有时保留「未知职业 N」。"""
+    name = job_name(code, job_types)
+    if name.startswith("未知职业"):
+        return name
+    for prefix in ("物理", "魔法"):
+        if name.startswith(prefix) and len(name) > len(prefix):
+            return name[len(prefix):]
+    return name
+
+
+def display_jobs(job, job_types=None):
+    """图鉴 job 字段 → 布阵格显示用的属性/职业信息（规格 §3.1）。
+
+    - `base`：基础职业中文名（神速／神攻／神平衡／神盾），取不到为 None；
+    - `special`：**全部**特殊职业，按编号逐一取官方名称，再按显示名去重
+      （物魔两版、以及 `元素师/幻元师` 这类同编号别名只留一项）；
+    - `dual`：双职组合名，只作补充标签，不替代 `special` 里的各项；
+    - `known`：job 字段是否存在且能解析出编号（缺失/无法解析时显示层写「未知」）。
+    """
+    codes = [c for c in job_codes(job) if c > 0]
+    known = bool(job is not None and str(job).strip() not in ("", "-")) and bool(codes) \
+        and all(is_known_code(code, job_types) for code in codes)
+    special, seen = [], set()
+    for code in codes:
+        if code in (21, 31, 22, 32, 23, 33, 24, 34):     # 仅真实基础编号，42/43 等不能按个位排除
+            continue
+        name = display_job_name(code, job_types)
+        if name in seen:
+            continue
+        seen.add(name)
+        special.append({"code": code, "name": name})
+    info = pet_jobs(job, job_types)
+    display_base = next((_BASE_NAMES[c % 10] for c in codes
+                         if c in (21, 31, 22, 32, 23, 33, 24, 34)), None)
+    return {"codes": codes, "base": display_base, "attack": info["attack"],
+            "special": special, "special_names": [x["name"] for x in special],
+            "dual": list(info["groups"]["双职"]), "unknown": list(info["unknown"]),
+            "known": known}
+
+
 def _attack_of(codes, job_types=None):
     for code in codes:
         kind = attack_kind(code, job_types)

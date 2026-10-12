@@ -378,22 +378,79 @@ def _roster_powers(sim):
     return out or None
 
 
+def _catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod):
+    """图鉴一条记录 → 布阵格与精灵库共用的显示元信息（保持旧字段兼容，只做新增）。
+
+    `element` 是属性编号（旧字段）；`element_name` / `element_known` 是布阵格要显示的中文全称与
+    「是否认得」；职业同时给旧字段（`job_codes` / `job_groups` / `base_job` / `attack`）与显示口径
+    `special_jobs`（**全部**特殊职业，按官方名称去重别名）、`dual_groups`（双职只作补充标签）。
+    """
+    from . import jobs
+    pet = dictionary.get(str(race)) or {}
+    name = pet.get("orgName") or pet.get("name") or ""
+    info = jobs.pet_jobs(pet.get("job"), job_types)
+    shown = jobs.display_jobs(pet.get("job"), job_types)
+    base = int(pet.get("groupRaceId") or 0) or race
+    element = pet.get("attributes")
+    cfg = src.get("cfg")
+    entry = {"race_id": race, "base_race_id": base, "name": name,
+             "element": element, "element_name": jobs.element_name(element),
+             "element_known": jobs.element_name(element) is not None,
+             "job": pet.get("job"), "sex": pet.get("sex"),
+             "has_template5": template_key(race, dictionary) in configs,
+             "is_whiteboard": race == WHITEBOARD_RACE,
+             "psychic_skill": _skill_no(pet, "psychicsSkillNo"),
+             "hero_skill": _skill_no(pet, "heroSkillNo"),
+             "job_codes": info["codes"], "job_groups": info["groups"], "attack": info["attack"],
+             "base_job": shown["base"], "base_job_known": shown["base"] is not None,
+             "job_names": info["names"], "special_jobs": shown["special"],
+             "special_names": shown["special_names"], "dual_groups": shown["dual"],
+             "job_known": shown["known"], "unknown_job_codes": shown["unknown"],
+             "stargod_slot_max_level": _int_of(pet.get("stargodSlotMaxLevel")),
+             "astrolabe_slot_count": len(scheme_mod.astrolabe_slots(src, race, cfg)),
+             "badge_slot_count": len(scheme_mod.badge_slots(src, race, cfg))}
+    if powers and base in powers:
+        entry.update(powers[base])                      # level/power/power_max：只有背包单位有真实值
+    return entry
+
+
 def _catalog(sim, query):
     """图鉴里全部 [灵初] 记录（含白板），按 raceId 升序。
 
     支持 P04 的三组职业多选（`base`/`special`/`dual`）+ 属性（`element`）+ 搜索（`q`）筛选；
     每只精灵带官方职业编号、命中分组、攻击类型与养成槽位数量（完整槽位明细走 /api/progression）。
     背包导出可读时合并真实等级与战斗力，读不到就不给这几个字段（前端显示未知）。
+
+    `race=1,2,3` 时按指定 raceId 精确返回（**不限于 [灵初]**）：布阵格要显示皮肤、PVP 对手这类
+    不在灵初列表里的单位，前端用它按实际 race 取属性/职业/名称，拿不到才是「未知」。
     """
     from . import jobs
     from . import scheme as scheme_mod
     src = sim.src()
+    raw_races = str(query.get("race") or "").strip()
+    if raw_races:
+        try:
+            wanted = [int(x) for x in raw_races.split(",") if x.strip()]
+        except ValueError:
+            raise WebDataError("race 应为逗号分隔的 raceId 整数：%s" % raw_races)
+        dictionary = src.get("dictionary") or {}
+        missing = [r for r in wanted if str(r) not in dictionary]
+        if missing and len(missing) == len(set(wanted)):
+            raise NotFound("图鉴里没有 raceId %s" % "、".join(str(x) for x in missing))
+        configs = (src.get("ideals") or {}).get("PET_CONFIGS") or {}
+        powers = _roster_powers(sim)
+        found = [race for race in sorted(set(wanted)) if str(race) in dictionary]
+        pets = [_catalog_row(src, race, powers, src.get("job_types"), configs, dictionary, scheme_mod)
+                for race in found]
+        # 批量取时个别 race 不存在不算整体失败：如实列出 `missing`，界面显示「缺少图鉴资料」
+        return {"pets": pets, "groups": jobs.profession_options(src.get("job_types")),
+                "filter": {"race": sorted(set(wanted))}, "requested": sorted(set(wanted)),
+                "missing": sorted(set(missing))}
     try:
         condition = jobs.parse_filter(_flat_query(query))
     except ValueError as e:
         raise WebDataError(str(e))                      # 未知分组名 → 400 中文错误
     job_types = src.get("job_types")
-    cfg = src.get("cfg")
     configs = (src.get("ideals") or {}).get("PET_CONFIGS") or {}
     dictionary = src.get("dictionary") or {}
     elements = set(condition["element"]) if condition["element"] else None
@@ -409,21 +466,7 @@ def _catalog(sim, query):
                                  dual=condition["dual"], elements=elements, element=pet.get("attributes"),
                                  text=condition["text"], name=name):
             continue
-        base = int(pet.get("groupRaceId") or 0) or race
-        entry = {"race_id": race, "base_race_id": base, "name": name,
-                 "element": pet.get("attributes"), "job": pet.get("job"), "sex": pet.get("sex"),
-                 "has_template5": template_key(race, dictionary) in configs,
-                 "is_whiteboard": race == WHITEBOARD_RACE,
-                 "psychic_skill": _skill_no(pet, "psychicsSkillNo"),
-                 "hero_skill": _skill_no(pet, "heroSkillNo"),
-                 "job_codes": info["codes"], "job_groups": info["groups"], "attack": info["attack"],
-                 "base_job": info["base"],
-                 "stargod_slot_max_level": _int_of(pet.get("stargodSlotMaxLevel")),
-                 "astrolabe_slot_count": len(scheme_mod.astrolabe_slots(src, race, cfg)),
-                 "badge_slot_count": len(scheme_mod.badge_slots(src, race, cfg))}
-        if powers and base in powers:
-            entry.update(powers[base])                  # level/power/power_max：只有背包单位有真实值
-        pets.append(entry)
+        pets.append(_catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod))
     pets.sort(key=lambda p: p["race_id"])
     return {"pets": pets, "groups": jobs.profession_options(job_types),
             "filter": {"base": condition["base"], "special": condition["special"],
@@ -614,6 +657,10 @@ def _progression(sim, race):
                       "astrolabe": [x.get("kind") for x in slot_details["astrolabe"]],
                       "badge": len(slot_details["badge"])},
             "slot_details": slot_details,
+            # 星灵三颗上限（用户 2026-10-11 确认）：每个位置的**实际许可**编号与可编辑性，
+            # 前端候选按它过滤，不再「全条目下拉再靠后端拒绝」。
+            "astrolabe_limit": scheme_mod.ASTROLABE_STAR_LIMIT,
+            "astrolabe_positions": scheme_mod.astrolabe_allowed(src, race_id, cfg),
             "entries": entries,
             "presets": _presets_with_scheme(src, race_id, cfg),
             "unmodeled": unmodeled,
@@ -1013,9 +1060,14 @@ def _equipment(src, codes, catalog_items, unknown):
     for item in decode("astrolabe", decode_astrolabe, codes.get("astrolabe")):
         conf = astrolabe_cfg.get(item["id"]) or astrolabe_cfg.get(str(item["id"])) or {}
         kind = item.get("kind") or conf.get("kind") or "星灵"
+        # 位置索引按编码里的**原始段号**（空段不前移）；基座（核心/连结）不占三颗名额
         entry = {"id": item["id"], "name": item.get("name") or conf.get("name") or "",
                  "position": ASTROLABE_POSITIONS.get(kind, kind), "lit": bool(item.get("lit")),
                  "twinkle": bool(item.get("twinkle")),
+                 "position_index": int(item.get("segment") or 1) - 1,
+                 "counted": kind not in ("核心", "连结"),
+                 "exclusive": bool(conf.get("exclusive")) if conf.get("exclusive") is not None
+                 else (kind == "专属星灵"),
                  "effect": item.get("effect") or conf.get("basic") or ""}
         mark(entry, "星灵:%s" % entry["name"])
         out["astrolabe"].append(entry)
@@ -1101,12 +1153,14 @@ def _preview_scheme(src, race_id, query, extras_item):
         else:
             base = scheme_mod.normalize_scheme(progression)
     merged = _merge_scheme(base, schemes[index])
-    errors = scheme_mod.validate_scheme(merged, src, race_id, cfg)
-    if errors:
-        raise LineupError("养成方案不合法", errors)
+    # 先把**生效方案**写回 extras 再校验：方案不合法时（超限草稿等）调用方仍能拿到这一份真实装备，
+    # 界面据此显示「已装备 X/3，超过上限」并逐颗卸下，不回退成基础来源
     schemes[index] = merged
     extras_item["schemes"] = schemes
     extras_item["scheme"] = index
+    errors = scheme_mod.validate_scheme(merged, src, race_id, cfg)
+    if errors:
+        raise LineupError("养成方案不合法", errors)
     return merged, any(merged.get(key) is not None for key in SCHEME_SOURCES)
 
 
@@ -1299,6 +1353,83 @@ def _opponent_of(sim, payload, query=None):
     return found.get(uid)
 
 
+def _draft_quota(src, race_id, base_codes, item, cfg):
+    """按「基础来源编码 → 当前方案的 astrolabe 替换」算**最终生效**的星灵名额（草稿判定用）。"""
+    from . import scheme as scheme_mod
+    item = item if isinstance(item, dict) else {}
+    schemes = scheme_mod.normalize_schemes(item.get("schemes"))
+    index = scheme_mod.active_index(item)
+    scheme = schemes[index] if 0 <= index < len(schemes) else scheme_mod.normalize_scheme(None)
+    codes = dict(base_codes or {})
+    if scheme.get("astrolabe") is not None:
+        codes = scheme_mod.scheme_codes(scheme, codes)
+    return scheme_mod.astrolabe_quota_from_code(codes.get("astrolabe"), src, race_id, cfg)
+
+
+def _quota_draft_response(sim, src, race_id, codes, item, scheme_errors, team, slot, role,
+                          scene, base_race_id, instance_id, warnings, read_only=False):
+    """星灵超过三颗时的**超限草稿**响应（规格 §6.1–§6.4、§6.7）。
+
+    返回 200 但没有有效面板：`valid=false`、`panel/overridden/initial` 全为 None，`errors` 是逐条
+    中文原因，`equipment` / `scheme` / `astrolabe_quota` 仍**完整**给出真实装备与每个位置，
+    供界面显示「已装备 X/3，超过上限」并逐颗卸下。请求不会被静默截断，也不会用旧面板冒充可运行配置。
+    """
+    from . import jobs as jobs_mod
+    from . import progression_catalog
+    from . import scheme as scheme_mod
+    cfg = src.get("cfg")
+    dictionary = src.get("dictionary") or {}
+    plugins = sim.plugins()
+    pet = dictionary.get(str(race_id)) or {}
+    quota = _draft_quota(src, race_id, codes, item, cfg)
+    schemes = scheme_mod.normalize_schemes((item or {}).get("schemes"))
+    index = scheme_mod.active_index(item or {})
+    if 0 <= index < len(schemes):
+        codes = scheme_mod.scheme_codes(schemes[index], dict(codes or {}))
+    errors = []
+    for message in list(scheme_errors or []) + list(quota["errors"]):
+        if message not in errors:
+            errors.append(message)
+    if not errors:
+        errors.append("%s已装备 %d/%d 颗星灵，超过上限，请先卸下到 %d 颗"
+                      % (scheme_mod.ASTROLABE_QUOTA_PREFIX, quota["used"], quota["limit"],
+                         quota["limit"]))
+    unknown = {}
+    catalog_items = progression_catalog.catalog(cfg, plugins)
+    job_info = jobs_mod.pet_jobs(pet.get("job"), src.get("job_types"))
+    shown = jobs_mod.display_jobs(pet.get("job"), src.get("job_types"))
+    element = pet.get("attributes")
+    for field in ("生命", "速度", "开战生命", "战斗力", "极限战斗力", "天赋", "level"):
+        unknown[field] = "配置超限，没有有效面板：先逐颗卸下星灵到 3 颗再预览（核心／连结基座保留）"
+    active_scheme = scheme_mod.scheme_from_codes(src, race_id, codes, cfg, empty_as_unloaded=True)
+    return {"race_id": race_id, "team": team, "slot": slot, "role": role, "scene": scene,
+            "base_race_id": base_race_id, "instance_id": instance_id,
+            "valid": False, "over_limit": bool(quota["over"]), "errors": errors,
+            "panel": None, "overridden": None, "initial": None,
+            "panel_source": "配置超限，仅供查看", "override_sources": {},
+            "unknown_reasons": unknown, "level": None, "power": None, "power_max": None,
+            "talent": None, "gifts": None,
+            "name": pet.get("orgName") or "", "element": element,
+            "element_name": jobs_mod.element_name(element),
+            "job": pet.get("job"), "attack": job_info["attack"], "base_job": shown["base"],
+            "job_codes": job_info["codes"], "job_groups": job_info["groups"],
+            "special_jobs": shown["special"], "special_names": shown["special_names"],
+            "dual_groups": shown["dual"], "job_known": shown["known"], "sex": pet.get("sex"),
+            "equipment": _equipment(src, codes, catalog_items, unknown),
+            "skills": _skills(src, pet, unknown),
+            "plugins": [], "unmodeled": [], "warnings": list(warnings or []),
+            "template_key": template_key(race_id, dictionary),
+            "slots": {"stargod": scheme_mod.stargod_slots(src, race_id, cfg),
+                      "astrolabe": scheme_mod.astrolabe_slots(src, race_id, cfg),
+                      "badge": scheme_mod.badge_slots(src, race_id, cfg)},
+            "astrolabe_positions": scheme_mod.astrolabe_allowed(src, race_id, cfg),
+            "astrolabe_limit": scheme_mod.ASTROLABE_STAR_LIMIT,
+            "astrolabe_quota": quota,
+            "scheme": active_scheme, "scheme_used": None, "scheme_drafts": [],
+            "quota_enforced": True, "read_only": bool(read_only),
+            "carry_kind": None, "book_effects": []}
+
+
 def _unit_preview(sim, query, race, payload=None):
     """单位预览：模板 5／背包面板 + 当前养成方案 + 手工覆盖 + 插件（布阵器与精灵设置页用）。
 
@@ -1347,9 +1478,15 @@ def _unit_preview(sim, query, race, payload=None):
     extras = _preview_extras(_json_arg(query, "extras", "extras"), key, SIDE_NAMES[team])
     item = dict(extras.get(key) or {})
     given_scheme = False
+    scheme_errors = []
     if ("schemes" in item or "scheme" in item or _first(query, "progression")
             or _first(query, "scheme")):
-        _merged, given_scheme = _preview_scheme(src, race_id, query, item)
+        try:
+            _merged, given_scheme = _preview_scheme(src, race_id, query, item)
+        except LineupError as e:
+            # 方案本身不合法：先记下来。星灵超限要能显示成「可修正草稿」，其余错误照旧 400。
+            scheme_errors = list(e.details)
+            given_scheme = True
     if item:
         extras[key] = item
     pet = dictionary.get(str(race_id)) or {}
@@ -1405,6 +1542,28 @@ def _unit_preview(sim, query, race, payload=None):
         if template.get("panel") is None:
             raise NotFound("raceId %s 没有养成模板 5：%s"
                            % (race_id, "；".join(template.get("warnings") or [])))
+    # ---- 星灵三颗上限（用户 2026-10-11 确认的产品规则）：超限一律返回**可修正草稿**（无有效面板），
+    # 不静默截断、不丢基座、不拿旧面板冒充可运行配置（规格 §6.1–§6.4、§6.7）。
+    # 对手抓包单位是只读观察数据（工具里没有编辑入口，也不该改写真实战报数据）：如实计数并标注
+    # `read_only=true`，超限仍然返回无有效面板的草稿，正式模拟也会拒绝。
+    if pvp_unit is not None:
+        pvp_codes = progressions.get(pvp_unit["uid"]) or {}
+        pvp_quota = scheme_mod.astrolabe_quota_from_code(pvp_codes.get("astrolabe"), src, race_id, cfg)
+        if pvp_quota["over"] or pvp_quota.get("unparsed"):
+            return _quota_draft_response(sim, src, race_id, pvp_codes, {}, scheme_errors, team, slot,
+                                         role, scene, base_race_id, used_instance_id,
+                                         warnings + [x for x in pvp_quota["errors"]],
+                                         read_only=is_opponent_preview)
+    elif not is_whiteboard and not is_opponent_preview:
+        # 试用／模板 5：先按「模板编码 → 当前方案替换」算最终星轮编码，超限直接给草稿，
+        # 不去构建面板（也不会走到 side_build 的拒绝上）。
+        base_codes = (template or {}).get("codes") or {}
+        draft = _draft_quota(src, race_id, base_codes, item, cfg)
+        if draft["over"] or draft.get("unparsed"):
+            return _quota_draft_response(sim, src, race_id, base_codes, item, scheme_errors, team, slot,
+                                         role, scene, base_race_id, used_instance_id, warnings)
+    if scheme_errors:
+        raise LineupError("养成方案不合法", scheme_errors)
     if pvp_unit is None:
         side = copy.deepcopy(side_context) if side_context is not None else {
             "formation": {"ps": [{"p": slot, "r": race_id}]}, "extras": {}, "affix": 0,
@@ -1496,6 +1655,7 @@ def _unit_preview(sim, query, race, payload=None):
             else:
                 unknown[field] = "背包导出（output/roster.json）里没有该精灵的真实%s" % label
     job_info = jobs_mod.pet_jobs(pet.get("job"), src.get("job_types"))
+    shown_jobs = jobs_mod.display_jobs(pet.get("job"), src.get("job_types"))
     gifts = codes.get("gifts") or None
     if gifts is None:
         unknown["talent"] = "养成编码里没有天赋档位（只有模板 5 的编码带 gifts；白板没有模板）"
@@ -1522,8 +1682,21 @@ def _unit_preview(sim, query, race, payload=None):
               "power_max": (roster_power or {}).get("power_max"),
               "talent": gifts, "gifts": gifts,
               "name": pet.get("orgName") or "", "element": pet.get("attributes"),
-              "job": pet.get("job"), "attack": job_info["attack"], "base_job": job_info["base"],
-              "job_codes": job_info["codes"], "job_groups": job_info["groups"], "sex": pet.get("sex"),
+              "element_name": jobs_mod.element_name(pet.get("attributes")),
+              "job": pet.get("job"), "attack": job_info["attack"], "base_job": shown_jobs["base"],
+              "job_codes": job_info["codes"], "job_groups": job_info["groups"],
+              "special_jobs": shown_jobs["special"], "special_names": shown_jobs["special_names"],
+              "dual_groups": shown_jobs["dual"], "job_known": shown_jobs["known"],
+              "sex": pet.get("sex"),
+              # 星灵三颗上限的当前状态（装备一览与星轮编辑器共用同一份计数）
+              "astrolabe_limit": scheme_mod.ASTROLABE_STAR_LIMIT,
+              "astrolabe_quota": scheme_mod.astrolabe_quota_from_code(
+                  (codes or {}).get("astrolabe"), src, race_id, cfg),
+              "astrolabe_positions": scheme_mod.astrolabe_allowed(src, race_id, cfg),
+              "valid": True, "quota_enforced": True,
+              "read_only": bool(is_opponent_preview), "errors": [],
+              # 未启用方案里的问题只作草稿诊断（可以保留修正，但不能切换成有效配置）
+              "scheme_drafts": list(unit_info.get("scheme_drafts") or []),
               "equipment": _equipment(src, codes, catalog_items, unknown),
               "skills": _skills(src, pet, unknown),
               "plugins": plugin_ids,
@@ -2108,7 +2281,7 @@ def make_handler(root, web_dir, program_dir, sim=None):
             ext = os.path.splitext(full)[1].lower()
             ctype = TYPES.get(ext) or mimetypes.guess_type(full)[0] or "application/octet-stream"
             with open(full, "rb") as f:
-                self._send(200, ctype, f.read())
+                self._send(200, ctype, f.read())        # _send 已带 Cache-Control: no-store，刷新即生效
 
     return Handler
 

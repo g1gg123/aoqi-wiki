@@ -210,16 +210,20 @@ def astrolabe_slots(src, race_id, cfg):
             continue
         kind = item.get("kind") or ("核心" if n == 0 else "连结" if n == 1 else "星灵")
         role = {"核心": "核心", "连结": "连结"}.get(kind, "星灵")
+        exclusive = item.get("exclusive")
+        if exclusive is None:
+            exclusive = kind == "专属星灵"
         allows = []
         for did in ids:
             other = _astrolabe_table(did, cfg) or {}
             allows.append({"define_id": did, "name": other.get("name") or "",
-                           "exclusive": bool(other.get("exclusive"))})
+                           "exclusive": bool(other.get("exclusive")) if other.get("exclusive") is not None
+                           else (other.get("kind") == "专属星灵")})
         out.append({"index": n, "kind": kind, "slot_role": role, "define_id": ids[0],
                     "name": item.get("name") or "",
                     "kind_source": "配置 locatedTypeId" if item.get("located_type_id") is not None else "按位置推定",
                     "mutable": len(ids) > 1, "allowed": list(ids), "allows": allows,
-                    "exclusive": bool(item.get("exclusive")), "all_signs": item.get("all_signs") or "",
+                    "exclusive": bool(exclusive), "all_signs": item.get("all_signs") or "",
                     "battle_power": item.get("battle_power")})
     return out
 
@@ -296,6 +300,150 @@ def active_index(extra):
 
 # 万变星神只能变成同品质的星神：79 万变金星 → 金星，80 万变红星 → 红星（HypoPetTermStargod.DEFAULT_C_GOLD/RED）
 WANDER_TARGET_COLORS = {79: "金", 80: "红"}
+
+# ---------------------------------------------------------------- 星灵三颗上限（用户 2026-10-11 确认的产品规则）
+#
+# 每只精灵、每套独立方案：**普通星灵 ＋ 专属星灵 ≤ 3**。核心与连结**基座**不占名额；
+# 未点亮（`lit=False`）仍然算「装备了」，取消点亮不能规避上限。位置数量（图鉴 astrolabeDefine
+# 的段数）与这个名额无关：段数可以超过 3，名额仍是 3，所以不能把编码数组截成前三段。
+ASTROLABE_STAR_LIMIT = 3
+ASTROLABE_QUOTA_PREFIX = "星灵配额："
+# 基座类型：这两个 kind 不算星灵名额（官方 locatedTypeId 0=核心、1=连结）
+ASTROLABE_BASE_KINDS = ("核心", "连结")
+
+
+def segments_from_astrolabe_code(code, cfg):
+    """星轮编码 → 按**原始位置**分组的结构化段（空段保留位置，后面的段不前移）。"""
+    if not code:
+        return []
+    items, _warnings = decode_astrolabe(code, cfg)
+    groups = {}
+    for item in items:
+        groups.setdefault(item["segment"], []).append(
+            {"id": item["id"], "lit": item["lit"], "twinkle": item["twinkle"]})
+    if not groups:
+        return []
+    return [groups.get(k, []) for k in range(1, max(groups) + 1)]
+
+
+def astrolabe_stars(segments, src=None, race_id=None, cfg=None):
+    """按真实位置列出星轮段里的每一个条目，并标出它是否占三颗名额。
+
+    - 核心／连结基座：`counted=False`（不占名额，位置与编码原样保留）；
+    - 星灵／专属星灵：`counted=True`，**与是否点亮无关**；
+    - 配置里查不到的编号：`known=False` 且照样 `counted=True`——不能因为「认不出来」就
+      悄悄当基座放行（规格 §5.1 最后一条）。
+    """
+    slots = astrolabe_slots(src, race_id, cfg) if (src is not None and race_id is not None) else []
+    out = []
+    for pos, seg in enumerate(segments or []):
+        slot = slots[pos] if pos < len(slots) else None
+        for index, item in enumerate(seg or []):
+            if not item:
+                continue
+            did = int(item.get("id") or 0)
+            entry = _astrolabe_table(did, cfg)
+            kind = entry.get("kind") or ""
+            base = kind in ASTROLABE_BASE_KINDS
+            exclusive = entry.get("exclusive")
+            if exclusive is None:
+                exclusive = kind == "专属星灵"          # 与 astrolabe_entries 同一口径
+            exclusive = bool(exclusive)
+            lit = bool(item.get("lit"))
+            twinkle = item.get("twinkle")
+            # 「点亮／生效」口径：星灵的第三段（twinkle）才是闪耀标记；只有两段（编辑器新建的条目）
+            # 时才看 lit。**两者都不影响名额**：未点亮的星灵照样占一个位置。
+            active = lit if twinkle is None else bool(twinkle)
+            out.append({"position": pos, "index": index, "id": did,
+                        "name": entry.get("name") or "",
+                        "kind": kind or ("星灵" if entry else "未知"),
+                        "position_name": (slot or {}).get("kind") or ("位置 %d" % (pos + 1)),
+                        "slot_role": (slot or {}).get("slot_role") or ("核心" if pos == 0 else "星灵"),
+                        "counted": not base, "exclusive": exclusive,
+                        "lit": lit, "twinkle": twinkle, "active": active,
+                        "known": bool(entry)})
+    return out
+
+
+def astrolabe_quota_message(used, normal, exclusive):
+    """超限时的中文原因（同时给出可操作的下一步）。"""
+    return ("%s已装备 %d/%d 颗星灵（普通 %d ＋ 专属 %d；未点亮的星灵也占名额），超过上限 %d 颗。"
+            "请逐颗卸下到 %d 颗：核心与连结基座不占名额、也不会被自动截断"
+            % (ASTROLABE_QUOTA_PREFIX, used, ASTROLABE_STAR_LIMIT, normal, exclusive,
+               used - ASTROLABE_STAR_LIMIT, ASTROLABE_STAR_LIMIT))
+
+
+def astrolabe_quota(segments, src=None, race_id=None, cfg=None, where=None):
+    """星灵名额统计：返回 limit/used/normal/exclusive/over/stars/errors（纯函数，预览与校验共用）。"""
+    stars = astrolabe_stars(segments, src, race_id, cfg)
+    counted = [x for x in stars if x["counted"]]
+    normal = [x for x in counted if not x["exclusive"]]
+    exclusive = [x for x in counted if x["exclusive"]]
+    unknown = [x for x in stars if not x["known"]]
+    over = len(counted) > ASTROLABE_STAR_LIMIT
+    errors = []
+    if over:
+        message = astrolabe_quota_message(len(counted), len(normal), len(exclusive))
+        errors.append(("%s%s" % (where, message)) if where else message)
+    if unknown:
+        errors.append("%s无法识别的星轮编号：%s（按占名额处理，不能当成基座绕过上限）"
+                      % (("%s" % where) if where else "",
+                         "、".join(str(x["id"]) for x in unknown)))
+    return {"limit": ASTROLABE_STAR_LIMIT, "used": len(counted), "normal": len(normal),
+            "exclusive": len(exclusive), "over": over, "stars": stars,
+            "bases": [x for x in stars if not x["counted"]], "errors": errors}
+
+
+def astrolabe_quota_from_code(code, src=None, race_id=None, cfg=None, where=None):
+    """最终生效的星轮编码 → 名额统计；编码非空但解析不出时**不当作 0 颗**放行。"""
+    if not code:
+        return astrolabe_quota([], src, race_id, cfg, where=where)
+    segments = segments_from_astrolabe_code(code, cfg)
+    quota = astrolabe_quota(segments, src, race_id, cfg, where=where)
+    if not segments:
+        quota["unparsed"] = True
+        quota["errors"] = list(quota["errors"]) + [
+            "%s星轮编码无法解析（%r）：不能按 0 颗星灵放行，请修正编码或卸下全部星灵"
+            % (("%s" % where) if where else "", code)]
+    return quota
+
+
+def astrolabe_allowed(src, race_id, cfg):
+    """按位置给出**实际许可**的星灵编号（前端候选过滤与后端校验共用同一份规则）。
+
+    - 核心位置：不可编辑（只放星迹·核心）；
+    - 连结位置：配置里的推荐 + 任一官方非专属星灵（模板 5 把星灵换了位置，配置段里的编号不是许可）；
+    - 星灵／专属星灵位置：配置里该段的允许集合（专属只认该精灵自己的）。
+    """
+    slots = astrolabe_slots(src, race_id, cfg)
+    link_pool = sorted(int(did) for did, item in (getattr(cfg, "astrolabe", None) or {}).items()
+                       if item.get("kind") == "星灵" and not item.get("exclusive"))
+    out = []
+    for slot in slots:
+        role = slot.get("slot_role")
+        allowed = list(slot.get("allowed") or [])
+        if role == "连结":
+            allowed = sorted(set(allowed) | set(link_pool))
+            note = "连结位置允许任意官方非专属星灵（配置里的编号只是推荐）"
+        elif role == "核心":
+            note = "核心位置只放星迹·核心，不能装星灵"
+        else:
+            note = "只认该精灵自己的专属星灵" if slot.get("exclusive") else "配置 astrolabeDefine 允许的星灵"
+        out.append({"index": slot.get("index"), "name": slot.get("name"),
+                    "kind": slot.get("kind"), "slot_role": role,
+                    "editable": role != "核心", "allowed": allowed, "note": note,
+                    "exclusive": bool(slot.get("exclusive")), "define_id": slot.get("define_id")})
+    return out
+
+
+def validate_astrolabe_code(code, src, race_id, cfg, where=None):
+    """继承来源的最终编码与编辑方案使用同一套位置、重复和配额规则。"""
+    quota = astrolabe_quota_from_code(code, src, race_id, cfg, where=where)
+    if quota.get("unparsed"):
+        return quota["errors"]
+    errors = []
+    _validate_astrolabe(segments_from_astrolabe_code(code, cfg), src, race_id, cfg, errors)
+    return [("%s：%s" % (where, message)) if where else message for message in errors]
 
 
 def _validate_stargod(slots, race_id, cfg, errors):
@@ -415,6 +563,9 @@ def _validate_astrolabe(segments, src, race_id, cfg, errors):
                               % (entry.get("name") or did, did, seen[did] + 1))
             else:
                 seen[did] = pos
+    # 用户 2026-10-11 确认的产品规则：普通星灵 ＋ 专属星灵 ≤ 3（基座不占名额、未点亮也占）；
+    # 位置错误（越界/重复/专属不符）照常逐条报，配额单独统计，不被前一条 `continue` 吞掉。
+    errors += astrolabe_quota(segments, src, race_id, cfg)["errors"]
 
 
 def _badge_allowed(slot_config, key):

@@ -28,8 +28,9 @@ from .inputs import attach_carry, carried_units
 from .jobs import hero_grantor, pet_jobs, summoner_rank
 from .model import PANEL_KEYS, InputError, normalize_input, uid_of
 from .presets import PresetError, build_scene
-from .scheme import (SCHEME_COUNT, SCHEME_KEYS, SchemeError, active_index, normalize_scheme,
-                     normalize_schemes, scheme_codes, validate_scheme)
+from .scheme import (SCHEME_COUNT, SCHEME_KEYS, SchemeError, active_index, astrolabe_quota,
+                     astrolabe_quota_from_code, normalize_scheme,
+                     normalize_schemes, scheme_codes, validate_astrolabe_code, validate_scheme)
 from .sources import _legend, _skill_desc, panel_from_raw, template_panel
 
 WHITEBOARD_RACE = 166645                  # [灵初]御界次元·龙尊（白板精英），图鉴 job 32 → 魔法、属性 27
@@ -292,12 +293,17 @@ def _panel_override_of(extras, key, src, race):
 
 
 def check_scheme(extra, src, race, cfg, where):
-    """单个格子的六套方案校验；返回 (方案列表, 当前序号, 中文错误列表)。"""
-    errors = []
+    """单个格子的六套方案校验；返回 (方案列表, 当前序号, 阻断错误, 草稿诊断)。
+
+    用户 2026-10-11 的三颗上限口径：**只有当前方案**的问题阻断构建（预览/保存/运行），
+    其余方案各自独立计数、可以留作**超限草稿**（规格 §5.1「各方案分别合法」+ §6.7「无效备选方案可
+    作为草稿保留，但不能切换为有效方案」）；草稿诊断放在返回值第 4 项，由界面提示「方案 N 是超限草稿」。
+    """
+    errors, drafts = [], []
     try:
         schemes = normalize_schemes((extra or {}).get("schemes"))
     except SchemeError as e:
-        return [], 0, ["%s：%s" % (where, e)]
+        return [], 0, ["%s：%s" % (where, e)], []
     index = active_index(extra or {})
     if not 0 <= index < SCHEME_COUNT:
         errors.append("%s：当前方案序号 %d 超出 1–%d" % (where, index + 1, SCHEME_COUNT))
@@ -305,8 +311,12 @@ def check_scheme(extra, src, race, cfg, where):
     if race is not None and cfg is not None:
         for n, scheme in enumerate(schemes):
             for message in validate_scheme(scheme, src, race, cfg):
-                errors.append("%s 方案 %d：%s" % (where, n + 1, message))
-    return schemes, index, errors
+                line = "%s 方案 %d：%s" % (where, n + 1, message)
+                if n == index:
+                    errors.append(line)
+                else:
+                    drafts.append(line)
+    return schemes, index, errors, drafts
 
 
 def _rebuild_panel(src, race, codes, where, errors, warnings):
@@ -333,15 +343,20 @@ def unit_build(src, key, extra, race, codes, where=""):
     """
     where = where or "%s" % key
     errors, warnings = [], []
-    scheme, scheme_used = normalize_scheme(None), None
+    scheme, scheme_used, drafts = normalize_scheme(None), None, []
     if codes is not None:
-        schemes, index, messages = check_scheme(extra, src, race, src.get("cfg"), where)
+        schemes, index, messages, drafts = check_scheme(extra, src, race, src.get("cfg"), where)
         errors += messages
         scheme = schemes[index] if schemes else normalize_scheme(None)
         used = dict((k, scheme[k]) for k in SCHEME_KEYS if scheme.get(k) is not None)
         if used:
             codes = scheme_codes(scheme, codes)
             scheme_used = used
+        # 星灵三颗上限对**最终生效编码**生效（规格 §5.1、§6.5）：默认模板、背包与「沿用基础来源」
+        # 都不能绕过；方案自己给了 astrolabe 时由 validate_scheme 报过，这里不重复报。
+        if codes is not None and scheme.get("astrolabe") is None:
+            errors += validate_astrolabe_code(codes.get("astrolabe"), src, race, src.get("cfg"),
+                                              where="%s（沿用基础来源的星灵）" % where)
     override, messages = _panel_override_raw(extra, race, where)
     errors += messages
     if errors:
@@ -358,6 +373,7 @@ def unit_build(src, key, extra, race, codes, where=""):
                    if panel is not None else None, "override": override, "panel_source": source,
                    "schemes": normalize_schemes((extra or {}).get("schemes")),
                    "scheme": active_index(extra or {}), "scheme_used": scheme_used,
+                   "scheme_drafts": drafts,
                    "unmodeled": [], "warnings": warnings}
 
 
@@ -721,7 +737,8 @@ def _validate_side_entries(src, side, team, errors, plugins):
         if race is not None:
             _clean, messages = _panel_override_raw(extra, race, "%s %s" % (name, key))
             errors += messages
-            _schemes, _index, messages = check_scheme(extra, src, race, cfg, "%s %s" % (name, key))
+            _schemes, _index, messages, _drafts = check_scheme(extra, src, race, cfg,
+                                                              "%s %s" % (name, key))
             errors += messages
         _plugin_specs_of(extra, "%s %s" % (name, key), plugins, errors)
 
@@ -938,12 +955,16 @@ def _instance_reuse_errors(src, decoded, slots, name):
     return errors
 
 
-def _validate_decoded_formation(src, code, roster, instance_choice=None, name="左阵", warnings=None):
+def _validate_decoded_formation(src, code, roster, instance_choice=None, name="左阵", warnings=None,
+                                extras=None):
     """**按实际阵型代码 + 背包**校验 PVP 我方：英雄技资格、携带/召唤关系、本体去重、白板数量。
 
     与 `validate_side` 是同一套判定，区别只是数据来源：PVP 我方没有请求里的 `formation.ps`，
     站位由阵型代码 + 背包（含 `instance_choice`）决定。英雄技资格与关联关系都按**最终解析出的实例**
     判定（未拥有的授予者不能授予；皮肤主人按皮肤自己的 raceId 查携带配置）。返回中文错误列表（空即通过）。
+
+    `extras`（左阵 Side 的附加项）给出时，星灵三颗上限按「背包实例的星轮编码 → 当前方案的 astrolabe
+    替换」这条**最终生效**链路检查（方案没给 astrolabe 时就是背包来源，不能绕过）。
     """
     try:
         decoded = decode(code)
@@ -991,6 +1012,47 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
             continue
         code_links.append((entry, a, LINK_KINDS.get(entry.get("ar")) or "契约"))
     errors += _relation_errors(src, entries, code_links, name, warnings)
+    errors += _pvp_astrolabe_quota_errors(src, roster, instance_choice, decoded, extras, name)
+    return errors
+
+
+def _pvp_astrolabe_quota_errors(src, roster, instance_choice, decoded, extras, name):
+    """PVP 我方每只上阵单位的星灵三颗上限（按背包实例的**最终生效**编码算）。
+
+    方案给了 `astrolabe` 时以方案为准（`validate_pvp_left` 的方案校验已经覆盖），这里只补
+    「沿用背包来源」的情况：默认背包、导入代码、localStorage 都不能绕过三颗上限（规格 §6.5/§6.7）。
+    """
+    extras = extras if isinstance(extras, dict) else {}
+    pets = {p.get("instance_id"): p for p in ((roster or {}).get("pets") or [])
+            if isinstance(p, dict) and p.get("instance_id") is not None}
+    roles = unit_roles(src, encode(decoded), roster, instance_choice)
+    errors, checked = [], set()
+    for key, role in roles.items():
+        iid = role.get("instance_id")
+        pet = pets.get(iid)
+        if not isinstance(pet, dict):
+            continue
+        if iid in checked:
+            continue
+        checked.add(iid)
+        # 独立关联精灵可能同时有 pN/aN 别名，按实际传入的别名取附加项；
+        # 主人与同格神使各自绑定自己的实例，不能混用附加项。
+        keys = [k for k, value in roles.items() if value.get("instance_id") == iid]
+        extra = next((extras[k] for k in keys if k in extras), {}) or {}
+        if not isinstance(extra, dict):
+            continue  # 附加项结构错误由 validate_pvp_left 给出中文原因。
+        try:
+            schemes = normalize_schemes(extra.get("schemes"))
+            index = active_index(extra)
+        except (SchemeError, TypeError, ValueError):
+            continue                                   # 方案结构本身的问题由 check_scheme 报
+        scheme = schemes[index] if 0 <= index < len(schemes) else normalize_scheme(None)
+        if scheme.get("astrolabe") is not None:
+            continue
+        code = (pet.get("raw") or {}).get("astrolabe")
+        where = "%s %d 号格 %s（背包来源的星灵）" % (name, role["slot"], pet.get("race_id"))
+        errors += validate_astrolabe_code(code, src, pet.get("race_id"),
+                                          src.get("cfg"), where=where)
     return errors
 
 
@@ -1352,7 +1414,7 @@ def validate_pvp_left(src, spec, code, roster, plugins, instance_choice=None):
         if race is not None:
             _clean, messages = _panel_override_raw(extra, race, "左阵 %s" % key)
             errors += messages
-            _s, _i, messages = check_scheme(extra, src, race, src.get("cfg"), "左阵 %s" % key)
+            _s, _i, messages, _drafts = check_scheme(extra, src, race, src.get("cfg"), "左阵 %s" % key)
             errors += messages
         for field in ("plugins_add", "plugins_remove"):
             value = extra.get(field, [])
@@ -1474,10 +1536,12 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     # 我方合法性必须按**实际阵型代码 + 背包**校验（与左阵 extras 无关）：英雄技资格、携带/召唤关系、
     # 本体去重、白板数量。`left_spec` 缺失时也要跑——旧调用同样不能绕过。
     relation_warnings = []
-    decoded_errors = _validate_decoded_formation(src, code, roster, instance_choice, warnings=relation_warnings)
+    spec = _side_of(left_spec, 0) if left_spec is not None else None
+    decoded_errors = _validate_decoded_formation(src, code, roster, instance_choice,
+                                                 warnings=relation_warnings,
+                                                 extras=(spec or {}).get("extras"))
     if decoded_errors:
         raise LineupError("左阵不合法", decoded_errors)
-    spec = _side_of(left_spec, 0) if left_spec is not None else None
     roles = None
     if spec is not None:
         # extras 的合法性按 unit_roles 解析出的实际格位与实例校验（不能按试用的 100+格/200+格 推断）。
@@ -1485,6 +1549,16 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
         if errors:
             raise LineupError("左阵不合法", errors)
     formation, enemy, progressions, extra, warnings = lineup_from_opponent(src, opponent)
+    enemy_errors = []
+    for unit in enemy:
+        astro_code = (progressions.get(unit["uid"]) or {}).get("astrolabe")
+        if astro_code:
+            # 抓包保持只读；真实存在的装备仍须满足模拟配额，无编码不臆造装备。
+            where = "右阵 %s（抓包来源的星灵）" % unit["uid"]
+            enemy_errors += astrolabe_quota_from_code(
+                astro_code, src, unit.get("race_id"), src.get("cfg"), where=where)["errors"]
+    if enemy_errors:
+        raise LineupError("右阵星灵配置不合法", enemy_errors)
     entry_ids = {k for k in plugins if k.startswith(ENTRY_PREFIXES)}
     _assemble(src, enemy, entry_ids, handler_races, progressions, plugins)
     skill_id, target_uid = extra["element_skill"] or (None, None)

@@ -6,22 +6,20 @@ import { lineupErrors, normalizeSide, schemeState } from "./side.js";
 import { getState, rememberRequest, setSide, setState, sideOf } from "./store.js";
 import { renderGrid } from "./grid.js";
 import { loadCatalog } from "./library.js";
+import { buildIndex, ensureMeta, racesOfSide } from "./meta.js";
+import { quotaFrom } from "./quota.js";
 import { openAffix } from "./affix.js";
 import { openOpponentImport } from "./pvp.js";
 import { carryResolver, carryWarnings } from "./link.js";
 
 const speedCache = new Map();
 
-// 单只主精灵的面板速度：请求带当前养成方案与覆盖，保证与运行时的输入一致
-export async function mainSpeed(team, entry, side, sceneName) {
-  if (entry.r === WHITEBOARD_RACE) {
-    return { speed: 0, source: "白板面板（后端固定 0）", reason: null };
-  }
+// 单只主精灵的预览（与运行同一份方案/extras/实例）：缓存键把方案、覆盖与手选实例都算进去。
+// 速度与「星灵三颗上限」都读这一份响应，不重复请求。
+async function previewOf(team, entry, side, sceneName) {
   const key = "p" + entry.p;
   const extra = side.extras[key] || {};
   const schemeIndex = schemeState(side, key).index;
-  // PVP 我方按**手选的背包实例**预览（R11）：与运行的 `pvp.instance_choice` 同一来源（键是本体 raceId，
-  // 阵型代码里的 r 就是本体）；没手选时后端按战力最高的默认实例。实例进缓存键，换实例必须重新取。
   const choice = team === 0 && side.pvp && side.pvp.instance_choice ? side.pvp.instance_choice[String(entry.r)] : undefined;
   const instance = choice === undefined || choice === null || choice === "" ? null : Number(choice);
   const cacheKey = [entry.r, team, sceneName, schemeIndex, JSON.stringify(extra), instance].join("|");
@@ -34,16 +32,51 @@ export async function mainSpeed(team, entry, side, sceneName) {
     const preview = await api.unitPreview(Object.assign({ race_id: entry.r, team, slot: entry.p, role: "main",
       scene: sceneName, extras: JSON.stringify(extra), scheme: schemeIndex },
       instance === null ? {} : { instance_id: instance }, opp));
-    const panel = preview.overridden || preview.panel || {};
-    const value = panel["速度"];
-    out = value === null || value === undefined || typeof value !== "number"
-      ? { speed: null, reason: (preview.unknown_reasons || {})["速度"] || "预览接口没有返回面板速度", source: preview.panel_source || null }
-      : { speed: value, source: preview.panel_source || null, reason: null };
+    out = { preview, error: null };
   } catch (err) {
-    out = { speed: null, reason: err.message || String(err), source: null };
+    out = { preview: null, error: err.message || String(err) };
   }
   speedCache.set(cacheKey, out);
   return out;
+}
+
+// 单只主精灵的面板速度：请求带当前养成方案与覆盖，保证与运行时的输入一致
+export async function mainSpeed(team, entry, side, sceneName) {
+  if (entry.r === WHITEBOARD_RACE) {
+    return { speed: 0, source: "白板面板（后端固定 0）", reason: null };
+  }
+  const { preview, error } = await previewOf(team, entry, side, sceneName);
+  if (!preview) return { speed: null, reason: error, source: null };
+  const panel = preview.overridden || preview.panel || {};
+  const value = panel["速度"];
+  if (value === null || value === undefined || typeof value !== "number") {
+    return { speed: null, source: preview.panel_source || null,
+      reason: (preview.unknown_reasons || {})["速度"] || "预览接口没有返回面板速度" };
+  }
+  return { speed: value, source: preview.panel_source || null, reason: null };
+}
+
+// 星灵三颗上限的首页检查：超限（含默认模板/背包的 4–5 颗）不能启动模拟——后端也会拒绝，
+// 这里提前给出**短**中文原因（完整后端逐条原因仍放在按钮 title 里），不让用户点完才发现；
+// 也避免把长文案塞进中间列把左右阵卡挤变形（规格 §6.3/§6.5）。
+async function unitQuota(team, entry, side, sceneName) {
+  if (entry.r === WHITEBOARD_RACE) return { quota: null, errors: [] };
+  const { preview, error } = await previewOf(team, entry, side, sceneName);
+  if (!preview) return { quota: null, errors: [], error };
+  const quota = quotaFrom(preview);
+  const errors = [];
+  if (preview.valid === false) {
+    if (quota && quota.used !== null && quota.over) {
+      errors.push((entry.p + 1) + " 号格：星灵超限 " + quota.used + "/" + quota.limit
+        + "，请在精灵设置里逐颗卸到 " + quota.limit + " 颗");
+    } else {
+      const first = (preview.errors || [])[0] || "配置无效";
+      errors.push((entry.p + 1) + " 号格：" + String(first).slice(0, 60) + "…（详见按钮提示）");
+    }
+  } else if (quota && quota.over) {
+    errors.push((entry.p + 1) + " 号格：星灵超限 " + quota.used + "/" + quota.limit);
+  }
+  return { quota, errors, error: null, detail: (preview.errors || []).join("；") };
 }
 
 // P09：全阵速度与先手计算同一口径 —— 只算主体（契约／召唤精灵、神使不参与）；
@@ -77,11 +110,16 @@ function speedSummaryNode(info) {
 export async function render(c) {
   let scenes = [{ name: TRIAL_SCENE, lineup: null, plugins: { "0": [], "1": [] } }];
   let names = {};
+  let metaIndex = {};
   const top = el("div", {});
   c.replaceChildren(el("h2", {}, "试用模拟　", el("a", { href: "#/" }, "← 返回查看器")),
     el("div", { class: "notice" }, "独立运行结果未经整场验证，仅供参考"), top);
-  try { scenes = (await api.presets()).scenes; names = Object.fromEntries((await loadCatalog()).map((p) => [p.race_id, p.name])); }
-  catch (err) { showError(top, err); return; }
+  try {
+    const catalog = await loadCatalog();
+    scenes = (await api.presets()).scenes;
+    names = Object.fromEntries(catalog.map((p) => [p.race_id, p.name]));
+    metaIndex = buildIndex(catalog);            // 布阵格元信息（属性／基础职业／全部特殊职业）
+  } catch (err) { showError(top, err); return; }
   const body = el("div", {});
   top.append(body);
 
@@ -95,6 +133,11 @@ export async function render(c) {
     const scene = scenes.find((s) => s.name === st.scene) || scenes[0];
     const pvp = scene.name !== TRIAL_SCENE;
     const reasons = [];
+    const details = [];                      // 完整逐条原因（按钮 title 用，不塞进中间列）
+    const addReason = (short, full) => {
+      reasons.push(short);
+      if (full) details.push(full);
+    };
     const owners = [0, 1].flatMap((team) => sideOf(team).formation.ps.filter((e) => e.a && Number(e.ar) === 2).map((e) => e.r));
     await Promise.all(owners.map((race) => {
       if (!carryCache.has(race)) carryCache.set(race, api.carry(race).catch(() => ({ available: false, candidates: [] }))
@@ -102,12 +145,25 @@ export async function render(c) {
       return carryCache.get(race);
     }));
     if (mySeq !== drawSeq) return;
-    for (const team of [0, 1]) lineupErrors(sideOf(team), scene.lineup, { team, pvp, carryKindOf }).forEach((e) => reasons.push((team ? "右阵：" : "左阵：") + e));
-    if (pvp && !(sideOf(0).pvp && sideOf(0).pvp.code)) reasons.push("左阵：先导入我方阵型代码");
-    if (pvp && !(sideOf(1).pvp && sideOf(1).pvp.pcap)) reasons.push("右阵：先从抓包导入对手");
-    if (!sideOf(0).formation.ps.length || !sideOf(1).formation.ps.length) reasons.push("双方都要至少上阵 1 只");
+    // 布阵格元信息：一次补齐缺的 race（皮肤／PVP 对手），再同步渲染两个缩略棋盘
+    const races = racesOfSide(sideOf(0)).concat(racesOfSide(sideOf(1)));
+    metaIndex = await ensureMeta(metaIndex, races, (miss) => api.catalog({ race: miss.join(",") }));
+    if (mySeq !== drawSeq) return;
+    for (const team of [0, 1]) lineupErrors(sideOf(team), scene.lineup, { team, pvp, carryKindOf }).forEach((e) => addReason((team ? "右阵：" : "左阵：") + e, null));
+    // 星灵三颗上限：默认模板／背包／沿用基础来源的四至五颗会被后端拒绝，首页提前给**短**中文原因
+    for (const team of [0, 1]) {
+      for (const entry of sideOf(team).formation.ps || []) {
+        const info = await unitQuota(team, entry, sideOf(team), st.scene);
+        info.errors.forEach((e) => addReason((team ? "右阵：" : "左阵：") + e, info.detail || null));
+      }
+    }
+    if (mySeq !== drawSeq) return;
+    if (pvp && !(sideOf(0).pvp && sideOf(0).pvp.code)) addReason("左阵：先导入我方阵型代码", null);
+    if (pvp && !(sideOf(1).pvp && sideOf(1).pvp.pcap)) addReason("右阵：先从抓包导入对手", null);
+    if (!sideOf(0).formation.ps.length || !sideOf(1).formation.ps.length) addReason("双方都要至少上阵 1 只", null);
     const msg = el("div", {});
-    const startBtn = el("button", { class: "big-link", disabled: reasons.length > 0, title: reasons.join("；"), onclick: async () => {
+    const startBtn = el("button", { class: "big-link", disabled: reasons.length > 0,
+      title: reasons.concat(details).join("；"), onclick: async () => {
       const body2 = { scene: st.scene, left: sideOf(0), right: sideOf(1), n: st.n, seed: st.seed };
       startBtn.disabled = true; startBtn.textContent = "运行中…"; msg.replaceChildren();
       try {
@@ -124,11 +180,21 @@ export async function render(c) {
       buttons.push(el("button", { onclick: () => openAffix(team, draw) }, "加成设置"));
       const errors = lineupErrors(side, scene.lineup, { team, pvp, carryKindOf });
       errors.push(...carryWarnings(side, carryKindOf));
+      const quotas = [];
+      for (const entry of side.formation.ps || []) {
+        const info = await unitQuota(team, entry, side, st.scene);
+        if (info.quota && info.quota.used !== null) {
+          quotas.push((entry.p + 1) + " 号格 " + info.quota.used + "/" + info.quota.limit
+            + (info.quota.over ? "（超限）" : ""));
+        }
+      }
       const speed = await teamSpeed(team, side, st.scene);
       return el("div", { class: "sim-card" },
         el("h3", {}, team === 0 ? "左阵（我方）" : "右阵（敌方）"),
-        renderGrid(team, side, { size: "small", names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}) }),
+        renderGrid(team, side, { size: "small", names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}), meta: metaIndex }),
         el("div", {}, "英雄技：" + ((side.formation.sc.h || {}).i || "无")),
+        quotas.length ? el("div", { class: "muted" }, "星灵：" + quotas.join("；")
+          + "（普通与专属合计上限 3；核心与连结基座不占名额）") : null,
         speedSummaryNode(speed),
         el("div", {}, "阵型加成：" + AFFIXES[side.affix || 0]
           + (side.pvp && side.pvp.uid ? "　对手 UID " + side.pvp.uid : "")),
@@ -153,8 +219,13 @@ export async function render(c) {
           onchange: (e) => { const n = Math.min(200, Math.max(1, parseInt(e.target.value, 10) || 10)); setState({ n }); draw(); } }), "场",
         "种子：", el("input", { type: "number", value: st.seed == null ? "" : st.seed, placeholder: "随机", style: "width:110px",
           onchange: (e) => { const v = e.target.value.trim(); setState({ seed: v === "" ? null : parseInt(v, 10) }); } })),
-      el("div", { class: "sim-sides" }, leftCard, el("div", { style: "align-self:center;text-align:center" }, startBtn,
-        reasons.length ? el("div", { class: "muted" }, reasons.join("；")) : null), rightCard),
+      el("div", { class: "sim-sides" }, leftCard,
+        el("div", { class: "sim-mid" }, startBtn,
+          reasons.length ? el("div", { class: "sim-reasons" },
+            reasons.slice(0, 2).map((r) => el("div", { class: "muted" }, r)),
+            reasons.length > 2 ? el("div", { class: "muted" }, "…另有 " + (reasons.length - 2) + " 条，详见按钮提示") : null)
+            : null),
+        rightCard),
       msg,
       el("h3", {}, "已保存阵容"), slots("left", 0), slots("right", 1),
       el("h3", {}, "历次运行"),

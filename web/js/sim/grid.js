@@ -6,11 +6,14 @@ import { el, shortName } from "../util.js";
 import { DROP_ZONE, WHITEBOARD_RACE } from "./consts.js";
 import { gridSlot, occupantsAt } from "./side.js";
 import { api } from "../api.js";
+import { elementLine, metaForUnit, metaOf, specialLabels, specialLine, specialText } from "./meta.js";
 
 // 落点口径（格号数字 / 下阵区）与 side.applyDrop 共用同一份常量，调用方从任一处导入都对
 export { DROP_ZONE };
 
-const LINK_BADGE = { 契约: "契", 召唤: "召", 神使: "神", 天觉召唤: "觉", 书灵: "书" };
+// 身份徽标：与职业分开显示（规格 §3.1 第 5 条），名称保留当前实际单位名称
+const LINK_BADGE = { 契约: "契约", 召唤: "召唤", 神使: "神使", 天觉召唤: "天觉召唤", 书灵: "书灵" };
+const LINK_SHORT = { 契约: "契", 召唤: "召", 神使: "神", 天觉召唤: "觉", 书灵: "书" };
 export async function carryOccupants(side, slot) {
   const occ = occupantsAt(side, slot);
   for (const unit of occ) {
@@ -229,23 +232,41 @@ export function renderGrid(team, side, opts) {
         el("span", { class: "slotno" }, String(slot + 1)),
         occ.map((u) => {
           const label = u.race === WHITEBOARD_RACE ? "白板精英" : shortName(names[u.race] || String(u.race));
-          const row2 = el("div", { class: "sim-unit", title: label },
-            el("span", { class: "unit-name" }, label),
+          const meta = metaForUnit(o.meta, u, side, { names, fallbackName: label,
+            from: u.race === WHITEBOARD_RACE ? "白板精英（图鉴无记录）" : "缺少图鉴资料" });
+          const fullName = (meta && meta.name) ? shortName(meta.name) : label;
+          const title = (meta && meta.name ? meta.name : label) + "　" + elementLine(meta)
+            + "　" + specialText(meta);
+          const small = o.size !== "large";
+          const linkBadge = u.role === "link"
+            ? el("span", { class: "badge" }, (small ? LINK_SHORT : LINK_BADGE)[u.kind] || "关联") : null;
+          const row2 = el("div", { class: "sim-unit", title },
+            el("span", { class: "unit-name" }, fullName),
             u.race === WHITEBOARD_RACE ? el("span", { class: "badge" }, "白") : null,
-            u.role === "link" ? el("span", { class: "badge" }, LINK_BADGE[u.kind] || "关") : null);
-          if (u.role === "link" && Number(u.entry.ar) === 2) {
-            const badge = row2.lastChild || row2.childNodes[row2.childNodes.length - 1];
-            badge.textContent = "关";
+            linkBadge,
+            el("div", { class: "unit-meta" + (small ? " compact" : "") }, elementLine(meta)),
+            el("div", { class: "unit-meta special" + (small ? " compact" : "") }, specialLine(meta)));
+          // 特殊职业用紧凑标签（缩略格允许换行），文字名称始终在，不用图标代替
+          const tags = specialLabels(meta);
+          if (tags.length) {
+            const tagRow = el("div", { class: "unit-tags" }, tags.map((name) => el("span", { class: "unit-tag" }, name)));
+            row2.append(tagRow);
+          }
+          if (linkBadge && Number(u.entry.ar) === 2) {
+            // 身份先用 side.occupantsAt 已知的「神使」；携带表回来后再细分成 天觉召唤／书灵（不删主人）
             carryOccupants(side, slot).then((items) => {
               const found = items.find((x) => x.role === "link" && x.race === u.race);
-              if (found) { badge.textContent = LINK_BADGE[found.kind] || "关"; row2.title = label + "：" + carryHint(found.kind); }
+              if (found) {
+                linkBadge.textContent = (small ? LINK_SHORT : LINK_BADGE)[found.kind] || linkBadge.textContent;
+                row2.title = title + "（" + carryHint(found.kind) + "）";
+              }
             });
           }
           // 主精灵整格可拖；独立占格的契约/召唤兽也允许拖到空格或下阵区；
           // 神使与主人同格：拖到阵格拒绝，拖到下阵区只解除神使（不删主人）。
           const drag = {
             kind: "cell", team, slot, role: u.role === "main" ? "main" : "link",
-            kind2: u.role === "main" ? undefined : u.kind, race: u.race, label,
+            kind2: u.role === "main" ? undefined : u.kind, race: u.race, label: fullName,
             ownerSlot: u.ownerSlot, ownerRace: u.entry.r,
           };
           makeDraggable(row2, drag, { onDropTarget: o.onDropTarget });
@@ -260,9 +281,11 @@ export function renderGrid(team, side, opts) {
       // 只读棋盘（没有 onDropTarget）不设可拖，迷你棋盘保持原样。
       const main = o.onDropTarget ? occ.find((u) => u.role === "main") : null;
       if (main) {
+        const mainMeta = metaOf(o.meta, main.race, { names, fallbackName: String(main.race) });
         const mainDrag = {
           kind: "cell", team, slot, role: "main", race: main.race,
-          label: main.race === WHITEBOARD_RACE ? "白板精英" : shortName(names[main.race] || String(main.race)),
+          label: main.race === WHITEBOARD_RACE ? "白板精英"
+            : shortName((mainMeta && mainMeta.name) || names[main.race] || String(main.race)),
         };
         makeDraggable(cell, mainDrag, { onDropTarget: o.onDropTarget, keepRowPayload: true });
       }

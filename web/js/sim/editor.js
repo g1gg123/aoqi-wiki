@@ -6,7 +6,8 @@ import { el, fill, shortName, showError } from "../util.js";
 import { AFFIXES, TRIAL_SCENE } from "./consts.js";
 import * as S from "./side.js";
 import { getLoadWarnings, getState, setSide, sideOf } from "./store.js";
-import { renderGrid, renderDropZone, carryOccupants, longTextSelect as longText, selectedOptionText } from "./grid.js";
+import { renderGrid, renderDropZone, carryOccupants, getDragPayload, longTextSelect as longText, selectedOptionText } from "./grid.js";
+import { buildIndex, deferRefreshWhileDragging, ensureMeta, racesOfSide } from "./meta.js";
 import { createLibrary, loadCatalog, loadCatalogData } from "./library.js";
 import { openModal, openUnit } from "./unit.js";
 import { openAffix } from "./affix.js";
@@ -30,6 +31,17 @@ export async function render(c, params) {
   const baseOf = S.baseOfMap(catalog);
   const names = Object.fromEntries(catalog.map((p) => [p.race_id, p.name]));
   const byRace = Object.fromEntries(catalog.map((p) => [p.race_id, p]));
+  // 布阵格元信息（属性／基础职业／全部特殊职业）：图鉴一次装入；皮肤与 PVP 对手这类不在
+  // [灵初] 列表里的 race 只补一次（ensureSideMeta），渲染始终同步，拖拽中不换 DOM。
+  let metaIndex = buildIndex(catalog);
+  let metaSeq = 0;
+  async function ensureSideMeta() {
+    const my = ++metaSeq;
+    const next = await ensureMeta(metaIndex, racesOfSide(sideOf(team)), (miss) => api.catalog({ race: miss.join(",") }));
+    const changed = next !== metaIndex;
+    if (my === metaSeq) metaIndex = next;
+    return my === metaSeq && changed;
+  }
   let heroSkills = [], elementSkills = [], scenes = [];
   try { heroSkills = (await api.heroSkills()).skills; } catch (e) { /* 留空 */ }
   try { elementSkills = (await api.elementSkills()).skills; } catch (e) { /* 留空 */ }
@@ -286,6 +298,7 @@ export async function render(c, params) {
         size: "large",
         selected,
         names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}),
+        meta: metaIndex,
         onDropTarget: (target, payload) => handleDrop(target, payload),
         onCell: async (slot) => {
           const occ = await carryOccupants(side, slot);
@@ -400,10 +413,14 @@ export async function render(c, params) {
     return null;
   }
 
+  const refreshMid = deferRefreshWhileDragging(
+    () => !!getDragPayload() || document.body.classList.contains("sim-dragging"), drawMid);
   function redraw() {
     drawWarnings(); drawLeft(); drawMid();
+    // 元信息补齐是**异步一次**的：拿到后再重画中栏；期间格子照常可拖（不打断拖拽、不换落点 DOM）
+    ensureSideMeta().then((fresh) => { if (fresh) refreshMid(); }).catch(() => {});
     const pending = sideOf(team).formation.ps.filter((e) => e.a && Number(e.ar) === 2 && !carryResults.has(e.r));
-    if (pending.length) Promise.all(pending.map((e) => carryInfo(e.r))).then(() => drawMid());
+    if (pending.length) Promise.all(pending.map((e) => carryInfo(e.r))).then(refreshMid);
   }
   redraw();
   await drawRight();
