@@ -1459,8 +1459,11 @@ def _code_of(side):
         return None
 
 
-def trial_input(src, left, right, scene_name, presets, plugins, handler_races=(), summon_pairs=None):
-    """试用布阵（双方都手摆，模板 5）→ (战斗输入, warnings)；不合法时抛 LineupError。"""
+def trial_input(src, left, right, scene_name, presets, plugins, handler_races=(), summon_pairs=None,
+                skill_books=None):
+    """试用布阵（双方都手摆，模板 5）→ (战斗输入, warnings)；不合法时抛 LineupError。
+
+    `skill_books`：{单位 uid: 技能簿}（试用回放从战报取的非图鉴技能），装配插件前写入，技能簿子句才会翻译。"""
     lineup_text = SCENE_LINEUPS.get(scene_name)
     if scene_name != "精灵试用" and scene_name in (presets or {}):
         lineup_text = (presets[scene_name].get("scene") or {}).get("lineup") or lineup_text
@@ -1491,6 +1494,13 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
     for team, s in ((0, left), (1, right)):
         codes[str(team)] = _code_of(s)
         _apply_formation_code(src, codes[str(team)], s["formation"], units, warnings, scene=scene, team=team)
+    for u in units:
+        book = (skill_books or {}).get(u["uid"])
+        if book:
+            skills = u.get("skills") or {}
+            catalog = {skills[k]["id"] for k in ("normal", "ultimate")
+                       if isinstance(skills.get(k), dict) and skills[k].get("id") is not None}
+            u["skill_book"] = {k: v for k, v in book.items() if int(k) not in catalog}
     entry_ids = {k for k in plugins if k.startswith(ENTRY_PREFIXES)}
     assembled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
     for team, s in ((0, left), (1, right)):

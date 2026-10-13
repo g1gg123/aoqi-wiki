@@ -57,6 +57,18 @@ def test_run_study_layout_and_isolation(tmp_path):
     lines = (root / "damage-samples.jsonl").read_text("utf-8").splitlines()
     assert len(lines) == 2 and json.loads(lines[0])["battle_dir"] == "01-a"
     assert not [p for p in os.listdir(tmp_path) if p.startswith(".tmp")]
+    # 回归格式汇总：失败场次不计
+    totals = json.loads((root / "battles" / "summary.json").read_text("utf-8"))
+    assert totals == {"01-a": [1, 1, 1], "03-c": [1, 1, 1]}
+
+
+def test_damage_totals_same_as_regress():
+    samples = [{"actual": 10, "predicted": 10, "skip": None},
+               {"actual": 12, "predicted": 10, "skip": None, "range": [9, 13]},
+               {"actual": 20, "predicted": 10, "skip": None, "range": [9, 13]},
+               {"actual": 5, "predicted": None, "skip": None},
+               {"actual": 5, "predicted": 5, "skip": "缺少面板"}]
+    assert trial_replay.damage_totals(samples) == [1, 3, 2]
 
 
 def test_same_name_gets_suffix_and_bad_name(tmp_path):

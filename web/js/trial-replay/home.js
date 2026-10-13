@@ -29,6 +29,7 @@ function roleLabel(role) {
   if (role === "main") return "主精灵";
   if (role === "link") return "契约召唤";
   if (role === "servant") return "神使";
+  if (role === "companion") return "伴生";
   return role || "—";
 }
 

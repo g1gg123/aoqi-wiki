@@ -57,3 +57,22 @@ def test_initial_check_compares_predicted_with_report():
     diff = [d for d in check["differences"] if d["unit"] == "0:1" and d["field"] == "hp"]
     assert diff and diff[0]["expected"] == 777
     assert set(check) == {"key", "name", "checked", "matched", "skipped", "differences"}
+
+
+def test_skill_book_written_before_assembly(monkeypatch):
+    # 战报用过的非图鉴技能要在装配前进技能簿（否则技能簿子句不翻译），并按布阵编号传给 trial_input
+    entry = {"id": 999001, "multiplier": 1.0, "clauses": [], "kind_hint": "normal"}
+    monkeypatch.setattr(trial_replay, "skill_book_from_report",
+                        lambda src, b, owners=None: {"0:1": {"999001": entry}})
+    seen = []
+    real = trial_replay.trial_input
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("skill_books"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(trial_replay, "trial_input", spy)
+    inp, _m, _w = trial_replay.build_input(trial_src(), LEFT, RIGHT, report(), {}, {})
+    assert seen == [None, {"0:100": {"999001": entry}}]
+    by = {u["uid"]: u for u in inp["units"]}
+    assert by["0:1"]["skill_book"]["999001"]["id"] == 999001

@@ -439,6 +439,18 @@ def build_input(src, left, right, battle, presets, plugins, handler_races=(), su
     if match["problems"]:
         raise TrialReplayError("布阵与战报对不上", match["problems"])
 
+    # 2b. 战报用过的非图鉴技能（通灵、形态、皮肤）要在装配前写入技能簿，其子句才会翻译成插件：
+    #     有技能簿时带上它重新构建一次（与 from-report 同口径），再对号一次保持映射一致
+    book = skill_book_from_report(src, battle, {uid: f["race_id"] for uid, f in match["fighters"].items()})
+    lineup_books = {old_uid: book[rep_uid] for old_uid, rep_uid in match["mapping"].items() if book.get(rep_uid)}
+    if lineup_books:
+        inp, warnings = trial_input(src, l_side, r_side, "精灵试用", presets, plugins,
+                                    handler_races=handler_races, summon_pairs=summon_pairs,
+                                    skill_books=lineup_books)
+        match = match_units(src, inp["units"], battle)
+        if match["problems"]:
+            raise TrialReplayError("布阵与战报对不上", match["problems"])
+
     # 3. 记下开战预测（按战报 uid 索引）
     predicted = {}
     units_by_old_uid = {u["uid"]: u for u in inp["units"]}
@@ -525,8 +537,7 @@ def build_input(src, left, right, battle, presets, plugins, handler_races=(), su
             }
             u["observation"] = observation_fields(f)
 
-    # 7. 技能簿补充
-    book = skill_book_from_report(src, battle, {uid: f["race_id"] for uid, f in match["fighters"].items()})
+    # 7. 技能簿补充（伴生单位等装配后才出现的单位在这里补）
     for u in inp["units"]:
         skills = u.get("skills") or {}
         catalog = {skills[k]["id"] for k in ("normal", "ultimate")
@@ -648,6 +659,21 @@ def git_version(program_dir, runner=subprocess.run):
         return {"commit": None, "dirty": None, "reason": "取不到代码版本：%s" % e}
 
 
+def damage_totals(samples):
+    """伤害样本 → [逐点相等, 样本数, 逐点相等或落在区间]，口径同 tools/trial_regress.py。"""
+    ok = cnt = fit = 0
+    for s in samples:
+        if s.get("predicted") is None or s.get("skip"):
+            continue
+        cnt += 1
+        exact = abs(s["actual"] - s["predicted"]) < 0.5
+        ok += exact
+        rng = s.get("range")
+        if exact or (rng is not None and rng[0] <= s["actual"] <= rng[1]):
+            fit += 1
+    return [ok, cnt, fit]
+
+
 def run_study(base_dir, name, sources, left, right, swap, ctx, parent=None, now=None):
     """执行试用回放并保存为研究目录。"""
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
@@ -670,6 +696,7 @@ def run_study(base_dir, name, sources, left, right, swap, ctx, parent=None, now=
         successful_results = []
         failed_battles = []
         all_samples = []
+        regress_totals = {}
 
         for idx, src_item in enumerate(sources, 1):
             src_file = src_item.get("file")
@@ -712,6 +739,7 @@ def run_study(base_dir, name, sources, left, right, swap, ctx, parent=None, now=
                     s_copy["battle_dir"] = b_dir_name
                     all_samples.append(s_copy)
                 successful_results.append(res)
+                regress_totals[b_dir_name] = damage_totals(res.get("damage_samples") or [])
                 study_battles.append({
                     "dir": b_dir_name,
                     "battle_id": b.get("battle_id"),
@@ -758,6 +786,10 @@ def run_study(base_dir, name, sources, left, right, swap, ctx, parent=None, now=
         summary["failed"] = failed_battles
         with open(os.path.join(tmp_dir, "summary.json"), "w", encoding="utf-8") as f:
             json.dump(summary, f, ensure_ascii=False, indent=1)
+
+        # 回归格式（同 tools/trial_regress.py）：汇总页与对比页据此显示伤害逐点相等与含区间
+        with open(os.path.join(battles_dir, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump(regress_totals, f, ensure_ascii=False, indent=0)
 
         with open(os.path.join(tmp_dir, "damage-samples.jsonl"), "w", encoding="utf-8") as f:
             for s in all_samples:
