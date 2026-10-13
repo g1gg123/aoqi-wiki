@@ -3,6 +3,7 @@
 模拟接口（`/api/catalog`、`/api/simulate` 等）由 `SimContext` 提供官方资源：第一次用到时加载并常驻，
 加载失败只影响模拟接口（503），查看器不受影响。
 """
+import base64
 import copy
 import inspect
 import json
@@ -10,9 +11,12 @@ import math
 import mimetypes
 import os
 import re
+import secrets
+import shutil
 import socketserver
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -22,18 +26,33 @@ from aoqi_client.panel import PanelError, template_key
 from aoqi_client.pcap import PcapError
 from aoqi_client.summon import base_race
 
-from . import webdata
+from . import trial_replay, webdata
 from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
-                     lineup_from_opponent)
+                     lineup_from_opponent, trial_input)
 from .model import PANEL_KEYS
+from .trial_replay import TrialReplayError
 from .webdata import WebDataError
 
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
          ".svg": "image/svg+xml", ".png": "image/png"}
 POST_LIMIT = 1024 * 1024                          # POST 请求体上限（规格第四节）
+UPLOAD_LIMIT = 32 * 1024 * 1024                  # 试用战报上传请求体上限（32 MB）
+UPLOAD_FILES = 20                                 # 每次上传文件数上限
+STAGING_TTL = 86400                               # 暂存生命周期（1 天）
+STAGING_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 TRIAL_SCENE = "精灵试用"
 ENCODED_NOTE = "导出代码待游戏验证"
+
+
+class RawResponse(object):
+    """自定义原始 HTTP 响应（如 CSV/JSONL 文件下载）。"""
+
+    def __init__(self, body, content_type, headers=None, status=200):
+        self.body = body
+        self.content_type = content_type
+        self.headers = headers or {}
+        self.status = status
 
 
 class NotFound(Exception):
@@ -2160,6 +2179,389 @@ def _formation_encode(body):
     return {"code": encode(formation), "note": ENCODED_NOTE}
 
 
+def _replays_dir(root):
+    path = webdata.resolve(root, "sim/web/trial-replays")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _staging_dir(root):
+    path = os.path.join(_replays_dir(root), "_staging")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _get_staging(root, token):
+    if not isinstance(token, str) or not STAGING_TOKEN_RE.fullmatch(token):
+        raise WebDataError("暂存令牌无效")
+    s_dir = os.path.join(_staging_dir(root), token)
+    if not os.path.isdir(s_dir):
+        raise NotFound("暂存已过期，请重新导入")
+    return s_dir
+
+
+def _trial_replay_inspect(sim, root, body):
+    files = body.get("files") or []
+    captures = body.get("captures") or []
+    if not files and not captures:
+        raise WebDataError("files 与 captures 至少提供一个")
+    if not isinstance(files, list) or not isinstance(captures, list):
+        raise WebDataError("files 和 captures 应为列表")
+    if len(files) + len(captures) > UPLOAD_FILES:
+        raise WebDataError("上传文件总数不能超过 %d 个" % UPLOAD_FILES)
+
+    token = secrets.token_hex(16)
+    st_dir = os.path.join(_staging_dir(root), token)
+    os.makedirs(st_dir, exist_ok=True)
+
+    meta_files = []
+    files_out = []
+    file_idx = 0
+
+    skill_execute = None
+    if sim is not None:
+        try:
+            skill_execute = sim.src().get("skill_execute")
+        except Exception:
+            pass
+
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name") or ("file_%d" % file_idx)
+        b64_data = item.get("data")
+        raw_bytes = None
+        if b64_data is not None:
+            try:
+                raw_bytes = base64.b64decode(b64_data)
+            except Exception:
+                files_out.append({
+                    "name": name,
+                    "error": "文件内容不是合法的 base64",
+                    "battles": [],
+                })
+                file_idx += 1
+                continue
+        else:
+            files_out.append({
+                "name": name,
+                "error": "缺少文件数据",
+                "battles": [],
+            })
+            file_idx += 1
+            continue
+
+        bin_name = "f%d.bin" % file_idx
+        with open(os.path.join(st_dir, bin_name), "wb") as f:
+            f.write(raw_bytes)
+
+        report_res = trial_replay.read_report(name, raw_bytes, ports=(8000, 8001), skill_execute=skill_execute)
+        insp = report_res.get("inspection")
+        if insp:
+            insp_name = "i%d.json" % file_idx
+            with open(os.path.join(st_dir, insp_name), "w", encoding="utf-8") as f:
+                json.dump(insp, f, ensure_ascii=False)
+
+        b_list = []
+        for b in report_res.get("battles") or []:
+            b_item = dict(b)
+            b_item["key"] = "%d:%d" % (file_idx, b["index"])
+            b_list.append(b_item)
+
+        meta_files.append({
+            "file_idx": file_idx,
+            "name": name,
+            "bin": bin_name,
+            "insp": "i%d.json" % file_idx if insp else None,
+        })
+
+        files_out.append({
+            "name": name,
+            "error": report_res.get("error"),
+            "battles": b_list,
+        })
+        file_idx += 1
+
+    for name in captures:
+        if not isinstance(name, str):
+            continue
+        if not name or "/" in name or "\\" in name or not name.endswith(".pcapng"):
+            raise WebDataError("抓包文件名不合法：%s" % name)
+        if sim is None:
+            raise SimUnavailable("服务未启用模拟功能")
+        pcap_path = os.path.join(sim.capture_dir, "capture", name)
+        if not os.path.isfile(pcap_path):
+            raise NotFound("找不到抓包：%s" % name)
+
+        with open(pcap_path, "rb") as f:
+            raw_bytes = f.read()
+
+        bin_name = "f%d.bin" % file_idx
+        with open(os.path.join(st_dir, bin_name), "wb") as f:
+            f.write(raw_bytes)
+
+        report_res = trial_replay.read_report(name, raw_bytes, ports=(8000, 8001), skill_execute=skill_execute)
+        insp = report_res.get("inspection")
+        if insp:
+            insp_name = "i%d.json" % file_idx
+            with open(os.path.join(st_dir, insp_name), "w", encoding="utf-8") as f:
+                json.dump(insp, f, ensure_ascii=False)
+
+        b_list = []
+        for b in report_res.get("battles") or []:
+            b_item = dict(b)
+            b_item["key"] = "%d:%d" % (file_idx, b["index"])
+            b_list.append(b_item)
+
+        meta_files.append({
+            "file_idx": file_idx,
+            "name": name,
+            "bin": bin_name,
+            "insp": "i%d.json" % file_idx if insp else None,
+        })
+
+        files_out.append({
+            "name": name,
+            "error": report_res.get("error"),
+            "battles": b_list,
+        })
+        file_idx += 1
+
+    with open(os.path.join(st_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"files": meta_files}, f, ensure_ascii=False)
+
+    return {"token": token, "files": files_out}
+
+
+def _trial_replay_match(sim, root, body):
+    token = body.get("token")
+    st_dir = _get_staging(root, token)
+    keys = body.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise WebDataError("缺少待检查场次 keys")
+    left = body.get("left")
+    right = body.get("right")
+    swap = bool(body.get("swap", False))
+
+    if sim is None:
+        raise SimUnavailable("服务未启用模拟功能")
+
+    inp_lineup = None
+    lineup_exc = None
+    try:
+        l_side, r_side = (right, left) if swap else (left, right)
+        inp_lineup, _ = trial_input(sim.src(), l_side, r_side, "精灵试用", sim.presets(), sim.plugins(),
+                                    handler_races=sim.handler_races(), summon_pairs=sim.summon_pairs())
+    except LineupError as e:
+        lineup_exc = e
+
+    battles_out = []
+    for key in keys:
+        if not isinstance(key, str) or ":" not in key:
+            raise WebDataError("场次 key 不合法：%s" % key)
+        parts = key.split(":", 1)
+        try:
+            f_idx = int(parts[0])
+            b_idx = int(parts[1])
+        except ValueError:
+            raise WebDataError("场次 key 不合法：%s" % key)
+
+        insp_file = os.path.join(st_dir, "i%d.json" % f_idx)
+        if not os.path.isfile(insp_file):
+            raise NotFound("找不到该场战报：%s" % key)
+        with open(insp_file, encoding="utf-8") as f:
+            insp = json.load(f)
+
+        battles = insp.get("battles") or []
+        if b_idx < 1 or b_idx > len(battles):
+            raise NotFound("战报场次超出范围：%s" % key)
+        b = battles[b_idx - 1]
+
+        fighters = b.get("fighters") or []
+        actions = b.get("actions") or []
+        if insp.get("capture_complete") is False:
+            raise WebDataError("第 %s 场不可用：抓包不完整" % key)
+        if not fighters or not actions:
+            raise WebDataError("第 %s 场不可用：战报缺少初始单位或行动记录" % key)
+
+        if lineup_exc is not None:
+            battles_out.append({
+                "key": key,
+                "battle_id": b.get("battle_id"),
+                "rows": [],
+                "problems": list(lineup_exc.details),
+                "error": str(lineup_exc),
+            })
+        else:
+            try:
+                m = trial_replay.match_units(sim.src(), inp_lineup["units"], b)
+                battles_out.append({
+                    "key": key,
+                    "battle_id": b.get("battle_id"),
+                    "rows": m["rows"],
+                    "problems": m["problems"],
+                    "error": None,
+                })
+            except Exception as e:
+                battles_out.append({
+                    "key": key,
+                    "battle_id": b.get("battle_id"),
+                    "rows": [],
+                    "problems": [str(e)],
+                    "error": str(e),
+                })
+
+    return {"battles": battles_out}
+
+
+def _trial_replay_run(sim, root, program_dir, body):
+    token = body.get("token")
+    st_dir = _get_staging(root, token)
+    name = body.get("name")
+    if not isinstance(name, str) or not trial_replay.NAME_RE.fullmatch(name):
+        raise WebDataError("研究名只允许中文、字母、数字、-、_（1–60 个字符，不能以 _ 开头）")
+    keys = body.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise WebDataError("缺少待运行场次 keys")
+    left = body.get("left")
+    right = body.get("right")
+    swap = bool(body.get("swap", False))
+
+    if sim is None:
+        raise SimUnavailable("服务未启用模拟功能")
+
+    meta_file = os.path.join(st_dir, "meta.json")
+    meta_map = {}
+    if os.path.isfile(meta_file):
+        try:
+            with open(meta_file, encoding="utf-8") as f:
+                for item in json.load(f).get("files") or []:
+                    meta_map[item.get("file_idx")] = item.get("name")
+        except Exception:
+            pass
+
+    sources = []
+    for key in keys:
+        if not isinstance(key, str) or ":" not in key:
+            raise WebDataError("场次 key 不合法：%s" % key)
+        parts = key.split(":", 1)
+        try:
+            f_idx = int(parts[0])
+            b_idx = int(parts[1])
+        except ValueError:
+            raise WebDataError("场次 key 不合法：%s" % key)
+
+        insp_file = os.path.join(st_dir, "i%d.json" % f_idx)
+        if not os.path.isfile(insp_file):
+            raise NotFound("找不到该场战报：%s" % key)
+        with open(insp_file, encoding="utf-8") as f:
+            insp = json.load(f)
+
+        battles = insp.get("battles") or []
+        if b_idx < 1 or b_idx > len(battles):
+            raise NotFound("战报场次超出范围：%s" % key)
+        b = battles[b_idx - 1]
+
+        fighters = b.get("fighters") or []
+        actions = b.get("actions") or []
+        if insp.get("capture_complete") is False:
+            raise WebDataError("第 %s 场不可用：抓包不完整" % key)
+        if not fighters or not actions:
+            raise WebDataError("第 %s 场不可用：战报缺少初始单位或行动记录" % key)
+
+        file_name = meta_map.get(f_idx) or ("f%d.bin" % f_idx)
+        sources.append({"file": file_name, "battle": b})
+
+    ctx = trial_replay.Context()
+    ctx.src = sim.src()
+    ctx.plugins = sim.plugins()
+    ctx.presets = sim.presets()
+    ctx.handler_races = sim.handler_races()
+    ctx.summon_pairs = sim.summon_pairs()
+    ctx.code_version = lambda: trial_replay.git_version(program_dir)
+
+    replays_root = _replays_dir(root)
+    study_data = trial_replay.run_study(replays_root, name, sources, left, right, swap, ctx)
+    shutil.rmtree(st_dir, ignore_errors=True)
+    return {"study": study_data, "path": "sim/web/trial-replays/%s" % study_data["name"]}
+
+
+def _trial_replay_rerun(sim, root, program_dir, body):
+    study_name = body.get("study")
+    replays_root = _replays_dir(root)
+    existing = [s["name"] for s in trial_replay.list_studies(replays_root)]
+    if not study_name or study_name not in existing:
+        raise NotFound("找不到研究：%s" % study_name)
+
+    mode = body.get("mode")
+    name = body.get("name")
+    left = body.get("left")
+    right = body.get("right")
+    swap = body.get("swap")
+
+    if sim is None:
+        raise SimUnavailable("服务未启用模拟功能")
+
+    ctx = trial_replay.Context()
+    ctx.src = sim.src()
+    ctx.plugins = sim.plugins()
+    ctx.presets = sim.presets()
+    ctx.handler_races = sim.handler_races()
+    ctx.summon_pairs = sim.summon_pairs()
+    ctx.code_version = lambda: trial_replay.git_version(program_dir)
+
+    study_data = trial_replay.rerun_study(replays_root, study_name, mode, ctx, name,
+                                          left=left, right=right, swap=swap)
+    return {"study": study_data, "path": "sim/web/trial-replays/%s" % study_data["name"]}
+
+
+def _trial_replays_list(root):
+    replays_root = _replays_dir(root)
+    return {"studies": trial_replay.list_studies(replays_root)}
+
+
+def _trial_replay_samples(root, flat):
+    study_name = flat.get("study")
+    if not study_name:
+        raise WebDataError("缺少参数 study")
+    replays_root = _replays_dir(root)
+    existing = [s["name"] for s in trial_replay.list_studies(replays_root)]
+    if study_name not in existing:
+        raise NotFound("找不到研究：%s" % study_name)
+
+    study_dir = os.path.join(replays_root, study_name)
+    samples = trial_replay.load_samples(study_dir)
+    samples = trial_replay.filter_samples(
+        samples,
+        actor=flat.get("actor"),
+        target=flat.get("target"),
+        skill=flat.get("skill"),
+        result=flat.get("result"),
+        crit=flat.get("crit"),
+        block=flat.get("block"),
+    )
+
+    fmt = flat.get("format") or "json"
+    if fmt == "json":
+        return {"samples": samples}
+    elif fmt == "csv":
+        csv_text = trial_replay.samples_csv(samples)
+        encoded_fn = urllib.parse.quote(study_name)
+        headers = {
+            "Content-Disposition": "attachment; filename*=UTF-8''%s-samples.csv" % encoded_fn
+        }
+        return RawResponse(csv_text, "text/csv; charset=utf-8", headers)
+    elif fmt == "jsonl":
+        jsonl_text = trial_replay.samples_jsonl(samples)
+        encoded_fn = urllib.parse.quote(study_name)
+        headers = {
+            "Content-Disposition": "attachment; filename*=UTF-8''%s-samples.jsonl" % encoded_fn
+        }
+        return RawResponse(jsonl_text, "application/x-ndjson; charset=utf-8", headers)
+    else:
+        raise WebDataError("不支持的格式：%s" % fmt)
+
+
 def make_handler(root, web_dir, program_dir, sim=None):
     def param(query, name):
         values = query.get(name)
@@ -2232,6 +2634,10 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _sim_summary(root, param(query, "run"))
         if path == "/api/lineups":
             return _lineups_get(root)
+        if path == "/api/trial-replays":
+            return _trial_replays_list(root)
+        if path == "/api/trial-replay/samples":
+            return _trial_replay_samples(root, flat)
         raise NotFound("未知接口：%s" % path)
 
     def post_api(path, body):
@@ -2243,18 +2649,29 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _simulate(need_sim(), root, body)
         if path == "/api/lineups":
             return _lineups_post(root, body)
+        if path == "/api/trial-replay/inspect":
+            return _trial_replay_inspect(sim, root, body)
+        if path == "/api/trial-replay/match":
+            return _trial_replay_match(need_sim(), root, body)
+        if path == "/api/trial-replay/run":
+            return _trial_replay_run(need_sim(), root, program_dir, body)
+        if path == "/api/trial-replay/rerun":
+            return _trial_replay_rerun(need_sim(), root, program_dir, body)
         raise NotFound("未知接口：%s" % path)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):          # 不刷屏
             pass
 
-        def _send(self, code, ctype, body):
+        def _send(self, code, ctype, body, headers=None):
             data = body if isinstance(body, bytes) else body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            if headers:
+                for k, v in headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
@@ -2263,7 +2680,7 @@ def make_handler(root, web_dir, program_dir, sim=None):
 
         def _fail(self, e):
             """异常 → HTTP 状态码：模拟资源不可用 503，布阵/路径/代码/养成编码问题 400，找不到 404。"""
-            if isinstance(e, LineupError):
+            if isinstance(e, (LineupError, TrialReplayError)):
                 self._json(400, {"error": str(e), "details": list(e.details)})
             elif isinstance(e, (WebDataError, FormationCodeError, PanelError)):
                 self._json(400, {"error": str(e)})
@@ -2276,16 +2693,16 @@ def make_handler(root, web_dir, program_dir, sim=None):
             else:
                 self._json(500, {"error": "服务器内部错误：%s" % e})
 
-        def _read_body(self):
-            """读取并解析 POST 请求体：只接受 1 MB 以内的 JSON 对象。"""
+        def _read_body(self, limit=POST_LIMIT):
+            """读取并解析 POST 请求体：只接受 limit 以内的 JSON 对象。"""
             length = self.headers.get("Content-Length")
             try:
                 size = int(length)
             except (TypeError, ValueError):
                 raise WebDataError("请求体过大或缺少长度")
-            if size < 0 or size > POST_LIMIT:
+            if size < 0 or size > limit:
                 # 先读掉（有上限）再回 400：没读完就回复时 Windows 客户端偶尔收到「连接被中断」
-                if 0 < size <= POST_LIMIT * 8:
+                if 0 < size <= limit * 8:
                     self.rfile.read(size)
                 self.close_connection = True
                 raise WebDataError("请求体过大或缺少长度")
@@ -2304,7 +2721,11 @@ def make_handler(root, web_dir, program_dir, sim=None):
             url = urlparse(self.path)
             if url.path.startswith("/api/"):
                 try:
-                    self._json(200, api(url.path, parse_qs(url.query)))
+                    res = api(url.path, parse_qs(url.query))
+                    if isinstance(res, RawResponse):
+                        self._send(res.status, res.content_type, res.body, res.headers)
+                    else:
+                        self._json(200, res)
                 except Exception as e:               # 统一在 _fail 里映射状态码，避免连接被直接断开
                     self._fail(e)
                 return
@@ -2316,7 +2737,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
                 self._json(404, {"error": "未知接口：%s" % url.path})
                 return
             try:
-                body = self._read_body()
+                limit = UPLOAD_LIMIT if url.path == "/api/trial-replay/inspect" else POST_LIMIT
+                body = self._read_body(limit=limit)
                 self._json(200, post_api(url.path, body))
             except Exception as e:
                 self._fail(e)
@@ -2356,5 +2778,26 @@ class _Server(ThreadingHTTPServer):
         self.server_port = port
 
 
+def _clean_staging(root):
+    """服务启动时清理修改时间超过 STAGING_TTL 的暂存目录。"""
+    try:
+        replays_root = webdata.resolve(root, "sim/web/trial-replays")
+        staging_root = os.path.join(replays_root, "_staging")
+        if os.path.isdir(staging_root):
+            now = time.time()
+            for name in os.listdir(staging_root):
+                sub = os.path.join(staging_root, name)
+                if os.path.isdir(sub):
+                    try:
+                        mtime = os.path.getmtime(sub)
+                        if now - mtime > STAGING_TTL:
+                            shutil.rmtree(sub, ignore_errors=True)
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+
 def make_server(root, port, web_dir, program_dir, sim=None):
+    _clean_staging(root)
     return _Server(("127.0.0.1", port), make_handler(root, web_dir, program_dir, sim))

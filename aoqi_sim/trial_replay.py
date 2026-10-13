@@ -1,20 +1,31 @@
 """试用回放：读战报、单位对号、构建输入、开战初值检查。"""
 import copy
+import csv
+import datetime
+import io
 import json
+import os
+import re
+import secrets
+import shutil
 import struct
+import subprocess
 
 from aoqi_client.battle_report import inspect_messages, inspect_pcap
 from aoqi_client.pcap import PcapError
 
+from . import replay as replay_mod
 from .assemble import SPIRIT_COMPANIONS
 from .companion import CompanionError, companion_spec, summon_spec
 from .inputs import (_identify_aliens, _identify_clones, observation_fields,
                      skill_book_from_report, slot_from_xy)
-from .lineup import _base_of, trial_input
+from .lineup import LineupError, _base_of, trial_input
 from .model import normalize_input
 
 PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
 INITIAL_FIELDS = ("max_hp", "hp", "vigour", "shield", "element")
+# 首字符不许是「_」：列表跳过 _ 开头的目录（_staging 暂存）
+NAME_RE = re.compile(r"^[一-龥A-Za-z0-9-][一-龥A-Za-z0-9_-]{0,59}$")
 
 
 class TrialReplayError(ValueError):
@@ -600,3 +611,400 @@ def initial_check(inp, battle):
         "skipped": skipped,
         "differences": differences,
     }
+
+
+class Context(object):
+    """试用回放执行上下文容器。"""
+
+    def __init__(self, src=None, plugins=None, presets=None, handler_races=(),
+                 summon_pairs=None, handlers=None, replay=None, code_version=None):
+        self.src = src
+        self.plugins = plugins
+        self.presets = presets
+        self.handler_races = handler_races
+        self.summon_pairs = summon_pairs
+        self.handlers = handlers
+        self.replay = replay or replay_mod.replay
+        self.code_version = code_version
+
+
+def git_version(program_dir, runner=subprocess.run):
+    """获取代码版本（commit, dirty, reason）。"""
+    try:
+        r1 = runner(["git", "rev-parse", "HEAD"], cwd=program_dir,
+                    capture_output=True, text=True, timeout=5)
+        if r1.returncode != 0:
+            return {"commit": None, "dirty": None, "reason": "取不到代码版本：%s" % (r1.stderr or "").strip()}
+        r2 = runner(["git", "status", "--porcelain"], cwd=program_dir,
+                    capture_output=True, text=True, timeout=5)
+        if r2.returncode != 0:
+            return {"commit": None, "dirty": None, "reason": "取不到代码版本：%s" % (r2.stderr or "").strip()}
+        return {
+            "commit": r1.stdout.strip(),
+            "dirty": bool(r2.stdout.strip()),
+            "reason": None,
+        }
+    except Exception as e:
+        return {"commit": None, "dirty": None, "reason": "取不到代码版本：%s" % e}
+
+
+def run_study(base_dir, name, sources, left, right, swap, ctx, parent=None, now=None):
+    """执行试用回放并保存为研究目录。"""
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise TrialReplayError("研究名只允许中文、字母、数字、-、_（1–60 个字符，不能以 _ 开头）")
+
+    target_name = name
+    suffix = 2
+    while os.path.exists(os.path.join(base_dir, target_name)):
+        target_name = "%s-%d" % (name, suffix)
+        suffix += 1
+
+    tmp_name = ".tmp-%s-%s" % (target_name, secrets.token_hex(4))
+    tmp_dir = os.path.join(base_dir, tmp_name)
+    os.makedirs(tmp_dir, exist_ok=True)
+
+    try:
+        battles_dir = os.path.join(tmp_dir, "battles")
+        os.makedirs(battles_dir, exist_ok=True)
+        study_battles = []
+        successful_results = []
+        failed_battles = []
+        all_samples = []
+
+        for idx, src_item in enumerate(sources, 1):
+            src_file = src_item.get("file")
+            b = src_item.get("battle") or {}
+            bid = str(b.get("battle_id") or "b%d" % idx)
+            safe_bid = re.sub(r"[^0-9A-Za-z_.-]", "_", bid)
+            b_dir_name = "%02d-%s" % (idx, safe_bid)
+            b_full_dir = os.path.join(battles_dir, b_dir_name)
+            os.makedirs(b_full_dir, exist_ok=True)
+
+            try:
+                inp, match, _w = build_input(
+                    ctx.src, left, right, b, ctx.presets, ctx.plugins,
+                    handler_races=ctx.handler_races, summon_pairs=ctx.summon_pairs, swap=swap
+                )
+            except (TrialReplayError, LineupError) as exc:
+                details = getattr(exc, "details", None)
+                if details:
+                    prefixed = ["第 %d 场：%s" % (idx, d) for d in details]
+                else:
+                    prefixed = ["第 %d 场：%s" % (idx, str(exc))]
+                raise TrialReplayError(str(exc), prefixed)
+
+            insp_data = {"status": "found", "capture_complete": True, "battles": [b]}
+            with open(os.path.join(b_full_dir, "inspection.json"), "w", encoding="utf-8") as f:
+                json.dump(insp_data, f, ensure_ascii=False, indent=1)
+            with open(os.path.join(b_full_dir, "input.json"), "w", encoding="utf-8") as f:
+                json.dump(inp, f, ensure_ascii=False, indent=1)
+
+            replay_fn = getattr(ctx, "replay", None) or replay_mod.replay
+            try:
+                res = replay_fn(inp, b, ctx.plugins, handlers=getattr(ctx, "handlers", None))
+                res["checks"].append(initial_check(inp, b))
+                res["input"] = "input.json"
+                res["inspection"] = "inspection.json"
+                with open(os.path.join(b_full_dir, "replay.json"), "w", encoding="utf-8") as f:
+                    json.dump(res, f, ensure_ascii=False, indent=1)
+                for s in res.get("damage_samples") or []:
+                    s_copy = dict(s)
+                    s_copy["battle_dir"] = b_dir_name
+                    all_samples.append(s_copy)
+                successful_results.append(res)
+                study_battles.append({
+                    "dir": b_dir_name,
+                    "battle_id": b.get("battle_id"),
+                    "file": src_file,
+                    "status": "完成",
+                    "error": None,
+                    "match": match["rows"],
+                })
+            except Exception as exc:
+                err_str = "%s: %s" % (type(exc).__name__, exc)
+                failed_battles.append({"battle_dir": b_dir_name, "error": err_str})
+                study_battles.append({
+                    "dir": b_dir_name,
+                    "battle_id": b.get("battle_id"),
+                    "file": src_file,
+                    "status": "运行失败",
+                    "error": err_str,
+                    "match": match["rows"],
+                })
+
+        if successful_results:
+            summary = replay_mod.summarize(successful_results)
+        else:
+            summary = {"battles": [], "checks": [], "unexplained_count": 0}
+
+        sum_checked = sum(c.get("checked", 0) for r in successful_results
+                          for c in r.get("checks", []) if c.get("key") == "initial")
+        sum_matched = sum(c.get("matched", 0) for r in successful_results
+                          for c in r.get("checks", []) if c.get("key") == "initial")
+        merged_skipped = {}
+        for r in successful_results:
+            for c in r.get("checks", []):
+                if c.get("key") == "initial":
+                    for k, v in c.get("skipped", {}).items():
+                        merged_skipped[k] = merged_skipped.get(k, 0) + v
+        initial_summary = {
+            "key": "initial",
+            "name": "开战初值",
+            "checked": sum_checked,
+            "matched": sum_matched,
+            "skipped": merged_skipped,
+        }
+        summary["checks"].append(initial_summary)
+        summary["failed"] = failed_battles
+        with open(os.path.join(tmp_dir, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=1)
+
+        with open(os.path.join(tmp_dir, "damage-samples.jsonl"), "w", encoding="utf-8") as f:
+            for s in all_samples:
+                f.write(json.dumps(s, ensure_ascii=False) + "\n")
+
+        code_ver = ctx.code_version() if callable(getattr(ctx, "code_version", None)) else None
+        created_time = now or datetime.datetime.now().isoformat()
+        study_data = {
+            "version": 1,
+            "name": target_name,
+            "path": target_name,
+            "created": created_time,
+            "code": code_ver,
+            "left": left,
+            "right": right,
+            "swap": swap,
+            "scene": "精灵试用",
+            "parent": parent,
+            "battles": study_battles,
+        }
+        with open(os.path.join(tmp_dir, "study.json"), "w", encoding="utf-8") as f:
+            json.dump(study_data, f, ensure_ascii=False, indent=1)
+
+        final_dir = os.path.join(base_dir, target_name)
+        os.rename(tmp_dir, final_dir)
+        return study_data
+    except Exception:
+        if os.path.exists(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def rerun_study(base_dir, study_name, mode, ctx, name, left=None, right=None, swap=None):
+    """根据已有研究重跑回放。"""
+    study_file = os.path.join(base_dir, study_name, "study.json")
+    if not os.path.isfile(study_file):
+        raise TrialReplayError("找不到原研究：%s" % study_name)
+    with open(study_file, encoding="utf-8") as f:
+        old_study = json.load(f)
+
+    if mode == "code":
+        use_left = old_study["left"]
+        use_right = old_study["right"]
+        use_swap = old_study["swap"]
+    elif mode == "lineup":
+        use_left = left if left is not None else old_study["left"]
+        use_right = right if right is not None else old_study["right"]
+        use_swap = swap if swap is not None else old_study["swap"]
+    else:
+        raise TrialReplayError("未知的重跑模式：%s" % mode)
+
+    sources = []
+    for b in old_study.get("battles") or []:
+        b_dir = b["dir"]
+        insp_file = os.path.join(base_dir, study_name, "battles", b_dir, "inspection.json")
+        if not os.path.isfile(insp_file):
+            raise TrialReplayError("原研究缺少战报检查文件：%s" % insp_file)
+        with open(insp_file, encoding="utf-8") as f:
+            insp = json.load(f)
+        battles = insp.get("battles") or []
+        if not battles:
+            raise TrialReplayError("原检查文件里没有战报：%s" % insp_file)
+        sources.append({"file": b.get("file"), "battle": battles[0]})
+
+    return run_study(base_dir, name, sources, use_left, use_right, use_swap, ctx, parent=study_name)
+
+
+def list_studies(base_dir):
+    """列出目录下的所有试用回放研究，按创建时间倒序。"""
+    if not os.path.isdir(base_dir):
+        return []
+    studies = []
+    for name in os.listdir(base_dir):
+        if name.startswith(".") or name.startswith("_"):
+            continue
+        s_dir = os.path.join(base_dir, name)
+        if not os.path.isdir(s_dir):
+            continue
+        study_file = os.path.join(s_dir, "study.json")
+        if not os.path.isfile(study_file):
+            continue
+        try:
+            with open(study_file, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        rate = None
+        summary_file = os.path.join(s_dir, "summary.json")
+        if os.path.isfile(summary_file):
+            try:
+                with open(summary_file, encoding="utf-8") as f:
+                    sum_data = json.load(f)
+                total_checked = sum(c.get("checked", 0) for c in sum_data.get("checks", []))
+                total_matched = sum(c.get("matched", 0) for c in sum_data.get("checks", []))
+                rate = {"matched": total_matched, "checked": total_checked}
+            except Exception:
+                rate = None
+        battles_list = data.get("battles") or []
+        failed_cnt = sum(1 for b in battles_list if b.get("status") == "运行失败")
+        studies.append({
+            "name": data.get("name") or name,
+            "created": data.get("created"),
+            "battles": len(battles_list),
+            "failed": failed_cnt,
+            "code": data.get("code"),
+            "parent": data.get("parent"),
+            "rate": rate,
+        })
+    studies.sort(key=lambda s: str(s.get("created") or ""), reverse=True)
+    return studies
+
+
+def load_samples(study_dir):
+    """读取指定研究目录下的伤害样本列表。"""
+    samples_file = os.path.join(study_dir, "damage-samples.jsonl")
+    if not os.path.isfile(samples_file):
+        return []
+    samples = []
+    with open(samples_file, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                samples.append(json.loads(line))
+    return samples
+
+
+def filter_samples(samples, actor=None, target=None, skill=None, result=None, crit=None, block=None):
+    """筛选伤害样本。"""
+    out = []
+    for s in samples:
+        if actor is not None and actor != "" and s.get("actor") != actor:
+            continue
+        if target is not None and target != "" and s.get("target") != target:
+            continue
+        if skill is not None and skill != "" and str(s.get("skill_id")) != str(skill):
+            continue
+        if result is not None and result != "":
+            is_skip = s.get("skip") is not None
+            act = s.get("actual")
+            pred = s.get("predicted")
+            if result == "match":
+                if is_skip or pred != act:
+                    continue
+            elif result == "mismatch":
+                if is_skip or pred == act:
+                    continue
+            elif result == "skip":
+                if not is_skip:
+                    continue
+        if crit is not None and crit != "":
+            expected_crit = True if crit == "1" else False if crit == "0" else None
+            if expected_crit is not None and bool(s.get("critical")) != expected_crit:
+                continue
+        if block is not None and block != "":
+            expected_block = True if block == "1" else False if block == "0" else None
+            if expected_block is not None and bool(s.get("block")) != expected_block:
+                continue
+        out.append(s)
+    return out
+
+
+BASE_CSV_HEADERS = [
+    "场次", "记录号", "大回合", "攻方", "攻方种族", "受击方", "受击方种族",
+    "技能", "技能类别", "段号", "段数", "暴击", "格挡", "截断",
+    "战报值", "预测值", "比值", "差值", "区间下限", "区间上限",
+    "跳过原因", "备注"
+]
+
+
+def _csv_cell(val):
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "是" if val else "否"
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False)
+    return str(val)
+
+
+def samples_csv(samples):
+    """将伤害样本导出为带 BOM 的 CSV 字符串。"""
+    component_keys = sorted(set(
+        k for s in samples
+        if isinstance(s.get("components"), dict)
+        for k in s["components"].keys()
+    ))
+    headers = BASE_CSV_HEADERS + ["乘区:%s" % k for k in component_keys]
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\r\n")
+    writer.writerow(headers)
+
+    for s in samples:
+        actual = s.get("actual")
+        predicted = s.get("predicted")
+
+        if predicted is None or predicted == 0 or actual is None:
+            ratio_str = ""
+        else:
+            ratio_str = "%.4f" % (float(actual) / float(predicted))
+
+        if predicted is None or actual is None:
+            diff_val = ""
+        else:
+            diff_val = actual - predicted
+
+        rng = s.get("range")
+        lower = rng[0] if isinstance(rng, (list, tuple)) and len(rng) > 0 else ""
+        upper = rng[1] if isinstance(rng, (list, tuple)) and len(rng) > 1 else ""
+
+        notes = s.get("notes") or []
+        notes_str = "；".join(str(n) for n in notes) if notes else ""
+
+        row = [
+            _csv_cell(s.get("battle_dir")),
+            _csv_cell(s.get("action_index")),
+            _csv_cell(s.get("round")),
+            _csv_cell(s.get("actor_name") or s.get("actor")),
+            _csv_cell(s.get("actor_race")),
+            _csv_cell(s.get("target_name") or s.get("target")),
+            _csv_cell(s.get("target_race")),
+            _csv_cell(s.get("skill_id")),
+            _csv_cell(s.get("skill_kind")),
+            _csv_cell(s.get("segment")),
+            _csv_cell(s.get("segments")),
+            _csv_cell(s.get("critical")),
+            _csv_cell(s.get("block")),
+            _csv_cell(s.get("capped")),
+            _csv_cell(actual),
+            _csv_cell(predicted),
+            ratio_str,
+            _csv_cell(diff_val),
+            _csv_cell(lower),
+            _csv_cell(upper),
+            _csv_cell(s.get("skip")),
+            notes_str,
+        ]
+
+        comps = s.get("components") if isinstance(s.get("components"), dict) else {}
+        for k in component_keys:
+            row.append(_csv_cell(comps.get(k)))
+
+        writer.writerow(row)
+
+    return "\ufeff" + output.getvalue()
+
+
+def samples_jsonl(samples):
+    """将伤害样本导出为 JSONL 字符串。"""
+    lines = [json.dumps(s, ensure_ascii=False) for s in samples]
+    return "\n".join(lines) + ("\n" if lines else "")
