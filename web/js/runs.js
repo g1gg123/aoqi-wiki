@@ -14,8 +14,11 @@ export async function render(c) {
   } }, "对比所选两个回归");
   const update = () => { btn.disabled = picked.length !== 2; };
 
-  c.append(el("p", {}, el("a", { href: "#/sim", class: "big-link" }, "▶ 试用模拟"),
-    el("span", { class: "muted" }, "　摆阵容、开关规则，批量运行并回放（结果仅供参考）")));
+  c.append(
+    el("p", {}, el("a", { href: "#/trial-replay", class: "big-link" }, "▶ 试用回放"),
+      el("span", { class: "muted" }, "　导入战报对号，套用布阵跑引擎重放，多场汇总与伤害样本")),
+    el("p", {}, el("a", { href: "#/sim", class: "big-link" }, "▶ 试用模拟"),
+      el("span", { class: "muted" }, "　摆阵容、开关规则，批量运行并回放（结果仅供参考）")));
   c.append(el("h2", {}, "回归输出 ", el("span", { class: "muted" }, "（勾选两个后对比；先勾的作为 A）")), btn);
   const rows = data.regressions.map((r) => el("tr", {},
     el("td", {}, el("input", { type: "checkbox", onchange: (e) => {

@@ -71,4 +71,10 @@ export const api = {
   decodeCode: (code) => postJSON("/api/formation/decode", { code }),
   encodeCode: (formation) => postJSON("/api/formation/encode", { formation }),
   simulate: (body) => postJSON("/api/simulate", body),
+  trialInspect: (body) => postJSON("/api/trial-replay/inspect", body),
+  trialMatch: (body) => postJSON("/api/trial-replay/match", body),
+  trialRun: (body) => postJSON("/api/trial-replay/run", body),
+  trialRerun: (body) => postJSON("/api/trial-replay/rerun", body),
+  trialStudies: () => getJSON("/api/trial-replays"),
+  trialSamples: (study, params) => getJSON("/api/trial-replay/samples" + query(Object.assign({ study, format: "json" }, params || {}))),
 };

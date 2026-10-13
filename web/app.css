@@ -232,3 +232,11 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 .diag-head { font-weight: 600; }
 .diag-line { font-size: 12px; word-break: break-all; }
 .diag-line .muted { margin-right: 4px; }
+
+/* ---- 试用回放研究 ---- */
+.trial-wizard { margin-bottom: 24px; }
+.trial-step { margin-top: 16px; }
+.trial-samples-controls { margin: 8px 0; }
+.trial-pagination { margin: 8px 0; display: flex; gap: 8px; align-items: center; }
+.sample-detail-row td { background: var(--panel); padding: 12px; }
+
