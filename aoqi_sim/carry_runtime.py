@@ -3,6 +3,7 @@ import copy
 import math
 import re
 
+from .companion import summon_spec
 from .status import Status
 
 SOURCE = "龙尊专属技能"
@@ -147,12 +148,8 @@ def create_summon(engine, owner, hero_hp=None):
     if not free:
         _report(engine, owner, "full", "己阵没有空位，无法召唤天觉")
         return None
-    template = copy.deepcopy(template)
-    uid = template["uid"]
-    if uid in engine.units:
-        uid = owner.uid + "#天觉契约"
-    template.update({"uid": uid, "slot": free[-1], "team": owner.team,
-                     "relation": {"kind": "天觉契约", "owner": owner.uid}, "_summon_hero_applied": True})
+    uid = template["uid"] if template["uid"] not in engine.units else owner.uid + "#天觉契约"
+    template = summon_spec(owner.spec, uid, free[-1])
     unit = engine._new_unit(template)
     engine.initialize_entry(unit)
     amount = _hero_hp(engine, owner.team) if hero_hp is None else hero_hp

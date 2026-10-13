@@ -10,6 +10,7 @@ import struct
 from collections import defaultdict
 
 from .assemble import companion_inherited_plugins
+from .companion import CompanionError, companion_spec
 from .damage import KINDS, attack_kind, clone_attack_kind
 from .effects import NEEDS_TARGET, PluginError, apply_effect
 from . import miracle as miracle_rules
@@ -1262,44 +1263,23 @@ class Engine(object):
             if source_uid not in self.units:
                 self.unsupported("克隆没有可克隆的精灵", source)
                 return None
-            template = copy.deepcopy(self.units[source_uid].spec)
-            # 继承契约复制来的插件（「继承:」前缀）属于契约精灵的天命，克隆体没有该契约，不带过去
-            template["plugins"] = [item for item in template["plugins"]
-                                   if not (item if isinstance(item, str) else item["id"]).startswith("继承:")]
-            template["name"] = owner.spec.get("name") or template.get("name")
-            # 攻击类型跟随被克隆者，数值取持有者面板对应的攻击（精灵试用 trial-35）
-            kind_of_source = clone_attack_kind(self.units[source_uid].spec)
-            if kind_of_source is not None:
-                template["attack_kind"] = kind_of_source
             slot = self._free_slot(owner.team)
             if slot is None:
                 self.unsupported("己阵没有空位，无法创建克隆体", source)
                 return None
         elif kind == "异灵":
-            template = owner.spec.get("companion")
-            if not isinstance(template, dict):
-                self.unsupported("%s 没有异灵模板，无法创建异灵" % owner_uid, source)
-                return None
-            template = copy.deepcopy(template)
             slot = owner.slot                    # 异灵与本体同格（同格不占新格）
         else:
             self.unsupported("未知的伴生单位类型 %s" % kind, source)
             return None
         uid = "%s#%s" % (owner_uid, kind)
-        relation = {"kind": kind, "owner": owner_uid}
-        if source_uid is not None:
-            relation["source"] = source_uid
-        template.update({"uid": uid, "team": owner.team, "fighter_id": uid, "slot": slot,
-                         "panel": copy.deepcopy(owner.spec["panel"]), "relation": relation,
-                         "initial": None, "handlers": []})
-        if kind == "异灵":
-            # 继承本体的养成插件与天命词条（精灵试用 trial-35：破击率、[固伤提升·1200]、随机增伤都与秩序一致）
-            template["plugins"] = list(template.get("plugins") or []) + companion_inherited_plugins(
-                owner.spec.get("plugins"), template.get("plugins"))
-            template["element"] = owner.spec.get("element")
-            template["tags"] = list(dict.fromkeys(list(template.get("tags") or []) + ["异灵"]))
-        if virtual_contract is not None:
-            template["virtual_contract"] = int(virtual_contract)
+        try:
+            template = companion_spec(owner.spec, kind, uid, slot,
+                                      source_spec=self.units[source_uid].spec if source_uid is not None else None,
+                                      virtual_contract=virtual_contract)
+        except CompanionError as e:
+            self.unsupported(str(e), source)
+            return None
         unit = self._new_unit(template)
         self.bindings.extend(self._bind_spec(template))
         self._emit({"type": "伴生", "unit": uid, "kind": kind, "owner": owner_uid, "slot": slot,
