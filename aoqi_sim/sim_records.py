@@ -149,6 +149,10 @@ def _source_label(source, skill_names=None):
         name = s[3:].strip()
         return "[%s]" % name
 
+    # 元素技:N -> 元素技 N
+    if s.startswith("元素技:"):
+        return "元素技 %s" % s[4:].strip()
+
     # 2. 奇迹:X -> 奇迹「X」
     if s.startswith("奇迹:"):
         name = s[3:].strip()
@@ -1168,6 +1172,9 @@ def _event_to_effect(e):
     if etype == "回血":
         before = e.get("before", 0)
         after = e.get("after", 0)
+        if before == after:
+            # 回血 0（满血或被疗愈衰减抵消）不输出
+            return None
         return {
             "type": "回血",
             "unit": e.get("unit"),
