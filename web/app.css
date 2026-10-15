@@ -225,7 +225,9 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 /* ---- 协议诊断（增量 D：战报观察，独立于预测） ---- */
 .diag-block { margin: 10px 0; }
 .diag-block h3 { margin: 6px 0; }
-.diagnostics { max-height: 320px; overflow: auto; }
+.diag-size-toggle { margin-left: 8px; padding: 2px 8px; font-size: 12px; font-weight: normal; vertical-align: middle; }
+.diagnostics { height: 60vh; min-height: 320px; max-height: none; overflow: auto; resize: vertical; }
+.diagnostics.diagnostics-tall { height: calc(100vh - 120px); }
 .diag { border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: 4px 8px; margin: 4px 0; cursor: pointer; }
 .diag:hover { border-color: var(--accent); }
 .diag.unlocated { border-left-color: var(--muted); cursor: default; }
@@ -234,6 +236,7 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 .diag-line .muted { margin-right: 4px; }
 .diag-badge { display: inline-block; font-size: 11px; color: var(--muted); margin-left: 4px; }
 .diag-filter-bar { margin: 6px 0; font-size: 12px; }
+.diagnostics .diag-filter-bar { position: sticky; top: -8px; /* 抵消 .pane 的 8px 内边距，避免滚过的文字从上方露出 */ z-index: 1; background: var(--panel); padding: 4px 0; border-bottom: 1px solid var(--line); }
 .diag-attack-head { font-weight: 500; margin-top: 3px; font-size: 12px; }
 .diag-attack-target { padding-left: 12px; font-size: 12px; }
 .diag-attack-seg { padding-left: 28px; color: var(--muted); font-size: 11px; }
@@ -245,6 +248,9 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 .diag-engine-status summary { cursor: pointer; color: var(--muted); font-weight: 500; }
 .diag-engine-status .diag-engine-line { padding-left: 8px; margin-top: 2px; color: var(--muted); }
 .diag-unit-select { margin-left: 8px; padding: 2px 6px; font-size: 12px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 3px; }
+@media (max-width: 600px) {
+  .diagnostics { height: 70vh; }
+}
 
 /* ---- 试用回放研究 ---- */
 .trial-wizard { margin-bottom: 24px; }

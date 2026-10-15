@@ -1,6 +1,6 @@
 // 单场重放：标题 + 模块标签 + 协议诊断 + 差异列表 + 九宫格 + 时间轴 + 详情。mountReplay 只依赖传入数据，可复用。
 import { api } from "./api.js";
-import { el, fmt, rateClass, shortName } from "./util.js";
+import { el, fill, fmt, rateClass, shortName } from "./util.js";
 import { foldState } from "./state.js";
 import { renderBoard } from "./board.js";
 import { createTimeline } from "./timeline.js";
@@ -59,10 +59,55 @@ export function mountReplay(c, data, options) {
   const timelineBox = el("div", { class: "pane" });
   const detailBox = el("div", { class: "pane detail" });
   const diagBox = el("div", { class: "pane diagnostics" });
+
+  // 协议诊断高度放大/还原按钮与持久化状态
+  let isTall = false;
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) {
+      isTall = localStorage.getItem("aoqi-diag-tall") === "1";
+    }
+  } catch (e) {
+    /* localStorage 不可用时照常工作 */
+  }
+
+  const sizeBtn = el("button", {
+    class: "diag-size-toggle",
+    type: "button",
+    onclick: () => {
+      isTall = !isTall;
+      applyDiagTall(isTall);
+      try {
+        if (typeof localStorage !== "undefined" && localStorage) {
+          localStorage.setItem("aoqi-diag-tall", isTall ? "1" : "0");
+        }
+      } catch (e) {
+        /* localStorage 不可用时照常工作 */
+      }
+    },
+  }, isTall ? "还原" : "放大");
+
+  function applyDiagTall(tall) {
+    if (diagBox.classList) {
+      diagBox.classList.toggle("diagnostics-tall", tall);
+    } else {
+      const classes = (diagBox.className || "").split(/\s+/).filter((c) => c && c !== "diagnostics-tall");
+      if (tall) classes.push("diagnostics-tall");
+      diagBox.className = classes.join(" ");
+    }
+    if (diagBox.style) {
+      diagBox.style.height = "";
+    }
+    fill(sizeBtn, tall ? "还原" : "放大");
+  }
+
+  if (isTall) {
+    applyDiagTall(true);
+  }
+
   // 协议诊断：独立于预测的观察区块（不进 log，也不参与一致率）
   const diagnostics = buildDiagnostics(data);
   if (!simulated || diagnostics.available) {
-    c.append(el("div", { class: "diag-block" }, el("h3", {}, "协议诊断"), diagBox));
+    c.append(el("div", { class: "diag-block" }, el("h3", {}, "协议诊断", sizeBtn), diagBox));
   }
   // DOM 的 append/replaceChildren 会把 null 插成文字「null」，没有模块标签时不传
   if (checks.length) c.append(chips);

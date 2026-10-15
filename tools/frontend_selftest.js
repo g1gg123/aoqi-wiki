@@ -310,6 +310,73 @@ async function main() {
       host.querySelector(".detail").textContent.includes("身份变化"));
   }
 
+  // ---- 协议诊断高度切换按钮与状态持久化 ----
+  const sizeToggle = host.querySelector("button.diag-size-toggle");
+  const hostDiagBox = host.querySelector(".diagnostics");
+  check("诊断区块包含放大按钮", !!sizeToggle && sizeToggle.textContent === "放大");
+  check("默认不带 tall 类", hostDiagBox && !hostDiagBox.className.includes("diagnostics-tall"));
+
+  // 模拟用户拖动高度
+  if (hostDiagBox) hostDiagBox.style.height = "450px";
+
+  // 点击放大
+  if (sizeToggle) sizeToggle.dispatchEvent({ type: "click" });
+  check("点击放大后文字为还原且带 tall 类并清掉行内 height",
+    sizeToggle && sizeToggle.textContent === "还原" &&
+    hostDiagBox && hostDiagBox.className.includes("diagnostics-tall") &&
+    hostDiagBox.style.height === "");
+
+  // 再次拖动
+  if (hostDiagBox) hostDiagBox.style.height = "550px";
+
+  // 点击还原
+  if (sizeToggle) sizeToggle.dispatchEvent({ type: "click" });
+  check("再次点击还原为放大且去掉 tall 类并清掉行内 height",
+    sizeToggle && sizeToggle.textContent === "放大" &&
+    hostDiagBox && !hostDiagBox.className.includes("diagnostics-tall") &&
+    hostDiagBox.style.height === "");
+
+  // localStorage 读写与异常兼容
+  {
+    const storage = new Map();
+    const origStorage = globalThis.localStorage;
+    globalThis.localStorage = {
+      getItem: (k) => storage.get(k) ?? null,
+      setItem: (k, v) => storage.set(k, String(v)),
+    };
+    storage.set("aoqi-diag-tall", "1");
+    const tallHost = new StubElement("div");
+    replayMod.mountReplay(tallHost, replayData(), {});
+    const tallBtn = tallHost.querySelector("button.diag-size-toggle");
+    const tallBox = tallHost.querySelector(".diagnostics");
+    check("localStorage 为 1 时初始放大",
+      tallBtn && tallBtn.textContent === "还原" &&
+      tallBox && tallBox.className.includes("diagnostics-tall"));
+
+    if (tallBtn) tallBtn.dispatchEvent({ type: "click" });
+    check("点击还原后 localStorage 写入 0",
+      storage.get("aoqi-diag-tall") === "0" && tallBtn && tallBtn.textContent === "放大");
+
+    // localStorage 抛错时不崩溃
+    globalThis.localStorage = {
+      getItem: () => { throw new Error("SecurityError"); },
+      setItem: () => { throw new Error("SecurityError"); },
+    };
+    let errHost = null;
+    let noErr = true;
+    try {
+      errHost = new StubElement("div");
+      replayMod.mountReplay(errHost, replayData(), {});
+      const errBtn = errHost.querySelector("button.diag-size-toggle");
+      if (errBtn) errBtn.dispatchEvent({ type: "click" });
+    } catch (e) {
+      noErr = false;
+    }
+    check("localStorage 抛错时照常工作不崩溃", noErr && errHost !== null);
+
+    globalThis.localStorage = origStorage;
+  }
+
   const unlocatedData = replayData();
   unlocatedData.log = [];
   unlocatedData.protocol_diagnostics.records = [Object.assign({}, unlocatedData.protocol_diagnostics.records[0], { record: 99 })];
