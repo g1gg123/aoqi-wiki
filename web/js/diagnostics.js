@@ -1466,7 +1466,8 @@ export function renderDiagnostics(container, built, options) {
       const title = turnTitle(group, names, nameOf);
       const summary = el("summary", { class: "diag-head" },
         el("span", { class: "diag-title" }, title + (group.kind === "flat" ? locateSuffix(loc) : "")),
-        el("span", { class: "muted diag-records" }, "　#" + text(group.firstRecord) + "～#" + text(group.lastRecord)));
+        el("span", { class: "muted diag-records" }, "　#" + text(group.firstRecord)
+          + (group.lastRecord === group.firstRecord ? "" : "～#" + text(group.lastRecord))));
       const body = el("div", { class: "diag-body" });
       const mark = el("span", { class: "diag-mark" }, "▶");
       const details = el("details", { class: "diag-group", ontoggle: () => fill(mark, details.open ? "▼" : "▶") },
