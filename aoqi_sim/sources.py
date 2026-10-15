@@ -9,9 +9,9 @@ import logging
 import re
 
 from aoqi_client.avm import evaluate_cinit
-from aoqi_client.extract import (_classes, create_param_names, extract_almighty, extract_carry_rows, extract_job_types,
-                                 extract_pets, extract_restraint, extract_skill_desc, extract_skill_execute,
-                                 extract_skills)
+from aoqi_client.extract import (_classes, create_param_names, extract_almighty, extract_buffer_catalog,
+                                 extract_carry_rows, extract_job_types, extract_pets, extract_restraint,
+                                 extract_skill_desc, extract_skill_execute, extract_skills)
 from aoqi_client.lingchu import clean_desc
 from aoqi_client.panel import (PanelError, compute_panel, panel_from_codes, parse_base_stats,
                                progression_props, sacred_plans, sacred_props, template_codes, template_key)
@@ -123,6 +123,9 @@ def load_sources(files, provenance=None):
                                   "官方技能分类表 SkillDescConfigXML", class_notes)
     skill_execute = _optional_table(files, "battleconfig", extract_skill_execute,
                                     "技能执行返回码表 SkillExecuteXML", execute_notes)
+    buffer_notes = []
+    buffer_catalog = _optional_table(files, "battleconfig", extract_buffer_catalog,
+                                     "官方状态表 BufferDescConfigXML/BufferConfigXML", buffer_notes)
     skills = extract_skills(files["battleconfig"])
     job_notes, carry_notes = [], []
     job_types = _optional_table(files, "battleconfig", extract_job_types,
@@ -173,6 +176,12 @@ def load_sources(files, provenance=None):
                     resource_key="formationservice",
                     rows=(transform_notes[0].get("rows") if transform_notes else None),
                     note=(transform_notes[0].get("reason") if transform_notes else None)))
+    tables.append(provenance_mod.table_record("BufferDescConfigXML/BufferConfigXML",
+                    buffer_notes[0]["status"] if buffer_notes
+                    else "未读取", symbol="mmo.battleconfig.data.BufferDescConfigXML__xmlClass+BufferConfigXML__xmlClass",
+                    resource_key="battleconfig",
+                    rows=(buffer_notes[0].get("rows") if buffer_notes else None),
+                    note=(buffer_notes[0].get("reason") if buffer_notes else None)))
     if provenance is not None:
         snapshot = dict(provenance)
         snapshot["tables"] = list(snapshot.get("tables") or []) + tables
@@ -202,6 +211,8 @@ def load_sources(files, provenance=None):
         "skill_class": skill_class,
         # 服务器技能执行返回码（SkillExecuteXML，解释战报 rl[].ses）；缺表时为 None
         "skill_execute": skill_execute,
+        # 官方状态表（BufferDescConfigXML/BufferConfigXML 合并字典，规格 2026-10-14 第 4.3 节）；缺表时为 None
+        "buffer_catalog": buffer_catalog,
         # 配置来源清单（schema/版本依据/指纹/表提取状态）；没有传入 provenance 时为 None
         "provenance": snapshot,
         "cfg": load_config(files),

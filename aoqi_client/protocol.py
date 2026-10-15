@@ -97,11 +97,12 @@ def parse_int_list(value):
 
 
 def parse_display_buff(text):
-    """状态显示串 `显示类型_buffId_…` → {display_type, buff_id, parts}。
+    """状态显示串 `显示类型_buffId_…` → {display_type, buff_id, parts, changeset, changeset_note}。
 
     出处：`BattleUtil.handleOneBuff` 对首项 `split('_')`，[0] 是显示类型（0=清除、1=出现）、
-    [1] 是 buffId，其余段保留。只用于已确认的显示串字段（bd_bfs/ad_bfs 一类），
-    初始 bfs 与普通整数 buff 列表保持自己的格式，不要用本函数解析（规格 E）。
+    [1] 是 buffId，[2] 是变化批次号（changeSetId，`SkillNumResult.calcChangeSetIds`）。
+    只用于已确认的显示串字段（bd_bfs/ad_bfs 一类），初始 bfs 与普通整数 buff 列表保持自己的格式，
+    不要用本函数解析（规格 E）。
     """
     if not isinstance(text, str) or text == "":
         return None
@@ -110,10 +111,48 @@ def parse_display_buff(text):
     buff_id = None
     if len(parts) >= 2 and _SIGNED_INT.match(parts[1].strip()):
         buff_id = int(parts[1].strip())
+    changeset = None
+    changeset_note = None
+    if len(parts) >= 3:
+        p2 = parts[2].strip()
+        if _UINT.match(p2):
+            changeset = int(p2)
+        else:
+            changeset_note = "第 3 段 %r 不是非负整数变化批次号" % parts[2]
+    else:
+        changeset_note = "缺少第 3 段（变化批次号）"
     return {"display_type": display_type, "buff_id": buff_id, "parts": parts,
+            "changeset": changeset, "changeset_note": changeset_note,
             "rest": list(parts[2:]), "raw": text, "display_flag": flag_of(display_type),
             "display_type_name": DISPLAY_TYPES.get(display_type, "未知显示类型"),
             "display_type_known": display_type in DISPLAY_TYPES}
+
+
+def parse_buffer_effect(text):
+    """数值效果 `buffId_数值_批次号` → {buff_id, value, changeset, raw}。
+
+    buffId 为 -1 时记 no_source=True；段数不对返回带 error 的字典，不抛异常。
+    """
+    if not isinstance(text, str) or text == "":
+        return None
+    parts = text.split("_")
+    if len(parts) != 3:
+        return {"raw": text, "error": "数值效果段数错误（应为 3 段，实为 %d 段）" % len(parts),
+                "buff_id": None, "value": None, "changeset": None, "no_source": False}
+    p0, p1, p2 = parts[0].strip(), parts[1].strip(), parts[2].strip()
+    buff_id = int(p0) if _SIGNED_INT.match(p0) else None
+    value = int(p1) if _SIGNED_INT.match(p1) else None
+    changeset = int(p2) if _UINT.match(p2) else None
+    problems = []
+    if buff_id is None:
+        problems.append("buffId %r 不是整数" % parts[0])
+    if value is None:
+        problems.append("数值 %r 不是整数" % parts[1])
+    if changeset is None:
+        problems.append("批次号 %r 不是非负整数" % parts[2])
+    error = "；".join(problems) if problems else None
+    return {"buff_id": buff_id, "value": value, "changeset": changeset,
+            "no_source": (buff_id == -1), "raw": text, "error": error}
 
 
 def display_buff_note(entry):

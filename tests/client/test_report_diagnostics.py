@@ -304,3 +304,62 @@ def test_d2_battle_log_without_battles_keeps_the_old_layout():
 def json_text(value):
     import json
     return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def test_battle_report_buffer_effects_and_phase():
+    from aoqi_client.battle_report import inspect_messages
+    raw = {
+        "ver": 1, "bi": "test-b-eff", "win": 0,
+        "or": {"team": [{"id": 0, "players": [{"name": "P0", "cts": [{"id": 1, "raceId": 100}]}]},
+                        {"id": 1, "players": [{"name": "P1", "cts": [{"id": 2, "raceId": 200}]}]}]},
+        "fr": [{"rl": [{
+            "cti": 0, "cci": 1, "si": 101, "csn": 1, "pr": 1,
+            "cn": {
+                "bd_bfs": "1_101_1",
+                "bb_hps": "-1_100_1",
+                "ab_vgs": "30098_50_2",
+            },
+            "trl": [{
+                "tti": 1, "tci": 2, "tpi": 999, "tpn": "P1", "isse": True,
+                "tn": {
+                    "ad_bfs": "0_200047_3",
+                    "ab_shps": "-1_1195232_3",
+                }
+            }],
+            "prl": [{
+                "tti": 1, "tpi": 888, "tpn": "P1-rep", "isse": False,
+                "tn": {
+                    "ad_bfs": "0_200141_4"
+                }
+            }]
+        }]}]
+    }
+    result = inspect_messages([{"br": raw}])
+    action = result["battles"][0]["actions"][0]
+
+    # 检查来源 display_buffs 的 phase
+    assert action["display_buffs"][0]["field"] == "bd_bfs"
+    assert action["display_buffs"][0]["phase"] == "结算前"
+
+    # 检查来源 buffer_effects
+    src_eff = action["source"]["buffer_effects"]
+    assert len(src_eff) == 2
+    assert src_eff[0]["field"] == "bb_hps" and src_eff[0]["phase"] == "结算前" and src_eff[0]["kind"] == "生命"
+    assert src_eff[0]["buff_id"] == -1 and src_eff[0]["value"] == 100 and src_eff[0]["changeset"] == 1
+    assert src_eff[1]["field"] == "ab_vgs" and src_eff[1]["phase"] == "结算后" and src_eff[1]["kind"] == "气势"
+
+    # 检查目标 trl 映射字段
+    target = action["targets"][0]
+    assert target["player_id"] == 999
+    assert target["display_buffs"][0]["phase"] == "结算后"
+    tar_eff = target["buffer_effects"]
+    assert len(tar_eff) == 1
+    assert tar_eff[0]["field"] == "ab_shps" and tar_eff[0]["phase"] == "结算后" and tar_eff[0]["kind"] == "灵盾"
+    assert tar_eff[0]["value"] == 1195232 and tar_eff[0]["changeset"] == 3
+
+    # 检查代表事件目标 prl
+    rep_target = action["targets"][1]
+    assert rep_target["kind"] == "representer"
+    assert rep_target["player_id"] == 888
+    assert rep_target["display_buffs"][0]["phase"] == "结算后"
+

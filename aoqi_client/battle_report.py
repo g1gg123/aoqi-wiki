@@ -62,14 +62,14 @@ def _uid_text(team_id, fighter_id):
     return "%s:%s" % (team_id, fighter_id)
 
 
-def _subject(role, role_field, team_id, fighter_id):
+def _subject(role, role_field, team_id, fighter_id, player_id=None):
     """一条数值／变化属于谁：角色（来源/目标）、原始字段名、原始队伍号与单位号、拼好的 uid。
 
     `role_field` 是原始字段名（cn 属于来源、tn 属于目标），`team_id`/`fighter_id` 是原值；
     缺字段时 uid 为 None，消费方仍可用 path 与 record 定位原始记录（规格 D1）。
     """
     return {"role": role, "role_field": role_field, "team_id": team_id, "fighter_id": fighter_id,
-            "uid": _uid_text(team_id, fighter_id)}
+            "player_id": player_id, "uid": _uid_text(team_id, fighter_id)}
 
 
 def _explain_ses(action, table=None):
@@ -158,13 +158,66 @@ def _display_buff_diagnostics(numbers, path, diagnostics, subject=None):
                       % (field_path, item))
             entry = dict(entry, path=field_path, role=subject.get("role"),
                          role_field=subject.get("role_field"), team_id=subject.get("team_id"),
-                         fighter_id=subject.get("fighter_id"), target_uid=subject.get("uid"))
+                         fighter_id=subject.get("fighter_id"), target_uid=subject.get("uid"),
+                         player_id=subject.get("player_id"))
             parsed.append(entry)
+        phase = "结算前" if key.startswith("bd") else "结算后"
         if parsed:
-            out.append({"field": key, "path": field_path, "role": subject.get("role"),
+            out.append({"field": key, "path": field_path, "phase": phase, "role": subject.get("role"),
                         "role_field": subject.get("role_field"), "target_uid": subject.get("uid"),
-                        "items": parsed})
+                        "player_id": subject.get("player_id"), "items": parsed})
     return out
+
+
+_EFFECT_FIELDS = (
+    ("bb_hps", "结算前", "生命"),
+    ("ab_hps", "结算后", "生命"),
+    ("bb_vgs", "结算前", "气势"),
+    ("ab_vgs", "结算后", "气势"),
+    ("bb_shps", "结算前", "灵盾"),
+    ("ab_shps", "结算后", "灵盾"),
+)
+
+
+def _buffer_effects_diagnostics(numbers, path, diagnostics, subject=None):
+    """生命/气势/灵盾的状态效果（bb_*/ab_*，`buffId_数值_批次号`，`BufferNumResult.parseServerResponce`）。"""
+    from aoqi_client.protocol import parse_buffer_effect
+    subject = subject or {}
+    effects = []
+    for field_name, phase, kind in _EFFECT_FIELDS:
+        raw_val = numbers.get(field_name)
+        if raw_val in (None, ""):
+            continue
+        field_path = "%s/%s" % (path, field_name)
+        items = raw_val if isinstance(raw_val, list) else str(raw_val).split(",")
+        for item in items:
+            item_str = str(item).strip()
+            if not item_str:
+                continue
+            parsed = parse_buffer_effect(item_str)
+            if parsed is None:
+                continue
+            if parsed.get("error"):
+                _note(diagnostics, "%s 数值效果解析异常：%s" % (field_path, parsed["error"]))
+            effects.append({
+                "field": field_name,
+                "phase": phase,
+                "kind": kind,
+                "path": field_path,
+                "role": subject.get("role"),
+                "role_field": subject.get("role_field"),
+                "target_uid": subject.get("uid"),
+                "player_id": subject.get("player_id"),
+                "team_id": subject.get("team_id"),
+                "fighter_id": subject.get("fighter_id"),
+                "buff_id": parsed.get("buff_id"),
+                "value": parsed.get("value"),
+                "changeset": parsed.get("changeset"),
+                "no_source": parsed.get("no_source", False),
+                "raw": parsed.get("raw"),
+                "error": parsed.get("error"),
+            })
+    return effects
 
 
 def _fighter_fields(fighter, fp, diagnostics):
@@ -262,14 +315,16 @@ def _mapped(raw, path, diagnostics=None, skill_execute=None):
             targets = []
             source_numbers = _object(action.get("cn", {}), ap + "/cn")
             source_subject = _subject("来源", "cn", action.get("cti"), action.get("cci"))
+            source_buffer_effects = _buffer_effects_diagnostics(source_numbers, ap + "/cn", diagnostics, source_subject)
             changes = _changes(source_numbers, ap + "/cn", diagnostics, source_subject)
             for field, kind in [("trl", "fighter"), ("prl", "representer")]:
                 for index, target in enumerate(_array(action.get(field, []), ap + "/" + field)):
                     target_path = "%s/%s/%d" % (ap, field, index)
                     target = _object(target, target_path)
                     numbers = _object(target.get("tn", {}), target_path + "/tn")
-                    target_subject = _subject("目标", "tn", target.get("tti"), target.get("tci"))
+                    target_subject = _subject("目标", "tn", target.get("tti"), target.get("tci"), player_id=target.get("tpi"))
                     changes.extend(_changes(numbers, target_path + "/tn", diagnostics, target_subject))
+                    target_buffer_effects = _buffer_effects_diagnostics(numbers, target_path + "/tn", diagnostics, target_subject)
                     if "isse" not in target:
                         _note(diagnostics, "%s：目标记录缺少 isse（是否真正受击），记为未观察"
                               % target_path)
@@ -279,13 +334,15 @@ def _mapped(raw, path, diagnostics=None, skill_execute=None):
                     targets.append({
                         "path": target_path, "kind": kind,
                         "team_id": target.get("tti"), "player_name": target.get("tpn"),
-                        "fighter_id": target.get("tci"), "hit": target.get("ishit"),
+                        "fighter_id": target.get("tci"), "player_id": target.get("tpi"),
+                        "hit": target.get("ishit"),
                         "critical": target.get("iscr"), "block": target.get("isbl"),
                         "immunity": target.get("isIm"), "counter": target.get("issb"),
                         # isse 是「是否真正受击」（SkillResultKeys.EFFECT），与 ishit/免疫是不同维度
                         "effect": target.get("isse"),
                         "display_buffs": _display_buff_diagnostics(numbers, target_path + "/tn",
                                                                    diagnostics, target_subject),
+                        "buffer_effects": target_buffer_effects,
                         "reported_hp": numbers.get("ahp"),
                         "reported_vigour": numbers.get("avg"), "raw": target})
             kind = ("representer_event" if action.get("orrt") == 2 else
@@ -308,7 +365,8 @@ def _mapped(raw, path, diagnostics=None, skill_execute=None):
                 "source": {"team_id": action.get("cti"),
                            "player_name": action.get("cpn"), "fighter_id": action.get("cci"),
                            "reported_hp": source_numbers.get("ahp"),
-                           "reported_vigour": source_numbers.get("avg")},
+                           "reported_vigour": source_numbers.get("avg"),
+                           "buffer_effects": source_buffer_effects},
                 "skill_id": action.get("si"), "execute_code": action.get("ses"),
                 # ses 的解释（SkillExecuteXML）；原码仍保留在 execute_code 与 raw 里
                 "skill_execute": _explain_ses(action, skill_execute),

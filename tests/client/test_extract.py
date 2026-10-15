@@ -112,3 +112,81 @@ def test_extract_restraint_rejects_missing_map_and_length_mismatch():
     mismatch = base.replace("rcs='1,1.0'", "rcs='1'")
     with pytest.raises(ValueError, match="rcs"):
         extract_restraint(restraint_swf(mismatch + "<map><m id='21' index='1'/></map></config>"))
+
+
+def make_buffer_swf(desc_xml=None, config_xml=None):
+    from aoqi_client.extract import BUFFER_CONFIG_XML, BUFFER_DESC_XML
+    symbols = []
+    blobs = []
+    tag_id = 1
+    if desc_xml is not None:
+        symbols.append((tag_id, BUFFER_DESC_XML))
+        blobs.append(binary_data(tag_id, desc_xml.encode("utf-8-sig")))
+        tag_id += 1
+    if config_xml is not None:
+        symbols.append((tag_id, BUFFER_CONFIG_XML))
+        blobs.append(binary_data(tag_id, config_xml.encode("utf-8-sig")))
+        tag_id += 1
+    tags = [symbol_class(symbols)] + blobs if symbols else []
+    return make_swf(tags)
+
+
+def test_extract_buffer_catalog_merged():
+    from aoqi_client.extract import extract_buffer_catalog
+    desc_xml = ("<config>"
+                "<s id='30098' nm='召唤通用显示buff' beffect='特效' mess='动画是空白帧'/>"
+                "<s id='1000' nm='Desc名' beffect='通用' mess='说明文本'/>"
+                "</config>")
+    config_xml = ("<config>"
+                  "<s id='200047' nm='通用-回合开始前召唤契约兽' pos='16' hd='0'/>"
+                  "<s id='1000' nm='Config名' pos='1' hd='0'/>"
+                  "<s id='500073' pos='1' hd='1'/>"
+                  "</config>")
+    swf = make_buffer_swf(desc_xml, config_xml)
+    catalog = extract_buffer_catalog(swf)
+
+    # 30098: 只在 Desc 有名
+    assert catalog[30098]["name"] == "召唤通用显示buff"
+    assert catalog[30098]["name_source"] == "BufferDescConfigXML"
+    assert catalog[30098]["effect"] == "特效"
+    assert catalog[30098]["desc"] == "动画是空白帧"
+    assert catalog[30098]["layer"] == "单位"
+    assert catalog[30098]["hidden"] is False
+
+    # 200047: 只在 Config 有名，玩家层
+    assert catalog[200047]["name"] == "通用-回合开始前召唤契约兽"
+    assert catalog[200047]["name_source"] == "BufferConfigXML"
+    assert catalog[200047]["layer"] == "玩家层"
+    assert catalog[200047]["hidden"] is False
+
+    # 1000: 两表均有名，Desc 优先
+    assert catalog[1000]["name"] == "Desc名"
+    assert catalog[1000]["name_source"] == "BufferDescConfigXML"
+
+    # 500073: 两表均无名，hd=1 隐藏
+    assert catalog[500073]["name"] is None
+    assert catalog[500073]["name_source"] is None
+    assert catalog[500073]["hidden"] is True
+
+
+def test_extract_buffer_catalog_missing_one_table():
+    from aoqi_client.extract import extract_buffer_catalog
+    desc_xml = "<config><s id='30098' nm='召唤通用显示buff'/></config>"
+    swf = make_buffer_swf(desc_xml=desc_xml)
+    catalog = extract_buffer_catalog(swf)
+    assert catalog[30098]["name"] == "召唤通用显示buff"
+    assert any("BufferConfigXML" in note for note in catalog.notes)
+
+    config_xml = "<config><s id='200047' nm='通用契约' pos='16'/></config>"
+    swf2 = make_buffer_swf(config_xml=config_xml)
+    catalog2 = extract_buffer_catalog(swf2)
+    assert catalog2[200047]["name"] == "通用契约"
+    assert any("BufferDescConfigXML" in note for note in catalog2.notes)
+
+
+def test_extract_buffer_catalog_both_missing_raises():
+    from aoqi_client.extract import extract_buffer_catalog
+    swf = make_buffer_swf()
+    with pytest.raises(ExtractError):
+        extract_buffer_catalog(swf)
+

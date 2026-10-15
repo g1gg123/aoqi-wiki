@@ -414,7 +414,7 @@ def test_t12_frontend_buff_upper_limits_are_not_engine_rules():
     assert entry["buff_id"] == 40128
     assert entry["parts"][2:] == ["99", "99"]
     assert set(entry) == {"display_type", "buff_id", "parts", "rest", "raw", "display_flag",
-                          "display_type_name", "display_type_known"}
+                          "display_type_name", "display_type_known", "changeset", "changeset_note"}
     # 新增的只是展示用的名称与原样保留的尾段，仍然没有被当成层数或上限
     assert entry["rest"] == ["99", "99"] and entry["display_type_name"] == "出现"
     assert entry["display_type_known"] is True and "99" not in str(entry["display_type"])
@@ -443,3 +443,60 @@ def test_identity_flags_helper_returns_diagnostics():
     assert flags["ias"] is None and len(notes) == 1
     flags, notes = identity_flags({})
     assert set(flags) == {"ias", "ibs", "ics", "is"} and notes == []
+
+
+def test_parse_display_buff_changeset():
+    from aoqi_client.protocol import parse_display_buff
+    # 合法非负整数批次号
+    res1 = parse_display_buff("1_30098_2")
+    assert res1["display_type"] == 1
+    assert res1["buff_id"] == 30098
+    assert res1["changeset"] == 2
+    assert res1["changeset_note"] is None
+    assert res1["rest"] == ["2"]
+
+    # 批次号为 0
+    res2 = parse_display_buff("0_200047_0")
+    assert res2["display_type"] == 0
+    assert res2["buff_id"] == 200047
+    assert res2["changeset"] == 0
+    assert res2["changeset_note"] is None
+
+    # 批次号非法（非数字）
+    res3 = parse_display_buff("1_30098_abc")
+    assert res3["buff_id"] == 30098
+    assert res3["changeset"] is None
+    assert "不是非负整数" in res3["changeset_note"]
+    assert res3["rest"] == ["abc"]
+
+    # 缺少第 3 段
+    res4 = parse_display_buff("1_30098")
+    assert res4["buff_id"] == 30098
+    assert res4["changeset"] is None
+    assert "缺少第 3 段" in res4["changeset_note"]
+    assert res4["rest"] == []
+
+
+def test_parse_buffer_effect():
+    from aoqi_client.protocol import parse_buffer_effect
+    # 正常数值与来源状态
+    res1 = parse_buffer_effect("30098_1000_2")
+    assert res1 == {"buff_id": 30098, "value": 1000, "changeset": 2,
+                    "no_source": False, "raw": "30098_1000_2", "error": None}
+
+    # -1 无来源状态（如毁灭伤害）与负数值
+    res2 = parse_buffer_effect("-1_-500000_9")
+    assert res2 == {"buff_id": -1, "value": -500000, "changeset": 9,
+                    "no_source": True, "raw": "-1_-500000_9", "error": None}
+
+    # 段数错误
+    res3 = parse_buffer_effect("100_200")
+    assert res3["error"] is not None
+    assert "段数错误" in res3["error"]
+    assert res3["buff_id"] is None
+
+    # 字段非整数
+    res4 = parse_buffer_effect("x_100_1")
+    assert res4["error"] is not None
+    assert "buffId" in res4["error"]
+

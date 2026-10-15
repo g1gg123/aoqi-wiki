@@ -12,6 +12,7 @@ _LOG = logging.getLogger(__name__)
 
 ENTRY_XML = "mmo.battleconfig.data.EntryConfigXML__xmlClass"
 BUFFER_DESC_XML = "mmo.battleconfig.data.BufferDescConfigXML__xmlClass"
+BUFFER_CONFIG_XML = "mmo.battleconfig.data.BufferConfigXML__xmlClass"
 RESTRAINT_XML = "mmo.battleconfig.data.RaceTypeConfigXML__xmlClass"
 # 技能分类表（attackType/bossSkill/ft/skillBaseType/skillType），不是文案表
 SKILL_DESC_XML = "mmo.battleconfig.data.SkillDescConfigXML__xmlClass"
@@ -140,6 +141,91 @@ def extract_buffer_names(battleconfig_swf, repairs=None):
     """状态说明表 BufferDescConfigXML 中的状态名称集合（只有名称，没有效果说明）。"""
     return {s.get("nm") for s in _xml_root(battleconfig_swf, BUFFER_DESC_XML, repairs).iter("s")
             if s.get("nm")}
+
+
+class BufferCatalog(dict):
+    """状态定义与描述合并字典，附带加载提示 notes。"""
+    def __init__(self, *args, **kwargs):
+        super(BufferCatalog, self).__init__(*args, **kwargs)
+        self.notes = []
+
+
+def _int_or_none(value):
+    text = (value or "").strip()
+    return int(text) if re.match(r"^[+-]?\d+$", text) else None
+
+
+def extract_buffer_catalog(battleconfig_swf, repairs=None):
+    """battleconfig 内嵌 BufferDescConfigXML 与 BufferConfigXML 合并字典。
+
+    返回 {id: {name, name_source, effect, desc, layer, hidden, raw_desc, raw_config}}。
+    """
+    blobs = binary_blobs(battleconfig_swf)
+    desc_present = BUFFER_DESC_XML in blobs
+    config_present = BUFFER_CONFIG_XML in blobs
+    if not desc_present and not config_present:
+        raise ExtractError("BufferDescConfigXML 与 BufferConfigXML 两张状态表均缺失")
+
+    catalog = BufferCatalog()
+    desc_rows = {}
+    if desc_present:
+        try:
+            root = _xml_root(battleconfig_swf, BUFFER_DESC_XML, repairs)
+            for s in root.iter("s"):
+                sid = _int_or_none(s.get("id"))
+                if sid is not None:
+                    desc_rows[sid] = dict(s.attrib)
+        except Exception as e:
+            catalog.notes.append("BufferDescConfigXML 解析失败：%s" % e)
+    else:
+        catalog.notes.append("缺少 BufferDescConfigXML 小表")
+
+    config_rows = {}
+    if config_present:
+        try:
+            root = _xml_root(battleconfig_swf, BUFFER_CONFIG_XML, repairs)
+            for s in root.iter("s"):
+                sid = _int_or_none(s.get("id"))
+                if sid is not None:
+                    config_rows[sid] = dict(s.attrib)
+        except Exception as e:
+            catalog.notes.append("BufferConfigXML 解析失败：%s" % e)
+    else:
+        catalog.notes.append("缺少 BufferConfigXML 小表")
+
+    all_ids = set(desc_rows.keys()) | set(config_rows.keys())
+    if not all_ids:
+        raise ExtractError("未能从 BufferDescConfigXML / BufferConfigXML 提取到任何状态记录")
+
+    for bid in all_ids:
+        raw_desc = desc_rows.get(bid)
+        raw_config = config_rows.get(bid)
+        name = None
+        name_source = None
+        if raw_desc and (raw_desc.get("nm") or "").strip():
+            name = raw_desc.get("nm").strip()
+            name_source = "BufferDescConfigXML"
+        elif raw_config and (raw_config.get("nm") or "").strip():
+            name = raw_config.get("nm").strip()
+            name_source = "BufferConfigXML"
+
+        effect = raw_desc.get("beffect") if raw_desc else None
+        desc = raw_desc.get("mess") if raw_desc else None
+        layer = "玩家层" if (raw_config and raw_config.get("pos") == "16") else "单位"
+        hidden = bool(raw_config and raw_config.get("hd") == "1")
+
+        catalog[bid] = {
+            "id": bid,
+            "name": name,
+            "name_source": name_source,
+            "effect": effect,
+            "desc": desc,
+            "layer": layer,
+            "hidden": hidden,
+            "raw_desc": raw_desc,
+            "raw_config": raw_config,
+        }
+    return catalog
 
 
 def extract_skill_desc(battleconfig_swf):
