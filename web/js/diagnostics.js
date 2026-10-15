@@ -1,7 +1,7 @@
 // 协议诊断（第 4 点 D）：ses 解释、状态显示串、身份变化 before/after。
 // 全部是战报观察：独立于引擎预测，不进 log（九宫格/foldState 不会把它当成预测状态），也不计入任何一致率。
 // buildDiagnostics 是纯函数（只读传入的 replay JSON）；renderDiagnostics 只建 DOM，未知字符串一律当文本。
-import { el, fill } from "./util.js";
+import { el, fill, shortName } from "./util.js";
 
 export const OBSERVATION_LABEL = "战报观察，不计入预测一致率";
 export const DIMENSION_NOTE = "isse（真正受击）、ishit（命中）、isIm（免疫）、ses（执行返回码）是不同维度，" +
@@ -87,7 +87,9 @@ function blocksText(block, names) {
 }
 
 function identityText(event, names) {
-  const who = [event.role || "角色未确认", event.unit ? text(event.unit) : "单位未定位"].join("　");
+  const side = unitSide(event.unit, names);
+  const unitStr = event.unit ? (side ? side + " " : "") + text(event.unit) : "单位未定位";
+  const who = [event.role || "角色未确认", unitStr].join("　");
   const timing = "时机 " + (event.timing_name || "未确认") + "（" + (event.timing_confirmed ? "已确认" : "未确认") + "）";
   const parts = [who, timing, "before " + blocksText(event.before, names) + " → after " + blocksText(event.after, names)];
   if (event.engine_morph) parts.push("引擎已有变身事件（观察，不驱动引擎）");
@@ -128,21 +130,32 @@ export function relabelTeams(value, names) {
   return m ? teamLabel(m[1], names) + m[2] : value;
 }
 
+// 单位 uid（形如 "0:1"）所在阵营："左阵" / "右阵"，无 team_sides 或不匹配时返回 null
+export function unitSide(uid, names) {
+  if (typeof uid !== "string") return null;
+  const m = /^(-?\d+):/.exec(uid);
+  if (!m) return null;
+  const sides = names && names.team_sides;
+  if (!sides || typeof sides !== "object") return null;
+  const side = sides[m[1]];
+  return side || null;
+}
+
+// 单位显示名：有 unitSide 时返回 `右阵「名字」`，没有时返回 `「名字」`
+export function unitLabel(uid, names, nameOf) {
+  const name = nameOf ? nameOf(uid) : uid;
+  const side = unitSide(uid, names);
+  return side ? side + "「" + name + "」" : "「" + name + "」";
+}
+
 export function changesetLines(rec, names, nameOf) {
   const bNames = (names && names.buffer_names) || {};
-  const resolveTarget = (subj) => {
-    if (!subj) return "未确认";
-    if (typeof subj === "string" && subj.startsWith("队伍 ")) {
-      return relabelTeams(subj, names);
-    }
-    return nameOf ? nameOf(subj) : subj;
-  };
   const targetPrefix = (subj) => {
-    const t = resolveTarget(subj);
+    if (!subj) return "「未确认」";
     if (typeof subj === "string" && subj.startsWith("队伍 ")) {
-      return t + " ";
+      return relabelTeams(subj, names) + " ";
     }
-    return "「" + t + "」";
+    return unitLabel(subj, names, nameOf);
   };
   const getBufInfo = (bid) => bNames[String(bid)] || null;
   const getBufName = (bid) => {
@@ -275,7 +288,14 @@ export function normalizeRecord(entry, names) {
       "，命中 " + ((c.ishit && c.ishit.true) || 0) + "/" + ds.total +
       "，免疫 " + ((c.isIm && c.isIm.true) || 0) + "/" + ds.total;
     if (Array.isArray(ds.outliers) && ds.outliers.length > 0) {
-      const outStrs = ds.outliers.map((o) => text(relabelTeams(o.uid, names)) + "（" + outlierText(o) + "）");
+      const outStrs = ds.outliers.map((o) => {
+        const side = unitSide(o.uid, names);
+        // 有阵营时按单位名显示（名字取重放数据的 units，缺失时退回 uid）
+        const unitNames = (names && names.unit_names) || {};
+        const target = side ? unitLabel(o.uid, names, (uid) => unitNames[uid] || uid)
+          : text(relabelTeams(o.uid, names));
+        return target + "（" + outlierText(o) + "）";
+      });
       dimText += "；离群：" + outStrs.join("、") + (ds.outliers_more ? " 等 " + ds.outliers_more + " 位" : "");
     }
     items.push({ label: "判定维度汇总", value: dimText });
@@ -315,6 +335,8 @@ export function buildDiagnostics(data) {
     race_names: (data && data.race_names) || {},
     skill_names: (data && data.skill_names) || {},
     team_sides: (data && data.team_sides) || null,
+    unit_names: Object.fromEntries(((data && data.units) || []).filter((u) => u && u.uid)
+      .map((u) => [u.uid, shortName(u.name)])),
   };
   const raw = source && Array.isArray(source.records) ? source.records : [];
   const records = raw.filter((r) => r && typeof r === "object").map((r) => normalizeRecord(r, names));
@@ -462,7 +484,9 @@ export function renderDiagnostics(container, built, options) {
         const epbiName = formatBufferName(rec.executeBufferId, names);
         headTitle += teamLabel(text(rec.team), names) + " · 代表事件「" + epbiName + "」（" + text(rec.executeBufferId) + "）";
       } else {
-        headTitle += text(nameOf(rec.unit));
+        const side = unitSide(rec.unit, names);
+        const uName = text(nameOf(rec.unit));
+        headTitle += side ? side + "「" + uName + "」" : uName;
         if (rec.skillId !== null && rec.skillId !== undefined) {
           const sName = skillNames[String(rec.skillId)];
           headTitle += sName ? "　技能「" + sName + "」（" + rec.skillId + "）" : "　技能 " + text(rec.skillId);

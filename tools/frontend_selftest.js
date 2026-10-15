@@ -370,13 +370,82 @@ async function main() {
     check("截图#1 批次 3 玩家层清除翻译", textContent.includes("批次 3 · 结算后") && textContent.includes("队伍 1 玩家层 清除状态「通用-回合开始前召唤契约兽」"));
     check("判定维度汇总文字", textContent.includes("作用对象 9 位：受击 9/9，命中 9/9，免疫 0/9"));
     // 试用回放：team_sides 把队伍号标成左右阵（交换左右时相反）
-    for (const [sides, want] of [[{ "0": "左阵", "1": "右阵" }, "右阵（队伍 1）"], [{ "0": "右阵", "1": "左阵" }, "左阵（队伍 1）"]]) {
+    for (const [sides, want, wantUnit] of [
+      [{ "0": "左阵", "1": "右阵" }, "右阵（队伍 1）", "右阵「终湮魔誓·路因加德」"],
+      [{ "0": "右阵", "1": "左阵" }, "左阵（队伍 1）", "左阵「终湮魔誓·路因加德」"]
+    ]) {
       const box = new StubElement("div");
       diag.renderDiagnostics(box, diag.buildDiagnostics(Object.assign({}, dataWithNames, { team_sides: sides })),
         { nameOf: (uid) => nameMap[uid] || uid });
       check("左右阵标注 " + want, box.textContent.includes(want + " · 代表事件「通用-回合开始前召唤契约兽」")
         && box.textContent.includes(want + " 玩家层 清除状态"));
+      check("批次行单位名标左右阵 " + wantUnit, box.textContent.includes(wantUnit));
     }
+    check("没有 team_sides 时仍是「终湮魔誓·路因加德」召唤登场且不含左右阵",
+      textContent.includes("「终湮魔誓·路因加德」召唤登场")
+      && !textContent.includes("左阵「")
+      && !textContent.includes("右阵「"));
+
+    // unitSide 与 unitLabel 纯函数断言
+    const namesWithSides = { team_sides: { "0": "左阵", "1": "右阵" } };
+    check("unitSide 识别队伍号返回右阵", diag.unitSide("1:7", namesWithSides) === "右阵");
+    check("unitSide 玩家层返回 null", diag.unitSide("队伍 1 玩家层", namesWithSides) === null);
+    check("unitSide 非法字符串返回 null", diag.unitSide("x", namesWithSides) === null);
+    check("unitLabel 带阵营返回右阵书名号", diag.unitLabel("1:7", namesWithSides, (uid) => nameMap[uid] || uid) === "右阵「终湮魔誓·路因加德」");
+    check("unitLabel 无阵营返回原书名号", diag.unitLabel("1:7", {}, (uid) => nameMap[uid] || uid) === "「终湮魔誓·路因加德」");
+
+    // 非代表事件记录头断言
+    const nonRepRec = {
+      record: 2, kind: "skill", unit: "1:7", skill_id: 101,
+      changesets: [], unbatched: [], display_buffs: [], identity_changes: []
+    };
+    const nonRepBoxWithSides = new StubElement("div");
+    diag.renderDiagnostics(nonRepBoxWithSides, {
+      available: true, empty: false,
+      records: [diag.normalizeRecord(nonRepRec, namesWithSides)],
+      shown: [diag.normalizeRecord(nonRepRec, namesWithSides)],
+      names: namesWithSides
+    }, { nameOf: (uid) => nameMap[uid] || uid });
+    check("非代表事件记录头带左右阵与书名号", nonRepBoxWithSides.textContent.includes("#2　右阵「终湮魔誓·路因加德」"));
+
+    const nonRepBoxNoSides = new StubElement("div");
+    diag.renderDiagnostics(nonRepBoxNoSides, {
+      available: true, empty: false,
+      records: [diag.normalizeRecord(nonRepRec, {})],
+      shown: [diag.normalizeRecord(nonRepRec, {})],
+      names: {}
+    }, { nameOf: (uid) => nameMap[uid] || uid });
+    check("无 team_sides 时非代表事件记录头不带阵营且无书名号",
+      nonRepBoxNoSides.textContent.includes("#2　终湮魔誓·路因加德") && !nonRepBoxNoSides.textContent.includes("「终湮魔誓·路因加德」"));
+
+    // 离群目标与身份变化断言
+    const outlierAndIdentRec = {
+      record: 3,
+      dimensions_summary: {
+        total: 2,
+        counts: { isse: { true: 1 }, ishit: { true: 1 }, isIm: { true: 0 } },
+        outliers: [
+          { uid: "1:3361", isse: false, ishit: false, isIm: false },
+          { uid: "队伍 1 玩家层", isse: false, ishit: false, isIm: true }
+        ]
+      },
+      identity_changes: [{ role: "来源", unit: "1:7", timing_name: "开战前", before: {}, after: {} }]
+    };
+    const normOutliersWithSides = diag.normalizeRecord(outlierAndIdentRec, namesWithSides);
+    const dsItem = normOutliersWithSides.items.find((i) => i.label === "判定维度汇总");
+    const idItem = normOutliersWithSides.items.find((i) => i.label.startsWith("身份变化"));
+    check("离群目标 uid 带阵营且玩家层 relabelTeams",
+      dsItem && dsItem.value.includes("右阵「1:3361」") && dsItem.value.includes("右阵（队伍 1） 玩家层"));
+    check("身份变化单位前加上阵营",
+      idItem && idItem.value.includes("来源　右阵 1:7"));
+
+    const normOutliersNoSides = diag.normalizeRecord(outlierAndIdentRec, {});
+    const dsItemNoSides = normOutliersNoSides.items.find((i) => i.label === "判定维度汇总");
+    const idItemNoSides = normOutliersNoSides.items.find((i) => i.label.startsWith("身份变化"));
+    check("无 team_sides 时离群目标与身份变化保持原样",
+      dsItemNoSides && dsItemNoSides.value.includes("1:3361") && !dsItemNoSides.value.includes("右阵") &&
+      idItemNoSides && idItemNoSides.value.includes("来源　1:7") && !idItemNoSides.value.includes("右阵"));
+
     check("列表行不含 $/br/ 路径串", !testBox.querySelector(".diag-head").textContent.includes("$/br/") && !testBox.querySelector(".diag-line").textContent.includes("$/br/"));
     check("列表行不含原始三段串 0_200047_3", !textContent.includes("0_200047_3"));
 
