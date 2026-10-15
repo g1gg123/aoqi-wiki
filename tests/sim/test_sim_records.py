@@ -677,3 +677,91 @@ def test_segment_missing_falls_back():
     step = [r for r in built["records"] if r["kind"] == "turn"][0]["steps"][0]
     tgt = step["attack"]["targets"][0]
     assert tgt["segments"][0]["segment"] == 1
+
+
+def test_records_text_readability_and_show_counts():
+    """records_text 默认隐藏计数、中文技能与阶段标签、无 .0 尾巴；show_counts=True 输出变化量。"""
+    from aoqi_sim.sim_records import build_records, records_text
+
+    u0 = make_unit(0, 1, 0, hp=10000, pa=500, speed=200)
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    inp = make_input([u0, u1], max_rounds=2)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+
+    # 1. 默认 show_counts=False
+    txt_default = records_text(built, {"0:1": "单位甲", "1:2": "单位乙"})
+    assert "计数" not in txt_default
+    assert "普攻" in txt_default or "超杀" in txt_default
+    assert "normal" not in txt_default
+    assert "ultimate" not in txt_default
+    assert ".0（" not in txt_default
+    assert ".0 " not in txt_default
+    assert ".0\n" not in txt_default
+    assert ".0/" not in txt_default
+    assert "[before]" not in txt_default
+    assert "[during]" not in txt_default
+    assert "[after]" not in txt_default
+    assert "[回合后]" not in txt_default
+    assert "[回合前]" not in txt_default
+    # 技能无名称时格式为 普攻 技能号
+    assert "普攻 101" in txt_default or "超杀 201" in txt_default
+
+    # 2. 提供 skill_names 时格式为 普攻「技能名」(技能号)
+    txt_named = records_text(built, {"0:1": "单位甲", "1:2": "单位乙"}, skill_names={101: "破晓之星"})
+    assert "普攻「破晓之星」(101)" in txt_named
+
+    # 3. show_counts=True 时输出计数行与正确变化量
+    txt_counts = records_text(built, {"0:1": "单位甲", "1:2": "单位乙"}, show_counts=True)
+    assert "计数" in txt_counts
+    # 包含了例如 0 → 1（+1，受击）这样的格式
+    assert "0 → 1（+1" in txt_counts
+
+    # 4. 计数事件格式化用例：格挡之力 1200 → 800（−400，格挡）
+    sample_built = {
+        "records": [{
+            "kind": "turn",
+            "round": 1,
+            "team": 0,
+            "team_turn": 1,
+            "opener": "regular",
+            "steps": [{
+                "step": 1,
+                "unit": "0:1",
+                "skill_id": 101,
+                "skill_kind": "normal",
+                "attack": None,
+                "effects": [{
+                    "type": "计数",
+                    "unit": "1:2",
+                    "name": "格挡之力",
+                    "before": 1200,
+                    "after": 800,
+                    "delta": -400,
+                    "source": "格挡",
+                    "phase": "during",
+                }],
+            }],
+        }]
+    }
+    t_hidden = records_text(sample_built, show_counts=False)
+    assert "格挡之力" not in t_hidden
+    t_shown = records_text(sample_built, show_counts=True)
+    assert "计数「格挡之力」1200 → 800（−400，格挡）" in t_shown
+    assert "[攻击中]" in t_shown
+
+    # 5. JSON 里数值也是 int，没有 .0 浮点
+    for r in built["records"]:
+        if r.get("snapshot"):
+            for s in r["snapshot"].values():
+                assert isinstance(s["hp"], int)
+                assert isinstance(s["shield"], int)
+                assert isinstance(s["vigour"], int)
+        for step in r.get("steps") or []:
+            if step.get("attack"):
+                for t in step["attack"]["targets"]:
+                    if t.get("final_hp") is not None:
+                        assert isinstance(t["final_hp"], int)
+                    assert isinstance(t["total_hp"], int)
+                    assert isinstance(t["total_shield"], int)
+

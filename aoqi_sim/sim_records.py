@@ -73,10 +73,49 @@ def build_records(inp, result):
         notes.append("段号缺失，按事件顺序编号")
 
     return {
-        "records": processed_records,
-        "units": units_map,
+        "records": _clean_ints(processed_records),
+        "units": _clean_ints(units_map),
         "notes": notes,
     }
+
+
+def _int_if_whole(val):
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    return val
+
+
+def _clean_ints(obj):
+    """递归将 dict/list 中值为整数的浮点数转为 int。"""
+    if isinstance(obj, dict):
+        return {k: _clean_ints(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clean_ints(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_clean_ints(v) for v in obj)
+    return _int_if_whole(obj)
+
+
+def _fmt_val(val):
+    v = _int_if_whole(val)
+    return "" if v is None else str(v)
+
+
+def _format_skill(skill_kind, skill_id, skill_names=None):
+    """格式化技能串：普攻「技能名」(技能号) 或 普攻 技能号。"""
+    kind_text = {"normal": "普攻", "ultimate": "超杀"}.get(skill_kind, skill_kind)
+    if not skill_id:
+        return kind_text or ""
+    name = (skill_names or {}).get(skill_id) or (skill_names or {}).get(str(skill_id))
+    if name:
+        if kind_text:
+            return "%s「%s」(%s)" % (kind_text, name, skill_id)
+        return "「%s」(%s)" % (name, skill_id)
+    if kind_text:
+        return "%s %s" % (kind_text, skill_id)
+    return str(skill_id)
 
 
 def _update_ledger_event(ledger, e):
@@ -88,21 +127,22 @@ def _update_ledger_event(ledger, e):
         target = e.get("target")
         if target in ledger:
             if e.get("hp_after") is not None:
-                ledger[target]["hp"] = e["hp_after"]
+                ledger[target]["hp"] = _int_if_whole(e["hp_after"])
             if e.get("shield_damage"):
-                ledger[target]["shield"] = max(0, ledger[target].get("shield", 0) - e["shield_damage"])
+                sh_dmg = _int_if_whole(e["shield_damage"])
+                ledger[target]["shield"] = _int_if_whole(max(0, ledger[target].get("shield", 0) - sh_dmg))
     elif etype in ("灵盾", "灵盾减少"):
         u = e.get("unit")
         if u in ledger and e.get("after") is not None:
-            ledger[u]["shield"] = e["after"]
+            ledger[u]["shield"] = _int_if_whole(e["after"])
     elif etype == "回血":
         u = e.get("unit")
         if u in ledger and e.get("after") is not None:
-            ledger[u]["hp"] = e["after"]
+            ledger[u]["hp"] = _int_if_whole(e["after"])
     elif etype == "气势":
         u = e.get("unit")
         if u in ledger and e.get("after") is not None:
-            ledger[u]["vigour"] = e["after"]
+            ledger[u]["vigour"] = _int_if_whole(e["after"])
     elif etype == "伴生":
         u = e.get("unit")
         if u and u not in ledger:
@@ -1060,12 +1100,20 @@ def _event_to_effect(e):
         }
 
     if etype == "计数":
+        before = _int_if_whole(e.get("before"))
+        after = _int_if_whole(e.get("after"))
+        delta = None
+        if before is not None and after is not None:
+            delta = after - before
+        elif e.get("delta") is not None:
+            delta = _int_if_whole(e.get("delta"))
         return {
             "type": "计数",
             "unit": e.get("unit"),
             "name": e.get("name"),
-            "delta": e.get("delta"),
-            "value": e.get("value"),
+            "before": before,
+            "after": after,
+            "delta": delta,
             "giver": e.get("giver"),
             "source": e.get("source"),
         }
@@ -1170,8 +1218,12 @@ def _fmt_total(t):
     return "、".join(parts)
 
 
-def records_text(built, names=None):
-    """记录 → 文本（命令行与贴给人的版本）。names：{uid: 名称}，缺省用 uid。"""
+def records_text(built, names=None, skill_names=None, show_counts=False):
+    """记录 → 文本（命令行与贴给人的版本）。
+    names：{uid: 名称}，缺省用 uid。
+    skill_names：{技能号: 名称}，缺省按 普攻/超杀 技能号 输出。
+    show_counts：是否输出计数项，默认 False（隐藏）。
+    """
     names = dict(names or {})
     units_info = built.get("units") or {}
 
@@ -1207,9 +1259,10 @@ def records_text(built, names=None):
                 first_s = steps[0]
                 actor_label = name_of(first_s.get("unit"))
                 skill_id = first_s.get("skill_id")
-                skill_kind = first_s.get("skill_kind") or "技能"
+                skill_kind = first_s.get("skill_kind")
+                sk_str = _format_skill(skill_kind, skill_id, skill_names)
                 target_count = len(first_s.get("attack", {}).get("targets", [])) if first_s.get("attack") else 0
-                step_sum = "%s %s「%s」" % (actor_label, skill_kind, skill_id)
+                step_sum = "%s %s" % (actor_label, sk_str)
                 if target_count > 0:
                     step_sum += " → %d 目标" % target_count
                 if len(steps) > 1:
@@ -1224,14 +1277,17 @@ def records_text(built, names=None):
 
             # pre_effects
             for eff in rec.get("pre_effects") or []:
-                lines.append("  [回合前] " + _format_effect_line(eff, name_of))
+                if eff.get("type") == "计数" and not show_counts:
+                    continue
+                lines.append("  [完整回合开始前] " + _format_effect_line(eff, name_of))
 
             # steps
             for s in steps:
                 actor_label = name_of(s.get("unit"))
                 skill_id = s.get("skill_id")
-                skill_kind = s.get("skill_kind") or "技能"
-                lines.append("  %d. %s %s「%s」(%s)" % (s.get("step"), actor_label, skill_kind, skill_id, skill_id))
+                skill_kind = s.get("skill_kind")
+                sk_str = _format_skill(skill_kind, skill_id, skill_names)
+                lines.append("  %d. %s %s" % (s.get("step"), actor_label, sk_str))
 
                 att = s.get("attack")
                 if att:
@@ -1243,9 +1299,9 @@ def records_text(built, names=None):
                     if att.get("actor_final"):
                         fin_parts = []
                         if att["actor_final"].get("hp") is not None:
-                            fin_parts.append("生命 %s" % att["actor_final"]["hp"])
+                            fin_parts.append("生命 %s" % _fmt_val(att["actor_final"]["hp"]))
                         if att["actor_final"].get("vigour") is not None:
-                            fin_parts.append("气势 %s" % att["actor_final"]["vigour"])
+                            fin_parts.append("气势 %s" % _fmt_val(att["actor_final"]["vigour"]))
                         if fin_parts:
                             head_parts.append("结算后" + "、".join(fin_parts))
                     lines.append("；".join(head_parts))
@@ -1266,12 +1322,12 @@ def records_text(built, names=None):
                         if t.get("dodge"):
                             d_line = "      → %s%s：闪避，未造成伤害" % (t_name, tag_str)
                             if t.get("final_hp") is not None:
-                                d_line += "；结算后生命 %s" % t["final_hp"]
+                                d_line += "；结算后生命 %s" % _fmt_val(t["final_hp"])
                             lines.append(d_line)
                         elif len(segments) == 1:
                             s_line = "      → %s%s受到 1 段攻击：%s" % (t_name, tag_str, _fmt_dmg(segments[0], True))
                             if t.get("final_hp") is not None:
-                                s_line += "；结算后生命 %s" % t["final_hp"]
+                                s_line += "；结算后生命 %s" % _fmt_val(t["final_hp"])
                             lines.append(s_line)
                         elif len(segments) > 1:
                             lines.append("      → %s%s受到 %d 段攻击：" % (t_name, tag_str, len(segments)))
@@ -1279,31 +1335,36 @@ def records_text(built, names=None):
                                 lines.append("          第 %d 段 %s" % (idx + 1, _fmt_dmg(seg, False)))
                             tot_line = "          合计 %s" % _fmt_total(t)
                             if t.get("final_hp") is not None:
-                                tot_line += "；结算后生命 %s" % t["final_hp"]
+                                tot_line += "；结算后生命 %s" % _fmt_val(t["final_hp"])
                             lines.append(tot_line)
                         else:
                             s_line = "      → %s%s" % (t_name, tag_str)
                             if t.get("final_hp") is not None:
-                                s_line += "：结算后生命 %s" % t["final_hp"]
+                                s_line += "：结算后生命 %s" % _fmt_val(t["final_hp"])
                             lines.append(s_line)
 
                 # step effects
                 for eff in s.get("effects") or []:
-                    phase_label = eff.get("phase") or "during"
+                    if eff.get("type") == "计数" and not show_counts:
+                        continue
+                    phase_map = {"before": "出手前", "during": "攻击中", "after": "出手后"}
+                    phase_label = phase_map.get(eff.get("phase"), eff.get("phase") or "攻击中")
                     lines.append("    [%s] %s" % (phase_label, _format_effect_line(eff, name_of)))
 
             # post_effects
             for eff in rec.get("post_effects") or []:
-                lines.append("  [回合后] " + _format_effect_line(eff, name_of))
+                if eff.get("type") == "计数" and not show_counts:
+                    continue
+                lines.append("  [完整回合结束后] " + _format_effect_line(eff, name_of))
 
             # 快照
             if rec.get("snapshot"):
                 lines.append("  结算后快照：")
                 for suid in sorted(rec["snapshot"].keys()):
                     snap = rec["snapshot"][suid]
-                    hp_str = "%s/%s" % (snap.get("hp"), snap.get("max_hp")) if snap.get("max_hp") is not None else str(snap.get("hp"))
+                    hp_str = "%s/%s" % (_fmt_val(snap.get("hp")), _fmt_val(snap.get("max_hp"))) if snap.get("max_hp") is not None else _fmt_val(snap.get("hp"))
                     lines.append("    %s：生命 %s　灵盾 %s　气势 %s" % (
-                        name_of(suid), hp_str, snap.get("shield", 0), snap.get("vigour", 0)
+                        name_of(suid), hp_str, _fmt_val(snap.get("shield", 0)), _fmt_val(snap.get("vigour", 0))
                     ))
 
         else:
@@ -1320,6 +1381,8 @@ def records_text(built, names=None):
                 title = "完整回合间结算"
             lines.append(title)
             for eff in rec.get("effects") or []:
+                if eff.get("type") == "计数" and not show_counts:
+                    continue
                 lines.append("  " + _format_effect_line(eff, name_of))
 
         for un in rec.get("unsupported") or []:
@@ -1356,40 +1419,40 @@ def _format_effect_line(eff, name_of):
     if etype == "灵盾":
         target = name_of(eff.get("unit"))
         return "%s → %s 获得灵盾 %s（剩余 %s，%s）" % (
-            giver, target, eff.get("value"), eff.get("after"), eff.get("source")
+            giver, target, _fmt_val(eff.get("value")), _fmt_val(eff.get("after")), eff.get("source")
         )
 
     if etype == "灵盾减少":
         target = name_of(eff.get("unit"))
         return "%s → %s 灵盾减少 %s（剩余 %s，%s）" % (
-            giver, target, eff.get("value"), eff.get("after"), eff.get("source")
+            giver, target, _fmt_val(eff.get("value")), _fmt_val(eff.get("after")), eff.get("source")
         )
 
     if etype == "回血":
         target = name_of(eff.get("unit"))
         verb = "复活并回血" if eff.get("revived") else "回血"
         return "%s → %s %s %s（%s → %s）" % (
-            giver, target, verb, eff.get("value"), eff.get("before"), eff.get("after")
+            giver, target, verb, _fmt_val(eff.get("value")), _fmt_val(eff.get("before")), _fmt_val(eff.get("after"))
         )
 
     if etype == "气势":
         target = name_of(eff.get("unit"))
-        delta = eff.get("delta", 0)
+        delta = _int_if_whole(eff.get("delta", 0))
         delta_str = "+%d" % delta if delta > 0 else ("−%d" % abs(delta) if delta < 0 else "0")
         return "%s → %s 气势 %s（%s → %s，%s）" % (
-            giver, target, delta_str, eff.get("before"), eff.get("after"), eff.get("source")
+            giver, target, delta_str, _fmt_val(eff.get("before")), _fmt_val(eff.get("after")), eff.get("source")
         )
 
     if etype == "毁灭伤害":
         target = name_of(eff.get("unit"))
-        return "%s → %s 毁灭伤害 %s（%s）" % (giver, target, eff.get("value"), eff.get("source"))
+        return "%s → %s 毁灭伤害 %s（%s）" % (giver, target, _fmt_val(eff.get("value")), eff.get("source"))
 
     if etype == "阵营资源":
-        delta = eff.get("delta", 0)
+        delta = _int_if_whole(eff.get("delta", 0))
         delta_str = "+%d" % delta if delta > 0 else ("−%d" % abs(delta) if delta < 0 else "0")
         team_name = "左阵" if eff.get("team") == 0 else ("右阵" if eff.get("team") == 1 else "队伍 %s" % eff.get("team"))
         return "%s 阵营资源「%s」%s（%s → %s）" % (
-            team_name, eff.get("resource"), delta_str, eff.get("before"), eff.get("after")
+            team_name, eff.get("resource"), delta_str, _fmt_val(eff.get("before")), _fmt_val(eff.get("after"))
         )
 
     if etype == "免疫":
@@ -1420,8 +1483,29 @@ def _format_effect_line(eff, name_of):
 
     if etype == "计数":
         target = name_of(eff.get("unit"))
-        return "%s 计数「%s」变化 %s（当前 %s，%s）" % (
-            target, eff.get("name"), eff.get("delta"), eff.get("value"), eff.get("source")
-        )
+        name = eff.get("name")
+        before = _fmt_val(eff.get("before"))
+        after = _fmt_val(eff.get("after"))
+        delta = eff.get("delta")
+        source = eff.get("source")
+        source_str = "，%s" % source if source else ""
+        if delta is not None and isinstance(delta, (int, float)):
+            delta_val = _int_if_whole(delta)
+            delta_str = "+%d" % delta_val if delta_val > 0 else ("−%d" % abs(delta_val) if delta_val < 0 else "0")
+        else:
+            delta_str = str(delta) if delta is not None else ""
+
+        if before != "" and after != "":
+            change_part = "%s → %s" % (before, after)
+            if delta_str:
+                change_part += "（%s%s）" % (delta_str, source_str)
+            elif source_str:
+                change_part += "（%s）" % source
+        elif delta_str:
+            change_part = "%s（当前 %s%s）" % (delta_str, after, source_str)
+        else:
+            change_part = "当前 %s%s" % (after, source_str)
+
+        return "%s 计数「%s」%s" % (target, name, change_part)
 
     return "%s 效果 %s" % (giver, eff.get("type"))

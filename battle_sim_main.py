@@ -332,7 +332,12 @@ def cmd_run(a):
         built = build_records(inp, result)
         files["records.json"] = _dump(built)
         names = {u["uid"]: u.get("name") for u in inp.get("units", [])}
-        files["records.txt"] = records_text(built, names)
+        skill_names = {}
+        for u in inp.get("units", []):
+            for sk in (u.get("skills") or {}).values():
+                if isinstance(sk, dict) and sk.get("id") and sk.get("name"):
+                    skill_names[sk["id"]] = sk["name"]
+        files["records.txt"] = records_text(built, names, skill_names=skill_names)
     _write(Path(a.out), files)
     print("模拟完成：胜方 %s（%s），不支持的机制 %d 处，结果在 %s" % (
         result["winner"], result["reason"], len(result["unsupported"]), a.out))
