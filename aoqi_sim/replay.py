@@ -1246,8 +1246,7 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             turns[team], prev_side = turn, team
             if isinstance(turn, int):
                 eng.queue.turns[team] = turn
-            eng.turn = turn if isinstance(turn, int) else eng.turn
-            eng.begin_turn(team, actor if actor in eng.units else None)
+            eng.begin_turn(team, actor if actor in eng.units else None, opener="regular")
             if eng.queue.immediate:
                 eng.queue.immediate.clear()
         elif turn != turns.get(team):
@@ -1255,6 +1254,7 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 end_turn_with_psychic_check(prev_side, rec.get("index"))
             side = eng.queue.next_side()
             checks["turn_side"].check(side == team, ctx, team, side)
+            extra_turn_first = False
             if eng.queue.immediate:
                 side0, uid0 = eng.queue.immediate.pop(0)
                 extra_turn_first = not regular and side0 == team and uid0 == actor
@@ -1265,7 +1265,8 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             if isinstance(turn, int):
                 eng.queue.turns[team] = turn
             eng.turn = turn if isinstance(turn, int) else eng.turn
-            eng.begin_turn(team, actor if actor in eng.units else None)
+            opener = "额外完整回合（战报）" if extra_turn_first else "regular"
+            eng.begin_turn(team, actor if actor in eng.units else None, opener=opener)
         _close_shield_window(eng, window, checks["shield"])
         window = None
         # 与灵盾同口径：战报把完整回合结束的变化记在结束该回合的那条记录里，引擎在处理下一条记录时才触发回合末，

@@ -4,6 +4,7 @@
 具体规则由 aoqi_sim.rules 中的可替换模块决定，多数仍待研究，见 RULE_STATUS。
 """
 import copy
+from contextlib import contextmanager
 import math
 import re
 import struct
@@ -40,6 +41,8 @@ SKILL_CLAUSE_ID = re.compile(r"^子句:\d+:(normal|ultimate):")
 ALIEN_EXTRA = "异灵超杀"
 MAX_EVENTS = 20000
 MAX_DEPTH = 30
+# 写入效果给予者（giver）的白名单事件类型
+GIVER_EVENT_TYPES = frozenset(("状态", "状态结束", "灵盾", "灵盾减少", "回血", "气势", "伤害", "变身", "伴生"))
 # [血冠之力]首次达到 3 点给国王的选目标覆盖（持续 1 个完整回合）：按默认目标的横排打纵深最大的 1 位
 ROW_LAST_STATUS = "末位追击"
 SHENSHEN_SHIELD = 1000000
@@ -252,6 +255,47 @@ class Engine(object):
         self.unsupported_list = []
         self._formation_affix_applied = False
         self._formation_units = set()
+        # 当前效果主体栈（技能结算压出手者、插件触发器压插件持有者、词条附带效果压状态持有者）
+        self.giver_stack = []
+        # 排队中的额外完整回合开启原因与来源：(side, uid) → {"opener": opener, "source": source}
+        self._pending_turn_openers = {}
+        self._current_opener_source = None
+
+    @contextmanager
+    def _giver_scope(self, uid):
+        """效果主体作用域：技能结算压出手者、插件触发器压插件持有者、词条附带效果压状态持有者。"""
+        self.giver_stack.append(uid)
+        try:
+            yield
+        finally:
+            self.giver_stack.pop()
+
+    def _giver(self):
+        return self.giver_stack[-1] if self.giver_stack else None
+
+    def _mark_turn_opener(self, side, uid, opener, source=None, phase=None):
+        key = (side, uid, phase) if phase else (side, uid)
+        self._pending_turn_openers[key] = {"opener": opener, "source": source}
+
+    def _turn_opener(self, side, uid):
+        if self.queue.extra:
+            info = self._pending_turn_openers.pop((side, uid), None) or {"opener": "额外完整回合", "source": None}
+            self._current_opener_source = info.get("source")
+            return info["opener"]
+        if (side, uid, "front") in self._pending_turn_openers:
+            info = self._pending_turn_openers.pop((side, uid, "front"))
+            self._current_opener_source = info.get("source")
+            return info["opener"]
+        if (side, uid, "back") in self._pending_turn_openers and uid not in self.queue.queues.get(side, []):
+            info = self._pending_turn_openers.pop((side, uid, "back"))
+            self._current_opener_source = info.get("source")
+            return info["opener"]
+        if (side, uid) in self._pending_turn_openers:
+            info = self._pending_turn_openers.pop((side, uid))
+            self._current_opener_source = info.get("source")
+            return info["opener"]
+        self._current_opener_source = None
+        return "regular"
 
     def _new_unit(self, spec):
         """按单位输入（开战输入或伴生单位模板）建立战斗状态：英雄技的定值/比例修正、状态修正的读取函数。"""
@@ -551,6 +595,7 @@ class Engine(object):
         for u in sorted(self.units.values(), key=lambda x: (x.team, x.slot, x.uid)):
             if u.alive and self.statuses.has(u.uid, "抢占先机"):
                 self.queue.grant_now(u.team, u.uid)
+                self._mark_turn_opener(u.team, u.uid, "抢占先机", "抢占先机")
                 self._emit({"type": "效果", "effect": "额外回合", "unit": u.uid, "team": u.team,
                             "when": "大回合开始", "source": "抢占先机"})
         return first
@@ -592,14 +637,26 @@ class Engine(object):
             self._tick(u.uid, "完整回合" if u.team == side else "对方完整回合")
         self.combo_used[side] = 0
         self.turn_actors[side].clear()
+        self._emit({"type": "完整回合结束", "team": side, "team_turn": self.team_turns[side]})
 
-    def begin_turn(self, side, uid=None):
+    def begin_turn(self, side, uid=None, opener=None):
         """一方完整回合开始前：先触发「完整回合开始」时机（[命运渺远]解除计数用它递减），
         再只在从对方切换到这一方时消耗闪避灵力（己阵连续的完整回合，含额外完整回合、
         契约精灵的回合，不再重复扣）；为零时不生成无意义的资源事件。
 
         依据：以战报玩家层 buff 200141「通用-闪避灵力」挂上/移除时刻为准，试用 trial-28～31 七场里
         「换边才扣」6 场 0 处不符、1 场 5 处；「每个常规完整回合都扣」在无契约版一场 46 处不符。"""
+        if opener is None:
+            opener = self._turn_opener(side, uid)
+            opener_source = getattr(self, "_current_opener_source", None)
+        elif opener == "regular":
+            opener_source = None
+            self._pending_turn_openers.pop((side, uid), None)
+        else:
+            info = self._pending_turn_openers.pop((side, uid), None)
+            opener_source = info.get("source") if info else getattr(self, "_current_opener_source", None)
+        self._emit({"type": "完整回合开始", "team": side, "team_turn": self.team_turns[side] + 1,
+                    "opener": opener or "regular", "opener_source": opener_source})
         # 「完整回合内受到攻击次数」（[生灵赐福]判定）：每个完整回合开始清零；同一完整回合里的
         # 多段攻击、连携、连击都累加（女娲超杀自带 2 次[连携]），待验证
         for unit in self.units.values():
@@ -717,7 +774,7 @@ class Engine(object):
             if side is None:
                 break
             self.turn = self.queue.turns[side]
-            self.begin_turn(side, uid)
+            self.begin_turn(side, uid, opener=self._turn_opener(side, uid))
             u = self.units[uid]
             if u.alive and not self._skip_action(uid):
                 self._act(u, from_queue=not self.queue.extra)
@@ -1073,25 +1130,33 @@ class Engine(object):
         preserved_statuses = {}
         self.execute_target_stack.append(hit_targets)
         self.execute_preserve_status_stack.append(preserved_statuses)
-        try:
-            return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra, target_count)
-        finally:
-            self.execute_target_stack.pop()
-            self.execute_preserve_status_stack.pop()
+        with self._giver_scope(u.uid):
             try:
-                for target_uid in sorted(hit_targets):
-                    self._finish_received_attack(target_uid, preserved_statuses.get(target_uid, ()))
+                return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra, target_count)
             finally:
-                self.acting_extra = prev
-                self.current_vigour_before = prev_vigour_before
-                u.active_crit_bonus = prev_crit_bonus
-                u.active_multiplier = prev_multiplier
-                self.last_predicted_damage = None
-                self._restore_pending_elements("出手")
-                if transformed:
-                    self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
-                if morph_revert and self.statuses.get(u.uid, MORPH_STATUS) is morph:
-                    self.end_morph(u.uid, "出手结束")
+                self.execute_target_stack.pop()
+                self.execute_preserve_status_stack.pop()
+                try:
+                    for target_uid in sorted(hit_targets):
+                        self._finish_received_attack(target_uid, preserved_statuses.get(target_uid, ()))
+                finally:
+                    self.acting_extra = prev
+                    self.current_vigour_before = prev_vigour_before
+                    u.active_crit_bonus = prev_crit_bonus
+                    u.active_multiplier = prev_multiplier
+                    self.last_predicted_damage = None
+                    self._restore_pending_elements("出手")
+                    if transformed:
+                        self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
+                    if morph_revert and self.statuses.get(u.uid, MORPH_STATUS) is morph:
+                        self.end_morph(u.uid, "出手结束")
+                    if len(self.log) < self.max_events:
+                        self._emit({
+                            "type": "出手结束",
+                            "actor": u.uid,
+                            "skill_id": self.current_skill_id,
+                            "queues": {str(k): list(v) for k, v in self.queue.snapshot().items()},
+                        })
 
     def _restore_pending_elements(self, duration):
         """「持续1次出手」的属性改写到期：变回原属性（[灵初亚咪]的「变为克制…的属性」）。"""
@@ -1457,17 +1522,30 @@ class Engine(object):
         self.queue.forced = side
         self._emit({"type": "效果", "effect": "强制下一回合", "team": side, "source": source})
 
-    def grant_extra_turn(self, team, uid, when, source):
+    def grant_extra_turn(self, team, uid, when, source, opener=None):
         """额外完整回合：大回合初插到队首，完整回合后立即开始，大回合末追加到队尾。"""
+        if opener is None:
+            if when == "大回合初":
+                opener = "大回合初额外完整回合"
+            elif when == "完整回合后":
+                opener = "完整回合后额外完整回合"
+            elif when == "大回合末":
+                opener = "大回合末额外完整回合"
+            else:
+                opener = "额外完整回合"
+        phase = None
         if when == "大回合初":
             self.queue.push_front(team, uid)
+            phase = "front"
         elif when == "完整回合后":
             self.queue.grant_now(team, uid)
         elif when == "大回合末":
             self.queue.append(team, uid)
+            phase = "back"
         else:
             self.unsupported("未知的额外回合时机 %s" % when, source)
             return
+        self._mark_turn_opener(team, uid, opener, source, phase=phase)
         self._emit({"type": "效果", "effect": "额外回合", "unit": uid, "team": team, "when": when, "source": source})
 
     # ---- 积木调用的引擎接口 ----
@@ -2362,6 +2440,7 @@ class Engine(object):
         outcome, by = self.statuses.add(uid, status)
         self._emit({"type": "状态", "unit": uid, "name": status.name, "outcome": outcome, "by": by,
                     "source": source})
+        status.giver = self._giver()
         if outcome != "immune":
             # 记录「持有过」该状态的单位（用于「己阵所有带有[X]的精灵都死亡」）
             self.status_holders[self.units[uid].team].setdefault(status.name, set()).add(uid)
@@ -2412,8 +2491,9 @@ class Engine(object):
             if trigger["when"] != "开战" or not matches(trigger["if"], ctx):
                 continue
             targets = select(trigger["target"], trigger["filter"], ctx, self.units)
-            for effect in trigger["do"]:
-                apply_effect(self, effect, targets, ctx, "词条:" + name)
+            with self._giver_scope(uid):
+                for effect in trigger["do"]:
+                    apply_effect(self, effect, targets, ctx, "词条:" + name)
 
     def consume_status(self, uid, name, source, n=1):
         if self.statuses.consume(uid, name, n):
@@ -2763,8 +2843,9 @@ class Engine(object):
                     if pay is not None and (owner is None or not self.pay_power(
                             owner.uid, pay["kind"], pay["value"], "插件 " + plugin["id"])):
                         continue
-                    for eff in trig["do"]:
-                        apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
+                    with self._giver_scope(owner_uid or None):
+                        for eff in trig["do"]:
+                            apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
             self._sync_morphs()
             for api in self.handler_bindings:     # 同一时机先插件、后处理器
                 if owner_only is not None and api.owner_uid != owner_only:
@@ -2779,7 +2860,8 @@ class Engine(object):
                 for fn, when_dead in list(api.callbacks.get(timing, ())):
                     if owner is not None and not owner.alive and target is not owner and not when_dead:
                         continue
-                    fn(api, ctx)
+                    with self._giver_scope(api.owner_uid):
+                        fn(api, ctx)
         finally:
             self.depth -= 1
 
@@ -2822,4 +2904,8 @@ class Engine(object):
     def _emit(self, entry):
         if len(self.log) >= self.max_events:
             raise SimulationError("事件数超过上限 %d，可能存在循环" % self.max_events)
-        self.log.append(dict(entry, seq=len(self.log) + 1, round=self.round, turn=self.turn))
+        item = dict(entry, seq=len(self.log) + 1, round=self.round, turn=self.turn)
+        if item.get("type") in GIVER_EVENT_TYPES:
+            item["giver"] = self._giver()
+        self.log.append(item)
+        return self.log[-1]

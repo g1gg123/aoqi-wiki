@@ -272,7 +272,7 @@ def register(api, psychic):
             for kind in ("normal", "ultimate"):
                 if form.get(kind):
                     api.set_skill(uid, kind, form[kind], source)
-        api.grant_extra_turn(api.team, uid, "完整回合后", source)
+        api.grant_extra_turn(api.team, uid, "完整回合后", source, opener="通灵立即出手")
 
     api.on("开战", on_start)
     api.on("首次死亡", on_first_death, when_dead=True)
