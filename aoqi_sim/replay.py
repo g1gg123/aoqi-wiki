@@ -392,6 +392,201 @@ def _display_buff_groups(groups, role_default):
     return out
 
 
+def _collect_record_changesets(rec):
+    """提取一条记录中所有带批次号的项（显示串、数值效果、rl 变化记录），按（阶段, 批次）排序归并。"""
+    phase_rank = {"结算前": 0, "结算后": 1, "阶段未知": 2}
+    batched_items = []
+    unbatched = []
+    seen_batch_ids = set()
+    duplicate_flag = False
+
+    # 1. 来源的主体与效果
+    source = rec.get("source") or {}
+    source_team = source.get("team_id")
+    source_fighter = source.get("fighter_id")
+    if source_fighter is not None and source_team is not None:
+        source_subj = "%s:%s" % (source_team, source_fighter)
+    elif source_team is not None:
+        source_subj = "队伍 %s" % source_team
+    else:
+        source_subj = "来源未确认"
+
+    for group in rec.get("display_buffs") or []:
+        phase = group.get("phase") or "阶段未知"
+        for item in group.get("items") or []:
+            cs = item.get("changeset")
+            event_type = ("状态出现" if item.get("display_type") == 1 else
+                          "状态清除" if item.get("display_type") == 0 else
+                          ("未知显示类型 %s" % item.get("display_type")))
+            event = {
+                "type": event_type, "subject": source_subj,
+                "buff_id": item.get("buff_id"), "value": None,
+                "raw": item.get("raw"), "path": item.get("path"),
+            }
+            if cs is not None and isinstance(cs, int) and not isinstance(cs, bool) and cs >= 0:
+                batched_items.append((phase, cs, event))
+            else:
+                unbatched.append(event)
+
+    for eff in source.get("buffer_effects") or []:
+        phase = eff.get("phase") or "阶段未知"
+        event = {
+            "type": eff.get("kind") or "数值效果", "subject": source_subj,
+            "buff_id": eff.get("buff_id"), "value": eff.get("value"),
+            "raw": eff.get("raw"), "path": eff.get("path"),
+        }
+        cs = eff.get("changeset")
+        if cs is not None and isinstance(cs, int) and not isinstance(cs, bool) and cs >= 0:
+            batched_items.append((phase, cs, event))
+        else:
+            unbatched.append(event)
+
+    # 2. 目标的主体与效果（按目标容器遍历，代表事件目标判定为玩家层）
+    for target in rec.get("targets") or []:
+        team_id = target.get("team_id")
+        fighter_id = target.get("fighter_id")
+        kind = target.get("kind")
+        if kind == "representer" or (fighter_id is None and team_id is not None):
+            target_subj = "队伍 %s 玩家层" % team_id
+        elif team_id is not None and fighter_id is not None:
+            target_subj = "%s:%s" % (team_id, fighter_id)
+        else:
+            target_subj = "目标未确认"
+
+        for group in target.get("display_buffs") or []:
+            phase = group.get("phase") or "阶段未知"
+            for item in group.get("items") or []:
+                cs = item.get("changeset")
+                event_type = ("状态出现" if item.get("display_type") == 1 else
+                              "状态清除" if item.get("display_type") == 0 else
+                              ("未知显示类型 %s" % item.get("display_type")))
+                event = {
+                    "type": event_type, "subject": target_subj,
+                    "buff_id": item.get("buff_id"), "value": None,
+                    "raw": item.get("raw"), "path": item.get("path"),
+                }
+                if cs is not None and isinstance(cs, int) and not isinstance(cs, bool) and cs >= 0:
+                    batched_items.append((phase, cs, event))
+                else:
+                    unbatched.append(event)
+
+        for eff in target.get("buffer_effects") or []:
+            phase = eff.get("phase") or "阶段未知"
+            event = {
+                "type": eff.get("kind") or "数值效果", "subject": target_subj,
+                "buff_id": eff.get("buff_id"), "value": eff.get("value"),
+                "raw": eff.get("raw"), "path": eff.get("path"),
+            }
+            cs = eff.get("changeset")
+            if cs is not None and isinstance(cs, int) and not isinstance(cs, bool) and cs >= 0:
+                batched_items.append((phase, cs, event))
+            else:
+                unbatched.append(event)
+
+    # 3. 变化记录（cn/tn.rl[]）
+    for change in rec.get("changes") or []:
+        norm = change.get("normalized") or {}
+        raw_change = change.get("raw") or {}
+        cs = norm.get("changeset") if norm.get("changeset") is not None else raw_change.get("changeset")
+        timing = norm.get("timing") if norm.get("timing") is not None else raw_change.get("o")
+        phase = "结算前" if timing == 1 else "结算后" if timing == 2 else "阶段未知"
+        c_subj = change.get("subject") or {}
+        if c_subj.get("uid"):
+            subj = c_subj["uid"]
+        elif c_subj.get("kind") == "representer" or (c_subj.get("fighter_id") is None and c_subj.get("team_id") is not None):
+            subj = "队伍 %s 玩家层" % c_subj["team_id"]
+        elif c_subj.get("team_id") is not None and c_subj.get("fighter_id") is not None:
+            subj = "%s:%s" % (c_subj["team_id"], c_subj["fighter_id"])
+        else:
+            subj = "未确认"
+
+        t_val = norm.get("t") if norm.get("t") is not None else raw_change.get("t")
+        event = {
+            "type": "变化记录",
+            "kind": change.get("kind"),
+            "t": t_val,
+            "subject": subj,
+            "buff_id": None,
+            "value": None,
+            "raw": raw_change,
+            "path": change.get("path"),
+        }
+        if cs is not None and isinstance(cs, int) and not isinstance(cs, bool) and cs >= 0:
+            batched_items.append((phase, cs, event))
+        else:
+            unbatched.append(event)
+
+    # 按阶段排序（先结算前，后结算后，未知在末尾），阶段内批次升序
+    batched_items.sort(key=lambda x: (phase_rank.get(x[0], 2), x[1]))
+    groups = []
+    current_key = None
+    for phase, cs, ev in batched_items:
+        key = (phase, cs)
+        if key != current_key:
+            current_key = key
+            if cs in seen_batch_ids:
+                duplicate_flag = True
+            seen_batch_ids.add(cs)
+            groups.append({"phase": phase, "changeset": cs, "events": [ev]})
+        else:
+            groups[-1]["events"].append(ev)
+
+    notes = []
+    if duplicate_flag:
+        notes.append("批次号重复")
+    return groups, unbatched, notes
+
+
+def _dimensions_summary(rec):
+    targets = [t for t in rec.get("targets") or [] if isinstance(t, dict)]
+    total = len(targets)
+    if total == 0:
+        return None
+    counts = {dim: {True: 0, False: 0, None: 0} for dim in ("isse", "ishit", "isIm")}
+    dim_map = {"isse": "effect", "ishit": "hit", "isIm": "immunity"}
+    target_entries = []
+    for t in targets:
+        raw = t.get("raw") or {}
+        t_dims = {}
+        for dim, raw_key in [("isse", "isse"), ("ishit", "ishit"), ("isIm", "isIm")]:
+            val = raw.get(raw_key, t.get(dim_map[dim]))
+            val = True if val is True else (False if val is False else None)
+            counts[dim][val] += 1
+            t_dims[dim] = val
+        uid = (
+            "队伍 %s 玩家层" % t.get("team_id")
+            if (t.get("kind") == "representer" or (t.get("fighter_id") is None and t.get("team_id") is not None))
+            else _uid(t.get("team_id"), t.get("fighter_id"))
+        )
+        t_dims["uid"] = uid
+        target_entries.append(t_dims)
+
+    majority = {}
+    for dim in ("isse", "ishit", "isIm"):
+        majority[dim] = max([True, False, None], key=lambda v: counts[dim][v])
+
+    outliers = []
+    for entry in target_entries:
+        if any(entry[dim] != majority[dim] for dim in ("isse", "ishit", "isIm")):
+            outliers.append({
+                "uid": entry["uid"],
+                "isse": entry["isse"],
+                "ishit": entry["ishit"],
+                "isIm": entry["isIm"],
+            })
+
+    return {
+        "total": total,
+        "counts": {
+            dim: {"true": counts[dim][True], "false": counts[dim][False], "unobserved": counts[dim][None]}
+            for dim in ("isse", "ishit", "isIm")
+        },
+        "majority": majority,
+        "outliers": outliers[:5],
+        "outliers_more": max(0, len(outliers) - 5),
+    }
+
+
 def protocol_diagnostics(battle, table=None, observation_events=None):
     """重放结果里的结构化协议诊断（独立于预测）：ses 解释、显示串解析、身份变化 before/after。
 
@@ -419,14 +614,22 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
             if isinstance(target, dict):
                 display.extend(_display_buff_groups(target.get("display_buffs"), "目标"))
         identities = by_record.get(rec.get("index"), [])
+        fighter_id = source.get("fighter_id") if source else None
+        team_id = source.get("team_id") if source else None
+        unit = _uid(team_id, fighter_id) if (fighter_id is not None and team_id is not None) else None
+        changesets, unbatched, cs_notes = _collect_record_changesets(rec)
         entry = {"record": rec.get("index"), "path": rec.get("path"), "kind": rec.get("kind"),
-                 "unit": _uid(source.get("team_id"), source.get("fighter_id")) if source else None,
+                 "unit": unit, "team": team_id,
+                 "execute_buffer_id": rec.get("execute_buffer_id") or raw.get("epbi"),
                  "skill_id": rec.get("skill_id"), "execute_code": rec.get("execute_code"),
                  # ses 解释：原码仍在 execute_code 与 raw 里；缺表/未登记/非法都照实写，不猜含义
                  "skill_execute": explained, "display_buffs": display,
+                 "changesets": changesets, "unbatched": unbatched, "changeset_notes": cs_notes,
                  "identity_changes": identities, "dimensions": _dimensions(rec),
+                 "dimensions_summary": _dimensions_summary(rec),
                  "prediction_supported": False}
-        entry["has_diagnostics"] = bool(rec.get("execute_code") is not None or display or identities)
+        entry["has_diagnostics"] = bool(rec.get("execute_code") is not None or display or identities
+                                        or changesets or unbatched or entry["execute_buffer_id"])
         counts["records"] += 1
         if entry["has_diagnostics"]:
             counts["records_with_diagnostics"] += 1

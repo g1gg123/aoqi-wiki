@@ -217,3 +217,113 @@ def test_u15_check_module_order_and_zero_rate_for_observation_stay_unchanged():
     assert all(c["matched"] <= c["checked"] for c in summary["checks"])
     observed = [c for c in summary["checks"] if c["key"] == "observation_sync"][0]
     assert (observed["checked"], observed["matched"]) == (0, 0)
+
+
+def test_screenshot_1_representer_event_and_changesets():
+    # 复现截图 #1 样例：代表事件 epbi=200047，批次 1 召唤登场、批次 2 出现 30098、批次 3 玩家层清除 200047
+    action = {
+        "index": 1, "path": "$/br/fr/0/rl/0", "kind": "representer_event",
+        "execute_buffer_id": 200047,
+        "source": {"team_id": 1, "fighter_id": None},
+        "execute_code": None, "skill_execute": None, "skill_id": None,
+        "changes": [
+            {"path": "$/br/fr/0/rl/0/trl/0/tn/rl/0", "kind": "summon",
+             "raw": {"t": 3, "changeset": 1, "o": 2, "ci": 7, "ti": 1},
+             "normalized": {"t": 3, "timing": 2, "changeset": 1, "fighter_id": 7, "team_id": 1},
+             "subject": {"role": "目标", "uid": "1:7", "team_id": 1, "fighter_id": 7}}
+        ],
+        "display_buffs": [],
+        "targets": [
+            {"path": "$/br/fr/0/rl/0/trl/0", "kind": "fighter", "team_id": 1, "fighter_id": 7,
+             "hit": True, "critical": False, "block": False, "immunity": False, "effect": True,
+             "raw": {"isse": True, "ishit": True, "isIm": False},
+             "display_buffs": [
+                 {"field": "ad_bfs", "phase": "结算后", "role": "目标", "target_uid": "1:7",
+                  "items": [{"raw": "1_30098_2", "display_type": 1, "display_type_name": "出现",
+                             "display_type_known": True, "buff_id": 30098, "changeset": 2, "rest": ["2"]}]}
+             ], "buffer_effects": []},
+            {"path": "$/br/fr/0/rl/0/prl/0", "kind": "representer", "team_id": 1, "player_id": 1,
+             "hit": None, "critical": None, "block": None, "immunity": None, "effect": False,
+             "raw": {"isse": False},
+             "display_buffs": [
+                 {"field": "ad_bfs", "phase": "结算后", "role": "目标", "target_uid": None,
+                  "player_id": 1,
+                  "items": [{"raw": "0_200047_3", "display_type": 0, "display_type_name": "清除",
+                             "display_type_known": True, "buff_id": 200047, "changeset": 3, "rest": ["3"]}]}
+             ], "buffer_effects": []}
+        ]
+    }
+    battle_obj = {"actions": [action]}
+    res = protocol_diagnostics(battle_obj)
+    rec = res["records"][0]
+
+    # 记录头断言：无 "1:None"
+    assert rec["unit"] is None
+    assert rec["team"] == 1
+    assert rec["execute_buffer_id"] == 200047
+
+    # 批次分组断言：恰好 3 批，结算后，批次号 1, 2, 3
+    assert len(rec["changesets"]) == 3
+    cs1, cs2, cs3 = rec["changesets"]
+    assert cs1["changeset"] == 1 and cs1["phase"] == "结算后" and cs1["events"][0]["type"] == "变化记录"
+    assert cs1["events"][0]["kind"] == "summon"
+    assert cs1["events"][0]["t"] == 3
+    assert cs1["events"][0]["subject"] == "1:7"
+    assert cs2["changeset"] == 2 and cs2["phase"] == "结算后" and cs2["events"][0]["type"] == "状态出现"
+    assert cs2["events"][0]["buff_id"] == 30098
+    assert cs3["changeset"] == 3 and cs3["phase"] == "结算后" and cs3["events"][0]["type"] == "状态清除"
+    assert cs3["events"][0]["buff_id"] == 200047
+    assert cs3["events"][0]["subject"] == "队伍 1 玩家层"
+
+
+def test_changeset_phase_order_and_interleaved_numbers():
+    # 阶段排序断言：结算前（批次 5）必须排在结算后（批次 2）前面
+    action = {
+        "index": 2, "path": "$/br/fr/0/rl/1", "kind": "skill",
+        "source": {"team_id": 0, "fighter_id": 10},
+        "changes": [], "display_buffs": [],
+        "targets": [{
+            "path": "$/br/fr/0/rl/1/trl/0", "kind": "fighter", "team_id": 1, "fighter_id": 20,
+            "raw": {"isse": True, "ishit": True, "isIm": False},
+            "display_buffs": [
+                {"field": "bd_bfs", "phase": "结算前", "role": "目标", "target_uid": "1:20",
+                 "items": [{"raw": "1_401_5", "buff_id": 401, "changeset": 5, "display_type": 1,
+                            "display_type_name": "出现", "display_type_known": True, "rest": ["5"]}]},
+                {"field": "ad_bfs", "phase": "结算后", "role": "目标", "target_uid": "1:20",
+                 "items": [{"raw": "0_401_2", "buff_id": 401, "changeset": 2, "display_type": 0,
+                            "display_type_name": "清除", "display_type_known": True, "rest": ["2"]}]}
+            ],
+            "buffer_effects": []
+        }]
+    }
+    res = protocol_diagnostics({"actions": [action]})
+    rec = res["records"][0]
+    assert len(rec["changesets"]) == 2
+    assert rec["changesets"][0]["phase"] == "结算前" and rec["changesets"][0]["changeset"] == 5
+    assert rec["changesets"][1]["phase"] == "结算后" and rec["changesets"][1]["changeset"] == 2
+
+
+def test_dimensions_summary_outliers():
+    from aoqi_sim.replay import _dimensions_summary
+    # 9 个受击目标，其中 8 个命中受击，1 个 ishit=False（未命中）
+    targets = []
+    for i in range(1, 9):
+        targets.append({
+            "kind": "fighter", "team_id": 1, "fighter_id": i,
+            "raw": {"isse": True, "ishit": True, "isIm": False}
+        })
+    targets.append({
+        "kind": "fighter", "team_id": 1, "fighter_id": 9,
+        "raw": {"isse": True, "ishit": False, "isIm": False}
+    })
+    rec = {"targets": targets}
+    summary = _dimensions_summary(rec)
+    assert summary["total"] == 9
+    assert summary["counts"]["ishit"]["true"] == 8
+    assert summary["counts"]["ishit"]["false"] == 1
+    assert summary["majority"]["ishit"] is True
+    assert len(summary["outliers"]) == 1
+    assert summary["outliers"][0]["uid"] == "1:9"
+    assert summary["outliers"][0]["ishit"] is False
+    assert summary["outliers_more"] == 0
+

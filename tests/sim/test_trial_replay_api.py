@@ -214,3 +214,140 @@ def test_staging_clean_on_startup(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_replay_endpoint_name_injection(tmp_path):
+    # 模拟一份含有 protocol_diagnostics 的 replay.json
+    replay_dir = tmp_path / "replay_test"
+    replay_dir.mkdir()
+    replay_json = replay_dir / "replay.json"
+    replay_data = {
+        "status": "诊断（对照模式）", "battle_id": "test",
+        "units": [], "checks": [], "log": [], "damage_samples": [],
+        "actions": [{"index": 1, "skill_id": 107605, "execute_buffer_id": 200047}],
+        "protocol_diagnostics": {
+            "records": [{
+                "record": 1, "unit": "0:1", "team": 0, "skill_id": 107605,
+                "execute_buffer_id": 200047,
+                "changesets": [{"changeset": 1, "phase": "结算后",
+                                "events": [{"type": "状态出现", "buff_id": 30098}]}],
+                "identity_changes": [{"before": {"race_id": 7605}, "after": {"race_id": 7606}}]
+            }]
+        }
+    }
+    with open(replay_json, "w", encoding="utf-8") as f:
+        json.dump(replay_data, f)
+
+    fake_src = trial_src()
+    fake_src["buffer_catalog"] = {
+        30098: {"name": "召唤特效", "name_source": "BufferDescConfigXML", "effect": "特效", "layer": "单位", "hidden": False},
+        200047: {"name": "召唤契约兽", "name_source": "BufferConfigXML", "effect": None, "layer": "玩家层", "hidden": False},
+        99999: {"name": "未出现状态", "name_source": "BufferConfigXML", "effect": None, "layer": "单位", "hidden": False}
+    }
+    fake_src["dictionary"]["7605"] = {"orgName": "本体精灵"}
+    fake_src["dictionary"]["7606"] = {"name": "变身精灵（无orgName）"}
+    fake_src["skills"]["107605"] = {"name": "测试普攻"}
+
+    srv, base = start_server(tmp_path, loader=lambda: (fake_src, {}))
+    try:
+        status, _, body = get(base + "/api/replay?path=replay_test")
+        assert status == 200
+        data = json.loads(body)
+        # 验证只注入出现过的状态
+        assert "30098" in data["buffer_names"]
+        assert "200047" in data["buffer_names"]
+        assert "99999" not in data["buffer_names"]
+        assert data["buffer_names"]["30098"]["name"] == "召唤特效"
+        assert data["race_names"]["7605"] == "本体精灵"
+        assert data["race_names"]["7606"] == "变身精灵（无orgName）"
+        assert data["skill_names"]["107605"] == "测试普攻"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_replay_endpoint_sim_unavailable_still_200(tmp_path):
+    replay_dir = tmp_path / "replay_test"
+    replay_dir.mkdir()
+    replay_json = replay_dir / "replay.json"
+    with open(replay_json, "w", encoding="utf-8") as f:
+        json.dump({"status": "诊断", "battle_id": "test", "actions": [], "protocol_diagnostics": {"records": []}}, f)
+
+    def bad_loader():
+        from aoqi_sim.webserver import SimUnavailable
+        raise SimUnavailable("模拟资源不可用测试")
+
+    srv, base = start_server(tmp_path, loader=bad_loader)
+    try:
+        status, _, body = get(base + "/api/replay?path=replay_test")
+        assert status == 200
+        data = json.loads(body)
+        assert "buffer_names" not in data
+        assert "names_note" in data
+        assert "模拟资源不可用" in data["names_note"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_replay_endpoint_buffer_catalog_none_has_names_note(tmp_path):
+    replay_dir = tmp_path / "replay_test"
+    replay_dir.mkdir()
+    replay_json = replay_dir / "replay.json"
+    with open(replay_json, "w", encoding="utf-8") as f:
+        json.dump({"status": "诊断", "battle_id": "test", "actions": [], "protocol_diagnostics": {"records": []}}, f)
+
+    fake_src = trial_src()
+    fake_src["buffer_catalog"] = None
+    srv, base = start_server(tmp_path, loader=lambda: (fake_src, {}))
+    try:
+        status, _, body = get(base + "/api/replay?path=replay_test")
+        assert status == 200
+        data = json.loads(body)
+        assert "buffer_names" not in data
+        assert data.get("names_note") is not None
+        assert "状态表不可用" in data["names_note"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_trial_replay_lineup_endpoint(tmp_path):
+    replays_dir = tmp_path / "sim" / "web" / "trial-replays" / "my-study"
+    replays_dir.mkdir(parents=True)
+    study_json = replays_dir / "study.json"
+    with open(study_json, "w", encoding="utf-8") as f:
+        json.dump({"left": LEFT, "right": RIGHT, "swap": True}, f)
+
+    srv, base = start_server(tmp_path)
+    try:
+        # 成功获取
+        status, _, data = get(base + "/api/trial-replay/lineup?study=my-study")
+        assert status == 200
+        assert json.loads(data)["swap"] is True
+        assert "formation" in json.loads(data)["left"]
+
+        # 不合规名称（以 _ 开头）
+        status, _, err = get(base + "/api/trial-replay/lineup?study=_bad")
+        assert status == 400
+
+        # 不存在的研究
+        status, _, err = get(base + "/api/trial-replay/lineup?study=non-existent")
+        assert status == 404
+
+        # 缺少 left/right
+        bad_study_dir = tmp_path / "sim" / "web" / "trial-replays" / "bad-study"
+        bad_study_dir.mkdir(parents=True)
+        with open(bad_study_dir / "study.json", "w", encoding="utf-8") as f:
+            json.dump({"swap": False}, f)
+        status, _, err = get(base + "/api/trial-replay/lineup?study=bad-study")
+        assert status == 400
+        assert "缺少" in json.loads(err)["error"]
+
+        # 缺少 study 参数
+        status, _, err = get(base + "/api/trial-replay/lineup")
+        assert status == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

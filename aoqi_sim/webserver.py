@@ -2562,6 +2562,140 @@ def _trial_replay_samples(root, flat):
         raise WebDataError("不支持的格式：%s" % fmt)
 
 
+def _inject_replay_names(sim, data):
+    """从诊断和行动中提取 buffId、raceId、skillId，从 SimContext.src 查询名称并注入。"""
+    if not isinstance(data, dict):
+        return data
+    if sim is None:
+        data["names_note"] = "服务未启用模拟功能，未注入名称"
+        return data
+
+    try:
+        src = sim.src()
+    except Exception as e:
+        data["names_note"] = "模拟资源不可用，未注入名称：%s" % e
+        return data
+
+    def _safe_int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    try:
+        buff_ids = set()
+        race_ids = set()
+        skill_ids = set()
+
+        # 从行动与诊断收集 ID
+        for a in data.get("actions") or []:
+            if isinstance(a, dict):
+                if a.get("skill_id") is not None:
+                    skill_ids.add(str(a["skill_id"]))
+                if a.get("execute_buffer_id") is not None:
+                    bid = _safe_int(a["execute_buffer_id"])
+                    if bid is not None and bid > 0:
+                        buff_ids.add(bid)
+
+        diag = data.get("protocol_diagnostics") or {}
+        for r in diag.get("records") or []:
+            if not isinstance(r, dict):
+                continue
+            if r.get("skill_id") is not None:
+                skill_ids.add(str(r["skill_id"]))
+            if r.get("execute_buffer_id") is not None:
+                bid = _safe_int(r["execute_buffer_id"])
+                if bid is not None and bid > 0:
+                    buff_ids.add(bid)
+            for cs in r.get("changesets") or []:
+                for ev in cs.get("events") or []:
+                    if ev.get("buff_id") is not None:
+                        bid = _safe_int(ev["buff_id"])
+                        if bid is not None and bid > 0:
+                            buff_ids.add(bid)
+            for ub in r.get("unbatched") or []:
+                if ub.get("buff_id") is not None:
+                    bid = _safe_int(ub["buff_id"])
+                    if bid is not None and bid > 0:
+                        buff_ids.add(bid)
+            for g in r.get("display_buffs") or []:
+                for it in g.get("items") or []:
+                    if it.get("buff_id") is not None:
+                        bid = _safe_int(it["buff_id"])
+                        if bid is not None and bid > 0:
+                            buff_ids.add(bid)
+            for ic in r.get("identity_changes") or []:
+                for block in (ic.get("before"), ic.get("after")):
+                    if isinstance(block, dict):
+                        if block.get("race_id") is not None:
+                            race_ids.add(str(block["race_id"]))
+                        if block.get("normal_skill_id") is not None:
+                            skill_ids.add(str(block["normal_skill_id"]))
+                        if block.get("effective_super_skill_id") is not None:
+                            skill_ids.add(str(block["effective_super_skill_id"]))
+
+        # 1. 注入状态名称
+        catalog = src.get("buffer_catalog")
+        if isinstance(catalog, dict):
+            buffer_names = {}
+            for bid in buff_ids:
+                row = catalog.get(bid) or catalog.get(str(bid))
+                if row:
+                    buffer_names[str(bid)] = {
+                        "name": row.get("name"),
+                        "name_source": row.get("name_source"),
+                        "effect": row.get("effect"),
+                        "layer": row.get("layer"),
+                        "hidden": row.get("hidden"),
+                    }
+            data["buffer_names"] = buffer_names
+        else:
+            data["names_note"] = "状态表不可用，未注入状态名称"
+
+        # 2. 注入种族名称（按规格优先取图鉴 orgName，没有再用 name）
+        dictionary = src.get("dictionary") or {}
+        race_names = {}
+        for rid in race_ids:
+            p = dictionary.get(rid) or (dictionary.get(int(rid)) if rid.isdigit() else None)
+            if p:
+                rname = p.get("orgName") or p.get("name")
+                if rname:
+                    race_names[rid] = rname
+        data["race_names"] = race_names
+
+        # 3. 注入技能名称
+        skills = src.get("skills") or {}
+        skill_names = {}
+        for sid in skill_ids:
+            s = skills.get(sid) or (skills.get(int(sid)) if sid.isdigit() else None)
+            if s and s.get("name"):
+                skill_names[sid] = s["name"]
+        data["skill_names"] = skill_names
+    except Exception as e:
+        data["names_note"] = "名称注入失败：%s" % e
+
+    return data
+
+
+def _trial_replay_lineup(root, flat):
+    study_name = flat.get("study")
+    if not study_name or not isinstance(study_name, str):
+        raise WebDataError("缺少参数 study")
+    if not trial_replay.NAME_RE.fullmatch(study_name):
+        raise WebDataError("研究名不合法：%s" % study_name)
+    replays_root = _replays_dir(root)
+    study_file = os.path.join(replays_root, study_name, "study.json")
+    if not os.path.isfile(study_file):
+        raise NotFound("找不到研究：%s" % study_name)
+    try:
+        data = _read_json(study_file)
+    except Exception as e:
+        raise WebDataError("读取 study.json 失败：%s" % e)
+    if not isinstance(data, dict) or "left" not in data or "right" not in data:
+        raise WebDataError("study.json 缺少阵容字段（left/right）")
+    return {"left": data["left"], "right": data["right"], "swap": data.get("swap", False)}
+
+
 def make_handler(root, web_dir, program_dir, sim=None):
     def param(query, name):
         values = query.get(name)
@@ -2597,7 +2731,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return result
         if path == "/api/replay":
             rel = param(query, "path")
-            return webdata.load_replay(root, existing_dir(rel, True), program_dir)
+            replay_res = webdata.load_replay(root, existing_dir(rel, True), program_dir)
+            return _inject_replay_names(sim, replay_res)
         if path == "/api/catalog":
             return _catalog(need_sim(), flat)
         if path == "/api/presets":
@@ -2638,6 +2773,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _trial_replays_list(root)
         if path == "/api/trial-replay/samples":
             return _trial_replay_samples(root, flat)
+        if path == "/api/trial-replay/lineup":
+            return _trial_replay_lineup(root, flat)
         raise NotFound("未知接口：%s" % path)
 
     def post_api(path, body):

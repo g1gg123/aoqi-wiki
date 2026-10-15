@@ -77,4 +77,5 @@ export const api = {
   trialRerun: (body) => postJSON("/api/trial-replay/rerun", body),
   trialStudies: () => getJSON("/api/trial-replays"),
   trialSamples: (study, params) => getJSON("/api/trial-replay/samples" + query(Object.assign({ study, format: "json" }, params || {}))),
+  trialLineup: (study) => getJSON("/api/trial-replay/lineup?study=" + q(study)),
 };
