@@ -26,6 +26,9 @@ const selectedText = selectedOptionText;
 
 export async function render(c, params) {
   const team = params.get("side") === "1" ? 1 : 0;
+  const isTrialReplay = params.get("from") === "trial-replay";
+  const returnHref = isTrialReplay ? "#/trial-replay" : "#/sim";
+  const returnLabel = isTrialReplay ? "← 返回试用回放" : "← 返回主界面";
   const data = await loadCatalogData();
   const catalog = await loadCatalog();
   const baseOf = S.baseOfMap(catalog);
@@ -60,10 +63,10 @@ export async function render(c, params) {
   const mid = el("div", {});
   const right = el("div", { class: "sim-card" });
   c.replaceChildren(el("h2", {}, (team === 0 ? "左阵（我方）" : "右阵（敌方）") + " 布阵　",
-    el("a", { href: "#/sim" }, "← 返回主界面")), msg, warnBox, el("div", { class: "sim-editor" }, left, mid, right));
+    el("a", { href: returnHref }, returnLabel)), msg, warnBox, el("div", { class: "sim-editor" }, left, mid, right));
 
-  const scene = () => scenes.find((s) => s.name === getState().scene) || { name: TRIAL_SCENE, lineup: null };
-  const isPvp = () => getState().scene !== TRIAL_SCENE;
+  const scene = () => (isTrialReplay ? { name: TRIAL_SCENE, lineup: null } : (scenes.find((s) => s.name === getState().scene) || { name: TRIAL_SCENE, lineup: null }));
+  const isPvp = () => (isTrialReplay ? false : getState().scene !== TRIAL_SCENE);
   const fail = (err) => { msg.replaceChildren(); showError(msg, err); };
   const info = (text) => { msg.replaceChildren(el("div", { class: "notice" }, text)); };
   // 用户选择存在组件状态里：重建界面（drawLeft）不把它重置成首项
@@ -435,7 +438,7 @@ export async function render(c, params) {
         el("button", { onclick: () => { if (selected != null) doRemove(selected); } }, "下阵"),
         el("button", { onclick: () => { if (confirm("清空本方阵容？")) { const keep = sideOf(team);
           change(Object.assign(S.emptySide(), { affix: keep.affix, scene_plugins_off: keep.scene_plugins_off, scene_plugins_add: keep.scene_plugins_add })); } } }, "清空本方"),
-        el("button", { onclick: () => { location.hash = "#/sim"; } }, "返回主界面")),
+        el("button", { onclick: () => { location.hash = returnHref; } }, isTrialReplay ? "返回试用回放" : "返回主界面")),
       errors.length ? el("div", { class: "sim-warn" }, errors.join("；")) : null,
       diag.length ? el("div", { class: "sim-warn" }, "存档诊断：" + diag.join("；")) : null,
       el("div", { class: "muted" }, "点格子选中，再点右侧精灵放入；再点一次已选中的格子打开设置。也可以拖动：库里的精灵拖到空格是放入、拖到已有主精灵的格是替换；拖动格内的精灵到空格＝移动、到另一主精灵格＝交换、到「拖到这里下阵」＝下阵（格子里任意位置都能起拖，抓着单位名或格子空白拖都可以；单独拖关联精灵那一行只解除它自己）。神使与它的同一本体可以一起上阵（神使与主人同格）。"));

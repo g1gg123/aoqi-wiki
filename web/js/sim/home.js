@@ -2,7 +2,7 @@
 import { api } from "../api.js";
 import { el, fmt, shortName, showError } from "../util.js";
 import { AFFIXES, TRIAL_SCENE, WHITEBOARD_RACE } from "./consts.js";
-import { lineupErrors, normalizeSide, schemeState } from "./side.js";
+import { counts, elementSkillOf, lineupErrors, normalizeSide, psychicOf, schemeState } from "./side.js";
 import { getState, rememberRequest, setSide, setState, sideOf } from "./store.js";
 import { renderGrid } from "./grid.js";
 import { loadCatalog } from "./library.js";
@@ -11,6 +11,7 @@ import { quotaFrom } from "./quota.js";
 import { openAffix } from "./affix.js";
 import { openOpponentImport } from "./pvp.js";
 import { carryResolver, carryWarnings } from "./link.js";
+import { openModal } from "./unit.js";
 
 const speedCache = new Map();
 
@@ -105,6 +106,186 @@ function speedSummaryNode(info) {
           el("td", { class: "num" }, r.speed === null ? "未知" : fmt(r.speed)),
           el("td", {}, r.speed === null ? (r.reason || "缺速度") : (r.source || "—"))))),
       el("div", { class: "muted" }, "这是开战时的全阵总速度（决定先手）；大回合中的单体速度变化不影响它。")) : null);
+}
+
+export function renderSlotChips(savedLineups, team, onUpdate, onError) {
+  const key = team ? "right" : "left";
+  return (savedLineups[key] || []).map((s, i) =>
+    el("span", { class: "chip", style: "margin-right: 4px;" },
+      (i + 1) + "号 " + (s && s.formation && s.formation.ps ? s.formation.ps.length + " 只" : "空") + " ",
+      s ? el("a", {
+        onclick: () => {
+          setSide(team, normalizeSide(s));
+          if (onUpdate) onUpdate();
+        }
+      }, "载入") : null,
+      " ",
+      el("a", {
+        onclick: async () => {
+          if (!savedLineups[key]) savedLineups[key] = [];
+          savedLineups[key][i] = sideOf(team);
+          try {
+            await api.saveLineups(savedLineups);
+            if (onUpdate) onUpdate();
+          } catch (err) {
+            if (onError) onError(err);
+            else alert("保存失败：" + (err.message || String(err)));
+          }
+        }
+      }, "存到此槽")));
+}
+
+export function openLoadSlotModal(team, onLoaded, onError) {
+  openModal((team === 0 ? "左阵" : "右阵") + "：从存档槽载入", async (box, close) => {
+    let saved = { left: [], right: [] };
+    const body = el("div", {}, el("div", { class: "muted" }, "加载存档槽中…"));
+    box.append(body);
+    try {
+      saved = await api.lineups();
+    } catch (err) {
+      if (onError) onError(err);
+      body.replaceChildren(el("div", { class: "error" }, "读取存档失败：" + (err.message || String(err))));
+      return;
+    }
+    const key = team ? "right" : "left";
+    const slotList = (saved[key] || []).slice(0, 5);
+    while (slotList.length < 5) slotList.push(null);
+    const rows = slotList.map((s, i) => {
+      const occupied = s && s.formation && Array.isArray(s.formation.ps) && s.formation.ps.length > 0;
+      const count = occupied ? s.formation.ps.length : 0;
+      const loadBtn = el("button", {
+        disabled: !occupied,
+        onclick: () => {
+          setSide(team, normalizeSide(s));
+          close();
+          if (onLoaded) onLoaded();
+        },
+      }, "载入");
+      return el("tr", {},
+        el("td", {}, (i + 1) + " 号槽"),
+        el("td", {}, occupied ? count + " 只精灵" : el("span", { class: "muted" }, "空槽")),
+        el("td", {}, loadBtn));
+    });
+    body.replaceChildren(
+      el("table", { style: "width: 100%; margin: 8px 0;" },
+        el("tr", {}, el("th", {}, "槽位"), el("th", {}, "阵容内容"), el("th", {}, "操作")),
+        rows),
+      el("div", { class: "controls" },
+        el("button", { onclick: close }, "取消")));
+  });
+}
+
+export function openSaveSlotModal(team, onSaved, onError) {
+  openModal((team === 0 ? "左阵" : "右阵") + "：存到存档槽", async (box, close) => {
+    let saved = { left: [], right: [] };
+    const body = el("div", {}, el("div", { class: "muted" }, "加载存档槽中…"));
+    box.append(body);
+    try {
+      saved = await api.lineups();
+    } catch (err) {
+      if (onError) onError(err);
+      body.replaceChildren(el("div", { class: "error" }, "读取存档失败：" + (err.message || String(err))));
+      return;
+    }
+    const key = team ? "right" : "left";
+    const slotList = (saved[key] || []).slice(0, 5);
+    while (slotList.length < 5) slotList.push(null);
+    const rows = slotList.map((s, i) => {
+      const occupied = s && s.formation && Array.isArray(s.formation.ps) && s.formation.ps.length > 0;
+      const count = occupied ? s.formation.ps.length : 0;
+      const saveBtn = el("button", {
+        onclick: async () => {
+          saveBtn.disabled = true;
+          saveBtn.textContent = "保存中…";
+          try {
+            if (!saved[key]) saved[key] = [];
+            saved[key][i] = sideOf(team);
+            await api.saveLineups(saved);
+            close();
+            if (onSaved) onSaved();
+          } catch (err) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = "存到此槽";
+            if (onError) onError(err);
+            else alert("保存失败：" + (err.message || String(err)));
+          }
+        },
+      }, "存到此槽");
+      return el("tr", {},
+        el("td", {}, (i + 1) + " 号槽"),
+        el("td", {}, occupied ? count + " 只精灵（将被覆盖）" : el("span", { class: "muted" }, "空槽")),
+        el("td", {}, saveBtn));
+    });
+    body.replaceChildren(
+      el("div", { class: "muted" }, "选择要将当前工作区阵容保存到的存档槽："),
+      el("table", { style: "width: 100%; margin: 8px 0;" },
+        el("tr", {}, el("th", {}, "槽位"), el("th", {}, "当前内容"), el("th", {}, "操作")),
+        rows),
+      el("div", { class: "controls" },
+        el("button", { onclick: close }, "取消")));
+  });
+}
+
+export function renderLineupCard(teamOrOpts, names, metaIndex, savedLineups, onUpdate, onError) {
+  let opts = {};
+  if (typeof teamOrOpts === "object" && teamOrOpts !== null) {
+    opts = teamOrOpts;
+  } else {
+    opts = { team: teamOrOpts, names, metaIndex, savedLineups, onUpdate, onError };
+  }
+  const team = opts.team === 1 ? 1 : 0;
+  const side = opts.side || sideOf(team);
+  const cardNames = opts.names || {};
+  const cardMeta = opts.metaIndex || opts.meta || {};
+  const from = opts.from !== undefined ? opts.from : "trial-replay";
+  const title = opts.title || (team === 0 ? "左阵（工作区）" : "右阵（工作区）");
+  const onUp = opts.onUpdate;
+  const onErr = opts.onError;
+  const saved = opts.savedLineups;
+
+  const sideCounts = counts(side);
+  const errors = lineupErrors(side, null, { team, pvp: false });
+
+  const buttons = [
+    el("a", { href: "#/sim/edit?side=" + team + (from ? "&from=" + encodeURIComponent(from) : ""), class: "btn chip" }, "布阵"),
+    el("button", { onclick: () => openLoadSlotModal(team, onUp, onErr) }, "从存档槽载入…"),
+    el("button", { onclick: () => openSaveSlotModal(team, onUp, onErr) }, "存到存档槽…"),
+    ...(opts.extraButtons || []),
+  ];
+
+  const slotChips = saved ? el("div", { style: "margin-top: 8px;" },
+    el("div", { class: "muted" }, "存档槽快捷："),
+    renderSlotChips(saved, team, onUp, onErr)) : null;
+
+  if (!sideCounts.occupied) {
+    return el("div", { class: "sim-card", style: "flex: 1; min-width: 280px;" },
+      el("h3", {}, title),
+      el("div", { class: "muted", style: "margin: 16px 0;" }, "还没有布阵"),
+      el("div", { class: "controls" }, buttons),
+      slotChips);
+  }
+
+  const summaryNodes = [
+    el("div", {}, "上阵数量：" + sideCounts.occupied + " 只" + (sideCounts.mains ? "（主精灵 " + sideCounts.mains + (sideCounts.links ? "，契约 " + sideCounts.links : "") + (sideCounts.servants ? "，神使 " + sideCounts.servants : "") + "）" : "")),
+    el("div", {}, "英雄技：" + ((side.formation.sc.h || {}).i || "无")),
+    el("div", {}, "阵型加成：" + (AFFIXES[side.affix || 0] || "无")),
+  ];
+  const psychic = psychicOf(side);
+  if (psychic) {
+    summaryNodes.push(el("div", {}, "通灵技：" + psychic));
+  }
+  const ele = elementSkillOf(side);
+  if (ele && ele.skillId) {
+    summaryNodes.push(el("div", {}, "元素技：" + ele.skillId + (ele.targetSlot != null ? "（目标 " + (ele.targetSlot + 1) + " 号格）" : "")));
+  }
+
+  return el("div", { class: "sim-card", style: "flex: 1; min-width: 280px;" },
+    el("h3", {}, title),
+    renderGrid(team, side, { size: "small", names: cardNames, meta: cardMeta }),
+    ...summaryNodes,
+    errors.length ? el("div", { class: "sim-warn" }, errors.join("；")) : null,
+    el("div", { class: "controls" }, buttons),
+    slotChips);
 }
 
 export async function render(c) {
@@ -204,10 +385,8 @@ export async function render(c) {
     const [leftCard, rightCard] = [await card(0), await card(1)];
     let saved = { left: [null, null, null, null, null], right: [null, null, null, null, null] };
     try { saved = await api.lineups(); } catch (e) { /* 读不到就显示空槽 */ }
-    const slots = (key, team) => el("div", {}, (team ? "右阵" : "左阵") + "：", saved[key].map((s, i) => el("span", { class: "chip" },
-      (i + 1) + "号 " + (s ? s.formation.ps.length + " 只" : "空") + " ",
-      s ? el("a", { onclick: () => { setSide(team, normalizeSide(s)); draw(); } }, "载入") : null, " ",
-      el("a", { onclick: async () => { saved[key][i] = sideOf(team); try { await api.saveLineups(saved); draw(); } catch (err) { showError(msg, err); } } }, "存到此槽"))));
+    const slots = (key, team) => el("div", {}, (team ? "右阵" : "左阵") + "：",
+      renderSlotChips(saved, team, draw, (err) => showError(msg, err)));
     let runs = [];
     try { runs = (await api.simRuns()).runs.slice(0, 10); } catch (e) { runs = []; }
     if (mySeq !== drawSeq) return;

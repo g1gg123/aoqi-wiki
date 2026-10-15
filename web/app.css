@@ -241,4 +241,5 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 .trial-samples-controls { margin: 8px 0; }
 .trial-pagination { margin: 8px 0; display: flex; gap: 8px; align-items: center; }
 .sample-detail-row td { background: var(--panel); padding: 12px; }
+.trial-sides { display: flex; gap: 16px; margin: 12px 0; flex-wrap: wrap; }
 

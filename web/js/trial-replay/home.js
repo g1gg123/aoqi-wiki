@@ -1,6 +1,33 @@
 // 试用回放首页：向导（选战报、选布阵与检查对号、运行）与已有研究列表。
 import { api } from "../api.js";
 import { el, fill, fmt, pct, rateClass, showError } from "../util.js";
+import { counts, normalizeSide } from "../sim/side.js";
+import { setSide, sideOf } from "../sim/store.js";
+import { loadCatalog } from "../sim/library.js";
+import { buildIndex, ensureMeta, racesOfSide } from "../sim/meta.js";
+import { renderLineupCard } from "../sim/home.js";
+
+export const wizard = {
+  stagingToken: null,
+  inspectedFiles: [],
+  selectedBattleKeys: new Set(),
+  swapSides: false,
+  matchResults: null,
+  hasMatchProblems: false,
+  lastCheckedHash: null,
+  expandedStudyName: null,
+};
+
+export function resetWizard() {
+  wizard.stagingToken = null;
+  wizard.inspectedFiles = [];
+  wizard.selectedBattleKeys.clear();
+  wizard.swapSides = false;
+  wizard.matchResults = null;
+  wizard.hasMatchProblems = false;
+  wizard.lastCheckedHash = null;
+  wizard.expandedStudyName = null;
+}
 
 const MAX_UPLOAD_FILES = 20;
 const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
@@ -34,13 +61,6 @@ function roleLabel(role) {
 }
 
 export async function render(c) {
-  let stagingToken = null;
-  let inspectedFiles = [];
-  let selectedBattleKeys = new Set();
-  let lineupsData = null;
-  let matchResults = null;
-  let hasMatchProblems = false;
-
   const msgBox = el("div");
 
   // 向导容器
@@ -50,7 +70,14 @@ export async function render(c) {
   const step3Box = el("div", { class: "trial-step", style: "margin-top: 16px;" });
 
   fill(wizardBox,
-    el("h2", { style: "margin-top: 0;" }, "新建试用回放研究"),
+    el("div", { style: "display: flex; justify-content: space-between; align-items: baseline;" },
+      el("h2", { style: "margin-top: 0;" }, "新建试用回放研究"),
+      el("button", {
+        onclick: () => {
+          resetWizard();
+          render(c);
+        }
+      }, "清空重来")),
     step1Box, step2Box, step3Box);
 
   // 研究列表容器
@@ -58,8 +85,16 @@ export async function render(c) {
 
   fill(c, msgBox, wizardBox, studiesBox);
 
+  let names = {};
+  let metaIndex = {};
+  try {
+    const catalog = await loadCatalog();
+    names = Object.fromEntries(catalog.map((p) => [p.race_id, p.name]));
+    metaIndex = buildIndex(catalog);
+  } catch (_) {}
+
   // ----------------------------------------------------
-  // 读取已保存阵容数据与 capture 列表
+  // 读取 capture 列表
   let captureList = [];
   try {
     const caps = await api.captures();
@@ -69,12 +104,6 @@ export async function render(c) {
   }
   if (!c.isConnected) return;
 
-  try {
-    lineupsData = await api.lineups();
-  } catch (err) {
-    lineupsData = { left: [null, null, null, null, null], right: [null, null, null, null, null] };
-  }
-  if (!c.isConnected) return;
 
   // ----------------------------------------------------
   // 第 1 步：选择战报文件
@@ -131,18 +160,20 @@ export async function render(c) {
           filePayloads.push({ name: f.name, data: b64 });
         }
         const res = await api.trialInspect({ files: filePayloads, captures });
-        stagingToken = res.token;
-        inspectedFiles = res.files || [];
-        selectedBattleKeys.clear();
+        wizard.stagingToken = res.token;
+        wizard.inspectedFiles = res.files || [];
+        wizard.selectedBattleKeys.clear();
 
         // 默认勾选所有可用的场次
-        for (const f of inspectedFiles) {
+        for (const f of wizard.inspectedFiles) {
           for (const b of f.battles || []) {
             if (b.selectable) {
-              selectedBattleKeys.add(b.key);
+              wizard.selectedBattleKeys.add(b.key);
             }
           }
         }
+        wizard.matchResults = null;
+        wizard.lastCheckedHash = null;
         renderStep1();
         renderStep2();
       } catch (err) {
@@ -158,8 +189,7 @@ export async function render(c) {
 
   function renderStep1() {
     const rows = [];
-    let fileIdx = 0;
-    for (const f of inspectedFiles) {
+    for (const f of wizard.inspectedFiles) {
       if (f.error) {
         rows.push(el("tr", { class: "rate-bad" },
           el("td", {}, "—"),
@@ -168,14 +198,14 @@ export async function render(c) {
         continue;
       }
       for (const b of f.battles || []) {
-        const isChecked = selectedBattleKeys.has(b.key);
+        const isChecked = wizard.selectedBattleKeys.has(b.key);
         const cb = el("input", {
           type: "checkbox",
           checked: isChecked,
           disabled: !b.selectable,
           onchange: (e) => {
-            if (e.target.checked) selectedBattleKeys.add(b.key);
-            else selectedBattleKeys.delete(b.key);
+            if (e.target.checked) wizard.selectedBattleKeys.add(b.key);
+            else wizard.selectedBattleKeys.delete(b.key);
             renderStep2();
           },
         });
@@ -187,7 +217,6 @@ export async function render(c) {
           el("td", { class: "num" }, fmt(b.records)),
           el("td", {}, b.selectable ? el("span", { class: "pos" }, "可用") : el("span", { class: "neg" }, b.reason || "不可用"))));
       }
-      fileIdx++;
     }
 
     if (rows.length) {
@@ -210,80 +239,69 @@ export async function render(c) {
   }
 
   // ----------------------------------------------------
-  // 第 2 步：选择布阵与检查对号
-  let leftSlotIdx = 0;
-  let rightSlotIdx = 0;
-  let swapSides = false;
-
-  // 查找第一个非空槽
-  if (lineupsData) {
-    const lFirst = (lineupsData.left || []).findIndex((s) => s && s.formation && s.formation.ps && s.formation.ps.length > 0);
-    if (lFirst >= 0) leftSlotIdx = lFirst;
-    const rFirst = (lineupsData.right || []).findIndex((s) => s && s.formation && s.formation.ps && s.formation.ps.length > 0);
-    if (rFirst >= 0) rightSlotIdx = rFirst;
-  }
-
+  // 第 2 步：自由布阵并检查对号
   const matchTableBox = el("div", { style: "margin-top: 8px;" });
 
-  function renderStep2() {
-    if (!stagingToken || selectedBattleKeys.size === 0) {
+  async function renderStep2() {
+    if (!wizard.stagingToken || wizard.selectedBattleKeys.size === 0) {
       fill(step2Box,
-        el("h3", {}, "第 2 步：选择布阵并检查对号"),
+        el("h3", {}, "第 2 步：自由布阵并检查对号"),
         el("div", { class: "muted" }, "请先在第 1 步读取战报并勾选至少一场有效战报。"));
       renderStep3();
       return;
     }
 
-    const leftOptions = (lineupsData.left || []).map((s, i) => {
-      const isEmpty = !s || !s.formation || !s.formation.ps || s.formation.ps.length === 0;
-      const label = isEmpty ? `空槽 ${i + 1}` : `${i + 1} 号槽（${s.formation.ps.length} 只精灵）`;
-      return el("option", { value: i, disabled: isEmpty, selected: i === leftSlotIdx }, label);
-    });
+    const races = racesOfSide(sideOf(0)).concat(racesOfSide(sideOf(1)));
+    try {
+      metaIndex = await ensureMeta(metaIndex, races, (miss) => api.catalog({ race: miss.join(",") }));
+    } catch (_) {}
 
-    const rightOptions = (lineupsData.right || []).map((s, i) => {
-      const isEmpty = !s || !s.formation || !s.formation.ps || s.formation.ps.length === 0;
-      const label = isEmpty ? `空槽 ${i + 1}` : `${i + 1} 号槽（${s.formation.ps.length} 只精灵）`;
-      return el("option", { value: i, disabled: isEmpty, selected: i === rightSlotIdx }, label);
-    });
-
-    const leftSelect = el("select", {
-      onchange: (e) => {
-        leftSlotIdx = parseInt(e.target.value, 10);
-        matchResults = null;
-        renderStep2();
-      },
-    }, leftOptions);
-
-    const rightSelect = el("select", {
-      onchange: (e) => {
-        rightSlotIdx = parseInt(e.target.value, 10);
-        matchResults = null;
-        renderStep2();
-      },
-    }, rightOptions);
+    const currentHash = JSON.stringify(sideOf(0)) + "|" + JSON.stringify(sideOf(1)) + "|" + wizard.swapSides;
+    let lineupChangedNotice = null;
+    if (wizard.lastCheckedHash && wizard.lastCheckedHash !== currentHash) {
+      wizard.matchResults = null;
+      lineupChangedNotice = el("div", { class: "notice", style: "margin: 8px 0;" }, "阵容已改，请重新检查对号");
+    }
 
     const swapCheckbox = el("input", {
       type: "checkbox",
-      checked: swapSides,
+      checked: wizard.swapSides,
       onchange: (e) => {
-        swapSides = e.target.checked;
-        matchResults = null;
+        wizard.swapSides = e.target.checked;
+        wizard.matchResults = null;
         renderStep2();
       },
     });
 
+    const leftCard = renderLineupCard({
+      team: 0,
+      names,
+      metaIndex,
+      from: "trial-replay",
+      onUpdate: () => renderStep2(),
+      onError: (err) => showError(msgBox, err),
+    });
+    const rightCard = renderLineupCard({
+      team: 1,
+      names,
+      metaIndex,
+      from: "trial-replay",
+      onUpdate: () => renderStep2(),
+      onError: (err) => showError(msgBox, err),
+    });
+
+    const leftCounts = counts(sideOf(0));
+    const rightCounts = counts(sideOf(1));
+    const hasEmpty = leftCounts.occupied === 0 || rightCounts.occupied === 0;
+
     const matchBtn = el("button", {
+      disabled: hasEmpty,
+      title: hasEmpty ? "双方都必须至少上阵 1 只精灵" : "",
       onclick: async () => {
         fill(msgBox);
-        const keys = Array.from(selectedBattleKeys);
+        const keys = Array.from(wizard.selectedBattleKeys);
         if (!keys.length) {
           showError(msgBox, "请勾选至少一场战报");
-          return;
-        }
-        const leftSide = lineupsData.left[leftSlotIdx];
-        const rightSide = lineupsData.right[rightSlotIdx];
-        if (!leftSide || !rightSide) {
-          showError(msgBox, "所选布阵槽为空，请先在布阵器中布阵保存");
           return;
         }
 
@@ -291,14 +309,15 @@ export async function render(c) {
         matchBtn.textContent = "正在检查对号…";
         try {
           const res = await api.trialMatch({
-            token: stagingToken,
+            token: wizard.stagingToken,
             keys,
-            left: leftSide,
-            right: rightSide,
-            swap: swapSides,
+            left: sideOf(0),
+            right: sideOf(1),
+            swap: wizard.swapSides,
           });
-          matchResults = res.battles || [];
-          hasMatchProblems = matchResults.some((b) => (b.problems && b.problems.length > 0) || b.error);
+          wizard.matchResults = res.battles || [];
+          wizard.hasMatchProblems = wizard.matchResults.some((b) => (b.problems && b.problems.length > 0) || b.error);
+          wizard.lastCheckedHash = currentHash;
           drawMatchTables();
           renderStep3();
         } catch (err) {
@@ -311,12 +330,13 @@ export async function render(c) {
     }, "检查对号");
 
     fill(step2Box,
-      el("h3", {}, "第 2 步：选择布阵并检查对号"),
-      el("div", { style: "display: flex; flex-wrap: wrap; gap: 12px; align-items: center;" },
-        el("label", {}, "左阵：", leftSelect),
-        el("label", {}, "右阵：", rightSelect),
+      el("h3", {}, "第 2 步：自由布阵并检查对号"),
+      el("div", { class: "trial-sides", style: "display: flex; gap: 16px; margin-bottom: 12px; flex-wrap: wrap;" },
+        leftCard, rightCard),
+      el("div", { style: "display: flex; gap: 12px; align-items: center; flex-wrap: wrap;" },
         el("label", {}, swapCheckbox, " 交换左右（战报队 0 ↔ 右阵，队 1 ↔ 左阵）"),
         matchBtn),
+      lineupChangedNotice,
       matchTableBox);
 
     drawMatchTables();
@@ -324,13 +344,13 @@ export async function render(c) {
   }
 
   function drawMatchTables() {
-    if (!matchResults) {
+    if (!wizard.matchResults) {
       fill(matchTableBox);
       return;
     }
 
     const battleBlocks = [];
-    for (const b of matchResults) {
+    for (const b of wizard.matchResults) {
       const bHead = el("h4", { style: "margin: 8px 0 4px;" }, `战报：${b.battle_id || b.key}`);
       const errsBox = el("div");
       if (b.error) {
@@ -342,8 +362,8 @@ export async function render(c) {
           el("strong", {}, "对号发现问题（需在布阵器中修改一致后方可运行）："),
           el("ul", {}, b.problems.map((p) => el("li", {}, p))),
           el("div", { style: "margin-top: 6px;" },
-            el("a", { href: "#/sim/edit?side=0", class: "btn chip" }, "去左阵修改"), " ",
-            el("a", { href: "#/sim/edit?side=1", class: "btn chip" }, "去右阵修改"))));
+            el("a", { href: "#/sim/edit?side=0&from=trial-replay", class: "btn chip" }, "去左阵修改"), " ",
+            el("a", { href: "#/sim/edit?side=1&from=trial-replay", class: "btn chip" }, "去右阵修改"))));
       }
 
       const rows = (b.rows || []).map((r) => {
@@ -405,11 +425,11 @@ export async function render(c) {
       runBtn.textContent = "正在构建并重放…";
       try {
         const res = await api.trialRun({
-          token: stagingToken,
-          keys: Array.from(selectedBattleKeys),
-          left: lineupsData.left[leftSlotIdx],
-          right: lineupsData.right[rightSlotIdx],
-          swap: swapSides,
+          token: wizard.stagingToken,
+          keys: Array.from(wizard.selectedBattleKeys),
+          left: sideOf(0),
+          right: sideOf(1),
+          swap: wizard.swapSides,
           name,
         });
         location.hash = `#/trial-replay/study?name=${encodeURIComponent(res.study.name)}`;
@@ -422,7 +442,7 @@ export async function render(c) {
   }, "运行");
 
   function renderStep3() {
-    const canRun = stagingToken && selectedBattleKeys.size > 0 && matchResults && !hasMatchProblems;
+    const canRun = wizard.stagingToken && wizard.selectedBattleKeys.size > 0 && wizard.matchResults && !wizard.hasMatchProblems;
     runBtn.disabled = !canRun;
 
     fill(step3Box,
@@ -499,60 +519,130 @@ export async function render(c) {
           },
         }, "用当前代码重跑");
 
+        const modalContentBox = el("div");
+        const modalRow = el("tr", { style: `display: ${wizard.expandedStudyName === s.name ? "table-row" : "none"}; background: var(--bg);` },
+          el("td", { colspan: 7, style: "padding: 12px;" }, modalContentBox));
+
         const rerunLineupBtn = el("button", {
           onclick: () => {
-            // 弹出换布阵重跑的配置栏
-            modalRow.style.display = modalRow.style.display === "none" ? "table-row" : "none";
+            if (wizard.expandedStudyName === s.name) {
+              wizard.expandedStudyName = null;
+              modalRow.style.display = "none";
+            } else {
+              wizard.expandedStudyName = s.name;
+              renderModalRow();
+              modalRow.style.display = "table-row";
+            }
           },
         }, "换布阵重跑");
 
-        // 换布阵重跑内嵌表单
-        const mLeftSelect = el("select", {},
-          (lineupsData.left || []).map((x, i) =>
-            el("option", { value: i, disabled: !x }, !x ? `空槽 ${i + 1}` : `${i + 1} 号槽`)));
-        const mRightSelect = el("select", {},
-          (lineupsData.right || []).map((x, i) =>
-            el("option", { value: i, disabled: !x }, !x ? `空槽 ${i + 1}` : `${i + 1} 号槽`)));
         const mSwap = el("input", { type: "checkbox" });
         const mName = el("input", { type: "text", value: `${s.name}-换布阵`, style: "width: 180px;" });
+        const mNotice = el("span", { class: "muted" }, "将使用当前工作区的左右阵（可先载入原阵容修改）");
+
+        const loadOrigBtn = el("button", {
+          onclick: async () => {
+            if (!confirm("载入该研究的原阵容将覆盖当前工作区的左右阵，是否继续？")) {
+              return;
+            }
+            try {
+              loadOrigBtn.disabled = true;
+              loadOrigBtn.textContent = "载入中…";
+              const lineup = await api.trialLineup(s.name);
+              if (!lineup || !lineup.left || !lineup.right) {
+                throw new Error("接口返回的阵容数据不完整");
+              }
+              setSide(0, normalizeSide(lineup.left));
+              setSide(1, normalizeSide(lineup.right));
+              mSwap.checked = !!lineup.swap;
+              mNotice.textContent = "已将该研究的原阵容载入当前工作区！";
+              renderModalRow();
+              renderStep2();
+            } catch (err) {
+              showError(msgBox, "载入原阵容失败：" + (err.message || String(err)));
+            } finally {
+              loadOrigBtn.disabled = false;
+              loadOrigBtn.textContent = "载入该研究的原阵容";
+            }
+          },
+        }, "载入该研究的原阵容");
+
         const mConfirmBtn = el("button", {
           onclick: async () => {
             fill(msgBox);
-            const lIdx = parseInt(mLeftSelect.value, 10);
-            const rIdx = parseInt(mRightSelect.value, 10);
-            const lSide = (lineupsData.left || [])[lIdx];
-            const rSide = (lineupsData.right || [])[rIdx];
-            if (!lSide || !rSide) {
-              showError(msgBox, "所选布阵槽为空");
+            if (counts(sideOf(0)).occupied === 0 || counts(sideOf(1)).occupied === 0) {
+              showError(msgBox, "工作区左右阵必须各上阵至少 1 只精灵");
+              return;
+            }
+            const name = mName.value.trim();
+            if (!name) {
+              showError(msgBox, "请填写研究名称");
+              return;
+            }
+            if (!NAME_RE.test(name) || name.startsWith("_")) {
+              showError(msgBox, "研究名只允许中文、字母、数字、-、_（1–60 个字符，且首字符不能是 _）");
               return;
             }
             try {
               mConfirmBtn.disabled = true;
+              mConfirmBtn.textContent = "正在重跑…";
               const res = await api.trialRerun({
                 study: s.name,
                 mode: "lineup",
-                name: mName.value.trim(),
-                left: lSide,
-                right: rSide,
+                name,
+                left: sideOf(0),
+                right: sideOf(1),
                 swap: mSwap.checked,
               });
               location.hash = `#/trial-replay/study?name=${encodeURIComponent(res.study.name)}`;
             } catch (err) {
               showError(msgBox, err);
               mConfirmBtn.disabled = false;
+              mConfirmBtn.textContent = "确认重跑";
             }
           },
         }, "确认重跑");
 
-        const modalRow = el("tr", { style: "display: none; background: var(--bg);" },
-          el("td", { colspan: 7, style: "padding: 8px 12px;" },
-            el("div", { style: "display: flex; gap: 8px; align-items: center; flex-wrap: wrap;" },
+        function renderModalRow() {
+          const leftCard = renderLineupCard({
+            team: 0,
+            names,
+            metaIndex,
+            from: "trial-replay",
+            onUpdate: () => {
+              renderModalRow();
+              renderStep2();
+            },
+            onError: (err) => showError(msgBox, err),
+          });
+          const rightCard = renderLineupCard({
+            team: 1,
+            names,
+            metaIndex,
+            from: "trial-replay",
+            onUpdate: () => {
+              renderModalRow();
+              renderStep2();
+            },
+            onError: (err) => showError(msgBox, err),
+          });
+
+          fill(modalContentBox,
+            el("div", { style: "display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap;" },
               el("strong", {}, "换布阵重跑："),
-              el("label", {}, "左阵：", mLeftSelect),
-              el("label", {}, "右阵：", mRightSelect),
+              loadOrigBtn,
+              mNotice),
+            el("div", { class: "trial-sides", style: "display: flex; gap: 16px; margin: 8px 0; flex-wrap: wrap;" },
+              leftCard, rightCard),
+            el("div", { style: "display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap;" },
               el("label", {}, mSwap, " 交换左右"),
               el("label", {}, "新研究名：", mName),
-              mConfirmBtn)));
+              mConfirmBtn));
+        }
+
+        if (wizard.expandedStudyName === s.name) {
+          renderModalRow();
+        }
 
         const mainTr = el("tr", {},
           el("td", {}, cb),
