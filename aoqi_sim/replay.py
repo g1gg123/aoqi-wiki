@@ -587,6 +587,43 @@ def _dimensions_summary(rec):
     }
 
 
+def _has_new_mapping(actions):
+    """出手记录是否已带批次号所需的新映射字段（来源或目标上的 `buffer_effects`）。"""
+    for rec in actions:
+        if not isinstance(rec, dict):
+            continue
+        source = rec.get("source") if isinstance(rec.get("source"), dict) else {}
+        if "buffer_effects" in source:
+            return True
+        for target in rec.get("targets") or []:
+            if isinstance(target, dict) and "buffer_effects" in target:
+                return True
+    return False
+
+
+def _diagnostic_actions(battle, table=None):
+    """协议诊断用的出手记录：旧版检查结果（缺批次号、阶段与数值效果）按原始战报重新映射。
+
+    研究目录里保存的是当时的检查结果，「用当前代码重跑」会沿用它；只在诊断这一处现映射，
+    不改重放预测用的 actions。原始 `or`/`fr` 缺失或映射失败时照旧用已有记录。
+    """
+    actions = battle.get("actions") or []
+    if _has_new_mapping(actions):
+        return actions
+    raw = battle.get("raw")
+    if not (isinstance(raw, dict) and "or" in raw and "fr" in raw):
+        return actions
+    try:
+        from aoqi_client.battle_report import _mapped
+        _fighters, fresh = _mapped(raw, battle.get("path") or "$", [],
+                                   table if isinstance(table, dict) else None)
+    except Exception:
+        return actions
+    if len(fresh) != len(actions):
+        return actions
+    return fresh
+
+
 def protocol_diagnostics(battle, table=None, observation_events=None):
     """重放结果里的结构化协议诊断（独立于预测）：ses 解释、显示串解析、身份变化 before/after。
 
@@ -601,7 +638,7 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
               "ses_unknown": 0, "ses_illegal": 0, "ses_missing_table": 0,
               "display_buff_items": 0, "identity_changes": 0, "identity_unknown_units": 0}
     records = []
-    for rec in battle.get("actions") or []:
+    for rec in _diagnostic_actions(battle, table):
         if not isinstance(rec, dict):
             continue
         raw = rec.get("raw") if isinstance(rec.get("raw"), dict) else {}

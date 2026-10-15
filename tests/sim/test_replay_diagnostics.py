@@ -327,3 +327,37 @@ def test_dimensions_summary_outliers():
     assert summary["outliers"][0]["ishit"] is False
     assert summary["outliers_more"] == 0
 
+
+
+def test_old_inspection_is_remapped_from_raw_for_diagnostics(monkeypatch):
+    # 研究目录里的旧检查结果缺批次号：诊断按原始 or/fr 重新映射，预测用的 actions 不动
+    import aoqi_client.battle_report as br
+    old = {"index": 1, "path": "$/fr/0/rl/0", "kind": "fighter_action",
+           "source": {"team_id": 0, "fighter_id": 1}, "targets": [
+               {"kind": "fighter", "team_id": 1, "fighter_id": 2, "raw": {},
+                "display_buffs": [{"field": "ad_bfs", "items": [
+                    {"raw": "1_30098_2", "display_type": 1, "buff_id": 30098}]}]}]}
+    fresh = copy.deepcopy(old)
+    fresh["source"]["buffer_effects"] = []
+    fresh["targets"][0]["buffer_effects"] = []
+    fresh["targets"][0]["display_buffs"][0]["phase"] = "结算后"
+    fresh["targets"][0]["display_buffs"][0]["items"][0]["changeset"] = 2
+    calls = []
+
+    def fake_mapped(raw, path, diagnostics=None, skill_execute=None):
+        calls.append(path)
+        return [], [fresh]
+
+    monkeypatch.setattr(br, "_mapped", fake_mapped)
+    report = {"path": "$/br", "raw": {"or": {}, "fr": []}, "actions": [old]}
+    res = protocol_diagnostics(report)
+    assert calls == ["$/br"]
+    cs = res["records"][0]["changesets"]
+    assert [(g["phase"], g["changeset"]) for g in cs] == [("结算后", 2)]
+    assert report["actions"][0] is old          # 原记录未被改写
+
+    # 已是新映射时不重新映射；没有原始战报时照旧
+    calls.clear()
+    protocol_diagnostics({"raw": {"or": {}, "fr": []}, "actions": [fresh]})
+    protocol_diagnostics({"actions": [old]})
+    assert calls == []

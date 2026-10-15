@@ -233,6 +233,14 @@ export function changesetLines(rec, names, nameOf) {
   return lines;
 }
 
+// 离群目标逐维度写明取值（未观察 = 战报没有该字段），不合成「攻击成功/失败」
+function outlierText(o) {
+  const v = (value, yes, no) => (value === true ? yes : (value === false ? no : null));
+  const parts = [v(o.isse, "受击", "未受击"), v(o.ishit, "命中", "未命中"), v(o.isIm, "免疫", "未免疫")]
+    .filter((x) => x !== null);
+  return parts.length ? parts.join("、") : "三项都未观察";
+}
+
 export function normalizeRecord(entry, names) {
   const ses = entry.skill_execute && typeof entry.skill_execute === "object" ? entry.skill_execute : null;
   const displayBuffs = Array.isArray(entry.display_buffs) ? entry.display_buffs.filter((g) => g && typeof g === "object") : [];
@@ -253,7 +261,7 @@ export function normalizeRecord(entry, names) {
       "，命中 " + ((c.ishit && c.ishit.true) || 0) + "/" + ds.total +
       "，免疫 " + ((c.isIm && c.isIm.true) || 0) + "/" + ds.total;
     if (Array.isArray(ds.outliers) && ds.outliers.length > 0) {
-      const outStrs = ds.outliers.map((o) => text(o.uid) + "（" + (o.ishit === false ? "未命中" : (o.isIm ? "免疫" : "非主要")) + "）");
+      const outStrs = ds.outliers.map((o) => text(o.uid) + "（" + outlierText(o) + "）");
       dimText += "；离群：" + outStrs.join("、") + (ds.outliers_more ? " 等 " + ds.outliers_more + " 位" : "");
     }
     items.push({ label: "判定维度汇总", value: dimText });
@@ -322,6 +330,7 @@ export function diagnosticDetail(rec, located, names = null) {
   const bNames = n.buffer_names || {};
   const getBufName = (bid) => {
     if (bid === null || bid === undefined) return "—";
+    if (Number(bid) === -1) return "无来源状态";
     const info = bNames[String(bid)];
     return info && info.name ? info.name + " (" + bid + ")" : "状态 " + bid;
   };
@@ -371,7 +380,8 @@ export function diagnosticDetail(rec, located, names = null) {
     out["身份变化 " + (i + 1)] = identityText(event, n);
   });
   if (rec.dimensionsSummary) {
-    out["判定维度汇总"] = JSON.stringify(rec.dimensionsSummary);
+    const item = (rec.items || []).find((x) => x.label === "判定维度汇总");
+    out["判定维度汇总"] = item ? item.value : "—";
   } else if (rec.dimensions) {
     out["判定维度"] = dimensionsText(rec.dimensions);
   }
