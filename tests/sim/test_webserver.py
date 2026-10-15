@@ -319,6 +319,10 @@ def test_readonly_option_endpoints(tmp_path):
         status, _, body = get(base + "/api/hero-skills")
         assert json.loads(body)["skills"] == [{"id": 306486, "name": "测试英雄技",
                                                "desc": "己阵精灵增加全属性25000点、生命50000点"}]
+        status, _, body = get(base + "/api/skill-names?ids=306486,999999,abc")
+        assert status == 200 and json.loads(body) == {"names": {"306486": "测试英雄技"}}
+        too_many = ",".join(str(i) for i in range(1, 52))
+        assert get(base + "/api/skill-names?ids=" + too_many)[0] == 400
         status, _, body = get(base + "/api/element-skills")
         skills = json.loads(body)["skills"]
         assert status == 200 and any(s["id"] == 507396 and s["modeled"] for s in skills)

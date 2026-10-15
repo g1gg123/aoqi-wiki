@@ -784,6 +784,28 @@ def _hero_skills(sim, query=None):
     return {"skills": out}
 
 
+def _skill_names(sim, query):
+    """按技能号查名称（阵容卡把英雄技/通灵技/元能技号显示成名称用）。
+
+    `ids` 是逗号分隔的技能号，最多 50 个；查不到的技能号不出现在结果里，前端退回显示技能号。
+    """
+    raw = str((query or {}).get("ids") or "")
+    ids = []
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit() and part not in ids:
+            ids.append(part)
+    if len(ids) > 50:
+        raise WebDataError("一次最多查询 50 个技能号")
+    skills = sim.src().get("skills") or {}
+    names = {}
+    for sid in ids:
+        item = skills.get(sid) or {}
+        if item.get("name"):
+            names[sid] = item["name"]
+    return {"names": names}
+
+
 def _hero_candidates_for(sim, query):
     """当前上阵的**合法英雄技候选**（P03 唯一权威口径）：按 `lineup.hero_candidates` 从整个图鉴算。
 
@@ -2741,6 +2763,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _plugin_list(need_sim(), param(query, "kind"))
         if path == "/api/hero-skills":
             return _hero_skills(need_sim(), flat)
+        if path == "/api/skill-names":
+            return _skill_names(need_sim(), flat)
         if path == "/api/hero-candidates":
             return _hero_candidates_for(need_sim(), flat)
         if path == "/api/element-skills":

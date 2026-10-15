@@ -108,6 +108,26 @@ function speedSummaryNode(info) {
       el("div", { class: "muted" }, "这是开战时的全阵总速度（决定先手）；大回合中的单体速度变化不影响它。")) : null);
 }
 
+// 技能号 → 名称（阵容卡显示用）：每个技能号只请求一次；查不到或接口不可用时退回显示技能号
+const skillNameCache = new Map();
+
+function skillNameOf(id) {
+  const key = String(id);
+  if (!skillNameCache.has(key)) {
+    skillNameCache.set(key, api.skillNames([key])
+      .then((res) => ((res && res.names) || {})[key] || null)
+      .catch(() => null));
+  }
+  return skillNameCache.get(key);
+}
+
+export function skillLabel(id) {
+  if (id === null || id === undefined || id === "" || Number(id) === 0) return el("span", {}, "无");
+  const node = el("span", { title: "技能号 " + id }, "…");
+  skillNameOf(id).then((name) => { node.textContent = name || ("技能 " + id); });
+  return node;
+}
+
 export function renderSlotChips(savedLineups, team, onUpdate, onError) {
   const key = team ? "right" : "left";
   return (savedLineups[key] || []).map((s, i) =>
@@ -267,16 +287,16 @@ export function renderLineupCard(teamOrOpts, names, metaIndex, savedLineups, onU
 
   const summaryNodes = [
     el("div", {}, "上阵数量：" + sideCounts.occupied + " 只" + (sideCounts.mains ? "（主精灵 " + sideCounts.mains + (sideCounts.links ? "，契约 " + sideCounts.links : "") + (sideCounts.servants ? "，神使 " + sideCounts.servants : "") + "）" : "")),
-    el("div", {}, "英雄技：" + ((side.formation.sc.h || {}).i || "无")),
+    el("div", {}, "英雄技：", skillLabel((side.formation.sc.h || {}).i)),
     el("div", {}, "阵型加成：" + (AFFIXES[side.affix || 0] || "无")),
   ];
   const psychic = psychicOf(side);
   if (psychic) {
-    summaryNodes.push(el("div", {}, "通灵技：" + psychic));
+    summaryNodes.push(el("div", {}, "通灵技：", skillLabel(psychic)));
   }
   const ele = elementSkillOf(side);
   if (ele && ele.skillId) {
-    summaryNodes.push(el("div", {}, "元素技：" + ele.skillId + (ele.targetSlot != null ? "（目标 " + (ele.targetSlot + 1) + " 号格）" : "")));
+    summaryNodes.push(el("div", {}, "元素技：", skillLabel(ele.skillId), (ele.targetSlot != null ? "（目标 " + (ele.targetSlot + 1) + " 号格）" : "")));
   }
 
   return el("div", { class: "sim-card", style: "flex: 1; min-width: 280px;" },
@@ -373,7 +393,7 @@ export async function render(c) {
       return el("div", { class: "sim-card" },
         el("h3", {}, team === 0 ? "左阵（我方）" : "右阵（敌方）"),
         renderGrid(team, side, { size: "small", names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}), meta: metaIndex }),
-        el("div", {}, "英雄技：" + ((side.formation.sc.h || {}).i || "无")),
+        el("div", {}, "英雄技：", skillLabel((side.formation.sc.h || {}).i)),
         quotas.length ? el("div", { class: "muted" }, "星轮：" + quotas.join("；")
           + "（闪耀上限 3；装备数量不限，核心与连结基座始终计入面板）") : null,
         speedSummaryNode(speed),
