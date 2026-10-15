@@ -121,7 +121,7 @@ export function mountReplay(c, data, options) {
   // 切换条只在有战斗记录时才进 DOM（旧运行不显示）
   if (data.sim_records) c.append(recSwitchBar);
   c.append(el("div", { class: "replay" }, checks.length ? diffBox : el("div"),
-    el("div", {}, boardBox, recNoteBox, recordsBox, timelineBox), detailBox));
+    el("div", {}, boardBox, data.sim_records ? recordsBox : null, simulated ? recNoteBox : null, timelineBox), detailBox));
 
   // 当前可见差异涉及的 (记录, 单位) 与伤害 (记录, 出手者, 目标)
   const visibleDiffs = () => diffs.filter((d) => !module || d.module === module);
@@ -157,6 +157,7 @@ export function mountReplay(c, data, options) {
 
   // 战斗记录 / 原始事件切换：只在服务端注入了 sim_records 时出现（查看器真实重放保持原样）
   const simRecords = data.sim_records || null;
+  const skillNames = data.sim_records_skill_names || {};
   if (simRecords) {
     const filters = readFilters();
     filters.unit = readUnit();
@@ -172,6 +173,7 @@ export function mountReplay(c, data, options) {
     fill(recSwitchBar, buttons);
 
     function setView(next) {
+      // 这个分支本身只在有 sim_records 时进入，记录区一定在布局里
       view = next === "raw" ? "raw" : "records";
       saveView(view);
       buttons.forEach((btn, i) => {
@@ -183,10 +185,9 @@ export function mountReplay(c, data, options) {
     }
 
     renderSimRecords(recordsBox, simRecords, {
-      nameOf, units, names, filters,
+      nameOf, units, names, skillNames, filters,
       onSelect: (sel) => { if (sel && sel.seq !== undefined) selectSeq(sel.seq); },
-    });
-    setView(view);
+    });    setView(view);
   } else if (simulated) {
     // 旧运行没有战斗记录：不显示切换条，只说明原因
     fill(recNoteBox, el("div", { class: "muted notice" },

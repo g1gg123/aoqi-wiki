@@ -24,11 +24,15 @@ export function createTimeline(container, log, nameOf, opts) {
   let current = log.length ? 0 : -1;
   const hidden = opts.hidden || new Set();
   const visible = (i) => !hidden.has(log[i].type);
+  // 复选框列表 = 原有 5 项 ∪ 调用方传入的隐藏项（顺序：原有 5 项在前，其余按传入顺序追加）——
+  // 模拟回放传入的记录边界标记因此可以取消隐藏；查看器真实重放的行为不变
+  const DEFAULT_FILTERS = ["计数", "同步", "阵营资源", "效果", "通灵预测"];
+  const filterItems = DEFAULT_FILTERS.concat([...hidden].filter((t) => !DEFAULT_FILTERS.includes(t)));
 
   const slider = el("input", { type: "range", min: 0, max: Math.max(0, groups.length - 1), value: 0,
     oninput: (ev) => select(groups[Number(ev.target.value)].indices[0]) });
   const filters = el("span", { class: "muted" }, "隐藏：",
-    ["计数", "同步", "阵营资源", "效果", "通灵预测"].map((t) => el("label", {},
+    filterItems.map((t) => el("label", {},
       el("input", { type: "checkbox", checked: hidden.has(t), onchange: (ev) => {
         if (ev.target.checked) hidden.add(t); else hidden.delete(t);
         draw();

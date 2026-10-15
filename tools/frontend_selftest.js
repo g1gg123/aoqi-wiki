@@ -36,10 +36,20 @@ class StubElement extends StubNode {
     this.className = "";
     this.style = { cssText: "" };
     this.value = "";
-    this.checked = false;
     this._listeners = {};
     this._attributes = {};
     this._connected = false;
+    this.checked = false;
+  }
+
+  // 真实 DOM 里 checked 是「属性缺省即未勾选」的属性，前端大量用 el("input", {checked: ...})：
+  // stub 必须同样把属性与属性值联动，自检才能断言默认勾选状态
+  get checked() {
+    return Object.prototype.hasOwnProperty.call(this._attributes || {}, "checked");
+  }
+  set checked(value) {
+    if (value) this._attributes.checked = "";
+    else delete this._attributes.checked;
   }
 
   get children() { return this.childNodes.filter((c) => c instanceof StubNode); }
@@ -820,7 +830,8 @@ async function main() {
     const mergedItem = effectItem({ merged: true, units: ["1:200", "1:201", "1:202"], targets: ["1:200", "1:201", "1:202"] });
     const mergedLines = simrec.effectLines([mergedItem], {}, nameOf, {});
     check("simrecords 合并行", mergedLines.length === 1 && mergedLines[0].text.includes("（3 位）") &&
-      mergedLines[0].text.includes("白骑士") && mergedLines[0].text.includes("奈非利塔"));    const noGiver = effectItem(); delete noGiver.giver;               // 旧日志：整个键缺失
+      mergedLines[0].text.includes("白骑士") && mergedLines[0].text.includes("奈非利塔"));
+    const noGiver = effectItem(); delete noGiver.giver;               // 旧日志：整个键缺失
     const sysLines = simrec.effectLines([effectItem({ giver: null }), noGiver], {}, nameOf, {});
     check("simrecords 系统显示", sysLines[0].text.startsWith("系统 → ") && sysLines[1].text.startsWith("未记录 → "));
     const legacyLines = simrec.effectLines([effectItem()], {}, nameOf, {});
@@ -828,6 +839,15 @@ async function main() {
     const hiddenLines = simrec.effectLines([effectItem(), effectItem({ type: "计数", unit: "0:100", name: "龙魂", before: 0, after: 1, giver: null })],
       {}, nameOf, { hideCounts: true });
     check("simrecords 隐藏计数只留一项", hiddenLines.length === 1 && !hiddenLines[0].text.includes("龙魂"));
+    check("simrecords 默认隐藏计数（规格 3.1）",
+      simrec.readFilters().hideCounts === true && simrec.readFilters().onlyImmune === false &&
+      simrec.readFilters().hideSystem === false);
+    const countRecord = Object.assign({}, records.records[1], {
+      pre_effects: [effectItem({ type: "计数", unit: "0:100", name: "格挡之力", before: 0, after: 228, giver: null })] });
+    const countHost = new StubElement("div");
+    simrec.renderSimRecords(countHost, { notes: [], records: [countRecord] }, { nameOf, filters: {} });
+    check("simrecords 默认视图不显示计数行", !countHost.textContent.includes("格挡之力") &&
+      countHost.textContent.includes("已隐藏 1 项计数"));
 
     const snapLines = simrec.snapshotLines({ snapshot }, {}, nameOf);
     check("simrecords 快照行", snapLines.length === 2 && snapLines[0].text.includes("生命 200/300") &&
@@ -862,6 +882,21 @@ async function main() {
     check("simrecords 单位筛选生效", filterHost.textContent.includes("（只看 断界终湮·路因加德") &&
       filterHost.querySelectorAll(".simrec").length === 1 &&
       filterHost.querySelectorAll(".simrec")[0].textContent.includes("大回合 2"));
+    check("simrecords 单位筛选口径写进界面", filterHost.textContent.includes("（按作用对象筛选，不含给予者）"));
+
+    // 「只看有免疫」筛选（规格 3.3：记录列表可按「有免疫」筛选）
+    const immuneRec = Object.assign({}, records.records[1], { index: 2, team_turn: 4, immune_count: 2 });
+    const immuneRecordSet = { notes: [], records: [records.records[0], immuneRec] };
+    const immuneHost = new StubElement("div");
+    simrec.renderSimRecords(immuneHost, immuneRecordSet, { nameOf, filters: { onlyImmune: true } });
+    check("simrecords 只看有免疫", immuneHost.querySelectorAll(".simrec").length === 1 &&
+      immuneHost.textContent.includes("大回合 2") && immuneHost.textContent.includes("只看有免疫"));
+    const immuneToggle = immuneHost.querySelectorAll(".simrec-filter-bar input")[2];
+    if (immuneToggle) {
+      immuneToggle.checked = false;
+      immuneToggle.dispatchEvent({ type: "change", target: immuneToggle });
+    }
+    check("simrecords 关掉只看有免疫后全显示", immuneHost.querySelectorAll(".simrec").length === 2);
 
     // 旧日志降级提示与隐藏系统效果
     const legacyHost = new StubElement("div");
@@ -917,6 +952,38 @@ async function main() {
       !simListText.includes("完整回合结束") && !simListText.includes("出手结束") &&
       realTimelineText.includes("完整回合开始") && realTimelineText.includes("出手结束") &&
       simEventCount === 4 && realEventCount === 6);
+    // 修正 5：列表里有三个新事件类型的复选框，取消勾选后能显示出来
+    // （当前选中事件无论是否隐藏都会绘制，所以先选中最后一个事件再验证复选框）
+    const filterBoxes = simTimelineHost.querySelectorAll("input[type=checkbox]");
+    const markerBox = filterBoxes.find((box) => box.parentNode && box.parentNode.textContent.trim() === "完整回合开始");
+    check("时间轴复选框含三个新事件类型", !!markerBox &&
+      filterBoxes.some((box) => box.parentNode && box.parentNode.textContent.trim() === "出手结束") &&
+      markerBox.checked === true);
+    const visibleEvents = simTimelineHost.querySelectorAll(".timeline .event");
+    const lastEvent = visibleEvents.find((node) => node.getAttribute("data-i") === "4") ||
+      visibleEvents[visibleEvents.length - 1];
+    if (lastEvent) lastEvent.dispatchEvent({ type: "click" });
+    const beforeUncheck = simTimelineHost.querySelectorAll(".timeline .event").length;
+    if (markerBox) {
+      markerBox.checked = false;
+      markerBox.dispatchEvent({ type: "change", target: markerBox });
+    }
+    const shownAfterUncheck = simTimelineHost.querySelectorAll(".timeline .event");
+    check("取消隐藏后记录边界标记能显示",
+      beforeUncheck === 3 && shownAfterUncheck.length === 4 &&
+      shownAfterUncheck.some((node) => node.getAttribute("data-i") === "0") &&
+      shownAfterUncheck.find((node) => node.getAttribute("data-i") === "0").textContent.includes("完整回合开始"));
+    if (markerBox) {
+      markerBox.checked = true;
+      markerBox.dispatchEvent({ type: "change", target: markerBox });
+    }
+    check("重新勾选后又隐藏", simTimelineHost.querySelectorAll(".timeline .event").length === 3 &&
+      !simTimelineHost.querySelector(".timeline").textContent.includes("完整回合开始"));
+    // 真实重放的复选框列表不变（不含三个新类型）
+    const realFilterLabels = realTimelineHost.querySelectorAll("input[type=checkbox]")
+      .map((box) => box.parentNode.textContent.trim());
+    check("真实重放的时间轴复选框仍是原 5 项", realFilterLabels.length === 5 &&
+      !realFilterLabels.includes("完整回合开始"));
 
     const noRecordsHost = new StubElement("div");
     replayMod.mountReplay(noRecordsHost, {
@@ -925,6 +992,33 @@ async function main() {
     }, { simulated: true });
     check("没有 sim_records 时显示降级说明", noRecordsHost.textContent.includes("缺少 input.json") &&
       noRecordsHost.querySelector(".simrec-switch") === null);
+
+    // 修正 1：真实重放页（没有 simulated、没有 sim_records）不能多出空框
+    const realPageHost = new StubElement("div");
+    replayMod.mountReplay(realPageHost, { battle_id: "真实", units: foldUnits, checks: [], damage_samples: [], log: foldBase }, {});
+    check("真实重放页没有多余的战斗记录空框",
+      realPageHost.querySelector(".simrec-pane") === null && realPageHost.querySelector(".simrec-note-box") === null &&
+      realPageHost.querySelector(".simrec-switch") === null);
+
+    // 修正 4：服务端技能名经 mountReplay 传到记录视图（有名称写「超杀「名」(号)」）
+    const namedUnits = foldUnits.concat([{ uid: "0:100", name: "断界终湮·路因加德" }, { uid: "1:200", name: "白骑士" }]);
+    const namedHost = new StubElement("div");
+    const namedLog = foldWithMarkers.concat([{ type: "伤害", target: "0:1", hp_after: 10, value: 50, seq: 7 }]);
+    replayMod.mountReplay(namedHost, {
+      battle_id: "技能名", units: namedUnits, checks: [], damage_samples: [], log: namedLog,
+      sim_records: { records: [records.records[1]], notes: [] },
+      sim_records_skill_names: { "207355": "唤梦之渎" },
+    }, { simulated: true });
+    check("simrecords 服务端技能名写进标题与步骤",
+      namedHost.textContent.includes("断界终湮·路因加德 超杀「唤梦之渎」(207355)") &&
+      namedHost.textContent.includes("1. 断界终湮·路因加德 超杀「唤梦之渎」(207355)"));
+    const unnamedHost = new StubElement("div");
+    replayMod.mountReplay(unnamedHost, {
+      battle_id: "无技能名", units: namedUnits, checks: [], damage_samples: [], log: namedLog,
+      sim_records: { records: [records.records[1]], notes: [] },
+    }, { simulated: true });
+    check("simrecords 缺技能名时退回技能号", unnamedHost.textContent.includes("超杀 207355") &&
+      !unnamedHost.textContent.includes("（207355）"));
 
     // localStorage 键：视图 / 开关 / 单位筛选（读写都包 try/catch）
     {
@@ -935,16 +1029,18 @@ async function main() {
         setItem: (k, v) => storage.set(k, String(v)),
       };
       simrec.saveView("raw");
-      simrec.saveFilters({ hideCounts: true, hideSystem: false });
+      simrec.saveFilters({ hideCounts: true, hideSystem: false, onlyImmune: true });
       simrec.saveUnit("1:200");
       check("simrecords 键名与取值", storage.get("aoqi-simrec-view") === "raw" &&
-        storage.get("aoqi-simrec-filters") === '{"hideCounts":true,"hideSystem":false}' &&
+        storage.get("aoqi-simrec-filters") === '{"hideCounts":true,"hideSystem":false,"onlyImmune":true}' &&
         storage.get("aoqi-simrec-unit") === "1:200");
       check("simrecords 读回", simrec.readView() === "raw" && simrec.readUnit() === "1:200" &&
-        simrec.readFilters().hideCounts === true && simrec.readFilters().hideSystem === false);
+        simrec.readFilters().hideCounts === true && simrec.readFilters().hideSystem === false &&
+        simrec.readFilters().onlyImmune === true);
       storage.set("aoqi-simrec-view", "unknown");
       storage.set("aoqi-simrec-filters", "{坏 JSON");
-      check("simrecords 坏值降级", simrec.readView() === "records" && simrec.readFilters().hideCounts === false);
+      check("simrecords 坏值降级", simrec.readView() === "records" && simrec.readFilters().hideCounts === true &&
+        simrec.readFilters().onlyImmune === false);
       // 记忆的视图在挂载时生效
       storage.set("aoqi-simrec-view", "raw");
       const rememberedHost = new StubElement("div");

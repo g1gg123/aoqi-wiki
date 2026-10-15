@@ -2119,9 +2119,28 @@ def _sim_battle(sim, root, run, index):
             sim_records_note = "战斗记录生成失败：%s" % e
     else:
         sim_records_note = "缺少 input.json，无法生成战斗记录"
+    # 战斗记录里用到的技能名（形状同 /api/replay 注入的 skill_names；资源的表可能是字符串键或整数键）
+    sim_records_skill_names = {}
+    if sim_records:
+        try:
+            skill_ids = set()
+            for rec in sim_records.get("records") or []:
+                for step in rec.get("steps") or []:
+                    if step.get("skill_id") is not None:
+                        skill_ids.add(step["skill_id"])
+            skills = (sim.src().get("skills") or {}) if sim is not None else {}
+            for sid in skill_ids:
+                key = str(sid)
+                # 资源的技能表键可能是字符串或整数（见 /api/skill-names 的同款降级）
+                item = skills.get(sid) or skills.get(key) or (skills.get(int(key)) if key.isdigit() else None)
+                if item and item.get("name"):
+                    sim_records_skill_names[key] = item["name"]
+        except Exception:                               # 资源不可用等：技能名缺失不影响记录显示
+            sim_records_skill_names = {}
     return {"units": units, "log": data.get("log") or [], "winner": data.get("winner"),
             "reason": data.get("reason"), "unsupported": data.get("unsupported") or [],
-            "sim_records": sim_records, "sim_records_note": sim_records_note}
+            "sim_records": sim_records, "sim_records_note": sim_records_note,
+            "sim_records_skill_names": sim_records_skill_names}
 
 
 def _unit_max_hp(unit):

@@ -60,9 +60,12 @@ function skillKindLabel(skillKind) {
   return SKILL_KINDS[skillKind] || text(skillKind) || "技能";
 }
 
-function skillText(skillId, skillKind) {
+// 与 records_text 的 _format_skill 同口径：有名称写「超杀「名」(207355)」，没有名称写「超杀 207355」
+function skillText(skillId, skillKind, skillNames) {
   const kind = skillKindLabel(skillKind);
-  return skillId === null || skillId === undefined || skillId === "" ? kind : kind + " " + text(skillId);
+  if (skillId === null || skillId === undefined || skillId === "") return kind;
+  const name = (skillNames || {})[skillId] || (skillNames || {})[String(skillId)];
+  return name ? kind + "「" + name + "」(" + skillId + ")" : kind + " " + skillId;
 }
 
 // 给予者：null（引擎系统规则）写「系统」；旧日志没有 giver 键写「未记录」
@@ -93,7 +96,7 @@ function numOrDash(value) {
 
 // ---------- 纯函数 ----------
 
-export function recordTitle(rec, names, nameOf) {
+export function recordTitle(rec, names, nameOf, skillNames) {
   const name = nameOf || ((uid) => (names && names[uid]) || uid);
   if (!rec) return "";
   if (rec.kind !== "turn") {
@@ -107,7 +110,7 @@ export function recordTitle(rec, names, nameOf) {
     const first = steps[0];
     const attack = first.attack || null;
     const targets = attack && Array.isArray(attack.targets) ? attack.targets.length : 0;
-    let summary = name(first.unit, name) + " " + skillText(first.skill_id, first.skill_kind);
+    let summary = name(first.unit, name) + " " + skillText(first.skill_id, first.skill_kind, skillNames);
     if (targets > 0) summary += " → " + targets + " 目标";
     if (steps.length > 1) summary += "，＋连携 " + (steps.length - 1) + " 次";
     else if (first.extra) summary += "，额外：" + text(first.extra);
@@ -299,6 +302,7 @@ function countKinds(items, hide) {
 
 function renderTurn(rec, names, nameOf, options) {
   const filters = options.filters || {};
+  const skillNames = options.skillNames || {};
   const allEffects = (rec.pre_effects || []).concat(rec.post_effects || []);
   const stepEffects = [];
   for (const s of rec.steps || []) for (const item of s.effects || []) stepEffects.push(item);
@@ -307,7 +311,7 @@ function renderTurn(rec, names, nameOf, options) {
     kinds[key] = (kinds[key] || 0) + value;
   }
 
-  const head = el("summary", { class: "simrec-head" }, el("span", { class: "simrec-title" }, recordTitle(rec, names, nameOf)));
+  const head = el("summary", { class: "simrec-head" }, el("span", { class: "simrec-title" }, recordTitle(rec, names, nameOf, skillNames)));
   if (filters.unit) head.append(el("span", { class: "muted" }, "　（只看 " + nameOf(filters.unit) + "）"));
   const body = el("div", { class: "simrec-body" });
 
@@ -318,7 +322,7 @@ function renderTurn(rec, names, nameOf, options) {
   }
 
   for (const step of rec.steps || []) {
-    const stepHead = "  " + step.step + ". " + nameOf(step.unit) + " " + skillText(step.skill_id, step.skill_kind) +
+    const stepHead = "  " + step.step + ". " + nameOf(step.unit) + " " + skillText(step.skill_id, step.skill_kind, skillNames) +
       (step.extra ? "（额外：" + text(step.extra) + "）" : "");
     const stepNode = el("div", { class: "simrec-step", title: "点这里跳到这一步的「出手结束」" }, stepHead);
     stepNode.addEventListener("click", () => {
@@ -376,7 +380,8 @@ function renderOther(rec, names, nameOf, options) {
   for (const item of rec.unsupported || []) {
     body.append(el("div", { class: "simrec-unsupported" }, "不支持：" + text(item.message)));
   }
-  const head = el("summary", { class: "simrec-head" }, el("span", { class: "simrec-title" }, recordTitle(rec, names, nameOf)));
+  const head = el("summary", { class: "simrec-head" }, el("span", { class: "simrec-title" },
+    recordTitle(rec, names, nameOf, options.skillNames || {})));
   const node = el("details", { class: "simrec" }, head, body);
   head.addEventListener("click", () => {
     if (options.onSelect) options.onSelect({ seq: rec.seq_to, kind: "record", record: rec.index });
@@ -387,7 +392,14 @@ function renderOther(rec, names, nameOf, options) {
 export function renderSimRecords(container, built, options) {
   const opt = options || {};
   const nameOf = opt.nameOf || ((uid) => (opt.names && opt.names[uid]) || uid);
-  const opts = Object.assign({}, opt, { nameOf: nameOf, filters: opt.filters || {} });
+  // filters 沿用调用方传进来的同一个对象（开关变更要能跨重绘保留）；漏给的开关用默认值补齐（计数默认隐藏）
+  const defaults = defaultFilters();
+  const filters = opt.filters || {};
+  Object.keys(defaults).forEach((key) => {
+    if (filters[key] === undefined) filters[key] = defaults[key];
+  });
+  if (filters.unit === undefined) filters.unit = readUnit();
+  const opts = Object.assign({}, opt, { nameOf: nameOf, filters: filters, skillNames: opt.skillNames || {} });
   const notes = (built && built.notes) || [];
   const records = (built && built.records) || [];
   const lines = [];
@@ -401,16 +413,20 @@ export function renderSimRecords(container, built, options) {
   }
 
   const filterRow = el("div", { class: "simrec-filter-bar" });
-  const makeToggle = (key, label) => el("label", {},
+  const makeToggle = (key, label, onChange) => el("label", {},
     el("input", {
       type: "checkbox", checked: !!opts.filters[key],
       onchange: (ev) => {
         opts.filters[key] = ev.target.checked;
         saveFilters(opts.filters);
+        if (onChange) onChange();
         draw();
       },
     }), " " + label);
-  filterRow.append(makeToggle("hideCounts", "隐藏计数"), makeToggle("hideSystem", "隐藏系统效果"));
+  filterRow.append(makeToggle("hideCounts", "隐藏计数"), makeToggle("hideSystem", "隐藏系统效果"),
+    makeToggle("onlyImmune", "只看有免疫"));
+  // 单位筛选按「作用对象」算，不含给予者与主人（口径写进界面，见规格 3.4）
+  const unitHint = el("span", { class: "muted" }, "（按作用对象筛选，不含给予者）");
   const unitSelect = el("select", {
     class: "simrec-unit-select",
     onchange: (ev) => {
@@ -424,7 +440,7 @@ export function renderSimRecords(container, built, options) {
     unitSelect.append(el("option", { value: unit.uid }, unitLabel(unit.uid, {}, () => opt.nameOf ? opt.nameOf(unit.uid) : (unit.name || unit.uid))));
   }
   if (opts.filters.unit) unitSelect.value = opts.filters.unit;
-  filterRow.append(unitSelect);
+  filterRow.append(unitSelect, unitHint);
   nodes.push(filterRow);
 
   const list = el("div", { class: "simrec-list" });
@@ -432,9 +448,13 @@ export function renderSimRecords(container, built, options) {
 
   function draw() {
     const unit = opts.filters.unit;
-    const shown = unit ? records.filter((rec) => involvedUnits(rec).has(unit)) : records;
+    let shown = unit ? records.filter((rec) => involvedUnits(rec).has(unit)) : records;
+    if (opts.filters.onlyImmune) shown = shown.filter((rec) => (rec.immune_count || 0) > 0);
     const items = shown.map((rec) => (rec.kind === "turn" ? renderTurn(rec, opt.names, nameOf, opts) : renderOther(rec, opt.names, nameOf, opts)));
-    if (!items.length) items.push(el("div", { class: "muted" }, "没有与 " + nameOf(unit) + " 相关的记录"));
+    if (!items.length) {
+      items.push(el("div", { class: "muted" },
+        opts.filters.onlyImmune ? "没有带免疫的记录" : "没有与 " + nameOf(unit) + " 相关的记录"));
+    }
     fill(list, items);
   }
 
@@ -443,6 +463,11 @@ export function renderSimRecords(container, built, options) {
 }
 
 // ---------- localStorage（键名见规格 3.4；任何异常都不影响渲染） ----------
+
+// 规格 3.1：计数默认隐藏（前端开关），其余开关默认关
+export function defaultFilters() {
+  return { hideCounts: true, hideSystem: false, onlyImmune: false };
+}
 
 export function readView() {
   try {
@@ -460,24 +485,33 @@ export function saveView(view) {
 }
 
 export function readFilters() {
+  const defaults = defaultFilters();
   try {
     if (typeof localStorage !== "undefined" && localStorage) {
       const raw = localStorage.getItem(FILTERS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
-          return { hideCounts: !!parsed.hideCounts, hideSystem: !!parsed.hideSystem };
+          return {
+            hideCounts: parsed.hideCounts === undefined ? defaults.hideCounts : !!parsed.hideCounts,
+            hideSystem: parsed.hideSystem === undefined ? defaults.hideSystem : !!parsed.hideSystem,
+            onlyImmune: parsed.onlyImmune === undefined ? defaults.onlyImmune : !!parsed.onlyImmune,
+          };
         }
       }
     }
   } catch (e) { /* 坏 JSON 或 localStorage 不可用：用默认 */ }
-  return { hideCounts: false, hideSystem: false };
+  return defaults;
 }
 
 export function saveFilters(filters) {
   try {
     if (typeof localStorage !== "undefined" && localStorage) {
-      localStorage.setItem(FILTERS_KEY, JSON.stringify({ hideCounts: !!filters.hideCounts, hideSystem: !!filters.hideSystem }));
+      localStorage.setItem(FILTERS_KEY, JSON.stringify({
+        hideCounts: !!filters.hideCounts,
+        hideSystem: !!filters.hideSystem,
+        onlyImmune: !!filters.onlyImmune,
+      }));
     }
   } catch (e) { /* 忽略 */ }
 }

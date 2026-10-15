@@ -210,6 +210,16 @@ def test_simulate_trial_writes_run_and_battle(tmp_path):
         srv.server_close()
 
 
+def fight_skill_ids(records):
+    """战斗记录里出现过的技能号（字符串形式），用于核对技能名表的覆盖范围。"""
+    ids = set()
+    for rec in records:
+        for step in rec.get("steps") or []:
+            if step.get("skill_id") is not None:
+                ids.add(str(step["skill_id"]))
+    return ids
+
+
 def test_sim_battle_injects_sim_records(tmp_path):
     """逐场回放接口现场注入战斗记录（sim_records），但不写回落盘的 battle-<i>.json。"""
     from tests.sim.test_lineup import WB, side
@@ -226,6 +236,8 @@ def test_sim_battle_injects_sim_records(tmp_path):
         records = battle["sim_records"]["records"]
         assert records and any(r["kind"] == "turn" for r in records)
         assert battle["sim_records"]["notes"] == []
+        assert isinstance(battle["sim_records_skill_names"], dict)      # 技能名表随响应返回（查不到就是空表）
+        assert fight_skill_ids(records) <= set(battle["sim_records_skill_names"])
         assert battle["log"], "log 照常返回"
         # 现场注入：落盘文件里没有 sim_records
         run_dir = os.path.join(str(tmp_path / "output"), *data["run"].split("/"))
@@ -283,6 +295,49 @@ def test_sim_battle_sim_unavailable_unchanged(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_sim_battle_injects_skill_names(tmp_path, monkeypatch):
+    """战斗记录里用到的技能号在返回体里附上名称：查不到的号不出现，资源异常只留空表。"""
+    from aoqi_sim import sim_records as sim_records_mod
+    from aoqi_sim.webserver import _sim_battle
+    run = "sim/web/runs/技能名"
+    directory = tmp_path / "output" / run
+    directory.mkdir(parents=True)
+    (directory / "input.json").write_text(json.dumps({"units": [{"uid": "0:100", "team": 0, "name": "甲"}]}),
+                                          encoding="utf-8")
+    (directory / "battle-0.json").write_text(json.dumps({"log": [{"type": "开战", "seq": 1}]}), encoding="utf-8")
+
+    def fake_build(inp, result):
+        return {"records": [
+            {"kind": "turn", "steps": [{"skill_id": 107001}, {"skill_id": "207002"}, {"skill_id": None}]},
+            {"kind": "round_begin", "effects": []},
+        ], "units": {}, "notes": []}
+
+    monkeypatch.setattr(sim_records_mod, "build_records", fake_build)
+
+    class FakeSim(object):
+        def __init__(self, skills):
+            self._skills = skills
+
+        def src(self):
+            return {"skills": self._skills}
+
+    result = _sim_battle(FakeSim({"107001": {"name": "测试普攻"}, 207002: {"name": "测试超杀"}}),
+                         str(tmp_path / "output"), run, 0)
+    assert result["sim_records_skill_names"] == {"107001": "测试普攻", "207002": "测试超杀"}
+
+    # 资源里没有该技能号（或无名字）：只留空表，不影响记录本身
+    result = _sim_battle(FakeSim({}), str(tmp_path / "output"), run, 0)
+    assert result["sim_records_skill_names"] == {} and result["sim_records"]["records"]
+
+    # 资源不可用（抛错）：整段 try/except 兜住，记录照常返回
+    class BrokenSim(object):
+        def src(self):
+            raise RuntimeError("资源未加载")
+
+    result = _sim_battle(BrokenSim(), str(tmp_path / "output"), run, 0)
+    assert result["sim_records_skill_names"] == {} and result["sim_records"]["records"]
 
 
 def test_simulate_rejects_bad_body(tmp_path):
