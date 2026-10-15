@@ -140,6 +140,7 @@ export async function render(c, params) {
       const b = await api.simBattle(run, i);
       replayBox.replaceChildren();
       mountReplay(replayBox, { units: b.units, log: b.log, checks: [], damage_samples: [],
+        sim_records: b.sim_records || null, sim_records_note: b.sim_records_note || null,
         battle_id: "第 " + (i + 1) + " 场", status: (b.winner === 0 ? "左胜" : b.winner === 1 ? "右胜" : "—") + "（" + (b.reason || "") + "）" },
         { module: null, title: "回放", simulated: true });
       replayBox.scrollIntoView({ behavior: "smooth" });

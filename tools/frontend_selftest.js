@@ -770,6 +770,212 @@ async function main() {
     check("详情面板 deferred 定位说明", detailOutDef["定位"].includes("通灵效果在回合末执行"));
   }
 
+  // ---- 批 3：战斗记录（simrecords.js）纯函数、挂载与定位 ----
+  {
+    const simrec = await load("simrecords.js");
+    const names = { "0:100": "断界终湮·路因加德", "1:200": "白骑士", "1:201": "奈非利塔", "1:202": "殛灭战神·雷" };
+    const nameOf = (uid) => names[uid] || uid;
+    const effectItem = (extra) => Object.assign(
+      { type: "状态获得", unit: "1:200", name: "龙尊权能", giver: "0:100", source: "词条:龙尊觉醒" }, extra || {});
+    const snapshot = {
+      "0:100": { hp: 200, max_hp: 300, shield: 0, vigour: 50 },
+      "1:200": { hp: 0, max_hp: 100, shield: 5, vigour: 120 },
+    };
+    const records = {
+      notes: [],
+      records: [
+        { index: 0, kind: "start", round: null, team: null, team_turn: null, opener: null, seq_from: 1, seq_to: 2,
+          effects: [effectItem()], snapshot: null, unsupported: [] },
+        { index: 1, kind: "turn", round: 2, team: 0, team_turn: 3, opener: "通灵立即出手", opener_source: "通灵",
+          seq_from: 10, seq_to: 40, immune_count: 1, snapshot,
+          pre_effects: [effectItem({ unit: "0:100", name: "连携储备", giver: null, source: "出手" })],
+          post_effects: [effectItem({ type: "气势", unit: "0:100", before: 50, after: 30, giver: "0:100" })],
+          steps: [{ step: 1, unit: "0:100", skill_id: 207355, skill_kind: "ultimate", from_queue: true, extra: null,
+                    team: 0, kind: "skill", seq_from: 11, seq_to: 30,
+                    attack: { actor: "0:100", actor_vigour: [-130], actor_final: { hp: 200, vigour: 0 },
+                              targets: [{ uid: "1:200", flags: { critical: true }, dodge: false,
+                                          segments: [{ hp: -500, shield: 0 }], counter: [], total_hp: -500,
+                                          total_shield: 0, final_hp: 0, killed: true }], bystanders: 0 },
+                    effects: [effectItem({ phase: "before" }), effectItem({ phase: "after", unit: "1:201" })] },
+                  { step: 2, unit: "0:100", skill_id: 107355, skill_kind: "normal", from_queue: false, extra: "连携",
+                    team: 0, kind: "skill", seq_from: 31, seq_to: 39,
+                    attack: { actor: "0:100", actor_vigour: [], actor_final: null,
+                              targets: [{ uid: "1:202", flags: {}, dodge: false, segments: [{ hp: -10, shield: 0 }],
+                                          counter: [], total_hp: -10, total_shield: 0, final_hp: 0, killed: false }],
+                              bystanders: 0 },
+                    effects: [] }],
+          unsupported: [] },
+      ],
+    };
+    check("simrecords 标题含完整回合与原因",
+      simrec.recordTitle(records.records[1], {}, nameOf).includes("大回合 2") &&
+      simrec.recordTitle(records.records[1], {}, nameOf).includes("左阵第 3 个完整回合") &&
+      simrec.recordTitle(records.records[1], {}, nameOf).includes("通灵后立即出手") &&
+      simrec.recordTitle(records.records[1], {}, nameOf).includes("超杀") &&
+      simrec.recordTitle(records.records[1], {}, nameOf).includes("免疫 1"));
+    check("simrecords 常规完整回合写常规",
+      simrec.recordTitle(Object.assign({}, records.records[1], { opener: "regular", immune_count: 0 }), {}, nameOf)
+        .includes("（常规）"));
+
+    const mergedItem = effectItem({ merged: true, units: ["1:200", "1:201", "1:202"], targets: ["1:200", "1:201", "1:202"] });
+    const mergedLines = simrec.effectLines([mergedItem], {}, nameOf, {});
+    check("simrecords 合并行", mergedLines.length === 1 && mergedLines[0].text.includes("（3 位）") &&
+      mergedLines[0].text.includes("白骑士") && mergedLines[0].text.includes("奈非利塔"));    const noGiver = effectItem(); delete noGiver.giver;               // 旧日志：整个键缺失
+    const sysLines = simrec.effectLines([effectItem({ giver: null }), noGiver], {}, nameOf, {});
+    check("simrecords 系统显示", sysLines[0].text.startsWith("系统 → ") && sysLines[1].text.startsWith("未记录 → "));
+    const legacyLines = simrec.effectLines([effectItem()], {}, nameOf, {});
+    check("simrecords 有给予者时写名字", legacyLines[0].text.startsWith("断界终湮·路因加德 → "));
+    const hiddenLines = simrec.effectLines([effectItem(), effectItem({ type: "计数", unit: "0:100", name: "龙魂", before: 0, after: 1, giver: null })],
+      {}, nameOf, { hideCounts: true });
+    check("simrecords 隐藏计数只留一项", hiddenLines.length === 1 && !hiddenLines[0].text.includes("龙魂"));
+
+    const snapLines = simrec.snapshotLines({ snapshot }, {}, nameOf);
+    check("simrecords 快照行", snapLines.length === 2 && snapLines[0].text.includes("生命 200/300") &&
+      snapLines[0].text.includes("灵盾 0") && snapLines[0].text.includes("气势 50") &&
+      simrec.snapshotLines({ snapshot: { "0:100": { hp: null, max_hp: null, shield: null, vigour: null } } }, {}, nameOf)[0].text.includes("—"));
+
+    const simrecHost = new StubElement("div");
+    const picked = [];
+    simrec.renderSimRecords(simrecHost, records, {
+      nameOf, units: [{ uid: "0:100", name: "断界终湮·路因加德" }, { uid: "1:200", name: "白骑士" }],
+      onSelect: (sel) => picked.push(sel),
+    });
+    check("simrecords 挂载与切换条", simrecHost.querySelector(".simrec") !== null &&
+      simrecHost.textContent.includes("大回合 2") && simrecHost.textContent.includes("断界终湮·路因加德 超杀"));
+    check("simrecords 攻击结算沿用诊断行样式",
+      simrecHost.querySelector(".diag-attack-head") !== null && simrecHost.textContent.includes("→ 1 位目标") &&
+      simrecHost.textContent.includes("〔击杀〕"));
+    check("simrecords 渲染不使用 innerHTML 注入", simrecHost.innerHTML.indexOf("<img") < 0);
+    const stepNode = simrecHost.querySelector(".simrec-step");
+    if (stepNode) stepNode.dispatchEvent({ type: "click" });
+    check("simrecords 点步骤精确跳步骤末尾", picked.length === 1 && picked[0].seq === 30 && picked[0].kind === "step");
+    const turnNode = simrecHost.querySelectorAll(".simrec").find((node) => node.textContent.includes("大回合 2"));
+    const headNode = turnNode && turnNode.querySelector(".simrec-head");
+    if (headNode) headNode.dispatchEvent({ type: "click" });
+    check("simrecords 点记录精确跳记录末尾", picked.length === 2 && picked[1].seq === 40 && picked[1].kind === "record");
+    const snapNode = simrecHost.querySelector(".simrec-snapshot");
+    check("simrecords 展开后有快照区", snapNode !== null && snapNode.textContent.includes("200/300"));
+
+    // 单位筛选：只渲染与该 uid 相关的记录（起始记录的单位是对方），标题带筛选说明
+    const filterHost = new StubElement("div");
+    simrec.renderSimRecords(filterHost, records, { nameOf, units: [{ uid: "0:100", name: "断界终湮·路因加德" }], filters: { unit: "0:100" } });
+    check("simrecords 单位筛选生效", filterHost.textContent.includes("（只看 断界终湮·路因加德") &&
+      filterHost.querySelectorAll(".simrec").length === 1 &&
+      filterHost.querySelectorAll(".simrec")[0].textContent.includes("大回合 2"));
+
+    // 旧日志降级提示与隐藏系统效果
+    const legacyHost = new StubElement("div");
+    simrec.renderSimRecords(legacyHost, Object.assign({}, records, { notes: ["旧日志：完整回合边界近似", "旧日志：没有给予者记录"] }),
+      { nameOf, filters: { hideSystem: true } });
+    check("simrecords 旧日志降级提示", legacyHost.textContent.includes("完整回合边界近似"));
+    check("simrecords 隐藏系统效果", legacyHost.textContent.includes("已隐藏") &&
+      !legacyHost.querySelectorAll(".simrec").find((n) => n.textContent.includes("大回合 2"))
+        .textContent.includes("系统 →"));
+
+    check("simrecords 空记录不崩", (() => {
+      const emptyHost = new StubElement("div");
+      simrec.renderSimRecords(emptyHost, { records: [], notes: [] }, {});
+      return emptyHost.textContent.includes("没有战斗记录");
+    })());
+
+    // 新事件类型不影响九宫格折叠（模拟回放默认隐藏三个新事件类型）
+    const foldUnits = [{ uid: "0:1", name: "甲", initial: { max_hp: 100, hp: 100, vigour: 50 } }];
+    const foldBase = [{ type: "开战", seq: 1 }, { type: "伤害", target: "0:1", hp_after: 60, value: 40, seq: 2 },
+      { type: "状态", unit: "0:1", name: "免疫", seq: 3 }];
+    const foldWithMarkers = [{ type: "完整回合开始", team: 0, team_turn: 1, seq: 1 }, { type: "开战", seq: 2 },
+      { type: "伤害", target: "0:1", hp_after: 60, value: 40, seq: 3 },
+      { type: "完整回合结束", team: 0, team_turn: 1, seq: 4 }, { type: "状态", unit: "0:1", name: "免疫", seq: 5 },
+      { type: "出手结束", actor: "0:1", seq: 6 }];
+    const foldA = JSON.stringify(state.foldState(foldUnits, foldBase, 1));
+    const foldB = JSON.stringify(state.foldState(foldUnits, foldWithMarkers, 2));
+    check("新事件类型不影响九宫格折叠", foldA === foldB && foldA.includes('"hp":60'));
+
+    const simTimelineHost = new StubElement("div");
+    replayMod.mountReplay(simTimelineHost, {
+      battle_id: "模拟", units: foldUnits, checks: [], damage_samples: [],
+      sim_records: { records: [records.records[1]], notes: [] },
+      log: foldWithMarkers,
+    }, { simulated: true });
+    check("有 sim_records 时模拟回放显示战斗记录视图",
+      simTimelineHost.querySelector(".simrec-switch") !== null && simTimelineHost.querySelector(".simrec") !== null);
+    // 切到「原始事件」看时间轴：记录区隐藏、时间轴显示（stub 的 style.cssText 由 util.el 的 style 分支写入）
+    const rawBtn = simTimelineHost.querySelectorAll(".simrec-switch button").find((b) => b.textContent === "原始事件");
+    if (rawBtn) rawBtn.dispatchEvent({ type: "click" });
+    const recPane = simTimelineHost.querySelector(".simrec-pane");
+    const rawPane = simTimelineHost.querySelector(".timeline") && simTimelineHost.querySelector(".timeline").parentNode;
+    check("切换到原始事件显示时间轴", !!rawPane && rawPane.style.display !== "none" &&
+      !!recPane && recPane.style.display === "none" && rawBtn.className.includes("active"));
+    // 时间轴只渲染当前下标前后两组：模拟回放里三组记录边界标记整个不出现在列表里
+    // （列表里唯一还能看到「完整回合开始」的是 timeline.select 选中的当前事件本身，那是既有行为）
+    const simListText = simTimelineHost.querySelector(".timeline").textContent;
+    const simEventCount = simTimelineHost.querySelectorAll(".timeline .event").length;
+    const realTimelineHost = new StubElement("div");
+    replayMod.mountReplay(realTimelineHost, { battle_id: "真实", units: foldUnits, checks: [], damage_samples: [], log: foldWithMarkers }, {});
+    const realTimelineText = realTimelineHost.querySelector(".timeline").textContent;
+    const realEventCount = realTimelineHost.querySelectorAll(".timeline .event").length;
+    check("模拟回放默认隐藏三个新事件类型",
+      !simListText.includes("完整回合结束") && !simListText.includes("出手结束") &&
+      realTimelineText.includes("完整回合开始") && realTimelineText.includes("出手结束") &&
+      simEventCount === 4 && realEventCount === 6);
+
+    const noRecordsHost = new StubElement("div");
+    replayMod.mountReplay(noRecordsHost, {
+      battle_id: "旧运行", units: foldUnits, checks: [], damage_samples: [], log: foldBase,
+      sim_records: null, sim_records_note: "缺少 input.json，无法生成战斗记录",
+    }, { simulated: true });
+    check("没有 sim_records 时显示降级说明", noRecordsHost.textContent.includes("缺少 input.json") &&
+      noRecordsHost.querySelector(".simrec-switch") === null);
+
+    // localStorage 键：视图 / 开关 / 单位筛选（读写都包 try/catch）
+    {
+      const storage = new Map();
+      const origStorage = globalThis.localStorage;
+      globalThis.localStorage = {
+        getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => storage.set(k, String(v)),
+      };
+      simrec.saveView("raw");
+      simrec.saveFilters({ hideCounts: true, hideSystem: false });
+      simrec.saveUnit("1:200");
+      check("simrecords 键名与取值", storage.get("aoqi-simrec-view") === "raw" &&
+        storage.get("aoqi-simrec-filters") === '{"hideCounts":true,"hideSystem":false}' &&
+        storage.get("aoqi-simrec-unit") === "1:200");
+      check("simrecords 读回", simrec.readView() === "raw" && simrec.readUnit() === "1:200" &&
+        simrec.readFilters().hideCounts === true && simrec.readFilters().hideSystem === false);
+      storage.set("aoqi-simrec-view", "unknown");
+      storage.set("aoqi-simrec-filters", "{坏 JSON");
+      check("simrecords 坏值降级", simrec.readView() === "records" && simrec.readFilters().hideCounts === false);
+      // 记忆的视图在挂载时生效
+      storage.set("aoqi-simrec-view", "raw");
+      const rememberedHost = new StubElement("div");
+      replayMod.mountReplay(rememberedHost, {
+        battle_id: "模拟", units: foldUnits, checks: [], damage_samples: [], log: foldWithMarkers,
+        sim_records: { records: [records.records[1]], notes: [] },
+      }, { simulated: true });
+      check("simrecords 记住上次视图", rememberedHost.querySelector(".simrec-pane").style.display === "none");
+      // localStorage 抛错时不崩溃
+      globalThis.localStorage = {
+        getItem: () => { throw new Error("SecurityError"); },
+        setItem: () => { throw new Error("SecurityError"); },
+      };
+      let storageErr = null;
+      try {
+        simrec.readFilters();
+        simrec.readView();
+        simrec.readUnit();
+        simrec.saveView("records");
+        simrec.saveFilters({});
+        simrec.saveUnit("");
+        replayMod.mountReplay(new StubElement("div"), {
+          battle_id: "模拟", units: foldUnits, checks: [], damage_samples: [], log: foldWithMarkers,
+          sim_records: { records: [records.records[1]], notes: [] },
+        }, { simulated: true });
+      } catch (e) { storageErr = e; }
+      check("simrecords localStorage 抛错不崩溃", storageErr === null);
+      globalThis.localStorage = origStorage;
+    }
+  }
+
   // ---- 浏览器自检页：抽出页面里的模块脚本，按真实模块路径执行同一套断言 ----
   const html = fs.readFileSync(path.join(base, "diagnostics.selftest.html"), "utf8");
   const matched = html.match(/<script type="module">([\s\S]*?)<\/script>/);

@@ -6,8 +6,11 @@ import { renderBoard } from "./board.js";
 import { createTimeline } from "./timeline.js";
 import { renderDetail } from "./detail.js";
 import { buildDiagnostics, locateRecord, locateRecordIndex, renderDiagnostics } from "./diagnostics.js";
+import { readFilters, readUnit, readView, renderSimRecords, saveFilters, saveUnit, saveView } from "./simrecords.js";
 
 const DAMAGE_KEYS = ["damage_single", "damage_multi", "damage_range"];
+// 模拟回放里默认隐藏的记录边界标记（查看器真实重放的默认隐藏集合不变）
+const SIM_HIDDEN_EVENTS = ["完整回合开始", "完整回合结束", "出手结束"];
 
 function damageDiffs(samples, key) {
   return (samples || []).filter((s) => {
@@ -59,6 +62,10 @@ export function mountReplay(c, data, options) {
   const timelineBox = el("div", { class: "pane" });
   const detailBox = el("div", { class: "pane detail" });
   const diagBox = el("div", { class: "pane diagnostics" });
+  // 战斗记录视图（只有试用模拟链路带 data.sim_records）：纯 DOM 容器，渲染逻辑在 simrecords.js
+  const recSwitchBar = el("div", { class: "simrec-switch" });
+  const recNoteBox = el("div", { class: "simrec-note-box" });
+  const recordsBox = el("div", { class: "pane simrec-pane" });
 
   // 协议诊断高度放大/还原按钮与持久化状态
   let isTall = false;
@@ -111,8 +118,10 @@ export function mountReplay(c, data, options) {
   }
   // DOM 的 append/replaceChildren 会把 null 插成文字「null」，没有模块标签时不传
   if (checks.length) c.append(chips);
+  // 切换条只在有战斗记录时才进 DOM（旧运行不显示）
+  if (data.sim_records) c.append(recSwitchBar);
   c.append(el("div", { class: "replay" }, checks.length ? diffBox : el("div"),
-    el("div", {}, boardBox, timelineBox), detailBox));
+    el("div", {}, boardBox, recNoteBox, recordsBox, timelineBox), detailBox));
 
   // 当前可见差异涉及的 (记录, 单位) 与伤害 (记录, 出手者, 目标)
   const visibleDiffs = () => diffs.filter((d) => !module || d.module === module);
@@ -135,7 +144,7 @@ export function mountReplay(c, data, options) {
     renderBoard(boardBox, state, highlight, (uid) => renderDetail(detailBox, { kind: "unit", data: state.units[uid] }));
   };
   const timeline = createTimeline(timelineBox, log, nameOf, {
-    legacy, flagged, hidden: new Set(["计数", "同步", "阵营资源", "效果", "通灵预测"]),
+    legacy, flagged, hidden: new Set(["计数", "同步", "阵营资源", "效果", "通灵预测"].concat(simulated ? SIM_HIDDEN_EVENTS : [])),
     onSelect: (i) => {
       const e = log[i];
       if (!selectedDiff) highlight = { actor: e.actor || null, targets: new Set([e.target || e.unit].filter(Boolean)) };
@@ -145,6 +154,44 @@ export function mountReplay(c, data, options) {
       selectedDiff = null;
     },
   });
+
+  // 战斗记录 / 原始事件切换：只在服务端注入了 sim_records 时出现（查看器真实重放保持原样）
+  const simRecords = data.sim_records || null;
+  if (simRecords) {
+    const filters = readFilters();
+    filters.unit = readUnit();
+    // 按日志 seq 精确跳到九宫格对应位置（旧日志没有 seq 时不跳，不报错）
+    const selectSeq = (seq) => {
+      if (seq === null || seq === undefined) return;
+      const idx = log.findIndex((e) => e.seq === seq);
+      if (idx >= 0) timeline.select(idx);
+    };
+    let view = readView();
+    const buttons = [["records", "战斗记录"], ["raw", "原始事件"]].map(([key, label]) =>
+      el("button", { type: "button", onclick: () => setView(key) }, label));
+    fill(recSwitchBar, buttons);
+
+    function setView(next) {
+      view = next === "raw" ? "raw" : "records";
+      saveView(view);
+      buttons.forEach((btn, i) => {
+        const active = (i === 0 ? "records" : "raw") === view;
+        btn.className = "simrec-view" + (active ? " active" : "");
+      });
+      recordsBox.style.display = view === "records" ? "" : "none";
+      timelineBox.style.display = view === "raw" ? "" : "none";
+    }
+
+    renderSimRecords(recordsBox, simRecords, {
+      nameOf, units, names, filters,
+      onSelect: (sel) => { if (sel && sel.seq !== undefined) selectSeq(sel.seq); },
+    });
+    setView(view);
+  } else if (simulated) {
+    // 旧运行没有战斗记录：不显示切换条，只说明原因
+    fill(recNoteBox, el("div", { class: "muted notice" },
+      data.sim_records_note || "这份运行没有战斗记录（用新版重新运行后可见）"));
+  }
 
   // 点一条诊断：按 record 找 log 下标并定位；找不到时写「未定位」，不报错
   renderDiagnostics(diagBox, diagnostics, {

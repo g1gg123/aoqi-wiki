@@ -210,6 +210,81 @@ def test_simulate_trial_writes_run_and_battle(tmp_path):
         srv.server_close()
 
 
+def test_sim_battle_injects_sim_records(tmp_path):
+    """逐场回放接口现场注入战斗记录（sim_records），但不写回落盘的 battle-<i>.json。"""
+    from tests.sim.test_lineup import WB, side
+    srv, base = sim_server(tmp_path)
+    try:
+        body = {"scene": "精灵试用", "left": side([{"p": 0, "r": 6982}]),
+                "right": side([{"p": 4, "r": 166645}], {"p4": WB}), "n": 2, "seed": 5}
+        status, data = post(base + "/api/simulate", body)
+        assert status == 200, data
+        status, _, raw_body = get(base + "/api/sim-battle?run=%s&i=0" % data["run"])
+        battle = json.loads(raw_body)
+        assert status == 200, battle
+        assert battle["sim_records_note"] is None
+        records = battle["sim_records"]["records"]
+        assert records and any(r["kind"] == "turn" for r in records)
+        assert battle["sim_records"]["notes"] == []
+        assert battle["log"], "log 照常返回"
+        # 现场注入：落盘文件里没有 sim_records
+        run_dir = os.path.join(str(tmp_path / "output"), *data["run"].split("/"))
+        saved = json.loads(open(os.path.join(run_dir, "battle-0.json"), encoding="utf-8").read())
+        assert "sim_records" not in saved and "sim_records_note" not in saved
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_sim_battle_without_input_writes_note(tmp_path):
+    """缺 input.json 的旧运行目录：照常 200，只写 sim_records_note。"""
+    run = "sim/web/runs/旧运行"
+    directory = tmp_path / "output" / run
+    directory.mkdir(parents=True)
+    (directory / "battle-0.json").write_text(json.dumps({"log": [{"type": "开战", "seq": 1}], "winner": 0}),
+                                             encoding="utf-8")
+    from aoqi_sim.webserver import _sim_battle
+    result = _sim_battle(object(), str(tmp_path / "output"), run, 0)
+    assert result["units"] == []
+    assert "缺少 input.json" in result["sim_records_note"]
+    assert result["sim_records"] is None
+    assert result["log"] == [{"type": "开战", "seq": 1}]
+
+
+def test_sim_battle_build_records_failure_writes_note(tmp_path, monkeypatch):
+    """整理战斗记录失败时只写 sim_records_note，回放数据照常返回。"""
+    from aoqi_sim import sim_records as sim_records_mod
+    run = "sim/web/runs/坏记录"
+    directory = tmp_path / "output" / run
+    directory.mkdir(parents=True)
+    (directory / "input.json").write_text(json.dumps({"units": [{"uid": "0:100", "name": "甲"}]}), encoding="utf-8")
+    (directory / "battle-0.json").write_text(json.dumps({"log": [{"type": "开战", "seq": 1}], "winner": 0}),
+                                             encoding="utf-8")
+
+    def broken(inp, result):
+        raise ValueError("爆了")
+
+    monkeypatch.setattr(sim_records_mod, "build_records", broken)
+    from aoqi_sim.webserver import _sim_battle
+    result = _sim_battle(object(), str(tmp_path / "output"), run, 0)
+    assert result["sim_records"] is None
+    assert result["sim_records_note"] == "战斗记录生成失败：爆了"
+    assert result["log"] == [{"type": "开战", "seq": 1}]
+
+
+def test_sim_battle_sim_unavailable_unchanged(tmp_path):
+    """未启用模拟功能的路径不受改动影响（仍是 503）。"""
+    srv = make_server(str(tmp_path / "output"), 0, WEB_DIR, str(tmp_path))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+    try:
+        status, _, body = get(base + "/api/sim-battle?run=sim/web/runs/x&i=0")
+        assert status == 503 and "未启用模拟功能" in json.loads(body)["error"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_simulate_rejects_bad_body(tmp_path):
     from tests.sim.test_lineup import side
     srv, base = sim_server(tmp_path)

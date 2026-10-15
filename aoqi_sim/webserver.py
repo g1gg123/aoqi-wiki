@@ -2072,11 +2072,14 @@ def _sim_battle(sim, root, run, index):
         raise NotFound("该场运行失败：%s" % data["error"])
     units = []
     raw = []
+    inp = None                                          # 整个 input.json 对象：整理战斗记录要读它（units 之外还有 scene/version）
     input_path = os.path.join(run_dir, "input.json")
     if os.path.isfile(input_path):
         try:
-            raw = _read_json(input_path).get("units") or []
+            inp = _read_json(input_path)
+            raw = inp.get("units") or []
         except (OSError, ValueError, AttributeError):
+            inp = None
             raw = []
         for unit in raw:
             item = {key: unit.get(key) for key in webdata.UNIT_FIELDS}
@@ -2105,8 +2108,20 @@ def _sim_battle(sim, root, run, index):
                              "max_hp": (summon.get("initial") or {}).get("max_hp") or _unit_max_hp(summon)})
         units.append(item)
         known[uid] = item
+    # 战斗记录：现场用 input.json + 本场日志整理注入，不写回 battle-<i>.json；失败只写说明
+    sim_records = None
+    sim_records_note = None
+    if inp is not None:
+        try:
+            from .sim_records import build_records
+            sim_records = build_records(inp, data)
+        except Exception as e:                          # 整理失败不能挡住回放：旧运行缺字段也要能看
+            sim_records_note = "战斗记录生成失败：%s" % e
+    else:
+        sim_records_note = "缺少 input.json，无法生成战斗记录"
     return {"units": units, "log": data.get("log") or [], "winner": data.get("winner"),
-            "reason": data.get("reason"), "unsupported": data.get("unsupported") or []}
+            "reason": data.get("reason"), "unsupported": data.get("unsupported") or [],
+            "sim_records": sim_records, "sim_records_note": sim_records_note}
 
 
 def _unit_max_hp(unit):

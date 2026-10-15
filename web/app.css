@@ -260,3 +260,26 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 .sample-detail-row td { background: var(--panel); padding: 12px; }
 .trial-sides { display: flex; gap: 16px; margin: 12px 0; flex-wrap: wrap; }
 
+/* ---- 战斗记录（试用模拟结果页的默认日志视图） ---- */
+.simrec-switch { display: flex; gap: 6px; margin: 8px 0; }
+.simrec-view { padding: 2px 10px; font-size: 12px; }
+.simrec-view.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.simrec-note-box { margin: 4px 0; }
+.simrec-note { font-size: 12px; }
+.simrec-filter-bar { margin: 6px 0; font-size: 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.simrec-pane { max-height: 60vh; overflow: auto; }
+.simrec-list { font-size: 12px; }
+.simrec { border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: 4px 8px; margin: 4px 0; }
+.simrec-head { cursor: pointer; font-weight: 600; }
+.simrec-head:hover { color: var(--accent); }
+.simrec-title { word-break: break-all; }
+.simrec-body { padding-left: 6px; }
+.simrec-phase-title { margin-top: 6px; color: var(--muted); font-size: 11px; }
+.simrec-phase { margin-top: 4px; color: var(--muted); font-size: 11px; }
+.simrec-step { cursor: pointer; font-weight: 500; margin-top: 5px; word-break: break-all; }
+.simrec-step:hover { color: var(--accent); }
+.simrec-eff { padding-left: 12px; }
+.simrec-snapshot { background: rgba(128, 128, 128, 0.08); font-family: ui-monospace, Consolas, monospace; padding: 3px 6px; border-radius: 3px; }
+.simrec-snapshot .diag-line { font-size: 11px; }
+.simrec-unsupported { padding-left: 12px; color: var(--warn); font-size: 11px; }
+
