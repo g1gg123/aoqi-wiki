@@ -298,3 +298,72 @@ def test_backfill_attack_already_has_attack(tmp_path):
     assert "attack_backfilled" not in r
     assert "attack_note" not in r
 
+
+def test_backfill_turns_success(tmp_path):
+    root = str(tmp_path)
+    replay_dir = os.path.join(root, "sim", "replay_old_turns")
+    insp_path = os.path.join(root, "battle-inspection.json")
+    write_json(insp_path, {
+        "battles": [{
+            "battle_id": 1,
+            "actions": [
+                {"index": 1, "kind": "skill", "reported_round_number": 1,
+                 "reported_player_round_number": 2, "from_normal_queue": True,
+                 "source": {"team_id": 0, "fighter_id": 1}, "targets": [], "changes": []},
+                {"index": 2, "kind": "representer_event", "reported_round_number": 1,
+                 "reported_player_round_number": None, "from_normal_queue": None,
+                 "source": {"team_id": 0, "fighter_id": None}, "targets": [], "changes": []},
+            ]
+        }]
+    })
+    make_replay(replay_dir, [], inspection="battle-inspection.json", battle_id=1, protocol_diagnostics={
+        "records": [{"record": 1, "kind": "skill", "unit": "0:1", "team": 0, "attack": None},
+                    {"record": 2, "kind": "representer_event", "unit": None, "team": 0, "attack": None}]
+    })
+    r = webdata.load_replay(root, replay_dir, root)
+    assert r.get("turns_backfilled") is True
+    assert "turns_note" not in r
+    rec = r["protocol_diagnostics"]["records"][0]
+    assert rec["round"] == 1 and rec["player_round"] == 2 and rec["regular"] is True
+    rep = r["protocol_diagnostics"]["records"][1]
+    assert rep["round"] == 1 and rep["player_round"] is None and rep["regular"] is None
+
+
+def test_backfill_turns_missing_inspection(tmp_path):
+    root = str(tmp_path)
+    replay_dir = os.path.join(root, "sim", "replay_turns_missing")
+    make_replay(replay_dir, [], inspection="non-existent.json", battle_id=1, protocol_diagnostics={
+        "records": [{"record": 1, "kind": "skill", "unit": "0:1", "team": 0, "attack": None}]
+    })
+    r = webdata.load_replay(root, replay_dir, root)
+    assert r.get("turns_backfilled") is not True
+    assert r["turns_note"] == "旧版重放结果缺少完整回合字段，协议诊断按记录逐条显示（找不到战报检查文件：non-existent.json）"
+    assert r["protocol_diagnostics"]["records"][0].get("player_round") is None
+
+
+def test_backfill_turns_already_has_player_round(tmp_path):
+    root = str(tmp_path)
+    replay_dir = os.path.join(root, "sim", "replay_turns_ok")
+    make_replay(replay_dir, [], inspection="some.json", battle_id=1, protocol_diagnostics={
+        "records": [{"record": 1, "kind": "skill", "unit": "0:1", "team": 0, "attack": None,
+                     "round": 2, "player_round": 1, "regular": True}]
+    })
+    r = webdata.load_replay(root, replay_dir, root)
+    assert "turns_backfilled" not in r
+    assert "turns_note" not in r
+
+
+def test_backfill_turns_no_matching_record(tmp_path):
+    root = str(tmp_path)
+    replay_dir = os.path.join(root, "sim", "replay_turns_nomatch")
+    insp_path = os.path.join(root, "battle-inspection.json")
+    write_json(insp_path, {"battles": [{"battle_id": 1, "actions": [
+        {"index": 9, "kind": "skill", "reported_round_number": 1, "reported_player_round_number": 1,
+         "from_normal_queue": True, "source": {"team_id": 0, "fighter_id": 1}, "targets": [], "changes": []}]}]})
+    make_replay(replay_dir, [], inspection="battle-inspection.json", battle_id=1, protocol_diagnostics={
+        "records": [{"record": 1, "kind": "skill", "unit": "0:1", "team": 0, "attack": None}]
+    })
+    r = webdata.load_replay(root, replay_dir, root)
+    assert r.get("turns_backfilled") is not True
+    assert "没有对应记录" in r["turns_note"]
+

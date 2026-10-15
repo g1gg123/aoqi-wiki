@@ -487,6 +487,48 @@ def test_locate_hint_and_report_record():
     assert revived.get("report_record") == 2
 
 
+def test_diag_records_carry_turn_fields():
+    """批 4：诊断记录带完整回合字段 round/player_round/regular（只读展示用，不参与预测）。"""
+    from aoqi_sim.replay import protocol_diagnostics
+    battle_rep = {
+        "actions": [
+            {"index": 1, "kind": "representer_event", "execute_buffer_id": 200047,
+             "source": {"team_id": 0, "fighter_id": None, "buffer_effects": [], "attack": None},
+             "changes": [], "targets": [],
+             "reported_round_number": 1, "reported_player_round_number": None,
+             "from_normal_queue": None},
+            {"index": 2, "kind": "skill",
+             "source": {"team_id": 0, "fighter_id": 1, "buffer_effects": [], "attack": None},
+             "changes": [], "targets": [],
+             "reported_round_number": 1, "reported_player_round_number": 1, "from_normal_queue": True},
+            {"index": 3, "kind": "skill",
+             "source": {"team_id": 0, "fighter_id": 1, "buffer_effects": [], "attack": None},
+             "changes": [], "targets": [],
+             "reported_round_number": 1, "reported_player_round_number": 1, "from_normal_queue": False},
+            {"index": 4, "kind": "skill",
+             "source": {"team_id": 1, "fighter_id": 2, "buffer_effects": [], "attack": None},
+             "changes": [], "targets": [],
+             "reported_round_number": 1, "reported_player_round_number": 1, "from_normal_queue": True},
+        ]
+    }
+    diag = protocol_diagnostics(battle_rep)
+    records = diag["records"]
+    assert [r["kind"] for r in records] == ["representer_event", "skill", "skill", "skill"]
+    assert records[0]["regular"] is None and records[0]["player_round"] is None
+    assert records[0]["round"] == 1
+    assert records[1]["regular"] is True and records[1]["player_round"] == 1 and records[1]["round"] == 1
+    assert records[2]["regular"] is False
+    assert records[3]["round"] == 1 and records[3]["player_round"] == 1
+
+    # 战报没给 csn/pr 时照实写 None，不猜
+    plain = protocol_diagnostics({"actions": [{"index": 1, "kind": "skill",
+                                               "source": {"team_id": 0, "fighter_id": 1},
+                                               "changes": [], "targets": []}]})
+    assert plain["records"][0]["round"] is None
+    assert plain["records"][0]["player_round"] is None
+    assert plain["records"][0]["regular"] is None
+
+
 def test_t4_event_fields_and_capped():
     from aoqi_sim.replay import protocol_diagnostics
     battle_rep = {

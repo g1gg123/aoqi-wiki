@@ -205,6 +205,7 @@ def load_replay(root, replay_dir, program_dir):
     if team_sides:
         data["team_sides"] = team_sides
     _backfill_attack(data, replay_dir, root, program_dir)
+    _backfill_turns(data, replay_dir, root, program_dir)
     return data
 
 
@@ -285,6 +286,67 @@ def _backfill_attack(data, replay_dir, root, program_dir):
     except Exception as e:
         data["attack_note"] = "旧版重放结果：攻击结算无法补齐（%s）" % e
 
+
+
+def _backfill_turns(data, replay_dir, root, program_dir):
+    """旧版 replay.json 的诊断记录补齐完整回合字段（round / player_round / regular）。
+
+    与 `_backfill_attack` 找同一份 inspection.json，按 record ↔ actions[].index 对齐。
+    只改响应，不写回文件；补不了时写 turns_note，前端退回逐条平铺显示。
+    """
+    if not isinstance(data, dict):
+        return
+    diag = data.get("protocol_diagnostics")
+    if not isinstance(diag, dict):
+        return
+    records = diag.get("records")
+    if not records or not isinstance(records, list):
+        return
+    if any("player_round" in r for r in records if isinstance(r, dict)):
+        return
+
+    path, error = _find_inspection(root, replay_dir, program_dir, data.get("inspection"))
+    if path is None:
+        data["turns_note"] = "旧版重放结果缺少完整回合字段，协议诊断按记录逐条显示（%s）" % error
+        return
+
+    try:
+        insp = _read_json(path)
+        battles = insp.get("battles") or []
+        if not battles:
+            data["turns_note"] = "旧版重放结果缺少完整回合字段，协议诊断按记录逐条显示（战报检查文件中没有战斗）"
+            return
+        battle = None
+        battle_id = data.get("battle_id")
+        if battle_id is not None:
+            for b in battles:
+                if isinstance(b, dict) and b.get("battle_id") == battle_id:
+                    battle = b
+                    break
+        if battle is None:
+            battle = battles[0]
+
+        from aoqi_sim import replay
+        actions = replay._diagnostic_actions(battle)
+        act_by_index = {a.get("index"): a for a in actions if isinstance(a, dict) and a.get("index") is not None}
+
+        filled = 0
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            act = act_by_index.get(r.get("record"))
+            if act is None:
+                continue
+            r["round"] = act.get("reported_round_number")
+            r["player_round"] = act.get("reported_player_round_number")
+            r["regular"] = act.get("from_normal_queue")
+            filled += 1
+        if filled:
+            data["turns_backfilled"] = True
+        else:
+            data["turns_note"] = "旧版重放结果缺少完整回合字段，协议诊断按记录逐条显示（战报检查文件里没有对应记录）"
+    except Exception as e:
+        data["turns_note"] = "旧版重放结果缺少完整回合字段，协议诊断按记录逐条显示（%s）" % e
 
 
 def _team_sides(inp):

@@ -741,7 +741,7 @@ async function main() {
       locate: (r) => diag.locateRecord(testLog, r)
     });
     const renderedHeads = testBox.querySelectorAll(".diag-head").map((h) => h.textContent);
-    check("记录头 exact 不加标记", !renderedHeads[0].includes("（"));
+    check("记录头 exact 不加标记", !renderedHeads[0].includes("在回合末执行") && !renderedHeads[0].includes("就近定位"));
     check("记录头 deferred 加（在回合末执行）", renderedHeads[1].includes("（在回合末执行）"));
     check("记录头 nearest 加（无引擎日志，就近定位）", renderedHeads[2].includes("（无引擎日志，就近定位）"));
 
@@ -1070,6 +1070,168 @@ async function main() {
       check("simrecords localStorage 抛错不崩溃", storageErr === null);
       globalThis.localStorage = origStorage;
     }
+  }
+
+  // ---- 批 4：协议诊断按完整回合折叠（groupDiagnosticTurns / turnTitle / renderDiagnostics） ----
+  {
+    // 造 4 组：开战结算（start）、左阵第 1 个完整回合（前置代表事件 + 2 步）、右阵第 2 个完整回合（额外）、大回合 1 结算
+    const diagRecord = (record, extra) => Object.assign({
+      record, kind: "skill", unit: "0:1", team: 0, skillId: null, executeBufferId: null,
+      round: 1, playerRound: 1, regular: true, attack: null,
+      items: [{ label: "判定维度", value: "作用对象 1 位" }],
+      changesets: [{ changeset: 1, phase: "结算后", events: [{ type: "状态出现", subject: "1:2", buff_id: 30098 }] }],
+      unbatched: [], displayBuffs: [], identityChanges: [], dimensions: null, dimensionsSummary: null,
+      ses: null, locateHint: null, hasItems: true,
+    }, extra || {});
+    const representer = (record, team, round, pre) => diagRecord(record, {
+      kind: "representer_event", unit: null, team, round, playerRound: null, regular: null,
+      executeBufferId: pre, changesets: [], items: [],
+    });
+    const turnRecords = [
+      representer(1, 0, 1, 200047),
+      diagRecord(2, { unit: "0:100", team: 0, playerRound: 1, round: 1, regular: true, skillId: 206510 }),
+      diagRecord(3, { unit: "0:100", team: 0, playerRound: 1, round: 1, regular: true,
+        attack: { actor: "0:100", actor_final: { hp: 800, vigour: 0 },
+          targets: [{ uid: "1:200", flags: { critical: true, immunity: true }, dodge: false,
+            segments: [{ hp: -100, shield: 0 }], final_hp: 0, killed: true }] } }),
+      representer(4, 0, 1, 200047),
+      representer(5, 1, 1, 200047),
+      diagRecord(6, { unit: "1:200", team: 1, playerRound: 2, round: 1, regular: false, skillId: 107001,
+        attack: { actor: "1:200", actor_final: { hp: 0, vigour: 12 }, targets: [] } }),
+      representer(7, 1, 1, 200047),
+      representer(8, 1, 1, 200047),
+    ];
+    const groups = diag.groupDiagnosticTurns(turnRecords);
+    check("诊断分组：开战/完整回合/大回合结算",
+      groups.length === 5 && groups[0].kind === "start" && groups[1].kind === "turn" &&
+      groups[2].kind === "round" && groups[3].kind === "turn" && groups[4].kind === "round");
+    check("诊断分组：同方同 pr 连续合并成一条完整回合",
+      groups[1].team === "0" && groups[1].playerRound === 1 && groups[1].steps.length === 2 &&
+      groups[1].firstRecord === 2 && groups[1].lastRecord === 3);
+    check("诊断分组：代表事件紧接同方出手时并入前置",
+      groups[3].pre.length === 1 && groups[3].pre[0].record === 5 && groups[3].records.length === 2 &&
+      groups[3].firstRecord === 5 && groups[3].lastRecord === 6);
+    check("诊断分组：代表事件后接另一方成大回合结算",
+      groups[2].kind === "round" && groups[2].round === 1 && groups[2].records.length === 1 &&
+      groups[2].firstRecord === 4 && groups[2].lastRecord === 4 &&
+      groups[4].firstRecord === 7 && groups[4].lastRecord === 8);
+    check("诊断分组：开战前代表事件成开战结算",
+      groups[0].kind === "start" && groups[0].records.length === 1 && groups[0].pre[0].record === 1);
+
+    // 缺完整回合信息（键在但值全空）的旧记录 → 每条 flat，保持原平铺顺序
+    const flatGroups = diag.groupDiagnosticTurns([
+      diagRecord(1, { playerRound: null }), diagRecord(2, { playerRound: null })]);
+    check("诊断分组：缺完整回合字段退回 flat",
+      flatGroups.length === 2 && flatGroups.every((g) => g.kind === "flat") &&
+      flatGroups[0].records[0].record === 1 && flatGroups[1].records[0].record === 2);
+
+    const cfgNames = {
+      team_sides: { "0": "左阵", "1": "右阵" }, unit_names: { "0:100": "超凡无双·超能", "1:200": "白骑士" },
+      skill_names: { "206510": "天雷破" }, buffer_names: { "200047": { name: "召唤契约兽" } },
+    };
+    const cfgNameOf = (uid) => cfgNames.unit_names[uid] || uid;
+    const turnTitleText = diag.turnTitle(groups[3], cfgNames, cfgNameOf);
+    const firstTitle = diag.turnTitle(groups[1], cfgNames, cfgNameOf);
+    check("诊断标题：常规完整回合含阵营/步数/目标/免疫",
+      firstTitle.includes("大回合 1") && firstTitle.includes("左阵（队伍 0）第 1 个完整回合") &&
+      firstTitle.includes("（常规）") && firstTitle.includes("超凡无双·超能 超杀「天雷破」(206510)") &&
+      firstTitle.includes("，＋额外出手 1 次") && !firstTitle.includes("目标") &&
+      firstTitle.includes("免疫 1") &&
+      turnTitleText.includes("右阵（队伍 1）第 2 个完整回合") &&
+      turnTitleText.includes("（额外完整回合，前置：代表事件「召唤契约兽」）") &&
+      turnTitleText.includes("白骑士 普攻(107001)") && !turnTitleText.includes("免疫"));
+    check("诊断标题：免疫数按全部步骤的免疫目标计",
+      diag.turnTitle(groups[1], cfgNames, cfgNameOf).includes("免疫 1") && !turnTitleText.includes("免疫"));
+    check("诊断标题：开战与大回合结算",
+      diag.turnTitle(groups[0], cfgNames, cfgNameOf) === "#1　开战结算　1 项" &&
+      diag.turnTitle(groups[2], cfgNames, cfgNameOf) === "#4　大回合 1 结算　1 项");
+    check("诊断标题：缺技能名退回技能号",
+      diag.turnTitle(groups[1], { unit_names: cfgNames.unit_names }, cfgNameOf).includes("超杀(206510)"));
+    const diagLog = [{ record: 1, type: "开战" }, { record: 3, type: "超杀" }, { record: 6, type: "普攻" }];
+    const selected = [];
+    const builtGroups = {
+      available: true, empty: false, note: "结构化协议诊断", label: diag.OBSERVATION_LABEL,
+      dimensionsNote: "维度说明", counts: {}, attackNote: null,
+      records: turnRecords, shown: turnRecords, names: cfgNames,
+    };
+    const groupBox = new StubElement("div");
+    let groupErr = null;
+    try {
+      diag.renderDiagnostics(groupBox, builtGroups, {
+        nameOf: cfgNameOf, units: [{ uid: "0:100", name: "超凡无双·超能" }], log: diagLog,
+        locate: (record) => diag.locateRecord(diagLog, record),
+        onSelect: (rec, loc) => selected.push([rec ? rec.record : null, loc ? loc.mode : null]),
+      });
+    } catch (e) { groupErr = e; }
+    const groupCards = groupBox.querySelectorAll(".diag");
+    // 折叠可见性交给 details.open（stub 不做 CSS 隐藏，所以断言结构与 open 状态）
+    check("诊断折叠：折叠时概览给出一行标题与免疫计数",
+      groupErr === null && groupCards.length === 5 &&
+      groupBox.querySelectorAll(".diag-group").every((d) => d.open !== true) &&
+      groupBox.textContent.includes("左阵（队伍 0）第 1 个完整回合") && groupBox.textContent.includes("免疫 1"));
+    const firstDetails = groupBox.querySelectorAll(".diag-group")[1];
+    check("诊断折叠：明细在默认关闭的 details 里",
+      firstDetails.open !== true && firstDetails.querySelectorAll(".diag-step").length === 2 &&
+      firstDetails.querySelector(".diag-final") !== null &&
+      groupBox.querySelectorAll(".diag-step").length === 3);
+    firstDetails.open = true;
+    firstDetails.dispatchEvent({ type: "toggle" });
+    check("诊断折叠：展开后有步骤小标题与结算后",
+      groupBox.textContent.includes("1. 左阵「超凡无双·超能」　技能「天雷破」（206510）") &&
+      groupBox.textContent.includes("2. 左阵「超凡无双·超能」") &&
+      groupBox.textContent.includes("结算后：左阵「超凡无双·超能」 生命 800") &&
+      groupBox.textContent.includes("右阵「白骑士」 生命 0〔阵亡〕") &&
+      firstDetails.querySelectorAll(".diag-final").length === 1);
+    const extraDetails = groupBox.querySelectorAll(".diag-group")[3];
+    extraDetails.open = true;
+    extraDetails.dispatchEvent({ type: "toggle" });
+    check("诊断折叠：并入的前置代表事件在「完整回合开始前」小节",
+      groupBox.textContent.includes("完整回合开始前") && groupBox.textContent.includes("代表事件「召唤契约兽」"));
+
+    // 点组标题 → 定位到组最后一条记录；点步骤 → 定位到该步骤
+    selected.length = 0;
+    groupCards[1].dispatchEvent({ type: "click" });
+    check("诊断折叠：点组标题定位到组末记录",
+      selected.length === 1 && selected[0][0] === 3 && selected[0][1] === "exact");
+    selected.length = 0;
+    groupBox.querySelectorAll(".diag-step")[0].dispatchEvent({ type: "click" });
+    check("诊断折叠：点步骤定位到该步骤", selected.length === 1 && selected[0][0] === 2);
+
+    // 单位筛选：按组判断（组内任一条涉及该单位）
+    const closeGroup = (node) => {
+      node.open = false;
+      node.dispatchEvent({ type: "toggle" });
+    };
+    groupBox.querySelectorAll(".diag-group").forEach(closeGroup);
+    const unitSelectBox = groupBox.querySelector(".diag-unit-select");
+    unitSelectBox.value = "1:200";
+    unitSelectBox.dispatchEvent({ type: "change", target: unitSelectBox });
+    check("诊断折叠：单位筛选按组", groupBox.querySelectorAll(".diag").length === 2 &&
+      groupBox.textContent.includes("右阵（队伍 1）第 2 个完整回合") &&
+      groupBox.textContent.includes("左阵（队伍 0）第 1 个完整回合") &&
+      !groupBox.textContent.includes("大回合 1 结算"));
+    unitSelectBox.value = "";
+    unitSelectBox.dispatchEvent({ type: "change", target: unitSelectBox });
+    check("诊断折叠：取消单位筛选恢复全部组", groupBox.querySelectorAll(".diag").length === 5);
+
+    // 只看有免疫（localStorage 键 aoqi-diag-only-immune）
+    const onlyImmuneBox = groupBox.querySelectorAll(".diag-filter-bar input")[1];
+    onlyImmuneBox.checked = true;
+    onlyImmuneBox.dispatchEvent({ type: "change", target: onlyImmuneBox });
+    check("诊断折叠：只看有免疫", groupBox.querySelectorAll(".diag").length === 1 &&
+      groupBox.textContent.includes("免疫 1") && !groupBox.textContent.includes("开战结算"));
+    onlyImmuneBox.checked = false;
+    onlyImmuneBox.dispatchEvent({ type: "change", target: onlyImmuneBox });
+    check("诊断折叠：取消只看有免疫恢复全部组", groupBox.querySelectorAll(".diag").length === 5);
+
+    // 全部展开 / 全部收起
+    const foldButtons = groupBox.querySelectorAll("button.diag-fold-all");
+    check("诊断折叠：有全部展开与全部收起按钮", foldButtons.length === 2);
+    foldButtons[0].dispatchEvent({ type: "click" });
+    check("诊断折叠：全部展开", groupBox.querySelectorAll(".diag-group").every((d) => d.open === true));
+    foldButtons[1].dispatchEvent({ type: "click" });
+    check("诊断折叠：全部收起", groupBox.querySelectorAll(".diag-group").every((d) => d.open === false));
+    check("诊断折叠：不使用 innerHTML", groupBox.innerHTML.indexOf("<img") < 0);
   }
 
   // ---- 浏览器自检页：抽出页面里的模块脚本，按真实模块路径执行同一套断言 ----

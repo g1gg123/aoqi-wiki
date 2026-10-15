@@ -229,6 +229,7 @@ def test_replay_endpoint_name_injection(tmp_path):
             "records": [{
                 "record": 1, "unit": "0:1", "team": 0, "skill_id": 107605,
                 "execute_buffer_id": 200047,
+                "round": 2, "player_round": 3, "regular": False,
                 "changesets": [{"changeset": 1, "phase": "结算后",
                                 "events": [{"type": "状态出现", "buff_id": 30098}]}],
                 "identity_changes": [{"before": {"race_id": 7605}, "after": {"race_id": 7606}}]
@@ -262,6 +263,9 @@ def test_replay_endpoint_name_injection(tmp_path):
         assert data["race_names"]["7605"] == "本体精灵"
         assert data["race_names"]["7606"] == "变身精灵（无orgName）"
         assert data["skill_names"]["107605"] == "测试普攻"
+        # 批 4：完整回合字段原样带出（前端按它折叠）
+        rec = data["protocol_diagnostics"]["records"][0]
+        assert rec["round"] == 2 and rec["player_round"] == 3 and rec["regular"] is False
     finally:
         srv.shutdown()
         srv.server_close()

@@ -774,6 +774,10 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
                  "unit": unit, "team": team_id,
                  "execute_buffer_id": rec.get("execute_buffer_id") or raw.get("epbi"),
                  "skill_id": rec.get("skill_id"), "execute_code": rec.get("execute_code"),
+                 # 完整回合划分（只读展示字段）：大回合号 csn、该方累计完整回合号 pr、是否常规队列开启 fbs
+                 "round": rec.get("reported_round_number"),
+                 "player_round": rec.get("reported_player_round_number"),
+                 "regular": rec.get("from_normal_queue"),
                  # ses 解释：原码仍在 execute_code 与 raw 里；缺表/未登记/非法都照实写，不猜含义
                  "skill_execute": explained, "display_buffs": display,
                  "changesets": changesets, "unbatched": unbatched, "changeset_notes": cs_notes,

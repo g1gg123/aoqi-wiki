@@ -687,6 +687,10 @@ export function normalizeRecord(entry, names) {
     kind: typeof entry.kind === "string" ? entry.kind : "",
     skillId: entry.skill_id === undefined ? null : entry.skill_id,
     executeCode: entry.execute_code === undefined ? null : entry.execute_code,
+    // 完整回合划分（批 4 追加：只读展示用，旧数据缺失时为 null）
+    round: entry.round === undefined ? null : entry.round,
+    playerRound: entry.player_round === undefined ? null : entry.player_round,
+    regular: entry.regular === undefined ? null : entry.regular,
     attack,
     locateHint,
     ses, displayBuffs, identityChanges, dimensions, dimensionsSummary, changesets, unbatched,
@@ -694,6 +698,181 @@ export function normalizeRecord(entry, names) {
     items,
     hasItems: items.length > 0 || changesets.length > 0 || unbatched.length > 0 || displayBuffs.length > 0 || attack !== null,
   };
+}
+
+// 单条记录的表头文字（flat 组标题与步骤小标题都用它）
+export function recordHeadTitle(rec, names, nameOf) {
+  const pick = nameOf || ((uid) => ((names && names.unit_names && names.unit_names[uid]) || uid));
+  let headTitle = "#" + text(rec.record) + "　";
+  const isRep = rec.kind === "representer_event" || (!rec.unit && rec.team !== null && rec.team !== undefined) || rec.unit === (rec.team + ":None");
+  if (isRep) {
+    const epbiName = formatBufferName(rec.executeBufferId, names);
+    headTitle += teamLabel(text(rec.team), names) + " · 代表事件「" + epbiName + "」（" + text(rec.executeBufferId) + "）";
+  } else {
+    const side = unitSide(rec.unit, names);
+    const uName = text(pick(rec.unit));
+    headTitle += side ? side + "「" + uName + "」" : uName;
+    if (rec.skillId !== null && rec.skillId !== undefined) {
+      const sName = ((names && names.skill_names) || {})[String(rec.skillId)];
+      headTitle += sName ? "　技能「" + sName + "」（" + rec.skillId + "）" : "　技能 " + text(rec.skillId);
+    }
+  }
+  return headTitle;
+}
+
+// 技能号 → 「普攻/超杀「名」(id)」：首位 1 普攻、2 超杀，其他写「技能 id」；没有名称时退回技能号
+function skillTitle(skillId, names) {
+  if (skillId === null || skillId === undefined) return "";
+  const idStr = String(skillId);
+  const name = ((names && names.skill_names) || {})[idStr];
+  const kind = idStr.charAt(0) === "1" ? "普攻" : (idStr.charAt(0) === "2" ? "超杀" : "技能");
+  return kind + (name ? "「" + name + "」" : "") + "(" + idStr + ")";
+}
+
+// 组内免疫数：全部步骤 attack.targets[] 里 flags.immunity 为真的目标数
+function groupImmuneCount(group) {
+  let n = 0;
+  for (const rec of group.steps || []) {
+    const targets = (rec.attack && rec.attack.targets) || [];
+    for (const t of targets) {
+      if (t && t.flags && t.flags.immunity) n += 1;
+    }
+  }
+  return n;
+}
+
+// 诊断记录 → 完整回合分组（规格 4.1）。输入是 buildDiagnostics(...).records（全部记录，不只 shown）。
+export function groupDiagnosticTurns(records) {
+  const list = (records || []).filter((r) => r && typeof r === "object");
+
+  const makeGroup = (kind, items) => ({
+    kind, team: null, playerRound: null, round: null, regular: null,
+    pre: [], steps: [],
+    records: items.slice(),
+    firstRecord: items.length ? items[0].record : null,
+    lastRecord: items.length ? items[items.length - 1].record : null,
+  });
+  const pushRepresenter = (items, round) => ({
+    kind: "round", team: null, playerRound: null, round: round, regular: null,
+    pre: items, steps: [], records: items,
+    firstRecord: items.length ? items[0].record : null,
+    lastRecord: items.length ? items[items.length - 1].record : null,
+  });
+
+  // 旧数据（整份结果一条都没有完整回合字段）或字段全为空：每条单独成 flat 组，保持原平铺顺序。
+  // 注意：代表事件的 player_round 合法值就是 null，所以按「有没有 round 键」判新旧。
+  const hasTurnFields = (rec) => Object.prototype.hasOwnProperty.call(rec, "round");
+  if (!list.some(hasTurnFields) || !list.some((rec) => rec.playerRound !== null && rec.playerRound !== undefined)) {
+    return list.map((rec) => makeGroup("flat", [rec]));
+  }
+  return finalizeGroups(list, makeGroup, pushRepresenter);
+}
+
+// 按完整回合划分（规格 2）：同方同 pr 的连续出手 = 一个完整回合，紧接其后的同方代表事件并入前置
+function finalizeGroups(list, makeGroup, pushRepresenter) {
+  const rows = list.map((rec) => ({
+    rec, skill: rec.kind !== "representer_event",
+    team: rec.unit ? String(rec.unit).split(":")[0] : (rec.team === null || rec.team === undefined ? null : String(rec.team)),
+    playerRound: rec.playerRound, round: rec.round, regular: rec.regular !== false,
+  }));
+  const groups = [];
+  let i = 0;
+  let sawSkill = false;
+  let pending = null;
+  const flushPending = () => {
+    if (pending && (pending.pre.length || pending.steps.length)) groups.push(pending);
+    pending = null;
+  };
+  while (i < rows.length) {
+    const row = rows[i];
+    if (row.skill) {
+      if (!pending || pending.kind !== "turn" || pending.team !== row.team || pending.playerRound !== row.playerRound) {
+        flushPending();
+        pending = makeGroup("turn", []);
+        pending.team = row.team;
+        pending.playerRound = row.playerRound;
+        pending.round = row.round;
+        pending.regular = row.regular;
+      }
+      pending.steps.push(row.rec);
+      pending.records.push(row.rec);
+      if (pending.firstRecord === null) pending.firstRecord = row.rec.record;
+      pending.lastRecord = row.rec.record;
+      sawSkill = true;
+      i += 1;
+      continue;
+    }
+    // 连续的代表事件：同一方的算一段（换方就断开，规格 2 的「一段连续的代表事件」）
+    const runTeam = row.team;
+    let j = i;
+    while (j < rows.length && !rows[j].skill && rows[j].team === runTeam) j += 1;
+    const run = rows.slice(i, j);
+    const nextIsSkill = j < rows.length && rows[j].skill;
+    // 紧接其后的第一条出手记录与它们同一方 → 并入那个完整回合的「完整回合开始前」
+    const sameSide = nextIsSkill && runTeam !== null && rows[j].team === runTeam;
+    if (!sawSkill && !pending) {
+      // 第一条出手之前：开战结算（规格 4.1 的「开战前代表事件成开战结算」）
+      const group = makeGroup("start", run.map((r) => r.rec));
+      group.pre = group.records;
+      groups.push(group);
+    } else if (sameSide) {
+      if (!pending || pending.kind !== "turn" || pending.team !== runTeam) {
+        flushPending();
+        pending = makeGroup("turn", []);
+        pending.team = runTeam;
+        pending.playerRound = rows[j].playerRound;
+        pending.round = rows[j].round;
+        pending.regular = rows[j].regular;
+      }
+      pending.pre.push(...run.map((r) => r.rec));
+      pending.records.push(...run.map((r) => r.rec));
+      if (pending.firstRecord === null) pending.firstRecord = run[0].rec.record;
+      pending.lastRecord = run[run.length - 1].rec.record;
+    } else {
+      flushPending();
+      groups.push(pushRepresenter(run.map((r) => r.rec), run[0].round));
+    }
+    i = j;
+  }
+  flushPending();
+  return groups;
+}
+
+// 组标题（规格 4.1 turnTitle）：turn/start/round/flat；文字与单块标题口径一致
+export function turnTitle(group, names, nameOf) {
+  if (!group) return "";
+  const headRecord = (group.records || [])[0] || null;
+  // 开战/大回合结算组保留「#记录号」前缀（与原来单块标题一致，便于对照战报记录）
+  if (group.kind === "start") return "#" + text(group.firstRecord) + "　开战结算　" + (group.records || []).length + " 项";
+  if (group.kind === "round") {
+    return "#" + text(group.firstRecord) + "　大回合 " + text(group.round) + " 结算　" + (group.records || []).length + " 项";
+  }
+  if (group.kind !== "turn") {
+    return headRecord ? recordHeadTitle(headRecord, names, nameOf) : "";
+  }
+  const steps = group.steps || [];
+  const first = steps[0] || null;
+  const pre = group.pre || [];
+  const parts = ["大回合 " + text(group.round),
+    teamLabel(group.team, names) + "第 " + text(group.playerRound) + " 个完整回合"];
+  if (group.regular) {
+    parts.push("（常规）");
+  } else if (pre.length) {
+    parts.push("（额外完整回合，前置：代表事件「" + formatBufferName(pre[0].executeBufferId, names) + "」）");
+  } else {
+    parts.push("（额外完整回合）");
+  }
+  if (first) {
+    const actor = first.unit ? (nameOf ? nameOf(first.unit) : ((names && names.unit_names && names.unit_names[first.unit]) || first.unit)) : null;
+    const targets = (first.attack && first.attack.targets) || [];
+    let summary = (actor ? actor : "—") + " " + skillTitle(first.skillId, names);
+    if (targets.length) summary += " → " + targets.length + " 目标";
+    if (steps.length > 1) summary += "，＋额外出手 " + (steps.length - 1) + " 次";
+    parts.push(summary);
+  }
+  const immune = groupImmuneCount(group);
+  if (immune > 0) parts.push("免疫 " + immune);
+  return parts.join("　");
 }
 
 // replay JSON → 诊断行。旧 JSON 没有 protocol_diagnostics 时返回空结果（不报错、不刷冗余行）。
@@ -907,6 +1086,14 @@ export function renderDiagnostics(container, built, options) {
     }
   } catch (_) {}
 
+  // 只看有免疫（规格 4.2；localStorage 键 aoqi-diag-only-immune）
+  let onlyImmune = false;
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) {
+      onlyImmune = localStorage.getItem("aoqi-diag-only-immune") === "true";
+    }
+  } catch (_) {}
+
   const nodes = [el("div", { class: "muted" }, built.label + "。" + built.note)];
   if (!built.available) {
     return fill(container, nodes);
@@ -945,6 +1132,20 @@ export function renderDiagnostics(container, built, options) {
     },
   });
 
+  const immuneCb = el("input", {
+    type: "checkbox",
+    checked: onlyImmune,
+    onchange: (e) => {
+      onlyImmune = e.target.checked;
+      try {
+        if (typeof localStorage !== "undefined" && localStorage) {
+          localStorage.setItem("aoqi-diag-only-immune", String(onlyImmune));
+        }
+      } catch (_) {}
+      drawList();
+    },
+  });
+
   const unitSelect = el("select", {
     class: "diag-unit-select",
     onchange: (e) => {
@@ -967,13 +1168,22 @@ export function renderDiagnostics(container, built, options) {
 
   const filterBar = el("div", { class: "diag-filter-bar" },
     el("label", {}, filterCb, " 隐藏纯特效/隐藏状态"),
+    el("label", {}, immuneCb, " 只看有免疫"),
     unitSelect,
+    el("button", { type: "button", class: "diag-fold-all", onclick: () => setAllOpen(true) }, "全部展开"),
+    el("button", { type: "button", class: "diag-fold-all", onclick: () => setAllOpen(false) }, "全部收起"),
     el("span", { class: "muted", style: "margin-left: 16px;" },
       "带诊断的记录 " + built.shown.length + " / " + built.records.length + "　" + built.dimensionsNote));
   nodes.push(filterBar);
 
   const listContainer = el("div", { class: "diag-list" });
   nodes.push(listContainer);
+
+  // 全部展开/收起：只切 details.open，不重绘（默认全部折叠，规格 4.2）
+  let groupDetails = [];
+  function setAllOpen(open) {
+    for (const node of groupDetails) node.open = open;
+  }
 
   const renderLine = (l) => {
     const badge = l.effect ? el("span", { class: "diag-badge" }, "〔特效〕") : null;
@@ -989,207 +1199,274 @@ export function renderDiagnostics(container, built, options) {
     return el("div", { class: "diag-line" }, l.text, badge);
   };
 
-  function drawList() {
-    let targetRecords = built.shown;
-    if (selectedUnit) {
-      targetRecords = targetRecords.filter((rec) => {
-        if (rec.unit === selectedUnit) return true;
-        if (rec.attack) {
-          if (rec.attack.actor === selectedUnit) return true;
-          if (Array.isArray(rec.attack.targets) && rec.attack.targets.some((t) => t.uid === selectedUnit)) return true;
-        }
-        for (const cs of rec.changesets || []) {
-          for (const ev of cs.events || []) {
-            if (ev.subject === selectedUnit) return true;
-          }
-        }
-        for (const ev of rec.unbatched || []) {
-          if (ev.subject === selectedUnit) return true;
-        }
-        for (const g of rec.displayBuffs || []) {
-          if (g.target_uid === selectedUnit) return true;
-          for (const it of g.items || []) {
-            if (it.target_uid === selectedUnit) return true;
-          }
-        }
-        return false;
-      });
+  // 分组：一条 = 一方的一个完整回合（规格 4.1）；缺 player_round 的旧数据每组 flat。
+  // 正常数据 records 是全部记录（分组不会因出手记录缺失而断开）；只给了 shown 的调用方就退回用 shown。
+  const groupedSource = (built.records && built.records.length) ? built.records : (built.shown || []);
+  const diagGroups = groupDiagnosticTurns(groupedSource);
+
+  // 单条记录里是否涉及某单位（口径与批 4 前一致，现有单块筛选整体平移到组筛选）
+  function recordHitsUnit(rec, uid) {
+    if (!uid) return true;
+    if (rec.unit === uid) return true;
+    if (rec.attack) {
+      if (rec.attack.actor === uid) return true;
+      if (Array.isArray(rec.attack.targets) && rec.attack.targets.some((t) => t.uid === uid)) return true;
+    }
+    for (const cs of rec.changesets || []) {
+      for (const ev of cs.events || []) {
+        if (ev.subject === uid) return true;
+      }
+    }
+    for (const ev of rec.unbatched || []) {
+      if (ev.subject === uid) return true;
+    }
+    for (const g of rec.displayBuffs || []) {
+      if (g.target_uid === uid) return true;
+      for (const it of g.items || []) {
+        if (it.target_uid === uid) return true;
+      }
+    }
+    return false;
+  }
+
+  function locateOf(record) {
+    if (typeof opt.locate !== "function") return { index: -1, mode: "none" };
+    const res = opt.locate(record);
+    if (typeof res === "object" && res !== null) return res;
+    if (typeof res === "number") return { index: res, mode: res >= 0 ? "exact" : "none" };
+    return { index: -1, mode: "none" };
+  }
+
+  // 结算后一行（规格 4.2）：出手者取 actor_final，目标取 targets[].final_hp；不写灵盾余额
+  function finalStateLine(group) {
+    const units = [];
+    const seen = new Set();
+    const add = (uid, hp, vigour) => {
+      if (!uid || seen.has(uid)) return;
+      if (hp === null || hp === undefined || typeof hp !== "number") return;
+      seen.add(uid);
+      units.push({ uid, hp, vigour: typeof vigour === "number" ? vigour : null });
+    };
+    for (const rec of group.steps || []) {
+      const att = rec.attack;
+      if (!att) continue;
+      const actorFinal = att.actor_final || {};
+      add(att.actor, actorFinal.hp, actorFinal.vigour);
+      for (const t of att.targets || []) add(t.uid, t.final_hp, null);
+    }
+    if (!units.length) return null;
+    return "结算后：" + units.map((u) => {
+      const dead = u.hp === 0 ? "〔阵亡〕" : "";
+      const vig = u.vigour === null ? "" : "　气势 " + u.vigour;
+      return unitLabel(u.uid, names, nameOf) + " 生命 " + u.hp + dead + vig;
+    }).join("；");
+  }
+
+  // 单条记录的诊断内容（批次行 → 攻击结算 → 状态汇总 → 判定维度/身份变化 → 引擎预测状态）
+  function buildRecordBody(rec) {
+    const children = [];
+    const cLines = changesetLines(rec, names, nameOf);
+    const visibleCLines = hideEffects ? cLines.filter((l) => !l.effect && !l.hidden) : cLines;
+    const preLines = visibleCLines.filter((l) => l.phase === "结算前");
+    const postLines = visibleCLines.filter((l) => l.phase !== "结算前");
+    children.push(...preLines.map(renderLine));
+
+    const aLines = attackLines(rec, names, nameOf, selectedUnit);
+    for (const al of aLines) {
+      let cls = "diag-line diag-attack-line";
+      if (al.kind === "attack") cls += " diag-attack-head";
+      else if (al.kind === "target") cls += " diag-attack-target";
+      else if (al.kind === "seg") cls += " diag-attack-seg";
+      else if (al.kind === "counter") cls += " diag-attack-target";
+      else if (al.kind === "bystander") cls += " diag-attack-bystander";
+      children.push(el("div", { class: cls }, al.text));
     }
 
-    const listNodes = [];
-    for (const rec of targetRecords) {
-      let loc = { index: -1, mode: "none" };
-      if (typeof opt.locate === "function") {
-        const res = opt.locate(rec.record);
-        if (typeof res === "object" && res !== null) {
-          loc = res;
-        } else if (typeof res === "number") {
-          loc = { index: res, mode: res >= 0 ? "exact" : "none" };
-        }
+    const sLines = statusSummaryLines(rec, names, nameOf, hideEffects);
+    for (const sl of sLines) {
+      if (sl.kind === "empty") {
+        children.push(el("div", { class: "diag-line diag-status-summary muted" }, sl.text));
+        continue;
       }
-
-      let headTitle = "#" + text(rec.record) + "　";
-      const isRep = rec.kind === "representer_event" || (!rec.unit && rec.team !== null && rec.team !== undefined) || rec.unit === (rec.team + ":None");
-      if (isRep) {
-        const epbiName = formatBufferName(rec.executeBufferId, names);
-        headTitle += teamLabel(text(rec.team), names) + " · 代表事件「" + epbiName + "」（" + text(rec.executeBufferId) + "）";
-      } else {
-        const side = unitSide(rec.unit, names);
-        const uName = text(nameOf(rec.unit));
-        headTitle += side ? side + "「" + uName + "」" : uName;
-        if (rec.skillId !== null && rec.skillId !== undefined) {
-          const sName = skillNames[String(rec.skillId)];
-          headTitle += sName ? "　技能「" + sName + "」（" + rec.skillId + "）" : "　技能 " + text(rec.skillId);
+      if (!sl.entries || !sl.entries.length) {
+        if (sl.text.includes("[推断] ")) {
+          const parts = sl.text.split("[推断] ");
+          children.push(el("div", { class: "diag-line diag-status-summary" },
+            parts[0],
+            el("span", { class: "diag-inferred", title: "战报不记录给予者，按本条记录的出手者推断" }, "[推断]"),
+            " ",
+            parts.slice(1).join("[推断] ")));
+        } else {
+          children.push(el("div", { class: "diag-line diag-status-summary" }, sl.text));
         }
+        continue;
       }
-      if (loc.mode === "deferred") {
-        headTitle += "（在回合末执行）";
-      } else if (loc.mode === "nearest") {
-        headTitle += "（无引擎日志，就近定位）";
-      } else if (loc.mode === "none") {
-        headTitle += "　未定位";
-      }
+      const rowChildren = [];
+      const prefixText = sl.text.startsWith("状态：") ? "状态：" + (sl.kind === "gain" ? "获得" : (sl.kind === "clear" ? "清除" : "数值")) + " —— "
+        : "      " + (sl.kind === "gain" ? "获得" : (sl.kind === "clear" ? "清除" : "数值")) + " —— ";
+      rowChildren.push(prefixText);
 
-      // 1. Changesets (结算前)
-      const cLines = changesetLines(rec, names, nameOf);
-      const visibleCLines = hideEffects ? cLines.filter((l) => !l.effect && !l.hidden) : cLines;
-      const preLines = visibleCLines.filter((l) => l.phase === "结算前");
-      const postLines = visibleCLines.filter((l) => l.phase !== "结算前");
-
-      const preElements = preLines.map(renderLine);
-      const postElements = postLines.map(renderLine);
-
-      // 2. Attack lines
-      const aLines = attackLines(rec, names, nameOf, selectedUnit);
-      const attackElements = aLines.map((al) => {
-        let cls = "diag-line diag-attack-line";
-        if (al.kind === "attack") cls += " diag-attack-head";
-        else if (al.kind === "target") cls += " diag-attack-target";
-        else if (al.kind === "seg") cls += " diag-attack-seg";
-        else if (al.kind === "counter") cls += " diag-attack-target";
-        else if (al.kind === "bystander") cls += " diag-attack-bystander";
-        return el("div", { class: cls }, al.text);
-      });
-
-      // 3. Status summary lines
-      const sLines = statusSummaryLines(rec, names, nameOf, hideEffects);
-      const summaryElements = sLines.map((sl) => {
-        if (sl.kind === "empty") {
-          return el("div", { class: "diag-line diag-status-summary muted" }, sl.text);
-        }
-        if (!sl.entries || !sl.entries.length) {
-          if (sl.text.includes("[推断] ")) {
-            const parts = sl.text.split("[推断] ");
-            return el("div", { class: "diag-line diag-status-summary" },
-              parts[0],
+      if (sl.kind === "gain" || sl.kind === "clear") {
+        sl.entries.forEach((ent, eIdx) => {
+          if (eIdx > 0) rowChildren.push("；");
+          if (ent.inferred) {
+            rowChildren.push(
               el("span", { class: "diag-inferred", title: "战报不记录给予者，按本条记录的出手者推断" }, "[推断]"),
-              " ",
-              parts.slice(1).join("[推断] "));
+              " " + ent.giver + " → "
+            );
           }
-          return el("div", { class: "diag-line diag-status-summary" }, sl.text);
-        }
-        const rowChildren = [];
-        const prefixText = sl.text.startsWith("状态：") ? "状态：" + (sl.kind === "gain" ? "获得" : (sl.kind === "clear" ? "清除" : "数值")) + " —— "
-          : "      " + (sl.kind === "gain" ? "获得" : (sl.kind === "clear" ? "清除" : "数值")) + " —— ";
-        rowChildren.push(prefixText);
+          rowChildren.push(ent.target);
+          ent.buffs.forEach((b, bIdx) => {
+            if (bIdx > 0) rowChildren.push("、");
+            const titleParts = [];
+            if (b.info && b.info.effect) titleParts.push(String(b.info.effect).trim());
+            if (b.info && b.info.desc) titleParts.push(String(b.info.desc).trim());
+            const bTitle = titleParts.length ? titleParts.join("\n") : null;
+            const nameEl = el("span", { title: bTitle || undefined }, "「" + b.name + "」");
+            rowChildren.push(nameEl);
+            if (b.effect) rowChildren.push(el("span", { class: "diag-badge" }, "〔特效〕"));
+          });
+        });
+      } else if (sl.kind === "value") {
+        sl.entries.forEach((ent, eIdx) => {
+          if (eIdx > 0) rowChildren.push("；");
+          rowChildren.push(ent.target + ent.type + " " + ent.value);
+          if (ent.buff_name) {
+            const titleParts = [];
+            if (ent.info && ent.info.effect) titleParts.push(String(ent.info.effect).trim());
+            if (ent.info && ent.info.desc) titleParts.push(String(ent.info.desc).trim());
+            const bTitle = titleParts.length ? titleParts.join("\n") : null;
+            rowChildren.push("（来源状态", el("span", { title: bTitle || undefined }, "「" + ent.buff_name + "」"), "）");
+          }
+        });
+      }
+      children.push(el("div", { class: "diag-line diag-status-summary" }, ...rowChildren));
+    }
 
-        if (sl.kind === "gain" || sl.kind === "clear") {
-          sl.entries.forEach((ent, eIdx) => {
-            if (eIdx > 0) rowChildren.push("；");
-            if (ent.inferred) {
-              rowChildren.push(
-                el("span", { class: "diag-inferred", title: "战报不记录给予者，按本条记录的出手者推断" }, "[推断]"),
-                " " + ent.giver + " → "
-              );
-            }
-            rowChildren.push(ent.target);
-            ent.buffs.forEach((b, bIdx) => {
-              if (bIdx > 0) rowChildren.push("、");
-              const titleParts = [];
-              if (b.info && b.info.effect) titleParts.push(String(b.info.effect).trim());
-              if (b.info && b.info.desc) titleParts.push(String(b.info.desc).trim());
-              const bTitle = titleParts.length ? titleParts.join("\n") : null;
-              const nameEl = el("span", { title: bTitle || undefined }, "「" + b.name + "」");
-              rowChildren.push(nameEl);
-              if (b.effect) rowChildren.push(el("span", { class: "diag-badge" }, "〔特效〕"));
+    children.push(...postLines.map(renderLine));
+
+    for (const item of rec.items) {
+      children.push(el("div", { class: "diag-line" },
+        el("span", { class: "muted" }, item.label + "："), item.value));
+    }
+
+    // 引擎预测的状态变化（仍是底部折叠，localStorage 键不变）
+    if (Array.isArray(opt.log)) {
+      const engEvents = opt.log.filter((e) =>
+        e && e.record === rec.record && (e.type === "状态" || e.type === "状态结束"));
+      if (engEvents.length > 0) {
+        let openEngine = false;
+        try {
+          if (typeof localStorage !== "undefined" && localStorage) {
+            openEngine = localStorage.getItem("aoqi-diag-engine-status") === "true";
+          }
+        } catch (_) {}
+        const detailsEl = el("details", {
+          class: "diag-engine-status",
+          ontoggle: (e) => {
+            try {
+              if (typeof localStorage !== "undefined" && localStorage) {
+                localStorage.setItem("aoqi-diag-engine-status", String(e.target.open));
+              }
+            } catch (_) {}
+          },
+        });
+        if (openEngine) detailsEl.open = true;
+        detailsEl.append(
+          el("summary", {}, "引擎预测的状态变化（" + engEvents.length + " 项，不是战报观察）")
+        );
+        for (const ev of engEvents) {
+          const uName = unitLabel(ev.unit, names, nameOf);
+          let verb = "获得";
+          if (ev.type === "状态结束" || ev.outcome === "removed") verb = "失去";
+          else if (ev.outcome === "immune") verb = "免疫（未获得）";
+          let srcStr = "";
+          if (ev.source) srcStr = "（来源：" + ev.source + "）";
+          else if (ev.by) srcStr = "（来源：" + ev.by + "）";
+          const lineText = uName + verb + "「" + (ev.name || "未知状态") + "」" + srcStr;
+          detailsEl.append(el("div", { class: "diag-engine-line" }, lineText));
+        }
+        children.push(detailsEl);
+      }
+    }
+    return children;
+  }
+
+  // 单条记录的表头文字（flat 组标题与步骤小标题都用同一个函数）
+  function recordHeadTitleOf(rec) {
+    return recordHeadTitle(rec, names, nameOf);
+  }
+
+  function locateSuffix(loc) {
+    if (loc.mode === "deferred") return "（在回合末执行）";
+    if (loc.mode === "nearest") return "（无引擎日志，就近定位）";
+    if (loc.mode === "none") return "　未定位";
+    return "";
+  }
+
+  // 分组是否显示：组内任一条记录涉及该单位；「只看有免疫」按组内免疫数筛
+  function groupVisible(group) {
+    const records = group.records || [];
+    if (selectedUnit && !records.some((rec) => recordHitsUnit(rec, selectedUnit))) return false;
+    if (onlyImmune && groupImmuneCount(group) <= 0) return false;
+    return true;
+  }
+
+  function drawList() {
+    const listNodes = [];
+    groupDetails = [];
+    for (const group of diagGroups) {
+      if (!groupVisible(group)) continue;
+      const loc = locateOf(group.lastRecord);
+      const title = turnTitle(group, names, nameOf) + locateSuffix(loc);
+      const summary = el("summary", { class: "diag-head" },
+        el("span", { class: "diag-title" }, title),
+        el("span", { class: "muted diag-records" }, "　#" + text(group.firstRecord) + "～#" + text(group.lastRecord)));
+      const body = el("div", { class: "diag-body" });
+      const mark = el("span", { class: "diag-mark" }, "▶");
+      const details = el("details", { class: "diag-group", ontoggle: () => fill(mark, details.open ? "▼" : "▶") },
+        summary, body);
+      groupDetails.push(details);
+
+      if (group.kind === "flat") {
+        // 旧数据：每条一个块，标题就是原来的记录头（不再重复一行）
+        fill(body, ...buildRecordBody(group.records[0]));
+      } else {
+        if (group.kind === "turn" && (group.pre || []).length) {
+          body.append(el("div", { class: "diag-subhead" }, "完整回合开始前"));
+          for (const rec of group.pre) {
+            body.append(el("div", { class: "diag-subhead diag-pre-head" }, recordHeadTitleOf(rec)));
+            body.append(...buildRecordBody(rec));
+          }
+        }
+        const steps = group.steps || [];
+        steps.forEach((rec, idx) => {
+          const stepTitle = (idx + 1) + ". " + recordHeadTitleOf(rec).replace(/^#[^　]*　/, "");
+          const stepNode = el("div", { class: "diag-subhead diag-step" }, stepTitle);
+          if (typeof opt.onSelect === "function") {
+            stepNode.addEventListener("click", (ev) => {
+              if (ev && ev.stopPropagation) ev.stopPropagation();
+              opt.onSelect(rec, locateOf(rec.record));
             });
-          });
-        } else if (sl.kind === "value") {
-          sl.entries.forEach((ent, eIdx) => {
-            if (eIdx > 0) rowChildren.push("；");
-            rowChildren.push(ent.target + ent.type + " " + ent.value);
-            if (ent.buff_name) {
-              const titleParts = [];
-              if (ent.info && ent.info.effect) titleParts.push(String(ent.info.effect).trim());
-              if (ent.info && ent.info.desc) titleParts.push(String(ent.info.desc).trim());
-              const bTitle = titleParts.length ? titleParts.join("\n") : null;
-              rowChildren.push("（来源状态", el("span", { title: bTitle || undefined }, "「" + ent.buff_name + "」"), "）");
-            }
-          });
-        }
-        return el("div", { class: "diag-line diag-status-summary" }, ...rowChildren);
-      });
-
-      // 4. Items (dimensions, identities)
-      const itemElements = rec.items.map((item) =>
-        el("div", { class: "diag-line" },
-          el("span", { class: "muted" }, item.label + "："), item.value));
-
-      // 5. Engine predicted status
-      let engineDetails = null;
-      if (Array.isArray(opt.log)) {
-        const engEvents = opt.log.filter((e) =>
-          e && e.record === rec.record && (e.type === "状态" || e.type === "状态结束"));
-        if (engEvents.length > 0) {
-          let openEngine = false;
-          try {
-            if (typeof localStorage !== "undefined" && localStorage) {
-              openEngine = localStorage.getItem("aoqi-diag-engine-status") === "true";
-            }
-          } catch (_) {}
-          const detailsEl = el("details", {
-            class: "diag-engine-status",
-            ontoggle: (e) => {
-              try {
-                if (typeof localStorage !== "undefined" && localStorage) {
-                  localStorage.setItem("aoqi-diag-engine-status", String(e.target.open));
-                }
-              } catch (_) {}
-            },
-          });
-          if (openEngine) detailsEl.open = true;
-          detailsEl.append(
-            el("summary", {}, "引擎预测的状态变化（" + engEvents.length + " 项，不是战报观察）")
-          );
-          for (const ev of engEvents) {
-            const uName = unitLabel(ev.unit, names, nameOf);
-            let verb = "获得";
-            if (ev.type === "状态结束" || ev.outcome === "removed") verb = "失去";
-            else if (ev.outcome === "immune") verb = "免疫（未获得）";
-            let srcStr = "";
-            if (ev.source) srcStr = "（来源：" + ev.source + "）";
-            else if (ev.by) srcStr = "（来源：" + ev.by + "）";
-            const lineText = uName + verb + "「" + (ev.name || "未知状态") + "」" + srcStr;
-            detailsEl.append(el("div", { class: "diag-engine-line" }, lineText));
           }
-          engineDetails = detailsEl;
+          body.append(stepNode, ...buildRecordBody(rec));
+        });
+        if (group.kind !== "turn") {
+          // start / round 组：直接列并入的代表事件块
+          for (const rec of group.pre) {
+            body.append(el("div", { class: "diag-subhead diag-pre-head" }, recordHeadTitleOf(rec)),
+              ...buildRecordBody(rec));
+          }
         }
+        const finalLine = finalStateLine(group);
+        if (finalLine) body.append(el("div", { class: "diag-final" }, finalLine));
       }
 
-      const cardChildren = [
-        el("div", { class: "diag-head" }, headTitle),
-        ...preElements,
-        ...attackElements,
-        ...summaryElements,
-        ...postElements,
-        ...itemElements,
-      ];
-      if (engineDetails) cardChildren.push(engineDetails);
-
+      const children = [details];
       listNodes.push(el("div", {
         class: "diag" + (loc.index >= 0 ? "" : " unlocated"),
-        onclick: opt.onSelect ? () => opt.onSelect(rec, loc) : null,
-      }, ...cardChildren));
+        onclick: opt.onSelect ? () => opt.onSelect(group.records[group.records.length - 1], loc) : null,
+      }, mark, ...children));
     }
     fill(listContainer, listNodes);
   }
