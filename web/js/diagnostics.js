@@ -114,18 +114,32 @@ export function formatBufferName(buffId, names) {
   return info.name || ("状态 " + buffId);
 }
 
+// 队伍号 → 「左阵（队伍 0）」：试用回放按 team_sides（随「交换左右」）标左右阵；没有对应信息时照写「队伍 N」
+export function teamLabel(team, names) {
+  const sides = names && names.team_sides;
+  const side = sides && team !== null && team !== undefined ? sides[String(team)] : null;
+  return side ? side + "（队伍 " + team + "）" : "队伍 " + team;
+}
+
+// 后端主体文字里开头的「队伍 N」（玩家层、来源队伍）换成 teamLabel
+export function relabelTeams(value, names) {
+  if (typeof value !== "string") return value;
+  const m = /^队伍 (-?\d+)(.*)$/.exec(value);
+  return m ? teamLabel(m[1], names) + m[2] : value;
+}
+
 export function changesetLines(rec, names, nameOf) {
   const bNames = (names && names.buffer_names) || {};
   const resolveTarget = (subj) => {
     if (!subj) return "未确认";
     if (typeof subj === "string" && subj.startsWith("队伍 ")) {
-      return subj;
+      return relabelTeams(subj, names);
     }
     return nameOf ? nameOf(subj) : subj;
   };
   const targetPrefix = (subj) => {
     const t = resolveTarget(subj);
-    if (typeof t === "string" && t.startsWith("队伍 ")) {
+    if (typeof subj === "string" && subj.startsWith("队伍 ")) {
       return t + " ";
     }
     return "「" + t + "」";
@@ -261,7 +275,7 @@ export function normalizeRecord(entry, names) {
       "，命中 " + ((c.ishit && c.ishit.true) || 0) + "/" + ds.total +
       "，免疫 " + ((c.isIm && c.isIm.true) || 0) + "/" + ds.total;
     if (Array.isArray(ds.outliers) && ds.outliers.length > 0) {
-      const outStrs = ds.outliers.map((o) => text(o.uid) + "（" + outlierText(o) + "）");
+      const outStrs = ds.outliers.map((o) => text(relabelTeams(o.uid, names)) + "（" + outlierText(o) + "）");
       dimText += "；离群：" + outStrs.join("、") + (ds.outliers_more ? " 等 " + ds.outliers_more + " 位" : "");
     }
     items.push({ label: "判定维度汇总", value: dimText });
@@ -300,6 +314,7 @@ export function buildDiagnostics(data) {
     buffer_names: (data && data.buffer_names) || {},
     race_names: (data && data.race_names) || {},
     skill_names: (data && data.skill_names) || {},
+    team_sides: (data && data.team_sides) || null,
   };
   const raw = source && Array.isArray(source.records) ? source.records : [];
   const records = raw.filter((r) => r && typeof r === "object").map((r) => normalizeRecord(r, names));
@@ -339,7 +354,7 @@ export function diagnosticDetail(rec, located, names = null) {
     "记录": rec.record,
     "path": rec.path || "—",
     "单位": rec.unit || "未定位",
-    "队伍": rec.team != null ? rec.team : "—",
+    "队伍": rec.team != null ? teamLabel(rec.team, n) : "—",
     "代表事件 buffId": rec.executeBufferId != null ? getBufName(rec.executeBufferId) : "—",
     "技能号": rec.skillId != null ? rec.skillId : "—",
     "ses 原值": rec.executeCode != null ? rec.executeCode : "—",
@@ -353,7 +368,7 @@ export function diagnosticDetail(rec, located, names = null) {
         const key = "批次 " + cs.changeset + "（" + cs.phase + "）-" + (idx + 1);
         const info = ev.buff_id != null ? bNames[String(ev.buff_id)] : null;
         const src = info && info.name_source ? " [来源: " + info.name_source + "]" : "";
-        out[key] = text(ev.path) + "：" + (ev.type || "") + " " + text(ev.subject) +
+        out[key] = text(ev.path) + "：" + (ev.type || "") + " " + text(relabelTeams(ev.subject, n)) +
           (ev.buff_id != null ? " buffId=" + ev.buff_id + "（" + getBufName(ev.buff_id) + "）" + src : "") +
           (ev.value != null ? " 数值=" + ev.value : "") +
           (ev.raw ? " 原值=" + text(ev.raw) : "");
@@ -363,7 +378,7 @@ export function diagnosticDetail(rec, located, names = null) {
       const key = "无批次-" + (idx + 1);
       const info = ev.buff_id != null ? bNames[String(ev.buff_id)] : null;
       const src = info && info.name_source ? " [来源: " + info.name_source + "]" : "";
-      out[key] = text(ev.path) + "：" + (ev.type || "") + " " + text(ev.subject) +
+      out[key] = text(ev.path) + "：" + (ev.type || "") + " " + text(relabelTeams(ev.subject, n)) +
         (ev.buff_id != null ? " buffId=" + ev.buff_id + "（" + getBufName(ev.buff_id) + "）" + src : "") +
         (ev.value != null ? " 数值=" + ev.value : "") +
         (ev.raw ? " 原值=" + text(ev.raw) : "");
@@ -445,7 +460,7 @@ export function renderDiagnostics(container, built, options) {
       const isRep = rec.kind === "representer_event" || (!rec.unit && rec.team !== null && rec.team !== undefined) || rec.unit === (rec.team + ":None");
       if (isRep) {
         const epbiName = formatBufferName(rec.executeBufferId, names);
-        headTitle += "队伍 " + text(rec.team) + " · 代表事件「" + epbiName + "」（" + text(rec.executeBufferId) + "）";
+        headTitle += teamLabel(text(rec.team), names) + " · 代表事件「" + epbiName + "」（" + text(rec.executeBufferId) + "）";
       } else {
         headTitle += text(nameOf(rec.unit));
         if (rec.skillId !== null && rec.skillId !== undefined) {

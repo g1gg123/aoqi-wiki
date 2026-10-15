@@ -369,6 +369,14 @@ async function main() {
     check("截图#1 批次 2 特效状态翻译", textContent.includes("批次 2 · 结算后") && textContent.includes("出现状态「召唤通用显示buff（动画是空白帧）」") && textContent.includes("〔特效〕"));
     check("截图#1 批次 3 玩家层清除翻译", textContent.includes("批次 3 · 结算后") && textContent.includes("队伍 1 玩家层 清除状态「通用-回合开始前召唤契约兽」"));
     check("判定维度汇总文字", textContent.includes("作用对象 9 位：受击 9/9，命中 9/9，免疫 0/9"));
+    // 试用回放：team_sides 把队伍号标成左右阵（交换左右时相反）
+    for (const [sides, want] of [[{ "0": "左阵", "1": "右阵" }, "右阵（队伍 1）"], [{ "0": "右阵", "1": "左阵" }, "左阵（队伍 1）"]]) {
+      const box = new StubElement("div");
+      diag.renderDiagnostics(box, diag.buildDiagnostics(Object.assign({}, dataWithNames, { team_sides: sides })),
+        { nameOf: (uid) => nameMap[uid] || uid });
+      check("左右阵标注 " + want, box.textContent.includes(want + " · 代表事件「通用-回合开始前召唤契约兽」")
+        && box.textContent.includes(want + " 玩家层 清除状态"));
+    }
     check("列表行不含 $/br/ 路径串", !testBox.querySelector(".diag-head").textContent.includes("$/br/") && !testBox.querySelector(".diag-line").textContent.includes("$/br/"));
     check("列表行不含原始三段串 0_200047_3", !textContent.includes("0_200047_3"));
 

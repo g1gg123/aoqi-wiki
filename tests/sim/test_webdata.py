@@ -163,6 +163,19 @@ def test_load_replay_units_relative_input(root):
     assert r["checks"] == []
 
 
+def test_load_replay_team_sides_follow_trial_swap(root):
+    # 试用回放输入带 sources.trial_replay：队伍号 → 左右阵，交换左右时相反；其他重放不给
+    for name, swap, want in [("s0", False, {"0": "左阵", "1": "右阵"}),
+                             ("s1", True, {"0": "右阵", "1": "左阵"})]:
+        write_json(os.path.join(root, "sim", "inputs", name + ".json"),
+                   {"units": [UNIT], "sources": {"trial_replay": {"swap": swap}}})
+        make_replay(os.path.join(root, "sim", name), [], input="../inputs/%s.json" % name)
+        assert webdata.load_replay(root, os.path.join(root, "sim", name), root)["team_sides"] == want
+    write_json(os.path.join(root, "sim", "inputs", "plain.json"), {"units": [UNIT]})
+    make_replay(os.path.join(root, "sim", "plain"), [], input="../inputs/plain.json")
+    assert "team_sides" not in webdata.load_replay(root, os.path.join(root, "sim", "plain"), root)
+
+
 def test_load_replay_units_absolute_input_inside_root(root):
     path = os.path.join(root, "sim", "inputs", "b.json")
     write_json(path, {"units": [UNIT]})
