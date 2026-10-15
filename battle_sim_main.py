@@ -95,6 +95,8 @@ def log_text(result, inp):
              "胜方：%s；原因：%s；大回合：%s" % (result["winner"], result["reason"], result["rounds"]),
              "不支持的机制：%d 处" % len(result["unsupported"])]
     for e in result["log"]:
+        if e.get("type") in ("完整回合开始", "完整回合结束", "出手结束"):
+            continue
         head = "#%d 大回合%s 本方回合%s %s" % (e["seq"], e["round"], e["turn"], e["type"])
         if e["type"] == "出手":
             lines.append("%s %s 技能 %s（%s，气势 %s）" % (head, n(e["actor"]), e["skill_id"], e["kind"], e["vigour"]))
@@ -324,7 +326,14 @@ def cmd_run(a):
     if a.seed is not None:
         inp.setdefault("scene", {})["seed"] = a.seed
     result = Engine(inp, load_dir(a.plugins)).run()
-    _write(Path(a.out), {"sim-result.json": _dump(result), "sim-log.txt": log_text(result, inp)})
+    files = {"sim-result.json": _dump(result), "sim-log.txt": log_text(result, inp)}
+    if getattr(a, "records", False):
+        from aoqi_sim.sim_records import build_records, records_text
+        built = build_records(inp, result)
+        files["records.json"] = _dump(built)
+        names = {u["uid"]: u.get("name") for u in inp.get("units", [])}
+        files["records.txt"] = records_text(built, names)
+    _write(Path(a.out), files)
     print("模拟完成：胜方 %s（%s），不支持的机制 %d 处，结果在 %s" % (
         result["winner"], result["reason"], len(result["unsupported"]), a.out))
     return 0
@@ -494,6 +503,7 @@ def main(argv=None):
         s.add_argument("--out", required=True)
         if name == "run":
             s.add_argument("--seed", type=int)
+            s.add_argument("--records", action="store_true", help="额外写出战斗记录 records.json 与 records.txt")
         else:
             s.add_argument("--inspection", required=True)
             s.add_argument("--battle", type=int, default=1)

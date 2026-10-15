@@ -365,3 +365,56 @@ def test_group_of_filters_empty_groups_and_converts_ids(monkeypatch):
     monkeypatch.setattr(app, "fetch_all", fetch)
     monkeypatch.setattr(app, "load_sources", sources)
     assert app._group_of("合成缓存路径") == {6986: 6984, 7433: 6984}
+
+
+def test_run_records_writes_two_files(tmp_path):
+    u0 = make_unit(0, 1, 0, hp=1000, pa=100, speed=200)
+    u1 = make_unit(1, 2, 0, hp=1000, pa=100, speed=100)
+    inp_path = write(tmp_path / "in.json", make_input([u0, u1], max_rounds=1))
+    out_dir = tmp_path / "out"
+    assert app.main(["run", "--input", inp_path, "--records", "--out", str(out_dir)]) == 0
+    rec_json = json.loads((out_dir / "records.json").read_text(encoding="utf-8"))
+    rec_txt = (out_dir / "records.txt").read_text(encoding="utf-8")
+    assert isinstance(rec_json.get("records"), list) and len(rec_json["records"]) > 0
+    assert "kind" in rec_json["records"][0]
+    assert len(rec_txt) > 0
+
+
+def test_run_without_records_writes_only_two_files(tmp_path):
+    u0 = make_unit(0, 1, 0, hp=1000, pa=100, speed=200)
+    u1 = make_unit(1, 2, 0, hp=1000, pa=100, speed=100)
+    inp_path = write(tmp_path / "in.json", make_input([u0, u1], max_rounds=1))
+    out_dir = tmp_path / "out"
+    assert app.main(["run", "--input", inp_path, "--out", str(out_dir)]) == 0
+    assert (out_dir / "sim-result.json").exists()
+    assert (out_dir / "sim-log.txt").exists()
+    assert not (out_dir / "records.json").exists()
+    assert not (out_dir / "records.txt").exists()
+
+
+def test_log_text_ignores_new_event_types():
+    u0 = make_unit(0, 1, 0)
+    u1 = make_unit(1, 2, 0)
+    inp = make_input([u0, u1])
+    res_clean = {
+        "winner": 0, "reason": "全灭", "rounds": 1, "unsupported": [], "warnings": [],
+        "log": [
+            {"seq": 1, "round": 1, "turn": 1, "type": "出手", "actor": "0:1", "skill_id": 101, "kind": "普攻", "vigour": 0},
+            {"seq": 2, "round": 1, "turn": 1, "type": "伤害", "actor": "0:1", "target": "1:2", "value": 100, "critical": False, "block": False, "hp_after": 900, "notes": []},
+        ]
+    }
+    res_with_new = {
+        "winner": 0, "reason": "全灭", "rounds": 1, "unsupported": [], "warnings": [],
+        "log": [
+            {"seq": 0, "round": 1, "turn": 1, "type": "完整回合开始", "team": 0, "team_turn": 1},
+            {"seq": 1, "round": 1, "turn": 1, "type": "出手", "actor": "0:1", "skill_id": 101, "kind": "普攻", "vigour": 0},
+            {"seq": 2, "round": 1, "turn": 1, "type": "伤害", "actor": "0:1", "target": "1:2", "value": 100, "critical": False, "block": False, "hp_after": 900, "notes": []},
+            {"seq": 3, "round": 1, "turn": 1, "type": "出手结束", "actor": "0:1", "skill_id": 101},
+            {"seq": 4, "round": 1, "turn": 1, "type": "完整回合结束", "team": 0, "team_turn": 1},
+        ]
+    }
+    txt_clean = app.log_text(res_clean, inp)
+    txt_new = app.log_text(res_with_new, inp)
+    assert len(txt_clean.splitlines()) == len(txt_new.splitlines())
+    assert txt_clean == txt_new
+

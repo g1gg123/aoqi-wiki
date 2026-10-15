@@ -671,3 +671,33 @@ def test_immune_event_fields_for_status_immunity():
     assert action_immune[0]["what"] == "无法行动"
 
 
+def test_compare_sim_actions_ignore_new_types():
+    """compare._sim_actions(log) 在插入三个新事件类型前后结果相同。"""
+    from aoqi_sim.compare import _sim_actions
+
+    log_clean = [
+        {"seq": 1, "type": "出手", "actor": "0:1", "skill_id": 101},
+        {"seq": 2, "type": "伤害", "actor": "0:1", "target": "1:2", "source": "技能 101", "value": 500},
+        {"seq": 3, "type": "出手", "actor": "1:2", "skill_id": 201},
+        {"seq": 4, "type": "伤害", "actor": "1:2", "target": "0:1", "source": "技能 201", "value": 300},
+        {"seq": 5, "type": "战斗结束", "winner": 0},
+    ]
+    log_with_new = [
+        {"seq": 0, "type": "完整回合开始", "team": 0, "team_turn": 1},
+        {"seq": 1, "type": "出手", "actor": "0:1", "skill_id": 101},
+        {"seq": 2, "type": "伤害", "actor": "0:1", "target": "1:2", "source": "技能 101", "value": 500},
+        {"seq": 2.5, "type": "出手结束", "actor": "0:1", "skill_id": 101},
+        {"seq": 2.8, "type": "完整回合结束", "team": 0, "team_turn": 1},
+        {"seq": 2.9, "type": "完整回合开始", "team": 1, "team_turn": 1},
+        {"seq": 3, "type": "出手", "actor": "1:2", "skill_id": 201},
+        {"seq": 4, "type": "伤害", "actor": "1:2", "target": "0:1", "source": "技能 201", "value": 300},
+        {"seq": 4.5, "type": "出手结束", "actor": "1:2", "skill_id": 201},
+        {"seq": 4.8, "type": "完整回合结束", "team": 1, "team_turn": 1},
+        {"seq": 5, "type": "战斗结束", "winner": 0},
+    ]
+    actions_clean = _sim_actions(log_clean)
+    actions_with_new = _sim_actions(log_with_new)
+    assert actions_clean == actions_with_new
+
+
+

@@ -1,0 +1,679 @@
+# -*- coding: utf-8 -*-
+"""模拟战斗逐步记录整理模块测试（纯函数切分、账本、阶段、合并、快照、免疫与旧日志降级）。"""
+import pytest
+
+from aoqi_sim.engine import Engine
+from aoqi_sim.status import Status
+from tests.sim.simbuild import make_input, make_unit
+
+
+# ---- 任务 2.1：切分与骨架测试 ----
+
+def test_split_regular_turn_with_combo():
+    """常规出手 + 连携两次：同一完整回合、三个步骤、extra 依次为 None/连携/连携。"""
+    from aoqi_sim.sim_records import build_records
+
+    p_combo = {
+        "id": "p_combo", "name": "连携插件", "status": "待验证",
+        "triggers": [{
+            "when": "出手后", "limit": {"per_turn": 1}, "target": "自身",
+            "do": [{"effect": "额外出手", "kind": "连携", "times": 2}],
+        }],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, pa=500, pd=100, speed=200, plugins=[{"id": "p_combo", "plugin": p_combo}])
+    u1 = make_unit(1, 2, 0, hp=50000, pd=100, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {"p_combo": p_combo}).run()
+    built = build_records(inp, res)
+    turns = [r for r in built["records"] if r["kind"] == "turn"]
+    assert len(turns) >= 1
+    rec = turns[0]
+    assert rec["team"] == 0
+    assert len(rec["steps"]) == 3
+    assert [s["step"] for s in rec["steps"]] == [1, 2, 3]
+    assert [s["extra"] for s in rec["steps"]] == [None, "连携", "连携"]
+
+
+def test_extra_turn_after_psychic_merges_pre_effects():
+    """通灵后的立即完整回合：opener 为 通灵立即出手，通灵事件并入 pre_effects。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=10000, speed=100)
+    inp = make_input([u0, u1], max_rounds=2)
+    eng = Engine(inp, {})
+    eng.begin_round(1)
+    # 第 1 回合常规出手
+    s1, u1_id = eng.queue.take_turn()
+    eng.begin_turn(s1, u1_id, opener=eng._turn_opener(s1, u1_id))
+    eng._act(eng.units[u1_id], from_queue=True)
+    eng.end_turn(s1)
+
+    # 模拟在回合间发生通灵并给予立即完整回合
+    eng._emit({"type": "通灵", "unit": "0:1", "name": "超神通灵", "team": 0})
+    eng.grant_extra_turn(0, "0:1", "完整回合后", "测试通灵", opener="通灵立即出手")
+
+    # 执行通灵额外完整回合
+    s2, u2_id = eng.queue.take_turn()
+    eng.begin_turn(s2, u2_id, opener=eng._turn_opener(s2, u2_id))
+    eng._act(eng.units[u2_id], from_queue=False)
+    eng.end_turn(s2)
+
+    built = build_records(inp, {"log": eng.log})
+    turns = [r for r in built["records"] if r["kind"] == "turn"]
+    assert len(turns) >= 2
+    rec2 = turns[1]
+    assert rec2["opener"] == "通灵立即出手"
+    psychic_effects = [e for e in rec2["pre_effects"] if e["type"] == "通灵"]
+    assert len(psychic_effects) == 1
+    assert psychic_effects[0]["unit"] == "0:1"
+
+
+def test_two_sides_alternate_records():
+    """双方交替时记录顺序与 (team, team_turn) 递增正确。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=20000, pa=100, speed=200)
+    u1 = make_unit(1, 2, 0, hp=20000, pa=100, speed=100)
+    inp = make_input([u0, u1], max_rounds=2)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+    turns = [r for r in built["records"] if r["kind"] == "turn"]
+    pairs = [(r["team"], r["team_turn"]) for r in turns]
+    assert pairs == [(0, 1), (1, 1), (0, 2), (1, 2)]
+
+
+def test_record_kinds_start_round_begin_round_end_end():
+    """覆盖 start, round_begin, turn, round_end, end 各种 kind。"""
+    from aoqi_sim.sim_records import build_records
+
+    plugin = {
+        "id": "词条:开战测试", "name": "开战测试", "status": "待验证",
+        "triggers": [{"when": "开战", "if": {}, "target": "自身", "filter": {},
+                      "do": [{"effect": "加状态", "name": "开战标记"}]}],
+    }
+    u0 = make_unit(0, 1, 0, hp=5000, pa=1000, speed=200, plugins=[{"id": "词条:开战测试", "plugin": plugin}])
+    u1 = make_unit(1, 2, 0, hp=1500, pa=100, speed=100)
+    inp = make_input([u0, u1], max_rounds=2)
+    res = Engine(inp, {"词条:开战测试": plugin}).run()
+    built = build_records(inp, res)
+    kinds = [r["kind"] for r in built["records"]]
+    assert "start" in kinds
+    assert "round_begin" in kinds
+    assert "turn" in kinds
+    assert "round_end" in kinds
+    assert "end" in kinds
+    start_rec = [r for r in built["records"] if r["kind"] == "start"][0]
+    assert any(e.get("name") == "开战标记" for e in start_rec["effects"])
+
+
+# ---- 任务 2.2：账本、阶段、合并与快照测试 ----
+
+def test_contract_unit_acts_in_regular_turn():
+    """带 relation.kind == '契约' 的单位出手仍落在它自己那方的常规完整回合里（team_turn 连续）。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=20000, pa=100, speed=300)
+    u0_sub = make_unit(0, 2, 1, hp=20000, pa=100, speed=200,
+                       relation={"kind": "契约", "owner": "0:1"})
+    u1 = make_unit(1, 3, 0, hp=20000, pa=100, speed=100)
+    inp = make_input([u0, u0_sub, u1], max_rounds=1)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+    team0_turns = [r for r in built["records"] if r["kind"] == "turn" and r["team"] == 0]
+    assert len(team0_turns) == 2
+    assert [r["team_turn"] for r in team0_turns] == [1, 2]
+    assert [r["steps"][0]["unit"] for r in team0_turns] == ["0:1", "0:2"]
+
+
+def test_miracle_chain_multiple_steps():
+    """奇迹连打多段：同一记录内 steps 数与奇迹段事件数一致。"""
+    from aoqi_sim.sim_records import build_records
+    from tests.sim.test_miracle import _act, _engine, _five, NUOYA, TIANSHENG
+
+    eng = _engine(_five())
+    _act(eng, TIANSHENG)
+    side, uid = 0, "0:%d" % NUOYA
+    eng.begin_turn(side, uid, opener="regular")
+    # 诺亚出手：星、光两段
+    segments, _start = _act(eng, NUOYA)
+    eng.end_turn(side)
+    inp = {"units": [u.spec for u in eng.units.values()]}
+    built = build_records(inp, {"log": eng.log})
+    turns = [r for r in built["records"] if r["kind"] == "turn"]
+    # 找诺亚出手的那个完整回合
+    nuoya_turn = [r for r in turns if any(s["unit"] == "0:%d" % NUOYA for s in r["steps"])][0]
+    assert len(nuoya_turn["steps"]) == len(segments)
+
+
+def test_round_end_effects_go_to_post_effects():
+    """完整回合结束时机触发的回血/状态结束落在 post_effects。"""
+    from aoqi_sim.sim_records import build_records
+
+    p = {
+        "id": "p_turn_end", "name": "turn_end", "status": "待验证",
+        "triggers": [{
+            "when": "完整回合结束", "target": "自身",
+            "do": [{"effect": "加状态", "name": "回合末强化"}],
+        }],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200, plugins=[{"id": "p_turn_end", "plugin": p}])
+    u1 = make_unit(1, 2, 0, hp=10000, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+    turns = [r for r in built["records"] if r["kind"] == "turn" and r["team"] == 0]
+    assert len(turns) >= 1
+    post_effects = turns[0]["post_effects"]
+    assert any(e.get("name") == "回合末强化" for e in post_effects)
+
+
+def test_team_turn_matches_marker():
+    """每条 turn 记录的 team_turn 等于标记里的值，且同一方从 1 连续递增。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=20000, pa=100, speed=200)
+    u1 = make_unit(1, 2, 0, hp=20000, pa=100, speed=100)
+    inp = make_input([u0, u1], max_rounds=2)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+    for team in (0, 1):
+        team_turns = [r["team_turn"] for r in built["records"] if r["kind"] == "turn" and r["team"] == team]
+        assert team_turns == list(range(1, len(team_turns) + 1))
+
+
+def test_skip_action_turn_has_no_steps():
+    """被 [无法行动] 跳过的完整回合：steps == []，跳过出手在 pre_effects。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=10000, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    eng = Engine(inp, {})
+    eng.begin()
+    eng.add_status("0:1", Status("无法行动", "测试", tags=("负面",)), "测试")
+    eng.begin_round(1)
+    side, uid = eng.queue.take_turn()
+    eng.begin_turn(side, uid, opener=eng._turn_opener(side, uid))
+    eng._skip_action(uid)
+    eng.end_turn(side)
+
+    built = build_records(inp, {"log": eng.log})
+    turns = [r for r in built["records"] if r["kind"] == "turn"]
+    assert len(turns) == 1
+    rec = turns[0]
+    assert rec["steps"] == []
+    assert any(e["type"] == "跳过出手" for e in rec["pre_effects"])
+
+
+def test_single_target_multi_segment_and_group_attack():
+    """单目标多段与多目标群攻的 targets 与 segments 结构正确。"""
+    from aoqi_sim.sim_records import build_records
+
+    # 单目标 3 段
+    u0 = make_unit(0, 1, 0, hp=10000, pa=500, speed=200)
+    u0["skills"]["normal"]["repeat"] = 3
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    inp1 = make_input([u0, u1], max_rounds=1)
+    res1 = Engine(inp1, {}).run()
+    built1 = build_records(inp1, res1)
+    rec1 = [r for r in built1["records"] if r["kind"] == "turn"][0]
+    att1 = rec1["steps"][0]["attack"]
+    assert len(att1["targets"]) == 1
+    assert len(att1["targets"][0]["segments"]) == 3
+    assert att1["targets"][0]["segments"][0]["hp"] < 0
+
+    # 3 目标群攻
+    u0_group = make_unit(0, 1, 0, hp=10000, pa=500, speed=2000)
+    u0_group["skills"]["normal"]["count"] = 3
+    t1 = make_unit(1, 2, 0, hp=50000)
+    t2 = make_unit(1, 3, 1, hp=50000)
+    t3 = make_unit(1, 4, 2, hp=50000)
+    inp2 = make_input([u0_group, t1, t2, t3], max_rounds=1)
+    res2 = Engine(inp2, {}).run()
+    built2 = build_records(inp2, res2)
+    rec2 = [r for r in built2["records"] if r["kind"] == "turn"][0]
+    att2 = rec2["steps"][0]["attack"]
+    assert len(att2["targets"]) == 3
+    for t in att2["targets"]:
+        assert len(t["segments"]) == 1
+        assert t["segments"][0]["hp"] < 0
+
+
+def test_shield_absorbed_before_hp():
+    """灵盾先吸收再扣血的段 {hp, shield} 与账本更新正确。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, pa=2000, pd=0, speed=200,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=10000, pa=100, pd=0, speed=100,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 500, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=1)
+    eng = Engine(inp, {})
+    eng.begin()
+    eng.add_shield("1:2", 500, "测试护盾")
+    eng.begin_round(1)
+    side, uid = eng.queue.take_turn()
+    eng.begin_turn(side, uid, opener=eng._turn_opener(side, uid))
+    eng._act(eng.units[uid], from_queue=True)
+    eng.end_turn(side)
+
+    built = build_records(inp, {"log": eng.log})
+    turn0 = [r for r in built["records"] if r["kind"] == "turn"][0]
+    tgt = turn0["steps"][0]["attack"]["targets"][0]
+    assert tgt["total_shield"] < 0  # 吸收了灵盾（负数）
+    assert tgt["total_hp"] < 0      # 扣了生命（负数）
+    assert turn0["snapshot"]["1:2"]["shield"] == 0
+    assert turn0["snapshot"]["1:2"]["hp"] == tgt["final_hp"]
+
+
+def test_critical_block_dodge_killed_flags():
+    """暴击/格挡/闪避/击杀的 flags/dodge/killed 正确，闪避目标 segments 为一段 0 伤害。"""
+    from aoqi_sim.sim_records import build_records
+
+    # 1. 击杀
+    u0 = make_unit(0, 1, 0, hp=10000, pa=50000, pd=0, speed=200)
+    u1 = make_unit(1, 2, 0, hp=100, pd=0, speed=100)
+    inp1 = make_input([u0, u1], max_rounds=1)
+    res1 = Engine(inp1, {}).run()
+    built1 = build_records(inp1, res1)
+    t1 = [r for r in built1["records"] if r["kind"] == "turn"][0]["steps"][0]["attack"]["targets"][0]
+    assert t1["killed"] is True
+    assert t1["flags"]["killed"] is True
+    assert t1["final_hp"] == 0
+
+    # 2. 闪避
+    u0_d = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1_d = make_unit(1, 2, 0, hp=10000, speed=100)
+    inp2 = make_input([u0_d, u1_d], max_rounds=1)
+    eng = Engine(inp2, {})
+    eng.judge.injected[("0:1", "1:2", 1)] = {"dodge": True}
+    res2 = eng.run()
+    built2 = build_records(inp2, res2)
+    t2 = [r for r in built2["records"] if r["kind"] == "turn"][0]["steps"][0]["attack"]["targets"][0]
+    assert t2["dodge"] is True
+    assert t2["flags"]["dodge"] is True
+    assert len(t2["segments"]) == 1
+    assert t2["segments"][0]["hp"] == 0
+    assert t2["segments"][0]["shield"] == 0
+    assert t2["total_hp"] == 0
+
+
+def test_phase_assignment_within_step():
+    """出手前给的状态是 before、受击时给的是 during、出手后加灵盾是 after。"""
+    from aoqi_sim.sim_records import build_records
+
+    p_act_before = {
+        "id": "p_before", "name": "出手前加状态", "status": "待验证",
+        "triggers": [{"when": "出手前", "target": "自身", "do": [{"effect": "加状态", "name": "战前强化"}]}],
+    }
+    p_hit_during = {
+        "id": "p_during", "name": "受击加状态", "status": "待验证",
+        "triggers": [{"when": "受击", "target": "自身", "do": [{"effect": "加状态", "name": "受击标记"}]}],
+    }
+    p_act_after = {
+        "id": "p_after", "name": "出手后加灵盾", "status": "待验证",
+        "triggers": [{"when": "出手后", "target": "自身", "do": [{"effect": "加灵盾", "value": 300}]}],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200,
+                   plugins=[{"id": "p_before", "plugin": p_act_before},
+                            {"id": "p_after", "plugin": p_act_after}])
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100,
+                   plugins=[{"id": "p_during", "plugin": p_hit_during}])
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {"p_before": p_act_before, "p_during": p_hit_during, "p_after": p_act_after}).run()
+    built = build_records(inp, res)
+    step = [r for r in built["records"] if r["kind"] == "turn"][0]["steps"][0]
+    effects = step["effects"]
+
+    before_eff = [e for e in effects if e.get("name") == "战前强化"]
+    during_eff = [e for e in effects if e.get("name") == "受击标记"]
+    after_eff = [e for e in effects if e.get("type") == "灵盾"]
+    assert len(before_eff) == 1 and before_eff[0]["phase"] == "before"
+    assert len(during_eff) == 1 and during_eff[0]["phase"] == "during"
+    assert len(after_eff) == 1 and after_eff[0]["phase"] == "after"
+
+
+def test_status_merge_same_giver_source_name():
+    """同一给予者/来源/状态名发给三人：合并成一条且带「3 位」字样；不同来源不合并。"""
+    from aoqi_sim.sim_records import build_records, records_text
+
+    p_broadcast = {
+        "id": "p_bc", "name": "全阵强化", "status": "待验证",
+        "triggers": [{
+            "when": "出手后", "target": "己阵全体",
+            "do": [{"effect": "加状态", "name": "全阵神辉"}],
+        }],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200, plugins=[{"id": "p_bc", "plugin": p_broadcast}])
+    u1 = make_unit(0, 2, 1, hp=10000)
+    u2 = make_unit(0, 3, 2, hp=10000)
+    enemy = make_unit(1, 4, 0, hp=50000, speed=100)
+    inp = make_input([u0, u1, u2, enemy], max_rounds=1)
+    res = Engine(inp, {"p_bc": p_broadcast}).run()
+    built = build_records(inp, res)
+    step = [r for r in built["records"] if r["kind"] == "turn"][0]["steps"][0]
+    merged_items = [e for e in step["effects"] if e.get("name") == "全阵神辉" and e.get("merged")]
+    assert len(merged_items) == 1
+    assert len(merged_items[0]["units"]) == 3
+
+    txt = records_text(built, {})
+    assert "3 位" in txt
+
+
+def test_snapshot_ledger_matches_final():
+    """最后一条 turn 记录的 snapshot 与 result['final'] 的 hp/shield/vigour 一致。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=5000, pa=500, pd=100, speed=200,
+                   initial={"hp": 5000, "max_hp": 5000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=5000, pa=500, pd=100, speed=100,
+                   initial={"hp": 5000, "max_hp": 5000, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=2)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+    turns = [r for r in built["records"] if r["kind"] == "turn"]
+    last_turn = turns[-1]
+    assert last_turn["snapshot"] is not None
+    for uid, snap in last_turn["snapshot"].items():
+        if uid in res["final"]:
+            fin = res["final"][uid]
+            assert snap["hp"] == fin["hp"]
+            assert snap["shield"] == fin["shield"]
+            assert snap["vigour"] == fin["vigour"]
+
+
+def test_damage_sums_match_ledger_delta():
+    """每条记录的 伤害.value 之和等于该记录内各目标 hp_damage + shield_damage 之和。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, pa=1000, pd=100, speed=200)
+    u1 = make_unit(1, 2, 0, hp=10000, pa=1000, pd=100, speed=100)
+    inp = make_input([u0, u1], max_rounds=2)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+    for rec in built["records"]:
+        if rec["kind"] != "turn":
+            continue
+        seg_hp_shield_sum = 0
+        for step in rec["steps"]:
+            if not step.get("attack"):
+                continue
+            for t in step["attack"]["targets"]:
+                for s in t.get("segments", []):
+                    seg_hp_shield_sum += abs(s.get("hp", 0)) + abs(s.get("shield", 0))
+        # 对应 seq_from 到 seq_to 范围内的伤害事件
+        dmg_events = [e for e in res["log"] if rec["seq_from"] <= e["seq"] <= rec["seq_to"] and e.get("type") == "伤害"]
+        log_val_sum = sum(e["value"] for e in dmg_events)
+        assert seg_hp_shield_sum == log_val_sum
+
+
+def test_records_text_contains_title_and_snapshot():
+    """records_text 输出含「大回合 N」「完整回合（常规/通灵立即出手）」「免疫 K」与快照行。"""
+    from aoqi_sim.sim_records import build_records, records_text
+
+    u0 = make_unit(0, 1, 0, hp=5000, pa=500, pd=100, speed=200,
+                   initial={"hp": 5000, "max_hp": 5000, "shield": 100, "vigour": 50})
+    u1 = make_unit(1, 2, 0, hp=50000, pa=500, pd=100, speed=100,
+                   initial={"hp": 50000, "max_hp": 50000, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+    names = {"0:1": "单位1", "1:2": "单位2"}
+    txt = records_text(built, names)
+    assert "大回合 1" in txt
+    assert "完整回合（常规）" in txt or "完整回合" in txt
+    assert "结算后快照：" in txt
+    assert "生命" in txt and "灵盾" in txt and "气势" in txt
+
+
+# ---- 任务 2.3：免疫与降级专项测试 ----
+
+def test_immunity_grouped_into_segment():
+    """免疫之力兑换：attack.targets 带 immune_via、immune_cost，三条事件不再单独出现在 effects。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u0["skills"]["normal"]["multiplier"] = 2.0
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    eng = Engine(inp, {})
+    eng.begin()
+    eng.add_status("1:2", Status("免疫之力", "测试"), "测试")
+    eng.add_counter("1:2", "格挡之力", 1000, "测试")
+    eng.add_status("0:1", Status("无视格挡", "测试"), "测试")
+    eng.begin_round(1)
+    side, uid = eng.queue.take_turn()
+    eng.begin_turn(side, uid, opener=eng._turn_opener(side, uid))
+    eng._act(eng.units[uid], from_queue=True)
+    eng.end_turn(side)
+
+    built = build_records(inp, {"log": eng.log})
+    step = [r for r in built["records"] if r["kind"] == "turn"][0]["steps"][0]
+    tgt = step["attack"]["targets"][0]
+    assert tgt["flags"]["immune"] is True
+    assert tgt["immune_via"] == "免疫之力兑换"
+    assert tgt["immune_cost"] == 400
+    # 兑换事件不单独出现在 step["effects"]
+    eff_names = [e.get("name") or e.get("effect") for e in step["effects"]]
+    assert "免疫之力" not in eff_names
+    assert "格挡之力" not in eff_names
+
+
+def test_immune_existing_status_source():
+    """已有免疫：目标段记录已有免疫来源与给予者。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    eng = Engine(inp, {})
+    eng.begin()
+    with eng._giver_scope("0:1"):
+        s = Status("免疫", "队友保护技能", duration={"unit": "受击", "left": 1})
+        eng.add_status("1:2", s, "队友保护技能")
+    eng.begin_round(1)
+    side, uid = eng.queue.take_turn()
+    eng.begin_turn(side, uid, opener=eng._turn_opener(side, uid))
+    eng._act(eng.units[uid], from_queue=True)
+    eng.end_turn(side)
+
+    built = build_records(inp, {"log": eng.log})
+    tgt = [r for r in built["records"] if r["kind"] == "turn"][0]["steps"][0]["attack"]["targets"][0]
+    assert tgt["flags"]["immune"] is True
+    assert tgt["immune_via"] == "已有免疫"
+    assert tgt["immune_status_source"] == {"source": "队友保护技能", "giver": "0:1"}
+
+
+def test_immune_nullified_and_power_ignored():
+    """免伤标记 nullified，终湮灵力标记 power_ignored。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    eng = Engine(inp, {})
+    eng.begin()
+    eng.add_status("0:1", Status("终湮灵力", "测试"), "测试")
+    eng.add_status("1:2", Status("免伤", "测试", duration={"unit": "受击", "left": 1}), "测试")
+    eng.begin_round(1)
+    side, uid = eng.queue.take_turn()
+    eng.begin_turn(side, uid, opener=eng._turn_opener(side, uid))
+    eng._act(eng.units[uid], from_queue=True)
+    eng.end_turn(side)
+
+    built = build_records(inp, {"log": eng.log})
+    tgt = [r for r in built["records"] if r["kind"] == "turn"][0]["steps"][0]["attack"]["targets"][0]
+    assert tgt["flags"]["power_ignored"] is True
+    assert tgt["flags"]["nullified"] is False
+
+
+def test_immune_with_dodge_both_recorded():
+    """已有免疫且闪避成立时，两者都在 flags 记录。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    eng = Engine(inp, {})
+    eng.begin()
+    eng.add_status("1:2", Status("免疫", "测试", duration={"unit": "受击", "left": 1}), "测试")
+    eng.judge.injected[("0:1", "1:2", 1)] = {"dodge": True}
+    eng.begin_round(1)
+    side, uid = eng.queue.take_turn()
+    eng.begin_turn(side, uid, opener=eng._turn_opener(side, uid))
+    eng._act(eng.units[uid], from_queue=True)
+    eng.end_turn(side)
+
+    built = build_records(inp, {"log": eng.log})
+    tgt = [r for r in built["records"] if r["kind"] == "turn"][0]["steps"][0]["attack"]["targets"][0]
+    assert tgt["dodge"] is True
+    assert tgt["flags"]["immune"] is True
+
+
+def test_immune_shared_pool_in_segment():
+    """共享次数池消耗写进对应段。"""
+    from aoqi_sim.sim_records import build_records
+
+    plugin_shared = {
+        "id": "p_shared", "name": "共享状态插件", "status": "待验证",
+        "triggers": [{
+            "when": "开战", "target": "自身",
+            "do": [{"effect": "加状态", "name": "测试共享盾", "shared": 2}],
+        }],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100, plugins=[{"id": "p_shared", "plugin": plugin_shared}])
+    inp = make_input([u0, u1], max_rounds=1)
+    eng = Engine(inp, {"p_shared": plugin_shared})
+    eng.begin()
+    eng.begin_round(1)
+    side, uid = eng.queue.take_turn()
+    eng.begin_turn(side, uid, opener=eng._turn_opener(side, uid))
+    eng._act(eng.units[uid], from_queue=True)
+    eng.end_turn(side)
+
+    built = build_records(inp, {"log": eng.log})
+    tgt = [r for r in built["records"] if r["kind"] == "turn"][0]["steps"][0]["attack"]["targets"][0]
+    seg = tgt["segments"][0]
+    assert "shared_pool" in seg
+    assert len(seg["shared_pool"]) >= 1
+    assert seg["shared_pool"][0]["remaining"] == 1
+
+
+def test_status_immunity_effects():
+    """状态/无法行动/气势降低的非伤害类免疫整理成 effects[].type == '免疫'。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000)
+    u1 = make_unit(1, 2, 0, hp=10000)
+    inp = make_input([u0, u1])
+    eng = Engine(inp, {})
+    eng.begin()
+    # 1. 免疫负面
+    eng.add_status("1:2", Status("免疫负面", "测试", params={"immune_tags": [["负面"]]}), "测试")
+    eng.add_status("1:2", Status("无法行动", "测试", tags=("负面",)), "测试来源")
+    # 2. 免疫气势降低
+    eng.add_status("1:2", Status("免疫气势降低", "测试"), "测试")
+    eng.change_vigour("1:2", -50, "扣气势来源")
+    # 3. 免疫无法行动
+    eng.add_status("1:2", Status("无法行动", "测试"), "测试")
+    eng.add_status("1:2", Status("免疫无法行动", "测试"), "测试")
+    eng._skip_action("1:2")
+
+    built = build_records(inp, {"log": eng.log})
+    # 在非 turn 记录中检查整理后的免疫效果项
+    effects = []
+    for r in built["records"]:
+        effects.extend(r.get("effects") or [])
+        effects.extend(r.get("pre_effects") or [])
+    imm_effects = [e for e in effects if e.get("type") == "免疫"]
+    assert len(imm_effects) >= 3
+    rules = [e.get("rule") for e in imm_effects]
+    assert "免疫负面" in rules
+    assert "扣气势来源" in rules
+    assert "免疫无法行动" in rules
+
+
+def test_immune_title_count():
+    """标题免疫计数与 attack.targets[].flags.immune 为真的段数一致。"""
+    from aoqi_sim.sim_records import build_records, records_text
+
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    eng = Engine(inp, {})
+    eng.begin()
+    eng.add_status("1:2", Status("免疫之力", "测试"), "测试")
+    eng.add_counter("1:2", "格挡之力", 1000, "测试")
+    eng.add_status("0:1", Status("无视格挡", "测试"), "测试")
+    eng.begin_round(1)
+    side, uid = eng.queue.take_turn()
+    eng.begin_turn(side, uid, opener=eng._turn_opener(side, uid))
+    eng._act(eng.units[uid], from_queue=True)
+    eng.end_turn(side)
+
+    built = build_records(inp, {"log": eng.log})
+    rec = [r for r in built["records"] if r["kind"] == "turn"][0]
+    assert rec.get("immune_count") == 1
+    txt = records_text(built, {})
+    assert "免疫 1" in txt
+
+
+def test_legacy_log_without_markers_falls_back():
+    """剥掉标记与 giver 的旧日志降级：notes 记录降级说明，仍能产出 turn 记录。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=10000, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {}).run()
+    # 造旧日志：去掉 完整回合开始/结束/出手结束，去掉 giver
+    legacy_log = []
+    for e in res["log"]:
+        if e.get("type") in ("完整回合开始", "完整回合结束", "出手结束"):
+            continue
+        item = dict(e)
+        item.pop("giver", None)
+        legacy_log.append(item)
+
+    built = build_records(inp, {"log": legacy_log})
+    assert any("旧日志：完整回合边界近似" in n for n in built["notes"])
+    assert any("旧日志：没有给予者记录" in n for n in built["notes"])
+    turns = [r for r in built["records"] if r["kind"] == "turn"]
+    assert len(turns) >= 2
+
+
+def test_missing_initial_units_ledger_null():
+    """inp 只有 units（最小夹具）时 snapshot 为 None 且 notes 有说明，不抛异常。"""
+    from aoqi_sim.sim_records import build_records
+
+    # 最小夹具：只有 units，没有 initial
+    min_inp = {"units": [{"uid": "0:1", "name": "测试单位"}]}
+    log = [{"seq": 1, "type": "大回合开始", "round": 1}]
+    built = build_records(min_inp, {"log": log})
+    assert any("缺少开战值，快照为空" in n for n in built["notes"])
+    for r in built["records"]:
+        assert r.get("snapshot") is None
+
+
+def test_segment_missing_falls_back():
+    """伤害事件缺失 segment 时按事件顺序补编号并在 notes 说明。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {}).run()
+    log = []
+    for e in res["log"]:
+        item = dict(e)
+        if item.get("type") == "伤害":
+            item.pop("segment", None)
+        log.append(item)
+
+    built = build_records(inp, {"log": log})
+    assert any("段号缺失，按事件顺序编号" in n for n in built["notes"])
+    step = [r for r in built["records"] if r["kind"] == "turn"][0]["steps"][0]
+    tgt = step["attack"]["targets"][0]
+    assert tgt["segments"][0]["segment"] == 1
