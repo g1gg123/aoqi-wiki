@@ -227,8 +227,8 @@ async function main() {
     built.counts.ses_known === 1 && built.label === diag.OBSERVATION_LABEL && built.predictionSupported === false);
   check("ses 解释包含官方名称与类型",
     built.records[0].items[0].value.includes("正常执行示例") && built.records[0].items[0].value.includes("正常执行"));
-  check("显示串与身份变化都进诊断行",
-    built.records[0].items.some((i) => i.label.includes("状态显示串")) &&
+  check("批次/显示串与身份变化都进诊断",
+    (built.records[0].displayBuffs.length > 0 || diag.changesetLines(built.records[0]).length > 0) &&
     built.records[0].items.some((i) => i.label.includes("身份变化") && i.value.includes("before")));
 
   // 真实后端为空记录仍输出 dimensions，而不是夹具中的 null。
@@ -328,6 +328,82 @@ async function main() {
   replayMod.mountReplay(simHost, { battle_id: "模拟", units: [], log: [], checks: [], damage_samples: [] },
     { simulated: true });
   check("试用模拟（没有战报）不显示诊断区块", !simHost.textContent.includes("旧版 replay.json"));
+
+  // ---- 任务 7：前端协议诊断中文翻译与自检 ----
+  {
+    const EVIL = '<img src=x onerror="alert(1)">';
+    const dataWithNames = replayData();
+    dataWithNames.buffer_names = {
+      "30098": { name: "召唤通用显示buff（动画是空白帧）", effect: "特效", layer: "单位", hidden: false },
+      "200047": { name: "通用-回合开始前召唤契约兽", effect: null, layer: "玩家层", hidden: false },
+      "500073": { name: null, effect: null, layer: "单位", hidden: true },
+      "666": { name: EVIL, effect: null, layer: "单位", hidden: false },
+    };
+    dataWithNames.race_names = { "7": "终湮魔誓·路因加德" };
+    dataWithNames.skill_names = { "200047": "召唤技" };
+    dataWithNames.protocol_diagnostics.records[0] = {
+      record: 1, path: "$/br/fr/0/rl/0", kind: "representer_event", unit: null, team: 1,
+      execute_buffer_id: 200047,
+      changesets: [
+        { changeset: 1, phase: "结算后", events: [{ type: "变化记录", kind: "summon", t: 3, subject: "1:7", raw: "t=3" }] },
+        { changeset: 2, phase: "结算后", events: [{ type: "状态出现", subject: "1:7", buff_id: 30098, raw: "1_30098_2" }] },
+        { changeset: 3, phase: "结算后", events: [{ type: "状态清除", subject: "队伍 1 玩家层", buff_id: 200047, raw: "0_200047_3" }] },
+      ],
+      dimensions_summary: {
+        total: 9,
+        counts: { isse: { true: 9, false: 0, unobserved: 0 }, ishit: { true: 9, false: 0, unobserved: 0 }, isIm: { true: 0, false: 9, unobserved: 0 } },
+        majority: { isse: true, ishit: true, isIm: false },
+        outliers: [], outliers_more: 0,
+      },
+      display_buffs: [], identity_changes: []
+    };
+
+    const nameMap = { "1:7": "终湮魔誓·路因加德" };
+    const builtTranslated = diag.buildDiagnostics(dataWithNames);
+    const testBox = new StubElement("div");
+    diag.renderDiagnostics(testBox, builtTranslated, { nameOf: (uid) => nameMap[uid] || uid });
+    const textContent = testBox.textContent;
+
+    check("截图#1 中文代表事件记录头", textContent.includes("队伍 1 · 代表事件「通用-回合开始前召唤契约兽」（200047）"));
+    check("截图#1 批次 1 召唤登场翻译", textContent.includes("批次 1 · 结算后") && textContent.includes("「终湮魔誓·路因加德」召唤登场（变化记录 t=3）"));
+    check("截图#1 批次 2 特效状态翻译", textContent.includes("批次 2 · 结算后") && textContent.includes("出现状态「召唤通用显示buff（动画是空白帧）」") && textContent.includes("〔特效〕"));
+    check("截图#1 批次 3 玩家层清除翻译", textContent.includes("批次 3 · 结算后") && textContent.includes("队伍 1 玩家层 清除状态「通用-回合开始前召唤契约兽」"));
+    check("判定维度汇总文字", textContent.includes("作用对象 9 位：受击 9/9，命中 9/9，免疫 0/9"));
+    check("列表行不含 $/br/ 路径串", !testBox.querySelector(".diag-head").textContent.includes("$/br/") && !testBox.querySelector(".diag-line").textContent.includes("$/br/"));
+    check("列表行不含原始三段串 0_200047_3", !textContent.includes("0_200047_3"));
+
+    // 1. 旧 replay.json 兼容测试（没有 changesets，只有 display_buffs）
+    const legacyRec = {
+      record: 10,
+      displayBuffs: [
+        { phase: "结算后", target_uid: "0:1", items: [{ raw: "1_30098_5", display_type: 1, buff_id: 30098 }] },
+        { phase: "结算后", target_uid: "0:1", items: [{ raw: "0_200047_2", display_type: 0, buff_id: 200047 }] }
+      ]
+    };
+    const legacyLines = diag.changesetLines(legacyRec, dataWithNames, (uid) => uid);
+    check("旧 replay.json 按第 3 段升序排序", legacyLines.length === 2 && legacyLines[0].changeset === 2 && legacyLines[1].changeset === 5);
+
+    // 2. 未知显示类型照录测试
+    const unknownRec = {
+      changesets: [{ changeset: 1, phase: "结算后", events: [{ type: "未知显示类型 7", subject: "0:1", buff_id: 30098, raw: "7_30098_1" }] }]
+    };
+    const unknownLines = diag.changesetLines(unknownRec, dataWithNames, (uid) => uid);
+    check("未知显示类型 7 照录", unknownLines[0].text.includes("未知显示类型 7"));
+
+    // 3. EVIL 状态名纯文本显示不抛 innerHTML 错误
+    const evilRec = {
+      changesets: [{ changeset: 1, phase: "结算后", events: [{ type: "状态出现", subject: "0:1", buff_id: 666, raw: "1_666_1" }] }]
+    };
+    const evilBox = new StubElement("div");
+    const evilBuilt = { available: true, records: [], shown: [diag.normalizeRecord(evilRec, dataWithNames)], names: dataWithNames };
+    let evilErr = null;
+    try { diag.renderDiagnostics(evilBox, evilBuilt, {}); } catch (e) { evilErr = e; }
+    check("EVIL 状态名纯文本显示不抛 innerHTML 错误", evilErr === null && evilBox.textContent.includes(EVIL));
+
+    // 4. 名称表缺失时降级显示「状态 30098」
+    const missingCatalogLines = diag.changesetLines(legacyRec, {}, (uid) => uid);
+    check("名称表缺失时降级显示状态编号", missingCatalogLines.some((l) => l.text.includes("状态 30098")));
+  }
 
   // ---- 浏览器自检页：抽出页面里的模块脚本，按真实模块路径执行同一套断言 ----
   const html = fs.readFileSync(path.join(base, "diagnostics.selftest.html"), "utf8");
