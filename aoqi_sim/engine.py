@@ -50,6 +50,12 @@ SHENSHEN_ROUND_LIMIT = 5
 SHENSHEN_ROUND_COUNTER = "噬神灵界本回合次数"
 # 每个大回合开始时清零的计数名前缀（[净穹灵力]的移除额度、[无极灵力]的层数标记）
 ROUND_RESET_PREFIXES = ("阵营净穹", "净穹", "无极")
+# 精灵试用的白板精英（战报 raceId；外观为御界次元·龙尊）：只认这一个 raceId，不按名字判断
+WHITEBOARD_RACES = (166645,)
+# 白板保底伤害的攻击修正：基础攻击 20 × 120 × 1.5 = 3600（不在面板里，见 RULE_STATUS「白板保底伤害」）
+WHITEBOARD_FLOOR_BASE = 3600
+# 白板保底伤害的百分数：每段 = floor((攻击 + 3600) × 5%) + 1
+WHITEBOARD_FLOOR_PERCENT = 5
 FORMATION_AFFIXES = {
     1: (("超物攻", 0.05, "rate"),),
     2: (("超魔攻", 0.05, "rate"),),
@@ -61,6 +67,19 @@ FORMATION_AFFIXES = {
     8: (("破击率", 0.20, "flat"),),
     9: (("格挡率", 0.20, "flat"),),
 }
+
+
+def whiteboard_floor_damage(attack, multiplier=None):
+    """白板精英每段直接伤害的保底值：floor(5% × (攻击 + 3600)) + 1。
+
+    与目标防御、增减伤、暴击、格挡都无关（精灵试用 trial-9，见 RULE_STATUS「白板保底伤害」）。
+    用整数运算避免浮点误差：floor(5% × x) 写成 (x + 3600) * 5 // 100；攻击带小数时先向下取整。
+    multiplier 不为 None 时按 floor(保底 × 倍率) + 1 再乘，用于规则 whiteboard_floor_multiplier="scale"（待验证）。
+    """
+    base = (math.floor(attack) + WHITEBOARD_FLOOR_BASE) * WHITEBOARD_FLOOR_PERCENT // 100
+    if multiplier is not None:
+        base = math.floor(base * multiplier)
+    return base + 1
 
 
 class SimulationError(RuntimeError):
@@ -1641,6 +1660,37 @@ class Engine(object):
             self.unsupported("%s 缺少攻防面板，无法计算伤害" % a.uid, source)
             components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
             return None, [], None, None, None, components
+        # 白板精英的直接伤害是服务端保底 floor(5%×(攻击+3600))+1，与目标防御、增减伤、暴击、格挡都无关
+        # （精灵试用 trial-9，见 RULE_STATUS「白板保底伤害」）。放在「双攻相等判不出类型」之前：白板双攻常设成
+        # 相等，旧代码会把它整段记「不支持」。判定照常在下面按原顺序结算（随机数消耗顺序不变），只是不影响伤害值。
+        if self.rules["whiteboard_floor"] == "on" and a.spec.get("race_id") in WHITEBOARD_RACES:
+            if kind is None:
+                kind = clone_attack_kind(a.spec)     # 双攻相等：按图鉴职业十位（白板 job "32" → 魔）
+            j = (dict(decision) if decision is not None else
+                 dict(judgment, injected=True) if judgment is not None else
+                 self.judge.decide(a, t, dodge_bonus=dodge_bonus, skip_dodge=skip_dodge))
+            power = self.statuses.has(a.uid, "终湮灵力")
+            if power:
+                j["block"] = False
+            elif self.statuses.has(a.uid, "无视格挡") and not j["injected"]:
+                j["block"] = False
+            elif self.rules["block_mode"] == "power" and not j["injected"]:
+                j["block"] = self.counter(t.uid, "格挡之力") >= round(multiplier * 100)
+            random_up = self._random_up(a, j)
+            components = self._damage_components(a, t, multiplier, j, stats_a, stats_t, kind, random_up)
+            # 攻击类型还判不出（面板双攻相等且没有职业信息）时取较高的超攻，保底值在双攻相等时与选项无关
+            attack = (stats_a[KINDS[kind][0]] if kind is not None
+                      else max(stats_a["超物攻"], stats_a["超魔攻"]))
+            scale = multiplier if self.rules["whiteboard_floor_multiplier"] == "scale" else None
+            value = whiteboard_floor_damage(attack, scale)
+            notes = ["白板保底伤害 5%×(攻击+3600)+1（精灵试用 trial-9）"]
+            if scale is not None:
+                notes.append("白板保底伤害按倍率 %s 缩放（待验证）" % multiplier)
+            if power:
+                notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
+            components["whiteboard_floor"] = True
+            components["whiteboard_attack"] = attack
+            return value, notes, kind, j, None, components
         if kind is None:
             self.unsupported("%s 的物攻与魔攻相等，无法判断伤害类型" % a.uid, source)
             components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
@@ -1802,6 +1852,10 @@ class Engine(object):
             "immune": False,
             "power": self.statuses.has(a.uid, "终湮灵力"),
             "missing": missing,
+            # 白板保底伤害：非白板恒为 False（字段齐全，便于查看器与对照判断）；
+            # 白板分支在返回前改写为 True 并补 whiteboard_attack
+            "whiteboard_floor": False,
+            "whiteboard_attack": None,
         }
 
     def _source_zone_components(self, a, t):
@@ -2136,6 +2190,10 @@ class Engine(object):
                 a, t, multiplier, source, judgment, decision=j, dodge_bonus=dodge_bonus, skip_dodge=power)
             if no_block and j is not None and not j["injected"]:
                 j["block"] = False
+            # 白板精英的保底伤害已经把结果定死：下面的定值与乘区后处理（固伤提升、全伤提升、[瞬杀]、固伤降低、
+            # 坚固防御、最终减伤）一律跳过（trial-9：与目标减伤无关）；[免疫]、[免伤]、闪避、格挡之力消耗、
+            # 灵盾与噬神护盾仍走原有逻辑。
+            whiteboard = bool(components is not None and components.get("whiteboard_floor"))
             fixed = self.statuses.get_all(actor_uid, "固伤提升")
             whole = self.statuses.get_all(actor_uid, "全伤提升")
             reduction = self.statuses.get_all(target_uid, "固伤降低")
@@ -2150,24 +2208,24 @@ class Engine(object):
                 # 词条里的「攻击伤害倍率 × ARG」按百分数倍率取（200% 技能取 200）：对照战报中
                 # [固伤提升·5000] 在 200% 技能上正好多出 1,000,000，且格挡时不减半（见 RULE_STATUS「固伤与全伤」）
                 # 同名不同数值的固伤/全伤各自保存（status.VALUE_KEYED），这里逐份相加
-                if fixed:                        # 固伤提升：伤害增加「攻击倍率(百分数) × ARG」
+                if fixed and not whiteboard:     # 固伤提升：伤害增加「攻击倍率(百分数) × ARG」
                     value, notes = value + fixed_up, list(notes) + ["固伤提升 %s" % fixed_up]
                     post_ops.append(lambda v, d=fixed_up: v + d)
-                if whole:                        # 全伤提升：伤害增加「攻击倍率(百分数) × ARG」，不受暴击、格挡影响
+                if whole and not whiteboard:     # 全伤提升：伤害增加「攻击倍率(百分数) × ARG」，不受暴击、格挡影响
                     value, notes = value + whole_up, list(notes) + ["全伤提升 %s" % whole_up]
                     post_ops.append(lambda v, d=whole_up: v + d)
-                if instant is not None and not probability_instant:
+                if instant is not None and not probability_instant and not whiteboard:
                     value, notes = value + instant_up, list(notes) + ["瞬杀固伤提升 %s" % instant_up]
                     post_ops.append(lambda v, d=instant_up: v + d)
                     self.consume_status(actor_uid, "瞬杀", source)
-                if reduction:
+                if reduction and not whiteboard:
                     value, notes = max(0, value - fixed_down), list(notes) + ["固伤降低 %s" % fixed_down]
                     post_ops.append(lambda v, d=fixed_down: max(0, v - d))
-                if solid is not None:
+                if solid is not None and not whiteboard:
                     value, notes = max(0, value - solid_down), list(notes) + [
                         "坚固防御降低定值伤害 %s" % solid_down]
                     post_ops.append(lambda v, d=solid_down: max(0, v - d))
-                if probability_instant:
+                if probability_instant and not whiteboard:
                     v0 = math.floor(value)
                     if applied_value is not None:
                         if components is not None:
@@ -2196,7 +2254,7 @@ class Engine(object):
                     self.consume_status(actor_uid, "瞬杀", source)
                 unscaled_value = math.floor(value)
                 unscaled_ops = list(post_ops) + [math.floor]
-                if self.rules["final_down"] == "mul" and t.final_down:
+                if (self.rules["final_down"] == "mul" and t.final_down and not whiteboard):
                     final_factor = components["final_factor"] if components is not None else 1.0
                     if components is None:
                         for final_value, _final_source in t.final_down:

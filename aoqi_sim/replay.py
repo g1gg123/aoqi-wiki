@@ -10,10 +10,8 @@ from collections import Counter
 from aoqi_client.protocol import explain_execute_code
 
 from . import miracle as miracle_rules
-from .engine import REPEAT_PREFIX, Engine
-
-# 精灵试用的白板精英（战报 raceId；外观为御界次元·龙尊）：特殊属性全为 0
-WHITEBOARD_RACES = (166645,)
+# 精灵试用的白板精英（战报 raceId；外观为御界次元·龙尊）：常量只在引擎侧定义一份
+from .engine import REPEAT_PREFIX, WHITEBOARD_RACES, Engine
 from .model import uid_of
 
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),

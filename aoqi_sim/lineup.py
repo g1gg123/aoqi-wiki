@@ -20,6 +20,7 @@ from aoqi_client.panel import panel_from_codes, template_key
 from aoqi_client.summon import base_race
 
 from .carry import MODELED_KINDS, carry_kind, owner_has_carry, carry_support_reason, book_effects_for
+from .engine import WHITEBOARD_RACES
 from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
 from .inputs import (ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT, _add_hero_skill_effects, _apply_formation_code,
                      _apply_self_element, _assemble, _dictionary_element, _element_skill_plugin,
@@ -39,7 +40,8 @@ from .transform import (SELF_ELEMENT_SKILL, element_skill_attribute, element_ski
 
 _LOG = logging.getLogger(__name__)
 
-WHITEBOARD_RACE = 166645                  # [灵初]御界次元·龙尊（白板精英），图鉴 job 32 → 魔法、属性 27
+# [灵初]御界次元·龙尊（白板精英），图鉴 job 32 → 魔法、属性 27；raceId 只在引擎侧定义一份
+WHITEBOARD_RACE = WHITEBOARD_RACES[0]
 WHITEBOARD_HP_BASE = 5544                 # 开战生命 = 设定值 + 5544（实测 3632～5608 浮动，原因未明）
 WHITEBOARD_RANGES = {"生命": (10000000, 1000000000), "超物攻": (100000, 3000000), "超魔攻": (100000, 3000000),
                      "超物防": (100000, 3000000), "超魔防": (100000, 3000000)}
