@@ -1104,7 +1104,8 @@ async function main() {
     const groups = diag.groupDiagnosticTurns(turnRecords);
     check("诊断分组：开战/完整回合/大回合结算",
       groups.length === 5 && groups[0].kind === "start" && groups[1].kind === "turn" &&
-      groups[2].kind === "round" && groups[3].kind === "turn" && groups[4].kind === "round");
+      groups[2].kind === "round" && groups[3].kind === "turn" && groups[4].kind === "round" &&
+      groups[4].records.map((r) => r.record).join(",") === "7,8");
     check("诊断分组：同方同 pr 连续合并成一条完整回合",
       groups[1].team === "0" && groups[1].playerRound === 1 && groups[1].steps.length === 2 &&
       groups[1].firstRecord === 2 && groups[1].lastRecord === 3);
@@ -1113,10 +1114,81 @@ async function main() {
       groups[3].firstRecord === 5 && groups[3].lastRecord === 6);
     check("诊断分组：代表事件后接另一方成大回合结算",
       groups[2].kind === "round" && groups[2].round === 1 && groups[2].records.length === 1 &&
-      groups[2].firstRecord === 4 && groups[2].lastRecord === 4 &&
-      groups[4].firstRecord === 7 && groups[4].lastRecord === 8);
+      groups[2].firstRecord === 4 && groups[2].lastRecord === 4);
     check("诊断分组：开战前代表事件成开战结算",
       groups[0].kind === "start" && groups[0].records.length === 1 && groups[0].pre[0].record === 1);
+
+    // 修正规则 1/3：同方代表事件后紧跟**同方新回合**（pr 不同）时进新回合的 pre，旧回合不变
+    const newTurnRecords = [
+      diagRecord(1, { unit: "1:300", team: 1, playerRound: 2, round: 2, regular: true, skillId: 207560 }),
+      representer(2, 1, 2, 200047),
+      diagRecord(3, { unit: "1:300", team: 1, playerRound: 3, round: 2, regular: false, skillId: 107561 }),
+      diagRecord(4, { unit: "1:300", team: 1, playerRound: 3, round: 2, regular: false, skillId: 107561 }),
+    ];
+    const newTurnGroups = diag.groupDiagnosticTurns(newTurnRecords);
+    check("诊断分组修正：同方代表事件后接同方新回合进新回合 pre",
+      newTurnGroups.length === 2 &&
+      newTurnGroups[0].kind === "turn" && newTurnGroups[0].playerRound === 2 &&
+      newTurnGroups[0].records.length === 1 && newTurnGroups[0].pre.length === 0 &&
+      newTurnGroups[1].kind === "turn" && newTurnGroups[1].playerRound === 3 &&
+      newTurnGroups[1].pre.map((r) => r.record).join(",") === "2" &&
+      newTurnGroups[1].steps.map((r) => r.record).join(",") === "3,4" &&
+      newTurnGroups[1].firstRecord === 2 && newTurnGroups[1].lastRecord === 4 &&
+      newTurnGroups[1].regular === false);
+
+    // 修正规则 1/2：双方交替的连续代表事件不被切开——开战前整段成一条开战结算
+    const alternatingStart = [
+      representer(1, 1, 1, 200047),
+      representer(2, 0, 1, 200048),
+      representer(3, 1, 1, 200047),
+      representer(4, 0, 1, 200048),
+      diagRecord(5, { unit: "1:200", team: 1, playerRound: 1, round: 1, regular: true, skillId: 207560 }),
+    ];
+    const altStartGroups = diag.groupDiagnosticTurns(alternatingStart);
+    check("诊断分组修正：交替代表事件合成一条开战结算",
+      altStartGroups.length === 2 && altStartGroups[0].kind === "start" &&
+      altStartGroups[0].records.map((r) => r.record).join(",") === "1,2,3,4" &&
+      altStartGroups[1].kind === "turn" && altStartGroups[1].pre.length === 0 &&
+      altStartGroups[1].records.map((r) => r.record).join(",") === "5");
+
+    // 修正规则 4：段末与下一条出手同方的部分进 pre，其余前部按大回合号成结算组
+    const splitRecords = [
+      diagRecord(1, { unit: "1:300", team: 1, playerRound: 1, round: 1, regular: true, skillId: 207560 }),
+      representer(2, 0, 2, 200047),
+      representer(3, 1, 3, 200048),
+      representer(4, 0, 2, 200047),
+      diagRecord(5, { unit: "1:300", team: 1, playerRound: 1, round: 1, regular: true, skillId: 207560 }),
+    ];
+    const splitGroups = diag.groupDiagnosticTurns(splitRecords);
+    check("诊断分组修正：段末同方部分进 pre、其余前部成大回合结算",
+      splitGroups.length === 4 &&
+      splitGroups[0].kind === "turn" && splitGroups[0].playerRound === 1 &&
+      splitGroups[0].records.map((r) => r.record).join(",") === "1,5" &&
+      splitGroups[1].kind === "round" && splitGroups[1].round === 2 &&
+      splitGroups[1].records.map((r) => r.record).join(",") === "2" &&
+      splitGroups[2].kind === "round" && splitGroups[2].round === 3 &&
+      splitGroups[2].records.map((r) => r.record).join(",") === "3" &&
+      splitGroups[3].kind === "round" && splitGroups[3].round === 2 &&
+      splitGroups[3].records.map((r) => r.record).join(",") === "4");
+    // 交替的同大回合号部分合成一条结算组
+    const settleRecords = [
+      diagRecord(1, { unit: "1:300", team: 1, playerRound: 1, round: 1, regular: true, skillId: 207560 }),
+      representer(2, 0, 2, 200047),
+      representer(3, 1, 2, 200048),
+      representer(4, 0, 2, 200047),
+      representer(5, 1, 3, 200048),
+      representer(6, 0, 4, 200047),
+      representer(7, 1, 2, 200048),
+      diagRecord(8, { unit: "1:300", team: 1, playerRound: 2, round: 2, regular: true, skillId: 207560 }),
+    ];
+    const settleGroups = diag.groupDiagnosticTurns(settleRecords);
+    check("诊断分组修正：没有同方后缀时整段按大回合号成结算组",
+      settleGroups.length === 5 &&
+      settleGroups[1].kind === "round" && settleGroups[1].round === 2 &&
+      settleGroups[1].records.map((r) => r.record).join(",") === "2,3,4" &&
+      settleGroups[2].kind === "round" && settleGroups[2].round === 3 &&
+      settleGroups[3].kind === "round" && settleGroups[3].round === 4 &&
+      settleGroups[4].kind === "turn" && settleGroups[4].steps.map((r) => r.record).join(",") === "8");
 
     // 缺完整回合信息（键在但值全空）的旧记录 → 每条 flat，保持原平铺顺序
     const flatGroups = diag.groupDiagnosticTurns([
@@ -1142,11 +1214,19 @@ async function main() {
       turnTitleText.includes("白骑士 普攻(107001)") && !turnTitleText.includes("免疫"));
     check("诊断标题：免疫数按全部步骤的免疫目标计",
       diag.turnTitle(groups[1], cfgNames, cfgNameOf).includes("免疫 1") && !turnTitleText.includes("免疫"));
-    check("诊断标题：开战与大回合结算",
-      diag.turnTitle(groups[0], cfgNames, cfgNameOf) === "#1　开战结算　1 项" &&
-      diag.turnTitle(groups[2], cfgNames, cfgNameOf) === "#4　大回合 1 结算　1 项");
+    check("诊断标题：开战与大回合结算不带 #N 前缀与定位提示",
+      diag.turnTitle(groups[0], cfgNames, cfgNameOf) === "开战结算　1 项" &&
+      diag.turnTitle(groups[2], cfgNames, cfgNameOf) === "大回合 1 结算　1 项");
+    check("诊断标题：没有 team_sides 时阵营与「第」之间有空格",
+      diag.turnTitle(groups[1], { unit_names: cfgNames.unit_names }, cfgNameOf)
+        .includes("队伍 0 第 1 个完整回合"));
     check("诊断标题：缺技能名退回技能号",
+      diag.turnTitle(groups[1], { unit_names: cfgNames.unit_names }, cfgNameOf).includes("超杀「天雷破」(206510)") === false &&
       diag.turnTitle(groups[1], { unit_names: cfgNames.unit_names }, cfgNameOf).includes("超杀(206510)"));
+    check("诊断步骤小标题：按规格 4.2 的写法",
+      diag.stepTitle(turnRecords[1], 1, cfgNames, cfgNameOf) === "1. 超凡无双·超能 超杀「天雷破」(206510)" &&
+      diag.stepTitle(turnRecords[5], 2, cfgNames, cfgNameOf) === "2. 白骑士 普攻(107001)" &&
+      diag.stepTitle(turnRecords[5], 1, { unit_names: {} }, () => "甲") === "1. 甲 普攻(107001)");
     const diagLog = [{ record: 1, type: "开战" }, { record: 3, type: "超杀" }, { record: 6, type: "普攻" }];
     const selected = [];
     const builtGroups = {
@@ -1177,11 +1257,20 @@ async function main() {
     firstDetails.open = true;
     firstDetails.dispatchEvent({ type: "toggle" });
     check("诊断折叠：展开后有步骤小标题与结算后",
-      groupBox.textContent.includes("1. 左阵「超凡无双·超能」　技能「天雷破」（206510）") &&
-      groupBox.textContent.includes("2. 左阵「超凡无双·超能」") &&
+      groupBox.textContent.includes("1. 超凡无双·超能 超杀「天雷破」(206510)") &&
+      groupBox.textContent.includes("2. 超凡无双·超能") &&
       groupBox.textContent.includes("结算后：左阵「超凡无双·超能」 生命 800") &&
       groupBox.textContent.includes("右阵「白骑士」 生命 0〔阵亡〕") &&
       firstDetails.querySelectorAll(".diag-final").length === 1);
+    check("诊断折叠：展开后有步骤小标题与结算后",
+      groupBox.textContent.includes("1. 超凡无双·超能 超杀「天雷破」(206510)") &&
+      groupBox.textContent.includes("2. 超凡无双·超能") &&
+      groupBox.textContent.includes("结算后：左阵「超凡无双·超能」 生命 800") &&
+      groupBox.textContent.includes("右阵「白骑士」 生命 0〔阵亡〕") &&
+      firstDetails.querySelectorAll(".diag-final").length === 1);
+    check("诊断折叠：组标题不带 #N 前缀与定位提示",      !groupBox.textContent.includes("（无引擎日志，就近定位）") &&
+      !groupBox.querySelectorAll(".diag-title")[2].textContent.includes("#") &&
+      groupBox.querySelectorAll(".diag-records")[1].textContent.includes("#2～#3"));
     const extraDetails = groupBox.querySelectorAll(".diag-group")[3];
     extraDetails.open = true;
     extraDetails.dispatchEvent({ type: "toggle" });

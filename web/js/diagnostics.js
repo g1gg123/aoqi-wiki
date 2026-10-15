@@ -729,6 +729,15 @@ function skillTitle(skillId, names) {
   return kind + (name ? "「" + name + "」" : "") + "(" + idStr + ")";
 }
 
+// 步骤小标题（规格 4.2）：「1. 万始归终·极 超杀「万法终极归一」(207532)」——不带「#N」，不写「技能」二字前缀
+export function stepTitle(rec, index, names, nameOf) {
+  if (!rec) return "";
+  const name = nameOf || ((uid) => ((names && names.unit_names && names.unit_names[uid]) || uid));
+  const actor = rec.unit ? name(rec.unit) : "—";
+  const skill = skillTitle(rec.skillId, names);
+  return (index === null || index === undefined ? "" : index + ". ") + actor + (skill ? " " + skill : "");
+}
+
 // 组内免疫数：全部步骤 attack.targets[] 里 flags.immunity 为真的目标数
 function groupImmuneCount(group) {
   let n = 0;
@@ -768,14 +777,20 @@ export function groupDiagnosticTurns(records) {
   return finalizeGroups(list, makeGroup, pushRepresenter);
 }
 
-// 按完整回合划分（规格 2）：同方同 pr 的连续出手 = 一个完整回合，紧接其后的同方代表事件并入前置
+// 按完整回合划分（批 4 修正版）：
+// 1) 一段连续的代表事件（中间没有出手，不论哪一方）整体处理，N = 紧接其后的第一条出手记录；
+// 2) 这段在第一条出手之前 → 整段成一条「开战结算」；
+// 3) 否则从这段末尾往前取与 N 同方的连续部分 → 作为 N 所在**新**完整回合的 pre（绝不再并进之前已有步骤的回合）；
+// 4) 剩下的前部（以及没有 N 的整段）→ 按大回合号切成「大回合 R 结算」，同号连续部分合并成一条；
+// 5) 出手记录照旧：同方同 pr 连续合并成一个完整回合。
 function finalizeGroups(list, makeGroup, pushRepresenter) {
   const rows = list.map((rec) => ({
     rec, skill: rec.kind !== "representer_event",
     team: rec.unit ? String(rec.unit).split(":")[0] : (rec.team === null || rec.team === undefined ? null : String(rec.team)),
     playerRound: rec.playerRound, round: rec.round, regular: rec.regular !== false,
   }));
-  const groups = [];
+  const groups = [];                                  // turn / start 组（按出现顺序）
+  const roundGroups = [];                             // 「大回合 R 结算」组（最后按记录号插回顺序）
   let i = 0;
   let sawSkill = false;
   let pending = null;
@@ -783,16 +798,37 @@ function finalizeGroups(list, makeGroup, pushRepresenter) {
     if (pending && (pending.pre.length || pending.steps.length)) groups.push(pending);
     pending = null;
   };
+  const newTurn = (row, team) => {
+    flushPending();
+    pending = makeGroup("turn", []);
+    pending.team = team;
+    pending.playerRound = row.playerRound;
+    pending.round = row.round;
+    pending.regular = row.regular;
+    return pending;
+  };
+  const absorbPre = (group, recs) => {
+    group.pre.push(...recs);
+    group.records.push(...recs);
+    if (group.firstRecord === null) group.firstRecord = recs[0].record;
+    group.lastRecord = recs[recs.length - 1].record;
+  };
+  // 一段代表事件的前部按大回合号切分，相邻同号的合并成一条
+  const pushSettlements = (items) => {
+    let k = 0;
+    while (k < items.length) {
+      const round = items[k].round;
+      let end = k + 1;
+      while (end < items.length && items[end].round === round) end += 1;
+      roundGroups.push(pushRepresenter(items.slice(k, end).map((r) => r.rec), round));
+      k = end;
+    }
+  };
   while (i < rows.length) {
     const row = rows[i];
     if (row.skill) {
       if (!pending || pending.kind !== "turn" || pending.team !== row.team || pending.playerRound !== row.playerRound) {
-        flushPending();
-        pending = makeGroup("turn", []);
-        pending.team = row.team;
-        pending.playerRound = row.playerRound;
-        pending.round = row.round;
-        pending.regular = row.regular;
+        newTurn(row, row.team);
       }
       pending.steps.push(row.rec);
       pending.records.push(row.rec);
@@ -802,50 +838,55 @@ function finalizeGroups(list, makeGroup, pushRepresenter) {
       i += 1;
       continue;
     }
-    // 连续的代表事件：同一方的算一段（换方就断开，规格 2 的「一段连续的代表事件」）
-    const runTeam = row.team;
+    // 一段连续的代表事件（不论哪一方，中间只要没有出手就属同一段）
     let j = i;
-    while (j < rows.length && !rows[j].skill && rows[j].team === runTeam) j += 1;
+    while (j < rows.length && !rows[j].skill) j += 1;
     const run = rows.slice(i, j);
-    const nextIsSkill = j < rows.length && rows[j].skill;
-    // 紧接其后的第一条出手记录与它们同一方 → 并入那个完整回合的「完整回合开始前」
-    const sameSide = nextIsSkill && runTeam !== null && rows[j].team === runTeam;
     if (!sawSkill && !pending) {
-      // 第一条出手之前：开战结算（规格 4.1 的「开战前代表事件成开战结算」）
+      // 第一条出手之前：整段成一条开战结算
       const group = makeGroup("start", run.map((r) => r.rec));
       group.pre = group.records;
       groups.push(group);
-    } else if (sameSide) {
-      if (!pending || pending.kind !== "turn" || pending.team !== runTeam) {
-        flushPending();
-        pending = makeGroup("turn", []);
-        pending.team = runTeam;
-        pending.playerRound = rows[j].playerRound;
-        pending.round = rows[j].round;
-        pending.regular = rows[j].regular;
+      i = j;
+      continue;
+    }
+    const next = j < rows.length ? rows[j] : null;    // N：紧接其后的第一条出手记录
+    if (next && next.team !== null) {
+      // 从末尾往前取与 N 同方的连续部分 → N 所在新完整回合的 pre
+      let k = j;                                      // k 指向段内第一个「属于 pre」的下标
+      while (k > i && rows[k - 1].team === next.team) k -= 1;
+      const preRows = rows.slice(k, j);
+      if (preRows.length) {
+        newTurn(next, next.team);
+        absorbPre(pending, preRows.map((r) => r.rec));
       }
-      pending.pre.push(...run.map((r) => r.rec));
-      pending.records.push(...run.map((r) => r.rec));
-      if (pending.firstRecord === null) pending.firstRecord = run[0].rec.record;
-      pending.lastRecord = run[run.length - 1].rec.record;
+      pushSettlements(rows.slice(i, k));
     } else {
+      // 段后没有出手：整段按大回合号成结算组
       flushPending();
-      groups.push(pushRepresenter(run.map((r) => r.rec), run[0].round));
+      pushSettlements(run);
     }
     i = j;
   }
   flushPending();
-  return groups;
+  // 结算组按起始记录号插回顺序（代表事件按「大回合号切分」后顺序与记录号一致）
+  const all = groups.concat(roundGroups);
+  all.sort((a, b) => {
+    const av = a.firstRecord === null || a.firstRecord === undefined ? -1 : a.firstRecord;
+    const bv = b.firstRecord === null || b.firstRecord === undefined ? -1 : b.firstRecord;
+    return av - bv;
+  });
+  return all;
 }
 
-// 组标题（规格 4.1 turnTitle）：turn/start/round/flat；文字与单块标题口径一致
+// 组标题（规格 4.1 turnTitle）：turn/start/round/flat。
+// 三类新组的标题不带「#N」前缀、不带定位模式提示（提示只在点击定位后显示）；记录号范围由调用方另加。
 export function turnTitle(group, names, nameOf) {
   if (!group) return "";
   const headRecord = (group.records || [])[0] || null;
-  // 开战/大回合结算组保留「#记录号」前缀（与原来单块标题一致，便于对照战报记录）
-  if (group.kind === "start") return "#" + text(group.firstRecord) + "　开战结算　" + (group.records || []).length + " 项";
+  if (group.kind === "start") return "开战结算　" + (group.records || []).length + " 项";
   if (group.kind === "round") {
-    return "#" + text(group.firstRecord) + "　大回合 " + text(group.round) + " 结算　" + (group.records || []).length + " 项";
+    return "大回合 " + text(group.round) + " 结算　" + (group.records || []).length + " 项";
   }
   if (group.kind !== "turn") {
     return headRecord ? recordHeadTitle(headRecord, names, nameOf) : "";
@@ -853,8 +894,11 @@ export function turnTitle(group, names, nameOf) {
   const steps = group.steps || [];
   const first = steps[0] || null;
   const pre = group.pre || [];
+  // 没有 team_sides 时阵营与「第」之间加空格（「队伍 1 第 1 个完整回合」）
+  const sides = names && names.team_sides;
+  const teamPart = sides ? teamLabel(group.team, names) : teamLabel(group.team, names) + " ";
   const parts = ["大回合 " + text(group.round),
-    teamLabel(group.team, names) + "第 " + text(group.playerRound) + " 个完整回合"];
+    teamPart + "第 " + text(group.playerRound) + " 个完整回合"];
   if (group.regular) {
     parts.push("（常规）");
   } else if (pre.length) {
@@ -1418,9 +1462,10 @@ export function renderDiagnostics(container, built, options) {
     for (const group of diagGroups) {
       if (!groupVisible(group)) continue;
       const loc = locateOf(group.lastRecord);
-      const title = turnTitle(group, names, nameOf) + locateSuffix(loc);
+      // 三类新组的标题不带定位提示（点击定位后的提示在详情面板里）
+      const title = turnTitle(group, names, nameOf);
       const summary = el("summary", { class: "diag-head" },
-        el("span", { class: "diag-title" }, title),
+        el("span", { class: "diag-title" }, title + (group.kind === "flat" ? locateSuffix(loc) : "")),
         el("span", { class: "muted diag-records" }, "　#" + text(group.firstRecord) + "～#" + text(group.lastRecord)));
       const body = el("div", { class: "diag-body" });
       const mark = el("span", { class: "diag-mark" }, "▶");
@@ -1441,8 +1486,7 @@ export function renderDiagnostics(container, built, options) {
         }
         const steps = group.steps || [];
         steps.forEach((rec, idx) => {
-          const stepTitle = (idx + 1) + ". " + recordHeadTitleOf(rec).replace(/^#[^　]*　/, "");
-          const stepNode = el("div", { class: "diag-subhead diag-step" }, stepTitle);
+          const stepNode = el("div", { class: "diag-subhead diag-step" }, stepTitle(rec, idx + 1, names, nameOf));
           if (typeof opt.onSelect === "function") {
             stepNode.addEventListener("click", (ev) => {
               if (ev && ev.stopPropagation) ev.stopPropagation();

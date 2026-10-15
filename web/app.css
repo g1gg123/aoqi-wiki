@@ -249,12 +249,14 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 .diag-engine-status .diag-engine-line { padding-left: 8px; margin-top: 2px; color: var(--muted); }
 .diag-unit-select { margin-left: 8px; padding: 2px 6px; font-size: 12px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 3px; }
 /* 协议诊断按完整回合折叠（批 4）：一条 = 一方的一个完整回合，默认折叠 */
+/* summary 的浏览器默认三角必须关掉，否则标题前会出现两个 ▶（自定义的 .diag-mark + 默认三角） */
 .diag-list .diag { display: flex; gap: 4px; align-items: flex-start; cursor: default; }
 .diag-mark { color: var(--muted); font-size: 11px; line-height: 18px; flex: 0 0 auto; }
 .diag-group { flex: 1 1 auto; min-width: 0; }
-.diag-group > summary.diag-head { cursor: pointer; font-weight: 600; word-break: break-all; }
-.diag-group > summary.diag-head:hover { color: var(--accent); }
+.diag-group > summary.diag-head { cursor: pointer; font-weight: 600; word-break: break-all; list-style: none; }
 .diag-group > summary.diag-head::-webkit-details-marker { display: none; }
+.diag-group > summary.diag-head::marker { content: ""; }
+.diag-group > summary.diag-head:hover { color: var(--accent); }
 .diag-group[open] > summary.diag-head { border-bottom: 1px solid var(--line); padding-bottom: 2px; margin-bottom: 2px; }
 .diag-records { font-weight: normal; font-size: 11px; }
 .diag-body { padding-left: 4px; }
