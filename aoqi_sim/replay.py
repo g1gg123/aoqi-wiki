@@ -1246,6 +1246,7 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             turns[team], prev_side = turn, team
             if isinstance(turn, int):
                 eng.queue.turns[team] = turn
+            eng.turn = turn if isinstance(turn, int) else eng.turn
             eng.begin_turn(team, actor if actor in eng.units else None, opener="regular")
             if eng.queue.immediate:
                 eng.queue.immediate.clear()
