@@ -849,6 +849,16 @@ async function main() {
     check("simrecords 默认视图不显示计数行", !countHost.textContent.includes("格挡之力") &&
       countHost.textContent.includes("已隐藏 1 项计数"));
 
+    // 试用回放交换左右：按 teamSides 写阵营；不传时恢复队 0 = 左阵
+    const swapHost = new StubElement("div");
+    simrec.renderSimRecords(swapHost, { notes: [], records: [records.records[1]] },
+      { nameOf, filters: {}, teamSides: { "0": "右阵", "1": "左阵" } });
+    const plainHost = new StubElement("div");
+    simrec.renderSimRecords(plainHost, { notes: [], records: [records.records[1]] }, { nameOf, filters: {} });
+    const swapTeam = records.records[1].team;
+    check("simrecords 按 teamSides 写阵营", swapHost.textContent.includes(swapTeam === 0 ? "右阵第" : "左阵第") &&
+      plainHost.textContent.includes(swapTeam === 0 ? "左阵第" : "右阵第"));
+
     const snapLines = simrec.snapshotLines({ snapshot }, {}, nameOf);
     check("simrecords 快照行", snapLines.length === 2 && snapLines[0].text.includes("生命 200/300") &&
       snapLines[0].text.includes("灵盾 0") && snapLines[0].text.includes("气势 50") &&

@@ -2108,7 +2108,31 @@ def _sim_battle(sim, root, run, index):
                              "max_hp": (summon.get("initial") or {}).get("max_hp") or _unit_max_hp(summon)})
         units.append(item)
         known[uid] = item
-    # 战斗记录：现场用 input.json + 本场日志整理注入，不写回 battle-<i>.json；失败只写说明
+    out = {"units": units, "log": data.get("log") or [], "winner": data.get("winner"),
+           "reason": data.get("reason"), "unsupported": data.get("unsupported") or []}
+    _attach_sim_records(sim, inp, data, out)
+    return out
+
+
+def _replay_sim_records(sim, root, replay_dir, program_dir, data):
+    """重放（含试用回放单场）也注入战斗记录：输入文件按 load_replay 的同一套规则找。"""
+    if not data.get("log"):
+        return
+    inp = None
+    try:
+        path, _error = webdata._find_input(root, replay_dir, program_dir, data.get("input"))
+        if path is not None:
+            inp = _read_json(path)
+    except (OSError, ValueError, AttributeError):
+        inp = None
+    _attach_sim_records(sim, inp, data, data)
+
+
+def _attach_sim_records(sim, inp, data, out):
+    """战斗记录：现场用输入 + 本场日志整理，写进 out 的 sim_records/sim_records_note/sim_records_skill_names。
+
+    试用模拟单场与重放（/api/replay）共用；不写回文件，整理失败只写说明，不挡住回放。
+    """
     sim_records = None
     sim_records_note = None
     if inp is not None:
@@ -2137,10 +2161,9 @@ def _sim_battle(sim, root, run, index):
                     sim_records_skill_names[key] = item["name"]
         except Exception:                               # 资源不可用等：技能名缺失不影响记录显示
             sim_records_skill_names = {}
-    return {"units": units, "log": data.get("log") or [], "winner": data.get("winner"),
-            "reason": data.get("reason"), "unsupported": data.get("unsupported") or [],
-            "sim_records": sim_records, "sim_records_note": sim_records_note,
-            "sim_records_skill_names": sim_records_skill_names}
+    out["sim_records"] = sim_records
+    out["sim_records_note"] = sim_records_note
+    out["sim_records_skill_names"] = sim_records_skill_names
 
 
 def _unit_max_hp(unit):
@@ -2798,7 +2821,9 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return result
         if path == "/api/replay":
             rel = param(query, "path")
-            replay_res = webdata.load_replay(root, existing_dir(rel, True), program_dir)
+            replay_dir = existing_dir(rel, True)
+            replay_res = webdata.load_replay(root, replay_dir, program_dir)
+            _replay_sim_records(sim, root, replay_dir, program_dir, replay_res)
             return _inject_replay_names(sim, replay_res)
         if path == "/api/catalog":
             return _catalog(need_sim(), flat)

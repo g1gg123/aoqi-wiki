@@ -62,7 +62,7 @@ export function mountReplay(c, data, options) {
   const timelineBox = el("div", { class: "pane" });
   const detailBox = el("div", { class: "pane detail" });
   const diagBox = el("div", { class: "pane diagnostics" });
-  // 战斗记录视图（只有试用模拟链路带 data.sim_records）：纯 DOM 容器，渲染逻辑在 simrecords.js
+  // 战斗记录视图（试用模拟单场与重放都由服务端注入 data.sim_records）：纯 DOM 容器，渲染逻辑在 simrecords.js
   const recSwitchBar = el("div", { class: "simrec-switch" });
   const recNoteBox = el("div", { class: "simrec-note-box" });
   const recordsBox = el("div", { class: "pane simrec-pane" });
@@ -155,7 +155,7 @@ export function mountReplay(c, data, options) {
     },
   });
 
-  // 战斗记录 / 原始事件切换：只在服务端注入了 sim_records 时出现（查看器真实重放保持原样）
+  // 战斗记录 / 原始事件切换：只在服务端注入了 sim_records 时出现（重放缺输入或日志时保持原样）
   const simRecords = data.sim_records || null;
   const skillNames = data.sim_records_skill_names || {};
   if (simRecords) {
@@ -185,7 +185,7 @@ export function mountReplay(c, data, options) {
     }
 
     renderSimRecords(recordsBox, simRecords, {
-      nameOf, units, names, skillNames, filters,
+      nameOf, units, names, skillNames, filters, teamSides: data.team_sides || null,
       onSelect: (sel) => { if (sel && sel.seq !== undefined) selectSeq(sel.seq); },
     });    setView(view);
   } else if (simulated) {

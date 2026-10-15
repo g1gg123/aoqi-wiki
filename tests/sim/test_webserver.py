@@ -70,6 +70,21 @@ def test_api_replay(server):
     assert status == 200 and data["checks"][0]["key"] == "vigour" and data["units"] is None
 
 
+def test_api_replay_sim_records(server, tmp_path):
+    # 重放（含试用回放单场）有输入与日志时也注入战斗记录；缺输入时只写说明
+    d = os.path.join(str(tmp_path), "replays", "r2")
+    write_json(os.path.join(d, "input.json"), {"units": [{"uid": "0:1", "name": "甲", "team": 0, "slot": 0}]})
+    write_json(os.path.join(d, "replay.json"), {"checks": [], "input": "input.json",
+                                                 "log": [{"type": "开战", "seq": 1}]})
+    status, _, body = get(server + "/api/replay?path=replays/r2")
+    data = json.loads(body)
+    assert status == 200 and isinstance(data["sim_records"], dict) and data["sim_records_note"] is None
+    assert "records" in data["sim_records"] and isinstance(data["sim_records_skill_names"], dict)
+    _, _, body = get(server + "/api/replay?path=regress/r1/out/c1")
+    data = json.loads(body)
+    assert data.get("sim_records") is None
+
+
 @pytest.mark.parametrize("url,code", [
     ("/api/replay?path=../x", 400), ("/api/replay", 400), ("/api/replay?path=regress", 404),
     ("/api/nope", 404), ("/nope.js", 404), ("/../secret", 404)])

@@ -43,7 +43,11 @@ function listText(values, nameOf) {
   return items.length > 3 ? head + " 等 " + items.length + " 位" : head;
 }
 
+// 试用回放可能交换左右：调用方传 teamSides（{"0": "左阵"|"右阵", "1": …}）时按它写，否则队 0 = 左阵
+let currentTeamSides = null;
+
 function sideLabel(team) {
+  if (currentTeamSides && currentTeamSides[String(team)]) return currentTeamSides[String(team)];
   if (team === 0 || team === "0") return "左阵";
   if (team === 1 || team === "1") return "右阵";
   return "队伍 " + text(team);
@@ -391,6 +395,7 @@ function renderOther(rec, names, nameOf, options) {
 
 export function renderSimRecords(container, built, options) {
   const opt = options || {};
+  currentTeamSides = opt.teamSides || null;
   const nameOf = opt.nameOf || ((uid) => (opt.names && opt.names[uid]) || uid);
   // filters 沿用调用方传进来的同一个对象（开关变更要能跨重绘保留）；漏给的开关用默认值补齐（计数默认隐藏）
   const defaults = defaultFilters();
