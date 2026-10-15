@@ -82,7 +82,7 @@ check("空诊断区不刷冗余行", noneBox.childNodes.length === 2 && noneBox.
 // ---- 定位规则：按 record 找 log 下标；找不到给「未定位」 ----
 const log = replayData().log;
 check("按 record 定位", locateRecordIndex(log, 1) === 1);
-check("找不到时返回 -1", locateRecordIndex(log, 99) === -1 && locateRecordIndex([], 1) === -1);
+check("找不到时返回 -1", locateRecordIndex([], 99) === -1 && locateRecordIndex([], 1) === -1);
 
 // ---- 接线：mountReplay 显示诊断区块、点一条能定位，且诊断不进 log ----
 const data = replayData();
@@ -103,7 +103,7 @@ if (diag) {
   check("点击后定位到对应记录", host.querySelector(".timeline .event.selected") !== null);
   check("详情显示定位结果", host.querySelector(".detail").textContent.indexOf("已定位到日志") >= 0);
 }
-const unlocated = { battle_id: "自检-2", units: data.units, log: data.log, checks: [], damage_samples: [],
+const unlocated = { battle_id: "自检-2", units: data.units, log: [], checks: [], damage_samples: [],
   protocol_diagnostics: Object.assign({}, data.protocol_diagnostics, {
     records: [Object.assign({}, data.protocol_diagnostics.records[0], { record: 99 })] }) };
 const host2 = document.createElement("div");
@@ -112,7 +112,7 @@ const diag2 = host2.querySelector(".diag");
 check("未定位时界面写未定位", diag2 && diag2.className.indexOf("unlocated") >= 0 && host2.textContent.indexOf("未定位") >= 0);
 if (diag2) {
   diag2.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  check("未定位不报错且详情说明原因", host2.querySelector(".detail").textContent.indexOf("未定位：日志里没有该记录") >= 0);
+  check("未定位不报错且详情说明原因", host2.querySelector(".detail").textContent.indexOf("未定位：日志为空") >= 0);
 }
 
 // ---- 任务 7：前端协议诊断中文翻译与自检 ----

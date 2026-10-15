@@ -469,6 +469,8 @@ def _record_attack(rec):
             "killed": killed,
             "path": t.get("path"),
             "notes": list(tgt_att.get("notes") or []) if tgt_att else [],
+            # 原始 att_*/sb_* 字段值，供详情面板对照
+            "raw": dict(tgt_att.get("raw") or {}) if tgt_att else {},
         })
 
     if not attack_targets and not actor_vigour and not src_att:

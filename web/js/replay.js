@@ -5,7 +5,7 @@ import { foldState } from "./state.js";
 import { renderBoard } from "./board.js";
 import { createTimeline } from "./timeline.js";
 import { renderDetail } from "./detail.js";
-import { buildDiagnostics, locateRecordIndex, renderDiagnostics } from "./diagnostics.js";
+import { buildDiagnostics, locateRecord, locateRecordIndex, renderDiagnostics } from "./diagnostics.js";
 
 const DAMAGE_KEYS = ["damage_single", "damage_multi", "damage_range"];
 
@@ -104,10 +104,13 @@ export function mountReplay(c, data, options) {
   // 点一条诊断：按 record 找 log 下标并定位；找不到时写「未定位」，不报错
   renderDiagnostics(diagBox, diagnostics, {
     nameOf,
-    locate: (record) => locateRecordIndex(log, record),
+    units,
+    log,
+    locate: (record) => locateRecord(log, record),
     onSelect: (rec, located) => {
-      if (located >= 0) timeline.select(located);
-      renderDetail(detailBox, { kind: "diagnostics", data: rec, located: located >= 0 });
+      const idx = typeof located === "object" && located !== null ? located.index : located;
+      if (idx >= 0) timeline.select(idx);
+      renderDetail(detailBox, { kind: "diagnostics", data: rec, located });
       selectedDiff = null;
     },
   });

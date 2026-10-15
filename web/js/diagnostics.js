@@ -143,9 +143,13 @@ export function unitSide(uid, names) {
 
 // 单位显示名：有 unitSide 时返回 `右阵「名字」`，没有时返回 `「名字」`
 export function unitLabel(uid, names, nameOf) {
-  const name = nameOf ? nameOf(uid) : uid;
+  const name = nameOf ? nameOf(uid) : ((names && names.unit_names && names.unit_names[uid]) || uid);
   const side = unitSide(uid, names);
   return side ? side + "「" + name + "」" : "「" + name + "」";
+}
+
+export function canInferGiver(rec, ev) {
+  return !!(rec && rec.kind === "skill" && rec.unit && ev && ev.type === "状态出现" && ev.subject && ev.subject !== rec.unit);
 }
 
 export function changesetLines(rec, names, nameOf) {
@@ -179,11 +183,33 @@ export function changesetLines(rec, names, nameOf) {
   const formatEvent = (ev, phase, csNum) => {
     let actionText = "";
     let { effect, hidden } = getFlags(ev.buff_id);
+    let inferred = false;
     if (ev.type === "状态出现" || ev.type === "状态清除") {
       const verb = ev.type === "状态出现" ? "出现" : "清除";
-      actionText = targetPrefix(ev.subject) + verb + "状态「" + getBufName(ev.buff_id) + "」";
+      let giverPrefix = "";
+      if (canInferGiver(rec, ev)) {
+        giverPrefix = "[推断] " + unitLabel(rec.unit, names, nameOf) + " → ";
+        inferred = true;
+      }
+      actionText = giverPrefix + targetPrefix(ev.subject) + verb + "状态「" + getBufName(ev.buff_id) + "」";
     } else if (typeof ev.type === "string" && ev.type.startsWith("未知显示类型")) {
       actionText = targetPrefix(ev.subject) + ev.type + (ev.buff_id ? "（状态 " + ev.buff_id + "）" : "");
+    } else if (ev.t === 4 || (ev.type === "变化记录" && ev.kind === "buff_state_change" && ev.t === 4)) {
+      const bufName = getBufName(ev.buff_id);
+      // 玩家层主体后不留空格：「右阵（队伍 1） 玩家层「X」」
+      const subj = targetPrefix(ev.subject).replace(/\s+$/, "");
+      if (ev.consumed) {
+        actionText = subj + "「" + bufName + "」消耗 " + (ev.old != null ? ev.old : 0) + " → " + (ev.new != null ? ev.new : 0);
+      } else {
+        const delta = ev.delta != null ? ev.delta : 0;
+        const dStr = delta > 0 ? "+" + delta : (delta < 0 ? "−" + Math.abs(delta) : "0");
+        const maxStr = ev.max != null ? "，显示上限 " + ev.max : "";
+        actionText = subj + "「" + bufName + "」" + (ev.old != null ? ev.old : 0) + " → " + (ev.new != null ? ev.new : 0) +
+          "（" + dStr + maxStr + "）";
+        if (ev.capped) {
+          actionText += "（显示被上限截断，真实值见下一条）";
+        }
+      }
     } else if (ev.type === "变化记录") {
       const kindName = CHANGE_KIND_NAMES[ev.kind];
       const kStr = kindName ? kindName + "（变化记录 t=" + ev.t + "）" : "变化记录 t=" + ev.t;
@@ -208,6 +234,7 @@ export function changesetLines(rec, names, nameOf) {
       phase,
       changeset: csNum,
       text: header + "  " + actionText,
+      inferred,
       effect,
       hidden,
       raw: ev.raw,
@@ -255,6 +282,344 @@ export function changesetLines(rec, names, nameOf) {
       oldItems.sort((a, b) => a.changeset - b.changeset);
       lines.push(...oldItems);
     }
+  }
+
+  return lines;
+}
+
+export function attackLines(rec, names, nameOf, perspectiveUnit = null) {
+  if (!rec || !rec.attack || typeof rec.attack !== "object") return [];
+  const att = rec.attack;
+  const lines = [];
+
+  const actor = att.actor;
+  const targets = Array.isArray(att.targets) ? att.targets : [];
+
+  const fmtDmg = (s, isSingleSeg = false) => {
+    const parts = [];
+    if (s.shield !== null && s.shield !== undefined && s.shield !== 0) {
+      parts.push("灵盾吸收 " + Math.abs(s.shield));
+    }
+    if (s.hp !== null && s.hp !== undefined) {
+      if (s.hp === 0) {
+        if (isSingleSeg || parts.length === 0) {
+          parts.push("生命不变");
+        }
+      } else if (s.hp < 0) {
+        parts.push("生命 −" + Math.abs(s.hp));
+      } else {
+        parts.push("生命 +" + s.hp);
+      }
+    }
+    if (s.vigour !== null && s.vigour !== undefined) {
+      parts.push("气势 " + (s.vigour < 0 ? "−" + Math.abs(s.vigour) : (s.vigour > 0 ? "+" + s.vigour : "0")));
+    }
+    if (parts.length === 0) return "生命不变";
+    return isSingleSeg && parts.length > 1 ? parts.join("，") : parts.join("、");
+  };
+
+  const fmtTotal = (t) => {
+    const parts = [];
+    if (t.total_hp !== 0 && t.total_hp !== null && t.total_hp !== undefined) {
+      parts.push("生命 " + (t.total_hp < 0 ? "−" + Math.abs(t.total_hp) : "+" + t.total_hp));
+    }
+    if (t.total_shield !== 0 && t.total_shield !== null && t.total_shield !== undefined) {
+      parts.push("灵盾吸收 " + Math.abs(t.total_shield));
+    }
+    if (parts.length === 0) parts.push("生命不变");
+    return parts.join("、");
+  };
+
+  // If perspectiveUnit is set and is one of the targets (and not actor):
+  if (perspectiveUnit && targets.some((t) => t.uid === perspectiveUnit) && actor !== perspectiveUnit) {
+    const myTgt = targets.find((t) => t.uid === perspectiveUnit);
+    const attackerLabel = actor ? unitLabel(actor, names, nameOf) : (teamLabel(rec.team, names) + "代表事件");
+    const segCount = (myTgt.segments || []).length || 1;
+    if (myTgt.dodge) {
+      lines.push({
+        text: "  受到 " + attackerLabel + "攻击：闪避，未造成伤害" + (myTgt.final_hp != null ? "；结算后生命 " + myTgt.final_hp : ""),
+        kind: "target",
+        path: myTgt.path,
+      });
+    } else {
+      const dmgStr = fmtTotal(myTgt);
+      lines.push({
+        text: "  受到 " + attackerLabel + "攻击 " + segCount + " 段：" + dmgStr + (myTgt.final_hp != null ? "；结算后生命 " + myTgt.final_hp : ""),
+        kind: "target",
+        path: myTgt.path,
+      });
+    }
+    return lines;
+  }
+
+  // 1. Header line
+  let headText = "";
+  if (rec.kind === "representer_event" || !actor) {
+    headText = "效果：" + teamLabel(rec.team, names) + "代表事件 → " + targets.length + " 位目标";
+  } else {
+    headText = "攻击：" + unitLabel(actor, names, nameOf) + " → " + targets.length + " 位目标";
+  }
+  const extras = [];
+  if (Array.isArray(att.actor_vigour) && att.actor_vigour.length > 0) {
+    const vStrs = att.actor_vigour.map((v) => (v < 0 ? "−" + Math.abs(v) : (v > 0 ? "+" + v : "0")));
+    extras.push("自身气势 " + vStrs.join("、"));
+  }
+  if (att.actor_final && typeof att.actor_final === "object") {
+    const finParts = [];
+    if (att.actor_final.hp !== null && att.actor_final.hp !== undefined) {
+      finParts.push("生命 " + att.actor_final.hp);
+    }
+    if (att.actor_final.vigour !== null && att.actor_final.vigour !== undefined) {
+      finParts.push("气势 " + att.actor_final.vigour);
+    }
+    if (finParts.length > 0) {
+      extras.push("结算后" + finParts.join("、"));
+    }
+  }
+  if (extras.length > 0) {
+    headText += "；" + extras.join("，");
+  }
+  lines.push({ text: headText, kind: "attack", path: rec.path, raw: att });
+
+  // 2. Targets
+  for (const t of targets) {
+    let tName = "";
+    if (typeof t.uid === "string" && t.uid.startsWith("队伍 ")) {
+      tName = relabelTeams(t.uid, names);
+    } else {
+      tName = unitLabel(t.uid, names, nameOf);
+    }
+
+    const flags = t.flags || {};
+    const tags = [];
+    if (flags.critical) tags.push("〔暴击〕");
+    if (flags.block) tags.push("〔格挡〕");
+    if (flags.immunity) tags.push("〔免疫〕");
+    if (t.dodge) tags.push("〔闪避〕");
+    if (flags.counter) tags.push("〔反击〕");
+    if (t.killed) tags.push("〔击杀〕");
+    const tagStr = tags.join("");
+
+    const segments = Array.isArray(t.segments) ? t.segments : [];
+    if (t.dodge) {
+      let dLine = "  → " + tName + tagStr + "：闪避，未造成伤害";
+      if (t.final_hp !== null && t.final_hp !== undefined) {
+        dLine += "；结算后生命 " + t.final_hp;
+      }
+      lines.push({ text: dLine, kind: "target", path: t.path, raw: t });
+    } else if (segments.length === 1) {
+      const segText = fmtDmg(segments[0], true);
+      let sLine = "  → " + tName + tagStr + "受到 1 段攻击：" + segText;
+      if (t.final_hp !== null && t.final_hp !== undefined) {
+        sLine += "；结算后生命 " + t.final_hp;
+      }
+      lines.push({ text: sLine, kind: "target", path: t.path, raw: t });
+    } else if (segments.length > 1) {
+      lines.push({
+        text: "  → " + tName + tagStr + "受到 " + segments.length + " 段攻击：",
+        kind: "target",
+        path: t.path,
+        raw: t,
+      });
+      segments.forEach((s, idx) => {
+        lines.push({
+          text: "      第 " + (idx + 1) + " 段 " + fmtDmg(s, false),
+          kind: "seg",
+          path: t.path,
+        });
+      });
+      let totLine = "      合计 " + fmtTotal(t);
+      if (t.final_hp !== null && t.final_hp !== undefined) {
+        totLine += "；结算后生命 " + t.final_hp;
+      }
+      lines.push({ text: totLine, kind: "seg", path: t.path });
+    } else {
+      let sLine = "  → " + tName + tagStr;
+      if (t.final_hp !== null && t.final_hp !== undefined) {
+        sLine += "：结算后生命 " + t.final_hp;
+      }
+      lines.push({ text: sLine, kind: "target", path: t.path, raw: t });
+    }
+
+    if (Array.isArray(t.counter) && t.counter.length > 0) {
+      const attackerLabel = actor ? unitLabel(actor, names, nameOf) : "攻击者";
+      const cDmg = t.counter.map((cs) => fmtDmg(cs, false)).join("、");
+      lines.push({
+        text: "    ← 反击 " + attackerLabel + "：" + cDmg,
+        kind: "counter",
+        path: t.path,
+      });
+    }
+  }
+
+  // 3. Bystanders
+  if (att.bystanders > 0) {
+    lines.push({
+      text: "  （另有 " + att.bystanders + " 位未受击，只有状态或数值变化）",
+      kind: "bystander",
+    });
+  }
+
+  return lines;
+}
+
+export function statusSummaryLines(rec, names, nameOf, hideEffects = false) {
+  if (!rec) return [];
+  const bNames = (names && names.buffer_names) || {};
+  const getBufInfo = (bid) => bNames[String(bid)] || null;
+  const getBufName = (bid) => {
+    if (bid === null || bid === undefined) return "未知状态";
+    const info = getBufInfo(bid);
+    if (!info) return "状态 " + bid;
+    if (info.hidden && !info.name) return "隐藏状态（官方无名称）";
+    return info.name || ("状态 " + bid);
+  };
+  const getFlags = (bid) => {
+    const info = getBufInfo(bid);
+    if (!info) return { effect: false, hidden: false };
+    const effectStr = info.effect != null ? String(info.effect).trim() : "";
+    const effect = effectStr !== "" && effectStr.includes("特效");
+    const hidden = !!info.hidden;
+    return { effect, hidden };
+  };
+  const targetPrefix = (subj) => {
+    if (!subj) return "「未确认」";
+    if (typeof subj === "string" && subj.startsWith("队伍 ")) {
+      return relabelTeams(subj, names) + " ";
+    }
+    return unitLabel(subj, names, nameOf);
+  };
+
+  const allEvents = [];
+  for (const cs of rec.changesets || []) {
+    for (const ev of cs.events || []) allEvents.push(ev);
+  }
+  for (const ev of rec.unbatched || []) allEvents.push(ev);
+
+  const isStatusEvent = (ev) => {
+    return ev.type === "状态出现" || ev.type === "状态清除" ||
+      ["生命", "气势", "灵盾"].includes(ev.type) ||
+      (ev.value !== null && ev.buff_id !== null && Number(ev.buff_id) !== -1);
+  };
+
+  const statusEvents = allEvents.filter(isStatusEvent);
+  if (statusEvents.length === 0) return [];
+
+  let visibleEvents = statusEvents;
+  let hiddenCount = 0;
+  if (hideEffects) {
+    visibleEvents = statusEvents.filter((ev) => {
+      const { effect, hidden } = getFlags(ev.buff_id);
+      if (effect || hidden) {
+        hiddenCount++;
+        return false;
+      }
+      return true;
+    });
+    if (visibleEvents.length === 0 && hiddenCount > 0) {
+      return [{ text: "状态：只有特效变化（已隐藏 " + hiddenCount + " 项）", kind: "empty" }];
+    }
+  }
+  if (visibleEvents.length === 0) return [];
+
+  const gains = visibleEvents.filter((ev) => ev.type === "状态出现");
+  const clears = visibleEvents.filter((ev) => ev.type === "状态清除");
+  const values = visibleEvents.filter((ev) =>
+    ["生命", "气势", "灵盾"].includes(ev.type) || (ev.value !== null && ev.buff_id !== null && Number(ev.buff_id) !== -1));
+
+  const lines = [];
+
+  // 1. 获得
+  if (gains.length > 0) {
+    const bySubj = new Map();
+    for (const ev of gains) {
+      const key = ev.subject || "";
+      if (!bySubj.has(key)) bySubj.set(key, []);
+      bySubj.get(key).push(ev);
+    }
+    const subjStrs = [];
+    const domEntries = [];
+    for (const [subj, evList] of bySubj.entries()) {
+      let subjPrefix = targetPrefix(subj);
+      const inferred = canInferGiver(rec, { type: "状态出现", subject: subj });
+      if (inferred) {
+        subjPrefix = "[推断] " + unitLabel(rec.unit, names, nameOf) + " → " + subjPrefix;
+      }
+      const bStrs = evList.map((ev) => {
+        const { effect } = getFlags(ev.buff_id);
+        return "「" + getBufName(ev.buff_id) + "」" + (effect ? "〔特效〕" : "");
+      });
+      subjStrs.push(subjPrefix + bStrs.join("、"));
+      domEntries.push({
+        inferred,
+        giver: inferred ? unitLabel(rec.unit, names, nameOf) : null,
+        target: targetPrefix(subj),
+        buffs: evList.map((ev) => ({
+          name: getBufName(ev.buff_id),
+          buff_id: ev.buff_id,
+          effect: getFlags(ev.buff_id).effect,
+          info: getBufInfo(ev.buff_id),
+        })),
+      });
+    }
+    const prefix = lines.length === 0 ? "状态：获得 —— " : "      获得 —— ";
+    lines.push({ text: prefix + subjStrs.join("；"), kind: "gain", entries: domEntries });
+  }
+
+  // 2. 清除
+  if (clears.length > 0) {
+    const bySubj = new Map();
+    for (const ev of clears) {
+      const key = ev.subject || "";
+      if (!bySubj.has(key)) bySubj.set(key, []);
+      bySubj.get(key).push(ev);
+    }
+    const subjStrs = [];
+    const domEntries = [];
+    for (const [subj, evList] of bySubj.entries()) {
+      const subjPrefix = targetPrefix(subj);
+      const bStrs = evList.map((ev) => "「" + getBufName(ev.buff_id) + "」");
+      subjStrs.push(subjPrefix + bStrs.join("、"));
+      domEntries.push({
+        target: subjPrefix,
+        buffs: evList.map((ev) => ({
+          name: getBufName(ev.buff_id),
+          buff_id: ev.buff_id,
+          info: getBufInfo(ev.buff_id),
+        })),
+      });
+    }
+    const prefix = lines.length === 0 ? "状态：清除 —— " : "      清除 —— ";
+    lines.push({ text: prefix + subjStrs.join("；"), kind: "clear", entries: domEntries });
+  }
+
+  // 3. 数值
+  if (values.length > 0) {
+    const vStrs = values.map((ev) => {
+      const valNum = Number(ev.value);
+      const valStr = isNaN(valNum)
+        ? String(ev.value)
+        : (valNum > 0 ? "+" + valNum : (valNum < 0 ? "−" + Math.abs(valNum) : "+0"));
+      const srcStr = (ev.buff_id != null && Number(ev.buff_id) !== -1)
+        ? "（来源状态「" + getBufName(ev.buff_id) + "」）" : "";
+      return targetPrefix(ev.subject) + ev.type + " " + valStr + srcStr;
+    });
+    const domEntries = values.map((ev) => {
+      const valNum = Number(ev.value);
+      const valStr = isNaN(valNum)
+        ? String(ev.value)
+        : (valNum > 0 ? "+" + valNum : (valNum < 0 ? "−" + Math.abs(valNum) : "+0"));
+      return {
+        target: targetPrefix(ev.subject),
+        type: ev.type,
+        value: valStr,
+        buff_id: ev.buff_id,
+        buff_name: (ev.buff_id != null && Number(ev.buff_id) !== -1) ? getBufName(ev.buff_id) : null,
+        info: (ev.buff_id != null && Number(ev.buff_id) !== -1) ? getBufInfo(ev.buff_id) : null,
+      };
+    });
+    const prefix = lines.length === 0 ? "状态：数值 —— " : "      数值 —— ";
+    lines.push({ text: prefix + vStrs.join("；"), kind: "value", entries: domEntries });
   }
 
   return lines;
@@ -310,6 +675,9 @@ export function normalizeRecord(entry, names) {
     items.push({ label: "身份变化 " + text(event.path), value: identityText(event, names) });
   }
 
+  const attack = entry.attack && typeof entry.attack === "object" ? entry.attack : null;
+  const locateHint = typeof entry.locate_hint === "string" ? entry.locate_hint : null;
+
   return {
     record: entry.record === undefined ? null : entry.record,
     path: typeof entry.path === "string" ? entry.path : "",
@@ -319,10 +687,12 @@ export function normalizeRecord(entry, names) {
     kind: typeof entry.kind === "string" ? entry.kind : "",
     skillId: entry.skill_id === undefined ? null : entry.skill_id,
     executeCode: entry.execute_code === undefined ? null : entry.execute_code,
+    attack,
+    locateHint,
     ses, displayBuffs, identityChanges, dimensions, dimensionsSummary, changesets, unbatched,
     names: names || {},
     items,
-    hasItems: items.length > 0 || changesets.length > 0 || unbatched.length > 0 || displayBuffs.length > 0,
+    hasItems: items.length > 0 || changesets.length > 0 || unbatched.length > 0 || displayBuffs.length > 0 || attack !== null,
   };
 }
 
@@ -349,16 +719,45 @@ export function buildDiagnostics(data) {
     label: (source && source.observation_label) || OBSERVATION_LABEL,
     note: (source && source.note) ||
       (source ? "本场重放结果没有提供说明文字" : "这份重放结果没有协议诊断字段（旧版 replay.json）：不显示诊断行"),
+    attackNote: (data && data.attack_note) || null,
     dimensionsNote: (source && source.dimensions_note) || DIMENSION_NOTE,
     skillExecuteSource: (source && source.skill_execute_source) || null,
     predictionSupported: false,
   };
 }
 
-// 按战报记录号找 log 下标；旧版 log（没有 record 字段）与找不到时返回 -1（界面写「未定位」）
+// 按战报记录号找 log 下标及定位模式：exact / deferred / nearest / none
+export function locateRecord(log, record) {
+  if (!Array.isArray(log) || log.length === 0 || record === null || record === undefined) {
+    return { index: -1, mode: "none" };
+  }
+  // 1. exact
+  const exactIdx = log.findIndex((e) => e && e.record === record);
+  if (exactIdx >= 0) return { index: exactIdx, mode: "exact" };
+
+  // 2. deferred
+  const defIdx = log.findIndex((e) => e && e.report_record === record);
+  if (defIdx >= 0) return { index: defIdx, mode: "deferred" };
+
+  // 3. nearest
+  const validLogs = [];
+  for (let i = 0; i < log.length; i++) {
+    const e = log[i];
+    if (e && typeof e.record === "number") validLogs.push({ index: i, record: e.record });
+  }
+  if (validLogs.length > 0) {
+    const next = validLogs.find((item) => item.record > record);
+    if (next) return { index: next.index, mode: "nearest", target_record: next.record };
+    const prev = [...validLogs].reverse().find((item) => item.record < record);
+    if (prev) return { index: prev.index, mode: "nearest", target_record: prev.record };
+  }
+
+  return { index: -1, mode: "none" };
+}
+
+// 兼容旧调用：返回 log 下标
 export function locateRecordIndex(log, record) {
-  if (!Array.isArray(log) || record === null || record === undefined) return -1;
-  return log.findIndex((e) => e && e.record === record);
+  return locateRecord(log, record).index;
 }
 
 // 详情面板用的键值对（纯数据，交给 detail.js 渲染）
@@ -372,6 +771,29 @@ export function diagnosticDetail(rec, located, names = null) {
     return info && info.name ? info.name + " (" + bid + ")" : "状态 " + bid;
   };
 
+  let locMode = "none";
+  let targetRec = null;
+  if (typeof located === "object" && located !== null) {
+    locMode = located.mode || (located.index >= 0 ? "exact" : "none");
+    targetRec = located.target_record;
+  } else if (typeof located === "boolean") {
+    locMode = located ? "exact" : "none";
+  } else if (typeof located === "number") {
+    locMode = located >= 0 ? "exact" : "none";
+  }
+
+  let locText = "";
+  if (locMode === "exact") {
+    locText = "已定位到日志（记录 #" + rec.record + "）";
+  } else if (locMode === "deferred") {
+    locText = "通灵效果在回合末执行，已定位到执行处";
+  } else if (locMode === "nearest") {
+    const tr = targetRec != null ? "（记录 #" + targetRec + "）" : (rec.record != null ? "（记录 #" + rec.record + "）" : "");
+    locText = "代表事件只做同步、没有引擎日志，已定位到其后第一条日志" + tr;
+  } else {
+    locText = "未定位：日志为空";
+  }
+
   const out = {
     "记录": rec.record,
     "path": rec.path || "—",
@@ -381,8 +803,46 @@ export function diagnosticDetail(rec, located, names = null) {
     "技能号": rec.skillId != null ? rec.skillId : "—",
     "ses 原值": rec.executeCode != null ? rec.executeCode : "—",
     "ses 解释": explainSes(rec.ses),
-    "定位": located ? "已定位到日志" : "未定位：日志里没有该记录（旧版或日志被截断）",
+    "定位": locText,
   };
+
+  if (rec.attack && Array.isArray(rec.attack.targets)) {
+    if (rec.attack.actor) {
+      out["攻击者"] = unitLabel(rec.attack.actor, n) +
+        (rec.attack.actor_final ? "（结算后生命 " + text(rec.attack.actor_final.hp) + "、气势 " + text(rec.attack.actor_final.vigour) + "）" : "");
+    }
+    rec.attack.targets.forEach((tgt, idx) => {
+      const tgtName = unitLabel(tgt.uid, n);
+      const key = "攻击 → " + tgtName + (rec.attack.targets.length > 1 ? " (" + (idx + 1) + ")" : "");
+      const segStrs = [];
+      const rawAtt = tgt.raw && typeof tgt.raw === "object" ? tgt.raw : {};
+      const rawParts = Object.keys(rawAtt).sort().map((k) => k + "=\"" + text(rawAtt[k]) + "\"");
+      if (rawParts.length) segStrs.push(rawParts.join("; "));
+      if (tgt.dodge) {
+        segStrs.push("闪避，未造成伤害");
+      } else {
+        (tgt.segments || []).forEach((s, sIdx) => {
+          const parts = [];
+          if (s.shield != null && s.shield !== 0) parts.push("灵盾吸收 " + Math.abs(s.shield));
+          if (s.hp != null) parts.push(s.hp === 0 ? "生命不变" : (s.hp < 0 ? "生命 −" + Math.abs(s.hp) : "生命 +" + s.hp));
+          if (s.vigour != null) parts.push("气势 " + (s.vigour < 0 ? "−" + Math.abs(s.vigour) : "+" + s.vigour));
+          segStrs.push("第 " + (sIdx + 1) + " 段 " + parts.join("、"));
+        });
+        if (tgt.total_hp != null || tgt.total_shield != null) {
+          const totParts = [];
+          if (tgt.total_hp != null) totParts.push("合计生命 " + (tgt.total_hp < 0 ? "−" + Math.abs(tgt.total_hp) : tgt.total_hp));
+          if (tgt.total_shield != null && tgt.total_shield !== 0) totParts.push("合计灵盾吸收 " + Math.abs(tgt.total_shield));
+          segStrs.push(totParts.join("、"));
+        }
+      }
+      if (tgt.final_hp != null) segStrs.push("结算后生命 " + tgt.final_hp);
+      if (tgt.notes && tgt.notes.length) segStrs.push("notes: " + tgt.notes.join("；"));
+      out[key] = segStrs.join("；");
+    });
+    if (rec.attack.bystanders > 0) {
+      out["旁观者"] = rec.attack.bystanders + " 位未受击（只有状态或数值变化）";
+    }
+  }
 
   if (Array.isArray(rec.changesets) && rec.changesets.length > 0) {
     rec.changesets.forEach((cs) => {
@@ -390,7 +850,8 @@ export function diagnosticDetail(rec, located, names = null) {
         const key = "批次 " + cs.changeset + "（" + cs.phase + "）-" + (idx + 1);
         const info = ev.buff_id != null ? bNames[String(ev.buff_id)] : null;
         const src = info && info.name_source ? " [来源: " + info.name_source + "]" : "";
-        out[key] = text(ev.path) + "：" + (ev.type || "") + " " + text(relabelTeams(ev.subject, n)) +
+        const giver = canInferGiver(rec, ev) ? "[推断] 给予者 " + text(rec.unit) + " → " : "";
+        out[key] = text(ev.path) + "：" + giver + (ev.type || "") + " " + text(relabelTeams(ev.subject, n)) +
           (ev.buff_id != null ? " buffId=" + ev.buff_id + "（" + getBufName(ev.buff_id) + "）" + src : "") +
           (ev.value != null ? " 数值=" + ev.value : "") +
           (ev.raw ? " 原值=" + text(ev.raw) : "");
@@ -439,6 +900,13 @@ export function renderDiagnostics(container, built, options) {
     }
   } catch (_) {}
 
+  let selectedUnit = "";
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) {
+      selectedUnit = localStorage.getItem("aoqi-diag-unit") || "";
+    }
+  } catch (_) {}
+
   const nodes = [el("div", { class: "muted" }, built.label + "。" + built.note)];
   if (!built.available) {
     return fill(container, nodes);
@@ -449,6 +917,18 @@ export function renderDiagnostics(container, built, options) {
   if (built.empty) {
     nodes.push(el("div", { class: "muted" }, "本场没有可显示的协议诊断（没有 ses、状态显示串与身份变化）"));
     return fill(container, nodes);
+  }
+  if (built.attackNote) {
+    nodes.push(el("div", { class: "muted notice" }, built.attackNote));
+  }
+  nodes.push(el("div", { class: "muted" }, "战报不提供灵盾余额，灵盾只显示获得与吸收。（战报只记录出现/清除，不含层数、持续时间与给予者）"));
+
+  // Units list for dropdown
+  const unitsList = Array.isArray(opt.units) && opt.units.length > 0
+    ? opt.units
+    : Object.keys(names.unit_names || {}).map((uid) => ({ uid, name: names.unit_names[uid] }));
+  if (selectedUnit && unitsList.length > 0 && !unitsList.some((u) => u.uid === selectedUnit)) {
+    selectedUnit = "";
   }
 
   const filterCb = el("input", {
@@ -464,8 +944,30 @@ export function renderDiagnostics(container, built, options) {
       drawList();
     },
   });
+
+  const unitSelect = el("select", {
+    class: "diag-unit-select",
+    onchange: (e) => {
+      selectedUnit = e.target.value;
+      try {
+        if (typeof localStorage !== "undefined" && localStorage) {
+          localStorage.setItem("aoqi-diag-unit", selectedUnit);
+        }
+      } catch (_) {}
+      drawList();
+    },
+  });
+  unitSelect.append(el("option", { value: "" }, "单位：全部"));
+  for (const u of unitsList) {
+    const uLabel = unitLabel(u.uid, names, () => (opt.nameOf ? opt.nameOf(u.uid) : null) || u.name || u.uid);
+    const optEl = el("option", { value: u.uid }, uLabel);
+    if (u.uid === selectedUnit) optEl.selected = true;
+    unitSelect.append(optEl);
+  }
+
   const filterBar = el("div", { class: "diag-filter-bar" },
     el("label", {}, filterCb, " 隐藏纯特效/隐藏状态"),
+    unitSelect,
     el("span", { class: "muted", style: "margin-left: 16px;" },
       "带诊断的记录 " + built.shown.length + " / " + built.records.length + "　" + built.dimensionsNote));
   nodes.push(filterBar);
@@ -473,10 +975,58 @@ export function renderDiagnostics(container, built, options) {
   const listContainer = el("div", { class: "diag-list" });
   nodes.push(listContainer);
 
+  const renderLine = (l) => {
+    const badge = l.effect ? el("span", { class: "diag-badge" }, "〔特效〕") : null;
+    if (l.inferred && l.text.includes("[推断] ")) {
+      const parts = l.text.split("[推断] ");
+      return el("div", { class: "diag-line" },
+        parts[0],
+        el("span", { class: "diag-inferred", title: "战报不记录给予者，按本条记录的出手者推断" }, "[推断]"),
+        " ",
+        parts.slice(1).join("[推断] "),
+        badge);
+    }
+    return el("div", { class: "diag-line" }, l.text, badge);
+  };
+
   function drawList() {
+    let targetRecords = built.shown;
+    if (selectedUnit) {
+      targetRecords = targetRecords.filter((rec) => {
+        if (rec.unit === selectedUnit) return true;
+        if (rec.attack) {
+          if (rec.attack.actor === selectedUnit) return true;
+          if (Array.isArray(rec.attack.targets) && rec.attack.targets.some((t) => t.uid === selectedUnit)) return true;
+        }
+        for (const cs of rec.changesets || []) {
+          for (const ev of cs.events || []) {
+            if (ev.subject === selectedUnit) return true;
+          }
+        }
+        for (const ev of rec.unbatched || []) {
+          if (ev.subject === selectedUnit) return true;
+        }
+        for (const g of rec.displayBuffs || []) {
+          if (g.target_uid === selectedUnit) return true;
+          for (const it of g.items || []) {
+            if (it.target_uid === selectedUnit) return true;
+          }
+        }
+        return false;
+      });
+    }
+
     const listNodes = [];
-    for (const rec of built.shown) {
-      const located = typeof opt.locate === "function" ? opt.locate(rec.record) : -1;
+    for (const rec of targetRecords) {
+      let loc = { index: -1, mode: "none" };
+      if (typeof opt.locate === "function") {
+        const res = opt.locate(rec.record);
+        if (typeof res === "object" && res !== null) {
+          loc = res;
+        } else if (typeof res === "number") {
+          loc = { index: res, mode: res >= 0 ? "exact" : "none" };
+        }
+      }
 
       let headTitle = "#" + text(rec.record) + "　";
       const isRep = rec.kind === "representer_event" || (!rec.unit && rec.team !== null && rec.team !== undefined) || rec.unit === (rec.team + ":None");
@@ -492,26 +1042,154 @@ export function renderDiagnostics(container, built, options) {
           headTitle += sName ? "　技能「" + sName + "」（" + rec.skillId + "）" : "　技能 " + text(rec.skillId);
         }
       }
-      if (located < 0) headTitle += "　未定位";
+      if (loc.mode === "deferred") {
+        headTitle += "（在回合末执行）";
+      } else if (loc.mode === "nearest") {
+        headTitle += "（无引擎日志，就近定位）";
+      } else if (loc.mode === "none") {
+        headTitle += "　未定位";
+      }
 
+      // 1. Changesets (结算前)
       const cLines = changesetLines(rec, names, nameOf);
-      const visibleLines = hideEffects ? cLines.filter((l) => !l.effect && !l.hidden) : cLines;
-      const lineElements = visibleLines.map((l) => {
-        const badge = l.effect ? el("span", { class: "diag-badge" }, "〔特效〕") : null;
-        return el("div", { class: "diag-line" }, l.text, badge);
+      const visibleCLines = hideEffects ? cLines.filter((l) => !l.effect && !l.hidden) : cLines;
+      const preLines = visibleCLines.filter((l) => l.phase === "结算前");
+      const postLines = visibleCLines.filter((l) => l.phase !== "结算前");
+
+      const preElements = preLines.map(renderLine);
+      const postElements = postLines.map(renderLine);
+
+      // 2. Attack lines
+      const aLines = attackLines(rec, names, nameOf, selectedUnit);
+      const attackElements = aLines.map((al) => {
+        let cls = "diag-line diag-attack-line";
+        if (al.kind === "attack") cls += " diag-attack-head";
+        else if (al.kind === "target") cls += " diag-attack-target";
+        else if (al.kind === "seg") cls += " diag-attack-seg";
+        else if (al.kind === "counter") cls += " diag-attack-target";
+        else if (al.kind === "bystander") cls += " diag-attack-bystander";
+        return el("div", { class: cls }, al.text);
       });
 
+      // 3. Status summary lines
+      const sLines = statusSummaryLines(rec, names, nameOf, hideEffects);
+      const summaryElements = sLines.map((sl) => {
+        if (sl.kind === "empty") {
+          return el("div", { class: "diag-line diag-status-summary muted" }, sl.text);
+        }
+        if (!sl.entries || !sl.entries.length) {
+          if (sl.text.includes("[推断] ")) {
+            const parts = sl.text.split("[推断] ");
+            return el("div", { class: "diag-line diag-status-summary" },
+              parts[0],
+              el("span", { class: "diag-inferred", title: "战报不记录给予者，按本条记录的出手者推断" }, "[推断]"),
+              " ",
+              parts.slice(1).join("[推断] "));
+          }
+          return el("div", { class: "diag-line diag-status-summary" }, sl.text);
+        }
+        const rowChildren = [];
+        const prefixText = sl.text.startsWith("状态：") ? "状态：" + (sl.kind === "gain" ? "获得" : (sl.kind === "clear" ? "清除" : "数值")) + " —— "
+          : "      " + (sl.kind === "gain" ? "获得" : (sl.kind === "clear" ? "清除" : "数值")) + " —— ";
+        rowChildren.push(prefixText);
+
+        if (sl.kind === "gain" || sl.kind === "clear") {
+          sl.entries.forEach((ent, eIdx) => {
+            if (eIdx > 0) rowChildren.push("；");
+            if (ent.inferred) {
+              rowChildren.push(
+                el("span", { class: "diag-inferred", title: "战报不记录给予者，按本条记录的出手者推断" }, "[推断]"),
+                " " + ent.giver + " → "
+              );
+            }
+            rowChildren.push(ent.target);
+            ent.buffs.forEach((b, bIdx) => {
+              if (bIdx > 0) rowChildren.push("、");
+              const titleParts = [];
+              if (b.info && b.info.effect) titleParts.push(String(b.info.effect).trim());
+              if (b.info && b.info.desc) titleParts.push(String(b.info.desc).trim());
+              const bTitle = titleParts.length ? titleParts.join("\n") : null;
+              const nameEl = el("span", { title: bTitle || undefined }, "「" + b.name + "」");
+              rowChildren.push(nameEl);
+              if (b.effect) rowChildren.push(el("span", { class: "diag-badge" }, "〔特效〕"));
+            });
+          });
+        } else if (sl.kind === "value") {
+          sl.entries.forEach((ent, eIdx) => {
+            if (eIdx > 0) rowChildren.push("；");
+            rowChildren.push(ent.target + ent.type + " " + ent.value);
+            if (ent.buff_name) {
+              const titleParts = [];
+              if (ent.info && ent.info.effect) titleParts.push(String(ent.info.effect).trim());
+              if (ent.info && ent.info.desc) titleParts.push(String(ent.info.desc).trim());
+              const bTitle = titleParts.length ? titleParts.join("\n") : null;
+              rowChildren.push("（来源状态", el("span", { title: bTitle || undefined }, "「" + ent.buff_name + "」"), "）");
+            }
+          });
+        }
+        return el("div", { class: "diag-line diag-status-summary" }, ...rowChildren);
+      });
+
+      // 4. Items (dimensions, identities)
       const itemElements = rec.items.map((item) =>
         el("div", { class: "diag-line" },
           el("span", { class: "muted" }, item.label + "："), item.value));
 
-      listNodes.push(el("div", {
-        class: "diag" + (located >= 0 ? "" : " unlocated"),
-        onclick: opt.onSelect ? () => opt.onSelect(rec, located) : null,
-      },
+      // 5. Engine predicted status
+      let engineDetails = null;
+      if (Array.isArray(opt.log)) {
+        const engEvents = opt.log.filter((e) =>
+          e && e.record === rec.record && (e.type === "状态" || e.type === "状态结束"));
+        if (engEvents.length > 0) {
+          let openEngine = false;
+          try {
+            if (typeof localStorage !== "undefined" && localStorage) {
+              openEngine = localStorage.getItem("aoqi-diag-engine-status") === "true";
+            }
+          } catch (_) {}
+          const detailsEl = el("details", {
+            class: "diag-engine-status",
+            ontoggle: (e) => {
+              try {
+                if (typeof localStorage !== "undefined" && localStorage) {
+                  localStorage.setItem("aoqi-diag-engine-status", String(e.target.open));
+                }
+              } catch (_) {}
+            },
+          });
+          if (openEngine) detailsEl.open = true;
+          detailsEl.append(
+            el("summary", {}, "引擎预测的状态变化（" + engEvents.length + " 项，不是战报观察）")
+          );
+          for (const ev of engEvents) {
+            const uName = unitLabel(ev.unit, names, nameOf);
+            let verb = "获得";
+            if (ev.type === "状态结束" || ev.outcome === "removed") verb = "失去";
+            else if (ev.outcome === "immune") verb = "免疫（未获得）";
+            let srcStr = "";
+            if (ev.source) srcStr = "（来源：" + ev.source + "）";
+            else if (ev.by) srcStr = "（来源：" + ev.by + "）";
+            const lineText = uName + verb + "「" + (ev.name || "未知状态") + "」" + srcStr;
+            detailsEl.append(el("div", { class: "diag-engine-line" }, lineText));
+          }
+          engineDetails = detailsEl;
+        }
+      }
+
+      const cardChildren = [
         el("div", { class: "diag-head" }, headTitle),
-        ...lineElements,
-        ...itemElements));
+        ...preElements,
+        ...attackElements,
+        ...summaryElements,
+        ...postElements,
+        ...itemElements,
+      ];
+      if (engineDetails) cardChildren.push(engineDetails);
+
+      listNodes.push(el("div", {
+        class: "diag" + (loc.index >= 0 ? "" : " unlocated"),
+        onclick: opt.onSelect ? () => opt.onSelect(rec, loc) : null,
+      }, ...cardChildren));
     }
     fill(listContainer, listNodes);
   }

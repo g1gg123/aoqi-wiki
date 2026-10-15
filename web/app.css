@@ -234,6 +234,17 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 .diag-line .muted { margin-right: 4px; }
 .diag-badge { display: inline-block; font-size: 11px; color: var(--muted); margin-left: 4px; }
 .diag-filter-bar { margin: 6px 0; font-size: 12px; }
+.diag-attack-head { font-weight: 500; margin-top: 3px; font-size: 12px; }
+.diag-attack-target { padding-left: 12px; font-size: 12px; }
+.diag-attack-seg { padding-left: 28px; color: var(--muted); font-size: 11px; }
+.diag-attack-bystander { padding-left: 12px; color: var(--muted); font-size: 11px; }
+.diag-tag { display: inline-block; font-size: 11px; color: var(--accent); margin-left: 2px; }
+.diag-inferred { display: inline-block; font-size: 10px; background: rgba(128, 128, 128, 0.2); padding: 0 3px; border-radius: 2px; color: var(--muted); margin-right: 4px; }
+.diag-status-summary { font-size: 12px; white-space: pre-wrap; word-break: break-all; margin: 2px 0; }
+.diag-engine-status { margin-top: 4px; padding: 3px 6px; background: rgba(128, 128, 128, 0.05); border: 1px dashed var(--line); border-radius: 3px; font-size: 11px; }
+.diag-engine-status summary { cursor: pointer; color: var(--muted); font-weight: 500; }
+.diag-engine-status .diag-engine-line { padding-left: 8px; margin-top: 2px; color: var(--muted); }
+.diag-unit-select { margin-left: 8px; padding: 2px 6px; font-size: 12px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 3px; }
 
 /* ---- 试用回放研究 ---- */
 .trial-wizard { margin-bottom: 24px; }

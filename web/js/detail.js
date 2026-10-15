@@ -25,7 +25,7 @@ export function renderDetail(container, item) {
   const { kind, data, sample } = item;
   const parts = [];
   if (kind === "diagnostics" && data) {
-    // 协议诊断：战报观察的键值明细（未知字符串一律当文本显示）
+    // 协议诊断：战报观察的键值明细（包含定位说明按 mode 展现、攻击明细与状态批次；未知字符串一律当文本显示）
     parts.push(el("h3", {}, "协议诊断（" + OBSERVATION_LABEL + "）"),
       kvTable(diagnosticDetail(data, item.located, item.names)));
   } else if (kind === "event" && data.type === "伤害") {

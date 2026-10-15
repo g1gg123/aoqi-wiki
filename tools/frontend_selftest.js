@@ -276,7 +276,7 @@ async function main() {
   const log = replayData().log;
   check("按 record 定位到 log 下标", diag.locateRecordIndex(log, 1) === 1);
   check("找不到时返回 -1（界面写未定位）",
-    diag.locateRecordIndex(log, 99) === -1 && diag.locateRecordIndex([], 1) === -1 &&
+    diag.locateRecordIndex([], 99) === -1 && diag.locateRecordIndex([], 1) === -1 &&
     diag.locateRecordIndex(log, null) === -1);
 
   // ---- 接线：mountReplay ----
@@ -311,6 +311,7 @@ async function main() {
   }
 
   const unlocatedData = replayData();
+  unlocatedData.log = [];
   unlocatedData.protocol_diagnostics.records = [Object.assign({}, unlocatedData.protocol_diagnostics.records[0], { record: 99 })];
   const host2 = new StubElement("div");
   replayMod.mountReplay(host2, unlocatedData, {});
@@ -320,7 +321,7 @@ async function main() {
   if (diagNode2) {
     diagNode2.dispatchEvent({ type: "click" });
     check("未定位时不报错且详情说明原因",
-      host2.querySelector(".detail").textContent.includes("未定位：日志里没有该记录"));
+      host2.querySelector(".detail").textContent.includes("未定位：日志为空"));
   }
 
   // ---- 试用模拟的独立运行没有战报：不显示诊断区块 ----
@@ -480,6 +481,226 @@ async function main() {
     // 4. 名称表缺失时降级显示「状态 30098」
     const missingCatalogLines = diag.changesetLines(legacyRec, {}, (uid) => uid);
     check("名称表缺失时降级显示状态编号", missingCatalogLines.some((l) => l.text.includes("状态 30098")));
+  }
+
+  // ---- 批 C & 批 D 协议诊断定位与攻击结算自检 ----
+  {
+    // 1. locateRecord 四种 mode
+    const logSample = [
+      { record: 10, type: "普攻" },
+      { record: 20, type: "超杀" },
+      { record: 20, report_record: 19, type: "通灵" }
+    ];
+    check("locateRecord exact", diag.locateRecord(logSample, 10).mode === "exact" && diag.locateRecord(logSample, 10).index === 0);
+    check("locateRecord deferred", diag.locateRecord(logSample, 19).mode === "deferred" && diag.locateRecord(logSample, 19).index === 2);
+    check("locateRecord nearest", diag.locateRecord(logSample, 15).mode === "nearest" && diag.locateRecord(logSample, 15).index === 1);
+    check("locateRecord none on empty", diag.locateRecord([], 10).mode === "none" && diag.locateRecord([], 10).index === -1);
+    check("locateRecordIndex 兼容旧调用", diag.locateRecordIndex(logSample, 10) === 0);
+
+    // 2. attackLines #48 样例与判定标签
+    const rec48 = {
+      record: 48, unit: "0:3384", kind: "skill",
+      attack: {
+        actor: "0:3384", actor_vigour: [-130], actor_final: { hp: 2552197, vigour: 0 },
+        targets: [
+          {
+            uid: "1:3361", flags: { effect: true, hit: true, critical: false, block: false, immunity: false, counter: false },
+            dodge: false, segments: [{ hp: 0, shield: -2586830 }], counter: [],
+            total_hp: 0, total_shield: -2586830, final_hp: 3976840, final_vigour: 0, killed: false
+          },
+          {
+            uid: "1:3362", flags: { effect: true, hit: true, critical: true, block: false, immunity: false, counter: false },
+            dodge: false, segments: [{ hp: 0, shield: -2458577 }, { hp: -2041247, shield: -447689 }], counter: [],
+            total_hp: -2041247, total_shield: -2906266, final_hp: 1933775, final_vigour: 0, killed: false
+          },
+          {
+            uid: "1:3363", flags: { effect: true, hit: false, critical: false, block: false, immunity: false, counter: false },
+            dodge: true, segments: [], counter: [],
+            total_hp: 0, total_shield: 0, final_hp: 100000, final_vigour: 0, killed: false
+          },
+          {
+            uid: "1:3364", flags: { effect: true, hit: true, critical: false, block: false, immunity: false, counter: false },
+            dodge: false, segments: [{ hp: -50000, shield: 0 }], counter: [],
+            total_hp: -50000, total_shield: 0, final_hp: 0, final_vigour: 0, killed: true
+          }
+        ],
+        bystanders: 6
+      }
+    };
+    const namesSample = {
+      team_sides: { "0": "左阵", "1": "右阵" },
+      unit_names: {
+        "0:3384": "断界终湮·路因加德",
+        "1:3361": "万始归终·极",
+        "1:3362": "辉金龙皇·阿瑞斯",
+        "1:3363": "闪避精灵",
+        "1:3364": "被击杀精灵"
+      }
+    };
+    const lines48 = diag.attackLines(rec48, namesSample, (uid) => namesSample.unit_names[uid] || uid);
+    const text48 = lines48.map((l) => l.text).join("\n");
+    check("attackLines 包含受击段数与生命灵盾",
+      text48.includes("受到 2 段攻击") &&
+      text48.includes("第 2 段 灵盾吸收 447689、生命 −2041247") &&
+      text48.includes("合计 生命 −2041247、灵盾吸收 2906266") &&
+      text48.includes("另有 6 位未受击"));
+    check("attackLines 1 段攻击合并成一行",
+      lines48.some((l) => l.text.includes("受到 1 段攻击：灵盾吸收 2586830，生命不变；结算后生命 3976840")));
+    check("attackLines 判定标签（闪避、暴击、击杀）",
+      text48.includes("〔暴击〕") &&
+      text48.includes("〔闪避〕：闪避，未造成伤害") &&
+      text48.includes("〔击杀〕"));
+
+    // 3. 状态给予者前缀 [推断]
+    const recInfer = {
+      record: 1, kind: "skill", unit: "0:3384",
+      changesets: [{
+        changeset: 1, phase: "结算后",
+        events: [
+          { type: "状态出现", subject: "1:3361", buff_id: 100 },
+          { type: "状态出现", subject: "0:3384", buff_id: 100 },  // 自身出手，不加
+          { type: "状态清除", subject: "1:3361", buff_id: 100 },  // 清除，不加
+        ]
+      }]
+    };
+    const inferLines = diag.changesetLines(recInfer, namesSample, (uid) => namesSample.unit_names[uid] || uid);
+    check("给予者带 [推断] 前缀", inferLines[0].text.includes("[推断] 左阵「断界终湮·路因加德」 → "));
+    check("自身获得状态不带 [推断]", !inferLines[1].text.includes("[推断]"));
+    check("清除状态不带 [推断]", !inferLines[2].text.includes("[推断]"));
+
+    const recRepEvent = {
+      record: 2, kind: "representer_event", unit: "0:3384",
+      changesets: [{
+        changeset: 1, phase: "结算后",
+        events: [{ type: "状态出现", subject: "1:3361", buff_id: 100 }]
+      }]
+    };
+    const repLines = diag.changesetLines(recRepEvent, namesSample, (uid) => namesSample.unit_names[uid] || uid);
+    check("代表事件不带 [推断] 前缀", !repLines[0].text.includes("[推断]"));
+
+    // 4. 状态汇总 statusSummaryLines
+    const recSummary = {
+      record: 1, kind: "skill", unit: "0:3384",
+      changesets: [{
+        changeset: 1, phase: "结算后",
+        events: [
+          { type: "状态出现", subject: "1:3362", buff_id: 30098 },
+          { type: "状态清除", subject: "队伍 1 玩家层", buff_id: 200047 },
+          { type: "生命", subject: "1:3361", value: -50000, buff_id: 100 },
+        ]
+      }]
+    };
+    const summaryNames = {
+      team_sides: namesSample.team_sides,
+      unit_names: namesSample.unit_names,
+      buffer_names: {
+        "30098": { name: "召唤通用显示buff", effect: "特效", desc: "动画是空白帧" },
+        "200047": { name: "通用-回合开始前召唤契约兽", effect: "增益", desc: "契约兽登场" },
+        "100": { name: "减益状态X", effect: "减益", desc: "扣除生命" }
+      }
+    };
+    const sumLines = diag.statusSummaryLines(recSummary, summaryNames, (uid) => summaryNames.unit_names[uid] || uid, false);
+    check("状态汇总包含获得、清除与数值",
+      sumLines.some((l) => l.kind === "gain" && l.text.includes("获得 ——") && l.text.includes("[推断]")) &&
+      sumLines.some((l) => l.kind === "clear" && l.text.includes("清除 ——")) &&
+      sumLines.some((l) => l.kind === "value" && l.text.includes("数值 ——") && l.text.includes("−50000")));
+
+    const sumLinesHidden = diag.statusSummaryLines(recSummary, summaryNames, (uid) => summaryNames.unit_names[uid] || uid, true);
+    check("隐藏纯特效后汇总不含特效状态", !sumLinesHidden.some((l) => l.text.includes("召唤通用显示buff")));
+
+    const onlyEffectRec = {
+      changesets: [{ changeset: 1, events: [{ type: "状态出现", subject: "1:3362", buff_id: 30098 }] }]
+    };
+    const sumOnlyEffect = diag.statusSummaryLines(onlyEffectRec, summaryNames, (uid) => uid, true);
+    check("全部被隐藏时写只有特效变化", sumOnlyEffect[0].text.includes("只有特效变化（已隐藏 1 项）"));
+
+    // 5. t=4 资源条翻译
+    const recT4 = {
+      record: 2, kind: "representer_event", unit: null, team: 1,
+      changesets: [{
+        changeset: 1, phase: "结算后",
+        events: [
+          { type: "变化记录", kind: "buff_state_change", t: 4, subject: "队伍 1 玩家层",
+            buff_id: 220486, old: 5, new: 10, delta: 5, max: 14, consumed: false, capped: false },
+          { type: "变化记录", kind: "buff_state_change", t: 4, subject: "队伍 1 玩家层",
+            buff_id: 220486, old: 14, new: 14, delta: 0, max: 14, consumed: false, capped: true },
+          { type: "变化记录", kind: "buff_state_change", t: 4, subject: "队伍 1 玩家层",
+            buff_id: 220486, old: 21, new: 0, delta: -21, max: 14, consumed: true, capped: false }
+        ]
+      }]
+    };
+    const t4Names = {
+      team_sides: { "1": "右阵" },
+      buffer_names: { "220486": { name: "灵初黑金昆吾_通灵条" } }
+    };
+    const linesT4 = diag.changesetLines(recT4, t4Names, (uid) => uid);
+    check("t=4 普通变化翻译", linesT4[0].text.includes("5 → 10（+5，显示上限 14）"));
+    check("t=4 capped 提示", linesT4[1].text.includes("显示被上限截断，真实值见下一条"));
+    check("t=4 通灵消耗翻译", linesT4[2].text.includes("消耗 21 → 0"));
+
+    // 6. 记录头标记：deferred, nearest, exact
+    const testRecords = [
+      { record: 1, kind: "skill", unit: "0:3384", items: [], changesets: [] },
+      { record: 19, kind: "representer_event", team: 1, items: [], changesets: [] },
+      { record: 25, kind: "representer_event", team: 0, items: [], changesets: [] },
+    ];
+    const testLog = [
+      { record: 1, type: "普攻" },
+      { record: 20, type: "超杀" },
+      { record: 20, report_record: 19, type: "通灵" },
+      { record: 30, type: "普攻" },
+      { record: 1, type: "状态", unit: "0:3384", name: "连携储备", outcome: "added" }
+    ];
+    const testBox = new StubElement("div");
+    const testBuilt = {
+      available: true,
+      records: testRecords.map((r) => diag.normalizeRecord(r, namesSample)),
+      shown: testRecords.map((r) => diag.normalizeRecord(r, namesSample)),
+      names: namesSample
+    };
+    diag.renderDiagnostics(testBox, testBuilt, {
+      nameOf: (uid) => namesSample.unit_names[uid] || uid,
+      log: testLog,
+      locate: (r) => diag.locateRecord(testLog, r)
+    });
+    const renderedHeads = testBox.querySelectorAll(".diag-head").map((h) => h.textContent);
+    check("记录头 exact 不加标记", !renderedHeads[0].includes("（"));
+    check("记录头 deferred 加（在回合末执行）", renderedHeads[1].includes("（在回合末执行）"));
+    check("记录头 nearest 加（无引擎日志，就近定位）", renderedHeads[2].includes("（无引擎日志，就近定位）"));
+
+    // 7. 引擎预测折叠区
+    check("引擎预测折叠区默认折叠且带标记",
+      testBox.querySelector(".diag-engine-status") !== null &&
+      testBox.textContent.includes("引擎预测的状态变化") &&
+      !testBox.querySelector(".diag-engine-status").open);
+
+    // 8. 单位筛选视角转换
+    const filterBox = new StubElement("div");
+    const built48 = {
+      available: true,
+      records: [diag.normalizeRecord(rec48, namesSample)],
+      shown: [diag.normalizeRecord(rec48, namesSample)],
+      names: namesSample
+    };
+    diag.renderDiagnostics(filterBox, built48, {
+      units: [
+        { uid: "0:3384", name: "断界终湮·路因加德" },
+        { uid: "1:3362", name: "辉金龙皇·阿瑞斯" }
+      ],
+      nameOf: (uid) => namesSample.unit_names[uid] || uid
+    });
+    const defenderLines = diag.attackLines(rec48, namesSample, (uid) => namesSample.unit_names[uid] || uid, "1:3362");
+    check("单位筛选被打视角显示受到攻击",
+      defenderLines.some((l) => l.text.includes("受到 左阵「断界终湮·路因加德」攻击 2 段")));
+
+    // 9. detail 面板攻击与定位信息展示
+    const detailOutExact = diag.diagnosticDetail(diag.normalizeRecord(rec48, namesSample), { index: 0, mode: "exact" }, namesSample);
+    check("详情面板包含攻击项与已定位",
+      detailOutExact["定位"].includes("已定位到日志") &&
+      Object.keys(detailOutExact).some((k) => k.startsWith("攻击 → 右阵「辉金龙皇·阿瑞斯」")));
+
+    const detailOutDef = diag.diagnosticDetail(diag.normalizeRecord(recT4, namesSample), { index: 2, mode: "deferred" }, namesSample);
+    check("详情面板 deferred 定位说明", detailOutDef["定位"].includes("通灵效果在回合末执行"));
   }
 
   // ---- 浏览器自检页：抽出页面里的模块脚本，按真实模块路径执行同一套断言 ----
