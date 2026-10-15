@@ -339,7 +339,9 @@ def test_old_inspection_is_remapped_from_raw_for_diagnostics(monkeypatch):
                     {"raw": "1_30098_2", "display_type": 1, "buff_id": 30098}]}]}]}
     fresh = copy.deepcopy(old)
     fresh["source"]["buffer_effects"] = []
+    fresh["source"]["attack"] = None
     fresh["targets"][0]["buffer_effects"] = []
+    fresh["targets"][0]["attack"] = None
     fresh["targets"][0]["display_buffs"][0]["phase"] = "结算后"
     fresh["targets"][0]["display_buffs"][0]["items"][0]["changeset"] = 2
     calls = []
@@ -361,3 +363,191 @@ def test_old_inspection_is_remapped_from_raw_for_diagnostics(monkeypatch):
     protocol_diagnostics({"raw": {"or": {}, "fr": []}, "actions": [fresh]})
     protocol_diagnostics({"actions": [old]})
     assert calls == []
+
+    # 审查修正 1：只有 buffer_effects、没有 attack 的旧动作会走重映射
+    old_with_effects_only = copy.deepcopy(old)
+    old_with_effects_only["source"]["buffer_effects"] = []
+    old_with_effects_only["targets"][0]["buffer_effects"] = []
+    calls.clear()
+    protocol_diagnostics({"path": "$/br", "raw": {"or": {}, "fr": []}, "actions": [old_with_effects_only]})
+    assert calls == ["$/br"]
+
+
+def test_record_attack_structure_and_bystanders():
+    from aoqi_sim.replay import protocol_diagnostics
+    # 构造合成 #48 记录
+    targets = [
+        # 目标 1：受击，1 段被盾吸收
+        {"path": "$/trl/0", "kind": "fighter", "team_id": 1, "fighter_id": 1,
+         "effect": True, "hit": True, "critical": False, "block": False, "immunity": False, "counter": False,
+         "reported_hp": 3976840, "reported_vigour": 0,
+         "attack": {"segments": [{"hp": 0, "shield": -2586830, "vigour": None}], "counter": [],
+                    "final_hp": 3976840, "final_vigour": 0, "notes": []}},
+        # 目标 2：受击，2 段扣血与盾
+        {"path": "$/trl/1", "kind": "fighter", "team_id": 1, "fighter_id": 2,
+         "effect": True, "hit": True, "critical": False, "block": False, "immunity": False, "counter": False,
+         "reported_hp": 1933775, "reported_vigour": 0,
+         "attack": {"segments": [{"hp": 0, "shield": -2458577, "vigour": None},
+                                 {"hp": -2041247, "shield": -447689, "vigour": None}], "counter": [],
+                    "final_hp": 1933775, "final_vigour": 0, "notes": []}},
+    ]
+    # 6 个旁观者
+    for i in range(3, 9):
+        targets.append({"path": "$/trl/%d" % i, "kind": "fighter", "team_id": 1, "fighter_id": i,
+                        "effect": False, "hit": False, "attack": None})
+
+    action = {
+        "index": 48, "kind": "skill",
+        "source": {"team_id": 0, "fighter_id": 3384, "reported_hp": 2552197, "reported_vigour": 0,
+                   "attack": {"segments": [{"hp": None, "shield": None, "vigour": -130}]}},
+        "targets": targets, "changes": [], "display_buffs": []
+    }
+    diag = protocol_diagnostics({"actions": [action]})
+    rec = diag["records"][0]
+    att = rec["attack"]
+    assert att is not None
+    assert att["actor"] == "0:3384"
+    assert att["actor_vigour"] == [-130]
+    assert att["actor_final"] == {"hp": 2552197, "vigour": 0}
+    assert len(att["targets"]) == 2
+    assert att["bystanders"] == 6
+    t2 = att["targets"][1]
+    assert t2["uid"] == "1:2"
+    assert t2["total_hp"] == -2041247
+    assert t2["total_shield"] == -2906266
+    assert t2["final_hp"] == 1933775
+    assert t2["killed"] is False
+    assert rec["has_diagnostics"] is True
+
+
+def test_locate_hint_and_report_record():
+    from aoqi_sim.replay import protocol_diagnostics, replay
+    from tests.sim.test_replay import battle, rec, units
+    from tests.sim.simbuild import make_input
+
+    battle_rep = {
+        "raw": {
+            "or": {
+                "team": [
+                    {"id": 0, "players": [{"ppbf": {"pbid": 220486, "mp": 14, "cp": 0}}]},
+                    {"id": 1, "players": []}
+                ]
+            }
+        },
+        "actions": [
+            {
+                "index": 1, "kind": "representer_event", "execute_buffer_id": 220486,
+                "source": {"team_id": 0, "fighter_id": None, "buffer_effects": [], "attack": None},
+                "changes": [{"raw": {"t": 4, "isse": True, "proa": 0, "prob": 21}}],
+                "targets": []
+            },
+            {
+                "index": 2, "kind": "representer_event", "execute_buffer_id": 200076,
+                "source": {"team_id": 1, "fighter_id": None, "buffer_effects": [], "attack": None},
+                "changes": [], "targets": []
+            },
+            {
+                "index": 3, "kind": "skill",
+                "source": {"team_id": 0, "fighter_id": 1, "buffer_effects": [], "attack": None},
+                "changes": [], "targets": []
+            }
+        ]
+    }
+    diag = protocol_diagnostics(battle_rep)
+    records = diag["records"]
+    assert records[0]["locate_hint"] == "psychic_deferred"
+    assert records[1]["locate_hint"] == "sync_only"
+    assert records[2]["locate_hint"] is None
+
+    # 测试通灵执行时打上 report_record，且不修改原有 record
+    from tests.sim.simbuild import make_unit
+    owner = make_unit(0, 1, 0, name="通灵主", max_hp=1000, hp=1000, vigour=50, speed=100,
+                      psychic={"skill_id": 220481, "spec": {
+                          "rules": [], "trigger": {"kind": "threshold", "n": 1},
+                          "effect": {"clear": [], "shield": {"rate": 0.5, "base": "base_hp"},
+                                     "revive": {"rate": 0.2, "base": "base_hp"}}}})
+    foe = make_unit(1, 2, 0, name="敌", max_hp=10 ** 7, hp=10 ** 7, vigour=50, speed=90)
+    death = rec(1, (1, 2), 102, [((0, 1), 1000, 0)], turn=1, queues={0: [1], 1: []})
+    psychic_act = {"index": 2, "path": "$/fr/0/rl/2", "kind": "representer_event",
+                   "execute_buffer_id": 220481, "source": {"team_id": 0, "fighter_id": 1},
+                   "targets": [{"kind": "fighter", "team_id": 0, "fighter_id": 1,
+                                "raw": {"tn": {"ahp": 680014, "ashp": 0}}}],
+                   "changes": [{"path": "$/cn/rl/0", "kind": "buff_state_change",
+                                "raw": {"t": 4, "prob": 6, "proa": 0, "isse": True}}], "raw": {}}
+    extra = rec(3, (0, 1), 101, turn=2, regular=False, hits=[((1, 2), 1, 10 ** 7)], queues={0: [1], 1: []})
+    rep = battle([death, psychic_act, extra])
+    rep["raw"] = {"or": {"team": [
+        {"id": 0, "players": [{"ppbf": {"pbid": 220481, "mp": 14, "cp": 6}, "cts": []}]},
+        {"id": 1, "players": [{"cts": []}]}
+    ]}}
+    scene = make_input([owner, foe], resources={"0": {"闪避灵力": {"value": 1000}}, "1": {}})
+    out = replay(scene, rep, {})
+    # 查找复生事件：它是通灵触发时由 apply_reported_psychics 产生的
+    revived = next(e for e in out["log"] if e.get("type") == "复生" and e.get("unit") == "0:1")
+    assert revived.get("report_record") == 2
+
+
+def test_t4_event_fields_and_capped():
+    from aoqi_sim.replay import protocol_diagnostics
+    battle_rep = {
+        "actions": [
+            {
+                "index": 1, "kind": "representer_event",
+                "source": {"team_id": 0, "fighter_id": None, "buffer_effects": [], "attack": None},
+                "changes": [
+                    {
+                        "path": "$/fr/0/rl/0/cn/rl/0", "kind": "buff_state_change",
+                        "subject": {"role": "来源", "role_field": "cn", "team_id": 0, "fighter_id": None},
+                        "raw": {"t": 4, "pbid": 220486, "prob": 5, "proa": 14, "vc": 9, "mp": 14, "isse": False, "o": 2, "changeset": 1}
+                    }
+                ],
+                "targets": []
+            },
+            {
+                "index": 2, "kind": "representer_event",
+                "source": {"team_id": 0, "fighter_id": None, "buffer_effects": [], "attack": None},
+                "changes": [
+                    {
+                        "path": "$/fr/0/rl/1/cn/rl/0", "kind": "buff_state_change",
+                        "subject": {"role": "来源", "role_field": "cn", "team_id": 0, "fighter_id": None},
+                        "raw": {"t": 4, "pbid": 220486, "prob": 18, "proa": 0, "vc": -18, "mp": 14, "isse": True, "o": 2, "changeset": 2}
+                    }
+                ],
+                "targets": []
+            },
+            {
+                "index": 3, "kind": "representer_event",
+                "source": {"team_id": 1, "fighter_id": None, "buffer_effects": [], "attack": None},
+                "changes": [
+                    {
+                        "path": "$/fr/0/rl/2/cn/rl/0", "kind": "buff_state_change",
+                        "subject": {"role": "来源", "role_field": "cn", "team_id": 1, "fighter_id": None},
+                        "raw": {"t": 4, "pbid": 220486, "prob": 10, "proa": 14, "vc": 4, "mp": 14, "isse": False, "o": 2, "changeset": 1}
+                    }
+                ],
+                "targets": []
+            }
+        ]
+    }
+    diag = protocol_diagnostics(battle_rep)
+    r1_ev = diag["records"][0]["changesets"][0]["events"][0]
+    assert r1_ev["t"] == 4
+    assert r1_ev["buff_id"] == 220486
+    assert r1_ev["old"] == 5
+    assert r1_ev["new"] == 14
+    assert r1_ev["delta"] == 9
+    assert r1_ev["max"] == 14
+    assert r1_ev["consumed"] is False
+    assert r1_ev["team_id"] == 0
+    # 本条 new == max (14)，同队下一条 prob (18) > max (14)，所以 capped 为 True
+    assert r1_ev["capped"] is True
+
+    r2_ev = diag["records"][1]["changesets"][0]["events"][0]
+    assert r2_ev["consumed"] is True
+    assert r2_ev["capped"] is False
+
+    r3_ev = diag["records"][2]["changesets"][0]["events"][0]
+    assert r3_ev["team_id"] == 1
+    # 队 1 之后没有下一条，所以 capped 为 False
+    assert r3_ev["capped"] is False
+

@@ -220,6 +220,86 @@ def _buffer_effects_diagnostics(numbers, path, diagnostics, subject=None):
     return effects
 
 
+_ATTACK_FIELDS = ("att_hps", "att_shps", "att_vgs")
+_COUNTER_FIELDS = ("sb_hps", "sb_shps", "sb_vgs")
+
+
+def _attack_diagnostics(numbers, path, diagnostics):
+    """解析 cn/tn 上的攻击字段（att_hps, att_shps, att_vgs, sb_hps, sb_shps, sb_vgs）。"""
+    from aoqi_client.protocol import parse_segments
+    if not isinstance(numbers, dict):
+        return None
+
+    raw_attack = {}
+    has_any = False
+    for f in _ATTACK_FIELDS + _COUNTER_FIELDS:
+        if f in numbers and numbers[f] not in (None, ""):
+            raw_attack[f] = numbers[f]
+            has_any = True
+
+    if not has_any:
+        return None
+
+    notes = []
+
+    # 解析直接攻击段
+    hp_segs, n1 = parse_segments(numbers.get("att_hps"))
+    shp_segs, n2 = parse_segments(numbers.get("att_shps"))
+    vg_segs, n3 = parse_segments(numbers.get("att_vgs"))
+    notes.extend(n1 + n2 + n3)
+
+    len_att = max(len(hp_segs), len(shp_segs), len(vg_segs)) if (hp_segs or shp_segs or vg_segs) else 0
+    # 检查段数是否不一致
+    present_lens = []
+    if "att_hps" in raw_attack:
+        present_lens.append("att_hps %d 段" % len(hp_segs))
+    if "att_shps" in raw_attack:
+        present_lens.append("att_shps %d 段" % len(shp_segs))
+    if "att_vgs" in raw_attack:
+        present_lens.append("att_vgs %d 段" % len(vg_segs))
+    present_counts = set(n for f, n in (("att_hps", len(hp_segs)), ("att_shps", len(shp_segs)),
+                                        ("att_vgs", len(vg_segs))) if f in raw_attack)
+    if len(present_counts) > 1:
+        notes.append("、".join(present_lens) + "，按段号对齐")
+
+    segments = []
+    for i in range(len_att):
+        hp_v = hp_segs[i] if i < len(hp_segs) else None
+        shp_v = shp_segs[i] if i < len(shp_segs) else None
+        vg_v = vg_segs[i] if i < len(vg_segs) else None
+        segments.append({"hp": hp_v, "shield": shp_v, "vigour": vg_v})
+
+    # 解析反击段
+    sb_hp, n4 = parse_segments(numbers.get("sb_hps"))
+    sb_shp, n5 = parse_segments(numbers.get("sb_shps"))
+    sb_vg, n6 = parse_segments(numbers.get("sb_vgs"))
+    notes.extend(n4 + n5 + n6)
+
+    len_sb = max(len(sb_hp), len(sb_shp), len(sb_vg)) if (sb_hp or sb_shp or sb_vg) else 0
+    counter = []
+    for i in range(len_sb):
+        c_hp = sb_hp[i] if i < len(sb_hp) else None
+        c_shp = sb_shp[i] if i < len(sb_shp) else None
+        c_vg = sb_vg[i] if i < len(sb_vg) else None
+        counter.append({"hp": c_hp, "shield": c_shp, "vigour": c_vg})
+
+    final_hp = numbers.get("ahp")
+    final_vigour = numbers.get("avg")
+
+    for n in notes:
+        _note(diagnostics, "%s 攻击结算解析：%s" % (path, n))
+
+    return {
+        "segments": segments,
+        "counter": counter,
+        "final_hp": final_hp,
+        "final_vigour": final_vigour,
+        "raw": raw_attack,
+        "path": path,
+        "notes": notes,
+    }
+
+
 def _fighter_fields(fighter, fp, diagnostics):
     """`cts[]` 记录 → A1 规范字段（在既有字段之外新增，不删不改既有意义）。
 
@@ -316,6 +396,7 @@ def _mapped(raw, path, diagnostics=None, skill_execute=None):
             source_numbers = _object(action.get("cn", {}), ap + "/cn")
             source_subject = _subject("来源", "cn", action.get("cti"), action.get("cci"))
             source_buffer_effects = _buffer_effects_diagnostics(source_numbers, ap + "/cn", diagnostics, source_subject)
+            source_attack = _attack_diagnostics(source_numbers, ap + "/cn", diagnostics)
             changes = _changes(source_numbers, ap + "/cn", diagnostics, source_subject)
             for field, kind in [("trl", "fighter"), ("prl", "representer")]:
                 for index, target in enumerate(_array(action.get(field, []), ap + "/" + field)):
@@ -325,6 +406,7 @@ def _mapped(raw, path, diagnostics=None, skill_execute=None):
                     target_subject = _subject("目标", "tn", target.get("tti"), target.get("tci"), player_id=target.get("tpi"))
                     changes.extend(_changes(numbers, target_path + "/tn", diagnostics, target_subject))
                     target_buffer_effects = _buffer_effects_diagnostics(numbers, target_path + "/tn", diagnostics, target_subject)
+                    target_attack = _attack_diagnostics(numbers, target_path + "/tn", diagnostics)
                     if "isse" not in target:
                         _note(diagnostics, "%s：目标记录缺少 isse（是否真正受击），记为未观察"
                               % target_path)
@@ -343,6 +425,7 @@ def _mapped(raw, path, diagnostics=None, skill_execute=None):
                         "display_buffs": _display_buff_diagnostics(numbers, target_path + "/tn",
                                                                    diagnostics, target_subject),
                         "buffer_effects": target_buffer_effects,
+                        "attack": target_attack,
                         "reported_hp": numbers.get("ahp"),
                         "reported_vigour": numbers.get("avg"), "raw": target})
             kind = ("representer_event" if action.get("orrt") == 2 else
@@ -366,7 +449,8 @@ def _mapped(raw, path, diagnostics=None, skill_execute=None):
                            "player_name": action.get("cpn"), "fighter_id": action.get("cci"),
                            "reported_hp": source_numbers.get("ahp"),
                            "reported_vigour": source_numbers.get("avg"),
-                           "buffer_effects": source_buffer_effects},
+                           "buffer_effects": source_buffer_effects,
+                           "attack": source_attack},
                 "skill_id": action.get("si"), "execute_code": action.get("ses"),
                 # ses 的解释（SkillExecuteXML）；原码仍保留在 execute_code 与 raw 里
                 "skill_execute": _explain_ses(action, skill_execute),

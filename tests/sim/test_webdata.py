@@ -238,3 +238,63 @@ def test_compare_runs_missing_module_equals_zero(root):
     make_replay(os.path.join(run, "c2"), [("damage_single", "伤害（单目标）", 1, 4), ("vigour", "气势", 3, 6)])
     c = webdata.compare_runs(os.path.join(root, "regress", "r1", "out"), run)
     assert c["changes"] == []
+
+
+def test_backfill_attack_success(tmp_path):
+    root = str(tmp_path)
+    replay_dir = os.path.join(root, "sim", "replay_old")
+    insp_path = os.path.join(root, "battle-inspection.json")
+    write_json(insp_path, {
+        "battles": [{
+            "battle_id": 1,
+            "actions": [{
+                "index": 1, "kind": "skill",
+                "source": {
+                    "team_id": 0, "fighter_id": 1, "reported_hp": 2000, "reported_vigour": 0,
+                    "buffer_effects": [],
+                    "attack": {"segments": [{"hp": None, "shield": None, "vigour": -100}], "raw": {"att_vgs": "-100"}}
+                },
+                "targets": [{
+                    "team_id": 1, "fighter_id": 2, "effect": True, "hit": True,
+                    "reported_hp": 1500, "buffer_effects": [],
+                    "attack": {"segments": [{"hp": -500, "shield": 0, "vigour": None}], "raw": {"att_hps": "-500"}}
+                }]
+            }]
+        }]
+    })
+    make_replay(replay_dir, [], inspection="battle-inspection.json", battle_id=1, protocol_diagnostics={
+        "records": [{"record": 1, "kind": "skill", "unit": "0:1", "team": 0}]
+    })
+    r = webdata.load_replay(root, replay_dir, root)
+    assert r.get("attack_backfilled") is True
+    rec = r["protocol_diagnostics"]["records"][0]
+    assert rec["attack"] is not None
+    assert rec["attack"]["actor"] == "0:1"
+    assert rec["attack"]["targets"][0]["total_hp"] == -500
+    assert rec["locate_hint"] is None
+    assert rec["has_diagnostics"] is True
+
+
+def test_backfill_attack_missing_inspection(tmp_path):
+    root = str(tmp_path)
+    replay_dir = os.path.join(root, "sim", "replay_missing_insp")
+    make_replay(replay_dir, [], inspection="non-existent.json", battle_id=1, protocol_diagnostics={
+        "records": [{"record": 1, "kind": "skill", "unit": "0:1", "team": 0}]
+    })
+    r = webdata.load_replay(root, replay_dir, root)
+    assert r.get("attack_backfilled") is not True
+    assert "attack_note" in r
+    assert "旧版重放结果：攻击结算无法补齐" in r["attack_note"]
+    assert r["protocol_diagnostics"]["records"][0].get("attack") is None
+
+
+def test_backfill_attack_already_has_attack(tmp_path):
+    root = str(tmp_path)
+    replay_dir = os.path.join(root, "sim", "replay_has_attack")
+    make_replay(replay_dir, [], inspection="some.json", battle_id=1, protocol_diagnostics={
+        "records": [{"record": 1, "kind": "skill", "unit": "0:1", "team": 0, "attack": None}]
+    })
+    r = webdata.load_replay(root, replay_dir, root)
+    assert "attack_backfilled" not in r
+    assert "attack_note" not in r
+

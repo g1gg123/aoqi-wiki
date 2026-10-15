@@ -204,7 +204,87 @@ def load_replay(root, replay_dir, program_dir):
     data["units"], data["units_error"] = units, error
     if team_sides:
         data["team_sides"] = team_sides
+    _backfill_attack(data, replay_dir, root, program_dir)
     return data
+
+
+def _find_inspection(root, replay_dir, program_dir, ref):
+    """找 replay.json 的 inspection 文件；返回 (路径, 错误原因)。"""
+    if not ref:
+        return None, "重放结果没有记录战报检查文件"
+    candidates = [ref] if os.path.isabs(ref) else [os.path.join(replay_dir, ref), os.path.join(program_dir, ref),
+                                                   os.path.join(os.path.dirname(os.path.realpath(root)), ref)]
+    for path in candidates:
+        if os.path.isfile(path):
+            if not _inside(root, path):
+                return None, "战报检查文件不在查看器根目录内：%s" % ref
+            return path, None
+    return None, "找不到战报检查文件：%s" % ref
+
+
+def _backfill_attack(data, replay_dir, root, program_dir):
+    """旧版 replay.json 的诊断记录补齐 attack 与 locate_hint。"""
+    if not isinstance(data, dict):
+        return
+    diag = data.get("protocol_diagnostics")
+    if not isinstance(diag, dict):
+        return
+    records = diag.get("records")
+    if not records or not isinstance(records, list):
+        return
+    if any("attack" in r for r in records if isinstance(r, dict)):
+        return
+
+    path, error = _find_inspection(root, replay_dir, program_dir, data.get("inspection"))
+    if path is None:
+        data["attack_note"] = "旧版重放结果：攻击结算无法补齐（%s）" % error
+        return
+
+    try:
+        insp = _read_json(path)
+        battles = insp.get("battles") or []
+        if not battles:
+            data["attack_note"] = "旧版重放结果：攻击结算无法补齐（战报检查文件中没有战斗）"
+            return
+        battle = None
+        battle_id = data.get("battle_id")
+        if battle_id is not None:
+            for b in battles:
+                if isinstance(b, dict) and b.get("battle_id") == battle_id:
+                    battle = b
+                    break
+        if battle is None:
+            battle = battles[0]
+
+        from aoqi_sim import replay
+        actions = replay._diagnostic_actions(battle)
+        psychics = replay.psychic_events(battle)
+        act_by_index = {a.get("index"): a for a in actions if isinstance(a, dict) and a.get("index") is not None}
+
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            rec_idx = r.get("record")
+            act = act_by_index.get(rec_idx)
+            if act is not None:
+                r["attack"] = replay._record_attack(act)
+                if act.get("kind") == "representer_event":
+                    r["locate_hint"] = "psychic_deferred" if rec_idx in psychics else "sync_only"
+                else:
+                    r["locate_hint"] = None
+            else:
+                r["attack"] = None
+                if r.get("kind") == "representer_event":
+                    r["locate_hint"] = "psychic_deferred" if rec_idx in psychics else "sync_only"
+                else:
+                    r["locate_hint"] = None
+            if r.get("attack"):
+                r["has_diagnostics"] = True
+
+        data["attack_backfilled"] = True
+    except Exception as e:
+        data["attack_note"] = "旧版重放结果：攻击结算无法补齐（%s）" % e
+
 
 
 def _team_sides(inp):

@@ -240,9 +240,9 @@ def test_replay_endpoint_name_injection(tmp_path):
 
     fake_src = trial_src()
     fake_src["buffer_catalog"] = {
-        30098: {"name": "召唤特效", "name_source": "BufferDescConfigXML", "effect": "特效", "layer": "单位", "hidden": False},
-        200047: {"name": "召唤契约兽", "name_source": "BufferConfigXML", "effect": None, "layer": "玩家层", "hidden": False},
-        99999: {"name": "未出现状态", "name_source": "BufferConfigXML", "effect": None, "layer": "单位", "hidden": False}
+        30098: {"name": "召唤特效", "name_source": "BufferDescConfigXML", "effect": "特效", "desc": "特效说明示例", "layer": "单位", "hidden": False},
+        200047: {"name": "召唤契约兽", "name_source": "BufferConfigXML", "effect": None, "desc": None, "layer": "玩家层", "hidden": False},
+        99999: {"name": "未出现状态", "name_source": "BufferConfigXML", "effect": None, "desc": None, "layer": "单位", "hidden": False}
     }
     fake_src["dictionary"]["7605"] = {"orgName": "本体精灵"}
     fake_src["dictionary"]["7606"] = {"name": "变身精灵（无orgName）"}
@@ -258,12 +258,57 @@ def test_replay_endpoint_name_injection(tmp_path):
         assert "200047" in data["buffer_names"]
         assert "99999" not in data["buffer_names"]
         assert data["buffer_names"]["30098"]["name"] == "召唤特效"
+        assert data["buffer_names"]["30098"]["desc"] == "特效说明示例"
         assert data["race_names"]["7605"] == "本体精灵"
         assert data["race_names"]["7606"] == "变身精灵（无orgName）"
         assert data["skill_names"]["107605"] == "测试普攻"
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_replay_endpoint_buffer_names_desc_and_t4_pbid(tmp_path):
+    replay_dir = tmp_path / "replay_test_t4"
+    replay_dir.mkdir()
+    replay_json = replay_dir / "replay.json"
+    replay_data = {
+        "status": "诊断（对照模式）", "battle_id": "test",
+        "units": [], "checks": [], "log": [], "damage_samples": [],
+        "actions": [],
+        "protocol_diagnostics": {
+            "records": [{
+                "record": 1, "unit": None, "team": 0,
+                "changesets": [{
+                    "changeset": 1, "phase": "结算后",
+                    "events": [{
+                        "type": "变化记录", "t": 4, "buff_id": 220486,
+                        "raw": {"t": 4, "pbid": 220486, "prob": 5, "proa": 10}
+                    }]
+                }]
+            }]
+        }
+    }
+    with open(replay_json, "w", encoding="utf-8") as f:
+        json.dump(replay_data, f)
+
+    fake_src = trial_src()
+    fake_src["buffer_catalog"] = {
+        220486: {"name": "灵初黑金昆吾_通灵条", "name_source": "BufferConfigXML",
+                 "effect": None, "desc": "通灵之魂资源条说明", "layer": "玩家层", "hidden": False}
+    }
+
+    srv, base = start_server(tmp_path, loader=lambda: (fake_src, {}))
+    try:
+        status, _, body = get(base + "/api/replay?path=replay_test_t4")
+        assert status == 200
+        data = json.loads(body)
+        assert "220486" in data["buffer_names"]
+        assert data["buffer_names"]["220486"]["name"] == "灵初黑金昆吾_通灵条"
+        assert data["buffer_names"]["220486"]["desc"] == "通灵之魂资源条说明"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
 
 
 def test_replay_endpoint_sim_unavailable_still_200(tmp_path):

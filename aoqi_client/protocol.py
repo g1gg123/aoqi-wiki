@@ -96,6 +96,37 @@ def parse_int_list(value):
     return values, problems
 
 
+def parse_segments(text):
+    """客户端逗号分隔段转整数列表。
+
+    返回 (段列表, 诊断列表)。空串或 None 返回 ([], [])。
+    非整数项在段列表中保留为 None 并生成诊断 note。
+    """
+    if text is None or text == "":
+        return [], []
+    if isinstance(text, bool):
+        return [None], ["%r 不是逗号分隔的整数列表" % (text,)]
+    if isinstance(text, int):
+        return [text], []
+    if not isinstance(text, str):
+        return [None], ["%r 不是逗号分隔的整数列表" % (text,)]
+    parts = text.split(",")
+    values = []
+    notes = []
+    for idx, part in enumerate(parts):
+        s = part.strip()
+        if not s:
+            values.append(None)
+            notes.append("第 %d 段为空" % (idx + 1))
+            continue
+        if _SIGNED_INT.match(s):
+            values.append(int(s))
+        else:
+            values.append(None)
+            notes.append("第 %d 段 %r 不是整数" % (idx + 1, part))
+    return values, notes
+
+
 def parse_display_buff(text):
     """状态显示串 `显示类型_buffId_…` → {display_type, buff_id, parts, changeset, changeset_note}。
 

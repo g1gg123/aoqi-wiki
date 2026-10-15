@@ -363,3 +363,70 @@ def test_battle_report_buffer_effects_and_phase():
     assert rep_target["player_id"] == 888
     assert rep_target["display_buffs"][0]["phase"] == "结算后"
 
+
+def test_battle_report_attack_mapping():
+    from aoqi_client.battle_report import inspect_messages
+    raw = {
+        "ver": 1, "bi": "test-attack-map", "win": 0,
+        "or": {"team": [{"id": 0, "players": [{"name": "P0", "cts": [{"id": 1, "raceId": 100}]}]},
+                        {"id": 1, "players": [{"name": "P1", "cts": [{"id": 2, "raceId": 200}]}]}]},
+        "fr": [{"rl": [{
+            "cti": 0, "cci": 1, "si": 207580, "csn": 1, "pr": 1,
+            "cn": {
+                "att_vgs": "-130",
+                "ahp": 2552197,
+                "avg": 0,
+            },
+            "trl": [
+                {
+                    "tti": 1, "tci": 2, "isse": True, "ishit": True,
+                    "tn": {
+                        "att_hps": "0,-2041247",
+                        "att_shps": "-2458577",
+                        "ahp": 1933775,
+                        "avg": 0,
+                    }
+                },
+                {
+                    "tti": 1, "tci": 3, "isse": False, "ishit": False,
+                    "tn": {
+                        "ahp": 500000,
+                        "avg": 50,
+                    }
+                }
+            ]
+        }]}]
+    }
+    result = inspect_messages([{"br": raw}])
+    action = result["battles"][0]["actions"][0]
+
+    # 1. 来源 attack 检查
+    src_attack = action["source"]["attack"]
+    assert src_attack is not None
+    assert src_attack["raw"] == {"att_vgs": "-130"}
+    assert src_attack["final_hp"] == 2552197
+    assert src_attack["final_vigour"] == 0
+    assert len(src_attack["segments"]) == 1
+    assert src_attack["segments"][0] == {"hp": None, "shield": None, "vigour": -130}
+
+    # 2. 目标 1 段对齐检查（att_hps 2 段、att_shps 1 段）
+    tgt1_attack = action["targets"][0]["attack"]
+    assert tgt1_attack is not None
+    assert tgt1_attack["final_hp"] == 1933775
+    assert len(tgt1_attack["segments"]) == 2
+    assert tgt1_attack["segments"][0] == {"hp": 0, "shield": -2458577, "vigour": None}
+    assert tgt1_attack["segments"][1] == {"hp": -2041247, "shield": None, "vigour": None}
+    assert any("att_hps 2 段、att_shps 1 段" in n for n in tgt1_attack["notes"])
+
+    # 3. 目标 2 无攻击字段，attack 为 None
+    assert action["targets"][1]["attack"] is None
+    assert action["targets"][1]["reported_hp"] == 500000
+
+
+
+def test_battle_report_attack_equal_segments_no_note():
+    """段数相同（另一字段缺失）时不写「按段号对齐」。"""
+    from aoqi_client.battle_report import _attack_diagnostics
+    att = _attack_diagnostics({"att_hps": "0,-5", "att_shps": "-1,-2", "ahp": 9}, "$/tn", [])
+    assert att["notes"] == []
+    assert len(att["segments"]) == 2

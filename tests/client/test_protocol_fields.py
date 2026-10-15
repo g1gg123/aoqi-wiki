@@ -500,3 +500,31 @@ def test_parse_buffer_effect():
     assert res4["error"] is not None
     assert "buffId" in res4["error"]
 
+
+def test_parse_segments():
+    from aoqi_client.protocol import parse_segments
+
+    # 正常整数与负数段
+    segs, notes = parse_segments("0,-2041247")
+    assert segs == [0, -2041247]
+    assert notes == []
+
+    # 多段数据
+    segs2, notes2 = parse_segments("-260180,-3378624,-3451576")
+    assert segs2 == [-260180, -3378624, -3451576]
+    assert notes2 == []
+
+    # 空串与 None
+    assert parse_segments("") == ([], [])
+    assert parse_segments(None) == ([], [])
+
+    # 非整数项占位为 None 并记录 note
+    segs3, notes3 = parse_segments("x")
+    assert segs3 == [None]
+    assert len(notes3) == 1 and "第 1 段" in notes3[0] and "'x'" in notes3[0]
+
+    # 混合有效与无效段
+    segs4, notes4 = parse_segments("0,bad,-100")
+    assert segs4 == [0, None, -100]
+    assert len(notes4) == 1 and "第 2 段" in notes4[0]
+

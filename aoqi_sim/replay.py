@@ -392,6 +392,97 @@ def _display_buff_groups(groups, role_default):
     return out
 
 
+def _record_attack(rec):
+    """从战报映射记录提取结构化 attack 与旁观者计数。"""
+    source = rec.get("source") or {}
+    team_id = source.get("team_id")
+    fighter_id = source.get("fighter_id")
+    if rec.get("kind") == "representer_event":
+        actor = None
+    else:
+        actor = _uid(team_id, fighter_id) if (fighter_id is not None and team_id is not None) else None
+
+    actor_vigour = []
+    src_att = source.get("attack") or {}
+    for s in src_att.get("segments") or []:
+        if s.get("vigour") is not None:
+            actor_vigour.append(s["vigour"])
+
+    actor_final = {"hp": source.get("reported_hp"), "vigour": source.get("reported_vigour")}
+
+    attack_targets = []
+    bystanders = 0
+
+    for t in rec.get("targets") or []:
+        if not isinstance(t, dict):
+            continue
+        tgt_att = t.get("attack")
+        is_effect = t.get("effect") is True
+        has_att_fields = bool(tgt_att and (tgt_att.get("segments") or tgt_att.get("counter") or tgt_att.get("raw")))
+
+        if not is_effect and not has_att_fields:
+            bystanders += 1
+            continue
+
+        team = t.get("team_id")
+        fid = t.get("fighter_id")
+        if t.get("kind") == "representer" or (fid is None and team is not None):
+            uid = "队伍 %s 玩家层" % team
+        elif team is not None and fid is not None:
+            uid = _uid(team, fid)
+        else:
+            uid = "未确认目标"
+
+        hit_val = t.get("hit")
+        flags = {
+            "effect": t.get("effect"),
+            "hit": hit_val,
+            "critical": t.get("critical"),
+            "block": t.get("block"),
+            "immunity": t.get("immunity"),
+            "counter": t.get("counter"),
+        }
+        dodge = bool(is_effect and hit_val is False)
+
+        segments = tgt_att.get("segments") or [] if tgt_att else []
+        counter = tgt_att.get("counter") or [] if tgt_att else []
+
+        hps = [s["hp"] for s in segments if s.get("hp") is not None]
+        shps = [s["shield"] for s in segments if s.get("shield") is not None]
+        total_hp = sum(hps) if hps else 0
+        total_shield = sum(shps) if shps else 0
+
+        final_hp = t.get("reported_hp") if t.get("reported_hp") is not None else (tgt_att.get("final_hp") if tgt_att else None)
+        final_vg = t.get("reported_vigour") if t.get("reported_vigour") is not None else (tgt_att.get("final_vigour") if tgt_att else None)
+        killed = bool(final_hp == 0)
+
+        attack_targets.append({
+            "uid": uid,
+            "flags": flags,
+            "dodge": dodge,
+            "segments": segments,
+            "counter": counter,
+            "total_hp": total_hp,
+            "total_shield": total_shield,
+            "final_hp": final_hp,
+            "final_vigour": final_vg,
+            "killed": killed,
+            "path": t.get("path"),
+            "notes": list(tgt_att.get("notes") or []) if tgt_att else [],
+        })
+
+    if not attack_targets and not actor_vigour and not src_att:
+        return None
+
+    return {
+        "actor": actor,
+        "actor_vigour": actor_vigour,
+        "actor_final": actor_final,
+        "targets": attack_targets,
+        "bystanders": bystanders,
+    }
+
+
 def _collect_record_changesets(rec):
     """提取一条记录中所有带批次号的项（显示串、数值效果、rl 变化记录），按（阶段, 批次）排序归并。"""
     phase_rank = {"结算前": 0, "结算后": 1, "阶段未知": 2}
@@ -511,6 +602,22 @@ def _collect_record_changesets(rec):
             "raw": raw_change,
             "path": change.get("path"),
         }
+        if t_val == 4:
+            pbid = raw_change.get("pbid")
+            prob = raw_change.get("prob")
+            proa = raw_change.get("proa")
+            vc = raw_change.get("vc")
+            mp = raw_change.get("mp")
+            event.update({
+                "buff_id": pbid,
+                "old": prob,
+                "new": proa,
+                "delta": vc,
+                "max": mp,
+                "consumed": (raw_change.get("isse") is True),
+                "capped": False,
+                "team_id": c_subj.get("team_id"),
+            })
         if cs is not None and isinstance(cs, int) and not isinstance(cs, bool) and cs >= 0:
             batched_items.append((phase, cs, event))
         else:
@@ -588,15 +695,15 @@ def _dimensions_summary(rec):
 
 
 def _has_new_mapping(actions):
-    """出手记录是否已带批次号所需的新映射字段（来源或目标上的 `buffer_effects`）。"""
+    """出手记录是否已带新映射字段（来源或任一目标同时带 `buffer_effects` 和 `attack`）。"""
     for rec in actions:
         if not isinstance(rec, dict):
             continue
         source = rec.get("source") if isinstance(rec.get("source"), dict) else {}
-        if "buffer_effects" in source:
+        if "buffer_effects" in source and "attack" in source:
             return True
         for target in rec.get("targets") or []:
-            if isinstance(target, dict) and "buffer_effects" in target:
+            if isinstance(target, dict) and "buffer_effects" in target and "attack" in target:
                 return True
     return False
 
@@ -637,6 +744,7 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
     counts = {"records": 0, "records_with_diagnostics": 0, "ses_present": 0, "ses_known": 0,
               "ses_unknown": 0, "ses_illegal": 0, "ses_missing_table": 0,
               "display_buff_items": 0, "identity_changes": 0, "identity_unknown_units": 0}
+    psychics = psychic_events(battle)
     records = []
     for rec in _diagnostic_actions(battle, table):
         if not isinstance(rec, dict):
@@ -655,6 +763,11 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
         team_id = source.get("team_id") if source else None
         unit = _uid(team_id, fighter_id) if (fighter_id is not None and team_id is not None) else None
         changesets, unbatched, cs_notes = _collect_record_changesets(rec)
+        if rec.get("kind") == "representer_event":
+            locate_hint = "psychic_deferred" if rec.get("index") in psychics else "sync_only"
+        else:
+            locate_hint = None
+        attack = _record_attack(rec)
         entry = {"record": rec.get("index"), "path": rec.get("path"), "kind": rec.get("kind"),
                  "unit": unit, "team": team_id,
                  "execute_buffer_id": rec.get("execute_buffer_id") or raw.get("epbi"),
@@ -664,9 +777,11 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
                  "changesets": changesets, "unbatched": unbatched, "changeset_notes": cs_notes,
                  "identity_changes": identities, "dimensions": _dimensions(rec),
                  "dimensions_summary": _dimensions_summary(rec),
+                 "attack": attack, "locate_hint": locate_hint,
                  "prediction_supported": False}
         entry["has_diagnostics"] = bool(rec.get("execute_code") is not None or display or identities
-                                        or changesets or unbatched or entry["execute_buffer_id"])
+                                        or changesets or unbatched or entry["execute_buffer_id"]
+                                        or attack)
         counts["records"] += 1
         if entry["has_diagnostics"]:
             counts["records_with_diagnostics"] += 1
@@ -684,6 +799,37 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
         counts["identity_changes"] += len(identities)
         counts["identity_unknown_units"] += len([e for e in identities if not e.get("unit")])
         records.append(entry)
+
+    # 跨记录比较 t=4 资源条上限截断标记 capped
+    all_t4_events = []
+    for entry in records:
+        for cs in entry.get("changesets") or []:
+            for ev in cs.get("events") or []:
+                if ev.get("t") == 4:
+                    all_t4_events.append(ev)
+        for ev in entry.get("unbatched") or []:
+            if ev.get("t") == 4:
+                all_t4_events.append(ev)
+
+    t4_by_team = {}
+    for ev in all_t4_events:
+        t_id = ev.get("team_id")
+        if t_id is not None:
+            t4_by_team.setdefault(t_id, []).append(ev)
+
+    for t_id, ev_list in t4_by_team.items():
+        for idx in range(len(ev_list) - 1):
+            cur_ev = ev_list[idx]
+            next_ev = ev_list[idx + 1]
+            cur_max = cur_ev.get("max")
+            cur_new = cur_ev.get("new")
+            next_old = next_ev.get("old")
+            if (isinstance(cur_max, (int, float)) and not isinstance(cur_max, bool)
+                    and isinstance(cur_new, (int, float)) and not isinstance(cur_new, bool)
+                    and isinstance(next_old, (int, float)) and not isinstance(next_old, bool)
+                    and cur_new == cur_max and next_old > cur_max):
+                cur_ev["capped"] = True
+
     source_note = ("调用方传入的 SkillExecuteXML 快照（%d 条返回码）" % len(table)
                    if isinstance(table, dict) else battle.get("skill_execute_source"))
     if not isinstance(source_note, str):
@@ -978,8 +1124,11 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
         events = list(pending_psychic_events)
         pending_psychic_events[:] = []
         for event, where, rec in events:
+            log_start = len(eng.log)
             _fire_psychic(eng, event, psychic_log, diagnostics, where)
             _sync_targets(eng, rec, diagnostics, where)
+            for e in eng.log[log_start:]:
+                e["report_record"] = rec.get("index")
 
     eng.psychic_report_callback = apply_reported_psychics
 

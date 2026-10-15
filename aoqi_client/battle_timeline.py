@@ -153,7 +153,7 @@ def _comparison_view(battle):
         per_team.setdefault(player, len(per_team))
 
     def actor(item):
-        result = {k: v for k, v in item.items() if k not in ("path", "player_name", "raw")}
+        result = {k: _without_paths(v, owners) for k, v in item.items() if k not in ("path", "player_name", "raw")}
         player = item.get("player_name")
         per_team = owners.get(item.get("team_id"), {})
         result["owner_index"] = (per_team[player] if player in per_team else {"unknown_player": player})

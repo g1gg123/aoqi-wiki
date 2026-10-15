@@ -2635,9 +2635,19 @@ def _inject_replay_names(sim, data):
                         bid = _safe_int(ev["buff_id"])
                         if bid is not None and bid > 0:
                             buff_ids.add(bid)
+                    raw_ev = ev.get("raw") if isinstance(ev.get("raw"), dict) else {}
+                    if raw_ev.get("pbid") is not None:
+                        bid = _safe_int(raw_ev["pbid"])
+                        if bid is not None and bid > 0:
+                            buff_ids.add(bid)
             for ub in r.get("unbatched") or []:
                 if ub.get("buff_id") is not None:
                     bid = _safe_int(ub["buff_id"])
+                    if bid is not None and bid > 0:
+                        buff_ids.add(bid)
+                raw_ub = ub.get("raw") if isinstance(ub.get("raw"), dict) else {}
+                if raw_ub.get("pbid") is not None:
+                    bid = _safe_int(raw_ub["pbid"])
                     if bid is not None and bid > 0:
                         buff_ids.add(bid)
             for g in r.get("display_buffs") or []:
@@ -2667,6 +2677,7 @@ def _inject_replay_names(sim, data):
                         "name": row.get("name"),
                         "name_source": row.get("name_source"),
                         "effect": row.get("effect"),
+                        "desc": row.get("desc"),
                         "layer": row.get("layer"),
                         "hidden": row.get("hidden"),
                     }
