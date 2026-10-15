@@ -765,3 +765,226 @@ def test_records_text_readability_and_show_counts():
                     assert isinstance(t["total_hp"], int)
                     assert isinstance(t["total_shield"], int)
 
+
+# ---- 批 2 第二轮测试：账本灵盾、免疫文本、内部标识、阶段错位、快照全覆盖 ----
+
+def test_batch2_shield_absorbed_snapshot_equals_final():
+    """灵盾先吸收再扣血后快照灵盾等于 final。"""
+    from aoqi_sim.sim_records import build_records
+
+    # 1. 灵盾未破完：吸收部分灵盾，快照灵盾等于 final
+    u0 = make_unit(0, 1, 0, hp=10000, pa=2000, pd=100, speed=200,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=10000, pa=100, pd=100, speed=100,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 5000, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+
+    final_shield = res["final"]["1:2"]["shield"]
+    assert 0 < final_shield < 5000
+    turn0 = [r for r in built["records"] if r["kind"] == "turn"][0]
+    assert turn0["snapshot"]["1:2"]["shield"] == int(final_shield)
+
+    # 2. 灵盾破完扣血：先吸收灵盾再扣生命，快照灵盾为 0，HP 等于 final
+    u0_b = make_unit(0, 1, 0, hp=10000, pa=2000, pd=100, speed=200,
+                     initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1_b = make_unit(1, 2, 0, hp=10000, pa=100, pd=100, speed=100,
+                     initial={"hp": 10000, "max_hp": 10000, "shield": 1000, "vigour": 0})
+    inp_b = make_input([u0_b, u1_b], max_rounds=1)
+    res_b = Engine(inp_b, {}).run()
+    built_b = build_records(inp_b, res_b)
+
+    assert res_b["final"]["1:2"]["shield"] == 0
+    assert res_b["final"]["1:2"]["hp"] < 10000
+    turn0_b = [r for r in built_b["records"] if r["kind"] == "turn"][0]
+    assert turn0_b["snapshot"]["1:2"]["shield"] == 0
+    assert turn0_b["snapshot"]["1:2"]["hp"] == int(res_b["final"]["1:2"]["hp"])
+
+
+def test_batch2_round_begin_vigour_recovery_snapshot_equals_final():
+    """大回合开始气势恢复后快照等于 final。"""
+    from aoqi_sim.sim_records import build_records
+
+    p_round_vigour = {
+        "id": "p_round_vigour", "name": "大回合回气", "status": "待验证",
+        "triggers": [{"when": "大回合开始", "target": "自身", "do": [{"effect": "改气势", "value": 50}]}],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, pa=50000, pd=100, speed=300,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1 = make_unit(0, 2, 1, hp=10000, pa=100, pd=100, speed=50, start_vigour=20,
+                   plugins=[{"id": "p_round_vigour", "plugin": p_round_vigour}],
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 20})
+    u2 = make_unit(1, 3, 0, hp=100, pa=100, pd=100, speed=100,
+                   initial={"hp": 100, "max_hp": 100, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1, u2], max_rounds=1)
+    res = Engine(inp, {"p_round_vigour": p_round_vigour}).run()
+    built = build_records(inp, res)
+
+    rb = [r for r in built["records"] if r["kind"] == "round_begin"]
+    assert len(rb) >= 1
+    assert rb[0].get("snapshot") is not None
+    assert "0:2" in rb[0]["snapshot"]
+    assert rb[0]["snapshot"]["0:2"]["vigour"] == 70
+    assert rb[0]["snapshot"]["0:2"]["vigour"] == int(res["final"]["0:2"]["vigour"])
+
+
+def test_batch2_last_record_snapshot_covers_all_units():
+    """最后记录快照覆盖全部单位。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=10000, pa=20000, pd=100, speed=300,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=1000, pa=100, pd=100, speed=200,
+                   initial={"hp": 1000, "max_hp": 1000, "shield": 0, "vigour": 0})
+    u2 = make_unit(0, 3, 1, hp=10000, pa=100, pd=100, speed=100,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u3 = make_unit(1, 4, 1, hp=10000, pa=100, pd=100, speed=50,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1, u2, u3], max_rounds=1)
+    res = Engine(inp, {}).run()
+    built = build_records(inp, res)
+
+    last_rec = built["records"][-1]
+    assert last_rec.get("snapshot") is not None
+    all_uids = {"0:1", "1:2", "0:3", "1:4"}
+    assert set(last_rec["snapshot"].keys()) == all_uids
+    for uid in all_uids:
+        assert last_rec["snapshot"][uid]["hp"] == int(res["final"][uid]["hp"])
+        assert last_rec["snapshot"][uid]["shield"] == int(res["final"][uid]["shield"])
+        assert last_rec["snapshot"][uid]["vigour"] == int(res["final"][uid]["vigour"])
+
+
+def test_batch2_dodge_and_immune_no_standalone_clear_immune():
+    """闪避 + 已有免疫时没有单独的清除[免疫]效果。"""
+    import re
+    from aoqi_sim.sim_records import build_records, records_text
+
+    p_imm = {
+        "id": "p_imm", "name": "开战免疫与闪避", "status": "待验证",
+        "triggers": [
+            {"when": "开战", "target": "自身", "do": [
+                {"effect": "加状态", "name": "免疫", "stacks": 1},
+            ]},
+        ],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, pa=1000, pd=100, speed=200,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=10000, pa=100, pd=100, speed=100,
+                   plugins=[{"id": "p_imm", "plugin": p_imm}],
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1["panel"]["防暴率"] = 0.0
+    u1["panel"]["闪避率"] = 1.0  # 必然闪避
+
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {"p_imm": p_imm}).run()
+    built = build_records(inp, res)
+
+    text = records_text(built, {"0:1": "单位甲", "1:2": "单位乙"})
+    assert not re.search(r"^\s*[-*]?\s*清除\s*\[免疫\]", text, re.M)
+    assert "清除 [免疫]" not in text
+
+
+def test_batch2_immune_exchange_text():
+    """免疫之力兑换的目标行含「免疫之力兑换」与「格挡之力 −」。"""
+    from aoqi_sim.sim_records import build_records, records_text
+
+    p_exchange = {
+        "id": "p_exchange", "name": "免疫之力插件", "status": "待验证",
+        "triggers": [
+            {"when": "开战", "target": "自身", "do": [
+                {"effect": "加状态", "name": "免疫之力"},
+                {"effect": "改计数", "name": "格挡之力", "value": 1000},
+            ]},
+        ],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, pa=1000, pd=100, speed=200, normal=2.0,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=10000, pa=100, pd=100, speed=100,
+                   plugins=[{"id": "p_exchange", "plugin": p_exchange}],
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {"p_exchange": p_exchange}).run()
+    built = build_records(inp, res)
+
+    text = records_text(built, {"0:1": "单位甲", "1:2": "单位乙"})
+    assert "免疫之力兑换" in text
+    assert "格挡之力 −" in text
+
+
+def test_batch2_source_label_transforms():
+    """_source_label 的各种转换。"""
+    from aoqi_sim.sim_records import _source_label
+
+    assert _source_label(None) == ""
+    assert _source_label("") == ""
+    assert _source_label("None") == ""
+    assert _source_label("技能 207272") == "超杀 207272"
+    assert _source_label("技能 107042") == "普攻 107042"
+    assert _source_label("技能 207272", {207272: "圣裁裁决"}) == "超杀「圣裁裁决」"
+    assert _source_label("技能 107042", {107042: "光刃斩"}) == "普攻「光刃斩」"
+    assert _source_label("插件 子句:7067:ultimate:1") == "超杀子句"
+    assert _source_label("插件 子句:7067:normal:0") == "普攻子句"
+    assert _source_label("插件 子句:7067:destiny:0") == "天命子句"
+    assert _source_label("插件 词条:奇迹连打") == "[奇迹连打]"
+    assert _source_label("插件 奇迹:星") == "奇迹「星」"
+    assert _source_label("插件 测试效果") == "测试效果"
+
+
+def test_batch2_text_contains_no_banned_words():
+    """文本不含第 5 条禁用词。"""
+    from aoqi_sim.sim_records import build_records, records_text
+
+    p_test = {
+        "id": "p_test", "name": "子句:7067:ultimate:1", "status": "待验证",
+        "triggers": [
+            {"when": "出手前", "target": "自身", "do": [{"effect": "改气势", "value": 0}]},
+            {"when": "出手后", "target": "自身", "do": [{"effect": "加状态", "name": "测试"}]},
+        ],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, pa=2000, pd=100, speed=200, plugins=[{"id": "p_test", "plugin": p_test}],
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=10000, pa=100, pd=100, speed=100,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=2)
+    res = Engine(inp, {"p_test": p_test}).run()
+    built = build_records(inp, res)
+    txt = records_text(built, {"0:1": "单位甲", "1:2": "单位乙"})
+
+    banned = ["None", "normal", "ultimate", "before", "during", "after", "子句:", "（）"]
+    for word in banned:
+        assert word not in txt, f"Banned word '{word}' found in records_text"
+
+
+def test_batch2_miracle_or_combo_step2_before_in_step2():
+    """奇迹连打或连携时第 2 步的出手前效果在第 2 步里。"""
+    from aoqi_sim.sim_records import build_records
+
+    p_link = {
+        "id": "p_link", "name": "连携测试", "status": "待验证",
+        "triggers": [
+            {"when": "出手后", "limit": {"per_turn": 1}, "target": "自身",
+             "do": [{"effect": "额外出手", "kind": "连携", "times": 1}]},
+            {"when": "出手前", "target": "自身",
+             "do": [{"effect": "加状态", "name": "战意激增"}]},
+        ],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, pa=2000, pd=100, speed=200, plugins=[{"id": "p_link", "plugin": p_link}],
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=50000, pa=100, pd=100, speed=100,
+                   initial={"hp": 50000, "max_hp": 50000, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {"p_link": p_link}).run()
+    built = build_records(inp, res)
+
+    turns = [r for r in built["records"] if r["kind"] == "turn"]
+    assert len(turns) >= 1
+    steps = turns[0]["steps"]
+    assert len(steps) >= 2
+
+    step2_before = [e for e in steps[1]["effects"] if e.get("phase") == "before"]
+    assert len(step2_before) >= 1
+    assert any(e.get("name") == "战意激增" or e.get("effect") == "战意激增" for e in step2_before)
+
+
+
