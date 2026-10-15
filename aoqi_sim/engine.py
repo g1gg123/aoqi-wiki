@@ -714,14 +714,18 @@ class Engine(object):
                                          or status.duration["unit"] == "受击"))
                      or (unit == "受到攻击" and status.duration is not None
                          and status.duration["unit"] == "受到攻击"))}
+        consumed = []
         for key in sorted(keys):
             pool = self.shared_status_pools.get(key)
             if pool is None:
                 self.statuses.remove_shared(uid, key)
+                consumed.append({"source": key[0], "index": key[1], "remaining": 0})
                 continue
             pool["remaining"] -= 1
+            consumed.append({"source": key[0], "index": key[1], "remaining": pool["remaining"]})
             if pool["remaining"] <= 0:
                 self._remove_shared_pool(key)
+        return consumed
 
     def _finish_received_attack(self, uid, preserve=()):
         """一次出手的所有段结算后，按目标消耗「受到攻击」共享次数并递减时长。"""
@@ -1257,6 +1261,7 @@ class Engine(object):
             self.current_targets = merged
             if target_count is None:
                 self.current_target_count = len(merged)
+        segment_counts = {}
         try:
             for round_index, round_targets in enumerate(rounds):
                 for i, tuid in enumerate(round_targets):
@@ -1269,9 +1274,11 @@ class Engine(object):
                     if i > 0 and skill.get("rest_multiplier") is not None:   # 其他攻击目标的倍率（首位用 multiplier）
                         segment_multiplier = skill["rest_multiplier"] + (
                             bonus.params.get("value", 0) if bonus is not None else 0)
+                    segment_counts[tuid] = segment_counts.get(tuid, 0) + 1
                     predicted.append(self.strike(u.uid, tuid, segment_multiplier, source,
                                                  judgment=judgments[i] if judgments else None,
-                                                 applied_value=applied[i] if applied else None))
+                                                 applied_value=applied[i] if applied else None,
+                                                 segment=segment_counts[tuid]))
                     if not u.alive and not servant_action:
                         self._settle_borrowed_crit(u)
                         return predicted
@@ -1968,7 +1975,7 @@ class Engine(object):
             out.append(x)
         return sorted(out)
 
-    def strike(self, actor_uid, target_uid, multiplier, source, judgment=None, applied_value=None):
+    def strike(self, actor_uid, target_uid, multiplier, source, judgment=None, applied_value=None, segment=None):
         """一段直接伤害，返回引擎算出的伤害（算不出时为 None）。applied_value 不为 None 时按它扣血（重放用）。"""
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
@@ -1989,19 +1996,39 @@ class Engine(object):
         self._mark_attacked(target_uid)
         power = self.statuses.has(actor_uid, "终湮灵力")
         immune = False
+        revelation_stacks = 0
+        immune_cost_calc = None
         if multiplier is not None:
             # 免疫之力先于闪避结算；神命启示按层减少兑换点数，最低仍需100点。
             revelation_stacks = self.statuses.stacks(target_uid, "神命启示")
-            immune_cost = max(100, round(multiplier * 200) - revelation_stacks * 100)
+            immune_cost_calc = max(100, round(multiplier * 200) - revelation_stacks * 100)
             if (not power and self.statuses.has(target_uid, "免疫之力")
-                    and self.counter(target_uid, "格挡之力") >= immune_cost):
+                    and self.counter(target_uid, "格挡之力") >= immune_cost_calc):
                 immune = True
-                self.add_counter(target_uid, "格挡之力", -immune_cost, "免疫之力")
+                self.add_counter(target_uid, "格挡之力", -immune_cost_calc, "免疫之力")
                 self.add_status(target_uid, Status("免疫", "免疫之力", tags=("正面",),
                                                   duration={"unit": "受击", "left": 1}), "免疫之力")
                 self._emit({"type": "效果", "effect": "免疫之力", "unit": target_uid,
-                            "cost": immune_cost, "source": "免疫之力"})
+                            "cost": immune_cost_calc, "source": "免疫之力", "segment": segment})
         immune_active = not power and self.statuses.has(target_uid, "免疫")
+        if immune:
+            immune_via = "免疫之力兑换"
+            immune_cost = immune_cost_calc
+            immune_status_source = {"source": "免疫之力", "giver": None}
+        elif immune_active:
+            immune_via = "已有免疫"
+            immune_cost = None
+            status_obj = self.statuses.get(target_uid, "免疫")
+            giver = None
+            if status_obj is not None:
+                giver = getattr(status_obj, "giver", None)
+                if giver is None and status_obj.params:
+                    giver = status_obj.params.get("source_uid")
+            immune_status_source = {"source": status_obj.source if status_obj else None, "giver": giver}
+        else:
+            immune_via = None
+            immune_cost = None
+            immune_status_source = None
         dodge_bonus = self._dodge_bonus(t)
         dodge_context = self.strike_context(a, t)
         saved_mods = (a.active_mods, t.active_mods)
@@ -2042,10 +2069,15 @@ class Engine(object):
                 target_uid, "免伤", power or (dodge_immune and not damage_nullified))
             if self.immune_observer is not None:
                 expected = judgment.get("immune_reported") if judgment is not None else None
-                segment = judgment.get("segment_index") if judgment is not None else None
-                self.immune_observer(a, t, event_hit, expected, self.current_skill_id, segment)
-            self._emit({"type": "效果", "effect": "闪避", "unit": target_uid, "actor": actor_uid,
-                        "multiplier": multiplier})
+                obs_segment = judgment.get("segment_index") if judgment is not None else None
+                self.immune_observer(a, t, event_hit, expected, self.current_skill_id, obs_segment)
+            dodge_event = self._emit({"type": "效果", "effect": "闪避", "unit": target_uid, "actor": actor_uid,
+                                     "multiplier": multiplier, "segment": segment,
+                                     "immune": dodge_immune, "immune_via": immune_via,
+                                     "immune_cost": immune_cost,
+                                     "immune_status_source": immune_status_source,
+                                     "nullified": damage_nullified,
+                                     "power_ignored": bool(power)})
             if multiplier is not None:
                 self.change_resource(t.team, "闪避灵力", -multiplier * 100, "闪避")
             self.fire("受击", actor=a, target=t, event_hit=event_hit)
@@ -2053,7 +2085,9 @@ class Engine(object):
             preserve = (("免疫", "免伤") if power else
                         (("免伤",) if dodge_immune and not damage_nullified else ()))
             self._tick(target_uid, "受击", preserve=preserve)
-            self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
+            shared_consumed = self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
+            if dodge_event is not None:
+                dodge_event["shared_pool"] = shared_consumed
             self.fire("受击后", actor=a, target=t, event_damage=0, event_hit=event_hit,
                       event_hp_loss=max(0, hp_before - t.hp))
             self.fire("闪避后", actor=a, target=t)
@@ -2237,8 +2271,8 @@ class Engine(object):
                                               power or (event_hit["immune"] and not damage_nullified))
         if self.immune_observer is not None:
             expected = judgment.get("immune_reported") if judgment is not None else None
-            segment = judgment.get("segment_index") if judgment is not None else None
-            self.immune_observer(a, t, event_hit, expected, self.current_skill_id, segment)
+            obs_segment = judgment.get("segment_index") if judgment is not None else None
+            self.immune_observer(a, t, event_hit, expected, self.current_skill_id, obs_segment)
         # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
         self.fire("受击", actor=a, target=t, event_hit=event_hit)
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
@@ -2265,16 +2299,27 @@ class Engine(object):
             ran_unscaled = (self._apply_ops(ran, unscaled_ops) if unscaled_ops is not None else None)
             ran = self._apply_ops(ran, post_ops)
         shield_before = t.shield
-        self._apply_damage(a, t, dealt, source, {"predicted": value, "unscaled_predicted": unscaled_value,
-                                                 "critical": j["critical"], "block": j["block"],
-                                                 "injected": j["injected"], "kind": kind, "notes": notes,
-                                                 "range": ran, "range_unscaled": ran_unscaled,
-                                                 "damage_type": "直接", "components": components,
-                                                 "instant_roll": instant_roll})
+        damage_event = self._apply_damage(a, t, dealt, source, {
+            "predicted": value, "unscaled_predicted": unscaled_value,
+            "critical": j["critical"], "block": j["block"],
+            "injected": j["injected"], "kind": kind, "notes": notes,
+            "range": ran, "range_unscaled": ran_unscaled,
+            "damage_type": "直接", "components": components,
+            "instant_roll": instant_roll,
+            "segment": segment,
+            "immune": event_hit["immune"],
+            "immune_via": immune_via,
+            "immune_cost": immune_cost,
+            "immune_status_source": immune_status_source,
+            "nullified": damage_nullified,
+            "power_ignored": bool(power),
+        })
         preserve = (("免疫", "免伤") if power else
                     (("免伤",) if event_hit["immune"] and not damage_nullified else ()))
         self._tick(target_uid, "受击", preserve=preserve)
-        self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
+        shared_consumed = self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
+        if damage_event is not None:
+            damage_event["shared_pool"] = shared_consumed
         self.fire("受击后", actor=a, target=t, event_damage=dealt, event_hit=event_hit,
                   event_hp_loss=max(0, hp_before - t.hp),
                   event_shield_loss=max(0, shield_before - t.shield))
@@ -2285,7 +2330,7 @@ class Engine(object):
         """毁灭伤害：仅[强化受伤降低]将自身受伤降低比例扩展至此，先扣灵盾再扣生命。"""
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
-            return
+            return None
         notes = list(notes or [])
         reduction = enhanced_destroy_reduction(self.statuses.all(target_uid))
         if reduction:
@@ -2295,6 +2340,7 @@ class Engine(object):
                                                  "injected": False, "kind": None, "notes": notes,
                                                  "damage_type": "毁灭"})
         self._check_end()
+        return None
 
     def destroy_rate(self, actor_uid, target_uid, rate, source, of="双攻"):
         """按双攻（或双防）最大值倍率造成毁灭伤害，并沿用直接攻击的破击加伤。"""
@@ -2363,7 +2409,7 @@ class Engine(object):
                 rate = (status.params or {}).get("until_hp_below_rate")
                 if rate is not None and t.hp < t.max_hp * rate:
                     self.remove_status_instance(t.uid, status, "生命值低于阈值")
-        self._emit(dict(info, instant_roll=info.get("instant_roll"), type="伤害",
+        damage_event = self._emit(dict(info, instant_roll=info.get("instant_roll"), type="伤害",
                         actor=a.uid, target=t.uid, source=source, value=dealt,
                         shield_damage=absorbed, hp_damage=dealt - absorbed, hp_after=t.hp))
         if dealt > 0 and t.alive and self.statuses.has(t.uid, "元素火种"):
@@ -2373,7 +2419,7 @@ class Engine(object):
                 self.consume_status(t.uid, "元素火种", "元素火种")
                 self.heal(t.uid, math.floor(self.base_hp(t.uid)), "元素火种")
         if t.hp > 0 or not t.alive:
-            return
+            return damage_event
         revive = self.statuses.get(t.uid, "死亡复生")
         if revive is not None:                   # 死亡复生：不出队、不触发击杀与首次死亡（待验证）
             base = revive.params.get("base_hp") or self.base_hp(t.uid)
@@ -2381,7 +2427,7 @@ class Engine(object):
             self.statuses.consume(t.uid, "死亡复生")
             if t.hp > 0:
                 self._emit({"type": "复生", "unit": t.uid, "hp": t.hp, "source": revive.source})
-                return
+                return damage_event
         crit_rate = (t.panel.get("暴击率") or 0) + t.mod("暴击率")
         luck_revives = self.unit_counters[(t.uid, "气运纵横复活")]
         if (self.statuses.has(t.uid, "气运纵横") and crit_rate >= 0.3 and luck_revives < 3):
@@ -2393,7 +2439,7 @@ class Engine(object):
             self.add_counter(t.uid, "气运纵横复活", 1, "气运纵横", cap=3)
             if t.hp > 0:
                 self._emit({"type": "复生", "unit": t.uid, "hp": t.hp, "source": "气运纵横"})
-                return
+                return damage_event
         t.alive = False
         for status in list(self.statuses.all(t.uid)):
             # 「（下1次死亡后解除）」的状态（[断业标记] 7257）：死亡即移除，之后复活也不再有
@@ -2405,6 +2451,7 @@ class Engine(object):
         if not t.died_once:
             t.died_once = True
             self.fire("首次死亡", actor=a, target=t)
+        return damage_event
 
     def base_hp(self, uid):
         """基础生命值上限：面板生命（技能文字的「基础生命值上限」），其次手填的 base_hp，都没有时用开战生命上限。
@@ -2437,10 +2484,14 @@ class Engine(object):
                 for name in self.statuses.names(ally.uid):
                     if name.startswith("集中"):
                         self.remove_status(ally.uid, name, source)
+        giver = self._giver()
+        status.giver = giver
         outcome, by = self.statuses.add(uid, status)
         self._emit({"type": "状态", "unit": uid, "name": status.name, "outcome": outcome, "by": by,
                     "source": source})
-        status.giver = self._giver()
+        for s in self.statuses.get_all(uid, status.name):
+            if not hasattr(s, "giver") or s.giver is None:
+                s.giver = giver
         if outcome != "immune":
             # 记录「持有过」该状态的单位（用于「己阵所有带有[X]的精灵都死亡」）
             self.status_holders[self.units[uid].team].setdefault(status.name, set()).add(uid)

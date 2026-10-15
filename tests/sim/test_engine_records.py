@@ -395,3 +395,279 @@ def test_plugin_timing_complete_turn_start_unchanged():
     assert eng.unit_counters[("0:1", "完整回合计数")] == 2
 
 
+# ---- 任务 1.4：伤害与闪避段号测试 ----
+
+def test_damage_segment_numbers_single_target():
+    """单目标多段普攻（repeat=3）段号依次为 1, 2, 3。"""
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u0["skills"]["normal"]["repeat"] = 3
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    eng = Engine(make_input([u0, u1], max_rounds=1), {})
+    res = eng.run()
+    hits = [e for e in res["log"] if e.get("type") == "伤害" and e.get("actor") == "0:1" and e.get("target") == "1:2"]
+    assert len(hits) == 3
+    assert [e.get("segment") for e in hits] == [1, 2, 3]
+
+
+def test_damage_segment_numbers_group_attack():
+    """群攻打多个目标各自从 1 开始。"""
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u0["skills"]["normal"]["count"] = 3
+    targets = [make_unit(1, 2, 0, hp=10000), make_unit(1, 3, 1, hp=10000), make_unit(1, 4, 2, hp=10000)]
+    eng = Engine(make_input([u0] + targets, max_rounds=1), {})
+    res = eng.run()
+    hits = [e for e in res["log"] if e.get("type") == "伤害" and e.get("actor") == "0:1"]
+    assert len(hits) == 3
+    assert [e.get("segment") for e in hits] == [1, 1, 1]
+
+
+def test_dodge_effect_has_segment():
+    """闪避分支的效果/闪避事件带 segment 且不发伤害。"""
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=10000, speed=100)
+    eng = Engine(make_input([u0, u1], max_rounds=1), {})
+    eng.judge.injected[("0:1", "1:2", 1)] = {"dodge": True}
+    res = eng.run()
+    dodges = [e for e in res["log"] if e.get("type") == "效果" and e.get("effect") == "闪避"]
+    hits = [e for e in res["log"] if e.get("type") == "伤害" and e.get("actor") == "0:1"]
+    assert len(dodges) == 1
+    assert dodges[0].get("segment") == 1
+    assert len(hits) == 0
+
+
+def test_segment_none_for_handler_strike():
+    """直接调用 strike 不传 segment 时，伤害事件的 segment 为 None。"""
+    u0 = make_unit(0, 1, 0, hp=10000)
+    u1 = make_unit(1, 2, 0, hp=10000)
+    eng = Engine(make_input([u0, u1]), {})
+    eng.begin()
+    eng.strike("0:1", "1:2", 1.0, "测试")
+    hits = [e for e in eng.log if e.get("type") == "伤害"]
+    assert len(hits) == 1
+    assert "segment" in hits[0]
+    assert hits[0]["segment"] is None
+
+
+# ---- 任务 1.5：免疫字段与共享次数池测试 ----
+
+def test_immune_power_exchange_fields():
+    """免疫之力兑换时记录段号、immune、immune_via、immune_cost、immune_status_source 与 nullified。"""
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u0["skills"]["normal"]["multiplier"] = 2.0
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100)
+    eng = Engine(make_input([u0, u1], max_rounds=1), {})
+    eng.begin()
+    eng.add_status("1:2", Status("免疫之力", "测试"), "测试")
+    eng.add_counter("1:2", "格挡之力", 1000, "测试")
+    eng.add_status("0:1", Status("无视格挡", "测试"), "测试")
+    res = eng.strike("0:1", "1:2", 2.0, "测试", segment=1)
+    assert res == 0
+    imm_effects = [e for e in eng.log if e.get("type") == "效果" and e.get("effect") == "免疫之力"]
+    assert len(imm_effects) == 1
+    assert imm_effects[0]["segment"] == 1
+    hits = [e for e in eng.log if e.get("type") == "伤害" and e.get("actor") == "0:1"]
+    assert len(hits) == 1
+    hit = hits[0]
+    assert hit["immune"] is True
+    assert hit["immune_via"] == "免疫之力兑换"
+    assert hit["immune_cost"] == 400
+    assert hit["immune_status_source"] == {"source": "免疫之力", "giver": None}
+    assert hit["nullified"] is False
+    assert hit["power_ignored"] is False
+
+
+def test_immune_power_cost_reduced_by_revelation():
+    """神命启示减少免疫之力的兑换消耗。"""
+    u0 = make_unit(0, 1, 0, hp=10000)
+    u1 = make_unit(1, 2, 0, hp=50000)
+    eng = Engine(make_input([u0, u1]), {})
+    eng.begin()
+    eng.add_status("1:2", Status("免疫之力", "测试"), "测试")
+    eng.add_status("1:2", Status("神命启示", "测试", stacks=2), "测试")
+    eng.add_counter("1:2", "格挡之力", 1000, "测试")
+    eng.add_status("0:1", Status("无视格挡", "测试"), "测试")
+    eng.strike("0:1", "1:2", 2.0, "测试", segment=1)
+    hits = [e for e in eng.log if e.get("type") == "伤害"]
+    assert len(hits) == 1
+    assert hits[0]["immune_cost"] == 200  # max(100, 400 - 200)
+
+
+def test_existing_immune_fields():
+    """已有免疫时记录 immune_via == '已有免疫'，记录 source 与 giver。"""
+    u0 = make_unit(0, 1, 0, hp=10000)
+    u1 = make_unit(1, 2, 0, hp=50000)
+    eng = Engine(make_input([u0, u1]), {})
+    eng.begin()
+    # 模拟由他人技能 0:1 发放的免疫
+    with eng._giver_scope("0:1"):
+        s = Status("免疫", "队友保护技能", duration={"unit": "受击", "left": 1})
+        eng.add_status("1:2", s, "队友保护技能")
+    eng.strike("0:1", "1:2", 1.0, "测试", segment=1)
+    hits = [e for e in eng.log if e.get("type") == "伤害"]
+    assert len(hits) == 1
+    hit = hits[0]
+    assert hit["immune"] is True
+    assert hit["immune_via"] == "已有免疫"
+    assert hit["immune_cost"] is None
+    assert hit["immune_status_source"] == {"source": "队友保护技能", "giver": "0:1"}
+
+
+def test_nullified_and_power_ignored_fields():
+    """免伤标记 nullified，终湮灵力标记 power_ignored 且免疫免伤均不生效与消耗。"""
+    # 场景 A：目标带免伤
+    u0 = make_unit(0, 1, 0, hp=10000)
+    u1 = make_unit(1, 2, 0, hp=50000)
+    eng = Engine(make_input([u0, u1]), {})
+    eng.begin()
+    eng.add_status("1:2", Status("免伤", "测试", duration={"unit": "受击", "left": 1}), "测试")
+    eng.strike("0:1", "1:2", 1.0, "测试", segment=1)
+    hits = [e for e in eng.log if e.get("type") == "伤害"]
+    assert len(hits) == 1
+    assert hits[0]["nullified"] is True
+    assert hits[0]["immune"] is False
+    assert hits[0]["power_ignored"] is False
+
+    # 场景 B：攻击者带终湮灵力，目标带免疫之力与免伤
+    eng2 = Engine(make_input([u0, u1]), {})
+    eng2.begin()
+    eng2.add_status("0:1", Status("终湮灵力", "测试"), "测试")
+    eng2.add_status("1:2", Status("免疫之力", "测试"), "测试")
+    eng2.add_status("1:2", Status("免伤", "测试", duration={"unit": "受击", "left": 1}), "测试")
+    eng2.add_counter("1:2", "格挡之力", 1000, "测试")
+    eng2.strike("0:1", "1:2", 1.0, "测试", segment=1)
+    hits2 = [e for e in eng2.log if e.get("type") == "伤害"]
+    assert len(hits2) == 1
+    assert hits2[0]["power_ignored"] is True
+    assert hits2[0]["immune"] is False
+    assert hits2[0]["nullified"] is False
+    # 格挡之力不消耗
+    assert eng2.counter("1:2", "格挡之力") == 1000
+    # 免伤未消耗
+    assert eng2.statuses.has("1:2", "免伤")
+
+
+def test_immune_with_dodge_both_recorded():
+    """已有免疫且闪避成立时，闪避事件记录 immune=True，且不发伤害事件。"""
+    u0 = make_unit(0, 1, 0, hp=10000)
+    u1 = make_unit(1, 2, 0, hp=50000)
+    eng = Engine(make_input([u0, u1]), {})
+    eng.begin()
+    eng.add_status("1:2", Status("免疫", "测试", duration={"unit": "受击", "left": 1}), "测试")
+    eng.judge.injected[("0:1", "1:2", 1)] = {"dodge": True}
+    res = eng.strike("0:1", "1:2", 1.0, "测试", segment=1)
+    assert res == 0
+    dodges = [e for e in eng.log if e.get("type") == "效果" and e.get("effect") == "闪避"]
+    hits = [e for e in eng.log if e.get("type") == "伤害"]
+    assert len(dodges) == 1
+    assert len(hits) == 0
+    d = dodges[0]
+    assert d["immune"] is True
+    assert d["immune_via"] == "已有免疫"
+    assert d["nullified"] is False
+    assert d["power_ignored"] is False
+    assert d["segment"] == 1
+
+
+def test_shared_pool_consumption_recorded():
+    """共享次数池状态受击时回填 shared_pool 消耗记录，耗尽时 remaining 为 0。"""
+    plugin_shared = {
+        "id": "p_shared", "name": "共享状态插件", "status": "待验证",
+        "triggers": [{
+            "when": "开战", "target": "自身",
+            "do": [{"effect": "加状态", "name": "测试共享盾", "shared": 2}],
+        }],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100, plugins=[{"id": "p_shared", "plugin": plugin_shared}])
+    eng = Engine(make_input([u0, u1]), {"p_shared": plugin_shared})
+    eng.begin()
+    # 第一次受击：remaining 从 2 变为 1
+    eng.strike("0:1", "1:2", 1.0, "测试", segment=1)
+    hits = [e for e in eng.log if e.get("type") == "伤害"]
+    assert len(hits) == 1
+    assert "shared_pool" in hits[0]
+    assert len(hits[0]["shared_pool"]) == 1
+    assert hits[0]["shared_pool"][0]["remaining"] == 1
+    assert hits[0]["shared_pool"][0]["index"] == 1
+    # 第二次受击：remaining 从 1 变为 0，池耗尽并移除状态
+    eng.strike("0:1", "1:2", 1.0, "测试", segment=2)
+    hits = [e for e in eng.log if e.get("type") == "伤害"]
+    assert len(hits) == 2
+    assert hits[1]["shared_pool"][0]["remaining"] == 0
+    assert not eng.statuses.has("1:2", "测试共享盾")
+
+
+def test_trigger_call_counts_unchanged():
+    """补字段前后触发器调用次数、免疫与免伤消耗时机不变。"""
+    fire_calls = {}
+    p_counter = {
+        "id": "p_cnt", "name": "计数触发器", "status": "待验证",
+        "triggers": [
+            {"when": "攻击前", "if": {"actor.is_owner": True}, "target": "自身", "do": [{"effect": "改计数", "name": "攻击前次", "value": 1}]},
+            {"when": "受击", "if": {"target.is_owner": True}, "target": "自身", "do": [{"effect": "改计数", "name": "受击次", "value": 1}]},
+            {"when": "受击后", "if": {"target.is_owner": True}, "target": "自身", "do": [{"effect": "改计数", "name": "受击后次", "value": 1}]},
+        ],
+    }
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200, plugins=[{"id": "p_cnt", "plugin": p_counter}])
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100, plugins=[{"id": "p_cnt", "plugin": p_counter}])
+    eng = Engine(make_input([u0, u1], max_rounds=1), {"p_cnt": p_counter})
+    orig_fire = eng.fire
+
+    def tracked_fire(timing, **kwargs):
+        fire_calls[timing] = fire_calls.get(timing, 0) + 1
+        return orig_fire(timing, **kwargs)
+
+    eng.fire = tracked_fire
+    eng.run()
+    # 双方各出手 1 次
+    assert eng.unit_counters[("0:1", "攻击前次")] == 1
+    assert eng.unit_counters[("1:2", "受击次")] == 1
+    assert eng.unit_counters[("1:2", "受击后次")] == 1
+    assert fire_calls.get("受击") == 2
+
+    # 路径 B：手工 strike（不传 segment），检验免疫之力消耗时机
+    eng2 = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0, hp=10000)]), {})
+    eng2.begin()
+    eng2.add_status("1:2", Status("免疫之力", "测试"), "测试")
+    eng2.add_counter("1:2", "格挡之力", 600, "测试")
+    eng2.add_status("0:1", Status("无视格挡", "测试"), "测试")
+    assert eng2.counter("1:2", "格挡之力") == 600
+    eng2.strike("0:1", "1:2", 1.0, "测试")  # 不传 segment
+    assert eng2.counter("1:2", "格挡之力") == 400
+    assert not eng2.statuses.has("1:2", "免疫")  # 受击后免疫消耗
+
+
+def test_immune_event_fields_for_status_immunity():
+    """状态/无法行动/气势降低的免疫事件字段齐全（unit, what, source, by）。"""
+    u0 = make_unit(0, 1, 0, hp=10000)
+    u1 = make_unit(1, 2, 0, hp=10000)
+    eng = Engine(make_input([u0, u1]), {})
+    eng.begin()
+    # 1. 免疫负面：给单位加「免疫负面」（带 immune_tags）后施加「无法行动」
+    eng.add_status("1:2", Status("免疫负面", "测试", params={"immune_tags": [["负面"]]}), "测试")
+    eng.add_status("1:2", Status("无法行动", "测试", tags=("负面",)), "测试")
+    # 检查状态事件的 outcome == "immune"
+    status_events = [e for e in eng.log if e.get("type") == "状态" and e.get("name") == "无法行动"]
+    assert len(status_events) == 1
+    assert status_events[0]["outcome"] == "immune"
+    assert status_events[0]["by"] == "免疫负面"
+    assert status_events[0]["unit"] == "1:2"
+
+    # 2. 气势降低免疫：加「免疫气势降低」后扣气势
+    eng.add_status("1:2", Status("免疫气势降低", "测试"), "测试")
+    eng.change_vigour("1:2", -50, "测试扣气势")
+    vigour_immune = [e for e in eng.log if e.get("type") == "免疫" and e.get("what") == "气势降低"]
+    assert len(vigour_immune) == 1
+    assert vigour_immune[0]["unit"] == "1:2"
+    assert vigour_immune[0]["source"] == "测试扣气势"
+
+    # 3. 免疫无法行动事件：_skip_action 路径
+    eng.add_status("1:2", Status("无法行动", "测试"), "测试")
+    eng.add_status("1:2", Status("免疫无法行动", "测试"), "测试")
+    eng._skip_action("1:2")
+    action_immune = [e for e in eng.log if e.get("type") == "免疫" and e.get("source") == "免疫无法行动"]
+    assert len(action_immune) == 1
+    assert action_immune[0]["unit"] == "1:2"
+    assert action_immune[0]["what"] == "无法行动"
+
+
