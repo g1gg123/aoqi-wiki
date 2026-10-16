@@ -8,6 +8,8 @@
 旧输入（tools/trial_regress.py 的 CASES）是当时的装配结果，插件与子句翻译的后续改动不会进入它们。
 本脚本按旧输入 scene.formation_affix 还原 --affix、sources.unit_panels 还原 --unit-panel、sources.formation_code.code 还原 --code；旧输入里养成插件（星神:/元魂:/星轮:）与
 重新装配结果的差异视为当时用 --unit-plugin 手工增减，补成同样的参数后再生成一次。
+场次在 trial_regress_cases.WHITEBOARD_PANELS 里时，白板精英的面板由那里的数值提供（合并进
+旧输入的 unit_panels，同一 uid 的字段以它为准，其他 uid 原样保留），供 tools/whiteboard_panel_probe.py 探测后补齐。
 
 `--cases <用例 JSON>`：改用外部用例清单（`[{"name","input","inspection","battle"}, …]`，
 可由 `tools/remap_inspections.py` 生成），用于「从原始 br 重新映射 inspection」后的回归。
@@ -19,9 +21,10 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from trial_regress_cases import CASES  # noqa: E402
+from trial_regress_cases import CASES, WHITEBOARD_PANELS  # noqa: E402
 
 PROGRESSION_PREFIXES = ("星神:", "元魂:", "星轮:")
+WHITEBOARD_UID = "1:10001"                    # 战报里的白板精英（阵营 1、fighter_id 10001）
 
 
 def load_cases(path):
@@ -42,12 +45,44 @@ def _ids(unit):
     return {p if isinstance(p, str) else p.get("id") for p in unit.get("plugins") or []}
 
 
-def _panel_args(old):
+def panel_args(panels):
+    """面板清单 → --unit-panel 参数（与旧输入的 sources.unit_panels 同一写法）。"""
     args = []
-    for item in (old.get("sources") or {}).get("unit_panels") or []:
+    for item in panels or []:
         fields = ",".join("%s=%s" % (k, v) for k, v in item["panel"].items())
         args += ["--unit-panel", "%s=%s" % (item["uid"], fields)]
     return args
+
+
+def merge_unit_panels(old_panels, uid, panel):
+    """把白板面板并入旧输入的 unit_panels → 新列表（不改动入参）。
+
+    同一个 uid 的字段以 panel 为准，其他 uid 原样保留；旧列表里没有该 uid 时追加到末尾。
+    apply_unit_panels 会把 sources.unit_panels 整个替换成本次传入的列表，所以合并后只传一次，
+    不能让同一 uid 出现两条互相覆盖的记录。
+    """
+    merged = []
+    found = False
+    for item in old_panels or []:
+        record = {"uid": item["uid"], "panel": dict(item.get("panel") or {})}
+        if item["uid"] == uid:
+            record["panel"].update(panel)
+            found = True
+        merged.append(record)
+    if not found:
+        merged.append({"uid": uid, "panel": dict(panel)})
+    return merged
+
+
+def _panel_args(old, panel, whiteboard_uid=WHITEBOARD_UID):
+    """本次生成的 --unit-panel：旧输入的面板 + 该场的白板面板（同一 uid 合并成一条）。
+
+    panel 为 None（该场次没有白板面板）时只还原旧输入的面板。
+    """
+    panels = (old.get("sources") or {}).get("unit_panels") or []
+    if panel:
+        panels = merge_unit_panels(panels, whiteboard_uid, panel)
+    return panel_args(panels)
 
 
 def _plugin_args(old, new):
@@ -114,7 +149,8 @@ def main():
     for name, inp, insp, n in cases:
         old = json.load(open(inp, encoding="utf-8"))
         out = os.path.join(out_root, name + ".json")
-        base_args = ["--affix", _affix(old)] + _panel_args(old) + resource_args
+        base_args = (["--affix", _affix(old)] + _panel_args(old, WHITEBOARD_PANELS.get(name))
+                     + resource_args)
         formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
         if formation:                             # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
             base_args += ["--code", formation]

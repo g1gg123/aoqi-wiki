@@ -1,0 +1,238 @@
+# -*- coding: utf-8 -*-
+"""白板面板补齐：面板合并、WHITEBOARD_PANELS 取值与探测工具的防御选定规则。
+
+全部用合成数据（tmp_path 下的临时文件与内存里的字典），不读真实 output/。
+"""
+import json
+import os
+import sys
+
+import pytest
+
+from tools import regen_trial_inputs, trial_regress_cases, whiteboard_panel_probe
+
+WHITEBOARD_UID = "1:10001"
+PANEL = {"超物攻": 100000, "超魔攻": 100000, "超物防": 3000000, "超魔防": 3000000,
+         "生命": 1000005446}
+FIELDS = ("超物攻", "超魔攻", "超物防", "超魔防", "生命")
+
+
+def rows(*items):
+    """候选结果列表：每项 (防御, 逐点, 含区间, 可比较)。"""
+    return [{"defense": d, "exact": e, "fit": f, "checked": c} for d, e, f, c in items]
+
+
+# ------------------------------------------------------- 合并连同 unit_panels
+
+def test_合并白板面板_旧输入有同uid的部分字段():
+    old = [{"uid": WHITEBOARD_UID, "panel": {"超物防": 3000000, "超魔防": 3000000, "强化之力": 440}}]
+    merged = regen_trial_inputs.merge_unit_panels(old, WHITEBOARD_UID, PANEL)
+    assert merged == [{"uid": WHITEBOARD_UID,
+                       "panel": dict(PANEL, 强化之力=440)}]
+    assert old == [{"uid": WHITEBOARD_UID,
+                    "panel": {"超物防": 3000000, "超魔防": 3000000, "强化之力": 440}}], "改动了入参"
+
+
+def test_合并白板面板_旧输入有其他uid():
+    old = [{"uid": "0:3282", "panel": {"强化之力": 440}},
+           {"uid": "0:3279", "panel": {"强化之力": 440}}]
+    merged = regen_trial_inputs.merge_unit_panels(old, WHITEBOARD_UID, PANEL)
+    assert merged[:2] == old, "其他 uid 的面板被改动"
+    assert merged[2] == {"uid": WHITEBOARD_UID, "panel": PANEL}
+
+
+def test_合并白板面板_旧输入没有unit_panels():
+    assert regen_trial_inputs.merge_unit_panels(None, WHITEBOARD_UID, PANEL) == [
+        {"uid": WHITEBOARD_UID, "panel": PANEL}]
+    assert regen_trial_inputs.merge_unit_panels([], WHITEBOARD_UID, PANEL) == [
+        {"uid": WHITEBOARD_UID, "panel": PANEL}]
+
+
+def test_面板参数_同一uid只出现一条():
+    old = {"sources": {"unit_panels": [{"uid": "0:3282", "panel": {"强化之力": 440}},
+                                       {"uid": WHITEBOARD_UID, "panel": {"超物防": 3000000}}]}}
+    args = regen_trial_inputs._panel_args(old, PANEL)
+    assert args[0::2] == ["--unit-panel", "--unit-panel"]
+    assert args[1] == "0:3282=强化之力=440"
+    spec = args[3]
+    assert spec.startswith(WHITEBOARD_UID + "=")
+    assert spec.count("超物防=3000000") == 1, "同一字段出现两条互相覆盖的记录"
+    for field, value in PANEL.items():
+        if field == "超物防":
+            continue
+        assert "%s=%s" % (field, value) in spec
+
+
+def test_面板参数_没有白板面板的场次保持旧写法():
+    old = {"sources": {"unit_panels": [{"uid": "0:3282", "panel": {"强化之力": 440}}]}}
+    assert regen_trial_inputs._panel_args(old, None) == ["--unit-panel", "0:3282=强化之力=440"]
+
+
+def test_生成时按场次名补白板面板(tmp_path, monkeypatch):
+    """main() 按用例名取 WHITEBOARD_PANELS，合并后的 --unit-panel 只有两条（旧的其他 uid + 白板）。"""
+    old = {"units": [{"uid": WHITEBOARD_UID, "race_id": 166645, "plugins": []}],
+           "sources": {"unit_panels": [{"uid": "0:3282", "panel": {"强化之力": 440}}]}}
+    old_path = tmp_path / "old.json"
+    old_path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+    seen = []
+
+    def fake_generate(code, insp, n, out, extra):
+        seen.append(extra)
+        new = {"units": old["units"], "sources": {}}
+        with open(out, "w", encoding="utf-8") as stream:
+            json.dump(new, stream)
+        return new
+
+    monkeypatch.setattr(regen_trial_inputs, "WHITEBOARD_PANELS", {"case-wb": PANEL})
+    monkeypatch.setattr(regen_trial_inputs, "_generate", fake_generate)
+    monkeypatch.setattr(regen_trial_inputs, "CASES", [("case-wb", str(old_path), "insp.json", 1)])
+    monkeypatch.setattr(sys, "argv", ["regen_trial_inputs.py", str(tmp_path), str(tmp_path / "out")])
+    regen_trial_inputs.main()
+
+    panels = [seen[0][i + 1] for i, item in enumerate(seen[0]) if item == "--unit-panel"]
+    assert panels == ["0:3282=强化之力=440",
+                      WHITEBOARD_UID + "=" + ",".join("%s=%s" % (k, v) for k, v in PANEL.items())]
+
+
+# ------------------------------------------------------------ WHITEBOARD_PANELS
+
+def test_白板面板表_五字段齐全且取值合理():
+    panels = trial_regress_cases.WHITEBOARD_PANELS
+    assert panels, "白板面板表为空"
+    names = {case[0] for case in trial_regress_cases.CASES}
+    for name, panel in panels.items():
+        assert name in names, "白板面板表里有不在用例清单里的场次：%s" % name
+        assert set(panel) == set(FIELDS), "%s 的字段不是五个：%s" % (name, sorted(panel))
+        for field, value in panel.items():
+            assert isinstance(value, int) and not isinstance(value, bool), "%s.%s 不是整数" % (name, field)
+            assert value > 0, "%s.%s 不是正整数" % (name, field)
+        for field in ("超物攻", "超魔攻", "超物防", "超魔防"):
+            assert 100000 <= panel[field] <= 3000000, "%s.%s=%s 不在 10 万～300 万" % (
+                name, field, panel[field])
+        assert panel["生命"] >= 10000000, "%s.生命=%s 小于 1000 万" % (name, panel["生命"])
+
+
+# --------------------------------------------------------------- 选定规则
+
+def test_选定规则_唯一最多():
+    chosen = whiteboard_panel_probe.choose_defense(rows((100000, 3, 4, 5), (3000000, 5, 5, 5)))
+    assert chosen["status"] == "已定"
+    assert chosen["defense"] == 3000000
+
+
+def test_选定规则_含区间刚好八成也算过():
+    chosen = whiteboard_panel_probe.choose_defense(rows((100000, 2, 4, 5), (200000, 1, 1, 5)))
+    assert chosen["status"] == "已定"
+    assert chosen["defense"] == 100000
+
+
+def test_选定规则_并列记未定():
+    chosen = whiteboard_panel_probe.choose_defense(rows((100000, 4, 5, 5), (200000, 4, 5, 5),
+                                                       (300000, 0, 1, 5)))
+    assert chosen["status"] == "未定"
+    assert chosen["defense"] is None
+    assert "并列" in chosen["reason"]
+
+
+def test_选定规则_低于八成记未定():
+    chosen = whiteboard_panel_probe.choose_defense(rows((100000, 2, 3, 5), (3000000, 1, 2, 5)))
+    assert chosen["status"] == "未定"
+    assert chosen["defense"] is None
+    assert "比例不够" in chosen["reason"]
+
+
+def test_选定规则_样本少于五条记未定():
+    chosen = whiteboard_panel_probe.choose_defense(rows((100000, 3, 3, 3), (3000000, 1, 1, 3)))
+    assert chosen["status"] == "未定"
+    assert chosen["defense"] is None
+    assert "样本太少" in chosen["reason"]
+
+
+def test_选定规则_没有白板受击样本记未定():
+    chosen = whiteboard_panel_probe.choose_defense(rows((100000, 0, 0, 0), (3000000, 0, 0, 0)))
+    assert chosen["status"] == "未定"
+    assert chosen["defense"] is None
+    assert "没有可比较样本" in chosen["reason"]
+
+
+def test_选定规则_没有候选记未定():
+    chosen = whiteboard_panel_probe.choose_defense([])
+    assert chosen == {"defense": None, "status": "未定", "reason": "没有候选"}
+
+
+# ----------------------------------------------------------- 攻击与样本口径
+
+def battle_with_drops(drops, extra_targets=()):
+    """合成检查结果：白板（fighter 10001）每次出手让目标 20001 掉对应的血。"""
+    hp = 5000000
+    actions = [{"index": 1, "kind": "representer_event", "source": {"fighter_id": None},
+                "targets": [{"fighter_id": 10001, "reported_hp": 1000000000},
+                            {"fighter_id": 20001, "reported_hp": hp}]}]
+    index = 2
+    for damage in drops:
+        hp -= damage
+        actions.append({"index": index, "kind": "skill", "source": {"fighter_id": 10001},
+                        "targets": [{"fighter_id": 20001, "reported_hp": hp}] + list(extra_targets)})
+        index += 1
+    return {"fighters": [{"fighter_id": 10001, "hp": 1000000000, "max_hp": 1000000000},
+                         {"fighter_id": 20001, "hp": 5000000, "max_hp": 5000000}],
+            "actions": actions}
+
+
+def test_攻击_按掉血众数反解():
+    battle = battle_with_drops([5181, 5181, 7681])
+    attack, basis, drops = whiteboard_panel_probe.whiteboard_attack(battle, 10001)
+    assert attack == 100000
+    assert "5181" in basis
+    assert drops == {"5181": 2, "7681": 1}
+
+
+def test_攻击_十五万():
+    attack, _basis, _drops = whiteboard_panel_probe.whiteboard_attack(battle_with_drops([7681]), 10001)
+    assert attack == 150000
+
+
+def test_攻击_没有出伤样本按实验单默认():
+    battle = battle_with_drops([])
+    attack, basis, drops = whiteboard_panel_probe.whiteboard_attack(battle, 10001)
+    assert attack == whiteboard_panel_probe.DEFAULT_ATTACK == 100000
+    assert "无出伤样本" in basis
+    assert drops == {}
+
+
+def test_攻击_跳过代表事件():
+    # 代表事件把目标从 5000000 写成 4000000（白板是来源）：这 100 万不算白板出伤，只算后面那击 5181
+    battle = {"fighters": [{"fighter_id": 10001, "hp": 1000000000, "max_hp": 1000000000},
+                           {"fighter_id": 20001, "hp": 5000000, "max_hp": 5000000}],
+              "actions": [{"index": 1, "kind": "representer_event", "source": {"fighter_id": 10001},
+                           "targets": [{"fighter_id": 20001, "reported_hp": 4000000}]},
+                          {"index": 2, "kind": "skill", "source": {"fighter_id": 10001},
+                           "targets": [{"fighter_id": 20001, "reported_hp": 3994819}]}]}
+    attack, _basis, drops = whiteboard_panel_probe.whiteboard_attack(battle, 10001)
+    assert drops == {"5181": 1}
+    assert attack == 100000
+
+
+def test_样本口径_只数目标为白板的样本(tmp_path):
+    path = os.path.join(str(tmp_path), "damage-samples.jsonl")
+    lines = [
+        {"target": WHITEBOARD_UID, "actual": 100, "predicted": 100.0},                       # 逐点
+        {"target": WHITEBOARD_UID, "actual": 105, "predicted": 100.0, "range": [95, 106]},   # 落在区间
+        {"target": WHITEBOARD_UID, "actual": 200, "predicted": 100.0, "range": [95, 106]},   # 不一致
+        {"target": WHITEBOARD_UID, "actual": 100, "predicted": None, "skip": "缺少面板"},     # 跳过
+        {"target": "0:3282", "actual": 100, "predicted": 100.0},                             # 不是白板
+    ]
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines))
+    assert whiteboard_panel_probe.count_samples(path, WHITEBOARD_UID) == {
+        "checked": 3, "exact": 1, "fit": 2}
+
+
+def test_白板单位_恰好一只才认():
+    with pytest.raises(ValueError):
+        whiteboard_panel_probe.whiteboard_uid({"units": []})
+    with pytest.raises(ValueError):
+        whiteboard_panel_probe.whiteboard_uid({"units": [{"uid": "1:1", "race_id": 166645},
+                                                         {"uid": "1:2", "race_id": 166645}]})
+    assert whiteboard_panel_probe.whiteboard_uid(
+        {"units": [{"uid": "1:10001", "race_id": 166645}, {"uid": "0:1", "race_id": 6913}]}) == "1:10001"
