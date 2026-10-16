@@ -6,7 +6,9 @@ tools/regen_trial_inputs.py 相同）。
 
 对每场：
 1. 读旧输入，复用 tools/regen_trial_inputs.py 的 _affix/_panel_args/_generate/_plugin_args 拼参数
-   （白板面板经 merge_unit_panels 并入旧输入的 unit_panels，与 regen 同一条链路）。
+   （白板面板经 merge_unit_panels 并入旧输入的 unit_panels，与 regen 同一条链路）；
+   试用时手动卸下的养成插件经 regen.override_args / regen.merge_plugin_args 一并带上
+   （见 trial_regress_cases.TRIAL_PLUGIN_OVERRIDES），与 regen 完全同一套拼接。
 2. 攻击：白板作为来源时的掉血众数 d → 攻击 = (d − 1) × 20 − 3600（白板保底伤害
    floor(5% × (攻击 + 3600)) + 1 的反解）。没有出伤样本时记 100000 并写明「无出伤样本，按实验单默认」。
 3. 生命：检查结果里白板的 max_hp（取整）。
@@ -209,20 +211,25 @@ def probe_case(name, code, out_root, case):
                  "生命": hp}
         inp_out = os.path.join(in_dir, "%s-%d.json" % (name, candidate))
         merged = regen.merge_unit_panels((old.get("sources") or {}).get("unit_panels") or [], uid, panel)
+        overrides = regen.override_args(name)      # 试用时手动卸下的养成插件（冥皇/末炎的诛敌不息）
         args = ["--affix", regen._affix(old)] + regen._panel_args(old, panel)
         formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
         if formation:                             # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
             args += ["--code", formation]
-        new = regen._generate(code, insp_path, battle_no, inp_out, args)
+        new = regen._generate(code, insp_path, battle_no, inp_out, args + overrides)
         plugin_args = regen._plugin_args(old, new)
+        merged_args, notes = regen.merge_plugin_args(overrides, plugin_args)
+        for note in notes:
+            print("%s 提示：%s" % (name, note))
         if plugin_args:                           # 与 regen 相同：手工增减的养成插件再生成一次
-            new = regen._generate(code, insp_path, battle_no, inp_out, args + plugin_args)
+            new = regen._generate(code, insp_path, battle_no, inp_out, args + merged_args)
         rep_out = os.path.join(out_root, "replay", name, str(candidate))
         samples = _replay(code, inp_out, insp_path, battle_no, rep_out)
         counts = count_samples(samples, uid)
         rows.append({"defense": candidate, "exact": counts["exact"], "fit": counts["fit"],
                      "checked": counts["checked"], "input": inp_out, "replay": rep_out,
-                     "unit_panels": merged, "unit_plugin_args": plugin_args})
+                     "unit_panels": merged, "override_args": overrides,
+                     "unit_plugin_args": plugin_args})
         print("%s 候选防御 %d：逐点 %d / 含区间 %d / 可比较 %d"
               % (name, candidate, counts["exact"], counts["fit"], counts["checked"]))
     chosen = choose_defense(rows)

@@ -10,21 +10,27 @@
 重新装配结果的差异视为当时用 --unit-plugin 手工增减，补成同样的参数后再生成一次。
 场次在 trial_regress_cases.WHITEBOARD_PANELS 里时，白板精英的面板由那里的数值提供（合并进
 旧输入的 unit_panels，同一 uid 的字段以它为准，其他 uid 原样保留），供 tools/whiteboard_panel_probe.py 探测后补齐。
+场次在 trial_regress_cases.TRIAL_PLUGIN_OVERRIDES 里时（试用时手动卸下的养成插件，如冥皇与末炎的
+诛敌不息），那些 `--unit-plugin` 项放进 base_args 与第一次装配一起传，并与 `_plugin_args` 的手工插件参数
+合并去重（override_args / merge_plugin_args）；两边冲突时以覆盖表为准并打印提示。
+tools/whiteboard_panel_probe.py 复用 override_args / merge_plugin_args，走同一套参数拼接。
 
 `--cases <用例 JSON>`：改用外部用例清单（`[{"name","input","inspection","battle"}, …]`，
-可由 `tools/remap_inspections.py` 生成），用于「从原始 br 重新映射 inspection」后的回归。
+可由 `tools/remap_inspections.py` 生成），用于「从原始 br 重新映射 inspection」后的回归；覆盖表按名称同样生效。
 `--offline-cache`：只读 `--cache` 指向的本地缓存读官方资源，不联网。
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from trial_regress_cases import CASES, WHITEBOARD_PANELS  # noqa: E402
+from trial_regress_cases import CASES, TRIAL_PLUGIN_OVERRIDES, WHITEBOARD_PANELS  # noqa: E402
 
 PROGRESSION_PREFIXES = ("星神:", "元魂:", "星轮:")
 WHITEBOARD_UID = "1:10001"                    # 战报里的白板精英（阵营 1、fighter_id 10001）
+_PLUGIN_ARG = re.compile(r"^(\d+:\d+)=(-)?(.+)$")
 
 
 def load_cases(path):
@@ -43,6 +49,64 @@ def load_cases(path):
 
 def _ids(unit):
     return {p if isinstance(p, str) else p.get("id") for p in unit.get("plugins") or []}
+
+
+def parse_plugin_arg(spec):
+    """`阵营:单位ID=插件ID`（加）或 `阵营:单位ID=-插件ID`（去）→ (uid, op, 插件ID)。"""
+    match = _PLUGIN_ARG.match((spec or "").strip())
+    if not match:
+        raise ValueError("--unit-plugin 写法应为「阵营:单位ID=[-]插件ID」：%s" % spec)
+    return match.group(1), ("remove" if match.group(2) else "add"), match.group(3)
+
+
+def plugin_args(specs):
+    """项列表 → `--unit-plugin` 参数对列表。"""
+    args = []
+    for spec in specs or ():
+        args += ["--unit-plugin", spec]
+    return args
+
+
+def split_plugin_args(args):
+    """`--unit-plugin <项>` 参数对列表 → 项列表；不是成对写法时抛 ValueError。"""
+    if len(args) % 2:
+        raise ValueError("--unit-plugin 参数应为「--unit-plugin 项」成对出现：%r" % (list(args),))
+    specs = []
+    for index in range(0, len(args), 2):
+        if args[index] != "--unit-plugin":
+            raise ValueError("--unit-plugin 参数应为「--unit-plugin 项」成对出现：%r" % (list(args),))
+        specs.append(args[index + 1])
+    return specs
+
+
+def override_args(name):
+    """TRIAL_PLUGIN_OVERRIDES 里该场次的项 → --unit-plugin 参数；没有该场次时返回空列表。"""
+    return plugin_args(TRIAL_PLUGIN_OVERRIDES.get(name) or ())
+
+
+def merge_plugin_args(overrides, extra):
+    """覆盖表参数与手工插件参数合并去重 → (合并后的参数列表, 提示列表)。
+
+    同一 uid、同一插件的增减不能互相抵消或重复：同一 (uid, 插件) 只留一条。
+    冲突（一边要加、一边要去）时以覆盖表为准，并把被否掉的那一项写成提示。
+    """
+    merged = split_plugin_args(overrides)
+    ops = {}
+    for spec in merged:
+        uid, op, pid = parse_plugin_arg(spec)
+        ops[(uid, pid)] = op
+    notes = []
+    for spec in split_plugin_args(extra):
+        uid, op, pid = parse_plugin_arg(spec)
+        if (uid, pid) in ops:
+            if ops[(uid, pid)] != op:
+                notes.append("单位 %s 的插件 %s：手工增减要「%s」，覆盖表要「%s」，按覆盖表取" % (
+                    uid, pid, "加上" if op == "add" else "去掉",
+                    "加上" if ops[(uid, pid)] == "add" else "去掉"))
+            continue
+        ops[(uid, pid)] = op
+        merged.append(spec)
+    return plugin_args(merged), notes
 
 
 def panel_args(panels):
@@ -149,16 +213,22 @@ def main():
     for name, inp, insp, n in cases:
         old = json.load(open(inp, encoding="utf-8"))
         out = os.path.join(out_root, name + ".json")
+        overrides = override_args(name)
         base_args = (["--affix", _affix(old)] + _panel_args(old, WHITEBOARD_PANELS.get(name))
                      + resource_args)
         formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
         if formation:                             # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
             base_args += ["--code", formation]
         try:
-            new = _generate(code, insp, n, out, base_args)
+            # 覆盖表（试用时手动卸下的养成插件）放进第一次装配：不带它的话，_plugin_args 会把
+            # 旧输入多出的那个插件当成「当时手工加上」，第二次装配又补回来。
+            new = _generate(code, insp, n, out, base_args + overrides)
             plugin_args = _plugin_args(old, new)
+            merged, notes = merge_plugin_args(overrides, plugin_args)
+            for note in notes:
+                print("提示", name, note)
             if plugin_args:
-                new = _generate(code, insp, n, out, base_args + plugin_args)
+                new = _generate(code, insp, n, out, base_args + merged)
         except RuntimeError as e:
             # 第二次装配（带手工养成插件）失败时，第一次装配写下的文件不含手工插件，留着会被当成新输入重放
             # （第五点复验：t3-5、trial-11-2 因此逐点相等大幅下降），失败一律删掉输出文件。
@@ -179,8 +249,10 @@ def main():
             added, removed = sorted(_ids(fresh) - _ids(unit)), sorted(_ids(unit) - _ids(fresh))
             if added or removed:
                 diff[unit["uid"]] = {"name": unit.get("name"), "新增": added, "去掉": removed}
-        report[name] = {"unit_plugin_args": plugin_args, "plugin_diff": diff}
-        print(name, "手工养成插件", len(plugin_args) // 2, "处；插件差异单位", len(diff))
+        report[name] = {"override_args": overrides, "unit_plugin_args": plugin_args,
+                        "merged_plugin_args": merged, "override_notes": notes, "plugin_diff": diff}
+        print(name, "覆盖表", len(overrides) // 2, "处；手工养成插件", len(plugin_args) // 2,
+              "处；插件差异单位", len(diff))
     json.dump(report, open(os.path.join(out_root, "regen-report.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
 
