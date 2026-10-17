@@ -1,0 +1,481 @@
+# -*- coding: utf-8 -*-
+"""免管理员的下行数据采集：只读扫描游戏进程内存，恢复下行明文帧。
+
+为什么需要它：pktmon 抓包需要管理员权限；而游戏进程与当前用户是同一用户、同一完整性级别
+（Medium），可以用 `OpenProcess(PROCESS_VM_READ)` 只读读取它的内存。游戏长连接的下行帧是
+「4 字节大端长度 + 1 字节标志 + AMF3」明文，会在网络服务/浏览器进程的堆缓冲区里保留一段时间，
+因此可以像抓包一样被动拿到同样的消息。
+
+边界与原则（务必保持）：
+- **只读**：只调用 ReadProcessMemory，不写内存、不注入、不 hook、不修改游戏；
+- **被动**：不构造/伪造请求，数据全部来自游戏自己收到的服务器响应；
+- 仅用于本机自己的账号；采集结果与其他抓包一样只落本地 `capture/`（含他人数据，不入库）。
+
+实现要点：
+- 只扫「可写内存区域（堆）」，并跳过超大进程（Flash 插件进程有数 GB 内存，不需要）；
+- 预热时记录「命中帧的内存区域」作为热点区域，之后每轮先扫热点（毫秒级），
+  再每隔几秒做一次全量可写区域扫描兜底（发现新区域/新进程）；
+- 在内存块里搜命令字符串（`16_24_F` 等），再从命中位置向前回溯找帧头，
+  用 AMF3 解码验证是合法帧，避免误匹配；
+- 按帧字节哈希去重，记录首次发现时间用于排序（排行榜分页消息的顺序）。
+
+用法（一般通过 mem_sweep.py 调用；也可单独监听验证）：
+    python tools/arena_rank/mem_capture.py --seconds 30 --out capture/mem-frames.json
+"""
+import ctypes
+import ctypes.wintypes as wt
+import hashlib
+import json
+import os
+import struct
+import sys
+import threading
+import time
+
+try:
+    from aoqi_client.amf3 import Amf3Error, decode as amf3_decode
+except ImportError:  # 从 tools/arena_rank 目录直接运行时
+    ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+    sys.path.insert(0, ROOT)
+    from aoqi_client.amf3 import Amf3Error, decode as amf3_decode
+
+# 我们关心的下行命令（排行榜 / 守阵 / 主信息）。都是客户端 2026-10-10 版常量。
+FRIENDLY_COMMANDS = (
+    "16_24_A", "16_24_L", "16_24_O", "16_24_F",   # 竞技场 v3
+    "16_6_0", "16_6_10", "16_6_2", "16_6_11",     # 排位赛
+)
+DEFAULT_PATTERNS = tuple(command.encode("ascii") for command in FRIENDLY_COMMANDS)
+
+MAX_BODY = 2 * 1024 * 1024
+
+# Win32 常量
+PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_VM_READ = 0x0010
+MEM_COMMIT = 0x1000
+PAGE_NOACCESS = 0x01
+PAGE_GUARD = 0x100
+WRITABLE_PROTECTS = (0x04, 0x08, 0x40, 0x80)  # RW / WRITECOPY / EXECUTE_RW / EXECUTE_WRITECOPY
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+class _MemoryBasicInformation(ctypes.Structure):
+    _fields_ = [
+        ("BaseAddress", ctypes.c_void_p),
+        ("AllocationBase", ctypes.c_void_p),
+        ("AllocationProtect", wt.DWORD),
+        ("PartitionId", wt.WORD),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", wt.DWORD),
+        ("Protect", wt.DWORD),
+        ("Type", wt.DWORD),
+    ]
+
+
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+kernel32.VirtualQueryEx.argtypes = [wt.HANDLE, ctypes.c_void_p,
+                                    ctypes.POINTER(_MemoryBasicInformation), ctypes.c_size_t]
+kernel32.ReadProcessMemory.restype = wt.BOOL
+kernel32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+def _decode_message(body):
+    message, _rest = amf3_decode(body)
+    return message
+
+
+def recover_frame(buffer, hit_index, window=16000, decode_fn=None, max_body=MAX_BODY):
+    """从内存片段里命中命令字符串的位置，向前回溯找到完整下行帧；返回帧字节或 None。
+
+    `buffer` 是 bytes，`hit_index` 是命令字符串在 buffer 内的偏移。
+    `decode_fn` 可注入（测试用），默认用 AMF3 解码验证。
+    """
+    if hit_index >= len(buffer):
+        return None
+    decoder = decode_fn or _decode_message
+    start = max(0, hit_index - int(window))
+    for header in range(hit_index - 5, start - 1, -1):
+        length = struct.unpack_from(">I", buffer, header)[0]
+        if not 17 <= length <= max_body:
+            continue
+        body_start = header + 5
+        body_end = header + 4 + length
+        if body_end <= hit_index or body_end > len(buffer):
+            continue
+        if header >= 1 and buffer[header + 4] not in (0, 1, 2):
+            continue
+        body = buffer[body_start:body_end]
+        if body[:1] not in (b"\x0a", b"\x09", b"\x03"):
+            continue
+        try:
+            message = decoder(body)
+        except (Amf3Error, Exception):  # noqa: BLE001 - 任意解码失败都只是「不是帧」
+            continue
+        if isinstance(message, dict) and message.get("_cmd"):
+            return bytes(buffer[header:body_end])
+    return None
+
+
+def scan_buffer(buffer, patterns=DEFAULT_PATTERNS, decode_fn=None, max_frames=400):
+    """扫描一个内存片段，返回发现的帧列表 [{command, offset, digest, frame, message}]。
+
+    注意：这里**不按内容去重**——同一个响应重复到达时会写到新地址，内容哈希相同但确实是新帧；
+    去重要由调用方按「帧所在地址」做（见 MemoryFrameCollector）。
+    """
+    decoder = decode_fn or _decode_message
+    found = []
+    seen_offsets = set()
+    for pattern in patterns:
+        position = 0
+        while len(found) < max_frames:
+            index = buffer.find(pattern, position)
+            if index < 0:
+                break
+            position = index + 1
+            frame = recover_frame(buffer, index, decode_fn=decode_fn)
+            if frame is None:
+                continue
+            if frame[:4] in seen_offsets:
+                continue
+            seen_offsets.add(frame[:4])
+            try:
+                message = decoder(frame[5:])
+            except Exception:  # noqa: BLE001
+                continue
+            found.append({
+                "command": str(message.get("_cmd")),
+                "offset": index,
+                "digest": hashlib.sha1(frame).hexdigest(),
+                "frame": frame,
+                "message": message,
+            })
+    return found
+
+
+def list_descendant_pids(root_pid):
+    """返回 root_pid 及其全部子孙进程 PID（用 ToolHelp 快照，不需要管理员）。"""
+    TH32CS_SNAPPROCESS = 0x00000002
+
+    class PROCESSENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+            ("szExeFile", ctypes.c_char * 260),
+        ]
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    entry = PROCESSENTRY32()
+    entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+    children = {}
+    if kernel32.Process32First(snapshot, ctypes.byref(entry)):
+        while True:
+            children.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
+            if not kernel32.Process32Next(snapshot, ctypes.byref(entry)):
+                break
+    kernel32.CloseHandle(snapshot)
+    result = [int(root_pid)]
+    frontier = [int(root_pid)]
+    while frontier:
+        current = frontier.pop()
+        for child in children.get(current, []):
+            if child not in result:
+                result.append(child)
+                frontier.append(child)
+    return result
+
+
+def iter_readable_regions(handle, writable_only=True):
+    """产出 (基址, 大小)。"""
+    address = 0
+    info = _MemoryBasicInformation()
+    while kernel32.VirtualQueryEx(handle, ctypes.c_void_p(address), ctypes.byref(info),
+                                  ctypes.sizeof(info)):
+        size = info.RegionSize or 0
+        if info.State == MEM_COMMIT and size and not (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)):
+            if not writable_only or (info.Protect & 0xFF) in WRITABLE_PROTECTS:
+                yield int(info.BaseAddress or 0), int(size)
+        address += size
+        if address > 0x7FFFFFFFFFFF:
+            break
+
+
+def read_region(handle, base, size):
+    buffer = ctypes.create_string_buffer(size)
+    read = ctypes.c_size_t(0)
+    if not kernel32.ReadProcessMemory(handle, ctypes.c_void_p(base), buffer, size,
+                                      ctypes.byref(read)):
+        return None
+    return buffer.raw[:read.value]
+
+
+def _open_process(pid):
+    return kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, int(pid))
+
+
+class MemoryFrameCollector(object):
+    """后台线程轮询游戏进程内存，收集「新出现」的下行帧。"""
+
+    def __init__(self, root_pid, poll=0.4, log=print, full_scan_every=2.0,
+                 max_pid_writable_mb=256, exclude_pids=(), include_pids=(),
+                 hot_only_large_mb=1e9, max_region_mb=2.0):
+        self.root_pid = int(root_pid)
+        self.all_pids = list_descendant_pids(self.root_pid)
+        self.poll = float(poll)
+        self.log = log
+        self.full_scan_every = float(full_scan_every)
+        self.max_pid_writable_mb = float(max_pid_writable_mb)
+        # 超大进程（Flash 插件，数 GB）只在预热时全扫一次学热点区域，之后只扫热点
+        self.hot_only_large_mb = float(hot_only_large_mb)
+        self.max_region_mb = float(max_region_mb)
+        self.include_pids = set(int(pid) for pid in include_pids)
+        self.exclude_pids = set(int(pid) for pid in exclude_pids)
+        self.pids = []
+        self.hot_only_pids = set()
+        self.pid_bytes = {}
+        self.addr_map = {}          # (pid,地址) -> 帧内容哈希（判断该地址是否被新响应覆盖）
+        self.messages = []          # [(发现时间, 消息)]
+        self.hot_regions = {}       # pid -> {base: size}
+        self.stats = {"scans": 0, "hot_scans": 0, "full_scans": 0, "regions": 0,
+                      "bytes": 0, "frames": 0, "denied": 0}
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+        self._last_full_scan = 0.0
+        self._resolve_pids()
+
+    def _measure_pid(self, pid):
+        handle = _open_process(pid)
+        if not handle:
+            return None
+        total = 0
+        try:
+            for _base, size in iter_readable_regions(handle, True):
+                total += size
+        finally:
+            kernel32.CloseHandle(handle)
+        return total
+
+    def _resolve_pids(self):
+        chosen = []
+        for pid in self.all_pids:
+            if pid in self.exclude_pids:
+                continue
+            size = self._measure_pid(pid)
+            if size is None:
+                continue
+            self.pid_bytes[pid] = size
+            if pid in self.include_pids or size <= self.max_pid_writable_mb * 1048576:
+                chosen.append(pid)
+            elif size >= self.hot_only_large_mb * 1048576:
+                chosen.append(pid)
+                self.hot_only_pids.add(pid)
+        self.pids = chosen
+        if self.log:
+            detail = ", ".join("%d:%.0fMB" % (pid, self.pid_bytes[pid] / 1048576.0)
+                               for pid in self.all_pids if pid in self.pid_bytes)
+            self.log("    内存采集进程：%s（全部可读进程：%s；超过 %.0fMB 的进程跳过）"
+                     % (chosen, detail, self.max_pid_writable_mb))
+
+    def _scan_regions(self, pid, regions):
+        """扫描指定区域列表，返回新帧（按「进程+地址」去重：同一响应重复到达会写到新地址）。"""
+        handle = _open_process(pid)
+        if not handle:
+            self.stats["denied"] += 1
+            return []
+        found = []
+        hot = self.hot_regions.setdefault(pid, {})
+        try:
+            for base, size in regions:
+                data = read_region(handle, base, size)
+                if not data:
+                    continue
+                self.stats["regions"] += 1
+                self.stats["bytes"] += len(data)
+                for item in scan_buffer(data):
+                    address = base + item.get("offset", 0)
+                    key = "%d:%d" % (pid, address)
+                    digest = item["digest"]
+                    # 只有「地址没见过」或「同一地址内容变了」才算新响应：
+                    # 环形缓冲区会复用地址，旧内容会一直留在内存里。
+                    if self.addr_map.get(key) == digest:
+                        continue
+                    self.addr_map[key] = digest
+                    item["pid"] = pid
+                    item["address"] = address
+                    found.append(item)
+                    hot[base] = size
+        finally:
+            kernel32.CloseHandle(handle)
+        return found
+
+    def _all_regions(self, pid):
+        handle = _open_process(pid)
+        if not handle:
+            self.stats["denied"] += 1
+            return []
+        try:
+            regions = list(iter_readable_regions(handle, True))
+            if self.max_region_mb:
+                limit = self.max_region_mb * 1048576
+                regions = [(base, size) for base, size in regions if size <= limit]
+            return regions
+        finally:
+            kernel32.CloseHandle(handle)
+
+    def scan_process_full(self, pid):
+        """完整扫一个进程的全部可写区域（用于 Flash 插件进程这种超大进程的兜底扫描）。"""
+        handle = _open_process(pid)
+        if not handle:
+            self.stats["denied"] += 1
+            return []
+        try:
+            regions = list(iter_readable_regions(handle, True))
+        finally:
+            kernel32.CloseHandle(handle)
+        return self._scan_regions(pid, regions)
+
+    def scan_once(self, full=False):
+        """扫一轮，返回新帧。
+
+        - full=False：小进程扫热点区域、超大进程扫热点区域（最快）；
+        - full=True：小进程全量扫可写区域；超大进程（Flash 插件）仍只扫热点区域
+          （4GB+ 全扫太慢，热点区域在预热时已学到）。
+        """
+        new_items = []
+        for pid in self.pids:
+            hot = self.hot_regions.get(pid)
+            if pid in self.hot_only_pids:
+                if not hot:
+                    continue
+                regions = sorted(hot.items())
+                self.stats["hot_scans"] += 1
+            elif full or not hot:
+                regions = self._all_regions(pid)
+                if full:
+                    self.stats["full_scans"] += 1
+            else:
+                regions = sorted(hot.items())
+                self.stats["hot_scans"] += 1
+            new_items.extend(self._scan_regions(pid, regions))
+        self.stats["scans"] += 1
+        self.stats["frames"] += len(new_items)
+        return new_items
+
+    def warmup(self):
+        """先把当前内存里已有的旧帧记入 seen，并学习「热点区域」（含 Flash 插件进程）。"""
+        self.stats["full_scans"] += sum(1 for pid in self.pids if pid in self.hot_only_pids)
+        old = self.scan_once(full=True)
+        # 预热时超大进程完整全扫一次：既学热点区域，也把「旧帧地址」全部登记，
+        # 避免之后兜底全扫把上一轮/更早的旧帧误当成新响应。
+        for pid in self.hot_only_pids:
+            old.extend(self.scan_process_full(pid))
+        self._last_full_scan = time.time()
+        if old and self.log:
+            commands = {}
+            for item in old:
+                commands[item["command"]] = commands.get(item["command"], 0) + 1
+            self.log("    内存预热：已存在的旧帧 %d 条（%s），不计入本次" % (len(old), commands))
+        return len(old)
+
+    def _run(self):
+        while not self._stop_event.is_set():
+            try:
+                now = time.time()
+                full = now - self._last_full_scan >= self.full_scan_every
+                for item in self.scan_once(full=full):
+                    with self._lock:
+                        self.messages.append((time.time(), item["message"]))
+                if full:
+                    self._last_full_scan = now
+            except Exception as exc:  # noqa: BLE001 - 采集线程不能被单次异常打断
+                if self.log:
+                    self.log("    内存扫描异常（继续）：%s" % exc)
+            self._stop_event.wait(self.poll)
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="mem-frame-collector", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self, timeout=5.0):
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+        with self._lock:
+            return [message for _ts, message in self.messages]
+
+
+def find_window_pid(window_title_part=None):
+    """按窗口标题找游戏窗口所属进程 PID。"""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    result = []
+    pattern = (window_title_part or "My奥奇").lower()
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def _callback(hwnd, _lparam):
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length:
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buffer, length + 1)
+            title = buffer.value
+            if pattern in title.lower() and user32.IsWindowVisible(hwnd):
+                result.append((hwnd, title))
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(_callback), 0)
+    if not result:
+        return None
+    hwnd, _title = min(result, key=lambda item: len(item[1]))
+    pid = wt.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="只读扫描游戏进程内存，收集下行帧（免管理员）")
+    parser.add_argument("--seconds", type=float, default=30.0, help="监听时长")
+    parser.add_argument("--poll", type=float, default=0.4, help="轮询间隔（秒）")
+    parser.add_argument("--pid", type=int, default=None, help="根进程 PID（默认按窗口标题找）")
+    parser.add_argument("--out", default=None, help="把收集到的消息写成 JSON")
+    args = parser.parse_args(argv)
+    pid = args.pid or find_window_pid()
+    if not pid:
+        print("找不到游戏窗口/进程 PID（可用 --pid 指定）")
+        return 2
+    print("游戏根进程 PID：%d" % pid)
+    collector = MemoryFrameCollector(pid, poll=args.poll)
+    collector.warmup()
+    collector.start()
+    try:
+        print("开始监听 %.1f 秒（此时在游戏里操作，新出现的下行帧会被收集）……" % args.seconds)
+        end = time.time() + args.seconds
+        while time.time() < end:
+            time.sleep(1.0)
+            print("  已收集 %d 条，扫描 %d 轮" % (len(collector.messages), collector.stats["scans"]))
+    finally:
+        messages = collector.stop()
+    print("统计：%s" % collector.stats)
+    print("共收集 %d 条消息" % len(messages))
+    if messages:
+        commands = {}
+        for message in messages:
+            command = message.get("_cmd")
+            commands[command] = commands.get(command, 0) + 1
+        print("命令分布：%s" % commands)
+    if args.out and messages:
+        with open(args.out, "w", encoding="utf-8") as stream:
+            json.dump(messages, stream, ensure_ascii=False, indent=1, default=str)
+        print("写出 %s" % args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
