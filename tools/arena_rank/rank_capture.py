@@ -162,11 +162,11 @@ def do_auto(args):
           % (executed, failures, pcap))
     if args.parse:
         if args.mode == "arena":
-        _parse_and_report(pcap, ports, getattr(args, 'raw_dir', None),
-                          expect_arena_top=args.top or 50)
-    else:
-        _parse_and_report(pcap, ports, getattr(args, 'raw_dir', None),
-                          expect_qc_top=args.top or 100)
+            _parse_and_report(pcap, ports, getattr(args, 'raw_dir', None),
+                              expect_arena_top=args.top or 50)
+        else:
+            _parse_and_report(pcap, ports, getattr(args, 'raw_dir', None),
+                              expect_qc_top=args.top or 100)
     return 0
 
 
