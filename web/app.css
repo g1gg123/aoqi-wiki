@@ -300,3 +300,21 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 .simrec-snapshot .diag-line { font-size: 11px; }
 .simrec-unsupported { padding-left: 12px; color: var(--warn); font-size: 11px; }
 
+
+/* 排行榜守阵页（#/arena） */
+.arena-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
+.arena-body { display: flex; gap: 16px; align-items: flex-start; margin-top: 8px; }
+.arena-list { flex: 0 1 420px; min-width: 0; max-width: 100%; max-height: 70vh; overflow: auto; }
+.arena-detail { flex: 1 1 0; min-width: 0; background: var(--panel); border: 1px solid var(--line); padding: 10px; }
+.arena-detail h3 { margin: 0 0 4px; font-size: 15px; }
+.arena-detail h4 { margin: 12px 0 6px; font-size: 13px; }
+.arena-detail-body { display: flex; gap: 16px; flex-wrap: wrap; }
+.arena-warn { border: 1px solid var(--warn); color: var(--warn); padding: 6px 10px; margin: 6px 0; }
+.arena-board { display: grid; grid-template-columns: repeat(3, minmax(96px, 1fr)); gap: 4px; }
+.arena-cell { min-height: 72px; border: 1px dashed var(--line); padding: 6px; font-size: 12px; position: relative; overflow-wrap: anywhere; }
+.arena-cell.empty { color: var(--muted); }
+.arena-cell .slotno { position: absolute; right: 4px; top: 2px; color: var(--muted); font-size: 11px; }
+.arena-unit { margin-top: 4px; }
+.arena-missing td { color: var(--muted); }
+.arena-missing td:last-child { color: var(--warn); }
+tr.arena-active td { background: var(--mid); }

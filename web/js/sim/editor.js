@@ -550,7 +550,7 @@ export async function render(c, params) {
 
   async function drawRight() {
     if (isPvp() && team === 0) { await renderPvpLeft(right, redraw, { handleDrop, baseOf }); return; }
-    if (isPvp() && team === 1) { right.replaceChildren(el("div", { class: "muted" }, "敌方阵容来自抓包，请回主界面「从抓包导入对手」。")); return; }
+    if (isPvp() && team === 1) { right.replaceChildren(el("div", { class: "muted" }, "敌方阵容来自抓包或排行榜守阵，请回主界面「从抓包导入对手」/「从排行榜导入」。")); return; }
     await createLibrary(right, {
       team,
       groups: data.groups,

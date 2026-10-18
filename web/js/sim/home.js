@@ -1,5 +1,6 @@
 // 试用主界面：场景、批量参数、左右阵卡片、开始战斗、已存阵容、历次运行
 import { api } from "../api.js";
+import { pvpLabel } from "../arena/data.js";
 import { el, fmt, shortName, showError } from "../util.js";
 import { AFFIXES, TRIAL_SCENE, WHITEBOARD_RACE } from "./consts.js";
 import { counts, elementSkillOf, lineupErrors, normalizeSide, psychicOf, schemeState } from "./side.js";
@@ -15,6 +16,19 @@ import { openModal } from "./unit.js";
 
 const speedCache = new Map();
 
+// 右阵对手来源 → 预览接口查询参数：排行榜守阵（arena）优先，其次抓包（pcap）。
+export function opponentQuery(pvp) {
+  if (!pvp) return {};
+  if (pvp.arena) {
+    const out = { arena_task: pvp.arena.task };
+    if (pvp.arena.uid !== null && pvp.arena.uid !== undefined) out.arena_uid = pvp.arena.uid;
+    if (pvp.arena.name) out.arena_name = pvp.arena.name;
+    if (pvp.arena.file) out.arena_file = pvp.arena.file;
+    return out;
+  }
+  return { pcap: pvp.pcap, uid: pvp.uid, port: pvp.port };
+}
+
 // 单只主精灵的预览（与运行同一份方案/extras/实例）：缓存键把方案、覆盖与手选实例都算进去。
 // 速度与「星灵三颗上限」都读这一份响应，不重复请求。
 async function previewOf(team, entry, side, sceneName) {
@@ -23,13 +37,13 @@ async function previewOf(team, entry, side, sceneName) {
   const schemeIndex = schemeState(side, key).index;
   const choice = team === 0 && side.pvp && side.pvp.instance_choice ? side.pvp.instance_choice[String(entry.r)] : undefined;
   const instance = choice === undefined || choice === null || choice === "" ? null : Number(choice);
-  const cacheKey = [entry.r, team, sceneName, schemeIndex, JSON.stringify(extra), instance].join("|");
+  // 右阵是对手：预览要带抓包或排行榜守阵与 UID（后端按对手记录重建面板），不能去我方背包找实例
+  const opp = (side.pvp && team === 1) ? opponentQuery(side.pvp) : {};
+  const cacheKey = [entry.r, team, sceneName, schemeIndex, JSON.stringify(extra), instance,
+    JSON.stringify(opp)].join("|");
   if (speedCache.has(cacheKey)) return speedCache.get(cacheKey);
   let out;
   try {
-    // 右阵是对手：预览要带抓包与 UID（后端按对手记录重建面板），不能去我方背包找实例
-    const opp = (side.pvp && team === 1)
-      ? { pcap: side.pvp.pcap, uid: side.pvp.uid, port: side.pvp.port } : {};
     const preview = await api.unitPreview(Object.assign({ race_id: entry.r, team, slot: entry.p, role: "main",
       scene: sceneName, extras: JSON.stringify(extra), scheme: schemeIndex },
       instance === null ? {} : { instance_id: instance }, opp));
@@ -360,7 +374,8 @@ export async function render(c) {
     }
     if (mySeq !== drawSeq) return;
     if (pvp && !(sideOf(0).pvp && sideOf(0).pvp.code)) addReason("左阵：先导入我方阵型代码", null);
-    if (pvp && !(sideOf(1).pvp && sideOf(1).pvp.pcap)) addReason("右阵：先从抓包导入对手", null);
+    const rightPvp = sideOf(1).pvp || {};
+    if (pvp && !(rightPvp.pcap || rightPvp.arena)) addReason("右阵：先从抓包或排行榜导入对手", null);
     if (!sideOf(0).formation.ps.length || !sideOf(1).formation.ps.length) addReason("双方都要至少上阵 1 只", null);
     const msg = el("div", {});
     const startBtn = el("button", { class: "big-link", disabled: reasons.length > 0,
@@ -377,7 +392,10 @@ export async function render(c) {
       const side = sideOf(team);
       const buttons = [];
       if (!pvp || team === 0) buttons.push(el("button", { onclick: () => { location.hash = "#/sim/edit?side=" + team; } }, "布阵"));
-      if (pvp && team === 1) buttons.push(el("button", { onclick: () => openOpponentImport(draw) }, "从抓包导入对手"));
+      if (pvp && team === 1) {
+        buttons.push(el("button", { onclick: () => openOpponentImport(draw) }, "从抓包导入对手"));
+        buttons.push(el("button", { onclick: () => { location.hash = "#/arena"; } }, "从排行榜导入"));
+      }
       buttons.push(el("button", { onclick: () => openAffix(team, draw) }, "加成设置"));
       const errors = lineupErrors(side, scene.lineup, { team, pvp, carryKindOf });
       errors.push(...carryWarnings(side, carryKindOf));
@@ -398,7 +416,7 @@ export async function render(c) {
           + "（闪耀上限 3；装备数量不限，核心与连结基座始终计入面板）") : null,
         speedSummaryNode(speed),
         el("div", {}, "阵型加成：" + AFFIXES[side.affix || 0]
-          + (side.pvp && side.pvp.uid ? "　对手 UID " + side.pvp.uid : "")),
+          + (side.pvp ? "　" + pvpLabel(side.pvp) : "")),
         errors.length ? el("div", { class: "sim-warn" }, errors.join("；")) : null,
         el("div", { class: "controls" }, buttons));
     };
