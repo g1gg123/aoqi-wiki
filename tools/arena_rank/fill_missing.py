@@ -403,11 +403,32 @@ def gaps(merged):
     return result
 
 
-def plan_for(gap):
+def clickable_missing(gap):
+    """把缺口分成「能补的」和「被客户端 bug 挡住的」名次。
+
+    竞技场「更多排名」第 2 页起点「查看守阵」仍打开第 1 页玩家（2026-10-18 实测），
+    所以竞技场第 15 名以后暂时补不了；排位赛不受影响。
+    """
+    missing = list(gap["missing"])
+    if gap["mode"] != "arena":
+        return missing, []
+    ok = [rank for rank in missing if rank <= sweep.ARENA_CLICKABLE_MAX_RANK]
+    blocked = [rank for rank in missing if rank > sweep.ARENA_CLICKABLE_MAX_RANK]
+    return ok, blocked
+
+
+def plan_for(gap, log=None):
     """按缺口生成补漏点击计划（只点缺的名次）。"""
+    missing, blocked = clickable_missing(gap)
+    if blocked and log:
+        log("竞技场「更多排名」有客户端 bug（第 2 页起点「查看守阵」打开第 1 页玩家），"
+            "第 %s 名暂时补不了，等游戏修复后重跑；本次只补 %d 条。"
+            % (format_ranks(blocked), len(missing)))
+    if not missing:
+        return []
     if gap["mode"] == "arena":
-        return sweep.plan_arena_ranks(gap["field"], gap["zone"], gap["missing"])
-    return sweep.plan_paiwei_ranks(gap["missing"])
+        return sweep.plan_arena_ranks(gap["field"], gap["zone"], missing)
+    return sweep.plan_paiwei_ranks(missing)
 
 
 def click_count(gap):
@@ -452,7 +473,10 @@ def report(gaps_list, counts=None):
         text = ("%s：已抓 %d/%d，缺名次 %s"
                 % (gap["name"], len(gap["have"]), gap["top"], format_ranks(gap["missing"])))
         if gap["key"] in counts:
-            text += "，将执行 %d 次点击" % counts[gap["key"]]
+            if counts[gap["key"]]:
+                text += "，将执行 %d 次点击" % counts[gap["key"]]
+            else:
+                text += "（剩余名次被客户端 bug 挡住，暂不补）"
         lines.append(text)
     lines.append("合计：覆盖 %d/%d 条守阵，缺 %d 条" % (total_have, total_top, total_missing))
     return lines
@@ -485,12 +509,12 @@ def build_merged(merged):
 # ---------------------------------------------------------------------------
 
 
-def fill_job(gap):
+def fill_job(gap, ranks=None):
     """补漏结果里写的 job（多带 task 与 ranks，下次合并能直接归任务）。"""
     task = TASK_BY_KEY[gap["key"]]
     return {"name": task["job_name"] + "-补漏", "mode": task["mode"],
             "field": task["field"], "zone": task["zone"], "top": gap["top"],
-            "task": gap["key"], "ranks": list(gap["missing"])}
+            "task": gap["key"], "ranks": list(gap["missing"] if ranks is None else ranks)}
 
 
 def fill_path(out_dir, stamp, key):
@@ -571,7 +595,12 @@ def run_fill(gaps_list, data_dir, ports, out_dir=None, log=print):
     for gap in gaps_list:
         if not gap["missing"]:
             continue
-        plan = plan_for(gap)
+        missing, blocked = clickable_missing(gap)
+        if not missing:
+            log("\n== 补 %s：缺 %d 条，但全部被竞技场「更多排名」客户端 bug 挡住（第 %s 名），跳过 =="
+                % (gap["name"], len(gap["missing"]), format_ranks(blocked)))
+            continue
+        plan = plan_for(gap, log=log)
         log("\n== 补 %s：缺 %d 条（%s），计划点击 %d 次 =="
             % (gap["name"], len(gap["missing"]), format_ranks(gap["missing"]),
                sweep.count_clicks(plan)))
@@ -592,10 +621,11 @@ def run_fill(gaps_list, data_dir, ports, out_dir=None, log=print):
         messages, decode_warnings, incomplete = parse.decode_pcap(pcap, ports)
         if incomplete:
             log("  警告：抓包不完整（%s），结果可能缺数据" % incomplete)
-        job = fill_job(gap)
+        job = fill_job(gap, ranks=missing)
         result = rank_capture.build_result(messages, pcap, ports, incomplete=incomplete,
                                            warnings=decode_warnings, job=job)
-        stats = apply_ranks(result, gap["mode"], gap["field"], gap["zone"], gap["missing"])
+        rank_capture.dedupe_defends(result)
+        stats = apply_ranks(result, gap["mode"], gap["field"], gap["zone"], missing)
         log("  名次来源：排行榜名字匹配 %d 条，点击顺序兜底 %d 条，没挂上 %d 条"
             % (stats["rank_list"], stats["click_plan"], stats["unranked"]))
         path = fill_path(out_dir, stamp, gap["key"])
@@ -638,6 +668,17 @@ def main(argv=None):
             print("警告：%s 的点击计划生成失败（%s）" % (gap["name"], exc))
     for line in report(gap_list, counts):
         print(line)
+
+    blocked_arena = []
+    for gap in gap_list:
+        _ok, blocked = clickable_missing(gap)
+        if blocked:
+            blocked_arena.append((gap["name"], blocked))
+    if blocked_arena:
+        print("\n提示：以下竞技场名次受游戏客户端「更多排名」bug 阻挡，暂时无法补漏"
+              "（等游戏修复后重跑竞技场即可）：")
+        for name, blocked in blocked_arena:
+            print("  %s：第 %s 名" % (name, format_ranks(blocked)))
 
     if args.dry_run:
         print("\n（--dry-run：只打印缺口与计划，没有抓包、没有点击、没有写文件）")

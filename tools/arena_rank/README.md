@@ -48,10 +48,12 @@ python tools/arena_rank/sweep_all.py --dry-run   # 看 7 个任务的点击计�
 > 试点或全量跑完、想补齐个别漏掉的名次：`python tools/arena_rank/fill_missing.py --data capture/ --dry-run`
 > 先看缺口（不需要管理员、不写文件），再在管理员窗口里去掉 `--dry-run` 补漏（见第 4 步）。
 >
-> **看进度**：`pilot_run.cmd` / `sweep_all_run.cmd` 已设置 `PYTHONUNBUFFERED=1`，运行中日志
-> 会实时写入 `capture\pilot-log.txt` / `capture\sweep-all-log.txt`；另开一个 PowerShell 窗口执行
-> `Get-Content -Wait -Tail 30 capture\pilot-log.txt` 即可看到每一步点击与状态校验结果
-> （运行中的 cmd 窗口本身要等跑完才会回显整份日志）。
+> **看进度**：`pilot_run.cmd` / `sweep_all_run.cmd` 已设置 `PYTHONUNBUFFERED=1` + `PYTHONIOENCODING=utf-8`，
+> 运行中日志会实时写入 `capture\pilot-log.txt` / `capture\sweep-all-log.txt`。
+> **双击 `tools\arena_rank\watch_log.cmd`** 即可开一个实时日志窗口（默认看全量日志；也可以在命令行传
+> `capture\pilot-log.txt` 看试点日志）。它显式用 `Get-Content -Encoding UTF8`，不会乱码——
+> Windows PowerShell 5.1 的 `Get-Content` 默认按 ANSI 读 UTF-8 文件，**直接用会显示乱码**。
+> （运行中的 cmd 窗口本身要等跑完才会回显整份日志。）
 
 ### 1. 先跑 5 人试点（管理员 PowerShell，验证抓包与字段）
 
@@ -310,12 +312,24 @@ python tools/arena_rank/mem_merge.py --dir capture/ --out capture/mem-merged.jso
    详细榜单就不再请求。已加兜底：没有榜单响应时按**点击顺序**还原名次（`rank_source=click_plan`）
    并合成 `synthetic` 榜单，避免试点数据完全不可用；要真实榜单请**重启游戏后重跑**。
 3. **日志看不到进度**：Python 输出重定向到文件时是块缓冲。已在两个 `.cmd` 里加
-   `PYTHONUNBUFFERED=1`，运行中可另开窗口 `Get-Content -Wait` 看实时日志。
+   `PYTHONUNBUFFERED=1` + `PYTHONIOENCODING=utf-8`；用 `tools\arena_rank\watch_log.cmd`
+   （或 `Get-Content -Encoding UTF8`）看实时日志。
 4. **中止后可能停在奇怪页面**（点击链跑偏误进精英关卡等）：`sweep.run_plan` 现在**连续 3 步**
    状态校验失败会自动中止（不会继续乱点），ESC 中止同理；两种情况下都会调用
    `sweep.recover_after_abort` 尽力清场回大厅。`sweep_all` 每个任务有失败时也会清场，
    避免下一个任务从半途开始。需要关闭该行为时传 `run_plan(..., max_consecutive_failures=0,
    recover_on_abort=False)`。
+5. **PowerShell 5.1 看日志乱码**：日志是 UTF-8，Windows PowerShell 5.1 的 `Get-Content`
+   默认按 ANSI 解码，直接 `Get-Content capture\sweep-all-log.txt` 会全是乱码（PowerShell 7 不会）。
+   用 `watch_log.cmd`，或写 `Get-Content -Encoding UTF8`。
+6. **全量发现游戏客户端 bug：「更多排名」翻页后按钮打开错人**（2026-10-18）：
+   竞技场「更多排名」第 2~5 页的卡片显示的是 15~50 名，但点「查看守阵」打开的永远是第 1 页
+   同位置的玩家（第 6~14 名重复出现；点玩家头像则能正确打开当前页玩家）。所以竞技场目前每战区
+   只能稳定抓到**前 14 名**（详细榜单 1~5 + 更多排名第 1 页 6~14）；排位赛翻页正常（100/100）。
+   已加防护：解析时对重复玩家去重并警告；全量跑完第一个出现该现象的战区后，会**自动跳过后续
+   竞技场任务**（排位赛继续跑），避免再浪费 20 分钟重复点击。等游戏修复后重跑竞技场即可。
+   补漏同理：`fill_missing.py` 会自动跳过竞技场第 15 名以后的缺口并提示，只补 ≤14 的
+   （例如传奇战区 1 缺第 4 名仍可补）。
 
 ## 常见问题：被踢下线 / 重新登录
 
@@ -342,7 +356,8 @@ python tools/arena_rank/mem_merge.py --dir capture/ --out capture/mem-merged.jso
   （全新客户端会话）后再跑；判断方法：`rank-data.json` 的 `commands` 里有没有 `16_24_O`/`16_6_10`。
 - 界面坐标仍可能随热更新变化；关闭类坐标以 `ui.py` 的 2026-10-18 校准值为准，改版后用
   `calibrate.py`/截图重新校准（状态指纹 `state_probes.json` 也要一起更新）。
-- 全量比试点多两段流程尚未实机验证（2026-10-18）：竞技场「更多排名」翻页（第 6~50 名）与
-  排位赛整条链路（传说榜/每页 4 行「守」/翻页/关闭）。建议全量前先跑试点；若全量在翻页/排位处
-  出现连续失败，会把 timeout 截图存到 `tmp/arena-rank-debug/`，发回即可按截图重新校准。
+- 全量比试点多两段流程（2026-10-18 已实机验证）：竞技场「更多排名」翻页与排位赛整条链路。
+  **排位赛正常**（100/100、0 校验失败）；**竞技场「更多排名」有游戏客户端 bug**：第 2~5 页点
+  「查看守阵」永远打开第 1 页同位置玩家（第 6~14 名重复），所以每战区只能稳定拿到前 14 名。
+  工具会自动去重并在第一个战区发现该现象后跳过后续竞技场任务；等游戏修复后重跑竞技场即可。
 - 只在本机操作自己的账号；不修改游戏内存、不伪造请求，全部是真实 UI 点击 + 被动抓包。

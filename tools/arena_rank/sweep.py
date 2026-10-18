@@ -31,6 +31,11 @@ except ImportError:  # 直接运行脚本
 
 FIELD_NAMES = {"classic": "经典竞技场", "legend": "传奇竞技场"}
 
+# 2026-10-18 实抓客户端 bug：「更多排名」第 2 页起点「查看守阵」仍打开第 1 页同位置的玩家，
+# 所以竞技场每个战区目前只能稳定拿到 1~14 名（详细榜单 1~5 + 更多排名第 1 页 6~14）；
+# 第 15 名以后补漏也没有意义，等游戏修复后再跑。
+ARENA_CLICKABLE_MAX_RANK = 14
+
 
 def _click(xy, wait, note, expect=None, timeout=20.0, retry=False):
     step = {"kind": "click", "x": int(xy[0]), "y": int(xy[1]), "wait": float(wait),

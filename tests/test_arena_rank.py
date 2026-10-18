@@ -663,8 +663,8 @@ def test_sweep_all_run_one_writes_source_and_job(tmp_path, monkeypatch):
 
     job = {"name": "竞技场-经典-战区1", "mode": "arena",
            "field": "classic", "zone": 1, "top": 5}
-    out_pcap, data_json, failures = sweep_all.run_one(job, str(tmp_path), [8000])
-    assert (out_pcap, failures) == (pcap, 0)
+    out_pcap, data_json, failures, duplicates = sweep_all.run_one(job, str(tmp_path), [8000])
+    assert (out_pcap, failures, duplicates) == (pcap, 0, 0)
     assert data_json and os.path.exists(data_json)
     with open(data_json, "r", encoding="utf-8") as stream:
         loaded = json.load(stream)
@@ -1255,4 +1255,71 @@ def test_16_24_o_links_defend_by_nick_name_when_username_is_uid():
     assert defend["rank"] == 7
     assert defend["rank_source"] == "rank_list"
     assert defend["context"] == 0
+
+
+# ---------------------------------------------------------------- 重复守阵去重（更多排名翻页客户端 bug）
+
+def test_dedupe_defends_removes_repeated_players_and_warns():
+    from arena_rank import rank_capture
+
+    result = {
+        "arena": {"rank_lists": [], "defends": [
+            {"uid": 1, "name": "甲"}, {"uid": 2, "name": "乙"},
+            {"uid": 1, "name": "甲"}, {"uid": 2, "name": "乙"}]},
+        "qc": {"rank_lists": [], "defends": [{"name": "丙"}, {"name": "丙"}]},
+        "warnings": [],
+    }
+    removed, warning = rank_capture.dedupe_defends(result)
+    assert removed == 3
+    assert [item["uid"] for item in result["arena"]["defends"]] == [1, 2]
+    assert [item["name"] for item in result["qc"]["defends"]] == ["丙"]
+    assert "重复守阵" in warning and "前 14 名" in warning
+    assert result["warnings"] == [warning]
+
+
+def test_dedupe_defends_keeps_clean_result_untouched():
+    from arena_rank import rank_capture
+
+    result = {"arena": {"rank_lists": [], "defends": [{"uid": 1}, {"uid": 2}]},
+              "qc": {"rank_lists": [], "defends": []}, "warnings": []}
+    removed, warning = rank_capture.dedupe_defends(result)
+    assert (removed, warning) == (0, None)
+    assert len(result["arena"]["defends"]) == 2
+    assert result["warnings"] == []
+
+
+# ---------------------------------------------------------------- 补漏跳过被客户端 bug 挡住的竞技场名次
+
+def _arena_gap(missing):
+    return {"key": "classic-zone1", "name": "经典·战区1（希望）", "mode": "arena",
+            "field": "classic", "zone": 1, "top": 50, "have": [], "missing": list(missing),
+            "defends": {}}
+
+
+def test_clickable_missing_splits_arena_ranks_over_14():
+    from arena_rank import fill_missing
+
+    ok, blocked = fill_missing.clickable_missing(_arena_gap([3, 4, 15, 16, 50]))
+    assert ok == [3, 4]
+    assert blocked == [15, 16, 50]
+
+
+def test_clickable_missing_keeps_paiwei_untouched():
+    from arena_rank import fill_missing
+
+    gap = {"key": "paiwei", "name": "排位赛·传说榜", "mode": "paiwei",
+           "field": None, "zone": None, "top": 100, "have": [], "missing": [5, 60],
+           "defends": {}}
+    ok, blocked = fill_missing.clickable_missing(gap)
+    assert ok == [5, 60] and blocked == []
+
+
+def test_plan_for_empty_when_all_arena_ranks_blocked():
+    from arena_rank import fill_missing
+
+    assert fill_missing.plan_for(_arena_gap([15, 20, 50])) == []
+    plan = fill_missing.plan_for(_arena_gap([2, 15]))
+    assert plan and fill_missing.click_count(_arena_gap([2, 15])) > 0
+
+
 

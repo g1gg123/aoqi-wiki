@@ -33,11 +33,12 @@ echo  数据目录：%CD%\capture
 echo ============================================================
 echo 请确认游戏已登录、停在大厅（主页），窗口不要最小化。
 echo (Tip: restart the game launcher first for a fresh session - cached rank lists may skip 16_24_O.)
-echo (Progress: this log updates live - run: Get-Content -Wait -Tail 30 capture\pilot-log.txt)
+echo (Progress: double-click tools\arena_rank\watch_log.cmd (or open capture\pilot-log.txt); Ctrl+C to quit.)
 echo.
 
-rem 日志实时写入（python 默认块缓冲，重定向到文件时看不到进度）
+rem 日志实时写入（python 默认块缓冲，重定向到文件时看不到进度）；显式 UTF-8，避免中文乱码
 set PYTHONUNBUFFERED=1
+set PYTHONIOENCODING=utf-8
 
 (
   echo ==== 环境 ====

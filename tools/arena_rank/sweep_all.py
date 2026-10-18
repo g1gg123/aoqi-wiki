@@ -71,6 +71,7 @@ def run_one(job, out_dir, ports, raw_dir=None):
     print("%s：点击 %d 次，状态校验失败 %d 次，抓包 %s"
           % (job["name"], executed, failures, pcap))
     data_json = None
+    duplicates = 0
     if os.path.getsize(pcap) > 0:
         messages, warnings, incomplete = parse.decode_pcap(pcap, ports)
         result = parse.extract_from_messages(messages)
@@ -80,6 +81,8 @@ def run_one(job, out_dir, ports, raw_dir=None):
         result["ports"] = ports
         result["incomplete"] = incomplete
         result["warnings"].extend(warnings)
+        # 竞技场「更多排名」翻页 bug 会重复抓到第 1 页的玩家：先去重再按点击顺序补名次
+        duplicates, _dup_warning = rank_capture.dedupe_defends(result)
         # 客户端缓存时可能不返回 16_24_O/16_6_10：按点击顺序还原名次（有榜单则不动）
         rank_capture.apply_click_plan_ranks(result, job["mode"])
         data_json = os.path.splitext(pcap)[0] + "-rank-data.json"
@@ -101,7 +104,7 @@ def run_one(job, out_dir, ports, raw_dir=None):
     if failures:
         # 有失败步骤时任务可能停在子页面：尽量清场回大厅，避免下一个任务从半途开始
         sweep.recover_after_abort(log=print)
-    return pcap, data_json, failures
+    return pcap, data_json, failures, duplicates
 
 
 def main(argv=None):
@@ -166,7 +169,15 @@ def main(argv=None):
         time.sleep(1)
     summary = []
     raw_dir = os.path.join(args.out, "raw-messages") if args.raw else None
+    arena_blocked = False
     for job in jobs:
+        if job["mode"] == "arena" and arena_blocked:
+            print("\n跳过 %s：前面的竞技场任务已检测到「更多排名」翻页按钮映射错误（客户端 bug，"
+                  "翻页后仍打开第 1 页玩家），继续跑只会重复抓同一批人。等游戏修复后重跑竞技场即可。"
+                  % job["name"])
+            summary.append({"job": job["name"], "pcap": None, "data": None,
+                            "state_failures": 0, "skipped": "arena-page-bug"})
+            continue
         ready, _elapsed = ui.wait_for_state(hwnd, "lobby", timeout=5.0)
         if ready is False:
             print("当前不在大厅（可能上一个战区没恢复到大厅），请手动回到大厅后按回车继续……")
@@ -174,16 +185,31 @@ def main(argv=None):
                 input()
             except EOFError:
                 pass
-        pcap, data_json, failures = run_one(job, args.out, ports, raw_dir)
+        pcap, data_json, failures, duplicates = run_one(job, args.out, ports, raw_dir)
         summary.append({"job": job["name"], "pcap": pcap,
-                        "data": data_json, "state_failures": failures})
+                        "data": data_json, "state_failures": failures,
+                        "duplicates": duplicates})
+        if job["mode"] == "arena" and duplicates >= 5:
+            arena_blocked = True
+            rest_arena = sum(1 for item in jobs[jobs.index(job) + 1:]
+                             if item["mode"] == "arena")
+            print("\n警告：检测到 %d 条重复守阵（同一玩家被重复打开），判断为客户端「更多排名」"
+                  "翻页 bug；后续 %d 个竞技场任务将跳过（排位赛仍会继续跑）。"
+                  % (duplicates, rest_arena))
         time.sleep(2.0)
     summary_path = os.path.join(args.out, "sweep-all-summary.json")
     with open(summary_path, "w", encoding="utf-8") as stream:
         json.dump(summary, stream, ensure_ascii=False, indent=1)
     print("\n全部完成，汇总：%s" % summary_path)
     for item in summary:
-        print("  %-16s 失败校验 %d 次 → %s" % (item["job"], item["state_failures"], item["data"]))
+        if item.get("skipped"):
+            print("  %-16s 跳过（%s）" % (item["job"], item["skipped"]))
+            continue
+        extra = ""
+        if item.get("duplicates"):
+            extra = "，重复守阵 %d 条" % item["duplicates"]
+        print("  %-16s 失败校验 %d 次%s → %s"
+              % (item["job"], item["state_failures"], extra, item["data"]))
     return 0
 
 

@@ -263,11 +263,48 @@ def _write_json(path, data):
         json.dump(data, stream, ensure_ascii=False, indent=1, default=str)
 
 
+def dedupe_defends(result):
+    """同一玩家（uid，无 uid 用玩家名）重复出现的守阵只保留第一条；返回 (删除条数, 警告或 None)。
+
+    背景（2026-10-18 全量实抓）：竞技场「更多排名」翻页后卡片显示变了，但「查看守阵」按钮仍
+    打开第 1 页对应位置的玩家（客户端 bug），于是第 2~5 页会重复抓到第 1 页的 9 个人；
+    排位赛翻页正常。重复条目会污染合并结果，这里直接去掉并给警告。
+    """
+    removed = 0
+    for mode in ("arena", "qc"):
+        section = result.get(mode) or {}
+        defends = section.get("defends") or []
+        seen = set()
+        kept = []
+        for item in defends:
+            if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            key = item.get("uid")
+            if key is None:
+                key = item.get("name")
+            if key is not None:
+                if key in seen:
+                    removed += 1
+                    continue
+                seen.add(key)
+            kept.append(item)
+        section["defends"] = kept
+    warning = None
+    if removed:
+        warning = ("检测到 %d 条重复守阵（同一玩家被重复打开：竞技场「更多排名」翻页后按钮仍映射到"
+                   "第 1 页的客户端 bug，显示的第 2~5 页实际打开第 1 页玩家）：已只保留每人一条，"
+                   "竞技场实际只能覆盖每个战区前 14 名（详细榜单 1~5 + 更多排名第 1 页 6~14）。" % removed)
+        result.setdefault("warnings", []).append(warning)
+    return removed, warning
+
+
 def _parse_and_report(pcap, ports, raw_dir=None, expect_arena_top=None, expect_qc_top=None,
                       job=None, mode=None, ranks=None):
     messages, warnings, incomplete = parse.decode_pcap(pcap, ports)
     result = build_result(messages, pcap, ports, incomplete=incomplete,
                           warnings=warnings, job=job)
+    dedupe_defends(result)
     if mode:
         apply_click_plan_ranks(result, mode, ranks)
     out = analysis_path(pcap)

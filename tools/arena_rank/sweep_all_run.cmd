@@ -34,11 +34,12 @@ echo 扫：经典竞技场 3 战区前50 + 传奇竞技场 3 战区前50 + 排�
 echo 约 35~50 分钟，全程后台点击（不抢前台，可继续用电脑）。
 echo 请确认：游戏已登录、停在大厅（主页），窗口不要最小化。
 echo (Tip: restart the game launcher first for a fresh session - cached rank lists may skip 16_24_O.)
-echo (Progress: this log updates live - run: Get-Content -Wait -Tail 30 capture\sweep-all-log.txt)
+echo (Progress: double-click tools\arena_rank\watch_log.cmd (or sweep-all-log.txt); Ctrl+C to quit.)
 echo.
 
-rem 日志实时写入（python 默认块缓冲，重定向到文件时看不到进度）
+rem 日志实时写入（python 默认块缓冲，重定向到文件时看不到进度）；显式 UTF-8，避免中文乱码
 set PYTHONUNBUFFERED=1
+set PYTHONIOENCODING=utf-8
 
 (
   echo ==== 环境 ====
