@@ -2,7 +2,7 @@
 """一键扫全部：经典竞技场 3 战区前 50 + 传奇竞技场 3 战区前 50 + 排位赛前 100。
 
 每个「战区」是一次独立的抓包会话（开始抓包 → 后台自动点击 → 停止抓包 → 解析），
-结果写到 capture/ 下各自的 roster-*-rank-data.json，互不混淆。
+结果写到 capture/ 下各自的 roster-*-rank-data.json（带 `job` 与 `source: "pcap"`），互不混淆。
 
 用法（**管理员 PowerShell**，在 worktree 根目录，游戏已登录并停在大厅）：
     python tools/arena_rank/sweep_all.py --out capture/
@@ -74,6 +74,7 @@ def run_one(job, out_dir, ports, raw_dir=None):
         messages, warnings, incomplete = parse.decode_pcap(pcap, ports)
         result = parse.extract_from_messages(messages)
         result["job"] = job
+        result["source"] = "pcap"
         result["pcap"] = pcap
         result["ports"] = ports
         result["incomplete"] = incomplete

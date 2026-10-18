@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """arena_rank 调研原型的单元测试。
 
-只测纯函数（排行榜/守阵提取、宏展开、点击序列生成），不碰真实游戏窗口与抓包。
+只测纯函数（排行榜/守阵提取、宏展开、点击序列生成、job/source 落盘、补漏缺口与合并），
+不碰真实游戏窗口与抓包：抓包/点击/解码一律换成假的。
 """
+import json
 import os
 import sys
 
@@ -518,3 +520,532 @@ def test_mem_sweep_apply_ranks_falls_back_to_click_plan():
     ranks = [defend["rank"] for defend in result["arena"]["defends"]]
     assert ranks == [1, 2]
     assert result["arena"]["rank_lists"], "应合成一个榜单保证覆盖统计完整"
+
+
+# ---------------------------------------------------------------------------
+# rank_capture：job/source 落盘、--ranks 计划（纯函数，不抓包不点击）
+# ---------------------------------------------------------------------------
+
+
+def test_rank_capture_build_job_names_and_defaults():
+    from arena_rank import rank_capture
+
+    job = rank_capture.build_job("arena", "classic", 1, 5)
+    assert job == {"name": "竞技场-经典-战区1", "mode": "arena",
+                   "field": "classic", "zone": 1, "top": 5}
+    assert rank_capture.build_job("arena", "legend", 3, None)["name"] == "竞技场-传奇-战区3"
+    assert rank_capture.build_job("arena", "classic", 1, None)["top"] == 50
+    assert rank_capture.build_job("paiwei", None, None, None)["top"] == 100
+
+    fill = rank_capture.build_job("arena", "classic", 1, None, [3, 7, 12])
+    assert fill["name"] == "竞技场-经典-战区1-补漏"
+    assert fill["top"] == 50
+    assert fill["ranks"] == [3, 7, 12]
+    paiwei_fill = rank_capture.build_job("paiwei", None, None, None, [5, 9])
+    assert paiwei_fill["name"] == "排位赛-传说榜-补漏"
+    assert paiwei_fill["field"] is None and paiwei_fill["zone"] is None
+    assert paiwei_fill["ranks"] == [5, 9]
+
+    with pytest.raises(ValueError):
+        rank_capture.build_job("arena", None, None, None)
+    with pytest.raises(ValueError):
+        rank_capture.build_job("arena", "classic", 4, None)
+
+
+def test_rank_capture_parse_ranks_validates_range():
+    from arena_rank import rank_capture
+
+    assert rank_capture.parse_ranks(None, "arena") is None
+    assert rank_capture.parse_ranks("", "arena") is None
+    assert rank_capture.parse_ranks("3,7,12", "arena") == [3, 7, 12]
+    assert rank_capture.parse_ranks("12，7,7", "arena") == [7, 12]   # 中文逗号 + 去重
+    assert rank_capture.parse_ranks("3,,", "paiwei") == [3]
+    assert rank_capture.parse_ranks("2000", "paiwei") == [2000]
+    for text, mode in (("0", "arena"), ("101", "arena"), ("2001", "paiwei"),
+                       ("abc", "arena"), ("3,-1", "arena")):
+        with pytest.raises(ValueError):
+            rank_capture.parse_ranks(text, mode)
+
+
+def test_rank_capture_build_plan_uses_rank_plans():
+    from arena_rank import rank_capture, sweep
+
+    plan = rank_capture.build_plan("arena", "classic", 1, 50, [3, 7, 12])
+    assert plan == sweep.plan_arena_ranks("classic", 1, [3, 7, 12])
+    notes = [step.get("note") for step in plan]
+    assert "查看第 3 名守阵" in notes and "查看第 12 名守阵" in notes
+    assert rank_capture.build_plan("paiwei", None, None, 100, [5]) == sweep.plan_paiwei_ranks([5])
+    assert rank_capture.build_plan("arena", "classic", 1, 5, None) == sweep.plan_arena("classic", 1, 5)
+    assert rank_capture.build_plan("paiwei", None, None, None, None) == sweep.plan_paiwei(100)
+
+
+def test_rank_capture_build_result_writes_job_and_source():
+    from arena_rank import rank_capture
+
+    job = rank_capture.build_job("arena", "classic", 1, 5)
+    result = rank_capture.build_result(_arena_rank_messages(), "capture/roster-1.pcapng",
+                                       [8000], incomplete=False,
+                                       warnings=["解码警告"], job=job)
+    assert result["source"] == "pcap"
+    assert result["job"] == job
+    assert result["pcap"] == "capture/roster-1.pcapng"
+    assert result["ports"] == [8000]
+    assert result["incomplete"] is False
+    assert "解码警告" in result["warnings"]
+    assert result["arena"]["defends"], "原有解析结果要保留"
+
+    listen = rank_capture.build_result(_qc_messages(), "capture/roster-2.pcapng", [8000, 8001])
+    assert listen["source"] == "pcap"
+    assert "job" not in listen, "listen 只写 source，不写 job"
+
+
+def test_rank_capture_write_result_and_analysis_path(tmp_path):
+    from arena_rank import rank_capture
+
+    assert (rank_capture.analysis_path("capture/roster-20261018-101010.pcapng")
+            == "capture/roster-20261018-101010-rank-data.json")
+    job = rank_capture.build_job("paiwei", None, None, None)
+    result = rank_capture.build_result(_qc_messages(), "capture/roster-2.pcapng", [8000], job=job)
+    out = os.path.join(str(tmp_path), "sub", "roster-2-rank-data.json")
+    assert rank_capture.write_result(out, result) == out
+    with open(out, "r", encoding="utf-8") as stream:
+        loaded = json.load(stream)
+    assert loaded["source"] == "pcap"
+    assert loaded["job"]["name"] == "排位赛-传说榜"
+    assert loaded["job"]["top"] == 100
+    assert loaded["job"]["field"] is None and loaded["job"]["zone"] is None
+    assert loaded["qc"]["defends"]
+
+
+def test_rank_capture_auto_dry_run_with_ranks_prints_plan(capsys):
+    from arena_rank import rank_capture
+
+    assert rank_capture.main(["auto", "--mode", "arena", "--field", "classic", "--zone", "1",
+                              "--ranks", "3,7,12", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "查看第 3 名守阵" in out and "查看第 12 名守阵" in out
+    assert "查看第 6 名守阵" not in out
+    assert "查看第 1 名守阵" not in out
+
+
+def test_rank_capture_auto_dry_run_rejects_bad_arguments(capsys):
+    from arena_rank import rank_capture
+
+    assert rank_capture.main(["auto", "--mode", "arena", "--field", "classic", "--zone", "1",
+                              "--ranks", "0,3", "--dry-run"]) == 2
+    assert "名次" in capsys.readouterr().out
+    assert rank_capture.main(["auto", "--mode", "arena", "--zone", "1", "--dry-run"]) == 2
+    assert "field" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# sweep_all：解析结果带 job 与 source（抓包/点击/解码全部换成假的）
+# ---------------------------------------------------------------------------
+
+
+def test_sweep_all_run_one_writes_source_and_job(tmp_path, monkeypatch):
+    from arena_rank import sweep_all
+
+    pcap = os.path.join(str(tmp_path), "roster-20261018-101010.pcapng")
+    etl = os.path.join(str(tmp_path), "roster-20261018-101010.etl")
+
+    def fake_stop(etl_path, pcap_path=None, log=print):
+        with open(pcap, "wb") as stream:
+            stream.write(b"\x01\x02")
+        return pcap
+
+    monkeypatch.setattr(sweep_all.capture, "default_paths", lambda out_dir: (etl, pcap))
+    monkeypatch.setattr(sweep_all.capture, "start_capture", lambda etl_path, ports: etl_path)
+    monkeypatch.setattr(sweep_all.capture, "stop_capture", fake_stop)
+    monkeypatch.setattr(sweep_all.sweep, "run_plan", lambda plan, log=print: (1, 0))
+    monkeypatch.setattr(sweep_all.parse, "decode_pcap",
+                        lambda path, ports: (_arena_rank_messages(), [], False))
+
+    job = {"name": "竞技场-经典-战区1", "mode": "arena",
+           "field": "classic", "zone": 1, "top": 5}
+    out_pcap, data_json, failures = sweep_all.run_one(job, str(tmp_path), [8000])
+    assert (out_pcap, failures) == (pcap, 0)
+    assert data_json and os.path.exists(data_json)
+    with open(data_json, "r", encoding="utf-8") as stream:
+        loaded = json.load(stream)
+    assert loaded["source"] == "pcap"
+    assert loaded["job"] == job
+    assert loaded["arena"]["defends"]
+
+
+def test_sweep_all_dry_run_keeps_seven_tasks(capsys):
+    from arena_rank import sweep_all
+
+    assert sweep_all.main(["--dry-run"]) == 0
+    out = capsys.readouterr().out
+    for name in ("竞技场-经典-战区1", "竞技场-传奇-战区3", "排位赛"):
+        assert name in out
+    assert "合计 7 个战区/榜单" in out
+    assert sweep_all.main(["--only", "classic", "--dry-run"]) == 0
+    classic = capsys.readouterr().out
+    assert "竞技场-经典-战区2" in classic
+    assert "竞技场-传奇-战区1" not in classic
+
+
+# ---------------------------------------------------------------------------
+# fill_missing：扫描 / 缺口 / 合并 / 合并文件结构 / dry-run
+# ---------------------------------------------------------------------------
+
+
+def _rank_data(job, arena_defends=None, arena_ranks=None, qc_defends=None, qc_ranks=None):
+    """造一份 rank-data（arena.rank_lists/defends、qc.*）；job 为 None 时不写 job。"""
+
+    def section(defends, ranks):
+        lists = []
+        if ranks:
+            lists.append({"order": 0, "cmd": "X", "path": [], "entries": list(ranks), "meta": {}})
+        return {"rank_lists": lists, "defends": list(defends or [])}
+
+    data = {"source": "memory",
+            "arena": section(arena_defends, arena_ranks),
+            "qc": section(qc_defends, qc_ranks),
+            "warnings": []}
+    if job:
+        data["job"] = dict(job)
+    return data
+
+
+def _write_json(path, data):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False)
+
+
+def test_fill_missing_scan_reads_rank_data_and_merged(tmp_path):
+    from arena_rank import fill_missing
+
+    data_dir = str(tmp_path)
+    rank_data = os.path.join("deep", "mem-arena-classic-zone1-top5-rank-data.json")
+    _write_json(os.path.join(data_dir, rank_data),
+                _rank_data({"mode": "arena", "field": "classic", "zone": 1, "top": 5},
+                           arena_defends=[{"name": "u1", "rank": 1, "order": 1}]))
+    _write_json(os.path.join(data_dir, "mem-merged.json"), {
+        "arena": {"classic-zone2": {"field": "classic", "zone": 2, "top": 3,
+                                    "defends": {"u9": {"name": "u9", "rank": 1}}}},
+        "paiwei": {"paiwei": {"top": 2, "defends": {"q1": {"name": "q1", "rank": 1}}}},
+    })
+    with open(os.path.join(data_dir, "broken-rank-data.json"), "w", encoding="utf-8") as stream:
+        stream.write("{不是 JSON")
+    _write_json(os.path.join(data_dir, "unknown-rank-data.json"), {"hello": 1})
+    _write_json(os.path.join(data_dir, "notes.json"), {"hello": 1})
+    _write_json(os.path.join(data_dir, "raw-messages", "0001-16_24_F.json"), {"_cmd": "16_24_F"})
+
+    sources, warnings = fill_missing.scan(data_dir)
+    assert len(sources) == 2
+    by_path = dict((source["path"], source) for source in sources)
+    assert by_path[rank_data]["format"] == "rank-data"
+    assert by_path["mem-merged.json"]["format"] == "merged"
+    keys = set()
+    for source in sources:
+        keys.update(source["tasks"].keys())
+    assert keys == {"classic-zone1", "classic-zone2", "paiwei"}
+    assert by_path["mem-merged.json"]["tasks"]["paiwei"]["top"] == 2
+    text = "\n".join(warnings)
+    assert "broken-rank-data.json" in text and "读不了" in text
+    assert "unknown-rank-data.json" in text and "结构不认识" in text
+    assert "notes.json" not in text and "0001-16_24_F.json" not in text
+
+
+def test_fill_missing_scan_guesses_task_from_filename(tmp_path):
+    from arena_rank import fill_missing
+
+    data_dir = str(tmp_path)
+    _write_json(os.path.join(data_dir, "mem-arena-classic-zone3-top5-rank-data.json"),
+                _rank_data(None, arena_defends=[{"name": "u3", "rank": 1}]))
+    _write_json(os.path.join(data_dir, "mem-paiwei-top8-rank-data.json"),
+                _rank_data(None, qc_defends=[{"name": "q1", "rank": 1}]))
+    _write_json(os.path.join(data_dir, "mystery-rank-data.json"),
+                _rank_data(None, arena_defends=[{"name": "u1", "rank": 1}]))
+
+    sources, warnings = fill_missing.scan(data_dir)
+    found = dict((os.path.basename(source["path"]), sorted(source["tasks"].keys()))
+                 for source in sources)
+    assert found["mem-arena-classic-zone3-top5-rank-data.json"] == ["classic-zone3"]
+    assert found["mem-paiwei-top8-rank-data.json"] == ["paiwei"]
+    assert "mystery-rank-data.json" not in found
+    assert any("mystery-rank-data.json" in line and "猜不出" in line for line in warnings)
+
+
+def test_fill_missing_merge_priority_and_rank_recovery():
+    from arena_rank import fill_missing
+
+    sources = [
+        {"path": "a.json", "format": "rank-data", "job": None, "tasks": {"classic-zone1": {
+            "top": 5,
+            "ranks": [{"rank": 1, "username": "A"}, {"rank": 2, "username": "B"},
+                      {"rank": 5, "username": "D"}],
+            "defends": [{"name": "A", "rank": None},
+                        {"name": "B", "rank": 2, "rank_source": "click_plan"},
+                        {"name": "C", "rank": 4, "rank_source": "click_plan"},
+                        {"name": "D", "rank": None}]}}},
+        {"path": "b.json", "format": "rank-data", "job": None, "tasks": {"classic-zone1": {
+            "top": 23,
+            "ranks": [{"rank": 3, "username": "A", "nick_name": "甲"}],
+            "defends": [{"name": "A", "rank": 3, "rank_source": "click_plan"},
+                        {"name": "B", "rank": 2, "rank_source": "rank_list"},
+                        {"name": "C", "rank": None}]}}},
+    ]
+    merged = fill_missing.merge_results(sources)
+    bucket = merged["classic-zone1"]
+    assert bucket["top"] == 23, "top 取各来源最大值"
+    defends = bucket["defends"]
+    assert defends["A"]["rank"] == 3 and defends["A"]["rank_source"] == "click_plan"
+    assert defends["B"]["rank_source"] == "rank_list", "rank_list 优先于 click_plan"
+    assert defends["C"]["rank"] == 4, "rank 非空优先，不被后面的空 rank 覆盖"
+    assert defends["D"]["rank"] == 5, "rank 为空时按玩家名去榜单里找回"
+    assert defends["D"]["rank_source"] == "rank_list"
+    assert bucket["sources"] == ["a.json", "b.json"]
+
+
+def test_fill_missing_gaps_cover_seven_tasks():
+    from arena_rank import fill_missing
+
+    assert len(fill_missing.TASKS) == 7
+    names = [task["name"] for task in fill_missing.TASKS]
+    assert names[0] == "经典·战区1（希望）"
+    assert "传奇·战区3（誓约）" in names
+    assert names[-1] == "排位赛·传说榜"
+
+    merged = fill_missing.merge_results([
+        {"path": "a.json", "format": "rank-data", "job": None, "tasks": {"classic-zone1": {
+            "top": 5, "ranks": [],
+            "defends": [{"name": "A", "rank": 1}, {"name": "B", "rank": 2}]}}},
+    ])
+    gap_list = fill_missing.gaps(merged)
+    assert [gap["key"] for gap in gap_list] == [task["key"] for task in fill_missing.TASKS]
+    assert gap_list[0]["top"] == 5
+    assert gap_list[0]["have"] == [1, 2]
+    assert gap_list[0]["missing"] == [3, 4, 5]
+    others = dict((gap["key"], gap) for gap in gap_list)
+    assert others["classic-zone2"]["top"] == 50
+    assert others["classic-zone2"]["missing"] == list(range(1, 51))
+    assert others["paiwei"]["top"] == 100
+    assert others["paiwei"]["missing"] == list(range(1, 101))
+
+
+def test_fill_missing_build_merged_matches_mem_merge(tmp_path):
+    from arena_rank import fill_missing, mem_merge
+
+    data_dir = str(tmp_path)
+    files = [
+        ("a-rank-data.json",
+         _rank_data({"mode": "arena", "field": "classic", "zone": 1, "top": 5},
+                    arena_defends=[{"name": "A", "rank": 1, "rank_source": "click_plan"},
+                                   {"name": "B", "rank": 2, "rank_source": "click_plan"}],
+                    arena_ranks=[{"rank": 1, "username": "A"}, {"rank": 2, "username": "B"}])),
+        ("b-rank-data.json",
+         _rank_data({"mode": "arena", "field": "classic", "zone": 1, "top": 8},
+                    arena_defends=[{"name": "B", "rank": 2, "rank_source": "rank_list"},
+                                   {"name": "C", "rank": 3, "rank_source": "click_plan"}])),
+        ("c-rank-data.json",
+         _rank_data({"mode": "arena", "field": "legend", "zone": 3, "top": 3},
+                    arena_defends=[{"name": "D", "rank": 1, "rank_source": "click_plan"}])),
+        ("d-rank-data.json",
+         _rank_data({"mode": "paiwei", "top": 4},
+                    qc_defends=[{"name": "Q", "rank": 1, "rank_source": "click_plan"},
+                                {"name": "R", "rank": 2, "rank_source": "click_plan"}])),
+    ]
+    results = []
+    for name, data in files:
+        _write_json(os.path.join(data_dir, name), data)
+        results.append((name, data))
+
+    sources, _warnings = fill_missing.scan(data_dir)
+    built = fill_missing.build_merged(fill_missing.merge_results(sources))
+    expected, _report = mem_merge.merge(results)
+    assert built == expected, "arena-merged.json 结构必须与 mem_merge 输出一致"
+    assert set(built["arena"]) == {"classic-zone1", "legend-zone3"}
+    assert set(built["paiwei"]) == {"paiwei"}
+    assert built["arena"]["classic-zone1"]["top"] == 8
+    assert built["arena"]["classic-zone1"]["field"] == "classic"
+    assert built["arena"]["classic-zone1"]["zone"] == 1
+    assert built["paiwei"]["paiwei"]["top"] == 4
+    assert set(built["paiwei"]["paiwei"]["defends"]) == {"Q", "R"}
+
+
+def test_fill_missing_report_lines_and_click_counts():
+    from arena_rank import fill_missing
+
+    merged = fill_missing.merge_results([
+        {"path": "a.json", "format": "rank-data", "job": None, "tasks": {"classic-zone1": {
+            "top": 5, "ranks": [],
+            "defends": [{"name": "A", "rank": 1}, {"name": "B", "rank": 2}]}}},
+    ])
+    gap_list = fill_missing.gaps(merged)
+    counts = dict((gap["key"], fill_missing.click_count(gap))
+                  for gap in gap_list if gap["missing"])
+    assert counts["classic-zone1"] == 14          # 导航 5 + 3 名 × 2 + 收尾 3
+    assert counts["paiwei"] == 229                # 与 plan_paiwei(100) 的点击数一致
+    text = "\n".join(fill_missing.report(gap_list, counts))
+    assert "经典·战区1（希望）：已抓 2/5，缺名次 3~5，将执行 14 次点击" in text
+    assert "排位赛·传说榜：已抓 0/100，缺名次 1~100，将执行 229 次点击" in text
+    assert "合计：覆盖 2/355 条守阵，缺 353 条" in text
+    assert "将执行" not in "\n".join(fill_missing.report(gap_list))
+
+
+def test_fill_missing_apply_ranks_by_name_and_click_order():
+    from arena_rank import fill_missing
+
+    result = {
+        "arena": {"rank_lists": [{"entries": [{"rank": 7, "username": "u7"}]}],
+                  "defends": [{"order": 10, "name": "u7"},
+                              {"order": 11, "name": "u2"},
+                              {"order": 12, "name": "u3"}]},
+        "qc": {"rank_lists": [], "defends": []},
+    }
+    stats = fill_missing.apply_ranks(result, "arena", "classic", 2, [2, 7])
+    by_name = dict((item["name"], item) for item in result["arena"]["defends"])
+    assert by_name["u7"]["rank"] == 7 and by_name["u7"]["rank_source"] == "rank_list"
+    assert by_name["u2"]["rank"] == 2 and by_name["u2"]["rank_source"] == "click_plan"
+    assert by_name["u3"].get("rank") is None
+    assert stats == {"rank_list": 1, "click_plan": 1, "unranked": 1}
+    for item in result["arena"]["defends"]:
+        assert item["mode"] == "arena" and item["field"] == "classic" and item["zone"] == 2
+
+    paiwei = {"qc": {"rank_lists": [], "defends": [{"order": 1, "name": "q5"}]},
+              "arena": {"rank_lists": [], "defends": []}}
+    stats = fill_missing.apply_ranks(paiwei, "paiwei", None, None, [5])
+    assert paiwei["qc"]["defends"][0]["rank"] == 5
+    assert paiwei["qc"]["defends"][0]["mode"] == "paiwei"
+    assert "field" not in paiwei["qc"]["defends"][0]
+    assert stats == {"rank_list": 0, "click_plan": 1, "unranked": 0}
+
+
+def test_fill_missing_apply_ranks_ignores_out_of_plan_rank_list():
+    """排位赛只翻到第 2 页时 parse 的名次从 1 开始累计（错位）：不在本次点击名单里的
+    榜单名次不能信，要退回点击顺序。"""
+    from arena_rank import fill_missing
+
+    result = {"qc": {"rank_lists": [{"entries": [{"rank": 1, "username": "q5"},
+                                                  {"rank": 2, "username": "q9"}]}],
+                     "defends": [{"order": 1, "name": "q5"}, {"order": 2, "name": "q9"}]},
+              "arena": {"rank_lists": [], "defends": []}}
+    stats = fill_missing.apply_ranks(result, "paiwei", None, None, [5, 9])
+    by_name = dict((item["name"], item) for item in result["qc"]["defends"])
+    assert by_name["q5"]["rank"] == 5 and by_name["q5"]["rank_source"] == "click_plan"
+    assert by_name["q9"]["rank"] == 9 and by_name["q9"]["rank_source"] == "click_plan"
+    assert stats == {"rank_list": 0, "click_plan": 2, "unranked": 0}
+
+
+def test_fill_missing_dry_run_writes_nothing(tmp_path, capsys):
+    from arena_rank import fill_missing
+
+    data_dir = str(tmp_path)
+    _write_json(os.path.join(data_dir, "a-rank-data.json"),
+                _rank_data({"mode": "arena", "field": "classic", "zone": 1, "top": 3},
+                           arena_defends=[{"name": "A", "rank": 1}, {"name": "B", "rank": 2}]))
+    before = sorted(os.listdir(data_dir))
+    assert fill_missing.main(["--data", data_dir, "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "读取 1 份采集数据" in out
+    assert "经典·战区1（希望）：已抓 2/3，缺名次 3，将执行 10 次点击" in out
+    assert "排位赛·传说榜：已抓 0/100" in out
+    assert "--dry-run" in out
+    assert sorted(os.listdir(data_dir)) == before, "dry-run 不能写文件"
+
+
+def _patch_fill_runtime(monkeypatch, data_dir, pcap_path, decode_fn):
+    """把补漏运行要用到的抓包/点击/解码全换成假的（decode_fn(path, ports) → (messages, warnings, incomplete)）。"""
+    from arena_rank import capture as capture_module
+    from arena_rank import parse, sweep
+
+    monkeypatch.setattr(capture_module, "is_admin", lambda: True)
+    monkeypatch.setattr(capture_module, "default_paths",
+                        lambda out_dir: (os.path.join(data_dir, "x.etl"), pcap_path))
+    monkeypatch.setattr(capture_module, "start_capture", lambda etl, ports: etl)
+    monkeypatch.setattr(capture_module, "stop_capture",
+                        lambda etl, pcap=None, log=print: pcap_path)
+    monkeypatch.setattr(sweep, "ensure_lobby", lambda title=None, log=print, timeout=60.0: True)
+    monkeypatch.setattr(sweep, "run_plan", lambda plan, log=print, **kwargs: (2, 0))
+    monkeypatch.setattr(parse, "decode_pcap", decode_fn)
+
+
+def _fill_messages():
+    return [
+        {"_cmd": "16_24_O", "p": {"z": {"ext10": "#".join(
+            _arena_entry(rank, "u%d" % rank) for rank in range(1, 11))}}},
+        {"_cmd": "16_24_F", "p": {"uid": 1, "n": "u2", "cf": {"ps": "1"}, "cl": [{"id": 1}]}},
+        {"_cmd": "16_24_F", "p": {"uid": 2, "n": "u3", "cf": {"ps": "2"}, "cl": [{"id": 2}]}},
+    ]
+
+
+def test_fill_missing_run_fill_writes_fill_file(tmp_path, monkeypatch):
+    """单任务补漏：抓包→解析→挂名次（榜单名字优先）→写 fill-<时间>-<task>.json。"""
+    from arena_rank import fill_missing
+
+    data_dir = str(tmp_path)
+    pcap_path = os.path.join(data_dir, "roster-fake.pcapng")
+    with open(pcap_path, "wb") as stream:
+        stream.write(b"\x01\x02")
+    _patch_fill_runtime(monkeypatch, data_dir, pcap_path,
+                        lambda path, ports: (_fill_messages(), [], False))
+
+    merged = fill_missing.merge_results([{"path": "a.json", "format": "rank-data", "job": None,
+                                          "tasks": {"classic-zone1": {
+                                              "top": 3, "ranks": [],
+                                              "defends": [{"name": "A", "rank": 1}]}}}])
+    gap_list = fill_missing.gaps(merged)
+    written, warnings = fill_missing.run_fill(gap_list[:1], data_dir, [8000])
+    assert warnings == []
+    assert len(written) == 1
+    assert written[0]["path"].startswith("fill-") and written[0]["path"].endswith("-classic-zone1.json")
+    assert written[0]["tasks"]["classic-zone1"]["defends"], "写出的补漏单要能再次被合并读入"
+
+    fill_files = [name for name in os.listdir(data_dir) if name.startswith("fill-")]
+    assert len(fill_files) == 1
+    with open(os.path.join(data_dir, fill_files[0]), "r", encoding="utf-8") as stream:
+        fill_data = json.load(stream)
+    assert fill_data["source"] == "pcap"
+    assert fill_data["job"]["task"] == "classic-zone1"
+    assert fill_data["job"]["ranks"] == [2, 3]
+    assert fill_data["job"]["top"] == 3
+    ranks = dict((item["name"], item["rank"]) for item in fill_data["arena"]["defends"])
+    assert ranks == {"u2": 2, "u3": 3}
+
+
+def test_fill_missing_main_writes_all_tasks_and_merged(tmp_path, monkeypatch):
+    """管理员运行：7 个任务都按缺口跑（这里第一个任务抓到守阵，其余返回空）。"""
+    from arena_rank import fill_missing
+
+    data_dir = str(tmp_path)
+    _write_json(os.path.join(data_dir, "a-rank-data.json"),
+                _rank_data({"mode": "arena", "field": "classic", "zone": 1, "top": 3},
+                           arena_defends=[{"name": "A", "rank": 1}],
+                           arena_ranks=[{"rank": 1, "username": "A"}]))
+    pcap_path = os.path.join(data_dir, "roster-fake.pcapng")
+    with open(pcap_path, "wb") as stream:
+        stream.write(b"\x01\x02")
+    state = {"first": True}
+
+    def fake_decode(path, ports):
+        if state["first"]:
+            state["first"] = False
+            return (_fill_messages(), [], False)
+        return ([], [], False)
+
+    _patch_fill_runtime(monkeypatch, data_dir, pcap_path, fake_decode)
+
+    assert fill_missing.main(["--data", data_dir, "--start-delay", "0"]) == 0
+    fill_files = sorted(name for name in os.listdir(data_dir) if name.startswith("fill-"))
+    assert len(fill_files) == 7
+    for key in fill_missing.TASK_KEYS:
+        assert any(name.endswith("-%s.json" % key) for name in fill_files)
+
+    with open(os.path.join(data_dir, "arena-merged.json"), "r", encoding="utf-8") as stream:
+        merged = json.load(stream)
+    assert set(merged) == {"arena", "paiwei"}
+    assert set(merged["arena"]) == {"classic-zone1", "classic-zone2", "classic-zone3",
+                                    "legend-zone1", "legend-zone2", "legend-zone3"}
+    zone1 = merged["arena"]["classic-zone1"]
+    assert zone1["top"] == 3 and zone1["field"] == "classic" and zone1["zone"] == 1
+    assert set(zone1["defends"]) == {"A", "u2", "u3"}
+    assert zone1["defends"]["u2"]["rank"] == 2
+    assert merged["paiwei"]["paiwei"]["top"] == 100
+    assert merged["paiwei"]["paiwei"]["defends"] == {}

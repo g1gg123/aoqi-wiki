@@ -40,6 +40,9 @@ python tools/arena_rank/sweep_all.py --dry-run   # 看 7 个任务的点击计�
 >
 > 普通会话里试不了抓包（pktmon 要管理员）；如果想免管理员看看数据长什么样，
 > 可以双击 `pilot_run_mem.cmd`（只读扫描游戏进程内存，见下节「免管理员备选」）。
+>
+> 试点或全量跑完、想补齐个别漏掉的名次：`python tools/arena_rank/fill_missing.py --data capture/ --dry-run`
+> 先看缺口（不需要管理员、不写文件），再在管理员窗口里去掉 `--dry-run` 补漏（见第 4 步）。
 
 ### 1. 先跑 5 人试点（管理员 PowerShell，验证抓包与字段）
 
@@ -84,14 +87,58 @@ python tools/arena_rank/rank_capture.py listen --out capture/ --parse
 
 抓包开始后在游戏里手动点排行榜/查看守阵，回 PowerShell 回车结束并解析。
 
+### 4. 补漏（只点缺的名次）
+
+```powershell
+# 先看缺口与点击计划：不抓包、不点击、不需要管理员，直接跑
+python tools/arena_rank/fill_missing.py --data capture/ --dry-run
+
+# 管理员 PowerShell 里真正补漏：抓包 + 后台只点缺的名次 + 解析 + 合并
+python tools/arena_rank/fill_missing.py --data capture/
+```
+
+补漏会读 `capture/` 下所有 `*-rank-data.json` 与 `*-merged.json`（内存采集、试点、全量、上一次补漏的合并
+结果都算），按 7 个任务（经典 3 战区、传奇 3 战区、排位赛）算出每个任务「已抓 N/top、缺哪些名次」，
+只点缺的名次，写 `capture/fill-<时间>-<task>.json`，最后合并成 `capture/arena-merged.json`。
+`--dry-run` 只打印缺口和「将执行多少次点击」，退出码 0，不会写任何文件。
+
+也可以只补单个战区/榜单（与补漏同一个点击计划）：
+
+```powershell
+python tools/arena_rank/rank_capture.py auto --mode arena --field classic --zone 1 `
+    --ranks 3,7,12 --out capture/ --parse
+python tools/arena_rank/rank_capture.py auto --mode paiwei --ranks 5,9 --out capture/ --parse
+```
+
+## 三条流程与数据落盘（试点 → 全量 → 补漏 → 页面）
+
+| 步骤 | 怎么做 | 产出（都在工作树 `capture/`） |
+|---|---|---|
+| 1. 试点 | 双击 `pilot_run.cmd`（或 `rank_capture.py auto --mode arena --field classic --zone 1 --top 5`） | `roster-<时间>.pcapng`、`roster-<时间>-rank-data.json`（带 `job` 与 `source: "pcap"`）、`pilot-log.txt` |
+| 2. 全量 | 双击 `sweep_all_run.cmd`（或 `sweep_all.py --out capture/`） | 每个任务一份 `roster-<时间>-rank-data.json`（同样带 `job`/`source`）、`sweep-all-summary.json`、`sweep-all-log.txt` |
+| 3. 补漏 | 先 `fill_missing.py --data capture/ --dry-run` 看缺口；管理员运行 `fill_missing.py --data capture/` | `fill-<时间>-<task>.json`、`arena-merged.json` |
+
+- 试点/全量/补漏产出的 `*-rank-data.json` 都写 `job`（`{name, mode, field, zone, top}`）与 `source: "pcap"`，
+  页面靠它们把文件归到「经典·战区1（希望）」等 7 个任务；没有 `job` 的旧内存采集数据按文件名猜
+  （`classic|legend` + `zoneN`、`paiwei`），猜不出就只列文件并给警告；
+- 合并文件（`mem_merge.py --out capture/mem-merged.json`、`fill_missing.py` 写的 `capture/arena-merged.json`）
+  结构相同：`{"arena": {"classic-zone1": {field, zone, top, defends: {玩家名: 守阵}}}, "paiwei": {"paiwei": {top, defends}}}`；
+  守阵按玩家名去重，同名优先保留「名次非空」「`rank_source == "rank_list"`」的一版，`top` 取各来源最大值；
+- **页面读的就是这两类文件**：`python web_main.py` 后打开 `#/arena`（排行榜守阵），页面递归读
+  `capture/` 下的 `*-rank-data.json` 与 `*-merged.json`，显示 7 个任务的覆盖率（抓到 N/top、缺哪些名次）
+  与每个名次的守阵，并可一键载入试用模拟器敌方；补漏单 `fill-<时间>-<task>.json` 的内容已经并进
+  `arena-merged.json`，页面从合并文件读（想单独核对就打开该 JSON 或先 `--dry-run`）。
+- 后台点击/抓包都可能偶尔漏格子：跑完看覆盖报告，缺得少就 `fill_missing.py` 只补那几个名次。
+
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
 | `ui.py` | 后台点击引擎（PostMessage）、截图、界面状态指纹校验、坐标常量 |
-| `sweep.py` | 扫榜计划：竞技场单战区前 50 / 排位赛前 100（带状态校验与失败重试） |
-| `sweep_all.py` | 一键跑 6 个战区 + 排位赛（每个战区独立抓包+解析） |
-| `rank_capture.py` | 编排器：`check` / `listen` / `auto`（抓包+扫榜+解析）/ `sweep`（自定义宏） |
+| `sweep.py` | 扫榜计划：竞技场单战区前 50 / 排位赛前 100（带状态校验与失败重试）；`plan_arena_ranks`/`plan_paiwei_ranks` 只点指定名次 |
+| `sweep_all.py` | 一键跑 6 个战区 + 排位赛（每个战区独立抓包+解析，结果带 `job` 与 `source: "pcap"`） |
+| `rank_capture.py` | 编排器：`check` / `listen` / `auto`（抓包+扫榜+解析，`--ranks` 只补指定名次）/ `sweep`（自定义宏） |
+| `fill_missing.py` | 补漏：扫已有数据算每个任务缺口，只点缺的名次，写补漏单并合并成 `capture/arena-merged.json` |
 | `capture.py` | pktmon 多端口（8000/8001）抓包与转 pcapng |
 | `parse.py` | 从 pcapng 提取排行榜/守阵。排行榜按反汇编出的确切结构解析：竞技场 `16_24_O` 的 `p.z.ext10/ext11_50/ext51_100`（`\|` 分隔 10 字段），排位 `16_6_10` 的 `p.rl`（按页顺序累计名次）；守阵用 `cf/cl` 形状识别兜底 |
 | `win32.py` | 窗口/鼠标/截图底层封装 |
@@ -120,11 +167,14 @@ python tools/arena_rank/rank_capture.py listen --out capture/ --parse
 
 `*-rank-data.json`：
 
+- `job`：`{name, mode, field, zone, top}`（补漏单另带 `task`、`ranks`），试点/全量/补漏都会写，页面按它归任务；
+- `source`：`"pcap"`（pktmon 抓包）或 `"memory"`（内存采集）；
 - `arena.rank_lists[]` / `qc.rank_lists[]`：每次排行榜响应一条（竞技场 `16_24_O`/`16_24_L`、排位 `16_6_10`）；
   - `entries[]`：`rank` 名次、`username` 玩家名、`raw` 原始字段；
   - `meta`：浅层标量字段（人工确认战区/场次用）。
 - `arena.defends[]` / `qc.defends[]`：每个玩家一条守阵；
-  - `context`：所属榜单序号；`rank`：按玩家名匹配出的名次；
+  - `context`：所属榜单序号；`rank`：按玩家名匹配出的名次；`rank_source`：`rank_list`（排行榜名字匹配）或 `click_plan`（点击顺序兜底）；
+  - `mode`/`field`/`zone`：任务归属（补漏时补齐）；
   - `formation`：`ps` 阵型代码字段、`zdl` 战斗力等；
   - `pets[]`：7 只精灵的完整养成记录（星神 `sgs`、星轮 `astrolabe`、神觉 `shenjue`、元魂 `badge` 等）。
 - `commands`：本次抓包出现的下行命令计数（核对协议用）。
@@ -248,7 +298,10 @@ python tools/arena_rank/mem_merge.py --dir capture/ --out capture/mem-merged.jso
 
 ## 已知限制
 
-- 抓包必须管理员权限；普通会话只能跑点击/状态检查。
+- 抓包必须管理员权限；普通会话只能跑点击/状态检查（`fill_missing.py --dry-run` 也不需要管理员）。
+- `fill_missing.py` 按 **7 个固定任务**算缺口：从来没采过的任务也算「缺 50/100 条」，管理员运行时会把它
+  也当成补漏目标跑一次（相当于补一次全量）。只想补已有数据的个别名次时，用
+  `rank_capture.py auto --ranks 3,7,12` 直接指定战区与名次。
 - 每个玩家要真实点一次「查看守阵」+ 关闭，共约 2 次点击/人。
 - 页面加载慢、弹窗、网络重连会让个别点击落空；状态校验会重试并记录，最终用 `coverage_summary` 核对补齐。
 - 长时间后台跑：如遇游戏掉线重登，工具会因「起始不在大厅」拒绝启动；重登后再跑即可（每个战区独立，不会互相污染）。

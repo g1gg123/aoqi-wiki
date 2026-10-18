@@ -12,12 +12,20 @@
     python tools/arena_rank/rank_capture.py sweep --out capture/ \\
         --macro tmp/macros/arena-detail-zone1.json --parse
 
-流程（sweep）：
+    # 3) 全量自动扫榜：竞技场某战区前 50 / 排位赛前 100
+    python tools/arena_rank/rank_capture.py auto --mode arena --field classic --zone 1 \\
+        --top 50 --out capture/ --parse
+
+    # 4) 只补指定名次（补漏）：只点 3、7、12 名
+    python tools/arena_rank/rank_capture.py auto --mode arena --field classic --zone 1 \\
+        --ranks 3,7,12 --out capture/ --parse
+
+流程（sweep / auto）：
 1. 开始 pktmon 抓包；
 2. 提示你确认游戏已登录并停在起始页面，回车后倒计时；
 3. 逐条执行宏里的点击（ESC 可中止）；
 4. 停止抓包、转成 pcapng；
-5. 可选：直接解析出排行榜与守阵数据。
+5. 可选：直接解析出排行榜与守阵数据（写 `job` 与 `source: "pcap"`，页面靠它们归任务）。
 """
 import argparse
 import os
@@ -40,6 +48,113 @@ except ImportError:  # 兼容直接运行脚本
     import sweep  # type: ignore
     import ui  # type: ignore
     import win32  # type: ignore
+
+
+# 目标人数默认值：竞技场前 50、排位赛前 100
+DEFAULT_TOP = {"arena": 50, "paiwei": 100}
+# 名次上限：竞技场榜单只有 100 名，排位赛传说榜可以翻更多页
+RANK_LIMIT = {"arena": 100, "paiwei": 2000}
+FIELD_NAMES_CN = {"classic": "经典", "legend": "传奇"}
+
+
+def parse_ranks(text, mode):
+    """解析 `--ranks 3,7,12`（中英文逗号都认、去重升序）；没给返回 None。
+
+    名次范围按模式校验（竞技场 1~100、排位赛 1~2000），越界抛 ValueError（中文原因）。
+    """
+    if not text:
+        return None
+    ranks = []
+    for part in str(text).replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            ranks.append(int(part))
+        except ValueError:
+            raise ValueError("--ranks 里有不是整数的名次：%s" % part)
+    if not ranks:
+        raise ValueError("--ranks 里没有有效名次")
+    limit = RANK_LIMIT["arena" if mode == "arena" else "paiwei"]
+    label = "竞技场" if mode == "arena" else "排位赛"
+    bad = [rank for rank in ranks if rank < 1 or rank > limit]
+    if bad:
+        raise ValueError("%s名次需要在 1~%d 之间（收到 %s）"
+                         % (label, limit, ",".join(str(rank) for rank in bad)))
+    return sorted(set(ranks))
+
+
+def build_job(mode, field, zone, top=None, ranks=None):
+    """构造写进 rank-data 的 job（页面按它把数据归到 7 个任务之一）。
+
+    job = {name, mode, field, zone, top}；给了 --ranks 时名字带「-补漏」，并附 ranks 列表。
+    top 记目标人数（默认竞技场 50、排位赛 100），不是本次点了多少名。
+    """
+    top = int(top or DEFAULT_TOP["paiwei" if mode == "paiwei" else "arena"])
+    if mode == "arena":
+        if field not in FIELD_NAMES_CN:
+            raise ValueError("arena 模式需要 --field（classic 或 legend）")
+        if zone is None:
+            raise ValueError("arena 模式需要 --zone（1~3）")
+        try:
+            zone = int(zone)
+        except (TypeError, ValueError):
+            raise ValueError("--zone 只能是 1~3")
+        if not 1 <= zone <= 3:
+            raise ValueError("--zone 只能是 1~3（三个战区之一）")
+        name = "竞技场-%s-战区%d" % (FIELD_NAMES_CN[field], zone)
+        job_field, job_zone = field, zone
+    else:
+        if top < 1:
+            raise ValueError("--top 需要是正整数")
+        name = "排位赛-传说榜"
+        job_field, job_zone = None, None
+    if ranks:
+        name += "-补漏"
+    job = {"name": name, "mode": mode, "field": job_field, "zone": job_zone, "top": top}
+    if ranks:
+        job["ranks"] = [int(rank) for rank in ranks]
+    return job
+
+
+def build_plan(mode, field, zone, top=None, ranks=None):
+    """生成点击计划：给了 ranks 只点这些名次（补漏），否则扫前 top 名。"""
+    if ranks:
+        if mode == "arena":
+            return sweep.plan_arena_ranks(field, zone, ranks)
+        return sweep.plan_paiwei_ranks(ranks)
+    if mode == "arena":
+        return sweep.plan_arena(field, zone, top or DEFAULT_TOP["arena"])
+    return sweep.plan_paiwei(top or DEFAULT_TOP["paiwei"])
+
+
+def analysis_path(pcap):
+    """抓包文件对应的解析结果路径：`xxx.pcapng` → `xxx-rank-data.json`。"""
+    return os.path.splitext(pcap)[0] + "-rank-data.json"
+
+
+def build_result(messages, pcap, ports, incomplete=False, warnings=None, job=None):
+    """把已解码消息整理成 rank-data（纯函数，便于单测 job/source 落盘）。
+
+    - 顶层 `source` 固定 `"pcap"`（内存采集是 `"memory"`，页面据此区分数据来源）；
+    - `job` 有值就写进结果（`listen` 没有任务归属，不写 job）。
+    """
+    result = parse.extract_from_messages(messages)
+    result["pcap"] = pcap
+    result["ports"] = list(ports)
+    result["incomplete"] = bool(incomplete)
+    result["source"] = "pcap"
+    if warnings:
+        result["warnings"].extend(warnings)
+    if job:
+        result["job"] = dict(job)
+    return result
+
+
+def write_result(path, result):
+    """写 rank-data JSON（自动建目录）；返回写入路径。"""
+    _write_json(path, result)
+    return path
 
 
 def do_check():
@@ -79,13 +194,10 @@ def do_listen(args):
     pcap = capture.stop_capture(etl, pcap)
     if args.parse:
         messages, warnings, incomplete = parse.decode_pcap(pcap, ports)
-        result = parse.extract_from_messages(messages)
-        result["pcap"] = pcap
-        result["ports"] = ports
-        result["incomplete"] = incomplete
-        result["warnings"].extend(warnings)
-        out = os.path.splitext(pcap)[0] + "-rank-data.json"
-        _write_json(out, result)
+        # listen 没有任务归属：只写 source: "pcap"，不写 job
+        result = build_result(messages, pcap, ports, incomplete=incomplete, warnings=warnings)
+        out = analysis_path(pcap)
+        write_result(out, result)
         print(parse.coverage_summary(result))
         print("写出 %s" % out)
     return 0
@@ -100,15 +212,13 @@ def _write_json(path, data):
         json.dump(data, stream, ensure_ascii=False, indent=1, default=str)
 
 
-def _parse_and_report(pcap, ports, raw_dir=None, expect_arena_top=None, expect_qc_top=None):
+def _parse_and_report(pcap, ports, raw_dir=None, expect_arena_top=None, expect_qc_top=None,
+                      job=None):
     messages, warnings, incomplete = parse.decode_pcap(pcap, ports)
-    result = parse.extract_from_messages(messages)
-    result["pcap"] = pcap
-    result["ports"] = ports
-    result["incomplete"] = incomplete
-    result["warnings"].extend(warnings)
-    out = os.path.splitext(pcap)[0] + "-rank-data.json"
-    _write_json(out, result)
+    result = build_result(messages, pcap, ports, incomplete=incomplete,
+                          warnings=warnings, job=job)
+    out = analysis_path(pcap)
+    write_result(out, result)
     if raw_dir:
         parse.dump_raw_messages(messages, raw_dir)
         print("原始消息已导出：%s" % raw_dir)
@@ -129,13 +239,16 @@ def _parse_and_report(pcap, ports, raw_dir=None, expect_arena_top=None, expect_q
 def do_auto(args):
     """抓包 + 后台自动扫榜 +（可选）解析。"""
     ports = [int(item) for item in args.ports.split(",") if item.strip()]
-    if args.mode == "arena":
-        if not args.field or not args.zone:
-            print("arena 模式需要 --field 与 --zone")
-            return 2
-        plan = sweep.plan_arena(args.field, args.zone, args.top or 50)
-    else:
-        plan = sweep.plan_paiwei(args.top or 100)
+    try:
+        ranks = parse_ranks(getattr(args, "ranks", None), args.mode)
+        job = build_job(args.mode, args.field, args.zone, args.top, ranks)
+        plan = build_plan(args.mode, args.field, args.zone, args.top, ranks)
+    except ValueError as exc:
+        print("参数错误：%s" % exc)
+        return 2
+    if ranks:
+        print("补漏模式：只点 %s（共 %d 个名次）"
+              % (",".join(str(rank) for rank in ranks), len(ranks)))
     if args.dry_run:
         sweep.run_plan(plan, dry_run=True)
         return 0
@@ -161,12 +274,12 @@ def do_auto(args):
     print("自动扫榜结束（执行 %d 次点击，状态校验失败 %d 次），抓包：%s"
           % (executed, failures, pcap))
     if args.parse:
-        if args.mode == "arena":
-            _parse_and_report(pcap, ports, getattr(args, 'raw_dir', None),
-                              expect_arena_top=args.top or 50)
-        else:
-            _parse_and_report(pcap, ports, getattr(args, 'raw_dir', None),
-                              expect_qc_top=args.top or 100)
+        # 补漏模式只点了几个名次：不做「前 50/100」的全量目标核对（避免误报不足）
+        expect_arena_top = None if ranks else (job["top"] if args.mode == "arena" else None)
+        expect_qc_top = None if ranks else (job["top"] if args.mode == "paiwei" else None)
+        _parse_and_report(pcap, ports, getattr(args, 'raw_dir', None),
+                          expect_arena_top=expect_arena_top,
+                          expect_qc_top=expect_qc_top, job=job)
     return 0
 
 
@@ -211,6 +324,8 @@ def main(argv=None):
                       help="竞技场：经典/传奇")
     auto.add_argument("--zone", type=int, default=None, help="竞技场战区序号 1~3")
     auto.add_argument("--top", type=int, default=None, help="扫前多少名（默认 50/100）")
+    auto.add_argument("--ranks", default=None,
+                      help="只点指定名次（补漏用），例如 --ranks 3,7,12")
     auto.add_argument("--out", default="capture/")
     auto.add_argument("--ports", default="8000,8001")
     auto.add_argument("--parse", action="store_true")
