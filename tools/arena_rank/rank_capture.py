@@ -157,6 +157,57 @@ def write_result(path, result):
     return path
 
 
+def apply_click_plan_ranks(result, mode, ranks=None):
+    """没有排行榜响应时按点击顺序还原名次（口径与 `mem_sweep._apply_ranks` 一致）。
+
+    背景（2026-10-18 实机）：客户端在某次会话里已经打开过「详细榜单」时会走内存缓存，
+    不再向服务器请求 `16_24_O`；于是抓包只有守阵（`16_24_F`）没有榜单。此时守阵的到达
+    顺序就是点击顺序，可以还原名次，避免试点数据完全不可用。
+
+    - 只在对应 section **没有** rank_lists 时启用（有真实榜单就不覆盖）；
+    - 守阵按点击顺序编号；`rank_source = "click_plan"`；
+    - 再合成一条 `synthetic` 榜单，让覆盖统计/页面能按名次显示；
+    返回 (是否补了名次, 中文警告或 None)。
+    """
+    section = result["arena"] if mode == "arena" else result["qc"]
+    if section.get("rank_lists"):
+        return False, None
+    defends = [item for item in (section.get("defends") or []) if isinstance(item, dict)]
+    if not defends:
+        return False, None
+    expected = [int(rank) for rank in (ranks or [])]
+    if not expected:
+        expected = list(range(1, len(defends) + 1))
+    entries = []
+    linked = 0
+    for index, defend in enumerate(defends):
+        if defend.get("rank") is not None:
+            continue
+        rank = expected[index] if index < len(expected) else index + 1
+        defend["rank"] = int(rank)
+        defend["rank_source"] = "click_plan"
+        linked += 1
+        if defend.get("name"):
+            entries.append({"rank": int(rank), "username": defend["name"], "synthetic": True})
+    if not entries:
+        return False, None
+    entries.sort(key=lambda entry: entry["rank"])
+    job = result.get("job") or {}
+    section["rank_lists"].append({
+        "order": -1,
+        "cmd": "由点击顺序还原（未收到排行榜响应）",
+        "path": [],
+        "entries": entries,
+        "meta": {"synthetic_from_plan": True, "mode": mode,
+                 "field": job.get("field"), "zone": job.get("zone")},
+    })
+    warning = ("没有收到排行榜响应（客户端缓存时可能不再请求 16_24_O/16_6_10）："
+               "已按点击顺序还原 %d 条守阵名次（rank_source=click_plan）；"
+               "要拿到真实榜单请重启游戏（全新客户端会话）后再跑。" % linked)
+    result.setdefault("warnings", []).append(warning)
+    return True, warning
+
+
 def do_check():
     print("== 环境检查 ==")
     print("仓库根目录：%s" % ROOT)
@@ -213,10 +264,12 @@ def _write_json(path, data):
 
 
 def _parse_and_report(pcap, ports, raw_dir=None, expect_arena_top=None, expect_qc_top=None,
-                      job=None):
+                      job=None, mode=None, ranks=None):
     messages, warnings, incomplete = parse.decode_pcap(pcap, ports)
     result = build_result(messages, pcap, ports, incomplete=incomplete,
                           warnings=warnings, job=job)
+    if mode:
+        apply_click_plan_ranks(result, mode, ranks)
     out = analysis_path(pcap)
     write_result(out, result)
     if raw_dir:
@@ -279,7 +332,8 @@ def do_auto(args):
         expect_qc_top = None if ranks else (job["top"] if args.mode == "paiwei" else None)
         _parse_and_report(pcap, ports, getattr(args, 'raw_dir', None),
                           expect_arena_top=expect_arena_top,
-                          expect_qc_top=expect_qc_top, job=job)
+                          expect_qc_top=expect_qc_top, job=job,
+                          mode=args.mode, ranks=ranks)
     return 0
 
 

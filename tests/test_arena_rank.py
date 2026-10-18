@@ -1049,3 +1049,79 @@ def test_fill_missing_main_writes_all_tasks_and_merged(tmp_path, monkeypatch):
     assert zone1["defends"]["u2"]["rank"] == 2
     assert merged["paiwei"]["paiwei"]["top"] == 100
     assert merged["paiwei"]["paiwei"]["defends"] == {}
+
+
+# ---------------------------------------------------------------- 没有排行榜响应时按点击顺序还原名次
+
+def test_apply_click_plan_ranks_rebuilds_ranks_and_synthetic_list():
+    """客户端缓存时抓不到 16_24_O：守阵按点击顺序编号，并合成榜单让覆盖统计可用。"""
+    from arena_rank import rank_capture
+
+    result = {"job": {"mode": "arena", "field": "classic", "zone": 1, "top": 5},
+              "warnings": [],
+              "arena": {"rank_lists": [], "defends": [
+                  {"order": 10, "cmd": "16_24_F", "name": "u1", "rank": None},
+                  {"order": 11, "cmd": "16_24_F", "name": "u2", "rank": None},
+                  {"order": 12, "cmd": "16_24_F", "name": "u3", "rank": None}]},
+              "qc": {"rank_lists": [], "defends": []}}
+    changed, warning = rank_capture.apply_click_plan_ranks(result, "arena")
+    assert changed is True and "点击顺序" in warning
+    assert [item["rank"] for item in result["arena"]["defends"]] == [1, 2, 3]
+    assert all(item["rank_source"] == "click_plan" for item in result["arena"]["defends"])
+    lists = result["arena"]["rank_lists"]
+    assert len(lists) == 1 and lists[0]["meta"]["synthetic_from_plan"] is True
+    assert [entry["rank"] for entry in lists[0]["entries"]] == [1, 2, 3]
+    assert [entry["username"] for entry in lists[0]["entries"]] == ["u1", "u2", "u3"]
+    assert any("16_24_O" in text for text in result["warnings"])
+
+
+def test_apply_click_plan_ranks_respects_given_ranks_and_real_list():
+    from arena_rank import rank_capture
+
+    result = {"job": {"mode": "paiwei", "top": 8}, "warnings": [],
+              "arena": {"rank_lists": [], "defends": []},
+              "qc": {"rank_lists": [], "defends": [{"name": "q3"}, {"name": "q8"}]}}
+    assert rank_capture.apply_click_plan_ranks(result, "paiwei", [3, 8])[0] is True
+    assert [item["rank"] for item in result["qc"]["defends"]] == [3, 8]
+
+    # 有真实榜单时不覆盖（名次/rank_source 保持解析结果）
+    real = {"job": {}, "warnings": [],
+            "arena": {"rank_lists": [{"entries": [{"rank": 1, "username": "u1"}]}],
+                      "defends": [{"name": "u1"}]},
+            "qc": {"rank_lists": [], "defends": []}}
+    assert rank_capture.apply_click_plan_ranks(real, "arena")[0] is False
+    assert real["arena"]["defends"][0].get("rank") is None
+    assert len(real["arena"]["rank_lists"]) == 1
+
+
+def test_parse_and_report_applies_click_plan_when_no_rank_list(tmp_path, monkeypatch):
+    from arena_rank import parse, rank_capture
+
+    messages = [{"_cmd": "16_24_F", "p": {"uid": index, "n": "u%d" % index,
+                                          "cf": {"ps": "1"}, "cl": [{"id": index}]}}
+                for index in (1, 2)]
+    monkeypatch.setattr(parse, "decode_pcap", lambda path, ports: (messages, [], False))
+    pcap = os.path.join(str(tmp_path), "roster-x.pcapng")
+    with open(pcap, "wb") as stream:
+        stream.write(b"x")
+    job = {"mode": "arena", "field": "classic", "zone": 1, "top": 2}
+    out = rank_capture._parse_and_report(pcap, [8000], job=job, mode="arena")
+    with open(out, "r", encoding="utf-8") as stream:
+        data = json.load(stream)
+    assert [item["rank"] for item in data["arena"]["defends"]] == [1, 2]
+    assert data["arena"]["rank_lists"][0]["meta"]["synthetic_from_plan"] is True
+    assert data["job"]["zone"] == 1
+
+
+def test_arena_close_coordinates_calibrated():
+    """2026-10-18 实机校准的关闭/离开坐标（防止回退成打不到的 879,69 旧值）。"""
+    from arena_rank import sweep, ui
+
+    assert ui.ARENA_DETAIL_CLOSE == (872, 30)
+    assert ui.ARENA_RANK_CLOSE == (915, 39)
+    assert ui.ARENA_LEAVE == (912, 42)
+    buttons = dict(sweep.STATE_CLOSE_BUTTONS)
+    assert buttons["arena_detail"] == (872, 30)
+    assert buttons["arena_more"] == (872, 30)
+    assert buttons["arena_rank"] == (915, 39)
+    assert buttons["arena"] == (912, 42)

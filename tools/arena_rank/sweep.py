@@ -287,7 +287,9 @@ def _do_click_step(clicker, hwnd, step, log):
     expect = step.get("expect")
     retry = bool(step.get("retry"))
     retry_mode = step.get("retry_mode", "offsets")
-    attempts = 10 if (expect and retry) else 1
+    # 关闭类按钮（retry_mode="wait"）失败后多等再试；10 次会把一次失败拖成 40 秒以上，
+    # 减到 5 次（仍覆盖动画慢的情况），整体失败时更快给出告警。
+    attempts = (5 if retry_mode == "wait" else 10) if (expect and retry) else 1
     last_elapsed = 0.0
     for attempt in range(attempts):
         if attempt == 0:
@@ -374,9 +376,9 @@ STATE_CLOSE_BUTTONS = (
     ("player_info", (930, 25)),
     ("arena_defend", (764, 60)),
     ("paiwei_defend", (901, 47)),
-    ("arena_detail", (888, 23)),
-    ("arena_more", (888, 23)),
-    ("arena_rank", (916, 39)),
+    ("arena_detail", (872, 30)),
+    ("arena_more", (872, 30)),
+    ("arena_rank", (915, 39)),
     ("paiwei_rank", (940, 40)),
     ("paiwei_main", (940, 32)),
     ("arena", (912, 42)),

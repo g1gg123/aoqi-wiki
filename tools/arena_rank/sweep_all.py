@@ -26,10 +26,11 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 try:
-    from arena_rank import capture, parse, sweep, ui, win32
+    from arena_rank import capture, parse, rank_capture, sweep, ui, win32
 except ImportError:  # 直接运行脚本
     import capture  # type: ignore
     import parse  # type: ignore
+    import rank_capture  # type: ignore
     import sweep  # type: ignore
     import ui  # type: ignore
     import win32  # type: ignore
@@ -79,6 +80,8 @@ def run_one(job, out_dir, ports, raw_dir=None):
         result["ports"] = ports
         result["incomplete"] = incomplete
         result["warnings"].extend(warnings)
+        # 客户端缓存时可能不返回 16_24_O/16_6_10：按点击顺序还原名次（有榜单则不动）
+        rank_capture.apply_click_plan_ranks(result, job["mode"])
         data_json = os.path.splitext(pcap)[0] + "-rank-data.json"
         with open(data_json, "w", encoding="utf-8") as stream:
             json.dump(result, stream, ensure_ascii=False, indent=1, default=str)
