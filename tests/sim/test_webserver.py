@@ -487,3 +487,147 @@ def test_formation_names_includes_skins_and_links():
                           "7573": {"orgName": "[灵初]神使"}}}
     formation = {"ps": [{"p": 0, "r": 7095}, {"p": 3, "r": 6982, "ar": 2, "a": {"p": 3, "r": 7573}}, {"p": 4, "r": 1}]}
     assert _formation_names(src, formation) == {"7095": "[皮肤]某皮肤", "6982": "[灵初]本体", "7573": "[灵初]神使"}
+
+# ---------------------------------------------------------------- 排行榜守阵（#/arena 与 PVP 来源）
+
+def arena_capture(tmp_path):
+    """在 <tmp>/capture 写两份采集：经典战区 1（榜单+守阵）与排位赛（守阵可作 PVP 敌方）。"""
+    from tests.sim.test_arena_data import arena_entry, arena_rank_data, defend, qc_rank_data, write_json
+    from tests.sim.test_lineup import raw
+
+    directory = os.path.join(str(tmp_path), "capture")
+    write_json(os.path.join(directory, "roster-classic-zone1-rank-data.json"), arena_rank_data(
+        job={"name": "竞技场-经典-战区1", "mode": "arena", "field": "classic", "zone": 1, "top": 2},
+        ranks=[arena_entry(1, "甲"), arena_entry(2, "乙")],
+        defends=[defend("甲", 101, rank=1, rank_source="rank_list")]))
+    pvp_defend = {"order": 1, "cmd": "16_6_2", "name": "合成对手", "uid": 77, "rank": 1,
+                  "rank_source": "rank_list", "speed": 1200, "power": 1000,
+                  "formation": {"ps": "11#0#0#0#0#0#0#0#0", "hs": 0, "pcs": 0, "tsd": "",
+                                "addpi": 3, "zdl": 1000},
+                  "pets": [raw(11)], "raw": {}}
+    write_json(os.path.join(directory, "roster-paiwei-rank-data.json"), qc_rank_data(
+        job={"name": "排位赛-传说榜", "mode": "paiwei", "top": 3},
+        ranks=[{"rank": 1, "username": "合成对手"}],
+        defends=[pvp_defend]))
+    return directory
+
+
+def arena_sim_server(tmp_path):
+    """带真实 PVP 桩资源 + 注入预设/插件 + 背包的模拟服务（右阵走排行榜守阵）。"""
+    from aoqi_sim.webserver import SimContext
+    from tests.sim.test_fifth_review_pvp import plugins as pvp_plugins
+    from tests.sim.test_fifth_review_pvp import presets as pvp_presets
+    from tests.sim.test_fifth_review_pvp import pvp_src
+    from tests.sim.test_inputs import ROSTER
+    from tests.sim.test_webdata import write_json as write_json_file
+
+    root = os.path.join(str(tmp_path), "output")
+    os.makedirs(root, exist_ok=True)
+    write_json_file(os.path.join(root, "roster.json"), ROSTER)
+    ctx = SimContext(str(tmp_path), str(tmp_path / "cache"), 8001, loader=lambda: (pvp_src(), {}))
+    ctx._presets = pvp_presets()
+    ctx._plugins = pvp_plugins()
+    srv = make_server(root, 0, WEB_DIR, str(tmp_path), sim=ctx)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, "http://127.0.0.1:%d" % srv.server_address[1]
+
+
+def test_arena_index_task_defend_endpoints(tmp_path):
+    arena_capture(tmp_path)
+    srv, base = arena_sim_server(tmp_path)
+    try:
+        status, ctype, body = get(base + "/api/arena/index")
+        data = json.loads(body)
+        assert status == 200 and ctype.startswith("application/json")
+        assert data["capture_dir"].replace("\\", "/").endswith("/capture")
+        names = [item["name"] for item in data["files"]]
+        assert "capture/roster-classic-zone1-rank-data.json" in names
+        assert all(item["format"] == "rank-data" for item in data["files"])
+        assert len(data["tasks"]) == 7
+        tasks = dict((item["key"], item) for item in data["tasks"])
+        assert tasks["classic-zone1"]["rank_count"] == 2
+        assert tasks["classic-zone1"]["defend_count"] == 1
+        assert tasks["classic-zone1"]["top"] == 2
+        assert tasks["classic-zone1"]["coverage"]["missing"] == [2]
+        assert tasks["paiwei"]["defend_count"] == 1
+        assert isinstance(data["warnings"], list)
+
+        status, _, body = get(base + "/api/arena/task?task=classic-zone1")
+        task = json.loads(body)
+        assert status == 200 and len(task["ranks"]) == 2 and len(task["defends"]) == 1
+        assert task["ranks"][0]["rank"] == 1 and task["defends"][0]["name"] == "甲"
+
+        status, _, body = get(base + "/api/arena/defend?task=classic-zone1&uid=101")
+        detail = json.loads(body)
+        assert status == 200 and detail["name"] == "甲" and detail["rank"] == 1
+        assert detail["code"].startswith("AQ") and len(detail["formation"]["ps"]) == 5
+        assert len(detail["pets"]) == 5 and detail["extra"]["affix"] == 6
+        assert detail["file"].endswith("roster-classic-zone1-rank-data.json")
+
+        status, _, _ = get(base + "/api/arena/defend?task=classic-zone1&name=" +
+                           urllib.parse.quote("甲"))
+        assert status == 200
+        status, _, body = get(base + "/api/arena/defend?task=classic-zone1&uid=999")
+        assert status == 404 and "名次" in json.loads(body)["error"]
+        # 参数非法 400 / 文件找不到 404 / 任务未知 400
+        assert get(base + "/api/arena/task?task=nope")[0] == 400
+        assert get(base + "/api/arena/defend?task=nope&uid=1")[0] == 400
+        assert get(base + "/api/arena/task?task=classic-zone1&file=../x.json")[0] == 400
+        assert get(base + "/api/arena/task?task=classic-zone1&file=" +
+                   urllib.parse.quote("capture/不存在.json"))[0] == 404
+        # 单文件模式：该文件里没有排位赛任务 → 404
+        status, _, body = get(base + "/api/arena/task?task=classic-zone1&file=" +
+                              urllib.parse.quote("capture/roster-classic-zone1-rank-data.json"))
+        assert status == 200 and json.loads(body)["defends"][0]["name"] == "甲"
+        assert get(base + "/api/arena/task?task=paiwei&file=" +
+                   urllib.parse.quote("capture/roster-classic-zone1-rank-data.json"))[0] == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _pvp_left():
+    """PVP 我方：CODE 解出的阵型 + pvp.code（与前端 store 的同步口径一致）。"""
+    from aoqi_client.formation_code import decode
+    from tests.sim.test_inputs import CODE
+    from tests.sim.test_lineup import side
+
+    decoded = decode(CODE)
+    left = side(decoded.get("ps") or [], sc=decoded.get("sc") or {})
+    left["pvp"] = {"code": CODE, "instance_choice": {}}
+    return left
+
+
+def test_arena_pvp_simulate_and_preview(tmp_path):
+    arena_capture(tmp_path)
+    srv, base = arena_sim_server(tmp_path)
+    try:
+        body = {"scene": "排位赛", "left": _pvp_left(),
+                "right": {"pvp": {"arena": {"task": "paiwei", "uid": 77}}},
+                "n": 1, "seed": 7}
+        status, data = post(base + "/api/simulate", body)
+        assert status == 200, data
+        enemy_units = [unit for unit in data["units"] if unit.get("team") == 1]
+        assert {unit["uid"] for unit in enemy_units} == {"1:11"}
+        assert data["enemy_formation"]["ps"] == [{"p": 0, "r": 6982}]
+        assert data["summary"]["wins"] is not None
+
+        # 右阵预览：GET 查询串走同一套解析
+        url = (base + "/api/unit-preview?scene=" + urllib.parse.quote("排位赛") +
+               "&team=1&race_id=6982&slot=0&arena_task=paiwei&arena_uid=77")
+        status, _, preview_body = get(url)
+        preview = json.loads(preview_body)
+        assert status == 200 and preview["panel_source"] == "对手抓包"
+
+        # 校验：任务未知 400、玩家没有守阵 404、两种来源都没有 400
+        status, data = post(base + "/api/simulate",
+                            dict(body, right={"pvp": {"arena": {"task": "nope", "uid": 77}}}))
+        assert status == 400 and "任务" in data["error"]
+        status, data = post(base + "/api/simulate",
+                            dict(body, right={"pvp": {"arena": {"task": "paiwei", "uid": 999}}}))
+        assert status == 404 and "名次" in data["error"]
+        status, data = post(base + "/api/simulate", dict(body, right={"pvp": {}}))
+        assert status == 400 and ("排行榜守阵" in data["error"] or "抓包" in data["error"])
+    finally:
+        srv.shutdown()
+        srv.server_close()

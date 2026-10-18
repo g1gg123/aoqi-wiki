@@ -26,6 +26,7 @@ from aoqi_client.panel import PanelError, template_key
 from aoqi_client.pcap import PcapError
 from aoqi_client.summon import base_race
 
+from . import arena as arena_mod
 from . import trial_replay, webdata
 from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
                      lineup_from_opponent, trial_input)
@@ -1367,7 +1368,8 @@ def _preview_opponent_unit(sim, src, race_id, explicit_uid, payload, plugins, qu
     # 要指定具体单位用 `instance_id`（与左阵同一参数名）。
     opponent = _opponent_of(sim, payload, query)
     if opponent is None:
-        return None, {}, {}, ["右阵预览需要对手抓包：请带 ?pcap=<文件名>&uid=<对手UID>（先从抓包导入对手）"]
+        return None, {}, {}, ["右阵预览需要对手抓包或排行榜守阵：请带 ?pcap=<文件名>&uid=<对手UID>，"
+                              "或 ?arena_task=<任务>&arena_uid=<对手UID>（先从抓包/排行榜导入敌方）"]
     _formation, units, progressions, _extra, warnings = lineup_mod.lineup_from_opponent(src, opponent)
     from .inputs import hero_entry
     lineup_mod.fill_initial(src, units, hero_entry(src, _extra.get("hero_skill")) if _extra.get("hero_skill") else None)
@@ -1425,26 +1427,42 @@ def _preview_pvp_unit(sim, src, race_id, base_race_id, explicit, key, item, team
 
 
 def _opponent_of(sim, payload, query=None):
-    """从预览请求里取出对手消息（与 `/api/simulate` 同一个 `_opponent_messages` 口径）。
+    """从预览请求里取出对手消息（与 `/api/simulate` 同一个 `_resolve_opponent` 口径）。
 
-    右阵预览是 GET，所以对手参数既可以从请求体的 `right.pvp` 取，也可以从查询串
-    （`pcap`/`uid`/`port`）取——前端右阵卡片走后者。
+    右阵预览是 GET，所以对手参数既可以从请求体的 `right.pvp` 取，也可以从查询串取：
+    抓包是 `pcap`/`uid`/`port`；排行榜守阵是 `arena_task`/`arena_uid`/`arena_name`/`arena_file`。
+    没有任何来源时返回 None（调用方给「右阵预览需要……」的中文原因）。
     """
-    pcap = uid = port = None
     right = payload.get("right") if isinstance(payload, dict) else None
     right_pvp = (right or {}).get("pvp") if isinstance(right, dict) else None
-    if isinstance(right_pvp, dict):
-        pcap, uid, port = right_pvp.get("pcap"), right_pvp.get("uid"), right_pvp.get("port")
-    if not isinstance(pcap, str) or not pcap:
-        pcap = _first(query or {}, "pcap")
-    if isinstance(uid, bool) or not isinstance(uid, int):
-        uid = _int_arg(query or {}, "uid", "uid")
-    if port is None:
-        port = _int_arg(query or {}, "port", "port")
-    if not isinstance(pcap, str) or not pcap or isinstance(uid, bool) or not isinstance(uid, int):
+    ref = dict(right_pvp) if isinstance(right_pvp, dict) else {}
+    query = query or {}
+    arena_ref = {}
+    for key, target in (("arena_task", "task"), ("arena_file", "file"),
+                        ("arena_uid", "uid"), ("arena_name", "name")):
+        value = _first(query, key)
+        if value not in (None, ""):
+            arena_ref[target] = value
+    if arena_ref:
+        ref["arena"] = arena_ref
+    if not (isinstance(ref.get("pcap"), str) and ref.get("pcap")):
+        pcap = _first(query, "pcap")
+        if pcap not in (None, ""):
+            ref["pcap"] = pcap
+    if ref.get("uid") is None:
+        uid = _first(query, "uid")
+        if uid not in (None, ""):
+            ref["uid"] = _int_arg(query, "uid", "uid")
+    if ref.get("port") is None:
+        port = _first(query, "port")
+        if port not in (None, ""):
+            ref["port"] = _int_arg(query, "port", "port")
+    has_arena = isinstance(ref.get("arena"), dict) and bool(ref["arena"])
+    has_pcap = isinstance(ref.get("pcap"), str) and bool(ref["pcap"])
+    uid_ok = isinstance(ref.get("uid"), int) and not isinstance(ref.get("uid"), bool)
+    if not has_arena and not (has_pcap and uid_ok):
         return None
-    found = _opponent_messages(sim, pcap, port)
-    return found.get(uid)
+    return _resolve_opponent(sim, ref)
 
 
 def _draft_quota(src, race_id, base_codes, item, cfg):
@@ -1909,6 +1927,127 @@ def _opponents(sim, name, port):
     return {"opponents": out}
 
 
+# ---------------------------------------------------------------- 排行榜守阵（#/arena）
+
+def _arena_capture_dir(sim):
+    """排行榜守阵数据目录：与 /api/captures 同一口径（<程序目录>/capture/）。"""
+    if sim is None:
+        raise SimUnavailable("服务未启用模拟功能")
+    return os.path.join(sim.capture_dir, "capture")
+
+
+def _arena_data(sim, name=None):
+    """读 captrue/ 下的采集文件并合并；name 为空 = 合并全部。"""
+    directory = _arena_capture_dir(sim)
+    try:
+        return arena_mod.load(directory, name)
+    except arena_mod.ArenaPathError as e:
+        raise WebDataError(str(e))
+    except KeyError as e:
+        raise NotFound("找不到采集文件：%s" % (e.args[0] if e.args else name))
+
+
+def _arena_index(sim):
+    """GET /api/arena/index：文件清单 + 7 个任务摘要 + 警告。"""
+    directory = _arena_capture_dir(sim)
+    data = _arena_data(sim)
+    return {"capture_dir": os.path.abspath(directory),
+            "files": data["files"],
+            "tasks": [arena_mod.task_summary(data, key) for key in arena_mod.TASK_KEYS],
+            "warnings": data["warnings"]}
+
+
+def _arena_task(sim, task, file=None):
+    """GET /api/arena/task：某任务的榜单与守阵摘要（defends 不带原始记录）。"""
+    if not isinstance(task, str) or not task:
+        raise WebDataError("缺少任务参数 task（7 个任务之一：%s）" % "、".join(arena_mod.TASK_KEYS))
+    if task not in arena_mod.TASK_BY_KEY:
+        raise WebDataError("未知任务：%s（可用：%s）" % (task, "、".join(arena_mod.TASK_KEYS)))
+    data = _arena_data(sim, file)
+    item = next(entry for entry in data["tasks"] if entry["key"] == task)
+    if file is not None and not item["sources"]:
+        raise NotFound("该文件没有任务「%s」的采集数据" % arena_mod.task_spec(task)["name"])
+    view = arena_mod.task_view(data, task)
+    view["warnings"] = data["warnings"]
+    return view
+
+
+def _arena_uid(value, label="uid"):
+    """arena 的 uid 参数（查询串是字符串）：缺省 None，非法报中文 400。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        raise WebDataError("%s 应为整数：%s" % (label, value))
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        raise WebDataError("%s 应为整数：%s" % (label, value))
+
+
+def _arena_defend(sim, task, uid=None, name=None, file=None):
+    """GET /api/arena/defend：单条守阵详情（阵型/名字/代码/精灵表）。"""
+    if not isinstance(task, str) or not task:
+        raise WebDataError("缺少任务参数 task（7 个任务之一：%s）" % "、".join(arena_mod.TASK_KEYS))
+    if task not in arena_mod.TASK_BY_KEY:
+        raise WebDataError("未知任务：%s（可用：%s）" % (task, "、".join(arena_mod.TASK_KEYS)))
+    uid_value = _arena_uid(uid)
+    player_name = name if isinstance(name, str) and name else None
+    if uid_value is None and player_name is None:
+        raise WebDataError("需要 uid 或玩家名 name")
+    data = _arena_data(sim, file)
+    detail = arena_mod.detail(data, task, uid=uid_value, name=player_name)
+    if detail is None:
+        summary = arena_mod.task_summary(data, task)
+        raise NotFound("该名次还没有抓到守阵（%s）" % arena_mod.missing_ranks_text(summary["coverage"]))
+    return detail
+
+
+def _arena_opponent(sim, ref):
+    """right.pvp.arena → opponents.py 同构的对手消息。"""
+    if not isinstance(ref, dict):
+        raise WebDataError("right.pvp.arena 应为对象")
+    task = ref.get("task")
+    if not isinstance(task, str) or task not in arena_mod.TASK_BY_KEY:
+        raise WebDataError("右阵排行榜守阵的 task 应为 7 个任务之一：%s"
+                           % "、".join(arena_mod.TASK_KEYS))
+    file = ref.get("file")
+    if file is not None and not isinstance(file, str):
+        raise WebDataError("right.pvp.arena.file 应为字符串")
+    uid = _arena_uid(ref.get("uid"), "right.pvp.arena.uid")
+    player_name = ref.get("name") if isinstance(ref.get("name"), str) and ref.get("name") else None
+    if uid is None and player_name is None:
+        raise WebDataError("right.pvp.arena 需要 uid 或玩家名 name")
+    data = _arena_data(sim, file)
+    item = arena_mod.defend(data, task, uid=uid, name=player_name)
+    if item is None:
+        summary = arena_mod.task_summary(data, task)
+        raise NotFound("排行榜守阵里没有该玩家的守阵（%s）；%s"
+                       % (player_name or uid, arena_mod.missing_ranks_text(summary["coverage"])))
+    return arena_mod.opponent_of(item)
+
+
+def _resolve_opponent(sim, pvp):
+    """right.pvp → 对手消息：排行榜守阵（arena）优先于抓包（pcap），两者都没有时报 400。"""
+    if not isinstance(pvp, dict):
+        pvp = {}
+    arena_ref = pvp.get("arena")
+    if arena_ref is not None:
+        if not isinstance(arena_ref, dict):
+            raise WebDataError("right.pvp.arena 应为对象")
+        return _arena_opponent(sim, arena_ref)
+    pcap = pvp.get("pcap")
+    if isinstance(pcap, str) and pcap:
+        uid = pvp.get("uid")
+        if isinstance(uid, bool) or not isinstance(uid, int):
+            raise WebDataError("PVP 敌方需要对手 UID right.pvp.uid")
+        found = _opponent_messages(sim, pcap, pvp.get("port"))
+        opponent = found.get(uid)
+        if opponent is None:
+            raise NotFound("抓包中没有该对手：%s" % uid)
+        return opponent
+    raise WebDataError("PVP 敌方需要抓包或排行榜守阵来源（right.pvp.pcap 或 right.pvp.arena）")
+
+
 def _formation_names(src, formation):
     """阵容里各 raceId 的图鉴名称（对手常用皮肤记录，前端的灵初图鉴里查不到）。"""
     dictionary = src.get("dictionary") or {}
@@ -2006,10 +2145,10 @@ def _simulate(sim, root, body):
 
 
 def _pvp_simulate(sim, body, scene_name, plugins):
-    """PVP：left.pvp = {code, instance_choice?}、right.pvp = {pcap, uid, port?}。
+    """PVP：left.pvp = {code, instance_choice?}、right.pvp = {arena:{...}} 或 {pcap, uid, port?}。
 
     P01：左阵的阵型加成、场景插件增删与单位 extras 一并传进 `pvp_input`（不传时行为与以前一致）；
-    右阵仍沿用抓包导入的加成，我方修改不影响敌方。校验在调用前完成，非法请求不会建运行目录。
+    右阵仍沿用抓包/排行榜守阵导入的加成，我方修改不影响敌方。校验在调用前完成，非法请求不会建运行目录。
     """
     from .lineup import pvp_input
     left, right = body.get("left"), body.get("right")
@@ -2021,17 +2160,8 @@ def _pvp_simulate(sim, body, scene_name, plugins):
     code = left_pvp.get("code")
     if not isinstance(code, str) or not code.strip():
         raise WebDataError("PVP 我方需要阵型代码 left.pvp.code")
-    pcap = right_pvp.get("pcap")
-    if not isinstance(pcap, str) or not pcap:
-        raise WebDataError("PVP 敌方需要抓包文件名 right.pvp.pcap")
-    uid = right_pvp.get("uid")
-    if isinstance(uid, bool) or not isinstance(uid, int):
-        raise WebDataError("PVP 敌方需要对手 UID right.pvp.uid")
+    opponent = _resolve_opponent(sim, right_pvp)      # arena 优先，其次 pcap；都没有时中文 400
     roster = _roster_file(sim)
-    found = _opponent_messages(sim, pcap, right_pvp.get("port"))
-    opponent = found.get(uid)
-    if opponent is None:
-        raise NotFound("抓包中没有该对手：%s" % uid)
     wanted = {"left_spec": left}
     kwargs = _supported_kwargs(pvp_input, wanted)
     if "left_spec" not in kwargs:
@@ -2855,6 +2985,13 @@ def make_handler(root, web_dir, program_dir, sim=None):
         if path == "/api/opponents":
             port = query.get("port")
             return _opponents(need_sim(), param(query, "pcap"), port[0] if port else None)
+        if path == "/api/arena/index":
+            return _arena_index(need_sim())
+        if path == "/api/arena/task":
+            return _arena_task(need_sim(), _first(flat, "task"), _first(flat, "file"))
+        if path == "/api/arena/defend":
+            return _arena_defend(need_sim(), _first(flat, "task"), _first(flat, "uid"),
+                                 _first(flat, "name"), _first(flat, "file"))
         if path == "/api/sim-battle":
             return _sim_battle(sim, root, param(query, "run"), param(query, "i"))
         if path == "/api/sim-runs":
