@@ -1,8 +1,9 @@
 // 排行榜守阵页面纯函数自检（Node）：node web/js/arena/data.selftest.mjs
 // 断言的是页面依赖的行为（棋盘、覆盖率、榜单行、载入模拟器敌方），不测 DOM。
 import {
-  DISPLAY_SLOTS, arenaSide, boardCells, collectTime, coverageShort, coverageText, downloadName,
-  extraLines, formatTime, nameOf, pvpLabel, rankRows, roleOf, sourceOptions,
+  DISPLAY_SLOTS, affixLabel, arenaSide, boardCells, collectTime, configLines, coverageShort, coverageText,
+  downloadName, equipmentRows, extraLines, formatTime, nameOf, nameWithBase, panelRows, pvpLabel, rankRows,
+  ratio, roleOf, skillLabel, skillRows, sourceOptions, unknownText,
 } from "./data.js";
 
 let passed = 0;
@@ -112,6 +113,109 @@ eq("右阵标签", [side.pvp.label.player, side.pvp.label.rank, side.pvp.label.t
   ["甲", 1, "经典·战区1（希望）"]);
 eq("下载文件名", downloadName(defTask, detail), "arena-classic-zone1-rank1-甲.json");
 eq("无名次下载文件名", downloadName(defTask, { rank: null, name: "乙" }), "arena-classic-zone1-unranked-乙.json");
+
+// ---- 官方配置（/api/arena/defend-config 的纯函数）
+const localAffixes = ["无加成", "超物攻 +5%", "超魔攻 +5%", "双防 +10%", "暴击率 +15%", "防暴率 +20%",
+  "命中率 +20%、抵抗之力 +20", "闪避率 +20%、强化之力 +50", "破击率 +20%", "格挡率 +20%"];
+eq("官方阵型加成文字", affixLabel({ affix: 6 }, { affix: { id: 6, desc: "命中率+20%，抵抗之力+20" } }, localAffixes),
+  "命中率+20%，抵抗之力+20（第 6 档）");
+eq("没有官方文字时用本地表", affixLabel({ affix: 6 }, { affix: { id: 6, desc: null } }, localAffixes),
+  "命中率 +20%、抵抗之力 +20（第 6 档，本地表）");
+eq("既没有官方表也没有本地表", affixLabel({ affix: 3 }, { affix: { id: 3, desc: null } }, []), "3 档");
+eq("0 档是无加成", affixLabel({ affix: 0 }, { affix: { id: 0, desc: "无加成" } }, localAffixes), "无加成");
+eq("没有配置时按 extra 的档位", affixLabel({ affix: 2 }, null, localAffixes), "超魔攻 +5%（第 2 档，本地表）");
+
+eq("技能名称与编号", skillLabel({ id: 307605, name: "王血不朽" }, null), "王血不朽（307605）");
+eq("技能没有名称", skillLabel({ id: 307605, name: null }, null), "307605");
+
+eq("比例 0.49", ratio(0.49), "49%");
+eq("比例 2.18", ratio(2.18), "218%");
+eq("比例 0.4", ratio(0.4), "40%");
+eq("比例 1.955", ratio(1.955), "195.5%");
+eq("比例缺失", ratio(null), "未知");
+
+eq("皮肤名与本体名", nameWithBase({ name: "皮肤名", base_name: "本体名", is_skin: true }), "皮肤名 ｜ 本体：本体名");
+eq("本体自己只显示一次", nameWithBase({ name: "本体名", base_name: "本体名", is_skin: false }), "本体名");
+eq("本体名未知", nameWithBase({ name: "皮肤名", base_name: null, is_skin: true }), "皮肤名（本体未知）");
+
+const panel = { 生命: 1234567, 速度: 1563, 超物攻: 100, 超魔攻: 200, 超物防: 300, 超魔防: 400,
+  暴击率: 0.49, 防暴率: 0.38, 命中率: 2.58, 闪避率: 0.72, 破击率: 1.96, 格挡率: 0.38,
+  强化之力: 120, 抵抗之力: 90, 起始气势: 50 };
+const panelText = panelRows(panel);
+eq("面板行数", panelText.length, 15);
+eq("生命用千分位", panelText[0], ["生命", "1,234,567"]);
+eq("暴击率是百分数", panelText[6], ["暴击率", "49%"]);
+eq("强化之力是整数", panelText[12], ["强化之力", "120"]);
+eq("起始气势原样", panelText[14], ["起始气势", "50"]);
+eq("没有面板时不给行", panelRows(null), []);
+
+const equipment = {
+  stargod: [{ name: "诛敌不息", level: 8, effect: "增伤 12%" }, { name: "神圣守护", level: 6, effect: "减伤 18%" }],
+  astrolabe: [{ name: "星迹·核心", base: true, twinkled: false },
+    { name: "闪耀星灵甲", base: false, twinkled: true, effect: "效果甲" },
+    { name: "星灵乙", base: false, twinkled: false, effect: "" }],
+  badge: [{ name: "专属魂", level: 7, kind: "专属", exclusive_active: false },
+    { name: "通用魂", level: 6, kind: "通用", exclusive_active: null }],
+  sacred: { id: 1107, name: "圣兽", star_level: 8, stage_level: 7, effect: "神觉效果" },
+};
+const eqRows = equipmentRows(equipment);
+eq("养成行数", eqRows.length, 4);
+eq("星神名称与等级", [eqRows[0][0], eqRows[0][1]], ["星神", "诛敌不息 Lv8、神圣守护 Lv6"]);
+eq("星神悬停是效果换行拼接", eqRows[0][2], "增伤 12%\n减伤 18%");
+eq("星轮过滤基座且标注闪耀", eqRows[1][1], "闪耀星灵甲（闪耀）、星灵乙");
+eq("元魂未激活标注", eqRows[2][1], "专属魂 Lv7（未激活）、通用魂 Lv6");
+eq("源兽神觉文字", eqRows[3][1], "圣兽 星级 8 / 阶级 7");
+eq("没装备的四项", equipmentRows({ stargod: [], astrolabe: [], badge: [], sacred: null })
+  .map((row) => row[1]), ["未装备", "未装备", "未装备", "无"]);
+eq("源兽名称未知", equipmentRows({ sacred: { id: 1107, name: null } })[3][1], "编号 1107（名称未知）");
+
+const skillData = { normal: { id: 1, name: "普通攻击", desc: "说明<br>一" },
+  super: { id: 2, name: null, desc: "" }, legend: { id: 3, name: "天命技", text: "天命说明" },
+  extras: [{ id: 4, name: "通灵技名", desc: "通灵说明", kind: "通灵技" }] };
+const sRows = skillRows(skillData);
+eq("技能行数", sRows.length, 4);
+eq("普攻去掉标签", sRows[0], ["普攻", "普通攻击（1）", "说明一"]);
+eq("超杀没有名称", sRows[1], ["超杀", "2", ""]);
+eq("天命取 text", sRows[2], ["天命", "天命技（3）", "天命说明"]);
+eq("专属技能按 kind 起头", sRows[3], ["通灵技", "通灵技名（4）", "通灵说明"]);
+eq("没有技能时写未知", skillRows(null), [["技能", "未知", ""]]);
+
+const config = {
+  affix: { id: 6, desc: "命中率+20%，抵抗之力+20" },
+  hero_skill: { id: 307605, name: "王血不朽", desc: "英雄技说明<br>" },
+  psychic_skill: { id: 807566, name: "不灭神火归", desc: "通灵说明" },
+  transform_skills: [
+    { id: 507396, name: "灵初元素极转换技", desc: "元素技<BR>说明", type: 0, type_name: "元素技",
+      targets: [{ instance_id: 1818, slot: 0, name: "问道无生·极", base_name: "极", index: 0, attribute: null }] },
+    { id: 507560, name: "幻元技名", desc: "", type: 2, type_name: "幻元技",
+      targets: [{ instance_id: 1813, slot: 4, name: "皮肤名", base_name: "本体名", index: 1, attribute: "神火" }] },
+  ],
+};
+const lines = configLines({ affix: 6, hero_skill: 307605, psychic_skill: 807566 }, config, localAffixes);
+eq("布阵信息行数", lines.length, 5);
+eq("阵型加成行", lines[0], { label: "阵型加成", value: "命中率+20%，抵抗之力+20（第 6 档）", title: "" });
+eq("英雄技行", [lines[1].label, lines[1].value, lines[1].title], ["英雄技", "王血不朽（307605）", "英雄技说明"]);
+eq("通灵技行", [lines[2].label, lines[2].value, lines[2].title], ["通灵技", "不灭神火归（807566）", "通灵说明"]);
+eq("元素技带目标格与本体名", lines[3].value, "灵初元素极转换技（507396） → 第 1 格 问道无生·极（极）");
+eq("元素技说明去标签", lines[3].title, "元素技说明");
+eq("幻元技带选属性", lines[4].value, "幻元技名（507560） → 第 5 格 皮肤名（本体名）　选：神火");
+eq("没有配置时退回编号", configLines({ affix: 6, hero_skill: 307605 }, null, localAffixes)
+  .map((line) => line.label + "=" + line.value), ["阵型加成=6 档", "英雄技=307605"]);
+eq("元能技目标不在守阵里", configLines({}, { affix: { id: 0, desc: null }, transform_skills: [
+  { id: 9, name: null, desc: "", type: null, type_name: "元能技（类型未知）",
+    targets: [{ instance_id: 9, slot: null, name: null, base_name: null }] }] }, localAffixes)[1].value,
+  "9 → 实例 9（不在守阵里）");
+
+eq("加成档位缺失不显示 null", affixLabel({}, { affix: { id: null, desc: null } }, localAffixes),
+  "未知（守阵记录没有加成档位）");
+eq("元素技没选目标", configLines({}, { affix: { id: 6, desc: "x" }, transform_skills: [
+  { id: 507616, name: "王瑞元素技", desc: "", type: 0, type_name: "元素技", targets: [] }] }, localAffixes)[1].value,
+  "王瑞元素技（507616）（守阵里没有选目标）");
+eq("专属元魂没有等级不写 Lv?", equipmentRows({ stargod: [], astrolabe: [], sacred: null,
+  badge: [{ name: "专属魂", level: null, kind: "专属", exclusive_active: true }] })[2][1], "专属魂");
+
+eq("未知字段文案", unknownText({ affix: "表不可用", panel: "编码不完整" }), ["affix：表不可用", "panel：编码不完整"]);
+eq("没有未知字段时代码不显示", unknownText(null), []);
 
 const total = passed + failures.length;
 if (failures.length) {

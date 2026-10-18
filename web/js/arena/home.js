@@ -1,12 +1,15 @@
 // 排行榜守阵页（#/arena）：按战区浏览榜单与守阵，载入试用模拟器作为敌方阵容。
-// 不加载官方资源（不调 catalog/buildIndex）：棋盘与详情只用后端给的轻量阵型与记录里的名字。
+// 详情**本身不加载官方资源**（不调 catalog/buildIndex）：棋盘与精灵表先用后端给的轻量阵型与记录里的名字渲染；
+// 官方加成文字 / 技能名称 / 逐只配置另由 `/api/arena/defend-config` 按需返回，拿不到就退回只显示编号。
 import { api } from "../api.js";
 import { el, fill, fmt, shortName, showError } from "../util.js";
+import { AFFIXES } from "../sim/consts.js";
 import { normalizeSide } from "../sim/side.js";
 import { setSide, setState } from "../sim/store.js";
 import {
-  arenaSide, boardCells, collectTime, coverageShort, coverageText, downloadName, extraLines,
-  formatTime, rankRows, roleOf, sourceOptions,
+  arenaSide, boardCells, collectTime, configLines, coverageShort, coverageText, downloadName,
+  equipmentRows, formatTime, nameWithBase, panelRows, rankRows, roleOf, skillRows, sourceOptions,
+  unknownText,
 } from "./data.js";
 
 function warnBox(warnings, limit) {
@@ -26,28 +29,98 @@ function emptyGuide() {
     el("div", { class: "muted" }, "内存采集（pilot_run_mem.cmd）只作应急；完整数据必须用管理员抓包。"));
 }
 
-function boardNode(detail) {
-  const cells = boardCells(detail.formation, detail.names);
-  return el("div", { class: "arena-board" },
-    cells.map((cell) => el("div", {
-      class: "arena-cell" + (cell.empty ? " empty" : ""),
-      title: cell.empty ? "空格" : shortName(cell.name) + "（格 " + (cell.slot + 1) + "）",
-    },
-    el("span", { class: "slotno" }, String(cell.slot + 1)),
-    cell.empty ? "—" : el("div", { class: "arena-unit" },
-      el("div", {}, shortName(cell.name)),
-      cell.companion ? el("div", { class: "muted" }, "附属：" + shortName(cell.companion.name)) : null),
-    )));
+/** 某个格子的配置条目：同格附属按 companion_to 找，其余按占格找。 */
+function petFor(detail, config, slot, companion) {
+  if (!config) return null;
+  const row = (detail.pets || []).find((item) => item.slot === slot
+    && (item.companion_to === null || item.companion_to === undefined) === !companion);
+  if (!row || row.instance_id === null || row.instance_id === undefined) return null;
+  return (config.pets || {})[String(row.instance_id)] || null;
 }
 
-function detailPanel(container, detail, task) {
+function boardNode(detail, config) {
+  const cells = boardCells(detail.formation, detail.names);
+  return el("div", { class: "arena-board" },
+    cells.map((cell) => {
+      const main = cell.empty ? null : petFor(detail, config, cell.slot, false);
+      const companion = cell.empty ? null : petFor(detail, config, cell.slot, true);
+      return el("div", {
+        class: "arena-cell" + (cell.empty ? " empty" : ""),
+        title: cell.empty ? "空格" : shortName(cell.name) + "（格 " + (cell.slot + 1) + "）",
+      },
+      el("span", { class: "slotno" }, String(cell.slot + 1)),
+      cell.empty ? "—" : el("div", { class: "arena-unit" },
+        el("div", {}, shortName(cell.name)),
+        main && main.is_skin ? el("div", { class: "muted" }, "本体：" + (main.base_name || "未知")) : null,
+        cell.companion ? el("div", { class: "muted" }, "附属：" + shortName(cell.companion.name)) : null,
+        companion && companion.is_skin
+          ? el("div", { class: "muted" }, "本体：" + (companion.base_name || "未知")) : null),
+      );
+    }));
+}
+
+function miniTable(title, rows) {
+  if (!rows || !rows.length) return null;
+  return el("div", { class: "arena-mini" },
+    el("div", { class: "muted" }, title),
+    el("table", {}, rows.map(([label, value, hint]) => el("tr", {},
+      el("th", {}, label), el("td", { title: hint || undefined }, value)))));
+}
+
+/** 一只精灵的折叠配置：面板 / 养成 / 技能 + 未知字段（没有就不显示）。 */
+function configDetails(pet) {
+  const unknown = unknownText(pet.unknown);
+  return el("details", {},
+    el("summary", {}, "配置"),
+    miniTable("面板", panelRows(pet.panel)),
+    miniTable("养成", equipmentRows(pet.equipment)),
+    miniTable("技能", skillRows(pet.skills)),
+    unknown.length ? el("div", { class: "muted" }, "未知字段：", unknown.map((line) => el("div", {}, line))) : null);
+}
+
+function petRows(pets, config) {
+  const rows = [];
+  for (const pet of pets) {
+    const conf = config ? (config.pets || {})[String(pet.instance_id)] : null;
+    const slot = String((pet.slot === null || pet.slot === undefined ? 0 : pet.slot) + 1);
+    const name = shortName(pet.name || String(pet.race_id));
+    if (!config) {
+      rows.push(el("tr", {},
+        el("td", { class: "num" }, slot),
+        el("td", {}, name),
+        el("td", { class: "num" }, fmt(pet.level)),
+        el("td", { class: "num" }, fmt(pet.power)),
+        el("td", {}, roleOf(pet))));
+      continue;
+    }
+    const role = conf ? conf.role : roleOf(pet);
+    const jobs = conf ? ([conf.element_name, conf.jobs].filter(Boolean).join(" · ") || "未知") : "未知";
+    const shown = conf
+      ? nameWithBase(conf) + (conf.custom_name ? "（昵称 " + conf.custom_name + "）" : "")
+      : name;
+    rows.push(el("tr", {},
+      el("td", { class: "num" }, slot),
+      el("td", {}, shown),
+      el("td", {}, role + (conf && conf.carry_kind ? "·" + conf.carry_kind : "")),
+      el("td", {}, jobs),
+      el("td", { class: "num" }, fmt(pet.level)),
+      el("td", { class: "num" }, fmt(pet.power))));
+    rows.push(el("tr", { class: "arena-config-row" },
+      el("td", { colspan: "6" },
+        conf ? configDetails(conf) : el("div", { class: "muted" }, "接口没有返回该只的配置"))));
+  }
+  return rows;
+}
+
+function detailPanel(container, detail, task, config, configError) {
   if (!detail) {
     container.replaceChildren(el("div", { class: "muted" },
       "还没有抓到该名次的守阵（" + coverageText(task.coverage) + "）。"));
     return;
   }
   const pets = detail.pets || [];
-  const skillLines = extraLines(detail.extra);
+  const skillLines = configLines(detail.extra, config, AFFIXES);
+  const configUnknown = config ? unknownText(config.unknown) : [];
   const copyBtn = el("button", { onclick: async () => {
     try {
       await navigator.clipboard.writeText(detail.code || "");
@@ -71,25 +144,28 @@ function detailPanel(container, detail, task) {
         + (detail.uid !== null && detail.uid !== undefined ? " · UID " + detail.uid : ""))),
     el("div", { class: "muted" }, "来源：" + String(detail.file || "").replace(/^capture\//, "")),
     el("div", { class: "arena-detail-body" },
-      el("div", {}, boardNode(detail)),
+      el("div", {}, boardNode(detail, config)),
       el("div", {},
         el("h4", {}, "布阵信息"),
         skillLines.length ? el("table", {},
-          skillLines.map(([label, value]) => el("tr", {}, el("th", {}, label), el("td", {}, value))))
+          skillLines.map((line) => el("tr", {},
+            el("th", {}, line.label), el("td", { title: line.title || undefined }, line.value))))
           : el("div", { class: "muted" }, "没有额外技能/加成信息"),
-        el("div", { class: "muted" }, "技能中只显示技能号（本页不加载官方资源）；"
-          + "属性与职业在试用模拟器里查看。"))),
+        configError ? el("div", { class: "muted" }, "官方资源不可用（" + configError + "），只显示编号") : null,
+        configUnknown.length
+          ? el("div", { class: "muted" }, "未知：", configUnknown.map((line) => el("div", {}, line))) : null,
+        el("div", { class: "muted" }, config
+          ? "名称来自官方资源；悬停看说明。"
+          : "技能中只显示技能号（本页不加载官方资源）；属性与职业在试用模拟器里查看。"))),
     el("h4", {}, "精灵（" + pets.length + " 只）"),
     el("div", { class: "scroll" }, el("table", {},
-      el("tr", {}, el("th", {}, "格号"), el("th", {}, "名称"), el("th", { class: "num" }, "等级"),
-        el("th", { class: "num" }, "战力"), el("th", {}, "身份")),
-      pets.map((pet) => el("tr", {},
-        el("td", { class: "num" }, String((pet.slot === null ? 0 : pet.slot) + 1)),
-        el("td", {}, shortName(pet.name || String(pet.race_id))),
-        el("td", { class: "num" }, fmt(pet.level)),
-        el("td", { class: "num" }, fmt(pet.power)),
-        el("td", {}, roleOf(pet)))))),
-    warnBox(detail.warnings),
+      config
+        ? el("tr", {}, el("th", {}, "格号"), el("th", {}, "名称"), el("th", {}, "身份"),
+          el("th", {}, "属性/职业"), el("th", { class: "num" }, "等级"), el("th", { class: "num" }, "战力"))
+        : el("tr", {}, el("th", {}, "格号"), el("th", {}, "名称"), el("th", { class: "num" }, "等级"),
+          el("th", { class: "num" }, "战力"), el("th", {}, "身份")),
+      petRows(pets, config))),
+    warnBox([].concat(detail.warnings || [], config ? config.warnings || [] : [])),
     el("div", { class: "controls" }, loadBtn, copyBtn,
       el("a", { href: URL.createObjectURL(blob), download: downloadName(task, detail) }, "下载守阵 JSON")));
 }
@@ -149,17 +225,39 @@ export async function render(c, query) {
   const task = taskData.task;
   const rows = rankRows(taskData);
   let selectedUid = null;
+  let selectedKey = null;
+  let configSeq = 0;                  // 配置是异步返回的：切人后丢弃旧响应
+  const identityOf = (defend) => String(defend.uid) + "|" + (defend.name || "");
+  const loadConfig = async (detail, key) => {
+    const token = ++configSeq;
+    try {
+      const config = await api.arenaDefendConfig(task.key,
+        { uid: detail.uid, name: detail.name, file: file || undefined });
+      if (token !== configSeq || selectedKey !== key) return;
+      detailPanel(detailBox, detail, task, config, null);
+    } catch (err) {
+      if (token !== configSeq || selectedKey !== key) return;
+      detailPanel(detailBox, detail, task, null, err && err.message ? err.message : String(err));
+    }
+  };
   const loadDetail = async (row) => {
     if (!row || !row.defend) {
       selectedUid = null;
-      detailPanel(detailBox, null, task);
+      selectedKey = null;
+      configSeq++;
+      detailPanel(detailBox, null, task, null, null);
       return;
     }
     selectedUid = row.defend.uid;
+    selectedKey = identityOf(row.defend);
+    configSeq++;
     renderRows();
+    const key = selectedKey;
     try {
       const detail = await api.arenaDefend(task.key, { uid: row.defend.uid, file: file || undefined });
-      detailPanel(detailBox, detail, task);
+      if (selectedKey !== key) return;                    // 等待期间已切到别的玩家
+      detailPanel(detailBox, detail, task, null, null);
+      await loadConfig(detail, key);
     } catch (err) {
       detailBox.replaceChildren();
       showError(detailBox, err);
@@ -185,6 +283,6 @@ export async function render(c, query) {
   };
   renderRows();
   const first = rows.find((row) => row.defend);
-  detailPanel(detailBox, null, task);
+  detailPanel(detailBox, null, task, null, null);
   if (first) await loadDetail(first);
 }

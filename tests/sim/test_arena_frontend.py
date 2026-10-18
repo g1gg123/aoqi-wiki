@@ -21,12 +21,12 @@ def _read(*parts):
 
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/arena/data.selftest.mjs）")
 def test_arena_data_selftest():
-    """棋盘/覆盖率/榜单行/载入模拟器敌方等纯函数行为（42 项断言）。"""
+    """棋盘/覆盖率/榜单行/配置文案/载入模拟器敌方等纯函数行为（91 项断言）。"""
     proc = subprocess.run([_node(), os.path.join("web", "js", "arena", "data.selftest.mjs")],
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "守阵页纯函数自检失败：\n" + out
-    assert "通过 42/42" in out, out
+    assert "通过 91/91" in out, out
 
 
 def test_arena_route_registered_and_home_entry():
@@ -35,11 +35,14 @@ def test_arena_route_registered_and_home_entry():
     assert "#/arena" in _read("web", "js", "runs.js")
 
 
-def test_arena_page_uses_three_endpoints_and_does_not_load_official_resources():
-    """页面不调 catalog/buildIndex（设计稿 §6：不加载官方资源），只调 arena 三个接口。"""
+def test_arena_page_adds_config_endpoint_and_does_not_load_official_resources():
+    """页面仍不调 catalog/buildIndex（详情不加载官方资源），配置另走 /api/arena/defend-config。"""
     page = _read("web", "js", "arena", "home.js")
     assert "api.arenaIndex" in page and "api.arenaTask" in page and "api.arenaDefend" in page
+    assert "api.arenaDefendConfig" in page
     assert "api.catalog(" not in page and "buildIndex(" not in page and "loadCatalog(" not in page
+    # 拿不到官方资源时退回编号显示，并给一行中文说明
+    assert "官方资源不可用（" in page and "只显示编号" in page
     # 载入试用模拟器敌方：设场景 → 规范化右阵 → 跳 #/sim
     assert "setState({ scene: task.scene })" in page
     assert "setSide(1, normalizeSide(arenaSide(detail, task)))" in page
@@ -50,12 +53,13 @@ def test_arena_page_uses_three_endpoints_and_does_not_load_official_resources():
 
 def test_arena_api_helpers_and_routes_registered():
     api = _read("web", "js", "api.js")
-    for name in ("arenaIndex", "arenaTask", "arenaDefend"):
+    for name in ("arenaIndex", "arenaTask", "arenaDefend", "arenaDefendConfig"):
         assert name + ":" in api, name
     server = _read("aoqi_sim", "webserver.py")
-    for path in ('"/api/arena/index"', '"/api/arena/task"', '"/api/arena/defend"'):
+    for path in ('"/api/arena/index"', '"/api/arena/task"', '"/api/arena/defend"',
+                 '"/api/arena/defend-config"'):
         assert path in server, path
-    for helper in ("_resolve_opponent", "_arena_opponent", "_arena_data"):
+    for helper in ("_resolve_opponent", "_arena_opponent", "_arena_data", "_arena_defend_config"):
         assert helper in server
 
 

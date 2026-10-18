@@ -27,6 +27,7 @@ from aoqi_client.pcap import PcapError
 from aoqi_client.summon import base_race
 
 from . import arena as arena_mod
+from . import arena_config
 from . import trial_replay, webdata
 from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
                      lineup_from_opponent, trial_input)
@@ -2002,6 +2003,34 @@ def _arena_defend(sim, task, uid=None, name=None, file=None):
     return detail
 
 
+def _arena_defend_config(sim, task, uid=None, name=None, file=None):
+    """GET /api/arena/defend-config：守阵详情的官方配置（加成文字/技能名称/逐只配置）。
+
+    取守阵的方式与 `/api/arena/defend` 完全相同；官方资源只在**这个**接口里按需加载，
+    资源不可用时抛 `SimUnavailable`（503），前端据此退回只显示编号。
+    """
+    if not isinstance(task, str) or not task:
+        raise WebDataError("缺少任务参数 task（7 个任务之一：%s）" % "、".join(arena_mod.TASK_KEYS))
+    if task not in arena_mod.TASK_BY_KEY:
+        raise WebDataError("未知任务：%s（可用：%s）" % (task, "、".join(arena_mod.TASK_KEYS)))
+    uid_value = _arena_uid(uid)
+    player_name = name if isinstance(name, str) and name else None
+    if uid_value is None and player_name is None:
+        raise WebDataError("需要 uid 或玩家名 name")
+    data = _arena_data(sim, file)
+    item = arena_mod.defend(data, task, uid=uid_value, name=player_name)
+    if item is None:
+        summary = arena_mod.task_summary(data, task)
+        raise NotFound("该名次还没有抓到守阵（%s）" % arena_mod.missing_ranks_text(summary["coverage"]))
+    src = sim.src()
+    from . import progression_catalog
+    try:
+        catalog_items = progression_catalog.catalog(src.get("cfg"), sim.plugins())
+    except Exception:                                          # noqa: BLE001 - 清单不可用时装备条目按未建模
+        catalog_items = []
+    return arena_config.defend_config(src, item, catalog_items, _equipment, _skills)
+
+
 def _arena_opponent(sim, ref):
     """right.pvp.arena → opponents.py 同构的对手消息。"""
     if not isinstance(ref, dict):
@@ -2992,6 +3021,9 @@ def make_handler(root, web_dir, program_dir, sim=None):
         if path == "/api/arena/defend":
             return _arena_defend(need_sim(), _first(flat, "task"), _first(flat, "uid"),
                                  _first(flat, "name"), _first(flat, "file"))
+        if path == "/api/arena/defend-config":
+            return _arena_defend_config(need_sim(), _first(flat, "task"), _first(flat, "uid"),
+                                        _first(flat, "name"), _first(flat, "file"))
         if path == "/api/sim-battle":
             return _sim_battle(sim, root, param(query, "run"), param(query, "i"))
         if path == "/api/sim-runs":

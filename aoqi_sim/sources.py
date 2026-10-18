@@ -102,6 +102,21 @@ def carry_from_rows(carry_rows, dictionary):
     return build_carry(carry_rows, dictionary)
 
 
+def extract_formation_affixes(formationservice_swf, constants=None):
+    """formationservice SWF → 阵型加成表 `{档位: {id, name, desc}}`（规格 2026-10-18 第三节）。
+
+    来源是类常量 `FormationAffixAttributeConfig.defines`（10 个 Call，`args == [id, name, desc]`）；
+    结构不认识时抛 `PanelError`，由 `_optional_table` 记 warning 并让表取 None。
+    """
+    from .arena_config import parse_formation_affixes
+
+    define = (constants or class_constants)(formationservice_swf, "FormationAffixAttributeConfig")
+    defines = define.get("defines") if isinstance(define, dict) else None
+    if not isinstance(defines, (list, tuple)):
+        raise PanelError("FormationAffixAttributeConfig.defines 不是列表")
+    return parse_formation_affixes(defines)
+
+
 def load_sources(files, provenance=None):
     """files 为 resources.fetch_all(keys=KEYS) 的结果（或同结构的离线字典）。
 
@@ -139,6 +154,11 @@ def load_sources(files, provenance=None):
     from .transform import load_transform_skills
     # 用**既有**的 `class_constants` 取 `TransformSkillConfig.DATA`（规格 2026-10-12 第 2 节）
     transform_skills = load_transform_skills(files, transform_notes, constants=class_constants)
+    affix_notes = []
+    # 官方阵型加成表（FormationAffixAttributeConfig.defines，规格 2026-10-18 第 3 节）；
+    # 同样是可选表：资源缺失或解析失败记 warning、值为 None，不得回退写死的文字
+    formation_affixes = _optional_table(files, "formationservice", extract_formation_affixes,
+                                        "官方阵型加成表 FormationAffixAttributeConfig", affix_notes)
     tables = [
         provenance_mod.table_record("PetDictionaryDataItem", "已提取",
                                     resource_key="petdictionarydata+petdictionarydataupdate",
@@ -182,6 +202,11 @@ def load_sources(files, provenance=None):
                     resource_key="battleconfig",
                     rows=(buffer_notes[0].get("rows") if buffer_notes else None),
                     note=(buffer_notes[0].get("reason") if buffer_notes else None)))
+    tables.append(provenance_mod.table_record("FormationAffixAttributeConfig", affix_notes[0]["status"] if affix_notes
+                    else "未读取", symbol="FormationAffixAttributeConfig",
+                    resource_key="formationservice",
+                    rows=(affix_notes[0].get("rows") if affix_notes else None),
+                    note=(affix_notes[0].get("reason") if affix_notes else None)))
     if provenance is not None:
         snapshot = dict(provenance)
         snapshot["tables"] = list(snapshot.get("tables") or []) + tables
@@ -204,6 +229,9 @@ def load_sources(files, provenance=None):
         # 官方转换技配置（TransformSkillConfig，规格 2026-10-12 第 2 节）：
         # {技能号: {id, name, desc, type, effects, attributes}}；缺表时为 None（不得回退写死的表）
         "transform_skills": transform_skills,
+        # 官方阵型加成表（FormationAffixAttributeConfig.defines，规格 2026-10-18 第 3 节）：
+        # {档位(int): {id, name, desc}}；缺表时为 None（不得回退写死的文字）
+        "formation_affixes": formation_affixes,
         # 召唤契约表 SummonConfig.POWER_COEFFS（{summoners: {主人本体: {契约本体: 系数}}}）
         "summon_coeffs": summon_atlas,
         "restraint": extract_restraint(files["battleconfig"]),

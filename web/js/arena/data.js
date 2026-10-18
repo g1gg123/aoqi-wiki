@@ -1,5 +1,6 @@
-// 排行榜守阵：纯函数（棋盘、覆盖率文案、榜单行、详情摘要、载入模拟器敌方）。
-// #/arena 页面与 Node 自检共用；**不加载官方资源**（名称只来自守阵记录里的 n 字段）。
+// 排行榜守阵：纯函数（棋盘、覆盖率文案、榜单行、详情摘要、守阵配置、载入模拟器敌方）。
+// #/arena 页面与 Node 自检共用；页面本身**不加载官方资源**：名称只来自守阵记录里的 n 字段，
+// 官方文字/技能名/逐只配置由 `/api/arena/defend-config` 按需返回（拿不到就退回只显示编号）。
 export const DISPLAY_SLOTS = [0, 3, 6, 1, 4, 7, 2, 5, 8];   // 敌方视角：第 1 纵列在最左，行内 slot % 3
 
 export function nameOf(names, race) {
@@ -89,6 +90,174 @@ export function extraLines(extra) {
   if (extra.element_skill_id) out.push(["元素技", String(extra.element_skill_id)]);
   if (extra.tsd && !extra.element_skill_id) out.push(["元能技", extra.tsd]);
   return out;
+}
+
+// ---------------------------------------------------------------- 官方配置（/api/arena/defend-config）
+
+/** 说明原文 → 纯文本（官方文字里带 <br> 之类的标签，悬停标题里去掉）。 */
+function stripTags(text) {
+  return String(text === null || text === undefined ? "" : text).replace(/<[^>]*>/g, "");
+}
+
+/** 阵型加成显示：「<官方文字>（第 N 档）」；官方表拿不到时用本地表并标注「本地表」。 */
+export function affixLabel(extra, config, localTable) {
+  const affix = config && config.affix ? config.affix : null;
+  const id = affix && affix.id !== null && affix.id !== undefined
+    ? affix.id : (extra ? extra.affix : null);
+  if (id === null || id === undefined || id === "") return "未知（守阵记录没有加成档位）";
+  if (id === 0) return "无加成";
+  const desc = affix ? affix.desc : null;
+  if (desc !== null && desc !== undefined && desc !== "") return desc + "（第 " + id + " 档）";
+  const local = (localTable || {})[String(id)];
+  if (local) return local + "（第 " + id + " 档，本地表）";
+  return String(id) + " 档";
+}
+
+/** 技能显示：有名称「名称（id）」，没有名称只显示 id。 */
+export function skillLabel(info, id) {
+  const value = info && info.id !== null && info.id !== undefined ? info.id : id;
+  if (value === null || value === undefined) return "未知";
+  const name = info ? info.name : null;
+  return name ? name + "（" + value + "）" : String(value);
+}
+
+/** 元能技一行里的目标文案：「→ 第 S 格 名称（本体名）」。 */
+function targetText(target) {
+  if (!target || !target.name) {
+    const instance = target ? target.instance_id : null;
+    return "实例 " + (instance === null || instance === undefined ? "?" : instance) + "（不在守阵里）";
+  }
+  const slot = target.slot === null || target.slot === undefined ? "?" : String(target.slot + 1);
+  const base = target.base_name && target.base_name !== target.name ? "（" + target.base_name + "）" : "";
+  return "第 " + slot + " 格 " + target.name + base;
+}
+
+/**
+ * 布阵信息行（官方配置版）：阵型加成、英雄技、通灵技、每个元能技一行。
+ * `config` 为 null（资源不可用）时退回旧的 `extraLines` 内容，`title` 为空。
+ */
+export function configLines(extra, config, localAffixes) {
+  if (!config) return extraLines(extra).map(([label, value]) => ({ label, value, title: "" }));
+  const lines = [{ label: "阵型加成", value: affixLabel(extra, config, localAffixes), title: "" }];
+  const hero = config.hero_skill;
+  const heroId = hero ? hero.id : (extra ? extra.hero_skill : null);
+  if (heroId !== null && heroId !== undefined && heroId !== "") {
+    lines.push({ label: "英雄技", value: skillLabel(hero, heroId),
+      title: stripTags(hero ? hero.desc : "") });
+  }
+  const psychic = config.psychic_skill;
+  const psychicId = psychic ? psychic.id : (extra ? extra.psychic_skill : null);
+  if (psychicId !== null && psychicId !== undefined && psychicId !== "") {
+    lines.push({ label: "通灵技", value: skillLabel(psychic, psychicId),
+      title: stripTags(psychic ? psychic.desc : "") });
+  }
+  for (const item of config.transform_skills || []) {
+    let value = skillLabel(item, item.id);
+    const targets = (item.targets || []).map(targetText);
+    if (targets.length) value += " → " + targets.join("；");
+    else if (item.type !== 2) value += "（守阵里没有选目标）";
+    if (item.type === 2) {
+      // 幻元技要写清选了哪个属性（后端已把属性编号译成中文名）
+      const chosen = (item.targets || []).map((target) => target.attribute)
+        .filter((attribute) => attribute !== null && attribute !== undefined);
+      if (chosen.length) value += "　选：" + chosen.join("、");
+    }
+    lines.push({ label: item.type_name || "元能技", value, title: stripTags(item.desc) });
+  }
+  return lines;
+}
+
+/** 精灵显示名：皮肤时「皮肤名 ｜ 本体：本体名」；本体名未知时标注，不伪造。 */
+export function nameWithBase(pet) {
+  if (!pet) return "";
+  const race = pet.race_id === null || pet.race_id === undefined ? "" : String(pet.race_id);
+  const name = pet.name || race;
+  if (pet.base_name === null || pet.base_name === undefined) return name + "（本体未知）";
+  if (pet.is_skin) return name + " ｜ 本体：" + pet.base_name;
+  return name;
+}
+
+/** 比例字段：后端给的是小数（0.49 = 49%），显示成百分数并去掉多余的 0。 */
+export function ratio(value) {
+  if (value === null || value === undefined || value === "") return "未知";
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "未知";
+  return String(Math.round(number * 10000) / 100) + "%";
+}
+
+/** 面板行：[[label, text]]；`panel` 为 null（养成编码不完整）时返回空。 */
+export function panelRows(panel) {
+  if (!panel) return [];
+  const rows = [];
+  for (const key of ["生命", "速度", "超物攻", "超魔攻", "超物防", "超魔防"]) {
+    const value = panel[key];
+    rows.push([key, value === null || value === undefined ? "未知" : Number(value).toLocaleString("en-US")]);
+  }
+  for (const key of ["暴击率", "防暴率", "命中率", "闪避率", "破击率", "格挡率"]) {
+    rows.push([key, ratio(panel[key])]);
+  }
+  for (const key of ["强化之力", "抵抗之力"]) {
+    const value = panel[key];
+    rows.push([key, value === null || value === undefined ? "未知" : String(value)]);
+  }
+  const vigour = panel["起始气势"];
+  rows.push(["起始气势", vigour === null || vigour === undefined ? "未知" : String(vigour)]);
+  return rows;
+}
+
+function levelText(level) {
+  // 专属元魂没有等级字段：不写「Lv?」，只显示名称
+  return level === null || level === undefined ? "" : " Lv" + level;
+}
+
+/** 养成行：[[label, text, title]]（星神/天迹星轮/元魂/源兽神觉）。 */
+export function equipmentRows(equipment) {
+  if (!equipment) return [];
+  const stargod = equipment.stargod || [];
+  const astrolabe = (equipment.astrolabe || []).filter((item) => !item.base);
+  const badge = equipment.badge || [];
+  const sacred = equipment.sacred;
+  const sacredText = !sacred ? "无"
+    : (sacred.name ? sacred.name + " 星级 " + sacred.star_level + " / 阶级 " + sacred.stage_level
+      : "编号 " + sacred.id + "（名称未知）");
+  return [
+    ["星神", stargod.length
+      ? stargod.map((item) => (item.name || "") + levelText(item.level)).join("、") : "未装备",
+      stargod.map((item) => item.effect || "").filter(Boolean).join("\n")],
+    ["天迹星轮", astrolabe.length
+      ? astrolabe.map((item) => (item.name || "") + (item.twinkled ? "（闪耀）" : "")).join("、") : "未装备",
+      astrolabe.map((item) => item.effect || "").filter(Boolean).join("\n")],
+    ["元魂", badge.length
+      ? badge.map((item) => (item.name || "") + levelText(item.level)
+        + (item.kind === "专属" && item.exclusive_active === false ? "（未激活）" : "")).join("、") : "未装备",
+      badge.map((item) => item.effect || "").filter(Boolean).join("\n")],
+    ["源兽神觉", sacredText, sacred ? (sacred.effect || "") : ""],
+  ];
+}
+
+/** 技能行：[[label, text, title]]（普攻/超杀/天命 + 图鉴里的专属技能）。 */
+export function skillRows(skills) {
+  if (!skills) return [["技能", "未知", ""]];
+  const rows = [];
+  for (const [key, label] of [["normal", "普攻"], ["super", "超杀"], ["legend", "天命"]]) {
+    const item = skills[key];
+    if (!item) {
+      rows.push([label, "未知", ""]);
+      continue;
+    }
+    rows.push([label, skillLabel(item, item.id), stripTags(item.desc !== undefined ? item.desc : item.text)]);
+  }
+  for (const item of skills.extras || []) {
+    rows.push([item.kind || "专属技能", skillLabel(item, item.id),
+      stripTags(item.desc !== undefined ? item.desc : item.text)]);
+  }
+  return rows;
+}
+
+/** 未知字段 → 「键：原因」列表（详情里的「未知字段」折叠区）。 */
+export function unknownText(unknown) {
+  if (!unknown) return [];
+  return Object.keys(unknown).map((key) => key + "：" + unknown[key]);
 }
 
 /** 采集时间：取文件清单里最新的修改时间。 */

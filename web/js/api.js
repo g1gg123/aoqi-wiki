@@ -66,6 +66,8 @@ export const api = {
   arenaIndex: () => getJSON("/api/arena/index"),
   arenaTask: (task, file) => getJSON("/api/arena/task" + query(Object.assign({ task }, file ? { file } : {}))),
   arenaDefend: (task, params) => getJSON("/api/arena/defend" + query(Object.assign({ task }, params || {}))),
+  // 守阵详情的官方配置（加成文字/技能名称/逐只配置）：只在需要时按需加载官方资源
+  arenaDefendConfig: (task, params) => getJSON("/api/arena/defend-config" + query(Object.assign({ task }, params || {}))),
   opponents: (pcap, port) => getJSON("/api/opponents?pcap=" + q(pcap) + (port ? "&port=" + q(port) : "")),
   simBattle: (run, i) => getJSON("/api/sim-battle?run=" + q(run) + "&i=" + q(i)),
   simRuns: () => getJSON("/api/sim-runs"),

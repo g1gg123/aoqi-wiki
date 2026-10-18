@@ -318,3 +318,14 @@ main table { display: block; overflow-x: auto; max-width: 100%; }
 .arena-missing td { color: var(--muted); }
 .arena-missing td:last-child { color: var(--warn); }
 tr.arena-active td { background: var(--mid); }
+/* 每只精灵的折叠配置（面板/养成/技能/未知字段） */
+.arena-config-row td { padding: 2px 6px 8px; }
+.arena-config-row details { font-size: 12px; }
+.arena-config-row summary { cursor: pointer; color: var(--muted); }
+.arena-mini { margin: 4px 0 6px; }
+/* 全局 td 不换行 + main table 是 block：守阵详情里长名称与养成行要换行，否则整张精灵表横向滚动 */
+.arena-detail .scroll td { white-space: normal; }
+.arena-mini table { display: table; border-collapse: collapse; }
+.arena-mini th { text-align: left; font-weight: normal; color: var(--muted); padding: 1px 8px 1px 0;
+  vertical-align: top; position: static; background: none; border: none; white-space: nowrap; }
+.arena-mini td { padding: 1px 0; border: none; white-space: normal; word-break: break-all; }
