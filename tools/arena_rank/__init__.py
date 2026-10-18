@@ -11,6 +11,7 @@
 - sweep_all：一键跑 6 个战区 + 排位赛。
 - rank_capture：编排（check / listen / auto / auto --ranks / sweep），解析结果写 job 与 source。
 - fill_missing：按已有数据补缺失名次，合并成 capture/arena-merged.json。
+- run_job：被查看器网页提权启动的任务包装器（状态文件 + 实时日志，供页面轮询）。
 - mem_*：免管理员的内存采集备选方案（实验性）。
 
 仅用于本机被动抓包 + 模拟鼠标点击，不修改游戏、不伪造请求。

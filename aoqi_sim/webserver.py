@@ -5,6 +5,7 @@
 """
 import base64
 import copy
+import functools
 import inspect
 import json
 import math
@@ -28,6 +29,7 @@ from aoqi_client.summon import base_race
 
 from . import arena as arena_mod
 from . import arena_config
+from . import arena_jobs
 from . import trial_replay, webdata
 from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
                      lineup_from_opponent, trial_input)
@@ -45,6 +47,8 @@ STAGING_TTL = 86400                               # 暂存生命周期（1 天�
 STAGING_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 TRIAL_SCENE = "精灵试用"
 ENCODED_NOTE = "导出代码待游戏验证"
+# 抓取任务的启动方式：None = 用 arena_jobs.default_runner（会弹 UAC）；测试里 monkeypatch 成假函数
+ARENA_JOB_RUNNER = None
 
 
 class RawResponse(object):
@@ -2031,6 +2035,163 @@ def _arena_defend_config(sim, task, uid=None, name=None, file=None):
     return arena_config.defend_config(src, item, catalog_items, _equipment, _skills)
 
 
+# ---------------------------------------------------------------- 抓取任务（#/arena 的「自动抓取…」）
+
+def _arena_job_dir(sim):
+    """抓取任务目录：`<capture_dir>/capture/arena-jobs/`（与采集文件同一口径）。"""
+    return os.path.join(_arena_capture_dir(sim), "arena-jobs")
+
+
+def _arena_jobs_list(sim):
+    """任务列表（目录不存在就是空列表）；`state` 由 arena_jobs 按状态文件算出。"""
+    return arena_jobs.list_jobs(_arena_job_dir(sim), arena_jobs.pid_alive)
+
+
+def _write_job_state(directory, job_id, state):
+    """写任务状态文件：先写 `.tmp` 再 `os.replace`（与 run_job.py 同一口径）。"""
+    path = os.path.join(directory, job_id + ".json")
+    temp = path + ".tmp"
+    with open(temp, "w", encoding="utf-8") as stream:
+        json.dump(state, stream, ensure_ascii=False, indent=1)
+    os.replace(temp, path)
+
+
+def _arena_jobs_index(sim):
+    """GET /api/arena/jobs：种类表 + 7 个任务 + 最近任务 + 正在跑的那个。"""
+    directory = _arena_job_dir(sim)
+    jobs = _arena_jobs_list(sim)
+    return {"kinds": arena_jobs.KINDS,
+            "tasks": [{"key": task["key"], "name": task["name"]} for task in arena_mod.TASKS],
+            "jobs": jobs,
+            "running": arena_jobs.running_job(jobs),
+            "job_dir": os.path.abspath(directory),
+            "warnings": []}
+
+
+def _arena_jobs_log(sim, job_id, lines=None):
+    """GET /api/arena/jobs/log：日志尾部（id 非法 400、日志不存在 404）。"""
+    if not job_id:
+        raise WebDataError("缺少任务 id（id）")
+    try:
+        tail = arena_jobs.log_tail(_arena_job_dir(sim), job_id, lines)
+    except ValueError as exc:
+        raise WebDataError(str(exc))
+    return {"job_id": job_id, "lines": tail}
+
+
+def _check_local_origin(headers):
+    """抓取只接受本机页面发起：请求头有 `Origin` 时校验主机名。"""
+    origin = headers.get("Origin") if headers else None
+    if not origin:
+        return
+    if urlparse(origin).hostname in ("127.0.0.1", "localhost", "::1"):
+        return
+    raise WebDataError("只接受本机页面发起抓取")
+
+
+def _arena_jobs_start(sim, body, headers=None):
+    """POST /api/arena/jobs/start：写占位状态 → 提权启动 run_job.py。
+
+    提权仍由用户在 Windows 弹窗里确认（网页不能替用户点 UAC）；启动失败把占位状态改成失败。
+    """
+    _check_local_origin(headers)
+    directory = _arena_job_dir(sim)
+    try:
+        params = arena_jobs.validate_request(body)
+    except ValueError as exc:                           # 参数不合法 → 中文 400（不是 500）
+        raise WebDataError(str(exc))
+    current = arena_jobs.running_job(_arena_jobs_list(sim))
+    if current is not None:
+        raise WebDataError("已有抓取任务在运行（%s，%s）"
+                           % (current.get("job_id"), current.get("state")))
+    os.makedirs(directory, exist_ok=True)
+    base_id = arena_jobs.new_job_id(time.time())
+    job_id, index = base_id, 1
+    while os.path.exists(os.path.join(directory, job_id + ".json")):
+        index += 1
+        job_id = "%s-%d" % (base_id, index)
+    params["out"] = os.path.abspath(_arena_capture_dir(sim))
+    placeholder = {"job_id": job_id, "kind": params["kind"], "args": params,
+                   "started": time.time(), "finished": None, "exit_code": None,
+                   "pid": None, "pending": True}
+    _write_job_state(directory, job_id, placeholder)
+    runner = ARENA_JOB_RUNNER or arena_jobs.default_runner(sim.program_dir)
+    try:
+        arena_jobs.launch(sim.program_dir, directory, job_id, params, runner)
+    except Exception as exc:                            # noqa: BLE001 - 提权被取消/失败都回中文 400
+        _write_job_state(directory, job_id, dict(placeholder, finished=time.time(),
+                                                 exit_code=-1, error=str(exc)))
+        raise WebDataError("启动抓取失败：%s" % exc)
+    return {"job_id": job_id,
+            "state": "运行中" if params["kind"] == "dry_run" else "等待提权"}
+
+
+# ---------------------------------------------------------------- 出场统计（#/arena/stats）
+
+def _arena_dict_record(dictionary, race_id):
+    """图鉴记录：键可能是字符串也可能是整数，两种都试。"""
+    table = dictionary or {}
+    record = table.get(str(race_id))
+    if record is None:
+        record = table.get(race_id)
+    return record if isinstance(record, dict) else None
+
+
+def _arena_name_of(dictionary, race_id):
+    """图鉴 `orgName`（本体名/皮肤名）；查不到返回 None（调用方退回记录里的名字）。"""
+    record = _arena_dict_record(dictionary, race_id)
+    name = record.get("orgName") if record else None
+    return name if isinstance(name, str) and name else None
+
+
+def _memo(func):
+    """单参数函数加结果缓存（一次请求内使用）。"""
+    cache = {}
+
+    def wrapper(key):
+        if key not in cache:
+            cache[key] = func(key)
+        return cache[key]
+    return wrapper
+
+
+def _arena_stats(sim, task, group, file=None):
+    """GET /api/arena/stats：守阵精灵出场次数与出场率（按本体或按记录 raceId）。
+
+    `group=base` 需要官方资源；资源不可用时退回 `race` 并在 `notes` 里写明原因。
+    """
+    if not task or task == "all":
+        task_key = None
+    elif task in arena_mod.TASK_BY_KEY:
+        task_key = task
+    else:
+        raise WebDataError("未知任务：%s（可用：all 或 %s）" % (task, "、".join(arena_mod.TASK_KEYS)))
+    if not group:
+        group = "base"
+    if group not in ("base", "race"):
+        raise WebDataError("统计口径（group）只能是 base（按本体）或 race（按记录 raceId）：%s" % group)
+    data = _arena_data(sim, file)
+    notes = []
+    base_of = names = None
+    if group == "base":
+        try:
+            src = sim.src()
+        except Exception as exc:                        # noqa: BLE001 - 任何加载异常都退回 race
+            notes.append("官方资源不可用，按记录 raceId 统计（皮肤未归并）：%s" % exc)
+            group = "race"
+        else:
+            dictionary = (src or {}).get("dictionary") or {}
+            # 按 raceId 缓存：base_race 每次都会把整本图鉴重建索引，上千只精灵逐只调用要几十秒
+            base_of = _memo(functools.partial(arena_config.base_race, dictionary))
+            names = _memo(functools.partial(_arena_name_of, dictionary))
+    stats = arena_mod.appearance_stats(data, task_key, base_of=base_of, names=names)
+    view = {"task": task_key or "all",
+            "task_name": "全部任务" if task_key is None else arena_mod.task_spec(task_key)["name"],
+            "group": group, "notes": notes}
+    view.update(stats)
+    return view
+
+
 def _arena_opponent(sim, ref):
     """right.pvp.arena → opponents.py 同构的对手消息。"""
     if not isinstance(ref, dict):
@@ -3024,6 +3185,13 @@ def make_handler(root, web_dir, program_dir, sim=None):
         if path == "/api/arena/defend-config":
             return _arena_defend_config(need_sim(), _first(flat, "task"), _first(flat, "uid"),
                                         _first(flat, "name"), _first(flat, "file"))
+        if path == "/api/arena/jobs":
+            return _arena_jobs_index(need_sim())
+        if path == "/api/arena/jobs/log":
+            return _arena_jobs_log(need_sim(), _first(flat, "id"), _first(flat, "lines"))
+        if path == "/api/arena/stats":
+            return _arena_stats(need_sim(), _first(flat, "task"), _first(flat, "group"),
+                                _first(flat, "file"))
         if path == "/api/sim-battle":
             return _sim_battle(sim, root, param(query, "run"), param(query, "i"))
         if path == "/api/sim-runs":
@@ -3040,11 +3208,13 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _trial_replay_lineup(root, flat)
         raise NotFound("未知接口：%s" % path)
 
-    def post_api(path, body):
+    def post_api(path, body, headers=None):
         if path == "/api/formation/decode":
             return _formation_decode(body)
         if path == "/api/formation/encode":
             return _formation_encode(body)
+        if path == "/api/arena/jobs/start":
+            return _arena_jobs_start(need_sim(), body, headers)
         if path == "/api/simulate":
             return _simulate(need_sim(), root, body)
         if path == "/api/lineups":
@@ -3139,7 +3309,7 @@ def make_handler(root, web_dir, program_dir, sim=None):
             try:
                 limit = UPLOAD_LIMIT if url.path == "/api/trial-replay/inspect" else POST_LIMIT
                 body = self._read_body(limit=limit)
-                self._json(200, post_api(url.path, body))
+                self._json(200, post_api(url.path, body, self.headers))
             except Exception as e:
                 self._fail(e)
 

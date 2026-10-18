@@ -1,5 +1,5 @@
 // hash 路由：#/、#/run?run=…、#/compare?a=…&b=…、#/replay?path=…&module=…、
-// #/sim、#/sim/edit?side=0|1、#/sim/result?run=…
+// #/sim、#/sim/edit?side=0|1、#/sim/result?run=…、#/arena、#/arena/stats
 import * as runs from "./runs.js";
 import * as overview from "./overview.js";
 import * as compare from "./compare.js";
@@ -9,12 +9,14 @@ import * as simEditor from "./sim/editor.js";
 import * as simResult from "./sim/result.js";
 import * as trialReplayHome from "./trial-replay/home.js";
 import * as arenaHome from "./arena/home.js";
+import * as arenaStats from "./arena/stats.js";
 import * as trialReplayStudy from "./trial-replay/study.js";
 import { showError } from "./util.js";
 
 const PAGES = { "": runs, "run": overview, "compare": compare, "replay": replayPage,
   "sim": simHome, "sim/edit": simEditor, "sim/result": simResult,
-  "trial-replay": trialReplayHome, "trial-replay/study": trialReplayStudy, "arena": arenaHome };
+  "trial-replay": trialReplayHome, "trial-replay/study": trialReplayStudy,
+  "arena": arenaHome, "arena/stats": arenaStats };
 
 // 视图序号：只有最后一次 route() 的结果才允许出现在 #app 里。
 // 每个视图渲染进**自己的容器**，所以过期视图（异步 render 还没结束就切了 hash）

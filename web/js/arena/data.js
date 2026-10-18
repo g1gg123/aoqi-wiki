@@ -1,4 +1,5 @@
-// 排行榜守阵：纯函数（棋盘、覆盖率文案、榜单行、详情摘要、守阵配置、载入模拟器敌方）。
+// 排行榜守阵：纯函数（棋盘、覆盖率文案、榜单行、详情摘要、守阵配置、载入模拟器敌方、
+// 抓取任务文案、出场统计的百分数/排序/外观与各任务文案）。
 // #/arena 页面与 Node 自检共用；页面本身**不加载官方资源**：名称只来自守阵记录里的 n 字段，
 // 官方文字/技能名/逐只配置由 `/api/arena/defend-config` 按需返回（拿不到就退回只显示编号）。
 export const DISPLAY_SLOTS = [0, 3, 6, 1, 4, 7, 2, 5, 8];   // 敌方视角：第 1 纵列在最左，行内 slot % 3
@@ -305,6 +306,94 @@ export function pvpLabel(pvp) {
   }
   if (pvp.pcap) return "抓包：" + pvp.pcap + (pvp.uid !== null && pvp.uid !== undefined ? "　对手 UID " + pvp.uid : "");
   return "";
+}
+
+// ---------------------------------------------------------------- 抓取任务（/api/arena/jobs）
+
+/** 任务状态文案：`已结束（退出码 0）` / `失败（退出码 2）` / `运行中` / `等待提权` / `中断` …。 */
+export function jobStateText(job) {
+  if (!job) return "";
+  const state = job.state || "";
+  const code = job.exit_code;
+  if (job.finished && code !== null && code !== undefined) return state + "（退出码 " + code + "）";
+  return state;
+}
+
+/** 抓取表单值 → 请求体：去掉空字段、`top` 转整数、`ranks` 去空格；非法时返回 `{ error }`。 */
+export function jobRequest(form) {
+  const values = form || {};
+  const kind = values.kind;
+  if (!kind) return { error: "请选择抓取种类" };
+  const body = { kind };
+  if (kind === "task") {
+    if (!values.task) return { error: "单个任务抓取要选择任务" };
+    body.task = values.task;
+    const ranks = String(values.ranks === null || values.ranks === undefined ? "" : values.ranks).replace(/\s/g, "");
+    if (ranks) {
+      if (!/^[0-9,\-]+$/.test(ranks)) return { error: "名次只允许数字、逗号和连字符，例如 1-5,8" };
+      body.ranks = ranks;
+    }
+    const topText = values.top === null || values.top === undefined ? "" : String(values.top).trim();
+    if (topText) {
+      const top = Number(topText);
+      if (!Number.isInteger(top) || top < 1 || top > 100) return { error: "前 N 名应为 1–100 的整数" };
+      body.top = top;
+    }
+  }
+  if (kind === "sweep_all" && values.only) body.only = values.only;
+  return body;
+}
+
+/** 一行摘要：`<id>　<种类说明>　<状态>　<任务/只扫>　开始 <时间>`。 */
+export function jobSummary(job, kinds) {
+  if (!job) return "";
+  const args = job.args || {};
+  const parts = [job.job_id || "", (kinds || {})[job.kind] || job.kind || "", jobStateText(job)];
+  if (args.task) parts.push(args.task);
+  else if (args.only) parts.push("只扫 " + args.only);
+  if (job.started) parts.push("开始 " + formatTime(job.started));
+  return parts.filter((text) => text !== "" && text !== null && text !== undefined).join("　");
+}
+
+// ---------------------------------------------------------------- 出场统计（/api/arena/stats）
+
+/** 出场率：0.12345 → "12.3%"；null/非数字 → "—"。 */
+export function percentText(rate) {
+  if (rate === null || rate === undefined || rate === "") return "—";
+  const number = Number(rate);
+  if (!Number.isFinite(number)) return "—";
+  return (Math.round(number * 1000) / 10).toFixed(1) + "%";
+}
+
+/** 排序（返回新数组，不改原数组）：key = count / rate / name；同值时按 key（raceId）升序。 */
+export function sortStats(rows, key, desc) {
+  const direction = desc ? -1 : 1;
+  const field = key === "name" ? "name" : (key === "rate" ? "rate" : "count");
+  return (rows || []).slice().sort((a, b) => {
+    const left = field === "name" ? String(a.name || "") : Number(a[field]) || 0;
+    const right = field === "name" ? String(b.name || "") : Number(b[field]) || 0;
+    if (left === right) return (a.key || 0) - (b.key || 0);
+    return (left < right ? -1 : 1) * direction;
+  });
+}
+
+/** 外观归并文案：`皮肤名×3、本体名×1`；没有外观时空串。 */
+export function skinText(skins) {
+  return (skins || [])
+    // 同名外观可能是不同 raceId，有名字时带上编号
+    .map((skin) => (skin.name ? skin.name + "#" + skin.race_id : String(skin.race_id)) + "×" + skin.count)
+    .join("、");
+}
+
+/** 各任务次数文案：`经典·战区1（希望）:3 排位赛·传说榜:1`；次数 0 的不列。 */
+export function taskCountsText(tasks, taskNames) {
+  const table = tasks || {};
+  const names = taskNames || {};
+  return Object.keys(table)
+    .filter((key) => (table[key] || 0) > 0)
+    .sort((a, b) => (table[b] || 0) - (table[a] || 0) || (a < b ? -1 : 1))
+    .map((key) => (names[key] || key) + ":" + table[key])
+    .join(" ");
 }
 
 /** 详情 → 试用模拟器右阵 Side（与 store.setSide / normalizeSide 的结构一致）。 */

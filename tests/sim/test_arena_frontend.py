@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""排行榜守阵页面（#/arena）：纯函数自检（Node）+ 页面/接口接线静态检查。"""
+"""排行榜守阵页面（#/arena、#/arena/stats）：纯函数自检 + 页面运行期自检（Node）+ 接线静态检查。"""
 import io
 import os
 import shutil
@@ -21,18 +21,28 @@ def _read(*parts):
 
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/arena/data.selftest.mjs）")
 def test_arena_data_selftest():
-    """棋盘/覆盖率/榜单行/配置文案/载入模拟器敌方等纯函数行为（91 项断言）。"""
+    """棋盘/覆盖率/榜单行/配置文案/抓取任务/出场统计等纯函数行为（123 项断言）。"""
     proc = subprocess.run([_node(), os.path.join("web", "js", "arena", "data.selftest.mjs")],
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "守阵页纯函数自检失败：\n" + out
-    assert "通过 91/91" in out, out
+    assert "通过 123/123" in out, out
 
 
 def test_arena_route_registered_and_home_entry():
     main = _read("web", "js", "main.js")
     assert '"./arena/home.js"' in main and '"arena": arenaHome' in main
     assert "#/arena" in _read("web", "js", "runs.js")
+
+
+@pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/arena/pages.selftest.mjs）")
+def test_arena_pages_runtime_selftest():
+    """页面运行期自检（最小 DOM 桩 + fetch 桩）：统计页渲染与排序、抓取面板开关/轮询/日志/结束提示。"""
+    proc = subprocess.run([_node(), os.path.join("web", "js", "arena", "pages.selftest.mjs")],
+                          cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    out = (proc.stdout or "") + (proc.stderr or "")
+    assert proc.returncode == 0, "守阵页面运行期自检失败：\n" + out
+    assert "通过 33/33" in out, out
 
 
 def test_arena_page_adds_config_endpoint_and_does_not_load_official_resources():
@@ -63,6 +73,25 @@ def test_arena_api_helpers_and_routes_registered():
         assert helper in server
 
 
+def test_arena_jobs_entry_helpers_routes_and_panel():
+    """网页抓取入口：三条接口 + 页面面板（只在打开时轮询，离开页面 clearInterval）。"""
+    api = _read("web", "js", "api.js")
+    for name in ("arenaJobs:", "arenaJobStart:", "arenaJobLog:"):
+        assert name in api, name
+    server = _read("aoqi_sim", "webserver.py")
+    for path in ('"/api/arena/jobs"', '"/api/arena/jobs/log"', '"/api/arena/jobs/start"'):
+        assert path in server, path
+    for helper in ("_arena_jobs_index", "_arena_jobs_log", "_arena_jobs_start", "_arena_job_dir"):
+        assert helper in server, helper
+    page = _read("web", "js", "arena", "home.js")
+    assert "自动抓取" in page and "clearInterval" in page
+    assert "api.arenaJobs" in page and "api.arenaJobStart" in page and "api.arenaJobLog" in page
+    # 醒目提示：UAC 由用户点、游戏要在大厅（原文照规格）
+    assert "UAC" in page and "游戏已登录并停在大厅" in page
+    # 任务从运行中变成已结束时给刷新入口
+    assert "抓取完成" in page and "点此刷新数据" in page
+
+
 def test_sim_home_accepts_arena_enemy_source():
     """模拟器右阵：预览查询串带 arena_*，来源校验接受 arena，卡片显示排行榜标签与入口。"""
     home = _read("web", "js", "sim", "home.js")
@@ -79,3 +108,20 @@ def test_arena_side_helper_matches_sim_side_shape():
     source = _read("web", "js", "arena", "data.js")
     for key in ("formation:", "affix:", "extras:", "scene_plugins_off:", "scene_plugins_add:", "pvp:"):
         assert key in source, key
+
+
+def test_arena_stats_page_route_and_helpers():
+    """出场统计页：新路由 + 接口 + 统计页用到的纯函数与返回守阵页链接。"""
+    main = _read("web", "js", "main.js")
+    assert '"./arena/stats.js"' in main and '"arena/stats": arenaStats' in main
+    api = _read("web", "js", "api.js")
+    assert "arenaStats:" in api and "/api/arena/stats" in api
+    server = _read("aoqi_sim", "webserver.py")
+    assert '"/api/arena/stats"' in server and "appearance_stats" in server
+    page = _read("web", "js", "arena", "stats.js")
+    assert "api.arenaStats" in page and "返回守阵页" in page and "#/arena/stats" in page
+    for helper in ("percentText", "sortStats", "skinText", "taskCountsText"):
+        assert helper in page, helper
+    # 守阵页工具栏给出入口（带上当前 task 与 file）
+    home = _read("web", "js", "arena", "home.js")
+    assert "精灵出场统计" in home and "#/arena/stats" in home

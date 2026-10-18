@@ -68,6 +68,13 @@ export const api = {
   arenaDefend: (task, params) => getJSON("/api/arena/defend" + query(Object.assign({ task }, params || {}))),
   // 守阵详情的官方配置（加成文字/技能名称/逐只配置）：只在需要时按需加载官方资源
   arenaDefendConfig: (task, params) => getJSON("/api/arena/defend-config" + query(Object.assign({ task }, params || {}))),
+  // 抓取任务：网页发起（会弹 UAC）→ 提权跑 run_job.py → 状态与日志尾部
+  arenaJobs: () => getJSON("/api/arena/jobs"),
+  arenaJobLog: (id, lines) => getJSON("/api/arena/jobs/log" + query({ id, lines })),
+  arenaJobStart: (body) => postJSON("/api/arena/jobs/start", body),
+  // 守阵精灵出场统计：task = 7 个任务之一或 all；group = base（按本体）/ race（按记录 raceId）
+  arenaStats: (task, group, file) => getJSON("/api/arena/stats" + query(Object.assign({ task, group },
+    file ? { file } : {}))),
   opponents: (pcap, port) => getJSON("/api/opponents?pcap=" + q(pcap) + (port ? "&port=" + q(port) : "")),
   simBattle: (run, i) => getJSON("/api/sim-battle?run=" + q(run) + "&i=" + q(i)),
   simRuns: () => getJSON("/api/sim-runs"),

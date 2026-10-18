@@ -12,6 +12,7 @@
 任务固定 7 个（经典/传奇各 3 个战区 + 排位赛传说榜），key 与设计文档一致。
 守阵的 `formation`（`cf`）与 `pets`（`cl`）字段和 `aoqi_sim/opponents.py` 同源，
 `opponent_of()` 直接拼出 `opponents_from_messages()` 同构的对手消息，交给 `pvp_input` 使用。
+`appearance_stats()` 按本体或按记录 raceId 统计守阵精灵的出场次数与出场率（规格 2026-10-18 第 B 节）。
 """
 import glob
 import json
@@ -753,6 +754,100 @@ def _pet_row(record, slot, contract, companion_to):
             "power": _as_int(record.get("zdl")),
             "contract": bool(contract),
             "companion_to": companion_to}
+
+
+# ---------------------------------------------------------------- 出场统计
+
+# 身份口径与 `web/js/arena/data.js` 的 `roleOf` 一致
+ROLE_NAMES = ("主精灵", "契约精灵", "同格附属")
+
+
+def _role_of(pet):
+    """一条守阵精灵记录的身份：同格附属 > 契约精灵 > 主精灵。"""
+    if pet.get("companion_to") is not None:
+        return "同格附属"
+    return "契约精灵" if pet.get("contract") else "主精灵"
+
+
+def appearance_stats(data, task_key=None, base_of=None, names=None):
+    """守阵精灵出场次数与出场率（规格 2026-10-18 第 B 节）。
+
+    - `task_key=None` = 全部 7 个任务（同一玩家出现在两个任务里算两份）；未知 key 抛 KeyError；
+    - `base_of`：`raceId → 本体 raceId` 的函数（None = 按记录 raceId 原样统计）；
+    - `names`：`raceId → 名称` 的函数（None = 用守阵记录里的 `n`）；
+    - 「出场」= 出现在某条守阵的精灵记录里：站位上的主精灵、契约/召唤精灵、同格附属
+      （与 `_pets_of` 的覆盖范围一致）；**同一条守阵里同一个统计键只记 1 次**（出场率 ≤ 100%）；
+    - `roles` 按它在该守阵里的实际身份计（同一条里多个身份都出现就各记 1）；
+    - `skins` 只在按本体统计（`base_of` 非空）时给出，列出归并进来的各外观。
+    """
+    if task_key is None:
+        tasks = list(data["tasks"])
+    else:
+        tasks = [_find_task(data, task_key)]
+    entries = {}
+    record_names = {}                                   # raceId → 记录里的显示名（第一次出现的）
+    total_defends = 0
+    total_pets = 0
+    for task in tasks:
+        for item in task["defends"]:
+            total_defends += 1
+            formation, _formation_names, _warnings = formation_of(item)
+            pets = _pets_of(item, formation)
+            total_pets += len(pets)
+            keys = set()
+            roles = {}
+            skins = {}
+            for pet in pets:
+                race = _as_int(pet.get("race_id"))
+                if race is None:
+                    continue
+                if pet.get("name"):
+                    record_names.setdefault(race, pet["name"])
+                key = _as_int(base_of(race)) if base_of is not None else race
+                if key is None:
+                    continue
+                keys.add(key)
+                roles.setdefault(key, set()).add(_role_of(pet))
+                skins.setdefault(race, key)
+            for key in keys:
+                entry = entries.get(key)
+                if entry is None:
+                    entry = entries[key] = {"key": key, "count": 0,
+                                            "roles": dict((role, 0) for role in ROLE_NAMES),
+                                            "skins": {}, "tasks": {}}
+                entry["count"] += 1
+                for role in roles.get(key, ()):
+                    entry["roles"][role] += 1
+                entry["tasks"][task["key"]] = entry["tasks"].get(task["key"], 0) + 1
+            for race, key in skins.items():
+                bucket = entries[key]["skins"]
+                bucket[race] = bucket.get(race, 0) + 1
+
+    rows = []
+    for entry in entries.values():
+        name = names(entry["key"]) if names is not None else None
+        if not name:
+            # 退回「出现过的记录名」（记录里没有名字时用 raceId，不伪造）
+            for race in entry["skins"]:
+                name = record_names.get(race)
+                if name:
+                    break
+        skins = []
+        if base_of is not None:
+            for race, count in entry["skins"].items():
+                skin_name = record_names.get(race)
+                if not skin_name and names is not None:
+                    skin_name = names(race)
+                skins.append({"race_id": race, "name": skin_name or str(race), "count": count})
+            skins.sort(key=lambda row: (-row["count"], row["race_id"]))
+        rows.append({"key": entry["key"], "name": name or str(entry["key"]),
+                     "count": entry["count"],
+                     "rate": (float(entry["count"]) / total_defends) if total_defends else 0.0,
+                     "roles": entry["roles"], "skins": skins,
+                     "tasks": entry["tasks"] if task_key is None else {}})
+    rows.sort(key=lambda row: (-row["count"], row["key"]))
+    return {"total_defends": total_defends, "total_pets": total_pets,
+            "distinct": len(rows), "rows": rows}
 
 
 def detail(data, task_key, uid=None, name=None):

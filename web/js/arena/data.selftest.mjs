@@ -2,8 +2,9 @@
 // 断言的是页面依赖的行为（棋盘、覆盖率、榜单行、载入模拟器敌方），不测 DOM。
 import {
   DISPLAY_SLOTS, affixLabel, arenaSide, boardCells, collectTime, configLines, coverageShort, coverageText,
-  downloadName, equipmentRows, extraLines, formatTime, nameOf, nameWithBase, panelRows, pvpLabel, rankRows,
-  ratio, roleOf, skillLabel, skillRows, sourceOptions, unknownText,
+  downloadName, equipmentRows, extraLines, formatTime, jobRequest, jobStateText, jobSummary, nameOf,
+  nameWithBase, panelRows, percentText, pvpLabel, rankRows, ratio, roleOf, skillLabel, skillRows, skinText,
+  sortStats, sourceOptions, taskCountsText, unknownText,
 } from "./data.js";
 
 let passed = 0;
@@ -64,8 +65,61 @@ check("榜单没抓到的守阵也列出", rows[3].rank === 7 && rows[3].display
 check("守阵行按名次排在最后", rows[4].rank === null && rows[4].display === "u5");
 check("没有榜单时按守阵 rank 列出", rankRows({ ranks: [], defends: [{ name: "a", rank: 2 }] })
   .map((row) => row.rank).join(",") === "2");
-check("没名次的守阵按名字回榜单", Boolean(rankRows({ ranks: [{ rank: 1, username: "z" }],
+check("名次守阵按名字回榜单", Boolean(rankRows({ ranks: [{ rank: 1, username: "z" }],
   defends: [{ name: "z", rank: null }] })[0].defend));
+
+// ---- 抓取任务
+eq("已结束带退出码", jobStateText({ state: "已结束", finished: 1, exit_code: 0 }), "已结束（退出码 0）");
+eq("失败带退出码", jobStateText({ state: "失败", finished: 1, exit_code: 2 }), "失败（退出码 2）");
+eq("运行中不带退出码", jobStateText({ state: "运行中", finished: null, exit_code: null }), "运行中");
+eq("等待提权", jobStateText({ state: "等待提权" }), "等待提权");
+eq("没有任务时空串", jobStateText(null), "");
+
+eq("表单：单个任务", jobRequest({ kind: "task", task: "legend-zone2", ranks: " 1-5, 8 ", top: "30" }),
+  { kind: "task", task: "legend-zone2", ranks: "1-5,8", top: 30 });
+eq("表单：名次留空不带字段", jobRequest({ kind: "task", task: "paiwei", ranks: "", top: "" }),
+  { kind: "task", task: "paiwei" });
+eq("表单：全量只扫", jobRequest({ kind: "sweep_all", only: "classic" }), { kind: "sweep_all", only: "classic" });
+eq("表单：全量不带只扫", jobRequest({ kind: "sweep_all", only: "" }), { kind: "sweep_all" });
+eq("表单：试点不接受名次", jobRequest({ kind: "pilot", ranks: "1", top: "5" }), { kind: "pilot" });
+check("表单：没选种类报错", Boolean(jobRequest({}).error));
+check("表单：单个任务没选任务报错", Boolean(jobRequest({ kind: "task" }).error));
+check("表单：名次非法报错", Boolean(jobRequest({ kind: "task", task: "paiwei", ranks: "1;a" }).error));
+check("表单：前 N 名超范围报错", Boolean(jobRequest({ kind: "task", task: "paiwei", top: "101" }).error));
+
+eq("摘要：已结束", jobSummary({ job_id: "20261018-113000", kind: "sweep_all", state: "已结束",
+  finished: 1, exit_code: 0, started: 1792290500, args: { kind: "sweep_all", only: "legend" } },
+  { sweep_all: "全量" }), "20261018-113000　全量　已结束（退出码 0）　只扫 legend　开始 " + formatTime(1792290500));
+eq("摘要：单个任务", jobSummary({ job_id: "x", kind: "task", state: "运行中",
+  args: { task: "paiwei" } }, { task: "单个任务" }), "x　单个任务　运行中　paiwei");
+eq("摘要：没有任务", jobSummary(null, {}), "");
+
+// ---- 出场统计
+eq("出场率 12.3%", percentText(0.12345), "12.3%");
+eq("出场率 100%", percentText(1), "100.0%");
+eq("出场率 0", percentText(0), "0.0%");
+eq("出场率缺失", percentText(null), "—");
+eq("出场率非数字", percentText("甲"), "—");
+
+const statRows = [
+  { key: 2, name: "乙", count: 1, rate: 0.5 },
+  { key: 1, name: "甲", count: 3, rate: 1 },
+  { key: 3, name: "丙", count: 3, rate: 0.25 },
+];
+eq("按次数降序（同数按 raceId 升序）", sortStats(statRows, "count", true).map((row) => row.key), [1, 3, 2]);
+eq("按次数升序", sortStats(statRows, "count", false).map((row) => row.key), [2, 1, 3]);
+eq("按出场率降序", sortStats(statRows, "rate", true).map((row) => row.key), [1, 2, 3]);
+eq("按名称升序", sortStats(statRows, "name", false).map((row) => row.name), ["丙", "乙", "甲"]);
+eq("排序不改原数组", statRows.map((row) => row.key), [2, 1, 3]);
+
+eq("外观文案", skinText([{ race_id: 7433, name: "皮肤甲", count: 3 },
+  { race_id: 6984, name: "本体", count: 1 }]), "皮肤甲#7433×3、本体#6984×1");
+eq("没有外观", skinText([]), "");
+eq("外观缺名字退回 raceId", skinText([{ race_id: 7433, name: null, count: 2 }]), "7433×2");
+
+eq("各任务文案（0 的不列）", taskCountsText({ "classic-zone1": 3, paiwei: 1, "legend-zone2": 0 },
+  { "classic-zone1": "经典·战区1", paiwei: "排位赛·传说榜" }), "经典·战区1:3 排位赛·传说榜:1");
+eq("没有各任务数据", taskCountsText({}, {}), "");
 
 // ---- 详情摘要
 eq("同格附属身份", roleOf({ companion_to: 0 }), "同格附属");
