@@ -440,13 +440,22 @@ def _finalize(bucket):
         # 统一补齐字段：合并文件里可能整键缺失；前端与排名逻辑都按「rank 为 None = 没名次」处理
         defend.setdefault("rank", None)
         defend.setdefault("rank_source", None)
-    # 没名次的守阵按玩家名回榜单里找（点击顺序还原的榜单也算）
+    # 没名次的守阵按玩家名回榜单里找（点击顺序还原的榜单也算）。
+    # 实抓的 16_24_O 里 `username` 是数字 UID、昵称在 `nick_name`（名片串末段同昵称），都要能对上。
     rank_by_name = {}
     for entry in ranks:
-        username = entry.get("username")
         rank = _as_int(entry.get("rank"))
-        if isinstance(username, str) and username and rank is not None:
-            rank_by_name.setdefault(username, rank)
+        if rank is None:
+            continue
+        for key in ("username", "nick_name"):
+            value = entry.get(key)
+            if isinstance(value, str) and value:
+                rank_by_name.setdefault(value, rank)
+        card = entry.get("nick_name_card")
+        if isinstance(card, str) and card:
+            tail = card.rsplit("@", 1)[-1]
+            if tail:
+                rank_by_name.setdefault(tail, rank)
     for defend in defends:
         if defend.get("rank") is not None:
             continue

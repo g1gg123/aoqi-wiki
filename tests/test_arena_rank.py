@@ -1231,3 +1231,28 @@ def test_recover_after_abort_cleans_unknown_page(monkeypatch):
     monkeypatch.setattr(sweep, "ensure_lobby", lambda *a, **k: True)
     assert sweep.recover_after_abort(log=lambda *a: None) is True
     assert sweep.recover_after_abort(log=lambda *a: None) is True
+
+
+# ---------------------------------------------------------------- 16_24_O 实抓字段：username 是 UID
+
+def test_16_24_o_links_defend_by_nick_name_when_username_is_uid():
+    """实抓 2026-10-18：16_24_O 条目 `username` 是数字 UID、玩家名在 `nick_name`（名片末段同），
+    守阵消息 `n` 是昵称，必须按昵称关联名次（此前只比 username，5 条守阵全挂不上 rank）。"""
+    from arena_rank import parse
+
+    entries = []
+    for rank in range(1, 11):
+        entries.append("|".join([
+            str(rank), str(100000 + rank), "玩家%d" % rank, "1,2,3", "6", "7",
+            "联盟%d" % rank, "9", "100@称号@%d@玩家%d" % (100000 + rank, rank)]))
+    messages = [
+        {"_cmd": "16_24_O", "p": {"z": {"ext10": "#".join(entries)}}},
+        {"_cmd": "16_24_F", "p": {"uid": 1, "n": "玩家7", "cf": {"ps": "1"},
+                                  "cl": [{"id": 1}]}},
+    ]
+    result = parse.extract_from_messages(messages)
+    defend = result["arena"]["defends"][0]
+    assert defend["rank"] == 7
+    assert defend["rank_source"] == "rank_list"
+    assert defend["context"] == 0
+

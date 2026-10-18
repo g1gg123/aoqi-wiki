@@ -70,7 +70,7 @@ def plan_arena(field, zone, top=50):
                         expect="arena_rank", timeout=20))
     steps.append(_click(ui.ARENA_DETAIL_BUTTONS[int(zone) - 1], 0.5,
                         "打开第 %d 个战区的「详细榜单」" % int(zone),
-                        expect="arena_detail", timeout=20))
+                        expect="arena_detail", timeout=20, retry=True))
     defenders = [ui.ARENA_TOP1_DEFEND] + ui.ARENA_TOP_DEFEND_CELLS
     first_batch = min(top, 5)
     for index in range(first_batch):
@@ -81,7 +81,7 @@ def plan_arena(field, zone, top=50):
     remaining = top - 5
     if remaining > 0:
         steps.append(_click(ui.ARENA_MORE_RANK, 0.5, "打开「更多排名」（第 6 名起）",
-                            expect="arena_more", timeout=12))
+                            expect="arena_more", timeout=12, retry=True))
         pages = int(math.ceil(remaining / 9.0))
         done = 0
         for page in range(pages):
@@ -120,7 +120,7 @@ def plan_paiwei(top=100):
     steps.append(_click(ui.FLYOUT_PAIWEI, 0.5, "进入「排位赛」",
                         expect="paiwei_main", timeout=25))
     steps.append(_click(ui.PAIWEI_OPEN_RANK, 0.5, "打开「查看排行榜」",
-                        expect="paiwei_rank", timeout=20))
+                        expect="paiwei_rank", timeout=20, retry=True))
     rows_per_page = 4
     pages = int(math.ceil(top / float(rows_per_page)))
     done = 0
@@ -158,7 +158,7 @@ def _arena_nav(field, zone):
                expect="arena_rank", timeout=20),
         _click(ui.ARENA_DETAIL_BUTTONS[int(zone) - 1], 0.5,
                "打开第 %d 个战区的「详细榜单」" % int(zone),
-               expect="arena_detail", timeout=20),
+               expect="arena_detail", timeout=20, retry=True),
     ]
 
 

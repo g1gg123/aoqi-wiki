@@ -261,6 +261,23 @@ def test_load_links_defend_rank_by_player_name(tmp_path):
     assert task["coverage"]["rank_linked"] == 1
 
 
+def test_load_links_defend_rank_by_nick_name_when_username_is_uid(tmp_path):
+    """实抓 16_24_O 的 username 是数字 UID，玩家名在 nick_name（名片末段同）；
+    后端合并时也要按昵称把没名次的守阵关联回榜单。"""
+    entry = {"rank": 1, "username": "218482499", "nick_name": "凡潇李",
+             "nick_name_card": "185@只求念头通达@218482499@凡潇李", "ever_max_zdl": 417668}
+    data = load_capture(tmp_path, {
+        "roster-y-rank-data.json": arena_rank_data(
+            job={"mode": "arena", "field": "classic", "zone": 1, "top": 1},
+            ranks=[entry], defends=[defend("凡潇李", 101, rank=None)]),
+    })
+    task = {item["key"]: item for item in data["tasks"]}["classic-zone1"]
+    defend_item = task["defends"][0]
+    assert defend_item["rank"] == 1
+    assert defend_item["rank_source"] == "rank_list"
+    assert task["coverage"]["rank_linked"] == 1
+
+
 def test_load_infers_task_from_filename_without_job(tmp_path):
     data = load_capture(tmp_path, {
         "roster-20261017-101010-classic-zone2-rank-data.json": arena_rank_data(

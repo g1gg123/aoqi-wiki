@@ -180,6 +180,8 @@ python tools/arena_rank/rank_capture.py auto --mode paiwei --ranks 5,9 --out cap
 - `source`：`"pcap"`（pktmon 抓包）或 `"memory"`（内存采集）；
 - `arena.rank_lists[]` / `qc.rank_lists[]`：每次排行榜响应一条（竞技场 `16_24_O`/`16_24_L`、排位 `16_6_10`）；
   - `entries[]`：`rank` 名次、`username` 玩家名、`raw` 原始字段；
+  - **实抓 2026-10-18**：`16_24_O`/`16_24_L` 的 `username` 是数字 UID（如 218482499），
+    玩家昵称在 `nick_name`（`nick_name_card` 末段同）；解析与页面合并都按昵称关联守阵名次；
   - `meta`：浅层标量字段（人工确认战区/场次用）。
 - `arena.defends[]` / `qc.defends[]`：每个玩家一条守阵；
   - `context`：所属榜单序号；`rank`：按玩家名匹配出的名次；`rank_source`：`rank_list`（排行榜名字匹配）或 `click_plan`（点击顺序兜底）；

@@ -33,9 +33,8 @@ echo ============================================================
 echo 扫：经典竞技场 3 战区前50 + 传奇竞技场 3 战区前50 + 排位赛前100
 echo 约 35~50 分钟，全程后台点击（不抢前台，可继续用电脑）。
 echo 请确认：游戏已登录、停在大厅（主页），窗口不要最小化。
-echo 建议先重启 My 登录器（全新客户端会话），否则排行榜详情可能走客户端缓存、
-echo 抓不到榜单响应（守阵仍能抓到，名次会退回点击顺序还原）。
-echo 运行中日志会实时写入上面的文件（可用另一个窗口 Get-Content -Wait 查看进度）。
+echo (Tip: restart the game launcher first for a fresh session - cached rank lists may skip 16_24_O.)
+echo (Progress: this log updates live - run: Get-Content -Wait -Tail 30 capture\sweep-all-log.txt)
 echo.
 
 rem 日志实时写入（python 默认块缓冲，重定向到文件时看不到进度）

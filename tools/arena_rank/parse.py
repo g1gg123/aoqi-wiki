@@ -415,9 +415,28 @@ def extract_from_messages(messages, port_note=None):
             })
 
     # 4) 守阵与榜单关联：优先用「最近一条榜单」的上下文，找不到再全局按名字匹配
+    def entry_names(entry):
+        """榜单条目里可能出现的玩家名：`username`、`nick_name`、名片串末段。
+
+        实抓（2026-10-18）发现 `16_24_O`/`16_24_L` 的 `username` 是数字 UID（如 218482499），
+        玩家昵称在 `nick_name`；守阵消息 `n` 是昵称，所以只比 username 会全部挂不上名次。
+        """
+        names = set()
+        for key in ("username", "nick_name"):
+            value = entry.get(key)
+            if isinstance(value, str) and value:
+                names.add(value)
+        card = entry.get("nick_name_card")
+        if isinstance(card, str) and card:
+            tail = card.rsplit("@", 1)[-1]
+            if tail:
+                names.add(tail)
+        return names
+
     def link(section):
         for defend in section["defends"]:
             defend["rank"] = None
+            defend["rank_source"] = None
             defend["zone_hint"] = None
             candidates = []
             if defend.get("context") is not None:
@@ -431,8 +450,9 @@ def extract_from_messages(messages, port_note=None):
                 seen.add(list_index)
                 rank_list = section["rank_lists"][list_index]
                 for entry in rank_list["entries"]:
-                    if defend.get("name") and entry.get("username") == defend["name"]:
+                    if defend.get("name") and defend["name"] in entry_names(entry):
                         defend["rank"] = entry.get("rank")
+                        defend["rank_source"] = "rank_list"
                         matched_index = list_index
                         break
                 if matched_index is not None:
