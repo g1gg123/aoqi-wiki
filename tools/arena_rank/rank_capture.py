@@ -324,6 +324,8 @@ def do_auto(args):
         executed, failures = sweep.run_plan(plan, log=print)
     finally:
         pcap = capture.stop_capture(etl, pcap)
+    # ESC/连续失败中止时可能停在子页面：停抓包后尽力清场回大厅（不影响已抓数据）
+    sweep.recover_after_abort(log=print)
     print("自动扫榜结束（执行 %d 次点击，状态校验失败 %d 次），抓包：%s"
           % (executed, failures, pcap))
     if args.parse:

@@ -98,6 +98,9 @@ def run_one(job, out_dir, ports, raw_dir=None):
         for warning in result["warnings"][:5]:
             print("警告：%s" % warning)
         print("数据：%s" % data_json)
+    if failures:
+        # 有失败步骤时任务可能停在子页面：尽量清场回大厅，避免下一个任务从半途开始
+        sweep.recover_after_abort(log=print)
     return pcap, data_json, failures
 
 

@@ -309,6 +309,11 @@ python tools/arena_rank/mem_merge.py --dir capture/ --out capture/mem-merged.jso
    并合成 `synthetic` 榜单，避免试点数据完全不可用；要真实榜单请**重启游戏后重跑**。
 3. **日志看不到进度**：Python 输出重定向到文件时是块缓冲。已在两个 `.cmd` 里加
    `PYTHONUNBUFFERED=1`，运行中可另开窗口 `Get-Content -Wait` 看实时日志。
+4. **中止后可能停在奇怪页面**（点击链跑偏误进精英关卡等）：`sweep.run_plan` 现在**连续 3 步**
+   状态校验失败会自动中止（不会继续乱点），ESC 中止同理；两种情况下都会调用
+   `sweep.recover_after_abort` 尽力清场回大厅。`sweep_all` 每个任务有失败时也会清场，
+   避免下一个任务从半途开始。需要关闭该行为时传 `run_plan(..., max_consecutive_failures=0,
+   recover_on_abort=False)`。
 
 ## 常见问题：被踢下线 / 重新登录
 
@@ -335,4 +340,7 @@ python tools/arena_rank/mem_merge.py --dir capture/ --out capture/mem-merged.jso
   （全新客户端会话）后再跑；判断方法：`rank-data.json` 的 `commands` 里有没有 `16_24_O`/`16_6_10`。
 - 界面坐标仍可能随热更新变化；关闭类坐标以 `ui.py` 的 2026-10-18 校准值为准，改版后用
   `calibrate.py`/截图重新校准（状态指纹 `state_probes.json` 也要一起更新）。
+- 全量比试点多两段流程尚未实机验证（2026-10-18）：竞技场「更多排名」翻页（第 6~50 名）与
+  排位赛整条链路（传说榜/每页 4 行「守」/翻页/关闭）。建议全量前先跑试点；若全量在翻页/排位处
+  出现连续失败，会把 timeout 截图存到 `tmp/arena-rank-debug/`，发回即可按截图重新校准。
 - 只在本机操作自己的账号；不修改游戏内存、不伪造请求，全部是真实 UI 点击 + 被动抓包。

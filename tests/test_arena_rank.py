@@ -1125,3 +1125,109 @@ def test_arena_close_coordinates_calibrated():
     assert buttons["arena_more"] == (872, 30)
     assert buttons["arena_rank"] == (915, 39)
     assert buttons["arena"] == (912, 42)
+
+
+# ---------------------------------------------------------------- 中止/连续失败后自动回大厅
+
+def _patch_run_plan_env(monkeypatch, click_ok=False, esc_after=None, lobby_at_start=True):
+    """把 run_plan 用到的窗口/状态/点击全换成假的，返回调用计数器。"""
+    from arena_rank import sweep, ui, win32
+
+    calls = {"recover": 0, "clicks": 0, "esc": 0}
+
+    monkeypatch.setattr(ui, "game_window", lambda title=None: (11, 22, (960, 560)))
+    monkeypatch.setattr(ui, "wait_until_restored",
+                        lambda hwnd, timeout=600.0, log=None: True)
+    monkeypatch.setattr(ui, "wait_for_state",
+                        lambda hwnd, state, timeout=20.0, poll=0.45, log=None:
+                        (lobby_at_start and state == "lobby", 0.0))
+    monkeypatch.setattr(ui, "escape_pressed", lambda: esc_after is not None)
+    monkeypatch.setattr(ui, "sleep", lambda seconds, log=None, abort_check=True: True)
+    monkeypatch.setattr(ui, "save_current", lambda hwnd, state: "tmp/fake.bmp")
+    monkeypatch.setattr(ui, "match_state",
+                        lambda hwnd, state, pixels=None, required=4: False)
+    monkeypatch.setattr(ui, "require_viewport", lambda size: None)
+    monkeypatch.setattr(win32, "client_size", lambda hwnd: (960, 560))
+    monkeypatch.setattr(win32, "window_title", lambda hwnd: "测试窗口")
+
+    class FakeClicker(object):
+        def __init__(self, target):
+            self.target = target
+
+        def click(self, x, y):
+            calls["clicks"] += 1
+
+    monkeypatch.setattr(ui, "Clicker", FakeClicker)
+    monkeypatch.setattr(sweep, "_do_click_step",
+                        lambda clicker, hwnd, step, log: (click_ok, 0.0))
+    monkeypatch.setattr(sweep, "_turn_page", lambda clicker, hwnd, step, log: click_ok)
+    monkeypatch.setattr(sweep, "recover_after_abort",
+                        lambda *args, **kwargs: calls.__setitem__(
+                            "recover", calls["recover"] + 1) or True)
+    return calls
+
+
+def _fake_plan(count):
+    return [{"kind": "click", "x": 10, "y": 20, "wait": 0.0, "note": "步骤%d" % index,
+             "expect": "arena", "retry": True, "timeout": 0.01}
+            for index in range(1, count + 1)]
+
+
+def test_run_plan_aborts_after_consecutive_failures_and_recovers(monkeypatch):
+    """连续 3 步状态校验失败就中止（防止点击链跑偏后继续乱点），并尝试回大厅。"""
+    from arena_rank import sweep
+
+    calls = _patch_run_plan_env(monkeypatch, click_ok=False)
+    executed, failures = sweep.run_plan(_fake_plan(6), log=lambda *a: None)
+    assert executed == 3 and failures == 3
+    assert calls["recover"] == 1
+
+
+def test_run_plan_does_not_abort_on_occasional_failure(monkeypatch):
+    """偶尔失败会重置连续计数：失败-成功-失败…不触发中止。"""
+    from arena_rank import sweep
+
+    calls = _patch_run_plan_env(monkeypatch, click_ok=False)
+    results = iter([False, True, False, True, False, True])
+    monkeypatch.setattr(sweep, "_do_click_step",
+                        lambda clicker, hwnd, step, log: (next(results), 0.0))
+    executed, failures = sweep.run_plan(_fake_plan(6), log=lambda *a: None,
+                                        max_consecutive_failures=2)
+    assert executed == 6 and failures == 3
+    assert calls["recover"] == 0
+
+
+def test_run_plan_esc_aborts_and_recovers(monkeypatch):
+    """ESC 中止时也尽力清场回大厅。"""
+    from arena_rank import sweep, ui
+
+    calls = _patch_run_plan_env(monkeypatch, click_ok=True)
+    monkeypatch.setattr(ui, "escape_pressed", lambda: True)
+    executed, _failures = sweep.run_plan(_fake_plan(3), log=lambda *a: None)
+    assert executed == 0
+    assert calls["recover"] == 1
+
+
+def test_recover_after_abort_skips_when_already_lobby(monkeypatch):
+    from arena_rank import sweep, ui
+
+    called = {"lobby": 0}
+    monkeypatch.setattr(ui, "game_window", lambda title=None: (11, 22, (960, 560)))
+    monkeypatch.setattr(ui, "match_state",
+                        lambda hwnd, state, pixels=None, required=4: state == "lobby")
+    monkeypatch.setattr(sweep, "ensure_lobby",
+                        lambda *a, **k: called.__setitem__("lobby", called["lobby"] + 1) or True)
+    assert sweep.recover_after_abort(log=lambda *a: None) is True
+    assert called["lobby"] == 0
+
+
+def test_recover_after_abort_cleans_unknown_page(monkeypatch):
+    """停在未知页面（例如误点进精英关卡）时调用 ensure_lobby 清场。"""
+    from arena_rank import sweep, ui
+
+    monkeypatch.setattr(ui, "game_window", lambda title=None: (11, 22, (960, 560)))
+    monkeypatch.setattr(ui, "match_state",
+                        lambda hwnd, state, pixels=None, required=4: False)
+    monkeypatch.setattr(sweep, "ensure_lobby", lambda *a, **k: True)
+    assert sweep.recover_after_abort(log=lambda *a: None) is True
+    assert sweep.recover_after_abort(log=lambda *a: None) is True

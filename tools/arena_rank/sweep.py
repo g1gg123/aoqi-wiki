@@ -462,9 +462,37 @@ def ensure_lobby(title=None, log=print, timeout=60.0):
     return False
 
 
+def recover_after_abort(title=None, log=print, timeout=20.0):
+    """中止/连续失败后尽力退回大厅；失败只记日志、不抛异常。
+
+    彩排/试点被 ESC 或用户中断时，脚本可能停在某个子页面（甚至因点击链跑偏误进精英关卡）。
+    这里按「当前界面 → 对应关闭按钮 → 未知页试右上角」尽量清场回大厅，避免把游戏留在奇怪页面。
+    """
+    try:
+        hwnd, _target, _size = ui.game_window(title)
+        if ui.match_state(hwnd, "lobby"):
+            return True
+        log("当前不在大厅，尝试自动退回大厅……")
+        if ensure_lobby(title, log=log, timeout=timeout):
+            return True
+        log("未能自动回到大厅：请手动切回大厅（主页）后再继续。")
+        try:
+            ui.save_current(hwnd, "abort-not-lobby")
+        except Exception:  # noqa: BLE001  截图失败不影响收尾
+            pass
+        return False
+    except Exception as exc:  # noqa: BLE001  回大厅失败不能影响主流程收尾
+        log("自动退回大厅失败：%s" % exc)
+        return False
+
+
 def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_every=0,
-             title=None, on_step=None):
-    """执行步骤；返回 (实际点击次数, 失败状态校验次数)。dry_run 只打印不点击。"""
+             title=None, on_step=None, max_consecutive_failures=3, recover_on_abort=True):
+    """执行步骤；返回 (实际点击次数, 失败状态校验次数)。dry_run 只打印不点击。
+
+    `max_consecutive_failures`：连续这么多步状态校验失败就中止（默认 3），避免点击链跑偏后
+    继续乱点、把游戏带到别的页面；中止时会尽力清场回大厅。`recover_on_abort=False` 可关闭。
+    """
     clicks = count_clicks(plan)
     log("共 %d 步，其中点击 %d 次，预计 %.1f 分钟"
         % (len(plan), clicks, estimate_seconds(plan) / 60.0))
@@ -476,6 +504,13 @@ def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_eve
             log("  [%d/%d] %s (%d,%d) %s%s"
                 % (index, len(plan), action, step["x"], step["y"], step["note"], suffix))
         return 0, 0
+
+    def abort(message):
+        log(message)
+        if recover_on_abort:
+            recover_after_abort(title, log=log)
+        return executed, failures
+
     hwnd, target, size = ui.game_window(title)
     if not ui.wait_until_restored(hwnd, 600.0, log):
         log("窗口一直处于最小化状态，终止。")
@@ -494,12 +529,12 @@ def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_eve
         os.makedirs(checkpoint_dir, exist_ok=True)
     executed = 0
     failures = 0
+    consecutive_failures = 0
     for index, step in enumerate(plan, 1):
         if ui.escape_pressed():
-            log("检测到 ESC，已中止（完成 %d 步）。" % (index - 1))
-            return executed, failures
+            return abort("检测到 ESC，已中止（完成 %d 步）。" % (index - 1))
         if not ui.wait_until_restored(hwnd, 600.0, log):
-            return executed, failures
+            return abort("窗口最小化/等待恢复超时，已中止（完成 %d 步）。" % (index - 1))
         _dismiss_unexpected(hwnd, clicker, log)
         if step["kind"] == "page":
             log("  [%d/%d] %s（翻页 %d,%d）" % (index, len(plan), step["note"],
@@ -511,13 +546,24 @@ def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_eve
         executed += 1
         if not ok:
             failures += 1
+            consecutive_failures += 1
+        else:
+            consecutive_failures = 0
         if on_step is not None:
             try:
                 on_step(index, step, ok)
             except Exception as exc:  # 采集侧回调异常不影响点击流程
                 log("    步骤回调异常（忽略）：%s" % exc)
+        if consecutive_failures >= max_consecutive_failures:
+            try:
+                ui.save_current(hwnd, "consecutive-failures")
+            except Exception:  # noqa: BLE001
+                pass
+            return abort("连续 %d 步状态校验失败，已中止（完成 %d 步，失败 %d 步）——"
+                         "可能是界面坐标/状态指纹与当前版本不符，或游戏不在预期页面。"
+                         % (consecutive_failures, executed, failures))
         if not ui.sleep(step["wait"], log):
-            return executed, failures
+            return abort("检测到 ESC，已中止（完成 %d 步）。" % executed)
         if checkpoint_every and checkpoint_dir and index % checkpoint_every == 0:
             path = os.path.join(checkpoint_dir, "step-%04d.bmp" % index)
             try:
