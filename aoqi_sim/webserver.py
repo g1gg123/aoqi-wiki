@@ -1937,7 +1937,7 @@ def _arena_capture_dir(sim):
 
 
 def _arena_data(sim, name=None):
-    """读 captrue/ 下的采集文件并合并；name 为空 = 合并全部。"""
+    """读 capture/ 下的采集文件并合并；name 为空 = 合并全部。"""
     directory = _arena_capture_dir(sim)
     try:
         return arena_mod.load(directory, name)
