@@ -106,7 +106,7 @@ class SimContext(object):
         """已经加载好的官方资源；**还没加载过时返回 None**（不触发加载、不抛异常）。
 
         给「资源可用就顺手多做一点、不可用也绝不能变慢」的接口用（例如 `/api/arena/defend`
-        的「去皮肤」阵型代码、`/api/formation/encode` 的提示）。
+        的「只用本体」代码与名字、`/api/formation/encode` 的提示）。
         """
         loaded = self._loaded
         return loaded[0] if loaded else None
@@ -2001,8 +2001,8 @@ def _arena_uid(value, label="uid"):
 def _arena_defend(sim, task, uid=None, name=None, file=None):
     """GET /api/arena/defend：单条守阵详情（阵型/名字/代码/精灵表）。
 
-    「去皮肤」代码要按图鉴 `groupRaceId` 算本体，所以只在官方资源**已经加载过**时顺手生成
-    （`loaded_src` 不触发加载）：没加载就保持 None，这个接口必须秒开。
+    「只用本体」的代码与名字要按图鉴 `groupRaceId` 算本体，所以只在官方资源**已经加载过**时
+    顺手换算（`loaded_src` 不触发加载）：没加载就按记录原样返回，这个接口必须秒开。
     """
     if not isinstance(task, str) or not task:
         raise WebDataError("缺少任务参数 task（7 个任务之一：%s）" % "、".join(arena_mod.TASK_KEYS))
@@ -2012,13 +2012,15 @@ def _arena_defend(sim, task, uid=None, name=None, file=None):
     player_name = name if isinstance(name, str) and name else None
     if uid_value is None and player_name is None:
         raise WebDataError("需要 uid 或玩家名 name")
-    base_of = None
+    base_of = name_of = None
     if sim is not None and hasattr(sim, "loaded_src"):
         dictionary = (sim.loaded_src() or {}).get("dictionary") or {}
         if dictionary:
             base_of = _memo(functools.partial(arena_config.base_race, dictionary))
+            name_of = _memo(functools.partial(_arena_name_of, dictionary))
     data = _arena_data(sim, file)
-    detail = arena_mod.detail(data, task, uid=uid_value, name=player_name, base_of=base_of)
+    detail = arena_mod.detail(data, task, uid=uid_value, name=player_name,
+                              base_of=base_of, name_of=name_of)
     if detail is None:
         summary = arena_mod.task_summary(data, task)
         raise NotFound("该名次还没有抓到守阵（%s）" % arena_mod.missing_ranks_text(summary["coverage"]))
@@ -2589,11 +2591,12 @@ def _formation_decode(body):
     return {"formation": decode(code)}
 
 
-def _formation_encode(body):
+def _formation_encode(sim, body):
     """项目内部阵型 → 阵型代码。
 
     `code` 保持原来的内部宽松编码（PVP 镜像等逻辑依赖它）；`game_code` 是**游戏能导入**的
-    官方算法版本（`to_game` + `game_encode`），`game_warnings` 给出规范化与自检提示。
+    官方算法版本（`to_game` + `game_encode`），只写精灵本体（`r` 换本体、不写 `f`），
+    `game_warnings` 给出规范化与自检提示。官方资源不可用时按原编号写出并给一条提示。
     """
     from aoqi_client.formation_code import game_encode, game_parse, to_game
 
@@ -2601,10 +2604,21 @@ def _formation_encode(body):
     if not isinstance(formation, dict):
         raise WebDataError("缺少阵容 formation")
     affix = body.get("affix")
-    obj, warnings = to_game(formation, affix=affix)
+    warnings = []
+    base_of = None
+    if sim is not None:
+        try:                                                  # 资源加载失败不该让「导出代码」失败
+            dictionary = sim.src().get("dictionary") or {}
+        except Exception:                                     # noqa: BLE001 - 含 SimUnavailable
+            dictionary = {}
+        if dictionary:
+            base_of = _memo(functools.partial(arena_config.base_race, dictionary))
+    if base_of is None:
+        warnings.append("官方资源不可用，代码里的精灵按原编号写出（可能是皮肤）")
+    obj, game_warnings = to_game(formation, affix=affix, base_of=base_of)
     game_code = game_encode(obj)
     check = game_parse(game_code)
-    warnings = list(warnings) + list(check["errors"])
+    warnings = warnings + list(game_warnings) + list(check["errors"])
     return {"code": encode(formation), "game_code": game_code, "game_warnings": warnings,
             "note": ENCODED_NOTE}
 
@@ -3243,7 +3257,7 @@ def make_handler(root, web_dir, program_dir, sim=None):
         if path == "/api/formation/decode":
             return _formation_decode(body)
         if path == "/api/formation/encode":
-            return _formation_encode(body)
+            return _formation_encode(sim, body)
         if path == "/api/arena/jobs/start":
             return _arena_jobs_start(need_sim(), body, headers)
         if path == "/api/simulate":

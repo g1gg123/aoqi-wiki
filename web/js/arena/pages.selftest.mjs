@@ -107,14 +107,21 @@ const TASK_VIEW = {
 const DEFEND = {
   task: { key: "classic-zone1", name: "经典·战区1（希望）", scene: "经典竞技场" },
   file: "capture/roster-classic-zone1-rank-data.json", rank: 1, uid: 101, name: "甲", speed: 1200,
-  power: 409707, formation: { ps: [{ p: 0, r: 6984 }], sc: {} }, names: { "6984": "雷" },
+  power: 409707, formation: { ps: [{ p: 0, r: 6984, a: { p: 8, r: 6990 } }], sc: {} },
+  // 后端按图鉴 groupRaceId 换算过：names 与 pets[].name 都已经是本体名
+  names: { "6984": "雷本体", "6990": "契约本体" }, base_applied: true,
   extra: { affix: 6, hero_skill: 306362, psychic_skill: null, element_skill_id: null, tsd: "" },
-  code: "AQ合成LEGEND", code_skin_off: "AQ合成去皮肤LEGEND",
-  pets: [{ slot: 0, instance_id: 11, race_id: 6984, name: "雷", level: 120,
+  code: "AQ合成LEGEND",
+  pets: [{ slot: 0, instance_id: 11, race_id: 6984, name: "雷本体", base_race_id: 6984, level: 120,
     power: 30000, contract: false, companion_to: null }], warnings: [],
 };
+// 配置里那一只是皮肤（记录名「雷皮肤」、本体「雷本体」、玩家昵称「小雷」）：
+// 页面只能显示本体名 + 昵称，绝不出现「皮肤名 ｜ 本体：…」
 const CONFIG = { available: true, affix: { id: 6, desc: "命中率+20%" }, hero_skill: null,
-  psychic_skill: null, transform_skills: [], pets: {}, warnings: [], unknown: {} };
+  psychic_skill: null, transform_skills: [], warnings: [], unknown: {},
+  pets: { 11: { role: "主精灵", name: "雷皮肤", base_name: "雷本体", is_skin: true,
+    custom_name: "小雷", element_name: "神火", jobs: "利爪", carry_kind: null,
+    panel: null, equipment: null, skills: null, unknown: {} } } };
 const KINDS = { pilot: "5 人试点（经典战区1前5）", sweep_all: "全量（经典/传奇各3战区前50 + 排位前100）",
   task: "单个任务", fill_missing: "按已有数据补漏", dry_run: "只预览全量计划（不抓包、不需要管理员）" };
 const JOBS = {
@@ -130,6 +137,9 @@ const FINISHED_JOB = Object.assign({}, RUNNING_JOB, { pending: false, pid: 4321,
 
 let jobsPolls = 0;
 const calls = [];
+// 详情场景：`/api/arena/defend` 按调用顺序给响应，配置接口可挂起或直接失败
+const scenario = { details: [DEFEND], index: 0, configError: null, configPending: false };
+const gates = { release: null };
 globalThis.fetch = async (url, options) => {
   const target = String(url);
   calls.push({ url: target, options });
@@ -137,9 +147,20 @@ globalThis.fetch = async (url, options) => {
   if (target.startsWith("/api/arena/index")) body = INDEX;
   else if (target.startsWith("/api/arena/stats")) body = STATS;
   else if (target.startsWith("/api/arena/task")) body = TASK_VIEW;
-  else if (target.startsWith("/api/arena/defend-config")) body = CONFIG;
-  else if (target.startsWith("/api/arena/defend")) body = DEFEND;
-  else if (target.startsWith("/api/arena/jobs/log")) {
+  else if (target.startsWith("/api/arena/defend-config")) {
+    if (scenario.configError) {
+      return { ok: false, status: 503, json: async () => ({ error: scenario.configError }) };
+    }
+    if (scenario.configPending) {
+      return new Promise((resolve) => {
+        gates.release = () => resolve({ ok: true, status: 200, json: async () => CONFIG });
+      });
+    }
+    body = CONFIG;
+  } else if (target.startsWith("/api/arena/defend")) {
+    body = scenario.details[Math.min(scenario.index, scenario.details.length - 1)];
+    scenario.index += 1;
+  } else if (target.startsWith("/api/arena/jobs/log")) {
     body = { job_id: JOB_ID, lines: ["==== 单个任务 开始 ====", "第一行", "==== 退出码 0 ===="] };
   } else if (target.startsWith("/api/arena/jobs/start")) {
     body = { job_id: JOB_ID, state: "等待提权" };
@@ -203,15 +224,17 @@ check("守阵页有出场统计链接（带 task 与 file 之外的参数）", a
   && node.attrs.href.startsWith("#/arena/stats?task=classic-zone1")));
 check("守阵页仍渲染出守阵详情", homeText.includes("布阵信息") && homeText.includes("复制阵型代码"));
 check("说明文字提示按本体匹配背包", homeText.includes("游戏导入时按本体匹配你的背包精灵"));
-check("有去皮肤代码时多一个按钮", homeText.includes("复制（去皮肤）"));
-const copyMain = findText(homeBox, "复制阵型代码").find((node) => node.tagName === "button");
-const copySkinOff = findText(homeBox, "复制（去皮肤）").find((node) => node.tagName === "button");
+// base_applied 为真：只有一份代码、一个复制按钮，页面上不出现皮肤名或「本体：」字样
+const copyBtns = all(homeBox).filter((node) => node.tagName === "button" && directText(node).includes("复制"));
+eq("只有一个复制按钮", copyBtns.length, 1);
+const copyMain = copyBtns[0];
 copyMain.fire("click");
 await flush(2);
 check("复制阵型代码复制的是 detail.code", clipboard.text === DEFEND.code, clipboard.text);
-copySkinOff.fire("click");
-await flush(2);
-check("复制（去皮肤）复制的是 code_skin_off", clipboard.text === DEFEND.code_skin_off, clipboard.text);
+check("名称列显示本体名与昵称", homeText.includes("雷本体（昵称 小雷）"), homeText.slice(0, 200));
+check("页面不出现「本体：」", !homeText.includes("本体："), homeText.slice(0, 200));
+check("页面不出现「｜ 本体」", !homeText.includes("｜ 本体"));
+check("页面不出现「去皮肤」", !homeText.includes("去皮肤"));
 
 const jobsButton = findText(homeBox, "自动抓取…").find((node) => node.tagName === "button");
 check("抓取面板按钮存在", Boolean(jobsButton));
@@ -261,6 +284,62 @@ check("最近任务列表显示状态与退出码", text(homeBox).includes(JOB_I
 
 jobsButton.fire("click");                 // 收起面板 → 停止轮询
 eq("收起面板后清除定时器", timers.cleared >= 1, true);
+
+// ---------------------------------------------------------------- 详情：本体换算的三种状态
+// 记录原样的详情（官方资源还没加载时后端给的就是这一份）
+const SKIN_DEFEND = Object.assign({}, DEFEND, {
+  names: { "6984": "雷皮肤", "6990": "契约皮肤" }, base_applied: false,
+  pets: [Object.assign({}, DEFEND.pets[0], { name: "雷皮肤", base_race_id: null })],
+});
+// 资源加载后同一份详情的本体版本（后端再取一次给的就是它）
+const BASE_DEFEND = Object.assign({}, DEFEND, {
+  names: { "6984": "雷本体", "6990": "契约本体" }, base_applied: true,
+  pets: [Object.assign({}, DEFEND.pets[0], { name: "雷本体", base_race_id: 6984 })],
+});
+const copyButtons = (box) => all(box).filter((node) => node.tagName === "button"
+  && directText(node).includes("复制阵型代码"));
+
+// ① 配置还在路上 + base_applied 为假：复制按钮禁用，文字提示正在换算本体
+scenario.details = [SKIN_DEFEND, BASE_DEFEND];
+scenario.index = 0;
+scenario.configPending = true;
+const loadingBox = new FakeNode("div");
+const rendering = homePage.render(loadingBox, new URLSearchParams("task=classic-zone1"));
+await flush();
+const loadingCopy = copyButtons(loadingBox);
+eq("配置加载中只有一个复制按钮", loadingCopy.length, 1);
+check("配置加载中复制按钮禁用", loadingCopy[0].disabled === true);
+check("配置加载中提示换算本体中", directText(loadingCopy[0]).includes("换算本体中"),
+  directText(loadingCopy[0]));
+gates.release();
+await rendering;
+scenario.configPending = false;
+
+// ② 配置成功但第一次详情不是本体版本：会再取一次详情，并用第二次的结果渲染
+eq("第一次详情不是本体版本时会再取一次详情", scenario.index, 2);
+const basedText = text(loadingBox);
+check("第二次详情渲染出本体名", basedText.includes("雷本体") && !basedText.includes("雷皮肤"),
+  basedText.slice(0, 200));
+check("换算本体后复制按钮可用", copyButtons(loadingBox)[0].disabled === false);
+check("换算本体后没有「可能含皮肤」提示", !basedText.includes("可能含皮肤"));
+
+// ③ 配置接口失败（资源不可用）：按钮可用、复制的还是记录原样的代码，并提示可能含皮肤
+scenario.details = [SKIN_DEFEND];
+scenario.index = 0;
+scenario.configError = "官方资源加载失败（需要能访问官方资源或已有缓存）";
+const errorBox = new FakeNode("div");
+await homePage.render(errorBox, new URLSearchParams("task=classic-zone1"));
+const errorText = text(errorBox);
+const errorCopy = copyButtons(errorBox);
+eq("配置失败时只有一个复制按钮", errorCopy.length, 1);
+check("配置失败时复制按钮可用", errorCopy[0].disabled === false);
+check("配置失败时不提示换算本体中", !directText(errorCopy[0]).includes("换算本体中"),
+  directText(errorCopy[0]));
+check("配置失败时提示可能含皮肤", errorText.includes("可能含皮肤"), errorText.slice(0, 200));
+errorCopy[0].fire("click");
+await flush(2);
+check("配置失败时复制的是详情里的代码", clipboard.text === SKIN_DEFEND.code, clipboard.text);
+scenario.configError = null;
 
 // ---------------------------------------------------------------- 结果
 const total = passed + failures.length;

@@ -37,12 +37,13 @@ def test_arena_route_registered_and_home_entry():
 
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/arena/pages.selftest.mjs）")
 def test_arena_pages_runtime_selftest():
-    """页面运行期自检（最小 DOM 桩 + fetch 桩）：统计页渲染与排序、抓取面板开关/轮询/日志/结束提示。"""
+    """页面运行期自检（最小 DOM 桩 + fetch 桩）：统计页渲染与排序、抓取面板开关/轮询/日志/结束提示、
+    守阵详情的本体换算三态（加载中/换算后/资源不可用）。"""
     proc = subprocess.run([_node(), os.path.join("web", "js", "arena", "pages.selftest.mjs")],
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "守阵页面运行期自检失败：\n" + out
-    assert "通过 37/37" in out, out
+    assert "通过 52/52" in out, out
 
 
 def test_formation_code_exports_use_game_code():
@@ -60,15 +61,23 @@ def test_formation_code_exports_use_game_code():
     assert "affix === undefined || affix === null ? { formation } : { formation, affix }" in api
 
 
-def test_arena_home_has_skin_off_button_and_hint():
-    """「复制（去皮肤）」只在后端给了 code_skin_off 时出现；说明文字改成按本体匹配背包。"""
+def test_arena_home_only_base_code_and_names():
+    """守阵页只有一份代码（本体代码）：按钮按 base_applied + configState 决定可用性与灰字提示。"""
     page = _read("web", "js", "arena", "home.js")
-    assert "detail.code_skin_off" in page and "复制（去皮肤）" in page
+    assert "code_skin_off" not in page and "复制（去皮肤）" not in page
+    # 配置还在加载（base_applied 为假）时按钮禁用并提示正在换算本体
+    assert "复制阵型代码（换算本体中…）" in page and "configState" in page
+    # 资源不可用（配置接口失败）时按钮可用，并说明名称与代码可能含皮肤
+    assert "官方资源不可用：名称与代码按记录原样，可能含皮肤" in page
     assert "游戏导入时按本体匹配你的背包精灵；没有的精灵会空着。" in page
+    # 名字只显示本体名：棋盘删掉「本体：…」，名称列用配置里的本体名（页面不再调 nameWithBase）
+    assert "本体：" not in page and "conf.base_name" in page and "nameWithBase" not in page
+    # 配置成功后第一次详情不是本体版本时会再取一次详情，用第二次的结果渲染
+    assert "!detail.base_applied" in page and page.count("api.arenaDefend(") >= 2
     server = _read("aoqi_sim", "webserver.py")
-    # 资源已加载才顺手生成去皮肤版本（loaded_src 不触发加载，/api/arena/defend 仍秒开）
+    # 资源已加载才顺手换算本体（loaded_src 不触发加载，/api/arena/defend 仍秒开）
     assert "sim.loaded_src()" in server
-    assert "code_skin_off" in _read("aoqi_sim", "arena.py")
+    assert "base_applied" in _read("aoqi_sim", "arena.py")
 
 
 def test_arena_page_adds_config_endpoint_and_does_not_load_official_resources():

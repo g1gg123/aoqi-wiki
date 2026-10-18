@@ -416,8 +416,8 @@ def test_detail_includes_extra_code_pets_and_identity(tmp_path):
     assert parsed["object"]["v"] == 0 and parsed["object"]["i"] == 17 and parsed["object"]["a"] == 6
     assert parsed["object"]["sc"] == {"h": {"i": 306362}, "p": {"i": 806250},
                                       "ts": {"s": [{"s": [{"p": 8, "i": 0}], "i": 507396}]}}
-    # 没有 base_of 时不给「去皮肤」版本
-    assert detail["code_skin_off"] is None
+    # 没有 base_of（官方资源不可用）时按记录原样给代码，并写明没有换算本体
+    assert detail["base_applied"] is False and "code_skin_off" not in detail
     by_id = {pet["instance_id"]: pet for pet in detail["pets"]}
     assert by_id[11]["slot"] == 0 and by_id[11]["contract"] is False and by_id[11]["companion_to"] is None
     assert by_id[12]["contract"] is True and by_id[12]["slot"] == 8       # 契约精灵占 8 号格
@@ -425,6 +425,91 @@ def test_detail_includes_extra_code_pets_and_identity(tmp_path):
     assert by_id[11]["level"] == 120 and by_id[11]["power"] == 31000
     # 合成数据里 11 号精灵同时写了 sepi=12 与 cepi=13：官方先判召唤，只导出召唤，给一条中文提示
     assert detail["warnings"] == ["精灵 11 同时有契约/召唤与同格附属记录，按官方规则只导出召唤"]
+
+
+# ---------------------------------------------------------------- 详情：只用精灵本体
+
+# 合成图鉴：皮肤 → 本体
+BASE_RACES = {9001: 9000, 9011: 9010, 9021: 9020, 9031: 9030, 9041: 9040}
+BASE_NAMES = {9000: "甲本体", 9010: "附属本体", 9020: "契约本体", 9030: "乙本体", 9040: "未知本体"}
+
+
+def skins_defend(extra=(), ps="21#24#0#0#0#0#0#0#22"):
+    """三只都是皮肤：主精灵 9001（外观 9002）+ 同格附属 9011 + 契约精灵 9021（主人 9031）。"""
+    pets = [record(21, race=9001, name="甲皮肤", fr=9002, cepi=23),
+            record(23, race=9011, name="附属皮肤"),
+            record(24, race=9031, name="乙皮肤", sepi=22),
+            record(22, race=9021, name="契约皮肤")]
+    pets.extend(extra)
+    return defend("皮肤对手", 88, rank=1, rank_source="rank_list",
+                  pets=pets, formation=cf(ps, hs=306362, pcs=806250, tsd="", addpi=6))
+
+
+def skins_detail(tmp_path, **more):
+    data = load_capture(tmp_path, {
+        "roster-a-rank-data.json": arena_rank_data(
+            job={"mode": "arena", "field": "classic", "zone": 1, "top": 5},
+            ranks=[arena_entry(1, "皮肤对手")],
+            defends=[skins_defend(**more)]),
+    })
+    return data
+
+
+def test_detail_base_applied_writes_base_code_and_names(tmp_path):
+    """给了 `base_of`/`name_of`：代码里全是本体、没有 `f`，名字也换成本体名。"""
+    from aoqi_client.formation_code import game_parse
+
+    data = skins_detail(tmp_path)
+    plain = arena.detail(data, "classic-zone1", uid=88)
+    detail = arena.detail(data, "classic-zone1", uid=88, base_of=BASE_RACES.get,
+                          name_of=BASE_NAMES.get)
+    assert plain["base_applied"] is False and "code_skin_off" not in plain
+    assert detail["base_applied"] is True and "code_skin_off" not in detail
+    # formation（棋盘与模拟器右阵用的轻量阵型）保持记录原值，不换本体
+    assert detail["formation"] == plain["formation"]
+    assert detail["formation"]["ps"] == [{"p": 0, "r": 9001, "ar": 2, "a": {"p": 0, "r": 9011}},
+                                         {"p": 1, "r": 9031},
+                                         {"p": 8, "r": 9021}]
+    # 没有 base_of 时代码照记录原样（皮肤 + faceId），作为资源不可用时的退路
+    plain_ps = game_parse(plain["code"])["object"]["ps"]
+    assert plain_ps[0]["r"] == 9001 and plain_ps[0]["f"] == 9002
+    # 本体版本：主精灵与同格附属、召唤精灵的 r 全是本体，且没有任何 f（含 a 里）
+    parsed = game_parse(detail["code"])
+    assert parsed["ok"] is True and parsed["errors"] == []
+    entries = parsed["object"]["ps"]
+    assert [(entry["p"], entry["r"]) for entry in entries] == [(0, 9000), (1, 9030)]
+    for entry in entries:
+        assert "f" not in entry and "f" not in entry["a"]
+    assert entries[0]["a"] == {"p": 0, "r": 9010} and entries[1]["a"] == {"p": 8, "r": 9020}
+    # 名字：names 的键覆盖记录 raceId，值换成本体名
+    assert detail["names"]["9001"] == "甲本体"
+    assert detail["names"]["9011"] == "附属本体" and detail["names"]["9021"] == "契约本体"
+    assert detail["names"]["9031"] == "乙本体"
+    assert plain["names"]["9001"] == "甲皮肤"
+    rows = {pet["instance_id"]: pet for pet in detail["pets"]}
+    assert rows[21]["name"] == "甲本体" and rows[21]["base_race_id"] == 9000
+    assert rows[23]["name"] == "附属本体" and rows[23]["base_race_id"] == 9010
+    assert rows[24]["name"] == "乙本体" and rows[24]["base_race_id"] == 9030
+    assert rows[22]["name"] == "契约本体" and rows[22]["base_race_id"] == 9020
+
+
+def test_detail_base_name_falls_back_without_dictionary_name(tmp_path):
+    """`name_of` 查不到本体名（或没给）：退回同一本体的记录名，最后用 `str(本体)`，不抛异常。"""
+    data = skins_detail(tmp_path, extra=[record(25, race=9000, name="甲本体"),
+                                        record(26, race=9041)],
+                        ps="21#24#25#26#0#0#0#0#22")
+    detail = arena.detail(data, "classic-zone1", uid=88, base_of=BASE_RACES.get,
+                          name_of=lambda race: None)
+    assert detail["base_applied"] is True
+    # 9001 的本体 9000 自己也在阵上（记录名「甲本体」）：用同本体的记录名
+    assert detail["names"]["9001"] == "甲本体"
+    assert detail["names"]["9000"] == "甲本体"
+    # 本体 9010 在阵上没有记录：退回本条的记录名
+    assert detail["names"]["9011"] == "附属皮肤"
+    # 记录里连名字都没有（9041）：最后退回 str(本体)
+    assert detail["names"]["9041"] == "9040"
+    rows = {pet["instance_id"]: pet for pet in detail["pets"]}
+    assert rows[26]["name"] == "9040" and rows[26]["base_race_id"] == 9040
 
 
 def test_detail_missing_returns_none_and_reports_reason(tmp_path):

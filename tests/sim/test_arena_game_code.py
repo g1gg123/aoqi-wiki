@@ -143,7 +143,8 @@ def test_game_formation_of_skin_off_uses_base_of():
     assert pets[1] == {"p": 1, "r": 7532, "ar": 1, "a": {"p": 2, "r": 6797}}
     assert pets[6] == {"p": 6, "r": 7580, "ar": 2, "a": {"p": 6, "r": 7573}}
     assert all("f" not in entry for entry in obj["ps"])
-    assert any("groupRaceId" in message for message in warnings), warnings
+    # 只剩「3 号格的记录不在消息里」这一条：旧版那条「按 groupRaceId 近似」的噪音提示已删
+    assert warnings == ["守阵 3 号格的精灵记录 1817 不在消息里，已跳过"]
 
 
 def test_game_formation_of_skin_off_without_base_of_raises():
@@ -262,23 +263,36 @@ def test_detail_code_is_game_importable(tmp_path):
     pets = by_slot(result["object"])
     assert pets[1] == {"p": 1, "r": 7629, "f": 7607, "ar": 1, "a": {"p": 2, "r": 6797}}
     assert sorted(pets) == [0, 1, 6]
-    # 没有 base_of 时不给「去皮肤」版本（不为了它去加载官方资源）
-    assert detail["code_skin_off"] is None
+    # 没有 base_of（官方资源不可用）时按记录原样给代码，也没有旧的 code_skin_off 字段
+    assert detail["base_applied"] is False and "code_skin_off" not in detail
+    assert detail["names"]["7629"] == "极"
     # 缺记录的提示照旧写进 warnings（不影响导入）
     assert any("1817" in message for message in detail["warnings"]), detail["warnings"]
 
 
-def test_detail_code_skin_off_needs_base_of(tmp_path):
+def test_detail_code_with_base_of_is_base_only(tmp_path):
     data = _write_capture(tmp_path)
     bases = {7629: 7532, 6797: 6797, 7600: 7580, 7576: 7573, 7505: 7505}
-    detail = arena.detail(data, "classic-zone1", uid=101, base_of=bases.get)
-    assert detail["code_skin_off"] is not None
-    result = game_parse(detail["code_skin_off"])
+    names = {7532: "极本体", 7580: "终湮神本体"}
+    detail = arena.detail(data, "classic-zone1", uid=101, base_of=bases.get, name_of=names.get)
+    assert detail["base_applied"] is True and "code_skin_off" not in detail
+    result = game_parse(detail["code"])
     assert result["ok"] is True
     pets = by_slot(result["object"])
-    assert pets[1]["r"] == 7532 and "f" not in pets[1]
+    # 主精灵/召唤/同格附属的 r 都是本体，没有任何 f（含 a 里）
+    assert pets[1] == {"p": 1, "r": 7532, "ar": 1, "a": {"p": 2, "r": 6797}}
     assert pets[6] == {"p": 6, "r": 7580, "ar": 2, "a": {"p": 6, "r": 7573}}
-    assert any("groupRaceId" in message for message in detail["warnings"]), detail["warnings"]
+    assert pets[0] == {"p": 0, "r": 7505}
+    assert all("f" not in entry for entry in result["object"]["ps"])
+    # 名字换成本体名；图鉴查不到本体名时退回记录名
+    assert detail["names"]["7629"] == "极本体" and detail["names"]["7600"] == "终湮神本体"
+    assert detail["names"]["6797"] == "阿瑞斯" and detail["names"]["7576"] == "契约兽"
+    assert detail["names"]["7505"] == "路人"
+    rows = {row["instance_id"]: row for row in detail["pets"]}
+    assert rows[1801]["name"] == "极本体" and rows[1801]["base_race_id"] == 7532
+    assert rows[1398]["name"] == "阿瑞斯" and rows[1398]["base_race_id"] == 6797
+    assert rows[1815]["name"] == "契约兽" and rows[1815]["base_race_id"] == 7573
+    assert rows[1818]["name"] == "路人" and rows[1818]["base_race_id"] == 7505
 
 
 def test_game_formation_of_self_check_failure_goes_to_warnings(monkeypatch):

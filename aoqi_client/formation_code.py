@@ -865,12 +865,35 @@ def _game_combo_of(source, warnings):
     return out
 
 
-def to_game(formation, formation_id=None, affix=None):
+def _base_pet_entry(entry, base_of):
+    """只写本体：`r` 换成 `base_of(r)`，并删掉 `f`（含并进 `a` 的 faceId）。
+
+    `f` 是 faceId（皮肤）；`r` 已经换成本体后再留着它，游戏仍会按皮肤匹配外观，
+    所以要一并删掉。内部条目没有 `r` 时保持原样（不凭空补一个 None，交给 `game_parse` 报错）。
+    """
+    out = dict(entry)
+    out.pop("f", None)
+    if "r" in out:
+        out["r"] = base_of(out["r"])
+    link = out.get("a")
+    if isinstance(link, dict):
+        link = dict(link)
+        link.pop("f", None)
+        if "r" in link:
+            link["r"] = base_of(link["r"])
+        out["a"] = link
+    return out
+
+
+def to_game(formation, formation_id=None, affix=None, base_of=None):
     """项目内部阵型（`decode` 的结果或试用模拟器的 `side.formation`）→ (官方对象, 提示)。
 
     与官方导出对齐的三处：`v`/`i`/`ps` 三个必需键一定写出；契约/召唤精灵只写在召唤者的
     `a` 里（`ar=1`，不再单独占一条 `ps`）；有 `a` 就一定写 `ar`（内部「`ar` 缺省 = 契约」）。
     返回的对象可直接交给 `game_encode`（键顺序也按官方导出排列）。
+
+    `base_of`（raceId → 本体 raceId 的函数）非空时只写精灵本体：每个条目与它 `a` 里的
+    `r` 都换成 `base_of(r)` 并删掉 `f`；为 None 时输出与以前逐字相同。
     """
     if not isinstance(formation, dict):
         raise FormationCodeError("内部阵型必须是对象（实际是 %r）" % (formation,))
@@ -908,6 +931,8 @@ def to_game(formation, formation_id=None, affix=None):
             dropped.add(index)
             break
     pets = [entry for index, entry in enumerate(pets) if index not in dropped]
+    if base_of is not None:
+        pets = [_base_pet_entry(entry, base_of) for entry in pets]
 
     version = formation.get("v")
     if version is not None and version != GAME_LATEST_VERSION:

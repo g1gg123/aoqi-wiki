@@ -722,8 +722,8 @@ def game_formation_of(defend, skin=True, base_of=None):
     按官方规则：契约/召唤精灵只写在召唤者的 `a` 里（`ar=1`、`a.p` 是它自己的格子），
     同格附属（`cepi`）写成 `ar=2` 且 `a.p` 与主人同格；两者都有时只写召唤。
 
-    `skin=False` 时 `r` 换成本体（需要 `base_of`：raceId → 本体 raceId 的函数），
-    并且不写 `f`；这只是用图鉴 `groupRaceId` 链做的近似。
+    `skin=False` 时 `r` 换成本体（需要 `base_of`：raceId → 本体 raceId 的函数）并且不写 `f`；
+    本体按图鉴 `groupRaceId` 链走到根。
     """
     from aoqi_client.formation_code import game_encode, game_parse
     from aoqi_sim.inputs import _parse_transform_segments
@@ -731,8 +731,6 @@ def game_formation_of(defend, skin=True, base_of=None):
     if not skin and base_of is None:
         raise ValueError("skin=False 需要传入 base_of（raceId → 本体 raceId 的函数）")
     warnings = []
-    if not skin:
-        warnings.append("去皮肤按图鉴 groupRaceId 近似，个别多级皮肤可能与游戏不同")
     formation_cf = defend.get("formation") or {}
     records = [record for record in (defend.get("pets") or []) if isinstance(record, dict)]
     by_id = {}
@@ -1015,11 +1013,58 @@ def encode_game_code(defend, skin=True, base_of=None):
     return game_encode(obj)
 
 
-def detail(data, task_key, uid=None, name=None, base_of=None):
+def _base_name_text(names, key, race, base, name_of):
+    """本体名：优先图鉴里的本体名；查不到就退回记录名，最后用本体 raceId（不伪造）。"""
+    name = name_of(base) if name_of is not None else None
+    if not name and base == race:
+        name = names.get(key)
+    if not name:
+        # 同一本体在守阵里另有记录（比如本体自己也在阵上）时，用那条的记录名
+        name = names.get(str(base)) or names.get(key)
+    return name or str(base)
+
+
+def _base_names(names, pets, base_of, name_of):
+    """`names`（键是记录 raceId）→ 本体名；键覆盖原有键与 `pets[].race_id`（规格第 3.1 节）。"""
+    keys = list(names)
+    for pet in pets:
+        race = pet.get("race_id")
+        if race is not None:
+            keys.append(str(race))
+    out = {}
+    for key in keys:
+        if key in out:
+            continue
+        race = _as_int(key)
+        base = _as_int(base_of(race)) if race is not None else None
+        if base is None:
+            out[key] = names.get(key) or key
+            continue
+        out[key] = _base_name_text(names, key, race, base, name_of)
+    return out
+
+
+def _base_pet_rows(pets, names, base_of):
+    """精灵表每行的名字换成本体名，并补 `base_race_id`。"""
+    rows = []
+    for pet in pets:
+        row = dict(pet)
+        race = _as_int(pet.get("race_id"))
+        base = _as_int(base_of(race)) if race is not None else None
+        row["base_race_id"] = base
+        if base is not None:
+            row["name"] = names.get(str(race)) or row.get("name") or ""
+        rows.append(row)
+    return rows
+
+
+def detail(data, task_key, uid=None, name=None, base_of=None, name_of=None):
     """`/api/arena/defend` 的详情结构；该玩家没有守阵时返回 None。
 
-    `code` 是**游戏能导入的**阵型代码（`game_formation_of` + `game_encode`）；`code_skin_off`
-    是「去皮肤」版本，只有调用方给了 `base_of`（raceId → 本体 raceId）时才生成。
+    `code` 是**游戏能导入的**阵型代码（`game_formation_of` + `game_encode`）：调用方给了
+    `base_of`（raceId → 本体 raceId）时只写精灵本体、不写 `f`，`names` 与 `pets[].name`
+    也换成本体名，并返回 `base_applied: True`；没有 `base_of`（官方资源不可用）时照记录原样
+    写出，可能含皮肤，`base_applied: False`。`name_of`（raceId → 图鉴名）可以不给。
     """
     item = defend(data, task_key, uid=uid, name=name)
     spec = task_spec(task_key)
@@ -1030,21 +1075,19 @@ def detail(data, task_key, uid=None, name=None, base_of=None):
     formation, names, formation_warnings = formation_of(item)
     formation_cf = item.get("formation") or {}
     warnings = list(formation_warnings)
-    code = code_skin_off = None
+    base_applied = base_of is not None
+    code = None
     try:
-        obj, game_warnings = game_formation_of(item)
+        obj, game_warnings = game_formation_of(item, skin=not base_applied, base_of=base_of)
         warnings.extend(game_warnings)
         code = game_encode(obj)
     except Exception as exc:                              # 阵型编码失败只影响「复制代码」，不影响查看
         warnings.append("阵型代码生成失败：%s" % exc)
-    if base_of is not None:
-        try:
-            obj, game_warnings = game_formation_of(item, skin=False, base_of=base_of)
-            warnings.extend(game_warnings)
-            code_skin_off = game_encode(obj)
-        except Exception as exc:                          # 去皮肤版本失败不影响主代码
-            warnings.append("去皮肤阵型代码生成失败：%s" % exc)
-    # 两份代码各生成一次，同一条提示会重复：按首次出现顺序去重
+    pets = _pets_of(item, formation)
+    if base_applied:
+        names = _base_names(names, pets, base_of, name_of)
+        pets = _base_pet_rows(pets, names, base_of)
+    # 棋盘的提示与阵型代码的提示可能撞车：按首次出现顺序去重（规矩不变，条数更少）
     warnings = list(OrderedDict.fromkeys(warnings))
     power = _as_int(formation_cf.get("zdl"))
     if power is None:
@@ -1064,8 +1107,8 @@ def detail(data, task_key, uid=None, name=None, base_of=None):
                   "psychic_skill": _positive(formation_cf.get("pcs")),
                   "element_skill_id": element_skill_id(formation_cf.get("tsd")),
                   "tsd": formation_cf.get("tsd") if isinstance(formation_cf.get("tsd"), str) else ""},
+        "base_applied": base_applied,
         "code": code,
-        "code_skin_off": code_skin_off,
-        "pets": _pets_of(item, formation),
+        "pets": pets,
         "warnings": warnings,
     }

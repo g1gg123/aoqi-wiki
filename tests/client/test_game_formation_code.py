@@ -277,6 +277,27 @@ def test_to_game_rejects_bad_formation():
         to_game({"ps": "x"})
 
 
+def test_to_game_base_of_writes_base_race_and_drops_face():
+    """`base_of` 非空时只写本体：主条目与 `a` 的 `r` 都换本体、`f` 全删；不传时逐字不变。"""
+    inner = {"ps": [{"p": 6, "r": 9001, "f": 9002, "a": {"p": 8, "r": 9021, "f": 9022}},
+                    {"p": 8, "r": 9021, "f": 9022}], "sc": {}, "i": 17}
+    bases = {9001: 9000, 9021: 9020}
+    obj, warnings = to_game(inner, base_of=bases.get)
+    assert obj["ps"] == [{"p": 6, "r": 9000, "ar": 1, "a": {"p": 8, "r": 9020}}]
+    assert warnings == []
+    assert game_parse(game_encode(obj))["ok"] is True
+    # 同一份内部阵型不传 base_of：皮肤原值与 f 照旧（旧行为逐字不变）
+    plain, plain_warnings = to_game(inner)
+    assert plain["ps"] == [{"p": 6, "r": 9001, "f": 9002, "ar": 1,
+                            "a": {"p": 8, "r": 9021, "f": 9022}}]
+    assert plain_warnings == []
+    assert to_game(inner, base_of=None)[0] == plain
+    assert game_encode(to_game(inner, base_of=None)[0]) == game_encode(plain)
+    # 真实代码不传 base_of 时仍逐字还原；`base_of` 是恒等函数（本体=自己）时也逐字相同
+    assert game_encode(to_game(decode(CODE1), base_of=None)[0]) == CODE1
+    assert game_encode(to_game(CODE1_OBJECT, base_of=lambda race: race)[0]) == CODE1
+
+
 # ---------------------------------------------------------------- 校验工具
 
 def test_check_game_codes_tool_prints_and_returns_exit_code(capsys):

@@ -8,7 +8,7 @@ import { normalizeSide } from "../sim/side.js";
 import { setSide, setState } from "../sim/store.js";
 import {
   arenaSide, boardCells, collectTime, configLines, coverageShort, coverageText, downloadName,
-  equipmentRows, formatTime, jobRequest, jobStateText, jobSummary, nameWithBase, panelRows, rankRows,
+  equipmentRows, formatTime, jobRequest, jobStateText, jobSummary, panelRows, rankRows,
   roleOf, skillRows, sourceOptions, unknownText,
 } from "./data.js";
 
@@ -204,21 +204,11 @@ function emptyGuide() {
     el("div", { class: "muted" }, "内存采集（pilot_run_mem.cmd）只作应急；完整数据必须用管理员抓包。"));
 }
 
-/** 某个格子的配置条目：同格附属按 companion_to 找，其余按占格找。 */
-function petFor(detail, config, slot, companion) {
-  if (!config) return null;
-  const row = (detail.pets || []).find((item) => item.slot === slot
-    && (item.companion_to === null || item.companion_to === undefined) === !companion);
-  if (!row || row.instance_id === null || row.instance_id === undefined) return null;
-  return (config.pets || {})[String(row.instance_id)] || null;
-}
-
-function boardNode(detail, config) {
+/** 九宫格：名字只显示本体名（后端按图鉴 groupRaceId 换算过），附属行照常显示。 */
+function boardNode(detail) {
   const cells = boardCells(detail.formation, detail.names);
   return el("div", { class: "arena-board" },
     cells.map((cell) => {
-      const main = cell.empty ? null : petFor(detail, config, cell.slot, false);
-      const companion = cell.empty ? null : petFor(detail, config, cell.slot, true);
       return el("div", {
         class: "arena-cell" + (cell.empty ? " empty" : ""),
         title: cell.empty ? "空格" : shortName(cell.name) + "（格 " + (cell.slot + 1) + "）",
@@ -226,10 +216,7 @@ function boardNode(detail, config) {
       el("span", { class: "slotno" }, String(cell.slot + 1)),
       cell.empty ? "—" : el("div", { class: "arena-unit" },
         el("div", {}, shortName(cell.name)),
-        main && main.is_skin ? el("div", { class: "muted" }, "本体：" + (main.base_name || "未知")) : null,
-        cell.companion ? el("div", { class: "muted" }, "附属：" + shortName(cell.companion.name)) : null,
-        companion && companion.is_skin
-          ? el("div", { class: "muted" }, "本体：" + (companion.base_name || "未知")) : null),
+        cell.companion ? el("div", { class: "muted" }, "附属：" + shortName(cell.companion.name)) : null),
       );
     }));
 }
@@ -270,9 +257,10 @@ function petRows(pets, config) {
     }
     const role = conf ? conf.role : roleOf(pet);
     const jobs = conf ? ([conf.element_name, conf.jobs].filter(Boolean).join(" · ") || "未知") : "未知";
-    const shown = conf
-      ? nameWithBase(conf) + (conf.custom_name ? "（昵称 " + conf.custom_name + "）" : "")
-      : name;
+    // 名称列只显示本体名（配置里有图鉴名就用它，否则用详情里的名字，已经是本体名）；
+    // 昵称是玩家自己起的名字，不是皮肤，照常保留
+    const shown = (conf && conf.base_name ? conf.base_name : name)
+      + (conf && conf.custom_name ? "（昵称 " + conf.custom_name + "）" : "");
     rows.push(el("tr", {},
       el("td", { class: "num" }, slot),
       el("td", {}, shown),
@@ -287,7 +275,12 @@ function petRows(pets, config) {
   return rows;
 }
 
-function detailPanel(container, detail, task, config, configError) {
+/**
+ * 守阵详情。`configState` 是配置接口的状态：`"loading"`（还没回来）/`"ok"`/`"error"`（失败）。
+ * 复制按钮只复制 `detail.code` 这一份代码：`detail.base_applied` 为真时就是本体版本，
+ * 为假时说明官方资源还没用上——加载中先禁用，失败或拿不到本体时提示可能含皮肤。
+ */
+function detailPanel(container, detail, task, config, configError, configState) {
   if (!detail) {
     container.replaceChildren(el("div", { class: "muted" },
       "还没有抓到该名次的守阵（" + coverageText(task.coverage) + "）。"));
@@ -296,6 +289,8 @@ function detailPanel(container, detail, task, config, configError) {
   const pets = detail.pets || [];
   const skillLines = configLines(detail.extra, config, AFFIXES);
   const configUnknown = config ? unknownText(config.unknown) : [];
+  const baseApplied = Boolean(detail.base_applied);
+  const waiting = !baseApplied && configState === "loading";
   const copyBtn = el("button", { onclick: async () => {
     try {
       await navigator.clipboard.writeText(detail.code || "");
@@ -303,17 +298,11 @@ function detailPanel(container, detail, task, config, configError) {
     } catch (err) {
       copyBtn.textContent = "复制失败（请手动下载 JSON）";
     }
-  }, title: detail.code || "没有阵型代码" }, "复制阵型代码");
-  if (!detail.code) copyBtn.disabled = true;
-  // 去皮肤版本：按图鉴 groupRaceId 近似算本体，只有资源已加载时后端才会给
-  const copySkinOffBtn = detail.code_skin_off ? el("button", { onclick: async () => {
-    try {
-      await navigator.clipboard.writeText(detail.code_skin_off);
-      copySkinOffBtn.textContent = "已复制（去皮肤）";
-    } catch (err) {
-      copySkinOffBtn.textContent = "复制失败（请手动下载 JSON）";
-    }
-  }, title: detail.code_skin_off }, "复制（去皮肤）") : null;
+  }, title: detail.code || "没有阵型代码" },
+  waiting ? "复制阵型代码（换算本体中…）" : "复制阵型代码");
+  copyBtn.disabled = !detail.code || waiting;
+  const skinHint = !baseApplied && configState !== "loading"
+    ? el("div", { class: "muted" }, "官方资源不可用：名称与代码按记录原样，可能含皮肤") : null;
   const loadBtn = el("button", { onclick: () => {
     setState({ scene: task.scene });
     setSide(1, normalizeSide(arenaSide(detail, task)));
@@ -328,7 +317,7 @@ function detailPanel(container, detail, task, config, configError) {
         + (detail.uid !== null && detail.uid !== undefined ? " · UID " + detail.uid : ""))),
     el("div", { class: "muted" }, "来源：" + String(detail.file || "").replace(/^capture\//, "")),
     el("div", { class: "arena-detail-body" },
-      el("div", {}, boardNode(detail, config)),
+      el("div", {}, boardNode(detail)),
       el("div", {},
         el("h4", {}, "布阵信息"),
         skillLines.length ? el("table", {},
@@ -350,8 +339,9 @@ function detailPanel(container, detail, task, config, configError) {
           el("th", { class: "num" }, "战力"), el("th", {}, "身份")),
       petRows(pets, config))),
     warnBox([].concat(detail.warnings || [], config ? config.warnings || [] : [])),
-    el("div", { class: "controls" }, loadBtn, copyBtn, copySkinOffBtn,
+    el("div", { class: "controls" }, loadBtn, copyBtn,
       el("a", { href: URL.createObjectURL(blob), download: downloadName(task, detail) }, "下载守阵 JSON")),
+    skinHint,
     el("div", { class: "muted" }, "游戏导入时按本体匹配你的背包精灵；没有的精灵会空着。"));
 }
 
@@ -429,22 +419,34 @@ export async function render(c, query) {
   const identityOf = (defend) => String(defend.uid) + "|" + (defend.name || "");
   const loadConfig = async (detail, key) => {
     const token = ++configSeq;
+    let config = null;
+    let configError = null;
     try {
-      const config = await api.arenaDefendConfig(task.key,
+      config = await api.arenaDefendConfig(task.key,
         { uid: detail.uid, name: detail.name, file: file || undefined });
-      if (token !== configSeq || selectedKey !== key) return;
-      detailPanel(detailBox, detail, task, config, null);
     } catch (err) {
-      if (token !== configSeq || selectedKey !== key) return;
-      detailPanel(detailBox, detail, task, null, err && err.message ? err.message : String(err));
+      configError = err && err.message ? err.message : String(err);
     }
+    let shown = detail;
+    if (!configError && !detail.base_applied) {
+      // 第一次取详情时官方资源还没加载（base_applied 为假，名称与代码是皮肤）；
+      // 配置接口已经加载好资源，再取一次详情就是本体版本。第二次失败就保留第一次的结果。
+      try {
+        const again = await api.arenaDefend(task.key, { uid: detail.uid, file: file || undefined });
+        if (again) shown = again;
+      } catch (err) {
+        shown = detail;                                   // 第二次请求失败：用第一次的详情照常渲染配置
+      }
+    }
+    if (token !== configSeq || selectedKey !== key) return;   // 等待期间已切到别的玩家：丢掉这次结果
+    detailPanel(detailBox, shown, task, config, configError, configError ? "error" : "ok");
   };
   const loadDetail = async (row) => {
     if (!row || !row.defend) {
       selectedUid = null;
       selectedKey = null;
       configSeq++;
-      detailPanel(detailBox, null, task, null, null);
+      detailPanel(detailBox, null, task, null, null, "loading");
       return;
     }
     selectedUid = row.defend.uid;
@@ -455,7 +457,7 @@ export async function render(c, query) {
     try {
       const detail = await api.arenaDefend(task.key, { uid: row.defend.uid, file: file || undefined });
       if (selectedKey !== key) return;                    // 等待期间已切到别的玩家
-      detailPanel(detailBox, detail, task, null, null);
+      detailPanel(detailBox, detail, task, null, null, "loading");
       await loadConfig(detail, key);
     } catch (err) {
       detailBox.replaceChildren();
@@ -482,6 +484,6 @@ export async function render(c, query) {
   };
   renderRows();
   const first = rows.find((row) => row.defend);
-  detailPanel(detailBox, null, task, null, null);
+  detailPanel(detailBox, null, task, null, null, "loading");
   if (first) await loadDetail(first);
 }
