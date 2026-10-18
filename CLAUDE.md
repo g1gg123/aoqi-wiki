@@ -149,6 +149,8 @@ python web_main.py                       # 重放查看器：浏览器打开 htt
 
 **工作树目录约定（用户指定，2026-10-10）**：之后新建独立工作树统一放在本仓库 `.worktree/<任务名>/`，采用 `codex/` 分支前缀。创建前核实 `.worktree/` 已被 Git 忽略；按任务需要清理已合并的工作树。该目录约定优先于默认的外部托管工作树位置。
 
-**分批验收约定（用户指定，2026-10-15）**：派给 Antigravity / DeepSeek Harness 等执行者分批实现时，每批的验收（审工作树 diff、跑 `python -m pytest -q`、前端自检、89 场试用回归并与基线 2550/3406、3325/3406 对比、检查禁止事项）一律派给 Sonnet 子代理（Agent 工具 `model: sonnet`）完成。主会话只读子代理报告、抽查关键输出，再决定修正、合并或进入下一批；子代理只报告，不合并、不提交。
+**试用回归重建（2026-10-18，验收 `docs/research/2026-10-18-试用回归重建-验收.md`）**：误删 `output/battle`、`output/sim`、`output/regress` 后，89 场回归只剩 13 场可重建，另把 28 份幸存试用战报补成「新增」场次。清单见 `tools/trial_rebuild_sources.py`，重建用 `tools/rebuild_trial_regress.py <代码目录> --root .`（联网读资源；缓存里有两个版本清单时 `--offline-cache` 会拒绝猜版本）。其余 76 场原始数据永久丢失，仍留在 `CASES` 里，`trial_regress.py`/`regen_trial_inputs.py` 加 `--skip-missing` 跳过。**当前基线**：`python tools/trial_regress.py . <输出> --skip-missing` → 41 场逐点相等 1176/1929、含区间 1528/1929（基线 13 场 764/971、882/971）。上文各处的 89 场数字（2550/3406、4873/5880 等）都是历史记录，已无法复现。删除目录前先查 Windows 目录联接（`Get-ChildItem -Recurse -Attributes ReparsePoint`）。
+
+**分批验收约定（用户指定，2026-10-15）**：派给 Antigravity / DeepSeek Harness 等执行者分批实现时，每批的验收（审工作树 diff、跑 `python -m pytest -q`、前端自检、试用回归并与当前基线对比、检查禁止事项）一律派给 Sonnet 子代理（Agent 工具 `model: sonnet`）完成。主会话只读子代理报告、抽查关键输出，再决定修正、合并或进入下一批；子代理只报告，不合并、不提交。
 
 第四点优化合并前审查（2026-10-10）：最终验收见 `docs/research/2026-10-10-交接第四点优化-Codex验收与合并.md`。常规槽位与技能簿都不得把官方非攻击/未知类别默认成普攻；缺表保留旧输入兼容。Resources 保留三字段解包、provenance 为附加属性。start 明确清单缺失禁止换用其他版本；执行返回表显式传入优先重新解释原始 ses；跳过预测的记录仍保留纯观察。最终测试 3089 项、前端自检 37 项通过；89 场各既有检查不变。

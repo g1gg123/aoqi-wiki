@@ -7,9 +7,14 @@
 tools/regen_trial_inputs.py 再用 --inputs。
 
 用法：python tools/trial_regress.py <代码目录（通常是 .）> <输出目录> [--inputs <新输入目录>] [--cases <用例 JSON>]
+     [--skip-missing]
 在主仓库目录下运行（用主仓库的 output/、cache/、roster）。
 `--cases` 可换成外部用例清单（`[{"name","input","inspection","battle"}, …]`），
 配合 `tools/remap_inspections.py` + `tools/regen_trial_inputs.py --cases` 做「原始 br 重新映射」回归。
+`--skip-missing`：某场的输入（用 `--inputs` 时指新输入）或检查结果不存在时，打印
+「跳过（缺少数据） <名称>」并跳过，不算失败；最后汇总行之后再打印「跳过 N 场」，跳过的场次不写进
+summary.json。不带这个参数时行为与以前完全一样（2026-10-18 重建后仍有场次缺数据，见
+docs/research/2026-10-18-试用回归重建规格.md）。
 """
 import json, os, subprocess, sys
 
@@ -24,13 +29,20 @@ inputs_dir = None
 if "--inputs" in sys.argv:
     inputs_dir = os.path.abspath(sys.argv[sys.argv.index("--inputs") + 1])
 cases = load_cases(sys.argv[sys.argv.index("--cases") + 1]) if "--cases" in sys.argv else CASES
+# --skip-missing：缺数据的场次跳过（重建后 output/battle、output/sim 里仍有没恢复的场次）
+skip_missing = "--skip-missing" in sys.argv
 
 total_ok = total = total_fit = 0
 fails = []
 per = {}
+skipped = 0
 for name, inp, insp, n in cases:
     if inputs_dir is not None:
         inp = os.path.join(inputs_dir, name + ".json")
+    if skip_missing and not (os.path.exists(inp) and os.path.exists(insp)):
+        skipped += 1
+        print("跳过（缺少数据）", name)
+        continue
     out = os.path.join(out_root, name)
     cmd = [sys.executable, os.path.join(code, "battle_sim_main.py"), "replay", "--input", inp,
            "--inspection", insp, "--battle", str(n), "--out", out]
@@ -59,4 +71,6 @@ for name, inp, insp, n in cases:
 print("场次", len(per), "/", len(cases), "逐点相等", total_ok, "/", total, "逐点相等或落在区间", total_fit, "/", total)
 for f in fails:
     print("失败", f)
+if skip_missing:
+    print("跳过 %d 场" % skipped)
 json.dump(per, open(os.path.join(out_root, "summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=0)

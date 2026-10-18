@@ -1,4 +1,13 @@
-"""试用回归的场次：(名称, 旧输入, 战报检查结果, 场次)。trial_regress.py 与 regen_trial_inputs.py 共用。"""
+"""试用回归的场次：(名称, 旧输入, 战报检查结果, 场次)。trial_regress.py 与 regen_trial_inputs.py 共用。
+
+「新增」组由 tools/trial_rebuild_sources.py 的 SOURCES 提供（2026-10-18 重建规格第二步）：
+原来的 89 场里有 13 场能从幸存战报重建（基线），另有 28 份幸存战报原来不在回归里（新增）。
+"""
+try:                                        # 作为 tools.xxx 导入时走包内相对导入
+    from .trial_rebuild_sources import SOURCES as REBUILD_SOURCES
+except ImportError:                         # 作为顶层模块导入时（tools 目录已在 sys.path 上）
+    from trial_rebuild_sources import SOURCES as REBUILD_SOURCES
+
 CASES = []
 for n in range(1, 12):
     CASES.append(("t3-%d" % n, "output/sim/t3/in-%d.json" % n, "output/battle/trial-3/battle-inspection.json", n))
@@ -42,6 +51,14 @@ for n in range(1, 7):
     CASES.append(("trial-35-%d" % n, "output/sim/trial-35/in-%d.json" % n,
                   "output/battle/trial-35/battle-inspection.json", n))
 
+# 「新增」场次（2026-10-18 重建规格第二步）：原不在回归里、本次从幸存战报补进来的 28 场。
+# 名称与三个路径都取自 tools/trial_rebuild_sources.py 的 SOURCES（group == "新增"），顺序同清单；
+# 它们没有旧基线，重建后的输入在 output/sim/rebuilt/ 下。原 89 场里数据丢失的场次仍留在上面的 CASES 里，
+# 由 trial_regress.py / regen_trial_inputs.py 的 --skip-missing 跳过（不写进 summary.json）。
+for _entry in REBUILD_SOURCES:
+    if _entry.get("group") == "新增":
+        CASES.append((_entry["name"], _entry["input"], _entry["inspection"], _entry["battle"]))
+
 # 试用时手动卸下的养成插件：`{场次名: ["阵营:单位ID=-插件ID", ...]}`，与 `--unit-plugin` 同一写法。
 # tools/regen_trial_inputs.py 生成每场时把这些项追加成 `--unit-plugin`（放进 base_args，第一次装配就带上），
 # 与 `_plugin_args` 算出的手工插件参数合并去重；冲突时以本表为准并打印提示。
@@ -76,6 +93,8 @@ TRIAL_PLUGIN_OVERRIDES = {
 # 只收探测「已定」的场次（外加规格固定防御的 10-05 两场）；探测「未定」的场次
 # trial-32-D（以及在 2026-10-16-mh-probe 之前的 trial-28-c、trial-28-d、
 # trial-30-yyw+fns+ng-vs-wzmm）一律不写，宁可留空也不猜值。
+# trial-33-miracle 例外：奇迹队的探测随旧输入一起丢了，四项超属性按奇迹五王机制规格写死 10 万、
+# 生命取战报开战生命（2026-10-18 重建规格第二步），不是探测选出来的。
 # 探测记录：output/regress/2026-10-16-wb-probe/whiteboard-probe.md 与
 # output/regress/2026-10-16-mh-probe/whiteboard-probe.md（后者是修正冥皇与末炎的诛敌不息、
 # 月影王给契约的固伤提升只 1 次出手之后重跑的，trial-28-c/28-d/30-ng 三场因此转为「已定」）。
@@ -134,4 +153,8 @@ WHITEBOARD_PANELS = {
     # 攻击：白板出伤 5181×20；防御：探测 10 万 含区间 76/76
     "trial-32-C2": {"超物攻": 100000, "超魔攻": 100000, "超物防": 100000, "超魔防": 100000,
                     "生命": 1000004474},
+    # 攻击与防御：奇迹五王机制规格写明白板四项超属性各 10 万；
+    # 生命取战报开战生命（2026-10-18 重建规格第二步：清单里 panels 为空，四项攻防与生命都由此表提供）
+    "trial-33-miracle": {"超物攻": 100000, "超魔攻": 100000, "超物防": 100000, "超魔防": 100000,
+                         "生命": 1000005576},
 }

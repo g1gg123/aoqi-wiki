@@ -1,7 +1,7 @@
 """用当前代码重新生成试用回归的战斗输入，并沿用旧输入里的白板面板与手工增减的养成插件。
 
 用法：python tools/regen_trial_inputs.py <代码目录> <新输入目录>
-      [--cases <用例 JSON>] [--offline-cache] [--cache <官方缓存目录>]
+      [--cases <用例 JSON>] [--skip-missing] [--offline-cache] [--cache <官方缓存目录>]
 在主仓库目录下运行（读主仓库的 output/、cache/）。生成后：
     python tools/trial_regress.py <代码目录> <输出目录> --inputs <新输入目录> [--cases <用例 JSON>]
 
@@ -17,6 +17,9 @@ tools/whiteboard_panel_probe.py 复用 override_args / merge_plugin_args，走�
 
 `--cases <用例 JSON>`：改用外部用例清单（`[{"name","input","inspection","battle"}, …]`，
 可由 `tools/remap_inspections.py` 生成），用于「从原始 br 重新映射 inspection」后的回归；覆盖表按名称同样生效。
+`--skip-missing`：旧输入或检查结果不存在的场次跳过（`regen-report.json` 里记 `{"skipped": "缺少数据"}`，
+并打印「跳过（缺少数据） <名称>」）；不带时行为不变。2026-10-18 重建后仍有场次缺数据，
+见 docs/research/2026-10-18-试用回归重建规格.md。
 `--offline-cache`：只读 `--cache` 指向的本地缓存读官方资源，不联网。
 """
 import json
@@ -208,9 +211,15 @@ def main():
         resource_args.append("--offline-cache")
     if "--cache" in argv:
         resource_args += ["--cache", argv[argv.index("--cache") + 1]]
+    # --skip-missing：旧输入或检查结果不存在的场次跳过（重建后仍有没恢复的场次）
+    skip_missing = "--skip-missing" in argv
     os.makedirs(out_root, exist_ok=True)
     report = {}
     for name, inp, insp, n in cases:
+        if skip_missing and not (os.path.exists(inp) and os.path.exists(insp)):
+            report[name] = {"skipped": "缺少数据"}
+            print("跳过（缺少数据）", name)
+            continue
         old = json.load(open(inp, encoding="utf-8"))
         out = os.path.join(out_root, name + ".json")
         overrides = override_args(name)
