@@ -17,6 +17,7 @@
 import glob
 import json
 import os
+from collections import OrderedDict
 
 # 7 个任务的固定表：顺序就是页面/报告的展示顺序（设计文档 2026-10-18 第 3.1 节）
 TASKS = (
@@ -690,6 +691,162 @@ def formation_of(defend):
     return formation, names, warnings
 
 
+def _game_race_of(record, slot, warnings, base_of, skin, name=None):
+    """精灵记录 → 官方对象的 `(r, f)`：保留皮肤时 `r` 原值、`f` 取 faceId（与 r 相同就省）。"""
+    race = _as_int(record.get("r"))
+    if race is None:
+        warnings.append("守阵 %s的精灵记录 %s 没有种族号，已跳过" % (slot, name or record.get("id")))
+        return None, None
+    if skin:
+        face = _as_int(record.get("fr"))
+        return race, face if face is not None and face > 0 and face != race else None
+    return _as_int(base_of(race)), None
+
+
+def _game_companion_slot(ids, by_id, instance_id):
+    """同格附属的实例号 → 它主人的格子；不在任何一只的 `cepi` 里返回 None。"""
+    for slot, board_id in enumerate(ids):
+        if not board_id:
+            continue
+        record = by_id.get(board_id) or {}
+        if _positive(record.get("cepi")) == instance_id:
+            return slot
+    return None
+
+
+def game_formation_of(defend, skin=True, base_of=None):
+    """守阵原始数据 → (官方阵型对象, warnings)。
+
+    直接从 `cf`（`ps`/`id`/`addpi`/`hs`/`pcs`/`tsd`）与 `cl` 记录生成游戏能导入的对象，
+    **不经过 `formation_of`**（那是给棋盘与 `pvp_input` 用的形状，两者互不影响）。
+    按官方规则：契约/召唤精灵只写在召唤者的 `a` 里（`ar=1`、`a.p` 是它自己的格子），
+    同格附属（`cepi`）写成 `ar=2` 且 `a.p` 与主人同格；两者都有时只写召唤。
+
+    `skin=False` 时 `r` 换成本体（需要 `base_of`：raceId → 本体 raceId 的函数），
+    并且不写 `f`；这只是用图鉴 `groupRaceId` 链做的近似。
+    """
+    from aoqi_client.formation_code import game_encode, game_parse
+    from aoqi_sim.inputs import _parse_transform_segments
+
+    if not skin and base_of is None:
+        raise ValueError("skin=False 需要传入 base_of（raceId → 本体 raceId 的函数）")
+    warnings = []
+    if not skin:
+        warnings.append("去皮肤按图鉴 groupRaceId 近似，个别多级皮肤可能与游戏不同")
+    formation_cf = defend.get("formation") or {}
+    records = [record for record in (defend.get("pets") or []) if isinstance(record, dict)]
+    by_id = {}
+    for record in records:
+        instance_id = _as_int(record.get("id"))
+        if instance_id is not None:
+            by_id[instance_id] = record
+
+    ids = _split_ids(formation_cf.get("ps"))
+    if ids is None:
+        warnings.append("守阵站位 ps 不是 9 项（%r），按全部空格处理" % (formation_cf.get("ps"),))
+        ids = [None] * 9
+    # 排位赛守阵用 -1 表示空格（与 0 相同），不是缺失的精灵记录
+    ids = [instance_id if instance_id is not None and instance_id > 0 else None for instance_id in ids]
+    on_board = [instance_id for instance_id in ids if instance_id]
+    # 「被召唤的实例」= 任何一条站位精灵记录的 sepi 指向的正数实例号
+    summoned = set()
+    for instance_id in on_board:
+        linked = _positive((by_id.get(instance_id) or {}).get("sepi"))
+        if linked is not None:
+            summoned.add(linked)
+
+    pets = []
+    for slot, instance_id in enumerate(ids):
+        if not instance_id or instance_id in summoned:
+            continue                # 空格、以及被召唤精灵（它只出现在召唤者的 a 里）
+        record = by_id.get(instance_id)
+        if record is None:
+            warnings.append("守阵 %d 号格的精灵记录 %d 不在消息里，已跳过" % (slot, instance_id))
+            continue
+        race, face = _game_race_of(record, "%d 号格" % slot, warnings, base_of, skin, instance_id)
+        if race is None:
+            continue
+        entry = {"p": slot, "r": race}
+        if face is not None:
+            entry["f"] = face
+        contract = _positive(record.get("sepi"))
+        companion = _positive(record.get("cepi"))
+        # 官方先判召唤（`isSummonedPet`）、再判携带：两者都有时只写召唤
+        if contract is not None and companion is not None and contract in ids and contract in by_id:
+            warnings.append("精灵 %d 同时有契约/召唤与同格附属记录，按官方规则只导出召唤" % instance_id)
+        link_race, link_face = (None, None)
+        link_kind = None
+        if contract is not None:
+            # 契约/召唤精灵实例 → 它在 `cf.ps` 里的下标（它自己占的格子）
+            if contract not in ids:
+                warnings.append("精灵 %d 的契约/召唤精灵 %d 不在站位上（cf.ps），没有写关联"
+                                % (instance_id, contract))
+            elif contract not in by_id:
+                warnings.append("精灵 %d 的契约/召唤精灵记录 %d 不在消息里，没有写关联"
+                                % (instance_id, contract))
+            else:
+                link_race, link_face = _game_race_of(by_id[contract], "%d 号格的召唤精灵" % slot,
+                                                     warnings, base_of, skin, contract)
+                if link_race is not None:
+                    link_kind = 1
+        if link_race is None and companion is not None:
+            if companion not in by_id:
+                warnings.append("精灵 %d 的同格附属记录 %d 不在消息里，没有写关联" % (instance_id, companion))
+            else:
+                link_race, link_face = _game_race_of(by_id[companion], "%d 号格的同格附属" % slot,
+                                                     warnings, base_of, skin, companion)
+                if link_race is not None:
+                    link_kind = 2
+        if link_race is None:
+            pets.append(entry)
+            continue
+        # 召唤写 `ar=1` 且 `a.p` 是自己占的格子；携带（同格附属）写 `ar=2` 且 `a.p` 与主人同格
+        link = {"p": ids.index(contract) if link_kind == 1 else slot, "r": link_race}
+        if link_face is not None:
+            link["f"] = link_face
+        entry["ar"] = link_kind
+        entry["a"] = link
+        pets.append(entry)
+
+    hero = _positive(formation_cf.get("hs"))
+    psychic = _positive(formation_cf.get("pcs"))
+    segments = []
+    for segment in _parse_transform_segments(formation_cf.get("tsd")):
+        skill_id = _as_int(segment.get("skill_id"))
+        if skill_id is None:
+            warnings.append("守阵 tsd 里的技能号 %r 不是整数，已跳过这一段" % (segment.get("skill_id"),))
+            continue
+        targets = []
+        for record in segment.get("entries") or []:
+            key = record.get("key")
+            slot = ids.index(key) if key in ids else _game_companion_slot(ids, by_id, key)
+            if slot is None:
+                warnings.append("守阵 tsd 的技能 %s 指向实例 %s，但它不在守阵里，已丢掉该条目"
+                                % (skill_id, record.get("raw_key")))
+                continue
+            index = _as_int(record.get("index"))
+            if index is None:
+                warnings.append("守阵 tsd 的技能 %s 条目 %s 没有效果下标，按 0" % (skill_id, record.get("raw_key")))
+                index = 0
+            targets.append({"p": slot, "i": index})
+        segments.append({"s": targets, "i": skill_id})
+
+    formation_id = _as_int(formation_cf.get("id"))
+    if formation_id is None:
+        warnings.append("守阵没有阵型 id（cf.id），按 17（九宫格）")
+        formation_id = 17
+    affix = _as_int(formation_cf.get("addpi"))
+    if affix is None:
+        affix = 0
+    obj = {"v": 0, "ps": pets,
+           "sc": {"h": {"i": hero or 0}, "p": {"i": psychic or 0}, "ts": {"s": segments}},
+           "a": affix, "i": formation_id}
+    check = game_parse(game_encode(obj))
+    if not check["ok"]:
+        warnings.append("阵型代码自检失败：" + "；".join(check["errors"]))
+    return obj, warnings
+
+
 def opponent_of(defend):
     """守阵 → 与 `opponents_from_messages()` 同构的对手消息（`pvp_input` / `lineup_from_opponent` 可直接用）。"""
     records = {}
@@ -850,22 +1007,45 @@ def appearance_stats(data, task_key=None, base_of=None, names=None):
             "distinct": len(rows), "rows": rows}
 
 
-def detail(data, task_key, uid=None, name=None):
-    """`/api/arena/defend` 的详情结构；该玩家没有守阵时返回 None。"""
+def encode_game_code(defend, skin=True, base_of=None):
+    """守阵 → 游戏能导入的阵型代码（`game_formation_of` + `game_encode`）。"""
+    from aoqi_client.formation_code import game_encode
+
+    obj, _warnings = game_formation_of(defend, skin=skin, base_of=base_of)
+    return game_encode(obj)
+
+
+def detail(data, task_key, uid=None, name=None, base_of=None):
+    """`/api/arena/defend` 的详情结构；该玩家没有守阵时返回 None。
+
+    `code` 是**游戏能导入的**阵型代码（`game_formation_of` + `game_encode`）；`code_skin_off`
+    是「去皮肤」版本，只有调用方给了 `base_of`（raceId → 本体 raceId）时才生成。
+    """
     item = defend(data, task_key, uid=uid, name=name)
     spec = task_spec(task_key)
     if item is None:
         return None
+    from aoqi_client.formation_code import game_encode
+
     formation, names, formation_warnings = formation_of(item)
     formation_cf = item.get("formation") or {}
-    code = None
-    try:
-        from aoqi_client.formation_code import encode
-
-        code = encode(formation)
-    except Exception as exc:                              # 阵型编码失败只影响「复制代码」，不影响查看
-        formation_warnings.append("阵型代码生成失败：%s" % exc)
     warnings = list(formation_warnings)
+    code = code_skin_off = None
+    try:
+        obj, game_warnings = game_formation_of(item)
+        warnings.extend(game_warnings)
+        code = game_encode(obj)
+    except Exception as exc:                              # 阵型编码失败只影响「复制代码」，不影响查看
+        warnings.append("阵型代码生成失败：%s" % exc)
+    if base_of is not None:
+        try:
+            obj, game_warnings = game_formation_of(item, skin=False, base_of=base_of)
+            warnings.extend(game_warnings)
+            code_skin_off = game_encode(obj)
+        except Exception as exc:                          # 去皮肤版本失败不影响主代码
+            warnings.append("去皮肤阵型代码生成失败：%s" % exc)
+    # 两份代码各生成一次，同一条提示会重复：按首次出现顺序去重
+    warnings = list(OrderedDict.fromkeys(warnings))
     power = _as_int(formation_cf.get("zdl"))
     if power is None:
         power = _as_int(item.get("power"))
@@ -885,6 +1065,7 @@ def detail(data, task_key, uid=None, name=None):
                   "element_skill_id": element_skill_id(formation_cf.get("tsd")),
                   "tsd": formation_cf.get("tsd") if isinstance(formation_cf.get("tsd"), str) else ""},
         "code": code,
+        "code_skin_off": code_skin_off,
         "pets": _pets_of(item, formation),
         "warnings": warnings,
     }

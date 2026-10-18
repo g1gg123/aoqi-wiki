@@ -74,8 +74,12 @@ async function experimentText(req, seed) {
       + "　元能技 " + (((sc.ts || {}).s || [])[0] ? sc.ts.s[0].i + "（目标 " + (sc.ts.s[0].s[0].p + 1) + " 号格）" : "无"));
     if (side.scene_plugins_off.length) lines.push("  关闭场景插件：" + side.scene_plugins_off.join("、"));
     if (side.scene_plugins_add.length) lines.push("  追加场景插件：" + side.scene_plugins_add.join("、"));
-    try { lines.push("  阵型代码：" + (await api.encodeCode(side.formation)).code + "（待游戏验证；不含自定义养成方案与手工覆盖）"); }
-    catch (e) { lines.push("  阵型代码：无法导出"); }
+    try {
+      const data = await api.encodeCode(side.formation, side.affix);
+      // game_code 是游戏能导入的官方算法版本（旧 code 只在内部用）
+      lines.push("  阵型代码：" + (data.game_code || data.code || "") + "（待游戏验证；不含自定义养成方案与手工覆盖）");
+      if ((data.game_warnings || []).length) lines.push("  阵型代码提示：" + data.game_warnings.join("；"));
+    } catch (e) { lines.push("  阵型代码：无法导出"); }
   }
   return lines.join("\n");
 }

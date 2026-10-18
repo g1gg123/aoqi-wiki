@@ -409,15 +409,22 @@ def test_detail_includes_extra_code_pets_and_identity(tmp_path):
     assert detail["extra"] == {"affix": 6, "hero_skill": 306362, "psychic_skill": 806250,
                                "element_skill_id": 507396, "tsd": "507396&12:0$"}
     assert detail["names"]["6982"] == "[灵初]甲"
-    # 阵型代码可解回同一阵型
-    from aoqi_client.formation_code import decode
-    assert decode(detail["code"]) == detail["formation"]
+    # 阵型代码现在是**游戏能导入**的官方对象（2026-10-18 规格）：不再等于内部 `formation`
+    from aoqi_client.formation_code import game_parse
+    parsed = game_parse(detail["code"])
+    assert parsed["ok"] is True and parsed["errors"] == []
+    assert parsed["object"]["v"] == 0 and parsed["object"]["i"] == 17 and parsed["object"]["a"] == 6
+    assert parsed["object"]["sc"] == {"h": {"i": 306362}, "p": {"i": 806250},
+                                      "ts": {"s": [{"s": [{"p": 8, "i": 0}], "i": 507396}]}}
+    # 没有 base_of 时不给「去皮肤」版本
+    assert detail["code_skin_off"] is None
     by_id = {pet["instance_id"]: pet for pet in detail["pets"]}
     assert by_id[11]["slot"] == 0 and by_id[11]["contract"] is False and by_id[11]["companion_to"] is None
     assert by_id[12]["contract"] is True and by_id[12]["slot"] == 8       # 契约精灵占 8 号格
     assert by_id[13]["companion_to"] == 0 and by_id[13]["slot"] == 0      # 同格附属
     assert by_id[11]["level"] == 120 and by_id[11]["power"] == 31000
-    assert detail["warnings"] == []
+    # 合成数据里 11 号精灵同时写了 sepi=12 与 cepi=13：官方先判召唤，只导出召唤，给一条中文提示
+    assert detail["warnings"] == ["精灵 11 同时有契约/召唤与同格附属记录，按官方规则只导出召唤"]
 
 
 def test_detail_missing_returns_none_and_reports_reason(tmp_path):

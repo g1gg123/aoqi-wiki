@@ -305,6 +305,15 @@ function detailPanel(container, detail, task, config, configError) {
     }
   }, title: detail.code || "没有阵型代码" }, "复制阵型代码");
   if (!detail.code) copyBtn.disabled = true;
+  // 去皮肤版本：按图鉴 groupRaceId 近似算本体，只有资源已加载时后端才会给
+  const copySkinOffBtn = detail.code_skin_off ? el("button", { onclick: async () => {
+    try {
+      await navigator.clipboard.writeText(detail.code_skin_off);
+      copySkinOffBtn.textContent = "已复制（去皮肤）";
+    } catch (err) {
+      copySkinOffBtn.textContent = "复制失败（请手动下载 JSON）";
+    }
+  }, title: detail.code_skin_off }, "复制（去皮肤）") : null;
   const loadBtn = el("button", { onclick: () => {
     setState({ scene: task.scene });
     setSide(1, normalizeSide(arenaSide(detail, task)));
@@ -341,8 +350,9 @@ function detailPanel(container, detail, task, config, configError) {
           el("th", { class: "num" }, "战力"), el("th", {}, "身份")),
       petRows(pets, config))),
     warnBox([].concat(detail.warnings || [], config ? config.warnings || [] : [])),
-    el("div", { class: "controls" }, loadBtn, copyBtn,
-      el("a", { href: URL.createObjectURL(blob), download: downloadName(task, detail) }, "下载守阵 JSON")));
+    el("div", { class: "controls" }, loadBtn, copyBtn, copySkinOffBtn,
+      el("a", { href: URL.createObjectURL(blob), download: downloadName(task, detail) }, "下载守阵 JSON")),
+    el("div", { class: "muted" }, "游戏导入时按本体匹配你的背包精灵；没有的精灵会空着。"));
 }
 
 export async function render(c, query) {

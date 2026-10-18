@@ -82,7 +82,9 @@ export const api = {
   lineups: () => getJSON("/api/lineups"),
   saveLineups: (data) => postJSON("/api/lineups", data),
   decodeCode: (code) => postJSON("/api/formation/decode", { code }),
-  encodeCode: (formation) => postJSON("/api/formation/encode", { formation }),
+  // affix：阵型加成档位（该方 side.affix）；给了就用它，没给就用 formation.a
+  encodeCode: (formation, affix) => postJSON("/api/formation/encode",
+    affix === undefined || affix === null ? { formation } : { formation, affix }),
   simulate: (body) => postJSON("/api/simulate", body),
   trialInspect: (body) => postJSON("/api/trial-replay/inspect", body),
   trialMatch: (body) => postJSON("/api/trial-replay/match", body),

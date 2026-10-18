@@ -102,6 +102,15 @@ class SimContext(object):
     def src(self):
         return self._load()[0]
 
+    def loaded_src(self):
+        """已经加载好的官方资源；**还没加载过时返回 None**（不触发加载、不抛异常）。
+
+        给「资源可用就顺手多做一点、不可用也绝不能变慢」的接口用（例如 `/api/arena/defend`
+        的「去皮肤」阵型代码、`/api/formation/encode` 的提示）。
+        """
+        loaded = self._loaded
+        return loaded[0] if loaded else None
+
     def files(self):
         return self._load()[1]
 
@@ -1990,7 +1999,11 @@ def _arena_uid(value, label="uid"):
 
 
 def _arena_defend(sim, task, uid=None, name=None, file=None):
-    """GET /api/arena/defend：单条守阵详情（阵型/名字/代码/精灵表）。"""
+    """GET /api/arena/defend：单条守阵详情（阵型/名字/代码/精灵表）。
+
+    「去皮肤」代码要按图鉴 `groupRaceId` 算本体，所以只在官方资源**已经加载过**时顺手生成
+    （`loaded_src` 不触发加载）：没加载就保持 None，这个接口必须秒开。
+    """
     if not isinstance(task, str) or not task:
         raise WebDataError("缺少任务参数 task（7 个任务之一：%s）" % "、".join(arena_mod.TASK_KEYS))
     if task not in arena_mod.TASK_BY_KEY:
@@ -1999,8 +2012,13 @@ def _arena_defend(sim, task, uid=None, name=None, file=None):
     player_name = name if isinstance(name, str) and name else None
     if uid_value is None and player_name is None:
         raise WebDataError("需要 uid 或玩家名 name")
+    base_of = None
+    if sim is not None and hasattr(sim, "loaded_src"):
+        dictionary = (sim.loaded_src() or {}).get("dictionary") or {}
+        if dictionary:
+            base_of = _memo(functools.partial(arena_config.base_race, dictionary))
     data = _arena_data(sim, file)
-    detail = arena_mod.detail(data, task, uid=uid_value, name=player_name)
+    detail = arena_mod.detail(data, task, uid=uid_value, name=player_name, base_of=base_of)
     if detail is None:
         summary = arena_mod.task_summary(data, task)
         raise NotFound("该名次还没有抓到守阵（%s）" % arena_mod.missing_ranks_text(summary["coverage"]))
@@ -2572,10 +2590,23 @@ def _formation_decode(body):
 
 
 def _formation_encode(body):
+    """项目内部阵型 → 阵型代码。
+
+    `code` 保持原来的内部宽松编码（PVP 镜像等逻辑依赖它）；`game_code` 是**游戏能导入**的
+    官方算法版本（`to_game` + `game_encode`），`game_warnings` 给出规范化与自检提示。
+    """
+    from aoqi_client.formation_code import game_encode, game_parse, to_game
+
     formation = body.get("formation")
     if not isinstance(formation, dict):
         raise WebDataError("缺少阵容 formation")
-    return {"code": encode(formation), "note": ENCODED_NOTE}
+    affix = body.get("affix")
+    obj, warnings = to_game(formation, affix=affix)
+    game_code = game_encode(obj)
+    check = game_parse(game_code)
+    warnings = list(warnings) + list(check["errors"])
+    return {"code": encode(formation), "game_code": game_code, "game_warnings": warnings,
+            "note": ENCODED_NOTE}
 
 
 def _replays_dir(root):

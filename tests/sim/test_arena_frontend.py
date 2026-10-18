@@ -42,7 +42,33 @@ def test_arena_pages_runtime_selftest():
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "守阵页面运行期自检失败：\n" + out
-    assert "通过 33/33" in out, out
+    assert "通过 37/37" in out, out
+
+
+def test_formation_code_exports_use_game_code():
+    """试用模拟器导出与试用实验单都复制 `game_code`（游戏能导入的那一份）。"""
+    editor = _read("web", "js", "sim", "editor.js")
+    assert "data.game_code || data.code" in editor
+    assert "data.game_warnings || []" in editor
+    assert "api.encodeCode(side.formation, side.affix)" in editor
+    result = _read("web", "js", "sim", "result.js")
+    assert "data.game_code || data.code" in result
+    assert "data.game_warnings" in result and "阵型代码提示：" in result
+    # 内部宽松编码（PVP 镜像）不改
+    assert "encodeFormation" in _read("web", "js", "sim", "side.js")
+    api = _read("web", "js", "api.js")
+    assert "affix === undefined || affix === null ? { formation } : { formation, affix }" in api
+
+
+def test_arena_home_has_skin_off_button_and_hint():
+    """「复制（去皮肤）」只在后端给了 code_skin_off 时出现；说明文字改成按本体匹配背包。"""
+    page = _read("web", "js", "arena", "home.js")
+    assert "detail.code_skin_off" in page and "复制（去皮肤）" in page
+    assert "游戏导入时按本体匹配你的背包精灵；没有的精灵会空着。" in page
+    server = _read("aoqi_sim", "webserver.py")
+    # 资源已加载才顺手生成去皮肤版本（loaded_src 不触发加载，/api/arena/defend 仍秒开）
+    assert "sim.loaded_src()" in server
+    assert "code_skin_off" in _read("aoqi_sim", "arena.py")
 
 
 def test_arena_page_adds_config_endpoint_and_does_not_load_official_resources():

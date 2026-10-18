@@ -532,10 +532,19 @@ export async function render(c, params) {
 
   async function exportCode() {
     try {
-      const data = await api.encodeCode(sideOf(team).formation);
+      const side = sideOf(team);
+      // 传 affix：导出码里的 `a` 要跟「阵型加成」档位一致（`formation.a` 只在导入代码时写入）
+      const data = await api.encodeCode(side.formation, side.affix);
+      // game_code 是游戏能导入的官方算法版本；warnings 是规范化与自检提示（灰字列出）
+      const code = data.game_code || data.code || "";
+      const warnings = data.game_warnings || [];
       openModal("阵型代码", (box, close) => {
-        const ta = el("textarea", { rows: 4, class: "wide", readonly: true }, data.code);
-        box.append(ta, el("div", { class: "sim-warn" }, data.note || "导出代码待游戏验证"),
+        const ta = el("textarea", { rows: 4, class: "wide", readonly: true }, code);
+        // 原生 append 会把 null 插成文字「null」：没有提示时不放这一行
+        box.append(ta);
+        if (warnings.length) box.append(el("div", { class: "muted" }, "提示：" + warnings.join("；")));
+        box.append(
+          el("div", { class: "sim-warn" }, data.note || "导出代码待游戏验证"),
           el("div", { class: "muted" }, "代码不含：自定义养成方案（方案 1–6）、面板覆盖、插件增减、PVP 实例选择。"),
           el("div", { class: "controls" }, el("button", { onclick: () => { ta.select(); try { document.execCommand("copy"); } catch (e) { /* 手动复制 */ } } }, "复制"),
             el("button", { onclick: close }, "关闭")));

@@ -53,6 +53,10 @@ globalThis.setInterval = (fn, ms) => { const handle = { fn, ms }; timers.handles
 globalThis.clearInterval = (handle) => { if (handle) { timers.cleared += 1; handle.cleared = true; } };
 globalThis.window = { addEventListener() {}, removeEventListener() {} };
 globalThis.location = { hash: "", reload() { globalThis.location.reloaded = true; } };
+// 复制按钮走 navigator.clipboard；自检里只记下复制内容（Node 24 的 navigator 是只读 getter）
+const clipboard = { text: null };
+Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true,
+  value: { clipboard: { writeText: async (text) => { clipboard.text = text; } } } });
 
 function all(node, out) {
   const list = out || [];
@@ -105,7 +109,8 @@ const DEFEND = {
   file: "capture/roster-classic-zone1-rank-data.json", rank: 1, uid: 101, name: "甲", speed: 1200,
   power: 409707, formation: { ps: [{ p: 0, r: 6984 }], sc: {} }, names: { "6984": "雷" },
   extra: { affix: 6, hero_skill: 306362, psychic_skill: null, element_skill_id: null, tsd: "" },
-  code: "AQ合成LEGEND", pets: [{ slot: 0, instance_id: 11, race_id: 6984, name: "雷", level: 120,
+  code: "AQ合成LEGEND", code_skin_off: "AQ合成去皮肤LEGEND",
+  pets: [{ slot: 0, instance_id: 11, race_id: 6984, name: "雷", level: 120,
     power: 30000, contract: false, companion_to: null }], warnings: [],
 };
 const CONFIG = { available: true, affix: { id: 6, desc: "命中率+20%" }, hero_skill: null,
@@ -197,6 +202,16 @@ check("守阵页有出场统计链接（带 task 与 file 之外的参数）", a
   && directText(node).includes("精灵出场统计")
   && node.attrs.href.startsWith("#/arena/stats?task=classic-zone1")));
 check("守阵页仍渲染出守阵详情", homeText.includes("布阵信息") && homeText.includes("复制阵型代码"));
+check("说明文字提示按本体匹配背包", homeText.includes("游戏导入时按本体匹配你的背包精灵"));
+check("有去皮肤代码时多一个按钮", homeText.includes("复制（去皮肤）"));
+const copyMain = findText(homeBox, "复制阵型代码").find((node) => node.tagName === "button");
+const copySkinOff = findText(homeBox, "复制（去皮肤）").find((node) => node.tagName === "button");
+copyMain.fire("click");
+await flush(2);
+check("复制阵型代码复制的是 detail.code", clipboard.text === DEFEND.code, clipboard.text);
+copySkinOff.fire("click");
+await flush(2);
+check("复制（去皮肤）复制的是 code_skin_off", clipboard.text === DEFEND.code_skin_off, clipboard.text);
 
 const jobsButton = findText(homeBox, "自动抓取…").find((node) => node.tagName === "button");
 check("抓取面板按钮存在", Boolean(jobsButton));
