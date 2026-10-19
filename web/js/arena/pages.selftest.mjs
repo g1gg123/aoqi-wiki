@@ -1,6 +1,7 @@
 // 排行榜守阵页面的运行期自检（Node + 最小 DOM 桩 + fetch 桩，不连网络、不读真实数据）：
 //   node web/js/arena/pages.selftest.mjs
-// 驱动真实模块：arena/stats.js 的 render（出场统计页）与 arena/home.js 的 render（含「自动抓取…」面板）。
+// 驱动真实模块：arena/stats.js 的 render（出场统计页）与 arena/home.js 的 render
+// （守阵页：抓取入口已搬到「更新数据」页 `#/data`，本页只留一个链接，见 data/pages.selftest.mjs）。
 // 只断言页面接线与渲染结果，不测样式。退出码 0 = 全部通过。
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -48,9 +49,6 @@ class FakeNode {
 globalThis.Node = FakeNode;
 globalThis.document = { createElement: (tag) => new FakeNode(tag) };
 
-const timers = { handles: [], cleared: 0 };
-globalThis.setInterval = (fn, ms) => { const handle = { fn, ms }; timers.handles.push(handle); return handle; };
-globalThis.clearInterval = (handle) => { if (handle) { timers.cleared += 1; handle.cleared = true; } };
 globalThis.window = { addEventListener() {}, removeEventListener() {} };
 globalThis.location = { hash: "", reload() { globalThis.location.reloaded = true; } };
 // 复制按钮走 navigator.clipboard；自检里只记下复制内容（Node 24 的 navigator 是只读 getter）
@@ -122,20 +120,6 @@ const CONFIG = { available: true, affix: { id: 6, desc: "命中率+20%" }, hero_
   pets: { 11: { role: "主精灵", name: "雷皮肤", base_name: "雷本体", is_skin: true,
     custom_name: "小雷", element_name: "神火", jobs: "利爪", carry_kind: null,
     panel: null, equipment: null, skills: null, unknown: {} } } };
-const KINDS = { pilot: "5 人试点（经典战区1前5）", sweep_all: "全量（经典/传奇各3战区前50 + 排位前100）",
-  task: "单个任务", fill_missing: "按已有数据补漏", dry_run: "只预览全量计划（不抓包、不需要管理员）" };
-const JOBS = {
-  kinds: KINDS,
-  tasks: [{ key: "classic-zone1", name: "经典·战区1（希望）" }, { key: "paiwei", name: "排位赛·传说榜" }],
-  jobs: [], running: null, job_dir: "C:/合成/capture/arena-jobs", warnings: [],
-};
-const JOB_ID = "20261018-120000";
-const RUNNING_JOB = { job_id: JOB_ID, kind: "task", state: "等待提权", pending: true, pid: null,
-  finished: null, exit_code: null, started: 1792290500, args: { kind: "task", task: "classic-zone1" } };
-const FINISHED_JOB = Object.assign({}, RUNNING_JOB, { pending: false, pid: 4321, finished: 1792290600,
-  exit_code: 0, state: "已结束" });
-
-let jobsPolls = 0;
 const calls = [];
 // 详情场景：`/api/arena/defend` 按调用顺序给响应，配置接口可挂起或直接失败
 const scenario = { details: [DEFEND], index: 0, configError: null, configPending: false };
@@ -160,15 +144,6 @@ globalThis.fetch = async (url, options) => {
   } else if (target.startsWith("/api/arena/defend")) {
     body = scenario.details[Math.min(scenario.index, scenario.details.length - 1)];
     scenario.index += 1;
-  } else if (target.startsWith("/api/arena/jobs/log")) {
-    body = { job_id: JOB_ID, lines: ["==== 单个任务 开始 ====", "第一行", "==== 退出码 0 ===="] };
-  } else if (target.startsWith("/api/arena/jobs/start")) {
-    body = { job_id: JOB_ID, state: "等待提权" };
-  } else if (target.startsWith("/api/arena/jobs")) {
-    jobsPolls += 1;
-    if (jobsPolls === 1) body = JOBS;                                   // 面板刚打开：还没有任务
-    else if (jobsPolls === 2) body = Object.assign({}, JOBS, { running: RUNNING_JOB });
-    else body = Object.assign({}, JOBS, { jobs: [FINISHED_JOB], running: null });
   } else {
     throw new Error("自检没有准备这个接口：" + target);
   }
@@ -214,11 +189,13 @@ check("按名称升序后第 1 行换成乙", text(rowsOf()[0]).includes("[灵�
 const nameHeadAfter = all(statsBox).find((node) => node.tagName === "th" && directText(node).startsWith("精灵"));
 check("表头显示排序方向", directText(nameHeadAfter).includes("▲"), directText(nameHeadAfter));
 
-// ---------------------------------------------------------------- 守阵页 + 抓取面板
+// ---------------------------------------------------------------- 守阵页（抓取入口已搬到 #/data）
 const homeBox = new FakeNode("div");
 await homePage.render(homeBox, new URLSearchParams("task=classic-zone1"));
 const homeText = text(homeBox);
-check("守阵页有自动抓取入口", homeText.includes("自动抓取…"));
+check("守阵页有「更新数据」入口（抓取入口已搬走）", all(homeBox).some((node) => node.tagName === "a"
+  && node.attrs.href === "#/data" && directText(node).includes("更新数据")));
+check("守阵页不再有抓取面板", !homeText.includes("自动抓取…"));
 check("守阵页有出场统计链接（带 task 与 file 之外的参数）", all(homeBox).some((node) => node.tagName === "a"
   && directText(node).includes("精灵出场统计")
   && node.attrs.href.startsWith("#/arena/stats?task=classic-zone1")));
@@ -235,55 +212,6 @@ check("名称列显示本体名与昵称", homeText.includes("雷本体（昵称
 check("页面不出现「本体：」", !homeText.includes("本体："), homeText.slice(0, 200));
 check("页面不出现「｜ 本体」", !homeText.includes("｜ 本体"));
 check("页面不出现「去皮肤」", !homeText.includes("去皮肤"));
-
-const jobsButton = findText(homeBox, "自动抓取…").find((node) => node.tagName === "button");
-check("抓取面板按钮存在", Boolean(jobsButton));
-jobsButton.fire("click");
-await flush();
-const panelText = text(homeBox);
-check("面板显示 UAC 与游戏状态提醒", panelText.includes("UAC") && panelText.includes("游戏已登录并停在大厅"));
-check("面板列出全部抓取种类", Object.keys(KINDS).every((key) => panelText.includes(KINDS[key])));
-check("种类默认选中试点", all(homeBox).some((node) => node.tagName === "input"
-  && node.attrs.value === "pilot" && node.checked));
-check("面板有任务下拉", all(homeBox).some((node) => node.tagName === "select"
-  && all(node).some((item) => directText(item) === "经典·战区1（希望）")));
-check("面板打开就开始轮询", timers.handles.length >= 1);
-
-// 选「单个任务」（模拟浏览器：同组单选互斥、select.value 默认取第一个选项）→ 点开始抓取
-const pilotRadio = all(homeBox).find((node) => node.tagName === "input"
-  && node.attrs.value === "pilot" && node.checked);
-pilotRadio.checked = false;
-const taskRadio = all(homeBox).find((node) => node.tagName === "input" && node.attrs.value === "task");
-taskRadio.checked = true;
-taskRadio.fire("change");
-const taskSelect = all(homeBox).find((node) => node.tagName === "select"
-  && all(node).some((item) => directText(item) === "经典·战区1（希望）"));
-taskSelect.value = "classic-zone1";        // 浏览器里 select.value 默认是第一个选项
-const startButton = findText(homeBox, "开始抓取").find((node) => node.tagName === "button");
-check("开始抓取按钮存在", Boolean(startButton));
-startButton.fire("click");
-await flush();
-const posted = calls.filter((item) => item.url.startsWith("/api/arena/jobs/start"));
-eq("发起了抓取请求", posted.length, 1);
-eq("请求体是选中的种类", JSON.parse(posted[0].options.body).kind, "task");
-eq("请求体带上任务 key", JSON.parse(posted[0].options.body).task, "classic-zone1");
-check("面板显示正在抓取的任务", text(homeBox).includes("正在抓取：" + JOB_ID), text(homeBox).slice(0, 200));
-check("运行中时按钮显示任务 id", all(homeBox).some((node) => node.tagName === "button"
-  && directText(node).includes("运行中：" + JOB_ID)));
-check("运行中时开始按钮禁用", startButton.disabled === true);
-check("日志尾部用 pre 文本节点显示", all(homeBox).some((node) => node.tagName === "pre"
-  && directText(node).includes("第一行")));
-
-// 下一次轮询：任务已结束 → 提示刷新数据；最近任务列表显示状态与退出码
-timers.handles[0].fn();
-await flush();
-check("任务结束后提示刷新数据", text(homeBox).includes("抓取完成")
-  && text(homeBox).includes("点此刷新数据"));
-check("最近任务列表显示状态与退出码", text(homeBox).includes(JOB_ID)
-  && text(homeBox).includes("已结束（退出码 0）"));
-
-jobsButton.fire("click");                 // 收起面板 → 停止轮询
-eq("收起面板后清除定时器", timers.cleared >= 1, true);
 
 // ---------------------------------------------------------------- 详情：本体换算的三种状态
 // 记录原样的详情（官方资源还没加载时后端给的就是这一份）

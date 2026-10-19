@@ -37,13 +37,13 @@ def test_arena_route_registered_and_home_entry():
 
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/arena/pages.selftest.mjs）")
 def test_arena_pages_runtime_selftest():
-    """页面运行期自检（最小 DOM 桩 + fetch 桩）：统计页渲染与排序、抓取面板开关/轮询/日志/结束提示、
-    守阵详情的本体换算三态（加载中/换算后/资源不可用）。"""
+    """页面运行期自检（最小 DOM 桩 + fetch 桩）：统计页渲染与排序、守阵页的「更新数据」入口、
+    守阵详情的本体换算三态（加载中/换算后/资源不可用）。抓取面板已搬到 #/data（见 test_data_frontend）。"""
     proc = subprocess.run([_node(), os.path.join("web", "js", "arena", "pages.selftest.mjs")],
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "守阵页面运行期自检失败：\n" + out
-    assert "通过 52/52" in out, out
+    assert "通过 36/36" in out, out
 
 
 def test_formation_code_exports_use_game_code():
@@ -109,7 +109,7 @@ def test_arena_api_helpers_and_routes_registered():
 
 
 def test_arena_jobs_entry_helpers_routes_and_panel():
-    """网页抓取入口：三条接口 + 页面面板（只在打开时轮询，离开页面 clearInterval）。"""
+    """抓取任务的后端三条接口不变；抓取面板已搬到「更新数据」页（#/data），守阵页只留一个链接。"""
     api = _read("web", "js", "api.js")
     for name in ("arenaJobs:", "arenaJobStart:", "arenaJobLog:"):
         assert name in api, name
@@ -119,12 +119,12 @@ def test_arena_jobs_entry_helpers_routes_and_panel():
     for helper in ("_arena_jobs_index", "_arena_jobs_log", "_arena_jobs_start", "_arena_job_dir"):
         assert helper in server, helper
     page = _read("web", "js", "arena", "home.js")
-    assert "自动抓取" in page and "clearInterval" in page
-    assert "api.arenaJobs" in page and "api.arenaJobStart" in page and "api.arenaJobLog" in page
-    # 醒目提示：UAC 由用户点、游戏要在大厅（原文照规格）
-    assert "UAC" in page and "游戏已登录并停在大厅" in page
-    # 任务从运行中变成已结束时给刷新入口
-    assert "抓取完成" in page and "点此刷新数据" in page
+    assert "#/data" in page and "更新数据" in page and "updateLink" in page
+    # 面板与轮询都搬走了：守阵页不再有抓取表单、开关与定时器
+    for gone in ("jobsPanel", "收起抓取面板", "clearInterval"):
+        assert gone not in page, gone
+    for gone in ("api.arenaJobs", "api.arenaJobStart", "api.arenaJobLog"):
+        assert gone not in page, gone
 
 
 def test_sim_home_accepts_arena_enemy_source():

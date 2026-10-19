@@ -30,7 +30,8 @@ from aoqi_client.summon import base_race
 from . import arena as arena_mod
 from . import arena_config
 from . import arena_jobs
-from . import trial_replay, webdata
+from . import roster_jobs
+from . import trial_replay, webdata, webjobs
 from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
                      lineup_from_opponent, trial_input)
 from .model import PANEL_KEYS
@@ -47,8 +48,10 @@ STAGING_TTL = 86400                               # 暂存生命周期（1 天�
 STAGING_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 TRIAL_SCENE = "精灵试用"
 ENCODED_NOTE = "导出代码待游戏验证"
-# 抓取任务的启动方式：None = 用 arena_jobs.default_runner（会弹 UAC）；测试里 monkeypatch 成假函数
+# 抓取任务的启动方式：None = 用各自的 default_runner（都会弹 UAC）；测试里 monkeypatch 成假函数。
+# 两个工具都走 pktmon 抓包，所以同一时间只允许一个任务（见 _running_capture_job）。
 ARENA_JOB_RUNNER = None
+ROSTER_JOB_RUNNER = None
 
 
 class RawResponse(object):
@@ -2055,31 +2058,41 @@ def _arena_defend_config(sim, task, uid=None, name=None, file=None):
     return arena_config.defend_config(src, item, catalog_items, _equipment, _skills)
 
 
-# ---------------------------------------------------------------- 抓取任务（#/arena 的「自动抓取…」）
+# ---------------------------------------------------------------- 抓取任务（#/data 的「更新数据」页）
 
 def _arena_job_dir(sim):
-    """抓取任务目录：`<capture_dir>/capture/arena-jobs/`（与采集文件同一口径）。"""
+    """守阵抓取的任务目录：`<capture_dir>/capture/arena-jobs/`（与采集文件同一口径）。"""
     return os.path.join(_arena_capture_dir(sim), "arena-jobs")
 
 
-def _arena_jobs_list(sim):
-    """任务列表（目录不存在就是空列表）；`state` 由 arena_jobs 按状态文件算出。"""
-    return arena_jobs.list_jobs(_arena_job_dir(sim), arena_jobs.pid_alive)
+def _roster_job_dir(sim):
+    """背包/仓库更新的任务目录：`<capture_dir>/capture/roster-jobs/`（与守阵任务并列）。"""
+    return os.path.join(_arena_capture_dir(sim), "roster-jobs")
 
 
 def _write_job_state(directory, job_id, state):
     """写任务状态文件：先写 `.tmp` 再 `os.replace`（与 run_job.py 同一口径）。"""
-    path = os.path.join(directory, job_id + ".json")
-    temp = path + ".tmp"
-    with open(temp, "w", encoding="utf-8") as stream:
-        json.dump(state, stream, ensure_ascii=False, indent=1)
-    os.replace(temp, path)
+    webjobs.write_state(os.path.join(directory, job_id + ".json"), state)
+
+
+def _running_capture_job(sim):
+    """正在跑的抓包任务 → `(任务, 工具名)`；没有就是 `(None, None)`。
+
+    先看守阵、再看背包更新。两处都用 pktmon（全局只有一个抓包会话），
+    所以两个工具共用一个「同一时间只允许一个任务」的判断。
+    """
+    for directory, module, label in ((_arena_job_dir(sim), arena_jobs, "守阵抓取"),
+                                     (_roster_job_dir(sim), roster_jobs, "背包更新")):
+        current = module.running_job(module.list_jobs(directory, module.pid_alive))
+        if current is not None:
+            return current, label
+    return None, None
 
 
 def _arena_jobs_index(sim):
     """GET /api/arena/jobs：种类表 + 7 个任务 + 最近任务 + 正在跑的那个。"""
     directory = _arena_job_dir(sim)
-    jobs = _arena_jobs_list(sim)
+    jobs = arena_jobs.list_jobs(directory, arena_jobs.pid_alive)
     return {"kinds": arena_jobs.KINDS,
             "tasks": [{"key": task["key"], "name": task["name"]} for task in arena_mod.TASKS],
             "jobs": jobs,
@@ -2120,10 +2133,10 @@ def _arena_jobs_start(sim, body, headers=None):
         params = arena_jobs.validate_request(body)
     except ValueError as exc:                           # 参数不合法 → 中文 400（不是 500）
         raise WebDataError(str(exc))
-    current = arena_jobs.running_job(_arena_jobs_list(sim))
+    current, label = _running_capture_job(sim)
     if current is not None:
-        raise WebDataError("已有抓取任务在运行（%s，%s）"
-                           % (current.get("job_id"), current.get("state")))
+        raise WebDataError("已有抓取任务在运行（%s，%s，%s）"
+                           % (current.get("job_id"), label, current.get("state")))
     os.makedirs(directory, exist_ok=True)
     base_id = arena_jobs.new_job_id(time.time())
     job_id, index = base_id, 1
@@ -2131,9 +2144,7 @@ def _arena_jobs_start(sim, body, headers=None):
         index += 1
         job_id = "%s-%d" % (base_id, index)
     params["out"] = os.path.abspath(_arena_capture_dir(sim))
-    placeholder = {"job_id": job_id, "kind": params["kind"], "args": params,
-                   "started": time.time(), "finished": None, "exit_code": None,
-                   "pid": None, "pending": True}
+    placeholder = webjobs.pending_state(job_id, params["kind"], params)
     _write_job_state(directory, job_id, placeholder)
     runner = ARENA_JOB_RUNNER or arena_jobs.default_runner(sim.program_dir)
     try:
@@ -2144,6 +2155,67 @@ def _arena_jobs_start(sim, body, headers=None):
         raise WebDataError("启动抓取失败：%s" % exc)
     return {"job_id": job_id,
             "state": "运行中" if params["kind"] == "dry_run" else "等待提权"}
+
+
+# ---------------------------------------------------------------- 背包与仓库更新任务（#/data 的工具卡 2）
+
+def _roster_jobs_index(sim):
+    """GET /api/roster/jobs：种类表 + 最近任务 + 正在跑的那个。"""
+    directory = _roster_job_dir(sim)
+    jobs = roster_jobs.list_jobs(directory, roster_jobs.pid_alive)
+    return {"kinds": roster_jobs.KINDS,
+            "jobs": jobs,
+            "running": roster_jobs.running_job(jobs),
+            "job_dir": os.path.abspath(directory)}
+
+
+def _roster_jobs_log(sim, job_id, lines=None):
+    """GET /api/roster/jobs/log：日志尾部（id 非法 400、日志不存在 404）。"""
+    if not job_id:
+        raise WebDataError("缺少任务 id（id）")
+    try:
+        tail = roster_jobs.log_tail(_roster_job_dir(sim), job_id, lines)
+    except ValueError as exc:
+        raise WebDataError(str(exc))
+    return {"job_id": job_id, "lines": tail}
+
+
+def _roster_jobs_start(sim, body, headers=None):
+    """POST /api/roster/jobs/start：写占位状态 → 提权启动 `tools/roster/run_job.py`。
+
+    提权仍由用户在 Windows 弹窗里确认（网页不能替用户点 UAC）；启动失败把占位状态改成失败。
+    输出目录/缓存目录/抓包目录都按 `SimContext` 的口径传下去：写出的 `output/roster.json`
+    就是查看器读的那一份。
+    """
+    _check_local_origin(headers)
+    directory = _roster_job_dir(sim)
+    try:
+        params = roster_jobs.validate_request(body)
+    except ValueError as exc:                           # 参数不合法（含阵型代码有误）→ 中文 400
+        raise WebDataError(str(exc))
+    current, label = _running_capture_job(sim)
+    if current is not None:
+        raise WebDataError("已有抓取任务在运行（%s，%s，%s）"
+                           % (current.get("job_id"), label, current.get("state")))
+    os.makedirs(directory, exist_ok=True)
+    base_id = roster_jobs.new_job_id(time.time())
+    job_id, index = base_id, 1
+    while os.path.exists(os.path.join(directory, job_id + ".json")):
+        index += 1
+        job_id = "%s-%d" % (base_id, index)
+    params["out"] = os.path.abspath(os.path.join(sim.roster_dir, "output"))
+    params["cache"] = os.path.abspath(sim.cache_dir)
+    params["capture_dir"] = os.path.abspath(_arena_capture_dir(sim))
+    placeholder = webjobs.pending_state(job_id, params["kind"], params)
+    _write_job_state(directory, job_id, placeholder)
+    runner = ROSTER_JOB_RUNNER or roster_jobs.default_runner(sim.program_dir)
+    try:
+        roster_jobs.launch(sim.program_dir, directory, job_id, params, runner)
+    except Exception as exc:                            # noqa: BLE001 - 提权被取消/失败都回中文 400
+        _write_job_state(directory, job_id, dict(placeholder, finished=time.time(),
+                                                 exit_code=-1, error=str(exc)))
+        raise WebDataError("启动更新失败：%s" % exc)
+    return {"job_id": job_id, "state": "等待提权"}
 
 
 # ---------------------------------------------------------------- 出场统计（#/arena/stats）
@@ -3234,6 +3306,10 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _arena_jobs_index(need_sim())
         if path == "/api/arena/jobs/log":
             return _arena_jobs_log(need_sim(), _first(flat, "id"), _first(flat, "lines"))
+        if path == "/api/roster/jobs":
+            return _roster_jobs_index(need_sim())
+        if path == "/api/roster/jobs/log":
+            return _roster_jobs_log(need_sim(), _first(flat, "id"), _first(flat, "lines"))
         if path == "/api/arena/stats":
             return _arena_stats(need_sim(), _first(flat, "task"), _first(flat, "group"),
                                 _first(flat, "file"))
@@ -3260,6 +3336,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _formation_encode(sim, body)
         if path == "/api/arena/jobs/start":
             return _arena_jobs_start(need_sim(), body, headers)
+        if path == "/api/roster/jobs/start":
+            return _roster_jobs_start(need_sim(), body, headers)
         if path == "/api/simulate":
             return _simulate(need_sim(), root, body)
         if path == "/api/lineups":

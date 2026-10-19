@@ -72,6 +72,10 @@ export const api = {
   arenaJobs: () => getJSON("/api/arena/jobs"),
   arenaJobLog: (id, lines) => getJSON("/api/arena/jobs/log" + query({ id, lines })),
   arenaJobStart: (body) => postJSON("/api/arena/jobs/start", body),
+  // 背包与仓库更新任务（更新数据页的工具卡 2）：提权跑 tools/roster/run_job.py，窗口可见
+  rosterJobs: () => getJSON("/api/roster/jobs"),
+  rosterJobLog: (id, lines) => getJSON("/api/roster/jobs/log" + query({ id, lines })),
+  rosterJobStart: (body) => postJSON("/api/roster/jobs/start", body),
   // 守阵精灵出场统计：task = 7 个任务之一或 all；group = base（按本体）/ race（按记录 raceId）
   arenaStats: (task, group, file) => getJSON("/api/arena/stats" + query(Object.assign({ task, group },
     file ? { file } : {}))),

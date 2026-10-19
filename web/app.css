@@ -329,13 +329,15 @@ tr.arena-active td { background: var(--mid); }
 .arena-mini th { text-align: left; font-weight: normal; color: var(--muted); padding: 1px 8px 1px 0;
   vertical-align: top; position: static; background: none; border: none; white-space: nowrap; }
 .arena-mini td { padding: 1px 0; border: none; white-space: normal; word-break: break-all; }
-/* 自动抓取面板（#/arena 的「自动抓取…」） */
-.arena-jobs { border: 1px solid var(--line); background: var(--panel); padding: 8px 10px; margin: 6px 0; }
-.arena-jobs h3 { margin: 0 0 6px; font-size: 14px; }
-.arena-jobs h4 { margin: 10px 0 4px; font-size: 13px; }
-.arena-jobs .arena-job-kind { margin-right: 10px; white-space: nowrap; }
-.arena-jobs button.primary { border-color: var(--accent); color: var(--accent); font-weight: 600; }
-.arena-log { max-height: 240px; overflow: auto; background: rgba(128, 128, 128, 0.08);
+/* 更新数据页（#/data）：两张工具卡 + 最近任务与日志尾部 */
+.data-cards { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
+.data-card { flex: 1 1 380px; min-width: 0; border: 1px solid var(--line); background: var(--panel);
+  padding: 8px 10px; margin: 6px 0; }
+.data-card h3 { margin: 0 0 6px; font-size: 14px; }
+.data-card h4 { margin: 10px 0 4px; font-size: 13px; }
+.data-card .data-job-kind { margin-right: 10px; white-space: nowrap; }
+.data-card button.primary { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.job-log { max-height: 240px; overflow: auto; background: rgba(128, 128, 128, 0.08);
   padding: 4px 6px; font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 0; }
 /* 精灵出场统计页（#/arena/stats）：格子里要显示外观明细，允许换行 */
 .arena-stats td { white-space: normal; }
