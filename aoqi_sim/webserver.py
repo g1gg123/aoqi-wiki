@@ -15,6 +15,7 @@ import re
 import secrets
 import shutil
 import socketserver
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -2080,13 +2081,44 @@ def _running_capture_job(sim):
 
     先看守阵、再看背包更新。两处都用 pktmon（全局只有一个抓包会话），
     所以两个工具共用一个「同一时间只允许一个任务」的判断。
+    `limit=None`：互斥要看全部任务，不能被列表的「最近 20 条」截断。
     """
     for directory, module, label in ((_arena_job_dir(sim), arena_jobs, "守阵抓取"),
                                      (_roster_job_dir(sim), roster_jobs, "背包更新")):
-        current = module.running_job(module.list_jobs(directory, module.pid_alive))
+        current = module.running_job(module.list_jobs(directory, module.pid_alive, limit=None))
         if current is not None:
             return current, label
     return None, None
+
+
+# 两个工具的 start 都是「先查有没有任务在跑，再写占位状态」：HTTP 层是多线程的
+# （`ThreadingHTTPServer`），这一段必须串行——否则两次并发 POST 会同时通过检查、
+# 甚至算出同一个任务 id，最后两个抓包进程抢同一份状态文件（两次 UAC、两个 pktmon 会话）。
+# 锁只包「查 → 定 id → 写占位」；提权启动（可能等 UAC 几十秒）在锁外，第二次请求
+# 会看到刚写下的占位状态并拿到 400。
+_START_LOCK = threading.Lock()
+
+# 提权超时（UAC 弹窗还开着）：任务没被标成失败，状态留在「等待提权」，
+# 用户随后点「是」仍会启动——这条提示同时写进状态文件供日志/排查用。
+UAC_TIMEOUT_NOTE = "等待管理员确认超时（UAC 弹窗还没点）：任务仍算等待提权，若你随后点了『是』会照常启动"
+
+
+def _reserve_job(sim, module, directory, params):
+    """在锁里占位一个任务：返回 `(job_id, 占位状态)`；已经有任务在跑就抛 400。"""
+    with _START_LOCK:
+        current, label = _running_capture_job(sim)
+        if current is not None:
+            raise WebDataError("已有抓取任务在运行（%s，%s，%s）"
+                               % (current.get("job_id"), label, current.get("state")))
+        os.makedirs(directory, exist_ok=True)
+        base_id = module.new_job_id(time.time())
+        job_id, index = base_id, 1
+        while os.path.exists(os.path.join(directory, job_id + ".json")):
+            index += 1
+            job_id = "%s-%d" % (base_id, index)
+        placeholder = webjobs.pending_state(job_id, params["kind"], params)
+        _write_job_state(directory, job_id, placeholder)
+        return job_id, placeholder
 
 
 def _arena_jobs_index(sim):
@@ -2133,22 +2165,14 @@ def _arena_jobs_start(sim, body, headers=None):
         params = arena_jobs.validate_request(body)
     except ValueError as exc:                           # 参数不合法 → 中文 400（不是 500）
         raise WebDataError(str(exc))
-    current, label = _running_capture_job(sim)
-    if current is not None:
-        raise WebDataError("已有抓取任务在运行（%s，%s，%s）"
-                           % (current.get("job_id"), label, current.get("state")))
-    os.makedirs(directory, exist_ok=True)
-    base_id = arena_jobs.new_job_id(time.time())
-    job_id, index = base_id, 1
-    while os.path.exists(os.path.join(directory, job_id + ".json")):
-        index += 1
-        job_id = "%s-%d" % (base_id, index)
     params["out"] = os.path.abspath(_arena_capture_dir(sim))
-    placeholder = webjobs.pending_state(job_id, params["kind"], params)
-    _write_job_state(directory, job_id, placeholder)
+    job_id, placeholder = _reserve_job(sim, arena_jobs, directory, params)
     runner = ARENA_JOB_RUNNER or arena_jobs.default_runner(sim.program_dir)
     try:
         arena_jobs.launch(sim.program_dir, directory, job_id, params, runner)
+    except subprocess.TimeoutExpired:                   # UAC 还没点：不当作失败，名额继续占着
+        _write_job_state(directory, job_id, dict(placeholder, error=UAC_TIMEOUT_NOTE))
+        return {"job_id": job_id, "state": "等待提权", "note": UAC_TIMEOUT_NOTE}
     except Exception as exc:                            # noqa: BLE001 - 提权被取消/失败都回中文 400
         _write_job_state(directory, job_id, dict(placeholder, finished=time.time(),
                                                  exit_code=-1, error=str(exc)))
@@ -2193,24 +2217,16 @@ def _roster_jobs_start(sim, body, headers=None):
         params = roster_jobs.validate_request(body)
     except ValueError as exc:                           # 参数不合法（含阵型代码有误）→ 中文 400
         raise WebDataError(str(exc))
-    current, label = _running_capture_job(sim)
-    if current is not None:
-        raise WebDataError("已有抓取任务在运行（%s，%s，%s）"
-                           % (current.get("job_id"), label, current.get("state")))
-    os.makedirs(directory, exist_ok=True)
-    base_id = roster_jobs.new_job_id(time.time())
-    job_id, index = base_id, 1
-    while os.path.exists(os.path.join(directory, job_id + ".json")):
-        index += 1
-        job_id = "%s-%d" % (base_id, index)
     params["out"] = os.path.abspath(os.path.join(sim.roster_dir, "output"))
     params["cache"] = os.path.abspath(sim.cache_dir)
     params["capture_dir"] = os.path.abspath(_arena_capture_dir(sim))
-    placeholder = webjobs.pending_state(job_id, params["kind"], params)
-    _write_job_state(directory, job_id, placeholder)
+    job_id, placeholder = _reserve_job(sim, roster_jobs, directory, params)
     runner = ROSTER_JOB_RUNNER or roster_jobs.default_runner(sim.program_dir)
     try:
         roster_jobs.launch(sim.program_dir, directory, job_id, params, runner)
+    except subprocess.TimeoutExpired:                   # UAC 还没点：不当作失败，名额继续占着
+        _write_job_state(directory, job_id, dict(placeholder, error=UAC_TIMEOUT_NOTE))
+        return {"job_id": job_id, "state": "等待提权", "note": UAC_TIMEOUT_NOTE}
     except Exception as exc:                            # noqa: BLE001 - 提权被取消/失败都回中文 400
         _write_job_state(directory, job_id, dict(placeholder, finished=time.time(),
                                                  exit_code=-1, error=str(exc)))

@@ -55,3 +55,11 @@ export function runningOf(groups) {
   }
   return null;
 }
+
+/** 刚跑完的任务在卡片里的横幅文案：退出码 0 才算「更新完成」，其他是失败、没写完成是中断。 */
+export function doneText(job) {
+  if (!job || !job.finished) return "更新中断（窗口被关掉或进程被结束），";
+  const code = job.exit_code;
+  if (code === 0) return "更新完成，";
+  return "更新失败（退出码 " + (code === null || code === undefined ? "?" : code) + "），";
+}

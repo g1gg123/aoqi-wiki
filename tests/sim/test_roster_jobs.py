@@ -95,13 +95,19 @@ def test_launch_builds_run_job_args(tmp_path):
     seen = []
     directory = str(tmp_path / "capture" / "roster-jobs")
     command = roster_jobs.launch(str(tmp_path), directory, "20261019-120000",
-                                 {"kind": "roster", "code": CODE},
+                                 {"kind": "roster", "code": CODE,
+                                  "out": "C:\\别的\\output", "cache": "C:\\别的\\cache",
+                                  "capture_dir": "C:\\别的\\capture"},
                                  lambda args, need_admin: seen.append((args, need_admin)))
     assert command[0] == sys.executable
     assert command[1] == os.path.join(str(tmp_path), "tools", "roster", "run_job.py")
     assert flag_value(command, "--job-dir") == os.path.abspath(directory)
     assert flag_value(command, "--job-id") == "20261019-120000"
     assert flag_value(command, "--code") == CODE
+    # 三个目录必须透传：查看器按 SimContext 读 output/roster.json，不能写到别处去
+    assert flag_value(command, "--out") == "C:\\别的\\output"
+    assert flag_value(command, "--cache") == "C:\\别的\\cache"
+    assert flag_value(command, "--capture-dir") == "C:\\别的\\capture"
     assert seen == [(command, True)]                     # 背包更新一律要管理员
 
 
@@ -109,6 +115,7 @@ def test_launch_without_code_has_no_code_flag(tmp_path):
     command = roster_jobs.launch(str(tmp_path), str(tmp_path / "jobs"), "x", {"kind": "roster"},
                                  lambda args, need_admin: None)
     assert "--code" not in command
+    assert "--out" not in command and "--cache" not in command and "--capture-dir" not in command
     assert command[2:] == ["--job-dir", os.path.abspath(str(tmp_path / "jobs")), "--job-id", "x"]
 
 
@@ -268,10 +275,9 @@ def test_run_job_rejects_bad_job_id(tmp_path, monkeypatch):
     job_dir = tmp_path / "jobs"
     code = run_job.main(["--job-dir", str(job_dir), "--job-id", "..%2f坏"])
     assert code == 2
-    # 失败状态只落在任务目录里（`%2f` 不是路径分隔符，写不出任务目录）
+    # 非法 id 一个文件都不写（写下去会落到任务目录之外），任务目录也不建
     assert not (tmp_path / "..%2f坏.json").exists()
-    state = read_json(str(job_dir / "..%2f坏.json"))
-    assert state["exit_code"] == 2 and "不合法" in state["error"]
+    assert not job_dir.exists()
 
 
 # ---------------------------------------------------------------- 接口
@@ -318,6 +324,11 @@ def test_roster_jobs_endpoints(tmp_path, monkeypatch):
         assert flag_value(calls[0][0], "--job-id") == job_id
         assert flag_value(calls[0][0], "--code") == CODE
         assert calls[0][0][1].replace("\\", "/").endswith("/tools/roster/run_job.py")
+        # 三个目录必须进**命令行**（不是只写在占位状态里）：包装器要按它们写 output/roster.json
+        assert flag_value(calls[0][0], "--out") == state["args"]["out"]
+        assert flag_value(calls[0][0], "--cache") == state["args"]["cache"]
+        assert flag_value(calls[0][0], "--capture-dir") == state["args"]["capture_dir"]
+        assert flag_value(calls[0][0], "--out").replace("\\", "/").endswith("/output")
 
         status, _, body = get(base + "/api/roster/jobs")
         listed = json.loads(body)
@@ -454,3 +465,113 @@ def test_both_tools_share_one_capture_slot(tmp_path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_concurrent_start_only_one_wins(tmp_path, monkeypatch):
+    """并发两次 POST 只能成一个：HTTP 层是多线程的，「查 → 写占位」必须串行。
+
+    把占位状态的写入卡住（模拟第一条还在「查完、还没落盘」的那一瞬间），第二条必须在锁上等，
+    等第一条落下占位状态后拿到 400。没有 `_START_LOCK` 时两条都会通过检查 → 两次 200、两次启动。
+    """
+    from aoqi_sim import webserver
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+    real_write = webserver._write_job_state
+    first = {"done": False}
+
+    def blocking_write(directory, job_id, state):
+        if not first["done"]:
+            first["done"] = True
+            entered.set()
+            assert release.wait(10)                      # 卡在「已经查完、正在写占位」的窗口里
+        return real_write(directory, job_id, state)
+
+    def runner(args, need_admin):
+        calls.append(args)
+
+    monkeypatch.setattr(webserver, "_write_job_state", blocking_write)
+    monkeypatch.setattr(webserver, "ROSTER_JOB_RUNNER", runner)
+    srv, base = roster_server(tmp_path)
+    try:
+        result = {}
+
+        def start(key):
+            result[key] = post(base + "/api/roster/jobs/start", {"kind": "roster"})
+
+        first_thread = threading.Thread(target=start, args=("first",))
+        first_thread.start()
+        assert entered.wait(10)                          # 第一条已经过了检查，正卡在写占位状态
+        second_thread = threading.Thread(target=start, args=("second",))
+        second_thread.start()
+        time.sleep(0.5)                                  # 让第二个请求走到锁上（没走到也不影响结论）
+        release.set()
+        first_thread.join(10)
+        second_thread.join(10)
+        assert not first_thread.is_alive() and not second_thread.is_alive()
+
+        assert result["first"][0] == 200, result["first"]
+        assert result["second"][0] == 400, result["second"]
+        assert "已有抓取任务在运行" in result["second"][1]["error"]
+        assert len(calls) == 1                           # 只启动了一次（不会两个 pktmon 会话互掐）
+        directory = os.path.join(str(tmp_path), "capture", "roster-jobs")
+        assert len([name for name in os.listdir(directory) if name.endswith(".json")]) == 1
+    finally:
+        release.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_uac_timeout_keeps_slot_and_pending_state(tmp_path, monkeypatch):
+    """UAC 弹窗还没点（提权调用 60 秒超时）不算「启动失败」：名额继续占着，状态留在等待提权。
+
+    否则用户过了 60 秒才点「是」，进程照样起来，而页面已经放开按钮 → 能再点一次 → 两个抓包任务。
+    """
+    from aoqi_sim import webserver
+
+    def runner(args, need_admin):
+        raise webserver.subprocess.TimeoutExpired(args, 60)
+
+    monkeypatch.setattr(webserver, "ROSTER_JOB_RUNNER", runner)
+    srv, base = roster_server(tmp_path)
+    directory = os.path.join(str(tmp_path), "capture", "roster-jobs")
+    try:
+        status, data = post(base + "/api/roster/jobs/start", {"kind": "roster"})
+        assert status == 200 and data["state"] == "等待提权" and "超时" in data["note"]
+        state = read_json(os.path.join(directory, data["job_id"] + ".json"))
+        assert state["pending"] is True and state["finished"] is None and state["pid"] is None
+        assert "超时" in state["error"]                   # 提示只作记录，不改状态判定
+        # 名额还在：第二次 start 仍然 400
+        status, data = post(base + "/api/roster/jobs/start", {"kind": "roster"})
+        assert status == 400 and "已有抓取任务在运行" in data["error"]
+        status, _, body = get(base + "/api/roster/jobs")
+        assert json.loads(body)["running"]["state"] == "等待提权"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_bad_job_id_writes_nothing_outside_job_dir(tmp_path, monkeypatch, capsys):
+    """非法任务 id 不写任何文件：状态/日志路径是用 id 拼的，写下去会落到任务目录之外。"""
+    from roster import run_job
+
+    monkeypatch.setattr(run_job.capture, "is_admin", lambda: True)
+    base_dir = tmp_path / "上级"
+    base_dir.mkdir()
+    job_dir = base_dir / "jobs"
+    code = run_job.main(["--job-dir", str(job_dir), "--job-id", "..\\逃逸"])
+    assert code == 2
+    out = capsys.readouterr()
+    assert "不合法" in (out.err + out.out)
+    assert not job_dir.exists()                          # 连任务目录都不建
+    assert sorted(os.listdir(str(base_dir))) == []       # 上级目录里没有 逃逸.json / 逃逸.log
+    assert not (tmp_path / "逃逸.json").exists() and not (tmp_path / "逃逸.log").exists()
+
+
+def test_job_id_regex_rejects_trailing_newline():
+    """`$` 会放过结尾一个换行，任务 id 用 `\\Z` 卡死。"""
+    assert webjobs.JOB_ID_RE.match("a-1") is not None
+    assert webjobs.JOB_ID_RE.match("a-1\n") is None
+    assert webjobs.JOB_ID_RE.match("..\\逃逸") is None
+    assert webjobs.JOB_ID_RE.match("a/b") is None

@@ -5,7 +5,7 @@
 import { api } from "../api.js";
 import { el, fill, showError } from "../util.js";
 import { formatTime, jobRequest, jobStateText, jobSummary } from "../arena/data.js";
-import { ARENA_HINT, ROSTER_HINT, mergeJobs, rosterRequest, runningOf, toolText } from "./jobs.js";
+import { ARENA_HINT, ROSTER_HINT, doneText, mergeJobs, rosterRequest, runningOf, toolText } from "./jobs.js";
 
 const ONLY_OPTIONS = [["", "全部（经典+传奇+排位）"], ["classic", "只扫经典"],
   ["legend", "只扫传奇"], ["paiwei", "只扫排位"]];
@@ -129,14 +129,18 @@ export async function render(c) {
     el("div", { class: "muted" }, "两类任务合并、按开始时间倒序；点一行看它的日志尾部。"),
     dirBox, listBox, logBox);
 
+  let logSeq = 0;                            // 日志请求序号：连点任务行时只认最后一次
   const loadLog = async (row) => {
+    const token = ++logSeq;
     try {
       const data = row.tool === "roster"
         ? await api.rosterJobLog(row.job.job_id, 80)
         : await api.arenaJobLog(row.job.job_id, 80);
+      if (token !== logSeq) return;          // 期间点了别的行：丢掉这次响应，别覆盖新的
       fill(logBox, el("h4", {}, "日志尾部（" + row.job.job_id + "）"),
         el("pre", { class: "job-log" }, (data.lines || []).join("\n")));
     } catch (err) {
+      if (token !== logSeq) return;
       fill(logBox, el("h4", {}, "日志尾部（" + row.job.job_id + "）"),
         el("div", { class: "muted" }, "读不到日志：" + message(err)));
     }
@@ -179,12 +183,23 @@ export async function render(c) {
     fill(box,
       job ? el("div", {}, "正在更新：" + jobSummary(job, group.kinds)) : null,
       job ? el("div", { class: "muted" }, WAITING_HINT) : null,
-      done ? el("div", { class: "notice" }, "更新完成，",
+      done ? el("div", { class: "notice" }, doneText(done),
         el("a", { href: "#", onclick: (e) => { e.preventDefault(); location.reload(); } },
           "点此刷新数据")) : null);
   };
 
+  let refreshing = false;                    // 上一次刷新还没回来就跳过这一拍，别让旧响应盖新状态
   async function refresh() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      await refreshOnce();
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function refreshOnce() {
     let arenaData, rosterData;
     try {
       const both = await Promise.all([api.arenaJobs(), api.rosterJobs()]);

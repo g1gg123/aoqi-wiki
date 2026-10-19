@@ -1,6 +1,7 @@
 // 更新数据页的纯函数自检（Node，不连网络、不读真实数据）：node web/js/data/jobs.selftest.mjs
 // 只断言纯函数与文案；页面接线由 pages.selftest.mjs 用 DOM 桩跑真实模块。退出码 0 = 全部通过。
-import { ARENA_HINT, ROSTER_HINT, TOOLS, mergeJobs, rosterRequest, runningOf, toolText } from "./jobs.js";
+import { ARENA_HINT, ROSTER_HINT, TOOLS, doneText, mergeJobs, rosterRequest, runningOf,
+  toolText } from "./jobs.js";
 
 const failures = [];
 let passed = 0;
@@ -80,6 +81,15 @@ eq("先看守阵再看背包", runningOf([
   { tool: "arena", jobs: [], running: { job_id: "a" } },
 ]).job.job_id, "r");
 eq("空输入", runningOf([]), null);
+
+// ---- doneText（刚跑完的横幅：只有退出码 0 才算完成）
+eq("退出码 0 是完成", doneText({ finished: 1792400600, exit_code: 0 }), "更新完成，");
+eq("退出码 2 是失败", doneText({ finished: 1792400600, exit_code: 2 }), "更新失败（退出码 2），");
+eq("退出码 -1 是失败", doneText({ finished: 1792400600, exit_code: -1 }), "更新失败（退出码 -1），");
+eq("有 finished 但没退出码也当失败", doneText({ finished: 1792400600, exit_code: null }),
+  "更新失败（退出码 ?），");
+eq("没 finished 是中断", doneText({ finished: null, exit_code: null }).startsWith("更新中断"), true);
+eq("空任务是中断", doneText(null).startsWith("更新中断"), true);
 
 // ---------------------------------------------------------------- 结果
 const total = passed + failures.length;

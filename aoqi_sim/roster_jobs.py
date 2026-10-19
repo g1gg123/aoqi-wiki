@@ -55,9 +55,14 @@ def launch(program_dir, job_dir, job_id, params, runner):
     """拼 `tools/roster/run_job.py` 的参数并交给 `runner(args_list, True)`；返回命令行列表。
 
     背包/仓库更新一律需要管理员（pktmon 抓包），没有免提权的分支。
+    `out`/`cache`/`capture_dir` 由 webserver 按 `SimContext` 算好放进 `params`，这里原样透传：
+    写出的 `output/roster.json` 必须就是查看器读的那一份（`--roster-dir`/`--capture-dir`/`--cache`
+    非默认时也一样），所以不能漏。
     """
+    extra = [("code", params.get("code")), ("out", params.get("out")),
+             ("cache", params.get("cache")), ("capture-dir", params.get("capture_dir"))]
     return launch_job(program_dir, ("tools", "roster", "run_job.py"), job_id, job_dir,
-                      runner, True, extra_args=[("code", params.get("code"))])
+                      runner, True, extra_args=extra)
 
 
 def default_runner(program_dir):

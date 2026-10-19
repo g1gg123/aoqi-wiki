@@ -27,7 +27,8 @@ import time
 
 _LOG = logging.getLogger(__name__)
 
-JOB_ID_RE = re.compile(r"^[0-9A-Za-z_-]+$")
+# 任务 id：只允许 ASCII 安全字符（防目录穿越）。结尾用 `\Z` 而不是 `$`——`$` 还允许结尾一个换行。
+JOB_ID_RE = re.compile(r"^[0-9A-Za-z_\-]+\Z")
 PENDING_TIMEOUT = 120                        # 占位状态超过这么久还没被包装器覆盖 = 没启动起来
 RUNNING_STATES = ("运行中", "等待提权")
 NOT_STARTED = "未启动（UAC 被取消或超时）"

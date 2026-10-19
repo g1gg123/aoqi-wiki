@@ -111,8 +111,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     job_dir = os.path.abspath(args.job_dir)
-    os.makedirs(job_dir, exist_ok=True)
     job_id = args.job_id
+    # 任务 id 一定要**先**校验：状态文件与日志的路径都是用 id 拼的，
+    # 带 `\` 或 `..` 的 id 会把失败状态写到任务目录之外（网页永远只发合法 id，这里是兜底）。
+    if not webjobs.JOB_ID_RE.match(job_id):
+        print("任务 id 不合法（只允许数字、字母、下划线和连字符）：%s" % job_id, file=sys.stderr)
+        return 2
+    os.makedirs(job_dir, exist_ok=True)
     state_path = os.path.join(job_dir, job_id + ".json")
     log_path = os.path.join(job_dir, job_id + ".log")
     admin = capture.is_admin()
@@ -129,16 +134,14 @@ def main(argv=None):
         webjobs.write_state(state_path, dict(base, finished=time.time(), exit_code=code, error=reason))
         return code
 
-    if not webjobs.JOB_ID_RE.match(job_id):
-        return fail(2, "任务 id 不合法（只允许数字、字母、下划线和连字符）：%s" % job_id)
     when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     _append_log(log_path, ["==== %s 开始 %s ====" % (KIND_NAME, when)])
     if not args.pcap and not admin:                      # 现场抓包才要管理员；--pcap 只解析本地文件
         return fail(2, ADMIN_ERROR)
-    webjobs.write_state(state_path, base)                # 开始时先落一次（`finished`/`exit_code` 为 null）
 
     original = sys.stdout
     try:
+        webjobs.write_state(state_path, base)            # 开始时先落一次（`finished`/`exit_code` 为 null）
         with open(log_path, "a", encoding="utf-8") as log:
             if hasattr(original, "reconfigure"):
                 original.reconfigure(errors="replace")   # 控制台编码兜底（GBK 控制台不因个别字符崩）
@@ -148,9 +151,13 @@ def main(argv=None):
                 code = roster_main.main(roster_argv(args), admin=lambda: True)
             finally:
                 sys.stdout = original
-    except Exception as exc:                            # noqa: BLE001 - 包装器自身异常也要留痕
-        return fail(1, "运行更新失败：%s: %s" % (type(exc).__name__, exc))
-    code = code if isinstance(code, int) else (0 if code else 1)
+    except BaseException as exc:                        # noqa: BLE001 - 含 argparse 的 SystemExit：也要留痕
+        # `roster_main` 用的是标准 argparse：参数不认识会抛 SystemExit(2)（不是 Exception，
+        # 只有 BaseException 抓得到），照它的退出码写状态，别让网页停在「中断」。
+        code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 1
+        return fail(code, "运行更新失败：%s: %s" % (type(exc).__name__, exc))
+    # bool 是 int 的子类：先排掉，避免写出 `exit_code: true`（网页会显示「失败（退出码 True）」）
+    code = code if isinstance(code, int) and not isinstance(code, bool) else (0 if code else 1)
     _append_log(log_path, ["==== 退出码 %d ====" % code])
     webjobs.write_state(state_path, dict(base, finished=time.time(), exit_code=code))
     return code

@@ -9,6 +9,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const load = (name) => import(pathToFileURL(path.join(here, name)).href);
 
 // ---------------------------------------------------------------- DOM 桩
+// 非 FakeNode 的子节点按浏览器语义转成文字（`null` 会变成字符串 "null"）：
+// 这样「裸 null 被插成文字」的回归才测得到。
+const asChild = (node) => (node instanceof FakeNode ? node : String(node));
+
 class FakeNode {
   constructor(tag) {
     this.tagName = tag;
@@ -33,8 +37,9 @@ class FakeNode {
   removeEventListener(type, fn) {
     this.handlers[type] = (this.handlers[type] || []).filter((item) => item !== fn);
   }
-  append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = nodes.slice(); }
+  // 与浏览器一致：非 Node 的子节点会被转成文字插进去（所以裸 null/undefined 必须被断言抓到）
+  append(...nodes) { this.children.push(...nodes.map(asChild)); }
+  replaceChildren(...nodes) { this.children = nodes.map(asChild); }
   querySelector(selector) {
     // 只支持表单用到的那一种选择器（真实浏览器里同组单选只有一个 checked，自检里手动维护）
     const match = /^input\[name="([^"]+)"\]:checked$/.exec(selector);
@@ -157,6 +162,8 @@ check("空任务时表格提示", pageText().includes("还没有更新任务"));
 check("空任务时日志区给提示", pageText().includes("选一条任务看日志尾部"));
 check("显示两个任务目录", pageText().includes("任务目录：C:/合成/capture/arena-jobs")
   && pageText().includes("C:/合成/capture/roster-jobs"), pageText().slice(0, 300));
+// 桩按浏览器语义把非 Node 子节点转成文字：裸 null/undefined 会渲染成 "null"/"undefined"
+check("页面文字里没有 null/undefined", !/null|undefined/.test(pageText()), pageText().slice(0, 300));
 check("打开页面就开始轮询", timers.handles.length === 1 && timers.handles[0].ms === 3000);
 
 // 切到「单个任务」：任务/名次出现、只扫仍然隐藏；再切「全量」：反过来
@@ -229,6 +236,8 @@ timers.handles[0].fn();
 await flush();
 const settled = pageText();
 check("守阵跑完提示刷新数据", settled.includes("更新完成") && settled.includes("点此刷新数据"));
+check("背包失败时横幅写「更新失败」而不是「更新完成」",
+  settled.includes("更新失败（退出码 1），") && settled.includes("点此刷新数据"));
 check("守阵按钮恢复可用", buttons(box, "开始抓取")[0].disabled === false);
 check("背包按钮恢复可用", buttons(box, "开始更新")[0].disabled === false);
 check("最近任务表列出守阵任务", settled.includes(ARENA_ID) && settled.includes("已结束（退出码 0）"));
@@ -249,6 +258,15 @@ check("点行后读对应工具的日志", calls.some((item) => item.url.startsW
 check("日志区显示背包日志", all(box).some((node) => node.tagName === "pre"
   && directText(node).includes("背包行")));
 check("选中行高亮", rosterRow.className === "arena-active");
+
+// 连点两行：只认最后一次（旧响应不许覆盖新日志，与 sim/hero.js 的既有做法一致）
+const arenaRow = rows.find((row) => text(row).includes(ARENA_ID));
+arenaRow.fire("click");
+rosterRow.fire("click");
+await flush();
+check("连点两行只显示最后一次的日志",
+  all(box).some((node) => node.tagName === "pre" && directText(node).includes("背包行"))
+  && !all(box).some((node) => node.tagName === "pre" && directText(node).includes("守阵行")));
 
 // 离开页面（hashchange）→ 停轮询
 fireWindow("hashchange");

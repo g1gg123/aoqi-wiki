@@ -29,15 +29,16 @@ def _selftest(relative, expect):
 
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/data/jobs.selftest.mjs）")
 def test_data_jobs_selftest():
-    """纯函数：工具名与提醒文案、背包请求体、合并任务列表、运行中判定（34 项断言）。"""
-    _selftest("web/js/data/jobs.selftest.mjs", "通过 34/34")
+    """纯函数：工具名与提醒文案、背包请求体、合并任务列表、运行中判定、完成/失败横幅（40 项断言）。"""
+    _selftest("web/js/data/jobs.selftest.mjs", "通过 40/40")
 
 
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/data/pages.selftest.mjs）")
 def test_data_page_runtime_selftest():
     """页面运行期自检（最小 DOM 桩 + fetch 桩）：两张工具卡与表单默认态、两个请求体、
-    轮询与运行中/已完成状态、合并任务表、任务目录、日志尾部、离开页面停轮询（54 项断言）。"""
-    _selftest("web/js/data/pages.selftest.mjs", "通过 54/54")
+    轮询与运行中/已完成/失败状态、合并任务表、任务目录、日志尾部、连点只认最后一次、
+    离开页面停轮询、页面文字里没有 null（57 项断言）。"""
+    _selftest("web/js/data/pages.selftest.mjs", "通过 57/57")
 
 
 def test_data_route_registered_and_home_entry():

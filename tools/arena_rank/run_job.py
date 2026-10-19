@@ -180,8 +180,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     job_dir = os.path.abspath(args.job_dir)
-    os.makedirs(job_dir, exist_ok=True)
     job_id = args.job_id
+    # 任务 id 一定要**先**校验：状态文件与日志的路径都是用 id 拼的，
+    # 带 `\` 或 `..` 的 id 会把失败状态写到任务目录之外（网页永远只发合法 id，这里是兜底）。
+    if not JOB_ID_RE.match(job_id):
+        print("任务 id 不合法（只允许数字、字母、下划线和连字符）：%s" % job_id, file=sys.stderr)
+        return 2
+    os.makedirs(job_dir, exist_ok=True)
     state_path = os.path.join(job_dir, job_id + ".json")
     log_path = os.path.join(job_dir, job_id + ".log")
     admin = capture.is_admin()
@@ -199,8 +204,6 @@ def main(argv=None):
         _write_json(state_path, dict(base, finished=time.time(), exit_code=code, error=reason))
         return code
 
-    if not JOB_ID_RE.match(job_id):
-        return fail(2, "任务 id 不合法（只允许数字、字母、下划线和连字符）：%s" % job_id)
     when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     _append_log(log_path, ["==== %s 开始 %s ====" % (KIND_NAMES.get(args.kind, args.kind), when)])
     try:
