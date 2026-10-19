@@ -3,6 +3,7 @@
 // 接口缺字段或未接线时一律显示「未知」+ 中文原因，绝不用假 0 或猜测值顶替。
 import { ApiError, api } from "../api.js";
 import { el, fill, fmt, shortName } from "../util.js";
+import { splitTerms, termDetail } from "./terms.js";
 import {
   ELEMENTS, PANEL_ATTACK_KEYS, PANEL_DEFENSE_KEYS, PANEL_POWER_KEYS, PANEL_RATE_KEYS, WB_RANGES,
   WHITEBOARD_RACE, attackKindOf, intText, jobLabelPlain, percentText, setOverrideField,
@@ -94,8 +95,116 @@ export function openModal(title, build, opts) {
   return close;
 }
 
+// ---------------------------------------------------------------- 技能词条说明框（规格 2026-10-19 第 2 节）
+//
+// 同一时间只开一个：说明框插在**技能段落**里（面板关掉时随面板一起消失），能定位就绝对定位到词条下方，
+// 面板太窄或拿不到位置时退化成插在词条后的块。document 级监听只在框打开时挂着，关闭（点框外／Esc／✕）
+// 立即移除；面板被关掉导致框脱离文档时，下一次点击也会顺手清掉，不留旧监听。
+let termPop = null;
+
+function closeTermPop() {
+  if (!termPop) return;
+  const current = termPop;
+  termPop = null;
+  if (current.unbind) current.unbind();
+  if (current.node && current.node.remove) current.node.remove();
+}
+
+function bindTermPopDismiss(anchor, node) {
+  const onDocClick = (e) => {
+    // 面板被关掉（节点已脱离文档）时自清，避免监听残留
+    if (node.isConnected === false) { closeTermPop(); return; }
+    if (node.contains(e.target)) return;
+    if (anchor && anchor.isConnected !== false && anchor.contains(e.target)) return;
+    closeTermPop();
+  };
+  const onKey = (e) => { if (e.key === "Escape") closeTermPop(); };
+  document.addEventListener("click", onDocClick, true);
+  document.addEventListener("keydown", onKey, true);
+  return () => {
+    document.removeEventListener("click", onDocClick, true);
+    document.removeEventListener("keydown", onKey, true);
+  };
+}
+
+// 锚点位置（相对技能段落容器）；拿不到或容器太窄时返回 null → 退化成块
+function termPopSpot(anchor, container) {
+  const live = anchor && anchor.isConnected !== false && anchor.getBoundingClientRect ? anchor : null;
+  const ref = live || (termPop && termPop.node);
+  if (!ref || !ref.getBoundingClientRect || !container.getBoundingClientRect) return null;
+  const box = container.getBoundingClientRect();
+  if (!box.width || box.width < 300) return null;
+  const rect = ref.getBoundingClientRect();
+  const width = Math.min(420, Math.max(240, box.width - 16));
+  return { width, boxHeight: box.height, anchorTop: rect.top - box.top,
+           left: Math.min(Math.max(0, rect.left - box.left), Math.max(0, box.width - width - 8)),
+           top: rect.bottom - box.top + 6 };
+}
+
+function applyTermPopSpot(node, container, spot) {
+  if (!spot || !node.style) return;                       // 不定位：按 CSS 的块级显示
+  container.style.position = "relative";
+  node.style.position = "absolute";
+  node.style.width = spot.width + "px";
+  node.style.left = spot.left + "px";
+  const height = node.offsetHeight || 0;
+  // 面板下方放不下就翻到词条上方，仍限制在面板内
+  node.style.top = (height && spot.top + height > spot.boxHeight
+    ? Math.max(0, spot.anchorTop - height - 6) : spot.top) + "px";
+}
+
+// 原文 → 片段节点：known 词条可点开说明，未知词条虚下划线且不可点
+function termFragments(text, terms, missing, container, trail) {
+  const fragments = splitTerms(text, terms, missing);
+  if (!fragments.length) return [String(text === null || text === undefined ? "" : text)];
+  return fragments.map((f) => {
+    if (f.kind !== "term") return f.text;
+    if (!f.known) {
+      return el("span", { class: "term missing", title: "官方词条表里没有它的说明" }, f.text);
+    }
+    const open = (e) => openTermPop(e.currentTarget, f.written, terms, container, trail);
+    return el("span", {
+      class: "term", role: "button", tabindex: "0", title: "查看词条说明",
+      onclick: open,
+      onkeydown: (e) => {
+        if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+          e.preventDefault();
+          open(e);
+        }
+      },
+    }, f.text);
+  });
+}
+
+// 打开说明框；`trail` 是上一层写法（用于「← 返回」，框内替换内容）
+function openTermPop(anchor, written, terms, container, trail) {
+  const detail = termDetail(written, terms);
+  if (!detail || !container) return;
+  // 先量位置：关掉旧框后，框内锚点会一起消失
+  const spot = termPopSpot(anchor, container);
+  closeTermPop();
+  const history = Array.isArray(trail) ? trail.slice() : [];
+  const node = el("div", { class: "term-pop" },
+    el("div", { class: "term-pop-head" },
+      el("b", {}, detail.title),
+      detail.typeLabel ? el("span", { class: "term-pop-tag" }, detail.typeLabel) : null,
+      el("span", { class: "term-pop-src" }, detail.sourceLabel),
+      el("button", { class: "term-pop-close", type: "button", title: "关闭说明",
+                     onclick: () => closeTermPop() }, "✕")),
+    el("div", { class: "term-pop-desc", style: "white-space:pre-wrap" },
+      termFragments(detail.desc, terms, [], container, history.concat([written]))),
+    history.length ? el("div", { class: "term-pop-foot" },
+      el("button", { class: "term-pop-back", type: "button",
+                     onclick: () => openTermPop(anchor, history[history.length - 1], terms, container,
+                                                history.slice(0, -1)) }, "← 返回")) : null);
+  container.append(node);
+  termPop = { node, unbind: bindTermPopDismiss(anchor, node) };
+  applyTermPopSpot(node, container, spot);
+}
+
 // 保持既有签名：editor.js / pvp.js 的调用不变（需要额外参数时都有默认值）
 export function openUnit(team, slot, occ, onChange) {
+  closeTermPop();                       // 重开面板时不残留上一次的词条说明框
   const isWb = occ.race === WHITEBOARD_RACE;
   const roleName = occ.role === "main" ? "主精灵" : (occ.kind || "关联精灵");
   const isServant = occ.role === "link" && Number(occ.entry && occ.entry.ar) === 2;
@@ -112,6 +221,7 @@ export function openUnit(team, slot, occ, onChange) {
       el("button", { onclick: close }, "关闭")));
     // 切换形态后 raceId 变了：关掉旧面板、按新形态重开，面板/技能/预览整份刷新
     const reopen = () => {
+      closeTermPop();                   // 切形态重开也不留旧说明框与监听
       const next = occupantsAt(sideOf(team), slot)
         .find((o) => (o.key || (o.role === "main" ? "p" + slot : "a" + slot)) === key);
       close();
@@ -1359,7 +1469,14 @@ async function drawSpirit(body, team, slot, occ, key, onChange, reopen) {
 
   function sectionSkills(preview, petRow) {
     const skills = preview && preview.skills;
+    // 技能词条表（接口 terms / terms_missing）：缺失、空表或旧接口都退回纯文本显示，不报错
+    const terms = (preview && preview.terms) || {};
+    const termsMissing = (preview && preview.terms_missing) || [];
+    const hasTerms = Object.keys(terms).length > 0;
+    const termsReason = reasonOf(preview, "terms", null);
+    const box = el("div", {});
     const nodes = [el("h4", {}, "技能")];
+    if (!hasTerms && termsReason) nodes.push(muted("技能词条未展开：" + termsReason));
     const addRow = (label, item) => {
       if (!item) { nodes.push(el("div", {}, el("b", {}, label + "："), unknown("预览接口没有返回该技能"))); return; }
       const data = typeof item === "string" || typeof item === "number" ? { id: item } : item;
@@ -1369,7 +1486,8 @@ async function drawSpirit(body, team, slot, occ, key, onChange, reopen) {
         data.id !== undefined && data.id !== null ? el("span", { class: "muted" }, "（技能号 " + data.id + "）") : null,
         data.modeled === false ? tag("战斗效果未支持", data.reason || "该技能条目没有对应插件")
           : data.modeled === true ? tag("已建模", null) : tag("建模状态未知", "接口没有 modeled 字段"),
-        desc ? el("div", { class: "muted", style: "white-space:pre-wrap" }, desc)
+        desc ? el("div", { class: "muted", style: "white-space:pre-wrap" },
+          hasTerms ? termFragments(desc, terms, termsMissing, box, []) : desc)
           : el("div", { class: "muted" }, "技能文字未提供（不猜文案）")));
     };
     if (skills) {
@@ -1383,7 +1501,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange, reopen) {
       if (petRow && petRow.hero_skill) nodes.push(el("div", {}, el("b", {}, "英雄技："), el("span", { class: "muted" }, "技能号 " + petRow.hero_skill + "（技能文字未提供）")));
       if (petRow && petRow.psychic_skill) nodes.push(el("div", {}, el("b", {}, "通灵技："), el("span", { class: "muted" }, "技能号 " + petRow.psychic_skill + "（技能文字未提供）")));
     }
-    return el("div", {}, nodes);
+    return fill(box, nodes);
   }
 
   function unmodeledText(item) {

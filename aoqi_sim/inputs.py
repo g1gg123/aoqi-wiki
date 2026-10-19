@@ -637,6 +637,8 @@ ELEMENT_SKILLS = {
                "text": "1.将1位精灵的属性变为神暗；\n2.令己阵所有神暗精灵获得元素活化：伤害提升10%，受伤减少10%"},
     505972: {"element": "21", "target": "全阵神草", "name": "神运王者阿瑞斯元素技",
                "text": "1.将一只精灵的属性变为神草；\n2.令全阵神草精灵获得元素活化：伤害提升10%，受伤减少10%"},
+    507616: {"element": "21", "target": "己阵神草", "name": "灵初王者阿瑞斯元素技",
+              "text": "1.将1位精灵的属性变为神草；\n2.进入战斗时，令己阵所有神草精灵获得[元素活化]"},
 }
 
 ELEMENT_EMPOWERMENT_SKILLS = frozenset((506917, 507011, 506919, 506861, 506699, 506694, 506496))
@@ -1162,6 +1164,30 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
             if not any((existing.get("id") if isinstance(existing, dict) else existing) == plugin_id
                        for existing in target_unit.setdefault("plugins", [])):
                 target_unit["plugins"].append(item)
+            continue
+
+        # 未建模的类型 0 元素技：不在 ELEMENT_SKILLS 里、但官方转换技配置给出了转换属性时，
+        # 至少按官方属性改目标单位属性（与已知元素技同一段逻辑）；不挂[元素活化]等插件，
+        # 照旧写一条未建模记录（规格 A3）。
+        official_elem = element_skill_attribute(src, skill_id)
+        if official_elem is not None:
+            if target_uid is not None:
+                target_unit = next(unit for unit in units if unit["uid"] == target_uid)
+                if target_unit["uid"] in role_of and role_of[target_unit["uid"]] != "元素技":
+                    warning = "元素技 %s：%s，以本条为准" % (skill_id, SELF_ELEMENT_CONFLICT)
+                    if warning not in warnings:
+                        warnings.append(warning)
+                target_unit["element"] = official_elem
+                role_of[target_unit["uid"]] = "元素技"
+                transform_ops.append({"uid": target_unit["uid"], "element": official_elem})
+            warning = "元素技 %s 只按官方配置改属性，其余效果未建模" % skill_id
+            if warning not in warnings:
+                warnings.append(warning)
+            unmodeled_uid = caster_uid or target_uid
+            unmodeled_unit = next((unit for unit in units if unit.get("uid") == unmodeled_uid), None)
+            unmodeled.append({"uid": unmodeled_uid, "race_id": source_base, "skill_id": skill_id,
+                              "label": warning,
+                              "unit_name": unmodeled_unit.get("name") if unmodeled_unit else None})
             continue
 
         reason = UNMODELED_ELEMENT_SKILLS.get(skill_id)

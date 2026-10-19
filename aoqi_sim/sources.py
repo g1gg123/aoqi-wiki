@@ -10,8 +10,9 @@ import re
 
 from aoqi_client.avm import evaluate_cinit
 from aoqi_client.extract import (_classes, create_param_names, extract_almighty, extract_buffer_catalog,
-                                 extract_carry_rows, extract_job_types, extract_pets, extract_restraint,
-                                 extract_skill_desc, extract_skill_execute, extract_skills)
+                                 extract_carry_rows, extract_entries, extract_job_types, extract_pets,
+                                 extract_restraint, extract_skill_desc, extract_skill_execute,
+                                 extract_skills)
 from aoqi_client.forms import load_form_conf
 from aoqi_client.lingchu import clean_desc
 from aoqi_client.panel import (PanelError, compute_panel, panel_from_codes, parse_base_stats,
@@ -142,6 +143,11 @@ def load_sources(files, provenance=None):
     buffer_notes = []
     buffer_catalog = _optional_table(files, "battleconfig", extract_buffer_catalog,
                                      "官方状态表 BufferDescConfigXML/BufferConfigXML", buffer_notes)
+    entries_notes = []
+    # 官方词条说明表（battleconfig 内嵌 EntryConfigXML，规格 2026-10-19 第 2 节）：
+    # {词条名: {"desc", "type"}}；可选表，缺表或解析失败时为空表（前端按「词条表不可用」降级，不伪造说明）
+    entries = _optional_table(files, "battleconfig", extract_entries,
+                              "官方词条说明 EntryConfigXML", entries_notes)
     skills = extract_skills(files["battleconfig"])
     job_notes, carry_notes = [], []
     job_types = _optional_table(files, "battleconfig", extract_job_types,
@@ -218,6 +224,11 @@ def load_sources(files, provenance=None):
                     resource_key="multipleformpet",
                     rows=(form_notes[0].get("rows") if form_notes else None),
                     note=(form_notes[0].get("reason") if form_notes else None)))
+    tables.append(provenance_mod.table_record("EntryConfigXML", entries_notes[0]["status"] if entries_notes
+                    else "未读取", symbol="mmo.battleconfig.data.EntryConfigXML__xmlClass",
+                    resource_key="battleconfig",
+                    rows=(entries_notes[0].get("rows") if entries_notes else None),
+                    note=(entries_notes[0].get("reason") if entries_notes else None)))
     if provenance is not None:
         snapshot = dict(provenance)
         snapshot["tables"] = list(snapshot.get("tables") or []) + tables
@@ -255,6 +266,9 @@ def load_sources(files, provenance=None):
         "skill_execute": skill_execute,
         # 官方状态表（BufferDescConfigXML/BufferConfigXML 合并字典，规格 2026-10-14 第 4.3 节）；缺表时为 None
         "buffer_catalog": buffer_catalog,
+        # 官方词条说明表 EntryConfigXML（{词条名: {desc, type}}，规格 2026-10-19 第 2 节）；
+        # 缺表或解析失败时为空表（调用方据此写「官方词条表不可用」，不伪造说明）
+        "entries": entries or {},
         # 配置来源清单（schema/版本依据/指纹/表提取状态）；没有传入 provenance 时为 None
         "provenance": snapshot,
         "cfg": load_config(files),

@@ -325,3 +325,131 @@ def test_element_plugin_selectors_conditions_and_hit_multiplier_validation():
         load_plugin(plugin)
     plugin["triggers"][0]["do"][0]["value_from_hit"] = "multiplier_pct"
     assert load_plugin(plugin)["id"] == "测试:受击计数"
+
+
+# ---------------------------------------------------------------- 元能技候选补全（规格 2026-10-19 A）
+
+UNKNOWN_ELEMENT_SKILL = 505568      # 官方类型 0，但不在 ELEMENT_SKILLS 里（真实资源里有 17 个同类技能）
+UNKNOWN_EMPOWER_SKILL = 506999      # 官方类型 1，但不在 ELEMENT_EMPOWERMENT_SKILLS 里
+
+
+class _Sim(object):
+    """`_element_skills` 只需要 `src()`。"""
+
+    def __init__(self, src):
+        self._src = src
+
+    def src(self):
+        return self._src
+
+
+def element_skill_src():
+    return {
+        "dictionary": {
+            "7100": {"raceId": 7100, "orgName": "[灵初]甲", "groupRaceId": 0,
+                     "transformSkillNo": UNKNOWN_ELEMENT_SKILL},
+            "7101": {"raceId": 7101, "orgName": "[灵初]乙", "groupRaceId": 0,
+                     "transformSkillNo": UNKNOWN_EMPOWER_SKILL},
+        },
+        "skills": {"505568": {"name": "灵初王者阿瑞斯元素技"}},
+        "transform_skills": {
+            UNKNOWN_ELEMENT_SKILL: {"id": UNKNOWN_ELEMENT_SKILL, "name": "官方转换技名", "desc": "",
+                                    "type": 0, "effects": ["ARR_RACE_TYPE:21:ALL:"], "attributes": []},
+            UNKNOWN_EMPOWER_SKILL: {"id": UNKNOWN_EMPOWER_SKILL, "name": "官方赋能技名", "desc": "",
+                                    "type": 1, "effects": ["ENERGIZE::ALL:"], "attributes": []},
+        },
+    }
+
+
+def test_element_skills_lists_official_holders_outside_hardcoded_sets():
+    """`_element_skills` 要列出官方持有、但不在两个硬编码集合里的元能技（modeled=False + 原因）。"""
+    from aoqi_sim.webserver import _element_skills
+    rows = {s["id"]: s for s in _element_skills(_Sim(element_skill_src()))["skills"]}
+
+    row = rows[UNKNOWN_ELEMENT_SKILL]
+    assert row["modeled"] is False
+    assert row["unmodeled_reason"] == "只按官方配置改属性，其余效果未建模"
+    assert row["holders"] == [7100] and row["type"] == 0 and row["element"] == "21"
+    assert row["name"] == "灵初王者阿瑞斯元素技"            # 技能表名称优先
+
+    empower = rows[UNKNOWN_EMPOWER_SKILL]
+    assert empower["modeled"] is False and empower["unmodeled_reason"] == "赋能效果未建模"
+    assert empower["type"] == 1 and empower["holders"] == [7101]
+
+    # 硬编码条目：部分建模的写那段文字，完全建模的是 None
+    assert rows[507395]["modeled"] is False and rows[507395]["unmodeled_reason"] == "灵盾部分"
+    assert rows[507495]["modeled"] is True and rows[507495]["unmodeled_reason"] is None
+    assert rows[506917]["modeled"] is True and rows[506917]["unmodeled_reason"] is None
+
+
+def test_507616_模型化后给己阵神草单位挂元素活化():
+    """507616（灵初王者阿瑞斯元素技）在 ELEMENT_SKILLS 里，装配后给己阵神草单位挂[元素活化]。"""
+    from aoqi_sim.inputs import ELEMENT_SKILLS
+    assert ELEMENT_SKILLS[507616]["element"] == "21"
+    assert ELEMENT_SKILLS[507616]["target"] == "己阵神草"
+
+    src = dict(formation_src(), dictionary=dictionary_for({7100: 7100, 7101: 7101}))
+    src["dictionary"]["7100"]["attributes"] = "21"          # 神草（代码格 4，元素技目标）
+    src["dictionary"]["7101"]["attributes"] = "23"          # 神火
+    roster = {"pets": [roster_pet(100, 7100), roster_pet(101, 7101)]}
+    code = formation_code("{v0ps[{p4r7100}{p5r7101}]sc{ts{s[{s[{p4i0}]i507616}]}}}")
+
+    inp, _warnings = from_formation(src, code, roster, LINEUP, plugins=ability_library())
+    units = [unit for unit in inp["units"] if unit["team"] == 0]
+    target = next(unit for unit in units if unit["slot"] == 4)
+    other = next(unit for unit in units if unit["slot"] == 5)
+
+    assert target["element"] == "21"
+    assert any(str(item.get("id", "")).startswith("元素技:507616") for item in target["plugins"])
+    assert not any(str(item.get("id", "")).startswith("元素技:507616") for item in other["plugins"])
+    assert inp["sources"]["formation_code"]["element_skills"] == [
+        {"skill_id": 507616, "caster_uid": None, "target_uid": target["uid"]}]
+
+    engine = Engine(inp, ability_library(), handlers={}, scene_handlers={})
+    engine.begin()
+    assert engine.units[target["uid"]].zone_mods()["元素活化"]["伤害提升"] == pytest.approx(0.1)
+
+
+def test_未知类型0元素技只改属性不挂插件并记未建模():
+    """不在 ELEMENT_SKILLS 里的官方类型 0 元素技：按官方属性改属性、不挂插件、记未建模。"""
+    src = dict(formation_src(), dictionary=dictionary_for({7100: 7100, 7101: 7101}))
+    src["dictionary"]["7100"]["attributes"] = "23"
+    src["dictionary"]["7100"]["transformSkillNo"] = UNKNOWN_ELEMENT_SKILL
+    src["dictionary"]["7101"]["attributes"] = "21"
+    src["transform_skills"] = element_skill_src()["transform_skills"]
+    roster = {"pets": [roster_pet(100, 7100), roster_pet(101, 7101)]}
+    code = formation_code("{v0ps[{p4r7100}{p5r7101}]sc{ts{s[{s[{p4i0}]i505568}]}}}")
+
+    inp, warnings = from_formation(src, code, roster, LINEUP, plugins=ability_library())
+    units = [unit for unit in inp["units"] if unit["team"] == 0]
+    target = next(unit for unit in units if unit["slot"] == 4)
+    other = next(unit for unit in units if unit["slot"] == 5)
+
+    assert target["element"] == "21"                        # 按官方 ARR_RACE_TYPE:21 改属性
+    assert any("元素技 505568 只按官方配置改属性，其余效果未建模" in w for w in warnings)
+    assert not any(str(item.get("id", "")).startswith("元素技:505568") for item in target["plugins"])
+    # 同为神草的另一只也不挂[元素活化]（未建模的类型 0 不产生插件）
+    assert other["element"] == "21"
+    assert not any(isinstance(item, dict) and item.get("name") == "元素活化" for item in other["plugins"])
+    labels = [entry for row in inp["sources"]["unmodeled"].values()
+              for entry in (row.get("entries") or [])]
+    assert any("元素技 505568 只按官方配置改属性" in label for label in labels)
+
+
+def test_对手未知类型0元素技只改属性并改警告文字():
+    """对手阵容同样口径：未知类型 0 按官方属性改属性、不挂插件，警告写「只按官方配置改属性」。"""
+    from aoqi_sim.lineup import lineup_from_opponent
+    from tests.sim.test_lineup import opponent, opp_src, raw
+
+    src = opp_src()
+    src["dictionary"]["6982"]["attributes"] = "23"
+    src["dictionary"]["6982"]["transformSkillNo"] = UNKNOWN_ELEMENT_SKILL
+    src["transform_skills"] = element_skill_src()["transform_skills"]
+
+    _formation, units, _progressions, extra, warnings = lineup_from_opponent(
+        src, opponent("11#0#0#0#0#0#0#0#0", [raw(11)], tsd="505568&11:0$"))
+
+    assert extra["element_skill"] == (UNKNOWN_ELEMENT_SKILL, "1:11")
+    assert units[0]["element"] == "21"
+    assert any("对手元能技 505568 只按官方配置改属性，其余效果未建模" in w for w in warnings)
+    assert not any("对手元能技 505568 未建模" in w for w in warnings)
