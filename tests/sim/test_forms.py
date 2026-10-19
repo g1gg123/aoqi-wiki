@@ -189,10 +189,48 @@ def _read(*parts):
         return stream.read()
 
 
+# ---------------------------------------------------------------- PVP 实例选择与形态（回归）
+
+def test_from_formation_ignores_stale_instance_choice():
+    """PVP 我方换形态/换人后，旧本体留下的实例选择不能毒掉整个阵容的预览与运行。
+
+    只有**阵型里真的用到的本体**才校验 `instance_choice`：否则一条陈旧映射会让每个单位的
+    面板预览都 500（用户 2026-10-19 报的「面板加载失败」就是这个）。
+    """
+    from aoqi_sim.inputs import from_formation
+    from tests.sim.test_inputs import CODE, LINEUP, ROSTER, formation_src
+
+    inp, _w = from_formation(formation_src(), CODE, ROSTER, LINEUP, instance_choice={9999: 3})
+    assert inp["units"], "陈旧实例选择把整个阵型弄失败了"
+
+
+def test_from_formation_wrong_base_instance_is_lineup_error():
+    """用到的本体选了别本体的实例：仍是中文拒绝，但要能被接口映射成 400（LineupError）。"""
+    from aoqi_sim.inputs import from_formation
+    from aoqi_sim.lineup import LineupError
+    from tests.sim.test_inputs import CODE, LINEUP, ROSTER, formation_src
+
+    with pytest.raises(LineupError, match="实例 3 的本体是 7580，不是 7505"):
+        from_formation(formation_src(), CODE, ROSTER, LINEUP, instance_choice={7505: 3})
+
+
+def test_pvp_instance_base_map_does_not_fold_forms():
+    """前端 `baseOfMap` 必须只归皮肤、不归形态：PVP 实例是按形态各挂各的皮肤。"""
+    source = _read("web", "js", "sim", "side.js")
+    assert "export function dedupeMap(" in source, "缺少独立的去重身份映射"
+    # baseOfMap 的**代码**里不允许再出现 form_identity（注释里说明「不要折形态」是允许的）
+    body = source.split("export function baseOfMap(")[1].split("export function dedupeMap(")[0]
+    code = "\n".join(line for line in body.splitlines() if not line.strip().startswith("//"))
+    assert "form_identity" not in code, "baseOfMap 又把形态组折进去了（PVP 实例会挂错皮肤）"
+    assert "form_identity" in source.split("export function dedupeMap(")[1]
+
+
 def test_frontend_wiring_for_form_units():
     side = _read("web", "js", "sim", "side.js")
     assert "export function setForm(" in side and "formation.ps[mi].r = target" in side
-    assert "form_identity" in side and "identities[race]" in side
+    assert "export function dedupeMap(" in side and "identityOf" in side
+    editor = _read("web", "js", "sim", "editor.js")
+    assert "S.dedupeMap(catalog)" in editor and "identityOf: dedupeOf" in editor
     unit = _read("web", "js", "sim", "unit.js")
     assert "function sectionForm(" in unit and "sectionForm(petRow, reopen)" in unit
     assert "setForm(sideNow(), slot, race, key)" in unit and "setForm, setSchemeIndex" in unit

@@ -182,10 +182,13 @@ const CATALOG = [
   { race_id: 7573, base_race_id: 7573, name: "[灵初]神使丙" },
   { race_id: 7355, base_race_id: 7355, name: "[灵初]本体丁" },
   { race_id: 166645, base_race_id: 166645, name: "[灵初]白板" },
-  // 形态（自由切换）夹具：6576/6581 是官方 FORM_CONF 同组的两只形态（我自不休 空/诛）
+  // 形态（自由切换）夹具：6576/6581 是官方 FORM_CONF 同组的两只形态（我自不休 空/诛）；
+  // 6671 是 6581 的皮肤（base_race_id = 6581，form_identity 由后端算成组代表 6576）
   { race_id: 6576, base_race_id: 6576, name: "[灵初]无尽天命·我自不休", element: 25, element_name: "神光",
     form: "空", forms: [{ race_id: 6576, label: "空" }, { race_id: 6581, label: "诛" }], form_identity: 6576 },
   { race_id: 6581, base_race_id: 6581, name: "[灵初]无尽天命·我自不休", element: 25, element_name: "神光",
+    form: "诛", forms: [{ race_id: 6576, label: "空" }, { race_id: 6581, label: "诛" }], form_identity: 6576 },
+  { race_id: 6671, base_race_id: 6581, name: "[灵初]诛形态皮肤", element: 25, element_name: "神光",
     form: "诛", forms: [{ race_id: 6576, label: "空" }, { race_id: 6581, label: "诛" }], form_identity: 6576 },
 ];
 const baseOf = side.baseOfMap(CATALOG);
@@ -810,17 +813,35 @@ await check("H3 空格 / 键不对：中文拒绝且状态不变", () => {
   assert(snap(s) === snap(fixture()), "失败后阵容被改动");
 });
 
-await check("H4 同一形态组算同一本体：baseOf 归组、重复上阵被拒绝、诊断也认", () => {
-  const formBase = side.baseOfMap(CATALOG);
+await check("H4 同一形态组算同一本体：dedupeMap 归组、重复上阵被拒绝、诊断也认", () => {
+  const formBase = side.dedupeMap(CATALOG);
+  const skinBase = side.baseOfMap(CATALOG);
   assert(formBase(6581) === 6576 && formBase(6576) === 6576, "形态没有归到组代表 raceId");
-  assert(baseOf(6855) === 6855, "无形态的精灵被误归组");
+  assert(skinBase(6855) === 6855, "无形态的精灵被误归组");
   let s = side.placeMain(side.emptySide(), 0, 6576);
-  const text = errText(() => side.placeFromLibrary(s, 3, 6581, { baseOf: formBase }));
+  const text = errText(() => side.placeFromLibrary(s, 3, 6581, { baseOf: skinBase, identityOf: formBase }));
   assert(text.indexOf("已在 1 号格") >= 0, "另一形态仍能同时上阵：" + text);
   // 导入的旧存档里已经带两只不同形态：整份诊断要报出来
   const dup = side.normalizeSide({ formation: { ps: [{ p: 0, r: 6576 }, { p: 4, r: 6581 }], sc: {} } });
-  const msgs = side.duplicatesIn(dup, formBase);
+  const msgs = side.duplicatesIn(dup, skinBase, { identityOf: formBase });
   assert(msgs.length === 1 && msgs[0].indexOf("重复上阵") >= 0, "旧存档里的双形态没有被诊断：" + msgs.join("；"));
+});
+
+await check("H6 PVP 实例按皮肤本体匹配：别形态的皮肤不能挂到这一格（用户 2026-10-19 报的问题）", () => {
+  // 6671 是 6581 的皮肤；6576/6581 是官方形态表同一组的两只形态
+  const skinBase = side.baseOfMap(CATALOG);
+  const formBase = side.dedupeMap(CATALOG);
+  assert(skinBase(6671) === 6581, "皮肤没有归到本形态本体（会被当成 6576 的皮肤）：" + skinBase(6671));
+  assert(skinBase(6581) === 6581, "本体被折进了别的形态：" + skinBase(6581));
+  assert(formBase(6671) === 6576, "去重身份没有把皮肤归到形态组：" + formBase(6671));
+  // 实例选择按皮肤本体存键：6581 的皮肤存在 6581 键下，不会被当成 6576 的实例
+  let s = side.setInstanceChoice(side.emptySide(), 6581, 6671, skinBase);
+  assert(side.instanceChoiceOf(s, 6581, skinBase) === 6671, "实例选择没有存在本形态本体键下");
+  assert(side.instanceChoiceOf(s, 6576, skinBase) === null, "别形态的实例被当成了 6576 的实例");
+  // 同形态本体与皮肤仍是同一本体（皮肤带去重）
+  let t = side.placeMain(side.emptySide(), 0, 6581);
+  const text = errText(() => side.placeFromLibrary(t, 3, 6671, { baseOf: skinBase, identityOf: formBase }));
+  assert(text.indexOf("已在 1 号格") >= 0, "同形态的皮肤没有按本体去重：" + text);
 });
 
 await check("H5 布阵格标出形态名（.badge.form），单形态不标", () => {

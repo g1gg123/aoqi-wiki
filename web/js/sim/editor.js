@@ -32,6 +32,8 @@ export async function render(c, params) {
   const data = await loadCatalogData();
   const catalog = await loadCatalog();
   const baseOf = S.baseOfMap(catalog);
+  // 去重身份（把官方形态组算同一只）只用于「能不能同时上阵」；PVP 实例匹配仍用 baseOf（皮肤本体）
+  const dedupeOf = S.dedupeMap(catalog);
   const names = Object.fromEntries(catalog.map((p) => [p.race_id, p.name]));
   const byRace = Object.fromEntries(catalog.map((p) => [p.race_id, p]));
   // 布阵格元信息（属性／基础职业／全部特殊职业）：图鉴一次装入；皮肤与 PVP 对手这类不在
@@ -205,7 +207,8 @@ export async function render(c, params) {
   function handleDrop(target, payload) {
     try {
       const result = S.applyDrop(sideOf(team), target, payload,
-        { team, pvp: isPvp(), baseOf, carryKindOf, nameOf: (race) => shortName(names[race] || race) });
+        { team, pvp: isPvp(), baseOf, identityOf: dedupeOf, carryKindOf,
+          nameOf: (race) => shortName(names[race] || race) });
       if (target !== S.DROP_ZONE) selected = target;
       change(result.side);
       info(result.message);
@@ -389,7 +392,7 @@ export async function render(c, params) {
   function linkBoxFor(side) {
     const box = el("div", { class: "sim-link" });
     mountLinkBox(box, {
-      state: ui, side, names, byRace, baseOf, carryKindOf, team, pvp: isPvp(),
+      state: ui, side, names, byRace, baseOf, identityOf: dedupeOf, carryKindOf, team, pvp: isPvp(),
       load: { carry: carryInfo, summon: summonInfo },
       onChange: (next) => change(next), onInfo: info, onFail: fail,
     }).catch(fail);
@@ -399,7 +402,8 @@ export async function render(c, params) {
   // ------------------------------------------------------------ 中栏
   function drawMid() {
     const side = sideOf(team);
-    const errors = S.lineupErrors(side, scene().lineup, { baseOf, carryKindOf, team, pvp: isPvp() });
+    const errors = S.lineupErrors(side, scene().lineup,
+      { baseOf, identityOf: dedupeOf, carryKindOf, team, pvp: isPvp() });
     errors.push(...LINK.carryWarnings(side, carryKindOf));
     const diag = S.diagnoseSide(side);
     const c = S.counts(side);
@@ -568,7 +572,8 @@ export async function render(c, params) {
         const target = selected == null ? nextEmpty(sideOf(team)) : selected;
         if (target == null) { fail(new Error("先点一个格子（或把精灵拖到格子上）")); return; }
         try {
-          const next = S.placeFromLibrary(sideOf(team), target, pet.race_id, { baseOf, carryKindOf, team, pvp: isPvp() });
+          const next = S.placeFromLibrary(sideOf(team), target, pet.race_id,
+            { baseOf, identityOf: dedupeOf, carryKindOf, team, pvp: isPvp() });
           // 必须走 change()：库点击也是「替换主精灵」的一种，绕过它就不会触发失效英雄技的清理与提示（F13）
           change(next);
           selected = nextEmpty(sideOf(team));
@@ -644,7 +649,8 @@ export async function mountLinkBox(box, opts) {
       // 也不会把旧主人或旧入口的种类提交出去。种类：合并入口新建是契约（省略 ar），
       // 已有 ar=1 的召唤继续保留召唤；神使入口写 ar=2。
       const kind = LINK.kindToWrite(vm.entry, vm.current);
-      o.onChange(S.setLink(o.side, vm.owner, ui.race, kind, ui.target, { baseOf: o.baseOf, carryKindOf: vm.carryKindOf, team: o.team, pvp: o.pvp }));
+      o.onChange(S.setLink(o.side, vm.owner, ui.race, kind, ui.target,
+        { baseOf: o.baseOf, identityOf: o.identityOf, carryKindOf: vm.carryKindOf, team: o.team, pvp: o.pvp }));
       at("已设定" + kind + "：" + (vm.owner + 1) + " 号格");
     } catch (err) { bad(err); }
   } }, "设定");
