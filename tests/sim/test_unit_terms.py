@@ -160,3 +160,35 @@ def test_前端词条高亮接线():
     assert "closeTermPop()" in unit
     assert "export function splitTerms" in terms_js and "export function termDetail" in terms_js
     assert ".term-pop" in css and ".term.missing" in css and "max-width: 420px" in css
+
+
+def test_同族变体兜底且变体可展开():
+    entries = {
+        "解神掌控": {"desc": "无视[集中]效果", "type": "1"},
+        "集中·横向": {"desc": "横向", "type": "2"},
+        "集中·全体": {"desc": "全体", "type": "2"},
+    }
+    terms, missing = term_table(["[解神掌控]"], entries)
+
+    assert missing == []
+    assert terms["集中"]["source"] == "同族" and terms["集中"]["type"] == "同族词条"
+    assert terms["集中"]["refs"] == ["集中·横向", "集中·全体"]
+    assert terms["集中·横向"]["desc"] == "横向" and terms["集中·全体"]["desc"] == "全体"
+
+
+def test_没有同族变体时仍记缺失():
+    terms, missing = term_table(["[龙尊觉醒]"], {"龙尊觉醒": {"desc": "获得[龙尊权能]", "type": "2"}})
+    assert missing == ["龙尊权能"]
+    assert terms["龙尊觉醒"]["refs"] == ["龙尊权能"]
+
+
+def test_深处先遇到的词条从浅处再遇到时补展开():
+    # 先经「甲→乙→丙」在第 3 层遇到丙（max_depth=3 不再展开丁），之后原文直接引用丙（第 1 层）
+    entries = {
+        "甲": {"desc": "[乙]", "type": "2"},
+        "乙": {"desc": "[丙]", "type": "2"},
+        "丙": {"desc": "[丁]", "type": "2"},
+        "丁": {"desc": "到底", "type": "2"},
+    }
+    terms, _ = term_table(["[甲][丙]"], entries, max_depth=3)
+    assert "丁" in terms

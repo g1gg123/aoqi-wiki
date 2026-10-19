@@ -3,7 +3,7 @@
 // 接口缺字段或未接线时一律显示「未知」+ 中文原因，绝不用假 0 或猜测值顶替。
 import { ApiError, api } from "../api.js";
 import { el, fill, fmt, shortName } from "../util.js";
-import { splitTerms, termDetail } from "./terms.js";
+import { missingDetail, splitTerms, termDetail } from "./terms.js";
 import {
   ELEMENTS, PANEL_ATTACK_KEYS, PANEL_DEFENSE_KEYS, PANEL_POWER_KEYS, PANEL_RATE_KEYS, WB_RANGES,
   WHITEBOARD_RACE, attackKindOf, intText, jobLabelPlain, percentText, setOverrideField,
@@ -159,12 +159,16 @@ function termFragments(text, terms, missing, container, trail) {
   if (!fragments.length) return [String(text === null || text === undefined ? "" : text)];
   return fragments.map((f) => {
     if (f.kind !== "term") return f.text;
-    if (!f.known) {
+    // 官方表没有说明、但别的词条说明引用了它：仍可点开，说明框列出「出现在」哪些词条
+    const referable = !f.known && !!missingDetail(f.written, terms);
+    if (!f.known && !referable) {
       return el("span", { class: "term missing", title: "官方词条表里没有它的说明" }, f.text);
     }
     const open = (e) => openTermPop(e.currentTarget, f.written, terms, container, trail);
     return el("span", {
-      class: "term", role: "button", tabindex: "0", title: "查看词条说明",
+      class: f.known ? "term" : "term missing",
+      role: "button", tabindex: "0",
+      title: f.known ? "查看词条说明" : "官方没有单独说明，点开查看它出现在哪些词条里",
       onclick: open,
       onkeydown: (e) => {
         if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
@@ -178,7 +182,7 @@ function termFragments(text, terms, missing, container, trail) {
 
 // 打开说明框；`trail` 是上一层写法（用于「← 返回」，框内替换内容）
 function openTermPop(anchor, written, terms, container, trail) {
-  const detail = termDetail(written, terms);
+  const detail = termDetail(written, terms) || missingDetail(written, terms);
   if (!detail || !container) return;
   // 先量位置：关掉旧框后，框内锚点会一起消失
   const spot = termPopSpot(anchor, container);

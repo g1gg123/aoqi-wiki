@@ -1,7 +1,7 @@
 // 技能词条切分与说明的纯函数自检（Node，不连网络、不读真实资源）：
 //   node web/js/sim/terms.selftest.mjs
 // 退出码 0 = 全部通过；失败时打印每条失败原因并退出码 1。
-import { splitTerms, termDetail } from "./terms.js";
+import { missingDetail, splitTerms, termDetail } from "./terms.js";
 
 const failures = [];
 let passed = 0;
@@ -91,6 +91,22 @@ check("refs 是副本（改动不写回表）", (() => {
   one.refs.push("污染");
   return TERMS["连携储备"].refs.length === 1;
 })());
+
+
+// ---------------------------------------------------------------- 同族与无单独说明的写法
+eq("同族来源标签", termDetail("集中", { "集中": { text: "集中", source: "同族", type: "同族词条",
+  desc: "x", refs: ["集中·横向"] } }).sourceLabel, "官方词条表（同族）");
+const REFERRED = {
+  "龙尊觉醒": { text: "龙尊觉醒", source: "词条", type: "通用", desc: "获得[龙尊权能]", refs: ["龙尊权能"] },
+  "龙尊秩序": { text: "龙尊秩序", source: "词条", type: "专属", desc: "需要[龙尊权能]", refs: ["龙尊权能", "龙尊觉醒"] },
+};
+const ref = missingDetail("龙尊权能", REFERRED);
+eq("无说明写法列出引用方", ref.refs, ["龙尊觉醒", "龙尊秩序"]);
+check("无说明写法的正文带可点开的引用方", ref.desc.includes("[龙尊觉醒]") && ref.desc.includes("[龙尊秩序]"), ref.desc);
+eq("无说明写法的标签", ref.typeLabel, "无单独说明");
+eq("没有任何引用方返回 null", missingDetail("查无此条", REFERRED), null);
+eq("已有说明的写法不走这里", missingDetail("龙尊觉醒", REFERRED), null);
+eq("空表返回 null", missingDetail("龙尊权能", null), null);
 
 // ---------------------------------------------------------------- 结果
 const total = passed + failures.length;

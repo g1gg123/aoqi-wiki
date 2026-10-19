@@ -6,6 +6,7 @@
 //
 // Node 自检：node web/js/sim/terms.selftest.mjs
 const TERM = /\[([^\[\]]+)\]/g;
+const SOURCE_LABELS = { "词条": "官方词条表", "状态": "官方状态表", "同族": "官方词条表（同族）" };
 
 /**
  * 原文 → 片段数组。
@@ -43,8 +44,30 @@ export function termDetail(written, terms) {
   return {
     title: item.text || written,
     typeLabel: item.type || "",
-    sourceLabel: item.source === "状态" ? "官方状态表" : "官方词条表",
+    sourceLabel: SOURCE_LABELS[item.source] || "官方词条表",
     desc: item.desc || "",
     refs: Array.isArray(item.refs) ? item.refs.slice() : [],
+  };
+}
+
+/**
+ * 官方两张表都没有说明的写法 → 「出现在哪些词条说明里」的说明框内容（引用方可再点开）；
+ * 没有任何词条引用它时返回 null（仍不可点，不伪造说明）。
+ */
+export function missingDetail(written, terms) {
+  const table = terms && typeof terms === "object" ? terms : {};
+  if (table[written]) return null;
+  const referrers = Object.keys(table).filter((key) => {
+    const refs = table[key] && Array.isArray(table[key].refs) ? table[key].refs : [];
+    return key !== written && refs.includes(written);
+  });
+  if (!referrers.length) return null;
+  return {
+    title: written,
+    typeLabel: "无单独说明",
+    sourceLabel: "",
+    desc: "官方词条表和状态表都没有「" + written + "」的单独说明，它出现在以下词条的说明里：\n"
+      + referrers.map((key) => "[" + key + "]").join("\n"),
+    refs: referrers,
   };
 }

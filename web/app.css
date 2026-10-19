@@ -349,6 +349,7 @@ tr.arena-active td { background: var(--mid); }
 .term:hover { text-decoration: underline; }
 .term:focus { outline: 1px solid var(--accent); }
 .term.missing { color: var(--muted); cursor: default; border-bottom: 1px dashed var(--muted); }
+.term.missing[role="button"] { cursor: pointer; }
 .term-pop { z-index: 30; max-width: 420px; box-sizing: border-box; background: var(--panel);
   color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28); font-size: 12px; line-height: 1.5;
