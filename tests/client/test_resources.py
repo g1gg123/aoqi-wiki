@@ -189,3 +189,76 @@ def test_non_swf_200_response_is_not_cached(tmp_path):
 def test_non_swf_check_skips_xml(tmp_path):
     d, _, _ = make(tmp_path, [Resp(200, b"<r/>")])
     assert d.get_bytes(BASE + "start~1.xml", cache=False) == b"<r/>"
+
+
+def _offline_cache(tmp_path, manifest_xml, files):
+    play = tmp_path / "play"
+    play.mkdir(parents=True, exist_ok=True)
+    for rel, data in files.items():
+        target = play / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    (play / "versiondata~77.swf").write_bytes(
+        make_swf([binary_data(1, manifest_xml),
+                  symbol_class([(1, "mmo.versiondata.DocClass_cls")])], sig=b"CWS"))
+    return str(tmp_path)
+
+
+_FORM_MANIFEST = (b'<?xml version="1.0"?><version><f n="library/interfaces" v="11"/>'
+                  b'<f n="multipleformpet/multipleformpetservice" v="96"/></version>')
+
+
+def test_offline_optional_resource_missing_is_skipped(tmp_path):
+    """旧离线缓存没有形态表 SWF：跳过并记来源清单，不让整个入口失败。"""
+    from aoqi_client.resources import offline_fetch
+    cache = _offline_cache(tmp_path, _FORM_MANIFEST, {"library/interfaces~11.swf": b"I"})
+    logs = []
+    res = offline_fetch(cache, keys=("interfaces", "multipleformpet"), log=logs.append)
+    assert res.files == {"interfaces": b"I"}
+    assert "multipleformpet" not in res.urls
+    skipped = [r for r in res.provenance["resources"] if r["key"] == "multipleformpet"]
+    assert skipped and "可选资源" in skipped[0]["status"] and skipped[0]["sha256"] is None
+    assert any("警告" in line and "multipleformpet" in line for line in logs)
+
+
+def test_offline_optional_resource_wrong_version_is_skipped_but_explicit_still_errors(tmp_path):
+    from aoqi_client.resources import offline_fetch
+    cache = _offline_cache(tmp_path, _FORM_MANIFEST, {
+        "library/interfaces~11.swf": b"I",
+        "multipleformpet/multipleformpetservice~95.swf": b"OLD"})
+    res = offline_fetch(cache, keys=("interfaces", "multipleformpet"), log=lambda s: None)
+    assert "multipleformpet" not in res.files            # 不拿别的版本冒充
+    with pytest.raises(ResourceError):                   # 显式点名的版本缺失仍报错
+        offline_fetch(cache, keys=("multipleformpet",), versions={"multipleformpet": "97"},
+                      log=lambda s: None)
+
+
+def test_offline_optional_resource_missing_from_manifest_is_skipped(tmp_path):
+    from aoqi_client.resources import offline_fetch
+    cache = _offline_cache(tmp_path, b'<?xml version="1.0"?><version>'
+                                     b'<f n="library/interfaces" v="11"/></version>',
+                           {"library/interfaces~11.swf": b"I"})
+    res = offline_fetch(cache, keys=("interfaces", "multipleformpet"), log=lambda s: None)
+    assert res.files == {"interfaces": b"I"}
+
+
+def test_offline_required_resource_missing_still_errors(tmp_path):
+    from aoqi_client.resources import offline_fetch
+    cache = _offline_cache(tmp_path, _FORM_MANIFEST, {})
+    with pytest.raises(ResourceError):
+        offline_fetch(cache, keys=("interfaces", "multipleformpet"), log=lambda s: None)
+
+
+def test_fetch_all_optional_download_failure_is_skipped():
+    fd = FakeDownloader({
+        "start~": START.encode("utf-8"),
+        "versiondata~20260930468207480.swf": versiondata_swf(),
+        "library/interfaces~11": b"I",
+    })
+    res = fetch_all(fd, now_ms=1, log=lambda s: None, keys=("interfaces", "multipleformpet"))
+    assert res.files == {"interfaces": b"I"} and "multipleformpet" not in res.urls
+    record = [r for r in res.provenance["resources"] if r["key"] == "multipleformpet"][0]
+    assert record["status"].startswith("下载失败") and record["reason"]
+    # 必需资源下载失败仍抛错
+    with pytest.raises(FetchError):
+        fetch_all(fd, now_ms=1, log=lambda s: None, keys=("interfaces", "battleconfig"))

@@ -32,6 +32,9 @@ NEEDED = {
     "multipleformpet": "multipleformpet/multipleformpetservice",
     "arenav3service": "arenav3/arenav3service",
 }
+# 可选资源：读者（sources.load_sources）缺表时能降级，所以离线缓存里没有、或下载失败时
+# 只记警告与来源清单状态，不让整个入口失败；其余资源仍按「缺失即报错」的严格口径。
+OPTIONAL = frozenset(["multipleformpet"])
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
@@ -226,8 +229,21 @@ def offline_fetch(cache_dir, keys=None, log=print, start=None, versions=None, pr
         else:
             version, basis = resolve_version(path, overrides, manifest)
             if not version:
+                if key in OPTIONAL:
+                    _skip_optional(records, key, path, None, None, None,
+                                   "版本清单中找不到资源 %s" % path, log)
+                    continue
                 raise ResourceError("版本清单中找不到资源 %s" % path)
-        target = _only_candidate(_cached_path(cache_dir, path) + "~*.swf", path, explicit=version)
+        try:
+            target = _only_candidate(_cached_path(cache_dir, path) + "~*.swf", path,
+                                     explicit=version)
+        except ResourceError as exc:
+            # 显式指定的版本找不到仍报错（用户点名要它）；可选资源只是缓存里缺这个版本时跳过
+            if key not in OPTIONAL or explicit:
+                raise
+            _skip_optional(records, key, path, "%s%s~%s.swf" % (BASE, path, version),
+                           version, basis, str(exc), log)
+            continue
         data = _read(target)
         files[key] = data
         record = provenance_mod.resource_record(
@@ -243,6 +259,15 @@ def offline_fetch(cache_dir, keys=None, log=print, start=None, versions=None, pr
     if provenance is not None:
         provenance.update(snap)
     return Resources(files, version_of_manifest, urls, snap)
+
+
+def _skip_optional(records, key, path, url, version, basis, reason, log,
+                   source=provenance_mod.SOURCE_OFFLINE, status="缓存缺失（可选资源，已跳过）"):
+    """可选资源缺失：记一条来源记录（状态 + 原因）并打警告，调用方继续读其他资源。"""
+    records.append(provenance_mod.resource_record(
+        key, path, None, url, version, basis, source=source,
+        extra={"status": status, "reason": reason}))
+    log("警告：可选资源 %s 不可用，已跳过（%s）" % (path, reason))
 
 
 def _read(path):
@@ -270,6 +295,11 @@ def fetch_all(downloader, now_ms=None, log=print, keys=None, provenance=None):
             continue
         resolved, basis = resolve_version(path, overrides, manifest)
         if not resolved:
+            if key in OPTIONAL:
+                _skip_optional(records, key, path, None, None, None,
+                               "版本清单中找不到资源 %s" % path, log,
+                               source=provenance_mod.SOURCE_ONLINE, status="清单缺失（可选资源，已跳过）")
+                continue
             raise ResourceError("版本清单中找不到资源 %s" % path)
         url = "%s%s~%s.swf" % (BASE, path, resolved)
         urls[key] = url
@@ -277,6 +307,12 @@ def fetch_all(downloader, now_ms=None, log=print, keys=None, provenance=None):
         try:
             data = downloader.get_bytes(url)
         except FetchError as exc:
+            if key in OPTIONAL:
+                urls.pop(key, None)
+                _skip_optional(records, key, path, url, resolved, basis, str(exc), log,
+                               source=provenance_mod.SOURCE_ONLINE,
+                               status="下载失败（可选资源，已跳过）")
+                continue
             # 关键资源失败仍要失败，但把资源路径、状态与原因留在来源清单里（传了 provenance 时）
             records.append(provenance_mod.resource_record(
                 key, path, None, url, resolved, basis, source=provenance_mod.SOURCE_ONLINE,
