@@ -1,6 +1,7 @@
 // 排行榜守阵页（#/arena）：按战区浏览榜单与守阵，载入试用模拟器作为敌方阵容。
 // 详情**本身不加载官方资源**（不调 catalog/buildIndex）：棋盘与精灵表先用后端给的轻量阵型与记录里的名字渲染；
 // 官方加成文字 / 技能名称 / 逐只配置另由 `/api/arena/defend-config` 按需返回，拿不到就退回只显示编号。
+// 抓取守阵的入口（原来是本页的「自动抓取…」面板）已搬到「更新数据」页（`#/data`），本页只留一个链接。
 import { api } from "../api.js";
 import { el, fill, fmt, shortName, showError } from "../util.js";
 import { AFFIXES } from "../sim/consts.js";
@@ -8,183 +9,14 @@ import { normalizeSide } from "../sim/side.js";
 import { setSide, setState } from "../sim/store.js";
 import {
   arenaSide, boardCells, collectTime, configLines, coverageShort, coverageText, downloadName,
-  equipmentRows, formatTime, jobRequest, jobStateText, jobSummary, panelRows, rankRows,
+  equipmentRows, formatTime, panelRows, rankRows,
   roleOf, skillRows, sourceOptions, unknownText,
 } from "./data.js";
 
-// 抓取前的提醒（规格 A4 的原文）：提权与游戏状态都由用户确认，网页不能替用户点 UAC。
-const JOB_HINT = "开始前请确认：游戏已登录并停在大厅、窗口不要最小化；建议先重启 My 登录器。"
-  + "点开始后会弹出 Windows 管理员确认（UAC），请点『是』。全量约 35–50 分钟，期间可继续用电脑。";
-
-const ONLY_OPTIONS = [["", "全部（经典+传奇+排位）"], ["classic", "只扫经典"],
-  ["legend", "只扫传奇"], ["paiwei", "只扫排位"]];
-
-/**
- * 「自动抓取…」面板：选种类 → 开始抓取（会弹 UAC）→ 显示状态、最近任务与日志尾部。
- * 只在面板打开时每 3 秒轮询（离开页面或收起面板就 `clearInterval`）。
- */
-function jobsPanel() {
-  const button = el("button", { title: "在后台自动抓取排行榜守阵数据（需要管理员权限）" }, "自动抓取…");
-  const box = el("div", { class: "arena-jobs", style: "display:none" });
-  const formBox = el("div", {});
-  const statusBox = el("div", {});
-  const listBox = el("div", {});
-  const logBox = el("div", {});
-  fill(box, formBox, statusBox, listBox, logBox);
-
-  let timer = null;
-  let open = false;
-  let formBuilt = false;
-  let selected = null;
-  let runningId = null;
-  let finishedId = null;
-  let kinds = {};
-  let startBtn = null;
-  let taskBox = null;
-  let onlyBox = null;
-  let taskSelect = null;
-  let ranksInput = null;
-  let topInput = null;
-  let onlySelect = null;
-
-  const stop = () => {
-    if (timer) { clearInterval(timer); timer = null; }
-    window.removeEventListener("hashchange", stop);      // 离开页面（#/arena → 别的页）就停止轮询
-  };
-  const start = () => {
-    if (!timer) timer = setInterval(refresh, 3000);
-    window.addEventListener("hashchange", stop);
-  };
-  const close = () => {
-    open = false;
-    box.style.display = "none";
-    button.textContent = "自动抓取…";
-    stop();
-  };
-
-  const selectedKind = () => {
-    const input = formBox.querySelector('input[name="arena-job-kind"]:checked');
-    return input ? input.value : "";
-  };
-  const syncForm = () => {
-    const kind = selectedKind();
-    if (taskBox) taskBox.style.display = kind === "task" ? "" : "none";
-    if (onlyBox) onlyBox.style.display = kind === "sweep_all" ? "" : "none";
-  };
-
-  const buildForm = (data) => {
-    kinds = data.kinds || {};
-    const kindNames = Object.keys(kinds);
-    const radios = kindNames.map((key) => el("label", { class: "arena-job-kind" },
-      el("input", { type: "radio", name: "arena-job-kind", value: key,
-        checked: key === (kindNames.indexOf("pilot") >= 0 ? "pilot" : kindNames[0]),
-        onchange: syncForm }), " " + kinds[key]));
-    taskSelect = el("select", {}, (data.tasks || []).map((task) => el("option", { value: task.key }, task.name)));
-    ranksInput = el("input", { type: "text", placeholder: "1-5,8", size: "10" });
-    topInput = el("input", { type: "number", min: "1", max: "100", placeholder: "50", size: "4" });
-    onlySelect = el("select", {}, ONLY_OPTIONS.map(([value, label]) => el("option", { value }, label)));
-    taskBox = el("span", {}, "任务 ", taskSelect, "　名次 ", ranksInput, "　前 N 名 ", topInput);
-    onlyBox = el("span", {}, "只扫 ", onlySelect);
-    startBtn = el("button", { class: "primary" }, "开始抓取");
-    startBtn.addEventListener("click", async () => {
-      const body = jobRequest({ kind: selectedKind(), task: taskSelect.value, ranks: ranksInput.value,
-        top: topInput.value, only: onlySelect.value });
-      if (body.error) { fill(statusBox, el("div", { class: "error" }, body.error)); return; }
-      startBtn.disabled = true;
-      try {
-        const res = await api.arenaJobStart(body);
-        selected = res.job_id;
-        finishedId = null;
-        fill(statusBox, el("div", {}, "已启动任务 " + res.job_id + "（" + res.state + "）"));
-        await refresh();
-      } catch (err) {
-        fill(statusBox, el("div", { class: "error" }, "启动失败：" + (err && err.message ? err.message : err)));
-        startBtn.disabled = false;
-      }
-    });
-    fill(formBox,
-      el("h3", {}, "自动抓取守阵"),
-      el("div", { class: "notice" }, JOB_HINT),
-      el("div", { class: "controls" }, radios),
-      el("div", { class: "controls" }, taskBox, onlyBox, startBtn));
-    syncForm();
-  };
-
-  const loadLog = async (jobId) => {
-    selected = jobId;
-    try {
-      const data = await api.arenaJobLog(jobId, 80);
-      fill(logBox, el("h4", {}, "日志尾部（" + jobId + "）"),
-        el("pre", { class: "arena-log" }, (data.lines || []).join("\n")));
-    } catch (err) {
-      fill(logBox, el("h4", {}, "日志尾部（" + jobId + "）"),
-        el("div", { class: "muted" }, "读不到日志：" + (err && err.message ? err.message : err)));
-    }
-  };
-
-  const draw = (data) => {
-    const jobs = data.jobs || [];
-    const running = data.running || null;
-    kinds = data.kinds || kinds;
-    if (startBtn) {
-      startBtn.disabled = Boolean(running);
-      startBtn.textContent = running ? "运行中：" + running.job_id : "开始抓取";
-    }
-    const done = finishedId ? jobs.find((job) => job.job_id === finishedId) : null;
-    fill(statusBox,
-      running ? el("div", {}, "正在抓取：" + jobSummary(running, kinds)) : null,
-      done ? el("div", { class: "notice" }, "抓取完成，",
-        el("a", { href: "#", onclick: (e) => { e.preventDefault(); location.reload(); } }, "点此刷新数据")) : null,
-      el("div", { class: "muted" }, "任务目录：" + (data.job_dir || "")));
-    fill(listBox,
-      el("h4", {}, "最近任务"),
-      jobs.length ? el("div", { class: "scroll" }, el("table", {},
-        el("tr", {}, el("th", {}, "任务 id"), el("th", {}, "种类"), el("th", {}, "状态"),
-          el("th", {}, "开始时间"), el("th", { class: "num" }, "退出码")),
-        jobs.map((job) => el("tr", {
-          class: job.job_id === selected ? "arena-active" : "",
-          onclick: () => { selected = job.job_id; draw(data); loadLog(job.job_id); },
-        },
-        el("td", {}, job.job_id || "—"),
-        el("td", {}, kinds[job.kind] || job.kind || "—"),
-        el("td", {}, jobStateText(job)),
-        el("td", {}, formatTime(job.started)),
-        el("td", { class: "num" }, job.exit_code === null || job.exit_code === undefined
-          ? "—" : String(job.exit_code))))))
-        : el("div", { class: "muted" }, "还没有抓取任务。"));
-  };
-
-  async function refresh() {
-    let data;
-    try {
-      data = await api.arenaJobs();
-    } catch (err) {
-      fill(statusBox, el("div", { class: "error" },
-        "读取抓取状态失败：" + (err && err.message ? err.message : err)));
-      return;
-    }
-    if (!formBuilt) { buildForm(data); formBuilt = true; }
-    const running = data.running || null;
-    if (running) runningId = running.job_id;
-    else if (runningId) {
-      // 从「运行中」变成已结束/失败：给一个刷新数据的入口
-      if ((data.jobs || []).some((job) => job.job_id === runningId)) finishedId = runningId;
-      runningId = null;
-    }
-    draw(data);
-    const showId = (running && running.job_id) || selected;
-    if (showId) await loadLog(showId);
-  }
-
-  button.addEventListener("click", () => {
-    if (open) { close(); return; }
-    open = true;
-    box.style.display = "";
-    button.textContent = "收起抓取面板";
-    refresh();
-    start();
-  });
-  return { button, box };
+/** 抓取守阵的入口在「更新数据」页（`#/data`）；本页工具栏与空状态都用这一份链接。 */
+function updateLink() {
+  return el("a", { href: "#/data", title: "到更新数据页发起守阵抓取（需要管理员权限）" },
+    "更新数据（抓取守阵）→");
 }
 
 function warnBox(warnings, limit) {
@@ -199,9 +31,10 @@ function warnBox(warnings, limit) {
 function emptyGuide() {
   return el("div", { class: "notice" },
     el("div", {}, "capture/ 下还没有排行榜守阵数据。"),
-    el("div", {}, "先双击 tools\\arena_rank\\pilot_run.cmd（管理员试点，约 1 分钟）或 "
-      + "sweep_all_run.cmd（全量 6 战区前 50 + 排位前 100，约 35–50 分钟），数据会落在 capture/。"),
-    el("div", { class: "muted" }, "内存采集（pilot_run_mem.cmd）只作应急；完整数据必须用管理员抓包。"));
+    el("div", {}, "先到「更新数据」页（本页工具栏的链接）点「开始抓取」："
+      + "5 人试点约 1 分钟，全量 6 战区前 50 + 排位前 100 约 35–50 分钟，数据会落在 capture/。"),
+    el("div", { class: "muted" }, "也可以在管理员 PowerShell 里双击 tools\\arena_rank\\pilot_run.cmd 或 "
+      + "sweep_all_run.cmd；内存采集（pilot_run_mem.cmd）只作应急；完整数据必须用管理员抓包。"));
 }
 
 /** 九宫格：名字只显示本体名（后端按图鉴 groupRaceId 换算过），附属行照常显示。 */
@@ -354,11 +187,10 @@ export async function render(c, query) {
   try { index = await api.arenaIndex(); } catch (err) { showError(c, err); return; }
   const files = index.files || [];
   const tasks = index.tasks || [];
-  const panel = jobsPanel();
   if (!files.length) {
-    // 没有数据时更要能发起抓取：空状态也带「自动抓取…」入口（fill 会把 null 滤掉）
-    fill(c, c.children[0], el("div", { class: "arena-toolbar" }, panel.button),
-      panel.box, emptyGuide(), warnBox(index.warnings));
+    // 没有数据时指到「更新数据」页（那页才有抓取入口）
+    fill(c, c.children[0], el("div", { class: "arena-toolbar" }, updateLink()),
+      emptyGuide(), warnBox(index.warnings));
     return;
   }
 
@@ -390,8 +222,7 @@ export async function render(c, query) {
       el("span", { class: "muted" }, "　" + files.length + " 个文件 / " + fmt(totalDefends)
         + " 条守阵 / 采集时间 " + formatTime(collectTime(files))),
       el("a", { href: statsHref, title: "统计这个范围内守阵精灵的出场次数与出场率" }, "精灵出场统计 →"),
-      panel.button),
-    panel.box,
+      updateLink()),
     el("div", { class: "chips" }, tasks.map((task) => el("span", {
       class: "chip" + (task.key === taskKey ? " active" : ""),
       title: coverageText(task.coverage) + "（" + (task.scene || "") + "）",

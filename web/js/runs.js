@@ -20,7 +20,9 @@ export async function render(c) {
     el("p", {}, el("a", { href: "#/arena", class: "big-link" }, "▶ 排行榜守阵"),
       el("span", { class: "muted" }, "　浏览 6 战区前 50 / 排位前 100 的守阵，一键载入模拟器敌方")),
     el("p", {}, el("a", { href: "#/sim", class: "big-link" }, "▶ 试用模拟"),
-      el("span", { class: "muted" }, "　摆阵容、开关规则，批量运行并回放（结果仅供参考）")));
+      el("span", { class: "muted" }, "　摆阵容、开关规则，批量运行并回放（结果仅供参考）")),
+    el("p", {}, el("a", { href: "#/data", class: "big-link" }, "▶ 更新数据"),
+      el("span", { class: "muted" }, "　触发本机抓包：更新排行榜守阵、更新背包与仓库灵初精灵")));
   c.append(el("h2", {}, "回归输出 ", el("span", { class: "muted" }, "（勾选两个后对比；先勾的作为 A）")), btn);
   const rows = data.regressions.map((r) => el("tr", {},
     el("td", {}, el("input", { type: "checkbox", onchange: (e) => {

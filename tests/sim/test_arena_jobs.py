@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 sys.path.insert(0, os.path.join(ROOT, "tools", "arena_rank"))
 
-from aoqi_sim import arena_jobs                                          # noqa: E402
+from aoqi_sim import arena_jobs, webjobs                                 # noqa: E402
 from aoqi_sim.webserver import SimContext, make_server                   # noqa: E402
 from tests.sim.test_arena_data import write_json                         # noqa: E402
 from tests.sim.test_webserver import WEB_DIR, get                        # noqa: E402
@@ -367,7 +367,8 @@ def test_default_runner_builds_start_process_command(tmp_path, monkeypatch):
         seen["command"], seen["kwargs"] = command, kwargs
         return Result()
 
-    monkeypatch.setattr(arena_jobs.subprocess, "run", fake_run)
+    # 默认 runner 的实现已搬到 aoqi_sim/webjobs.py（两个工具共用），所以打在那边
+    monkeypatch.setattr(webjobs.subprocess, "run", fake_run)
     runner = arena_jobs.default_runner(str(tmp_path))
     runner(["C:\\Python 3.8\\python.exe", "C:\\带 空格\\run_job.py", "--job-dir", "C:\\cap"], True)
     assert seen["command"][:3] == ["powershell", "-NoProfile", "-Command"]
@@ -384,7 +385,7 @@ def test_default_runner_raises_when_elevation_refused(tmp_path, monkeypatch):
     class Result(object):
         returncode = 1
 
-    monkeypatch.setattr(arena_jobs.subprocess, "run", lambda command, **kwargs: Result())
+    monkeypatch.setattr(webjobs.subprocess, "run", lambda command, **kwargs: Result())
     with pytest.raises(RuntimeError) as excinfo:
         arena_jobs.default_runner(str(tmp_path))(["python", "run_job.py"], True)
     assert "提权" in str(excinfo.value)
@@ -398,7 +399,7 @@ def test_default_runner_popen_branch_is_windowless(tmp_path, monkeypatch):
         seen["args"], seen["kwargs"] = args, kwargs
         return object()
 
-    monkeypatch.setattr(arena_jobs.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(webjobs.subprocess, "Popen", fake_popen)
     runner = arena_jobs.default_runner(str(tmp_path))
     runner(["python", "run_job.py", "--kind", "dry_run"], False)
     assert seen["args"] == ["python", "run_job.py", "--kind", "dry_run"]
