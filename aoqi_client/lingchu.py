@@ -89,8 +89,11 @@ def referenced_terms(text):
     return seen
 
 
-def _lookup(term, entries):
-    """技能中的写法 → (基础词条, 参数)。依次尝试：完整名称、「名称·参数」、名称后直接跟数值。"""
+def lookup_term(term, entries):
+    """技能中的写法 → (基础词条, 参数)。依次尝试：完整名称、「名称·参数」、名称后直接跟数值。
+
+    `lingchu._lookup` 是它的旧名别名（对外公开后仍保留旧名，规格 2026-10-19 第 2 节）。
+    """
     if term in entries:
         return term, ""
     if "·" in term:
@@ -101,6 +104,9 @@ def _lookup(term, entries):
     if m and m.group(1) in entries:
         return m.group(1), m.group(2)
     return None, None
+
+
+_lookup = lookup_term
 
 
 def collect_entries(spirits, entries, buffer_names=()):

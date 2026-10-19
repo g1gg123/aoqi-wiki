@@ -199,14 +199,16 @@ def lineup_from_opponent(src, opponent):
             # 第一遍改属性：元素技段在这里就把目标变成所选属性（幻元技段已经在上面改过自己）。
             # [元素活化] 等插件由 pvp_input 在**装配后**按最终属性挂（两遍顺序与阵型代码一致）。
             skill = ELEMENT_SKILLS.get(skill_id)
-            if skill is not None and target is not None:
+            official_elem = element_skill_attribute(src, skill_id)
+            # 已知元素技按官方属性改属性；**未建模的类型 0 元素技**（不在 ELEMENT_SKILLS 里）也按官方
+            # 属性改属性，只是不挂[元素活化]等插件（规格 A3，与阵型代码同一口径）。
+            if target is not None and (skill is not None or official_elem is not None):
                 if overrides.get(target["uid"]) == "幻元技":
                     warning = "对手元素技 %s：%s，以本条为准" % (skill_id, SELF_ELEMENT_CONFLICT)
                     if warning not in warnings:
                         warnings.append(warning)
-                official_elem = element_skill_attribute(src, skill_id)
                 if official_elem is not None:
-                    if str(skill.get("element")) != str(official_elem):
+                    if skill is not None and str(skill.get("element")) != str(official_elem):
                         warnings.append("元素技 %s 内置属性 %s 与官方配置 %s 不一致，按官方配置"
                                         % (skill_id, skill.get("element"), official_elem))
                     effective_elem = official_elem
@@ -214,6 +216,10 @@ def lineup_from_opponent(src, opponent):
                     effective_elem = skill["element"]
                 target["element"] = effective_elem
                 overrides[target["uid"]] = "元素技"
+                if skill is None:
+                    warning = "对手元能技 %s 只按官方配置改属性，其余效果未建模" % skill_id
+                    if warning not in warnings:
+                        warnings.append(warning)
     addpi = cf.get("addpi")
     extra = {"affix": addpi if type(addpi) is int and 0 <= addpi <= 9 else 0,
              "hero_skill": hero, "psychic_skill": psychic, "element_skill": element,
@@ -1793,7 +1799,14 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     skill_id = (extra["element_skill"] or (None, None))[0]
     skill = ELEMENT_SKILLS.get(skill_id) if skill_id is not None else None
     if skill_id is not None and skill is None:
-        warnings.append("对手元能技 %s 未建模" % skill_id)
+        # 未建模的类型 0 元素技：属性已在 `lineup_from_opponent` 里按官方配置改过，这里只补警告文字
+        # （不重复改属性、也不挂插件）；找不到官方属性的照旧写「未建模」（规格 A3）。
+        if element_skill_attribute(src, skill_id) is not None:
+            warning = "对手元能技 %s 只按官方配置改属性，其余效果未建模" % skill_id
+        else:
+            warning = "对手元能技 %s 未建模" % skill_id
+        if warning not in warnings:
+            warnings.append(warning)
     if skill is not None:
         for unit in enemy:
             if str(unit.get("element")) == skill["element"]:

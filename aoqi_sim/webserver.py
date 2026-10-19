@@ -910,7 +910,11 @@ def _granter_slots(src, entries, sid, dictionary):
 
 
 def _element_skills(sim):
-    """元能技、赋能技与**幻元技**选项；modeled=false 表示只建模了一部分。
+    """元能技、赋能技与**幻元技**选项；modeled=false 表示只建模了一部分，`unmodeled_reason` 给中文原因。
+
+    除两个硬编码集合（`inputs.ELEMENT_SKILLS` / `ELEMENT_EMPOWERMENT_SKILLS`）外，官方转换技表里
+    **被图鉴精灵持有**的元素技/赋能技也列出来（`modeled=false`）：否则元素师的元能技下拉会没有候选
+    （规格 2026-10-19 A2）。
 
     `self_skills` 是官方 `TransformSkillConfig` 里类型 2（幻元技）的条目：`attributes` 的下标就是
     阵型代码 / 对手 `tsd` 里的 `i`，`name` 用 `jobs.ELEMENT_NAMES`；`holders` 是持有它的本体 raceId
@@ -918,19 +922,37 @@ def _element_skills(sim):
     """
     from . import jobs
     from .inputs import ELEMENT_EMPOWERMENT_SKILLS, ELEMENT_SKILLS
-    from .transform import self_element_holders, element_skill_holders, transform_type, element_skill_attribute
+    from .transform import (self_element_holders, element_skill_holders, transform_skill,
+                            transform_type, element_skill_attribute)
     src = sim.src()
     skills = src.get("skills") or {}
     ele_holders = element_skill_holders(src)
     out = []
-    for sid in sorted(set(ELEMENT_SKILLS) | set(ELEMENT_EMPOWERMENT_SKILLS)):
+    # 硬编码集合之外，官方转换技表里**被图鉴精灵持有**的元素技/赋能技也要列出来（规格 A2）：
+    # 未建模的写 unmodeled_reason，前端据此显示「未完全建模：<原因>」。
+    known = set(ELEMENT_SKILLS) | set(ELEMENT_EMPOWERMENT_SKILLS)
+    for sid in sorted(known | set(ele_holders)):
         skill = ELEMENT_SKILLS.get(sid) or {}
         item = skills.get(str(sid)) or {}
-        modeled = (sid in ELEMENT_SKILLS and not skill.get("unmodeled")) or sid in ELEMENT_EMPOWERMENT_SKILLS
+        transform = transform_skill(src, sid) or {}
         official_type = transform_type(src, sid)
+        modeled = (sid in ELEMENT_SKILLS and not skill.get("unmodeled")) or sid in ELEMENT_EMPOWERMENT_SKILLS
+        # 未建模原因：硬编码表里有 unmodeled 的写那段文字；不在两个硬编码集合里的按官方类型给中文原因
+        if sid in ELEMENT_SKILLS:
+            unmodeled_reason = skill.get("unmodeled")
+        elif sid in ELEMENT_EMPOWERMENT_SKILLS:
+            unmodeled_reason = None
+        elif official_type == 0:
+            unmodeled_reason = "只按官方配置改属性，其余效果未建模"
+        elif official_type == 1:
+            unmodeled_reason = "赋能效果未建模"
+        else:
+            unmodeled_reason = "不在官方转换技配置里，效果未建模"
         elem = element_skill_attribute(src, sid)
         elem_name = jobs.element_name(elem) if elem is not None else None
-        out.append({"id": sid, "name": item.get("name") or skill.get("name") or "未知", "modeled": bool(modeled),
+        name = item.get("name") or transform.get("name") or "未知"
+        out.append({"id": sid, "name": name, "modeled": bool(modeled),
+                    "unmodeled_reason": unmodeled_reason,
                     "holders": list(ele_holders.get(sid) or []),
                     "type": official_type, "element": elem, "element_name": elem_name})
     holders = self_element_holders(src)
@@ -1127,6 +1149,35 @@ def _skills(src, pet, unknown):
         extras.append(row)
     out["extras"] = extras
     return out
+
+
+def _skill_texts(skills):
+    """单位预览的 skills 结构 → 技能原文列表（普攻/超杀/天命/专属，按显示顺序）。"""
+    texts = []
+    for key in ("normal", "super", "legend"):
+        row = skills.get(key)
+        if not isinstance(row, dict):
+            continue
+        text = row.get("desc") if row.get("desc") is not None else row.get("text")
+        if text:
+            texts.append(text)
+    for row in skills.get("extras") or []:
+        if not isinstance(row, dict):
+            continue
+        text = row.get("desc") if row.get("desc") is not None else row.get("text")
+        if text:
+            texts.append(text)
+    return texts
+
+
+def _skill_terms(src, skills, unknown):
+    """技能原文里的方括号词条 → (terms, terms_missing)；官方词条表不可用时只写原因（规格 2026-10-19 第 2 节）。"""
+    entries = src.get("entries") or {}
+    if not entries:
+        unknown["terms"] = "官方词条表不可用，技能词条不能展开"
+        return {}, []
+    from .terms import term_table
+    return term_table(_skill_texts(skills), entries, src.get("buffer_catalog"))
 
 
 def _catalog_index(items):
@@ -1541,6 +1592,8 @@ def _quota_draft_response(sim, src, race_id, codes, item, scheme_errors, team, s
     for field in ("生命", "速度", "开战生命", "战斗力", "极限战斗力", "天赋", "level"):
         unknown[field] = "配置超限，没有有效面板：先把闪耀星灵取消到 3 颗以内再预览（取消闪耀不会卸下星灵）"
     active_scheme = scheme_mod.scheme_from_codes(src, race_id, codes, cfg, empty_as_unloaded=True)
+    skills = _skills(src, pet, unknown)
+    terms, terms_missing = _skill_terms(src, skills, unknown)
     return {"race_id": race_id, "team": team, "slot": slot, "role": role, "scene": scene,
             "base_race_id": base_race_id, "instance_id": instance_id,
             "valid": False, "over_limit": bool(quota["over"]), "errors": errors,
@@ -1555,7 +1608,7 @@ def _quota_draft_response(sim, src, race_id, codes, item, scheme_errors, team, s
             "special_jobs": shown["special"], "special_names": shown["special_names"],
             "dual_groups": shown["dual"], "job_known": shown["known"], "sex": pet.get("sex"),
             "equipment": _equipment(src, codes, catalog_items, unknown),
-            "skills": _skills(src, pet, unknown),
+            "skills": skills, "terms": terms, "terms_missing": terms_missing,
             "plugins": [], "unmodeled": [], "warnings": list(warnings or []),
             "template_key": template_key(race_id, dictionary),
             "slots": {"stargod": scheme_mod.stargod_slots(src, race_id, cfg),
@@ -1811,6 +1864,8 @@ def _unit_preview(sim, query, race, payload=None):
             plugin_ids.append(pid)
     unmodeled = unit_info.get("unmodeled") or prog_unmodeled
     warnings = list(warnings) + [w for w in prog_warnings if w not in warnings]
+    skills = _skills(src, pet, unknown)
+    terms, terms_missing = _skill_terms(src, skills, unknown)
     result = {"race_id": race_id, "team": team, "slot": slot, "role": role, "scene": scene,
               "base_race_id": base_race_id, "instance_id": used_instance_id,
               "panel": base_panel, "overridden": overridden, "panel_source": panel_source,
@@ -1837,7 +1892,7 @@ def _unit_preview(sim, query, race, payload=None):
               # 未启用方案里的问题只作草稿诊断（可以保留修正，但不能切换成有效配置）
               "scheme_drafts": list(unit_info.get("scheme_drafts") or []),
               "equipment": _equipment(src, codes, catalog_items, unknown),
-              "skills": _skills(src, pet, unknown),
+              "skills": skills, "terms": terms, "terms_missing": terms_missing,
               "plugins": plugin_ids,
               "unmodeled": unmodeled, "warnings": list(warnings),
               "template_key": unit.get("trial_template") or template_key(race_id, dictionary),

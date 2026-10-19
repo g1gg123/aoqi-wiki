@@ -276,7 +276,7 @@ export async function render(c, params) {
     },
       el("option", { value: "" }, "无"),
       eleCandidates.map((s) => el("option", { value: s.id, selected: Number(curEleId) === Number(s.id) },
-        s.name + (s.modeled ? "" : "（部分建模）")
+        s.name + (s.modeled ? "" : (s.unmodeled_reason ? "（未完全建模：" + s.unmodeled_reason + "）" : "（部分建模）"))
         + "（授予者：" + s.granters.map((g) => (g.slot + 1) + " 号格 " + shortName(g.name)).join("、")
         + (s.granters.length > 1 ? " 等 " + s.granters.length + " 只" : "") + "）")),
       eleInvalid ? keepCurrent(curEleId, eleCandidateIds, "原值无资格") : null);

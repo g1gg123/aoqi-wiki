@@ -344,3 +344,20 @@ tr.arena-active td { background: var(--mid); }
 /* 精灵出场统计页（#/arena/stats）：格子里要显示外观明细，允许换行 */
 .arena-stats td { white-space: normal; }
 .arena-stats .skin-note { color: var(--muted); font-size: 11px; }
+/* 技能词条高亮与说明框（单位设置面板「技能」区，规格 2026-10-19 第 2 节） */
+.term { color: var(--accent); cursor: pointer; border-bottom: 1px dotted var(--accent); }
+.term:hover { text-decoration: underline; }
+.term:focus { outline: 1px solid var(--accent); }
+.term.missing { color: var(--muted); cursor: default; border-bottom: 1px dashed var(--muted); }
+.term-pop { z-index: 30; max-width: 420px; box-sizing: border-box; background: var(--panel);
+  color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28); font-size: 12px; line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+.term-pop-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+.term-pop-tag { font-size: 10px; border: 1px solid var(--muted); border-radius: 3px; padding: 0 3px;
+  color: var(--muted); }
+.term-pop-src { color: var(--muted); font-size: 11px; }
+.term-pop-close { margin-left: auto; cursor: pointer; line-height: 1; padding: 0 4px; }
+.term-pop-desc { margin: 4px 0; }
+.term-pop-foot { margin-top: 4px; }
+.term-pop-back { cursor: pointer; font-size: 11px; }
