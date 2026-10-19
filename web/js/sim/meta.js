@@ -27,6 +27,13 @@ export function metaFromPet(pet) {
     race: Number(pet.race_id),
     base_race_id: pet.base_race_id === undefined || pet.base_race_id === null ? null : Number(pet.base_race_id),
     name: pet.name ? String(pet.name) : null,
+    // 形态（自由切换）：分组来自官方 FORM_CONF；`form` 是当前形态名，`forms` 是组内全部形态。
+    // 不在形态组里的精灵两者为空，格子里不显示徽标。
+    form: pet.form ? String(pet.form) : null,
+    forms: Array.isArray(pet.forms)
+      ? pet.forms.filter((item) => isPlain(item) && Number.isInteger(Number(item.race_id)))
+        .map((item) => ({ race_id: Number(item.race_id), label: item.label ? String(item.label) : null }))
+      : [],
     element: pet.element_name ? String(pet.element_name) : null,
     element_known: pet.element_known !== undefined ? !!pet.element_known : !!pet.element_name,
     base: pet.base_job ? String(pet.base_job) : null,

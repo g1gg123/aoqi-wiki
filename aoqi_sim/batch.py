@@ -20,6 +20,13 @@ def _mean(values):
     return round(sum(values) / len(values), 4) if values else None
 
 
+def _display_name(unit):
+    """单位统计里的显示名：多形态精灵带上形态名（如「无尽天命·我自不休（空）」），否则同名形态分不清。"""
+    name = unit.get("name") or ""
+    form = unit.get("form")
+    return (name + "（" + str(form) + "）") if name and form else name
+
+
 def _companions(inp, results):
     """运行中由插件生成的伴生单位（异灵、克隆体）：不在输入里，从日志「伴生」事件补出名称与阵营。"""
     names = {u["uid"]: u.get("name") for u in inp["units"]}
@@ -63,7 +70,7 @@ def summarize_units(inp, results):
             alive.append(1.0 if (result.get("final") or {}).get(uid, {}).get("alive") else 0.0)
             if death is not None:
                 deaths.append(death)
-        out.append({"uid": uid, "name": unit.get("name"), "team": unit["team"],
+        out.append({"uid": uid, "name": _display_name(unit), "team": unit["team"],
                     "alive_rate": _mean(alive), "avg_damage_dealt": _mean(dealt),
                     "avg_damage_taken": _mean(taken), "avg_actions": _mean(actions),
                     "avg_death_round": _mean(deaths)})

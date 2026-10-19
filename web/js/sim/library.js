@@ -204,6 +204,8 @@ export async function createLibrary(container, opts) {
         && (!st.job || String(p.job) === String(st.job))
         && (!st.whiteboardOnly || p.is_whiteboard) && (!st.hideNoTemplate || p.has_template5 || p.is_whiteboard))
       .map((p) => ({ key: p.race_id, label: p.is_whiteboard ? "白板精英" : shortName(p.name),
+        // 多形态精灵（官方 FORM_CONF 同组 ≥2）在库里也标出形态名，否则同名卡片分不清
+        form: (Array.isArray(p.forms) && p.forms.length > 1 && p.form) ? p.form : null,
         sub: (ELEMENTS[p.element] || "") + " " + jobDisplayText(p),
         noTemplate: !p.has_template5 && !p.is_whiteboard, pick: p }));
   }
@@ -216,6 +218,7 @@ export async function createLibrary(container, opts) {
       const row = el("div", { class: "sim-lib-item", title: String(it.key), onclick: () => o.onPick && o.onPick(it.pick) },
         el("div", { class: "item-name" },
           el("span", { class: "sim-drag-handle", title: "按住这里拖到阵格" }, "⣿"), it.label,
+          it.form ? el("span", { class: "badge form", title: "形态：" + it.form + "（拖进阵后可在精灵设置里切换）" }, it.form) : null,
           it.noTemplate ? el("span", { class: "badge" }, "无模板") : null),
         el("div", { class: "muted" }, it.sub));
       if (!o.roster) makeDraggable(row, { kind: "library", team: o.team, pet: it.pick, label: it.label },

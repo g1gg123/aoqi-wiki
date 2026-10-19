@@ -21,6 +21,7 @@ from aoqi_client.summon import base_race
 
 from .carry import MODELED_KINDS, carry_kind, owner_has_carry, carry_support_reason, book_effects_for
 from .engine import WHITEBOARD_RACES
+from . import forms as forms_mod
 from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
 from .inputs import (ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT, _add_hero_skill_effects, _apply_formation_code,
                      _apply_self_element, _assemble, _dictionary_element, _element_skill_plugin,
@@ -301,6 +302,17 @@ def _base_of(src, race):
             except (TypeError, ValueError):
                 continue
     return base_race_of(records, int(race))
+
+
+def _identity_of(src, race):
+    """raceId → 「同一只」身份键：先沿 groupRaceId 归皮肤，再归官方形态组（`FORM_CONF`）。
+
+    只用于**同身份组去重**：皮肤、背包实例与同一只精灵的不同形态都算同一本体，不能靠换 raceId 绕过。
+    模板/面板/专属槽位仍按各自 raceId（形态各有自己的技能与种族值，不能混用本体）。
+    """
+    base = _base_of(src, race)
+    identity = forms_mod.form_identity(base, src.get("form_groups") or [])
+    return identity if identity is not None else base
 
 
 def check_panel_override(override, where):
@@ -748,14 +760,16 @@ def _validate_side_entries(src, side, team, errors, plugins):
     #    extras 键的口径：主精灵与同格神使都是 p<格>，独立占格的契约/召唤是 a<自己的格>。
     seats = []
     for entry in entries:
-        seats.append((entry["p"], entry["r"], "%d 号格主精灵" % entry["p"], "独立", "p%d" % entry["p"]))
+        # 格号对外一律 1 基（内部 p 是 0 基）
+        seats.append((entry["p"], entry["r"], "%d 号格主精灵" % (entry["p"] + 1), "独立", "p%d" % entry["p"]))
     for entry, a, kind in links:
         same_cell = (entry.get("ar") == 2 and a["p"] == entry["p"]
                      and carry_kind(src, entry["r"], a["r"]) == "神使")
         if entry.get("ar") == 2 and a["p"] != entry["p"]:
             errors.append("%s %d 号格的神使应与主人同格，记录写的是 %d 号格（会当成独立占格单位处理）"
-                          % (name, entry["p"], a["p"]))
-        seats.append((a["p"], a["r"], "%d 号格%s精灵（%d 号格的关联）" % (a["p"], kind, entry["p"]),
+                          % (name, entry["p"] + 1, a["p"] + 1))
+        seats.append((a["p"], a["r"],
+                      "%d 号格%s精灵（%d 号格的关联）" % (a["p"] + 1, kind, entry["p"] + 1),
                       "神使" if same_cell else "独立", "a%d" % a["p"]))
     errors += _seat_duplicate_errors(src, name, seats)
     by_base = {}
@@ -944,21 +958,22 @@ def _seat_duplicate_errors(src, name, seats):
     `神使` = 与主人同格且官方携带类型确认为神使的单位；天觉召唤/书灵仍参与原本体去重。
     规格第 3 节：独立占格单位之间仍按本体去重，真实神使之间仍按本体去重，两组之间允许共存；
     皮肤与多实例都归到本体，不能靠 raceId 不同绕过组内限制。
+    同一只精灵的**不同形态**（官方 `MultipleFormPetConfig.FORM_CONF` 同组）也算同一本体。
     """
     errors = []
     groups = {}
     for seat in seats:
         slot, race, where, group = seat[:4]           # extras 键等附加项不参与去重
-        groups.setdefault(group, {}).setdefault(_base_of(src, race), []).append({"slot": slot, "where": where})
+        groups.setdefault(group, {}).setdefault(_identity_of(src, race), []).append({"slot": slot, "where": where})
     for group in sorted(groups):
         for base, items in sorted(groups[group].items()):
             if len(items) < 2:
                 continue
             first = items[0]
             for item in items[1:]:
-                errors.append("%s：本体 %s 重复上阵——%s 已在 %d 号格，%s 不能再上"
-                              "（每方每个身份下同一本体只能上一只；皮肤与背包实例都算同一本体）"
-                              % (name, base, first["where"], first["slot"] + 1, item["where"]))
+                errors.append("%s：本体 %s 重复上阵——%s，%s 不能再上"
+                              "（每方每个身份下同一本体只能上一只；皮肤、背包实例与同一只的不同形态都算同一本体）"
+                              % (name, base, first["where"], item["where"]))
     return errors
 
 
@@ -1050,14 +1065,14 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
     entries, links = actual_formation(src, decoded, roster, instance_choice)
     seats, seen = [], set()
     for e in entries:
-        seats.append((e["p"], e["r"], "%d 号格主精灵" % e["p"], "独立"))
+        seats.append((e["p"], e["r"], "%d 号格主精灵" % (e["p"] + 1), "独立"))
         seen.add(e["iid"])
     for _owner, linked, kind in links:
         if linked["iid"] in seen:
             continue
         seen.add(linked["iid"])
         actual_kind = carry_kind(src, _owner["r"], linked["r"]) if _owner.get("ar") == 2 else kind
-        seats.append((linked["p"], linked["r"], "%d 号格%s精灵" % (linked["p"], kind),
+        seats.append((linked["p"], linked["r"], "%d 号格%s精灵" % (linked["p"] + 1, kind),
                       "神使" if actual_kind == "神使" else "独立"))
     errors += _seat_duplicate_errors(src, name, seats)
     errors += _instance_reuse_errors(src, decoded, _formation_slots(src, decoded, roster, instance_choice), name)

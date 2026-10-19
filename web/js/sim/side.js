@@ -226,7 +226,9 @@ export function extraKeysOf(side, slot) {
 
 // ---------------------------------------------------------------- 本体归一去重（P02）
 
-// 图鉴 → raceId 到本体 raceId 的映射函数（皮肤、多实例都归到本体）
+// 图鉴 → raceId 到**本体** raceId 的映射函数（皮肤、多实例都归到本体）。
+// ⚠ 只按图鉴 `groupRaceId` 归一，**不归形态**：PVP 我方要按这个映射去背包里找实例，
+// 而实例必须是同一形态的皮肤（例如 6581 的皮肤不能挂到 6576 的格子上，后端会拒绝）。
 export function baseOfMap(pets) {
   const table = {};
   for (const p of pets || []) {
@@ -237,13 +239,39 @@ export function baseOfMap(pets) {
   return (race) => (Number.isInteger(table[race]) ? table[race] : race);
 }
 
+// 「同一只」身份（**只用于去重**，不要拿它去找背包实例）：先沿 groupRaceId 归皮肤，再归官方形态组
+// （catalog 行带 `form_identity`，来自 `MultipleFormPetConfig.FORM_CONF`）。同一形态组的两只不同形态
+// 算同一本体，不能同时上阵；后端 `lineup._identity_of` 是同一口径且为权威。
+// 调用方式：把返回值放进 opts.identityOf 传给 duplicatesIn / placeFromLibrary / setLink / lineupErrors。
+export function dedupeMap(pets) {
+  const baseTable = {};
+  const formTable = {};
+  for (const p of pets || []) {
+    if (!p || !Number.isInteger(p.race_id)) continue;
+    const base = Number.isInteger(p.base_race_id) ? p.base_race_id : p.race_id;
+    baseTable[p.race_id] = base;
+    if (Number.isInteger(p.form_identity)) formTable[p.race_id] = p.form_identity;
+  }
+  const baseOf = (race) => (Number.isInteger(baseTable[race]) ? baseTable[race] : race);
+  return (race) => {
+    const own = formTable[race];
+    if (Number.isInteger(own)) return own;
+    const inherited = formTable[baseOf(race)];      // 皮肤：按本体所在形态组归
+    return Number.isInteger(inherited) ? inherited : baseOf(race);
+  };
+}
+
 const asBase = (race, baseOf) => (baseOf ? baseOf(race) : race);
+// 去重用的身份：优先 opts.identityOf（形态组），否则退回本体（旧调用行为不变）
+const asIdentity = (race, baseOf, identityOf) => (identityOf ? identityOf(race) : asBase(race, baseOf));
 
 // 某一身份组里，同本体已占位的座位（返回座位对象数组）。`identity` 缺省是独立单位。
 export function sameBaseSeats(side, race, baseOf, identity, opts) {
   const id = identity || IDENTITY_INDEPENDENT;
-  const target = asBase(race, baseOf);
-  return seatsOf(side, opts).filter((s) => s.identity === id && asBase(s.race, baseOf) === target);
+  const o = opts || {};
+  const target = asIdentity(race, baseOf, o.identityOf);
+  return seatsOf(side, o).filter((s) => s.identity === id
+    && asIdentity(s.race, baseOf, o.identityOf) === target);
 }
 
 // 同本体是否已在本方**同一身份组**占位；返回座位或 null。
@@ -256,16 +284,17 @@ export function duplicateOf(side, race, baseOf, identity, opts) {
 // 整份阵容的本体重复诊断（导入的旧存档、阵型代码可能已经带上重复）。
 // 按身份分组，组内才判重复；神使与独立本体同本体不再报错。
 export function duplicatesIn(side, baseOf, opts) {
+  const o = opts || {};
   const groups = new Map();
-  for (const s of seatsOf(side, opts)) {
-    const key = s.identity + "|" + asBase(s.race, baseOf);
+  for (const s of seatsOf(side, o)) {
+    const key = s.identity + "|" + asIdentity(s.race, baseOf, o.identityOf);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(s);
   }
   const out = [];
   for (const [, list] of groups) {
     if (list.length < 2) continue;
-    const base = asBase(list[0].race, baseOf);
+    const base = asIdentity(list[0].race, baseOf, o.identityOf);
     const where = list.map((s) => (s.slot + 1) + "号格" + s.label).join("、");
     out.push((list[0].identity === IDENTITY_SERVANT ? "神使" : "已上阵单位") + "本体 " + base
       + " 重复上阵：" + where);
@@ -396,7 +425,7 @@ export function placeFromLibrary(side, slot, race, opts) {
   const mi = mainIndex(side, slot);
   const sameUnit = dup && dup.role === "main" && dup.slot === slot;
   if (dup && !sameUnit) {
-    throw new Error("本体 " + asBase(race, baseOf) + " 已在 " + (dup.slot + 1) + " 号格（" + dup.label
+    throw new Error("本体 " + asIdentity(race, baseOf, o.identityOf) + " 已在 " + (dup.slot + 1) + " 号格（" + dup.label
       + "），同一方不能重复上阵（神使与独立单位可以各一只，但要分别上阵）");
   }
   if (mi < 0 && linkOwnerIndex(side, slot) >= 0) {
@@ -628,7 +657,7 @@ export function setLink(side, ownerSlot, race, kind, linkSlot, opts) {
   const dup = duplicateOf(side, race, baseOf, identity, opts);
   // 替换主人自己原有的那只（不论原来是契约还是神使）都可以：它马上就要被换掉，不算重复
   if (dup && !sameOwnerSlot(dup)) {
-    throw new Error("本体 " + asBase(race, baseOf) + " 已在 " + (dup.slot + 1) + " 号格（"
+    throw new Error("本体 " + asIdentity(race, baseOf, (opts || {}).identityOf) + " 已在 " + (dup.slot + 1) + " 号格（"
       + (identity === IDENTITY_SERVANT ? "神使" : dup.label) + "），同一方不能重复上阵");
   }
   let s = clearLink(side, ownerSlot);
@@ -642,6 +671,33 @@ export function setLink(side, ownerSlot, race, kind, linkSlot, opts) {
   e.a = { p: target, r: race };
   if (LINK_KINDS[kind] === undefined) delete e.ar; else e.ar = LINK_KINDS[kind];
   ensureCapacity(s, opts);
+  return s;
+}
+
+// ---------------------------------------------------------------- 形态（自由切换）
+
+// 切换这一格单位的形态：`key` 是 occupantsAt 给的 extras 键（主精灵 "p<格>"、关联/神使 "a<格>"）。
+// 形态在官方数据里就是独立的 raceId，所以只改 raceId：技能/属性/天命/专属插件与面板模板都按 raceId
+// 自动重装（同组形态的养成槽位与专属归属一致，官方数据核对过），该格 extras（养成方案/覆盖/插件）保留。
+// 契约/召唤/神使的位置与身份不变；若新形态的携带关系不同，运行前的后端校验会给出中文原因。
+export function setForm(side, slot, race, key) {
+  const target = Number(race);
+  if (!Number.isInteger(target) || target <= 0) throw new Error("形态 raceId 无效：" + race);
+  const occKey = (o) => o.key || (o.role === "main" ? "p" + slot : "a" + slot);
+  const occ = occupantsAt(side, slot).find((o) => occKey(o) === key);
+  if (!occ) throw new Error((slot + 1) + " 号格没有这个单位，不能切换形态");
+  const s = clone(side);
+  if (occ.role === "main") {
+    const mi = mainIndex(s, slot);
+    if (mi < 0) throw new Error((slot + 1) + " 号格没有主精灵");
+    s.formation.ps[mi].r = target;
+    return s;
+  }
+  // 关联/神使写在主人的 a 里（`a.p` 是它自己的格）
+  const owner = s.formation.ps.find((entry) => entry.a && Number(entry.a.p) === slot
+    && Number(entry.a.r) === Number(occ.race));
+  if (!owner) throw new Error((slot + 1) + " 号格的关联精灵找不到主人记录");
+  owner.a.r = target;
   return s;
 }
 

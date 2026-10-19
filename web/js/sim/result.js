@@ -40,7 +40,11 @@ function speedNode(sp) {
 }
 
 async function experimentText(req, seed) {
-  const names = Object.fromEntries((await loadCatalog()).map((p) => [p.race_id, shortName(p.name)]));
+  const catalog = await loadCatalog();
+  const names = Object.fromEntries(catalog.map((p) => [p.race_id, shortName(p.name)]));
+  // 多形态精灵：实验单里带上形态名（否则同名形态无法区分）
+  const formNames = Object.fromEntries(catalog.filter((p) => p.form && Array.isArray(p.forms) && p.forms.length > 1)
+    .map((p) => [p.race_id, p.form]));
   const lines = ["场景：" + req.scene + "　场数：" + req.n + "　种子：" + (seed == null ? "随机" : seed)];
   for (const [team, side] of [[0, req.left], [1, req.right]]) {
     lines.push("", (team ? "右阵（敌方）" : "左阵（我方）") + "　阵型加成：" + AFFIXES[side.affix || 0]);
@@ -48,7 +52,8 @@ async function experimentText(req, seed) {
       occupantsAt(side, slot).forEach((o) => {
         const extra = side.extras[o.key] || {};
         const pvpNames = (side.pvp && side.pvp.names) || {};
-        let line = "  " + (slot + 1) + " 号格：" + (o.race === WHITEBOARD_RACE ? "白板精英" : shortName(names[o.race] || pvpNames[o.race] || o.race)) + (o.role === "link" ? "（" + o.kind + "）" : "");
+        let line = "  " + (slot + 1) + " 号格：" + (o.race === WHITEBOARD_RACE ? "白板精英" : shortName(names[o.race] || pvpNames[o.race] || o.race))
+          + (formNames[o.race] ? "（形态 " + formNames[o.race] + "）" : "") + (o.role === "link" ? "（" + o.kind + "）" : "");
         if (o.race === WHITEBOARD_RACE && extra.whiteboard) {
           const w = extra.whiteboard;
           line += "　生命 " + fmt(w["生命"]) + "，物攻 " + fmt(w["超物攻"]) + "，魔攻 " + fmt(w["超魔攻"]) + "，物防 " + fmt(w["超物防"]) + "，魔防 " + fmt(w["超魔防"])

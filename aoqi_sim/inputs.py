@@ -11,6 +11,7 @@ from aoqi_client.protocol import legacy_kind_hint, skill_kind_fields, skill_owne
 
 from .assemble import (INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, SPIRIT_COMPANIONS, assemble_unit,
                        companion_inherited_plugins)
+from . import forms as forms_mod
 from .psychic_runtime import psychic_gaps
 from .damage import clone_attack_kind, skill_multiplier
 from .miracle import TEAM_RACES as MIRACLE_TEAM_RACES
@@ -299,6 +300,8 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         _attach_almighty(src, u)
         u["sex"] = info["sex"] if info is not None else None
         u["job"] = pet.get("job")
+        # 形态（自由切换）：官方 FORM_CONF 同组的形态名，供结果页/实验单区分同名形态
+        u["form"] = forms_mod.form_label(race_id, src.get("form_groups") or [])
         legend_skill_id = pet.get("legendSkillNo")
         if legend_skill_id not in (None, "", 0, "0"):
             u.setdefault("skills", {})["legend"] = skill_entry(src, legend_skill_id)
@@ -2076,14 +2079,30 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     info = race_info(src["dictionary"])
     pets = list(roster.get("pets") or [])
     by_base = pets_by_base(pets, info)
+    # `instance_choice` 只对**阵型里真的用到的本体**生效（键是皮肤归一后的本体 raceId）。
+    # 编辑页换人/换形态后可能留下旧本体的选择：那些键直接忽略，不能因为一条陈旧映射
+    # 就把整份阵型判死（否则每次单位预览都会报「背包里实例 X 的本体是 Y，不是 Z」）。
+    used_bases = set()
+    for entry in decoded.get("ps") or []:
+        for race in (entry.get("r"), (entry.get("a") or {}).get("r")):
+            if race in (None, "", 0, -1, "0", "-1"):
+                continue
+            item = info.get(int(race)) or {}
+            used_bases.add(item.get("base") or int(race))
     for base, iid in (instance_choice or {}).items():
         base = int(base)
+        if base not in used_bases:
+            continue
         chosen = [p for p in pets if p["instance_id"] == iid]
         if not chosen:
-            raise ValueError("背包里没有实例 %s" % iid)
+            from .lineup import LineupError
+            raise LineupError("背包里没有实例 %s" % iid)
         if chosen[0] not in by_base.get(base, []):
             actual = [b for b, group in by_base.items() if chosen[0] in group]
-            raise ValueError("背包里实例 %s 的本体是 %s，不是 %s" % (iid, actual[0] if actual else "未知", base))
+            # 布阵/输入问题：用 LineupError（ValueError 子类）抛，接口按 400 + 真实原因返回
+            # （延迟导入：lineup 依赖本模块，不能在模块级互相 import）
+            from .lineup import LineupError
+            raise LineupError("背包里实例 %s 的本体是 %s，不是 %s" % (iid, actual[0] if actual else "未知", base))
         by_base[base] = chosen
     # 独立占格单位（主精灵 + 独立契约/召唤）先认领背包实例，携带单位改挑同一本体的另一只：
     # 同一个实体在本方最多当**一个**单位（规格第 3 节），否则两个身份会落成同一个 uid。
