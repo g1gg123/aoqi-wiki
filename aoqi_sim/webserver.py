@@ -30,6 +30,7 @@ from aoqi_client.summon import base_race
 from . import arena as arena_mod
 from . import arena_config
 from . import arena_jobs
+from . import forms as forms_mod
 from . import trial_replay, webdata
 from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
                      lineup_from_opponent, trial_input)
@@ -431,7 +432,15 @@ def _catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod):
     base = int(pet.get("groupRaceId") or 0) or race
     element = pet.get("attributes")
     cfg = src.get("cfg")
+    # 形态（自由切换）：分组读官方 FORM_CONF；皮肤按本体显示形态（6577 是 6576 的皮肤 → 显示「空」）。
+    # `form_identity` = 组内最小 raceId，供前端「同一形态组算同一本体」的去重；不在组里为 null。
+    form_groups = src.get("form_groups") or []
+    form_race = race if forms_mod.form_identity(race, form_groups) is not None else base
+    forms = forms_mod.forms_of(form_race, form_groups)
     entry = {"race_id": race, "base_race_id": base, "name": name,
+             "form": forms_mod.form_label(form_race, form_groups),
+             "forms": [{"race_id": item["race_id"], "label": item["label"]} for item in forms],
+             "form_identity": forms_mod.form_identity(form_race, form_groups),
              "element": element, "element_name": jobs.element_name(element),
              "element_known": jobs.element_name(element) is not None,
              "job": pet.get("job"), "sex": pet.get("sex"),

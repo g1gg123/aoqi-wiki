@@ -8,8 +8,8 @@ import {
   WHITEBOARD_RACE, attackKindOf, intText, jobLabelPlain, percentText, setOverrideField,
 } from "./consts.js";
 import {
-  SCHEME_COUNT, clearLink, clearScheme, copyScheme, renameScheme, removeAt, schemeState, setExtra,
-  setSchemeIndex, togglePlugin, writeScheme,
+  SCHEME_COUNT, clearLink, clearScheme, copyScheme, occupantsAt, removeAt, renameScheme, schemeState,
+  setExtra, setForm, setSchemeIndex, togglePlugin, writeScheme,
 } from "./side.js";
 import { getState, sideOf } from "./store.js";
 import {
@@ -110,8 +110,15 @@ export function openUnit(team, slot, occ, onChange) {
         close();
       } }, occ.role === "main" ? "下阵" : "解除"),
       el("button", { onclick: close }, "关闭")));
+    // 切换形态后 raceId 变了：关掉旧面板、按新形态重开，面板/技能/预览整份刷新
+    const reopen = () => {
+      const next = occupantsAt(sideOf(team), slot)
+        .find((o) => (o.key || (o.role === "main" ? "p" + slot : "a" + slot)) === key);
+      close();
+      if (next) openUnit(team, slot, next, onChange);
+    };
     if (isWb) drawWhiteboard(body, team, key, onChange);
-    else drawSpirit(body, team, slot, occ, key, onChange);
+    else drawSpirit(body, team, slot, occ, key, onChange, reopen);
   }, { width: "min(940px, 96vw)" });
 }
 
@@ -309,7 +316,7 @@ function drawWhiteboard(body, team, key, onChange) {
 
 // ---------------------------------------------------------------- 精灵面板
 
-async function drawSpirit(body, team, slot, occ, key, onChange) {
+async function drawSpirit(body, team, slot, occ, key, onChange, reopen) {
   const state = { loading: true, error: null, preview: null, prog: null, progError: null, pets: null,
     library: [], msg: null };
   let seq = 0;
@@ -418,7 +425,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
         + "请在天迹星轮卡片里把闪耀取消到 " + ((preview.astrolabe_quota || {}).limit || STAR_LIMIT)
         + " 颗以内（取消闪耀不会卸下星灵）。") : null,
       state.msg ? muted(state.msg) : null,
-      sectionIdentity(preview, petRow, panel, overridden),
+      sectionIdentity(preview, petRow, panel, overridden, reopen),
       sectionStats(preview, panel, overridden, override),
       sectionGrowth(st, preview, table),
       sectionSkills(preview, petRow),
@@ -470,7 +477,34 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
     return el("span", {}, shown, source ? el("span", { class: "muted" }, "（来源：" + source + "）") : null);
   }
 
-  function sectionIdentity(preview, petRow, base, effective) {
+  // 形态（自由切换）：分组来自官方 `MultipleFormPetConfig.FORM_CONF`（catalog 行的 `forms`），
+  // 切换只改这一格的 raceId——普攻/超杀/天命/属性/种族值/专属插件都按新 raceId 自动重装。
+  // 同组形态的养成槽位与专属归属一致（官方数据核对），所以不动该格 extras（方案/覆盖/插件）。
+  function sectionForm(petRow, reopen) {
+    const forms = (petRow && Array.isArray(petRow.forms)) ? petRow.forms : [];
+    if (forms.length < 2) return null;
+    const current = forms.findIndex((f) => Number(f.race_id) === Number(occ.race));
+    const picker = el("select", {
+      onchange: async (e) => {
+        const race = Number(e.target.value);
+        try {
+          await onChange(setForm(sideNow(), slot, race, key));
+          if (reopen) reopen();                       // raceId 变了：按新形态重开面板，整份刷新
+        } catch (err) {
+          load("切换形态失败：" + (err && err.message ? err.message : err));
+        }
+      },
+    }, forms.map((f) => el("option", { value: f.race_id, selected: Number(f.race_id) === Number(occ.race) },
+      (f.label || ("形态 " + f.race_id)) + "（" + f.race_id + "）")));
+    return row("形态", el("span", {},
+      picker,
+      el("span", { class: "muted" },
+        "　形态 " + (current < 0 ? "?" : current + 1) + "/" + forms.length
+        + "；切换后普攻/超杀/天命/属性/专属插件按该形态的官方数据重装，养成方案与面板覆盖保留"
+        + "（同组形态的养成槽位与专属归属一致）。")));
+  }
+
+  function sectionIdentity(preview, petRow, base, effective, reopen) {
     const job = (preview && preview.job) || (petRow && petRow.job);
     const attack = (preview && (preview.attack || preview.attack_kind)) || attackKindOf(job);
     const element = (preview && (preview.element !== undefined ? preview.element : null)) || (petRow && petRow.element);
@@ -492,6 +526,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange) {
       el("h4", {}, "身份与基础"),
       muted("属性与职业按官方配置显示；基础职业与特殊职业分开，双职只作补充标签，不用组合名替代各项特殊职业。"),
       el("table", {},
+        sectionForm(petRow, reopen),
         row("职业", job !== undefined && job !== null && job !== ""
           ? el("span", {}, jobLabelPlain(job),
             el("span", { class: "muted" }, "（内部 job " + job + (attack ? "；攻击类型：" + attack : "") + "）"))

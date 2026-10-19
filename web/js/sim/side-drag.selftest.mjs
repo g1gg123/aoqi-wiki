@@ -147,6 +147,7 @@ const side = Object.assign({}, rawSide, {
 });
 const grid = await load("grid.js");
 const link = await load("link.js");
+const meta = await load("meta.js");
 const consts = await load("consts.js");
 const library = await load("library.js");
 
@@ -181,6 +182,11 @@ const CATALOG = [
   { race_id: 7573, base_race_id: 7573, name: "[灵初]神使丙" },
   { race_id: 7355, base_race_id: 7355, name: "[灵初]本体丁" },
   { race_id: 166645, base_race_id: 166645, name: "[灵初]白板" },
+  // 形态（自由切换）夹具：6576/6581 是官方 FORM_CONF 同组的两只形态（我自不休 空/诛）
+  { race_id: 6576, base_race_id: 6576, name: "[灵初]无尽天命·我自不休", element: 25, element_name: "神光",
+    form: "空", forms: [{ race_id: 6576, label: "空" }, { race_id: 6581, label: "诛" }], form_identity: 6576 },
+  { race_id: 6581, base_race_id: 6581, name: "[灵初]无尽天命·我自不休", element: 25, element_name: "神光",
+    form: "诛", forms: [{ race_id: 6576, label: "空" }, { race_id: 6581, label: "诛" }], form_identity: 6576 },
 ];
 const baseOf = side.baseOfMap(CATALOG);
 const NAMES = Object.fromEntries(CATALOG.map((p) => [p.race_id, p.name]));
@@ -766,6 +772,72 @@ await check("G5 编码逐字等于后端 encode（ts.s 两条条目的紧凑文�
     "ts.s 结构不对：" + JSON.stringify(s.formation.sc.ts));
   // 同一结构二次编码稳定
   assert(side.encodeFormation(JSON.parse(JSON.stringify(s.formation))) === code, "二次编码不稳定");
+});
+
+// ---------------------------------------------------------------- H. 形态（自由切换）
+// 形态在官方数据里就是独立的 raceId（FORM_CONF 同组），切换只改这一格的 raceId；
+// 技能/面板/插件由后端按 raceId 重装，前端只负责改 r、保留 extras、标注徽标、按「同一只」去重。
+
+await check("H1 切主精灵形态：只改 raceId，extras（方案/覆盖/插件）原样保留，入参不被改", () => {
+  const s0 = fixture();
+  const before = snap(s0);
+  const s1 = side.setForm(s0, 0, 6581, "p0");
+  assert(s1.formation.ps.find((e) => e.p === 0).r === 6581, "主精灵 raceId 没换成形态 6581");
+  assert(snap(s1.extras.p0) === snap(s0.extras.p0), "extras.p0（方案/覆盖/插件）被改动了");
+  assert(s1.formation.ps.length === s0.formation.ps.length, "格数被改了");
+  assert(snap(s0) === before, "入参（原阵容）被就地修改");
+  // 再切回另一形态：同样只改 r
+  const s2 = side.setForm(s1, 0, 6576, "p0");
+  assert(s2.formation.ps.find((e) => e.p === 0).r === 6576, "切回形态失败");
+});
+
+await check("H2 切关联精灵形态：改主人 a.r，契约身份与位置不变", () => {
+  const s0 = fixture();                                       // 9 号格是 0 号格的契约精灵 7272（key a8）
+  const s1 = side.setForm(s0, 8, 7272 + 0, "a8");             // 同 race：无变化但允许
+  assert(side.occupantsAt(s1, 8)[0].race === 7272, "同 race 切换不应改变 race");
+  const owner = s1.formation.ps.find((e) => e.a && Number(e.a.p) === 8);
+  assert(owner.a.r === 7272 && owner.a.p === 8, "契约记录被破坏");
+});
+
+await check("H3 空格 / 键不对：中文拒绝且状态不变", () => {
+  const s = fixture();
+  const text = errText(() => side.setForm(s, 1, 6581, "p1"));
+  assert(text.indexOf("没有这个单位") >= 0, "空格切换没有中文拒绝：" + text);
+  const text2 = errText(() => side.setForm(s, 0, 6581, "a0"));
+  assert(text2.indexOf("没有这个单位") >= 0, "键不对时没有中文拒绝：" + text2);
+  const text3 = errText(() => side.setForm(s, 0, 0, "p0"));
+  assert(text3.indexOf("raceId 无效") >= 0, "非法 raceId 没有中文拒绝：" + text3);
+  assert(snap(s) === snap(fixture()), "失败后阵容被改动");
+});
+
+await check("H4 同一形态组算同一本体：baseOf 归组、重复上阵被拒绝、诊断也认", () => {
+  const formBase = side.baseOfMap(CATALOG);
+  assert(formBase(6581) === 6576 && formBase(6576) === 6576, "形态没有归到组代表 raceId");
+  assert(baseOf(6855) === 6855, "无形态的精灵被误归组");
+  let s = side.placeMain(side.emptySide(), 0, 6576);
+  const text = errText(() => side.placeFromLibrary(s, 3, 6581, { baseOf: formBase }));
+  assert(text.indexOf("已在 1 号格") >= 0, "另一形态仍能同时上阵：" + text);
+  // 导入的旧存档里已经带两只不同形态：整份诊断要报出来
+  const dup = side.normalizeSide({ formation: { ps: [{ p: 0, r: 6576 }, { p: 4, r: 6581 }], sc: {} } });
+  const msgs = side.duplicatesIn(dup, formBase);
+  assert(msgs.length === 1 && msgs[0].indexOf("重复上阵") >= 0, "旧存档里的双形态没有被诊断：" + msgs.join("；"));
+});
+
+await check("H5 布阵格标出形态名（.badge.form），单形态不标", () => {
+  const index = meta.buildIndex(CATALOG);
+  const nameTable = Object.fromEntries(CATALOG.map((p) => [p.race_id, p.name]));
+  let s = side.placeMain(side.emptySide(), 0, 6581);
+  const box = new StubElement("div");
+  box.append(grid.renderGrid(0, s, { size: "small", names: nameTable, meta: index }));
+  const badges = box.querySelectorAll(".badge").filter((node) => node.classList.contains("form"));
+  assert(badges.length === 1 && badges[0].textContent === "诛", "形态徽标不对："
+    + badges.map((b) => b.textContent).join("|"));
+  // 无形态的普通精灵不出现形态徽标
+  const plainBox = new StubElement("div");
+  plainBox.append(grid.renderGrid(0, side.placeMain(side.emptySide(), 0, 6855),
+    { size: "small", names: nameTable, meta: index }));
+  assert(plainBox.querySelectorAll(".badge").filter((n) => n.classList.contains("form")).length === 0,
+    "无形态精灵被标了形态徽标");
 });
 
 // ---------------------------------------------------------------- 汇总

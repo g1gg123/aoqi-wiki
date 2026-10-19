@@ -28,6 +28,8 @@ NEEDED = {
     "configureformation": "configureformation/configureformation",
     # 转换技配置（元素技 / 赋能技 / 幻元技）：formationservice 的 cinit 常量 TransformSkillConfig
     "formationservice": "formation/formationservice",
+    # 特殊精灵的自由切换形态表：MultipleFormPetConfig.FORM_CONF（组 → 同组 raceId，2–4 个）
+    "multipleformpet": "multipleformpet/multipleformpetservice",
     "arenav3service": "arenav3/arenav3service",
 }
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

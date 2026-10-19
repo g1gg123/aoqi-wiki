@@ -246,9 +246,18 @@ export function renderGrid(team, side, opts) {
           const small = o.size !== "large";
           const linkBadge = u.role === "link"
             ? el("span", { class: "badge" }, (small ? LINK_SHORT : LINK_BADGE)[u.kind] || "关联") : null;
+          // 形态徽标（特殊精灵的自由切换形态）：组内多于 1 个形态时才标，单形态不加噪声
+          const forms = (meta && Array.isArray(meta.forms)) ? meta.forms : [];
+          const formPos = forms.findIndex((item) => Number(item.race_id) === Number(u.race));
+          const formBadge = meta && meta.form && forms.length > 1
+            ? el("span", { class: "badge form",
+              title: "形态：" + meta.form + (formPos >= 0 ? "（形态 " + (formPos + 1) + "/" + forms.length + "）" : "")
+                + "　组内形态：" + forms.map((item) => item.label || item.race_id).join(" / ") }, meta.form)
+            : null;
           const row2 = el("div", { class: "sim-unit", title },
             el("span", { class: "unit-name" }, fullName),
             u.race === WHITEBOARD_RACE ? el("span", { class: "badge" }, "白") : null,
+            formBadge,
             linkBadge,
             el("div", { class: "unit-meta" + (small ? " compact" : "") }, eleText),
             el("div", { class: "unit-meta special" + (small ? " compact" : "") }, specialLine(meta)));

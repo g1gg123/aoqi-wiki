@@ -226,15 +226,26 @@ export function extraKeysOf(side, slot) {
 
 // ---------------------------------------------------------------- 本体归一去重（P02）
 
-// 图鉴 → raceId 到本体 raceId 的映射函数（皮肤、多实例都归到本体）
+// 图鉴 → raceId 到本体 raceId 的映射函数（皮肤、多实例都归到本体）。
+// 有官方形态表时（catalog 行带 `form_identity`）再归到「同一只」：同一形态组的成员算同一本体，
+// 这样两只不同形态不会同时上阵（后端 `lineup._identity_of` 同一口径，后端为权威）。
 export function baseOfMap(pets) {
   const table = {};
+  const identities = {};
   for (const p of pets || []) {
     if (!p || !Number.isInteger(p.race_id)) continue;
     const base = Number.isInteger(p.base_race_id) ? p.base_race_id : p.race_id;
     table[p.race_id] = base;
+    if (Number.isInteger(p.form_identity)) identities[p.race_id] = p.form_identity;
   }
-  return (race) => (Number.isInteger(table[race]) ? table[race] : race);
+  const formOf = (race) => (Number.isInteger(identities[race]) ? identities[race] : null);
+  return (race) => {
+    const own = formOf(race);
+    if (own !== null) return own;
+    const base = Number.isInteger(table[race]) ? table[race] : race;
+    const inherited = formOf(base);          // 皮肤：按本体所在形态组归
+    return inherited !== null ? inherited : base;
+  };
 }
 
 const asBase = (race, baseOf) => (baseOf ? baseOf(race) : race);
@@ -642,6 +653,33 @@ export function setLink(side, ownerSlot, race, kind, linkSlot, opts) {
   e.a = { p: target, r: race };
   if (LINK_KINDS[kind] === undefined) delete e.ar; else e.ar = LINK_KINDS[kind];
   ensureCapacity(s, opts);
+  return s;
+}
+
+// ---------------------------------------------------------------- 形态（自由切换）
+
+// 切换这一格单位的形态：`key` 是 occupantsAt 给的 extras 键（主精灵 "p<格>"、关联/神使 "a<格>"）。
+// 形态在官方数据里就是独立的 raceId，所以只改 raceId：技能/属性/天命/专属插件与面板模板都按 raceId
+// 自动重装（同组形态的养成槽位与专属归属一致，官方数据核对过），该格 extras（养成方案/覆盖/插件）保留。
+// 契约/召唤/神使的位置与身份不变；若新形态的携带关系不同，运行前的后端校验会给出中文原因。
+export function setForm(side, slot, race, key) {
+  const target = Number(race);
+  if (!Number.isInteger(target) || target <= 0) throw new Error("形态 raceId 无效：" + race);
+  const occKey = (o) => o.key || (o.role === "main" ? "p" + slot : "a" + slot);
+  const occ = occupantsAt(side, slot).find((o) => occKey(o) === key);
+  if (!occ) throw new Error((slot + 1) + " 号格没有这个单位，不能切换形态");
+  const s = clone(side);
+  if (occ.role === "main") {
+    const mi = mainIndex(s, slot);
+    if (mi < 0) throw new Error((slot + 1) + " 号格没有主精灵");
+    s.formation.ps[mi].r = target;
+    return s;
+  }
+  // 关联/神使写在主人的 a 里（`a.p` 是它自己的格）
+  const owner = s.formation.ps.find((entry) => entry.a && Number(entry.a.p) === slot
+    && Number(entry.a.r) === Number(occ.race));
+  if (!owner) throw new Error((slot + 1) + " 号格的关联精灵找不到主人记录");
+  owner.a.r = target;
   return s;
 }
 

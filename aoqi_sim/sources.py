@@ -12,6 +12,7 @@ from aoqi_client.avm import evaluate_cinit
 from aoqi_client.extract import (_classes, create_param_names, extract_almighty, extract_buffer_catalog,
                                  extract_carry_rows, extract_job_types, extract_pets, extract_restraint,
                                  extract_skill_desc, extract_skill_execute, extract_skills)
+from aoqi_client.forms import load_form_conf
 from aoqi_client.lingchu import clean_desc
 from aoqi_client.panel import (PanelError, compute_panel, panel_from_codes, parse_base_stats,
                                progression_props, sacred_plans, sacred_props, template_codes, template_key)
@@ -25,7 +26,7 @@ from .initial import (COMPANION_NAMES, companion_hp_rate, hero_bonus, initial_st
 KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate", "battleconfig",
         "petbadgeservice", "astrolabeservice", "stargodservice", "sacredequipmentservice",
         "petdataservice", "idealpetservice", "configureformation", "formationservice",
-        "arenav3service")
+        "multipleformpet", "arenav3service")
 PETDATA_XML = "mmo.pet.dataservice.PetDataService__xmlClass"
 _LOG = logging.getLogger(__name__)
 
@@ -159,6 +160,11 @@ def load_sources(files, provenance=None):
     # 同样是可选表：资源缺失或解析失败记 warning、值为 None，不得回退写死的文字
     formation_affixes = _optional_table(files, "formationservice", extract_formation_affixes,
                                         "官方阵型加成表 FormationAffixAttributeConfig", affix_notes)
+    form_notes = []
+    # 官方形态表（MultipleFormPetConfig.FORM_CONF）：哪些 raceId 是同一只精灵的不同形态
+    # （我自不休四形态、双生龙尊、解神、弥梦离、正理…）。可选表：缺失/解析失败时为 []。
+    form_groups = _optional_table(files, "multipleformpet", load_form_conf,
+                                  "官方形态表 MultipleFormPetConfig", form_notes) or []
     tables = [
         provenance_mod.table_record("PetDictionaryDataItem", "已提取",
                                     resource_key="petdictionarydata+petdictionarydataupdate",
@@ -207,6 +213,11 @@ def load_sources(files, provenance=None):
                     resource_key="formationservice",
                     rows=(affix_notes[0].get("rows") if affix_notes else None),
                     note=(affix_notes[0].get("reason") if affix_notes else None)))
+    tables.append(provenance_mod.table_record("MultipleFormPetConfig", form_notes[0]["status"] if form_notes
+                    else "未读取", symbol="MultipleFormPetConfig",
+                    resource_key="multipleformpet",
+                    rows=(form_notes[0].get("rows") if form_notes else None),
+                    note=(form_notes[0].get("reason") if form_notes else None)))
     if provenance is not None:
         snapshot = dict(provenance)
         snapshot["tables"] = list(snapshot.get("tables") or []) + tables
@@ -232,6 +243,9 @@ def load_sources(files, provenance=None):
         # 官方阵型加成表（FormationAffixAttributeConfig.defines，规格 2026-10-18 第 3 节）：
         # {档位(int): {id, name, desc}}；缺表时为 None（不得回退写死的文字）
         "formation_affixes": formation_affixes,
+        # 官方形态表（MultipleFormPetConfig.FORM_CONF）：[[raceId, ...], ...]，
+        # 同组 raceId 是同一只精灵的不同形态（布阵页选形态、同组按同一本体去重）；缺表时为 []
+        "form_groups": form_groups,
         # 召唤契约表 SummonConfig.POWER_COEFFS（{summoners: {主人本体: {契约本体: 系数}}}）
         "summon_coeffs": summon_atlas,
         "restraint": extract_restraint(files["battleconfig"]),

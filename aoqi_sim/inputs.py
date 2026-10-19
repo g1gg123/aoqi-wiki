@@ -11,6 +11,7 @@ from aoqi_client.protocol import legacy_kind_hint, skill_kind_fields, skill_owne
 
 from .assemble import (INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, SPIRIT_COMPANIONS, assemble_unit,
                        companion_inherited_plugins)
+from . import forms as forms_mod
 from .psychic_runtime import psychic_gaps
 from .damage import clone_attack_kind, skill_multiplier
 from .miracle import TEAM_RACES as MIRACLE_TEAM_RACES
@@ -299,6 +300,8 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         _attach_almighty(src, u)
         u["sex"] = info["sex"] if info is not None else None
         u["job"] = pet.get("job")
+        # 形态（自由切换）：官方 FORM_CONF 同组的形态名，供结果页/实验单区分同名形态
+        u["form"] = forms_mod.form_label(race_id, src.get("form_groups") or [])
         legend_skill_id = pet.get("legendSkillNo")
         if legend_skill_id not in (None, "", 0, "0"):
             u.setdefault("skills", {})["legend"] = skill_entry(src, legend_skill_id)
