@@ -391,15 +391,29 @@ def cmd_replay(a):
     return 0
 
 
-def _group_of(cache):
-    """官方图鉴的实战 raceId → 本体 groupRaceId，忽略空值与零。"""
-    dictionary = load_sources(fetch_all(Downloader(cache), keys=KEYS).files)["dictionary"]
+def _groups_of_dictionary(dictionary):
+    """图鉴字典 → 实战 raceId → 本体 groupRaceId（忽略空值与零）。"""
     groups = {}
     for race, pet in dictionary.items():
         group = int(pet.get("groupRaceId") or 0)
         if group:
             groups[int(race)] = group
     return groups
+
+
+def _group_of(cache):
+    """官方图鉴的实战 raceId → 本体 groupRaceId，忽略空值与零。"""
+    dictionary = load_sources(fetch_all(Downloader(cache), keys=KEYS).files)["dictionary"]
+    return _groups_of_dictionary(dictionary)
+
+
+def _coverage_sources(cache):
+    """coverage --lingchu 的附加资源（同一份资源只读一次）：龙尊专属技能表与官方资源装配结果。
+
+    龙尊专属技能用于单独一栏统计（第 2 批 F2）；sources 用于一并装配通灵形态技能的普攻/超杀子句（第 2 批 A）。
+    """
+    src = load_sources(fetch_all(Downloader(cache), keys=KEYS).files)
+    return {"almighty": src.get("almighty"), "sources": src}
 
 
 def cmd_coverage(a):
@@ -420,7 +434,10 @@ def cmd_coverage(a):
         return 0
     if a.lingchu:
         lingchu = _read_json(a.lingchu)
-        report = lingchu_status(lingchu, group_of=_group_of(a.cache), **_lingchu_assembly(a))
+        extra = _coverage_sources(a.cache) or {}
+        report = lingchu_status(lingchu, group_of=_group_of(a.cache),
+                                almighty=extra.get("almighty"), sources=extra.get("sources"),
+                                **_lingchu_assembly(a))
         text = status_text(report)
         _write(Path(a.out), {"lingchu-status.json": _dump(report), "lingchu-status.txt": text})
         print("灵初建模状态：%s；已写入 %s" % (text.splitlines()[0], a.out))

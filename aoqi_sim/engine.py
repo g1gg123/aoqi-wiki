@@ -229,6 +229,9 @@ class Engine(object):
         self._in_start = False                    # 正在执行开战钩子（见 _snapshot_hold）
         self.powers = {}                          # (uid, 强化之力/抵抗之力) → 本大回合剩余
         self.current_kind = None                  # 当前（最近一次）出手的技能类别
+        # 出手开始时的「是否已变身」快照（第 2 批 C）：owner.transformed 条件在有出手上下文时读它，
+        # 避免同一次「出手结算后」钩子里先挂上的[变身契约]让后面的子句误以为本次已变身。
+        self.action_transformed = {}              # uid → bool（只在这次出手期间存在）
         self.current_vigour_before = None         # 当前这次出手开始时的气势，额外出手各自重新记录
         self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
         self.current_targets = []                 # 当前出手的目标 uid（含出手前钩子）
@@ -240,6 +243,8 @@ class Engine(object):
         self.current_restrained_multiplier = 0.0  # 本次出手全部克制攻击段的倍率合计
         self.reported_conditions = set()          # 已经报过「不支持」的（条件, 单位），避免重复刷屏
         self.reported_restraint = set()            # 属性克制的同一原因、同一单位只报一次
+        # 按极限战斗力选目标、候选全部缺 power_max 的统一提示（第 2 批 F3）：同一场同一条只写一次
+        self.power_fallback_reported = set()
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
         self.first_team = None                    # 整场的先手方（第一个大回合决定）
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
@@ -365,7 +370,18 @@ class Engine(object):
                 plugin = plugins[pid]
             else:
                 raise InputError("单位 %s 引用了不存在的插件 %s" % (spec["uid"], pid))
-            out.append((plugin, spec["team"], spec["uid"], self._params(plugin, given, "单位 %s" % spec["uid"])))
+            try:
+                params = self._params(plugin, given, "单位 %s" % spec["uid"])
+            except InputError:
+                if not plugin.get("activate_on_gain"):
+                    raise
+                # activate_on_gain 的词条在「获得状态时」才绑定（见 add_status）；参数要到发放时才能
+                # 确定（例如[圣庭之种]的 caster = 发放这个状态的精灵）。装配期静态绑定拿不到发放者，
+                # 又不允许把参数改成可选，所以这里跳过静态绑定，等获得状态时用 status.giver 填参。
+                self.warnings.append("单位 %s 的词条 %s 需要发放状态时才能确定的参数，改为获得状态时绑定"
+                                     % (spec["uid"], pid))
+                continue
+            out.append((plugin, spec["team"], spec["uid"], params))
         return out
 
     def _bind_psychics(self):
@@ -925,11 +941,16 @@ class Engine(object):
                     marked.add(uid)
                 if any(is_no_action_status(self.statuses.get(uid, name)) for name in self.statuses.names(uid)):
                     no_action.add(uid)
+            all_missing_power = bool(power) and all(value is None for value in power.values())
             tuid = pick_by_rule(target_rule, u.slot, enemies, focus, hidden, power, restrained,
-                                health=health, marked=marked, no_action=no_action)
+                                health=health, marked=marked, no_action=no_action,
+                                report_unsupported=self.report_power_fallback)
             if tuid is not None:
                 return tuid
-            if report and not overridden:
+            if report and not overridden and not (
+                    target_rule.get("kind") in ("战力最高", "战力最低") and all_missing_power):
+                # 全部候选缺极限战斗力时，pick_by_rule 已统一报过「退回按格子顺序」（第 2 批 F3），
+                # 这里只保留「部分候选缺数据」的旧提示。
                 self.unsupported("技能 %s 的选目标规则需要极限战斗力，按默认规则选目标" % skill["id"],
                                  "技能 %s" % skill["id"])
         return pick_with_status(u.slot, enemies, focus, hidden)
@@ -1131,6 +1152,26 @@ class Engine(object):
         先触发[出手开始]时机（奇迹共缔）。超杀且持有[奇迹连打]时按持有的奇迹拆成多段（见 _execute_miracle_chain）；
         重放逐段传入 miracle_segment=(奇迹名, 段序从 0 起, 段数)，此时只执行这一段。
         """
+        # 出手开始时记录「是否已变身」快照（第 2 批 C）：同一次「出手结算后」钩子里先结算的插件可能刚挂上
+        # [变身契约]，排在后面的、从契约继承来的「出手后」子句读快照就不会把这次出手当成已变身。
+        # 变身状态 = [变身契约] 或 [龙形态]（与 plugins.matches 的 owner.transformed 同一口径）；
+        # [龙形态] 在大回合开始时挂上，快照里自然是已变身，行为不变。
+        transformed_at_start = (self.statuses.has(u.uid, TRANSFORM_STATUS)
+                                or self.statuses.has(u.uid, "龙形态"))
+        previous_snapshot = self.action_transformed.get(u.uid)
+        self.action_transformed[u.uid] = transformed_at_start
+        try:
+            return self._execute_with_snapshot(u, kind, skill, targets, judgments, applied, from_queue, extra,
+                                               target_count, miracle_segment)
+        finally:
+            if previous_snapshot is None:
+                self.action_transformed.pop(u.uid, None)
+            else:
+                self.action_transformed[u.uid] = previous_snapshot
+
+    def _execute_with_snapshot(self, u, kind, skill, targets, judgments, applied, from_queue, extra,
+                               target_count, miracle_segment):
+        """execute 的主体；出手快照已由 execute 压栈（见那里的注释）。"""
         self.prepare_action(u)
         if miracle_segment is not None:
             name, index, total = miracle_segment
@@ -2603,6 +2644,10 @@ class Engine(object):
                 plugin["id"] == entry_id and owner_uid == uid
                 for plugin, _team, owner_uid, _params in self.bindings):
             given = {key: status.params.get(key, value) for key, value in entry.get("params", {}).items()}
+            # 「效果来源」（caster）在发放时才确定：状态由某个单位的插件/子句发放时，发放者就是来源
+            # （[圣庭之种]：令…获得[圣庭之种]的那只精灵）。装配期静态绑定没有发放者，见 _bind_spec。
+            if "caster" in given and given["caster"] is None and status.giver is not None:
+                given["caster"] = status.giver
             # 有些旧词条需要由另一个事件提供必需参数（如免疫剩余次数）；
             # 参数未齐时不要在获得状态阶段提前绑定。
             if all(value is not None for value in given.values()):
@@ -2611,7 +2656,10 @@ class Engine(object):
         if status.name == "元素共鸣" and outcome != "immune":
             self._activate_status_entry(uid, status.name)
         if outcome != "immune" and is_no_action_status(status):
-            self.fire("获得无法行动", target=self.units[uid])
+            # 事件带本次获得的状态名：「获得[灵力枷锁]后」按原文只能由[灵力枷锁]触发，
+            # 不能放宽成任何无法行动状态（第 2 批 D）。通灵收魂规则「敌方无法行动」仍按不带条件的时机。
+            self.fire("获得无法行动", target=self.units[uid], event_team=self.units[uid].team,
+                      event_status=status.name)
         if outcome != "immune":
             self.fire("获得状态后", target=self.units[uid], event_team=self.units[uid].team,
                       event_status=status.name)
@@ -2914,6 +2962,13 @@ class Engine(object):
         self._emit(dict(item, type="不支持"))
         if self.input["scene"]["stop_on_unsupported"]:
             raise SimulationError("遇到未实现的机制，按设置中止：%s（%s）" % (message, source))
+
+    def report_power_fallback(self, message):
+        """按极限战斗力选目标、候选全部缺 power_max：同一场同一条提示只写一次（第 2 批 F3）。"""
+        if message in self.power_fallback_reported:
+            return
+        self.power_fallback_reported.add(message)
+        self.unsupported(message, "按极限战斗力选目标")
 
     def _condition_unsupported(self, condition, unit, source, message):
         """同一条件、同一单位只报告一次无法判断的情况。"""

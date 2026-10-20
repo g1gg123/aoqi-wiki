@@ -7,6 +7,7 @@ docs/research/2026-10-02-psychic-mechanics.md。每位通灵师绑定一个 Hand
   重放模式（engine.psychic_external 为真）不自行触发，由重放按战报调用 engine.trigger_psychic。
 - 通灵效果在「通灵」时机执行：存活时解除无法回血与[疗愈衰减]并获得灵盾，死亡时改为恢复生命；首次通灵
   永久换成通灵形态技能；立即获得不占常规队列的额外完整回合。消耗全部真实魂由 engine.trigger_psychic 负责。
+  倒装写法（806254/806248）先按标签组解除、存活时「恢复满血」，原文没有死亡时的复活说明（进未建模）。
 - 灵盾与恢复按通灵技文本指定的基数计算；没有面板时退回开战生命上限（待验证）。
 - 伤害累计：每个受击段按攻击倍率的百分数累计，攻击侧在出手结算后、受击侧在当前受击后结算；跨整场保留余数，
   不按回合清零。精灵试用 trial-24（究 + 小亚咪打薇斯佩拉）证实：按倍率（含[战意激增]）累计、实际伤害为 0 也计、
@@ -261,12 +262,34 @@ def register(api, psychic):
             return
         uid, effect = api.owner_uid, spec["effect"]
         me = api.unit(uid)
+        shield = effect.get("shield") or {}
+        revive = effect.get("revive") or {}
         if me.alive:
             for name in effect["clear"]:
                 api.remove_status(uid, name, source)
-            api.add_shield(uid, math.floor(_base(api, uid) * effect["shield"]["rate"]), source)
+            # 倒装写法按原文的类别解除（[初级负面效果]→初级+负面标签、[控制技]→控制标签）；
+            # 标签口径与灵初被动词条的 immune_tags 一致。
+            for group in effect.get("clear_tags") or ():
+                for status in list(api._engine.statuses.all(uid)):
+                    if set(group) <= set(status.tags):
+                        api.remove_status(uid, status.name, source)
+            heal = effect.get("heal")
+            if heal is not None:
+                # 「恢复满血」：按此刻的生命上限回满（原文没有复活说明，死亡时的处理进未建模）
+                api.heal(uid, math.floor(_base(api, uid, heal.get("base")) * heal.get("rate", 0)), source)
+            else:
+                api.add_shield(uid, math.floor(_base(api, uid, shield.get("base")) * shield.get("rate", 0)),
+                               source)
+        elif effect.get("heal") is not None and not revive.get("rate"):
+            # 倒装写法的「恢复满血」原文没有「若自身死亡则改为恢复」，是否复活拿不准：不结算并报一次
+            marker = (uid, "通灵恢复满血")
+            if marker not in api._engine.reported_conditions:
+                api._engine.reported_conditions.add(marker)
+                api.unsupported("通灵效果：「恢复满血」在通灵师已死亡时的结算（是否复活）未建模，本次不结算",
+                                source)
         else:
-            api.revive(uid, math.floor(_base(api, uid) * effect["revive"]["rate"]), source)
+            api.revive(uid, math.floor(_base(api, uid, revive.get("base")) * revive.get("rate", 0)),
+                       source)
         form = psychic.get("form")
         if form is not None and api.counter(uid, "通灵次数") == 1:   # 首次通灵：永久换成通灵形态技能
             for kind in ("normal", "ultimate"):
@@ -363,6 +386,12 @@ def _matches(unit, flt):
     return True
 
 
-def _base(api, uid):
-    """灵盾与恢复的基数：面板生命，没有面板时退回开战生命上限（base_hp 内部处理）。"""
+def _base(api, uid, base=None):
+    """灵盾与恢复的基数：一律按面板生命（`api.base_hp`，内部按面板→手填→开战生命回退）。
+
+    psychic.parse 解析出的 base（原文写「基础生命值上限」还是「生命值上限」）只作元数据保留，不改结算：
+    精灵试用 trial-28-c 法纳斯 6898（原文「生命值上限」）战报灵盾 1,020,021 = 30% × 面板 3,400,070，
+    按开战生命上限会多出英雄技定值那 1.5 万（21 次全部对不上）。7471「应为 30% × 开战生命上限」
+    只是按字面推断的引擎冒烟输出，不是战报（第 2 批验收 2026-10-20）。
+    """
     return api.base_hp(uid)

@@ -12,6 +12,7 @@ from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job, has_job_code, job_codes
 from .miracle import MIRACLE_NAMES
 from .model import CONTRACT_KINDS
+from .rules.target import POWER_MAX_FALLBACK_HINT
 from .status import DURATION_UNITS, is_no_action_status
 
 TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻击前", "受击", "受击后", "闪避后", "获得无法行动", "获得状态后",
@@ -1066,8 +1067,19 @@ def matches(cond, ctx, report_unsupported=None):
             continue
         if key == "owner.transformed":           # 持有者正处于「变身为契约精灵」的那次出手
             owner, statuses = ctx.get("owner"), ctx.get("statuses")
-            if owner is None or statuses is None or (statuses.has(owner.uid, TRANSFORM_STATUS)
-                                                     or statuses.has(owner.uid, "龙形态")) != want:
+            if owner is None or statuses is None:
+                return False
+            engine = ctx.get("engine")
+            snapshot = (engine.action_transformed.get(owner.uid)
+                        if engine is not None and hasattr(engine, "action_transformed") else None)
+            if snapshot is None:
+                # 没有出手上下文（大回合开始、开战等时机）：仍读实时状态
+                actual = (statuses.has(owner.uid, TRANSFORM_STATUS)
+                          or statuses.has(owner.uid, "龙形态"))
+            else:
+                # 有出手上下文：读出手开始时的快照（第 2 批 C），同一次出手里后挂上的[变身契约]不算
+                actual = snapshot
+            if actual != want:
                 return False
             continue
         if key == "actor.first_element_ult_round":   # 行动者是该阵营本大回合第一个放超杀的同种神属性精灵
@@ -1693,6 +1705,26 @@ def matches(cond, ctx, report_unsupported=None):
     return True
 
 
+def _power_value(unit):
+    """单位的极限战斗力；缺失或非数值（bool 也不算）时返回 None。"""
+    value = unit.spec.get("power_max")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _report_power_missing(ctx):
+    """按极限战斗力选目标、候选全部缺 power_max 时统一提示一次（第 2 批 F3）。
+
+    去重与消息文本由 Engine.report_power_fallback 负责：同一场同一条只写一次；选人结果不变
+    （缺战力数据时按原有规则/按 0 计，等价于按格子顺序）。
+    """
+    engine = ctx.get("engine") if isinstance(ctx, dict) else None
+    if engine is None:
+        return
+    engine.report_power_fallback(POWER_MAX_FALLBACK_HINT)
+
+
 def select(selector, filt, ctx, units, allow_dead=()):
     """返回事件可用单位的 uid 列表；全体选择按 (格子, uid) 排序。
 
@@ -2026,9 +2058,10 @@ def select(selector, filt, ctx, units, allow_dead=()):
              and engine is not None and engine.counter(u.uid, ATTACKED_COUNTER) > 0),
             key=lambda u: (u.slot, u.uid))
     elif selector == "敌阵存活极限战斗力最低1位":
-        candidates = [u for u in units.values() if u.team != ctx["team"] and u.alive
-                      and isinstance(u.spec.get("power_max"), (int, float))
-                      and not isinstance(u.spec.get("power_max"), bool)]
+        alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
+        candidates = [u for u in alive if _power_value(u) is not None]
+        if alive and not candidates:
+            _report_power_missing(ctx)
         picked = sorted(candidates, key=lambda u: (u.spec["power_max"], u.slot, u.uid))[:1]
     elif selector in ("己阵各横排首位", "己阵各横排末位", "己阵各横排首位其他存活精灵"):
         # 「己阵各横排首位的其他存活精灵」：每个横排取纵深最小的存活队友，但先排除持有者自己
@@ -2102,9 +2135,10 @@ def select(selector, filt, ctx, units, allow_dead=()):
                         key=lambda u: (-u.max_hp, u.slot, u.uid))[:count]
     elif selector == "敌阵存活极限战斗力最高1位":
         # 「敌阵极限战斗力最高1位精灵」：与「敌阵存活极限战斗力最低1位」同口径，缺战力数据的不参与
-        candidates = [u for u in units.values() if u.team != ctx["team"] and u.alive
-                      and isinstance(u.spec.get("power_max"), (int, float))
-                      and not isinstance(u.spec.get("power_max"), bool)]
+        alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
+        candidates = [u for u in alive if _power_value(u) is not None]
+        if alive and not candidates:
+            _report_power_missing(ctx)
         picked = sorted(candidates, key=lambda u: (-u.spec["power_max"], u.slot, u.uid))[:1]
     elif selector == "敌阵各横排首位":
         # 「敌阵各横排站位最前的存活精灵」（[迷魇缚茧]）：每个横排取纵深最小的存活敌方
@@ -2236,8 +2270,9 @@ def select(selector, filt, ctx, units, allow_dead=()):
         candidates = [u for u in units.values() if u.team == ctx["team"] and u.alive and u.uid != excluded]
 
         def power(u):
-            value = u.spec.get("power_max")
-            return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+            return _power_value(u) if _power_value(u) is not None else 0
+        if candidates and all(_power_value(u) is None for u in candidates):
+            _report_power_missing(ctx)          # 候选全部缺极限战斗力：退回按格子（0 当量）
         reverse = selector.endswith("最高1位")
         picked = sorted(candidates, key=lambda u: ((-power(u) if reverse else power(u)), u.slot, u.uid))[:1]
     elif selector == "敌阵极限战斗力最高神攻或神速优先":
@@ -2249,8 +2284,9 @@ def select(selector, filt, ctx, units, allow_dead=()):
             pool = preferred or candidates
 
             def power(u):
-                value = u.spec.get("power_max")
-                return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+                return _power_value(u) if _power_value(u) is not None else 0
+            if pool and all(_power_value(u) is None for u in pool):
+                _report_power_missing(ctx)      # 候选全部缺极限战斗力：退回按格子（0 当量）
             picked = sorted(pool, key=lambda u: (-power(u), u.slot, u.uid))[:1]
     elif selector == "己阵气势最高神攻":
         alive = [u for u in units.values() if u.team == ctx["team"] and u.alive
@@ -2278,8 +2314,9 @@ def select(selector, filt, ctx, units, allow_dead=()):
                      and base_job(u.spec.get("job")) == "神攻"]
 
         def power(u):
-            value = u.spec.get("power_max")
-            return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+            return _power_value(u) if _power_value(u) is not None else 0
+        if attackers and all(_power_value(u) is None for u in attackers):
+            _report_power_missing(ctx)          # 候选全部缺极限战斗力：退回按格子（0 当量）
         picked = sorted(attackers, key=lambda u: (-power(u), u.slot, u.uid))[:1]
     elif selector == "自身及契约精灵":
         owner = ctx.get("owner")

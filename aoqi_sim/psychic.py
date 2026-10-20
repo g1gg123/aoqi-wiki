@@ -18,12 +18,45 @@ _RULES_HEAD = "通灵之魂收集方式："
 _EFFECT = re.compile(
     r"^化身为通灵形态，解除无法回血效果、\[疗愈衰减\]，获得(\d+)%(基础生命值上限|生命值上限)的灵盾值"
     r"（若自身死亡，则改为恢复(\d+)%(基础生命值上限的生命值|生命值)），然后立刻出手1次$")
+# 倒装写法（806254/806248「终海沧澜」兰德斯）：「解除初级负面效果、控制技、无法回血效果、[疗愈衰减]，
+# 恢复满血并化身为通灵形态，然后立刻出手1次」。与灵初模板的差别：先解除、没有灵盾、用「恢复满血」
+# 代替「灵盾/死亡复生」二选一。逐字对照原文：存活时恢复满血；原文没有「若自身死亡则改为恢复…」这一句，
+# 死亡时的结算拿不准，进 psychic_gaps（见 parse_psychic 的 unmodeled）。
+_EFFECT_REVERSED = re.compile(
+    r"^解除(?P<clear>.+?)，恢复满血并化身为通灵形态，然后立刻出手1次$")
 _NUMBERED = re.compile(r"^\d+\.")
 
 
 def _base(text):
     """「基础生命值上限」按面板生命（base_hp），「生命值上限」按当前生命上限（max_hp）。"""
     return "base_hp" if text.startswith("基础") else "max_hp"
+
+
+def _reversed_clear(text):
+    """倒装写法的解除列表 → (按状态名解除的列表, 按标签组解除的列表, 认不出的部分)。
+
+    「初级负面效果」「控制技」是状态类别，不是状态名：按灵初被动词条 immune_tags 的同一套标签口径
+    （初级+负面 / 控制，见 plugins/entries/灵初被动.json）转成标签组；[X] 形式按状态名解除；
+    「无法回血效果」按引擎的状态名「无法回血」。
+    """
+    cleared, tag_groups, unresolved = [], [], []
+    for part in re.split(r"[、，]", text or ""):
+        part = part.strip()
+        if part.startswith("解除"):
+            part = part[len("解除"):].strip()
+        if not part:
+            continue
+        if part.startswith("[") and part.endswith("]"):
+            cleared.append(part[1:-1])
+        elif part in ("无法回血效果", "无法回血"):
+            cleared.append("无法回血")
+        elif part == "初级负面效果":
+            tag_groups.append(["初级", "负面"])
+        elif part == "控制技":
+            tag_groups.append(["控制"])
+        else:
+            unresolved.append(part)
+    return cleared, tag_groups, unresolved
 
 
 def _elements(text):
@@ -128,8 +161,10 @@ def parse_psychic(desc):
     """通灵技说明 → (规则数据或 None, [未建模的原文])。
 
     规则数据：{"trigger": {"kind": "threshold", "n"} | {"kind": "period", "turns"}, "cap": 显示上限或 None,
-    "effect": {"shield": {"rate", "base"}, "revive": {"rate", "base"}, "clear": [...], "form": True, "extra_turn": True},
-    "rules": [...]}。触发或通灵效果不认识时返回 (None, [原文])；单条收集规则不认识时其余照常，原文进 unmodeled。
+    "effect": {"shield": {"rate", "base"}, "revive": {"rate", "base"}, "clear": [...], "form": True, "extra_turn": True}。
+    倒装写法另外给 "heal"（{"rate", "base"}，恢复满血）与可选的 "clear_tags"（按状态标签组解除，如
+    [["初级","负面"],["控制"]]）。触发或通灵效果不认识时返回 (None, [原文])；单条收集规则不认识时其余照常，
+    原文进 unmodeled。
     """
     text = (desc or "").replace("\r", "")
     lines = [line.strip().rstrip("；;") for line in text.split("\n") if line.strip()]
@@ -148,11 +183,24 @@ def parse_psychic(desc):
             return None, [text]
         trigger = {"kind": "period", "turns": int(m.group(1))}
     m = _EFFECT.match(effect_text)
-    if m is None:
-        return None, [text]
-    effect = {"shield": {"rate": int(m.group(1)) / 100.0, "base": _base(m.group(2))},
-              "revive": {"rate": int(m.group(3)) / 100.0, "base": _base(m.group(4))},
-              "clear": ["无法回血", "疗愈衰减"], "form": True, "extra_turn": True}
+    effect_unmodeled = []
+    if m is not None:
+        effect = {"shield": {"rate": int(m.group(1)) / 100.0, "base": _base(m.group(2))},
+                  "revive": {"rate": int(m.group(3)) / 100.0, "base": _base(m.group(4))},
+                  "clear": ["无法回血", "疗愈衰减"], "form": True, "extra_turn": True}
+    else:
+        m = _EFFECT_REVERSED.match(effect_text)
+        if m is None:
+            return None, [text]
+        cleared, tag_groups, unresolved = _reversed_clear(m.group("clear"))
+        effect = {"shield": {"rate": 0.0, "base": "max_hp"},
+                  "revive": {"rate": 0.0, "base": "max_hp"},
+                  "clear": cleared, "clear_tags": tag_groups,
+                  # 「恢复满血」逐字翻译为按此刻生命上限回满；原文没有复活说明
+                  "heal": {"rate": 1.0, "base": "max_hp"},
+                  "form": True, "extra_turn": True}
+        effect_unmodeled.extend("通灵效果：解除「%s」未建模" % name for name in unresolved)
+        effect_unmodeled.append("通灵效果：「恢复满血」在通灵师已死亡时的结算（是否复活）未建模")
     cap, rules, unmodeled = None, [], []
     rest = lines[1:]
     if not rest:
@@ -171,4 +219,5 @@ def parse_psychic(desc):
             rules.append(rule)
     if cap is None and trigger["kind"] == "threshold":
         cap = trigger["n"]
+    unmodeled.extend(effect_unmodeled)
     return {"trigger": trigger, "cap": cap, "effect": effect, "rules": rules}, unmodeled

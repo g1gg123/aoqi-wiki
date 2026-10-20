@@ -38,6 +38,31 @@ def almighty_support_reason(meta):
     return None
 
 
+def almighty_item_support(meta):
+    """AlmightyConfigXML 一条 → 龙尊专属技能各句的建模状态（第 2 批 F2）。
+
+    支持判断与运行时共用同一套原文识别（hero_hp_value / SUMMON_TEXT / PSYCHIC_TEXT），
+    供 coverage 的「龙尊专属技能」一栏单独统计；不改总体建模状态口径。
+    """
+    if not isinstance(meta, dict):
+        return {"available": False, "reason": "缺少龙尊技能配置", "items": []}
+    hero = hero_hp_value(meta)
+    summon_ok = _text(meta.get("summon")) == SUMMON_TEXT
+    psychic_ok = _text(meta.get("psychic")) == PSYCHIC_TEXT
+    form_ok = (isinstance(meta.get("form"), int) and not isinstance(meta.get("form"), bool)
+               and meta["form"] > 0)
+    return {"available": True, "reason": None, "items": [
+        {"key": "hero", "label": "超级英雄技", "supported": hero is not None,
+         "reason": None if hero is not None else "超级英雄效果暂未支持"},
+        {"key": "summon", "label": "召唤技", "supported": summon_ok,
+         "reason": None if summon_ok else "召唤效果暂未支持"},
+        {"key": "psychic", "label": "通灵技", "supported": psychic_ok,
+         "reason": None if psychic_ok else "通灵技原文暂未支持"},
+        {"key": "form", "label": "龙形态配置", "supported": form_ok,
+         "reason": None if form_ok else "缺少龙形态配置"},
+    ]}
+
+
 def _report(engine, unit, key, message):
     marker = (unit.uid, "携带:" + key)
     if marker not in engine.reported_conditions:

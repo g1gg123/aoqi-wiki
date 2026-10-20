@@ -308,9 +308,11 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
         items, unmodeled = [], []
         if cfg is not None:
             items, unmodeled, _w = progression_items(codes.get(u["uid"]), cfg, plugins)
+        # 先挂 psychic：通灵形态的普攻/超杀子句由 assemble_unit 一并装配（第 2 批 A）。
+        psychic_notes = _attach_psychic(src, u, pet)
         r = assemble_unit(u, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, handler_races, items,
                           texts_of=texts_of, base_of=base_of, handler_aliases=handler_aliases)
-        r["clauses"].extend(_attach_psychic(src, u, pet))
+        r["clauses"].extend(psychic_notes)
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
     for u in units:

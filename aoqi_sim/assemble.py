@@ -329,9 +329,44 @@ def _split_own_remainder(remainder):
     return rate, _OWN_CONNECTORS_EDGE.sub("", left.strip())
 
 
+# 出手次数/层数分档表头与档位行（第 1 批就有的两种写法；处理器审计也按它们过滤表头）
+_TIER_HEADER_RE = re.compile(
+    r"^(?:出手前|出手后)，(?:若.+?，则)?根据(?:当前大回合(?:释放超杀|出手)的次数|"
+    r"\[[^\]]+\]的层数)获得额外效果：$")
+_TIER_LINE_RE = re.compile(r"^(?:第\d+次(?:及以上|及以后)?|\d+层以上)：")
+# 处理器单位的天命「拥有」分支照常挂词条；只有非「拥有」的子句会被处理器整体跳过，需要审计
+_OWN_TIER_HEADER = re.compile(r"^拥有[^：\[]*：")
+
+
+def _is_auditable_legend_clause(clause, covered=()):
+    """处理器单位里「既没被处理器覆盖、也没有被翻译」的可执行天命子句（第 2 批 F1）。
+
+    只用于 coverage 的「处理器覆盖未审计」一栏，不影响建模状态统计：
+    - 引擎自己实现的（ENGINE_CLAUSES）、处理器声明已覆盖的（HANDLER_COVERED_CLAUSES）不算；
+    - 选目标偏好已由装配写进技能骨架，不算；
+    - 分档表头只是上下文（不是可执行动作），不算；档位行算（它们是具体效果）。
+    """
+    text = _clause_text(clause)
+    if any(pattern.fullmatch(text) for pattern in ENGINE_CLAUSES):
+        return False
+    if any(item in (text, clause) for item in covered):
+        return False
+    stripped = clause.strip()
+    if _TIER_HEADER_RE.match(stripped):
+        return False
+    if is_position_option_tail(clause):
+        return False
+    if _STEALTH_PREFERENCE.match(stripped) or _STATUS_PREFERENCE.match(stripped):
+        return False
+    return True
+
+
 def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items_list=(),
-                  texts_of=None, base_of=None, handler_aliases=None):
+                  texts_of=None, base_of=None, handler_aliases=None, audit_handlers=None):
     """天命技 + 词条库 + 养成插件清单 → 就地挂插件、处理器与标签，返回未建模的子句与词条。
+
+    audit_handlers：传入列表时，有专属处理器的单位里既没被处理器覆盖、也没被翻译的可执行天命子句
+    会追加进这个列表（coverage 的「处理器覆盖未审计」一栏用；不影响建模状态统计）。
 
     progression_items_list 是调用方按背包星神/星灵/元魂编码查好的插件项（字符串或
     {"id", "params"}，只含已建模的），重复项只挂一次。
@@ -397,8 +432,13 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             _attach_spirit(unit, spirit_id)
 
     def take(label, source, n, clause, translation_clause=None, strict_translation_clause=False,
-             multiplier=None):
-        """能翻译的子句挂内联插件；处理器仅放行明确交给翻译器的原句。"""
+             multiplier=None, pid_tag=None, skill_id=None):
+        """能翻译的子句挂内联插件；处理器仅放行明确交给翻译器的原句。
+
+        pid_tag：插件 ID 里加一段标签（通灵形态技能用 psychic_form，见下面的形态技能循环）。
+        skill_id：本条子句所属的技能号。给了它以后，出手时机的触发器带 `skill.id` 条件，只在这个
+        技能出手时生效（技能簿子句与通灵形态技能都这样）；没给时普攻/超杀按技能类别触发。
+        """
         source_clause = clause
         if translation_clause is not None:
             clause = translation_clause
@@ -409,7 +449,9 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                for covered in handler_covered_clauses):
             return                            # 处理器已实现同样效果：不重复发放，也不计入未建模
         if not handled or translate_skills or source_clause in handler_translate_clauses:
-            if base_race == _LOVE_BASE and unit["skills"].get(source, {}).get("id") in _LOVE_SKILLS:
+            skill_of_source = unit["skills"].get(source, {}).get("id")
+            effective_skill_id = skill_id if skill_id is not None else skill_of_source
+            if base_race == _LOVE_BASE and effective_skill_id in _LOVE_SKILLS:
                 clause = _love_remainder(clause)
                 if not clause:
                     return
@@ -423,8 +465,12 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     source_clause = source_clause.replace(original, "", 1).strip("，,；; ")
                     clause = clause.replace(original, "", 1).strip("，,；; ")
                     break
-            pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
-            plugin, rest = translate_partial(clause, source, pid, multiplier=multiplier)
+            if pid_tag:
+                pid = "子句:%s:%s:%s:%d" % (unit.get("race_id"), pid_tag, source, n)
+            else:
+                pid = "子句:%s:%s:%d" % (unit.get("race_id"), source, n)
+            plugin, rest = translate_partial(clause, source, pid, multiplier=multiplier,
+                                             skill_id=skill_id)
             if strict_translation_clause and rest:
                 plugin = None                 # 分档动作只接受整档翻译，未翻译项保留原始天命子句
             if plugin is not None:
@@ -457,14 +503,22 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 return
         clauses.append("%s：%s" % (label, source_clause))
 
-    tier_header = {"normal": None, "ultimate": None}
-    tier_header_re = re.compile(
-        r"^(?:出手前|出手后)，(?:若.+?，则)?根据(?:当前大回合(?:释放超杀|出手)的次数|"
-        r"\[[^\]]+\]的层数)获得额外效果：$")
-    tier_line_re = re.compile(r"^(?:第\d+次(?:及以上|及以后)?|\d+层以上)：")
-    for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
-        skill = unit["skills"][kind]
-        for n, c in enumerate(skill.get("clauses") or [], 1):
+    tier_header_re = _TIER_HEADER_RE
+    tier_line_re = _TIER_LINE_RE
+
+    def translate_skill(kind, label, skill, pid_tag=None, skill_id=None, shared_texts=None,
+                        unrestricted_texts=None):
+        """翻译一个技能位的普攻/超杀子句（本体技能与通灵形态技能共用同一套规则）。
+
+        pid_tag/skill_id 见 take()：通灵形态技能用 `子句:<raceId>:psychic_form_<kind>:<序号>`，
+        并且只在该形态技能号出手时触发。shared_texts 里的原文（与本体同类技能逐字相同）不再重复挂插件。
+        unrestricted_texts：给了 skill_id 时，这些原文仍按技能类别触发、不加 skill.id 条件（本体与形态共用的子句）。
+        """
+        if not isinstance(skill, dict):
+            return
+        tier_header = None
+        clauses_of_skill = skill.get("clauses") or []
+        for n, c in enumerate(clauses_of_skill, 1):
             if kind == "ultimate" and is_king:
                 continue                        # 奇迹五王的超杀由奇迹机制覆盖（[奇迹连打]分段 + 奇迹插件），不再逐句翻译
             # 旧输入没有分类字段，仍按原技能位装配；显式未知/非攻击类别不能套用该位的攻击触发器。
@@ -473,26 +527,73 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 clauses.append("%s：%s（不按普攻/超杀翻译：%s）"
                                % (label, c, skill.get("kind_source") or "类别未确定"))
                 continue
+            if shared_texts is not None and _clause_text(c) in shared_texts:
+                # 形态技能与本体同类技能的子句逐字相同：不重复挂插件。本体那条插件按技能类别
+                # （skill.kind）判定，通灵形态技能替换进来以后类别不变，所以本体那条在形态出手时照常触发；
+                # 若再挂一条带 skill.id 的形态插件，同一次出手会结算两次。
+                continue
             translation_clause = None
             lines = c.splitlines()
             if len(lines) > 1 and tier_header_re.match(lines[0].strip()):
-                tier_header[kind] = lines[0].strip()
+                tier_header = lines[0].strip()
             elif tier_header_re.match(c.strip()):
-                tier_header[kind] = c.strip()
+                tier_header = c.strip()
                 continue                        # 分档表头只提供上下文，不是可执行子句
-            elif tier_header[kind] and tier_line_re.match(c.strip()):
-                translation_clause = tier_header[kind] + "\n" + c.strip()
+            elif tier_header and tier_line_re.match(c.strip()):
+                translation_clause = tier_header + "\n" + c.strip()
             else:
-                tier_header[kind] = None
+                tier_header = None
             if (translation_clause is None and c.startswith("若") and n > 1
-                    and (unit["skills"][kind].get("clauses") or [])[n - 2].startswith("出手后，")):
+                    and clauses_of_skill[n - 2].startswith("出手后，")):
                 # 官方原文「出手后，A；若X，则B」：分号后没有时机头的条件句仍属于「出手后」，补回时机头再翻译
                 # （用户 2026-10-08 确认统一按出手后处理）
                 translation_clause = "出手后，" + c
-            skill = unit["skills"][kind]
             # 战斗输入的技能条目带顶层 multiplier；覆盖统计直接用 parse_skill 结果，倍率在 attack 下
             multiplier = skill.get("multiplier") or (skill.get("attack") or {}).get("multiplier")
-            take(label, kind, n, c, translation_clause=translation_clause, multiplier=multiplier)
+            clause_skill_id = skill_id
+            if unrestricted_texts is not None and _clause_text(c) in unrestricted_texts:
+                clause_skill_id = None
+            take(label, kind, n, c, translation_clause=translation_clause, multiplier=multiplier,
+                 pid_tag=pid_tag, skill_id=clause_skill_id)
+
+    own_clause_texts = {}
+    for kind in ("normal", "ultimate"):
+        own_clause_texts[kind] = {_clause_text(c) for c in
+                                  ((unit["skills"].get(kind) or {}).get("clauses") or [])}
+    # 通灵形态技能的普攻/超杀原文也要装配（通灵后 psychic_runtime 用 set_skill 换成这两个技能）。
+    # 形态数据由 inputs._attach_psychic 写进 unit["psychic"]["form"]（本体 raceId+1 的技能条目），
+    # inputs._assemble 先挂 psychic 再装配。
+    psychic = unit.get("psychic") if isinstance(unit.get("psychic"), dict) else None
+    form = psychic.get("form") if psychic is not None else None
+    form = form if isinstance(form, dict) else None
+    # 战报用过的形态技能已在技能簿里，由下面的技能簿循环按 skill.id 翻译；形态循环再翻一遍会让
+    # 同一次出手结算两次（第 2 批验收：trial-28-d 闪避灵力 +700 两次）。
+    book_ids = {str(entry.get("id")) for entry in (unit.get("skill_book") or {}).values()
+                if isinstance(entry, dict)}
+    form_skills = {}
+    for kind in ("normal", "ultimate"):
+        form_skill = (form or {}).get(kind)
+        if isinstance(form_skill, dict):
+            form_skills[kind] = form_skill
+    for kind, label in (("normal", "普攻"), ("ultimate", "超杀")):
+        own = unit["skills"][kind]
+        form_skill = form_skills.get(kind)
+        if form_skill is None or not isinstance(own, dict) or own.get("id") is None:
+            translate_skill(kind, label, own)
+            continue
+        # 有通灵形态时，本体子句只在本体技能号出手时触发：形态技能替换进来以后技能类别不变，
+        # 按类别触发的本体子句会在形态出手时误触发。与形态逐字相同、且形态不由技能簿负责的子句
+        # 才保持按类别触发（一份插件同时覆盖本体与形态）。
+        form_texts = {_clause_text(c) for c in (form_skill.get("clauses") or [])}
+        shared = form_texts if str(form_skill.get("id")) not in book_ids else set()
+        translate_skill(kind, label, own, skill_id=own.get("id"), unrestricted_texts=shared)
+    for kind, label in (("normal", "通灵形态普攻"), ("ultimate", "通灵形态超杀")):
+        form_skill = form_skills.get(kind)
+        if form_skill is None or str(form_skill.get("id")) in book_ids:
+            continue
+        translate_skill(kind, label, form_skill, pid_tag="psychic_form",
+                        skill_id=form_skill.get("id"), shared_texts=own_clause_texts[kind])
+
     for entry in (unit.get("skill_book") or {}).values():
         # 官方类别是「召唤技／恢复技」这类非攻击基类，或类别未确定（kind_hint 为 None）时，
         # 不能默认按普攻翻译（旧实现写的是 entry.get("kind_hint") or "normal"）。
@@ -552,10 +653,15 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
         elif is_position_option_clause(clause):
             position_option_seen = True
         # 「拥有[X]」句式才按词条装配；「拥有5~6点：…」这类分档行（带冒号）照常翻译
-        if not clause.startswith("拥有") or re.match(r"^拥有[^：\[]*：", clause):
+        if not clause.startswith("拥有") or _OWN_TIER_HEADER.match(clause):
             if not handled or clause in handler_translate_clauses:
                 take("天命", "legend", n, clause, translation_clause=translation_clause,
                      strict_translation_clause=strict_translation_clause)
+            elif audit_handlers is not None and _is_auditable_legend_clause(
+                    clause, handler_covered_clauses):
+                # 有专属处理器的单位：天命子句既不翻译也不进未建模（汇总 §二-25）。只列进审计清单，
+                # 不改「已覆盖/部分/未建模」的统计口径。
+                audit_handlers.append(clause)
             continue
         if "免疫气势降低" in clause and "词条:免疫气势降低" in entry_ids:
             _attach(unit, "词条:免疫气势降低")
@@ -634,7 +740,10 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 take("天命", "legend", n, clause, translation_clause="进入战斗时，获得" + rest)
     for item in translated:                      # 子句插件排在词条插件之后，同一时机先结算常驻词条
         _attach(unit, item)
-    return {"clauses": clauses, "entries": entries}
+    result = {"clauses": clauses, "entries": entries}
+    if audit_handlers is not None:
+        result["handler_unaudited"] = list(audit_handlers)
+    return result
 
 
 def _alien_companion(unit, entry_ids, handler_races, clauses, entries, registered=()):

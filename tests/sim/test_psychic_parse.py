@@ -69,7 +69,17 @@ def test_unknown_trigger_or_effect_rejects_whole_skill():
     shenyun = ("每个大回合的特定时机触发通灵：\n1.黛安娜首次出手后（不包括因触发通灵获得的出手）；\n"
                "可收集12点通灵之魂，通灵之魂收集方式：\n1.己阵每位精灵首次死亡后，获得2点通灵之魂")
     assert parse_psychic(shenyun) == (None, [shenyun])
+
+
+def test_inverted_effect_is_parsed_since_batch2():
+    """第 2 批 F4 起，倒装的「解除…，恢复满血并化身为通灵形态」按原文结构化解析（旧断言是 None）。"""
     full_heal = ("每集齐10点通灵之魂，触发通灵：解除初级负面效果、控制技、无法回血效果、[疗愈衰减]，"
                  "恢复满血并化身为通灵形态，然后立刻出手1次；\n通灵之魂收集方式：\n"
                  "1.己阵每位精灵首次死亡后，获得2点通灵之魂")
-    assert parse_psychic(full_heal)[0] is None
+    spec, unmodeled = parse_psychic(full_heal)
+    assert spec is not None
+    assert spec["effect"]["heal"] == {"rate": 1.0, "base": "max_hp"}
+    assert spec["effect"]["shield"]["rate"] == 0.0 and spec["effect"]["revive"]["rate"] == 0.0
+    assert spec["effect"]["clear_tags"] == [["初级", "负面"], ["控制"]]
+    assert spec["rules"] == [{"type": "首次死亡", "n": 2}]
+    assert any("恢复满血" in text for text in unmodeled)

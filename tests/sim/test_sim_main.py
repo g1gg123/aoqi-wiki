@@ -286,6 +286,7 @@ def test_coverage_lingchu_writes_status_files(tmp_path, monkeypatch, capsys):
         return {6986: 6984}
 
     monkeypatch.setattr(app, "_group_of", group_of)
+    monkeypatch.setattr(app, "_coverage_sources", lambda path: None)   # 附加资源（第 2 批 A/F2）
     monkeypatch.setattr(app, "load_handlers", lambda: {6986: object()})
     plugins = tmp_path / "plugins"
     plugins.mkdir()

@@ -2085,13 +2085,16 @@ def _finalize_batch2_triggers(triggers, head, text, round_pair=None):
         result = []
         for trigger in triggers:
             recovery = copy.deepcopy(trigger)
-            recovery["limit"] = dict(recovery.get("limit") or {},
-                                     group="恢复生命值或获得灵力枷锁")
+            if recovery.get("limit") is not None:
+                # 两个时机共用同一份次数上限（原文「可触发N次」）；没有次数说明时不建 limit
+                recovery["limit"] = dict(recovery["limit"], group="恢复生命值或获得灵力枷锁")
             result.append(recovery)
             lock = copy.deepcopy(trigger)
             lock["when"] = "获得无法行动"
-            lock["limit"] = dict(lock.get("limit") or {},
-                                 group="恢复生命值或获得灵力枷锁")
+            # 原文点名[灵力枷锁]：只在这一种无法行动状态获得时触发（第 2 批 D，[无法行动]不触发）
+            lock["if"] = dict(lock.get("if") or {}, **{"event.status": "灵力枷锁"})
+            if lock.get("limit") is not None:
+                lock["limit"] = dict(lock["limit"], group="恢复生命值或获得灵力枷锁")
             result.append(lock)
         triggers[:] = result
     if "每使用1位女性精灵" in text:
@@ -3209,6 +3212,10 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
         head = head[1:]
     attack_or_received = head == "攻击后或受到攻击后"
     recover_or_lock = head == "恢复生命值后或获得[灵力枷锁]后"
+    # 「获得[灵力枷锁]后」「获得[无法行动]后」（第 2 批 D）：只认原文点名的那一种无法行动状态。
+    # 引擎「获得无法行动」事件带本次获得的状态名（Engine.add_status → event_status），
+    # 不能像旧实现那样把任何无法行动状态（[无法行动]、无 action 参数的状态）都当成[灵力枷锁]。
+    no_action_gain = re.match(r"^获得\[?(灵力枷锁|无法行动)\]?后$", head)
     cumulative_ult = re.match(r"^累计释放(\d+)次超杀后$", head)
     round_pair = re.match(r"^第(\d+)、(\d+)个大回合开始时$", head)
     low_hp_once = _LOW_HP_ONCE.match(head)
@@ -3219,6 +3226,8 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
         when, m = "受击后", None
     elif recover_or_lock:
         when, m = "回血后", None
+    elif no_action_gain is not None:
+        when, m = "获得无法行动", None
     elif cumulative_ult is not None:
         when, m = "出手结算后", None
     elif round_pair is not None:
@@ -3302,6 +3311,11 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
         cond["enemy.same_row_all_dead"] = True
     elif recover_or_lock:
         cond["target.is_owner"] = True
+    elif no_action_gain is not None:
+        # 原文点名了哪种无法行动状态：按「获得无法行动」事件带的状态名过滤（获得状态后的 [灵力枷锁] 由
+        # _finalize_batch2_triggers 拆出的那条触发器负责）
+        cond["target.is_owner"] = True
+        cond["event.status"] = no_action_gain.group(1)
     elif attack_or_received:
         cond["actor.is_owner"] = True
         if source in ("normal", "ultimate"):

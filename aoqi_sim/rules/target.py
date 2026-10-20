@@ -5,6 +5,18 @@
 技能选目标规则「横排最后、身后相邻、战力最高/最低、优先隐身、优先克制、生命值最少、优先状态」全部待验证。
 """
 
+# pick_by_rule 能处理的 target_rule.kind（第 2 批 E1）：输入校验的白名单
+# `model.TARGET_RULE_KINDS` 必须覆盖这里（有测试从本常量反查白名单，防止再漏登）。
+IMPLEMENTED_KINDS = ("横排最后", "敌阵最后", "身后相邻", "纵列", "横排", "各横排首位",
+                     "战力最高", "战力最低", "优先隐身", "优先克制", "生命值最少", "可行动优先")
+# 按极限战斗力选目标、但候选全部缺 power_max 时的统一提示（第 2 批 F3）；
+# 同一场同一条只报一次（去重在 Engine.report_power_fallback）
+POWER_MAX_FALLBACK_HINT = "按极限战斗力选目标时候选缺少极限战斗力，退回按格子顺序"
+
+
+def _has_power(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
 
 def row_of(slot):
     return slot % 3
@@ -45,12 +57,14 @@ def pick_with_status(slot, enemies, focus, hidden, base_uid=None):
 
 
 def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained, health=None, marked=None,
-                 no_action=None):
+                 no_action=None, report_unsupported=None):
     """按技能目标规则选一个敌方单位；所有规则均待验证。
 
     health：{uid: 当前生命}，供「生命值最少N位」按当前生命升序选人；
     marked：带指定状态的敌方 uid 集合，供「优先状态」优先选人（两个规则都还是待验证）；
-    no_action：带无法行动类状态的敌方 uid 集合，供「可行动优先」跳过（黯轨 7152 普攻/超杀，规格第三节 B2）。
+    no_action：带无法行动类状态的敌方 uid 集合，供「可行动优先」跳过（黯轨 7152 普攻/超杀，规格第三节 B2）；
+    report_unsupported：按极限战斗力排序、候选全部缺 power_max 时回调一次统一提示（第 2 批 F3），
+    没有这个回调时行为不变。
     """
     if not enemies:                          # 没有可选的敌方存活单位（如多段选目标时已全部选过）：不选
         return None
@@ -123,8 +137,11 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
     if kind in ("战力最高", "战力最低"):
         visible = [enemy for enemy in enemies if enemy[0] not in hidden]
         candidates = visible or enemies
-        if any(not isinstance(power.get(uid), (int, float)) or isinstance(power.get(uid), bool)
-               for uid, slot in candidates):
+        if any(not _has_power(power.get(uid)) for uid, slot in candidates):
+            if report_unsupported is not None and all(
+                    not _has_power(power.get(uid)) for uid, slot in candidates):
+                # 候选全部缺极限战斗力：统一提示一次，选人结果不变（退回默认的按格子顺序）
+                report_unsupported(POWER_MAX_FALLBACK_HINT)
             return None
         if kind == "战力最高":
             return min(candidates, key=lambda e: (-power[e[0]], e[1], e[0]))[0]

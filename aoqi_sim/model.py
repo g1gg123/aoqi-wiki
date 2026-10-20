@@ -34,6 +34,16 @@ SKILL_KINDS = ("normal", "ultimate")
 RELATIONS = ("契约", "召唤", "神使", "克隆", "异灵", "天觉契约")
 # 契约精灵：战报路径记作「契约」，阵型代码路径记作「召唤」（背包 sppl 召唤契约精灵），两者同指
 CONTRACT_KINDS = ("契约", "召唤", "天觉契约")
+# 技能选目标规则的 kind 白名单（第 2 批 E1）。rules/target.py 实现的规则由
+# `rules.target.IMPLEMENTED_KINDS` 反查这份白名单（见 tests/sim/test_generic_gaps_2.py），
+# 新增 kind 时两处都要登记：这里的输入校验与 rules 里的选目标实现。
+TARGET_RULE_KINDS = (
+    # rules/target.py 的 pick_by_rule 实现（IMPLEMENTED_KINDS）
+    "横排最后", "敌阵最后", "身后相邻", "纵列", "横排", "各横排首位",
+    "战力最高", "战力最低", "优先隐身", "优先克制", "生命值最少", "可行动优先",
+    # 不在 rules/target.py 里实现：辅助己阵所有（引擎 no_attack 骨架）、优先状态（装配时写进 target_rule）
+    "辅助己阵所有", "优先状态",
+)
 DEFAULT_SCENE = {"seed": 0, "max_rounds": 20, "challenger": 0, "pvp": False, "arena_adjust": False,
                  "elite_hunt": False,
                  "plugins": {"0": [], "1": []},
@@ -234,8 +244,7 @@ def _check_skill(s, where):
         raise InputError("%s.rest_multiplier 应为非负数" % where)
     if "target_rule" in s:
         target_rule = s["target_rule"]
-        kinds = ("横排最后", "战力最高", "战力最低", "身后相邻", "优先隐身", "优先克制", "纵列", "横排",
-                 "各横排首位", "辅助己阵所有", "生命值最少", "优先状态", "可行动优先")
+        kinds = TARGET_RULE_KINDS
         if not isinstance(target_rule, dict) or target_rule.get("kind") not in kinds:
             raise InputError("%s.target_rule 的 kind 未登记" % where)
         # 「优先状态」按状态名参数化（撼空龙皇 7257 天命「优先攻击敌阵带有[断业标记]的精灵」）
