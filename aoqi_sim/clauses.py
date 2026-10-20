@@ -405,6 +405,13 @@ _STATUSES = {
     "龙威断业": (("灵初", "正面"), None, None),     # 词条 plugins/entries/龙威断业.json（每份独立计时）
     "焚烬封魔": (("灵初", "正面"), None, None),     # 词条 plugins/entries/焚烬封魔.json
     "断业标记": (("灵初", "负面"), None, None),     # 死亡即解除（加状态参数 remove_on_death）
+    # ---- 通用缺口第 3 批（英雄技技能效果）新增的专用状态：效果由 plugins/hero 或 plugins/entries 实现 ----
+    "血冠眷属": (("灵初", "正面"), None, None),       # 词条 plugins/entries/血冠眷属.json（出手后获得[血冠灵力]）
+    "万血之冠": (("灵初", "正面"), None, None),       # 词条 plugins/entries/万血之冠.json（完整回合结束后消耗回血）
+    "凰临印记": (("灵初", "负面"), None, None),       # 词条 plugins/entries/凰临印记.json（受击/死亡降防暴率）
+    "凰临待发": (("灵初", "正面"), None, None),       # 内部标记：英雄技 307517 下一次出手前发放[凰临印记]
+    "凰临印记·防暴降低": (("灵初", "负面"), "value", "pct"),
+    "凰临印记·余威": (("灵初", "负面"), "value", "pct"),
 }
 # 这些词条状态本身永久（原句的持续时间只修饰同句的其他状态，白骑士 7188 的[净邪断魄]）
 PERMANENT_ENTRY_STATUSES = frozenset(("净邪断魄",))

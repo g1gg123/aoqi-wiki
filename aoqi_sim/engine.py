@@ -48,8 +48,9 @@ ROW_LAST_STATUS = "末位追击"
 SHENSHEN_SHIELD = 1000000
 SHENSHEN_ROUND_LIMIT = 5
 SHENSHEN_ROUND_COUNTER = "噬神灵界本回合次数"
-# 每个大回合开始时清零的计数名前缀（[净穹灵力]的移除额度、[无极灵力]的层数标记）
-ROUND_RESET_PREFIXES = ("阵营净穹", "净穹", "无极")
+# 每个大回合开始时清零的计数名前缀（[净穹灵力]的移除额度、[无极灵力]的层数标记、
+# [血冠眷属]「上限1200点，每个大回合开始时重置」的每位持有者贡献额度）
+ROUND_RESET_PREFIXES = ("阵营净穹", "净穹", "无极", "血冠灵力")
 # 精灵试用的白板精英（战报 raceId；外观为御界次元·龙尊）：只认这一个 raceId，不按名字判断
 WHITEBOARD_RACES = (166645,)
 # 白板保底伤害的攻击修正：基础攻击 20 × 120 × 1.5 = 3600（不在面板里，见 RULE_STATUS「白板保底伤害」）
@@ -236,6 +237,9 @@ class Engine(object):
         self.current_skill_id = None              # 当前（最近一次）出手的技能 ID
         self.current_targets = []                 # 当前出手的目标 uid（含出手前钩子）
         self.current_skill = None                 # 当前（最近一次）出手的技能条目
+        # 本次出手的实际每段倍率（只读，供 [血冠眷属] 这类「获得等于本次攻击伤害倍率的资源」读取；
+        # 含技能倍率提升与出手前的强化倍率；辅助技等没有直接攻击的出手为 None）。不改伤害结算
+        self.current_action_multiplier = None
         self.current_target_count = 0             # 本次出手的实际受击目标数量（重放时可取战报值）
         self.current_action_critical = False       # 本次完整出手是否至少触发一次暴击
         self.team_round_effects = []               # 独立计数的阵营回合末效果实例
@@ -1284,6 +1288,7 @@ class Engine(object):
             targets = [u.uid] * len(targets)
         self.current_targets = list(targets)
         self.current_target_count = len(self.current_targets) if target_count is None else target_count
+        self.current_action_multiplier = None     # 本次出手实际每段倍率（只读，见 __init__）
         target = self.units[targets[0]] if targets else None
         # 假定：出手前先选目标；若钩子改变目标的可选性（例如获得隐身），本次不重新选，待验证。
         self.current_action_critical = False
@@ -1326,6 +1331,9 @@ class Engine(object):
         if enhancement and skill["multiplier"] is not None:
             # [强化倍率]：出手前钩子写入的倍率加强值，直接加到本次出手的每段倍率上
             multiplier = (multiplier or 0.0) + enhancement
+        # 只读记录：本次出手的实际每段倍率（「获得等于本次攻击伤害倍率的[X]」按它取百分数）；
+        # 辅助技等没有直接攻击的出手记 None（这类出手没有攻击伤害倍率）
+        self.current_action_multiplier = None if skill.get("no_attack") else multiplier
         # 「连续出手N次，攻击1位精灵，造成100%攻击伤害」（次元龙 6847 普攻）：一次出手里执行 N 轮攻击，
         # 每轮各自按选目标规则重新选目标；出手前/出手结算后各只触发一次（重放按战报逐段给值，不启用）
         repeat = max(1, int(skill.get("repeat") or 1))

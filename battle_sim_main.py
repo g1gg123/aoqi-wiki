@@ -444,11 +444,18 @@ def cmd_coverage(a):
         return 0
     merged = {}
     formation_code_unmodeled = []
+    hero_skill_unmodeled = {}
     for path in a.input:
         inp = _read_json(path)
         for item in ((inp.get("sources") or {}).get("unmodeled") or {}).values():
             if item.get("kind") == "formation_code":
                 formation_code_unmodeled.extend(item.get("items") or [])
+                continue
+            if item.get("kind") == "英雄技技能效果":
+                # 英雄技技能效果未建模项（第 3 批 H1-2.3）：按技能号去重，不按单位归并
+                hero_skill_unmodeled.setdefault(item["skill_id"], {
+                    "skill_id": item["skill_id"], "name": item.get("name"),
+                    "text": item.get("text"), "reason": item.get("reason")})
                 continue
             key = str(item["race_id"])
             m = merged.setdefault(key, {"name": item["name"], "units": 0, "clauses": [], "entries": []})
@@ -466,6 +473,13 @@ def cmd_coverage(a):
         report["formation_code"] = {"items": formation_code_unmodeled}
         lines.append("阵型代码未建模")
         lines += ["  " + item["text"] for item in formation_code_unmodeled]
+    if hero_skill_unmodeled:
+        items = [hero_skill_unmodeled[key] for key in sorted(hero_skill_unmodeled)]
+        report["hero_skill"] = {"items": items}
+        lines.append("英雄技技能效果未建模")
+        lines += ["  英雄技 %d「%s」：%s（%s）"
+                  % (item["skill_id"], item.get("name") or "", item.get("reason") or "", item.get("text") or "")
+                  for item in items]
     _write(Path(a.out), {"coverage.json": _dump(report), "coverage.txt": "\n".join(lines) + "\n"})
     print("未建模清单：%d 个 raceId，已写入 %s" % (len(merged), a.out))
     return 0

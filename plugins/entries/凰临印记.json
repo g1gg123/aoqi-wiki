@@ -1,0 +1,31 @@
+{
+  "id": "词条:凰临印记",
+  "name": "凰临印记",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "凰临印记"},
+  "activate_on_gain": true,
+  "note": "官方说明：受到攻击后，防暴率降低30%（可叠加3次；[凰临印记]移除时恢复被降低的防暴率）；死亡时，令自身同纵列的其他精灵获得防暴率降低60%（持续2次受击）。受击后的降防暴用状态「凰临印记·防暴降低」（params.value=0.30，最多 3 层）表示，修正项由 mods.STATUS_MODS 提供：印记到期时这些状态同回合到期，防暴率自然恢复（不需要额外加回）。「持续 1 个大回合」到期是否真的恢复、每次受击是否都叠，待试用验证（规格 §七-3）。死亡效果用状态「凰临印记·余威」（params.value=0.60，持续 2 次受击）给同纵列的其他己方精灵；「同纵列」沿用项目口径 slot // 3 相同。持有者死亡后触发器仍生效（allow_dead_owner）。",
+  "triggers": [
+    {
+      "when": "受击后",
+      "if": {"owner.status": "凰临印记"},
+      "target": "自身",
+      "do": [
+        {"effect": "加状态", "name": "凰临印记·防暴降低", "tags": ["灵初", "负面"],
+         "params": {"value": 0.3}, "max_stacks": 3,
+         "duration": {"unit": "大回合", "left": 1}}
+      ]
+    },
+    {
+      "when": "首次死亡",
+      "if": {"target.is_owner": true, "owner.status": "凰临印记"},
+      "target": "自身同纵列其他存活",
+      "allow_dead_owner": true,
+      "do": [
+        {"effect": "加状态", "name": "凰临印记·余威", "tags": ["灵初", "负面"],
+         "params": {"value": 0.6}, "max_stacks": 1,
+         "duration": {"unit": "受击", "left": 2}}
+      ]
+    }
+  ]
+}

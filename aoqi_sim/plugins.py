@@ -47,6 +47,13 @@ _ROW_DEFENSE_SELECTOR = re.compile(r"^同横排双防最大值最低其他([1-9]
 # 「己阵站位最后的4位神平衡精灵(不包括自身)」（阿洛伊斯 6618 天命）：纵深从大到小取 N 位，
 # 职业可省（省掉时不限职业），「其他」= 原句的「(不包括自身)」
 _OWN_BACK_SELECTOR = re.compile(r"^己阵站位最后([1-9])位(?:(神速|神攻|神平衡|神盾))?(其他)?精灵$")
+# 「己阵站位最前的2位神速精灵」（第 3 批 H6 破天道魂断归墟）：纵深 slot // 3 从大到小…
+# 反过来取：纵深小者优先，同纵深取格子编号小者
+_OWN_FRONT_SELECTOR = re.compile(r"^己阵站位最前([1-9])位(?:(神速|神攻|神平衡|神盾))?(其他)?精灵$")
+# 「己阵生命值最低2位优先神盾神平衡精灵」（第 3 批 H2 万血之冠）：先在指定职业里按当前生命升序取，
+# 不足再从其余精灵里补；沿用「己阵生命值最低N位」含死亡单位的口径
+_LOWEST_HEALTH_PRIORITY_SELECTOR = re.compile(
+    r"^己阵生命值最低([1-9])位优先((?:神盾|神平衡|神速|神攻)+)精灵$")
 # 「拥有[葬神不息]的所有精灵」（我自不动 6641 天命）：双方全部持有该状态的状态持有者
 _STATUS_HOLDER_SELECTOR = re.compile(r"^拥有\[([^\]]+)\]的所有精灵$")
 # 「己阵生命值上限最高1位且死亡的精灵」（以撒 7006 超杀）：只取已死亡单位
@@ -121,7 +128,9 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "敌阵与自身站位相同的精灵",
                      "自身同横排使用的精灵中双防最大值最低的其他1位精灵",
                      # 第 3 批 D1 新增
-                     "自身与己阵下1位相同神属性存活精灵", "自身神平衡契约精灵", "自身神攻契约精灵")
+                     "自身与己阵下1位相同神属性存活精灵", "自身神平衡契约精灵", "自身神攻契约精灵",
+                     # 通用缺口第 3 批（H1-4）：英雄技授予者与「身前相邻1位」
+                     "英雄技授予者", "自身身前相邻1位精灵")
 SELECTORS = SELECTORS + tuple("目标同横排气势最高%d位" % n for n in range(1, 10)) + tuple(
     "同横排双防最大值最低其他%d位" % n for n in range(1, 10))
 # 第 5 批（最后五只）新增：伴生单位（克隆体、异灵）、变身的来源与下一位站位、星冕之力的同横排格挡之力
@@ -141,7 +150,8 @@ def is_registered_selector(selector):
     return isinstance(selector, str) and (selector in SELECTORS or any(
         pattern.fullmatch(selector) is not None
         for pattern in (_ENEMY_BLOCK_POWER_SELECTOR, _ROW_VIGOUR_SELECTOR, _ROW_DEFENSE_SELECTOR,
-                        _OWN_BACK_SELECTOR, _STATUS_HOLDER_SELECTOR, _DEAD_HIGHEST_HP_SELECTOR,
+                        _OWN_BACK_SELECTOR, _OWN_FRONT_SELECTOR, _LOWEST_HEALTH_PRIORITY_SELECTOR,
+                        _STATUS_HOLDER_SELECTOR, _DEAD_HIGHEST_HP_SELECTOR,
                         _ENEMY_RANDOM_PRIORITY_SELECTOR, _ATTACK_TARGET_BACK_SELECTOR,
                         _TARGET_ROW_RANDOM_SELECTOR, _STATUS_LEAST_SELECTOR,
                         _ENEMY_RANDOM_SELECTOR, _SAME_ROW_DEFENSE_SELECTOR,
@@ -209,6 +219,8 @@ CONDITIONS = CONDITIONS + ("owner.morphed", "actor.relation_kind_not", "owner.to
                            "enemy.row_block_power_max_gte", "enemy.row_block_power_max_lt")
 # 秩序异灵修正（2026-10-09）：行动者是某个持有者的异灵、或是持有者本人与其异灵（不改 actor.is_servant 的含义）
 CONDITIONS = CONDITIONS + ("actor.is_alien", "actor.is_owner_or_alien")
+# 通用缺口第 3 批（H1-4）：插件持有者是否为本阵营授予了这个英雄技的主精灵（见 heroes.find_hero_granters）
+CONDITIONS = CONDITIONS + ("owner.is_hero_granter",)
 MORPH_STATUS = "变身"                              # 「变身为某单位」的状态名（见 Engine.begin_morph）
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 # 伴生单位（克隆、异灵、天觉契约）不是玩家布置的单位：涉及「己阵单位」口径的条件（如
@@ -220,7 +232,9 @@ STATUSES = ("文档确认", "实战验证", "待验证")
 _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", "register", "requires",
                 "activate_on_gain",
                 # 精灵插件声明本体会带来的伴生单位（克隆体）：{"kind": "克隆", "virtual_contract": {"7532": 7396}}
-                "companion")
+                "companion",
+                # 英雄技「技能效果」插件的登记段（第 3 批 H1）：{skill_id, text, requires, start_checks}
+                "hero")
 _TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit", "allow_dead_owner", "pay")
 
 
@@ -271,6 +285,20 @@ def load_plugin(data, where="插件"):
         if not (isinstance(data["companion"], dict) and isinstance(data["companion"].get("kind"), str)):
             raise PluginError("%s：companion 应为 {kind: 伴生种类}" % where)
         result["companion"] = dict(data["companion"])
+    if "hero" in data:                           # 英雄技「技能效果」插件登记段（详细校验见 heroes.check_hero_section）
+        hero = data["hero"]
+        if not isinstance(hero, dict):
+            raise PluginError("%s：hero 应为对象" % where)
+        skill_id = hero.get("skill_id")
+        if not (isinstance(skill_id, int) and not isinstance(skill_id, bool) and skill_id >= 1):
+            raise PluginError("%s：hero.skill_id 应为正整数" % where)
+        if not (isinstance(hero.get("text"), str) and hero["text"]):
+            raise PluginError("%s：hero.text 应为非空字符串" % where)
+        if "requires" in hero and not isinstance(hero["requires"], dict):
+            raise PluginError("%s：hero.requires 应为对象" % where)
+        if "start_checks" in hero and not isinstance(hero["start_checks"], list):
+            raise PluginError("%s：hero.start_checks 应为列表" % where)
+        result["hero"] = dict(hero)
     return result
 
 
@@ -401,6 +429,8 @@ def _check_trigger(t, where, declared=()):
                    "owner_vs_actor.not_restrained", "actor.is_owner_or_servant",
                    "actor.is_owner_or_alien") and value is not True:
             raise PluginError("%s：条件 %s 只能写 true" % (where, key))
+        if key == "owner.is_hero_granter" and value is not True:
+            raise PluginError("%s：条件 owner.is_hero_granter 只能写 true" % where)
         if key in ("actor.is_servant", "actor.is_alien") and not isinstance(value, bool):
             raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
         if key == "event.multiplier_gte" and not (
@@ -957,6 +987,12 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "owner.alive":
             owner = ctx.get("owner")
             if owner is None or bool(owner.alive) != want:
+                return False
+            continue
+        if key == "owner.is_hero_granter":
+            # 组装输入时给授予者写的 hero_granter_skill（见 inputs._add_hero_skill_effects）
+            owner = ctx.get("owner")
+            if owner is None or not (owner.spec or {}).get("hero_granter_skill"):
                 return False
             continue
         if key == "owner.hp_gt":
@@ -2096,15 +2132,62 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif selector == "己阵气势最高且站位最后1位":
         allies = [u for u in units.values() if u.team == ctx["team"] and u.alive]
         picked = sorted(allies, key=lambda u: (u.vigour, u.slot // 3, u.slot, u.uid), reverse=True)[:1]
+    elif _OWN_FRONT_SELECTOR.fullmatch(selector):
+        # 「己阵站位最前的N位（职业）精灵」（第 3 批 H6）：纵深（slot // 3）从小到大，
+        # 同纵深取格子编号小的；后缀「其他」= 排除插件持有者自己。
+        # H1-4 口径：只取存活的主精灵（relation 为空），契约/召唤/神使/异灵/克隆都不参与
+        owner = ctx.get("owner")
+        match = _OWN_FRONT_SELECTOR.fullmatch(selector)
+        count, job = int(match.group(1)), match.group(2)
+        exclude_owner = match.group(3) is not None
+        picked = [] if owner is None else sorted(
+            (u for u in units.values() if u.team == owner.team and u.alive
+             and u.spec.get("relation") is None
+             and (not exclude_owner or u.uid != owner.uid)
+             and (job is None or base_job(u.spec.get("job")) == job)),
+            key=lambda u: (u.slot // 3, u.slot, u.uid))[:count]
+    elif _LOWEST_HEALTH_PRIORITY_SELECTOR.fullmatch(selector):
+        # 「己阵生命值最低N位优先（神盾、神平衡）精灵」（第 3 批 H2 万血之冠）：
+        # 先在指定职业里按当前生命升序取，不足再从其余精灵补；含死亡单位（沿用「己阵生命值最低N位」口径）
+        match = _LOWEST_HEALTH_PRIORITY_SELECTOR.fullmatch(selector)
+        count = int(match.group(1))
+        # 职业名长度不同（神盾 2 字、神平衡 3 字），按最长优先逐个抓，不能按固定长度切
+        priority = re.findall(r"神平衡|神速|神攻|神盾", match.group(2))
+
+        def health_order(unit):
+            return (unit.hp if unit.alive else 0, unit.slot, unit.uid)
+        candidates = [u for u in units.values() if u.team == ctx["team"]]
+        picked = sorted((u for u in candidates if base_job(u.spec.get("job")) in priority),
+                        key=health_order)[:count]
+        if len(picked) < count:
+            rest = sorted((u for u in candidates if u not in picked), key=health_order)
+            picked += rest[:count - len(picked)]
+    elif selector == "英雄技授予者":
+        # 本阵营实际授予英雄技的主精灵（组装输入时写了 hero_granter_skill；多位时只有格子最小的一位被标记）
+        picked = sorted((u for u in units.values() if u.team == ctx["team"]
+                         and (u.spec or {}).get("hero_granter_skill")),
+                        key=lambda u: (u.slot, u.uid))
+    elif selector == "自身身前相邻1位精灵":
+        # 「身前相邻」= 同横排（slot % 3 相同）、纵深 (slot // 3) 小 1 的格子里的己方存活精灵；
+        # 该格为空或已死亡时选不到人，不做「横排相邻」兜底（第 3 批 H1-4）。
+        # 同格有主精灵与神使时优先主精灵
+        owner = ctx.get("owner")
+        candidates = [] if owner is None else sorted(
+            (u for u in units.values() if u.team == owner.team and u.alive
+             and u.slot % 3 == owner.slot % 3 and u.slot // 3 == owner.slot // 3 - 1),
+            key=lambda u: (u.spec.get("relation") is not None, u.slot, u.uid))
+        picked = candidates[:1]
     elif _OWN_BACK_SELECTOR.fullmatch(selector):
         # 「己阵站位最后的N位（职业）精灵」：纵深（slot // 3）从大到小，同纵深取格子编号大的；
-        # 后缀「其他」= 原句的「(不包括自身)」，排除插件持有者自己
+        # 后缀「其他」= 原句的「(不包括自身)」，排除插件持有者自己。
+        # H1-4 口径：只取存活的主精灵（relation 为空）
         owner = ctx.get("owner")
         match = _OWN_BACK_SELECTOR.fullmatch(selector)
         count, job = int(match.group(1)), match.group(2)
         exclude_owner = match.group(3) is not None
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.team == owner.team and u.alive
+             and u.spec.get("relation") is None
              and (not exclude_owner or u.uid != owner.uid)
              and (job is None or base_job(u.spec.get("job")) == job)),
             key=lambda u: (-(u.slot // 3), -u.slot, u.uid))[:count]
@@ -2502,6 +2585,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
     include_dead = (selector in ("自身神使", "自身异灵", "自身天觉契约精灵", "己阵事件目标以外随机3位", "自身及契约精灵生命比例较低1位")
                     or _DEAD_HIGHEST_HP_SELECTOR.fullmatch(selector) is not None
                     or _DEAD_FULL_VIGOUR_FRONT_SELECTOR.fullmatch(selector) is not None
+                    or _LOWEST_HEALTH_PRIORITY_SELECTOR.fullmatch(selector) is not None
                     or (lowest_health is not None and lowest_health.group(1) is None))
     picked = [u for u in picked if u is not None and
               (u.alive or (explicit and u.uid in allow_dead) or include_dead)]

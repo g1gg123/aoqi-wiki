@@ -33,7 +33,11 @@ IMPLEMENTED = {
     "条件修正": {"key": "mod_key", "value": "number", "when?": "when", "unique?": "str", "zone?": "str"},
     "改气势": {"value": "number", "cost?": "cost", "to_full?": "bool"},
     "改阵营资源": {"resource": "str", "value": "number", "side": "side", "set?": "bool",
-                "per_target?": "bool"},
+                "per_target?": "bool",
+                # 通用缺口第 3 批（[血冠灵力]）：获得量取本次出手的实际倍率百分数（只读字段，不改伤害）；
+                # 持有者属性不是指定神属性时减半；按持有者的大回合额度封顶（cap_name 机制，计数器由大回合重置）
+                "value_from_action_multiplier?": "bool", "halve_unless_element?": "str",
+                "holder_cap?": "holder_cap"},
     "吸收": {"what": "str", "max": "number"},
     "吸收阵营资源": {"resource": "str", "value?": "number", "value_from_team_count?": "team_count"},
     "按状态种类加阵营资源": {"resource": "str", "side": "side", "tags_all": "string_list",
@@ -555,6 +559,12 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为 {multiplier_pct: 正数}" % where)
     if kind == "dict" and not isinstance(v, dict):
         raise PluginError("%s 应为对象" % where)
+    if kind == "holder_cap" and not (
+            isinstance(v, dict) and set(v) == {"name", "value"}
+            and isinstance(v["name"], str) and v["name"]
+            and isinstance(v["value"], int) and not isinstance(v["value"], bool)
+            and v["value"] >= 0):
+        raise PluginError("%s 应为 {name: 计数器名, value: 非负整数大回合额度}" % where)
     if kind == "effects" and not (isinstance(v, list) and v and all(isinstance(item, dict) for item in v)):
         raise PluginError("%s 应为非空积木列表" % where)
     if kind == "string_list" and not (isinstance(v, list) and v
@@ -1115,12 +1125,35 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name == "改阵营资源":
         team = ctx["team"] if effect["side"] == "己阵" else 1 - ctx["team"]
         delta = effect["value"]
+        if effect.get("value_from_action_multiplier"):
+            # 「获得等于本次攻击伤害倍率的[X]」：读引擎只读字段（含技能倍率提升与出手前强化倍率），
+            # 没有直接攻击的出手（辅助技等）记 0
+            multiplier = getattr(engine, "current_action_multiplier", None)
+            delta = 0 if multiplier is None else int(math.floor(round(multiplier * 100, 6)))
+        if effect.get("halve_unless_element") is not None and delta > 0:
+            owner = ctx.get("owner")
+            element = str((owner.spec or {}).get("element")) if owner is not None else None
+            if element != str(effect["halve_unless_element"]):
+                delta = delta // 2
+        holder_cap = effect.get("holder_cap")
+        if holder_cap is not None and delta > 0:
+            owner = ctx.get("owner")
+            if owner is None:
+                engine.unsupported("按持有者额度增加阵营资源时缺少持有者", source)
+                return
+            remaining = holder_cap["value"] - engine.counter(owner.uid, holder_cap["name"])
+            delta = min(delta, max(0, remaining))
+            if delta:
+                engine.add_counter(owner.uid, holder_cap["name"], delta, source)
         if effect.get("per_target"):
             # 「每有1位攻击目标就降低敌阵N点通灵之魂」：按本次出手的目标数倍增
             delta = delta * len(set(ctx.get("targets") or ()))
         if effect.get("set"):
             before = engine.resources.get(team, {}).get(effect["resource"], {}).get("value", 0)
             delta -= before
+        if not delta and (effect.get("value_from_action_multiplier") or effect.get("holder_cap")):
+            # 新积木的 0 获得（辅助技、额度用完）不写 0 变化日志；旧写法照旧记录
+            return
         engine.change_resource(team, effect["resource"], delta, source)
     elif name == "吸收阵营资源":
         enemy_team = 1 - ctx["team"]

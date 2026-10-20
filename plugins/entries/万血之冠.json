@@ -1,0 +1,32 @@
+{
+  "id": "词条:万血之冠",
+  "name": "万血之冠",
+  "status": "待验证",
+  "source": {"kind": "官方词条", "name": "万血之冠"},
+  "activate_on_gain": true,
+  "note": "官方说明：己阵完整回合结束后，可消耗2000点[血冠灵力]（若自身死亡，则消耗提升至4000点），令己阵生命值最低的2位精灵（优先选择神盾、神平衡）恢复自身75%基础生命值上限的生命值。按「够就消耗」实现：存活时消耗 2000、死亡时消耗 4000，资源不足则不结算；持有者死亡后触发器照旧生效（allow_dead_owner，引擎死亡不清状态）。回血按被治疗者自己的面板生命 ×75%，可复活（revive）；死亡单位 hp 视为 0，因此死亡持有者自己也可能被选中并复活（待验证）。目标选择先用新选择器「己阵生命值最低2位优先神盾神平衡精灵」：先在指定职业里按当前生命升序取，不足再从其余精灵补；含死亡单位（沿用现有「己阵生命值最低N位」口径，原文没限定主精灵，契约/神使等上阵单位也参与，待验证）。",
+  "triggers": [
+    {
+      "when": "完整回合结束后",
+      "if": {"event.side": "己阵", "owner.alive": true,
+             "team.resource_gte": {"name": "血冠灵力", "value": 2000}},
+      "target": "己阵生命值最低2位优先神盾神平衡精灵",
+      "allow_dead_owner": true,
+      "do": [
+        {"effect": "改阵营资源", "resource": "血冠灵力", "side": "己阵", "value": -2000},
+        {"effect": "回血", "base_hp_rate": 0.75, "revive": true}
+      ]
+    },
+    {
+      "when": "完整回合结束后",
+      "if": {"event.side": "己阵", "owner.alive": false,
+             "team.resource_gte": {"name": "血冠灵力", "value": 4000}},
+      "target": "己阵生命值最低2位优先神盾神平衡精灵",
+      "allow_dead_owner": true,
+      "do": [
+        {"effect": "改阵营资源", "resource": "血冠灵力", "side": "己阵", "value": -4000},
+        {"effect": "回血", "base_hp_rate": 0.75, "revive": true}
+      ]
+    }
+  ]
+}

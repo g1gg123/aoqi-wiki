@@ -26,8 +26,8 @@ from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
 from .inputs import (ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT, _add_hero_skill_effects, _apply_formation_code,
                      _apply_self_element, _assemble, _dictionary_element, _element_skill_plugin,
                      _infer_active_psychics, _number, _panel_keys, _parse_transform_segments,
-                     _progression_codes, _scene, apply_unit_plugins, from_formation, hero_entry,
-                     normalize_active_psychic, skill_entry)
+                     _progression_codes, _record_hero_skill, _scene, apply_unit_plugins, from_formation,
+                     hero_entry, normalize_active_psychic, skill_entry)
 from .inputs import attach_carry, carried_units
 from .jobs import hero_grantor, pet_jobs, summoner_rank
 from .model import PANEL_KEYS, InputError, normalize_input, uid_of
@@ -1527,14 +1527,20 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
             u["skill_book"] = {k: v for k, v in book.items() if int(k) not in catalog}
     entry_ids = {k for k in plugins if k.startswith(ENTRY_PREFIXES)}
     assembled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
+    # 英雄技「技能效果」（第 3 批 H1）：按阵营分别传入，双方都走通用入口
+    hero_sources, hero_unmodeled = {}, {}
     for team, s in ((0, left), (1, right)):
-        _add_hero_skill_effects(_hero_id(s), [u for u in units if u["team"] == team])
+        info = _add_hero_skill_effects(_hero_id(s), units, team=team, src=src, warnings=warnings)
+        _record_hero_skill(info, hero_sources, hero_unmodeled, team)
     _infer_active_psychics(units, scene, warnings)
-    inp = {"version": 1, "units": units,
-           "heroes": {"0": hero_entry(src, _hero_id(left)), "1": hero_entry(src, _hero_id(right))},
-           "scene": scene,
-           "sources": {"kind": "trial_lineup", "scene_name": scene_name, "trial": {"template_id": 5},
-                       "formation_codes": codes, "unmodeled": dict(assembled)}}
+    unmodeled = dict(assembled)
+    unmodeled.update(hero_unmodeled)
+    hero_field = {"0": hero_entry(src, _hero_id(left)), "1": hero_entry(src, _hero_id(right))}
+    sources = {"kind": "trial_lineup", "scene_name": scene_name, "trial": {"template_id": 5},
+               "formation_codes": codes, "unmodeled": unmodeled}
+    if hero_sources:
+        sources["hero_skill"] = hero_sources
+    inp = {"version": 1, "units": units, "heroes": hero_field, "scene": scene, "sources": sources}
     scene["restraint"] = src.get("restraint")
     try:
         apply_unit_plugins(inp, _plugin_specs(left, 0) + _plugin_specs(right, 1), plugins)

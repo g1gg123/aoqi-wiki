@@ -12,6 +12,7 @@ from aoqi_client.protocol import legacy_kind_hint, skill_kind_fields, skill_owne
 from .assemble import (INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, SPIRIT_COMPANIONS, assemble_unit,
                        companion_inherited_plugins)
 from . import forms as forms_mod
+from . import heroes
 from .psychic_runtime import psychic_gaps
 from .damage import clone_attack_kind, skill_multiplier
 from .miracle import TEAM_RACES as MIRACLE_TEAM_RACES
@@ -1322,14 +1323,18 @@ def _element_activation_skills(src, element_skill_rows):
 
 
 
-def _add_dora_dream_hero_skill(skill_id, units):
-    """阵型选择哆啦英雄技且上阵至少五位梦之队成员时，给站位最后两位发放效果。"""
+def _add_dora_dream_hero_skill(skill_id, units, team=0):
+    """阵型选择哆啦英雄技且上阵至少五位梦之队成员时，给站位最后两位发放效果。
+
+    返回结果摘要（不是这个技能时返回 None）。第 3 批起阵营由调用方传入，敌方同样生效。
+    """
     if skill_id != 306486:
-        return
-    members = [unit for unit in units if unit.get("team") == 0
+        return None
+    members = [unit for unit in units if unit.get("team") == team
                and unit.get("base_race_id", unit.get("race_id")) in LINGCHU_DREAM_TEAM]
     if len(members) < 5:
-        return
+        return {"active": False, "reason": "灵初梦之队精灵 %d 位，少于 5 位" % len(members),
+                "counts": {"members": len(members)}}
     recipients = sorted(members, key=lambda unit: (unit["slot"] // 3, unit["slot"] % 3,
                                                     str(unit.get("uid", ""))))[-2:]
     text = "己阵使用灵初梦之队精灵大于等于5只时触发：进入战斗时，己阵站位最后的2位灵初梦之队精灵获得[幻梦成真]"
@@ -1345,6 +1350,8 @@ def _add_dora_dream_hero_skill(skill_id, units):
         if not any((existing.get("id") if isinstance(existing, dict) else existing) == plugin_id
                    for existing in unit.setdefault("plugins", [])):
             unit["plugins"].append(item)
+    return {"active": True, "reason": "", "counts": {"members": len(members)},
+            "recipients": [unit.get("uid") for unit in recipients]}
 
 
 # 灵初女娲英雄技 306643：「己阵使用神草、神无极精灵大于等于4位时触发：己阵获得3次[生灵赐福]」。
@@ -1357,20 +1364,23 @@ WEAVER_POOL = "生灵赐福"
 WEAVER_FIXED_DAMAGE = 5000          # [生灵赐福]触发时给攻击者的[固伤提升·5000]（持续1次攻击）
 
 
-def _add_weaver_hero_skill(skill_id, units):
+def _add_weaver_hero_skill(skill_id, units, team=0):
     """阵型选择女娲英雄技 306643、且己阵上阵单位（不含契约）里神草+神无极合计 ≥ 4 位时：
 
     己阵获得 3 次[生灵赐福]（用阵营资源表示全阵共享的次数池）。池由第一位上阵单位在开战时发放一次；
     每个上阵单位各挂一条「攻击前」触发器：本次攻击目标在本完整回合内已受到攻击 ≥ 2 次时消耗 1 次，
     令攻击者获得[固伤提升·5000]（持续1次攻击），并给攻击者挂一份[生灵赐福]标记状态——
     女娲天命的「己阵精灵触发[生灵赐福]后…」按「获得状态后 + 事件状态名」接住这次触发（待验证）。
+    第 3 批起阵营由调用方传入，敌方同样生效。
     """
     if skill_id != WEAVER_HERO_SKILL:
-        return
-    members = [unit for unit in units if unit.get("team") == 0 and unit.get("relation") is None]
-    if sum(1 for unit in members if str(unit.get("element")) in WEAVER_HERO_ELEMENTS) \
-            < WEAVER_HERO_REQUIRED:
-        return
+        return None
+    members = [unit for unit in units if unit.get("team") == team and unit.get("relation") is None]
+    matched = sum(1 for unit in members if str(unit.get("element")) in WEAVER_HERO_ELEMENTS)
+    if matched < WEAVER_HERO_REQUIRED:
+        return {"active": False,
+                "reason": "神草、神无极主精灵 %d 位，少于 %d 位" % (matched, WEAVER_HERO_REQUIRED),
+                "counts": {"members": matched}}
     text = "己阵使用神草、神无极精灵大于等于4位时触发：己阵获得3次[生灵赐福]"
     for index, unit in enumerate(members):
         plugins = []
@@ -1406,6 +1416,7 @@ def _add_weaver_hero_skill(skill_id, units):
             if not any((existing.get("id") if isinstance(existing, dict) else existing) == plugin["id"]
                        for existing in unit.setdefault("plugins", [])):
                 unit["plugins"].append(item)
+    return {"active": True, "reason": "", "counts": {"members": matched}}
 
 
 # 灵初诺亚英雄技 307266「光辉圣仪」：「己阵使用灵初奇迹团队精灵大于等于5位时触发：进入战斗时，己阵所有灵初奇迹团队精灵
@@ -1416,17 +1427,20 @@ NOAH_HERO_ELEMENT = "27"               # 神无极（官方属性编号，见 CL
 NOAH_HERO_POWER = 220
 
 
-def _add_noah_hero_skill(skill_id, units):
+def _add_noah_hero_skill(skill_id, units, team=0):
     """阵型选择诺亚英雄技 307266、且己阵上阵的灵初奇迹团队精灵（含契约，按本体）≥ 5 位时：
     每位团队成员开战时永久变为神无极，并获得 220 点[强化之力]（实现为「增加强化之力上限」：面板上限与当前值同时 +220，
     引擎每个大回合按面板恢复强化之力，所以这笔加成整场有效，待验证）。
+    第 3 批起阵营由调用方传入，敌方同样生效。
     """
     if skill_id != NOAH_HERO_SKILL:
-        return
+        return None
     base_of = lambda unit: unit.get("base_race_id", unit.get("race_id"))
-    members = [unit for unit in units if unit.get("team") == 0 and base_of(unit) in MIRACLE_TEAM_RACES]
+    members = [unit for unit in units if unit.get("team") == team and base_of(unit) in MIRACLE_TEAM_RACES]
     if len(members) < NOAH_HERO_REQUIRED:
-        return
+        return {"active": False,
+                "reason": "灵初奇迹团队精灵 %d 位，少于 %d 位" % (len(members), NOAH_HERO_REQUIRED),
+                "counts": {"members": len(members)}}
     text = "己阵使用灵初奇迹团队精灵大于等于5位时触发：进入战斗时，己阵所有灵初奇迹团队精灵永久变为神无极属性，并获得220点[强化之力]"
     for unit in members:
         plugin_id = "英雄技:307266:奇迹团队"
@@ -1439,13 +1453,106 @@ def _add_noah_hero_skill(skill_id, units):
         if not any((existing.get("id") if isinstance(existing, dict) else existing) == plugin_id
                    for existing in unit.setdefault("plugins", [])):
             unit["plugins"].append({"id": plugin_id, "plugin": plugin})
+    return {"active": True, "reason": "", "counts": {"members": len(members)}}
 
 
-def _add_hero_skill_effects(skill_id, units):
-    """阵型代码选中的英雄技 → 需要额外发状态的英雄技效果（哆啦、女娲、诺亚）。"""
-    _add_dora_dream_hero_skill(skill_id, units)
-    _add_weaver_hero_skill(skill_id, units)
-    _add_noah_hero_skill(skill_id, units)
+def _apply_hero_plugin(plugin, units, team, src, warnings):
+    """把 `plugins/hero/` 的插件挂到英雄技授予者身上，返回 sources.hero_skill 摘要（H1-3/H1-4）。"""
+    hero = plugin["hero"]
+    skill_id = hero["skill_id"]
+    name = heroes.hero_skill_name(src, skill_id) if src is not None else plugin["name"]
+    text = (heroes.hero_skill_text(src, skill_id) if src is not None else None) or hero["text"]
+    info = {"skill_id": skill_id, "name": name, "text": text, "plugin": plugin["id"]}
+    if text != hero["text"]:
+        warnings.append("英雄技 %d「%s」的当前原文与插件登记不一致，效果按插件实现（差异需重核）"
+                        % (skill_id, name))
+    result = heroes.evaluate_requires(hero["requires"], units, team)
+    info.update({"active": result["active"], "counts": result["counts"]})
+    if not result["active"]:
+        info["reason"] = result["reason"]
+        return info
+    granters = heroes.find_hero_granters(src, units, team, skill_id)
+    if not granters:
+        info["active"] = False
+        info["reason"] = "本阵营没有授予英雄技 %d 的主精灵" % skill_id
+        return info
+    granter = granters[0]
+    if len(granters) > 1:
+        warnings.append("英雄技 %d 有 %d 位授予者（%s），取格子编号最小的 %s"
+                        % (skill_id, len(granters),
+                           "、".join(str(unit.get("uid")) for unit in granters), granter.get("uid")))
+    # 标记授予者：选择器「英雄技授予者」与条件 owner.is_hero_granter 读这个字段
+    granter["hero_granter_skill"] = skill_id
+    item = {"id": plugin["id"], "plugin": plugin}
+    if not any((existing.get("id") if isinstance(existing, dict) else existing) == plugin["id"]
+               for existing in granter.setdefault("plugins", [])):
+        granter["plugins"].append(item)
+    info["granter"] = granter.get("uid")
+    notes = heroes.start_check_notes(plugin, granter, units)
+    if notes:
+        info["skipped"] = notes
+    return info
+
+
+def _unmodeled_hero_skill(skill_id, src):
+    """没有插件、也没有专用函数时，原文含「技能效果」段就登记未建模（H1-2.3）。"""
+    if src is None:
+        return None
+    text = heroes.hero_skill_text(src, skill_id)
+    if not text:
+        return None
+    return {"kind": "英雄技技能效果", "skill_id": skill_id,
+            "name": heroes.hero_skill_name(src, skill_id), "text": text,
+            "reason": heroes.UNMODELED_HERO_SKILLS.get(skill_id, "未建模")}
+
+
+def _add_hero_skill_effects(skill_id, units, team=None, src=None, warnings=None):
+    """英雄技「技能效果」的通用入口（第 3 批 H1）：插件登记 → 三个专用函数 → 未建模清单。
+
+    `team` 是该英雄技所属阵营（缺省 0，兼容旧调用）；`src` 是官方资源（读技能原文用）；`warnings` 收集中文警告。
+    返回摘要（供调用方写进 `sources.hero_skill`）；`unmodeled` 子项需要调用方并入 `sources.unmodeled`。
+    """
+    warnings = warnings if warnings is not None else []
+    sid = _first_int(skill_id)
+    if not sid or sid <= 0:
+        return None
+    team = 0 if team is None else team
+    plugin = heroes.HERO_PLUGINS.get(sid)
+    if plugin is not None:
+        return _apply_hero_plugin(plugin, units, team, src, warnings)
+    for func in (_add_dora_dream_hero_skill, _add_weaver_hero_skill, _add_noah_hero_skill):
+        info = func(sid, units, team)
+        if info is not None:
+            info.setdefault("skill_id", sid)
+            info.setdefault("name", heroes.hero_skill_name(src, sid) if src is not None else str(sid))
+            info.setdefault("text", heroes.hero_skill_text(src, sid) if src is not None else None)
+            return info
+    name = heroes.hero_skill_name(src, sid) if src is not None else str(sid)
+    item = ((src.get("skills") or {}).get(str(sid))) if src is not None else None
+    if not (isinstance(item, dict) and item.get("desc")):
+        # 原文拿不到：不能猜有没有技能效果段，只写 warning 口径的摘要
+        return {"skill_id": sid, "name": name, "active": False,
+                "reason": "技能原文不可用，无法判断是否有技能效果"}
+    if heroes.hero_effect_text(item["desc"]) is None:
+        # 只有「属性效果」段：属性效果已由 initial.hero_bonus 计入，不算未建模（H1-2.3）
+        return {"skill_id": sid, "name": name, "active": False,
+                "reason": "原文没有技能效果段（只有属性效果）"}
+    row = _unmodeled_hero_skill(sid, src)
+    if row is None:
+        return {"skill_id": sid, "name": name, "active": False,
+                "reason": "技能原文不可用，无法判断是否有技能效果"}
+    return {"skill_id": sid, "name": row["name"], "active": False,
+            "reason": "技能效果未建模", "unmodeled": row}
+
+
+def _record_hero_skill(info, hero_sources, unmodeled, team):
+    """`_add_hero_skill_effects` 的返回值 → `sources.hero_skill[str(team)]`，未建模项并入 `sources.unmodeled`。"""
+    if not info:
+        return
+    hero_sources[str(team)] = {key: value for key, value in info.items() if key != "unmodeled"}
+    row = info.get("unmodeled")
+    if row:
+        unmodeled["hero_skill:%d" % row["skill_id"]] = row
 
 
 def _scene(scene):
@@ -2035,10 +2142,24 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         element_skill_sources.extend(formation_result["element_skills"])
     arena_adjust_sources = _arena_adjust_plugins(src, units, battle_scene, warnings, battle=battle)
     assembled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
-    if formation_result is not None:
-        _add_hero_skill_effects(formation_result["formation_code"].get("hero_skill"), units)
+    # 英雄技「技能效果」（第 3 批 H1）：双方阵营都走通用入口。我方优先用阵型代码选中的技能号，
+    # 没有阵型代码时用战报 or.team[].players[].hs；敌方一律用战报的 hs（战报是唯一来源）。
+    battle_heroes = team_heroes(battle)
+    hero_sources, hero_unmodeled = {}, {}
+    for team in (0, 1):
+        sid = battle_heroes.get(team)
+        if formation_result is not None and team == 0:
+            sid = formation_result["formation_code"].get("hero_skill") or sid
+        elif team == 1 and not sid and formation_id and isinstance(formation_info, dict):
+            # 战报没带敌方英雄技号时退回布阵配置的 heroSkill（官方配置，不是猜），并写 warning
+            sid = _first_int(formation_info.get("heroSkill"))
+            if sid:
+                warnings.append("战报没有敌方英雄技号，按布阵配置 heroSkill %d 处理" % sid)
+        info = _add_hero_skill_effects(sid, units, team=team, src=src, warnings=warnings)
+        _record_hero_skill(info, hero_sources, hero_unmodeled, team)
     _infer_active_psychics(units, battle_scene, warnings)
     unmodeled = dict(assembled)
+    unmodeled.update(hero_unmodeled)
     if formation_result is not None:
         _record_formation_unmodeled(unmodeled, formation_result["unmodeled"])
     handler_aliases = list(getattr(assembled, "handler_aliases", ()))
@@ -2061,6 +2182,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                         "handler_aliases": handler_aliases,
                         "note": "契约关系按原始记录建立；其余同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}
+    if hero_sources:
+        result["sources"]["hero_skill"] = hero_sources
     if formation_result is not None:
         result["sources"]["formation_code"] = formation_result["formation_code"]
     # 幻元技观察诊断：单位持有幻元技、战报属性 ≠ 图鉴属性、且战报属性在可选列表里时逐条记录
@@ -2299,21 +2422,33 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             unit["element"] = _dictionary_element(src, unit.get("race_id"))
     arena_adjust_sources = _arena_adjust_plugins(src, units + enemy, battle_scene, warnings)
     assembled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
-    _add_hero_skill_effects(formation_result["formation_code"].get("hero_skill"), units)
+    # 英雄技「技能效果」（第 3 批 H1）：我方用阵型代码选中的技能号，敌方用对手阵容消息 cf.hs
+    # （`lineup_from_opponent` 已存进敌方阵容的 hero 条目）。拿不到敌方英雄技号时只留摘要为空，不猜。
+    hero_sources, hero_unmodeled = {}, {}
+    own_info = _add_hero_skill_effects(formation_result["formation_code"].get("hero_skill"),
+                                       units, team=0, src=src, warnings=warnings)
+    _record_hero_skill(own_info, hero_sources, hero_unmodeled, 0)
+    enemy_hero = lineup.get("hero") if isinstance(lineup.get("hero"), dict) else None
+    enemy_info = _add_hero_skill_effects((enemy_hero or {}).get("skill_id"),
+                                         enemy, team=1, src=src, warnings=warnings)
+    _record_hero_skill(enemy_info, hero_sources, hero_unmodeled, 1)
     _infer_active_psychics(units + enemy, battle_scene, warnings)
     unmodeled = dict(assembled)
+    unmodeled.update(hero_unmodeled)
     _record_formation_unmodeled(unmodeled, formation_result["unmodeled"])
     handler_aliases = list(getattr(assembled, "handler_aliases", ()))
     battle_scene["restraint"] = src.get("restraint")
+    sources = {"kind": "formation_code", "formation_index": decoded.get("i"), "extra": sc_part.get("p"),
+               "element_skills": formation_result["element_skills"],
+               "formation_code": formation_result["formation_code"],
+               "arena_adjust": arena_adjust_sources,
+               "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled,
+               "handler_aliases": handler_aliases}
+    if hero_sources:
+        sources["hero_skill"] = hero_sources
     return {"version": 1, "units": units + enemy,
             "heroes": {"0": hero_entry(src, hero_sid), "1": copy.deepcopy(lineup.get("hero"))},
-            "scene": battle_scene,
-            "sources": {"kind": "formation_code", "formation_index": decoded.get("i"), "extra": sc_part.get("p"),
-                        "element_skills": formation_result["element_skills"],
-                        "formation_code": formation_result["formation_code"],
-                        "arena_adjust": arena_adjust_sources,
-                        "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled,
-                        "handler_aliases": handler_aliases}}, warnings
+            "scene": battle_scene, "sources": sources}, warnings
 
 
 _UNIT_PLUGIN = re.compile(r"^(\d+:\d+)=(-?)(.+)$")
