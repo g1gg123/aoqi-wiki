@@ -1,0 +1,296 @@
+# 7532 冒烟（规格 §4.3）
+
+探针：tmp/pvp_probe_7532.py；冒烟说明见机制卡 §⑤。
+
+## A 样本 0（契约 6790 苍芜灵王·阿瑞斯；镜像右阵）
+
+样本 0；守阵任务 classic-zone1；英雄技 307605；通灵技 807566
+阵型代码：AQe3YwcHNbe3Awcjc2MDV9e3Axcjc1MzJhcjFhe3AycjY3OTB9fXtwM3I3NjA3fXtwNHI2OTg0fXtwNXI3NTgwYXIyYXtwNXI3NTczfX17cDZyNzU2MH1dc2N7aHtpMzA3NjA1fXB7aTgwNzU2Nn10…
+
+### 构建警告（去重）
+- 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 代码格 5 的本体 7573 对应不上我方单位
+
+### 未建模（sources.unmodeled，只列研究对象与关联单位）
+- （研究对象与关联单位无未建模项）
+
+### 输入单位（研究对象与关联单位）
+- 0:101 race 7532 [灵初]万始归终·极 格1 关系null 生命3976840
+  - 插件：元魂:觉醒减伤、精灵:7532:极、词条:灵初被动、子句:7532:legend:2、继承:0:202:词条:免疫气势降低、继承:0:202:词条:受伤降低、继承:0:202:词条:生命补给、继承:0:202:子句:6790:ultimate:1
+- 0:202 race 6790 [灵初]苍芜灵王·阿瑞斯 格2 关系{"kind": "召唤", "owner": "0:101"} 生命12002419
+  - 插件：元魂:觉醒减伤、词条:灵初被动、词条:免疫气势降低、词条:受伤降低、词条:生命补给、子句:6790:ultimate:1
+- 1:101 race 7532 [灵初]万始归终·极 格1 关系null 生命3976840
+  - 插件：元魂:觉醒减伤、精灵:7532:极、词条:灵初被动、子句:7532:legend:2、继承:1:202:词条:免疫气势降低、继承:1:202:词条:受伤降低、继承:1:202:词条:生命补给、继承:1:202:子句:6790:ultimate:1
+- 1:202 race 6790 [灵初]苍芜灵王·阿瑞斯 格2 关系{"kind": "召唤", "owner": "1:101"} 生命12002419
+  - 插件：元魂:觉醒减伤、词条:灵初被动、词条:免疫气势降低、词条:受伤降低、词条:生命补给、子句:6790:ultimate:1
+
+### 场次汇总
+- 胜负 [3, 0]；平均大回合 4.3333；平均存活 [5.0, 0.0]；失败 0；不支持 0；先手方 0
+- 第 0 场：种子 1 胜方 0（全灭）大回合 5 存活 [5, 0] 不支持 0 错误 None
+- 第 1 场：种子 2 胜方 0（全灭）大回合 4 存活 [5, 0] 不支持 0 错误 None
+- 第 2 场：种子 3 胜方 0（全灭）大回合 4 存活 [5, 0] 不支持 0 错误 None
+
+### 第 0 场（种子 1）关键机制事件
+- r0 开战：效果 ×4（0:101/0:202/1:101/1:202；源 阵型加成）
+- r0 开战：效果 ×4（0:101/0:202/1:101/1:202；源 插件 元魂:觉醒减伤）
+- r0 开战：灵初被动 ×4（0:101/0:202/1:101/1:202；源 插件 词条:灵初被动）
+- r0 开战：固伤提升 ×4（0:101/0:202/1:101/1:202；源 插件 子句:7532:legend:2）
+- r0 开战：固伤降低 ×4（0:101/0:202/1:101/1:202；源 插件 子句:7532:legend:2）
+- r0 开战：免疫气势降低 ×1（0:101；源 插件 继承:0:202:词条:免疫气势降低）
+- r0 开战：受伤降低 ×1（0:101；源 插件 继承:0:202:词条:受伤降低）
+- r0 开战：免疫气势降低 ×2（0:202/1:202；源 插件 词条:免疫气势降低）
+- r0 开战：另有 4 条其他状态略
+- r1 t0 {"type": "状态", "unit": "0:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 166, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t0 {"type": "状态", "unit": "0:202", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 167, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t0 {"type": "状态", "unit": "1:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 169, "round": 1, "turn": 0, "giver": "1:101"}
+- r1 t0 {"type": "状态", "unit": "1:202", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 170, "round": 1, "turn": 0, "giver": "1:101"}
+- r1 t2 {"type": "出手", "actor": "0:101", "skill_id": 207532, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 207, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 130, "after": 0, "source": "出手", "seq": 212, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 213, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "灵盾", "unit": "0:101", "value": 3876840, "after": 3876840, "source": "插件 精灵:7532:极", "seq": 214, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 精灵:7532:极", "seq": 215, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "回气储备", "outcome": "added", "by": "回气储备", "source": "插件 精灵:7532:极", "seq": 216, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "苍芜灵力", "outcome": "added", "by": "苍芜灵力", "source": "插件 继承:0:202:子句:6790:ultimate:1", "seq": 217, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "待发连携", "source": "待发连携", "seq": 218, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "出手结束", "actor": "0:101", "skill_id": 207532, "queues": {"0": ["0:202", "0:103", "0:104", "0:105", "0:106", "0:205"], "1": ["1:101", "1:202", "1:103", "1:104", "1:105", "1:106", "1:205"]}, "seq": 219, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 0, "after": 100, "source": "回气储备", "seq": 220, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "回气储备", "source": "回气储备", "seq": 221, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "出手", "actor": "0:101", "skill_id": 206790, "kind": "ultimate", "vigour": 100, "from_queue": false, "extra": "连携", "seq": 222, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 100, "after": 0, "source": "出手", "seq": 225, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "苍芜灵力", "outcome": "stacked", "by": "苍芜灵力", "source": "插件 继承:0:202:子句:6790:ultimate:1", "seq": 226, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "变身契约", "source": "变身契约", "seq": 227, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "出手结束", "actor": "0:101", "skill_id": 206790, "queues": {"0": ["0:202", "0:103", "0:104", "0:105", "0:106", "0:205"], "1": ["1:101", "1:202", "1:103", "1:104", "1:105", "1:106", "1:205"]}, "seq": 228, "round": 1, "turn": 2}
+- r1 t2 {"type": "出手", "actor": "1:101", "skill_id": 207532, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 233, "round": 1, "turn": 2}
+- r1 t2 {"type": "状态结束", "unit": "1:101", "name": "战意激增", "source": "技能 207532", "seq": 237, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "气势", "unit": "1:101", "before": 130, "after": 0, "source": "出手", "seq": 238, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "状态", "unit": "1:101", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 239, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "灵盾", "unit": "1:101", "value": 3876840, "after": 5876840, "source": "插件 精灵:7532:极", "seq": 240, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "状态", "unit": "1:101", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 精灵:7532:极", "seq": 241, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "状态", "unit": "1:101", "name": "回气储备", "outcome": "added", "by": "回气储备", "source": "插件 精灵:7532:极", "seq": 242, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "状态", "unit": "1:101", "name": "苍芜灵力", "outcome": "added", "by": "苍芜灵力", "source": "插件 继承:1:202:子句:6790:ultimate:1", "seq": 243, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "状态结束", "unit": "1:101", "name": "待发连携", "source": "待发连携", "seq": 244, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "出手结束", "actor": "1:101", "skill_id": 207532, "queues": {"0": ["0:202", "0:103", "0:104", "0:105", "0:106", "0:205"], "1": ["1:202", "1:103", "1:104", "1:105", "1:106", "1:205"]}, "seq": 245, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "1:101", "before": 0, "after": 100, "source": "回气储备", "seq": 246, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "状态结束", "unit": "1:101", "name": "回气储备", "source": "回气储备", "seq": 247, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "出手", "actor": "1:101", "skill_id": 206790, "kind": "ultimate", "vigour": 100, "from_queue": false, "extra": "连携", "seq": 248, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "1:101", "before": 100, "after": 0, "source": "出手", "seq": 251, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "状态", "unit": "1:101", "name": "苍芜灵力", "outcome": "stacked", "by": "苍芜灵力", "source": "插件 继承:1:202:子句:6790:ultimate:1", "seq": 252, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "状态结束", "unit": "1:101", "name": "变身契约", "source": "变身契约", "seq": 253, "round": 1, "turn": 2, "giver": "1:101"}
+- r1 t2 {"type": "出手结束", "actor": "1:101", "skill_id": 206790, "queues": {"0": ["0:202", "0:103", "0:104", "0:105", "0:106", "0:205"], "1": ["1:202", "1:103", "1:104", "1:105", "1:106", "1:205"]}, "seq": 254, "round": 1, "turn": 2}
+- r1 t3 {"type": "出手", "actor": "0:202", "skill_id": 206790, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 260, "round": 1, "turn": 3}
+- r1 t3 {"type": "灵盾减少", "unit": "1:202", "amount": 227679.0, "after": 1772321.0, "source": "技能 206790", "seq": 264, "round": 1, "turn": 3, "giver": "0:202"}
+- r1 t3 {"type": "气势", "unit": "0:202", "before": 130, "after": 0, "source": "出手", "seq": 267, "round": 1, "turn": 3, "giver": "0:202"}
+- r1 t3 {"type": "状态", "unit": "0:202", "name": "苍芜灵力", "outcome": "added", "by": "苍芜灵力", "source": "插件 子句:6790:ultimate:1", "seq": 268, "round": 1, "turn": 3, "giver": "0:202"}
+- r1 t3 {"type": "出手结束", "actor": "0:202", "skill_id": 206790, "queues": {"0": ["0:103", "0:104", "0:105", "0:106", "0:205"], "1": ["1:202", "1:103", "1:104", "1:105", "1:106", "1:205"]}, "seq": 269, "round": 1, "turn": 3}
+- r1 t3 {"type": "出手", "actor": "1:202", "skill_id": 206790, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 273, "round": 1, "turn": 3}
+- r1 t3 {"type": "状态结束", "unit": "1:202", "name": "战意激增", "source": "技能 206790", "seq": 279, "round": 1, "turn": 3, "giver": "1:202"}
+- r1 t3 {"type": "气势", "unit": "1:202", "before": 130, "after": 0, "source": "出手", "seq": 280, "round": 1, "turn": 3, "giver": "1:202"}
+- r1 t3 {"type": "状态", "unit": "1:202", "name": "苍芜灵力", "outcome": "added", "by": "苍芜灵力", "source": "插件 子句:6790:ultimate:1", "seq": 281, "round": 1, "turn": 3, "giver": "1:202"}
+- r1 t3 {"type": "出手结束", "actor": "1:202", "skill_id": 206790, "queues": {"0": ["0:103", "0:104", "0:105", "0:106", "0:205"], "1": ["1:103", "1:104", "1:105", "1:106", "1:205"]}, "seq": 282, "round": 1, "turn": 3}
+- r1 t5 {"type": "灵盾减少", "unit": "1:101", "amount": 3855388.0, "after": 2021452.0, "source": "技能 206984", "seq": 334, "round": 1, "turn": 5, "giver": "0:104"}
+- r1 t5 {"type": "状态", "unit": "1:104", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 词条:苍芜灵力", "seq": 338, "round": 1, "turn": 5, "giver": "1:101"}
+- r1 t5 {"type": "状态", "unit": "1:104", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 词条:苍芜灵力", "seq": 339, "round": 1, "turn": 5, "giver": "1:101"}
+- r1 t5 {"type": "灵盾减少", "unit": "0:101", "amount": 3876840, "after": 0, "source": "技能 206984", "seq": 351, "round": 1, "turn": 5, "giver": "1:104"}
+- r1 t5 {"type": "状态", "unit": "0:104", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 词条:苍芜灵力", "seq": 355, "round": 1, "turn": 5, "giver": "0:101"}
+- r1 t5 {"type": "状态", "unit": "0:104", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 词条:苍芜灵力", "seq": 356, "round": 1, "turn": 5, "giver": "0:101"}
+- r1 t6 {"type": "灵盾减少", "unit": "1:202", "amount": 1772321.0, "after": 0.0, "source": "技能 207580", "seq": 378, "round": 1, "turn": 6, "giver": "0:105"}
+- r1 t6 {"type": "灵盾减少", "unit": "1:101", "amount": 2021452.0, "after": 0.0, "source": "技能 106984", "seq": 401, "round": 1, "turn": 6, "giver": "0:104"}
+- ……（本场已截断到 55 行）
+- 机制计数：研究对象超杀出手 {"0:101": 5, "0:202": 4, "1:101": 2, "1:202": 2}；变身契约 ×5（0:101/1:101/1:101/0:101/0:101）；连携出手 ×11（0:101:206790、1:101:206790、1:104:106984、0:104:106984、1:104:206984、1:205:207573、1:101:206790、0:101:206790、0:105:207581、0:104:106984、0:101:206790）；生命补给 ×16、按生命补给回血 ×17；复生 ×4（0:103:1748742/1:103:1748742/1:103:1748742/1:103:1748742）；隐身 ×2（1:103/1:106）
+
+### 第 1 场（种子 2）关键机制事件
+- r0 开战：效果 ×4（0:101/0:202/1:101/1:202；源 阵型加成）
+- r0 开战：效果 ×4（0:101/0:202/1:101/1:202；源 插件 元魂:觉醒减伤）
+- r0 开战：灵初被动 ×4（0:101/0:202/1:101/1:202；源 插件 词条:灵初被动）
+- r0 开战：固伤提升 ×4（0:101/0:202/1:101/1:202；源 插件 子句:7532:legend:2）
+- r0 开战：固伤降低 ×4（0:101/0:202/1:101/1:202；源 插件 子句:7532:legend:2）
+- r0 开战：免疫气势降低 ×1（0:101；源 插件 继承:0:202:词条:免疫气势降低）
+- r0 开战：受伤降低 ×1（0:101；源 插件 继承:0:202:词条:受伤降低）
+- r0 开战：免疫气势降低 ×2（0:202/1:202；源 插件 词条:免疫气势降低）
+- r0 开战：另有 4 条其他状态略
+- r1 t0 {"type": "状态", "unit": "0:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 166, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t0 {"type": "状态", "unit": "0:202", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 167, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t0 {"type": "状态", "unit": "1:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 169, "round": 1, "turn": 0, "giver": "1:101"}
+- r1 t0 {"type": "状态", "unit": "1:202", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 170, "round": 1, "turn": 0, "giver": "1:101"}
+- r1 t2 {"type": "出手", "actor": "0:101", "skill_id": 207532, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 207, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 130, "after": 0, "source": "出手", "seq": 212, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 213, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "灵盾", "unit": "0:101", "value": 3876840, "after": 3876840, "source": "插件 精灵:7532:极", "seq": 214, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 精灵:7532:极", "seq": 215, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "回气储备", "outcome": "added", "by": "回气储备", "source": "插件 精灵:7532:极", "seq": 216, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "苍芜灵力", "outcome": "added", "by": "苍芜灵力", "source": "插件 继承:0:202:子句:6790:ultimate:1", "seq": 217, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "待发连携", "source": "待发连携", "seq": 218, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "出手结束", "actor": "0:101", "skill_id": 207532, "queues": {"0": ["0:202", "0:103", "0:104", "0:105", "0:106", "0:205"], "1": ["1:101", "1:202", "1:103", "1:104", "1:105", "1:106", "1:205"]}, "seq": 219, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 0, "after": 100, "source": "回气储备", "seq": 220, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "回气储备", "source": "回气储备", "seq": 221, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "出手", "actor": "0:101", "skill_id": 206790, "kind": "ultimate", "vigour": 100, "from_queue": false, "extra": "连携", "seq": 222, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 100, "after": 0, "source": "出手", "seq": 225, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "苍芜灵力", "outcome": "stacked", "by": "苍芜灵力", "source": "插件 继承:0:202:子句:6790:ultimate:1", "seq": 226, "round": 1, "turn": 2, "giver": "0:101"}
+- ……（本场已截断到 18 行）
+- 机制计数：研究对象超杀出手 {"0:101": 4, "0:202": 4, "1:101": 2, "1:202": 2}；变身契约 ×5（0:101/1:101/1:101/0:101/0:101）；连携出手 ×11（0:101:206790、1:101:206790、1:104:106984、0:104:106984、1:104:206984、1:205:207573、1:101:206790、0:101:206790、0:105:207581、0:104:106984、0:101:206790）；生命补给 ×16、按生命补给回血 ×17；复生 ×4（0:103:1748742/1:103:1748742/1:103:1748742/1:103:1748742）；隐身 ×2（1:103/1:106）
+
+### 第 2 场（种子 3）关键机制事件
+- r0 开战：效果 ×4（0:101/0:202/1:101/1:202；源 阵型加成）
+- r0 开战：效果 ×4（0:101/0:202/1:101/1:202；源 插件 元魂:觉醒减伤）
+- r0 开战：灵初被动 ×4（0:101/0:202/1:101/1:202；源 插件 词条:灵初被动）
+- r0 开战：固伤提升 ×4（0:101/0:202/1:101/1:202；源 插件 子句:7532:legend:2）
+- r0 开战：固伤降低 ×4（0:101/0:202/1:101/1:202；源 插件 子句:7532:legend:2）
+- r0 开战：免疫气势降低 ×1（0:101；源 插件 继承:0:202:词条:免疫气势降低）
+- r0 开战：受伤降低 ×1（0:101；源 插件 继承:0:202:词条:受伤降低）
+- r0 开战：免疫气势降低 ×2（0:202/1:202；源 插件 词条:免疫气势降低）
+- r0 开战：另有 4 条其他状态略
+- r1 t0 {"type": "状态", "unit": "0:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 166, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t0 {"type": "状态", "unit": "0:202", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 167, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t0 {"type": "状态", "unit": "1:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 169, "round": 1, "turn": 0, "giver": "1:101"}
+- r1 t0 {"type": "状态", "unit": "1:202", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 170, "round": 1, "turn": 0, "giver": "1:101"}
+- r1 t2 {"type": "出手", "actor": "0:101", "skill_id": 207532, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 207, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 130, "after": 0, "source": "出手", "seq": 212, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 213, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "灵盾", "unit": "0:101", "value": 3876840, "after": 3876840, "source": "插件 精灵:7532:极", "seq": 214, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 精灵:7532:极", "seq": 215, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "回气储备", "outcome": "added", "by": "回气储备", "source": "插件 精灵:7532:极", "seq": 216, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "苍芜灵力", "outcome": "added", "by": "苍芜灵力", "source": "插件 继承:0:202:子句:6790:ultimate:1", "seq": 217, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "待发连携", "source": "待发连携", "seq": 218, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "出手结束", "actor": "0:101", "skill_id": 207532, "queues": {"0": ["0:202", "0:103", "0:104", "0:105", "0:106", "0:205"], "1": ["1:101", "1:202", "1:103", "1:104", "1:105", "1:106", "1:205"]}, "seq": 219, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 0, "after": 100, "source": "回气储备", "seq": 220, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "回气储备", "source": "回气储备", "seq": 221, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "出手", "actor": "0:101", "skill_id": 206790, "kind": "ultimate", "vigour": 100, "from_queue": false, "extra": "连携", "seq": 222, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 100, "after": 0, "source": "出手", "seq": 225, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "苍芜灵力", "outcome": "stacked", "by": "苍芜灵力", "source": "插件 继承:0:202:子句:6790:ultimate:1", "seq": 226, "round": 1, "turn": 2, "giver": "0:101"}
+- ……（本场已截断到 18 行）
+- 机制计数：研究对象超杀出手 {"0:101": 4, "0:202": 4, "1:101": 2, "1:202": 2}；变身契约 ×5（0:101/1:101/1:101/0:101/0:101）；连携出手 ×11（0:101:206790、1:101:206790、1:104:106984、0:104:106984、1:104:206984、1:205:207573、1:101:206790、0:101:206790、0:105:207581、0:104:106984、0:101:206790）；生命补给 ×16、按生命补给回血 ×17；复生 ×4（0:103:1748742/1:103:1748742/1:103:1748742/1:103:1748742）；隐身 ×2（1:103/1:106）
+
+### 关键词/单位命中计数（三场合计）
+- {"_by_keyword": 348, "_by_unit": 631, "变身契约": 30, "回气储备": 45, "固伤提升": 12, "固伤降低": 12, "待发连携": 51, "灵盾": 42, "生命补给": 108, "苍芜灵力": 84}
+
+### 不支持明细
+- （无）
+
+## B 样本 1（契约 6874 时朔天神·诺亚，与 6874 卡共用同一份阵型代码；镜像右阵）
+
+样本 1；守阵任务 classic-zone1；英雄技 307434；通灵技 807401
+阵型代码：AQe3YwcHNbe3Awcjc1ODBhcjJhe3Awcjc1NzN9fXtwMXI3NTMyYXIxYXtwNnI2ODc0fX17cDJyNzM5Nn17cDNyNzQzNH17cDRyNzM1NX17cDdyNzMxOX1dc2N7aHtpMzA3NDM0fXB7aTgwNzQwMX10…
+
+### 构建警告（去重）
+- 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 代码格 0 的本体 7573 对应不上我方单位
+
+### 未建模（sources.unmodeled，只列研究对象与关联单位）
+- （研究对象与关联单位无未建模项）
+
+### 输入单位（研究对象与关联单位）
+- 0:101 race 7532 [灵初]万始归终·极 格1 关系null 生命3976840
+  - 插件：元素技:507396:0:101、元魂:觉醒减伤、精灵:7532:极、词条:灵初被动、子句:7532:legend:2、继承:0:206:子句:6874:ultimate:1、继承:0:206:子句:6874:legend:2、继承:0:206:子句:6874:legend:3、继承:0:206:子句:6874:legend:4
+- 0:206 race 6874 [灵初]时朔天神·诺亚 格6 关系{"kind": "召唤", "owner": "0:101"} 生命3681880
+  - 插件：星神:诛敌不息、元魂:觉醒增伤、词条:灵初被动、子句:6874:ultimate:1、子句:6874:legend:2、子句:6874:legend:3、子句:6874:legend:4
+- 1:101 race 7532 [灵初]万始归终·极 格1 关系null 生命3976840
+  - 插件：元素技:507396:1:101、元魂:觉醒减伤、精灵:7532:极、词条:灵初被动、子句:7532:legend:2、继承:1:206:子句:6874:ultimate:1、继承:1:206:子句:6874:legend:2、继承:1:206:子句:6874:legend:3、继承:1:206:子句:6874:legend:4
+- 1:206 race 6874 [灵初]时朔天神·诺亚 格6 关系{"kind": "召唤", "owner": "1:101"} 生命3681880
+  - 插件：星神:诛敌不息、元魂:觉醒增伤、词条:灵初被动、子句:6874:ultimate:1、子句:6874:legend:2、子句:6874:legend:3、子句:6874:legend:4
+
+### 场次汇总
+- 胜负 [1, 2]；平均大回合 2.6667；平均存活 [2.0, 4.6667]；失败 0；不支持 0；先手方 0
+- 第 0 场：种子 1 胜方 1（全灭）大回合 2 存活 [0, 7] 不支持 0 错误 None
+- 第 1 场：种子 2 胜方 1（全灭）大回合 2 存活 [0, 7] 不支持 0 错误 None
+- 第 2 场：种子 3 胜方 0（全灭）大回合 4 存活 [6, 0] 不支持 0 错误 None
+
+### 第 0 场（种子 1）关键机制事件
+- r0 开战：效果 ×4（0:101/0:206/1:101/1:206；源 阵型加成）
+- r0 开战：元素活化 ×1（0:101；源 插件 元素技:507396:0:101）
+- r0 开战：至元御寰 ×1（0:101；源 插件 元素技:507396:0:101）
+- r0 开战：效果 ×2（0:101/1:101；源 插件 元魂:觉醒减伤）
+- r0 开战：灵初被动 ×4（0:101/0:206/1:101/1:206；源 插件 词条:灵初被动）
+- r0 开战：固伤提升 ×4（0:101/0:206/1:101/1:206；源 插件 子句:7532:legend:2）
+- r0 开战：固伤降低 ×4（0:101/0:206/1:101/1:206；源 插件 子句:7532:legend:2）
+- r0 开战：逆克制不减伤 ×1（0:101；源 插件 继承:0:206:子句:6874:legend:2）
+- r0 开战：另有 7 条其他状态略
+- r1 t0 {"type": "状态", "unit": "0:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 191, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t0 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 192, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t0 {"type": "状态", "unit": "1:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 198, "round": 1, "turn": 0, "giver": "1:101"}
+- r1 t0 {"type": "状态", "unit": "1:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 199, "round": 1, "turn": 0, "giver": "1:101"}
+- r1 t1 {"type": "出手", "actor": "1:101", "skill_id": 207532, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 243, "round": 1, "turn": 1}
+- r1 t1 {"type": "气势", "unit": "1:101", "before": 130, "after": 0, "source": "出手", "seq": 248, "round": 1, "turn": 1, "giver": "1:101"}
+- r1 t1 {"type": "状态", "unit": "1:101", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 249, "round": 1, "turn": 1, "giver": "1:101"}
+- r1 t1 {"type": "灵盾", "unit": "1:101", "value": 3876840, "after": 5876840, "source": "插件 精灵:7532:极", "seq": 250, "round": 1, "turn": 1, "giver": "1:101"}
+- r1 t1 {"type": "状态", "unit": "1:101", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 精灵:7532:极", "seq": 251, "round": 1, "turn": 1, "giver": "1:101"}
+- r1 t1 {"type": "状态", "unit": "1:101", "name": "回气储备", "outcome": "added", "by": "回气储备", "source": "插件 精灵:7532:极", "seq": 252, "round": 1, "turn": 1, "giver": "1:101"}
+- r1 t1 {"type": "状态结束", "unit": "1:101", "name": "待发连携", "source": "待发连携", "seq": 258, "round": 1, "turn": 1, "giver": "1:101"}
+- r1 t1 {"type": "出手结束", "actor": "1:101", "skill_id": 207532, "queues": {"0": ["0:101", "0:102", "0:103", "0:104", "0:206", "0:107", "0:200"], "1": ["1:102", "1:103", "1:104", "1:206", "1:107", "1:200"]}, "seq": 259, "round": 1, "turn": 1}
+- r1 t1 {"type": "气势", "unit": "1:101", "before": 0, "after": 100, "source": "回气储备", "seq": 268, "round": 1, "turn": 1, "giver": null}
+- r1 t1 {"type": "状态结束", "unit": "1:101", "name": "回气储备", "source": "回气储备", "seq": 269, "round": 1, "turn": 1, "giver": null}
+- r1 t1 {"type": "出手", "actor": "1:101", "skill_id": 206874, "kind": "ultimate", "vigour": 100, "from_queue": false, "extra": "连携", "seq": 270, "round": 1, "turn": 1}
+- r1 t1 {"type": "状态", "unit": "1:101", "name": "暴击率提升", "outcome": "added", "by": "暴击率提升", "source": "插件 继承:1:206:子句:6874:ultimate:1", "seq": 271, "round": 1, "turn": 1, "giver": "1:101"}
+- r1 t1 {"type": "气势", "unit": "1:101", "before": 100, "after": 0, "source": "出手", "seq": 287, "round": 1, "turn": 1, "giver": "1:101"}
+- r1 t1 {"type": "状态结束", "unit": "1:101", "name": "变身契约", "source": "变身契约", "seq": 293, "round": 1, "turn": 1, "giver": "1:101"}
+- r1 t1 {"type": "出手结束", "actor": "1:101", "skill_id": 206874, "queues": {"0": ["0:101", "0:102", "0:103", "0:104", "0:206", "0:107", "0:200"], "1": ["1:102", "1:103", "1:104", "1:206", "1:107", "1:200"]}, "seq": 294, "round": 1, "turn": 1}
+- r1 t2 {"type": "出手", "actor": "0:101", "skill_id": 207532, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 315, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 130, "after": 0, "source": "出手", "seq": 318, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 319, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "灵盾", "unit": "0:101", "value": 3876840, "after": 3876840, "source": "插件 精灵:7532:极", "seq": 320, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 精灵:7532:极", "seq": 321, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "回气储备", "outcome": "added", "by": "回气储备", "source": "插件 精灵:7532:极", "seq": 322, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "待发连携", "source": "待发连携", "seq": 328, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "出手结束", "actor": "0:101", "skill_id": 207532, "queues": {"0": ["0:102", "0:103", "0:104", "0:206", "0:107", "0:200"], "1": ["1:102", "1:103", "1:104", "1:206", "1:107", "1:200"]}, "seq": 329, "round": 1, "turn": 2}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 0, "after": 100, "source": "回气储备", "seq": 338, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "回气储备", "source": "回气储备", "seq": 339, "round": 1, "turn": 2, "giver": null}
+- r1 t2 {"type": "出手", "actor": "0:101", "skill_id": 206874, "kind": "ultimate", "vigour": 100, "from_queue": false, "extra": "连携", "seq": 340, "round": 1, "turn": 2}
+- r1 t2 {"type": "状态", "unit": "0:101", "name": "暴击率提升", "outcome": "added", "by": "暴击率提升", "source": "插件 继承:0:206:子句:6874:ultimate:1", "seq": 341, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "灵盾减少", "unit": "1:101", "amount": 630133.0, "after": 5246707.0, "source": "技能 206874", "seq": 348, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "灵盾减少", "unit": "1:104", "amount": 1258214.0, "after": 741786.0, "source": "技能 206874", "seq": 353, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "灵盾减少", "unit": "1:107", "amount": 1163140.0, "after": 836860.0, "source": "技能 206874", "seq": 358, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "气势", "unit": "0:101", "before": 100, "after": 0, "source": "出手", "seq": 360, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "状态结束", "unit": "0:101", "name": "变身契约", "source": "变身契约", "seq": 361, "round": 1, "turn": 2, "giver": "0:101"}
+- r1 t2 {"type": "出手结束", "actor": "0:101", "skill_id": 206874, "queues": {"0": ["0:102", "0:103", "0:104", "0:206", "0:107", "0:200"], "1": ["1:102", "1:103", "1:104", "1:206", "1:107", "1:200"]}, "seq": 362, "round": 1, "turn": 2}
+- r1 t4 {"type": "灵盾减少", "unit": "0:101", "amount": 1002442.0, "after": 2874398.0, "source": "技能 207355", "seq": 457, "round": 1, "turn": 4, "giver": "1:104"}
+- r1 t4 {"type": "灵盾减少", "unit": "0:101", "amount": 2623391.0, "after": 251007.0, "source": "技能 207356", "seq": 467, "round": 1, "turn": 4, "giver": "1:104#异灵"}
+- r1 t5 {"type": "出手", "actor": "1:206", "skill_id": 206874, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 502, "round": 1, "turn": 5}
+- r1 t5 {"type": "状态", "unit": "1:206", "name": "暴击率提升", "outcome": "added", "by": "暴击率提升", "source": "插件 子句:6874:ultimate:1", "seq": 503, "round": 1, "turn": 5, "giver": "1:206"}
+- r1 t5 {"type": "死亡", "unit": "0:206", "by": "1:206", "seq": 514, "round": 1, "turn": 5}
+- r1 t5 {"type": "复生", "unit": "0:206", "hp": 1074564, "source": "插件 子句:6874:legend:3", "seq": 515, "round": 1, "turn": 5}
+- r1 t5 {"type": "状态", "unit": "0:206", "name": "隐身", "outcome": "added", "by": "隐身", "source": "插件 子句:6874:legend:3", "seq": 516, "round": 1, "turn": 5, "giver": "0:206"}
+- r1 t5 {"type": "灵盾减少", "unit": "0:101", "amount": 251007.0, "after": 0.0, "source": "技能 206874", "seq": 518, "round": 1, "turn": 5, "giver": "1:206"}
+- r1 t5 {"type": "状态结束", "unit": "1:206", "name": "战意激增", "source": "技能 206874", "seq": 520, "round": 1, "turn": 5, "giver": "1:206"}
+- r1 t5 {"type": "气势", "unit": "1:206", "before": 130, "after": 0, "source": "出手", "seq": 521, "round": 1, "turn": 5, "giver": "1:206"}
+- r1 t5 {"type": "出手结束", "actor": "1:206", "skill_id": 206874, "queues": {"0": ["0:107", "0:200"], "1": ["1:107", "1:200"]}, "seq": 527, "round": 1, "turn": 5}
+- r1 t5 {"type": "死亡", "unit": "0:101", "by": "1:104#异灵", "seq": 531, "round": 1, "turn": 5}
+- r1 t5 {"type": "复生", "unit": "0:101", "hp": 1163052, "source": "插件 继承:0:206:子句:6874:legend:3", "seq": 532, "round": 1, "turn": 5}
+- r1 t5 {"type": "状态", "unit": "0:101", "name": "隐身", "outcome": "added", "by": "隐身", "source": "插件 继承:0:206:子句:6874:legend:3", "seq": 533, "round": 1, "turn": 5, "giver": "0:101"}
+- r1 t5 {"type": "效果", "effect": "属性加成", "unit": "0:206", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 541, "round": 1, "turn": 5}
+- r1 t5 {"type": "效果", "effect": "属性加成", "unit": "1:206", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 543, "round": 1, "turn": 5}
+- r1 t6 {"type": "灵盾减少", "unit": "1:101", "amount": 223130.0, "after": 5023577.0, "source": "技能 107319", "seq": 549, "round": 1, "turn": 6, "giver": "0:107"}
+- r1 t6 {"type": "状态结束", "unit": "0:101", "name": "隐身", "seq": 552, "round": 1, "turn": 6, "giver": null}
+- r1 t6 {"type": "状态结束", "unit": "0:206", "name": "隐身", "seq": 553, "round": 1, "turn": 6, "giver": null}
+- r1 t7 {"type": "灵盾减少", "unit": "1:101", "amount": 3101167.0, "after": 1922410.0, "source": "技能 207356", "seq": 583, "round": 1, "turn": 7, "giver": "0:104#异灵"}
+- r2 t7 {"type": "气势", "unit": "0:101", "before": 0, "after": 100, "source": "灵初被动", "seq": 626, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "气势", "unit": "1:101", "before": 0, "after": 100, "source": "灵初被动", "seq": 632, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "气势", "unit": "1:206", "before": 0, "after": 100, "source": "灵初被动", "seq": 637, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "回血", "unit": "0:101", "before": 724377.0, "after": 1693587.0, "source": "生命补给", "seq": 640, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "状态", "unit": "0:101", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 继承:0:206:子句:6874:legend:4", "seq": 641, "round": 2, "turn": 7, "giver": "0:101"}
+- r2 t7 {"type": "状态结束", "unit": "0:101", "name": "生命补给", "source": "生命补给", "seq": 642, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "回血", "unit": "0:206", "before": 1074564, "after": 1970034, "source": "生命补给", "seq": 643, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "状态", "unit": "0:206", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 子句:6874:legend:4", "seq": 644, "round": 2, "turn": 7, "giver": "0:206"}
+- r2 t7 {"type": "状态结束", "unit": "0:206", "name": "生命补给", "source": "生命补给", "seq": 645, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "回血", "unit": "1:101", "before": 3976840.0, "after": 3976840, "source": "生命补给", "seq": 646, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "状态结束", "unit": "1:101", "name": "生命补给", "source": "生命补给", "seq": 647, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "回血", "unit": "1:206", "before": 3681880, "after": 3681880, "source": "生命补给", "seq": 648, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "状态结束", "unit": "1:206", "name": "生命补给", "source": "生命补给", "seq": 649, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "状态", "unit": "0:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 650, "round": 2, "turn": 7, "giver": "0:101"}
+- r2 t7 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 651, "round": 2, "turn": 7, "giver": "0:101"}
+- r2 t7 {"type": "状态", "unit": "1:101", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 657, "round": 2, "turn": 7, "giver": "1:101"}
+- r2 t7 {"type": "状态", "unit": "1:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 658, "round": 2, "turn": 7, "giver": "1:101"}
+- r2 t8 {"type": "死亡", "unit": "0:206", "by": "1:100", "seq": 676, "round": 2, "turn": 8}
+- r2 t8 {"type": "出手", "actor": "0:101", "skill_id": 207532, "kind": "ultimate", "vigour": 100, "from_queue": true, "extra": null, "seq": 688, "round": 2, "turn": 8}
+- r2 t8 {"type": "气势", "unit": "0:101", "before": 100, "after": 0, "source": "出手", "seq": 692, "round": 2, "turn": 8, "giver": "0:101"}
+- r2 t8 {"type": "状态", "unit": "0:101", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 693, "round": 2, "turn": 8, "giver": "0:101"}
+- r2 t8 {"type": "灵盾", "unit": "0:101", "value": 3876840, "after": 3876840.0, "source": "插件 精灵:7532:极", "seq": 694, "round": 2, "turn": 8, "giver": "0:101"}
+- r2 t8 {"type": "状态", "unit": "0:101", "name": "待发连携", "outcome": "stacked", "by": "待发连携", "source": "插件 精灵:7532:极", "seq": 695, "round": 2, "turn": 8, "giver": "0:101"}
+- r2 t8 {"type": "状态", "unit": "0:101", "name": "回气储备", "outcome": "added", "by": "回气储备", "source": "插件 精灵:7532:极", "seq": 696, "round": 2, "turn": 8, "giver": "0:101"}
+- r2 t8 {"type": "出手结束", "actor": "0:101", "skill_id": 207532, "queues": {"0": ["0:102", "0:104", "0:107", "0:200"], "1": ["1:100", "1:101", "1:102", "1:103", "1:104", "1:206", "1:107", "1:200"]}, "seq": 702, "round": 2, "turn": 8}
+- ……（本场已截断到 82 行）
+- 机制计数：研究对象超杀出手 {"0:101": 2, "1:101": 2, "1:206": 1}；变身契约 ×4（1:101/0:101/0:101/1:101）；连携出手 ×7（1:101:206874、0:101:206874、1:103:207435、0:103:207435、0:101:206874、0:101:107532、1:101:206874）；生命补给 ×8、按生命补给回血 ×4；复生 ×7（1:103:1358793/1:100:1097424/0:100:1097424/0:103:1358793/0:206:1074564/0:101:1163052/0:104:1425302）；隐身 ×2（0:206/0:101）
+
+### 关键词/单位命中计数（三场合计）
+- {"_by_keyword": 86, "_by_unit": 153, "变身契约": 8, "回气储备": 12, "固伤提升": 4, "固伤降低": 4, "复生": 2, "待发连携": 10, "暴击率提升": 5, "灵盾": 17, "生命补给": 16, "逆克制不减伤": 4, "隐身": 4}
+
+### 不支持明细
+- （无）

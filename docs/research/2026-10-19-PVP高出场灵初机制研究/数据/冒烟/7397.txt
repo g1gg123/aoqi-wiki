@@ -1,0 +1,214 @@
+# 7397 冒烟（规格 §4.3）
+改动原因：原摘录只按 round>=1 之外的规则截断，被开战期事件占满，7397 的关键机制一条都没出现；且原探针调 `lineup.trial_input` 时没传 `handler_races`（网页端 `SimContext.handler_races()` 会传）。
+本次改动：① 传 `handler_races=set(load_handlers())`（模拟器口径）；② 摘录只收 round>=1 并滤掉阵型/星神/元魂噪声；③ 加一组白板精英（生命 10 亿）拉长战斗——7397 在镜像局里第 1 个大回合就结束、一次都没出手。
+关键词：圣盾形态、集中、生命补给、死亡复生、连携储备、灵盾、变身、形态、英雄生命、天觉、龙尊权能、克隆
+
+==============================================================================
+## 组：样本 0 + 镜像 3 场（规格口径，带处理器）：7532 继承阿瑞斯的证据
+==============================================================================
+样本：samples[0]；守阵任务 classic-zone1；英雄技 307517；通灵技 807493
+阵型代码：AQe3YwcHNbe3Awcjc1MzJhcjFhe3A3cjczOTd9fXtwMXI3NTgwYXIyYXtwMXI3NTczfX17cDNyNjk4NH17cDRyNjc3N317cDZyNzUxN317cDhyNzQ3MX1dc2N7aHtpMzA3NTE3fXB7aT…
+样本阵容：[{"slot": 0, "race": 7532, "name": "[灵初]万始归终·极", "role": "主精灵"}, {"slot": 1, "race": 7580, "name": "[灵初]断界终湮·路因加德", "role": "主精灵"}, {"slot": 3, "race": 6984, "name": "[灵初]殛灭战神·雷", "role": "主精灵"}, {"slot": 4, "race": 6777, "name": "[灵初]造物铸生·以撒", "role": "主精灵"}, {"slot": 6, "race": 7517, "name": "[灵初]擎穹凰临·诺亚", "role": "主精灵"}, {"slot": 7, "race": 7397, "name": "[灵初]辉金龙皇·阿瑞斯", "role": "契约精灵"}, {"slot": 8, "race": 7471, "name": "[灵初]日月临曦·诺雅", "role": "主精灵"}, {"slot": 1, "race": 7573, "name": "[灵初]终湮魔誓·路因加德", "role": "同格附属"}]
+右阵：mirror；场景：排位赛；场数 3、种子 1
+探针改动：见本文件头（传 handler_races、只摘 round>=1、白板可放长血）。（组 1：规格口径，样本 0 + 镜像；把 7532 也纳入关注单位看继承）
+
+## 构建警告（去重）
+- 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 代码格 1 的本体 7573 对应不上我方单位
+
+## 未建模（sources.unmodeled，只列研究对象与关联单位）
+- （研究对象与关联单位无未建模项；其他单位 0 条略）
+
+## 输入单位（插件与处理器）
+- 0:100 队0 race 7532 [灵初]万始归终·极 格0 关系null 元素27 生命3976840 天觉无 通灵False 标签[] 处理器[]
+    插件：['元魂:觉醒减伤', '精灵:7532:极', '词条:灵初被动', '子句:7532:legend:2', '继承:0:207:精灵:7397:阿瑞斯', '继承:0:207:词条:受伤降低']
+- 0:207 队0 race 7397 [灵初]辉金龙皇·阿瑞斯 格7 关系{"kind": "召唤", "owner": "0:100"} 元素25 生命3975022 天觉无 通灵False 标签[] 处理器[]
+    插件：['元素技:507517:0:207', '元魂:觉醒减伤', '精灵:7397:圣盾形态', '精灵:7397:阿瑞斯', '词条:灵初被动', '词条:受伤降低']
+- 0:101 队0 race 7580 [灵初]断界终湮·路因加德 格1 关系null 元素27 生命3758082 天觉0:201→7573 通灵False 标签['龙尊'] 处理器[]
+    插件：['星神:诛敌不息', '元魂:觉醒增伤', '词条:灵初被动', '子句:7580:legend:2', '子句:7580:legend:3']
+- 0:103 队0 race 6984 [灵初]殛灭战神·雷 格3 关系null 元素25 生命3768530 天觉无 通灵False 标签['龙尊'] 处理器['handler:6986']
+    插件：['元素技:507517:0:103', '星神:诛敌不息', '元魂:觉醒增伤', '词条:灵初被动']
+- 0:104 队0 race 6777 [灵初]造物铸生·以撒 格4 关系null 元素26 生命4041591 天觉无 通灵False 标签[] 处理器[]
+    插件：['元魂:觉醒减伤', '精灵:6777:以撒', '词条:灵初被动', '词条:免疫气势降低', '词条:受伤降低']
+- 0:106 队0 race 7517 [灵初]擎穹凰临·诺亚 格6 关系null 元素25 生命3689697 天觉无 通灵False 标签[] 处理器[]
+    插件：['元素技:507517:0:106', '星神:诛敌不息', '元魂:觉醒增伤', '词条:灵初被动', '词条:固伤提升', '子句:7517:ultimate:1', '子句:7517:legend:3']
+- 0:108 队0 race 7471 [灵初]日月临曦·诺雅 格8 关系null 元素24 生命3957629 天觉无 通灵True 标签[] 处理器[]
+    插件：['星神:诛敌不息', '元魂:觉醒减伤', '词条:灵初被动', '词条:受伤降低', '词条:星月同辉', '词条:星月异彩', '子句:7471:legend:3', '子句:7471:legend:4']
+- 1:100 队1 race 7532 [灵初]万始归终·极 格0 关系null 元素27 生命3976840 天觉无 通灵False 标签[] 处理器[]
+    插件：['元魂:觉醒减伤', '精灵:7532:极', '词条:灵初被动', '子句:7532:legend:2', '继承:1:207:精灵:7397:阿瑞斯', '继承:1:207:词条:受伤降低']
+- 1:207 队1 race 7397 [灵初]辉金龙皇·阿瑞斯 格7 关系{"kind": "召唤", "owner": "1:100"} 元素25 生命3975022 天觉无 通灵False 标签[] 处理器[]
+    插件：['元素技:507517:1:207', '元魂:觉醒减伤', '精灵:7397:圣盾形态', '精灵:7397:阿瑞斯', '词条:灵初被动', '词条:受伤降低']
+- 1:101 队1 race 7580 [灵初]断界终湮·路因加德 格1 关系null 元素27 生命3758082 天觉1:201→7573 通灵False 标签['龙尊'] 处理器[]
+    插件：['星神:诛敌不息', '元魂:觉醒增伤', '词条:灵初被动', '子句:7580:legend:2', '子句:7580:legend:3']
+- 1:103 队1 race 6984 [灵初]殛灭战神·雷 格3 关系null 元素25 生命3768530 天觉无 通灵False 标签['龙尊'] 处理器['handler:6986']
+    插件：['元素技:507517:1:103', '星神:诛敌不息', '元魂:觉醒增伤', '词条:灵初被动']
+- 1:104 队1 race 6777 [灵初]造物铸生·以撒 格4 关系null 元素26 生命4041591 天觉无 通灵False 标签[] 处理器[]
+    插件：['元魂:觉醒减伤', '精灵:6777:以撒', '词条:灵初被动', '词条:免疫气势降低', '词条:受伤降低']
+- 1:106 队1 race 7517 [灵初]擎穹凰临·诺亚 格6 关系null 元素25 生命3689697 天觉无 通灵False 标签[] 处理器[]
+    插件：['元素技:507517:1:106', '星神:诛敌不息', '元魂:觉醒增伤', '词条:灵初被动', '词条:固伤提升', '子句:7517:ultimate:1', '子句:7517:legend:3']
+- 1:108 队1 race 7471 [灵初]日月临曦·诺雅 格8 关系null 元素24 生命3957629 天觉无 通灵True 标签[] 处理器[]
+    插件：['星神:诛敌不息', '元魂:觉醒减伤', '词条:灵初被动', '词条:受伤降低', '词条:星月同辉', '词条:星月异彩', '子句:7471:legend:3', '子句:7471:legend:4']
+
+## 场次汇总
+- 胜负 [1, 2]；平均大回合 3.6667；平均存活 [1.0, 2.6667]；失败 0；不支持 18；先手方 0
+- 不支持计数：{"殛战神女：[龙尊觉醒]按极限战力选人未实现": 6, "同阵营多个超级英雄技叠加规则待验证，本次只结算一次": 6, "主人没有[龙尊权能]，天觉未召唤": 6}
+- 第 0 场：种子 1 胜方 1（全灭）大回合 5 存活 [0, 3] 不支持 6 错误 None
+- 第 1 场：种子 2 胜方 0（全灭）大回合 3 存活 [3, 0] 不支持 6 错误 None
+- 第 2 场：种子 3 胜方 1（全灭）大回合 3 存活 [0, 5] 不支持 6 错误 None
+
+## 第 0 场关键事件（round≥1；单位 0:100、0:207、1:207、1:100 + 关键词）
+- {"type": "状态", "unit": "0:100", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 184, "round": 1, "turn": 0, "giver": "0:100"}
+- {"type": "状态", "unit": "0:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 185, "round": 1, "turn": 0, "giver": "0:100"}
+- {"type": "状态", "unit": "1:100", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 187, "round": 1, "turn": 0, "giver": "1:100"}
+- {"type": "状态", "unit": "1:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 188, "round": 1, "turn": 0, "giver": "1:100"}
+- {"type": "出手", "actor": "0:100", "skill_id": 207532, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 233, "round": 1, "turn": 1}
+- {"predicted": 129528.0, "unscaled_predicted": 129528, "critical": false, "block": true, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "超杀气势加成 ×1.3", "英雄技伤害提升 ×1.2500（独立乘区）", "来源减伤乘区 ×0.9500", "英雄技受伤减少 ×0.8000（独立乘区）", "格挡倍率为近似值", "破击率加伤 167200.0", "固伤提升 800000.0", "坚固防御降低定值伤害 2000000.0"], "ran…
+- {"type": "气势", "unit": "0:100", "before": 130, "after": 0, "source": "出手", "seq": 243, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 244, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "灵盾", "unit": "0:100", "value": 3876840, "after": 3876840, "source": "插件 精灵:7532:极", "seq": 245, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 精灵:7532:极", "seq": 246, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "回气储备", "outcome": "added", "by": "回气储备", "source": "插件 精灵:7532:极", "seq": 247, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "集中·横向", "outcome": "added", "by": "集中·横向", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 252, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "灵盾", "unit": "0:100", "value": 2907630, "after": 6784470, "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 253, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 254, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态结束", "unit": "0:100", "name": "待发连携", "source": "待发连携", "seq": 255, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "出手结束", "actor": "0:100", "skill_id": 207532, "queues": {"0": ["0:101", "0:104#克隆", "0:103", "0:104", "0:201", "0:106", "0:207", "0:108", "0:103"], "1": ["1:100", "1:101", "1:104#克隆", "1:103", "1:104", "1:201", "1:106", "1:207", "1:108", "1:103"]}, "seq": 256, "round": 1, "turn": 1}
+- {"type": "气势", "unit": "0:100", "before": 0, "after": 100, "source": "回气储备", "seq": 257, "round": 1, "turn": 1, "giver": null}
+- {"type": "状态结束", "unit": "0:100", "name": "回气储备", "source": "回气储备", "seq": 258, "round": 1, "turn": 1, "giver": null}
+- {"type": "出手", "actor": "0:100", "skill_id": 207397, "kind": "ultimate", "vigour": 100, "from_queue": false, "extra": "连携", "seq": 259, "round": 1, "turn": 1}
+- {"predicted": 0, "unscaled_predicted": 0, "critical": false, "block": true, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "英雄技伤害提升 ×1.2500（独立乘区）", "来源减伤乘区 ×0.9500", "英雄技受伤减少 ×0.8000（独立乘区）", "格挡倍率为近似值", "破击率加伤 83600.0", "固伤提升 400000.0", "坚固防御降低定值伤害 2000000.0"], "range": null, "range_unscaled":…
+- {"type": "气势", "unit": "0:100", "before": 100, "after": 0, "source": "出手", "seq": 263, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态结束", "unit": "0:100", "name": "变身契约", "source": "变身契约", "seq": 267, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "出手结束", "actor": "0:100", "skill_id": 207397, "queues": {"0": ["0:101", "0:104#克隆", "0:103", "0:104", "0:201", "0:106", "0:207", "0:108", "0:103"], "1": ["1:100", "1:101", "1:104#克隆", "1:103", "1:104", "1:201", "1:106", "1:207", "1:108", "1:103"]}, "seq": 268, "round": 1, "turn": 1}
+- {"type": "出手", "actor": "1:100", "skill_id": 207532, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 271, "round": 1, "turn": 1}
+- ……（本场已截断到 24 行）
+- 〔仅关键词命中（非研究对象单位），最多 6 条〕
+- {"type": "状态", "unit": "0:104#克隆", "name": "暴击率提升", "outcome": "added", "by": "暴击率提升", "source": "插件 子句:7580:legend:2", "seq": 190, "round": 1, "turn": 0, "giver": "0:104#克隆"}
+- {"type": "状态", "unit": "1:104#克隆", "name": "暴击率提升", "outcome": "added", "by": "暴击率提升", "source": "插件 子句:7580:legend:2", "seq": 191, "round": 1, "turn": 0, "giver": "1:104#克隆"}
+- {"type": "状态", "unit": "0:101", "name": "死亡复生", "outcome": "added", "by": "死亡复生", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 249, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:101", "name": "连携储备", "outcome": "added", "by": "连携储备", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 250, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态结束", "unit": "0:201", "name": "集中·全体", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 251, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:101", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 265, "round": 1, "turn": 1, "giver": "0:100"}
+
+## 关键词/单位命中计数
+- {"_by_keyword": 7, "_by_unit": 24, "克隆": 4, "变身": 2, "死亡复生": 2, "灵盾": 2, "生命补给": 5, "连携储备": 2, "集中": 2}
+
+## 不支持明细
+- {"message": "殛战神女：[龙尊觉醒]按极限战力选人未实现", "source": "处理器 殛战神女 race6986", "round": 0}
+- {"message": "同阵营多个超级英雄技叠加规则待验证，本次只结算一次", "source": "龙尊专属技能", "round": 0}
+- {"message": "主人没有[龙尊权能]，天觉未召唤", "source": "龙尊专属技能", "round": 0}
+
+## 运行警告（engine.warnings）
+- （无）
+
+==============================================================================
+## 组：样本 0 + 白板 10 亿 3 场：7397 本体 4 次出手、圣盾形态与 3 次上限
+==============================================================================
+样本：samples[0]；守阵任务 classic-zone1；英雄技 307517；通灵技 807493
+阵型代码：AQe3YwcHNbe3Awcjc1MzJhcjFhe3A3cjczOTd9fXtwMXI3NTgwYXIyYXtwMXI3NTczfX17cDNyNjk4NH17cDRyNjc3N317cDZyNzUxN317cDhyNzQ3MX1dc2N7aHtpMzA3NTE3fXB7aT…
+样本阵容：[{"slot": 0, "race": 7532, "name": "[灵初]万始归终·极", "role": "主精灵"}, {"slot": 1, "race": 7580, "name": "[灵初]断界终湮·路因加德", "role": "主精灵"}, {"slot": 3, "race": 6984, "name": "[灵初]殛灭战神·雷", "role": "主精灵"}, {"slot": 4, "race": 6777, "name": "[灵初]造物铸生·以撒", "role": "主精灵"}, {"slot": 6, "race": 7517, "name": "[灵初]擎穹凰临·诺亚", "role": "主精灵"}, {"slot": 7, "race": 7397, "name": "[灵初]辉金龙皇·阿瑞斯", "role": "契约精灵"}, {"slot": 8, "race": 7471, "name": "[灵初]日月临曦·诺雅", "role": "主精灵"}, {"slot": 1, "race": 7573, "name": "[灵初]终湮魔誓·路因加德", "role": "同格附属"}]
+右阵：whiteboard；场景：排位赛；场数 3、种子 1
+探针改动：见本文件头（传 handler_races、只摘 round>=1、白板可放长血）。（组 2：白板 10 亿生命，逼出 7397 自己的第 1～4 次出手）
+
+## 构建警告（去重）
+- 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 代码格 1 的本体 7573 对应不上我方单位
+
+## 未建模（sources.unmodeled，只列研究对象与关联单位）
+- （研究对象与关联单位无未建模项；其他单位 0 条略）
+
+## 场次汇总
+- 胜负 [3, 0]；平均大回合 4.0；平均存活 [7.0, 0.0]；失败 0；不支持 3；先手方 0
+- 不支持计数：{"殛战神女：[龙尊觉醒]按极限战力选人未实现": 3}
+- 第 0 场：种子 1 胜方 0（全灭）大回合 4 存活 [7, 0] 不支持 1 错误 None
+- 第 1 场：种子 2 胜方 0（全灭）大回合 4 存活 [7, 0] 不支持 1 错误 None
+- 第 2 场：种子 3 胜方 0（全灭）大回合 4 存活 [7, 0] 不支持 1 错误 None
+
+## 第 0 场关键事件（round≥1；单位 0:207 + 关键词）
+- {"type": "状态", "unit": "0:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 84, "round": 1, "turn": 0, "giver": "0:100"}
+- {"type": "出手", "actor": "0:207", "skill_id": 207397, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 252, "round": 1, "turn": 9}
+- {"predicted": 6701180.0, "unscaled_predicted": 6701180, "critical": true, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "超杀气势加成 ×1.3", "英雄技伤害提升 ×1.2500（独立乘区）", "后置增伤乘区 ×1.1000", "破击率加伤 83600.0", "固伤提升 400000.0"], "range": null, "range_unscaled": null, "damage_type": "直接", "com…
+- {"type": "气势", "unit": "0:207", "before": 130, "after": 0, "source": "出手", "seq": 258, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "圣盾形态", "outcome": "added", "by": "圣盾形态", "source": "插件 精灵:7397:圣盾形态", "seq": 259, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "集中·横向", "outcome": "added", "by": "集中·横向", "source": "插件 精灵:7397:阿瑞斯", "seq": 264, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "灵盾", "unit": "0:207", "value": 2906266, "after": 2906266, "source": "插件 精灵:7397:阿瑞斯", "seq": 265, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7397:阿瑞斯", "seq": 266, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "出手结束", "actor": "0:207", "skill_id": 207397, "queues": {"0": ["0:108", "0:103"], "1": []}, "seq": 267, "round": 1, "turn": 9}
+- {"type": "状态结束", "unit": "0:207", "name": "圣盾形态", "seq": 318, "round": 1, "turn": 12, "giver": null}
+- {"type": "状态结束", "unit": "0:207", "name": "集中·横向", "seq": 319, "round": 1, "turn": 12, "giver": null}
+- {"type": "气势", "unit": "0:207", "before": 0, "after": 100, "source": "灵初被动", "seq": 331, "round": 2, "turn": 12, "giver": null}
+- {"type": "回血", "unit": "0:207", "before": 3975022, "after": 3975022, "source": "生命补给", "seq": 336, "round": 2, "turn": 12, "giver": null}
+- {"type": "回血", "unit": "0:207", "before": 3975022, "after": 3975022, "source": "生命补给", "seq": 337, "round": 2, "turn": 12, "giver": null}
+- {"type": "状态结束", "unit": "0:207", "name": "生命补给", "source": "生命补给", "seq": 338, "round": 2, "turn": 12, "giver": null}
+- {"type": "状态", "unit": "0:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 340, "round": 2, "turn": 12, "giver": "0:100"}
+- {"type": "出手", "actor": "0:207", "skill_id": 207397, "kind": "ultimate", "vigour": 100, "from_queue": true, "extra": null, "seq": 511, "round": 2, "turn": 22}
+- {"predicted": 2874980.0, "unscaled_predicted": 2874980, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "英雄技伤害提升 ×1.2500（独立乘区）", "后置增伤乘区 ×1.1000", "破击率加伤 83600.0", "固伤提升 400000.0"], "range": null, "range_unscaled": null, "damage_type": "直接", "components": {"mu…
+- {"type": "气势", "unit": "0:207", "before": 100, "after": 0, "source": "出手", "seq": 517, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "圣盾形态", "outcome": "added", "by": "圣盾形态", "source": "插件 精灵:7397:圣盾形态", "seq": 518, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "集中·横向", "outcome": "added", "by": "集中·横向", "source": "插件 精灵:7397:阿瑞斯", "seq": 523, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "灵盾", "unit": "0:207", "value": 2906266, "after": 5812532, "source": "插件 精灵:7397:阿瑞斯", "seq": 524, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7397:阿瑞斯", "seq": 525, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "出手结束", "actor": "0:207", "skill_id": 207397, "queues": {"0": ["0:108", "0:103", "0:103"], "1": []}, "seq": 526, "round": 2, "turn": 22}
+- {"type": "状态结束", "unit": "0:207", "name": "圣盾形态", "seq": 593, "round": 2, "turn": 26, "giver": null}
+- {"type": "状态结束", "unit": "0:207", "name": "集中·横向", "seq": 594, "round": 2, "turn": 26, "giver": null}
+- {"type": "气势", "unit": "0:207", "before": 0, "after": 100, "source": "灵初被动", "seq": 604, "round": 3, "turn": 26, "giver": null}
+- {"type": "回血", "unit": "0:207", "before": 3975022, "after": 3975022, "source": "生命补给", "seq": 609, "round": 3, "turn": 26, "giver": null}
+- {"type": "回血", "unit": "0:207", "before": 3975022, "after": 3975022, "source": "生命补给", "seq": 610, "round": 3, "turn": 26, "giver": null}
+- {"type": "状态结束", "unit": "0:207", "name": "生命补给", "source": "生命补给", "seq": 611, "round": 3, "turn": 26, "giver": null}
+- ……（本场已截断到 30 行）
+- 〔仅关键词命中（非研究对象单位），最多 6 条〕
+- {"type": "状态", "unit": "0:100", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 83, "round": 1, "turn": 0, "giver": "0:100"}
+- {"type": "灵盾减少", "unit": "1:104", "amount": 2000000, "after": 0, "source": "技能 207532", "seq": 102, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 108, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "灵盾", "unit": "0:100", "value": 3876840, "after": 3876840, "source": "插件 精灵:7532:极", "seq": 109, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:101", "name": "死亡复生", "outcome": "added", "by": "死亡复生", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 113, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:101", "name": "连携储备", "outcome": "added", "by": "连携储备", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 114, "round": 1, "turn": 1, "giver": "0:100"}
+
+## 第 1 场关键事件（round≥1；单位 0:207 + 关键词）
+- {"type": "状态", "unit": "0:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 84, "round": 1, "turn": 0, "giver": "0:100"}
+- {"type": "出手", "actor": "0:207", "skill_id": 207397, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 252, "round": 1, "turn": 9}
+- {"predicted": 3592390.0, "unscaled_predicted": 3592390, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "超杀气势加成 ×1.3", "英雄技伤害提升 ×1.2500（独立乘区）", "后置增伤乘区 ×1.1000", "破击率加伤 83600.0", "固伤提升 400000.0"], "range": null, "range_unscaled": null, "damage_type": "直接", "co…
+- {"type": "气势", "unit": "0:207", "before": 130, "after": 0, "source": "出手", "seq": 258, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "圣盾形态", "outcome": "added", "by": "圣盾形态", "source": "插件 精灵:7397:圣盾形态", "seq": 259, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "集中·横向", "outcome": "added", "by": "集中·横向", "source": "插件 精灵:7397:阿瑞斯", "seq": 264, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "灵盾", "unit": "0:207", "value": 2906266, "after": 2906266, "source": "插件 精灵:7397:阿瑞斯", "seq": 265, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7397:阿瑞斯", "seq": 266, "round": 1, "turn": 9, "giver": "0:207"}
+- {"type": "出手结束", "actor": "0:207", "skill_id": 207397, "queues": {"0": ["0:108", "0:103"], "1": []}, "seq": 267, "round": 1, "turn": 9}
+- {"type": "状态结束", "unit": "0:207", "name": "圣盾形态", "seq": 318, "round": 1, "turn": 12, "giver": null}
+- {"type": "状态结束", "unit": "0:207", "name": "集中·横向", "seq": 319, "round": 1, "turn": 12, "giver": null}
+- {"type": "气势", "unit": "0:207", "before": 0, "after": 100, "source": "灵初被动", "seq": 331, "round": 2, "turn": 12, "giver": null}
+- {"type": "回血", "unit": "0:207", "before": 3975022, "after": 3975022, "source": "生命补给", "seq": 336, "round": 2, "turn": 12, "giver": null}
+- {"type": "回血", "unit": "0:207", "before": 3975022, "after": 3975022, "source": "生命补给", "seq": 337, "round": 2, "turn": 12, "giver": null}
+- {"type": "状态结束", "unit": "0:207", "name": "生命补给", "source": "生命补给", "seq": 338, "round": 2, "turn": 12, "giver": null}
+- {"type": "状态", "unit": "0:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 340, "round": 2, "turn": 12, "giver": "0:100"}
+- {"type": "出手", "actor": "0:207", "skill_id": 207397, "kind": "ultimate", "vigour": 100, "from_queue": true, "extra": null, "seq": 511, "round": 2, "turn": 22}
+- {"predicted": 2874980.0, "unscaled_predicted": 2874980, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "英雄技伤害提升 ×1.2500（独立乘区）", "后置增伤乘区 ×1.1000", "破击率加伤 83600.0", "固伤提升 400000.0"], "range": null, "range_unscaled": null, "damage_type": "直接", "components": {"mu…
+- {"type": "气势", "unit": "0:207", "before": 100, "after": 0, "source": "出手", "seq": 517, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "圣盾形态", "outcome": "added", "by": "圣盾形态", "source": "插件 精灵:7397:圣盾形态", "seq": 518, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "集中·横向", "outcome": "added", "by": "集中·横向", "source": "插件 精灵:7397:阿瑞斯", "seq": 523, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "灵盾", "unit": "0:207", "value": 2906266, "after": 5812532, "source": "插件 精灵:7397:阿瑞斯", "seq": 524, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "状态", "unit": "0:207", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7397:阿瑞斯", "seq": 525, "round": 2, "turn": 22, "giver": "0:207"}
+- {"type": "出手结束", "actor": "0:207", "skill_id": 207397, "queues": {"0": ["0:108", "0:103", "0:103"], "1": []}, "seq": 526, "round": 2, "turn": 22}
+- {"type": "状态结束", "unit": "0:207", "name": "圣盾形态", "seq": 593, "round": 2, "turn": 26, "giver": null}
+- {"type": "状态结束", "unit": "0:207", "name": "集中·横向", "seq": 594, "round": 2, "turn": 26, "giver": null}
+- {"type": "气势", "unit": "0:207", "before": 0, "after": 100, "source": "灵初被动", "seq": 604, "round": 3, "turn": 26, "giver": null}
+- {"type": "回血", "unit": "0:207", "before": 3975022, "after": 3975022, "source": "生命补给", "seq": 609, "round": 3, "turn": 26, "giver": null}
+- {"type": "回血", "unit": "0:207", "before": 3975022, "after": 3975022, "source": "生命补给", "seq": 610, "round": 3, "turn": 26, "giver": null}
+- {"type": "状态结束", "unit": "0:207", "name": "生命补给", "source": "生命补给", "seq": 611, "round": 3, "turn": 26, "giver": null}
+- ……（本场已截断到 30 行）
+- 〔仅关键词命中（非研究对象单位），最多 6 条〕
+- {"type": "状态", "unit": "0:100", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 83, "round": 1, "turn": 0, "giver": "0:100"}
+- {"type": "灵盾减少", "unit": "1:104", "amount": 2000000, "after": 0, "source": "技能 207532", "seq": 102, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "变身契约", "outcome": "added", "by": "变身契约", "source": "插件 精灵:7532:极", "seq": 108, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "灵盾", "unit": "0:100", "value": 3876840, "after": 3876840, "source": "插件 精灵:7532:极", "seq": 109, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:101", "name": "死亡复生", "outcome": "added", "by": "死亡复生", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 113, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "状态", "unit": "0:101", "name": "连携储备", "outcome": "added", "by": "连携储备", "source": "插件 继承:0:207:精灵:7397:阿瑞斯", "seq": 114, "round": 1, "turn": 1, "giver": "0:100"}
+
+## 关键词/单位命中计数
+- {"_by_keyword": 140, "_by_unit": 60, "克隆": 54, "变身": 10, "圣盾形态": 8, "形态": 10, "死亡复生": 10, "灵盾": 18, "生命补给": 40, "连携储备": 24, "集中": 22}
+
+## 不支持明细
+- {"message": "殛战神女：[龙尊觉醒]按极限战力选人未实现", "source": "处理器 殛战神女 race6986", "round": 0}
+
+## 运行警告（engine.warnings）
+- （无）

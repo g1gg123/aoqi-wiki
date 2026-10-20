@@ -1,0 +1,187 @@
+# 6874 冒烟（规格 §4.3）
+
+探针：tmp/pvp_probe_6874.py；冒烟说明见机制卡 §⑤。
+
+## A 样本 0（镜像右阵；前两场 6874 在第 1～2 大回合阵亡，看首次死亡；第 3 场活得久，看连携出手）
+
+样本 0；守阵任务 classic-zone1；英雄技 307434；通灵技 807401
+阵型代码：AQe3YwcHNbe3Awcjc1ODBhcjJhe3Awcjc1NzN9fXtwMXI3NTMyYXIxYXtwNnI2ODc0fX17cDJyNzM5Nn17cDNyNzQzNH17cDRyNzM1NX17cDdyNzMxOX1dc2N7aHtpMzA3NDM0fXB7aTgwNzQwMX10…
+
+### 构建警告（去重）
+- 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 代码格 0 的本体 7573 对应不上我方单位
+
+### 未建模（sources.unmodeled，只列研究对象与关联单位）
+- （研究对象与关联单位无未建模项）
+
+### 输入单位（研究对象与关联单位）
+- 0:206 race 6874 [灵初]时朔天神·诺亚 格6 关系{"kind": "召唤", "owner": "0:101"} 生命3681880
+  - 插件：星神:诛敌不息、元魂:觉醒增伤、词条:灵初被动、子句:6874:ultimate:1、子句:6874:legend:2、子句:6874:legend:3、子句:6874:legend:4
+
+### 场次汇总
+- 胜负 [1, 2]；平均大回合 2.6667；平均存活 [2.0, 4.6667]；失败 0；不支持 0；先手方 0
+- 第 0 场：种子 1 胜方 1（全灭）大回合 2 存活 [0, 7] 不支持 0 错误 None
+- 第 1 场：种子 2 胜方 1（全灭）大回合 2 存活 [0, 7] 不支持 0 错误 None
+- 第 2 场：种子 3 胜方 0（全灭）大回合 4 存活 [6, 0] 不支持 0 错误 None
+
+### 第 0 场（种子 1）关键机制事件
+- r0 开战：效果 ×1（0:206；源 阵型加成）
+- r0 开战：固伤提升 ×1（0:206；源 插件 子句:7532:legend:2）
+- r0 开战：固伤降低 ×1（0:206；源 插件 子句:7532:legend:2）
+- r0 开战：效果 ×1（0:206；源 插件 星神:诛敌不息）
+- r0 开战：效果 ×1（0:206；源 插件 元魂:觉醒增伤）
+- r0 开战：灵初被动 ×1（0:206；源 插件 词条:灵初被动）
+- r0 开战：逆克制不减伤 ×1（0:206；源 插件 子句:6874:legend:2）
+- r0 开战：效果 ×1（0:206；源 龙尊专属技能）
+- r1 t0 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 192, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t5 {"type": "死亡", "unit": "0:206", "by": "1:206", "seq": 514, "round": 1, "turn": 5}
+- r1 t5 {"type": "复生", "unit": "0:206", "hp": 1074564, "source": "插件 子句:6874:legend:3", "seq": 515, "round": 1, "turn": 5}
+- r1 t5 {"type": "状态", "unit": "0:206", "name": "隐身", "outcome": "added", "by": "隐身", "source": "插件 子句:6874:legend:3", "seq": 516, "round": 1, "turn": 5, "giver": "0:206"}
+- r1 t5 {"type": "效果", "effect": "属性加成", "unit": "0:206", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 541, "round": 1, "turn": 5}
+- r1 t6 {"type": "状态结束", "unit": "0:206", "name": "隐身", "seq": 553, "round": 1, "turn": 6, "giver": null}
+- r2 t7 {"type": "回血", "unit": "0:206", "before": 1074564, "after": 1970034, "source": "生命补给", "seq": 643, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "状态", "unit": "0:206", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 子句:6874:legend:4", "seq": 644, "round": 2, "turn": 7, "giver": "0:206"}
+- r2 t7 {"type": "状态结束", "unit": "0:206", "name": "生命补给", "source": "生命补给", "seq": 645, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 651, "round": 2, "turn": 7, "giver": "0:101"}
+- r2 t8 {"type": "死亡", "unit": "0:206", "by": "1:100", "seq": 676, "round": 2, "turn": 8}
+- 机制计数：暴击率提升 ×0（无）；连携出手 ×7（1:101:206874、0:101:206874、1:103:207435、0:103:207435、0:101:206874、0:101:107532、1:101:206874）；回气储备 ×0；灵力枷锁 ×0；生命补给回血 ×4；复生 ×7（1:103:1358793/1:100:1097424/0:100:1097424/0:103:1358793/0:206:1074564/0:101:1163052/0:104:1425302）；隐身 ×2（0:206/0:101）；变身契约 ×4
+
+### 第 1 场（种子 2）关键机制事件
+- r0 开战：效果 ×1（0:206；源 阵型加成）
+- r0 开战：固伤提升 ×1（0:206；源 插件 子句:7532:legend:2）
+- r0 开战：固伤降低 ×1（0:206；源 插件 子句:7532:legend:2）
+- r0 开战：效果 ×1（0:206；源 插件 星神:诛敌不息）
+- r0 开战：效果 ×1（0:206；源 插件 元魂:觉醒增伤）
+- r0 开战：灵初被动 ×1（0:206；源 插件 词条:灵初被动）
+- r0 开战：逆克制不减伤 ×1（0:206；源 插件 子句:6874:legend:2）
+- r0 开战：效果 ×1（0:206；源 龙尊专属技能）
+- r1 t0 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 192, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t5 {"type": "死亡", "unit": "0:206", "by": "1:206", "seq": 513, "round": 1, "turn": 5}
+- r1 t5 {"type": "复生", "unit": "0:206", "hp": 1074564, "source": "插件 子句:6874:legend:3", "seq": 514, "round": 1, "turn": 5}
+- r1 t5 {"type": "状态", "unit": "0:206", "name": "隐身", "outcome": "added", "by": "隐身", "source": "插件 子句:6874:legend:3", "seq": 515, "round": 1, "turn": 5, "giver": "0:206"}
+- r1 t5 {"type": "效果", "effect": "属性加成", "unit": "0:206", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 540, "round": 1, "turn": 5}
+- r1 t6 {"type": "状态结束", "unit": "0:206", "name": "隐身", "seq": 552, "round": 1, "turn": 6, "giver": null}
+- r2 t7 {"type": "回血", "unit": "0:206", "before": 1074564, "after": 1970034, "source": "生命补给", "seq": 642, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "状态", "unit": "0:206", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 子句:6874:legend:4", "seq": 643, "round": 2, "turn": 7, "giver": "0:206"}
+- r2 t7 {"type": "状态结束", "unit": "0:206", "name": "生命补给", "source": "生命补给", "seq": 644, "round": 2, "turn": 7, "giver": null}
+- r2 t7 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 650, "round": 2, "turn": 7, "giver": "0:101"}
+- r2 t8 {"type": "死亡", "unit": "0:206", "by": "1:100", "seq": 675, "round": 2, "turn": 8}
+- 机制计数：暴击率提升 ×0（无）；连携出手 ×7（1:101:206874、0:101:206874、1:103:207435、0:103:207435、0:101:206874、0:101:107532、1:101:206874）；回气储备 ×0；灵力枷锁 ×0；生命补给回血 ×4；复生 ×6（1:103:1358793/1:100:1097424/0:103:1358793/0:206:1074564/0:101:1163052/0:104:1425302）；隐身 ×2（0:206/0:101）；变身契约 ×4
+
+### 第 2 场（种子 3）关键机制事件
+- r0 开战：效果 ×1（0:206；源 阵型加成）
+- r0 开战：固伤提升 ×1（0:206；源 插件 子句:7532:legend:2）
+- r0 开战：固伤降低 ×1（0:206；源 插件 子句:7532:legend:2）
+- r0 开战：效果 ×1（0:206；源 插件 星神:诛敌不息）
+- r0 开战：效果 ×1（0:206；源 插件 元魂:觉醒增伤）
+- r0 开战：灵初被动 ×1（0:206；源 插件 词条:灵初被动）
+- r0 开战：逆克制不减伤 ×1（0:206；源 插件 子句:6874:legend:2）
+- r0 开战：效果 ×1（0:206；源 龙尊专属技能）
+- r1 t0 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 192, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t5 {"type": "效果", "effect": "属性加成", "unit": "0:206", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 552, "round": 1, "turn": 5}
+- r1 t6 {"type": "出手", "actor": "0:206", "skill_id": 206874, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 557, "round": 1, "turn": 6}
+- r1 t6 {"type": "状态", "unit": "0:206", "name": "暴击率提升", "outcome": "added", "by": "暴击率提升", "source": "插件 子句:6874:ultimate:1", "seq": 558, "round": 1, "turn": 6, "giver": "0:206"}
+- r1 t6 {"type": "灵盾减少", "unit": "1:206", "amount": 2000000, "after": 0, "source": "技能 206874", "seq": 579, "round": 1, "turn": 6, "giver": "0:206"}
+- r1 t6 {"type": "灵盾减少", "unit": "1:101", "amount": 1212619.0, "after": 4034088.0, "source": "技能 206874", "seq": 583, "round": 1, "turn": 6, "giver": "0:206"}
+- r1 t6 {"type": "气势", "unit": "0:206", "before": 130, "after": 0, "source": "出手", "seq": 585, "round": 1, "turn": 6, "giver": "0:206"}
+- r1 t6 {"type": "出手结束", "actor": "0:206", "skill_id": 206874, "queues": {"0": ["0:107", "0:200"], "1": ["1:107"]}, "seq": 591, "round": 1, "turn": 6}
+- r2 t8 {"type": "气势", "unit": "0:206", "before": 0, "after": 100, "source": "灵初被动", "seq": 660, "round": 2, "turn": 8, "giver": null}
+- r2 t8 {"type": "回血", "unit": "0:206", "before": 1176306.0, "after": 2071776.0, "source": "生命补给", "seq": 672, "round": 2, "turn": 8, "giver": null}
+- r2 t8 {"type": "状态", "unit": "0:206", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 子句:6874:legend:4", "seq": 673, "round": 2, "turn": 8, "giver": "0:206"}
+- r2 t8 {"type": "状态结束", "unit": "0:206", "name": "生命补给", "source": "生命补给", "seq": 674, "round": 2, "turn": 8, "giver": null}
+- r2 t8 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 682, "round": 2, "turn": 8, "giver": "0:101"}
+- r2 t9 {"type": "状态结束", "unit": "0:206", "name": "待发连携", "source": "待发连携", "seq": 707, "round": 2, "turn": 9, "giver": "0:101"}
+- r2 t9 {"type": "出手", "actor": "0:206", "skill_id": 206874, "kind": "ultimate", "vigour": 100, "from_queue": false, "extra": "连携", "seq": 755, "round": 2, "turn": 9}
+- r2 t9 {"type": "状态", "unit": "0:206", "name": "暴击率提升", "outcome": "stacked", "by": "暴击率提升", "source": "插件 子句:6874:ultimate:1", "seq": 756, "round": 2, "turn": 9, "giver": "0:206"}
+- r2 t9 {"type": "灵盾减少", "unit": "1:102", "amount": 1258683.0, "after": 4201898.0, "source": "技能 206874", "seq": 770, "round": 2, "turn": 9, "giver": "0:206"}
+- r2 t9 {"type": "气势", "unit": "0:206", "before": 100, "after": 0, "source": "出手", "seq": 772, "round": 2, "turn": 9, "giver": "0:206"}
+- r2 t9 {"type": "出手结束", "actor": "0:206", "skill_id": 206874, "queues": {"0": ["0:102", "0:103", "0:104", "0:206", "0:107", "0:200"], "1": ["1:102", "1:104", "1:107"]}, "seq": 773, "round": 2, "turn": 9}
+- r2 t7 {"type": "死亡", "unit": "0:206", "by": "1:206", "seq": 843, "round": 2, "turn": 7}
+- r2 t7 {"type": "复生", "unit": "0:206", "hp": 1074564, "source": "插件 子句:6874:legend:3", "seq": 844, "round": 2, "turn": 7}
+- r2 t7 {"type": "状态", "unit": "0:206", "name": "隐身", "outcome": "added", "by": "隐身", "source": "插件 子句:6874:legend:3", "seq": 845, "round": 2, "turn": 7, "giver": "0:206"}
+- r2 t10 {"type": "状态结束", "unit": "0:206", "name": "隐身", "seq": 911, "round": 2, "turn": 10, "giver": null}
+- r2 t13 {"type": "效果", "effect": "属性加成", "unit": "0:206", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 938, "round": 2, "turn": 13}
+- r3 t14 {"type": "气势", "unit": "0:206", "before": 0, "after": 100, "source": "灵初被动", "seq": 959, "round": 3, "turn": 14, "giver": null}
+- r3 t14 {"type": "回血", "unit": "0:206", "before": 1074564, "after": 1970034, "source": "生命补给", "seq": 969, "round": 3, "turn": 14, "giver": null}
+- r3 t14 {"type": "状态", "unit": "0:206", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 子句:6874:legend:4", "seq": 970, "round": 3, "turn": 14, "giver": "0:206"}
+- r3 t14 {"type": "状态结束", "unit": "0:206", "name": "生命补给", "source": "生命补给", "seq": 971, "round": 3, "turn": 14, "giver": null}
+- r3 t14 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 979, "round": 3, "turn": 14, "giver": "0:101"}
+- r3 t15 {"type": "状态结束", "unit": "0:206", "name": "待发连携", "source": "待发连携", "seq": 1006, "round": 3, "turn": 15, "giver": "0:101"}
+- r3 t15 {"type": "出手", "actor": "0:206", "skill_id": 206874, "kind": "ultimate", "vigour": 100, "from_queue": false, "extra": "连携", "seq": 1045, "round": 3, "turn": 15}
+- r3 t15 {"type": "状态", "unit": "0:206", "name": "暴击率提升", "outcome": "stacked", "by": "暴击率提升", "source": "插件 子句:6874:ultimate:1", "seq": 1046, "round": 3, "turn": 15, "giver": "0:206"}
+- r3 t15 {"type": "灵盾减少", "unit": "1:102", "amount": 1708742.0, "after": 3446643.0, "source": "技能 206874", "seq": 1048, "round": 3, "turn": 15, "giver": "0:206"}
+- r3 t15 {"type": "气势", "unit": "0:206", "before": 100, "after": 0, "source": "出手", "seq": 1050, "round": 3, "turn": 15, "giver": "0:206"}
+- r3 t15 {"type": "出手结束", "actor": "0:206", "skill_id": 206874, "queues": {"0": ["0:102", "0:103", "0:104", "0:206", "0:107", "0:200"], "1": ["1:102"]}, "seq": 1051, "round": 3, "turn": 15}
+- r3 t19 {"type": "出手", "actor": "0:206", "skill_id": 106874, "kind": "normal", "vigour": 0, "from_queue": true, "extra": null, "seq": 1143, "round": 3, "turn": 19}
+- r3 t19 {"type": "灵盾减少", "unit": "1:102", "amount": 636394.0, "after": 3221234.0, "source": "技能 106874", "seq": 1146, "round": 3, "turn": 19, "giver": "0:206"}
+- r3 t19 {"type": "出手结束", "actor": "0:206", "skill_id": 106874, "queues": {"0": ["0:107", "0:200"], "1": []}, "seq": 1149, "round": 3, "turn": 19}
+- r4 t21 {"type": "气势", "unit": "0:206", "before": 0, "after": 100, "source": "灵初被动", "seq": 1188, "round": 4, "turn": 21, "giver": null}
+- r4 t21 {"type": "回血", "unit": "0:206", "before": 1970034, "after": 2865504, "source": "生命补给", "seq": 1196, "round": 4, "turn": 21, "giver": null}
+- r4 t21 {"type": "状态", "unit": "0:206", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 子句:6874:legend:4", "seq": 1197, "round": 4, "turn": 21, "giver": "0:206"}
+- r4 t21 {"type": "状态结束", "unit": "0:206", "name": "生命补给", "source": "生命补给", "seq": 1198, "round": 4, "turn": 21, "giver": null}
+- ……（本场已截断到 42 行）
+- 机制计数：暴击率提升 ×3（0:206:added/0:206:stacked/0:206:stacked）；连携出手 ×14（1:101:206874、0:101:206874、1:103:207435、0:103:207435、0:101:206874、0:206:206874、0:101:107532、1:101:207532、1:206:206874、1:101:206874、0:101:206874、0:206:206874、0:101:107532、0:101:107532）；回气储备 ×0；灵力枷锁 ×0；生命补给回血 ×10；复生 ×9（1:103:1358793/1:100:1097424/0:100:1097424/0:101:1163052/1:101:1163052/1:206:1074564/1:104:1425302/0:103:1358793/0:206:1074564）；隐身 ×4（0:101/1:101/1:206/0:206）；变身契约 ×5
+
+### 关键词命中计数（摘录场次合计）
+- {"_by_unit": 92, "固伤提升": 3, "固伤降低": 3, "复生": 3, "待发连携": 8, "暴击率提升": 3, "灵盾": 5, "生命补给": 17, "逆克制不减伤": 3, "隐身": 6}
+
+### 不支持明细
+- （无）
+
+## B 样本 0 打白板精英（生命 5 亿、攻 300 万、双防 10 万；6874 每场活到末回合但满血，看「满血回血不触发连携」与暴击率提升叠加）
+
+样本 0；守阵任务 classic-zone1；英雄技 307434；通灵技 807401
+阵型代码：AQe3YwcHNbe3Awcjc1ODBhcjJhe3Awcjc1NzN9fXtwMXI3NTMyYXIxYXtwNnI2ODc0fX17cDJyNzM5Nn17cDNyNzQzNH17cDRyNzM1NX17cDdyNzMxOX1dc2N7aHtpMzA3NDM0fXB7aTgwNzQwMX10…
+
+### 构建警告（去重）
+- 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 代码格 0 的本体 7573 对应不上我方单位
+
+### 未建模（sources.unmodeled，只列研究对象与关联单位）
+- （研究对象与关联单位无未建模项）
+
+### 输入单位（研究对象与关联单位）
+- 0:206 race 6874 [灵初]时朔天神·诺亚 格6 关系{"kind": "召唤", "owner": "0:101"} 生命3681880
+  - 插件：星神:诛敌不息、元魂:觉醒增伤、词条:灵初被动、子句:6874:ultimate:1、子句:6874:legend:2、子句:6874:legend:3、子句:6874:legend:4
+
+### 场次汇总
+- 胜负 [3, 0]；平均大回合 3.0；平均存活 [7.0, 0.0]；失败 0；不支持 0；先手方 0
+- 第 0 场：种子 1 胜方 0（全灭）大回合 3 存活 [7, 0] 不支持 0 错误 None
+- 第 1 场：种子 2 胜方 0（全灭）大回合 3 存活 [7, 0] 不支持 0 错误 None
+- 第 2 场：种子 3 胜方 0（全灭）大回合 3 存活 [7, 0] 不支持 0 错误 None
+
+### 第 0 场（种子 1）关键机制事件
+- r0 开战：效果 ×1（0:206；源 阵型加成）
+- r0 开战：固伤提升 ×1（0:206；源 插件 子句:7532:legend:2）
+- r0 开战：固伤降低 ×1（0:206；源 插件 子句:7532:legend:2）
+- r0 开战：效果 ×1（0:206；源 插件 星神:诛敌不息）
+- r0 开战：效果 ×1（0:206；源 插件 元魂:觉醒增伤）
+- r0 开战：灵初被动 ×1（0:206；源 插件 词条:灵初被动）
+- r0 开战：逆克制不减伤 ×1（0:206；源 插件 子句:6874:legend:2）
+- r0 开战：效果 ×1（0:206；源 龙尊专属技能）
+- r1 t0 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 94, "round": 1, "turn": 0, "giver": "0:101"}
+- r1 t6 {"type": "出手", "actor": "0:206", "skill_id": 206874, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 236, "round": 1, "turn": 6}
+- r1 t6 {"type": "状态", "unit": "0:206", "name": "暴击率提升", "outcome": "added", "by": "暴击率提升", "source": "插件 子句:6874:ultimate:1", "seq": 237, "round": 1, "turn": 6, "giver": "0:206"}
+- r1 t6 {"type": "气势", "unit": "0:206", "before": 130, "after": 0, "source": "出手", "seq": 241, "round": 1, "turn": 6, "giver": "0:206"}
+- r1 t6 {"type": "出手结束", "actor": "0:206", "skill_id": 206874, "queues": {"0": ["0:107", "0:200"], "1": []}, "seq": 247, "round": 1, "turn": 6}
+- r2 t8 {"type": "气势", "unit": "0:206", "before": 0, "after": 100, "source": "灵初被动", "seq": 302, "round": 2, "turn": 8, "giver": null}
+- r2 t8 {"type": "回血", "unit": "0:206", "before": 3681880, "after": 3681880, "source": "生命补给", "seq": 307, "round": 2, "turn": 8, "giver": null}
+- r2 t8 {"type": "状态结束", "unit": "0:206", "name": "生命补给", "source": "生命补给", "seq": 308, "round": 2, "turn": 8, "giver": null}
+- r2 t8 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 311, "round": 2, "turn": 8, "giver": "0:101"}
+- r2 t9 {"type": "效果", "effect": "属性加成", "unit": "0:206", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 329, "round": 2, "turn": 9}
+- r2 t15 {"type": "出手", "actor": "0:206", "skill_id": 206874, "kind": "ultimate", "vigour": 100, "from_queue": true, "extra": null, "seq": 449, "round": 2, "turn": 15}
+- r2 t15 {"type": "状态", "unit": "0:206", "name": "暴击率提升", "outcome": "stacked", "by": "暴击率提升", "source": "插件 子句:6874:ultimate:1", "seq": 450, "round": 2, "turn": 15, "giver": "0:206"}
+- r2 t15 {"type": "气势", "unit": "0:206", "before": 100, "after": 0, "source": "出手", "seq": 454, "round": 2, "turn": 15, "giver": "0:206"}
+- r2 t15 {"type": "出手结束", "actor": "0:206", "skill_id": 206874, "queues": {"0": ["0:107", "0:200"], "1": []}, "seq": 460, "round": 2, "turn": 15}
+- r3 t17 {"type": "气势", "unit": "0:206", "before": 0, "after": 100, "source": "灵初被动", "seq": 513, "round": 3, "turn": 17, "giver": null}
+- r3 t17 {"type": "回血", "unit": "0:206", "before": 3681880, "after": 3681880, "source": "生命补给", "seq": 518, "round": 3, "turn": 17, "giver": null}
+- r3 t17 {"type": "状态结束", "unit": "0:206", "name": "生命补给", "source": "生命补给", "seq": 519, "round": 3, "turn": 17, "giver": null}
+- r3 t17 {"type": "状态", "unit": "0:206", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 精灵:7532:极", "seq": 522, "round": 3, "turn": 17, "giver": "0:101"}
+- r3 t18 {"type": "效果", "effect": "属性加成", "unit": "0:206", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 543, "round": 3, "turn": 18}
+- 机制计数：暴击率提升 ×2（0:206:added/0:206:stacked）；连携出手 ×3（0:101:206874、0:103:207435、0:101:206874）；回气储备 ×0；灵力枷锁 ×0；生命补给回血 ×4；复生 ×0（无）；隐身 ×0（无）；变身契约 ×2
+
+### 关键词命中计数（摘录场次合计）
+- {"_by_unit": 28, "固伤提升": 1, "固伤降低": 1, "暴击率提升": 2, "生命补给": 7, "逆克制不减伤": 1}
+
+### 不支持明细
+- （无）

@@ -1,0 +1,239 @@
+# 7580 冒烟（规格 §4.3）
+样本：samples[0]；守阵任务 classic-zone1；英雄技 307605；通灵技 807566
+阵型代码：AQe3YwcHNbe3Awcjc2MDV9e3Axcjc1MzJhcjFhe3AycjY3OTB9fXtwM3I3NjA3fXtwNHI2OTg0fXtwNXI3NTgwYXIyYXtwNXI3NTczfX17cDZyNzU2MH1dc2N7aHtpMzA3NjA1fXB7aT…
+样本阵容：[{"slot": 0, "race": 7605, "name": "[灵初]万血之冠·薇斯佩拉", "role": "主精灵"}, {"slot": 1, "race": 7532, "name": "[灵初]万始归终·极", "role": "主精灵"}, {"slot": 2, "race": 6790, "name": "[灵初]苍芜灵王·阿瑞斯", "role": "契约精灵"}, {"slot": 3, "race": 7607, "name": "[灵初]凛冬之心·阿里阿德涅", "role": "主精灵"}, {"slot": 4, "race": 6984, "name": "[灵初]殛灭战神·雷", "role": "主精灵"}, {"slot": 5, "race": 7580, "name": "[灵初]断界终湮·路因加德", "role": "主精灵"}, {"slot": 6, "race": 7560, "name": "[灵初]创始开初·昆吾", "role": "主精灵"}, {"slot": 5, "race": 7573, "name": "[灵初]终湮魔誓·路因加德", "role": "同格附属"}]
+右阵：mirror；场景：排位赛；场数 3、种子 1
+
+## 构建警告（去重）
+- 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 代码格 5 的本体 7573 对应不上我方单位
+
+## 未建模（sources.unmodeled，只列研究对象与关联单位）
+- （研究对象与关联单位无未建模项；其他单位 8 条略）
+
+## 输入单位
+- 0:100 队0 race 7605 [灵初]万血之冠·薇斯佩拉 格0 关系null 生命12157225 天觉无 通灵False
+- 0:101 队0 race 7532 [灵初]万始归终·极 格1 关系null 生命3976840 天觉无 通灵False
+- 0:202 队0 race 6790 [灵初]苍芜灵王·阿瑞斯 格2 关系{"kind": "召唤", "owner": "0:101"} 生命12002419 天觉无 通灵False
+- 0:103 队0 race 7607 [灵初]凛冬之心·阿里阿德涅 格3 关系null 生命3597485 天觉无 通灵False
+- 0:104 队0 race 6984 [灵初]殛灭战神·雷 格4 关系null 生命3768530 天觉无 通灵False
+- 0:105 队0 race 7580 [灵初]断界终湮·路因加德 格5 关系null 生命3758082 天觉0:205→7573 通灵False
+- 0:106 队0 race 7560 [灵初]创始开初·昆吾 格6 关系null 生命4084109 天觉无 通灵True
+- 1:100 队1 race 7605 [灵初]万血之冠·薇斯佩拉 格0 关系null 生命12157225 天觉无 通灵False
+- 1:101 队1 race 7532 [灵初]万始归终·极 格1 关系null 生命3976840 天觉无 通灵False
+- 1:202 队1 race 6790 [灵初]苍芜灵王·阿瑞斯 格2 关系{"kind": "召唤", "owner": "1:101"} 生命12002419 天觉无 通灵False
+- 1:103 队1 race 7607 [灵初]凛冬之心·阿里阿德涅 格3 关系null 生命3597485 天觉无 通灵False
+- 1:104 队1 race 6984 [灵初]殛灭战神·雷 格4 关系null 生命3768530 天觉无 通灵False
+- 1:105 队1 race 7580 [灵初]断界终湮·路因加德 格5 关系null 生命3758082 天觉1:205→7573 通灵False
+- 1:106 队1 race 7560 [灵初]创始开初·昆吾 格6 关系null 生命4084109 天觉无 通灵True
+
+## 场次汇总
+- 胜负 [3, 0]；平均大回合 4.3333；平均存活 [5.0, 0.0]；失败 0；不支持 0；先手方 0
+- 第 0 场：种子 1 胜方 0（全灭）大回合 5 存活 [5, 0] 不支持 0 错误 None
+- 第 1 场：种子 2 胜方 0（全灭）大回合 4 存活 [5, 0] 不支持 0 错误 None
+- 第 2 场：种子 3 胜方 0（全灭）大回合 4 存活 [5, 0] 不支持 0 错误 None
+
+## 第 0 场关键事件（单位 0:105、1:105、0:205、1:205 + 关键词；先列里程碑）
+- {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 12, "round": 0, "turn": 0}
+- {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 13, "round": 0, "turn": 0}
+- {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 26, "round": 0, "turn": 0}
+- {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 27, "round": 0, "turn": 0}
+- {"type": "状态", "unit": "0:105", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 31, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "1:105", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 33, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "0:105", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 63, "round": 0, "turn": 0, "giver": "0:105"}
+- {"type": "状态", "unit": "0:105", "name": "终湮灵力", "outcome": "added", "by": "终湮灵力", "source": "插件 子句:7580:legend:3", "seq": 64, "round": 0, "turn": 0, "giver": "0:105"}
+- {"type": "状态", "unit": "1:105", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 99, "round": 0, "turn": 0, "giver": "1:105"}
+- {"type": "状态", "unit": "1:105", "name": "终湮灵力", "outcome": "added", "by": "终湮灵力", "source": "插件 子句:7580:legend:3", "seq": 100, "round": 0, "turn": 0, "giver": "1:105"}
+- {"type": "伴生", "unit": "0:205", "owner": "0:105", "kind": "天觉契约", "slot": 8, "race_id": 7573, "source": "龙尊专属技能", "seq": 121, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "0:205", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 125, "round": 0, "turn": 0, "giver": "0:205"}
+- {"type": "伴生", "unit": "1:205", "owner": "1:105", "kind": "天觉契约", "slot": 8, "race_id": 7573, "source": "龙尊专属技能", "seq": 129, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "1:205", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 133, "round": 0, "turn": 0, "giver": "1:205"}
+- {"type": "回血", "unit": "1:205", "before": 5306967.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 415, "round": 1, "turn": 6, "giver": "1:205"}
+- {"type": "回血", "unit": "0:205", "before": 7467362.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 432, "round": 1, "turn": 7, "giver": "0:205"}
+- {"type": "状态", "unit": "0:105", "name": "龙形态", "outcome": "added", "by": "龙形态", "source": "龙尊专属技能", "seq": 438, "round": 2, "turn": 7, "giver": null}
+- {"type": "变身", "unit": "0:105", "race_id": 7581, "normal": 107581, "ultimate": 207581, "source": "龙尊专属技能", "seq": 439, "round": 2, "turn": 7, "giver": null}
+- {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "龙尊专属技能", "seq": 440, "round": 2, "turn": 7, "giver": null}
+- {"type": "状态", "unit": "0:105", "name": "抢占先机", "outcome": "added", "by": "抢占先机", "source": "龙尊专属技能", "seq": 441, "round": 2, "turn": 7, "giver": null}
+- {"type": "回血", "unit": "0:205", "before": 8129272, "after": 8129272, "source": "龙尊专属技能", "seq": 442, "round": 2, "turn": 7, "giver": null}
+- {"type": "回血", "unit": "1:205", "before": 5855495.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 523, "round": 2, "turn": 7, "giver": "1:205"}
+- {"type": "回血", "unit": "0:205", "before": 440449.0, "after": 4405085.0, "source": "插件 子句:7573:ultimate:1", "seq": 747, "round": 2, "turn": 15, "giver": "0:205"}
+- {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "龙尊专属技能", "seq": 753, "round": 3, "turn": 15, "giver": null}
+- {"type": "状态", "unit": "0:105", "name": "抢占先机", "outcome": "added", "by": "抢占先机", "source": "龙尊专属技能", "seq": 754, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "0:205", "before": 4405085.0, "after": 8129272, "source": "龙尊专属技能", "seq": 755, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "生命补给", "seq": 771, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "1:205", "before": 3055802.0, "after": 4055802.0, "source": "生命补给", "seq": 773, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "1:205", "before": 1787953.0, "after": 5752589.0, "source": "插件 子句:7573:ultimate:1", "seq": 861, "round": 3, "turn": 15, "giver": "1:205"}
+- {"type": "回血", "unit": "0:205", "before": 4455557.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 911, "round": 3, "turn": 22, "giver": "0:205"}
+- ……（本场命中 313 条，按优先级摘 30 条）
+
+## 第 1 场关键事件（单位 0:105、1:105、0:205、1:205 + 关键词；先列里程碑）
+- {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 12, "round": 0, "turn": 0}
+- {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 13, "round": 0, "turn": 0}
+- {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 26, "round": 0, "turn": 0}
+- {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 27, "round": 0, "turn": 0}
+- {"type": "状态", "unit": "0:105", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 31, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "1:105", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 33, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "0:105", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 63, "round": 0, "turn": 0, "giver": "0:105"}
+- {"type": "状态", "unit": "0:105", "name": "终湮灵力", "outcome": "added", "by": "终湮灵力", "source": "插件 子句:7580:legend:3", "seq": 64, "round": 0, "turn": 0, "giver": "0:105"}
+- {"type": "状态", "unit": "1:105", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 99, "round": 0, "turn": 0, "giver": "1:105"}
+- {"type": "状态", "unit": "1:105", "name": "终湮灵力", "outcome": "added", "by": "终湮灵力", "source": "插件 子句:7580:legend:3", "seq": 100, "round": 0, "turn": 0, "giver": "1:105"}
+- {"type": "伴生", "unit": "0:205", "owner": "0:105", "kind": "天觉契约", "slot": 8, "race_id": 7573, "source": "龙尊专属技能", "seq": 121, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "0:205", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 125, "round": 0, "turn": 0, "giver": "0:205"}
+- {"type": "伴生", "unit": "1:205", "owner": "1:105", "kind": "天觉契约", "slot": 8, "race_id": 7573, "source": "龙尊专属技能", "seq": 129, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "1:205", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 133, "round": 0, "turn": 0, "giver": "1:205"}
+- {"type": "回血", "unit": "1:205", "before": 5230339.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 415, "round": 1, "turn": 6, "giver": "1:205"}
+- {"type": "回血", "unit": "0:205", "before": 7467362.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 432, "round": 1, "turn": 7, "giver": "0:205"}
+- {"type": "状态", "unit": "0:105", "name": "龙形态", "outcome": "added", "by": "龙形态", "source": "龙尊专属技能", "seq": 438, "round": 2, "turn": 7, "giver": null}
+- {"type": "变身", "unit": "0:105", "race_id": 7581, "normal": 107581, "ultimate": 207581, "source": "龙尊专属技能", "seq": 439, "round": 2, "turn": 7, "giver": null}
+- {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "龙尊专属技能", "seq": 440, "round": 2, "turn": 7, "giver": null}
+- {"type": "状态", "unit": "0:105", "name": "抢占先机", "outcome": "added", "by": "抢占先机", "source": "龙尊专属技能", "seq": 441, "round": 2, "turn": 7, "giver": null}
+- {"type": "回血", "unit": "0:205", "before": 8129272, "after": 8129272, "source": "龙尊专属技能", "seq": 442, "round": 2, "turn": 7, "giver": null}
+- {"type": "回血", "unit": "1:205", "before": 5949813.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 523, "round": 2, "turn": 7, "giver": "1:205"}
+- {"type": "回血", "unit": "0:205", "before": 399426.0, "after": 4364062.0, "source": "插件 子句:7573:ultimate:1", "seq": 747, "round": 2, "turn": 15, "giver": "0:205"}
+- {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "龙尊专属技能", "seq": 753, "round": 3, "turn": 15, "giver": null}
+- {"type": "状态", "unit": "0:105", "name": "抢占先机", "outcome": "added", "by": "抢占先机", "source": "龙尊专属技能", "seq": 754, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "0:205", "before": 4364062.0, "after": 8129272, "source": "龙尊专属技能", "seq": 755, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "生命补给", "seq": 771, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "1:205", "before": 3166436.0, "after": 4166436.0, "source": "生命补给", "seq": 773, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "1:205", "before": 2018891.0, "after": 5983527.0, "source": "插件 子句:7573:ultimate:1", "seq": 861, "round": 3, "turn": 15, "giver": "1:205"}
+- {"type": "回血", "unit": "0:205", "before": 4695580.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 911, "round": 3, "turn": 22, "giver": "0:205"}
+- ……（本场命中 299 条，按优先级摘 30 条）
+
+## 第 2 场关键事件（单位 0:105、1:105、0:205、1:205 + 关键词；先列里程碑）
+- {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 12, "round": 0, "turn": 0}
+- {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 13, "round": 0, "turn": 0}
+- {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 26, "round": 0, "turn": 0}
+- {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 27, "round": 0, "turn": 0}
+- {"type": "状态", "unit": "0:105", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 31, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "1:105", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 33, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "0:105", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 63, "round": 0, "turn": 0, "giver": "0:105"}
+- {"type": "状态", "unit": "0:105", "name": "终湮灵力", "outcome": "added", "by": "终湮灵力", "source": "插件 子句:7580:legend:3", "seq": 64, "round": 0, "turn": 0, "giver": "0:105"}
+- {"type": "状态", "unit": "1:105", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 99, "round": 0, "turn": 0, "giver": "1:105"}
+- {"type": "状态", "unit": "1:105", "name": "终湮灵力", "outcome": "added", "by": "终湮灵力", "source": "插件 子句:7580:legend:3", "seq": 100, "round": 0, "turn": 0, "giver": "1:105"}
+- {"type": "伴生", "unit": "0:205", "owner": "0:105", "kind": "天觉契约", "slot": 8, "race_id": 7573, "source": "龙尊专属技能", "seq": 121, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "0:205", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 125, "round": 0, "turn": 0, "giver": "0:205"}
+- {"type": "伴生", "unit": "1:205", "owner": "1:105", "kind": "天觉契约", "slot": 8, "race_id": 7573, "source": "龙尊专属技能", "seq": 129, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "1:205", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 133, "round": 0, "turn": 0, "giver": "1:205"}
+- {"type": "回血", "unit": "1:205", "before": 5305772.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 415, "round": 1, "turn": 6, "giver": "1:205"}
+- {"type": "回血", "unit": "0:205", "before": 7467362.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 432, "round": 1, "turn": 7, "giver": "0:205"}
+- {"type": "状态", "unit": "0:105", "name": "龙形态", "outcome": "added", "by": "龙形态", "source": "龙尊专属技能", "seq": 438, "round": 2, "turn": 7, "giver": null}
+- {"type": "变身", "unit": "0:105", "race_id": 7581, "normal": 107581, "ultimate": 207581, "source": "龙尊专属技能", "seq": 439, "round": 2, "turn": 7, "giver": null}
+- {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "龙尊专属技能", "seq": 440, "round": 2, "turn": 7, "giver": null}
+- {"type": "状态", "unit": "0:105", "name": "抢占先机", "outcome": "added", "by": "抢占先机", "source": "龙尊专属技能", "seq": 441, "round": 2, "turn": 7, "giver": null}
+- {"type": "回血", "unit": "0:205", "before": 8129272, "after": 8129272, "source": "龙尊专属技能", "seq": 442, "round": 2, "turn": 7, "giver": null}
+- {"type": "回血", "unit": "1:205", "before": 5852015.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 523, "round": 2, "turn": 7, "giver": "1:205"}
+- {"type": "回血", "unit": "0:205", "before": 439392.0, "after": 4404028.0, "source": "插件 子句:7573:ultimate:1", "seq": 747, "round": 2, "turn": 15, "giver": "0:205"}
+- {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "龙尊专属技能", "seq": 753, "round": 3, "turn": 15, "giver": null}
+- {"type": "状态", "unit": "0:105", "name": "抢占先机", "outcome": "added", "by": "抢占先机", "source": "龙尊专属技能", "seq": 754, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "0:205", "before": 4404028.0, "after": 8129272, "source": "龙尊专属技能", "seq": 755, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "生命补给", "seq": 771, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "1:205", "before": 3177625.0, "after": 4177625.0, "source": "生命补给", "seq": 773, "round": 3, "turn": 15, "giver": null}
+- {"type": "回血", "unit": "1:205", "before": 2084966.0, "after": 6049602.0, "source": "插件 子句:7573:ultimate:1", "seq": 861, "round": 3, "turn": 15, "giver": "1:205"}
+- {"type": "回血", "unit": "0:205", "before": 4405520.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 911, "round": 3, "turn": 22, "giver": "0:205"}
+- ……（本场命中 299 条，按优先级摘 30 条）
+
+## 关键词/单位命中计数
+- {"_by_keyword": 280, "_by_unit": 771, "变身": 33, "天觉": 6, "天觉契约": 6, "契约": 36, "抢占先机": 24, "灵初": 136, "灵初被动": 136, "终湮灵力": 66, "龙尊权能": 12, "龙尊觉醒": 12, "龙形态": 3}
+
+## 不支持明细
+- （无）
+
+## 补充：7580/7573 定向事件追踪（样本 0、右阵镜像、1 场、种子 1）
+关注单位：0:105、0:205、1:105、1:205
+
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 12, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 13, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 26, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 27, "round": 0, "turn": 0}
+- R0 T0 {"type": "状态", "unit": "0:105", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 31, "round": 0, "turn": 0, "giver": null}
+- R0 T0 {"type": "状态", "unit": "1:105", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 33, "round": 0, "turn": 0, "giver": null}
+- R0 T0 {"type": "状态", "unit": "0:105", "name": "全伤提升", "outcome": "added", "by": "全伤提升", "source": "插件 子句:7607:legend:2", "seq": 55, "round": 0, "turn": 0, "giver": "0:103"}
+- R0 T0 {"type": "效果", "effect": "随机增伤", "unit": "0:105", "min": 0.08, "max": 0.2, "source": "插件 星神:诛敌不息", "seq": 61, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "伤害提升", "value": 0.05, "mode": "flat", "source": "插件 元魂:觉醒增伤", "zone": "元魂觉醒", "seq": 62, "round": 0, "turn": 0}
+- R0 T0 {"type": "状态", "unit": "0:105", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 63, "round": 0, "turn": 0, "giver": "0:105"}
+- R0 T0 {"type": "状态", "unit": "0:105", "name": "终湮灵力", "outcome": "added", "by": "终湮灵力", "source": "插件 子句:7580:legend:3", "seq": 64, "round": 0, "turn": 0, "giver": "0:105"}
+- R0 T0 {"type": "状态", "unit": "0:105", "name": "全伤提升", "outcome": "added", "by": "全伤提升", "source": "插件 子句:7580:legend:3", "seq": 65, "round": 0, "turn": 0, "giver": "0:105"}
+- R0 T0 {"type": "状态", "unit": "1:105", "name": "全伤提升", "outcome": "added", "by": "全伤提升", "source": "插件 子句:7607:legend:2", "seq": 91, "round": 0, "turn": 0, "giver": "1:103"}
+- R0 T0 {"type": "效果", "effect": "随机增伤", "unit": "1:105", "min": 0.08, "max": 0.2, "source": "插件 星神:诛敌不息", "seq": 97, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "伤害提升", "value": 0.05, "mode": "flat", "source": "插件 元魂:觉醒增伤", "zone": "元魂觉醒", "seq": 98, "round": 0, "turn": 0}
+- R0 T0 {"type": "状态", "unit": "1:105", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 99, "round": 0, "turn": 0, "giver": "1:105"}
+- R0 T0 {"type": "状态", "unit": "1:105", "name": "终湮灵力", "outcome": "added", "by": "终湮灵力", "source": "插件 子句:7580:legend:3", "seq": 100, "round": 0, "turn": 0, "giver": "1:105"}
+- R0 T0 {"type": "状态", "unit": "1:105", "name": "全伤提升", "outcome": "added", "by": "全伤提升", "source": "插件 子句:7580:legend:3", "seq": 101, "round": 0, "turn": 0, "giver": "1:105"}
+- R0 T0 {"type": "效果", "effect": "属性变化", "unit": "1:105", "from": "27", "to": "23", "source": "排位赛守阵规则 id 23", "seq": 118, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "0:205", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 119, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "0:205", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 120, "round": 0, "turn": 0}
+- R0 T0 {"type": "伴生", "unit": "0:205", "owner": "0:105", "kind": "天觉契约", "slot": 8, "race_id": 7573, "source": "龙尊专属技能", "seq": 121, "round": 0, "turn": 0, "giver": null}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "0:205", "key": "受伤减少", "value": 0.05, "mode": "flat", "source": "插件 元魂:觉醒减伤", "zone": "元魂觉醒", "seq": 122, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "生命上限提升", "unit": "0:205", "rate": 1.0, "before": [4064636, 4064636], "after": [8129272, 8129272], "source": "插件 精灵:7573:路因加德", "seq": 123, "round": 0, "turn": 0}
+- R0 T0 {"type": "状态", "unit": "0:205", "name": "集中·全体", "outcome": "added", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 124, "round": 0, "turn": 0, "giver": "0:205"}
+- R0 T0 {"type": "状态", "unit": "0:205", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 125, "round": 0, "turn": 0, "giver": "0:205"}
+- R0 T0 {"type": "状态", "unit": "0:205", "name": "坚固防御", "outcome": "added", "by": "坚固防御", "source": "插件 词条:坚固防御", "seq": 126, "round": 0, "turn": 0, "giver": "0:205"}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "1:205", "key": "命中率", "value": 0.2, "mode": "flat", "source": "阵型加成", "seq": 127, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "1:205", "key": "抵抗之力", "value": 20, "mode": "flat", "source": "阵型加成", "seq": 128, "round": 0, "turn": 0}
+- R0 T0 {"type": "伴生", "unit": "1:205", "owner": "1:105", "kind": "天觉契约", "slot": 8, "race_id": 7573, "source": "龙尊专属技能", "seq": 129, "round": 0, "turn": 0, "giver": null}
+- R0 T0 {"type": "效果", "effect": "属性加成", "unit": "1:205", "key": "受伤减少", "value": 0.05, "mode": "flat", "source": "插件 元魂:觉醒减伤", "zone": "元魂觉醒", "seq": 130, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "生命上限提升", "unit": "1:205", "rate": 1.0, "before": [4064636, 4064636], "after": [8129272, 8129272], "source": "插件 精灵:7573:路因加德", "seq": 131, "round": 0, "turn": 0}
+- R0 T0 {"type": "状态", "unit": "1:205", "name": "集中·全体", "outcome": "added", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 132, "round": 0, "turn": 0, "giver": "1:205"}
+- R0 T0 {"type": "状态", "unit": "1:205", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 133, "round": 0, "turn": 0, "giver": "1:205"}
+- R0 T0 {"type": "状态", "unit": "1:205", "name": "坚固防御", "outcome": "added", "by": "坚固防御", "source": "插件 词条:坚固防御", "seq": 134, "round": 0, "turn": 0, "giver": "1:205"}
+- R0 T0 {"type": "效果", "effect": "英雄生命定值", "unit": "0:105", "value": 100000, "source": "龙尊专属技能", "seq": 140, "round": 0, "turn": 0}
+- R0 T0 {"type": "效果", "effect": "英雄生命定值", "unit": "1:105", "value": 100000, "source": "龙尊专属技能", "seq": 147, "round": 0, "turn": 0}
+- R1 T0 {"type": "大回合开始", "seq": 165, "round": 1, "turn": 0}
+- R1 T0 {"type": "状态", "unit": "0:105", "name": "暴击率提升", "outcome": "added", "by": "暴击率提升", "source": "插件 子句:7580:legend:2", "seq": 168, "round": 1, "turn": 0, "giver": "0:105"}
+- R1 T0 {"type": "状态", "unit": "1:105", "name": "暴击率提升", "outcome": "added", "by": "暴击率提升", "source": "插件 子句:7580:legend:2", "seq": 171, "round": 1, "turn": 0, "giver": "1:105"}
+- R1 T1 {"type": "状态", "unit": "1:105", "name": "战意激增", "outcome": "added", "by": "战意激增", "source": "排位赛守阵规则 id 22", "seq": 201, "round": 1, "turn": 1, "giver": null}
+- R1 T1 {"type": "状态", "unit": "1:205", "name": "战意激增", "outcome": "added", "by": "战意激增", "source": "排位赛守阵规则 id 22", "seq": 203, "round": 1, "turn": 1, "giver": null}
+- R1 T4 {"type": "状态", "unit": "1:105", "name": "战意激增", "outcome": "added", "by": "战意激增", "source": "排位赛守阵规则 id 22", "seq": 325, "round": 1, "turn": 4, "giver": null}
+- R1 T4 {"type": "状态", "unit": "1:205", "name": "战意激增", "outcome": "added", "by": "战意激增", "source": "排位赛守阵规则 id 22", "seq": 326, "round": 1, "turn": 4, "giver": null}
+- R1 T5 {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 371, "round": 1, "turn": 5}
+- R1 T5 {"type": "效果", "effect": "属性加成", "unit": "1:105", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 373, "round": 1, "turn": 5}
+- R1 T6 {"type": "回血", "unit": "1:205", "before": 5306967.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 415, "round": 1, "turn": 6, "giver": "1:205"}
+- R1 T6 {"type": "状态", "unit": "1:205", "name": "集中·全体", "outcome": "added", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 416, "round": 1, "turn": 6, "giver": "1:205"}
+- R1 T6 {"type": "状态", "unit": "1:205", "name": "战意激增", "outcome": "added", "by": "战意激增", "source": "排位赛守阵规则 id 22", "seq": 423, "round": 1, "turn": 6, "giver": null}
+- R1 T7 {"type": "回血", "unit": "0:205", "before": 7467362.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 432, "round": 1, "turn": 7, "giver": "0:205"}
+- R1 T7 {"type": "状态", "unit": "0:205", "name": "集中·全体", "outcome": "added", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 433, "round": 1, "turn": 7, "giver": "0:205"}
+- R2 T7 {"type": "大回合开始", "seq": 437, "round": 2, "turn": 7}
+- R2 T7 {"type": "状态", "unit": "0:105", "name": "龙形态", "outcome": "added", "by": "龙形态", "source": "龙尊专属技能", "seq": 438, "round": 2, "turn": 7, "giver": null}
+- R2 T7 {"type": "变身", "unit": "0:105", "race_id": 7581, "normal": 107581, "ultimate": 207581, "source": "龙尊专属技能", "seq": 439, "round": 2, "turn": 7, "giver": null}
+- R2 T7 {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "龙尊专属技能", "seq": 440, "round": 2, "turn": 7, "giver": null}
+- R2 T7 {"type": "状态", "unit": "0:105", "name": "抢占先机", "outcome": "added", "by": "抢占先机", "source": "龙尊专属技能", "seq": 441, "round": 2, "turn": 7, "giver": null}
+- R2 T7 {"type": "回血", "unit": "0:205", "before": 8129272, "after": 8129272, "source": "龙尊专属技能", "seq": 442, "round": 2, "turn": 7, "giver": null}
+- R2 T7 {"type": "状态", "unit": "0:105", "name": "暴击率提升", "outcome": "stacked", "by": "暴击率提升", "source": "插件 子句:7580:legend:2", "seq": 470, "round": 2, "turn": 7, "giver": "0:105"}
+- R2 T7 {"type": "效果", "effect": "额外回合", "unit": "0:105", "team": 0, "when": "大回合开始", "source": "抢占先机", "seq": 476, "round": 2, "turn": 7}
+- R2 T8 {"type": "状态", "unit": "1:205", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 词条:苍芜灵力", "seq": 488, "round": 2, "turn": 8, "giver": "1:202"}
+- R2 T8 {"type": "状态", "unit": "1:205", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 词条:苍芜灵力", "seq": 489, "round": 2, "turn": 8, "giver": "1:202"}
+- R2 T7 {"type": "回血", "unit": "1:205", "before": 5855495.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 523, "round": 2, "turn": 7, "giver": "1:205"}
+- R2 T7 {"type": "状态", "unit": "1:205", "name": "集中·全体", "outcome": "added", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 524, "round": 2, "turn": 7, "giver": "1:205"}
+- R2 T7 {"type": "状态", "unit": "1:205", "name": "战意激增", "outcome": "added", "by": "战意激增", "source": "排位赛守阵规则 id 22", "seq": 528, "round": 2, "turn": 7, "giver": null}
+- R2 T9 {"type": "状态", "unit": "0:105", "name": "待发连携", "outcome": "added", "by": "待发连携", "source": "插件 词条:苍芜灵力", "seq": 599, "round": 2, "turn": 9, "giver": "0:202"}
+- R2 T9 {"type": "状态", "unit": "0:105", "name": "生命补给", "outcome": "added", "by": "生命补给", "source": "插件 词条:苍芜灵力", "seq": 600, "round": 2, "turn": 9, "giver": "0:202"}
+- R2 T11 {"type": "效果", "effect": "属性加成", "unit": "0:105", "key": "暴击率", "value": 0.2, "mode": "flat", "source": "暴击率阈值", "seq": 639, "round": 2, "turn": 11}
+- R2 T10 {"type": "状态", "unit": "1:205", "name": "战意激增", "outcome": "added", "by": "战意激增", "source": "排位赛守阵规则 id 22", "seq": 660, "round": 2, "turn": 10, "giver": null}
+- R2 T12 {"type": "状态", "unit": "1:205", "name": "战意激增", "outcome": "added", "by": "战意激增", "source": "排位赛守阵规则 id 22", "seq": 721, "round": 2, "turn": 12, "giver": null}
+- R2 T15 {"type": "回血", "unit": "0:205", "before": 440449.0, "after": 4405085.0, "source": "插件 子句:7573:ultimate:1", "seq": 747, "round": 2, "turn": 15, "giver": "0:205"}
+- R2 T15 {"type": "状态", "unit": "0:205", "name": "集中·全体", "outcome": "added", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 748, "round": 2, "turn": 15, "giver": "0:205"}
+- R3 T15 {"type": "大回合开始", "seq": 752, "round": 3, "turn": 15}
+- R3 T15 {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "龙尊专属技能", "seq": 753, "round": 3, "turn": 15, "giver": null}
+- R3 T15 {"type": "状态", "unit": "0:105", "name": "抢占先机", "outcome": "added", "by": "抢占先机", "source": "龙尊专属技能", "seq": 754, "round": 3, "turn": 15, "giver": null}
+- R3 T15 {"type": "回血", "unit": "0:205", "before": 4405085.0, "after": 8129272, "source": "龙尊专属技能", "seq": 755, "round": 3, "turn": 15, "giver": null}
+- R3 T15 {"type": "状态", "unit": "0:205", "name": "集中·全体", "outcome": "stacked", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 756, "round": 3, "turn": 15, "giver": "0:205"}
+- R3 T15 {"type": "回血", "unit": "0:105", "before": 3758082, "after": 3758082, "source": "生命补给", "seq": 771, "round": 3, "turn": 15, "giver": null}
+- R3 T15 {"type": "回血", "unit": "1:205", "before": 3055802.0, "after": 4055802.0, "source": "生命补给", "seq": 773, "round": 3, "turn": 15, "giver": null}
+- R3 T15 {"type": "状态", "unit": "1:205", "name": "集中·全体", "outcome": "added", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 774, "round": 3, "turn": 15, "giver": "1:205"}
+- R3 T15 {"type": "状态", "unit": "0:105", "name": "暴击率提升", "outcome": "stacked", "by": "暴击率提升", "source": "插件 子句:7580:legend:2", "seq": 778, "round": 3, "turn": 15, "giver": "0:105"}
+- R3 T15 {"type": "效果", "effect": "额外回合", "unit": "0:105", "team": 0, "when": "大回合开始", "source": "抢占先机", "seq": 780, "round": 3, "turn": 15}
+- R3 T14 {"type": "状态", "unit": "0:205", "name": "灵力迷惑", "outcome": "added", "by": "灵力迷惑", "source": "插件 子句:7607:ultimate:1", "seq": 824, "round": 3, "turn": 14, "giver": "1:103"}
+- R3 T15 {"type": "回血", "unit": "1:205", "before": 1787953.0, "after": 5752589.0, "source": "插件 子句:7573:ultimate:1", "seq": 861, "round": 3, "turn": 15, "giver": "1:205"}
+- R3 T15 {"type": "状态", "unit": "1:205", "name": "集中·全体", "outcome": "added", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 862, "round": 3, "turn": 15, "giver": "1:205"}
+- R3 T15 {"type": "状态", "unit": "1:205", "name": "战意激增", "outcome": "added", "by": "战意激增", "source": "排位赛守阵规则 id 22", "seq": 864, "round": 3, "turn": 15, "giver": null}
+- R3 T22 {"type": "回血", "unit": "0:205", "before": 4455557.0, "after": 8129272, "source": "插件 子句:7573:ultimate:1", "seq": 911, "round": 3, "turn": 22, "giver": "0:205"}
+- R3 T22 {"type": "状态", "unit": "0:205", "name": "集中·全体", "outcome": "added", "by": "集中·全体", "source": "插件 精灵:7573:路因加德", "seq": 912, "round": 3, "turn": 22, "giver": "0:205"}
+- R4 T22 {"type": "大回合开始", "seq": 916, "round": 4, "turn": 22}
+- R4 T17 {"type": "状态", "unit": "0:205", "name": "灵力迷惑", "outcome": "added", "by": "灵力迷惑", "source": "插件 子句:7607:ultimate:1", "seq": 967, "round": 4, "turn": 17, "giver": "1:103"}
+- R5 T28 {"type": "大回合开始", "seq": 1018, "round": 5, "turn": 28}
+
+## 结束快照（关注单位）
+- 0:105 hp=3758082/3758082 alive=True
+- 0:205 hp=6031261.0/8129272 alive=True
+- 1:105 hp=0/3758082 alive=False
+- 1:205 hp=0/8129272 alive=False

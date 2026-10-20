@@ -1,0 +1,289 @@
+# 7545 [灵初]圣意解神·赤 冒烟（规格 §4.3）
+- 样本来源：数据/pvp-appearance.json 的 samples（真实排位/竞技场守阵阵型代码）；场景用 presets/排位赛.json（scene.pvp 为真，守阵规则 id 20/22/23 挂在防守方）
+- 组阵：aoqi_sim.lineup.trial_input（双方模板 5）+ aoqi_sim.batch.run_batch
+- 右阵镜像 = 同一份阵型代码再建一支；白板 = raceId 166645
+- 摘录只保留研究单位（7545 与其关联单位）与关键词命中；开战属性流水、阵型加成、星神/元魂面板插件行已滤掉（命中计数仍按原始日志统计）
+- 运行：python tmp\pvp_probe_7545.py
+
+## 运行 1：规格默认：samples[0]，右阵镜像，3 场种子 1
+- 样本 samples[0]；右阵 mirror；场数 3、种子 1
+
+## 构建警告（原始 3 条）
+- 1) 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 2) 代码格 1 的本体 7573 对应不上我方单位
+- 3) 代码格 1 的本体 7573 对应不上我方单位
+去重后 2 条。
+
+## 未建模（sources.unmodeled：研究对象 race 7545 与其关联单位）
+- （无）
+
+## 输入单位
+- 0:100 队0 race 7545 [灵初]圣意解神·赤 格0 关系null 生命3665869 天觉无
+- 0:101 队0 race 7580 [灵初]断界终湮·路因加德 格1 关系null 生命3758082 天觉0:201→7573
+- 0:102 队0 race 6641 [灵初]命尽葬神·我自不动 格2 关系null 生命3638283 天觉无
+- 0:108 队0 race 7532 [灵初]万始归终·极 格8 关系null 生命3976840 天觉无
+- 0:207 队0 race 6874 [灵初]时朔天神·诺亚 格7 关系{"kind": "召唤", "owner": "0:108"} 生命3681880 天觉无
+- 1:100 队1 race 7545 [灵初]圣意解神·赤 格0 关系null 生命3665869 天觉无
+- 1:101 队1 race 7580 [灵初]断界终湮·路因加德 格1 关系null 生命3758082 天觉1:201→7573
+- 1:102 队1 race 6641 [灵初]命尽葬神·我自不动 格2 关系null 生命3638283 天觉无
+- 1:108 队1 race 7532 [灵初]万始归终·极 格8 关系null 生命3976840 天觉无
+- 1:207 队1 race 6874 [灵初]时朔天神·诺亚 格7 关系{"kind": "召唤", "owner": "1:108"} 生命3681880 天觉无
+
+## 场次汇总
+- 胜负 [3, 0]；平均大回合 2.0；平均存活 [4.0, 0.0]；失败 0；不支持 0；先手方 0
+- 第 0 场：种子 1 胜方 0（全灭）大回合 2 存活 [4, 0] 不支持 0 错误 None
+- 第 1 场：种子 2 胜方 0（全灭）大回合 2 存活 [4, 0] 不支持 0 错误 None
+- 第 2 场：种子 3 胜方 0（全灭）大回合 2 存活 [4, 0] 不支持 0 错误 None
+
+## 第 0 场关键机制命中（研究单位 0:100、1:100）
+| 关键词 | 命中次数 | 首次出现（大回合/回合号/seq） |
+|---|---|---|
+| 精灵:7545:解神 | 19 | 0 大回合 / 回合 0 / seq 28 |
+| 解神灵力 | 2 | 1 大回合 / 回合 1 / seq 133 |
+| 解神印记 | 2 | 0 大回合 / 回合 0 / seq 30 |
+| 解神掌控 | 2 | 0 大回合 / 回合 0 / seq 29 |
+| 二段连击 | 15 | 1 大回合 / 回合 1 / seq 140 |
+| 死亡复生 | 12 | 0 大回合 / 回合 0 / seq 32 |
+| 复生 | 14 | 0 大回合 / 回合 0 / seq 32 |
+| 隐身 | 6 | 0 大回合 / 回合 0 / seq 28 |
+| 龙尊权能 | 4 | 0 大回合 / 回合 0 / seq 22 |
+
+未命中（本场日志里一次都没有出现）：灵力迷惑
+
+### 关键事件摘录
+- （「龙尊权能」开战流水已略，只留首条）
+- {"type": "状态", "unit": "0:100", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 22, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "0:100", "name": "隐身", "outcome": "added", "by": "隐身", "source": "插件 精灵:7545:解神", "seq": 28, "round": 0, "turn": 0, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "解神掌控", "outcome": "added", "by": "解神掌控", "source": "插件 精灵:7545:解神", "seq": 29, "round": 0, "turn": 0, "giver": "0:100"}
+- {"type": "状态", "unit": "1:100", "name": "解神印记", "outcome": "added", "by": "解神印记", "source": "插件 精灵:7545:解神", "seq": 30, "round": 0, "turn": 0, "giver": "0:100"}
+- （「灵初被动」开战流水已略，只留首条）
+- {"type": "状态", "unit": "0:100", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 31, "round": 0, "turn": 0, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "死亡复生", "outcome": "added", "by": "死亡复生", "source": "插件 词条:死亡复生", "seq": 32, "round": 0, "turn": 0, "giver": "0:100"}
+- {"type": "状态", "unit": "1:100", "name": "隐身", "outcome": "added", "by": "隐身", "source": "插件 精灵:7545:解神", "seq": 53, "round": 0, "turn": 0, "giver": "1:100"}
+- {"type": "状态", "unit": "1:100", "name": "解神掌控", "outcome": "added", "by": "解神掌控", "source": "插件 精灵:7545:解神", "seq": 54, "round": 0, "turn": 0, "giver": "1:100"}
+- {"type": "状态", "unit": "0:100", "name": "解神印记", "outcome": "added", "by": "解神印记", "source": "插件 精灵:7545:解神", "seq": 55, "round": 0, "turn": 0, "giver": "1:100"}
+- {"type": "状态", "unit": "1:100", "name": "死亡复生", "outcome": "added", "by": "死亡复生", "source": "插件 词条:死亡复生", "seq": 57, "round": 0, "turn": 0, "giver": "1:100"}
+- {"type": "出手", "actor": "0:100", "skill_id": 207545, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 131, "round": 1, "turn": 1}
+- {"type": "状态", "unit": "1:100", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 精灵:7545:解神", "seq": 132, "round": 1, "turn": 1, "giver": "1:100"}
+- {"type": "计数", "unit": "1:100", "name": "解神灵力", "before": 0, "after": 1, "source": "插件 精灵:7545:解神", "seq": 133, "round": 1, "turn": 1}
+- {"type": "灵盾减少", "unit": "1:100", "amount": 2000000, "after": 0, "source": "技能 207545", "seq": 136, "round": 1, "turn": 1, "giver": "0:100"}
+- {"predicted": 4735328.0, "unscaled_predicted": 4735328, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "超杀气势加成 ×1.3", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1106", "破击率加伤 854000.0"], "range": null, "range_unscaled": null,…
+- {"type": "气势", "unit": "0:100", "before": 130, "after": 0, "source": "出手", "seq": 139, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "效果", "effect": "额外出手", "unit": "0:100", "kind": "二段连击", "source": "插件 精灵:7545:解神", "seq": 140, "round": 1, "turn": 1}
+- {"type": "阵营资源", "team": 1, "resource": "通灵之魂", "before": 0, "after": 0, "source": "插件 精灵:7545:解神", "seq": 141, "round": 1, "turn": 1}
+- {"type": "阵营资源", "team": 0, "resource": "通灵之魂", "before": 0, "after": 3, "source": "插件 精灵:7545:解神", "seq": 142, "round": 1, "turn": 1}
+- {"type": "状态", "unit": "0:100", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 子句:7545:ultimate:1", "seq": 143, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "出手", "actor": "0:100", "skill_id": 107545, "kind": "normal", "vigour": 0, "from_queue": false, "extra": "二段连击", "seq": 145, "round": 1, "turn": 1}
+- {"type": "计数", "unit": "1:100", "name": "格挡之力", "before": 228, "after": 28, "source": "格挡", "seq": 147, "round": 1, "turn": 1}
+- {"predicted": 1983776.0, "unscaled_predicted": 1983776, "critical": true, "block": true, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1582", "格挡倍率为近似值", "破击率加伤 427000.0"], "range": null, "range_unscaled": null, "dam…
+- {"type": "复生", "unit": "1:100", "hp": 3565869, "source": "插件 词条:死亡复生", "seq": 149, "round": 1, "turn": 1}
+- {"type": "出手", "actor": "0:100", "skill_id": 107545, "kind": "normal", "vigour": 0, "from_queue": false, "extra": "二段连击", "seq": 151, "round": 1, "turn": 1}
+- {"predicted": 1883248.0, "unscaled_predicted": 1883248, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.0834", "破击率加伤 427000.0"], "range": null, "range_unscaled": null, "damage_type":…
+- {"type": "出手", "actor": "1:100", "skill_id": 207545, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 157, "round": 1, "turn": 1}
+- {"type": "状态", "unit": "0:100", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 精灵:7545:解神", "seq": 158, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "计数", "unit": "0:100", "name": "解神灵力", "before": 0, "after": 1, "source": "插件 精灵:7545:解神", "seq": 159, "round": 1, "turn": 1}
+- {"predicted": 4948039.0, "unscaled_predicted": 4948039, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "超杀气势加成 ×1.3", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1715", "破击率加伤 854000.0"], "range": null, "range_unscaled": null,…
+- {"type": "复生", "unit": "0:100", "hp": 3565869, "source": "插件 词条:死亡复生", "seq": 163, "round": 1, "turn": 1}
+- {"type": "气势", "unit": "1:100", "before": 130, "after": 0, "source": "出手", "seq": 164, "round": 1, "turn": 1, "giver": "1:100"}
+- ……（本场摘录截断到 34 行）
+
+## 第 1 场关键机制命中（研究单位 0:100、1:100）
+| 关键词 | 命中次数 | 首次出现（大回合/回合号/seq） |
+|---|---|---|
+| 精灵:7545:解神 | 19 | 0 大回合 / 回合 0 / seq 28 |
+| 解神灵力 | 2 | 1 大回合 / 回合 1 / seq 132 |
+| 解神印记 | 2 | 0 大回合 / 回合 0 / seq 30 |
+| 解神掌控 | 2 | 0 大回合 / 回合 0 / seq 29 |
+| 二段连击 | 15 | 1 大回合 / 回合 1 / seq 139 |
+| 死亡复生 | 12 | 0 大回合 / 回合 0 / seq 32 |
+| 复生 | 14 | 0 大回合 / 回合 0 / seq 32 |
+| 隐身 | 6 | 0 大回合 / 回合 0 / seq 28 |
+| 龙尊权能 | 4 | 0 大回合 / 回合 0 / seq 22 |
+
+未命中（本场日志里一次都没有出现）：灵力迷惑
+
+## 第 2 场关键机制命中（研究单位 0:100、1:100）
+| 关键词 | 命中次数 | 首次出现（大回合/回合号/seq） |
+|---|---|---|
+| 精灵:7545:解神 | 19 | 0 大回合 / 回合 0 / seq 28 |
+| 解神灵力 | 2 | 1 大回合 / 回合 1 / seq 133 |
+| 解神印记 | 2 | 0 大回合 / 回合 0 / seq 30 |
+| 解神掌控 | 2 | 0 大回合 / 回合 0 / seq 29 |
+| 二段连击 | 15 | 1 大回合 / 回合 1 / seq 141 |
+| 死亡复生 | 11 | 0 大回合 / 回合 0 / seq 32 |
+| 复生 | 14 | 0 大回合 / 回合 0 / seq 32 |
+| 隐身 | 6 | 0 大回合 / 回合 0 / seq 28 |
+| 龙尊权能 | 4 | 0 大回合 / 回合 0 / seq 22 |
+
+未命中（本场日志里一次都没有出现）：灵力迷惑
+
+## 不支持明细
+- （无）
+
+## 运行 2：补跑：samples[1]，右阵镜像，1 场种子 1
+- 样本 samples[1]；右阵 mirror；场数 1、种子 1
+- 补跑原因：samples[0] 两回合内清场、[解神灵力] 只到 1 点，看不到「≥2 点消耗 2 点、降低敌阵 4 点通灵之魂」；samples[1]（classic-zone1，8 只，通灵技 807541）能打到第 3 大回合，能看到该扣减与 [死亡复生] 的复生数值。摘录从 seq 570 起（两支解神各自攒到 2 点灵力并消耗的窗口）
+
+## 构建警告（原始 3 条）
+- 1) 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 2) 代码格 5 的本体 7573 对应不上我方单位
+- 3) 代码格 5 的本体 7573 对应不上我方单位
+去重后 2 条。
+
+## 未建模（sources.unmodeled：研究对象 race 7545 与其关联单位）
+- （无）
+
+## 输入单位
+- 0:100 队0 race 7545 [灵初]圣意解神·赤 格0 关系null 生命3665869 天觉无
+- 0:102 队0 race 7532 [灵初]万始归终·极 格2 关系null 生命3976840 天觉无
+- 0:203 队0 race 6874 [灵初]时朔天神·诺亚 格3 关系{"kind": "召唤", "owner": "0:102"} 生命3681880 天觉无
+- 0:104 队0 race 6777 [灵初]造物铸生·以撒 格4 关系null 生命4041591 天觉无
+- 0:105 队0 race 7580 [灵初]断界终湮·路因加德 格5 关系null 生命3758082 天觉0:205→7573
+- 0:106 队0 race 7471 [灵初]日月临曦·诺雅 格6 关系null 生命3957629 天觉无
+- 0:108 队0 race 7517 [灵初]擎穹凰临·诺亚 格8 关系null 生命3689697 天觉无
+- 1:100 队1 race 7545 [灵初]圣意解神·赤 格0 关系null 生命3665869 天觉无
+- 1:102 队1 race 7532 [灵初]万始归终·极 格2 关系null 生命3976840 天觉无
+- 1:203 队1 race 6874 [灵初]时朔天神·诺亚 格3 关系{"kind": "召唤", "owner": "1:102"} 生命3681880 天觉无
+- 1:104 队1 race 6777 [灵初]造物铸生·以撒 格4 关系null 生命4041591 天觉无
+- 1:105 队1 race 7580 [灵初]断界终湮·路因加德 格5 关系null 生命3758082 天觉1:205→7573
+- 1:106 队1 race 7471 [灵初]日月临曦·诺雅 格6 关系null 生命3957629 天觉无
+- 1:108 队1 race 7517 [灵初]擎穹凰临·诺亚 格8 关系null 生命3689697 天觉无
+
+## 场次汇总
+- 胜负 [0, 1]；平均大回合 3.0；平均存活 [0.0, 5.0]；失败 0；不支持 2；先手方 0
+- 第 0 场：种子 1 胜方 1（全灭）大回合 3 存活 [0, 5] 不支持 2 错误 None
+
+## 第 0 场关键机制命中（研究单位 0:100、1:100）
+| 关键词 | 命中次数 | 首次出现（大回合/回合号/seq） |
+|---|---|---|
+| 精灵:7545:解神 | 33 | 0 大回合 / 回合 0 / seq 36 |
+| 解神灵力 | 6 | 1 大回合 / 回合 1 / seq 196 |
+| 解神印记 | 2 | 0 大回合 / 回合 0 / seq 38 |
+| 解神掌控 | 2 | 0 大回合 / 回合 0 / seq 37 |
+| 二段连击 | 15 | 1 大回合 / 回合 1 / seq 202 |
+| 死亡复生 | 19 | 0 大回合 / 回合 0 / seq 40 |
+| 复生 | 21 | 0 大回合 / 回合 0 / seq 40 |
+| 隐身 | 6 | 0 大回合 / 回合 0 / seq 36 |
+| 龙尊权能 | 4 | 0 大回合 / 回合 0 / seq 30 |
+
+未命中（本场日志里一次都没有出现）：灵力迷惑
+
+### 关键事件摘录
+- （从 seq 570 起摘录；此前的开战与首轮流水同其他场次）
+- {"type": "出手", "actor": "0:100", "skill_id": 207545, "kind": "ultimate", "vigour": 100, "from_queue": true, "extra": null, "seq": 584, "round": 2, "turn": 9}
+- {"type": "状态", "unit": "1:100", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 精灵:7545:解神", "seq": 585, "round": 2, "turn": 9, "giver": "1:100"}
+- {"type": "计数", "unit": "1:100", "name": "解神灵力", "before": 1, "after": 2, "source": "插件 精灵:7545:解神", "seq": 586, "round": 2, "turn": 9}
+- {"predicted": 7222030.0, "unscaled_predicted": 7222030, "critical": true, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1844", "破击率加伤 854000.0"], "range": null, "range_unscaled": null, "damage_type": …
+- {"type": "复生", "unit": "1:100", "hp": 3565869, "source": "插件 词条:死亡复生", "seq": 589, "round": 2, "turn": 9}
+- {"type": "气势", "unit": "0:100", "before": 100, "after": 0, "source": "出手", "seq": 591, "round": 2, "turn": 9, "giver": "0:100"}
+- {"type": "效果", "effect": "额外出手", "unit": "0:100", "kind": "二段连击", "source": "插件 精灵:7545:解神", "seq": 592, "round": 2, "turn": 9}
+- {"type": "阵营资源", "team": 1, "resource": "通灵之魂", "before": 0, "after": 0, "source": "插件 精灵:7545:解神", "seq": 593, "round": 2, "turn": 9}
+- {"type": "阵营资源", "team": 0, "resource": "通灵之魂", "before": 0, "after": 3, "source": "插件 精灵:7545:解神", "seq": 594, "round": 2, "turn": 9}
+- {"type": "状态", "unit": "0:100", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 子句:7545:ultimate:1", "seq": 595, "round": 2, "turn": 9, "giver": "0:100"}
+- {"type": "出手", "actor": "0:100", "skill_id": 107545, "kind": "normal", "vigour": 0, "from_queue": false, "extra": "二段连击", "seq": 597, "round": 2, "turn": 9}
+- {"predicted": 3493172.0, "unscaled_predicted": 3493172, "critical": true, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1406", "破击率加伤 427000.0"], "range": null, "range_unscaled": null, "damage_type": …
+- {"type": "出手", "actor": "0:100", "skill_id": 107545, "kind": "normal", "vigour": 0, "from_queue": false, "extra": "二段连击", "seq": 601, "round": 2, "turn": 9}
+- {"predicted": 3441996.0, "unscaled_predicted": 3441996, "critical": true, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1215", "破击率加伤 427000.0"], "range": null, "range_unscaled": null, "damage_type": …
+- {"type": "复生", "unit": "1:100", "hp": 3565869, "source": "插件 词条:死亡复生", "seq": 604, "round": 2, "turn": 9}
+- {"type": "计数", "unit": "1:100", "name": "解神灵力", "before": 2, "after": 0, "source": "插件 精灵:7545:解神", "seq": 606, "round": 2, "turn": 9}
+- {"type": "阵营资源", "team": 0, "resource": "通灵之魂", "before": 3, "after": 0, "source": "插件 精灵:7545:解神", "seq": 607, "round": 2, "turn": 9}
+- {"type": "出手", "actor": "1:100", "skill_id": 207545, "kind": "ultimate", "vigour": 100, "from_queue": true, "extra": null, "seq": 610, "round": 2, "turn": 9}
+- {"type": "状态", "unit": "0:100", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 精灵:7545:解神", "seq": 611, "round": 2, "turn": 9, "giver": "0:100"}
+- {"type": "计数", "unit": "0:100", "name": "解神灵力", "before": 1, "after": 2, "source": "插件 精灵:7545:解神", "seq": 612, "round": 2, "turn": 9}
+- {"predicted": 8819820.0, "unscaled_predicted": 8819820, "critical": true, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1535", "破击率加伤 1067500.0"], "range": null, "range_unscaled": null, "damage_type":…
+- {"type": "复生", "unit": "0:100", "hp": 3565869, "source": "插件 词条:死亡复生", "seq": 615, "round": 2, "turn": 9}
+- {"type": "状态结束", "unit": "1:100", "name": "战意激增", "source": "技能 207545", "seq": 616, "round": 2, "turn": 9, "giver": "1:100"}
+- {"type": "气势", "unit": "1:100", "before": 100, "after": 0, "source": "出手", "seq": 617, "round": 2, "turn": 9, "giver": "1:100"}
+- {"type": "效果", "effect": "额外出手", "unit": "1:100", "kind": "二段连击", "source": "插件 精灵:7545:解神", "seq": 618, "round": 2, "turn": 9}
+- {"type": "阵营资源", "team": 0, "resource": "通灵之魂", "before": 0, "after": 0, "source": "插件 精灵:7545:解神", "seq": 619, "round": 2, "turn": 9}
+- {"type": "阵营资源", "team": 1, "resource": "通灵之魂", "before": 0, "after": 3, "source": "插件 精灵:7545:解神", "seq": 620, "round": 2, "turn": 9}
+- {"type": "状态", "unit": "1:100", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 子句:7545:ultimate:1", "seq": 621, "round": 2, "turn": 9, "giver": "1:100"}
+- {"type": "出手", "actor": "1:100", "skill_id": 107545, "kind": "normal", "vigour": 0, "from_queue": false, "extra": "二段连击", "seq": 624, "round": 2, "turn": 9}
+- {"predicted": 3404422.0, "unscaled_predicted": 3404422, "critical": true, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1076", "破击率加伤 427000.0"], "range": null, "range_unscaled": null, "damage_type": …
+- {"type": "出手", "actor": "1:100", "skill_id": 107545, "kind": "normal", "vigour": 0, "from_queue": false, "extra": "二段连击", "seq": 628, "round": 2, "turn": 9}
+- {"predicted": 3608110.0, "unscaled_predicted": 3608110, "critical": true, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1833", "破击率加伤 427000.0"], "range": null, "range_unscaled": null, "damage_type": …
+- {"type": "复生", "unit": "0:100", "hp": 3565869, "source": "插件 词条:死亡复生", "seq": 631, "round": 2, "turn": 9}
+- {"type": "计数", "unit": "0:100", "name": "解神灵力", "before": 2, "after": 0, "source": "插件 精灵:7545:解神", "seq": 654, "round": 2, "turn": 9}
+- {"type": "阵营资源", "team": 1, "resource": "通灵之魂", "before": 3, "after": 0, "source": "插件 精灵:7545:解神", "seq": 655, "round": 2, "turn": 9}
+- {"predicted": 1850064.0, "unscaled_predicted": 1850064, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "破击率加伤 91960.0", "固伤提升 440000.0"], "range": null, "range_unscaled": null, "damage_type": "直接", "components…
+- {"predicted": 4349940.0, "unscaled_predicted": 4349940, "critical": true, "block": false, "injected": false, "kind": "魔", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "后置增伤乘区 ×1.1000", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.0976", "破击率加伤 346500.0", "固伤提升 420000.0"], "range": null, "ran…
+- {"type": "复生", "unit": "0:100", "hp": 3565869, "source": "插件 词条:死亡复生", "seq": 741, "round": 2, "turn": 11}
+- {"type": "复生", "unit": "0:102", "hp": 1163052, "source": "插件 继承:0:203:子句:6874:legend:3", "seq": 751, "round": 2, "turn": 12}
+- {"type": "状态", "unit": "0:102", "name": "隐身", "outcome": "added", "by": "隐身", "source": "插件 继承:0:203:子句:6874:legend:3", "seq": 752, "round": 2, "turn": 12, "giver": "0:102"}
+- {"predicted": 3164616.0, "unscaled_predicted": 3164616, "critical": true, "block": false, "injected": false, "kind": "魔", "notes": ["逐乘区向下取整", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1454", "破击率加伤 224400.0"], "range": null, "range_unscaled": null, "damage_type": "直接", "components"…
+- {"predicted": 2270078.0, "unscaled_predicted": 2270078, "critical": false, "block": false, "injected": false, "kind": "魔", "notes": ["逐乘区向下取整", "英雄技伤害提升 ×1.2500（独立乘区）", "英雄技受伤减少 ×0.8000（独立乘区）", "破击率加伤 336600.0"], "range": null, "range_unscaled": null, "damage_type": "直接", "components": {"multiplier"…
+- {"type": "死亡", "unit": "0:100", "by": "1:104#克隆#克隆", "seq": 772, "round": 2, "turn": 14}
+- {"type": "气势", "unit": "1:100", "before": 0, "after": 100, "source": "灵初被动", "seq": 782, "round": 3, "turn": 14, "giver": null}
+- {"type": "状态结束", "unit": "0:102", "name": "隐身", "seq": 837, "round": 3, "turn": 11, "giver": null}
+- {"type": "出手", "actor": "1:100", "skill_id": 207545, "kind": "ultimate", "vigour": 100, "from_queue": true, "extra": null, "seq": 840, "round": 3, "turn": 15}
+- {"predicted": 3194264.0, "unscaled_predicted": 3194264, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "来源减伤乘区 ×0.9500", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1172", "破击率加伤 1067500.0", "固伤降低 1000000.0"], "range": null, "…
+- {"type": "状态结束", "unit": "1:100", "name": "战意激增", "source": "技能 207545", "seq": 844, "round": 3, "turn": 15, "giver": "1:100"}
+- {"type": "气势", "unit": "1:100", "before": 100, "after": 0, "source": "出手", "seq": 845, "round": 3, "turn": 15, "giver": "1:100"}
+- {"type": "效果", "effect": "额外出手", "unit": "1:100", "kind": "二段连击", "source": "插件 精灵:7545:解神", "seq": 846, "round": 3, "turn": 15}
+- {"type": "阵营资源", "team": 0, "resource": "通灵之魂", "before": 0, "after": 0, "source": "插件 精灵:7545:解神", "seq": 847, "round": 3, "turn": 15}
+- {"type": "阵营资源", "team": 1, "resource": "通灵之魂", "before": 0, "after": 3, "source": "插件 精灵:7545:解神", "seq": 848, "round": 3, "turn": 15}
+- {"type": "状态", "unit": "1:100", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 子句:7545:ultimate:1", "seq": 849, "round": 3, "turn": 15, "giver": "1:100"}
+- {"type": "出手", "actor": "1:100", "skill_id": 107545, "kind": "normal", "vigour": 0, "from_queue": false, "extra": "二段连击", "seq": 852, "round": 3, "turn": 15}
+- {"predicted": 1291918.0, "unscaled_predicted": 1291918, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "来源减伤乘区 ×0.9500", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1299", "破击率加伤 427000.0", "固伤降低 400000.0"], "range": null, "ra…
+- {"type": "出手", "actor": "1:100", "skill_id": 107545, "kind": "normal", "vigour": 0, "from_queue": false, "extra": "二段连击", "seq": 857, "round": 3, "turn": 15}
+- {"predicted": 1354054.0, "unscaled_predicted": 1354054, "critical": false, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "来源减伤乘区 ×0.9500", "英雄技受伤减少 ×0.8000（独立乘区）", "随机增伤 ×1.1854", "破击率加伤 427000.0", "固伤降低 400000.0"], "range": null, "ra…
+
+## 不支持明细
+- {"message": "己阵没有空位，无法召唤天觉", "source": "龙尊专属技能", "round": 0}
+
+## 运行 3：补跑：samples[0]，右阵白板精英，1 场种子 1
+- 样本 samples[0]；右阵 whiteboard；场数 1、种子 1
+- 白板精英 raceId 166645：生命 10000000、超物攻/超魔攻 10 万、超物防/超魔防 10 万
+- 补跑原因：只为看「击杀被标记目标 → 死亡复生 100% + 2 点[解神灵力]」这条分支：镜像时被标记者是自己的镜像解神，很难由解神亲手击杀；白板只有 1 只、必定被标记，解神一击就能拿到击杀（白板面板：生命 1000 万、攻防各 10 万，见 tools/trial_regress_cases.py）
+
+## 构建警告（原始 2 条）
+- 1) 预设 排位赛（排位赛）的状态为「待验证」，尚未实战验证
+- 2) 代码格 1 的本体 7573 对应不上我方单位
+去重后 2 条。
+
+## 未建模（sources.unmodeled：研究对象 race 7545 与其关联单位）
+- （无）
+
+## 输入单位
+- 0:100 队0 race 7545 [灵初]圣意解神·赤 格0 关系null 生命3665869 天觉无
+- 0:101 队0 race 7580 [灵初]断界终湮·路因加德 格1 关系null 生命3758082 天觉0:201→7573
+- 0:102 队0 race 6641 [灵初]命尽葬神·我自不动 格2 关系null 生命3638283 天觉无
+- 0:108 队0 race 7532 [灵初]万始归终·极 格8 关系null 生命3976840 天觉无
+- 0:207 队0 race 6874 [灵初]时朔天神·诺亚 格7 关系{"kind": "召唤", "owner": "0:108"} 生命3681880 天觉无
+- 1:104 队1 race 166645 [灵初]御界次元·龙尊 格4 关系null 生命10005544 天觉无
+
+## 场次汇总
+- 胜负 [1, 0]；平均大回合 1.0；平均存活 [5.0, 0.0]；失败 0；不支持 0；先手方 0
+- 第 0 场：种子 1 胜方 0（全灭）大回合 1 存活 [5, 0] 不支持 0 错误 None
+
+## 第 0 场关键机制命中（研究单位 0:100）
+| 关键词 | 命中次数 | 首次出现（大回合/回合号/seq） |
+|---|---|---|
+| 精灵:7545:解神 | 5 | 0 大回合 / 回合 0 / seq 16 |
+| 解神灵力 | 1 | 1 大回合 / 回合 1 / seq 71 |
+| 解神印记 | 1 | 0 大回合 / 回合 0 / seq 18 |
+| 解神掌控 | 1 | 0 大回合 / 回合 0 / seq 17 |
+| 死亡复生 | 2 | 0 大回合 / 回合 0 / seq 20 |
+| 复生 | 2 | 0 大回合 / 回合 0 / seq 20 |
+| 隐身 | 1 | 0 大回合 / 回合 0 / seq 16 |
+| 龙尊权能 | 2 | 0 大回合 / 回合 0 / seq 12 |
+
+未命中（本场日志里一次都没有出现）：二段连击、灵力迷惑
+
+### 关键事件摘录
+- （「龙尊权能」开战流水已略，只留首条）
+- {"type": "状态", "unit": "0:100", "name": "龙尊权能", "outcome": "added", "by": "龙尊权能", "source": "龙尊觉醒", "seq": 12, "round": 0, "turn": 0, "giver": null}
+- {"type": "状态", "unit": "0:100", "name": "隐身", "outcome": "added", "by": "隐身", "source": "插件 精灵:7545:解神", "seq": 16, "round": 0, "turn": 0, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "解神掌控", "outcome": "added", "by": "解神掌控", "source": "插件 精灵:7545:解神", "seq": 17, "round": 0, "turn": 0, "giver": "0:100"}
+- {"type": "状态", "unit": "1:104", "name": "解神印记", "outcome": "added", "by": "解神印记", "source": "插件 精灵:7545:解神", "seq": 18, "round": 0, "turn": 0, "giver": "0:100"}
+- （「灵初被动」开战流水已略，只留首条）
+- {"type": "状态", "unit": "0:100", "name": "灵初被动", "outcome": "added", "by": "灵初被动", "source": "插件 词条:灵初被动", "seq": 19, "round": 0, "turn": 0, "giver": "0:100"}
+- {"type": "状态", "unit": "0:100", "name": "死亡复生", "outcome": "added", "by": "死亡复生", "source": "插件 词条:死亡复生", "seq": 20, "round": 0, "turn": 0, "giver": "0:100"}
+- {"type": "出手", "actor": "0:100", "skill_id": 207545, "kind": "ultimate", "vigour": 130, "from_queue": true, "extra": null, "seq": 64, "round": 1, "turn": 1}
+- {"predicted": 15835882.0, "unscaled_predicted": 15835882, "critical": true, "block": false, "injected": false, "kind": "物", "notes": ["逐乘区向下取整", "超杀气势加成 ×1.3", "来源增伤乘区 ×1.0500", "英雄技伤害提升 ×1.2500（独立乘区）", "随机增伤 ×1.1106", "破击率加伤 854000.0"], "range": null, "range_unscaled": null, "damage_type": "直接", "c…
+- {"type": "状态", "unit": "0:100", "name": "死亡复生", "outcome": "stacked", "by": "死亡复生", "source": "插件 精灵:7545:解神", "seq": 70, "round": 1, "turn": 1, "giver": "0:100"}
+- {"type": "计数", "unit": "0:100", "name": "解神灵力", "before": 0, "after": 2, "source": "插件 精灵:7545:解神", "seq": 71, "round": 1, "turn": 1}
+
+## 不支持明细
+- （无）
+
