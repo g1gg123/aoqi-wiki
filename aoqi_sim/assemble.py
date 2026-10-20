@@ -7,8 +7,8 @@ from pathlib import Path
 import re
 
 from . import miracle as miracle_rules
-from .clauses import (is_position_option_clause, is_position_option_tail, make_status_effect,
-                      translate_partial)
+from .clauses import (LIFE_MAX_UP_PATTERN, is_position_option_clause, is_position_option_tail,
+                      make_status_effect, translate_partial)
 from .plugins import PluginError, load_plugin
 from .skills import PARAM_SCALE, entry_refs, parse_param, split_clauses
 
@@ -25,6 +25,15 @@ _PREFERENCE_SKILLS = ("normal", "ultimate")
 _DRAGON = "[龙尊觉醒]"
 _DAMAGE_REDUCTION_ALIAS = re.compile(r"^受伤降低(\d+(?:\.\d+)?%)$")
 _BLOCK_POWER = re.compile(r"(\d+)点\[格挡之力\]")
+# 「拥有」句里方括号之外可能还写着效果（7605「拥有[坚固防御·200]、生命值与生命上限提升200%」）。
+# 早先只按 entry_refs 挂词条就 continue，方括号外的文字既不翻译也不进未建模（静默吞句）。
+# 下面这几个模式用于把方括号外的剩余文字剥出来再决定：生命上限提升 / 无方括号属性提升 / 未建模。
+_OWN_ENTRY = re.compile(r"\[[^\]]*\]")
+_OWN_COUNT_BEFORE_ENTRY = re.compile(r"(\d+)(次|层|点)\s*(?=\[)")
+_OWN_PARENTHETICAL = re.compile(r"[（(][^）)]*[）)]")
+_OWN_IMMUNE_POWER = re.compile(r"免疫气势降低效果?")
+_OWN_CONNECTORS_EDGE = re.compile(r"^[、，与和及]+|[、，与和及]+$")
+_OWN_LIFE_MAX_UP = re.compile(LIFE_MAX_UP_PATTERN)
 _SKILL_PREFIX = re.compile(r"^(?:普攻|超杀|天命)：")
 _LOG = logging.getLogger(__name__)
 SPIRIT_REQUIREMENTS = {}
@@ -294,6 +303,30 @@ def _apply_target_preference(unit, rule):
 def _clause_text(text):
     """去掉公开子句数据使用的技能类型前缀，用于与精灵插件原文匹配。"""
     return _SKILL_PREFIX.sub("", (text or "").strip(), count=1)
+
+
+def _own_clause_remainder(clause):
+    """「拥有…」子句去掉方括号词条后剩下的文字（判断方括号外还有没有别的效果）。
+
+    剥离规则：去掉 `[...]`、紧贴方括号的份数前缀（N次/N点/N层）、括号说明、「免疫气势降低效果」
+    与首尾连接词。返回剩余文字（可能为空串）。
+    """
+    body = clause[len("拥有"):]
+    body = _OWN_COUNT_BEFORE_ENTRY.sub("", body)
+    body = _OWN_ENTRY.sub("", body)
+    body = _OWN_PARENTHETICAL.sub("", body)
+    body = _OWN_IMMUNE_POWER.sub("", body)
+    return _OWN_CONNECTORS_EDGE.sub("", body.strip())
+
+
+def _split_own_remainder(remainder):
+    """「拥有」句的剩余文字 → (生命上限提升比例或 None, 还要继续处理的文字)。"""
+    match = _OWN_LIFE_MAX_UP.search(remainder)
+    if match is None:
+        return None, _OWN_CONNECTORS_EDGE.sub("", remainder.strip())
+    rate = float(match.group(1)) / 100
+    left = remainder[:match.start()] + remainder[match.end():]
+    return rate, _OWN_CONNECTORS_EDGE.sub("", left.strip())
 
 
 def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items_list=(),
@@ -580,6 +613,25 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                     entries.append(full_name)
                     continue
                 _attach_inline_entry(unit, name, effect, "按 clauses.py 状态表生成状态（持续时间与次数取原句括号说明，没有说明时永久）")
+        # 「拥有」句方括号之外的文字：早先挂完词条就结束，方括号外的效果被静默丢弃
+        # （7605「拥有[坚固防御·200]、生命值与生命上限提升200%」的生命上限提升进不了实战）。
+        remainder = _own_clause_remainder(clause)
+        if remainder:
+            life_rate, rest = _split_own_remainder(remainder)
+            if life_rate is not None:
+                pid = "子句:%s:legend:%d" % (unit.get("race_id"), n)
+                if rest:                     # 同一句还要交给 take() 时，换个 id 免得与其插件重名
+                    pid += ":生命"
+                _attach(unit, {"id": pid, "plugin": {
+                    "id": pid, "name": "子句翻译", "status": "待验证",
+                    "source": {"kind": "技能子句", "text": clause, "skill": "legend"},
+                    "note": "「拥有」句方括号外的「生命值和生命上限提升」按开战生效处理（官方四种写法）",
+                    "triggers": [{"when": "开战", "target": "自身",
+                                  "do": [{"effect": "生命上限提升", "rate": life_rate}]}]}})
+            if rest:
+                # 无方括号的特殊属性提升（「拥有暴击率提升10%」）：按「进入战斗时获得」走 clauses.py 的
+                # _BARE_STAT 路径；翻译不了时 take() 会原文进未建模清单，不再静默丢弃。
+                take("天命", "legend", n, clause, translation_clause="进入战斗时，获得" + rest)
     for item in translated:                      # 子句插件排在词条插件之后，同一时机先结算常驻词条
         _attach(unit, item)
     return {"clauses": clauses, "entries": entries}

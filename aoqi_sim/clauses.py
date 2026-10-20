@@ -272,7 +272,11 @@ _BARE_STAT = re.compile(r"^([\u4e00-\u9fa5]+?提升)(?:永久)?(\d+(?:\.\d+)?)%$
 _PANEL_FULL_DAMAGE = re.compile(
     r"^进入战斗时，获得x点\[全伤提升\]（x等于自身(暴击率|格挡率)乘以(388|288)）$")
 _PANEL_BLOCK_POWER = re.compile(r"^(?:获得)?x点\[格挡之力\]（x等于自身(暴击率|格挡率)乘以(\d+)）$")
-_LIFE_MAX_UP = re.compile(r"^(?:获得)?生命值和生命上限提升(\d+(?:\.\d+)?)%$")
+# 官方「生命值与生命上限提升N%」有四种写法（与 initial._LEGEND_HP 同一套）：
+# 「生命值和生命上限」「生命值和生命值上限」「生命值与生命上限」「生命和生命值上限」。
+# 「拥有」句里方括号外的这段文字也用同一个模式（assemble 里 search，不锚定整句）。
+LIFE_MAX_UP_PATTERN = r"生命值?[和与]生命值?上限提升(\d+(?:\.\d+)?)%"
+_LIFE_MAX_UP = re.compile(r"^(?:获得)?" + LIFE_MAX_UP_PATTERN + r"$")
 _DAMAGE_STATUSES = frozenset(("伤害提升", "伤害降低", "受伤降低", "受伤提升", "暴伤提升", "斗志昂扬",
                               "固伤提升", "固伤降低", "全伤提升"))
 _EXTRA = ("连击", "二段连击", "连携")

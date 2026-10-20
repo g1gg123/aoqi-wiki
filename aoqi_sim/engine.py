@@ -250,6 +250,7 @@ class Engine(object):
         self.psychic_report_callback = None        # 重放在回合末预测后、状态递减前应用战报通灵事件
         # 通灵管理器排在专属处理器前面：同一完整回合末先判定通灵（研究：雷的诏令排在通灵之后）
         self._handler_registry = load_handlers() if handlers is None else handlers
+        self._psychic_bind_notes = []             # 通灵师一个都没绑上的阵营，begin() 里报 unsupported
         self.handler_bindings = self._bind_psychics() + self._bind_handlers(self._handler_registry)
         registry = load_scene_handlers() if scene_handlers is None else scene_handlers
         for team in (0, 1):
@@ -372,7 +373,9 @@ class Engine(object):
 
         阵营的生效通灵技已知（scene.active_psychic）时只绑定这一位：未选中的通灵师不收魂、不通灵
         （试用 2026-10-07 B1/B2：法纳斯 + 伏妖，只有选中的一方通灵）。未知时全部绑定。
-        绑定的 uid 记在 bound_psychics 里，供「己阵/敌阵生效通灵师」这类选择器使用。"""
+        绑定的 uid 记在 bound_psychics 里，供「己阵/敌阵生效通灵师」这类选择器使用。
+        生效通灵技已设定却一个通灵师都没绑上时（阵型代码写了皮肤号又无法归一，或该阵营没有通灵师）
+        要报 unsupported：此前是静默跳过，整场 0 次通灵却毫无提示。"""
         active = (self.input.get("scene") or {}).get("active_psychic") or {}
         out = []
         self.bound_psychics = {0: [], 1: []}
@@ -385,6 +388,12 @@ class Engine(object):
                 psychic_runtime.register(api, spec["psychic"])
                 out.append(api)
                 self.bound_psychics[spec["team"]].append(spec["uid"])
+        for team in (0, 1):
+            chosen = active.get(str(team))
+            if chosen is not None and not self.bound_psychics[team]:
+                # 此时 log / unsupported_list 还没初始化（在 __init__ 后段），先记下来、begin() 开战时再报：
+                # 此前是静默跳过，整场 0 次通灵却毫无提示。
+                self._psychic_bind_notes.append((team, chosen))
         return out
 
     def trigger_psychic(self, team, uid, source, consumed=None):
@@ -477,6 +486,10 @@ class Engine(object):
         return paid
 
     def begin(self):
+        for team, chosen in self._psychic_bind_notes:
+            self.unsupported("阵营 %d 的生效通灵技 %s 没有匹配的通灵师，本场不会通灵"
+                             % (team, chosen), "通灵技")
+        self._psychic_bind_notes = []
         self._emit({"type": "开战"})
         self._apply_formation_affixes()
         self._refill_powers()
@@ -486,9 +499,15 @@ class Engine(object):
             # 异灵不参与龙尊：只按本体分配权能（2026-10-09 秩序异灵修正规格 A5 的双保险）
             dragons = [u for u in self.units.values() if u.team == team and "龙尊" in u.tags
                        and (u.spec.get("relation") or {}).get("kind") != "异灵"]
-            if all(isinstance(u.spec.get("power_max"), (int, float))
-                   and not isinstance(u.spec.get("power_max"), bool) for u in dragons):
+            missing_power = [u for u in dragons
+                             if not (isinstance(u.spec.get("power_max"), (int, float))
+                                     and not isinstance(u.spec.get("power_max"), bool))]
+            if not missing_power:
                 dragons = sorted(dragons, key=lambda u: (-u.spec["power_max"], u.slot, u.uid))[:2]
+            elif len(dragons) > 2:
+                # 官方口径是「极限战力最高的 2 位」，缺数据时只能退回全部持有：3 只及以上才与口径不同
+                self.unsupported("阵营 %d 有 %d 只龙尊但缺少极限战斗力，[龙尊权能] 按全部持有处理"
+                                 % (team, len(dragons)), "龙尊觉醒")
             for u in dragons:
                 self.add_status(u.uid, Status("龙尊权能", "龙尊觉醒", tags=("正面",)), "龙尊觉醒")
         self._in_start = True
@@ -2446,6 +2465,24 @@ class Engine(object):
             amount = max(amount, multiplier * min_value)
         return self.destroy(actor.uid, target_uid, math.floor(amount), source)
 
+    def _pick_revive(self, uid):
+        """多份[死亡复生]时本次死亡取哪一份，由规则 revive_pick 决定（默认 earliest）。
+
+        earliest：最先获得的一份；highest：hp_rate × base_hp 最大的一份（同值仍取先获得的）。
+        只取一份、其余份保留到后续死亡；单份时与旧的「只存一份」行为完全一致。
+        """
+        statuses = self.statuses.get_all(uid, "死亡复生")
+        if not statuses:
+            return None
+        if self.rules.get("revive_pick") != "highest":
+            return statuses[0]
+
+        def amount(status):
+            base = status.params.get("base_hp") or self.base_hp(uid)
+            return base * status.params.get("hp_rate", 0)
+
+        return max(statuses, key=amount)
+
     def _apply_damage(self, a, t, dealt, source, info):
         """扣灵盾、扣生命并立即结算死亡（死亡复生在这里生效），嵌套反击不会留下 hp=0 却存活。"""
         if (t.alive and dealt >= t.hp + t.shield and self.statuses.has(t.uid, "虚构灵力")
@@ -2478,11 +2515,12 @@ class Engine(object):
                 self.heal(t.uid, math.floor(self.base_hp(t.uid)), "元素火种")
         if t.hp > 0 or not t.alive:
             return damage_event
-        revive = self.statuses.get(t.uid, "死亡复生")
+        revive = self._pick_revive(t.uid)
         if revive is not None:                   # 死亡复生：不出队、不触发击杀与首次死亡（待验证）
             base = revive.params.get("base_hp") or self.base_hp(t.uid)
             t.hp = min(t.max_hp, math.floor(base * revive.params.get("hp_rate", 0)))
-            self.statuses.consume(t.uid, "死亡复生")
+            # 只消耗被选中的这一份，其余份保留给后续死亡（多份复生的参数各不相同）
+            self.statuses.consume_instance(t.uid, revive)
             if t.hp > 0:
                 self._emit({"type": "复生", "unit": t.uid, "hp": t.hp, "source": revive.source})
                 return damage_event

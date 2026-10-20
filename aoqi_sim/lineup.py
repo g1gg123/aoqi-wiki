@@ -26,7 +26,8 @@ from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
 from .inputs import (ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT, _add_hero_skill_effects, _apply_formation_code,
                      _apply_self_element, _assemble, _dictionary_element, _element_skill_plugin,
                      _infer_active_psychics, _number, _panel_keys, _parse_transform_segments,
-                     _progression_codes, _scene, apply_unit_plugins, from_formation, hero_entry, skill_entry)
+                     _progression_codes, _scene, apply_unit_plugins, from_formation, hero_entry,
+                     normalize_active_psychic, skill_entry)
 from .inputs import attach_carry, carried_units
 from .jobs import hero_grantor, pet_jobs, summoner_rank
 from .model import PANEL_KEYS, InputError, normalize_input, uid_of
@@ -1816,7 +1817,12 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     scene, scene_warnings = _scene_for(scene_name, presets, left, right, plugins)
     warnings = scene_warnings + relation_warnings + warnings
     if extra["psychic_skill"] is not None:
-        scene.setdefault("active_psychic", {"0": None, "1": None})["1"] = extra["psychic_skill"]
+        # 对手记录的生效通灵技号同样可能是皮肤号：按右阵实际单位归一到能绑定的号（与阵型代码同一套）
+        bound, psychic_warnings = normalize_active_psychic(src, extra["psychic_skill"], enemy, team=1)
+        scene.setdefault("active_psychic", {"0": None, "1": None})["1"] = bound
+        for warning in psychic_warnings:
+            if warning not in warnings:
+                warnings.append(warning)
     enemy_lineup = {"version": 1, "units": enemy, "hero": hero_entry(src, extra["hero_skill"]),
                     "sources": {"kind": "opponent", "uid": opponent.get("uid"), "name": opponent.get("name")}}
     roles, roster_extras, specs = roles, None, []

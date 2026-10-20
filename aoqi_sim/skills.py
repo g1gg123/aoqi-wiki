@@ -41,25 +41,39 @@ _TARGET_ONLY = re.compile(r"^攻击敌阵极限战斗力(?:最高|最低)(\d+)�
 _DAMAGE_TAIL = re.compile(r"^造成(\d+(?:\.\d+)?)%(攻击)?伤害$")
 _TARGET_DAMAGE_TAIL = re.compile(r"^令目标造成(\d+(?:\.\d+)?)%(攻击)?伤害$")
 _AREA_COUNT = {"1横排": 3, "1纵列": 3, "敌阵所有": 9}
-_NUMBER = re.compile(r"^\d+\.(?!\d)")
+_NUMBER = re.compile(r"^\d+[.、](?!\d)")
+# 「换行 + 编号」（`\n2.`、`\n3、`）也算子句分隔：官方少数天命第 1 条末尾漏了「；」
+# （7078 夏因「拥有[灵初被动]和[龙尊觉醒]\n2.大回合开始时，获得2点通灵之魂」），
+# 不拆会把第 2 条粘进上一句、既不翻译也不进未建模清单。只在括号外拆，与「；」同一套规则。
+_NUMBERED_LINE = re.compile(r"[\r\n]+\s*(?=\d+[.、](?!\d))")
 _SPLIT = re.compile(r"[；;]")
 _ENTRY = re.compile(r"\[([^\]]+)\]")
 _PARAM = re.compile(r"^(\d+(?:\.\d+)?)(%?)$")
 
 
 def _split_outside_parens(text):
-    """只在括号外的分号处切分：括号内的「；」属于同一条子句的说明。"""
-    parts, buf, depth = [], [], 0
-    for ch in text:
+    """只在括号外的分号（以及「换行 + 编号」）处切分：括号内的「；」属于同一条子句的说明。"""
+    parts, buf, depth, index = [], [], 0, 0
+    while index < len(text):
+        if depth == 0:
+            numbered = _NUMBERED_LINE.match(text, index)
+            if numbered is not None:             # 「换行 + 编号」按一次切分处理，编号本身交给 _NUMBER 去掉
+                parts.append("".join(buf))
+                buf = []
+                index = numbered.end()
+                continue
+            if _SPLIT.match(text[index]):
+                parts.append("".join(buf))
+                buf = []
+                index += 1
+                continue
+        ch = text[index]
         if ch in "（(":
             depth += 1
         elif ch in "）)":
             depth = max(0, depth - 1)
-        if depth == 0 and _SPLIT.match(ch):
-            parts.append("".join(buf))
-            buf = []
-        else:
-            buf.append(ch)
+        buf.append(ch)
+        index += 1
     parts.append("".join(buf))
     return parts
 

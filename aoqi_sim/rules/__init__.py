@@ -27,6 +27,8 @@ DEFAULT_RULES = {
     "whiteboard_floor": "on",
     # 倍率是否参与：ignore 不参与（待验证）/ scale 再乘 倍率
     "whiteboard_floor_multiplier": "ignore",
+    # 多份[死亡复生]时本次死亡取哪一份：earliest 最先获得的一份 / highest hp_rate × base_hp 最大的一份（待验证）
+    "revive_pick": "earliest",
 }
 
 RULE_STATUS = {
@@ -121,7 +123,9 @@ RULE_STATUS = {
     "额外回合时机": "部分验证（雷的大回合末额外回合追加在队尾；大回合初、完整回合后待验证）",
     "状态叠加": "待验证（同名合并：叠层、次数相加、持续时间取长）",
     "毁灭伤害": "部分验证（双攻最大值倍率毁灭伤害 = floor(倍率 × max(超物攻, 超魔攻)) + 倍率百分数 × ceil((float32(面板破击率) + float32(战斗中破击率加成)) × 1100)；直接读取攻击者 stat(超物攻/超魔攻)，不减目标防御，不受攻方伤害提升、觉醒增伤、目标受伤降低/英雄技受伤减少影响，也不吃超杀气势与同次攻击暴击；固定数值毁灭伤害不加破击；先扣灵盾再扣生命。依据精灵试用 trial-19：茜茜 78 次逐点相等，天煞孤星固定值 1 次；格挡与是否有独立暴击判定待验证）；用户确认：毁灭伤害不会被格挡、免疫、闪避，也不会暴击（引擎的毁灭伤害本来就不走这些判定）",
-    "死亡复生": "待验证（不出队、不触发击杀）",
+    "死亡复生": "待验证（不出队、不触发击杀；多份按份保存，每次死亡只消耗一份——默认取最先获得的一份"
+              "（revive_pick=earliest），备选按 hp_rate × base_hp 最大的一份（highest）。每份的恢复值按"
+              "效果来源精灵基础生命值上限 × 该份自己的比例）",
     "灵初被动气势": "部分验证（灵初关 4 场：持有灵初被动的单位普攻不加基础气势）",
 }
 
@@ -133,7 +137,8 @@ _CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "
             "final_down": ("mul", "off"),
             "random_up_mode": ("add", "mul"), "break_rounding": ("f32_ceil", "exact"),
             "restraint": ("mul", "off"), "vigour_bonus": ("mul", "off"),
-            "whiteboard_floor": ("on", "off"), "whiteboard_floor_multiplier": ("ignore", "scale")}
+            "whiteboard_floor": ("on", "off"), "whiteboard_floor_multiplier": ("ignore", "scale"),
+            "revive_pick": ("earliest", "highest")}
 
 _NUMERIC = ("ult_threshold", "ult_cost", "normal_gain", "crit_factor", "block_factor")
 

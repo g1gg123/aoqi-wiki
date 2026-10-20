@@ -210,6 +210,9 @@ CONDITIONS = CONDITIONS + ("owner.morphed", "actor.relation_kind_not", "owner.to
 CONDITIONS = CONDITIONS + ("actor.is_alien", "actor.is_owner_or_alien")
 MORPH_STATUS = "变身"                              # 「变身为某单位」的状态名（见 Engine.begin_morph）
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
+# 伴生单位（克隆、异灵、天觉契约）不是玩家布置的单位：涉及「己阵单位」口径的条件（如
+# owner.top_power_same_race 的同种族战力比较）要排除它们，否则克隆体会把本体挤下去（第 1 批 T2）
+COMPANION_RELATION_KINDS = frozenset(("克隆", "异灵", "天觉契约"))
 FILTERS = ("tag", "not_tag", "target.base_job", "sex", "no_status", "status_from_owner",
            "hp_rate_lte", "hp_rate_gt", "race_in", "job_code_in")
 STATUSES = ("文档确认", "实战验证", "待验证")
@@ -1429,7 +1432,11 @@ def matches(cond, ctx, report_unsupported=None):
             owner, units = ctx.get("owner"), ctx.get("units") or {}
             if owner is None:
                 return False
-            peers = [u for u in units.values() if u.team == owner.team and u.alive and _race_ids(u) & _race_ids(owner)]
+            # 伴生单位（克隆、异灵、天觉契约）不参与比较：克隆体带着被克隆者的 power_max 与面板，
+            # 算进来会把本体判成「不是最高」，于是克隆体再克隆一次、占掉天觉要用的空位（第 1 批 T2）。
+            peers = [u for u in units.values() if u.team == owner.team and u.alive
+                     and _race_ids(u) & _race_ids(owner)
+                     and (u.spec.get("relation") or {}).get("kind") not in COMPANION_RELATION_KINDS]
             top = min(peers, key=lambda u: (-(u.spec.get("power_max") or 0), u.slot, u.uid), default=owner)
             if (top is owner) != want:
                 return False

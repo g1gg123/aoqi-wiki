@@ -65,6 +65,8 @@ def test_from_report_code_maps_example_grid_and_records_active_skills():
         {"id": "元素技:506917", "params": {"caster": "0:14"}}]
     assert inp["sources"]["formation_code"] == {
         "code": code, "hero_skill": 306913, "psychic_skill": 806898,
+        # 生效通灵技号归一后的值（规格 2026-10-20 通用缺口第 1 批 T11：代码原值另存 psychic_skill）
+        "psychic_skill_bound": 806898,
         "element_skills": [{"skill_id": 506917, "caster_uid": "0:14", "target_uid": "0:13"}],
     }
     assert inp["scene"]["active_psychic"]["0"] == 806898

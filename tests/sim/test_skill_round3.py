@@ -349,8 +349,11 @@ def test_ares_7397_legend_shield_limit_and_ult_support():
         eng.end_round()
     shields = [e for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:1"]
     assert [e["value"] for e in shields] == [3000, 3000, 3000]      # 每回合 1 次、共 3 次
-    revive = eng.statuses.get("0:2", "死亡复生")                     # 三次超杀给神攻队友，次数累加
-    assert revive is not None and revive.charges == 3 and revive.params["base_hp"] == 4000
+    # 三次超杀给神攻队友各一份[死亡复生·50%]，按份保存（规格 2026-10-20 通用缺口第 1 批 T15；
+    # 旧断言是合并成一份 charges=3，正是本次要修掉的「多份共用最后一次参数」行为）
+    revives = eng.statuses.get_all("0:2", "死亡复生")
+    assert len(revives) == 3
+    assert all(item.charges == 1 and item.params["base_hp"] == 4000 for item in revives)
     # 同回合第二次超杀时阿瑞斯在圣盾形态（只有前 3 个大回合会变身）：辅助气势最高神攻，150% 被辅助者基础生命
     assert [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"] == [1500] * 3
 

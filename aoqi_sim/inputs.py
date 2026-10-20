@@ -964,8 +964,21 @@ def _formation_occupants(decoded):
             if not isinstance(race, int) or isinstance(race, bool):
                 raise FormationCodeError("阵型代码第 %d 个精灵缺少本体 raceId" % (index + 1))
             occupants.append({"slot": slot, "base_race_id": race, "linked": linked,
-                              "order": index * 2 + int(linked)})
+                              "order": index * 2 + int(linked),
+                              # 关联条目的主人 raceId（用于判断天觉召唤/书灵：这两类不会出现在单位列表里）
+                              "owner_race": entry.get("r") if linked else None})
     return occupants
+
+
+def _is_created_by_engine(src, occupant):
+    """阵型代码里的这个关联条目是否由引擎开战时创建（天觉召唤）或根本不建单位（书灵）。
+
+    这两类本来就不在试用/PVP 的单位列表里，配对不上是正常的，不该报「对应不上我方单位」（T6）。
+    """
+    if not occupant.get("linked") or occupant.get("owner_race") is None:
+        return False
+    kind = carry_kind(src, occupant["owner_race"], occupant["base_race_id"])
+    return kind in ("天觉召唤", "书灵")
 
 
 def _unit_base_race(unit, race_info_by_id=None):
@@ -994,6 +1007,66 @@ def _record_formation_unmodeled(unmodeled, items):
             unmodeled[uid] = row
         if label not in row["entries"]:
             row["entries"].append(label)
+
+
+def normalize_active_psychic(src, psychic_skill, units, team=0, race_info_by_id=None):
+    """生效通灵技号归一（T11）：阵型代码写的是皮肤号时，改成本阵营实际能绑定的通灵技号。
+
+    阵型代码 `sc.p.i` 可能是**皮肤**的通灵技号（守阵里 7566 闪耀一刻·昆吾 → 807566），而上阵单位
+    按本体装配（单位的通灵技号是 807560）。`Engine._bind_psychics` 严格比对技能号，不等就静默跳过，
+    结果整场 0 次通灵（收魂、通灵形态、灵盾/复活、队伍效果全丢）。
+
+    归一顺序：
+    ① 本阵营已配对单位里有人自己的通灵技号（按它**自己的** raceId 取图鉴 `psychicsSkillNo`）就是它
+      → 原样使用；
+    ② 用 `protocol.dictionary_skill_index` 找出哪些 raceId 的通灵技是这个号，把它们归到本体；
+       若本阵营**恰好一只**已配对单位的本体在其中、且该单位自己的通灵技号非 0 → 改用那个号；
+    ③ 仍找不到 → 返回原值，并给出「在本阵营找不到对应的通灵师」的构建警告（引擎另报 unsupported）。
+
+    返回 (实际写进 `scene.active_psychic` 的号, [中文警告])。
+    """
+    value = _first_int(psychic_skill)
+    if value is None:
+        return psychic_skill, []
+    dictionary = src.get("dictionary") or {}
+    info = race_info_by_id if race_info_by_id is not None else race_info(dictionary)
+
+    def base_of(race):
+        race = _race_number(race)
+        entry = info.get(race) if isinstance(race, int) else None
+        return entry["base"] if entry is not None else race
+
+    own = []                                        # [(单位, 该单位自己的通灵技号或 None)]
+    for unit in units or ():
+        if not isinstance(unit, dict) or unit.get("team") != team:
+            continue
+        pet = dictionary.get(str(_race_number(unit.get("race_id"))))
+        skill = _psychic_skill_number(pet) if isinstance(pet, dict) else None
+        own.append((unit, skill))
+    if any(skill == value for _unit, skill in own):
+        return psychic_skill, []                    # ① 代码的号本来就是某只单位自己的通灵技号
+    from aoqi_client.protocol import dictionary_skill_index
+    index = dictionary_skill_index(dictionary, fields=("psychicsSkillNo",))
+    bases = {}                                      # 本体 → 拥有这个通灵技号的 raceId 列表
+    for item in index.get(str(value)) or ():
+        race = _race_number(item.get("race_id"))
+        if not isinstance(race, int):
+            continue
+        bases.setdefault(base_of(race), []).append(race)
+    matched = [(unit, skill, base_of(unit.get("race_id"))) for unit, skill in own
+               if skill and base_of(unit.get("race_id")) in bases]
+    if len(matched) == 1:                           # ② 唯一一只同本体的已配对单位
+        _unit, skill, base = matched[0]
+        skin = next((race for race in bases.get(base, ()) if race != base), None)
+        if skin is not None:
+            warning = ("生效通灵技 %d 属于皮肤 %d，已按本体 %d 的通灵技 %d 绑定"
+                       % (value, skin, base, skill))
+        else:
+            warning = ("生效通灵技 %d 与本体 %d 同源，已按该单位的通灵技 %d 绑定"
+                       % (value, base, skill))
+        return skill, [warning]
+    # ③ 找不到唯一可绑定的通灵师：原样写回，由引擎结算时报 unsupported
+    return psychic_skill, ["生效通灵技 %d 在本阵营找不到对应的通灵师" % value]
 
 
 def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, report_units=False, team=0):
@@ -1031,6 +1104,8 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
             occupant["unit"] = unit
             matched.append(occupant)
         for occupant in code_group[len(unit_group):]:
+            if _is_created_by_engine(src, occupant):
+                continue                    # 天觉由引擎开战时创建、书灵不建单位：本来就不在单位列表里
             warnings.append("代码格 %d 的本体 %s 对应不上%s" %
                             (occupant["slot"], base, location_name))
         for unit in unit_group[len(code_group):]:
@@ -1055,8 +1130,18 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
     psychic_skill = None if psychic_skill in (-1, 0, "-1", "0") else psychic_skill
     metadata = {"code": raw_code, "hero_skill": hero_skill, "psychic_skill": psychic_skill,
                 "element_skills": []}
-    if scene is not None and psychic_skill is not None:
-        scene.setdefault("active_psychic", {"0": None, "1": None})[str(team)] = psychic_skill
+    if psychic_skill is not None:
+        # 代码里的通灵技号可能是**皮肤**的通灵技号，而单位按本体装配：先归一到本阵营实际能绑定的号，
+        # 否则 `Engine._bind_psychics` 比对不等就静默跳过，整场 0 次通灵（T11）。
+        # metadata 里代码原值照旧留在 psychic_skill，归一后的值另存 psychic_skill_bound。
+        bound, psychic_warnings = normalize_active_psychic(
+            src, psychic_skill, [occupant["unit"] for occupant in matched], team, race_info_by_id)
+        metadata["psychic_skill_bound"] = bound
+        if scene is not None:
+            scene.setdefault("active_psychic", {"0": None, "1": None})[str(team)] = bound
+        for warning in psychic_warnings:
+            if warning not in warnings:
+                warnings.append(warning)
 
     element_skills, self_element_skills, unmodeled = [], [], []
     ts_part = sc_part.get("ts") if isinstance(sc_part, dict) else None

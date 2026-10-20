@@ -9,6 +9,14 @@ class CompanionError(ValueError):
     """伴生单位定义无法生成（中文原因）。"""
 
 
+# 克隆体不继承的「本体专属」字段：官方原文只说克隆复制**普攻、超杀、天命**（6777 造物铸生·以撒），
+# 超级英雄生命（almighty）、天觉模板与召唤（summon）、龙形态技能（form_skills）、书灵效果（book_*）、
+# 通灵技（psychic）都属于被克隆者自己的专属能力，克隆体不该带走——否则克隆终湮神会自己召唤天觉、
+# 自己加超级英雄生命（第 1 批 T2）。待验证：真实战报里克隆体是否确实没有这些痕迹。
+_CLONE_DROPPED_FIELDS = ("almighty", "summon", "book_effects", "book_race", "book_uid",
+                         "book_spec", "form_skills", "psychic")
+
+
 def companion_spec(owner_spec, kind, uid, slot, source_spec=None, virtual_contract=None):
     """生成克隆/异灵的单位定义（深拷贝，不改入参）。"""
     if kind == "克隆":
@@ -18,6 +26,9 @@ def companion_spec(owner_spec, kind, uid, slot, source_spec=None, virtual_contra
         # 继承契约复制来的插件（「继承:」前缀）属于契约精灵的天命，克隆体没有该契约，不带过去
         template["plugins"] = [item for item in template.get("plugins") or []
                                if not (item if isinstance(item, str) else item["id"]).startswith("继承:")]
+        # 只复制普攻、超杀、天命（含技能子句与词条插件）；本体专属能力随下面这些字段一起丢掉
+        for field in _CLONE_DROPPED_FIELDS:
+            template.pop(field, None)
         template["name"] = owner_spec.get("name") or template.get("name")
         # 攻击类型跟随被克隆者，数值取持有者面板对应的攻击（精灵试用 trial-35）
         kind_of_source = clone_attack_kind(source_spec)
