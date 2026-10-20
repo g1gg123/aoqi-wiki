@@ -162,3 +162,15 @@ python web_main.py                       # 重放查看器：浏览器打开 htt
 第四点优化合并前审查（2026-10-10）：最终验收见 `docs/research/2026-10-10-交接第四点优化-Codex验收与合并.md`。常规槽位与技能簿都不得把官方非攻击/未知类别默认成普攻；缺表保留旧输入兼容。Resources 保留三字段解包、provenance 为附加属性。start 明确清单缺失禁止换用其他版本；执行返回表显式传入优先重新解释原始 ses；跳过预测的记录仍保留纯观察。最终测试 3089 项、前端自检 37 项通过；89 场各既有检查不变。
 
 **通用缺口第 1 批**（2026-10-20，规格 `docs/research/2026-10-20-通用缺口第1批实现规格.md`，试用实验单 `docs/research/2026-10-20-PVP机制试用实验单-E系列.md`；DeepSeek 实现、Sonnet 子代理验收）：「拥有…」子句方括号外的剩余文字不再丢弃（生命上限提升 → 开战插件，裸属性提升 → `take()`，其余进未建模；`clauses.LIFE_MAX_UP_PATTERN` 认四种写法；`split_clauses` 认「换行 + 编号」）；`tools/check_initial_hp.py` 对全部灵初比对预览与 `begin()` 后生命（176 一致、7056/7217 是既有无法构建）并核对 trial-27 三个数；阵型代码皮肤通灵技号经 `inputs.normalize_active_psychic` 归本体（`psychic_skill_bound`），通灵师一个都没绑上时引擎 `unsupported`；[死亡复生] 每份单独保存，规则 `revive_pick`（earliest/highest，待验证）；克隆体去掉 almighty/summon/form_skills/psychic/book_*，`owner.top_power_same_race` 排除克隆/异灵/天觉；龙尊 >2 且缺极限战力时提示；天觉/书灵不报配对警告。回归不变。
+
+**通用缺口第 2 批**（2026-10-20，规格 `docs/research/2026-10-20-通用缺口第2批实现规格.md`；DeepSeek 实现、Sonnet 子代理验收、Claude 修正）：
+- **A 通灵形态子句**：通灵形态技能（`unit.psychic.form`）的普攻/超杀子句也装配了（`assemble.translate_skill`），插件 ID 是 `子句:<race>:psychic_form:<kind>:<n>`，带 `skill.id` 条件。
+  - 形态技能已在 `skill_book` 里时跳过形态循环。技能簿已经按 skill.id 翻译过，再翻一遍同一次出手会结算两次。
+  - 有形态时，本体子句也加本体 `skill.id` 条件。形态替换后技能类别不变，按类别触发会误触发。只有「与形态逐字相同、且形态不在技能簿里」的子句保持按类别触发。
+- **B 通灵灵盾/复活基数一律按面板生命**（`psychic_runtime._base`）。解析出的 `base`（「生命值上限」/「基础生命值上限」）只作元数据。依据：trial-28-c 法纳斯 6898 原文写「生命值上限」，战报灵盾 21 次都是 30% × 面板。DeepSeek 曾按字面改成开战生命上限，灵盾获得从 471/510 掉到 285/510，已撤回。
+- **C**：`owner.transformed` 按出手开始时的快照判断（`engine.action_transformed`）。
+- **D**：「获得无法行动」事件带 `event_status`；原文点名了状态的子句加 `event.status` 条件。
+- **E**：`model.TARGET_RULE_KINDS` 补上「敌阵最后」。缺参数的 `activate_on_gain` 词条跳过静态绑定，发放时用 `status.giver` 填 `caster`（7217）。
+- **F**：`coverage` 新增 `handler_unaudited` 清单和 `almighty` 栏；极限战斗力回退提示统一走 `Engine.report_power_fallback`；倒装写法的通灵技（806254/806248）能解析了。
+- **coverage**：176/2 → 168/10。新增的 8 只「部分」都是形态子句没译全：女帝、无限未来、究、诺雅 7447/7471（「攻击目标与敌阵最后1位」这个技能骨架还解析不了）。
+- **验收**：4233 passed。回归逐点相等 1261/1929、含区间 1613/1929，不变；额外出手 426/508 → 426/506、通灵之魂 972 → 973，都是 jlsy-1 的小改善。
