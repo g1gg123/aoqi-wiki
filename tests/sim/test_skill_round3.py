@@ -414,7 +414,10 @@ def test_ji_transforms_into_contract_for_one_link_action():
     eng._drain_extra()                                              # 连携：回气储备补到 100 → 契约超杀
     acts = [e for e in eng.log if e["type"] == "出手" and e["actor"] == "0:1"]
     assert [(e["skill_id"], e["extra"]) for e in acts] == [(207535, None), (207397, "连携")]
-    assert not eng.statuses.has("0:1", "变身契约")                  # 那次出手结束后变回
+    # [变身契约]目前仍按「结束后变回」处理（E 系列 D 只改属性切换，不改持续时机）：e6「恶」记录 9 的
+    # 额外普攻按原文可能仍在变身内，但把状态延长到整个额外出手链会让 10-07 奇迹队等旧场次回归退步
+    # （逐点相等 1261→1258），故未启用，留给验收方决定。
+    assert not eng.statuses.has("0:1", "变身契约")
     assert eng.skill_for(u, "ultimate")["id"] == 207535
     shields = [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:1"]
     assert shields == [4000]                                        # 变身出手时自身超杀效果不再触发

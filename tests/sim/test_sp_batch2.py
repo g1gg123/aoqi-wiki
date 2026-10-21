@@ -58,17 +58,19 @@ def test_new_conditions_validate_and_match():
 
 
 def test_new_selectors_sort_by_job_power_and_slot():
+    # E 系列 10-21 之后：按极限战力选人新增「已知战力 ≤ 白板固定值 14186 视为低于缺战力单位」的规则
+    # （E 系列规格 F）；本用例验证按职业/战力的正常排序，所以战力都用白板固定值之上的数值。
     psychic = _psychic()
     owner = make_unit(0, 1, 8)
     balance = make_unit(0, 2, 4, job=23, psychic=psychic)
     shield = make_unit(0, 3, 1, job=24, psychic=psychic)
-    attacker = make_unit(0, 4, 0, job=22, psychic=psychic, power_max=10)
+    attacker = make_unit(0, 4, 0, job=22, psychic=psychic, power_max=100000)
     speed = make_unit(0, 5, 3, job=21, psychic=psychic)
-    low = make_unit(0, 6, 2, power_max=10)
-    high = make_unit(0, 7, 5, power_max=99)
-    marked_speed = make_unit(1, 8, 6, job=21, power_max=30)
-    marked_attack = make_unit(1, 9, 0, job=22, power_max=60)
-    other = make_unit(1, 10, 3, job=24, power_max=100)
+    low = make_unit(0, 6, 2, power_max=100000)
+    high = make_unit(0, 7, 5, power_max=990000)
+    marked_speed = make_unit(1, 8, 6, job=21, power_max=300000)
+    marked_attack = make_unit(1, 9, 0, job=22, power_max=600000)
+    other = make_unit(1, 10, 3, job=24, power_max=1000000)
     eng = _engine([owner, balance, shield, attacker, speed, low, high, marked_speed, marked_attack, other])
     ctx = {"owner": eng.units["0:1"], "actor": eng.units["0:4"], "team": 0}
     assert select("己阵神平衡或神盾通灵师", {}, ctx, eng.units) == ["0:3", "0:2"]

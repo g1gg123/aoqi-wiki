@@ -48,7 +48,9 @@ def test_lei_appends_round_end_turns():
         eng.begin_round(n)
         tails.append(eng.queue.snapshot()[1])
         eng.end_round()
-    assert tails == [["1:9", "1:9"], ["1:9"] * 3, ["1:9"] * 4, ["1:9"] * 4]
+    # E 系列 10-21 之后：e9 实测[战神不息]每大回合 +1、点数不消耗（原文「前3个大回合」不成立），
+    # 第 4 大回合的队列是 1（常规）+ 4（不息追加）。
+    assert tails == [["1:9", "1:9"], ["1:9"] * 3, ["1:9"] * 4, ["1:9"] * 5]
 
 
 def test_api_units_listing():

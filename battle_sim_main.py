@@ -30,7 +30,7 @@ from aoqi_sim.engine import Engine, SimulationError
 from aoqi_sim.handlers import load_handlers, load_scene_handlers
 from aoqi_sim.inputs import (apply_unit_panels, apply_unit_plugins, from_formation, from_report,
                              lineup_from_input, load_lineup, parse_unit_panel, parse_unit_plugin,
-                             save_lineup)
+                             parse_unit_template, save_lineup)
 from aoqi_sim.lingchu_status import lingchu_status, status_text
 from aoqi_sim.model import InputError
 from aoqi_sim.opponents import opponents_from_messages, opponents_from_pcap
@@ -182,11 +182,24 @@ def cmd_from_report(a, downloader):
     fetched = _fetch_sources(a)
     src = load_sources(fetched.files, provenance=getattr(fetched, "provenance", None))
     overrides = _read_json(a.enemy_panels) if not trial and a.enemy_panels else None
+    unit_templates = {}
+    for spec in getattr(a, "unit_template", None) or []:
+        if spec["uid"] in unit_templates:
+            raise ValueError("--unit-template 重复指定单位 %s" % spec["uid"])
+        unit_templates[spec["uid"]] = spec["template"]
+    if unit_templates and not trial:
+        selection_warnings.append("--unit-template 只在试用模式（--trial）下生效，已忽略")
+        unit_templates = {}
     inp, warnings = from_report(src, battle, raws, [] if trial else a.swap or [],
                                 None if trial else a.formation, overrides,
                                 scene=scene, own_element_skills=a.element_skill or (), opponent=opponent,
                                 trial=trial, formation_code=getattr(a, "code", None),
+                                unit_templates=unit_templates,
                                 **_assembly(a, plugins))
+    if unit_templates:
+        present = {unit["uid"] for unit in inp.get("units") or []}
+        for uid in sorted(set(unit_templates) - present):
+            warnings.append("--unit-template 指定的单位 %s 不在本场战报里" % uid)
     if a.unit_plugin:
         apply_unit_plugins(inp, a.unit_plugin, plugins)
     unit_panel_notices = []
@@ -507,11 +520,13 @@ def main(argv=None):
     r.add_argument("--element-skill", type=int, action="append", help="我方元能技技能号（战报不记录，可重复）")
     r.add_argument("--code", help="阵型代码（读取我方元素技目标、英雄技与通灵技）")
     r.add_argument("--trial", action="store_true",
-                   help="精灵试用战报：双方都按养成模板 5 装配面板，忽略背包与对手记录")
+                   help="精灵试用战报：双方都按养成模板装配面板（默认逐只自动识别，识别不到用模板 5），忽略背包与对手记录")
     r.add_argument("--unit-plugin", action="append", type=parse_unit_plugin,
                    help="给单位加/去插件（试用界面手动改的星神、星轮）：阵营:单位ID=插件ID，去掉写 =-插件ID，可重复")
     r.add_argument("--unit-panel", action="append", type=parse_unit_panel,
                    help="按单位覆盖面板（精灵试用白板精英等）：阵营:单位ID=字段=数值,…，可重复")
+    r.add_argument("--unit-template", action="append", type=parse_unit_template,
+                   help="强制指定试用单位的养成模板（优先于自动识别）：阵营:单位ID=模板号（2/3/5），可重复")
     r.add_argument("--out", required=True, help="输出的战斗输入 JSON")
     r.add_argument("--cache", default=str(HERE / "cache"))
     r.add_argument("--offline-cache", action="store_true",

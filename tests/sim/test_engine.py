@@ -28,8 +28,11 @@ def test_skill_target_rule_selects_highest_power_enemy():
 
 
 def test_skill_target_rule_without_complete_power_falls_back_and_reports_unsupported():
+    # E 系列 10-21 之后：按极限战力选人新增「已知战力 ≤ 白板固定值 14186 视为低于缺战力单位」的规则
+    # （E 系列规格 F）。本用例验证的是「部分候选缺战力、又不能用白板阈值比较时退回按格子顺序」，
+    # 所以把已知战力放到白板固定值之上，保持原口径。
     result = run_target_rule("战力最高", [
-        make_unit(1, 2, 0, hp=100000, power_max=100),
+        make_unit(1, 2, 0, hp=100000, power_max=10 ** 8),
         make_unit(1, 3, 1, hp=100000),
     ])
     hit = next(event for event in kinds(result, "伤害") if event["actor"] == "0:1")

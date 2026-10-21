@@ -558,10 +558,14 @@ def test_pick_target_power_rule_reports_unified_hint_once():
 
 
 def test_pick_target_power_rule_keeps_partial_missing_message():
-    """F3：只有部分候选缺 power_max 时保持原提示（不改成统一提示）。"""
+    """F3：只有部分候选缺 power_max 时保持原提示（不改成统一提示）。
+
+    E 系列 10-21 之后：已知战力 ≤ 白板固定值 14186 时改走白板阈值规则，所以这里把已知战力放到
+    白板固定值之上，保持本用例验证的「部分缺战力退回并提示」口径。
+    """
     attacker = make_unit(0, 1, 0, speed=10000)
     attacker["skills"]["normal"]["target_rule"] = {"kind": "战力最高"}
-    enemies = [make_unit(1, 2, 0, hp=100000, power_max=100), make_unit(1, 3, 1, hp=100000)]
+    enemies = [make_unit(1, 2, 0, hp=100000, power_max=10 ** 8), make_unit(1, 3, 1, hp=100000)]
     result = Engine(make_input([attacker] + enemies, max_rounds=1), {}).run()
     messages = [item["message"] for item in result["unsupported"]]
     assert any("技能 101 的选目标规则需要极限战斗力" in message for message in messages)

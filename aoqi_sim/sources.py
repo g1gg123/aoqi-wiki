@@ -317,6 +317,97 @@ def template_panel(src, race_id, strengthen_id=5, wildcard_converted=True):
             "codes": codes, "panel": panel, "warnings": warnings}
 
 
+# 试用模式逐只识别养成模板的尝试顺序（模板 2 与 5 在「万变金星不转换」口径下常常完全相同，按 5→3→2 优先）
+TRIAL_TEMPLATE_ORDER = (5, 3, 2)
+TRIAL_TEMPLATE_NOTE = ("依次试模板 5、3、2；允许的差值是 0 或正好等于本方英雄技的生命定值；"
+                       "都不命中时仍用模板 5")
+
+
+def trial_template_panel(src, race, template_id):
+    """试用单位按指定模板算面板：与既有试用口径一致，万变金星不转换（wildcard_converted=False）。"""
+    return template_panel(src, race, template_id, wildcard_converted=False)
+
+
+def trial_initial_max_hp(src, panel, legend_rate=0.0, hero_hp=0, hero_stats=0, super_hp=0, book_rate=0.0):
+    """按 `fill_initial`/`initial.py` 同一套开战公式，由面板算单个单位的开战生命上限。
+
+    顺序沿用 initial.initial_state：书灵 → 关卡（试用没有）→ 天命技 → 英雄技定值+超级英雄定值 →
+    面板防暴率 ≥200% 时 ×1.25（向下取整）。**例外**：超级英雄（7580）的 5 万定值按实测加在
+    ×1.25 之后（e8 敌阵 7532：5,057,898 + 50,000 = 5,107,898，而不是 (4,046,319+50,000)×1.25）；
+    英雄技定值仍在 ×1.25 之前（同场 7532 我方：floor((4,046,319+50,000)×1.25) = 5,120,398）。
+    hero_stats 只影响四项超属性，对生命上限无影响，这里仍然传入以保持与 fill_initial 同一口径。
+    返回 int；面板缺少生命字段时返回 None。
+    """
+    if not isinstance(panel, dict) or not panel.get("生命"):
+        return None
+    state = initial_state(panel, 0.0, legend_rate, int(hero_hp or 0), int(hero_stats or 0),
+                          book_rate=book_rate)
+    return int(state["max_hp"]) + int(super_hp or 0)
+
+
+def detect_trial_template(src, race, reported_max_hp, initial_ctx=None):
+    """试用单位按开战生命上限逐只识别养成模板 → `{"template", "basis", "candidates"}`。
+
+    E 系列（2026-10-21）：试用时每只精灵的养成模板不全是模板 5（战报逐只核对见
+    `docs/research/2026-10-21-E系列试用结论与修复规格.md` 第三节 A）。依次试 TRIAL_TEMPLATE_ORDER
+    里的模板，用与 fill_initial 同一套开战公式算出开战生命上限与战报值比：
+    - 差值 0 → 命中；差值正好等于本方英雄技的生命定值 → 命中（basis 注明）；
+    - 战报当前生命与生命上限不同时（上限被开战效果单独提高过，例如 e5 6567 面板 4,179,173 /
+      上限 5,223,966 = 面板 ×1.25），max_hp 都不中时再拿当前生命比一次；
+    - 多个命中按 5→3→2 的顺序取第一个；都不命中时仍用模板 5。
+    initial_ctx 可选键：legend_rate、hero_hp、hero_stats、super_hp、book_rate、reported_hp。
+    `candidates` 是 {模板号字符串: 该模板算出的开战生命上限}，供写报告与 warning。
+    """
+    ctx = dict(initial_ctx or {})
+    candidates = {}
+    for template_id in TRIAL_TEMPLATE_ORDER:
+        try:
+            panel = trial_template_panel(src, race, template_id)["panel"]
+        except (KeyError, PanelError, TypeError, ValueError):
+            panel = None
+        value = trial_initial_max_hp(src, panel, ctx.get("legend_rate", 0.0), ctx.get("hero_hp", 0),
+                                     ctx.get("hero_stats", 0), ctx.get("super_hp", 0),
+                                     ctx.get("book_rate", 0.0))
+        candidates[str(template_id)] = value
+    allowed = {0}
+    hero_hp = int(ctx.get("hero_hp") or 0)
+    # 英雄技的生命定值与超级英雄（7580）的生命定值都是开战公式外加的整份定值；比对时允许它们的
+    # 正负差（口径不统一时也能识别，例如灵盾 100% 基础生命按面板算、不含这两份定值）。
+    super_hp = int(ctx.get("super_hp") or 0)
+    for amount in (hero_hp, super_hp, hero_hp + super_hp):
+        if amount:
+            allowed.update((amount, -amount))
+    reported = _number(reported_max_hp)
+    for template_id in TRIAL_TEMPLATE_ORDER:
+        value = candidates[str(template_id)]
+        if value is None or reported is None:
+            continue
+        delta = reported - value
+        if delta == 0:
+            return {"template": template_id, "basis": "开战生命一致", "candidates": candidates}
+        if delta in allowed:
+            return {"template": template_id, "basis": "开战生命一致（含英雄技定值）",
+                    "candidates": candidates}
+    reported_hp = _number(ctx.get("reported_hp"))
+    if reported_hp is not None and reported_hp != reported:
+        for template_id in TRIAL_TEMPLATE_ORDER:
+            value = candidates[str(template_id)]
+            if value is not None and reported_hp - value in allowed:
+                return {"template": template_id, "basis": "开战当前生命一致", "candidates": candidates}
+    return {"template": 5, "basis": "都不符，按模板5", "candidates": candidates}
+
+
+def _number(value):
+    """战报数值 → int/float；缺失或非数值返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(number) if number.is_integer() else number
+
+
 def enemy_panels(src, formation_id):
     """返回 ({单位ID: 敌方单位信息}, 布阵其余字段, warnings)。"""
     formation = src["formations"].get(str(formation_id))

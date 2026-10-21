@@ -34,9 +34,11 @@ def test_power_rules_ignore_hidden_when_possible_and_sort_by_power_slot_uid():
 
 
 def test_power_rules_return_none_when_any_candidate_power_is_missing_or_bool():
+    # E 系列 10-21 之后：按战力选人新增「已知战力 ≤ 白板固定值 14186 视为低于缺战力单位」的规则，
+    # 所以这里的已知战力用白板固定值之上的数值，保持本用例验证的「部分缺战力退回」口径。
     enemies = [("known", 0), ("unknown", 1)]
-    assert choose({"kind": "战力最高"}, 0, enemies, power={"known": 100, "unknown": None}) is None
-    assert choose({"kind": "战力最低"}, 0, enemies, power={"known": 100, "unknown": True}) is None
+    assert choose({"kind": "战力最高"}, 0, enemies, power={"known": 10 ** 8, "unknown": None}) is None
+    assert choose({"kind": "战力最低"}, 0, enemies, power={"known": 10 ** 8, "unknown": True}) is None
 
 
 def test_hidden_and_restrained_rules_prioritize_matching_enemies():

@@ -20,7 +20,7 @@ from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
 from .skills import parse_skill
 from .carry import carry_kind
-from .sources import (_skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw,
+from .sources import (_legend, _skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw,
                       team_heroes, template_panel)
 from .transform import (SELF_ELEMENT_SKILL, element_skill_attribute, self_element_attribute,
                         self_element_skill_of, transform_skill, transform_type)
@@ -1795,11 +1795,15 @@ def _identify_clones(units, warnings, linked_units):
 
 
 
-def _infer_relations(units, warnings):
-    """未明确关联的同格单位按起始气势推断主体，其余归为神使。
+def _infer_relations(units, warnings, src=None):
+    """未明确关联的同格单位按初始气势推断主体，其余归为神使。
 
     主体取起始气势最高者（并列时取先出现者）；同格超过两个单位时同样处理，不报错。
+    给了 src 时先查官方携带配置：组内一只是另一只的「神使/书灵」候选时，主人是主体（E 系列
+    「e5 队列初始化」：右阵 7078 与 6862 同格且没有身份标记，7078 携同 6862，战报只有 7078
+    在常规队列里；只按气势会并列取先出现者，把 7078 误判成神使）。
     """
+    from .carry import carry_kind
     groups = {}
     for u in units:
         if u.get("relation") is not None or _clone_flag(u, "ias") is True or (u.get("observation") or {}).get("unresolved_clone"):
@@ -1808,21 +1812,197 @@ def _infer_relations(units, warnings):
     for (team, slot), group in sorted(groups.items()):
         if len(group) < 2:
             continue
-        main = group[0]
-        for u in group[1:]:
-            if _vigour(u) > _vigour(main):
-                main = u
+        main, carried_by_official = None, False
+        if src is not None:
+            for owner in sorted(group, key=lambda unit: (unit.get("slot", 0), unit.get("uid", ""))):
+                if any(carry_kind(src, owner.get("race_id"), other.get("race_id")) in ("神使", "书灵")
+                       for other in group if other is not owner):
+                    main, carried_by_official = owner, True
+                    break
+        if main is None:
+            main = group[0]
+            for u in group[1:]:
+                if _vigour(u) > _vigour(main):
+                    main = u
         for u in group:
             if u is main or u.get("relation") is not None:
                 continue
             u["relation"] = {"kind": "神使", "owner": main["uid"]}
-            warnings.append("队 %d 的 %d 号格有多个单位，战报不含关联信息，按同格推断 %s 为 %s 的神使（待验证）"
-                            % (team, slot, u["uid"], main["uid"]))
+            warnings.append("队 %d 的 %d 号格有多个单位，战报不含关联信息，按%s推断 %s 为 %s 的神使（待验证）"
+                            % (team, slot, "官方携带配置" if carried_by_official else "同格起始气势",
+                               u["uid"], main["uid"]))
+
+
+# ---------------------------------------------------------------- 试用养成模板逐只识别（E 系列 A，2026-10-21）
+
+
+def _trial_companion(unit):
+    """试用模板识别不参与的单位：白板、克隆体、异灵、天觉契约（战报里没有它们的养成模板）。"""
+    relation_kind = (unit.get("relation") or {}).get("kind")
+    if relation_kind in ("克隆", "异灵", "天觉契约") or "克隆" in (unit.get("tags") or ()):
+        return True
+    if _clone_flag(unit, "ias") is True:
+        return True
+    from .engine import WHITEBOARD_RACES
+    return _race_number(unit.get("race_id")) in WHITEBOARD_RACES
+
+
+def _trial_super_hp(src, units):
+    """超级英雄（7580 系）给本方的生命定值；克隆体不继承超级英雄效果（E11），按克隆关系排除。"""
+    from .carry_runtime import hero_hp_value
+    out = {0: 0, 1: 0}
+    for unit in units:
+        if (unit.get("relation") or {}).get("kind") == "克隆" or _clone_flag(unit, "ias") is True:
+            continue
+        race = unit.get("race_id")
+        try:
+            base = int(template_key(race, src.get("dictionary") or {}))
+        except (TypeError, ValueError):
+            continue
+        if base != 7580:
+            continue
+        meta = (src.get("almighty") or {}).get(race) or unit.get("almighty")
+        amount = hero_hp_value(meta)
+        if amount:
+            out[unit["team"]] = amount
+    return out
+
+
+def _trial_legend_rates(src, units, race_bases):
+    """每个单位的开战天命生命上限比例；7573 的「己阵使用灵初路因加德则 +100%」按同阵判断。
+
+    与 `lineup.fill_initial` 的 7573 特例同一口径（这里只是提前算出来供模板识别用）。
+    """
+    rates = {}
+    for unit in units:
+        try:
+            rates[unit["uid"]] = _legend(src, unit.get("race_id"))[1]
+        except (KeyError, TypeError, ValueError):
+            rates[unit["uid"]] = 0.0
+    for unit in units:
+        race = _race_number(unit.get("race_id"))
+        base = race_bases.get(race, race)
+        if base != 7573:
+            continue
+        if not any(other is not unit and race_bases.get(_race_number(other.get("race_id")),
+                                                        _race_number(other.get("race_id"))) in (7573, 7580)
+                   for other in units):
+            continue
+        text = _skill_desc(src, _legend(src, 7573)[0]) or ""
+        if "若己阵使用了灵初路因加德" not in text:
+            continue
+        match = re.search(r"生命值?[和与]生命值?上限提升(\d+)%", text)
+        if match:
+            rates[unit["uid"]] = rates.get(unit["uid"], 0.0) + int(match.group(1)) / 100.0
+    # 极 7532「携带五王/龙脉五王作为契约精灵时获得契约精灵的神运技效果」会把契约天命的
+    # 「拥有…生命值与生命上限提升」也继承过来（e10-a：7532 契约 6790 有 +200%，开战 15,173,696 =
+    # 模板 3 面板 4,046,319 ×3 ×1.25），模板识别要按继承后的天命比例算。
+    units_by_uid = {unit["uid"]: unit for unit in units}
+    for unit in units:
+        base = race_bases.get(_race_number(unit.get("race_id")), _race_number(unit.get("race_id")))
+        inherited = INHERIT_CONTRACT.get(base)
+        if not inherited:
+            continue
+        for contract in units:
+            relation = contract.get("relation") or {}
+            if relation.get("owner") != unit["uid"] or relation.get("kind") not in ("契约", "召唤"):
+                continue
+            contract_base = race_bases.get(_race_number(contract.get("race_id")),
+                                           _race_number(contract.get("race_id")))
+            if contract_base not in inherited:
+                continue
+            rates[unit["uid"]] = rates.get(unit["uid"], 0.0) + _legend(src, contract.get("race_id"))[1]
+    return rates
+
+
+def _trial_book_rates(src, units):
+    """书灵生命上限倍率：按 fill_initial 口径，取本单位神使携带的书灵本体对。"""
+    from .initial import companion_hp_rate
+    dictionary = src.get("dictionary") or {}
+    rates = {}
+    for unit in units:
+        for other in units:
+            relation = other.get("relation") or {}
+            if relation.get("kind") != "神使" or relation.get("owner") != unit["uid"]:
+                continue
+            try:
+                rates[unit["uid"]] = companion_hp_rate(
+                    int(template_key(unit.get("race_id"), dictionary)),
+                    int(template_key(other.get("race_id"), dictionary)))
+            except (TypeError, ValueError):
+                rates[unit["uid"]] = 0.0
+    return rates
+
+
+def detect_trial_templates(src, battle, units, progressions, trial_units, warnings, unit_templates=None):
+    """试用模式按战报开战生命逐只识别养成模板，并重建面板与养成编码（E 系列 A，2026-10-21）。
+
+    识别口径见 `sources.detect_trial_template`。参与识别的只有真实精灵：白板、克隆体、异灵、天觉契约
+    不参与（它们没有养成模板）。识别结果写回 `progressions`（装配插件按最终模板）与 `trial_units`，
+    返回 `{uid: {"template", "basis", "candidates"}}`；`unit_templates` 是命令行 `--unit-template`
+    强制指定的 {uid: 模板号}，优先于自动识别。
+    """
+    from .sources import detect_trial_template, trial_template_panel
+    heroes = {team: hero_entry(src, sid) for team, sid in team_heroes(battle).items()}
+    super_hp = _trial_super_hp(src, units)
+    race_bases = _report_race_bases(src)
+    legend_rates = _trial_legend_rates(src, units, race_bases)
+    book_rates = _trial_book_rates(src, units)
+    forced = unit_templates or {}
+    detected_all = {}
+    for unit in units:
+        if (unit.get("initial") or {}).get("max_hp") is None:
+            continue
+        if _trial_companion(unit):
+            continue
+        try:
+            base_template = trial_template_panel(src, unit.get("race_id"), 5)
+        except (KeyError, PanelError, TypeError, ValueError):
+            continue
+        if base_template.get("panel") is None:
+            continue                                    # 无模板 5 的单位沿用既有「没有养成模板 5」告警
+        hero = heroes.get(unit["team"]) or {}
+        context = {"legend_rate": legend_rates.get(unit["uid"], 0.0),
+                   "hero_hp": int(hero.get("hp") or 0),
+                   "hero_stats": int(hero.get("stats") or 0),
+                   "super_hp": super_hp.get(unit["team"], 0),
+                   "book_rate": book_rates.get(unit["uid"], 0.0),
+                   "reported_hp": (unit.get("initial") or {}).get("hp")}
+        try:
+            detected = detect_trial_template(src, unit.get("race_id"),
+                                             (unit.get("initial") or {}).get("max_hp"), context)
+        except (KeyError, PanelError, TypeError, ValueError) as exc:
+            warnings.append("试用单位 %s（%s）养成模板识别失败，面板按模板 5：%s"
+                            % (unit.get("fighter_id"), unit.get("name") or "", exc))
+            continue
+        forced_template = forced.get(unit["uid"])
+        if forced_template is not None:
+            detected = {"template": forced_template, "basis": "命令行指定",
+                        "candidates": detected.get("candidates") or {}}
+        template_id = detected["template"]
+        if template_id != 5:
+            template_info = trial_template_panel(src, unit.get("race_id"), template_id)
+            if template_info.get("panel") is not None:
+                unit["panel"] = _panel_keys(template_info["panel"])
+                progressions[unit["uid"]] = template_info.get("codes") or {}
+                trial_units[unit["uid"]] = template_info.get("template_key") or trial_units.get(unit["uid"])
+                warnings += ["试用单位 %s：%s" % (unit.get("fighter_id"), warning)
+                             for warning in template_info.get("warnings") or []]
+        if detected["basis"].startswith("都不符"):
+            candidates = detected.get("candidates") or {}
+            warnings.append(
+                "试用单位 %s（%s）开战生命 %s 与已实现模板都不符（模板5→%s，模板3→%s，模板2→%s），"
+                "面板按模板 5，灵盾与伤害可能失真"
+                % (unit.get("fighter_id"), unit.get("name") or "",
+                   (unit.get("initial") or {}).get("max_hp"), candidates.get("5"),
+                   candidates.get("3"), candidates.get("2")))
+        detected_all[unit["uid"]] = detected
+    return detected_all
 
 
 def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None,
                 entry_ids=(), handler_races=(), plugins=None, own_element_skills=(), opponent=None, trial=False,
-                formation_code=None):
+                formation_code=None, unit_templates=None):
     """战报 → BattleInput。开战值（生命、气势、灵盾）直接取自战报；面板：我方按背包编码重算（可替换星神），
     敌方依次取布阵模板（formation_id）、对手原始记录和用户提供的面板，都没有时为 None。契约关系来自我方sppl、敌方sepi，
     其余同格多个单位按起始气势推断（见 _infer_relations）。
@@ -1839,7 +2019,13 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     decoded_formation = decode(formation_code) if formation_code is not None else None
     warnings = []
     trial_units = {}
+    whiteboard_races = ()
+    whiteboard_power_max = 0
     if trial:
+        from .engine import WHITEBOARD_RACES
+        from .rules.target import WHITEBOARD_POWER_MAX
+        whiteboard_races = WHITEBOARD_RACES
+        whiteboard_power_max = WHITEBOARD_POWER_MAX
         if (raws or swaps or opponent or formation_id not in (None, "") or enemy_panel_overrides):
             warnings.append("试用模式忽略背包/对手/布阵面板来源")
         raws = {}
@@ -2010,6 +2196,10 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             unit["tags"].append("天觉契约兽")
             linked_units.append({"uid": unit["uid"], "kind": "天觉契约兽",
                                  "record_id": record.get("id"), "owner": contract_candidate["owner"]})
+        if trial and _race_number(f.get("race_id")) in whiteboard_races:
+            # 试用白板精英的极限战斗力固定为 14186（用户 2026-10-06 确认；E 系列 F，2026-10-21）。
+            # 按极限战斗力选目标的技能（如 7546 天命给敌阵战力最高的神攻/神速发[解神印记]）不再退回按格子选。
+            unit["power_max"] = whiteboard_power_max
         if team == 1 and fid in enemies:
             reduction = (enemies[fid].get("stage") or {}).get("双防降低定值")
             if reduction:
@@ -2117,7 +2307,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                 linked["relation"] = {"kind": "天觉契约", "owner": owner["uid"]}
     _identify_aliens(units, warnings)
     _identify_clones(units, warnings, linked_units)
-    _infer_relations(units, warnings)     # 克隆体的面板取本体，须先于下面的「没有面板」告警
+    _infer_relations(units, warnings, src)     # 克隆体的面板取本体，须先于下面的「没有面板」告警
     if decoded_formation is not None:
         for entry in decoded_formation.get("ps") or []:
             linked_entry = entry.get("a") or {}
@@ -2145,6 +2335,12 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         warnings.append("队 %d 单位 %s（%s）为 %s 的异灵，复制本体面板（生命已核对，攻防待验证）"
                         % (unit["team"], unit["fighter_id"], unit.get("name"), owner["uid"]))
         linked_units.append({"uid": unit["uid"], "kind": "异灵", "record_id": None, "owner": owner["uid"]})
+    # 试用养成模板逐只识别（E 系列 A，2026-10-21）：必须在关系识别（克隆/异灵/天觉）之后、装配插件之前，
+    # 因为模板换了面板与养成编码（星神/元魂/星轮插件）都要跟着换。
+    trial_template_sources = None
+    if trial:
+        trial_template_sources = detect_trial_templates(src, battle, units, progressions, trial_units,
+                                                       warnings, unit_templates=unit_templates)
     for unit in units:
         if unit["panel"] is None:
             warnings.append("队 %d 单位 %s（%s）没有面板，涉及它的伤害将标记为不支持"
@@ -2209,6 +2405,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         result["sources"]["enemy_transform"] = transform_metadata
     if trial:
         result["sources"]["trial"] = {"template_id": 5, "units": trial_units}
+        if trial_template_sources:
+            result["sources"]["trial_template"] = trial_template_sources
     if src.get("provenance"):
         # 线上 fetch 的真实 Resources 来源清单（版本选择依据、指纹、表提取状态）随输入留档
         result["sources"]["provenance"] = copy.deepcopy(src["provenance"])
@@ -2510,6 +2708,23 @@ def apply_unit_plugins(inp, specs, library):
             plugins.pop(ids.index(spec["plugin"]))
     inp.setdefault("sources", {})["unit_plugins"] = list(specs)
     return inp
+
+
+_UNIT_TEMPLATE = re.compile(r"^(\d+:\d+)=(\d+)$")
+# 试用养成模板识别/命令行指定只支持这些已实现模板（模板 1/4/7 的列语义已查清但面板来源未建模，见报告）
+SUPPORTED_TRIAL_TEMPLATES = (2, 3, 5)
+
+
+def parse_unit_template(text):
+    """「阵营:单位ID=模板号」→ {uid, template}；只接受已实现的模板 2/3/5。"""
+    match = _UNIT_TEMPLATE.match(str(text).replace(" ", ""))
+    if not match:
+        raise ValueError("单位养成模板写法应为 阵营:单位ID=模板号：%s" % text)
+    template = int(match.group(2))
+    if template not in SUPPORTED_TRIAL_TEMPLATES:
+        raise ValueError("暂不支持养成模板 %d（目前支持 %s）：%s"
+                         % (template, "、".join(str(x) for x in SUPPORTED_TRIAL_TEMPLATES), text))
+    return {"uid": match.group(1), "template": template}
 
 
 _UNIT_PANEL = re.compile(r"^(\d+:\d+)=(.+)$")

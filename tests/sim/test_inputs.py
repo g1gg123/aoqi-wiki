@@ -538,7 +538,7 @@ def test_from_report_infers_same_slot_relation():
     assert units["1:900002"]["relation"] is None                                    # 起始气势 100 → 主体
     assert units["1:5"]["relation"] is None and units["0:2102"]["relation"] is None  # 不同格不受影响
     assert warnings.count(
-        "队 1 的 8 号格有多个单位，战报不含关联信息，按同格推断 1:900001 为 1:900002 的神使（待验证）") == 1
+        "队 1 的 8 号格有多个单位，战报不含关联信息，按同格起始气势推断 1:900001 为 1:900002 的神使（待验证）") == 1
     assert "同格" in out["sources"]["note"] and "神使" in out["sources"]["note"]
 
 
@@ -549,7 +549,8 @@ def test_from_report_same_slot_three_units_and_tie():
     assert units["1:900001"]["relation"] is None                       # 气势并列时取先出现者做主体
     assert units["1:900002"]["relation"] == {"kind": "神使", "owner": "1:900001"}
     assert units["1:900003"]["relation"] == {"kind": "神使", "owner": "1:900001"}
-    assert sum(1 for w in warnings if "按同格推断" in w) == 2           # 每个被推断的单位一条警告
+    # E 系列 10-21 之后：先查官方携带配置，查不到才按同格起始气势推断（警告文本带「按同格起始气势」）
+    assert sum(1 for w in warnings if "按同格起始气势推断" in w) == 2   # 每个被推断的单位一条警告
 
 
 def test_from_formation_instance_choice_must_match_base():

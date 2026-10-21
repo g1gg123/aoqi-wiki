@@ -12,7 +12,7 @@ from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job, has_job_code, job_codes
 from .miracle import MIRACLE_NAMES
 from .model import CONTRACT_KINDS
-from .rules.target import POWER_MAX_FALLBACK_HINT
+from .rules.target import POWER_MAX_FALLBACK_HINT, POWER_MAX_WHITEBOARD_HINT, WHITEBOARD_POWER_MAX
 from .status import DURATION_UNITS, PER_ACTION, is_no_action_status
 
 TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻击前", "受击", "受击后", "闪避后", "获得无法行动", "获得状态后",
@@ -1771,6 +1771,36 @@ def _report_power_missing(ctx):
     engine.report_power_fallback(POWER_MAX_FALLBACK_HINT)
 
 
+def _report_power_whiteboard(ctx):
+    """按白板固定值比较极限战斗力时提示一次（E 系列 F，2026-10-21；同一场同一条只写一次）。"""
+    engine = ctx.get("engine") if isinstance(ctx, dict) else None
+    if engine is None:
+        return
+    engine.report_power_fallback(POWER_MAX_WHITEBOARD_HINT)
+
+
+def _whiteboard_power_order(pool, highest, ctx=None):
+    """E 系列 F（2026-10-21）：部分候选缺极限战斗力、且存在「已知战力 ≤ 白板固定值」的单位时的排序。
+
+    缺战力的真实精灵视为高于白板级已知战力（用「白板固定值 + 1」参与排序，同一档内按格子顺序）；
+    已知战力高于白板固定值的单位仍按真实值比较。不满足「部分缺战力 + 存在白板级已知战力」时返回
+    None，调用方保持原有口径（以免改变既有回归）。
+    """
+    missing = [u for u in pool if _power_value(u) is None]
+    whiteboard = [u for u in pool if _power_value(u) is not None
+                  and _power_value(u) <= WHITEBOARD_POWER_MAX]
+    if not missing or not whiteboard:
+        return None
+    if ctx is not None:
+        _report_power_whiteboard(ctx)
+
+    def effective(unit):
+        value = _power_value(unit)
+        return WHITEBOARD_POWER_MAX + 1 if value is None else value
+
+    return sorted(pool, key=lambda u: ((-effective(u) if highest else effective(u)), u.slot, u.uid))
+
+
 def select(selector, filt, ctx, units, allow_dead=()):
     """返回事件可用单位的 uid 列表；全体选择按 (格子, uid) 排序。
 
@@ -2105,10 +2135,14 @@ def select(selector, filt, ctx, units, allow_dead=()):
             key=lambda u: (u.slot, u.uid))
     elif selector == "敌阵存活极限战斗力最低1位":
         alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
-        candidates = [u for u in alive if _power_value(u) is not None]
-        if alive and not candidates:
-            _report_power_missing(ctx)
-        picked = sorted(candidates, key=lambda u: (u.spec["power_max"], u.slot, u.uid))[:1]
+        ordered = _whiteboard_power_order(alive, highest=False, ctx=ctx)
+        if ordered is not None:                 # E 系列 F：白板战力已知时按低于缺战力单位处理
+            picked = ordered[:1]
+        else:
+            candidates = [u for u in alive if _power_value(u) is not None]
+            if alive and not candidates:
+                _report_power_missing(ctx)
+            picked = sorted(candidates, key=lambda u: (u.spec["power_max"], u.slot, u.uid))[:1]
     elif selector in ("己阵各横排首位", "己阵各横排末位", "己阵各横排首位其他存活精灵"):
         # 「己阵各横排首位的其他存活精灵」：每个横排取纵深最小的存活队友，但先排除持有者自己
         # （先排除再取首位，否则持有者当前排时该横排会空掉）
@@ -2229,10 +2263,14 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif selector == "敌阵存活极限战斗力最高1位":
         # 「敌阵极限战斗力最高1位精灵」：与「敌阵存活极限战斗力最低1位」同口径，缺战力数据的不参与
         alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
-        candidates = [u for u in alive if _power_value(u) is not None]
-        if alive and not candidates:
-            _report_power_missing(ctx)
-        picked = sorted(candidates, key=lambda u: (-u.spec["power_max"], u.slot, u.uid))[:1]
+        ordered = _whiteboard_power_order(alive, highest=True, ctx=ctx)
+        if ordered is not None:
+            picked = ordered[:1]
+        else:
+            candidates = [u for u in alive if _power_value(u) is not None]
+            if alive and not candidates:
+                _report_power_missing(ctx)
+            picked = sorted(candidates, key=lambda u: (-u.spec["power_max"], u.slot, u.uid))[:1]
     elif selector == "敌阵各横排首位":
         # 「敌阵各横排站位最前的存活精灵」（[迷魇缚茧]）：每个横排取纵深最小的存活敌方
         candidates = [u for u in units.values() if u.team != ctx["team"] and u.alive]
@@ -2362,12 +2400,17 @@ def select(selector, filt, ctx, units, allow_dead=()):
         excluded = actor.uid if actor is not None else getattr(ctx.get("owner"), "uid", None)
         candidates = [u for u in units.values() if u.team == ctx["team"] and u.alive and u.uid != excluded]
 
+        reverse = selector.endswith("最高1位")
+        ordered = _whiteboard_power_order(candidates, highest=reverse, ctx=ctx)
+        if ordered is not None:
+            picked = ordered[:1]
+
         def power(u):
             return _power_value(u) if _power_value(u) is not None else 0
-        if candidates and all(_power_value(u) is None for u in candidates):
-            _report_power_missing(ctx)          # 候选全部缺极限战斗力：退回按格子（0 当量）
-        reverse = selector.endswith("最高1位")
-        picked = sorted(candidates, key=lambda u: ((-power(u) if reverse else power(u)), u.slot, u.uid))[:1]
+        if ordered is None:
+            if candidates and all(_power_value(u) is None for u in candidates):
+                _report_power_missing(ctx)          # 候选全部缺极限战斗力：退回按格子（0 当量）
+            picked = sorted(candidates, key=lambda u: ((-power(u) if reverse else power(u)), u.slot, u.uid))[:1]
     elif selector == "敌阵极限战斗力最高神攻或神速优先":
         if ctx.get("owner") is None:
             picked = []
@@ -2375,12 +2418,15 @@ def select(selector, filt, ctx, units, allow_dead=()):
             candidates = [u for u in units.values() if u.team != ctx["team"] and u.alive]
             preferred = [u for u in candidates if base_job(u.spec.get("job")) in ("神攻", "神速")]
             pool = preferred or candidates
-
-            def power(u):
-                return _power_value(u) if _power_value(u) is not None else 0
-            if pool and all(_power_value(u) is None for u in pool):
-                _report_power_missing(ctx)      # 候选全部缺极限战斗力：退回按格子（0 当量）
-            picked = sorted(pool, key=lambda u: (-power(u), u.slot, u.uid))[:1]
+            ordered = _whiteboard_power_order(pool, highest=True, ctx=ctx)
+            if ordered is not None:
+                picked = ordered[:1]
+            else:
+                def power(u):
+                    return _power_value(u) if _power_value(u) is not None else 0
+                if pool and all(_power_value(u) is None for u in pool):
+                    _report_power_missing(ctx)      # 候选全部缺极限战斗力：退回按格子（0 当量）
+                picked = sorted(pool, key=lambda u: (-power(u), u.slot, u.uid))[:1]
     elif selector == "己阵气势最高神攻":
         alive = [u for u in units.values() if u.team == ctx["team"] and u.alive
                  and base_job(u.spec.get("job")) == "神攻"]
@@ -2408,15 +2454,19 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = engine.judge.rng.sample(candidates, min(2, len(candidates))) if engine else []
     elif selector == "己阵优先神攻极限战斗力最高1位":
         # 只在存活神攻里选；没有神攻时不选任何人（精灵试用 trial-27 B1：极与阿瑞斯都不是神攻，
-        # 阿瑞斯超杀后谁也没获得[连携储备]）。缺极限战斗力的按 0 计、再按格子（待验证）
+        # 阿瑞斯超杀后谁也没获得[连携储备]）。缺极限战斗力的按 0 计、再按格子（待验证）；
+        # 部分缺战力且存在白板级已知战力时按 E 系列 F 的白板规则排。
         attackers = [u for u in units.values() if u.team == ctx["team"] and u.alive
                      and base_job(u.spec.get("job")) == "神攻"]
-
-        def power(u):
-            return _power_value(u) if _power_value(u) is not None else 0
-        if attackers and all(_power_value(u) is None for u in attackers):
-            _report_power_missing(ctx)          # 候选全部缺极限战斗力：退回按格子（0 当量）
-        picked = sorted(attackers, key=lambda u: (-power(u), u.slot, u.uid))[:1]
+        ordered = _whiteboard_power_order(attackers, highest=True, ctx=ctx)
+        if ordered is not None:
+            picked = ordered[:1]
+        else:
+            def power(u):
+                return _power_value(u) if _power_value(u) is not None else 0
+            if attackers and all(_power_value(u) is None for u in attackers):
+                _report_power_missing(ctx)          # 候选全部缺极限战斗力：退回按格子（0 当量）
+            picked = sorted(attackers, key=lambda u: (-power(u), u.slot, u.uid))[:1]
     elif selector == "自身及契约精灵":
         owner = ctx.get("owner")
         picked = [] if owner is None else [owner] + sorted(

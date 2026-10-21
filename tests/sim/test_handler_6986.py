@@ -157,11 +157,13 @@ def test_domain_once_per_unit_per_round_both_sides():
 
 
 def test_unending_accumulates_only_first_three_rounds():
+    """E 系列 10-21 之后改口径：e9 实测第 3 大回合以后仍每大回合 +1、点数不消耗（原文「前3个」不成立），
+    所以从第 1 大回合起每个大回合都累积，不再封顶 3。"""
     engine = battle()
     for number in range(1, 5):
         engine.begin_round(number)
-        assert engine.counter("0:1", "战神不息") == min(number, 3)
-        assert engine.queue.snapshot()[0].count("0:1") == 1 + min(number, 3)
+        assert engine.counter("0:1", "战神不息") == number
+        assert engine.queue.snapshot()[0].count("0:1") == 1 + number
         engine.end_round()
 
 

@@ -1059,6 +1059,12 @@ class Engine(object):
             self.add_bonus(unit.uid, "暴击率", -amount, "flat", "金玉团子")
         self.add_counter(unit.uid, "金玉借出暴击率", -amount, "金玉团子")
 
+    def _contract_unit(self, u):
+        """本单位的契约精灵（[变身契约] 用：契约关系由装配侧建立）。没有时返回 None。"""
+        return next((c for c in sorted(self.units.values(), key=lambda c: (c.slot, c.uid))
+                     if (c.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
+                     and c.spec["relation"].get("owner") == u.uid), None)
+
     def skill_for(self, u, kind):
         if self.statuses.has(u.uid, "龙形态") and u.spec.get("form_skills"):
             return self._reinforced_skill(u, u.spec["form_skills"][kind])
@@ -1069,9 +1075,7 @@ class Engine(object):
             source = self.units[morph.params["source"]]
             return self._reinforced_skill(u, dict(source.spec["skills"][kind]))
         if self.statuses.has(u.uid, TRANSFORM_STATUS):
-            contract = next((c for c in sorted(self.units.values(), key=lambda c: (c.slot, c.uid))
-                             if (c.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
-                             and c.spec["relation"].get("owner") == u.uid), None)
+            contract = self._contract_unit(u)
             if contract is not None:
                 return self._reinforced_skill(u, contract.spec["skills"][kind])
             self.unsupported("%s 变身为契约精灵，但没有契约精灵，按自身技能出手" % u.uid, TRANSFORM_STATUS)
@@ -1202,6 +1206,7 @@ class Engine(object):
         # [龙形态] 在大回合开始时挂上，快照里自然是已变身，行为不变。
         transformed_at_start = (self.statuses.has(u.uid, TRANSFORM_STATUS)
                                 or self.statuses.has(u.uid, "龙形态"))
+
         previous_snapshot = self.action_transformed.get(u.uid)
         self.action_transformed[u.uid] = transformed_at_start
         try:
@@ -1251,6 +1256,15 @@ class Engine(object):
         # 「变身为契约精灵（持续1次完整出手）」：出手开始时已变身的，整次出手（含出手结算后钩子）结束后变回；
         # 本次出手中才获得的留到下一次出手
         transformed = self.statuses.has(u.uid, TRANSFORM_STATUS)
+        # 「变身为契约精灵」的这次出手属性跟随契约（E 系列 D，2026-10-21）：恶 第 7、10 条 7532 变身成
+        # 契约 6883 时属性 25 神光、变回 27 神无极。只在本单位这次出手期间生效，结束后恢复原属性；
+        # 若本次出手另有[元素变化]改写，_restore_pending_elements 先按它恢复，再由这里兜底。
+        transform_contract = self._contract_unit(u) if transformed else None
+        restore_element = None
+        if transform_contract is not None and transform_contract.element is not None \
+                and transform_contract.element != u.element:
+            restore_element = u.element
+            self.change_element(u.uid, transform_contract.element, TRANSFORM_STATUS)
         morph = self.statuses.get(u.uid, MORPH_STATUS)
         morph_revert = morph is not None and morph.params.get("revert") == "出手"
         hit_targets = set()
@@ -1273,6 +1287,10 @@ class Engine(object):
                     u.active_multiplier = prev_multiplier
                     self.last_predicted_damage = None
                     self._restore_pending_elements("出手")
+                    if restore_element is not None and u.element != restore_element:
+                        # [变身契约] 的属性只在这次出手期间生效；本次出手若另有[元素变化]改写，
+                        # 上一步已按它恢复，这里再兜底保证不会把变身属性带到后续出手。
+                        self.change_element(u.uid, restore_element, TRANSFORM_STATUS + "结束")
                     if transformed:
                         self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
                     if morph_revert and self.statuses.get(u.uid, MORPH_STATUS) is morph:
@@ -1509,6 +1527,10 @@ class Engine(object):
             return
         holder, source_unit = self.units[holder_uid], self.units[source_uid]
         self.end_morph(holder_uid, "变身替换")
+        # E 系列 D（2026-10-21）：「变身为某单位」这一步**不**切属性。规格原假设是「同一机制推定」，
+        # 但 10-07 奇迹队回归给出了反证：6658 星冕圣王变身成 7266（27 神无极）后，记录 52–54 受击时
+        # 战报伤害要求它仍是 22 神暗（预测 1,317,232 命中区间；按来源属性 27 会变成 949,320 不命中）。
+        # 证据只覆盖极的[变身契约]（属性变化走战报 ca，见 _execute_action），6658/7152 待试用确认。
         duration = {"unit": "大回合", "left": 1} if until == "大回合" else None
         revert = "出手" if until == "出手" else None
         self.add_status(holder_uid, Status(MORPH_STATUS, source, duration=duration,
@@ -2495,7 +2517,13 @@ class Engine(object):
         return value
 
     def destroy(self, actor_uid, target_uid, value, source, notes=None):
-        """毁灭伤害：仅[强化受伤降低]将自身受伤降低比例扩展至此，先扣灵盾再扣生命。"""
+        """毁灭伤害：仅[强化受伤降低]扩展自身受伤降低比例，先扣灵盾再扣生命。
+
+        E 系列（2026-10-21）已验证：受击方的最终减伤（积木 `最终减伤`／规则 `final_down`，与直接伤害同一
+        数据来源）同样作用于毁灭伤害，按「整段 − floor(整段 × 减伤率)」结算（e1-a：2,158,038 →
+        1,769,592，神圣守护 18%）。元魂觉醒减伤、[受伤降低]等其他乘区仍不作用于毁灭伤害；定值毁灭按同一
+        口径，待验证。百分比毁灭与定值毁灭都经过这里，因此两者一致。
+        """
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
             return None
@@ -2504,6 +2532,14 @@ class Engine(object):
         if reduction:
             value = math.floor(value * (1 - reduction))
             notes.append("强化受伤降低：毁灭伤害降低%g%%" % (reduction * 100))
+        final_values = [amount for amount, _source in t.final_down] if self.rules["final_down"] == "mul" else []
+        if final_values:
+            final_factor = 1.0
+            for amount in final_values:
+                final_factor *= 1 - amount
+            final_reduction = round(1 - final_factor, 9)
+            value = value - math.floor(value * final_reduction)
+            notes.append("最终减伤 %g%%" % (final_reduction * 100))
         self._apply_damage(a, t, value, source, {"predicted": value, "critical": False, "block": False,
                                                  "injected": False, "kind": None, "notes": notes,
                                                  "damage_type": "毁灭"})
@@ -2556,6 +2592,24 @@ class Engine(object):
             amount = max(amount, multiplier * min_value)
         return self.destroy(actor.uid, target_uid, math.floor(amount), source)
 
+    def _revive_base(self, status, holder_uid):
+        """[死亡复生]的恢复基数：显式 base_hp > 给予者面板生命 > 持有者面板生命。
+
+        E 系列（2026-10-21）已验证：状态是**其他单位**给的、且没有显式 base_hp 时，按给予者的面板生命
+        计算（e4：阿瑞斯 7397 给龙君焰 7602 的[死亡复生·50%] 复活 1,937,511 = 0.5 × 3,875,022 = 0.5 ×
+        7397 面板）；自己给自己的仍按持有者面板（e3：解神 7546 自给，0.5P/1.0P 依次复活）。给予者已
+        阵亡时也取它的面板（单位表保留阵亡单位）。给予者从 add_status 记下的 Status.giver 取。
+        """
+        explicit = status.params.get("base_hp")
+        if explicit:
+            return explicit
+        giver = getattr(status, "giver", None)
+        if giver is not None and giver != holder_uid and giver in self.units:
+            base = self.known_base_hp(giver)
+            if base is not None:
+                return base
+        return self.base_hp(holder_uid)
+
     def _pick_revive(self, uid):
         """多份[死亡复生]时本次死亡取哪一份，由规则 revive_pick 决定（默认 earliest）。
 
@@ -2569,8 +2623,7 @@ class Engine(object):
             return statuses[0]
 
         def amount(status):
-            base = status.params.get("base_hp") or self.base_hp(uid)
-            return base * status.params.get("hp_rate", 0)
+            return self._revive_base(status, uid) * status.params.get("hp_rate", 0)
 
         return max(statuses, key=amount)
 
@@ -2608,7 +2661,7 @@ class Engine(object):
             return damage_event
         revive = self._pick_revive(t.uid)
         if revive is not None:                   # 死亡复生：不出队、不触发击杀与首次死亡（待验证）
-            base = revive.params.get("base_hp") or self.base_hp(t.uid)
+            base = self._revive_base(revive, t.uid)
             t.hp = min(t.max_hp, math.floor(base * revive.params.get("hp_rate", 0)))
             # 只消耗被选中的这一份，其余份保留给后续死亡（多份复生的参数各不相同）
             self.statuses.consume_instance(t.uid, revive)

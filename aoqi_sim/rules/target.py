@@ -23,6 +23,12 @@ def implemented_kinds(func=None):
 # 按极限战斗力选目标、但候选全部缺 power_max 时的统一提示（第 2 批 F3）；
 # 同一场同一条只报一次（去重在 Engine.report_power_fallback）
 POWER_MAX_FALLBACK_HINT = "按极限战斗力选目标时候选缺少极限战斗力，退回按格子顺序"
+# 试用的白板精英（raceId 166645）极限战斗力固定为 14186（用户 2026-10-06 确认，E 系列 F，2026-10-21）。
+# 按极限战斗力选目标时，已知战力不超过这个白板固定值的单位视为「低于所有缺战力的真实精灵」——
+# 白板战力已知、真实精灵在试用战报里没有极限战斗力，否则白板会被当成最高战力选中（e3 第 6 条）。
+WHITEBOARD_POWER_MAX = 14186
+# 部分候选缺极限战斗力、且能用白板阈值把已知单位排到最低时的提示（同一场只报一次）
+POWER_MAX_WHITEBOARD_HINT = "按极限战斗力选目标时部分候选缺少极限战斗力，已知战力不超过白板的按低于缺战力单位处理"
 
 
 def _has_power(value):
@@ -154,8 +160,23 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
         visible = [enemy for enemy in enemies if enemy[0] not in hidden]
         candidates = visible or enemies
         if any(not _has_power(power.get(uid)) for uid, slot in candidates):
-            if report_unsupported is not None and all(
-                    not _has_power(power.get(uid)) for uid, slot in candidates):
+            missing = [(uid, slot) for uid, slot in candidates if not _has_power(power.get(uid))]
+            known = [(uid, slot) for uid, slot in candidates if _has_power(power.get(uid))]
+            whiteboard_level = [(uid, slot) for uid, slot in known
+                                if power[uid] <= WHITEBOARD_POWER_MAX]
+            if known and missing and whiteboard_level:
+                # E 系列 F（2026-10-21）：白板战力已知 14186、真实精灵缺战力。已知战力不超过白板固定值
+                # 的单位视为低于所有缺战力的真实精灵——战力最高时跳过它们，战力最低时优先选它们；
+                # 同一档内按格子顺序（原来的回退口径）。
+                if report_unsupported is not None:
+                    report_unsupported(POWER_MAX_WHITEBOARD_HINT)
+                pool = (missing if kind == "战力最高" else whiteboard_level)
+                base = min(pool, key=lambda e: (e[1], e[0]))[0]
+                return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=base)
+            if known and missing and report_unsupported is not None:
+                # 部分候选缺极限战斗力、又不能按白板阈值比较：退回按格子顺序（旧行为），由调用方提示
+                return None
+            if report_unsupported is not None and not known:
                 # 候选全部缺极限战斗力：统一提示一次，选人结果不变（退回默认的按格子顺序）
                 report_unsupported(POWER_MAX_FALLBACK_HINT)
             return None
