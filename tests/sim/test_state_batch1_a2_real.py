@@ -158,6 +158,11 @@ def test_real_white_knight_runs_with_one_attacker():
 # ---- 6. 7396 元素极：前 3 个大回合各挂一份独立计时 ----
 
 def test_real_element_extreme_stacks_per_timer_round():
+    """真实天命原文：前 3 个大回合各挂一份独立计时。
+
+    第 4 批之后：「每个大回合开始时层数清空」已实现（G2），第 2 个大回合只保留该回合内
+    两份计时各触发一次的 2 层；灵盾照常累加（250 + 500）。
+    """
     unit = real_unit(7396)
     unit["panel"]["生命"] = 1000
     out = attach_real(unit, 7396, ENTRY_PLUGINS)
@@ -169,8 +174,9 @@ def test_real_element_extreme_stacks_per_timer_round():
     engine.end_turn(0)
     assert engine.statuses.stacks("0:7396", "无极灵力") == 1
     engine.begin_round(2)
+    assert not engine.statuses.has("0:7396", "无极灵力")
     engine.end_turn(0)
-    assert engine.statuses.stacks("0:7396", "无极灵力") == 3
+    assert engine.statuses.stacks("0:7396", "无极灵力") == 2
     assert engine.units["0:7396"].shield == 750
 
 

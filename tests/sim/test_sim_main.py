@@ -281,12 +281,12 @@ def test_coverage_lingchu_writes_status_files(tmp_path, monkeypatch, capsys):
     cache = tmp_path / "synthetic-cache"
     calls = []
 
-    def group_of(path):
+    def coverage_sources(path):
+        # 第 4 批 G5-2 之后：官方资源只读一次，图鉴归一/龙尊栏/通灵形态都从这同一个入口取
         calls.append(path)
-        return {6986: 6984}
+        return {"group_of": {6986: 6984}, "almighty": None, "sources": None}
 
-    monkeypatch.setattr(app, "_group_of", group_of)
-    monkeypatch.setattr(app, "_coverage_sources", lambda path: None)   # 附加资源（第 2 批 A/F2）
+    monkeypatch.setattr(app, "_coverage_sources", coverage_sources)
     monkeypatch.setattr(app, "load_handlers", lambda: {6986: object()})
     plugins = tmp_path / "plugins"
     plugins.mkdir()

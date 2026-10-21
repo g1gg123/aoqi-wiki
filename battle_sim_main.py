@@ -401,19 +401,21 @@ def _groups_of_dictionary(dictionary):
     return groups
 
 
-def _group_of(cache):
-    """官方图鉴的实战 raceId → 本体 groupRaceId，忽略空值与零。"""
-    dictionary = load_sources(fetch_all(Downloader(cache), keys=KEYS).files)["dictionary"]
-    return _groups_of_dictionary(dictionary)
-
-
 def _coverage_sources(cache):
-    """coverage --lingchu 的附加资源（同一份资源只读一次）：龙尊专属技能表与官方资源装配结果。
+    """coverage --lingchu 的附加资源：官方资源只读一次。
 
-    龙尊专属技能用于单独一栏统计（第 2 批 F2）；sources 用于一并装配通灵形态技能的普攻/超杀子句（第 2 批 A）。
+    同一份 `fetch_all + load_sources` 结果同时给出三个用途（第 4 批 G5-2）：
+    `group_of`（图鉴 groupRaceId 归一）、`almighty`（龙尊专属技能单独一栏，第 2 批 F2）、
+    `sources`（一并装配通灵形态技能的普攻/超杀子句，第 2 批 A）。
     """
     src = load_sources(fetch_all(Downloader(cache), keys=KEYS).files)
-    return {"almighty": src.get("almighty"), "sources": src}
+    return {"group_of": _groups_of_dictionary(src["dictionary"]), "almighty": src.get("almighty"),
+            "sources": src}
+
+
+def _group_of(cache):
+    """官方图鉴的实战 raceId → 本体 groupRaceId，忽略空值与零（保留给单独调用的测试）。"""
+    return _coverage_sources(cache)["group_of"]
 
 
 def cmd_coverage(a):
@@ -434,8 +436,9 @@ def cmd_coverage(a):
         return 0
     if a.lingchu:
         lingchu = _read_json(a.lingchu)
-        extra = _coverage_sources(a.cache) or {}
-        report = lingchu_status(lingchu, group_of=_group_of(a.cache),
+        # 官方资源只读一次：图鉴归一、龙尊专属技能栏与通灵形态技能装配共用同一份结果
+        extra = _coverage_sources(a.cache)
+        report = lingchu_status(lingchu, group_of=extra["group_of"],
                                 almighty=extra.get("almighty"), sources=extra.get("sources"),
                                 **_lingchu_assembly(a))
         text = status_text(report)

@@ -265,11 +265,15 @@ def test_solid_defense_scaled_to_points():
 
 def test_partial_translation_keeps_known_parts():
     from aoqi_sim.clauses import translate_partial
+    # 第 4 批之后：女帝「[集中·全体]（受到攻击后，若没有触发格挡或免疫，则移除）」已能翻译成
+    # 带 remove_on_unblocked_hit 参数的状态（G1-1），这句从「部分未翻译」变成整句翻译。
     clause = "出手后，获得1100点[格挡之力]，并获得[集中·全体]（受到攻击后，若没有触发格挡或免疫，则移除[集中·全体]）"
     p, rest = translate_partial(clause, "normal", "x", skill_id=106983)
-    assert p["triggers"][0]["do"] == [{"effect": "改计数", "name": "格挡之力", "value": 1100}]
+    assert p["triggers"][0]["do"][0] == {"effect": "改计数", "name": "格挡之力", "value": 1100}
+    assert p["triggers"][0]["do"][1]["name"] == "集中·全体"
+    assert p["triggers"][0]["do"][1]["params"] == {"remove_on_unblocked_hit": True}
     assert p["triggers"][0]["if"] == {"actor.is_owner": True, "skill.id": 106983}
-    assert rest == ["并获得[集中·全体]（受到攻击后，若没有触发格挡或免疫，则移除[集中·全体]）"]
+    assert rest == []
     p, rest = translate_partial("出手前，获得200点[格挡之力]与1次[暴击蓄力·300%]", "normal", "x", skill_id=1)
     assert p["triggers"][0]["do"][0] == {"effect": "改计数", "name": "格挡之力", "value": 200}
     assert p["triggers"][0]["do"][1]["name"] == "暴击蓄力"

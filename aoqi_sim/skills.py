@@ -22,6 +22,10 @@ _TARGET_RULE_ATTACK = re.compile(
     r"|优先攻击带有隐身状态的精灵"
     r"|优先攻击属性克制的(?P<restrained_count>\d+)位精灵(?:\d+位精灵)?))，"
     r"造成(?P<multiplier>\d+(?:\.\d+)?)%(?P<attack_word>攻击)?伤害")
+# 「攻击目标与敌阵最后1位精灵，造成150%攻击伤害」（诺雅通灵形态 7448/7472）：默认攻击目标 +
+# 敌阵最后 1 位存活精灵，每位各受该倍率；两者是同一位时只攻击 1 位（第 4 批 G1-4）。
+_ATTACK_TARGET_AND_LAST = re.compile(
+    r"攻击目标与敌阵最后(\d+)位精灵，造成(\d+(?:\.\d+)?)%(攻击)?伤害")
 # 合计倍率的攻击范围：K位、1横排K位、1横排、1纵列、敌阵所有；引擎按实际受击目标数平分
 # 「攻击N位精灵，对首位攻击目标造成X%攻击伤害，对其他攻击目标造成Y%攻击伤害」（天刑罪裁·龙尊 7238）
 _ATTACK_FIRST_REST = re.compile(r"攻击(\d+)位精灵，对首位攻击目标造成(\d+(?:\.\d+)?)%攻击伤害，"
@@ -157,7 +161,8 @@ def parse_skill(desc, classification=None):
         column = _ATTACK_COLUMN.search(seg) if attack is None else None
         lowest_health = _ATTACK_LOWEST_HEALTH.search(seg) if attack is None else None
         able = _ABLE_ATTACK.search(seg) if attack is None else None
-        m = total or row_count or column or lowest_health or able or (
+        target_and_last = _ATTACK_TARGET_AND_LAST.search(seg) if attack is None else None
+        m = total or row_count or column or lowest_health or able or target_and_last or (
             _ATTACK.search(seg) if attack is None else None)
         rule_attack = _TARGET_RULE_ATTACK.search(seg) if attack is None and m is None else None
         if m is None and rule_attack is None:
@@ -216,6 +221,15 @@ def parse_skill(desc, classification=None):
             damage_word = "攻击伤害" if able.group(2) else "伤害"
             match = able
             target_rule = {"kind": "可行动优先"}
+        elif target_and_last is not None:
+            # 「攻击目标与敌阵最后1位精灵，造成X%攻击伤害」（诺雅通灵形态 7448/7472）：
+            # 默认目标 + 敌阵最后 N 位，每位各按 X% 结算；同一位时只攻击 1 位（引擎侧去重）
+            count = 1 + int(target_and_last.group(1))
+            split_total = None
+            multiplier = float(target_and_last.group(2)) / 100
+            damage_word = "攻击伤害" if target_and_last.group(3) else "伤害"
+            match = target_and_last
+            target_rule = {"kind": "目标与敌阵最后"}
         elif total is not None:
             count = int(total.group(2) or total.group(3) or _AREA_COUNT[total.group(1)])
             split_total = float(total.group(4)) / 100
@@ -241,13 +255,16 @@ def parse_skill(desc, classification=None):
                 phrase = "攻击生命值最少的%s位存活精灵" % lowest_health.group(1)
             elif able is not None:
                 phrase = "优先攻击1位可以行动的精灵"
+            elif target_and_last is not None:
+                phrase = "攻击目标与敌阵最后%s位精灵" % target_and_last.group(1)
             else:
                 phrase = "攻击%s位精灵" % m.group(1)
         attack = {"count": count, "phrase": phrase,
                   "multiplier": multiplier, "damage_word": damage_word}
         if rule_attack is not None:
             attack["target_rule"] = target_rule
-        elif row_count is not None or column is not None or lowest_health is not None or able is not None:
+        elif (row_count is not None or column is not None or lowest_health is not None
+              or able is not None or target_and_last is not None):
             attack["target_rule"] = target_rule
         elif total is not None and total.group(1) == "1纵列":
             attack["target_rule"] = target_rule

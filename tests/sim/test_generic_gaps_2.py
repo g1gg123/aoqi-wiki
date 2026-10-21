@@ -159,10 +159,15 @@ def test_form_skill_clause_inactive_before_psychic_and_active_after():
 
 
 def test_form_skill_untranslatable_clause_is_listed():
-    """翻译不了的形态子句进未建模清单，并注明来源是通灵形态技能。"""
-    unit = _form_unit("攻击目标与敌阵最后1位精灵，造成200%攻击伤害")
+    """翻译不了的形态子句进未建模清单，并注明来源是通灵形态技能。
+
+    第 4 批之后：原用例的「攻击目标与敌阵最后1位精灵」骨架已登记成 target_rule（G1-4），
+    这句会翻译；改用仍未建模的「攻击目标及目标相邻的2位精灵，合计造成900%攻击伤害」（7618）。
+    """
+    clause = "攻击目标及目标相邻的2位精灵，合计造成900%攻击伤害"
+    unit = _form_unit(clause)
     out = assemble_unit(unit, "", set(ENTRY_PLUGINS), ())
-    assert out["clauses"] == ["通灵形态超杀：攻击目标与敌阵最后1位精灵，造成200%攻击伤害"]
+    assert out["clauses"] == ["通灵形态超杀：" + clause]
     assert not any(pid and "psychic_form" in pid for pid in _ids(unit) if isinstance(pid, str))
 
 

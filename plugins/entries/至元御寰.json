@@ -4,12 +4,14 @@
   "status": "待验证",
   "source": {"kind": "官方词条", "name": "至元御寰"},
   "activate_on_gain": true,
-  "note": "大回合内首次出手后，令灵初元素极获得 1 层[无极灵力]（按持有者本大回合第 1 次出手判断）；非元素极单位由元素技 507396 同时挂上该状态也不产生层数（需要同时持有[无极灵力]，见词条:无极灵力）；持续 3 个大回合（待验证）",
+  "params": {"caster": null},
+  "note": "大回合内首次出手后，令灵初元素极获得 1 层[无极灵力]：触发者是**任何持有[至元御寰]的精灵**（每个持有者本大回合首次出手各发 1 层，per_round 1），受益者固定是发放这份[至元御寰]的单位（选择器「状态给予者」，即施放元素技 507396 的元素极；不按 raceId 特判）。持有者此刻仍有[至元御寰]才触发（状态到期后不再发层）；给予者已死亡时选不到目标、不发放（待验证）。",
   "triggers": [
     {"when": "出手结算后", "if": {"actor.is_owner": true, "actor.first_action_round": true,
-                                  "owner.status": "无极灵力"},
-     "target": "自身", "do": [
-       {"effect": "加状态", "name": "无极灵力", "stacks": 1, "max_stacks": 6, "tags": ["灵初", "正面"]}
+                                  "owner.status": "至元御寰"},
+     "target": "状态给予者", "limit": {"per_round": 1}, "do": [
+       {"effect": "加状态", "name": "无极灵力", "stacks": 1, "max_stacks": 6, "tags": ["灵初", "正面"],
+        "params": {"clear_on_round": true}}
      ]}
   ]
 }

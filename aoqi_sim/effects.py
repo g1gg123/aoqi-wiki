@@ -59,6 +59,9 @@ IMPLEMENTED = {
     "有状态时": {"name": "str", "effects": "effects"},
     # 「（若<条件>，则…）」的通用积木：条件成立时才执行 effects（[焚烬封魔]按本次是否封顶结算）
     "条件执行": {"if": "condition", "effects": "effects", "otherwise?": "effects"},
+    # 嵌套积木换一个目标选择器执行（第 4 批 G3：解神灵力同一触发器里扣敌阵通灵之魂，
+    # 再把[灵力迷惑]发给「敌阵下1位出手」——两个动作的对象不同）
+    "对选择器执行": {"selector": "str", "effects": "effects"},
     "清空灵盾": {},
     "移除格挡之力": {"value": "count", "cap_name?": "str"},
     "移除阵营资源": {"resource": "str", "value": "count", "cap_name?": "str"},
@@ -236,13 +239,18 @@ def validate_effect(d, where, declared=()):
         d = dict(d)
         d["effects"] = [validate_effect(item, "%s.effects[%d]" % (where, index), declared)
                          for index, item in enumerate(d["effects"])]
-    if name in ("付费后执行", "随机选择执行", "有状态时", "概率执行", "条件执行"):
+    if name in ("付费后执行", "随机选择执行", "有状态时", "概率执行", "条件执行", "对选择器执行"):
         d = dict(d)
         d["effects"] = [validate_effect(item, "%s.effects[%d]" % (where, index), declared)
                          for index, item in enumerate(d["effects"])]
         if "otherwise" in d:
             d["otherwise"] = [validate_effect(item, "%s.otherwise[%d]" % (where, index), declared)
                               for index, item in enumerate(d["otherwise"])]
+    if name == "对选择器执行":
+        # 嵌套积木的目标换成指定选择器；选择器必须在注册表里（与随机选择执行同一校验）
+        from .plugins import is_registered_selector
+        if not is_registered_selector(d["selector"]):
+            raise PluginError("%s：对选择器执行的 selector 未知选择器 %r" % (where, d["selector"]))
     if name == "复制状态汇总":
         if (not isinstance(d.get("names"), list) or not d["names"]
                 or not all(isinstance(item, str) and item for item in d["names"])):
@@ -1388,6 +1396,14 @@ def apply_effect(engine, effect, targets, ctx, source):
         branch = effect["effects"] if matches(effect["if"], ctx) else (effect.get("otherwise") or ())
         for nested in branch:
             apply_effect(engine, nested, targets, ctx, source)
+    elif name == "对选择器执行":
+        # 换一个目标选择器执行嵌套积木（第 4 批 G3）：与所在触发器的目标互不影响
+        from .plugins import select
+        picked = select(effect["selector"], {}, ctx, engine.units)
+        if not picked:
+            return
+        for nested in effect["effects"]:
+            apply_effect(engine, nested, picked, ctx, source)
     elif name == "清空灵盾":
         for uid in targets:
             unit = engine.units[uid]

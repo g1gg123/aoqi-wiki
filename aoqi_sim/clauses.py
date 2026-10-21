@@ -9,7 +9,7 @@ import copy
 from .skills import PARAM_SCALE, parse_param
 from .jobs import BASE_JOBS
 from .mods import ULTIMATE_COUNTER
-from .status import VALUE_KEYED
+from .status import PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, VALUE_KEYED
 
 # 「出手后」映射到引擎的「出手结算后」：基础气势（超杀清零）与「持续N次出手」的递减都在「出手后」钩子之后，
 # 技能文字里的出手后效果应在它们之后生效（与雷 race6986 的处理一致）。
@@ -241,9 +241,10 @@ _LOWER_BLOCK_POWER = re.compile(
     "|".join(re.escape(subject) for subject, _ in _ENEMY_ROW_SUBJECTS))
 _LOWER_BLOCK_POWER_SELECTORS = dict(_ENEMY_ROW_SUBJECTS)
 _LOWER_VIGOUR = re.compile(
-    r"^令(?P<subject>目标与目标身后且相邻1位精灵|目标|自身|%s)(?:降低|减少)气势(?P<value>\d+)点$" %
+    r"^令(?P<subject>目标与目标身后且相邻1位精灵|攻击目标|目标|自身|%s)(?:降低|减少)气势(?P<value>\d+)点$" %
     "|".join(re.escape(subject) for subject, _ in _ENEMY_ROW_SUBJECTS))
-_LOWER_VIGOUR_SELECTORS = dict(_ENEMY_ROW_SUBJECTS + (("目标与目标身后且相邻1位精灵", "目标与身后相邻1位"),))
+_LOWER_VIGOUR_SELECTORS = dict(_ENEMY_ROW_SUBJECTS + (
+    ("目标与目标身后且相邻1位精灵", "目标与身后相邻1位"), ("攻击目标", "目标")))
 _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
 _PSYCHIC_SOUL_GAIN = re.compile(r"^(\d+)点通灵之魂$")
 _DODGE_SOUL_GAIN = re.compile(r"^(?:令己阵)?获得(\d+)点\[闪避灵力\]$")
@@ -580,6 +581,11 @@ def _strip_parentheticals(text):
 def _annotations(text, allow_unknown=False):
     """一段括号说明 → [(类别, 值)]；包含时长、次数限制和全阵共享次数。"""
     out = []
+    # 「[集中·全体]（受到攻击后，若没有触发格挡或免疫，则移除[集中·全体]）」（女帝通灵形态）：
+    # 只给这一份状态挂一个参数，由引擎在受击后检查；括号里的逗号不能按普通说明拆开。
+    if re.match(r"^受到攻击后，若没有触发格挡或免疫，则移除\[集中·全体\]$", text.strip()):
+        out.append(("remove_on_unblocked_hit", None))
+        return out
     m = _STRENGTHEN_ANY.search(text)             # 「需消耗…，否则失效」本身带逗号，先整体取出
     if m is not None:
         out.append(("cost", {"kind": "强化之力", "value": int(m.group(1))}))
@@ -691,6 +697,12 @@ def _annotations(text, allow_unknown=False):
         if item == "每位精灵仅触发1次":
             # 「首次死亡」钩子本身按单位只触发一次。
             out.append(("per_dead_unit_once", None))
+            continue
+        whole_action = re.match(r"^上述效果每次完整出手仅触发(\d+)次$", item)
+        if whole_action is not None:
+            # 「（上述效果每次完整出手仅触发1次）」（究 7302/7320 通灵形态）：整句的两个条件分支共用
+            # 「每次完整出手 1 次」的额度；per_action 用出手序号计，跨出手不累计（第 4 批 G1-3）
+            out.append(("limit", {PER_ACTION: int(whole_action.group(1)), "whole": True}))
             continue
         for pattern, unit, side in _DURATIONS:
             m = pattern.match(item)
@@ -946,6 +958,10 @@ def _status_effect(name, arg, charges, notes, selector, stacks=None):
                 raise _Reject("全阵共享受击次数需要受击持续次数")
             shared_count = duration["left"]
         effect["shared"] = shared_count
+    if any(kind_ == "remove_on_unblocked_hit" for kind_, _ in notes):
+        # 「受到攻击后，若没有触发格挡或免疫，则移除[集中·全体]」：只给本次发放的这份状态加参数，
+        # 由引擎在受击后检查（第 4 批 G1-1；闪避沿用引擎口径算一次受击）
+        effect.setdefault("params", {})[REMOVE_ON_UNBLOCKED_HIT] = True
     if any(kind_ == "shared_pool" for kind_, _ in notes):
         # 「（共享触发次数）」：多次获得的词条共用一个次数池，池的次数 = 本次获得的次数（末炎 7136）
         effect["shared"] = effect.get("charges") or 1
@@ -2108,7 +2124,30 @@ def _finalize_batch2_triggers(triggers, head, text, round_pair=None):
         # 按题面允许先只采用基础值；注记要明确动态上阵人数未纳入。
         return "女性精灵数量带来的数值提升未建模，按基础数值处理"
     if "有40%概率额外获得1次[回气储备]" in text:
-        return "额外获得回气储备的概率及失败后概率递增未建模，仅翻译连携"
+        # 「有40%概率额外获得1次[回气储备]，未获得则下次获得概率增加至100%」（6874 天命）：
+        # 用单位计数器当保底档位——计数 0 时 40%、计数 ≥1 时 100%；获得后计数清零，没获得时置 1。
+        # 概率走引擎随机数（judge.rng），同种子可复现；「可触发N次」是整条（连携 + 概率回气储备）共用的额度。
+        counter = "回气储备加成"
+        reserve = {"effect": "加状态", "name": "回气储备", "tags": ["灵初", "正面"],
+                   "charges": 1, "max_stacks": 1}
+        reset = {"effect": "改计数", "name": counter, "value": 0, "set": True}
+        fallback = {"effect": "改计数", "name": counter, "value": 1, "set": True}
+        add_once = [dict(reserve), dict(reset)]
+        effect = {"effect": "条件执行",
+                  "if": {"owner.counter_gte": {"name": counter, "value": 1}},
+                  "effects": add_once,
+                  "otherwise": [{"effect": "概率执行", "chance": 0.4,
+                                 "effects": [dict(reserve), dict(reset)],
+                                 "otherwise": [dict(fallback)]}]}
+        added = False
+        for trigger in triggers:
+            if any(item.get("effect") == "额外出手" and item.get("kind") == "连携"
+                   for item in trigger.get("do") or ()):
+                trigger["do"].append(dict(effect))
+                added = True
+        if added:
+            return ("额外获得[回气储备]按 40% 概率结算、未获得时下次必得（计数器保底）；"
+                    "概率结果不对照战报（重放沿用引擎随机数，可能与战报差 1 次[回气储备]）；待验证")
     return None
 
 
@@ -2475,7 +2514,8 @@ def _translate_action_tier(clause, source, plugin_id, origin, leftovers):
         return None
     return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
             "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
-            "note": "按本大回合出手次数或持有者计数判断分档效果",
+            "note": "按本大回合出手次数或持有者计数判断分档效果；各档原文用分号隔开，"
+                    "其后带自己时机头的分句按独立子句处理（另一种读法是它属于上一档，待验证）",
             "triggers": triggers}
 
 

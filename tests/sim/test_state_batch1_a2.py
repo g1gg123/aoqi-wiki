@@ -609,7 +609,11 @@ def test_zhihui_shengqi_shields_or_heals_by_hp_ratio():
 # ---- 7396 元素极：无极灵力 ----
 
 def test_element_extreme_legend_heals_and_stacks_power_each_allied_turn():
-    """前 3 个大回合各挂一份「持续3个己阵完整回合」的[无极灵力]；效果期间每个己阵完整回合结束后加 1 层与 25% 灵盾。"""
+    """前 3 个大回合各挂一份「持续3个己阵完整回合」的[无极灵力]；效果期间每个己阵完整回合结束后加 1 层与 25% 灵盾。
+
+    第 4 批之后：原文「每个大回合开始时层数清空」已实现（状态参数 clear_on_round，G2），
+    所以每个大回合开始层数归零，只剩该大回合内各计时实例新加的层；灵盾照常累加。
+    """
     unit = _unit(7396, "legend", CLAUSES[13][3])
     unit["panel"]["生命"] = 1000
     plugin = _assemble_inline(unit, CLAUSES[13][3])
@@ -622,17 +626,20 @@ def test_element_extreme_legend_heals_and_stacks_power_each_allied_turn():
     engine.end_turn(0)                                    # 第 1 个己阵完整回合结束后：第 1 份触发
     assert engine.statuses.stacks("0:7396", "无极灵力") == 1
     assert engine.units["0:7396"].shield == 250
-    engine.begin_round(2)
+    engine.begin_round(2)                                 # 第 4 批之后：新大回合开始层数清空
+    assert not engine.statuses.has("0:7396", "无极灵力")
     engine.end_turn(0)                                    # 第 2 个己阵完整回合结束后：两份各触发一次
-    assert engine.statuses.stacks("0:7396", "无极灵力") == 3
-    assert engine.units["0:7396"].shield == 500 + 250
+    assert engine.statuses.stacks("0:7396", "无极灵力") == 2
+    assert engine.units["0:7396"].shield == 250 + 500
     engine.begin_round(3)
+    assert not engine.statuses.has("0:7396", "无极灵力")
     engine.end_turn(0)                                    # 第 3 个己阵完整回合结束后：三份各触发一次
-    assert engine.statuses.stacks("0:7396", "无极灵力") == 6
+    assert engine.statuses.stacks("0:7396", "无极灵力") == 3
     assert engine.statuses.has("0:7396", "瞬杀")           # 达到 3 层时给[瞬杀]
     engine.begin_round(4)
     engine.end_turn(0)                                    # 第 1 份已到期（3 个完整回合），只剩后两份
-    assert engine.statuses.stacks("0:7396", "无极灵力") == 8
+    assert engine.statuses.stacks("0:7396", "无极灵力") == 2
+    assert engine.units["0:7396"].shield == 250 + 500 + 750 + 500
 
 
 def test_wuji_lingli_rewards_at_three_and_six_stacks():

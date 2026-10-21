@@ -129,7 +129,9 @@ def test_love_base_skill_book_second_action_bonus(sid, kind):
     assert observed == [0, 1.0]
     assert second_damage == first * 2
     assert not any("第2次及以上" in text for text in unmodeled[actor.uid]["clauses"])
-    assert any("第1次" in text for text in unmodeled[actor.uid]["clauses"])
+    # 第 4 批之后：「第1次：令攻击目标减少气势100点（目标可消耗165点[抵抗之力]…）」已能翻译
+    # （G1-2：补上「攻击目标」作为降气势的对象 + 抵抗之力 cost），不再进未建模清单。
+    assert not any("第1次" in text for text in unmodeled[actor.uid]["clauses"])
     assert not any("通灵之魂" in text for text in unmodeled[actor.uid]["clauses"])
 
     eng.begin_round(2)

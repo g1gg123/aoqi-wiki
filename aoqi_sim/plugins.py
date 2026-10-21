@@ -13,7 +13,7 @@ from .jobs import BASE_JOBS, base_job, has_job_code, job_codes
 from .miracle import MIRACLE_NAMES
 from .model import CONTRACT_KINDS
 from .rules.target import POWER_MAX_FALLBACK_HINT
-from .status import DURATION_UNITS, is_no_action_status
+from .status import DURATION_UNITS, PER_ACTION, is_no_action_status
 
 TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻击前", "受击", "受击后", "闪避后", "获得无法行动", "获得状态后",
            "击杀", "首次死亡", "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后",
@@ -138,6 +138,8 @@ SELECTORS = SELECTORS + ("己阵克隆体", "克隆体或自身", "克隆对象�
                          "敌阵同横排末位神攻神速或目标", "己阵下1位存活精灵", "敌阵同横排格挡之力最多1位")
 # 秩序异灵修正（2026-10-09）：持有者的伴生异灵（恒规秩序龙尊 7355；与「自身神使」一样可选中生命为 0 的异灵）
 SELECTORS = SELECTORS + ("自身异灵", "自身天觉契约精灵")
+# 通用缺口第 4 批（G2）：「状态给予者」= 发放当前这份状态的单位（状态.giver），已死亡时选不到人
+SELECTORS = SELECTORS + ("状态给予者",)
 _DYNAMIC_SELECTORS = tuple(re.compile(pattern) for pattern in (
     (r"^己阵(存活)?生命值最低([1-9])位$", r"^敌阵生命值最低([1-9])位$",
      r"^己阵生命值上限最高([1-9])位$", r"^目标同横排生命上限最低([1-9])位$",
@@ -235,7 +237,9 @@ _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", 
                 "companion",
                 # 英雄技「技能效果」插件的登记段（第 3 批 H1）：{skill_id, text, requires, start_checks}
                 "hero")
-_TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit", "allow_dead_owner", "pay")
+_TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit", "allow_dead_owner", "pay",
+                 # 第 4 批 G2：显式指定效果主体（状态 giver），不给时沿用插件持有者
+                 "giver")
 
 
 def load_plugin(data, where="插件"):
@@ -684,6 +688,9 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 target.element_in 应为非空神属性编号字符串列表" % where)
     if "allow_dead_owner" in t and not isinstance(t["allow_dead_owner"], bool):
         raise PluginError("%s：allow_dead_owner 应为 true/false" % where)
+    if t.get("giver") is not None and not (
+            isinstance(t["giver"], str) and re.fullmatch(r"\d+:\d+", t["giver"]) is not None):
+        raise PluginError("%s：giver 应为形如「阵营:单位编号」的字符串或 null" % where)
     pay = t.get("pay")
     if pay is not None and not (
             isinstance(pay, dict) and set(pay) == {"kind", "value"}
@@ -721,12 +728,13 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：积木 %s 需要 target" % (where, e["effect"]))
     limit = t.get("limit")
     if limit is not None:
-        # per_battle、per_round、per_turn 至少一项；
+        # per_battle、per_round、per_turn、per_action 至少一项；
         # group 让同一插件里的多个触发器共用计数（「上述所有效果可触发6次」跨条件分支）
         caps = {k: v for k, v in limit.items()
-                if k in ("per_battle", "per_round", "per_turn")} if isinstance(limit, dict) else {}
+                if k in ("per_battle", "per_round", "per_turn", PER_ACTION)} if isinstance(limit, dict) else {}
         ok = (isinstance(limit, dict) and caps and set(limit) <= {
-                  "per_battle", "per_round", "per_turn", "group", "per_actor", "per_target", "group_mode"}
+                  "per_battle", "per_round", "per_turn", PER_ACTION, "group", "per_actor", "per_target",
+                  "group_mode"}
               and all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in caps.values())
               and ("per_actor" not in limit or limit["per_actor"] is True)
               and ("per_target" not in limit or limit["per_target"] is True)
@@ -735,10 +743,12 @@ def _check_trigger(t, where, declared=()):
                     and bool(limit.get("group"))))
               and (isinstance(limit.get("group"), str) and limit["group"] if "group" in limit else True))
         if not ok:
-            raise PluginError("%s：limit 应为 per_battle/per_round/per_turn 正整数，"
+            raise PluginError("%s：limit 应为 per_battle/per_round/per_turn/per_action 正整数，"
                               "per_actor/per_target 只能与次数上限同写且为 true" % where)
     result = {"when": t["when"], "if": dict(cond), "target": target, "filter": dict(filt), "do": effects,
               "limit": dict(limit) if limit else None}
+    if t.get("giver") is not None:
+        result["giver"] = t["giver"]
     if pay is not None:
         result["pay"] = dict(pay)
     if t.get("allow_dead_owner"):
@@ -2378,6 +2388,12 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif selector == "施放者":
         caster_uid = (ctx.get("params") or {}).get("caster")
         picked = [units.get(caster_uid)]
+    elif selector == "状态给予者":
+        # 「发放这份状态的单位」（第 4 批 G2）：动态绑定 activate_on_gain 词条时，add_status 用
+        # status.giver 填 caster 参数；给予者已死亡时选不到人（[无极灵力] 的效果针对存活的元素极）。
+        caster_uid = (ctx.get("params") or {}).get("caster")
+        giver = units.get(caster_uid) if isinstance(caster_uid, str) else None
+        picked = [giver] if giver is not None and giver.alive else []
     elif selector == "敌阵与施放者同格":
         caster_uid = (ctx.get("params") or {}).get("caster")
         caster = units.get(caster_uid)

@@ -29,8 +29,9 @@ from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
 from .rules.judge import Judge
 from .rules.order import TurnQueue, first_side, queue_members
-from .rules.target import pick_by_rule, pick_single, pick_with_status
-from .status import (WIDE_ATTACK_STATUS, Status, StatusBook, is_no_action_status)
+from .rules.target import depth_of, pick_by_rule, pick_single, pick_with_status
+from .status import (CLEAR_ON_ROUND, PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, WIDE_ATTACK_STATUS, Status,
+                     StatusBook, is_no_action_status)
 
 REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「连续出手」带上原技能类别，如 连续出手:ultimate
 # 变身为某单位的状态名（参数 source 为来源单位 uid，revert 为「出手」时在持有者本次出手结束后变回）
@@ -609,6 +610,12 @@ class Engine(object):
         for key in list(self.unit_counters):
             if key[1].startswith(ROUND_RESET_PREFIXES):
                 self.unit_counters[key] = 0
+        # 「每个大回合开始时层数清空」的状态：带 CLEAR_ON_ROUND 参数的状态整份移除，层数随之归零
+        # （第 4 批 G2，[无极灵力]）。用状态参数声明、由这里统一处理，不在引擎里写状态名特判。
+        for uid in list(self.units):
+            for status in list(self.statuses.all(uid)):
+                if (status.params or {}).get(CLEAR_ON_ROUND):
+                    self.remove_status_instance(uid, status, "大回合开始清空")
         if self.first_team is None:              # 先手方在第一个大回合按全员速度决定，整场不变（2 种阵容配置实测）
             speed = {t: sum(u.speed or 0 for u in self.units.values()
                             if u.team == t and u.alive
@@ -812,6 +819,18 @@ class Engine(object):
             if not statuses:
                 self.execute_preserve_status_stack[-1].pop(uid, None)
 
+    def _remove_unblocked_hit_statuses(self, uid, event_hit):
+        """受击后移除带 REMOVE_ON_UNBLOCKED_HIT 参数的状态（第 4 批 G1-1）。
+
+        原文「受到攻击后，若没有触发格挡或免疫，则移除[集中·全体]」：本次受击既没格挡也没免疫时移除；
+        闪避沿用引擎现有口径（闪避也计一次受击）。只移除带该参数的那一份，其他来源的状态不受影响。
+        """
+        if not event_hit or event_hit.get("block") or event_hit.get("immune"):
+            return
+        for status in list(self.statuses.all(uid)):
+            if (status.params or {}).get(REMOVE_ON_UNBLOCKED_HIT):
+                self.remove_status(uid, status.name, "受击后未格挡未免疫")
+
     def _tick(self, uid, unit, preserve=()):
         # 被[终湮灵力]绕过或被[免疫]优先挡下的效果不消耗受击次数；其余状态照常递减。
         suspended = []
@@ -1001,6 +1020,27 @@ class Engine(object):
                                  if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
                                  and same_line(enemy.slot)), key=lambda enemy: (enemy.slot, enemy.uid))
             return [enemy.uid for enemy in candidates[:count]]
+        if rule.get("kind") == "目标与敌阵最后":
+            # 「攻击目标与敌阵最后1位精灵」（诺雅通灵形态 7448/7472）：默认攻击目标（[集中]照常改写这一位）
+            # + 敌阵最后 1 位存活精灵（纵深最大、同纵深取格子编号最大，跳过[隐身]）；两者是同一位时
+            # 只攻击 1 位，不重复；每位各受 N%（不平分）。全部待验证。
+            default = self.pick_target(u, skill, report=report, exclude=exclude)
+            if default is None:
+                return []
+            excluded = set(exclude or ())
+            enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
+                       if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
+                       and self._attackable(enemy)]
+            visible = [enemy for enemy in enemies if not self.statuses.has(enemy[0], "隐身")]
+            candidates = visible or enemies
+            picked = [default]
+            if candidates:
+                deepest = max(depth_of(enemy[1]) for enemy in candidates)
+                pool = [enemy for enemy in candidates if depth_of(enemy[1]) == deepest]
+                last = min(pool, key=lambda enemy: (-enemy[1], enemy[0]))[0]
+                if last != default:
+                    picked.append(last)
+            return picked
         picked = []
         for index in range(count):
             target = self.pick_target(u, skill, report=report and index == 0,
@@ -2210,6 +2250,7 @@ class Engine(object):
             shared_consumed = self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
             if dodge_event is not None:
                 dodge_event["shared_pool"] = shared_consumed
+            self._remove_unblocked_hit_statuses(target_uid, event_hit)
             self.fire("受击后", actor=a, target=t, event_damage=0, event_hit=event_hit,
                       event_hp_loss=max(0, hp_before - t.hp))
             self.fire("闪避后", actor=a, target=t)
@@ -2446,6 +2487,7 @@ class Engine(object):
         shared_consumed = self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
         if damage_event is not None:
             damage_event["shared_pool"] = shared_consumed
+        self._remove_unblocked_hit_statuses(target_uid, event_hit)
         self.fire("受击后", actor=a, target=t, event_damage=dealt, event_hit=event_hit,
                   event_hp_loss=max(0, hp_before - t.hp),
                   event_shield_loss=max(0, shield_before - t.shield))
@@ -3053,7 +3095,9 @@ class Engine(object):
                     if pay is not None and (owner is None or not self.pay_power(
                             owner.uid, pay["kind"], pay["value"], "插件 " + plugin["id"])):
                         continue
-                    with self._giver_scope(owner_uid or None):
+                    # 效果主体：触发器可显式指定 giver（第 4 批 G2：元素技给全阵挂状态时，给予者是施放元素技
+                    # 的那只精灵，而不是各自获得状态的单位）；没写时沿用插件持有者。
+                    with self._giver_scope(trig.get("giver") or owner_uid or None):
                         for eff in trig["do"]:
                             apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
             self._sync_morphs()
@@ -3088,6 +3132,12 @@ class Engine(object):
             caps.append(((bi, slot, "battle") + extra, limit["per_battle"]))
         if "per_round" in limit:
             caps.append(((bi, slot, "round", self.round) + extra, limit["per_round"]))
+        if PER_ACTION in limit:
+            # 「每次完整出手仅触发1次」：按阵营的出手序号计（每次完整出手序号 +1，跨出手不累计；
+            # 同一次出手里同 group 的多个分支共用这一份额度）。
+            team = self.bindings[bi][1]
+            serial = len(self.team_action_history.get(team) or ())
+            caps.append(((bi, slot, "action", team, serial) + extra, limit[PER_ACTION]))
         if "per_turn" in limit:
             team = self.bindings[bi][1]
             caps.append(((bi, slot, "turn", team, self.queue.turns[team]) + extra, limit["per_turn"]))

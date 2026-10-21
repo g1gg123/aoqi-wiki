@@ -7,8 +7,19 @@
 
 # pick_by_rule 能处理的 target_rule.kind（第 2 批 E1）：输入校验的白名单
 # `model.TARGET_RULE_KINDS` 必须覆盖这里（有测试从本常量反查白名单，防止再漏登）。
-IMPLEMENTED_KINDS = ("横排最后", "敌阵最后", "身后相邻", "纵列", "横排", "各横排首位",
-                     "战力最高", "战力最低", "优先隐身", "优先克制", "生命值最少", "可行动优先")
+# 第 4 批 G5-1：改成从 pick_by_rule 源码反查（`kind == "…"` 与 `kind in (…)` 里的字面量），
+# 不再手写常量；新增 kind 忘了写实现分支时，`TARGET_RULE_KINDS` 的完整性测试会变红。
+def implemented_kinds(func=None):
+    """读出 pick_by_rule 源码里的全部 kind 字面量（用于白名单一致性测试）。"""
+    import inspect
+    import re as _re
+    source = inspect.getsource(func if func is not None else pick_by_rule)
+    kinds = set(_re.findall(r'kind\s*==\s*"([^"]+)"', source))
+    for group in _re.findall(r"kind\s+in\s*\(([^)]*)\)", source, _re.S):
+        kinds.update(_re.findall(r'"([^"]+)"', group))
+    return tuple(sorted(kinds))
+
+
 # 按极限战斗力选目标、但候选全部缺 power_max 时的统一提示（第 2 批 F3）；
 # 同一场同一条只报一次（去重在 Engine.report_power_fallback）
 POWER_MAX_FALLBACK_HINT = "按极限战斗力选目标时候选缺少极限战斗力，退回按格子顺序"
@@ -111,6 +122,11 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
     if base is None:
         return None
     base_slot = next(slot for uid, slot in enemies if uid == base)
+    if kind == "目标与敌阵最后":
+        # 「攻击目标与敌阵最后1位精灵」（诺雅通灵形态 7448/7472）：第一目标是默认攻击目标
+        # （[集中]照常改写这一位）；第二目标「敌阵最后」由 Engine.pick_targets 一并算好，
+        # 两者是同一位时只攻击 1 位。这里只返回第一目标，供单目标路径（重放预测）使用。
+        return base
     if kind == "敌阵最后":
         # 「攻击敌阵最后1位精灵」（眠月王者诺雅 7056 普攻/超杀）：敌方存活单位中纵深最大的一位，
         # 同纵深取格子编号（slot）最大；[隐身]跳过、[集中]照常改目标（都交给 pick_with_status）。
@@ -153,3 +169,7 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
         candidates = [enemy for enemy in enemies if enemy[0] in restrained]
         return pick_single(attacker_slot, candidates) if candidates else base
     return base
+
+
+# 从 pick_by_rule 源码反查的实现清单（见文件头注释；第 4 批 G5-1）
+IMPLEMENTED_KINDS = implemented_kinds()

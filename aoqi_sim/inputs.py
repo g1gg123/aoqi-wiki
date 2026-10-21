@@ -686,8 +686,12 @@ def observation_fields(mapped):
     return observed
 
 
-def _element_skill_plugin(skill_id, uid, skill):
-    """给匹配属性的单位挂整场[元素活化]；未实现的同技效果保留在插件说明中。"""
+def _element_skill_plugin(skill_id, uid, skill, giver=None):
+    """给匹配属性的单位挂整场[元素活化]；未实现的同技效果保留在插件说明中。
+
+    giver 是施放这件元素技的单位 uid（阵型代码路径有）：给触发器的效果主体（状态 giver）用，
+    使「发放这份[至元御寰]的单位」是元素极本身，而不是各自获得状态的单位（第 4 批 G2）。
+    """
     plugin_id = "元素技:%s:%s" % (skill_id, uid)
     original = skill["text"]
     note = original
@@ -705,10 +709,13 @@ def _element_skill_plugin(skill_id, uid, skill):
             if duration is not None:
                 effect["duration"] = dict(duration)
             effects.append(effect)
+    trigger = {"when": "开战", "target": "自身", "do": effects}
+    if giver is not None:
+        trigger["giver"] = giver
     return {"id": plugin_id, "plugin": {
         "id": plugin_id, "name": "元素活化", "status": "待验证",
         "source": {"kind": "官方元能技", "skill_id": skill_id, "text": original}, "note": note,
-        "triggers": [{"when": "开战", "target": "自身", "do": effects}],
+        "triggers": [trigger],
     }}
 
 
@@ -1288,12 +1295,12 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
                           "label": warning, "unit_name": unmodeled_unit.get("name") if unmodeled_unit else None})
 
     # 第二遍：按**最终属性**给本方匹配单位挂元素技插件（[元素活化] 等）
-    for skill_id, skill in _element_activation_skills(src, metadata["element_skills"]):
+    for skill_id, skill, caster_uid in _element_activation_skills(src, metadata["element_skills"]):
         eff_elem = element_skill_attribute(src, skill_id) or skill["element"]
         for unit in units:
             if unit.get("team") != team or str(unit.get("element")) != str(eff_elem):
                 continue
-            plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
+            plugin = _element_skill_plugin(skill_id, unit["uid"], skill, giver=caster_uid)
             if not any(isinstance(item, dict) and item.get("id") == plugin["id"]
                        for item in unit.setdefault("plugins", [])):
                 unit["plugins"].append(plugin)
@@ -1308,17 +1315,25 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
 
 
 def _element_activation_skills(src, element_skill_rows):
-    """元素技条目 → [(技能号, 技能定义)]，供第二遍按最终属性挂[元素活化]。"""
-    out, seen = [], set()
+    """元素技条目 → [(技能号, 技能定义, 施放者 uid 或 None)]，供第二遍按最终属性挂[元素活化]。
+
+    施放者（caster_uid）用于第 4 批 G2 的元素技「给予者」：同一次元素技给全阵挂状态时，
+    状态 giver 应是施放这件元素技的精灵，而不是各自获得状态的单位。阵型代码路径能给出施放者格；
+    战报路径（`--element-skill`）不记录施放者，按 None 处理。
+    """
+    out, index_of = [], {}
     for row in element_skill_rows or ():
         skill_id = row.get("skill_id")
-        if skill_id in seen:
-            continue
         skill = ELEMENT_SKILLS.get(skill_id)
         if skill is None:
             continue
-        seen.add(skill_id)
-        out.append((skill_id, skill))
+        if skill_id in index_of:
+            place = index_of[skill_id]
+            if out[place][2] is None and row.get("caster_uid") is not None:
+                out[place] = (out[place][0], out[place][1], row.get("caster_uid"))
+            continue
+        index_of[skill_id] = len(out)
+        out.append((skill_id, skill, row.get("caster_uid")))
     return out
 
 
@@ -2021,11 +2036,11 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                                 race_info_by_id=race_info_by_id,
                                 by_instance=_units_by_instance([u for u in units if u["team"] == 1]))
         rows = [{"skill_id": seg["skill_id"], "target_uid": True} for seg in element_segments]
-        for skill_id, skill in _element_activation_skills(src, rows):
+        for skill_id, skill, caster_uid in _element_activation_skills(src, rows):
             for unit in units:
                 if unit["team"] != 1 or str(unit.get("element")) != skill["element"]:
                     continue
-                plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
+                plugin = _element_skill_plugin(skill_id, unit["uid"], skill, giver=caster_uid)
                 if not any(isinstance(item, dict) and item.get("id") == plugin["id"]
                            for item in unit.setdefault("plugins", [])):
                     unit["plugins"].append(plugin)
