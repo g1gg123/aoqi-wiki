@@ -11,6 +11,7 @@ from aoqi_client.protocol import legacy_kind_hint, skill_kind_fields, skill_owne
 
 from .assemble import (INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, SPIRIT_COMPANIONS, assemble_unit,
                        companion_inherited_plugins)
+from .companion import drop_clone_own_fields
 from . import forms as forms_mod
 from . import heroes
 from .psychic_runtime import psychic_gaps
@@ -246,6 +247,10 @@ def attach_carry(src, owner, linked, kind):
 
 def _attach_almighty(src, unit):
     """龙尊原文与对应皮肤的龙形态技能。"""
+    if (unit.get("relation") or {}).get("kind") == "克隆":
+        # 克隆体只复制普攻、超杀与天命：超级英雄/天觉召唤/龙形态都是被克隆者自己的专属能力，
+        # 不能因为 raceId 是 7580 就在装配阶段重新挂上（E 系列第 2 轮 R3：e11-b 0:3386）
+        return
     almighty = (src.get("almighty") or {}).get(unit["race_id"])
     if almighty is None:
         almighty = (src.get("almighty") or {}).get(str(unit["race_id"]))
@@ -1770,6 +1775,10 @@ def _identify_clones(units, warnings, linked_units):
             if source is not None:
                 relation["source"] = source["uid"]
             clone["relation"] = relation
+            # 克隆体只复制普攻、超杀、天命：本体专属字段（超级英雄生命、天觉召唤、龙形态技能、书灵、
+            # 通灵技）在 from-report 路径同样要去掉，否则克隆 7580 会自己进入龙形态（E 系列第 2 轮
+            # e11-b 0:3386：气势 120、灵盾基数取错）。
+            drop_clone_own_fields(clone)
             observation = clone.setdefault("observation", {})
             observation["clone_identity_source"] = identity_source
             if owner.get("panel") is not None:
@@ -1793,6 +1802,22 @@ def _identify_clones(units, warnings, linked_units):
                             % (clone["team"], clone["fighter_id"], clone.get("name"), owner["uid"],
                                identity_source, source["uid"] if source is not None else "无"))
 
+
+
+def sync_clone_panels(units):
+    """克隆体的面板取本体：关系识别时先复制了一份本体面板，试用模板识别随后会按战报开战生命
+    重建本体面板，这里把克隆体的面板换成最终值。
+
+    否则灵盾/伤害基数还是识别前的旧面板（E 系列第 2 轮 R3：e11-b 0:3386 灵盾 2,515,110
+    = floor(0.6 × 4,191,850)，旧面板算出 2,364,954）。"""
+    units_by_uid = {unit["uid"]: unit for unit in units}
+    for unit in units:
+        relation = unit.get("relation") or {}
+        if relation.get("kind") != "克隆":
+            continue
+        owner = units_by_uid.get(relation.get("owner"))
+        if owner is not None and owner.get("panel") is not None:
+            unit["panel"] = copy.deepcopy(owner["panel"])
 
 
 def _infer_relations(units, warnings, src=None):
@@ -2343,6 +2368,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     if trial:
         trial_template_sources = detect_trial_templates(src, battle, units, progressions, trial_units,
                                                        warnings, unit_templates=unit_templates)
+        sync_clone_panels(units)
     for unit in units:
         if unit["panel"] is None:
             warnings.append("队 %d 单位 %s（%s）没有面板，涉及它的伤害将标记为不支持"

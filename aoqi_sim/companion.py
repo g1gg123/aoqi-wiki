@@ -13,8 +13,18 @@ class CompanionError(ValueError):
 # 超级英雄生命（almighty）、天觉模板与召唤（summon）、龙形态技能（form_skills）、书灵效果（book_*）、
 # 通灵技（psychic）都属于被克隆者自己的专属能力，克隆体不该带走——否则克隆终湮神会自己召唤天觉、
 # 自己加超级英雄生命（第 1 批 T2）。待验证：真实战报里克隆体是否确实没有这些痕迹。
+# E 系列第 2 轮（2026-10-21）：`from-report` 直接以战报单位建克隆体，原先没有走这份清理，克隆 7580
+# 仍会自己进入龙形态、拿[抢占先机]并召唤天觉（e11-b 0:3386 气势/灵盾差异）。清理抽成
+# `drop_clone_own_fields`，两条构造路径共用。
 _CLONE_DROPPED_FIELDS = ("almighty", "summon", "book_effects", "book_race", "book_uid",
                          "book_spec", "form_skills", "psychic")
+
+
+def drop_clone_own_fields(template):
+    """去掉克隆体不该继承的本体专属字段（原地修改并返回 template）。"""
+    for field in _CLONE_DROPPED_FIELDS:
+        template.pop(field, None)
+    return template
 
 
 def companion_spec(owner_spec, kind, uid, slot, source_spec=None, virtual_contract=None):
@@ -27,8 +37,7 @@ def companion_spec(owner_spec, kind, uid, slot, source_spec=None, virtual_contra
         template["plugins"] = [item for item in template.get("plugins") or []
                                if not (item if isinstance(item, str) else item["id"]).startswith("继承:")]
         # 只复制普攻、超杀、天命（含技能子句与词条插件）；本体专属能力随下面这些字段一起丢掉
-        for field in _CLONE_DROPPED_FIELDS:
-            template.pop(field, None)
+        drop_clone_own_fields(template)
         template["name"] = owner_spec.get("name") or template.get("name")
         # 攻击类型跟随被克隆者，数值取持有者面板对应的攻击（精灵试用 trial-35）
         kind_of_source = clone_attack_kind(source_spec)

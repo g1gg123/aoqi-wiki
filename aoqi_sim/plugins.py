@@ -236,7 +236,10 @@ _PLUGIN_KEYS = ("id", "name", "status", "source", "triggers", "note", "params", 
                 # 精灵插件声明本体会带来的伴生单位（克隆体）：{"kind": "克隆", "virtual_contract": {"7532": 7396}}
                 "companion",
                 # 英雄技「技能效果」插件的登记段（第 3 批 H1）：{skill_id, text, requires, start_checks}
-                "hero")
+                "hero",
+                # 大回合开始「回满气势」的恢复目标加成（E 系列第 2 轮 R1）：数值或 "$参数名"，
+                # 只在持有者带[灵初被动]时并入回满目标（见 Engine.begin_round）
+                "restore_vigour_bonus")
 _TRIGGER_KEYS = ("when", "if", "target", "filter", "do", "limit", "allow_dead_owner", "pay",
                  # 第 4 批 G2：显式指定效果主体（状态 giver），不给时沿用插件持有者
                  "giver")
@@ -283,6 +286,14 @@ def load_plugin(data, where="插件"):
                            for n, t in enumerate(triggers)]}
     if "activate_on_gain" in data:
         result["activate_on_gain"] = data["activate_on_gain"]
+    if "restore_vigour_bonus" in data:
+        bonus = data["restore_vigour_bonus"]
+        if isinstance(bonus, str):
+            if not (bonus.startswith("$") and bonus[1:] in params):
+                raise PluginError("%s：restore_vigour_bonus 的参数引用 %s 未在 params 里声明" % (label, bonus))
+        elif not (isinstance(bonus, (int, float)) and not isinstance(bonus, bool)):
+            raise PluginError("%s：restore_vigour_bonus 应为数值或 $参数名" % label)
+        result["restore_vigour_bonus"] = bonus
     if "requires" in data:
         result["requires"] = list(requires)
     if "companion" in data:                      # 精灵插件声明的伴生种类（见 assemble.SPIRIT_COMPANIONS）

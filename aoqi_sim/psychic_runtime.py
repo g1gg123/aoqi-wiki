@@ -65,6 +65,10 @@ def register(api, psychic):
             if rule["type"] not in IMPLEMENTED or _has_unmodeled_gap(rule):
                 api.unsupported("通灵之魂收集规则「%s」未实现" % rule["type"], source)
             elif rule["type"] == "开战":
+                # 重放用战报玩家层魂数（cp）播种时，播种值已含开战收魂，不能再加一次
+                # （E 系列第 2 轮 R5：e10-a/e10-b 起手 10 而战报 5，提前一个完整回合触发通灵）
+                if api.team in getattr(api._engine, "psychic_souls_from_report", ()):
+                    continue
                 api.change_resource(api.team, "通灵之魂", rule["n"], source)
 
     def on_first_death(api, ctx):

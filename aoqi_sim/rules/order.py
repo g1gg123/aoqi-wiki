@@ -97,8 +97,19 @@ class TurnQueue(object):
                 q.remove(uid)
         self.immediate = [x for x in self.immediate if x[1] != uid]
 
-    def snapshot(self):
-        return {t: list(q) for t, q in self.queues.items()}
+    def snapshot(self, include_immediate=False):
+        """常规队列快照。
+
+        include_immediate 为真时把「立即开始的额外完整回合」按执行顺序并入该方队首：战报的
+        seqa/seqb 会把[抢占先机]的额外回合也写在该方队列首位（E 系列第 2 轮 e10-b #17、
+        e11-a #18、e11-b #17、e5 #34、e8 #24、恶 #17 的队列初始化对照），所以和战报比队列时
+        要把立即回合算进去；引擎的实际出手仍按 `immediate` 在常规队列之前执行。
+        """
+        out = {t: list(q) for t, q in self.queues.items()}
+        if include_immediate:
+            for side, uid in reversed(self.immediate):
+                out.setdefault(side, []).insert(0, uid)
+        return out
 
     def restore(self, queues, last_side):
         """按给定快照设置队列（重放同步用）。"""

@@ -108,9 +108,10 @@ def _sync(eng, uid, numbers, diagnostics, where):
         return
     hp = _num(numbers.get("ahp"))
     relation = eng.units[uid].spec.get("relation") or {}
-    if relation.get("kind") == "异灵" and hp == 0 and eng.units[uid].alive:
-        # 战报把同格的异灵列在目标列表里时生命记为 0（与同格神使同一种表示），不是死亡；
-        # 异灵自己出手的记录里生命是真实值（trial-34-zx6855：目标列表 0，出手记录 3544873）
+    if relation.get("kind") in ("异灵", "神使") and hp == 0 and eng.units[uid].alive:
+        # 战报把同格附属单位（异灵、神使）列在目标列表里时生命记为 0，不是死亡；
+        # 它们自己出手的记录里生命是真实值（trial-34-zx6855 异灵；E 系列第 2 轮 R5：e5 #10/#26/#40/#48
+        # 的 6862 是 7078 的神使，被误判死亡后整条连携出手被跳过，收魂少算）。
         hp = None
     eng.sync_unit(uid, hp=hp, shield=_num(numbers.get("ashp")),
                   vigour=_num(numbers.get("avg")))
@@ -1155,10 +1156,18 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 team in reported, team in predicted)
 
     current_round, turns, prev_side, window = None, {}, None, None
+    last_skill = [None, None, None]              # 上一条技能记录的 (阵营, 出手者, 大回合)
+    preempt_round = set()                        # 本大回合开始时有[抢占先机]的单位（立即回合）
+    seeded_teams = set()
     for team_id, values in psychic_buffers.items():
         cp = _num(values.get("cp"))
         if cp is not None:
             eng.resources.setdefault(team_id, {})["通灵之魂"] = {"value": cp, "max": None}
+            seeded_teams.add(team_id)
+    # 战报玩家层的魂数（cp）已经是开战后的当前值：重放时不要再执行一次通灵技的「开战」收魂，
+    # 否则起手多算一次（E 系列第 2 轮 R5：e10-a/e10-b 用 cp=5 播种后又 +5，提前一个完整回合触发通灵）。
+    eng.psychic_souls_from_report = seeded_teams
+    eng.links_allow_fresh_dead = True           # 战报会在记录末复活同记录阵亡的[待发连携]持有者（R6）
     eng.begin()
     psychic_soul_window = None
     # 查看器按战报记录号把日志与差异对齐：每处理完一条记录，把这段新增的日志标上它的记录号；
@@ -1216,6 +1225,12 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 eng.queue.restore(after, team)
             continue
         round_start = rnd != current_round
+        # 同一单位连续两条技能记录，且它本大回合开始时带[抢占先机] = 该额外回合的后续出手
+        # （战报把它们也标成 fbs/常规出手，但不是新回合，不能拿队列首位/回合归属对账；
+        # E 系列第 2 轮 R2：e10-b #18/#37、e8 #25、恶 #18）
+        continuation = (last_skill[0] == team and last_skill[1] == actor
+                        and last_skill[2] == rnd and actor in preempt_round)
+        last_skill[:] = [team, actor, rnd]
         extra_turn_first = False
         if round_start:
             if prev_side is not None:
@@ -1224,7 +1239,12 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 eng.end_round()
             current_round = rnd
             first = eng.begin_round(rnd if isinstance(rnd, int) else eng.round + 1)
-            predicted = eng.queue.snapshot()
+            # [抢占先机]的立即回合排在大回合所有常规回合之前；战报把它的额外出手也写在队首，
+            # 首条记录的阵营可能不是先手方。把立即回合并入队列后再与 seqa/seqb 对账。
+            preempt = {u.uid for u in eng.units.values()
+                       if u.alive and eng.statuses.has(u.uid, "抢占先机")}
+            preempt_round = preempt
+            predicted = eng.queue.snapshot(include_immediate=True)
             if after is None:
                 checks["queue_init"].skip("队伍对应未知或缺少队列字段")
             else:
@@ -1241,6 +1261,8 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 checks["first_side"].skip("有主体单位缺少速度面板")
                 diagnostics.append("第 %s 大回合先手：按战报 sp 判断为阵营 %s，实际为阵营 %d"
                                    % (rnd, _sp_first(battle.get("team_speeds")), team))
+            elif actor in preempt:
+                checks["first_side"].skip("大回合首条记录是[抢占先机]额外回合，先手方以常规队列为准")
             else:
                 checks["first_side"].check(first == team, ctx, team, first,
                                            sp_prediction=_sp_first(battle.get("team_speeds")))
@@ -1256,7 +1278,12 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             if prev_side is not None:
                 end_turn_with_psychic_check(prev_side, rec.get("index"))
             side = eng.queue.next_side()
-            checks["turn_side"].check(side == team, ctx, team, side)
+            if continuation:
+                # 战报里同阵营同一单位的连续两条记录（[抢占先机]额外回合的第二段等）：
+                # 引擎按「一方一个完整回合」交替，这里不比较回合归属（E 系列第 2 轮 R2，恶 #18）
+                checks["turn_side"].skip("同一完整回合内的后续出手（战报同阵营连续回合）")
+            else:
+                checks["turn_side"].check(side == team, ctx, team, side)
             extra_turn_first = False
             if eng.queue.immediate:
                 side0, uid0 = eng.queue.immediate.pop(0)
@@ -1302,6 +1329,10 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
         else:
             if extra_turn_first:
                 checks["extra_action"].skip("额外完整回合首次出手")
+            elif continuation:
+                # 同一完整回合内的后续出手（[抢占先机]额外回合的第二段等）：战报把它标成 fbs/常规出手，
+                # 但它不是「新回合的额外出手」（E 系列第 2 轮 R2/R6：e8 #25）
+                checks["extra_action"].skip("同一完整回合内的后续出手")
             elif pred_extra is None and (regular or not _handled(eng, actor)):
                 checks["extra_action"].skip("无预测的常规出手" if regular else "未建模")
             else:
@@ -1320,6 +1351,8 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
         if regular:
             if round_start:
                 checks["regular_actor"].skip("大回合首次出手（队列由本条还原）")
+            elif continuation:
+                checks["regular_actor"].skip("同一完整回合内的后续出手（战报标为常规出手但不出队）")
             elif after is None:
                 checks["regular_actor"].skip("队伍对应未知或缺少队列字段")
             else:
@@ -1370,8 +1403,17 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             pred = eng.pick_target(u, skill, report=False)   # 与独立运行同一口径：集中、隐身、技能选目标规则
             checks["target"].check(pred == damage_hits[0]["uid"], ctx, damage_hits[0]["uid"], pred)
         log_start = len(eng.log)
+        # 战报在后面记录里给出复活后的生命（同记录阵亡、下一条记录复活并连携出手，E 系列第 2 轮 R6：
+        # e5 #10/#26/#40 的夏因神使）：执行前先按战报生命同步，避免把已复活的出手当成死亡跳过。
+        reported_actor_hp = _num(((rec.get("raw") or {}).get("cn") or {}).get("ahp"))
+        if not u.alive and reported_actor_hp is not None and reported_actor_hp > 0:
+            eng.sync_unit(actor, hp=reported_actor_hp)
+        # 无法行动（[灵力枷锁]/[无法行动]）：战报仍有一条 ses=-1 的出手记录，但整次出手不结算
+        # （无伤害、无出手后效果、不扣气势；E 系列第 2 轮 R7：e5 #63，14 场 23/23 条 ses=-1 都吻合）。
+        servant_action = extra_kind in ("跟随出手", "随从超杀") and eng._is_servant(u)
+        skipped_action = eng._skip_action(actor) if u.alive else False
         # 战报同格异灵是生命为 0 的神使，跟随本体的额外出手照常执行
-        executed = u.alive or (extra_kind in ("跟随出手", "随从超杀") and eng._is_servant(u))
+        executed = (u.alive or servant_action) and not skipped_action
         execution_segments = []
         dodge_targets = [h["uid"] for h in hits
                          if h["segments"] and h["segments"][0].get("dodge")]
@@ -1389,7 +1431,9 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 applied_values[0] = sum(applied_values)
             for segment, applied_value in zip(segments, applied_values):
                 execution_segments.append((h["uid"], segment, applied_value))
-        if not executed:
+        if skipped_action:
+            diagnostics.append("%s：出手者 %s 处于无法行动状态，本条不结算（空放）" % (where, actor))
+        elif not executed:
             diagnostics.append("%s：出手者 %s 在同步状态下已死亡，本条不执行" % (where, actor))
         else:
             chain_segment = miracle_seg
@@ -1531,7 +1575,7 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             checks["vigour"].check(u.vigour == actual_v, ctx, actual_v, u.vigour)
         if after is not None:
             expected = {t: list(q) for t, q in before.items()}
-            if regular and actor in expected[team]:
+            if regular and not continuation and actor in expected[team]:
                 expected[team].remove(actor)
             dead = _died(rec, actor)
             expected = {t: [x for x in q if x not in dead] for t, q in expected.items()}

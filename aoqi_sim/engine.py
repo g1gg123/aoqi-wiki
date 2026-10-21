@@ -257,6 +257,8 @@ class Engine(object):
         self.plugin_registry = plugins or {}
         self.bindings = self._bind(self.plugin_registry)
         self.psychic_external = False             # 重放按战报触发通灵时为真：通灵管理器只收魂、不自行触发
+        # 重放时用战报玩家层魂数播种过的阵营：通灵技的「开战」收魂不再执行第二次（E 系列第 2 轮 R5）
+        self.psychic_souls_from_report = set()
         self.psychic_report_callback = None        # 重放在回合末预测后、状态递减前应用战报通灵事件
         # 通灵管理器排在专属处理器前面：同一完整回合末先判定通灵（研究：雷的诏令排在通灵之后）
         self._handler_registry = load_handlers() if handlers is None else handlers
@@ -287,6 +289,11 @@ class Engine(object):
         self._formation_units = set()
         # 当前效果主体栈（技能结算压出手者、插件触发器压插件持有者、词条附带效果压状态持有者）
         self.giver_stack = []
+        # 本次出手里阵亡的单位（见 execute 与 _trigger_links）
+        self.deaths_this_action = set()
+        # 只有重放（战报会在记录末复活该单位）才让「本次出手里刚阵亡」的持有者排[待发连携]；
+        # 纯模拟里阵亡单位不会被这样复活，放行只会白占每完整回合 4 次的连携额度（E 系列第 2 轮验收）
+        self.links_allow_fresh_dead = False
         # 排队中的额外完整回合开启原因与来源：(side, uid) → {"opener": opener, "source": source}
         self._pending_turn_openers = {}
         self._current_opener_source = None
@@ -590,6 +597,25 @@ class Engine(object):
         if (unit.panel.get("暴击率") or 0) >= 1.5:
             self.crit_threshold_units.add(unit.uid)
 
+    def _round_restore_target(self, uid):
+        """大回合开始「回满气势」的恢复目标：100 + 插件声明的额外恢复（气贯星河 +20）。
+
+        E 系列第 2 轮（2026-10-21）证据：第 2、3 大回合开始时 7580/7616/7573 战报气势 120、
+        7560（有[灵初被动]但实际没有气贯星河）100；已经 120/130 的单位不再增加。说明气贯星河的「额外获得 20 点」
+        并入了灵初被动的回满目标，而不是在回满（100）之后再叠加——否则会得到 140（e10-b #17/#36、
+        e11-a #18/#32、e11-b #17/#18/#31/#32、e5 #34/#58、e8 #24/#40、恶 #17）。待验证。
+        """
+        target = self.rules["ult_threshold"]
+        for plugin, _team, holder, params in self.bindings:
+            if holder != uid:
+                continue
+            bonus = plugin.get("restore_vigour_bonus")
+            if isinstance(bonus, str) and bonus.startswith("$"):
+                bonus = params.get(bonus[1:])
+            if isinstance(bonus, (int, float)) and not isinstance(bonus, bool):
+                target += bonus
+        return target
+
     def begin_round(self, n):
         """大回合开始：按存活单位建队，灵初被动回满气势，再触发钩子（钩子可以改队列）。返回先手方。"""
         self.round = n
@@ -625,8 +651,11 @@ class Engine(object):
         self.queue.start_round(queue_members(self.units.values()), self.rules["order"], first)
         if n > 1:                                # 灵初被动：大回合开始时回满气势（第 1 个大回合除外）
             for u in sorted(self.units.values(), key=lambda x: (x.team, x.slot, x.uid)):
-                if u.alive and self.statuses.has(u.uid, "灵初被动") and u.vigour < self.rules["ult_threshold"]:
-                    self.change_vigour(u.uid, self.rules["ult_threshold"] - u.vigour, "灵初被动")
+                if not (u.alive and self.statuses.has(u.uid, "灵初被动")):
+                    continue
+                target = self._round_restore_target(u.uid)
+                if u.vigour < target:
+                    self.change_vigour(u.uid, target - u.vigour, "灵初被动")
         for u in self.units.values():
             if not u.alive:
                 continue
@@ -1206,6 +1235,9 @@ class Engine(object):
         # [龙形态] 在大回合开始时挂上，快照里自然是已变身，行为不变。
         transformed_at_start = (self.statuses.has(u.uid, TRANSFORM_STATUS)
                                 or self.statuses.has(u.uid, "龙形态"))
+        # 本次出手里刚阵亡的单位（[待发连携]结算用：同记录阵亡、下一条记录被复活的持有者也要把连携排上，
+        # E 系列第 2 轮 R6）
+        self.deaths_this_action = set()
 
         previous_snapshot = self.action_transformed.get(u.uid)
         self.action_transformed[u.uid] = transformed_at_start
@@ -1654,7 +1686,13 @@ class Engine(object):
         else:
             holders = sorted((u for u in self.units.values() if u.team == actor.team), key=lambda u: (u.slot, u.uid))
         for u in holders:
-            if not u.alive or not self.statuses.has(u.uid, "待发连携"):
+            # 阵亡的持有者只有「本次出手里刚阵亡」才继续排连携：战报里它会在这条记录末被复活、
+            # 下一条记录就用自己的[连携]出手（E 系列第 2 轮 R6：e5 #10/#26/#40 的夏因神使）；
+            # 早先阵亡留下的[待发连携]不排（避免把真正的死亡也排成额外出手）。能否出手仍由
+            # `_drain_extra` / 队列取用时判断。
+            if not u.alive and not (self.links_allow_fresh_dead and u.uid in self.deaths_this_action):
+                continue
+            if not self.statuses.has(u.uid, "待发连携"):
                 continue
             if self.combo_used[u.team] >= 4:
                 self._emit({"type": "效果", "effect": "额外出手", "unit": u.uid, "kind": "连携",
@@ -2681,6 +2719,7 @@ class Engine(object):
                 self._emit({"type": "复生", "unit": t.uid, "hp": t.hp, "source": "气运纵横"})
                 return damage_event
         t.alive = False
+        self.deaths_this_action.add(t.uid)
         for status in list(self.statuses.all(t.uid)):
             # 「（下1次死亡后解除）」的状态（[断业标记] 7257）：死亡即移除，之后复活也不再有
             if (status.params or {}).get("remove_on_death"):

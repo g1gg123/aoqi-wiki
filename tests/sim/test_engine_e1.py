@@ -326,7 +326,9 @@ def test_round_gte_matches_and_fires():
 def stargod_engine(name):
     library = load_dir(str(Path(__file__).resolve().parents[2] / "plugins"))
     loaded = library["星神:" + name]
-    assert loaded["status"] == "文档确认"
+    # E 系列第 2 轮（2026-10-21）之后：气贯星河的大回合 +20 改为并入[灵初被动]回满目标
+    # （restore_vigour_bonus），依据 14 场试用战报，状态从「文档确认」改为「待验证」
+    assert loaded["status"] in ("文档确认", "待验证")
     assert loaded["source"] == {"kind": "官方星神", "name": name, "where": "stargodservice Sgsv3Config"}
     return Engine(make_input([make_unit(0, 1, 0, hp=2000000, plugins=["星神:" + name]),
                               make_unit(1, 2, 0, hp=2000000, start_vigour=100)]), library, handlers={})
