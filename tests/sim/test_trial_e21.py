@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """E 系列（2026-10-21）修复规格 A～F 的口径测试。全部使用合成数据。"""
+import copy
 import os
 
 import pytest
@@ -95,6 +96,32 @@ def test_detect_trial_template_uses_reported_hp_when_max_hp_differs():
     result = detect_trial_template(src, RACE, three + 1_000_000, {"reported_hp": three})
     assert result["template"] == 3
     assert result["basis"] == "开战当前生命一致"
+
+
+def test_detect_trial_template_finds_one_unloaded_stargod():
+    """10-21 7580/7560：模板 3 卸下神圣命魂（70）后开战生命逐位相等；整模板都不中时再试卸 1 颗星神。"""
+    # 合成：红星列放两颗加生命的星神（70 神圣命魂、54 命魂），卸下哪颗得到的生命不同，结果唯一
+    src = src_stub()
+    cfg = copy.deepcopy(CFG)
+    cfg.stargod[54] = {"name": "命魂", "levels": {8: {"props": "生命率+0.23", "desc": "增加生命值:23%"}}}
+    recipe = list(RECIPE)
+    recipe[7] = "70,54"
+    src["cfg"] = cfg
+    src["ideals"] = {"PET_CONFIGS": {"%d" % RACE: recipe}}
+    dropped = trial_template_panel(src, RACE, 3, drop_stargod="70:8")
+    assert dropped["codes"]["stargod"] == "54:8"
+    target = dropped["panel"]["生命"]
+    assert target not in (expected_hp(src, 5), expected_hp(src, 3)), "合成数据要让卸星神后的生命与整模板不同"
+    result = detect_trial_template(src, RACE, target)
+    assert result["template"] == 3 and result["drop_stargod"] == "70:8"
+    assert result["basis"].startswith("开战生命一致（模板3 卸下星神")
+
+    report = battle(fighter(0, 101, target))
+    inp, warnings = from_report(src, report, {}, trial=True)
+    unit = inp["units"][0]
+    assert unit["panel"] == panel_keys(dropped["panel"])
+    assert inp["sources"]["trial_template"]["0:101"]["drop_stargod"] == "70:8"
+    assert not any("与已实现模板都不符" in warning for warning in warnings)
 
 
 def test_from_report_trial_rebuilds_panel_and_progressions_by_detected_template():

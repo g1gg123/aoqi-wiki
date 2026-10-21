@@ -1980,8 +1980,10 @@ def detect_trial_templates(src, battle, units, progressions, trial_units, warnin
             detected = {"template": forced_template, "basis": "命令行指定",
                         "candidates": detected.get("candidates") or {}}
         template_id = detected["template"]
-        if template_id != 5:
-            template_info = trial_template_panel(src, unit.get("race_id"), template_id)
+        drop_stargod = detected.get("drop_stargod")
+        if template_id != 5 or drop_stargod:
+            template_info = trial_template_panel(src, unit.get("race_id"), template_id,
+                                                 drop_stargod=drop_stargod)
             if template_info.get("panel") is not None:
                 unit["panel"] = _panel_keys(template_info["panel"])
                 progressions[unit["uid"]] = template_info.get("codes") or {}

@@ -323,9 +323,33 @@ TRIAL_TEMPLATE_NOTE = ("依次试模板 5、3、2；允许的差值是 0 或正�
                        "都不命中时仍用模板 5")
 
 
-def trial_template_panel(src, race, template_id):
-    """试用单位按指定模板算面板：与既有试用口径一致，万变金星不转换（wildcard_converted=False）。"""
-    return template_panel(src, race, template_id, wildcard_converted=False)
+def trial_template_panel(src, race, template_id, drop_stargod=None):
+    """试用单位按指定模板算面板：与既有试用口径一致，万变金星不转换（wildcard_converted=False）。
+
+    drop_stargod 是模板星神编码里的一段（如 "70:8"）：试用时手动卸下的那颗星神，去掉后重算面板。
+    """
+    info = template_panel(src, race, template_id, wildcard_converted=False)
+    if not drop_stargod or not info.get("codes"):
+        return info
+    codes = dict(info["codes"])
+    parts = [part for part in (codes.get("stargod") or "").split("#") if part]
+    if drop_stargod not in parts:
+        raise PanelError("模板 %s 的星神里没有 %s" % (template_id, drop_stargod))
+    parts.remove(drop_stargod)
+    codes["stargod"] = "#".join(parts)
+    race = int(race)
+    panel, warnings = panel_from_codes(codes, src["base"][race], src["cfg"], src["star_plans"],
+                                       src["stage_plans"], src["equip_names"])
+    return dict(info, codes=codes, panel=panel, warnings=warnings, drop_stargod=drop_stargod)
+
+
+def _stargod_name(src, part):
+    """星神编码段 "70:8" → 星神名（查不到退回编码段本身）。"""
+    try:
+        entry = src["cfg"].stargod[int(part.split(":")[0])]
+        return entry.get("name") or part
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+        return part
 
 
 def trial_initial_max_hp(src, panel, legend_rate=0.0, hero_hp=0, hero_stats=0, super_hp=0, book_rate=0.0):
@@ -394,6 +418,32 @@ def detect_trial_template(src, race, reported_max_hp, initial_ctx=None):
             value = candidates[str(template_id)]
             if value is not None and reported_hp - value in allowed:
                 return {"template": template_id, "basis": "开战当前生命一致", "candidates": candidates}
+    # 都不中时再试「某个模板卸下 1 颗星神」（用户试用时会手动卸星神；10-21 的 7580/7560 是模板 3
+    # 卸下神圣命魂，开战生命逐位相等）。只在结果唯一时采用，多种卸法都能对上就不猜。
+    if reported is not None:
+        matches = []
+        for template_id in TRIAL_TEMPLATE_ORDER:
+            try:
+                codes = trial_template_panel(src, race, template_id).get("codes") or {}
+            except (KeyError, PanelError, TypeError, ValueError):
+                continue
+            for part in [p for p in (codes.get("stargod") or "").split("#") if p]:
+                try:
+                    panel = trial_template_panel(src, race, template_id, drop_stargod=part)["panel"]
+                except (KeyError, PanelError, TypeError, ValueError):
+                    continue
+                value = trial_initial_max_hp(src, panel, ctx.get("legend_rate", 0.0), ctx.get("hero_hp", 0),
+                                             ctx.get("hero_stats", 0), ctx.get("super_hp", 0),
+                                             ctx.get("book_rate", 0.0))
+                if value is not None and reported - value in allowed:
+                    matches.append((template_id, part, value))
+        if len(matches) == 1:
+            template_id, part, _value = matches[0]
+            return {"template": template_id, "drop_stargod": part, "candidates": candidates,
+                    "basis": "开战生命一致（模板%s 卸下星神 %s）" % (template_id, _stargod_name(src, part))}
+        if matches:
+            candidates = dict(candidates, drop_matches=["模板%s 卸下 %s" % (t, _stargod_name(src, p))
+                                                        for t, p, _ in matches])
     return {"template": 5, "basis": "都不符，按模板5", "candidates": candidates}
 
 
