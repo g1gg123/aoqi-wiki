@@ -416,8 +416,8 @@ def test_jiu_clause_becomes_a_psychic_trigger():
     assert trigger["limit"] == {"per_round": 3}
     assert trigger["do"] == [
         {"effect": "回血", "base_hp_rate": 0.5},
-        {"effect": "加状态", "name": "暴击率提升", "tags": ["灵初", "正面"], "max_stacks": 1,
-         "params": {"value": 0.2}},
+        # F 系列 S8 之后：「暴击率永久提升20%」是永久面板累加（属性加成），暴伤提升仍是状态
+        {"effect": "属性加成", "stat": "暴击率", "value": 0.2},
         {"effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"], "max_stacks": 1,
          "params": {"value": 0.2}}]
     assert jiu_engine(units).units["0:1"].spec["plugins"] == units[0]["plugins"]
@@ -429,8 +429,9 @@ def test_jiu_psychic_heals_and_boosts_crit():
     owner.hp = 200
     engine.fire("通灵", actor=owner, target=None, event_team=0)
     assert (owner.hp, owner.max_hp) == (700, 1000)
-    boost = engine.statuses.get("0:1", "暴击率提升")
-    assert boost.duration is None and boost.params == {"value": 0.2}
+    # F 系列 S8 之后：暴击率按属性加成累加，每次通灵 +20%
+    assert engine.statuses.get("0:1", "暴击率提升") is None
+    assert abs(owner.mod("暴击率") - 0.2) < 1e-9
     assert engine.statuses.get("0:1", "暴伤提升").params == {"value": 0.2}
     assert engine.units["1:2"].hp == 10 ** 6
 

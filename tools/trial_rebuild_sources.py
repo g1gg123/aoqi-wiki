@@ -125,3 +125,31 @@ for _day, _stem in _NEW:
         "input": "output/sim/rebuilt/%s.json" % _name,
         "affix": 0, "code": None, "panels": [], "note": "幸存战报，原不在回归里",
     })
+
+# ---------------------------------------------------------------- F 系列（2026-10-21）新增：10-21 与 10-21-f 两批
+# 规格 `docs/research/2026-10-21-F系列试用结论与修复规格.md` 第三节 S3：把 10-21 的 14 场与 10-21-f 的
+# 13 场加进「新增」组（名称前缀 e21-/f21-），作为 F 系列之后的新基线。
+# 全部是精灵试用战报（My 登录器保存的 JSON），白板精英的攻防面板未知：**不编造** WHITEBOARD_PANELS，
+# 受击伤害检查按「缺少攻防面板」跳过。
+# 检查结果与旧输入的路径沿用上面「新增」的约定（output/battle/<名>/、output/sim/rebuilt/<名>.json，
+# 都被 gitignore），需要时从幸存战报重新生成：
+#     python tools/rebuild_trial_regress.py . --group 新增
+# 试用时手动卸下的养成插件见 `tools/trial_regress_cases.TRIAL_PLUGIN_OVERRIDES`（气贯星河，依据 F2/F3）
+_F21_BATCHES = (
+    # 批次目录、名称前缀、场次（战报 JSON 名）
+    ("10-21", "e21", ("e1-a", "e1-b", "e2-a", "e2-b", "e3", "e4", "e5", "e8", "e9", "e10-a",
+                      "e10-b", "e11-a", "e11-b", "恶")),
+    ("10-21-f", "f21", ("f1-a", "f1-b", "f1-c", "f3-a", "f3-b", "f3-c", "f4-a", "f4-b", "f4-c",
+                        "f5", "f6", "e13", "e14-e15")),
+)
+for _day, _prefix, _stems in _F21_BATCHES:
+    for _stem in _stems:
+        _name = "%s-%s" % (_prefix, _stem)
+        SOURCES.append({
+            "name": _name, "group": "新增",
+            "source": "output/精灵试用/%s/%s.json" % (_day, _stem), "battle": 1,
+            "inspection": "output/battle/%s/battle-inspection.json" % _name,
+            "input": "output/sim/rebuilt/%s.json" % _name,
+            "affix": 0, "code": None, "panels": [],
+            "note": "F 系列试用战报（2026-10-21），白板面板未知",
+        })

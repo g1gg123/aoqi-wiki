@@ -1488,8 +1488,16 @@ def matches(cond, ctx, report_unsupported=None):
                 return False
             continue
         if key == "owner.morphed":               # 持有者正处于「变身为某单位」（技能换成来源单位的）
+            # F 系列 S2（2026-10-21）：[变身契约]（极 7532 变身为契约精灵）同样属于「变身状态」。
+            # 证据 f4-c #8/#18/#30：极变身为契约 6658 后用 206658 出手，6658 超杀触发器里
+            # 「无法被变身精灵使用」的效果没有触发（没有变身为白板、没有气势 +100 / [连携]），
+            # 而 6658 天命「自身处于变身状态时」的属性跟随照常生效。只有 6658 插件用这个条件。
             owner, statuses = ctx.get("owner"), ctx.get("statuses")
-            if owner is None or statuses is None or statuses.has(owner.uid, MORPH_STATUS) != want:
+            if owner is None or statuses is None:
+                return False
+            morphed = (statuses.has(owner.uid, MORPH_STATUS)
+                       or statuses.has(owner.uid, TRANSFORM_STATUS))
+            if morphed != want:
                 return False
             continue
         if key == "actor.relation_kind_not":     # 行动者不是指定关联类型的单位（如异灵不触发己阵出手的[异灵超杀]）

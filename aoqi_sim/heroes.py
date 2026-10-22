@@ -24,6 +24,7 @@ from pathlib import Path
 from aoqi_client.formation_code import base_race_of
 
 from .jobs import BASE_JOBS, base_job, element_name, hero_grantor
+from .model import CONTRACT_KINDS
 from .plugins import GOD_ELEMENTS, PluginError, load_plugin
 
 # 插件目录与 `assemble.build_spirit_registry` 一样固定为程序目录下的 plugins/hero
@@ -39,6 +40,20 @@ UNMODELED_HERO_SKILLS = {306362: "[恒灭之境] 无官方说明"}
 STATIC_CHECK_SELECTORS = ("自身身前相邻1位精灵",)
 
 REQUIRE_KEYS = ("element_count_gte", "element_kinds_gte", "job_count_gte", "base_job_kinds_gte")
+
+# 英雄技开战条件的计数对象（F 系列 S1，2026-10-21；用户对 E12 的回答）：
+#   计入：上阵主精灵 + 契约精灵（战报「契约」与阵型代码「召唤」，见 model.CONTRACT_KINDS）；
+#   不计：神使、书灵（不产生战斗单位）、异灵、克隆体、天觉（type=8 召唤，内部关系种类是「天觉契约」）。
+# 天觉没有证据，按「不计」处理并在 excluded 里写「待验证」。
+COUNTED_CONTRACT_KINDS = tuple(kind for kind in CONTRACT_KINDS if kind != "天觉契约")
+
+# 被排除的关联种类 → 中文原因（写进 sources.hero_skill[team].counts.excluded）
+_EXCLUDED_REASONS = {
+    "神使": "神使不计入英雄技开战条件",
+    "异灵": "异灵不计入英雄技开战条件",
+    "克隆": "克隆体不计入英雄技开战条件",
+    "天觉契约": "天觉（type=8 召唤）不计入英雄技开战条件，待验证",
+}
 
 _SKILL_EFFECT = re.compile(r"技能效果：")
 
@@ -235,23 +250,51 @@ def find_hero_granters(src, units, team, skill_id, job_types=None):
     return picked
 
 
-def _main_units(units, team):
-    return [unit for unit in units or ()
-            if unit.get("team") == team and unit.get("relation") is None]
+def counted_units(units, team):
+    """英雄技开战条件的计数对象（F 系列 S1）：上阵主精灵 + 契约精灵。
+
+    返回 (counted, excluded)：`counted` 是被计入的单位列表，`excluded` 是被排除单位的
+    `{"uid", "relation", "reason"}` 列表（按 uid 排序，便于在 sources 里核对）。
+    神使、异灵、克隆体与天觉（`天觉契约`）都不计；书灵不创建战斗单位，不会出现在 units 里。
+    """
+    counted, excluded = [], []
+    for unit in units or ():
+        if unit.get("team") != team:
+            continue
+        relation = unit.get("relation") or {}
+        kind = relation.get("kind")
+        if kind is None or kind in COUNTED_CONTRACT_KINDS:
+            counted.append(unit)
+            continue
+        excluded.append({"uid": unit.get("uid"), "relation": kind,
+                         "reason": _EXCLUDED_REASONS.get(kind, "关联单位「%s」不计入英雄技开战条件" % kind)})
+    counted.sort(key=lambda unit: (unit.get("slot") if isinstance(unit.get("slot"), int) else 9,
+                                   str(unit.get("uid", ""))))
+    excluded.sort(key=lambda item: str(item.get("uid")))
+    return counted, excluded
 
 
 def evaluate_requires(requires, units, team):
     """开战阵容条件求值（H1-3）：返回 {active, reason, counts}。
 
-    计数口径（待验证）：对象是该阵营上阵主精灵（`relation` 为空；契约、召唤、神使、书灵、异灵、克隆都不计），
-    属性按开战时的最终属性（元素技变色之后），职业按 `jobs.base_job` 的基础职业。
+    计数口径（F 系列 S1，2026-10-21；E12 用户回答）：对象是该阵营上阵主精灵 + 契约精灵
+    （`relation.kind` 属于 `COUNTED_CONTRACT_KINDS`，即战报「契约」与阵型代码「召唤」）；
+    神使、书灵、异灵、克隆体、天觉（type=8 召唤）都不计。属性按开战时的最终属性
+    （元素技变色之后），职业按 `jobs.base_job` 的基础职业。
+    `counts` 里给出 `counted_uids`（计入的 uid）与 `excluded`（被排除的 uid 与原因）。
     """
     requires = requires or {}
-    mains = _main_units(units, team)
-    elements = [str(unit.get("element")) for unit in mains if unit.get("element") not in (None, "")]
-    jobs = [base_job(unit.get("job")) for unit in mains]
+    counted, excluded = counted_units(units, team)
+    mains = [unit for unit in counted if (unit.get("relation") or {}).get("kind") is None]
+    contracts = [unit for unit in counted if (unit.get("relation") or {}).get("kind") is not None]
+    elements = [str(unit.get("element")) for unit in counted if unit.get("element") not in (None, "")]
+    jobs = [base_job(unit.get("job")) for unit in counted]
     base_jobs = sorted({job for job in jobs if job})
     counts = {"main_units": len(mains),
+              "contract_units": len(contracts),
+              "counted_units": len(counted),
+              "counted_uids": [unit.get("uid") for unit in counted],
+              "excluded": excluded,
               "elements": {code: elements.count(code) for code in sorted(set(elements))},
               "element_kinds": len({code for code in elements if code in GOD_ELEMENTS}),
               "jobs": {job: sum(1 for item in jobs if item == job) for job in BASE_JOBS},
@@ -268,7 +311,7 @@ def evaluate_requires(requires, units, team):
             kinds = sorted(set(matched))
             if key == "element_count_gte":
                 if len(matched) < want["n"]:
-                    reasons.append("属于%s的主精灵 %d 位，少于 %d 位"
+                    reasons.append("属于%s的主精灵与契约精灵 %d 位，少于 %d 位"
                                    % ("、".join(element_name(code) or code for code in want["elements"]),
                                       len(matched), want["n"]))
             else:
@@ -287,7 +330,7 @@ def evaluate_requires(requires, units, team):
                     reasons.append("%s精灵 %d 位，少于 %d 位" % (job, got, need))
         elif key == "base_job_kinds_gte":
             if counts["base_job_kinds"] < want:
-                reasons.append("上阵主精灵只有 %d 种基础职业（%s），少于 %d 种"
+                reasons.append("上阵主精灵与契约精灵只有 %d 种基础职业（%s），少于 %d 种"
                                % (counts["base_job_kinds"], "、".join(base_jobs) or "无", want))
     return {"active": not reasons, "reason": "；".join(reasons), "counts": counts}
 

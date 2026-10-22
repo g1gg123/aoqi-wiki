@@ -803,8 +803,8 @@ def test_exact_team_turn_sentences_translate_with_limit_and_revive():
     assert trigger["when"] == "完整回合结束后"
     assert trigger["if"] == {"event.side": "己阵"}
     assert trigger["limit"] == {"per_battle": 6}
-    assert trigger["do"][0]["name"] == "暴击率提升"
-    assert trigger["do"][0]["params"] == {"value": 0.1}
+    # F 系列 S8 之后：无持续时间的特殊属性提升是永久面板累加（属性加成），每次触发都 +10%
+    assert trigger["do"] == [{"effect": "属性加成", "stat": "暴击率", "value": 0.1}]
 
     trigger = only(tr(
         "每5个己阵完整回合结束后，就令己阵生命值最低的1位精灵恢复自身基础生命值上限30%的生命值"

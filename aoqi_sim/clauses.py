@@ -269,6 +269,7 @@ _LOSE_BACK_STATUS = re.compile(
 _HOLDERS_ALL = re.compile(r"^令拥有\[([^\]]+)\]的所有精灵获得(.+)$")
 _ENTRY = re.compile(r"^(?:(\d+)(次|层))?\[([^\]·]+)(?:·([^\]]+))?\]$")
 # 「获得暴击率永久提升20%」：特殊属性提升有时不写方括号（究 927319 第 4 条），「永久」写在属性名之后
+_PANEL_SPECIAL_STATS = ("暴击率", "破击率", "命中率", "闪避率", "格挡率", "防暴率")
 _BARE_STAT = re.compile(r"^([\u4e00-\u9fa5]+?提升)(?:永久)?(\d+(?:\.\d+)?)%$")
 _PANEL_FULL_DAMAGE = re.compile(
     r"^进入战斗时，获得x点\[全伤提升\]（x等于自身(暴击率|格挡率)乘以(388|288)）$")
@@ -698,6 +699,13 @@ def _annotations(text, allow_unknown=False):
             # 「首次死亡」钩子本身按单位只触发一次。
             out.append(("per_dead_unit_once", None))
             continue
+        if item in ("且无法被变身精灵使用", "无法被变身精灵使用"):
+            # 「（…且无法被变身精灵使用）」（6658 超杀、6496 超杀）：整段效果只在持有者**不在**变身状态时触发。
+            # 变身状态 = [变身]（6658 变身为敌阵单位）或 [变身契约]（极 7532 变身为契约精灵），
+            # 由引擎条件 owner.morphed 判定（F 系列 S2，2026-10-21；f4-c #8/#18/#30，待验证）。
+            # 这里不写进该宾语的说明（说明只描述单个状态），收集起来由 _translate 收尾时加到整句所有触发器上。
+            _NOT_MORPHED_BLOCKS.append(True)
+            continue
         whole_action = re.match(r"^上述效果每次完整出手仅触发(\d+)次$", item)
         if whole_action is not None:
             # 「（上述效果每次完整出手仅触发1次）」（究 7302/7320 通灵形态）：整句的两个条件分支共用
@@ -1102,6 +1110,12 @@ def _object(obj, selector, notes, raw=None):
                 stat_notes = list(notes)
                 if "永久" in m.group(1):
                     stat_notes.append(("permanent_gain", None))
+                stat = name[:-2] if name.endswith("提升") else None
+                if stat in _PANEL_SPECIAL_STATS and not any(
+                        kind in ("duration", "charges") for kind, _ in notes):
+                    # S8（F 系列，用户确认 F1）：原文没写持续时间的特殊属性提升是永久面板提升，
+                    # 每次获得都累加（7580「前3个大回合开始时，获得暴击率提升10%」第 3 大回合起共 +30%）
+                    return {"effect": "属性加成", "stat": stat, "value": parse_param(m.group(2) + "%")}
                 return _status_effect(name, m.group(2) + "%", None, stat_notes, selector)
     non_limit = [(kind, value) for kind, value in notes if kind != "limit"]
     block_power_shield = (_SHIELD_FROM_BLOCK.match((raw or obj).strip()) is not None
@@ -2172,6 +2186,7 @@ def translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None, 
     previous_multiplier = _CURRENT_MULTIPLIER
     _CURRENT_MULTIPLIER = float(multiplier or 0.0)
     del _CONDITION_NOTES[:]
+    del _NOT_MORPHED_BLOCKS[:]
     try:
         plugin, rest = _translate_partial(clause, source, plugin_id, origin, skill_id=skill_id)
         if plugin is not None and _CONDITION_NOTES:
@@ -2184,6 +2199,9 @@ def translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None, 
 
 # 当前正在翻译的插件上「未建模条件」的说明（condition.allow_unknown 收集后由 translate_partial 写进 note）
 _CONDITION_NOTES = []
+# 当前正在翻译的句子里「无法被变身精灵使用」的出现（_annotations 收集，_translate 收尾时
+# 给整句所有触发器加 owner.morphed=false；F 系列 S2，2026-10-21）
+_NOT_MORPHED_BLOCKS = []
 # 允许「条件未建模、只翻动作」的条件原文（第 2 批 C2；其余未知条件仍然整条不翻译）
 _UNMODELED_CONDITION_ATOMS = (r"^所在横排双方使用的所有精灵属性种类大于等于\d+种$",)
 
@@ -2403,6 +2421,7 @@ def translate(clause, source, plugin_id, origin=None, *, skill_id=None, multipli
     global _CURRENT_MULTIPLIER
     previous_multiplier = _CURRENT_MULTIPLIER
     _CURRENT_MULTIPLIER = float(multiplier or 0.0)
+    del _NOT_MORPHED_BLOCKS[:]
     try:
         return _translate_full(clause, source, plugin_id, origin, skill_id=skill_id)
     finally:
@@ -4430,8 +4449,15 @@ def _attach_attack_scoped_immediate(plugin):
 
 def _translate(clause, source, plugin_id, origin, skill_id, leftovers=None):
     """翻译子句；发放「持续1次攻击」类状态给自身时补上本次出手立即生效的触发器。"""
-    return _attach_attack_scoped_immediate(
-        _translate_inner(clause, source, plugin_id, origin, skill_id, leftovers))
+    plugin = _translate_inner(clause, source, plugin_id, origin, skill_id, leftovers)
+    if plugin is not None and _NOT_MORPHED_BLOCKS:
+        # 「无法被变身精灵使用」：整句的全部触发器都加「持有者不在变身状态」的条件（F 系列 S2）。
+        del _NOT_MORPHED_BLOCKS[:]
+        for trigger in plugin["triggers"]:
+            trigger.setdefault("if", {})["owner.morphed"] = False
+        plugin["note"] = (plugin.get("note") or "") + \
+            "；「无法被变身精灵使用」按持有者处于变身状态（[变身]或[变身契约]）时不触发（F 系列 S2，待验证）"
+    return _attach_attack_scoped_immediate(plugin)
 
 
 def _translate_inner(clause, source, plugin_id, origin, skill_id, leftovers=None):

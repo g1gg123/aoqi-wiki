@@ -85,14 +85,20 @@ def test_覆盖表_场次都在用例清单里且都是去掉插件():
     tool = _tool()
     names = {case[0] for case in cases.CASES}
     assert cases.TRIAL_PLUGIN_OVERRIDES, "覆盖表为空"
+    # F 系列之后（2026-10-21）：覆盖表除 trial-28～31 的「诛敌不息」外，还收录了 F 系列 f21 场次
+    # 手动卸下的「气贯星河」（规格 S3，依据第二节 F2/F3 的气势记录）。断言从只允许诛敌不息放宽为
+    # 「去掉操作 + (单位, 插件) 在已知集合里」，保留「不被误写成加上」与「不收录预期外的项」两条保护。
+    allowed = {
+        ("0:3285", "星神:诛敌不息"), ("0:3306", "星神:诛敌不息"),
+        ("0:3384", "星神:气贯星河"), ("1:3384", "星神:气贯星河"),
+    }
     for name, specs in cases.TRIAL_PLUGIN_OVERRIDES.items():
         assert name in names, "覆盖表里有不在用例清单里的场次：%s" % name
         assert specs, "%s 的覆盖项为空" % name
         for spec in specs:
             uid, op, pid = tool.parse_plugin_arg(spec)
             assert op == "remove", "%s 的 %s 不是去掉操作" % (name, spec)
-            assert uid in ("0:3285", "0:3306"), "%s 收录了预期外的单位：%s" % (name, uid)
-            assert pid == "星神:诛敌不息", "%s 收录了预期外的插件：%s" % (name, pid)
+            assert (uid, pid) in allowed, "%s 收录了预期外的单位/插件：%s" % (name, spec)
 
 
 # ------------------------------------------------------------------ main() 接线

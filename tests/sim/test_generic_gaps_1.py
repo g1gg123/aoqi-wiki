@@ -74,9 +74,12 @@ def test_own_clause_life_max_up_rate(race, rate):
 
 @pytest.mark.parametrize("race,value", sorted(CRIT_TEXT_RACES.items()))
 def test_own_clause_bare_crit_rate(race, value):
-    """「拥有暴击率（永久）提升N%」走 clauses.py 的裸属性提升路径，给出暴击率状态。"""
+    """「拥有暴击率（永久）提升N%」走 clauses.py 的裸属性提升路径。
+
+    F 系列 S8 之后：无持续时间的特殊属性提升翻成永久属性加成（开战获得一次，数值不变）。"""
     unit, out = _assemble_legend(race)
-    assert _status_values(unit, "暴击率提升") == [value]
+    assert [effect["value"] for effect in _inline_effects(unit)
+            if effect.get("effect") == "属性加成" and effect.get("stat") == "暴击率"] == [value]
     assert _life_rates(unit) == []
     assert out["clauses"] == [] and out["entries"] == []
 

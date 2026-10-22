@@ -1466,7 +1466,7 @@ class Engine(object):
             if targets and bonus is not None:
                 self.remove_status_source(u.uid, "战意激增", bonus.source, source)
         self.fire("出手后", actor=u, target=target)   # 设计 3.2：钩子「出手后」→ 气势变化
-        lingchu_normal = kind == "normal" and self.statuses.has(u.uid, "灵初被动")   # 灵初被动：攻击不增加自身气势
+        lingchu_normal = kind == "normal" and self._normal_vigour_lingchu(u)   # 灵初被动：攻击不增加自身气势
         if u.alive and kind in ("normal", "ultimate") and not lingchu_normal:
             before = u.vigour
             u.vigour = vigour_after(u.vigour, kind, self.rules)
@@ -1615,6 +1615,24 @@ class Engine(object):
         for holder_uid in list(self._morph_on):
             if not self.statuses.has(holder_uid, MORPH_STATUS):
                 self._unbind_morph(holder_uid)
+
+    def _normal_vigour_lingchu(self, unit):
+        """普攻是否按「有[灵初被动]的单位不加气势」处理（F 系列 S5，2026-10-21，待验证）。
+
+        变身期间（[变身]：6658 这类「变身为敌阵单位」）按被变身的**来源单位**判定：
+        来源没有[灵初被动]（例如白板 166645）时，普攻照常 +50。证据 f4-c #12/#24：
+        6658 变身为白板后用白板普攻 116645 出手，战报气势 0→50（引擎原先按 6658 自己的
+        [灵初被动] 预测 0）。E 系列与 41 场里另外两场含变身的战报（10-07 qiji+yisa #25：
+        6658→7266；10-07 zx+暗天 #29/#63：6790→7152 与 7152）来源都是灵初单位、没有
+        「变身为非灵初单位后普攻」的样本，零反例。[变身契约]（极变身为契约精灵）的契约
+        本身是灵初，不涉及这条；纯模拟里来源单位缺失时退回看持有者自己。
+        """
+        morph = self.statuses.get(unit.uid, MORPH_STATUS)
+        source_uid = (morph.params or {}).get("source") if morph is not None else None
+        source = self.units.get(source_uid) if source_uid else None
+        if source is not None:
+            return self.statuses.has(source.uid, "灵初被动")
+        return self.statuses.has(unit.uid, "灵初被动")
 
     # ---- 额外出手与额外完整回合 ----
     def _is_servant(self, unit):
