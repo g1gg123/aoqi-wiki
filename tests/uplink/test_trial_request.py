@@ -222,3 +222,171 @@ def test_rejects_parse_of_bad_params():
         assert "tb" in str(exc) or "缺少" in str(exc)
         return
     raise AssertionError("缺字段应报错")
+
+
+# ------------------------------ 里程碑 2：阵容描述 / 整帧 / 顺序规格 ------------------------------
+
+def _lineup():
+    params = T.build_126_1(_side(), _side())
+    return {"ta": params["ta"], "tb": params["tb"]}
+
+
+def test_build_126_1_accepts_single_lineup_arg():
+    params = T.build_126_1(_side(), _side())
+    lineup = {"ta": params["ta"], "tb": params["tb"]}
+    assert T.build_126_1(lineup) == params
+
+
+def test_parse_126_1_fields_roundtrip():
+    params = T.build_126_1(_side(), _side())
+    fields = T.parse_126_1_fields(params)
+    assert fields["ta"]["ps"] == params["ta"]["ps"]
+    assert fields["ta"]["cs"] == params["ta"]["cs"]
+    assert T.build_126_1(fields) == params
+
+
+def test_field_form_side_derives_sq_from_cs():
+    pet = _common_pet(ri=6678)
+    pet["face"] = 7532
+    side = {"ps": "3375#0#0#0#0#0#0#0#0", "cs": [pet]}
+    params = T.build_126_1({"ta": side, "tb": _side()})
+    assert params["ta"]["sq"].split("#")[:2] == ["7532", "-1"]
+
+
+def test_field_form_rejects_ps_cs_mismatch():
+    side = {"ps": "3375#0#0#0#0#0#0#0#0", "cs": [_common_pet(pid=3376)]}
+    try:
+        T.build_126_1({"ta": side, "tb": _side()})
+    except T.TrialRequestError as exc:
+        assert "ps" in str(exc)
+        return
+    raise AssertionError("ps 与 cs 不一致应报错")
+
+
+def test_field_form_allows_carried_pet_without_ps_slot():
+    owner = _common_pet(pid=1, ri=6506, cci=2)
+    side = {"ps": "1#0#0#0#0#0#0#0#0",
+            "cs": [owner, _common_pet(pid=2, ri=6507)]}
+    params = T.build_126_1({"ta": side, "tb": _side()})
+    assert [p["id"] for p in params["ta"]["cs"]] == [1, 2]
+
+
+def test_field_form_rejects_orphan_cs_pet():
+    side = {"ps": "1#0#0#0#0#0#0#0#0",
+            "cs": [_common_pet(pid=1, ri=6506), _common_pet(pid=2, ri=6507)]}
+    try:
+        T.build_126_1({"ta": side, "tb": _side()})
+    except T.TrialRequestError as exc:
+        assert "cci" in str(exc)
+        return
+    raise AssertionError("多余且没有被 cci 指认的精灵应报错")
+
+
+def test_field_form_elite_accepts_protocol_ep_string():
+    elite = {"id": T.PET_ELITE_ID, "ri": T.PET_ELITE_RACE_ID,
+             "ep": "生命+500000000#超物攻+1450000#超魔攻+1450000"
+                   "#超物防+750000#超魔防+750000"}
+    side = {"ps": "%d#0#0#0#0#0#0#0#0" % T.PET_ELITE_ID, "cs": [elite]}
+    params = T.build_126_1({"ta": side, "tb": _side()})
+    assert params["ta"]["cs"][0]["ep"] == elite["ep"]
+
+
+def test_field_form_rejects_bad_sq():
+    side = {"ps": "3375#0#0#0#0#0#0#0#0", "cs": [_common_pet()], "sq": "1#2"}
+    try:
+        T.build_126_1({"ta": side, "tb": _side()})
+    except T.TrialRequestError as exc:
+        assert "9 段" in str(exc)
+        return
+    raise AssertionError("sq 段数不对应报错")
+
+
+def test_build_params_plain_matches_request_plaintext():
+    plain = T.build_params_plain(_side(), _side(), seq=3192)
+    payload = T.build_request(_side(), _side(), 3192, room_id=17885)
+    info = codec.parse_payload(payload)
+    assert info["params_plain"] == plain
+
+
+def test_build_request_packet_num_returns_whole_frame():
+    lineup = _lineup()
+    payload = T.build_request(lineup, 3192, 17885)
+    frame = T.build_request(lineup, 3192, 17885, packet_num=123456)
+    assert frame == codec.encode_frame(123456, payload)
+    packet_num, plain_payload, _end = codec.decode_frame(frame)
+    assert packet_num == 123456
+    assert codec.parse_payload(plain_payload)["cmd"] == T.CMD_TRIAL_FIGHT
+
+
+def test_build_frame_equals_build_request_with_packet_num():
+    lineup = _lineup()
+    state = T.SessionState(7, 3192, -1)
+    assert T.build_frame(lineup, state) == T.build_request(
+        lineup, 3192, -1, packet_num=7)
+
+
+def test_session_state_validates_types():
+    for args in ((True, 1, -1), (1, True, -1), (1, 2, True)):
+        try:
+            T.SessionState(*args)
+        except T.TrialRequestError:
+            continue
+        raise AssertionError("非法 SessionState 应报错：%r" % (args,))
+
+
+def test_next_frame_state_matches_seq_generators():
+    import seq as _seq
+    png = _seq.PacketNumGenerator(user_id=34, const=444)
+    esg = _seq.ExtSeqGenerator(seed=12345)
+    ref_p = _seq.PacketNumGenerator(user_id=34, const=444)
+    ref_e = _seq.ExtSeqGenerator(seed=12345)
+    for _ in range(3):
+        state = T.next_frame_state(png, esg, msg_id=126, user_id=34, room_id=17885)
+        assert state.packet_num == ref_p.next()
+        assert state.seq == ref_e.next(126, 34)
+        assert state.room_id == 17885
+
+
+def test_build_126_1_with_order_spec_applies_member_order():
+    import member_order as _order
+    params = T.build_126_1(_side(), _side())
+    custom_side_order = ["sq", "ps", "id", "cs", "hs", "pcs", "lv", "tsd",
+                         "addpi", "bfs"]
+    sample = {
+        "ta": dict((k, params["ta"][k]) for k in custom_side_order),
+        "tb": dict((k, params["tb"][k]) for k in custom_side_order),
+    }
+    plain = codec.encode_params(sample, 3192, order=[":ext_seq;", "ta", "tb"])[0]
+    spec = _order.order_from_real(plain)
+    rebuilt = T.build_126_1({"ta": params["ta"], "tb": params["tb"]}, order=spec)
+    assert list(rebuilt.keys()) == ["ta", "tb"]
+    assert list(rebuilt["ta"].keys()) == custom_side_order
+    assert list(rebuilt["tb"].keys()) == custom_side_order
+
+
+def test_build_126_1_rejects_spec_without_pet_keyset():
+    import member_order as _order
+    spec = _order.OrderSpec.from_orders({frozenset(("id", "sq")): ("id", "sq")},
+                                        top=[":ext_seq;", "tb", "ta"])
+    try:
+        T.build_126_1(_side(), _side(), order=spec)
+    except _order.MemberOrderUnavailable:
+        return
+    raise AssertionError("样板缺键集合时不应静默用默认顺序")
+
+
+def test_synthetic_elite_frame_roundtrip_through_parse():
+    """白板精英的合成整帧能构造，且能被自己的 parse 读回（任务 C 要求）。"""
+    elite = {"id": T.PET_ELITE_ID, "ri": T.PET_ELITE_RACE_ID,
+             "ep": [500000000, 1450000, 1450000, 750000, 750000]}
+    side = {"ps": "%d#0#0#0#0#0#0#0#0" % T.PET_ELITE_ID, "cs": [elite]}
+    lineup = {"ta": side, "tb": _side()}
+    frame = T.build_request(lineup, 3192, -1, packet_num=99)
+    packet_num, payload, _end = codec.decode_frame(frame)
+    assert packet_num == 99
+    info = codec.parse_payload(payload)
+    params = amf3.decode(info["params_plain"])[0].to_python()
+    fields = T.parse_126_1_fields(params)
+    assert fields["ta"]["cs"][0]["ep"] == elite["ep"]
+    assert list(fields["ta"]["cs"][0].keys()) == ["id", "ri", "ep"]
+    assert T.build_126_1(fields) == T.build_126_1(lineup)
