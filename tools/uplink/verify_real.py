@@ -29,7 +29,9 @@ for _path in (ROOT, HERE):
 
 import amf3 as _amf3             # noqa: E402
 import codec as _codec           # noqa: E402
+import member_order as _member_order     # noqa: E402
 import seq as _seq               # noqa: E402
+import trial_request as _trial   # noqa: E402
 from aoqi_client import pcap     # noqa: E402  只复用它的 pcapng/TCP 重组
 
 # 从 12 份抓包反推的 UserInfo.userId % 108（账号 id 本身不进代码/报告/输出）。
@@ -288,6 +290,148 @@ def annotate_predictions(capture, seed_info):
         prev_seq[mid] = info["seq"] if item["pred_seq"] is None else item["pred_seq"]
 
 
+# ------------------------------ 126_1 整帧逐字节重建 ------------------------------
+#
+# 口径（B 节）：阵容描述从**该帧自己的参数明文**反解（`parse_126_1_fields`），
+# 会话状态（packetNum / ext_seq / roomId）按 seq.py 的规则从抓包恢复/递推，
+# 成员顺序取**同会话样板帧**（`member_order.order_from_real`）。
+# 逐字节对账的是**整帧**：长度头 + packetNum + 扰码后的 payload。
+
+TRIAL_CMD = _trial.CMD_TRIAL_FIGHT
+
+
+def _first_diff(built, original):
+    """首个不一致字节偏移；完全一致返回 -1。"""
+    n = min(len(built), len(original))
+    for i in range(n):
+        if built[i] != original[i]:
+            return i
+    return -1 if len(built) == len(original) else n
+
+
+def _trial_frames(cap):
+    return [it for it in cap["frames"]
+            if it.get("info") and it["info"]["cmdNo"] == _codec.CMD_XTREQ
+            and it["info"]["cmd"] == TRIAL_CMD]
+
+
+def trial_rebuild_rows(cap, seed_info):
+    """对一份抓包里的全部 `126_1` 帧做整帧重建，返回逐帧结果。"""
+    items = _trial_frames(cap)
+    if not items:
+        return []
+    specs = {}
+    for it in items:
+        try:
+            specs[it["index"]] = _member_order.order_from_real(
+                it["info"]["params_plain"], source=cap["name"])
+        except _member_order.MemberOrderError:
+            specs[it["index"]] = None
+    first_spec = specs.get(items[0]["index"])
+    states = seed_info["rng"] if seed_info else None
+    const_fit = set(cap["const_fit"] or ())
+    rows = []
+    for it in items:
+        info = it["info"]
+        # ---- packetNum：会话常量递推（首帧/参与拟合的帧只能是状态）----
+        pkt = cap["predicted_packets"][it["index"]] \
+            if it["index"] < len(cap["predicted_packets"]) else it["packetNum"]
+        if it["index"] == 0:
+            pkt_src = "抓包起点（初始状态）"
+        elif it["index"] in const_fit:
+            pkt_src = "参与解会话常量的帧"
+        else:
+            pkt_src = "由会话常量递推"
+        # ---- ext_seq：种子 + 前值预测；链首前值不可见时退回帧内观测 ----
+        seq_value = info["seq"]
+        seq_src = "帧内观测（该 msgId 链首，前值在抓包开始前）"
+        if it.get("pred_seq") is not None:
+            seq_value = it["pred_seq"]
+            seq_src = "由 PRNG 种子 + 前值预测"
+        elif states is not None and it.get("rng_index") is not None:
+            j = it["rng_index"]
+            if j < len(states):
+                r1, r2, r3 = states[j]
+                pred0 = _seq.predict_ext_seq(0, USER_ID_MOD108, (r1, r2, r3))
+                if pred0 == info["seq"]:
+                    seq_value = pred0
+                    seq_src = "链首（prev=0）由 PRNG 种子预测"
+        params = _amf3.decode(info["params_plain"])[0].to_python()
+        lineup = _trial.parse_126_1_fields(params)
+        # ---- 原始整帧 ----
+        need = int.from_bytes(cap["stream"][it["off"]:it["off"] + 4], "big")
+        original = cap["stream"][it["off"]:it["off"] + 4 + need]
+        row = {"cap": cap["name"], "index": it["index"],
+               "frame_len": len(original), "payload_len": len(it["payload"]),
+               "pkt": pkt, "pkt_src": pkt_src,
+               "seq": seq_value, "seq_src": seq_src,
+               "room": info["roomId"], "results": {}}
+        variants = [("own", specs.get(it["index"]), "自身样板帧")]
+        if first_spec is not None and it["index"] != items[0]["index"]:
+            variants.append(("shared", first_spec, "同抓包第一条样板（留一）"))
+        variants.append(("default", None, "默认顺序（对照）"))
+        for key, spec, label in variants:
+            if spec is None and key == "own":
+                row["results"][key] = {"error": "样板帧顺序提取失败"}
+                continue
+            try:
+                built = _trial.build_frame(
+                    lineup, _trial.SessionState(pkt, seq_value, info["roomId"]),
+                    order=spec)
+            except _trial.TrialRequestError as exc:
+                row["results"][key] = {"error": str(exc)}
+                continue
+            row["results"][key] = {"label": label, "ok": built == original,
+                                   "diff": _first_diff(built, original),
+                                   "len": len(built)}
+        rows.append(row)
+    return rows
+
+
+def trial_rebuild_report(rows):
+    """打印 `126_1` 整帧重建的对账结果（供 main 用）。"""
+    print("【126_1 逐字节构造】阵容描述由 parse_126_1_fields 反解；会话状态按 seq.py 恢复/递推；"
+          "成员顺序取同会话样板帧")
+    if not rows:
+        print("  本批抓包里没有 126_1，跳过")
+        return
+    for row in rows:
+        line = "  %s 帧#%-3d 整帧=%-5d 字节（payload %-4d）" % (
+            row["cap"], row["index"], row["frame_len"], row["payload_len"])
+        parts = []
+        for key in ("own", "shared", "default"):
+            result = row["results"].get(key)
+            if result is None:
+                continue
+            if "error" in result:
+                parts.append("%s：重建失败（%s）" % (result.get("label", key),
+                                                result["error"]))
+            else:
+                parts.append("%s：%s" % (result["label"],
+                                         "逐字节一致" if result["ok"] else "不一致"))
+        print(line + "｜" + "；".join(parts))
+    own_ok = sum(1 for r in rows if r["results"].get("own", {}).get("ok"))
+    shared_rows = [r for r in rows if "shared" in r["results"]]
+    shared_ok = sum(1 for r in shared_rows if r["results"]["shared"].get("ok"))
+    default_ok = sum(1 for r in rows if r["results"].get("default", {}).get("ok"))
+    print("  自身样板帧重建逐字节=%d/%d；同抓包首帧样板（留一）=%d/%d；默认顺序（对照）=%d/%d"
+          % (own_ok, len(rows), shared_ok, len(shared_rows), default_ok, len(rows)))
+    pkt_src = {}
+    seq_src = {}
+    for row in rows:
+        pkt_src[row["pkt_src"]] = pkt_src.get(row["pkt_src"], 0) + 1
+        seq_src[row["seq_src"]] = seq_src.get(row["seq_src"], 0) + 1
+    print("  会话状态来源：packetNum %s；ext_seq %s"
+          % ("、".join("%s %d 帧" % (k, v) for k, v in sorted(pkt_src.items())),
+             "、".join("%s %d 帧" % (k, v) for k, v in sorted(seq_src.items()))))
+    for row in rows:
+        for key in ("own", "shared"):
+            result = row["results"].get(key)
+            if result and not result.get("ok") and "error" not in result:
+                print("    ! %s 帧#%d %s 首个差异偏移=%d"
+                      % (row["cap"], row["index"], key, result["diff"]))
+
+
 # ------------------------------ 主流程 ------------------------------
 
 def _empty_stat():
@@ -306,6 +450,8 @@ def _empty_stat():
         # 从纯 dict 构造
         "dict_total": 0, "dict_default_ok": 0, "dict_order_ok": 0,
         "ext_pos": {},
+        # 126_1 整帧逐字节重建
+        "trial_rows": [],
     }
 
 
@@ -330,6 +476,8 @@ def check(captures):
         if info_seed is not None:
             stat["seed_ok"] += 1
         annotate_predictions(cap, info_seed)
+        # 126_1：整帧逐字节重建（需要上面 annotate 写好的 pred_seq/rng_index）
+        stat["trial_rows"].extend(trial_rebuild_rows(cap, info_seed))
         # ---- packetNum：递推复现 + 留出验证 ----
         fit = set(cap["const_fit"] or ())
         for idx in range(1, len(cap["packet_nums"])):
@@ -556,6 +704,7 @@ def main(argv):
         print("  同一命令多种顺序的例子（只列命令名与成员名）：")
         for line in examples:
             print("    %s" % line)
+    trial_rebuild_report(stat["trial_rows"])
     same, diff, unparsed, missing, diff_names = check_login_accounts(captures)
     print("【登录账号核对】账号 id 只在内存里取模 108，不打印")
     print("  一致 %d 份 / 不一致 %d 份 / 无法解析 %d 份 / 无登录帧 %d 份"

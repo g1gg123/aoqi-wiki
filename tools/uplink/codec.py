@@ -139,19 +139,11 @@ def find_params_seq(cipher):
 
 # ------------------------------ XtReq ------------------------------
 
-def build_xt_request(msg_id, cmd, params, seq, room_id=-1, outer_seq_value=None,
-                     order=None):
-    """构造一条 XtReq 的 payload（不含帧头）。
+def encode_params(params, seq, order=None, outer_seq_value=None):
+    """把业务参数编码成**加密前**的 AMF3 明文（含由本函数注入的 `:ext_seq;`）。
 
-    params: Python dict（**不要**自带 `:ext_seq;`，带了也会被忽略、改用 seq 值）。
-
-    成员顺序（`order`）：
-      * `order=None`（默认）：沿用 `params` 的插入顺序；只有 `params` 里没有 `:ext_seq;` 时
-        才把它补在**第一位**。这只是本工具的默认，**不保证与客户端一致**——真实抓包里
-        `:ext_seq;` 有第 1、2、3 位三种位置（见报告「成员顺序」一节）。
-      * 传了 `order`（成员名列表）：严格按它写；`order` 里没有 `:ext_seq;` 时把它放在第一位
-        （同样只是默认）。
-      * `order` 与 `params` 的键集合不一致、或 `order` 里有重复名，抛 `CodecError`（中文原因）。
+    返回 `(plain, ordered)`：`plain` 是明文字节，`ordered` 是按实际写出顺序排好的 dict
+    （`:ext_seq;` 的值已换成本次请求的值）。成员顺序规则同 `build_xt_request(order=)`。
     """
     if outer_seq_value is None:
         outer_seq_value = _seq.ext_seq_amf3_value(seq)
@@ -177,7 +169,25 @@ def build_xt_request(msg_id, cmd, params, seq, room_id=-1, outer_seq_value=None,
     ordered = dict()
     for key in ordered_keys:
         ordered[key] = outer_seq_value if key == ":ext_seq;" else params[key]
-    plain = _amf3.encode(ordered)
+    return _amf3.encode(ordered), ordered
+
+
+def build_xt_request(msg_id, cmd, params, seq, room_id=-1, outer_seq_value=None,
+                     order=None):
+    """构造一条 XtReq 的 payload（不含帧头）。
+
+    params: Python dict（**不要**自带 `:ext_seq;`，带了也会被忽略、改用 seq 值）。
+
+    成员顺序（`order`）：
+      * `order=None`（默认）：沿用 `params` 的插入顺序；只有 `params` 里没有 `:ext_seq;` 时
+        才把它补在**第一位**。这只是本工具的默认，**不保证与客户端一致**——真实抓包里
+        `:ext_seq;` 有第 1、2、3 位三种位置（见报告「成员顺序」一节）。
+      * 传了 `order`（成员名列表）：严格按它写；`order` 里没有 `:ext_seq;` 时把它放在第一位
+        （同样只是默认）。
+      * `order` 与 `params` 的键集合不一致、或 `order` 里有重复名，抛 `CodecError`（中文原因）。
+    """
+    plain, _ordered = encode_params(params, seq, order=order,
+                                    outer_seq_value=outer_seq_value)
     cipher = encrypt_params(seq, plain)
     payload = (bytes([MSG_TYPE_EXT]) + struct.pack(">H", CMD_XTREQ)
                + struct.pack(">i", room_id)
