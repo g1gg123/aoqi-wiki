@@ -214,6 +214,7 @@ def utf_write(s):
 
 
 def utf_read(b, pos):
+    """读一个 Flash `writeUTF`（2 字节大端字节数 + UTF-8），返回 (字符串, 新偏移)。"""
     if pos + 2 > len(b):
         raise CodecError("writeUTF 长度字段越界 @%d" % pos)
     n = struct.unpack_from(">H", b, pos)[0]
@@ -221,6 +222,26 @@ def utf_read(b, pos):
     if end > len(b):
         raise CodecError("writeUTF 内容越界 @%d" % pos)
     return b[pos + 2:end].decode("utf-8", "replace"), end
+
+
+def build_login_payload(zone, user_name, session_token, room_id=-1):
+    """构造登录帧的 payload（不含帧头）。
+
+    客户端 `SocketServerClient.login(zone, name, pass)` → `BinaryMsgWriter.login`
+    依次写 3 个 `writeUTF`：**区服名、账号名、会话令牌**（`UserInfo.sessionId`，
+    登录 HTTP 流程拿到的那串 GUID；客户端代码里这个位置叫 `password`）。
+    帧格式同其它 system 消息：1B msgType(0) + 2B cmdNo(10016) + 4B roomId(-1) + 3 个 writeUTF。
+    已用真实抓包的登录帧逐字节核对（重建结果与抓包一致）。
+    """
+    for name, value in (("区服名 zone", zone), ("账号名 user_name", user_name),
+                        ("会话令牌 session_token", session_token)):
+        if not isinstance(value, str) or not value:
+            raise CodecError("%s 必须是非空字符串" % name)
+    if isinstance(room_id, bool) or not isinstance(room_id, int):
+        raise CodecError("room_id 必须是整数")
+    return (bytes([MSG_TYPE_SYSTEM]) + struct.pack(">H", CMD_LOGIN)
+            + struct.pack(">i", room_id)
+            + utf_write(zone) + utf_write(user_name) + utf_write(session_token))
 
 
 def build_xt_request_from_tree(msg_id, cmd, seq, plain_params, room_id=-1,
