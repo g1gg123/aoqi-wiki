@@ -32,8 +32,12 @@ MASK32 = 0xFFFFFFFF
 INT32_MAX = 2147483647
 AMF3_MAX_INT = (1 << 28) - 1     # Flash 把 >= 2^28 的整数写成 double
 
-# MsgSeq 的乘数/模数（SeqLoader 的 ShaderJob 常量，实测 num1 = 2、num4 = 1）
+# MsgSeq 的乘数/模数。四个常量由 SeqLoader 的 Pixel Bender 核心渲染得到（见
+# `tools/uplink/seqloader.py`）：资源里解出 2 / 653 / 471 / 1；num1=2、num4=1 与 12 份抓包
+# 647 帧独立反解一致，num2/num3 与登录响应 id + 会话 GUID 算出的每会话常量逐值对得上。
 MSGSEQ_NUM1 = 2
+MSGSEQ_NUM2 = 653
+MSGSEQ_NUM3 = 471
 MSGSEQ_NUM4 = 1
 MSGSEQ_MOD = 1047483647
 
@@ -91,19 +95,37 @@ def next_packet_num_exact(prev, user_id, num2, num3, session_hash,
 
 
 class PacketNumGenerator(object):
-    """`SocketServerClient.genPacketNum` 的状态机（含初值 255 与 255 特判）。"""
+    """`SocketServerClient.genPacketNum` + `MsgSeq` 的状态机（含初值 255 与 79 首帧）。
 
-    def __init__(self, user_id=0, const=0, num1=MSGSEQ_NUM1, num4=MSGSEQ_NUM4):
+    * 初值 255：第一次调用返回 0（登录帧）；
+    * `MsgSeq._isFirstTime`：紧接 0 的那次调用返回 79（只在**全新会话**里出现一次）；
+    * 其余调用走 `next_packet_num`。
+
+    `fresh_session=False`（默认）保留旧行为：不模拟「0 → 79」，只做 255 特判与递推，
+    方便从抓包中段的 79/其它值继续往下推。`const` 可以稍后再赋值（全新会话要先等
+    登录响应里的用户 id）；到真正需要递推时仍是 None 就抛 `ValueError`。
+    """
+
+    def __init__(self, user_id=0, const=0, num1=MSGSEQ_NUM1, num4=MSGSEQ_NUM4,
+                 fresh_session=False):
         self.packet_num = PACKET_NUM_INIT
         self.user_id = user_id
         self.const = const
         self.num1 = num1
         self.num4 = num4
+        self.first_time = bool(fresh_session)
 
     def next(self):
         if self.packet_num == PACKET_NUM_INIT:
             self.packet_num = 0
             return 0
+        if self.first_time and self.packet_num == 0:
+            self.first_time = False
+            self.packet_num = MSGSEQ_FIRST_TIME_RET
+            return self.packet_num
+        if self.const is None:
+            raise ValueError("packetNum 递推需要每会话常量 const"
+                             "（登录响应里的用户 id + 会话 GUID 的哈希）")
         self.packet_num = next_packet_num(self.packet_num, self.user_id,
                                           self.const, self.num1, self.num4)
         return self.packet_num

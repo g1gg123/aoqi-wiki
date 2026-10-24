@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-"""上行协议离线工具包（T1/T4/T5 与反汇编辅助）。
+"""上行协议工具包（T1/T4/T5、3A 会话参数与 3B 上线链路）。
 
-只做离线解析与构造：不联网、不建 socket、不发送任何字节。
+离线部分不联网、不建 socket；只有 `live/` 里的脚本在显式 `--live`
+且使用者本人输入「发」确认后才会连服务器。
 """
-__all__ = ["abcx", "abc_dump", "amf3", "codec", "member_order", "seq",
-           "trial_request", "verify_real"]
+__all__ = ["abcx", "abc_dump", "amf3", "codec", "member_order",
+           "readonly", "seq", "seqloader", "session", "trial_request",
+           "verify_real", "live"]

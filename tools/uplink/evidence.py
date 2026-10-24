@@ -7,6 +7,9 @@
     python tools/uplink/evidence.py swf         # T1：反汇编 MsgSeq.next / getMyNextSeq / srand / rand
     python tools/uplink/evidence.py hash        # T3：全 SWF 搜 getHashCode 的引用点
     python tools/uplink/evidence.py trial       # T5：真实 126_1 样本的构造器核对
+    python tools/uplink/evidence.py readonly    # 3A：只读请求 13_1 与真实抓包对齐
+    python tools/uplink/evidence.py downlink    # 3B 预检：上线链路的下行解码与主仓库对账
+    python tools/uplink/evidence.py session     # 3A：SeqLoader 常量与每会话常量的离线复现
 
 只读：不写任何东西、不联网。输出不含账号 id / 昵称 / 会话 GUID（只统计 AMF3 字节）。
 """
@@ -25,8 +28,11 @@ import abcx          # noqa: E402
 import amf3          # noqa: E402
 import codec         # noqa: E402
 import seq as _seq   # noqa: E402
+import readonly as _readonly                  # noqa: E402
+import seqloader as _seqloader                # noqa: E402
+import session as _session                    # noqa: E402
 import trial_request as _trial               # noqa: E402
-from aoqi_client import pcap, swf as _swf    # noqa: E402
+from aoqi_client import gamemsg, pcap, swf as _swf    # noqa: E402
 
 # 本工作树在 主仓库/.worktree/<名字> 下，所以主仓库 = ROOT 往上两级
 MAIN_ROOT = os.path.dirname(os.path.dirname(ROOT))
@@ -38,6 +44,10 @@ DEFAULT_CAPTURE_GLOB = os.path.join(MAIN_ROOT, "capture", "*.pcapng")
 TRIAL_SWF = os.path.join(
     MAIN_ROOT, "cache", "play", "newactivityext", "newact20251121", "petusetrialv2",
     "petusetrialv2~2026093021560874.swf")
+
+# 上一轮里程碑报告里从 ext_seq 的 base 位反推出来的 `UserInfo.userId % 108`；
+# 本轮 3A 找到它的真实来源（登录响应 logOK 的 id），只在内存里核对，账号 id 不打印。
+_USER_ID_MOD108 = 34
 INTERFACES_SWF = os.path.join(
     MAIN_ROOT, "cache", "play", "library", "interfaces~2026093021560874.swf")
 
@@ -725,6 +735,211 @@ def trial_evidence(pattern=DEFAULT_CAPTURE_GLOB):
     return 0
 
 
+# ------------------------------ 3A：全新会话参数 ------------------------------
+
+def _login_strings_of_stream(frames):
+    """若这条上行流里有登录帧，返回它的 3 个 writeUTF（只在内存里用）。"""
+    for _off, _packet_num, payload in frames:
+        try:
+            info = codec.parse_payload(payload)
+        except codec.CodecError:
+            continue
+        if info.get("cmdNo") == codec.CMD_LOGIN:
+            return list(info.get("login") or [])
+    return None
+
+
+def _downlink_logok(path):
+    """从抓包下行里找登录成功消息 `logOK`（只在内存里，不打印任何字段值）。"""
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return None
+    for stream in pcap.server_streams(data):
+        try:
+            messages, _warnings = gamemsg.decode_messages(stream)
+        except Exception:                            # noqa: BLE001  抓包残缺就跳过
+            continue
+        for _start, _end, msg in messages:
+            if isinstance(msg, dict) and msg.get("_cmd") == _session.LOGIN_OK_CMD:
+                return msg
+    return None
+
+
+def readonly_evidence(pattern=DEFAULT_CAPTURE_GLOB):
+    """3A 证据：选定的只读请求 `13_1` 与真实抓包的结构对齐情况。
+
+    重建用的是**抓包里观测到的 seq**（只验证「帧构造器」本身），不打印任何字段值。
+    """
+    print("=== 3A：只读请求 13_1 与真实抓包对齐 ===")
+    found = 0
+    rebuilt_ok = 0
+    extra_members = set()
+    rooms = set()
+    for path in sorted(glob.glob(pattern)):
+        try:
+            streams = list(_uplink_frames(path))
+        except Exception:                            # noqa: BLE001
+            continue
+        for frames in streams:
+            for _off, packet_num, payload in frames:
+                try:
+                    info = codec.parse_payload(payload)
+                except codec.CodecError:
+                    continue
+                if info.get("cmd") != _readonly.READONLY_CMD:
+                    continue
+                found += 1
+                rebuilt = codec.build_xt_request(info["msgId"], info["cmd"], {},
+                                                 info["seq"])
+                if rebuilt == payload:
+                    rebuilt_ok += 1
+                else:
+                    print("  不一致：%s 帧偏移 %d packetNum %d"
+                          % (os.path.basename(path), _off, packet_num))
+                node, _end = amf3.decode(info["params_plain"])
+                extra_members.update(slot[1] for slot, _value in node.items
+                                     if slot[1] != ":ext_seq;")
+                rooms.add(info.get("roomId"))
+    print("13_1 真实帧 %d 条；参数只有 :ext_seq;（额外成员 %s）；roomId 取值 %s"
+          % (found, sorted(extra_members) or "无", sorted(rooms)))
+    print("用观测 seq 重建 payload 逐字节一致：%d/%d" % (rebuilt_ok, found))
+    ok = found > 0 and rebuilt_ok == found and not extra_members
+    print("判定：13_1 帧构造与真实抓包对齐 → %s" % ("通过" if ok else "未通过"))
+    return 0 if ok else 1
+
+
+
+def downlink_evidence(pattern=DEFAULT_CAPTURE_GLOB):
+    """3B 预检：用上线脚本的下行切帧/解码链跑一遍真实抓包，与主仓库 `gamemsg` 对账。
+
+    服务器推的策略文件文本 + 帧都过一遍；只打印计数，不打印消息内容。
+    """
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import live.wire as _wire
+    print("=== 3B 预检：上线链路的下行切帧/解码与主仓库对账 ===")
+    files = sorted(glob.glob(pattern))
+    streams_total = 0
+    frames_total = 0
+    decoded_total = 0
+    errors_total = 0
+    mismatch_total = 0
+    for path in files:
+        try:
+            data = open(path, "rb").read()
+        except OSError:
+            continue
+        for stream in pcap.server_streams(data):
+            streams_total += 1
+            framer = _wire.DownlinkFramer()
+            frames = framer.feed(stream.data)
+            frames_total += len(frames)
+            decoded = []
+            for flag, body in frames:
+                if flag != 1:
+                    continue
+                try:
+                    decoded.append(_wire.decode_message(body))
+                except _wire.WireError:
+                    errors_total += 1
+            msgs, _warns = gamemsg.decode_messages(stream)
+            decoded_total += len(decoded)
+            if len(decoded) != len(msgs):
+                mismatch_total += 1
+                print("  计数不一致：%s 我们 %d 条 / 主仓库 %d 条"
+                      % (os.path.basename(path), len(decoded), len(msgs)))
+    print("服务器流 %d 条、下行帧 %d 个；我们的解码 %d 条（失败 %d）；"
+          "与主仓库条数不一致的流 %d 条"
+          % (streams_total, frames_total, decoded_total, errors_total, mismatch_total))
+    ok = errors_total == 0 and mismatch_total == 0 and decoded_total > 0
+    print("判定：上线用的下行读取与项目既有解析一致 → %s" % ("通过" if ok else "未通过"))
+    return 0 if ok else 1
+
+
+def session_evidence(pattern=DEFAULT_CAPTURE_GLOB, swf_path=None):
+    """3A 证据：SeqLoader 常量 + 每会话常量能否用「登录响应 id + 会话 GUID」复现。
+
+    只打印常量（资源里的公开值）、计数与判定；**不打印账号 id / 昵称 / 会话 GUID**。
+    """
+    print("=== 3A：全新会话的会话参数（SeqLoader / 每会话常量 / 账号派生量）===")
+    try:
+        path = _seqloader.find_session_swf(swf_path=swf_path)
+        blob = _seqloader.load_render_blob(path)
+        info = _seqloader.parse_render_code(blob)
+        consts = _seqloader.load_constants(swf_path=path, check_observed=False)
+    except _seqloader.SeqLoaderError as exc:
+        print("资源解析失败：%s" % exc)
+        return 1
+    print("资源：%s（内嵌 shader %d 字节，过滤器名 %r，代码段从第 %d 字节起、共 %d 字节）"
+          % (os.path.basename(path), info["blob_len"], info["filter"],
+             info["code_offset"], info["code_len"]))
+    print("解出的 4 个通道常量（R/G/B/A 顺序）：num1=%d num2=%d num3=%d num4=%d"
+          % (consts.num1, consts.num2, consts.num3, consts.num4))
+    print("  与真实抓包独立反解值比对：num1=2 %s、num4=1 %s"
+          % ("一致" if consts.num1 == _seqloader.OBSERVED_NUM1 else "不一致",
+             "一致" if consts.num4 == _seqloader.OBSERVED_NUM4 else "不一致"))
+
+    lo = -(consts.num3 - 1)
+    hi = (consts.num2 - 1) + (consts.num3 - 1)
+    files = sorted(glob.glob(pattern))
+    if not files:
+        print("没找到抓包：%s" % pattern)
+        return 1
+    sessions = 0
+    in_range = 0
+    full_sessions = 0
+    const_match = 0
+    mod108_checked = 0
+    mod108_match = 0
+    for path in files:
+        try:
+            streams = list(_uplink_frames(path))
+        except Exception:                            # noqa: BLE001  单份残缺不影响整体
+            continue
+        for frames in streams:
+            packet_nums = [packet_num for _off, packet_num, _payload in frames]
+            try:
+                const = _seq.solve_packet_const(packet_nums)
+            except ValueError:
+                continue
+            sessions += 1
+            if lo <= const <= hi:
+                in_range += 1
+            strings = _login_strings_of_stream(frames)
+            if not strings or len(strings) < 3:
+                continue
+            logok = _downlink_logok(path)
+            if not logok:
+                continue
+            try:
+                uid = int(_session.parse_login_ok(logok)["user_id"])
+            except _session.SessionError:
+                continue
+            full_sessions += 1
+            expect = _session.derive_packet_const(uid, strings[2],
+                                                  consts.num2, consts.num3)
+            if expect == const:
+                const_match += 1
+            mod108_checked += 1
+            if uid % 108 == _USER_ID_MOD108:
+                mod108_match += 1
+    print("抓包 %d 份；可反解每会话常量的上行会话 %d 个" % (len(files), sessions))
+    print("  常量落在「uid%%num2 + hash%%num3」理论区间 [%d, %d]：%d/%d"
+          % (lo, hi, in_range, sessions))
+    print("  含登录帧的完整会话 %d 个；用 logOK.id + 登录帧第 3 个 writeUTF 复算常量："
+          "一致 %d/%d" % (full_sessions, const_match, full_sessions))
+    print("  logOK.id %% 108 == 上一轮从 ext_seq 反推的 USER_ID_MOD108(%d)：%d/%d"
+          % (_USER_ID_MOD108, mod108_match, mod108_checked))
+    ok = (sessions > 0 and in_range == sessions
+          and full_sessions > 0 and const_match == full_sessions
+          and mod108_checked > 0 and mod108_match == mod108_checked)
+    print("判定：num2/num3 可从资源离线复现、每会话常量可用「登录响应 id + 会话 GUID」"
+          "现场算出 → %s"
+          % ("3A 会话参数通过（未打印任何账号/令牌原文）" if ok else "存疑，见上面计数"))
+    return 0 if ok else 1
+
+
 def main(argv):
     cmd = argv[0] if argv else "all"
     if cmd in ("capture", "all"):
@@ -737,6 +952,12 @@ def main(argv):
         trial_evidence()
     if cmd in ("order", "all"):
         order_evidence()
+    if cmd in ("readonly", "all"):
+        readonly_evidence()
+    if cmd in ("downlink", "all"):
+        downlink_evidence()
+    if cmd in ("session", "all"):
+        session_evidence()
     return 0
 
 
