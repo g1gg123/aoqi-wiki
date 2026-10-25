@@ -1,0 +1,733 @@
+# -*- coding: utf-8 -*-
+"""精灵试用自动跑批工具（`tools/trial_auto/`）的单元测试。
+
+只测纯函数与注入编排：批次解析、代码预检、`run_one`/`run_batch`（假依赖）、
+填代码的参数校验、界面占位常量。**不碰真实游戏 / 网络 / pktmon**：
+点击、抓包、解析、睡眠、删除文件一律换成假的；真机链路留给后续里程碑。
+"""
+import json
+import os
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from aoqi_client.formation_code import game_encode          # noqa: E402
+from tools.trial_auto import batch as batch_mod             # noqa: E402
+from tools.trial_auto import paste, precheck, runner, ui_trial  # noqa: E402
+
+
+# ---------------------------------------------------------------- 测试数据
+def _code(races=(6400, 6401)):
+    """用官方编码器造一串合法阵型代码（`game_parse` 必然 ok）。"""
+    pets = [{"p": index * 2, "r": race} for index, race in enumerate(races)]
+    return game_encode({"v": 0, "ps": pets, "i": 17, "a": 0})
+
+
+def _experiment(name="trial-a", repeat=1, **overrides):
+    """一条规范化后的实验（`run_one` 接受的就是这个形状）。"""
+    exp = {
+        "name": name,
+        "left_code": _code(),
+        "right_code": _code((6402,)),
+        "note": "备注",
+        "repeat": repeat,
+    }
+    exp.update(overrides)
+    return exp
+
+
+def _batch_obj(names=("trial-a",), **overrides):
+    """原始批次对象（还没经过 `parse_batch`）。"""
+    obj = {
+        "name": "测试批次",
+        "experiments": [{"name": name, "left_code": _code(), "right_code": _code((6402,))}
+                        for name in names],
+    }
+    obj.update(overrides)
+    return obj
+
+
+def _raiser(exc):
+    """返回一个「调用即抛指定异常」的函数（给假依赖用）。"""
+
+    def _raise(*_args, **_kwargs):
+        raise exc
+
+    return _raise
+
+
+# ---------------------------------------------------------------- 假依赖
+class FakeClicker(object):
+    def __init__(self):
+        self.clicks = []
+
+    def click(self, x, y):
+        self.clicks.append((x, y))
+
+
+class FakeDeps(object):
+    """假依赖：记录所有调用；个别行为可用构造参数覆盖。"""
+
+    def __init__(self, **overrides):
+        self.calls = []
+        self.clicker = FakeClicker()
+        self.setup_ok = True
+        self.paste_fail_sides = set()
+        self.import_ok_results = []      # 非空时按调用次序取，取完回到 True
+        self.parse_result = {"status": "found",
+                             "inspection": {"status": "found", "battles": [{"index": 1}]},
+                             "battles": [{"index": 1}]}
+        self.parse_behavior = None       # callable(name, data, ports) -> dict
+        self.state_results = {}          # 状态名 -> bool，缺省 True
+        self.raw_path = os.path.join("raw", "fake-1.pcapng")
+        self.capture_bytes = b"\x0a\x0d\x0d\x0a fake pcapng"
+        self.discarded = []
+        self.logs = []
+        self.sleeps = []
+        for key, value in overrides.items():
+            setattr(self, key, value)
+
+    # -- 记录辅助 ----------------------------------------------------------
+    def _record(self, name, *args):
+        self.calls.append((name,) + args)
+
+    def _called(self, name):
+        return any(call[0] == name for call in self.calls)
+
+    def _count(self, name):
+        return sum(1 for call in self.calls if call[0] == name)
+
+    # -- 依赖接口 ----------------------------------------------------------
+    def goto_trial_setup(self):
+        self._record("goto_trial_setup")
+        return self.setup_ok
+
+    def paste_import(self, side, code):
+        self._record("paste_import", side, code)
+        return side not in self.paste_fail_sides
+
+    def import_ok(self):
+        self._record("import_ok")
+        if self.import_ok_results:
+            return self.import_ok_results.pop(0)
+        return True
+
+    def start_capture(self, ports):
+        self._record("start_capture", list(ports))
+        return self.raw_path
+
+    def stop_capture(self):
+        self._record("stop_capture")
+        return self.capture_bytes
+
+    def parse(self, name, data, ports):
+        self._record("parse", name, data, tuple(ports))
+        if self.parse_behavior is not None:
+            return self.parse_behavior(name, data, ports)
+        return self.parse_result
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+
+    def wait_state(self, name, timeout):
+        self._record("wait_state", name, timeout)
+        return self.state_results.get(name, True)
+
+    def log(self, message):
+        self.logs.append(message)
+
+    def discard_raw(self, path):
+        self._record("discard_raw", path)
+        self.discarded.append(path)
+
+    def should_abort(self):
+        return False
+
+
+# ================================================================ batch
+def test_parse_batch_fills_defaults_and_normalizes():
+    parsed = batch_mod.parse_batch(_batch_obj(name=" 批次甲 "))
+    assert parsed["name"] == "批次甲"
+    assert parsed["ports"] == [8000, 8001]
+    experiment = parsed["experiments"][0]
+    assert experiment["name"] == "trial-a"
+    assert experiment["note"] == ""
+    assert experiment["repeat"] == 1
+    # 两端空白会被去掉（防止从文本里复制时带进来）
+    assert parsed["experiments"][0]["left_code"].endswith("LEGEND")
+
+
+def test_parse_batch_keeps_custom_ports_and_repeat():
+    parsed = batch_mod.parse_batch(_batch_obj(ports=[8002, 8003]))
+    assert parsed["ports"] == [8002, 8003]
+    experiment = batch_mod.parse_batch({
+        "name": "自定义",
+        "experiments": [{"name": "trial-a", "left_code": _code(), "right_code": _code(),
+                         "note": "看随机分布", "repeat": 3}],
+    })["experiments"][0]
+    assert experiment["repeat"] == 3
+    assert experiment["note"] == "看随机分布"
+
+
+@pytest.mark.parametrize("name", [None, "", "   ", 3, ["trial-a"]])
+def test_parse_batch_requires_non_empty_name(name):
+    obj = _batch_obj()
+    if name is None:
+        obj.pop("name")
+    else:
+        obj["name"] = name
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    assert "name" in str(info.value)
+
+
+@pytest.mark.parametrize("experiments", [None, [], "trial-a", {}])
+def test_parse_batch_requires_non_empty_experiments(experiments):
+    obj = _batch_obj()
+    if experiments is None:
+        obj.pop("experiments")
+    else:
+        obj["experiments"] = experiments
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    assert "experiments" in str(info.value)
+
+
+@pytest.mark.parametrize("bad_name", ["_trial-a", "有 空格", "a" * 61])
+def test_parse_batch_rejects_bad_experiment_name(bad_name):
+    obj = _batch_obj()
+    obj["experiments"][0]["name"] = bad_name
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    message = str(info.value)
+    assert "第 1 条" in message and "name" in message
+
+
+def test_parse_batch_rejects_experiment_not_object():
+    obj = _batch_obj()
+    obj["experiments"][0] = "trial-a"
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    assert "第 1 条" in str(info.value)
+
+
+@pytest.mark.parametrize("field_name", ["left_code", "right_code"])
+def test_parse_batch_requires_codes(field_name):
+    obj = _batch_obj()
+    obj["experiments"][0].pop(field_name)
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    assert "第 1 条" in str(info.value) and field_name in str(info.value)
+
+    obj = _batch_obj()
+    obj["experiments"][0][field_name] = "   "
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    assert "不能为空" in str(info.value)
+
+
+@pytest.mark.parametrize("repeat", [0, -1, 1.5, "2", True, None])
+def test_parse_batch_rejects_bad_repeat(repeat):
+    obj = _batch_obj()
+    obj["experiments"][0]["repeat"] = repeat
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    assert "repeat" in str(info.value)
+
+
+def test_parse_batch_rejects_bad_note():
+    obj = _batch_obj()
+    obj["experiments"][0]["note"] = 5
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    assert "note" in str(info.value)
+
+
+@pytest.mark.parametrize("ports", [[], "8000", [8000, "8001"], [0], [70000], [True]])
+def test_parse_batch_rejects_bad_ports(ports):
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(_batch_obj(ports=ports))
+    assert "ports" in str(info.value)
+
+
+def test_parse_batch_rejects_duplicate_names():
+    obj = _batch_obj(names=("trial-a", "trial-a"))
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    assert "重名" in str(info.value)
+
+
+def test_load_batch_reads_file(tmp_path):
+    path = tmp_path / "batch.json"
+    path.write_text(json.dumps(_batch_obj(), ensure_ascii=False), encoding="utf-8")
+    loaded = batch_mod.load_batch(str(path))
+    assert loaded == batch_mod.parse_batch(_batch_obj())
+
+
+def test_load_batch_reports_bad_json_and_missing_file(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text("{不是 JSON", encoding="utf-8")
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.load_batch(str(bad))
+    assert "JSON" in str(info.value)
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.load_batch(str(tmp_path / "nope.json"))
+    assert "读不了" in str(info.value)
+
+
+def test_load_batch_reports_non_utf8_encoding(tmp_path):
+    # GBK 批次是用户最常见的坑：必须变成中文 BatchError，不能漏成 UnicodeDecodeError
+    path = tmp_path / "gbk.json"
+    path.write_bytes('{"name": "中文批次"}'.encode("gbk"))
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.load_batch(str(path))
+    assert "UTF-8" in str(info.value)
+    # 截断的 UTF-8 同样按编码错误处理
+    broken = tmp_path / "broken.json"
+    broken.write_bytes(b'{"name": "\xe4\xb8')
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.load_batch(str(broken))
+    assert "UTF-8" in str(info.value)
+
+
+def test_parse_batch_rejects_repeat_artifact_collision():
+    # `trial-a` repeat=2 会产出 trial-a-1 / trial-a-2，不能和另一条实验名撞车
+    obj = _batch_obj(names=("trial-a", "trial-a-1"))
+    obj["experiments"][0]["repeat"] = 2
+    with pytest.raises(batch_mod.BatchError) as info:
+        batch_mod.parse_batch(obj)
+    assert "冲突" in str(info.value)
+
+
+# ================================================================ precheck
+def test_precheck_code_accepts_valid_code():
+    result = precheck.precheck_code(_code())
+    assert result == {"ok": True, "errors": [], "warnings": []}
+
+
+def test_precheck_code_rejects_invalid_code():
+    result = precheck.precheck_code("AQ这不是阵型代码LEGEND")
+    assert result["ok"] is False
+    assert result["errors"]
+    assert isinstance(result["warnings"], list)
+
+
+def test_precheck_experiment_marks_which_side():
+    checked = precheck.precheck_experiment({"left_code": _code(), "right_code": "坏代码"})
+    assert checked["ok"] is False
+    assert checked["left"]["ok"] is True
+    assert checked["right"]["ok"] is False
+    assert any(message.startswith("对手：") for message in checked["errors"])
+    assert not any(message.startswith("我方：") for message in checked["errors"])
+
+
+def test_precheck_experiment_missing_codes():
+    checked = precheck.precheck_experiment({})
+    assert checked["ok"] is False
+    joined = "；".join(checked["errors"])
+    assert "我方：" in joined and "对手：" in joined
+
+
+def test_precheck_experiment_both_ok():
+    checked = precheck.precheck_experiment({"left_code": _code(), "right_code": _code((6403,))})
+    assert checked["ok"] is True
+    assert checked["errors"] == []
+
+
+# ================================================================ runner 单场
+def test_parse_status_reads_top_level_and_inspection():
+    assert runner.parse_status({"status": "found"}) == "found"
+    assert runner.parse_status({"inspection": {"status": "incomplete_capture"}}) \
+        == "incomplete_capture"
+    assert runner.parse_status({"error": "抓包里没有找到战报"}) == "error"
+    assert runner.parse_status(None) == "error"
+    assert runner.parse_status({}) == "nothing"
+
+
+def test_default_parse_wraps_read_report_and_adds_status():
+    # 真实 read_report 没有顶层 status；默认解析要补上，且失败原因能透传
+    result = runner.default_parse("trial-default", "这不是战报".encode("utf-8"), (8000,))
+    assert isinstance(result, dict)
+    assert result["status"] in ("error", "nothing")
+    assert "inspection" in result and "battles" in result
+
+
+def test_run_one_accepts_real_read_report_shape(tmp_path):
+    # 真实 read_report 的形状：状态在 inspection["status"] 里
+    deps = FakeDeps(parse_result={"inspection": {"status": "found"}, "battles": [1, 2]})
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "found"
+    assert result["runs"][0]["battles"] == 2
+    assert (tmp_path / "trial-a.json").exists()
+
+
+def test_run_one_success_writes_inspection_and_discards_raw(tmp_path):
+    deps = FakeDeps()
+    exp = _experiment()
+    result = runner.run_one(exp, [8000], deps, str(tmp_path))
+
+    assert result["status"] == "found"
+    artifact = tmp_path / "trial-a.json"
+    assert result["file"] == str(artifact)
+    assert json.loads(artifact.read_text(encoding="utf-8")) == deps.parse_result["inspection"]
+    assert result["files"] == [str(artifact)]
+    assert result["runs"][0]["status"] == "found"
+    # 成功场删原始包
+    assert deps.discarded == [deps.raw_path]
+    assert deps.raw_path not in result["raw"]
+    # 双方代码都导入过（左右侧不能错配），且先导航、后抓包、最后才点开打
+    assert ("paste_import", "left", exp["left_code"]) in deps.calls
+    assert ("paste_import", "right", exp["right_code"]) in deps.calls
+    call_names = [call[0] for call in deps.calls]
+    assert call_names.index("goto_trial_setup") < call_names.index("paste_import")
+    assert call_names.index("paste_import") < call_names.index("start_capture")
+    assert deps.clicker.clicks[-1] == tuple(ui_trial.START_BATTLE)
+
+
+def test_run_one_import_check_failure_skips_capture(tmp_path):
+    deps = FakeDeps(import_ok_results=[False])
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert "导入" in result["reason"]
+    assert not deps._called("start_capture")
+    assert not deps._called("stop_capture")
+    assert result["file"] is None and result["raw"] == []
+
+
+def test_run_one_paste_failure_skips_capture(tmp_path):
+    deps = FakeDeps(paste_fail_sides={"right"})
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert "导入" in result["reason"] and "对手" in result["reason"]
+    assert not deps._called("start_capture")
+
+
+def test_run_one_parse_nothing_keeps_raw(tmp_path):
+    deps = FakeDeps(parse_result={"status": "nothing",
+                                  "inspection": {"status": "nothing"},
+                                  "error": "抓包里没有找到战报"})
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert "没有找到战报" in result["reason"]
+    assert result["raw"] == [deps.raw_path]
+    assert result["raw_kept"] is True
+    assert result["runs"][0]["raw_kept"] is True
+    assert deps.discarded == []
+    assert not (tmp_path / "trial-a.json").exists()
+
+
+def test_run_one_precheck_failure_does_not_touch_game(tmp_path):
+    deps = FakeDeps()
+    result = runner.run_one(_experiment(right_code="不是代码"), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert "代码非法" in result["reason"]
+    assert deps.calls == []
+    assert deps.clicker.clicks == []
+
+
+def test_run_one_repeat_numbers_artifacts(tmp_path):
+    deps = FakeDeps()
+    result = runner.run_one(_experiment(repeat=2), [8001], deps, str(tmp_path))
+
+    assert result["status"] == "found"
+    assert [run["name"] for run in result["runs"]] == ["trial-a-1", "trial-a-2"]
+    assert result["files"] == [str(tmp_path / "trial-a-1.json"),
+                               str(tmp_path / "trial-a-2.json")]
+    for path in result["files"]:
+        assert os.path.isfile(path)
+    assert deps._count("parse") == 2
+    assert deps._count("start_capture") == 2
+    assert deps.discarded == [deps.raw_path, deps.raw_path]
+
+
+def test_run_one_keep_raw_keeps_success_capture(tmp_path):
+    deps = FakeDeps()
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path), keep_raw=True)
+
+    assert result["status"] == "found"
+    assert deps.discarded == []
+    assert result["raw"] == [deps.raw_path]
+    assert result["raw_kept"] is True
+    assert result["runs"][0]["raw_kept"] is True
+
+
+def test_run_one_parse_exception_is_isolated(tmp_path):
+    deps = FakeDeps(parse=_raiser(RuntimeError("假解析崩溃")))
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert "运行异常" in result["reason"] and "假解析崩溃" in result["reason"]
+    # 抓包起来了就要收尾停掉，原始包保留
+    assert deps._called("stop_capture")
+    assert result["raw"] == [deps.raw_path]
+
+
+def test_run_one_accepts_plain_dict_deps(tmp_path):
+    fake = FakeDeps()
+    deps = {
+        "clicker": fake.clicker,
+        "paste_import": fake.paste_import,
+        "import_ok": fake.import_ok,
+        "start_capture": fake.start_capture,
+        "stop_capture": fake.stop_capture,
+        "wait_state": fake.wait_state,
+        "discard_raw": fake.discard_raw,
+        "parse": fake.parse,
+        "sleep": fake.sleep,
+        "log": fake.log,
+    }
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "found"
+    assert fake.discarded == [fake.raw_path]
+
+
+def test_run_one_aborted_keeps_raw_and_stops_capture(tmp_path):
+    deps = FakeDeps(sleep=_raiser(runner.Aborted("检测到 ESC")))
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert result["reason"].startswith("已中止")
+    assert deps._called("stop_capture")
+    assert result["raw"] == [deps.raw_path]
+    assert deps.discarded == []
+
+
+def test_run_one_esc_stops_remaining_repeat_runs(tmp_path):
+    # 第 1 场在等短窗口时按 ESC：后两场不能再抓包/开打
+    deps = FakeDeps(sleep=_raiser(runner.Aborted("检测到 ESC")))
+    result = runner.run_one(_experiment(repeat=3), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert result["aborted"] is True
+    assert result["reason"].startswith("已中止")
+    assert deps._count("start_capture") == 1
+    assert len(result["runs"]) == 1
+    assert result["runs"][0]["aborted"] is True
+
+
+def test_run_one_discard_failure_keeps_found_result(tmp_path):
+    # 删原始包失败只警告、不影响战报可用性（删包前后顺序避免「成功但异常」）
+    deps = FakeDeps(discard_raw=_raiser(OSError("假删除失败")))
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "found"
+    assert result["reason"] is None
+    assert result["raw"] == [deps.raw_path]
+    assert result["raw_kept"] is True
+    assert any("删除原始包失败" in message for message in deps.logs)
+
+
+def test_run_one_without_navigation_dep_still_waits_for_setup(tmp_path):
+    deps = FakeDeps(goto_trial_setup=None)
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "found"
+    assert ("wait_state", ui_trial.STATE_TRIAL_SETUP, runner.TRIAL_SETUP_TIMEOUT) in deps.calls
+
+
+def test_run_one_setup_state_timeout_marks_failed(tmp_path):
+    deps = FakeDeps(state_results={ui_trial.STATE_TRIAL_SETUP: False})
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert "摆阵" in result["reason"]
+    assert not deps._called("paste_import")
+
+
+def test_run_one_setup_failure_marks_failed(tmp_path):
+    deps = FakeDeps(setup_ok=False)
+    result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert "摆阵" in result["reason"]
+    assert not deps._called("paste_import")
+
+
+# ================================================================ runner 批跑
+def _write_three_experiment_batch(names=("trial-a", "trial-b", "trial-c")):
+    return batch_mod.parse_batch(_batch_obj(names=names))
+
+
+def test_run_batch_isolates_exception_and_writes_manifest(tmp_path):
+    batch = _write_three_experiment_batch()
+
+    def parse(name, data, ports):
+        if name == "trial-b":
+            raise RuntimeError("假解析崩溃")
+        return {"status": "found", "inspection": {"status": "found"}, "battles": []}
+
+    deps = FakeDeps(parse=parse)
+    results = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert [result["status"] for result in results] == ["found", "failed", "found"]
+    assert "运行异常" in results[1]["reason"] and "假解析崩溃" in results[1]["reason"]
+    assert (tmp_path / "trial-a.json").exists()
+    assert (tmp_path / "trial-c.json").exists()
+    assert not (tmp_path / "trial-b.json").exists()
+
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["batch"] == "测试批次"
+    assert manifest["ports"] == [8000, 8001]
+    assert manifest["aborted"] is False
+    assert len(manifest["experiments"]) == 3
+    assert [entry["name"] for entry in manifest["experiments"]] == \
+        ["trial-a", "trial-b", "trial-c"]
+    for entry in manifest["experiments"]:
+        for key in ("name", "left_code", "right_code", "note", "status",
+                    "started_at", "finished_at"):
+            assert key in entry
+    assert manifest["experiments"][0]["status"] == "found"
+    assert manifest["experiments"][0]["file"]
+    assert manifest["experiments"][1]["status"] == "failed"
+    assert "运行异常" in manifest["experiments"][1]["reason"]
+    assert manifest["experiments"][2]["status"] == "found"
+
+
+def test_run_batch_all_success_manifest(tmp_path):
+    batch = _write_three_experiment_batch(names=("trial-a", "trial-b"))
+    batch["ports"] = [8002]
+    deps = FakeDeps()
+    results = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert [result["status"] for result in results] == ["found", "found"]
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["ports"] == [8002]
+    files = [entry["file"] for entry in manifest["experiments"]]
+    assert files == [str(tmp_path / "trial-a.json"), str(tmp_path / "trial-b.json")]
+
+
+def test_run_batch_manifest_records_repeat_artifacts(tmp_path):
+    batch = batch_mod.parse_batch({
+        "name": "重复批次",
+        "experiments": [{"name": "trial-a", "left_code": _code(), "right_code": _code(),
+                         "repeat": 2}],
+    })
+    results = runner.run_batch(batch, FakeDeps(), str(tmp_path))
+
+    assert results[0]["status"] == "found"
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    entry = manifest["experiments"][0]
+    assert entry["repeat"] == 2
+    assert entry["files"] == [str(tmp_path / "trial-a-1.json"),
+                              str(tmp_path / "trial-a-2.json")]
+    assert [run["name"] for run in entry["runs"]] == ["trial-a-1", "trial-a-2"]
+
+
+def test_run_batch_isolates_run_one_exception(tmp_path, monkeypatch):
+    # run_one 自己抛异常（而不是单场内部吞掉）时，批次也要继续跑完并写 manifest
+    batch = _write_three_experiment_batch()
+    original = runner.run_one
+
+    def fake_run_one(exp, ports, deps, out_dir, keep_raw=False):
+        if exp.get("name") == "trial-b":
+            raise RuntimeError("假外层异常")
+        return original(exp, ports, deps, out_dir, keep_raw=keep_raw)
+
+    monkeypatch.setattr(runner, "run_one", fake_run_one)
+    deps = FakeDeps()
+    results = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert [result["status"] for result in results] == ["found", "failed", "found"]
+    assert "运行异常" in results[1]["reason"] and "假外层异常" in results[1]["reason"]
+    assert (tmp_path / "trial-a.json").exists() and (tmp_path / "trial-c.json").exists()
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["experiments"]) == 3
+    assert manifest["experiments"][1]["status"] == "failed"
+
+
+def test_run_batch_stops_early_on_run_aborted(tmp_path):
+    # 单条实验内部被 ESC 中止时，批次不再跑下一条
+    batch = _write_three_experiment_batch()
+    deps = FakeDeps(sleep=_raiser(runner.Aborted("检测到 ESC")))
+    results = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert len(results) == 1
+    assert results[0]["aborted"] is True
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["aborted"] is True
+
+
+def test_run_batch_stops_early_on_abort(tmp_path):
+    batch = _write_three_experiment_batch()
+    counter = {"count": 0}
+
+    def should_abort():
+        counter["count"] += 1
+        return counter["count"] > 1
+
+    deps = FakeDeps(should_abort=should_abort)
+    results = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert len(results) == 1
+    assert results[0]["name"] == "trial-a"
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["aborted"] is True
+    assert len(manifest["experiments"]) == 1
+
+
+def test_run_batch_requires_parsed_batch(tmp_path):
+    with pytest.raises(TypeError):
+        runner.run_batch(None, FakeDeps(), str(tmp_path))
+
+
+# ================================================================ paste（只测参数校验）
+def test_paste_defines_three_strategies():
+    assert paste.STRATEGIES == ("post_ctrl_v", "wm_char", "foreground_ctrl_v")
+    assert paste.VK_CONTROL == 0x11
+    assert paste.WM_KEYDOWN == 0x0100 and paste.WM_KEYUP == 0x0101
+    assert paste.WM_CHAR == 0x0102
+
+
+def test_paste_rejects_non_string_clipboard_content():
+    for value in (None, 123, b"AQ"):
+        with pytest.raises(paste.PasteError) as info:
+            paste.set_clipboard_text(value)
+        assert "字符串" in str(info.value)
+
+
+def test_paste_rejects_bad_arguments_before_os_calls():
+    with pytest.raises(paste.PasteError):
+        paste.import_code(1, (0, 0), "", paste.STRATEGY_POST_CTRL_V)
+    with pytest.raises(paste.PasteError) as info:
+        paste.import_code(1, (0, 0), "AQ…LEGEND", "不存在的策略")
+    assert "粘贴策略" in str(info.value)
+    with pytest.raises(paste.PasteError) as info:
+        paste.import_code(1, (99999, 0), "AQ…LEGEND", paste.STRATEGY_FOREGROUND_CTRL_V)
+    assert "客户区" in str(info.value)
+
+
+# ================================================================ ui_trial（占位常量）
+def test_trial_viewport_matches_expected_size():
+    assert ui_trial.VIEWPORT == (960, 560)
+    ui_trial.require_trial_viewport((960, 560))
+    with pytest.raises(Exception) as info:
+        ui_trial.require_trial_viewport((1024, 768))
+    assert "960×560" in str(info.value)
+
+
+def test_trial_coordinates_are_placeholders_and_uncalibrated():
+    # 本单要求坐标保持占位、不填真实值；M0 真机校准后这条测试要同步更新
+    for name in ui_trial._COORDINATE_NAMES:
+        point = getattr(ui_trial, name)
+        assert isinstance(point, tuple) and len(point) == 2
+        assert all(isinstance(value, int) for value in point)
+    missing = ui_trial.calibration_missing()
+    assert isinstance(missing, list) and missing  # 未校准必须能报出缺项
+    assert ui_trial.is_calibrated() is False
+    # 占位坐标与未校准探针都要进缺项清单（run_batch.py 靠它拒绝真机跑批）
+    for name in ui_trial._COORDINATE_NAMES:
+        if getattr(ui_trial, name) == ui_trial.PLACEHOLDER:
+            assert any(name in item for item in missing)
+    if not ui_trial.STATE_PROBES:
+        for state in ui_trial.REQUIRED_STATES:
+            assert any(state in item for item in missing)
