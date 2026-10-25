@@ -1494,7 +1494,7 @@ def _apply_hero_plugin(plugin, units, team, src, warnings):
     granters = heroes.find_hero_granters(src, units, team, skill_id)
     if not granters:
         info["active"] = False
-        info["reason"] = "本阵营没有授予英雄技 %d 的主精灵" % skill_id
+        info["reason"] = "本阵营没有授予英雄技 %d 的主精灵或独立契约/召唤精灵" % skill_id
         return info
     granter = granters[0]
     if len(granters) > 1:

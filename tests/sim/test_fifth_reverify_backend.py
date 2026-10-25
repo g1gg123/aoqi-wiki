@@ -9,6 +9,7 @@ from aoqi_sim import lineup
 from aoqi_sim.carry import build_carry
 from aoqi_sim.lineup import LineupError
 from tests.sim.test_fifth_review_pvp import CODE, ROSTER, build, opponent_stub, plugins, presets, pvp_src
+from tests.sim.test_inputs import CARRY_ROWS
 
 
 def run(src, code=CODE, roster=ROSTER, instance_choice=None, left_spec=None):
@@ -36,16 +37,52 @@ def test_R01_未拥有的授予者不能提供英雄技():
     assert any("英雄技 306260" in d for d in e.value.details), e.value.details
 
 
-def test_R01_关联单位不能授予英雄技():
-    # 把英雄授予者 7505 改成 9002 的召唤精灵：它上场但不是主精灵，不能授予
+def hero_linked_case(kind):
     src = pvp_src()
-    src["summon_coeffs"] = {"summoners": {9002: {9003: 1.0, 7505: 1.0}}, "contracts": {}}
     decoded = decode(CODE)
-    decoded["ps"] = [e for e in decoded["ps"] if e["p"] != 0]
-    decoded["ps"][1]["a"] = {"p": 8, "r": 7505}
-    with pytest.raises(LineupError) as e:
-        run(src, code=encode(decoded))
-    assert any("英雄技 306260" in d for d in e.value.details), e.value.details
+    decoded["ps"] = [entry for entry in decoded["ps"] if entry["p"] != 0]
+    owner = decoded["ps"][1]
+    if kind in ("契约", "召唤"):
+        src["summon_coeffs"] = {"summoners": {9002: {9003: 1.0, 7505: 1.0}}, "contracts": {}}
+        if kind == "召唤":
+            owner["ar"] = 1
+        else:
+            owner.pop("ar", None)                        # 没有 ar 就是契约（官方缺省口径）
+        owner["a"] = {"p": 8, "r": 7505}
+    else:
+        # 神使：保留代码原有的 7580 → 7573 携带关系，只把 9002 的同格附属换成 7505，
+        # 否则会先撞上「7580 不能携带 7573」这种与英雄技无关的错，掩盖真正要验的负例。
+        src["carry"] = build_carry(
+            list(CARRY_ROWS) + [{"type": "4", "c": "9002", "ced": "7505", "sdes": "", "gimmick": ""}],
+            src["dictionary"])
+        owner["ar"] = 2
+        owner["a"] = {"p": owner["p"], "r": 7505}
+    return src, encode(decoded)
+
+
+@pytest.mark.parametrize("kind", ["契约", "召唤"])
+def test_R01_独立契约召唤精灵可以授予英雄技(kind):
+    src, code = hero_linked_case(kind)
+    inp, _warnings, _formation = run(src, code=code)
+    assert inp["heroes"]["0"]["skill_id"] == 306260
+    linked = next(unit for unit in inp["units"]
+                  if unit["team"] == 0 and unit["race_id"] == 7505)
+    assert linked["relation"]["kind"] == kind
+
+
+def test_R01_未建立的召唤授予者不能授予英雄技():
+    src, code = hero_linked_case("召唤")
+    with pytest.raises(LineupError) as exc:
+        run(src, code=code, roster=roster_without(7505))
+    assert any("英雄技 306260" in detail for detail in exc.value.details), exc.value.details
+
+
+def test_R01_同格神使不能授予英雄技():
+    src, code = hero_linked_case("神使")
+    with pytest.raises(LineupError) as exc:
+        run(src, code=code)
+    assert any("英雄技 306260" in detail for detail in exc.value.details), exc.value.details
+    assert not any("不能携带" in detail for detail in exc.value.details), exc.value.details
 
 
 # ---------------------------------------------------------------- R02 携带关系按实际皮肤实例精确匹配

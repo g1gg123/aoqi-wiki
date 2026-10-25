@@ -142,6 +142,35 @@ def test_h1_双方阵营都生效(team):
     assert "万血之冠" in _status_names(engine, granter["uid"])
 
 
+def associated_granter_units(kind):
+    specs = ((1, 9002, 0), (2, 9003, 1), (3, 9004, 2),
+             (4, 9005, 3), (5, 9006, 4), (6, 9003, 5))
+    units = [_unit(0, fid, slot, race) for fid, race, slot in specs]
+    units.append(_unit(0, 7, 8, 9001, relation={"kind": kind, "owner": "0:1"}))
+    units.append(_enemy())
+    return units
+
+
+@pytest.mark.parametrize("kind", ["契约", "召唤"])
+def test_h1_independent_contract_can_grant_hero(kind):
+    units = associated_granter_units(kind)
+    info, _warnings = _add(307605, units)
+    granter = next(unit for unit in units if unit["uid"] == "0:7")
+    assert info["active"] is True
+    assert info["granter"] == "0:7"
+    assert granter["hero_granter_skill"] == 307605
+    assert "英雄技:307605" in _plugin_ids(granter)
+
+
+@pytest.mark.parametrize("kind", ["天觉契约", "神使", "克隆", "异灵"])
+def test_h1_other_companions_cannot_grant_hero(kind):
+    units = associated_granter_units(kind)
+    info, _warnings = _add(307605, units)
+    assert info["active"] is False
+    assert "主精灵或独立契约/召唤精灵" in info["reason"]
+    assert "granter" not in info
+
+
 def test_h1_条件不成立时插件不生效也不计未建模():
     units = [_unit(0, 1, 0, 9001, hp=1000), _unit(0, 2, 1, 9002, hp=900),
              _unit(0, 3, 2, 9004, hp=800), _unit(0, 4, 3, 9003, hp=700), _enemy()]

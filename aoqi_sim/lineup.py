@@ -22,6 +22,7 @@ from aoqi_client.summon import base_race
 from .carry import MODELED_KINDS, carry_kind, owner_has_carry, carry_support_reason, book_effects_for
 from .engine import WHITEBOARD_RACES
 from . import forms as forms_mod
+from .heroes import GRANTER_CONTRACT_KINDS
 from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
 from .inputs import (ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT, _add_hero_skill_effects, _apply_formation_code,
                      _apply_self_element, _assemble, _dictionary_element, _element_skill_plugin,
@@ -714,8 +715,29 @@ def _pet_of(src, race):
     return (src.get("dictionary") or {}).get(str(race)) or {}
 
 
+def hero_grantor_entries(entries, links=None):
+    """主条目 + 可授予的独立契约/召唤；缺省 links 时从 formation.ps 的 a/ar 展开。"""
+    entries = [entry for entry in (entries or ()) if isinstance(entry, dict)]
+    if links is None:
+        links = []
+        for entry in entries:
+            linked = entry.get("a")
+            if isinstance(linked, dict):
+                kind = LINK_KINDS.get(entry.get("ar")) or "契约"
+                links.append((entry, linked, kind))
+    out = list(entries)
+    for _owner, linked, kind in links:
+        if kind not in GRANTER_CONTRACT_KINDS or not isinstance(linked, dict):
+            continue
+        item = dict(linked)
+        item["relation_kind"] = kind
+        out.append(item)
+    return out
+
+
 def hero_candidates(src, team_entries):
-    """本方主精灵中「具有官方超级英雄职业成分且有非零英雄技」的单位 → {技能号: [授予说明]}（P03）。
+    """本方主精灵与独立契约/召唤精灵中「具有官方超级英雄职业成分且有非零英雄技」的单位
+    → {技能号: [授予说明]}（P03）。
 
     返回 (候选, 无资格集合)：候选里的键是合法英雄技号，值是授予者描述列表（按技能号去重）；
     同技能多个授予者只列一次。皮肤按本体的英雄技解析（灵初皮肤 `heroSkillNo` 常为 0，
@@ -724,6 +746,9 @@ def hero_candidates(src, team_entries):
     job_types = src.get("job_types")
     granted, all_skills = {}, {}
     for entry in team_entries:
+        relation_kind = entry.get("relation_kind")
+        if relation_kind is not None and relation_kind not in GRANTER_CONTRACT_KINDS:
+            continue
         race = entry.get("r")
         pet = _pet_of(src, race)
         base_pet = _pet_of(src, _base_of(src, race))
@@ -802,9 +827,10 @@ def _validate_side_entries(src, side, team, errors, plugins):
         errors.append("%s：白板精英每方最多 1 只（现有 %d 只：%s）"
                       % (name, len(whiteboards), "、".join(x["where"] for x in whiteboards)))
 
-    # 3) 英雄技资格（P03）：必须由本方主精灵中具有官方超级英雄职业成分且有非零英雄技者授予
+    # 3) 英雄技资格（P03）：必须由本方主精灵或独立契约/召唤精灵中具有官方超级英雄职业成分
+    #    且有非零英雄技者授予
     hero_sid = ((formation.get("sc") or {}).get("h") or {}).get("i")
-    errors += _hero_errors(src, entries, hero_sid, name)
+    errors += _hero_errors(src, hero_grantor_entries(entries, links), hero_sid, name)
 
     # 4) 关联合法性：契约/召唤按召唤表；携带（ar=2）按 CarryConfigXML 精确匹配
     errors += _relation_errors(src, entries, links, name)
@@ -1059,7 +1085,8 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
 
     与 `validate_side` 是同一套判定，区别只是数据来源：PVP 我方没有请求里的 `formation.ps`，
     站位由阵型代码 + 背包（含 `instance_choice`）决定。英雄技资格与关联关系都按**最终解析出的实例**
-    判定（未拥有的授予者不能授予；皮肤主人按皮肤自己的 raceId 查携带配置）。返回中文错误列表（空即通过）。
+    判定：授予者可以是主精灵，也可以是**实际建立**的独立契约/召唤精灵（未拥有、未建立关系的不能授予；
+    皮肤主人按皮肤自己的 raceId 查携带配置）。返回中文错误列表（空即通过）。
 
     `extras`（左阵 Side 的附加项）给出时，星轮闪耀上限按「背包实例的星轮编码 → 当前方案的 astrolabe
     替换」这条**最终生效**链路检查（方案没给 astrolabe 时就是背包来源，不能绕过）。
@@ -1097,7 +1124,8 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
     whiteboards = [x for x in seats if x[1] == WHITEBOARD_RACE]
     if len(whiteboards) > 1:
         errors.append("%s：白板精英每方最多 1 只（现有 %d 只）" % (name, len(whiteboards)))
-    errors += _hero_errors(src, entries, ((decoded.get("sc") or {}).get("h") or {}).get("i"), name)
+    errors += _hero_errors(src, hero_grantor_entries(entries, links),
+                           ((decoded.get("sc") or {}).get("h") or {}).get("i"), name)
     errors += _relation_errors(src, entries, links, name, warnings)
     # 主人或关联精灵未拥有时实际不会建立关系，但代码本身声明的组合仍要合法（伪造组合不能因「未拥有」放行）；
     # 这里只能用代码里的本体号，已经按实例校验过的格不再重复检查。
