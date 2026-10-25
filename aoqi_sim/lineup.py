@@ -715,19 +715,41 @@ def _pet_of(src, race):
     return (src.get("dictionary") or {}).get(str(race)) or {}
 
 
+def _grantor_link(entry):
+    """formation.ps 的一项 → (主人, 关联精灵, 关系种类)；畸形返回 None。"""
+    ar = entry.get("ar")
+    if ar is not None and (isinstance(ar, bool) or ar not in (0, 1, 2)):
+        return None
+    linked = entry.get("a")
+    if not isinstance(linked, dict) or not _is_slot(linked.get("p")):
+        return None
+    race = linked.get("r")
+    if isinstance(race, bool) or not isinstance(race, int):
+        return None
+    return (entry, linked, LINK_KINDS.get(ar) or "契约")
+
+
 def hero_grantor_entries(entries, links=None):
-    """主条目 + 可授予的独立契约/召唤；缺省 links 时从 formation.ps 的 a/ar 展开。"""
+    """主条目 + 可授予的独立契约/召唤；缺省 links 时从 formation.ps 的 a/ar 展开。
+
+    只收结构合法的关联（`ar` 为 None/0/1/2、`a` 是对象、格号合法、raceId 是整数）：
+    导入数据可能有畸形关联，跳过即可，既不能崩，也不能让它冒充授予者。
+    """
     entries = [entry for entry in (entries or ()) if isinstance(entry, dict)]
     if links is None:
         links = []
         for entry in entries:
-            linked = entry.get("a")
-            if isinstance(linked, dict):
-                kind = LINK_KINDS.get(entry.get("ar")) or "契约"
-                links.append((entry, linked, kind))
+            item = _grantor_link(entry)
+            if item is not None:
+                links.append(item)
     out = list(entries)
     for _owner, linked, kind in links:
         if kind not in GRANTER_CONTRACT_KINDS or not isinstance(linked, dict):
+            continue
+        if not _is_slot(linked.get("p")):
+            continue
+        race = linked.get("r")
+        if isinstance(race, bool) or not isinstance(race, int):
             continue
         item = dict(linked)
         item["relation_kind"] = kind

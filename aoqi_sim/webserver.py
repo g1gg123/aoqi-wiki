@@ -788,9 +788,15 @@ def _hero_skills(sim, query=None):
     entries = _team_entries(query or {}, src.get("dictionary") or {})
     granted = {}
     if entries is not None:
-        from .lineup import hero_candidates
-        granted, _all_skills = hero_candidates(
-            src, [{"p": entry["slot"], "r": entry["race_id"]} for entry in entries])
+        from .lineup import hero_candidates, hero_grantor_entries
+        raw_entries = []
+        for entry in entries:
+            item = {"p": entry["slot"], "r": entry["race_id"]}
+            for key in ("a", "ar", "relation_kind"):
+                if key in entry:
+                    item[key] = entry[key]
+            raw_entries.append(item)
+        granted, _all_skills = hero_candidates(src, hero_grantor_entries(raw_entries))
     ids = []
     for pet in (src.get("dictionary") or {}).values():
         if not (pet.get("orgName") or "").startswith("[灵初]"):
@@ -834,6 +840,29 @@ def _skill_names(sim, query):
     return {"names": names}
 
 
+def _hero_source_entries(rows):
+    """阵型 `ps` → 英雄技候选的入口条目（保留 `a`/`ar`，独立契约/召唤才能展开）。
+
+    主条目的格号必须 0–8、raceId 必须是整数（`bool` 不算）：畸形条目直接跳过，
+    不能让它以越界格号冒充授予者。
+    """
+    from .lineup import _is_slot
+
+    out = []
+    for entry in rows or ():
+        if not isinstance(entry, dict):
+            continue
+        race = entry.get("r")
+        if not _is_slot(entry.get("p")) or isinstance(race, bool) or not isinstance(race, int):
+            continue
+        row = {"p": entry["p"], "r": race}
+        for key in ("a", "ar", "relation_kind"):
+            if key in entry:
+                row[key] = entry[key]
+        out.append(row)
+    return out
+
+
 def _hero_candidates_for(sim, query):
     """当前上阵的**合法英雄技候选**（P03 唯一权威口径）：按 `lineup.hero_candidates` 从整个图鉴算。
 
@@ -847,7 +876,7 @@ def _hero_candidates_for(sim, query):
     返回 `{"list": [{"id", "name", "desc", "granters": [{"slot", "name"}]}],
           "unqualified": [{"id", "name", "granters"}]}`。
     """
-    from .lineup import hero_candidates
+    from .lineup import hero_candidates, hero_grantor_entries
 
     src = sim.src()
     skills = src.get("skills") or {}
@@ -856,14 +885,13 @@ def _hero_candidates_for(sim, query):
     entries = []
     if code:
         decoded = decode(code)
-        entries = [{"p": e["p"], "r": e["r"]} for e in decoded.get("ps") or []
-                   if isinstance(e.get("p"), int) and isinstance(e.get("r"), int)]
+        entries = _hero_source_entries(decoded.get("ps"))
     else:
         formation = _json_arg(query, "formation", "formation")
         if not isinstance(formation, dict):
             raise WebDataError("请给 code（PVP 阵型代码）或 formation（试用阵容 JSON）之一")
-        entries = [{"p": e["p"], "r": e["r"]} for e in formation.get("ps") or []
-                   if isinstance(e, dict) and isinstance(e.get("p"), int) and isinstance(e.get("r"), int)]
+        entries = _hero_source_entries(formation.get("ps"))
+    entries = hero_grantor_entries(entries)
 
     def skill_row(sid, where):
         item = skills.get(str(sid)) or {}
@@ -1003,10 +1031,11 @@ def _summoner_rank_of(src, race_base, summoners):
 
 
 def _team_entries(query, dictionary):
-    """`team` 参数 → [{"slot", "race_id"}]（按格号升序）；没有给时返回 None。
+    """`team` 参数 → [{"slot", "race_id", 可选关联字段}]（按格号升序）；没有给时返回 None。
 
     接受 [{"p": 0, "r": 6982}, …]、[6982, 7577]（按下标当格号）或 {"ps": […]}/{"units": […]}
-    三种写法；格号与 raceId 不合法时报中文 400。
+    三种写法；格号与 raceId 不合法时报中文 400。dict 条目里的 a/ar/relation_kind 原样保留，
+    供英雄技候选按主精灵与独立契约/召唤的同一口径展开。
     """
     raw = _json_arg(query, "team", "team")
     if raw is None or str(raw).strip() in ("0", "1"):
@@ -1032,7 +1061,12 @@ def _team_entries(query, dictionary):
             raise WebDataError("team 第 %d 项的格号应在 0–8：%d" % (index + 1, place))
         if str(race) not in dictionary:
             raise WebDataError("team 第 %d 项的 raceId %s 不在图鉴" % (index + 1, race))
-        out.append({"slot": place, "race_id": race})
+        row = {"slot": place, "race_id": race}
+        if isinstance(item, dict):
+            for key in ("a", "ar", "relation_kind"):
+                if key in item:
+                    row[key] = item[key]
+        out.append(row)
     out.sort(key=lambda row: row["slot"])
     return out
 
