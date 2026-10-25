@@ -1,0 +1,238 @@
+# -*- coding: utf-8 -*-
+"""战报核对（`tools/trial_auto/verify.py`）的单元测试。
+
+只用**合成战报**：不碰真实游戏、网络、pktmon。核对规则见修复规格
+`docs/superpowers/specs/2026-10-25-精灵试用自动跑批修复-design.md` 4.2 节。
+"""
+import os
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from aoqi_client.formation_code import game_encode                # noqa: E402
+from tools.trial_auto import verify as verify_mod                # noqa: E402
+
+
+# ---------------------------------------------------------------- 合成战报
+def _f(team, fid, race, slot, max_hp=1000000, ias=None, ibs=None):
+    """一个战报初始单位（`battle_report` 映射后的形状，这里只给核对用到的字段）。"""
+    return {"team_id": team, "fighter_id": fid, "race_id": race, "max_hp": max_hp,
+            "position": {"x": slot % 3, "y": slot // 3},
+            "identity_flags": {"ias": ias, "ibs": ibs, "ics": None, "is": None}}
+
+
+def _battle(fighters, heroes=None):
+    """一场战报：`fighters` 初始单位 + 玩家层英雄技（`hs`）。"""
+    def players(team):
+        return [{"hs": heroes[team]}] if heroes and team in heroes else [{}]
+    return {"fighters": fighters,
+            "raw": {"or": {"team": [{"id": 1, "players": players(1)},
+                                    {"id": 2, "players": players(2)}]}}}
+
+
+def _code(pets, hero=None, affix=0):
+    obj = {"v": 0, "ps": pets, "i": 17, "a": affix}
+    if hero is not None:
+        obj["sc"] = {"h": {"i": hero}}
+    return game_encode(obj)
+
+
+BASE = {7433: 6986}
+base_of = lambda r: BASE.get(r, r)                              # noqa: E731
+
+WB = {"生命": 1000000000, "超物攻": 100000, "超魔攻": 100000, "超物防": 200000, "超魔防": 200000}
+
+LEFT = _code([{"p": 4, "r": 7580}])
+RIGHT = _code([{"p": 2, "r": 6400}])
+
+
+def _verify(fighters, left, right, whiteboard=None, heroes=None):
+    return verify_mod.verify_battle(_battle(fighters, heroes=heroes), left, right, base_of,
+                                    whiteboard=whiteboard)
+
+
+# ---------------------------------------------------------------- 接口
+def test_expected_side_units_and_hero():
+    code = _code([{"p": 4, "r": 7580, "ar": 1, "a": {"p": 1, "r": 7605}},
+                  {"p": 2, "r": 6400, "ar": 2, "a": {"r": 7573}}], hero=307605)
+    side = verify_mod.expected_side(code)
+    assert side["hero"] == 307605
+    assert {"slot": 4, "race": 7580, "role": "main"} in side["units"]
+    assert {"slot": 1, "race": 7605, "role": "link"} in side["units"]
+    # 同格附属（ar=2）的格子记为主人的格子
+    assert {"slot": 2, "race": 7573, "role": "attach"} in side["units"]
+
+
+# ---------------------------------------------------------------- 阵容核对
+def test_exact_match_ok():
+    result = _verify([_f(1, 1, 7580, 4), _f(2, 1, 6400, 2)], LEFT, RIGHT)
+    assert result["ok"] is True
+    assert result["kind"] is None
+    assert result["orientation"] == {"left_team": 1, "uncertain": False}
+    assert result["problems"] == []
+
+
+def test_swapped_teams_detected():
+    result = _verify([_f(2, 1, 7580, 4), _f(1, 1, 6400, 2)], LEFT, RIGHT)
+    assert result["ok"] is True
+    assert result["orientation"]["left_team"] == 2
+    assert result["orientation"]["uncertain"] is False
+
+
+def test_wrong_slot_mismatch():
+    result = _verify([_f(1, 1, 7580, 3), _f(2, 1, 6400, 2)], LEFT, RIGHT)
+    assert result["ok"] is False
+    assert result["kind"] == "mismatch"
+    assert any("4 号格" in problem for problem in result["problems"])
+
+
+def test_wrong_race_mismatch():
+    result = _verify([_f(1, 1, 6401, 4), _f(2, 1, 6400, 2)], LEFT, RIGHT)
+    assert result["ok"] is False
+    assert result["kind"] == "mismatch"
+
+
+def test_skin_matches_by_base():
+    # 代码写本体 6986、战报是皮肤 7433：按 groupRaceId 链归到同一本体
+    result = _verify([_f(1, 1, 7433, 4), _f(2, 1, 6400, 2)],
+                     _code([{"p": 4, "r": 6986}]), RIGHT)
+    assert result["ok"] is True
+    assert result["kind"] is None
+
+
+def test_link_checked_at_own_slot():
+    left = _code([{"p": 3, "r": 7213, "ar": 1, "a": {"p": 1, "r": 7605}}])
+    result = _verify([_f(1, 1, 7213, 3), _f(2, 1, 6400, 2)], left, RIGHT)
+    assert result["ok"] is False
+    assert result["kind"] == "mismatch"
+    assert any("1 号格" in problem and "7605" in problem for problem in result["problems"])
+
+
+def test_tianjue_any_slot():
+    # 天觉（战报 ibs 真）开战后登场在最大空格：只核对种族存在，不核对格子
+    left = _code([{"p": 3, "r": 7580, "ar": 2, "a": {"r": 7573}}])
+    result = _verify([_f(1, 1, 7580, 3), _f(1, 2, 7573, 8, ibs=True), _f(2, 1, 6400, 2)],
+                     left, RIGHT)
+    assert result["ok"] is True
+
+
+def test_servant_must_share_slot():
+    # ar=2 的同格附属在战报里不同格、又不是开战后登场 → 不一致
+    left = _code([{"p": 3, "r": 7580, "ar": 2, "a": {"r": 7573}}])
+    result = _verify([_f(1, 1, 7580, 3), _f(1, 2, 7573, 8), _f(2, 1, 6400, 2)], left, RIGHT)
+    assert result["ok"] is False
+    assert result["kind"] == "mismatch"
+
+
+def test_attach_absent_is_note():
+    # 书灵不建战斗单位：同格附属完全没出现只记说明，不判失败
+    left = _code([{"p": 3, "r": 7580, "ar": 2, "a": {"r": 7573}}])
+    result = _verify([_f(1, 1, 7580, 3), _f(2, 1, 6400, 2)], left, RIGHT)
+    assert result["ok"] is True
+    assert result["notes"]
+
+
+def test_clone_extra_allowed():
+    # 以撒克隆体（ias 真）是已知伴生类型，不算多出的未知单位
+    result = _verify([_f(1, 1, 7580, 4), _f(1, 2, 6400, 0, ias=True), _f(2, 1, 6400, 2)],
+                     LEFT, RIGHT)
+    assert result["ok"] is True
+
+
+def test_alien_companion_same_slot_allowed():
+    # 秩序异灵：与本体同格、race 号 = 本体 + 1，没有身份标记位
+    left = _code([{"p": 4, "r": 6855}])
+    result = _verify([_f(1, 1, 6855, 4), _f(1, 2, 6856, 4), _f(2, 1, 6400, 2)], left, RIGHT)
+    assert result["ok"] is True
+
+
+def test_unknown_extra_unit_mismatch():
+    result = _verify([_f(1, 1, 7580, 4), _f(1, 2, 6401, 0), _f(2, 1, 6400, 2)], LEFT, RIGHT)
+    assert result["ok"] is False
+    assert result["kind"] == "mismatch"
+
+
+def test_mirror_lineup_orientation_uncertain():
+    # 自己打自己的镜像：两种朝向都对得上 → 通过，记「朝向不确定」
+    code = _code([{"p": 4, "r": 7580}])
+    result = _verify([_f(1, 1, 7580, 4), _f(2, 1, 7580, 4)], code, code)
+    assert result["ok"] is True
+    assert result["orientation"]["uncertain"] is True
+
+
+def test_report_needs_exactly_two_teams():
+    result = _verify([_f(1, 1, 7580, 4)], LEFT, RIGHT)
+    assert result["ok"] is False
+    assert result["kind"] == "mismatch"
+
+
+# ---------------------------------------------------------------- 英雄技
+def test_hero_checked():
+    left = _code([{"p": 4, "r": 7580}], hero=307605)
+    fighters = [_f(1, 1, 7580, 4), _f(2, 1, 6400, 2)]
+    bad = _verify(fighters, left, RIGHT, heroes={1: 307616})
+    assert bad["ok"] is False
+    assert bad["kind"] == "mismatch"
+    good = _verify(fighters, left, RIGHT, heroes={1: 307605})
+    assert good["ok"] is True
+
+
+def test_hero_missing_in_report_is_note():
+    left = _code([{"p": 4, "r": 7580}], hero=307605)
+    result = _verify([_f(1, 1, 7580, 4), _f(2, 1, 6400, 2)], left, RIGHT)
+    assert result["ok"] is True
+    assert any("英雄技" in note for note in result["notes"])
+
+
+@pytest.mark.parametrize("hero", [-1, 0])
+def test_hero_none_values_skip_check(hero):
+    # 代码里 -1 / 0 表示没有英雄技：不做核对，也不能因战报没有 hs 判失败
+    code = _code([{"p": 4, "r": 7580}], hero=hero)
+    assert verify_mod.expected_side(code)["hero"] is None
+    result = _verify([_f(1, 1, 7580, 4), _f(2, 1, 6400, 2)], code, RIGHT)
+    assert result["ok"] is True
+    assert not any("英雄技" in note for note in result["notes"])
+
+
+# ---------------------------------------------------------------- 白板开战生命
+WB_LEFT = _code([{"p": 4, "r": 166645}])
+
+
+def test_whiteboard_hp_ok():
+    result = _verify([_f(1, 1, 166645, 4, max_hp=1000000000 + 5544), _f(2, 1, 6400, 2)],
+                     WB_LEFT, RIGHT, whiteboard=WB)
+    assert result["ok"] is True
+    assert result["whiteboard"][0]["diff"] == 5544
+    assert result["whiteboard"][0]["declared"] == 1000000000
+
+
+def test_whiteboard_hp_reset_detected():
+    result = _verify([_f(1, 1, 166645, 4, max_hp=10000000 + 5544), _f(2, 1, 6400, 2)],
+                     WB_LEFT, RIGHT, whiteboard=WB)
+    assert result["ok"] is False
+    assert result["kind"] == "whiteboard"
+
+
+def test_whiteboard_hp_negative_diff_fails():
+    result = _verify([_f(1, 1, 166645, 4, max_hp=1000000000 - 1), _f(2, 1, 6400, 2)],
+                     WB_LEFT, RIGHT, whiteboard=WB)
+    assert result["ok"] is False
+    assert result["kind"] == "whiteboard"
+
+
+def test_whiteboard_hp_missing_fails():
+    result = _verify([_f(1, 1, 166645, 4, max_hp=None), _f(2, 1, 6400, 2)],
+                     WB_LEFT, RIGHT, whiteboard=WB)
+    assert result["ok"] is False
+    assert result["kind"] == "whiteboard"
+
+
+def test_whiteboard_not_declared_skips_hp_check():
+    # 本批不含白板时不核对开战生命（阵容核对仍照做）
+    result = _verify([_f(1, 1, 7580, 4), _f(2, 1, 6400, 2)], LEFT, RIGHT)
+    assert result["ok"] is True
+    assert result["whiteboard"] == []

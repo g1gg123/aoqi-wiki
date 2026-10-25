@@ -1,0 +1,334 @@
+# -*- coding: utf-8 -*-
+"""战报核对：一场是否「成功」的唯一依据（纯函数）。
+
+修复规格 `docs/superpowers/specs/2026-10-25-精灵试用自动跑批修复-design.md` 4.2 节：
+用 `formation_code.game_parse` 解码左右两段代码得到预期阵容，与战报初始单位逐只比对；
+再核对英雄技（能核对时）与白板开战生命。界面像素探针只用于「等到某个界面」，
+**不参与成功判定**。
+
+本模块不读文件、不加载资源：raceId→本体的映射由调用方注入（`base_of`），
+所以可以完全用合成数据测试。
+"""
+from aoqi_client.formation_code import game_parse
+from aoqi_sim.engine import WHITEBOARD_RACES
+from aoqi_sim.inputs import slot_from_xy
+from aoqi_sim.sources import team_heroes
+
+# 游戏阵型代码里的关联类型：2 = 携带/神使（与主人同格）；其余按独立单位（契约/召唤）处理
+LINK_CARRY = 2
+ROLE_NAMES = {"main": "主精灵", "link": "契约/召唤精灵", "attach": "同格附属"}
+# 白板开战生命 = 设定值 + 实测加成（已知实测 +3632～+5608）；超出这个窗口说明数值被重置或声明写错
+WHITEBOARD_HP_BONUS_MAX = 10000
+
+
+def _int_or_none(value):
+    """整数或整数字符串 → int；布尔、空值、其他类型 → None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _slot_of(entry, default=0):
+    """阵型代码里的格子编号（缺省按 0 号格，与官方导入一致）。"""
+    slot = entry.get("p")
+    if isinstance(slot, int) and not isinstance(slot, bool):
+        return int(slot)
+    return int(default)
+
+
+def _fighter_slot(fighter):
+    """战报单位的格子编号；缺坐标时返回 None。"""
+    position = fighter.get("position")
+    if not isinstance(position, dict):
+        return None
+    x, y = _int_or_none(position.get("x")), _int_or_none(position.get("y"))
+    if x is None or y is None:
+        return None
+    return slot_from_xy(x, y)
+
+
+def _flags(fighter):
+    flags = fighter.get("identity_flags")
+    return flags if isinstance(flags, dict) else {}
+
+
+def _flag_true(fighter, key):
+    return _flags(fighter).get(key) is True
+
+
+def _base_of_race(base_of, race):
+    """本体 raceId；映射缺失/异常时退回 race 自身（不把皮肤误当成另一只）。"""
+    try:
+        value = base_of(race)
+    except Exception:  # noqa: BLE001 映射是注入的，坏映射不该让核对崩掉
+        return race
+    value = _int_or_none(value)
+    return race if value is None else value
+
+
+def expected_side(code):
+    """一段阵型代码的预期阵容 → `{"units": [{"slot", "race", "role"}], "hero": int 或 None}`。
+
+    `role`：`main` 主精灵、`link` 独立契约/召唤精灵（占自己的格子）、`attach` 同格附属
+    （slot 记主人的格子）。英雄技取 `sc.h.i`；`None`/`-1`/`0`（含字符串形式）表示没有。
+    """
+    parsed = game_parse(code)
+    obj = parsed.get("object") if isinstance(parsed, dict) else None
+    units = []
+    hero = None
+    if isinstance(obj, dict):
+        entries = obj.get("ps")
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            slot = _slot_of(entry)
+            race = _int_or_none(entry.get("r"))
+            if race is None:
+                continue
+            units.append({"slot": slot, "race": race, "role": "main"})
+            link = entry.get("a")
+            if not isinstance(link, dict):
+                continue
+            link_race = _int_or_none(link.get("r"))
+            if link_race is None:
+                continue
+            if entry.get("ar") == LINK_CARRY:
+                units.append({"slot": slot, "race": link_race, "role": "attach"})
+            else:
+                units.append({"slot": _slot_of(link, default=slot),
+                              "race": link_race, "role": "link"})
+        combo = obj.get("sc")
+        if isinstance(combo, dict):
+            hero_item = combo.get("h")
+            if isinstance(hero_item, dict):
+                hero_id = _int_or_none(hero_item.get("i"))
+                if hero_id not in (None, 0, -1):
+                    hero = hero_id
+    return {"units": units, "hero": hero}
+
+
+# ---------------------------------------------------------------- 单侧核对
+def _find_report_unit(fighters, team_indices, unit, matched, base_of):
+    """在战报该阵营里找与预期单位对应的那一个：先同格同 race，再同格同一本体。"""
+    exact = None
+    by_base = None
+    for index in team_indices:
+        if index in matched:
+            continue
+        fighter = fighters[index]
+        if _fighter_slot(fighter) != unit["slot"]:
+            continue
+        race = _int_or_none(fighter.get("race_id"))
+        if race is None:
+            continue
+        if race == unit["race"]:
+            if exact is None:
+                exact = index
+        elif _base_of_race(base_of, race) == _base_of_race(base_of, unit["race"]):
+            if by_base is None:
+                by_base = index
+    return exact if exact is not None else by_base
+
+
+def _match_attach(fighters, team_indices, unit, matched, base_of, label):
+    """同格附属：有同本体单位即算出现；不是开战后登场（ibs）时还要求同格。
+
+    返回 `(已配上的下标或 None, 说明, 问题)`：完全没出现只写说明（书灵不建战斗单位）。
+    """
+    candidates = []
+    for index in team_indices:
+        if index in matched:
+            continue
+        race = _int_or_none(fighters[index].get("race_id"))
+        if race is None:
+            continue
+        if (race == unit["race"]
+                or _base_of_race(base_of, race) == _base_of_race(base_of, unit["race"])):
+            candidates.append(index)
+    if not candidates:
+        return None, ("%s %d 号格的同格附属（raceId %d）战报里没有："
+                      "书灵等不建战斗单位，只记说明" % (label, unit["slot"], unit["race"])), None
+    later = [index for index in candidates if _flag_true(fighters[index], "ibs")]
+    if later:
+        # 天觉等开战后登场在最大空格：只核对种族存在，不核对格子
+        return later[0], None, None
+    same_slot = [index for index in candidates if _fighter_slot(fighters[index]) == unit["slot"]]
+    if same_slot:
+        return same_slot[0], None, None
+    moved = candidates[0]
+    return None, None, ("%s %d 号格：预期同格附属 raceId %d，战报在 %s 号格（且不是开战后登场）"
+                        % (label, unit["slot"], unit["race"], _fighter_slot(fighters[moved])))
+
+
+def _is_alien_companion(slot, race, matched_main):
+    """异灵：与某个已配上的主精灵同格、race 号 = 该主精灵战报 race + 1（没有身份标记位）。"""
+    if slot is None or race is None:
+        return False
+    for main_slot, main_race in matched_main:
+        if main_slot == slot and main_race is not None and race == main_race + 1:
+            return True
+    return False
+
+
+def _check_side(fighters, team, side, matched, base_of, heroes, label):
+    """核对一侧（把该侧预期单位与战报里该阵营的单位配对），返回问题与说明。"""
+    problems = []
+    notes = []
+    team_indices = [index for index, fighter in enumerate(fighters)
+                    if fighter.get("team_id") == team]
+    matched_main = []
+    for unit in side["units"]:
+        if unit["role"] == "attach":
+            continue
+        index = _find_report_unit(fighters, team_indices, unit, matched, base_of)
+        if index is None:
+            problems.append("%s %d 号格：预期 %s（raceId %d），战报 无"
+                            % (label, unit["slot"], ROLE_NAMES[unit["role"]], unit["race"]))
+            continue
+        matched.add(index)
+        if unit["role"] == "main":
+            matched_main.append((unit["slot"], _int_or_none(fighters[index].get("race_id"))))
+    for unit in side["units"]:
+        if unit["role"] != "attach":
+            continue
+        index, note, problem = _match_attach(fighters, team_indices, unit, matched, base_of, label)
+        if note:
+            notes.append(note)
+        if problem:
+            problems.append(problem)
+        if index is not None:
+            matched.add(index)
+    # 战报该阵营多出来的单位：只允许已知伴生类型
+    for index in team_indices:
+        if index in matched:
+            continue
+        fighter = fighters[index]
+        if _flag_true(fighter, "ias"):
+            continue                       # 以撒克隆体
+        if _flag_true(fighter, "ibs"):
+            continue                       # 开战后登场（克隆、天觉）
+        slot = _fighter_slot(fighter)
+        race = _int_or_none(fighter.get("race_id"))
+        if _is_alien_companion(slot, race, matched_main):
+            continue                       # 秩序异灵（同格、本体 + 1）
+        problems.append("%s多出战报里没有的单位：raceId %s（%s 号格）" % (label, race, slot))
+    hero = side.get("hero")
+    if hero is not None:
+        reported = heroes.get(team)
+        if reported is None:
+            notes.append("%s英雄技 %d 无法核对：战报该阵营没有 hs" % (label, hero))
+        elif reported != hero:
+            problems.append("%s英雄技不一致：预期 %d，战报 %d" % (label, hero, reported))
+    return problems, notes
+
+
+def _check_sides(fighters, left_team, right_team, expected, base_of, battle):
+    """按一个朝向核对双方；返回 `{"ok", "problems", "notes"}`。"""
+    heroes = team_heroes(battle) if isinstance(battle, dict) else {}
+    matched = set()
+    problems, notes = [], []
+    for label, team, side in (("左阵", left_team, expected["left"]),
+                              ("右阵", right_team, expected["right"])):
+        side_problems, side_notes = _check_side(fighters, team, side, matched, base_of,
+                                                heroes, label)
+        problems.extend(side_problems)
+        notes.extend(side_notes)
+    return {"ok": not problems, "problems": problems, "notes": notes}
+
+
+# ---------------------------------------------------------------- 白板开战生命
+def _check_whiteboard(fighters, whiteboard):
+    """白板开战生命核对：`0 <= 战报开战生命 - 声明生命 <= 10000`。"""
+    rows = []
+    problems = []
+    declared = _int_or_none(whiteboard.get("生命"))
+    if declared is None:
+        return rows, ["批次白板声明缺少「生命」，无法核对白板开战生命"]
+    for fighter in fighters:
+        race = _int_or_none(fighter.get("race_id"))
+        if race is None or race not in WHITEBOARD_RACES:
+            continue
+        team = fighter.get("team_id")
+        slot = _fighter_slot(fighter)
+        max_hp = _int_or_none(fighter.get("max_hp"))
+        row = {"team": team, "slot": slot, "max_hp": max_hp, "declared": declared, "diff": None}
+        if max_hp is None:
+            problems.append("白板（%s 阵营 %s 号格）战报没有开战生命上限，无法核对白板声明"
+                            % (team, slot))
+            rows.append(row)
+            continue
+        diff = max_hp - declared
+        row["diff"] = diff
+        rows.append(row)
+        if not 0 <= diff <= WHITEBOARD_HP_BONUS_MAX:
+            problems.append("白板开战生命不符：%s 阵营 %s 号格 战报 %d，声明生命 %d"
+                            "（差 %d，应在 0–%d，说明白板数值被重置或声明写错）"
+                            % (team, slot, max_hp, declared, diff, WHITEBOARD_HP_BONUS_MAX))
+    return rows, problems
+
+
+# ---------------------------------------------------------------- 对外入口
+def _result(ok, kind, left_team, uncertain, problems, notes, whiteboard=None):
+    return {"ok": ok, "kind": kind,
+            "orientation": {"left_team": left_team, "uncertain": uncertain},
+            "problems": list(problems or []), "notes": list(notes or []),
+            "whiteboard": list(whiteboard or [])}
+
+
+def verify_battle(battle, left_code, right_code, base_of, whiteboard=None):
+    """核对一场战报与左右两段代码是否一致。
+
+    返回 `{"ok", "kind", "orientation", "problems", "notes", "whiteboard"}`：
+
+    - `ok`：阵容（与英雄技、白板开战生命）全部通过才为真；
+    - `kind`：`None` 通过、`"mismatch"` 阵容/英雄技不一致、`"whiteboard"` 白板开战生命不符；
+    - `orientation`：`{"left_team": 左阵对应的战报阵营ID, "uncertain": 两种朝向都对得上}`；
+    - `problems`：逐条中文原因（逐格写「左阵 4 号格：预期 …，战报 …」）；
+    - `notes`：不影响结果的说明（如「英雄技无法核对」）；
+    - `whiteboard`：白板单位的战报开战生命与声明生命之差。
+
+    `base_of` 是 `callable(raceId) -> 本体 raceId`，由调用方注入（批次启动时加载官方图鉴）。
+    """
+    if not isinstance(battle, dict):
+        return _result(False, "mismatch", None, False, ["战报结构不是对象，无法核对"], [])
+    fighters = [fighter for fighter in (battle.get("fighters") or [])
+                if isinstance(fighter, dict)]
+    expected = {"left": expected_side(left_code), "right": expected_side(right_code)}
+    teams = []
+    for fighter in fighters:
+        team = fighter.get("team_id")
+        if team not in teams:
+            teams.append(team)
+    if len(teams) != 2:
+        return _result(False, "mismatch", None, False,
+                       ["战报里有 %d 个阵营（预期恰好 2 个）：%s"
+                        % (len(teams), "、".join(str(team) for team in teams))], [])
+    candidates = []
+    for left_team, right_team in ((teams[0], teams[1]), (teams[1], teams[0])):
+        checked = _check_sides(fighters, left_team, right_team, expected, base_of, battle)
+        candidates.append((left_team, checked))
+    passing = [(left_team, checked) for left_team, checked in candidates if checked["ok"]]
+    if passing:
+        left_team, checked = passing[0]
+        result = _result(True, None, left_team, len(passing) > 1, [], checked["notes"])
+        if whiteboard is not None:
+            rows, problems = _check_whiteboard(fighters, whiteboard)
+            result["whiteboard"] = rows
+            if problems:
+                result["ok"] = False
+                result["kind"] = "whiteboard"
+                result["problems"] = problems
+        return result
+    # 两种朝向都对不上：取不一致项更少的那种朝向的明细（便于用户对照）
+    left_team, best = min(candidates, key=lambda item: len(item[1]["problems"]))
+    return _result(False, "mismatch", left_team, False, best["problems"], best["notes"])
