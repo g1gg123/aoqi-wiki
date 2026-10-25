@@ -91,6 +91,85 @@ def test_英雄技候选缺参数报中文错误(tmp_path):
     assert "code" in str(e.value) and "formation" in str(e.value)
 
 
+def hero_contract_case(sim, src):
+    src["dictionary"]["9001"] = {"raceId": 9001, "orgName": "[灵初]契约英雄",
+                                 "groupRaceId": 0, "job": "39", "heroSkillNo": 307605}
+    src["dictionary"]["9002"] = {"raceId": 9002, "orgName": "[灵初]主人",
+                                 "groupRaceId": 0, "job": "21", "heroSkillNo": 0}
+    src["skills"]["307605"] = {"name": "王血不朽", "desc": "测试"}
+    return {"v": 0,
+            "ps": [{"p": 0, "r": 9002, "ar": 1, "a": {"p": 1, "r": 9001}}],
+            "sc": {"h": {"i": 307605}, "p": {"i": 0}, "ts": {"s": []}},
+            "a": 0, "i": 17}
+
+
+def test_英雄技候选在formation与code中都包含独立契约(tmp_path):
+    from aoqi_client.formation_code import game_encode
+
+    sim, src = _opp_ctx(tmp_path)
+    obj = hero_contract_case(sim, src)
+    from_formation = _hero_candidates_for(sim, {"formation": json.dumps(obj, ensure_ascii=False)})
+    from_code = _hero_candidates_for(sim, {"code": game_encode(obj)})
+    for out in (from_formation, from_code):
+        assert [item["id"] for item in out["list"]] == [307605]
+        assert out["list"][0]["granters"] == [{"slot": 1, "name": "[灵初]契约英雄"}]
+
+
+def test_英雄技列表team也按独立契约判定资格(tmp_path):
+    sim, src = _opp_ctx(tmp_path)
+    obj = hero_contract_case(sim, src)
+    out = webserver._hero_skills(sim, {"team": json.dumps(obj["ps"], ensure_ascii=False)})
+    row = next(item for item in out["skills"] if item["id"] == 307605)
+    assert row["qualified"] is True
+    assert len(row["granted_by"]) == 1
+    assert "1 号格" in row["granted_by"][0]
+
+    # 畸形关联（合法 ar=1，但关联格号越界）同样不能授予资格
+    obj["ps"][0]["a"]["p"] = 99
+    out = webserver._hero_skills(sim, {"team": json.dumps(obj["ps"], ensure_ascii=False)})
+    row = next(item for item in out["skills"] if item["id"] == 307605)
+    assert row["qualified"] is False
+    assert row["granted_by"] == []
+
+
+def test_英雄技候选忽略畸形关联而不是崩溃或误授予(tmp_path):
+    """畸形关联要走到 `a.p`/`a.r` 校验再拒绝，不能靠 `ar=3` 提前短路。
+
+    统一用合法的 `ar=1`，确保 `p`/`r` 的校验本身有覆盖；四种畸形既不能抛异常，
+    也不能把关联精灵当成授予者（`unqualified` 里也不该出现）。
+    """
+    from aoqi_client.formation_code import game_encode
+
+    sim, src = _opp_ctx(tmp_path)
+    obj = hero_contract_case(sim, src)
+
+    def check(out):
+        assert out["list"] == []
+        assert out["unqualified"] == []
+
+    # 1) 关联格号缺失
+    obj["ps"][0]["a"]["p"] = None
+    check(_hero_candidates_for(sim, {"formation": json.dumps(obj, ensure_ascii=False)}))
+
+    # 2) 关联格号越界：formation 与 code 两条入口都要拒绝
+    obj["ps"][0]["a"]["p"] = 99
+    check(_hero_candidates_for(sim, {"formation": json.dumps(obj, ensure_ascii=False)}))
+    check(_hero_candidates_for(sim, {"code": game_encode(obj)}))
+
+    # 3) 字符串 raceId：只测 formation（`game_encode` 无法表示字符串）
+    obj["ps"][0]["a"] = {"p": 1, "r": "9001"}
+    check(_hero_candidates_for(sim, {"formation": json.dumps(obj, ensure_ascii=False)}))
+
+
+def test_英雄技候选忽略越界主条目(tmp_path):
+    """主条目格号越界（p=99）不能成为授予者：入口条目只放行 0–8。"""
+    sim, src = _opp_ctx(tmp_path)
+    hero_contract_case(sim, src)
+    out = _hero_candidates_for(sim, {"formation": json.dumps(
+        {"ps": [{"p": 99, "r": 9001}], "sc": {}}, ensure_ascii=False)})
+    assert out["list"] == [], "越界主条目不应成为授予者：%r" % out["list"]
+
+
 # ---------------------------------------------------------------- 阵型加成保留
 
 def test_导入真实代码保留阵型加成与保留字段():

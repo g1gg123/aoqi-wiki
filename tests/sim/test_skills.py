@@ -37,6 +37,15 @@ def test_total_damage_has_no_multiplier():
     assert out["attack"]["count"] == 3 and out["attack"]["multiplier"] is None
 
 
+def test_main_attack_multiplier_is_not_cleared_by_later_total_clause():
+    desc = ("攻击1位精灵，造成300%攻击伤害；"
+            "出手后，令目标所在横排精灵合计受到自身300%双攻最大值的毁灭伤害")
+    out = parse_skill(desc)
+    assert out["attack"]["multiplier"] == 3.0
+    assert any("合计" in clause for clause in out["clauses"])
+    assert parse_skill("攻击1位精灵，造成300%攻击伤害，伤害合计不超过上限")["attack"]["multiplier"] is None
+
+
 def test_fixed_total_attack_splits_total_by_declared_count():
     desc = "攻击3位精灵，合计造成900%攻击伤害"
 
@@ -121,10 +130,13 @@ def test_only_first_attack_is_extracted():
     }
 
 
-def test_total_in_other_clause_disables_multiplier():
+def test_total_in_other_clause_keeps_main_attack_multiplier():
+    # 「合计」只看当前子句（207259 璨金超杀）：其他子句的合计不能清空主攻击倍率
     out = parse_skill("攻击1位精灵，造成200%攻击伤害；伤害合计不超过上限")
-    assert out["attack"]["multiplier"] is None
+    assert out["attack"]["multiplier"] == 2.0
     assert out["clauses"] == ["伤害合计不超过上限"]
+    # 同一子句里写「伤害合计不超过上限」仍判为倍率未知，不能误放开
+    assert parse_skill("攻击1位精灵，造成200%攻击伤害，伤害合计不超过上限")["attack"]["multiplier"] is None
 
 
 def test_split_ignores_semicolons_inside_parens():

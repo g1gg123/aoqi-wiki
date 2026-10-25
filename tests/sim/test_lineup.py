@@ -67,6 +67,58 @@ def test_lineup_from_opponent_missing_record_is_warning():
     assert any("99" in w for w in warnings)
 
 
+def opponent_skill_src():
+    src = opp_src()
+    pet = src["dictionary"]["6982"]
+    pet["norSkillNo"] = 106982
+    pet["ultSkillNo"] = 206982
+    src["skills"].update({
+        "106982": {"name": "图鉴普攻", "desc": "攻击1位精灵，造成200%攻击伤害"},
+        "206982": {"name": "图鉴超杀", "desc": "攻击1位精灵，造成400%攻击伤害"},
+        "109999": {"name": "记录普攻", "desc": "攻击1位精灵，造成111%攻击伤害"},
+        "209999": {"name": "记录超杀", "desc": "攻击1位精灵，造成222%攻击伤害"},
+    })
+    return src
+
+
+def one_opponent_unit(src, **record):
+    _formation, units, _progressions, _extra, _warnings = lineup.lineup_from_opponent(
+        src, opponent("11#0#0#0#0#0#0#0#0", [raw(11, **record)]))
+    assert len(units) == 1
+    return units[0]
+
+
+def test_opponent_missing_skill_ids_fall_back_to_dictionary():
+    unit = one_opponent_unit(opponent_skill_src())
+    assert unit["skills"]["normal"]["id"] == 106982
+    assert unit["skills"]["normal"]["multiplier"] == 2.0
+    assert unit["skills"]["ultimate"]["id"] == 206982
+    assert unit["skills"]["ultimate"]["multiplier"] == 4.0
+
+
+def test_opponent_empty_skill_ids_fall_back_to_dictionary():
+    unit = one_opponent_unit(opponent_skill_src(), ns=0, us="")
+    assert unit["skills"]["normal"]["id"] == 106982
+    assert unit["skills"]["ultimate"]["id"] == 206982
+
+
+def test_opponent_explicit_skill_ids_are_not_replaced():
+    unit = one_opponent_unit(opponent_skill_src(), ns=109999, us=209999)
+    assert unit["skills"]["normal"]["id"] == 109999
+    assert unit["skills"]["normal"]["multiplier"] == 1.11
+    assert unit["skills"]["ultimate"]["id"] == 209999
+    assert unit["skills"]["ultimate"]["multiplier"] == 2.22
+
+
+def test_opponent_missing_everywhere_does_not_invent_skill():
+    src = opponent_skill_src()
+    src["dictionary"]["6982"]["norSkillNo"] = 0
+    src["dictionary"]["6982"]["ultSkillNo"] = None
+    unit = one_opponent_unit(src)
+    assert unit["skills"]["normal"]["id"] is None
+    assert unit["skills"]["ultimate"]["id"] is None
+
+
 def trial_src():
     src = opp_src()
     src["dictionary"]["166645"] = {"groupRaceId": 0, "attributes": "27", "job": "32",

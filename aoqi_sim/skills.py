@@ -129,7 +129,6 @@ def parse_skill(desc, classification=None):
                 for index, seg in enumerate(segments) if index >= alter_at]
         alter = parse_skill("；".join(tail))      # 递归：异灵部分不再含「异灵：」，只解析一次
         segments = segments[:alter_at]
-    text = "；".join(segments)
     # 先处理跨子句的攻击写法；这两条子句不再作为普通子句处理
     attack, used = _split_attack(segments)
     if used is not None:
@@ -241,7 +240,9 @@ def parse_skill(desc, classification=None):
         else:
             count = int(m.group(1))
             split_total = None
-            multiplier = None if "合计" in text else float(m.group(2)) / 100
+            # 只在**当前子句**里判「合计」：后续子句的合计毁灭伤害不属于这条主攻击，
+            # 不能把主攻击倍率清成 None（否则 207259 这类技能的攻击倍率会丢失）
+            multiplier = None if "合计" in seg else float(m.group(2)) / 100
             damage_word = "攻击伤害" if m.group(3) else "伤害"
             match = m
         if rule_attack is None:

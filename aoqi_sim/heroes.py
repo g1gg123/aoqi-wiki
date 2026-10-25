@@ -47,6 +47,9 @@ REQUIRE_KEYS = ("element_count_gte", "element_kinds_gte", "job_count_gte", "base
 # 天觉没有证据，按「不计」处理并在 excluded 里写「待验证」。
 COUNTED_CONTRACT_KINDS = tuple(kind for kind in CONTRACT_KINDS if kind != "天觉契约")
 
+# 英雄技授予者允许的独立关联身份；天觉虽然属于 CONTRACT_KINDS，但不能授予
+GRANTER_CONTRACT_KINDS = ("契约", "召唤")
+
 # 被排除的关联种类 → 中文原因（写进 sources.hero_skill[team].counts.excluded）
 _EXCLUDED_REASONS = {
     "神使": "神使不计入英雄技开战条件",
@@ -217,16 +220,20 @@ def _dictionary(src):
 
 
 def find_hero_granters(src, units, team, skill_id, job_types=None):
-    """本阵营按 P03 规则授予该英雄技的主精灵，按格子编号升序。
+    """本阵营按 P03 规则授予该英雄技的主精灵与独立契约/召唤精灵，按格子编号升序。
 
     与 `lineup.hero_candidates` 同一口径：单位（或本体记录）的 `heroSkillNo` 等于该技能号，
-    并且图鉴职业含官方超级英雄成分；皮肤按本体归。契约/召唤/神使/书灵/异灵/克隆都不是主精灵，不参与。
+    并且图鉴职业含官方超级英雄成分；皮肤按本体归。主精灵与独立占格的契约/召唤精灵可以授予；
+    神使、书灵、天觉、异灵、克隆都不能授予。
     """
     dictionary = _dictionary(src)
     job_types = job_types if job_types is not None else (src or {}).get("job_types")
     picked = []
     for unit in units or ():
-        if unit.get("team") != team or unit.get("relation") is not None:
+        if unit.get("team") != team:
+            continue
+        relation_kind = (unit.get("relation") or {}).get("kind")
+        if relation_kind is not None and relation_kind not in GRANTER_CONTRACT_KINDS:
             continue
         race = unit.get("race_id")
         try:
