@@ -303,6 +303,85 @@ def test_parse_batch_rejects_repeat_artifact_collision():
     assert "冲突" in str(info.value)
 
 
+# ================================================================ batch（修复规格 2026-10-25 之后）
+WB = {"生命": 1000000000, "超物攻": 100000, "超魔攻": 100000, "超物防": 200000, "超魔防": 200000}
+
+
+def _wb_code():  # 右阵一只白板
+    return game_encode({"v": 0, "ps": [{"p": 4, "r": 166645}], "i": 17, "a": 0})
+
+
+def _affix_code(affix, races=(6400, 6401)):
+    pets = [{"p": index * 2, "r": race} for index, race in enumerate(races)]
+    return game_encode({"v": 0, "ps": pets, "i": 17, "a": affix})
+
+
+def test_whiteboard_required_when_code_has_whiteboard():
+    obj = _batch_obj()
+    obj["experiments"][0]["right_code"] = _wb_code()
+    with pytest.raises(batch_mod.BatchError, match="whiteboard"):
+        batch_mod.parse_batch(obj)
+
+
+def test_whiteboard_parsed_and_manual_setup_default():
+    obj = _batch_obj(whiteboard=dict(WB))
+    obj["experiments"][0]["right_code"] = _wb_code()
+    out = batch_mod.parse_batch(obj)
+    assert out["whiteboard"] == WB and out["manual_setup"] == ""
+
+
+@pytest.mark.parametrize("key,value",
+                         [("生命", 9999999), ("超物防", 3000001), ("超魔攻", True), ("超物攻", 1.5)])
+def test_whiteboard_out_of_range_or_bad_type(key, value):
+    wb = dict(WB)
+    wb[key] = value
+    with pytest.raises(batch_mod.BatchError, match=key):
+        batch_mod.parse_batch(_batch_obj(whiteboard=wb))
+
+
+def test_whiteboard_missing_or_extra_key():
+    wb = dict(WB)
+    del wb["超魔防"]
+    with pytest.raises(batch_mod.BatchError, match="超魔防"):
+        batch_mod.parse_batch(_batch_obj(whiteboard=wb))
+    wb = dict(WB)
+    wb["速度"] = 1
+    with pytest.raises(batch_mod.BatchError, match="速度"):
+        batch_mod.parse_batch(_batch_obj(whiteboard=wb))
+
+
+def test_manual_setup_must_be_string():
+    with pytest.raises(batch_mod.BatchError, match="manual_setup"):
+        batch_mod.parse_batch(_batch_obj(manual_setup=["x"]))
+
+
+def test_adjacent_invisible_only_difference_rejected():
+    obj = {"name": "b", "experiments": [
+        {"name": "x1", "left_code": _affix_code(3), "right_code": _code((6402,))},
+        {"name": "x2", "left_code": _affix_code(6), "right_code": _code((6402,))}]}
+    with pytest.raises(batch_mod.BatchError, match="x1.*x2|x2.*x1"):
+        batch_mod.parse_batch(obj)
+
+
+def test_invisible_difference_separated_by_visible_change_ok():
+    obj = {"name": "b", "experiments": [
+        {"name": "x1", "left_code": _affix_code(3), "right_code": _code((6402,))},
+        {"name": "y", "left_code": _affix_code(3, (6500,)), "right_code": _code((6402,))},
+        {"name": "x2", "left_code": _affix_code(6), "right_code": _code((6402,))}]}
+    assert len(batch_mod.parse_batch(obj)["experiments"]) == 3
+
+
+def test_repeat_same_code_not_rejected():
+    obj = {"name": "b", "experiments": [
+        {"name": "x1", "left_code": _affix_code(3), "right_code": _code((6402,)), "repeat": 3}]}
+    assert batch_mod.parse_batch(obj)["experiments"][0]["repeat"] == 3
+
+
+def test_execution_order_expands_repeat():
+    exps = [{"name": "a", "repeat": 2}, {"name": "b", "repeat": 1}]
+    assert [(e["name"], i) for e, i in batch_mod.execution_order(exps)] == [("a", 1), ("a", 2), ("b", 1)]
+
+
 # ================================================================ precheck
 def test_precheck_code_accepts_valid_code():
     result = precheck.precheck_code(_code())
