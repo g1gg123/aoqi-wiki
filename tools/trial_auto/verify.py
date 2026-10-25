@@ -223,10 +223,16 @@ def _check_side(fighters, team, side, matched, base_of, heroes, label):
             continue                       # 秩序异灵（同格、本体 + 1）
         problems.append("%s多出战报里没有的单位：raceId %s（%s 号格）" % (label, race, slot))
     hero = side.get("hero")
-    if hero is not None:
-        reported = heroes.get(team)
+    reported = heroes.get(team)
+    if hero is None:
+        # 代码没写英雄技而战报带了：多半是上一场的英雄技没被导入覆盖，会改面板与伤害
+        if reported not in (None, 0, -1):
+            problems.append("%s英雄技不一致：代码没有英雄技，战报 %d" % (label, reported))
+    else:
         if reported is None:
             notes.append("%s英雄技 %d 无法核对：战报该阵营没有 hs" % (label, hero))
+        elif reported in (0, -1):
+            problems.append("%s英雄技不一致：预期 %d，战报没有英雄技" % (label, hero))
         elif reported != hero:
             problems.append("%s英雄技不一致：预期 %d，战报 %d" % (label, hero, reported))
     return problems, notes

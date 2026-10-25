@@ -63,20 +63,22 @@ def _build_parser():
                         help="填代码策略（M1 spike 用；默认 %(default)s）")
     parser.add_argument("--window-title", default=None,
                         help="游戏窗口标题子串（缺省用 My奥奇传说Pro）")
-    parser.add_argument("--cache", default=os.path.join(HERE, "cache"),
-                        help="官方资源缓存目录（相对路径按程序目录解析；默认 %(default)s）")
+    parser.add_argument("--cache", default=os.path.join(ROOT, "cache"),
+                        help="官方资源缓存目录（相对路径按仓库根目录解析，与 roster_main.py、"
+                             "battle_sim_main.py 共用；默认 %(default)s）")
     parser.add_argument("--dry-run", action="store_true",
                         help="只解析批次与预检代码，不驱动游戏、不加载资源（不需要管理员）")
     return parser
 
 
 def _resolve_cache(value):
-    """缓存目录：相对路径按程序目录（本文件所在目录）解析，与 roster_main.py 约定一致。"""
+    """缓存目录：相对路径按仓库根目录解析（管理员 PowerShell 的当前目录是 system32），
+    默认与 roster_main.py 等入口共用仓库根下的 cache/。"""
     if not value:
-        return os.path.join(HERE, "cache")
+        return os.path.join(ROOT, "cache")
     if os.path.isabs(value):
         return value
-    return os.path.abspath(os.path.join(HERE, value))
+    return os.path.abspath(os.path.join(ROOT, value))
 
 
 def _describe_batch(batch):

@@ -198,6 +198,25 @@ def test_hero_none_values_skip_check(hero):
     assert not any("英雄技" in note for note in result["notes"])
 
 
+def test_hero_residual_when_code_has_none_is_mismatch():
+    # 代码没写英雄技、战报却带着：上一场的英雄技没被导入覆盖，会改面板与伤害，必须判错配
+    code = _code([{"p": 4, "r": 7580}])
+    fighters = [_f(1, 1, 7580, 4), _f(2, 1, 6400, 2)]
+    result = _verify(fighters, code, RIGHT, heroes={1: 307605})
+    assert result["ok"] is False
+    assert result["kind"] == "mismatch"
+    assert any("英雄技" in problem for problem in result["problems"])
+    # 战报 hs 为 -1 也表示没有英雄技：照常通过
+    assert _verify(fighters, code, RIGHT, heroes={1: -1})["ok"] is True
+
+
+def test_hero_expected_but_report_none_value_is_mismatch():
+    left = _code([{"p": 4, "r": 7580}], hero=307605)
+    result = _verify([_f(1, 1, 7580, 4), _f(2, 1, 6400, 2)], left, RIGHT, heroes={1: -1})
+    assert result["ok"] is False
+    assert result["kind"] == "mismatch"
+
+
 # ---------------------------------------------------------------- 白板开战生命
 WB_LEFT = _code([{"p": 4, "r": 166645}])
 

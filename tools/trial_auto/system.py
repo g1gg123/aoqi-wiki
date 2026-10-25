@@ -15,8 +15,8 @@ import sys
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 ES_DISPLAY_REQUIRED = 0x00000002
-# OpenInputDesktop 的访问权限：DESKTOP_READOBJECTS
-DESKTOP_READOBJECTS = 0x0100
+# OpenInputDesktop 的访问权限：DESKTOP_SWITCHDESKTOP（SwitchDesktop 探测锁屏需要它）
+DESKTOP_SWITCHDESKTOP = 0x0100
 
 _logged = set()
 
@@ -73,14 +73,15 @@ def desktop_locked():
         _log_once("本机不是 Windows，不做锁屏检测（按未锁定处理）。")
         return False
     try:
-        user32 = ctypes.windll.user32
+        # 自建 user32 实例，不改共享的 ctypes.windll.user32 的函数签名
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.OpenInputDesktop.restype = ctypes.c_void_p
         user32.OpenInputDesktop.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
         user32.SwitchDesktop.restype = ctypes.c_bool
         user32.SwitchDesktop.argtypes = [ctypes.c_void_p]
         user32.CloseDesktop.restype = ctypes.c_bool
         user32.CloseDesktop.argtypes = [ctypes.c_void_p]
-        handle = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
+        handle = user32.OpenInputDesktop(0, False, DESKTOP_SWITCHDESKTOP)
         if not handle:
             return True
         try:

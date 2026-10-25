@@ -207,6 +207,9 @@ def _success_check(parsed, exp, deps, whiteboard):
         return "other", "抓包不完整（capture_complete 为 false），不能当作成功", None, None
     reported = inspection.get("battles") or []
     battle = reported[0] if reported else None
+    if not isinstance(battle, dict):
+        # 解析层面的问题，不是阵容错配：按「其他失败」计，不立即停批
+        return "other", "检查结果里没有可核对的战报对象", None, None
     try:
         base_of = _dep(deps, "base_of")
         verified = verify_mod.verify_battle(battle, exp.get("left_code"), exp.get("right_code"),
@@ -534,7 +537,9 @@ def _write_manifest(out_dir, batch, ports, created_at, experiments, results, sto
         "stopped": bool(stopped),
         "stop_reason": stop_reason,
         "recover": recovered,
-        "aborted": bool(stopped),
+        # 只表示 ESC 中止；锁屏、错配、连续失败停批看 stopped/stop_reason
+        "aborted": (any(run.get("aborted") for run in results)
+                    or (stop_reason or "").startswith("已中止")),
         "counts": {"found": found, "failed": len(results) - found, "unrun": len(unrun)},
         "unrun": list(unrun),
         "experiments": _experiment_entries(experiments, results, unrun, prechecks),

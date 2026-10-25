@@ -874,6 +874,30 @@ def test_incomplete_capture_is_other_failure(tmp_path):
     assert "抓包不完整" in outcome["results"][0]["reason"]
 
 
+def test_inspection_without_battle_is_other_failure(tmp_path):
+    # 检查结果里没有战报对象是解析问题，不是阵容错配：按「其他失败」计、不立即停批
+    batch = _write_three_experiment_batch(names=("trial-a",))
+    payload = _parse_payload()
+    payload["inspection"]["battles"] = []
+    deps = FakeDeps(parse_result=payload)
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert outcome["results"][0]["failure_kind"] == "other"
+    assert outcome["stopped"] is False
+
+
+def test_manifest_aborted_only_for_esc(tmp_path):
+    # 错配停批写 stopped，不写 aborted（aborted 只表示 ESC 中止）
+    batch = _write_three_experiment_batch()
+    deps = FakeDeps(parse_result=_mismatch_payload())
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert outcome["stopped"] is True
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["stopped"] is True
+    assert manifest["aborted"] is False
+
+
 def test_battle_enter_wait_fail_stops_game(tmp_path):
     # 等「进入战斗」失败时立即判失败：停抓包、保留原始包、不再解析
     batch = _write_three_experiment_batch(names=("trial-a",))
@@ -1172,3 +1196,12 @@ def test_system_helpers_return_bool_and_never_raise():
     assert isinstance(system_mod.keep_awake(), bool)
     assert isinstance(system_mod.allow_sleep(), bool)
     assert isinstance(system_mod.desktop_locked(), bool)
+
+
+def test_cache_default_is_repo_root_cache():
+    # 默认与 roster_main.py 等入口共用仓库根下的 cache/，避免首次运行重新联网下载全部资源
+    expected = os.path.join(ROOT, "cache")
+    assert run_batch_mod._build_parser().parse_args(["--batch", "x.json", "--out", "o"]).cache \
+        == expected
+    assert run_batch_mod._resolve_cache(None) == expected
+    assert run_batch_mod._resolve_cache("cache") == os.path.abspath(expected)
