@@ -51,6 +51,40 @@ def _batch_obj(names=("trial-a",), **overrides):
     return obj
 
 
+# ---------------------------------------------------------------- 合成战报（核对用）
+def _fighter(team, fid, race, slot, max_hp=1000000):
+    """一个战报初始单位（`battle_report` 映射后的形状，只给核对用到的字段）。"""
+    return {"team_id": team, "fighter_id": fid, "race_id": race, "max_hp": max_hp,
+            "position": {"x": slot % 3, "y": slot // 3},
+            "identity_flags": {"ias": None, "ibs": None, "ics": None, "is": None}}
+
+
+def _team_raw():
+    """战报玩家层（英雄技字段留空，核对时记「无法核对」）。"""
+    return {"or": {"team": [{"id": 1, "players": [{}]}, {"id": 2, "players": [{}]}]}}
+
+
+def _matching_fighters():
+    """与 `_experiment()` 的左右代码一致的战报单位：左 6400@0、6401@2；右 6402@0。"""
+    return [_fighter(1, 1, 6400, 0), _fighter(1, 2, 6401, 2), _fighter(2, 1, 6402, 0)]
+
+
+def _battle_payload(fighters=None):
+    fighters = _matching_fighters() if fighters is None else fighters
+    return {"fighters": fighters, "raw": _team_raw()}
+
+
+def _parse_payload(battle=None, selectable=True, capture_complete=True, extra_battles=0):
+    """一份能让核对通过（或按参数失败）的假解析结果（`runner.parse_status` 的形状）。"""
+    battle = _battle_payload() if battle is None else battle
+    battles = [{"index": 1, "selectable": selectable}]
+    battles.extend({"index": index + 2, "selectable": True} for index in range(extra_battles))
+    return {"status": "found",
+            "inspection": {"status": "found", "capture_complete": capture_complete,
+                           "battles": [battle]},
+            "battles": battles}
+
+
 def _raiser(exc):
     """返回一个「调用即抛指定异常」的函数（给假依赖用）。"""
 
@@ -78,9 +112,8 @@ class FakeDeps(object):
         self.setup_ok = True
         self.paste_fail_sides = set()
         self.import_ok_results = []      # 非空时按调用次序取，取完回到 True
-        self.parse_result = {"status": "found",
-                             "inspection": {"status": "found", "battles": [{"index": 1}]},
-                             "battles": [{"index": 1}]}
+        # 修复规格 2026-10-25 之后：默认解析结果要能通过战报核对（found + 1 场可选中 + 阵型一致）
+        self.parse_result = _parse_payload()
         self.parse_behavior = None       # callable(name, data, ports) -> dict
         self.state_results = {}          # 状态名 -> bool，缺省 True
         self.raw_path = os.path.join("raw", "fake-1.pcapng")
@@ -88,6 +121,10 @@ class FakeDeps(object):
         self.discarded = []
         self.logs = []
         self.sleeps = []
+        # 修复规格 2026-10-25 之后新增的依赖：本体映射必需；锁屏/清场可选（None = 不注入）
+        self.base_of = lambda race: race
+        self.desktop_locked = None
+        self.recover = None
         for key, value in overrides.items():
             setattr(self, key, value)
 
@@ -436,12 +473,15 @@ def test_default_parse_wraps_read_report_and_adds_status():
 
 
 def test_run_one_accepts_real_read_report_shape(tmp_path):
-    # 真实 read_report 的形状：状态在 inspection["status"] 里
-    deps = FakeDeps(parse_result={"inspection": {"status": "found"}, "battles": [1, 2]})
+    # 修复规格 2026-10-25 之后：真实 read_report 没有顶层 status；成功还要战报核对通过
+    payload = _parse_payload()
+    payload.pop("status")
+    deps = FakeDeps(parse_result=payload)
     result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
 
     assert result["status"] == "found"
-    assert result["runs"][0]["battles"] == 2
+    assert result["runs"][0]["battles"] == 1
+    assert result["failure_kind"] is None
     assert (tmp_path / "trial-a.json").exists()
 
 
@@ -456,6 +496,10 @@ def test_run_one_success_writes_inspection_and_discards_raw(tmp_path):
     assert json.loads(artifact.read_text(encoding="utf-8")) == deps.parse_result["inspection"]
     assert result["files"] == [str(artifact)]
     assert result["runs"][0]["status"] == "found"
+    # 修复规格 2026-10-25 之后：核对通过才有 failure_kind=None、才记核对结果
+    assert result["runs"][0]["failure_kind"] is None
+    assert result["runs"][0]["verify"]["ok"] is True
+    assert result["runs"][0]["orientation"]["left_team"] == 1
     # 成功场删原始包
     assert deps.discarded == [deps.raw_path]
     assert deps.raw_path not in result["raw"]
@@ -474,6 +518,7 @@ def test_run_one_import_check_failure_skips_capture(tmp_path):
 
     assert result["status"] == "failed"
     assert "导入" in result["reason"]
+    assert result["failure_kind"] == "other"
     assert not deps._called("start_capture")
     assert not deps._called("stop_capture")
     assert result["file"] is None and result["raw"] == []
@@ -484,6 +529,7 @@ def test_run_one_paste_failure_skips_capture(tmp_path):
     result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
 
     assert result["status"] == "failed"
+    assert result["failure_kind"] == "other"
     assert "导入" in result["reason"] and "对手" in result["reason"]
     assert not deps._called("start_capture")
 
@@ -495,6 +541,7 @@ def test_run_one_parse_nothing_keeps_raw(tmp_path):
     result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
 
     assert result["status"] == "failed"
+    assert result["failure_kind"] == "other"
     assert "没有找到战报" in result["reason"]
     assert result["raw"] == [deps.raw_path]
     assert result["raw_kept"] is True
@@ -563,6 +610,7 @@ def test_run_one_accepts_plain_dict_deps(tmp_path):
         "parse": fake.parse,
         "sleep": fake.sleep,
         "log": fake.log,
+        "base_of": fake.base_of,
     }
     result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
 
@@ -576,6 +624,7 @@ def test_run_one_aborted_keeps_raw_and_stops_capture(tmp_path):
 
     assert result["status"] == "failed"
     assert result["reason"].startswith("已中止")
+    assert result["failure_kind"] == "aborted"
     assert deps._called("stop_capture")
     assert result["raw"] == [deps.raw_path]
     assert deps.discarded == []
@@ -619,6 +668,7 @@ def test_run_one_setup_state_timeout_marks_failed(tmp_path):
     result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
 
     assert result["status"] == "failed"
+    assert result["failure_kind"] == "other"
     assert "摆阵" in result["reason"]
     assert not deps._called("paste_import")
 
@@ -628,13 +678,25 @@ def test_run_one_setup_failure_marks_failed(tmp_path):
     result = runner.run_one(_experiment(), [8000], deps, str(tmp_path))
 
     assert result["status"] == "failed"
+    assert result["failure_kind"] == "other"
     assert "摆阵" in result["reason"]
     assert not deps._called("paste_import")
 
 
-# ================================================================ runner 批跑
+# ================================================================ runner 批跑（修复规格 2026-10-25 之后）
 def _write_three_experiment_batch(names=("trial-a", "trial-b", "trial-c")):
     return batch_mod.parse_batch(_batch_obj(names=names))
+
+
+def _mismatch_payload():
+    """战报阵容与默认实验代码不一致：左 0 号格是 6401 而不是 6400。"""
+    return _parse_payload(battle=_battle_payload(
+        [_fighter(1, 1, 6401, 0), _fighter(1, 2, 6401, 2), _fighter(2, 1, 6402, 0)]))
+
+
+def _nothing_payload():
+    return {"status": "nothing", "inspection": {"status": "nothing"},
+            "error": "抓包里没有找到战报"}
 
 
 def test_run_batch_isolates_exception_and_writes_manifest(tmp_path):
@@ -643,13 +705,17 @@ def test_run_batch_isolates_exception_and_writes_manifest(tmp_path):
     def parse(name, data, ports):
         if name == "trial-b":
             raise RuntimeError("假解析崩溃")
-        return {"status": "found", "inspection": {"status": "found"}, "battles": []}
+        return _parse_payload()
 
     deps = FakeDeps(parse=parse)
-    results = runner.run_batch(batch, deps, str(tmp_path))
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
 
-    assert [result["status"] for result in results] == ["found", "failed", "found"]
-    assert "运行异常" in results[1]["reason"] and "假解析崩溃" in results[1]["reason"]
+    assert [run["status"] for run in outcome["results"]] == ["found", "failed", "found"]
+    # 只有 1 场「其他失败」，不触发连续 2 场停批
+    assert outcome["stopped"] is False
+    assert outcome["stop_reason"] is None
+    assert outcome["unrun"] == []
+    assert "运行异常" in outcome["results"][1]["reason"] and "假解析崩溃" in outcome["results"][1]["reason"]
     assert (tmp_path / "trial-a.json").exists()
     assert (tmp_path / "trial-c.json").exists()
     assert not (tmp_path / "trial-b.json").exists()
@@ -657,13 +723,14 @@ def test_run_batch_isolates_exception_and_writes_manifest(tmp_path):
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["batch"] == "测试批次"
     assert manifest["ports"] == [8000, 8001]
-    assert manifest["aborted"] is False
+    assert manifest["stopped"] is False
+    assert manifest["counts"] == {"found": 2, "failed": 1, "unrun": 0}
     assert len(manifest["experiments"]) == 3
     assert [entry["name"] for entry in manifest["experiments"]] == \
         ["trial-a", "trial-b", "trial-c"]
     for entry in manifest["experiments"]:
         for key in ("name", "left_code", "right_code", "note", "status",
-                    "started_at", "finished_at"):
+                    "started_at", "finished_at", "runs"):
             assert key in entry
     assert manifest["experiments"][0]["status"] == "found"
     assert manifest["experiments"][0]["file"]
@@ -676,9 +743,10 @@ def test_run_batch_all_success_manifest(tmp_path):
     batch = _write_three_experiment_batch(names=("trial-a", "trial-b"))
     batch["ports"] = [8002]
     deps = FakeDeps()
-    results = runner.run_batch(batch, deps, str(tmp_path))
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
 
-    assert [result["status"] for result in results] == ["found", "found"]
+    assert [run["status"] for run in outcome["results"]] == ["found", "found"]
+    assert outcome["stopped"] is False
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["ports"] == [8002]
     files = [entry["file"] for entry in manifest["experiments"]]
@@ -686,14 +754,15 @@ def test_run_batch_all_success_manifest(tmp_path):
 
 
 def test_run_batch_manifest_records_repeat_artifacts(tmp_path):
+    # 修复规格 2026-10-25 之后：右阵代码要与合成战报一致，成功才成立
     batch = batch_mod.parse_batch({
         "name": "重复批次",
-        "experiments": [{"name": "trial-a", "left_code": _code(), "right_code": _code(),
+        "experiments": [{"name": "trial-a", "left_code": _code(), "right_code": _code((6402,)),
                          "repeat": 2}],
     })
-    results = runner.run_batch(batch, FakeDeps(), str(tmp_path))
+    outcome = runner.run_batch(batch, FakeDeps(), str(tmp_path))
 
-    assert results[0]["status"] == "found"
+    assert outcome["results"][0]["status"] == "found"
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     entry = manifest["experiments"][0]
     assert entry["repeat"] == 2
@@ -702,22 +771,22 @@ def test_run_batch_manifest_records_repeat_artifacts(tmp_path):
     assert [run["name"] for run in entry["runs"]] == ["trial-a-1", "trial-a-2"]
 
 
-def test_run_batch_isolates_run_one_exception(tmp_path, monkeypatch):
-    # run_one 自己抛异常（而不是单场内部吞掉）时，批次也要继续跑完并写 manifest
+def test_run_batch_isolates_single_run_exception(tmp_path, monkeypatch):
+    # 修复规格 2026-10-25 之后：run_batch 直接驱动 _run_single；外层异常也要隔离成该场失败
     batch = _write_three_experiment_batch()
-    original = runner.run_one
+    original = runner._run_single
 
-    def fake_run_one(exp, ports, deps, out_dir, keep_raw=False):
+    def fake_run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard=None):
         if exp.get("name") == "trial-b":
             raise RuntimeError("假外层异常")
-        return original(exp, ports, deps, out_dir, keep_raw=keep_raw)
+        return original(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard)
 
-    monkeypatch.setattr(runner, "run_one", fake_run_one)
+    monkeypatch.setattr(runner, "_run_single", fake_run_single)
     deps = FakeDeps()
-    results = runner.run_batch(batch, deps, str(tmp_path))
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
 
-    assert [result["status"] for result in results] == ["found", "failed", "found"]
-    assert "运行异常" in results[1]["reason"] and "假外层异常" in results[1]["reason"]
+    assert [run["status"] for run in outcome["results"]] == ["found", "failed", "found"]
+    assert "运行异常" in outcome["results"][1]["reason"] and "假外层异常" in outcome["results"][1]["reason"]
     assert (tmp_path / "trial-a.json").exists() and (tmp_path / "trial-c.json").exists()
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     assert len(manifest["experiments"]) == 3
@@ -725,15 +794,22 @@ def test_run_batch_isolates_run_one_exception(tmp_path, monkeypatch):
 
 
 def test_run_batch_stops_early_on_run_aborted(tmp_path):
-    # 单条实验内部被 ESC 中止时，批次不再跑下一条
+    # 单场被 ESC 中止时，批次不再跑后面的场次
     batch = _write_three_experiment_batch()
     deps = FakeDeps(sleep=_raiser(runner.Aborted("检测到 ESC")))
-    results = runner.run_batch(batch, deps, str(tmp_path))
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
 
-    assert len(results) == 1
-    assert results[0]["aborted"] is True
+    assert len(outcome["results"]) == 1
+    assert outcome["results"][0]["aborted"] is True
+    assert outcome["results"][0]["failure_kind"] == "aborted"
+    assert outcome["stopped"] is True
+    assert "已中止" in outcome["stop_reason"]
+    assert outcome["unrun"] == [{"name": "trial-b", "index": 1},
+                                {"name": "trial-c", "index": 1}]
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["aborted"] is True
+    assert manifest["stopped"] is True
+    assert manifest["counts"] == {"found": 0, "failed": 1, "unrun": 2}
 
 
 def test_run_batch_stops_early_on_abort(tmp_path):
@@ -745,18 +821,218 @@ def test_run_batch_stops_early_on_abort(tmp_path):
         return counter["count"] > 1
 
     deps = FakeDeps(should_abort=should_abort)
-    results = runner.run_batch(batch, deps, str(tmp_path))
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
 
-    assert len(results) == 1
-    assert results[0]["name"] == "trial-a"
+    assert len(outcome["results"]) == 1
+    assert outcome["results"][0]["name"] == "trial-a"
+    assert outcome["stopped"] is True
+    assert "ESC" in outcome["stop_reason"]
+    assert outcome["unrun"] == [{"name": "trial-b", "index": 1},
+                                {"name": "trial-c", "index": 1}]
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["aborted"] is True
-    assert len(manifest["experiments"]) == 1
 
 
 def test_run_batch_requires_parsed_batch(tmp_path):
     with pytest.raises(TypeError):
         runner.run_batch(None, FakeDeps(), str(tmp_path))
+
+
+# ---------------------------------------------------------------- Task 3：核对后才算成功、失败分类、停批
+def test_found_but_mismatch_is_failure_and_keeps_raw(tmp_path):
+    # 「found 即成功」作废：阵容对不上就失败、保留原始包、不写产物
+    batch = _write_three_experiment_batch(names=("trial-a",))
+    deps = FakeDeps(parse_result=_mismatch_payload())
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    run = outcome["results"][0]
+    assert run["status"] != "found"
+    assert run["failure_kind"] == "mismatch"
+    assert deps.discarded == []
+    assert run["raw"] == deps.raw_path and run["raw_kept"] is True
+    assert not (tmp_path / "trial-a.json").exists()
+    assert any("号格" in problem for problem in run["verify"]["problems"])
+
+
+def test_two_battles_in_capture_is_other_failure(tmp_path):
+    batch = _write_three_experiment_batch(names=("trial-a",))
+    deps = FakeDeps(parse_result=_parse_payload(extra_battles=1))
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert outcome["results"][0]["failure_kind"] == "other"
+    assert "一场" in outcome["results"][0]["reason"]
+
+
+def test_incomplete_capture_is_other_failure(tmp_path):
+    batch = _write_three_experiment_batch(names=("trial-a",))
+    deps = FakeDeps(parse_result=_parse_payload(capture_complete=False))
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert outcome["results"][0]["failure_kind"] == "other"
+    assert "抓包不完整" in outcome["results"][0]["reason"]
+
+
+def test_battle_enter_wait_fail_stops_game(tmp_path):
+    # 等「进入战斗」失败时立即判失败：停抓包、保留原始包、不再解析
+    batch = _write_three_experiment_batch(names=("trial-a",))
+    deps = FakeDeps(state_results={ui_trial.STATE_BATTLE_RUNNING: False})
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    run = outcome["results"][0]
+    assert run["failure_kind"] == "other"
+    assert "进入战斗" in run["reason"]
+    assert not deps._called("parse")
+    assert deps._called("stop_capture")
+    assert run["raw"] == deps.raw_path
+
+
+def test_mismatch_stops_batch_immediately(tmp_path):
+    batch = _write_three_experiment_batch()
+    calls = {"recover": 0}
+
+    def recover():
+        calls["recover"] += 1
+        return True
+
+    def parse(name, data, ports):
+        if name == "trial-a":
+            return _mismatch_payload()
+        return _parse_payload()
+
+    deps = FakeDeps(parse=parse, recover=recover)
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert outcome["stopped"] is True
+    assert "trial-a" in outcome["stop_reason"] and "核对不通过" in outcome["stop_reason"]
+    assert len(outcome["results"]) == 1
+    assert outcome["unrun"] == [{"name": "trial-b", "index": 1},
+                                {"name": "trial-c", "index": 1}]
+    assert calls["recover"] == 1
+
+
+def test_two_consecutive_other_failures_stop(tmp_path):
+    batch = _write_three_experiment_batch()
+
+    def parse(name, data, ports):
+        if name == "trial-c":
+            return _parse_payload()
+        return _nothing_payload()
+
+    deps = FakeDeps(parse=parse)
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert outcome["stopped"] is True
+    assert "连续 2 场" in outcome["stop_reason"]
+    assert len(outcome["results"]) == 2
+    assert outcome["unrun"] == [{"name": "trial-c", "index": 1}]
+
+
+def test_success_resets_consecutive_counter(tmp_path):
+    batch = _write_three_experiment_batch(names=("trial-a", "trial-b", "trial-c", "trial-d"))
+
+    def parse(name, data, ports):
+        if name in ("trial-b", "trial-d"):
+            return _parse_payload()
+        return _nothing_payload()
+
+    deps = FakeDeps(parse=parse)
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert outcome["stopped"] is False
+    assert [run["failure_kind"] for run in outcome["results"]] == \
+        ["other", None, "other", None]
+    assert outcome["unrun"] == []
+
+
+def test_precheck_failure_not_counted(tmp_path):
+    # 修复规格 2026-10-25 之后：预检不合法的实验不进游戏、不算「连续其他失败」
+    batch = batch_mod.parse_batch({
+        "name": "预检批次",
+        "experiments": [
+            {"name": "trial-a", "left_code": _code(), "right_code": "坏代码"},
+            {"name": "trial-b", "left_code": _code(), "right_code": _code((6402,))},
+            {"name": "trial-c", "left_code": _code(), "right_code": _code((6402,))},
+        ],
+    })
+
+    def parse(name, data, ports):
+        if name == "trial-b":
+            return _nothing_payload()
+        return _parse_payload()
+
+    deps = FakeDeps(parse=parse)
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert outcome["stopped"] is False
+    assert [run["failure_kind"] for run in outcome["results"]] == ["other", "other", None]
+    assert "代码非法" in outcome["results"][0]["reason"]
+    # 第 1 条预检失败不进游戏；后两条正常进游戏
+    assert deps.clicker.clicks
+
+
+def test_mismatch_mid_repeat_stops_and_lists_unrun(tmp_path):
+    # 修复规格 2026-10-25 之后：右阵代码要与合成战报一致，第 1 场才会成功
+    batch = batch_mod.parse_batch({
+        "name": "重复批次",
+        "experiments": [{"name": "trial-a", "left_code": _code(), "right_code": _code((6402,)),
+                         "repeat": 3}],
+    })
+    counter = {"count": 0}
+
+    def parse(name, data, ports):
+        counter["count"] += 1
+        if counter["count"] == 2:
+            return _mismatch_payload()
+        return _parse_payload()
+
+    outcome = runner.run_batch(batch, FakeDeps(parse=parse), str(tmp_path))
+
+    assert (tmp_path / "trial-a-1.json").exists()
+    assert outcome["stopped"] is True
+    assert outcome["results"][1]["failure_kind"] == "mismatch"
+    assert outcome["unrun"] == [{"name": "trial-a", "index": 3}]
+
+
+def test_locked_desktop_stops_before_game(tmp_path):
+    batch = _write_three_experiment_batch()
+    deps = FakeDeps(desktop_locked=lambda: True)
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+
+    assert outcome["stopped"] is True
+    assert "锁定" in outcome["stop_reason"]
+    assert outcome["results"] == []
+    assert outcome["unrun"] == [{"name": "trial-a", "index": 1},
+                                {"name": "trial-b", "index": 1},
+                                {"name": "trial-c", "index": 1}]
+    assert not deps._called("goto_trial_setup")
+    assert not deps._called("paste_import")
+    # 停批后未执行的实验在清单里状态写「未执行」
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert [entry["status"] for entry in manifest["experiments"]] == ["unrun"] * 3
+    assert [entry["status_text"] for entry in manifest["experiments"]] == ["未执行"] * 3
+    assert manifest["stop_reason"] == outcome["stop_reason"]
+
+
+def test_manifest_has_new_fields(tmp_path):
+    batch = batch_mod.parse_batch(_batch_obj(names=("trial-a",), whiteboard=dict(WB),
+                                             manual_setup="冥皇卸诛敌不息"))
+    outcome = runner.run_batch(batch, FakeDeps(), str(tmp_path))
+
+    assert outcome["stopped"] is False
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    for key in ("whiteboard", "manual_setup", "stopped", "stop_reason", "counts",
+                "unrun", "resources_version", "strategy"):
+        assert key in manifest
+    assert manifest["whiteboard"] == WB
+    assert manifest["manual_setup"] == "冥皇卸诛敌不息"
+    assert manifest["stopped"] is False
+    assert manifest["stop_reason"] is None
+    assert manifest["counts"] == {"found": 1, "failed": 0, "unrun": 0}
+    assert manifest["unrun"] == []
+    run = manifest["experiments"][0]["runs"][0]
+    for key in ("failure_kind", "verify", "orientation", "raw"):
+        assert key in run
+    assert run["failure_kind"] is None and run["orientation"]["left_team"] == 1
 
 
 # ================================================================ paste（只测参数校验）

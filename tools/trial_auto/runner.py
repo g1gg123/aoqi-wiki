@@ -1,30 +1,39 @@
 # -*- coding: utf-8 -*-
 """单场编排与批跑（副作用全部依赖注入，便于用假依赖测试）。
 
-单场流程（规格 §4.2）：
+修复规格（`docs/superpowers/specs/2026-10-25-精灵试用自动跑批修复-design.md`）之后：
+一场「成功」的唯一依据是**战报核对通过**（`verify.py`）——抓包状态 found、恰好一场且
+可选中、抓包完整、双方阵容/英雄技/白板开战生命都核对得上。任何失败都保留原始包；
+`mismatch`/`whiteboard` 立即停批，`other` 连续 2 场停批，ESC 立即停批。
+
+单场流程：
 
 1. 预检双方阵型代码（`precheck`）：非法直接判失败、**不进游戏**；
 2. 回精灵试用摆阵界面 → 导入我方代码 → 导入对手代码（每步都校验导入成功）；
-3. 开始 pktmon 抓包 → 点「开始战斗」→ 等一个短窗口 → 停抓包拿 pcapng 字节；
-4. `trial_replay.read_report` 解析：找到战报就把 inspection 落盘、删原始包；
-5. 没找到就判失败，**保留原始包**供排查。
+3. 开始 pktmon 抓包 → 点「开始战斗」→ 等进入战斗（等待失败即停）→ 等一个短窗口 → 停抓包；
+4. `trial_replay.read_report` 解析 → 核对：通过才写产物、才删原始包；
+5. 任何失败都保留原始包供排查。
 
 真实副作用（点击、抓包、解析、睡眠、删除文件、导航）全部经 `Deps` 注入：
 `run_batch.py` 组装真实实现，测试注入假的。`run_one` 不抛运行期异常（单场异常
-会记成失败），`run_batch` 逐条隔离、最后写 `manifest.json`。
+会记成失败），`run_batch` 按 `batch.execution_order` 逐场隔离、按失败类型停批，
+并写 `manifest.json`（含白板声明、手动设定、失败分类、未执行场次）。
 """
 import datetime
 import json
 import os
 import time
 
-from . import precheck, ui_trial
+from . import batch as batch_mod
+from . import precheck, ui_trial, verify as verify_mod
 from .batch import DEFAULT_PORTS
 
 # 各步骤的超时/窗口长度：M2 实测后再调（`BATTLE_CAPTURE_SECONDS` 取决于 br 下发时机）
 TRIAL_SETUP_TIMEOUT = 20.0
 BATTLE_ENTER_TIMEOUT = 20.0
 BATTLE_CAPTURE_SECONDS = 3.0
+# 「其他失败」（等待超时、解析不到战报、多场、抓包不完整等）连续这么多场就停批
+OTHER_FAILURE_LIMIT = 2
 
 
 class Aborted(Exception):
@@ -91,7 +100,7 @@ class Deps(object):
     必需：
     - `clicker`：对象，要有 `click(x, y)`（后台点击 CEF 窗口）；
     - `paste_import(side, code)`：把该侧代码填进导入框并点确认，返回是否执行成功；
-      `side` 取 `"left"`（我方）/ `"right"`（对手）；
+      `side` 取 `"left"`（我方）/`"right"`（对手）；
     - `import_ok()`：校验导入成功（界面状态），返回 bool；
     - `start_capture(ports)`：开始抓包，返回原始包（pcapng）路径；
     - `stop_capture()`：停止抓包，返回 pcapng 原始字节；
@@ -99,9 +108,12 @@ class Deps(object):
     - `goto_trial_setup()`：执行「回精灵试用摆阵初始态」的导航动作，返回是否执行成功
       （**是否真的到位**由紧随其后的 `wait_state(STATE_TRIAL_SETUP)` 确认）；
     - `discard_raw(path)`：删除原始包（成功场用）；
+    - `base_of(race_id)`：raceId → 本体 raceId（核对皮肤/本体用；启动时加载官方图鉴）；
     - `parse(name, data, ports)`：解析抓包；缺省接 `trial_replay.read_report`。
 
     可选：
+    - `desktop_locked()`：桌面是否已锁定（缺省视为未锁定）；
+    - `recover()`：停批后的清场（回安全界面），返回是否已清场；
     - `sleep(seconds)`：可被 ESC 中止的等待（缺省 `time.sleep`）；
     - `log(msg)`：日志（缺省 `print`）；
     - `should_abort()`：是否已按 ESC（缺省视为 False）。
@@ -110,6 +122,7 @@ class Deps(object):
     def __init__(self, clicker=None, paste_import=None, import_ok=None,
                  start_capture=None, stop_capture=None, wait_state=None,
                  goto_trial_setup=None, discard_raw=None, parse=None,
+                 base_of=None, desktop_locked=None, recover=None,
                  sleep=None, log=None, should_abort=None):
         self.clicker = clicker
         self.paste_import = paste_import
@@ -120,6 +133,9 @@ class Deps(object):
         self.goto_trial_setup = goto_trial_setup
         self.discard_raw = discard_raw
         self.parse = parse or default_parse
+        self.base_of = base_of
+        self.desktop_locked = desktop_locked
+        self.recover = recover
         self.sleep = sleep or time.sleep
         self.log = log or print
         self.should_abort = should_abort
@@ -169,95 +185,145 @@ def _failure_reason(parsed, status):
     return "：".join(parts)
 
 
+def _success_check(parsed, exp, deps, whiteboard):
+    """按修复规格 4.2 判定本场是否成功。
+
+    返回 `(failure_kind, reason, verify, orientation)`：成功时 `failure_kind` 为 None。
+    """
+    status = parse_status(parsed)
+    if status != "found":
+        return "other", _failure_reason(parsed, status), None, None
+    inspection = parsed.get("inspection") if isinstance(parsed, dict) else None
+    if not isinstance(inspection, dict):
+        return "other", "解析结果缺少 inspection（status=found），不能当作找到战报", None, None
+    battles = parsed.get("battles")
+    if not isinstance(battles, list) or len(battles) != 1:
+        count = len(battles) if isinstance(battles, list) else 0
+        return "other", ("抓到的战报不是恰好一场（实际 %d 场），不能当作成功" % count), None, None
+    if not battles[0].get("selectable"):
+        reason = battles[0].get("reason") or "战报缺少初始单位或行动记录"
+        return "other", ("战报不可用：%s" % reason), None, None
+    if inspection.get("capture_complete") is False:
+        return "other", "抓包不完整（capture_complete 为 false），不能当作成功", None, None
+    reported = inspection.get("battles") or []
+    battle = reported[0] if reported else None
+    try:
+        base_of = _dep(deps, "base_of")
+        verified = verify_mod.verify_battle(battle, exp.get("left_code"), exp.get("right_code"),
+                                            base_of, whiteboard=whiteboard)
+    except Exception as exc:  # noqa: BLE001 核对本身崩了也只能算本场失败，不能当成功
+        return "other", "战报核对异常：%s: %s" % (type(exc).__name__, exc), None, None
+    if not verified.get("ok"):
+        kind = verified.get("kind") or "mismatch"
+        problems = verified.get("problems") or ["战报核对不通过"]
+        return kind, "战报核对不通过（%s）：%s" % (kind, "；".join(problems)), \
+            verified, verified.get("orientation")
+    return None, None, verified, verified.get("orientation")
+
+
 # ---------------------------------------------------------------- 单场
-def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw):
-    """跑一场；返回该场结果 dict（不抛运行期异常，异常记进 reason）。"""
+def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard=None):
+    """跑一场；返回该场结果 dict（不抛运行期异常，异常记进 reason）。
+
+    `whiteboard` 是批次声明的白板设定（没有白板时 None）；只有核对通过才算成功。
+    """
     log = _log_of(deps)
     started_at = _timestamp()
     out_path = os.path.join(out_dir, artifact + ".json")
     result = {
+        "experiment": exp.get("name"),
         "index": index,
         "name": artifact,
         "status": "failed",
+        "failure_kind": "other",
         "file": None,
         "reason": None,
         "raw": None,
         "raw_kept": False,
         "battles": 0,
         "aborted": False,
+        "verify": None,
+        "orientation": None,
         "started_at": started_at,
         "finished_at": None,
     }
     raw_path = None
     capture_running = False
+
+    def fail(kind, reason):
+        """记本场失败：保留原始包（抓过包的话），返回结果。"""
+        result["failure_kind"] = kind
+        result["reason"] = reason
+        result["raw"] = raw_path
+        result["raw_kept"] = bool(raw_path)
+        log("[%s] 失败（%s）：%s" % (artifact, kind, reason))
+        return result
+
     try:
         # 1. 回精灵试用摆阵界面：先做导航（若注入了导航依赖），再等状态确认到位
         goto = _maybe_dep(deps, "goto_trial_setup")
         if goto is not None and not goto():
-            result["reason"] = "没能回到精灵试用摆阵初始态（导航动作执行失败）"
-            return result
+            return fail("other", "没能回到精灵试用摆阵初始态（导航动作执行失败）")
         if not _dep(deps, "wait_state")(ui_trial.STATE_TRIAL_SETUP, TRIAL_SETUP_TIMEOUT):
-            result["reason"] = "没能确认精灵试用摆阵初始态（wait_state 超时）"
-            return result
+            return fail("other", "没能确认精灵试用摆阵初始态（wait_state 超时）")
         log("[%s] 已回到摆阵界面，开始导入阵型代码" % artifact)
 
         # 2. 导入我方 / 对手代码；任一失败都不开打、不抓包
         for side, label, code in (("left", "我方", exp.get("left_code")),
                                   ("right", "对手", exp.get("right_code"))):
             if not _dep(deps, "paste_import")(side, code):
-                result["reason"] = ("导入%s代码失败：粘贴或确认没有执行成功" % label)
-                return result
+                return fail("other", "导入%s代码失败：粘贴或确认没有执行成功" % label)
             if not _dep(deps, "import_ok")():
-                result["reason"] = ("导入%s代码失败：界面校验未通过"
-                                    "（阵型区没有填充或弹出了导入失败提示）" % label)
-                return result
+                return fail("other", "导入%s代码失败：界面校验未通过"
+                                     "（阵型区没有填充或弹出了导入失败提示）" % label)
             log("[%s] %s代码导入完成" % (artifact, label))
 
-        # 3. 抓包 → 点开始战斗 → 等短窗口 → 停抓包
+        # 3. 抓包 → 点开始战斗 → 等进入战斗 → 等短窗口 → 停抓包
         raw_path = _dep(deps, "start_capture")(ports)
         capture_running = True
         _dep(deps, "clicker").click(*ui_trial.START_BATTLE)
-        entered = _dep(deps, "wait_state")(ui_trial.STATE_BATTLE_RUNNING,
-                                           BATTLE_ENTER_TIMEOUT)
-        if not entered:
-            log("[%s] 警告：没有探到「进入战斗」界面（探针可能未校准），仍先等抓包窗口" % artifact)
+        if not _dep(deps, "wait_state")(ui_trial.STATE_BATTLE_RUNNING, BATTLE_ENTER_TIMEOUT):
+            # 修复规格 2026-10-25 之后：等待失败即停（先停抓包、保留原始包），不再继续等抓包窗口
+            try:
+                _dep(deps, "stop_capture")()
+            except Exception as stop_exc:  # noqa: BLE001 收尾失败不覆盖原失败原因
+                log("[%s] 收尾停抓包失败：%s" % (artifact, stop_exc))
+            capture_running = False
+            return fail("other", "没能确认进入战斗（wait_state 超时），本场不作数")
         _dep(deps, "sleep")(BATTLE_CAPTURE_SECONDS)
         data = _dep(deps, "stop_capture")()
         capture_running = False
 
-        # 4. 解析
+        # 4. 解析 + 战报核对（成功判定的唯一依据）
         parsed = _dep(deps, "parse")(exp.get("name"), data, ports)
-        status = parse_status(parsed)
-        inspection = parsed.get("inspection") if isinstance(parsed, dict) else None
-        if status == "found" and isinstance(inspection, dict):
-            _write_json(out_path, inspection)
-            # 先删原始包，最后再置 found：删包失败时别把该场记成「成功但异常」
-            if raw_path:
-                if keep_raw:
+        kind, reason, verified, orientation = _success_check(parsed, exp, deps, whiteboard)
+        if isinstance(parsed, dict):
+            result["battles"] = len(parsed.get("battles") or [])
+        result["verify"] = verified
+        result["orientation"] = orientation
+        if kind is not None:
+            return fail(kind, reason)
+
+        # 5. 核对通过：写产物、删原始包（先删包再置 found，避免「成功但异常」）
+        _write_json(out_path, parsed["inspection"])
+        if raw_path:
+            if keep_raw:
+                result["raw"] = raw_path
+                result["raw_kept"] = True
+            else:
+                try:
+                    _dep(deps, "discard_raw")(raw_path)
+                except Exception as exc:  # noqa: BLE001 删包失败不影响战报可用性
+                    log("[%s] 警告：删除原始包失败（%s）：%s" % (artifact, raw_path, exc))
                     result["raw"] = raw_path
                     result["raw_kept"] = True
-                else:
-                    try:
-                        _dep(deps, "discard_raw")(raw_path)
-                    except Exception as exc:  # noqa: BLE001 删包失败不影响战报可用性
-                        log("[%s] 警告：删除原始包失败（%s）：%s" % (artifact, raw_path, exc))
-                        result["raw"] = raw_path
-                        result["raw_kept"] = True
-            result["status"] = "found"
-            result["file"] = out_path
-            result["battles"] = len(parsed.get("battles") or [])
-            log("[%s] 找到战报，已写入 %s" % (artifact, out_path))
-        else:
-            # 5. 没找到：失败、保留原始包
-            if status == "found":
-                result["reason"] = "解析结果缺少 inspection（status=found），不能当作找到战报"
-            else:
-                result["reason"] = _failure_reason(parsed, status)
-            result["raw"] = raw_path
-            result["raw_kept"] = bool(raw_path)
-            log("[%s] 解析失败：%s" % (artifact, result["reason"]))
+        result["status"] = "found"
+        result["failure_kind"] = None
+        result["file"] = out_path
+        log("[%s] 战报核对通过，已写入 %s" % (artifact, out_path))
     except Aborted as exc:
         result["aborted"] = True
+        result["failure_kind"] = "aborted"
         result["reason"] = "已中止：%s" % exc
         result["raw"] = raw_path
         result["raw_kept"] = bool(raw_path)
@@ -267,7 +333,8 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw):
                 _dep(deps, "stop_capture")()
             except Exception as stop_exc:  # noqa: BLE001 收尾失败不覆盖原异常
                 log("[%s] 收尾停抓包失败：%s" % (artifact, stop_exc))
-    except Exception as exc:  # noqa: BLE001 单场异常只记录，交给 run_batch 继续下一条
+    except Exception as exc:  # noqa: BLE001 单场异常只记录，交给 run_batch 继续/停批
+        result["failure_kind"] = "other"
         result["reason"] = "运行异常：%s: %s" % (type(exc).__name__, exc)
         result["raw"] = raw_path
         result["raw_kept"] = bool(raw_path)
@@ -283,13 +350,13 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw):
 
 
 # ---------------------------------------------------------------- 一条实验（含 repeat）
-def run_one(exp, ports, deps, out_dir, keep_raw=False):
+def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None):
     """跑一条实验（`repeat` 场），返回汇总结果 dict。
 
     返回字段：`name` / `left_code` / `right_code` / `note` / `repeat` / `status`
-    （全部场次都 found 才算 found）/ `reason`（首个失败原因）/ `file`（单场产物）/
-    `files`（全部产物）/ `raw`（保留下来的原始包）/ `runs`（逐场明细）/
-    `started_at` / `finished_at`。
+    （全部场次都核对通过才算 found）/ `failure_kind`（首个失败场的类型）/ `verify` /
+    `orientation` / `reason`（首个失败原因）/ `file`（单场产物）/ `files`（全部产物）/
+    `raw`（保留下来的原始包）/ `runs`（逐场明细）/ `started_at` / `finished_at`。
 
     代码预检不通过时不进游戏、不调用任何依赖。
     """
@@ -306,6 +373,9 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False):
         "note": exp.get("note", ""),
         "repeat": repeat,
         "status": "failed",
+        "failure_kind": None,
+        "verify": None,
+        "orientation": None,
         "reason": None,
         "file": None,
         "files": [],
@@ -321,6 +391,7 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False):
     checked = precheck.precheck_experiment(exp)
     summary["precheck"] = checked
     if not checked["ok"]:
+        summary["failure_kind"] = "other"
         summary["reason"] = "代码非法：" + "；".join(checked["errors"])
         summary["finished_at"] = _timestamp()
         log("[%s] 预检不通过：%s" % (summary["name"], summary["reason"]))
@@ -334,7 +405,7 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False):
             log("[%s] 检测到 ESC：第 %d 场起不再运行" % (summary["name"], index))
             break
         artifact = _artifact_name(summary["name"], index, repeat)
-        run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw)
+        run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard)
         summary["runs"].append(run)
         if run.get("aborted"):
             summary["aborted"] = True
@@ -347,121 +418,238 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False):
     summary["raw_kept"] = bool(summary["raw"])
     failed = [run for run in summary["runs"] if run.get("status") != "found"]
     summary["status"] = "found" if (not failed and not summary["aborted"]) else "failed"
-    summary["reason"] = failed[0].get("reason") if failed else None
+    if failed:
+        summary["failure_kind"] = failed[0].get("failure_kind")
+        summary["verify"] = failed[0].get("verify")
+        summary["orientation"] = failed[0].get("orientation")
+        summary["reason"] = failed[0].get("reason")
     if summary["aborted"] and not summary["reason"]:
         unfinished = repeat - len(summary["runs"])
+        summary["failure_kind"] = "aborted"
         summary["reason"] = "已中止：检测到 ESC（剩 %d 场未运行）" % unfinished
     summary["finished_at"] = _timestamp()
     return summary
 
 
 # ---------------------------------------------------------------- 批跑
-def _exception_result(exp, exc):
-    """`run_one` 自己抛异常时的结果（正常流程不会走到这里）。"""
+def _base_run(exp, artifact, index):
+    """一条「没进游戏」的场次记录骨架（预检失败 / 外层异常用）。"""
     stamp = _timestamp()
     return {
-        "name": exp.get("name") if isinstance(exp, dict) else None,
-        "left_code": exp.get("left_code") if isinstance(exp, dict) else None,
-        "right_code": exp.get("right_code") if isinstance(exp, dict) else None,
-        "note": exp.get("note", "") if isinstance(exp, dict) else "",
-        "repeat": exp.get("repeat", 1) if isinstance(exp, dict) else 1,
+        "experiment": exp.get("name") if isinstance(exp, dict) else None,
+        "index": index,
+        "name": artifact,
         "status": "failed",
-        "reason": "运行异常：%s: %s" % (type(exc).__name__, exc),
+        "failure_kind": "other",
         "file": None,
-        "files": [],
-        "raw": [],
+        "reason": None,
+        "raw": None,
         "raw_kept": False,
+        "battles": 0,
         "aborted": False,
-        "runs": [],
+        "verify": None,
+        "orientation": None,
         "started_at": stamp,
         "finished_at": stamp,
     }
 
 
-def _manifest_entry(result):
-    """manifest 里的一条（name、代码、备注、状态、产物/失败原因、时间戳）。
-
-    `repeat > 1` 时没有单一产物，`file` 为 None，路径看 `files` / `runs`。
-    """
-    return {
-        "name": result.get("name"),
-        "left_code": result.get("left_code"),
-        "right_code": result.get("right_code"),
-        "note": result.get("note", ""),
-        "status": result.get("status"),
-        "repeat": result.get("repeat", 1),
-        "file": result.get("file"),
-        "files": list(result.get("files") or []),
-        "reason": result.get("reason"),
-        "raw": list(result.get("raw") or []),
-        "raw_kept": bool(result.get("raw_kept")),
-        "aborted": bool(result.get("aborted")),
-        "started_at": result.get("started_at"),
-        "finished_at": result.get("finished_at"),
-        "runs": list(result.get("runs") or []),
-    }
+def _precheck_run(exp, artifact, index, checked):
+    """代码预检不合法：整条实验都不进游戏，本场记失败（不计入连续「其他失败」）。"""
+    run = _base_run(exp, artifact, index)
+    run["reason"] = "代码非法：" + "；".join(checked.get("errors") or [])
+    run["precheck"] = checked
+    return run
 
 
-def _write_manifest(out_dir, batch, ports, created_at, results, aborted):
+def _exception_run(exp, artifact, index, exc):
+    """`_run_single` 自己抛异常时的场次记录（正常流程不会走到这里）。"""
+    run = _base_run(exp, artifact, index)
+    run["reason"] = "运行异常：%s: %s" % (type(exc).__name__, exc)
+    return run
+
+
+def _experiment_entries(experiments, results, unrun, prechecks):
+    """manifest 的逐实验条目（`runs` 是逐场明细，失败分类/核对结果都在里面）。"""
+    entries = []
+    for exp in experiments:
+        if not isinstance(exp, dict):
+            continue
+        name = exp.get("name")
+        exp_runs = [run for run in results if run.get("experiment") == name]
+        exp_unrun = [item for item in unrun if item.get("name") == name]
+        if exp_runs and not exp_unrun:
+            status = "found" if all(run.get("status") == "found" for run in exp_runs) else "failed"
+        elif exp_runs:
+            status = "failed"
+        else:
+            status = "unrun"
+        failure = next((run for run in exp_runs if run.get("status") != "found"), None)
+        files = [run["file"] for run in exp_runs if run.get("file")]
+        raws = [run["raw"] for run in exp_runs if run.get("raw")]
+        entries.append({
+            "name": name,
+            "left_code": exp.get("left_code"),
+            "right_code": exp.get("right_code"),
+            "note": exp.get("note", ""),
+            "repeat": exp.get("repeat", 1),
+            "status": status,
+            "status_text": {"found": "成功", "failed": "失败", "unrun": "未执行"}[status],
+            "failure_kind": failure.get("failure_kind") if failure else None,
+            "file": files[0] if len(files) == 1 else None,
+            "files": files,
+            "raw": raws,
+            "raw_kept": bool(raws),
+            "reason": failure.get("reason") if failure else None,
+            "aborted": any(run.get("aborted") for run in exp_runs),
+            "precheck": prechecks.get(name),
+            "started_at": exp_runs[0].get("started_at") if exp_runs else None,
+            "finished_at": exp_runs[-1].get("finished_at") if exp_runs else None,
+            "unrun": exp_unrun,
+            "runs": exp_runs,
+        })
+    return entries
+
+
+def _write_manifest(out_dir, batch, ports, created_at, experiments, results, stopped,
+                    stop_reason, unrun, prechecks=None):
+    """写 `manifest.json`（每场结束都落一次，中途中止也能看到已完成的部分）。"""
+    prechecks = prechecks or {}
+    found = sum(1 for run in results if run.get("status") == "found")
     manifest = {
         "batch": batch.get("name") if isinstance(batch, dict) else None,
         "ports": list(ports),
         "generated_by": "tools/trial_auto",
         "created_at": created_at,
         "updated_at": _timestamp(),
-        "aborted": bool(aborted),
-        "experiments": [_manifest_entry(result) for result in results],
+        "whiteboard": batch.get("whiteboard") if isinstance(batch, dict) else None,
+        "manual_setup": (batch.get("manual_setup") or "") if isinstance(batch, dict) else "",
+        "resources_version": (batch.get("resources_version")
+                              if isinstance(batch, dict) else None),
+        "strategy": batch.get("strategy") if isinstance(batch, dict) else None,
+        "stopped": bool(stopped),
+        "stop_reason": stop_reason,
+        "aborted": bool(stopped),
+        "counts": {"found": found, "failed": len(results) - found, "unrun": len(unrun)},
+        "unrun": list(unrun),
+        "experiments": _experiment_entries(experiments, results, unrun, prechecks),
     }
     path = os.path.join(out_dir, "manifest.json")
     _write_json(path, manifest)
     return path
 
 
-def _status_text(result):
-    if result.get("status") == "found":
+def _status_text(run):
+    if run.get("status") == "found":
         return "成功"
-    reason = result.get("reason") or "未知原因"
-    return "失败（%s）" % reason
+    return "失败（%s）" % (run.get("reason") or "未知原因")
 
 
 def run_batch(batch, deps, out_dir, keep_raw=False):
-    """逐条 `run_one`：单条异常只记录、继续下一条；汇总写 `out_dir/manifest.json`。
+    """按 `batch.execution_order` 逐场跑：失败分类、按策略停批，返回批级结果。
 
-    `batch` 是 `batch.parse_batch` 的返回值。返回每条实验的汇总结果列表。
+    `batch` 是 `batch.parse_batch` 的返回值。返回：
+    `{"results": [逐场结果], "stopped": bool, "stop_reason": str 或 None,
+    "unrun": [{"name", "index"}]}`。
+
+    停批策略（修复规格 4.4）：`mismatch`/`whiteboard` 立即停批；`other` 连续 2 场停批
+    （中间有一场成功就重新计数）；`aborted`（ESC）停批；每场开始前检测桌面锁定，
+    锁定则停批且该场不执行。停批后调用 `recover()`（若提供），未执行的场次列入 `unrun`。
     """
     if not isinstance(batch, dict):
         raise TypeError("batch 必须是 batch.parse_batch 的返回值（dict）")
     experiments = list(batch.get("experiments") or [])
     ports = list(batch.get("ports") or DEFAULT_PORTS)
+    whiteboard = batch.get("whiteboard")
     log = _log_of(deps)
     should_abort = _maybe_dep(deps, "should_abort")
+    desktop_locked = _maybe_dep(deps, "desktop_locked")
+    recover = _maybe_dep(deps, "recover")
     created_at = _timestamp()
+    order = batch_mod.execution_order(experiments)
+    total = len(order)
+    prechecks = {}
+
     results = []
-    aborted = False
+    processed = 0
+    stopped = False
+    stop_reason = None
+    other_failures = 0
 
-    for index, exp in enumerate(experiments, 1):
+    def _unrun_from(position):
+        return [{"name": exp.get("name"), "index": index} for exp, index in order[position:]]
+
+    def _snapshot(position):
+        _write_manifest(out_dir, batch, ports, created_at, experiments, results,
+                        stopped, stop_reason, _unrun_from(position), prechecks)
+
+    for position, (exp, index) in enumerate(order):
+        name = exp.get("name")
         if should_abort is not None and should_abort():
-            log("检测到 ESC，提前结束批次（第 %d 条起未运行）。" % index)
-            aborted = True
+            stopped = True
+            stop_reason = "已中止（检测到 ESC）：第 %d 场（%s）起不再运行" % (position + 1, name)
+            log(stop_reason)
             break
-        name = exp.get("name") if isinstance(exp, dict) else None
-        log("[%d/%d] 开始实验：%s" % (index, len(experiments), name))
+        if desktop_locked is not None and desktop_locked():
+            stopped = True
+            stop_reason = ("检测到桌面已锁定：第 %d 场（%s）不执行（锁屏后后台点击与前台粘贴都不可靠）"
+                           % (position + 1, name))
+            log(stop_reason)
+            break
+        checked = prechecks.get(name)
+        if checked is None:
+            checked = precheck.precheck_experiment(exp)
+            prechecks[name] = checked
+        repeat = exp.get("repeat", 1)
+        if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat <= 0:
+            repeat = 1
+        artifact = _artifact_name(name, index, repeat)
+        if not checked["ok"]:
+            # 预检不合法：整条实验都不进游戏、不计入连续「其他失败」
+            run = _precheck_run(exp, artifact, index, checked)
+            results.append(run)
+            processed = position + 1
+            log("[%d/%d] %s：预检不通过（%s）"
+                % (position + 1, total, artifact, run.get("reason")))
+            _snapshot(processed)
+            continue
+        log("[%d/%d] 开始：%s（第 %d 场）" % (position + 1, total, artifact, index))
         try:
-            result = run_one(exp, ports, deps, out_dir, keep_raw=keep_raw)
-        except Exception as exc:  # noqa: BLE001 单条异常隔离，继续下一条
-            result = _exception_result(exp, exc)
-        results.append(result)
-        log("[%d/%d] %s：%s" % (index, len(experiments), name, _status_text(result)))
-        # 每跑完一条就落一次 manifest：中途中止也能看到已完成的部分
-        _write_manifest(out_dir, batch, ports, created_at, results, aborted)
-        if result.get("aborted"):
-            log("实验被 ESC 中止，提前结束批次（第 %d 条之后不再运行）。" % index)
-            aborted = True
-            break
-        if should_abort is not None and should_abort():
-            log("检测到 ESC，提前结束批次（第 %d 条之后不再运行）。" % index)
-            aborted = True
+            run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard)
+        except Exception as exc:  # noqa: BLE001 单场异常隔离，按「其他失败」计入
+            run = _exception_run(exp, artifact, index, exc)
+        results.append(run)
+        processed = position + 1
+        log("[%d/%d] %s：%s" % (position + 1, total, artifact, _status_text(run)))
+        kind = run.get("failure_kind")
+        if run.get("aborted") or kind == "aborted":
+            stopped = True
+            stop_reason = "已中止（ESC）：%s 第 %d 场" % (name, index)
+        elif kind in ("mismatch", "whiteboard"):
+            stopped = True
+            stop_reason = "%s 第 %d 场：%s" % (name, index, run.get("reason"))
+            log("战报核对不通过，立即停批：%s" % stop_reason)
+        elif kind == "other":
+            other_failures += 1
+            if other_failures >= OTHER_FAILURE_LIMIT:
+                stopped = True
+                stop_reason = ("连续 %d 场其他失败：%s 第 %d 场：%s"
+                               % (other_failures, name, index, run.get("reason")))
+                log("连续失败达到 %d 场，停批：%s" % (other_failures, stop_reason))
+        else:
+            other_failures = 0
+        _snapshot(processed)
+        if stopped:
             break
 
-    _write_manifest(out_dir, batch, ports, created_at, results, aborted)
-    return results
+    unrun = _unrun_from(processed)
+    if stopped and recover is not None:
+        try:
+            if not recover():
+                log("清场未完成：请人工确认游戏界面（清单里已记录停批原因）")
+        except Exception as exc:  # noqa: BLE001 清场失败不覆盖停批原因
+            log("清场异常：%s: %s" % (type(exc).__name__, exc))
+    _write_manifest(out_dir, batch, ports, created_at, experiments, results,
+                    stopped, stop_reason, unrun, prechecks)
+    return {"results": results, "stopped": stopped, "stop_reason": stop_reason,
+            "unrun": unrun}
