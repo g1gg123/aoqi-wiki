@@ -76,6 +76,14 @@ def _int_or_none(value):
     return int(number)
 
 
+def _opponent_skill_id(record, field, pet, fallback_field):
+    """对手记录技能号：缺省/空值时按实际皮肤图鉴回退，明确记录优先。"""
+    value = record.get(field)
+    if value in (None, "", 0, "0"):
+        return pet.get(fallback_field)
+    return value
+
+
 def _opponent_unit(src, record, slot, warnings):
     p, w = panel_from_raw(src, record)
     warnings += ["对手 %s：%s" % (record.get("id"), x) for x in w]
@@ -84,7 +92,10 @@ def _opponent_unit(src, record, slot, warnings):
     return {"uid": uid_of(1, int(record["id"])), "team": 1, "fighter_id": int(record["id"]), "race_id": race,
             "element": _dictionary_element(src, race), "name": pet.get("orgName") or record.get("n") or "",
             "slot": slot, "panel": _panel_keys(p),
-            "skills": {"normal": skill_entry(src, record.get("ns")), "ultimate": skill_entry(src, record.get("us"))},
+            "skills": {
+                "normal": skill_entry(src, _opponent_skill_id(record, "ns", pet, "norSkillNo")),
+                "ultimate": skill_entry(src, _opponent_skill_id(record, "us", pet, "ultSkillNo")),
+            },
             "relation": None, "plugins": [], "tags": [], "initial": None}
 
 
