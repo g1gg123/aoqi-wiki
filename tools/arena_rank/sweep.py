@@ -491,12 +491,44 @@ def recover_after_abort(title=None, log=print, timeout=20.0):
         return False
 
 
+def _save_state_shots(hwnd, state, directory, frames=2, interval=0.25, log=print):
+    """把当前界面拍几帧存档（给「界面改版后批量重建指纹」用）；失败只记日志。"""
+    saved = []
+    for index in range(max(int(frames), 1)):
+        if index and not ui.sleep(interval, log=None):
+            break
+        name = state if index == 0 else "%s-%d" % (state, index)
+        try:
+            path = ui.save_current(hwnd, name, directory=directory)
+        except Exception as exc:  # noqa: BLE001 存档失败不影响点击流程
+            log("    界面截图失败（忽略）：%s" % exc)
+            return saved
+        if path:
+            saved.append(path)
+    if saved:
+        log("    已存档界面截图（%s）：%s" % (state, os.path.dirname(saved[0])))
+    return saved
+
+
 def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_every=0,
-             title=None, on_step=None, max_consecutive_failures=3, recover_on_abort=True):
+             title=None, on_step=None, max_consecutive_failures=3, recover_on_abort=True,
+             assume_lobby=False, shot_dir=None, shot_frames=2, shot_interval=0.25,
+             verify=True, verify_wait=1.8):
     """执行步骤；返回 (实际点击次数, 失败状态校验次数)。dry_run 只打印不点击。
 
     `max_consecutive_failures`：连续这么多步状态校验失败就中止（默认 3），避免点击链跑偏后
     继续乱点、把游戏带到别的页面；中止时会尽力清场回大厅。`recover_on_abort=False` 可关闭。
+
+    `assume_lobby`：大厅指纹判不出来时仍继续跑（只告警）。确认游戏就在大厅、只是指纹过期
+    （换活动图）时用；后面每一步点击仍会做状态校验，点错会立刻中止并清场。
+
+    `shot_dir`：每一步点击后，若该界面还没存过档，就在这里拍 `shot_frames` 帧
+    `状态名.bmp` / `状态名-1.bmp`，给「界面改版后批量重建指纹」用（这些图只有管理员
+    权限才拍得出来，所以是运行任务时顺手存）。
+
+    `verify=False`（巡游拍照模式）：**不做界面状态校验**，按固定 `verify_wait` 秒节奏点击、
+    每步直接拍图。用来在指纹大面积失效时一次性把所有界面拍下来重建，代价是点击链跑偏时
+    看不出来（最后会尽力清场回大厅）。
     """
     clicks = count_clicks(plan)
     log("共 %d 步，其中点击 %d 次，预计 %.1f 分钟"
@@ -525,13 +557,14 @@ def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_eve
     clicker = ui.Clicker(target)
     log("窗口：%s（hwnd=%s，CEF 目标=%s，客户区 %dx%d）——后台点击，不抢前台"
         % (win32.window_title(hwnd), hwnd, target, size[0], size[1]))
-    ready, _elapsed = ui.wait_for_state(hwnd, "lobby", timeout=3.0)
-    if ready is False:
-        log("当前不在游戏大厅：请先把游戏切到大厅（主页）再开始。")
-        ui.save_current(hwnd, "not-lobby")
+    if not ui.require_state(hwnd, "lobby", timeout=3.0, log=log,
+                            assume=assume_lobby, save_tag="not-lobby"):
         return 0, 1
     if checkpoint_dir:
         os.makedirs(checkpoint_dir, exist_ok=True)
+    if shot_dir:
+        os.makedirs(shot_dir, exist_ok=True)
+    captured_states = set()
     executed = 0
     failures = 0
     consecutive_failures = 0
@@ -540,15 +573,35 @@ def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_eve
             return abort("检测到 ESC，已中止（完成 %d 步）。" % (index - 1))
         if not ui.wait_until_restored(hwnd, 600.0, log):
             return abort("窗口最小化/等待恢复超时，已中止（完成 %d 步）。" % (index - 1))
-        _dismiss_unexpected(hwnd, clicker, log)
-        if step["kind"] == "page":
+        if verify:
+            _dismiss_unexpected(hwnd, clicker, log)
+        if verify and step["kind"] == "page":
             log("  [%d/%d] %s（翻页 %d,%d）" % (index, len(plan), step["note"],
                                              step["x"], step["y"]))
             ok = _turn_page(clicker, hwnd, step, log)
-        else:
+        elif verify:
             log("  [%d/%d] %s（%d,%d）" % (index, len(plan), step["note"], step["x"], step["y"]))
             ok, _elapsed = _do_click_step(clicker, hwnd, step, log)
+        else:
+            action = "翻页" if step["kind"] == "page" else "点击"
+            log("  [%d/%d] %s（%s %d,%d，巡游模式：不校验界面）"
+                % (index, len(plan), step["note"], action, step["x"], step["y"]))
+            clicker.click(step["x"], step["y"])
+            if not ui.sleep(verify_wait, log):
+                return abort("检测到 ESC，已中止（完成 %d 步）。" % index)
+            ok = True
         executed += 1
+        if shot_dir:
+            expect = step.get("expect")
+            # 校验失败的步骤也可能拍到目标界面，但可能还停在上一个页面：单独命名，不冒充好样本；
+            # 没有预期界面的步骤（打开菜单之类）用 step-NN，避免被当成状态名写进指纹文件
+            if not expect:
+                key = "step-%02d" % index
+            else:
+                key = expect if ok else "unknown-%02d-%s" % (index, expect)
+            if key not in captured_states:
+                captured_states.add(key)
+                _save_state_shots(hwnd, key, shot_dir, shot_frames, shot_interval, log)
         if not ok:
             failures += 1
             consecutive_failures += 1
@@ -591,6 +644,12 @@ def main(argv=None):
     parser.add_argument("--checkpoint-dir", default=None, help="每隔若干步截图存档")
     parser.add_argument("--checkpoint-every", type=int, default=0)
     parser.add_argument("--title", default=None, help="窗口标题子串")
+    parser.add_argument("--assume-lobby", action="store_true",
+                        help="大厅指纹判不出来时仍继续（只告警；确认游戏就在大厅、只是换了活动图时用）")
+    parser.add_argument("--shot-dir", default=None,
+                        help="把每个界面截几帧存到这里（界面改版后批量重建指纹用）")
+    parser.add_argument("--no-verify", action="store_true",
+                        help="巡游拍照模式：不校验界面、按固定节奏点击（配合 --shot-dir 用）")
     args = parser.parse_args(argv)
     if args.mode == "arena":
         if not args.field or not args.zone:
@@ -601,7 +660,8 @@ def main(argv=None):
     run_plan(plan, dry_run=args.dry_run,
              checkpoint_dir=args.checkpoint_dir,
              checkpoint_every=args.checkpoint_every,
-             title=args.title)
+             title=args.title, assume_lobby=args.assume_lobby,
+             shot_dir=args.shot_dir, verify=not args.no_verify)
     return 0
 
 

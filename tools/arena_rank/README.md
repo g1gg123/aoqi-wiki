@@ -140,6 +140,7 @@ python tools/arena_rank/rank_capture.py auto --mode paiwei --ranks 5,9 --out cap
   与每个名次的守阵，并可一键载入试用模拟器敌方；补漏单 `fill-<时间>-<task>.json` 的内容已经并进
   `arena-merged.json`，页面从合并文件读（想单独核对就打开该 JSON 或先 `--dry-run`）。
 - 后台点击/抓包都可能偶尔漏格子：跑完看覆盖报告，缺得少就 `fill_missing.py` 只补那几个名次。
+- **采集批次与原始抓包都保留**：top5 试点、全量和补漏不会按时间互相顶掉，也不会自动删除旧 JSON、`.pcapng` 或 `.etl`。合并视图与补漏按各来源的完整度和名次信息取舍，`top` 取各来源最大值；需要清理旧文件时先人工备份并核对，不运行未经审定的自动清理脚本。
 
 ## 文件
 
@@ -154,8 +155,10 @@ python tools/arena_rank/rank_capture.py auto --mode paiwei --ranks 5,9 --out cap
 | `parse.py` | 从 pcapng 提取排行榜/守阵。排行榜按反汇编出的确切结构解析：竞技场 `16_24_O` 的 `p.z.ext10/ext11_50/ext51_100`（`\|` 分隔 10 字段），排位 `16_6_10` 的 `p.rl`（按页顺序累计名次）；守阵用 `cf/cl` 形状识别兜底 |
 | `win32.py` | 窗口/鼠标/截图底层封装 |
 | `macro.py` / `make_macro.py` / `calibrate.py` | 自定义点击序列、坐标校准（页面改版时用） |
+| `calibrate_states.py` | 状态指纹校准：大厅按常驻图标挑多帧稳定色块，其他界面用截图与反例逐项核验（见「状态校验与容错」） |
+| `rebuild_from_shots.py` | 用巡游截图批量重建指纹：`rank_capture.py auto --no-verify --shot-dir` 拍下的界面图 → 一次写回多个状态 |
 | `probe_window.py` | 窗口结构探测、后台 hover/click 验证、截图差异对比 |
-| `state_probes.json` | 各界面状态的指纹像素（自动生成，状态校验用） |
+| `state_probes.json` | 各界面状态指纹（v2：点带块大小、按常驻区分组；由 `calibrate_states.py` 生成） |
 | `README.md` | 本文件 |
 
 ## 界面与坐标（960×560，实测）
@@ -173,6 +176,10 @@ python tools/arena_rank/rank_capture.py auto --mode paiwei --ranks 5,9 --out cap
 ```
 
 页面改版/换分辨率后，用 `calibrate.py` 重新记录坐标（F8 记录、F9 截图、ESC 结束）。
+
+**大厅指纹**（判断「现在是否在大厅」）不用每周重标：`calibrate_states.py` 只在底部按钮栏、
+左侧功能栏的常驻图标采样，每周更换的活动横幅和地图背景不算数；其他界面仍要按实际截图
+逐项核验，大改版后再重标，见下面「状态校验与容错」。
 
 ## 数据说明
 
@@ -195,8 +202,75 @@ python tools/arena_rank/rank_capture.py auto --mode paiwei --ranks 5,9 --out cap
 
 ## 状态校验与容错
 
-每个点击后都会用界面指纹（`state_probes.json`，每个界面 10 个「多帧稳定像素」）轮询确认界面切到预期状态：
+每个点击后都会用界面指纹（`state_probes.json`）轮询确认界面切到预期状态：
 
+- **只盯按钮图标**：大厅指纹点只取在左侧「每周竞技」图标和底部按钮栏
+  （聊天/邮箱/联盟/排行/好友/地图/人物/精灵/战术/养成/农场）**每个图标中心 17×17 的小框**里。
+  顶部活动横幅（每周换）和**地图场景背景**都不参与判定：
+  - 2026-10-24 18:58 第一次失效：指纹点挑在顶部活动横幅上，换活动后大厅只命中 2/10；
+  - 2026-10-24 22:02 第二次失效：重标时白名单是两大块，挑中了图标之间的草地、广场地面（底栏是半透明
+    浮在场景上的）。人物从「天使圣地」走到「奥奇广场」后命中 0/14；清场逻辑又把大厅当成未知弹窗、
+    去点右上角，结果打开了「圣冕秘阁」活动页。
+  - 现在的大厅指纹：用一个地图场景校准、拿另一个场景检验能 12/12 命中，竞技场主页与「圣冕秘阁」页 0/12。
+- **反例**：校准时可给别的界面截图当反例（`--negative-bmp`），在反例里颜色也对得上的点不要；
+  `rebuild_from_shots.py` 自动把**其他界面的截图都当反例**。大厅以外的界面全画面取点，靠反例剔掉共有部分。
+- **块平均色**：每个点带 `size`，判的是 `size×size` 块的平均色，按钮上的红点、角标、
+  文字变化会被平均掉；`size=1` 时与旧的单像素算法完全一致。多帧校准不限块内对比（图标本身就是高对比），
+  只看跨帧稳定 + 反例区分；单帧没法验证稳定，仍拒绝高对比块。
+- **分区门槛**：点按分区分组，每组都要够票（当前 lobby：左侧 1/1、底部栏 4/11、总计 5/12）。
+  这样竞技场这类子页面即使有底部栏、没有左侧栏，也不会被误判成大厅。
+- **失败时说清楚**：超时会打印「指纹命中 x/y（需要 z）」和分区明细，一眼看出是界面没切过去
+  还是指纹过期；确认就在大厅时用 `--assume-lobby` 继续（后面每一步仍做状态校验，点错会中止清场）。
+- **重标**（大改版后，管理员 PowerShell，先把游戏停在目标界面）：
+
+  ```
+  python tools/arena_rank/calibrate_states.py lobby          # 抓 6 帧，自动挑点并原子写回
+  python tools/arena_rank/calibrate_states.py arena --want 16
+  python tools/arena_rank/calibrate_states.py lobby --dry-run           # 只看候选
+  python tools/arena_rank/calibrate_states.py lobby --from-bmp x.bmp    # 用现成截图应急
+  # 大厅建议给两个以上不同地图场景的截图，再给几张别的界面当反例：
+  python tools/arena_rank/calibrate_states.py lobby --size 8 --from-bmp 场景A.bmp --from-bmp 场景B.bmp --negative-bmp 竞技场.bmp
+  ```
+
+  也可以双击 `calibrate_states_run.cmd`（会自提权、跑完停住），按提示输入状态名。
+
+  状态名 ↔ 游戏界面：
+
+  | 停在哪 | 状态名 |
+  |---|---|
+  | 大厅（主页） | `lobby` |
+  | 竞技场主界面（经典/传奇页签） | `arena` |
+  | 竞技场排行榜面板 | `arena_rank` |
+  | 某战区的详细榜单 | `arena_detail` |
+  | 守阵详情弹窗（点「查看守阵」后） | `arena_defend` |
+  | 「更多排名」页 | `arena_more` |
+  | 排位赛主面板 | `paiwei_main` |
+  | 传说榜列表 | `paiwei_rank` |
+  | 排位守阵弹窗 | `paiwei_defend` |
+  | 误点玩家弹出的「查看他人信息」 | `player_info` |
+
+  低权限进程取窗口像素会被 UIPI 拦（`PrintWindow` 返回 0），所以真机校准必须管理员。
+
+- **界面大面积失效时（多个状态一起过期）：巡游拍照 + 批量重建**，不用一个个页面手动校准：
+
+  ```
+  # 1) 巡游：双击 tools\arena_rank\shot_states_run.cmd（管理员，游戏先停大厅）
+  #    它会走一遍竞技场 top5 + 排位赛 top5，每到一个界面拍 2 张到 tmp\arena-shots
+  #    （--no-verify 只跳过每步状态校验；入口大厅检查仍在，需明确加 --assume-lobby 才绕过）
+  # 2) 批量重建（普通权限即可）：
+  python tools/arena_rank/rebuild_from_shots.py tmp\arena-shots --dry-run
+  python tools/arena_rank/rebuild_from_shots.py tmp\arena-shots
+  # 3) 回大厅跑一次「5 人试点」验证
+  ```
+
+  巡游是「点完固定等 1.8 秒就拍」，界面第一次加载慢时拍到的还是上一个界面，**文件名上的状态不可全信**
+  （2026-10-24 实测近一半排位截图拍错）。所以 `rebuild_from_shots.py` 会：先用现有指纹认每张图，
+  被别的界面唯一认出就改归、本界面指纹认得出同组其他图却不认这张就丢弃；现有指纹仍认得出全部截图的
+  界面不重建（`--force` 强制）；至少要 2 次不同时间拍到同一界面才重建（同一次的两帧会互相「印证」错图）。
+  文件名里的 6 位时间戳（`arena-1-230145.bmp`）会自动去掉。
+
+  `unknown-NN-<状态>.bmp` 是**校验失败步骤**拍的（可能还停在上一页），不参与自动重建；
+  人工看过后可用 `calibrate_states.py <状态> --from-bmp <那张图> --force` 单独处理。
 - 「查看守阵」没反应时自动重试：在按钮内换 6 个偏移点（中心 → 右上 → 上 → 右 → 左 …）。
   实测玩家称号/名片横幅会盖住按钮中部，**按钮右上角通常露在外面**，所以偏移组合重点覆盖右上；
 - 「关闭 / 离开」类按钮重试**不换坐标**（避免点到「离开」「大师攻略」等别的按钮），而是先多等面板动画、再原位重点；
@@ -355,7 +429,8 @@ python tools/arena_rank/mem_merge.py --dir capture/ --out capture/mem-merged.jso
   `16_24_O`/`16_6_10`（名次按点击顺序还原、`rank_source=click_plan`）。要真实榜单请重启游戏
   （全新客户端会话）后再跑；判断方法：`rank-data.json` 的 `commands` 里有没有 `16_24_O`/`16_6_10`。
 - 界面坐标仍可能随热更新变化；关闭类坐标以 `ui.py` 的 2026-10-18 校准值为准，改版后用
-  `calibrate.py`/截图重新校准（状态指纹 `state_probes.json` 也要一起更新）。
+  `calibrate.py`/截图重新校准。**大厅指纹**只用常驻图标，其他界面仍需按实际截图核对；
+  大改版后用 `calibrate_states.py <状态名>` 重标（见「状态校验与容错」）。
 - 全量比试点多两段流程（2026-10-18 已实机验证）：竞技场「更多排名」翻页与排位赛整条链路。
   **排位赛正常**（100/100、0 校验失败）；**竞技场「更多排名」有游戏客户端 bug**：第 2~5 页点
   「查看守阵」永远打开第 1 页同位置玩家（第 6~14 名重复），所以每战区只能稳定拿到前 14 名。

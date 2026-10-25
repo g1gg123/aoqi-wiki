@@ -52,7 +52,7 @@ def build_jobs(only, top_arena, top_paiwei):
     return jobs
 
 
-def run_one(job, out_dir, ports, raw_dir=None):
+def run_one(job, out_dir, ports, raw_dir=None, assume_lobby=False, shot_dir=None):
     """执行一次「抓包 + 扫榜 + 解析」；返回 (pcap, data_json 或 None, failures)。"""
     if job["mode"] == "arena":
         plan = sweep.plan_arena(job["field"], job["zone"], job["top"])
@@ -65,7 +65,8 @@ def run_one(job, out_dir, ports, raw_dir=None):
     print("=" * 70)
     capture.start_capture(etl, ports)
     try:
-        executed, failures = sweep.run_plan(plan, log=print)
+        executed, failures = sweep.run_plan(plan, log=print, assume_lobby=assume_lobby,
+                                            shot_dir=shot_dir)
     finally:
         pcap = capture.stop_capture(etl, pcap)
     print("%s：点击 %d 次，状态校验失败 %d 次，抓包 %s"
@@ -118,6 +119,10 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="只打印各战区计划")
     parser.add_argument("--raw", action="store_true", help="额外导出原始消息（首次实抓调试用）")
     parser.add_argument("--start-delay", type=int, default=5)
+    parser.add_argument("--assume-lobby", action="store_true",
+                        help="大厅指纹判不出来时仍继续（只告警；确认游戏就在大厅、只是换了活动图时用）")
+    parser.add_argument("--shot-dir", default=None,
+                        help="把每个界面截几帧存到这里（界面改版后批量重建指纹用）")
     args = parser.parse_args(argv)
     ports = [int(item) for item in args.ports.split(",") if item.strip()]
     jobs = build_jobs(args.only, args.top_arena, args.top_paiwei)
@@ -157,9 +162,8 @@ def main(argv=None):
     except ui.UiError as exc:
         print(exc)
         return 2
-    ready, _elapsed = ui.wait_for_state(hwnd, "lobby", timeout=3.0)
-    if ready is False:
-        print("当前不在游戏大厅：请先回到大厅（主页）再启动本脚本。")
+    if not ui.require_state(hwnd, "lobby", timeout=3.0, log=print,
+                            assume=args.assume_lobby):
         return 2
     print("共 %d 个任务，游戏窗口正常。点击全部在后台投递（不抢前台），ESC 可中止当前战区。"
           % len(jobs))
@@ -185,7 +189,8 @@ def main(argv=None):
                 input()
             except EOFError:
                 pass
-        pcap, data_json, failures, duplicates = run_one(job, args.out, ports, raw_dir)
+        pcap, data_json, failures, duplicates = run_one(job, args.out, ports, raw_dir,
+                                                         args.assume_lobby, args.shot_dir)
         summary.append({"job": job["name"], "pcap": pcap,
                         "data": data_json, "state_failures": failures,
                         "duplicates": duplicates})

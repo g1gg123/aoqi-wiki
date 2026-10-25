@@ -500,6 +500,11 @@ def decode_pcap(path, ports):
     return messages, warnings, incomplete
 
 
+def is_click_plan_list(rank_list):
+    """这份榜单是不是「没收到排行榜响应、按点击顺序还原」的合成榜单（不是服务器返回的）。"""
+    return bool(((rank_list or {}).get("meta") or {}).get("synthetic_from_plan"))
+
+
 def coverage_summary(result):
     """人读的覆盖情况：每个榜单多少人、抓到多少守阵。"""
     lines = []
@@ -507,11 +512,19 @@ def coverage_summary(result):
         lines.append("%s：榜单消息 %d 条，守阵消息 %d 条"
                      % (name, len(section["rank_lists"]), len(section["defends"])))
         for index, rank_list in enumerate(section["rank_lists"]):
-            defends = [item for item in section["defends"] if item.get("context") == index]
             entry_ranks = [entry.get("rank") for entry in rank_list["entries"] if entry.get("rank") is not None]
             range_text = ""
             if entry_ranks:
                 range_text = "名次 %d–%d" % (min(entry_ranks), max(entry_ranks))
+            if is_click_plan_list(rank_list):
+                # 合成榜单的守阵没有 context，按 rank_source 数（否则永远显示「抓到守阵 0 条」）
+                defends = [item for item in section["defends"]
+                           if item.get("rank_source") == "click_plan"]
+                lines.append("  #%d %s：榜单 %d 人%s，按点击顺序还原名次的守阵 %d 条"
+                             % (index, rank_list["cmd"], len(rank_list["entries"]),
+                                "（%s）" % range_text if range_text else "", len(defends)))
+                continue
+            defends = [item for item in section["defends"] if item.get("context") == index]
             lines.append("  #%d %s：榜单 %d 人%s，抓到守阵 %d 条"
                          % (index, rank_list["cmd"], len(rank_list["entries"]),
                             "（%s）" % range_text if range_text else "", len(defends)))
@@ -520,9 +533,34 @@ def coverage_summary(result):
     lines.append("合计：竞技场榜单 %d 人、守阵 %d 条；排位赛榜单 %d 人、守阵 %d 条"
                  % (arena_entries, len(result["arena"]["defends"]),
                     qc_entries, len(result["qc"]["defends"])))
-    if not result["arena"]["rank_lists"] and not result["qc"]["rank_lists"]:
-        lines.append("（没有收到排行榜响应：请确认点开过「详细榜单」/「查看排行榜」）")
+    real_lists = [item for name in ("arena", "qc") for item in result[name]["rank_lists"]
+                  if not is_click_plan_list(item)]
+    if not real_lists:
+        if result["arena"]["rank_lists"] or result["qc"]["rank_lists"]:
+            lines.append("（没有收到排行榜响应：上面的榜单是按点击顺序还原的；"
+                         "重启游戏后再跑可拿到真实榜单）")
+        else:
+            lines.append("（没有收到排行榜响应：请确认点开过「详细榜单」/「查看排行榜」）")
     return "\n".join(lines)
+
+
+def _response_check(lists, what, unit):
+    """「收到排行榜响应」核对：只算服务器真的返回的榜单，点击顺序还原的不算。"""
+    real = [item for item in lists if not is_click_plan_list(item)]
+    planned = sum(len(item["entries"]) for item in lists if is_click_plan_list(item))
+    entries = sum(len(item["entries"]) for item in real)
+    if real:
+        return True, "收到%s响应（%d %s，共 %d 人）" % (what, len(real), unit, entries)
+    if planned:
+        return False, ("没有收到%s响应（名次按点击顺序还原 %d 人；"
+                       "客户端缓存时不会再请求，重启游戏后再跑可拿到真实榜单）" % (what, planned))
+    return False, "没有收到%s响应" % what
+
+
+def _planned_note(lists):
+    """榜单人数里有多少是按点击顺序还原的（人数核对的说明里注明，免得当成真实榜单）。"""
+    planned = sum(len(item["entries"]) for item in lists if is_click_plan_list(item))
+    return "，其中 %d 人按点击顺序还原" % planned if planned else ""
 
 
 def validate_expected(result, arena_top=None, qc_top=None, require_rank_list=True):
@@ -536,22 +574,23 @@ def validate_expected(result, arena_top=None, qc_top=None, require_rank_list=Tru
         arena_lists = result["arena"]["rank_lists"]
         entries = sum(len(item["entries"]) for item in arena_lists)
         defends = len(result["arena"]["defends"])
-        label = "收到竞技场排行榜响应（%d 条消息，共 %d 人）" % (len(arena_lists), entries)
-        checks.append((bool(arena_lists) if require_rank_list else True, label))
+        response_ok, label = _response_check(arena_lists, "竞技场排行榜", "条消息")
+        checks.append((response_ok if require_rank_list else True, label))
         if require_rank_list:
             checks.append((entries >= int(arena_top),
-                           "竞技场榜单人数 ≥ 目标 %d（实际 %d）" % (int(arena_top), entries)))
+                           "竞技场榜单人数 ≥ 目标 %d（实际 %d%s）"
+                           % (int(arena_top), entries, _planned_note(arena_lists))))
         checks.append((defends >= int(arena_top),
                        "竞技场守阵条数 ≥ 目标 %d（实际 %d）" % (int(arena_top), defends)))
     if qc_top:
         entries = sum(len(item["entries"]) for item in result["qc"]["rank_lists"])
         defends = len(result["qc"]["defends"])
-        label = ("收到排位赛传说榜响应（%d 页，共 %d 人）"
-                 % (len(result["qc"]["rank_lists"]), entries))
-        checks.append((bool(result["qc"]["rank_lists"]) if require_rank_list else True, label))
+        response_ok, label = _response_check(result["qc"]["rank_lists"], "排位赛传说榜", "页")
+        checks.append((response_ok if require_rank_list else True, label))
         if require_rank_list:
             checks.append((entries >= int(qc_top),
-                           "排位赛榜单人数 ≥ 目标 %d（实际 %d）" % (int(qc_top), entries)))
+                           "排位赛榜单人数 ≥ 目标 %d（实际 %d%s）"
+                           % (int(qc_top), entries, _planned_note(result["qc"]["rank_lists"]))))
         checks.append((defends >= int(qc_top),
                        "排位赛守阵条数 ≥ 目标 %d（实际 %d）" % (int(qc_top), defends)))
     return checks

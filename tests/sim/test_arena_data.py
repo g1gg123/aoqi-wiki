@@ -527,3 +527,35 @@ def test_detail_element_skill_parsing():
     assert arena.element_skill_id("") is None
     assert arena.element_skill_id(None) is None
     assert arena.element_skill_id("坏格式") is None
+
+
+# ---------------------------------------------------------------- 多批次保留与数据安全
+
+CLASSIC1 = {"name": "竞技场-经典-战区1", "mode": "arena", "field": "classic", "zone": 1, "top": 5}
+
+
+def _batch_dir(tmp_path, files, pcaps=()):
+    directory = os.path.join(str(tmp_path), "capture")
+    for name, data in files.items():
+        write_json(os.path.join(directory, name), data)
+    for name in pcaps:
+        with open(os.path.join(directory, name), "wb") as stream:
+            stream.write(b"pcap")
+    return directory
+
+
+def test_new_top5_batch_does_not_supersede_or_delete_older_capture(tmp_path):
+    """top5 试点不能把旧 top50 从合并视图和磁盘上顶掉。"""
+    directory = _batch_dir(tmp_path, {
+        "roster-20261018-105327-rank-data.json": arena_rank_data(
+            job=dict(CLASSIC1, top=50), defends=[defend("旧", 1, rank=1)]),
+        "roster-20261024-234116-rank-data.json": arena_rank_data(
+            job=CLASSIC1, defends=[defend("新", 2, rank=1)]),
+    }, pcaps=("roster-20261018-105327.pcapng", "roster-20261018-105327.etl"))
+    task = {item["key"]: item for item in arena.load(directory)["tasks"]}["classic-zone1"]
+    assert sorted(item["name"] for item in task["defends"]) == ["新", "旧"]
+    assert task["top"] == 50
+    for keep in ("roster-20261018-105327-rank-data.json",
+                 "roster-20261018-105327.pcapng", "roster-20261018-105327.etl",
+                 "roster-20261024-234116-rank-data.json"):
+        assert os.path.isfile(os.path.join(directory, keep)), keep

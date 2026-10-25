@@ -358,7 +358,10 @@ def do_auto(args):
         print("%d 秒后开始……（ESC 取消）" % index)
         time.sleep(1)
     try:
-        executed, failures = sweep.run_plan(plan, log=print)
+        executed, failures = sweep.run_plan(
+            plan, log=print, assume_lobby=getattr(args, "assume_lobby", False),
+            shot_dir=getattr(args, "shot_dir", None),
+            verify=not getattr(args, "no_verify", False))
     finally:
         pcap = capture.stop_capture(etl, pcap)
     # ESC/连续失败中止时可能停在子页面：停抓包后尽力清场回大厅（不影响已抓数据）
@@ -425,6 +428,12 @@ def main(argv=None):
     auto.add_argument("--dry-run", action="store_true", help="只打印点击步骤，不抓包不点击")
     auto.add_argument("--start-delay", type=int, default=5)
     auto.add_argument("--no-prompt", action="store_true", help="不等待回车，倒计时后自动开始（提权/无人值守用）")
+    auto.add_argument("--assume-lobby", action="store_true",
+                      help="大厅指纹判不出来时仍继续（只告警；确认游戏就在大厅、只是换了活动图时用）")
+    auto.add_argument("--shot-dir", default=None,
+                      help="把每个界面截几帧存到这里（界面改版后批量重建指纹用）")
+    auto.add_argument("--no-verify", action="store_true",
+                      help="巡游拍照模式：不校验界面、按固定节奏点击（配合 --shot-dir 用）")
     auto.add_argument("--raw-dir", default=None, help="把抓到的原始消息导出到该目录（首次实抓适配字段用）")
     macro_cmd = sub.add_parser("sweep", help="抓包 + 执行自定义点击序列宏 + 解析")
     macro_cmd.add_argument("--macro", required=True, help="点击序列 JSON（macro.py 格式）")

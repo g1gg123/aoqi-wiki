@@ -657,7 +657,8 @@ def test_sweep_all_run_one_writes_source_and_job(tmp_path, monkeypatch):
     monkeypatch.setattr(sweep_all.capture, "default_paths", lambda out_dir: (etl, pcap))
     monkeypatch.setattr(sweep_all.capture, "start_capture", lambda etl_path, ports: etl_path)
     monkeypatch.setattr(sweep_all.capture, "stop_capture", fake_stop)
-    monkeypatch.setattr(sweep_all.sweep, "run_plan", lambda plan, log=print: (1, 0))
+    monkeypatch.setattr(sweep_all.sweep, "run_plan",
+                        lambda plan, log=print, **kwargs: (1, 0))
     monkeypatch.setattr(sweep_all.parse, "decode_pcap",
                         lambda path, ports: (_arena_rank_messages(), [], False))
 
@@ -771,6 +772,22 @@ def test_fill_missing_scan_guesses_task_from_filename(tmp_path):
     assert found["mem-paiwei-top8-rank-data.json"] == ["paiwei"]
     assert "mystery-rank-data.json" not in found
     assert any("mystery-rank-data.json" in line and "猜不出" in line for line in warnings)
+
+
+def test_fill_missing_scan_keeps_top5_and_older_full_batches(tmp_path):
+    """top5 试点与旧 top50 都要留给补漏合并，不能按时间顶掉。"""
+    from arena_rank import fill_missing
+
+    data_dir = str(tmp_path)
+    _write_json(os.path.join(data_dir, "roster-20261018-105327-rank-data.json"),
+                _rank_data({"mode": "arena", "field": "classic", "zone": 1, "top": 50},
+                           arena_defends=[{"name": "旧", "rank": 1}]))
+    _write_json(os.path.join(data_dir, "roster-20261024-234116-rank-data.json"),
+                _rank_data({"mode": "arena", "field": "classic", "zone": 1, "top": 5},
+                           arena_defends=[{"name": "新", "rank": 1}]))
+    sources, _warnings = fill_missing.scan(data_dir)
+    assert {source["path"] for source in sources} == {
+        "roster-20261018-105327-rank-data.json", "roster-20261024-234116-rank-data.json"}
 
 
 def test_fill_missing_merge_priority_and_rank_recovery():
@@ -1113,6 +1130,39 @@ def test_parse_and_report_applies_click_plan_when_no_rank_list(tmp_path, monkeyp
     assert data["job"]["zone"] == 1
 
 
+def test_validate_expected_does_not_count_click_plan_list_as_response():
+    """2026-10-24 试点：没收到 16_24_O、名次按点击顺序还原，核对不能再报「收到排行榜响应」通过。"""
+    from arena_rank import parse, rank_capture
+
+    result = {"job": {"mode": "arena", "field": "classic", "zone": 1, "top": 2},
+              "warnings": [],
+              "arena": {"rank_lists": [], "defends": [
+                  {"order": 1, "cmd": "16_24_F", "name": "u1", "rank": None},
+                  {"order": 2, "cmd": "16_24_F", "name": "u2", "rank": None}]},
+              "qc": {"rank_lists": [], "defends": []}}
+    rank_capture.apply_click_plan_ranks(result, "arena")
+    checks = parse.validate_expected(result, arena_top=2)
+    response_ok, response_text = checks[0]
+    assert response_ok is False
+    assert "没有收到竞技场排行榜响应" in response_text
+    assert "点击顺序还原 2 人" in response_text
+    # 人数核对注明是还原的；守阵本身是全的：条数核对照常通过
+    assert "其中 2 人按点击顺序还原" in checks[1][1]
+    assert checks[-1][0] is True
+
+    summary = parse.coverage_summary(result)
+    assert "抓到守阵 0 条" not in summary
+    assert "按点击顺序还原名次的守阵 2 条" in summary
+    assert "没有收到排行榜响应" in summary
+
+    qc = {"job": {"mode": "paiwei", "top": 1}, "warnings": [],
+          "arena": {"rank_lists": [], "defends": []},
+          "qc": {"rank_lists": [], "defends": [{"name": "q1", "rank": None}]}}
+    rank_capture.apply_click_plan_ranks(qc, "paiwei")
+    ok, text = parse.validate_expected(qc, qc_top=1)[0]
+    assert ok is False and "没有收到排位赛传说榜响应" in text
+
+
 def test_arena_close_coordinates_calibrated():
     """2026-10-18 实机校准的关闭/离开坐标（防止回退成打不到的 879,69 旧值）。"""
     from arena_rank import sweep, ui
@@ -1195,6 +1245,102 @@ def test_run_plan_does_not_abort_on_occasional_failure(monkeypatch):
                                         max_consecutive_failures=2)
     assert executed == 6 and failures == 3
     assert calls["recover"] == 0
+
+
+def test_run_plan_saves_one_shot_set_per_state(monkeypatch, tmp_path):
+    """--shot-dir：每个界面只存档一次（多帧），给「界面改版后批量重建指纹」用。"""
+    from arena_rank import sweep, ui
+
+    _patch_run_plan_env(monkeypatch, click_ok=True)
+    saved = []
+    monkeypatch.setattr(
+        ui, "save_current",
+        lambda hwnd, state, directory=None: saved.append((state, directory))
+        or "%s/%s.bmp" % (directory, state))
+
+    plan = _fake_plan(4)
+    plan[0]["expect"] = "arena"
+    plan[1]["expect"] = "arena"                 # 同状态第二次出现：不再重复拍
+    plan[2]["expect"] = "arena_rank"
+    plan[3]["expect"] = "arena_detail"
+    sweep.run_plan(plan, log=lambda *a: None, shot_dir=str(tmp_path), shot_frames=2)
+
+    assert [item[0] for item in saved] == [
+        "arena", "arena-1", "arena_rank", "arena_rank-1", "arena_detail", "arena_detail-1"]
+    assert all(item[1] == str(tmp_path) for item in saved)
+
+
+def test_run_plan_no_verify_clicks_and_shoots_without_state_checks(monkeypatch, tmp_path):
+    """--no-verify（巡游拍照）：不校验界面，按固定节奏点击 + 拍图，用于批量重建指纹。"""
+    from arena_rank import sweep, ui
+
+    calls = _patch_run_plan_env(monkeypatch, click_ok=False)
+    saved = []
+    sleeps = []
+    monkeypatch.setattr(ui, "save_current",
+                        lambda hwnd, state, directory=None: saved.append(state) or "x")
+    monkeypatch.setattr(ui, "sleep", lambda seconds, log=None, abort_check=True:
+                        sleeps.append(seconds) or True)
+
+    executed, failures = sweep.run_plan(_fake_plan(2), log=lambda *a: None,
+                                        shot_dir=str(tmp_path), verify=False)
+    assert (executed, failures) == (2, 0)       # 不校验 → 不会因为假界面失败
+    assert calls["clicks"] == 2
+    assert saved == ["arena", "arena-1"]        # 同状态只拍一组
+    assert sleeps                                 # 每步都有固定等待
+
+
+def test_run_plan_shots_for_steps_without_expect(monkeypatch, tmp_path):
+    """没有预期界面的步骤（比如「打开菜单」）用 step-NN 命名，别污染成状态名。"""
+    from arena_rank import sweep, ui
+
+    _patch_run_plan_env(monkeypatch, click_ok=True)
+    saved = []
+    monkeypatch.setattr(ui, "save_current",
+                        lambda hwnd, state, directory=None: saved.append(state) or "x")
+    plan = _fake_plan(1)
+    plan[0].pop("expect")
+    sweep.run_plan(plan, log=lambda *a: None, shot_dir=str(tmp_path))
+    assert saved == ["step-01", "step-01-1"]
+
+
+def test_run_plan_names_failed_step_shots_as_unknown(monkeypatch, tmp_path):
+    """校验失败的步骤也可能拍到目标界面，但不能冒充好样本：文件名带 unknown-步骤号。"""
+    from arena_rank import sweep, ui
+
+    _patch_run_plan_env(monkeypatch, click_ok=False)
+    saved = []
+    monkeypatch.setattr(ui, "save_current",
+                        lambda hwnd, state, directory=None: saved.append(state) or "x")
+    sweep.run_plan(_fake_plan(1), log=lambda *a: None, shot_dir=str(tmp_path))
+    assert saved == ["unknown-01-arena", "unknown-01-arena-1"]
+
+
+def test_run_plan_without_shot_dir_takes_no_screenshots(monkeypatch):
+    from arena_rank import sweep, ui
+
+    _patch_run_plan_env(monkeypatch, click_ok=True)
+    saved = []
+    monkeypatch.setattr(
+        ui, "save_current",
+        lambda hwnd, state, directory=None: saved.append(state) or None)
+    sweep.run_plan(_fake_plan(2), log=lambda *a: None)
+    assert saved == []
+
+
+def test_run_plan_survives_screenshot_failure(monkeypatch, tmp_path):
+    """截图失败只记日志，不影响点击流程。"""
+    from arena_rank import sweep, ui
+
+    calls = _patch_run_plan_env(monkeypatch, click_ok=True)
+
+    def boom(hwnd, state, directory=None):
+        raise OSError("磁盘满了")
+
+    monkeypatch.setattr(ui, "save_current", boom)
+    executed, failures = sweep.run_plan(_fake_plan(2), log=lambda *a: None,
+                                        shot_dir=str(tmp_path))
+    assert executed == 2 and failures == 0
 
 
 def test_run_plan_esc_aborts_and_recovers(monkeypatch):
@@ -1320,6 +1466,489 @@ def test_plan_for_empty_when_all_arena_ranks_blocked():
     assert fill_missing.plan_for(_arena_gap([15, 20, 50])) == []
     plan = fill_missing.plan_for(_arena_gap([2, 15]))
     assert plan and fill_missing.click_count(_arena_gap([2, 15])) > 0
+
+
+# ---------------------------------------------------------------- 界面指纹 v2（抗活动换图）
+# 2026-10-24：大厅指纹点原来全落在顶部活动横幅上，活动一换就判不出大厅。
+# 改成「常驻区 + 块平均色 + 分层门槛」，旧格式仍按原规则解读。
+
+def _probe_pixels(width, height, color=(0, 0, 0), patches=None):
+    """造一张纯色 BGRA 自上而下图；patches 给 {(x, y): (r, g, b)} 改单个像素。"""
+    bits = bytearray(bytes((color[2], color[1], color[0], 255)) * (width * height))
+    for point, value in (patches or {}).items():
+        x, y = point
+        index = (y * width + x) * 4
+        bits[index] = value[2]
+        bits[index + 1] = value[1]
+        bits[index + 2] = value[0]
+        bits[index + 3] = 255
+    return width, height, bytes(bits)
+
+
+def _probe_checkerboard(width, height, cell, first, second):
+    """造棋盘格：相邻 cell×cell 方块交替两色（模拟文字/图标边缘的高对比块）。"""
+    bits = bytearray(width * height * 4)
+    for y in range(height):
+        for x in range(width):
+            value = first if ((x // cell) + (y // cell)) % 2 == 0 else second
+            index = (y * width + x) * 4
+            bits[index] = value[2]
+            bits[index + 1] = value[1]
+            bits[index + 2] = value[0]
+            bits[index + 3] = 255
+    return width, height, bytes(bits)
+
+
+def test_parse_state_probes_v2():
+    from arena_rank import ui
+
+    raw = {"version": 2, "offset": [8, 31], "states": {
+        "lobby": {"required": 5, "points": [[10, 20, [1, 2, 3], 22, 12],
+                                            [30, 40, [4, 5, 6]]]}}}
+    specs, flat = ui.parse_state_probes(raw)
+    assert specs["lobby"]["required"] == 5
+    # 省略的容差/size 回落到 36 / 1（size=1 与旧的单像素算法一致）
+    assert specs["lobby"]["points"] == [(10, 20, (1, 2, 3), 22, 12),
+                                        (30, 40, (4, 5, 6), 36, 1)]
+    assert flat["lobby"] == specs["lobby"]["points"]
+
+
+def test_parse_state_probes_legacy_keeps_old_rules():
+    from arena_rank import ui
+
+    raw = {"arena": [[1, 2, [10, 20, 30], 30], [3, 4, [40, 50, 60], 30]]}
+    specs, flat = ui.parse_state_probes(raw)
+    assert specs["arena"]["required"] == 2          # 旧行为 min(4, 点数)
+    assert specs["arena"]["points"] == [(1, 2, (10, 20, 30), 30, 1),
+                                        (3, 4, (40, 50, 60), 30, 1)]
+    assert flat["arena"] == specs["arena"]["points"]
+
+
+def test_parse_state_probes_ignores_broken_entries():
+    from arena_rank import ui
+
+    raw = {"version": 2, "states": {"lobby": {"points": [[1, 2], "坏点", [3, 4, [5, 6, 7]]]}}}
+    specs, flat = ui.parse_state_probes(raw)
+    assert specs["lobby"]["points"] == [(3, 4, (5, 6, 7), 36, 1)]
+    assert flat["lobby"] == specs["lobby"]["points"]
+
+
+def test_block_color_single_pixel_and_average():
+    from arena_rank import ui
+
+    pixels = _probe_pixels(8, 8, (10, 20, 30), {(0, 0): (200, 100, 50)})
+    assert ui.block_color(pixels, 0, 0, 1, (0, 0)) == (200, 100, 50)
+    assert ui.block_color(pixels, 4, 4, 2, (0, 0)) == (10, 20, 30)
+    # (1,1) 的 2×2 块覆盖了那个亮点：平均色把角标/文字这类局部变化摊平
+    assert ui.block_color(pixels, 1, 1, 2, (0, 0)) == (57, 40, 35)
+    assert ui.block_color(pixels, 0, 0, 4, (0, 0)) is None      # 半个块出界
+    assert ui.block_color(pixels, 9, 9, 1, (0, 0)) is None
+
+
+def test_match_state_uses_block_average(monkeypatch):
+    from arena_rank import ui
+
+    original = ui.STATE_SPECS
+    ui.STATE_SPECS = {"probe_test": {"required": 1,
+                                    "points": [(4, 4, (10, 20, 30), 10, 2)]}}
+    try:
+        same = _probe_pixels(16, 16, (10, 20, 30), {(0, 0): (255, 255, 255)})
+        assert ui.match_state(None, "probe_test", pixels=same, offset=(0, 0)) is True
+        other = _probe_pixels(16, 16, (200, 0, 0))
+        assert ui.match_state(None, "probe_test", pixels=other, offset=(0, 0)) is False
+        assert ui.match_state(None, "probe_missing", pixels=same, offset=(0, 0)) is None
+    finally:
+        ui.STATE_SPECS = original
+
+
+def test_match_state_skips_out_of_bounds_points():
+    from arena_rank import ui
+
+    original = ui.STATE_SPECS
+    # 一个越界点（不计入总数）+ 一个命中点 → 1/1 命中
+    ui.STATE_SPECS = {"probe_test": {"required": 2,
+                                    "points": [(100, 100, (1, 2, 3), 4, 8),
+                                               (4, 4, (10, 20, 30), 10, 2)]}}
+    try:
+        pixels = _probe_pixels(16, 16, (10, 20, 30))
+        assert ui.probe_state(None, "probe_test", pixels=pixels, offset=(0, 0)) == (1, 1, 2)
+        # 门槛 2 > 有效点 1 → 不通过（与原实现 min(required, len) 的边界一致）
+        assert ui.match_state(None, "probe_test", pixels=pixels, offset=(0, 0)) is False
+        assert ui.match_state(None, "probe_test", pixels=pixels, offset=(0, 0),
+                              required=1) is True
+    finally:
+        ui.STATE_SPECS = original
+
+
+def test_match_state_fails_when_every_group_is_out_of_bounds():
+    from arena_rank import ui
+
+    original = ui.STATE_SPECS
+    ui.STATE_SPECS = {"probe_test": {
+        "required": 1,
+        "points": [(100, 100, (1, 2, 3), 4, 8), (200, 200, (1, 2, 3), 4, 8)],
+        "groups": [(1, 1), (1, 1)]}}
+    try:
+        pixels = _probe_pixels(16, 16, (10, 20, 30))
+        assert ui.probe_state(None, "probe_test", pixels=pixels, offset=(0, 0)) == (0, 0, 1)
+        assert ui.match_state(None, "probe_test", pixels=pixels, offset=(0, 0)) is False
+    finally:
+        ui.STATE_SPECS = original
+
+
+def test_probe_state_reports_zero_without_probe():
+    from arena_rank import ui
+
+    assert ui.probe_state(None, "probe_missing", pixels=(1, 1, b"\0\0\0\0")) == (0, 0, 0)
+
+
+def test_require_state_assume_lobby_continues(monkeypatch):
+    from arena_rank import ui
+
+    logs = []
+    monkeypatch.setattr(ui, "wait_for_state", lambda *args, **kwargs: (False, 3.0))
+    monkeypatch.setattr(ui, "probe_state", lambda *args, **kwargs: (2, 10, 6))
+    monkeypatch.setattr(ui, "save_current", lambda *args, **kwargs: None)
+
+    assert ui.require_state(1, "lobby", log=logs.append, assume=False) is False
+    assert any("2/10" in line for line in logs), logs
+    assert ui.require_state(1, "lobby", log=logs.append, assume=True) is True
+
+
+def test_calibrate_block_stats_preserves_spread_for_decreasing_colors():
+    from arena_rank import calibrate_states
+
+    bits = bytearray(12 * 12 * 4)
+    bits[2] = 120       # 第一个像素的红色最大；旧实现只更新 min，没更新 max
+    bits[6] = 119       # 第二个继续递减，随后全部为 0
+    _average, spread = calibrate_states.block_stats((12, 12, bytes(bits)), 6, 6, 12)
+    assert spread == 120
+
+
+def test_calibrate_pick_points_only_in_safe_regions():
+    from arena_rank import calibrate_states
+
+    frames = [_probe_pixels(960, 560, (30, 40, 50)),
+              _probe_pixels(960, 560, (30, 40, 50))]
+    points = calibrate_states.pick_points(frames, want=8, size=12, offset=(0, 0))
+    assert 0 < len(points) <= 8
+    for x, y, color, tolerance, size in points:
+        assert calibrate_states.in_safe_region(x, y), (x, y)
+        assert tuple(color) == (30, 40, 50)
+        assert size == 12
+
+
+def test_calibrate_pick_points_drops_unstable_frames():
+    from arena_rank import calibrate_states
+
+    frames = [_probe_pixels(960, 560, (0, 0, 0)),
+              _probe_pixels(960, 560, (255, 255, 255))]
+    assert calibrate_states.pick_points(frames, want=8, size=12, offset=(0, 0)) == []
+
+
+def test_calibrate_pick_points_skips_high_contrast_blocks(monkeypatch):
+    from arena_rank import calibrate_states
+
+    monkeypatch.setattr(calibrate_states, "SAFE_REGIONS", ((0, 0, 64, 64),))
+    checker = _probe_checkerboard(64, 64, 6, (0, 0, 0), (255, 255, 255))
+    assert calibrate_states.pick_points([checker], want=4, size=12, offset=(0, 0)) == []
+
+
+def test_calibrate_required_for_points():
+    from arena_rank import calibrate_states
+
+    assert calibrate_states.required_for(0) == 0
+    assert calibrate_states.required_for(3) == 3
+    assert calibrate_states.required_for(10) == 5
+    assert calibrate_states.required_for(14) == 6
+
+
+def test_merge_state_points_upgrades_legacy_file():
+    from arena_rank import calibrate_states
+
+    raw = {"arena": [[1, 2, [10, 20, 30], 30]]}
+    merged = calibrate_states.merge_state_points(
+        raw, "lobby", [[10, 520, [1, 2, 3], 22, 12]], required=1)
+    assert merged["version"] == 2
+    assert merged["states"]["lobby"] == {"required": 1,
+                                         "points": [[10, 520, [1, 2, 3], 22, 12]]}
+    assert merged["states"]["arena"]["required"] == 1
+    assert merged["states"]["arena"]["points"] == [[1, 2, [10, 20, 30], 30, 1]]
+
+
+def test_parse_state_probes_groups():
+    from arena_rank import ui
+
+    raw = {"version": 2, "states": {"lobby": {
+        "required": 3,
+        "points": [[1, 1, [1, 1, 1], 10, 1], [2, 2, [2, 2, 2], 10, 1],
+                   [3, 3, [3, 3, 3], 10, 1]],
+        "groups": [{"required": 1, "count": 1}, {"required": 2, "count": 2}]}}}
+    specs, _flat = ui.parse_state_probes(raw)
+    assert specs["lobby"]["groups"] == [(1, 1), (2, 2)]
+    assert specs["lobby"]["required"] == 3
+    # 没有 groups 的旧 v2 内容：整体当一组
+    raw["states"]["lobby"].pop("groups")
+    specs, _flat = ui.parse_state_probes(raw)
+    assert specs["lobby"]["groups"] == [(3, 3)]
+
+
+def test_match_state_requires_every_group():
+    from arena_rank import ui
+
+    original = ui.STATE_SPECS
+    # 两组：左侧区一个点、底部区一个点。竞技场页面若只有底部栏，必须判不出大厅。
+    ui.STATE_SPECS = {"probe_test": {
+        "required": 2,
+        "points": [(4, 4, (10, 20, 30), 10, 2), (18, 18, (200, 0, 0), 10, 1)],
+        "groups": [(1, 1), (1, 1)]}}
+    try:
+        only_first = _probe_pixels(20, 20, (10, 20, 30))
+        assert ui.probe_state(None, "probe_test", pixels=only_first, offset=(0, 0))[0] == 1
+        assert ui.match_state(None, "probe_test", pixels=only_first, offset=(0, 0)) is False
+        both = _probe_pixels(20, 20, (10, 20, 30), {(18, 18): (200, 0, 0)})
+        assert ui.match_state(None, "probe_test", pixels=both, offset=(0, 0)) is True
+    finally:
+        ui.STATE_SPECS = original
+
+
+def test_calibrate_region_groups():
+    from arena_rank import calibrate_states
+
+    # 2026-10-24 第二次失效之后：大厅只在图标中心的小框里取点，按「左侧栏 / 底部栏」两区分组。
+    # 左侧「每周竞技」1 个点、底部栏 3 个点（落在不同图标框里也算同一区）。
+    points = [[38, 212, [1, 2, 3], 30, 8], [156, 528, [1, 2, 3], 30, 8],
+              [272, 524, [1, 2, 3], 30, 8], [810, 524, [1, 2, 3], 30, 8]]
+    assert calibrate_states.region_groups(points) == [
+        {"required": 1, "count": 1}, {"required": 1, "count": 3}]
+    assert calibrate_states.region_groups([]) == []
+    # 旧白名单里的场景背景位置（草地、左侧栏空隙）不再算常驻区
+    assert not calibrate_states.in_safe_region(216, 480)
+    assert not calibrate_states.in_safe_region(48, 360)
+
+
+def test_calibrate_regions_for_state():
+    from arena_rank import calibrate_states
+
+    assert calibrate_states.regions_for("lobby") == calibrate_states.LOBBY_REGIONS
+    assert calibrate_states.regions_for(" lobby" + chr(13)) == calibrate_states.LOBBY_REGIONS
+    assert calibrate_states.regions_for("arena_detail") == calibrate_states.FULL_REGIONS
+    assert calibrate_states.zones_for("lobby") == calibrate_states.LOBBY_ZONES
+    assert calibrate_states.zones_for("arena") == (calibrate_states.FULL_REGIONS,)
+    # 大厅每个取点框都在图标上：小框，不是大片区域
+    for left, top, right, bottom in calibrate_states.LOBBY_REGIONS:
+        assert right - left <= 20 and bottom - top <= 20
+
+
+def test_calibrate_pick_points_rejects_negative_matches():
+    from arena_rank import calibrate_states
+
+    regions = ((0, 0, 40, 20), (40, 0, 80, 20))
+    # 目标界面两块都是同一色；反例界面左块同色（两个界面共有）、右块不同 → 只能挑右块
+    target = _probe_pixels(80, 20, (100, 100, 100))
+    negative = bytearray(_probe_pixels(80, 20, (100, 100, 100))[2])
+    for y in range(20):
+        for x in range(40, 80):
+            index = (y * 80 + x) * 4
+            negative[index:index + 3] = bytes((0, 0, 0))
+    negative = (80, 20, bytes(negative))
+    points = calibrate_states.pick_points([target, target], want=8, size=8,
+                                          offset=(0, 0), regions=regions, min_gap=8)
+    assert any(x < 40 for x, *_rest in points)
+    points = calibrate_states.pick_points([target, target], want=8, size=8,
+                                          offset=(0, 0), regions=regions, min_gap=8,
+                                          negatives=[negative])
+    assert points and all(x >= 40 for x, *_rest in points)
+
+
+def test_calibrate_pick_points_multi_frame_allows_high_contrast_icons():
+    from arena_rank import calibrate_states
+
+    # 图标本身对比高：单帧没法验证稳定，仍按旧上限拒绝；多帧稳定就可以用
+    checker = _probe_checkerboard(64, 64, 4, (0, 0, 0), (255, 255, 255))
+    regions = ((0, 0, 64, 64),)
+    assert calibrate_states.pick_points([checker], want=4, size=8, offset=(0, 0),
+                                        regions=regions) == []
+    assert calibrate_states.pick_points([checker, checker], want=4, size=8,
+                                        offset=(0, 0), regions=regions)
+
+
+def test_lobby_probes_ignore_scene_background():
+    from arena_rank import ui
+
+    # 当前指纹文件里的大厅点：只要图标框里的颜色对，背景整片换掉（换地图）仍判大厅；
+    # 图标框里颜色全不对（竞技场之类整屏 UI）就判不出。
+    spec = ui.STATE_SPECS["lobby"]
+    offset = (8, 31)
+    patches = {}
+    for x, y, color, _tolerance, size in spec["points"]:
+        half = size // 2
+        for dy in range(-half, size - half):
+            for dx in range(-half, size - half):
+                patches[(x + offset[0] + dx, y + offset[1] + dy)] = color
+    for background in ((0, 0, 0), (255, 255, 255), (90, 160, 60)):
+        scene = _probe_pixels(976, 599, background, patches)
+        assert ui.match_state(None, "lobby", pixels=scene, offset=offset) is True
+    plain = _probe_pixels(976, 599, (1, 2, 3))
+    assert ui.match_state(None, "lobby", pixels=plain, offset=offset) is False
+
+
+def test_rebuild_states_in_groups_frames(tmp_path):
+    from arena_rank import rebuild_from_shots
+
+    for name in ("lobby.bmp", "lobby-1.bmp", "arena.bmp",
+                 "unknown-05-arena_detail.bmp", "readme.txt"):
+        (tmp_path / name).write_bytes(b"BM")
+    groups = rebuild_from_shots.states_in(str(tmp_path))
+    assert set(groups) == {"lobby", "arena"}
+    # 同状态多帧按文件名排序（lobby-1.bmp 在 lobby.bmp 前），校验失败的 unknown 不参与
+    assert [os.path.basename(path) for path in groups["lobby"]] == [
+        "lobby-1.bmp", "lobby.bmp"]
+    assert [os.path.basename(path) for path in groups["arena"]] == ["arena.bmp"]
+
+
+def test_rebuild_states_in_strips_timestamp(tmp_path):
+    from arena_rank import rebuild_from_shots
+
+    # ui.save_current 存的文件名带 6 位时间戳：arena-230145.bmp / arena-1-230145.bmp
+    # （2026-10-24 没去掉时间戳，arena-1 被当成另一个界面、同界面第 2 帧成了反例）
+    for name in ("arena-230145.bmp", "arena-1-230145.bmp", "arena_defend-230435.bmp",
+                 "step-01-230141.bmp", "step-01-1-230141.bmp"):
+        (tmp_path / name).write_bytes(b"BM")
+    groups = rebuild_from_shots.states_in(str(tmp_path))
+    assert set(groups) == {"arena", "arena_defend", "step-01"}
+    assert len(groups["arena"]) == 2
+    assert rebuild_from_shots.shot_of(str(tmp_path / "arena-1-230145.bmp")) == "230145"
+    assert rebuild_from_shots.shot_of(str(tmp_path / "lobby-1.bmp")) == ""
+
+
+def _two_state_specs():
+    # 界面 a：(2,2) 红；界面 b：(2,2) 蓝
+    return {"a": {"required": 1, "points": [(2, 2, (200, 0, 0), 10, 1)], "groups": [(1, 1)]},
+            "b": {"required": 1, "points": [(2, 2, (0, 0, 200), 10, 1)], "groups": [(1, 1)]}}
+
+
+def test_rebuild_relabel_moves_and_drops_wrong_shots():
+    from arena_rank import rebuild_from_shots, ui
+
+    red = _probe_pixels(5, 5, (200, 0, 0))
+    blue = _probe_pixels(5, 5, (0, 0, 200))
+    grey = _probe_pixels(5, 5, (90, 90, 90))
+    original = ui.STATE_SPECS
+    ui.STATE_SPECS = _two_state_specs()
+    try:
+        logs = []
+        labelled = rebuild_from_shots.relabel(
+            {"a": [("1", red), ("2", blue), ("3", grey)],   # 第 2 帧其实是 b；第 3 帧谁都不认
+             "b": [("4", grey)]},                          # b 的指纹一帧都不认：可能失效，按文件名留着
+            offset=(0, 0), log=logs.append)
+    finally:
+        ui.STATE_SPECS = original
+    assert [shot for shot, _ in labelled["a"]] == ["1"]
+    assert sorted(shot for shot, _ in labelled["b"]) == ["2", "4"]
+    assert any("改归" in line for line in logs)
+    assert any("疑似拍错" in line for line in logs)
+
+
+def test_rebuild_requires_two_shots(tmp_path, capsys):
+    from arena_rank import calibrate_states, rebuild_from_shots
+
+    # 只有一次拍摄（两帧同一时间戳）的界面不重建：拍错了也会互相「印证」
+    probes = tmp_path / "probes.json"
+    probes.write_text('{"version": 2, "offset": [0, 0], "states": {'
+                      '"lobby": {"required": 1, "points": [[1, 1, [1, 2, 3], 10, 1]]}, '
+                      '"paiwei_defend": {"required": 1, "points": [[1, 1, [250, 0, 0], 10, 1]]}}}',
+                      encoding="utf-8")
+    from arena_rank import ui
+    shots = tmp_path / "shots"
+    shots.mkdir()
+    for name in ("paiwei_defend-230306.bmp", "paiwei_defend-1-230306.bmp"):
+        (shots / name).write_bytes(b"BM")
+    original = calibrate_states.read_bmp
+    saved = ui.STATE_SPECS, ui.STATE_PROBES       # main 会按 --file 换掉内存里的指纹
+    calibrate_states.read_bmp = lambda path: _probe_pixels(40, 40, (50, 60, 70))
+    try:
+        code = rebuild_from_shots.main([str(shots), "--file", str(probes), "--offset", "0,0"])
+    finally:
+        calibrate_states.read_bmp = original
+        ui.STATE_SPECS, ui.STATE_PROBES = saved
+    assert code == 0
+    assert "只有 1 次拍摄" in capsys.readouterr().out
+    # 指纹文件没被改写（还是测试开头写的那份）
+    assert probes.read_text(encoding="utf-8").count("250") == 1
+
+
+def test_rebuild_states_in_ignores_missing_directory(tmp_path):
+    from arena_rank import rebuild_from_shots
+
+    assert rebuild_from_shots.states_in(str(tmp_path / "不存在")) == {}
+
+
+def test_calibrate_normalize_state():
+    from arena_rank import calibrate_states
+
+    # 交互输入（set /p）会带尾随回车/空格：不清洗就会写成 "arena_detail\r" 这种废状态名
+    assert calibrate_states.normalize_state("arena_detail\r") == "arena_detail"
+    assert calibrate_states.normalize_state("  lobby  ") == "lobby"
+    assert calibrate_states.normalize_state("") == ""
+    assert calibrate_states.normalize_state(None) == ""
+
+
+def test_merge_state_points_writes_groups():
+    from arena_rank import calibrate_states
+
+    groups = [{"required": 1, "count": 1}]
+    merged = calibrate_states.merge_state_points(
+        {}, "lobby", [[1, 1, [1, 1, 1], 22, 12]], required=1, groups=groups)
+    assert merged["states"]["lobby"]["groups"] == groups
+    assert calibrate_states.group_required_for(0) == 0
+    assert calibrate_states.group_required_for(2) == 1
+    assert calibrate_states.group_required_for(12) == 5
+
+
+def test_sweep_all_lobby_gate_passes_assume_flag(monkeypatch):
+    from arena_rank import sweep_all
+
+    calls = {}
+
+    def fake_gate(hwnd, state, **kwargs):
+        calls.update(kwargs)
+        return False
+
+    monkeypatch.setattr(sweep_all.ui, "require_state", fake_gate)
+    monkeypatch.setattr(sweep_all.capture, "is_admin", lambda: True)
+    monkeypatch.setattr(sweep_all.win32, "find_window", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(sweep_all.ui, "wait_until_restored", lambda *args, **kwargs: True)
+    monkeypatch.setattr(sweep_all.win32, "client_size", lambda *args, **kwargs: (960, 560))
+    monkeypatch.setattr(sweep_all.ui, "require_viewport", lambda *args, **kwargs: None)
+
+    assert sweep_all.main([]) == 2
+    assert calls["assume"] is False
+    calls.clear()
+    assert sweep_all.main(["--assume-lobby"]) == 2
+    assert calls["assume"] is True
+
+
+def test_sweep_all_assume_lobby_runs_jobs(monkeypatch, tmp_path):
+    from arena_rank import sweep_all
+
+    monkeypatch.setattr(sweep_all.ui, "require_state", lambda *args, **kwargs: True)
+    monkeypatch.setattr(sweep_all.ui, "wait_for_state",
+                        lambda *args, **kwargs: (True, 0.0))
+    monkeypatch.setattr(sweep_all.capture, "is_admin", lambda: True)
+    monkeypatch.setattr(sweep_all.win32, "find_window", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(sweep_all.ui, "wait_until_restored", lambda *args, **kwargs: True)
+    monkeypatch.setattr(sweep_all.win32, "client_size", lambda *args, **kwargs: (960, 560))
+    monkeypatch.setattr(sweep_all.ui, "require_viewport", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sweep_all, "run_one",
+                        lambda job, out, ports, raw=None, assume_lobby=False,
+                        shot_dir=None: (None, None, 0, 0))
+    monkeypatch.setattr(sweep_all.time, "sleep", lambda *args: None)
+
+    code = sweep_all.main(["--only", "paiwei", "--start-delay", "0",
+                           "--out", str(tmp_path)])
+    assert code == 0
+    assert (tmp_path / "sweep-all-summary.json").exists()
 
 
 

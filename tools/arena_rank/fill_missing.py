@@ -585,7 +585,7 @@ def apply_ranks(result, mode, field, zone, ranks):
     return stats
 
 
-def run_fill(gaps_list, data_dir, ports, out_dir=None, log=print):
+def run_fill(gaps_list, data_dir, ports, out_dir=None, log=print, assume_lobby=False):
     """逐个有缺口的任务抓包补点、解析、写 fill-<时间>-<task>.json；返回 (来源列表, 警告)。"""
     out_dir = out_dir or data_dir
     os.makedirs(out_dir, exist_ok=True)
@@ -610,7 +610,7 @@ def run_fill(gaps_list, data_dir, ports, out_dir=None, log=print):
         etl, pcap = capture.default_paths(out_dir)
         capture.start_capture(etl, ports)
         try:
-            executed, failures = sweep.run_plan(plan, log=log)
+            executed, failures = sweep.run_plan(plan, log=log, assume_lobby=assume_lobby)
         finally:
             pcap = capture.stop_capture(etl, pcap)
         log("  %s：点击 %d 次、状态校验失败 %d 次，抓包 %s"
@@ -648,6 +648,8 @@ def main(argv=None):
                         help="只打印缺口与点击计划，不抓包、不点击、不需要管理员")
     parser.add_argument("--start-delay", type=int, default=5,
                         help="管理员运行时倒计时多少秒开始")
+    parser.add_argument("--assume-lobby", action="store_true",
+                        help="大厅指纹判不出来时仍继续（只告警；确认游戏就在大厅、只是换了活动图时用）")
     args = parser.parse_args(argv)
     data_dir = args.data
     out_dir = args.out or data_dir
@@ -697,7 +699,8 @@ def main(argv=None):
                 time.sleep(1)
         ports = [int(item) for item in args.ports.split(",") if item.strip()]
         try:
-            written, fill_warnings = run_fill(gap_list, data_dir, ports, out_dir=out_dir)
+            written, fill_warnings = run_fill(gap_list, data_dir, ports, out_dir=out_dir,
+                                              assume_lobby=args.assume_lobby)
         except capture.CaptureError as exc:
             print("抓包失败：%s" % exc)
             return 1
