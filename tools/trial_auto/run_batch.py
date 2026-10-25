@@ -5,7 +5,7 @@
 
     python tools/trial_auto/run_batch.py --batch tmp/trial-batch.json \\
         --out output/精灵试用/auto/<批次名> [--keep-raw] [--countdown 3] \\
-        [--strategy post_ctrl_v] [--cache <缓存目录>] [--dry-run]
+        [--strategy wm_char] [--cache <缓存目录>] [--dry-run]
 
 - 批次文件格式见 `tools/trial_auto/batch.py` 与规格 4.1 节（含白板声明与手动设定）；
 - 真实依赖在这里组装：`arena_rank.ui` 的后台点击/状态等待、`arena_rank.capture`
@@ -58,9 +58,9 @@ def _build_parser():
                         help="保留所有原始 pcapng（默认只留失败场）")
     parser.add_argument("--countdown", type=int, default=0,
                         help="开始前倒计时秒数（按 ESC 取消）")
-    parser.add_argument("--strategy", default=paste.STRATEGY_POST_CTRL_V,
+    parser.add_argument("--strategy", default=paste.STRATEGY_WM_CHAR,
                         choices=list(paste.STRATEGIES),
-                        help="填代码策略（M1 spike 用；默认 %(default)s）")
+                        help="填代码策略（M0 实测：后台 Ctrl+V 粘不进去，默认逐字 %(default)s）")
     parser.add_argument("--window-title", default=None,
                         help="游戏窗口标题子串（缺省用 My奥奇传说Pro）")
     parser.add_argument("--cache", default=os.path.join(ROOT, "cache"),
@@ -156,6 +156,7 @@ def confirm_setup(batch, input_fn=input, print_fn=_print_line):
     for line in _setup_lines(batch):
         print_fn(line)
     print_fn("提醒：上一批的手动养成改动如果没改回，仍在游戏里。")
+    print_fn("提醒：请先把游戏手动开到精灵试用摆阵主界面（本工具不做大厅路径，界面退到大厅就停批）。")
     print_fn("确认游戏里的实际状态与上面一致后按回车开始，输入 q 取消：")
     answer = input_fn("")
     return str(answer).strip().lower() != "q"
@@ -185,6 +186,10 @@ def summary_lines(outcome, out_dir=None):
     return lines
 
 
+# 界面出现后再等一下才点（M0 实测：刚出现时点击可能被过场动画吞掉）
+UI_SETTLE = 0.8
+
+
 def _build_deps(hwnd, target, out_dir, strategy, log, src):
     """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。"""
     clicker = ui.Clicker(target)
@@ -196,49 +201,67 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src):
             raise runner.Aborted("检测到 ESC，中止")
 
     def goto_trial_setup():
+        # 不做大厅路径：按当前界面逐步退回摆阵主界面（战斗中就等它打完），退到大厅抛 LeftTrial
         if not ui.wait_until_restored(hwnd, log=log):
             raise runner.Aborted("窗口最小化等待超时或检测到 ESC")
-        if ui_trial.match_state(hwnd, ui_trial.STATE_TRIAL_SETUP) is True:
-            return True
-        log("回精灵试用摆阵界面……")
-        # TODO 真机校准：这里补「从结果页/其他界面回到大厅 → 战术 → 精灵试用」的最短路径
-        clicker.click(*ui_trial.TACTIC_ENTRY)
-        _pause(0.8)
-        clicker.click(*ui_trial.TRIAL_ENTRY)
-        entered, _elapsed = ui_trial.wait_for_state(
-            hwnd, ui_trial.STATE_TRIAL_SETUP, timeout=runner.TRIAL_SETUP_TIMEOUT, log=log)
-        return entered
+        return ui_trial.return_to_setup(hwnd, clicker, log=log, sleep=_pause)
+
+    def _wait(state, timeout):
+        return ui_trial.wait_for_state(hwnd, state, timeout=timeout, log=log)[0]
 
     def paste_import(side, code):
-        if side == "right":
-            clicker.click(*ui_trial.OPPONENT_TAB)
-            _pause(0.4)
-        entry = ui_trial.MY_IMPORT_ENTRY if side == "left" else ui_trial.OPPONENT_IMPORT_ENTRY
-        clicker.click(*entry)
+        """主界面 → 布阵页 → 导入框 → 逐字输入 → 预览框确定导入 → 关布阵页回主界面。"""
+        clicker.click(*(ui_trial.LEFT_LINEUP if side == "left" else ui_trial.RIGHT_LINEUP))
+        if not _wait(ui_trial.STATE_LINEUP, 8.0):
+            log("布阵页没有出现，本场判失败")
+            return False
+        _pause(UI_SETTLE)   # M0 实测：页面刚出现时点击可能被过场动画吞掉
+        clicker.click(*ui_trial.LINEUP_IMPORT)
+        if not _wait(ui_trial.STATE_IMPORT_DIALOG, 4.0)                 and ui_trial.match_state(hwnd, ui_trial.STATE_LINEUP) is True:
+            log("导入框没出现、仍在布阵页：补点一次「导入」")
+            clicker.click(*ui_trial.LINEUP_IMPORT)
         # 修复规格 2026-10-25 之后：等导入框失败即停，不再继续粘贴（否则粘到别的界面）
-        if not ui_trial.wait_for_state(hwnd, ui_trial.STATE_IMPORT_DIALOG,
-                                       timeout=5.0, log=log)[0]:
+        if not _wait(ui_trial.STATE_IMPORT_DIALOG, 6.0):
             log("导入框没有出现（wait_for_state 超时），本场判失败")
             return False
+        _pause(UI_SETTLE)
         try:
             paste.import_code(target, ui_trial.IMPORT_FIELD, code, strategy,
                               top_hwnd=hwnd, clicker=clicker, log=log)
         except paste.PasteError as exc:
             log("粘贴代码失败：%s" % exc)
             return False
-        _pause(0.3)
+        # 输完代码游戏会自动弹预览框（非法代码弹导入失败）；没弹就点一次「导入阵型」兜底
+        waiting = (ui_trial.STATE_IMPORT_PREVIEW, ui_trial.STATE_IMPORT_FAILED)
+        found, _elapsed = ui_trial.wait_for_any(hwnd, waiting, timeout=6.0, log=log)
+        if found is None:
+            clicker.click(*ui_trial.IMPORT_SUBMIT)
+            found, _elapsed = ui_trial.wait_for_any(hwnd, waiting, timeout=6.0, log=log)
+        if found == ui_trial.STATE_IMPORT_FAILED:
+            log("游戏提示「阵型代码有误，导入失败」")
+            return False
+        if found != ui_trial.STATE_IMPORT_PREVIEW:
+            log("导入预览框没有出现，本场判失败")
+            return False
+        _pause(UI_SETTLE)
         clicker.click(*ui_trial.IMPORT_CONFIRM)
-        _pause(0.6)
+        if not _wait(ui_trial.STATE_LINEUP, 8.0):
+            log("确定导入后没有回到布阵页，本场判失败")
+            return False
+        _pause(UI_SETTLE)
+        clicker.click(*ui_trial.LINEUP_CLOSE)
+        if not _wait(ui_trial.STATE_TRIAL_SETUP, 8.0):
+            log("关闭布阵页后没有回到摆阵主界面，本场判失败")
+            return False
         return True
 
     def import_ok():
         # 界面像素探针只做早期拦截（不参与成功判定）：真正的成功判定在战报核对里。
-        # TODO(M2)：这里只看「阵型区已填充」+「没有导入失败弹窗」。上一场遗留/我方刚导入都会让
-        # 「已填充」为真，不能证明**本次**代码真的生效；错配会被战报核对拦下并立即停批。
+        # 预览框出现说明代码被游戏接受；这里只确认已回到主界面、没有导入失败弹窗。
         if ui_trial.match_state(hwnd, ui_trial.STATE_IMPORT_FAILED):
             log("导入后出现「阵型代码有误/已过期」提示")
             return False
-        return ui_trial.match_state(hwnd, ui_trial.STATE_LINEUP_FILLED) is True
+        return ui_trial.match_state(hwnd, ui_trial.STATE_TRIAL_SETUP) is True
 
     def start_capture(ports):
         os.makedirs(raw_dir, exist_ok=True)
@@ -299,7 +322,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src):
         parse=runner.default_parse,
         base_of=make_base_of(src),
         desktop_locked=system.desktop_locked,
-        recover=lambda: ui_trial.recover_after_abort(hwnd, log=log),
+        recover=lambda: ui_trial.recover_after_abort(hwnd, clicker, log=log),
         sleep=_pause,
         log=log,
         should_abort=ui.escape_pressed,
@@ -385,6 +408,10 @@ def main(argv=None):
         if not ui.sleep(1.0, log=_print_line):
             _print_line("已取消。")
             return 1
+
+    if ui_trial.match_state(hwnd, ui_trial.STATE_TRIAL_SETUP) is not True:
+        _print_line("游戏不在精灵试用摆阵主界面：请手动开到精灵试用（大厅悬停「战术」→「精灵试用」）后重跑。")
+        return 3
 
     deps, cleanup = _build_deps(hwnd, target, args.out, args.strategy, _print_line, src)
     outcome = {"results": [], "stopped": False, "stop_reason": None, "unrun": []}

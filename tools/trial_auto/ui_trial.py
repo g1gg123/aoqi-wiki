@@ -1,15 +1,22 @@
 # -*- coding: utf-8 -*-
-"""精灵试用界面坐标与状态探针（**占位，待真机校准**）。
+"""精灵试用界面坐标、状态探针与「回到摆阵主界面」（2026-10-26 M0 真机校准）。
 
 约定：
 - 坐标一律是 My 登录器 CEF 客户区坐标（左上角 0,0，视口 960×560），与
   `tools/arena_rank/ui.py` 同口径，来自真机截图校准；
-- 本文件里的坐标**全部是 `(0, 0)` 占位**（`PLACEHOLDER`），真机校准时逐项替换并去掉
-  `# TODO 真机校准` 注释。**不要编造真实坐标**：坐标错了会盲点到别的界面；
 - 状态探针（`STATE_PROBES`）是「像素指纹」：键为状态名，值为
-  `[(x, y, (r, g, b), 容差), ...]`，与 `arena_rank/state_probes.json` 格式相同；
-  校准后写到本目录的 `trial_state_probes.json`，由 `load_state_probes()` 读取；
-- 校准未完成时 `is_calibrated()` 返回 False，`run_batch.py` 会拒绝真机跑批并列出缺项。
+  `[[x, y, [r, g, b], 容差, 块大小], ...]`，取以 (x, y) 为中心、块大小×块大小的平均色比较
+  （与 `arena_rank.ui.block_color` 同算法），存在本目录的 `trial_state_probes.json`；
+- 判定门槛默认「最多错 1 个点」：M0 交叉验证时按「命中 4 点即算」会把导入框误判成导入失败。
+
+真机流程（M0 实测）：
+  精灵试用主界面 →（左/右）布阵 → 布阵页「导入」→ 导入框 → 逐字输完代码后游戏**自动**
+  弹出预览框（非法代码自动弹「阵型代码有误，导入失败」）→ 预览框「确定导入」→ 回布阵页 →
+  关布阵页回主界面 → 开始战斗 → VS 加载 → 战斗 → 「战斗结束」框 → 结算面板 → 主界面。
+- 后台 Ctrl+V 粘不进去（游戏只收到「v」），逐字 WM_CHAR 可以；
+- 大厅进精灵试用要**悬停**「战术」再点菜单，后台悬停消息无效，所以不做大厅路径：每批由用户
+  手动开到精灵试用再启动，界面退到大厅就停批（用户 2026-10-26 决定）；
+- 底栏「战术」打开的是账号真实布阵（百变阵），探针不会把它认成试用布阵页。
 
 热更新后界面会变（参照竞技场多次重校的经验），这时重新校准坐标与探针即可。
 """
@@ -25,65 +32,100 @@ from tools.arena_rank import win32 as arena_win32
 VIEWPORT = (960, 560)
 PLACEHOLDER = (0, 0)
 
-# ---------------------------------------------------------------- 坐标常量
-# TODO 真机校准：以下全部是占位值，校准后换成真实客户区坐标。
-TACTIC_ENTRY = PLACEHOLDER           # 大厅「战术」入口
-TRIAL_ENTRY = PLACEHOLDER            # 「战术」菜单里的「精灵试用」
-MY_IMPORT_ENTRY = PLACEHOLDER        # 我方「导入代码」入口
-OPPONENT_TAB = PLACEHOLDER           # 我方/对手侧切换页签（切到对手侧）
-OPPONENT_IMPORT_ENTRY = PLACEHOLDER  # 对手「导入代码」入口
-IMPORT_FIELD = PLACEHOLDER           # 导入框输入位（点一下让输入框获得焦点）
-IMPORT_CONFIRM = PLACEHOLDER         # 导入框的「确认」按钮
-START_BATTLE = PLACEHOLDER           # 「开始战斗」按钮
+# ---------------------------------------------------------------- 坐标常量（M0 实测）
+LEFT_LINEUP = (103, 474)        # 主界面左阵「布阵」
+RIGHT_LINEUP = (870, 474)       # 主界面右阵「布阵」
+LINEUP_IMPORT = (311, 520)      # 布阵页底部「导入」
+LINEUP_CLOSE = (907, 22)        # 布阵页右上角关闭
+IMPORT_FIELD = (478, 293)       # 导入框输入位（点一下获得焦点）
+IMPORT_SUBMIT = (479, 378)      # 导入框「导入阵型」（输完通常自动提交，只作兜底）
+IMPORT_DIALOG_CLOSE = (655, 168)  # 导入框关闭
+IMPORT_CONFIRM = (660, 522)     # 预览框「确定导入」
+PREVIEW_CLOSE = (918, 32)       # 预览框关闭（不导入）
+IMPORT_FAILED_OK = (479, 375)   # 「阵型代码有误，导入失败」的「确定」
+START_BATTLE = (477, 503)       # 主界面「开始战斗」
+BATTLE_END_OK = (411, 333)      # 「战斗结束」框的「确定」
+RESULT_OK = (480, 470)          # 结算面板「确定」
 
 # ---------------------------------------------------------------- 状态名
-# TODO 真机校准：探针像素指纹写到 trial_state_probes.json。
-STATE_TRIAL_SETUP = "trial_setup"              # 精灵试用摆阵初始态
+STATE_TRIAL_SETUP = "trial_setup"              # 精灵试用摆阵主界面
+STATE_LINEUP = "trial_lineup"                  # 布阵页（左右阵共用）
 STATE_IMPORT_DIALOG = "trial_import_dialog"    # 导入框已弹出
-STATE_LINEUP_FILLED = "trial_lineup_filled"    # 阵型区已填充（导入成功）
-STATE_IMPORT_FAILED = "trial_import_failed"    # 「阵型代码有误/已过期」提示框
-STATE_BATTLE_RUNNING = "trial_battle_running"  # 已进入战斗
+STATE_IMPORT_PREVIEW = "trial_import_preview"  # 预览框（「导入后将覆盖当前的试用左阵-N」）
+STATE_IMPORT_FAILED = "trial_import_failed"    # 「阵型代码有误，导入失败」提示框
+STATE_BATTLE_RUNNING = "trial_battle_running"  # 战斗中（右下角暂停/极简/x2/跳过按钮）
+STATE_BATTLE_END = "trial_battle_end"          # 「战斗结束」确定/取消框
+STATE_RESULT = "trial_result"                  # 结算面板
+STATE_HALL = "trial_hall"                      # 大厅（底栏）：退到这里就停批
 
 REQUIRED_STATES = (
     STATE_TRIAL_SETUP,
+    STATE_LINEUP,
     STATE_IMPORT_DIALOG,
-    STATE_LINEUP_FILLED,
+    STATE_IMPORT_PREVIEW,
     STATE_IMPORT_FAILED,
     STATE_BATTLE_RUNNING,
+    STATE_BATTLE_END,
+    STATE_RESULT,
+    STATE_HALL,
 )
 
 _COORDINATE_NAMES = (
-    "TACTIC_ENTRY",
-    "TRIAL_ENTRY",
-    "MY_IMPORT_ENTRY",
-    "OPPONENT_TAB",
-    "OPPONENT_IMPORT_ENTRY",
+    "LEFT_LINEUP",
+    "RIGHT_LINEUP",
+    "LINEUP_IMPORT",
+    "LINEUP_CLOSE",
     "IMPORT_FIELD",
+    "IMPORT_SUBMIT",
+    "IMPORT_DIALOG_CLOSE",
     "IMPORT_CONFIRM",
+    "PREVIEW_CLOSE",
+    "IMPORT_FAILED_OK",
     "START_BATTLE",
+    "BATTLE_END_OK",
+    "RESULT_OK",
 )
 
 _COORDINATE_LABELS = {
-    "TACTIC_ENTRY": "战术入口",
-    "TRIAL_ENTRY": "精灵试用入口",
-    "MY_IMPORT_ENTRY": "我方导入入口",
-    "OPPONENT_TAB": "对手侧页签",
-    "OPPONENT_IMPORT_ENTRY": "对手导入入口",
+    "LEFT_LINEUP": "左阵布阵",
+    "RIGHT_LINEUP": "右阵布阵",
+    "LINEUP_IMPORT": "布阵页导入",
+    "LINEUP_CLOSE": "布阵页关闭",
     "IMPORT_FIELD": "导入框输入位",
-    "IMPORT_CONFIRM": "导入确认按钮",
+    "IMPORT_SUBMIT": "导入框导入阵型",
+    "IMPORT_DIALOG_CLOSE": "导入框关闭",
+    "IMPORT_CONFIRM": "预览框确定导入",
+    "PREVIEW_CLOSE": "预览框关闭",
+    "IMPORT_FAILED_OK": "导入失败确定",
     "START_BATTLE": "开始战斗按钮",
+    "BATTLE_END_OK": "战斗结束确定",
+    "RESULT_OK": "结算面板确定",
 }
 
 _STATE_LABELS = {
-    STATE_TRIAL_SETUP: "摆阵初始态",
+    STATE_TRIAL_SETUP: "摆阵主界面",
+    STATE_LINEUP: "布阵页",
     STATE_IMPORT_DIALOG: "导入框弹出",
-    STATE_LINEUP_FILLED: "阵型区已填充",
+    STATE_IMPORT_PREVIEW: "导入预览框",
     STATE_IMPORT_FAILED: "导入失败弹窗",
-    STATE_BATTLE_RUNNING: "进入战斗",
+    STATE_BATTLE_RUNNING: "战斗中",
+    STATE_BATTLE_END: "战斗结束框",
+    STATE_RESULT: "结算面板",
+    STATE_HALL: "大厅",
 }
 
 STATE_PROBES = {}
-"""状态名 → 像素指纹列表。真机校准前为空（`match_state` 一律返回 None）。"""
+"""状态名 → 像素指纹列表 `[(x, y, (r, g, b), 容差, 块大小), ...]`；缺文件时为空。"""
+
+DEFAULT_TOLERANCE = 36
+DEFAULT_BLOCK = 1
+
+
+def _parse_point(item):
+    x, y, color = int(item[0]), int(item[1]), tuple(int(value) for value in item[2])
+    tolerance = int(item[3]) if len(item) > 3 else DEFAULT_TOLERANCE
+    size = int(item[4]) if len(item) > 4 else DEFAULT_BLOCK
+    return (x, y, color, tolerance, size)
 
 
 def load_state_probes(path=None):
@@ -95,9 +137,9 @@ def load_state_probes(path=None):
     try:
         with open(path, "r", encoding="utf-8") as stream:
             raw = json.load(stream)
-        STATE_PROBES = dict((str(state), [tuple(point) for point in points])
+        STATE_PROBES = dict((str(state), [_parse_point(point) for point in points])
                             for state, points in raw.items())
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, IndexError):
         STATE_PROBES = {}
     return STATE_PROBES
 
@@ -122,6 +164,10 @@ def is_calibrated():
     return not calibration_missing()
 
 
+def state_label(state):
+    return _STATE_LABELS.get(state, state)
+
+
 def require_trial_viewport(size):
     """校验客户区尺寸与实测坐标一致（直接复用 `arena_rank.ui.require_viewport`）。"""
     arena_ui.require_viewport(size, VIEWPORT)
@@ -139,31 +185,49 @@ def _content_offset(hwnd):
     return client_x - rect.left, client_y - rect.top
 
 
-def match_state(hwnd, state, pixels=None, required=4):
-    """用像素指纹判断当前界面是否为目标状态；探针没校准返回 None。
-
-    算法与 `arena_rank.ui.match_state` 一致，只是读本模块的 `STATE_PROBES`。
-    """
+def probe_hits(state, pixels, offset):
+    """返回 `(命中点数, 有效点数, 总点数)`；探针没校准返回 None。"""
     probes = STATE_PROBES.get(state)
     if not probes:
         return None
+    hits = valid = 0
+    for x, y, color, tolerance, size in probes:
+        got = arena_ui.block_color(pixels, x, y, size, offset)
+        if got is None:
+            continue
+        valid += 1
+        if sum(abs(a - b) for a, b in zip(got, color)) <= tolerance:
+            hits += 1
+    return hits, valid, len(probes)
+
+
+def match_state(hwnd, state, pixels=None, required=None, offset=None):
+    """用像素指纹判断当前界面是否为目标状态；探针没校准返回 None。
+
+    `required` 缺省为「总点数 − 1」（最多错 1 个点）；出界的点算没命中。
+    """
+    if not STATE_PROBES.get(state):
+        return None
     if pixels is None:
         pixels = arena_ui.render_pixels(hwnd)
-    width, height, bits = pixels
-    offset_x, offset_y = _content_offset(hwnd)
-    hits = 0
-    for point in probes:
-        x, y = int(point[0]), int(point[1])
-        color = point[2]
-        tolerance = point[3] if len(point) > 3 else 36
-        window_x, window_y = int(x + offset_x), int(y + offset_y)
-        if not (0 <= window_x < width and 0 <= window_y < height):
-            continue
-        index = (window_y * width + window_x) * 4
-        red, green, blue = bits[index + 2], bits[index + 1], bits[index]
-        if abs(red - color[0]) + abs(green - color[1]) + abs(blue - color[2]) <= tolerance:
-            hits += 1
-    return hits >= min(required, len(probes))
+    if offset is None:
+        offset = _content_offset(hwnd)
+    hits, _valid, total = probe_hits(state, pixels, offset)
+    if required is None:
+        required = max(total - 1, 1)
+    return hits >= min(required, total)
+
+
+def current_state(hwnd, states=REQUIRED_STATES, pixels=None, offset=None):
+    """在给定状态里找当前界面（只取一次像素）；都不像返回 None。"""
+    if pixels is None:
+        pixels = arena_ui.render_pixels(hwnd)
+    if offset is None:
+        offset = _content_offset(hwnd)
+    for state in states:
+        if match_state(hwnd, state, pixels=pixels, offset=offset):
+            return state
+    return None
 
 
 def wait_for_state(hwnd, state, timeout=20.0, poll=0.45, log=None):
@@ -171,26 +235,90 @@ def wait_for_state(hwnd, state, timeout=20.0, poll=0.45, log=None):
 
     探针未校准时 `match_state` 返回 None，这里会一直等到超时（返回 False）。
     """
+    found, elapsed = wait_for_any(hwnd, (state,), timeout=timeout, poll=poll, log=log)
+    return found is not None, elapsed
+
+
+def wait_for_any(hwnd, states, timeout=20.0, poll=0.45, log=None):
+    """轮询等待界面变为 states 之一；返回 (命中的状态或 None, 用时秒)。"""
     start = time.time()
     while time.time() - start < timeout:
         try:
-            if match_state(hwnd, state):
-                elapsed = time.time() - start
-                if log and elapsed > 1.0:
-                    log("    界面已就绪（%s，等待 %.1fs）" % (state, elapsed))
-                return True, elapsed
+            found = current_state(hwnd, states)
         except arena_ui.UiError:
-            pass
+            found = None
+        if found is not None:
+            elapsed = time.time() - start
+            if log and elapsed > 1.0:
+                log("    界面已就绪（%s，等待 %.1fs）" % (state_label(found), elapsed))
+            return found, elapsed
         time.sleep(poll)
-    return False, time.time() - start
+    return None, time.time() - start
 
 
-def recover_after_abort(hwnd=None, log=print):
-    """中止/异常后的清场（**占位**，真机校准后再补具体序列）。
+# ---------------------------------------------------------------- 回到摆阵主界面
+class LeftTrial(Exception):
+    """界面退到了大厅（不做大厅路径，必须停批让用户手动开回精灵试用）。"""
 
-    TODO 真机校准：按当前界面依次尝试「关导入失败弹窗 → 退出战斗/结果页 → 回大厅」，
-    参照 `arena_rank/sweep.recover_after_abort`。现阶段只记日志、不盲点，避免把游戏
-    留在更奇怪的位置。返回是否已清场（当前恒为 False）。
+
+# 每个状态下「往主界面退一步」的点击
+_BACK_STEPS = {
+    STATE_BATTLE_END: BATTLE_END_OK,
+    STATE_RESULT: RESULT_OK,
+    STATE_IMPORT_FAILED: IMPORT_FAILED_OK,
+    STATE_IMPORT_PREVIEW: PREVIEW_CLOSE,
+    STATE_IMPORT_DIALOG: IMPORT_DIALOG_CLOSE,
+    STATE_LINEUP: LINEUP_CLOSE,
+}
+
+RETURN_TIMEOUT = 300.0   # 战斗中要等它打完（实测一场约 30 秒，长战斗留余量）
+
+
+def return_to_setup(hwnd, clicker, timeout=RETURN_TIMEOUT, poll=0.6, settle=1.5,
+                    log=None, sleep=None):
+    """按当前界面逐步退回精灵试用摆阵主界面。
+
+    返回 True 表示已在主界面；超时返回 False；界面退到大厅抛 `LeftTrial`。
+    战斗中、VS 加载等不认识的界面只等待、不盲点。`sleep(秒)` 可注入（支持 ESC 中止）。
     """
-    log("清场：本工具的清场序列还没校准（TODO），请人工确认游戏界面。")
+    pause = sleep or time.sleep
+    start = time.time()
+    last = None
+    while time.time() - start < timeout:
+        try:
+            state = current_state(hwnd)
+        except arena_ui.UiError:
+            state = None
+        if state == STATE_TRIAL_SETUP:
+            return True
+        if state == STATE_HALL:
+            raise LeftTrial("游戏界面退到了大厅：本工具不做大厅路径，请手动开回精灵试用后重跑")
+        if state != last and log and state is not None:
+            log("    回主界面：当前是%s" % state_label(state))
+        last = state
+        step = _BACK_STEPS.get(state)
+        if step is not None:
+            clicker.click(*step)
+            pause(settle)
+        else:
+            pause(poll)
+    return False
+
+
+def recover_after_abort(hwnd, clicker=None, log=print, timeout=60.0):
+    """停批/异常后的清场：退回精灵试用摆阵主界面；返回是否已清场。
+
+    退到大厅、超时或出错都返回 False 并记日志（不盲点，避免把游戏留在更奇怪的位置）。
+    """
+    if clicker is None:
+        clicker = arena_ui.Clicker(arena_ui.find_cef_target(hwnd))
+    try:
+        if return_to_setup(hwnd, clicker, timeout=timeout, log=log):
+            log("清场完成：已回到精灵试用摆阵主界面。")
+            return True
+        log("清场超时：没能回到精灵试用摆阵主界面，请人工确认游戏界面。")
+    except LeftTrial as exc:
+        log("清场：%s" % exc)
+    except Exception as exc:  # noqa: BLE001 清场失败只记日志
+        log("清场异常：%s: %s" % (type(exc).__name__, exc))
     return False

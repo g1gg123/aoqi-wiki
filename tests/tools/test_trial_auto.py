@@ -1113,22 +1113,129 @@ def test_trial_viewport_matches_expected_size():
     assert "960×560" in str(info.value)
 
 
-def test_trial_coordinates_are_placeholders_and_uncalibrated():
-    # 本单要求坐标保持占位、不填真实值；M0 真机校准后这条测试要同步更新
+def test_trial_coordinates_calibrated_after_m0():
+    # M0 真机校准之后（2026-10-26）：坐标都是视口内的真实值，探针文件含全部必需状态
     for name in ui_trial._COORDINATE_NAMES:
         point = getattr(ui_trial, name)
         assert isinstance(point, tuple) and len(point) == 2
         assert all(isinstance(value, int) for value in point)
+        assert point != ui_trial.PLACEHOLDER
+        assert 0 <= point[0] < 960 and 0 <= point[1] < 560
+    assert ui_trial.calibration_missing() == []
+    assert ui_trial.is_calibrated() is True
+
+
+def test_trial_calibration_missing_when_probes_absent(tmp_path, monkeypatch):
+    # 探针文件读不到时必须报出缺项（run_batch.py 靠它拒绝真机跑批）
+    monkeypatch.setattr(ui_trial, "STATE_PROBES", dict(ui_trial.STATE_PROBES))
+    ui_trial.load_state_probes(str(tmp_path / "missing.json"))
     missing = ui_trial.calibration_missing()
-    assert isinstance(missing, list) and missing  # 未校准必须能报出缺项
-    assert ui_trial.is_calibrated() is False
-    # 占位坐标与未校准探针都要进缺项清单（run_batch.py 靠它拒绝真机跑批）
-    for name in ui_trial._COORDINATE_NAMES:
-        if getattr(ui_trial, name) == ui_trial.PLACEHOLDER:
-            assert any(name in item for item in missing)
-    if not ui_trial.STATE_PROBES:
-        for state in ui_trial.REQUIRED_STATES:
-            assert any(state in item for item in missing)
+    for state in ui_trial.REQUIRED_STATES:
+        assert any(state in item for item in missing)
+    monkeypatch.setattr(ui_trial, "START_BATTLE", ui_trial.PLACEHOLDER)
+    assert any("START_BATTLE" in item for item in ui_trial.calibration_missing())
+    ui_trial.load_state_probes()
+
+
+def _pixels(width, height, fill, spots=None):
+    """BGRA 自上而下像素；`spots` 为 {(x, y): (r, g, b)} 单点改色。"""
+    data = bytearray()
+    for _ in range(width * height):
+        data.extend((fill[2], fill[1], fill[0], 255))
+    for (x, y), (red, green, blue) in (spots or {}).items():
+        index = (y * width + x) * 4
+        data[index:index + 3] = bytes((blue, green, red))
+    return width, height, bytes(data)
+
+
+def test_match_state_allows_only_one_miss(monkeypatch):
+    # M0 交叉验证：按「命中 4 点即算」会把导入框误判成导入失败，默认门槛改为最多错 1 点
+    points = [(x, 5, (200, 0, 0), 36, 1) for x in range(1, 9)]
+    monkeypatch.setattr(ui_trial, "STATE_PROBES", {"probe": points})
+    red = {(x, 5): (200, 0, 0) for x in range(1, 9)}
+    seven = dict(red)
+    seven.pop((1, 5))
+    six = dict(seven)
+    six.pop((2, 5))
+    for spots, expected in ((red, True), (seven, True), (six, False)):
+        pixels = _pixels(10, 10, (0, 0, 0), spots)
+        assert ui_trial.match_state(None, "probe", pixels=pixels, offset=(0, 0)) is expected
+    assert ui_trial.match_state(None, "nothing", pixels=_pixels(10, 10, (0, 0, 0)),
+                                offset=(0, 0)) is None
+
+
+def test_match_state_uses_block_average(monkeypatch):
+    monkeypatch.setattr(ui_trial, "STATE_PROBES", {"probe": [(5, 5, (100, 100, 100), 10, 3)]})
+    # 3×3 块里一个噪点不影响平均色太多；整块不同才判不像
+    noisy = _pixels(10, 10, (100, 100, 100), {(5, 5): (130, 100, 100)})
+    assert ui_trial.match_state(None, "probe", pixels=noisy, offset=(0, 0)) is True
+    other = _pixels(10, 10, (0, 0, 0))
+    assert ui_trial.match_state(None, "probe", pixels=other, offset=(0, 0)) is False
+
+
+def _fake_states(monkeypatch, sequence):
+    states = list(sequence)
+
+    def current_state(_hwnd, *_args, **_kwargs):
+        return states.pop(0) if len(states) > 1 else states[0]
+
+    monkeypatch.setattr(ui_trial, "current_state", current_state)
+
+
+def test_return_to_setup_steps_back_from_result(monkeypatch):
+    _fake_states(monkeypatch, [ui_trial.STATE_BATTLE_RUNNING, ui_trial.STATE_BATTLE_END,
+                               ui_trial.STATE_RESULT, ui_trial.STATE_TRIAL_SETUP])
+    clicker = FakeClicker()
+    assert ui_trial.return_to_setup(None, clicker, timeout=5, sleep=lambda _s: None) is True
+    # 战斗中只等不点；战斗结束框、结算面板各点一次确定
+    assert clicker.clicks == [ui_trial.BATTLE_END_OK, ui_trial.RESULT_OK]
+
+
+def test_return_to_setup_closes_import_dialogs(monkeypatch):
+    _fake_states(monkeypatch, [ui_trial.STATE_IMPORT_FAILED, ui_trial.STATE_IMPORT_DIALOG,
+                               ui_trial.STATE_LINEUP, ui_trial.STATE_TRIAL_SETUP])
+    clicker = FakeClicker()
+    assert ui_trial.return_to_setup(None, clicker, timeout=5, sleep=lambda _s: None) is True
+    assert clicker.clicks == [ui_trial.IMPORT_FAILED_OK, ui_trial.IMPORT_DIALOG_CLOSE,
+                              ui_trial.LINEUP_CLOSE]
+
+
+def test_return_to_setup_hall_raises(monkeypatch):
+    _fake_states(monkeypatch, [ui_trial.STATE_HALL])
+    with pytest.raises(ui_trial.LeftTrial):
+        ui_trial.return_to_setup(None, FakeClicker(), timeout=5, sleep=lambda _s: None)
+
+
+def test_return_to_setup_unknown_screen_times_out_without_clicking(monkeypatch):
+    _fake_states(monkeypatch, [None])
+    clicker = FakeClicker()
+    assert ui_trial.return_to_setup(None, clicker, timeout=0.05, poll=0.01,
+                                    sleep=lambda _s: None) is False
+    assert clicker.clicks == []
+
+
+def test_recover_after_abort_reports_hall(monkeypatch):
+    _fake_states(monkeypatch, [ui_trial.STATE_HALL])
+    lines = []
+    assert ui_trial.recover_after_abort(None, FakeClicker(), log=lines.append, timeout=5) is False
+    assert any("大厅" in line for line in lines)
+
+
+def test_left_trial_stops_batch_immediately(tmp_path):
+    # 退到大厅（goto 抛 LeftTrial）：本场失败类型 lost，立即停批，后面的实验列入未执行
+    batch = _write_three_experiment_batch()
+
+    def goto():
+        raise ui_trial.LeftTrial("游戏界面退到了大厅")
+
+    deps = FakeDeps(goto_trial_setup=goto)
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+    assert outcome["results"][0]["failure_kind"] == "lost"
+    assert outcome["stopped"] is True
+    assert "大厅" in outcome["stop_reason"]
+    assert outcome["unrun"] == [{"name": "trial-b", "index": 1},
+                                {"name": "trial-c", "index": 1}]
+    assert not deps._called("paste_import")
 
 
 # ================================================================ run_batch 入口（修复规格 2026-10-25 之后）

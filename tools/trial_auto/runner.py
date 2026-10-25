@@ -4,7 +4,7 @@
 修复规格（`docs/superpowers/specs/2026-10-25-精灵试用自动跑批修复-design.md`）之后：
 一场「成功」的唯一依据是**战报核对通过**（`verify.py`）——抓包状态 found、恰好一场且
 可选中、抓包完整、双方阵容/英雄技/白板开战生命都核对得上。任何失败都保留原始包；
-`mismatch`/`whiteboard` 立即停批，`other` 连续 2 场停批，ESC 立即停批。
+`mismatch`/`whiteboard`/`lost`（退到大厅）立即停批，`other` 连续 2 场停批，ESC 立即停批。
 
 单场流程：
 
@@ -336,6 +336,18 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
                 _dep(deps, "stop_capture")()
             except Exception as stop_exc:  # noqa: BLE001 收尾失败不覆盖原异常
                 log("[%s] 收尾停抓包失败：%s" % (artifact, stop_exc))
+    except ui_trial.LeftTrial as exc:
+        # 界面退到大厅：不做大厅路径，立即停批（M0 用户决定 2026-10-26）
+        result["failure_kind"] = "lost"
+        result["reason"] = str(exc)
+        result["raw"] = raw_path
+        result["raw_kept"] = bool(raw_path)
+        log("[%s] %s" % (artifact, exc))
+        if capture_running:
+            try:
+                _dep(deps, "stop_capture")()
+            except Exception as stop_exc:  # noqa: BLE001 收尾失败不覆盖原异常
+                log("[%s] 收尾停抓包失败：%s" % (artifact, stop_exc))
     except Exception as exc:  # noqa: BLE001 单场异常只记录，交给 run_batch 继续/停批
         result["failure_kind"] = "other"
         result["reason"] = "运行异常：%s: %s" % (type(exc).__name__, exc)
@@ -562,7 +574,7 @@ def run_batch(batch, deps, out_dir, keep_raw=False):
     `{"results": [逐场结果], "stopped": bool, "stop_reason": str 或 None,
     "unrun": [{"name", "index"}]}`。
 
-    停批策略（修复规格 4.4）：`mismatch`/`whiteboard` 立即停批；`other` 连续 2 场停批
+    停批策略（修复规格 4.4）：`mismatch`/`whiteboard`/`lost`（退到大厅）立即停批；`other` 连续 2 场停批
     （中间有一场成功就重新计数）；`aborted`（ESC）停批；每场开始前检测桌面锁定，
     锁定则停批且该场不执行。停批后调用 `recover()`（若提供），未执行的场次列入 `unrun`。
     """
@@ -639,6 +651,10 @@ def run_batch(batch, deps, out_dir, keep_raw=False):
             stopped = True
             stop_reason = "%s 第 %d 场：%s" % (name, index, run.get("reason"))
             log("战报核对不通过，立即停批：%s" % stop_reason)
+        elif kind == "lost":
+            stopped = True
+            stop_reason = "%s 第 %d 场：%s" % (name, index, run.get("reason"))
+            log("界面退出了精灵试用，立即停批：%s" % stop_reason)
         elif kind == "other":
             other_failures += 1
             if other_failures >= OTHER_FAILURE_LIMIT:
