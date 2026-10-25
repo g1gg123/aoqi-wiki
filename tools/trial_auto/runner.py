@@ -512,8 +512,12 @@ def _experiment_entries(experiments, results, unrun, prechecks):
 
 
 def _write_manifest(out_dir, batch, ports, created_at, experiments, results, stopped,
-                    stop_reason, unrun, prechecks=None):
-    """写 `manifest.json`（每场结束都落一次，中途中止也能看到已完成的部分）。"""
+                    stop_reason, unrun, prechecks=None, recovered=None):
+    """写 `manifest.json`（每场结束都落一次，中途中止也能看到已完成的部分）。
+
+    `recovered` 是停批后清场的结果：True 已回到安全界面、False 没回去（规格要求写明）、
+    None 未停批或调用方没提供 `recover`。
+    """
     prechecks = prechecks or {}
     found = sum(1 for run in results if run.get("status") == "found")
     manifest = {
@@ -529,6 +533,7 @@ def _write_manifest(out_dir, batch, ports, created_at, experiments, results, sto
         "strategy": batch.get("strategy") if isinstance(batch, dict) else None,
         "stopped": bool(stopped),
         "stop_reason": stop_reason,
+        "recover": recovered,
         "aborted": bool(stopped),
         "counts": {"found": found, "failed": len(results) - found, "unrun": len(unrun)},
         "unrun": list(unrun),
@@ -643,13 +648,17 @@ def run_batch(batch, deps, out_dir, keep_raw=False):
             break
 
     unrun = _unrun_from(processed)
+    recovered = None
     if stopped and recover is not None:
         try:
-            if not recover():
-                log("清场未完成：请人工确认游戏界面（清单里已记录停批原因）")
+            recovered = bool(recover())
         except Exception as exc:  # noqa: BLE001 清场失败不覆盖停批原因
+            recovered = False
             log("清场异常：%s: %s" % (type(exc).__name__, exc))
+        if not recovered:
+            # 规格 4.4：清场回不去要停在大厅并在清单里写明（这里同时落进 manifest.recover）
+            log("清场未完成：请人工确认游戏界面（清单里已记录停批原因与清场结果）")
     _write_manifest(out_dir, batch, ports, created_at, experiments, results,
-                    stopped, stop_reason, unrun, prechecks)
+                    stopped, stop_reason, unrun, prechecks, recovered)
     return {"results": results, "stopped": stopped, "stop_reason": stop_reason,
             "unrun": unrun}

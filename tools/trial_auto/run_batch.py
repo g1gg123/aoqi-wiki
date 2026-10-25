@@ -5,17 +5,20 @@
 
     python tools/trial_auto/run_batch.py --batch tmp/trial-batch.json \\
         --out output/精灵试用/auto/<批次名> [--keep-raw] [--countdown 3] \\
-        [--strategy post_ctrl_v] [--dry-run]
+        [--strategy post_ctrl_v] [--cache <缓存目录>] [--dry-run]
 
-- 批次文件格式见 `tools/trial_auto/batch.py` 与规格 4.1 节；
+- 批次文件格式见 `tools/trial_auto/batch.py` 与规格 4.1 节（含白板声明与手动设定）；
 - 真实依赖在这里组装：`arena_rank.ui` 的后台点击/状态等待、`arena_rank.capture`
   的多端口抓包、`paste.import_code`、`trial_replay.read_report`；
+- 启动时加载官方图鉴（战报核对需要 raceId→本体映射）：加载失败**拒绝启动**，
+  不退回「不核对」；加载后先打印白板设定/手动设定，确认游戏里的实际状态后按回车开始；
+- 跑批期间阻止系统睡眠，每场开始前检测锁屏（锁定即停批）；
 - 坐标与状态探针还没校准（`ui_trial.py` 里全是占位值）时拒绝真机跑批（退出码 4），
   真机校准由后续里程碑在用户本机完成；
-- `--dry-run` 只解析批次 + 预检阵型代码，不驱动游戏、不需要管理员。
+- `--dry-run` 只解析批次 + 预检阵型代码，不驱动游戏、不加载资源、不需要管理员。
 
-退出码：0 全部成功；1 有失败或中止；2 批次文件/参数有误；
-3 环境问题（非管理员、找不到窗口、视口不符等）；4 坐标/探针未校准。
+退出码：0 全部成功且未停批；1 有失败、停批或中止；2 批次文件/参数有误；
+3 环境问题（非管理员、找不到窗口、视口不符、官方资源不可用等）；4 坐标/探针未校准。
 """
 import argparse
 import os
@@ -27,9 +30,12 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from tools.arena_rank import capture, ui, win32            # noqa: E402
-from tools.trial_auto import batch as trial_batch          # noqa: E402
-from tools.trial_auto import paste, precheck, runner, ui_trial  # noqa: E402
+from aoqi_client.formation_code import base_race_of            # noqa: E402
+from aoqi_client.resources import Downloader, fetch_all       # noqa: E402
+from aoqi_sim import sources as sim_sources                   # noqa: E402
+from tools.arena_rank import capture, ui, win32               # noqa: E402
+from tools.trial_auto import batch as trial_batch             # noqa: E402
+from tools.trial_auto import paste, precheck, runner, system, ui_trial  # noqa: E402
 
 
 def _print_line(message):
@@ -57,9 +63,20 @@ def _build_parser():
                         help="填代码策略（M1 spike 用；默认 %(default)s）")
     parser.add_argument("--window-title", default=None,
                         help="游戏窗口标题子串（缺省用 My奥奇传说Pro）")
+    parser.add_argument("--cache", default=os.path.join(HERE, "cache"),
+                        help="官方资源缓存目录（相对路径按程序目录解析；默认 %(default)s）")
     parser.add_argument("--dry-run", action="store_true",
-                        help="只解析批次与预检代码，不驱动游戏（不需要管理员）")
+                        help="只解析批次与预检代码，不驱动游戏、不加载资源（不需要管理员）")
     return parser
+
+
+def _resolve_cache(value):
+    """缓存目录：相对路径按程序目录（本文件所在目录）解析，与 roster_main.py 约定一致。"""
+    if not value:
+        return os.path.join(HERE, "cache")
+    if os.path.isabs(value):
+        return value
+    return os.path.abspath(os.path.join(HERE, value))
 
 
 def _describe_batch(batch):
@@ -72,9 +89,26 @@ def _describe_batch(batch):
                        "：" + exp["note"] if exp["note"] else ""))
 
 
+def _setup_lines(batch):
+    """本批白板设定与手动设定的中文行（`confirm_setup` 与 `--dry-run` 共用）。"""
+    whiteboard = batch.get("whiteboard") if isinstance(batch, dict) else None
+    lines = []
+    if whiteboard:
+        lines.append("本批白板设定（滑条手设，不能随代码导入）：")
+        for key, value in whiteboard.items():
+            lines.append("  %s：%s" % (key, value))
+    else:
+        lines.append("本批不含白板。")
+    manual = (batch.get("manual_setup") or "") if isinstance(batch, dict) else ""
+    lines.append("手动设定（抓包拿不到、游戏里当前实际存在的全部手动改动）：%s" % (manual or "无"))
+    return lines
+
+
 def _dry_run(batch):
-    """只做批次解析与代码预检，不碰游戏；返回退出码。"""
+    """只做批次解析与代码预检，不碰游戏、不加载资源；返回退出码。"""
     _describe_batch(batch)
+    for line in _setup_lines(batch):
+        _print_line(line)
     all_ok = True
     for index, exp in enumerate(batch["experiments"], 1):
         checked = precheck.precheck_experiment(exp)
@@ -92,7 +126,64 @@ def _dry_run(batch):
     return 0 if all_ok else 1
 
 
-def _build_deps(hwnd, target, out_dir, strategy, log):
+def make_base_of(src):
+    """`src["dictionary"]` → raceId→本体 raceId 的映射函数（战报核对用）。
+
+    图鉴键是字符串 raceId，记录里也有 raceId；两者都试，缺 raceId 的记录跳过。
+    """
+    records = {}
+    for key, record in (src.get("dictionary") or {}).items():
+        if not isinstance(record, dict):
+            continue
+        race_id = record.get("raceId")
+        if isinstance(race_id, bool) or not isinstance(race_id, int):
+            try:
+                race_id = int(record.get("raceId") or key)
+            except (TypeError, ValueError):
+                continue
+        records[int(race_id)] = record
+    return lambda race: base_race_of(records, race)
+
+
+def confirm_setup(batch, input_fn=input, print_fn=_print_line):
+    """启动前打印本批白板设定/手动设定，确认游戏实际状态后按回车开始；输入 q 取消。
+
+    返回 False 表示用户取消。手动改动跨批次保留（修复规格第二节第 7 条），所以这里
+    要求用户确认「上一批没改回的改动也在清单里」。
+    """
+    for line in _setup_lines(batch):
+        print_fn(line)
+    print_fn("提醒：上一批的手动养成改动如果没改回，仍在游戏里。")
+    print_fn("确认游戏里的实际状态与上面一致后按回车开始，输入 q 取消：")
+    answer = input_fn("")
+    return str(answer).strip().lower() != "q"
+
+
+def summary_lines(outcome, out_dir=None):
+    """批次结束的中文汇总行：成功/失败（逐场原因）/未执行、停批原因、产物目录。"""
+    outcome = outcome if isinstance(outcome, dict) else {}
+    results = list(outcome.get("results") or [])
+    unrun = list(outcome.get("unrun") or [])
+    found = [run for run in results if run.get("status") == "found"]
+    failed = [run for run in results if run.get("status") != "found"]
+    lines = ["跑批汇总：成功 %d 场，失败 %d 场，未执行 %d 场"
+             % (len(found), len(failed), len(unrun))]
+    for run in failed:
+        lines.append("  失败（%s）：%s" % (run.get("name") or "?", run.get("reason") or "未知原因"))
+    if unrun:
+        lines.append("  未执行：%s"
+                     % "、".join("%s（第 %s 场）" % (item.get("name"), item.get("index"))
+                                 for item in unrun))
+    if outcome.get("stopped"):
+        lines.append("停批：%s" % (outcome.get("stop_reason") or "未知原因"))
+    else:
+        lines.append("没有停批。")
+    if out_dir:
+        lines.append("产物目录：%s" % out_dir)
+    return lines
+
+
+def _build_deps(hwnd, target, out_dir, strategy, log, src):
     """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。"""
     clicker = ui.Clicker(target)
     raw_dir = os.path.join(out_dir, "raw")
@@ -122,7 +213,11 @@ def _build_deps(hwnd, target, out_dir, strategy, log):
             _pause(0.4)
         entry = ui_trial.MY_IMPORT_ENTRY if side == "left" else ui_trial.OPPONENT_IMPORT_ENTRY
         clicker.click(*entry)
-        ui_trial.wait_for_state(hwnd, ui_trial.STATE_IMPORT_DIALOG, timeout=5.0, log=log)
+        # 修复规格 2026-10-25 之后：等导入框失败即停，不再继续粘贴（否则粘到别的界面）
+        if not ui_trial.wait_for_state(hwnd, ui_trial.STATE_IMPORT_DIALOG,
+                                       timeout=5.0, log=log)[0]:
+            log("导入框没有出现（wait_for_state 超时），本场判失败")
+            return False
         try:
             paste.import_code(target, ui_trial.IMPORT_FIELD, code, strategy,
                               top_hwnd=hwnd, clicker=clicker, log=log)
@@ -135,9 +230,9 @@ def _build_deps(hwnd, target, out_dir, strategy, log):
         return True
 
     def import_ok():
+        # 界面像素探针只做早期拦截（不参与成功判定）：真正的成功判定在战报核对里。
         # TODO(M2)：这里只看「阵型区已填充」+「没有导入失败弹窗」。上一场遗留/我方刚导入都会让
-        # 「已填充」为真，不能证明**本次**代码真的生效（规格反目标：粘错/粘半截还照跑）。
-        # M2 真机校准时要补更强校验：先清空/记录导入前阵容指纹，再比导入后的变化。
+        # 「已填充」为真，不能证明**本次**代码真的生效；错配会被战报核对拦下并立即停批。
         if ui_trial.match_state(hwnd, ui_trial.STATE_IMPORT_FAILED):
             log("导入后出现「阵型代码有误/已过期」提示")
             return False
@@ -200,11 +295,23 @@ def _build_deps(hwnd, target, out_dir, strategy, log):
         goto_trial_setup=goto_trial_setup,
         discard_raw=discard_raw,
         parse=runner.default_parse,
+        base_of=make_base_of(src),
+        desktop_locked=system.desktop_locked,
+        recover=lambda: ui_trial.recover_after_abort(hwnd, log=log),
         sleep=_pause,
         log=log,
         should_abort=ui.escape_pressed,
     )
     return deps, cleanup
+
+
+def _load_src(cache_dir):
+    """加载官方资源（图鉴等），返回 `(src, resources_version)`；失败抛异常由 main 处理。"""
+    fetched = fetch_all(Downloader(cache_dir), keys=sim_sources.KEYS, log=_print_line)
+    src = sim_sources.load_sources(fetched.files, fetched.provenance)
+    provenance = src.get("provenance") if isinstance(src, dict) else None
+    version = provenance.get("manifest_version") if isinstance(provenance, dict) else None
+    return src, version
 
 
 def main(argv=None):
@@ -247,6 +354,24 @@ def main(argv=None):
     if not ui.wait_until_restored(hwnd, log=_print_line):
         _print_line("窗口一直处于最小化（或按了 ESC），退出。")
         return 1
+
+    # 官方资源：战报核对需要 raceId→本体映射；加载失败拒绝启动，不退回「不核对」
+    cache_dir = _resolve_cache(args.cache)
+    _print_line("加载官方资源（战报核对需要图鉴）：%s" % cache_dir)
+    try:
+        src, resources_version = _load_src(cache_dir)
+    except Exception as exc:  # noqa: BLE001 资源不可用属于环境问题
+        _print_line("加载官方资源失败（战报核对需要图鉴，不能跳过）：%s: %s"
+                    % (type(exc).__name__, exc))
+        return 3
+    batch["resources_version"] = resources_version
+    batch["strategy"] = args.strategy
+
+    _print_line("请先关闭 Windows 自动锁屏，锁屏后工具会停批。")
+    if not confirm_setup(batch, print_fn=_print_line):
+        _print_line("已取消。")
+        return 1
+
     try:
         os.makedirs(args.out, exist_ok=True)
     except OSError as exc:
@@ -259,31 +384,34 @@ def main(argv=None):
             _print_line("已取消。")
             return 1
 
-    deps, cleanup = _build_deps(hwnd, target, args.out, args.strategy, _print_line)
-    results = []
-    aborted = False
+    deps, cleanup = _build_deps(hwnd, target, args.out, args.strategy, _print_line, src)
+    outcome = {"results": [], "stopped": False, "stop_reason": None, "unrun": []}
+    interrupted = False
+    system.keep_awake()
     try:
-        results = runner.run_batch(batch, deps, args.out, keep_raw=args.keep_raw)
+        outcome = runner.run_batch(batch, deps, args.out, keep_raw=args.keep_raw)
     except KeyboardInterrupt:
         _print_line("已按 Ctrl+C 中止。")
-        aborted = True
+        interrupted = True
     except Exception as exc:  # noqa: BLE001 致命异常：收尾后再退出
         _print_line("跑批异常中断：%s: %s" % (type(exc).__name__, exc))
-        aborted = True
+        interrupted = True
     finally:
+        system.allow_sleep()
         cleanup()
 
-    if (aborted or len(results) < len(batch["experiments"]) or ui.escape_pressed()
-            or any(str(result.get("reason") or "").startswith("已中止") for result in results)):
+    if interrupted:
+        # 停批清场已由 runner 在停批时调用；这里只兜 Ctrl+C / 致命异常留下的界面
         ui_trial.recover_after_abort(hwnd, log=_print_line)
-
-    found = sum(1 for result in results if result.get("status") == "found")
-    failed = len(results) - found
-    _print_line("跑完：成功 %d 场，失败 %d 场；manifest：%s"
-                % (found, failed, os.path.join(args.out, "manifest.json")))
-    if failed == 0 and found == len(batch["experiments"]):
-        return 0
-    return 1
+    for line in summary_lines(outcome, args.out):
+        _print_line(line)
+    if interrupted:
+        return 1
+    if outcome.get("stopped") or outcome.get("unrun"):
+        return 1
+    if any(run.get("status") != "found" for run in outcome.get("results") or []):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

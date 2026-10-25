@@ -18,6 +18,8 @@ if ROOT not in sys.path:
 from aoqi_client.formation_code import game_encode          # noqa: E402
 from tools.trial_auto import batch as batch_mod             # noqa: E402
 from tools.trial_auto import paste, precheck, runner, ui_trial  # noqa: E402
+from tools.trial_auto import run_batch as run_batch_mod     # noqa: E402
+from tools.trial_auto import system as system_mod           # noqa: E402
 
 
 # ---------------------------------------------------------------- 测试数据
@@ -908,6 +910,21 @@ def test_mismatch_stops_batch_immediately(tmp_path):
     assert outcome["unrun"] == [{"name": "trial-b", "index": 1},
                                 {"name": "trial-c", "index": 1}]
     assert calls["recover"] == 1
+    # 清场成功要落进清单（规格 4.4：回不去要写明，回去也要记）
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["recover"] is True
+
+
+def test_recover_failure_recorded_in_manifest(tmp_path):
+    # 规格 4.4：停批清场回不去时在清单里写明（recover=False）
+    batch = _write_three_experiment_batch(names=("trial-a",))
+    outcome = runner.run_batch(batch, FakeDeps(parse_result=_mismatch_payload(),
+                                               recover=lambda: False), str(tmp_path))
+
+    assert outcome["stopped"] is True
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["recover"] is False
+    assert manifest["stopped"] is True
 
 
 def test_two_consecutive_other_failures_stop(tmp_path):
@@ -1011,6 +1028,8 @@ def test_locked_desktop_stops_before_game(tmp_path):
     assert [entry["status"] for entry in manifest["experiments"]] == ["unrun"] * 3
     assert [entry["status_text"] for entry in manifest["experiments"]] == ["未执行"] * 3
     assert manifest["stop_reason"] == outcome["stop_reason"]
+    # 没有提供 recover 时清单写 null（而不是假装清场成功）
+    assert manifest["recover"] is None
 
 
 def test_manifest_has_new_fields(tmp_path):
@@ -1086,3 +1105,70 @@ def test_trial_coordinates_are_placeholders_and_uncalibrated():
     if not ui_trial.STATE_PROBES:
         for state in ui_trial.REQUIRED_STATES:
             assert any(state in item for item in missing)
+
+
+# ================================================================ run_batch 入口（修复规格 2026-10-25 之后）
+def test_make_base_of_follows_group_chain():
+    src = {"dictionary": {"7317": {"raceId": 7317, "groupRaceId": 7315},
+                          "7315": {"raceId": 7315, "groupRaceId": 7301},
+                          "7301": {"raceId": 7301, "groupRaceId": 0}}}
+    assert run_batch_mod.make_base_of(src)(7317) == 7301
+
+
+def test_confirm_setup_prints_whiteboard_and_reminder():
+    lines = []
+    ok = run_batch_mod.confirm_setup({"whiteboard": WB, "manual_setup": "冥皇卸诛敌不息"},
+                                     input_fn=lambda _prompt: "", print_fn=lines.append)
+    text = "\n".join(lines)
+    assert ok and "1000000000" in text                       # 数值原样打印
+    assert "冥皇卸诛敌不息" in text and "上一批的手动养成改动" in text
+    assert "确认游戏里的实际状态与上面一致" in text
+
+
+def test_confirm_setup_q_cancels():
+    assert run_batch_mod.confirm_setup({"whiteboard": None, "manual_setup": ""},
+                                       input_fn=lambda _prompt: "q",
+                                       print_fn=lambda _line: None) is False
+    lines = []
+    run_batch_mod.confirm_setup({"whiteboard": None, "manual_setup": ""},
+                                input_fn=lambda _prompt: "", print_fn=lines.append)
+    text = "\n".join(lines)
+    assert "本批不含白板" in text and "无" in text
+
+
+def test_summary_lines_lists_failures_and_unrun():
+    outcome = {"results": [{"name": "x1", "status": "found", "reason": None},
+                           {"name": "x2", "status": "failed",
+                            "failure_kind": "mismatch",
+                            "reason": "左阵 4 号格：预期 7580，战报 无"}],
+               "stopped": True, "stop_reason": "x2 阵容错配",
+               "unrun": [{"name": "x3", "index": 1}]}
+    text = "\n".join(run_batch_mod.summary_lines(outcome))
+    assert "停批" in text and "x2 阵容错配" in text and "x3" in text
+    assert "成功 1 场" in text and "失败 1 场" in text and "未执行 1 场" in text
+
+
+def test_summary_lines_output_dir():
+    outcome = {"results": [], "stopped": False, "stop_reason": None, "unrun": []}
+    text = "\n".join(run_batch_mod.summary_lines(outcome, "output/精灵试用/auto/x"))
+    assert "产物目录" in text and "output/精灵试用/auto/x" in text
+    assert "没有停批" in text
+
+
+def test_dry_run_does_not_load_resources(monkeypatch, tmp_path):
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("--dry-run 不应加载官方资源")
+
+    monkeypatch.setattr(run_batch_mod, "fetch_all", _boom)
+    path = tmp_path / "batch.json"
+    path.write_text(json.dumps(_batch_obj(), ensure_ascii=False), encoding="utf-8")
+    code = run_batch_mod.main(["--batch", str(path), "--out", str(tmp_path / "out"),
+                               "--dry-run"])
+    assert code == 0
+
+
+def test_system_helpers_return_bool_and_never_raise():
+    # 防睡眠/锁屏检测的封装：本机是否有窗口都不该抛异常；返回布尔供 runner 判定
+    assert isinstance(system_mod.keep_awake(), bool)
+    assert isinstance(system_mod.allow_sleep(), bool)
+    assert isinstance(system_mod.desktop_locked(), bool)
