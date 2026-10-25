@@ -83,6 +83,17 @@ def test_skill_entry_includes_total_multiplier_metadata():
         "id": 207111, "multiplier": 3.0, "split_total": 9.0, "count": 3, "clauses": []}
 
 
+def test_skill_entry_uses_main_attack_multiplier_with_later_total_clause():
+    desc = ("攻击1位精灵，造成300%攻击伤害；"
+            "出手后，令目标所在横排精灵合计受到自身300%双攻最大值的毁灭伤害")
+    src = {"skills": {"207259": {"name": "璨金超杀", "desc": desc}}}
+    entry = skill_entry(src, "207259")
+    assert entry["id"] == 207259
+    assert entry["multiplier"] == 3.0
+    assert "split_total" not in entry
+    assert any("合计" in clause for clause in entry["clauses"])
+
+
 def test_skill_entry_copies_target_rule():
     src = {"skills": {"209001": {"name": "指定目标", "desc":
             "优先攻击敌阵极限战斗力最高的1位精灵，造成200%攻击伤害"}}}
@@ -96,6 +107,16 @@ def test_skill_entry_copies_target_rule():
     assert entry["target_rule"] == {"kind": "战力最高"} and entry["multiplier"] == 2.0
     assert entry["attack_range"] == "近身" and entry["damage_kind"] == "magic"
     assert entry["kind_hint"] == "ultimate" and entry["skill_class"] == official["209001"]
+
+
+def test_skill_entry_no_attack_keeps_multiplier_unknown():
+    from aoqi_sim.skills import parse_skill
+
+    desc = "辅助己阵所有精灵，获得[圣魔护佑]"
+    assert parse_skill(desc)["attack"]["no_attack"] is True
+    src = {"skills": {"206853": {"name": "辅助技", "desc": desc}}}
+    entry = skill_entry(src, "206853")
+    assert entry["multiplier"] is None
 
 
 def test_skill_book_collects_ids_in_order_and_infers_kind():

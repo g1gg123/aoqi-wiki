@@ -81,7 +81,15 @@ def skill_entry(src, sid):
     fields = skill_kind_fields(sid, src.get("skill_class"), legacy_kind_hint(sid))
     parsed = parse_skill(desc, fields)
     attack = parsed["attack"] or {}
-    entry = {"id": sid, "multiplier": skill_multiplier(desc),
+    # 骨架倍率优先：主攻击子句已解析出倍率时就用它，只有骨架缺失（None）才回退
+    # damage.skill_multiplier(desc)（后者对含「合计」的文案一律返回 None）。
+    # no_attack 的辅助技不预测伤害：骨架里的 0.0 只是「不攻击」占位，entry 保持未知（旧行为 None）。
+    multiplier = attack.get("multiplier") if attack else None
+    if attack.get("no_attack"):
+        multiplier = None
+    if multiplier is None and not attack.get("no_attack"):
+        multiplier = skill_multiplier(desc)
+    entry = {"id": sid, "multiplier": multiplier,
              "count": attack.get("count", 1), "clauses": parsed["clauses"]}
     if "split_total" in attack:
         # 合计倍率：引擎按实际受击目标数平分；multiplier 记满目标时每个目标的倍率。
