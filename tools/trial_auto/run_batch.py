@@ -356,6 +356,102 @@ def left_skin_problems(experiments, base_of):
     return problems
 
 
+def _hero_entries(obj):
+    """游戏格式阵型 → `lineup.hero_candidates` 的条目（主精灵 + 契约/召唤；携带 ar=2 不授予）。"""
+    entries = []
+    for pet in obj.get("ps") or []:
+        if not isinstance(pet, dict):
+            continue
+        entries.append({"p": pet.get("p", -1), "r": pet.get("r")})
+        link = pet.get("a")
+        if isinstance(link, dict):
+            kind = "神使" if pet.get("ar") == 2 else "召唤"
+            entries.append({"p": link.get("p", pet.get("p", -1)), "r": link.get("r"),
+                            "relation_kind": kind})
+    return entries
+
+
+def hero_skill_problems(experiments, src):
+    """检查双方代码写的英雄技与上阵英雄是否一致（2026-10-26 批次 1：代码没写英雄技，
+    游戏仍按上阵的[灵初]天鹰守域·阿瑞斯自动生效 307616，开战后战报核对才发现、白跑一场）。
+
+    上阵有英雄技授予者而代码没写、或写的不在候选里 → 一条问题；没有授予者却写了英雄技也记。
+    返回 [{"experiment", "side", "code_hero", "candidates": {技能号: [授予者]}}]。
+    """
+    from aoqi_sim import lineup as sim_lineup
+    problems = []
+    for experiment in experiments or []:
+        if not isinstance(experiment, dict):
+            continue
+        for side in ("left", "right"):
+            parsed = game_parse(experiment.get("%s_code" % side))
+            if not isinstance(parsed, dict) or not parsed.get("ok"):
+                continue
+            obj = parsed.get("object")
+            if not isinstance(obj, dict):
+                continue
+            hero = ((obj.get("sc") or {}).get("h") or {}).get("i") or 0
+            granted, _all = sim_lineup.hero_candidates(src, _hero_entries(obj))
+            candidates = {k: v for k, v in granted.items() if v}
+            if (candidates and hero not in candidates) or (not candidates and hero):
+                problems.append({"experiment": experiment.get("name"), "side": side,
+                                 "code_hero": hero, "candidates": candidates})
+    return problems
+
+
+def summoner_problems(experiments, src):
+    """召唤师（职业编码含 26/36）没写契约的格子（2026-10-26 b2：右阵[灵初]万始归终·极
+    没写契约，游戏自动带上上次的契约[灵初]炽狱狂神·龙炎，战报多出单位、核对不通过）。
+
+    返回 [{"experiment", "side", "slot", "race", "name"}]。
+    """
+    from aoqi_sim import lineup as sim_lineup
+    problems = []
+    for experiment in experiments or []:
+        if not isinstance(experiment, dict):
+            continue
+        for side in ("left", "right"):
+            parsed = game_parse(experiment.get("%s_code" % side))
+            if not isinstance(parsed, dict) or not parsed.get("ok"):
+                continue
+            for pet in (parsed.get("object") or {}).get("ps") or []:
+                if not isinstance(pet, dict) or isinstance(pet.get("a"), dict):
+                    continue
+                record = sim_lineup._pet_of(src, pet.get("r")) or {}
+                codes = str(record.get("job") or "").replace(",", "-").split("-")
+                if "26" in codes or "36" in codes:
+                    problems.append({"experiment": experiment.get("name"), "side": side,
+                                     "slot": pet.get("p"), "race": pet.get("r"),
+                                     "name": record.get("orgName")})
+    return problems
+
+
+def summoner_lines(problems):
+    """召唤师没写契约的中文说明行。"""
+    return ["实验「%s」%s %s 号格的%s是召唤师，代码没写契约，游戏会自动带上上次的契约，"
+            "请在代码里写明契约精灵"
+            % (p.get("experiment"), "左阵" if p.get("side") == "left" else "右阵",
+               p.get("slot"), p.get("name") or p.get("race"))
+            for p in problems or []]
+
+
+def hero_skill_lines(problems):
+    """英雄技问题的中文说明行。"""
+    lines = []
+    for problem in problems or []:
+        side = "左阵" if problem.get("side") == "left" else "右阵"
+        cands = problem.get("candidates") or {}
+        if cands:
+            want = "；".join("%s（%s）" % (k, "、".join(v)) for k, v in sorted(cands.items()))
+            lines.append("实验「%s」%s代码英雄技写的是 %s，但上阵英雄的英雄技是 %s，"
+                         "游戏会自动生效其中一个，请在代码 sc.h.i 写明"
+                         % (problem.get("experiment"), side, problem.get("code_hero") or "无", want))
+        else:
+            lines.append("实验「%s」%s代码写了英雄技 %s，但上阵没有能授予它的英雄"
+                         % (problem.get("experiment"), side, problem.get("code_hero")))
+    return lines
+
+
 def left_skin_lines(problems, allow_skins=False):
     """左阵皮肤问题的中文说明行；`allow_skins` 时前面加「警告：」（2.1）。"""
     prefix = "警告：" if allow_skins else ""
@@ -411,6 +507,10 @@ def summary_lines(outcome, out_dir=None):
 UI_SETTLE = 0.8
 
 
+IMPORT_RETRIES = 2          # 「代码有误」时重输的次数
+IMPORT_REJECTED = "rejected"  # 单次导入：游戏判代码有误
+
+
 def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=None):
     """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。
 
@@ -418,7 +518,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
     `wrap_skip_import` 包住真实导入函数（不点击、不输入，阵容保持游戏里现有的），
     `import_ok` 照常检查（3.4）。
     """
-    clicker = ui.Clicker(target)
+    clicker = ui.Clicker(target, top=hwnd)
     raw_dir = os.path.join(out_dir, "raw")
     state = {"etl": None, "raw": None, "seq": 0}
 
@@ -436,6 +536,22 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
         return ui_trial.wait_for_state(hwnd, state, timeout=timeout, log=log)[0]
 
     def paste_import(side, code):
+        """导入一侧代码；游戏提示「代码有误」时回主界面重输，最多再试 IMPORT_RETRIES 次。
+
+        2026-10-26 big-1b-ares：同一份代码第 1 场导入成功、第 2 场提示「代码有误」，
+        是逐字输入偶发丢字，不是代码问题，所以只对这种失败重试。
+        """
+        for attempt in range(IMPORT_RETRIES + 1):
+            result = _paste_import_once(side, code)
+            if result != IMPORT_REJECTED:
+                return result
+            if attempt < IMPORT_RETRIES:
+                log("游戏判代码有误（第 %d 次），回主界面重新输入" % (attempt + 1))
+                if not goto_trial_setup():
+                    return False
+        return False
+
+    def _paste_import_once(side, code):
         """主界面 → 布阵页 → 导入框 → 逐字输入 → 预览框确定导入 → 关布阵页回主界面。"""
         clicker.click(*(ui_trial.LEFT_LINEUP if side == "left" else ui_trial.RIGHT_LINEUP))
         if not _wait(ui_trial.STATE_LINEUP, 8.0):
@@ -453,7 +569,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
             return False
         _pause(UI_SETTLE)
         try:
-            paste.import_code(target, ui_trial.IMPORT_FIELD, code, strategy,
+            paste.import_code(clicker.refresh(), ui_trial.IMPORT_FIELD, code, strategy,
                               top_hwnd=hwnd, clicker=clicker, log=log)
         except paste.PasteError as exc:
             log("粘贴代码失败：%s" % exc)
@@ -466,7 +582,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
             found, _elapsed = ui_trial.wait_for_any(hwnd, waiting, timeout=6.0, log=log)
         if found == ui_trial.STATE_IMPORT_FAILED:
             log("游戏提示「阵型代码有误，导入失败」")
-            return False
+            return IMPORT_REJECTED
         if found != ui_trial.STATE_IMPORT_PREVIEW:
             log("导入预览框没有出现，本场判失败")
             return False
@@ -647,6 +763,14 @@ def main(argv=None):
             _print_line("已退出：请把左阵代码改成本体编号后重跑"
                         "（或用 --allow-left-skins 只告警继续）。")
             return 2
+
+    hero_problems = hero_skill_problems(batch.get("experiments"), src)
+    lone_summoners = summoner_problems(batch.get("experiments"), src)
+    if hero_problems or lone_summoners:
+        for line in hero_skill_lines(hero_problems) + summoner_lines(lone_summoners):
+            _print_line(line)
+        _print_line("已退出：请改好代码里的英雄技或契约后重跑。")
+        return 2
 
     _print_line("请先关闭 Windows 自动锁屏，锁屏后工具会停批。")
     if not confirm_setup(batch, print_fn=_print_line, skip_import_sides=skip_sides):

@@ -627,7 +627,7 @@ def test_manual_check_import_loop_command_writes_log(tmp_path, monkeypatch):
     deps = LoopDeps()
     monkeypatch.setattr(manual_check.ui, "game_window",
                         lambda *a, **k: (1, 2, (960, 560)))
-    monkeypatch.setattr(manual_check.ui, "Clicker", lambda target: FakeClicker())
+    monkeypatch.setattr(manual_check.ui, "Clicker", lambda target, top=None: FakeClicker())
     monkeypatch.setattr(manual_check.ui_trial, "current_state",
                         lambda *a, **k: ui_trial.STATE_TRIAL_SETUP)
     monkeypatch.setattr(manual_check.run_batch, "_build_deps",
@@ -684,7 +684,7 @@ def test_manual_check_skip_cli(monkeypatch):
     clicker = FakeClicker()
     monkeypatch.setattr(manual_check.ui, "game_window",
                         lambda *a, **k: (1, 2, (960, 560)))
-    monkeypatch.setattr(manual_check.ui, "Clicker", lambda target: clicker)
+    monkeypatch.setattr(manual_check.ui, "Clicker", lambda target, top=None: clicker)
     monkeypatch.setattr(manual_check.ui_trial, "current_state",
                         lambda *a, **k: ui_trial.STATE_BATTLE_RUNNING)
     assert manual_check.main(["skip"]) == 0

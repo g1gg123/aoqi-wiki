@@ -270,3 +270,19 @@ def test_whiteboard_not_declared_skips_hp_check():
     result = _verify([_f(1, 1, 7580, 4), _f(2, 1, 6400, 2)], LEFT, RIGHT)
     assert result["ok"] is True
     assert result["whiteboard"] == []
+
+
+def _with_ics(fighter, ics):
+    fighter["identity_flags"]["ics"] = ics
+    return fighter
+
+
+@pytest.mark.parametrize("ics,ok", [(True, True), (None, True), (False, False)])
+def test_link_must_be_contract_in_report(ics, ok):
+    """代码写了契约、战报里同种族单位契约标记显式为假 → 不一致（2026-10-26 b1-ji-right-1）。"""
+    left = _code([{"p": 0, "r": 7532, "ar": 1, "a": {"p": 3, "r": 6567}}])
+    result = _verify([_f(1, 1, 7532, 0), _with_ics(_f(1, 2, 6567, 3), ics), _f(2, 1, 6400, 2)],
+                     left, RIGHT)
+    assert result["ok"] is ok
+    if not ok:
+        assert any("不是契约" in problem for problem in result["problems"])

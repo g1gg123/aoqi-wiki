@@ -272,7 +272,7 @@ def main(argv):
             print("参数有误：%s" % exc)
             return 2
     hwnd, target, _size = ui.game_window()
-    clicker = ui.Clicker(target)
+    clicker = ui.Clicker(target, top=hwnd)
     print("当前界面：%s" % ui_trial.state_label(ui_trial.current_state(hwnd)))
     if cmd == "state":
         return 0

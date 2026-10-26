@@ -1332,3 +1332,28 @@ def test_cache_default_is_repo_root_cache():
         == expected
     assert run_batch_mod._resolve_cache(None) == expected
     assert run_batch_mod._resolve_cache("cache") == os.path.abspath(expected)
+
+
+def test_clicker_refreshes_stale_target(monkeypatch):
+    """目标子窗口失效时，Clicker 按顶层窗口重新找 CEF 窗口再投递（2026-10-26 批次 1 卡死）。"""
+    from tools.arena_rank import ui as arena_ui
+    posted = []
+    monkeypatch.setattr(arena_ui, "background_activate", lambda _h: None)
+    monkeypatch.setattr(arena_ui, "find_cef_target", lambda top: 222)
+
+    class _User32(object):
+        def IsWindow(self, h):
+            return h == 222
+
+        def PostMessageW(self, h, *_a):
+            posted.append(h)
+            return 1
+
+    monkeypatch.setattr(arena_ui, "user32", _User32())
+    clicker = arena_ui.Clicker(111, top=999)
+    clicker.click(10, 10, settle=0)
+    assert clicker.target == 222
+    assert set(posted) == {222}
+    # 不给顶层窗口时保持旧行为
+    plain = arena_ui.Clicker(111)
+    assert plain.refresh() == 111

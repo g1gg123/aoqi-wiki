@@ -140,13 +140,24 @@ def background_activate(target):
 class Clicker(object):
     """后台点击器：向 CEF 窗口投递鼠标消息，不抢前台、不动真实鼠标。"""
 
-    def __init__(self, target):
+    def __init__(self, target, top=None):
         self.target = target
+        # 给了顶层窗口时，目标子窗口失效就按顶层窗口重新找（2026-10-26 跑批：
+        # 中途点击与输入全部无效、5 分钟回不了主界面，换新句柄后一次就退回）
+        self.top = top
         background_activate(target)
+
+    def refresh(self):
+        """目标子窗口已失效时重新找 CEF 窗口；返回当前目标。"""
+        if self.top and not user32.IsWindow(self.target):
+            self.target = find_cef_target(self.top)
+            background_activate(self.target)
+        return self.target
 
     def click(self, x, y, settle=0.03):
         if not (0 <= x < VIEWPORT[0] and 0 <= y < VIEWPORT[1]):
             raise UiError("点击坐标 (%d,%d) 超出 960×560 视口" % (x, y))
+        self.refresh()
         lparam = _mk_lparam(x, y)
         user32.PostMessageW(self.target, WM_MOUSEMOVE, 0, lparam)
         time.sleep(settle)

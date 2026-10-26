@@ -369,6 +369,7 @@ def _side_label(side):
 
 
 # ---------------------------------------------------------------- 真实滚轮（切前台）
+FOREGROUND_TRIES = 3
 def foreground_wheel(hwnd, client_xy, notches, log=None, settle=0.6):
     """短暂把游戏切到前台，鼠标移到 `client_xy` 用真实滚轮滚 `notches` 格（正数向下），
     然后把鼠标位置与原前台窗口还原。切不到前台抛 `BonusError`（不在别的窗口上滚）。"""
@@ -384,7 +385,12 @@ def foreground_wheel(hwnd, client_xy, notches, log=None, settle=0.6):
     user32.GetCursorPos(ctypes.byref(point))
     previous = user32.GetForegroundWindow()
     try:
-        if not win32.force_foreground(hwnd):
+        # 2026-10-26 big-2-qc2：偶发一次切前台失败就丢了整场，改成隔 0.5 秒再试，共 3 次
+        for _attempt in range(FOREGROUND_TRIES):
+            if win32.force_foreground(hwnd):
+                break
+            time.sleep(0.5)
+        else:
             raise BonusError("没能把游戏窗口切到前台，取消滚动（避免滚到别的窗口）")
         screen_x, screen_y = win32.client_to_screen(hwnd, client_xy[0], client_xy[1])
         user32.SetCursorPos(screen_x, screen_y)

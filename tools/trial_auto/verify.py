@@ -202,6 +202,11 @@ def _check_side(fighters, team, side, matched, base_of, heroes, label):
                             % (label, unit["slot"], ROLE_NAMES[unit["role"]], unit["race"]))
             continue
         matched.add(index)
+        if unit["role"] == "link" and _flags(fighters[index]).get("ics") is False:
+            # 2026-10-26 b1-ji-right-1：代码写了契约，游戏却把龙炎当独立精灵上阵（ics 假、
+            # 极整场没变身），种族对得上、旧核对放过了；契约标记显式为假就判不一致
+            problems.append("%s %d 号格：预期契约/召唤精灵 raceId %d，战报里它不是契约（ics 假）"
+                            % (label, unit["slot"], unit["race"]))
         if unit["role"] == "main":
             matched_main.append((unit["slot"], _int_or_none(fighters[index].get("race_id"))))
     for unit in side["units"]:
