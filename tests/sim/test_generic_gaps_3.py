@@ -2,7 +2,8 @@
 """通用缺口第 3 批（英雄技「技能效果」）的验收测试。
 
 规格 `docs/research/2026-10-20-通用缺口第3批实现规格.md`：H1 通用入口、H2 王血不朽、H3 时轮溯宇、
-H4 剑纵星澜、H5 恒灭终末只登记、H6 破天道魂断归墟，以及 H1-4 新增的选择器与条件。
+H4 剑纵星澜、H5 恒灭终末（2026-10-26 起由 `plugins/hero/306362-恒灭终末.json` 建模，详细验收见
+`tests/sim/test_hengmie.py`）、H6 破天道魂断归墟，以及 H1-4 新增的选择器与条件。
 全部用合成图鉴记录与阵容，不读抓包/背包数据；`texts.GRANTERS` 只用来核对原文与授予者口径。
 """
 import copy
@@ -29,7 +30,7 @@ from tests.sim.test_trial_mode import RECIPE
 
 ALL_PLUGINS = load_dir("plugins")
 ENTRY_PLUGINS = load_dir("plugins/entries")
-HERO_PLUGIN_IDS = ("英雄技:306641", "英雄技:307434", "英雄技:307517", "英雄技:307605")
+HERO_PLUGIN_IDS = ("英雄技:306362", "英雄技:306641", "英雄技:307434", "英雄技:307517", "英雄技:307605")
 
 # 合成 raceId → (图鉴职业, 属性, 英雄技号)。测试不依赖真实 raceId，只有 heroSkillNo/职业/属性参与判定。
 RACE_SPEC = {
@@ -51,7 +52,7 @@ RACE_SPEC = {
     9303: ("31", "23", 0),
     9304: ("22", "24", 0),
     9305: ("32", "25", 0),
-    9401: ("29-21", "27", 306362),        # 恒灭终末授予者（只登记未建模）
+    9401: ("29-21", "27", 306362),        # 恒灭终末授予者（2026-10-26 起由插件建模）
 }
 SKIN_RACE = 9901                          # 9001 的皮肤：无英雄技，按本体归
 _DICTIONARY = {str(race): {"groupRaceId": 0, "attributes": element, "job": job,
@@ -105,7 +106,7 @@ def _enemy(**kw):
 # ---------------------------------------------------------------- H1 通用入口
 
 def test_h1_登记表按hero_skill_id索引且原文是当前资源口径():
-    assert sorted(heroes.HERO_PLUGINS) == [306641, 307434, 307517, 307605]
+    assert sorted(heroes.HERO_PLUGINS) == [306362, 306641, 307434, 307517, 307605]
     for sid, plugin in heroes.HERO_PLUGINS.items():
         assert plugin["hero"]["skill_id"] == sid
         assert plugin["id"] == "英雄技:%d" % sid
@@ -115,9 +116,11 @@ def test_h1_登记表按hero_skill_id索引且原文是当前资源口径():
     assert set(HERO_PLUGIN_IDS) <= set(ALL_PLUGINS)
     # 三个专用函数处理的英雄技不重复登记插件
     assert not set(heroes.BUILTIN_HERO_SKILLS) & set(heroes.HERO_PLUGINS)
-    # H5：官方词条表没有[恒灭之境]的说明
-    assert heroes.UNMODELED_HERO_SKILLS[306362] == "[恒灭之境] 无官方说明"
-    assert texts.ENTRY_TEXTS["恒灭之境"] is None
+    # 2026-10-26 恒灭之境实现之后：306362 由 `plugins/hero/306362-恒灭终末.json` 建模，
+    # 不再登记为未建模（`UNMODELED_HERO_SKILLS` 保留为空表给之后的英雄技用）。
+    assert heroes.UNMODELED_HERO_SKILLS == {}
+    assert 306362 in heroes.HERO_PLUGINS
+    assert texts.ENTRY_TEXTS["恒灭之境"] is None      # 官方词条表仍然没有[恒灭之境]的说明
 
 
 @pytest.mark.parametrize("team", [0, 1])
@@ -183,16 +186,21 @@ def test_h1_条件不成立时插件不生效也不计未建模():
 
 
 def test_h1_未建模英雄技写进sources_unmodeled且coverage能看到(tmp_path):
-    src = _src([306362])
+    # 2026-10-26 恒灭之境实现之后，306362 已由插件建模；这里换一个没有插件、也没有专用函数的合成技能号
+    # 验证「未建模」通路仍然保留。
+    unmodeled_skill = 955001
+    src = {"skills": {str(unmodeled_skill): {"name": "测试未建模",
+                                             "desc": "属性效果：…；技能效果：测试未建模效果"}},
+           "dictionary": copy.deepcopy(_DICTIONARY)}
     units = [_unit(0, 1, 0, 9401, hp=1000), _unit(0, 2, 1, 9002, hp=900), _enemy()]
-    info, _warnings = _add(306362, units, src=src)
+    info, _warnings = _add(unmodeled_skill, units, src=src)
     assert info["active"] is False and info["unmodeled"]["kind"] == "英雄技技能效果"
-    assert info["unmodeled"]["reason"] == "[恒灭之境] 无官方说明"
-    assert info["unmodeled"]["text"] == texts.HERO_EFFECT_TEXTS[306362]
+    assert info["unmodeled"]["reason"] == "未建模"
+    assert info["unmodeled"]["text"] == "测试未建模效果"
     hero_sources, unmodeled = {}, {}
     _record_hero_skill(info, hero_sources, unmodeled, 0)
-    assert hero_sources["0"]["skill_id"] == 306362 and "unmodeled" not in hero_sources["0"]
-    assert unmodeled["hero_skill:306362"]["name"] == "恒灭终末"
+    assert hero_sources["0"]["skill_id"] == unmodeled_skill and "unmodeled" not in hero_sources["0"]
+    assert unmodeled["hero_skill:%d" % unmodeled_skill]["name"] == "测试未建模"
 
     # coverage --input 也能看到英雄技技能效果未建模（H1-2.3）
     import battle_sim_main
@@ -204,10 +212,10 @@ def test_h1_未建模英雄技写进sources_unmodeled且coverage能看到(tmp_pa
                                  cache=None)
     assert battle_sim_main.cmd_coverage(args) == 0
     report = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
-    assert report["hero_skill"]["items"][0]["skill_id"] == 306362
-    assert report["hero_skill"]["items"][0]["reason"] == "[恒灭之境] 无官方说明"
+    assert report["hero_skill"]["items"][0]["skill_id"] == unmodeled_skill
+    assert report["hero_skill"]["items"][0]["reason"] == "未建模"
     text = (out / "coverage.txt").read_text(encoding="utf-8")
-    assert "英雄技技能效果未建模" in text and "恒灭之境" in text
+    assert "英雄技技能效果未建模" in text and "测试未建模" in text
 
 
 def test_h1_原文没有技能效果段与原文不可用():
@@ -329,10 +337,17 @@ def test_h1_试用链路写出hero_skill并挂到授予者():
 
 
 def test_h1_试用链路未建模进sources_unmodeled():
-    inp, _warnings = _trial_inp([(0, 9401), (1, 9002)], 306362)
-    row = inp["sources"]["unmodeled"]["hero_skill:306362"]
+    # 2026-10-26 恒灭之境实现之后 306362 已建模；这里换一个没有插件的合成技能号验证试用链路的未建模通路。
+    unmodeled_skill = 955001
+    src = _trial_src()
+    src["skills"][str(unmodeled_skill)] = {"name": "测试未建模",
+                                           "desc": "属性效果：…；技能效果：测试未建模效果"}
+    # 让授予者 9401（超级英雄）登记这个合成技能号，试用链路的英雄技资格校验才会放行
+    src["dictionary"]["9401"]["heroSkillNo"] = unmodeled_skill
+    inp, _warnings = _trial_inp([(0, 9401), (1, 9002)], unmodeled_skill, src=src)
+    row = inp["sources"]["unmodeled"]["hero_skill:%d" % unmodeled_skill]
     assert row["kind"] == "英雄技技能效果"
-    assert row["reason"] == "[恒灭之境] 无官方说明"
+    assert row["reason"] == "未建模"
     assert inp["sources"]["hero_skill"]["0"]["active"] is False
     engine = Engine(inp, dict(ALL_PLUGINS), handlers={}, scene_handlers={})
     engine.begin()
@@ -649,7 +664,7 @@ def test_h4_试用链路把不发原因写进sources_hero_skill():
     assert row["skipped"][0]["selector"] == "自身身前相邻1位精灵"
 
 
-# ---------------------------------------------------------------- H5 306362 恒灭终末（只登记）
+# ---------------------------------------------------------------- H5 306362 恒灭终末（2026-10-26 起由插件建模）
 
 def test_h5_base_job_kinds条件计数():
     def units(jobs):
@@ -669,16 +684,18 @@ def test_h5_base_job_kinds条件计数():
     assert heroes.evaluate_requires({"base_job_kinds_gte": 5}, four, 0)["active"] is False
 
 
-def test_h5_只登记未建模不猜效果():
+def test_h5_实现之后由插件建模_详细行为见test_hengmie():
+    """2026-10-26 恒灭之境实现之后：306362 不再是「只登记未建模」，改由插件按技能号挂到授予者身上；
+    计数、挂层与减魂的逐项验收见 `tests/sim/test_hengmie.py`。"""
     units = [_unit(0, 1, 0, 9401, hp=1000), _unit(0, 2, 1, 9002, hp=900),
-             _unit(0, 3, 2, 9004, hp=800), _unit(0, 4, 3, 9003, hp=700), _enemy()]
+             _unit(0, 3, 2, 9004, hp=800), _unit(0, 4, 3, 9003, hp=700),
+             _unit(0, 5, 4, 9005, hp=600), _enemy()]
     info, _warnings = _add(306362, units, src=_src([306362]))
-    assert info["unmodeled"]["reason"] == "[恒灭之境] 无官方说明"
-    assert "英雄技:306362" not in _plugin_ids(units[0])
-    engine = _engine(units)
-    engine.begin()
-    assert not any(status.name == "恒灭之境"
-                   for uid in engine.units for status in engine.statuses.all(uid))
+    assert info["active"] is True
+    assert info["plugin"] == "英雄技:306362"
+    assert "unmodeled" not in info
+    assert "英雄技:306362" in _plugin_ids(units[0])
+    assert units[0]["hero_granter_skill"] == 306362
 
 
 # ---------------------------------------------------------------- H6 306641 破天道魂断归墟
