@@ -8,7 +8,11 @@
   compare      对照模式：注入战报判定后运行，并找出与战报的第一处差异
   replay       逐步重放：按战报逐条执行并同步，分模块统计一致率（可一次多场）
   coverage     汇总战斗输入的未建模内容，或统计灵初精灵的建模状态
-退出码：0 完成，1 读取、校验或运行失败。
+
+阵型加成（2026-10-26）：`from-report --affix` 没给时取 `--code` 顶层 `a` 作为左阵加成；
+右阵加成优先取 `--right-affix`，否则 `--trial` 下取 `--right-code` 顶层 `a`，再否则沿用
+对手阵容的 `addpi`。`--right-code` 取不到或不合法时报中文错误、退出码 2。
+退出码：0 完成，1 读取、校验或运行失败，2 --right-code 的阵型加成取不到或不合法。
 """
 import argparse
 import json
@@ -18,7 +22,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from aoqi_client.formation_code import FormationCodeError, decode
+from aoqi_client.formation_code import FormationCodeError, decode, game_parse
 from aoqi_client.gamemsg import MessageError
 from aoqi_client.panel import PanelError
 from aoqi_client.pcap import PcapError
@@ -88,6 +92,61 @@ def _names(inp):
     return {u["uid"]: u["name"] for u in inp["units"]}
 
 
+class AffixCodeError(ValueError):
+    """阵型代码里的阵型加成档位取不到或不合法（--right-code，命令退出码 2）。"""
+
+
+def _affix_from_decoded(decoded):
+    """内部解码后的阵型代码顶层 `a` → 0–9 的整数；取不到返回 None（左阵沿用旧行为，不报错）。"""
+    if not isinstance(decoded, dict):
+        return None
+    value = decoded.get("a")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= 9 else None
+
+
+def affix_of_code(code, where="右阵"):
+    """游戏格式阵型代码顶层 `a` → 0–9 的整数；取不到或不合法抛 `AffixCodeError`（中文）。"""
+    parsed = game_parse(code)
+    if not parsed.get("ok"):
+        errors = "；".join(parsed.get("errors") or ["阵型代码不合法"])
+        raise AffixCodeError("%s阵型代码不合法：%s" % (where, errors))
+    obj = parsed.get("object")
+    if not isinstance(obj, dict) or "a" not in obj:
+        raise AffixCodeError("%s阵型代码里没有阵型加成 a（顶层 a 缺失，取不到加成档位）" % where)
+    value = obj.get("a")
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 9:
+        raise AffixCodeError("%s阵型代码的阵型加成 a=%r 不是 0–9 的整数" % (where, value))
+    return value
+
+
+def right_affix_of(a, trial, opponent_addpi, has_opponent_affix, warnings):
+    """右阵（队 1）阵型加成档位：`--right-affix` > `--right-code`（试用）> 对手 addpi > 0。
+
+    - `--right-affix` 优先于对手 `addpi`；非试用模式用它时追加一条 selection_warning；
+    - `--right-code` 只在 `--trial` 下生效（没给 `--right-affix` 时取顶层 `a`），
+      取不到或不合法抛 `AffixCodeError`；非试用模式给了一律忽略并记警告；
+    - 都不是时沿用对手阵容的 `addpi`（有则记原有警告），没有就 0。
+    """
+    explicit = getattr(a, "right_affix", None)
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or not 0 <= explicit <= 9:
+            raise AffixCodeError("--right-affix 必须是 0–9 的整数（实际是 %r）" % (explicit,))
+        if not trial:
+            warnings.append("敌方阵型加成取自 --right-affix=%d" % explicit)
+        return explicit
+    right_code = getattr(a, "right_code", None)
+    if right_code is not None:
+        if trial:
+            return affix_of_code(right_code, "右阵")
+        warnings.append("--right-code 只在试用模式（--trial）下生效，已忽略")
+    if has_opponent_affix:
+        warnings.append("敌方阵型加成取自对手阵容 addpi=%d（编号对应待验证）" % opponent_addpi)
+        return opponent_addpi
+    return 0
+
+
 def log_text(result, inp):
     names = _names(inp)
     n = lambda uid: "%s(%s)" % (names.get(uid, uid), uid)
@@ -148,8 +207,9 @@ def _fetch_sources(a):
 
 def cmd_from_report(a, downloader):
     target = _out_file(a.out)
+    decoded_code = None
     if getattr(a, "code", None) is not None:
-        decode(a.code)
+        decoded_code = decode(a.code)
     plugins = load_dir(a.plugins)
     scene, scene_warnings = _scene_options(a, plugins)
     scene = dict(scene or {})
@@ -175,10 +235,17 @@ def cmd_from_report(a, downloader):
         selection_warnings.append("试用模式忽略背包/对手/布阵面板来源")
     opponent_addpi = (opponent or {}).get("cf", {}).get("addpi")
     has_opponent_affix = type(opponent_addpi) is int and 0 <= opponent_addpi <= 9
-    opponent_affix = opponent_addpi if has_opponent_affix else 0
-    scene["formation_affix"] = {"0": a.affix, "1": opponent_affix}
-    if opponent and has_opponent_affix:
-        selection_warnings.append("敌方阵型加成取自对手阵容 addpi=%d（编号对应待验证）" % opponent_addpi)
+    # 左阵：--affix 优先；没给时取 --code 顶层的 a（试用重放工具不再需要手工抄档位）
+    left_affix = getattr(a, "affix", None)
+    if left_affix is None:
+        left_affix = _affix_from_decoded(decoded_code)
+    try:
+        right_affix = right_affix_of(a, trial, opponent_addpi, has_opponent_affix,
+                                     selection_warnings)
+    except AffixCodeError as exc:
+        print("失败：%s" % exc)
+        return 2
+    scene["formation_affix"] = {"0": left_affix, "1": right_affix}
     fetched = _fetch_sources(a)
     src = load_sources(fetched.files, provenance=getattr(fetched, "provenance", None))
     overrides = _read_json(a.enemy_panels) if not trial and a.enemy_panels else None
@@ -516,9 +583,15 @@ def main(argv=None):
     r.add_argument("--enemy-panels", help="手填的敌方面板 JSON：{\"单位ID\": 面板}")
     r.add_argument("--swap", action="append", type=parse_swap, help="替换星神后重算面板：实例ID:原片段=新片段")
     r.add_argument("--save-enemy", help="同时把敌方阵容保存到该文件")
-    r.add_argument("--affix", type=int, choices=range(10), help="我方阵型加成编号（0–9）")
+    r.add_argument("--affix", type=int, choices=range(10),
+                   help="我方阵型加成编号（0–9）；没给时取 --code 顶层的 a")
     r.add_argument("--element-skill", type=int, action="append", help="我方元能技技能号（战报不记录，可重复）")
-    r.add_argument("--code", help="阵型代码（读取我方元素技目标、英雄技与通灵技）")
+    r.add_argument("--code", help="阵型代码（读取我方元素技目标、英雄技、通灵技与阵型加成 a）")
+    r.add_argument("--right-affix", type=int, choices=range(10),
+                   help="右阵（对手，队 1）的阵型加成编号（0–9），优先于对手阵容 addpi；"
+                        "非试用模式使用时追加一条警告")
+    r.add_argument("--right-code",
+                   help="右阵阵型代码（只在 --trial 下生效）：没给 --right-affix 时取顶层 a 作为右阵加成")
     r.add_argument("--trial", action="store_true",
                    help="精灵试用战报：双方都按养成模板装配面板（默认逐只自动识别，识别不到用模板 5），忽略背包与对手记录")
     r.add_argument("--unit-plugin", action="append", type=parse_unit_plugin,

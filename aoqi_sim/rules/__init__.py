@@ -27,6 +27,9 @@ DEFAULT_RULES = {
     "whiteboard_floor": "on",
     # 倍率是否参与：ignore 不参与（待验证）/ scale 再乘 倍率
     "whiteboard_floor_multiplier": "ignore",
+    # 阵型加成里的比例项：floor 按 floor(面板[属性] × 比例) 折成定值加到 flat 上（b1-ji-right-2 精灵试用确认）/
+    # exact 旧算法（把比例加到 rate 上，最终值带小数）
+    "formation_affix_rounding": "floor",
     # 多份[死亡复生]时本次死亡取哪一份：earliest 最先获得的一份 / highest hp_rate × base_hp 最大的一份（待验证）
     "revive_pick": "earliest",
 }
@@ -104,7 +107,11 @@ RULE_STATUS = {
     "受到攻击计数": "待验证（防御状态的「持续N次攻击」在一次出手的全部目标与段结算完后，对本次实际受击的每个目标递减1；多段只计1次，被闪避也计1次）",
     "全阵共享": "待验证（每次加状态积木建立独立次数池；共享状态不单独递减自身时长。持续单位为「受击」或未写时，每个受击段消耗1次，闪避段也消耗；「受到攻击」时一次出手结束后，每个实际受击目标消耗1次，多段只计1次。终湮灵力绕过状态、免疫优先时未触发的免伤均不消耗；池归零时移除本次发放给全体持有者的状态。其他持续单位不允许与 shared 同用）",
     "超杀气势加成": "部分验证（对照战报：超杀时出手前气势超过 100 每点 +1%，独立乘区，比值 1.29996/1.30003）；有无上限待验证",
-    "阵型加成": "部分验证（对照战报：超物攻+5% = 面板 × 5%）；其余选项按同样口径实现，待验证",
+    "阵型加成": "部分验证（对照战报：超物攻+5% = 面板 × 5%；比例类加成按 floor(面板[属性] × 比例) 折成定值，"
+             "b1-ji-right-2 精灵试用 2026-10-26：超物攻 1,082,074 × 5% 取整后逐点相等）；其余选项按同样口径实现，待验证",
+    "阵型加成取整": "已验证（b1-ji-right-2 精灵试用 2026-10-26：超物攻 1,082,074 × 5% 取整后逐点相等）。"
+                "比例类阵型加成（1/2/3 档）按 floor(面板[属性] × 比例) 折成定值加到 flat 上，"
+                "规则 formation_affix_rounding=floor（默认）/ exact 时退回旧算法（比例加到 rate 上，最终值带小数）",
     "暴击": "近似",
     "格挡": "近似",
     "出手顺序": "部分验证（2 种阵容配置：队列按格子编号；一回合多次行动、中途出队与额外回合待研究）",
@@ -149,6 +156,7 @@ _CHOICES = {"order": ("slot", "speed"), "first": ("team_speed", "challenger"), "
             "random_up_mode": ("add", "mul"), "break_rounding": ("f32_ceil", "exact"),
             "restraint": ("mul", "off"), "vigour_bonus": ("mul", "off"),
             "whiteboard_floor": ("on", "off"), "whiteboard_floor_multiplier": ("ignore", "scale"),
+            "formation_affix_rounding": ("floor", "exact"),
             "revive_pick": ("earliest", "highest")}
 
 _NUMERIC = ("ult_threshold", "ult_cost", "normal_gain", "crit_factor", "block_factor")

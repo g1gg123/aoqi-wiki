@@ -9,6 +9,8 @@
     python tools/trial_auto/manual_check.py skip                  # 点一次战斗中「跳过」（M2 现场校准坐标）
     python tools/trial_auto/manual_check.py bonus-count           # 主界面左右阵已勾加成条数
     python tools/trial_auto/manual_check.py bonus left 多职协同,战意强化   # 设加成（- 表示清空）
+    python tools/trial_auto/manual_check.py cultivation left 超完美 "AQ…LEGEND" [方案号]
+                                                                   # 单次切养成并打印报告
     python tools/trial_auto/manual_check.py import-loop left <代码A> <代码B> \\
         [--times 10] [--pause-every 0] [--log 路径]
 
@@ -30,7 +32,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from tools.arena_rank import ui                                # noqa: E402
-from tools.trial_auto import bonus, paste, run_batch, ui_trial  # noqa: E402
+from tools.trial_auto import bonus, cultivation, paste, run_batch, ui_trial  # noqa: E402
 
 SIDE_LABELS = {"left": "左", "right": "右"}
 
@@ -222,6 +224,45 @@ def _parse_import_loop_args(argv):
     return side, [positional[1], positional[2]], options
 
 
+def _parse_cultivation_args(argv):
+    """解析 `cultivation` 的参数：`<left|right> <超完美|完美|至尊> <代码> [方案号]`。
+
+    返回 `(side, preset, code, scheme)`；用法不对抛 `ValueError`（中文原因，由调用方退出 2）。
+    """
+    if len(argv) not in (3, 4):
+        raise ValueError("用法：cultivation <left|right> <超完美|完美|至尊> <代码> [方案号]")
+    side, preset, code = argv[0], argv[1], argv[2]
+    if side not in ("left", "right"):
+        raise ValueError("第一项必须是 left 或 right：%r" % (side,))
+    if preset not in cultivation.CULTIVATION_NAMES:
+        raise ValueError("第二项必须是 %s 之一：%r"
+                         % ("、".join(cultivation.CULTIVATION_NAMES), preset))
+    scheme = cultivation.DEFAULT_SCHEME
+    if len(argv) == 4:
+        try:
+            scheme = int(argv[3])
+        except (TypeError, ValueError):
+            raise ValueError("方案号必须是整数：%r" % (argv[3],))
+        if scheme not in cultivation.SCHEME_NUMBERS:
+            raise ValueError("方案号必须是 1–6 的整数：%r" % (argv[3],))
+    return side, preset, code, scheme
+
+
+def _run_cultivation(hwnd, clicker, side, preset, code, scheme):
+    """`cultivation` 子命令：单次调用 `apply_cultivation` 并打印报告（真机核对用）。"""
+    cultivation_ui = run_batch.CultivationUi(hwnd, clicker, time.sleep, print)
+    started = time.time()
+    try:
+        report = cultivation.apply_cultivation(cultivation_ui, side, code, preset, scheme,
+                                               log=print)
+    except cultivation.CultivationError as exc:
+        print("CultivationError：%s" % exc)
+        return 1
+    print("养成方案已设置（用时 %.1f 秒）：" % (time.time() - started))
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _run_import_loop(hwnd, target, side, codes, options):
     """`import-loop` 子命令：组装真实依赖 → 跑循环 → 打印汇总、写日志。"""
     deps, _cleanup = run_batch._build_deps(hwnd, target, os.path.join(ROOT, "tmp", "manual"),
@@ -264,10 +305,17 @@ def main(argv):
         print(__doc__)
         return 2
     cmd = argv[0]
+    cultivation_args = None
     if cmd == "import-loop":
         # 先把参数解析掉：参数有误就不用去找游戏窗口（退出码 2）
         try:
             side, codes, options = _parse_import_loop_args(argv[1:])
+        except ValueError as exc:
+            print("参数有误：%s" % exc)
+            return 2
+    if cmd == "cultivation":
+        try:
+            cultivation_args = _parse_cultivation_args(argv[1:])
         except ValueError as exc:
             print("参数有误：%s" % exc)
             return 2
@@ -280,6 +328,8 @@ def main(argv):
         return cmd_skip(hwnd, clicker)
     if cmd == "import-loop":
         return _run_import_loop(hwnd, target, side, codes, options)
+    if cmd == "cultivation":
+        return _run_cultivation(hwnd, clicker, *cultivation_args)
     if cmd in ("goto", "import"):
         deps, _cleanup = run_batch._build_deps(hwnd, target, os.path.join(ROOT, "tmp", "manual"),
                                                paste.STRATEGY_WM_CHAR, print, {"dictionary": {}})

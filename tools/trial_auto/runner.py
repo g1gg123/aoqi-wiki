@@ -152,6 +152,9 @@ class Deps(object):
     - `apply_bonus(side, names)`：把该侧「特殊加成」设成恰好 `names` 并读回核对，返回报告
       dict，设不好抛异常（真实实现见 `bonus.apply_bonus`）。实验声明了非空加成而没注入时
       本场失败；没声明加成时缺省视为不检查（只为兼容旧调用方，真实跑批总会注入）。
+    - `apply_cultivation(side, code, preset, scheme)`：把该侧每只精灵的养成切成指定页签，
+      返回报告 dict，设不好抛异常（真实实现见 `cultivation.apply_cultivation`）。实验声明了
+      非 None 的养成而没注入时本场失败；没声明时缺省视为不切换。
     """
 
     def __init__(self, clicker=None, paste_import=None, import_ok=None,
@@ -159,7 +162,7 @@ class Deps(object):
                  goto_trial_setup=None, discard_raw=None, parse=None,
                  base_of=None, desktop_locked=None, recover=None,
                  sleep=None, log=None, should_abort=None, apply_bonus=None,
-                 clock=None):
+                 clock=None, apply_cultivation=None):
         self.clicker = clicker
         self.paste_import = paste_import
         self.import_ok = import_ok
@@ -177,6 +180,7 @@ class Deps(object):
         self.should_abort = should_abort
         self.apply_bonus = apply_bonus
         self.clock = clock or time.time
+        self.apply_cultivation = apply_cultivation
 
 
 # ---------------------------------------------------------------- 落盘
@@ -282,13 +286,15 @@ def _click_skip(deps, artifact, log, mark):
 
 
 def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard=None,
-                capture_stop=CAPTURE_STOP_MODE, capture_seconds=None, skip_battle=False):
+                capture_stop=CAPTURE_STOP_MODE, capture_seconds=None, skip_battle=False,
+                cultivation_scheme=None):
     """跑一场；返回该场结果 dict（不抛运行期异常，异常记进 reason）。
 
     `whiteboard` 是批次声明的白板设定（没有白板时 None）；只有核对通过才算成功。
 
     `capture_stop`/`capture_seconds` 是停抓包方式与实际窗口秒数（3.2，已经过
-    `_resolve_capture` 校验）；`skip_battle` 是战斗中是否点「跳过」（3.3）。
+    `_resolve_capture` 校验）；`skip_battle` 是战斗中是否点「跳过」（3.3）；
+    `cultivation_scheme` 是切养成用的方案号（缺省 `batch.DEFAULT_CULTIVATION_SCHEME`）。
     结果的 `timing` 用注入的 `clock()` 记走到各步时的墙钟秒数；没走到的键不写，
     失败场只带已记录的部分。
     """
@@ -311,6 +317,7 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
         "verify": None,
         "orientation": None,
         "bonus": None,
+        "cultivation": None,
         "timing": {},
         "started_at": started_at,
         "finished_at": None,
@@ -351,7 +358,37 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
                                      "（阵型区没有填充或弹出了导入失败提示）" % label)
             log("[%s] %s代码导入完成" % (artifact, label))
 
-        # 2b. 按实验声明设好左右阵「特殊加成」并逐项核对（导入代码不带加成，战报也看不出）
+        # 2b. 按实验声明把每只精灵的养成切成指定页签（2026-10-26）：试用精灵的养成不固定，
+        # 生命与模板 3 一样，按开战生命识别不出来，必须开打前显式切并读像素核对。
+        # 次序：两侧代码都导入完成之后、设「特殊加成」之前。
+        declared_cultivation = exp.get("cultivation") or {}
+        apply_cultivation = _maybe_dep(deps, "apply_cultivation")
+        declared_sides = [side for side in ("left", "right")
+                          if declared_cultivation.get(side)]
+        if declared_sides and apply_cultivation is None:
+            return fail("other", "实验声明了养成方案，但没有注入 apply_cultivation，无法设置")
+        if declared_sides:
+            scheme = (cultivation_scheme if cultivation_scheme is not None
+                      else batch_mod.DEFAULT_CULTIVATION_SCHEME)
+            reports = {}
+            for side, label in (("left", "我方"), ("right", "对手")):
+                preset = declared_cultivation.get(side)
+                if not preset:
+                    continue
+                try:
+                    reports[side] = apply_cultivation(side, exp.get("%s_code" % side),
+                                                      preset, scheme)
+                except (Aborted, ui_trial.LeftTrial):
+                    raise
+                except Exception as exc:  # noqa: BLE001 设不好就不开打
+                    return fail("other", "设置%s养成方案失败：%s" % (label, exc))
+                log("[%s] %s养成方案已设置：%s（方案 %d）"
+                    % (artifact, label, preset, scheme))
+            result["cultivation"] = reports
+            if not _dep(deps, "wait_state")(ui_trial.STATE_TRIAL_SETUP, TRIAL_SETUP_TIMEOUT):
+                return fail("other", "设置养成方案后没能回到摆阵主界面（wait_state 超时）")
+
+        # 2c. 按实验声明设好左右阵「特殊加成」并逐项核对（导入代码不带加成，战报也看不出）
         declared = exp.get("bonus") or {}
         apply_bonus = _maybe_dep(deps, "apply_bonus")
         if apply_bonus is None:
@@ -496,7 +533,8 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
 
 # ---------------------------------------------------------------- 一条实验（含 repeat）
 def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None,
-            capture_stop=CAPTURE_STOP_MODE, capture_seconds=None, skip_battle=False):
+            capture_stop=CAPTURE_STOP_MODE, capture_seconds=None, skip_battle=False,
+            cultivation_scheme=None):
     """跑一条实验（`repeat` 场），返回汇总结果 dict。
 
     返回字段：`name` / `left_code` / `right_code` / `note` / `repeat` / `status`
@@ -506,7 +544,8 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None,
     `started_at` / `finished_at`。
 
     `capture_stop`/`capture_seconds` 是停抓包方式与窗口秒数（3.2，不合法抛 `ValueError`）；
-    `skip_battle` 是战斗中是否点「跳过」（3.3）。代码预检不通过时不进游戏、不调用任何依赖。
+    `skip_battle` 是战斗中是否点「跳过」（3.3）；`cultivation_scheme` 是切养成用的方案号
+    （缺省用批次的 `cultivation_scheme`，再缺省 6）。代码预检不通过时不进游戏、不调用任何依赖。
     """
     capture_stop, capture_seconds = _resolve_capture(capture_stop, capture_seconds)
     log = _log_of(deps)
@@ -522,6 +561,7 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None,
         "note": exp.get("note", ""),
         "repeat": repeat,
         "bonus": exp.get("bonus"),
+        "cultivation": exp.get("cultivation"),
         "status": "failed",
         "failure_kind": None,
         "verify": None,
@@ -557,7 +597,7 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None,
         artifact = _artifact_name(summary["name"], index, repeat)
         run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard,
                           capture_stop=capture_stop, capture_seconds=capture_seconds,
-                          skip_battle=skip_battle)
+                          skip_battle=skip_battle, cultivation_scheme=cultivation_scheme)
         summary["runs"].append(run)
         if run.get("aborted"):
             summary["aborted"] = True
@@ -647,6 +687,7 @@ def _experiment_entries(experiments, results, unrun, prechecks):
             "right_code": exp.get("right_code"),
             "note": exp.get("note", ""),
             "repeat": exp.get("repeat", 1),
+            "cultivation": exp.get("cultivation"),
             "status": status,
             "status_text": {"found": "成功", "failed": "失败", "unrun": "未执行"}[status],
             "failure_kind": failure.get("failure_kind") if failure else None,
@@ -685,6 +726,8 @@ def _write_manifest(out_dir, batch, ports, created_at, experiments, results, sto
         "updated_at": _timestamp(),
         "whiteboard": batch.get("whiteboard") if isinstance(batch, dict) else None,
         "manual_setup": (batch.get("manual_setup") or "") if isinstance(batch, dict) else "",
+        "cultivation_scheme": (batch.get("cultivation_scheme")
+                               if isinstance(batch, dict) else None),
         "resources_version": (batch.get("resources_version")
                               if isinstance(batch, dict) else None),
         "strategy": batch.get("strategy") if isinstance(batch, dict) else None,
@@ -737,6 +780,7 @@ def run_batch(batch, deps, out_dir, keep_raw=False, capture_stop=CAPTURE_STOP_MO
     experiments = list(batch.get("experiments") or [])
     ports = list(batch.get("ports") or DEFAULT_PORTS)
     whiteboard = batch.get("whiteboard")
+    cultivation_scheme = batch.get("cultivation_scheme")
     log = _log_of(deps)
     should_abort = _maybe_dep(deps, "should_abort")
     desktop_locked = _maybe_dep(deps, "desktop_locked")
@@ -795,7 +839,7 @@ def run_batch(batch, deps, out_dir, keep_raw=False, capture_stop=CAPTURE_STOP_MO
         try:
             run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard,
                               capture_stop=capture_stop, capture_seconds=capture_seconds,
-                              skip_battle=skip_battle)
+                              skip_battle=skip_battle, cultivation_scheme=cultivation_scheme)
         except Exception as exc:  # noqa: BLE001 单场异常隔离，按「其他失败」计入
             run = _exception_run(exp, artifact, index, exc)
         results.append(run)
