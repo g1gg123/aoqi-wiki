@@ -32,12 +32,42 @@ from .batch import DEFAULT_PORTS
 TRIAL_SETUP_TIMEOUT = 20.0
 BATTLE_ENTER_TIMEOUT = 20.0
 BATTLE_CAPTURE_SECONDS = 3.0
+# 停抓包的两种方式（2026-10-26 M2 实测战报下发时机用）：
+# - `window`：进入战斗后等固定秒数（`capture_seconds`，缺省 `BATTLE_CAPTURE_SECONDS`）再停，行为与之前一致；
+# - `battle_end`：进入战斗后一直等到「战斗结束」框再停，不管战报是开战就下发还是打完才下发。
+CAPTURE_STOP_MODES = ("window", "battle_end")
+CAPTURE_STOP_MODE = "window"
+# battle_end 模式等「战斗结束」框的最长时间（秒）；超时即本场「其他失败」并保留原始包
+BATTLE_END_TIMEOUT = 120.0
 # 「其他失败」（等待超时、解析不到战报、多场、抓包不完整等）连续这么多场就停批
 OTHER_FAILURE_LIMIT = 2
 
 
 class Aborted(Exception):
     """用户按 ESC / 窗口等待超时之类的中止（真实依赖抛出，`run_batch` 收到后停批）。"""
+
+
+def _resolve_capture(capture_stop, capture_seconds):
+    """校验并归一停抓包参数，返回 `(模式, 实际用的窗口秒数或 None)`。
+
+    `capture_stop` 必须是 `CAPTURE_STOP_MODES` 之一；`capture_seconds` 为 None 时用
+    `BATTLE_CAPTURE_SECONDS`，给了就必须是正数（布尔不算）。参数不合法抛 `ValueError`
+    （中文说明原因，`run_batch`/`run_one` 都靠它拦在开跑之前）。
+    `battle_end` 模式不用固定窗口，秒数写 None（manifest 也这么记）。
+    """
+    if capture_stop not in CAPTURE_STOP_MODES:
+        raise ValueError("停抓包方式 %r 不合法：只能是 %s"
+                         % (capture_stop, "、".join(CAPTURE_STOP_MODES)))
+    if capture_seconds is None:
+        seconds = float(BATTLE_CAPTURE_SECONDS)
+    else:
+        if (isinstance(capture_seconds, bool)
+                or not isinstance(capture_seconds, (int, float))
+                or not capture_seconds > 0):
+            raise ValueError("停抓包秒数 %r 不合法：必须是大于 0 的数字（秒）"
+                             % (capture_seconds,))
+        seconds = float(capture_seconds)
+    return capture_stop, (seconds if capture_stop == "window" else None)
 
 
 def _timestamp():
@@ -112,6 +142,8 @@ class Deps(object):
     - `parse(name, data, ports)`：解析抓包；缺省接 `trial_replay.read_report`。
 
     可选：
+    - `clock()`：墙钟秒数（缺省 `time.time`；与 pcapng 包时间戳同一时钟，本机 UTC 纪元秒）。
+      单场计时（`timing`）用它，M2 校准抓包窗口时与 `br_timing.py` 的到达时间对账；
     - `desktop_locked()`：桌面是否已锁定（缺省视为未锁定）；
     - `recover()`：停批后的清场（回安全界面），返回是否已清场；
     - `sleep(seconds)`：可被 ESC 中止的等待（缺省 `time.sleep`）；
@@ -126,7 +158,8 @@ class Deps(object):
                  start_capture=None, stop_capture=None, wait_state=None,
                  goto_trial_setup=None, discard_raw=None, parse=None,
                  base_of=None, desktop_locked=None, recover=None,
-                 sleep=None, log=None, should_abort=None, apply_bonus=None):
+                 sleep=None, log=None, should_abort=None, apply_bonus=None,
+                 clock=None):
         self.clicker = clicker
         self.paste_import = paste_import
         self.import_ok = import_ok
@@ -143,6 +176,7 @@ class Deps(object):
         self.log = log or print
         self.should_abort = should_abort
         self.apply_bonus = apply_bonus
+        self.clock = clock or time.time
 
 
 # ---------------------------------------------------------------- 落盘
@@ -229,12 +263,37 @@ def _success_check(parsed, exp, deps, whiteboard):
 
 
 # ---------------------------------------------------------------- 单场
-def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard=None):
+def _click_skip(deps, artifact, log, mark):
+    """点一次战斗中的「跳过」（可选功能，3.3）。
+
+    点击失败只记日志、不判本场失败；成功才记 `timing.skip_clicked`
+    （点完那一刻的墙钟秒数，与 pcapng 时间戳对账用）。
+    """
+    try:
+        _dep(deps, "clicker").click(*ui_trial.BATTLE_SKIP)
+    except (Aborted, ui_trial.LeftTrial):
+        # ESC 中止与退到大厅照常上抛，交给 _run_single 的收尾（停抓包、停批）
+        raise
+    except Exception as exc:  # noqa: BLE001 跳过是可选功能，点不动不影响本场判定
+        log("[%s] 点战斗中的「跳过」失败（不影响本场判定）：%s" % (artifact, exc))
+        return
+    mark("skip_clicked")
+    log("[%s] 已点战斗中的「跳过」" % artifact)
+
+
+def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard=None,
+                capture_stop=CAPTURE_STOP_MODE, capture_seconds=None, skip_battle=False):
     """跑一场；返回该场结果 dict（不抛运行期异常，异常记进 reason）。
 
     `whiteboard` 是批次声明的白板设定（没有白板时 None）；只有核对通过才算成功。
+
+    `capture_stop`/`capture_seconds` 是停抓包方式与实际窗口秒数（3.2，已经过
+    `_resolve_capture` 校验）；`skip_battle` 是战斗中是否点「跳过」（3.3）。
+    结果的 `timing` 用注入的 `clock()` 记走到各步时的墙钟秒数；没走到的键不写，
+    失败场只带已记录的部分。
     """
     log = _log_of(deps)
+    clock = _maybe_dep(deps, "clock") or time.time
     started_at = _timestamp()
     out_path = os.path.join(out_dir, artifact + ".json")
     result = {
@@ -252,11 +311,16 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
         "verify": None,
         "orientation": None,
         "bonus": None,
+        "timing": {},
         "started_at": started_at,
         "finished_at": None,
     }
     raw_path = None
     capture_running = False
+
+    def mark(key):
+        """记一个计时点（走到哪记到哪，没走到的不写）。"""
+        result["timing"][key] = clock()
 
     def fail(kind, reason):
         """记本场失败：保留原始包（抓过包的话），返回结果。"""
@@ -274,6 +338,7 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
             return fail("other", "没能回到精灵试用摆阵初始态（导航动作执行失败）")
         if not _dep(deps, "wait_state")(ui_trial.STATE_TRIAL_SETUP, TRIAL_SETUP_TIMEOUT):
             return fail("other", "没能确认精灵试用摆阵初始态（wait_state 超时）")
+        mark("setup_ok")
         log("[%s] 已回到摆阵界面，开始导入阵型代码" % artifact)
 
         # 2. 导入我方 / 对手代码；任一失败都不开打、不抓包
@@ -306,22 +371,55 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
             result["bonus"] = reports
             if not _dep(deps, "wait_state")(ui_trial.STATE_TRIAL_SETUP, TRIAL_SETUP_TIMEOUT):
                 return fail("other", "设置特殊加成后没能回到摆阵主界面（wait_state 超时）")
+        mark("imported")
 
-        # 3. 抓包 → 点开始战斗 → 等进入战斗 → 等短窗口 → 停抓包
+        # 3. 抓包 → 点开始战斗 → 等进入战斗 →（按停抓包方式）停抓包
         raw_path = _dep(deps, "start_capture")(ports)
         capture_running = True
+        mark("capture_started")
         _dep(deps, "clicker").click(*ui_trial.START_BATTLE)
+        mark("battle_clicked")
         if not _dep(deps, "wait_state")(ui_trial.STATE_BATTLE_RUNNING, BATTLE_ENTER_TIMEOUT):
             # 修复规格 2026-10-25 之后：等待失败即停（先停抓包、保留原始包），不再继续等抓包窗口
             try:
                 _dep(deps, "stop_capture")()
             except Exception as stop_exc:  # noqa: BLE001 收尾失败不覆盖原失败原因
                 log("[%s] 收尾停抓包失败：%s" % (artifact, stop_exc))
+            else:
+                mark("capture_stopped")
             capture_running = False
             return fail("other", "没能确认进入战斗（wait_state 超时），本场不作数")
-        _dep(deps, "sleep")(BATTLE_CAPTURE_SECONDS)
-        data = _dep(deps, "stop_capture")()
-        capture_running = False
+        mark("battle_entered")
+
+        if capture_stop == "battle_end":
+            # battle_end 模式（2026-10-26）：进入战斗后立即点跳过，再等「战斗结束」框，最后停抓包；
+            # 这样不管战报是开战就下发还是打完才下发都抓得到，又不用等动画播完。
+            if skip_battle:
+                _click_skip(deps, artifact, log, mark)
+            if not _dep(deps, "wait_state")(ui_trial.STATE_BATTLE_END, BATTLE_END_TIMEOUT):
+                # 超时：先停抓包（收尾失败只记日志），本场按「其他失败」计，原始包保留
+                try:
+                    _dep(deps, "stop_capture")()
+                except Exception as stop_exc:  # noqa: BLE001 收尾失败不覆盖原失败原因
+                    log("[%s] 收尾停抓包失败：%s" % (artifact, stop_exc))
+                else:
+                    mark("capture_stopped")
+                capture_running = False
+                return fail("other", "没能等到战斗结束框（wait_state 超时），本场不作数")
+            mark("battle_ended")
+            data = _dep(deps, "stop_capture")()
+            capture_running = False
+            mark("capture_stopped")
+        else:
+            # window 模式（默认，行为与之前一致）：进入战斗后等固定秒数再停抓包
+            _dep(deps, "sleep")(capture_seconds if capture_seconds is not None
+                                else BATTLE_CAPTURE_SECONDS)
+            data = _dep(deps, "stop_capture")()
+            capture_running = False
+            mark("capture_stopped")
+            if skip_battle:
+                # window 模式：停抓包之后再点一次跳过（用户 2026-10-26 口径）
+                _click_skip(deps, artifact, log, mark)
 
         # 4. 解析 + 战报核对（成功判定的唯一依据）
         parsed = _dep(deps, "parse")(exp.get("name"), data, ports)
@@ -362,6 +460,8 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
                 _dep(deps, "stop_capture")()
             except Exception as stop_exc:  # noqa: BLE001 收尾失败不覆盖原异常
                 log("[%s] 收尾停抓包失败：%s" % (artifact, stop_exc))
+            else:
+                mark("capture_stopped")
     except ui_trial.LeftTrial as exc:
         # 界面退到大厅：不做大厅路径，立即停批（M0 用户决定 2026-10-26）
         result["failure_kind"] = "lost"
@@ -374,6 +474,8 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
                 _dep(deps, "stop_capture")()
             except Exception as stop_exc:  # noqa: BLE001 收尾失败不覆盖原异常
                 log("[%s] 收尾停抓包失败：%s" % (artifact, stop_exc))
+            else:
+                mark("capture_stopped")
     except Exception as exc:  # noqa: BLE001 单场异常只记录，交给 run_batch 继续/停批
         result["failure_kind"] = "other"
         result["reason"] = "运行异常：%s: %s" % (type(exc).__name__, exc)
@@ -385,22 +487,28 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
                 _dep(deps, "stop_capture")()
             except Exception as stop_exc:  # noqa: BLE001 收尾失败不覆盖原异常
                 log("[%s] 收尾停抓包失败：%s" % (artifact, stop_exc))
+            else:
+                mark("capture_stopped")
     finally:
         result["finished_at"] = _timestamp()
     return result
 
 
 # ---------------------------------------------------------------- 一条实验（含 repeat）
-def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None):
+def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None,
+            capture_stop=CAPTURE_STOP_MODE, capture_seconds=None, skip_battle=False):
     """跑一条实验（`repeat` 场），返回汇总结果 dict。
 
     返回字段：`name` / `left_code` / `right_code` / `note` / `repeat` / `status`
     （全部场次都核对通过才算 found）/ `failure_kind`（首个失败场的类型）/ `verify` /
     `orientation` / `reason`（首个失败原因）/ `file`（单场产物）/ `files`（全部产物）/
-    `raw`（保留下来的原始包）/ `runs`（逐场明细）/ `started_at` / `finished_at`。
+    `raw`（保留下来的原始包）/ `runs`（逐场明细，每场带自己的 `timing`）/
+    `started_at` / `finished_at`。
 
-    代码预检不通过时不进游戏、不调用任何依赖。
+    `capture_stop`/`capture_seconds` 是停抓包方式与窗口秒数（3.2，不合法抛 `ValueError`）；
+    `skip_battle` 是战斗中是否点「跳过」（3.3）。代码预检不通过时不进游戏、不调用任何依赖。
     """
+    capture_stop, capture_seconds = _resolve_capture(capture_stop, capture_seconds)
     log = _log_of(deps)
     repeat = exp.get("repeat", 1)
     if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat <= 0:
@@ -447,7 +555,9 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None):
             log("[%s] 检测到 ESC：第 %d 场起不再运行" % (summary["name"], index))
             break
         artifact = _artifact_name(summary["name"], index, repeat)
-        run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard)
+        run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard,
+                          capture_stop=capture_stop, capture_seconds=capture_seconds,
+                          skip_battle=skip_battle)
         summary["runs"].append(run)
         if run.get("aborted"):
             summary["aborted"] = True
@@ -491,6 +601,8 @@ def _base_run(exp, artifact, index):
         "aborted": False,
         "verify": None,
         "orientation": None,
+        # 没进游戏的场次没有计时点，但字段保留成空字典，清单结构统一（3.1）
+        "timing": {},
         "started_at": stamp,
         "finished_at": stamp,
     }
@@ -554,11 +666,14 @@ def _experiment_entries(experiments, results, unrun, prechecks):
 
 
 def _write_manifest(out_dir, batch, ports, created_at, experiments, results, stopped,
-                    stop_reason, unrun, prechecks=None, recovered=None):
+                    stop_reason, unrun, prechecks=None, recovered=None,
+                    capture_stop=CAPTURE_STOP_MODE, capture_seconds=None, skip_battle=False):
     """写 `manifest.json`（每场结束都落一次，中途中止也能看到已完成的部分）。
 
     `recovered` 是停批后清场的结果：True 已回到安全界面、False 没回去（规格要求写明）、
     None 未停批或调用方没提供 `recover`。
+    顶层追加本批实际用的停抓包方式/窗口秒数/跳过战斗/调试开关（2026-10-26，3.2～3.4）；
+    `battle_end` 模式下 `capture_seconds` 写 None。
     """
     prechecks = prechecks or {}
     found = sum(1 for run in results if run.get("status") == "found")
@@ -573,6 +688,11 @@ def _write_manifest(out_dir, batch, ports, created_at, experiments, results, sto
         "resources_version": (batch.get("resources_version")
                               if isinstance(batch, dict) else None),
         "strategy": batch.get("strategy") if isinstance(batch, dict) else None,
+        "capture_stop": capture_stop,
+        "capture_seconds": capture_seconds,
+        "skip_battle": bool(skip_battle),
+        "debug_skip_import": list((batch.get("debug_skip_import")
+                                   if isinstance(batch, dict) else None) or []),
         "stopped": bool(stopped),
         "stop_reason": stop_reason,
         "recover": recovered,
@@ -594,12 +714,18 @@ def _status_text(run):
     return "失败（%s）" % (run.get("reason") or "未知原因")
 
 
-def run_batch(batch, deps, out_dir, keep_raw=False):
+def run_batch(batch, deps, out_dir, keep_raw=False, capture_stop=CAPTURE_STOP_MODE,
+              capture_seconds=None, skip_battle=False):
     """按 `batch.execution_order` 逐场跑：失败分类、按策略停批，返回批级结果。
 
     `batch` 是 `batch.parse_batch` 的返回值。返回：
     `{"results": [逐场结果], "stopped": bool, "stop_reason": str 或 None,
     "unrun": [{"name", "index"}]}`。
+
+    `capture_stop` 是停抓包方式（`window` 默认 / `battle_end`），`capture_seconds` 是
+    window 模式进入战斗后等多少秒（None 用 `BATTLE_CAPTURE_SECONDS`），`skip_battle`
+    是战斗中是否点「跳过」。参数不合法（模式不在表里、秒数不是正数）抛 `ValueError`，
+    在开跑之前就拒绝。
 
     停批策略（修复规格 4.4）：`mismatch`/`whiteboard`/`lost`（退到大厅）立即停批；`other` 连续 2 场停批
     （中间有一场成功就重新计数）；`aborted`（ESC）停批；每场开始前检测桌面锁定，
@@ -607,6 +733,7 @@ def run_batch(batch, deps, out_dir, keep_raw=False):
     """
     if not isinstance(batch, dict):
         raise TypeError("batch 必须是 batch.parse_batch 的返回值（dict）")
+    capture_stop, capture_seconds = _resolve_capture(capture_stop, capture_seconds)
     experiments = list(batch.get("experiments") or [])
     ports = list(batch.get("ports") or DEFAULT_PORTS)
     whiteboard = batch.get("whiteboard")
@@ -630,7 +757,9 @@ def run_batch(batch, deps, out_dir, keep_raw=False):
 
     def _snapshot(position):
         _write_manifest(out_dir, batch, ports, created_at, experiments, results,
-                        stopped, stop_reason, _unrun_from(position), prechecks)
+                        stopped, stop_reason, _unrun_from(position), prechecks,
+                        capture_stop=capture_stop, capture_seconds=capture_seconds,
+                        skip_battle=skip_battle)
 
     for position, (exp, index) in enumerate(order):
         name = exp.get("name")
@@ -664,7 +793,9 @@ def run_batch(batch, deps, out_dir, keep_raw=False):
             continue
         log("[%d/%d] 开始：%s（第 %d 场）" % (position + 1, total, artifact, index))
         try:
-            run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard)
+            run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard,
+                              capture_stop=capture_stop, capture_seconds=capture_seconds,
+                              skip_battle=skip_battle)
         except Exception as exc:  # noqa: BLE001 单场异常隔离，按「其他失败」计入
             run = _exception_run(exp, artifact, index, exc)
         results.append(run)
@@ -707,6 +838,8 @@ def run_batch(batch, deps, out_dir, keep_raw=False):
             # 规格 4.4：清场回不去要停在大厅并在清单里写明（这里同时落进 manifest.recover）
             log("清场未完成：请人工确认游戏界面（清单里已记录停批原因与清场结果）")
     _write_manifest(out_dir, batch, ports, created_at, experiments, results,
-                    stopped, stop_reason, unrun, prechecks, recovered)
+                    stopped, stop_reason, unrun, prechecks, recovered,
+                    capture_stop=capture_stop, capture_seconds=capture_seconds,
+                    skip_battle=skip_battle)
     return {"results": results, "stopped": stopped, "stop_reason": stop_reason,
             "unrun": unrun}

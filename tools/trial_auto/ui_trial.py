@@ -47,6 +47,9 @@ START_BATTLE = (477, 503)       # 主界面「开始战斗」
 BATTLE_END_OK = (411, 333)      # 「战斗结束」框的「确定」
 RESULT_OK = (480, 470)          # 结算面板「确定」
 BONUS_PANEL_CLOSE = (818, 58)   # 「特殊加成」面板关闭（关即生效，见 bonus.py）
+# 战斗中右下角「跳过」，M2 现场校准（**可选功能**：占位不影响 calibration_missing，
+# 只有给了 --skip-battle 时 run_batch.py 才拒绝启动）
+BATTLE_SKIP = (936, 541)        # 战斗中右下角「跳过」（M2 2026-10-26 按两张实机截图换算客户区）
 
 # ---------------------------------------------------------------- 状态名
 STATE_TRIAL_SETUP = "trial_setup"              # 精灵试用摆阵主界面
@@ -87,6 +90,7 @@ _COORDINATE_NAMES = (
     "START_BATTLE",
     "BATTLE_END_OK",
     "RESULT_OK",
+    "BATTLE_SKIP",
 )
 
 _COORDINATE_LABELS = {
@@ -103,7 +107,11 @@ _COORDINATE_LABELS = {
     "START_BATTLE": "开始战斗按钮",
     "BATTLE_END_OK": "战斗结束确定",
     "RESULT_OK": "结算面板确定",
+    "BATTLE_SKIP": "战斗中跳过按钮",
 }
+
+# 可选坐标：还没校准也不阻塞跑批（用到它的开关会在入口处自己拒绝启动）
+_OPTIONAL_COORDINATES = ("BATTLE_SKIP",)
 
 _STATE_LABELS = {
     STATE_TRIAL_SETUP: "摆阵主界面",
@@ -152,9 +160,15 @@ load_state_probes()
 
 
 def calibration_missing():
-    """还没校准的项目（中文说明列表）；空列表表示可以真机跑批。"""
+    """还没校准的项目（中文说明列表）；空列表表示可以真机跑批。
+
+    `_OPTIONAL_COORDINATES` 里的坐标（如战斗中「跳过」）是可选功能，占位不算未校准；
+    用到它的开关由入口自己拒绝（`run_batch.py --skip-battle`）。
+    """
     missing = []
     for name in _COORDINATE_NAMES:
+        if name in _OPTIONAL_COORDINATES:
+            continue
         if globals().get(name) == PLACEHOLDER:
             missing.append("坐标：%s（%s）" % (_COORDINATE_LABELS.get(name, name), name))
     for state in REQUIRED_STATES:
@@ -297,7 +311,13 @@ def return_to_setup(hwnd, clicker, timeout=RETURN_TIMEOUT, poll=0.6, settle=1.5,
         if state == STATE_TRIAL_SETUP:
             return True
         if state == STATE_HALL:
-            raise LeftTrial("游戏界面退到了大厅：本工具不做大厅路径，请手动开回精灵试用后重跑")
+            # M2 实测（2026-10-26）：点「开始战斗」后的 VS 加载过渡会有约 0.5 秒被认成大厅，
+            # 所以要连续两次轮询都是大厅才判定真的退到了大厅
+            if last == STATE_HALL:
+                raise LeftTrial("游戏界面退到了大厅：本工具不做大厅路径，请手动开回精灵试用后重跑")
+            last = state
+            pause(poll)
+            continue
         if state != last and log and state is not None:
             log("    回主界面：当前是%s" % state_label(state))
         last = state

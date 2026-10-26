@@ -5,11 +5,21 @@
 
     python tools/trial_auto/run_batch.py --batch tmp/trial-batch.json \\
         --out output/精灵试用/auto/<批次名> [--keep-raw] [--countdown 3] \\
-        [--strategy wm_char] [--cache <缓存目录>] [--dry-run]
+        [--strategy wm_char] [--cache <缓存目录>] [--dry-run] \\
+        [--capture-stop {window,battle_end}] [--capture-seconds 秒] \\
+        [--skip-battle] [--debug-skip-import {left,right} ...] [--allow-left-skins]
 
 - 批次文件格式见 `tools/trial_auto/batch.py` 与规格 4.1 节（含白板声明与手动设定）；
 - 真实依赖在这里组装：`arena_rank.ui` 的后台点击/状态等待、`arena_rank.capture`
   的多端口抓包、`paste.import_code`、`trial_replay.read_report`；
+- 停抓包两种方式（2026-10-26 M2）：`--capture-stop window`（默认，进入战斗后
+  `--capture-seconds` 秒停）或 `battle_end`（等「战斗结束」框再停）；
+- `--skip-battle` 进入战斗后点右下角「跳过」（坐标 `ui_trial.BATTLE_SKIP` 没校准时拒绝启动）；
+- `--debug-skip-import` 故意跳过某一侧的导入制造错配（只用于验证错配停批，不能当实验数据）；
+- **左阵皮肤检查**（2026-10-26 M1 实测：左阵用未拥有的皮肤会被游戏静默拒绝、不弹任何提示）：
+  加载官方资源后、确认设定前检查每条实验 `left_code` 的 `r`（含 `a` 里的关联精灵），
+  发现皮肤逐条打印并退出码 2；`--allow-left-skins` 时只告警继续。`--dry-run` 不加载资源、
+  不做这项检查；
 - 启动时加载官方图鉴（战报核对需要 raceId→本体映射）：加载失败**拒绝启动**，
   不退回「不核对」；加载后先打印白板设定/手动设定，确认游戏里的实际状态后按回车开始；
 - 跑批期间阻止系统睡眠，每场开始前检测锁屏（锁定即停批）；
@@ -30,7 +40,7 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from aoqi_client.formation_code import base_race_of            # noqa: E402
+from aoqi_client.formation_code import base_race_of, game_parse     # noqa: E402
 from aoqi_client.resources import Downloader, fetch_all       # noqa: E402
 from aoqi_sim import sources as sim_sources                   # noqa: E402
 from tools.arena_rank import capture, ui, win32               # noqa: E402
@@ -108,6 +118,64 @@ def _print_line(message):
         sys.stdout.flush()
 
 
+# 调试开关里「哪一阵」的中文写法（与日志「跳过左阵导入」一致）
+SKIP_IMPORT_LABELS = {"left": "左", "right": "右"}
+
+
+def wrap_skip_import(paste_import, sides, log):
+    """把 `paste_import` 包一层：指定跳过的侧直接返回 True，不点击、不输入（3.4）。
+
+    只用于 M2 第 6 步「故意错配」：阵容保持游戏里现有的，误差由战报核对自然得出
+    （`failure_kind=mismatch` 立即停批）。**不改** `runner` 的成功判定逻辑。
+    `sides` 是 `"left"`/`"right"` 的集合（可为 None/空）；其余侧照常调用原函数。
+    """
+    skip = set(sides or ())
+
+    def _paste_import(side, code):
+        if side in skip:
+            log("调试：跳过%s阵导入（阵容保持游戏里现有的）"
+                % SKIP_IMPORT_LABELS.get(side, side))
+            return True
+        return paste_import(side, code)
+
+    return _paste_import
+
+
+def debug_skip_lines(sides):
+    """调试开关的中文提示行（`confirm_setup` 与 `--dry-run` 共用）；没开返回空列表。"""
+    chosen = [side for side in ("left", "right") if side in set(sides or ())]
+    if not chosen:
+        return []
+    text = "、".join("%s阵" % SKIP_IMPORT_LABELS.get(side, side) for side in chosen)
+    return ["调试开关：跳过%s导入——本批结果只用于验证错配停批，不能当实验数据" % text]
+
+
+def _positive_seconds(text):
+    """argparse 的秒数类型：必须是大于 0 的数字，否则按参数错误退出（退出码 2）。"""
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("停抓包秒数必须是数字：%r" % (text,))
+    if not value > 0:
+        raise argparse.ArgumentTypeError("停抓包秒数必须大于 0：%r" % (text,))
+    return value
+
+
+def _mode_lines(capture_stop, capture_seconds, skip_battle):
+    """停抓包方式与跳过战斗的中文行（`--dry-run` 与启动时打印）。"""
+    seconds = (runner.BATTLE_CAPTURE_SECONDS if capture_seconds is None
+               else capture_seconds)
+    if capture_stop == "battle_end":
+        line = ("停抓包方式：battle_end（进入战斗后%s等「战斗结束」框，"
+                "最长等 %.0f 秒；框出现才停抓包）"
+                % ("立刻点「跳过」，再" if skip_battle else "", runner.BATTLE_END_TIMEOUT))
+    else:
+        line = "停抓包方式：window（进入战斗后 %.1f 秒停止抓包）" % seconds
+    skip = ("跳过战斗：开（进入战斗后点右下角「跳过」）" if skip_battle
+            else "跳过战斗：关")
+    return [line, skip]
+
+
 def _build_parser():
     parser = argparse.ArgumentParser(
         description="精灵试用自动跑批（后台点击 + pktmon 抓包 + 现有解析管线）")
@@ -115,6 +183,20 @@ def _build_parser():
     parser.add_argument("--out", required=True, help="产物目录（inspection JSON + manifest）")
     parser.add_argument("--keep-raw", action="store_true",
                         help="保留所有原始 pcapng（默认只留失败场）")
+    parser.add_argument("--capture-stop", default=runner.CAPTURE_STOP_MODE,
+                        choices=list(runner.CAPTURE_STOP_MODES),
+                        help="停抓包方式：window=进入战斗后等固定秒数（默认，与之前一致）；"
+                             "battle_end=等「战斗结束」框（M2 实测战报下发时机用；默认 %(default)s）")
+    parser.add_argument("--capture-seconds", type=_positive_seconds,
+                        default=runner.BATTLE_CAPTURE_SECONDS, metavar="秒",
+                        help="window 模式下进入战斗后等多少秒再停抓包（必须大于 0；"
+                             "默认 %(default)s 秒）")
+    parser.add_argument("--skip-battle", action="store_true",
+                        help="进入战斗后点右下角「跳过」（可选，需先在 ui_trial.BATTLE_SKIP 校准坐标）")
+    parser.add_argument("--debug-skip-import", action="append", default=None,
+                        choices=("left", "right"), metavar="{left,right}",
+                        help="调试：跳过指定一侧的导入，让阵容与代码故意错配（可重复；"
+                             "只用于验证错配停批，不能当实验数据）")
     parser.add_argument("--countdown", type=int, default=0,
                         help="开始前倒计时秒数（按 ESC 取消）")
     parser.add_argument("--strategy", default=paste.STRATEGY_WM_CHAR,
@@ -125,8 +207,12 @@ def _build_parser():
     parser.add_argument("--cache", default=os.path.join(ROOT, "cache"),
                         help="官方资源缓存目录（相对路径按仓库根目录解析，与 roster_main.py、"
                              "battle_sim_main.py 共用；默认 %(default)s）")
+    parser.add_argument("--allow-left-skins", action="store_true",
+                        help="左阵代码里出现皮肤编号时只打印警告并继续（左阵皮肤会被游戏静默拒绝，"
+                             "一般别开）")
     parser.add_argument("--dry-run", action="store_true",
-                        help="只解析批次与预检代码，不驱动游戏、不加载资源（不需要管理员）")
+                        help="只解析批次与预检代码，不驱动游戏、不加载资源（不需要管理员；"
+                             "左阵皮肤检查在真跑加载资源后进行）")
     return parser
 
 
@@ -165,10 +251,18 @@ def _setup_lines(batch):
     return lines
 
 
-def _dry_run(batch):
-    """只做批次解析与代码预检，不碰游戏、不加载资源；返回退出码。"""
+def _dry_run(batch, capture_stop=runner.CAPTURE_STOP_MODE, capture_seconds=None,
+             skip_battle=False, skip_import_sides=None):
+    """只做批次解析与代码预检，不碰游戏、不加载资源；返回退出码。
+
+    停抓包方式、窗口秒数、跳过战斗与调试开关也一起打出来（与真跑的设置对照）。
+    """
     _describe_batch(batch)
     for line in _setup_lines(batch):
+        _print_line(line)
+    for line in _mode_lines(capture_stop, capture_seconds, skip_battle):
+        _print_line(line)
+    for line in debug_skip_lines(skip_import_sides):
         _print_line(line)
     all_ok = True
     for index, exp in enumerate(batch["experiments"], 1):
@@ -206,12 +300,80 @@ def make_base_of(src):
     return lambda race: base_race_of(records, race)
 
 
-def confirm_setup(batch, input_fn=input, print_fn=_print_line):
+# ---------------------------------------------------------------- 左阵皮肤检查（2026-10-26，M2 前）
+SKIN_HINT = "精灵试用左阵用未拥有的皮肤会被游戏静默拒绝，请改用本体编号"
+
+
+def _left_skin_problems_of(name, slot, entry, where, base_of):
+    """一个精灵条目（主精灵或 `a` 里的关联）的皮肤问题：只看 `r`，`f` 不算。"""
+    if not isinstance(entry, dict):
+        return []
+    race = entry.get("r")
+    if isinstance(race, bool) or not isinstance(race, int):
+        return []
+    base = base_of(race)
+    if base == race:
+        return []
+    return [{"experiment": name, "slot": slot, "race": race, "base": base, "where": where}]
+
+
+def left_skin_problems(experiments, base_of):
+    """检查左阵代码里有没有皮肤编号（2026-10-26 M1 实测：左阵用未拥有的皮肤会被静默拒绝）。
+
+    - 只看每条实验的 `left_code`；用官方导入检查 `aoqi_client.formation_code.game_parse` 解析；
+    - 检查 `ps[]` 每个精灵的 `r`，以及它 `a` 里的 `r`（契约、召唤、携带都算）；
+    - `base_of(r) != r` 记一条 `{"experiment", "slot", "race", "base", "where"}`，
+      `where` 是「主精灵」/「关联」；`slot` 是该条目自己的格子号（关联缺 `p` 时用主人的）；
+    - `f`（faceId）不算；`game_parse` 不 ok 的代码跳过（那种情况由已有的 precheck 处理）；
+    - 右阵代码不检查（对手阵型的皮肤是正常的，实测右阵能正常导入）。
+    """
+    problems = []
+    if not callable(base_of):
+        return problems
+    for experiment in experiments or []:
+        if not isinstance(experiment, dict):
+            continue
+        name = experiment.get("name")
+        parsed = game_parse(experiment.get("left_code"))
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            continue
+        obj = parsed.get("object")
+        if not isinstance(obj, dict):
+            continue
+        for pet in obj.get("ps") or []:
+            if not isinstance(pet, dict):
+                continue
+            slot = pet.get("p")
+            if isinstance(slot, bool) or not isinstance(slot, int):
+                slot = 0
+            problems.extend(_left_skin_problems_of(name, slot, pet, "主精灵", base_of))
+            link = pet.get("a")
+            if isinstance(link, dict):
+                link_slot = link.get("p")
+                if isinstance(link_slot, bool) or not isinstance(link_slot, int):
+                    link_slot = slot
+                problems.extend(_left_skin_problems_of(name, link_slot, link, "关联", base_of))
+    return problems
+
+
+def left_skin_lines(problems, allow_skins=False):
+    """左阵皮肤问题的中文说明行；`allow_skins` 时前面加「警告：」（2.1）。"""
+    prefix = "警告：" if allow_skins else ""
+    return ["%s实验「%s」左阵 %s 号格的 %s 是皮肤（本体 %s）：%s"
+            % (prefix, problem.get("experiment"), problem.get("slot"),
+               problem.get("race"), problem.get("base"), SKIN_HINT)
+            for problem in problems or []]
+
+
+def confirm_setup(batch, input_fn=input, print_fn=_print_line, skip_import_sides=None):
     """启动前打印本批白板设定/手动设定，确认游戏实际状态后按回车开始；输入 q 取消。
 
     返回 False 表示用户取消。手动改动跨批次保留（修复规格第二节第 7 条），所以这里
     要求用户确认「上一批没改回的改动也在清单里」。
+    给了 `--debug-skip-import` 时在最前面醒目地打一行调试提示（3.4）。
     """
+    for line in debug_skip_lines(skip_import_sides):
+        print_fn(line)
     for line in _setup_lines(batch):
         print_fn(line)
     print_fn("提醒：上一批的手动养成改动如果没改回，仍在游戏里。")
@@ -249,8 +411,13 @@ def summary_lines(outcome, out_dir=None):
 UI_SETTLE = 0.8
 
 
-def _build_deps(hwnd, target, out_dir, strategy, log, src):
-    """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。"""
+def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=None):
+    """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。
+
+    `skip_import_sides` 是 `--debug-skip-import` 的侧列表：命中的那一侧用
+    `wrap_skip_import` 包住真实导入函数（不点击、不输入，阵容保持游戏里现有的），
+    `import_ok` 照常检查（3.4）。
+    """
     clicker = ui.Clicker(target)
     raw_dir = os.path.join(out_dir, "raw")
     state = {"etl": None, "raw": None, "seq": 0}
@@ -376,7 +543,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src):
 
     deps = runner.Deps(
         clicker=clicker,
-        paste_import=paste_import,
+        paste_import=wrap_skip_import(paste_import, skip_import_sides, log),
         import_ok=import_ok,
         start_capture=start_capture,
         stop_capture=stop_capture,
@@ -412,9 +579,20 @@ def main(argv=None):
     except trial_batch.BatchError as exc:
         _print_line("批次文件有误：%s" % exc)
         return 2
+    skip_sides = list(args.debug_skip_import or [])
+    if args.skip_battle and ui_trial.BATTLE_SKIP == ui_trial.PLACEHOLDER:
+        # 跳过按钮坐标还没校准：直接拒绝启动，避免跑到一半才发现点不到
+        _print_line("给了 --skip-battle，但 ui_trial.BATTLE_SKIP 还是占位坐标："
+                    "请先在 tools/trial_auto/ui_trial.py 里填战斗中右下角「跳过」的坐标，再重跑。")
+        return 2
     if args.dry_run:
-        return _dry_run(batch)
+        return _dry_run(batch, args.capture_stop, args.capture_seconds,
+                        args.skip_battle, skip_sides)
     _describe_batch(batch)
+    for line in _mode_lines(args.capture_stop, args.capture_seconds, args.skip_battle):
+        _print_line(line)
+    # 调试开关进 manifest（3.4），与 strategy/resources_version 一样挂在 batch 上带进 runner
+    batch["debug_skip_import"] = skip_sides
 
     # 启动检查次序按任务说明：DPI → 找窗口 → 视口 → 管理员 → 坐标/探针校准
     win32.enable_dpi_awareness()
@@ -458,8 +636,20 @@ def main(argv=None):
     batch["resources_version"] = resources_version
     batch["strategy"] = args.strategy
 
+    # 2.1（2026-10-26 M2 前）：左阵代码里的皮肤编号——左阵用账号没拥有的皮肤会被静默拒绝，
+    # 只有加载官方图鉴拿到本体映射后才能查；给 --allow-left-skins 时只警告、继续运行。
+    base_of = make_base_of(src)
+    skin_problems = left_skin_problems(batch.get("experiments"), base_of)
+    if skin_problems:
+        for line in left_skin_lines(skin_problems, allow_skins=args.allow_left_skins):
+            _print_line(line)
+        if not args.allow_left_skins:
+            _print_line("已退出：请把左阵代码改成本体编号后重跑"
+                        "（或用 --allow-left-skins 只告警继续）。")
+            return 2
+
     _print_line("请先关闭 Windows 自动锁屏，锁屏后工具会停批。")
-    if not confirm_setup(batch, print_fn=_print_line):
+    if not confirm_setup(batch, print_fn=_print_line, skip_import_sides=skip_sides):
         _print_line("已取消。")
         return 1
 
@@ -479,12 +669,16 @@ def main(argv=None):
         _print_line("游戏不在精灵试用摆阵主界面：请手动开到精灵试用（大厅悬停「战术」→「精灵试用」）后重跑。")
         return 3
 
-    deps, cleanup = _build_deps(hwnd, target, args.out, args.strategy, _print_line, src)
+    deps, cleanup = _build_deps(hwnd, target, args.out, args.strategy, _print_line, src,
+                               skip_import_sides=skip_sides)
     outcome = {"results": [], "stopped": False, "stop_reason": None, "unrun": []}
     interrupted = False
     system.keep_awake()
     try:
-        outcome = runner.run_batch(batch, deps, args.out, keep_raw=args.keep_raw)
+        outcome = runner.run_batch(batch, deps, args.out, keep_raw=args.keep_raw,
+                                   capture_stop=args.capture_stop,
+                                   capture_seconds=args.capture_seconds,
+                                   skip_battle=args.skip_battle)
     except KeyboardInterrupt:
         _print_line("已按 Ctrl+C 中止。")
         interrupted = True

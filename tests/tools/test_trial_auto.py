@@ -778,10 +778,14 @@ def test_run_batch_isolates_single_run_exception(tmp_path, monkeypatch):
     batch = _write_three_experiment_batch()
     original = runner._run_single
 
-    def fake_run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard=None):
+    def fake_run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard=None,
+                        **kwargs):
+        # 2026-10-26 之后 `_run_single` 多了停抓包/跳过战斗参数：这里用 **kwargs 原样透传，
+        # 断言不变（本测试只验证外层异常隔离，不关心新参数）
         if exp.get("name") == "trial-b":
             raise RuntimeError("假外层异常")
-        return original(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard)
+        return original(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard,
+                        **kwargs)
 
     monkeypatch.setattr(runner, "_run_single", fake_run_single)
     deps = FakeDeps()
@@ -1115,7 +1119,11 @@ def test_trial_viewport_matches_expected_size():
 
 def test_trial_coordinates_calibrated_after_m0():
     # M0 真机校准之后（2026-10-26）：坐标都是视口内的真实值，探针文件含全部必需状态
+    # 2026-10-26 起 `BATTLE_SKIP`（战斗中「跳过」）是**可选**坐标、M2 才现场校准，
+    # 占位不算未校准（`calibration_missing()` 会跳过 `_OPTIONAL_COORDINATES`），所以这里跳过它。
     for name in ui_trial._COORDINATE_NAMES:
+        if name in ui_trial._OPTIONAL_COORDINATES:
+            continue
         point = getattr(ui_trial, name)
         assert isinstance(point, tuple) and len(point) == 2
         assert all(isinstance(value, int) for value in point)
@@ -1123,6 +1131,9 @@ def test_trial_coordinates_calibrated_after_m0():
         assert 0 <= point[0] < 960 and 0 <= point[1] < 560
     assert ui_trial.calibration_missing() == []
     assert ui_trial.is_calibrated() is True
+    # 可选坐标也要真的登记在名单与中文标签里（否则现场校准找不到它）
+    assert "BATTLE_SKIP" in ui_trial._COORDINATE_NAMES
+    assert "BATTLE_SKIP" in ui_trial._COORDINATE_LABELS
 
 
 def test_trial_calibration_missing_when_probes_absent(tmp_path, monkeypatch):
@@ -1204,6 +1215,15 @@ def test_return_to_setup_hall_raises(monkeypatch):
     _fake_states(monkeypatch, [ui_trial.STATE_HALL])
     with pytest.raises(ui_trial.LeftTrial):
         ui_trial.return_to_setup(None, FakeClicker(), timeout=5, sleep=lambda _s: None)
+
+
+def test_return_to_setup_transient_hall_is_not_left_trial(monkeypatch):
+    # M2 实测：VS 加载过渡里会有一次轮询被认成大厅；只闪一次不算退到大厅
+    _fake_states(monkeypatch, [ui_trial.STATE_HALL, None, ui_trial.STATE_BATTLE_RUNNING,
+                               ui_trial.STATE_TRIAL_SETUP])
+    clicker = FakeClicker()
+    assert ui_trial.return_to_setup(None, clicker, timeout=5, sleep=lambda _s: None) is True
+    assert clicker.clicks == []
 
 
 def test_return_to_setup_unknown_screen_times_out_without_clicking(monkeypatch):
