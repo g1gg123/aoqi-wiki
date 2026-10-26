@@ -9,7 +9,9 @@
         [--capture-stop {window,battle_end}] [--capture-seconds 秒] \\
         [--skip-battle] [--debug-skip-import {left,right} ...] [--allow-left-skins]
 
-- 批次文件格式见 `tools/trial_auto/batch.py` 与规格 4.1 节（含白板声明与手动设定）；
+- 批次文件格式见 `tools/trial_auto/batch.py` 与规格 4.1 节（含白板声明、手动设定、
+  特殊加成与养成方案声明）；每场导入代码后、设特殊加成之前，按实验的 `cultivation`
+  把该侧精灵的养成切成「方案 `cultivation_scheme`」+ 指定养成页签并逐格读像素核对；
 - 真实依赖在这里组装：`arena_rank.ui` 的后台点击/状态等待、`arena_rank.capture`
   的多端口抓包、`paste.import_code`、`trial_replay.read_report`；
 - 停抓包两种方式（2026-10-26 M2）：`--capture-stop window`（默认，进入战斗后
@@ -46,6 +48,7 @@ from aoqi_sim import sources as sim_sources                   # noqa: E402
 from tools.arena_rank import capture, ui, win32               # noqa: E402
 from tools.trial_auto import batch as trial_batch             # noqa: E402
 from tools.trial_auto import bonus as trial_bonus             # noqa: E402
+from tools.trial_auto import cultivation as trial_cultivation  # noqa: E402
 from tools.trial_auto import paste, precheck, runner, system, ui_trial  # noqa: E402
 
 SCREEN_LAG = 2.3   # M0 实测 PrintWindow 截图约滞后 2 秒：点击/滚动后至少等这么久再读像素
@@ -237,7 +240,7 @@ def _describe_batch(batch):
 
 
 def _setup_lines(batch):
-    """本批白板设定与手动设定的中文行（`confirm_setup` 与 `--dry-run` 共用）。"""
+    """本批白板设定、手动设定与每条实验养成设定的中文行（`confirm_setup` 与 `--dry-run` 共用）。"""
     whiteboard = batch.get("whiteboard") if isinstance(batch, dict) else None
     lines = []
     if whiteboard:
@@ -248,6 +251,18 @@ def _setup_lines(batch):
         lines.append("本批不含白板。")
     manual = (batch.get("manual_setup") or "") if isinstance(batch, dict) else ""
     lines.append("手动设定（抓包拿不到、游戏里当前实际存在的全部手动改动）：%s" % (manual or "无"))
+    # 养成方案切换（2026-10-26）：每条实验左/右阵各切哪种、用哪个方案号，开跑前逐条打印
+    scheme = (batch.get("cultivation_scheme") if isinstance(batch, dict) else None)
+    if scheme is None:
+        scheme = trial_batch.DEFAULT_CULTIVATION_SCHEME
+    experiments = (batch.get("experiments") if isinstance(batch, dict) else None) or []
+    lines.append("养成方案切换（方案号 %d，开打前逐格读像素核对；没声明的侧不动）：" % scheme)
+    for index, exp in enumerate(experiments, 1):
+        if not isinstance(exp, dict):
+            continue
+        lines.append("  %d. %s：%s"
+                     % (index, exp.get("name") or "?",
+                        trial_cultivation.setting_text(exp.get("cultivation"), scheme)))
     return lines
 
 
@@ -507,6 +522,56 @@ def summary_lines(outcome, out_dir=None):
 UI_SETTLE = 0.8
 
 
+class CultivationUi(object):
+    """`cultivation.apply_cultivation` 要的界面操作（真机实现）。
+
+    每次点击后记时间，`read()` 前补足 `SCREEN_LAG`（截图约滞后 2 秒），避免读到点击前
+    的旧画面；进/关布阵页与关面板都要等状态到位后再 settle 一下（刚出现时的点击会被
+    过场动画吞掉）。
+    """
+
+    def __init__(self, hwnd, clicker, pause, log):
+        self.hwnd = hwnd
+        self.clicker = clicker
+        self.pause = pause
+        self.log = log
+        self.last_action = 0.0
+
+    def _touch(self):
+        self.last_action = time.time()
+
+    def click(self, x, y):
+        self.clicker.click(x, y)
+        self._touch()
+
+    def read(self):
+        wait = self.last_action + SCREEN_LAG - time.time()
+        if wait > 0:
+            self.pause(wait)
+        pixels = ui.render_pixels(self.hwnd)
+        return trial_cultivation.read_panel(pixels, ui_trial._content_offset(self.hwnd))
+
+    def _wait_state(self, state, timeout=8.0):
+        found = ui_trial.wait_for_state(self.hwnd, state, timeout=timeout, log=self.log)[0]
+        self._touch()
+        if found:
+            self.pause(UI_SETTLE)
+            self._touch()
+        return found
+
+    def enter_lineup(self, side):
+        self.click(*(ui_trial.LEFT_LINEUP if side == "left" else ui_trial.RIGHT_LINEUP))
+        return self._wait_state(ui_trial.STATE_LINEUP)
+
+    def close_panel(self):
+        self.click(*trial_cultivation.PANEL_CLOSE)
+        return self._wait_state(ui_trial.STATE_LINEUP)
+
+    def close_lineup(self):
+        self.click(*ui_trial.LINEUP_CLOSE)
+        return self._wait_state(ui_trial.STATE_TRIAL_SETUP)
+
+
 IMPORT_RETRIES = 2          # 「代码有误」时重输的次数
 IMPORT_REJECTED = "rejected"  # 单次导入：游戏判代码有误
 
@@ -657,6 +722,12 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
     def apply_bonus(side, names):
         return trial_bonus.apply_bonus(bonus_ui, side, names, log=log)
 
+    cultivation_ui = CultivationUi(hwnd, clicker, _pause, log)
+
+    def apply_cultivation(side, code, preset, scheme):
+        return trial_cultivation.apply_cultivation(cultivation_ui, side, code, preset, scheme,
+                                                   log=log)
+
     deps = runner.Deps(
         clicker=clicker,
         paste_import=wrap_skip_import(paste_import, skip_import_sides, log),
@@ -675,6 +746,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
         log=log,
         should_abort=ui.escape_pressed,
         apply_bonus=apply_bonus,
+        apply_cultivation=apply_cultivation,
     )
     return deps, cleanup
 

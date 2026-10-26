@@ -444,6 +444,9 @@ def test_formation_affix_applies_to_all_team_units_before_block_conversion():
                             formation_affix={"0": 1, "1": 6}), {},
                  handlers={}, scene_handlers={})
     eng.begin()
+    # 2026-10-26 阵型加成取整之后：比例类加成按 floor(面板 × 比例) 折成定值
+    # （超物攻 1000 × 5% = 50、2000 × 5% = 100），结果与旧算法的 1050/2150 再各加英雄的
+    # 定值 50 后相同——这条测试本身分辨不出取整，取整前后的数值见 test_affix_right_and_rounding.py
     assert eng.units["0:1"].stat("超物攻") == 1100
     assert eng.units["0:3"].stat("超物攻") == 2150
     assert eng.counter("0:1", "格挡之力") == 60

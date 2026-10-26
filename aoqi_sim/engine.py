@@ -572,7 +572,12 @@ class Engine(object):
         self._formation_affix_applied = True
 
     def _apply_unit_formation_affix(self, unit):
-        """单单位应用本方阵型，不继承主人修正，也不重复处理已在场单位。"""
+        """单单位应用本方阵型，不继承主人修正，也不重复处理已在场单位。
+
+        比例类加成（1/2/3 档）按 `floor(面板[属性] × 比例)` 折成**定值**加到 flat 上：
+        b1-ji-right-2 精灵试用 2026-10-26 反推发现游戏取整，逐点相等；规则
+        `formation_affix_rounding="exact"` 时退回旧算法（比例加到 rate 上）。
+        """
         if unit.uid in self._formation_units:
             return
         self._formation_units.add(unit.uid)
@@ -582,6 +587,9 @@ class Engine(object):
                 unit.panel[stat] = (unit.panel.get(stat) or 0) + value
                 self._emit({"type": "效果", "effect": "属性加成", "unit": unit.uid, "key": stat,
                             "value": value, "mode": "flat", "source": "阵型加成"})
+            elif mode == "rate" and self.rules["formation_affix_rounding"] == "floor":
+                base = unit.panel.get(stat) or 0
+                self.add_bonus(unit.uid, stat, math.floor(base * value), "flat", "阵型加成")
             else:
                 self.add_bonus(unit.uid, stat, value, mode, "阵型加成")
 

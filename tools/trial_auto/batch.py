@@ -28,6 +28,15 @@
 - 「不可见字段」防护：相邻两场同一侧可见阵容完全相同、但战报里看不到的字段（阵型加成、
   元素技目标、生效通灵技）不同时拒绝本批——否则一次导入没生效会产出错配样本。
 
+养成方案切换规格（2026-10-26）之后新增：
+
+- 顶层可选 `cultivation_scheme`：切养成时用的方案号，整数 1～6，缺省 6。用户在方案 1～5
+  里手动改过养成，所以固定用一个专用方案（实测方案 6 是没改过的超完美：8 颗星神、2 个星轮，
+  与模板 3 一致）；
+- 实验可选 `cultivation`：开打前把每只精灵的养成切成指定页签（`"超完美"`/`"完美"`/`"至尊"`）。
+  字符串表示左右两阵都切，对象 `{"left": …, "right": …}` 分别设，值 `null` 或整体缺省表示
+  该侧不动（行为与不写完全相同）；工具切完会逐格读像素核对。
+
 本模块只做解析与校验，报错一律 `BatchError`、简体中文并点明第几条哪字段。
 """
 import json
@@ -36,8 +45,11 @@ from aoqi_client.formation_code import game_parse
 from aoqi_sim.lineup import WHITEBOARD_RACES, WHITEBOARD_RANGES
 from aoqi_sim.trial_replay import NAME_RE
 from tools.trial_auto.bonus import parse_bonus
+from tools.trial_auto.cultivation import (DEFAULT_SCHEME, SCHEME_NUMBERS,
+                                          parse_cultivation)
 
 DEFAULT_PORTS = [8000, 8001]
+DEFAULT_CULTIVATION_SCHEME = DEFAULT_SCHEME
 MIN_PORT = 1
 MAX_PORT = 65535
 # 白板设定的五个键与允许范围只认 `aoqi_sim.lineup` 里那一份（不在这里另写一套数值）
@@ -157,6 +169,11 @@ def _parse_experiment(index, exp):
     except ValueError as exc:
         raise BatchError("%s的 %s" % (label, exc))
 
+    try:
+        cultivation = parse_cultivation(exp.get("cultivation"), "cultivation")
+    except ValueError as exc:
+        raise BatchError("%s的 %s" % (label, exc))
+
     return {
         "name": name,
         "left_code": codes["left_code"],
@@ -164,7 +181,21 @@ def _parse_experiment(index, exp):
         "note": note,
         "repeat": repeat,
         "bonus": bonus,
+        "cultivation": cultivation,
     }
+
+
+def _parse_cultivation_scheme(value):
+    """批次级养成方案号：缺省 6；给了就必须是 1～6 的整数（布尔不算整数）。"""
+    if value is None:
+        return DEFAULT_CULTIVATION_SCHEME
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BatchError("批次 cultivation_scheme（养成方案号）必须是 1–6 的整数（实际是%s）"
+                         % _type_name(value))
+    if value not in SCHEME_NUMBERS:
+        raise BatchError("批次 cultivation_scheme=%d 超出允许范围 %d–%d"
+                         % (value, SCHEME_NUMBERS[0], SCHEME_NUMBERS[-1]))
+    return value
 
 
 def _parse_whiteboard(value):
@@ -337,7 +368,8 @@ def _check_invisible_fields(experiments):
 
 
 def parse_batch(obj):
-    """解析批次对象，返回规范化后的 `{"name", "ports", "experiments"}`。
+    """解析批次对象，返回规范化后的 `{"name", "ports", "experiments", "whiteboard",
+    "manual_setup", "cultivation_scheme"}`。
 
     `obj` 是已经 `json.loads` 过的 dict；不合法抛 `BatchError`。
     """
@@ -346,6 +378,7 @@ def parse_batch(obj):
     ports = _parse_ports(obj.get("ports"))
     whiteboard = _parse_whiteboard(obj.get("whiteboard"))
     manual_setup = _parse_manual_setup(obj.get("manual_setup"))
+    cultivation_scheme = _parse_cultivation_scheme(obj.get("cultivation_scheme"))
 
     experiments = obj.get("experiments")
     if not isinstance(experiments, list):
@@ -389,7 +422,8 @@ def parse_batch(obj):
             artifacts[artifact] = index
     _check_invisible_fields(parsed)
     return {"name": name, "ports": ports, "experiments": parsed,
-            "whiteboard": whiteboard, "manual_setup": manual_setup}
+            "whiteboard": whiteboard, "manual_setup": manual_setup,
+            "cultivation_scheme": cultivation_scheme}
 
 
 def load_batch(path):
