@@ -35,7 +35,66 @@ from aoqi_client.resources import Downloader, fetch_all       # noqa: E402
 from aoqi_sim import sources as sim_sources                   # noqa: E402
 from tools.arena_rank import capture, ui, win32               # noqa: E402
 from tools.trial_auto import batch as trial_batch             # noqa: E402
+from tools.trial_auto import bonus as trial_bonus             # noqa: E402
 from tools.trial_auto import paste, precheck, runner, system, ui_trial  # noqa: E402
+
+SCREEN_LAG = 2.3   # M0 实测 PrintWindow 截图约滞后 2 秒：点击/滚动后至少等这么久再读像素
+
+
+class BonusUi(object):
+    """`bonus.apply_bonus` 要的界面操作（真机实现）。
+
+    每次点击/滚动后记时间，读像素前补足 `SCREEN_LAG`，避免读到点击之前的旧画面。
+    """
+
+    def __init__(self, hwnd, clicker, pause, log, templates):
+        self.hwnd = hwnd
+        self.clicker = clicker
+        self.pause = pause
+        self.log = log
+        self.templates = templates
+        self.last_action = 0.0
+
+    def _touch(self):
+        self.last_action = time.time()
+
+    def _getter(self):
+        wait = self.last_action + SCREEN_LAG - time.time()
+        if wait > 0:
+            self.pause(wait)
+        pixels = ui.render_pixels(self.hwnd)
+        return trial_bonus.make_getter(pixels, ui_trial._content_offset(self.hwnd))
+
+    def click(self, x, y):
+        self.clicker.click(x, y)
+        self._touch()
+
+    def sleep(self, seconds):
+        self.pause(seconds)
+
+    def open(self, side):
+        self.click(*trial_bonus.OPEN_BUTTON[side])
+        found = ui_trial.wait_for_state(self.hwnd, ui_trial.STATE_BONUS_PANEL, timeout=8.0,
+                                        log=self.log)[0]
+        self._touch()   # 面板弹出有动画：按刚操作过处理，读之前补足滞后
+        return found
+
+    def close(self):
+        self.click(*trial_bonus.PANEL_CLOSE)
+        found = ui_trial.wait_for_state(self.hwnd, ui_trial.STATE_TRIAL_SETUP, timeout=8.0,
+                                        log=self.log)[0]
+        self._touch()
+        return found
+
+    def read(self):
+        return trial_bonus.read_panel(self._getter(), self.templates)
+
+    def count(self, side):
+        return trial_bonus.main_count(self._getter(), side)
+
+    def scroll(self, notches):
+        trial_bonus.foreground_wheel(self.hwnd, trial_bonus.WHEEL_POINT, notches, log=self.log)
+        self._touch()
 
 
 def _print_line(message):
@@ -217,7 +276,8 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src):
             return False
         _pause(UI_SETTLE)   # M0 实测：页面刚出现时点击可能被过场动画吞掉
         clicker.click(*ui_trial.LINEUP_IMPORT)
-        if not _wait(ui_trial.STATE_IMPORT_DIALOG, 4.0)                 and ui_trial.match_state(hwnd, ui_trial.STATE_LINEUP) is True:
+        if (not _wait(ui_trial.STATE_IMPORT_DIALOG, 4.0)
+                and ui_trial.match_state(hwnd, ui_trial.STATE_LINEUP) is True):
             log("导入框没出现、仍在布阵页：补点一次「导入」")
             clicker.click(*ui_trial.LINEUP_IMPORT)
         # 修复规格 2026-10-25 之后：等导入框失败即停，不再继续粘贴（否则粘到别的界面）
@@ -309,6 +369,11 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src):
                 log("收尾停抓包失败：%s" % exc)
             state["etl"] = None
 
+    bonus_ui = BonusUi(hwnd, clicker, _pause, log, trial_bonus.load_templates())
+
+    def apply_bonus(side, names):
+        return trial_bonus.apply_bonus(bonus_ui, side, names, log=log)
+
     deps = runner.Deps(
         clicker=clicker,
         paste_import=paste_import,
@@ -326,6 +391,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src):
         sleep=_pause,
         log=log,
         should_abort=ui.escape_pressed,
+        apply_bonus=apply_bonus,
     )
     return deps, cleanup
 

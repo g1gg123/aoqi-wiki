@@ -22,6 +22,9 @@
 
 - 顶层可选 `whiteboard`：一批一种白板设定（五个中文键 → 正整数），代码里出现白板精英时必填；
 - 顶层可选 `manual_setup`：用户在试用界面手动改过、抓包拿不到的设定（原样写进清单）；
+- 实验可选 `bonus`：`{"left": [...], "right": [...]}`，该场开战前左右阵「特殊加成」面板里
+  **恰好**勾这些（名称见 `bonus.BONUS_NAMES`，含排位守阵 buff）；缺省两侧都不勾。工具每场都
+  按声明勾选并读回核对，所以加成不靠「上一场留下来」；
 - 「不可见字段」防护：相邻两场同一侧可见阵容完全相同、但战报里看不到的字段（阵型加成、
   元素技目标、生效通灵技）不同时拒绝本批——否则一次导入没生效会产出错配样本。
 
@@ -32,6 +35,7 @@ import json
 from aoqi_client.formation_code import game_parse
 from aoqi_sim.lineup import WHITEBOARD_RACES, WHITEBOARD_RANGES
 from aoqi_sim.trial_replay import NAME_RE
+from tools.trial_auto.bonus import parse_bonus
 
 DEFAULT_PORTS = [8000, 8001]
 MIN_PORT = 1
@@ -148,12 +152,18 @@ def _parse_experiment(index, exp):
     if repeat <= 0:
         raise BatchError("%s的 repeat 必须是正整数（实际是 %d）" % (label, repeat))
 
+    try:
+        bonus = parse_bonus(exp.get("bonus"), "bonus")
+    except ValueError as exc:
+        raise BatchError("%s的 %s" % (label, exc))
+
     return {
         "name": name,
         "left_code": codes["left_code"],
         "right_code": codes["right_code"],
         "note": note,
         "repeat": repeat,
+        "bonus": bonus,
     }
 
 

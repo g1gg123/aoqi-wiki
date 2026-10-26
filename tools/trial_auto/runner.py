@@ -116,14 +116,17 @@ class Deps(object):
     - `recover()`：停批后的清场（回安全界面），返回是否已清场；
     - `sleep(seconds)`：可被 ESC 中止的等待（缺省 `time.sleep`）；
     - `log(msg)`：日志（缺省 `print`）；
-    - `should_abort()`：是否已按 ESC（缺省视为 False）。
+    - `should_abort()`：是否已按 ESC（缺省视为 False）；
+    - `apply_bonus(side, names)`：把该侧「特殊加成」设成恰好 `names` 并读回核对，返回报告
+      dict，设不好抛异常（真实实现见 `bonus.apply_bonus`）。实验声明了非空加成而没注入时
+      本场失败；没声明加成时缺省视为不检查（只为兼容旧调用方，真实跑批总会注入）。
     """
 
     def __init__(self, clicker=None, paste_import=None, import_ok=None,
                  start_capture=None, stop_capture=None, wait_state=None,
                  goto_trial_setup=None, discard_raw=None, parse=None,
                  base_of=None, desktop_locked=None, recover=None,
-                 sleep=None, log=None, should_abort=None):
+                 sleep=None, log=None, should_abort=None, apply_bonus=None):
         self.clicker = clicker
         self.paste_import = paste_import
         self.import_ok = import_ok
@@ -139,6 +142,7 @@ class Deps(object):
         self.sleep = sleep or time.sleep
         self.log = log or print
         self.should_abort = should_abort
+        self.apply_bonus = apply_bonus
 
 
 # ---------------------------------------------------------------- 落盘
@@ -247,6 +251,7 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
         "aborted": False,
         "verify": None,
         "orientation": None,
+        "bonus": None,
         "started_at": started_at,
         "finished_at": None,
     }
@@ -280,6 +285,27 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
                 return fail("other", "导入%s代码失败：界面校验未通过"
                                      "（阵型区没有填充或弹出了导入失败提示）" % label)
             log("[%s] %s代码导入完成" % (artifact, label))
+
+        # 2b. 按实验声明设好左右阵「特殊加成」并逐项核对（导入代码不带加成，战报也看不出）
+        declared = exp.get("bonus") or {}
+        apply_bonus = _maybe_dep(deps, "apply_bonus")
+        if apply_bonus is None:
+            if any(declared.get(side) for side in ("left", "right")):
+                return fail("other", "实验声明了特殊加成，但没有注入 apply_bonus，无法设置")
+        else:
+            reports = {}
+            for side, label in (("left", "我方"), ("right", "对手")):
+                names = list(declared.get(side) or [])
+                try:
+                    reports[side] = apply_bonus(side, names)
+                except (Aborted, ui_trial.LeftTrial):
+                    raise
+                except Exception as exc:  # noqa: BLE001 设不好就不开打
+                    return fail("other", "设置%s特殊加成失败：%s" % (label, exc))
+                log("[%s] %s特殊加成已核对：%s" % (artifact, label, "、".join(names) or "无"))
+            result["bonus"] = reports
+            if not _dep(deps, "wait_state")(ui_trial.STATE_TRIAL_SETUP, TRIAL_SETUP_TIMEOUT):
+                return fail("other", "设置特殊加成后没能回到摆阵主界面（wait_state 超时）")
 
         # 3. 抓包 → 点开始战斗 → 等进入战斗 → 等短窗口 → 停抓包
         raw_path = _dep(deps, "start_capture")(ports)
@@ -387,6 +413,7 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None):
         "right_code": exp.get("right_code"),
         "note": exp.get("note", ""),
         "repeat": repeat,
+        "bonus": exp.get("bonus"),
         "status": "failed",
         "failure_kind": None,
         "verify": None,

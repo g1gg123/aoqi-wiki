@@ -46,6 +46,7 @@ IMPORT_FAILED_OK = (479, 375)   # 「阵型代码有误，导入失败」的「�
 START_BATTLE = (477, 503)       # 主界面「开始战斗」
 BATTLE_END_OK = (411, 333)      # 「战斗结束」框的「确定」
 RESULT_OK = (480, 470)          # 结算面板「确定」
+BONUS_PANEL_CLOSE = (818, 58)   # 「特殊加成」面板关闭（关即生效，见 bonus.py）
 
 # ---------------------------------------------------------------- 状态名
 STATE_TRIAL_SETUP = "trial_setup"              # 精灵试用摆阵主界面
@@ -57,6 +58,7 @@ STATE_BATTLE_RUNNING = "trial_battle_running"  # 战斗中（右下角暂停/极
 STATE_BATTLE_END = "trial_battle_end"          # 「战斗结束」确定/取消框
 STATE_RESULT = "trial_result"                  # 结算面板
 STATE_HALL = "trial_hall"                      # 大厅（底栏）：退到这里就停批
+STATE_BONUS_PANEL = "trial_bonus_panel"        # 「加成设置」打开的「特殊加成」面板
 
 REQUIRED_STATES = (
     STATE_TRIAL_SETUP,
@@ -68,6 +70,7 @@ REQUIRED_STATES = (
     STATE_BATTLE_END,
     STATE_RESULT,
     STATE_HALL,
+    STATE_BONUS_PANEL,
 )
 
 _COORDINATE_NAMES = (
@@ -112,6 +115,7 @@ _STATE_LABELS = {
     STATE_BATTLE_END: "战斗结束框",
     STATE_RESULT: "结算面板",
     STATE_HALL: "大厅",
+    STATE_BONUS_PANEL: "特殊加成面板",
 }
 
 STATE_PROBES = {}
@@ -269,6 +273,7 @@ _BACK_STEPS = {
     STATE_IMPORT_PREVIEW: PREVIEW_CLOSE,
     STATE_IMPORT_DIALOG: IMPORT_DIALOG_CLOSE,
     STATE_LINEUP: LINEUP_CLOSE,
+    STATE_BONUS_PANEL: BONUS_PANEL_CLOSE,
 }
 
 RETURN_TIMEOUT = 300.0   # 战斗中要等它打完（实测一场约 30 秒，长战斗留余量）
