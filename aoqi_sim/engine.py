@@ -50,8 +50,12 @@ SHENSHEN_SHIELD = 1000000
 SHENSHEN_ROUND_LIMIT = 5
 SHENSHEN_ROUND_COUNTER = "噬神灵界本回合次数"
 # 每个大回合开始时清零的计数名前缀（[净穹灵力]的移除额度、[无极灵力]的层数标记、
-# [血冠眷属]「上限1200点，每个大回合开始时重置」的每位持有者贡献额度）
-ROUND_RESET_PREFIXES = ("阵营净穹", "净穹", "无极", "血冠灵力")
+# [血冠眷属]「上限1200点，每个大回合开始时重置」的每位持有者贡献额度、
+# [恒灭之境]「每个大回合仅触发1次」的己阵超杀次数计数）
+ROUND_RESET_PREFIXES = ("阵营净穹", "净穹", "无极", "血冠灵力", "恒灭计数")
+# 令「获得通灵之魂」减少的阵营资源：持有该资源的阵营每次正向获得通灵之魂前，先减去它的当前值
+# （[恒灭之境]：英雄技 306362，层数即减免点数；多个资源时相加，最低减到 0，见 RULE_STATUS）
+SOUL_GAIN_REDUCERS = ("恒灭之境",)
 # 精灵试用的白板精英（战报 raceId；外观为御界次元·龙尊）：只认这一个 raceId，不按名字判断
 WHITEBOARD_RACES = (166645,)
 # 白板保底伤害的攻击修正：基础攻击 20 × 120 × 1.5 = 3600（不在面板里，见 RULE_STATUS「白板保底伤害」）
@@ -3089,12 +3093,30 @@ class Engine(object):
     def change_resource(self, team, name, delta, source):
         r = self.resources[team].setdefault(name, {"value": 0, "max": None})
         before = r["value"]
+        # [恒灭之境]（英雄技 306362）：该阵营每次获得通灵之魂前先减去当前层数，最低减到 0。
+        # 只作用于正向获得；失去通灵之魂（delta <= 0）与重放按战报值直接播种魂数都不经过这里。
+        reduced = 0
+        reducer = None
+        if name == "通灵之魂" and delta > 0:
+            active = [(res, self.resources[team].get(res, {}).get("value", 0))
+                      for res in SOUL_GAIN_REDUCERS]
+            total = sum(value for _res, value in active if value > 0)
+            if total > 0:
+                reduced = min(delta, total)
+                delta -= reduced
+                names = [res for res, value in active if value > 0]
+                reducer = names[0] if len(names) == 1 else "、".join(names)
         value = before + delta
         if name != "通灵之魂" and r["max"] is not None:
             value = min(value, r["max"])
         r["value"] = max(0, value)
-        self._emit({"type": "阵营资源", "team": team, "resource": name, "before": before, "after": r["value"],
-                    "source": source})
+        event = {"type": "阵营资源", "team": team, "resource": name, "before": before, "after": r["value"],
+                 "source": source}
+        if reduced:
+            # 只在确实减了时写：被减掉的点数与减免来源资源名（重放/回归按原字段读 event，不受影响）
+            event["reduced"] = reduced
+            event["reducer"] = reducer
+        self._emit(event)
 
     def change_element(self, uid, element, source):
         """设置单位当前属性并记录变化事件。"""

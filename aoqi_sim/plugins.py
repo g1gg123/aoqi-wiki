@@ -223,6 +223,9 @@ CONDITIONS = CONDITIONS + ("owner.morphed", "actor.relation_kind_not", "owner.to
 CONDITIONS = CONDITIONS + ("actor.is_alien", "actor.is_owner_or_alien")
 # 通用缺口第 3 批（H1-4）：插件持有者是否为本阵营授予了这个英雄技的主精灵（见 heroes.find_hero_granters）
 CONDITIONS = CONDITIONS + ("owner.is_hero_granter",)
+# 2026-10-26 恒灭之境（英雄技 306362）：敌阵阵营资源的数值区间。层数存在敌阵（1 - 插件绑定阵营）的资源里，
+# 用来判断「最多 2 层、满 2 层不再挂」；己阵资源的同款条件已有 team.resource_between
+CONDITIONS = CONDITIONS + ("enemy.resource_between",)
 MORPH_STATUS = "变身"                              # 「变身为某单位」的状态名（见 Engine.begin_morph）
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 # 伴生单位（克隆、异灵、天觉契约）不是玩家布置的单位：涉及「己阵单位」口径的条件（如
@@ -590,6 +593,13 @@ def _check_trigger(t, where, declared=()):
                 and isinstance(value["max"], int) and not isinstance(value["max"], bool)
                 and value["max"] >= value["min"]):
             raise PluginError("%s：条件 team.resource_between 应为 {name: 资源名, min/max: 非负整数且 min≤max}" % where)
+        if key == "enemy.resource_between" and not (
+                isinstance(value, dict) and set(value) == {"name", "min", "max"}
+                and isinstance(value["name"], str) and value["name"]
+                and isinstance(value["min"], int) and not isinstance(value["min"], bool) and value["min"] >= 0
+                and isinstance(value["max"], int) and not isinstance(value["max"], bool)
+                and value["max"] >= value["min"]):
+            raise PluginError("%s：条件 enemy.resource_between 应为 {name: 资源名, min/max: 非负整数且 min≤max}" % where)
         if key == "owner.transformed" and not isinstance(value, bool):
             raise PluginError("%s：条件 owner.transformed 应为 true/false" % where)
         if key == "team.active_psychic_in" and (
@@ -1047,6 +1057,14 @@ def matches(cond, ctx, report_unsupported=None):
                 return False
             resource = engine.resources.get(ctx["team"], {}).get(want["name"], {})
             value = resource.get("value", 0)
+            if not want["min"] <= value <= want["max"]:
+                return False
+            continue
+        if key == "enemy.resource_between":      # 敌阵（相对插件绑定阵营）阵营资源的数值区间
+            engine, team = ctx.get("engine"), ctx.get("team")
+            if engine is None or team is None:
+                return False
+            value = engine.resources.get(1 - team, {}).get(want["name"], {}).get("value", 0)
             if not want["min"] <= value <= want["max"]:
                 return False
             continue

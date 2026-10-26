@@ -1,0 +1,43 @@
+{
+  "id": "英雄技:306362",
+  "name": "恒灭终末（英雄技）",
+  "status": "待验证",
+  "source": {"kind": "英雄技", "skill_id": 306362},
+  "hero": {
+    "skill_id": 306362,
+    "text": "己阵上阵4种不同基础职业的精灵时触发：己阵累计有3位不同精灵释放超杀后，令敌阵获得[恒灭之境]（永久生效，每个大回合仅触发1次，可叠加2次）",
+    "requires": {"base_job_kinds_gte": 4}
+  },
+  "note": "[恒灭之境]在官方词条表里没有说明（EntryConfigXML/BufferDescConfigXML 只有名称，战报玩家层 buff 220458），效果按 [神运]龙枢王者·极 6362 技能文本末段推定「每次获得通灵之魂前，减少 1 点通灵之魂」。挂载口径以实测为准（精灵试用补跑 big-3b-hengmie 3 场全部成功，见 docs/research/2026-10-26-M3分析与大批量实验单草案.md 第五节），与原文有三处差异：① 原文写「3 位不同精灵」，实测按超杀次数数、不按不同精灵——第 1 层三场都在记录 16（第 1 大回合右阵第 3 次超杀），第 2 场第 2 大回合是苍芜灵王 #37、雷 #38、雷 #42，只有 2 位不同精灵，第 3 次超杀照样挂上（唯一区分样本）；② 每个大回合重新数：第 1 大回合挂上后又放了 3 次以上超杀，第 2 大回合仍要等到当回合第 3 次才挂；③ 本插件按「每个大回合内己阵第 3 次超杀出手时、伤害结算之前」挂层（战报 bd 阶段）。挂层时机用「出手前」而不是「出手开始」：奇迹连打每段都会重新走一次出手前、每段计入引擎的本大回合超杀次数（与规格「每段都算一次超杀出手」一致），而出手开始每次 execute 只发一次，会把一整串奇迹连打只算 1 次；被[灵力枷锁]等跳过的出手（ses=-1）不进入出手流程，因此不计数。触发器只挂到英雄技授予者一人身上（H1 推荐做法），计数覆盖己阵任意出手者：条件 actor.side=己阵 + skill.kind=ultimate；授予者阵亡后是否继续计数没有证据，按英雄技是阵营级效果处理为继续（两个触发器都带 allow_dead_owner，待验证）。计数存成授予者身上的单位计数「恒灭计数」（ROUND_RESET_PREFIXES 在每个大回合开始清零），同一大回合内达到 3 次才挂层：挂上后本大回合不再计数（owner.counter_lt 3），满 2 层后也不再计数（enemy.resource_between 0~1）；计数触发器在前、挂层触发器在后，第 3 次超杀时先把计数加到 3、再由挂层触发器看到计数=3 挂层，limit.per_round=1 保证每个大回合最多 1 层，enemy.resource_between 0~1 保证最多 2 层。层数存成敌阵阵营资源「恒灭之境」（永久，不随回合减少）；减魂由引擎 change_resource 实现：该阵营每次获得通灵之魂（delta>0）先减层数，实得 = max(0, delta - 层数)，最低减到 0（待验证：战报另出现单条 -1，可能减成负数或另有来源）；失去通灵之魂不减免，重放按战报值播种魂数不经过 change_resource，因此不会被二次减免。",
+  "triggers": [
+    {
+      "when": "出手前",
+      "if": {
+        "actor.side": "己阵",
+        "skill.kind": "ultimate",
+        "owner.counter_lt": {"name": "恒灭计数", "value": 3},
+        "enemy.resource_between": {"name": "恒灭之境", "min": 0, "max": 1}
+      },
+      "target": "自身",
+      "do": [
+        {"effect": "改计数", "name": "恒灭计数", "value": 1}
+      ],
+      "allow_dead_owner": true
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.side": "己阵",
+        "skill.kind": "ultimate",
+        "owner.counter_eq": {"name": "恒灭计数", "value": 3},
+        "enemy.resource_between": {"name": "恒灭之境", "min": 0, "max": 1}
+      },
+      "target": "自身",
+      "do": [
+        {"effect": "改阵营资源", "resource": "恒灭之境", "side": "敌阵", "value": 1}
+      ],
+      "limit": {"per_round": 1},
+      "allow_dead_owner": true
+    }
+  ]
+}

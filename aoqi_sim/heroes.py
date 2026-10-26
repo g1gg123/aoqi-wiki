@@ -33,8 +33,10 @@ HERO_DIR = Path(__file__).resolve().parent.parent / "plugins" / "hero"
 # 三个已有函数负责的英雄技：不重复走插件，也不计入未建模清单
 BUILTIN_HERO_SKILLS = (306486, 306643, 307266)
 
-# 只登记、不建模的技能效果原因（H5：官方词条表里没有[恒灭之境]的说明）
-UNMODELED_HERO_SKILLS = {306362: "[恒灭之境] 无官方说明"}
+# 只登记、不建模的技能效果原因（H5：官方词条表里没有[恒灭之境]的说明）。
+# 2026-10-26 恒灭之境实现之后，306362 已有插件 plugins/hero/306362-恒灭终末.json，表暂为空；
+# 保留这个名字给之后仍未建模的英雄技用（inputs._unmodeled_hero_skill 会在这里查原因）。
+UNMODELED_HERO_SKILLS = {}
 
 # start_checks 支持的静态选择器：装配期没有引擎，只能算静态位置关系
 STATIC_CHECK_SELECTORS = ("自身身前相邻1位精灵",)
