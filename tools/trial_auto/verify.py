@@ -22,11 +22,17 @@ WHITEBOARD_HP_BONUS_MAX = 10000
 
 
 def _int_or_none(value):
-    """整数或整数字符串 → int；布尔、空值、其他类型 → None。"""
+    """整数、整数值的浮点数或整数字符串 → int；布尔、空值、其他类型 → None。
+
+    M3 实测（2026-10-26）：战报经 AMF3 解码后大数值是浮点（白板开战生命 1000004539.0），
+    不认浮点会把「有值」误判成「战报没有开战生命上限」。
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
     if isinstance(value, str):
         text = value.strip()
         if not text:

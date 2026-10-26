@@ -229,6 +229,21 @@ def test_whiteboard_hp_ok():
     assert result["whiteboard"][0]["declared"] == 1000000000
 
 
+def test_whiteboard_hp_float_from_amf3_ok():
+    # M3 实测：战报里的开战生命经 AMF3 解码是浮点（1000004539.0），要按整数核对
+    result = _verify([_f(1, 1, 166645, 4, max_hp=1000004539.0), _f(2, 1, 6400, 2)],
+                     WB_LEFT, RIGHT, whiteboard=WB)
+    assert result["ok"] is True
+    assert result["whiteboard"][0]["diff"] == 4539
+
+
+def test_whiteboard_hp_non_integral_float_fails():
+    result = _verify([_f(1, 1, 166645, 4, max_hp=1000004539.5), _f(2, 1, 6400, 2)],
+                     WB_LEFT, RIGHT, whiteboard=WB)
+    assert result["ok"] is False
+    assert result["kind"] == "whiteboard"
+
+
 def test_whiteboard_hp_reset_detected():
     result = _verify([_f(1, 1, 166645, 4, max_hp=10000000 + 5544), _f(2, 1, 6400, 2)],
                      WB_LEFT, RIGHT, whiteboard=WB)
