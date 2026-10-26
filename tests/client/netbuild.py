@@ -98,12 +98,16 @@ def ether(packet):
     return b"\x00" * 12 + b"\x08\x00" + packet
 
 
-def pcapng(frames, linktype=1, ts_us=1790863110000000):
-    """frames：链路层帧列表；时间戳为微秒，逐包加 1。"""
+def pcapng(frames, linktype=1, ts_us=1790863110000000, ts_us_list=None):
+    """frames：链路层帧列表；时间戳为微秒，默认逐包加 1。
+
+    给了 `ts_us_list`（与 frames 等长的微秒列表）就逐包用它——测试「不同到达时间」用；
+    不给时行为与以前完全一致。
+    """
     out = _block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
     out += _block(1, struct.pack("<HHI", linktype, 0, 0))
     for n, f in enumerate(frames):
-        t = ts_us + n
+        t = ts_us_list[n] if ts_us_list is not None else ts_us + n
         out += _block(6, struct.pack("<IIIII", 0, t >> 32, t & 0xFFFFFFFF, len(f), len(f)) + f)
     return out
 
