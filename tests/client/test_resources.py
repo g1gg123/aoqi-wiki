@@ -262,3 +262,14 @@ def test_fetch_all_optional_download_failure_is_skipped():
     # 必需资源下载失败仍抛错
     with pytest.raises(FetchError):
         fetch_all(fd, now_ms=1, log=lambda s: None, keys=("interfaces", "battleconfig"))
+
+
+def test_qualifying_competition_resource_is_optional_and_registered():
+    """排位守阵防御之力表：资源路径登记、可选降级、来源读取器都接上（规格 2026-10-26 第 6.1 节）。"""
+    from aoqi_client import resources
+    from aoqi_sim import sources
+
+    assert resources.NEEDED["qualifyingcompetitionservice"] == \
+        "qualifyingcompetition/qualifyingcompetitionservice"
+    assert "qualifyingcompetitionservice" in resources.OPTIONAL
+    assert "qualifyingcompetitionservice" in sources.KEYS

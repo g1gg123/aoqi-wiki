@@ -13,6 +13,17 @@ import json
 import os
 import sys
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+for _path in (HERE, ROOT):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+try:
+    from arena_rank import parse
+except ImportError:  # 从 tools/arena_rank 目录直接运行
+    import parse  # type: ignore
+
 
 def _load_files(directory):
     results = []
@@ -72,7 +83,10 @@ def merge(results):
                         or (current.get("rank") is None and defend.get("rank") is not None)
                         or (defend.get("rank_source") == "rank_list"
                             and current.get("rank_source") != "rank_list")):
-                    bucket["defends"][name] = defend
+                    # 选中的版本可能是不带防御之力的旧数据：把被淘汰那份的 buff_id 带过来（不改输入）
+                    bucket["defends"][name] = parse.carry_buff_id(defend, current)[0]
+                else:
+                    bucket["defends"][name] = parse.carry_buff_id(current, defend)[0]
 
     report = []
     for key, bucket in sorted(merged["arena"].items()):

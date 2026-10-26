@@ -81,6 +81,25 @@ export function roleOf(pet) {
   return pet.contract ? "契约精灵" : "主精灵";
 }
 
+/** `extra` 里有没有防御之力的键（竞技场守阵的 `extra` 不出现这个键）。 */
+function hasDefenseBuff(extra) {
+  return Boolean(extra) && Object.prototype.hasOwnProperty.call(extra, "defense_buff");
+}
+
+/**
+ * 防御之力文案：有官方表「多职协同（25）」；没有官方表（或表里没有名称）只写「25 号」；
+ * 旧数据没记录时「未记录（旧数据）」。`extra` 没有 `defense_buff` 键（竞技场）时返回 null，
+ * 调用方据此不显示这一行。
+ */
+export function defenseBuffLabel(extra, config) {
+  if (!hasDefenseBuff(extra)) return null;
+  const info = config && config.defense_buff ? config.defense_buff : null;
+  const id = info && info.id !== null && info.id !== undefined ? info.id : extra.defense_buff;
+  if (id === null || id === undefined) return "未记录（旧数据）";
+  if (info && info.name) return info.name + "（" + id + "）";
+  return String(id) + " 号";
+}
+
 /** 详情里的技能/加成行（只显示技能号，页面不加载官方资源）。 */
 export function extraLines(extra) {
   const out = [];
@@ -90,6 +109,7 @@ export function extraLines(extra) {
   if (extra.psychic_skill) out.push(["通灵技", String(extra.psychic_skill)]);
   if (extra.element_skill_id) out.push(["元素技", String(extra.element_skill_id)]);
   if (extra.tsd && !extra.element_skill_id) out.push(["元能技", extra.tsd]);
+  if (hasDefenseBuff(extra)) out.push(["防御之力", defenseBuffLabel(extra, null)]);
   return out;
 }
 
@@ -140,6 +160,11 @@ function targetText(target) {
 export function configLines(extra, config, localAffixes) {
   if (!config) return extraLines(extra).map(([label, value]) => ({ label, value, title: "" }));
   const lines = [{ label: "阵型加成", value: affixLabel(extra, config, localAffixes), title: "" }];
+  // 排位守阵的防御之力：紧跟在阵型加成之后；竞技场的 extra 没有这个键，不显示这一行
+  if (hasDefenseBuff(extra)) {
+    lines.push({ label: "防御之力", value: defenseBuffLabel(extra, config),
+      title: stripTags(config.defense_buff ? config.defense_buff.desc : "") });
+  }
   const hero = config.hero_skill;
   const heroId = hero ? hero.id : (extra ? extra.hero_skill : null);
   if (heroId !== null && heroId !== undefined && heroId !== "") {

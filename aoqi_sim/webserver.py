@@ -2154,7 +2154,8 @@ def _arena_defend_config(sim, task, uid=None, name=None, file=None):
         catalog_items = progression_catalog.catalog(src.get("cfg"), sim.plugins())
     except Exception:                                          # noqa: BLE001 - 清单不可用时装备条目按未建模
         catalog_items = []
-    return arena_config.defend_config(src, item, catalog_items, _equipment, _skills)
+    return arena_config.defend_config(src, item, catalog_items, _equipment, _skills,
+                                      kind=arena_mod.TASK_BY_KEY[task]["kind"])
 
 
 # ---------------------------------------------------------------- 抓取任务（#/data 的「更新数据」页）

@@ -133,6 +133,35 @@ def parse_formation_affixes(defines):
     return out
 
 
+def parse_qc_buffs(rows):
+    """`QCBuffConfig.BUFF_DETAIL` → `{id(int): {"id", "name", "desc", "handler"}}`。
+
+    当前版本是**普通对象列表**（每行 `{"id", "name", "describe", "handler"}`，规格 2026-10-26 第 6.2 节）；
+    兼容 `args == [id, name, describe, handler]` 的 `Call` 行。其余结构、id 不是整数的行跳过并记 warning；
+    id 重复时保留首次。
+    """
+    out = {}
+    for index, row in enumerate(rows or ()):
+        args = getattr(row, "args", None)
+        if isinstance(row, dict):
+            values = [row.get("id"), row.get("name"), row.get("describe"), row.get("handler")]
+        elif isinstance(args, (list, tuple)) and len(args) >= 4:
+            values = list(args[:4])
+        else:
+            _LOG.warning("排位防御之力表第 %d 行结构不认识，已跳过：%r", index, row)
+            continue
+        buff_id = _int_of(values[0])
+        if buff_id is None:
+            _LOG.warning("排位防御之力表第 %d 行的 id 不是整数，已跳过：%r", index, values[0])
+            continue
+        if buff_id in out:
+            _LOG.warning("排位防御之力表第 %d 行的 id %s 重复，保留首次", index, buff_id)
+            continue
+        out[buff_id] = {"id": buff_id, "name": str(values[1] or ""), "desc": str(values[2] or ""),
+                        "handler": _int_of(values[3])}
+    return out
+
+
 # ---------------------------------------------------------------- 本体与技能
 
 def base_race(dictionary, race_id):
@@ -377,8 +406,36 @@ def _skill_config(src, skill_id, unknown, where):
     return info
 
 
-def defend_config(src, item, catalog_items, equipment_fn, skills_fn):
-    """守阵 `item`（`arena.defend` 的原始条目）→ `/api/arena/defend-config` 的返回体。"""
+def _defense_buff_config(src, buff_id, unknown):
+    """守阵的防御之力（排位 `16_6_2` 顶层 `bi`）→ `{"id", "name", "desc", "source"}`。
+
+    表为 None 或没有该 id 时只给 id + 中文原因，**不回退写死的文字**（规格 2026-10-26 第 6.2 节）。
+    """
+    if buff_id is None:
+        unknown["defense_buff"] = ("守阵记录里没有防御之力（旧数据未记录 16_6_2 的 bi，"
+                                   "可运行 tools/arena_rank/backfill_buff.py 补齐）")
+        return {"id": None, "name": None, "desc": None, "source": None}
+    table = (src or {}).get("qc_buffs")
+    if table is None:
+        unknown["defense_buff"] = ("官方排位防御之力表不可用"
+                                   "（qualifyingcompetitionservice 缺失或解析失败）")
+        return {"id": buff_id, "name": None, "desc": None, "source": None}
+    row = table.get(buff_id)
+    if row is None:
+        row = table.get(str(buff_id))                     # 键可能是 int 或 str，两种都试
+    if not isinstance(row, dict):
+        unknown["defense_buff"] = "官方排位防御之力表里没有第 %s 条（资源版本可能较旧）" % buff_id
+        return {"id": buff_id, "name": None, "desc": None, "source": None}
+    return {"id": buff_id, "name": row.get("name"), "desc": row.get("desc"),
+            "source": "官方 QCBuffConfig"}
+
+
+def defend_config(src, item, catalog_items, equipment_fn, skills_fn, kind=None):
+    """守阵 `item`（`arena.defend` 的原始条目）→ `/api/arena/defend-config` 的返回体。
+
+    `kind` 是任务种类（`"arena"`/`"paiwei"`）；只有排位任务带 `defense_buff`，
+    竞技场任务（含旧调用不传 `kind`）不出现这个键、也不写 unknown。
+    """
     src = src or {}
     item = item or {}
     formation = item.get("formation") if isinstance(item.get("formation"), dict) else {}
@@ -408,18 +465,18 @@ def defend_config(src, item, catalog_items, equipment_fn, skills_fn):
             continue
         owner = records.get(instance_id) or {}
         companion = records.get(companion_id) or {}
-        kind = carry_kind(src, owner.get("r"), companion.get("r"))
-        order.append((slot, companion_id, "同格附属", kind))
+        carry = carry_kind(src, owner.get("r"), companion.get("r"))
+        order.append((slot, companion_id, "同格附属", carry))
 
     pets = {}
     by_id = {}
-    for slot, instance_id, role, kind in order:
+    for slot, instance_id, role, carry in order:
         record = records.get(instance_id) or {}
         try:
-            pet = pet_config(src, record, slot, role, kind, catalog_items, equipment_fn, skills_fn)
+            pet = pet_config(src, record, slot, role, carry, catalog_items, equipment_fn, skills_fn)
         except Exception as exc:                               # noqa: BLE001 - 逐只隔离，不影响其他精灵
             _LOG.warning("守阵实例 %s 的配置计算失败：%s", instance_id, exc)
-            pet = _failed_pet(record, instance_id, slot, role, kind, exc)
+            pet = _failed_pet(record, instance_id, slot, role, carry, exc)
         pets[str(instance_id)] = pet
         for warning in pet.get("warnings") or []:
             warnings.append("实例 %s：%s" % (instance_id, warning))
@@ -429,11 +486,14 @@ def defend_config(src, item, catalog_items, equipment_fn, skills_fn):
     segments, segment_warnings = transform_info(src, formation.get("tsd"), by_id)
     warnings.extend(segment_warnings)
     unknown = {}
-    return {"available": True,
-            "affix": _affix_config(src, _int_of(formation.get("addpi")), unknown),
-            "hero_skill": _skill_config(src, formation.get("hs"), unknown, "hero_skill"),
-            "psychic_skill": _skill_config(src, formation.get("pcs"), unknown, "psychic_skill"),
-            "transform_skills": segments,
-            "pets": pets,
-            "warnings": warnings,
-            "unknown": unknown}
+    result = {"available": True,
+              "affix": _affix_config(src, _int_of(formation.get("addpi")), unknown),
+              "hero_skill": _skill_config(src, formation.get("hs"), unknown, "hero_skill"),
+              "psychic_skill": _skill_config(src, formation.get("pcs"), unknown, "psychic_skill"),
+              "transform_skills": segments,
+              "pets": pets,
+              "warnings": warnings,
+              "unknown": unknown}
+    if kind == "paiwei":
+        result["defense_buff"] = _defense_buff_config(src, _int_of(item.get("buff_id")), unknown)
+    return result

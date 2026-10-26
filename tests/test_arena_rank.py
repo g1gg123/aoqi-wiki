@@ -52,6 +52,20 @@ def _qc_messages():
     ]
 
 
+def _paiwei_defend_messages(buffs):
+    """排位守阵消息列表：`buffs` 逐条给出消息顶层 `bi` 的取值（None 表示不带 `bi` 键）。"""
+    formation = {"ps": "4,5,6", "zdl": 999}
+    pets = [{"id": index, "r": 7100 + index} for index in range(1, 8)]
+    messages = []
+    for index, buff in enumerate(buffs):
+        message = {"_cmd": "16_6_2", "p": {"uid": 100 + index, "n": "玩家%d" % index,
+                                           "cf": formation, "cl": pets}}
+        if buff is not None:
+            message["bi"] = buff
+        messages.append(message)
+    return messages
+
+
 def test_extract_arena_rank_list_and_defends():
     from arena_rank import parse
 
@@ -115,6 +129,76 @@ def test_coverage_summary_text():
     assert "竞技场" in text
     assert "16_24_O" in text
     assert "抓到守阵 2 条" in text
+
+
+def test_qc_defend_buff_id_parsed_from_bi():
+    """排位守阵的防御之力取同一条 16_6_2 消息顶层的 `bi`（规格 2026-10-26 第 2、3 节）。"""
+    from arena_rank import parse
+
+    result = parse.extract_from_messages(_paiwei_defend_messages([25, 22.0]))
+    assert [item["buff_id"] for item in result["qc"]["defends"]] == [25, 22]
+    assert result["warnings"] == []
+    # 消息顶层没有 bi → None（键仍在）
+    result = parse.extract_from_messages(_paiwei_defend_messages([None]))
+    assert result["qc"]["defends"][0]["buff_id"] is None
+    assert result["warnings"] == []
+    # 0 与负数原样保留，不做特殊解释
+    result = parse.extract_from_messages(_paiwei_defend_messages([0, -1]))
+    assert [item["buff_id"] for item in result["qc"]["defends"]] == [0, -1]
+
+
+def test_qc_defend_bi_explicit_null_is_treated_as_missing():
+    """消息顶层 `bi: null` 按「没有 bi」处理：buff_id 为 None，不记警告。"""
+    from arena_rank import parse
+
+    messages = _paiwei_defend_messages([None])
+    messages[0]["bi"] = None
+    result = parse.extract_from_messages(messages)
+    assert result["qc"]["defends"][0]["buff_id"] is None
+    assert result["warnings"] == []
+
+
+def test_qc_defend_buff_id_rejects_non_integer_bi():
+    from arena_rank import parse
+
+    result = parse.extract_from_messages(_paiwei_defend_messages(["25", True, 2.5]))
+    assert [item["buff_id"] for item in result["qc"]["defends"]] == [None, None, None]
+    assert [item["cmd"] for item in result["qc"]["defends"]] == ["16_6_2"] * 3
+    warnings = result["warnings"]
+    assert len(warnings) == 3
+    assert "第 0 条消息（16_6_2）的 bi 不是整数：'25'" in warnings[0]
+    assert "第 1 条消息（16_6_2）的 bi 不是整数：True" in warnings[1]
+    assert "第 2 条消息（16_6_2）的 bi 不是整数：2.5" in warnings[2]
+
+
+def test_arena_defend_has_no_buff_id_even_with_bi():
+    """竞技场 16_24_F 即使顶层带 bi 也不加 buff_id（区分「没有这个概念」与「旧数据缺记录」）。"""
+    from arena_rank import parse
+
+    messages = _arena_rank_messages()
+    messages[2]["bi"] = 25
+    result = parse.extract_from_messages(messages)
+    assert len(result["arena"]["defends"]) == 2
+    for defend in result["arena"]["defends"]:
+        assert "buff_id" not in defend
+
+
+def test_coverage_summary_paiwei_defense_buff_distribution():
+    from arena_rank import parse
+
+    # 按出现次数降序；次数相同按 id 升序
+    result = parse.extract_from_messages(_paiwei_defend_messages([25, 25, 22, None]))
+    text = parse.coverage_summary(result)
+    assert "排位赛防御之力：25×2、22×1、未记录×1" in text
+    result = parse.extract_from_messages(_paiwei_defend_messages([25, 22, 24]))
+    assert "排位赛防御之力：22×1、24×1、25×1" in parse.coverage_summary(result)
+
+
+def test_coverage_summary_without_paiwei_defends_has_no_buff_line():
+    from arena_rank import parse
+
+    text = parse.coverage_summary(parse.extract_from_messages(_arena_rank_messages()))
+    assert "排位赛防御之力" not in text
 
 
 def test_macro_flatten_repeat():
@@ -284,6 +368,25 @@ def test_mem_merge_union_by_name_and_missing_ranks():
     assert any("完整" in line for line in report)
     assert merged["paiwei"]["paiwei"]["defends"]["Q1"]["rank"] == 1
     assert any("缺名次 [2]" in line for line in report)
+
+
+def test_mem_merge_carries_paiwei_buff_id():
+    """合并两份排位数据：优先的那份没有防御之力时带上另一份的；两份不同以优先的为准。"""
+    from arena_rank import mem_merge
+
+    def rank_data(defend):
+        return {"job": {"mode": "paiwei", "top": 3}, "qc": {"defends": [defend]}}
+
+    first = rank_data({"name": "Q1", "rank": 1, "rank_source": "rank_list"})
+    second = rank_data({"name": "Q1", "rank": 2, "rank_source": "click_plan", "buff_id": 25})
+    merged, _report = mem_merge.merge([("a.json", first), ("b.json", second)])
+    chosen = merged["paiwei"]["paiwei"]["defends"]["Q1"]
+    assert chosen["rank"] == 1 and chosen["buff_id"] == 25
+    assert "buff_id" not in first["qc"]["defends"][0], "不改输入"
+
+    first = rank_data({"name": "Q1", "rank": 1, "rank_source": "rank_list", "buff_id": 22})
+    merged, _report = mem_merge.merge([("a.json", first), ("b.json", second)])
+    assert merged["paiwei"]["paiwei"]["defends"]["Q1"]["buff_id"] == 22
 
 
 def test_mem_capture_recover_frame_with_injected_decoder():
@@ -819,6 +922,29 @@ def test_fill_missing_merge_priority_and_rank_recovery():
     assert defends["D"]["rank"] == 5, "rank 为空时按玩家名去榜单里找回"
     assert defends["D"]["rank_source"] == "rank_list"
     assert bucket["sources"] == ["a.json", "b.json"]
+
+
+def test_fill_missing_merge_carries_paiwei_buff_id():
+    """补漏合并：选中的旧版本没有防御之力时，把被淘汰那份的 buff_id 带过来（不改输入）。"""
+    from arena_rank import fill_missing
+
+    def source(path, defend):
+        return {"path": path, "format": "rank-data", "job": None,
+                "tasks": {"paiwei": {"top": 3, "ranks": [], "defends": [defend]}}}
+
+    merged = fill_missing.merge_results([
+        source("a.json", {"name": "Q1", "rank": 1, "rank_source": "rank_list"}),
+        source("b.json", {"name": "Q1", "rank": 2, "rank_source": "click_plan", "buff_id": 25}),
+    ])
+    chosen = merged["paiwei"]["defends"]["Q1"]
+    assert chosen["rank"] == 1 and chosen["buff_id"] == 25
+    assert fill_missing.build_merged(merged)["paiwei"]["paiwei"]["defends"]["Q1"]["buff_id"] == 25
+    # 两份都有且不同：以优先的那份为准
+    merged = fill_missing.merge_results([
+        source("a.json", {"name": "Q1", "rank": 1, "rank_source": "rank_list", "buff_id": 22}),
+        source("b.json", {"name": "Q1", "rank": 2, "rank_source": "click_plan", "buff_id": 25}),
+    ])
+    assert merged["paiwei"]["defends"]["Q1"]["buff_id"] == 22
 
 
 def test_fill_missing_gaps_cover_seven_tasks():

@@ -21,12 +21,12 @@ def _read(*parts):
 
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/arena/data.selftest.mjs）")
 def test_arena_data_selftest():
-    """棋盘/覆盖率/榜单行/配置文案/抓取任务/出场统计等纯函数行为（123 项断言）。"""
+    """棋盘/覆盖率/榜单行/配置文案/抓取任务/出场统计等纯函数行为（133 项断言）。"""
     proc = subprocess.run([_node(), os.path.join("web", "js", "arena", "data.selftest.mjs")],
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "守阵页纯函数自检失败：\n" + out
-    assert "通过 123/123" in out, out
+    assert "通过 133/133" in out, out
 
 
 def test_arena_route_registered_and_home_entry():

@@ -169,6 +169,30 @@ def normalize_defend(obj):
     }
 
 
+def carry_buff_id(chosen, other):
+    """合并两个版本的守阵时保留防御之力（`buff_id`）；返回 `(结果字典, 警告或 None)`。
+
+    选定版本 `chosen` 的 `buff_id` 缺失或为 None、被淘汰的 `other` 有非 None 值时，
+    复制一份 `chosen` 再补上（**不改输入**）；两份都有且不同时以 `chosen` 为准并给出中文警告
+    （有 warnings 通道的调用方可以记下来，没有的不记）。
+    """
+    if not isinstance(chosen, dict):
+        return chosen, None
+    chosen_buff = chosen.get("buff_id")
+    other_buff = other.get("buff_id") if isinstance(other, dict) else None
+    if chosen_buff is None:
+        if other_buff is None:
+            return chosen, None
+        result = dict(chosen)
+        result["buff_id"] = other_buff
+        return result, None
+    if other_buff is not None and other_buff != chosen_buff:
+        name = chosen.get("name") or other.get("name") or "未知玩家"
+        return chosen, ("玩家 %s 的防御之力两份数据不一致（%s / %s），按优先的那份取 %s"
+                        % (name, chosen_buff, other_buff, chosen_buff))
+    return chosen, None
+
+
 def _scalar_meta(message, depth=2):
     """收集消息里浅层的标量字段，帮助人工识别场次/战区（不做解释）。"""
     meta = {}
@@ -397,6 +421,16 @@ def extract_from_messages(messages, port_note=None):
                 arena["defends"].append(defend)
             elif family == "16_6":
                 defend["context"] = context["16_6"]
+                # 排位赛守阵的防御之力：消息顶层 `bi`（与守阵对象 `p` 并列，规格 2026-10-26 第 2、3 节）
+                raw_buff = message.get("bi")
+                if raw_buff is None:
+                    # 没有 bi 键、或显式 bi: null 都按「未记录」处理，不记警告
+                    defend["buff_id"] = None
+                else:
+                    buff_id = as_int(raw_buff)
+                    if buff_id is None:
+                        warnings.append("第 %d 条消息（%s）的 bi 不是整数：%r" % (index, cmd, raw_buff))
+                    defend["buff_id"] = buff_id
                 qc["defends"].append(defend)
             else:
                 defend["context"] = None
@@ -505,6 +539,32 @@ def is_click_plan_list(rank_list):
     return bool(((rank_list or {}).get("meta") or {}).get("synthetic_from_plan"))
 
 
+def buff_id_distribution(defends):
+    """排位守阵的防御之力分布 → `([(id, 次数)], 未记录条数)`。
+
+    按出现次数降序、次数相同按 id 升序；`buff_id` 缺失或为 None 的算「未记录」。
+    """
+    counts = {}
+    missing = 0
+    for defend in defends or []:
+        buff_id = (defend or {}).get("buff_id") if isinstance(defend, dict) else None
+        if buff_id is None:
+            missing += 1
+            continue
+        counts[buff_id] = counts.get(buff_id, 0) + 1
+    ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return ordered, missing
+
+
+def buff_distribution_text(defends):
+    """防御之力分布的人读文案（如「25×92、22×5、24×3、未记录×1」）；没有守阵时返回空串。"""
+    ordered, missing = buff_id_distribution(defends)
+    parts = ["%s×%d" % (buff_id, count) for buff_id, count in ordered]
+    if missing:
+        parts.append("未记录×%d" % missing)
+    return "、".join(parts)
+
+
 def coverage_summary(result):
     """人读的覆盖情况：每个榜单多少人、抓到多少守阵。"""
     lines = []
@@ -528,6 +588,9 @@ def coverage_summary(result):
             lines.append("  #%d %s：榜单 %d 人%s，抓到守阵 %d 条"
                          % (index, rank_list["cmd"], len(rank_list["entries"]),
                             "（%s）" % range_text if range_text else "", len(defends)))
+    # 排位赛防御之力分布（排位守阵才有；竞技场没有这个概念），抓完自检用
+    if result["qc"]["defends"]:
+        lines.append("排位赛防御之力：%s" % buff_distribution_text(result["qc"]["defends"]))
     arena_entries = sum(len(item["entries"]) for item in result["arena"]["rank_lists"])
     qc_entries = sum(len(item["entries"]) for item in result["qc"]["rank_lists"])
     lines.append("合计：竞技场榜单 %d 人、守阵 %d 条；排位赛榜单 %d 人、守阵 %d 条"

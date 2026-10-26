@@ -286,6 +286,30 @@ def _prefer_defend(current, new):
     return _defend_priority(new) > _defend_priority(current)
 
 
+def _carry_buff_id(chosen, other):
+    """合并两版守阵时保留排位防御之力 `buff_id`；返回 `(结果字典, 警告或 None)`。
+
+    与 `tools/arena_rank/parse.carry_buff_id` 同口径（`aoqi_sim` 不得反向依赖 `tools/`，故另写）：
+    选中的那份 `buff_id` 缺失或为 None、被淘汰那份有非 None 值时，复制一份再补上（不改输入）；
+    两份都有且不同时以选中的为准并给出中文警告（调用方有 warnings 通道时才记）。
+    """
+    if not isinstance(chosen, dict):
+        return chosen, None
+    chosen_buff = chosen.get("buff_id")
+    other_buff = other.get("buff_id") if isinstance(other, dict) else None
+    if chosen_buff is None:
+        if other_buff is None:
+            return chosen, None
+        result = dict(chosen)
+        result["buff_id"] = other_buff
+        return result, None
+    if other_buff is not None and other_buff != chosen_buff:
+        name = chosen.get("name") or other.get("name") or "未知玩家"
+        return chosen, ("玩家 %s 的防御之力两份数据不一致（%s / %s），按优先的那份取 %s"
+                        % (name, chosen_buff, other_buff, chosen_buff))
+    return chosen, None
+
+
 def _new_bucket(spec):
     bucket = dict(spec)
     # top 先不取默认值：等各来源的 job.top 汇总后取最大值，没有来源时才用默认（试点 top5 不撑成全量）
@@ -325,7 +349,7 @@ def _merge_rank_entries(bucket, entries, name, top):
             bucket["rank_index"][rank] = item
 
 
-def _merge_defends(bucket, defends, name):
+def _merge_defends(bucket, defends, name, warnings=None):
     for defend in defends or []:
         if not isinstance(defend, dict):
             continue
@@ -335,7 +359,13 @@ def _merge_defends(bucket, defends, name):
         item = _copy_with_source(defend, name, bucket["key"])
         current = bucket["defend_index"].get(key)
         if current is None or _prefer_defend(current, item):
-            bucket["defend_index"][key] = item
+            # 被选中的版本可能是不带防御之力的旧数据：把被淘汰那份的 buff_id 带过来
+            selected, warning = _carry_buff_id(item, current)
+        else:
+            selected, warning = _carry_buff_id(current, item)
+        if warning and warnings is not None:
+            warnings.append(warning)
+        bucket["defend_index"][key] = selected
 
 
 def _normalize_rank_data(data, name):
@@ -442,6 +472,9 @@ def _finalize(bucket):
         # 统一补齐字段：合并文件里可能整键缺失；前端与排名逻辑都按「rank 为 None = 没名次」处理
         defend.setdefault("rank", None)
         defend.setdefault("rank_source", None)
+        if kind == "paiwei":
+            # 排位守阵才有防御之力；竞技场守阵不加这个键（区分「没有这个概念」与「旧数据缺记录」）
+            defend.setdefault("buff_id", None)
     # 没名次的守阵按玩家名回榜单里找（点击顺序还原的榜单也算）。
     # 实抓的 16_24_O 里 `username` 是数字 UID、昵称在 `nick_name`（名片串末段同昵称），都要能对上。
     rank_by_name = {}
@@ -535,7 +568,7 @@ def load(capture_dir, name=None):
                 # 同一任务的多份采集：目标人数取最大值（试点 top5 不覆盖全量 top50）
                 bucket["top"] = max(int(bucket["top"] or 0), int(top))
             _merge_rank_entries(bucket, part.get("ranks"), entry["name"], top)
-            _merge_defends(bucket, part.get("defends"), entry["name"])
+            _merge_defends(bucket, part.get("defends"), entry["name"], warnings)
     tasks = [_finalize(buckets[spec["key"]]) for spec in TASKS]
     return {"capture_dir": directory, "files": found["files"], "tasks": tasks,
             "warnings": warnings}
@@ -575,16 +608,22 @@ def defend(data, task_key, uid=None, name=None):
     return None
 
 
-def defend_summary(item):
-    """守阵摘要（`/api/arena/task` 的 defends 列表用，不带原始 pets/raw）。"""
+def defend_summary(item, kind=None):
+    """守阵摘要（`/api/arena/task` 的 defends 列表用，不带原始 pets/raw）。
+
+    `kind` 为 `"paiwei"` 时带排位防御之力 `buff_id`（值可为 None）；竞技场守阵不加这个键。
+    """
     formation = item.get("formation") or {}
     power = _as_int(formation.get("zdl"))
     if power is None:
         power = _as_int(item.get("power"))
-    return {"uid": _as_int(item.get("uid")), "name": item.get("name") or "",
-            "rank": _as_int(item.get("rank")), "rank_source": item.get("rank_source"),
-            "speed": _as_int(item.get("speed")), "power": power,
-            "pets_count": len(item.get("pets") or []), "file": item.get("file")}
+    summary = {"uid": _as_int(item.get("uid")), "name": item.get("name") or "",
+               "rank": _as_int(item.get("rank")), "rank_source": item.get("rank_source"),
+               "speed": _as_int(item.get("speed")), "power": power,
+               "pets_count": len(item.get("pets") or []), "file": item.get("file")}
+    if kind == "paiwei":
+        summary["buff_id"] = _as_int(item.get("buff_id"))
+    return summary
 
 
 def task_view(data, task_key):
@@ -592,7 +631,7 @@ def task_view(data, task_key):
     task = _find_task(data, task_key)
     return {"task": task_summary(data, task_key),
             "ranks": task["ranks"],
-            "defends": [defend_summary(item) for item in task["defends"]]}
+            "defends": [defend_summary(item, task["kind"]) for item in task["defends"]]}
 
 
 def missing_ranks_text(coverage):
@@ -1092,6 +1131,14 @@ def detail(data, task_key, uid=None, name=None, base_of=None, name_of=None):
     power = _as_int(formation_cf.get("zdl"))
     if power is None:
         power = _as_int(item.get("power"))
+    extra = {"affix": _as_int(formation_cf.get("addpi")) or 0,
+             "hero_skill": _positive(formation_cf.get("hs")),
+             "psychic_skill": _positive(formation_cf.get("pcs")),
+             "element_skill_id": element_skill_id(formation_cf.get("tsd")),
+             "tsd": formation_cf.get("tsd") if isinstance(formation_cf.get("tsd"), str) else ""}
+    if spec["kind"] == "paiwei":
+        # 只有排位守阵才有防御之力（`16_6_2` 的顶层 bi）；竞技场 `extra` 不出现这个键
+        extra["defense_buff"] = _as_int(item.get("buff_id"))
     return {
         "task": {"key": spec["key"], "name": spec["name"], "scene": spec["scene"]},
         "file": item.get("file"),
@@ -1102,11 +1149,7 @@ def detail(data, task_key, uid=None, name=None, base_of=None, name_of=None):
         "power": power,
         "formation": formation,
         "names": names,
-        "extra": {"affix": _as_int(formation_cf.get("addpi")) or 0,
-                  "hero_skill": _positive(formation_cf.get("hs")),
-                  "psychic_skill": _positive(formation_cf.get("pcs")),
-                  "element_skill_id": element_skill_id(formation_cf.get("tsd")),
-                  "tsd": formation_cf.get("tsd") if isinstance(formation_cf.get("tsd"), str) else ""},
+        "extra": extra,
         "base_applied": base_applied,
         "code": code,
         "pets": pets,

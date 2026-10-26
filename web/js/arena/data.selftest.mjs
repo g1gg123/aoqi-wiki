@@ -2,9 +2,9 @@
 // 断言的是页面依赖的行为（棋盘、覆盖率、榜单行、载入模拟器敌方），不测 DOM。
 import {
   DISPLAY_SLOTS, affixLabel, arenaSide, boardCells, collectTime, configLines, coverageShort, coverageText,
-  downloadName, equipmentRows, extraLines, formatTime, jobRequest, jobStateText, jobSummary, nameOf,
-  nameWithBase, panelRows, percentText, pvpLabel, rankRows, ratio, roleOf, skillLabel, skillRows, skinText,
-  sortStats, sourceOptions, taskCountsText, unknownText,
+  defenseBuffLabel, downloadName, equipmentRows, extraLines, formatTime, jobRequest, jobStateText, jobSummary,
+  nameOf, nameWithBase, panelRows, percentText, pvpLabel, rankRows, ratio, roleOf, skillLabel, skillRows,
+  skinText, sortStats, sourceOptions, taskCountsText, unknownText,
 } from "./data.js";
 
 let passed = 0;
@@ -267,6 +267,30 @@ eq("元素技没选目标", configLines({}, { affix: { id: 6, desc: "x" }, trans
   "王瑞元素技（507616）（守阵里没有选目标）");
 eq("专属元魂没有等级不写 Lv?", equipmentRows({ stargod: [], astrolabe: [], sacred: null,
   badge: [{ name: "专属魂", level: null, kind: "专属", exclusive_active: true }] })[2][1], "专属魂");
+
+// ---- 防御之力（排位守阵；竞技场的 extra 没有这个键）
+eq("防御之力：竞技场没有这个键", defenseBuffLabel({ affix: 6 }, null), null);
+eq("防御之力：官方表命中", defenseBuffLabel({ defense_buff: 25 },
+  { defense_buff: { id: 25, name: "多职协同", desc: "官方说明" } }), "多职协同（25）");
+eq("防御之力：没有官方表只显示编号", defenseBuffLabel({ defense_buff: 25 }, null), "25 号");
+eq("防御之力：官方表没有名称只显示编号", defenseBuffLabel({ defense_buff: 22 },
+  { defense_buff: { id: 22, name: "", desc: null } }), "22 号");
+eq("防御之力：旧数据未记录", defenseBuffLabel({ defense_buff: null },
+  { defense_buff: { id: null, name: null, desc: null } }), "未记录（旧数据）");
+eq("技能行带防御之力", extraLines({ affix: 6, defense_buff: 25 }),
+  [["阵型加成", "6 档"], ["防御之力", "25 号"]]);
+check("技能行没有这个键时不追加", extraLines({ affix: 6 }).every(([label]) => label !== "防御之力"));
+const buffConfig = { affix: { id: 6, desc: "命中率+20%" },
+  defense_buff: { id: 25, name: "多职协同", desc: "进入战斗时，若己阵使用了4种基础职业<br>的精灵…" },
+  transform_skills: [] };
+eq("布阵信息：防御之力紧跟阵型加成", configLines({ affix: 6, defense_buff: 25 }, buffConfig, localAffixes),
+  [{ label: "阵型加成", value: "命中率+20%（第 6 档）", title: "" },
+    { label: "防御之力", value: "多职协同（25）", title: "进入战斗时，若己阵使用了4种基础职业的精灵…" }]);
+check("布阵信息：没有这个键时不加防御之力行",
+  configLines({ affix: 6 }, { affix: { id: 6, desc: "x" }, transform_skills: [] }, localAffixes)
+    .every((line) => line.label !== "防御之力"));
+eq("布阵信息（无官方配置）带防御之力", configLines({ affix: 6, defense_buff: 22 }, null, localAffixes)
+  .map((line) => line.label + "=" + line.value), ["阵型加成=6 档", "防御之力=22 号"]);
 
 eq("未知字段文案", unknownText({ affix: "表不可用", panel: "编码不完整" }), ["affix：表不可用", "panel：编码不完整"]);
 eq("没有未知字段时代码不显示", unknownText(null), []);

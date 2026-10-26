@@ -27,7 +27,7 @@ from .initial import (COMPANION_NAMES, companion_hp_rate, hero_bonus, initial_st
 KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate", "battleconfig",
         "petbadgeservice", "astrolabeservice", "stargodservice", "sacredequipmentservice",
         "petdataservice", "idealpetservice", "configureformation", "formationservice",
-        "multipleformpet", "arenav3service")
+        "multipleformpet", "arenav3service", "qualifyingcompetitionservice")
 PETDATA_XML = "mmo.pet.dataservice.PetDataService__xmlClass"
 _LOG = logging.getLogger(__name__)
 
@@ -119,6 +119,21 @@ def extract_formation_affixes(formationservice_swf, constants=None):
     return parse_formation_affixes(defines)
 
 
+def extract_qc_buffs(qualifying_swf, constants=None):
+    """qualifyingcompetitionservice SWF → 排位防御之力表 `{id: {id, name, desc, handler}}`。
+
+    来源是类常量 `QCBuffConfig.BUFF_DETAIL`（普通对象列表，规格 2026-10-26 第 6.1 节）；
+    结构不认识时抛 `PanelError`，由 `_optional_table` 记 warning 并让表取 None。
+    """
+    from .arena_config import parse_qc_buffs
+
+    define = (constants or class_constants)(qualifying_swf, "QCBuffConfig")
+    rows = define.get("BUFF_DETAIL") if isinstance(define, dict) else None
+    if not isinstance(rows, (list, tuple)):
+        raise PanelError("QCBuffConfig.BUFF_DETAIL 不是列表")
+    return parse_qc_buffs(rows)
+
+
 def load_sources(files, provenance=None):
     """files 为 resources.fetch_all(keys=KEYS) 的结果（或同结构的离线字典）。
 
@@ -171,6 +186,11 @@ def load_sources(files, provenance=None):
     # （我自不休四形态、双生龙尊、解神、弥梦离、正理…）。可选表：缺失/解析失败时为 []。
     form_groups = _optional_table(files, "multipleformpet", load_form_conf,
                                   "官方形态表 MultipleFormPetConfig", form_notes) or []
+    qc_notes = []
+    # 官方排位防御之力表（QCBuffConfig.BUFF_DETAIL，规格 2026-10-26 第 6.1 节）；
+    # 可选表：资源缺失或解析失败记 warning、值为 None，不得回退写死的文字
+    qc_buffs = _optional_table(files, "qualifyingcompetitionservice", extract_qc_buffs,
+                               "官方排位防御之力表 QCBuffConfig", qc_notes)
     tables = [
         provenance_mod.table_record("PetDictionaryDataItem", "已提取",
                                     resource_key="petdictionarydata+petdictionarydataupdate",
@@ -224,6 +244,11 @@ def load_sources(files, provenance=None):
                     resource_key="multipleformpet",
                     rows=(form_notes[0].get("rows") if form_notes else None),
                     note=(form_notes[0].get("reason") if form_notes else None)))
+    tables.append(provenance_mod.table_record("QCBuffConfig", qc_notes[0]["status"] if qc_notes
+                    else "未读取", symbol="QCBuffConfig",
+                    resource_key="qualifyingcompetitionservice",
+                    rows=(qc_notes[0].get("rows") if qc_notes else None),
+                    note=(qc_notes[0].get("reason") if qc_notes else None)))
     tables.append(provenance_mod.table_record("EntryConfigXML", entries_notes[0]["status"] if entries_notes
                     else "未读取", symbol="mmo.battleconfig.data.EntryConfigXML__xmlClass",
                     resource_key="battleconfig",
@@ -257,6 +282,9 @@ def load_sources(files, provenance=None):
         # 官方形态表（MultipleFormPetConfig.FORM_CONF）：[[raceId, ...], ...]，
         # 同组 raceId 是同一只精灵的不同形态（布阵页选形态、同组按同一本体去重）；缺表时为 []
         "form_groups": form_groups,
+        # 官方排位防御之力表（QCBuffConfig.BUFF_DETAIL，规格 2026-10-26 第 6.1 节）：
+        # {id(int): {id, name, desc, handler}}；缺表时为 None（不得回退写死的文字）
+        "qc_buffs": qc_buffs,
         # 召唤契约表 SummonConfig.POWER_COEFFS（{summoners: {主人本体: {契约本体: 系数}}}）
         "summon_coeffs": summon_atlas,
         "restraint": extract_restraint(files["battleconfig"]),

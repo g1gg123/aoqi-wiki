@@ -512,8 +512,11 @@ def arena_capture(tmp_path):
     return directory
 
 
-def arena_sim_server(tmp_path):
-    """带真实 PVP 桩资源 + 注入预设/插件 + 背包的模拟服务（右阵走排行榜守阵）。"""
+def arena_sim_server(tmp_path, src_fn=None):
+    """带真实 PVP 桩资源 + 注入预设/插件 + 背包的模拟服务（右阵走排行榜守阵）。
+
+    `src_fn` 可换官方资源桩（例如补上排位防御之力表 `qc_buffs`）；不传时用 `pvp_src()`。
+    """
     from aoqi_sim.webserver import SimContext
     from tests.sim.test_fifth_review_pvp import plugins as pvp_plugins
     from tests.sim.test_fifth_review_pvp import presets as pvp_presets
@@ -524,7 +527,8 @@ def arena_sim_server(tmp_path):
     root = os.path.join(str(tmp_path), "output")
     os.makedirs(root, exist_ok=True)
     write_json_file(os.path.join(root, "roster.json"), ROSTER)
-    ctx = SimContext(str(tmp_path), str(tmp_path / "cache"), 8001, loader=lambda: (pvp_src(), {}))
+    ctx = SimContext(str(tmp_path), str(tmp_path / "cache"), 8001,
+                     loader=lambda: ((src_fn or pvp_src)(), {}))
     ctx._presets = pvp_presets()
     ctx._plugins = pvp_plugins()
     srv = make_server(root, 0, WEB_DIR, str(tmp_path), sim=ctx)
@@ -596,6 +600,43 @@ def _pvp_left():
     left = side(decoded.get("ps") or [], sc=decoded.get("sc") or {})
     left["pvp"] = {"code": CODE, "instance_choice": {}}
     return left
+
+
+def test_defend_config_returns_paiwei_defense_buff(tmp_path):
+    """`/api/arena/defend-config`：排位守阵带防御之力，竞技场任务没有这个键（规格 2026-10-26）。"""
+    from tests.sim.test_fifth_review_pvp import pvp_src
+
+    directory = arena_capture(tmp_path)
+    path = os.path.join(directory, "roster-paiwei-rank-data.json")
+    with open(path, "r", encoding="utf-8") as stream:
+        capture = json.load(stream)
+    capture["qc"]["defends"][0]["buff_id"] = 25
+    write_json(path, capture)
+
+    def src_fn():
+        src = pvp_src()
+        src["qc_buffs"] = {25: {"id": 25, "name": "多职协同",
+                                "desc": "进入战斗时，若己阵使用了4种基础职业的精灵…",
+                                "handler": 0}}
+        return src
+
+    srv, base = arena_sim_server(tmp_path, src_fn=src_fn)
+    try:
+        status, _, body = get(base + "/api/arena/defend-config?task=paiwei&uid=77")
+        data = json.loads(body)
+        assert status == 200
+        assert data["defense_buff"] == {"id": 25, "name": "多职协同",
+                                        "desc": "进入战斗时，若己阵使用了4种基础职业的精灵…",
+                                        "source": "官方 QCBuffConfig"}
+        assert "defense_buff" not in data["unknown"]
+        # 竞技场任务走同一个接口：返回体不出现这个键
+        status, _, body = get(base + "/api/arena/defend-config?task=classic-zone1&uid=101")
+        data = json.loads(body)
+        assert status == 200
+        assert "defense_buff" not in data and "defense_buff" not in data["unknown"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_arena_pvp_simulate_and_preview(tmp_path):

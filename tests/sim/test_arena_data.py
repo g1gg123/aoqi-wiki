@@ -278,6 +278,72 @@ def test_load_links_defend_rank_by_nick_name_when_username_is_uid(tmp_path):
     assert task["coverage"]["rank_linked"] == 1
 
 
+def test_load_carries_paiwei_buff_id_across_versions(tmp_path):
+    """两份排位采集同一玩家：选中的旧版本没记录防御之力，另一份有 → 带过来。
+
+    竞技场守阵不加 `buff_id` 键（区分「竞技场没有这个概念」与「排位旧数据缺记录」）。
+    """
+    first = qc_rank_data(
+        job={"mode": "paiwei", "top": 3},
+        defends=[defend("q1", 201, rank=1, rank_source="rank_list")])
+    second = qc_rank_data(
+        job={"mode": "paiwei", "top": 3},
+        defends=[defend("q1", 201, rank=2, rank_source="click_plan", buff_id=25)])
+    classic = arena_rank_data(
+        job={"mode": "arena", "field": "classic", "zone": 1, "top": 5},
+        defends=[defend("甲", 101, rank=1, rank_source="rank_list")])
+    data = load_capture(tmp_path, {
+        "roster-a-rank-data.json": first,
+        "roster-b-rank-data.json": second,
+        "roster-c-rank-data.json": classic,
+    })
+    tasks = {item["key"]: item for item in data["tasks"]}
+    paiwei = tasks["paiwei"]["defends"][0]
+    assert paiwei["name"] == "q1" and paiwei["rank"] == 1
+    assert paiwei["rank_source"] == "rank_list"
+    assert paiwei["buff_id"] == 25
+    assert "buff_id" not in tasks["classic-zone1"]["defends"][0]
+
+
+def test_load_warns_when_versions_disagree_on_buff_id(tmp_path):
+    """两份数据的防御之力不同：以优先的那份为准，并记一条中文警告。"""
+    first = qc_rank_data(
+        job={"mode": "paiwei", "top": 3},
+        defends=[defend("q1", 201, rank=1, rank_source="rank_list", buff_id=22)])
+    second = qc_rank_data(
+        job={"mode": "paiwei", "top": 3},
+        defends=[defend("q1", 201, rank=2, rank_source="click_plan", buff_id=25)])
+    data = load_capture(tmp_path, {"a-rank-data.json": first, "b-rank-data.json": second})
+    task = {item["key"]: item for item in data["tasks"]}["paiwei"]
+    assert task["defends"][0]["buff_id"] == 22
+    assert any("玩家 q1 的防御之力两份数据不一致（22 / 25），按优先的那份取 22" in warning
+               for warning in data["warnings"])
+
+
+def test_detail_and_defend_summary_paiwei_defense_buff(tmp_path):
+    data = load_capture(tmp_path, {
+        "roster-paiwei-rank-data.json": qc_rank_data(
+            job={"mode": "paiwei", "top": 3},
+            defends=[defend("q1", 201, rank=1, rank_source="rank_list", buff_id=25),
+                     defend("q2", 202, rank=2, rank_source="rank_list")]),
+        "roster-classic-rank-data.json": arena_rank_data(
+            job={"mode": "arena", "field": "classic", "zone": 1, "top": 5},
+            defends=[defend("甲", 101, rank=1, rank_source="rank_list")]),
+    })
+    tasks = {item["key"]: item for item in data["tasks"]}
+    # 排位任务每条守阵都有这个键；旧数据没记录时为 None
+    assert [item.get("buff_id") for item in tasks["paiwei"]["defends"]] == [25, None]
+    assert "buff_id" not in tasks["classic-zone1"]["defends"][0]
+
+    assert arena.detail(data, "paiwei", uid=201)["extra"]["defense_buff"] == 25
+    assert arena.detail(data, "paiwei", uid=202)["extra"]["defense_buff"] is None
+    assert "defense_buff" not in arena.detail(data, "classic-zone1", uid=101)["extra"]
+
+    view = {item["name"]: item for item in arena.task_view(data, "paiwei")["defends"]}
+    assert view["q1"]["buff_id"] == 25 and view["q2"]["buff_id"] is None
+    assert "buff_id" not in arena.task_view(data, "classic-zone1")["defends"][0]
+
+
 def test_load_infers_task_from_filename_without_job(tmp_path):
     data = load_capture(tmp_path, {
         "roster-20261017-101010-classic-zone2-rank-data.json": arena_rank_data(

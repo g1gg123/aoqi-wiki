@@ -312,14 +312,19 @@ def _entry_score(entry):
 
 
 def _merge_defend(defends, defend):
-    """同一条守阵只在「名次从空变有」或「来源从点击顺序变排行榜」时替换（与 mem_merge 一致）。"""
+    """同一条守阵只在「名次从空变有」或「来源从点击顺序变排行榜」时替换（与 mem_merge 一致）。
+
+    选中的版本可能是不带防御之力的旧数据：`buff_id` 缺失时把被淘汰那份带过来（不改输入）。
+    """
     name = defend.get("name")
     current = defends.get(name)
     if (current is None
             or (current.get("rank") is None and defend.get("rank") is not None)
             or (defend.get("rank_source") == "rank_list"
                 and current.get("rank_source") != "rank_list")):
-        defends[name] = defend
+        defends[name] = parse.carry_buff_id(defend, current)[0]
+    else:
+        defends[name] = parse.carry_buff_id(current, defend)[0]
 
 
 def _recover_ranks(bucket):

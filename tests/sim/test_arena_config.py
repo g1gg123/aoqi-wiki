@@ -13,7 +13,7 @@ import types
 import pytest
 
 from aoqi_sim import arena_config
-from aoqi_sim.sources import extract_formation_affixes
+from aoqi_sim.sources import extract_formation_affixes, extract_qc_buffs
 
 TASK = "classic-zone1"
 
@@ -134,6 +134,120 @@ def test_extract_formation_affixes_rejects_bad_shape():
 
     with pytest.raises(PanelError):
         extract_formation_affixes(None, constants=lambda swf, name: {"defines": "不是列表"})
+
+
+# ---------------------------------------------------------------- 排位防御之力（QCBuffConfig）
+
+def qc_row(buff_id, name, desc, handler=0):
+    """`QCBuffConfig.BUFF_DETAIL` 的一行（当前版本是普通对象列表）。"""
+    return {"id": buff_id, "name": name, "describe": desc, "handler": handler}
+
+
+def qc_call(buff_id, name, desc, handler=0):
+    """兼容写法：`args == [id, name, describe, handler]` 的 Call 行。"""
+    from aoqi_client.avm import Call
+
+    return Call(None, "QCBuff", [buff_id, name, desc, handler])
+
+
+def qc_src(buffs="default"):
+    """`defend_config` 排位任务用的合成 src（`buffs="missing"` 表示官方表不可用）。"""
+    src = config_src()
+    if buffs == "default":
+        src["qc_buffs"] = {
+            25: {"id": 25, "name": "多职协同", "desc": "进入战斗时，若己阵使用了4种基础职业…",
+                 "handler": 0},
+            22: {"id": 22, "name": "战意强化", "desc": "进入战斗时，己阵所有精灵获得200万点灵盾值",
+                 "handler": 0},
+        }
+    elif buffs == "missing":
+        src["qc_buffs"] = None
+    return src
+
+
+def qc_item(buff_id=25):
+    """排位守阵条目：与竞技场同一个 `defend_item()`，多带 `buff_id`。"""
+    item = defend_item()
+    item["buff_id"] = buff_id
+    return item
+
+
+def test_parse_qc_buffs_dict_and_call_rows(caplog):
+    rows = [qc_row(25, "多职协同", "说明25"), qc_call(22, "战意强化", "说明22", 3)]
+    with caplog.at_level(logging.WARNING, logger="aoqi_sim.arena_config"):
+        table = arena_config.parse_qc_buffs(rows)
+    assert caplog.text == ""
+    assert table[25] == {"id": 25, "name": "多职协同", "desc": "说明25", "handler": 0}
+    assert table[22] == {"id": 22, "name": "战意强化", "desc": "说明22", "handler": 3}
+
+
+def test_parse_qc_buffs_skips_bad_rows_and_keeps_first_duplicate(caplog):
+    rows = [qc_row(25, "多职协同", "首次"),
+            ["26", "不是 Call"],                          # 没有 args
+            types.SimpleNamespace(args=[1, 2]),           # args 不足 4 个
+            {"id": "x", "name": "坏 id", "describe": "", "handler": 0},
+            qc_row(25, "重复", "第二次")]
+    with caplog.at_level(logging.WARNING, logger="aoqi_sim.arena_config"):
+        table = arena_config.parse_qc_buffs(rows)
+    assert list(table) == [25]
+    assert table[25]["desc"] == "首次"
+    text = caplog.text
+    assert "第 1 行结构不认识" in text and "第 2 行结构不认识" in text
+    assert "第 3 行的 id 不是整数" in text
+    assert "第 4 行的 id 25 重复" in text
+
+
+def test_extract_qc_buffs_from_constants():
+    """sources 的提取器：用假的 class_constants 走同一段逻辑（不读真实 SWF）。"""
+    from aoqi_client.panel import PanelError
+
+    seen = []
+
+    def constants(swf, name):
+        seen.append(name)
+        return {"BUFF_DETAIL": [qc_row(25, "多职协同", "说明")]}
+
+    table = extract_qc_buffs(None, constants=constants)
+    assert seen == ["QCBuffConfig"]
+    assert table[25]["name"] == "多职协同"
+    with pytest.raises(PanelError):
+        extract_qc_buffs(None, constants=lambda swf, name: {"BUFF_DETAIL": "不是列表"})
+
+
+def test_defend_config_paiwei_defense_buff_hit():
+    data = build_config(qc_src(), qc_item(), kind="paiwei")
+    assert data["defense_buff"] == {"id": 25, "name": "多职协同",
+                                    "desc": "进入战斗时，若己阵使用了4种基础职业…",
+                                    "source": "官方 QCBuffConfig"}
+    assert "defense_buff" not in data["unknown"]
+    # 表里键可能是 int 也可能是 str，两种都认
+    src = qc_src()
+    src["qc_buffs"] = {"25": src["qc_buffs"][25]}
+    assert build_config(src, qc_item(), kind="paiwei")["defense_buff"]["name"] == "多职协同"
+
+
+def test_defend_config_paiwei_defense_buff_unknowns():
+    # 官方表不可用：id 保留、名字为空 + 中文原因
+    data = build_config(qc_src("missing"), qc_item(), kind="paiwei")
+    assert data["defense_buff"] == {"id": 25, "name": None, "desc": None, "source": None}
+    assert "官方排位防御之力表不可用" in data["unknown"]["defense_buff"]
+    # 表里没有该 id（资源版本可能较旧）
+    data = build_config(qc_src(), qc_item(99), kind="paiwei")
+    assert data["defense_buff"]["id"] == 99 and data["defense_buff"]["name"] is None
+    assert "没有第 99 条" in data["unknown"]["defense_buff"]
+    # 旧数据没记录 bi：id 为空 + 指引补齐脚本
+    data = build_config(qc_src(), defend_item(), kind="paiwei")
+    assert data["defense_buff"] == {"id": None, "name": None, "desc": None, "source": None}
+    assert "守阵记录里没有防御之力" in data["unknown"]["defense_buff"]
+    assert "backfill_buff.py" in data["unknown"]["defense_buff"]
+
+
+def test_defend_config_arena_has_no_defense_buff():
+    """竞技场任务（含旧调用不传 kind）返回体没有 defense_buff，也不写 unknown。"""
+    for kind in (None, "arena"):
+        data = build_config(config_src(), qc_item(), kind=kind)
+        assert "defense_buff" not in data
+        assert "defense_buff" not in data["unknown"]
 
 
 # ---------------------------------------------------------------- 元能技
