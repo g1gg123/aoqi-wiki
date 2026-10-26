@@ -277,8 +277,10 @@ class FakeCultivationUi(object):
 
     def __init__(self, schemes=None, presets=None, fail_open=0, broken_schemes=(),
                  broken_presets=(), extra_gold=(), enter_ok=True, close_panel_ok=True,
-                 close_lineup_ok=True):
+                 close_lineup_ok=True, scheme_presets=None):
         self.schemes = dict(schemes or {})
+        # {(格, 方案号): 养成页签}：游戏里每个方案各有自己的养成页签，切方案时连带切换
+        self.scheme_presets = dict(scheme_presets or {})
         self.presets = dict(presets or {})
         self.fail_open = fail_open
         self.broken_schemes = set(broken_schemes)
@@ -337,6 +339,8 @@ class FakeCultivationUi(object):
                 self.calls.append(("scheme", number))
                 if number not in self.broken_schemes:
                     self.schemes[self.slot] = number
+                    if (self.slot, number) in self.scheme_presets:
+                        self.presets[self.slot] = self.scheme_presets[(self.slot, number)]
                     self._repaint()
                 return
         for name in cultivation.CULTIVATION_NAMES:
@@ -373,6 +377,17 @@ def test_apply_already_target_does_not_click_tabs():
                                 "preset_before": "超完美", "clicked": ["配", "关闭"]}]
     assert ui.clicks == [cultivation.slot_point(0)]
     assert not any(call[0] in ("scheme", "preset") for call in ui.calls)
+
+
+def test_apply_rechecks_preset_after_switching_scheme():
+    # 2026-10-26 验收发现：方案 3 已是超完美、方案 6 是完美。切到方案 6 后必须按新状态再点超完美，
+    # 不能因为打开时读到「超完美」就跳过
+    ui = FakeCultivationUi(schemes={0: 3}, presets={0: "超完美"}, scheme_presets={(0, 6): "完美"})
+    report = cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6)
+    assert ui.schemes[0] == 6 and ui.presets[0] == "超完美"
+    entry = report["slots"][0]
+    assert entry["preset_before"] == "超完美"
+    assert entry["clicked"] == ["配", "方案6", "超完美", "关闭"]
 
 
 def test_apply_switches_scheme_and_preset():

@@ -343,9 +343,11 @@ def apply_cultivation(ui, side, code, preset, scheme, log=None):
         preset_before = _state_preset(state)
         log("  %s %d 号格（race %d）：当前方案 %s、养成 %s"
             % (label, slot, race, scheme_before, preset_before or "无"))
+        current = state
         if scheme_before != scheme:
-            _ensure_scheme(ui, side, slot, scheme, clicked)
-        if preset_before != preset:
+            # 每个方案各有自己的养成页签：切方案后要按切换后读到的状态判断，不能沿用打开时的
+            current = _ensure_scheme(ui, side, slot, scheme, clicked)
+        if not _preset_confirmed(current, preset):
             _ensure_preset(ui, side, slot, preset, clicked)
         if not ui.close_panel():
             raise CultivationError("%s %d 号格：关闭养成方案面板后没有回到布阵页"
