@@ -80,7 +80,9 @@ def test_willpower_grants_shields_and_source_scoped_fervor_cleanup():
     assert {status.source for status in foreign_and_rule} == {"其他来源", PAIWEI_SOURCE + " id 22"}
     assert next(status for status in foreign_and_rule if status.source == "其他来源").params["value"] == 0.25
     engine.end_turn(1)
-    assert api.status("1:10", "战意激增").stacks == 1
+    # zy-stack 试用（2026-10-27）之后：每个己阵完整回合结束叠 1 层，value = 层数 × 100%
+    assert api.status("1:10", "战意激增").stacks == 2
+    assert api.status("1:10", "战意激增").params["value"] == 2.0
 
     unit = api.unit("1:12")
     engine.execute(unit, "normal", unit.spec["skills"]["normal"], targets=["0:1"],
@@ -97,6 +99,38 @@ def test_willpower_grants_shields_and_source_scoped_fervor_cleanup():
     assert api.status("1:11", "战意激增").source == PAIWEI_SOURCE + " id 22"
     assert {status.source for status in engine.statuses.get_all("1:12", "战意激增")} == {
         "其他来源", PAIWEI_SOURCE + " id 22"}
+
+
+def _willpower_hit(turn_ends):
+    """守方经过 turn_ends 个己阵完整回合结束后普攻 1 次，返回 (预测伤害, 出手后剩余的 22 号状态)。"""
+    engine, api = battle([defender(10, 0)], rules=RULES[1:2])
+    for _ in range(turn_ends):
+        engine.end_turn(1)
+    unit = api.unit("1:10")
+    predicted = engine.execute(unit, "normal", unit.spec["skills"]["normal"], targets=["0:1"],
+                               judgments=[{"critical": False, "block": False}])
+    return predicted[0], api.status_source("1:10", "战意激增", PAIWEI_SOURCE + " id 22")
+
+
+def test_willpower_stacks_each_turn_end_and_attack_consumes_all_layers():
+    # 精灵试用 zy-stack（2026-10-27）：k 层时整击倍数 = (倍率 + k) / 倍率，出手后层数清零
+    base, _ = _willpower_hit(0)
+    for layers in (1, 3, 9):
+        damage, left = _willpower_hit(layers)
+        assert left is None
+        assert damage == base * (1.0 + layers) / 1.0
+
+
+def test_willpower_layers_cleared_on_ally_death_then_granted_again():
+    engine, api = battle([defender(10, 0), defender(11, 1)], rules=RULES[1:2])
+    for _ in range(3):
+        engine.end_turn(1)
+    assert api.status("1:11", "战意激增").stacks == 3
+    engine.destroy("0:1", "1:10", 10000000, "测试死亡")
+    assert api.status("1:11", "战意激增") is None
+    engine.end_turn(1)
+    held = api.status("1:11", "战意激增")
+    assert held.stacks == 1 and held.params["value"] == 1.0
 
 
 def test_same_element_interference_changes_elements_deterministically():

@@ -128,14 +128,20 @@ def _willpower_start(api, ctx):
 
 
 def _willpower_turn_end(api, ctx):
+    """己阵完整回合结束：每只存活精灵再得 1 层，层数 = 状态 stacks，倍率加成 = 层数 × 100%。
+
+    精灵试用 zy-stack（2026-10-27，`docs/research/2026-10-27-战意强化叠层-试用结论.md`）：
+    每个己阵完整回合结束都叠 1 层，出手时一次用完全部层数（引擎按 value 加倍率后整份移除），
+    9 层仍全部生效、未见上限；己阵精灵死亡后全部清除见 `_willpower_kill`。
+    """
     if ctx["event_team"] != api.team:
         return
     for unit in api.units(api.team):
-        if api.status_source(unit.uid, "战意激增", SOURCE_22) is not None:
-            # 本规则状态没有持续时间，保留即为刷新；避免同名状态再次叠层。
-            continue
-        api.add_status(unit.uid, Status("战意激增", SOURCE_22, params={"value": 1.0}, tags=("正面",)),
-                       SOURCE_22)
+        held = api.status_source(unit.uid, "战意激增", SOURCE_22)
+        layers = (held.stacks if held is not None else 0) + 1
+        # 同源再次获得会合并：stacks 加 1，params 用新值覆盖成「层数 × 100%」
+        api.add_status(unit.uid, Status("战意激增", SOURCE_22, params={"value": float(layers)},
+                                        tags=("正面",)), SOURCE_22)
 
 
 def _willpower_kill(api, ctx):
