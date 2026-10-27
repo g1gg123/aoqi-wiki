@@ -1918,14 +1918,17 @@ def _random_pick(ctx, candidates, count, status=None):
                   key=lambda u: (u.slot, u.uid))
     gains = getattr(engine, "report_status_gains", None) if engine is not None else None
     buff_id = REPORT_BUFF_IDS.get(status) if isinstance(status, str) else None
-    if buff_id is not None and gains is not None:
-        reported = list(gains.get(buff_id) or ())
+    reported = list(gains.get(buff_id) or ()) if buff_id is not None and gains is not None else []
+    if reported:
+        # 战报人数少于 N 是正常的：抽中的人早已持有该状态时没有「出现」显示（如阵亡后用不掉的克隆体）。
+        # 只有战报获得者不在候选里才记诊断
         picked = [u for u in pool if u.uid in reported]
-        candidate_uids = set(u.uid for u in pool)
-        if len(reported) != count or any(uid not in candidate_uids for uid in reported) \
-                or len(picked) != len(reported):
+        if len(picked) != len(reported):
             _report_random_sync_mismatch(ctx, status, reported, pool)
         return picked
+    # 本条记录战报里没有这个 buffId 的获得显示：可能是同名状态在别的精灵身上用另一个 buffId
+    # （[神运]苍鹰掠空·阿瑞斯 5972 的连携储备显示为 31447，new-10-13-jlsy-1 #24），也可能两位都已持有。
+    # 这时不能判成「没人获得」，照旧用引擎随机数
     if engine is None:
         return []
     return engine.judge.rng.sample(pool, min(count, len(pool)))
@@ -2428,12 +2431,15 @@ def select(selector, filt, ctx, units, allow_dead=()):
         alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
         picked = _random_pick(ctx, alive, count)
     elif _OWN_RANDOM_ELEMENT_SELECTOR.fullmatch(selector):
-        # 「己阵随机2位神草、神水、神火、神无极精灵」（灵初天鹰守域 7616 超杀）：己阵存活、属性在列表里的
-        # 单位（含持有者自己），按当前属性判断（元素技变色之后）；候选不足 N 位时全取（待验证）
+        # 「己阵随机2位神草、神水、神火、神无极精灵」（灵初天鹰守域 7616 超杀）：己阵属性在列表里的
+        # 单位（含持有者自己），按当前属性判断（元素技变色之后）；候选不足 N 位时全取（待验证）。
+        # 原文没写「存活」，**阵亡单位也是候选**（2026-10-27 回归战报：e21-e5 #36 已阵亡的路因加德、
+        # e21-e11-a #7 已阵亡的以撒克隆体都获得了[连携储备]；之后每次超杀只显示 1 位获得，
+        # 与「另一份落在早已持有、死后用不掉的克隆体身上」一致）
         match = _OWN_RANDOM_ELEMENT_SELECTOR.fullmatch(selector)
         count = int(match.group(1))
         codes = _element_codes_from_text(match.group(2)) or ()
-        candidates = [u for u in units.values() if u.team == ctx["team"] and u.alive
+        candidates = [u for u in units.values() if u.team == ctx["team"]
                       and str(u.element) in codes]
         picked = _random_pick(ctx, candidates, count)
     elif _STATUS_LEAST_SELECTOR.fullmatch(selector):
@@ -2776,6 +2782,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
                     or _DEAD_HIGHEST_HP_SELECTOR.fullmatch(selector) is not None
                     or _DEAD_FULL_VIGOUR_FRONT_SELECTOR.fullmatch(selector) is not None
                     or _LOWEST_HEALTH_PRIORITY_SELECTOR.fullmatch(selector) is not None
+                    or _OWN_RANDOM_ELEMENT_SELECTOR.fullmatch(selector) is not None
                     or (lowest_health is not None and lowest_health.group(1) is None))
     picked = [u for u in picked if u is not None and
               (u.alive or (explicit and u.uid in allow_dead) or include_dead)]

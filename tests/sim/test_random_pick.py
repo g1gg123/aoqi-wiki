@@ -73,16 +73,19 @@ def test_own_random_element_selector_uses_current_element_after_element_skill():
     assert "0:6" in seen
 
 
-def test_own_random_element_selector_skips_dead_and_takes_all_when_fewer_than_n():
+def test_own_random_element_selector_keeps_dead_and_takes_all_when_fewer_than_n():
+    # 2026-10-27 回归战报之后改：原文没写「存活」，阵亡单位也是候选（e21-e5 #36 阵亡的路因加德、
+    # e21-e11-a #7 阵亡的以撒克隆体都获得了[连携储备]）；原测试断言「死亡单位不是候选」
     engine = engine_of(teammates())
     engine.units["0:2"].hp = 0
     engine.units["0:2"].alive = False
-    for _ in range(200):
-        assert "0:2" not in pick(engine)
-    # 候选只剩 1 位：不足 2 位时全取
-    for uid in ("0:3", "0:4", "0:5"):
-        engine.units[uid].hp = 0
-        engine.units[uid].alive = False
+    seen = set()
+    for _ in range(300):
+        seen.update(pick(engine))
+    assert "0:2" in seen
+    # 候选只剩 1 位：不足 2 位时全取（神暗单位改走，只剩持有者自己属于该组）
+    for uid in ("0:2", "0:3", "0:4", "0:5"):
+        engine.units[uid].element = "24"
     assert pick(engine) == ["0:1"]
 
 
@@ -229,3 +232,32 @@ def test_spirit_7616_assembly_leaves_no_unmodeled_ultimate_clause():
               if isinstance(item, dict) and "plugin" in item]
     assert inline and inline[0]["triggers"][0]["target"] == SELECTOR
     assert inline[0]["triggers"][0]["do"][0]["name"] == "连携储备"
+
+
+def test_replay_sync_fewer_reported_than_n_is_not_a_mismatch():
+    # 抽中的人早已持有时战报不显示「出现」：只显示 1 位是正常情况，不记诊断、不消耗随机数
+    plugin = granting_plugin()
+    owner = make_unit(0, 1, 0, element="21", plugins=[plugin["id"]])
+    units = [owner] + [make_unit(0, i + 2, i + 1, element=("21", "22", "23", "27")[i])
+                       for i in range(4)] + [make_unit(1, 8, 0)]
+    engine = engine_of(units, {plugin["id"]: plugin})
+    engine.current_kind = "ultimate"
+    engine.report_status_gains = {40165: ["0:3"]}
+    state_before = engine.judge.rng.getstate()
+    engine.fire("出手结算后", actor=engine.units["0:1"])
+    assert engine.judge.rng.getstate() == state_before
+    assert [uid for uid in engine.units if engine.statuses.has(uid, "连携储备")] == ["0:3"]
+    assert engine.report_status_sync_notes == []
+
+
+def test_replay_sync_falls_back_to_random_when_record_has_no_such_buff():
+    # 本条记录没有 40165 的获得显示（如 5972 的连携储备显示为 31447）：不能判成没人获得，照旧随机抽
+    plugin = granting_plugin()
+    owner = make_unit(0, 1, 0, element="21", plugins=[plugin["id"]])
+    units = [owner] + [make_unit(0, i + 2, i + 1, element=("21", "22", "23", "27")[i])
+                       for i in range(4)] + [make_unit(1, 8, 0)]
+    engine = engine_of(units, {plugin["id"]: plugin})
+    engine.current_kind = "ultimate"
+    engine.report_status_gains = {31447: ["0:3"]}
+    engine.fire("出手结算后", actor=engine.units["0:1"])
+    assert len([uid for uid in engine.units if engine.statuses.has(uid, "连携储备")]) == 2
