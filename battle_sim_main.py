@@ -12,7 +12,11 @@
 阵型加成（2026-10-26）：`from-report --affix` 没给时取 `--code` 顶层 `a` 作为左阵加成；
 右阵加成优先取 `--right-affix`，否则 `--trial` 下取 `--right-code` 顶层 `a`，再否则沿用
 对手阵容的 `addpi`。`--right-code` 取不到或不合法时报中文错误、退出码 2。
-退出码：0 完成，1 读取、校验或运行失败，2 --right-code 的阵型加成取不到或不合法。
+
+排位防御之力（2026-10-27）：战报里看不出守阵玩家选了哪条，用 `--defense-buff 阵营:ID`
+手动指定（可重复），换成场景处理器并入 `--scene-handler` 同一路径，来源写进
+`sources["defense_buff"][阵营]`；格式错误在解析参数时报中文错误、退出码 2。
+退出码：0 完成，1 读取、校验或运行失败，2 --right-code 的阵型加成取不到或不合法、--defense-buff 格式错误。
 """
 import argparse
 import json
@@ -38,6 +42,7 @@ from aoqi_sim.inputs import (apply_unit_panels, apply_unit_plugins, from_formati
 from aoqi_sim.lingchu_status import lingchu_status, status_text
 from aoqi_sim.model import InputError
 from aoqi_sim.opponents import opponents_from_messages, opponents_from_pcap
+from aoqi_sim.paiwei_buffs import defense_buff_scene
 from aoqi_sim.plugins import load_dir
 from aoqi_sim.presets import PresetError, build_scene, load_preset, load_presets, parse_team_item
 from aoqi_sim.progression_catalog import catalog
@@ -248,6 +253,8 @@ def cmd_from_report(a, downloader):
     scene["formation_affix"] = {"0": left_affix, "1": right_affix}
     fetched = _fetch_sources(a)
     src = load_sources(fetched.files, provenance=getattr(fetched, "provenance", None))
+    defense_buff_records, defense_buff_warnings = _apply_defense_buffs(a, scene, src)
+    selection_warnings += defense_buff_warnings
     overrides = _read_json(a.enemy_panels) if not trial and a.enemy_panels else None
     unit_templates = {}
     for spec in getattr(a, "unit_template", None) or []:
@@ -263,6 +270,7 @@ def cmd_from_report(a, downloader):
                                 trial=trial, formation_code=getattr(a, "code", None),
                                 unit_templates=unit_templates,
                                 **_assembly(a, plugins))
+    _record_defense_buffs(inp, defense_buff_records)
     if unit_templates:
         present = {unit["uid"] for unit in inp.get("units") or []}
         for uid in sorted(set(unit_templates) - present):
@@ -358,6 +366,56 @@ def _scene_options(a, plugins):
                        known_plugins=plugins, known_handlers=set(load_scene_handlers()))
 
 
+def parse_defense_buff(text):
+    """`--defense-buff` 的「阵营:id」→ (阵营字符串, 防御之力 id 整数)。
+
+    格式不对抛 argparse 专用的中文错误（命令行退出码 2，与现有 `--right-code` 的取法不同：这个在解析参数时就报）。
+    """
+    team, sep, item = str(text).partition(":")
+    item = item.strip()
+    if team not in ("0", "1") or not sep or not item:
+        raise argparse.ArgumentTypeError("--defense-buff 应为 阵营:ID，阵营只能为 0 或 1，ID 不能为空：%s" % text)
+    try:
+        buff_id = int(item)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--defense-buff 的防御之力 ID 应为整数：%s" % text) from None
+    if buff_id < 1:
+        raise argparse.ArgumentTypeError("--defense-buff 的防御之力 ID 应为正整数：%s" % text)
+    return team, buff_id
+
+
+def _apply_defense_buffs(a, scene, src):
+    """`--defense-buff` 逐条换成场景处理器（与 `--scene-handler` 同一路径）→ (来源记录, 警告)。
+
+    来源记录按阵营写进输入的 `sources["defense_buff"][阵营]`；不在本赛季表里的 id 照样接受，只警告。
+    同一阵营给了多条时只采用第一条——守阵只能选一条防御之力，多给的记一条警告。
+    """
+    records, warnings = {}, []
+    for team, buff_id in getattr(a, "defense_buff", None) or []:
+        if team in records:
+            warnings.append("--defense-buff 同一阵营给了多条，只采用第一条（阵营 %s）" % team)
+            continue
+        handlers, record, notes = defense_buff_scene(buff_id, int(team), (src or {}).get("qc_buffs"))
+        known = set(load_scene_handlers())
+        unknown = [handler for handler in handlers if handler not in known]
+        if unknown:
+            raise ValueError("防御之力 %s 的场景处理器没有注册：%s" % (buff_id, "、".join(unknown)))
+        target = scene.setdefault("handlers", {}).setdefault(team, [])
+        for handler in handlers:
+            if handler not in target:
+                target.append(handler)
+        records[team] = record
+        warnings += notes
+    return records, warnings
+
+
+def _record_defense_buffs(inp, records):
+    """把 `--defense-buff` 的来源记录写进输入：`sources["defense_buff"][阵营]`（不写 sources.unmodeled）。"""
+    if not records:
+        return
+    inp.setdefault("sources", {})["defense_buff"] = records
+
+
 def cmd_presets(a):
     """逐行列出预设及验证状态。"""
     for preset in load_presets(a.presets).values():
@@ -393,7 +451,10 @@ def cmd_from_code(a, downloader):
         choice[int(base)] = int(iid)
     fetched = _fetch_sources(a)
     src = load_sources(fetched.files, provenance=getattr(fetched, "provenance", None))
+    defense_buff_records, defense_buff_warnings = _apply_defense_buffs(a, scene, src)
+    scene_warnings += defense_buff_warnings
     inp, warnings = from_formation(src, a.code, roster, lineup, choice, scene=scene, **_assembly(a, plugins))
+    _record_defense_buffs(inp, defense_buff_records)
     _write(target.resolve().parent, {target.name: _dump(inp)})
     for w in scene_warnings + warnings:
         print("警告：%s" % w)
@@ -620,6 +681,8 @@ def main(argv=None):
         parser.add_argument("--preset", help="预设 ID 或以 .json 结尾的预设文件路径")
         parser.add_argument("--scene-plugin", action="append", help="追加场景插件：阵营:插件ID，可重复")
         parser.add_argument("--scene-handler", action="append", help="追加场景处理器：阵营:scene:名称，可重复")
+        parser.add_argument("--defense-buff", action="append", type=parse_defense_buff, metavar="阵营:ID",
+                            help="排位守阵的防御之力（战报里看不出，手动指定）：阵营:ID，例如 1:25，可重复")
         parser.add_argument("--presets", default=str(HERE / "presets"), help="场景预设目录")
     ps = sub.add_parser("presets", help="列出可用的场景预设")
     ps.add_argument("--presets", default=str(HERE / "presets"), help="场景预设目录")

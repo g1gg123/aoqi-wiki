@@ -57,7 +57,7 @@ class HandlerAPI(object):
              "counter", "add_counter", "add_shield", "heal", "has_status", "reduce_status_stacks",
              "strike", "destroy", "destroy_rate", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
              "force_next_turn", "unsupported", "base_hp", "add_bonus", "set_skill", "revive", "change_element",
-             "pay_power")
+             "pay_power", "report_power_fallback")
 
     def __init__(self, engine, owner_uid, team=None):
         self._engine, self.owner_uid = engine, owner_uid
@@ -145,6 +145,23 @@ class HandlerAPI(object):
     def statuses(self, uid, name):
         """按名称读取单位身上的全部同名状态（只读副本）。"""
         return self._engine.statuses.get_all(uid, name)
+
+    def extend_status(self, uid, name, source, turns=1, unit="完整回合"):
+        """把指定来源的状态实例延长 turns 个 unit（[多职协同]的延长效果；已到期的不恢复）。
+
+        返回是否真的延长：状态不存在或已到期时返回 False；计法不是 unit 时抛 ValueError。
+        这是「薄包装」——引擎没有通用的延长接口，这里只改这一份状态的剩余次数并记一条日志。
+        """
+        status = self._engine.statuses.get_source(uid, name, source)
+        if status is None or status.duration is None:
+            return False
+        if status.duration["unit"] != unit:
+            raise ValueError("状态 %s 的计法是 %s，不能用 %s 延长"
+                             % (name, status.duration["unit"], unit))
+        status.duration["left"] += turns
+        self._engine._emit({"type": "效果", "effect": "延长状态", "unit": uid, "name": name,
+                            "duration_unit": unit, "left": status.duration["left"], "source": source})
+        return True
 
 
 def _skill_number(value):

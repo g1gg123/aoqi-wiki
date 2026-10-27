@@ -1,18 +1,46 @@
-"""排位赛本赛季守阵规则（id 20、22、23；规则每季可能更换，状态待验证）。"""
-from ..jobs import base_job
+"""排位赛守阵规则（id 20、22、23、24、25；规则每季可能更换，状态待验证）。
+
+id → 处理器的对照表在 `aoqi_sim/paiwei_buffs.py`：新口径按守阵玩家选的防御之力（`16_6_2` 顶层 `bi`）
+只挂一条，走 `register_scene`；`register` 只给旧调用用（仍只启用 20/22/23 三条）。
+"""
+from ..heroes import COUNTED_CONTRACT_KINDS, counted_units
+from ..jobs import BASE_JOBS, base_job
 from ..rules.target import row_of
 from ..status import Status
 
 
-SCENE_IDS = ("scene:专职强化", "scene:战意强化", "scene:同属干扰")
+SCENE_IDS = ("scene:专职强化", "scene:战意强化", "scene:同属干扰",
+             "scene:强敌限制", "scene:多职协同")
+# 旧调用 `register` 只启用 2026-10-04 口径的三条（id 20/22/23）；24/25 一律按守阵 buff_id 走 register_scene。
+LEGACY_SCENE_IDS = SCENE_IDS[:3]
 SOURCE_20 = "排位赛守阵规则 id 20"
 SOURCE_22 = "排位赛守阵规则 id 22"
 SOURCE_23 = "排位赛守阵规则 id 23"
+SOURCE_24 = "排位赛守阵规则 id 24"
+SOURCE_25 = "排位赛守阵规则 id 25"
+
+# id 24 强敌限制：选极限战斗力之和最高的 1 横排，双攻双防各减这个定值。
+STRONG_ENEMY_POWER_DOWN = 250000
+STRONG_ENEMY_STATS = ("超物攻", "超魔攻", "超物防", "超魔防")
+
+# id 25 多职协同：四个基础职业齐全且最多的一种 ≥3 位时，给该职业的精灵三个状态，各持续 6 个己阵完整回合；
+# 其他基础职业的精灵出手后各延长 3 个己阵完整回合（每个大回合 1 次）。
+MULTI_JOB_MARK = "多职协同"
+MULTI_JOB_DAMAGE_UP = ("伤害提升", 0.8)
+MULTI_JOB_DAMAGE_DOWN = ("受伤降低", 0.3)
+MULTI_JOB_TURNS = 6
+MULTI_JOB_EXTEND_TURNS = 3
+MULTI_JOB_DURATION_UNIT = "完整回合"
+
+
+def _duration():
+    """新的一份「持续 6 个己阵完整回合」（状态对象自己会拷一份，这里每次给新的更直观）。"""
+    return {"unit": MULTI_JOB_DURATION_UNIT, "left": MULTI_JOB_TURNS}
 
 
 def register(api):
-    """一次启用模块内全部规则；引擎按预设 ID 调 register_scene。"""
-    for scene_id in SCENE_IDS:
+    """旧调用：一次启用 20/22/23 三条（新口径按守阵 buff_id 走 register_scene，不启用 24/25）。"""
+    for scene_id in LEGACY_SCENE_IDS:
         register_scene(api, scene_id)
 
 
@@ -29,6 +57,12 @@ def register_scene(api, scene_id):
         api.on("开战", _same_element_start)
         api.on("受击后", _same_element_after_hit)
         api.on("完整回合结束后", _same_element_turn_end)
+    elif scene_id == "scene:强敌限制":
+        api.on("开战", _strong_enemy_start)
+    elif scene_id == "scene:多职协同":
+        api.on("开战", _multi_job_start)
+        api.on("受击后", _multi_job_after_hit)
+        api.on("出手结算后", _multi_job_after_action)
     else:
         raise ValueError("未知排位赛守阵规则：%s" % scene_id)
 
@@ -142,3 +176,127 @@ def _same_element_after_hit(api, ctx):
 def _same_element_turn_end(api, ctx):
     # 任一方结束完整回合后重置，钩子在该方完整回合的其他结束效果之后执行。
     api._paiwei_interference_used = False
+
+
+# ---------------------------------------------------------------- id 24 强敌限制
+
+def _enemy_board_units(api):
+    """敌阵开战时在场的上阵单位：主精灵、契约/召唤与神使。
+
+    克隆体、异灵、天觉契约这类伴生不算上阵；战报里开战后才登场的单位开战生命为 0，`api.units`
+    只取存活单位时自然排除（规格第 3.1 节）。
+    """
+    allowed = COUNTED_CONTRACT_KINDS + ("神使",)
+    out = []
+    for unit in api.units(1 - api.team):
+        relation = unit.spec.get("relation")
+        kind = relation.get("kind") if isinstance(relation, dict) else None
+        if kind is None or kind in allowed:
+            out.append(unit)
+    return sorted(out, key=lambda unit: (unit.slot, unit.uid))
+
+
+def _power_of(unit):
+    """极限战斗力；缺失（None 或非数值）返回 None，由调用方决定按 0 计还是不生效。"""
+    value = unit.spec.get("power_max")
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _strong_enemy_start(api, ctx):
+    """开战：令敌阵极限战斗力之和最高的 1 横排所有精灵双攻、双防各降 25 万（不判免疫、不判抵抗）。"""
+    enemies = _enemy_board_units(api)
+    if not enemies:
+        return
+    powers = {unit.uid: _power_of(unit) for unit in enemies}
+    if all(value is None for value in powers.values()):
+        api.unsupported("强敌限制：敌阵缺极限战斗力，无法选横排", SOURCE_24)
+        return
+    missing = [uid for uid, value in powers.items() if value is None]
+    if missing:
+        api.report_power_fallback(
+            "强敌限制：敌阵有 %d 只单位缺极限战斗力，选横排时缺失的按 0 计" % len(missing))
+    by_row = {}
+    for unit in enemies:
+        by_row.setdefault(row_of(unit.slot), []).append(unit)
+    totals = {}
+    for row, units in by_row.items():
+        totals[row] = sum(powers[unit.uid] or 0 for unit in units)
+    best = min(totals, key=lambda row: (-totals[row], row))       # 和最高；并列取横排编号小的
+    for unit in by_row[best]:
+        for stat in STRONG_ENEMY_STATS:
+            api.add_bonus(unit.uid, stat, -STRONG_ENEMY_POWER_DOWN, "flat", SOURCE_24)
+
+
+# ---------------------------------------------------------------- id 25 多职协同
+
+def _counted_specs(api):
+    """开战时计入的己阵单位（主精灵 + 契约/召唤；神使、异灵、克隆体、天觉契约不算）。"""
+    counted, _excluded = counted_units([unit.spec for unit in api.units(alive=False)], api.team)
+    return counted
+
+
+def _multi_job_start(api, ctx):
+    """开战：4 种基础职业齐全且最多的 1 种 ≥3 位时，给该职业的精灵三个限时状态。"""
+    api._paiwei_multi_job_holders = []
+    api._paiwei_multi_job_others = []
+    api._paiwei_multi_job_extended_round = None
+    counted = _counted_specs(api)
+    jobs = {}
+    for unit in counted:
+        job = base_job(unit.get("job"))
+        if job in BASE_JOBS:
+            jobs[job] = jobs.get(job, 0) + 1
+    if len(jobs) < len(BASE_JOBS):
+        return                    # 四种基础职业没有全部出现
+    top = max(jobs.values())
+    if top < 3:
+        return
+    majority = {job for job, count in jobs.items() if count == top}   # 并列最多都算（7 只上阵时不会出现，待验证）
+    for unit in counted:
+        job = base_job(unit.get("job"))
+        if job in majority:
+            _grant_multi_job(api, unit["uid"])
+            api._paiwei_multi_job_holders.append(unit["uid"])
+        elif job in BASE_JOBS:
+            api._paiwei_multi_job_others.append(unit["uid"])
+
+
+def _grant_multi_job(api, uid):
+    name, value = MULTI_JOB_DAMAGE_UP
+    api.add_status(uid, Status(name, SOURCE_25, params={"value": value}, duration=_duration(),
+                               tags=("灵初", "正面")), SOURCE_25)
+    name, value = MULTI_JOB_DAMAGE_DOWN
+    api.add_status(uid, Status(name, SOURCE_25, params={"value": value}, duration=_duration(),
+                               tags=("灵初", "正面")), SOURCE_25)
+    api.add_status(uid, Status(MULTI_JOB_MARK, SOURCE_25, duration=_duration(), tags=("灵初", "正面")),
+                   SOURCE_25)
+
+
+def _multi_job_after_hit(api, ctx):
+    """持有[多职协同]的单位受击后（多段攻击每段、闪避也算），敌阵通灵之魂 −1。"""
+    actor, target = ctx["actor"], ctx["target"]
+    if target is None or target.team != api.team:
+        return
+    if actor is None or actor.team == api.team:
+        return
+    if api.status_source(target.uid, MULTI_JOB_MARK, SOURCE_25) is None:
+        return
+    api.change_resource(1 - api.team, "通灵之魂", -1, SOURCE_25)
+
+
+def _multi_job_after_action(api, ctx):
+    """其他基础职业的精灵出手结算后，三个状态各延长 3 个己阵完整回合；每个大回合仅 1 次。"""
+    actor = ctx["actor"]
+    if actor is None or actor.team != api.team:
+        return
+    if actor.uid not in api._paiwei_multi_job_others:
+        return
+    if api._paiwei_multi_job_extended_round == api.round:      # 大回合开始时新值，天然重置
+        return
+    extended = False
+    for uid in api._paiwei_multi_job_holders:
+        for name in (MULTI_JOB_DAMAGE_UP[0], MULTI_JOB_DAMAGE_DOWN[0], MULTI_JOB_MARK):
+            if api.extend_status(uid, name, SOURCE_25, MULTI_JOB_EXTEND_TURNS):
+                extended = True
+    if extended:                  # 已到期的不恢复，什么都没延长时不占用本大回合的额度
+        api._paiwei_multi_job_extended_round = api.round
