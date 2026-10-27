@@ -180,9 +180,13 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
                 # 候选全部缺极限战斗力：统一提示一次，选人结果不变（退回默认的按格子顺序）
                 report_unsupported(POWER_MAX_FALLBACK_HINT)
             return None
+        # [集中]照常改目标（用户 2026-10-27 确认：炽狱狂神·龙炎 6567 按战力最高选人，
+        # 敌阵有[集中·全体]的终湮魔誓 7573 / 女帝 6964 时改打带[集中]的一位）
         if kind == "战力最高":
-            return min(candidates, key=lambda e: (-power[e[0]], e[1], e[0]))[0]
-        return min(candidates, key=lambda e: (power[e[0]], e[1], e[0]))[0]
+            base = min(candidates, key=lambda e: (-power[e[0]], e[1], e[0]))[0]
+        else:
+            base = min(candidates, key=lambda e: (power[e[0]], e[1], e[0]))[0]
+        return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=base)
     if kind == "优先隐身":
         candidates = [enemy for enemy in enemies if enemy[0] in hidden]
         return pick_single(attacker_slot, candidates) if candidates else base
