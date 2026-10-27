@@ -198,6 +198,10 @@ _COND_SELF_HEAL = re.compile(
     r"^若此时生命值(?:小于等于|不高于)生命上限的(\d+(?:\.\d+)?)%，则恢复自身"
     r"(\d+(?:\.\d+)?)%基础生命值上限的生命值$")
 _COND_SELF_SHIELD = re.compile(r"^否则获得(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
+# 「令己阵随机2位神草、神水、神火、神无极精灵获得1次[连携储备]」（灵初天鹰守域 7616 超杀）：
+# 随机选人的对象写成「己阵随机N位<属性列表>精灵」，属性用「、」分隔、至少 1 个；
+# 翻成选择器「己阵随机2位神草神水神火神无极」（属性名直接连写，见 plugins._OWN_RANDOM_ELEMENT_SELECTOR）
+_OWN_RANDOM_ELEMENTS_OBJECT = re.compile(r"^(?:并)?令己阵随机([1-9])位(.+?)精灵获得")
 # 「令自身拥有的灵盾值提升至200万点」：把现有灵盾补到目标值（不足才补）
 _SHIELD_RAISE = re.compile(r"^令自身拥有的灵盾值提升至(\d+(?:\.\d+)?)(万)?点$")
 _DAMAGE_EVENT = re.compile(r"^单次(不少于|大于等于)(\d+(?:\.\d+)?)万的攻击伤害$")
@@ -1503,6 +1507,9 @@ def _segment(seg, timing, leftovers=None, carry=None):
         return selector, [effect], limits, False
     row_vigour = re.match(r"^令目标同横排气势最高的([1-9])位存活精灵获得", seg)
     row_defense = re.match(r"^令自身同横排使用的精灵中双防最大值最低的其他([1-9])位精灵获得", seg)
+    own_random = _OWN_RANDOM_ELEMENTS_OBJECT.match(seg)
+    own_random_selector = (_random_element_selector(own_random.group(1), own_random.group(2))
+                           if own_random is not None else None)
     holders_all = _HOLDERS_ALL.match(_strip_parentheticals(seg).strip())
     if inherited is not None:
         selector = inherited
@@ -1511,6 +1518,10 @@ def _segment(seg, timing, leftovers=None, carry=None):
         # 「令拥有[X]的所有精灵获得…」（我自不动 6641 天命）：双方全部持有该状态的单位
         selector = "拥有[%s]的所有精灵" % holders_all.group(1)
         rest = holders_all.group(2)
+    elif own_random_selector is not None:
+        # 「令己阵随机2位神草、神水、神火、神无极精灵获得…」（灵初天鹰守域 7616 超杀）
+        selector = own_random_selector
+        rest = seg[own_random.end():]
     elif row_vigour is not None:
         selector = "目标同横排气势最高%s位" % row_vigour.group(1)
         rest = seg[row_vigour.end():]
@@ -1875,6 +1886,29 @@ def _god_element_codes(text):
     if not names or any(name not in ELEMENTS for name in names) or len(set(names)) != len(names):
         return None
     return [ELEMENTS[name] for name in names]
+
+
+def _random_element_selector(count_text, names_text):
+    """「2」「神草、神水、神火、神无极」→ 选择器「己阵随机2位神草神水神火神无极」。
+
+    属性名按官方神属性表核对（含神幻 28），认不出的返回 None（交给后面的通用流程，不整句拒绝）。
+    「存活」可写在属性名前后（「神草、神水的存活精灵」），不参与匹配。
+    """
+    from .plugins import ELEMENT_CODES
+
+    names = []
+    for part in names_text.split("、"):
+        part = part.strip()
+        if part.startswith("存活"):
+            part = part[len("存活"):]
+        if part.endswith("存活"):
+            part = part[:-len("存活")]
+        if part not in ELEMENT_CODES:
+            return None
+        names.append(part)
+    if not names:
+        return None
+    return "己阵随机%s位%s" % (count_text, "".join(names))
 
 
 def _conditional_action(action, timing, cond, leftovers=None):

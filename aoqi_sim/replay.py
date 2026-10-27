@@ -391,6 +391,45 @@ def _display_buff_groups(groups, role_default):
     return out
 
 
+def _report_status_gains(rec):
+    """一条记录「结算后」出现的状态获得 → {显示串 buffId: [引擎 uid, …]}（重放按战报同步随机选人）。
+
+    只看来源与各目标 `display_buffs` 里 `phase == "结算后"`、`display_type == 1`（出现）的条目：
+    出手者自己获得的状态记在来源（cn）的显示串里，队友获得的状态记在目标（tn）的显示串里
+    （规格 2.3；依据 big-1d-ares 战报里的 [连携储备]，buffId 40165）。
+    """
+    gains = {}
+    source = rec.get("source") or {}
+    source_uid = (_uid(source.get("team_id"), source.get("fighter_id"))
+                  if source.get("team_id") is not None and source.get("fighter_id") is not None
+                  else None)
+
+    def collect(groups, default_uid):
+        for group in groups or []:
+            if not isinstance(group, dict) or group.get("phase") != "结算后":
+                continue
+            uid = group.get("target_uid") or default_uid
+            if uid is None:
+                continue
+            for item in group.get("items") or []:
+                if not isinstance(item, dict) or item.get("display_type") != 1:
+                    continue
+                buff_id = item.get("buff_id")
+                if buff_id is None:
+                    continue
+                uids = gains.setdefault(buff_id, [])
+                if uid not in uids:
+                    uids.append(uid)
+
+    collect(rec.get("display_buffs"), source_uid)
+    for target in rec.get("targets") or []:
+        if not isinstance(target, dict):
+            continue
+        collect(target.get("display_buffs"),
+                _uid(target.get("team_id"), target.get("fighter_id")))
+    return gains
+
+
 def _record_attack(rec):
     """从战报映射记录提取结构化 attack 与旁观者计数。"""
     source = rec.get("source") or {}
@@ -1436,6 +1475,10 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
         elif not executed:
             diagnostics.append("%s：出手者 %s 在同步状态下已死亡，本条不执行" % (where, actor))
         else:
+            # 重放按战报同步随机选人（规格 2.3）：本条记录「结算后」出现的状态获得挂到引擎上，
+            # 服务于这些状态的随机选择器直接取战报的获得者，不消耗引擎随机数；执行完立刻清掉
+            eng.report_status_gains = _report_status_gains(rec)
+            eng.report_status_record = rec.get("index")
             chain_segment = miracle_seg
             if chain_segment is None and kind == "ultimate":
                 # 超杀且持有奇迹：本条是段串的第 1 段（段序 = 引擎的释放顺序表里本单位持有的奇迹）
@@ -1465,6 +1508,10 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 eng.close_miracle_chain(miracle_run["uid"])   # 段串的最后一段执行完：结束串（整串消耗的效果在此结算）
                 last_closed = (miracle_run["uid"], miracle_run["sid"])
                 miracle_run = None
+            eng.report_status_gains = None
+            eng.report_status_record = None
+            diagnostics.extend(eng.report_status_sync_notes)
+            del eng.report_status_sync_notes[:]
         observed = Counter(uid for uid, expected in dodge_observed_targets[dodge_observation_start:]
                            if expected is True)
         for uid in dodge_targets:

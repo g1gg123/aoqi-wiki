@@ -17,6 +17,12 @@ CLEAR_ON_ROUND = "clear_on_round"
 # 同一次完整出手内同一个 group 只结算一次（跨出手不累计）。
 PER_ACTION = "per_action"
 WIDE_ATTACK_STATUS = "广域打击"
+# 战报里能直接看到「谁获得」的状态：状态名 → 显示串 buffId。
+# 重放按它把随机选人的结果同步成战报的结果（见 replay._report_status_gains 与 plugins._random_pick）。
+# 依据：精灵试用 big-1d-ares 4 场、30 次超杀 207616，[连携储备] 在结算后显示串里是 buffId 40165
+# （`1_40165_<批次>`；自己获得记在出手方 cn 的 ad_bfs，队友获得记在目标 tn 的 ad_bfs）。
+# 只登记有证据的状态，不按名字猜。
+REPORT_BUFF_IDS = {"连携储备": 40165}
 
 
 class StatusError(ValueError):

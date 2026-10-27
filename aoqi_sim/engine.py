@@ -22,7 +22,7 @@ from .jobs import base_job
 from .model import CONTRACT_KINDS, STATS, InputError, normalize_input
 from .mods import LATE_ZONES, ULTIMATE_COUNTER, enhanced_destroy_reduction, status_mods, status_zone_mods, when_ok
 from .plugins import (ATTACKED_COUNTER, ROUND_ATTACKED_COUNTER, ROUND_SKILL_COUNTER,
-                      TRANSFORM_STATUS, _race_ids, load_plugin,
+                      TRANSFORM_STATUS, _race_ids, granted_status_of, load_plugin,
                       matches, select)
 from .rules import RULE_STATUS, merge_rules
 from .rules.choice import choose_skill, vigour_after
@@ -263,6 +263,11 @@ class Engine(object):
         self.psychic_external = False             # 重放按战报触发通灵时为真：通灵管理器只收魂、不自行触发
         # 重放时用战报玩家层魂数播种过的阵营：通灵技的「开战」收魂不再执行第二次（E 系列第 2 轮 R5）
         self.psychic_souls_from_report = set()
+        # 重放按战报同步随机选人结果（2026-10-27）：{显示串 buffId: [引擎 uid, …]}，只在这一条记录执行期间挂着，
+        # 纯模拟时始终为 None。取值方见 plugins._random_pick；收集方见 replay._report_status_gains
+        self.report_status_gains = None
+        self.report_status_record = None          # 当前挂着的战报同步属于哪条记录（诊断文案用）
+        self.report_status_sync_notes = []        # 战报获得者与候选对不上时的中文诊断（重放收进 diagnostics）
         self.psychic_report_callback = None        # 重放在回合末预测后、状态递减前应用战报通灵事件
         # 通灵管理器排在专属处理器前面：同一完整回合末先判定通灵（研究：雷的诏令排在通灵之后）
         self._handler_registry = load_handlers() if handlers is None else handlers
@@ -3218,6 +3223,9 @@ class Engine(object):
                     trigger_allow_dead = allow_dead
                     if owner is not None and not owner.alive and trig.get("allow_dead_owner"):
                         trigger_allow_dead += (owner.uid,)
+                    # 随机选人按战报同步要知道这次选人是给哪个状态用的（见 plugins._random_pick）：
+                    # 本触发器的「加状态」只发一种状态时写进 ctx，供选择器读取
+                    ctx["granted_status"] = granted_status_of(trig)
                     targets = select(trig["target"], trig["filter"], ctx, self.units, trigger_allow_dead)
                     if not targets and all(eff["effect"] in NEEDS_TARGET for eff in trig["do"]):
                         continue          # 需要目标的积木没有有效目标：整条触发器不执行，也不消耗限额
