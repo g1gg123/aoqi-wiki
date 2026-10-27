@@ -254,6 +254,24 @@ def load_sources(files, provenance=None):
                     resource_key="battleconfig",
                     rows=(entries_notes[0].get("rows") if entries_notes else None),
                     note=(entries_notes[0].get("reason") if entries_notes else None)))
+    power_notes = []
+    # 图鉴极限战斗力（养成模板 2）的查表数据（规格 2026-10-27 第 3.2 节）：可选表，
+    # 资源缺失或解析失败时值为 None（按战力选人的规则退回原回退逻辑），不影响其他来源
+    try:
+        from .power_max import build_power_tables
+
+        power_tables = build_power_tables(files)
+        power_notes.append({"status": "已提取", "reason": None,
+                            "rows": len(power_tables.get("basic") or {})})
+    except Exception as exc:                                   # noqa: BLE001 - 可选表，失败不影响整体
+        _LOG.warning("图鉴极限战斗力表解析失败，按战力选人的规则退回原回退逻辑：%s", exc)
+        power_notes.append({"status": "解析失败", "reason": str(exc)})
+        power_tables = None
+    tables.append(provenance_mod.table_record(
+        "Sgsv3Config/PetBadgeConfig/BasicZhanDouLi", power_notes[0]["status"],
+        symbol="Sgsv3Config+PetBadgeConfig+PetDataService__xmlClass",
+        resource_key="stargodservice+petbadgeservice+petdataservice",
+        rows=power_notes[0].get("rows"), note=power_notes[0].get("reason")))
     if provenance is not None:
         snapshot = dict(provenance)
         snapshot["tables"] = list(snapshot.get("tables") or []) + tables
@@ -267,6 +285,10 @@ def load_sources(files, provenance=None):
         summon_atlas = None
     return {
         "dictionary": dictionary_by_id,
+        # 图鉴极限战斗力（养成模板 2）的查表数据（规格 2026-10-27 第 3.2 节）：
+        # {"basic", "stargod", "badge", "badge_head", "star_plans", "stage_plans", "notes"}；
+        # 缺表时为 None（按战力选人的规则退回原回退逻辑，不按 0 或猜测值顶上）
+        "power_tables": power_tables,
         "skills": skills,
         # 官方职业表（JobTypeConfigXML）：职业名称与物魔类型的唯一来源；缺表时为 None
         "job_types": job_types,
