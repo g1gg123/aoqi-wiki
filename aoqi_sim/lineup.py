@@ -1598,7 +1598,8 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
     unmodeled.update(hero_unmodeled)
     hero_field = {"0": hero_entry(src, _hero_id(left)), "1": hero_entry(src, _hero_id(right))}
     sources = {"kind": "trial_lineup", "scene_name": scene_name, "trial": {"template_id": 5},
-               "formation_codes": codes, "unmodeled": unmodeled}
+               "formation_codes": codes, "unmodeled": unmodeled,
+               "power_max": dict(getattr(assembled, "power_max", {}))}
     if hero_sources:
         sources["hero_skill"] = hero_sources
     inp = {"version": 1, "units": units, "heroes": hero_field, "scene": scene, "sources": sources}
@@ -1863,7 +1864,8 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     entry_ids = {k for k in plugins if k.startswith(ENTRY_PREFIXES)}
     # 对手元能技：改属性在 `lineup_from_opponent` 里按 tsd 段完成（元素技 + 幻元技），
     # 这里只按**最终属性**挂[元素活化]等插件，两遍顺序与阵型代码一致（先全部改属性，再生效）。
-    _assemble(src, enemy, entry_ids, handler_races, progressions, plugins)
+    enemy_assembled = _assemble(src, enemy, entry_ids, handler_races, progressions, plugins)
+    enemy_power_max = dict(getattr(enemy_assembled, "power_max", {}))
     skill_id = (extra["element_skill"] or (None, None))[0]
     skill = ELEMENT_SKILLS.get(skill_id) if skill_id is not None else None
     if skill_id is not None and skill is None:
@@ -1939,4 +1941,8 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
                                                   "scene_plugins_add": list(left.get("scene_plugins_add") or []),
                                                   "extras": sorted((left.get("extras") or {}).keys()),
                                                   "unit_roles": roles, "panel_info": panel_info}
+    # 图鉴极限战斗力（模板 2）：右阵在 from_formation 之前已经装配过一遍，两边的补值明细合并留档
+    merged_power_max = dict(enemy_power_max)
+    merged_power_max.update(inp["sources"].get("power_max") or {})
+    inp["sources"]["power_max"] = merged_power_max
     return inp, warnings, formation

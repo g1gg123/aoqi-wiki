@@ -19,6 +19,7 @@ from .damage import clone_attack_kind, skill_multiplier
 from .miracle import TEAM_RACES as MIRACLE_TEAM_RACES
 from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
+from .power_max import fill_power_max
 from .skills import parse_skill
 from .carry import carry_kind
 from .sources import (_legend, _skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw,
@@ -278,6 +279,9 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
     敌方关卡单位的养成编码来自布阵模板，与我方一样交给养成插件解码器。
     """
     units = carried_units(units)
+    # 图鉴极限战斗力（模板 2）：缺 power_max 的单位按种族补（克隆/异灵跳过，已有值不覆盖）；
+    # 必须在按战力选人的规则之前写好，结果由调用方汇总进 sources.power_max
+    power_max_sources = fill_power_max(src, units)
     codes = progressions or {}
     cfg = src.get("cfg")
     out = {}
@@ -345,7 +349,7 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
     for u in units:
         _inherit_contract(u, units, plugins or {}, out)
         _inherit_servant_legend3(u, units, plugins or {}, out)
-    return _AssemblyResult(out, handler_aliases)
+    return _AssemblyResult(out, handler_aliases, power_max_sources)
 
 
 def _inherit_servant_legend3(unit, units, library, out):
@@ -437,11 +441,13 @@ def _inherit_contract(unit, units, library, out):
 
 
 class _AssemblyResult(dict):
-    """保留原字典接口，并携带供 sources 顶层输出的处理器别名清单。"""
+    """保留原字典接口，并携带供 sources 顶层输出的处理器别名清单与极限战斗力汇总。"""
 
-    def __init__(self, values, handler_aliases):
+    def __init__(self, values, handler_aliases, power_max=None):
         dict.__init__(self, values)
         self.handler_aliases = list(handler_aliases)
+        # 图鉴极限战斗力（模板 2）的补值明细 {uid: detail}，由调用方写进 sources.power_max
+        self.power_max = dict(power_max or {})
 
 
 def hero_entry(src, sid):
@@ -2410,6 +2416,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     if formation_result is not None:
         _record_formation_unmodeled(unmodeled, formation_result["unmodeled"])
     handler_aliases = list(getattr(assembled, "handler_aliases", ()))
+    power_max_sources = dict(getattr(assembled, "power_max", {}))
     identity = identity_summary(units, warnings)
     heroes = {"0": None, "1": None}
     for team, sid in team_heroes(battle).items():
@@ -2427,6 +2434,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                         "linked_units": linked_units, "contracts": contracts,
                         "identity": identity,
                         "handler_aliases": handler_aliases,
+                        "power_max": power_max_sources,
                         "note": "契约关系按原始记录建立；其余同格多个单位按起始气势推断："
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}
     if hero_sources:
@@ -2686,13 +2694,14 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     unmodeled.update(hero_unmodeled)
     _record_formation_unmodeled(unmodeled, formation_result["unmodeled"])
     handler_aliases = list(getattr(assembled, "handler_aliases", ()))
+    power_max_sources = dict(getattr(assembled, "power_max", {}))
     battle_scene["restraint"] = src.get("restraint")
     sources = {"kind": "formation_code", "formation_index": decoded.get("i"), "extra": sc_part.get("p"),
                "element_skills": formation_result["element_skills"],
                "formation_code": formation_result["formation_code"],
                "arena_adjust": arena_adjust_sources,
                "enemy": copy.deepcopy(lineup.get("sources", {})), "unmodeled": unmodeled,
-               "handler_aliases": handler_aliases}
+               "handler_aliases": handler_aliases, "power_max": power_max_sources}
     if hero_sources:
         sources["hero_skill"] = hero_sources
     return {"version": 1, "units": units + enemy,
