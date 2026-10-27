@@ -1,0 +1,43 @@
+{
+  "name": "zy-death",
+  "ports": [
+    8000,
+    8001
+  ],
+  "cultivation_scheme": 6,
+  "whiteboard": {
+    "生命": 1000000000,
+    "超物攻": 3000000,
+    "超魔攻": 3000000,
+    "超物防": 100000,
+    "超魔防": 100000
+  },
+  "manual_setup": "",
+  "experiments": [
+    {
+      "name": "zy-b-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjczOTd9e3Azcjc1NDV9e3A0cjY5ODR9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "bonus": {
+        "right": [
+          "战意强化"
+        ]
+      },
+      "note": "战意强化死亡移除：白板攻击拉满，等守方有精灵阵亡"
+    },
+    {
+      "name": "zy-b-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjczOTd9e3Azcjc1NDV9e3A0cjY5ODR9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "对照：同阵容不开防御之力"
+    }
+  ]
+}
