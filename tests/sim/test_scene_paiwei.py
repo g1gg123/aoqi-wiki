@@ -144,15 +144,18 @@ def test_same_element_interference_skips_when_three_other_matching_enemies_live(
     assert api.resource(0, "通灵之魂") == 10
 
 
-def test_ranked_preset_attaches_all_rules_only_to_default_defender():
+def test_ranked_preset_has_no_hardcoded_rules():
     root = Path(__file__).resolve().parents[2]
     preset = load_preset(root / "presets" / "排位赛.json")
     registry = load_scene_handlers()
     scene, _ = build_scene(preset, known_handlers=registry)
 
-    assert scene["handlers"]["1"] == list(RULES)
+    # 排位防御之力接入（2026-10-27）之后：防守规则按守阵 buff_id 挂一条。
+    # 预设不再写死 20/22/23 三条，改由 aoqi_sim/paiwei_buffs.py 按守阵记录的 bi 挂，
+    # 战报里看不出启用了哪条，from-report 用 --defense-buff 指定。
+    assert scene["handlers"]["1"] == []
     assert scene["handlers"]["0"] == []
     assert scene.get("challenger", 0) == 0
     assert preset["status"] == "待验证"
-    assert "本赛季守阵规则 id 20/22/23" in preset["note"]
-    assert "规则每季可能更换，换季时改这里" in preset["note"]
+    assert "防守方规则按守阵玩家的防御之力" in preset["note"]
+    assert "from-report 用 --defense-buff 指定" in preset["note"]

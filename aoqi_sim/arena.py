@@ -885,7 +885,10 @@ def game_formation_of(defend, skin=True, base_of=None):
 
 
 def opponent_of(defend):
-    """守阵 → 与 `opponents_from_messages()` 同构的对手消息（`pvp_input` / `lineup_from_opponent` 可直接用）。"""
+    """守阵 → 与 `opponents_from_messages()` 同构的对手消息（`pvp_input` / `lineup_from_opponent` 可直接用）。
+
+    排位守阵带防御之力 `buff_id` 时多一个 `defense_buff`（值可为 None）；竞技场守阵没有这个概念，不加这个键。
+    """
     records = {}
     for record in defend.get("pets") or []:
         if not isinstance(record, dict):
@@ -895,10 +898,14 @@ def opponent_of(defend):
             continue
         records[instance_id] = record
     formation = dict(defend.get("formation") or {})
-    return {"uid": _as_int(defend.get("uid")),
-            "name": defend.get("name") or "",
-            "cf": formation,
-            "records": records}
+    message = {"uid": _as_int(defend.get("uid")),
+               "name": defend.get("name") or "",
+               "cf": formation,
+               "records": records}
+    if "buff_id" in defend:
+        # 排位守阵才有 `buff_id`（`arena._finalize` 只给排位任务补这个键），旧数据可能是 None
+        message["defense_buff"] = _as_int(defend.get("buff_id"))
+    return message
 
 
 def _pets_of(defend, formation):

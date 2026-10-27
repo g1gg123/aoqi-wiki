@@ -22,6 +22,7 @@ from aoqi_client.summon import base_race
 from .carry import MODELED_KINDS, carry_kind, owner_has_carry, carry_support_reason, book_effects_for
 from .engine import WHITEBOARD_RACES
 from . import forms as forms_mod
+from .handlers import load_scene_handlers
 from .heroes import GRANTER_CONTRACT_KINDS
 from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
 from .inputs import (ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT, _add_hero_skill_effects, _apply_formation_code,
@@ -32,6 +33,7 @@ from .inputs import (ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT, _add_hero_skill_effe
 from .inputs import attach_carry, carried_units
 from .jobs import hero_grantor, pet_jobs, summoner_rank
 from .model import PANEL_KEYS, InputError, normalize_input, uid_of
+from .paiwei_buffs import defense_buff_scene
 from .presets import PresetError, build_scene
 from .scheme import (SCHEME_COUNT, SCHEME_KEYS, SchemeError, active_index, astrolabe_quota,
                      astrolabe_quota_from_code, normalize_scheme,
@@ -1824,6 +1826,31 @@ def extras_by_instance(src, left_spec, roles, plugins=None):
     return out, specs, errors
 
 
+def _apply_defense_buff(src, scene, opponent, scene_name, warnings):
+    """排位赛：按守阵记录的防御之力（`16_6_2` 顶层 `bi`）给防守方只挂一条场景处理器。
+
+    其他 PVP 场景（竞技场）没有这个概念，忽略对手消息里的 `defense_buff`，也不警告。
+    返回写进 `sources.defense_buff["1"]` 的来源记录（非排位赛返回 None）。
+    """
+    if scene_name != "排位赛":
+        return None
+    buff_id = opponent.get("defense_buff") if isinstance(opponent, dict) else None
+    handlers, record, notes = defense_buff_scene(buff_id, 1, (src or {}).get("qc_buffs"))
+    known = set(load_scene_handlers())
+    unknown = [handler for handler in handlers if handler not in known]
+    if unknown:
+        # 对照表与处理器的注册不一致属于实现错误，直接报出来而不是静默丢掉规则
+        raise LineupError("排位防御之力的场景处理器没有注册：%s" % "、".join(unknown))
+    teams = scene.setdefault("handlers", {}).setdefault("1", [])
+    for handler in handlers:
+        if handler not in teams:                  # 与 --scene-handler 追加的同一路径去重
+            teams.append(handler)
+    for note in notes:
+        if note not in warnings:
+            warnings.append(note)
+    return record
+
+
 def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instance_choice=None,
               handler_races=(), left_extras=None, left_spec=None):
     """PVP：我方阵型代码 + 背包，敌方对手阵容消息 → (战斗输入, warnings, 敌方 formation)。
@@ -1883,6 +1910,8 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     right = {"affix": extra["affix"], "scene_plugins_off": [], "scene_plugins_add": []}
     scene, scene_warnings = _scene_for(scene_name, presets, left, right, plugins)
     warnings = scene_warnings + relation_warnings + warnings
+    # 排位防御之力（2026-10-27）：防守方按守阵玩家选的 buff_id 只挂一条，来源记录写进 sources
+    defense_buff_record = _apply_defense_buff(src, scene, opponent, scene_name, warnings)
     if extra["psychic_skill"] is not None:
         # 对手记录的生效通灵技号同样可能是皮肤号：按右阵实际单位归一到能绑定的号（与阵型代码同一套）
         bound, psychic_warnings = normalize_active_psychic(src, extra["psychic_skill"], enemy, team=1)
@@ -1934,9 +1963,13 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
             apply_unit_plugins(inp, specs, plugins)
         except ValueError as e:
             raise LineupError(str(e))
-    inp.setdefault("sources", {})["left_spec"] = {"affix": left.get("affix", 0),
-                                                  "scene_plugins_off": list(left.get("scene_plugins_off") or []),
-                                                  "scene_plugins_add": list(left.get("scene_plugins_add") or []),
-                                                  "extras": sorted((left.get("extras") or {}).keys()),
-                                                  "unit_roles": roles, "panel_info": panel_info}
+    sources = inp.setdefault("sources", {})
+    if defense_buff_record is not None:
+        # 排位赛：防守方（阵营 1）的防御之力来源记录；未建模的 id 只记记录 + 警告，不进 sources.unmodeled
+        sources["defense_buff"] = {"1": defense_buff_record}
+    sources["left_spec"] = {"affix": left.get("affix", 0),
+                            "scene_plugins_off": list(left.get("scene_plugins_off") or []),
+                            "scene_plugins_add": list(left.get("scene_plugins_add") or []),
+                            "extras": sorted((left.get("extras") or {}).keys()),
+                            "unit_roles": roles, "panel_info": panel_info}
     return inp, warnings, formation
