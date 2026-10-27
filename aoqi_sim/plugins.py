@@ -13,7 +13,7 @@ from .jobs import BASE_JOBS, base_job, has_job_code, job_codes
 from .miracle import MIRACLE_NAMES
 from .model import CONTRACT_KINDS
 from .rules.target import POWER_MAX_FALLBACK_HINT, POWER_MAX_WHITEBOARD_HINT, WHITEBOARD_POWER_MAX
-from .status import DURATION_UNITS, PER_ACTION, is_no_action_status
+from .status import DURATION_UNITS, PER_ACTION, REPORT_BUFF_IDS, is_no_action_status
 
 TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻击前", "受击", "受击后", "闪避后", "获得无法行动", "获得状态后",
            "击杀", "首次死亡", "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后",
@@ -26,6 +26,9 @@ TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻�
 # 神属性（神草、神水、神火、神暗、神光、神灵、神无极、神幻），与 psychic.ELEMENTS 一致；
 # 神幻编号 28 与 battleconfig 的 RaceTypeConfigXML 克制表一致（2026-10-08 核实）
 GOD_ELEMENTS = frozenset(("21", "22", "23", "24", "25", "26", "27", "28"))
+# 神属性名 → 图鉴属性编号（选择器「己阵随机N位<属性列表>」按名字解析时用；psychic.ELEMENTS 少了神幻）
+ELEMENT_CODES = {"神草": "21", "神水": "22", "神火": "23", "神暗": "24", "神光": "25",
+                 "神灵": "26", "神无极": "27", "神幻": "28"}
 # 用户 2026-10-07 确认：「神运或灵初终湮神」只指本体 raceId 7580，皮肤通过 base_race_id 匹配。
 TERMINAL_GOD_RACES = frozenset((7580,))
 # [幻奏迷心]效果 3 的伤害来源「敌阵灵初香颂」：本体 raceId 7210（皮肤按 base_race_id 归一）
@@ -65,6 +68,11 @@ _STATUS_LEAST_SELECTOR = re.compile(
 _ENEMY_RANDOM_PRIORITY_SELECTOR = re.compile(r"^敌阵随机([1-9])位优先无无法行动$")
 # 「敌阵随机1位精灵」（愚者冒险、炎统之力等）：静态清单里只有「敌阵随机4位」，其余数量按这条展开
 _ENEMY_RANDOM_SELECTOR = re.compile(r"^敌阵随机([1-9])位$")
+# 「己阵随机2位神草神水神火神无极精灵」（灵初天鹰守域 7616 超杀）：己阵存活且属性在列表里的单位，
+# 含持有者自己；属性按当前属性（元素技变色之后）。属性名按 ELEMENT_CODES 解析，认不出的属性名拒绝加载。
+_OWN_RANDOM_ELEMENT_SELECTOR = re.compile(
+    r"^己阵随机([1-9])位((?:%s)+)$" % "|".join(
+        sorted(ELEMENT_CODES, key=len, reverse=True)))
 # 「令攻击目标中站位最后的2位获得…」（圣冠之力）
 _ATTACK_TARGET_BACK_SELECTOR = re.compile(r"^攻击目标中站位最后([1-9])位$")
 # 「令目标所在横排随机2位存活精灵获得…」（湮灭龙怒）
@@ -160,7 +168,7 @@ def is_registered_selector(selector):
                         _ENEMY_SAME_ROW_EDGE_SELECTOR, _ENEMY_SAME_COLUMN_SELECTOR,
                         _SAME_ELEMENT_ADJACENT_SELECTOR, _ENEMY_HIGHEST_HP_SELECTOR,
                         _SELF_AND_STATUS_HOLDERS, _TAG_HIGHEST_HP_SELECTOR,
-                        _DEAD_FULL_VIGOUR_FRONT_SELECTOR)
+                        _DEAD_FULL_VIGOUR_FRONT_SELECTOR, _OWN_RANDOM_ELEMENT_SELECTOR)
         + _DYNAMIC_SELECTORS))
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
@@ -720,6 +728,12 @@ def _check_trigger(t, where, declared=()):
             and pay["value"] >= 1):
         raise PluginError("%s：pay 应为 {kind: 强化之力, value: 正整数}" % where)
     target = t.get("target")
+    if isinstance(target, str):
+        # 「己阵随机N位<属性列表>精灵」：属性名必须来自官方神属性表，认不出的（如「神木」）拒绝加载，
+        # 不能悄悄当成未知选择器放过
+        element_random = re.fullmatch(r"^己阵随机[1-9]位(.+)精灵$", target)
+        if element_random is not None and _OWN_RANDOM_ELEMENT_SELECTOR.fullmatch(target) is None:
+            raise PluginError("%s：未知的神属性名 %r" % (where, element_random.group(1)))
     if target is not None and not is_registered_selector(target):
         raise PluginError("%s：未知选择器 %r" % (where, target))
     filt = t.get("filter", {})
@@ -1838,6 +1852,85 @@ def _whiteboard_power_order(pool, highest, ctx=None):
     return sorted(pool, key=lambda u: ((-effective(u) if highest else effective(u)), u.slot, u.uid))
 
 
+def _element_codes_from_text(text):
+    """「神草神水神火神无极」→ ["21", "22", "23", "27"]；含认不出的属性名时返回 None。"""
+    codes, rest = [], text or ""
+    names = sorted(ELEMENT_CODES, key=len, reverse=True)
+    while rest:
+        for name in names:
+            if rest.startswith(name):
+                codes.append(ELEMENT_CODES[name])
+                rest = rest[len(name):]
+                break
+        else:
+            return None
+    return codes
+
+
+def granted_status_of(trigger):
+    """触发器「加状态」积木发放的状态名；一个触发器发多种状态时返回 None（无法判定给谁用）。
+
+    随机选人按战报同步时要知道这次抽人是给哪个状态用的（见 `_random_pick`）。触发器的 do 里
+    只有一个「加状态」名字时才认，其余情况照旧走引擎随机数。
+    """
+    names = set()
+    for effect in trigger.get("do") or ():
+        if isinstance(effect, dict) and effect.get("effect") == "加状态":
+            name = effect.get("name")
+            if isinstance(name, str) and name:
+                names.add(name)
+    return names.pop() if len(names) == 1 else None
+
+
+def _report_random_sync_mismatch(ctx, status, reported, pool):
+    """重放随机选人按战报同步时对不上的情况：记一条中文诊断，不抛错（选人结果仍取交集）。"""
+    engine = ctx.get("engine") if isinstance(ctx, dict) else None
+    if engine is None:
+        return
+    notes = getattr(engine, "report_status_sync_notes", None)
+    if notes is None:
+        return
+    notes.append(
+        "第 %s 条记录：[%s]战报显示 %d 位获得（%s），候选 %d 位（%s），按交集选人"
+        % (getattr(engine, "report_status_record", None), status, len(reported),
+           "、".join(reported) or "无", len(pool), "、".join(u.uid for u in pool) or "无"))
+
+
+def _random_pick(ctx, candidates, count, status=None):
+    """从候选里等概率、无放回抽 count 位（2026-10-27 随机选人统一口径）。
+
+    三件事：
+    1. 排除异灵：异灵不会被选为攻击目标（Engine._attackable），实测也不会被随机选人选中
+       （big-1d-ares 30 次超杀 207616，同为神水的秩序异灵 6856 一次都没被选中）；克隆体、神使、
+       天觉契约不排除。对其他随机选择器是推定，见 RULE_STATUS「随机选人」。
+    2. 候选先按 (格子, uid) 排序再抽，同种子可复现。
+    3. 重放按战报同步：status 在 status.REPORT_BUFF_IDS 里、且引擎挂上了战报获得者
+       （engine.report_status_gains）时，直接返回「战报获得者 ∩ 候选」，不消耗引擎随机数，
+       免得挪动后面随机增伤等随机序列。对不上时只取交集并记诊断，不抛错。
+
+    status 省略时取 ctx["granted_status"]（引擎按触发器的「加状态」积木写进去）。
+    """
+    if status is None and isinstance(ctx, dict):
+        status = ctx.get("granted_status")
+    engine = ctx.get("engine") if isinstance(ctx, dict) else None
+    pool = sorted((u for u in candidates if u is not None
+                   and (u.spec.get("relation") or {}).get("kind") != "异灵"),
+                  key=lambda u: (u.slot, u.uid))
+    gains = getattr(engine, "report_status_gains", None) if engine is not None else None
+    buff_id = REPORT_BUFF_IDS.get(status) if isinstance(status, str) else None
+    if buff_id is not None and gains is not None:
+        reported = list(gains.get(buff_id) or ())
+        picked = [u for u in pool if u.uid in reported]
+        candidate_uids = set(u.uid for u in pool)
+        if len(reported) != count or any(uid not in candidate_uids for uid in reported) \
+                or len(picked) != len(reported):
+            _report_random_sync_mismatch(ctx, status, reported, pool)
+        return picked
+    if engine is None:
+        return []
+    return engine.judge.rng.sample(pool, min(count, len(pool)))
+
+
 def select(selector, filt, ctx, units, allow_dead=()):
     """返回事件可用单位的 uid 列表；全体选择按 (格子, uid) 排序。
 
@@ -1935,15 +2028,12 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif selector == "己阵事件目标以外随机3位":
         target = ctx.get("target")
         # 原文未限定存活状态；只排除刚获得标记的单位，随机范围包含阵亡队员。
-        candidates = sorted((u for u in units.values() if u.team == ctx["team"]
-                             and (target is None or u.uid != target.uid)), key=lambda u: (u.slot, u.uid))
-        engine = ctx.get("engine")
-        picked = engine.judge.rng.sample(candidates, min(3, len(candidates))) if engine is not None else []
+        candidates = [u for u in units.values() if u.team == ctx["team"]
+                      and (target is None or u.uid != target.uid)]
+        picked = _random_pick(ctx, candidates, 3)
     elif selector == "敌阵随机4位":
-        candidates = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
-                            key=lambda u: (u.slot, u.uid))
-        engine = ctx.get("engine")
-        picked = engine.judge.rng.sample(candidates, min(4, len(candidates))) if engine is not None else []
+        candidates = [u for u in units.values() if u.team != ctx["team"] and u.alive]
+        picked = _random_pick(ctx, candidates, 4)
     elif selector in ("敌阵站位最前1位", "敌阵站位最前1位所在横排"):
         enemies = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
                          key=lambda u: (u.slot // 3, u.slot % 3, u.uid))
@@ -2096,12 +2186,10 @@ def select(selector, filt, ctx, units, allow_dead=()):
              and u.slot // 3 > owner.slot // 3), key=lambda u: (u.slot, u.uid))
     elif selector == "自身身后随机1位存活精灵":
         owner = ctx.get("owner")
-        candidates = [] if owner is None else sorted(
-            (u for u in units.values() if u.team == owner.team and u.alive
-             and u.slot % 3 == owner.slot % 3 and u.slot // 3 > owner.slot // 3),
-            key=lambda u: (u.slot, u.uid))
-        engine = ctx.get("engine")
-        picked = [engine.judge.rng.choice(candidates)] if candidates and engine is not None else []
+        candidates = [] if owner is None else [
+            u for u in units.values() if u.team == owner.team and u.alive
+            and u.slot % 3 == owner.slot % 3 and u.slot // 3 > owner.slot // 3]
+        picked = _random_pick(ctx, candidates, 1)
     elif selector == "己阵存活终湮神":
         picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive
                          and _race_ids(u) & TERMINAL_GOD_RACES), key=lambda u: (u.slot, u.uid))
@@ -2143,13 +2231,12 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif selector == "己阵生命比例不高于自身随机1位其他存活精灵":
         # 「己阵生命值比例少于等于持有者的随机1位其他精灵」：按 当前生命/上限 比较，随机取 1 位
         owner = ctx.get("owner")
-        engine = ctx.get("engine")
         ratio = (owner.hp / float(owner.max_hp)
                  if owner is not None and owner.alive and owner.max_hp > 0 else None)
-        candidates = [] if ratio is None else sorted(
-            (u for u in units.values() if u.team == owner.team and u.alive and u.uid != owner.uid
-             and u.max_hp > 0 and u.hp / float(u.max_hp) <= ratio), key=lambda u: (u.slot, u.uid))
-        picked = [engine.judge.rng.choice(candidates)] if candidates and engine is not None else []
+        candidates = [] if ratio is None else [
+            u for u in units.values() if u.team == owner.team and u.alive and u.uid != owner.uid
+            and u.max_hp > 0 and u.hp / float(u.max_hp) <= ratio]
+        picked = _random_pick(ctx, candidates, 1)
     elif selector == "目标同格子编号":
         # 「敌阵与自身相同格子编号（slot）的存活精灵」，用于[危机信号]
         owner = ctx.get("owner")
@@ -2338,11 +2425,17 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif _ENEMY_RANDOM_SELECTOR.fullmatch(selector):
         # 「敌阵随机N位」：敌方存活里随机取 N 位（不足时全取）
         count = int(_ENEMY_RANDOM_SELECTOR.fullmatch(selector).group(1))
-        engine = ctx.get("engine")
-        alive = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
-                       key=lambda u: (u.slot, u.uid))
-        picked = ([] if engine is None else
-                  engine.judge.rng.sample(alive, min(count, len(alive))))
+        alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
+        picked = _random_pick(ctx, alive, count)
+    elif _OWN_RANDOM_ELEMENT_SELECTOR.fullmatch(selector):
+        # 「己阵随机2位神草、神水、神火、神无极精灵」（灵初天鹰守域 7616 超杀）：己阵存活、属性在列表里的
+        # 单位（含持有者自己），按当前属性判断（元素技变色之后）；候选不足 N 位时全取（待验证）
+        match = _OWN_RANDOM_ELEMENT_SELECTOR.fullmatch(selector)
+        count = int(match.group(1))
+        codes = _element_codes_from_text(match.group(2)) or ()
+        candidates = [u for u in units.values() if u.team == ctx["team"] and u.alive
+                      and str(u.element) in codes]
+        picked = _random_pick(ctx, candidates, count)
     elif _STATUS_LEAST_SELECTOR.fullmatch(selector):
         # 「己阵拥有[A]的存活精灵中拥有[B]较少的N位」（[葬神不息]）：
         # 按 B 的当前可触发次数（没有 B 记 0）升序，并列按格子与 uid
@@ -2362,20 +2455,18 @@ def select(selector, filt, ctx, units, allow_dead=()):
         # 「敌阵随机N位精灵（优先选择没有无法行动状态的精灵）」（[湮灭龙息]）：
         # 先从没有无法行动状态的敌方存活里随机取，不足再按随机补其余
         count = int(_ENEMY_RANDOM_PRIORITY_SELECTOR.fullmatch(selector).group(1))
-        statuses, engine = ctx.get("statuses"), ctx.get("engine")
-        alive = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
-                       key=lambda u: (u.slot, u.uid))
-        if statuses is None or engine is None:
+        statuses = ctx.get("statuses")
+        alive = [u for u in units.values() if u.team != ctx["team"] and u.alive]
+        if statuses is None:
             picked = []
         else:
             free = [u for u in alive
                     if not any(is_no_action_status(s) for s in statuses.all(u.uid))]
             taken = [u for u in alive if u not in free]
-            rng = engine.judge.rng
-            picked = rng.sample(free, min(count, len(free)))
+            picked = _random_pick(ctx, free, count)
             rest = count - len(picked)
             if rest > 0:
-                picked = picked + rng.sample(taken, min(rest, len(taken)))
+                picked = picked + _random_pick(ctx, taken, rest)
     elif _ATTACK_TARGET_BACK_SELECTOR.fullmatch(selector):
         # 「攻击目标中站位最后的N位」（[圣冠之力] 4 点档）：本次出手的目标里纵深最大的 N 位
         count = int(_ATTACK_TARGET_BACK_SELECTOR.fullmatch(selector).group(1))
@@ -2384,13 +2475,11 @@ def select(selector, filt, ctx, units, allow_dead=()):
     elif _TARGET_ROW_RANDOM_SELECTOR.fullmatch(selector):
         # 「目标所在横排随机N位存活精灵」（[湮灭龙怒]）：与事件目标同横排的敌方存活里随机取 N 位
         count = int(_TARGET_ROW_RANDOM_SELECTOR.fullmatch(selector).group(1))
-        target, engine = ctx.get("target"), ctx.get("engine")
-        if target is None or engine is None:
-            picked = []
-        else:
-            candidates = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive
-                                 and u.slot % 3 == target.slot % 3), key=lambda u: (u.slot, u.uid))
-            picked = engine.judge.rng.sample(candidates, min(count, len(candidates)))
+        target = ctx.get("target")
+        candidates = [] if target is None else [
+            u for u in units.values() if u.team != ctx["team"] and u.alive
+            and u.slot % 3 == target.slot % 3]
+        picked = _random_pick(ctx, candidates, count)
     elif selector == "自身及契约精灵生命比例较低1位":
         # 「自身与自身的契约精灵中生命比例较低的1位（包含死亡精灵）」：持有者 + 它的契约/召唤单位，
         # 按当前生命/生命上限升序（死亡按 0），并列时持有者优先、再按格子与 uid
@@ -2484,11 +2573,9 @@ def select(selector, filt, ctx, units, allow_dead=()):
             (u for u in units.values() if u.team != ctx["team"] and u.alive and u.slot == caster.slot),
             key=lambda u: (u.slot, u.uid))
     elif selector == "己阵随机2位神攻":
-        candidates = sorted(
-            (u for u in units.values() if u.team == ctx["team"] and u.alive
-             and base_job(u.spec.get("job")) == "神攻"), key=lambda u: (u.slot, u.uid))
-        engine = ctx.get("engine")
-        picked = engine.judge.rng.sample(candidates, min(2, len(candidates))) if engine else []
+        candidates = [u for u in units.values() if u.team == ctx["team"] and u.alive
+                      and base_job(u.spec.get("job")) == "神攻"]
+        picked = _random_pick(ctx, candidates, 2)
     elif selector == "己阵优先神攻极限战斗力最高1位":
         # 只在存活神攻里选；没有神攻时不选任何人（精灵试用 trial-27 B1：极与阿瑞斯都不是神攻，
         # 阿瑞斯超杀后谁也没获得[连携储备]）。缺极限战斗力的按 0 计、再按格子（待验证）；
