@@ -43,6 +43,59 @@ export function coverageShort(coverage) {
 }
 
 /** 榜单行：先按榜单名次，守阵按 rank 关联；榜单没抓到就从守阵 rank 列出（rank 为空的排最后）。 */
+/** 守阵摘要里的防御之力：排位守阵带 `buff_id` 键（值可为 null）；竞技场没有这个键时返回 undefined。 */
+function buffOf(defend) {
+  if (!defend || !Object.prototype.hasOwnProperty.call(defend, "buff_id")) return undefined;
+  return defend.buff_id === undefined ? null : defend.buff_id;
+}
+
+/** 任务的守阵摘要里有没有防御之力（只有排位任务有）；榜单据此决定显不显示「防御之力」列。 */
+export function hasBuffColumn(task) {
+  return ((task && task.defends) || []).some((defend) => buffOf(defend) !== undefined);
+}
+
+/**
+ * 榜单一行的防御之力单元格 `{text, title}`。`table` 是 `/api/arena/qc-buffs` 的 `buffs`
+ * （键是字符串 id，可为 null：还没加载或资源不可用，只显示编号）。
+ * 缺守阵写「—」，守阵没记录写「未记录」，表里没有该 id 写「N 号」并在悬停说明。
+ */
+export function buffCell(row, table) {
+  if (!row || !row.defend) return { text: "—", title: "该名次还没有抓到守阵" };
+  const id = row.buff_id;
+  if (id === null || id === undefined) {
+    return { text: "未记录", title: "旧数据没有记录防御之力，可运行 tools/arena_rank/backfill_buff.py 补齐" };
+  }
+  const info = table ? table[String(id)] : null;
+  if (info && info.name) return { text: info.name + "（" + id + "）", title: stripTags(info.desc || "") };
+  return { text: String(id) + " 号", title: table ? "官方表里没有第 " + id + " 条（资源版本可能较旧）" : "" };
+}
+
+/**
+ * 防御之力分布（只数有守阵的行）：`[{key, id, label, count}]`，按次数降序、同次数按 id 升序，
+ * 「未记录」排最后。`key` 是筛选用的字符串（id 或 "none"）。
+ */
+export function buffDistribution(rows, table) {
+  const counts = new Map();
+  let missing = 0;
+  for (const row of rows || []) {
+    if (!row || !row.defend || row.buff_id === undefined) continue;
+    if (row.buff_id === null) { missing++; continue; }
+    counts.set(row.buff_id, (counts.get(row.buff_id) || 0) + 1);
+  }
+  const out = Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0] - b[0])
+    .map(([id, count]) => ({ key: String(id), id, label: buffCell({ defend: {}, buff_id: id }, table).text, count }));
+  if (missing) out.push({ key: "none", id: null, label: "未记录", count: missing });
+  return out;
+}
+
+/** 按分布的 `key` 筛榜单行（`key` 为空不筛；筛选时缺守阵的行不显示）。 */
+export function filterByBuff(rows, key) {
+  if (!key) return rows || [];
+  return (rows || []).filter((row) => row.defend && row.buff_id !== undefined
+    && (key === "none" ? row.buff_id === null : String(row.buff_id) === key));
+}
+
 export function rankRows(task) {
   const ranks = (task && task.ranks) || [];
   const defends = (task && task.defends) || [];
@@ -62,13 +115,13 @@ export function rankRows(task) {
     const defend = take(rank, entry.username);
     rows.push({ rank, username: entry.username || "", nick_name: entry.nick_name || "",
       display: entry.nick_name || entry.username || "—", power: entry.ever_max_zdl,
-      defend, missing: !defend });
+      defend, missing: !defend, buff_id: buffOf(defend) });
   }
   for (const defend of defends) {
     if (used.has(defend)) continue;
     rows.push({ rank: defend.rank === undefined ? null : defend.rank,
       username: defend.name || "", nick_name: "", display: defend.name || "—",
-      power: defend.power, defend, missing: false, only_defend: true });
+      power: defend.power, defend, missing: false, only_defend: true, buff_id: buffOf(defend) });
   }
   const key = (row) => (row.rank === null || row.rank === undefined ? 1e9 : row.rank);
   return rows.sort((a, b) => key(a) - key(b));

@@ -2158,6 +2158,27 @@ def _arena_defend_config(sim, task, uid=None, name=None, file=None):
                                       kind=arena_mod.TASK_BY_KEY[task]["kind"])
 
 
+def _arena_qc_buffs(sim):
+    """GET /api/arena/qc-buffs：排位防御之力名称表（榜单列表的「防御之力」列用）。
+
+    `/api/arena/task` 不加载官方资源（必须秒开），名称另由这个接口按需加载；
+    资源不可用抛 `SimUnavailable`（503），表缺失时 `available` 为假，前端都退回只显示编号。
+    """
+    table = (sim.src() or {}).get("qc_buffs")
+    if table is None:
+        return {"available": False, "buffs": {},
+                "note": "官方排位防御之力表不可用（qualifyingcompetitionservice 缺失或解析失败）"}
+    buffs = {}
+    for key, row in table.items():
+        if not isinstance(row, dict):
+            continue
+        buff_id = arena_config._int_of(row.get("id", key))
+        if buff_id is None:
+            continue
+        buffs[str(buff_id)] = {"id": buff_id, "name": row.get("name"), "desc": row.get("desc")}
+    return {"available": True, "buffs": buffs, "source": "官方 QCBuffConfig"}
+
+
 # ---------------------------------------------------------------- 抓取任务（#/data 的「更新数据」页）
 
 def _arena_job_dir(sim):
@@ -3417,6 +3438,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
         if path == "/api/arena/defend-config":
             return _arena_defend_config(need_sim(), _first(flat, "task"), _first(flat, "uid"),
                                         _first(flat, "name"), _first(flat, "file"))
+        if path == "/api/arena/qc-buffs":
+            return _arena_qc_buffs(need_sim())
         if path == "/api/arena/jobs":
             return _arena_jobs_index(need_sim())
         if path == "/api/arena/jobs/log":

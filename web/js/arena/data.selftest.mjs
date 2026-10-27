@@ -1,9 +1,9 @@
 // 排行榜守阵页面纯函数自检（Node）：node web/js/arena/data.selftest.mjs
 // 断言的是页面依赖的行为（棋盘、覆盖率、榜单行、载入模拟器敌方），不测 DOM。
 import {
-  DISPLAY_SLOTS, affixLabel, arenaSide, boardCells, collectTime, configLines, coverageShort, coverageText,
+  DISPLAY_SLOTS, affixLabel, arenaSide, boardCells, buffCell, buffDistribution, collectTime, configLines, coverageShort, coverageText,
   defenseBuffLabel, downloadName, equipmentRows, extraLines, formatTime, jobRequest, jobStateText, jobSummary,
-  nameOf, nameWithBase, panelRows, percentText, pvpLabel, rankRows, ratio, roleOf, skillLabel, skillRows,
+  filterByBuff, hasBuffColumn, nameOf, nameWithBase, panelRows, percentText, pvpLabel, rankRows, ratio, roleOf, skillLabel, skillRows,
   skinText, sortStats, sourceOptions, taskCountsText, unknownText,
 } from "./data.js";
 
@@ -291,6 +291,29 @@ check("布阵信息：没有这个键时不加防御之力行",
     .every((line) => line.label !== "防御之力"));
 eq("布阵信息（无官方配置）带防御之力", configLines({ affix: 6, defense_buff: 22 }, null, localAffixes)
   .map((line) => line.label + "=" + line.value), ["阵型加成=6 档", "防御之力=22 号"]);
+
+// 榜单「防御之力」列（排位守阵摘要带 buff_id；竞技场没有这个键）
+const qcTask = {
+  ranks: [{ rank: 1, username: "甲" }, { rank: 2, username: "乙" }, { rank: 3, username: "丙" },
+    { rank: 4, username: "丁" }, { rank: 5, username: "戊" }],
+  defends: [{ uid: 1, name: "甲", rank: 1, buff_id: 25 }, { uid: 2, name: "乙", rank: 2, buff_id: 22 },
+    { uid: 3, name: "丙", rank: 3, buff_id: 25 }, { uid: 4, name: "丁", rank: 4, buff_id: null }],
+};
+const qcRows = rankRows(qcTask);
+const qcTable = { "25": { id: 25, name: "多职协同", desc: "<font>进入战斗时</font>" } };
+check("防御之力列：排位任务显示", hasBuffColumn(qcTask));
+check("防御之力列：竞技场不显示", !hasBuffColumn({ defends: [{ uid: 1, name: "甲", rank: 1 }] }));
+eq("榜单行带 buff_id", qcRows.map((row) => row.buff_id), [25, 22, 25, null, undefined]);
+eq("单元格：官方表命中", buffCell(qcRows[0], qcTable), { text: "多职协同（25）", title: "进入战斗时" });
+eq("单元格：表里没有该 id", buffCell(qcRows[1], qcTable).text, "22 号");
+eq("单元格：表没加载只显示编号", buffCell(qcRows[1], null), { text: "22 号", title: "" });
+eq("单元格：旧数据未记录", buffCell(qcRows[3], qcTable).text, "未记录");
+eq("单元格：缺守阵", buffCell(qcRows[4], qcTable).text, "—");
+eq("分布：次数降序，未记录排最后", buffDistribution(qcRows, qcTable).map((item) => item.label + "×" + item.count),
+  ["多职协同（25）×2", "22 号×1", "未记录×1"]);
+eq("筛选：按 id", filterByBuff(qcRows, "25").map((row) => row.rank), [1, 3]);
+eq("筛选：未记录", filterByBuff(qcRows, "none").map((row) => row.rank), [4]);
+eq("筛选：空 key 不筛", filterByBuff(qcRows, "").length, 5);
 
 eq("未知字段文案", unknownText({ affix: "表不可用", panel: "编码不完整" }), ["affix：表不可用", "panel：编码不完整"]);
 eq("没有未知字段时代码不显示", unknownText(null), []);

@@ -639,6 +639,64 @@ def test_defend_config_returns_paiwei_defense_buff(tmp_path):
         srv.server_close()
 
 
+def test_arena_qc_buffs_and_task_buff_column(tmp_path):
+    """`/api/arena/qc-buffs` 给榜单列的名称表；`/api/arena/task` 的排位守阵摘要带 buff_id，竞技场不带。"""
+    from tests.sim.test_fifth_review_pvp import pvp_src
+
+    directory = arena_capture(tmp_path)
+    path = os.path.join(directory, "roster-paiwei-rank-data.json")
+    with open(path, "r", encoding="utf-8") as stream:
+        capture = json.load(stream)
+    capture["qc"]["defends"][0]["buff_id"] = 25
+    write_json(path, capture)
+
+    def src_fn():
+        src = pvp_src()
+        src["qc_buffs"] = {25: {"id": 25, "name": "多职协同", "desc": "说明", "handler": 0},
+                           "x": {"id": "坏", "name": "跳过"}}
+        return src
+
+    srv, base = arena_sim_server(tmp_path, src_fn=src_fn)
+    try:
+        status, _, body = get(base + "/api/arena/qc-buffs")
+        data = json.loads(body)
+        assert status == 200
+        assert data["available"] is True
+        assert data["buffs"] == {"25": {"id": 25, "name": "多职协同", "desc": "说明"}}
+        status, _, body = get(base + "/api/arena/task?task=paiwei")
+        data = json.loads(body)
+        assert status == 200 and data["defends"][0]["buff_id"] == 25
+        status, _, body = get(base + "/api/arena/task?task=classic-zone1")
+        data = json.loads(body)
+        assert status == 200 and all("buff_id" not in item for item in data["defends"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_arena_qc_buffs_table_missing(tmp_path):
+    """官方表缺失：`available` 为假并给中文原因，不回退写死的文字。"""
+    from tests.sim.test_fifth_review_pvp import pvp_src
+
+    arena_capture(tmp_path)
+
+    def src_fn():
+        src = pvp_src()
+        src["qc_buffs"] = None
+        return src
+
+    srv, base = arena_sim_server(tmp_path, src_fn=src_fn)
+    try:
+        status, _, body = get(base + "/api/arena/qc-buffs")
+        data = json.loads(body)
+        assert status == 200
+        assert data["available"] is False and data["buffs"] == {}
+        assert "不可用" in data["note"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_arena_pvp_simulate_and_preview(tmp_path):
     arena_capture(tmp_path)
     srv, base = arena_sim_server(tmp_path)

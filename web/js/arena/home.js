@@ -8,8 +8,8 @@ import { AFFIXES } from "../sim/consts.js";
 import { normalizeSide } from "../sim/side.js";
 import { setSide, setState } from "../sim/store.js";
 import {
-  arenaSide, boardCells, collectTime, configLines, coverageShort, coverageText, downloadName,
-  equipmentRows, formatTime, panelRows, rankRows,
+  arenaSide, boardCells, buffCell, buffDistribution, collectTime, configLines, coverageShort, coverageText,
+  downloadName, equipmentRows, filterByBuff, formatTime, hasBuffColumn, panelRows, rankRows,
   roleOf, skillRows, sourceOptions, unknownText,
 } from "./data.js";
 
@@ -244,6 +244,11 @@ export async function render(c, query) {
   }
   const task = taskData.task;
   const rows = rankRows(taskData);
+  // 排位任务的榜单多一列「防御之力」（守阵摘要带 buff_id）；名称表异步加载，回来前只显示编号
+  const showBuff = hasBuffColumn(taskData);
+  let buffTable = null;
+  let buffNote = "";
+  let buffFilter = "";
   let selectedUid = null;
   let selectedKey = null;
   let configSeq = 0;                  // 配置是异步返回的：切人后丢弃旧响应
@@ -295,11 +300,26 @@ export async function render(c, query) {
       showError(detailBox, err);
     }
   };
+  const buffBar = () => {
+    if (!showBuff) return null;
+    const dist = buffDistribution(rows, buffTable);
+    if (!dist.length) return null;
+    const chip = (key, label) => el("span", {
+      class: "chip" + (buffFilter === key ? " active" : ""),
+      onclick: () => { buffFilter = buffFilter === key ? "" : key; renderRows(); },
+    }, label);
+    return el("div", { class: "arena-buff-bar" },
+      el("div", { class: "muted" }, "防御之力分布（点击筛选）" + (buffNote ? "　" + buffNote : "")),
+      el("div", { class: "chips" }, chip("", "全部"),
+        dist.map((item) => chip(item.key, item.label + " ×" + item.count))));
+  };
   const renderRows = () => {
-    listBox.replaceChildren(el("div", { class: "scroll" }, el("table", {},
+    const shownRows = filterByBuff(rows, buffFilter);
+    fill(listBox, buffBar(), el("div", { class: "scroll" }, el("table", {},
       el("tr", {}, el("th", { class: "num" }, "名次"), el("th", {}, "玩家"),
-        el("th", { class: "num" }, "历史最高战力"), el("th", {}, "守阵")),
-      rows.map((row) => {
+        el("th", { class: "num" }, "历史最高战力"), showBuff ? el("th", {}, "防御之力") : null,
+        el("th", {}, "守阵")),
+      shownRows.map((row) => {
         const active = row.defend && row.defend.uid !== null && row.defend.uid !== undefined
           && row.defend.uid === selectedUid;
         return el("tr", {
@@ -310,10 +330,24 @@ export async function render(c, query) {
         el("td", { class: "num" }, row.rank === null || row.rank === undefined ? "—" : String(row.rank)),
         el("td", {}, row.display),
         el("td", { class: "num" }, fmt(row.power)),
+        showBuff ? (() => {
+          const cell = buffCell(row, buffTable);
+          return el("td", { title: cell.title || undefined }, cell.text);
+        })() : null,
         el("td", {}, row.defend ? "有" : "缺"));
       }))));
   };
   renderRows();
+  if (showBuff) {
+    api.arenaQcBuffs().then((result) => {
+      buffTable = result && result.available ? result.buffs || {} : null;
+      buffNote = buffTable ? "" : "（" + ((result && result.note) || "官方表不可用") + "，只显示编号）";
+      renderRows();
+    }).catch((err) => {
+      buffNote = "（官方资源不可用：" + (err && err.message ? err.message : String(err)) + "，只显示编号）";
+      renderRows();
+    });
+  }
   const first = rows.find((row) => row.defend);
   detailPanel(detailBox, null, task, null, null, "loading");
   if (first) await loadDetail(first);

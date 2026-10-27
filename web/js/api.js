@@ -68,6 +68,8 @@ export const api = {
   arenaDefend: (task, params) => getJSON("/api/arena/defend" + query(Object.assign({ task }, params || {}))),
   // 守阵详情的官方配置（加成文字/技能名称/逐只配置）：只在需要时按需加载官方资源
   arenaDefendConfig: (task, params) => getJSON("/api/arena/defend-config" + query(Object.assign({ task }, params || {}))),
+  // 排位防御之力名称表（榜单「防御之力」列）：按需加载官方资源，不可用时 503
+  arenaQcBuffs: () => getJSON("/api/arena/qc-buffs"),
   // 抓取任务：网页发起（会弹 UAC）→ 提权跑 run_job.py → 状态与日志尾部
   arenaJobs: () => getJSON("/api/arena/jobs"),
   arenaJobLog: (id, lines) => getJSON("/api/arena/jobs/log" + query({ id, lines })),
