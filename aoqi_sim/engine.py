@@ -1866,6 +1866,9 @@ class Engine(object):
         # 白板精英的直接伤害是服务端保底 floor(5%×(攻击+3600))+1，与目标防御、增减伤、暴击、格挡都无关
         # （精灵试用 trial-9，见 RULE_STATUS「白板保底伤害」）。放在「双攻相等判不出类型」之前：白板双攻常设成
         # 相等，旧代码会把它整段记「不支持」。判定照常在下面按原顺序结算（随机数消耗顺序不变），只是不影响伤害值。
+        if self.rules["whiteboard_floor"] == "additive" and a.spec.get("race_id") in WHITEBOARD_RACES:
+            return self._whiteboard_additive(a, t, multiplier, judgment, decision, dodge_bonus, skip_dodge,
+                                             stats_a, stats_t, kind)
         if self.rules["whiteboard_floor"] == "on" and a.spec.get("race_id") in WHITEBOARD_RACES:
             if kind is None:
                 kind = clone_attack_kind(a.spec)     # 双攻相等：按图鉴职业十位（白板 job "32" → 魔）
@@ -1941,6 +1944,55 @@ class Engine(object):
             # 区间两端与预测值同口径：破击加伤不吃随机增伤，两端都加上同一份
             ran = [x + break_extra if x is not None else None for x in ran]
         return value, notes, kind, j, ran, components
+
+    def _whiteboard_additive(self, a, t, multiplier, judgment, decision, dodge_bonus, skip_dodge,
+                             stats_a, stats_t, kind):
+        """白板精英一段直接伤害（规则 whiteboard_floor=additive）。
+
+        = max(标准核心链, 1) + floor(5% × (攻击 + 3600))：核心链的攻击取「设定 + 3600」（基础攻击不在面板里），
+        攻击类型按图鉴职业（白板 job "32" → 魔；阵型加成会让双攻不等，不能按面板判），格挡、受伤降低、元魂减伤
+        只作用于核心；额外项之后照常减固伤降低、乘最终减伤（strike 里处理）。dz-zy/zy-d 2026-10-28：攻击 300 万
+        打 7 种目标 47 击 42 击逐位相等；攻击低于防御时核心取 1，即 trial-9 的 5181 = 1 + 5180。
+        """
+        tens = str(a.spec.get("job") or "").split("-")[-1].split(",")[0][:1]
+        kind = {"2": "物", "3": "魔"}.get(tens) or kind
+        if kind is None:
+            self.unsupported("%s 的物攻与魔攻相等，无法判断伤害类型" % a.uid, None)
+            components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
+            return None, [], None, None, None, components
+        akey, dkey = KINDS[kind]
+        defense = stats_t[dkey]
+        ignore_defense = min(1.0, max(0.0, a.active_mods.get("无视防御", 0.0)))
+        if ignore_defense and defense is not None:
+            defense = defense * (1 - ignore_defense)
+        if defense is None:
+            self.unsupported("%s 缺少攻防面板，无法计算伤害" % t.uid, None)
+            components = self._damage_components(a, t, multiplier, judgment, stats_a, stats_t, kind)
+            return None, [], kind, None, None, components
+        j = (dict(decision) if decision is not None else
+             dict(judgment, injected=True) if judgment is not None else
+             self.judge.decide(a, t, dodge_bonus=dodge_bonus, skip_dodge=skip_dodge))
+        power = self.statuses.has(a.uid, "终湮灵力")
+        if power:
+            j["block"] = False
+        elif self.statuses.has(a.uid, "无视格挡") and not j["injected"]:
+            j["block"] = False
+        elif self.rules["block_mode"] == "power" and not j["injected"]:
+            j["block"] = self.counter(t.uid, "格挡之力") >= round(multiplier * 100)
+        random_up = self._random_up(a, j)
+        components = self._damage_components(a, t, multiplier, j, stats_a, stats_t, kind, random_up)
+        attack = math.floor(stats_a[akey]) + WHITEBOARD_FLOOR_BASE
+        core, notes = self._hit(attack, defense, multiplier, a, t, j, random_up)
+        extra = attack * WHITEBOARD_FLOOR_PERCENT // 100
+        if self.rules["whiteboard_floor_multiplier"] == "scale":
+            extra = math.floor(extra * multiplier)
+        value = None if core is None else max(core, 1) + extra
+        notes = list(notes) + ["白板额外伤害 5%%×(攻击+3600) = %s，攻击取设定+3600（dz-zy 2026-10-28）" % extra]
+        if power:
+            notes.append("终湮灵力：格挡与免疫不生效，不消耗免疫效果")
+        components["whiteboard_attack"] = attack
+        components["whiteboard_extra"] = extra
+        return value, notes, kind, j, None, components
 
     def _break_extra(self, a, multiplier):
         """破击率加伤 = 倍率(百分数) × 每 1% 破击加伤，破击率不大于 0 时为 0。

@@ -1,4 +1,6 @@
-"""白板精英保底伤害：合成输入覆盖 floor(5%×(攻击+3600))+1。
+"""白板精英保底伤害（旧口径 whiteboard_floor=on）：合成输入覆盖 floor(5%×(攻击+3600))+1。
+
+2026-10-28 起默认口径改为 additive（见 test_whiteboard_additive.py），本文件的用例显式指定 on。
 
 规格 docs/research/2026-10-16-白板保底伤害实现规格.md；证据与验证状态见 RULE_STATUS「白板保底伤害」。
 """
@@ -20,7 +22,9 @@ def build(pa=100000, ma=100000, rules=None, target=None, attacker=None):
                              race_id=WHITEBOARD, job="32")
     if target is None:
         target = make_unit(1, 2, 0, hp=100000000, pa=100, ma=50, pd=100, md=100)
-    result = Engine(make_input([attacker, target], max_rounds=1, rules=rules or {}), {})
+    merged = {"whiteboard_floor": "on"}       # dz-zy（2026-10-28）之后默认是 additive，这里测旧口径
+    merged.update(rules or {})
+    result = Engine(make_input([attacker, target], max_rounds=1, rules=merged), {})
     result.begin()
     return result
 
@@ -136,7 +140,7 @@ def test_normal_unit_damage_unchanged():
     """非白板单位的伤害与改动前一致（同 tests/sim/test_final_down.py 的标准样例 550）。"""
     attacker = make_unit(0, 1, 0, hp=10000, pa=600, ma=100, pd=100, md=100)
     target = make_unit(1, 2, 0, hp=10000000, pa=100, ma=50, pd=50, md=50)
-    result = Engine(make_input([attacker, target], max_rounds=1, rules={}), {})
+    result = Engine(make_input([attacker, target], max_rounds=1, rules={"whiteboard_floor": "on"}), {})
     result.begin()
     value, event = strike(result)
 
@@ -150,7 +154,7 @@ def test_components_flag_on_both_kinds_of_attacker():
     _value, whiteboard_event = strike(build())
     attacker = make_unit(0, 1, 0, hp=10000, pa=600, ma=100, pd=100, md=100)
     target = make_unit(1, 2, 0, hp=10000000, pa=100, ma=50, pd=50, md=50)
-    result = Engine(make_input([attacker, target], max_rounds=1, rules={}), {})
+    result = Engine(make_input([attacker, target], max_rounds=1, rules={"whiteboard_floor": "on"}), {})
     result.begin()
     _value, normal_event = strike(result)
 
@@ -164,5 +168,5 @@ def test_invalid_rule_values_rejected():
         merge_rules({"whiteboard_floor": "yes"})
     with pytest.raises(InputError):
         merge_rules({"whiteboard_floor_multiplier": "mul"})
-    assert merge_rules({})["whiteboard_floor"] == "on"
+    assert merge_rules({})["whiteboard_floor"] == "additive"   # dz-zy（2026-10-28）之后的默认口径
     assert merge_rules({})["whiteboard_floor_multiplier"] == "ignore"
