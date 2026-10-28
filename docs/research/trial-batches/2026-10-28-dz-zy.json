@@ -1,0 +1,118 @@
+{
+  "name": "dz-zy",
+  "ports": [
+    8000,
+    8001
+  ],
+  "cultivation_scheme": 6,
+  "whiteboard": {
+    "生命": 1000000000,
+    "超物攻": 3000000,
+    "超魔攻": 3000000,
+    "超物防": 100000,
+    "超魔防": 100000
+  },
+  "manual_setup": "",
+  "experiments": [
+    {
+      "name": "dz-a-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjcxMTB9e3AycjczOTd9e3Azcjc1NDV9e3A0cjY5ODR9e3A1cjcyNjF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "bonus": {
+        "right": [
+          "多职协同"
+        ]
+      },
+      "note": "多职协同：白板打 1 号格希里欧斯（本身没有[受伤降低]）→ 30% 的数值；三位神盾打白板看 6 回合到期与延长"
+    },
+    {
+      "name": "dz-a-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjcxMTB9e3AycjczOTd9e3Azcjc1NDV9e3A0cjY5ODR9e3A1cjcyNjF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "对照：dz-a 同阵容不开防御之力"
+    },
+    {
+      "name": "dz-b-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjcxMTB9e3AxcjY3OTB9e3AycjczOTd9e3Azcjc1NDV9e3A0cjY5ODR9e3A1cjcyNjF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "bonus": {
+        "right": [
+          "多职协同"
+        ]
+      },
+      "note": "多职协同：白板打 1 号格苍芜灵王（自带[受伤降低·30%]）→ 两份 30% 是相加还是相乘"
+    },
+    {
+      "name": "dz-b-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjcxMTB9e3AxcjY3OTB9e3AycjczOTd9e3Azcjc1NDV9e3A0cjY5ODR9e3A1cjcyNjF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "对照：dz-b 同阵容不开防御之力"
+    },
+    {
+      "name": "dz-c-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjczOTd9e3AycjcxMTB9e3Azcjc1NDV9e3A0cjY5ODR9e3A1cjcyNjF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "bonus": {
+        "right": [
+          "多职协同"
+        ]
+      },
+      "note": "多职协同：白板打 1 号格辉金龙皇（自带[受伤降低·40%]）→ 40%+30% 是否截断到 60%"
+    },
+    {
+      "name": "dz-c-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjczOTd9e3AycjcxMTB9e3Azcjc1NDV9e3A0cjY5ODR9e3A1cjcyNjF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "对照：dz-c 同阵容不开防御之力"
+    },
+    {
+      "name": "zy-c-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjcxNTB9e3Azcjc1NDV9e3A0cjY5ODR9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "bonus": {
+        "right": [
+          "战意强化"
+        ]
+      },
+      "note": "战意强化死亡移除：白板打 1 号格玻丽娅（无回血/复活/灵盾），打死后看其他精灵的层数是否清空、之后是否重新叠"
+    },
+    {
+      "name": "zy-c-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjcxNTB9e3Azcjc1NDV9e3A0cjY5ODR9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "对照：zy-c 同阵容不开防御之力"
+    }
+  ]
+}

@@ -24,7 +24,8 @@ STRONG_ENEMY_POWER_DOWN = 250000
 STRONG_ENEMY_STATS = ("超物攻", "超魔攻", "超物防", "超魔防")
 
 # id 25 多职协同：四个基础职业齐全且最多的一种 ≥3 位时，给该职业的精灵三个状态，各持续 6 个己阵完整回合；
-# 其他基础职业的精灵出手后各延长 3 个己阵完整回合（每个大回合 1 次）。
+# 其他基础职业的精灵出手后各延长 3 个己阵完整回合：每只其他职业精灵每个大回合各 1 次
+# （精灵试用 dz-zy 2026-10-28 证实，108/108）。
 MULTI_JOB_MARK = "多职协同"
 MULTI_JOB_DAMAGE_UP = ("伤害提升", 0.8)
 MULTI_JOB_DAMAGE_DOWN = ("受伤降低", 0.3)
@@ -245,7 +246,7 @@ def _multi_job_start(api, ctx):
     """开战：4 种基础职业齐全且最多的 1 种 ≥3 位时，给该职业的精灵三个限时状态。"""
     api._paiwei_multi_job_holders = []
     api._paiwei_multi_job_others = []
-    api._paiwei_multi_job_extended_round = None
+    api._paiwei_multi_job_extended = set()
     counted = _counted_specs(api)
     jobs = {}
     for unit in counted:
@@ -291,18 +292,22 @@ def _multi_job_after_hit(api, ctx):
 
 
 def _multi_job_after_action(api, ctx):
-    """其他基础职业的精灵出手结算后，三个状态各延长 3 个己阵完整回合；每个大回合仅 1 次。"""
+    """其他基础职业的精灵出手结算后，三个状态各延长 3 个己阵完整回合。
+
+    额度按（大回合号, 出手精灵）记：每只其他职业精灵每个大回合各 1 次（精灵试用 dz-zy 2026-10-28）。
+    """
     actor = ctx["actor"]
     if actor is None or actor.team != api.team:
         return
     if actor.uid not in api._paiwei_multi_job_others:
         return
-    if api._paiwei_multi_job_extended_round == api.round:      # 大回合开始时新值，天然重置
+    key = (api.round, actor.uid)
+    if key in api._paiwei_multi_job_extended:                  # 大回合号不同，键自然不同
         return
     extended = False
     for uid in api._paiwei_multi_job_holders:
         for name in (MULTI_JOB_DAMAGE_UP[0], MULTI_JOB_DAMAGE_DOWN[0], MULTI_JOB_MARK):
             if api.extend_status(uid, name, SOURCE_25, MULTI_JOB_EXTEND_TURNS):
                 extended = True
-    if extended:                  # 已到期的不恢复，什么都没延长时不占用本大回合的额度
-        api._paiwei_multi_job_extended_round = api.round
+    if extended:                  # 已到期的不恢复，什么都没延长时不占用额度
+        api._paiwei_multi_job_extended.add(key)

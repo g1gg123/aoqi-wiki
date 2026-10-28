@@ -221,7 +221,7 @@ def test_multi_job_expires_after_six_own_complete_turns():
     assert api.status_source("1:10", "多职协同", SOURCE_25) is None
 
 
-def test_multi_job_extends_once_per_round_by_other_jobs():
+def test_multi_job_extends_once_per_round_per_other_unit():
     engine, api = battle(multi_job_defenders())
     engine.begin_round(1)
     engine.fire("出手结算后", actor=api.unit("1:13"))            # 神攻（非最多职业）出手
@@ -229,15 +229,31 @@ def test_multi_job_extends_once_per_round_by_other_jobs():
     assert status_left(api, "1:10", "受伤降低") == 9
     assert status_left(api, "1:10", "多职协同") == 9
 
-    engine.fire("出手结算后", actor=api.unit("1:14"))            # 同一大回合第二次出手不再延长
-    assert status_left(api, "1:10", "伤害提升") == 9
+    engine.fire("出手结算后", actor=api.unit("1:14"))            # 另一只其他职业同一大回合出手也延长
+    # dz-zy 试用（2026-10-28）之后：按精灵各 1 次
+    assert status_left(api, "1:10", "伤害提升") == 12
+
+    engine.fire("出手结算后", actor=api.unit("1:13"))            # 同一只精灵本大回合已用过
+    # dz-zy 试用（2026-10-28）之后：按精灵各 1 次
+    assert status_left(api, "1:10", "伤害提升") == 12
 
     engine.fire("出手结算后", actor=api.unit("1:10"))            # 最多职业自己出手不延长
-    assert status_left(api, "1:10", "伤害提升") == 9
+    assert status_left(api, "1:10", "伤害提升") == 12
 
     engine.begin_round(2)                                        # 下个大回合可以再延长
     engine.fire("出手结算后", actor=api.unit("1:14"))
-    assert status_left(api, "1:10", "伤害提升") == 12
+    assert status_left(api, "1:10", "伤害提升") == 15
+
+
+def test_multi_job_third_other_unit_also_extends_same_round():
+    """同一大回合里三只其他职业精灵依次出手，各延长 1 次：6 → 9 → 12 → 15。"""
+    engine, api = battle(multi_job_defenders())
+    engine.begin_round(1)
+    for uid, left in (("1:13", 9), ("1:14", 12), ("1:15", 15)):
+        engine.fire("出手结算后", actor=api.unit(uid))
+        assert status_left(api, "1:10", "伤害提升") == left
+        assert status_left(api, "1:10", "受伤降低") == left
+        assert status_left(api, "1:10", "多职协同") == left
 
 
 def test_multi_job_extension_does_not_revive_expired_statuses():
@@ -248,7 +264,7 @@ def test_multi_job_extension_does_not_revive_expired_statuses():
     engine.begin_round(7)
     engine.fire("出手结算后", actor=api.unit("1:13"))
     assert api.status_source("1:10", "伤害提升", SOURCE_25) is None
-    assert api._paiwei_multi_job_extended_round is None       # 什么都没延长，不占用本大回合额度
+    assert api._paiwei_multi_job_extended == set()            # 什么都没延长，不占用本大回合额度
 
 
 def test_multi_job_damage_up_capped_at_150_percent():
