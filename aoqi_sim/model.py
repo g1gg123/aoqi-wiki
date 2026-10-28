@@ -44,6 +44,9 @@ TARGET_RULE_KINDS = (
     # 第 4 批 G1-4：「攻击目标与敌阵最后1位精灵」（诺雅通灵形态）：默认目标 + 敌阵最后 1 位，
     # 同一位时不重复；第二目标由 Engine.pick_targets 一次算好
     "目标与敌阵最后",
+    # 「攻击目标及目标相邻的2位精灵」（潘多拉 7618）：默认目标 + 上下左右相邻、多于 N 位随机取 N 位，
+    # 相邻目标由 Engine.pick_targets 一次算好
+    "目标及相邻",
     # 不在 rules/target.py 里实现：辅助己阵所有（引擎 no_attack 骨架）、优先状态（装配时写进 target_rule）
     "辅助己阵所有", "优先状态",
 )
@@ -251,7 +254,8 @@ def _check_skill(s, where):
         if not isinstance(target_rule, dict) or target_rule.get("kind") not in kinds:
             raise InputError("%s.target_rule 的 kind 未登记" % where)
         # 「优先状态」按状态名参数化（撼空龙皇 7257 天命「优先攻击敌阵带有[断业标记]的精灵」）
-        allowed = {"kind", "status"} if target_rule["kind"] == "优先状态" else {"kind"}
+        allowed = ({"kind", "status"} if target_rule["kind"] == "优先状态"
+                   else {"kind", "count"} if target_rule["kind"] == "目标及相邻" else {"kind"})
         if set(target_rule) - allowed:
             raise InputError("%s.target_rule 有未登记字段" % where)
         if target_rule["kind"] == "优先状态" and not (

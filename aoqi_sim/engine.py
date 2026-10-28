@@ -1066,6 +1066,29 @@ class Engine(object):
                                  if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
                                  and same_line(enemy.slot)), key=lambda enemy: (enemy.slot, enemy.uid))
             return [enemy.uid for enemy in candidates[:count]]
+        if rule.get("kind") == "目标及相邻":
+            # 「攻击目标及目标相邻的2位精灵，合计造成900%攻击伤害」（潘多拉 7618，用户 2026-10-28 说明）：
+            # 默认攻击目标（[集中]照常改写）+ 它上下左右相邻的存活精灵（同纵列 slot±1、同横排 slot±3），
+            # 多于 N 位时随机取 N 位；合计倍率由 _execute 按实际受击人数平分。带[隐身]的相邻精灵跳过（用户确认）。
+            default = self.pick_target(u, skill, report=report, exclude=exclude)
+            if default is None:
+                return []
+            excluded = set(exclude or ())
+            base = self.units[default].slot
+            near = {base + 3, base - 3}
+            if base % 3 > 0:
+                near.add(base - 1)
+            if base % 3 < 2:
+                near.add(base + 1)
+            pool = sorted((enemy for enemy in self.units.values()
+                           if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
+                           and enemy.uid != default and enemy.slot in near and self._attackable(enemy)
+                           and not self.statuses.has(enemy.uid, "隐身")),
+                          key=lambda enemy: (enemy.slot, enemy.uid))
+            limit = int(rule.get("count", 2))
+            if len(pool) > limit:
+                pool = sorted(self.judge.rng.sample(pool, limit), key=lambda enemy: (enemy.slot, enemy.uid))
+            return [default] + [enemy.uid for enemy in pool]
         if rule.get("kind") == "目标与敌阵最后":
             # 「攻击目标与敌阵最后1位精灵」（诺雅通灵形态 7448/7472）：默认攻击目标（[集中]照常改写这一位）
             # + 敌阵最后 1 位存活精灵（纵深最大、同纵深取格子编号最大，跳过[隐身]）；两者是同一位时

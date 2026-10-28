@@ -128,6 +128,10 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
     if base is None:
         return None
     base_slot = next(slot for uid, slot in enemies if uid == base)
+    if kind == "目标及相邻":
+        # 「攻击目标及目标相邻的2位精灵」（潘多拉 7618）：第一目标是默认攻击目标（[集中]照常改写）；
+        # 相邻目标由 Engine.pick_targets 一并随机选好。这里只返回第一目标，供单目标路径使用。
+        return base
     if kind == "目标与敌阵最后":
         # 「攻击目标与敌阵最后1位精灵」（诺雅通灵形态 7448/7472）：第一目标是默认攻击目标
         # （[集中]照常改写这一位）；第二目标「敌阵最后」由 Engine.pick_targets 一并算好，
