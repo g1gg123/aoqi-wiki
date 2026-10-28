@@ -1,0 +1,59 @@
+{
+  "name": "qd",
+  "ports": [
+    8000,
+    8001
+  ],
+  "cultivation_scheme": 6,
+  "whiteboard": {
+    "生命": 1000000000,
+    "超物攻": 3000000,
+    "超魔攻": 3000000,
+    "超物防": 500000,
+    "超魔防": 500000
+  },
+  "manual_setup": "",
+  "experiments": [
+    {
+      "name": "qd-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjY1MTB9e3Azcjc1NDV9e3A0cjY5ODR9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "bonus": {
+        "right": [
+          "强敌限制"
+        ]
+      },
+      "note": "24 强敌限制数值：左阵只有白板（4 号格），它所在横排必然被选中；看白板攻击、防御是否各减 25 万"
+    },
+    {
+      "name": "qd-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjY1MTB9e3Azcjc1NDV9e3A0cjY5ODR9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "对照：同阵容不开防御之力"
+    },
+    {
+      "name": "qd-row",
+      "left_code": "AQe3YwcHNbe3AzcjY3OTB9e3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY3OTB9e3AxcjY1MTB9e3Azcjc1NDV9e3A0cjY5ODR9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "bonus": {
+        "right": [
+          "强敌限制"
+        ]
+      },
+      "note": "24 选横排：左阵 3 号格苍芜灵王（第 1 横排，极限战斗力高）+ 4 号格白板（第 2 横排）；预期只削苍芜灵王那一排，白板伤害与 qd-off 相同"
+    }
+  ]
+}
