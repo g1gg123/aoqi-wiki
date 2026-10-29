@@ -4,6 +4,7 @@
 // 抓取守阵的入口（原来是本页的「自动抓取…」面板）已搬到「更新数据」页（`#/data`），本页只留一个链接。
 import { api } from "../api.js";
 import { el, fill, fmt, shortName, showError } from "../util.js";
+import { avatar } from "../assets.js";
 import { AFFIXES } from "../sim/consts.js";
 import { normalizeSide } from "../sim/side.js";
 import { setSide, setState } from "../sim/store.js";
@@ -48,8 +49,10 @@ function boardNode(detail) {
       },
       el("span", { class: "slotno" }, String(cell.slot + 1)),
       cell.empty ? "—" : el("div", { class: "arena-unit" },
-        el("div", {}, shortName(cell.name)),
-        cell.companion ? el("div", { class: "muted" }, "附属：" + shortName(cell.companion.name)) : null),
+        avatar({ raceId: cell.race, name: cell.name, size: "small" }),
+        el("div", { class: "arena-unit-name" },
+          el("div", {}, shortName(cell.name)),
+          cell.companion ? el("div", { class: "muted" }, "附属：" + shortName(cell.companion.name)) : null)),
       );
     }));
 }

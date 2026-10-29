@@ -62,8 +62,8 @@ export async function render(c, params) {
   const msg = el("div", {});
   const warnBox = el("div", {});
   const left = el("div", { class: "sim-side-panel sim-card" });
-  const mid = el("div", {});
-  const right = el("div", { class: "sim-card" });
+  const mid = el("div", { class: "sim-board-panel" });
+  const right = el("div", { class: "sim-card sim-library-panel" });
   c.replaceChildren(el("h2", {}, (team === 0 ? "左阵（我方）" : "右阵（敌方）") + " 布阵　",
     el("a", { href: returnHref }, returnLabel)), msg, warnBox, el("div", { class: "sim-editor" }, left, mid, right));
 

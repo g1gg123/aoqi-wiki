@@ -150,6 +150,8 @@ const link = await load("link.js");
 const meta = await load("meta.js");
 const consts = await load("consts.js");
 const library = await load("library.js");
+const assets = await load("../assets.js");
+const arenaData = await load("../arena/data.js");
 
 // ---------------------------------------------------------------- 断言脚手架
 const results = [];
@@ -861,6 +863,392 @@ await check("H5 布阵格标出形态名（.badge.form），单形态不标", ()
     "无形态精灵被标了形态徽标");
 });
 
+// ---------------------------------------------------------------- I. 真实透明头像接入（t3）
+// 布阵器/首页阵容卡（同一个 renderGrid）、精灵库、排行榜守阵棋盘都用 assets.avatar 的同一套映射：
+// raceId → manifest.peticon.index 的 kind=icon PNG；皮肤/形态就是各自的 raceId；海报永不出现。
+const AVATAR_SHA = "0123456789abcdef".repeat(4);
+const avatarEntry = (rel, extra) => Object.assign({ rel, kind: "icon", sha256: AVATAR_SHA,
+  width: 60, height: 60 }, extra || {});
+const AVATAR_MANIFEST = assets.parseManifest({
+  peticon: {
+    files: {
+      "6855": avatarEntry("peticon/6855.png", { race_id: 6855 }),
+      "7001": avatarEntry("peticon/7001.png", { race_id: 7001, role: "skin" }),
+      "7355": avatarEntry("peticon/7355.png", { race_id: 7355 }),
+      "6576": avatarEntry("peticon/6576.png", { race_id: 6576 }),
+      "6581": avatarEntry("peticon/6581.png", { race_id: 6581 }),
+      // 旧立绘海报残留：即使 manifest 里还在，也不能当头像
+      "4242": { rel: "peticon/4242.jpg", kind: "poster", sha256: AVATAR_SHA, width: 239, height: 231 },
+    },
+    index: { "6855": "peticon/6855.png", "7001": "peticon/7001.png", "7355": "peticon/7355.png",
+      "6576": "peticon/6576.png", "6581": "peticon/6581.png", "4242": "peticon/4242.jpg" },
+  },
+}, { root: "assets/official/" });
+assets.setManifest(AVATAR_MANIFEST);
+
+// 自检的 DOM stub 只支持单段类选择器，不能用后代选择器 `.asset-avatar img`
+const avatarSrcs = (box) => box.querySelectorAll(".asset-avatar-img").map((img) => img.getAttribute("src") || "");
+const relOf = (src) => String(src).split("assets/official/").pop();
+
+await check("I1 布阵九宫格/首页阵容卡：本体、皮肤、形态各按 raceId 显示透明头像 PNG", () => {
+  let s = side.placeMain(side.emptySide(), 0, 6855);
+  s = side.setForm(s, 0, 6581, "p0");                    // 同一格切成「诛」形态
+  s = side.placeMain(s, 3, 7001);                        // 4 号格：灵初皮肤
+  const index = meta.buildIndex(CATALOG);
+  const box = new StubElement("div");
+  box.append(grid.renderGrid(0, s, { size: "large", names: NAMES, meta: index, onCell: () => {} }));
+  const srcs = avatarSrcs(box);
+  assert(srcs.includes("assets/official/peticon/6581.png"), "形态格没有用形态 raceId 的头像：" + srcs.join("|"));
+  assert(srcs.includes("assets/official/peticon/7001.png"), "皮肤格没有用皮肤 raceId 的头像：" + srcs.join("|"));
+  assert(srcs.every((src) => !/\.jpe?g$/i.test(src)), "布阵格出现 JPG 海报：" + srcs.join("|"));
+  // t9 布局自检：占用格与单位卡带 occupied，空格保持 empty；名称条与角置图标存在，长说明在 title
+  const occCell = cellOf(box, 0);
+  const emptyCell = cellOf(box, 5);
+  assert(occCell.classList.contains("occupied") && !occCell.classList.contains("empty"),
+    "占用格缺少 occupied 类：" + occCell.className);
+  assert(emptyCell.classList.contains("empty") && !emptyCell.classList.contains("occupied"),
+    "空格被标成占用：" + emptyCell.className);
+  const unitCard = occCell.querySelectorAll(".sim-unit")[0];
+  assert(unitCard.classList.contains("occupied"), "单位卡缺少 occupied 类：" + unitCard.className);
+  assert(unitCard.querySelectorAll(".sim-unit-body").length === 1, "单位卡缺少底部名称条容器");
+  assert(unitCard.querySelectorAll(".unit-icons").length === 1, "单位卡缺少角置属性/职业图标");
+  assert(String(unitCard.getAttribute("title") || "").length > 0, "长说明没有放进 title");
+  // 只读迷你棋盘（首页左右阵容卡）走同一个 renderGrid，头像一致
+  const mini = new StubElement("div");
+  mini.append(grid.renderGrid(0, s, { size: "small", names: NAMES, meta: index }));
+  const miniSrcs = avatarSrcs(mini);
+  assert(miniSrcs.includes("assets/official/peticon/6581.png")
+    && miniSrcs.includes("assets/official/peticon/7001.png"), "首页阵容卡头像与布阵器不一致：" + miniSrcs.join("|"));
+});
+
+await check("I2 精灵库：图鉴条目按 raceId 显示透明头像，皮肤/形态同样命中", async () => {
+  const pets = [
+    { race_id: 6855, name: "[灵初]本体甲", element: 22, job: "1", has_template5: true },
+    { race_id: 7001, name: "[灵初]皮肤甲", element: 22, job: "1", has_template5: true },
+    { race_id: 6581, name: "[灵初]无尽天命·我自不休", element: 25, job: "1", has_template5: true,
+      form: "诛", forms: [{ race_id: 6576, label: "空" }, { race_id: 6581, label: "诛" }] },
+  ];
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ pets }) });
+  try {
+    let picked = null;
+    const box = new StubElement("div");
+    await library.createLibrary(box, { team: 0, onPick: (pet) => { picked = pet; }, onDropTarget: () => {} });
+    const srcs = avatarSrcs(box);
+    for (const race of [6855, 7001, 6581]) {
+      assert(srcs.includes("assets/official/peticon/" + race + ".png"),
+        "精灵库缺少 " + race + " 的透明头像：" + srcs.join("|"));
+    }
+    assert(srcs.every((src) => !/\.jpe?g$/i.test(src)), "精灵库出现 JPG 海报：" + srcs.join("|"));
+    // t9：库卡片用大头像入口与卡片 class，拖拽载荷仍是原来的 pick 对象（A10b 覆盖真实落点）
+    assert(box.querySelectorAll(".sim-lib-card").length === pets.length,
+      "精灵库没有使用 .sim-lib-card 卡片：" + box.querySelectorAll(".sim-lib-card").length);
+    assert(box.querySelectorAll(".asset-avatar.large").length === pets.length,
+      "精灵库头像不是 large 尺寸：" + box.querySelectorAll(".asset-avatar.large").length);
+    // 点击/拖拽数据契约不变：卡片点击仍是注入的 pick，dragstart 仍写 kind=library 的载荷
+    const card = box.querySelectorAll(".sim-lib-card")[0];
+    card.dispatchEvent({ type: "click" });
+    assert(picked && picked.race_id === 6855, "库卡片点击没有把原 pick 交给 onPick：" + JSON.stringify(picked));
+    card.dispatchEvent({ type: "dragstart", dataTransfer: { setData: () => {} } });
+    const payload = grid.getDragPayload();
+    assert(payload && payload.kind === "library" && payload.pet && payload.pet.race_id === 6855,
+      "库卡片拖拽载荷契约变了：" + JSON.stringify(payload));
+    grid.clearDragPayload();
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+await check("I3 排行榜守阵棋盘：按守阵记录 raceId（含皮肤）取同一套透明头像", () => {
+  const cells = arenaData.boardCells({ ps: [{ p: 0, r: 6855 }, { p: 4, r: 7001 }] },
+    { "6855": "[灵初]本体甲", "7001": "[灵初]皮肤甲" });
+  const occupied = cells.filter((c) => !c.empty);
+  assert(occupied.length === 2 && occupied[1].race === 7001, "守阵棋盘没有保留记录里的皮肤 raceId");
+  for (const cell of occupied) {
+    const node = assets.avatar({ raceId: cell.race, name: cell.name, size: "small" });
+    assert(node.classList.contains("has-image") && node.classList.contains("is-icon"),
+      "守阵格 " + cell.race + " 没有透明头像：" + node.className);
+    assert((node.childNodes[0].getAttribute("src") || "").endsWith("peticon/" + cell.race + ".png"),
+      "守阵格头像路径不对：" + node.childNodes[0].getAttribute("src"));
+  }
+});
+
+await check("I4 旧海报 / 未知单位：不显示海报、不破版，退回属性色首字占位", () => {
+  const poster = assets.avatar({ raceId: 4242, name: "[神运]海报甲", elementId: 24 });
+  assert(poster.classList.contains("is-fallback") && !poster.classList.contains("has-image")
+    && !poster.classList.contains("is-poster"), "残留海报被当头像展示了：" + poster.className);
+  const unknown = assets.avatar({ raceId: 9999, name: "[灵初]未知单位", elementId: 22 });
+  assert(unknown.classList.contains("is-fallback") && unknown.textContent.length === 1, "未知单位没有文字占位");
+  // 任何 DOM 里都不该出现「null」文本（replaceChildren 的经典坑）
+  const box = new StubElement("div");
+  box.append(poster, unknown);
+  assert(box.textContent.indexOf("null") < 0, "占位节点里出现 null 文本：" + box.textContent);
+});
+
+// ---------------------------------------------------------------- J. 布阵大格图标放大 + 精灵库官方新品顺序（t3）
+await check("J1 布阵大格的属性/职业图标单枚 44px（桌面；缩略格仍是 16px），且仍在右上角容器里", () => {
+  const pets = [{ race_id: 6855, base_race_id: 6855, name: "[灵初]本体甲", element: 25, element_name: "神光",
+    element_known: true, base_job: "神攻", base_job_known: true, job_names: ["神攻"], job_display_names: ["神攻"],
+    job_codes: [22], job_groups: { 基础: ["神攻"] }, special_jobs: [], special_names: [], dual_groups: [],
+    has_template5: true }];
+  const iconManifest = assets.parseManifest({
+    // Flash 原生帧（t15 来源）：属性 25 神光、职业 22 神攻
+    flash_native: { files: {
+      "attr/神光.png": { kind: "attr", name: "神光", frame: 25, width: 36, height: 36 },
+      "job/神攻.png": { kind: "job", name: "神攻", frame: 22, width: 36, height: 36 },
+    } },
+    peticon: { files: { "6855": avatarEntry("peticon/6855.png", { race_id: 6855 }) },
+      index: { "6855": "peticon/6855.png" } },
+  }, { root: "assets/official/" });
+  assets.setManifest(iconManifest);
+  try {
+    const index = meta.buildIndex(pets);
+    const large = new StubElement("div");
+    large.append(grid.renderGrid(0, side.placeMain(side.emptySide(), 0, 6855),
+      { size: "large", names: { 6855: "[灵初]本体甲" }, meta: index, onCell: () => {} }));
+    const icons = large.querySelectorAll(".unit-icons");
+    assert(icons.length === 1, "占用格没有右上角图标容器");
+    const nodes = icons[0].querySelectorAll(".asset-icon");
+    assert(nodes.length === 2, "属性/职业图标没有都出现：" + nodes.length);
+    assert(nodes.every((n) => n.getAttribute("width") === "44" && n.getAttribute("height") === "44"),
+      "大格图标不是 44px：" + nodes.map((n) => n.getAttribute("width")).join("|"));
+    // 大格的名称条容器还在（图标是角置的，不挤进名称条）
+    assert(large.querySelectorAll(".sim-unit-body").length === 1, "大格缺底部名称条容器");
+    // 缩略格（首页/结果页）保持原尺寸，不跟着放大
+    const small = new StubElement("div");
+    small.append(grid.renderGrid(0, side.placeMain(side.emptySide(), 0, 6855),
+      { size: "small", names: { 6855: "[灵初]本体甲" }, meta: index }));
+    const smallIcons = small.querySelectorAll(".unit-icons")[0].querySelectorAll(".asset-icon");
+    assert(smallIcons.length === 2 && smallIcons.every((n) => n.getAttribute("width") === "16"),
+      "缩略格图标尺寸变了：" + smallIcons.map((n) => n.getAttribute("width")).join("|"));
+  } finally {
+    assets.setManifest(AVATAR_MANIFEST);
+  }
+});
+
+// 官方新品顺序的合成图鉴：**故意不是 raceId 单调**（5000 排第一），前端若自己按 raceId 排就会露馅。
+// 真实口径见 docs/research/2026-10-29-本体皮肤faceId与新品顺序.md §9。
+const ORDER_RACES = [5000, 7664, 7605, 7532, 6705, 6874, 6984, 7545, 7546, 7549,
+  7552, 7560, 7569, 7573, 7580, 7602, 7607, 7616, 7618, 7632,
+  7648, 7523, 7529, 7537, 6600];
+const ORDER_PETS = ORDER_RACES.map((race, i) => ({
+  race_id: race, base_race_id: race, name: "[灵初]新品" + String(i).padStart(2, "0") + "·" + race,
+  element: 22, element_name: "神水", element_known: true, base_job: "神攻", base_job_known: true,
+  job_names: ["神攻"], job_display_names: ["神攻"], job_codes: [21], job_groups: { 基础: ["神攻"] },
+  special_jobs: [], special_names: [], dual_groups: [], has_template5: true, is_whiteboard: false,
+  form: null, forms: [], dictionary_id: 6000 - i, online_date: "", online_date_ms: 0,
+  freshness: [6000 - i, 0, race],
+}));
+const ORDER_TEXT = "官方新品顺序：图鉴序号（dictionaryId）倒序 → 同批按 onlineDate 倒序 → raceId 倒序";
+const ORDER_CATALOG = { pets: ORDER_PETS, groups: {}, order: { by: "freshness", text: ORDER_TEXT } };
+// 默认「隐藏无模板」会挡掉一只（7569）：顺序照旧、只少一只，正好验证筛选不改顺序
+const ORDER_VISIBLE = ORDER_RACES.filter((race) => race !== 7569);
+const orderCardRaces = (box) => box.querySelectorAll(".sim-lib-card").map((n) => Number(n.getAttribute("title")));
+
+await check("J2 精灵库照后端官方新品顺序渲染：首页是新出的、搜索/清空/翻页都不重排", async () => {
+  const orderManifest = assets.parseManifest({ peticon: {
+    files: Object.fromEntries(ORDER_RACES.map((race) => [String(race), avatarEntry("peticon/" + race + ".png", { race_id: race })])),
+    index: Object.fromEntries(ORDER_RACES.map((race) => [String(race), "peticon/" + race + ".png"])),
+  } }, { root: "assets/official/" });
+  assets.setManifest(orderManifest);
+  try {
+    const catalog = { pets: ORDER_PETS.map((p) => (p.race_id === 7569 ? Object.assign({}, p, { has_template5: false }) : p)),
+      groups: {}, order: ORDER_CATALOG.order };
+    const box = new StubElement("div");
+    const lib = await library.createLibrary(box, { team: 0, catalog, onPick: () => {}, onDropTarget: () => {} });
+    // ① 第一页就是后端顺序的前 20 只（不是 raceId 升/降序）
+    assert(snap(orderCardRaces(box)) === snap(ORDER_VISIBLE.slice(0, 20)),
+      "第一页顺序不对：" + orderCardRaces(box).join(","));
+    assert(orderCardRaces(box)[0] === 5000, "第一页没有把最新精灵排在最前：" + orderCardRaces(box)[0]);
+    assert(box.textContent.indexOf("1 / 2（共 24 只）") >= 0, "分页文案变了：" + box.textContent.slice(-80));
+    assert(box.textContent.indexOf(ORDER_TEXT) >= 0, "库没有显示官方顺序说明");
+    // ② 点名目标在第一页显示真实 _A PNG（不是字母占位）
+    const firstSrcs = avatarSrcs(box);
+    for (const race of [7605, 7532]) {
+      assert(firstSrcs.includes("assets/official/peticon/" + race + ".png"),
+        "第一页缺少 " + race + " 的真实头像：" + firstSrcs.join("|"));
+    }
+    // ③ 翻页：第二页是后 4 只，顺序继续，不重排、不回头
+    const next = box.querySelectorAll("button").find((b) => b.textContent === "▶");
+    next.dispatchEvent({ type: "click" });
+    assert(snap(orderCardRaces(box)) === snap(ORDER_VISIBLE.slice(20)), "第二页顺序不对：" + orderCardRaces(box).join(","));
+    assert(box.textContent.indexOf("2 / 2（共 24 只）") >= 0, "第二页文案不对");
+    // ④ 搜索：命中项之间的相对顺序与不筛选时完全一致（子序列）
+    lib.filter.text = "新品0";
+    lib.refresh();
+    const searched = orderCardRaces(box);
+    assert(searched.length > 0 && snap(searched) === snap(ORDER_VISIBLE.filter((r) => searched.includes(r))),
+      "搜索后顺序变了：" + searched.join(","));
+    // ⑤ 清空条件：回到第一页、顺序复原
+    const clear = box.querySelectorAll("button").find((b) => b.textContent === "清空条件");
+    clear.dispatchEvent({ type: "click" });
+    assert(snap(orderCardRaces(box)) === snap(ORDER_VISIBLE.slice(0, 20)),
+      "清空条件后首页顺序不对：" + orderCardRaces(box).join(","));
+    assert(box.textContent.indexOf("1 / 2（共 24 只）") >= 0, "清空条件后没有回到第 1 页");
+    // ⑥ 职业筛选（三组多选）也只删不排
+    lib.filter.base = ["神攻"];
+    lib.refresh();
+    assert(snap(orderCardRaces(box)) === snap(ORDER_VISIBLE.slice(0, 20)),
+      "职业筛选后顺序变了：" + orderCardRaces(box).join(","));
+  } finally {
+    assets.setManifest(AVATAR_MANIFEST);
+  }
+});
+
+// ---------------------------------------------------------------- K. 属性/职业图标逐格核对（t3 ③ + t8 多图标）
+// 真实样本：6705 蛇心之缚·瑟柏娜（属性 21 神草；职业 [38,34]，基础 神盾、特殊「神通灵师」）。
+// 官方数据的显示名带「神」，Flash 帧标签是「通灵师」——t8 起按官方编号取帧，特殊与基础**各出一枚**。
+await check("K1 6705：属性 神草 + 特殊 通灵师（38→28）+ 基础 神盾三枚同时显示，文字一致", () => {
+  const pets = [{
+    race_id: 6705, base_race_id: 6705, name: "[灵初]蛇心之缚·瑟柏娜", element: 21, element_name: "神草",
+    element_known: true, base_job: "神盾", base_job_known: true, job_names: ["魔法神通灵师", "魔法神盾"],
+    job_display_names: ["神通灵师", "神盾"], job_codes: [38, 34],
+    job_groups: { 基础: ["神盾"], 特殊: ["通灵师"], 双职: [] },
+    special_jobs: [{ code: 38, name: "神通灵师" }], special_names: ["神通灵师"], dual_groups: [],
+    has_template5: true,
+  }];
+  const manifest = assets.parseManifest({
+    flash_native: { files: {
+      "attr/神草.png": { kind: "attr", name: "神草", frame: 21 },
+      "job/通灵师.png": { kind: "job", name: "通灵师", frame: 28 },
+      "job/神盾.png": { kind: "job", name: "神盾", frame: 24 },
+    } },
+    peticon: { files: { "6705": avatarEntry("peticon/6705.png", { race_id: 6705 }) },
+      index: { "6705": "peticon/6705.png" } },
+  }, { root: "assets/official/" });
+  assets.setManifest(manifest);
+  try {
+    const index = meta.buildIndex(pets);
+    const box = new StubElement("div");
+    box.append(grid.renderGrid(0, side.placeMain(side.emptySide(), 0, 6705),
+      { size: "large", names: { 6705: "[灵初]蛇心之缚·瑟柏娜" }, meta: index, onCell: () => {} }));
+    const iconsBox = box.querySelectorAll(".unit-icons")[0];
+    const nodes = iconsBox.querySelectorAll(".asset-icon");
+    const icons = nodes.map((n) => n.getAttribute("src") || "");
+    assert(snap(icons) === snap(["assets/official/attr/神草.png", "assets/official/job/通灵师.png",
+      "assets/official/job/神盾.png"]), "三枚图标的顺序/内容不对：" + icons.join("|"));
+    assert(nodes.every((n) => n.getAttribute("width") === "44"), "大格图标不是 44px");
+    const unit = box.querySelectorAll(".sim-unit")[0];
+    const title = String(unit.getAttribute("title") || "");
+    assert(title.includes("神草") && title.includes("神通灵师") && title.includes("神盾"),
+      "大格 title 缺属性名/特殊/基础职业：" + title);
+    // 库卡片副标题与图标同源：基础 + 特殊都在
+    assert(library.jobDisplayText(pets[0]) === "神通灵师、神盾",
+      "库卡片职业文字不对：" + library.jobDisplayText(pets[0]));
+  } finally {
+    assets.setManifest(AVATAR_MANIFEST);
+  }
+});
+
+// t14/t15：两个特殊职业（逗号写法）+ 基础职业 → 官方主剪是双职组合帧，基础职业独立
+await check("K2 7560：幻元师_通灵师（组合帧 48）+ 神平衡(23) 两枚，按官方主剪规则", () => {
+  const pets = [{
+    race_id: 7560, base_race_id: 7560, name: "[灵初]创始开初·昆吾", element: 23, element_name: "神火",
+    element_known: true, base_job: "神平衡", base_job_known: true,
+    job_names: ["物理幻元师", "物理神通灵师", "物理神平衡"], job_display_names: ["幻元师", "神通灵师", "神平衡"],
+    job_codes: [42, 28, 23], job_groups: { 基础: ["神平衡"], 特殊: ["通灵师", "幻元师"], 双职: ["幻元通灵"] },
+    special_jobs: [{ code: 42, name: "幻元师" }, { code: 28, name: "神通灵师" }],
+    special_names: ["幻元师", "神通灵师"], dual_groups: ["幻元通灵"], has_template5: true,
+  }];
+  const manifest = assets.parseManifest({
+    flash_native: { files: {
+      "attr/神火.png": { kind: "attr", name: "神火", frame: 23 },
+      "job/幻元师.png": { kind: "job", name: "幻元师", frame: 47 },
+      "job/通灵师.png": { kind: "job", name: "通灵师", frame: 28 },
+      "job/神平衡.png": { kind: "job", name: "神平衡", frame: 23 },
+      // 官方逗号写法主剪用的组合帧（279 帧标签语序：幻元师_通灵师）
+      "job/幻元师_通灵师.png": { kind: "job", name: "幻元师_通灵师", frame: 48 },
+    } },
+    peticon: { files: { "7560": avatarEntry("peticon/7560.png", { race_id: 7560 }) },
+      index: { "7560": "peticon/7560.png" } },
+  }, { root: "assets/official/" });
+  assets.setManifest(manifest);
+  try {
+    const index = meta.buildIndex(pets);
+    const box = new StubElement("div");
+    box.append(grid.renderGrid(0, side.placeMain(side.emptySide(), 0, 7560),
+      { size: "large", names: { 7560: "[灵初]创始开初·昆吾" }, meta: index, onCell: () => {} }));
+    const icons = box.querySelectorAll(".unit-icons")[0].querySelectorAll(".asset-icon")
+      .map((n) => n.getAttribute("src") || "");
+    assert(snap(icons) === snap(["assets/official/attr/神火.png", "assets/official/job/幻元师_通灵师.png",
+      "assets/official/job/神平衡.png"]),
+      "官方组合帧/基础职业/顺序不对：" + icons.join("|"));
+    assert(!icons.some((src) => src.endsWith("/job/幻元师.png") || src.endsWith("/job/通灵师.png")),
+      "组合模式下又拆出了成分：" + icons.join("|"));
+  } finally {
+    assets.setManifest(AVATAR_MANIFEST);
+  }
+});
+
+// t8：未知特殊职业只有文字，不拿基础或其他职业图标顶
+await check("K3 未知特殊职业：出文字徽标，基础职业照常出图，不冒充别的职业", async () => {
+  const pets = [{
+    race_id: 6600, base_race_id: 6600, name: "[灵初]未知职业样本", element: 22, element_name: "神水",
+    element_known: true, base_job: "神盾", base_job_known: true, job_names: ["魔法神盾", "未知职业 99"],
+    job_display_names: ["神盾", "未知职业 99"], job_codes: [99, 34],
+    job_groups: { 基础: ["神盾"], 特殊: [], 双职: [] },
+    special_jobs: [{ code: 99, name: "未知职业 99" }], special_names: ["未知职业 99"], dual_groups: [],
+    has_template5: true,
+  }];
+  const manifest = assets.parseManifest({
+    flash_native: { files: {
+      "attr/神水.png": { kind: "attr", name: "神水", frame: 22 },
+      "job/神盾.png": { kind: "job", name: "神盾", frame: 24 },
+    } },
+    peticon: { files: { "6600": avatarEntry("peticon/6600.png", { race_id: 6600 }) },
+      index: { "6600": "peticon/6600.png" } },
+  }, { root: "assets/official/" });
+  assets.setManifest(manifest);
+  try {
+    const index = meta.buildIndex(pets);
+    const box = new StubElement("div");
+    box.append(grid.renderGrid(0, side.placeMain(side.emptySide(), 0, 6600),
+      { size: "large", names: { 6600: "[灵初]未知职业样本" }, meta: index, onCell: () => {} }));
+    const nodes = box.querySelectorAll(".unit-icons")[0].querySelectorAll(".asset-icon");
+    assert(nodes.length === 3, "图标数量不对（属性 + 未知文字 + 基础）：" + nodes.length);
+    assert(nodes[1].tagName === "SPAN" && nodes[1].classList.contains("asset-job-unknown"),
+      "未知职业没有出文字徽标：" + nodes[1].tagName + "/" + nodes[1].className);
+    assert(/未知职业 99|职业 99/.test(nodes[1].getAttribute("title") || ""),
+      "未知职业文字没写清编号：" + nodes[1].getAttribute("title"));
+    assert(nodes[2].getAttribute("src") === "assets/official/job/神盾.png",
+      "基础职业图标没有照常显示：" + nodes[2].getAttribute("src"));
+  } finally {
+    assets.setManifest(AVATAR_MANIFEST);
+  }
+});
+
+// t8：精灵库与阵格用同一套多图标映射
+await check("K4 精灵库：同一只 6705 的卡片也出 属性 + 通灵师 + 神盾 三枚图标", async () => {
+  const pets = [{
+    race_id: 6705, base_race_id: 6705, name: "[灵初]蛇心之缚·瑟柏娜", element: 21, element_name: "神草",
+    element_known: true, base_job: "神盾", base_job_known: true,
+    job_names: ["魔法神通灵师", "魔法神盾"], job_display_names: ["神通灵师", "神盾"], job_codes: [38, 34],
+    job_groups: { 基础: ["神盾"], 特殊: ["通灵师"], 双职: [] },
+    special_jobs: [{ code: 38, name: "神通灵师" }], special_names: ["神通灵师"], dual_groups: [],
+    has_template5: true, form: null, forms: [],
+  }];
+  const manifest = assets.parseManifest({
+    flash_native: { files: {
+      "attr/神草.png": { kind: "attr", name: "神草", frame: 21 },
+      "job/通灵师.png": { kind: "job", name: "通灵师", frame: 28 },
+      "job/神盾.png": { kind: "job", name: "神盾", frame: 24 },
+    } },
+    peticon: { files: { "6705": avatarEntry("peticon/6705.png", { race_id: 6705 }) },
+      index: { "6705": "peticon/6705.png" } },
+  }, { root: "assets/official/" });
+  assets.setManifest(manifest);
+  try {
+    const box = new StubElement("div");
+    await library.createLibrary(box, { team: 0, catalog: { pets, groups: {} }, onPick: () => {}, onDropTarget: () => {} });
+    const metaBox = box.querySelectorAll(".item-meta")[0];
+    const srcs = metaBox.querySelectorAll(".asset-icon").map((n) => n.getAttribute("src") || "");
+    assert(snap(srcs) === snap(["assets/official/attr/神草.png", "assets/official/job/通灵师.png",
+      "assets/official/job/神盾.png"]), "库卡片图标与阵格不一致：" + srcs.join("|"));
+  } finally {
+    assets.setManifest(AVATAR_MANIFEST);
+  }
+});
+
 // ---------------------------------------------------------------- 汇总
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {
@@ -868,3 +1256,5 @@ for (const r of results) {
 }
 console.log("通过 " + (results.length - failed.length) + "/" + results.length);
 process.exit(failed.length ? 1 : 0);
+
+

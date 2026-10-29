@@ -51,3 +51,20 @@ export function fill(node, ...children) {
   node.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
   return node;
 }
+
+/**
+ * 让「本来就是鼠标可点」的 div/span 也能用键盘操作：`tabindex=0` + `role=button` + Enter/空格触发。
+ * 只**增加**键盘入口，原来的 onclick 语义、类名与 data-* 一个字都不改（设计 §8 键盘增强项）。
+ */
+export function keyActivate(onActivate, label) {
+  return {
+    tabindex: "0",
+    role: "button",
+    ...(label ? { "aria-label": label } : {}),
+    onkeydown: (e) => {
+      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+      e.preventDefault();
+      onActivate(e);
+    },
+  };
+}

@@ -1,0 +1,1055 @@
+{
+ "generated_by": "t17 final verification (ui-designer)",
+ "generated_at": "2026-10-28",
+ "asset_root": "web/assets/official",
+ "manifest_registered_count": 199,
+ "disk_file_count": 203,
+ "disk_total_bytes": 3599660,
+ "aggregate_sha256": "2931e8e1e2b4d367e4169f1a8a2eb8e06637f7fbc723db8e2019d58a30c3b0b8",
+ "checks": {
+  "manifest_paths_missing_on_disk": [],
+  "disk_orphans_not_in_manifest": [
+   "README.md",
+   "flash_native_icons.json",
+   "manifest.json",
+   "peticon/README.md"
+  ],
+  "h5_named_files": [],
+  "old_common_icon_named_files": [],
+  "petmark_files": [],
+  "sha256_mismatches_vs_manifest": []
+ },
+ "key_file_sha256": {
+  "web/js/assets.js": "1c5f226bfeac77c85543ebbb4feb2d4059eb8a95b4f4dc32d6c8eebcbd47806f",
+  "web/js/assets.selftest.mjs": "e8779916d1c9b39ee5e41f3ed6e3395d4bfd067e4626bbe5df69b6322eddb6bd",
+  "web/app.css": "ee7f1ba5e38d6a1bd9d82354fc64e4565b491217aa52f41e4e72d7496f945e74",
+  "web/index.html": "42a770dbae5216aa4a08a8617365b322c70bf3e566a4d1dab2d229a34bde6fe4",
+  "web/js/main.js": "915d2d1d8619fa1f5548f4f574f017e4978a2d05b33680a21a092b43d854c63f",
+  "web/js/replay.js": "39118b4622ef8ce6b9ac61b8713bd79edd10610e55631eb320ecb02bb2befb06",
+  "web/js/board.js": "eda79dd53bc01c0ef44eb18472493d00d7c0e0afad57cbb173c5d1563de6f80c",
+  "web/js/sim/grid.js": "34c7cb538e39fa811818844969329ab91b111d97b32af99ab333dc8961c7f692",
+  "web/js/sim/library.js": "904133054c7b587a37101aa28635fc5e3ffd751d23f549a687dbf8b59a896d37",
+  "web/js/util.js": "7c4c6cbc87c30e2408315a3201788b159ae3f4f5ae65ee42f27e88024c1ffc15",
+  "aoqi_sim/webserver.py": "6c08c8c7e87fdd1fa0508b53a23f71a221d4ad6eec0faf383e05fa27a0c1b971",
+  "docs/superpowers/specs/2026-10-28-前端视觉与官方资源-design.md": "c89d8ae472d5b4462e1a2d30f34946c9c4ff156741b77f38d58c6e3c35b3fe1f",
+  "docs/research/2026-10-28-前端视觉改造-交付说明.md": "681ff3d80cd4c766d7bdb1db367dc8a0fe290fe655acd1157effc092d1093e1e",
+  "docs/research/2026-10-28-前端视觉改造验收.md": "6cf8ef93487fcf9e33437d032ee41a27c8151603219116dedb87a3f6a3b9cb2a"
+ },
+ "files": [
+  {
+   "rel": "README.md",
+   "bytes": 3429,
+   "sha256": "1f560c3d8c3daf1b04c5bfd9c7e1575c7d195404e0761d93b9de1de1de1b0a26"
+  },
+  {
+   "rel": "flash_native_icons.json",
+   "bytes": 27580,
+   "sha256": "cfa367026b3d82784f03bc583e785df96c5aa70b6e819cff6f2ac02988ad991b"
+  },
+  {
+   "rel": "manifest.json",
+   "bytes": 778286,
+   "sha256": "3c576e92b24b506e2073b4aec92953dc94ec3ff909e17d07d53da2d9061fd88c"
+  },
+  {
+   "rel": "attr/神光.png",
+   "bytes": 2524,
+   "sha256": "b6b504dbe9c2275aaac1e7a4841e7607f834f8905ce65c17199ecdcecc39db23"
+  },
+  {
+   "rel": "attr/神幻.png",
+   "bytes": 2455,
+   "sha256": "d963fd58918b38707999afa03468c8dfa586a15f51ff8f128c92ff6bee2d76ca"
+  },
+  {
+   "rel": "attr/神无极.png",
+   "bytes": 2747,
+   "sha256": "c534873bd051c836e5a82600747d982818e5f04665e384ee73770fbe43131afd"
+  },
+  {
+   "rel": "attr/神暗.png",
+   "bytes": 2602,
+   "sha256": "e4072f258b2f10436140b16ac6329fbc2faa45ae63a63985d8a315f24f626248"
+  },
+  {
+   "rel": "attr/神水.png",
+   "bytes": 2378,
+   "sha256": "096a764af8e33726d629a4371b7159fd930d09878db54193682211bbb10703e9"
+  },
+  {
+   "rel": "attr/神火.png",
+   "bytes": 2436,
+   "sha256": "bd29d0e1efeffc2f78e5b4b04d502d3d85d5afdff9937555baf0e14c80b34ac7"
+  },
+  {
+   "rel": "attr/神灵.png",
+   "bytes": 2878,
+   "sha256": "6f567cb3fad7b7a33ea860287e61eb29d59f44ffa407edc4cabe36eaa9e70be2"
+  },
+  {
+   "rel": "attr/神草.png",
+   "bytes": 2930,
+   "sha256": "c238ae67181b99befb4ffd5145f1649e07b5457ad933dcb4d89614268db7b5db"
+  },
+  {
+   "rel": "job/元素师.png",
+   "bytes": 4113,
+   "sha256": "2ed1ab1e19eb75bbde85fc84b9376e3d7787836cf08f4d88d387ee4c7fa38108"
+  },
+  {
+   "rel": "job/利爪.png",
+   "bytes": 1807,
+   "sha256": "d2b76afe919580e028bcb947c7aced14095d7d1cd1dc2d022ed2369f1c9401ac"
+  },
+  {
+   "rel": "job/召唤师.png",
+   "bytes": 2458,
+   "sha256": "6d0e740e77d7de2fa0b31177d8f6173b94635fad63df98143c277f4886c1b24a"
+  },
+  {
+   "rel": "job/天觉者.png",
+   "bytes": 3374,
+   "sha256": "210fc5d48678f01d980cbe837bf57c74259cc24e719eaaaec7d60944f0be81b4"
+  },
+  {
+   "rel": "job/射击.png",
+   "bytes": 1832,
+   "sha256": "dc91f9bbb9f74d64796695bf4e48ed00a09df2e246a24724cc0ea2f9c883c51c"
+  },
+  {
+   "rel": "job/巨人.png",
+   "bytes": 1827,
+   "sha256": "239f0f3c94e241f0defa0159a50210658492349f76b7251096786d74442002c3"
+  },
+  {
+   "rel": "job/平衡.png",
+   "bytes": 1704,
+   "sha256": "467952153ac6af332c74794a5e5b00494a15aeed4160c8fbcc9f41abfd829a2f"
+  },
+  {
+   "rel": "job/幻元师.png",
+   "bytes": 3697,
+   "sha256": "f13b3c3aaad958572ab5a1110033608899c09aad3404ad2602656441aa606c9e"
+  },
+  {
+   "rel": "job/治疗.png",
+   "bytes": 1956,
+   "sha256": "21332f323ca8142bd08ad6ea3002676856090ab4dd9a1c1973cc46561d8b7208"
+  },
+  {
+   "rel": "job/神召唤师.png",
+   "bytes": 4482,
+   "sha256": "2138e723a8cdd5a9201ea973902618bc6632ff5c6ce34c6af9f78b1b26457e56"
+  },
+  {
+   "rel": "job/神召唤师_元素师.png",
+   "bytes": 3981,
+   "sha256": "77f4c30670e8e87d22c98340686d6d67f0eedf9722ffd41e91bd98834e003e53"
+  },
+  {
+   "rel": "job/神巨人.png",
+   "bytes": 3825,
+   "sha256": "ca4bd33b29af7f6de38523997f343c3bd56c0f868a0da579b1d1de86cfe4cc8a"
+  },
+  {
+   "rel": "job/神平衡.png",
+   "bytes": 3361,
+   "sha256": "4f07c8ac74d8ff926444c91396e8581b17b670cced96bceedc2ae1cced13821b"
+  },
+  {
+   "rel": "job/神攻.png",
+   "bytes": 3368,
+   "sha256": "478e0c3ee9688086f4a574c4bf004711ea107d44655e99e8ad071db2121f5a60"
+  },
+  {
+   "rel": "job/神盾.png",
+   "bytes": 3837,
+   "sha256": "66810147f932e9e5dcafe8872cb3581654dec29f0eb7015515971ad2758e3049"
+  },
+  {
+   "rel": "job/神英雄.png",
+   "bytes": 4447,
+   "sha256": "e54792b0074e888262af2b2bec6e81aee4acdd0dc3821f7da18f9d4b810ca0d4"
+  },
+  {
+   "rel": "job/神速.png",
+   "bytes": 3696,
+   "sha256": "b58eedae9373295004e740dacc608a694205298ccfc42ebb7aec788e26a43a94"
+  },
+  {
+   "rel": "job/肉盾.png",
+   "bytes": 1888,
+   "sha256": "90fc71410bd0974aeabfa298eb564a7f90bd875445e01c84b0b40b76ca4b3dc7"
+  },
+  {
+   "rel": "job/英雄.png",
+   "bytes": 2184,
+   "sha256": "57bb39bda561363e8ceb44c8d2118b64dde77b550dcf102092a6cb03ef808a06"
+  },
+  {
+   "rel": "job/赋能师.png",
+   "bytes": 4136,
+   "sha256": "e109c9140b50d8fba5035f744577cd01605fd61348c617dad0f3973637296daf"
+  },
+  {
+   "rel": "job/赋能师_神召唤师.png",
+   "bytes": 4342,
+   "sha256": "797d20ad89adc377fb69abe9b30d52c03955d32a47e2c80a74aa8e010911af7b"
+  },
+  {
+   "rel": "job/赋能师_通灵师.png",
+   "bytes": 4240,
+   "sha256": "857e30c979eeefe70a300a63b1f9e5a489893c1f736aa2c28ab4760bfdb6cdbb"
+  },
+  {
+   "rel": "job/超级英雄.png",
+   "bytes": 3633,
+   "sha256": "77eca8247827204aeb82eec06f3c286b57ae3f3887bf58cba4fec14970124cac"
+  },
+  {
+   "rel": "job/超级英雄_元素师.png",
+   "bytes": 3910,
+   "sha256": "2434e411b62ec23a4fbdfd9218d55326149e116b01f85f0287719cf8998dadd3"
+  },
+  {
+   "rel": "job/超级英雄_神召唤师.png",
+   "bytes": 3713,
+   "sha256": "6811f69e6a9b7ca38fa1aa813ee9f89ae7ab69ff29614f5a821921876f738399"
+  },
+  {
+   "rel": "job/通灵师.png",
+   "bytes": 3590,
+   "sha256": "4c2c13ddb708a63f56d6d8810aa81ab8049cb1d63168465f4861577bbf6a0d5d"
+  },
+  {
+   "rel": "job/通灵师_元素师.png",
+   "bytes": 3724,
+   "sha256": "fb6c7c20015018a35465ccd30d68befe1b53bfe1dc59026650dd864c708376a1"
+  },
+  {
+   "rel": "job/通灵师_幻元师.png",
+   "bytes": 4023,
+   "sha256": "89bc95947d4f99357599ba8bfd13f10f15a66552ef27f35d0825da4e6bc93ec4"
+  },
+  {
+   "rel": "job/魔法.png",
+   "bytes": 2037,
+   "sha256": "e2942fee71a0a5eca1d8648db6f567aa521bbb23a82f77b7226516b48652fa05"
+  },
+  {
+   "rel": "job/龙骑.png",
+   "bytes": 2134,
+   "sha256": "0d248c117ad8d91d1da72881c397a8ea73ae8b7f212cfbaec78e4df2ec9df583"
+  },
+  {
+   "rel": "peticon/5220.jpg",
+   "bytes": 11832,
+   "sha256": "e980d7dddfad973d493b5c69985e91d9bd5aab56e27c878d6b7dd92b82ad3df1"
+  },
+  {
+   "rel": "peticon/5230.jpg",
+   "bytes": 11832,
+   "sha256": "e980d7dddfad973d493b5c69985e91d9bd5aab56e27c878d6b7dd92b82ad3df1"
+  },
+  {
+   "rel": "peticon/5248.jpg",
+   "bytes": 6063,
+   "sha256": "f82202832f4bc95e56c5457e7e975ca2d7bfe986bea6987add6d84d90a953f56"
+  },
+  {
+   "rel": "peticon/5262.jpg",
+   "bytes": 9606,
+   "sha256": "e03568f2805ad00d66ba9cd912b860c4da2bc7937cbc1f8459699e106613ba63"
+  },
+  {
+   "rel": "peticon/5263.jpg",
+   "bytes": 44038,
+   "sha256": "850631afa933bd367c64c4cf0562d8017e6b07452c7328e1d238897c3c932043"
+  },
+  {
+   "rel": "peticon/5273.jpg",
+   "bytes": 14453,
+   "sha256": "9739d9c3259d4aaca765804f967b183a513e8f118fae45d589c56006e556ad3a"
+  },
+  {
+   "rel": "peticon/5277.jpg",
+   "bytes": 6766,
+   "sha256": "fe0aac7611ac1f953b4edf1192ac4e33aae90b6e80cbdbe38a9923d9555322a4"
+  },
+  {
+   "rel": "peticon/5281.jpg",
+   "bytes": 14453,
+   "sha256": "9739d9c3259d4aaca765804f967b183a513e8f118fae45d589c56006e556ad3a"
+  },
+  {
+   "rel": "peticon/5285.jpg",
+   "bytes": 9606,
+   "sha256": "e03568f2805ad00d66ba9cd912b860c4da2bc7937cbc1f8459699e106613ba63"
+  },
+  {
+   "rel": "peticon/5286.jpg",
+   "bytes": 44038,
+   "sha256": "850631afa933bd367c64c4cf0562d8017e6b07452c7328e1d238897c3c932043"
+  },
+  {
+   "rel": "peticon/5298.jpg",
+   "bytes": 45938,
+   "sha256": "a14ff4595b9fff2f88262923e085eadc31a04bf4afac691c7a72ff7a19286352"
+  },
+  {
+   "rel": "peticon/5308.jpg",
+   "bytes": 7494,
+   "sha256": "f3c91fec700f53d0e18fc4fb6e1347ac10382ae1684be234b580309739c269f2"
+  },
+  {
+   "rel": "peticon/5329.jpg",
+   "bytes": 48198,
+   "sha256": "4ddeba9ff98842d8a12b4f93017b5b6256f4e7d9d5056d2d05dc486fb1072cfb"
+  },
+  {
+   "rel": "peticon/5351.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/5356.jpg",
+   "bytes": 7454,
+   "sha256": "288426e08c23f114fea33d0ba74e4642b26f3f28b013594b13792195af86730d"
+  },
+  {
+   "rel": "peticon/5366.jpg",
+   "bytes": 6398,
+   "sha256": "64467b6eef6994f489d83f81202040447f2b4b39db1e67657d6d6cd7947a468d"
+  },
+  {
+   "rel": "peticon/5373.jpg",
+   "bytes": 9057,
+   "sha256": "521effde02d46c624e652885167eebf33d55961f7762a5f6e9d53fc1aa7d9170"
+  },
+  {
+   "rel": "peticon/5375.jpg",
+   "bytes": 22266,
+   "sha256": "8ecb756695bf85cbe0209ff03fa6d0b5f3d9e91a9ecbb9299733eef5c652f6a9"
+  },
+  {
+   "rel": "peticon/5381.jpg",
+   "bytes": 9057,
+   "sha256": "521effde02d46c624e652885167eebf33d55961f7762a5f6e9d53fc1aa7d9170"
+  },
+  {
+   "rel": "peticon/5383.jpg",
+   "bytes": 22266,
+   "sha256": "8ecb756695bf85cbe0209ff03fa6d0b5f3d9e91a9ecbb9299733eef5c652f6a9"
+  },
+  {
+   "rel": "peticon/5390.jpg",
+   "bytes": 9606,
+   "sha256": "e03568f2805ad00d66ba9cd912b860c4da2bc7937cbc1f8459699e106613ba63"
+  },
+  {
+   "rel": "peticon/5391.jpg",
+   "bytes": 44038,
+   "sha256": "850631afa933bd367c64c4cf0562d8017e6b07452c7328e1d238897c3c932043"
+  },
+  {
+   "rel": "peticon/5407.jpg",
+   "bytes": 6434,
+   "sha256": "a2d3a4effba6440ca002ef6fac29831b6cae54422241c44c5a2a5f861cdccd92"
+  },
+  {
+   "rel": "peticon/5409.jpg",
+   "bytes": 44737,
+   "sha256": "f1560442d1ac9b59b1ec22aebc6a83a1a6448fd9b45d9f3cb4d9b1246fee793d"
+  },
+  {
+   "rel": "peticon/5411.jpg",
+   "bytes": 47558,
+   "sha256": "8bf606b1f0421df128ccf96a8799256a32a83bccd2360fc71a09558d1fe7aa86"
+  },
+  {
+   "rel": "peticon/5420.jpg",
+   "bytes": 7708,
+   "sha256": "3e93eeae3380be528fe5086680656a32c597fcb1b191e59bb849e218fff3b0ff"
+  },
+  {
+   "rel": "peticon/5421.jpg",
+   "bytes": 7708,
+   "sha256": "3e93eeae3380be528fe5086680656a32c597fcb1b191e59bb849e218fff3b0ff"
+  },
+  {
+   "rel": "peticon/5422.jpg",
+   "bytes": 7586,
+   "sha256": "79884a2bdd807b09af68d110bf5ea6e57ec86b59fbdf86a0516e841d6046bcf0"
+  },
+  {
+   "rel": "peticon/5423.jpg",
+   "bytes": 7586,
+   "sha256": "79884a2bdd807b09af68d110bf5ea6e57ec86b59fbdf86a0516e841d6046bcf0"
+  },
+  {
+   "rel": "peticon/5428.jpg",
+   "bytes": 36878,
+   "sha256": "86de7822f583a99d5d99e023baf339b071b195b8ac92f5beb8e475b175db479b"
+  },
+  {
+   "rel": "peticon/5429.jpg",
+   "bytes": 36878,
+   "sha256": "86de7822f583a99d5d99e023baf339b071b195b8ac92f5beb8e475b175db479b"
+  },
+  {
+   "rel": "peticon/5432.jpg",
+   "bytes": 7454,
+   "sha256": "288426e08c23f114fea33d0ba74e4642b26f3f28b013594b13792195af86730d"
+  },
+  {
+   "rel": "peticon/5436.jpg",
+   "bytes": 7454,
+   "sha256": "288426e08c23f114fea33d0ba74e4642b26f3f28b013594b13792195af86730d"
+  },
+  {
+   "rel": "peticon/5452.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/5457.jpg",
+   "bytes": 39692,
+   "sha256": "9d349f8fcf16f435a60d1eec3c439876756bcf9e78632ab72366060f8179e439"
+  },
+  {
+   "rel": "peticon/5462.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5487.jpg",
+   "bytes": 15642,
+   "sha256": "b5d3b148e4ebc41ef04e694ae78c08ad8074b965fbafea298db2f988ac21d08d"
+  },
+  {
+   "rel": "peticon/5491.jpg",
+   "bytes": 27460,
+   "sha256": "70cde89ff54f17297d673e79060b673e0fdcabf29132fe32592880b59c1f6fbe"
+  },
+  {
+   "rel": "peticon/5495.jpg",
+   "bytes": 15642,
+   "sha256": "b5d3b148e4ebc41ef04e694ae78c08ad8074b965fbafea298db2f988ac21d08d"
+  },
+  {
+   "rel": "peticon/5499.jpg",
+   "bytes": 27460,
+   "sha256": "70cde89ff54f17297d673e79060b673e0fdcabf29132fe32592880b59c1f6fbe"
+  },
+  {
+   "rel": "peticon/5506.jpg",
+   "bytes": 5151,
+   "sha256": "25afacf95425d58d78a0582f8c74751724f3ab867eebb999dd5fb85a9cbab2d2"
+  },
+  {
+   "rel": "peticon/5523.jpg",
+   "bytes": 2443,
+   "sha256": "365fc74414e8bcc211ee56801490815c0ac0d2b4f19ae1dd70533c5538c411fc"
+  },
+  {
+   "rel": "peticon/5567.jpg",
+   "bytes": 6691,
+   "sha256": "5e864347315d0d834cd05352ac8b9a9e11c0e8d23de879750cffc0e59423030f"
+  },
+  {
+   "rel": "peticon/5625.jpg",
+   "bytes": 12245,
+   "sha256": "848506f0bcd19dbf5b6547715e198d0aa835a26880e33f8a0aec52d688262f55"
+  },
+  {
+   "rel": "peticon/5629.jpg",
+   "bytes": 14308,
+   "sha256": "24657827f149cc37791e18ca47e4454fadfaf33ac2b649b150019b1f28f90bb8"
+  },
+  {
+   "rel": "peticon/5639.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5642.jpg",
+   "bytes": 18821,
+   "sha256": "0671f565e4cfa904d2389eef5e4c0935e0ed3b32a02f8dd6c9591e858ffb964d"
+  },
+  {
+   "rel": "peticon/5660.jpg",
+   "bytes": 29118,
+   "sha256": "c51714e4a0743d9975fea571ddace200b47bacb6d2064400cee2f976a638a77d"
+  },
+  {
+   "rel": "peticon/5666.jpg",
+   "bytes": 46515,
+   "sha256": "5bfa8b8a90683d4cd72a4c2e79cdd6d37bd8454ecde25ff426ca510ce55ac047"
+  },
+  {
+   "rel": "peticon/5667.jpg",
+   "bytes": 46515,
+   "sha256": "5bfa8b8a90683d4cd72a4c2e79cdd6d37bd8454ecde25ff426ca510ce55ac047"
+  },
+  {
+   "rel": "peticon/5668.jpg",
+   "bytes": 47571,
+   "sha256": "f61bd212df138c4acade4d080e4a5aae18019c5dfd7c3218b3012063ecc7afb8"
+  },
+  {
+   "rel": "peticon/5677.jpg",
+   "bytes": 46354,
+   "sha256": "ad4c9ae9278a3b6437c7afbf5732b9043ba82e259ebc0eefa99d93f79c6f0e18"
+  },
+  {
+   "rel": "peticon/5682.jpg",
+   "bytes": 5028,
+   "sha256": "f76d309b2eb7cafb86410ecca24f815a973f40a34e11fded46c28cf9ba66a332"
+  },
+  {
+   "rel": "peticon/5703.jpg",
+   "bytes": 37276,
+   "sha256": "3cb3bc1f083ce74d50696fa590ba014362862090924c51cef698654df969b641"
+  },
+  {
+   "rel": "peticon/5715.jpg",
+   "bytes": 37276,
+   "sha256": "3cb3bc1f083ce74d50696fa590ba014362862090924c51cef698654df969b641"
+  },
+  {
+   "rel": "peticon/5734.jpg",
+   "bytes": 8106,
+   "sha256": "609075ec728823c6643d411c9baf37f90314c225a059429d75773c324eecc162"
+  },
+  {
+   "rel": "peticon/5735.jpg",
+   "bytes": 8106,
+   "sha256": "609075ec728823c6643d411c9baf37f90314c225a059429d75773c324eecc162"
+  },
+  {
+   "rel": "peticon/5736.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5737.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5738.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5739.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5740.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5741.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5742.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/5743.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/5759.jpg",
+   "bytes": 45983,
+   "sha256": "c18a6a8eddbbbbea79d60bf54f079b8cb0765213cb7e28ed9e5c94ab3ba5ea18"
+  },
+  {
+   "rel": "peticon/5785.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5787.jpg",
+   "bytes": 13519,
+   "sha256": "ad7cbdfa5da5b53a1aaa74a6f87790cca8b53129a560e2a77f51be51fdb7ba98"
+  },
+  {
+   "rel": "peticon/5790.jpg",
+   "bytes": 3937,
+   "sha256": "af218b0672d3f5bae83e427828f867369830fed34bdbfe20e1ad9f8c32d4753d"
+  },
+  {
+   "rel": "peticon/5791.jpg",
+   "bytes": 42139,
+   "sha256": "75b5c4bd52d4ad64cac985ecf9751dbb692f9128dc156db16fa38d4ea39b136b"
+  },
+  {
+   "rel": "peticon/5815.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/5817.jpg",
+   "bytes": 21172,
+   "sha256": "9de8a3283324d88bd01346ed454a811608af93c165780ae2d0eb647f67138fd1"
+  },
+  {
+   "rel": "peticon/5829.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/5831.jpg",
+   "bytes": 21172,
+   "sha256": "9de8a3283324d88bd01346ed454a811608af93c165780ae2d0eb647f67138fd1"
+  },
+  {
+   "rel": "peticon/5840.jpg",
+   "bytes": 3328,
+   "sha256": "4ce59e2fd07327ab5ede932b296c1640b6e6136f404a47e54caef3e617a10f21"
+  },
+  {
+   "rel": "peticon/5841.jpg",
+   "bytes": 44637,
+   "sha256": "95d6f213d6336185ceca19f34e9f8035ffae3ef1430aa99f5ebe7922c80ae432"
+  },
+  {
+   "rel": "peticon/5850.jpg",
+   "bytes": 26022,
+   "sha256": "d7455361d1350d11bddc5a1849ed550d40e2daa5950e6545298271bf297fd5d0"
+  },
+  {
+   "rel": "peticon/5852.jpg",
+   "bytes": 33501,
+   "sha256": "2142d4b5a545c00811d86a0600f3aa1a80200d9561868c2d0668a54fb3c3acb5"
+  },
+  {
+   "rel": "peticon/5853.jpg",
+   "bytes": 45035,
+   "sha256": "1d4862d319864fb83301d97e3dbc940a6baba82a6764ae10a040fd041fb55624"
+  },
+  {
+   "rel": "peticon/5889.jpg",
+   "bytes": 10604,
+   "sha256": "82b5e40e30e432ff8231597bf82ab4f732c1b50cd84296fe130118988966c6d0"
+  },
+  {
+   "rel": "peticon/5893.jpg",
+   "bytes": 40171,
+   "sha256": "4fe2268fc606aa3a2c201d802291e36a3d33790299f2162712f424fd9efc80ac"
+  },
+  {
+   "rel": "peticon/5897.jpg",
+   "bytes": 10604,
+   "sha256": "82b5e40e30e432ff8231597bf82ab4f732c1b50cd84296fe130118988966c6d0"
+  },
+  {
+   "rel": "peticon/5901.jpg",
+   "bytes": 40171,
+   "sha256": "4fe2268fc606aa3a2c201d802291e36a3d33790299f2162712f424fd9efc80ac"
+  },
+  {
+   "rel": "peticon/5908.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5909.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5910.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5911.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5912.jpg",
+   "bytes": 4664,
+   "sha256": "788c130e7e79da5621f76cb68ffcb2da66d88379e54a00e87122ad0b3e1f8faf"
+  },
+  {
+   "rel": "peticon/5913.jpg",
+   "bytes": 4664,
+   "sha256": "788c130e7e79da5621f76cb68ffcb2da66d88379e54a00e87122ad0b3e1f8faf"
+  },
+  {
+   "rel": "peticon/5946.jpg",
+   "bytes": 35867,
+   "sha256": "9b387a1aafb2ab0a0bc05bf18f01c26e5bf28d8461a3b7d830e784f50d448e7c"
+  },
+  {
+   "rel": "peticon/5948.jpg",
+   "bytes": 23666,
+   "sha256": "b07fae8aa092991496cb244ec66420b0739fd28335d575413015b4eb663ba198"
+  },
+  {
+   "rel": "peticon/5954.jpg",
+   "bytes": 35867,
+   "sha256": "9b387a1aafb2ab0a0bc05bf18f01c26e5bf28d8461a3b7d830e784f50d448e7c"
+  },
+  {
+   "rel": "peticon/5956.jpg",
+   "bytes": 23666,
+   "sha256": "b07fae8aa092991496cb244ec66420b0739fd28335d575413015b4eb663ba198"
+  },
+  {
+   "rel": "peticon/5963.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/5965.jpg",
+   "bytes": 30921,
+   "sha256": "f4ff7bca2541dbd5739954fab101c491bb9964ae7d78051bbe480d44d55ef7be"
+  },
+  {
+   "rel": "peticon/6003.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/6035.jpg",
+   "bytes": 9407,
+   "sha256": "73cd234f33c8c8f62a3a68b18d1432f66d4d526d4beabffb5249221a5cb472f2"
+  },
+  {
+   "rel": "peticon/6037.jpg",
+   "bytes": 9407,
+   "sha256": "73cd234f33c8c8f62a3a68b18d1432f66d4d526d4beabffb5249221a5cb472f2"
+  },
+  {
+   "rel": "peticon/6039.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/6043.jpg",
+   "bytes": 4695,
+   "sha256": "f8f569011eeaadace0778be1d49475f931a2677b6ba3cb8a7188104e91936c10"
+  },
+  {
+   "rel": "peticon/6229.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/6230.jpg",
+   "bytes": 9606,
+   "sha256": "e03568f2805ad00d66ba9cd912b860c4da2bc7937cbc1f8459699e106613ba63"
+  },
+  {
+   "rel": "peticon/6232.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/6233.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/6242.jpg",
+   "bytes": 23601,
+   "sha256": "f9d06fa212982dccd59d3ce5063bcf69e3a09a598980f704b6c5ec05387944e1"
+  },
+  {
+   "rel": "peticon/6246.jpg",
+   "bytes": 3500,
+   "sha256": "0091a92533657d40e16c0836c10c2c0b4a221b71b4b385a1f93901734d86d79c"
+  },
+  {
+   "rel": "peticon/6254.jpg",
+   "bytes": 3500,
+   "sha256": "0091a92533657d40e16c0836c10c2c0b4a221b71b4b385a1f93901734d86d79c"
+  },
+  {
+   "rel": "peticon/6275.jpg",
+   "bytes": 5704,
+   "sha256": "b3000bc55fd92668bcf45611a675f0636fb7b247f1750530385f6bd7cb8806f5"
+  },
+  {
+   "rel": "peticon/6276.jpg",
+   "bytes": 15874,
+   "sha256": "484ae04b5a2ab8105f08f430f24f21c5bb6a70d99e00893aeac52316cfae50cb"
+  },
+  {
+   "rel": "peticon/6279.jpg",
+   "bytes": 47310,
+   "sha256": "13dcfd8beac4bdd9bfe67d6bd47903203332b206fd42d3a582a9fe046e80bc47"
+  },
+  {
+   "rel": "peticon/6283.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "rel": "peticon/6297.jpg",
+   "bytes": 29038,
+   "sha256": "2962b3f7d1540cf308935e21edee80d6f7c5f08b07ae5f0dde281d98851ba9a1"
+  },
+  {
+   "rel": "peticon/6301.jpg",
+   "bytes": 35695,
+   "sha256": "027e9c95d9d7728e53b8ad0e9e721fcfcd8935a6d9cfcafc285e6940015b27fa"
+  },
+  {
+   "rel": "peticon/6314.jpg",
+   "bytes": 48985,
+   "sha256": "c8c779604bbbc3907eac0812ef25395d5d0f99d0025a62596a8f52b8251a1e9d"
+  },
+  {
+   "rel": "peticon/6322.jpg",
+   "bytes": 4192,
+   "sha256": "840dd58b3c3372339263dc64d4dde156d4e8f7d3ed49ffa26984653a08c69e3f"
+  },
+  {
+   "rel": "peticon/6326.jpg",
+   "bytes": 40480,
+   "sha256": "9c551922dab5a02ae194d7503c4b68ec449425c4844c1814713ca6b81b425f3f"
+  },
+  {
+   "rel": "peticon/6332.jpg",
+   "bytes": 4192,
+   "sha256": "840dd58b3c3372339263dc64d4dde156d4e8f7d3ed49ffa26984653a08c69e3f"
+  },
+  {
+   "rel": "peticon/6336.jpg",
+   "bytes": 40480,
+   "sha256": "9c551922dab5a02ae194d7503c4b68ec449425c4844c1814713ca6b81b425f3f"
+  },
+  {
+   "rel": "peticon/6346.jpg",
+   "bytes": 40480,
+   "sha256": "9c551922dab5a02ae194d7503c4b68ec449425c4844c1814713ca6b81b425f3f"
+  },
+  {
+   "rel": "peticon/6352.jpg",
+   "bytes": 4192,
+   "sha256": "840dd58b3c3372339263dc64d4dde156d4e8f7d3ed49ffa26984653a08c69e3f"
+  },
+  {
+   "rel": "peticon/6356.jpg",
+   "bytes": 40480,
+   "sha256": "9c551922dab5a02ae194d7503c4b68ec449425c4844c1814713ca6b81b425f3f"
+  },
+  {
+   "rel": "peticon/6364.jpg",
+   "bytes": 46428,
+   "sha256": "17cc70923c3244c18f2bdf4d4f808d24228a8b39c6e02bd192a87bfe107fc444"
+  },
+  {
+   "rel": "peticon/6436.jpg",
+   "bytes": 3047,
+   "sha256": "91e9b151ac6166f8573d97c89fb859f54508c4b7ee71baef682fde41e7b3e862"
+  },
+  {
+   "rel": "peticon/6437.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/6440.jpg",
+   "bytes": 43559,
+   "sha256": "c1753994b95242283f16cc918113cb38fb605f4b796186417248c863b41088b4"
+  },
+  {
+   "rel": "peticon/6443.jpg",
+   "bytes": 3047,
+   "sha256": "91e9b151ac6166f8573d97c89fb859f54508c4b7ee71baef682fde41e7b3e862"
+  },
+  {
+   "rel": "peticon/6444.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/6447.jpg",
+   "bytes": 43559,
+   "sha256": "c1753994b95242283f16cc918113cb38fb605f4b796186417248c863b41088b4"
+  },
+  {
+   "rel": "peticon/6534.jpg",
+   "bytes": 7586,
+   "sha256": "79884a2bdd807b09af68d110bf5ea6e57ec86b59fbdf86a0516e841d6046bcf0"
+  },
+  {
+   "rel": "peticon/6539.jpg",
+   "bytes": 7586,
+   "sha256": "79884a2bdd807b09af68d110bf5ea6e57ec86b59fbdf86a0516e841d6046bcf0"
+  },
+  {
+   "rel": "peticon/6693.jpg",
+   "bytes": 44315,
+   "sha256": "397f7d8e2db600f680bfabf637c1bfff4f0e7c4528bcaf9ef7e16f3666c7fc4c"
+  },
+  {
+   "rel": "peticon/6848.jpg",
+   "bytes": 6434,
+   "sha256": "a2d3a4effba6440ca002ef6fac29831b6cae54422241c44c5a2a5f861cdccd92"
+  },
+  {
+   "rel": "peticon/6986.jpg",
+   "bytes": 6591,
+   "sha256": "efaf91c165b8ebde693efd4fe1381556da9fb6c9bbf3bd3d011d921a1857f340"
+  },
+  {
+   "rel": "peticon/7181.jpg",
+   "bytes": 48671,
+   "sha256": "88e82f82629811ef52bffa59d738e9b1af120209e20cd28c76d17ab10456a9f8"
+  },
+  {
+   "rel": "peticon/7184.jpg",
+   "bytes": 48671,
+   "sha256": "88e82f82629811ef52bffa59d738e9b1af120209e20cd28c76d17ab10456a9f8"
+  },
+  {
+   "rel": "peticon/7276.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/7284.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "rel": "peticon/README.md",
+   "bytes": 1995,
+   "sha256": "f01188b0fc1ce5f0f26c1c17ed7c47a54d108586584e00f14bf52491d8fa8e04"
+  },
+  {
+   "rel": "ui/v3/X.png",
+   "bytes": 867,
+   "sha256": "95ac5a707db71a3f4942f28a1a3e7f52e9cba27335e8f44bed9c49bf624a2953"
+  },
+  {
+   "rel": "ui/v3/bg.png",
+   "bytes": 89891,
+   "sha256": "f053bf0e7ff9e08107e97ced50796920efdaaaba7fb518ea5888a37eaad808ef"
+  },
+  {
+   "rel": "ui/v3/原色75x75头像框.png",
+   "bytes": 4015,
+   "sha256": "5cea23d59d02605037300cf0feb0e9cbd5796954de213b1dbadaa4bffb6600f8"
+  },
+  {
+   "rel": "ui/v3/原色框.png",
+   "bytes": 4991,
+   "sha256": "56cdb3b773047d9c2eaf75fb92f44b9de4b5a5b2d4f61590934b2220fef5a3f4"
+  },
+  {
+   "rel": "ui/v3/品质深蓝.png",
+   "bytes": 1727,
+   "sha256": "5f388e495778bf9b96846b52fac6d2338fa705f3cb251a08e9b403d7c69d3ed1"
+  },
+  {
+   "rel": "ui/v3/品质粉紫.png",
+   "bytes": 1850,
+   "sha256": "14cad6402779757add391df7b8a4c9917fccb2962c9bb7163561a41227d98122"
+  },
+  {
+   "rel": "ui/v3/品质红.png",
+   "bytes": 1390,
+   "sha256": "6d90dac1c6f47241c2cbb02ca49dfaa8eeb7223adc6da52ecc8b637fbcbb439b"
+  },
+  {
+   "rel": "ui/v3/品质绿.png",
+   "bytes": 1368,
+   "sha256": "4e6571ab47ede92ae2d4ae1d062137d68b4c998b7de8d64ace09bb8d3bf3d96a"
+  },
+  {
+   "rel": "ui/v3/圆角矩形_879_拷贝_2.png",
+   "bytes": 377,
+   "sha256": "94d4e071dc0b63ff2248f16aaf61327cda164aad1822e01be1cf20138c5a4c5d"
+  },
+  {
+   "rel": "ui/v3/圆角矩形_879_拷贝_3.png",
+   "bytes": 393,
+   "sha256": "19e48d0e6de1f8d137ca4d977ea02782808bcb5f551c52e7c86b8e2c20606a16"
+  },
+  {
+   "rel": "ui/v3/属性off.png",
+   "bytes": 812,
+   "sha256": "78a5a27e5a092ec0b89d496e16da0739459856a3903e1ffc5b83bb04c6d99c1f"
+  },
+  {
+   "rel": "ui/v3/属性on.png",
+   "bytes": 16206,
+   "sha256": "d3e5325f9b9b3505986913110f1378e6733ca6ff91fb1dbe5e70f086fd15fb5e"
+  },
+  {
+   "rel": "ui/v3/属性底框.png",
+   "bytes": 980,
+   "sha256": "442ea2f1cbee30c2f80ed8c3703c8bad9b3c87d615db46974a19db1d1477b24c"
+  },
+  {
+   "rel": "ui/v3/椭圆-606.png",
+   "bytes": 20570,
+   "sha256": "e8875bd08ee424e803c7e18c4e8c80b4ec2fa03872cf5d12100a38182e2bebce"
+  },
+  {
+   "rel": "ui/v3/粉紫外框.png",
+   "bytes": 2576,
+   "sha256": "3088c3e05fd721f026d26c6046964b15533ab29e3e42c19aa86311d080070abd"
+  },
+  {
+   "rel": "ui/v3/红外框.png",
+   "bytes": 2591,
+   "sha256": "4d0bb4911db6ac8ba9a006f59bb7cfb9f64c9f58457d0cd32d772c73019135f9"
+  },
+  {
+   "rel": "ui/v3/组-80-拷贝.png",
+   "bytes": 1331,
+   "sha256": "6ab3ff6fbdbe08c904712582acc50637d558e14f8c1755355052967444be1a00"
+  },
+  {
+   "rel": "ui/v3/绿外框.png",
+   "bytes": 2581,
+   "sha256": "c057b44d29438216ce40a3054550f90288e58aca1b304b7c9ba17066a25317db"
+  },
+  {
+   "rel": "ui/v3/职业off.png",
+   "bytes": 1075,
+   "sha256": "78cf5747de73acf7b20948feeb9995321c90ec0a73f6744e5482d47be9ab51c4"
+  },
+  {
+   "rel": "ui/v3/职业on.png",
+   "bytes": 16649,
+   "sha256": "90d8c99f3ab525858f11678150c18750b020dd46ab4d8ecc49dff1e177ff2acc"
+  },
+  {
+   "rel": "ui/v3/通灵师off.png",
+   "bytes": 1046,
+   "sha256": "86e0554b6a3bf3ee9dbb1e81b0101bc7171639172f732dab4ffa6f35a8b4931f"
+  },
+  {
+   "rel": "ui/v3/通灵师on.png",
+   "bytes": 16319,
+   "sha256": "22ee9f1c8091517af5b3f194c4e00e90e994a12270077d9769ef3e84011b197c"
+  },
+  {
+   "rel": "ui/v3/阵型暗框.png",
+   "bytes": 5746,
+   "sha256": "d7d3ca876bf38898500d2aee9e9b08b2fe9e284c80ca468a637b2dd48663b71c"
+  },
+  {
+   "rel": "ui/v3/layout/FormationPanel.xml",
+   "bytes": 1483,
+   "sha256": "8753dcc64b885ed9d1fdb61a6988fbe57547a9153433a2a03435a50b4b1fcdc0"
+  }
+ ]
+}

@@ -7,3 +7,7 @@ __pycache__/
 tmp/
 
 .worktree/
+
+# 官方美术只在本机生成（tools/fetch_*.py），不入库、不外发
+web/assets/official/*
+!web/assets/official/README.md

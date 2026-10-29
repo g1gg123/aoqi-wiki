@@ -13,6 +13,7 @@ import {
   setExtra, setForm, setSchemeIndex, togglePlugin, writeScheme,
 } from "./side.js";
 import { getState, sideOf } from "./store.js";
+import { withPreservedScroll } from "./scroll.js";
 import {
   STAR_LIMIT, basesAt, canTwinkle, clearStars, equipmentPanelNote, litOnlyText, quotaDetail, quotaFrom,
   quotaText, removeStarAt, segmentsOf, setStarAt, starCandidates, starsAt, toggleActiveAt,
@@ -405,7 +406,7 @@ function drawWhiteboard(body, team, key, onChange) {
       rng.addEventListener("input", (e) => commit({ [k]: Number(e.target.value) }));
       return row(k, el("span", {}, rng, " ", num));
     });
-    fill(body,
+    withPreservedScroll(body, () => fill(body,
       el("h4", {}, "身份与基础"),
       el("table", {},
         row("名称", "白板精英（[灵初]御界次元·龙尊，" + WHITEBOARD_RACE + "）"),
@@ -423,7 +424,7 @@ function drawWhiteboard(body, team, key, onChange) {
         PANEL_RATE_KEYS.map((k) => row(k, el("span", {}, "0%", el("span", { class: "muted" }, "（白板面板未设置，引擎按 0 计）"))))),
       el("h4", {}, "强化之力／抵抗之力（P06 有效值与覆盖）"),
       muted("白板面板里这两项后端按 0 计（不是「未知假 0」：后端白板面板明确写 0）；可在下面手工覆盖。"),
-      ...powerRows);
+      ...powerRows));
   }
   draw();
 }
@@ -526,7 +527,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange, reopen) {
     const overridden = (preview && (preview.overridden || preview.panel)) || null;
     const override = extra.panel_override || {};
     const table = entryTable(state.prog);
-    fill(body,
+    withPreservedScroll(body, () => fill(body,
       headBlock(preview, petRow, extra),
       preview && preview.carry_note ? muted(preview.carry_note) : null,
       preview && preview.book_effects && preview.book_effects.length ? muted("书灵效果：" + preview.book_effects.join("；")) : null,
@@ -543,7 +544,7 @@ async function drawSpirit(body, team, slot, occ, key, onChange, reopen) {
       sectionStats(preview, panel, overridden, override),
       sectionGrowth(st, preview, table),
       sectionSkills(preview, petRow),
-      sectionPlugins(preview, extra));
+      sectionPlugins(preview, extra)));
   }
 
   function headBlock(preview, petRow, extra) {

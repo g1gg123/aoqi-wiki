@@ -4,6 +4,7 @@
 // 页面不加载官方资源：只看任务状态与日志尾部，数据本身在各自的页面里看。
 import { api } from "../api.js";
 import { el, fill, showError } from "../util.js";
+import { getManifest, statusText } from "../assets.js";
 import { formatTime, jobRequest, jobStateText, jobSummary } from "../arena/data.js";
 import { ARENA_HINT, ROSTER_HINT, doneText, mergeJobs, rosterRequest, runningOf, toolText } from "./jobs.js";
 
@@ -34,6 +35,9 @@ export async function render(c) {
     el("div", {}, "两项都要管理员权限：点开始后会弹出 Windows 管理员确认（UAC），请点『是』。"),
     el("div", {}, "两处都用 pktmon 抓包，所以同一时间只能跑一个任务；"
       + "跑的时候可以继续用电脑，完成后回这个页面看状态与日志。")));
+  // 官方静态资源状态只在这里说一句（设计 §7.2：别的页面不为缺图报错，界面自动走 CSS + 文字降级）
+  const assetStat = getManifest();
+  c.append(el("div", { class: "asset-status" + (assetStat.available ? "" : " is-off") }, statusText(assetStat)));
 
   const arenaStatus = el("div", {});
   const rosterStatus = el("div", {});

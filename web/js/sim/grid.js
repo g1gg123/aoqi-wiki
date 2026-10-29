@@ -3,6 +3,7 @@
 // 落点统一由 onDropTarget(target, data) 上报，target 是格号数字或 DROP_ZONE（下阵区）——
 // 鼠标与触屏走**同一个**回调口径，两种输入的操作语义完全一致（规格第 4 节）。
 import { el, shortName } from "../util.js";
+import { attrIcon, avatar, jobIcons } from "../assets.js";
 import { DROP_ZONE, WHITEBOARD_RACE } from "./consts.js";
 import { gridSlot, occupantsAt } from "./side.js";
 import { api } from "../api.js";
@@ -213,7 +214,7 @@ export function renderGrid(team, side, opts) {
       if (o.selected === slot) cls.push("selected");
       if (hlSummon.has(slot)) cls.push("hl-summon");
       if (hlEffect.has(slot)) cls.push("hl-effect");
-      if (!occ.length) cls.push("empty");
+      if (occ.length) cls.push("occupied"); else cls.push("empty");
       const cell = el("div", {
         class: cls.join(" "), "data-team": team, "data-slot": slot,
         onclick: o.onCell ? () => o.onCell(slot) : null,
@@ -254,18 +255,31 @@ export function renderGrid(team, side, opts) {
               title: "形态：" + meta.form + (formPos >= 0 ? "（形态 " + (formPos + 1) + "/" + forms.length + "）" : "")
                 + "　组内形态：" + forms.map((item) => item.label || item.race_id).join(" / ") }, meta.form)
             : null;
-          const row2 = el("div", { class: "sim-unit", title },
-            el("span", { class: "unit-name" }, fullName),
-            u.race === WHITEBOARD_RACE ? el("span", { class: "badge" }, "白") : null,
-            formBadge,
-            linkBadge,
+          // 属性图标独立 + 每个特殊职业/基础职业各一枚（全部按官方编号折帧取图；窄屏由 app.css 按档缩小）
+          const iconSize = small ? 16 : 44;
+          const icons = el("div", { class: "unit-icons" },
+            attrIcon(meta ? meta.element_id : null, meta ? meta.element : null, { size: iconSize }),
+            jobIcons(meta, { size: iconSize }));
+          const body = el("div", { class: "sim-unit-body" },
+            el("div", { class: "unit-name" }, fullName,
+              u.race === WHITEBOARD_RACE ? el("span", { class: "badge" }, "白") : null,
+              formBadge,
+              linkBadge),
             el("div", { class: "unit-meta" + (small ? " compact" : "") }, eleText),
-            el("div", { class: "unit-meta special" + (small ? " compact" : "") }, specialLine(meta)));
+            el("div", { class: "unit-meta special" + (small ? " compact" : "") }, specialLine(meta)),
+            small ? icons : null);
+          const row2 = el("div", { class: "sim-unit occupied", title },
+            // 头像与图标都是**增量装饰**：名称、属性/职业文字、特殊职业标签一条都不删
+            avatar({ raceId: u.race, name: fullName, elementId: meta ? meta.element_id : null,
+              size: small ? "small" : "large" }),
+            body,
+            // 大格把属性/职业图标放到右上角（不再塞进底部名称条）；缩略格保持原行内布局
+            small ? null : icons);
           // 特殊职业用紧凑标签（缩略格允许换行），文字名称始终在，不用图标代替
           const tags = specialLabels(meta);
           if (tags.length) {
             const tagRow = el("div", { class: "unit-tags" }, tags.map((name) => el("span", { class: "unit-tag" }, name)));
-            row2.append(tagRow);
+            body.append(tagRow);
           }
           if (linkBadge && Number(u.entry.ar) === 2) {
             // 身份先用 side.occupantsAt 已知的「神使」；携带表回来后再细分成 天觉召唤／书灵（不删主人）

@@ -416,6 +416,209 @@ def test_catalog_has_psychic_and_hero_skill(tmp_path):
         srv.shutdown(); srv.server_close()
 
 
+# ---------------------------------------------------------------- 官方新品顺序（t1 调研 §9）
+# 排序键 = dictionaryId 倒序 → onlineDate 倒序（空 = 0，不参与跨批比较）→ raceId 倒序。
+# 下面的合成图鉴把每种情况都放了一条：与 raceId 无关的新品、同批次（5523）的日期与空日期、
+# 999 哨兵、缺字段、脏序号、解析不了的日期。真实数据的对应样本见 t1 调研 §9.3。
+NEWEST_RACE = 5000          # 序号最大但 raceId 很小：证明「不按 raceId 猜时间」
+SECOND_NEWEST = 7664        # 真实榜首的同一序号
+BATCH_RACE_IDS = [7090, 7096, 7094, 7097, 7095]   # 官方 dictionaryId = 5523 的一批
+# 999 哨兵 / 缺字段 / 脏值 / 三条「(旧)」条目：一律排最后，同一口径里按 raceId 倒序
+SENTINEL_RACE_IDS = [166645, 6999, 6998, 6888, 6807, 6805]
+OLD_RACE_IDS = [6888, 6807, 6805]                 # 名字带「(旧)」：验证「筛选子集仍按 freshness」
+
+
+def catalog_src():
+    """合成图鉴：只保留能说明顺序口径的条目（job/属性沿用 trial_src 的样式）。"""
+    from tests.sim.test_lineup import trial_src
+    src = trial_src()
+
+    def row(race, name, dictionary_id=None, online_date=None, element="22"):
+        pet = {"groupRaceId": 0, "attributes": element, "job": "21", "orgName": name,
+               "norSkillNo": 0, "ultSkillNo": 0, "legendSkillNo": None}
+        if dictionary_id is not None:
+            pet["dictionaryId"] = dictionary_id
+        if online_date is not None:
+            pet["onlineDate"] = online_date
+        return pet
+    src["dictionary"] = {
+        str(NEWEST_RACE): row(NEWEST_RACE, "[灵初]最新样本·甲", 5867),
+        str(SECOND_NEWEST): row(SECOND_NEWEST, "[灵初]斩灭诸恶·正义", 5866),
+        "7090": row(7090, "[灵初]破晓魔王·莉莉丝", 5523, "2026/2/20 10:00"),
+        "7096": row(7096, "[灵初]同批·乙", 5523, "2026/2/17 10:00", element="23"),
+        "7094": row(7094, "[灵初]同批·丙", 5523, "2026/2/15 10:00"),
+        "7097": row(7097, "[灵初]同批·丁", 5523, ""),
+        "7095": row(7095, "[灵初]同批·戊", 5523),
+        str(166645): row(166645, "[灵初]御界次元·龙尊", 999),
+        "6999": row(6999, "[灵初]缺序号·甲", None, "2026/13/40 10:00"),
+        "6998": row(6998, "[灵初]脏序号·乙", "不知道"),
+        # 真实图鉴里 999 哨兵的典型样子：名字带「(旧)」，全是未入序条目（用于 q=旧 回归）
+        "6888": row(6888, "[灵初]御鼎龙尊·圣主(旧)", 999),
+        "6807": row(6807, "[灵初]炽狱狂神·龙炎(旧)", 999),
+        "6805": row(6805, "[灵初]星冕圣王·帝释天(旧)"),
+    }
+    return src
+
+
+def freshness_server(tmp_path):
+    src = catalog_src()
+    return sim_server(tmp_path, loader=lambda: (src, {}))
+
+
+def catalog_json(base, query=""):
+    status, _, body = get(base + "/api/catalog" + query)
+    assert status == 200, body
+    return json.loads(body)
+
+
+def test_catalog_orders_by_official_freshness(tmp_path):
+    srv, base = freshness_server(tmp_path)
+    try:
+        data = catalog_json(base)
+        races = [p["race_id"] for p in data["pets"]]
+        # ① 序号大的在前（NEWEST_RACE 的 raceId 比 7664 小，仍排第一：不按 raceId 猜时间）
+        assert races[:2] == [NEWEST_RACE, SECOND_NEWEST]
+        # ② 同批次按日期倒序，空日期（不管有没有这个键）排在写了日期的后面，再按 raceId 兜底
+        assert races[2:7] == BATCH_RACE_IDS
+        # ③ 999 哨兵 / 缺序号 / 脏序号一律排最后（同一口径里按 raceId 倒序）
+        assert races[7:] == SENTINEL_RACE_IDS
+        assert len(races) == len(set(races)) == 13
+        # 每条都带官方字段与三段键（前端只读 freshness，不再自己排）
+        top = data["pets"][0]
+        assert (top["dictionary_id"], top["online_date"], top["freshness"]) == (5867, "", [5867, 0, NEWEST_RACE])
+        batch = {p["race_id"]: p for p in data["pets"]}
+        assert batch[7090]["online_date"] == "2026/2/20 10:00"
+        assert batch[7090]["freshness"] == [5523, 1771581600000, 7090]
+        assert batch[7095]["online_date"] == "" and batch[7095]["freshness"] == [5523, 0, 7095]
+        assert batch[166645]["dictionary_id"] == 999            # 999 = 官方「未入序」哨兵（原值保留）
+        assert batch[166645]["freshness"][0] == 0               # 归一化后按 0 排最后
+        assert batch[6998]["dictionary_id"] == 0                 # 脏值不猜，按 0
+        # 排序声明随响应给前端（文案 + 三层键 + 哨兵值）
+        order = data["order"]
+        assert order["by"] == "freshness" and order["descending"] is True
+        assert (order["primary"], order["secondary"], order["tertiary"]) == (
+            "dictionary_id", "online_date", "race_id")
+        assert order["sentinel_dictionary_id"] == 999 and "官方新品顺序" in order["text"]
+        assert order["fallback"] is None                # 整份图鉴有序号 → 不走旧数据兜底
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_catalog_bad_online_date_is_reported_not_silently_zero(tmp_path):
+    srv, base = freshness_server(tmp_path)
+    try:
+        data = catalog_json(base)
+        row = {p["race_id"]: p for p in data["pets"]}[6999]
+        assert row["online_date"] == "2026/13/40 10:00" and row["online_date_ms"] == 0
+        assert data["order"]["warning_count"] >= 1
+        assert any("6999" in text and "onlineDate" in text for text in data["order"]["warnings"])
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_catalog_sort_race_keeps_old_order_and_unknown_is_400(tmp_path):
+    srv, base = freshness_server(tmp_path)
+    try:
+        data = catalog_json(base, "?sort=race")
+        assert [p["race_id"] for p in data["pets"]] == sorted(
+            [NEWEST_RACE, SECOND_NEWEST] + BATCH_RACE_IDS + SENTINEL_RACE_IDS)
+        assert data["order"]["by"] == "race" and data["order"]["descending"] is False
+        # 旧口径照样带官方字段（前端两个口径都能拿到 dictionary_id）
+        assert data["pets"][0]["race_id"] == NEWEST_RACE and data["pets"][0]["dictionary_id"] == 5867
+        status, _, body = get(base + "/api/catalog?sort=unknown")
+        assert status == 400 and "sort" in json.loads(body)["error"]
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def _strict_subsequence(subset, full):
+    """`subset` 是否 `full` 的**严格子序列**（顺序一致、下标严格递增；重复元素也按出现顺序核对）。"""
+    at = 0
+    for race in subset:
+        while at < len(full) and full[at] != race:
+            at += 1
+        if at >= len(full):
+            return False
+        at += 1
+    return True
+
+
+def test_catalog_filter_keeps_official_order(tmp_path):
+    # 筛选只做子序列：命中项之间的相对顺序必须与不筛选时完全一致（前端搜索/筛选靠这一点）
+    srv, base = freshness_server(tmp_path)
+    try:
+        full = [p["race_id"] for p in catalog_json(base)["pets"]]
+        for query in ("?element=23", "?q=%E5%90%8C%E6%89%B9", "?q=z", "?element=99", "?q=%E6%97%A7"):
+            filtered = [p["race_id"] for p in catalog_json(base, query)["pets"]]
+            assert filtered == [race for race in full if race in set(filtered)], query
+            assert _strict_subsequence(filtered, full), query
+        assert [p["race_id"] for p in catalog_json(base, "?element=23")["pets"]] == [7096]
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_catalog_filter_of_sentinel_rows_keeps_freshness_order(tmp_path):
+    # 兜底判断看**整份图鉴**（src["dictionary"] 全量），不能因为筛选结果恰好全是 999 哨兵就退回 raceId 升序。
+    # `?q=旧` 命中三条「(旧)」哨兵条目：必须是全量顺序的严格子序列，且 order.fallback 为 None、
+    # order.text 仍是官方新品顺序（不得出现「整份无序号」的旧数据兜底文案）。
+    srv, base = freshness_server(tmp_path)
+    try:
+        data = catalog_json(base, "?q=%E6%97%A7")
+        old = [p["race_id"] for p in data["pets"]]
+        assert old == OLD_RACE_IDS                 # 全量顺序里哨兵段按 raceId 倒序 → 子集也是倒序
+        full = [p["race_id"] for p in catalog_json(base)["pets"]]
+        assert old == [race for race in full if race in set(old)]
+        assert _strict_subsequence(old, full) and len(old) < len(full)
+        order = data["order"]
+        assert order["fallback"] is None
+        assert order["descending"] is True
+        assert "官方新品顺序" in order["text"] and "旧数据兜底" not in order["text"]
+        assert all(p["dictionary_id"] in (0, 999) for p in data["pets"])   # 子集确实全是未入序条目
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_catalog_empty_filter_keeps_freshness_meta(tmp_path):
+    # 过滤结果为空时也不能声称「整份无序号」：口径与全量一致，只给空列表
+    srv, base = freshness_server(tmp_path)
+    try:
+        data = catalog_json(base, "?q=%E8%BF%99%E4%B8%AA%E5%90%8D%E5%AD%97%E4%B8%8D%E5%AD%98%E5%9C%A8")
+        assert data["pets"] == []
+        order = data["order"]
+        assert order["fallback"] is None and order["descending"] is True
+        assert "官方新品顺序" in order["text"] and "旧数据兜底" not in order["text"]
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_catalog_without_any_dictionary_id_keeps_legacy_race_order(tmp_path):
+    # 旧数据 / 合成图鉴：整份没有官方图鉴序号时没有「新出」可言，退回原接口的 raceId 升序
+    # （真实 [灵初] 图鉴每条都有 dictionaryId，所以只有这种没有任何序号的输入才走兜底）
+    srv, base = sim_server(tmp_path)          # trial_src 的图鉴没有 dictionaryId / onlineDate
+    try:
+        data = catalog_json(base)
+        races = [p["race_id"] for p in data["pets"]]
+        assert races == sorted(races)
+        assert data["order"]["by"] == "freshness" and data["order"]["fallback"] == "legacy_race"
+        assert data["order"]["descending"] is False and "旧数据兜底" in data["order"]["text"]
+        assert all(p["dictionary_id"] == 0 and p["online_date"] == "" for p in data["pets"])
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_catalog_bulk_race_lookup_has_official_fields(tmp_path):
+    srv, base = freshness_server(tmp_path)
+    try:
+        data = catalog_json(base, "?race=7096,7090,166645")
+        assert [p["race_id"] for p in data["pets"]] == [7090, 7096, 166645]     # 批量取仍按 raceId 升序
+        rows = {p["race_id"]: p for p in data["pets"]}
+        assert rows[7090]["dictionary_id"] == 5523
+        assert rows[166645]["dictionary_id"] == 999 and rows[166645]["online_date"] == ""
+        assert data["order"]["by"] == "race"
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
 def test_sim_static_files_served(tmp_path):
     srv, base = sim_server(tmp_path)
     try:
@@ -730,3 +933,137 @@ def test_arena_pvp_simulate_and_preview(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ------------------------------------------------------------------ 静态资源：百分号路径解码
+
+
+def get_bytes(url):
+    """同 get()，但返回原始字节（PNG 不能按 utf-8 解）。"""
+    try:
+        with OPENER.open(url) as r:
+            return r.status, r.headers.get("Content-Type"), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type"), e.read()
+
+
+def static_server(tmp_path, files):
+    """起一个 web_dir 指向临时目录的服务：{相对路径: 字节} → (srv, base)。"""
+    root = os.path.join(str(tmp_path), "data")
+    os.makedirs(root, exist_ok=True)
+    web_root = os.path.join(str(tmp_path), "webroot")
+    for rel, payload in files.items():
+        full = os.path.join(web_root, *rel.split("/"))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as stream:
+            stream.write(payload)
+    srv = make_server(root, 0, web_root, root)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, "http://127.0.0.1:%d" % srv.server_address[1]
+
+
+# web/assets/official/ 不入库（官方美术只在本机生成），这里用合成文件，测的只是路径解码
+PNG_STUB = b"\x89PNG\r\n\x1a\n"
+CHINESE_ASSETS = ("assets/official/ui/v3/阵型暗框.png", "assets/official/ui/v3/原色75x75头像框.png")
+ASCII_ASSETS = ("assets/official/ui/v3/bg.png", "assets/official/ui/v3/X.png")
+
+
+def asset_files():
+    return {rel: PNG_STUB + rel.encode("utf-8") for rel in CHINESE_ASSETS + ASCII_ASSETS}
+
+
+@pytest.fixture
+def asset_server(tmp_path):
+    files = asset_files()
+    srv, base = static_server(tmp_path, files)
+    try:
+        yield base, files
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_static_serves_chinese_asset_by_encoded_url(asset_server):
+    """浏览器发的是百分号编码的 URL：中文官方素材必须 200，且字节与原文件一致。"""
+    base, files = asset_server
+    for rel in CHINESE_ASSETS:
+        status, ctype, body = get_bytes(base + "/" + urllib.parse.quote(rel))
+        assert status == 200, rel
+        assert ctype.startswith("image/png"), (rel, ctype)
+        assert body == files[rel], rel
+
+
+def test_static_unencoded_ascii_path_unchanged(asset_server):
+    """没编码的原路径行为不变（这条在修复前也必须通过）。"""
+    base, files = asset_server
+    rel = "assets/official/ui/v3/bg.png"
+    status, ctype, body = get_bytes(base + "/" + rel)
+    assert status == 200 and ctype.startswith("image/png") and body == files[rel]
+
+
+def test_static_serves_percent_encoded_ascii_name(asset_server):
+    """ASCII 名字被百分号编码（%62 = b、%58 = X）也要命中同一个文件。"""
+    base, files = asset_server
+    for rel, encoded in (("assets/official/ui/v3/bg.png", "assets/official/ui/v3/%62g.png"),
+                         ("assets/official/ui/v3/X.png", "assets/official/ui/v3/%58.png")):
+        status, ctype, body = get_bytes(base + "/" + encoded)
+        assert status == 200, encoded
+        assert ctype.startswith("image/png") and body == files[rel], encoded
+
+
+def test_static_query_string_is_not_part_of_name(asset_server):
+    """查询串仍不参与文件名。"""
+    base, files = asset_server
+    rel = "assets/official/ui/v3/bg.png"
+    status, _, body = get_bytes(base + "/" + rel + "?v=2&x=%E9%98%B5")
+    assert status == 200 and body == files[rel]
+
+
+def test_static_plus_is_not_decoded_as_space(tmp_path):
+    """解码用 unquote（不是 unquote_plus）：+ 保持加号，同目录里带空格的文件不能因此被命中。"""
+    srv, base = static_server(tmp_path, {"a+b.png": b"plus", "a b.png": b"space"})
+    try:
+        for encoded in ("a+b.png", "a%2Bb.png"):
+            status, _, body = get_bytes(base + "/" + encoded)
+            assert status == 200, encoded
+            assert body == b"plus", encoded
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_static_encoded_traversal_stays_inside_web_dir(server):
+    """编码后的 ..、编码斜杠、绝对路径都要被 resolve 拒绝（404），且不能读到 web 根之外的内容。"""
+    for path in ("/%2e%2e/%2e%2e/package.json",
+                 "/..%2f..%2fpackage.json",
+                 "/assets/%2e%2e%2f%2e%2e%2fREADME.md",
+                 "/assets/official/%2E%2E/%2E%2E/manifest.json",
+                 "/%2fetc%2fpasswd",
+                 "/..%5c..%5cpackage.json"):
+        status, _, body = get_bytes(server + path)
+        assert status == 404, (path, status)
+        assert b'"dependencies"' not in body and b"root:" not in body, path
+
+
+def test_static_double_encoding_is_decoded_only_once(tmp_path):
+    """双重编码只解一次：`%252F` 解成字面量 `%2F`，按普通文件名处理（命中/不存在都行，但不能再解）。"""
+    srv, base = static_server(tmp_path, {"x%2Fy.png": b"literal-percent"})
+    try:
+        status, _, body = get_bytes(base + "/x%252Fy.png")
+        assert status == 200, status
+        assert body == b"literal-percent"
+        # 只解一次之后 `x%2Fy.png` ≠ 子目录 x/y.png，所以这种请求必须 404
+        status2, _, _ = get_bytes(base + "/x%2Fy.png")
+        assert status2 == 404, status2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_static_missing_and_api_unchanged(server):
+    """不存在的中文资源仍是 404；/api/ 路由不受影响。"""
+    status, _, _ = get_bytes(server + "/assets/official/ui/v3/" + urllib.parse.quote("没有这个文件.png"))
+    assert status == 404
+    status2, ctype2, _ = get_bytes(server + "/api/runs")
+    assert status2 == 200 and ctype2.startswith("application/json")

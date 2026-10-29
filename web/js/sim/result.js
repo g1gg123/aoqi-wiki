@@ -1,7 +1,7 @@
 // 结果页：汇总、不支持、单位统计、各场列表与回放、复制试用实验单
 import { api } from "../api.js";
 import { el, fmt, pct, shortName, showError } from "../util.js";
-import { mountReplay } from "../replay.js";
+import { mountReplay, unitMetaIndex } from "../replay.js";
 import { AFFIXES, ELEMENTS, WHITEBOARD_RACE } from "./consts.js";
 import { occupantsAt, schemeState } from "./side.js";
 import { requestOf } from "./store.js";
@@ -148,11 +148,12 @@ export async function render(c, params) {
     try {
       const b = await api.simBattle(run, i);
       replayBox.replaceChildren();
+      const meta = await unitMetaIndex(b.units);       // 属性/职业图标：拿不到就不显示，不影响回放
       mountReplay(replayBox, { units: b.units, log: b.log, checks: [], damage_samples: [],
         sim_records: b.sim_records || null, sim_records_note: b.sim_records_note || null,
         sim_records_skill_names: b.sim_records_skill_names || null,
         battle_id: "第 " + (i + 1) + " 场", status: (b.winner === 0 ? "左胜" : b.winner === 1 ? "右胜" : "—") + "（" + (b.reason || "") + "）" },
-        { module: null, title: "回放", simulated: true });
+        { module: null, title: "回放", simulated: true, meta });
       replayBox.scrollIntoView({ behavior: "smooth" });
     } catch (err) { replayBox.replaceChildren(); showError(replayBox, err); }
   }

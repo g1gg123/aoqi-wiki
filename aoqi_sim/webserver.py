@@ -4,7 +4,9 @@
 加载失败只影响模拟接口（503），查看器不受影响。
 """
 import base64
+import calendar
 import copy
+import datetime
 import functools
 import inspect
 import json
@@ -20,7 +22,7 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from aoqi_client.formation_code import FormationCodeError, decode, encode
 from aoqi_client.gamemsg import MessageError
@@ -417,6 +419,84 @@ def _roster_powers(sim):
     return out or None
 
 
+# ================================================================ 官方新品顺序（2026-10-29 t1 调研 §9）
+#
+# 排序键**全部来自官方图鉴字段**，不按 raceId 猜时间：
+#   ① `dictionaryId`：官方图鉴序号（0–9999），数值越大越新。`999` 是官方「未入序」哨兵
+#      （全部「(旧)」重复条目、活动/BOSS/副本条目都是它），0 / 缺失 / 脏值同口径排最后。
+#   ② `onlineDate`：同批内的官方排期日期。**全库只有 23 条有值**，空串的语义是「常驻、无排期」，
+#      不是「最新」——所以它只作同批次键，且空 = 0（同批里没写日期的排在写了日期的后面）。
+#   ③ `raceId`：纯兜底，保证同一序号、同一日期（或都为空）时顺序确定。
+# 客户端**不读** `dictionaryId`（反编译 0 命中），它是服务器下发的图鉴序号；本顺序是「官方新品优先」的
+# 展示口径，不是游戏内排序。只用 `onlineDate` 倒序会出错：7090（2026/2/20）会被顶到 7664（2026-10）前面。
+DICTIONARY_SENTINEL = 999
+CATALOG_ORDERS = ("freshness", "race")
+FRESHNESS_TEXT = "官方新品顺序：图鉴序号（dictionaryId）倒序 → 同批按 onlineDate 倒序 → raceId 倒序"
+RACE_ORDER_TEXT = "raceId 升序（旧口径，仅用于对照）"
+LEGACY_ORDER_TEXT = "旧数据兜底：整份图鉴没有任何官方图鉴序号（dictionaryId），按 raceId 升序（与原接口一致）"
+_ONLINE_DATE_FORMATS = ("%Y/%m/%d %H:%M", "%Y-%m-%d %H:%M", "%Y/%m/%d", "%Y-%m-%d")
+
+
+def _dictionary_seq(value):
+    """官方图鉴序号 → 排序用整数：`999` 哨兵与 0/缺失/脏值一律 0（排最后），其余原样。"""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    if number == DICTIONARY_SENTINEL or number < 0:
+        return 0
+    return number
+
+
+def _online_date_ms(text):
+    """官方排期日期 → epoch 毫秒（UTC 口径，与机器时区无关）；空 = 0；解析不了 = 0。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return 0
+    for fmt in _ONLINE_DATE_FORMATS:
+        try:
+            stamp = datetime.datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+        return calendar.timegm(stamp.timetuple()) * 1000
+    return 0
+
+
+def _freshness_of(pet, race):
+    """图鉴一条记录 → 官方新品顺序键 `[dictionary_id, online_date_ms, race_id]`（大在前）。"""
+    did = _dictionary_seq((pet or {}).get("dictionaryId"))
+    date_text = str((pet or {}).get("onlineDate") or "").strip()
+    return [did, _online_date_ms(date_text), int(race)], date_text
+
+
+def _catalog_order(query):
+    """`?sort=` → 排序口径（默认官方新品顺序；`race` 保留旧 raceId 升序，未知值 400）。"""
+    raw = str(query.get("sort") or "").strip() or "freshness"
+    if raw not in CATALOG_ORDERS:
+        raise WebDataError("sort 只支持 freshness（官方新品顺序，默认）或 race（raceId 升序）：%s" % raw)
+    return raw
+
+
+def _catalog_order_meta(order_by, pets, fallback=None):
+    """响应里的排序声明：口径、三层键、哨兵值，以及排不了序的官方字段（不静默当 0）。"""
+    warnings = []
+    for pet in pets:
+        text = str(pet.get("online_date") or "").strip()
+        if text and not pet.get("online_date_ms"):
+            warnings.append("raceId %s 的 onlineDate「%s」无法按官方格式解析，同批次键按空日期处理"
+                            % (pet.get("race_id"), text))
+    if fallback == "legacy_race":
+        text = LEGACY_ORDER_TEXT
+    elif order_by == "freshness":
+        text = FRESHNESS_TEXT
+    else:
+        text = RACE_ORDER_TEXT
+    return {"by": order_by, "primary": "dictionary_id", "secondary": "online_date",
+            "tertiary": "race_id", "descending": order_by == "freshness" and not fallback,
+            "sentinel_dictionary_id": DICTIONARY_SENTINEL, "fallback": fallback, "text": text,
+            "warnings": warnings[:20], "warning_count": len(warnings)}
+
+
 def _catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod):
     """图鉴一条记录 → 布阵格与精灵库共用的显示元信息（保持旧字段兼容，只做新增）。
 
@@ -426,10 +506,16 @@ def _catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod):
 
     `job_names` 是**官方原名**（筛选与配置核对依赖它，不能改）；`job_display_names` 是游戏界面
     显示名（按 `jobs.display_job_name` 逐个编号映射，例如 19/20 显示「元素师」），精灵库副标题用它。
+
+    `dictionary_id` / `online_date` / `online_date_ms` / `freshness` 是官方新品顺序的三个输入
+    （见上方 `DICTIONARY_SENTINEL` 段）：`dictionary_id` 保留官方原值（999 = 未入序哨兵），
+    `freshness` 是归一化后的 `[序号, 日期毫秒, raceId]`；前端只按后端给好的顺序渲染，
+    不再自行按 raceId 排序。
     """
     from . import jobs
     from .transform import self_element_skill_no, element_skill_no
     pet = dictionary.get(str(race)) or {}
+    freshness, date_text = _freshness_of(pet, race)
     name = pet.get("orgName") or pet.get("name") or ""
     info = jobs.pet_jobs(pet.get("job"), job_types)
     shown = jobs.display_jobs(pet.get("job"), job_types)
@@ -464,14 +550,37 @@ def _catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod):
              "job_known": shown["known"], "unknown_job_codes": shown["unknown"],
              "stargod_slot_max_level": _int_of(pet.get("stargodSlotMaxLevel")),
              "astrolabe_slot_count": len(scheme_mod.astrolabe_slots(src, race, cfg)),
-             "badge_slot_count": len(scheme_mod.badge_slots(src, race, cfg))}
+             "badge_slot_count": len(scheme_mod.badge_slots(src, race, cfg)),
+             # 官方新品顺序（t1 调研 §9）：`dictionary_id` 是**官方原值**（999 = 「未入序」哨兵），
+             # `freshness` 是归一化后的三段排序键；前端只读 `freshness`/后端排好的顺序。
+             "dictionary_id": _int_of(pet.get("dictionaryId")), "online_date": date_text,
+             "online_date_ms": freshness[1], "freshness": freshness}
     if powers and base in powers:
         entry.update(powers[base])                      # level/power/power_max：只有背包单位有真实值
     return entry
 
 
+def _dictionary_has_sequence(dictionary):
+    """整份图鉴里是否存在任何官方图鉴序号（`dictionaryId` 归一化后非 0）。
+
+    兜底判断必须看**过滤前**的全量图鉴：只有整份数据都没有序号（纯旧数据 / 合成数据）时才算
+    「没有谁更新可言」，这时才退回原接口的 raceId 升序。某个筛选子集恰好全是哨兵（例如 `?q=旧`）
+    不代表整份数据没有序号——子集仍按全量 freshness 排序，筛选结果才是全量顺序的子序列。
+    """
+    for pet in (dictionary or {}).values():
+        if _dictionary_seq((pet or {}).get("dictionaryId")):
+            return True
+    return False
+
+
 def _catalog(sim, query):
-    """图鉴里全部 [灵初] 记录（含白板），按 raceId 升序。
+    """图鉴里全部 [灵初] 记录（含白板），默认按**官方新品顺序**（新出在前）。
+
+    排序口径见 `_freshness_of`：`dictionaryId` 倒序（999 哨兵 → 0 排最后）→ 同批 `onlineDate` 倒序
+    → `raceId` 倒序；`?sort=race` 保留旧的 raceId 升序（对照用）。**整份图鉴一条官方序号都没有**
+    （旧数据 / 合成数据，见 `_dictionary_has_sequence`）时退回原接口的 raceId 升序，并在
+    `order.fallback` 里写明；筛选/搜索出来的子集永远按全量 freshness 顺序取，所以一定是全量的子序列。
+    前端精灵库直接照这个顺序渲染，自己不再排序，所以搜索/筛选/翻页后顺序始终一致。
 
     支持 P04 的三组职业多选（`base`/`special`/`dual`）+ 属性（`element`）+ 搜索（`q`）筛选；
     每只精灵带官方职业编号、命中分组、攻击类型与养成槽位数量（完整槽位明细走 /api/progression）。
@@ -501,7 +610,8 @@ def _catalog(sim, query):
         # 批量取时个别 race 不存在不算整体失败：如实列出 `missing`，界面显示「缺少图鉴资料」
         return {"pets": pets, "groups": jobs.profession_options(src.get("job_types")),
                 "filter": {"race": sorted(set(wanted))}, "requested": sorted(set(wanted)),
-                "missing": sorted(set(missing))}
+                "missing": sorted(set(missing)), "order": _catalog_order_meta("race", pets)}
+    order_by = _catalog_order(query)                    # 未知 sort → 400（不静默换口径）
     try:
         condition = jobs.parse_filter(_flat_query(query))
     except ValueError as e:
@@ -523,11 +633,24 @@ def _catalog(sim, query):
                                  text=condition["text"], name=name):
             continue
         pets.append(_catalog_row(src, race, powers, job_types, configs, dictionary, scheme_mod))
-    pets.sort(key=lambda p: p["race_id"])
+    if order_by == "race":
+        pets.sort(key=lambda p: p["race_id"])
+        fallback = None
+    elif not _dictionary_has_sequence(dictionary):
+        # 旧数据 / 合成数据：整份图鉴没有一条官方图鉴序号，也就没有「谁更新」可言。
+        # 这时退回原接口的 raceId 升序（确定性、不猜时间），避免把老调用方的顺序整个倒过来。
+        # 注意判断的是**过滤前**的整份图鉴：筛选结果全是哨兵（如 ?q=旧）仍按 freshness 排序。
+        pets.sort(key=lambda p: p["race_id"])
+        fallback = "legacy_race"
+    else:
+        # 三段键都在 `freshness` 里（raceId 兜底），所以排序结果完全确定；同键不可能重复
+        pets.sort(key=lambda p: tuple(p["freshness"]), reverse=True)
+        fallback = None
     return {"pets": pets, "groups": jobs.profession_options(job_types),
             "filter": {"base": condition["base"], "special": condition["special"],
                        "dual": condition["dual"], "element": condition["element"] or [],
-                       "q": condition["text"]}}
+                       "q": condition["text"]},
+            "order": _catalog_order_meta(order_by, pets, fallback)}
 
 
 def _int_of(value):
@@ -3576,6 +3699,10 @@ def make_handler(root, web_dir, program_dir, sim=None):
 
         def _static(self, path):
             rel = "index.html" if path in ("", "/") else path.lstrip("/")
+            # 浏览器把中文文件名和保留字符都发成百分号编码（如 `%E9%98%B5%E5%9E%8B`），
+            # 这里只解一次：unquote 不会把 `+` 当空格（unquote_plus 才会），也不做二次解码；
+            # 解完仍交给 webdata.resolve 做「不许 .. / 不许绝对路径 / 不许越界」的约束。
+            rel = unquote(rel)
             try:
                 full = webdata.resolve(web_dir, rel)
             except WebDataError:

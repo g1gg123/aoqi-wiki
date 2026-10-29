@@ -35,7 +35,11 @@ export function metaFromPet(pet) {
         .map((item) => ({ race_id: Number(item.race_id), label: item.label ? String(item.label) : null }))
       : [],
     element: pet.element_name ? String(pet.element_name) : null,
+    // 属性编号（1–28，图鉴 `attributes` 原值）：只给官方属性图标取图用，显示仍用 `element` 中文名
+    element_id: Number.isInteger(Number(pet.element)) && pet.element !== null && pet.element !== "" ? Number(pet.element) : null,
     element_known: pet.element_known !== undefined ? !!pet.element_known : !!pet.element_name,
+    // 官方职业编号（JobTypeConfigXML 原值，可多段）：职业图标按官方 `JobIcon` 页号表查，不拼文件名
+    job_codes: Array.isArray(pet.job_codes) ? pet.job_codes.map(Number).filter(Number.isFinite) : null,
     base: pet.base_job ? String(pet.base_job) : null,
     base_known: pet.base_job_known !== undefined ? !!pet.base_job_known : !!pet.base_job,
     special,
@@ -108,6 +112,7 @@ export function metaForUnit(index, unit, side, opts) {
   const value = extra.whiteboard && extra.whiteboard.element !== undefined
     ? extra.whiteboard.element : "27";
   return Object.assign({}, meta, { name: "白板精英", element: ELEMENTS[String(value)] || null,
+    element_id: Number.isInteger(Number(value)) ? Number(value) : null,
     element_known: !!ELEMENTS[String(value)], base: "神攻", base_known: true,
     special: [], dual: [], job_known: true, source: "白板配置（固定职业 32）" });
 }

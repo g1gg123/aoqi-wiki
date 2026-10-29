@@ -3,8 +3,10 @@
 // 分组与职业名称一律用 /api/catalog 的 groups/job_groups，前端不维护职业编号表。
 import { api } from "../api.js";
 import { el, fill, shortName } from "../util.js";
+import { attrIcon, avatar, jobIcons } from "../assets.js";
 import { ELEMENTS, jobLabel } from "./consts.js";
 import { makeDraggable } from "./grid.js";
+import { metaFromPet } from "./meta.js";
 
 const PAGE = 20;
 const KINDS = ["基础", "特殊", "双职"];
@@ -103,6 +105,32 @@ export function filterPets(pets, sel, defs) {
   return (pets || []).filter((p) => matchPet(p, sel, defs));
 }
 
+// 库里「看得见」的条目 = 条件筛选 + 三个附加开关。**顺序原样保留**：
+// /api/catalog 已按官方新品顺序（dictionaryId 倒序 → onlineDate → raceId）排好，前端再排一次
+// 就会把新出精灵压到后面（这正是本单要修的问题），所以这里只删不排。
+export function visiblePets(pets, sel, defs, opts) {
+  const o = opts || {};
+  return filterPets(pets, sel, defs).filter((p) => (!o.job || String(p.job) === String(o.job))
+    && (!o.whiteboardOnly || p.is_whiteboard)
+    && (!o.hideNoTemplate || p.has_template5 || p.is_whiteboard));
+}
+
+// 分页只切片，不改顺序；页码越界时夹到最后一页（交互不变，单页仍是 20 只）
+export function pageSlice(items, page, size) {
+  const per = Math.max(1, Number(size) || 20);
+  const total = (items || []).length;
+  const pages = Math.max(1, Math.ceil(total / per));
+  const at = Math.min(Math.max(0, Number(page) || 0), pages - 1);
+  return { page: at, pages, total, items: (items || []).slice(at * per, at * per + per) };
+}
+
+// 顺序说明（后端 /api/catalog 的 order 段；旧后端没有这一段时给同一口径的默认文案）
+export function orderHint(data) {
+  const order = data && typeof data === "object" ? data.order : null;
+  const text = order && typeof order.text === "string" ? order.text.trim() : "";
+  return text || "官方新品顺序：图鉴序号（dictionaryId）倒序 → onlineDate → raceId";
+}
+
 // 当前条件概览：例如「（神速 或 神攻）且 通灵师」
 export function conditionText(sel, defs) {
   const s = sel || emptyFilter();
@@ -144,7 +172,11 @@ function chip(label, checked, onchange) {
 
 export async function createLibrary(container, opts) {
   const o = opts || {};
-  const pets = o.roster ? null : await loadCatalog();
+  // `opts.catalog` 可以传一份已经取好的 /api/catalog 数据（省一次请求；自检也用它固定顺序）
+  const data = o.roster ? null : (o.catalog || await loadCatalogData());
+  const pets = data ? (data.pets || []) : null;
+  // 顺序口径由后端 /api/catalog 的 order 段说明（前端只展示，不参与排序）
+  const ordering = data ? orderHint(data) : "";
   let defs = o.groups ? normalizeGroups(o.groups) : { 基础: [], 特殊: [], 双职: [] };
   if (pets && !hasGroups(defs)) defs = groupsFromPets(pets);
   const legacyJobs = pets ? [...new Set(pets.map((p) => p.job).filter((j) => j !== undefined && j !== null))].sort() : [];
@@ -200,27 +232,34 @@ export async function createLibrary(container, opts) {
         .map((p) => ({ key: p.instance_id, label: shortName(p.name), sub: "战斗力 " + (p.power_max || "—"),
           pick: { race_id: p.race_id, instance_id: p.instance_id, name: p.name } }));
     }
-    return pets.filter((p) => matchPet(p, st, defs)
-        && (!st.job || String(p.job) === String(st.job))
-        && (!st.whiteboardOnly || p.is_whiteboard) && (!st.hideNoTemplate || p.has_template5 || p.is_whiteboard))
+    return visiblePets(pets, st, defs, { job: st.job, whiteboardOnly: st.whiteboardOnly,
+      hideNoTemplate: st.hideNoTemplate })
       .map((p) => ({ key: p.race_id, label: p.is_whiteboard ? "白板精英" : shortName(p.name),
         // 多形态精灵（官方 FORM_CONF 同组 ≥2）在库里也标出形态名，否则同名卡片分不清
         form: (Array.isArray(p.forms) && p.forms.length > 1 && p.form) ? p.form : null,
         sub: (ELEMENTS[p.element] || "") + " " + jobDisplayText(p),
-        noTemplate: !p.has_template5 && !p.is_whiteboard, pick: p }));
+        noTemplate: !p.has_template5 && !p.is_whiteboard, pick: p, pet: p }));
   }
 
   function draw() {
     const all = items();
-    const pages = Math.max(1, Math.ceil(all.length / PAGE));
-    st.page = Math.min(st.page, pages - 1);
-    listBox.replaceChildren(...all.slice(st.page * PAGE, st.page * PAGE + PAGE).map((it) => {
-      const row = el("div", { class: "sim-lib-item", title: String(it.key), onclick: () => o.onPick && o.onPick(it.pick) },
-        el("div", { class: "item-name" },
-          el("span", { class: "sim-drag-handle", title: "按住这里拖到阵格" }, "⣿"), it.label,
-          it.form ? el("span", { class: "badge form", title: "形态：" + it.form + "（拖进阵后可在精灵设置里切换）" }, it.form) : null,
-          it.noTemplate ? el("span", { class: "badge" }, "无模板") : null),
-        el("div", { class: "muted" }, it.sub));
+    const view = pageSlice(all, st.page, PAGE);
+    st.page = view.page;
+    listBox.replaceChildren(...view.items.map((it) => {
+      // 头像/属性/职业图标是增量装饰：名称、属性/职业文字、徽标全部保留（缺图时文字照样可读）
+      const meta = it.pet ? metaFromPet(it.pet) : null;
+      const row = el("div", { class: "sim-lib-item sim-lib-card", title: String(it.key), onclick: () => o.onPick && o.onPick(it.pick) },
+        avatar({ raceId: it.pick.race_id, name: it.label, elementId: it.pet ? it.pet.element : null, size: "large" }),
+        el("div", { class: "sim-lib-body" },
+          el("div", { class: "item-name" },
+            el("span", { class: "sim-drag-handle", title: "按住这里拖到阵格" }, "⣿"), it.label,
+            it.form ? el("span", { class: "badge form", title: "形态：" + it.form + "（拖进阵后可在精灵设置里切换）" }, it.form) : null,
+            it.noTemplate ? el("span", { class: "badge" }, "无模板") : null),
+          el("div", { class: "item-meta" },
+            attrIcon(it.pet ? it.pet.element : null, it.pet ? ELEMENTS[it.pet.element] : null),
+            // 与布阵格同一映射：每个特殊职业 + 基础职业各一枚（按官方编号取帧，未知职业出文字）
+            jobIcons(meta),
+            el("span", { class: "muted" }, it.sub))));
       if (!o.roster) makeDraggable(row, { kind: "library", team: o.team, pet: it.pick, label: it.label },
         { onDropTarget: o.onDropTarget, touchHandle: ".sim-drag-handle" });
       return row;
@@ -228,14 +267,16 @@ export async function createLibrary(container, opts) {
     if (!all.length) listBox.append(el("div", { class: "muted" }, "没有符合条件的精灵"));
     pager.replaceChildren(
       el("button", { onclick: () => { if (st.page > 0) { st.page -= 1; draw(); } } }, "◀"),
-      el("span", {}, (st.page + 1) + " / " + pages + "（共 " + all.length + " 只）"),
-      el("button", { onclick: () => { if (st.page < pages - 1) { st.page += 1; draw(); } } }, "▶"));
+      el("span", {}, (view.page + 1) + " / " + view.pages + "（共 " + view.total + " 只）"),
+      el("button", { onclick: () => { if (st.page < view.pages - 1) { st.page += 1; draw(); } } }, "▶"));
     drawSummary();
   }
 
   function drawSummary() {
     const total = pets ? pets.length : (o.roster || []).length;
-    summary.replaceChildren("当前条件：" + conditionText(st, defs) + "　（图鉴共 " + total + " 只）");
+    // 顺序口径写在这里（后端给什么就说什么）：搜索/筛选/清空都只改集合，顺序始终是官方新品顺序
+    const tail = pets ? "，" + ordering : "";
+    summary.replaceChildren("当前条件：" + conditionText(st, defs) + "　（图鉴共 " + total + " 只" + tail + "）");
     // 原生 replaceChildren 会把 null 插成文字「null」：分组可用时必须传空列表，不能传 null
     warn.replaceChildren(...(hasGroups(defs) ? [] : [el("div", { class: "sim-warn" },
       "后端 /api/catalog 未提供职业分组（groups/job_groups），三组多选暂不可用；请确认后端版本。")]));

@@ -1,5 +1,5 @@
 // 时间轴：按战报记录分组（旧版无 record 时按大回合/完整回合分组），只渲染当前记录前后各 2 组
-import { el } from "./util.js";
+import { el, keyActivate } from "./util.js";
 import { summarize } from "./state.js";
 
 const WINDOW = 2;
@@ -67,7 +67,9 @@ export function createTimeline(container, log, nameOf, opts) {
         const cls = ["event"];
         if (i === current) cls.push("selected");
         if (opts.flagged && opts.flagged(i)) cls.push("flag");
-        nodes.push(el("div", { class: cls.join(" "), "data-i": i, onclick: () => select(i) }, summarize(log[i], nameOf)));
+        const text = summarize(log[i], nameOf);
+        nodes.push(el("div", { class: cls.join(" "), "data-i": i, onclick: () => select(i),
+          ...keyActivate(() => select(i), text) }, text));
       }
     }
     list.replaceChildren(...nodes);

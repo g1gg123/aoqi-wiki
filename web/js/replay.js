@@ -1,8 +1,9 @@
 // 单场重放：标题 + 模块标签 + 协议诊断 + 差异列表 + 九宫格 + 时间轴 + 详情。mountReplay 只依赖传入数据，可复用。
 import { api } from "./api.js";
-import { el, fill, fmt, rateClass, shortName } from "./util.js";
+import { el, fill, fmt, keyActivate, rateClass, shortName } from "./util.js";
 import { foldState } from "./state.js";
 import { renderBoard } from "./board.js";
+import { buildIndex } from "./sim/meta.js";
 import { createTimeline } from "./timeline.js";
 import { renderDetail } from "./detail.js";
 import { buildDiagnostics, locateRecord, locateRecordIndex, renderDiagnostics } from "./diagnostics.js";
@@ -11,6 +12,28 @@ import { readFilters, readUnit, readView, renderSimRecords, saveFilters, saveUni
 const DAMAGE_KEYS = ["damage_single", "damage_multi", "damage_range"];
 // 模拟回放里默认隐藏的记录边界标记（查看器真实重放的默认隐藏集合不变）
 const SIM_HIDDEN_EVENTS = ["完整回合开始", "完整回合结束", "出手结束"];
+
+/**
+ * 单位列表 → 图鉴元信息索引（`{raceId: metaFromPet(...)}`），只用来给九宫格补属性/职业图标。
+ *
+ * 纯装饰用途：拿不到就返回 `{}`（官方资源不可用、旧数据没有 race_id、接口失败都不影响页面），
+ * 九宫格照常显示头像占位与全部文本。**不会**因为这里失败而让重放页报错。
+ */
+export async function unitMetaIndex(units) {
+  const races = [];
+  for (const u of units || []) {
+    const race = u && u.race_id;
+    if (race === null || race === undefined || !Number.isFinite(Number(race))) continue;
+    if (!races.includes(Number(race))) races.push(Number(race));
+  }
+  if (!races.length) return {};
+  try {
+    const catalog = await api.catalog({ race: races.join(",") });
+    return buildIndex((catalog && catalog.pets) || []);
+  } catch (err) {
+    return {};
+  }
+}
 
 function damageDiffs(samples, key) {
   return (samples || []).filter((s) => {
@@ -51,6 +74,8 @@ export function mountReplay(c, data, options) {
 
   // simulated：试用模拟的独立运行，没有战报可对照，不显示一致率与旧版提示
   const simulated = !!options.simulated;
+  // 图鉴元信息（属性/职业图标）由调用方传入：mountReplay 依旧只依赖传入数据，不自己发请求
+  const metaIndex = options.meta || null;
   c.append(el("h2", {}, (options.title || "") + (simulated ? "　" : "　战报 ") + (data.battle_id ?? "—") + "　" + (data.status || "")));
   if (!simulated) c.append(el("div", {}, "伤害逐点 " + fmt(exact) + " / " + fmt(total) + "　落在区间 " + fmt(fit) + " / " + fmt(total)));
   if (legacy && !simulated) c.append(el("div", { class: "notice" }, "这份重放结果是旧版生成的，差异定位按大回合/完整回合近似，请用新版 replay 重新生成"));
@@ -141,7 +166,8 @@ export function mountReplay(c, data, options) {
   let highlight = { actor: null, targets: new Set() };
   const showState = (i) => {
     const state = foldState(units, log, i);
-    renderBoard(boardBox, state, highlight, (uid) => renderDetail(detailBox, { kind: "unit", data: state.units[uid] }));
+    renderBoard(boardBox, state, highlight, (uid) => renderDetail(detailBox, { kind: "unit", data: state.units[uid] }),
+      { meta: metaIndex });
   };
   const timeline = createTimeline(timelineBox, log, nameOf, {
     legacy, flagged, hidden: new Set(["计数", "同步", "阵营资源", "效果", "通灵预测"].concat(simulated ? SIM_HIDDEN_EVENTS : [])),
@@ -223,28 +249,35 @@ export function mountReplay(c, data, options) {
     flags = flagSet();
     const list = visibleDiffs();
     diffBox.replaceChildren(el("div", { class: "muted" }, (module ? moduleName[module] : "全部模块") + "：" + list.length + " 条差异"),
-      ...list.map((d) => el("div", { class: "diff" + (d === selectedDiff ? " selected" : ""), onclick: () => {
-        selectedDiff = d;
-        highlight = { actor: d.unit || null, targets: new Set([d.target].filter(Boolean)) };
-        const idx = locate(d);
-        drawDiffs();
-        if (idx >= 0) timeline.select(idx); else showState(log.length - 1);
-        selectedDiff = d;
-        renderDetail(detailBox, { kind: d.sample ? "event" : "diff",
-          data: d.sample ? Object.assign({ type: "伤害", value: d.sample.actual }, d.sample) : d, sample: d.sample });
-      } },
+      ...list.map((d) => {
+        const pick = () => {
+          selectedDiff = d;
+          highlight = { actor: d.unit || null, targets: new Set([d.target].filter(Boolean)) };
+          const idx = locate(d);
+          drawDiffs();
+          if (idx >= 0) timeline.select(idx); else showState(log.length - 1);
+          selectedDiff = d;
+          renderDetail(detailBox, { kind: d.sample ? "event" : "diff",
+            data: d.sample ? Object.assign({ type: "伤害", value: d.sample.actual }, d.sample) : d, sample: d.sample });
+        };
+        return el("div", { class: "diff" + (d === selectedDiff ? " selected" : ""), onclick: pick,
+          ...keyActivate(pick, "差异 " + (d.record ?? "") + " " + nameOf(d.unit)) },
         el("div", {}, el("span", { class: "mod" }, moduleName[d.module] + "　"), "#" + (d.record ?? "—") + " R" + (d.round ?? "?") + (d.turn !== undefined ? " T" + d.turn : "")),
         el("div", {}, nameOf(d.unit) + (d.target ? " → " + nameOf(d.target) : "")),
         el("div", {}, "战报 " + fmt(d.expected) + "　预测 " + fmt(d.predicted) +
-          (d.range ? "　区间 " + fmt(d.range[0]) + "～" + fmt(d.range[1]) : "")))));
+          (d.range ? "　区间 " + fmt(d.range[0]) + "～" + fmt(d.range[1]) : "")));
+      }));
     timeline.redraw();
   }
 
   function drawChips() {
-    chips.replaceChildren(...checks.map((x) => el("span", {
-      class: "chip " + rateClass(x.matched, x.checked) + (module === x.key ? " active" : ""),
-      onclick: () => { module = module === x.key ? null : x.key; drawChips(); drawDiffs(); },
-    }, x.name + " " + x.matched + "/" + x.checked)));
+    chips.replaceChildren(...checks.map((x) => {
+      const pick = () => { module = module === x.key ? null : x.key; drawChips(); drawDiffs(); };
+      return el("span", {
+        class: "chip " + rateClass(x.matched, x.checked) + (module === x.key ? " active" : ""),
+        onclick: pick, ...keyActivate(pick, "按模块筛选 " + x.name),
+      }, x.name + " " + x.matched + "/" + x.checked);
+    }));
   }
 
   drawChips();
@@ -255,5 +288,6 @@ export function mountReplay(c, data, options) {
 export async function render(c, params) {
   const path = params.get("path");
   const data = await api.replay(path);
-  mountReplay(c, data, { module: params.get("module"), title: path });
+  const meta = await unitMetaIndex(data.units);
+  mountReplay(c, data, { module: params.get("module"), title: path, meta });
 }

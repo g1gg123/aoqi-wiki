@@ -1,0 +1,2543 @@
+{
+ "schema": "aoqi/flash-avatar-final-delivery/1",
+ "generated_at": "2026-10-29T03:38:42+08:00",
+ "manifest_generated_at": "2026-10-28T20:32:59+0800",
+ "assets_root": "web/assets/official",
+ "asset_file_count": 478,
+ "assets": [
+  {
+   "path": "web/assets/official/README.md",
+   "bytes": 5331,
+   "sha256": "c90a266f67222906a81b4429b0571fa6922433c41377e286ac0ac69453733724"
+  },
+  {
+   "path": "web/assets/official/attr/神光.png",
+   "bytes": 2524,
+   "sha256": "b6b504dbe9c2275aaac1e7a4841e7607f834f8905ce65c17199ecdcecc39db23"
+  },
+  {
+   "path": "web/assets/official/attr/神幻.png",
+   "bytes": 2455,
+   "sha256": "d963fd58918b38707999afa03468c8dfa586a15f51ff8f128c92ff6bee2d76ca"
+  },
+  {
+   "path": "web/assets/official/attr/神无极.png",
+   "bytes": 2747,
+   "sha256": "c534873bd051c836e5a82600747d982818e5f04665e384ee73770fbe43131afd"
+  },
+  {
+   "path": "web/assets/official/attr/神暗.png",
+   "bytes": 2602,
+   "sha256": "e4072f258b2f10436140b16ac6329fbc2faa45ae63a63985d8a315f24f626248"
+  },
+  {
+   "path": "web/assets/official/attr/神水.png",
+   "bytes": 2378,
+   "sha256": "096a764af8e33726d629a4371b7159fd930d09878db54193682211bbb10703e9"
+  },
+  {
+   "path": "web/assets/official/attr/神火.png",
+   "bytes": 2436,
+   "sha256": "bd29d0e1efeffc2f78e5b4b04d502d3d85d5afdff9937555baf0e14c80b34ac7"
+  },
+  {
+   "path": "web/assets/official/attr/神灵.png",
+   "bytes": 2878,
+   "sha256": "6f567cb3fad7b7a33ea860287e61eb29d59f44ffa407edc4cabe36eaa9e70be2"
+  },
+  {
+   "path": "web/assets/official/attr/神草.png",
+   "bytes": 2930,
+   "sha256": "c238ae67181b99befb4ffd5145f1649e07b5457ad933dcb4d89614268db7b5db"
+  },
+  {
+   "path": "web/assets/official/flash_native_icons.json",
+   "bytes": 27580,
+   "sha256": "cfa367026b3d82784f03bc583e785df96c5aa70b6e819cff6f2ac02988ad991b"
+  },
+  {
+   "path": "web/assets/official/job/元素师.png",
+   "bytes": 4113,
+   "sha256": "2ed1ab1e19eb75bbde85fc84b9376e3d7787836cf08f4d88d387ee4c7fa38108"
+  },
+  {
+   "path": "web/assets/official/job/利爪.png",
+   "bytes": 1807,
+   "sha256": "d2b76afe919580e028bcb947c7aced14095d7d1cd1dc2d022ed2369f1c9401ac"
+  },
+  {
+   "path": "web/assets/official/job/召唤师.png",
+   "bytes": 2458,
+   "sha256": "6d0e740e77d7de2fa0b31177d8f6173b94635fad63df98143c277f4886c1b24a"
+  },
+  {
+   "path": "web/assets/official/job/天觉者.png",
+   "bytes": 3374,
+   "sha256": "210fc5d48678f01d980cbe837bf57c74259cc24e719eaaaec7d60944f0be81b4"
+  },
+  {
+   "path": "web/assets/official/job/射击.png",
+   "bytes": 1832,
+   "sha256": "dc91f9bbb9f74d64796695bf4e48ed00a09df2e246a24724cc0ea2f9c883c51c"
+  },
+  {
+   "path": "web/assets/official/job/巨人.png",
+   "bytes": 1827,
+   "sha256": "239f0f3c94e241f0defa0159a50210658492349f76b7251096786d74442002c3"
+  },
+  {
+   "path": "web/assets/official/job/平衡.png",
+   "bytes": 1704,
+   "sha256": "467952153ac6af332c74794a5e5b00494a15aeed4160c8fbcc9f41abfd829a2f"
+  },
+  {
+   "path": "web/assets/official/job/幻元师.png",
+   "bytes": 3697,
+   "sha256": "f13b3c3aaad958572ab5a1110033608899c09aad3404ad2602656441aa606c9e"
+  },
+  {
+   "path": "web/assets/official/job/治疗.png",
+   "bytes": 1956,
+   "sha256": "21332f323ca8142bd08ad6ea3002676856090ab4dd9a1c1973cc46561d8b7208"
+  },
+  {
+   "path": "web/assets/official/job/神召唤师.png",
+   "bytes": 4482,
+   "sha256": "2138e723a8cdd5a9201ea973902618bc6632ff5c6ce34c6af9f78b1b26457e56"
+  },
+  {
+   "path": "web/assets/official/job/神召唤师_元素师.png",
+   "bytes": 3981,
+   "sha256": "77f4c30670e8e87d22c98340686d6d67f0eedf9722ffd41e91bd98834e003e53"
+  },
+  {
+   "path": "web/assets/official/job/神巨人.png",
+   "bytes": 3825,
+   "sha256": "ca4bd33b29af7f6de38523997f343c3bd56c0f868a0da579b1d1de86cfe4cc8a"
+  },
+  {
+   "path": "web/assets/official/job/神平衡.png",
+   "bytes": 3361,
+   "sha256": "4f07c8ac74d8ff926444c91396e8581b17b670cced96bceedc2ae1cced13821b"
+  },
+  {
+   "path": "web/assets/official/job/神攻.png",
+   "bytes": 3368,
+   "sha256": "478e0c3ee9688086f4a574c4bf004711ea107d44655e99e8ad071db2121f5a60"
+  },
+  {
+   "path": "web/assets/official/job/神盾.png",
+   "bytes": 3837,
+   "sha256": "66810147f932e9e5dcafe8872cb3581654dec29f0eb7015515971ad2758e3049"
+  },
+  {
+   "path": "web/assets/official/job/神英雄.png",
+   "bytes": 4447,
+   "sha256": "e54792b0074e888262af2b2bec6e81aee4acdd0dc3821f7da18f9d4b810ca0d4"
+  },
+  {
+   "path": "web/assets/official/job/神速.png",
+   "bytes": 3696,
+   "sha256": "b58eedae9373295004e740dacc608a694205298ccfc42ebb7aec788e26a43a94"
+  },
+  {
+   "path": "web/assets/official/job/肉盾.png",
+   "bytes": 1888,
+   "sha256": "90fc71410bd0974aeabfa298eb564a7f90bd875445e01c84b0b40b76ca4b3dc7"
+  },
+  {
+   "path": "web/assets/official/job/英雄.png",
+   "bytes": 2184,
+   "sha256": "57bb39bda561363e8ceb44c8d2118b64dde77b550dcf102092a6cb03ef808a06"
+  },
+  {
+   "path": "web/assets/official/job/赋能师.png",
+   "bytes": 4136,
+   "sha256": "e109c9140b50d8fba5035f744577cd01605fd61348c617dad0f3973637296daf"
+  },
+  {
+   "path": "web/assets/official/job/赋能师_神召唤师.png",
+   "bytes": 4342,
+   "sha256": "797d20ad89adc377fb69abe9b30d52c03955d32a47e2c80a74aa8e010911af7b"
+  },
+  {
+   "path": "web/assets/official/job/赋能师_通灵师.png",
+   "bytes": 4240,
+   "sha256": "857e30c979eeefe70a300a63b1f9e5a489893c1f736aa2c28ab4760bfdb6cdbb"
+  },
+  {
+   "path": "web/assets/official/job/超级英雄.png",
+   "bytes": 3633,
+   "sha256": "77eca8247827204aeb82eec06f3c286b57ae3f3887bf58cba4fec14970124cac"
+  },
+  {
+   "path": "web/assets/official/job/超级英雄_元素师.png",
+   "bytes": 3910,
+   "sha256": "2434e411b62ec23a4fbdfd9218d55326149e116b01f85f0287719cf8998dadd3"
+  },
+  {
+   "path": "web/assets/official/job/超级英雄_神召唤师.png",
+   "bytes": 3713,
+   "sha256": "6811f69e6a9b7ca38fa1aa813ee9f89ae7ab69ff29614f5a821921876f738399"
+  },
+  {
+   "path": "web/assets/official/job/通灵师.png",
+   "bytes": 3590,
+   "sha256": "4c2c13ddb708a63f56d6d8810aa81ab8049cb1d63168465f4861577bbf6a0d5d"
+  },
+  {
+   "path": "web/assets/official/job/通灵师_元素师.png",
+   "bytes": 3724,
+   "sha256": "fb6c7c20015018a35465ccd30d68befe1b53bfe1dc59026650dd864c708376a1"
+  },
+  {
+   "path": "web/assets/official/job/通灵师_幻元师.png",
+   "bytes": 4023,
+   "sha256": "89bc95947d4f99357599ba8bfd13f10f15a66552ef27f35d0825da4e6bc93ec4"
+  },
+  {
+   "path": "web/assets/official/job/魔法.png",
+   "bytes": 2037,
+   "sha256": "e2942fee71a0a5eca1d8648db6f567aa521bbb23a82f77b7226516b48652fa05"
+  },
+  {
+   "path": "web/assets/official/job/龙骑.png",
+   "bytes": 2134,
+   "sha256": "0d248c117ad8d91d1da72881c397a8ea73ae8b7f212cfbaec78e4df2ec9df583"
+  },
+  {
+   "path": "web/assets/official/manifest.json",
+   "bytes": 1716496,
+   "sha256": "ff38bcb9284de91ec1e0dff394e989221353bd04e1854b41584fcb141819f215"
+  },
+  {
+   "path": "web/assets/official/peticon/5202.png",
+   "bytes": 9181,
+   "sha256": "d280fda8b8c86a4b928f227995a985373ae22a14f6d8822901c9b95083f4052b"
+  },
+  {
+   "path": "web/assets/official/peticon/5204.png",
+   "bytes": 8436,
+   "sha256": "7217a0632c36da430c28db7f5bfc6e677c1c4bfeea86287098a654231bf61ed4"
+  },
+  {
+   "path": "web/assets/official/peticon/5213.png",
+   "bytes": 8318,
+   "sha256": "ffb83848a8d19699f815679508abbc537a0f637dddc7f80ad8fb7e2453a9234a"
+  },
+  {
+   "path": "web/assets/official/peticon/5220.jpg",
+   "bytes": 11832,
+   "sha256": "e980d7dddfad973d493b5c69985e91d9bd5aab56e27c878d6b7dd92b82ad3df1"
+  },
+  {
+   "path": "web/assets/official/peticon/5220.png",
+   "bytes": 11097,
+   "sha256": "faac1101efc89e643c335c54a6eac8f84a1caa793de9dd18c4f8c846c73cde65"
+  },
+  {
+   "path": "web/assets/official/peticon/5224.png",
+   "bytes": 10379,
+   "sha256": "0e869a1f958d97ea41ca822ef95b4c2078ef6145fee9d79ea737436fb5273565"
+  },
+  {
+   "path": "web/assets/official/peticon/5230.jpg",
+   "bytes": 11832,
+   "sha256": "e980d7dddfad973d493b5c69985e91d9bd5aab56e27c878d6b7dd92b82ad3df1"
+  },
+  {
+   "path": "web/assets/official/peticon/5230.png",
+   "bytes": 11152,
+   "sha256": "9dfd7311aad383193f792c2cc962f102d711e45d2446e3fcfec008e893726ba4"
+  },
+  {
+   "path": "web/assets/official/peticon/5248.jpg",
+   "bytes": 6063,
+   "sha256": "f82202832f4bc95e56c5457e7e975ca2d7bfe986bea6987add6d84d90a953f56"
+  },
+  {
+   "path": "web/assets/official/peticon/5248.png",
+   "bytes": 9382,
+   "sha256": "3289706a79b2839a94fdf8ff7b726fd94bd5d1f9e890b920a3bef8298c6483c2"
+  },
+  {
+   "path": "web/assets/official/peticon/5260.png",
+   "bytes": 9403,
+   "sha256": "242269997efd7310e8c337e980a8642bc5b7c901382e1219c8ca62029f67af3a"
+  },
+  {
+   "path": "web/assets/official/peticon/5262.jpg",
+   "bytes": 9606,
+   "sha256": "e03568f2805ad00d66ba9cd912b860c4da2bc7937cbc1f8459699e106613ba63"
+  },
+  {
+   "path": "web/assets/official/peticon/5262.png",
+   "bytes": 10755,
+   "sha256": "ae0a6a5f4d8da217e632f115d51c18a6bafab6621909e5bc4420670a0c75da4e"
+  },
+  {
+   "path": "web/assets/official/peticon/5263.jpg",
+   "bytes": 44038,
+   "sha256": "850631afa933bd367c64c4cf0562d8017e6b07452c7328e1d238897c3c932043"
+  },
+  {
+   "path": "web/assets/official/peticon/5263.png",
+   "bytes": 10413,
+   "sha256": "24b1ea2cc4b21a20f80e485b7be2a9605893da9d1e5352e04844d17dd7d71053"
+  },
+  {
+   "path": "web/assets/official/peticon/5269.png",
+   "bytes": 9416,
+   "sha256": "fb85e7d585b710742d422f66565666418a17609a3b9c2ac6db6dd24e646ea994"
+  },
+  {
+   "path": "web/assets/official/peticon/5273.jpg",
+   "bytes": 14453,
+   "sha256": "9739d9c3259d4aaca765804f967b183a513e8f118fae45d589c56006e556ad3a"
+  },
+  {
+   "path": "web/assets/official/peticon/5273.png",
+   "bytes": 8621,
+   "sha256": "0127f5baf4a4341242f04c785a2829b1882ca358dfa512b1eb4a1ee254ff873c"
+  },
+  {
+   "path": "web/assets/official/peticon/5277.jpg",
+   "bytes": 6766,
+   "sha256": "fe0aac7611ac1f953b4edf1192ac4e33aae90b6e80cbdbe38a9923d9555322a4"
+  },
+  {
+   "path": "web/assets/official/peticon/5277.png",
+   "bytes": 9599,
+   "sha256": "12ef1e31b3e5875b081984da0bc00dbb5be6665d17a78710c219188ba3c54534"
+  },
+  {
+   "path": "web/assets/official/peticon/5281.jpg",
+   "bytes": 14453,
+   "sha256": "9739d9c3259d4aaca765804f967b183a513e8f118fae45d589c56006e556ad3a"
+  },
+  {
+   "path": "web/assets/official/peticon/5281.png",
+   "bytes": 8826,
+   "sha256": "e1566375921e6b497c7e530f9f86f005d86de99b76963a2d1e19881d61360196"
+  },
+  {
+   "path": "web/assets/official/peticon/5284.png",
+   "bytes": 8837,
+   "sha256": "c726c967d050e1f87af32d159c1db02464cddab00c297e727618745a8a1307bf"
+  },
+  {
+   "path": "web/assets/official/peticon/5285.jpg",
+   "bytes": 9606,
+   "sha256": "e03568f2805ad00d66ba9cd912b860c4da2bc7937cbc1f8459699e106613ba63"
+  },
+  {
+   "path": "web/assets/official/peticon/5285.png",
+   "bytes": 10753,
+   "sha256": "51ea67ff43a16e40636ee2eec3f494791650b0550565b5471ec57f7b83687a3b"
+  },
+  {
+   "path": "web/assets/official/peticon/5286.jpg",
+   "bytes": 44038,
+   "sha256": "850631afa933bd367c64c4cf0562d8017e6b07452c7328e1d238897c3c932043"
+  },
+  {
+   "path": "web/assets/official/peticon/5286.png",
+   "bytes": 10413,
+   "sha256": "24b1ea2cc4b21a20f80e485b7be2a9605893da9d1e5352e04844d17dd7d71053"
+  },
+  {
+   "path": "web/assets/official/peticon/5287.png",
+   "bytes": 8837,
+   "sha256": "c726c967d050e1f87af32d159c1db02464cddab00c297e727618745a8a1307bf"
+  },
+  {
+   "path": "web/assets/official/peticon/5298.jpg",
+   "bytes": 45938,
+   "sha256": "a14ff4595b9fff2f88262923e085eadc31a04bf4afac691c7a72ff7a19286352"
+  },
+  {
+   "path": "web/assets/official/peticon/5298.png",
+   "bytes": 9528,
+   "sha256": "eba12b732c1677f8ed9a1d56237be1ee9358d0e6674d17af787015a1b3b5aecb"
+  },
+  {
+   "path": "web/assets/official/peticon/5308.jpg",
+   "bytes": 7494,
+   "sha256": "f3c91fec700f53d0e18fc4fb6e1347ac10382ae1684be234b580309739c269f2"
+  },
+  {
+   "path": "web/assets/official/peticon/5308.png",
+   "bytes": 9891,
+   "sha256": "52e6f17d5c51c6830d39bb7f5abca6e9357525ddd92747ae83e8d294dc4d9be3"
+  },
+  {
+   "path": "web/assets/official/peticon/5310.png",
+   "bytes": 10246,
+   "sha256": "2c06de46ec7e69cd392c638fdaf645a12235e356f323a6431518cb739fea74e6"
+  },
+  {
+   "path": "web/assets/official/peticon/5329.jpg",
+   "bytes": 48198,
+   "sha256": "4ddeba9ff98842d8a12b4f93017b5b6256f4e7d9d5056d2d05dc486fb1072cfb"
+  },
+  {
+   "path": "web/assets/official/peticon/5329.png",
+   "bytes": 10104,
+   "sha256": "74b9372fb5a5911b6d1d5a5e0721c66ac966d5ab2567846fa5e1683457b3ae2d"
+  },
+  {
+   "path": "web/assets/official/peticon/5335.png",
+   "bytes": 9892,
+   "sha256": "f632588bdb726d0eba79d757f43b88b600c0ded034db8a8c7c02824a2f79576a"
+  },
+  {
+   "path": "web/assets/official/peticon/5339.png",
+   "bytes": 9892,
+   "sha256": "f632588bdb726d0eba79d757f43b88b600c0ded034db8a8c7c02824a2f79576a"
+  },
+  {
+   "path": "web/assets/official/peticon/5348.png",
+   "bytes": 9892,
+   "sha256": "0e09c3787b2ce7e40024a1044f0fa15dfdfd76a6ea9e42f2038d9a5e6fdeed9f"
+  },
+  {
+   "path": "web/assets/official/peticon/5351.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/5351.png",
+   "bytes": 9150,
+   "sha256": "8075e5aed47e1ba6e24f7ac6824f7b174d09404c6d40a73f8e9fcf7ccc8697c6"
+  },
+  {
+   "path": "web/assets/official/peticon/5356.jpg",
+   "bytes": 7454,
+   "sha256": "288426e08c23f114fea33d0ba74e4642b26f3f28b013594b13792195af86730d"
+  },
+  {
+   "path": "web/assets/official/peticon/5356.png",
+   "bytes": 9977,
+   "sha256": "ad93af6d9aab9b88e543fdd1e84b3ec13bb345d8610cdfa87b4bb9ebdaaf7d18"
+  },
+  {
+   "path": "web/assets/official/peticon/5366.jpg",
+   "bytes": 6398,
+   "sha256": "64467b6eef6994f489d83f81202040447f2b4b39db1e67657d6d6cd7947a468d"
+  },
+  {
+   "path": "web/assets/official/peticon/5366.png",
+   "bytes": 8570,
+   "sha256": "dd41de5134f348b2cc11386bc5c1291511591ba5a611828fa937c70abf8793db"
+  },
+  {
+   "path": "web/assets/official/peticon/5373.jpg",
+   "bytes": 9057,
+   "sha256": "521effde02d46c624e652885167eebf33d55961f7762a5f6e9d53fc1aa7d9170"
+  },
+  {
+   "path": "web/assets/official/peticon/5373.png",
+   "bytes": 9743,
+   "sha256": "f67ad9c728fb9d2bc8e3856ddc477fd2e7b34609bd865109aec152c45c18988d"
+  },
+  {
+   "path": "web/assets/official/peticon/5375.jpg",
+   "bytes": 22266,
+   "sha256": "8ecb756695bf85cbe0209ff03fa6d0b5f3d9e91a9ecbb9299733eef5c652f6a9"
+  },
+  {
+   "path": "web/assets/official/peticon/5375.png",
+   "bytes": 10291,
+   "sha256": "d89fa76e74b7149b7d9964ffde654c8b419df65d4d63f7389f4230e4dff70ac6"
+  },
+  {
+   "path": "web/assets/official/peticon/5377.png",
+   "bytes": 10537,
+   "sha256": "a7b91e50e612e84366a899a48cc12ba531b1182f59da963c4c36cd4e6c79ce45"
+  },
+  {
+   "path": "web/assets/official/peticon/5381.jpg",
+   "bytes": 9057,
+   "sha256": "521effde02d46c624e652885167eebf33d55961f7762a5f6e9d53fc1aa7d9170"
+  },
+  {
+   "path": "web/assets/official/peticon/5381.png",
+   "bytes": 10076,
+   "sha256": "9aeef9155033e0a338c3abd02cdc996d8225d6e1230bbaad513ed5f55c41d5e8"
+  },
+  {
+   "path": "web/assets/official/peticon/5383.jpg",
+   "bytes": 22266,
+   "sha256": "8ecb756695bf85cbe0209ff03fa6d0b5f3d9e91a9ecbb9299733eef5c652f6a9"
+  },
+  {
+   "path": "web/assets/official/peticon/5383.png",
+   "bytes": 10435,
+   "sha256": "2e39fbcbb9d0e7c3d8b7876cd750c5ea37c8e3917c5ff3949d2ef6b335f83ebd"
+  },
+  {
+   "path": "web/assets/official/peticon/5390.jpg",
+   "bytes": 9606,
+   "sha256": "e03568f2805ad00d66ba9cd912b860c4da2bc7937cbc1f8459699e106613ba63"
+  },
+  {
+   "path": "web/assets/official/peticon/5390.png",
+   "bytes": 10756,
+   "sha256": "dc47ebd91cedac53b99a0d1214e48972d7ba89de9299b50c5f2c8747ef43fd2a"
+  },
+  {
+   "path": "web/assets/official/peticon/5391.jpg",
+   "bytes": 44038,
+   "sha256": "850631afa933bd367c64c4cf0562d8017e6b07452c7328e1d238897c3c932043"
+  },
+  {
+   "path": "web/assets/official/peticon/5391.png",
+   "bytes": 10423,
+   "sha256": "244324de890d437c7458367677556b4db6baab823cd92fc00eada3cdbc2d2869"
+  },
+  {
+   "path": "web/assets/official/peticon/5392.png",
+   "bytes": 8842,
+   "sha256": "fb8ef57b9aa192403e384de390efd0851fdc2a91bf5dbefddf28e9c0e0a8cac3"
+  },
+  {
+   "path": "web/assets/official/peticon/5404.png",
+   "bytes": 9850,
+   "sha256": "bbee1ab495d07e6e4f9c96714a983b4daca072656dad51a8aca8d07a733be412"
+  },
+  {
+   "path": "web/assets/official/peticon/5407.jpg",
+   "bytes": 6434,
+   "sha256": "a2d3a4effba6440ca002ef6fac29831b6cae54422241c44c5a2a5f861cdccd92"
+  },
+  {
+   "path": "web/assets/official/peticon/5407.png",
+   "bytes": 10355,
+   "sha256": "dec12136e9ec4c8eaab3ff458938496704bdb789b71377b4d77b3816bdbe282d"
+  },
+  {
+   "path": "web/assets/official/peticon/5409.jpg",
+   "bytes": 44737,
+   "sha256": "f1560442d1ac9b59b1ec22aebc6a83a1a6448fd9b45d9f3cb4d9b1246fee793d"
+  },
+  {
+   "path": "web/assets/official/peticon/5409.png",
+   "bytes": 11187,
+   "sha256": "6ce31ad611a62bb7233d3579e2f889f4527eb1c79374fd45f35c0e5b3856b513"
+  },
+  {
+   "path": "web/assets/official/peticon/5411.jpg",
+   "bytes": 47558,
+   "sha256": "8bf606b1f0421df128ccf96a8799256a32a83bccd2360fc71a09558d1fe7aa86"
+  },
+  {
+   "path": "web/assets/official/peticon/5411.png",
+   "bytes": 10426,
+   "sha256": "85e7adfb65ed3b4d3feaac17c56b96162f4ab88f9f0fe643160b1799972a027d"
+  },
+  {
+   "path": "web/assets/official/peticon/5420.jpg",
+   "bytes": 7708,
+   "sha256": "3e93eeae3380be528fe5086680656a32c597fcb1b191e59bb849e218fff3b0ff"
+  },
+  {
+   "path": "web/assets/official/peticon/5420.png",
+   "bytes": 8946,
+   "sha256": "a4af261bc68c0c18f208c94d832f714d704472ae9e3ea5cdfefe7e6a33e2762a"
+  },
+  {
+   "path": "web/assets/official/peticon/5421.jpg",
+   "bytes": 7708,
+   "sha256": "3e93eeae3380be528fe5086680656a32c597fcb1b191e59bb849e218fff3b0ff"
+  },
+  {
+   "path": "web/assets/official/peticon/5421.png",
+   "bytes": 10252,
+   "sha256": "e873a5ceaafe1e5eee4e80d672bf3af09e132bf405300a7d34ca8c5337c9a159"
+  },
+  {
+   "path": "web/assets/official/peticon/5422.jpg",
+   "bytes": 7586,
+   "sha256": "79884a2bdd807b09af68d110bf5ea6e57ec86b59fbdf86a0516e841d6046bcf0"
+  },
+  {
+   "path": "web/assets/official/peticon/5422.png",
+   "bytes": 8580,
+   "sha256": "28aa75a23342bb0dce564be33332a3cc6ca03add3918d631e859a7a985b69719"
+  },
+  {
+   "path": "web/assets/official/peticon/5423.jpg",
+   "bytes": 7586,
+   "sha256": "79884a2bdd807b09af68d110bf5ea6e57ec86b59fbdf86a0516e841d6046bcf0"
+  },
+  {
+   "path": "web/assets/official/peticon/5423.png",
+   "bytes": 9656,
+   "sha256": "b06ae8ad5ff1da1a7a20a3a24521a6e08753a68c6b1cc1363129e34c29b9705e"
+  },
+  {
+   "path": "web/assets/official/peticon/5428.jpg",
+   "bytes": 36878,
+   "sha256": "86de7822f583a99d5d99e023baf339b071b195b8ac92f5beb8e475b175db479b"
+  },
+  {
+   "path": "web/assets/official/peticon/5428.png",
+   "bytes": 10051,
+   "sha256": "03ebde7944f466bc26039941a0583c40847273075702cffc63ebdb5c1a9e67d5"
+  },
+  {
+   "path": "web/assets/official/peticon/5429.jpg",
+   "bytes": 36878,
+   "sha256": "86de7822f583a99d5d99e023baf339b071b195b8ac92f5beb8e475b175db479b"
+  },
+  {
+   "path": "web/assets/official/peticon/5429.png",
+   "bytes": 10132,
+   "sha256": "c20f347335fd574325e9ab3c042ae9b1de0922b1e81b9e5e79d90b8b85696c70"
+  },
+  {
+   "path": "web/assets/official/peticon/5432.jpg",
+   "bytes": 7454,
+   "sha256": "288426e08c23f114fea33d0ba74e4642b26f3f28b013594b13792195af86730d"
+  },
+  {
+   "path": "web/assets/official/peticon/5432.png",
+   "bytes": 10444,
+   "sha256": "02053ac706f2f3831619aa26887d3fede93eaaa9647ce541094ceeb74f6de3a0"
+  },
+  {
+   "path": "web/assets/official/peticon/5436.jpg",
+   "bytes": 7454,
+   "sha256": "288426e08c23f114fea33d0ba74e4642b26f3f28b013594b13792195af86730d"
+  },
+  {
+   "path": "web/assets/official/peticon/5436.png",
+   "bytes": 10444,
+   "sha256": "02053ac706f2f3831619aa26887d3fede93eaaa9647ce541094ceeb74f6de3a0"
+  },
+  {
+   "path": "web/assets/official/peticon/5452.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/5452.png",
+   "bytes": 10206,
+   "sha256": "116779bcb8c646c3c71db808ad24e2f0b76d7918d46b8f8858093e8ad77494c9"
+  },
+  {
+   "path": "web/assets/official/peticon/5457.jpg",
+   "bytes": 39692,
+   "sha256": "9d349f8fcf16f435a60d1eec3c439876756bcf9e78632ab72366060f8179e439"
+  },
+  {
+   "path": "web/assets/official/peticon/5457.png",
+   "bytes": 10386,
+   "sha256": "77c7b86f20068cdcfbe3d74127f02d96ddcfb5ddf5b695ead12f789a9e2d0dd1"
+  },
+  {
+   "path": "web/assets/official/peticon/5462.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5462.png",
+   "bytes": 9511,
+   "sha256": "aa0b68abfbc5cfaf087b2c06676114775c51a113d9a4c2e7c80c289670e6f8f6"
+  },
+  {
+   "path": "web/assets/official/peticon/5480.png",
+   "bytes": 8915,
+   "sha256": "c900a120dd56bfc8fc88b97b13c1ac2ecab96c6ea85bb2a06cca294d3a873f16"
+  },
+  {
+   "path": "web/assets/official/peticon/5487.jpg",
+   "bytes": 15642,
+   "sha256": "b5d3b148e4ebc41ef04e694ae78c08ad8074b965fbafea298db2f988ac21d08d"
+  },
+  {
+   "path": "web/assets/official/peticon/5487.png",
+   "bytes": 8289,
+   "sha256": "4694e1d28a4e5c62943e3b89801283b575e5b57e0ef084c3c2c6bebf4935e54b"
+  },
+  {
+   "path": "web/assets/official/peticon/5491.jpg",
+   "bytes": 27460,
+   "sha256": "70cde89ff54f17297d673e79060b673e0fdcabf29132fe32592880b59c1f6fbe"
+  },
+  {
+   "path": "web/assets/official/peticon/5491.png",
+   "bytes": 10203,
+   "sha256": "cc21c6d87a01a0a80d87eaa3ff178a7c58738e8b116116d75ee3f3a61204a753"
+  },
+  {
+   "path": "web/assets/official/peticon/5493.png",
+   "bytes": 9825,
+   "sha256": "a747cbe86e8f181774d4dd098085b707ea279735ada7b7d3a52b52fc6afdf8a3"
+  },
+  {
+   "path": "web/assets/official/peticon/5495.jpg",
+   "bytes": 15642,
+   "sha256": "b5d3b148e4ebc41ef04e694ae78c08ad8074b965fbafea298db2f988ac21d08d"
+  },
+  {
+   "path": "web/assets/official/peticon/5495.png",
+   "bytes": 8703,
+   "sha256": "6acd37535f631bfad508a641cf4935137e3ed3b6b63e81ca759c1cd5bf8b7d64"
+  },
+  {
+   "path": "web/assets/official/peticon/5499.jpg",
+   "bytes": 27460,
+   "sha256": "70cde89ff54f17297d673e79060b673e0fdcabf29132fe32592880b59c1f6fbe"
+  },
+  {
+   "path": "web/assets/official/peticon/5499.png",
+   "bytes": 10477,
+   "sha256": "62e9e99085ac222ef73f1b9af07849ac8f20799eab9d7b476989fc959d58d594"
+  },
+  {
+   "path": "web/assets/official/peticon/5506.jpg",
+   "bytes": 5151,
+   "sha256": "25afacf95425d58d78a0582f8c74751724f3ab867eebb999dd5fb85a9cbab2d2"
+  },
+  {
+   "path": "web/assets/official/peticon/5506.png",
+   "bytes": 8832,
+   "sha256": "5fa2fec67d53bbc729aa7f9f005cdea0ca7c5de1f384ad011650434fedb5ec19"
+  },
+  {
+   "path": "web/assets/official/peticon/5508.png",
+   "bytes": 9608,
+   "sha256": "1e9446713fa2dfde5559e279150bc06871d5d57591195398d398cfff281c64b8"
+  },
+  {
+   "path": "web/assets/official/peticon/5515.png",
+   "bytes": 9092,
+   "sha256": "9a984fea40218846137565373ce01b238ea3e095b7943d2e8bf24578f2949a2e"
+  },
+  {
+   "path": "web/assets/official/peticon/5523.jpg",
+   "bytes": 2443,
+   "sha256": "365fc74414e8bcc211ee56801490815c0ac0d2b4f19ae1dd70533c5538c411fc"
+  },
+  {
+   "path": "web/assets/official/peticon/5523.png",
+   "bytes": 9569,
+   "sha256": "d6bd3bb0f77aeaa650e48007a6c79acb48e3f170b2f5235f6811e7e8270ea44a"
+  },
+  {
+   "path": "web/assets/official/peticon/5567.jpg",
+   "bytes": 6691,
+   "sha256": "5e864347315d0d834cd05352ac8b9a9e11c0e8d23de879750cffc0e59423030f"
+  },
+  {
+   "path": "web/assets/official/peticon/5567.png",
+   "bytes": 9823,
+   "sha256": "6e7df36fb3429c2f0b8be114ae487f7e83994ec7728b07b380cb917728baad63"
+  },
+  {
+   "path": "web/assets/official/peticon/5568.png",
+   "bytes": 9742,
+   "sha256": "07c61c510b96e1f8ceeb8a667302495c5d81e7897a3cd0db5ae885e6d96deea1"
+  },
+  {
+   "path": "web/assets/official/peticon/5590.png",
+   "bytes": 10303,
+   "sha256": "d9f39b65ab44c52421f8a832600c7e4bbe54e78a4b1385a75181cb2e72c40ab5"
+  },
+  {
+   "path": "web/assets/official/peticon/5619.png",
+   "bytes": 9994,
+   "sha256": "c4e65f2c3cbfd69fac8ce534d984ed0ce0ec232eb22e027705f41125113bddb0"
+  },
+  {
+   "path": "web/assets/official/peticon/5620.png",
+   "bytes": 9996,
+   "sha256": "120eb7eb7355a0df66bfbe3b7130f7849518ec9f3c23e77fc3793337508b8839"
+  },
+  {
+   "path": "web/assets/official/peticon/5621.png",
+   "bytes": 9996,
+   "sha256": "120eb7eb7355a0df66bfbe3b7130f7849518ec9f3c23e77fc3793337508b8839"
+  },
+  {
+   "path": "web/assets/official/peticon/5625.jpg",
+   "bytes": 12245,
+   "sha256": "848506f0bcd19dbf5b6547715e198d0aa835a26880e33f8a0aec52d688262f55"
+  },
+  {
+   "path": "web/assets/official/peticon/5625.png",
+   "bytes": 10156,
+   "sha256": "96ea4f2a8257a7d205e3f688a6a36c72eae483bbf0a6e90b7c2de6cd287dc5fe"
+  },
+  {
+   "path": "web/assets/official/peticon/5627.png",
+   "bytes": 11174,
+   "sha256": "4cea4568b895da58fff6045614c872312df4b11914a8a1bab0691c9e0d82c72d"
+  },
+  {
+   "path": "web/assets/official/peticon/5629.jpg",
+   "bytes": 14308,
+   "sha256": "24657827f149cc37791e18ca47e4454fadfaf33ac2b649b150019b1f28f90bb8"
+  },
+  {
+   "path": "web/assets/official/peticon/5629.png",
+   "bytes": 9486,
+   "sha256": "34bd59f5f1039fabe46e62517d7c51d586e4a46e67c0562f8d1df9e5dc4b7efe"
+  },
+  {
+   "path": "web/assets/official/peticon/5639.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5639.png",
+   "bytes": 9900,
+   "sha256": "8ee1cb0a8fbde4f5de4a1876e6e2b46ba0e7de24698dc11b7f185269e05b9bee"
+  },
+  {
+   "path": "web/assets/official/peticon/5642.jpg",
+   "bytes": 18821,
+   "sha256": "0671f565e4cfa904d2389eef5e4c0935e0ed3b32a02f8dd6c9591e858ffb964d"
+  },
+  {
+   "path": "web/assets/official/peticon/5642.png",
+   "bytes": 8662,
+   "sha256": "d2b2265dc304a8ffce7bbcaa5e3ae0505f90fb8ab07ff323d42a31bda9f46722"
+  },
+  {
+   "path": "web/assets/official/peticon/5660.jpg",
+   "bytes": 29118,
+   "sha256": "c51714e4a0743d9975fea571ddace200b47bacb6d2064400cee2f976a638a77d"
+  },
+  {
+   "path": "web/assets/official/peticon/5660.png",
+   "bytes": 9447,
+   "sha256": "27c93b2a4c32a5324558069e40791836a6f452e8cafba8fa4f9c725246363c71"
+  },
+  {
+   "path": "web/assets/official/peticon/5666.jpg",
+   "bytes": 46515,
+   "sha256": "5bfa8b8a90683d4cd72a4c2e79cdd6d37bd8454ecde25ff426ca510ce55ac047"
+  },
+  {
+   "path": "web/assets/official/peticon/5666.png",
+   "bytes": 9152,
+   "sha256": "6e49918e1f29cb31ced9940f2675d440196ea4e524553338ead556f1fac10f15"
+  },
+  {
+   "path": "web/assets/official/peticon/5667.jpg",
+   "bytes": 46515,
+   "sha256": "5bfa8b8a90683d4cd72a4c2e79cdd6d37bd8454ecde25ff426ca510ce55ac047"
+  },
+  {
+   "path": "web/assets/official/peticon/5667.png",
+   "bytes": 9152,
+   "sha256": "6e49918e1f29cb31ced9940f2675d440196ea4e524553338ead556f1fac10f15"
+  },
+  {
+   "path": "web/assets/official/peticon/5668.jpg",
+   "bytes": 47571,
+   "sha256": "f61bd212df138c4acade4d080e4a5aae18019c5dfd7c3218b3012063ecc7afb8"
+  },
+  {
+   "path": "web/assets/official/peticon/5668.png",
+   "bytes": 9119,
+   "sha256": "bdbc617461109bcf4b9443d09b49442264f371b24fdf896e6d217c318b757199"
+  },
+  {
+   "path": "web/assets/official/peticon/5677.jpg",
+   "bytes": 46354,
+   "sha256": "ad4c9ae9278a3b6437c7afbf5732b9043ba82e259ebc0eefa99d93f79c6f0e18"
+  },
+  {
+   "path": "web/assets/official/peticon/5677.png",
+   "bytes": 10790,
+   "sha256": "b93fd6ce79a5ec298d1c2801492095ee8c44173a021f4e5af99f1863cdb2e9a0"
+  },
+  {
+   "path": "web/assets/official/peticon/5679.png",
+   "bytes": 11304,
+   "sha256": "b1991dab4bd3b1d0f53b46ecf1778ade92e608483885c214ff6b89c9dd10b395"
+  },
+  {
+   "path": "web/assets/official/peticon/5682.jpg",
+   "bytes": 5028,
+   "sha256": "f76d309b2eb7cafb86410ecca24f815a973f40a34e11fded46c28cf9ba66a332"
+  },
+  {
+   "path": "web/assets/official/peticon/5682.png",
+   "bytes": 9479,
+   "sha256": "1cd885bdb0c3dcc479e5cd67e63bcc250ee46d479ade70a4158c425bdb604d09"
+  },
+  {
+   "path": "web/assets/official/peticon/5695.png",
+   "bytes": 10125,
+   "sha256": "add336d5f934e9e98d43cde06a73216aa0bc9eccf61ddd4daac4bf63b690dbc0"
+  },
+  {
+   "path": "web/assets/official/peticon/5696.png",
+   "bytes": 9862,
+   "sha256": "19d216041c2245abb6378c4d4481b864693689e86d1a646f2d44b521163e5489"
+  },
+  {
+   "path": "web/assets/official/peticon/5703.jpg",
+   "bytes": 37276,
+   "sha256": "3cb3bc1f083ce74d50696fa590ba014362862090924c51cef698654df969b641"
+  },
+  {
+   "path": "web/assets/official/peticon/5703.png",
+   "bytes": 11187,
+   "sha256": "ff63ae969192f5a903b683d20cbaa4b813edb810b35325cefd032a167ffade45"
+  },
+  {
+   "path": "web/assets/official/peticon/5711.png",
+   "bytes": 9864,
+   "sha256": "523b64200032ccafe329de71b5f1d032f081acd9477e072c224d9c56dbd54139"
+  },
+  {
+   "path": "web/assets/official/peticon/5713.png",
+   "bytes": 11338,
+   "sha256": "68374e6acf23bbef5e63367c7b31f4037fd664d077f080db10e1d0a9aacae86a"
+  },
+  {
+   "path": "web/assets/official/peticon/5715.jpg",
+   "bytes": 37276,
+   "sha256": "3cb3bc1f083ce74d50696fa590ba014362862090924c51cef698654df969b641"
+  },
+  {
+   "path": "web/assets/official/peticon/5715.png",
+   "bytes": 11405,
+   "sha256": "ab7e30c8fdb46c25bb367a70797f5e3ed3b1334956e16661f38fe58ff8c84a5c"
+  },
+  {
+   "path": "web/assets/official/peticon/5723.png",
+   "bytes": 9936,
+   "sha256": "e993dc39619667763f2d6330d07ec74c91e0e65b5ed13e8c2ae102d5ccf67bef"
+  },
+  {
+   "path": "web/assets/official/peticon/5734.jpg",
+   "bytes": 8106,
+   "sha256": "609075ec728823c6643d411c9baf37f90314c225a059429d75773c324eecc162"
+  },
+  {
+   "path": "web/assets/official/peticon/5734.png",
+   "bytes": 8470,
+   "sha256": "76ccb34d94c44ccbbb7dd2dd0a28011c694e398c440a07200ca49a63963b10c1"
+  },
+  {
+   "path": "web/assets/official/peticon/5735.jpg",
+   "bytes": 8106,
+   "sha256": "609075ec728823c6643d411c9baf37f90314c225a059429d75773c324eecc162"
+  },
+  {
+   "path": "web/assets/official/peticon/5735.png",
+   "bytes": 9888,
+   "sha256": "d7cc30f3ad2e34a8cde3309ae5eba2efe562e5e47553e74cd5fb5ad5fc65a418"
+  },
+  {
+   "path": "web/assets/official/peticon/5736.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5736.png",
+   "bytes": 9334,
+   "sha256": "8f0dad5f90dfbd86e7258f458032d4089d2d6f0c21172472be5d7c87a39a227b"
+  },
+  {
+   "path": "web/assets/official/peticon/5737.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5737.png",
+   "bytes": 7609,
+   "sha256": "dc717bd56a6c5ea15751fbc2ebc73e6d681be0e071af0578f996b52412d3ea4a"
+  },
+  {
+   "path": "web/assets/official/peticon/5738.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5738.png",
+   "bytes": 9334,
+   "sha256": "8f0dad5f90dfbd86e7258f458032d4089d2d6f0c21172472be5d7c87a39a227b"
+  },
+  {
+   "path": "web/assets/official/peticon/5739.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5739.png",
+   "bytes": 7705,
+   "sha256": "76f419d786771655269bfc3c033e31378206430241ae32e80330ea95dbb20a4e"
+  },
+  {
+   "path": "web/assets/official/peticon/5740.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5740.png",
+   "bytes": 9336,
+   "sha256": "dedd8f577ac22825354a23883bfbb1ca465b807d6836f20bf7a9d39006b43170"
+  },
+  {
+   "path": "web/assets/official/peticon/5741.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5741.png",
+   "bytes": 7705,
+   "sha256": "76f419d786771655269bfc3c033e31378206430241ae32e80330ea95dbb20a4e"
+  },
+  {
+   "path": "web/assets/official/peticon/5742.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/5742.png",
+   "bytes": 10900,
+   "sha256": "d5b5436033ed77375c54589e5b3e4e2d3bd26effcf56104cba6217739bcefc18"
+  },
+  {
+   "path": "web/assets/official/peticon/5743.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/5743.png",
+   "bytes": 10629,
+   "sha256": "ca8eb2db9a79ff917ac6f768c63e8174d73c258ee3cfa9d3bf96b4cad866e203"
+  },
+  {
+   "path": "web/assets/official/peticon/5746.png",
+   "bytes": 10360,
+   "sha256": "1053197db92903a79ac629b7623502bd2daa30456f48a3b66de639fa89efb6f4"
+  },
+  {
+   "path": "web/assets/official/peticon/5747.png",
+   "bytes": 10184,
+   "sha256": "e8454692ab32372918605e450641d259e4506d6343af4c6b0b2ed877374e92ce"
+  },
+  {
+   "path": "web/assets/official/peticon/5753.png",
+   "bytes": 11282,
+   "sha256": "a933c92a8350cf369502b4801f7cf6616bcfaa7b9c2446d62873922a1bd54308"
+  },
+  {
+   "path": "web/assets/official/peticon/5756.png",
+   "bytes": 10455,
+   "sha256": "7502b4e26ae17e3a495d48c5faca738b565db4e8c9e44e2c82e2dcef0f660a19"
+  },
+  {
+   "path": "web/assets/official/peticon/5759.jpg",
+   "bytes": 45983,
+   "sha256": "c18a6a8eddbbbbea79d60bf54f079b8cb0765213cb7e28ed9e5c94ab3ba5ea18"
+  },
+  {
+   "path": "web/assets/official/peticon/5759.png",
+   "bytes": 10020,
+   "sha256": "33a0ff962a5b6139ddf5fd669daf8dfd966b9f28a847778e623dc19310313ee0"
+  },
+  {
+   "path": "web/assets/official/peticon/5762.png",
+   "bytes": 9821,
+   "sha256": "6153ab428b507834896212aa1a5911d0b1048fb6b1643de803b9e0ffb758150e"
+  },
+  {
+   "path": "web/assets/official/peticon/5773.png",
+   "bytes": 9568,
+   "sha256": "ccf033da75f417c1354563f27f990cb7463a26ded933e8fdbd8e72051cc97dff"
+  },
+  {
+   "path": "web/assets/official/peticon/5781.png",
+   "bytes": 10665,
+   "sha256": "4ccfd0c7a297d1667be98902a8d33ae7a3747e30169abba6cd86ff9e9b7b5fd8"
+  },
+  {
+   "path": "web/assets/official/peticon/5785.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5785.png",
+   "bytes": 10242,
+   "sha256": "d109b8a45962e689dfb4fd1c4b8fdbe72e2ae54c5d9bda628aaf85fc70ecbec2"
+  },
+  {
+   "path": "web/assets/official/peticon/5787.jpg",
+   "bytes": 13519,
+   "sha256": "ad7cbdfa5da5b53a1aaa74a6f87790cca8b53129a560e2a77f51be51fdb7ba98"
+  },
+  {
+   "path": "web/assets/official/peticon/5787.png",
+   "bytes": 9835,
+   "sha256": "4e9b090a0a0231305c8de61d586316c3af1a272fcc2a9cfe0b4529e6166e2168"
+  },
+  {
+   "path": "web/assets/official/peticon/5790.jpg",
+   "bytes": 3937,
+   "sha256": "af218b0672d3f5bae83e427828f867369830fed34bdbfe20e1ad9f8c32d4753d"
+  },
+  {
+   "path": "web/assets/official/peticon/5790.png",
+   "bytes": 8539,
+   "sha256": "fd5aff9b0f4b173b60d0fd3b22ac064ac86c2ce5043436bcf1476a7a989d962b"
+  },
+  {
+   "path": "web/assets/official/peticon/5791.jpg",
+   "bytes": 42139,
+   "sha256": "75b5c4bd52d4ad64cac985ecf9751dbb692f9128dc156db16fa38d4ea39b136b"
+  },
+  {
+   "path": "web/assets/official/peticon/5799.png",
+   "bytes": 8577,
+   "sha256": "316c889964f5e3a5fcbf04d3c05e04886072e6c4623a97a8fbd9256ff4b48643"
+  },
+  {
+   "path": "web/assets/official/peticon/5815.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/5815.png",
+   "bytes": 9837,
+   "sha256": "902c8ceb4b2137b1ab22c88caf53a16967f32b264e9cd82cbd6003412e2520e1"
+  },
+  {
+   "path": "web/assets/official/peticon/5817.jpg",
+   "bytes": 21172,
+   "sha256": "9de8a3283324d88bd01346ed454a811608af93c165780ae2d0eb647f67138fd1"
+  },
+  {
+   "path": "web/assets/official/peticon/5817.png",
+   "bytes": 10921,
+   "sha256": "0201a824ef5bb44c4e08abc6bc969e5fa7ce04dc616141a0e3a935c1825d7d6f"
+  },
+  {
+   "path": "web/assets/official/peticon/5823.png",
+   "bytes": 9549,
+   "sha256": "2c089bdc7e4014b430e022f6dca4e6a6b41a6e0b6d6856b13f913ea6a11d4e8d"
+  },
+  {
+   "path": "web/assets/official/peticon/5825.png",
+   "bytes": 10015,
+   "sha256": "baac142867b0463d085ec8f70ca16f12be3e20c3e6850097d33f68cad58c16d5"
+  },
+  {
+   "path": "web/assets/official/peticon/5829.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/5829.png",
+   "bytes": 10066,
+   "sha256": "ccd588ffd65034eee12f55e4e3e43e5e19326f8e5425072271ff2a958914a881"
+  },
+  {
+   "path": "web/assets/official/peticon/5831.jpg",
+   "bytes": 21172,
+   "sha256": "9de8a3283324d88bd01346ed454a811608af93c165780ae2d0eb647f67138fd1"
+  },
+  {
+   "path": "web/assets/official/peticon/5831.png",
+   "bytes": 11103,
+   "sha256": "0dafda27adc4fb8e4e297b4a9d3698f9950b67a4c3ca0a53badc68523a467e7c"
+  },
+  {
+   "path": "web/assets/official/peticon/5837.png",
+   "bytes": 9728,
+   "sha256": "d1befe09861d7b45a33ae2e1983042158b4a14cff84f64f66d6c4dc4c36c40d3"
+  },
+  {
+   "path": "web/assets/official/peticon/5840.jpg",
+   "bytes": 3328,
+   "sha256": "4ce59e2fd07327ab5ede932b296c1640b6e6136f404a47e54caef3e617a10f21"
+  },
+  {
+   "path": "web/assets/official/peticon/5840.png",
+   "bytes": 9897,
+   "sha256": "bdd1429ef9af4e1968ec7d0f8ae1df92180d02e3584870350926f3987d3720cc"
+  },
+  {
+   "path": "web/assets/official/peticon/5841.jpg",
+   "bytes": 44637,
+   "sha256": "95d6f213d6336185ceca19f34e9f8035ffae3ef1430aa99f5ebe7922c80ae432"
+  },
+  {
+   "path": "web/assets/official/peticon/5841.png",
+   "bytes": 9821,
+   "sha256": "829f3f48af9c91c91b9f97ad9ca577ae8dc3d5a9990d93c689a7a15fd56685f2"
+  },
+  {
+   "path": "web/assets/official/peticon/5844.png",
+   "bytes": 9042,
+   "sha256": "d91bd0a4ae6017f048448f004dd16ab21f4ee65d8834954816c028a38e92ee32"
+  },
+  {
+   "path": "web/assets/official/peticon/5845.png",
+   "bytes": 9042,
+   "sha256": "87f3a20bfa5068393b9d75787dfadbea5574c474aa5d4138581b5866cb0fe49c"
+  },
+  {
+   "path": "web/assets/official/peticon/5846.png",
+   "bytes": 9042,
+   "sha256": "87f3a20bfa5068393b9d75787dfadbea5574c474aa5d4138581b5866cb0fe49c"
+  },
+  {
+   "path": "web/assets/official/peticon/5848.png",
+   "bytes": 8859,
+   "sha256": "b51bf2d0f5e6802e96f287410fb9153ca94fc150963942f5452661452d9639b4"
+  },
+  {
+   "path": "web/assets/official/peticon/5850.jpg",
+   "bytes": 26022,
+   "sha256": "d7455361d1350d11bddc5a1849ed550d40e2daa5950e6545298271bf297fd5d0"
+  },
+  {
+   "path": "web/assets/official/peticon/5850.png",
+   "bytes": 11035,
+   "sha256": "aa5e83cfe05320205e169d67f3cd927c3b8c03005281dfb921294300427843b6"
+  },
+  {
+   "path": "web/assets/official/peticon/5852.jpg",
+   "bytes": 33501,
+   "sha256": "2142d4b5a545c00811d86a0600f3aa1a80200d9561868c2d0668a54fb3c3acb5"
+  },
+  {
+   "path": "web/assets/official/peticon/5852.png",
+   "bytes": 10060,
+   "sha256": "d324f2eaf123490b573a9ca349a1401b184b5ab000e65ac0aa29649c2573836c"
+  },
+  {
+   "path": "web/assets/official/peticon/5853.jpg",
+   "bytes": 45035,
+   "sha256": "1d4862d319864fb83301d97e3dbc940a6baba82a6764ae10a040fd041fb55624"
+  },
+  {
+   "path": "web/assets/official/peticon/5853.png",
+   "bytes": 11125,
+   "sha256": "5003c11146914cf5a3d333569194b9eae6c5b0f79366a7d07d74c88b030345d9"
+  },
+  {
+   "path": "web/assets/official/peticon/5858.png",
+   "bytes": 9543,
+   "sha256": "0f953c6daf4ba8d4b167f51ce3b05dc247013d024845682a6efaa1b994ac5dc5"
+  },
+  {
+   "path": "web/assets/official/peticon/5859.png",
+   "bytes": 9543,
+   "sha256": "0f953c6daf4ba8d4b167f51ce3b05dc247013d024845682a6efaa1b994ac5dc5"
+  },
+  {
+   "path": "web/assets/official/peticon/5860.png",
+   "bytes": 9637,
+   "sha256": "140d58bef81a509c13ba5961a2f9bc3892ea3c86a8c7656554c25e1e0e800bb9"
+  },
+  {
+   "path": "web/assets/official/peticon/5862.png",
+   "bytes": 10389,
+   "sha256": "b77648a849d4afbe6e095f719d3dda95ab3d1340693cfe876e1ca155269f04fb"
+  },
+  {
+   "path": "web/assets/official/peticon/5875.png",
+   "bytes": 9984,
+   "sha256": "10e3b7d8035532c5b80ca44d38b38a405b947977de87bf40fcc2662c4b2d6541"
+  },
+  {
+   "path": "web/assets/official/peticon/5877.png",
+   "bytes": 10104,
+   "sha256": "6d059b756050ac82d7b632fada813fb82057aa07d97da7604d7c50953ea31dc8"
+  },
+  {
+   "path": "web/assets/official/peticon/5889.jpg",
+   "bytes": 10604,
+   "sha256": "82b5e40e30e432ff8231597bf82ab4f732c1b50cd84296fe130118988966c6d0"
+  },
+  {
+   "path": "web/assets/official/peticon/5889.png",
+   "bytes": 9683,
+   "sha256": "cee092e45f22f71ebd1076132b0fdf41188309b6d6aaa5ef484c2e229cb6ce06"
+  },
+  {
+   "path": "web/assets/official/peticon/5893.jpg",
+   "bytes": 40171,
+   "sha256": "4fe2268fc606aa3a2c201d802291e36a3d33790299f2162712f424fd9efc80ac"
+  },
+  {
+   "path": "web/assets/official/peticon/5893.png",
+   "bytes": 8898,
+   "sha256": "d0e9d46f266d5bd04fe033485d10aabc0de3163dda781e0f175fc36e4ac22a41"
+  },
+  {
+   "path": "web/assets/official/peticon/5895.png",
+   "bytes": 9609,
+   "sha256": "e8fc0637f92ecab7c865806920803dfe8f0fcf615a8aeaefb563ec1e444c4018"
+  },
+  {
+   "path": "web/assets/official/peticon/5897.jpg",
+   "bytes": 10604,
+   "sha256": "82b5e40e30e432ff8231597bf82ab4f732c1b50cd84296fe130118988966c6d0"
+  },
+  {
+   "path": "web/assets/official/peticon/5897.png",
+   "bytes": 9927,
+   "sha256": "2081dd6534655916c8dd73928355b8a7667587e05c8c1ceeb839f509d2ee0d42"
+  },
+  {
+   "path": "web/assets/official/peticon/5901.jpg",
+   "bytes": 40171,
+   "sha256": "4fe2268fc606aa3a2c201d802291e36a3d33790299f2162712f424fd9efc80ac"
+  },
+  {
+   "path": "web/assets/official/peticon/5901.png",
+   "bytes": 8977,
+   "sha256": "130849a9230b018c9c4ec920c2daaf3a396fed292e829847d0d4c4feb21d96a4"
+  },
+  {
+   "path": "web/assets/official/peticon/5908.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5908.png",
+   "bytes": 10482,
+   "sha256": "2a7036aaed036ddc7da2b5537640a69deb1571e6c7723361b2280b552296e0f2"
+  },
+  {
+   "path": "web/assets/official/peticon/5909.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5909.png",
+   "bytes": 10579,
+   "sha256": "bcdf69c0a7f2b3f800aef9db9ec65b235c5dfb0f9840a10c869a5637c6524cea"
+  },
+  {
+   "path": "web/assets/official/peticon/5910.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5910.png",
+   "bytes": 10724,
+   "sha256": "3801bf945695ead0d8cee896980238be615aac1fd350403798ac34fe2e354eb0"
+  },
+  {
+   "path": "web/assets/official/peticon/5911.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5911.png",
+   "bytes": 10520,
+   "sha256": "a8629c819c70afaff38d09650f299eaae9f38812877791870ad67e634725477b"
+  },
+  {
+   "path": "web/assets/official/peticon/5912.jpg",
+   "bytes": 4664,
+   "sha256": "788c130e7e79da5621f76cb68ffcb2da66d88379e54a00e87122ad0b3e1f8faf"
+  },
+  {
+   "path": "web/assets/official/peticon/5912.png",
+   "bytes": 10753,
+   "sha256": "4810a5a51c41ec1cb6f99774a9c79843e7d5fea32cc0fd4dcb05d3756563f4f1"
+  },
+  {
+   "path": "web/assets/official/peticon/5913.jpg",
+   "bytes": 4664,
+   "sha256": "788c130e7e79da5621f76cb68ffcb2da66d88379e54a00e87122ad0b3e1f8faf"
+  },
+  {
+   "path": "web/assets/official/peticon/5913.png",
+   "bytes": 10733,
+   "sha256": "9f452be82435ef67aa5601b1bc076ddeb5913340afaa2a5e052961367d84113e"
+  },
+  {
+   "path": "web/assets/official/peticon/5930.png",
+   "bytes": 10065,
+   "sha256": "edbe0c1dfeedc4379d7c39fdc569b248b8f66f3b48705f42719abee18b4ab242"
+  },
+  {
+   "path": "web/assets/official/peticon/5942.png",
+   "bytes": 7890,
+   "sha256": "740d7d9304c0e1e006a4be75c615bafff93715ce36e48051a740fc6006fbc978"
+  },
+  {
+   "path": "web/assets/official/peticon/5944.png",
+   "bytes": 10091,
+   "sha256": "08ff397bf0412afa556c406757523222d23fb3eaa527fd61ee3bf6d4a5599bf4"
+  },
+  {
+   "path": "web/assets/official/peticon/5946.jpg",
+   "bytes": 35867,
+   "sha256": "9b387a1aafb2ab0a0bc05bf18f01c26e5bf28d8461a3b7d830e784f50d448e7c"
+  },
+  {
+   "path": "web/assets/official/peticon/5946.png",
+   "bytes": 10368,
+   "sha256": "b77ac30a53b97327310449133b7ac3303130b29e633575fb17c431a39119c2ab"
+  },
+  {
+   "path": "web/assets/official/peticon/5948.jpg",
+   "bytes": 23666,
+   "sha256": "b07fae8aa092991496cb244ec66420b0739fd28335d575413015b4eb663ba198"
+  },
+  {
+   "path": "web/assets/official/peticon/5948.png",
+   "bytes": 10206,
+   "sha256": "3d8f562cd0703f72b4768257f8442e69e821fd526b2b27c92e9daf7222fcdf60"
+  },
+  {
+   "path": "web/assets/official/peticon/5952.png",
+   "bytes": 10207,
+   "sha256": "f0327c28d0d6171f256c5cbaf7adea71b716cfc5f7eaa44c54f4f23cdd717832"
+  },
+  {
+   "path": "web/assets/official/peticon/5954.jpg",
+   "bytes": 35867,
+   "sha256": "9b387a1aafb2ab0a0bc05bf18f01c26e5bf28d8461a3b7d830e784f50d448e7c"
+  },
+  {
+   "path": "web/assets/official/peticon/5954.png",
+   "bytes": 10649,
+   "sha256": "58d71bed2fae8f01f9c6e08cb54eb7db0d47b64146147003ca45494ca74fe37e"
+  },
+  {
+   "path": "web/assets/official/peticon/5956.jpg",
+   "bytes": 23666,
+   "sha256": "b07fae8aa092991496cb244ec66420b0739fd28335d575413015b4eb663ba198"
+  },
+  {
+   "path": "web/assets/official/peticon/5956.png",
+   "bytes": 10398,
+   "sha256": "0278b1674345b0825a153e51be13464aba498e82cedc5d9dd560e2763aa3637e"
+  },
+  {
+   "path": "web/assets/official/peticon/5963.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/5963.png",
+   "bytes": 8083,
+   "sha256": "ea4d237269c8080648f0af3bf62e259f28669b1d8433aa1d2252006a24675e3a"
+  },
+  {
+   "path": "web/assets/official/peticon/5964.png",
+   "bytes": 8555,
+   "sha256": "c14a970ecdd32465d117d45586743782e547b6c440b747f5d0934f6bcbf25ba5"
+  },
+  {
+   "path": "web/assets/official/peticon/5965.jpg",
+   "bytes": 30921,
+   "sha256": "f4ff7bca2541dbd5739954fab101c491bb9964ae7d78051bbe480d44d55ef7be"
+  },
+  {
+   "path": "web/assets/official/peticon/5965.png",
+   "bytes": 10757,
+   "sha256": "8f691fd6bd9e3adf4ce215a899407370725125fea1388e4a09dd34f0ff5d8d11"
+  },
+  {
+   "path": "web/assets/official/peticon/5967.png",
+   "bytes": 11035,
+   "sha256": "c9f3ba2fabcc6d65c31f4d972a33fa82c7d7e42a83e5417a692c1c932adf030a"
+  },
+  {
+   "path": "web/assets/official/peticon/5968.png",
+   "bytes": 10792,
+   "sha256": "cf5472c38f1d76646c00dffd2cd63d5ec445fc2f4f585b254795a0e39ee472e2"
+  },
+  {
+   "path": "web/assets/official/peticon/5970.png",
+   "bytes": 10941,
+   "sha256": "e8d66bd424a376a5ffd9e4c2c9e0a57bc71592e1cc70898973482d0f388f0006"
+  },
+  {
+   "path": "web/assets/official/peticon/5991.png",
+   "bytes": 9692,
+   "sha256": "a26c906450e2804b80a2cb6fbfcbf80c5a2ed941767173aba3155e7dfbae3bbd"
+  },
+  {
+   "path": "web/assets/official/peticon/6001.png",
+   "bytes": 9536,
+   "sha256": "afa5d82295272a65872c31dfea54402804c7f11e17852e41032a895956913bd1"
+  },
+  {
+   "path": "web/assets/official/peticon/6003.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/6033.png",
+   "bytes": 10358,
+   "sha256": "9bf5ef941afb0c61b9143853864368f2137eabc790e8d597e0af1ecc89d2d753"
+  },
+  {
+   "path": "web/assets/official/peticon/6035.jpg",
+   "bytes": 9407,
+   "sha256": "73cd234f33c8c8f62a3a68b18d1432f66d4d526d4beabffb5249221a5cb472f2"
+  },
+  {
+   "path": "web/assets/official/peticon/6035.png",
+   "bytes": 8820,
+   "sha256": "59bb1c34bfb4ac5ff47304572228fdbc300703de77f7e1cce47079e469fb9bd6"
+  },
+  {
+   "path": "web/assets/official/peticon/6037.jpg",
+   "bytes": 9407,
+   "sha256": "73cd234f33c8c8f62a3a68b18d1432f66d4d526d4beabffb5249221a5cb472f2"
+  },
+  {
+   "path": "web/assets/official/peticon/6037.png",
+   "bytes": 9867,
+   "sha256": "c22e887c18b5cf3c2048e766cafd362cd32908133632ca08163ba5e5b81f4b63"
+  },
+  {
+   "path": "web/assets/official/peticon/6039.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/6039.png",
+   "bytes": 8997,
+   "sha256": "f6758719fb52e78bfbb5905d956fd4fab84f068000f2f19b8da8ea7198ead2f5"
+  },
+  {
+   "path": "web/assets/official/peticon/6043.jpg",
+   "bytes": 4695,
+   "sha256": "f8f569011eeaadace0778be1d49475f931a2677b6ba3cb8a7188104e91936c10"
+  },
+  {
+   "path": "web/assets/official/peticon/6043.png",
+   "bytes": 10459,
+   "sha256": "1bfb26702674a51abc09a53e331efaca2b3d57934c2654bbaaf3ff083de9ef23"
+  },
+  {
+   "path": "web/assets/official/peticon/6181.png",
+   "bytes": 10039,
+   "sha256": "cc55a379ae1ef094cee0d1ec56f8aa338b1a0a3281fa2261ef36d475b22fadc8"
+  },
+  {
+   "path": "web/assets/official/peticon/6182.png",
+   "bytes": 10060,
+   "sha256": "9be1799b5bf4e5ebd73c4e7a56c70c20bf5a92da8bbae4993cb286228d592a84"
+  },
+  {
+   "path": "web/assets/official/peticon/6189.png",
+   "bytes": 9471,
+   "sha256": "d845de959640b3836ec10c6b311670dea595bd5563d6ea220bfd273c0d3d236a"
+  },
+  {
+   "path": "web/assets/official/peticon/6191.png",
+   "bytes": 9468,
+   "sha256": "2dcceb18e520eb9228a482edf237e05930d44352280113628f549fd6525428cd"
+  },
+  {
+   "path": "web/assets/official/peticon/6193.png",
+   "bytes": 9373,
+   "sha256": "d2000f31b88c2b734d7401c6527e8c50c306757bbd2d56512d2e964ad8ed12b2"
+  },
+  {
+   "path": "web/assets/official/peticon/6196.png",
+   "bytes": 9715,
+   "sha256": "f2e0221cf6787076256eb68a32cdab4841b10dcb8a4930df488b26e5ceee60f7"
+  },
+  {
+   "path": "web/assets/official/peticon/6209.png",
+   "bytes": 11907,
+   "sha256": "bd2dc5cf9c590963c14a1e6d02847d1095f00fc0c591cf1806f37026bb5084de"
+  },
+  {
+   "path": "web/assets/official/peticon/6223.png",
+   "bytes": 9610,
+   "sha256": "4f454e6f5a647b6ca8d67ce22459653af531326717da351aa380e1805f109901"
+  },
+  {
+   "path": "web/assets/official/peticon/6229.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/6229.png",
+   "bytes": 10227,
+   "sha256": "2e80fc4d26c46e2ee698234577f75e47e084ec27ed1a6de0df08b7178edc95d5"
+  },
+  {
+   "path": "web/assets/official/peticon/6230.jpg",
+   "bytes": 9606,
+   "sha256": "e03568f2805ad00d66ba9cd912b860c4da2bc7937cbc1f8459699e106613ba63"
+  },
+  {
+   "path": "web/assets/official/peticon/6230.png",
+   "bytes": 10891,
+   "sha256": "1128041618ab57b3f06beadd479eb43d166dfe628e8bc7dfbd0b5db7dade460a"
+  },
+  {
+   "path": "web/assets/official/peticon/6232.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/6232.png",
+   "bytes": 9099,
+   "sha256": "871ecfc3e5879405e3ac7ce185cead2b70d5a3dc57a1a6ee32336f17d74c61ba"
+  },
+  {
+   "path": "web/assets/official/peticon/6233.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/6233.png",
+   "bytes": 9445,
+   "sha256": "5200f7254da5d8ee33680c97fb7df8bb6e0d60b024033d39b354899127ac46a1"
+  },
+  {
+   "path": "web/assets/official/peticon/6239.png",
+   "bytes": 10876,
+   "sha256": "4abc0894bb08861d4fa3fc16813f6f8735ae97e53035ef468c71a0259e4697df"
+  },
+  {
+   "path": "web/assets/official/peticon/6242.jpg",
+   "bytes": 23601,
+   "sha256": "f9d06fa212982dccd59d3ce5063bcf69e3a09a598980f704b6c5ec05387944e1"
+  },
+  {
+   "path": "web/assets/official/peticon/6242.png",
+   "bytes": 9819,
+   "sha256": "256354ed2c6ad1de606cf6741e17eff121a928187d558939e3c903916a949092"
+  },
+  {
+   "path": "web/assets/official/peticon/6246.jpg",
+   "bytes": 3500,
+   "sha256": "0091a92533657d40e16c0836c10c2c0b4a221b71b4b385a1f93901734d86d79c"
+  },
+  {
+   "path": "web/assets/official/peticon/6246.png",
+   "bytes": 10179,
+   "sha256": "4d20e247935378c9a8d8deb7acce26f3cfa29a61a98490e1cc21f85853035cb5"
+  },
+  {
+   "path": "web/assets/official/peticon/6248.png",
+   "bytes": 11099,
+   "sha256": "4abb9a1decdafdb49cb59a81d464e35175a508b23d041bc901c296248b20c52a"
+  },
+  {
+   "path": "web/assets/official/peticon/6254.jpg",
+   "bytes": 3500,
+   "sha256": "0091a92533657d40e16c0836c10c2c0b4a221b71b4b385a1f93901734d86d79c"
+  },
+  {
+   "path": "web/assets/official/peticon/6254.png",
+   "bytes": 10480,
+   "sha256": "844f9a9f22e32863b2f9373d2baeb6da64bf9690cf10cccfc8dcb0ff3879869e"
+  },
+  {
+   "path": "web/assets/official/peticon/6273.png",
+   "bytes": 9453,
+   "sha256": "090bd18008c4c2fff09edcd19caab83511bc5e15d99f0097ed1ffa92871ff326"
+  },
+  {
+   "path": "web/assets/official/peticon/6275.jpg",
+   "bytes": 5704,
+   "sha256": "b3000bc55fd92668bcf45611a675f0636fb7b247f1750530385f6bd7cb8806f5"
+  },
+  {
+   "path": "web/assets/official/peticon/6275.png",
+   "bytes": 9510,
+   "sha256": "4476f57cfc52af0057be5e06232d9851c695b6251d51c979554a60b8127cb721"
+  },
+  {
+   "path": "web/assets/official/peticon/6276.jpg",
+   "bytes": 15874,
+   "sha256": "484ae04b5a2ab8105f08f430f24f21c5bb6a70d99e00893aeac52316cfae50cb"
+  },
+  {
+   "path": "web/assets/official/peticon/6276.png",
+   "bytes": 10555,
+   "sha256": "93e27b89b87ca775318ec38eb070d64a543a1c5a1c5ffb6586f386a658c834e5"
+  },
+  {
+   "path": "web/assets/official/peticon/6279.jpg",
+   "bytes": 47310,
+   "sha256": "13dcfd8beac4bdd9bfe67d6bd47903203332b206fd42d3a582a9fe046e80bc47"
+  },
+  {
+   "path": "web/assets/official/peticon/6279.png",
+   "bytes": 8745,
+   "sha256": "c2e1988d81b6ded3e566d860f168c1525bf567b1bd01a2a0d11fb4c11510de13"
+  },
+  {
+   "path": "web/assets/official/peticon/6283.jpg",
+   "bytes": 1944,
+   "sha256": "29b4d222b60d084dc8acdbb35beeeeaa05f85a9eceb2f1eeecab5f4df85237b5"
+  },
+  {
+   "path": "web/assets/official/peticon/6283.png",
+   "bytes": 10450,
+   "sha256": "771221e8de58ae0ab27f594187a5a948ede3b37c608a746cef4cd549942c2784"
+  },
+  {
+   "path": "web/assets/official/peticon/6287.png",
+   "bytes": 9517,
+   "sha256": "1270d1560eb3acf3cd51ff9a6174e7c7e55b31ae82f3500ffa85b44d071b2273"
+  },
+  {
+   "path": "web/assets/official/peticon/6297.jpg",
+   "bytes": 29038,
+   "sha256": "2962b3f7d1540cf308935e21edee80d6f7c5f08b07ae5f0dde281d98851ba9a1"
+  },
+  {
+   "path": "web/assets/official/peticon/6299.png",
+   "bytes": 11003,
+   "sha256": "95ac4d31e0377259d5bf767d93bc335458e356dd233d288d574ce76f29a717bb"
+  },
+  {
+   "path": "web/assets/official/peticon/6301.jpg",
+   "bytes": 35695,
+   "sha256": "027e9c95d9d7728e53b8ad0e9e721fcfcd8935a6d9cfcafc285e6940015b27fa"
+  },
+  {
+   "path": "web/assets/official/peticon/6301.png",
+   "bytes": 11180,
+   "sha256": "06ed937ff852fa177d2791da21e4d470792239d1ea5bb05fbfc852d646f6d044"
+  },
+  {
+   "path": "web/assets/official/peticon/6305.png",
+   "bytes": 10342,
+   "sha256": "3b82f570ee42429233de90e7ac7421c3c0e9a624045c7888055cbde0d4c7e004"
+  },
+  {
+   "path": "web/assets/official/peticon/6314.jpg",
+   "bytes": 48985,
+   "sha256": "c8c779604bbbc3907eac0812ef25395d5d0f99d0025a62596a8f52b8251a1e9d"
+  },
+  {
+   "path": "web/assets/official/peticon/6314.png",
+   "bytes": 7925,
+   "sha256": "d9113ba76da12f232c152609fe4d285840c20295f3a725de68cd4b2c9920b463"
+  },
+  {
+   "path": "web/assets/official/peticon/6316.png",
+   "bytes": 8584,
+   "sha256": "856ae3ffc6dc348d5c06cff422b670fb790cfc038080a5895569f0d215fe61e0"
+  },
+  {
+   "path": "web/assets/official/peticon/6318.png",
+   "bytes": 8859,
+   "sha256": "5709cbd27708306749618d99e33946a928e17aab7624513df2f9ab04fff7f5b8"
+  },
+  {
+   "path": "web/assets/official/peticon/6322.jpg",
+   "bytes": 4192,
+   "sha256": "840dd58b3c3372339263dc64d4dde156d4e8f7d3ed49ffa26984653a08c69e3f"
+  },
+  {
+   "path": "web/assets/official/peticon/6322.png",
+   "bytes": 11221,
+   "sha256": "33149ccdcf04a2e52c33a0ce251c60dcd9e3f58b0c14f26b94a574cfd91e1c5e"
+  },
+  {
+   "path": "web/assets/official/peticon/6326.jpg",
+   "bytes": 40480,
+   "sha256": "9c551922dab5a02ae194d7503c4b68ec449425c4844c1814713ca6b81b425f3f"
+  },
+  {
+   "path": "web/assets/official/peticon/6326.png",
+   "bytes": 10845,
+   "sha256": "6593c11c99c5d199de5b798ccf40561e8b1808f966c8033085d2135ea32b524e"
+  },
+  {
+   "path": "web/assets/official/peticon/6328.png",
+   "bytes": 9913,
+   "sha256": "42ba5f0ca837adf1fbc46d9893bb58cc4f2af6082bd778b43e1df17421ea3423"
+  },
+  {
+   "path": "web/assets/official/peticon/6332.jpg",
+   "bytes": 4192,
+   "sha256": "840dd58b3c3372339263dc64d4dde156d4e8f7d3ed49ffa26984653a08c69e3f"
+  },
+  {
+   "path": "web/assets/official/peticon/6332.png",
+   "bytes": 9475,
+   "sha256": "15d0d43aa4987ad221fb3f741404b53ef4b8c6ea0f685af4c6cf956e63ce7bb9"
+  },
+  {
+   "path": "web/assets/official/peticon/6336.jpg",
+   "bytes": 40480,
+   "sha256": "9c551922dab5a02ae194d7503c4b68ec449425c4844c1814713ca6b81b425f3f"
+  },
+  {
+   "path": "web/assets/official/peticon/6336.png",
+   "bytes": 10879,
+   "sha256": "dd9e8ac2fbd5e5e62f7a0d7e30ced6e02cbbeb8a7de13beac6033105f0f6e86d"
+  },
+  {
+   "path": "web/assets/official/peticon/6338.png",
+   "bytes": 9329,
+   "sha256": "67bf5c8c5a5aa0190d081e8f86fd61af13d47f932bcc7a830dd5700c44a1fca7"
+  },
+  {
+   "path": "web/assets/official/peticon/6346.jpg",
+   "bytes": 40480,
+   "sha256": "9c551922dab5a02ae194d7503c4b68ec449425c4844c1814713ca6b81b425f3f"
+  },
+  {
+   "path": "web/assets/official/peticon/6346.png",
+   "bytes": 11070,
+   "sha256": "7b000ef113a6904fff9ab9bf5e52ca009d064d083e80efc13e787c1a3c03b89d"
+  },
+  {
+   "path": "web/assets/official/peticon/6348.png",
+   "bytes": 10042,
+   "sha256": "4215963e427b6ecdea58c9f0cebac91707953e9458172b7ec40e1a12deb2abc6"
+  },
+  {
+   "path": "web/assets/official/peticon/6350.png",
+   "bytes": 10793,
+   "sha256": "9d604d9ab83711386f39a7e5390f63b60a720a5624ce1b2b98fc7c98a37e5a48"
+  },
+  {
+   "path": "web/assets/official/peticon/6352.jpg",
+   "bytes": 4192,
+   "sha256": "840dd58b3c3372339263dc64d4dde156d4e8f7d3ed49ffa26984653a08c69e3f"
+  },
+  {
+   "path": "web/assets/official/peticon/6352.png",
+   "bytes": 9798,
+   "sha256": "dc6292840ae1168e596b2b3653f66d7d0fa388408d31ac9110edbd2e14eae987"
+  },
+  {
+   "path": "web/assets/official/peticon/6356.jpg",
+   "bytes": 40480,
+   "sha256": "9c551922dab5a02ae194d7503c4b68ec449425c4844c1814713ca6b81b425f3f"
+  },
+  {
+   "path": "web/assets/official/peticon/6356.png",
+   "bytes": 11152,
+   "sha256": "f71212f064758b441dc1ce5d5a50a72d75888e495185944e7dbe78ce842879d2"
+  },
+  {
+   "path": "web/assets/official/peticon/6358.png",
+   "bytes": 9542,
+   "sha256": "1af8f2019e25e4426b379de96d6608cf395c8ff64390cc2148b9ed0633690748"
+  },
+  {
+   "path": "web/assets/official/peticon/6364.jpg",
+   "bytes": 46428,
+   "sha256": "17cc70923c3244c18f2bdf4d4f808d24228a8b39c6e02bd192a87bfe107fc444"
+  },
+  {
+   "path": "web/assets/official/peticon/6364.png",
+   "bytes": 9125,
+   "sha256": "bd81426c4a4070bc78dffb4964ea810e3a3990fdf72a73264f348a7e87d7ba1a"
+  },
+  {
+   "path": "web/assets/official/peticon/6366.png",
+   "bytes": 9992,
+   "sha256": "ab4a233a67b8162307342424c29ea1b91b6c6a9193fa1e761563c9df4b1e4134"
+  },
+  {
+   "path": "web/assets/official/peticon/6374.png",
+   "bytes": 8520,
+   "sha256": "5c8808fa79cf510292c7a5fb1d699c2f1a5a80e70fef502762df00e118bc85ec"
+  },
+  {
+   "path": "web/assets/official/peticon/6436.jpg",
+   "bytes": 3047,
+   "sha256": "91e9b151ac6166f8573d97c89fb859f54508c4b7ee71baef682fde41e7b3e862"
+  },
+  {
+   "path": "web/assets/official/peticon/6436.png",
+   "bytes": 10500,
+   "sha256": "ca8ec213daea3c7a38499ddbacf47e826fa474bf2b40c34f0df879b4355b10fe"
+  },
+  {
+   "path": "web/assets/official/peticon/6437.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/6437.png",
+   "bytes": 10535,
+   "sha256": "10e53fd9207cf0600046fd4c614ac3ca98673c5a571c1366ed36e02b8678376d"
+  },
+  {
+   "path": "web/assets/official/peticon/6438.png",
+   "bytes": 10535,
+   "sha256": "10e53fd9207cf0600046fd4c614ac3ca98673c5a571c1366ed36e02b8678376d"
+  },
+  {
+   "path": "web/assets/official/peticon/6440.jpg",
+   "bytes": 43559,
+   "sha256": "c1753994b95242283f16cc918113cb38fb605f4b796186417248c863b41088b4"
+  },
+  {
+   "path": "web/assets/official/peticon/6440.png",
+   "bytes": 10534,
+   "sha256": "3c803b099ae9de257239499cd66ba4305447c361af42f327ccab6e7ddc6a438d"
+  },
+  {
+   "path": "web/assets/official/peticon/6441.png",
+   "bytes": 9816,
+   "sha256": "87c680746511e8130590caa6f8f4f587d928eb8789ca47b11f68c702b9822050"
+  },
+  {
+   "path": "web/assets/official/peticon/6442.png",
+   "bytes": 9667,
+   "sha256": "7287ccf33434570abb02fe096ba3406ca93039bc5d8f8b8e333dd47dd833937b"
+  },
+  {
+   "path": "web/assets/official/peticon/6443.jpg",
+   "bytes": 3047,
+   "sha256": "91e9b151ac6166f8573d97c89fb859f54508c4b7ee71baef682fde41e7b3e862"
+  },
+  {
+   "path": "web/assets/official/peticon/6443.png",
+   "bytes": 10789,
+   "sha256": "72eaf4445b5e8404b52c3bf4c18398e155e6356d19808d3cd475d39144403661"
+  },
+  {
+   "path": "web/assets/official/peticon/6444.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/6444.png",
+   "bytes": 10779,
+   "sha256": "202b704ecb97e9472934153671085e1076a54c34f3f6f844d57548267217c4ba"
+  },
+  {
+   "path": "web/assets/official/peticon/6445.png",
+   "bytes": 10779,
+   "sha256": "202b704ecb97e9472934153671085e1076a54c34f3f6f844d57548267217c4ba"
+  },
+  {
+   "path": "web/assets/official/peticon/6447.jpg",
+   "bytes": 43559,
+   "sha256": "c1753994b95242283f16cc918113cb38fb605f4b796186417248c863b41088b4"
+  },
+  {
+   "path": "web/assets/official/peticon/6447.png",
+   "bytes": 10784,
+   "sha256": "ef3db0606ae3cbe77c01e83ae6ada4957f95b31c0ee517becd357035c1211fc4"
+  },
+  {
+   "path": "web/assets/official/peticon/6448.png",
+   "bytes": 10050,
+   "sha256": "23d38ddd2783147565942c81216f3e37216ad51b6d1ea75ce4695d7a8645e55d"
+  },
+  {
+   "path": "web/assets/official/peticon/6461.png",
+   "bytes": 8704,
+   "sha256": "0a418237704b07a0abe4e384532c881d69209fbd0791c4787eb518f7338016a9"
+  },
+  {
+   "path": "web/assets/official/peticon/6462.png",
+   "bytes": 9004,
+   "sha256": "06c4309f0d3cc389667e9552705723ccc25c34f163ab42562ac4781fe5bef4e1"
+  },
+  {
+   "path": "web/assets/official/peticon/6473.png",
+   "bytes": 6633,
+   "sha256": "9079ca84e9c8a4217c88dbdccaa8720904a437a6f754766ba8d3edbcf56e6edd"
+  },
+  {
+   "path": "web/assets/official/peticon/6475.png",
+   "bytes": 8215,
+   "sha256": "0aa2e0391b708158d6858dd7690a83c1c13c28bd3599bf104b76e97fb6749e4b"
+  },
+  {
+   "path": "web/assets/official/peticon/6477.png",
+   "bytes": 8168,
+   "sha256": "0d3777b76b5e6d36e6fecd689d38b4f30b5de7cf0a17cc177d6b1ec4d0293046"
+  },
+  {
+   "path": "web/assets/official/peticon/6479.png",
+   "bytes": 9317,
+   "sha256": "8c81ef932fedfe733ee216f34ea73cae6aa9054ad15ad0ca7fe8c0b2f94b4761"
+  },
+  {
+   "path": "web/assets/official/peticon/6487.png",
+   "bytes": 8560,
+   "sha256": "39eda5ed157a6ccc781e47a794eb8c6bc614f1422008812429b8caecaa6c16a3"
+  },
+  {
+   "path": "web/assets/official/peticon/6488.png",
+   "bytes": 10402,
+   "sha256": "61a85cf824d5fb50f44764cedc88404fc17315b07b4023862e5846fb1040be0d"
+  },
+  {
+   "path": "web/assets/official/peticon/6489.png",
+   "bytes": 9055,
+   "sha256": "a21af7a4306dc8df5922a8be3dd8f0dd7ed85f6b518f1181537b54bda862d202"
+  },
+  {
+   "path": "web/assets/official/peticon/6490.png",
+   "bytes": 10680,
+   "sha256": "5ef7ed2f17ff36723f1f986b2fd7c4d327de0aee9faa4ae6701eb233521c85b2"
+  },
+  {
+   "path": "web/assets/official/peticon/6492.png",
+   "bytes": 6800,
+   "sha256": "dd44f7498b11f1a26a25197df1c58f67593949e3599de81bab75281dfefabd56"
+  },
+  {
+   "path": "web/assets/official/peticon/6493.png",
+   "bytes": 8214,
+   "sha256": "987e76a7f73ace7cccd1ae4a52fda17ea949b8d22c7b1b2a3e2d6363a9dd6a72"
+  },
+  {
+   "path": "web/assets/official/peticon/6494.png",
+   "bytes": 7689,
+   "sha256": "aa8d42d4c62864a90964d9e1e9fb39ff41bdcd9fe914fd3749a37355194142d2"
+  },
+  {
+   "path": "web/assets/official/peticon/6495.png",
+   "bytes": 12221,
+   "sha256": "2d37313fd439368be8661c5843a75862959f9d13f4ece4ddf890993127978cd1"
+  },
+  {
+   "path": "web/assets/official/peticon/6505.png",
+   "bytes": 10668,
+   "sha256": "dd9ae2d37267311304fd54a3a2882a8e2a271df42c5abc2c4af7afd3b2847729"
+  },
+  {
+   "path": "web/assets/official/peticon/6528.png",
+   "bytes": 11172,
+   "sha256": "533a72ade17fb8e4e83e3433786f7a7b02df8baa7d2490dc7269df653d86d7b0"
+  },
+  {
+   "path": "web/assets/official/peticon/6534.jpg",
+   "bytes": 7586,
+   "sha256": "79884a2bdd807b09af68d110bf5ea6e57ec86b59fbdf86a0516e841d6046bcf0"
+  },
+  {
+   "path": "web/assets/official/peticon/6534.png",
+   "bytes": 8315,
+   "sha256": "c7c2ef479390614efe0deb2e27b790817f354a93ddda30c02b1f080ede87c9bd"
+  },
+  {
+   "path": "web/assets/official/peticon/6539.jpg",
+   "bytes": 7586,
+   "sha256": "79884a2bdd807b09af68d110bf5ea6e57ec86b59fbdf86a0516e841d6046bcf0"
+  },
+  {
+   "path": "web/assets/official/peticon/6539.png",
+   "bytes": 8315,
+   "sha256": "c7c2ef479390614efe0deb2e27b790817f354a93ddda30c02b1f080ede87c9bd"
+  },
+  {
+   "path": "web/assets/official/peticon/6547.png",
+   "bytes": 10111,
+   "sha256": "27e75fef40f37bc4385d9701cecaa3ba3ea2db25cb49285be11a24d406802b69"
+  },
+  {
+   "path": "web/assets/official/peticon/6641.png",
+   "bytes": 10751,
+   "sha256": "02b4a799b39f8294361ce6a6f384ce1e952099ac227d94500810f8fdedcc3520"
+  },
+  {
+   "path": "web/assets/official/peticon/6657.png",
+   "bytes": 9172,
+   "sha256": "461fac62d244a96036dbc12e012bc9b729110633a5c07c077e86e5eac863443a"
+  },
+  {
+   "path": "web/assets/official/peticon/6658.png",
+   "bytes": 10864,
+   "sha256": "58aa85d9e130101d3466fefbbc5af3c03d0356f6e3d6a102487598f58749fb3d"
+  },
+  {
+   "path": "web/assets/official/peticon/6693.jpg",
+   "bytes": 44315,
+   "sha256": "397f7d8e2db600f680bfabf637c1bfff4f0e7c4528bcaf9ef7e16f3666c7fc4c"
+  },
+  {
+   "path": "web/assets/official/peticon/6771.png",
+   "bytes": 9514,
+   "sha256": "c49eb1e31f4b80cd2ccd11fd47068d9fb6ca6525f91cdae809d6438b451b0e04"
+  },
+  {
+   "path": "web/assets/official/peticon/6772.png",
+   "bytes": 9484,
+   "sha256": "926de67dd6634feb56c2cdc7437887d1451c67e2167969f43b211171d2085316"
+  },
+  {
+   "path": "web/assets/official/peticon/6773.png",
+   "bytes": 9237,
+   "sha256": "083d8119bb44f0a7d21dcfbee3ac68965e00f75b742c03267eb989e282dacbe7"
+  },
+  {
+   "path": "web/assets/official/peticon/6774.png",
+   "bytes": 9516,
+   "sha256": "05e280de9ee26363f012fdae91036e453f1d0d283c51a1b7a044f63400645d9e"
+  },
+  {
+   "path": "web/assets/official/peticon/6775.png",
+   "bytes": 9516,
+   "sha256": "05e280de9ee26363f012fdae91036e453f1d0d283c51a1b7a044f63400645d9e"
+  },
+  {
+   "path": "web/assets/official/peticon/6776.png",
+   "bytes": 9235,
+   "sha256": "79a82d92c6c3dcd9b0d039a6396ec5c246ce4259e5d4b10760340a19b4a2a851"
+  },
+  {
+   "path": "web/assets/official/peticon/6840.png",
+   "bytes": 9356,
+   "sha256": "bd6364a2b4d55228ba4788c42d18f0f3ab1309f0d36b8eb327b1645bc37d6067"
+  },
+  {
+   "path": "web/assets/official/peticon/6848.jpg",
+   "bytes": 6434,
+   "sha256": "a2d3a4effba6440ca002ef6fac29831b6cae54422241c44c5a2a5f861cdccd92"
+  },
+  {
+   "path": "web/assets/official/peticon/6848.png",
+   "bytes": 10321,
+   "sha256": "e61878319f6f5182b6164e289cf9a5afae7dfd5a46070a084d94fd00f267203b"
+  },
+  {
+   "path": "web/assets/official/peticon/6855.png",
+   "bytes": 9559,
+   "sha256": "6499db1a2f7be4f34fd8cfad0afb128839eea2cfe68a83e53156163eea8fd38e"
+  },
+  {
+   "path": "web/assets/official/peticon/6974.png",
+   "bytes": 10844,
+   "sha256": "02cd80335f6cc81a3b12c839be80ef43faf6c6ddd0520fcc60aeb48d551a6ddb"
+  },
+  {
+   "path": "web/assets/official/peticon/6986.jpg",
+   "bytes": 6591,
+   "sha256": "efaf91c165b8ebde693efd4fe1381556da9fb6c9bbf3bd3d011d921a1857f340"
+  },
+  {
+   "path": "web/assets/official/peticon/6986.png",
+   "bytes": 10198,
+   "sha256": "b3462fecfb0afebfc719cbacfb8b21e8ce2561fe4f69149a42fb36fdc3d33a58"
+  },
+  {
+   "path": "web/assets/official/peticon/7060.png",
+   "bytes": 10566,
+   "sha256": "0809f7f9526bbb7b17a0e9ceb83734feaf4fc3fe667ed3cd83886cc9943943f9"
+  },
+  {
+   "path": "web/assets/official/peticon/7098.png",
+   "bytes": 9445,
+   "sha256": "d4ae2009730c3080f01040033cf14e93e87fef9b0922cf076240c35194b3f753"
+  },
+  {
+   "path": "web/assets/official/peticon/7104.png",
+   "bytes": 9445,
+   "sha256": "d4ae2009730c3080f01040033cf14e93e87fef9b0922cf076240c35194b3f753"
+  },
+  {
+   "path": "web/assets/official/peticon/7148.png",
+   "bytes": 11830,
+   "sha256": "92aacb2b6a7e9149bba02e98d19c4f1c891f571a23c69f396c12addf087c856e"
+  },
+  {
+   "path": "web/assets/official/peticon/7181.jpg",
+   "bytes": 48671,
+   "sha256": "88e82f82629811ef52bffa59d738e9b1af120209e20cd28c76d17ab10456a9f8"
+  },
+  {
+   "path": "web/assets/official/peticon/7181.png",
+   "bytes": 10626,
+   "sha256": "4f93dc95600a3cea88a700ad0ddd6354902dca53f3be69bc7c605a9fff9b4242"
+  },
+  {
+   "path": "web/assets/official/peticon/7184.jpg",
+   "bytes": 48671,
+   "sha256": "88e82f82629811ef52bffa59d738e9b1af120209e20cd28c76d17ab10456a9f8"
+  },
+  {
+   "path": "web/assets/official/peticon/7184.png",
+   "bytes": 10626,
+   "sha256": "4f93dc95600a3cea88a700ad0ddd6354902dca53f3be69bc7c605a9fff9b4242"
+  },
+  {
+   "path": "web/assets/official/peticon/7276.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/7276.png",
+   "bytes": 10494,
+   "sha256": "ddca2c2a4559fde1edf5c4ee99de687a14934406385edc905ee86e444e6d794a"
+  },
+  {
+   "path": "web/assets/official/peticon/7277.png",
+   "bytes": 10494,
+   "sha256": "ddca2c2a4559fde1edf5c4ee99de687a14934406385edc905ee86e444e6d794a"
+  },
+  {
+   "path": "web/assets/official/peticon/7284.jpg",
+   "bytes": 2259,
+   "sha256": "221c79df0f16f48aa8084010bd13afb3cb635985385b80fc0e973433a83a9597"
+  },
+  {
+   "path": "web/assets/official/peticon/7284.png",
+   "bytes": 10495,
+   "sha256": "7bf0c5b36e72429a54868b0ffb67cf240c0e1296623b31a6adad8f15811a707e"
+  },
+  {
+   "path": "web/assets/official/peticon/7285.png",
+   "bytes": 10495,
+   "sha256": "7bf0c5b36e72429a54868b0ffb67cf240c0e1296623b31a6adad8f15811a707e"
+  },
+  {
+   "path": "web/assets/official/peticon/7291.png",
+   "bytes": 11373,
+   "sha256": "4e2ec4db05e89f06d98dd19d4a62b8e3b0b7207adc1bd6cf5eb203c777b86ccb"
+  },
+  {
+   "path": "web/assets/official/peticon/7292.png",
+   "bytes": 11373,
+   "sha256": "4e2ec4db05e89f06d98dd19d4a62b8e3b0b7207adc1bd6cf5eb203c777b86ccb"
+  },
+  {
+   "path": "web/assets/official/peticon/7293.png",
+   "bytes": 11373,
+   "sha256": "4e2ec4db05e89f06d98dd19d4a62b8e3b0b7207adc1bd6cf5eb203c777b86ccb"
+  },
+  {
+   "path": "web/assets/official/peticon/7294.png",
+   "bytes": 11373,
+   "sha256": "4e2ec4db05e89f06d98dd19d4a62b8e3b0b7207adc1bd6cf5eb203c777b86ccb"
+  },
+  {
+   "path": "web/assets/official/peticon/7295.png",
+   "bytes": 10342,
+   "sha256": "041f070f9a2f63d4da8d4daa0f2adef4bb020a09009a0767a9ccb27410abbd28"
+  },
+  {
+   "path": "web/assets/official/peticon/7296.png",
+   "bytes": 8001,
+   "sha256": "b80fb46bd0e75a7a6418adffac5d4db82f395a094378ca39af1b7580ec912414"
+  },
+  {
+   "path": "web/assets/official/peticon/7297.png",
+   "bytes": 10712,
+   "sha256": "71541e4f280ba406dd528064d277c4bff2037e80b075a79bc5baf3b2ad9da492"
+  },
+  {
+   "path": "web/assets/official/peticon/7298.png",
+   "bytes": 10678,
+   "sha256": "f580ff1885536e711aca163d73cfcefee1eb3dc1a18698a1f0be629b138eaab7"
+  },
+  {
+   "path": "web/assets/official/peticon/7299.png",
+   "bytes": 11472,
+   "sha256": "61e8b8c7f99dbf23ee3d84faf8eead2ba507cd8a2593d002e46f5e464b20263f"
+  },
+  {
+   "path": "web/assets/official/peticon/7390.png",
+   "bytes": 8450,
+   "sha256": "025d2881be229e21f96980feede24fcedc36d72ad3be2f6fc33f52b11ab34b9a"
+  },
+  {
+   "path": "web/assets/official/peticon/7515.png",
+   "bytes": 10533,
+   "sha256": "32ad8fcf919a080a4fba6297051352c6c7a435acf6747d2c26c12c6387dcdc1d"
+  },
+  {
+   "path": "web/assets/official/peticon/7560.png",
+   "bytes": 9068,
+   "sha256": "324c0738771150f5cee1b7f835a2420e6695caf3c2ea3fe0bc7735014aab5e02"
+  },
+  {
+   "path": "web/assets/official/peticon/7569.png",
+   "bytes": 11495,
+   "sha256": "97391c8e97f3539f34a5635992a47f8331b67f8a2029b4e6f899135dda1ae8ca"
+  },
+  {
+   "path": "web/assets/official/peticon/7606.png",
+   "bytes": 9152,
+   "sha256": "3c04e87b73bcfbd0ea5eae857477eced153f13121529d4d640abc00d24670773"
+  },
+  {
+   "path": "web/assets/official/peticon/7628.png",
+   "bytes": 11135,
+   "sha256": "ee635d6e2fed39c5f50c645f8f240ff29e5d2a6aea48aeb258781d1e6f57daef"
+  },
+  {
+   "path": "web/assets/official/peticon/README.md",
+   "bytes": 1995,
+   "sha256": "f01188b0fc1ce5f0f26c1c17ed7c47a54d108586584e00f14bf52491d8fa8e04"
+  },
+  {
+   "path": "web/assets/official/ui/v3/X.png",
+   "bytes": 867,
+   "sha256": "95ac5a707db71a3f4942f28a1a3e7f52e9cba27335e8f44bed9c49bf624a2953"
+  },
+  {
+   "path": "web/assets/official/ui/v3/bg.png",
+   "bytes": 89891,
+   "sha256": "f053bf0e7ff9e08107e97ced50796920efdaaaba7fb518ea5888a37eaad808ef"
+  },
+  {
+   "path": "web/assets/official/ui/v3/layout/FormationPanel.xml",
+   "bytes": 1483,
+   "sha256": "8753dcc64b885ed9d1fdb61a6988fbe57547a9153433a2a03435a50b4b1fcdc0"
+  },
+  {
+   "path": "web/assets/official/ui/v3/原色75x75头像框.png",
+   "bytes": 4015,
+   "sha256": "5cea23d59d02605037300cf0feb0e9cbd5796954de213b1dbadaa4bffb6600f8"
+  },
+  {
+   "path": "web/assets/official/ui/v3/原色框.png",
+   "bytes": 4991,
+   "sha256": "56cdb3b773047d9c2eaf75fb92f44b9de4b5a5b2d4f61590934b2220fef5a3f4"
+  },
+  {
+   "path": "web/assets/official/ui/v3/品质深蓝.png",
+   "bytes": 1727,
+   "sha256": "5f388e495778bf9b96846b52fac6d2338fa705f3cb251a08e9b403d7c69d3ed1"
+  },
+  {
+   "path": "web/assets/official/ui/v3/品质粉紫.png",
+   "bytes": 1850,
+   "sha256": "14cad6402779757add391df7b8a4c9917fccb2962c9bb7163561a41227d98122"
+  },
+  {
+   "path": "web/assets/official/ui/v3/品质红.png",
+   "bytes": 1390,
+   "sha256": "6d90dac1c6f47241c2cbb02ca49dfaa8eeb7223adc6da52ecc8b637fbcbb439b"
+  },
+  {
+   "path": "web/assets/official/ui/v3/品质绿.png",
+   "bytes": 1368,
+   "sha256": "4e6571ab47ede92ae2d4ae1d062137d68b4c998b7de8d64ace09bb8d3bf3d96a"
+  },
+  {
+   "path": "web/assets/official/ui/v3/圆角矩形_879_拷贝_2.png",
+   "bytes": 377,
+   "sha256": "94d4e071dc0b63ff2248f16aaf61327cda164aad1822e01be1cf20138c5a4c5d"
+  },
+  {
+   "path": "web/assets/official/ui/v3/圆角矩形_879_拷贝_3.png",
+   "bytes": 393,
+   "sha256": "19e48d0e6de1f8d137ca4d977ea02782808bcb5f551c52e7c86b8e2c20606a16"
+  },
+  {
+   "path": "web/assets/official/ui/v3/属性off.png",
+   "bytes": 812,
+   "sha256": "78a5a27e5a092ec0b89d496e16da0739459856a3903e1ffc5b83bb04c6d99c1f"
+  },
+  {
+   "path": "web/assets/official/ui/v3/属性on.png",
+   "bytes": 16206,
+   "sha256": "d3e5325f9b9b3505986913110f1378e6733ca6ff91fb1dbe5e70f086fd15fb5e"
+  },
+  {
+   "path": "web/assets/official/ui/v3/属性底框.png",
+   "bytes": 980,
+   "sha256": "442ea2f1cbee30c2f80ed8c3703c8bad9b3c87d615db46974a19db1d1477b24c"
+  },
+  {
+   "path": "web/assets/official/ui/v3/椭圆-606.png",
+   "bytes": 20570,
+   "sha256": "e8875bd08ee424e803c7e18c4e8c80b4ec2fa03872cf5d12100a38182e2bebce"
+  },
+  {
+   "path": "web/assets/official/ui/v3/粉紫外框.png",
+   "bytes": 2576,
+   "sha256": "3088c3e05fd721f026d26c6046964b15533ab29e3e42c19aa86311d080070abd"
+  },
+  {
+   "path": "web/assets/official/ui/v3/红外框.png",
+   "bytes": 2591,
+   "sha256": "4d0bb4911db6ac8ba9a006f59bb7cfb9f64c9f58457d0cd32d772c73019135f9"
+  },
+  {
+   "path": "web/assets/official/ui/v3/组-80-拷贝.png",
+   "bytes": 1331,
+   "sha256": "6ab3ff6fbdbe08c904712582acc50637d558e14f8c1755355052967444be1a00"
+  },
+  {
+   "path": "web/assets/official/ui/v3/绿外框.png",
+   "bytes": 2581,
+   "sha256": "c057b44d29438216ce40a3054550f90288e58aca1b304b7c9ba17066a25317db"
+  },
+  {
+   "path": "web/assets/official/ui/v3/职业off.png",
+   "bytes": 1075,
+   "sha256": "78cf5747de73acf7b20948feeb9995321c90ec0a73f6744e5482d47be9ab51c4"
+  },
+  {
+   "path": "web/assets/official/ui/v3/职业on.png",
+   "bytes": 16649,
+   "sha256": "90d8c99f3ab525858f11678150c18750b020dd46ab4d8ecc49dff1e177ff2acc"
+  },
+  {
+   "path": "web/assets/official/ui/v3/通灵师off.png",
+   "bytes": 1046,
+   "sha256": "86e0554b6a3bf3ee9dbb1e81b0101bc7171639172f732dab4ffa6f35a8b4931f"
+  },
+  {
+   "path": "web/assets/official/ui/v3/通灵师on.png",
+   "bytes": 16319,
+   "sha256": "22ee9f1c8091517af5b3f194c4e00e90e994a12270077d9769ef3e84011b197c"
+  },
+  {
+   "path": "web/assets/official/ui/v3/阵型暗框.png",
+   "bytes": 5746,
+   "sha256": "d7d3ca876bf38898500d2aee9e9b08b2fe9e284c80ca468a637b2dd48663b71c"
+  }
+ ],
+ "manifest_checks": {
+  "peticon_icons": {
+   "total": 275,
+   "ok": 275,
+   "missing": [],
+   "sha_mismatch": [],
+   "wrong_kind": [],
+   "not_png": []
+  },
+  "peticon_posters": {
+   "total": 137,
+   "ok": 137,
+   "missing": [],
+   "sha_mismatch": [],
+   "wrong_kind": [],
+   "not_jpg": []
+  },
+  "peticon_index": {
+   "total": 278,
+   "ok": 278,
+   "missing": [],
+   "jpg": []
+  },
+  "top_level_files": {
+   "total": 24,
+   "ok": 24,
+   "missing": [],
+   "sha_mismatch": []
+  },
+  "flash_native": {
+   "total": 38,
+   "ok": 38,
+   "missing": [],
+   "sha_mismatch": []
+  }
+ },
+ "counts": {
+  "icons_files": 275,
+  "icons_lingchu": 50,
+  "icons_shenyun": 225,
+  "index": 278,
+  "posters": 137,
+  "poster_lingchu": 7,
+  "poster_shenyun": 130,
+  "missing": 1571,
+  "forms": 0,
+  "jpg_in_icons": 0,
+  "jpg_in_index": 0
+ },
+ "frontend_files": [
+  {
+   "path": "web/app.css",
+   "bytes": 54993,
+   "sha256": "15684cb0bf1d15ed519b2b15bb0b27d3912c0bf393cdc0c7912c9ee84bf3f405"
+  },
+  {
+   "path": "web/js/assets.js",
+   "bytes": 35063,
+   "sha256": "97f8e5588945fe441a5c82a014f53ebae87c6866639a437879bcc69c3c291ea8"
+  },
+  {
+   "path": "web/js/assets.selftest.mjs",
+   "bytes": 32204,
+   "sha256": "d5816817a1e3bbcd7351f1fa51af03b6ca8c4574d7df27044be26359117fce51"
+  },
+  {
+   "path": "web/js/board.js",
+   "bytes": 6058,
+   "sha256": "f7d40dd7bc257c567b9d46c53f1d37a657eab0088ec25ee7005d461756a8bbed"
+  },
+  {
+   "path": "web/js/sim/grid.js",
+   "bytes": 20091,
+   "sha256": "1b2d8833224952a0ca2230952b2381735d99bdf4def7c0d6a1c35dd410fc6dad"
+  },
+  {
+   "path": "web/js/sim/library.js",
+   "bytes": 13665,
+   "sha256": "50c11296f0a7dae8e406b99299f7d895550038fb2710e628bd1deb0de30c4939"
+  },
+  {
+   "path": "web/js/sim/unit.js",
+   "bytes": 96914,
+   "sha256": "36309910bd19d1ac591dcf65f516743a1901a789620053ba1e76c9f0a2667dc7"
+  },
+  {
+   "path": "web/js/sim/editor.js",
+   "bytes": 43811,
+   "sha256": "0ab7c8ec6cc53d9064bdd763ba65e9490f9d4b3debf2133633135a5cb2d9f728"
+  },
+  {
+   "path": "web/js/sim/scroll.js",
+   "bytes": 1207,
+   "sha256": "49260b70d09c935e5e1b2fa23efa08639bbb7ada499122ef179e40d8aa8a2a03"
+  },
+  {
+   "path": "web/js/sim/scroll.selftest.mjs",
+   "bytes": 4185,
+   "sha256": "462e3a2dc3c404fff05d20947c39ee119b25826eaea8dfda74d185137064e305"
+  },
+  {
+   "path": "web/js/sim/side-drag.selftest.mjs",
+   "bytes": 65652,
+   "sha256": "ae3b38a4c38273794eb78a2ab2374f12f663239fac88e62be6300ae51577c596"
+  }
+ ],
+ "docs_and_targets": [
+  {
+   "path": "docs/research/2026-10-29-真实头像补救与布阵页靠齐-最终交付说明.md",
+   "bytes": 11416,
+   "sha256": "998a2760fa3aa300fc605140f3327e2204ac6ae08c13d1d4588f01443dec764f"
+  },
+  {
+   "path": "docs/research/2026-10-28-前端视觉改造-交付说明.md",
+   "bytes": 10641,
+   "sha256": "2a5754a1cb88e4a8b72edda3c6fff12488421107be78dccf4609f35546528d09"
+  },
+  {
+   "path": "docs/research/2026-10-29-真实头像补救-验收报告.md",
+   "bytes": 8889,
+   "sha256": "822621ce0d5a32568ddb59963e18f87fb27d5cd9970750f1875ecf75cbec22d6"
+  },
+  {
+   "path": "docs/research/2026-10-29-布阵页视觉靠齐与滚动保持-验收.md",
+   "bytes": 12762,
+   "sha256": "fd4a33112961b2e1cd6e68a3798e9104aed430d618aac44d875870c474a5b386"
+  },
+  {
+   "path": "docs/research/2026-10-29-布阵页视觉靠齐与滚动保持-文件校验.json",
+   "bytes": 74426,
+   "sha256": "51999687f1a9748be7d73d7cd786cd5e39734997dd6b1b1994cd640b9f6e51cb"
+  },
+  {
+   "path": "docs/research/assets/2026-10-29-formation-target/Flash布阵页面.png",
+   "bytes": 3060859,
+   "sha256": "de628166692f54aa76f65dc0686609696ddffde2ab1a4410d6a28cf8db099ffd"
+  },
+  {
+   "path": "docs/research/assets/2026-10-29-formation-target/精灵试用首页.png",
+   "bytes": 1940184,
+   "sha256": "f56480bb0e0cc18f2797863822acb7ccba9252f28bdc5289411379533d01afb5"
+  }
+ ],
+ "delivery_note": "t6 最终交付：478 资源逐文件 SHA-256；275 icon/137 poster/278 index/24 ui/38 flash native 与 manifest 0 不符；11 个前端文件与 7 个文档/目标截图哈希同列。"
+}
