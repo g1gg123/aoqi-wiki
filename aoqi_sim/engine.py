@@ -36,6 +36,8 @@ from .status import (CLEAR_ON_ROUND, PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, WIDE_A
 REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「连续出手」带上原技能类别，如 连续出手:ultimate
 # 变身为某单位的状态名（参数 source 为来源单位 uid，revert 为「出手」时在持有者本次出手结束后变回）
 MORPH_STATUS = "变身"
+# 持有者死亡时清除的状态（阶段 0 已有战报：连携储备 5/5、隐身 12/12 在击杀那条记录清除）
+DEATH_CLEARED_STATUSES = frozenset(("连携储备", "隐身"))
 # 技能子句插件 ID（装配时为 子句:<raceId>:<normal/ultimate>:N）：变身时复制来源单位的、关闭持有者自身的
 SKILL_CLAUSE_ID = re.compile(r"^子句:\d+:(normal|ultimate):")
 # 异灵超杀的额外出手类型（规格第二节 A2）：不消耗异灵自身的气势
@@ -2832,7 +2834,8 @@ class Engine(object):
         self.deaths_this_action.add(t.uid)
         for status in list(self.statuses.all(t.uid)):
             # 「（下1次死亡后解除）」的状态（[断业标记] 7257）：死亡即移除，之后复活也不再有
-            if (status.params or {}).get("remove_on_death"):
+            # [连携储备]、[隐身]：持有者死亡时清除（阶段 0：128 场战报 5/5、12/12）
+            if (status.params or {}).get("remove_on_death") or status.name in DEATH_CLEARED_STATUSES:
                 self.remove_status_instance(t.uid, status, "死亡解除")
         self.queue.remove(t.uid)
         self._emit({"type": "死亡", "unit": t.uid, "by": a.uid})
