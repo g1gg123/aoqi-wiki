@@ -637,7 +637,8 @@ def _reverse_report_ids():
 def normalize_status_name(name, buff_id=None, aliases=None):
     """战报侧状态名 → 引擎侧名称，供 :func:`compare` 对齐。
 
-    优先级：``aliases``（buffId → 名称）> ``status.REPORT_BUFF_IDS`` 的反查 > 按官方名去前缀。
+    优先级：``aliases``（buffId → 名称）> ``report_buff_names.BUFF_ENGINE_NAMES`` >
+    ``status.REPORT_BUFF_IDS`` 的反查 > 按官方名去前缀。
     去前缀：有「通用-」「灵初通用-」「神运用-」前缀时去掉，再取第一个「-」之前的部分；
     末尾的括号说明一律去掉；「集中横向/纵向/全体」补间隔号。名称为空且没有别名时返回 None。
     """
@@ -645,6 +646,9 @@ def normalize_status_name(name, buff_id=None, aliases=None):
     if buff is not None:
         if aliases and buff in aliases:
             return aliases[buff]
+        from .report_buff_names import BUFF_ENGINE_NAMES
+        if buff in BUFF_ENGINE_NAMES:
+            return BUFF_ENGINE_NAMES[buff]
         reverse = _reverse_report_ids()
         if buff in reverse:
             return reverse[buff]

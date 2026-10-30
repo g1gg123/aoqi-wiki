@@ -92,8 +92,12 @@ def _load_battle(inspection_path, number, name):
     return battle
 
 
-def run_case(case, replays, root, catalog):
-    """跑一场：返回 ``(行列表, None)`` 或 ``(None, 跳过原因)``。"""
+def load_case(case, replays, root, catalog):
+    """跑一场并取两边的状态时间线：``((report_tl, sim_tl), None)`` 或 ``(None, 跳过原因)``。
+
+    场次遍历、读检查结果与 ``replay.json`` 的逻辑都留在这里，供候选工具
+    ``tools/buff_name_candidates.py`` 复用。
+    """
     name, replay_path, inspection_path, number = _case_paths(case, replays, root)
     reason = _skip_reason(name, replay_path, inspection_path)
     if reason is not None:
@@ -105,8 +109,15 @@ def run_case(case, replays, root, catalog):
     log = data.get("log") if isinstance(data, dict) else None
     if not isinstance(log, list):
         raise InputError("%s 的 replay.json 里没有 log 列表" % name)
-    report_tl = report_timeline(battle, catalog)
-    sim_tl = sim_timeline(log)
+    return (report_timeline(battle, catalog), sim_timeline(log)), None
+
+
+def run_case(case, replays, root, catalog):
+    """跑一场：返回 ``(行列表, None)`` 或 ``(None, 跳过原因)``。"""
+    loaded, reason = load_case(case, replays, root, catalog)
+    if reason is not None:
+        return None, reason
+    report_tl, sim_tl = loaded
     rows = [classify_row(row, report_tl, sim_tl)
             for row in compare(report_tl, sim_tl).get("rows") or []]
     return rows, None
