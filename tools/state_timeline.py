@@ -125,13 +125,26 @@ def _run_sim(args):
     return 0
 
 
+def _parse_aliases(items):
+    """「buffId=名称」列表 → {buffId: 名称}；格式不对按输入错误处理。"""
+    aliases = {}
+    for item in items:
+        buff, sep, name = item.partition("=")
+        if not sep or not buff.strip().lstrip("-").isdigit() or not name.strip():
+            raise InputError("--alias 要写成「buffId=名称」：%s" % item)
+        aliases[int(buff.strip())] = name.strip()
+    return aliases
+
+
 def _run_compare(args):
     inspection = _read_json(args.inspection)
     battle = _select_battle(inspection, args.battle)
     catalog = _load_catalog(args.catalog)
     data = _read_json(args.replay)
     log = _load_log(data)
-    result = compare(report_timeline(battle, catalog), sim_timeline(log))
+    aliases = _parse_aliases(args.alias or [])
+    result = compare(report_timeline(battle, catalog), sim_timeline(log),
+                     aliases=aliases, normalize=not args.no_normalize)
     text = render_compare(result)
     _write_json(os.path.join(args.out, "compare.json"), result)
     _write_text(os.path.join(args.out, "compare.txt"), text + ("\n" if text else ""))
@@ -166,6 +179,10 @@ def main(argv=None):
     compare_command.add_argument("--battle", type=int, default=0,
                                  help="用第几场战报（从 0 数起，默认 0）")
     compare_command.add_argument("--catalog", help="官方状态表（_data/buffer_catalog.json）")
+    compare_command.add_argument("--alias", action="append",
+                                 help="战报状态的引擎名，写成 buffId=名称，可重复")
+    compare_command.add_argument("--no-normalize", action="store_true",
+                                 help="不对战报状态名做归一，按原名对齐")
     compare_command.add_argument("--out", required=True, help="输出目录")
 
     args = parser.parse_args(argv)

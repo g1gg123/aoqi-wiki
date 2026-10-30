@@ -31,6 +31,8 @@
 --------
 单位写 ``"<队>:<单位 id>"``，玩家层写 ``"<队>:玩家层"``，与查看器的诊断口径一致。
 """
+import re
+
 # 同一条记录内的处理顺序：「结算前」在「结算后」之前，其他或缺失排最后
 _PHASE_RANK = {"结算前": 0, "结算后": 1}
 _PHASE_UNKNOWN_RANK = len(_PHASE_RANK)
@@ -528,9 +530,24 @@ def _record_of(position):
     return position.get("record")
 
 
+# 开战位置在对照里的统一记号：战报 record 0 + phase「开战」，引擎 record None + 第 0 大回合
+BATTLE_START = "开战"
+
+
+def _start_mark(position):
+    """区间开始的对照记号：开战时就有的状态两边都记成「开战」，其余取记录号。"""
+    if not isinstance(position, dict):
+        return None
+    if position.get("phase") == BATTLE_START:
+        return BATTLE_START
+    if position.get("record") is None and _as_int(position.get("round")) == 0:
+        return BATTLE_START
+    return position.get("record")
+
+
 def _span_records(interval):
-    """区间的 (start.record, end.record)；没有出现记录/还开着的一端为 None。"""
-    return (_record_of(interval.get("start")), _record_of(interval.get("end")))
+    """区间的 (开始记号, end.record)；开战时就有记「开战」，没有出现记录/还开着的一端为 None。"""
+    return (_start_mark(interval.get("start")), _record_of(interval.get("end")))
 
 
 def _verdict(report_interval, sim_interval):
@@ -543,28 +560,90 @@ def _verdict(report_interval, sim_interval):
     return "不同"
 
 
-def _intervals_by_name(unit, skip_unnamed=False):
-    """主体 → {状态名称: [区间…]}；同名状态（不同 buffId）的区间按顺序合并。"""
+# 官方状态名的通用前缀：去掉后再按第一个「-」截断（后面是「计数」「可叠加」等实现说明）
+_OFFICIAL_PREFIXES = ("灵初通用-", "通用-", "神运用-")
+_TRAILING_NOTE = re.compile(r"[（(][^（()）]*[)）]$")
+# 官方名省略了间隔号的状态
+_DOT_NAMES = {"集中横向": "集中·横向", "集中纵向": "集中·纵向", "集中全体": "集中·全体"}
+
+
+def _reverse_report_ids():
+    from .status import REPORT_BUFF_IDS
+    return {buff_id: name for name, buff_id in REPORT_BUFF_IDS.items()}
+
+
+def normalize_status_name(name, buff_id=None, aliases=None):
+    """战报侧状态名 → 引擎侧名称，供 :func:`compare` 对齐。
+
+    优先级：``aliases``（buffId → 名称）> ``status.REPORT_BUFF_IDS`` 的反查 > 按官方名去前缀。
+    去前缀：有「通用-」「灵初通用-」「神运用-」前缀时去掉，再取第一个「-」之前的部分；
+    末尾的括号说明一律去掉；「集中横向/纵向/全体」补间隔号。名称为空且没有别名时返回 None。
+    """
+    buff = _as_int(buff_id) if not isinstance(buff_id, str) else _to_int(buff_id)
+    if buff is not None:
+        if aliases and buff in aliases:
+            return aliases[buff]
+        reverse = _reverse_report_ids()
+        if buff in reverse:
+            return reverse[buff]
+    if not isinstance(name, str) or not name:
+        return None
+    text = name.strip()
+    for prefix in _OFFICIAL_PREFIXES:
+        if text.startswith(prefix):
+            text = text[len(prefix):].split("-", 1)[0]
+            break
+    text = _TRAILING_NOTE.sub("", text).strip()
+    text = _DOT_NAMES.get(text, text)
+    return text or None
+
+
+def _start_order(interval):
+    mark = _start_mark(interval.get("start"))
+    if mark == BATTLE_START:
+        return -1
+    return mark if isinstance(mark, int) else float("inf")
+
+
+def _intervals_by_name(unit, skip_unnamed=False, key=None):
+    """主体 → ({对齐名: [区间…]}, 跳过数, {对齐名: [原始 (buffId, 名称)…]})。
+
+    ``key(status)`` 给出对齐名（默认取 ``name``）；同一对齐名下的区间按开始位置排序合并。
+    """
     grouped = {}
+    origins = {}
     skipped = 0
     for status in unit.get("statuses") or []:
-        name = status.get("name")
+        name = key(status) if key else status.get("name")
         if not isinstance(name, str) or not name:
             if skip_unnamed:
                 skipped += 1
             continue
         grouped.setdefault(name, []).extend(status.get("intervals") or [])
-    return grouped, skipped
+        origin = (status.get("buff_id"), status.get("name"))
+        if origin not in origins.setdefault(name, []):
+            origins[name].append(origin)
+    for name in grouped:
+        grouped[name].sort(key=_start_order)
+    return grouped, skipped, origins
 
 
-def compare(report_tl, sim_tl):
+def compare(report_tl, sim_tl, aliases=None, normalize=True):
     """战报时间线与引擎时间线按状态名称对齐，逐个区间比较开始/结束记录号。
 
-    报告侧名称为 None 的状态跳过并计入 ``skipped_unnamed``；模拟侧名称一定来自日志。
-    区间序号 ``index`` 从 0 数起。
+    ``normalize`` 为真时战报侧名称先经 :func:`normalize_status_name`（``aliases`` 是
+    buffId → 引擎名称的显式对照）；为假时按原名对齐。开战时就有的状态两边都记作「开战」。
+    对齐名为 None 的战报状态跳过并计入 ``skipped_unnamed``。区间序号 ``index`` 从 0 数起；
+    每行另带 ``report_origins``（战报侧原始 [buffId, 名称] 列表）。
     """
     report_units = (report_tl or {}).get("units") or {}
     sim_units = (sim_tl or {}).get("units") or {}
+    aliases = {_to_int(k) if isinstance(k, str) else k: v
+               for k, v in (aliases or {}).items()}
+    report_key = None
+    if normalize:
+        def report_key(status):
+            return normalize_status_name(status.get("name"), status.get("buff_id"), aliases)
     rows = []
     counts = {verdict: 0 for verdict in VERDICTS}
     skipped_unnamed = 0
@@ -572,10 +651,10 @@ def compare(report_tl, sim_tl):
     order = list(report_units.keys())
     order.extend(key for key in sim_units if key not in report_units)
     for key in order:
-        report_by_name, skipped = _intervals_by_name(report_units.get(key) or {},
-                                                     skip_unnamed=True)
+        report_by_name, skipped, origins = _intervals_by_name(
+            report_units.get(key) or {}, skip_unnamed=True, key=report_key)
         skipped_unnamed += skipped
-        sim_by_name, _ = _intervals_by_name(sim_units.get(key) or {})
+        sim_by_name, _, _ = _intervals_by_name(sim_units.get(key) or {})
         names = list(report_by_name.keys())
         names.extend(name for name in sim_by_name if name not in report_by_name)
         for name in names:
@@ -589,7 +668,8 @@ def compare(report_tl, sim_tl):
                 counts[verdict] += 1
                 rows.append({"unit": key, "name": name, "index": index,
                              "report": report_interval, "sim": sim_interval,
-                             "verdict": verdict})
+                             "verdict": verdict,
+                             "report_origins": [list(item) for item in origins.get(name, [])]})
     return {"rows": rows, "summary": {"counts": counts, "skipped_unnamed": skipped_unnamed}}
 
 
@@ -605,7 +685,8 @@ def _interval_span(interval):
     """对照文本里的「#开始 → #结束」；没有开始/结束的一端写文字。"""
     if not isinstance(interval, dict):
         return "无"
-    left = "#%s" % _formatted(_record_of(interval.get("start")))
+    mark = _start_mark(interval.get("start"))
+    left = BATTLE_START if mark == BATTLE_START else "#%s" % _formatted(mark)
     if interval.get("start") is None:
         left = "无出现"
     if interval.get("end") is None:

@@ -10,8 +10,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from aoqi_sim.state_timeline import (compare, render_compare,  # noqa: E402
-                                     render_text, report_timeline, sim_timeline)
+from aoqi_sim.state_timeline import (compare, normalize_status_name,  # noqa: E402
+                                     render_compare, render_text, report_timeline,
+                                     sim_timeline)
 from tools.state_timeline import main                              # noqa: E402
 
 
@@ -370,6 +371,71 @@ def test_compare_multiple_intervals_align_by_index():
     assert [row["index"] for row in rows] == [0, 1]
 
 
+@pytest.mark.parametrize("name, buff_id, expected", [
+    ("通用-灵力枷锁", 40099, "灵力枷锁"),
+    ("通用-连携储备-计数", None, "连携储备"),
+    ("神运用-集中横向", 31344, "集中·横向"),
+    ("神运用-集中全体-标记并清理", 31875, "集中·全体"),
+    ("通用-隐身（大回合移除）", 40275, "隐身"),
+    ("通用-隐身（完整回合）-可叠加", 40192, "隐身"),
+    ("灵初通用-甲-乙", None, "甲"),
+    ("伤害提升", None, "伤害提升"),
+    ("无前缀-带横线", None, "无前缀-带横线"),
+    (None, 500074, None),
+])
+def test_normalize_status_name(name, buff_id, expected):
+    assert normalize_status_name(name, buff_id) == expected
+
+
+def test_normalize_prefers_alias_then_report_ids():
+    # status.REPORT_BUFF_IDS 反查：40165 → 连携储备（不看官方名）
+    assert normalize_status_name("随便什么", 40165) == "连携储备"
+    # 显式别名优先，名称缺失也能对上
+    assert normalize_status_name(None, 500074, {500074: "灵力枷锁"}) == "灵力枷锁"
+    assert normalize_status_name("通用-灵力枷锁", "40099", {40099: "别名"}) == "别名"
+
+
+def test_compare_normalizes_report_names_and_battle_start():
+    report_tl = {"units": {"0:1": {"statuses": [
+        {"buff_id": 40099, "name": "通用-灵力枷锁", "intervals": [
+            {"start": {"record": 4, "phase": "结算后"}, "end": {"record": 9}}]},
+        {"buff_id": 40275, "name": "通用-隐身（大回合移除）", "intervals": [
+            {"start": {"record": 0, "round": 0, "phase": "开战"}, "end": {"record": 5}}]},
+    ]}}}
+    sim_tl = {"units": {"0:1": {"statuses": [
+        {"buff_id": None, "name": "灵力枷锁", "intervals": [
+            {"start": {"record": 4, "round": 1}, "end": {"record": 9}}]},
+        {"buff_id": None, "name": "隐身", "intervals": [
+            {"start": {"record": None, "round": 0}, "end": {"record": 5}}]},
+    ]}}}
+    result = compare(report_tl, sim_tl)
+    assert [(row["name"], row["verdict"]) for row in result["rows"]] == [
+        ("灵力枷锁", "一致"), ("隐身", "一致")]
+    assert result["rows"][0]["report_origins"] == [[40099, "通用-灵力枷锁"]]
+    assert "开战 → #5" in render_compare(result)
+
+    # 关掉归一：官方名对不上引擎名
+    raw = compare(report_tl, sim_tl, normalize=False)
+    assert raw["summary"]["counts"]["一致"] == 0
+    # 引擎开战之后才挂上（record 不是 None）不算开战
+    sim_tl["units"]["0:1"]["statuses"][1]["intervals"][0]["start"] = {"record": 1, "round": 1}
+    assert compare(report_tl, sim_tl)["rows"][1]["verdict"] == "不同"
+
+
+def test_compare_merged_buffs_sorted_by_start():
+    # 两个 buffId 归到同一引擎名时，区间按开始位置排序后再按序号对齐
+    report_tl = {"units": {"0:1": {"statuses": [
+        {"buff_id": 1, "name": "通用-隐身（完整回合）", "intervals": [interval(8, 9)]},
+        {"buff_id": 2, "name": "通用-隐身（大回合移除）", "intervals": [interval(2, 3)]},
+    ]}}}
+    sim_tl = {"units": {"0:1": {"statuses": [
+        {"buff_id": None, "name": "隐身", "intervals": [interval(2, 3), interval(8, 9)]},
+    ]}}}
+    rows = compare(report_tl, sim_tl)["rows"]
+    assert [row["verdict"] for row in rows] == ["一致", "一致"]
+    assert rows[0]["report_origins"] == [[1, "通用-隐身（完整回合）"], [2, "通用-隐身（大回合移除）"]]
+
+
 def test_catalog_missing_or_null_name_is_none():
     battle = {"fighters": [fighter(0, 10, "甲", 5001, bfs="1001")], "actions": []}
     assert only_status(report_timeline(battle), "0:10")["name"] is None
@@ -510,3 +576,17 @@ def test_cli_compare_writes_two_files(tmp_path):
     with open(os.path.join(out, "compare.txt"), encoding="utf-8") as stream:
         text = stream.read()
     assert len(text.splitlines()) == len(data["rows"])
+
+
+def test_cli_compare_alias_and_bad_alias(tmp_path):
+    inspection_path = str(tmp_path / "inspection.json")
+    replay_path = str(tmp_path / "replay.json")
+    _write_json(inspection_path, _simple_inspection())
+    _write_json(replay_path, {"log": []})
+    out = str(tmp_path / "out")
+    assert main(["compare", "--inspection", inspection_path, "--replay", replay_path,
+                 "--alias", "40099=灵力枷锁", "--out", out]) == 0
+    assert main(["compare", "--inspection", inspection_path, "--replay", replay_path,
+                 "--alias", "灵力枷锁", "--out", out]) == 2
+    assert main(["compare", "--inspection", inspection_path, "--replay", replay_path,
+                 "--no-normalize", "--out", out]) == 0
