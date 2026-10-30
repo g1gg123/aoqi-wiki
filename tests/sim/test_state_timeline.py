@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """状态时间线的单元测试（全部合成数据，不读真实战报、不碰网络）。"""
+import copy
 import json
 import os
 import sys
@@ -10,9 +11,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from aoqi_sim.state_timeline import (compare, normalize_status_name,  # noqa: E402
-                                     render_compare, render_text, report_timeline,
-                                     sim_timeline)
+from aoqi_sim.state_timeline import (compare, merge_reshown,  # noqa: E402
+                                     normalize_status_name, render_compare, render_text,
+                                     report_timeline, sim_timeline)
 from tools.state_timeline import main                              # noqa: E402
 
 
@@ -590,3 +591,135 @@ def test_cli_compare_alias_and_bad_alias(tmp_path):
                  "--alias", "灵力枷锁", "--out", out]) == 2
     assert main(["compare", "--inspection", inspection_path, "--replay", replay_path,
                  "--no-normalize", "--out", out]) == 0
+
+
+# ---------------------------------------------------------------- 重挂合并
+def test_merge_reshown_three_segments():
+    # 大回合类状态每个大回合开始先清除再重挂：3 段并成 1 段
+    raw = [interval(2, 11), interval(11, 20), interval(20, 29)]
+    original = copy.deepcopy(raw)
+    merged = merge_reshown(raw)
+
+    assert len(merged) == 1
+    item = merged[0]
+    assert item is not raw[0]
+    assert item["start"] == {"record": 2}
+    assert item["end"] == {"record": 29}
+    assert item["reshown"] == [{"record": 11}, {"record": 20}]
+    assert item["refresh"] == [{"record": 11}, {"record": 20}]
+    assert item["records_elapsed"] == 27
+    # 输入列表与输入区间都没被改动
+    assert raw == original
+    assert all("reshown" not in segment for segment in raw)
+
+
+def test_merge_reshown_keeps_non_adjacent():
+    first = interval(2, 11)
+    second = interval(12, 20)
+    merged = merge_reshown([first, second])
+
+    assert len(merged) == 2
+    assert merged[0] is first
+    assert merged[1] is second
+    assert "reshown" not in merged[0]
+
+
+def test_merge_reshown_last_still_open():
+    merged = merge_reshown([interval(2, 11), interval(11, None)])
+
+    assert len(merged) == 1
+    assert merged[0]["start"] == {"record": 2}
+    assert merged[0]["end"] is None
+    assert merged[0]["reshown"] == [{"record": 11}]
+    assert merged[0]["rounds_elapsed"] is None
+    assert merged[0]["team_turns_elapsed"] is None
+    assert merged[0]["records_elapsed"] is None
+
+
+def test_merge_reshown_open_previous_not_merged():
+    first = interval(2, None)
+    second = interval(9, 15)
+    merged = merge_reshown([first, second])
+
+    assert len(merged) == 2
+    assert merged[0] is first
+    assert merged[1] is second
+
+
+def test_compare_merges_reshown_by_default():
+    report_tl = {"units": {"0:10": {"statuses": [
+        {"buff_id": 40275, "name": "通用-隐身（大回合移除）",
+         "intervals": [interval(2, 11), interval(11, 20), interval(20, 29)]},
+    ]}}}
+    sim_tl = {"units": {"0:10": {"statuses": [
+        {"buff_id": None, "name": "隐身", "intervals": [interval(2, 29)]},
+    ]}}}
+
+    result = compare(report_tl, sim_tl)
+    assert len(result["rows"]) == 1
+    assert result["rows"][0]["verdict"] == "一致"
+    assert result["summary"]["merged_reshown"] == 2
+    assert "（重挂 2 次：#11、#20）" in render_compare(result)
+
+    raw = compare(report_tl, sim_tl, merge_reshow=False)
+    assert len(raw["rows"]) == 3
+    assert [row["verdict"] for row in raw["rows"]] == ["不同", "只在战报", "只在战报"]
+    assert raw["summary"]["merged_reshown"] == 0
+
+
+def test_compare_merges_reshown_across_buff_ids():
+    # 两个 buffId 归一后同名，首尾相接也合并
+    report_tl = {"units": {"0:10": {"statuses": [
+        {"buff_id": 1, "name": "通用-隐身（完整回合）", "intervals": [interval(2, 11)]},
+        {"buff_id": 2, "name": "通用-隐身（大回合移除）", "intervals": [interval(11, 20)]},
+    ]}}}
+    sim_tl = {"units": {"0:10": {"statuses": [
+        {"buff_id": None, "name": "隐身", "intervals": [interval(2, 20)]},
+    ]}}}
+
+    result = compare(report_tl, sim_tl)
+    assert len(result["rows"]) == 1
+    assert result["rows"][0]["verdict"] == "一致"
+    assert result["summary"]["merged_reshown"] == 1
+    assert result["rows"][0]["report"]["reshown"] == [{"record": 11}]
+
+
+def test_cli_compare_no_merge_reshow(tmp_path):
+    battle = {"fighters": [fighter(0, 10, "甲", 5001)],
+              "actions": [
+                  action(2, battle_round=1, display_buffs=[
+                      group("结算后", item(1, 40275, 1, team=0, fighter_id=10))]),
+                  action(11, battle_round=2, display_buffs=[
+                      group("结算后", item(0, 40275, 1, team=0, fighter_id=10),
+                            item(1, 40275, 2, team=0, fighter_id=10))]),
+                  action(20, battle_round=3, display_buffs=[
+                      group("结算后", item(0, 40275, 1, team=0, fighter_id=10),
+                            item(1, 40275, 2, team=0, fighter_id=10))]),
+                  action(29, battle_round=4, display_buffs=[
+                      group("结算后", item(0, 40275, 1, team=0, fighter_id=10))]),
+              ]}
+    inspection_path = str(tmp_path / "inspection.json")
+    replay_path = str(tmp_path / "replay.json")
+    catalog_path = str(tmp_path / "catalog.json")
+    _write_json(inspection_path, {"battles": [battle]})
+    _write_json(catalog_path, {"40275": {"name": "通用-隐身（大回合移除）"}})
+    _write_json(replay_path, {"log": [
+        {"type": "状态", "unit": "0:10", "name": "隐身", "outcome": "added",
+         "record": 2, "seq": 1},
+        {"type": "状态结束", "unit": "0:10", "name": "隐身", "record": 29, "seq": 2},
+    ]})
+    out = str(tmp_path / "out")
+
+    assert main(["compare", "--inspection", inspection_path, "--replay", replay_path,
+                 "--catalog", catalog_path, "--out", out]) == 0
+    with open(os.path.join(out, "compare.json"), encoding="utf-8") as stream:
+        merged = json.load(stream)
+    assert len(merged["rows"]) == 1
+    assert merged["summary"]["merged_reshown"] == 2
+
+    assert main(["compare", "--inspection", inspection_path, "--replay", replay_path,
+                 "--catalog", catalog_path, "--no-merge-reshow", "--out", out]) == 0
+    with open(os.path.join(out, "compare.json"), encoding="utf-8") as stream:
+        raw = json.load(stream)
+    assert len(raw["rows"]) == 3
+    assert raw["summary"]["merged_reshown"] == 0

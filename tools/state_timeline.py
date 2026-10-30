@@ -6,7 +6,7 @@
     python tools/state_timeline.py sim --replay <replay.json 或含 log 的 JSON>
         [--only 枷锁] --out <目录>
     python tools/state_timeline.py compare --inspection <…> --replay <…>
-        [--catalog …] [--battle 0] --out <目录>
+        [--catalog …] [--battle 0] [--no-merge-reshow] --out <目录>
 
 ``report``/``sim`` 写 ``timeline.json`` 与 ``timeline.txt``；``compare`` 写
 ``compare.json`` 与 ``compare.txt``（每行一个对齐结果）。写文件一律先写 ``.tmp``
@@ -144,14 +144,16 @@ def _run_compare(args):
     log = _load_log(data)
     aliases = _parse_aliases(args.alias or [])
     result = compare(report_timeline(battle, catalog), sim_timeline(log),
-                     aliases=aliases, normalize=not args.no_normalize)
+                     aliases=aliases, normalize=not args.no_normalize,
+                     merge_reshow=not args.no_merge_reshow)
     text = render_compare(result)
     _write_json(os.path.join(args.out, "compare.json"), result)
     _write_text(os.path.join(args.out, "compare.txt"), text + ("\n" if text else ""))
     counts = result["summary"]["counts"]
-    print("对照：一致 %d、不同 %d、只在战报 %d、只在模拟 %d、名称缺失跳过 %d → %s"
+    print("对照：一致 %d、不同 %d、只在战报 %d、只在模拟 %d、名称缺失跳过 %d、重挂合并 %d → %s"
           % (counts["一致"], counts["不同"], counts["只在战报"], counts["只在模拟"],
-             result["summary"]["skipped_unnamed"], os.path.join(args.out, "compare.json")))
+             result["summary"]["skipped_unnamed"], result["summary"]["merged_reshown"],
+             os.path.join(args.out, "compare.json")))
     return 0
 
 
@@ -183,6 +185,8 @@ def main(argv=None):
                                  help="战报状态的引擎名，写成 buffId=名称，可重复")
     compare_command.add_argument("--no-normalize", action="store_true",
                                  help="不对战报状态名做归一，按原名对齐")
+    compare_command.add_argument("--no-merge-reshow", action="store_true",
+                                 help="不合并战报侧「同一条记录清除又重挂」的相邻区间")
     compare_command.add_argument("--out", required=True, help="输出目录")
 
     args = parser.parse_args(argv)

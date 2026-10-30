@@ -11,8 +11,10 @@
 - :func:`sim_timeline`：引擎日志事件列表（``replay.json`` 的 ``log``）。引擎没有 buffId，
   状态用名称作键；只有 ``outcome == "added"`` 算出现，其他 outcome 进区间的 ``refresh``。
 
-:func:`compare` 把两边按状态名称对齐；:func:`render_text` / :func:`render_compare`
-只负责把人读的文本拼出来，同样是纯函数。
+:func:`compare` 把两边按状态名称对齐；默认把战报侧「同一条记录清除又重挂」的相邻区间
+并成一段（``merge_reshow=False`` 关掉）：大回合类状态每个大回合开始时先清除再重挂，不并
+起来会被当成多次提前清除。:func:`render_text` / :func:`render_compare` 只负责把人读的
+文本拼出来，同样是纯函数。
 
 区间
 ----
@@ -694,11 +696,76 @@ def _intervals_by_name(unit, skip_unnamed=False, key=None):
     return grouped, skipped, origins
 
 
-def compare(report_tl, sim_tl, aliases=None, normalize=True):
+def _reshown_record(previous, following):
+    """前一段的结束与后一段的开始是同一条记录（都是整数）时返回该记录号，否则 None。"""
+    if not isinstance(previous, dict) or not isinstance(following, dict):
+        return None
+    end_record = _as_int(_record_of(previous.get("end")))
+    start_record = _as_int(_record_of(following.get("start")))
+    if end_record is None or start_record is None or end_record != start_record:
+        return None
+    return end_record
+
+
+def _merge_group(group):
+    """把首尾相接的一组区间合成一个新字典；只有一段时原样返回。"""
+    if len(group) == 1:
+        return group[0]
+    first = group[0]
+    last = group[-1]
+    refresh = []
+    effects = []
+    reshown = []
+    for index, interval in enumerate(group):
+        refresh.extend(interval.get("refresh") or [])
+        effects.extend(interval.get("effects") or [])
+        if index:
+            position = interval.get("start")
+            reshown.append(position)
+            refresh.append(position)
+    merged = _new_interval(first.get("start"))
+    merged["refresh"] = refresh
+    merged["effects"] = effects
+    merged["reshown"] = reshown
+    merged["duration"] = last.get("duration")
+    _close_interval(merged, last.get("end"), last.get("end_reason"))
+    return merged
+
+
+def merge_reshown(intervals):
+    """把「前一段结束、后一段在同一条记录又开始」的相邻区间并成一段。
+
+    战报里「大回合移除」类状态在每个大回合开始时先清除、又在同一条记录里重新挂上，一场
+    持续会被拆成多段（例如 ``#2→#11``、``#11→#20``、``#20→#29``）。这里按「前一段的
+    ``end["record"]`` == 后一段的 ``start["record"]``，两者都是整数」合并，可以连续合并
+    多段。输入是已经按开始位置排好序的区间列表（:func:`_intervals_by_name` 的结果）。
+
+    不修改输入：要合并的生成新字典（键与 :func:`_new_interval` 相同，另加 ``reshown``），
+    不合并的原样放回去。「重挂位置」（后一段的 ``start``）按顺序记进 ``reshown``，同时插进
+    ``refresh`` 的对应位置；三个经过量按新的开始/结束重新算（与 :func:`_close_interval` 同法）。
+    """
+    merged = []
+    group = []
+    for interval in intervals or []:
+        if group and _reshown_record(group[-1], interval) is not None:
+            group.append(interval)
+            continue
+        if group:
+            merged.append(_merge_group(group))
+        group = [interval]
+    if group:
+        merged.append(_merge_group(group))
+    return merged
+
+
+def compare(report_tl, sim_tl, aliases=None, normalize=True, merge_reshow=True):
     """战报时间线与引擎时间线按状态名称对齐，逐个区间比较开始/结束记录号。
 
     ``normalize`` 为真时战报侧名称先经 :func:`normalize_status_name`（``aliases`` 是
     buffId → 引擎名称的显式对照）；为假时按原名对齐。开战时就有的状态两边都记作「开战」。
+    ``merge_reshow`` 为真时（默认），战报侧每个对齐名下的区间先经 :func:`merge_reshown`
+    合并「同一条记录清除又重挂」的相邻段（引擎侧不合并），合并掉的段数记进
+    ``summary["merged_reshown"]``；为假时不合并，该值是 0。
     对齐名为 None 的战报状态跳过并计入 ``skipped_unnamed``。区间序号 ``index`` 从 0 数起；
     每行另带 ``report_origins``（战报侧原始 [buffId, 名称] 列表）。
     """
@@ -716,10 +783,16 @@ def compare(report_tl, sim_tl, aliases=None, normalize=True):
 
     order = list(report_units.keys())
     order.extend(key for key in sim_units if key not in report_units)
+    merged_reshown = 0
     for key in order:
         report_by_name, skipped, origins = _intervals_by_name(
             report_units.get(key) or {}, skip_unnamed=True, key=report_key)
         skipped_unnamed += skipped
+        if merge_reshow:
+            for name in report_by_name:
+                before = len(report_by_name[name])
+                report_by_name[name] = merge_reshown(report_by_name[name])
+                merged_reshown += before - len(report_by_name[name])
         sim_by_name, _, _ = _intervals_by_name(sim_units.get(key) or {})
         names = list(report_by_name.keys())
         names.extend(name for name in sim_by_name if name not in report_by_name)
@@ -736,7 +809,8 @@ def compare(report_tl, sim_tl, aliases=None, normalize=True):
                              "report": report_interval, "sim": sim_interval,
                              "verdict": verdict,
                              "report_origins": [list(item) for item in origins.get(name, [])]})
-    return {"rows": rows, "summary": {"counts": counts, "skipped_unnamed": skipped_unnamed}}
+    return {"rows": rows, "summary": {"counts": counts, "skipped_unnamed": skipped_unnamed,
+                                      "merged_reshown": merged_reshown}}
 
 
 # ------------------------------------------------------------------ 文本
@@ -842,11 +916,23 @@ def render_text(timeline, only=None):
     return "\n".join(lines)
 
 
+def _reshown_text(interval):
+    """合并过的战报区间后面加「（重挂 2 次：#11、#20）」；没合并过时空串。"""
+    if not isinstance(interval, dict):
+        return ""
+    reshown = interval.get("reshown") or []
+    if not reshown:
+        return ""
+    marks = "、".join("#%s" % _formatted(_record_of(position)) for position in reshown)
+    return "（重挂 %d 次：%s）" % (len(reshown), marks)
+
+
 def render_compare(result):
     """对照结果 → 每行一个对齐结果（compare.txt）。"""
     lines = []
     for row in (result or {}).get("rows") or []:
-        lines.append("%s %s 第 %d 个区间：%s ｜ 战报 %s ｜ 模拟 %s" % (
+        lines.append("%s %s 第 %d 个区间：%s ｜ 战报 %s%s ｜ 模拟 %s" % (
             row.get("unit"), row.get("name"), row.get("index", 0) + 1, row.get("verdict"),
-            _interval_span(row.get("report")), _interval_span(row.get("sim"))))
+            _interval_span(row.get("report")), _reshown_text(row.get("report")),
+            _interval_span(row.get("sim"))))
     return "\n".join(lines)

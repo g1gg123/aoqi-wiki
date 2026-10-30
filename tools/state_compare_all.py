@@ -2,11 +2,12 @@
 """批量对照全部试用回归场次的「战报状态时间线 ↔ 引擎状态时间线」（L3-1）。
 
     python tools/state_compare_all.py --replays <回归输出目录> --catalog <状态表>
-        --out <输出目录> [--root <主仓库目录>] [--only 名称子串]
+        --out <输出目录> [--root <主仓库目录>] [--only 名称子串] [--no-merge-reshow]
 
 遍历 ``tools/trial_regress_cases.CASES``：每场的检查结果按 ``--root``（默认当前目录）拼，
 引擎日志取回归输出里 ``<场次>/replay.json`` 的 ``log``。缺文件（或检查结果里没有该场战报）
 的场次跳过并记进 ``summary.json`` 的 ``skipped``；JSON 结构不对按输入错误退出 2。
+对照默认合并战报侧「同一条记录清除又重挂」的相邻区间（``--no-merge-reshow`` 关掉）。
 
 写 ``<out>/summary.json``（机器读）与 ``<out>/summary.txt``（人读：先按持续计法的总表，
 再按状态名，按「非一致」数从多到少排，前 40 个）。写文件一律先写 ``.tmp`` 再 ``os.replace``。
@@ -112,14 +113,14 @@ def load_case(case, replays, root, catalog):
     return (report_timeline(battle, catalog), sim_timeline(log)), None
 
 
-def run_case(case, replays, root, catalog):
+def run_case(case, replays, root, catalog, merge_reshow=True):
     """跑一场：返回 ``(行列表, None)`` 或 ``(None, 跳过原因)``。"""
     loaded, reason = load_case(case, replays, root, catalog)
     if reason is not None:
         return None, reason
     report_tl, sim_tl = loaded
     rows = [classify_row(row, report_tl, sim_tl)
-            for row in compare(report_tl, sim_tl).get("rows") or []]
+            for row in compare(report_tl, sim_tl, merge_reshow=merge_reshow).get("rows") or []]
     return rows, None
 
 
@@ -216,7 +217,8 @@ def _run(args):
     skipped = []
     for case in CASES:
         name = case[0]
-        rows, reason = run_case(case, replays, root, catalog)
+        rows, reason = run_case(case, replays, root, catalog,
+                                merge_reshow=not args.no_merge_reshow)
         if reason is not None:
             skipped.append({"case": name, "reason": reason})
             continue
@@ -246,6 +248,8 @@ def main(argv=None):
     parser.add_argument("--out", required=True, help="输出目录（写 summary.json / summary.txt）")
     parser.add_argument("--root", default=".", help="主仓库目录，用来拼检查结果路径（默认当前目录）")
     parser.add_argument("--only", help="只统计名称包含该字符串的状态")
+    parser.add_argument("--no-merge-reshow", action="store_true",
+                        help="不合并战报侧「同一条记录清除又重挂」的相邻区间")
     args = parser.parse_args(argv)
     try:
         return _run(args)
