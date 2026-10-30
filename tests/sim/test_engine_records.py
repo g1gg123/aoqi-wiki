@@ -15,8 +15,11 @@ NEW_EVENT_TYPES = ("完整回合开始", "完整回合结束", "出手结束")
 NEW_FIELDS = (
     "giver", "segment", "immune", "immune_via", "immune_cost", "immune_status_source",
     "nullified", "power_ignored", "shared_pool", "opener", "opener_source",
-    "team_turn", "queues",
+    "team_turn", "queues", "duration",
 )
+# 按事件类型去掉的新字段：L3-1 之后「状态结束」多了 reason（「结束」「跳过出手」本来就有 reason，
+# 不能全局去掉）
+NEW_FIELDS_BY_TYPE = {"状态结束": ("reason",)}
 
 
 def project(log):
@@ -25,7 +28,9 @@ def project(log):
     for event in log:
         if event.get("type") in NEW_EVENT_TYPES:
             continue
-        item = {key: value for key, value in event.items() if key not in NEW_FIELDS and key != "seq"}
+        dropped = set(NEW_FIELDS) | set(NEW_FIELDS_BY_TYPE.get(event.get("type"), ()))
+        item = {key: value for key, value in event.items()
+                if key not in dropped and key != "seq"}
         item["seq"] = len(out) + 1
         out.append(item)
     return out

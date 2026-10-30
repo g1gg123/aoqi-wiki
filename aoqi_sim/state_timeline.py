@@ -21,7 +21,12 @@
     {"start": 位置或 None, "end": 位置或 None,
      "refresh": [位置…], "effects": [数值效果…],
      "rounds_elapsed": int 或 None, "team_turns_elapsed": {"0": …, "1": …} 或 None,
-     "records_elapsed": int 或 None}
+     "records_elapsed": int 或 None,
+     "duration": {"unit": …, "left": …} 或 None, "end_reason": str 或 None}
+
+``duration`` 是出现那一刻引擎记录的持续时间（战报侧没有这个信息，恒为 None）；
+``end_reason`` 是关闭区间的引擎事件给的移除原因（``"到期"`` 表示持续时间递减到期），
+战报侧同样恒为 None。
 
 位置记 ``record``（战报记录号）、``round``（大回合）、``team_turns``（双方已发生的完整
 回合数）、``phase``（结算前/结算后）、``changeset``（批次号）；引擎侧再加 ``seq``。
@@ -162,9 +167,14 @@ def _initial_buff_ids(fighter):
 
 # ------------------------------------------------------------------ 区间与位置
 def _new_interval(start):
-    """新建一个区间；三个经过量等关闭时再算。"""
+    """新建一个区间；三个经过量等关闭时再算。
+
+    ``duration``（出现时的持续时间）与 ``end_reason``（关闭原因）两边都有这两个键，
+    战报侧拿不到，恒为 None。
+    """
     return {"start": start, "end": None, "refresh": [], "effects": [],
-            "rounds_elapsed": None, "team_turns_elapsed": None, "records_elapsed": None}
+            "rounds_elapsed": None, "team_turns_elapsed": None, "records_elapsed": None,
+            "duration": None, "end_reason": None}
 
 
 def _last_open(status):
@@ -196,13 +206,25 @@ def _team_delta(end, start):
             "1": _delta(end_turns, start_turns, "1")}
 
 
-def _close_interval(interval, end):
+def _close_interval(interval, end, end_reason=None):
     """关闭区间并算经过量；``start`` 为 None 时算不了，三个都留 None。"""
     interval["end"] = end
+    interval["end_reason"] = end_reason
     start = interval["start"]
     interval["rounds_elapsed"] = _delta(end, start, "round")
     interval["team_turns_elapsed"] = _team_delta(end, start)
     interval["records_elapsed"] = _delta(end, start, "record")
+
+
+def _duration_copy(value):
+    """日志事件里的持续时间 → ``{"unit": …, "left": …}`` 副本；形状不对或没有时 None。"""
+    if not isinstance(value, dict):
+        return None
+    unit = value.get("unit")
+    left = _as_int(value.get("left"))
+    if not isinstance(unit, str) or not unit or left is None:
+        return None
+    return {"unit": unit, "left": left}
 
 
 def _initial_position():
@@ -374,16 +396,47 @@ def _apply_effect(units, effect, index, catalog):
     interval["effects"].append(entry)
 
 
+def _dead_units(action):
+    """一条行动记录里生命变成 0 的目标（``reported_hp`` 为空时退回 ``raw.tn.ahp``）。
+
+    只看 ``kind == "fighter"`` 且有 ``fighter_id`` 的目标：玩家层（``representer``）的
+    ``ahp`` 恒为 0，不是阵亡。
+    """
+    keys = []
+    for target in action.get("targets") or []:
+        if not isinstance(target, dict):
+            continue
+        if target.get("kind") not in (None, "fighter"):
+            continue
+        if target.get("fighter_id") is None:
+            continue
+        hp = _to_int(target.get("reported_hp"))
+        if hp is None:
+            raw = target.get("raw")
+            if isinstance(raw, dict) and isinstance(raw.get("tn"), dict):
+                hp = _to_int(raw["tn"].get("ahp"))
+        if hp != 0:
+            continue
+        key = _subject(target.get("team_id"), target.get("fighter_id"))
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
 def report_timeline(battle, catalog=None):
     """一场战报的检查结果 → 状态时间线。
 
     ``battle`` 是 ``battle-inspection.json`` 的 ``battles[i]``；``catalog`` 是
     ``{buffId: {"name": …}}``（``_data/buffer_catalog.json`` 的格式），不给时名称写 None。
+
+    返回值另有 ``deaths``：``{主体编号: [记录号…]}``，是该单位生命变成 0 的记录
+    （``L3-1`` 起用来区分「只在战报」里同一记录阵亡的那一类；拿不到生命字段时不记）。
     """
     if not isinstance(battle, dict):
         raise ValueError("战报应为对象（battles[i]）")
 
     units = {}
+    deaths = {}
     warnings = []
     turn_marks = []
 
@@ -403,6 +456,10 @@ def report_timeline(battle, catalog=None):
             index = order
             warnings.append("第 %d 条行动记录缺少 index，按位置记为 %d" % (order, order))
         battle_round = _as_int(action.get("reported_round_number"))
+        for key in _dead_units(action):
+            records = deaths.setdefault(key, [])
+            if not records or records[-1] != index:
+                records.append(index)
         # 先更新完整回合计数，再处理这条记录里的显示串
         if action.get("kind") == "skill":
             source = action.get("source")
@@ -431,16 +488,18 @@ def report_timeline(battle, catalog=None):
 
     for unit in units.values():
         _sort_statuses(unit["statuses"])
-    return {"source": "report", "units": units, "turn_marks": turn_marks,
+    return {"source": "report", "units": units, "deaths": deaths, "turn_marks": turn_marks,
             "warnings": warnings}
 
 
 # ------------------------------------------------------------------ 引擎一侧
-def _sim_appear(status, position, entry):
-    """引擎侧出现：没有打开的区间就新开；重复出现只追加到 refresh（带 outcome）。"""
+def _sim_appear(status, position, entry, duration=None):
+    """引擎侧出现：没有打开的区间就新开（记下持续时间）；重复出现只追加到 refresh（带 outcome）。"""
     interval = _last_open(status)
     if interval is None:
-        status["intervals"].append(_new_interval(position))
+        interval = _new_interval(position)
+        interval["duration"] = duration
+        status["intervals"].append(interval)
     else:
         interval["refresh"].append(entry)
 
@@ -454,14 +513,14 @@ def _sim_refresh(status, entry):
     interval["refresh"].append(entry)
 
 
-def _sim_clear(status, position, warnings, unit_key, name):
-    """引擎侧状态结束：关闭打开的区间；没有打开的记警告并留一个只有结束的区间。"""
+def _sim_clear(status, position, warnings, unit_key, name, end_reason=None):
+    """引擎侧状态结束：关闭打开的区间（记下结束原因）；没有打开的记警告并留一个只有结束的区间。"""
     interval = _last_open(status)
     if interval is not None:
-        _close_interval(interval, position)
+        _close_interval(interval, position, end_reason)
         return
     interval = _new_interval(None)
-    _close_interval(interval, position)
+    _close_interval(interval, position, end_reason)
     status["intervals"].append(interval)
     warnings.append("「%s」的状态「%s」在第 %s 条结束，但之前没有出现记录"
                     % (unit_key, name, _formatted(position.get("record"))))
@@ -510,11 +569,14 @@ def sim_timeline(log):
             outcome = event.get("outcome")
             entry = dict(position, outcome=outcome)
             if outcome == "added":
-                _sim_appear(status, position, entry)
+                _sim_appear(status, position, entry,
+                            duration=_duration_copy(event.get("duration")))
             else:
                 _sim_refresh(status, entry)
         else:
-            _sim_clear(status, position, warnings, unit_key, name)
+            reason = event.get("reason")
+            _sim_clear(status, position, warnings, unit_key, name,
+                       end_reason=reason if isinstance(reason, str) and reason else None)
 
     for unit in units.values():
         _sort_statuses(unit["statuses"])

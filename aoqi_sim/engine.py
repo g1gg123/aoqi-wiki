@@ -893,7 +893,8 @@ class Engine(object):
             for status, duration in suspended:
                 status.duration = duration
         for name in expired:
-            self._emit({"type": "状态结束", "unit": uid, "name": name})
+            # L3-1：到期由持续时间递减触发，这里标出原因（其他移除路径的「状态结束」不带 reason）
+            self._emit({"type": "状态结束", "unit": uid, "name": name, "reason": "到期"})
         self._sync_morphs()
 
     def _play_round(self, n):
@@ -2879,8 +2880,11 @@ class Engine(object):
         giver = self._giver()
         status.giver = giver
         outcome, by = self.statuses.add(uid, status)
+        # L3-1：日志带上发放那一刻的持续时间（副本）。合并同类状态时 StatusBook.add 会把合并后的
+        # 剩余次数回写到传入的这份状态上，所以这里取到的就是获得者实际拥有的值；之后递减不影响日志。
+        duration = copy.deepcopy(status.duration) if status.duration is not None else None
         self._emit({"type": "状态", "unit": uid, "name": status.name, "outcome": outcome, "by": by,
-                    "source": source})
+                    "source": source, "duration": duration})
         for s in self.statuses.get_all(uid, status.name):
             if not hasattr(s, "giver") or s.giver is None:
                 s.giver = giver
