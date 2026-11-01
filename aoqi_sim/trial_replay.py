@@ -674,6 +674,17 @@ def damage_totals(samples):
     return [ok, cnt, fit]
 
 
+def _skill_execute_of(ctx):
+    """从执行上下文取 SkillExecuteXML 小表。
+
+    表由 `aoqi_sim/sources.py` 读成 `src["skill_execute"]`，这里只做「有没有表」的判断：
+    `ctx.src` 不是 dict（传错对象、或将来换成别的容器）时按**没有表**处理，
+    不抛 `AttributeError` —— 缺表只是 ses 少一层解释，不该让整场研究跑失败。
+    """
+    src = getattr(ctx, "src", None)
+    return src.get("skill_execute") if isinstance(src, dict) else None
+
+
 def run_study(base_dir, name, sources, left, right, swap, ctx, parent=None, now=None):
     """执行试用回放并保存为研究目录。"""
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
@@ -727,11 +738,11 @@ def run_study(base_dir, name, sources, left, right, swap, ctx, parent=None, now=
                 json.dump(inp, f, ensure_ascii=False, indent=1)
 
             replay_fn = getattr(ctx, "replay", None) or replay_mod.replay
+            # SkillExecuteXML 小表就在 ctx.src 里（sources.py 读成 src["skill_execute"]）：
+            # 传进去后协议诊断的 ses 才能翻成官方返回码说明；缺表时照旧只保留原码。
             try:
-                # SkillExecuteXML 小表就在 ctx.src 里（sources.py 读成 src["skill_execute"]）：
-                # 传进去后协议诊断的 ses 才能翻成官方返回码说明；缺表时照旧只保留原码
                 res = replay_fn(inp, b, ctx.plugins, handlers=getattr(ctx, "handlers", None),
-                                skill_execute=(getattr(ctx, "src", None) or {}).get("skill_execute"))
+                                skill_execute=_skill_execute_of(ctx))
                 res["checks"].append(initial_check(inp, b))
                 res["input"] = "input.json"
                 res["inspection"] = "inspection.json"

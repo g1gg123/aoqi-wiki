@@ -831,6 +831,52 @@ def test_a3_sp_observation_never_guesses_on_tie_or_missing():
     assert _sp_observation(None)["sp"] == [] and _sp_observation([])["totals"] == {}
 
 
+def test_a3_sp_observation_accumulates_any_team_id_like_sp_first():
+    """t13 low#3：`_sp_observation` 的累加口径与 `_sp_first` 一致（任意队伍号，不写死 0/1）。
+
+    以前只累加 team 0/1，非常规队伍号（例如 2/3）会被静默丢掉：`totals` 空、`top` 给不出，
+    但 `_sp_first`（同一份 `team_speeds`）能给结论——两者对同一份数据说法不一致。
+    """
+    from aoqi_sim.replay import _sp_first, _sp_observation
+    odd = [{"team_id": 2, "sp": 300}, {"team_id": 3, "sp": 100}]
+    assert _sp_first(odd) == 2                       # 判定口径（引擎队列之外的旧帮手）
+    observed = _sp_observation(odd)
+    assert observed["totals"] == {"2": 300, "3": 100}
+    assert observed["top"] == 2 and observed["tie"] is False
+    assert observed["missing"] == []
+
+    # 多玩家同队照旧求和；缺值队伍进 missing（按队号去重）
+    summed = _sp_observation([{"team_id": 2, "sp": 100}, {"team_id": 2, "sp": 200},
+                              {"team_id": 3, "sp": None}, {"team_id": 3, "sp": None}])
+    assert summed["totals"] == {"2": 300} and summed["missing"] == [3] and summed["top"] is None
+
+    # 三队并列时与 `_sp_first` 一样不给结论（必须恰好两队且不并列）
+    three = _sp_observation([{"team_id": 2, "sp": 300}, {"team_id": 3, "sp": 100},
+                             {"team_id": 4, "sp": 50}])
+    assert len(three["totals"]) == 3 and three["top"] is None and three["tie"] is False
+    assert _sp_first([{"team_id": 2, "sp": 300}, {"team_id": 3, "sp": 100},
+                      {"team_id": 4, "sp": 50}]) is None
+
+
+def test_a3_sp_observation_does_not_change_first_side_check():
+    """t13 low#3：观察字段扩到任意队伍号后，`first_side` 的判据与数字必须一行不变。"""
+    records = [rec(1, (0, 1), 101, [((1, 2), 500, 999500)], rnd=1, turn=1, queues={0: [3], 1: [2]}),
+               rec(2, (1, 2), 102, [((0, 1), 500, 500)], rnd=1, turn=1, queues={0: [3], 1: []})]
+    standard = battle(records)
+    unusual = battle(records)
+    unusual["team_speeds"] = [{"team_id": 2, "sp": 100}, {"team_id": 3, "sp": 200}]
+
+    result_standard = replay(make_input(units()), standard, {})
+    result_unusual = replay(make_input(units()), unusual, {})
+    check_standard = by_key(result_standard)["first_side"]
+    check_unusual = by_key(result_unusual)["first_side"]
+    assert (check_standard["checked"], check_standard["matched"]) == \
+        (check_unusual["checked"], check_unusual["matched"])
+    # 观察字段自己认得这两个非常规队号（以前会当成「没有 sp」）
+    assert result_unusual["first_side_observations"]["totals"] == {"2": 100, "3": 200}
+    assert result_unusual["first_side_observations"]["top"] == 3
+
+
 def test_a4_protocol_fields_explains_dead_ashp_field_with_this_battle_counts():
     """A4 官方证据：`I:battle/data/SkillNumResult.as:163` 把 ashp 存进 _nFinalSp，
     但全库没有 finalSp 读取点（只有 :618 的 finalHp/finalPower）→ ashp 是死字段，不是灵盾余额。
@@ -849,8 +895,9 @@ def test_a4_protocol_fields_explains_dead_ashp_field_with_this_battle_counts():
     assert {"ashp", "pr", "display_changeset", "fbs", "orrt", "si", "counter", "shield"} <= set(fields)
     assert fields["ashp"]["count"] == 3 and fields["ashp"]["nonzero"] == 1
     assert "死字段" in fields["ashp"]["name"] and "SkillNumResult.as:163" in fields["ashp"]["text"]
-    # 只说明不改行为：同步层仍按 ashp 写灵盾这一事实要写清楚
-    assert "只标注" in fields["ashp"]["text"]
+    # t13：同步层已不再用 ashp 覆盖引擎灵盾，文案必须写清（而不是继续写「只标注」）
+    assert "同步层已不使用它" in fields["ashp"]["text"]
+    assert "ashp与灵盾同步-影响面实测" in fields["ashp"]["text"]
     assert fields["pr"]["status"] == "已确认" and fields["si"]["status"] == "推断"
 
 

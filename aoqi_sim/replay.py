@@ -17,7 +17,7 @@ from .model import uid_of
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
           ("damage_single", "伤害（单目标）"), ("damage_multi", "伤害（多目标）"),
-          # 保留报告项：ashp 恒为 0 且不是灵盾余额，不能据此判断伤害是否被截断。
+          # 保留报告项：ashp 是死字段（客户端从不读取）、协议也没有灵盾终值，不能据此判断伤害是否被截断。
           ("damage_lower", "伤害下限（截断样本）"),
           # 带随机增伤（星神诛敌不息等）的样本按中值预测永远对不上，另计「实际值落在区间内」
           ("damage_range", "伤害区间（随机增伤）"), ("vigour", "气势"),
@@ -113,8 +113,15 @@ def _sync(eng, uid, numbers, diagnostics, where):
         # 它们自己出手的记录里生命是真实值（trial-34-zx6855 异灵；E 系列第 2 轮 R5：e5 #10/#26/#40/#48
         # 的 6862 是 7078 的神使，被误判死亡后整条连携出手被跳过，收魂少算）。
         hp = None
-    eng.sync_unit(uid, hp=hp, shield=_num(numbers.get("ashp")),
-                  vigour=_num(numbers.get("avg")))
+    # **灵盾不同步**（2026-11-01 落地，原 G1 / 实测见
+    # docs/research/2026-11-01-ashp与灵盾同步-影响面实测.md）：
+    # 战报里没有灵盾终值——`ashp` 是客户端从不读取的死字段
+    # （I:battle/data/SkillNumResult.as:163 只赋值、全库没有 finalSp getter），
+    # 而灵盾只在开战读一次（FighterInfo.as:116-119），之后只由 bb_shps/ab_shps/att_shps/sb_shps 增量变化。
+    # 此前传 shield=ashp 等价「每条记录末尾把引擎盾清零」：95 场里多死 48 次、多掉 10.0 亿血、
+    # 少 11 次灵盾获得，压低了 11 场 33 条检查（合计 −97 个一致项）。
+    # 现在保留引擎自己按规则累加的盾（实测合计 +97 个一致项、0 个模块变差）。
+    eng.sync_unit(uid, hp=hp, vigour=_num(numbers.get("avg")))
 
 
 def _sync_targets(eng, rec, diagnostics, where):
@@ -826,7 +833,8 @@ def _protocol_fields(ashp_present, ashp_nonzero, unclassified):
          "count": ashp_present, "nonzero": ashp_nonzero,
          "text": "客户端把 ashp 存进 SkillNumResult._nFinalSp，但全库没有 finalSp 读取点"
                  "（I:battle/data/SkillNumResult.as:163 赋值、:618 只有 finalHp/finalPower），"
-                 "协议里也没有灵盾终值字段。重放同步层仍用它写灵盾（只标注、本次不改行为）："
+                 "协议里也没有灵盾终值字段。**同步层已不使用它**（2026-11-01 起不再用 ashp 覆盖引擎灵盾，"
+                 "实测见 docs/research/2026-11-01-ashp与灵盾同步-影响面实测.md）："
                  "本场 ashp 共 %d 项、非 0 共 %d 项" % (ashp_present, ashp_nonzero)},
         {"key": "pr", "name": "pr 同名不同义", "status": "已确认",
          "text": "fr[].pr 是换位结果对象（I:battle/data/BattleUnit.as:36），rl[].pr 是该方累计完整回合号"
@@ -1121,28 +1129,33 @@ def _sp_observation(team_speeds):
 
     与 `_sp_first` 的差别：这里**不管**有没有结论都把明细留下来（平手、缺面板都照实写），
     供诊断与页面显示；判定仍由引擎队列给出（`first_side`），一行都不改。
+
+    累加口径与 `_sp_first` 一致：**任意队伍号**都累加（不写死 0/1），缺值的队伍照实进 `missing`。
+    非常规队伍号（例如 2/3）按原值出现在 `totals`/`missing` 里；`top` 仍要求恰好两个队且数值不同，
+    与 `_sp_first` 的「必须两队且不并列才给结论」相同。
     """
     items, totals, missing = [], {}, []
     for s in team_speeds or []:
         if not isinstance(s, dict):
             continue
         team, sp = s.get("team_id"), s.get("sp")
+        if team is None:
+            continue
         ok = isinstance(sp, (int, float)) and not isinstance(sp, bool)
         items.append({"team_id": team, "sp": sp if ok else None})
-        if team not in (0, 1):
-            continue
         if ok:
             totals[team] = totals.get(team, 0) + sp
         elif team not in missing:
             missing.append(team)
     top, tie = None, False
     if len(totals) == 2:
-        if totals[0] == totals[1]:
+        values = sorted(totals.values())
+        if values[0] == values[1]:
             tie = True
         else:
             top = max(totals, key=totals.get)
     return {"sp": items, "totals": {str(k): v for k, v in totals.items()},
-            "top": top, "tie": tie, "missing": sorted(missing), "note": SP_OBSERVATION_NOTE}
+            "top": top, "tie": tie, "missing": sorted(missing, key=str), "note": SP_OBSERVATION_NOTE}
 
 
 

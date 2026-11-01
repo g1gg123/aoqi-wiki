@@ -167,3 +167,39 @@ def test_study_passes_skill_execute_table_from_src(tmp_path):
     seen.clear()
     trial_replay.run_study(str(tmp_path), "无表", sources("b"), LEFT, RIGHT, False, recording_ctx(seen))
     assert seen == [None]
+
+
+def test_skill_execute_of_treats_a_non_dict_src_as_no_table():
+    """t13 low#1：`ctx.src` 不是 dict 时按「没有表」处理，不抛 AttributeError。
+
+    以前写的是 `(getattr(ctx, "src", None) or {}).get("skill_execute")`：一旦 `ctx.src`
+    被塞进非 dict（传错对象、或将来换容器），`.get` 就直接崩。缺表只是少一层 ses 解释，
+    不该让整场研究失败——所以判据收进 `_skill_execute_of`，这里逐种形态钉住。
+    """
+
+    class NotADict(object):
+        def get(self, key):                     # 故意提供一个「会失败」的 get
+            raise AssertionError("非 dict 的 ctx.src 不该被调用 get()")
+
+    table = {"1": {"name": "正常执行", "effect_id": 3, "type": 1}}
+    c = trial_replay.Context()
+    c.src = {"skill_execute": table}
+    assert trial_replay._skill_execute_of(c) == table
+
+    c.src = {"skill_execute": None}
+    assert trial_replay._skill_execute_of(c) is None
+
+    c.src = {}
+    assert trial_replay._skill_execute_of(c) is None
+
+    c.src = None
+    assert trial_replay._skill_execute_of(c) is None
+
+    c.src = NotADict()
+    assert trial_replay._skill_execute_of(c) is None
+
+    # 没有 src 属性的上下文（老调用方）同样按「没有表」处理
+    class Bare(object):
+        pass
+
+    assert trial_replay._skill_execute_of(Bare()) is None
