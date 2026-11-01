@@ -1,0 +1,68 @@
+{
+  "name": "l3ss2",
+  "ports": [
+    8000,
+    8001
+  ],
+  "cultivation_scheme": 6,
+  "whiteboard": {
+    "生命": 1000000000,
+    "超物攻": 3000000,
+    "超魔攻": 3000000,
+    "超物防": 100000,
+    "超魔防": 100000
+  },
+  "manual_setup": "右阵全部超完美（方案 6）；左阵不动（默认），W4 两场的左阵含 7580/诺亚，按默认养成即可（离线与试跑都用模板 3 面板）",
+  "experiments": [
+    {
+      "name": "l3ss2-w1",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjcwNjdhcjFhe3AycjcxMTF9fXtwMXI2NjQzfV1zY3toe2kzMDY2NDN9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q1（F4 修正，**部分结论**）：右 0 号格末炎(7067，契约大乔 7111 在 2 号格) + 1 号格女娲(6643，白板实际打的那只)。末炎超杀只给自己补[免疫]，女娲身上只剩开战「全阵共享 2 次」那一份。**真实战报判据**：白板对女娲前两次受击（含闪避，`isIm` 在闪避记录上照样有）都 `isIm=true`、第 3 次 `att_hps>0` ⇒ 排除「每份各 1 次各算各的」（U）；但「一个 2 次池」与「每个持有者各 2 次」在单目标上分不开 → 只能写「共享次数存在，粒度未定」。**「池归零从所有持有者同时移除」本批阻塞**：免疫没有显示串、白板只打女娲一只，真实战报里没有第二持有者的观察通道，不许用引擎日志下结论。**污染检查（开跑第一场先看）**：免疫记录里不能出现「大乔 → 女娲」；出现就把大乔挪到 5 号格重跑。**补跑**：s1/s2 任一次被闪避都还能读 isIm，但 s3 必须是命中（`att_hps>0`）；s3 全是闪避就补 1 场。"
+    },
+    {
+      "name": "l3ss2-w2-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjY2NDN9e3A0cjcxMTF9XXNje2h7aTMwNjY0M31we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q2a 关组（F3 修正，已复核）：右 1 号格女娲(6643，女性、无灵力枷锁/无免伤来源) + 4 号格大乔(7111)，大乔天命给身前相邻（4−3=1 号格）的女娲[免疫]（持续 2 次**攻击**）。**真实战报判据**：白板对女娲第 1、2 次攻击 `isIm=true`、第 3 次 `att_hps>0` ⇒ 基线成立。离线实测：r1 免疫、r2 免疫、r3 掉血 ✓。**补跑**：第 3 次攻击若落在闪避上（`ishit` 假）就补一场。"
+    },
+    {
+      "name": "l3ss2-w3-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcwMTJ9e3A0cjY2NDN9XXNje2h7aTMwNjY0M31we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q2b 关组（F3 修正，**但原分辨点 2 已降级**）：右 1 号格拉斐尔(7012) + 4 号格女娲(6643，不给[圣庭之种] → 拉斐尔没有免伤)。本场只作**分辨点 1 的对照**：拉斐尔身上有 200 万灵盾时，被命中应 `att_hps=0` 且 `att_shps>0`（灵盾吸收），与开组「免伤挡下 ⇒ `att_hps=0` 且 `att_shps=0`」区分。**原分辨点 2（前 4 次命中 `isbl` 次数 = 开组 − 1）离线不成立**：拉斐尔 13 次命中全部 `isbl=True`，格挡之力在观测窗口内没有耗尽台阶 → 这一条标**不可判**，别拿 `isbl` 次数下结论。"
+    },
+    {
+      "name": "l3ss2-w4-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX17cDdyNzU4MH1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcwMTJ9e3A0cjcyMTd9XXNje2h7aTMwNzIxN31we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 4,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q2c 开组（F5 修正，**判据已改成只用真实战报字段**）：左 4 号格白板(吸收火力) + 7 号格 7580（单只龙尊 →[终湮灵力]）；右 1 号格拉斐尔(7012，卡雅 4 号格每大回合给[圣庭之种]→免伤) + 4 号格卡雅。**真实战报判据（不许用引擎的「免伤挡下/免伤结束」）**：同一大回合里 ① 7580 的命中 `att_hps>0`（终湮灵力必中，不会闪避）⇒ 绕过免伤；② 紧接的白板那一击必须 `ishit` 真，且 `att_hps=0` **且** `att_shps=0`、`isIm=false` ⇒ 免伤仍在并被这击消耗（A）；③ 之后的下一次命中 `att_hps>0` ⇒ 确认已消耗。**补跑**：② 落在闪避上（`ishit` 假、战报没有伤害数值）⇒ 该窗口不可判，补跑；② `att_hps>0` ⇒ B（7580 那击吃掉了免伤）；① `att_hps=0` 且 `isIm=false` ⇒ C（不绕过）。离线 seed7 有 1 个完整窗口、seed1 的 ② 是闪避（不可读）→ 4 场凑 2 个窗口。"
+    },
+    {
+      "name": "l3ss2-w4-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX17cDdyNjg3NH1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcwMTJ9e3A0cjcyMTd9XXNje2h7aTMwNzIxN31we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q2c 关组（F5 修正）：把 7580 换成 6874 诺亚（没有终湮灵力），其余同开组。**真实战报判据**：诺亚第一次命中拉斐尔时 `att_hps=0` 且 `att_shps=0`、`isIm=false` ⇒ 免伤挡下并被消耗；下一击 `att_hps>0`（或 `att_shps>0` 的灵盾吸收）⇒ 基线成立。离线实测 r1 命中 值0 盾0、随后免伤消失 ✓。"
+    }
+  ]
+}

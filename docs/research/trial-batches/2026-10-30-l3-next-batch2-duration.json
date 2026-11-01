@@ -1,0 +1,50 @@
+{
+  "name": "l3nr",
+  "ports": [
+    8000,
+    8001
+  ],
+  "cultivation_scheme": 6,
+  "whiteboard": {
+    "生命": 1000000000,
+    "超物攻": 1000000,
+    "超魔攻": 1000000,
+    "超物防": 100000,
+    "超魔防": 100000
+  },
+  "manual_setup": "白板（本批顶层滑条手设）：生命 10 亿、超物攻/超魔攻 **100 万**、超物防/超魔防 10 万。注意这比第二阶段 stack 批（300 万）低：`l3nr-b1` 只有 100 万时元皇才活到第 10 大回合，四个「敌阵完整回合」时点才都落在战斗内。养成：`l3nr-b1` 只切右阵超完美（方案 6）；`l3nr-a1`/`l3nr-c2` 两侧都切超完美。",
+  "experiments": [
+    {
+      "name": "l3nr-b1",
+      "left_code": "AQe3YwcHNbe3AxcjE2NjY0NX17cDJyNjc5MH1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjY4NjF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-1b（F10 修正，已复核）：左 1 号格白板(166645，**本批白板 100 万攻**) + 2 号格苍芜灵王(6790 占位，元皇默认目标选不到第 2 横排)，右 1 号格元皇(6861) 单独上阵。**真实战报判据**：隐身 buffId 40192 的「出现(1)」在 r1、「清除(0)」落在第 4/5/3/8 大回合之一（H1 引擎现状 / H1′ / H3 双方都数 / H2 施予方）；同时用 `rl[].pr` 数清每个大回合双方各有几个完整回合（左阵 2 : 右阵 1，这个 2:1 不对称才是分辨手段）。离线引擎实测：隐身 r1 挂上（完整回合/8）、r4 清除、战斗打到第 10～11 大回合 → 四个时点都落在战斗里。**补跑条件**：整场在第 6 大回合前结束（元皇提前被打死），或 40192 的清除记录只出现在「战斗结束」那条记录上（算未到期）→ 补 1 场。"
+    },
+    {
+      "name": "l3nr-a1",
+      "left_code": "AQe3YwcHNbe3A0cjY2OTJ9e3Aycjc1MTd9XXNje2h7aTMwNzUxN31we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjc1MTZ9e3AzcjY3OTB9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "L3-2a C=1（F6 修正，**判据一半已复核、一半待游戏确认**）：攻方嬴政(4 号格，开战把[集中·全体]挂到同站位守方) + 诺亚(2 号格，普攻/超杀都是「攻击 2 位精灵」)；守方乾坤(4 号格，开战自带[免疫]持续 1 次受击) + 苍芜灵王(3 号格填充)。离线实测：诺亚 r1 先于嬴政出手、诺亚满血活到结束，乾坤在诺亚出手开始时**恰好剩 1 次**（m=1）——这两条已成立。**真实战报判据**：看诺亚那一次出手的 `trl[]` 里**同一目标是否出现 2 段**：乾坤被打 2 段、段1 `att_hps=0` 且 `isIm=true`、段2 `att_hps>0` ⇒ 按段计；两段都 0/免疫 ⇒ 按出手计；**每只只 1 段（引擎现状）⇒ 本场不可判，不是反例**——说明[集中]在游戏里没有把双目标并到同一只，L3-2a 这条方法阻塞。**先跑 1 场当探路场**（只读「诺亚出手里乾坤被打几段 + 出手顺序」），确认并段后再跑剩下 2 场；不并段就停，别花场次。"
+    },
+    {
+      "name": "l3nr-c2",
+      "left_code": "AQe3YwcHNbe3A0cjY2OTJ9e3Aycjc1MTd9XXNje2h7aTMwNzUxN31we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcyNTN9e3A0cjcxMTF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "L3-2c C=1（F6 修正，同样一半待游戏确认）：攻方嬴政(4 号格) + 诺亚(2 号格)；守方缪斯(1 号格) + 大乔(4 号格，吃[集中·全体]，天命给自己的是[免疫] **持续 1 次攻击**)。离线实测：诺亚 r1 先出手（大乔此时恰好剩 1 次攻击 = m=1），诺亚活到结束。**真实战报判据**：诺亚同一次出手里大乔被打 2 段时——段1 `att_hps=0`/`isIm=true`，段2 若仍免疫 ⇒ 「1 次攻击」按整个出手算；段2 `att_hps>0` ⇒ 按段算。每只只 1 段 ⇒ 不可判（同 a1，先跑 1 场探路）。"
+    }
+  ]
+}

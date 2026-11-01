@@ -315,6 +315,54 @@ def make_base_of(src):
     return lambda race: base_race_of(records, race)
 
 
+# 官方超级英雄（天觉技英雄部分）本体：与 `aoqi_sim.inputs._trial_super_hp` 同一口径
+SUPER_HERO_BASE_RACE = 7580
+
+
+def whiteboard_hero_hp(src):
+    """按战报阵营算官方「超级英雄生命定值」，供白板开战生命核对使用。
+
+    返回 `callable(fighters) -> {team_id: 生命定值}`。口径与 `aoqi_sim.inputs._trial_super_hp` 一致：
+
+    - 图鉴归本体（皮肤按本体）后是 7580 的单位才算；
+    - 定值一律由官方 `src["almighty"][raceId]["hero"]`（天觉技英雄部分原文
+      「己阵精灵增加生命 N 点」）经 `aoqi_sim.carry_runtime.hero_hp_value` 解析，
+      **校验器里不写死任何数值**；
+    - 克隆体（`identity_flags.ias` 为真）不继承超级英雄效果，跳过（E11 口径）；
+    - 每个阵营最多计一次（同一阵营多个同类单位只取一个定值）。
+
+    解析不出定值（没有 almighty、原文不认识）时返回空 dict：核对按「无加成」处理，保持严格。
+    """
+    almighty = (src or {}).get("almighty") or {}
+    base_of = make_base_of(src or {})
+
+    def _hero_hp(fighters):
+        from aoqi_sim.carry_runtime import hero_hp_value
+        out = {}
+        for fighter in fighters or []:
+            if not isinstance(fighter, dict):
+                continue
+            race = fighter.get("race_id")
+            if isinstance(race, bool) or not isinstance(race, int):
+                continue
+            base = base_of(race)
+            if base != SUPER_HERO_BASE_RACE:
+                continue
+            flags = fighter.get("identity_flags")
+            if isinstance(flags, dict) and flags.get("ias") is True:
+                continue
+            amount = hero_hp_value(almighty.get(race) or almighty.get(base))
+            if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+                continue
+            team = fighter.get("team_id")
+            if team in out:                     # 每个阵营最多计一次
+                continue
+            out[team] = amount
+        return out
+
+    return _hero_hp
+
+
 # ---------------------------------------------------------------- 左阵皮肤检查（2026-10-26，M2 前）
 SKIN_HINT = "精灵试用左阵用未拥有的皮肤会被游戏静默拒绝，请改用本体编号"
 
@@ -740,6 +788,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
         discard_raw=discard_raw,
         parse=runner.default_parse,
         base_of=make_base_of(src),
+        hero_hp=whiteboard_hero_hp(src),
         desktop_locked=system.desktop_locked,
         recover=lambda: ui_trial.recover_after_abort(hwnd, clicker, log=log),
         sleep=_pause,

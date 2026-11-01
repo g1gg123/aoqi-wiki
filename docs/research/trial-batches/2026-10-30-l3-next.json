@@ -1,0 +1,327 @@
+{
+  "name": "l3-next",
+  "ports": [
+    8000,
+    8001
+  ],
+  "cultivation_scheme": 6,
+  "whiteboard": {
+    "生命": 1000000000,
+    "超物攻": 3000000,
+    "超魔攻": 3000000,
+    "超物防": 100000,
+    "超魔防": 100000
+  },
+  "manual_setup": "白板（批次顶层滑条手设）：生命 10 亿、超物攻/超魔攻 300 万、超物防/超魔防 10 万（三份设计里 tags 原为双攻 100 万，合并后统一 300 万，理由见实验单第 2 节）。养成：按每条实验的 cultivation 声明切换（方案号 6 = 超完美/模板 3）；W4 两场左阵也切超完美（左阵没有白板，靠 7580/大乔 打出非零伤害）。本批没有其他手动功力/加成改动；跑前请确认游戏里没有上一批遗留的改动。",
+  "experiments": [
+    {
+      "name": "l3n-b1",
+      "left_code": "AQe3YwcHNbe3AxcjE2NjY0NX17cDJyNjc5MH1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjY4NjF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-1b：左阵白板（1 号格）+ 苍芜灵王（2 号格，第 2 横排，元皇的默认目标选不到它），右阵光照圣辉·元皇（1 号格）单独上阵。元皇天命「首次受到攻击后，令目标获得[隐身]（持续8个敌阵完整回合）」→ 白板在它自己出手的那条记录上拿到[隐身]。左阵每大回合 2 个完整回合、右阵 1 个，用 2:1 的不对称分辨「敌阵完整回合」算持有者一方还是施予方"
+    },
+    {
+      "name": "l3n-a1",
+      "left_code": "AQe3YwcHNbe3AxcjY2OTJ9e3A0cjc1MTd9XXNje2h7aTMwNzUxN31we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjY5ODl9e3AycjY5ODR9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查裁决 C，先别跑】离线试跑里影月第 1 大回合超杀打死左阵两只（460 万/603 万），诺亚没出手 → 双段窗口不出现；等重设计（实验单 §6 F6）。L3-2a 变体 C=2：攻方王权统御·嬴政（1 号格）+ 擎穹凰临·诺亚（4 号格，普攻与超杀都是「攻击2位精灵」），守方不移之月·影月（1 号格，与嬴政同站位 → 开战拿[集中·全体]；自带[免疫]持续2次受击，己阵有殛灭战神·雷时强化）+ 殛灭战神·雷（2 号格）。有效样本条件：诺亚某次双段出手开始时影月恰好剩 1 次，即此前恰好 1 次非闪避受击打在影月身上（典型是嬴政的单段出手被免疫掉）；诺亚先出手（2 次全挡、之后没次数）该场作废"
+    },
+    {
+      "name": "l3n-a3",
+      "left_code": "AQe3YwcHNbe3AxcjY2OTJ9e3A0cjc1MTd9XXNje2h7aTMwNzUxN31we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjY5ODl9e3AycjY3OTB9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查裁决 C，先别跑】同 a1：左阵第 1 大回合全灭，诺亚没出手。L3-2a 变体 C=1：攻方同上（嬴政 1 号格 + 诺亚 4 号格），守方不移之月·影月（1 号格）+ 苍芜灵王（2 号格，不放雷 → 影月的[免疫]只有 1 次受击）。有效样本条件：诺亚的双段出手是影月第一次受击（此前影月一次都没被打到）；嬴政先出手把那 1 次吃掉则作废。与 l3n-a1 互补，覆盖两种出手顺序"
+    },
+    {
+      "name": "l3n-a2",
+      "left_code": "AQe3YwcHNbe3Axcjc1MTd9XXNje2h7aTMwNzUxN31we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3Axcjc1MDJ9e3AycjY3OTB9XXNje2h7aTMwNzUwMn1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "L3-2a 补充：攻方只有擎穹凰临·诺亚（1 号格，双目标技能），守方执御次元·龙尊（1 号格，超杀给自身[集中·全体]（持续3个敌阵完整回合）与 3 次[免伤]（持续1次受击，可触发3次））+ 苍芜灵王（2 号格填充）。只作正向证据：出现「一段挡、一段掉血」⇒ 按段计；全程无混合不可判（3 的倍数份也可能是偶数份）。要跑到第 8 大回合以后，等 3 次免伤发完、份数走完"
+    },
+    {
+      "name": "l3n-c1",
+      "left_code": "AQe3YwcHNbe3AxcjY2OTJ9e3A0cjc1MTd9XXNje2h7aTMwNzUxN31we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcyNTN9e3A0cjcxMTF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查裁决 C，先别跑】离线试跑里诺亚被大乔连携普攻打死、没出手 → 双段窗口不出现。L3-2c 变体 C=2：攻方嬴政（1 号格）+ 诺亚（4 号格），守方幻彩画境·缪斯（1 号格，大乔身前相邻的女性）+ 芙蓉国色·大乔（4 号格）。大乔天命令缪斯获得[免疫]持续2次攻击，嬴政天命令同站位的缪斯获得[集中·全体]。有效样本条件：诺亚双段出手开始时缪斯恰好剩 1 次（此前恰好 1 次非闪避受击，典型是嬴政的单段）；诺亚先出手则作废"
+    },
+    {
+      "name": "l3n-c2",
+      "left_code": "AQe3YwcHNbe3A0cjY2OTJ9e3Axcjc1MTd9XXNje2h7aTMwNzUxN31we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcyNTN9e3A0cjcxMTF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查裁决 C，先别跑】离线试跑里[集中·全体]没把「攻击 2 位」并到同一只（一次出手给两只各一段）；先在游戏里确认集中能否并段。L3-2c 变体 C=1：攻方嬴政改到 4 号格（与守方大乔同站位 → 集中挂到大乔身上）+ 诺亚 1 号格；守方同上（缪斯 1 号格 + 大乔 4 号格）。大乔天命给自己的是[免疫]持续 1 次攻击（前置条件仍是身前相邻有女性=缪斯）。有效样本条件：诺亚的双段出手是大乔第一次受击；嬴政先出手会吃掉那 1 次，该场作废"
+    },
+    {
+      "name": "l3n-d2",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjY2MDNhcjFhe3AxcjY2OTl9fXtwMnI3NTE2fV1zY3toe2kzMDY2MDN9cHtpMH10c3tzW3tzW3twMWkwfV1pNTA3NTE2fV19fWExaTE3fQ==LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "【审查备注 F8】引擎未建模「元能技 507516 的[免疫]部分」，本场只能靠游戏战报读；读不到写「不可判」。L3-2d：左阵白板（4 号格）打第 1 横排最前；右阵苍啸八荒·天蛮王（0 号格）+ 契约创界守域·界皇（1 号格）+ 五行御玄·乾坤（2 号格）。乾坤的元素技 507516 把界皇的属性改成神灵，同一条元素技再给己阵神灵精灵[免疫]（持续1次受击）。界皇开战另有天蛮王给的[固伤降低·3000]（持续2次受击）。看被[免疫]挡掉的那一击有没有同时消耗[固伤降低]的一份；前置：第一次非闪避命中必须带 immunity"
+    },
+    {
+      "name": "l3ss-s1-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjcyMTNhcjFhe3AxcjcyMzh9fV1zY3toe2kwfXB7aTB9fWExaTE3fQ==LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-3-Q1a（同时是 Q1c-①：按份各消耗 vs 合并成一份）：右阵 0 号格 7213 煌耀璨金（契约 7238 在 1 号格），7238 开战同时拿到两份[免伤]（各「持续1次受击」）。判读按受击序号 s（闪避也算 1 次受击、照样消耗免伤，只是读不到伤害）：把「获得免伤后的第 1、2 次受击」当一个窗口，窗口里第 2 次受击命中时为 0 伤害=按份各挡一次/次数相加，正常掉血=合并成一份（引擎现状）。每场至少要有 1 个「窗口内第 2 次受击是命中」的样本，整批凑够 2 个；不足补跑，闪避窗口不当证据"
+    },
+    {
+      "name": "l3ss-s1-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcyMzh9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-3-Q1a 关组：右阵只放 1 号格 7238，开战只有自己天命的一份[免伤]。用来钉死「1 份 = 挡 1 个受击序号（不是 1 次命中）」：只在 s1、s2 都命中时读（此时 s2 应正常掉血）；s1 若是闪避，免伤已在 s1 被吃掉，s2 掉血属正常，不能当反例"
+    },
+    {
+      "name": "l3ss-s2",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjY2NDN9XXNje2h7aTMwNjY0M31we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-3-Q1b：右阵 1 号格 6643 女娲，超杀「获得2次[连携]」。数同一次完整出手里的连续出手记录：3 条=2 份连携（相加），2 条=1 份。本项只数出手条数，被闪避与否不影响判据；若白板被闪避导致女娲少挨打，也不影响她的出手条数"
+    },
+    {
+      "name": "l3ss-w1",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcwNjdhcjFhe3AycjcwOTB9fV1zY3toe2kzMDcwOTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "【审查裁决 C，先别跑】末炎第 1 大回合就超杀（气势 130）并每回合给自己补 1 次[免疫]，主分辨点 s2 的 isIm 无法区分共享池与自身补给；等换来源（§6 F4）。L3-4-Q1：右阵 1 号格 7067 末炎（契约 7090 莉莉丝在 2 号格），开战「令己阵全阵女性精灵获得[免疫]（持续1次受击，全阵共享2次）」。按受击序号 s（含闪避；被闪避的记录上 isIm 照样会写）：s2 的 isIm=true=全阵共用一个 2 次池，isIm=false=每份各算 1 次。另需至少一次 s3 命中确认池空后正常掉血；s3 全被闪避就补跑 1 场"
+    },
+    {
+      "name": "l3ss-w2-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcyMTd9e3A0cjcxMTF9XXNje2h7aTMwNzIxN31we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q2a 开组：右阵 1 号格 卡雅 7217（大乔 4 号格身前相邻=1 号格，给免疫2次攻击；卡雅自己超杀把[圣庭之种]给自己→免伤）。免疫按攻击序号 a（含被闪避的出手），免伤按受击序号 s：免疫挡下时 preserve 让免伤不递减（命中/闪避两个分支都有）→ 免疫结束后第一个「命中」的攻击若 hp 不变且 isIm=false，即免疫没有消耗免伤（引擎现状）。免疫结束后头两次攻击都被闪避就补跑"
+    },
+    {
+      "name": "l3ss-w2-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcxNTB9e3A0cjcxMTF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "【审查裁决 C，先别跑】关组玻丽娅每次超杀给白板挂[灵力枷锁]，白板整场不出手，「免疫结束后掉血」的基线读不到（§6 F3）。L3-4-Q2a 关组：把卡雅换成同样是女性神速的 7150 玻丽娅（没有免伤来源），只留大乔给的免疫 2 次。基线：免疫结束后的第一个「命中」攻击应正常掉血；若不掉血说明免疫不是 2 次，先修读数。基线，闪避处理同开组：免疫按攻击序号（含被闪避的出手），免伤按受击序号；只读命中记录里的 hp。"
+    },
+    {
+      "name": "l3ss-w3-on",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcwMTJ9e3A0cjcyMTd9XXNje2h7aTMwNzIxN31we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q2b 开组：右阵 1 号格拉斐尔 7012（横排最前神速，卡雅 4 号格把[圣庭之种]给自己→免伤；拉斐尔超杀第1次给自己与卡雅 400 点格挡之力 + 200 万灵盾）。闪避在这项会毁读数：被闪避的受击不扣格挡之力（格挡代码在闪避 return 之后），而免伤第 1 次受击就消耗 → 必须「免伤消耗的那次受击是命中」才可判，否则补跑；灵盾/格挡只在命中记录上读"
+    },
+    {
+      "name": "l3ss-w3-off",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjcwMTJ9e3A0cjcxNTB9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "【审查裁决 C，先别跑】同 w2-off：玻丽娅把白板锁住，凑不出「前 4 次命中」。L3-4-Q2b 关组：卡雅换成玻丽娅（不给免伤），拉斐尔第 1 次命中就吃灵盾/格挡，作为基线（同样只数命中记录里的 isbl）。基线，闪避处理同开组：被闪避的受击不扣格挡之力，灵盾/格挡只在命中记录上读。"
+    },
+    {
+      "name": "l3ss-w4-on",
+      "left_code": "AQe3YwcHNbe3Axcjc1ODB9e3A0cjcxMTF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjcyMTNhcjFhe3AxcjcyMzh9fV1zY3toe2kwfXB7aTB9fWExaTE3fQ==LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美",
+        "left": "超完美"
+      },
+      "note": "【审查裁决 C，先别跑】离线试跑里左阵第 1 大回合就被 7213/7238 打光（7580 没出手、大乔被 976 万连携打死），免伤没被碰过（§6 F5）。L3-4-Q2c 开组：左阵 1 号格 7580 终湮神（单只龙尊→[终湮灵力]，dodge_probability=0 所以它那击必中且不触发闪避）+ 4 号格大乔（普通攻击者）；右阵 7213+契约7238（两份免伤）。读 7580 命中之后紧邻的大乔那一击「命中时」是否仍被免伤挡：是=绕过且不消耗。大乔那击被闪避则该轮无读数（免伤已被这击吃掉），需 2 个「7580 命中 + 大乔命中」窗口，不足补跑"
+    },
+    {
+      "name": "l3ss-w4-off",
+      "left_code": "AQe3YwcHNbe3AxcjY4NzR9e3A0cjcxMTF9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjcyMTNhcjFhe3AxcjcyMzh9fV1zY3toe2kwfXB7aTB9fWExaTE3fQ==LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美",
+        "left": "超完美"
+      },
+      "note": "【审查裁决 C，先别跑】同 w4-on：左阵生命量级扛不住 7213/7238 的毁灭伤害。L3-4-Q2c 关组：把 7580 换成 6874 诺亚（没有终湮灵力），两只都是普通攻击者，用来确认两份免伤在普通攻击下挡 1～2 个受击序号（和 S1 一致）"
+    },
+    {
+      "name": "l3tg-0a",
+      "left_code": "AQe3YwcHNbe3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjc2MTZ9XXNje2h7aTMwNzYxNn1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查修正 F1】右阵补阿瑞斯英雄技 307616（原代码 h=0，真跑启动检查会拒绝）；锚点判据不变。锚点/复现：阿瑞斯 7616 超杀 207616 出手后令目标获得[灵力枷锁]（264 抵抗之力）；白起 7395（灵初、有灵初被动）在 round2 被锁后应跳过出手（ses=-1）。已有战报 e21-e5 #13→#15 同型证据，本场核对资源版本未变"
+    },
+    {
+      "name": "l3tg-0b",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjc2MTZ9XXNje2h7aTMwNzYxNn1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查修正 F1】同上：右阵补阿瑞斯英雄技 307616。锚点正向对照：同一阿瑞斯打白板（无灵初被动），[灵力枷锁]必须落下并让白板跳过出手；用来证明来源确实触发、且白板与灵初目标只差灵初被动"
+    },
+    {
+      "name": "l3tg-a1",
+      "left_code": "AQe3YwcHNbe3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjcxODh9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查口径 F7】超完美养成开战气势 130 → 第 1 大回合就超杀，没有「无状态基线」；按实验单 §4.3 改用「引擎带状态/不带状态两套预测」对比（结论 B 级）。受伤提升：寺 7188 超杀 207188 出手前令目标永久获得[受伤提升·80%]（176>白起 172 抵抗之力，不会被抵消）。白起 round1 普攻（无状态）与 round2 超杀（有状态、另带超杀气势加成 ×1.3）的每击伤害对照引擎预测：不免疫 = 1.3×1.8，免疫 = 1.3；两击倍率同为 300%。"
+    },
+    {
+      "name": "l3tg-a2",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjcxODh9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "受伤提升正向对照：同一寺打白板（无灵初被动、抵抗之力 0），第 2 击起伤害应含 ×1.8；证明来源确实触发"
+    },
+    {
+      "name": "l3tg-b1",
+      "left_code": "AQe3YwcHNbe3A0cjY0ODZ9XXNje2h7aTMwNjQ4Nn1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查口径 F7】同 a1：没有无状态基线，走预测对比。伤害降低：哆啦 6486 超杀 206486 出手后令敌阵全体获得[伤害降低·30%]（6 个敌阵完整回合，无抵抗之力费用）。白起是输出方：round1 普攻无状态、round2 起普攻/超杀应乘 0.7（第二次超杀后叠到 0.4）；免疫则接近 1.0。哆啦是超级英雄，代码写入英雄技 306486"
+    },
+    {
+      "name": "l3tg-b2",
+      "left_code": "AQe3YwcHNbe3A0cjY0ODZ9XXNje2h7aTMwNjQ4Nn1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "伤害降低正向对照：同一哆啦打白板（白板当输出方）。检查白板保底伤害是否吃[伤害降低]：若吃，白板每击应降为 0.7/0.4；若不吃，本场只能当「来源已触发」（哆啦超杀自己拿到灵盾）的旁证"
+    },
+    {
+      "name": "l3tg-c1",
+      "left_code": "AQe3YwcHNbe3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjY1MDZhcjFhe3A1cjY1MDF9fV1zY3toe2kwfXB7aTB9fWExaTE3fQ==LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查修正 F2】给炼金 6506 挂契约爱心 6501（5 号格）：炼金 job=26-23 是召唤师，原代码没写契约，真跑启动检查会拒绝；离线复跑确认「封印后出普攻 107395」判据仍成立。超杀封印：炼金 6506 超杀 206506 出手后令目标获得[超杀封印]（264>白起 172 抵抗之力）。炼金 1513 快于白起 1476，round2 白起气势回满 100 却被封印，下一次出手技能号应变成普攻 107395（不是超杀 207395），封印出手后到期"
+    },
+    {
+      "name": "l3tg-c2",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjY1MDZhcjFhe3A1cjY1MDF9fV1zY3toe2kwfXB7aTB9fWExaTE3fQ==LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "【审查修正 F2】同 c1：炼金 6506 + 契约爱心 6501。超杀封印正向对照：同一炼金打白板。白板 round1 普攻后气势 100，round2 被封印后应改用普攻 116645（不是超杀 216645）；证明来源确实触发"
+    },
+    {
+      "name": "l3tg-d1",
+      "left_code": "AQe3YwcHNbe3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjc2MDd9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "灵力迷惑：阿里阿德涅 7607 超杀 207607 出手后令受击者获得[灵力迷惑]（264>白起 172）。阿丽 1598 快于白起 1476，白起 round2 的下一次出手目标应改成自己（战报 40101/40146 若出现也记下）"
+    },
+    {
+      "name": "l3tg-d2",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3A0cjc2MDd9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "灵力迷惑正向对照：同一阿丽打白板（无灵初被动），白板 round2 气势 100 时应攻击自己；证明来源确实触发"
+    },
+    {
+      "name": "l3tg-e1",
+      "left_code": "AQe3YwcHNbe3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3AzcjE2NjY0NX17cDRyNjUzMn1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "气势之种/灵盾之种：弥梦离 6532 超杀 206532 出手前令目标纵列合计获得 3 次[气势之种]与[灵盾之种]（无抵抗之力费用）。右侧白板（速度 0，最后出手）是观察者：命中带种子的白起后，白板应多拿 50 气势（每击 50→100）与 50 万灵盾；免疫则只有白板自己的 +50 气势、无灵盾"
+    },
+    {
+      "name": "l3tg-e2",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AzcjE2NjY0NX17cDRyNjUzMn1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "气势之种/灵盾之种正向对照：目标换成白板（无灵初被动），观察者白板应多拿 50 气势与 50 万灵盾；证明来源确实触发。两侧各有 1 只白板，跑之前先确认试用界面允许双方各放 1 只白板"
+    }
+  ]
+}

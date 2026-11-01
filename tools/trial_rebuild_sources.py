@@ -153,3 +153,74 @@ for _day, _prefix, _stems in _F21_BATCHES:
             "affix": 0, "code": None, "panels": [],
             "note": "F 系列试用战报（2026-10-21），白板面板未知",
         })
+
+# ---------------------------------------------------------------- L3 后续试用（2026-10-30/31）
+# 精灵试用 L3 系列（l3-next-b1 系列、l3nr、l3ss3/4、l3w1n、l3fin）。inspection 是 run_batch / battle_report
+# 的检查结果，原始战报未单独保存（source=None）；白板在 team 0（WHITEBOARD_PANELS 的 1:10001 是 team 1，
+# 不适用），面板由本表的 panels 逐项提供（含战报开战生命）；l3ss4/l3ss3 两批没有白板。
+# 生成输入：python tools/battle_sim_main.py from-report --inspection <inspection> --trial --out <input>
+#   + 每项 --unit-panel（下面 panels 的字符串）；之后 trial_regress.py --inputs <输入目录>。
+_L3_WHITEBOARD = ("0:10001=超物攻=%d", "0:10001=超魔攻=%d", "0:10001=超物防=100000",
+                  "0:10001=超魔防=100000", "0:10001=生命=%d")
+
+
+def _l3_panels(atk, life):
+    return [_L3_WHITEBOARD[0] % atk, _L3_WHITEBOARD[1] % atk, _L3_WHITEBOARD[2],
+            _L3_WHITEBOARD[3], _L3_WHITEBOARD[4] % life]
+
+
+for _name, _insp, _atk, _life in (
+        ("l3w1n-7056-1", "output/精灵试用/auto/l3w1n/l3w1n-7056-1.inspection.json", 3000000, 1000003924),
+        ("l3ss4-w4on-1", "output/精灵试用/auto/l3ss4/l3ss4-w4on-1.inspection.json", None, None),
+        ("l3fin-s1-1", "output/精灵试用/auto/l3fin/l3fin-s1-1.json", 3000000, 1000005479),
+        ("l3fin-s1-3", "output/精灵试用/auto/l3fin/l3fin-s1-3.json", 3000000, 1000004280),
+        ("l3ss-s1-off-1", "output/精灵试用/auto/l3-next-b1-s1off/l3ss-s1-off-1.json", 3000000, 1000004150),
+        ("l3ss-s2-1", "output/精灵试用/auto/l3-next-b1-rest2/l3ss-s2-1.json", 3000000, 1000005446),
+        ("l3ss3-w4-off-1", "output/精灵试用/auto/l3ss3/l3ss3-w4-off-1.json", None, None),
+        ("l3nr-b1-1", "output/精灵试用/auto/l3nr/l3nr-b1-1.json", 1000000, 1000004377),
+        ("l3nr-b1-2", "output/精灵试用/auto/l3nr/l3nr-b1-2.json", 1000000, 1000005608),
+        ("l3nr-b1-3", "output/精灵试用/auto/l3nr/l3nr-b1-3.json", 1000000, 1000003729)):
+    SOURCES.append({
+        "name": _name, "group": "新增", "source": None, "battle": 1,
+        "inspection": _insp, "input": "output/sim/rebuilt/%s.json" % _name,
+        "affix": 0, "code": None,
+        "panels": _l3_panels(_atk, _life) if _atk else [],
+        "note": "L3 精灵试用（白板 %s）" % ("300 万" if _atk == 3000000 else ("100 万" if _atk else "无")),
+    })
+
+
+def _l3_panels_at(team, atk, life):
+    prefix = "%s:10001=" % team
+    return [prefix + "超物攻=%d" % atk, prefix + "超魔攻=%d" % atk, prefix + "超物防=100000",
+            prefix + "超魔防=100000", prefix + "生命=%d" % life]
+
+
+# tags 17 场（第一阶段，白板 300 万；0a/a1/b1/c1/d1 等没有白板；e1/e2 只作重放数据，不作 S7/S8 定案证据）。
+_TAGS17 = (
+    ("l3tg-0a", "l3-next-b1-rest2", ()),
+    ("l3tg-0b", "l3-next-b1-rest2", ((0, 3000000, 1000004150),)),
+    ("l3tg-a1-1", "l3-next-b1-rest2", ()),
+    ("l3tg-a1-2", "l3-next-b1-rest2", ()),
+    ("l3tg-a2", "l3-next-b1-rest2", ((0, 3000000, 1000004410),)),
+    ("l3tg-b1-1", "l3-next-b1-rest2", ()),
+    ("l3tg-b1-2", "l3-next-b1-rest2", ()),
+    ("l3tg-b2", "l3-next-b1-rest2", ((1, 3000000, 1000004248),)),
+    ("l3tg-c1", "l3-next-b1-c1", ()),
+    ("l3tg-c1-2", "l3-next-b1-rest2", ()),
+    ("l3tg-c2", "l3-next-b1-rest2", ((0, 3000000, 1000004442),)),
+    ("l3tg-d1-1", "l3-next-b1-rest2", ()),
+    ("l3tg-d1-2", "l3-next-b1-rest2", ()),
+    ("l3tg-d2", "l3-next-b1-rest2", ((0, 3000000, 1000005349),)),
+    ("l3tg-e1-1", "l3-next-b1-rest2", ((1, 3000000, 1000003988),)),
+    ("l3tg-e1-2", "l3-next-b1-rest2", ((1, 3000000, 1000004312),)),
+    ("l3tg-e2", "l3-next-b1-rest2", ((0, 3000000, 1000004539), (1, 3000000, 1000004086))),
+)
+for _name, _dir, _wb in _TAGS17:
+    SOURCES.append({
+        "name": _name, "group": "新增", "source": None, "battle": 1,
+        "inspection": "output/精灵试用/auto/%s/%s.json" % (_dir, _name),
+        "input": "output/sim/rebuilt/%s.json" % _name,
+        "affix": 0, "code": None,
+        "panels": [p for _t, _a, _l in _wb for p in _l3_panels_at(_t, _a, _l)],
+        "note": "L3-5 tags 重放（e1/e2 不作 S7/S8 定案证据；白板 300 万）",
+    })

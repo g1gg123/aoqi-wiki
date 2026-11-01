@@ -1,0 +1,58 @@
+{
+  "name": "l3ss3",
+  "ports": [
+    8000,
+    8001
+  ],
+  "cultivation_scheme": 6,
+  "whiteboard": {
+    "生命": 1000000000,
+    "超物攻": 3000000,
+    "超魔攻": 3000000,
+    "超物防": 100000,
+    "超魔防": 100000
+  },
+  "manual_setup": "白板（批次顶层滑条手设）：生命 10 亿、超物攻/超魔攻 300 万、超物防/超魔防 10 万（与 batch2-stack 一致）。养成：右阵全部超完美（方案 6，工具逐格读像素核对）；左阵不动（默认）——`l3ss3-w1` / `l3ss3-w2-off-b` 的左阵只有白板（面板由滑条决定），`l3ss3-w4-on` 的左阵是 7580+白起、`l3ss3-w4-off` 是 6874+白起（按账号当前养成，判据不依赖它们的绝对值）。",
+  "experiments": [
+    {
+      "name": "l3ss3-w4-on",
+      "left_code": "AQe3YwcHNbe3Axcjc1ODB9e3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjY4NDB9XXNje2h7aTMwNjg0MH1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 4,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q2c 重做（t22，**判据只能游戏侧读**）：右 1 号格 时溯王者·时空(6840，天命「拥有1次[免伤]」，无灵盾、无免疫、不刷新)；左 1 号格 7580（终湮神，单只龙尊→[终湮灵力]；模板 3 速度 1559，快于白起 1476）+ 4 号格 白起(7395，探针)。**真实字段判据**（`attack.segments[].hp/shield` 是负值：掉血/掉盾；0 = 没掉；`raw.tn.ahp` 是结算后生命）：① 7580 命中 6840 那一条 `hp<0` ⇒ 绕过（不是 C）；② 之后**第一条命中 6840**（白起或 7580 的天觉 7573）若 `hp=0` 且 `shield=0` 且 `isIm=false` ⇒ 免伤还在、被这一击消耗（A）；那一条 `hp<0` ⇒ B（被 7580 吃掉）；① 本身 `hp=0` 且 `isIm=false` ⇒ C（不绕过）。**先跑 1 场探路**：真实 7580 士气 50 走普攻 107580（实测对拉斐尔 暴击 hp −2149057 / 盾 −3135000），若 6840 被这一击直接打死（暴击）→ 该场不可判（补跑）；连续 2 场都这样就把「载体扛不住」记成阻塞。**离线引擎只验装配**（6840 开战 1 份免伤、7580 有终湮灵力、0:101 先于 0:104），引擎里 7580 超杀一击 1875 万打死载体纯属引擎口径，不作判据。"
+    },
+    {
+      "name": "l3ss3-w4-off",
+      "left_code": "AQe3YwcHNbe3AxcjY4NzR9e3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjY4NDB9XXNje2h7aTMwNjg0MH1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q2c 关组（t22）：7580 → 6874 诺亚（无[终湮灵力]），其余同开组。**真实字段判据**：6840 的第一条命中 `hp=0` 且 `shield=0` 且 `isIm=false`（免伤挡下）→ 下一条命中 `hp<0`（已消耗）；第一条命中若整条是闪避（`ishit=false`）→ 补 1 场。引擎里这条基线成立（诺亚一击 0/0 → 白起 958,860），仅作装配佐证。"
+    },
+    {
+      "name": "l3ss3-w1",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjcwNjdhcjFhe3AzcjcxMTF9fXtwMXI2NjQzfXtwNHI3MTEwfV1zY3toe2kzMDY2NDN9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "L3-4-Q1 重做（t22 第 2 版，**右阵 4 个单位**）：右 0 号格 末炎(7067，契约大乔 7111 在 3 号格) + 1 号格 女娲(6643，白板打它) + 4 号格 希里欧斯(7110，同排后排，女娲死后才轮到它)；左只放 4 号格白板（单攻击者）。末炎天命③ 开战给全阵女性[免疫]（持续1次受击，全阵共享2次）：末炎/大乔/女娲/希里欧斯 四个持有者。**真实字段判据**：女娲第 1、2 次受击都 `isIm=true`（闪避记录上 `isIm` 照样有，实测 l3ss2-w1-1 第 1 击 ishit=false/isIm=true）、第 3 次 `isIm=false` ⇒ 排除「每份各 1 次」（U）；女娲死后**希里欧斯第一次被命中**若 `isIm=false` ⇒ 一个 2 次池（S）、`isIm=true` ⇒ 每个持有者各 2 次（T）——「池归零同时移除」就体现在希里欧斯身上已没有免疫，不需要引擎日志。**每场前提检查**：战报右阵必须 4 个单位（末炎/大乔/女娲/希里欧斯）；契约大乔参战有实测（l3ss2-w1-1/2/3 里 3313 ics=true 且 r1 就出手），若这一场只有 3 个单位 → 该场作废并换 7056 诺雅备选。**不可判条件**：女娲整场没死（没轮到希里欧斯）→ S/T 记不可判并补 1 场。"
+    },
+    {
+      "name": "l3ss3-w2-off-b",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjY2NDN9e3A0cjcxMTF9XXNje2h7aTMwNjY0M31we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "l3ss2-w2-off 的补场（阵型与 `tmp/l3-next/stack-shared-batch2.json` 的 l3ss2-w2-off 完全相同：右 女娲(1) + 大乔(4)，大乔给身前相邻=1 号格的女娲 [免疫] 持续 2 次攻击）。**已有 1 个严格有效样本**：l3ss2-min/l3ss2-w2-off-2 的第 3 次攻击命中且掉血（hp 3870530→2671578，isIm=false）；本场补上后凑 2 个。判据：前 2 次攻击 `isIm=true`、第 3 次攻击 `isIm=false`；若第 3 次是闪避（`ishit=false`）也能判（`isIm` 在闪避记录上可读，现有 4 场都是这种），只有「第 3 次看不到 isIm」才补跑。"
+    }
+  ]
+}

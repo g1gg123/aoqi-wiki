@@ -155,6 +155,9 @@ class Deps(object):
     - `apply_cultivation(side, code, preset, scheme)`：把该侧每只精灵的养成切成指定页签，
       返回报告 dict，设不好抛异常（真实实现见 `cultivation.apply_cultivation`）。实验声明了
       非 None 的养成而没注入时本场失败；没声明时缺省视为不切换。
+    - `hero_hp(fighters)`：按战报阵营算官方「超级英雄生命定值」
+      （`{team_id: 生命值}`，真实实现见 `run_batch.whiteboard_hero_hp`）。缺省不注入
+      = 白板开战生命只核声明值本身（旧口径）。
     """
 
     def __init__(self, clicker=None, paste_import=None, import_ok=None,
@@ -162,7 +165,7 @@ class Deps(object):
                  goto_trial_setup=None, discard_raw=None, parse=None,
                  base_of=None, desktop_locked=None, recover=None,
                  sleep=None, log=None, should_abort=None, apply_bonus=None,
-                 clock=None, apply_cultivation=None):
+                 clock=None, apply_cultivation=None, hero_hp=None):
         self.clicker = clicker
         self.paste_import = paste_import
         self.import_ok = import_ok
@@ -181,6 +184,9 @@ class Deps(object):
         self.apply_bonus = apply_bonus
         self.clock = clock or time.time
         self.apply_cultivation = apply_cultivation
+        # 白板开战生命的官方「超级英雄生命定值」解析器（`callable(fighters) -> {team: 定值}`）：
+        # 同阵有 7580 时天觉技英雄部分的「己阵精灵增加生命 N 点」会加在白板上（2026-10-30）
+        self.hero_hp = hero_hp
 
 
 # ---------------------------------------------------------------- 落盘
@@ -255,7 +261,8 @@ def _success_check(parsed, exp, deps, whiteboard):
     try:
         base_of = _dep(deps, "base_of")
         verified = verify_mod.verify_battle(battle, exp.get("left_code"), exp.get("right_code"),
-                                            base_of, whiteboard=whiteboard)
+                                            base_of, whiteboard=whiteboard,
+                                            hero_hp=_maybe_dep(deps, "hero_hp"))
     except Exception as exc:  # noqa: BLE001 核对本身崩了也只能算本场失败，不能当成功
         return "other", "战报核对异常：%s: %s" % (type(exc).__name__, exc), None, None
     if not verified.get("ok"):

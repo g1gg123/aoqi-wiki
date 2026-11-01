@@ -20,6 +20,7 @@ from tools.trial_auto import batch as batch_mod             # noqa: E402
 from tools.trial_auto import paste, precheck, runner, ui_trial  # noqa: E402
 from tools.trial_auto import run_batch as run_batch_mod     # noqa: E402
 from tools.trial_auto import system as system_mod           # noqa: E402
+from tools.trial_auto import verify as verify_mod           # noqa: E402
 
 
 # ---------------------------------------------------------------- 测试数据
@@ -125,6 +126,8 @@ class FakeDeps(object):
         self.sleeps = []
         # 修复规格 2026-10-25 之后新增的依赖：本体映射必需；锁屏/清场可选（None = 不注入）
         self.base_of = lambda race: race
+        # 白板开战生命的官方「超级英雄生命定值」解析器（2026-10-30：同阵 7580 的 +生命）
+        self.hero_hp = None
         self.desktop_locked = None
         self.recover = None
         for key, value in overrides.items():
@@ -1184,6 +1187,144 @@ def test_match_state_uses_block_average(monkeypatch):
     assert ui_trial.match_state(None, "probe", pixels=other, offset=(0, 0)) is False
 
 
+# ---------------------------------------------------------------- 摆阵页探针（开始按钮蓝/灰）
+# 真实根因（2026-10-30 实测）：精灵试用摆阵主界面的「开始战斗」按钮在右阵为空时是灰色禁用态，
+# 探针 (440,503)/(520,503) 两点跟着按钮一起变色（蓝 (144,189,229)/(63,128,196) → 灰 (179,179,179)/(116,116,116)），
+# 其余 6 点完全一致。8 点全算 + 「最多错 1 点」= 门槛 7，灰色时只命中 6/8 → 启动、return_to_setup、
+# recover_after_abort 都误判「不在摆阵页」。修法：只把这两个动态点从 trial_setup 里去掉（6 点、门槛 5），
+# 不动全局容差，也不动其他状态。
+START_BUTTON_BLUE = {(440, 503): (144, 189, 229), (520, 503): (63, 128, 196)}
+START_BUTTON_GREY = {(440, 503): (179, 179, 179), (520, 503): (116, 116, 116)}
+DYNAMIC_START_BUTTON_POINTS = ((440, 503), (520, 503))
+
+
+def _real_state_probes(monkeypatch):
+    """读**真实**的 `tools/trial_auto/trial_state_probes.json`（不是测试里造的假探针）。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(ui_trial.__file__)),
+                        "trial_state_probes.json")
+    probes = ui_trial.load_state_probes(path)
+    monkeypatch.setattr(ui_trial, "STATE_PROBES", probes)   # 测试结束还原，不污染别的测试
+    return probes
+
+
+def _probe_spots(points, overrides=None):
+    """把探针点画成 `block_color` 取样用的实心块（默认 5×5，与探针文件一致）。
+
+    `overrides` 是 {(x, y): (r, g, b)}：指定某点画成别的颜色（用来模拟按钮变灰）。
+    """
+    spots = {}
+    for x, y, color, _tolerance, size in points:
+        paint = (overrides or {}).get((x, y), color)
+        border = size // 2
+        for yy in range(y - border, y - border + size):
+            for xx in range(x - border, x - border + size):
+                spots[(xx, yy)] = paint
+    return spots
+
+
+def test_trial_setup_probes_accept_enabled_and_grey_start_button(monkeypatch):
+    """回归：开始按钮蓝色可用 / 灰色禁用两种摆阵帧都要判成摆阵页。
+
+    旧配置（8 点）在这个灰帧上只命中 6 点、门槛 7 → 返回 False，就是「空右阵启动超时」的根因。
+    """
+    probes = _real_state_probes(monkeypatch)
+    setup = probes[ui_trial.STATE_TRIAL_SETUP]
+    enabled = _pixels(960, 560, (40, 40, 40), _probe_spots(setup, START_BUTTON_BLUE))
+    grey = _pixels(960, 560, (40, 40, 40), _probe_spots(setup, START_BUTTON_GREY))
+    assert ui_trial.match_state(None, ui_trial.STATE_TRIAL_SETUP,
+                                pixels=enabled, offset=(0, 0)) is True
+    assert ui_trial.match_state(None, ui_trial.STATE_TRIAL_SETUP,
+                                pixels=grey, offset=(0, 0)) is True
+
+
+def test_trial_setup_probes_only_keep_stable_points(monkeypatch):
+    """trial_setup 只保留 6 个稳定点，两个随按钮状态变色的动态点必须不在里面。"""
+    probes = _real_state_probes(monkeypatch)
+    points = [(x, y) for x, y, _c, _t, _s in probes[ui_trial.STATE_TRIAL_SETUP]]
+    assert len(points) == 6
+    for dynamic in DYNAMIC_START_BUTTON_POINTS:
+        assert dynamic not in points
+    # 把这两个点画成任何颜色都不该影响判定（它们已经不参与比对）
+    setup = probes[ui_trial.STATE_TRIAL_SETUP]
+    for odd in (START_BUTTON_GREY, {(440, 503): (0, 0, 0), (520, 503): (255, 255, 255)}):
+        pixels = _pixels(960, 560, (40, 40, 40), _probe_spots(setup, odd))
+        assert ui_trial.match_state(None, ui_trial.STATE_TRIAL_SETUP,
+                                    pixels=pixels, offset=(0, 0)) is True
+
+
+def test_trial_setup_probes_still_allow_exactly_one_miss(monkeypatch):
+    """门槛仍是「总点数 − 1」（6 点 → 5），没有借这次改动放宽。"""
+    probes = _real_state_probes(monkeypatch)
+    setup = probes[ui_trial.STATE_TRIAL_SETUP]
+    total = len(setup)
+    one_miss = dict(((x, y), (0, 255, 0)) for x, y, _c, _t, _s in setup[:1])
+    two_miss = dict(((x, y), (0, 255, 0)) for x, y, _c, _t, _s in setup[:2])
+    pixels_one = _pixels(960, 560, (40, 40, 40), _probe_spots(setup, one_miss))
+    pixels_two = _pixels(960, 560, (40, 40, 40), _probe_spots(setup, two_miss))
+    assert total - 1 == 5
+    assert ui_trial.match_state(None, ui_trial.STATE_TRIAL_SETUP,
+                                pixels=pixels_one, offset=(0, 0)) is True
+    assert ui_trial.match_state(None, ui_trial.STATE_TRIAL_SETUP,
+                                pixels=pixels_two, offset=(0, 0)) is False
+
+
+def test_trial_setup_probes_reject_other_screens(monkeypatch):
+    """非摆阵页反例：空白帧与「布阵页」帧都不能判成摆阵页（不是简单降低门槛）。"""
+    probes = _real_state_probes(monkeypatch)
+    blank = _pixels(960, 560, (40, 40, 40))
+    lineup_page = _pixels(960, 560, (40, 40, 40),
+                          _probe_spots(probes[ui_trial.STATE_LINEUP]))
+    assert ui_trial.match_state(None, ui_trial.STATE_TRIAL_SETUP,
+                                pixels=blank, offset=(0, 0)) is False
+    assert ui_trial.match_state(None, ui_trial.STATE_TRIAL_SETUP,
+                                pixels=lineup_page, offset=(0, 0)) is False
+    # 更严格的一条：只把 6 点里的 4 点画对（其余是别的界面的颜色）也不能过
+    setup = probes[ui_trial.STATE_TRIAL_SETUP]
+    partial = _probe_spots(setup)
+    for x, y, _c, _t, _s in setup[:2]:
+        for yy in range(y - 2, y + 3):
+            for xx in range(x - 2, x + 3):
+                partial[(xx, yy)] = (0, 0, 0)
+    nearly = _pixels(960, 560, (40, 40, 40), partial)
+    assert ui_trial.match_state(None, ui_trial.STATE_TRIAL_SETUP,
+                                pixels=nearly, offset=(0, 0)) is False
+
+
+def test_trial_setup_probes_reject_every_other_state(monkeypatch):
+    """把其他 9 个状态各自的探针画面喂进来，都不能判成摆阵页（跨状态误判的兜底）。"""
+    probes = _real_state_probes(monkeypatch)
+    for state, points in probes.items():
+        if state == ui_trial.STATE_TRIAL_SETUP:
+            continue
+        pixels = _pixels(960, 560, (40, 40, 40), _probe_spots(points))
+        assert ui_trial.match_state(None, ui_trial.STATE_TRIAL_SETUP,
+                                    pixels=pixels, offset=(0, 0)) is False, state
+
+
+def test_other_state_probes_and_tolerance_unchanged(monkeypatch):
+    """这次只动 trial_setup：其他 9 个状态的点数、容差 36、块 5 都不变，全局阈值也没改。"""
+    probes = _real_state_probes(monkeypatch)
+    assert ui_trial.DEFAULT_TOLERANCE == 36
+    expected_counts = {
+        "trial_lineup": 8,
+        "trial_import_dialog": 8,
+        "trial_import_preview": 8,
+        "trial_import_failed": 8,
+        "trial_battle_running": 6,
+        "trial_battle_end": 6,
+        "trial_result": 7,
+        "trial_hall": 8,
+        "trial_bonus_panel": 8,
+    }
+    assert set(probes) == set(expected_counts) | {ui_trial.STATE_TRIAL_SETUP}
+    for state, count in expected_counts.items():
+        points = probes[state]
+        assert len(points) == count, state
+        for _x, _y, _color, tolerance, size in points:
+            assert tolerance == 36, state
+            assert size == 5, state
+
+
 def _fake_states(monkeypatch, sequence):
     states = list(sequence)
 
@@ -1357,3 +1498,165 @@ def test_clicker_refreshes_stale_target(monkeypatch):
     # 不给顶层窗口时保持旧行为
     plain = arena_ui.Clicker(111)
     assert plain.refresh() == 111
+
+
+# ================================================================ 白板开战生命 × 天觉技英雄生命定值
+# 真实根因（2026-10-30 w4-on 实测）：左阵有 7580 时，天觉技英雄部分的官方原文
+# 「己阵精灵增加生命50000点」也作用于白板，白板开战生命 = 声明值 + 50000 + 正常浮动。
+# 旧核对只算 `max_hp - declared`，把这 50000 当成「白板设置错」误报成 whiteboard 失败。
+# 修法：从**官方** `src["almighty"]` 经 `carry_runtime.hero_hp_value` 解析定值，按战报阵营注入
+# 校验器，只对核对通过的那个朝向生效；浮动窗口 0–10000 与其它检测一律不动。
+SUPER_HERO_RACE = 7580          # 官方超级英雄（天觉技英雄部分）本体，与 inputs._trial_super_hp 同口径
+WHITEBOARD_RACE = 166645
+HERO_HP_TEXT = "己阵精灵增加生命50000点"
+WHITEBOARD_DECLARED = 1000000000
+# w4-on 实测：1000055317 = 1000000000 + 50000 + 5317
+MEASURED_WHITEBOARD_HP = 1000055317
+
+
+def _hero_src(hero_text=HERO_HP_TEXT, race=SUPER_HERO_RACE):
+    """造一个只含官方资源里核对用到的两部分的 `src`：图鉴（归本体）+ `almighty`（原文）。"""
+    dictionary = {str(race): {"raceId": race}}
+    almighty = {race: {"hero": hero_text}} if hero_text is not None else {}
+    return {"dictionary": dictionary, "almighty": almighty}
+
+
+def _hero_fighter(cid, team, race, slot, max_hp=1000000):
+    return _fighter(team, cid, race, slot, max_hp=max_hp)
+
+
+def _whiteboard_battle(hero_team=1, whiteboard_team=1, whiteboard_hp=MEASURED_WHITEBOARD_HP):
+    """左阵：[7580（可换阵营）, 白板]；右阵：一只 6402。白板开战生命按 `whiteboard_hp`。"""
+    fighters = [
+        _hero_fighter(1, hero_team, SUPER_HERO_RACE, 0),
+        _hero_fighter(2, whiteboard_team, WHITEBOARD_RACE, 2, max_hp=whiteboard_hp),
+        _hero_fighter(3, 2, 6402, 0),
+    ]
+    return {"fighters": fighters, "raw": _team_raw()}
+
+
+def _whiteboard_codes(left_races=(SUPER_HERO_RACE, WHITEBOARD_RACE), right_races=(6402,)):
+    return _code(left_races), _code(right_races)
+
+
+def test_whiteboard_hero_hp_reads_official_almighty_text():
+    """定值来自 `src["almighty"]` 的官方原文，校验器里不写死 50000。"""
+    hero_hp = run_batch_mod.whiteboard_hero_hp(_hero_src())
+    fighters = [_hero_fighter(1, 1, SUPER_HERO_RACE, 0)]
+    assert hero_hp(fighters) == {1: 50000}
+
+    other = run_batch_mod.whiteboard_hero_hp(_hero_src("己阵精灵增加生命8000点"))
+    assert other(fighters) == {1: 8000}
+    # 原文解析不了 / 没有 almighty：不给加成（保持严格核对）
+    assert run_batch_mod.whiteboard_hero_hp(_hero_src(None))(fighters) == {}
+    assert run_batch_mod.whiteboard_hero_hp(_hero_src("别的效果"))(fighters) == {}
+
+
+def test_whiteboard_hero_hp_counts_at_most_once_per_team():
+    """同一阵营多个同类单位只计一次；两个阵营各自算一次。"""
+    hero_hp = run_batch_mod.whiteboard_hero_hp(_hero_src())
+    both = [_hero_fighter(1, 1, SUPER_HERO_RACE, 0), _hero_fighter(2, 1, SUPER_HERO_RACE, 3),
+            _hero_fighter(3, 2, SUPER_HERO_RACE, 0)]
+    assert hero_hp(both) == {1: 50000, 2: 50000}
+
+
+def test_whiteboard_hero_hp_skips_clones():
+    """克隆体（identity_flags.ias）不继承超级英雄效果，不给加成。"""
+    scratch = "己阵精灵增加生命50000点"
+    clone = _hero_fighter(1, 1, SUPER_HERO_RACE, 0)
+    clone["identity_flags"] = {"ias": True}
+    hero_hp = run_batch_mod.whiteboard_hero_hp(_hero_src(scratch))
+    assert hero_hp([clone]) == {}
+
+
+def test_verify_battle_whiteboard_accepts_same_team_super_hero_hp():
+    """回归：同阵有 7580 时，白板 diff = 50000 + 正常浮动（5317）必须通过。"""
+    left_code, right_code = _whiteboard_codes()
+    hero_hp = run_batch_mod.whiteboard_hero_hp(_hero_src())
+    result = verify_mod.verify_battle(_whiteboard_battle(), left_code, right_code,
+                                  lambda race: race, whiteboard={"生命": WHITEBOARD_DECLARED},
+                                  hero_hp=hero_hp)
+    assert result["ok"] is True, result["problems"]
+    assert result["kind"] is None
+    row = result["whiteboard"][0]
+    assert row["hero_hp"] == 50000
+    assert row["diff"] == MEASURED_WHITEBOARD_HP - WHITEBOARD_DECLARED
+
+
+def test_verify_battle_whiteboard_without_super_hero_still_fails():
+    """没注入 / 同阵没有 7580 时，同样的 diff 仍然判白板不符（原来的严格校验不放松）。"""
+    left_code, right_code = _whiteboard_codes()
+    strict = verify_mod.verify_battle(_whiteboard_battle(), left_code, right_code,
+                                  lambda race: race, whiteboard={"生命": WHITEBOARD_DECLARED})
+    assert strict["ok"] is False
+    assert strict["kind"] == "whiteboard"
+    assert strict["whiteboard"][0]["hero_hp"] == 0
+    # 7580 在**另一阵营**：白板那一侧没有加成，同样一场仍然是白板不符
+    hero_hp = run_batch_mod.whiteboard_hero_hp(_hero_src())
+    cross_battle = {"fighters": [
+        _hero_fighter(1, 1, WHITEBOARD_RACE, 0, max_hp=MEASURED_WHITEBOARD_HP),
+        _hero_fighter(2, 2, SUPER_HERO_RACE, 0),
+        _hero_fighter(3, 2, 6402, 2),
+    ], "raw": _team_raw()}
+    cross = verify_mod.verify_battle(cross_battle, _code((WHITEBOARD_RACE,)),
+                                     _code((SUPER_HERO_RACE, 6402)), lambda race: race,
+                                     whiteboard={"生命": WHITEBOARD_DECLARED}, hero_hp=hero_hp)
+    assert cross["ok"] is False and cross["kind"] == "whiteboard"
+    assert cross["whiteboard"][0]["hero_hp"] == 0
+
+
+def test_verify_battle_whiteboard_keeps_float_window():
+    """加成之外仍保留 0～10000 浮动窗口：+10001 与非加成小数都判不符。"""
+    left_code, right_code = _whiteboard_codes()
+    hero_hp = run_batch_mod.whiteboard_hero_hp(_hero_src())
+    cases = [(WHITEBOARD_DECLARED + 50000 + 10000, True),      # 窗口上沿
+             (WHITEBOARD_DECLARED + 50000 + 10001, False),     # 超 1 点
+             (WHITEBOARD_DECLARED + 49999, False),             # 少了 1 点定值
+             (WHITEBOARD_DECLARED, False)]                     # 没有定值也没有浮动
+    for max_hp, expected in cases:
+        result = verify_mod.verify_battle(_whiteboard_battle(whiteboard_hp=max_hp),
+                                      left_code, right_code, lambda race: race,
+                                      whiteboard={"生命": WHITEBOARD_DECLARED}, hero_hp=hero_hp)
+        assert result["ok"] is expected, (max_hp, result["problems"])
+        if not expected:
+            assert result["kind"] == "whiteboard"
+            # 错误提示要写清「含定值 +50000」，与注释一致
+            assert "定值 +50000" in result["problems"][0]
+
+
+def test_run_one_uses_hero_hp_from_deps(tmp_path):
+    """整条调用链：runner 把 deps.hero_hp 传给核对，白板 1000055317 不再误判。"""
+    left_code, right_code = _whiteboard_codes()
+    battle = _whiteboard_battle()
+    exp = _experiment(left_code=left_code, right_code=right_code)
+    hero_hp = run_batch_mod.whiteboard_hero_hp(_hero_src())
+    ok_deps = FakeDeps(parse_result=_parse_payload(battle=battle), hero_hp=hero_hp)
+    result = runner.run_one(exp, [8000], ok_deps, str(tmp_path), whiteboard={"生命": WHITEBOARD_DECLARED})
+    assert result["status"] == "found", result["reason"]
+    assert result["runs"][0]["verify"]["whiteboard"][0]["hero_hp"] == 50000
+
+    # 不注入 hero_hp（旧行为）：同样一场仍判白板不符
+    strict = FakeDeps(parse_result=_parse_payload(battle=battle))
+    failed = runner.run_one(exp, [8000], strict, str(tmp_path), whiteboard={"生命": WHITEBOARD_DECLARED})
+    assert failed["status"] == "failed"
+    assert failed["failure_kind"] == "whiteboard"
+
+
+def test_build_deps_passes_hero_hp(monkeypatch):
+    """`_build_deps` 必须把官方定值解析器挂到 Deps 上（不写死数值、不依赖调用方另接）。"""
+    src = _hero_src()
+    captured = {}
+
+    class _Stop(Exception):
+        pass
+
+    def _fake_deps(**kwargs):
+        captured.update(kwargs)
+        raise _Stop()
+
+    monkeypatch.setattr(run_batch_mod.runner, "Deps", _fake_deps)
+    with pytest.raises(_Stop):
+        run_batch_mod._build_deps(None, None, "out", "wm_char", lambda _m: None, src)
+    hero_hp = captured.get("hero_hp")
+    assert callable(hero_hp)
+    assert hero_hp([_hero_fighter(1, 1, SUPER_HERO_RACE, 0)]) == {1: 50000}

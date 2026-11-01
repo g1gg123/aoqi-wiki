@@ -8,6 +8,10 @@ tmp/
 
 .worktree/
 
+# 工具内部状态（AgentTeams / Claude 启动配置），不入库
+.agent-teams/
+.claude/
+
 # 官方美术只在本机生成（tools/fetch_*.py），不入库、不外发
 web/assets/official/*
 !web/assets/official/README.md

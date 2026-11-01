@@ -169,3 +169,8 @@ WHITEBOARD_PANELS = {
     "trial-33-miracle": {"超物攻": 100000, "超魔攻": 100000, "超物防": 100000, "超魔防": 100000,
                          "生命": 1000005576},
 }
+
+# L3 后续试用（2026-10-30/31）的 27 场不在这里单列：它们的 group 就是「新增」，
+# 上面的 `for _entry in REBUILD_SOURCES` 循环已经按 SOURCES 顺序把它们加进 CASES
+# （10 场 l3-next-b1/l3nr/l3ss3/l3ss4/l3w1n/l3fin + tags 17 场；e1/e2 只作重放数据，不作 S7/S8 定案证据）。
+# 需要看 source/panels 时去 tools/trial_rebuild_sources.py 的 L3 小节。

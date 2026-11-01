@@ -1,0 +1,62 @@
+{
+  "name": "l3tg-final",
+  "ports": [
+    8000,
+    8001
+  ],
+  "cultivation_scheme": 6,
+  "whiteboard": {
+    "生命": 1000000000,
+    "超物攻": 3000000,
+    "超魔攻": 3000000,
+    "超物防": 100000,
+    "超魔防": 100000
+  },
+  "manual_setup": "右阵全部超完美（方案 6）；左阵不动（默认）。白板滑条：生命 10 亿、超物攻/超魔攻 300 万、超物防/超魔防 10 万。**本批只跑 S7/S8（e3～e6）**；S6 强化消除撤批（见实验单 §10.11.4）。",
+  "experiments": [
+    {
+      "name": "l3tg-e3",
+      "left_code": "AQe3YwcHNbe3A0cjY4NjF9e3A3cjY1MDZhcjFhe3A4cjY1MDF9fV1zY3toe2kwfXB7aTB9fWExaTE3fQ==LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjE2NjY0NX17cDRyNjUzMn1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "S7/S8 灵初组（新通道）：左 4 号格 **元皇 6861**（灵初，种子持有者）+ 7 号格 炼金 6506（契约爱心 6501 在 8 号格，每轮超杀给观察者[超杀封印]，把它压成只放 116645 普攻）；右 1 号格 白板观察者 + 4 号格 弥梦离 6532（超杀 206532「令目标所在纵列所有存活精灵合计获得 3 次[气势之种]与[灵盾之种]」→ 种子挂在左 4 持有者身上）。观察者每轮打持有者触发种子。**判据（真实字段）**：① S7 —— 观察者的 `source.reported_vigour` 每击台阶：基线 +50，种子生效 +50 → **+100/击**；② S8 —— 之后 炼金/持有者 命中观察者时 `attack.segments[].shield` 出现 **≤ −500000** 的盾段（按绝对值累计到 50 万）。**必须与 e4 同量级才算「落下」**；与 e5/e6 相同而 e4 明显更高 ⇒ 未落下/免疫（前提：e4 通道已成立、持有者确实是灵初）。作废：观察者出现 216645（封印没落到）、弥梦离 206532 目标不是左 4、持有者首击前死亡、判据点落在闪避/`isIm` 上、观察者出现额外出手。"
+    },
+    {
+      "name": "l3tg-e4",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX17cDdyNjUwNmFyMWF7cDhyNjUwMX19XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjE2NjY0NX17cDRyNjUzMn1dc2N7aHtpMH1we2kwfX1hMWkxN30=LEGEND",
+      "repeat": 3,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "S7/S8 **正向对照**（通道必须成立，否则 e3 不可判）：同 e3，只把左 4 号格元皇换成**白板**（0 抵抗、无灵初被动）。必须同时读到「观察者 +100/击」与「50 万灵盾段」；若两样都读不到 ⇒ **通道未建立，e3/e4 都不可判，绝不能把 e3 的无显示当成灵初免疫**。这一场是本批的地基，先跑它、先判它。"
+    },
+    {
+      "name": "l3tg-e5",
+      "left_code": "AQe3YwcHNbe3A0cjY4NjF9e3A3cjY1MDZhcjFhe3A4cjY1MDF9fV1zY3toe2kwfXB7aTB9fWExaTE3fQ==LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjE2NjY0NX17cDRyNjQ4Nn1dc2N7aHtpMzA2NDg2fXB7aTB9fWExaTE3fQ==LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "S7/S8 灵初组阴性基线：同 e3，把右 4 号格弥梦离换成**哆啦 6486**（英雄技 306486，没有种子来源）。观察者气势应只 **+50/击**、盾 **0**。若这里出现 +100 或盾段 ⇒ 通道混进了别的东西，本场作废。"
+    },
+    {
+      "name": "l3tg-e6",
+      "left_code": "AQe3YwcHNbe3A0cjE2NjY0NX17cDdyNjUwNmFyMWF7cDhyNjUwMX19XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3AxcjE2NjY0NX17cDRyNjQ4Nn1dc2N7aHtpMzA2NDg2fXB7aTB9fWExaTE3fQ==LEGEND",
+      "repeat": 2,
+      "cultivation": {
+        "left": "超完美",
+        "right": "超完美"
+      },
+      "note": "S7/S8 白板阴性基线：同 e4，把右 4 号格弥梦离换成**哆啦 6486**（没有种子来源）。观察者气势应只 +50/击、盾 0；与 e4 的差就是种子收益（e4 − e6 = 种子的正向读数）。"
+    }
+  ]
+}

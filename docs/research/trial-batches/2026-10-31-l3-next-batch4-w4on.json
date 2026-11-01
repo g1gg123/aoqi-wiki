@@ -1,0 +1,31 @@
+{
+  "name": "l3ss4",
+  "ports": [
+    8000,
+    8001
+  ],
+  "cultivation_scheme": 6,
+  "manual_setup": "右阵全部超完美（方案 6）；左阵不动（默认）。**本批不使用白板**（左右都是真实精灵），批次顶层不写 whiteboard。右阵英雄技 307605 已写入（7605 是超级英雄；它的属性效果「己阵精灵生命 +50000、伤害提升 25%、受伤降低 20%」**无条件生效**，技能效果里的「血冠眷属」条件不满足、不生效）。",
+  "experiments": [
+    {
+      "name": "l3ss4-w4on-probe",
+      "left_code": "AQe3YwcHNbe3Axcjc1ODB9e3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjcyMTNhcjFhe3Axcjc2MDV9fV1zY3toe2kzMDc2MDV9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 1,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "W4-on 探路场（t25，**先跑这一场，只跑 1 场**）：左 1 号格 7580（终湮神，真实气势 50 → 普攻 107580）+ 4 号格 白起(7395，普通攻击探针)；右 0 号格 7213 煌耀璨金（`ar=1` 契约 7605 在 1 号格）→ 7605 开战拿到**一次性** [免伤]（7213 神运技②「令自身的契约精灵获得[免伤]（持续1次受击）」，不刷新）。探路只读四项：①7580 有没有出手（战报里出现 `fighter_id=3384` 的 `rl` 记录）——**7213 模板 3 速度 1618 比 7580 的 1559 快**，它的超杀是 300% + 攻击目标整排 300% 双攻的毁灭伤害，而 7580 只有约 320 万血，**这一项只能由这一场回答，离线引擎的出手顺序不作数**；②7580 打的是不是 7605（不是 7213）；③7605 结算后 `final_hp>0`（真实生命约 1205 万 + 307605 的 +5 万，7580 那一击约 5.1M）；④7605 在 7580 命中之前**没有**被别人打过（7573/白起抢先会先把免伤吃掉，那样正式场会把 A 误读成 C）。四项全过才跑正式 4 场；任一不过 → 阻塞，走实验单 §10.7 的备选，不硬跑。"
+    },
+    {
+      "name": "l3ss4-w4on",
+      "left_code": "AQe3YwcHNbe3Axcjc1ODB9e3A0cjczOTV9XXNje2h7aTB9cHtpMH19YTFpMTd9LEGEND",
+      "right_code": "AQe3YwcHNbe3AwcjcyMTNhcjFhe3Axcjc2MDV9fV1zY3toe2kzMDc2MDV9cHtpMH19YTFpMTd9LEGEND",
+      "repeat": 4,
+      "cultivation": {
+        "right": "超完美"
+      },
+      "note": "W4-on 正式场（t25，同探路阵型）。**判据只用真实战报字段**，符号以战报为准：`attack.segments[].hp/shield` 是**负值**（掉血/掉盾），`0` 才是没掉；`raw.tn.ahp` 是结算后生命。① 7580 命中 7605 那一条 `hp<0` ⇒ [终湮灵力]**绕过**免伤（不是 C）；② 之后**第一条命中 7605** 的记录（白起或 7580 的天觉召唤 7573，**不分攻击者**）：`ishit=true` 且 `hp=0` 且 `shield=0` 且 `isIm=false` ⇒ **A**（免伤还在、被这一击消耗，power 没吃它）；`hp<0` ⇒ **B**（被 7580 那一击吃掉）；① 本身 `hp=0` 且 `isIm=false` ⇒ **C**（不绕过）；② 是闪避（`ishit=false`，战报没有伤害数值）⇒ 该窗口不可判、补跑。**无效条件**：7580 命中之前 7605 已被打过（免伤提前消耗 → 会把 A 误读成 C）；7580 整场没出手；7605 在 ② 之前死亡；7573 先于 7580 打掉免伤（同上）。整批凑 **2 个 A/B/C 可判窗口**为止。**不要**把白起挪到 1 号格：它会先出手吃掉免伤，直接把 A 误读成 C（离线已验证）。"
+    }
+  ]
+}
