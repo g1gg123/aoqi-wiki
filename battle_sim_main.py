@@ -26,6 +26,7 @@ from pathlib import Path
 import sys
 import tempfile
 
+from aoqi_client.extract import ExtractError, extract_skill_execute
 from aoqi_client.formation_code import FormationCodeError, decode, game_parse
 from aoqi_client.gamemsg import MessageError
 from aoqi_client.panel import PanelError
@@ -80,6 +81,23 @@ def _dump(data):
 def _read_json(path):
     with open(path, encoding="utf-8-sig") as stream:
         return json.load(stream)
+
+
+def _skill_execute_table(path):
+    """可选：读含 SkillExecuteXML 的配置 SWF（如 battleconfig）→ 返回码表；失败时只警告。
+
+    与 `battle_report_main._skill_execute_table` 同口径：读不到就返回 (None, 中文说明)，
+    调用方只打印警告，ses 仍保留原码（官方证据见 docs/research/2026-11-01-战斗SWF源码索引.md
+    主题⑦：`-1`…`-10` 在 SkillExecuteXML 里全是 type=2「技能受限，不能发出」）。
+    """
+    if not path:
+        return None, None
+    try:
+        with open(path, "rb") as stream:
+            table = extract_skill_execute(stream.read())
+    except (OSError, ExtractError, ValueError) as e:
+        return None, "技能执行返回码表未读取（%s）：ses 只保留原码" % e
+    return table, "SkillExecuteXML：%d 条返回码（%s）" % (len(table), os.path.basename(path))
 
 
 def _out_file(path):
@@ -510,9 +528,13 @@ def cmd_replay(a):
             len(battles), len(inspections)))
     pairs = [(_read_json(i), load_battle(s, b), i, s) for i, s, b in zip(inputs, inspections, battles)]
     plugins = load_dir(a.plugins)
+    # 可选：SkillExecuteXML 小表（把 ses 翻成官方返回码说明）；不传时诊断里只有原码
+    execute_table, execute_note = _skill_execute_table(getattr(a, "skill_execute", None))
+    if execute_note and execute_table is None:
+        print("警告：%s" % execute_note)
     out, results, merged_samples = Path(a.out), [], []
     for n, (inp, battle, ipath, spath) in enumerate(pairs, 1):
-        r = replay(inp, battle, plugins)
+        r = replay(inp, battle, plugins, skill_execute=execute_table)
         r["input"], r["inspection"] = ipath, spath
         name = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(battle.get("battle_id") or "battle"))
         target = out if len(pairs) == 1 else out / ("%d-%s" % (n, name))
@@ -703,6 +725,9 @@ def main(argv=None):
     rp.add_argument("--battle", type=int, action="append",
                     help="战报序号（从 1 开始），可重复，与 --inspection 按顺序配对；只给一个时用于全部")
     rp.add_argument("--plugins", default=str(HERE / "plugins"))
+    rp.add_argument("--skill-execute",
+                    help="含 SkillExecuteXML 的配置 SWF（如 cache 里的 battleconfig），"
+                         "用于把协议诊断里的 ses 翻成官方返回码说明；不传时只保留原码")
     rp.add_argument("--out", required=True, help="输出目录")
     cv = sub.add_parser("coverage", help="汇总战斗输入的未建模内容、灵初精灵的建模状态或养成条目清单")
     cv.add_argument("--input", action="append", help="战斗输入 JSON，可重复，与 --lingchu、--progression 三选一")

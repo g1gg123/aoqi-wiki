@@ -5,6 +5,7 @@
 它不写进 `log`（九宫格与 foldState 不会把它当成引擎预测状态），也不计入任何一致率。
 """
 import copy
+import json
 
 from aoqi_client.protocol import normalize_change_record
 from aoqi_sim.replay import CHECKS, protocol_diagnostics, replay, replay_text, summarize
@@ -592,4 +593,329 @@ def test_t4_event_fields_and_capped():
     assert r3_ev["team_id"] == 1
     # 队 1 之后没有下一条，所以 capped 为 False
     assert r3_ev["capped"] is False
+
+
+# ---- T3（A 档实施）：对照官方战斗 SWF 源码的低风险优化 -------------------------------
+# 依据 docs/research/2026-11-01-重放器优化差距清单.md 第 6 节；官方源码前缀见
+# docs/research/2026-11-01-战斗SWF源码索引.md（I: = interfaces，B: = battle，X: = battleconfig 内嵌 XML）。
+
+def test_a1_cli_skill_execute_swf_makes_ses_readable(tmp_path):
+    """A1 官方证据：`B:battle/fighter/BattleFighter.as:137-143` 用 SkillExecuteXML 的 type 判「技能受限」。
+
+    表早就读成 `src["skill_execute"]`（sources.py），但 `battle_sim_main replay` 没有通道把它传给
+    `replay()`，41 场回归 `ses_known` 全为 0。这里用合成的配置 SWF 走一遍真实 CLI。
+    """
+    from tests.client.build import binary_data, make_swf, symbol_class
+    from aoqi_client.extract import SKILL_DESC_XML, SKILL_EXECUTE_XML
+    import battle_sim_main
+    execute = ('<r><s code="01" nm="正常执行示例" eid="003" type="1"/>'
+               '<s code="-1" nm="技能受限，不能发出" eid="000" type="2"/></r>').encode()
+    swf_path = tmp_path / "battleconfig.swf"
+    swf_path.write_bytes(make_swf([binary_data(1, b'<r><s id="1" skillBaseType="normal"/></r>'),
+                                   binary_data(2, execute),
+                                   symbol_class([(1, SKILL_DESC_XML), (2, SKILL_EXECUTE_XML)])]))
+    input_path, inspection_path = tmp_path / "input.json", tmp_path / "inspection.json"
+    input_path.write_text(json.dumps(make_input(units())), encoding="utf-8")
+    inspection_path.write_text(json.dumps({"status": "found", "capture_complete": True,
+                                          "battles": [protocol_battle(ses=-1, table=False)]}),
+                              encoding="utf-8")
+    out_dir = tmp_path / "replay-out"
+
+    code = battle_sim_main.main(["replay", "--input", str(input_path),
+                                 "--inspection", str(inspection_path),
+                                 "--plugins", str(tmp_path / "plugins"),   # 空插件目录，避免读真实插件
+                                 "--skill-execute", str(swf_path), "--out", str(out_dir)])
+
+    assert code == 0
+    replay_json = json.loads((out_dir / "replay.json").read_text(encoding="utf-8"))
+    diagnostics = replay_json["protocol_diagnostics"]
+    assert diagnostics["counts"]["ses_present"] == 1
+    assert diagnostics["counts"]["ses_known"] == 1
+    assert diagnostics["counts"]["ses_missing_table"] == 0
+    assert "缺少 SkillExecuteXML 小表" not in diagnostics["skill_execute_source"]
+    explanation = diagnostics["records"][0]["skill_execute"]
+    assert explanation["name"] == "技能受限，不能发出" and explanation["type"] == 2
+    assert explanation["type_name"] == "技能受限（不能发出）"
+
+    # 不给 --skill-execute 时行为不变：仍然只有原码
+    out_plain = tmp_path / "replay-plain"
+    assert battle_sim_main.main(["replay", "--input", str(input_path),
+                                 "--inspection", str(inspection_path),
+                                 "--plugins", str(tmp_path / "plugins"), "--out", str(out_plain)]) == 0
+    plain = json.loads((out_plain / "replay.json").read_text(encoding="utf-8"))["protocol_diagnostics"]
+    assert plain["counts"]["ses_known"] == 0 and plain["counts"]["ses_missing_table"] == 1
+    assert "缺少 SkillExecuteXML 小表" in plain["skill_execute_source"]
+
+
+def test_a1_skill_execute_table_reader_reports_missing_file_without_raising(tmp_path):
+    """A1：读不到配置 SWF 时只警告（与 battle_report_main 同口径），ses 继续只保留原码。"""
+    from battle_sim_main import _skill_execute_table
+    assert _skill_execute_table(None) == (None, None)
+    table, note = _skill_execute_table(str(tmp_path / "没有这个文件.swf"))
+    assert table is None and "只保留原码" in note
+
+
+def test_a2_judgement_dimensions_count_only_fighter_targets():
+    """A2 官方证据：`I:battle/data/RoundResult.as:76-86`（trl[] 与 prl[] 两套数组）、
+    `I:battle/data/SkillResult.as:38`（tci 为空走代表角色常量，玩家层没有受击/命中/免疫语义）。
+
+    1 个精灵目标 + 1 个玩家层目标时：分母只算精灵，玩家层单列，uid 不再拼 0:None。
+    """
+    from aoqi_sim.replay import _dimensions, _dimensions_summary
+    record = {
+        "targets": [
+            {"kind": "fighter", "team_id": 1, "fighter_id": 2,
+             "raw": {"isse": True, "ishit": True, "isIm": False}},
+            {"kind": "representer", "team_id": 0, "fighter_id": None,
+             "raw": {"tn": {"prob": 5, "proa": 14}}},
+        ],
+        "execute_code": 1,
+    }
+    summary = _dimensions_summary(record)
+    assert summary["total"] == 1                      # 玩家层不计入分母
+    assert summary["counts"]["isse"] == {"true": 1, "false": 0, "unobserved": 0}
+    assert summary["majority"] == {"isse": True, "ishit": True, "isIm": False}
+    assert summary["outliers"] == []                  # 没有假离群
+    assert summary["representer_total"] == 1
+    assert "玩家层" in summary["note"] and "RoundResult.as:76-86" in summary["note"]
+
+    dims = _dimensions(record)["targets"]
+    assert dims[0]["uid"] == "1:2"
+    assert dims[1]["uid"] == "队伍 0 玩家层"           # 旧实现在这里是 0:None
+    assert dims[1]["kind"] == "representer"
+
+
+def test_a2_only_player_layer_targets_give_no_majority():
+    """A2：只有玩家层目标时不给「多数派」结论（三项计数都是 0，取任何一个都是臆断）。"""
+    from aoqi_sim.replay import _dimensions_summary
+    record = {"targets": [{"kind": "representer", "team_id": 1, "fighter_id": None, "raw": {}}]}
+    summary = _dimensions_summary(record)
+    assert summary["total"] == 0 and summary["representer_total"] == 1
+    assert summary["majority"] == {"isse": None, "ishit": None, "isIm": None}
+    assert summary["outliers"] == []
+    assert summary["note"].startswith("判定维度只统计精灵目标")
+
+
+def test_a2_fighter_target_missing_fighter_id_stays_a_fighter_target():
+    """审查反例：`kind == "fighter"` 却缺 `fighter_id` 的目标是残缺的精灵目标，不是玩家层。
+
+    `aoqi_client/battle_report.py` 对缺 `tci` 的目标本来就有诊断（「客户端按 int.MAX_VALUE 处理」），
+    这类目标必须留在判定分母里，也不能被标成「队伍 N 玩家层」（否则会被静默剔除）。
+    """
+    from aoqi_sim.replay import _dimensions, _dimensions_summary
+    record = {
+        "targets": [
+            {"kind": "fighter", "team_id": 1, "fighter_id": None,
+             "raw": {"isse": True, "ishit": False, "isIm": False}},
+            {"kind": "representer", "team_id": 0, "fighter_id": None, "raw": {}},
+        ],
+        "execute_code": 1,
+    }
+    summary = _dimensions_summary(record)
+    assert summary["total"] == 1                      # 残缺的精灵目标仍计入分母
+    assert summary["representer_total"] == 1          # 只有 kind=representer 才算玩家层
+    assert summary["counts"]["ishit"] == {"true": 0, "false": 1, "unobserved": 0}
+
+    dims = _dimensions(record)["targets"]
+    assert dims[0]["uid"] == "队伍 1 目标（缺 fighter_id）"
+    assert "玩家层" not in dims[0]["uid"]
+    assert dims[1]["uid"] == "队伍 0 玩家层"
+
+
+def test_a2_legacy_target_without_kind_falls_back_to_the_old_criterion():
+    """审查反例：真旧产物没有 `kind` 字段时才回退旧判据「缺 fighter_id 且带队伍号」。"""
+    from aoqi_sim.replay import _dimensions, _dimensions_summary
+    record = {
+        "targets": [
+            {"team_id": 1, "fighter_id": None, "raw": {}},                  # 旧判据：玩家层
+            {"team_id": 1, "fighter_id": 2,
+             "raw": {"isse": True, "ishit": True, "isIm": False}},          # 旧判据：精灵
+        ],
+        "execute_code": None,
+    }
+    summary = _dimensions_summary(record)
+    assert summary["total"] == 1 and summary["representer_total"] == 1
+    dims = _dimensions(record)["targets"]
+    assert dims[0]["uid"] == "队伍 1 玩家层"
+    assert dims[1]["uid"] == "1:2"
+
+
+def test_target_subject_label_is_shared_with_dimensions_batch_list():
+    """t8 M2：批次列表（`_collect_record_changesets`）与判定维度必须用同一套目标叫法。
+
+    `kind=fighter` 却缺 `fighter_id` 的目标在两处都要叫「队伍 N 目标（缺 fighter_id）」，
+    既不能一处叫玩家层、一处叫目标，也不能被算进 `representer_total`。
+    """
+    from aoqi_sim.replay import _collect_record_changesets, _dimensions, _dimensions_summary
+    record = {
+        "index": 1, "path": "$/fr/0/rl/0", "kind": "skill",
+        "execute_code": 1,
+        "targets": [{
+            "kind": "fighter", "team_id": 1, "fighter_id": None, "raw": {},
+            "display_buffs": [{"field": "ad_bfs", "phase": "结算后", "items": [
+                {"raw": "1_30098_2", "display_type": 1, "buff_id": 30098, "changeset": 2}]}],
+            "buffer_effects": [{"phase": "结算后", "kind": "状态数值", "buff_id": 30098,
+                                "value": 1, "changeset": 2, "raw": "30098_1_2"}],
+        }],
+    }
+    groups, unbatched, _notes = _collect_record_changesets(record)
+    subjects = {ev["subject"] for group in groups for ev in group["events"]}
+    subjects |= {ev["subject"] for ev in unbatched}
+    assert subjects == {"队伍 1 目标（缺 fighter_id）"}
+
+    dims = _dimensions(record)["targets"]
+    assert [t["uid"] for t in dims] == ["队伍 1 目标（缺 fighter_id）"]
+    summary = _dimensions_summary(record)
+    assert summary["total"] == 1 and summary["representer_total"] == 0
+
+
+def test_change_record_subject_keeps_the_documented_old_heuristic():
+    """t8 L1：变化记录的主体 dict 没有 `kind` 字段，只能沿用「缺 fighter_id 就当玩家层」的旧启发式。
+
+    这条把行为钉住：`_subject()` 不写 kind，所以批次列表里变化记录的主体仍按旧判据显示，
+    与 `targets[]` 容器（带 kind）是**有意**不同——真要分开得先在映射层补 kind。
+    """
+    from aoqi_sim.replay import _collect_record_changesets
+    record = {
+        "index": 1, "path": "$/fr/0/rl/0", "kind": "skill", "targets": [],
+        "changes": [
+            # 主体：缺 fighter_id 且带队伍号 → 旧启发式当玩家层
+            {"path": "$/fr/0/rl/0/cn/rl/0", "kind": "buff_state_change",
+             "raw": {"t": 4, "changeset": 1},
+             "normalized": {"changeset": 1, "timing": 2},
+             "subject": {"role": "目标", "role_field": "tn", "team_id": 1, "fighter_id": None,
+                         "player_id": None, "uid": None}},
+            # 主体：uid 现成 → 直接用 uid
+            {"path": "$/fr/0/rl/0/cn/rl/1", "kind": "value_update",
+             "raw": {"t": 6, "changeset": 2},
+             "normalized": {"changeset": 2, "timing": 2},
+             "subject": {"role": "来源", "role_field": "cn", "team_id": 0, "fighter_id": 1,
+                         "player_id": None, "uid": "0:1"}},
+        ],
+    }
+    groups, _unbatched, _notes = _collect_record_changesets(record)
+    subjects = {ev["subject"] for group in groups for ev in group["events"]}
+    assert subjects == {"队伍 1 玩家层", "0:1"}
+
+
+def test_a3_first_side_observation_reports_sp_without_touching_the_check():
+    """A3 官方证据：`I:battle/data/PlayerInfo.as:31-33,59-68` 定义玩家层 sp，但 battle SWF 里
+    没有任何 sp 使用点 → 「sp 高者先手」是推断（索引 U13）。所以只加观察字段，判定仍看引擎队列。
+    """
+    records = [rec(1, (0, 1), 101, [((1, 2), 500, 999500)], rnd=1, turn=1, queues={0: [3], 1: [2]}),
+               rec(2, (1, 2), 102, [((0, 1), 500, 500)], rnd=1, turn=1, queues={0: [3], 1: []}),
+               rec(3, (0, 3), 103, [((1, 2), 500, 999000)], rnd=2, turn=2, queues={0: [], 1: []})]
+    result = replay(make_input(units()), battle(records), {})
+    checks = by_key(result)
+    observed = result["first_side_observations"]
+    assert observed["totals"] == {"0": 200, "1": 100} and observed["top"] == 0 and observed["tie"] is False
+    assert observed["comparable"] == 2 and observed["consistent"] == 2
+    assert "U13" in observed["note"] and "不参与先手判定" in observed["note"]
+    # 逐大回合明细：大回合 1、2 的首条技能记录都是队伍 0
+    assert [item["round"] for item in observed["rounds"]] == [1, 2]
+    assert all(item["report_team"] == 0 and item["consistent"] is True for item in observed["rounds"])
+    # 先手方 check 的判定口径不变（仍用引擎队列）：两个大回合都检验了
+    assert checks["first_side"]["checked"] == 2
+    assert not checks["first_side"]["differences"]
+
+
+def test_a3_sp_observation_never_guesses_on_tie_or_missing():
+    """A3：sp 平手或缺值时不给顶队，也不臆断「谁先手」。"""
+    from aoqi_sim.replay import _sp_observation
+    tie = _sp_observation([{"team_id": 0, "sp": 100}, {"team_id": 1, "sp": 100}])
+    assert tie["top"] is None and tie["tie"] is True and tie["totals"] == {"0": 100, "1": 100}
+    missing = _sp_observation([{"team_id": 0, "sp": None}, {"team_id": 1, "sp": 100}])
+    assert missing["top"] is None and missing["tie"] is False and missing["missing"] == [0]
+    non_boolean = _sp_observation([{"team_id": 0, "sp": True}, {"team_id": 1, "sp": 100}])
+    assert non_boolean["missing"] == [0] and non_boolean["top"] is None
+    assert _sp_observation(None)["sp"] == [] and _sp_observation([])["totals"] == {}
+
+
+def test_a4_protocol_fields_explains_dead_ashp_field_with_this_battle_counts():
+    """A4 官方证据：`I:battle/data/SkillNumResult.as:163` 把 ashp 存进 _nFinalSp，
+    但全库没有 finalSp 读取点（只有 :618 的 finalHp/finalPower）→ ashp 是死字段，不是灵盾余额。
+    """
+    from aoqi_sim.replay import protocol_diagnostics
+    record = rec(1, (0, 1), 101, [((1, 2), 500, 999500)])
+    record["raw"]["cn"]["ashp"] = 0
+    record["targets"][0]["raw"]["tn"]["ashp"] = 7
+    second = rec(2, (1, 2), 102, [((0, 1), 500, 999500)])
+    second["raw"]["cn"]["ashp"] = 0
+
+    diagnostics = protocol_diagnostics(battle([record, second]))
+    counts = diagnostics["counts"]
+    assert counts["ashp_present"] == 3 and counts["ashp_nonzero"] == 1
+    fields = {item["key"]: item for item in diagnostics["protocol_fields"]}
+    assert {"ashp", "pr", "display_changeset", "fbs", "orrt", "si", "counter", "shield"} <= set(fields)
+    assert fields["ashp"]["count"] == 3 and fields["ashp"]["nonzero"] == 1
+    assert "死字段" in fields["ashp"]["name"] and "SkillNumResult.as:163" in fields["ashp"]["text"]
+    # 只说明不改行为：同步层仍按 ashp 写灵盾这一事实要写清楚
+    assert "只标注" in fields["ashp"]["text"]
+    assert fields["pr"]["status"] == "已确认" and fields["si"]["status"] == "推断"
+
+
+def test_a4_unclassified_orrt_value_is_recorded_with_official_semantics():
+    """A4 官方证据：`I:battle/data/RoundResult.as:52-59` —— orrt == 1 或缺失走普通记录，
+    其余任何值都走代表记录；本实现只认 2，所以只把原值写进诊断，不改 kind 判定。
+    """
+    from aoqi_sim.replay import protocol_diagnostics
+    record = rec(1, (0, 1), 101, [((1, 2), 500, 999500)])
+    record["kind"] = "unclassified"
+    record["raw"]["orrt"] = 3
+    diagnostics = protocol_diagnostics(battle([record]))
+    assert diagnostics["counts"]["records_unclassified"] == 1
+    assert diagnostics["records"][0]["orrt_raw"] == 3
+    orrt_note = [item for item in diagnostics["protocol_fields"] if item["key"] == "orrt"][0]
+    assert "其余任何值都走代表记录" in orrt_note["text"] and "unclassified 记录 1 条" in orrt_note["text"]
+    # 普通技能记录不带 orrt_raw（避免每行都塞一个无用字段）
+    assert protocol_diagnostics(battle(good_records()))["records"][0]["orrt_raw"] is None
+
+
+def test_a5_fbs_absence_means_extra_action_and_presence_is_recorded():
+    """A5 官方证据：`I:battle/data/RoundResult.as:44,120-123` —— 默认 `_bIsFromNormalQueue = false`，
+    只有 `hasOwnProperty("fbs")` 时才覆盖 → 不写 fbs 就是额外出手（判定方向已正确，这里只显式化）。
+    """
+    from aoqi_sim.replay import protocol_diagnostics
+    explicit = rec(1, (0, 1), 101, [((1, 2), 500, 999500)], regular=True)
+    explicit["raw"]["fbs"] = True
+    implicit = rec(2, (1, 2), 102, [((0, 1), 500, 999500)], regular=False)
+    implicit["raw"].pop("fbs", None)                  # 官方写法：干脆不写 fbs
+    battles = battle([explicit, implicit])
+
+    diagnostics = protocol_diagnostics(battles)
+    first, second = diagnostics["records"]
+    assert first["regular"] is True and first["fbs_present"] is True and first["fbs_raw"] is True
+    assert second["regular"] is False and second["fbs_present"] is False and second["fbs_raw"] is None
+    # 判定不变：regular 仍等价于「fbs is True」，fbs_present / fbs_raw 只进诊断
+    assert first["regular"] is (first["fbs_raw"] is True)
+    assert second["regular"] is (second["fbs_raw"] is True)
+    # 非布尔 fbs：判定仍按 is True 走「额外出手」，原值照录
+    odd = rec(3, (0, 1), 101, [((1, 2), 500, 999500)], regular=False)
+    odd["raw"]["fbs"] = 1
+    odd_entry = protocol_diagnostics(battle([odd]))["records"][0]
+    assert odd_entry["fbs_present"] is True and odd_entry["fbs_raw"] == 1
+    assert odd_entry["regular"] is False
+
+
+def test_a5_fbs_fields_prefer_the_mapped_values_over_raw():
+    """审查补测：检查结果里已经带 `fbs_present`/`fbs_raw` 时，直接用映射层的值。
+
+    映射层（`aoqi_client/battle_report.py`）已经把「有没有写」算好了；重放只读它，不再按 raw 重算，
+    否则映射层将来把判定换掉时两边会打架。raw 与映射值不一致时以映射值为准（诊断只做观察）。
+    """
+    from aoqi_sim.replay import _fbs_fields, protocol_diagnostics
+    record = rec(1, (0, 1), 101, [((1, 2), 500, 999500)], regular=False)
+    record["raw"]["fbs"] = True                     # raw 说「写了 true」
+    record["fbs_present"] = True                    # 映射层说「写了 false」——以它为准
+    record["fbs_raw"] = False
+    assert _fbs_fields(record, record["raw"]) == (True, False)
+    entry = protocol_diagnostics(battle([record]))["records"][0]
+    assert entry["fbs_present"] is True and entry["fbs_raw"] is False
+    assert entry["regular"] is False                # regular 仍是映射层的 from_normal_queue
+
+    # 代表记录（带 kind 但非 skill）不落这两个字段，即使 raw 里意外出现 fbs
+    representer = {"index": 2, "path": "$/fr/0/rl/2", "kind": "representer_event",
+                   "source": {"team_id": 0}, "targets": [], "raw": {"fbs": True}}
+    present, raw_value = _fbs_fields(representer, representer["raw"])
+    assert present is None and raw_value is None
 

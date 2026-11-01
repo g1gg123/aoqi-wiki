@@ -432,6 +432,7 @@ async function main() {
         counts: { isse: { true: 9, false: 0, unobserved: 0 }, ishit: { true: 9, false: 0, unobserved: 0 }, isIm: { true: 0, false: 9, unobserved: 0 } },
         majority: { isse: true, ishit: true, isIm: false },
         outliers: [], outliers_more: 0,
+        representer_total: 0,
       },
       display_buffs: [], identity_changes: []
     };
@@ -446,7 +447,22 @@ async function main() {
     check("截图#1 批次 1 召唤登场翻译", textContent.includes("批次 1 · 结算后") && textContent.includes("「终湮魔誓·路因加德」召唤登场（变化记录 t=3）"));
     check("截图#1 批次 2 特效状态翻译", textContent.includes("批次 2 · 结算后") && textContent.includes("出现状态「召唤通用显示buff（动画是空白帧）」") && textContent.includes("〔特效〕"));
     check("截图#1 批次 3 玩家层清除翻译", textContent.includes("批次 3 · 结算后") && textContent.includes("队伍 1 玩家层 清除状态「通用-回合开始前召唤契约兽」"));
-    check("判定维度汇总文字", textContent.includes("作用对象 9 位：受击 9/9，命中 9/9，免疫 0/9"));
+    check("判定维度汇总文字", textContent.includes("作用对象 9 位（精灵）：受击 9/9，命中 9/9，免疫 0/9")
+      && !textContent.includes("玩家层 0 位"));
+    // 旧 replay.json 没有 representer_total：那时玩家层算进了分母，文案要照实说明
+    const legacyDimRec = diag.normalizeRecord({
+      record: 99, kind: "skill", unit: "0:1", skill_id: 101,
+      dimensions_summary: {
+        total: 2,
+        counts: { isse: { true: 1, false: 0, unobserved: 1 }, ishit: { true: 1, false: 0, unobserved: 1 },
+          isIm: { true: 0, false: 1, unobserved: 1 } },
+        majority: { isse: true, ishit: true, isIm: false }, outliers: [], outliers_more: 0,
+      },
+      display_buffs: [], identity_changes: [],
+    }, {});
+    const legacyDimItem = legacyDimRec.items.find((x) => x.label === "判定维度汇总");
+    check("判定维度汇总：旧产物标出「可能计入分母」",
+      !!legacyDimItem && legacyDimItem.value.includes("旧数据：可能计入分母"));
     // 试用回放：team_sides 把队伍号标成左右阵（交换左右时相反）
     for (const [sides, want, wantUnit] of [
       [{ "0": "左阵", "1": "右阵" }, "右阵（队伍 1）", "右阵「终湮魔誓·路因加德」"],
@@ -1286,6 +1302,10 @@ async function main() {
     extraDetails.dispatchEvent({ type: "toggle" });
     check("诊断折叠：并入的前置代表事件在「完整回合开始前」小节",
       groupBox.textContent.includes("完整回合开始前") && groupBox.textContent.includes("代表事件「召唤契约兽」"));
+    // t8 L2：分组视图的步骤标题也要能看出「额外出手」（record 6 是 fbs 缺省那条，
+    // 组 3 的 steps 只有它）；但 stepTitle 本身仍是规格 4.2 的精确格式（见 1253-1255 行断言）。
+    check("诊断折叠：分组视图的步骤标题标出额外出手",
+      groupBox.textContent.includes("1. 白骑士 普攻(107001)　（额外出手）"));
 
     // 点组标题 → 定位到组最后一条记录；点步骤 → 定位到该步骤
     selected.length = 0;

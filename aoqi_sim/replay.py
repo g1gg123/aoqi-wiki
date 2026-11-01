@@ -236,17 +236,47 @@ def _explain_ses(rec, table):
     return explain_execute_code(raw.get("ses"), table)
 
 
+def _is_player_layer(target):
+    """玩家层目标（`prl[]`）：代表记录的玩家层资源条，不是精灵。
+
+    官方 `I:battle/data/RoundResult.as:76-86`：普通目标的 `trl[]` 与玩家层目标的 `prl[]`
+    是两套数组；玩家层路径里 `isIm/ishit` 不参与表现（`I:battle/data/SkillResult.as:38`）。
+
+    判据只看 `kind == "representer"`：
+    - `kind == "fighter"` 却缺 `fighter_id` 的目标是**残缺的精灵目标**（`battle_report` 已记诊断），
+      不能当玩家层从判定分母里静默剔除，也不能标成玩家层；
+    - 真旧产物（没有 `kind` 字段）才回退旧判据「缺 fighter_id 且带队伍号」。
+    """
+    kind = target.get("kind")
+    if kind == "representer":
+        return True
+    if kind is None:
+        return target.get("fighter_id") is None and target.get("team_id") is not None
+    return False
+
+
+def _target_label(target):
+    """目标显示名：精灵用 uid（`0:1`），玩家层用「队伍 N 玩家层」，不再拼 `0:None`。"""
+    if _is_player_layer(target):
+        return "队伍 %s 玩家层" % target.get("team_id")
+    if target.get("fighter_id") is None:
+        # 残缺的精灵目标：照实写缺 fighter_id，不冒充玩家层，也不拼 0:None
+        return "队伍 %s 目标（缺 fighter_id）" % target.get("team_id")
+    return _uid(target.get("team_id"), target.get("fighter_id"))
+
+
 def _dimensions(rec):
     """isse / ishit / isIm / ses 并列展示：它们是不同维度，不合成「攻击成功/必定失败」。"""
     targets = []
     for target in rec.get("targets") or []:
         raw = target.get("raw") or {}
-        targets.append({"uid": _uid(target.get("team_id"), target.get("fighter_id")),
+        targets.append({"uid": _target_label(target),
                         "role": "目标", "kind": target.get("kind", "fighter"),
                         "isse": raw.get("isse"), "ishit": raw.get("ishit"), "isIm": raw.get("isIm")})
     return {"targets": targets, "ses": rec.get("execute_code"),
             "note": "isse（是否真正受击）、ishit（是否命中）、isIm（是否免疫）、ses（服务器执行返回码）"
                     "是不同维度，不合成「攻击成功/必定失败」的结论"}
+
 
 
 def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
@@ -575,12 +605,11 @@ def _collect_record_changesets(rec):
     # 2. 目标的主体与效果（按目标容器遍历，代表事件目标判定为玩家层）
     for target in rec.get("targets") or []:
         team_id = target.get("team_id")
-        fighter_id = target.get("fighter_id")
-        kind = target.get("kind")
-        if kind == "representer" or (fighter_id is None and team_id is not None):
-            target_subj = "队伍 %s 玩家层" % team_id
-        elif team_id is not None and fighter_id is not None:
-            target_subj = "%s:%s" % (team_id, fighter_id)
+        # 主体名与「判定维度」用同一个函数（t8 M2）：同一目标在两处必须同名，
+        # 否则「kind=fighter 却缺 fighter_id」的目标会在维度里叫「目标（缺 fighter_id）」、
+        # 在批次列表里叫「玩家层」，读诊断的人会以为是两个单位。
+        if _is_player_layer(target) or team_id is not None:
+            target_subj = _target_label(target)
         else:
             target_subj = "目标未确认"
 
@@ -622,9 +651,13 @@ def _collect_record_changesets(rec):
         timing = norm.get("timing") if norm.get("timing") is not None else raw_change.get("o")
         phase = "结算前" if timing == 1 else "结算后" if timing == 2 else "阶段未知"
         c_subj = change.get("subject") or {}
+        # 变化记录的主体 dict 由 `aoqi_client/battle_report.py` 的 `_subject()` 产出，字段只有
+        # role / role_field / team_id / fighter_id / player_id / uid——**没有 kind**。所以这里
+        # 无法区分「玩家层」与「缺 fighter_id 的精灵目标」：按旧启发式（缺 fighter_id 且带队伍号
+        # 就当玩家层）显示。这是有意与目标容器（`targets[]` 带 kind）走不同判据，不是漏读字段。
         if c_subj.get("uid"):
             subj = c_subj["uid"]
-        elif c_subj.get("kind") == "representer" or (c_subj.get("fighter_id") is None and c_subj.get("team_id") is not None):
+        elif c_subj.get("team_id") is not None and c_subj.get("fighter_id") is None:
             subj = "队伍 %s 玩家层" % c_subj["team_id"]
         elif c_subj.get("team_id") is not None and c_subj.get("fighter_id") is not None:
             subj = "%s:%s" % (c_subj["team_id"], c_subj["fighter_id"])
@@ -685,10 +718,18 @@ def _collect_record_changesets(rec):
 
 
 def _dimensions_summary(rec):
-    targets = [t for t in rec.get("targets") or [] if isinstance(t, dict)]
-    total = len(targets)
-    if total == 0:
+    """判定维度汇总：**只统计精灵目标**，玩家层（`prl[]`）单列。
+
+    官方证据（`I:battle/data/RoundResult.as:76-86`）：精灵目标在 `trl[]`、玩家层在 `prl[]`，
+    是两套数组；玩家层没有「命中/受击/免疫」语义（`I:battle/data/SkillResult.as:38` 对
+    `tci == null` 直接写代表角色常量）。把玩家层算进分母会让「受击 1/2」这类假离群出现。
+    """
+    all_targets = [t for t in rec.get("targets") or [] if isinstance(t, dict)]
+    if not all_targets:
         return None
+    targets = [t for t in all_targets if not _is_player_layer(t)]
+    representer_total = len(all_targets) - len(targets)
+    total = len(targets)
     counts = {dim: {True: 0, False: 0, None: 0} for dim in ("isse", "ishit", "isIm")}
     dim_map = {"isse": "effect", "ishit": "hit", "isIm": "immunity"}
     target_entries = []
@@ -700,17 +741,13 @@ def _dimensions_summary(rec):
             val = True if val is True else (False if val is False else None)
             counts[dim][val] += 1
             t_dims[dim] = val
-        uid = (
-            "队伍 %s 玩家层" % t.get("team_id")
-            if (t.get("kind") == "representer" or (t.get("fighter_id") is None and t.get("team_id") is not None))
-            else _uid(t.get("team_id"), t.get("fighter_id"))
-        )
-        t_dims["uid"] = uid
+        t_dims["uid"] = _target_label(t)
         target_entries.append(t_dims)
 
     majority = {}
     for dim in ("isse", "ishit", "isIm"):
-        majority[dim] = max([True, False, None], key=lambda v: counts[dim][v])
+        # 没有精灵目标时不给「多数派」结论（三项计数都是 0，取任何一个都是臆断）
+        majority[dim] = max([True, False, None], key=lambda v: counts[dim][v]) if total else None
 
     outliers = []
     for entry in target_entries:
@@ -731,7 +768,93 @@ def _dimensions_summary(rec):
         "majority": majority,
         "outliers": outliers[:5],
         "outliers_more": max(0, len(outliers) - 5),
+        # 玩家层单列：它不参与受击/命中/免疫判定，只报条数（旧 replay.json 没有这个键）
+        "representer_total": representer_total,
+        "note": "判定维度只统计精灵目标（trl[]）；玩家层（prl[]）是另一套数组，没有受击/命中/免疫语义，"
+                "单列条数、不计入分母（官方 RoundResult.as:76-86 / SkillResult.as:38）",
     }
+
+
+
+def _fbs_fields(rec, raw):
+    """`fbs`（常规队列开启）的显式标记 → (fbs_present, fbs_raw)；代表记录两项为 None。
+
+    官方 `I:battle/data/RoundResult.as:44` 默认 `_bIsFromNormalQueue = false`，`:120-123`
+    只有 `hasOwnProperty("fbs")` 时才覆盖 → **缺省（不写）= 额外出手**。这里只把「有没有写」
+    显式记下来供诊断核对，判定仍只用 `regular`（= `fbs is True`）。
+    """
+    if rec.get("kind") != "skill":
+        return None, None
+    present = rec.get("fbs_present")
+    if present is None:
+        present = "fbs" in raw
+    return bool(present), rec.get("fbs_raw", raw.get("fbs"))
+
+
+def _ashp_counts(actions):
+    """统计 `ashp` 的出现次数与非 0 次数 → (present, nonzero)。
+
+    `ashp` 是客户端从不读取的死字段（`I:battle/data/SkillNumResult.as:163` 只赋值、没有 getter），
+    不是灵盾余额；真实战报里 26996 项全为 0。重放的同步层仍拿它写灵盾（本次只标注、不改行为）。
+    """
+    present = nonzero = 0
+    for rec in actions:
+        if not isinstance(rec, dict):
+            continue
+        raw = rec.get("raw") if isinstance(rec.get("raw"), dict) else {}
+        numbers = [raw.get("cn") if isinstance(raw.get("cn"), dict) else {}]
+        for target in rec.get("targets") or []:
+            if isinstance(target, dict):
+                numbers.append((target.get("raw") or {}).get("tn") or {})
+        for entry in numbers:
+            if not isinstance(entry, dict) or "ashp" not in entry:
+                continue
+            present += 1
+            value = _num(entry.get("ashp"))
+            if value not in (None, 0):
+                nonzero += 1
+    return present, nonzero
+
+
+def _protocol_fields(ashp_present, ashp_nonzero, unclassified):
+    """协议字段口径块（A4）：把「死字段 / 同名不同义 / 缺段 / 缺省方向」写进产物而不只写在文档里。
+
+    每条给 `status`（已确认 / 推断）方便前端分组；只有 ashp 一条带本场计数。
+    """
+    return [
+        {"key": "ashp", "name": "灵盾终值（死字段）", "status": "已确认",
+         "count": ashp_present, "nonzero": ashp_nonzero,
+         "text": "客户端把 ashp 存进 SkillNumResult._nFinalSp，但全库没有 finalSp 读取点"
+                 "（I:battle/data/SkillNumResult.as:163 赋值、:618 只有 finalHp/finalPower），"
+                 "协议里也没有灵盾终值字段。重放同步层仍用它写灵盾（只标注、本次不改行为）："
+                 "本场 ashp 共 %d 项、非 0 共 %d 项" % (ashp_present, ashp_nonzero)},
+        {"key": "pr", "name": "pr 同名不同义", "status": "已确认",
+         "text": "fr[].pr 是换位结果对象（I:battle/data/BattleUnit.as:36），rl[].pr 是该方累计完整回合号"
+                 "（I:battle/data/RoundResult.as:88,118）。本仓库只读 rl[].pr，并在 player_round_source 写明路径"},
+        {"key": "display_changeset", "name": "显示串第 3 段是变化批次号", "status": "已确认",
+         "text": "bd_bfs/ad_bfs 形如「显示类型_buffId_批次号」，客户端 sort(Array.NUMERIC) 后按数值升序逐批播放，"
+                 "结算前/结算后各自独立；tn.rl[].changeset 参与同一批次划分。缺第 3 段时客户端会多出一个 0 号批次"
+                 "（int(undefined)=0，推断），本仓库已容错成 changeset=None 并记 changeset_note"},
+        {"key": "fbs", "name": "fbs 缺省 = 额外出手", "status": "已确认",
+         "text": "官方默认 _bIsFromNormalQueue=false，只有 hasOwnProperty(\"fbs\") 才覆盖"
+                 "（I:battle/data/RoundResult.as:44,120-123）→ 不写 fbs 就是额外出手；"
+                 "本实现的 from_normal_queue 判定方向与之一致，诊断里另有 fbs_present 供核对"},
+        {"key": "orrt", "name": "orrt 非 1 即代表记录", "status": "已确认",
+         "text": "官方 orrt == 1 或缺失走普通记录，其余任何值都走代表记录（I:battle/data/RoundResult.as:52-59）；"
+                 "本实现只认 2，其他值落进 unclassified 且只做同步。真实战报只出现过 1/2/缺失，当前无差异；"
+                 "本场 unclassified 记录 %d 条" % unclassified},
+        {"key": "si", "name": "si 是服务端原始技能号", "status": "推断",
+         "text": "客户端会先按 ComboBuffsConfigXML 的「技能号→buff 列表→变体技能号」改写，再按 hasLastEffect "
+                 "换成末段技能（B:battle/fighter/BattleFighter.as:119-127,146-149），所以战报 si 不一定等于界面显示的技能；"
+                 "本仓库不解析该表，技能名一律按原始 si 显示"},
+        {"key": "counter", "name": "反击是客户端现场合成的出手", "status": "已确认",
+         "text": "服务端只给目标 tn 的 issb 与 sb_hps/sb_shps/sb_vgs；客户端仅在近身攻击链、生效目标恰好 1 个时，"
+                 "用被攻击者当前普攻现造一条 RoundResult 播放（B:battle/command/attack/close/CounterCommand.as:41-60）。"
+                 "引擎没有反击机制，诊断只标〔反击〕，不预测数值"},
+        {"key": "shield", "name": "协议没有灵盾终值", "status": "已确认",
+         "text": "灵盾只在开战读一次（I:battle/data/FighterInfo.as:116-119），之后只由 bb_shps/ab_shps/att_shps/sb_shps 变化；"
+                 "因此诊断只显示灵盾的获得与吸收，不显示余额"},
+    ]
 
 
 def _has_new_mapping(actions):
@@ -783,10 +906,15 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
             by_record.setdefault(event.get("record"), []).append(dict(event))
     counts = {"records": 0, "records_with_diagnostics": 0, "ses_present": 0, "ses_known": 0,
               "ses_unknown": 0, "ses_illegal": 0, "ses_missing_table": 0,
-              "display_buff_items": 0, "identity_changes": 0, "identity_unknown_units": 0}
+              "display_buff_items": 0, "identity_changes": 0, "identity_unknown_units": 0,
+              # A4：死字段计数（ashp）与未识别的 orrt 取值条数
+              "ashp_present": 0, "ashp_nonzero": 0, "records_unclassified": 0}
     psychics = psychic_events(battle)
     records = []
-    for rec in _diagnostic_actions(battle, table):
+    actions = _diagnostic_actions(battle, table)
+    ashp_present, ashp_nonzero = _ashp_counts(actions)
+    counts["ashp_present"], counts["ashp_nonzero"] = ashp_present, ashp_nonzero
+    for rec in actions:
         if not isinstance(rec, dict):
             continue
         raw = rec.get("raw") if isinstance(rec.get("raw"), dict) else {}
@@ -808,6 +936,11 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
         else:
             locate_hint = None
         attack = _record_attack(rec)
+        # A5：`fbs` 只有「常规队列开启」为真时才由服务端写出，缺省 = 额外出手
+        # （官方 `I:battle/data/RoundResult.as:44,120-123`：默认 false，`hasOwnProperty("fbs")` 才覆盖）。
+        # 旧检查结果没有 fbs_present 字段时按原始记录现算，判定仍只用 `regular`（= fbs is True）。
+        fbs_present, fbs_raw = _fbs_fields(rec, raw)
+        orrt_raw = raw.get("orrt") if rec.get("kind") == "unclassified" else None
         entry = {"record": rec.get("index"), "path": rec.get("path"), "kind": rec.get("kind"),
                  "unit": unit, "team": team_id,
                  "execute_buffer_id": rec.get("execute_buffer_id") or raw.get("epbi"),
@@ -816,6 +949,10 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
                  "round": rec.get("reported_round_number"),
                  "player_round": rec.get("reported_player_round_number"),
                  "regular": rec.get("from_normal_queue"),
+                 # fbs 官方标记显式化：缺省即额外出手（只作可核对字段，不改 regular 判定）
+                 "fbs_present": fbs_present, "fbs_raw": fbs_raw,
+                 # 未识别 orrt：官方语义是「非 1 即代表记录」，本实现只认 2（只写诊断，不改 kind）
+                 "orrt_raw": orrt_raw,
                  # ses 解释：原码仍在 execute_code 与 raw 里；缺表/未登记/非法都照实写，不猜含义
                  "skill_execute": explained, "display_buffs": display,
                  "changesets": changesets, "unbatched": unbatched, "changeset_notes": cs_notes,
@@ -842,6 +979,8 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
         counts["display_buff_items"] += sum(len(group["items"]) for group in display)
         counts["identity_changes"] += len(identities)
         counts["identity_unknown_units"] += len([e for e in identities if not e.get("unit")])
+        if rec.get("kind") == "unclassified":
+            counts["records_unclassified"] += 1
         records.append(entry)
 
     # 跨记录比较 t=4 资源条上限截断标记 capped
@@ -884,6 +1023,9 @@ def protocol_diagnostics(battle, table=None, observation_events=None):
             "prediction_supported": False,
             "observation_label": "战报观察，不计入预测一致率",
             "skill_execute_source": source_note,
+            # A4：协议字段口径块（死字段 / 同名不同义 / 缺段 / 缺省方向），零行为改动
+            "protocol_fields": _protocol_fields(counts["ashp_present"], counts["ashp_nonzero"],
+                                               counts["records_unclassified"]),
             "note": "结构化协议诊断：ses 解释、状态显示串、身份变化 before/after；与引擎预测分开，"
                     "不写入 log、不进棋盘，也不计入任何一致率",
             "dimensions_note": "isse（真正受击）、ishit（命中）、isIm（免疫）、ses（执行返回码）"
@@ -967,6 +1109,41 @@ def _sp_first(team_speeds):
     if len(total) != 2 or len(set(total.values())) != 2:
         return None
     return max(total, key=total.get)
+
+
+SP_OBSERVATION_NOTE = ("玩家层速度 sp（官方 `I:battle/data/PlayerInfo.as:31-33,59-68` 的 playerSpeed）"
+                       "与战报首手方高度相关，但 battle SWF 里没有任何 sp 使用点："
+                       "「sp 高的一方先手」属推断（U13），只作观察，不参与先手判定（一致率不变）")
+
+
+def _sp_observation(team_speeds):
+    """玩家层速度 sp 的观察结果（不是判定）：按队求和给出顶队、平手与缺值。
+
+    与 `_sp_first` 的差别：这里**不管**有没有结论都把明细留下来（平手、缺面板都照实写），
+    供诊断与页面显示；判定仍由引擎队列给出（`first_side`），一行都不改。
+    """
+    items, totals, missing = [], {}, []
+    for s in team_speeds or []:
+        if not isinstance(s, dict):
+            continue
+        team, sp = s.get("team_id"), s.get("sp")
+        ok = isinstance(sp, (int, float)) and not isinstance(sp, bool)
+        items.append({"team_id": team, "sp": sp if ok else None})
+        if team not in (0, 1):
+            continue
+        if ok:
+            totals[team] = totals.get(team, 0) + sp
+        elif team not in missing:
+            missing.append(team)
+    top, tie = None, False
+    if len(totals) == 2:
+        if totals[0] == totals[1]:
+            tie = True
+        else:
+            top = max(totals, key=totals.get)
+    return {"sp": items, "totals": {str(k): v for k, v in totals.items()},
+            "top": top, "tie": tie, "missing": sorted(missing), "note": SP_OBSERVATION_NOTE}
+
 
 
 def _psychic_buffer_ids(battle):
@@ -1197,6 +1374,10 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
     current_round, turns, prev_side, window = None, {}, None, None
     last_skill = [None, None, None]              # 上一条技能记录的 (阵营, 出手者, 大回合)
     preempt_round = set()                        # 本大回合开始时有[抢占先机]的单位（立即回合）
+    # 先手方的观察字段（不是判定）：玩家层速度 sp。官方 battle SWF 里没有 sp 使用点，
+    # 「sp 高者先手」是推断（U13），所以只记录、不参与 first_side 的 checked/matched。
+    sp_observation = _sp_observation(battle.get("team_speeds"))
+    first_side_rounds = []
     seeded_teams = set()
     for team_id, values in psychic_buffers.items():
         cp = _num(values.get("cp"))
@@ -1296,6 +1477,14 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 eng.queue.restore(actual, None)
             missing = [u.uid for u in eng.units.values()
                        if u.alive and u.spec["relation"] is None and u.speed is None]
+            # 先手观察（A3）：每个大回合的首条技能记录都记一条，不判定、不算一致率
+            first_side_rounds.append({"round": rnd, "record": rec.get("index"),
+                                      "report_team": team, "engine_team": first,
+                                      "sp_top": sp_observation["top"], "sp_tie": sp_observation["tie"],
+                                      "preempt": actor in preempt,
+                                      "consistent": (None if (sp_observation["top"] is None
+                                                              or actor in preempt)
+                                                     else sp_observation["top"] == team)})
             if missing:
                 checks["first_side"].skip("有主体单位缺少速度面板")
                 diagnostics.append("第 %s 大回合先手：按战报 sp 判断为阵营 %s，实际为阵营 %d"
@@ -1304,7 +1493,8 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 checks["first_side"].skip("大回合首条记录是[抢占先机]额外回合，先手方以常规队列为准")
             else:
                 checks["first_side"].check(first == team, ctx, team, first,
-                                           sp_prediction=_sp_first(battle.get("team_speeds")))
+                                           sp_prediction=_sp_first(battle.get("team_speeds")),
+                                           sp_top=sp_observation["top"], sp_tie=sp_observation["tie"])
             eng.queue.last_side = team
             turns[team], prev_side = turn, team
             if isinstance(turn, int):
@@ -1648,6 +1838,12 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
     _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],
                                actions, psychic_buffers, len(eng.log))
     tag_log(None)                                # 收尾阶段（暂存的通灵、最后一条记录的回合末）仍记在最后一条记录上
+    # 先手方观察（A3）：sp 明细 + 每个大回合的对照，只作观察字段（不是 check，不改一致率）
+    compared = [item for item in first_side_rounds if item["consistent"] is not None]
+    first_side_observations = dict(sp_observation,
+                                   rounds=first_side_rounds,
+                                   comparable=len(compared),
+                                   consistent=len([item for item in compared if item["consistent"]]))
     return {"status": "诊断（对照模式）", "battle_id": battle.get("battle_id"),
             "checks": [checks[k].result() for k, _ in CHECKS],
             "damage_samples": damage_samples,
@@ -1661,7 +1857,9 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                                if e is not None and e.get("unit") is not None],
             "unexplained_queue_changes": unexplained[:MAX_DIFFS], "unexplained_count": len(unexplained),
             "diagnostics": diagnostics, "unsupported_count": len(eng.unsupported_list),
-            "team_speeds": battle.get("team_speeds"), "log": eng.log}
+            "team_speeds": battle.get("team_speeds"),
+            # 先手方的观察字段（不是 check）：玩家层 sp 明细与逐大回合对照，语义待证（U13）
+            "first_side_observations": first_side_observations, "log": eng.log}
 
 
 def _rate(c):
@@ -1691,6 +1889,26 @@ def _identity_block_text(block):
              for key in ("race_id", "face_id", "normal_skill_id", "effective_super_skill_id",
                          "race_type_ids", "trans_from_race_id") if key in block]
     return "，".join(parts) or "—"
+
+
+def _first_side_observation_text(lines, observation):
+    """先手方观察（A3）：sp 明细 + 逐大回合对照；一句话写明「属推断、不改判定」。"""
+    if not isinstance(observation, dict):
+        return
+    totals = observation.get("totals") or {}
+    if not totals:
+        return
+    total_text = "、".join("队伍 %s sp %s" % (team, totals[team]) for team in sorted(totals, key=str))
+    if observation.get("tie"):
+        head = "sp 平手（%s）" % total_text
+    elif observation.get("top") is None:
+        head = "sp 缺值，不给顶队（%s）" % total_text
+    else:
+        head = "sp 顶队 队伍 %s（%s）" % (observation["top"], total_text)
+    compared = observation.get("comparable") or 0
+    consistent = observation.get("consistent") or 0
+    lines.append("先手方观察（只是观察，不改判定）：%s；与战报首手方一致 %d/%d；%s"
+                 % (head, consistent, compared, observation.get("note") or SP_OBSERVATION_NOTE))
 
 
 def _protocol_text(lines, protocol, limit=20):
@@ -1731,6 +1949,12 @@ def _protocol_text(lines, protocol, limit=20):
                  "%s" % (counts.get("ses_known", 0), counts.get("ses_unknown", 0),
                          counts.get("ses_illegal", 0), counts.get("display_buff_items", 0),
                          counts.get("identity_changes", 0), protocol.get("dimensions_note", "")))
+    # 字段口径块（A4）：死字段 / 同名不同义 / 缺段 / 缺省方向，只说明不改变行为
+    fields = [item for item in protocol.get("protocol_fields") or [] if isinstance(item, dict)]
+    if fields:
+        lines.append("  字段口径（不改变行为）：")
+        for item in fields:
+            lines.append("    %s（%s）：%s" % (item.get("name"), item.get("status"), item.get("text")))
 
 
 def replay_text(result):
@@ -1756,6 +1980,8 @@ def replay_text(result):
                             entry.get("path"), entry.get("timing_name") or "未确认",
                             "已确认" if entry.get("timing_confirmed") else "未确认",
                             "有" if entry.get("engine_morph") else "无"))
+    # 先手方的观察字段（A3）：玩家层 sp，只作观察；语义待证（U13），不进一致率
+    _first_side_observation_text(lines, result.get("first_side_observations"))
     # 协议诊断（ses 解释、状态显示串、身份变化 before/after）：与预测分开，空时不刷行
     _protocol_text(lines, result.get("protocol_diagnostics") or {})
     for c in result["checks"]:

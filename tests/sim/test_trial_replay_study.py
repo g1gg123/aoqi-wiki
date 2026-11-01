@@ -18,7 +18,7 @@ def ok_battle(bid):
     return battle([fighter(0, 1, 6982, 0), fighter(1, 3, 166645, 4)], battle_id=bid)
 
 
-def fake_replay(inp, b, plugins, handlers=None):
+def fake_replay(inp, b, plugins, handlers=None, skill_execute=None):
     if b["battle_id"] == "boom":
         raise RuntimeError("故意失败")
     return {"battle_id": b["battle_id"],
@@ -28,6 +28,18 @@ def fake_replay(inp, b, plugins, handlers=None):
                                 "actual": 10, "predicted": 10, "skip": None, "critical": False,
                                 "block": False, "notes": [], "components": {"攻防差": 5}}],
             "unexplained_count": 0}
+
+
+def recording_ctx(seen):
+    """把 replay 收到的 skill_execute 记下来（A1：ctx.src 里的 SkillExecuteXML 要传到 replay）。"""
+    c = ctx()
+
+    def spy(inp, b, plugins, handlers=None, skill_execute=None):
+        seen.append(skill_execute)
+        return fake_replay(inp, b, plugins, handlers=handlers)
+
+    c.replay = spy
+    return c
 
 
 def ctx():
@@ -135,3 +147,23 @@ def test_name_rejects_leading_underscore():
     assert NAME_RE.fullmatch("研究-1_a")
     assert not NAME_RE.fullmatch("_staging")
     assert not NAME_RE.fullmatch("a" * 61)
+
+
+def test_study_passes_skill_execute_table_from_src(tmp_path):
+    """A1：官方证据 BattleFighter.as:137-143 用 SkillExecuteXML 的 type 判「技能受限」。
+
+    表已由 sources.py 读成 src["skill_execute"]，此前没往 replay() 传，导致 41 场回归
+    ses_known 全为 0；研究跑批同样要把它带进去。
+    """
+    seen = []
+    table = {"1": {"name": "正常执行示例", "effect_id": 3, "type": 1},
+             "-1": {"name": "技能受限，不能发出", "effect_id": 0, "type": 2}}
+    c = recording_ctx(seen)
+    c.src["skill_execute"] = table
+    trial_replay.run_study(str(tmp_path), "带表", sources("a"), LEFT, RIGHT, False, c)
+    assert seen == [table]
+
+    # ctx.src 没有表（旧资源）时传入 None，replay 照旧只保留原码
+    seen.clear()
+    trial_replay.run_study(str(tmp_path), "无表", sources("b"), LEFT, RIGHT, False, recording_ctx(seen))
+    assert seen == [None]

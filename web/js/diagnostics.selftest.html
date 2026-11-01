@@ -6,7 +6,8 @@
 <script type="module">
 // 浏览器自检（写法与 state.selftest.html 一致）：真实执行 diagnostics.js 与 replay.js 的接线。
 // 打开方式：python web_main.py --root <有 replay.json 的目录>，再访问 http://127.0.0.1:8765/js/diagnostics.selftest.html
-import { buildDiagnostics, locateRecordIndex, renderDiagnostics, text, changesetLines, normalizeRecord } from "./diagnostics.js";
+import { buildDiagnostics, locateRecordIndex, renderDiagnostics, text, changesetLines, normalizeRecord,
+  dimensionsSummaryText, firstSideText, protocolFieldsText, queueText, stepTitle, recordHeadTitle } from "./diagnostics.js";
 import { mountReplay } from "./replay.js";
 import { foldState } from "./state.js";
 
@@ -153,7 +154,7 @@ if (diag2) {
   check("截图#1 批次 1 召唤登场翻译", textContent.indexOf("批次 1 · 结算后") >= 0 && textContent.indexOf("「终湮魔誓·路因加德」召唤登场（变化记录 t=3）") >= 0);
   check("截图#1 批次 2 特效状态翻译", textContent.indexOf("批次 2 · 结算后") >= 0 && textContent.indexOf("出现状态「召唤通用显示buff（动画是空白帧）」") >= 0 && textContent.indexOf("〔特效〕") >= 0);
   check("截图#1 批次 3 玩家层清除翻译", textContent.indexOf("批次 3 · 结算后") >= 0 && textContent.indexOf("队伍 1 玩家层 清除状态「通用-回合开始前召唤契约兽」") >= 0);
-  check("判定维度汇总文字", textContent.indexOf("作用对象 9 位：受击 9/9，命中 9/9，免疫 0/9") >= 0);
+  check("判定维度汇总文字", textContent.indexOf("作用对象 9 位（精灵）：受击 9/9，命中 9/9，免疫 0/9") >= 0);
   check("列表行不含 $/br/ 路径串", testBox.querySelector(".diag-head").textContent.indexOf("$/br/") < 0 && testBox.querySelector(".diag-line").textContent.indexOf("$/br/") < 0);
   check("列表行不含原始三段串 0_200047_3", textContent.indexOf("0_200047_3") < 0);
 
@@ -188,6 +189,101 @@ if (diag2) {
   // 4. 名称表缺失时降级显示「状态 30098」
   const missingCatalogLines = changesetLines(legacyRec, {}, (uid) => uid);
   check("名称表缺失时降级显示状态编号", missingCatalogLines.some((l) => l.text.indexOf("状态 30098") >= 0));
+}
+
+// ---- T3 A2/A3/A4/A5：判定维度口径、先手方观察、字段口径、fbs 显式化 ----
+{
+  // A2：玩家层（prl[]）是另一套数组，不参与受击/命中/免疫判定（RoundResult.as:76-86）
+  const ds = {
+    total: 1,
+    counts: { isse: { true: 1, false: 0, unobserved: 0 }, ishit: { true: 1, false: 0, unobserved: 0 },
+      isIm: { true: 0, false: 1, unobserved: 0 } },
+    majority: { isse: true, ishit: true, isIm: false }, outliers: [], outliers_more: 0,
+    representer_total: 1,
+  };
+  const dimText = dimensionsSummaryText(ds);
+  check("A2 判定维度只算精灵、玩家层单列", dimText.indexOf("作用对象 1 位（精灵）") === 0
+    && dimText.indexOf("玩家层 1 位") > 0 && dimText.indexOf("1/2") < 0);
+  check("A2 旧数据标出「可能计入分母」",
+    dimensionsSummaryText(Object.assign({}, ds, { representer_total: undefined })).indexOf("旧数据") > 0);
+  const repRec = normalizeRecord({
+    record: 1, kind: "skill", unit: "0:1", skill_id: 101, regular: false, fbs_present: false,
+    dimensions: { ses: 1, targets: [{ uid: "队伍 0 玩家层", isse: null }] },
+    dimensions_summary: ds, display_buffs: [], identity_changes: [],
+  }, {});
+  check("A2 不再出现 0:None", repRec.items.find((x) => x.label === "判定维度汇总").value.indexOf("0:None") < 0);
+
+  // A3：先手方观察（sp）只作观察，语义待证（U13）
+  const obs = { sp: [{ team_id: 0, sp: 1595 }, { team_id: 1, sp: 226 }], totals: { "0": 1595, "1": 226 },
+    top: 0, tie: false, missing: [], comparable: 4, consistent: 3 };
+  const spText = firstSideText(obs);
+  check("A3 先手方观察文字", spText.indexOf("sp 顶队 队伍 0") === 0 && spText.indexOf("一致 3/4") > 0
+    && spText.indexOf("U13") > 0);
+  check("A3 没有 sp 数据时不刷行", firstSideText({ totals: {}, missing: [], top: null, tie: false }) === "");
+  const withSp = replayData();
+  withSp.first_side_observations = obs;
+  const spBox = document.createElement("div");
+  renderDiagnostics(spBox, buildDiagnostics(withSp), {});
+  check("A3 页面出现先手方观察行", spBox.textContent.indexOf("先手方观察：") >= 0
+    && spBox.textContent.indexOf("不改先手判定") >= 0);
+
+  // A4：协议字段口径块
+  const withFields = replayData();
+  withFields.protocol_diagnostics.protocol_fields = [
+    { key: "ashp", name: "灵盾终值（死字段）", status: "已确认", count: 12, nonzero: 0 },
+    { key: "pr", name: "pr 同名不同义", status: "已确认" },
+  ];
+  const fieldsBox = document.createElement("div");
+  renderDiagnostics(fieldsBox, buildDiagnostics(withFields), {});
+  check("A4 页面出现字段口径行", fieldsBox.textContent.indexOf("字段口径（只说明，不改判定）：") >= 0
+    && fieldsBox.textContent.indexOf("灵盾终值（死字段）（已确认）") >= 0
+    && fieldsBox.textContent.indexOf("本场 ashp 12 项、非 0 0 项") >= 0);
+  check("A4 空字段不刷行", protocolFieldsText([]) === "");
+
+  // A5：fbs 缺省 = 额外出手（RoundResult.as:44,120-123）
+  check("A5 缺省 fbs 判为额外出手", queueText({ regular: false, fbsPresent: false }).indexOf("官方 fbs 缺省 = 额外") > 0);
+  check("A5 显式 true 是常规队列", queueText({ regular: true, fbsPresent: true, fbsRaw: true }) === "常规队列（fbs=true）");
+  check("A5 非布尔值照录", queueText({ regular: false, fbsPresent: true, fbsRaw: 1 }) === "额外出手（fbs=1）");
+  // 额外出手标在记录头；步骤小标题的写法是规格 4.2 的精确格式，不插标记
+  check("A5 记录头标出额外出手",
+    recordHeadTitle({ unit: "0:1", skillId: 101, regular: false }, {}, () => "甲").indexOf("（额外出手）") > 0);
+  check("A5 常规出手的记录头不加标记",
+    recordHeadTitle({ unit: "0:1", skillId: 101, regular: true }, {}, () => "甲").indexOf("额外出手") < 0);
+  check("A5 步骤小标题保持规格 4.2 的写法",
+    stepTitle({ unit: "0:1", skillId: 101, regular: false }, 1, {}, () => "甲") === "1. 甲 普攻(101)");
+  const extraRec = normalizeRecord({ record: 9, kind: "skill", unit: "0:1", skill_id: 101, regular: false,
+    fbs_present: false, display_buffs: [], identity_changes: [] }, {});
+  check("A5 字段落到记录上", extraRec.fbsPresent === false && queueText(extraRec).indexOf("缺省") > 0);
+  const orrtRec = normalizeRecord({ record: 10, kind: "unclassified", orrt_raw: 3,
+    display_buffs: [], identity_changes: [] }, {});
+  check("A4 未识别 orrt 带到记录上", orrtRec.orrtRaw === 3);
+}
+
+// ---- T8 L2：分组视图（完整回合）的步骤标题也要能看出「额外出手」 ----
+// stepTitle 本身保持规格 4.2 的精确格式，标记只在 drawList 拼装时追加（diagnostics.js 的调用处）。
+{
+  const groupData = {
+    battle_id: "分组·额外出手", units: [], log: [], checks: [], damage_samples: [],
+    protocol_diagnostics: {
+      prediction_supported: false, observation_label: "战报观察，不计入预测一致率",
+      note: "结构化协议诊断", dimensions_note: "isse、ishit、isIm 是不同维度",
+      counts: { records: 2 }, records: [
+        { record: 1, path: "$/br/fr/0/rl/0", kind: "skill", unit: "0:1", team: 0, skill_id: 101,
+          round: 1, player_round: 1, regular: true, fbs_present: true, fbs_raw: true,
+          attack: { actor: "0:1", targets: [] }, display_buffs: [], identity_changes: [] },
+        { record: 2, path: "$/br/fr/0/rl/1", kind: "skill", unit: "0:1", team: 0, skill_id: 102,
+          round: 1, player_round: 1, regular: false, fbs_present: false,
+          attack: { actor: "0:1", targets: [] }, display_buffs: [], identity_changes: [] },
+      ],
+    },
+  };
+  const groupBox = document.createElement("div");
+  renderDiagnostics(groupBox, buildDiagnostics(groupData), { nameOf: (uid) => uid });
+  const groupText = groupBox.textContent;
+  check("T8 分组视图的步骤标题标出额外出手",
+    groupText.indexOf("2. 0:1 普攻(102)　（额外出手）") >= 0);
+  check("T8 分组视图的常规出手不加标记",
+    groupText.indexOf("1. 0:1 普攻(101)　（额外出手）") < 0 && groupText.indexOf("1. 0:1 普攻(101)") >= 0);
 }
 
 document.getElementById("out").textContent = out.join("\n");

@@ -107,6 +107,74 @@ function dimensionsText(dimensions) {
     (targets.length > 3 ? "　等 " + targets.length + " 个目标" : "") + "；" + (dimensions.note || DIMENSION_NOTE);
 }
 
+// 判定维度汇总：只算精灵目标（官方 trl[]），玩家层（prl[]）单列——两套数组不同语义
+// （I:battle/data/RoundResult.as:76-86 / SkillResult.as:38：玩家层没有受击/命中/免疫语义）
+export function dimensionsSummaryText(ds) {
+  if (!ds || typeof ds !== "object") return "";
+  const c = ds.counts || {};
+  const total = typeof ds.total === "number" ? ds.total : 0;
+  let dimText = "作用对象 " + total + " 位（精灵）：受击 " + ((c.isse && c.isse.true) || 0) + "/" + total +
+    "，命中 " + ((c.ishit && c.ishit.true) || 0) + "/" + total +
+    "，免疫 " + ((c.isIm && c.isIm.true) || 0) + "/" + total;
+  const repTotal = typeof ds.representer_total === "number" ? ds.representer_total : null;
+  if (repTotal === null) {
+    // 旧 replay.json 没有 representer_total：那时玩家层目标算进了分母
+    dimText += "；玩家层未单列（旧数据：可能计入分母）";
+  } else if (repTotal > 0) {
+    dimText += "；玩家层 " + repTotal + " 位（另一套数组，不计入受击/命中/免疫）";
+  }
+  return dimText;
+}
+
+// 出手队列性质：fbs 缺省 = 额外出手（官方 RoundResult.as:44,120-123：默认 false，写了才覆盖）
+export function queueText(rec) {
+  if (!rec || (rec.regular !== true && rec.regular !== false)) {
+    return "未记录队列性质（代表事件或旧数据）";
+  }
+  if (rec.regular === true) return "常规队列（fbs=true）";
+  if (rec.fbsPresent === true) return "额外出手（fbs=" + text(rec.fbsRaw) + "）";
+  if (rec.fbsPresent === false) return "额外出手（官方 fbs 缺省 = 额外）";
+  return "额外出手（fbs 标记未记录）";
+}
+
+// 先手方观察（A3）：sp 只是观察字段，不是判定——语义待证（U13）
+export function firstSideText(obs) {
+  if (!obs || typeof obs !== "object") return "";
+  const totals = obs.totals && typeof obs.totals === "object" ? obs.totals : {};
+  const keys = Object.keys(totals).sort();
+  const missing = Array.isArray(obs.missing) ? obs.missing : [];
+  const comparable = typeof obs.comparable === "number" ? obs.comparable : 0;
+  // 完全没有可观察的数据（旧战报、没有玩家层 sp）时不刷行
+  if (!keys.length && !missing.length && !comparable) return "";
+  const totalText = keys.map((k) => "队伍 " + k + " sp " + text(totals[k]))
+    .concat(missing.map((t) => "队伍 " + t + " sp 缺值")).join("、");
+  let head;
+  if (obs.tie) {
+    head = "sp 平手";
+  } else if (obs.top === null || obs.top === undefined) {
+    head = (keys.length || missing.length) ? "sp 缺值，不给顶队" : "战报没有玩家层 sp";
+  } else {
+    head = "sp 顶队 队伍 " + obs.top;
+  }
+  const parts = [head + (totalText ? "（" + totalText + "）" : "")];
+  if (typeof obs.comparable === "number") {
+    parts.push("与战报首手方一致 " + text(obs.consistent) + "/" + obs.comparable + " 个大回合");
+  }
+  parts.push("sp 与先手高度相关、语义待证（U13）：只作观察，不改先手判定");
+  return parts.join("；");
+}
+
+// 协议字段口径块（A4）：只说明不改变行为，把死字段/同名不同义/缺省方向写进产物
+export function protocolFieldsText(fields) {
+  const list = (Array.isArray(fields) ? fields : []).filter((f) => f && typeof f === "object");
+  if (!list.length) return "";
+  const names = list.map((f) => (f.name || f.key || "字段") + "（" + (f.status || "未标注") + "）");
+  const ashp = list.find((f) => f.key === "ashp");
+  const ashpPart = ashp && typeof ashp.count === "number"
+    ? "；本场 ashp " + ashp.count + " 项、非 0 " + text(ashp.nonzero) + " 项" : "";
+  return names.join("、") + ashpPart;
+}
+
 export function formatBufferName(buffId, names) {
   if (buffId === null || buffId === undefined) return "未知状态";
   const bNames = (names && names.buffer_names) || {};
@@ -648,10 +716,7 @@ export function normalizeRecord(entry, names) {
 
   if (dimensionsSummary) {
     const ds = dimensionsSummary;
-    const c = ds.counts || {};
-    let dimText = "作用对象 " + ds.total + " 位：受击 " + ((c.isse && c.isse.true) || 0) + "/" + ds.total +
-      "，命中 " + ((c.ishit && c.ishit.true) || 0) + "/" + ds.total +
-      "，免疫 " + ((c.isIm && c.isIm.true) || 0) + "/" + ds.total;
+    let dimText = dimensionsSummaryText(ds);
     if (Array.isArray(ds.outliers) && ds.outliers.length > 0) {
       const outStrs = ds.outliers.map((o) => {
         const side = unitSide(o.uid, names);
@@ -691,6 +756,10 @@ export function normalizeRecord(entry, names) {
     round: entry.round === undefined ? null : entry.round,
     playerRound: entry.player_round === undefined ? null : entry.player_round,
     regular: entry.regular === undefined ? null : entry.regular,
+    // A5：fbs 官方标记（缺省 = 额外出手）与未识别 orrt 的原值，只作展示
+    fbsPresent: entry.fbs_present === undefined ? null : entry.fbs_present,
+    fbsRaw: entry.fbs_raw === undefined ? null : entry.fbs_raw,
+    orrtRaw: entry.orrt_raw === undefined ? null : entry.orrt_raw,
     attack,
     locateHint,
     ses, displayBuffs, identityChanges, dimensions, dimensionsSummary, changesets, unbatched,
@@ -716,6 +785,10 @@ export function recordHeadTitle(rec, names, nameOf) {
       const sName = ((names && names.skill_names) || {})[String(rec.skillId)];
       headTitle += sName ? "　技能「" + sName + "」（" + rec.skillId + "）" : "　技能 " + text(rec.skillId);
     }
+    // A5：官方唯一标记就是 fbs，缺省（不写）= 额外出手（RoundResult.as:44,120-123）。
+    // 标在记录头而不是步骤小标题：后者的写法是规格 4.2 明文约定（不带 #N、不写「技能」前缀），
+    // 既有前端自检按精确串断言它，不为了这一条标记去改规格格式。
+    if (rec.regular === false) headTitle += "　（额外出手）";
   }
   return headTitle;
 }
@@ -945,6 +1018,11 @@ export function buildDiagnostics(data) {
     attackNote: (data && data.attack_note) || null,
     dimensionsNote: (source && source.dimensions_note) || DIMENSION_NOTE,
     skillExecuteSource: (source && source.skill_execute_source) || null,
+    // A4：协议字段口径块（死字段 / 同名不同义 / 缺段 / 缺省方向），旧 replay.json 没有这个键
+    protocolFields: (source && Array.isArray(source.protocol_fields)) ? source.protocol_fields : [],
+    // A3：先手方观察（玩家层 sp），不是 check；旧 replay.json 没有这个键
+    firstSideObservation: (data && data.first_side_observations && typeof data.first_side_observations === "object")
+      ? data.first_side_observations : null,
     predictionSupported: false,
   };
 }
@@ -1100,6 +1178,14 @@ export function diagnosticDetail(rec, located, names = null) {
   (rec.identityChanges || []).forEach((event, i) => {
     out["身份变化 " + (i + 1)] = identityText(event, n);
   });
+  if (rec.kind === "skill") {
+    // A5：官方 fbs 标记（缺省 = 额外出手）；判定仍只用 regular
+    out["出手队列"] = queueText(rec);
+  }
+  if (rec.kind === "unclassified" && rec.orrtRaw !== null && rec.orrtRaw !== undefined) {
+    // A4：官方语义「非 1 即代表记录」（RoundResult.as:52-59），本实现只认 2
+    out["未识别的 orrt"] = text(rec.orrtRaw) + "（官方语义：非 1 即代表记录，本实现只认 2，只做观察同步）";
+  }
   if (rec.dimensionsSummary) {
     const item = (rec.items || []).find((x) => x.label === "判定维度汇总");
     out["判定维度汇总"] = item ? item.value : "—";
@@ -1144,6 +1230,16 @@ export function renderDiagnostics(container, built, options) {
   }
   if (built.skillExecuteSource) {
     nodes.push(el("div", { class: "muted" }, "SkillExecuteXML：" + built.skillExecuteSource));
+  }
+  // A3：先手方观察（玩家层 sp）——只作观察，不改先手判定；旧 replay.json 没有该字段时不刷行
+  const firstSide = firstSideText(built.firstSideObservation);
+  if (firstSide) {
+    nodes.push(el("div", { class: "muted" }, "先手方观察：" + firstSide));
+  }
+  // A4：协议字段口径（死字段 / 同名不同义 / 缺段 / 缺省方向），只说明不改变行为
+  const fieldsText = protocolFieldsText(built.protocolFields);
+  if (fieldsText) {
+    nodes.push(el("div", { class: "muted" }, "字段口径（只说明，不改判定）：" + fieldsText));
   }
   if (built.empty) {
     nodes.push(el("div", { class: "muted" }, "本场没有可显示的协议诊断（没有 ses、状态显示串与身份变化）"));
@@ -1487,7 +1583,11 @@ export function renderDiagnostics(container, built, options) {
         }
         const steps = group.steps || [];
         steps.forEach((rec, idx) => {
-          const stepNode = el("div", { class: "diag-subhead diag-step" }, stepTitle(rec, idx + 1, names, nameOf));
+          // 「额外出手」后缀加在**调用处**（t8 L2）：stepTitle 返回的字符串是规格 4.2 的精确格式
+          // （前端自检按精确串断言它），分组视图要的标记只能在拼装这一层追加。
+          const stepText = stepTitle(rec, idx + 1, names, nameOf) +
+            (rec.regular === false ? "　（额外出手）" : "");
+          const stepNode = el("div", { class: "diag-subhead diag-step" }, stepText);
           if (typeof opt.onSelect === "function") {
             stepNode.addEventListener("click", (ev) => {
               if (ev && ev.stopPropagation) ev.stopPropagation();

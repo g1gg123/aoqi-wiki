@@ -438,10 +438,26 @@ def _mapped(raw, path, diagnostics=None, skill_execute=None):
                                     or not isinstance(execute_code, (int, str))):
                 _note(diagnostics, "%s：ses（技能执行返回码）的值 %r 无法保留为整数或字符串"
                       % (ap, execute_code))
+            # `fbs`：官方默认 _bIsFromNormalQueue=false，只有 hasOwnProperty("fbs") 才覆盖
+            # （I:battle/data/RoundResult.as:44,120-123）→ **缺省（不写）= 额外出手**。
+            # 这里把「有没有写」也记下来（fbs_present）供诊断核对；判定仍只看 fbs is True。
+            fbs_present = ("fbs" in action) if kind == "skill" else None
+            fbs_value = action.get("fbs")
+            if kind == "skill" and fbs_present and not isinstance(fbs_value, bool):
+                # 只记诊断不改判定。官方把这个值赋给 Boolean（`_bIsFromNormalQueue = param1.fbs`），
+                # AS3 转换规则：0 / NaN / null / 空串为 false，非 0 数字与非空串为 true。
+                # 因此 0/null/空串 两边都是「额外出手」，而非 0 数字与非空串官方当常规队列、
+                # 本实现（`is True`）当额外出手——口径可能相反，只记录。
+                _note(diagnostics, "%s/fbs（是否常规队列开启）的值 %r 不是布尔：本实现按「额外出手」处理；"
+                                   "官方是赋给 Boolean（AS3：0/NaN/null/空串为 false，非 0 数字与非空串为 true），"
+                                   "所以非 0 数字与非空串在官方那边算常规队列、与本实现相反，只记录不改判定"
+                      % (ap, fbs_value))
             actions.append({
                 "index": len(actions) + 1, "path": ap,
                 "kind": kind,
                 "from_normal_queue": (action.get("fbs") is True) if kind == "skill" else None,
+                "fbs_present": fbs_present,
+                "fbs_raw": fbs_value if kind == "skill" else None,
                 "queue_after": None,
                 "execute_buffer_id": action.get("epbi"),
                 "execute_pet_dragon_ids": action.get("eps"),

@@ -257,6 +257,45 @@ def test_queue_fields_and_team_speeds_are_mapped():
     assert not any(x.startswith("行动队列") for x in battle["limitations"])
 
 
+def test_fbs_presence_is_recorded_because_absence_means_an_extra_action():
+    """A5 官方证据：`I:battle/data/RoundResult.as:44,120-123`。
+
+    客户端默认 `_bIsFromNormalQueue = false`，只有 `hasOwnProperty("fbs")` 时才覆盖 →
+    **缺省（不写 fbs）= 额外出手**。映射层除了 `from_normal_queue`，还要显式记下「有没有写」，
+    否则 `fbs 缺省` 与 `fbs=false` 在产物里无法区分。
+    """
+    battle = inspect_messages([queue_report()])["battles"][0]
+    first, second, rep = battle["actions"]
+    assert first["fbs_present"] is True and first["fbs_raw"] is True
+    assert second["fbs_present"] is False and second["fbs_raw"] is None
+    assert second["from_normal_queue"] is False          # 缺省 → 额外出手（判定方向不变）
+    assert rep["fbs_present"] is None and rep["fbs_raw"] is None   # 代表记录不带 fbs
+
+
+def test_non_boolean_fbs_is_kept_raw_and_noted_in_diagnostics():
+    """A5：非布尔 fbs 只加诊断、不改判定；文案按 AS3 的 Boolean 转换规则如实写。
+
+    官方把它赋给 `Boolean`：0/NaN/null/空串为 false（额外出手，与本实现一致），
+    非 0 数字与非空串为 true（常规队列，与本实现相反）——所以文案必须点名这一点。
+    """
+    raw = queue_report()
+    raw["fr"][0]["rl"][1]["fbs"] = 1
+    battle = inspect_messages([raw])["battles"][0]
+    second = battle["actions"][1]
+    assert second["fbs_present"] is True and second["fbs_raw"] == 1
+    assert second["from_normal_queue"] is False           # 仍按「额外出手」处理
+    note = [line for line in battle["diagnostics"] if "fbs" in line and "不是布尔" in line]
+    assert len(note) == 1
+    text = note[0]
+    # AS3 语义写全：Boolean(0)=false、非 0 数字/非空串=true；两种口径在哪些取值上相反要说明
+    assert "Boolean" in text and "AS3" in text
+    assert "非 0 数字与非空串为 true" in text
+    assert "常规队列" in text and "相反" in text
+    # 原值必须被点名（`%r` 渲染出来是 1）：这条以前写成 `"%r" % 1 in text or " 1 " in text`，
+    # 前半句恒真（子串 "1" 一定在），等于什么都没测。
+    assert "的值 1 不是布尔" in text
+
+
 def test_queue_side_inferred_from_the_other_side_when_one_queue_is_always_empty():
     raw = queue_report()
     battle = inspect_messages([raw])["battles"][0]

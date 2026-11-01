@@ -728,7 +728,10 @@ def run_study(base_dir, name, sources, left, right, swap, ctx, parent=None, now=
 
             replay_fn = getattr(ctx, "replay", None) or replay_mod.replay
             try:
-                res = replay_fn(inp, b, ctx.plugins, handlers=getattr(ctx, "handlers", None))
+                # SkillExecuteXML 小表就在 ctx.src 里（sources.py 读成 src["skill_execute"]）：
+                # 传进去后协议诊断的 ses 才能翻成官方返回码说明；缺表时照旧只保留原码
+                res = replay_fn(inp, b, ctx.plugins, handlers=getattr(ctx, "handlers", None),
+                                skill_execute=(getattr(ctx, "src", None) or {}).get("skill_execute"))
                 res["checks"].append(initial_check(inp, b))
                 res["input"] = "input.json"
                 res["inspection"] = "inspection.json"
