@@ -636,3 +636,195 @@ def test_replay_checks_psychic_soul_deltas_and_clears_on_psychic(gain, matched):
     assert any(e.get("type") == "阵营资源" and e.get("resource") == "通灵之魂"
                and e.get("source") == "通灵消耗" and e.get("before") == 3 + gain and e.get("after") == 0
                for e in out["log"])
+
+
+# ---------------------------------------------------------------------------
+# 目标侧 t=4 扣魂（t19）：战报里「攻击命中 → 扣玩家层通灵之魂」的条目要落到引擎魂条上
+# ---------------------------------------------------------------------------
+
+def _deduction_report(deduction, cp=7, pbid=220481, other_pbid=220482, kind="skill"):
+    """构造一场「技能记录带目标侧扣魂」的最小战报。
+
+    deduction 是 t=4 条目本身（`prob`/`proa`/`vc`/`pbid` 等）；`cp` 是开战魂数（引擎起点）。
+    """
+    skill = rec(1, (0, 1), 101, [((1, 2), 500, 999500)], turn=1)
+    change = {"raw": {"t": 4, "pbid": pbid, "mp": 14, "isse": False, "o": 2, "changeset": 1}}
+    change["raw"].update(deduction)
+    change["subject"] = {"role": "目标", "role_field": "tn", "team_id": 0, "fighter_id": None,
+                         "player_id": None, "uid": None}
+    skill["changes"] = [change]
+    report = battle([skill])
+    report["raw"] = {"or": {"team": [
+        {"id": 0, "players": [{"ppbf": {"pbid": pbid, "mp": 14, "cp": cp}, "cts": []}]},
+        {"id": 1, "players": [{"ppbf": {"pbid": other_pbid, "mp": 12, "cp": 0}, "cts": []}]},
+    ]}}
+    return report
+
+
+def _deduction_events(out):
+    return [e for e in out["log"] if e.get("type") == "阵营资源"
+            and e.get("resource") == "通灵之魂" and e.get("source") == "战报扣魂"]
+
+
+def test_target_side_psychic_deduction_is_applied_to_the_right_team_and_value():
+    """目标侧扣魂（`role=目标`/`role_field=tn`/无 fighter_id/`vc<0`）按 -vc 扣到该队魂条。
+
+    战报：队 0 的魂 `prob=7 → proa=5`（`vc=-2`），cp 播种 7 → 引擎扣 2 后 5；
+    `psychic_soul` 的战报净变化也是 −2，于是这条记录应当**对得上**（t18 例 5 的形态）。
+    """
+    restored = make_input([make_unit(0, 1, 0), make_unit(0, 3, 1), make_unit(1, 2, 0, hp=10 ** 6)])
+    report = _deduction_report({"prob": 7, "proa": 5, "vc": -2})
+
+    out = replay(restored, report, {})
+
+    events = _deduction_events(out)
+    assert len(events) == 1
+    assert events[0]["team"] == 0 and events[0]["before"] == 7 and events[0]["after"] == 5
+    assert out["psychic_deductions"] == [{
+        "record": 1, "team": 0, "amount": 2.0, "explained_by_engine": 0, "applied": 2.0, "before": 7.0,
+        "raw": {"t": 4, "pbid": 220481, "mp": 14, "isse": False, "o": 2, "changeset": 1,
+                "prob": 7, "proa": 5, "vc": -2},
+        "suppressed": False,
+    }]
+    check = by_key(out)["psychic_soul"]
+    assert (check["checked"], check["matched"]) == (1, 1)
+    # 另一队的魂条不受影响
+    assert not [e for e in events if e["team"] == 1]
+
+
+def test_target_side_psychic_deduction_beyond_current_soul_deducts_to_zero_and_notes_it():
+    """扣魂量超过当前魂时按实际可扣量扣到 0，并把差额写进诊断（不静默）。"""
+    restored = make_input([make_unit(0, 1, 0), make_unit(0, 3, 1), make_unit(1, 2, 0, hp=10 ** 6)])
+    report = _deduction_report({"prob": 7, "proa": 4, "vc": -3}, cp=1)   # 只有 1 点魂，却要扣 3
+
+    out = replay(restored, report, {})
+
+    events = _deduction_events(out)
+    assert len(events) == 1 and events[0]["team"] == 0
+    assert (events[0]["before"], events[0]["after"]) == (1, 0)           # 扣到 0，不会扣成负数
+    applied = out["psychic_deductions"][0]
+    assert applied["amount"] == 3.0 and applied["applied"] == 1.0
+    notes = [line for line in out["diagnostics"] if "战报要扣阵营 0 通灵之魂" in line]
+    # 数字用 %g（不要 1.0），并点明「可能是增益还没建模全」（t22 A4）
+    assert len(notes) == 1 and "引擎只有 1，按 1 扣" in notes[0]
+    assert "增益还没建模全" in notes[0] and "1.0" not in notes[0].split("原始条目")[0]
+
+
+def test_non_target_or_foreign_pbid_psychic_changes_are_ignored():
+    """只认「玩家层目标 + 该队通灵 pbid」的扣魂：来源侧、精灵目标、别人的 pbid、代表事件都不动。"""
+    restored = make_input([make_unit(0, 1, 0), make_unit(0, 3, 1), make_unit(1, 2, 0, hp=10 ** 6)])
+    report = _deduction_report({"prob": 7, "proa": 5, "vc": -2})
+    skill = report["actions"][0]
+    base = skill["changes"][0]
+    variants = []
+    # 来源侧（role=来源 / cn）
+    source_side = copy.deepcopy(base)
+    source_side["subject"] = {"role": "来源", "role_field": "cn", "team_id": 0, "fighter_id": 1,
+                              "player_id": None, "uid": "0:1"}
+    variants.append(source_side)
+    # 精灵层目标（fighter_id 不是 None）
+    fighter_target = copy.deepcopy(base)
+    fighter_target["subject"] = {"role": "目标", "role_field": "tn", "team_id": 1, "fighter_id": 2,
+                                 "player_id": None, "uid": "1:2"}
+    variants.append(fighter_target)
+    # pbid 是另一队的通灵条
+    foreign = copy.deepcopy(base)
+    foreign["raw"]["pbid"] = 220482
+    variants.append(foreign)
+    skill["changes"] = variants
+
+    out = replay(restored, report, {})
+
+    assert _deduction_events(out) == []
+    assert out["psychic_deductions"] == []
+    assert not [line for line in out["diagnostics"] if "战报要扣阵营" in line]
+
+    # 代表事件上的同类条目也不补（通灵触发本来就由 trigger_psychic 消耗全部魂）
+    psychic = {"index": 2, "path": "$/fr/0/rl/2", "kind": "representer_event",
+               "execute_buffer_id": 220481, "source": {"team_id": 0, "fighter_id": 1},
+               "targets": [], "raw": {},
+               "changes": [copy.deepcopy(base)]}
+    report2 = _deduction_report({"prob": 7, "proa": 5, "vc": -2})
+    report2["actions"] = [report2["actions"][0], psychic]
+    report2["actions"][0]["changes"] = []
+    out2 = replay(restored, report2, {})
+    assert out2["psychic_deductions"] == []
+
+
+class _FakeEng(object):
+    """只服务闸门测试的假引擎：灵魂条 + change_resource + 事件日志（形态与真引擎一致）。"""
+
+    def __init__(self, soul, log=None):
+        self.resources = {0: {"通灵之魂": {"value": soul, "max": None}}}
+        self.log = list(log or [])
+        self.calls = []
+
+    def change_resource(self, team, name, delta, source):
+        self.calls.append((team, name, delta, source))
+        r = self.resources[team][name]
+        before = r["value"]
+        r["value"] = max(0, before + delta)
+        self.log.append({"type": "阵营资源", "team": team, "resource": name,
+                         "before": before, "after": r["value"], "source": source})
+
+
+class _RecordingCheck(object):
+    def __init__(self):
+        self.results, self.skips = [], []
+
+    def check(self, ok, ctx, expected, predicted, **extra):
+        self.results.append((ok, expected, predicted))
+
+    def skip(self, reason):
+        self.skips.append(reason)
+
+
+def _guard_case(report_amount, engine_deduction, soul=10):
+    """构造窗口：战报要扣 `report_amount`，引擎自己在同窗口里已经扣了 `engine_deduction`。"""
+    from aoqi_sim.replay import _close_psychic_soul_window
+
+    rec = {"index": 1, "kind": "skill", "changes": [{
+        "raw": {"t": 4, "pbid": 220481, "mp": 14, "isse": False, "o": 2, "changeset": 1,
+                "prob": 10, "proa": 10 - report_amount, "vc": -report_amount},
+        "subject": {"role": "目标", "role_field": "tn", "team_id": 0, "fighter_id": None,
+                    "player_id": None, "uid": None},
+    }]}
+    log = []
+    if engine_deduction:
+        # 引擎自己的那条负向事件（来源名与真实插件一致，不是「战报扣魂」）
+        log = [{"type": "阵营资源", "team": 0, "resource": "通灵之魂",
+                "before": soul, "after": soul - engine_deduction, "source": "插件 精灵:7355:秩序"}]
+        soul -= engine_deduction
+    eng = _FakeEng(soul, log)
+    check = _RecordingCheck()
+    diagnostics, applied = [], []
+    _close_psychic_soul_window(eng, (rec, 0, 0, {"record": 1, "team": 0}), check,
+                               [rec], {0: {"pbid": 220481, "mp": 14}}, len(eng.log),
+                               diagnostics=diagnostics, applied=applied)
+    return eng, check, diagnostics, applied
+
+
+def test_deduction_guard_skips_when_the_engine_already_deducted_the_same_amount():
+    """防重复闸①：引擎已经扣了等额 → 不再补扣（applied=0、explained 抵满），但仍留明细。"""
+    eng, check, diagnostics, applied = _guard_case(report_amount=2, engine_deduction=2)
+
+    assert eng.calls == []                            # 没有第二次扣（没闸时会多扣 2）
+    assert diagnostics == []
+    assert len(applied) == 1
+    assert applied[0]["amount"] == 2.0 and applied[0]["explained_by_engine"] == 2.0
+    assert applied[0]["applied"] == 0 and applied[0]["suppressed"] is True
+    # 引擎自己那条 −2 仍进对账，且与战报净变化 −2 对得上
+    assert check.results == [(True, -2.0, -2.0)]
+
+
+def test_deduction_guard_only_tops_up_the_unexplained_half():
+    """防重复闸②：引擎只抵一半 → 只补差额（amount 4、引擎 −2 → 补 2），对账仍对得上。"""
+    eng, check, diagnostics, applied = _guard_case(report_amount=4, engine_deduction=2)
+
+    assert len(eng.calls) == 1
+    team, name, delta, source = eng.calls[0]
+    assert (team, name, source) == (0, "通灵之魂", "战报扣魂")
+    assert delta == -2                                # 不是 −4（没闸时会多扣一半）
+    assert applied[0]["amount"] == 4.0 and applied[0]["explained_by_engine"] == 2.0
+    assert applied[0]["applied"] == 2.0 and applied[0]["suppressed"] is False
+    assert check.results == [(True, -4.0, -4.0)]

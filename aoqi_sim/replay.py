@@ -1086,21 +1086,77 @@ def _close_shield_window(eng, window, check):
         check.check(exp == got, dict(ctx, unit=uid), exp, got)
 
 
-def _close_psychic_soul_window(eng, window, check, actions, buffers, stop):
-    """逐技能记录对账引擎在记录窗口内发出的通灵之魂资源变化。"""
+def _close_psychic_soul_window(eng, window, check, actions, buffers, stop,
+                               diagnostics=None, applied=None):
+    """逐技能记录对账引擎在记录窗口内发出的通灵之魂资源变化。
+
+    窗口关闭时顺带补「目标侧扣魂」（t19，见 `_psychic_target_deductions`）：战报里
+    「攻击命中 → 扣玩家层通灵之魂」的条目此前完全不进引擎，导致 `psychic_soul` 的
+    「预测 − 战报」正好差一个扣魂量（t18 例 5）。
+
+    **只补引擎自己没解释掉的部分**：同一条记录里引擎的插件早就建模了部分扣魂
+    （`插件 精灵:7355:秩序`、`插件 奇迹:星`、`插件 精灵:7403:奈非利塔`、`插件 子句:7355:ultimate:2` 等，
+    实测 `new-10-07-qiji2` 32 条扣魂记录全部已被引擎扣过）——再扣一次就是重复计数。
+    所以先看窗口内**引擎自己**的负向通灵之魂变化，能抵掉的额度先从报告扣魂里扣掉，
+    剩下的才当「未建模的扣魂」补上；扣不动（魂不够）时按实扣并记诊断。
+    """
     if window is None:
         return
     rec, position, start, ctx = window
+    deductions = {}
+    for team, amount, raw in _psychic_target_deductions(rec, {t: v["pbid"] for t, v in buffers.items()}):
+        deductions.setdefault(team, []).append((amount, raw))
     for team, values in buffers.items():
         predicted = 0
+        explained = 0                                # 引擎自己已经扣掉的量（抵报告扣魂用）
         for event in eng.log[start:stop]:
             if (event.get("type") != "阵营资源" or event.get("resource") != "通灵之魂"
                     or event.get("team") != team or event.get("source") == "通灵消耗"):
                 continue
             before, after = _num(event.get("before")), _num(event.get("after"))
-            if before is not None and after is not None:
-                predicted += after - before
-        if predicted == 0:
+            if before is None or after is None:
+                continue
+            predicted += after - before
+            if after < before and event.get("source") != "战报扣魂":
+                explained += before - after
+        for amount, raw in deductions.get(team, []):
+            take_from_report = min(amount, explained)
+            explained -= take_from_report
+            remaining = amount - take_from_report
+            if remaining <= 0:
+                # 引擎自己已经扣过（等额或更多），不重复扣；但仍留一条明细，
+                # 否则「战报要扣、引擎已扣」的条目在产物里完全看不见（t21 A3）
+                if applied is not None:
+                    applied.append({"record": rec.get("index"), "team": team, "amount": amount,
+                                    "explained_by_engine": take_from_report, "applied": 0,
+                                    "before": None, "raw": raw, "suppressed": True})
+                continue
+            current = _num(((eng.resources.get(team) or {}).get("通灵之魂") or {}).get("value")) or 0
+            if current <= 0:
+                if diagnostics is not None:
+                    # 数字用 %g（不要打出 2.0），并点明常见原因：引擎的增益/消耗模型没建模全（t21 A4）
+                    diagnostics.append("%s：战报要扣阵营 %s 通灵之魂 %g，但引擎当前为 0，这次没有扣"
+                                       "（可能是该队的增益/消耗还没建模全，也可能扣魂发生在别处；原始条目 %r）"
+                                       % ("第 %s 条记录" % rec.get("index"), team, remaining, raw))
+                continue
+            applied_now = min(remaining, current)
+            if applied_now < remaining and diagnostics is not None:
+                diagnostics.append("%s：战报要扣阵营 %s 通灵之魂 %g，引擎只有 %g，按 %g 扣"
+                                   "（差额可能是该队的增益还没建模全；原始条目 %r）"
+                                   % ("第 %s 条记录" % rec.get("index"), team, remaining, current,
+                                      applied_now, raw))
+            before_value = current
+            eng.change_resource(team, "通灵之魂", -applied_now, "战报扣魂")
+            predicted -= applied_now
+            if applied is not None:
+                applied.append({"record": rec.get("index"), "team": team, "amount": amount,
+                                "explained_by_engine": take_from_report,
+                                "applied": applied_now, "before": before_value, "raw": raw,
+                                "suppressed": False})
+        # 本条记录里这一队有战报扣魂时，即使引擎净变化是 0（例如 +2 与 −2 互相抵消、
+        # 或被闸门整条抵掉）也要对账：predicted=0 与 actual=0 同样是一条有效结论，
+        # 不能因为「预测恰好为 0」就把分母丢掉（t21 A1：f21-e13 的 6 条）。
+        if predicted == 0 and not deductions.get(team):
             continue
         actual = _psychic_soul_actual(actions, position, values["pbid"], values.get("mp"))
         if actual is None:
@@ -1187,6 +1243,57 @@ def _psychic_soul_entries(rec, pbid):
     return [(change.get("raw") or {}) for change in rec.get("changes") or []
             if (change.get("raw") or {}).get("t") == 4
             and (change.get("raw") or {}).get("pbid") == pbid]
+
+
+def _psychic_deduction_amount(raw):
+    """一条 t=4 的扣魂量：优先 `vc`（= proa − prob），缺失时用 `prob − proa`；不是负数返回 0。
+
+    官方语义（`I:battle/data/PlayerInfo.as` 的 pbid 资源条 + t18 实测）：`prob` 是扣前值、
+    `proa` 是扣后值、`vc` 是带符号变化，负值 = 魂被扣掉。
+    """
+    vc = _num(raw.get("vc"))
+    if vc is None:
+        prob, proa = _num(raw.get("prob")), _num(raw.get("proa"))
+        if prob is not None and proa is not None:
+            vc = proa - prob
+    if vc is None or vc >= 0:
+        return 0
+    return -vc
+
+
+def _psychic_target_deductions(rec, buffers):
+    """战报里的「目标侧扣魂」：t=4、玩家层目标（`role=目标`/`role_field=tn`/无 fighter_id）、
+    `pbid` 就是该队通灵条、且变化为负 → [(阵营, 扣除量, 原始条目)]。
+
+    这类条目**不是通灵触发**——官方通灵是「扣光全部（`proa==0`）且 `isse` 真」，而它们
+    `isse=false`；`psychic_events()` 的两道过滤（只认代表事件、要求 `epbi` 命中）也从不把它们当触发器。
+    但引擎此前完全不扣魂，于是 `psychic_soul` 的「预测 − 战报」会正好差一个扣魂量
+    （t18 例 5：`new-10-05-nmn-vs-sbn` 第 17/25/60/69 条，差额 2 = 被忽略的 `vc:-2`）。
+    所以只补「扣魂」这一侧，**不动 `_psychic_consumed` 的判据**。
+    """
+    if not isinstance(rec, dict) or rec.get("kind") != "skill":
+        return []
+    # 只有技能记录才有 psychic_soul 的对账窗口（`psychic_soul_window` 在同一条记录上开）。
+    # 代表事件上也有 `vc<0`（95 场实测 413 条，**全部是玩家层目标**），但那 413 条就是
+    # 通灵触发本身——魂已被 `trigger_psychic` 消耗全部，再按「扣魂」补一次会重复计数。
+    out = []
+    for change in rec.get("changes") or []:
+        raw = change.get("raw")
+        if not isinstance(raw, dict) or raw.get("t") != 4:
+            continue
+        subject = change.get("subject") or {}
+        if subject.get("role") != "目标" or subject.get("role_field") != "tn":
+            continue
+        if subject.get("fighter_id") is not None:      # 只认玩家层目标（精灵目标上的 t=4 不存在）
+            continue
+        team = subject.get("team_id")
+        if team not in buffers or raw.get("pbid") != buffers[team]:
+            continue
+        amount = _psychic_deduction_amount(raw)
+        if amount:
+            out.append((team, amount, raw))
+    return out
+
 
 
 def _psychic_soul_actual(actions, position, pbid, mp):
@@ -1349,9 +1456,12 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
     psychics = psychic_events(battle)
     actions = battle.get("actions") or []
     psychic_buffers = _psychic_buffer_values(battle)
+    # 目标侧扣魂的归属判据只需要 pbid（t19）：单独算一份，避免每条记录都从 values 里取
+    psychic_buffer_ids = {team: values["pbid"] for team, values in psychic_buffers.items()}
     psychic_log = []
     pending_psychic_reports = []
     pending_psychic_events = []
+    psychic_deductions = []                      # 战报目标侧扣魂的实际应用明细（t19）
 
     def apply_reported_psychics(side):
         """在通灵管理器回合末预测之后、回合状态递减之前执行战报通灵。"""
@@ -1542,9 +1652,11 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
         _close_shield_window(eng, window, checks["shield"])
         window = None
         # 与灵盾同口径：战报把完整回合结束的变化记在结束该回合的那条记录里，引擎在处理下一条记录时才触发回合末，
-        # 所以上一条记录的窗口在这里（回合末处理之后）关闭，本条窗口从这里开始
+        # 所以上一条记录的窗口在这里（回合末处理之后）关闭，本条窗口从这里开始。
+        # 目标侧扣魂（t19）在窗口关闭时补：那里能看到「引擎自己扣了多少」，只补没被解释掉的差额。
         _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],
-                                   actions, psychic_buffers, len(eng.log))
+                                   actions, psychic_buffers, len(eng.log),
+                                   diagnostics=diagnostics, applied=psychic_deductions)
         psychic_soul_window = (rec, position, len(eng.log), dict(ctx))
         miracle_seg = None
         if last_closed is not None and not (not regular and not extra_turn_first and (
@@ -1849,7 +1961,8 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
     apply_reported_psychics(None)               # 战斗在代表事件后结束、之后没有回合末：收尾时补执行暂存的通灵
     _close_shield_window(eng, window, checks["shield"])
     _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],
-                               actions, psychic_buffers, len(eng.log))
+                               actions, psychic_buffers, len(eng.log),
+                               diagnostics=diagnostics, applied=psychic_deductions)
     tag_log(None)                                # 收尾阶段（暂存的通灵、最后一条记录的回合末）仍记在最后一条记录上
     # 先手方观察（A3）：sp 明细 + 每个大回合的对照，只作观察字段（不是 check，不改一致率）
     compared = [item for item in first_side_rounds if item["consistent"] is not None]
@@ -1868,6 +1981,9 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             "psychic_events": [dict(e, record=r["index"]) for r, e in
                                ((rec, psychics.get(rec.get("index"))) for rec in battle.get("actions") or [])
                                if e is not None and e.get("unit") is not None],
+            # 战报「目标侧扣魂」（t=4、玩家层目标、vc<0）落到引擎魂条的明细（t19）：
+            # amount = 战报给的值、applied = 实际扣掉的（魂不够时小于 amount，另见 diagnostics）
+            "psychic_deductions": psychic_deductions,
             "unexplained_queue_changes": unexplained[:MAX_DIFFS], "unexplained_count": len(unexplained),
             "diagnostics": diagnostics, "unsupported_count": len(eng.unsupported_list),
             "team_speeds": battle.get("team_speeds"),
