@@ -483,7 +483,8 @@ def test_check_initial_hp_all_178_consistent_with_offline_cache():
 # ---- F. 可审计性：让问题不再静默 ----
 
 def test_reversed_psychic_effect_is_parsed():
-    """F4：倒装写法（806254/806248）解析出解除列表、恢复满血与形态/立即出手；死亡时未建模。"""
+    """F4：倒装写法（806254/806248）解析出解除列表、恢复满血、形态/立即出手与两条变身收集规则；
+    死亡时「恢复满血」是否复活仍未建模（2026-11-02 t5 起两条变身收集规则已建模）。"""
     from aoqi_sim.psychic_runtime import psychic_gaps
     for skill_id, text in sorted(texts.REVERSED_PSYCHIC_TEXTS.items()):
         spec, notes = psychic_gaps(text)
@@ -494,9 +495,12 @@ def test_reversed_psychic_effect_is_parsed():
         assert effect["clear"] == ["无法回血", "疗愈衰减"]
         assert effect["clear_tags"] == [["初级", "负面"], ["控制"]]
         assert effect["form"] is True and effect["extra_turn"] is True
+        assert spec["rules"] == [{"type": "首次死亡", "n": 2},
+                                 {"type": "变身后", "n": 3},
+                                 {"type": "变身状态出手受击", "action": 2, "hit": 1}]
         joined = "\n".join(notes)
         assert "恢复满血" in joined and "死亡" in joined          # 死亡时是否复活：未建模
-        assert "变身后" in joined and "变身状态" in joined        # 两条收集规则未建模
+        assert "变身后" not in joined and "变身状态" not in joined  # 两条收集规则已建模
 
 
 def test_reversed_psychic_heals_full_and_clears_tagged_statuses():

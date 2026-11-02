@@ -295,6 +295,38 @@ def test_nephilita_removes_domain_when_below_base_hp_threshold():
     assert not eng.statuses.has("0:1", "虚构神域")
 
 
+def test_nephilita_soul_gain_continues_after_void_spirit_expires():
+    """7403 天命的「己阵完整回合结束后 +1 通灵之魂」不随[虚构灵力]的 3 大回合到期。
+
+    官方分句的条件只有「奈非利塔存活 + 灵盾值与生命值之和 ≥ 基础生命上限 100%」（EntryConfigXML 的
+    [虚构灵力] 词条）；战报 nmn-vs-nvdi 的 +1 整场持续（队 1 57 次、队 0 46 次；旧实现被
+    owner.status 虚构灵力 门控，只发 28 / 32 次）。2026-11-02。
+    """
+    owner = make_unit(0, 1, 0, hp=1000, race_id=7403, tags=["龙尊"], plugins=["精灵:7403:奈非利塔"])
+    eng = _engine([owner, make_unit(0, 2, 1), make_unit(1, 9, 0)],
+                  {"精灵:7403:奈非利塔": SPIRITS["精灵:7403:奈非利塔"]})
+    eng.begin()
+    eng.add_status("0:1", Status("虚构灵力", "测试", duration={"unit": "大回合", "left": 3}), "测试")
+    eng.fire("完整回合结束后", event_team=0)
+    assert eng.resources[0]["通灵之魂"]["value"] == 1
+    eng.remove_status("0:1", "虚构灵力", "测试")
+    eng.fire("完整回合结束后", event_team=0)
+    assert eng.resources[0]["通灵之魂"]["value"] == 2
+    # 敌阵完整回合结束不加己阵的魂
+    eng.fire("完整回合结束后", event_team=1)
+    assert eng.resources[0]["通灵之魂"]["value"] == 2
+
+
+def test_nephilita_soul_gain_requires_dragon_authority():
+    """+1 是 7403 天命的分句：整条天命以「若自身有[龙尊权能]」为前提，没有权能时不该收魂。"""
+    owner = make_unit(0, 1, 0, hp=1000, race_id=7403, plugins=["精灵:7403:奈非利塔"])
+    eng = _engine([owner, make_unit(0, 2, 1), make_unit(1, 9, 0)],
+                  {"精灵:7403:奈非利塔": SPIRITS["精灵:7403:奈非利塔"]})
+    eng.begin()
+    eng.fire("完整回合结束后", event_team=0)
+    assert eng.resources[0].get("通灵之魂", {}).get("value", 0) == 0
+
+
 def test_dragon_tianxing_counts_first_actions_and_clears_round_resource():
     owner = make_unit(0, 1, 0, race_id=7237, tags=["龙尊"], plugins=["精灵:7237:圣裁灵力"])
     ally = make_unit(0, 2, 1, power_max=10)

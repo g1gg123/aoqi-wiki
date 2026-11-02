@@ -145,11 +145,11 @@ def test_wozibuxiu_switches_to_restraining_element_before_ult():
 
 
 def test_nephilita_fictional_soul_condition():
-    me = make_unit(0, 1, 0, hp=1000)
+    """2026-11-02 t5：+1 的门控从[虚构灵力]改成[龙尊权能]（[虚构灵力]只持续 3 大回合，战报的 +1 整场持续）。"""
+    me = make_unit(0, 1, 0, hp=1000, tags=["龙尊"])          # 龙尊标签 → 开战发[龙尊权能]
     plugins = _with(me, "精灵:7403:奈非利塔")
     eng = _engine([me, make_unit(1, 9, 0)], plugins)
     eng.begin()
-    eng.add_status("0:1", Status("虚构灵力", "测试"), "测试")
     before = eng.resources[0].get("通灵之魂", {}).get("value", 0)
     eng.end_turn(0)
     assert eng.resources[0]["通灵之魂"]["value"] == before + 1

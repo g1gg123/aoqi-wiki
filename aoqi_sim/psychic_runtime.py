@@ -25,12 +25,21 @@ from .status import Status
 
 SOURCE = "通灵技"
 IMPLEMENTED = ("首次死亡", "开战", "回合内出手", "敌方无法行动", "伤害累计", "存活属性计数",
-               "出手目标数", "出手次数表", "阵营资源阈值", "神平衡增减伤")
+               "出手目标数", "出手次数表", "阵营资源阈值", "神平衡增减伤",
+               "变身后", "变身状态出手受击")
 # [命运领域·空/诛/降]给通灵师挂的两个控制状态（四只我自不休）：[命运渺远]阻止通灵、[命运骤临]立刻通灵。
 # 两者相抵；[命运渺远]的解除计数存在状态的层数里（N+1 层，持有者所在阵营完整回合开始时递减）。
 MIAOYUAN = "命运渺远"
 ZOULIN = "命运骤临"
 CONTROL_STATUSES = (MIAOYUAN, ZOULIN)
+# 引擎的「变身」状态名（engine.MORPH_STATUS 同一口径）。engine 在模块级导入本模块，这里不反向导入：
+# 806248 的两条收集规则按「变身为某单位」建模（变身后 / 处于变身状态的精灵完整出手、受击）。
+MORPH_STATUS = "变身"
+# 「变身状态」在本仓库的既有口径包含三类：变身（变身为某单位）、变身契约（变身为契约精灵，极 7532）、
+# 龙形态（官方原文写「视为变身」）。依据 plugins.py 的 owner.transformed / owner.morphed 注释与
+# F 系列 S2（2026-10-21，f4-c #8/#18/#30 的战报反例）。806248 的「处于变身状态」用同一口径。
+TRANSFORM_STATUS = "变身契约"
+FORM_STATUS = "龙形态"
 
 
 def install_control(engine, uid, name, source, turns=None):
@@ -165,6 +174,18 @@ def register(api, psychic):
             return
         targets = set(api.current_targets)
         before = action_enemies.pop(actor.uid, set())
+        # 806248「己阵处于变身状态的精灵，完整出手后获得N点」：引擎的「出手结算后」= 一次完整出手结束。
+        # 出手开始时已变身的快照由 engine.action_transformed 提供（同一次出手里刚获得的[变身契约]不算，
+        # 与 plugins 的 owner.transformed 同一口径）；[变身] 状态不在快照里，按实时状态补判。
+        for rule in rules:
+            if rule["type"] == "变身状态出手受击":
+                snapshot = getattr(api._engine, "action_transformed", {}).get(actor.uid)
+                if snapshot is None:
+                    transformed = _is_transformed(api, actor.uid)
+                else:
+                    transformed = bool(snapshot) or api.has_status(actor.uid, MORPH_STATUS)
+                if transformed:
+                    api.change_resource(api.team, "通灵之魂", rule["action"], source)
         if targets:
             for index, rule in enumerate(rules, 1):
                 if rule["type"] == "伤害累计" and rule["side"] == "攻击":
@@ -181,6 +202,12 @@ def register(api, psychic):
     def on_after_hit(api, ctx):
         actor, target = ctx["actor"], ctx["target"]
         hit = ctx.get("event_hit") or {}
+        # 806248「己阵处于变身状态的精灵，受到攻击后获得N点」（受击段口径，与引擎「受击后」一致）
+        for rule in rules:
+            if rule["type"] == "变身状态出手受击":
+                if target is not None and target.team == api.team \
+                        and _is_transformed(api, target.uid):
+                    api.change_resource(api.team, "通灵之魂", rule["hit"], source)
         for index, rule in enumerate(rules, 1):
             if rule["type"] != "伤害累计" or not _hit_matches(rule["event"], hit):
                 continue
@@ -247,8 +274,19 @@ def register(api, psychic):
     def on_status_gain(api, ctx):
         """[命运骤临]：获得时立刻触发通灵（仍有通灵次数时；引擎不设通灵次数上限，视为始终可触发）。
 
-        重放时按战报触发通灵，这里只记录一条事件、不改变触发。"""
-        if ctx.get("event_status") != ZOULIN:
+        重放时按战报触发通灵，这里只记录一条事件、不改变触发。
+        另：806248 的「己阵精灵变身后，获得N点通灵之魂」也挂在这里——引擎的变身状态有三类
+        （见 MORPH_STATUS/TRANSFORM_STATUS/FORM_STATUS），获得其一时就是原文的「变身后」时机。"""
+        status = ctx.get("event_status")
+        if status in (MORPH_STATUS, TRANSFORM_STATUS, FORM_STATUS):
+            target = ctx.get("target")
+            if target is None or target.team != api.team:
+                return
+            for rule in rules:
+                if rule["type"] == "变身后":
+                    api.change_resource(api.team, "通灵之魂", rule["n"], source)
+            return
+        if status != ZOULIN:
             return
         target = ctx.get("target")
         if target is None or target.uid != api.owner_uid:
@@ -376,6 +414,12 @@ def _hit_matches(event, hit):
     if event == "闪避":
         return bool(hit.get("dodged"))
     return False
+
+
+def _is_transformed(api, uid):
+    """单位当前是否处于「变身状态」：变身 / 变身契约 / 龙形态三类，见文件头的常量说明。"""
+    return (api.has_status(uid, MORPH_STATUS) or api.has_status(uid, TRANSFORM_STATUS)
+            or api.has_status(uid, FORM_STATUS))
 
 
 def _matches(unit, flt):

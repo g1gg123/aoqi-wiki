@@ -202,6 +202,66 @@ def test_after_hit_context_contains_all_damage_event_fields():
     assert isinstance(event_hit["restraint"], (int, float))
 
 
+def test_morph_gain_awards_soul_when_ally_transforms():
+    """806248「己阵精灵变身后，获得3点通灵之魂」：变身状态的三类（变身 / 变身契约 / 龙形态）都算。"""
+    engine = battle("己阵精灵变身后，获得3点通灵之魂")
+    engine.begin_morph("0:2", "0:1", "大回合", "测试")
+    assert engine.resources[0]["通灵之魂"]["value"] == 3
+    engine.add_status("0:2", Status("变身契约", "测试"), "测试")
+    engine.add_status("0:2", Status("龙形态", "测试"), "测试")
+    assert engine.resources[0]["通灵之魂"]["value"] == 9
+    # 敌阵变身不给己阵加魂
+    engine.add_status("1:3", Status("变身", "测试"), "测试")
+    assert engine.resources[0]["通灵之魂"]["value"] == 9
+
+
+def test_morph_state_action_and_hit_rules_need_transformed_allies():
+    """806248「己阵处于变身状态的精灵，完整出手后获得2点、受到攻击后获得1点」。"""
+    engine = battle("己阵处于变身状态的精灵，完整出手后获得2点通灵之魂，受到攻击后获得1点通灵之魂")
+    ally, enemy = engine.units["0:2"], engine.units["1:3"]
+    engine.fire("出手结算后", actor=ally)
+    engine.fire("受击后", actor=enemy, target=ally, event_damage=100, event_hit=hit_event(1.0))
+    assert engine.resources[0].get("通灵之魂", {}).get("value", 0) == 0
+    engine.add_status(ally.uid, Status("变身", "测试"), "测试")
+    engine.fire("出手结算后", actor=ally)
+    assert engine.resources[0]["通灵之魂"]["value"] == 2
+    engine.fire("受击后", actor=enemy, target=ally, event_damage=100, event_hit=hit_event(1.0))
+    assert engine.resources[0]["通灵之魂"]["value"] == 3
+    # [变身契约]（极 7532 变身为契约精灵）与[龙形态]同样算「变身状态」（F 系列 S2 / 官方「视为变身」）
+    engine.remove_status(ally.uid, "变身", "测试")
+    engine.add_status(ally.uid, Status("变身契约", "测试"), "测试")
+    engine.fire("出手结算后", actor=ally)
+    assert engine.resources[0]["通灵之魂"]["value"] == 5
+    engine.add_status(ally.uid, Status("龙形态", "测试"), "测试")
+    engine.fire("受击后", actor=enemy, target=ally, event_damage=100, event_hit=hit_event(1.0))
+    assert engine.resources[0]["通灵之魂"]["value"] == 6
+    # 变身的是敌阵：同样两种时机都不给己阵加魂
+    engine.add_status(enemy.uid, Status("变身", "测试"), "测试")
+    engine.fire("受击后", actor=ally, target=enemy, event_damage=100, event_hit=hit_event(1.0))
+    engine.fire("出手结算后", actor=enemy)
+    assert engine.resources[0]["通灵之魂"]["value"] == 6
+
+
+def test_morph_action_rule_reads_action_start_snapshot():
+    """F4（t9 审查）：806248「完整出手后 +2」按出手开始快照判变身——同一次出手里刚获得的[变身契约]不算。
+
+    变异：把 `psychic_runtime.on_action_settled` 的快照分支改成始终读实时状态，本测试必须变红
+    （snapshot=False + 实时[变身契约] 会误给 2 点）。
+    """
+    engine = battle("己阵处于变身状态的精灵，完整出手后获得2点通灵之魂，受到攻击后获得1点通灵之魂")
+    ally = engine.units["0:2"]
+    engine.add_status(ally.uid, Status("变身契约", "测试"), "测试")
+    # 出手开始时未变身（快照 False）：这次出手里刚挂上的[变身契约]不能算
+    engine.action_transformed[ally.uid] = False
+    engine.fire("出手结算后", actor=ally)
+    assert engine.resources[0].get("通灵之魂", {}).get("value", 0) == 0
+    # 出手开始时已变身（快照 True）：按快照给 +2（即使此刻实时状态已被解除）
+    engine.remove_status(ally.uid, "变身契约", "测试")
+    engine.action_transformed[ally.uid] = True
+    engine.fire("出手结算后", actor=ally)
+    assert engine.resources[0]["通灵之魂"]["value"] == 2
+
+
 def test_dodge_damage_rule_remains_explicitly_unsupported():
     rule = {"type": "伤害累计", "side": "攻击", "event": "闪避", "per": 1.0, "n": 1}
     assert "伤害累计" in IMPLEMENTED

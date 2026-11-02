@@ -22,6 +22,16 @@ SERBENA = ("每集齐12点通灵之魂，触发通灵：" + EFFECT_MAX + "\n通�
            "1.己阵每位精灵首次死亡后，获得2点通灵之魂；\n"
            "2.己阵精灵受到攻击后，全阵每合计令500%攻击伤害触发格挡，就获得6点通灵之魂；\n"
            "3.己阵精灵出手后，全阵每合计令400%攻击伤害触发暴击，就获得4点通灵之魂")
+# 806248 兰德斯「终海沧澜」：官方 SkillConfigSimple9999.as:1487-1489 原文（2026-11-02 补两条变身规则）
+LANDES = ("每集齐10点通灵之魂，触发通灵：解除初级负面效果、控制技、无法回血效果、[疗愈衰减]，"
+          "恢复满血并化身为通灵形态，然后立刻出手1次；\n通灵之魂收集方式：\n"
+          "1.己阵每位精灵首次死亡后，获得2点通灵之魂；\n"
+          "2.己阵精灵变身后，获得3点通灵之魂；\n"
+          "3.己阵处于变身状态的精灵，完整出手后获得2点通灵之魂，受到攻击后获得1点通灵之魂")
+# 弥娅 7632/7648：通灵技原文含「神幻」（属性编号 28），此前 ELEMENTS 缺这一项导致整条解析失败
+MIYA = ("每集齐16点通灵之魂，触发通灵：" + EFFECT_MAX + "\n通灵之魂收集方式：\n"
+        "1.己阵每位精灵首次死亡后，获得2点通灵之魂；\n"
+        "2.己阵完整回合结束后，若有任意神幻、神光、神火、神无极精灵在完整回合内出手，获得6点通灵之魂")
 
 
 def test_threshold_trigger_and_max_hp_effect():
@@ -58,11 +68,31 @@ def test_action_count_table_and_damage_accumulators():
     ]
 
 
+def test_landes_morph_collection_rules_are_parsed():
+    """806248「终海沧澜」的两条变身规则（官方 SkillConfigSimple9999.as:1487-1489）。"""
+    spec, unmodeled = parse_psychic(LANDES)
+    assert spec["trigger"] == {"kind": "threshold", "n": 10}
+    assert spec["rules"] == [
+        {"type": "首次死亡", "n": 2},
+        {"type": "变身后", "n": 3},
+        {"type": "变身状态出手受击", "action": 2, "hit": 1},
+    ]
+    assert not any("变身后" in text or "变身状态" in text for text in unmodeled)
+
+
+def test_miya_mirage_element_is_parsed():
+    """神幻 = 属性编号 28；此前 ELEMENTS 缺这一项，弥娅 7632/7648 的收集规则整条进 unmodeled。"""
+    spec, unmodeled = parse_psychic(MIYA)
+    assert spec["rules"][1] == {"type": "回合内出手",
+                                "filter": {"elements": ["28", "25", "23", "27"]}, "n": 6}
+    assert unmodeled == []
+
+
 def test_unknown_rule_is_reported_not_dropped():
-    text = KUNWU.replace("3.进入战斗时，获得5点通灵之魂", "3.己阵精灵变身后，获得3点通灵之魂")
+    text = KUNWU.replace("3.进入战斗时，获得5点通灵之魂", "3.己阵精灵每次回血后，获得1点通灵之魂")
     spec, unmodeled = parse_psychic(text)
     assert [r["type"] for r in spec["rules"]] == ["首次死亡", "回合内出手"]
-    assert unmodeled == ["己阵精灵变身后，获得3点通灵之魂"]
+    assert unmodeled == ["己阵精灵每次回血后，获得1点通灵之魂"]
 
 
 def test_unknown_trigger_or_effect_rejects_whole_skill():
