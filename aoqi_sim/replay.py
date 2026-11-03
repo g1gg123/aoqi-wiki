@@ -1245,6 +1245,19 @@ def _psychic_soul_entries(rec, pbid):
             and (change.get("raw") or {}).get("pbid") == pbid]
 
 
+def _is_psychic_trigger_entry(raw):
+    """一条 t=4 条目是不是「通灵触发」：`isse` 真且 `proa == 0`（整条魂被消耗）。
+
+    这是**唯一**一份判据：记录级的 `_has_psychic_consumption`（决定要不要开窗）与事件级的
+    `_psychic_consumed`（消耗量，喂 `psychic_events()`）都调用它。两处原先各写一遍，
+    改一处忘另一处会让「窗口边界」与「通灵触发识别」静默不一致。
+    `proa` 经 `_num` 按数值比较（`0`/`0.0`/`False` 都算 0，缺失或非数字不算触发）：
+    95×2 场语料里 `isse` 只有 True/False、`proa` 只有 int（`tmp/round6/impl/scan_t4.json`），
+    所以与旧实现逐字等价。
+    """
+    return raw.get("isse") is True and _num(raw.get("proa")) == 0
+
+
 def _has_psychic_consumption(rec, buffers):
     """记录里是否带「通灵触发」式的 t=4 条目：`isse` 真且 `proa == 0`（整条魂被消耗）。
 
@@ -1256,7 +1269,7 @@ def _has_psychic_consumption(rec, buffers):
     """
     for values in buffers.values():
         for entry in _psychic_soul_entries(rec, values["pbid"]):
-            if entry.get("isse") is True and _num(entry.get("proa")) == 0:
+            if _is_psychic_trigger_entry(entry):
                 return True
     return False
 
@@ -1277,6 +1290,24 @@ def _psychic_deduction_amount(raw):
     return -vc
 
 
+def _has_psychic_deduction(rec, buffers):
+    """记录里是否有「非通灵触发、但扣了魂」的 t=4 条目（`_psychic_deduction_amount` 为正）。
+
+    这类条目在**技能记录**上由 `_psychic_target_deductions` 在窗口关闭时补扣进引擎，所以窗口能对上；
+    但那个函数**只处理技能记录**（代表事件上 `vc<0` 的 413 条全是通灵触发本身，再补一次会重复计数）。
+    代表事件开窗时没有这道补扣，窗口值（`after − before`）会含扣魂而 `predicted` 不含 ⇒ 必然记成
+    一条假失败（N1：`expected −N / predicted 0` 这类差异）。当前 95×2 场语料里这类条目 **0 条**，
+    所以加守卫不改语料行为，只挡住未来新语料里「代表事件带非触发扣魂」的记录。
+    """
+    for values in buffers.values():
+        for entry in _psychic_soul_entries(rec, values["pbid"]):
+            if _is_psychic_trigger_entry(entry):
+                continue
+            if _psychic_deduction_amount(entry):
+                return True
+    return False
+
+
 def _psychic_target_deductions(rec, buffers):
     """战报里的「目标侧扣魂」：t=4、玩家层目标（`role=目标`/`role_field=tn`/无 fighter_id）、
     `pbid` 就是该队通灵条、且变化为负 → [(阵营, 扣除量, 原始条目)]。
@@ -1285,7 +1316,8 @@ def _psychic_target_deductions(rec, buffers):
     `isse=false`；`psychic_events()` 的两道过滤（只认代表事件、要求 `epbi` 命中）也从不把它们当触发器。
     但引擎此前完全不扣魂，于是 `psychic_soul` 的「预测 − 战报」会正好差一个扣魂量
     （t18 例 5：`new-10-05-nmn-vs-sbn` 第 17/25/60/69 条，差额 2 = 被忽略的 `vc:-2`）。
-    所以只补「扣魂」这一侧，**不动 `_psychic_consumed` 的判据**。
+    所以只补「扣魂」这一侧，**不动 `_psychic_consumed` 的判据**（该判据与 `_has_psychic_consumption`
+    共用 `_is_psychic_trigger_entry`，t4 工程债归一，语义不变）。
     """
     if not isinstance(rec, dict) or rec.get("kind") != "skill":
         return []
@@ -1334,10 +1366,14 @@ def _psychic_soul_actual(actions, position, pbid, mp):
 
 
 def _psychic_consumed(rec):
-    """代表事件里的通灵消耗量：变化中 isse=true、proa=0 的 t=4 条目（消耗量 = prob）。"""
+    """代表事件里的通灵消耗量：变化中 `isse` 真、`proa=0` 的 t=4 条目（消耗量 = prob）。
+
+    是否「通灵触发」由 `_is_psychic_trigger_entry` 与 `_has_psychic_consumption` 共用，
+    这里不再自己写一遍判据；`prob` 必须是数值才认（否则拿不到消耗量，按「不是触发」处理）。
+    """
     for change in rec.get("changes") or []:
         raw = change.get("raw") or {}
-        if (raw.get("t") == 4 and raw.get("isse") is True and raw.get("proa") == 0
+        if (raw.get("t") == 4 and _is_psychic_trigger_entry(raw)
                 and isinstance(raw.get("prob"), (int, float)) and not isinstance(raw.get("prob"), bool)):
             return raw["prob"]
     return None
@@ -1561,9 +1597,13 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             # （f21-e13 #37→#43、f21-e14-e15 #42→#49 各 2 点，都是 epbi=200209 的大回合开始记录）。
             # 通灵触发的记录刻意不开：它的 t=4 条目是「prob=满条 → proa=0」，窗口值必然含整笔
             # 通灵消耗，而 predicted 按设计排除「通灵消耗」来源，两侧不可比（t29 实测 0/298 命中）。
+            # 非触发但**扣了魂**的记录同样不开（N1）：`_psychic_target_deductions` 只在技能记录上
+            # 把扣魂补进引擎（它显式只认 skill），代表事件没有补扣，窗口值含扣魂而 predicted 不含
+            # ⇒ 必然是一条假失败。当前 95×2 场语料里这类条目 0 条，语料行为不变。
             # 与技能记录同构：先按当前日志长度关掉上一个窗口，再从这条记录开新窗口；
             # 对账照常交给 _close_psychic_soul_window 逐队做（多队都有条目时同一窗口覆盖各队）。
             if (not _has_psychic_consumption(rec, psychic_buffers)
+                    and not _has_psychic_deduction(rec, psychic_buffers)
                     and any(_psychic_soul_entries(rec, values["pbid"])
                             for values in psychic_buffers.values())):
                 _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],

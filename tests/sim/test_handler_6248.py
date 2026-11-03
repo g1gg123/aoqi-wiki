@@ -357,18 +357,72 @@ def test_hit_after_owner_death_does_not_morph_or_consume():
     assert tide(engine).stacks == 2                  # 没有扣点
 
 
+def _known_handler_bindings(engine):
+    """读 `engine.handler_bindings` 里 6248 持有者的回调表：{时机: [(回调名, when_dead)]}。
+
+    同一单位将来若挂上别的处理器（各自一个 `HandlerAPI`），这里**合并**它们的回调：
+    本测试只关心已知回调在不在、when_dead 位对不对，不关心表里还有谁。
+    """
+    bound = {}
+    for api in engine.handler_bindings:
+        if api.owner_uid != "0:1":
+            continue
+        for timing, items in api.callbacks.items():
+            bound.setdefault(timing, []).extend((fn.__name__, when_dead) for fn, when_dead in items)
+    return bound
+
+
+def _assert_known_handler_bindings(engine):
+    """只锁已知时机上的已知回调与 when_dead 位；无关的额外回调/时机一律不影响。"""
+    bound = _known_handler_bindings(engine)
+    expected = {"开战": [("on_start", False)], "通灵": [("on_psychic", True)],
+                "受击": [("on_hit", False)], "出手开始": [("on_action_start", True)]}
+    for timing, items in expected.items():
+        assert timing in bound, "缺少时机 %s 的回调" % timing
+        for name, when_dead in items:
+            flags = [flag for fn_name, flag in bound[timing] if fn_name == name]
+            assert flags == [when_dead], "%s 时机的 %s when_dead 位不是 %r（实际 %r）" % (
+                timing, name, when_dead, flags)
+
+
 def test_handler_registration_when_dead_flags():
-    """D4 注册表口径：从 `engine.handler_bindings` 读实际绑定，断言
-    `出手开始`=True（只做清理）、`受击`=False（U7 阵亡后不再变身/耗点）、`通灵`=True（通灵师阵亡仍通灵）。"""
+    """D4 注册表口径：只锁「已知时机上的已知回调」的名称与 when_dead 位（不再整表相等）。
+
+    整表相等会让「以后新增任何无关回调」都误红（工程债 ④）；这里改成逐项锁定四条已知口径：
+    `出手开始`=True（只做清理）、`受击`=False（U7 阵亡后不再变身/耗点）、
+    `通灵`=True（通灵师阵亡仍通灵）、`开战`=False；其它时机或同名以外的额外回调不影响本测试。
+    「when_dead=True → False」的变异仍会红（apply 侧的行为另有
+    `test_action_start_cleanup_runs_after_owner_death` 锁住）。
+    """
+    _assert_known_handler_bindings(battle())
+
+
+def _noop_callback(api, ctx):
+    """注册表硬化测试用的无关回调（不做任何事）。"""
+
+
+def test_handler_registration_tolerates_unrelated_callbacks(monkeypatch):
+    """工程债 ④ 的反向锁：新增无关回调（同占已知时机 / 新时机）时旧整表相等会误红，现在必须绿。
+
+    用 `monkeypatch` 在 `race_6248.register` 外面再挂两个无关回调——不碰产品代码；
+    同时断言注入确实生效（否则这条测试就是空跑）。
+    """
+    from aoqi_sim.handlers import race_6248
+
+    original = race_6248.register
+
+    def register_with_extra(api):
+        original(api)
+        api.on("受击", _noop_callback)              # 已在的时机上多挂一个无关回调
+        api.on("完整回合结束", _noop_callback)       # 全新时机
+
+    monkeypatch.setattr(race_6248, "register", register_with_extra)
     engine = battle()
-    api = next(item for item in engine.handler_bindings if item.owner_uid == "0:1")
-    assert {timing: [when_dead for _fn, when_dead in items]
-            for timing, items in api.callbacks.items()} == {
-        "开战": [False], "通灵": [True], "受击": [False], "出手开始": [True]}
-    assert {timing: [fn.__name__ for fn, _when_dead in items]
-            for timing, items in api.callbacks.items()} == {
-        "开战": ["on_start"], "通灵": ["on_psychic"],
-        "受击": ["on_hit"], "出手开始": ["on_action_start"]}
+
+    bound = _known_handler_bindings(engine)
+    assert bound["受击"] == [("on_hit", False), ("_noop_callback", False)]
+    assert bound["完整回合结束"] == [("_noop_callback", False)]
+    _assert_known_handler_bindings(engine)
 
 
 def test_morph_survives_death():
