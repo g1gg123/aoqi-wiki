@@ -1245,6 +1245,22 @@ def _psychic_soul_entries(rec, pbid):
             and (change.get("raw") or {}).get("pbid") == pbid]
 
 
+def _has_psychic_consumption(rec, buffers):
+    """记录里是否带「通灵触发」式的 t=4 条目：`isse` 真且 `proa == 0`（整条魂被消耗）。
+
+    这类代表事件（就是 `psychic_events()` 认得的那些）**不开**通灵之魂窗口：窗口的 `actual`
+    从本条首条目的 `prob`（**变更前**值）起算，必然把整笔通灵消耗算进去，而 `predicted` 按设计
+    排除 `通灵消耗` 来源（见 `_close_psychic_soul_window`），两侧不可能对上（t29 实测
+    0/298 命中）。「非触发」的代表事件（目前只见到 `epbi=200209` 的大回合开始）才开窗，
+    那正是满条隐藏增量唯一还能补进 diff 的位置（f21-e13 #37→#43、f21-e14-e15 #42→#49）。
+    """
+    for values in buffers.values():
+        for entry in _psychic_soul_entries(rec, values["pbid"]):
+            if entry.get("isse") is True and _num(entry.get("proa")) == 0:
+                return True
+    return False
+
+
 def _psychic_deduction_amount(raw):
     """一条 t=4 的扣魂量：优先 `vc`（= proa − prob），缺失时用 `prob − proa`；不是负数返回 0。
 
@@ -1540,6 +1556,24 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             if window is not None:               # 代表事件（如通灵触发）的灵盾获得并入上一条技能记录的窗口
                 for uid, values in _shield_gains(rec).items():
                     window[1].setdefault(uid, []).extend(values)
+            # 代表事件自己带 t=4 条目、并且**不是通灵触发**时，也开一个通灵之魂窗口：
+            # 不开的话，这条记录之后的满条隐藏增量会落在下一个窗口的 before 里，永远不进 diff
+            # （f21-e13 #37→#43、f21-e14-e15 #42→#49 各 2 点，都是 epbi=200209 的大回合开始记录）。
+            # 通灵触发的记录刻意不开：它的 t=4 条目是「prob=满条 → proa=0」，窗口值必然含整笔
+            # 通灵消耗，而 predicted 按设计排除「通灵消耗」来源，两侧不可比（t29 实测 0/298 命中）。
+            # 与技能记录同构：先按当前日志长度关掉上一个窗口，再从这条记录开新窗口；
+            # 对账照常交给 _close_psychic_soul_window 逐队做（多队都有条目时同一窗口覆盖各队）。
+            if (not _has_psychic_consumption(rec, psychic_buffers)
+                    and any(_psychic_soul_entries(rec, values["pbid"])
+                            for values in psychic_buffers.values())):
+                _close_psychic_soul_window(eng, psychic_soul_window, checks["psychic_soul"],
+                                           actions, psychic_buffers, len(eng.log),
+                                           diagnostics=diagnostics, applied=psychic_deductions)
+                psychic_soul_window = (rec, position, len(eng.log),
+                                       {"record": rec.get("index"), "path": rec.get("path"),
+                                        "round": rec.get("reported_round_number"),
+                                        "turn": rec.get("reported_player_round_number"),
+                                        "unit": None})
             event = psychics.get(rec.get("index"))
             if event is not None:
                 pending_psychic_reports.append({"record": rec.get("index"), "team": event["team"]})

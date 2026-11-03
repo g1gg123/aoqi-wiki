@@ -742,7 +742,13 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
         _attach(unit, item)
     result = {"clauses": clauses, "entries": entries}
     if audit_handlers is not None:
-        result["handler_unaudited"] = list(audit_handlers)
+        # 审计模式：带上本次实际选中的处理器编号与它逐字覆盖的原句（规格 2026-11-03-6248可审计目录 §4.1）。
+        # 不传 audit_handlers 的旧调用路径仍只返回 clauses 与 entries，输入文件结构不变。
+        result.update({
+            "handler_race_id": handled_race,
+            "handler_covered": list(handler_covered_clauses),
+            "handler_unaudited": list(audit_handlers),
+        })
     return result
 
 

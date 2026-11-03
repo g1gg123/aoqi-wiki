@@ -609,6 +609,7 @@ def cmd_coverage(a):
         print("灵初建模状态：%s；已写入 %s" % (text.splitlines()[0], a.out))
         return 0
     merged = {}
+    handler_audit = {}
     formation_code_unmodeled = []
     hero_skill_unmodeled = {}
     for path in a.input:
@@ -623,6 +624,24 @@ def cmd_coverage(a):
                     "skill_id": item["skill_id"], "name": item.get("name"),
                     "text": item.get("text"), "reason": item.get("reason")})
                 continue
+            handler_race = item.get("handler_race_id")
+            if handler_race is not None:
+                # 处理器覆盖审计（只列出，不计入未建模 raceId）：按实战 race 与处理器 race 合并，子句按原文去重
+                audit_key = (int(item["race_id"]), int(handler_race))
+                row = handler_audit.setdefault(audit_key, {
+                    "race_id": int(item["race_id"]), "name": item["name"],
+                    "handler_race_id": int(handler_race), "units": 0,
+                    "covered": [], "clauses": [],
+                })
+                row["units"] += 1
+                for field, source_field in (("covered", "handler_covered"),
+                                            ("clauses", "handler_unaudited")):
+                    values = item.get(source_field) or []
+                    if not isinstance(values, list):
+                        continue
+                    for clause in values:
+                        if clause not in row[field]:
+                            row[field].append(clause)
             key = str(item["race_id"])
             m = merged.setdefault(key, {"name": item["name"], "units": 0, "clauses": [], "entries": []})
             m["units"] += 1
@@ -646,6 +665,17 @@ def cmd_coverage(a):
         lines += ["  英雄技 %d「%s」：%s（%s）"
                   % (item["skill_id"], item.get("name") or "", item.get("reason") or "", item.get("text") or "")
                   for item in items]
+    if handler_audit:
+        rows = [handler_audit[key] for key in sorted(handler_audit)]
+        report["handler_unaudited"] = rows
+        lines.append("")
+        lines.append("处理器覆盖审计（只列出，不计入未建模 raceId）")
+        for row in rows:
+            lines.append("race%d %s（处理器 race%d，%d 个单位）：已覆盖 %d 句，未审计 %d 句" % (
+                row["race_id"], row["name"], row["handler_race_id"], row["units"],
+                len(row["covered"]), len(row["clauses"])))
+            lines += ["  已覆盖：" + clause for clause in row["covered"]]
+            lines += ["  未审计：" + clause for clause in row["clauses"]]
     _write(Path(a.out), {"coverage.json": _dump(report), "coverage.txt": "\n".join(lines) + "\n"})
     print("未建模清单：%d 个 raceId，已写入 %s" % (len(merged), a.out))
     return 0

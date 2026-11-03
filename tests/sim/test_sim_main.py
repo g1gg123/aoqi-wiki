@@ -276,6 +276,33 @@ def test_coverage_command(tmp_path):
     assert "雷" in (out / "coverage.txt").read_text(encoding="utf-8")
 
 
+def test_coverage_lists_handler_audit_and_dedupes(tmp_path):
+    import json
+    covered = ["拥有1次[潮汐之力]，每次通灵后获得1次[潮汐之力]"]
+    unaudited = ["[连携]：在己阵精灵出手后，立刻出手1次"]
+    for n in (1, 2):
+        inp = {"version": 1, "units": [], "sources": {"unmodeled": {"1:%d" % n: {
+            "race_id": 6248, "name": "[神运]怒海倾宙·兰德斯", "clauses": [], "entries": [],
+            "handler_race_id": 6248,
+            "handler_covered": covered,
+            "handler_unaudited": unaudited,
+        }}}}
+        (tmp_path / ("audit%d.json" % n)).write_text(json.dumps(inp, ensure_ascii=False), encoding="utf-8")
+    out = tmp_path / "audit-cov"
+    assert app.main(["coverage", "--input", str(tmp_path / "audit1.json"),
+                     "--input", str(tmp_path / "audit2.json"), "--out", str(out)]) == 0
+    data = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+    assert data["handler_unaudited"] == [{
+        "race_id": 6248, "name": "[神运]怒海倾宙·兰德斯", "handler_race_id": 6248,
+        "units": 2, "covered": covered, "clauses": unaudited,
+    }]
+    text = (out / "coverage.txt").read_text(encoding="utf-8")
+    assert "处理器覆盖审计（只列出，不计入未建模 raceId）" in text
+    assert "已覆盖 1 句，未审计 1 句" in text
+    assert text.count("已覆盖：" + covered[0]) == 1
+    assert text.count("未审计：" + unaudited[0]) == 1
+
+
 def test_coverage_lingchu_writes_status_files(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(app, "fetch_all", no_network)
     cache = tmp_path / "synthetic-cache"

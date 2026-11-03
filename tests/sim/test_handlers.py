@@ -10,7 +10,7 @@ from tests.sim.simbuild import make_input, make_unit
 
 def test_registry_has_pilots():
     reg = load_handlers()
-    assert set(reg) == {6568, 6986, 7433, 7560}
+    assert set(reg) == {6248, 6568, 6986, 7433, 7560}
 
 
 def test_unknown_handler_rejected():

@@ -211,12 +211,37 @@ def test_from_report_power_max_must_be_numeric():
 def test_from_report_attaches_handler_and_lists_unmodeled():
     src = dict(src_stub(), dictionary={"6982": {"legendSkillNo": "906982"}},
                skills=dict(SKILLS, **{"906982": {"name": "天命", "desc": "1.拥有[灵初被动]和[龙尊觉醒]； 2.进入战斗时获得[战意]"}}))
-    inp, _ = from_report(src, battle(), {}, entry_ids={"词条:灵初被动"}, handler_races={6982})
+    report = battle()
+    report["fighters"][1]["race_id"] = 7560   # 敌方换成没有处理器的种族：用来核对「非处理器单位不写空字段」
+    inp, _ = from_report(src, report, {}, entry_ids={"词条:灵初被动"}, handler_races={6982})
     me = inp["units"][0]
     assert me["handlers"] == ["handler:6982"] and me["plugins"] == ["词条:灵初被动"]
     assert "龙尊" in me["tags"]
     assert inp["sources"]["unmodeled"]["0:2102"]["entries"] == []
     assert inp["sources"]["unmodeled"]["0:2102"]["clauses"] == []         # 天命技其余子句由处理器负责
+    audit = inp["sources"]["unmodeled"]["0:2102"]
+    assert audit["handler_race_id"] == 6982
+    assert audit["handler_covered"] == []
+    assert audit["handler_unaudited"] == ["进入战斗时获得[战意]"]
+    boss_audit = inp["sources"]["unmodeled"]["1:5"]
+    assert "handler_race_id" not in boss_audit
+    assert "handler_covered" not in boss_audit
+    assert "handler_unaudited" not in boss_audit
+
+
+def test_from_report_persists_handler_audit_per_unit():
+    """两只单位都有处理器时各写一份审计字段：清单必须逐单位独立，不能跨单位累积（R5 回归锁）。"""
+    src = dict(src_stub(), dictionary={"6982": {"legendSkillNo": "906982"}},
+               skills=dict(SKILLS, **{"906982": {"name": "天命", "desc": "1.拥有[灵初被动]和[龙尊觉醒]； 2.进入战斗时获得[战意]"}}))
+    inp, _ = from_report(src, battle(), {}, entry_ids={"词条:灵初被动"}, handler_races={6982})
+    me = inp["sources"]["unmodeled"]["0:2102"]
+    boss = inp["sources"]["unmodeled"]["1:5"]     # 本 fixture 两只单位都是 race 6982，各自配到了处理器
+    for audit in (me, boss):
+        assert audit["handler_race_id"] == 6982
+        assert audit["handler_covered"] == []
+        assert audit["handler_unaudited"] == ["进入战斗时获得[战意]"]
+    # 共用同一个 list 时第二只单位会累积成两条，对象身份也一并锁住
+    assert me["handler_unaudited"] is not boss["handler_unaudited"]
 
 
 def test_from_report_uses_enemy_panel_override():

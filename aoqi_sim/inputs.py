@@ -328,11 +328,21 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
             items, unmodeled, _w = progression_items(codes.get(u["uid"]), cfg, plugins)
         # 先挂 psychic：通灵形态的普攻/超杀子句由 assemble_unit 一并装配（第 2 批 A）。
         psychic_notes = _attach_psychic(src, u, pet)
+        # 审计模式：每个单位一份独立的未审计清单（不能跨单位累积），有真处理器时再持久化三个字段
+        audit_handlers = []
         r = assemble_unit(u, _skill_desc(src, pet.get("legendSkillNo")), entry_ids, handler_races, items,
-                          texts_of=texts_of, base_of=base_of, handler_aliases=handler_aliases)
+                          texts_of=texts_of, base_of=base_of, handler_aliases=handler_aliases,
+                          audit_handlers=audit_handlers)
         r["clauses"].extend(psychic_notes)
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
+        if r.get("handler_race_id") is not None:
+            # 只有实际挂上处理器的单位才写（非处理器单位不写空字段，避免无关输入膨胀）
+            out[u["uid"]].update({
+                "handler_race_id": r["handler_race_id"],
+                "handler_covered": list(r.get("handler_covered") or []),
+                "handler_unaudited": list(r.get("handler_unaudited") or []),
+            })
     for u in units:
         if (u.get("relation") or {}).get("kind") != "异灵":
             continue
