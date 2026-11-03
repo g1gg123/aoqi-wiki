@@ -255,7 +255,8 @@ def summarize_case(name, group, outcome, sims, report_curve, max_hp):
     """一场的汇总：胜方一致率、预测胜方、回合差、结束时原因、不支持机制与血量偏离。
 
     sims 每项 {"seed", "winner", "reason", "rounds", "unsupported": [消息, …], "curve", "error"}；
-    error 不为 None 的种子不参与统计，只计入 "errors"。
+    error 不为 None 的种子不参与统计，只计入 "errors"；"error_messages" 是它们的去重计数
+    （[[原因, 次数], …]，多的在前），"all_failed" 表示所有种子都出错（这场没跑出结果）。
     """
     outcome = outcome or {}
     sims = list(sims or [])
@@ -293,12 +294,21 @@ def summarize_case(name, group, outcome, sims, report_curve, max_hp):
             unsupported[message] = unsupported.get(message, 0) + 1
     top = sorted(unsupported.items(), key=lambda pair: (-pair[1], pair[0]))[:5]
 
+    failures = {}
+    for item in sims:
+        message = item.get("error")
+        if message:
+            failures[message] = failures.get(message, 0) + 1
+    error_messages = sorted(failures.items(), key=lambda pair: (-pair[1], pair[0]))
+
     return {"name": name, "group": group,
             "reported_winner": reported_winner,
             "draw": bool(outcome.get("draw")),
             "reported_rounds": reported_rounds,
             "seeds": len(sims),
             "errors": errors,
+            "all_failed": bool(sims) and errors == len(sims),
+            "error_messages": [[message, count] for message, count in error_messages],
             "p_reported": p_reported,
             "predicted_winner": predicted_winner,
             "correct": None if p_reported is None else p_reported > 0.5,
@@ -311,8 +321,29 @@ def summarize_case(name, group, outcome, sims, report_curve, max_hp):
             "divergence": divergence_round(report_curve, [item.get("curve") for item in valid], max_hp)}
 
 
+def case_error_text(case):
+    """出错场次的「原因」：整场子进程没跑起来时用那句话，否则列出出错种子的去重原因。
+
+    最多列 3 条，多出来的写「另有 N 条」。
+    """
+    case = case or {}
+    if case.get("error"):
+        return str(case["error"])
+    messages = [pair for pair in case.get("error_messages") or [] if pair and pair[0]]
+    if not messages:
+        return "未记录原因"
+    parts = ["%s×%d" % (message, count) for message, count in messages[:3]]
+    if len(messages) > 3:
+        parts.append("另有 %d 条" % (len(messages) - 3))
+    return "；".join(parts)
+
+
 def aggregate(cases):
-    """按 group 汇总，另加 "全部"：场数、计分场数、判对、准确率、平均 Brier、平均大回合差。"""
+    """按 group 汇总，另加 "全部"：场数、计分场数、判对、准确率、平均 Brier、平均大回合差。
+
+    "error_cases" 是所有种子都出错的场次（或整场子进程失败，带 "error" 字段）的场数，
+    "error_seeds" 是出错种子数合计；两者都不参与准确率与 Brier。
+    """
     cases = list(cases or [])
     order = []
     groups = {}
@@ -331,10 +362,13 @@ def aggregate(cases):
         correct = sum(1 for case in scored if case.get("correct"))
         briers = [case.get("brier") for case in items if case.get("brier") is not None]
         diffs = [abs(case.get("rounds_diff")) for case in items if case.get("rounds_diff") is not None]
+        failed = [case for case in items if case.get("error") or case.get("all_failed")]
         summary[group] = {"cases": len(items), "scored": len(scored), "correct": correct,
                           "accuracy": None if not scored else correct / float(len(scored)),
                           "brier_mean": _mean(briers),
-                          "rounds_diff_abs_mean": _mean(diffs)}
+                          "rounds_diff_abs_mean": _mean(diffs),
+                          "error_cases": len(failed),
+                          "error_seeds": sum(case.get("errors") or 0 for case in items)}
     return summary
 
 
@@ -383,12 +417,13 @@ def report_markdown(summary):
         groups = aggregate(cases)
 
     lines = ["# 胜负预测基准", "", "## 汇总", "",
-             "| 分组 | 场数 | 计分场数 | 判对 | 准确率 | 平均 Brier | 平均大回合差 |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+             "| 分组 | 场数 | 计分场数 | 判对 | 准确率 | 平均 Brier | 平均大回合差 | 出错场次 |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for group, row in groups.items():
-        lines.append("| %s | %d | %d | %d | %s | %s | %s |" % (
+        lines.append("| %s | %d | %d | %d | %s | %s | %s | %d |" % (
             group, row["cases"], row["scored"], row["correct"], _number(row["accuracy"]),
-            _number(row["brier_mean"]), _number(row["rounds_diff_abs_mean"])))
+            _number(row["brier_mean"]), _number(row["rounds_diff_abs_mean"]),
+            row.get("error_cases") or 0))
 
     lines.extend(["", "## 逐场", "",
                   "| 场次 | 分组 | 战报胜方 | 预测胜方 | P(战报胜方) | 战报大回合 | 模拟大回合中位 | "
@@ -401,6 +436,22 @@ def report_markdown(summary):
             _number(case.get("reported_rounds")), _number(case.get("sim_rounds_median")),
             _divergence_cell(case), case.get("unsupported_count") or 0,
             case.get("errors") or 0))
+
+    failed = [case for case in sorted(cases, key=_case_order)
+              if case.get("error") or case.get("errors")]
+    lines.extend(["", "## 出错场次", ""])
+    if not failed:
+        lines.append("全部场次都没有出错种子。")
+    else:
+        lines.append("「出错种子」是没跑完的种子数（不参与准确率与 Brier）；整场子进程失败时种子数全部计入。")
+        lines.append("")
+        lines.append("| 场次 | 分组 | 出错种子 | 原因 |")
+        lines.append("| --- | --- | ---: | --- |")
+        for case in failed:
+            lines.append("| %s | %s | %d/%d | %s |" % (
+                case.get("name") or "", case.get("group") or "—",
+                case.get("errors") or 0, case.get("seeds") or 0,
+                case_error_text(case).replace("|", "/")))
 
     diverged = [case for case in sorted(cases, key=_case_order) if case.get("divergence")]
     lines.extend(["", "## 血量偏离", ""])

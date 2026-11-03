@@ -416,7 +416,9 @@ def test_damage_segment_numbers_single_target():
 
 def test_damage_segment_numbers_group_attack():
     """群攻打多个目标各自从 1 开始。"""
-    u0 = make_unit(0, 1, 0, hp=10000, speed=200)
+    # 2026-11-03 受击回气：攻击方挨过打就到 100、第一手变超杀，这里把它的开战气势压到 0 保持普攻
+    u0 = make_unit(0, 1, 0, hp=10000, speed=200,
+                   initial={"max_hp": 10000, "hp": 10000, "vigour": 0})
     u0["skills"]["normal"]["count"] = 3
     targets = [make_unit(1, 2, 0, hp=10000), make_unit(1, 3, 1, hp=10000), make_unit(1, 4, 2, hp=10000)]
     eng = Engine(make_input([u0] + targets, max_rounds=1), {})

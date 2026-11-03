@@ -222,6 +222,37 @@ def test_summarize_case_不支持机制只留前五条():
     assert len(case["unsupported_top"]) == 5
 
 
+def test_summarize_case_出错原因去重与整场失败():
+    outcome = {"winner": 0, "draw": False, "rounds": 3}
+    sims = [_sim(0, 0), _sim(1, None, error="SimulationError: 事件数超过上限 20000"),
+            _sim(2, None, error="SimulationError: 事件数超过上限 20000"),
+            _sim(3, None, error="RuntimeError: 别的错")]
+    case = summarize_case("f", "白板", outcome, sims, {}, MAX_HP)
+    assert case["errors"] == 3 and case["all_failed"] is False
+    # 按次数多少排序，次数相同按文字
+    assert case["error_messages"] == [["SimulationError: 事件数超过上限 20000", 2],
+                                      ["RuntimeError: 别的错", 1]]
+    all_bad = summarize_case("g", "白板", outcome, [_sim(0, None, error="甲"), _sim(1, None, error="甲")],
+                             {}, MAX_HP)
+    assert all_bad["errors"] == 2 and all_bad["all_failed"] is True
+    assert all_bad["p_reported"] is None and all_bad["correct"] is None
+    # 没有出错种子时两个字段都还是齐的
+    clean = summarize_case("h", "对打", outcome, [_sim(0, 0)], {}, MAX_HP)
+    assert clean["error_messages"] == [] and clean["all_failed"] is False
+
+
+def test_case_error_text_三种写法():
+    from aoqi_sim.benchmark import case_error_text
+    assert case_error_text({"error": "子进程异常退出（退出码 1）"}) == "子进程异常退出（退出码 1）"
+    text = case_error_text({"errors": 3, "seeds": 4,
+                            "error_messages": [["甲", 2], ["乙", 1]]})
+    assert text == "甲×2；乙×1"
+    many = case_error_text({"error_messages": [["丁", 2], ["甲", 1], ["乙", 1], ["丙", 1]]})
+    assert "丁×2" in many and "另有 1 条" in many
+    assert case_error_text({"errors": 1, "error_messages": []}) == "未记录原因"
+    assert case_error_text({}) == "未记录原因"
+
+
 def test_aggregate_两个分组与全部():
     cases = [
         {"name": "a", "group": "对打", "correct": True, "brier": 0.0, "rounds_diff": 1},
@@ -231,7 +262,8 @@ def test_aggregate_两个分组与全部():
     summary = aggregate(cases)
     assert list(summary) == ["对打", "白板", "全部"]
     assert summary["对打"] == {"cases": 2, "scored": 2, "correct": 1, "accuracy": 0.5,
-                               "brier_mean": 0.125, "rounds_diff_abs_mean": 1.5}
+                               "brier_mean": 0.125, "rounds_diff_abs_mean": 1.5,
+                               "error_cases": 0, "error_seeds": 0}
     assert summary["白板"]["cases"] == 1 and summary["白板"]["scored"] == 0
     assert summary["白板"]["accuracy"] is None
     assert summary["白板"]["brier_mean"] is None
@@ -241,6 +273,21 @@ def test_aggregate_两个分组与全部():
     assert summary["全部"]["brier_mean"] == pytest.approx(0.125)
     assert summary["全部"]["rounds_diff_abs_mean"] == pytest.approx(1.5)
     assert aggregate([])["全部"]["accuracy"] is None
+
+
+def test_aggregate_出错场次与出错种子数():
+    cases = [
+        {"name": "a", "group": "对打", "correct": False, "brier": 0.25, "rounds_diff": 1, "errors": 1},
+        {"name": "b", "group": "对打", "correct": None, "brier": None, "rounds_diff": None,
+         "errors": 30, "all_failed": True},
+        {"name": "c", "group": "对打", "correct": None, "brier": None, "rounds_diff": None,
+         "errors": 30, "error": "子进程异常退出（退出码 1）"},
+        {"name": "d", "group": "对打", "correct": True, "brier": 0.0, "rounds_diff": 0},
+    ]
+    summary = aggregate(cases)
+    assert summary["对打"]["error_cases"] == 2      # b 全错、c 整场没跑起来；a 只有 1 个种子出错
+    assert summary["对打"]["error_seeds"] == 61
+    assert summary["对打"]["scored"] == 2 and summary["对打"]["correct"] == 1
 
 
 def test_report_markdown_表头与空值():
@@ -265,6 +312,26 @@ def test_report_markdown_表头与空值():
     # 逐场表：判错在前、判对在后、平局居中；对打分组在白板之前
     assert text.index("判错场") < text.index("判对场") < text.index("平局场")
     assert text.index("对打") < text.index("白板")
+
+
+def test_report_markdown_出错场次段():
+    cases = [
+        {"name": "崩场", "group": "白板", "correct": None, "brier": None, "rounds_diff": None,
+         "reported_winner": 0, "predicted_winner": None, "p_reported": None, "reported_rounds": 3,
+         "sim_rounds_median": None, "unsupported_count": 0, "errors": 30, "seeds": 30,
+         "all_failed": True, "error_messages": [["SimulationError: 事件数超过上限 20000", 30]]},
+        {"name": "干净场", "group": "对打", "correct": True, "brier": 0.0, "rounds_diff": 1,
+         "reported_winner": 0, "predicted_winner": 0, "p_reported": 1.0, "reported_rounds": 3,
+         "sim_rounds_median": 4, "unsupported_count": 0, "errors": 0, "seeds": 30},
+    ]
+    text = report_markdown({"params": {}, "aggregate": aggregate(cases), "cases": cases})
+    assert "## 出错场次" in text
+    section = text.split("## 出错场次")[1].split("## 血量偏离")[0]
+    assert "崩场" in section and "30/30" in section and "事件数超过上限 20000" in section
+    assert "干净场" not in section
+    # 汇总表里也有「出错场次」列
+    assert "| 出错场次 |" in text
+    assert "全部场次都没有出错种子" in report_markdown({"cases": [cases[1]]})
 
 
 def test_select_battle_越界取最后一场():
@@ -312,6 +379,60 @@ def test_run_case_一场一对一是确定的():
     again = tool.run_case(inp, {}, 3, 0, 20)
     assert [(item["seed"], item["winner"], item["reason"], item["rounds"]) for item in sims] == \
            [(item["seed"], item["winner"], item["reason"], item["rounds"]) for item in again]
+
+
+def test_run_case_事件上限可放大():
+    tool = _tool()
+    inp = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)])
+    tiny = tool.run_case(inp, {}, 1, 0, 20, 2)
+    assert tiny[0]["error"] and "事件数超过上限 2" in tiny[0]["error"]
+    # 不给 max_events 时沿用引擎默认，正常跑完
+    normal = tool.run_case(inp, {}, 1, 0, 20)
+    assert normal[0]["error"] is None and normal[0]["winner"] in (0, 1)
+    # 放大上限也能跑完同一场
+    big = tool.run_case(inp, {}, 1, 0, 20, 200000)
+    assert big[0]["error"] is None and big[0]["winner"] == normal[0]["winner"]
+
+
+def _namespace(**over):
+    """命令行参数对象：只带 child_command 用到的字段，其余给默认值。"""
+    import argparse
+    base = {"inputs": "in", "out": "out", "cases": None, "seeds": 30, "seed": 0,
+            "max_rounds": 100, "max_events": None, "only": None, "skip_missing": False,
+            "isolate": True, "single_case": None, "plugins": "plugins"}
+    base.update(over)
+    return argparse.Namespace(**base)
+
+
+def test_child_command_沿用父进程参数():
+    tool = _tool()
+    args = _namespace(cases="cases.json", max_events=200000, only="白板", skip_missing=True)
+    item = {"name": "某场", "input": os.path.join("in", "某场.json"),
+            "inspection": os.path.join("battle", "insp.json"), "number": 2}
+    cmd = tool.child_command(args, item)
+    assert cmd[0] == sys.executable
+    assert cmd[1].endswith(os.path.join("tools", "winrate_benchmark.py"))
+    for flag, value in (("--single-case", "某场"),
+                        ("--single-input", os.path.abspath(item["input"])),
+                        ("--single-inspection", os.path.abspath(item["inspection"])),
+                        ("--single-battle", "2"),
+                        ("--inputs", os.path.abspath("in")), ("--out", os.path.abspath("out")),
+                        ("--plugins", os.path.abspath("plugins")),
+                        ("--seeds", "30"), ("--seed", "0"), ("--max-rounds", "100"),
+                        ("--max-events", "200000")):
+        assert cmd[cmd.index(flag) + 1] == value
+    # 不再把整份清单传下去：子进程只跑这一场，缺数据的场次拖不垮它
+    assert "--cases" not in cmd and "--only" not in cmd
+    # 没给 max_events 时不传，交给引擎默认
+    assert "--max-events" not in tool.child_command(_namespace(), item)
+
+
+def test_crash_reason_访问违例写成十六进制():
+    tool = _tool()
+    text = tool.crash_reason(-1073741819, "  File \"x.py\"\n  坏掉了 ")
+    assert "0xC0000005" in text and "-1073741819" in text and "坏掉了" in text
+    assert tool.crash_reason(1, "") == "子进程异常退出（退出码 1）"
+    assert tool.crash_reason(3, "\n\n") == "子进程异常退出（退出码 3）"
 
 
 def _cli_files(tmp_path):
@@ -367,3 +488,54 @@ def test_main_缺数据时跳过或失败(tmp_path, capsys):
     assert summary["cases"] == [] and summary["params"]["skipped"] == 1
     assert tool.main(["--inputs", str(empty), "--out", str(tmp_path / "out2"),
                       "--cases", str(cases), "--seeds", "1"]) == 1
+
+
+def test_isolate_真子进程跑通(tmp_path, capsys):
+    tool = _tool()
+    inputs, cases, _insp = _cli_files(tmp_path)
+    out = tmp_path / "out"
+    code = tool.main(["--inputs", str(inputs), "--out", str(out), "--cases", str(cases),
+                      "--seeds", "2", "--plugins", str(tmp_path / "plugins"), "--isolate"])
+    assert code == 0
+    printed = capsys.readouterr().out
+    assert "[1/1] duel 对打" in printed
+    case_file = json.loads((out / "cases" / "duel.json").read_text(encoding="utf-8"))
+    assert [item["seed"] for item in case_file["sims"]] == [0, 1]
+    assert case_file["errors"] == 0 and case_file["all_failed"] is False
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["params"]["isolate"] is True
+    assert summary["aggregate"]["全部"]["error_cases"] == 0
+    assert summary["aggregate"]["全部"]["scored"] == 1
+
+
+def test_isolate_子进程崩溃只丢该场(tmp_path, capsys, monkeypatch):
+    tool = _tool()
+    inputs, cases, _insp = _cli_files(tmp_path)
+
+    def crash(cmd):
+        return -1073741819, "", "  File \"engine.py\"\nMemoryError: 访问冲突"
+
+    monkeypatch.setattr(tool, "_run_child", crash)
+    out = tmp_path / "out"
+    code = tool.main(["--inputs", str(inputs), "--out", str(out), "--cases", str(cases),
+                      "--seeds", "3", "--plugins", str(tmp_path / "plugins"), "--isolate"])
+    assert code == 0                                     # 单场崩了不中断整批
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    case = summary["cases"][0]
+    assert case["all_failed"] is True and case["errors"] == 3 and case["seeds"] == 3
+    assert "0xC0000005" in case["error"] and "MemoryError" in case["error"]
+    assert case["reported_winner"] == 0                  # 战报胜负仍然读出来（只用来对照）
+    assert case["correct"] is None and case["brier"] is None
+    assert summary["aggregate"]["全部"]["error_cases"] == 1
+    assert summary["aggregate"]["全部"]["scored"] == 0
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert "## 出错场次" in report and "0xC0000005" in report
+    assert "出错：子进程异常退出" in capsys.readouterr().out
+
+    # 子进程正常退出但没写出结果文件：同样只丢这一场，原因写明
+    monkeypatch.setattr(tool, "_run_child", lambda cmd: (0, "", ""))
+    out2 = tmp_path / "out2"
+    assert tool.main(["--inputs", str(inputs), "--out", str(out2), "--cases", str(cases),
+                      "--seeds", "1", "--plugins", str(tmp_path / "plugins"), "--isolate"]) == 0
+    summary2 = json.loads((out2 / "summary.json").read_text(encoding="utf-8"))
+    assert "没有写出结果文件" in summary2["cases"][0]["error"]

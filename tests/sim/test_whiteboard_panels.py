@@ -68,6 +68,17 @@ def test_面板参数_没有白板面板的场次保持旧写法():
     assert regen_trial_inputs._panel_args(old, None) == ["--unit-panel", "0:3282=强化之力=440"]
 
 
+def test_面板参数_白板在阵营0时按该场uid合并():
+    """f21-f4-b 这类白板在阵营 0 的场次：uid 是 0:10001，不能按默认 1:10001 合并。"""
+    old = {"sources": {"unit_panels": [{"uid": "0:3282", "panel": {"强化之力": 440}}]}}
+    args = regen_trial_inputs._panel_args(old, PANEL, whiteboard_uid="0:10001")
+    specs = args[1::2]
+    assert any(spec.startswith("0:10001=") for spec in specs)
+    assert not any(spec.startswith("1:10001=") for spec in specs)
+    # 默认仍是 1:10001（regen 的老场次都按这个写）
+    assert any(spec.startswith("1:10001=") for spec in regen_trial_inputs._panel_args(old, PANEL)[1::2])
+
+
 def test_生成时按场次名补白板面板(tmp_path, monkeypatch):
     """main() 按用例名取 WHITEBOARD_PANELS，合并后的 --unit-panel 只有两条（旧的其他 uid + 白板）。"""
     old = {"units": [{"uid": WHITEBOARD_UID, "race_id": 166645, "plugins": []}],
@@ -106,7 +117,12 @@ def test_白板面板表_五字段齐全且取值合理():
         for field, value in panel.items():
             assert isinstance(value, int) and not isinstance(value, bool), "%s.%s 不是整数" % (name, field)
             assert value > 0, "%s.%s 不是正整数" % (name, field)
-        for field in ("超物攻", "超魔攻", "超物防", "超魔防"):
+        # 攻击下限放宽到 5 万：e21-e2-b 的探测反解是 81360（4249 ≈ 5181×0.82，像被最终减伤 0.82 削过），
+        # 按工具口径照写；防御仍是 10 万起（实测最低就是 10 万，没有更低的证据）。
+        for field in ("超物攻", "超魔攻"):
+            assert 50000 <= panel[field] <= 3000000, "%s.%s=%s 不在 5 万～300 万" % (
+                name, field, panel[field])
+        for field in ("超物防", "超魔防"):
             assert 100000 <= panel[field] <= 3000000, "%s.%s=%s 不在 10 万～300 万" % (
                 name, field, panel[field])
         assert panel["生命"] >= 10000000, "%s.生命=%s 小于 1000 万" % (name, panel["生命"])

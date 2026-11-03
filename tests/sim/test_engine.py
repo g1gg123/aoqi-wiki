@@ -52,15 +52,17 @@ def test_skill_target_rule_prioritizes_enemy_restrained_by_attacker():
 
 
 def test_basic_duel_runs_to_victory():
+    # 2026-11-03 受击回气（`Engine._on_hit_vigour`）生效后：开战气势 50 的防守方挨一下到 100，
+    # 自己的第一次出手就是超杀，所以这场对决在 1 个回合内由 1:2 反打结束。
     result = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)]), {}).run()
     hits = kinds(result, "伤害")
     assert [(h["actor"], h["target"], h["value"]) for h in hits] == [
-        ("0:1", "1:2", 500), ("1:2", "0:1", 500), ("0:1", "1:2", 1000)]
+        ("0:1", "1:2", 500), ("1:2", "0:1", 1000)]
     acts = kinds(result, "出手")
-    assert [(a["actor"], a["kind"]) for a in acts] == [("0:1", "normal"), ("1:2", "normal"), ("0:1", "ultimate")]
-    assert result["winner"] == 0 and result["reason"] == "全灭" and result["rounds"] == 2
-    assert result["final"]["1:2"]["hp"] == 0 and result["final"]["1:2"]["alive"] is False
-    assert kinds(result, "死亡") == [dict(kinds(result, "死亡")[0], unit="1:2", by="0:1")]
+    assert [(a["actor"], a["kind"]) for a in acts] == [("0:1", "normal"), ("1:2", "ultimate")]
+    assert result["winner"] == 1 and result["reason"] == "全灭" and result["rounds"] == 1
+    assert result["final"]["0:1"]["hp"] == 0 and result["final"]["0:1"]["alive"] is False
+    assert kinds(result, "死亡") == [dict(kinds(result, "死亡")[0], unit="0:1", by="1:2")]
     assert [e["seq"] for e in result["log"]] == list(range(1, len(result["log"]) + 1))
 
 
@@ -69,7 +71,8 @@ def test_hero_bonus_applies_to_stats_hp_and_rates():
     result = Engine(make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)], heroes={"0": hero, "1": None}), {}).run()
     first = kinds(result, "伤害")[0]
     assert first["value"] == 750                     # 1.0 × (1 + 0.25) × (700 − 100)
-    assert kinds(result, "伤害")[1]["value"] == 320  # 1.0 × (1 − 0.2) × (600 − 200)
+    # 2026-11-03 受击回气：1:2 挨一下到 100，还手即超杀，受伤降低 20% 仍是同一个乘区
+    assert kinds(result, "伤害")[1]["value"] == 640  # 2.0 × (1 − 0.2) × (600 − 200)
     assert result["final"]["0:1"]["max_hp"] == 1050
 
 
@@ -115,7 +118,9 @@ def test_kill_trigger_adds_attack_with_limit():
     effects = kinds(result, "效果")
     assert [(e["unit"], e["key"], e["value"]) for e in effects] == [("0:1", "超物攻", 100), ("0:1", "超魔攻", 100)]
     mine = [h["value"] for h in kinds(result, "伤害") if h["actor"] == "0:1"]
-    assert mine == [500, 1200]          # 第 2 回合超杀：2.0 × (700 − 100)
+    # 2026-11-03 受击回气：0:1 在第 1 回合就挨过打、气势到 100，第 2 回合第一次出手已是超杀
+    # （2.0 × (600 − 100)）；击杀加攻 +100 后第二次 2.0 × (700 − 100) = 1200。
+    assert mine == [1000, 1200]
     assert result["reason"] == "回合上限"
 
 
@@ -177,16 +182,19 @@ def unit_vigours(result, uid):
 def test_after_action_hook_runs_before_normal_vigour_gain():
     units = [make_unit(0, 1, 0, plugins=["skill.vigour"]), make_unit(1, 2, 0, hp=10 ** 6, pa=0)]
     result = Engine(make_input(units, max_rounds=1), {"skill.vigour": vigour_plugin()}).run()
-    # 设计 3.2：钩子「出手后」→ 气势变化
-    assert unit_vigours(result, "0:1") == [("插件 skill.vigour", 50, 75), ("出手", 75, 125)]
+    # 设计 3.2：钩子「出手后」→ 气势变化。末条「受击」是 1:2 那一击打回来时的受击回气（+50）。
+    assert unit_vigours(result, "0:1") == [("插件 skill.vigour", 50, 75), ("出手", 75, 125),
+                                           ("受击", 125, 175)]
 
 
 def test_after_action_hook_runs_before_ultimate_vigour_reset():
     units = [make_unit(0, 1, 0, start_vigour=50, plugins=["skill.vigour"]),
              make_unit(1, 2, 0, hp=10 ** 6, pa=0)]
     result = Engine(make_input(units, max_rounds=1), {"skill.vigour": vigour_plugin()}).run()
-    assert unit_vigours(result, "0:1") == [("插件 skill.vigour", 100, 125), ("出手", 125, 0)]
-    assert result["final"]["0:1"]["vigour"] == 0
+    # 超杀清零后再挨 1:2 的一击：受击回气 +50，所以终值是 50 而不是 0（2026-11-03）
+    assert unit_vigours(result, "0:1") == [("插件 skill.vigour", 100, 125), ("出手", 125, 0),
+                                           ("受击", 0, 50)]
+    assert result["final"]["0:1"]["vigour"] == 50
 
 
 def test_hit_hook_runs_before_damage_deduction():
@@ -732,7 +740,7 @@ def test_extra_turn_timings():
 def test_extra_turn_from_queue_flag_in_run():
     g = load_plugin({"id": "g", "name": "g", "status": "待验证", "triggers": [
         {"when": "大回合开始", "target": "自身", "do": [{"effect": "额外回合", "when": "大回合末"}]}]})
-    me = make_unit(0, 1, 0, plugins=["g"])
+    me = make_unit(0, 1, 0, plugins=["g"], hp=10 ** 6)   # 血量给足：受击回气让 1:2 第一次出手就是超杀
     acts = [e for e in Engine(make_input([me, make_unit(1, 2, 0, hp=10 ** 7)], max_rounds=1), {"g": g}).run()["log"]
             if e["type"] == "出手"]
     assert [a["actor"] for a in acts] == ["0:1", "1:2", "0:1"]

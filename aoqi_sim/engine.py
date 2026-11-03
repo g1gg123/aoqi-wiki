@@ -197,6 +197,7 @@ class Engine(object):
         self.psychic_total = {0: 0, 1: 0}          # 阵营整场累计消耗的通灵之魂（通灵累计消耗条件使用）
         self.turn_actors = {0: [], 1: []}
         self.team_action_history = {0: [], 1: []}     # 各阵营整场的出手单位顺序（不随完整回合清空）
+        self._vigour_paid = set()                  # 本次出手里已经拿过「受击回气」的目标（多段只加一次）
         for team in (0, 1):
             for name, r in scene["resources"][str(team)].items():
                 self.resources[team][name] = {"value": r.get("value", 0), "max": r.get("max")}
@@ -1180,7 +1181,12 @@ class Engine(object):
 
     # ---- 奇迹五王（aoqi_sim/miracle.py）----
     def prepare_action(self, u):
-        """出手开始（决定段序之前）：[灵初·奇迹共缔]等 [出手开始] 时机的效果；每个单位的共缔由插件限次只结算一次。"""
+        """出手开始（决定段序之前）：[灵初·奇迹共缔]等 [出手开始] 时机的效果；每个单位的共缔由插件限次只结算一次。
+
+        同时清空「本次出手的受击回气已给过」集合：同一次出手对同一目标多段只 +50 一次
+        （口径见 `_on_hit_vigour`）。
+        """
+        self._vigour_paid.clear()
         self.fire("出手开始", actor=u)
 
     def miracle_plan(self, u):
@@ -1659,8 +1665,8 @@ class Engine(object):
             if not self.statuses.has(holder_uid, MORPH_STATUS):
                 self._unbind_morph(holder_uid)
 
-    def _normal_vigour_lingchu(self, unit):
-        """普攻是否按「有[灵初被动]的单位不加气势」处理（F 系列 S5，2026-10-21，待验证）。
+    def _lingchu_vigour(self, unit):
+        """该单位在气势规则上是否按「有[灵初被动]」处理（官方词条第 2 行「攻击与被攻击不会增加自身气势」）。
 
         变身期间（[变身]：6658 这类「变身为敌阵单位」）按被变身的**来源单位**判定：
         来源没有[灵初被动]（例如白板 166645）时，普攻照常 +50。证据 f4-c #12/#24：
@@ -1669,6 +1675,7 @@ class Engine(object):
         6658→7266；10-07 zx+暗天 #29/#63：6790→7152 与 7152）来源都是灵初单位、没有
         「变身为非灵初单位后普攻」的样本，零反例。[变身契约]（极变身为契约精灵）的契约
         本身是灵初，不涉及这条；纯模拟里来源单位缺失时退回看持有者自己。
+        受击侧（`_on_hit_vigour`）与出手侧（`_normal_vigour_lingchu`）共用这一个判据。
         """
         morph = self.statuses.get(unit.uid, MORPH_STATUS)
         source_uid = (morph.params or {}).get("source") if morph is not None else None
@@ -1676,6 +1683,46 @@ class Engine(object):
         if source is not None:
             return self.statuses.has(source.uid, "灵初被动")
         return self.statuses.has(unit.uid, "灵初被动")
+
+    def _normal_vigour_lingchu(self, unit):
+        """普攻是否按「有[灵初被动]的单位不加气势」处理（F 系列 S5，2026-10-21，待验证）。"""
+        return self._lingchu_vigour(unit)
+
+    def _on_hit_vigour(self, actor, target, immune, lethal=False):
+        """受击回气：非[灵初被动]单位被命中后 +50（2026-11-03 取证，见
+        docs/research/2026-11-04-受击气势-证据与实现.md）。
+
+        官方词条「[灵初被动]」（battleconfig EntryConfigXML，type=2）原文第 2、3 行：
+        「攻击与被攻击不会增加自身气势」「攻击满气势的目标不会增加目标气势」——两条合起来
+        就是：被攻击会加气势的是**非**灵初单位；灵初持有者攻击满气势目标时也不再给目标加。
+
+        95 场真实战报（`tmp/zhanyi/regen_6248_t10` 输入 + 各自战报）里，非灵初目标「命中且有
+        伤害」3584 条：受击前气势 <100 的 2084 条里除 18 条被击杀（战报不给 att_vgs）外全部
+        +50，攻方带[灵初被动]且目标已满（>=100）的 1382 条全部不加，攻方非灵初的 191 条
+        全部 +50（含 100→150、150→200 的越上限样本）；灵初目标 2569 条里 2562 条不加。
+        因此：
+        - 目标已被击杀（lethal，由调用方预判）→ 不加（战报 29/29 无 att_vgs）；
+        - 目标带[灵初被动]（按变身来源判定）→ 不加（第 2 行）；
+        - 攻方带[灵初被动]且目标气势已达上限（ult_threshold）→ 不加（第 3 行）；
+        - 其余每次命中 +hit_gain（默认 50），不设 100 硬顶（非灵初攻方打满气势目标仍 +50）。
+        多段口径（待验证）：同一次出手里同一个目标只加一次（`_vigour_paid` 在 `prepare_action`
+        里清空）。95 场里非灵初目标的**多段命中样本为 0**，无法正证；这里沿用仓库已定案的
+        「受击按出手计」口径（RULE_STATUS「状态持续计数」l3nr-a1/c2：一次出手对同一目标多段只算
+        1 次受击），而不是按段累加。
+        闪避不走这条路径（`strike` 在闪避分支就返回）；免疫由调用方传入 immune=True 跳过。
+        毁灭伤害与反击不经过这里（未建模，见证据笔记「未覆盖」）。
+        """
+        if lethal or immune or not target.alive:
+            return 0
+        if target.uid in self._vigour_paid:
+            return 0
+        if self._lingchu_vigour(target):
+            return 0
+        if (self._lingchu_vigour(actor)
+                and target.vigour >= self.rules["ult_threshold"]):
+            return 0
+        self._vigour_paid.add(target.uid)
+        return self.rules["hit_gain"]
 
     # ---- 额外出手与额外完整回合 ----
     def _is_servant(self, unit):
@@ -2634,6 +2681,13 @@ class Engine(object):
                     value = max(0, value - absorbed)
                     post_ops.append(lambda v, d=absorbed: max(0, v - d))
         hp_before = t.hp
+        # 受击回气（2026-11-03 取证，见 `_on_hit_vigour`）：非[灵初被动]单位被命中后 +50。
+        # 在扣血之前结算（气势变化先于伤害入日志），但按「这一击会不会打死它」预判：
+        # 战报里 29/29 条被击杀的受击记录都没有 att_vgs，所以致死一击不加。
+        lethal = dealt - min(t.shield, dealt) >= t.hp
+        hit_gain = self._on_hit_vigour(a, t, event_hit["immune"], lethal)
+        if hit_gain:
+            self.change_vigour(target_uid, hit_gain, "受击")
         ran_unscaled = None
         if ran is not None and value is not None:
             ran_unscaled = (self._apply_ops(ran, unscaled_ops) if unscaled_ops is not None else None)

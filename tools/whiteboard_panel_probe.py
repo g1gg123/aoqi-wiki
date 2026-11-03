@@ -212,7 +212,9 @@ def probe_case(name, code, out_root, case):
         inp_out = os.path.join(in_dir, "%s-%d.json" % (name, candidate))
         merged = regen.merge_unit_panels((old.get("sources") or {}).get("unit_panels") or [], uid, panel)
         overrides = regen.override_args(name)      # 试用时手动卸下的养成插件（冥皇/末炎的诛敌不息）
-        args = ["--affix", regen._affix(old)] + regen._panel_args(old, panel)
+        # 白板在阵营 0 的场次（f21-f4-b）uid 是 0:10001，不能按 regen 的默认 1:10001 合并，否则生成阶段
+        # 会报「战斗输入里没有单位 1:10001」。
+        args = ["--affix", regen._affix(old)] + regen._panel_args(old, panel, whiteboard_uid=uid)
         formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
         if formation:                             # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
             args += ["--code", formation]

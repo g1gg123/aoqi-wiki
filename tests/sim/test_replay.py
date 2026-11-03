@@ -29,7 +29,11 @@ def rec(index, actor, skill, hits=(), rnd=1, turn=1, regular=True, queues=None, 
 
 
 def units():
-    return [make_unit(0, 1, 0), make_unit(0, 3, 1), make_unit(1, 2, 0, hp=10 ** 6)]
+    # 2026-11-03 受击回气：非[灵初被动]单位被命中后 +50。开战气势默认 50（initial.BASE_VIGOUR），
+    # 防守方挨一下就到 100、下一次出手必是超杀，本条合成战报里「挨一下仍放普攻」的场景就不成立了，
+    # 所以防守方显式用 initial 把开战气势压到 0（挨一下 50 → 仍然普攻）。
+    return [make_unit(0, 1, 0), make_unit(0, 3, 1),
+            make_unit(1, 2, 0, hp=10 ** 6, initial={"max_hp": 10 ** 6, "hp": 10 ** 6, "vigour": 0})]
 
 
 def battle(records):

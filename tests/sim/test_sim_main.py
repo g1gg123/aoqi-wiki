@@ -117,9 +117,10 @@ def test_run_writes_result_and_log(tmp_path):
     code = app.main(["run", "--input", inp, "--plugins", str(plugins), "--out", str(tmp_path / "out")])
     assert code == 0
     result = json.loads((tmp_path / "out" / "sim-result.json").read_text(encoding="utf-8"))
-    assert result["winner"] == 0
+    # 2026-11-03 受击回气：先手的 0:1 打一下就把 1:2 喂到 100，1:2 反手超杀（1000）直接打死 0:1
+    assert result["winner"] == 1
     text = (tmp_path / "out" / "sim-log.txt").read_text(encoding="utf-8")
-    assert "胜方：0" in text and "单位1" in text
+    assert "胜方：1" in text and "单位1" in text
 
 
 def test_run_rejects_bad_input_without_traceback(tmp_path, capsys):

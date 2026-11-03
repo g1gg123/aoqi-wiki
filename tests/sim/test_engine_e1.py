@@ -91,7 +91,10 @@ def test_target_focus_and_hidden(focus, hidden, expected):
         engine.add_status(uid, Status("隐身", "测试"), "测试")
     act(engine)
     assert next(event for event in engine.log if event["type"] == "伤害")["target"] == expected
-    assert RULE_STATUS["集中与隐身"] == "待验证（集中优先、隐身排除，全员隐身时失效）"
+    # 2026-11-04（t12）：条目末尾追加了「[解神印记]越过[隐身]」的例外（只对带[解神掌控]的单位）；
+    # 2026-11-04（第七轮集成）：等级由「待验证」升为「部分验证」（598/598 重写、219 场无真反例）。
+    # 两者都只锁开头口径，不要求整串逐字相等。
+    assert RULE_STATUS["集中与隐身"].startswith("部分验证（集中优先")
 
 
 def test_explicit_targets_are_not_redirected():
@@ -339,10 +342,11 @@ def test_tiansha_stargod_only_triggers_once():
     engine.begin()
     act(engine)
     assert engine.units["1:2"].hp == 1499500
-    assert engine.units["1:2"].vigour == 50
+    # 2026-11-03 受击回气：150 挨打 +50 → 200，随后[天煞孤星]把它压回 100
+    assert engine.units["1:2"].vigour == 100
     act(engine)
     assert engine.units["1:2"].hp == 1499000
-    assert engine.units["1:2"].vigour == 50
+    assert engine.units["1:2"].vigour == 150       # 再一次受击回气 +50
     assert len([event for event in engine.log if event["type"] == "伤害"
                 and event["damage_type"] == "毁灭"]) == 1
 

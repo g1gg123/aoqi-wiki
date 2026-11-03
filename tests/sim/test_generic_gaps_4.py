@@ -242,7 +242,8 @@ def test_future_form_tier_effects_on_engine():
     engine.begin()
     engine.begin_round(1)
     engine.execute(engine.units["0:7028"], "normal", form_normal, targets=["1:9"])
-    assert engine.units["1:9"].vigour == 200
+    # 2026-11-03 受击回气：起始 50 + 面板 250 = 300，受击 +50 到 350，再被降 100 → 250
+    assert engine.units["1:9"].vigour == 250
     engine.execute(engine.units["0:7028"], "normal", form_normal, targets=["1:9"])
     tier_events = [entry for entry in engine.log
                    if entry.get("type") == "状态" and entry.get("name") == "伤害提升"]
@@ -258,7 +259,7 @@ def test_future_form_tier_effects_on_engine():
     engine2.begin()
     engine2.begin_round(1)
     engine2.execute(engine2.units["0:7028"], "normal", form2, targets=["1:8"])
-    assert engine2.units["1:8"].vigour == 300                       # 起始气势 50 + 面板 250
+    assert engine2.units["1:8"].vigour == 350       # 起始气势 50 + 面板 250 + 受击 50（降气势被抵抗）
     assert engine2.powers[("1:8", "抵抗之力")] == 135
 
 

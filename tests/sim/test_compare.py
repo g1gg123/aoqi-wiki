@@ -13,23 +13,28 @@ def act(index, actor, skill, target, value, rn=1, prn=1, critical=False, block=F
                         {"team_id": 9, "fighter_id": 9, "raw": {"tn": {"ahp": 1}}}]}
 
 
-def duel_report(last_value=1000, critical=False):
+def duel_report(last_value=1500, critical=False):
+    # 2026-11-03 受击回气：挨打的一方 +50。开战气势 50 的 1:2 挨一下就到 100，
+    # 它那一次出手是超杀（202 = make_unit(1, 2) 的超杀技，倍率压到 1.0 让数值仍是 500）；
+    # 0:1 挨了反手一击后气势 150，超杀带 1.5 倍气势加成 → 1500。
     return {"actions": [
         {"index": 0, "kind": "representer_event", "source": None, "targets": []},
         act(1, (0, 1), 101, (1, 2), 500, prn=1),
-        act(2, (1, 2), 102, (0, 1), 500, prn=1),
+        act(2, (1, 2), 202, (0, 1), 500, prn=1),
         act(3, (0, 1), 201, (1, 2), last_value, rn=2, prn=1, critical=critical)]}
 
 
 def run(report):
-    data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0)], rules={"restraint": "off"})
+    data = make_input([make_unit(0, 1, 0), make_unit(1, 2, 0, ultimate=1.0)],
+                      rules={"restraint": "off"})
     return Engine(data, {}, judge=Judge(injected=injected_judgements(report))).run()
 
 
 def test_report_actions_and_injection():
     acts = report_actions(duel_report())
+    # 1:2 挨了一下就到 100，按超杀 202 记；0:1 挨反手后 150，超杀 201 带 1.5 倍气势加成 → 1500
     assert [(a["actor"], a["skill_id"], a["hits"][0]["value"]) for a in acts] == [
-        ("0:1", 101, 500), ("1:2", 102, 500), ("0:1", 201, 1000)]
+        ("0:1", 101, 500), ("1:2", 202, 500), ("0:1", 201, 1500)]
     assert len(acts[0]["hits"]) == 1                       # 没有伤害字段的目标记录不算命中
     inj = injected_judgements(duel_report(critical=True))
     assert inj[("0:1", "1:2", 2)] == {"critical": True, "block": False}
@@ -43,11 +48,11 @@ def test_compare_equal():
 
 
 def test_compare_numeric_difference():
-    report = duel_report(last_value=999)
+    report = duel_report(last_value=1499)
     out = compare(run(report), report)
     d = out["first_difference"]
     assert out["status"] == "diverged" and d["action"] == 3 and d["category"] == "数值偏差"
-    assert d["simulated"]["hits"][0]["value"] == 1000 and d["reported"]["hits"][0]["value"] == 999
+    assert d["simulated"]["hits"][0]["value"] == 1500 and d["reported"]["hits"][0]["value"] == 1499
 
 
 def test_compare_rule_difference_and_count():
