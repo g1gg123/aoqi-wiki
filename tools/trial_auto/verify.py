@@ -264,14 +264,18 @@ def _check_sides(fighters, left_team, right_team, expected, base_of, battle):
 
 
 # ---------------------------------------------------------------- 白板开战生命
-def _check_whiteboard(fighters, whiteboard, hero_hp=None, teams=None):
-    """白板开战生命核对：`定值 <= 战报开战生命 - 声明生命 <= 定值 + 10000`。
+def _check_whiteboard(fighters, whiteboard, hero_hp=None, teams=None, hero_skill_hp=None):
+    """白板开战生命核对：`定值 + 英雄技生命 <= 战报开战生命 - 声明生命 <= 定值 + 英雄技生命 + 10000`。
 
     `hero_hp` 是调用方注入的 `callable(fighters) -> {team_id: 生命定值}`（见
     `run_batch.whiteboard_hero_hp`：定值由官方 `src["almighty"]` 原文经
     `carry_runtime.hero_hp_value` 解析，校验器不写死数值）。只有 `teams`
     （**已经核对通过的那个朝向**的两个阵营）参与：没确认朝向、或解析不出定值时按 0 算，
     保持原来的严格判定。浮动窗口 0–10000 与其它检测一概不动。
+
+    `hero_skill_hp` 是 `{"left": N, "right": M}`：该场代码声明的**英雄技**属性效果里的
+    「生命值提升 N 点」（2026-11-04 B1：7266 英雄技 307266 给己阵精灵 +50000，同阵白板也吃，
+    战报 1000054474 = 10 亿 + 50000 + 4474 浮动）。核对时按朝向把对应一侧的加成加进预期。
     """
     rows = []
     problems = []
@@ -293,8 +297,14 @@ def _check_whiteboard(fighters, whiteboard, hero_hp=None, teams=None):
         max_hp = _int_or_none(fighter.get("max_hp"))
         bonus = _int_or_none(bonus_by_team.get(team)) if team in (teams or ()) else 0
         bonus = bonus if bonus and bonus > 0 else 0
+        skill_bonus = 0
+        if teams and isinstance(hero_skill_hp, dict):
+            side = "left" if team == teams[0] else "right"
+            raw = _int_or_none(hero_skill_hp.get(side))
+            skill_bonus = raw if raw and raw > 0 else 0
+        total_bonus = bonus + skill_bonus
         row = {"team": team, "slot": slot, "max_hp": max_hp, "declared": declared,
-               "hero_hp": bonus, "diff": None}
+               "hero_hp": bonus, "hero_skill_hp": skill_bonus, "diff": None}
         if max_hp is None:
             problems.append("白板（%s 阵营 %s 号格）战报没有开战生命上限，无法核对白板声明"
                             % (team, slot))
@@ -303,12 +313,17 @@ def _check_whiteboard(fighters, whiteboard, hero_hp=None, teams=None):
         diff = max_hp - declared
         row["diff"] = diff
         rows.append(row)
-        if not bonus <= diff <= bonus + WHITEBOARD_HP_BONUS_MAX:
-            extra = ("（含同阵超级英雄生命定值 +%d）" % bonus) if bonus else ""
+        if not total_bonus <= diff <= total_bonus + WHITEBOARD_HP_BONUS_MAX:
+            parts = []
+            if bonus:
+                parts.append("超级英雄生命定值 +%d" % bonus)
+            if skill_bonus:
+                parts.append("英雄技属性生命 +%d" % skill_bonus)
+            extra = ("（含同阵 %s）" % "、".join(parts)) if parts else ""
             problems.append("白板开战生命不符：%s 阵营 %s 号格 战报 %d，声明生命 %d%s"
                             "（差 %d，应在 %d–%d，说明白板数值被重置或声明写错）"
                             % (team, slot, max_hp, declared, extra, diff,
-                               bonus, bonus + WHITEBOARD_HP_BONUS_MAX))
+                               total_bonus, total_bonus + WHITEBOARD_HP_BONUS_MAX))
     return rows, problems
 
 
@@ -320,7 +335,8 @@ def _result(ok, kind, left_team, uncertain, problems, notes, whiteboard=None):
             "whiteboard": list(whiteboard or [])}
 
 
-def verify_battle(battle, left_code, right_code, base_of, whiteboard=None, hero_hp=None):
+def verify_battle(battle, left_code, right_code, base_of, whiteboard=None, hero_hp=None,
+                  hero_skill_hp=None):
     """核对一场战报与左右两段代码是否一致。
 
     返回 `{"ok", "kind", "orientation", "problems", "notes", "whiteboard"}`：
@@ -336,6 +352,8 @@ def verify_battle(battle, left_code, right_code, base_of, whiteboard=None, hero_
     `hero_hp` 是 `callable(fighters) -> {team_id: 官方超级英雄生命定值}`（可省）：
     只在**朝向核对通过之后**、只对那个朝向的两个阵营计入白板开战生命预期
     （`aoqi_sim.inputs._trial_super_hp` 同一口径，解析实现见 `run_batch.whiteboard_hero_hp`）。
+    `hero_skill_hp` 是 `{"left": N, "right": M}`：该场代码声明的英雄技属性效果里的
+    「生命值提升 N 点」（实现见 `run_batch.hero_skill_hp`），按朝向计入同阵白板（2026-11-04）。
     """
     if not isinstance(battle, dict):
         return _result(False, "mismatch", None, False, ["战报结构不是对象，无法核对"], [])
@@ -362,7 +380,8 @@ def verify_battle(battle, left_code, right_code, base_of, whiteboard=None, hero_
         if whiteboard is not None:
             # 只把**已核对通过的那个朝向**的两支阵营的官方生命定值计进去
             rows, problems = _check_whiteboard(fighters, whiteboard, hero_hp=hero_hp,
-                                               teams=(left_team, right_team))
+                                               teams=(left_team, right_team),
+                                               hero_skill_hp=hero_skill_hp)
             result["whiteboard"] = rows
             if problems:
                 result["ok"] = False

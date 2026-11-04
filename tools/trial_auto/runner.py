@@ -158,6 +158,9 @@ class Deps(object):
     - `hero_hp(fighters)`：按战报阵营算官方「超级英雄生命定值」
       （`{team_id: 生命值}`，真实实现见 `run_batch.whiteboard_hero_hp`）。缺省不注入
       = 白板开战生命只核声明值本身（旧口径）。
+    - `hero_skill_hp(exp)`：按该场代码里声明的英雄技原文算「生命值提升 N 点」的属性加成
+      （`{"left": N, "right": M}`，真实实现见 `run_batch.hero_skill_hp`）。同阵白板也吃
+      这份加成（2026-11-04 B1：7266 英雄技 307266 生命 +50000）。缺省不注入 = 不计。
     """
 
     def __init__(self, clicker=None, paste_import=None, import_ok=None,
@@ -165,7 +168,8 @@ class Deps(object):
                  goto_trial_setup=None, discard_raw=None, parse=None,
                  base_of=None, desktop_locked=None, recover=None,
                  sleep=None, log=None, should_abort=None, apply_bonus=None,
-                 clock=None, apply_cultivation=None, hero_hp=None):
+                 clock=None, apply_cultivation=None, hero_hp=None,
+                 hero_skill_hp=None):
         self.clicker = clicker
         self.paste_import = paste_import
         self.import_ok = import_ok
@@ -187,6 +191,7 @@ class Deps(object):
         # 白板开战生命的官方「超级英雄生命定值」解析器（`callable(fighters) -> {team: 定值}`）：
         # 同阵有 7580 时天觉技英雄部分的「己阵精灵增加生命 N 点」会加在白板上（2026-10-30）
         self.hero_hp = hero_hp
+        self.hero_skill_hp = hero_skill_hp
 
 
 # ---------------------------------------------------------------- 落盘
@@ -260,9 +265,18 @@ def _success_check(parsed, exp, deps, whiteboard):
         return "other", "检查结果里没有可核对的战报对象", None, None
     try:
         base_of = _dep(deps, "base_of")
+        skill_hp = _maybe_dep(deps, "hero_skill_hp")
+        if callable(skill_hp):
+            try:
+                skill_hp = skill_hp(exp)
+            except Exception:  # noqa: BLE001 解析失败按「不计」处理，不能让核对崩
+                skill_hp = None
+        else:
+            skill_hp = None
         verified = verify_mod.verify_battle(battle, exp.get("left_code"), exp.get("right_code"),
                                             base_of, whiteboard=whiteboard,
-                                            hero_hp=_maybe_dep(deps, "hero_hp"))
+                                            hero_hp=_maybe_dep(deps, "hero_hp"),
+                                            hero_skill_hp=skill_hp)
     except Exception as exc:  # noqa: BLE001 核对本身崩了也只能算本场失败，不能当成功
         return "other", "战报核对异常：%s: %s" % (type(exc).__name__, exc), None, None
     if not verified.get("ok"):

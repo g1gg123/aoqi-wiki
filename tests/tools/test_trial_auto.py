@@ -1660,3 +1660,56 @@ def test_build_deps_passes_hero_hp(monkeypatch):
     hero_hp = captured.get("hero_hp")
     assert callable(hero_hp)
     assert hero_hp([_hero_fighter(1, 1, SUPER_HERO_RACE, 0)]) == {1: 50000}
+
+
+# ---------------------------------------------------------------- 英雄技属性生命（2026-11-04 B1）
+def _hero_skill_src(desc="属性效果：己阵精灵获得超物攻、超魔攻、超物防、超魔防、生命值提升50000点，"
+                        "伤害提升25%，受伤降低20%"):
+    return {"skills": {"307266": {"name": "光辉圣仪", "desc": desc}}}
+
+
+def _code_with_hero(hero_skill, pets=({"p": 0, "r": 7266},)):
+    obj = {"v": 0, "ps": list(pets), "i": 17, "a": 0}
+    if hero_skill:
+        obj["sc"] = {"h": {"i": hero_skill}}
+    return game_encode(obj)
+
+
+def test_hero_skill_hp_parses_life_value():
+    """B1 实测：7266 英雄技 307266「生命值提升50000点」→ 同阵白板也吃，核对要按朝向计。"""
+    src = _hero_skill_src()
+    exp = {"left_code": _code_with_hero(307266), "right_code": _code_with_hero(0)}
+    assert run_batch_mod.hero_skill_hp([exp], src)(exp) == {"left": 50000, "right": 0}
+
+
+def test_hero_skill_hp_ignores_percent_and_unknown():
+    """百分比写法、资源缺表、代码没写英雄技 → 一律 0（保持严格判定）。"""
+    exp = {"left_code": _code_with_hero(307266), "right_code": _code_with_hero(0)}
+    percent = _hero_skill_src("属性效果：己阵精灵生命值提升20%")
+    assert run_batch_mod.hero_skill_hp([exp], percent)(exp) == {"left": 0, "right": 0}
+    assert run_batch_mod.hero_skill_hp([exp], {})(exp) == {"left": 0, "right": 0}
+    no_hero = {"left_code": _code_with_hero(0), "right_code": _code_with_hero(0)}
+    assert run_batch_mod.hero_skill_hp([no_hero], _hero_skill_src())(no_hero) == {
+        "left": 0, "right": 0}
+
+
+def test_build_deps_passes_hero_skill_hp(monkeypatch):
+    """`_build_deps` 把「英雄技生命加成」解析器挂到 Deps 上，且只对本场代码里声明的英雄技生效。"""
+    src = _hero_skill_src()
+    captured = {}
+    exp = {"left_code": _code_with_hero(307266), "right_code": _code_with_hero(0)}
+
+    class _Stop(Exception):
+        pass
+
+    def _fake_deps(**kwargs):
+        captured.update(kwargs)
+        raise _Stop()
+
+    monkeypatch.setattr(run_batch_mod.runner, "Deps", _fake_deps)
+    with pytest.raises(_Stop):
+        run_batch_mod._build_deps(None, None, "out", "wm_char", lambda _m: None, src,
+                                  experiments=[exp])
+    skill_hp = captured.get("hero_skill_hp")
+    assert callable(skill_hp)
+    assert skill_hp(exp) == {"left": 50000, "right": 0}

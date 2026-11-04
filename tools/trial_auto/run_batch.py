@@ -34,6 +34,7 @@
 """
 import argparse
 import os
+import re
 import sys
 import time
 
@@ -363,6 +364,50 @@ def whiteboard_hero_hp(src):
     return _hero_hp
 
 
+HERO_SKILL_LIFE_RE = re.compile(r"生命值(?:提升|增加)\s*(\d+)\s*点")
+
+
+def hero_skill_hp(experiments, src):
+    """按代码里声明的英雄技原文解析「生命值提升 N 点」，供白板开战生命核对使用。
+
+    2026-11-04 B1 实测：左阵 7266 英雄技 307266「光辉圣仪」的属性效果是
+    「己阵精灵获得…生命值提升50000点」，**同阵白板也吃这份加成**——战报开战生命
+    1000054474 = 声明 10 亿 + 50000 + 4474（白板自身浮动），而原来的核对只计
+    「超级英雄生命定值」，差 54474 超出 0–10000 窗口，直接停批。
+
+    这里从官方 `src["skills"][英雄技号]["desc"]` 里读原文，只认定值写法
+    「生命值提升 N 点 / 生命值增加 N 点」；百分比写法或解析不出时按 0（保持严格判定）。
+    返回 `callable(exp) -> {"left": 生命加成, "right": 生命加成}`，供核对按朝向取。
+    """
+    skills = (src or {}).get("skills") or {}
+    cache = {}
+
+    def _amount(skill_id):
+        if not skill_id:
+            return 0
+        if skill_id in cache:
+            return cache[skill_id]
+        info = skills.get(str(skill_id)) or skills.get(skill_id) or {}
+        desc = info.get("desc") if isinstance(info, dict) else ""
+        match = HERO_SKILL_LIFE_RE.search(desc or "")
+        amount = int(match.group(1)) if match else 0
+        cache[skill_id] = amount
+        return amount
+
+    def _for(exp):
+        out = {"left": 0, "right": 0}
+        if not isinstance(exp, dict):
+            return out
+        for side in ("left", "right"):
+            parsed = game_parse(exp.get("%s_code" % side))
+            obj = (parsed or {}).get("object") or {}
+            hero = (((obj.get("sc") or {}).get("h") or {}).get("i") or 0)
+            out[side] = _amount(hero)
+        return out
+
+    return _for
+
+
 # ---------------------------------------------------------------- 左阵皮肤检查（2026-10-26，M2 前）
 SKIN_HINT = "精灵试用左阵用未拥有的皮肤会被游戏静默拒绝，请改用本体编号"
 
@@ -624,7 +669,8 @@ IMPORT_RETRIES = 2          # 「代码有误」时重输的次数
 IMPORT_REJECTED = "rejected"  # 单次导入：游戏判代码有误
 
 
-def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=None):
+def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=None,
+                experiments=None):
     """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。
 
     `skip_import_sides` 是 `--debug-skip-import` 的侧列表：命中的那一侧用
@@ -789,6 +835,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
         parse=runner.default_parse,
         base_of=make_base_of(src),
         hero_hp=whiteboard_hero_hp(src),
+        hero_skill_hp=hero_skill_hp(experiments, src),
         desktop_locked=system.desktop_locked,
         recover=lambda: ui_trial.recover_after_abort(hwnd, clicker, log=log),
         sleep=_pause,
@@ -915,7 +962,8 @@ def main(argv=None):
         return 3
 
     deps, cleanup = _build_deps(hwnd, target, args.out, args.strategy, _print_line, src,
-                               skip_import_sides=skip_sides)
+                               skip_import_sides=skip_sides,
+                               experiments=batch.get("experiments"))
     outcome = {"results": [], "stopped": False, "stop_reason": None, "unrun": []}
     interrupted = False
     system.keep_awake()

@@ -50,9 +50,9 @@ LEFT = _code([{"p": 4, "r": 7580}])
 RIGHT = _code([{"p": 2, "r": 6400}])
 
 
-def _verify(fighters, left, right, whiteboard=None, heroes=None):
+def _verify(fighters, left, right, whiteboard=None, heroes=None, hero_skill_hp=None):
     return verify_mod.verify_battle(_battle(fighters, heroes=heroes), left, right, base_of,
-                                    whiteboard=whiteboard)
+                                    whiteboard=whiteboard, hero_skill_hp=hero_skill_hp)
 
 
 # ---------------------------------------------------------------- 接口
@@ -270,6 +270,39 @@ def test_whiteboard_not_declared_skips_hp_check():
     result = _verify([_f(1, 1, 7580, 4), _f(2, 1, 6400, 2)], LEFT, RIGHT)
     assert result["ok"] is True
     assert result["whiteboard"] == []
+
+
+# ---------------------------------------------------------------- 英雄技属性生命（2026-11-04）
+def test_whiteboard_hp_hero_skill_bonus_ok():
+    """7266 英雄技 307266「生命值提升50000点」同阵白板也吃：差 54474 在 +50000 的窗口内。"""
+    result = _verify([_f(1, 1, 166645, 4, max_hp=1000000000 + 50000 + 4474),
+                      _f(2, 1, 6400, 2)],
+                     WB_LEFT, RIGHT, whiteboard=WB,
+                     hero_skill_hp={"left": 50000, "right": 0})
+    assert result["ok"] is True
+    row = result["whiteboard"][0]
+    assert row["hero_skill_hp"] == 50000
+    assert row["diff"] == 54474
+
+
+def test_whiteboard_hp_hero_skill_bonus_only_same_side():
+    """加成只计给声明英雄技的那一侧：白板在左、加成写在右 → 仍判不符。"""
+    result = _verify([_f(1, 1, 166645, 4, max_hp=1000000000 + 50000 + 4474),
+                      _f(2, 1, 6400, 2)],
+                     WB_LEFT, RIGHT, whiteboard=WB,
+                     hero_skill_hp={"left": 0, "right": 50000})
+    assert result["ok"] is False
+    assert result["kind"] == "whiteboard"
+
+
+def test_whiteboard_hp_hero_skill_bonus_overflow_fails():
+    """英雄技加成之后仍超出 0–10000 浮动窗 → 判不符（窗口本身不放宽）。"""
+    result = _verify([_f(1, 1, 166645, 4, max_hp=1000000000 + 50000 + 10001),
+                      _f(2, 1, 6400, 2)],
+                     WB_LEFT, RIGHT, whiteboard=WB,
+                     hero_skill_hp={"left": 50000, "right": 0})
+    assert result["ok"] is False
+    assert result["kind"] == "whiteboard"
 
 
 def _with_ics(fighter, ics):
