@@ -38,6 +38,11 @@ REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「�
 MORPH_STATUS = "变身"
 # 持有者死亡时清除的状态（阶段 0 已有战报：连携储备 5/5、隐身 12/12 在击杀那条记录清除）
 DEATH_CLEARED_STATUSES = frozenset(("连携储备", "隐身"))
+# 每个完整回合全阵「额外出手（连携）」的总条数硬上限：直接授予 4 次之外，[连携储备] → [连携] 的转换
+# 不占那 4 次（t24，t20 §10.2 方案 A），但仍要有总量保护防死循环。取 6 的依据：第二批试用 B3b 的
+# r7-b3b-cap5-1/2 csn=1 战报「4 个授予事件 / 5 次额度 / 实际 8 条」里，8 条中 3 条来源未定（不在本单），
+# 已知能被解释的只有 5 条 ⇒ 先按 6 留一格余量，等来源拆清再定。
+COMBO_TOTAL_LIMIT = 6
 # 技能子句插件 ID（装配时为 子句:<raceId>:<normal/ultimate>:N）：变身时复制来源单位的、关闭持有者自身的
 SKILL_CLAUSE_ID = re.compile(r"^子句:\d+:(normal|ultimate):")
 # 异灵超杀的额外出手类型（规格第二节 A2）：不消耗异灵自身的气势
@@ -257,7 +262,9 @@ class Engine(object):
         self.reported_restraint = set()            # 属性克制的同一原因、同一单位只报一次
         # 按极限战斗力选目标、候选全部缺 power_max 的统一提示（第 2 批 F3）：同一场同一条只写一次
         self.power_fallback_reported = set()
-        self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数
+        self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数（直接授予额度）
+        self.combo_total = {0: 0, 1: 0}           # 本完整回合已排的额外出手条数（含储备转换，见 COMBO_TOTAL_LIMIT）
+        self.combo_reserve = {}                   # uid → 还没入队的「储备转换」连携份数（不占 combo_used）
         self.first_team = None                    # 整场的先手方（第一个大回合决定）
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
         self.acting_extra = None                  # 正在执行的额外出手类型
@@ -750,6 +757,10 @@ class Engine(object):
         for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
             self._tick(u.uid, "完整回合" if u.team == side else "对方完整回合")
         self.combo_used[side] = 0
+        # t24：每完整回合的额外出手总条数（含储备转换）与「储备转换未入队」计数也在这里清账
+        self.combo_total[side] = 0
+        self.combo_reserve = {uid: count for uid, count in self.combo_reserve.items()
+                              if uid in self.units and self.units[uid].team != side}
         self.turn_actors[side].clear()
         self._emit({"type": "完整回合结束", "team": side, "team_turn": self.team_turns[side]})
 
@@ -974,8 +985,13 @@ class Engine(object):
         异灵只以 0 生命出现在目标列表里、从未受到伤害），待验证。"""
         return (unit.spec.get("relation") or {}).get("kind") != "异灵"
 
-    def pick_target(self, u, skill, report=True, exclude=()):
-        """单体技能的默认目标：[集中]（全体/横向/纵向）、[隐身]与技能选目标规则（rules/target）。没有可选目标时返回 None。"""
+    def pick_target(self, u, skill, report=True, exclude=(), allow_hidden_fallback=True):
+        """单体技能的默认目标：[集中]（全体/横向/纵向）、[隐身]与技能选目标规则（rules/target）。没有可选目标时返回 None。
+
+        `allow_hidden_fallback=False`：可见单位都被排除时返回 None，不再退回选[隐身]单位。
+        仅由 `pick_targets` 在「开选前敌阵并非全员隐身」的多目标场景传 False（t24）；
+        默认 True 保持单目标与既有调用的原行为（见 docs/research/2026-11-04-引擎两处选目标与连携额度修正.md）。
+        """
         excluded = set(exclude or ())
         enemies = [(e.uid, e.slot) for e in self.units.values()
                    if e.team != u.team and e.alive and e.uid not in excluded and self._attackable(e)]
@@ -1017,7 +1033,8 @@ class Engine(object):
             all_missing_power = bool(power) and all(value is None for value in power.values())
             tuid = pick_by_rule(target_rule, u.slot, enemies, focus, hidden, power, restrained,
                                 health=health, marked=marked, no_action=no_action,
-                                report_unsupported=self.report_power_fallback)
+                                report_unsupported=self.report_power_fallback,
+                                allow_hidden_fallback=allow_hidden_fallback)
             if tuid is not None:
                 return tuid
             if report and not overridden and not (
@@ -1026,11 +1043,21 @@ class Engine(object):
                 # 这里只保留「部分候选缺数据」的旧提示。
                 self.unsupported("技能 %s 的选目标规则需要极限战斗力，按默认规则选目标" % skill["id"],
                                  "技能 %s" % skill["id"])
-        return pick_with_status(u.slot, enemies, focus, hidden)
+        return pick_with_status(u.slot, enemies, focus, hidden,
+                                allow_hidden_fallback=allow_hidden_fallback)
 
     def pick_targets(self, u, skill, count, report=True, exclude=()):
-        """按单体技能原有选目标规则逐个补选不同的存活敌方。"""
+        """按单体技能原有选目标规则逐个补选不同的存活敌方。
+
+        多目标技能**开选前**算一次「敌阵是否全员隐身」，并把它作为后续每个目标位的
+        `allow_hidden_fallback`（t24，依据第二批试用 B4b 的 r7-b4-pair-1/2 #8 与 t20 §9.4）：
+        只要开选前还有可见单位，后续目标位在可见单位被排除后就返回 None（少打一位），
+        不再退回去打[隐身]单位；开选前全员隐身（r7-b4-solo 那两条）仍走旧口径。
+        """
         rule = skill.get("target_rule") or {}
+        allow_hidden_fallback = all(
+            self.statuses.has(enemy.uid, "隐身") for enemy in self.units.values()
+            if enemy.team != u.team and enemy.alive and self._attackable(enemy))
         if rule.get("kind") == "各横排首位":
             excluded = set(exclude or ())
             picked = []
@@ -1050,7 +1077,8 @@ class Engine(object):
                     continue
                 front = min(candidates, key=lambda enemy: (enemy[1] // 3, enemy[0]))
                 available = [enemy for enemy in enemies if enemy[0] not in excluded]
-                target = pick_with_status(u.slot, available, focus, hidden, base_uid=front[0])
+                target = pick_with_status(u.slot, available, focus, hidden, base_uid=front[0],
+                                          allow_hidden_fallback=allow_hidden_fallback)
                 if target is not None:
                     picked.append(target)
                     excluded.add(target)
@@ -1117,7 +1145,8 @@ class Engine(object):
         picked = []
         for index in range(count):
             target = self.pick_target(u, skill, report=report and index == 0,
-                                      exclude=tuple(exclude) + tuple(picked))
+                                      exclude=tuple(exclude) + tuple(picked),
+                                      allow_hidden_fallback=allow_hidden_fallback)
             if target is None:
                 break
             picked.append(target)
@@ -1527,6 +1556,9 @@ class Engine(object):
                 if had_link_reserve and self.statuses.has(u.uid, "连携储备"):
                     self.consume_status(u.uid, "连携储备", "连携储备")
                     self.grant_extra_action(u.uid, "连携", "连携储备")
+                    # t24：这份待发连携来自「[连携储备] → [连携]」转换，不占每完整回合 4 次直接授予额度；
+                    # 记在 combo_reserve 上，`_trigger_links` 认领时就不加 combo_used（仍受 COMBO_TOTAL_LIMIT 保护）。
+                    self.combo_reserve[u.uid] = self.combo_reserve.get(u.uid, 0) + 1
             self._trigger_links(u)
         self._settle_borrowed_crit(u)
         return predicted
@@ -1788,7 +1820,14 @@ class Engine(object):
                     "value": unit.active_crit_bonus, "source": status.source})
 
     def _trigger_links(self, actor):
-        """出手结束后结算待发连携：按格子编号，每个完整回合全阵最多 4 次（待验证）。"""
+        """出手结束后结算待发连携：按格子编号，每个完整回合全阵最多 4 次「直接授予」（待验证）。
+
+        t24（t20 §10.2 方案 A，依据第二批试用 B3b 的 r7-b3b-cap5-1/2 csn=1 共 8 条额外出手、
+        其中至少 1 条由储备转换而来）：`[连携储备] → [连携]` 转换出来的待发连携**不占**那 4 次额度，
+        但仍与直接授予一起受 `COMBO_TOTAL_LIMIT` 的每完整回合总量保护（防死循环）。
+        储备转换本身有界：一次转换消耗 1 份[连携储备]（`_execute` 里 consume 后才 grant），
+        所以 `combo_reserve` 里记的份数永远不超过实际消耗掉的储备份数。
+        """
         if self.rules["combo_trigger"] == "self":
             holders = [actor]
         else:
@@ -1802,12 +1841,24 @@ class Engine(object):
                 continue
             if not self.statuses.has(u.uid, "待发连携"):
                 continue
-            if self.combo_used[u.team] >= 4:
+            reserve = self.combo_reserve.get(u.uid, 0) > 0
+            if not reserve and self.combo_used[u.team] >= 4:
                 self._emit({"type": "效果", "effect": "额外出手", "unit": u.uid, "kind": "连携",
                             "note": "本完整回合连携已达 4 次", "source": "待发连携"})
                 break
+            if self.combo_total[u.team] >= COMBO_TOTAL_LIMIT:
+                self._emit({"type": "效果", "effect": "额外出手", "unit": u.uid, "kind": "连携",
+                            "note": "本完整回合额外出手已达 %d 条" % COMBO_TOTAL_LIMIT,
+                            "source": "待发连携"})
+                break
             self.consume_status(u.uid, "待发连携", "待发连携")
-            self.combo_used[u.team] += 1
+            if reserve:
+                self.combo_reserve[u.uid] -= 1
+                if self.combo_reserve[u.uid] <= 0:
+                    del self.combo_reserve[u.uid]
+            else:
+                self.combo_used[u.team] += 1
+            self.combo_total[u.team] += 1
             self.pending_extra.append((u.uid, "连携"))
 
     def peek_extra(self):
