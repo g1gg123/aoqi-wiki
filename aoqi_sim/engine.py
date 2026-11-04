@@ -38,11 +38,11 @@ REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「�
 MORPH_STATUS = "变身"
 # 持有者死亡时清除的状态（阶段 0 已有战报：连携储备 5/5、隐身 12/12 在击杀那条记录清除）
 DEATH_CLEARED_STATUSES = frozenset(("连携储备", "隐身"))
-# 每个完整回合全阵「额外出手（连携）」的总条数硬上限：直接授予 4 次之外，[连携储备] → [连携] 的转换
-# 不占那 4 次（t24，t20 §10.2 方案 A），但仍要有总量保护防死循环。取 6 的依据：第二批试用 B3b 的
-# r7-b3b-cap5-1/2 csn=1 战报「4 个授予事件 / 5 次额度 / 实际 8 条」里，8 条中 3 条来源未定（不在本单），
-# 已知能被解释的只有 5 条 ⇒ 先按 6 留一格余量，等来源拆清再定。
-COMBO_TOTAL_LIMIT = 6
+# 每完整回合全阵「获得[连携]」的次数上限：官方 EntryConfigXML【连携】原文
+# 「在己阵精灵出手后，立刻出手1次（1个完整回合内全阵精灵最多合计获得4次[连携]）」，
+# 而【连携储备】原文是「下1次出手后，获得[连携]」⇒ 储备转换也算一次「获得」，与直接授予共用这 4 次
+# （t33，2026-11-04 晚按官方原文回退了 t24 的「储备不占额度」+ 自造 COMBO_TOTAL_LIMIT 口径）。
+COMBO_GRANT_LIMIT = 4
 # 技能子句插件 ID（装配时为 子句:<raceId>:<normal/ultimate>:N）：变身时复制来源单位的、关闭持有者自身的
 SKILL_CLAUSE_ID = re.compile(r"^子句:\d+:(normal|ultimate):")
 # 异灵超杀的额外出手类型（规格第二节 A2）：不消耗异灵自身的气势
@@ -262,9 +262,7 @@ class Engine(object):
         self.reported_restraint = set()            # 属性克制的同一原因、同一单位只报一次
         # 按极限战斗力选目标、候选全部缺 power_max 的统一提示（第 2 批 F3）：同一场同一条只写一次
         self.power_fallback_reported = set()
-        self.combo_used = {0: 0, 1: 0}            # 本完整回合已用连携次数（直接授予额度）
-        self.combo_total = {0: 0, 1: 0}           # 本完整回合已排的额外出手条数（含储备转换，见 COMBO_TOTAL_LIMIT）
-        self.combo_reserve = {}                   # uid → 还没入队的「储备转换」连携份数（不占 combo_used）
+        self.combo_used = {0: 0, 1: 0}            # 本完整回合已「获得[连携]」的次数（直接授予与储备转换共用）
         self.first_team = None                    # 整场的先手方（第一个大回合决定）
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
         self.acting_extra = None                  # 正在执行的额外出手类型
@@ -757,10 +755,6 @@ class Engine(object):
         for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
             self._tick(u.uid, "完整回合" if u.team == side else "对方完整回合")
         self.combo_used[side] = 0
-        # t24：每完整回合的额外出手总条数（含储备转换）与「储备转换未入队」计数也在这里清账
-        self.combo_total[side] = 0
-        self.combo_reserve = {uid: count for uid, count in self.combo_reserve.items()
-                              if uid in self.units and self.units[uid].team != side}
         self.turn_actors[side].clear()
         self._emit({"type": "完整回合结束", "team": side, "team_turn": self.team_turns[side]})
 
@@ -1554,11 +1548,10 @@ class Engine(object):
             self.fire("出手结算后", actor=u, target=target)
             if u.alive:
                 if had_link_reserve and self.statuses.has(u.uid, "连携储备"):
+                    # 官方【连携储备】「下1次出手后，获得[连携]」：这是一次「获得[连携]」，
+                    # 与直接授予共用每完整回合 4 次的额度（t33 回退了 t24 的储备豁免）。
                     self.consume_status(u.uid, "连携储备", "连携储备")
                     self.grant_extra_action(u.uid, "连携", "连携储备")
-                    # t24：这份待发连携来自「[连携储备] → [连携]」转换，不占每完整回合 4 次直接授予额度；
-                    # 记在 combo_reserve 上，`_trigger_links` 认领时就不加 combo_used（仍受 COMBO_TOTAL_LIMIT 保护）。
-                    self.combo_reserve[u.uid] = self.combo_reserve.get(u.uid, 0) + 1
             self._trigger_links(u)
         self._settle_borrowed_crit(u)
         return predicted
@@ -1820,13 +1813,13 @@ class Engine(object):
                     "value": unit.active_crit_bonus, "source": status.source})
 
     def _trigger_links(self, actor):
-        """出手结束后结算待发连携：按格子编号，每个完整回合全阵最多 4 次「直接授予」（待验证）。
+        """出手结束后结算待发连携：按格子编号，每个完整回合全阵最多「获得[连携]」4 次。
 
-        t24（t20 §10.2 方案 A，依据第二批试用 B3b 的 r7-b3b-cap5-1/2 csn=1 共 8 条额外出手、
-        其中至少 1 条由储备转换而来）：`[连携储备] → [连携]` 转换出来的待发连携**不占**那 4 次额度，
-        但仍与直接授予一起受 `COMBO_TOTAL_LIMIT` 的每完整回合总量保护（防死循环）。
-        储备转换本身有界：一次转换消耗 1 份[连携储备]（`_execute` 里 consume 后才 grant），
-        所以 `combo_reserve` 里记的份数永远不超过实际消耗掉的储备份数。
+        官方 EntryConfigXML（`cache/play/battleconfig/battleconfig~2026103059541472.swf`）：
+        【连携】「在己阵精灵出手后，立刻出手1次（1个完整回合内全阵精灵最多合计获得4次[连携]）」，
+        【连携储备】「下1次出手后，获得[连携]；拥有者死亡后会失效」——上限数的是**获得**，
+        所以储备转换出来的这条也占同一份额度（t33 按官方原文回退了 t24 的「储备不占额度」口径，
+        `combo_used` 是唯一的额度账本，不再有第二套 `COMBO_TOTAL_LIMIT`）。
         """
         if self.rules["combo_trigger"] == "self":
             holders = [actor]
@@ -1841,24 +1834,12 @@ class Engine(object):
                 continue
             if not self.statuses.has(u.uid, "待发连携"):
                 continue
-            reserve = self.combo_reserve.get(u.uid, 0) > 0
-            if not reserve and self.combo_used[u.team] >= 4:
+            if self.combo_used[u.team] >= COMBO_GRANT_LIMIT:
                 self._emit({"type": "效果", "effect": "额外出手", "unit": u.uid, "kind": "连携",
-                            "note": "本完整回合连携已达 4 次", "source": "待发连携"})
-                break
-            if self.combo_total[u.team] >= COMBO_TOTAL_LIMIT:
-                self._emit({"type": "效果", "effect": "额外出手", "unit": u.uid, "kind": "连携",
-                            "note": "本完整回合额外出手已达 %d 条" % COMBO_TOTAL_LIMIT,
-                            "source": "待发连携"})
+                            "note": "本完整回合连携已达 %d 次" % COMBO_GRANT_LIMIT, "source": "待发连携"})
                 break
             self.consume_status(u.uid, "待发连携", "待发连携")
-            if reserve:
-                self.combo_reserve[u.uid] -= 1
-                if self.combo_reserve[u.uid] <= 0:
-                    del self.combo_reserve[u.uid]
-            else:
-                self.combo_used[u.team] += 1
-            self.combo_total[u.team] += 1
+            self.combo_used[u.team] += 1
             self.pending_extra.append((u.uid, "连携"))
 
     def peek_extra(self):

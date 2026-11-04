@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""t24：多目标技能不回退选隐身 + [连携储备]→[连携] 不占 4 次授予额度。
+"""t24：多目标不回退选隐身（保留）+ t33：储备转换计入每完整回合 4 次「获得」额度（回退 t24 修正②）。
 
 两处都在 2026-11-04 第二批试用 + t20 只读审计里定位：
 
@@ -7,12 +7,12 @@
   没有回退选隐身 6658）；全员隐身的合法回退看 `r7-b4-solo-1/2` #6（同样 207266，敌方只剩 6658 时照常命中）。
   `r7-b4b-pair-1/2` #8 的 216645 是**单体**技能，只作单体对照（命中可见的 1:3261，6658 未成为目标）。
   引擎原来 `rules/target._visible_or_all` 的 `visible or enemies` 在每个目标位都回退，会多打一下隐身。
-- 连携：`r7-b3b-cap5-1/2` csn=1 战报 8 条额外出手（4 个授予事件、5 次额度），其中 1 条由
-  「结算前 40165 清除」证实是[连携储备]转换；引擎把这条也算进 `combo_used`，满 4 就 `break`，
-  比战报少给。修法按 t20 §10.2 方案 A：储备转换不占 4 次额度，另加每完整回合总量保护
-  `COMBO_TOTAL_LIMIT`（6 条），且储备转换本身仍由「消耗 1 份储备才发 1 次」定界。
+- 连携（t33 按官方原文定案）：官方 EntryConfigXML【连携】「在己阵精灵出手后，立刻出手1次（1个完整回合内
+  全阵精灵**最多合计获得 4 次**[连携]）」、【连携储备】「下1次出手后，**获得[连携]**；拥有者死亡后会失效」⇒
+  储备转换也是一次「获得」，与直接授予**共用**同一份 4 次额度（t24 的「储备不占额度 + 总量保护」口径已回退）；
+  储备转换本身仍由「消耗 1 份储备才发 1 次」定界；额度已满时转换＝消耗[连携储备] + **延后获得**（`待发连携` 留身上，下一完整回合 `combo_used` 清零后可被认领，不会丢失）。
 """
-from aoqi_sim.engine import COMBO_TOTAL_LIMIT, Engine
+from aoqi_sim.engine import Engine
 from aoqi_sim.rules import target as target_rules
 from aoqi_sim.status import Status
 from tests.sim.simbuild import make_input, make_unit
@@ -128,7 +128,12 @@ def test_pick_by_rule_direct_call_default_unchanged():
                                      health=health, allow_hidden_fallback=False) == "1:2"
 
 
-# ---------------------------------------------------------------- 连携：储备转换不占 4 次额度
+# ---------------------------------------------------------------- 连携：储备转换**也占**那 4 次「获得」额度
+#
+# 官方 EntryConfigXML（cache/play/battleconfig/battleconfig~2026103059541472.swf）：
+# 【连携】「在己阵精灵出手后，立刻出手1次（1个完整回合内全阵精灵最多合计获得4次[连携]）」、
+# 【连携储备】「下1次出手后，获得[连携]；拥有者死亡后会失效」——上限数的是「获得」，
+# 储备转换是一次「获得[连携]」，所以它与直接授予共用同一份 4 次额度（t33 按官方原文回退 t24）。
 
 
 def _combo_engine(team_size=5):
@@ -138,16 +143,21 @@ def _combo_engine(team_size=5):
     return make_engine(units)
 
 
-def test_reserve_conversion_does_not_consume_direct_quota():
+def _run_normal(engine, uid="0:1"):
+    engine.execute(engine.units[uid], "normal", engine.units[uid].spec["skills"]["normal"])
+
+
+def test_reserve_conversion_uses_the_grant_quota():
+    """翻转 t24 的「储备不占额度」：4 次已用完时，储备转换这条**会被拦下**。"""
     engine = _combo_engine()
-    engine.combo_used[0] = 4                      # 本完整回合 4 次直接授予已用完
+    engine.combo_used[0] = 4
     add(engine, "0:1", "连携储备", charges=1)
-    engine.execute(engine.units["0:1"], "normal", engine.units["0:1"].spec["skills"]["normal"])
-    assert engine.pending_extra == [("0:1", "连携")]   # 储备那条照常排进来
-    assert engine.combo_used[0] == 4                   # 但不占额度
-    assert engine.combo_total[0] == 1
-    assert not engine.statuses.has("0:1", "连携储备")   # 储备被消耗
-    assert engine.combo_reserve == {}                   # 认领后清账
+    _run_normal(engine)
+    assert engine.pending_extra == []                     # 不再入队
+    assert engine.combo_used[0] == 4                      # 额度没被撑大
+    assert not engine.statuses.has("0:1", "连携储备")      # 储备仍照原文被消耗
+    assert engine.statuses.has("0:1", "待发连携")          # 但那条[连携]被额度拦下、留在身上
+    assert any("连携已达 4 次" in (event.get("note") or "") for event in engine.log)
 
 
 def test_direct_grants_still_cap_at_four():
@@ -155,40 +165,48 @@ def test_direct_grants_still_cap_at_four():
     for uid in ("0:1", "0:100", "0:101", "0:102", "0:103"):
         add(engine, uid, "待发连携")
     engine._trigger_links(engine.units["0:1"])
-    assert len(engine.pending_extra) == 4               # 第 5 个被拦
+    assert len(engine.pending_extra) == 4                 # 第 5 个被拦
     assert engine.combo_used[0] == 4
-    assert any(event.get("note") == "本完整回合连携已达 4 次" for event in engine.log)
+    assert any("连携已达 4 次" in (event.get("note") or "") for event in engine.log)
 
 
-def test_reserve_and_direct_grants_coexist():
+def test_three_direct_plus_one_reserve_reaches_four():
+    """3 直接授予 + 1 储备转换 = 4 次：允许；再来第 5 次（另一人的待发连携）被拦。"""
+    engine = _combo_engine()
+    engine.combo_used[0] = 3
+    add(engine, "0:1", "连携储备", charges=1)
+    _run_normal(engine)
+    assert engine.pending_extra == [("0:1", "连携")]       # 第 4 次照常发出
+    assert engine.combo_used[0] == 4
+    add(engine, "0:102", "待发连携")                       # 第 5 次
+    engine._trigger_links(engine.units["0:1"])
+    assert engine.pending_extra == [("0:1", "连携")]       # 没有新增
+    assert engine.combo_used[0] == 4
+
+
+def test_reserve_after_four_direct_grants_is_blocked():
+    """4 个直接授予之后再来一次储备转换：被 4 次上限拦下。"""
     engine = _combo_engine()
     for uid in ("0:100", "0:101", "0:102", "0:103"):
-        add(engine, uid, "待发连携")                    # 4 个直接授予
-    add(engine, "0:1", "连携储备")
-    engine.execute(engine.units["0:1"], "normal", engine.units["0:1"].spec["skills"]["normal"])
-    queued = [item for item in engine.pending_extra if item[1] == "连携"]
-    assert len(queued) == 5                             # 4 条直接 + 1 条储备转换
-    assert engine.combo_used[0] == 4                    # 额度仍只记直接授予
-    assert engine.combo_total[0] == 5
+        add(engine, uid, "待发连携")
+    engine._trigger_links(engine.units["0:1"])            # 先用满 4 次额度
+    assert len(engine.pending_extra) == 4
+    assert engine.combo_used[0] == 4
+    add(engine, "0:1", "连携储备", charges=1)
+    _run_normal(engine)                                   # 储备照原文被消耗，但这条[连携]被额度拦下
+    assert len([item for item in engine.pending_extra if item[1] == "连携"]) == 4
+    assert engine.combo_used[0] == 4
+    assert not engine.statuses.has("0:1", "连携储备")
+    assert engine.statuses.has("0:1", "待发连携")
 
 
 def test_reserve_conversion_is_bounded_by_charges():
     engine = _combo_engine()
-    engine.combo_used[0] = 4
     add(engine, "0:1", "连携储备", charges=1)
     owner = engine.units["0:1"]
     engine.execute(owner, "normal", owner.spec["skills"]["normal"])
+    assert engine.pending_extra == [("0:1", "连携")]       # 1 份储备只发 1 次
     engine.pending_extra = []
     engine.execute(owner, "normal", owner.spec["skills"]["normal"])
-    assert engine.pending_extra == []                   # 1 份储备只发 1 次，不是无限额
+    assert engine.pending_extra == []                      # 没有第二份储备，不再发
     assert not engine.statuses.has("0:1", "连携储备")
-
-
-def test_total_per_turn_limit_still_binds():
-    engine = _combo_engine()
-    engine.combo_total[0] = COMBO_TOTAL_LIMIT            # 总量保护到顶
-    add(engine, "0:1", "连携储备")
-    engine.execute(engine.units["0:1"], "normal", engine.units["0:1"].spec["skills"]["normal"])
-    assert engine.pending_extra == []
-    assert engine.combo_used[0] == 0
-    assert any("额外出手已达" in (event.get("note") or "") for event in engine.log)
