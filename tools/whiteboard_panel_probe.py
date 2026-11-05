@@ -5,23 +5,36 @@
 tools/regen_trial_inputs.py 相同）。
 
 对每场：
-1. 读旧输入，复用 tools/regen_trial_inputs.py 的 _affix/_panel_args/_generate/_plugin_args 拼参数
+1. 读旧输入，复用 tools/regen_trial_inputs.py 的 _affix/_generate/_plugin_args 拼参数
    （白板面板经 merge_unit_panels 并入旧输入的 unit_panels，与 regen 同一条链路）；
    试用时手动卸下的养成插件经 regen.override_args / regen.merge_plugin_args 一并带上
    （见 trial_regress_cases.TRIAL_PLUGIN_OVERRIDES），与 regen 完全同一套拼接。
-2. 攻击：白板作为来源时的掉血众数 d → 攻击 = (d − 1) × 20 − 3600（白板保底伤害
+2. 白板可能不止一只：「双秩序」这类场次两只白板分别在阵营 0 与阵营 1（uid 0:10001 与
+   1:10001，fighter_id 相同）。探测按 uid（阵营 + fighter_id）分别认单位、分别统计样本：
+   攻击取「该阵营这只白板作为来源」的掉血众数，生命取该阵营这只白板的 max_hp，防御候选
+   按 target 是该 uid 的样本单独选值。生成输入时**所有**白板的候选面板一起写进去
+   （同一次重放里两只白板用同一个防御候选），另一只白板有面板就不会再按「缺少面板」跳过，
+   避免它的未建模状态干扰战况；两只白板的防御仍按各自目标的样本独立选值。
+3. 攻击：白板作为来源时的掉血众数 d → 攻击 = (d − 1) × 20 − 3600（白板保底伤害
    floor(5% × (攻击 + 3600)) + 1 的反解）。没有出伤样本时记 100000 并写明「无出伤样本，按实验单默认」。
-3. 生命：检查结果里白板的 max_hp（取整）。
-4. 防御候选：DEFENSE_CANDIDATES，逐个生成输入并重放，读 damage-samples.jsonl。
-5. 只统计 target 是白板的样本：可比较（predicted 非 None 且无 skip）、逐点相等（|差| < 0.5）、
+4. 生命：检查结果里该白板的 max_hp（取整）。
+5. 防御候选：DEFENSE_CANDIDATES，逐个生成输入并重放，读 damage-samples.jsonl。
+6. 只统计 target 是白板的样本：可比较（predicted 非 None 且无 skip）、逐点相等（|差| < 0.5）、
    含区间（同 tools/trial_regress.py 口径）。
-6. 写 <输出目录>/whiteboard-probe.json 与 .md：每场一行，列出攻击及依据、生命、每个候选的
-   逐点/含区间/可比较，以及按 choose_defense 的规则选出的防御或「未定」。
+7. 写 <输出目录>/whiteboard-probe.json 与 .md：每场每只白板一行，列出攻击及依据、生命、每个候选的
+   逐点/含区间/可比较，以及按 choose_defense 的规则选出的防御或「未定」，另给「合并面板」清单。
 
 选定规则（规格写死，见 choose_defense）：取「含区间」最多的候选，必须唯一最多、
 含区间 ≥ 可比较的 80%、可比较 ≥ 5，否则记「未定」。不许猜，也不许用最接近的值顶上。
 FIXED_DEFENSES 里的场次（10-05-siling、10-05-anmoyan）防御按规格固定 300 万（已有依据），
 仍要跑探测确认；探测没唯一选中时状态记「未定（规格固定）」，采用值仍是规格固定的那个。
+规格固定的值只对单白板场次生效（双白板场次没有这样的规格依据）。
+
+写进 WHITEBOARD_PANELS 的落地口径（本轮不改 tools/regen_trial_inputs.py）：那张表每场只有一个
+面板、生成时按默认 uid 1:10001 合并。所以单白板场次的结果可以直接抄进表里；双白板场次里
+阵营 1 那只（1:10001）的「已定」结果可以抄进表（regen 会合并到 1:10001），阵营 0 那只的
+结果只能记在探测报告与文档里，等 regen 支持「按 uid 给面板」再写表。探测报告里的
+「合并面板」清单给的就是按 uid 分开的面板值，供下一步直接取用。
 """
 import argparse
 import collections
@@ -35,7 +48,6 @@ import regen_trial_inputs as regen  # noqa: E402
 from trial_regress_cases import CASES  # noqa: E402
 
 WHITEBOARD_RACE = 166645                      # 白板精英的 raceId
-WHITEBOARD_UID = "1:10001"                    # 战报里的白板单位（阵营 1、fighter_id 10001）
 DEFAULT_ATTACK = 100000                       # 没有出伤样本时按实验单默认（攻击调到最低）
 DEFENSE_CANDIDATES = (100000, 150000, 200000, 300000, 500000, 1000000, 2000000, 3000000)
 MIN_COMPARABLE = 5                            # 选定防御要求的最少可比较样本数
@@ -60,54 +72,101 @@ def whole(value):
     return value
 
 
-def whiteboard_uid(inp):
-    """旧输入里白板精英的单位 uid；不是恰好一只时抛 ValueError。"""
-    units = [unit for unit in inp.get("units") or [] if unit.get("race_id") == WHITEBOARD_RACE]
-    if len(units) != 1:
-        raise ValueError("输入里白板精英（raceId %d）有 %d 只，无法确定探测对象" % (WHITEBOARD_RACE, len(units)))
-    return units[0]["uid"]
+def parse_uid(uid):
+    """`0:10001` → (阵营 0, fighter_id 10001)；写法不对时抛 ValueError。"""
+    try:
+        team, fighter_id = str(uid).split(":")
+        return int(team), int(fighter_id)
+    except (TypeError, ValueError):
+        raise ValueError("单位 uid 写法应为「阵营:单位ID」：%r" % (uid,))
 
 
-def whiteboard_hp(battle, fighter_id):
-    """检查结果里白板的 max_hp（取整）；没有该单位时抛 ValueError。"""
+def whiteboard_uids(inp):
+    """输入里白板精英的 uid 列表（按阵营、fighter_id 排序）；一只都没有时抛 ValueError。
+
+    一只（普通场次）与两只（双秩序：0:10001 与 1:10001）都要支持；每方最多一只由装配层
+    （aoqi_sim.lineup）保证，这里只按实际存在的单位列，不重复做那项检查。
+    """
+    uids = sorted({unit["uid"] for unit in inp.get("units") or []
+                   if unit.get("race_id") == WHITEBOARD_RACE}, key=parse_uid)
+    if not uids:
+        raise ValueError("输入里没有白板精英（raceId %d）" % WHITEBOARD_RACE)
+    return uids
+
+
+def whiteboard_hp(battle, uid):
+    """检查结果里该 uid 白板的 max_hp（取整）；没有该单位时抛 ValueError。
+
+    fighter_id 在两只白板的场次里会重复（0:10001 与 1:10001），所以按 (阵营, fighter_id) 找；
+    检查结果里单位没有 team_id 时退化为只按 fighter_id（旧数据/合成数据）。
+    """
+    team, fighter_id = parse_uid(uid)
     for fighter in battle.get("fighters") or []:
-        if fighter.get("fighter_id") == fighter_id:
-            return int(round(fighter.get("max_hp")))
-    raise ValueError("检查结果里没有 fighter_id %s 的白板单位" % fighter_id)
+        if fighter.get("fighter_id") != fighter_id:
+            continue
+        if fighter.get("team_id") is not None and fighter.get("team_id") != team:
+            continue
+        return int(round(fighter.get("max_hp")))
+    raise ValueError("检查结果里没有单位 %s 的白板" % uid)
 
 
-def _damage_drops(battle, fighter_id):
-    """白板作为来源的掉血计数：同一单位在相邻记录里的 reported_hp 差值，跳过代表事件。"""
+def _unit_key(entry):
+    """检查结果里的单位键：(阵营, fighter_id)；两边白板 fighter_id 相同时靠阵营分开。
+
+    team_id 缺失（旧数据/合成数据）时键是 (None, fighter_id)，只要读写两边都缺就能对上；
+    一边有一边没有时对不上，掉血样本会少算（保守，不会把别处的掉血算到这只白板头上）。
+    """
+    fighter_id = entry.get("fighter_id")
+    return None if fighter_id is None else (entry.get("team_id"), fighter_id)
+
+
+def _damage_drops(battle, fighter_id, team_id=None):
+    """该白板作为来源的掉血计数：同一单位在相邻记录里的 reported_hp 差值，跳过代表事件。
+
+    team_id 不为 None 时按来源的阵营过滤：双秩序场次两边都是 fighter_id 10001，混在一起算会把
+    两只白板的出伤加在一起。来源缺 team_id 时只能按 fighter_id 计（旧数据/合成数据）。
+    目标快照按 (阵营, fighter_id) 记：两边白板 fighter_id 相同，只按 fighter_id 记会把两只的
+    生命快照交叉相减，产生假的巨额掉血（f21 双秩序探测时实测到过）。
+    """
     last = {}
     for fighter in battle.get("fighters") or []:
-        if fighter.get("fighter_id") is not None:
-            last[fighter["fighter_id"]] = fighter.get("hp")
+        key = _unit_key(fighter)
+        if key is not None:
+            last[key] = fighter.get("hp")
     drops = collections.Counter()
     for action in battle.get("actions") or []:
         targets = action.get("targets") or []
         source = action.get("source") or {}
-        if action.get("kind") != "representer_event" and source.get("fighter_id") == fighter_id:
+        # 来源是这只白板、且阵营对得上（来源缺 team_id 时只能按 fighter_id 认）
+        mine = (action.get("kind") != "representer_event"
+                and source.get("fighter_id") == fighter_id
+                and (team_id is None or source.get("team_id") in (None, team_id)))
+        if mine:
             for target in targets:
-                tid, hp = target.get("fighter_id"), target.get("reported_hp")
-                if tid is None or hp is None:
+                key = _unit_key(target)
+                hp = target.get("reported_hp")
+                if key is None or hp is None:
                     continue
-                before = last.get(tid)
+                before = last.get(key)
                 if before is not None and before - hp > 0:
                     drops[whole(before - hp)] += 1
         for target in targets:
-            tid, hp = target.get("fighter_id"), target.get("reported_hp")
-            if tid is not None and hp is not None:
-                last[tid] = hp
+            key = _unit_key(target)
+            hp = target.get("reported_hp")
+            if key is not None and hp is not None:
+                last[key] = hp
     return drops
 
 
-def whiteboard_attack(battle, fighter_id, default=DEFAULT_ATTACK):
-    """白板攻击 → (攻击, 依据说明, 掉血分布 dict)。
+def whiteboard_attack(battle, uid, default=DEFAULT_ATTACK):
+    """该 uid 白板的攻击 → (攻击, 依据说明, 掉血分布 dict)。
 
     白板每段伤害保底 floor(5% × (攻击 + 3600)) + 1，反解攻击 = (掉血 − 1) × 20 − 3600；
     取掉血众数。没有出伤样本（或反解不出正数）时按实验单默认，并在依据里写明。
+    双白板场次按阵营过滤来源（见 _damage_drops），不会把另一只白板的出伤算进来。
     """
-    drops = _damage_drops(battle, fighter_id)
+    team_id, fighter_id = parse_uid(uid)
+    drops = _damage_drops(battle, fighter_id, team_id)
     if not drops:
         return default, "无出伤样本，按实验单默认 %d" % default, {}
     damage, count = drops.most_common(1)[0]
@@ -117,6 +176,23 @@ def whiteboard_attack(battle, fighter_id, default=DEFAULT_ATTACK):
                 {str(k): v for k, v in drops.items()})
     return (attack, "白板出伤众数 %s×%d（=(%s−1)×20−3600）" % (damage, count, damage),
             {str(k): v for k, v in drops.items()})
+
+
+def merged_unit_panels(old, panels):
+    """旧输入的 unit_panels + 本次要写的白板面板 → 新列表（每个 uid 一条）。
+
+    panels 是 {uid: {字段: 值}}，按 uid 分别合并（同一 uid 的字段以本次为准，其他 uid 原样保留）。
+    双白板场次两只都要写，否则另一只仍按「缺少面板」跳过，会改变战况。
+    """
+    merged = list(((old.get("sources") or {}).get("unit_panels") or []))
+    for uid in sorted(panels or {}, key=parse_uid):
+        merged = regen.merge_unit_panels(merged, uid, panels[uid])
+    return merged
+
+
+def panel_args_for(old, panels):
+    """旧输入的 unit_panels + 本次要写的白板面板 → --unit-panel 参数（每个 uid 一条）。"""
+    return regen.panel_args(merged_unit_panels(old, panels))
 
 
 def choose_defense(rows, min_comparable=MIN_COMPARABLE, min_ratio=MIN_FIT_RATIO):
@@ -152,7 +228,7 @@ def choose_defense(rows, min_comparable=MIN_COMPARABLE, min_ratio=MIN_FIT_RATIO)
 
 
 def count_samples(path, uid):
-    """读 damage-samples.jsonl，只统计 target 是白板的样本 → {"checked", "exact", "fit"}。
+    """读 damage-samples.jsonl，只统计 target 是该 uid 的样本 → {"checked", "exact", "fit"}。
 
     可比较 = predicted 非 None 且无 skip（actual 缺失的样本按不可比较跳过，真实数据不会出现）。
     """
@@ -191,30 +267,43 @@ def _replay(code, inp, insp, battle_no, out):
     return path
 
 
+def _whiteboard_case(old, battle):
+    """该场每只白板的基础信息 {uid: {...}}：攻击（含依据）、生命（含依据）、候选空表。"""
+    whiteboards = {}
+    for uid in whiteboard_uids(old):
+        attack, attack_basis, drops = whiteboard_attack(battle, uid)
+        hp = whiteboard_hp(battle, uid)
+        whiteboards[uid] = {"uid": uid, "attack": attack, "attack_basis": attack_basis,
+                            "drops": drops, "hp": hp, "hp_basis": "检查结果 max_hp=%d" % hp,
+                            "candidates": [], "probe_defense": None, "status": "未定",
+                            "adopted_defense": None, "fixed_defense": None, "reason": ""}
+    return whiteboards
+
+
+def _candidate_panels(whiteboards, candidate):
+    """本次重放要写的面板：每只白板都用同一个防御候选（各自攻击/生命不同）。"""
+    return dict((uid, {"超物攻": info["attack"], "超魔攻": info["attack"],
+                       "超物防": candidate, "超魔防": candidate, "生命": info["hp"]})
+                for uid, info in whiteboards.items())
+
+
 def probe_case(name, code, out_root, case):
-    """探测一场：返回报告字典。case 是 (名称, 旧输入, 检查结果, 场次)。"""
+    """探测一场；单只或多只白板都按 uid 分别统计 → 报告字典。"""
     _name, inp_path, insp_path, battle_no = case
     with open(inp_path, encoding="utf-8") as stream:
         old = json.load(stream)
     with open(insp_path, encoding="utf-8-sig") as stream:
         battle = json.load(stream)["battles"][battle_no - 1]
-    uid = whiteboard_uid(old)
-    fighter_id = int(uid.split(":")[1])
-    attack, attack_basis, drops = whiteboard_attack(battle, fighter_id)
-    hp = whiteboard_hp(battle, fighter_id)
-    base = {"name": name, "uid": uid, "attack": attack, "attack_basis": attack_basis,
-            "drops": drops, "hp": hp, "hp_basis": "检查结果 max_hp=%d" % hp}
+    whiteboards = _whiteboard_case(old, battle)
+    uids = list(whiteboards)
     in_dir = os.path.join(out_root, "inputs")
-    rows = []
+    overrides = regen.override_args(name)          # 试用时手动卸下的养成插件（冥皇/末炎的诛敌不息）
+    unit_panels = []
     for candidate in DEFENSE_CANDIDATES:
-        panel = {"超物攻": attack, "超魔攻": attack, "超物防": candidate, "超魔防": candidate,
-                 "生命": hp}
+        panels = _candidate_panels(whiteboards, candidate)
+        unit_panels = merged_unit_panels(old, panels)
         inp_out = os.path.join(in_dir, "%s-%d.json" % (name, candidate))
-        merged = regen.merge_unit_panels((old.get("sources") or {}).get("unit_panels") or [], uid, panel)
-        overrides = regen.override_args(name)      # 试用时手动卸下的养成插件（冥皇/末炎的诛敌不息）
-        # 白板在阵营 0 的场次（f21-f4-b）uid 是 0:10001，不能按 regen 的默认 1:10001 合并，否则生成阶段
-        # 会报「战斗输入里没有单位 1:10001」。
-        args = ["--affix", regen._affix(old)] + regen._panel_args(old, panel, whiteboard_uid=uid)
+        args = ["--affix", regen._affix(old)] + regen.panel_args(unit_panels)
         formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
         if formation:                             # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
             args += ["--code", formation]
@@ -227,25 +316,43 @@ def probe_case(name, code, out_root, case):
             new = regen._generate(code, insp_path, battle_no, inp_out, args + merged_args)
         rep_out = os.path.join(out_root, "replay", name, str(candidate))
         samples = _replay(code, inp_out, insp_path, battle_no, rep_out)
-        counts = count_samples(samples, uid)
-        rows.append({"defense": candidate, "exact": counts["exact"], "fit": counts["fit"],
-                     "checked": counts["checked"], "input": inp_out, "replay": rep_out,
-                     "unit_panels": merged, "override_args": overrides,
-                     "unit_plugin_args": plugin_args})
-        print("%s 候选防御 %d：逐点 %d / 含区间 %d / 可比较 %d"
-              % (name, candidate, counts["exact"], counts["fit"], counts["checked"]))
-    chosen = choose_defense(rows)
-    fixed = FIXED_DEFENSES.get(name)
-    adopted, status, reason = chosen["defense"], chosen["status"], chosen["reason"]
-    if fixed is not None and adopted != fixed:
-        status = "未定（规格固定）"
-        reason = ("规格固定 %d（已有依据：我方打白板恒为核心 1：854001/854002、1320003）；"
-                  "探测未唯一选中：%s" % (fixed, chosen["reason"]))
-        adopted = fixed
-    base.update({"candidates": rows, "probe_defense": chosen["defense"], "status": status,
-                 "adopted_defense": adopted, "fixed_defense": fixed, "reason": reason})
-    print("%s → %s，探测选定 %s，采用 %s（%s）"
-          % (name, status, chosen["defense"], adopted, reason))
+        for uid in uids:
+            counts = count_samples(samples, uid)
+            whiteboards[uid]["candidates"].append({
+                "defense": candidate, "exact": counts["exact"], "fit": counts["fit"],
+                "checked": counts["checked"], "input": inp_out, "replay": rep_out})
+            print("%s %s 候选防御 %d：逐点 %d / 含区间 %d / 可比较 %d"
+                  % (name, uid, candidate, counts["exact"], counts["fit"], counts["checked"]))
+    for uid in uids:
+        info = whiteboards[uid]
+        chosen = choose_defense(info["candidates"])
+        # 规格固定防御只对单白板场次生效（双白板场次没有这样的依据）
+        fixed = FIXED_DEFENSES.get(name) if len(uids) == 1 else None
+        adopted, status, reason = chosen["defense"], chosen["status"], chosen["reason"]
+        if fixed is not None and adopted != fixed:
+            status = "未定（规格固定）"
+            reason = ("规格固定 %d（已有依据：我方打白板恒为核心 1：854001/854002、1320003）；"
+                      "探测未唯一选中：%s" % (fixed, chosen["reason"]))
+            adopted = fixed
+        info.update({"probe_defense": chosen["defense"], "status": status,
+                     "adopted_defense": adopted, "fixed_defense": fixed, "reason": reason})
+        print("%s %s → %s，探测选定 %s，采用 %s（%s）"
+              % (name, uid, status, chosen["defense"], adopted, reason))
+    base = {"name": name, "whiteboards": [whiteboards[uid] for uid in uids],
+            "unit_panels": unit_panels}
+    # 单只白板的场次保留旧的顶层字段，旧报告/脚本照旧能读
+    if len(uids) == 1:
+        info = whiteboards[uids[0]]
+        base.update(dict((key, info[key]) for key in (
+            "uid", "attack", "attack_basis", "drops", "hp", "hp_basis", "candidates",
+            "probe_defense", "status", "adopted_defense", "fixed_defense", "reason")))
+    # 合并面板：只列探测「已定」的白板，未定的不写（宁可留空也不猜）
+    base["panels"] = {}
+    for uid, info in whiteboards.items():
+        base["panels"][uid] = None if info["status"] != "已定" else {
+            "超物攻": info["attack"], "超魔攻": info["attack"],
+            "超物防": info["adopted_defense"], "超魔防": info["adopted_defense"],
+            "生命": info["hp"]}
     return base
 
 
@@ -263,6 +370,14 @@ def _wan(value):
     return str(value)
 
 
+def _panel_text(panel):
+    """面板字典 → 「字段=值,…」一行（方便直接抄进 WHITEBOARD_PANELS）。"""
+    if not panel:
+        return "—"
+    return ",".join("%s=%s" % (key, panel[key]) for key in
+                    ("超物攻", "超魔攻", "超物防", "超魔防", "生命"))
+
+
 def render_markdown(report):
     """报告字典 → Markdown。"""
     lines = ["# 白板面板探测", ""]
@@ -271,46 +386,72 @@ def render_markdown(report):
     lines.append("- 防御候选：%s" % "、".join(_wan(x) for x in report.get("defense_candidates") or []))
     lines.append("- 选定规则：含区间最多的候选，需唯一最多、可比较 ≥ %d、含区间 ≥ 可比较的 %.0f%%；"
                  "否则记「未定」，不猜值。" % (MIN_COMPARABLE, MIN_FIT_RATIO * 100))
-    lines.append("- 规格固定防御的场次：%s（没被唯一选中时状态记「未定（规格固定）」，采用值仍是规格那个）。"
+    lines.append("- 规格固定防御的场次：%s（没被唯一选中时状态记「未定（规格固定）」，采用值仍是规格那个；"
+                 "只对单白板场次生效）。"
                  % "、".join("%s=%s" % (k, v) for k, v in sorted(FIXED_DEFENSES.items())))
+    lines.append("- 多白板：按 uid（阵营 + fighter_id）分别统计；生成输入时所有白板一起写同一个防御候选。")
     lines.append("")
-    header = ["场次", "攻击", "攻击依据", "生命"]
+    header = ["场次", "白板 uid", "攻击", "攻击依据", "生命"]
     header += [_wan(x) for x in report.get("defense_candidates") or []]
     header += ["探测选定", "状态", "采用防御", "说明"]
     lines.append("| " + " | ".join(header) + " |")
     lines.append("| " + " | ".join(["---"] * len(header)) + " |")
     for case in report.get("cases") or []:
-        cells = [_cell(row) for row in case.get("candidates") or []]
-        probe_defense = case.get("probe_defense")
-        adopted = case.get("adopted_defense")
-        line = [case.get("name"), str(case.get("attack")), case.get("attack_basis"), str(case.get("hp"))]
-        line += cells + ["未定" if probe_defense is None else str(probe_defense), case.get("status"),
-                         "未定" if adopted is None else str(adopted), case.get("reason")]
-        lines.append("| " + " | ".join(str(x).replace("|", "/") for x in line) + " |")
+        infos = case.get("whiteboards") or [case]      # 兼容只有顶层字段的旧报告
+        for info in infos:
+            cells = [_cell(row) for row in info.get("candidates") or []]
+            probe_defense = info.get("probe_defense")
+            adopted = info.get("adopted_defense")
+            line = [case.get("name"), info.get("uid", "—"), str(info.get("attack")),
+                    info.get("attack_basis"), str(info.get("hp"))]
+            line += cells + ["未定" if probe_defense is None else str(probe_defense), info.get("status"),
+                             "未定" if adopted is None else str(adopted), info.get("reason")]
+            lines.append("| " + " | ".join(str(x).replace("|", "/") for x in line) + " |")
     lines.append("")
-    lines.append("单元格为「逐点 / 含区间 / 可比较」；「采用防御」就是写入 WHITEBOARD_PANELS 的值，「未定」表示不写入。")
+    lines.append("单元格为「逐点 / 含区间 / 可比较」；「采用防御」就是写入 WHITEBOARD_PANELS 的值，"
+                 "「未定」表示不写入。")
+    lines.append("")
+    lines.append("## 合并面板")
+    lines.append("")
+    lines.append("只列探测「已定」的白板；空表示未定、不写值。单白板场次直接抄进 "
+                 "`WHITEBOARD_PANELS[场次]`；双白板场次里 `1:10001` 那一项可以抄（regen 按默认 uid 合并），"
+                 "`0:10001` 需要 regen 支持按 uid 给面板后才能落表。")
+    lines.append("")
+    lines.append("| 场次 | uid | 面板 |")
+    lines.append("| --- | --- | --- |")
+    for case in report.get("cases") or []:
+        panels = case.get("panels") or {}
+        for uid in sorted(panels, key=parse_uid):
+            lines.append("| %s | %s | %s |" % (
+                case.get("name"), uid, _panel_text(panels.get(uid))))
     lines.append("")
     lines.append("## 逐场明细")
     lines.append("")
     for case in report.get("cases") or []:
         lines.append("### %s" % case.get("name"))
         lines.append("")
-        lines.append("- 白板单位：%s" % case.get("uid"))
-        lines.append("- 攻击：%s ｜ 依据：%s" % (case.get("attack"), case.get("attack_basis")))
-        if case.get("drops"):
-            lines.append("- 掉血分布：%s" % "、".join("%s×%s" % (k, v) for k, v in case["drops"].items()))
-        lines.append("- 生命：%s ｜ 依据：%s" % (case.get("hp"), case.get("hp_basis")))
-        lines.append("- 探测选定：%s ｜ 状态：%s ｜ 采用防御：%s"
-                     % (case.get("probe_defense"), case.get("status"), case.get("adopted_defense")))
-        lines.append("- 说明：%s" % case.get("reason"))
-        lines.append("")
-        lines.append("| 候选防御 | 逐点 | 含区间 | 可比较 | 说明 |")
-        lines.append("| --- | --- | --- | --- | --- |")
-        for row in case.get("candidates") or []:
-            note = "（采用）" if row["defense"] == case.get("adopted_defense") else "—"
-            lines.append("| %s | %d | %d | %d | %s |" % (
-                row["defense"], row["exact"], row["fit"], row["checked"], note))
-        lines.append("")
+        if len(case.get("whiteboards") or []) > 1:
+            lines.append("- 白板只数：%d（按 uid 分别统计）" % len(case["whiteboards"]))
+            lines.append("")
+        for info in case.get("whiteboards") or [case]:
+            lines.append("#### %s" % info.get("uid", "—"))
+            lines.append("")
+            lines.append("- 攻击：%s ｜ 依据：%s" % (info.get("attack"), info.get("attack_basis")))
+            if info.get("drops"):
+                lines.append("- 掉血分布：%s" % "、".join(
+                    "%s×%s" % (k, v) for k, v in info["drops"].items()))
+            lines.append("- 生命：%s ｜ 依据：%s" % (info.get("hp"), info.get("hp_basis")))
+            lines.append("- 探测选定：%s ｜ 状态：%s ｜ 采用防御：%s"
+                         % (info.get("probe_defense"), info.get("status"), info.get("adopted_defense")))
+            lines.append("- 说明：%s" % info.get("reason"))
+            lines.append("")
+            lines.append("| 候选防御 | 逐点 | 含区间 | 可比较 | 说明 |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for row in info.get("candidates") or []:
+                note = "（采用）" if row["defense"] == info.get("adopted_defense") else "—"
+                lines.append("| %s | %d | %d | %d | %s |" % (
+                    row["defense"], row["exact"], row["fit"], row["checked"], note))
+            lines.append("")
     if report.get("failures"):
         lines.append("## 失败场次")
         lines.append("")
@@ -368,7 +509,9 @@ def main(argv=None):
     print("已写 %s" % json_path)
     print("已写 %s" % md_path)
     for case in cases:
-        print("%s：%s，采用 %s" % (case["name"], case["status"], case["adopted_defense"]))
+        for info in case.get("whiteboards") or [case]:
+            print("%s %s：%s，采用 %s" % (
+                case["name"], info.get("uid", "—"), info["status"], info.get("adopted_defense")))
     return 0 if not failures else 1
 
 
