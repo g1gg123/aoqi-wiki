@@ -208,15 +208,19 @@ def test_alien_is_not_an_attack_target():
 
 
 def test_alien_inherits_owner_progression_and_entry_plugins():
-    """异灵继承秩序的养成插件与天命词条（如[固伤提升·1200]），不继承秩序自己的精灵插件、技能子句与[异灵超杀]
-    （精灵试用 trial-35：异灵破击率、固伤提升、随机增伤都与秩序一致）。"""
+    """异灵继承秩序的养成插件与天命词条（如[固伤提升·1200]），不继承秩序自己的精灵插件、技能子句、[异灵超杀]
+    与[灵初被动]（精灵试用 trial-35：异灵破击率、固伤提升、随机增伤都与秩序一致；2026-11-06 第九轮 t20：
+    异灵不是灵初，打满气势目标 +50 的 64 条 0 反例）。"""
     eng, owner, ally = alien_engine()
     pid = lambda item: item if isinstance(item, str) else item.get("id")
     owner_ids = [pid(x) for x in owner.spec["plugins"]]
     alien_ids = [pid(x) for x in eng.units["0:1#异灵"].spec["plugins"]]
-    expected = [x for x in owner_ids if x.startswith(("星神:", "元魂:", "星轮:", "词条:")) and x != "词条:异灵超杀"]
+    expected = [x for x in owner_ids if x.startswith(("星神:", "元魂:", "星轮:", "词条:"))
+                and x not in ("词条:异灵超杀", "词条:灵初被动")]
     assert expected and all(x in alien_ids for x in expected)
     assert "词条:异灵超杀" not in alien_ids
+    assert "词条:灵初被动" not in alien_ids
+    assert "词条:灵初被动" in owner_ids
     assert not any(x.startswith(("精灵:", "子句:6855")) for x in alien_ids)
 
 

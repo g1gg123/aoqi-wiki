@@ -41,18 +41,37 @@ SPIRIT_REQUIREMENTS = {}
 SPIRIT_COMPANIONS = {}
 # 异灵从本体继承的插件：养成插件（星神/元魂/星轮）与天命词条（如秩序的[固伤提升·1200]）；本体自己的精灵插件、
 # 技能子句与[异灵超杀]不继承。精灵试用 trial-35：异灵与秩序破击率相同（1.94）、带[固伤提升·1200]、
-# 每击随机增伤的波动范围与秩序（星神[诛敌不息]）一致
+# 每击随机增伤的波动范围与秩序（星神[诛敌不息]）一致。
+# 2026-11-06（第九轮 t20 判读，`2026-11-05-异灵受击回气-判读.md` §6）：[灵初被动] 也不继承——异灵不是灵初，
+# 实测异灵 7356 打满气势目标照样 +50（灵初本体 7355 是 0，64 条 0 反例）；同一张表也用于 inputs 里异灵模板
+# skills/plugins 的整份深拷贝（`companion_plugin_skipped`），否则模板自带的「拥有[灵初被动]」仍会生效。
 _COMPANION_INHERIT_PREFIXES = ("星神:", "元魂:", "星轮:", "词条:")
-_COMPANION_INHERIT_SKIP = frozenset(("词条:异灵超杀",))
+_COMPANION_INHERIT_SKIP = frozenset(("词条:异灵超杀", "词条:灵初被动"))
+
+
+def _plugin_id(item):
+    """插件项（字符串 ID 或 {"id": …, …} 字典）→ 插件 ID（其它形态返回 None）。"""
+    return item if isinstance(item, str) else (item or {}).get("id")
+
+
+def companion_plugin_skipped(plugin_id):
+    """伴生单位（异灵）整份拷贝时要跳过的插件：与继承用的是同一张跳过表。"""
+    return isinstance(plugin_id, str) and plugin_id in _COMPANION_INHERIT_SKIP
+
+
+def companion_plugins_for_copy(plugins):
+    """异灵模板 skills/plugins 整份深拷贝用的插件清单：去掉跳过表里的项（深拷贝，不共享入参）。"""
+    return [copy.deepcopy(item) for item in plugins or ()
+            if not companion_plugin_skipped(_plugin_id(item))]
 
 
 def companion_inherited_plugins(owner_plugins, existing=()):
     """异灵从本体继承的插件项（深拷贝）；已有同 ID 的不重复。"""
-    have = {item if isinstance(item, str) else item.get("id") for item in existing or ()}
+    have = {_plugin_id(item) for item in existing or ()}
     out = []
     for item in owner_plugins or ():
-        pid = item if isinstance(item, str) else item.get("id")
-        if (not isinstance(pid, str) or pid in have or pid in _COMPANION_INHERIT_SKIP
+        pid = _plugin_id(item)
+        if (not isinstance(pid, str) or pid in have or companion_plugin_skipped(pid)
                 or not pid.startswith(_COMPANION_INHERIT_PREFIXES)):
             continue
         have.add(pid)
@@ -783,7 +802,9 @@ def _alien_companion(unit, entry_ids, handler_races, clauses, entries, registere
     result = assemble_unit(companion_unit, "", entry_ids, handler_races)
     clauses.extend("异灵：%s" % clause for clause in result["clauses"])
     entries.extend(result["entries"])
-    template["plugins"] = companion_unit["plugins"]
+    # 模板自带的插件也要过「异灵不继承」这张表：异灵原文里若写了「拥有[灵初被动]」，引擎会把异灵当灵初
+    # （2026-11-06，第九轮 t20：异灵 7356 打满气势目标应 +50，实测 64 条 0 反例）。
+    template["plugins"] = companion_plugins_for_copy(companion_unit["plugins"])
     return template
 
 

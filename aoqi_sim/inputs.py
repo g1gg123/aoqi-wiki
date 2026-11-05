@@ -10,7 +10,7 @@ from aoqi_client.panel import PanelError, progression_props, template_key
 from aoqi_client.protocol import legacy_kind_hint, skill_kind_fields, skill_owner
 
 from .assemble import (INHERIT_CONTRACT, INHERIT_SKIP, LINGCHU_DREAM_TEAM, SPIRIT_COMPANIONS, assemble_unit,
-                       companion_inherited_plugins)
+                       companion_inherited_plugins, companion_plugins_for_copy)
 from .companion import drop_clone_own_fields
 from . import forms as forms_mod
 from . import heroes
@@ -352,7 +352,9 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
             out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": [], "entries": []}
             continue
         u["skills"] = copy.deepcopy(template["skills"])
-        u["plugins"] = copy.deepcopy(template["plugins"])
+        # 模板自带的插件也要过「异灵不继承」这张表（与 assemble.companion_inherited_plugins 同一张）：
+        # [灵初被动] 不复制给异灵（第九轮 t20 判读，`2026-11-05-异灵受击回气-判读.md` §6）
+        u["plugins"] = companion_plugins_for_copy(template["plugins"])
         u["plugins"].extend(companion_inherited_plugins(owner.get("plugins"), u["plugins"]))
         u["tags"] = list(dict.fromkeys(list(u.get("tags") or []) + ["异灵"]))
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": [], "entries": []}
@@ -1886,9 +1888,13 @@ def _infer_relations(units, warnings, src=None):
 
 
 def _trial_companion(unit):
-    """试用模板识别不参与的单位：白板、克隆体、异灵、天觉契约（战报里没有它们的养成模板）。"""
+    """试用模板识别不参与的单位：白板、克隆体、异灵（没有自己的养成模板）。
+
+    **天觉契约自 2026-11-06 起参与**（第九轮 t21 判读 `2026-11-05-7580缺口-判读.md` §8：旧假设「天觉没有
+    养成模板」被推翻——实战 7573 是模板 3，超物防 481,788 / 超物攻 982,685），见 `_summon_detected`。
+    """
     relation_kind = (unit.get("relation") or {}).get("kind")
-    if relation_kind in ("克隆", "异灵", "天觉契约") or "克隆" in (unit.get("tags") or ()):
+    if relation_kind in ("克隆", "异灵") or "克隆" in (unit.get("tags") or ()):
         return True
     if _clone_flag(unit, "ias") is True:
         return True
@@ -1921,6 +1927,9 @@ def _trial_legend_rates(src, units, race_bases):
     """每个单位的开战天命生命上限比例；7573 的「己阵使用灵初路因加德则 +100%」按同阵判断。
 
     与 `lineup.fill_initial` 的 7573 特例同一口径（这里只是提前算出来供模板识别用）。
+    **天觉契约除外**：它的「生命与生命上限提升100%」在实测里是最后一步的翻倍（10,640,896 =
+    2 × (floor(4,216,359 × 1.25) + 50,000)，第九轮 t21 §8），由 `detect_trial_templates` 的 ×2 口径处理；
+    在这里再加一次会重复加倍（且先后顺序也会让取整对不上）。
     """
     rates = {}
     for unit in units:
@@ -1933,6 +1942,8 @@ def _trial_legend_rates(src, units, race_bases):
         base = race_bases.get(race, race)
         if base != 7573:
             continue
+        if (unit.get("relation") or {}).get("kind") == "天觉契约":
+            continue                          # 天觉的生命翻倍由 detect_trial_templates 的 ×2 处理
         if not any(other is not unit and race_bases.get(_race_number(other.get("race_id")),
                                                         _race_number(other.get("race_id"))) in (7573, 7580)
                    for other in units):
@@ -1983,12 +1994,45 @@ def _trial_book_rates(src, units):
     return rates
 
 
+def _summon_halved_hp(max_hp):
+    """天觉契约的战报开战生命上限 → 折半后交给与其它单位相同的模板反解。
+
+    天觉的「生命与生命上限提升100%」实测是**最后一步**的翻倍：7573 的
+    10,640,896 = 2 × (floor(4,216,359 × 1.25) + 50,000)（第九轮 t21 判读 §8，`initial.max_hp` 来自战报）。
+    把战报上限折半就回到普通单位的公式口径（模板开战生命 ×1 = floor(面板生命×1.25) + 超级英雄定值）。
+    奇数理论上不该出现，折半后用浮点交给 `detect_trial_template`（逐位比不中时按「都不符」处理）。
+    """
+    try:
+        value = int(max_hp)
+    except (TypeError, ValueError):
+        return max_hp
+    return value // 2 if value % 2 == 0 else value / 2.0
+
+
+def _summon_warning(unit, candidates):
+    """天觉契约反解不出模板时的告警：候选值已按 ×2 折算，报告里写清口径。"""
+    return ("试用天觉契约单位 %s（%s）开战生命 %s 反解不出养成模板（模板5→%s，模板3→%s，模板2→%s，"
+            "候选值已按天觉「生命与生命上限提升100%%」×2 折算），同场主人模板也未知，面板按模板 5，"
+            "灵盾与伤害可能失真"
+            % (unit.get("fighter_id"), unit.get("name") or "",
+               (unit.get("initial") or {}).get("max_hp"), candidates.get("5"),
+               candidates.get("3"), candidates.get("2")))
+
+
 def detect_trial_templates(src, battle, units, progressions, trial_units, warnings, unit_templates=None):
     """试用模式按战报开战生命逐只识别养成模板，并重建面板与养成编码（E 系列 A，2026-10-21）。
 
-    识别口径见 `sources.detect_trial_template`。参与识别的只有真实精灵：白板、克隆体、异灵、天觉契约
-    不参与（它们没有养成模板）。识别结果写回 `progressions`（装配插件按最终模板）与 `trial_units`，
-    返回 `{uid: {"template", "basis", "candidates"}}`；`unit_templates` 是命令行 `--unit-template`
+    识别口径见 `sources.detect_trial_template`。白板、克隆体、异灵不参与（它们没有自己的养成模板）；
+    **天觉契约参与**（2026-11-06，第九轮 t21 判读 §8：旧假设「天觉没有养成模板」被推翻——实战 7573
+    是模板 3，超物防 481,788 / 超物攻 982,685，旧实现让它落到模板 5 兜底）。
+    天觉按关系种类（`relation.kind == 天觉契约`）逐只认出来，识别顺序：
+      1. 自身战报开战生命反解：把上限折半（天觉的生命是最后一步 ×2，见 `_summon_halved_hp`）、
+         天命比例置 0，再走与其它单位完全相同的 `detect_trial_template`；
+      2. 反解不出时退回**同场主人**的模板号（契约关系兜底；只跟模板号，不跟主人的 drop_stargod——
+         主人手动卸下的星神只属于主人，f21-e13 的 7580 卸了 70:8 而 7573 是全套）；
+      3. 都没有时仍用模板 5（与旧行为一致）。
+    识别结果写回 `progressions`（装配插件按最终模板）与 `trial_units`，返回
+    `{uid: {"template", "basis", "candidates"}}`；`unit_templates` 是命令行 `--unit-template`
     强制指定的 {uid: 模板号}，优先于自动识别。
     """
     from .sources import detect_trial_template, trial_template_panel
@@ -1999,31 +2043,23 @@ def detect_trial_templates(src, battle, units, progressions, trial_units, warnin
     book_rates = _trial_book_rates(src, units)
     forced = unit_templates or {}
     detected_all = {}
-    for unit in units:
-        if (unit.get("initial") or {}).get("max_hp") is None:
-            continue
-        if _trial_companion(unit):
-            continue
-        try:
-            base_template = trial_template_panel(src, unit.get("race_id"), 5)
-        except (KeyError, PanelError, TypeError, ValueError):
-            continue
-        if base_template.get("panel") is None:
-            continue                                    # 无模板 5 的单位沿用既有「没有养成模板 5」告警
+
+    def context_for(unit, legend_rate):
         hero = heroes.get(unit["team"]) or {}
-        context = {"legend_rate": legend_rates.get(unit["uid"], 0.0),
-                   "hero_hp": int(hero.get("hp") or 0),
-                   "hero_stats": int(hero.get("stats") or 0),
-                   "super_hp": super_hp.get(unit["team"], 0),
-                   "book_rate": book_rates.get(unit["uid"], 0.0),
-                   "reported_hp": (unit.get("initial") or {}).get("hp")}
-        try:
-            detected = detect_trial_template(src, unit.get("race_id"),
-                                             (unit.get("initial") or {}).get("max_hp"), context)
-        except (KeyError, PanelError, TypeError, ValueError) as exc:
-            warnings.append("试用单位 %s（%s）养成模板识别失败，面板按模板 5：%s"
-                            % (unit.get("fighter_id"), unit.get("name") or "", exc))
-            continue
+        return {"legend_rate": legend_rate,
+                "hero_hp": int(hero.get("hp") or 0),
+                "hero_stats": int(hero.get("stats") or 0),
+                "super_hp": super_hp.get(unit["team"], 0),
+                "book_rate": book_rates.get(unit["uid"], 0.0),
+                "reported_hp": (unit.get("initial") or {}).get("hp")}
+
+    def template_known(uid):
+        """该单位是否真的反解出了模板（「都不符」是兜底，不能当关系判据）。"""
+        detected = detected_all.get(uid) or {}
+        return bool(detected) and not str(detected.get("basis") or "").startswith("都不符")
+
+    def apply(unit, detected, summon=False):
+        """把识别结果写回面板、养成编码与 trial_units；命令行指定优先。"""
         forced_template = forced.get(unit["uid"])
         if forced_template is not None:
             detected = {"template": forced_template, "basis": "命令行指定",
@@ -2037,17 +2073,77 @@ def detect_trial_templates(src, battle, units, progressions, trial_units, warnin
                 unit["panel"] = _panel_keys(template_info["panel"])
                 progressions[unit["uid"]] = template_info.get("codes") or {}
                 trial_units[unit["uid"]] = template_info.get("template_key") or trial_units.get(unit["uid"])
-                warnings += ["试用单位 %s：%s" % (unit.get("fighter_id"), warning)
-                             for warning in template_info.get("warnings") or []]
-        if detected["basis"].startswith("都不符"):
-            candidates = detected.get("candidates") or {}
-            warnings.append(
-                "试用单位 %s（%s）开战生命 %s 与已实现模板都不符（模板5→%s，模板3→%s，模板2→%s），"
-                "面板按模板 5，灵盾与伤害可能失真"
-                % (unit.get("fighter_id"), unit.get("name") or "",
-                   (unit.get("initial") or {}).get("max_hp"), candidates.get("5"),
-                   candidates.get("3"), candidates.get("2")))
+                warnings.extend("试用单位 %s：%s" % (unit.get("fighter_id"), warning)
+                                for warning in template_info.get("warnings") or [])
+        if str(detected["basis"]).startswith("都不符"):
+            if summon:
+                warnings.append(_summon_warning(unit, detected.get("candidates") or {}))
+            else:
+                candidates = detected.get("candidates") or {}
+                warnings.append(
+                    "试用单位 %s（%s）开战生命 %s 与已实现模板都不符（模板5→%s，模板3→%s，模板2→%s），"
+                    "面板按模板 5，灵盾与伤害可能失真"
+                    % (unit.get("fighter_id"), unit.get("name") or "",
+                       (unit.get("initial") or {}).get("max_hp"), candidates.get("5"),
+                       candidates.get("3"), candidates.get("2")))
         detected_all[unit["uid"]] = detected
+        return detected
+
+    for unit in units:
+        if (unit.get("initial") or {}).get("max_hp") is None:
+            continue
+        if _trial_companion(unit):
+            continue
+        if (unit.get("relation") or {}).get("kind") == "天觉契约":
+            continue                                    # 天觉走下面 ×2 口径的那一遍，不按普通公式反解
+        try:
+            base_template = trial_template_panel(src, unit.get("race_id"), 5)
+        except (KeyError, PanelError, TypeError, ValueError):
+            continue
+        if base_template.get("panel") is None:
+            continue                                    # 无模板 5 的单位沿用既有「没有养成模板 5」告警
+        try:
+            detected = detect_trial_template(src, unit.get("race_id"),
+                                             (unit.get("initial") or {}).get("max_hp"),
+                                             context_for(unit, legend_rates.get(unit["uid"], 0.0)))
+        except (KeyError, PanelError, TypeError, ValueError) as exc:
+            warnings.append("试用单位 %s（%s）养成模板识别失败，面板按模板 5：%s"
+                            % (unit.get("fighter_id"), unit.get("name") or "", exc))
+            continue
+        apply(unit, detected)
+    # 天觉契约（7573 等）：自身开战生命反解（×2 口径）→ 同场主人模板兜底 → 模板 5
+    for unit in units:
+        if (unit.get("relation") or {}).get("kind") != "天觉契约":
+            continue
+        if (unit.get("initial") or {}).get("max_hp") is None:
+            continue
+        try:
+            base_template = trial_template_panel(src, unit.get("race_id"), 5)
+        except (KeyError, PanelError, TypeError, ValueError):
+            continue
+        if base_template.get("panel") is None:
+            continue
+        try:
+            detected = detect_trial_template(src, unit.get("race_id"),
+                                             _summon_halved_hp((unit.get("initial") or {}).get("max_hp")),
+                                             context_for(unit, 0.0))
+        except (KeyError, PanelError, TypeError, ValueError) as exc:
+            warnings.append("试用天觉契约单位 %s（%s）养成模板识别失败，面板按模板 5：%s"
+                            % (unit.get("fighter_id"), unit.get("name") or "", exc))
+            continue
+        # 反解出来的候选值是折半口径，报告与告警统一换成 ×2 后的开战生命
+        candidates = {key: (value * 2 if isinstance(value, int) and not isinstance(value, bool) else value)
+                      for key, value in (detected.get("candidates") or {}).items()}
+        detected = dict(detected, candidates=candidates)
+        owner_uid = (unit.get("relation") or {}).get("owner")
+        if str(detected.get("basis") or "").startswith("都不符"):
+            if template_known(owner_uid):
+                detected = {"template": detected_all[owner_uid]["template"],
+                            "basis": "随同场主人养成模板（天觉契约）",
+                            "candidates": candidates, "owner": owner_uid, "summon": True}
+        else:
+            detected = dict(detected, basis=detected["basis"] + "（天觉契约 ×2）", summon=True)
+        apply(unit, detected, summon=True)
     return detected_all
 
 
