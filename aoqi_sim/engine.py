@@ -1482,6 +1482,16 @@ class Engine(object):
         split_total = skill.get("split_total")
         if split_total is not None:
             denominator = len(targets) if target_count is None else target_count
+            # 「合计造成 N%」是本次出手的**总伤害**，按实际**段数**平分（2026-11-05 r9-7580 判读定案：
+            # 1 个目标 1 段 = 全额 900%，同一目标 2 段 = 每段 450%，3 个目标各 1 段 = 各 300%）。
+            # 重放把同一目标的每个段都塞进 targets、同时传战报里的受击目标数，于是「1 目标 2 段」会被
+            # 当成 1 个目标去分 900%（每段 900%，高估 2.46 倍，见 f21-f3-c #13/#22）。这里只在重放
+            # （applied 不为 None）且段数多于分母时把分母改成段数；不写死段数、不改
+            # current_target_count，独立模拟（applied 为 None）口径不变。
+            # 分母为 0 是「战报没有给出带伤害字段的目标」（免疫/闪避的占位段，段数按 1 段兜底），
+            # 这类记录按 1 段处理、单段承担全额；完全没有目标时下面按 0 记未知倍率、不除零。
+            if applied is not None and len(targets) > denominator:
+                denominator = len(targets)
             multiplier = split_total / denominator if denominator else None
         else:
             multiplier = skill["multiplier"]
