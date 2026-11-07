@@ -112,9 +112,9 @@ def apply_focus(slot, enemies, focus, hidden, base_uid, allow_hidden_fallback=Tr
 
     * 「全体」：**无条件改写**——不看 base 在不在候选集里，直接把这一位改到最近的持有者。
       因此自然目标是[隐身]单位（技能规则「优先隐身」选出来的）时，全体照样把它改走。
-    * 「横向/纵向」：**先看 base 在不在候选集里**——不在（例如自然目标是[隐身]单位、而
-      `allow_hidden_fallback=False` 时候选集只有可见单位）就**原样返回 `base_uid`**，绝不换成别的单位；
-      在则按 base 与持有者是否同横排/同纵列改写。
+    * 「横向/纵向」：**先看 base 在不在候选集里**——不在（例如自然目标是[隐身]单位、候选集里
+      却有可见单位；或 `allow_hidden_fallback=False` 且敌阵全员隐身 ⇒ 候选集为空）就
+      **原样返回 `base_uid`**，绝不换成别的单位；在则按 base 与持有者是否同横排/同纵列改写。
     * 没有 [集中] 持有者命中时是恒等映射（返回 `base_uid`）。
     """
     candidates = _visible_or_all(enemies, hidden, allow_hidden_fallback)

@@ -1066,13 +1066,17 @@ class Engine(object):
             return True
         return False
 
-    def pick_targets(self, u, skill, count, report=True, exclude=()):
+    def pick_targets(self, u, skill, count, report=True, exclude=(), natural_out=None):
         """按单体技能原有选目标规则逐个补选不同的存活敌方。
 
         多目标技能**开选前**算一次「敌阵是否全员隐身」，并把它作为后续每个目标位的
         `allow_hidden_fallback`（t24，依据第二批试用 B4b 的 r7-b4-pair-1/2 #8 与 t20 §9.4）：
         只要开选前还有可见单位，后续目标位在可见单位被排除后就返回 None（少打一位），
         不再退回去打[隐身]单位；开选前全员隐身（r7-b4-solo 那两条）仍走旧口径。
+
+        `natural_out`：可选列表。通用两阶段分支拼完**自然目标（[集中] 改写前）**后 extend 进去，
+        供 [广域打击] 的补选按自然目标去重（2026-11-07 第十三轮 F1）。其它分支（单目标、解神早退、
+        四个自带集合分支）自然目标就是最终目标，不回填，调用方按最终目标处理即与改动前逐位相同。
         """
         rule = skill.get("target_rule") or {}
         allow_hidden_fallback = all(
@@ -1193,6 +1197,8 @@ class Engine(object):
             if target is None:
                 break
             natural.append(target)
+        if natural_out is not None:              # 供 [广域打击] 补选按自然目标去重（第十三轮 F1）
+            natural_out.extend(natural)
         if not natural:
             return []
         excluded = set(exclude or ())
@@ -1506,11 +1512,15 @@ class Engine(object):
             # 战报可能带有辅助出手的目标字段；这类技能只发辅助效果，不进入任何伤害结算。
             targets = []
         auto_targeting = targets is None
+        natural_out = []                         # pick_targets 自然目标（[集中] 改写前），第十三轮 F1
         if targets is None:
             if skill.get("no_attack"):           # 只辅助的形态技能（圣盾形态）：不选敌方目标、不造成伤害
                 targets = []
             else:
-                targets = self.pick_targets(u, skill, skill.get("count", 1))
+                targets = self.pick_targets(u, skill, skill.get("count", 1), natural_out=natural_out)
+        selected = list(targets)                 # 主选目标（[灵力迷惑] 等出手前改写前），[广域打击] 用
+        # 自然目标与最终目标不同只可能来自「通用两阶段 + [集中]」；其它分支 natural_out 为空 ⇒ 取最终目标。
+        natural_targets = tuple(natural_out) if natural_out else tuple(selected)
         if targets and applied is None and self.statuses.has(u.uid, "灵力迷惑"):
             # 独立运行时把本次出手原定的每个目标逐个替换成持有者；保留目标数量与多段结算。
             targets = [u.uid] * len(targets)
@@ -1526,7 +1536,12 @@ class Engine(object):
             if wide is not None:
                 extra_count = wide.params.get("value", 0)
                 if isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0:
-                    targets.extend(self.pick_targets(u, skill, extra_count, report=False, exclude=targets))
+                    # 2026-11-07 第十三轮 F1：补选按**自然目标（[集中] 改写前）**去重。r9-zx 同列组窗口内
+                    # 2 个自然目标并到同一持有者后，用最终目标做 exclude 会让排除集从 2 变 1 ⇒ 多补选 1 位
+                    # （引擎 3 个目标位 vs 真机 2 位 / 2 段）。自然目标与最终目标不同（[灵力迷惑] 等出手前
+                    # 改写）时退回旧口径，逐位不变。
+                    exclude = natural_targets if targets == selected else targets
+                    targets.extend(self.pick_targets(u, skill, extra_count, report=False, exclude=exclude))
                 self.remove_status(u.uid, WIDE_ATTACK_STATUS, "广域打击")
                 self.current_targets = list(targets)
                 if target_count is None:
