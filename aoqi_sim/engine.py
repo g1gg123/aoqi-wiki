@@ -29,7 +29,7 @@ from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
 from .rules.judge import Judge
 from .rules.order import TurnQueue, first_side, queue_members
-from .rules.target import depth_of, pick_by_rule, pick_single, pick_with_status
+from .rules.target import (apply_focus, depth_of, pick_by_rule, pick_single, pick_with_status)
 from .status import (CLEAR_ON_ROUND, PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, WIDE_ATTACK_STATUS, Status,
                      StatusBook, is_no_action_status)
 
@@ -979,12 +979,15 @@ class Engine(object):
         异灵只以 0 生命出现在目标列表里、从未受到伤害），待验证。"""
         return (unit.spec.get("relation") or {}).get("kind") != "异灵"
 
-    def pick_target(self, u, skill, report=True, exclude=(), allow_hidden_fallback=True):
+    def pick_target(self, u, skill, report=True, exclude=(), allow_hidden_fallback=True,
+                    ignore_focus=False):
         """单体技能的默认目标：[集中]（全体/横向/纵向）、[隐身]与技能选目标规则（rules/target）。没有可选目标时返回 None。
 
         `allow_hidden_fallback=False`：可见单位都被排除时返回 None，不再退回选[隐身]单位。
         仅由 `pick_targets` 在「开选前敌阵并非全员隐身」的多目标场景传 False（t24）；
         默认 True 保持单目标与既有调用的原行为（见 docs/research/2026-11-04-引擎两处选目标与连携额度修正.md）。
+        `ignore_focus=True`：忽略 [集中]（换算出「自然目标」），供 `pick_targets` 的通用多目标分支
+        先算自然目标、再逐位套改写（2026-11-07 第十二轮，候选 A）。默认 False，其余调用逐位不变。
         """
         excluded = set(exclude or ())
         enemies = [(e.uid, e.slot) for e in self.units.values()
@@ -998,11 +1001,12 @@ class Engine(object):
             if controlled:
                 return pick_single(u.slot, controlled)
         focus = {}                               # [集中·全体]/[集中·横向]/[集中·纵向] → 改写范围
-        for uid, slot in enemies:
-            for name in self.statuses.names(uid):
-                if name.startswith("集中"):
-                    scope = name.partition("·")[2]
-                    focus[uid] = scope if scope in ("横向", "纵向") else "全体"
+        if not ignore_focus:                     # ignore_focus=True 时只算自然目标（不含 [集中] 改写）
+            for uid, slot in enemies:
+                for name in self.statuses.names(uid):
+                    if name.startswith("集中"):
+                        scope = name.partition("·")[2]
+                        focus[uid] = scope if scope in ("横向", "纵向") else "全体"
         hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
         target_rule = skill.get("target_rule")
         overridden = False
@@ -1039,6 +1043,28 @@ class Engine(object):
                                  "技能 %s" % skill["id"])
         return pick_with_status(u.slot, enemies, focus, hidden,
                                 allow_hidden_fallback=allow_hidden_fallback)
+
+    def _jieshen_early_return_would_fire(self, u, exclude=()):
+        """[解神掌控]/[解神印记] 的早退（`pick_target` 里先于 [集中] 的两段）这次出手会不会真的触发。
+
+        早退只看「本次候选集里有没有对应状态的敌方单位」，候选集随目标位推进只会缩小；所以按外层
+        `exclude` 算一次就够——为真时任何一位都可能早退（走旧逐位路径保语义），为假时一位都不会
+        早退（照常走两阶段，拿得到 [集中] 修正）。[隐身] 不在候选过滤里（早退先于 `hidden` 生成，
+        `tests/sim/test_pick_target_jieshen.py` 的 T6 锁着这个顺序）。
+        """
+        if not (self.statuses.has(u.uid, "解神掌控") or self.statuses.has(u.uid, "解神印记")):
+            return False
+        excluded = set(exclude or ())
+        enemies = [enemy for enemy in self.units.values()
+                   if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
+                   and self._attackable(enemy)]
+        if self.statuses.has(u.uid, "解神掌控") and any(
+                self.statuses.has(enemy.uid, "解神印记") for enemy in enemies):
+            return True
+        if self.statuses.has(u.uid, "解神印记") and any(
+                self.statuses.has(enemy.uid, "解神掌控") for enemy in enemies):
+            return True
+        return False
 
     def pick_targets(self, u, skill, count, report=True, exclude=()):
         """按单体技能原有选目标规则逐个补选不同的存活敌方。
@@ -1136,15 +1162,55 @@ class Engine(object):
                 if last != default:
                     picked.append(last)
             return picked
-        picked = []
+        # 通用分支（2026-11-07 第十二轮，候选 A）：真机是「逐位改写 + 并段」——每个目标位各自按
+        # [集中] 的 scope 决定是否改写到持有者，多个目标位落到同一单位就每占一位打 1 段（第十一轮已定：
+        # r9-zx 同列 2 位→7061 2 段、t12 语料 #111 3 位→3 段、qiji2 #33 6 位→6 段、16 条「部分并」0 矛盾）。
+        # 旧代码把已选单位放进 exclude，从第 2 位起 focus 里已经没有持有者 ⇒ 只并 1 段。
+        # 现在分两阶段：先按现有规则算 count 个**自然目标**（互不相同，规则/隐身口径不变），
+        # 再对每个自然目标各套一次 [集中] 改写（允许重复），多段交给 _execute 的 segment_counts
+        # （[灵力迷惑] 已是「同一单位占多个目标位」的先例）。
+        # 只改这一条分支：`各横排首位`/`纵列·横排`/`目标及相邻`/`目标与敌阵最后` 与单目标（count<=1）
+        # 仍走原来的逐位 exclude 路径（第十二轮合同：这四个分支与 pick_target 逐位不变）。
+        # 解神掌控/解神印记的早退分支（pick_target 里先于 [集中] 的两段）语义保持：**早退真的会触发**时
+        # 整条走旧路径，不套 [集中] 改写（与改动前逐位相同）；只是带着状态、敌阵却没有对应状态的单位时
+        # 早退根本不会触发，这时照常走两阶段（否则这些攻击者永远拿不到 [集中] 修正——t5 的 F3）。
+        if count <= 1 or self._jieshen_early_return_would_fire(u, exclude):
+            picked = []
+            for index in range(count):
+                target = self.pick_target(u, skill, report=report and index == 0,
+                                          exclude=tuple(exclude) + tuple(picked),
+                                          allow_hidden_fallback=allow_hidden_fallback)
+                if target is None:
+                    break
+                picked.append(target)
+            return picked
+        natural = []
         for index in range(count):
             target = self.pick_target(u, skill, report=report and index == 0,
-                                      exclude=tuple(exclude) + tuple(picked),
-                                      allow_hidden_fallback=allow_hidden_fallback)
+                                      exclude=tuple(exclude) + tuple(natural),
+                                      allow_hidden_fallback=allow_hidden_fallback,
+                                      ignore_focus=True)
             if target is None:
                 break
-            picked.append(target)
-        return picked
+            natural.append(target)
+        if not natural:
+            return []
+        excluded = set(exclude or ())
+        enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
+                   if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
+                   and self._attackable(enemy)]
+        focus = {}
+        for uid, slot in enemies:
+            for name in self.statuses.names(uid):
+                if name.startswith("集中"):
+                    scope = name.partition("·")[2]
+                    focus[uid] = scope if scope in ("横向", "纵向") else "全体"
+        if not focus:                            # 没有 [集中] 持有者：改写是恒等映射（与改动前逐位相同）
+            return natural
+        hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
+        return [apply_focus(u.slot, enemies, focus, hidden, base,
+                            allow_hidden_fallback=allow_hidden_fallback)
+                for base in natural]
 
     def _settle_borrowed_crit(self, unit):
         """完成金玉团子的借用暴击清算；没暴击时借入数值从行动者身上消失。"""

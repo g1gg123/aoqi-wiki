@@ -62,6 +62,30 @@ def _visible_or_all(enemies, hidden, allow_hidden_fallback):
     return visible or (list(enemies) if allow_hidden_fallback else [])
 
 
+def _focus_scopes(focus):
+    """把 focus 统一成 {uid: 全体/横向/纵向}；传集合/列表时一律按「全体」处理（与旧行为一致）。"""
+    return focus if isinstance(focus, dict) else {uid: "全体" for uid in (focus or ())}
+
+
+def _redirect(slot, candidates, scopes, base_uid):
+    """[集中] 的改写本体：把已经定下来的 base_uid 按持有者的 scope 改写一次。
+
+    「全体」先于 base 生效（多个全体持有者时按 pick_single 取最靠近攻击者横排的一位）；
+    「横向/纵向」看 base 与持有者是否同一横排（slot % 3）/同一纵列（slot // 3）。
+    没有命中时原样返回 base_uid。candidates 是已按隐身口径过滤好的候选集。
+    """
+    focused = [enemy for enemy in candidates if scopes.get(enemy[0]) == "全体"]
+    if focused:
+        return pick_single(slot, focused)
+    base_slot = next(s for uid, s in candidates if uid == base_uid)
+    for uid, s in candidates:
+        scope = scopes.get(uid)
+        if (scope == "横向" and row_of(s) == row_of(base_slot)) or (
+                scope == "纵向" and depth_of(s) == depth_of(base_slot)):
+            return uid
+    return base_uid
+
+
 def pick_with_status(slot, enemies, focus, hidden, base_uid=None, allow_hidden_fallback=True):
     """focus：带[集中]的单位。集合按「全体」处理；字典 {uid: 全体/横向/纵向} 时，
     横向只改写默认目标与持有者同一横排（slot % 3）的攻击，纵向只改写同一纵列（slot // 3）的攻击。
@@ -69,7 +93,7 @@ def pick_with_status(slot, enemies, focus, hidden, base_uid=None, allow_hidden_f
     candidates = _visible_or_all(enemies, hidden, allow_hidden_fallback)
     if not candidates:
         return None
-    scopes = focus if isinstance(focus, dict) else {uid: "全体" for uid in (focus or ())}
+    scopes = _focus_scopes(focus)
     focused = [enemy for enemy in candidates if scopes.get(enemy[0]) == "全体"]
     if focused:
         return pick_single(slot, focused)
@@ -77,13 +101,32 @@ def pick_with_status(slot, enemies, focus, hidden, base_uid=None, allow_hidden_f
         pick_single(slot, candidates))
     if base is None:
         return None
-    base_slot = next(s for uid, s in candidates if uid == base)
-    for uid, s in candidates:
-        scope = scopes.get(uid)
-        if (scope == "横向" and row_of(s) == row_of(base_slot)) or (
-                scope == "纵向" and depth_of(s) == depth_of(base_slot)):
-            return uid
-    return base
+    return _redirect(slot, candidates, scopes, base)
+
+
+def apply_focus(slot, enemies, focus, hidden, base_uid, allow_hidden_fallback=True):
+    """把**已经定下来的**自然目标 `base_uid` 按 [集中] 改写一次（多目标技能逐位改写用）。
+
+    与 `pick_with_status` 的改写段同口径（「全体」优先、多个持有者按 `pick_single` 取一位），
+    但 base 由调用方给定，本函数不重新挑人。按 scope 分两种口径（2026-11-07 t5 的 F2，已与实现对齐）：
+
+    * 「全体」：**无条件改写**——不看 base 在不在候选集里，直接把这一位改到最近的持有者。
+      因此自然目标是[隐身]单位（技能规则「优先隐身」选出来的）时，全体照样把它改走。
+    * 「横向/纵向」：**先看 base 在不在候选集里**——不在（例如自然目标是[隐身]单位、而
+      `allow_hidden_fallback=False` 时候选集只有可见单位）就**原样返回 `base_uid`**，绝不换成别的单位；
+      在则按 base 与持有者是否同横排/同纵列改写。
+    * 没有 [集中] 持有者命中时是恒等映射（返回 `base_uid`）。
+    """
+    candidates = _visible_or_all(enemies, hidden, allow_hidden_fallback)
+    if not candidates:
+        return base_uid
+    scopes = _focus_scopes(focus)
+    focused = [enemy for enemy in candidates if scopes.get(enemy[0]) == "全体"]
+    if focused:
+        return pick_single(slot, focused)
+    if not any(uid == base_uid for uid, _ in candidates):
+        return base_uid
+    return _redirect(slot, candidates, scopes, base_uid)
 
 
 def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained, health=None, marked=None,
