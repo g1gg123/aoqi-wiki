@@ -1077,6 +1077,11 @@ class Engine(object):
         `natural_out`：可选列表。通用两阶段分支拼完**自然目标（[集中] 改写前）**后 extend 进去，
         供 [广域打击] 的补选按自然目标去重（2026-11-07 第十三轮 F1）。其它分支（单目标、解神早退、
         四个自带集合分支）自然目标就是最终目标，不回填，调用方按最终目标处理即与改动前逐位相同。
+
+        `exclude` 的两种用途是**分开**的（2026-11-08 第十四轮 N1）：它只用于**自然目标挑选去重**
+        （两阶段的第一阶段、以及单目标/自带集合分支），**不参与**构造 [集中] 改写候选池（第二阶段的
+        `enemies`）——[广域打击] 补选时 `exclude` 是主选的自然目标，持有者常在其中，若把它从改写池
+        剔掉，补选就会逃出 [集中]。主调用（`exclude` 为空）两个集合逐位相同 ⇒ 与改动前一致。
         """
         rule = skill.get("target_rule") or {}
         allow_hidden_fallback = all(
@@ -1201,10 +1206,12 @@ class Engine(object):
             natural_out.extend(natural)
         if not natural:
             return []
-        excluded = set(exclude or ())
+        # [集中] 改写候选池（2026-11-08 第十四轮 N1）：**全部存活且可攻击的敌方**，不再按 `exclude`
+        # 过滤。`exclude` 只用于上一阶段的自然目标去重；拿它一起过滤候选池会让「持有者恰好在 exclude
+        # 里」的补选逃出 [集中]（qiji2 #33/#68：真机 6/4 段同一持有者，引擎 2 段 + 别家 4/2 位）。
+        # 主调用（`exclude` 为空）下与本改动前逐位相同。
         enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
-                   if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
-                   and self._attackable(enemy)]
+                   if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
         focus = {}
         for uid, slot in enemies:
             for name in self.statuses.names(uid):
@@ -1213,7 +1220,7 @@ class Engine(object):
                     focus[uid] = scope if scope in ("横向", "纵向") else "全体"
         if not focus:                            # 没有 [集中] 持有者：改写是恒等映射（与改动前逐位相同）
             return natural
-        hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
+        hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}   # 与改写池同源
         return [apply_focus(u.slot, enemies, focus, hidden, base,
                             allow_hidden_fallback=allow_hidden_fallback)
                 for base in natural]

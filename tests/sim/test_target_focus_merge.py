@@ -25,7 +25,23 @@ slot 2（横排 2、纵深 0）同在纵列 0。默认目标按 (横排距离, �
   已阵亡」不成立（它同时刻在异列组照打）。
 * 仍无法区分/未定的：这 6 次出手没有「count 2 + [广域打击] + 不并段」的单变量对照，追加位
   是否另有排序偏好、每次出手扣几点（机制卡 L2 的 Q1）都还缺样本 ⇒ 结论是推定。
+
+第十四轮 N1（`[集中]` 改写候选池不再被补选 `exclude` 过滤）的证据与残留，同样写在这里：
+
+* 代码：`pick_targets` 的第二阶段（`[集中]` 改写）现在用「全部存活且可攻击的敌方」建 `focus`/
+  `hidden`，`exclude` 只参与第一阶段（自然目标去重）。主调用（`exclude` 为空）两集合逐位相同 ⇒
+  与改动前一致；`[灵力迷惑]`/重放/显式传 `targets` 的旧口径不动。
+* 探针（本文件的两条锁）：N1 主格 `[1:2,1:2,1:3,1:4]` → `[1:2]×4`；直接 API `exclude=('1:2',)`
+  时自然目标仍是 `['1:5','1:3']`、最终目标 `['1:2','1:2']`（两种用途确实拆开了）。
+* 真机（审计工具条件口径）：`new-10-07-qiji2` #33/#68 由「持有者 2 段 + 别家 4/2 位」变成与真机
+  相同的「同一持有者 6/4 段」（整场 140 → 142 条一致，`目标位多` 3 → 1）；#78 前后逐位不变、如实
+  仍不一致（`[集中·横向]`，引擎少 1:3375）。
+* **残留（合同要求不动的路径）**：补选位数 `extra_count == 1` 时走的是单目标旧路径（`count <= 1`
+  的 guard），`exclude` 里含持有者时那一位仍会避开持有者。本轮合同明确「单目标路径行为不变」，
+  所以这格不动、也没锁；`qiji2` 的 #33/#68 是 `extra_count` 4/2，不受影响。
 """
+import pytest
+
 from aoqi_sim.engine import Engine
 from aoqi_sim.rules.target import apply_focus, pick_with_status
 from aoqi_sim.status import Status
@@ -265,11 +281,12 @@ def test_wide_attack_excludes_natural_targets_not_final_targets():
 
 
 def test_jieshen_guard_is_decided_once_on_the_pre_strike_candidate_set():
-    """G3 口径锁：早退 guard 只按**出手前**候选集判一次，第 2 位不重判（t9 判为「不是缺陷」）。
+    """G3 口径锁：早退 guard 按**出手前**候选集判一次、为真时整条走旧逐位路径（t9 判为「不是缺陷」）。
 
     `helper=True` 时整条走旧逐位路径（与 HEAD 逐行相同）：第 1 位打带[解神印记]的 1:2（500 伤害
-    必死），第 2 位才把它排除、回到[集中·全体] ⇒ `["1:2","1:3"]`。若改成逐位重判 guard，第 1 位
-    死后 guard 变 False ⇒ 整条走两阶段 ⇒ `["1:3","1:3"]`，本测试变红。
+    必死），第 2 位才把它排除、回到[集中·全体] ⇒ `["1:2","1:3"]`。目标在出手前一次选完（`strike`
+    在选目标之后），所以「第 1 位打死后 guard 再判一次」这种反事实在现结构里不可达——本测试锁的是
+    「**走不走旧逐位路径**」这一次选择（2026-11-08 第十四轮 R4 只改措辞，行为代码零变化）。
     """
     engine = make_engine([make_unit(1, 2, 1, hp=100), make_unit(1, 3, 2, hp=BIG)])
     add(engine, ATTACKER, "解神掌控")
@@ -291,4 +308,168 @@ def test_wide_attack_keeps_old_exclude_when_targets_rewritten_before_strike():
     # 倍率 1% 让攻击者自伤不至于死亡（灵力迷惑把前两位目标换成自己）
     assert attack(engine, {"id": 904, "count": 2, "multiplier": 0.01}) == [
         ("0:1", 1), ("0:1", 2), ("1:2", 1)]
+
+
+# ---- 2026-11-08 第十四轮 N1：[集中] 改写候选池与补选的 exclude 解耦 ----
+
+def test_wide_attack_supplement_still_rewrites_to_focus_holder():
+    """N1：持有者**在主选自然目标里**时，[广域打击] 的补选仍被改写到持有者（补选不许逃出 [集中]）。
+
+    站位：攻击者 slot 6（横排 0）；敌阵 1:2(slot 0，持[集中·全体])、1:3(slot 1)、1:4(slot 2)、
+    1:5(slot 3)。count 2 的自然目标 = 1:2、1:5（互不相同、含持有者），两位都被改写 ⇒ 持有者 2 段；
+    [广域打击·2] 的补选按**自然目标**去重后拿 1:3、1:4 —— 第十三轮的实现把同一个 `exclude` 也用来
+    过滤 `[集中]` 候选池 ⇒ 持有者被剔出改写池 ⇒ 补选落到 1:3/1:4（`[1:2,1:2,1:3,1:4]`，与
+    `new-10-07-qiji2` #33/#68 同型：真机是同一持有者 6/4 段）。本轮把两种用途拆开后 ⇒ 持有者 4 段。
+    """
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
+    add(engine, "1:2", "集中·全体")
+    add_wide(engine, 2)
+    assert attack(engine, SKILL2) == [("1:2", segment) for segment in range(1, 5)]
+    assert engine.current_target_count == 4
+
+
+def test_exclude_dedups_natural_targets_but_does_not_prune_focus_pool():
+    """N1 的两种用途确实拆开了（直接 API 锁）：`exclude` 只去重自然目标，不参与构造 [集中] 改写池。
+
+    同一块 4 人敌阵、持有者 1:2 持[集中·全体]：`exclude=('1:2',)` 时第一阶段的自然目标仍是
+    `['1:5', '1:3']`（跳过被 exclude 的持有者、彼此不同），第二阶段两位都改写到持有者。
+    旧口径：`enemies` 按 `exclude` 过滤 ⇒ 改写池里没有持有者 ⇒ 恒等映射 ⇒ `['1:5', '1:3']`。
+    """
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
+    add(engine, "1:2", "集中·全体")
+    natural = []
+    final = engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 2,
+                                exclude=("1:2",), natural_out=natural)
+    assert natural == ["1:5", "1:3"]           # 自然目标挑选仍按 exclude 去重
+    assert final == ["1:2", "1:2"]             # [集中] 改写池不看 exclude
+
+
+def test_wide_attack_adjacent_slot_rewrites_to_holder_when_not_a_natural_target():
+    """R5（第十三轮 t4 登记、第十四轮加锁）：持有者**不在**自然目标里时，补选仍被改写到持有者。
+
+    站位：攻击者 slot 6；1:2(slot 0)、1:3(slot 1)、1:4(slot 3)、1:5(slot 5，持[集中·全体])。
+    count 2 的自然目标 = 1:2、1:4（持有者不在其中）⇒ 两位都被改写、持有者 2 段；[广域打击·1] 的
+    补选自然目标是 1:3（按 exclude 跳过 1:2/1:4），改写池里本来就有持有者 ⇒ 也并到 1:5
+    ⇒ `[1:5,1:5,1:5]`。第十三轮 t4 的同型探针里这一格是 `[1:5,1:5,1:4]` → `[1:5,1:5,1:5]`
+    （位数不变、身份变）。
+
+    **无真机样本、待试用**：语料里没有「[集中] 持有者不在自然目标里」的 [广域打击] 样本，本条只把
+    现状锁住（第十四轮 N1 前后逐位相同），不当已定口径。
+    """
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 3, hp=BIG), make_unit(1, 5, 5, hp=BIG)])
+    add(engine, "1:5", "集中·全体")
+    add_wide(engine, 1)
+    assert attack(engine, SKILL2) == [("1:5", segment) for segment in range(1, 4)]
+    assert engine.current_target_count == 3
+
+
+# ---- 2026-11-08 第十四轮 R6①：`natural_out` 的参数契约 ----
+
+def test_natural_out_is_empty_on_every_branch_that_does_not_rewrite():
+    """R6①：`natural_out` 的参数契约——**只有通用两阶段分支**回填，其它路径必须为空。
+
+    单目标（`count <= 1`）、`各横排首位`、`纵列`/`横排`、`目标及相邻`、`目标与敌阵最后`、解神早退
+    （下表 7 个用例，`纵列` 与 `横排` 分开摆）的自然目标 == 最终目标，不回填；`_execute` 因此退回
+    「按最终目标处理」，与改动前逐位相同。一旦有人把 `natural_out.extend(...)` 挪到两阶段分支之外，
+    F1 的「补选按自然目标去重」就不再与这些路径等价（第十三轮的重放/回归读数会跟着变）。
+    """
+
+    def board():
+        return [make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)]
+
+    cases = [
+        ("单目标 count<=1", {"id": 920, "count": 1, "multiplier": 1.0}, 1, False),
+        ("各横排首位", {"id": 921, "count": 3, "multiplier": 1.0,
+                        "target_rule": {"kind": "各横排首位"}}, 3, False),
+        ("纵列", {"id": 922, "count": 2, "multiplier": 1.0,
+                  "target_rule": {"kind": "纵列"}}, 2, False),
+        ("横排", {"id": 923, "count": 2, "multiplier": 1.0,
+                  "target_rule": {"kind": "横排"}}, 2, False),
+        ("目标及相邻", {"id": 924, "count": 2, "multiplier": 1.0,
+                        "target_rule": {"kind": "目标及相邻", "count": 2}}, 2, False),
+        ("目标与敌阵最后", {"id": 925, "count": 2, "multiplier": 1.0,
+                            "target_rule": {"kind": "目标与敌阵最后"}}, 2, False),
+        ("解神早退", {"id": 926, "count": 2, "multiplier": 1.0}, 2, True),
+    ]
+    for label, skill, count, jieshen in cases:
+        engine = make_engine(board())
+        add(engine, "1:2", "集中·全体")          # 有持有者：证明这些分支确实没走两阶段
+        if jieshen:
+            add(engine, ATTACKER, "解神掌控")
+            add(engine, "1:3", "解神印记")
+        natural = []
+        final = engine.pick_targets(engine.units[ATTACKER], dict(skill), count, natural_out=natural)
+        assert natural == [], label
+        assert final, label
+
+
+def test_natural_out_is_filled_by_the_general_two_phase_branch():
+    """R6① 的另一半：通用两阶段（`count >= 2` + 走得到改写）**才**回填自然目标。"""
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
+    add(engine, "1:2", "集中·全体")
+    natural = []
+    final = engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 2, natural_out=natural)
+    assert natural == ["1:2", "1:5"]           # 改写前的自然目标（互不相同）
+    assert final == ["1:2", "1:2"]             # 改写后并到持有者
+
+
+def test_explicit_targets_skip_target_selection_so_natural_out_stays_empty(monkeypatch):
+    """R6①：显式传 `targets`（重放口径）时**不调用** `pick_targets` ⇒ `natural_out` 恒为空。
+
+    `_execute` 里只有 `targets is None` 才选目标（`auto_targeting`）：显式目标时连 `[广域打击]`
+    补选都不进（它的闸是 `auto_targeting and …`），目标列表原样不动 ⇒ 与改动前逐位相同。这条锁住
+    「显式目标不会被当成自然目标回填」。
+    """
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG)])
+    add(engine, "1:3", "集中·全体")
+    add_wide(engine, 1)
+    calls = []
+    original = Engine.pick_targets
+
+    def spy(self, *args, **kwargs):
+        calls.append(kwargs.get("natural_out"))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Engine, "pick_targets", spy)
+    engine.execute(engine.units[ATTACKER], "normal", dict(SKILL2), targets=["1:2", "1:2"],
+                   judgments=[{"critical": False, "block": False}] * 2, applied=[500, 500])
+    assert calls == []
+    assert engine.current_targets == ["1:2", "1:2"]
+
+
+# ---- 2026-11-08 第十四轮 R6②：并段 + [广域打击] + split_total（语料 0 条） ----
+
+@pytest.mark.parametrize("count, wide, expected", [
+    (2, 0, [("1:2", 1, 2250), ("1:2", 2, 2250)]),                     # 2 位 450%×2 = 4500
+    (3, 0, [("1:2", 1, 1500), ("1:2", 2, 1500), ("1:2", 3, 1500)]),   # 3 位 300%×3 = 4500
+    (2, 2, [("1:2", 1, 1125), ("1:2", 2, 1125),
+            ("1:2", 3, 1125), ("1:2", 4, 1125)]),                     # 4 位 225%×4 = 4500（并段 + wide）
+])
+def test_focus_merge_with_wide_attack_and_split_total_keeps_the_total(count, wide, expected):
+    """R6②：并段 + `[广域打击]` + `split_total` 的组合（语料 0 条）——位数 = 段数、总伤害恒定。
+
+    语料里 5 个带 [广域打击] 的技能 `split_total` 全是 None（第十三轮 t4 §4），这条补上组合锁：
+    「合计造成 900%」被 [集中·全体] 并按到同一持有者后，分母取**目标位数（= 段数）**，所以
+    2 位 450%×2、3 位 300%×3、4 位 225%×4 的合计都是 4500（= 900%）。`wide=2` 那一档同时走 N1 的
+    路径（补选按自然目标去重、改写池不被 exclude 过滤 ⇒ 4 位全在持有者身上）。
+    """
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
+    add(engine, "1:2", "集中·全体")
+    if wide:
+        add_wide(engine, wide)
+    skill = {"id": 930, "count": count, "split_total": 9.0, "multiplier": None}
+    engine.execute(engine.units[ATTACKER], "normal", dict(skill))
+    events = [(event["target"], event["segment"], event["value"]) for event in engine.log
+              if event["type"] == "伤害"]
+    assert events == expected
+    assert len(engine.current_targets) == len(events) == len(expected)   # 位数 = 段数
+    assert sum(event[2] for event in events) == 4500                    # 总伤害恒定（900%）
+    assert engine.current_target_count == len(expected)
 
