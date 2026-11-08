@@ -96,6 +96,63 @@ manifest 每条都记了 `blockiness`）。索引路径 `peticon/<faceId>.png`�
 - 换倍数用 `--render-scale N`（`1` = 回到旧的 60px 口径）；复用键包含渲染倍数，换倍数会重渲染；
 - 渲染仍是便携 FFDec + 本机 java，没有安装任何新软件，也没有用栅格放大器或 `_L` 海报。
 
+## 每周同步（新精灵头像自动补齐，2026-11-08）
+
+官方每次出新精灵，`peticon.index` 就会缺那几只的头像。现在不用再手工跑整批导出：**打开查看器
+（首页 / 布阵页 / 更新数据页）时会自动查一次缺口，有就在后台把缺的那几张补出来，补完这一页不刷新
+就换图**；补不到的（官方确实没图）如实写原因。
+
+- **只补增量**：计划仍由 `fetch_flash_avatars.build_plan` + `_reusable` 出（已一致的 PNG 直接复用，
+  不下载、不渲染、不重写）。真实缓存实测：计划 **1710** 份资源 = 复用 **1679** + 待处理 **31**
+  （22 份能出图 = 23 只新精灵 7666–7688；9 份官方确实没有）。
+- **判定口径**：候选差集（图鉴/形态里新增的 raceId 不在 `index` 里）/ PNG 缺文件 / `sha256` 不符 /
+  faceId 映射变化；同一份资源被多只共用时只渲染一次（例如 7681+7682 共用 `tinypeticon7682`）。
+- **不用 `--only` 写清单**：`export_avatars(only=…)` 返回的 `index` 只含本次条目，直接 merge 会把
+  1840 条索引缩水（CLI 已直接 `exit 2` 挡住）。也不改 `--render-scale`（改了会让已有产物全部失效）。
+
+命令（日常**不需要**手动；下面是核对与救火用）：
+
+```powershell
+python tools/sync_new_avatars.py --check-only            # 只算账：不下载、不渲染、不写 manifest
+python tools/sync_new_avatars.py --check-only --json     # 同上，报告 JSON 打到标准输出
+python tools/sync_new_avatars.py --dry-run               # 只出逐份资源的渲染计划
+python tools/sync_new_avatars.py                         # 真补：补齐 → 原子写 manifest（先备份）
+python tools/sync_new_avatars.py --force                 # 绕过 6 小时冷却（网页「立即补齐」同款）
+python tools/sync_new_avatars.py --refresh               # 允许联网刷新官方资源（默认离线）
+python tools/sync_new_avatars.py --only 7666 --check-only # 定点诊断（只读；写清单路径会被拒）
+```
+
+真实缓存只读实测（2026-11-08）：`--check-only --json` → **exit 0、3.6–4.4 s**，
+`new_candidates=23`、`reused=1679`、`official_absent=9`、清单核对 0 处，`manifest.json` 一字节未动
+（仍 1840 条索引 / 1679 份 PNG，sha256 `4AA424675C08…09299`）。报告里还会如实写两条「实取版本 ≠
+清单声明版本」（`dictionary_update` / `petdata`）与一条皮肤表 `stale`。
+
+退出码：0 完成（含冷却跳过）／1 未预期异常／2 参数或环境（**没有 `ffdec.jar`**、缺缓存或清单、
+`--only` 写清单等）／3 渲染失败超过 `--max-failed`／4 抢不到单飞锁（已有同步在跑）／
+5 官方资源刷新失败且缓存不可用／6 新清单校验不通过（**已原子回滚**到 `manifest.json.bak-avatar`）。
+
+状态与报告都写在 `<cache>/avatar-jobs/`：`<job-id>.json`（状态 + 进度）、`<job-id>.report.json` +
+`latest.json`（报告，字段见规格 §3.6）、`<job-id>.log`（逐行日志）、`sync.lock`（跨进程单飞）。
+网页轮询的是 `GET /api/avatar/status|sync|sync/log`，启动走 `POST /api/avatar/sync/start`
+（本机 Origin、**不需要管理员、不弹 UAC、无窗口**）。Auto 默认开，设 `AOQI_AVATAR_AUTO_SYNC=0`
+（或 `false/off/no`）可全关；冷却默认 6 小时，用 `AOQI_AVATAR_SYNC_COOLDOWN_HOURS` 改（`0` = 关）。
+
+**FFDec 前提**：需要便携渲染器 `<程序目录>/tmp/ffdec/ffdec.jar`（或 `--ffdec <目录>`）。没有它时
+`--check-only` 仍能算账（只读），但**写清单路径会 exit 2**、报告写「没有矢量渲染器…」，
+**不会写出假图、也不会假装成功**；网页那边 status 会显示 `renderer.jar=false` 并禁用自动触发。
+
+**默认离线，别把「没检测到」当「已最新」**：自动同步只看 `cache/` 里已有的官方清单与图鉴，
+`--refresh` 才联网刷新。页面加载图鉴（`/api/catalog`）也会刷新 cache，但它和自动检查是并行的，
+存在「第一次检查刚好早于缓存更新」的窗口——表现是本次报「没有新精灵」。处置：**再打开一次页面**，
+或到 `#/data` 的「精灵头像」卡点「**立即补齐**」（`force` 绕过冷却，避免等 6 小时）。
+
+「每周」只是正常节奏（官方出新精灵后一周内某次打开查看器就会补），**没有定时任务、也不会自己每周跑**。
+本批**未做**：真实浏览器像素验收、真 FFDec 补齐 22 张 / 整轮 ≤90 s / 换图 ≤120 ms 的计时、
+`--refresh` 真实联网与皮肤表 loader 下载、真机 UAC/无窗口启动、真实 manifest 写入+回滚演练、
+6 小时真实冷却长跑；已知 4 个 low 问题（日志 404 文案是英文且带绝对路径、手动 CLI 同秒双跑不给
+`--job-id` 会共用状态文件、残留锁接管非原子 CAS、`--max-failed` 负数无下限校验）见
+`docs/research/2026-11-08-布阵头像自动同步-验收.md` §6/§7。设计全文：`docs/superpowers/specs/2026-11-08-布阵头像自动同步-design.md`。
+
 ## 重新生成
 
 ```bash

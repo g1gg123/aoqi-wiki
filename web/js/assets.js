@@ -643,6 +643,49 @@ export function applyBodyState(manifest) {
   }
 }
 
+/**
+ * 「清单已重新加载」的全局事件名：头像补齐完成后 `reloadManifest()` 派发一次，
+ * 布阵九宫格 / 精灵库 / 首页阵容卡监听它就地重绘（**不刷新页面**）。
+ */
+export const MANIFEST_EVENT = "aoqi:manifest-reload";
+
+/**
+ * 监听清单重新加载；返回退订函数。
+ *
+ * 环境没有 `window.addEventListener`（Node 自检的最小 DOM 桩）时返回空函数，调用方无需判空。
+ */
+export function onManifestReload(fn) {
+  if (typeof window === "undefined" || !window || typeof window.addEventListener !== "function") {
+    return () => {};
+  }
+  window.addEventListener(MANIFEST_EVENT, fn);
+  return () => {
+    if (typeof window.removeEventListener === "function") window.removeEventListener(MANIFEST_EVENT, fn);
+  };
+}
+
+/**
+ * 重读 manifest 并派发 `MANIFEST_EVENT`（后端所有响应都带 `Cache-Control: no-store`，一定拿到新字节）。
+ *
+ * 返回 `{manifest, added, removed, index}`：`added`/`removed` 是新增/消失的 **raceId 字符串数组**
+ * （本次补齐实测会多出 23 个：`7666`…`7688`），`index` 是可用头像条数。
+ * 读不到清单也不抛错（`loadManifest` 会给出 `available:false` 的空清单），页面「下次开页面照常」。
+ */
+export async function reloadManifest(opts) {
+  const before = (current && current.peticonIndex) || {};
+  const next = await loadManifest(Object.assign({ reload: true }, opts || {}));
+  applyBodyState(next);
+  const after = (next && next.peticonIndex) || {};
+  const added = Object.keys(after).filter((key) => !(key in before));
+  const removed = Object.keys(before).filter((key) => !(key in after));
+  const detail = { manifest: next, added, removed, index: avatarCount(next) };
+  if (typeof window !== "undefined" && window && typeof window.dispatchEvent === "function"
+      && typeof CustomEvent === "function") {
+    window.dispatchEvent(new CustomEvent(MANIFEST_EVENT, { detail }));
+  }
+  return detail;
+}
+
 // ---------------------------------------------------------------- DOM 层（浏览器）
 
 function iconNode(rel, opts) {

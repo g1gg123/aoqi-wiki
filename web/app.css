@@ -936,6 +936,11 @@ tr.arena-active td { background: var(--mid); }
 /* ================================================================ 资源状态提示（「更新数据」页用，正文不报错） */
 .asset-status { font-size: 12px; color: var(--muted); margin: 4px 0 8px; }
 .asset-status.is-off { color: var(--warn); }
+/* 头像补齐状态一行（同步中 / 刚完成 / 失败 / 自动关闭）：只换文字与圆点颜色，不改尺寸体系 */
+.asset-sync { font-size: 12px; color: var(--muted); margin: 4px 0 8px; }
+.asset-sync.is-busy { color: var(--accent); }
+.asset-sync.is-done { color: var(--hp); }
+.asset-sync.is-error { color: var(--warn); }
 
 /* 窄屏顶栏：隐藏装饰圆环与长提示，保证不横向溢出 */
 @media (max-width: 640px) {

@@ -3,6 +3,7 @@
 // 英雄技资格、召唤师默认、神使候选都读后端 /api/catalog、/api/summon、/api/carry，前端不维护职业编号表。
 import { api } from "../api.js";
 import { el, fill, shortName, showError } from "../util.js";
+import { banner, maybeStart, onPageManifestReload } from "../avatar-sync.js";
 import { AFFIXES, TRIAL_SCENE } from "./consts.js";
 import * as S from "./side.js";
 import { getLoadWarnings, getState, setSide, sideOf } from "./store.js";
@@ -61,11 +62,13 @@ export async function render(c, params) {
   let schemeSlot = null;                       // 养成方案面板作用的格号
   const msg = el("div", {});
   const warnBox = el("div", {});
+  const syncBar = el("div", {});              // 头像补齐状态一行（同步中 / 刚完成 / 失败）
   const left = el("div", { class: "sim-side-panel sim-card" });
   const mid = el("div", { class: "sim-board-panel" });
   const right = el("div", { class: "sim-card sim-library-panel" });
   c.replaceChildren(el("h2", {}, (team === 0 ? "左阵（我方）" : "右阵（敌方）") + " 布阵　",
-    el("a", { href: returnHref }, returnLabel)), msg, warnBox, el("div", { class: "sim-editor" }, left, mid, right));
+    el("a", { href: returnHref }, returnLabel)), msg, warnBox, syncBar,
+    el("div", { class: "sim-editor" }, left, mid, right));
 
   const scene = () => (isTrialReplay ? { name: TRIAL_SCENE, lineup: null } : (scenes.find((s) => s.name === getState().scene) || { name: TRIAL_SCENE, lineup: null }));
   const isPvp = () => (isTrialReplay ? false : getState().scene !== TRIAL_SCENE);
@@ -561,10 +564,13 @@ export async function render(c, params) {
     fill(warnBox, warnings.length ? el("div", { class: "sim-warn" }, "本地存档诊断：" + warnings.join("；")) : null);
   }
 
+  // 精灵库句柄：头像补齐后只需 `refresh()`（只重画列表，不动筛选与页码——`st` 在 createLibrary 闭包里）
+  let libHandle = null;
+
   async function drawRight() {
     if (isPvp() && team === 0) { await renderPvpLeft(right, redraw, { handleDrop, baseOf }); return; }
     if (isPvp() && team === 1) { right.replaceChildren(el("div", { class: "muted" }, "敌方阵容来自抓包或排行榜守阵，请回主界面「从抓包导入对手」/「从排行榜导入」。")); return; }
-    await createLibrary(right, {
+    libHandle = await createLibrary(right, {
       team,
       groups: data.groups,
       onDropTarget: handleDrop,
@@ -599,6 +605,26 @@ export async function render(c, params) {
   }
   redraw();
   await drawRight();
+
+  // 头像补齐完成 → 清单重新加载 → 九宫格就地重画 + 精灵库只刷列表（筛选/页码不变，不刷新页面）
+  onPageManifestReload(c, () => {
+    redraw();
+    if (libHandle && typeof libHandle.refresh === "function") libHandle.refresh();
+  });
+  // 打开布阵页时自动查一次「有没有新精灵没有头像」：满足条件才起一次后台补齐（失败不弹错）
+  let lastStatus = null;
+  maybeStart({
+    onTick: (job) => { banner(syncBar, Object.assign({}, lastStatus || {}, { job })); },
+    onDone: (info) => {
+      const current = info.status || Object.assign({}, lastStatus || {}, { job: info.job });
+      lastStatus = current;
+      const gap = current && current.gap ? current.gap : null;
+      banner(syncBar, current, gap ? { done: gap } : {});
+      if (typeof setTimeout === "function") {
+        setTimeout(() => { if (syncBar.isConnected !== false) fill(syncBar); }, 8000);
+      }
+    },
+  }).catch(() => {});
 }
 
 // ---------------------------------------------------------------- 关联选择器

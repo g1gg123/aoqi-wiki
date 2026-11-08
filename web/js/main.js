@@ -12,6 +12,7 @@ import * as arenaHome from "./arena/home.js";
 import * as arenaStats from "./arena/stats.js";
 import * as dataHome from "./data/home.js";
 import * as trialReplayStudy from "./trial-replay/study.js";
+import * as avatarSync from "./avatar-sync.js";
 import { showError } from "./util.js";
 import { loadManifest } from "./assets.js";
 
@@ -56,6 +57,8 @@ async function route() {
       box.replaceChildren();          // 过期视图：只清自己的容器，不碰当前页
       return;
     }
+    // 首页只**触发**一次头像检查（不显示状态行，避免噪声；布阵页/更新数据页各自显示并重绘）
+    if (!name) avatarSync.maybeStart().catch(() => {});
   } catch (err) {
     if (token !== routeToken) return;  // 过期视图的错误也不报，避免盖住当前页
     console.error(err);

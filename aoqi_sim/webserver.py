@@ -33,6 +33,7 @@ from aoqi_client.summon import base_race
 from . import arena as arena_mod
 from . import arena_config
 from . import arena_jobs
+from . import avatar_jobs
 from . import forms as forms_mod
 from . import roster_jobs
 from . import trial_replay, webdata, webjobs
@@ -56,6 +57,9 @@ ENCODED_NOTE = "导出代码待游戏验证"
 # 两个工具都走 pktmon 抓包，所以同一时间只允许一个任务（见 _running_capture_job）。
 ARENA_JOB_RUNNER = None
 ROSTER_JOB_RUNNER = None
+# 头像补齐任务的启动方式：None = avatar_jobs.default_runner（不需要管理员、无窗口）。
+# 测试里 monkeypatch 成假函数，**绝不真起 FFDec、不触网**。
+AVATAR_JOB_RUNNER = None
 
 
 class RawResponse(object):
@@ -2302,6 +2306,165 @@ def _arena_qc_buffs(sim):
     return {"available": True, "buffs": buffs, "source": "官方 QCBuffConfig"}
 
 
+# ---------------------------------------------------------------- 新精灵头像的自动检查与后台补齐
+
+class AvatarJobError(WebDataError):
+    """头像接口的 400：带一个 `code`（`cooldown` / `no_renderer` / `running` / `launch`）供前端区分。"""
+
+    def __init__(self, message, code=None):
+        super(AvatarJobError, self).__init__(message)
+        self.code = code
+
+
+def _avatar_dirs(sim, program_dir):
+    """头像相关的三个目录：程序目录（out/ffdec）、缓存目录、任务目录（`<cache>/avatar-jobs`）。
+
+    `sim` 为 None（只起查看器、不启用模拟）时按 `program_dir` 推：缓存目录就当 `<程序目录>/cache`，
+    这样 `/api/avatar/status` 在没有 SimContext 的测试里也能跑（它不加载官方资源）。
+    """
+    program = os.path.abspath(sim.program_dir if sim is not None else program_dir)
+    cache = os.path.abspath(sim.cache_dir) if sim is not None else os.path.join(program, "cache")
+    job_dir = _avatar_job_dir(sim) if sim is not None else avatar_jobs.jobs_dir(cache)
+    return {"program": program, "cache": cache, "job_dir": job_dir}
+
+
+def _avatar_job_dir(sim):
+    """头像任务目录（规格 §8.6 的命名）：`<SimContext.cache_dir>/avatar-jobs`。"""
+    if sim is None:
+        return None
+    return avatar_jobs.jobs_dir(sim.cache_dir)
+
+
+def _hours_text(hours):
+    """冷却小时数 → 中文（6 → 「6」，1.5 → 「1.5」）。"""
+    value = float(hours or 0)
+    return "%d" % value if value.is_integer() else ("%g" % value)
+
+
+def _avatar_status(sim, program_dir, auto=False):
+    """GET /api/avatar/status：只读三个东西（manifest.json、`latest.json`、`ffdec.jar` 存在性）。
+
+    **不加载官方资源**（不碰 `SimContext.src()`，那条路要联网/解析 4 秒），**绝不触发同步**。
+    """
+    dirs = _avatar_dirs(sim, program_dir)
+    manifest = avatar_jobs.manifest_info(dirs["program"])
+    local_name = avatar_jobs.local_version(dirs["cache"])
+    report = avatar_jobs.report_of(dirs["job_dir"])
+    jobs = avatar_jobs.list_jobs(dirs["job_dir"], avatar_jobs.pid_alive, limit=None)
+    running = avatar_jobs.running_job(jobs)
+    current = running or (jobs[0] if jobs else None)
+    status = {
+        "available": manifest is not None,
+        "manifest": manifest,
+        "local": {"versiondata": local_name,
+                  "versiondata_is_newer": avatar_jobs.version_is_newer(
+                      local_name, (manifest or {}).get("manifest_name")),
+                  "sources_cache": avatar_jobs.sources_cache(dirs["cache"])},
+        "gap": avatar_jobs.gap_summary(report),
+        "report": avatar_jobs.summarize_report(report),
+        "renderer": avatar_jobs.renderer_info(dirs["program"], manifest),
+        "cooldown": avatar_jobs.cooldown(dirs["job_dir"]),
+        "job": avatar_jobs.job_summary(current),
+        "job_dir": os.path.abspath(dirs["job_dir"]),
+        "notes": [],
+    }
+    notes = status["notes"]
+    if manifest is None:
+        notes.append("manifest.json 读不到：页面没有官方头像可用（界面按 CSS + 文字降级）")
+    if not status["renderer"]["jar"]:
+        notes.append("本机没有便携 FFDec（%s/ffdec.jar），无法后台补齐头像" % status["renderer"]["ffdec_dir"])
+    if not auto:
+        notes.append("自动补齐已关闭（本服务未启用，或环境变量 AOQI_AVATAR_AUTO_SYNC=0）；可用手动补齐")
+    if status["local"]["sources_cache"].get("present"):
+        notes.append(status["local"]["sources_cache"].get("note"))
+    status["auto"] = avatar_jobs.auto_decision(status, enabled=bool(auto))
+    return status
+
+
+def _avatar_job_status(sim, program_dir, job_id=None):
+    """GET /api/avatar/sync：一条任务的运行状态（缺 `job` 用最近一条 / 正在跑的那条）。"""
+    dirs = _avatar_dirs(sim, program_dir)
+    jobs = avatar_jobs.list_jobs(dirs["job_dir"], avatar_jobs.pid_alive, limit=None)
+    if job_id not in (None, ""):
+        text = str(job_id)
+        if not webjobs.JOB_ID_RE.match(text):
+            raise WebDataError("任务 id 不合法（只允许数字、字母、下划线和连字符）：%s" % job_id)
+        entry = next((item for item in jobs if item.get("job_id") == text), None)
+        if entry is None:
+            raise NotFound("找不到头像同步任务：%s" % text)
+    else:
+        entry = avatar_jobs.running_job(jobs) or (jobs[0] if jobs else None)
+        if entry is None:
+            raise NotFound("还没有头像同步任务")
+    return avatar_jobs.job_summary(entry)
+
+
+def _avatar_job_log(sim, program_dir, job_id, lines=None):
+    """GET /api/avatar/sync/log：日志尾部（id 非法 400、日志不存在 404）。"""
+    if not job_id:
+        raise WebDataError("缺少任务 id（id）")
+    dirs = _avatar_dirs(sim, program_dir)
+    try:
+        tail = avatar_jobs.log_tail(dirs["job_dir"], job_id, lines)
+    except ValueError as exc:
+        raise WebDataError(str(exc))
+    return {"job_id": job_id, "lines": tail}
+
+
+def _avatar_job_start(sim, body, headers=None):
+    """POST /api/avatar/sync/start：写占位状态 → **不提权**启动 `tools/sync_new_avatars.py`。
+
+    HTTP 层是多线程的，「查有没有任务在跑 → 定 id → 写占位」在 `_START_LOCK` 里串行；
+    「冷却中 / 已有任务在跑 / 环境不满足」都在**起进程之前**用中文 400 拒绝（带 `code`）。
+    跨进程的单飞由脚本自己的 `<job-dir>/sync.lock` 保证。
+    """
+    _check_local_origin(headers)
+    if sim is None:
+        raise SimUnavailable("服务未启用模拟功能")
+    try:
+        params = avatar_jobs.validate_request(body)
+    except ValueError as exc:                            # 参数不合法 → 中文 400（不是 500）
+        raise WebDataError(str(exc))
+    dirs = _avatar_dirs(sim, None)
+    renderer = avatar_jobs.renderer_info(dirs["program"])
+    if not renderer["jar"]:
+        raise AvatarJobError("本机没有便携 FFDec（%s/ffdec.jar），无法补齐头像"
+                             % renderer["ffdec_dir"], code="no_renderer")
+    directory = dirs["job_dir"]
+    with _START_LOCK:
+        jobs = avatar_jobs.list_jobs(directory, avatar_jobs.pid_alive, limit=None)
+        current = avatar_jobs.running_job(jobs)
+        if current is not None:
+            raise AvatarJobError("已有头像同步在运行（%s，%s）"
+                                 % (current.get("job_id"), current.get("state")), code="running")
+        cooled = avatar_jobs.cooldown(directory)
+        if cooled.get("active") and not params.get("force"):
+            started = cooled.get("last_started") or 0
+            when = time.strftime("%m-%d %H:%M", time.localtime(started)) if started else "—"
+            raise AvatarJobError("距上次检查不足 %s 小时（上次 %s，%s），如需立即检查请点『立即补齐』"
+                                 % (_hours_text(cooled.get("hours")), cooled.get("last_job") or "—", when),
+                                 code="cooldown")
+        os.makedirs(directory, exist_ok=True)
+        base_id = avatar_jobs.new_job_id(time.time())
+        job_id, index = base_id, 1
+        while os.path.exists(os.path.join(directory, job_id + ".json")):
+            index += 1
+            job_id = "%s-%d" % (base_id, index)
+        pending_args = avatar_jobs.paths_for(dirs["program"], dirs["cache"])
+        pending_args["force"] = bool(params.get("force"))
+        placeholder = webjobs.pending_state(job_id, params["kind"], pending_args)
+        placeholder["progress"] = {"stage": "parse", "done": 0, "total": None}
+        _write_job_state(directory, job_id, placeholder)
+    runner = AVATAR_JOB_RUNNER or avatar_jobs.default_runner(dirs["program"])
+    try:
+        avatar_jobs.launch(dirs["program"], directory, job_id, pending_args, runner)
+    except Exception as exc:                             # noqa: BLE001 - 起进程失败一律中文 400
+        _write_job_state(directory, job_id, dict(placeholder, finished=time.time(),
+                                                 exit_code=-1, error="启动失败：%s" % exc))
+        raise AvatarJobError("启动头像同步失败：%s" % exc, code="launch")
+    return {"job_id": job_id, "state": "运行中", "progress": placeholder["progress"]}
+
+
 # ---------------------------------------------------------------- 抓取任务（#/data 的「更新数据」页）
 
 def _arena_job_dir(sim):
@@ -3482,7 +3645,7 @@ def _trial_replay_lineup(root, flat):
     return {"left": data["left"], "right": data["right"], "swap": data.get("swap", False)}
 
 
-def make_handler(root, web_dir, program_dir, sim=None):
+def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False):
     def param(query, name):
         values = query.get(name)
         if not values or not values[0]:
@@ -3571,6 +3734,13 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _roster_jobs_index(need_sim())
         if path == "/api/roster/jobs/log":
             return _roster_jobs_log(need_sim(), _first(flat, "id"), _first(flat, "lines"))
+        # 新精灵头像：status 只读文件（不加载官方资源、绝不触发同步）；sync 查运行状态；log 是日志尾部
+        if path == "/api/avatar/status":
+            return _avatar_status(sim, program_dir, avatar_auto)
+        if path == "/api/avatar/sync/log":
+            return _avatar_job_log(sim, program_dir, _first(flat, "id"), _first(flat, "lines"))
+        if path == "/api/avatar/sync":
+            return _avatar_job_status(sim, program_dir, _first(flat, "job"))
         if path == "/api/arena/stats":
             return _arena_stats(need_sim(), _first(flat, "task"), _first(flat, "group"),
                                 _first(flat, "file"))
@@ -3599,6 +3769,8 @@ def make_handler(root, web_dir, program_dir, sim=None):
             return _arena_jobs_start(need_sim(), body, headers)
         if path == "/api/roster/jobs/start":
             return _roster_jobs_start(need_sim(), body, headers)
+        if path == "/api/avatar/sync/start":
+            return _avatar_job_start(sim, body, headers)
         if path == "/api/simulate":
             return _simulate(need_sim(), root, body)
         if path == "/api/lineups":
@@ -3637,7 +3809,11 @@ def make_handler(root, web_dir, program_dir, sim=None):
             if isinstance(e, (LineupError, TrialReplayError)):
                 self._json(400, {"error": str(e), "details": list(e.details)})
             elif isinstance(e, (WebDataError, FormationCodeError, PanelError)):
-                self._json(400, {"error": str(e)})
+                payload = {"error": str(e)}
+                code = getattr(e, "code", None)        # 头像同步用它区分 cooldown/no_renderer/launch
+                if code:
+                    payload["code"] = code
+                self._json(400, payload)
             elif isinstance(e, (NotFound, FileNotFoundError)):
                 self._json(404, {"error": str(e)})
             elif isinstance(e, SimUnavailable):
@@ -3756,6 +3932,12 @@ def _clean_staging(root):
         pass
 
 
-def make_server(root, port, web_dir, program_dir, sim=None):
+def make_server(root, port, web_dir, program_dir, sim=None, avatar_auto=False):
+    """起服务。`avatar_auto` 默认 **False**：只有 `web_main.py` 按环境变量算过之后才传 True。
+
+    这样 pytest 里任何 `make_server(...)`（大量既有用例）拿到的都是「关」，不会有人不小心起 FFDec 进程；
+    要测自动触发的用例显式传 `avatar_auto=True` 并注入假 runner。
+    """
     _clean_staging(root)
-    return _Server(("127.0.0.1", port), make_handler(root, web_dir, program_dir, sim))
+    return _Server(("127.0.0.1", port),
+                   make_handler(root, web_dir, program_dir, sim, avatar_auto=avatar_auto))

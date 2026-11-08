@@ -1,7 +1,8 @@
 // 试用主界面：场景、批量参数、左右阵卡片、开始战斗、已存阵容、历次运行
 import { api } from "../api.js";
 import { pvpLabel } from "../arena/data.js";
-import { el, fmt, shortName, showError } from "../util.js";
+import { el, fill, fmt, shortName, showError } from "../util.js";
+import { banner, maybeStart, onPageManifestReload } from "../avatar-sync.js";
 import { AFFIXES, TRIAL_SCENE, WHITEBOARD_RACE } from "./consts.js";
 import { counts, elementSkillOf, lineupErrors, normalizeSide, psychicOf, schemeState } from "./side.js";
 import { getState, rememberRequest, setSide, setState, sideOf } from "./store.js";
@@ -327,8 +328,9 @@ export async function render(c) {
   let names = {};
   let metaIndex = {};
   const top = el("div", {});
+  const syncBar = el("div", {});                  // 头像补齐状态一行（同步中 / 刚完成 / 失败）
   c.replaceChildren(el("h2", {}, "试用模拟　", el("a", { href: "#/" }, "← 返回查看器")),
-    el("div", { class: "notice" }, "独立运行结果未经整场验证，仅供参考"), top);
+    el("div", { class: "notice" }, "独立运行结果未经整场验证，仅供参考"), syncBar, top);
   try {
     const catalog = await loadCatalog();
     scenes = (await api.presets()).scenes;
@@ -452,4 +454,22 @@ export async function render(c) {
         el("div", { class: "muted" }, "还没有运行过"));
   }
   await draw();
+
+  // 头像补齐完成 → 清单重新加载 → 同一份 draw() 就地重绘（不刷新页面；格子尺寸写死，布局不跳）
+  onPageManifestReload(c, () => { draw().catch(() => {}); });
+  // 打开页面时自动查一次「有没有新精灵没有头像」：满足条件才起一次后台补齐（失败不弹错）
+  let lastStatus = null;
+  maybeStart({
+    onTick: (job) => { banner(syncBar, Object.assign({}, lastStatus || {}, { job })); },
+    onDone: (info) => {
+      const current = info.status || Object.assign({}, lastStatus || {}, { job: info.job });
+      lastStatus = current;
+      const gap = current && current.gap ? current.gap : null;
+      banner(syncBar, current, gap ? { done: gap } : {});
+      // 完成后 8 秒淡出这一行（只清内容，不动页面布局）
+      if (typeof setTimeout === "function") {
+        setTimeout(() => { if (syncBar.isConnected !== false) fill(syncBar); }, 8000);
+      }
+    },
+  }).catch(() => {});
 }

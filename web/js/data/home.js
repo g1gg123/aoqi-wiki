@@ -3,10 +3,19 @@
 // 两个「开始」按钮都禁用，后端也会跨两个任务目录再判一次。
 // 页面不加载官方资源：只看任务状态与日志尾部，数据本身在各自的页面里看。
 import { api } from "../api.js";
-import { el, fill, showError } from "../util.js";
-import { getManifest, statusText } from "../assets.js";
+import { el, fill, fmt, showError } from "../util.js";
+import { getManifest, onManifestReload, statusText } from "../assets.js";
+import { absentText, coverageText, maybeStart } from "../avatar-sync.js";
 import { formatTime, jobRequest, jobStateText, jobSummary } from "../arena/data.js";
 import { ARENA_HINT, ROSTER_HINT, doneText, mergeJobs, rosterRequest, runningOf, toolText } from "./jobs.js";
+
+const AVATAR_RUNNING = ["运行中", "等待提权"];
+
+function hoursText(hours) {
+  const value = Number(hours);
+  if (!Number.isFinite(value) || value <= 0) return "冷却已关闭";
+  return (Number.isInteger(value) ? String(value) : String(value)) + " 小时";
+}
 
 const ONLY_OPTIONS = [["", "全部（经典+传奇+排位）"], ["classic", "只扫经典"],
   ["legend", "只扫传奇"], ["paiwei", "只扫排位"]];
@@ -37,13 +46,20 @@ export async function render(c) {
       + "跑的时候可以继续用电脑，完成后回这个页面看状态与日志。")));
   // 官方静态资源状态只在这里说一句（设计 §7.2：别的页面不为缺图报错，界面自动走 CSS + 文字降级）
   const assetStat = getManifest();
-  c.append(el("div", { class: "asset-status" + (assetStat.available ? "" : " is-off") }, statusText(assetStat)));
+  const assetLine = el("div", { class: "asset-status" + (assetStat.available ? "" : " is-off") },
+    statusText(assetStat));
+  c.append(assetLine);
 
   const arenaStatus = el("div", {});
   const rosterStatus = el("div", {});
   const listBox = el("div", {});
   const dirBox = el("div", { class: "muted" });
   const logBox = el("div", { class: "muted" }, "选一条任务看日志尾部。");
+  // 精灵头像卡：覆盖率 / 缺口 / 最近同步 / 失败原因 / 手动补齐 / 任务日志
+  const avatarStatus = el("div", {});
+  const avatarReloadNote = el("div", {});
+  const avatarLog = el("div", { class: "muted" }, "同步完成后这里显示日志尾部。");
+  const avatarBtn = el("button", { class: "primary" }, "立即补齐");
 
   // ---------------------------------------------------------------- 守阵抓取卡
   let arenaKinds = {};
@@ -116,6 +132,81 @@ export async function render(c) {
     }
   });
 
+  // ---------------------------------------------------------------- 精灵头像卡
+  let avatarData = null;
+  let avatarLogId = null;
+
+  const loadAvatarLog = async (jobId) => {
+    avatarLogId = jobId;
+    try {
+      const data = await api.avatarSyncLog(jobId, 80);
+      fill(avatarLog, el("h4", {}, "头像同步日志（" + jobId + "）"),
+        el("pre", { class: "job-log" }, (data.lines || []).join("\n")));
+    } catch (err) {
+      fill(avatarLog, el("h4", {}, "头像同步日志（" + jobId + "）"),
+        el("div", { class: "muted" }, "读不到日志：" + message(err)));
+    }
+  };
+
+  const drawAvatar = (st) => {
+    if (!st || st.error) {
+      fill(avatarStatus, el("div", { class: "error" },
+        "读取头像状态失败：" + message(st && st.error)));
+      avatarBtn.disabled = false;          // 状态读不到也能手动补一次（接口本身可能还好）
+      return;
+    }
+    avatarData = st;
+    const gap = st.gap || {};
+    const job = st.job || null;
+    const running = Boolean(job && AVATAR_RUNNING.includes(job.state));
+    const cooled = st.cooldown || {};
+    const auto = st.auto || {};
+    const lines = [el("div", {}, coverageText(st))];
+    if (gap.known) {
+      lines.push(el("div", {}, "上次检查（" + (gap.checked_at || "—") + "）：新精灵 "
+        + fmt(gap.new_candidates) + " 只，本次补齐 " + fmt(gap.rendered) + " 张，复用 "
+        + fmt(gap.reused) + " 张"));
+    } else {
+      lines.push(el("div", { class: "muted" }, "还没跑过检查：打开这个页面会自动检查一次，也可以点下面的『立即补齐』。"));
+    }
+    const absent = absentText(st);
+    if (absent) lines.push(el("div", { class: "muted" }, absent));
+    if (job) {
+      const when = formatTime(job.finished || job.started);
+      lines.push(el("div", {}, "最近同步 " + (job.job_id || "—") + "（" + when + "）："
+        + (job.text || job.state || "—")));
+    }
+    if (cooled.active && !running) {
+      const until = Number(cooled.until) ? formatTime(cooled.until) : "—";
+      lines.push(el("div", { class: "muted" }, "冷却中：冷却 " + hoursText(cooled.hours)
+        + "，" + until + " 之后才会自动重试（点『立即补齐』可绕过）。"));
+    }
+    if (auto.enabled === false) {
+      lines.push(el("div", { class: "muted" }, "自动补齐已关闭（AOQI_AVATAR_AUTO_SYNC=0）；可在下面手动补齐。"));
+    } else if (!auto.renderer) {
+      lines.push(el("div", { class: "muted" }, "本机没有便携 FFDec（tmp/ffdec/ffdec.jar），无法后台补齐头像。"));
+    }
+    fill(avatarStatus, lines);
+    avatarBtn.disabled = running;
+    avatarBtn.textContent = running ? "运行中：" + job.job_id : "立即补齐";
+    // 运行中或失败时顺手带出日志尾部（点「查看日志」也走同一个加载）
+    if (job && job.job_id && (running || job.state === "失败") && job.job_id !== avatarLogId) {
+      loadAvatarLog(job.job_id);
+    }
+  };
+
+  avatarBtn.addEventListener("click", async () => {
+    avatarBtn.disabled = true;
+    try {
+      const res = await api.avatarSyncStart({ force: true });
+      fill(avatarStatus, el("div", {}, "已启动头像补齐任务 " + res.job_id + "（" + res.state + "）"));
+      await refresh();
+    } catch (err) {
+      fill(avatarStatus, el("div", { class: "error" }, "启动失败：" + message(err)));
+      avatarBtn.disabled = false;
+    }
+  });
+
   c.append(el("div", { class: "data-cards" },
     el("div", { class: "data-card" },
       el("h3", {}, "更新排行榜守阵"),
@@ -127,7 +218,15 @@ export async function render(c) {
       el("h3", {}, "更新背包和仓库灵初精灵"),
       el("div", { class: "notice" }, ROSTER_HINT),
       el("div", { class: "controls" }, codeInput, rosterStart),
-      rosterStatus)));
+      rosterStatus),
+    el("div", { class: "data-card" },
+      el("h3", {}, "精灵头像"),
+      el("div", { class: "muted" }, "新精灵没有官方头像时，这里可以后台补齐（不需要管理员）；"
+        + "补完在布阵页/精灵库里就地换图，不用刷新。"),
+      avatarStatus,
+      avatarReloadNote,
+      el("div", { class: "controls" }, avatarBtn),
+      avatarLog)));
 
   c.append(el("h2", {}, "最近更新任务"),
     el("div", { class: "muted" }, "两类任务合并、按开始时间倒序；点一行看它的日志尾部。"),
@@ -204,16 +303,19 @@ export async function render(c) {
   }
 
   async function refreshOnce() {
-    let arenaData, rosterData;
+    let arenaData, rosterData, avatarState;
     try {
-      const both = await Promise.all([api.arenaJobs(), api.rosterJobs()]);
+      const both = await Promise.all([api.arenaJobs(), api.rosterJobs(),
+        api.avatarStatus().catch((err) => ({ error: err }))]);
       arenaData = both[0];
       rosterData = both[1];
+      avatarState = both[2];
     } catch (err) {
       fill(listBox, el("div", { class: "error" }, "读取任务状态失败：" + message(err)));
       return;
     }
     if (!formBuilt) { buildArenaForm(arenaData); formBuilt = true; }
+    drawAvatar(avatarState);
     const groups = [
       { tool: "arena", kinds: arenaData.kinds || arenaKinds, jobs: arenaData.jobs || [],
         running: arenaData.running || null },
@@ -237,8 +339,21 @@ export async function render(c) {
     if (show) await loadLog(show);
   }
 
+  // 从头像补齐完成到「无刷新换图」：清单重新加载 → 这一页只更新状态行与卡片（页面没有头像，
+  // 布阵页/精灵库那边才是重绘换图的地方），顺便再拉一次状态（覆盖率/缺口都变了）。
+  const offReload = onManifestReload((event) => {
+    const manifest = getManifest();
+    assetLine.className = "asset-status" + (manifest.available ? "" : " is-off");
+    fill(assetLine, statusText(manifest));
+    const detail = (event && event.detail) || null;
+    if (detail) {
+      fill(avatarReloadNote, el("div", { class: "notice" },
+        "已补齐 " + detail.added.length + " 只精灵头像（可用头像共 " + detail.index + " 只），无需刷新页面。"));
+    }
+    refresh();
+  });
   // 先挂上「离开页面就停」：首次 refresh 还没回来就切走时，下面的定时器不会再被起起来
-  watch = stopPolling;
+  watch = () => { offReload(); stopPolling(); };
   window.addEventListener("hashchange", watch);
   try {
     await refresh();
@@ -248,4 +363,6 @@ export async function render(c) {
   }
   if (!watch) return;                     // 首次 refresh 期间已经离开页面：不起轮询
   timer = setInterval(refresh, 3000);
+  // 打开更新数据页也自动查一次（有缺口 + FFDec 可用 + 不在冷却 + 无任务 才真起；失败不弹错）
+  maybeStart({}).catch(() => {});
 }

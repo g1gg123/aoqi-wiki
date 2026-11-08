@@ -78,6 +78,11 @@ export const api = {
   rosterJobs: () => getJSON("/api/roster/jobs"),
   rosterJobLog: (id, lines) => getJSON("/api/roster/jobs/log" + query({ id, lines })),
   rosterJobStart: (body) => postJSON("/api/roster/jobs/start", body),
+  // 新精灵头像：status 只读文件（不加载官方资源、绝不触发同步）；sync 查运行状态；start 起后台补齐
+  avatarStatus: () => getJSON("/api/avatar/status"),
+  avatarSync: (id) => getJSON("/api/avatar/sync" + query({ job: id })),
+  avatarSyncLog: (id, lines) => getJSON("/api/avatar/sync/log" + query({ id, lines })),
+  avatarSyncStart: (body) => postJSON("/api/avatar/sync/start", body || {}),
   // 守阵精灵出场统计：task = 7 个任务之一或 all；group = base（按本体）/ race（按记录 raceId）
   arenaStats: (task, group, file) => getJSON("/api/arena/stats" + query(Object.assign({ task, group },
     file ? { file } : {}))),
