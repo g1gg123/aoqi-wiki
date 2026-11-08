@@ -700,13 +700,17 @@ def test_lingchu_status_almighty_column_is_separate():
 # ---- F5. 灵初被动 note 更新 ----
 
 def test_lingchu_passive_note_matches_current_state():
-    """F5：note 写明「攻击不加气势已由引擎实现」，只剩非直接伤害未建模且范围待 E1。"""
+    """F5（2026-11-08 定案）：note 写明「攻击不加气势已由引擎实现」、毁灭不属于「非直接伤害」族
+    （A，e1-a/e1-b），且「非直接伤害归零」按主人定案不做——不再写「待 E1 确认 / 未建模」。"""
     import json
     import os
     plugin_path = os.path.join("plugins", "entries", "灵初被动.json")
     with open(plugin_path, encoding="utf-8-sig") as stream:
         note = json.load(stream)["note"]
     assert "攻击不加气势" in note and "已由引擎实现" in note
-    assert "非直接伤害" in note and "E1" in note
+    assert "非直接伤害" in note and "毁灭伤害不属于" in note
+    assert "e1-a/e1-b" in note
+    assert "2026-11-08" in note and "不做" in note
+    assert "待确认" not in note and "仍未建模" not in note
     assert "攻击不加气势尚未建模" not in note
 

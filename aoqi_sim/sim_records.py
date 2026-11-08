@@ -1106,7 +1106,16 @@ def _process_step(step_num, act_ev, sub_evs, hand_end_ev, current_ledger, unit_t
 
 
 def _event_to_effect(e):
-    """把原始引擎事件转换为结构化效果项字典。"""
+    """把原始引擎事件转换为结构化效果项字典。
+
+    `复生份消耗`（2026-11-08 第十六轮 B）：引擎在 `_apply_damage` 消耗一份[死亡复生]后补的日志
+    事件，效果项 = {type, unit, name: 死亡复生, remaining, hp_rate, source}。`remaining` 是消耗后
+    状态簿里[死亡复生]的**实例数**（每次死亡只消耗一份，`StatusBook.consume_instance` 把 charges−1、
+    >0 时实例仍留着）。一个实例带多个 charges（「获得 2 次[死亡复生]」）时「真份数」是 charges
+    合计：95 场真实回归 55 次消耗的两种口径逐条相等（发放 129 条，其中 charges=2 的 6 条从未与其
+    他份同场并存），所以本字段可直接当「还剩几份」用；若以后有实例带多 charges 与另一份并存，
+    请换算成 charges 合计再看。缺 `remaining` 的手写事件原样保留 None，文本层写「?」不冒充 0。
+    """
     etype = e.get("type")
     if not etype:
         return None
@@ -1270,6 +1279,18 @@ def _event_to_effect(e):
             "unit": e.get("unit"),
             "by": e.get("by"),
             "giver": e.get("giver"),
+        }
+
+    if etype == "复生份消耗":
+        # [死亡复生]按份保存，被消耗的那一份没有「状态结束」事件；事件里的 remaining 是消耗后
+        # 剩余的份数，直接写进效果项，records.json 就能复原「还剩几份」（第十六轮 B，只加日志）。
+        return {
+            "type": "复生份消耗",
+            "unit": e.get("unit"),
+            "name": "死亡复生",
+            "remaining": _int_if_whole(e.get("remaining")),
+            "hp_rate": e.get("hp_rate"),
+            "source": e.get("source"),
         }
 
     if etype == "通灵":
@@ -1702,6 +1723,15 @@ def _format_effect_line(eff, name_of, skill_names=None):
         target = name_of(eff.get("unit"))
         by = name_of(eff.get("by"))
         return "%s 被 %s 击倒" % (target, by)
+
+    if etype == "复生份消耗":
+        target = name_of(eff.get("unit"))
+        remaining = eff.get("remaining")
+        # 手写事件可能缺 remaining：写「?」表示日志里没有，不拿 0 冒充
+        remaining_text = "?" if remaining is None else str(_int_if_whole(remaining))
+        src_label = _source_label(eff.get("source"), skill_names)
+        src_str = ("（%s）" % src_label) if src_label else ""
+        return "%s 复生份消耗（剩 %s 份）%s" % (target, remaining_text, src_str)
 
     if etype == "通灵":
         target = name_of(eff.get("unit"))

@@ -3005,6 +3005,12 @@ class Engine(object):
             t.hp = min(t.max_hp, math.floor(base * revive.params.get("hp_rate", 0)))
             # 只消耗被选中的这一份，其余份保留给后续死亡（多份复生的参数各不相同）
             self.statuses.consume_instance(t.uid, revive)
+            # 复生份消耗事件（Q4，2026-11-08 第十六轮）：只加日志，不改复生数值。状态簿里被消耗的
+            # 那一份没有「状态结束」事件，重放/模拟侧只能按获得顺序推算「还剩几份」；这里补一条
+            # `remaining` = 消耗后剩余的[死亡复生]份数，让日志本身就能复原。
+            self._emit({"type": "复生份消耗", "unit": t.uid, "source": revive.source,
+                        "hp_rate": revive.params.get("hp_rate", 0),
+                        "remaining": len(self.statuses.get_all(t.uid, "死亡复生"))})
             if t.hp > 0:
                 self._emit({"type": "复生", "unit": t.uid, "hp": t.hp, "source": revive.source})
                 return damage_event

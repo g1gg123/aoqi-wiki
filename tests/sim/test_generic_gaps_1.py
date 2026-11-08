@@ -9,6 +9,7 @@ from aoqi_sim.assemble import _own_clause_remainder, _split_own_remainder, assem
 from aoqi_sim.engine import Engine
 from aoqi_sim.plugins import load_dir
 from aoqi_sim.skills import split_clauses
+from aoqi_sim.status import Status
 from tests.sim.generic_gaps_1_texts import RACES, legend_text, real_unit
 from tests.sim.simbuild import make_input, make_unit
 
@@ -389,6 +390,72 @@ def test_revive_single_instance_unchanged():
     assert target.alive and target.hp == 500
     assert not engine.statuses.has("0:1", "死亡复生")
     assert not _kill(engine).alive
+
+
+# ---- B（第十六轮，Q4）：复生份消耗事件（只加日志，不改复生数值）----
+
+def _revive_consumed_events(engine):
+    return [item for item in engine.log if item.get("type") == "复生份消耗"]
+
+
+def test_revive_instance_consumption_event_single():
+    """单份复生：`consume_instance` 后补一条「复生份消耗」，remaining=0；复生数值逐位不变。"""
+    engine = _revive_engine()
+    _gain_revive(engine, 0.5)
+    target = _kill(engine)
+    assert target.alive and target.hp == 500                 # 复生数值与改动前逐位相同
+    events = _revive_consumed_events(engine)
+    assert len(events) == 1
+    event = events[0]
+    assert event["unit"] == "0:1"
+    assert event["source"] == "测试"
+    assert event["hp_rate"] == 0.5
+    assert event["remaining"] == 0
+    # 紧接在「复生」事件之前（同一段结算里先消耗、再复生），且不改变死亡/击杀判定
+    types = [item["type"] for item in engine.log]
+    index = types.index("复生份消耗")
+    assert types[index + 1] == "复生"
+
+
+def test_revive_instance_consumption_event_remaining_decreases():
+    """两份不同额度（100% + 50%，7545 形态）：remaining 逐次递减 1 → 0，复生 hp 不变。"""
+    engine = _revive_engine()
+    _gain_revive(engine, 1.0)
+    _gain_revive(engine, 0.5)
+    assert _kill(engine).hp == 1000                          # 第一份 100%
+    assert _kill(engine).hp == 500                           # 第二份 50%
+    events = _revive_consumed_events(engine)
+    assert [(event["hp_rate"], event["remaining"]) for event in events] == [(1.0, 1), (0.5, 0)]
+    assert [event["unit"] for event in events] == ["0:1", "0:1"]
+
+
+def test_revive_instance_consumption_event_7545_real_text():
+    """7545 真实天命（开战 50%）+ 后续 100%：事件记下实际消耗的那一份与剩余份数。"""
+    for rule, first_hp, first_rate in (("earliest", 1782934, 0.5),
+                                       ("highest", 3565869, 1.0)):
+        unit, out = _assemble_legend(7545)
+        assert out["clauses"] == [] and out["entries"] == []
+        unit["panel"]["生命"] = 3565869
+        engine = _engine([unit, make_unit(1, 9, 0, hp=10 ** 9)], rules={"revive_pick": rule})
+        engine.begin()
+        _gain_revive(engine, 1.0, uid="0:7545")
+        assert _kill(engine, uid="0:7545").hp == first_hp    # 复生数值与改动前逐位相同
+        events = _revive_consumed_events(engine)
+        assert len(events) == 1
+        assert events[0]["unit"] == "0:7545"
+        assert events[0]["hp_rate"] == first_rate
+        assert events[0]["remaining"] == 1
+
+
+def test_luck_revive_does_not_emit_revive_instance_event():
+    """气运纵横复活不是[死亡复生]的份，不产生「复生份消耗」事件。"""
+    engine = _revive_engine()
+    engine.units["0:1"].panel["暴击率"] = 0.3
+    engine.add_status("0:1", Status("气运纵横", "测试", tags=("正面",)), "测试")
+    target = _kill(engine)
+    assert target.alive and target.hp == 450                 # 45% × 1000
+    assert [item["source"] for item in engine.log if item.get("type") == "复生"] == ["气运纵横"]
+    assert _revive_consumed_events(engine) == []
 
 
 def test_revive_real_text_7545_coexists_with_later_instance():

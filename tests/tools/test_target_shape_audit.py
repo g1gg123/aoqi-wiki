@@ -571,6 +571,27 @@ def test_join_keeps_enemy_target_shape_out_of_the_support_category():
     assert rows[0]["layer"] == "选目标层"
 
 
+def test_join_keeps_own_damage_skill_target_in_denominator():
+    """F1（第十六轮）：真机是己方 1 位、无 `att_hps`，但技能侧不是辅助（普通伤害技）⇒ 仍「目标位少」。
+
+    这一格是 `C1=True & C2=False`：`buff_only_support` 成立（己方有效目标 + 无 `att_hps`），但
+    `skill_is_buff_only` 为假（official `ft="伤害"`、引擎 `no_attack=False`）。真实语料里这一格有
+    11 条（9 条 `目标位换位` + 2 条「一致」）；把 `_join` 里的 `and skill_is_buff_only(item)` 删掉，
+    这 11 条会被洗进「辅助技目标」、从分母消失（可比较 5463 → 5452、形态一致 5333 → 5331、
+    目标位换位 77 → 68）。本锁就是这一格的判别力。
+    """
+    captured = {"record": 1, "skill_id": 207435, "predicted": [],
+                "engine": {"count": 1, "focus": [], "wide_attack": None},
+                "from_normal_queue": True,
+                "official_ft": "伤害", "skill_no_attack": False}
+    rows = audit._join(_battle(_own_action(1)), [captured])
+    assert rows[0]["category"] == "目标位少"
+    assert rows[0]["layer"] == "选目标层"
+    summary = audit.summarize(rows)
+    assert summary["comparable"] == 1          # 留在分母里，没被「辅助技目标」吃掉
+    assert summary["support"] == 0
+
+
 def test_summarize_excludes_support_category_from_denominator():
     rows = [_row("一致"), _row("目标位少"), _row(audit.SUPPORT_CATEGORY)]
     summary = audit.summarize(rows)

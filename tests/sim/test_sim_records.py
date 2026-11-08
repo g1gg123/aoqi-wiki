@@ -987,4 +987,197 @@ def test_batch2_miracle_or_combo_step2_before_in_step2():
     assert any(e.get("name") == "战意激增" or e.get("effect") == "战意激增" for e in step2_before)
 
 
+# ---- 第十六轮 B：[死亡复生]份数消耗事件（只加日志，不改复生数值）----
+
+def _revive_plugin(rates):
+    """开战给自己按份发[死亡复生]（每份一个 hp_rate）。"""
+    return {
+        "id": "p_revive_records", "name": "复生记录测试", "status": "待验证",
+        "triggers": [{"when": "开战", "target": "自身", "do": [
+            {"effect": "加状态", "name": "死亡复生", "charges": 1, "params": {"hp_rate": rate}}
+            for rate in rates
+        ]}],
+    }
+
+
+def _revive_battle(rates, max_rounds=6):
+    """甲（1000 生命）带若干份复生，被乙（超高攻击、先手）一轮一轮打死。"""
+    plugin = _revive_plugin(rates)
+    u0 = make_unit(0, 1, 0, hp=1000, pa=10, pd=100, speed=100,
+                   plugins=[{"id": plugin["id"], "plugin": plugin}],
+                   initial={"hp": 1000, "max_hp": 1000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=10 ** 6, pa=10 ** 6, pd=100, speed=300,
+                   initial={"hp": 10 ** 6, "max_hp": 10 ** 6, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=max_rounds)
+    res = Engine(inp, {plugin["id"]: plugin}).run()
+    return inp, res
+
+
+def _step_effects(built, etype):
+    """收集所有记录（steps 与 effects/pre/post）里指定类型的效果项。"""
+    out = []
+    for rec in built["records"]:
+        for eff in (rec.get("effects") or []) + (rec.get("pre_effects") or []) + \
+                (rec.get("post_effects") or []):
+            if eff.get("type") == etype:
+                out.append(eff)
+        for step in rec.get("steps") or []:
+            for eff in step.get("effects") or []:
+                if eff.get("type") == etype:
+                    out.append(eff)
+    return out
+
+
+def test_revive_consumption_effect_in_steps_and_text():
+    """三份复生（100%/70%/50%）被打死三次：steps 里留下三条效果项，remaining 2 → 1 → 0。"""
+    from aoqi_sim.sim_records import build_records, records_text
+
+    inp, res = _revive_battle([1.0, 0.7, 0.5])
+    built = build_records(inp, res)
+
+    events = [e for e in res["log"] if e.get("type") == "复生份消耗"]
+    assert [(e["hp_rate"], e["remaining"]) for e in events] == [(1.0, 2), (0.7, 1), (0.5, 0)]
+
+    effects = _step_effects(built, "复生份消耗")
+    assert [(e["unit"], e["remaining"], e["hp_rate"]) for e in effects] == [
+        ("0:1", 2, 1), ("0:1", 1, 0.7), ("0:1", 0, 0.5),
+    ]
+    # records.json 里的数字是 int（不是 2.0），并带上被消耗那一份的来源与阶段
+    assert all(isinstance(e["remaining"], int) for e in effects)
+    assert [e["name"] for e in effects] == ["死亡复生", "死亡复生", "死亡复生"]
+    assert all(e["source"] == "插件 p_revive_records" for e in effects)
+    assert all(e["phase"] == "after" for e in effects)
+    # 复生 hp 与改动前逐位相同：1000 / 700 / 500，且每份各用一次
+    revives = [e["hp"] for e in res["log"] if e.get("type") == "复生"]
+    assert revives == [1000, 700, 500]
+
+    txt = records_text(built, {"0:1": "甲", "1:2": "乙"})
+    for line in ("甲 复生份消耗（剩 2 份）", "甲 复生份消耗（剩 1 份）", "甲 复生份消耗（剩 0 份）"):
+        assert line in txt
+
+
+def test_revive_consumption_text_7545_real():
+    """7545 真实天命（开战 50%）+ 再给一份 100%：单次致死只消耗一份，文本口径与事件一致。"""
+    from aoqi_sim.assemble import assemble_unit
+    from aoqi_sim.plugins import load_dir
+    from aoqi_sim.sim_records import build_records, records_text
+    from tests.sim.generic_gaps_1_texts import legend_text, real_unit
+
+    unit = real_unit(7545)
+    out = assemble_unit(unit, legend_text(7545), set(load_dir("plugins/entries")), ())
+    assert out["clauses"] == [] and out["entries"] == []
+    unit["panel"]["生命"] = 3565869
+    unit["initial"] = {"hp": 3565869, "max_hp": 3565869, "shield": 0, "vigour": 0}
+    foe = make_unit(1, 9, 0, hp=10 ** 9, pa=10 ** 9, pd=100, speed=300,
+                    initial={"hp": 10 ** 9, "max_hp": 10 ** 9, "shield": 0, "vigour": 0})
+    inp = make_input([unit, foe], max_rounds=1)
+    engine = Engine(inp, dict(load_dir("plugins")), handlers={}, scene_handlers={})
+    engine.halt_on_end = False
+    engine.begin()
+    opened = engine.statuses.get_all("0:7545", "死亡复生")
+    assert len(opened) == 1 and opened[0].params["hp_rate"] == 0.5
+    engine.add_status("0:7545", Status("死亡复生", "测试给第二份", charges=1,
+                                       params={"hp_rate": 1.0}), "测试给第二份")
+    engine._apply_damage(engine.units["1:9"], engine.units["0:7545"], 10 ** 7, "测试", {})
+    assert engine.units["0:7545"].hp == 1782934          # 复生数值与改动前逐位相同
+
+    built = build_records(inp, {"log": engine.log})
+    effects = _step_effects(built, "复生份消耗")
+    assert len(effects) == 1
+    effect = effects[0]
+    assert (effect["unit"], effect["remaining"], effect["hp_rate"]) == ("0:7545", 1, 0.5)
+    assert effect["source"] == "插件 词条:死亡复生"
+    # 文本：文案 + 真实来源标签（词条:死亡复生 → [死亡复生]）
+    txt = records_text(built, {"0:7545": "7545", "1:9": "对手"})
+    assert "7545 复生份消耗（剩 1 份）（[死亡复生]）" in txt
+    # 另一份没被消耗，仍在状态簿里
+    assert len(engine.statuses.get_all("0:7545", "死亡复生")) == 1
+
+
+def test_revive_consumption_unknown_event_unchanged():
+    """未知事件照旧被丢弃、不抛异常；复生份消耗缺 remaining 时文本写「?」不冒充 0。"""
+    from aoqi_sim.sim_records import _event_to_effect, _format_effect_line, build_records, records_text
+
+    assert _event_to_effect({"type": "从未见过的类型", "unit": "0:1"}) is None
+    assert _event_to_effect({}) is None
+    assert _event_to_effect({"type": ""}) is None
+    assert _event_to_effect({"type": "复生份消耗", "unit": "0:1"}) == {
+        "type": "复生份消耗", "unit": "0:1", "name": "死亡复生",
+        "remaining": None, "hp_rate": None, "source": None,
+    }
+    # 缺 remaining：文本写「?」，不拿 0 冒充
+    line = _format_effect_line({"type": "复生份消耗", "unit": "0:1", "remaining": None},
+                               lambda uid: "甲" if uid == "0:1" else "系统")
+    assert line == "甲 复生份消耗（剩 ? 份）"
+
+    # 日志里混入未知事件：照常出记录，不抛异常，也不产生效果项
+    u0 = make_unit(0, 1, 0, hp=10000, pa=500, speed=200,
+                   initial={"hp": 10000, "max_hp": 10000, "shield": 0, "vigour": 0})
+    u1 = make_unit(1, 2, 0, hp=50000, speed=100,
+                   initial={"hp": 50000, "max_hp": 50000, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=1)
+    res = Engine(inp, {}).run()
+    log = list(res["log"])
+    log.append({"type": "从未见过的类型", "unit": "0:1"})
+    built = build_records(inp, {"log": log, "final": res.get("final")})
+    assert built["records"]
+    assert _step_effects(built, "从未见过的类型") == []
+    records_text(built)                      # 不抛异常
+
+
+def test_revive_consumption_single_instance_remaining_zero():
+    """单份复生：records 效果项 remaining=0（不是 1），文本「剩 0 份」。"""
+    from aoqi_sim.sim_records import build_records, records_text
+
+    inp, res = _revive_battle([0.5])
+    events = [e for e in res["log"] if e.get("type") == "复生份消耗"]
+    assert [(e["hp_rate"], e["remaining"]) for e in events] == [(0.5, 0)]
+    assert [e["hp"] for e in res["log"] if e.get("type") == "复生"] == [500]
+
+    built = build_records(inp, res)
+    effects = _step_effects(built, "复生份消耗")
+    assert [(e["unit"], e["remaining"], e["hp_rate"]) for e in effects] == [("0:1", 0, 0.5)]
+    txt = records_text(built, {"0:1": "甲", "1:2": "乙"})
+    assert "甲 复生份消耗（剩 0 份）" in txt
+
+
+def test_revive_consumption_two_instances_100_and_50_decrease():
+    """两份不同额度（100% + 50%）：remaining 1 → 0，复生 hp 1000 → 500 与改动前逐位相同。"""
+    from aoqi_sim.sim_records import build_records, records_text
+
+    inp, res = _revive_battle([1.0, 0.5])
+    events = [e for e in res["log"] if e.get("type") == "复生份消耗"]
+    assert [(e["hp_rate"], e["remaining"]) for e in events] == [(1.0, 1), (0.5, 0)]
+    assert [e["hp"] for e in res["log"] if e.get("type") == "复生"] == [1000, 500]
+
+    built = build_records(inp, res)
+    effects = _step_effects(built, "复生份消耗")
+    assert [(e["remaining"], e["hp_rate"]) for e in effects] == [(1, 1), (0, 0.5)]
+    txt = records_text(built, {"0:1": "甲", "1:2": "乙"})
+    assert "甲 复生份消耗（剩 1 份）" in txt
+    assert "甲 复生份消耗（剩 0 份）" in txt
+
+
+def test_luck_revive_does_not_produce_consumption_effect():
+    """气运纵横复活不是[死亡复生]的份：日志与 records 都不出现「复生份消耗」。"""
+    from aoqi_sim.sim_records import build_records
+
+    u0 = make_unit(0, 1, 0, hp=1000, pa=10, pd=100, speed=100,
+                   initial={"hp": 1000, "max_hp": 1000, "shield": 0, "vigour": 0})
+    u0["panel"]["暴击率"] = 0.3
+    u1 = make_unit(1, 9, 0, hp=10 ** 9, pa=10 ** 9, pd=100, speed=300,
+                   initial={"hp": 10 ** 9, "max_hp": 10 ** 9, "shield": 0, "vigour": 0})
+    inp = make_input([u0, u1], max_rounds=1)
+    engine = Engine(inp, {})
+    engine.begin()
+    engine.add_status("0:1", Status("气运纵横", "测试", tags=("正面",)), "测试")
+    engine._apply_damage(engine.units["1:9"], engine.units["0:1"], 10 ** 7, "测试", {})
+    assert engine.units["0:1"].alive and engine.units["0:1"].hp == 450
+    assert any(e.get("type") == "复生" and e.get("source") == "气运纵横" for e in engine.log)
+    assert [e for e in engine.log if e.get("type") == "复生份消耗"] == []
+
+    built = build_records(inp, {"log": engine.log})
+    assert _step_effects(built, "复生份消耗") == []
+
+
 

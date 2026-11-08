@@ -140,3 +140,43 @@ def test_destroy_rate_clauses_translate(source, clause, rate):
 ])
 def test_destroy_rate_clause_with_unknown_scope_or_selection_stays_untranslated(clause):
     assert translate(clause, "ultimate", "子句:测试") is None
+
+
+def test_lingchu_passive_does_not_zero_destroy_damage():
+    """毁灭伤害不被[灵初被动]归零：带[灵初被动]的目标照常扣盾扣血（A，e1-a/e1-b）。
+
+    依据 `docs/research/机制手册/L4-毁灭伤害.md` §4/§6（Q2 定案，2026-11-04）与 `L1-灵初被动.md`
+    §7.4：灵初被动「受到的非直接伤害降为 0」只覆盖客户端 `BufferConsts.BUFF_HARM_SOURCE` / 状态表
+    `bhs` 那一族，毁灭伤害 `ab_hps` 第 1 段恒为 −1、无来源名，**不属于该族**。e1-a（battle_id
+    43956707098）#5/#11/#17 茜茜 7156 技能 207156 打 7573（灵初、带灵初被动）→
+    `tn.ab_hps="-1_-1769592_1"`，血照掉；e1-b（43956707341）#5 同一技能打白板 166645 →
+    `-1_-2158038_1`，比值 0.82 = 神圣守护 18%。
+
+    本锁只锁「毁灭不在灵初被动归零范围」，**不**实现任何非直接伤害通道（主人 2026-11-08 定案：
+    「非直接伤害归零」不做）。破坏性变异：在 `Engine.destroy` 里加「目标带[灵初被动] ⇒ 0」应让本
+    用例变红。
+    """
+    engine = _engine_with_effect({"effect": "毁灭伤害", "rate": 2.0})
+    engine.begin()
+    engine.add_status("1:2", Status("灵初被动", "测试", tags=("灵初", "正面"),
+                                    params={"immune_tags": [["初级", "负面"], ["控制"]]}), "测试")
+    engine.add_shield("1:2", 1000000, "测试")
+    assert engine.statuses.has("1:2", "灵初被动")
+    # 倍率毁灭（destroy_rate）：先扣灵盾、再扣生命，伤害照常
+    engine.destroy_rate("0:1", "1:2", 2.0, "测试")
+    event = [item for item in engine.log if item.get("damage_type") == "毁灭"][-1]
+    assert event["damage_type"] == "毁灭"
+    assert event["value"] == 2158038 and event["value"] > 0
+    assert event["shield_damage"] == 1000000
+    assert event["hp_damage"] == 1158038
+    target = engine.units["1:2"]
+    assert target.alive and target.shield == 0
+    assert target.hp == 10000000 - 1158038
+
+    # 定值毁灭（destroy）：同一口径，不被归零
+    engine.destroy("0:1", "1:2", 500000, "测试")
+    event = [item for item in engine.log if item.get("damage_type") == "毁灭"][-1]
+    assert event["value"] == 500000 and event["value"] > 0
+    assert event["shield_damage"] == 0
+    assert event["hp_damage"] == 500000
+    assert target.hp == 10000000 - 1158038 - 500000
