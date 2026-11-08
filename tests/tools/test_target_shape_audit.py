@@ -496,6 +496,7 @@ def test_battle_summary_rates():
         dict(_row("一致"), battle="b1"),
         dict(_row("目标位多"), battle="b1"),
         dict(_row("不可比"), battle="b1"),
+        dict(_row(audit.SUPPORT_CATEGORY), battle="b1"),
     ]
     table = audit.battle_summary(rows)
     assert table[0]["battle"] == "b1"
@@ -503,6 +504,96 @@ def test_battle_summary_rates():
     assert table[0]["position_rate"] == 50.0
     assert table[0]["shape_rate"] == 50.0
     assert table[0]["uncomparable"] == 1
+    assert table[0]["support"] == 1          # 辅助技单列、不进分母
+
+
+# ---------------------------------------------------------------------------
+# 分类口径：`ft=BuffOnly` 辅助技打己方（2026-11-08 第十五轮，不进分母）
+# ---------------------------------------------------------------------------
+
+def _own_action(index, skill_id=207435, att_hps=None, isse=True):
+    """合成一条「出手者 team 0、目标也是 team 0」的辅助技记录（`qiji+yisa #37` 的形态）。"""
+    target = _target(0, 3375, isse=isse, att_hps=att_hps)
+    return {"index": index, "kind": "skill", "skill_id": skill_id, "targets": [target],
+            "from_normal_queue": True, "execute_code": 1,
+            "reported_round_number": 1,
+            "source": {"fighter_id": 3357, "team_id": 0}}
+
+
+def _own_captured(record=1):
+    return {"record": record, "skill_id": 207435, "predicted": [],
+            "engine": {"count": 1, "focus": [], "wide_attack": None},
+            "from_normal_queue": True,
+            "official_ft": "伤害",        # 形态技从基技继承的 ft（207435 实测）
+            "skill_no_attack": True}      # BuffOnly 在引擎里的落点
+
+
+def test_buff_only_support_requires_own_targets_and_no_att_hps():
+    record = {"targets": [_target(0, 3375)]}                     # 己方、无 att_hps
+    assert audit.buff_only_support(record, 0) is True
+    record = {"targets": [_target(0, 3375, att_hps=[-1])]}       # 己方但有攻击段
+    assert audit.buff_only_support(record, 0) is False
+    record = {"targets": [_target(1, 3253)]}                     # 敌方（issfalse 的队友之外）
+    assert audit.buff_only_support(record, 0) is False
+    record = {"targets": [_target(0, 3375, isse=False)]}         # 惰性占位：不算有效目标
+    assert audit.buff_only_support(record, 0) is False
+    assert audit.buff_only_support({"targets": []}, 0) is False
+    # 混合：一位己方无伤害 + 一位敌方 ⇒ 不是纯辅助（不许把敌方目标一起吞掉）
+    record = {"targets": [_target(0, 3375), _target(1, 3253)]}
+    assert audit.buff_only_support(record, 0) is False
+
+
+def test_skill_is_buff_only_reads_ft_and_falls_back_to_no_attack():
+    assert audit.skill_is_buff_only({"official_ft": "BuffOnly"}) is True
+    assert audit.skill_is_buff_only({"official_ft": "伤害", "skill_no_attack": True}) is True
+    assert audit.skill_is_buff_only({"official_ft": "伤害", "skill_no_attack": False}) is False
+    assert audit.skill_is_buff_only({"official_ft": "伤害"}) is False
+    assert audit.skill_is_buff_only(None) is False
+
+
+def test_join_marks_buff_only_support_as_its_own_category():
+    """`qiji+yisa #37` 形态：引擎 `no_attack` 预测为空、真机是己方被治疗目标 ⇒ 单列、不算「目标位少」。"""
+    rows = audit._join(_battle(_own_action(1)), [_own_captured(1)])
+    row = rows[0]
+    assert row["category"] == audit.SUPPORT_CATEGORY
+    assert row["layer"] == ""
+    assert "BuffOnly" in row["hint"]
+    assert row["real_shape"] == [{"uid": "0:3375", "segments": 1}]
+
+
+def test_join_keeps_enemy_target_shape_out_of_the_support_category():
+    """同样的空预测，但真机目标是敌方 ⇒ 仍是「目标位少」（口径不许放宽到敌方目标）。"""
+    captured = {"record": 1, "skill_id": 207266, "predicted": [],
+                "engine": {"count": 1, "focus": [], "wide_attack": None},
+                "from_normal_queue": True, "official_ft": "伤害", "skill_no_attack": True}
+    rows = audit._join(_battle(_action(1)), [captured])
+    assert rows[0]["category"] == "目标位少"
+    assert rows[0]["layer"] == "选目标层"
+
+
+def test_summarize_excludes_support_category_from_denominator():
+    rows = [_row("一致"), _row("目标位少"), _row(audit.SUPPORT_CATEGORY)]
+    summary = audit.summarize(rows)
+    assert summary["total"] == 3
+    assert summary["comparable"] == 2          # 辅助技目标不进分母
+    assert summary["support"] == 1
+    assert summary["counts"][audit.SUPPORT_CATEGORY] == 1
+    assert summary["layers"]["选目标层"] == 2  # 一致 + 目标位少；辅助技目标不进层分布
+    assert summary["layers"]["段数层"] == 0
+    assert summary["groups"]["queue"]["常规出手"]["total"] == 2
+
+
+def test_render_markdown_records_count_source_and_support_bucket():
+    """R10：表头要写「`engine.count` 可能是被 `[强化出手]` 替换后的值」；分类表要列出辅助技。"""
+    rows = [_row("一致"), _row(audit.SUPPORT_CATEGORY)]
+    summary = audit.summarize(rows)
+    summary["reasons"] = {}
+    report = {"corpus": "output/battle", "inputs": "tmp/zhanyi/regen", "battles": 1,
+              "summary": summary, "deviations": [rows[1]], "deviation_total": 1}
+    text = audit.render_markdown(report)
+    assert "[强化出手]" in text
+    assert "engine.count" in text
+    assert "| %s | — | 1 |" % audit.SUPPORT_CATEGORY in text
 
 
 def test_main_help_exits_zero(capsys):

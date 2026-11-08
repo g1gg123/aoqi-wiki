@@ -9,6 +9,11 @@
 
 口径（与 docs/research/2026-11-07-多目标形态审计-工具与基线.md 一致）：
 
+0. **`engine.count` 的来源（2026-11-08 第十五轮 R10）**：预测用的 `count` 取自重放执行时的技能对象，
+   而它**可能是被 `[强化出手]` 替换后的值**（`Engine._reinforced_skill`，`engine.py:1271-1282`）——
+   第十四轮 t6 实测 qiji2 的 207272 在输入技能表里 `count=1`、执行时 `count=2`。所以**别拿输入技能表
+   直接对账**；`[强化出手]` 与 `[光之奇迹]`（`wide_attack` 的来源）两条插件都还是 `待验证` 建模。
+
 1. 语料：`output/battle/*/battle-inspection.json`；每份检查结果里的每场战斗都审计。独立模拟输入
    默认取 `tmp/zhanyi/regen/<场次名>.json`（与检查结果同名的 regen 输入），缺输入标「不可比」。
 2. 真机侧（`report_shape`）：只看 `kind == "fighter"` 的 `targets[]` 条目；`raw.isse` 为真的
@@ -33,6 +38,14 @@
    - 段数不同：目标位集合相同、总段数不同（**段数模型层**，不是选目标层）；
    - 目标位多 / 目标位少：去重后的目标位数比真机多 / 少；
    - 目标位换位：目标位数相同、但目标位集合不同；
+   - **`辅助技目标`（`ft=BuffOnly` 辅助技）**：真机侧「全部有效目标都在**己方**（与出手者同队）且
+     都没有 `att_hps`（没有攻击伤害段）」+ 技能侧「官方 `ft == "BuffOnly"`，或引擎骨架的
+     `no_attack`」。这类出手**本来就不打敌方**（纯辅助/治疗），引擎 `no_attack` 预测为空是对的，
+     真机显示的是被辅助/治疗的队友 ⇒ **单列一类、不进分母**（`positions_agree` 仍记 False，只用于
+     偏差清单展示）。案例：`qiji+yisa #37`（207435 龙神 7434 纯辅助超杀，治疗 1,019,094、无
+     `att_hps`；有效目标是己方 `1:3375`、被治疗的 `1:3253` 是 `isse=false`、未计入）。技能侧为什么
+     要加 `no_attack`：形态技的技能对象是从基技复制的，`official_ft` 仍是基技的值（207435 实测
+     继承 207434 的「伤害」）⇒ 只查 `ft` 会漏掉它；
    - 技能号不同：引擎实际执行的技能号与战报 `skill_id` 不同（重放替换技等）。**展示名读作
      「重放替换技不同」**（报告里仍用这个内部键，测试锁着它）；它**实测恒 0**，只反映重放内替换，
      **发现不了**引擎自己选错技能；
@@ -41,6 +54,7 @@
 6. 两层指标（`summary`）：
    - **目标位一致率**：只看去重后的目标位集合（`positions_agree`），是「选目标层」的主指标；
    - **形态完全一致率**：uid → 段数 映射相同（一致 + 并段一致），含段数口径。
+   - 两条指标的分母都是 `comparable` = 去掉「不可比」**与**「辅助技目标」后的条数。
 7. 分组：是否落在 `[集中]` 窗口内（出手时敌阵有存活单位带 `集中*` 状态）、
    技能是否带 `[广域打击]`（`出手前` 钩子跑完后持有者拿到 `广域打击` 状态）、以及是否常规出手。
 
@@ -73,9 +87,13 @@ DEFAULT_PLUGINS = ROOT / "plugins"
 DEFAULT_OUT = ROOT / "tmp" / "round13" / "audit"
 
 # 分类顺序（报告与偏差清单按这个顺序排）
-CATEGORIES = ("一致", "并段一致", "目标位多", "目标位少", "目标位换位", "段数不同",
-              "技能号不同", "不可比")
+# 「辅助技目标」= 2026-11-08 第十五轮新增：`ft=BuffOnly` 辅助技打己方（不进分母，见文件头 §5）。
+SUPPORT_CATEGORY = "辅助技目标"
+CATEGORIES = ("一致", "并段一致", "目标位多", "目标位少", "目标位换位", SUPPORT_CATEGORY,
+              "段数不同", "技能号不同", "不可比")
 AGREED = ("一致", "并段一致")
+# 不进分母的分类：不可比（没法复现）+ 辅助技目标（本来就不打敌方，引擎 no_attack 预测为空是对的）
+NOT_COMPARABLE = ("不可比", SUPPORT_CATEGORY)
 # 分类所属的层：选目标层（目标位集合）/ 段数层（每位多少段）/ 前置层（技能都没对上）
 LAYERS = {
     "一致": "选目标层",
@@ -83,6 +101,7 @@ LAYERS = {
     "目标位多": "选目标层",
     "目标位少": "选目标层",
     "目标位换位": "选目标层",
+    SUPPORT_CATEGORY: "",          # 单列一类，不属于选目标层/段数层（同「不可比」不进层分布）
     "段数不同": "段数层",
     "技能号不同": "前置层",
     "不可比": "",
@@ -146,6 +165,47 @@ def report_inert_count(record):
         if not effective or segments <= 0:
             count += 1
     return count
+
+
+def buff_only_support(record, actor_team):
+    """真机侧判据（`辅助技目标`）：这条记录的**全部有效目标都在己方**、且都**没有 `att_hps`**。
+
+    `ft=BuffOnly` 的纯辅助/治疗技能本来就不打敌方：战报里的「目标」是被辅助/治疗的队友，引擎
+    `no_attack` 预测为空**是对的**，不该记成「目标位少」。案例 `qiji+yisa #37`（207435 龙神 7434
+    纯辅助超杀，治疗 1,019,094）：有效目标是己方 `1:3375`（只有 `ahp`），被治疗的 `1:3253` 是
+    `isse=false`、未计入。
+
+    「有效目标」的口径与 `report_shape` 完全一致（`kind == "fighter"` + `fighter_id` 非空 +
+    `isse` 真 + 有段数）；`att_hps` 按 `_num_count` 判有没有段（`"0,0,0"` 也算有攻击段）。
+    """
+    targets = []
+    for target in record.get("targets") or []:
+        if target.get("kind", "fighter") != "fighter":
+            continue
+        if target.get("fighter_id") is None:
+            continue
+        effective, segments = target_segments(target)
+        if not effective or segments <= 0:
+            continue
+        tn = ((target.get("raw") or {}).get("tn") or {})
+        targets.append((target.get("team_id"), _num_count(tn.get("att_hps"))))
+    if not targets:
+        return False
+    return all(team == actor_team and not att_hps for team, att_hps in targets)
+
+
+def skill_is_buff_only(item):
+    """技能侧判据：官方 `ft == "BuffOnly"`，或引擎骨架的 `no_attack`。
+
+    形态技（`form_skill_offset`）的技能对象是从**基技**复制的，`official_ft` / `skill_class.ft`
+    仍是基技的值（207435 实测继承 207434 的「伤害」）⇒ 只查 `ft` 会漏掉它；引擎的 `no_attack`
+    才是 BuffOnly/纯辅助在引擎里的落点（`Engine.skill_for` 的形态分支）。
+    """
+    if not item:
+        return False
+    if item.get("official_ft") == "BuffOnly":
+        return True
+    return item.get("skill_no_attack") is True
 
 
 def expand(shape):
@@ -213,6 +273,9 @@ def shape_hint(category, predicted, real, real_inert=0):
     real_positions, real_counts = _distinct(real_list)
     if category in AGREED:
         return ""
+    if category == SUPPORT_CATEGORY:
+        return ("`ft=BuffOnly` 辅助技：真机有效目标全在己方且没有 `att_hps`（没有攻击伤害段），"
+                "引擎 `no_attack` 预测为空是对的 ⇒ 单列、不进分母")
     if category == "段数不同":
         if len(real_positions) == 1 and sum(real_counts.values()) >= 2:
             return "真机单目标 %d 段、引擎 %d 段（多段命中口径）" % (
@@ -363,9 +426,13 @@ def group_of(record):
 
 
 def summarize(records):
-    """按分类与分组汇总（纯函数，报告与终端都用它）。"""
+    """按分类与分组汇总（纯函数，报告与终端都用它）。
+
+    分母 `comparable` 去掉「不可比」**与**「辅助技目标」（2026-11-08 第十五轮）——后者是
+    `ft=BuffOnly` 辅助技打己方，引擎 `no_attack` 预测为空是对的，不该记成选目标偏差。
+    """
     counts = Counter(record["category"] for record in records)
-    comparable = [record for record in records if record["category"] != "不可比"]
+    comparable = [record for record in records if record["category"] not in NOT_COMPARABLE]
     agree = [record for record in comparable if record["category"] in AGREED]
     positions = [record for record in comparable if record.get("positions_agree")]
     groups = OrderedDict()
@@ -389,6 +456,7 @@ def summarize(records):
         "consistent": counts.get("一致", 0),
         "merged": counts.get("并段一致", 0),
         "uncomparable": counts.get("不可比", 0),
+        "support": counts.get(SUPPORT_CATEGORY, 0),
         "counts": {name: counts.get(name, 0) for name in CATEGORIES},
         "layers": {name: layers.get(name, 0) for name in ("选目标层", "段数层", "前置层")},
         "groups": OrderedDict((key, OrderedDict(
@@ -418,14 +486,21 @@ def render_markdown(report):
     lines = ["# 多目标形态审计", "",
              "语料：`%s`（%d 场，%d 条出手记录）；输入：`%s`" % (
                  report["corpus"], report["battles"], summary["total"], report["inputs"]),
-             "", "## 总一致率", "",
+             "",
+             "> ⚠ **`engine.count` 可能是被 `[强化出手]` 替换后的值**（`Engine._reinforced_skill`，"
+             "`engine.py:1271-1282`）：第十四轮 t6 实测 qiji2 的 207272 输入 `count=1`、执行时 `count=2`。"
+             "引用本表的 `count` 前先用重放执行侧确认（`[强化出手]` / `[光之奇迹]` 两条插件都还是"
+             "「待验证」建模）。", "",
+             "## 总一致率", "",
              "- **目标位一致率（选目标层）**：%d/%d = **%.2f%%**" % (
                  summary["position_agree"], summary["comparable"],
                  rate(summary, "position_agree")),
              "- **形态完全一致率（含段数口径）**：%d/%d = **%.2f%%**" % (
                  summary["agree"], summary["comparable"], rate(summary)),
-             "- 其中逐位一致 %d 条、并段一致 %d 条；不可比 %d 条" % (
-                 summary["consistent"], summary["merged"], summary["uncomparable"]), "",
+             "- 其中逐位一致 %d 条、并段一致 %d 条；单列不进分母 %d 条（`辅助技目标`：`ft=BuffOnly` "
+             "辅助技、真机有效目标全在己方且无 `att_hps`）；不可比 %d 条" % (
+                 summary["consistent"], summary["merged"], summary.get("support", 0),
+                 summary["uncomparable"]), "",
              "## 分类计数", "", "| 分类 | 层 | 条数 |", "| --- | --- | --- |"]
     for name in CATEGORIES:
         lines.append("| %s | %s | %d |" % (name, LAYERS.get(name) or "—",
@@ -504,6 +579,10 @@ def audit_battle(inspection_path, input_path, plugins, battle_index=0):
         finally:
             stack.pop()
             item = {"record": record_index, "kind": kind, "skill_id": skill.get("id"),
+                    # 技能侧判据（第十五轮 `辅助技目标`）：ft 的官方值 + 引擎骨架的 no_attack
+                    "official_ft": skill.get("official_ft") or
+                                   (skill.get("skill_class") or {}).get("ft"),
+                    "skill_no_attack": bool(skill.get("no_attack")),
                     "engine": context["info"] if context is not None else None,
                     "predicted": list(context["targets"]) if context is not None else None,
                     "actor": u.uid, "actor_race": u.spec.get("race_id"),
@@ -600,6 +679,12 @@ def _join(battle, captured):
         base.update(result)
         base["hint"] = shape_hint(base["category"], item.get("predicted"), base["real_shape"],
                                   base["real_inert"])
+        # 第十五轮：`ft=BuffOnly` 辅助技打己方 ⇒ 单列一类、不进分母（见 `buff_only_support`）
+        if buff_only_support(record, base["team"]) and skill_is_buff_only(item):
+            base["category"] = SUPPORT_CATEGORY
+            base["layer"] = LAYERS[SUPPORT_CATEGORY]
+            base["hint"] = shape_hint(SUPPORT_CATEGORY, item.get("predicted"), base["real_shape"],
+                                      base["real_inert"])
         rows.append(base)
     return rows
 
@@ -622,10 +707,14 @@ def battle_summary(records):
     table = OrderedDict()
     for record in records:
         item = table.setdefault(record["battle"], {"total": 0, "comparable": 0,
-                                                   "agree": 0, "positions": 0, "uncomparable": 0})
+                                                   "agree": 0, "positions": 0,
+                                                   "uncomparable": 0, "support": 0})
         item["total"] += 1
         if record["category"] == "不可比":
             item["uncomparable"] += 1
+            continue
+        if record["category"] == SUPPORT_CATEGORY:      # 第十五轮：辅助技目标单列、不进分母
+            item["support"] += 1
             continue
         item["comparable"] += 1
         if record["category"] in AGREED:
@@ -642,6 +731,7 @@ def battle_summary(records):
             "agree": item["agree"],
             "positions": item["positions"],
             "uncomparable": item["uncomparable"],
+            "support": item["support"],
             "position_rate": round(100.0 * item["positions"] / comparable, 2) if comparable else None,
             "shape_rate": round(100.0 * item["agree"] / comparable, 2) if comparable else None,
         })

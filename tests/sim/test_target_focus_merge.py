@@ -368,43 +368,55 @@ def test_wide_attack_adjacent_slot_rewrites_to_holder_when_not_a_natural_target(
 
 # ---- 2026-11-08 第十四轮 R6①：`natural_out` 的参数契约 ----
 
-def test_natural_out_is_empty_on_every_branch_that_does_not_rewrite():
+# 2026-11-08 第十五轮 R6①（t6 的 R9）：7 个分支拆成 `parametrize`，任一分支回填自然目标时
+# 只红对应用例（此前挤在一个函数里、只报第一个）。`label` 只用于断言消息，`case_id` 是 pytest id。
+BRANCH_CASES = [
+    ("single-target", "单目标 count<=1",
+     {"id": 920, "count": 1, "multiplier": 1.0}, 1, False),
+    ("row-fronts", "各横排首位",
+     {"id": 921, "count": 3, "multiplier": 1.0, "target_rule": {"kind": "各横排首位"}}, 3, False),
+    ("column", "纵列",
+     {"id": 922, "count": 2, "multiplier": 1.0, "target_rule": {"kind": "纵列"}}, 2, False),
+    ("row", "横排",
+     {"id": 923, "count": 2, "multiplier": 1.0, "target_rule": {"kind": "横排"}}, 2, False),
+    ("target-and-adjacent", "目标及相邻",
+     {"id": 924, "count": 2, "multiplier": 1.0,
+      "target_rule": {"kind": "目标及相邻", "count": 2}}, 2, False),
+    ("target-and-last", "目标与敌阵最后",
+     {"id": 925, "count": 2, "multiplier": 1.0,
+      "target_rule": {"kind": "目标与敌阵最后"}}, 2, False),
+    ("jieshen-early-return", "解神早退",
+     {"id": 926, "count": 2, "multiplier": 1.0}, 2, True),
+]
+
+
+@pytest.mark.parametrize("case_id, label, skill, count, jieshen", BRANCH_CASES,
+                         ids=[case[0] for case in BRANCH_CASES])
+def test_natural_out_is_empty_on_every_branch_that_does_not_rewrite(case_id, label, skill,
+                                                                   count, jieshen):
     """R6①：`natural_out` 的参数契约——**只有通用两阶段分支**回填，其它路径必须为空。
 
     单目标（`count <= 1`）、`各横排首位`、`纵列`/`横排`、`目标及相邻`、`目标与敌阵最后`、解神早退
-    （下表 7 个用例，`纵列` 与 `横排` 分开摆）的自然目标 == 最终目标，不回填；`_execute` 因此退回
-    「按最终目标处理」，与改动前逐位相同。一旦有人把 `natural_out.extend(...)` 挪到两阶段分支之外，
-    F1 的「补选按自然目标去重」就不再与这些路径等价（第十三轮的重放/回归读数会跟着变）。
+    （`BRANCH_CASES` 的 7 个用例，`纵列` 与 `横排` 分开摆）的自然目标 == 最终目标，不回填；`_execute`
+    因此退回「按最终目标处理」，与改动前逐位相同。一旦有人把 `natural_out.extend(...)` 挪到两阶段分支
+    之外，F1 的「补选按自然目标去重」就不再与这些路径等价（第十三轮的重放/回归读数会跟着变）。
+
+    2026-11-08 第十五轮 R9：拆成 `parametrize`，单分支破坏只红对应用例（`case_id` 即 pytest id）。
     """
 
     def board():
         return [make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
                 make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)]
 
-    cases = [
-        ("单目标 count<=1", {"id": 920, "count": 1, "multiplier": 1.0}, 1, False),
-        ("各横排首位", {"id": 921, "count": 3, "multiplier": 1.0,
-                        "target_rule": {"kind": "各横排首位"}}, 3, False),
-        ("纵列", {"id": 922, "count": 2, "multiplier": 1.0,
-                  "target_rule": {"kind": "纵列"}}, 2, False),
-        ("横排", {"id": 923, "count": 2, "multiplier": 1.0,
-                  "target_rule": {"kind": "横排"}}, 2, False),
-        ("目标及相邻", {"id": 924, "count": 2, "multiplier": 1.0,
-                        "target_rule": {"kind": "目标及相邻", "count": 2}}, 2, False),
-        ("目标与敌阵最后", {"id": 925, "count": 2, "multiplier": 1.0,
-                            "target_rule": {"kind": "目标与敌阵最后"}}, 2, False),
-        ("解神早退", {"id": 926, "count": 2, "multiplier": 1.0}, 2, True),
-    ]
-    for label, skill, count, jieshen in cases:
-        engine = make_engine(board())
-        add(engine, "1:2", "集中·全体")          # 有持有者：证明这些分支确实没走两阶段
-        if jieshen:
-            add(engine, ATTACKER, "解神掌控")
-            add(engine, "1:3", "解神印记")
-        natural = []
-        final = engine.pick_targets(engine.units[ATTACKER], dict(skill), count, natural_out=natural)
-        assert natural == [], label
-        assert final, label
+    engine = make_engine(board())
+    add(engine, "1:2", "集中·全体")              # 有持有者：证明这些分支确实没走两阶段
+    if jieshen:
+        add(engine, ATTACKER, "解神掌控")
+        add(engine, "1:3", "解神印记")
+    natural = []
+    final = engine.pick_targets(engine.units[ATTACKER], dict(skill), count, natural_out=natural)
+    assert natural == [], "%s：%s 分支不许回填 natural_out" % (case_id, label)
+    assert final, "%s：%s 分支仍要选出目标" % (case_id, label)
 
 
 def test_natural_out_is_filled_by_the_general_two_phase_branch():
@@ -472,4 +484,95 @@ def test_focus_merge_with_wide_attack_and_split_total_keeps_the_total(count, wid
     assert len(engine.current_targets) == len(events) == len(expected)   # 位数 = 段数
     assert sum(event[2] for event in events) == 4500                    # 总伤害恒定（900%）
     assert engine.current_target_count == len(expected)
+
+
+# ---- 2026-11-08 第十五轮：R5/R6 剩余连判别锁（纵向/横向补选格 + 第 12 / 第 16 格）----
+#
+# 四条锁都来自第十四轮 t5/t6 的 16 格探针（`tmp/round14/verify/probe12_diff.txt`、
+# `tmp/round14/reviewer/r10_{before,after}.json`）：它们**真的会变**（旧口径 = 补选的改写池被
+# `exclude` 过滤），但**一条真机样本都没有** ⇒ 只把现状锁住，标「待试用」，不当已定口径。
+
+def test_wide_attack_supplement_vertical_scope_rewrites_to_holder():
+    """R5（t6）：`[集中·纵向]` 的**补选格**——补选里的目标位也按纵列改写到持有者（位数不变、身份变）。
+
+    站位：攻击者 slot 6（横排 0）；1:2(slot 0，持[集中·纵向])、1:3(slot 1)、1:4(slot 2)、1:5(slot 3)。
+    1:2/1:3/1:4 同纵列 0、1:5 在纵列 1。count 2 的自然目标 = 1:2、1:5（1:2 是持有者本人 ⇒ 恒等，
+    1:5 不同纵列 ⇒ 不改写）；[广域打击·2] 的补选自然目标是 1:3、1:4，两位都在纵列 0 ⇒ 都写到 1:2
+    ⇒ `[1:2,1:5,1:2,1:2]`。旧口径（改写池按 `exclude` 过滤、持有者被剔出）是 `[1:2,1:5,1:3,1:4]`。
+
+    **无真机样本、待试用**：r9-zx 虽是纵向，但它对本改动不敏感（补选 `natural=[]` 就早退）；
+    本条只把现状锁住，不当已定口径。
+    """
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
+    add(engine, "1:2", "集中·纵向")
+    add_wide(engine, 2)
+    assert attack(engine, SKILL2) == [("1:2", 1), ("1:5", 1), ("1:2", 2), ("1:2", 3)]
+    assert engine.current_target_count == 4
+
+
+def test_exclude_dedups_natural_targets_but_does_not_prune_horizontal_focus_pool():
+    """R5（t6）：`[集中·横向]` 的**直接 API 格**——`exclude` 只去重自然目标，不参与构造改写池。
+
+    同一块 4 人敌阵、1:2(slot 0) 持[集中·横向]：`exclude=('1:2',)` 时第一阶段的自然目标是
+    `['1:5','1:3']`（跳过被 exclude 的持有者、彼此不同）；第二阶段 1:3 与 1:2 不同横排（1 ≠ 0）
+    ⇒ 原样保留，1:5 与 1:2 同横排（0 == 0）⇒ 改写到持有者 ⇒ 最终 `['1:2','1:3']`。
+    旧口径（改写池按 `exclude` 过滤）⇒ 池里没有持有者 ⇒ 恒等映射 ⇒ `['1:5','1:3']`。
+
+    **无真机样本、待试用**：语料里没有「[集中·横向] + 补选」的样本，本条只锁现状。
+    """
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
+    add(engine, "1:2", "集中·横向")
+    natural = []
+    final = engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 2,
+                                exclude=("1:2",), natural_out=natural)
+    assert natural == ["1:5", "1:3"]           # 自然目标挑选仍按 exclude 去重
+    assert final == ["1:2", "1:3"]             # 改写池不再被 exclude 过滤（横向只改同横排那一位）
+
+
+def test_wide_attack_supplement_still_rewrites_when_jieshen_guard_is_in_the_cell():
+    """R6：**第 12 格**——解神早退 × N1 的连带面：主选走旧逐位路径，补选仍按两阶段改写。
+
+    站位同 board4；1:2(slot 0) 持[集中·全体] 且带[解神印记]，攻击者带[解神掌控]，[广域打击·2]。
+    主选调用 `exclude` 为空 ⇒ 早退 guard 为真 ⇒ 整条走旧逐位路径 ⇒ `[1:2,1:5]`（第 2 位排除 1:2
+    后取 1:5）。补选调用 `exclude=['1:2','1:5']` ⇒ guard 的候选集里没有带[解神印记]的单位 ⇒ 为假
+    ⇒ 走两阶段：自然目标 1:3、1:4 都被改写到持有者 ⇒ `[1:2,1:5,1:2,1:2]`。
+    旧口径（改写池按 `exclude` 过滤）是 `[1:2,1:5,1:3,1:4]`。
+
+    **因果按 t6 的 R8 写**：`_jieshen_early_return_would_fire` 在改前/改后的返回值**完全相同**
+    （这里两次调用都是 `True` / `False`），差异**不是**「guard 不再早退」，而是「改写候选池不再被
+    `exclude` 过滤」。**无真机样本、待试用**。
+    """
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
+    add(engine, "1:2", "集中·全体")
+    add(engine, "1:2", "解神印记")
+    add(engine, ATTACKER, "解神掌控")
+    add_wide(engine, 2)
+    assert attack(engine, SKILL2) == [("1:2", 1), ("1:5", 1), ("1:2", 2), ("1:2", 3)]
+    assert engine.current_target_count == 4
+
+
+def test_wide_attack_supplement_with_all_hidden_and_hidden_holder_excluded():
+    """R6：**第 16 格**——敌阵**全员隐身** + 隐身持有者在 `exclude` 里时的补选改写。
+
+    敌阵 1:2(slot 0，持[集中·全体] + [隐身])、1:3(slot 1，[隐身])、1:4(slot 2，[隐身])，
+    [广域打击·2]。开选前敌阵全员隐身 ⇒ `allow_hidden_fallback` 为真（走旧口径、允许回退选隐身）。
+    主选自然目标 1:2、1:3 都被改写到持有者 ⇒ 2 段；补选 `exclude=['1:2','1:3']` ⇒ 自然目标只有 1:4，
+    改写池（全部存活可攻击的敌方，与 `hidden` 同源）里仍有隐身持有者 1:2 ⇒ 改写到 1:2
+    ⇒ `[1:2,1:2,1:2]`。旧口径（改写池按 `exclude` 过滤）是 `[1:2,1:2,1:4]`。
+
+    t5/t6 明确：第 16 格的差异**不是「`hidden` 逻辑坏了」**，能归到「持有者在 `exclude` 里」这
+    一条。**无真机样本、待试用**（无真机读数，只锁现状）。
+    """
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG)])
+    add(engine, "1:2", "集中·全体")
+    add(engine, "1:2", "隐身")
+    add(engine, "1:3", "隐身")
+    add(engine, "1:4", "隐身")
+    add_wide(engine, 2)
+    assert attack(engine, SKILL2) == [("1:2", 1), ("1:2", 2), ("1:2", 3)]
+    assert engine.current_target_count == 3
 
