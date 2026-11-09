@@ -1104,20 +1104,21 @@ def _base_pet_rows(pets, names, base_of):
     return rows
 
 
-def detail(data, task_key, uid=None, name=None, base_of=None, name_of=None):
-    """`/api/arena/defend` 的详情结构；该玩家没有守阵时返回 None。
+def item_detail(item, kind="arena", base_of=None, name_of=None):
+    """一条守阵条目 → 详情（`/api/arena/defend` 的主体；实时对手快照也复用它）。
+
+    `kind` 是任务种类（`"arena"`/`"paiwei"`）：只有排位任务在 `extra` 里带防御之力 `buff_id`。
+    返回 `uid/name/speed/power/formation/names/extra/base_applied/code/pets/warnings`；
+    任务信息（`task`/`file`/`rank`）由 `detail()` 另外补上。
 
     `code` 是**游戏能导入的**阵型代码（`game_formation_of` + `game_encode`）：调用方给了
     `base_of`（raceId → 本体 raceId）时只写精灵本体、不写 `f`，`names` 与 `pets[].name`
     也换成本体名，并返回 `base_applied: True`；没有 `base_of`（官方资源不可用）时照记录原样
     写出，可能含皮肤，`base_applied: False`。`name_of`（raceId → 图鉴名）可以不给。
     """
-    item = defend(data, task_key, uid=uid, name=name)
-    spec = task_spec(task_key)
-    if item is None:
-        return None
     from aoqi_client.formation_code import game_encode
 
+    item = item or {}
     formation, names, formation_warnings = formation_of(item)
     formation_cf = item.get("formation") or {}
     warnings = list(formation_warnings)
@@ -1143,13 +1144,10 @@ def detail(data, task_key, uid=None, name=None, base_of=None, name_of=None):
              "psychic_skill": _positive(formation_cf.get("pcs")),
              "element_skill_id": element_skill_id(formation_cf.get("tsd")),
              "tsd": formation_cf.get("tsd") if isinstance(formation_cf.get("tsd"), str) else ""}
-    if spec["kind"] == "paiwei":
+    if kind == "paiwei":
         # 只有排位守阵才有防御之力（`16_6_2` 的顶层 bi）；竞技场 `extra` 不出现这个键
         extra["defense_buff"] = _as_int(item.get("buff_id"))
     return {
-        "task": {"key": spec["key"], "name": spec["name"], "scene": spec["scene"]},
-        "file": item.get("file"),
-        "rank": _as_int(item.get("rank")),
         "uid": _as_int(item.get("uid")),
         "name": item.get("name") or "",
         "speed": _as_int(item.get("speed")),
@@ -1162,3 +1160,19 @@ def detail(data, task_key, uid=None, name=None, base_of=None, name_of=None):
         "pets": pets,
         "warnings": warnings,
     }
+
+
+def detail(data, task_key, uid=None, name=None, base_of=None, name_of=None):
+    """`/api/arena/defend` 的详情结构；该玩家没有守阵时返回 None。
+
+    字段与 `item_detail()` 逐项一致，另加任务信息（`task`/`file`/`rank`）。
+    """
+    item = defend(data, task_key, uid=uid, name=name)
+    spec = task_spec(task_key)
+    if item is None:
+        return None
+    out = {"task": {"key": spec["key"], "name": spec["name"], "scene": spec["scene"]},
+           "file": item.get("file"),
+           "rank": _as_int(item.get("rank"))}
+    out.update(item_detail(item, kind=spec["kind"], base_of=base_of, name_of=name_of))
+    return out

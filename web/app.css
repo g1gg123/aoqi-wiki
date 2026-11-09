@@ -915,6 +915,20 @@ tr.arena-active td { background: var(--mid); }
 .arena-stats td { white-space: normal; }
 .arena-stats .skin-note { color: var(--muted); font-size: 11px; }
 
+/* ================================================================ 实时对手页（#/live） */
+/* 状态卡：顶部一行按钮与状态筹码，下面是统计表（沿用守阵页的表格与卡片配色） */
+.live-status { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--accent);
+  border-radius: var(--radius); padding: 8px 12px; margin: 6px 0; box-shadow: var(--shadow-in); }
+.live-status table { display: table; border-collapse: collapse; margin: 4px 0 2px; max-width: 100%; }
+.live-status th { text-align: left; font-weight: normal; color: var(--muted); padding: 1px 10px 1px 0;
+  vertical-align: top; position: static; background: none; border: none; white-space: nowrap; box-shadow: none; }
+.live-status td { padding: 1px 0; border: none; white-space: normal; overflow-wrap: anywhere; }
+.live-status input[type=text] { max-width: 100%; }
+/* 阵型代码：等宽、允许在任意位置换行（长代码不把整页顶宽） */
+.live-code { font-family: ui-monospace, Consolas, "Courier New", monospace; font-size: 12px;
+  word-break: break-all; overflow-wrap: anywhere; color: #d9cba8; }
+.live-detail .live-code { display: inline-block; max-width: 100%; }
+
 /* ================================================================ 技能词条高亮与说明框 */
 .term { color: var(--accent); cursor: pointer; border-bottom: 1px dotted var(--accent); }
 .term:hover { text-decoration: underline; }

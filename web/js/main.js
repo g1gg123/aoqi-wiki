@@ -1,5 +1,5 @@
 // hash 路由：#/、#/run?run=…、#/compare?a=…&b=…、#/replay?path=…&module=…、
-// #/sim、#/sim/edit?side=0|1、#/sim/result?run=…、#/arena、#/arena/stats、#/data
+// #/sim、#/sim/edit?side=0|1、#/sim/result?run=…、#/arena、#/arena/stats、#/data、#/live
 import * as runs from "./runs.js";
 import * as overview from "./overview.js";
 import * as compare from "./compare.js";
@@ -11,6 +11,7 @@ import * as trialReplayHome from "./trial-replay/home.js";
 import * as arenaHome from "./arena/home.js";
 import * as arenaStats from "./arena/stats.js";
 import * as dataHome from "./data/home.js";
+import * as liveHome from "./live/home.js";
 import * as trialReplayStudy from "./trial-replay/study.js";
 import * as avatarSync from "./avatar-sync.js";
 import { showError } from "./util.js";
@@ -19,11 +20,11 @@ import { loadManifest } from "./assets.js";
 const PAGES = { "": runs, "run": overview, "compare": compare, "replay": replayPage,
   "sim": simHome, "sim/edit": simEditor, "sim/result": simResult,
   "trial-replay": trialReplayHome, "trial-replay/study": trialReplayStudy,
-  "arena": arenaHome, "arena/stats": arenaStats, "data": dataHome };
+  "arena": arenaHome, "arena/stats": arenaStats, "data": dataHome, "live": liveHome };
 
 // 顶栏导航高亮用的页名（子页面归到它的主入口）
 const NAV_OF = { "": "", "run": "", "compare": "", "replay": "", "sim": "sim",
-  "trial-replay": "trial-replay", "arena": "arena", "data": "data" };
+  "trial-replay": "trial-replay", "arena": "arena", "data": "data", "live": "live" };
 
 // 视图序号：只有最后一次 route() 的结果才允许出现在 #app 里。
 // 每个视图渲染进**自己的容器**，所以过期视图（异步 render 还没结束就切了 hash）

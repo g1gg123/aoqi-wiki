@@ -60,6 +60,12 @@ ROSTER_JOB_RUNNER = None
 # 头像补齐任务的启动方式：None = avatar_jobs.default_runner（不需要管理员、无窗口）。
 # 测试里 monkeypatch 成假函数，**绝不真起 FFDec、不触网**。
 AVATAR_JOB_RUNNER = None
+# 实时对手采集器单例：None = 第一次用到时按 `aoqi_sim.live.LiveWatcher` 建（**import 时不建线程**）。
+# 测试里 monkeypatch 这个模块级变量（或 `_live_watcher`）换成假采集器。
+LIVE_WATCHER = None
+# 「查 → 建」的串行化：HTTP 层是多线程的，两个请求同时第一次进 `_live_watcher` 不能各建一个采集器
+# （那会各起一个后台线程、泄漏一个）。与抓取任务的 `_START_LOCK` 同一写法。
+_LIVE_LOCK = threading.Lock()
 
 
 class RawResponse(object):
@@ -2306,6 +2312,142 @@ def _arena_qc_buffs(sim):
     return {"available": True, "buffs": buffs, "source": "官方 QCBuffConfig"}
 
 
+# ---------------------------------------------------------------- 实时对手（#/live）
+
+def _live_watcher(sim=None, title=None):
+    """实时对手采集器（模块级单例）：测试里 monkeypatch `LIVE_WATCHER` 换成假采集器。
+
+    只读采集游戏内存，不需要 `SimContext`（官方资源只在详情/配置里按需加载）；
+    `title` 只在「还没有采集器」或「采集器没在跑」时生效（运行中不改监听窗口）。
+    「查 → 建」在 `_LIVE_LOCK` 里串行：并发请求只会建出一个采集器（`LiveWatcher()` 本身很轻，
+    但两个线程各建一个就会各起一个后台线程、泄漏一个）。
+    """
+    global LIVE_WATCHER
+    with _LIVE_LOCK:
+        if LIVE_WATCHER is None:
+            from .live import LiveWatcher
+
+            LIVE_WATCHER = LiveWatcher(title_part=title or "My奥奇")
+            return LIVE_WATCHER
+        watcher = LIVE_WATCHER
+    if title:
+        setter = getattr(watcher, "set_title", None)
+        if callable(setter):
+            setter(title)                                   # 运行中会被 LiveWatcher 忽略
+        else:
+            state = watcher.state() if hasattr(watcher, "state") else {}
+            if not state.get("running"):
+                watcher.title_part = title
+    return watcher
+
+
+def _live_state(sim):
+    """GET /api/live/state：采集器的纯状态（不起线程、不加载官方资源）。"""
+    return _live_watcher(sim).state()
+
+
+def _live_start(sim, body, headers=None):
+    """POST /api/live/start：开始采集（已在跑就直接返回当前状态，不报错）。"""
+    _check_local_origin(headers)
+    title = body.get("title") if isinstance(body, dict) else None
+    if title is not None and (not isinstance(title, str) or not title.strip()):
+        raise WebDataError("title 应为非空字符串（可省略，默认「My奥奇」）")
+    watcher = _live_watcher(sim, title.strip() if isinstance(title, str) else None)
+    return watcher.start()
+
+
+def _live_stop(sim, body, headers=None):
+    """POST /api/live/stop：停止采集（幂等）。"""
+    _check_local_origin(headers)
+    return _live_watcher(sim).stop()
+
+
+def _live_snapshot(watcher, key):
+    """按 key 取实时快照；参数非法 400、找不到 404。"""
+    if not isinstance(key, str) or not key.strip():
+        raise WebDataError("缺少快照 key（key）")
+    raw = watcher.snapshot(key.strip())
+    if raw is None:
+        raise NotFound("找不到这条实时对手快照：%s（服务重启或超出保留条数后会被丢掉）" % key.strip())
+    return raw
+
+
+def _live_kind(raw):
+    """快照 → `arena` 的任务种类：排位赛才有防御之力（`buff_id`），其余按竞技场。"""
+    return "paiwei" if (raw or {}).get("mode") == "paiwei" else "arena"
+
+
+def _live_loaded_src(sim):
+    """已经加载好的官方资源（不触发加载）；没有/不可用时返回 None。"""
+    if sim is None or not hasattr(sim, "loaded_src"):
+        return None
+    try:
+        return sim.loaded_src() or None
+    except Exception:                                       # noqa: BLE001 - 资源探测失败按不可用
+        return None
+
+
+def _live_detail(sim, key):
+    """GET /api/live/detail：快照 + 与 `/api/arena/defend` 同构的详情 + 可塞进右阵的对手消息。
+
+    官方资源**已经加载过**时顺手把名字/代码换成本体（`base_applied: true`），没加载就按
+    记录原样返回——这个接口必须秒开，不因为看一眼实时对手去联网下载资源。
+    """
+    raw = _live_snapshot(_live_watcher(sim), key)
+    base_of = name_of = None
+    src = _live_loaded_src(sim)
+    dictionary = (src or {}).get("dictionary") or {}
+    if dictionary:
+        base_of = _memo(functools.partial(arena_config.base_race, dictionary))
+        name_of = _memo(functools.partial(_arena_name_of, dictionary))
+    item = raw.get("item") or {}
+    # 详情与 `/api/arena/defend` 同构：棋盘、名字、加成、代码、精灵表都由 `arena.item_detail` 统一定
+    detail = arena_mod.item_detail(item, kind=_live_kind(raw), base_of=base_of, name_of=name_of)
+    from .live import public_snapshot
+
+    return {"snapshot": public_snapshot(raw), "detail": detail,
+            "message": {"uid": raw.get("uid"), "name": raw.get("name") or "",
+                        "cf": item.get("formation") or {},
+                        "cl": item.get("pets") or []}}
+
+
+def _live_config(sim, key):
+    """GET /api/live/config：与 `/api/arena/defend-config` 同构的官方配置 + 本体版阵型代码。
+
+    官方资源不可用抛 `SimUnavailable`（503）；`code_base` 是「只用本体」的阵型代码，
+    `base_applied` 表示名字与代码是否已经按本体换算（资源可用时为 True）。
+    """
+    raw = _live_snapshot(_live_watcher(sim), key)
+    if sim is None:
+        raise SimUnavailable("服务未启用模拟功能")
+    src = sim.src()
+    from . import progression_catalog
+
+    try:
+        catalog_items = progression_catalog.catalog(src.get("cfg"), sim.plugins())
+    except Exception:                                       # noqa: BLE001 - 清单不可用按未建模
+        catalog_items = []
+    item = raw.get("item") or {}
+    kind = _live_kind(raw)
+    config = arena_config.defend_config(src, item, catalog_items, _equipment, _skills, kind=kind)
+    dictionary = src.get("dictionary") or {}
+    base_of = _memo(functools.partial(arena_config.base_race, dictionary)) if dictionary else None
+    code_base = None
+    if base_of is not None:
+        try:
+            from aoqi_client.formation_code import game_encode
+
+            obj, warnings = arena_mod.game_formation_of(item, skin=False, base_of=base_of)
+            config["warnings"].extend(warnings)
+            code_base = game_encode(obj)
+        except Exception as exc:                            # noqa: BLE001 - 只影响复制代码
+            config["warnings"].append("本体版阵型代码生成失败：%s" % exc)
+    config["warnings"] = list(dict.fromkeys(config["warnings"]))
+    config["code_base"] = code_base
+    config["base_applied"] = base_of is not None
+    return config
+
+
 # ---------------------------------------------------------------- 新精灵头像的自动检查与后台补齐
 
 class AvatarJobError(WebDataError):
@@ -2731,7 +2873,7 @@ def _arena_opponent(sim, ref):
 
 
 def _resolve_opponent(sim, pvp):
-    """right.pvp → 对手消息：排行榜守阵（arena）优先于抓包（pcap），两者都没有时报 400。"""
+    """right.pvp → 对手消息：排行榜守阵（arena）优先于抓包（pcap），再次是实时对手消息。"""
     if not isinstance(pvp, dict):
         pvp = {}
     arena_ref = pvp.get("arena")
@@ -2749,7 +2891,17 @@ def _resolve_opponent(sim, pvp):
         if opponent is None:
             raise NotFound("抓包中没有该对手：%s" % uid)
         return opponent
-    raise WebDataError("PVP 敌方需要抓包或排行榜守阵来源（right.pvp.pcap 或 right.pvp.arena）")
+    message = pvp.get("message")
+    if message is not None:
+        # 实时对手（#/live）的 `message`：{uid, name, cf, cl}，前端「载入试用模拟器敌方」直接塞进来
+        from .opponents import opponent_from_message
+
+        try:
+            return opponent_from_message(message)
+        except ValueError as exc:
+            raise WebDataError(str(exc))
+    raise WebDataError("PVP 敌方需要抓包、排行榜守阵或实时对手消息来源"
+                       "（right.pvp.pcap / right.pvp.arena / right.pvp.message）")
 
 
 def _formation_names(src, formation):
@@ -3744,6 +3896,13 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False):
         if path == "/api/arena/stats":
             return _arena_stats(need_sim(), _first(flat, "task"), _first(flat, "group"),
                                 _first(flat, "file"))
+        # 实时对手（#/live）：采集只读内存，不需要 SimContext；详情/配置才按需用官方资源
+        if path == "/api/live/state":
+            return _live_state(sim)
+        if path == "/api/live/detail":
+            return _live_detail(sim, _first(flat, "key"))
+        if path == "/api/live/config":
+            return _live_config(sim, _first(flat, "key"))
         if path == "/api/sim-battle":
             return _sim_battle(sim, root, param(query, "run"), param(query, "i"))
         if path == "/api/sim-runs":
@@ -3771,6 +3930,10 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False):
             return _roster_jobs_start(need_sim(), body, headers)
         if path == "/api/avatar/sync/start":
             return _avatar_job_start(sim, body, headers)
+        if path == "/api/live/start":
+            return _live_start(sim, body, headers)
+        if path == "/api/live/stop":
+            return _live_stop(sim, body, headers)
         if path == "/api/simulate":
             return _simulate(need_sim(), root, body)
         if path == "/api/lineups":

@@ -86,6 +86,12 @@ export const api = {
   // 守阵精灵出场统计：task = 7 个任务之一或 all；group = base（按本体）/ race（按记录 raceId）
   arenaStats: (task, group, file) => getJSON("/api/arena/stats" + query(Object.assign({ task, group },
     file ? { file } : {}))),
+  // 实时对手（#/live）：只读采集游戏下行的对手阵容消息；开始/停止监听、单条详情与逐只配置
+  liveState: () => getJSON("/api/live/state"),
+  liveStart: (body) => postJSON("/api/live/start", body || {}),
+  liveStop: (body) => postJSON("/api/live/stop", body || {}),
+  liveDetail: (key) => getJSON("/api/live/detail?key=" + q(key)),
+  liveConfig: (key) => getJSON("/api/live/config?key=" + q(key)),
   opponents: (pcap, port) => getJSON("/api/opponents?pcap=" + q(pcap) + (port ? "&port=" + q(port) : "")),
   simBattle: (run, i) => getJSON("/api/sim-battle?run=" + q(run) + "&i=" + q(i)),
   simRuns: () => getJSON("/api/sim-runs"),
