@@ -228,7 +228,12 @@ def test_received_attack_duration_counts_an_injected_dodge():
     assert not engine.statuses.has(target.uid, "免疫")
 
 
-def test_shared_received_hit_pool_counts_each_segment_and_expires_for_all_holders():
+def test_shared_received_hit_pool_counts_once_per_action_and_expires_for_all_holders():
+    """全阵共享「受击次数」池按出手 × 目标扣（第十七轮定案 A）：3 段同一目标只扣 1 次。
+
+    旧口径（每段扣 1 次）下第 3 段就不再免疫、池已耗尽；回退口径见
+    `tests/sim/test_status_hit_tick.py::test_per_segment_rule_restores_the_old_caliber`。
+    """
     engine = make_engine([make_unit(0, 1, 0), make_unit(1, 2, 0), make_unit(1, 3, 1)])
     grant_shared(engine, ["1:2", "1:3"], 2, duration={"unit": "受击", "left": 1})
     assert all(engine.statuses.has(uid, "免疫") for uid in ("1:2", "1:3"))
@@ -240,7 +245,11 @@ def test_shared_received_hit_pool_counts_each_segment_and_expires_for_all_holder
     direct_attack(engine, "1:2", judgments=[{"critical": False, "block": False},
                                            {"critical": False, "block": False},
                                            {"critical": False, "block": False}])
-    assert hits == [True, True, False]
+    assert hits == [True, True, True]
+    assert all(engine.statuses.has(uid, "免疫") for uid in ("1:2", "1:3"))
+    assert list(shared_pool_values(engine).values()) == [1]
+
+    direct_attack(engine, "1:2")
     assert not engine.statuses.has("1:2", "免疫")
     assert not engine.statuses.has("1:3", "免疫")
     assert shared_pool_values(engine) == {}

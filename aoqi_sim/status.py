@@ -241,10 +241,13 @@ class StatusBook(object):
             self._by_unit[uid].remove(status)
         return found
 
-    def tick(self, uid, unit):
+    def tick(self, uid, unit, only=None):
+        """按持续单位递减一次；only 不为 None 时只递减这些状态实例（按 id 判，第十七轮）。"""
         expired = []
         for s in list(self._by_unit.get(uid, ())):
             if s.shared_key is not None or s.duration is None or s.duration["unit"] != unit:
+                continue
+            if only is not None and id(s) not in only:
                 continue
             s.duration["left"] -= 1
             if s.duration["left"] <= 0:

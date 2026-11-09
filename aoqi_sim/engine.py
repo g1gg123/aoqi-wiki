@@ -216,6 +216,8 @@ class Engine(object):
         self.immune_observer = None               # 重放只比较免疫标记；不注入免疫结果
         self.execute_target_stack = []            # 每层出手实际受击的唯一目标
         self.execute_preserve_status_stack = []   # 每层出手中被绕过或被免疫优先挡下的防御状态
+        # 每层出手里「各目标最后一段受击事件」与「受击钩子里被打死的目标」（第十七轮：受击按出手×目标扣）
+        self.execute_hit_record_stack = []
         self.shared_status_sequence = 0            # 同来源每次发放全阵共享状态的序号
         self.shared_status_pools = {}              # (来源, 序号) → 状态名、剩余次数、持有者
         self.crit_threshold_units = set()
@@ -824,11 +826,16 @@ class Engine(object):
                 self._emit({"type": "状态结束", "unit": uid, "name": pool["name"],
                             "source": pool["source"]})
 
-    def _consume_shared_statuses(self, uid, unit, preserve=()):
-        """按共享状态自身的持续单位消耗次数池。"""
+    def _consume_shared_statuses(self, uid, unit, preserve=(), only_pools=None):
+        """按共享状态自身的持续单位消耗次数池。
+
+        only_pools：只扣这些 key 的池（出手末按出手扣时传「最后一段受击结算完时的池集合」，
+        出手之后新建立的池不会被凭空扣一次）。
+        """
         preserve = set(preserve)
         keys = {status.shared_key for status in self.statuses.all(uid)
                 if status.shared_key is not None and status.name not in preserve
+                and (only_pools is None or status.shared_key in only_pools)
                 and ((unit == "受击" and (status.duration is None
                                          or status.duration["unit"] == "受击"))
                      or (unit == "受到攻击" and status.duration is not None
@@ -846,10 +853,72 @@ class Engine(object):
                 self._remove_shared_pool(key)
         return consumed
 
-    def _finish_received_attack(self, uid, preserve=()):
-        """一次出手的所有段结算后，按目标消耗「受到攻击」共享次数并递减时长。"""
+    def _finish_received_attack(self, uid, preserve=(), hook_dead=False, status_ids=None, pool_keys=None):
+        """一次出手的所有段结算后，按目标消耗「受击」「受到攻击」类次数并递减时长。
+
+        第十七轮（2026-11-09）改口径：「持续N次受击」的消耗单位由「每段」改为「每次出手 × 每个目标」——
+        同一出手对同一目标多段只消耗 1 次（依据 L3-2a / l3nr-a1 / l3nr-c2，见
+        `docs/research/2026-11-09-第十七轮-引擎机制-实现说明.md`）；与「持续N次攻击」= 按出手、
+        以及 `_on_hit_vigour` 的「受击按出手计」保持一致。规则项 `hit_tick="per_segment"` 可一键回到旧口径。
+
+        hook_dead：该目标的最后一段在「受击」钩子里被打死（旧代码在 `strike` 里早退、不递减「受击」）。
+        旧口径下被伤害打死的目标照常递减（`strike` 在 `_apply_damage` 之后才递减），所以这里只在
+        「钩子内死亡」这一格保持不递减，其余（含本段被打死、闪避）照常递减。
+
+        status_ids / pool_keys：该目标**最后一段受击结算完**时的「受击类状态实例 id 集合」与「共享池 key 集合」
+        （见 `_note_hit_baseline`）。出手之后（「出手后」「出手结算后」钩子）才挂上的「持续N次受击」不在其中 ⇒
+        不会在本次出手末被凭空消耗一次（旧代码的按段递减同样碰不到它们）。None = 不做过滤。
+
+        返回本次「受击」共享池的消耗记录（`per_segment` 口径或钩子内死亡时为 None）。
+        """
+        consumed = None
+        if self.rules["hit_tick"] == "per_action" and not hook_dead:
+            self._tick(uid, "受击", preserve=preserve, only=status_ids)
+            consumed = self._consume_shared_statuses(uid, "受击", preserve=preserve, only_pools=pool_keys)
         self._consume_shared_statuses(uid, "受到攻击", preserve=preserve)
         self._tick(uid, "受到攻击", preserve=preserve)
+        return consumed
+
+    def _note_hit_baseline(self, uid):
+        """记下该目标「本段受击结算完」时的受击类状态实例与共享池，供出手末的按出手扣使用。"""
+        if not self.execute_hit_record_stack:
+            return
+        frame = self.execute_hit_record_stack[-1]
+        frame["status_ids"][uid] = {id(status) for status in self.statuses.all(uid)}
+        frame["pool_keys"][uid] = set(self.shared_status_pools)
+
+    def _hit_tick_per_action(self):
+        """「受击」是否按出手×目标扣：规则项为 per_action，且当前在出手帧内（出手外的单次 strike 自成一次出手）。"""
+        return self.rules["hit_tick"] == "per_action" and bool(self.execute_target_stack)
+
+    def _note_hit_segment(self, uid, event, consumed):
+        """登记一次受击段：按出手扣时把消耗留到出手末回填，按段扣时直接写进本段事件。
+
+        `shared_pool` 只在**该目标本次出手最后一段**的事件上回填（旧口径是每段各写一次剩余次数）。
+        """
+        if event is None:
+            return
+        if consumed is not None:
+            event["shared_pool"] = consumed
+            return
+        if self.execute_hit_record_stack:
+            self.execute_hit_record_stack[-1]["events"][uid] = event
+
+    def _note_hit_hook_death(self, uid):
+        """标记该目标的受击段在「受击」钩子里就死了（旧代码这一段不递减「受击」）。"""
+        if self.execute_hit_record_stack:
+            self.execute_hit_record_stack[-1]["hook_dead"].add(uid)
+
+    def _consume_hit_segment(self, uid, preserve=()):
+        """一个受击段的「受击」类次数消耗。
+
+        出手帧内且规则为 per_action 时不在这里扣（留给出手末的 `_finish_received_attack`，返回 None）；
+        其余情况（规则 per_segment，或出手外的单次 `strike`／插件直接调用）当场按段扣并返回消耗记录。
+        """
+        if self._hit_tick_per_action():
+            return None
+        self._tick(uid, "受击", preserve=preserve)
+        return self._consume_shared_statuses(uid, "受击", preserve=preserve)
 
     def _mark_attacked(self, uid):
         """标记该单位受到过一次直接攻击（含被闪避、被免疫的段）；只记第一次。
@@ -885,8 +954,9 @@ class Engine(object):
             if (status.params or {}).get(REMOVE_ON_UNBLOCKED_HIT):
                 self.remove_status(uid, status.name, "受击后未格挡未免疫")
 
-    def _tick(self, uid, unit, preserve=()):
+    def _tick(self, uid, unit, preserve=(), only=None):
         # 被[终湮灵力]绕过或被[免疫]优先挡下的效果不消耗受击次数；其余状态照常递减。
+        # only：只递减这些状态实例（出手末按出手扣时传「最后一段受击结算完时」的实例 id 集合）。
         suspended = []
         for name in preserve:
             status = self.statuses.get(uid, name)
@@ -894,7 +964,7 @@ class Engine(object):
                 suspended.append((status, status.duration))
                 status.duration = None
         try:
-            expired = self.statuses.tick(uid, unit)
+            expired = self.statuses.tick(uid, unit, only=only)
         finally:
             for status, duration in suspended:
                 status.duration = duration
@@ -1457,17 +1527,27 @@ class Engine(object):
         morph_revert = morph is not None and morph.params.get("revert") == "出手"
         hit_targets = set()
         preserved_statuses = {}
+        hit_record = {"events": {}, "hook_dead": set(), "status_ids": {}, "pool_keys": {}}
         self.execute_target_stack.append(hit_targets)
         self.execute_preserve_status_stack.append(preserved_statuses)
+        self.execute_hit_record_stack.append(hit_record)
         with self._giver_scope(u.uid):
             try:
                 return self._execute(u, kind, skill, targets, judgments, applied, from_queue, extra, target_count)
             finally:
                 self.execute_target_stack.pop()
                 self.execute_preserve_status_stack.pop()
+                self.execute_hit_record_stack.pop()
                 try:
                     for target_uid in sorted(hit_targets):
-                        self._finish_received_attack(target_uid, preserved_statuses.get(target_uid, ()))
+                        consumed = self._finish_received_attack(
+                            target_uid, preserved_statuses.get(target_uid, ()),
+                            hook_dead=target_uid in hit_record["hook_dead"],
+                            status_ids=hit_record["status_ids"].get(target_uid),
+                            pool_keys=hit_record["pool_keys"].get(target_uid))
+                        event = hit_record["events"].get(target_uid)
+                        if event is not None and consumed is not None:
+                            event["shared_pool"] = consumed
                 finally:
                     self.acting_extra = prev
                     self.current_vigour_before = prev_vigour_before
@@ -2601,10 +2681,9 @@ class Engine(object):
             hp_before = t.hp
             preserve = (("免疫", "免伤") if power else
                         (("免伤",) if dodge_immune and not damage_nullified else ()))
-            self._tick(target_uid, "受击", preserve=preserve)
-            shared_consumed = self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
-            if dodge_event is not None:
-                dodge_event["shared_pool"] = shared_consumed
+            shared_consumed = self._consume_hit_segment(target_uid, preserve)
+            self._note_hit_baseline(target_uid)
+            self._note_hit_segment(target_uid, dodge_event, shared_consumed)
             self._remove_unblocked_hit_statuses(target_uid, event_hit)
             self.fire("受击后", actor=a, target=t, event_damage=0, event_hit=event_hit,
                       event_hp_loss=max(0, hp_before - t.hp))
@@ -2798,6 +2877,9 @@ class Engine(object):
         # 设计 3.2：先钩子「受击」，再扣灵盾、扣生命，然后立即结算死亡
         self.fire("受击", actor=a, target=t, event_hit=event_hit)
         if not t.alive:                          # 受击钩子里已经死了：不再扣血、不再结算死亡
+            # 旧口径下这一段不递减「受击」（早退发生在递减之前）；按出手扣时在出手末显式跳过该目标，
+            # 避免把旧代码不会发生的一次消耗凭空加上（被伤害打死的目标旧代码照常递减，不受这条影响）。
+            self._note_hit_hook_death(target_uid)
             return value
         dealt = value if applied_value is None else applied_value
         if self.statuses.has(target_uid, "噬神灵界"):
@@ -2845,10 +2927,9 @@ class Engine(object):
         })
         preserve = (("免疫", "免伤") if power else
                     (("免伤",) if event_hit["immune"] and not damage_nullified else ()))
-        self._tick(target_uid, "受击", preserve=preserve)
-        shared_consumed = self._consume_shared_statuses(target_uid, "受击", preserve=preserve)
-        if damage_event is not None:
-            damage_event["shared_pool"] = shared_consumed
+        shared_consumed = self._consume_hit_segment(target_uid, preserve)
+        self._note_hit_baseline(target_uid)
+        self._note_hit_segment(target_uid, damage_event, shared_consumed)
         self._remove_unblocked_hit_statuses(target_uid, event_hit)
         self.fire("受击后", actor=a, target=t, event_damage=dealt, event_hit=event_hit,
                   event_hp_loss=max(0, hp_before - t.hp),
