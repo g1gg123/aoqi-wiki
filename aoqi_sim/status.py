@@ -80,10 +80,17 @@ def is_no_action_status(status):
 # 各自计时（希里欧斯 trial-21）。
 VALUE_KEYED = frozenset(("伤害提升", "受伤降低", "受伤提升", "伤害降低", "暴伤提升",
                          "固伤提升", "全伤提升", "固伤降低", "闪避率提升", "暴击蓄力"))
+# 每次获得各存一份、各自计时、按份消耗的状态（不叠层、也不取长）。存法与 VALUE_KEYED 的**限时**条目完全一致
+# （`add` 里各存一份 + `tick` 各自递减），区别只在消耗单位是「受击」「受到攻击」这类事件：一次事件只吃掉一份。
+# [免伤]：真实口径是「两份同源 = 两份独立、按份消耗」（L3-叠加 Q1a，A−，2026-10-30）：l3fin-s1-1/3 开组里
+# 7213 给 7238 的两份[免伤]各自挡下一次受击（战报 rec9、rec11 都是 0 伤害），关组 l3ss-s1-off-1 一份只挡一个
+# 受击。合并成一份（次数相加 + 持续时间取长）会让第二次受击掉血，是本轮改掉的唯一与真实不符处。
+PIECE_WISE = frozenset(("免伤",))
 
 
 class StatusBook(object):
-    """全部单位的状态表。同名状态每个单位只有一份；VALUE_KEYED 中的状态按「名称 + 数值 + 来源」各一份。"""
+    """全部单位的状态表。同名状态每个单位只有一份；VALUE_KEYED 中的状态按「名称 + 数值 + 来源」各一份，
+    PIECE_WISE 中的状态每次获得各一份。"""
 
     def __init__(self):
         self._by_unit = {}
@@ -151,6 +158,10 @@ class StatusBook(object):
             # 每份各存一份：每份保留自己的 hp_rate/base_hp（「恢复值 = 效果来源精灵基础生命值上限的指定比例」），
             # 死亡时按规则 revive_pick 取一份结算并消耗那一份（规格 T15）。合并成一份会变成
             # 「最后一次获得的参数说了算」——7545 同场先 100% 后 50%，复生数值从 3,565,869 变 1,782,934。
+            old = None
+        elif status.name in PIECE_WISE:
+            # 每次获得各存一份、各自计时、按份消耗（与 VALUE_KEYED 的限时条目同一存法）：[免伤] 两份同源时
+            # 是两份独立、各挡一次受击（L3-叠加 Q1a，A−）。合并成一份会让第二次受击掉血。
             old = None
         elif status.name in ("生命补给", "气势补给", "天权圣令") or status.name.endswith("·计时"):
             # 每次获得各存一份，各自计时（生命补给等在下一个大回合开始时逐份结算后移除）；
@@ -244,11 +255,18 @@ class StatusBook(object):
     def tick(self, uid, unit, only=None):
         """按持续单位递减一次；only 不为 None 时只递减这些状态实例（按 id 判，第十七轮）。"""
         expired = []
+        eaten = set()
         for s in list(self._by_unit.get(uid, ())):
             if s.shared_key is not None or s.duration is None or s.duration["unit"] != unit:
                 continue
             if only is not None and id(s) not in only:
                 continue
+            if s.name in PIECE_WISE:
+                # 按份消耗：一次「受击」/「受到攻击」只吃掉一份（先获得的先用），其余份留到下次事件。
+                # 每份仍保留自己的剩余次数（各自计时），不合并成 max。
+                if s.name in eaten:
+                    continue
+                eaten.add(s.name)
             s.duration["left"] -= 1
             if s.duration["left"] <= 0:
                 self._by_unit[uid].remove(s)

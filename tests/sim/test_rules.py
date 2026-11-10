@@ -44,6 +44,25 @@ def test_rule_status_records_new_core_order_and_stacking_evidence():
     assert RULE_STATUS["同源增减伤叠加"].startswith("部分验证")
 
 
+def test_rule_status_records_mianshang_piecewise():
+    """[免伤] 按份建模的**文本锁**（第十九轮 2026-11-10 实现；t12 勘误 2026-11-10 补）。
+
+    来历：独立验证的 M8 变体（把 `RULE_STATUS["状态叠加"]`、`["免伤"]` 改回旧句）当时**没有任何用例变红**
+    ⇒ 这两条文本没人守护（`docs/research/2026-11-10-第十九轮-独立验证.md` §6 M8、§15 第 2 条附近）。
+    断言选点：旧句「引擎现状合并取长是唯一与真实不符处，待改」本身也含「按份」，所以只查「按份」抓不住回退，
+    必须同时查已实现措辞与 `PIECE_WISE` 这个与实现挂钩的锚点。
+    """
+    stacking = RULE_STATUS["状态叠加"]
+    assert "按份" in stacking                          # 真实口径：同源[免伤]两份独立、按份消耗
+    assert "PIECE_WISE" in stacking                    # 已实现（不再是「待改」）
+    assert "叠层" in stacking and "持续时间取长" in stacking   # 其他同名状态的通用口径仍然保留
+
+    mianshang = RULE_STATUS["免伤"]
+    assert "待改" not in mianshang                      # 旧句「引擎现状合并取长是唯一与真实不符处，待改」
+    assert "每次获得各存一份" in mianshang               # 已改的表述
+    assert "第十九轮已改" in mianshang
+
+
 def test_side_order_and_first_side():
     units = [U("0:1", 4, 300), U("0:2", 0, 100), U("0:3", 2, 200)]
     assert side_order(units, "slot") == ["0:2", "0:3", "0:1"]

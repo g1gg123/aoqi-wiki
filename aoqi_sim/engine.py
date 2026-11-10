@@ -957,10 +957,11 @@ class Engine(object):
     def _tick(self, uid, unit, preserve=(), only=None):
         # 被[终湮灵力]绕过或被[免疫]优先挡下的效果不消耗受击次数；其余状态照常递减。
         # only：只递减这些状态实例（出手末按出手扣时传「最后一段受击结算完时」的实例 id 集合）。
+        # preserve 按名字逐份挂起：按份建模的同名状态（第十九轮起 [免伤] 每次获得各存一份）在被挡下的那次
+        # 受击里必须每一份都保住，只挂起首份会让第二份照常被 tick 吃掉。单份状态与旧写法逐位相同。
         suspended = []
         for name in preserve:
-            status = self.statuses.get(uid, name)
-            if status is not None:
+            for status in self.statuses.get_all(uid, name):
                 suspended.append((status, status.duration))
                 status.duration = None
         try:
