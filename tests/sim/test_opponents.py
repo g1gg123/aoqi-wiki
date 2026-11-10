@@ -133,8 +133,13 @@ def test_from_report_cli_uses_opponent_json_addpi_and_reports_warning(tmp_path, 
     monkeypatch.setattr(app, "load_sources", lambda _files, provenance=None: src_stub())
     monkeypatch.setattr(app, "load_dir", lambda _path: {})
     monkeypatch.setattr(app, "load_handlers", lambda: {})
+    # 显式给空背包：否则 CLI 会读程序目录下使用者真实的 output/roster.json，
+    # 合成战报里的单位 2102 一旦与该背包里的实例撞号，就会拿真实养成编码去算面板而报错。
+    roster_path = tmp_path / "roster.json"
+    roster_path.write_text(json.dumps({"pets": []}), encoding="utf-8")
     out = tmp_path / "input.json"
     assert app.main(["from-report", "--inspection", str(inspection), "--opponent-json", str(opponent_path),
+                     "--roster", str(roster_path),
                      "--out", str(out), "--cache", str(tmp_path / "synthetic-cache")]) == 0
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["units"][1]["panel"] is not None

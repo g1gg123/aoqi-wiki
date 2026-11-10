@@ -18,11 +18,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate", "battleconfig")
 
 
-def run(downloader, out_dir, overrides_path, log=print, offline_cache=False):
+def run(downloader, out_dir, overrides_path, log=print, offline_cache=False, start=None):
     try:
         if offline_cache:
             # 离线：只读本地缓存，不联网取 start.xml（回归与验收用）
-            res = offline_fetch(downloader.cache_dir, log=log, keys=KEYS)
+            res = offline_fetch(downloader.cache_dir, log=log, keys=KEYS, start=start)
         else:
             res = fetch_all(downloader, log=log, keys=KEYS)
     except (FetchError, ResourceError) as e:
@@ -156,12 +156,14 @@ def main(argv=None):
     p.add_argument("--cache", default="cache", help="缓存目录")
     p.add_argument("--offline-cache", action="store_true",
                    help="只读本地缓存读官方资源（不联网取 start.xml）；离线回归与验收用")
+    p.add_argument("--start",
+                   help="离线模式显式指定 start.xml（缓存里有多份且内容不同时才需要）")
     p.add_argument("--overrides", default=os.path.join(HERE, "overrides.json"),
                    help="手动名称修正表（默认为程序目录下的 overrides.json）")
     a = p.parse_args(argv)
     try:
         return run(Downloader(a.cache, delay=a.delay, refresh=a.refresh), a.out, a.overrides,
-                   offline_cache=a.offline_cache)
+                   offline_cache=a.offline_cache, start=a.start)
     except Exception as e:  # 兜底：资源结构变化等意外情况，给出可读提示而不是堆栈
         print("内部错误：%s: %s（可尝试加 --refresh 重新下载；如仍失败，说明资源结构可能已变化）"
               % (type(e).__name__, e))

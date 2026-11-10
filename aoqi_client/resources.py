@@ -199,8 +199,18 @@ def offline_fetch(cache_dir, keys=None, log=print, start=None, versions=None, pr
         if len(found) == 1:
             start = found[0]
         elif len(found) > 1:
-            raise ResourceError("缓存里有多个 start.xml：%s；请用 start 显式指定"
-                                % "、".join(os.path.basename(x) for x in found))
+            # 缓存会随着每次联网刷新积累多份 start.xml（文件名是毫秒时间戳）。内容完全一致
+            # 时不存在版本歧义，直接采用其中一份；内容不同才是真的多版本，要求显式指定。
+            unique = {}
+            for candidate in found:
+                unique.setdefault(_read(candidate), candidate)
+            if len(unique) == 1:
+                start = next(iter(unique.values()))
+                log("离线资源：缓存里有 %d 份内容相同的 start.xml，采用 %s"
+                    % (len(found), os.path.basename(start)))
+            else:
+                raise ResourceError("缓存里有多个 start.xml：%s；请用 start 显式指定"
+                                    % "、".join(os.path.basename(x) for x in found))
     if start is not None:
         if isinstance(start, bytes):
             text = start.decode("utf-8", "replace")

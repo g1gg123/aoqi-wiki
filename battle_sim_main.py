@@ -222,9 +222,12 @@ def compare_text(report, inp):
 
 
 def _fetch_sources(a):
-    """读官方资源：默认走 fetch_all（会联网取 start.xml）；--offline-cache 时只读本地缓存。"""
+    """读官方资源：默认走 fetch_all（会联网取 start.xml）；--offline-cache 时只读本地缓存。
+
+    `--start` 只在离线模式下生效：缓存里有多份 start.xml 且内容不同时，用它显式指定要用的那份。
+    """
     if getattr(a, "offline_cache", False):
-        return offline_fetch(a.cache, keys=KEYS)
+        return offline_fetch(a.cache, keys=KEYS, start=getattr(a, "start", None))
     return fetch_all(Downloader(a.cache), keys=KEYS)
 
 
@@ -717,6 +720,8 @@ def main(argv=None):
     r.add_argument("--cache", default=str(HERE / "cache"))
     r.add_argument("--offline-cache", action="store_true",
                    help="只读本地缓存读官方资源（不联网取 start.xml）；离线回归用")
+    r.add_argument("--start",
+                   help="离线模式显式指定 start.xml（缓存里有多份且内容不同时才需要）")
     r.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
     c = sub.add_parser("from-code", help="从阵型代码 + 背包 + 敌方阵容生成战斗输入")
     c.add_argument("--code", required=True)
@@ -728,6 +733,8 @@ def main(argv=None):
     c.add_argument("--cache", default=str(HERE / "cache"))
     c.add_argument("--offline-cache", action="store_true",
                    help="只读本地缓存读官方资源（不联网取 start.xml）；离线回归用")
+    c.add_argument("--start",
+                   help="离线模式显式指定 start.xml（缓存里有多份且内容不同时才需要）")
     c.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
     for parser in (r, c):
         parser.add_argument("--preset", help="预设 ID 或以 .json 结尾的预设文件路径")

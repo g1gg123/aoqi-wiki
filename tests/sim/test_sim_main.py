@@ -51,6 +51,27 @@ def test_from_report_scene_preset(tmp_path, monkeypatch, capsys):
     assert "警告：原有警告" in output and "待验证" in output
 
 
+def test_offline_start_option_is_passed_to_resource_loader(tmp_path, monkeypatch):
+    """缓存里有多份内容不同的 start.xml 时，--start 显式指定要能传到离线读取。"""
+    import types
+    seen = {}
+    monkeypatch.setattr(app, "offline_fetch",
+                        lambda cache, keys=None, start=None: seen.update(cache=cache, start=start) or object())
+    start = str(tmp_path / "play" / "start~1.xml")
+    app._fetch_sources(types.SimpleNamespace(offline_cache=True, cache=str(tmp_path / "cache"), start=start))
+    assert seen == {"cache": str(tmp_path / "cache"), "start": start}
+
+
+def test_from_report_cli_accepts_start_option(tmp_path, monkeypatch):
+    captured = {}
+    monkeypatch.setattr(app, "Downloader", lambda _cache: object())
+    monkeypatch.setattr(app, "cmd_from_report", lambda args, _downloader: captured.update(vars(args)) or 0)
+    start = str(tmp_path / "start.xml")
+    assert app.main(["from-report", "--inspection", str(tmp_path / "inspection.json"),
+                     "--out", str(tmp_path / "input.json"), "--offline-cache", "--start", start]) == 0
+    assert captured["start"] == start and captured["offline_cache"] is True
+
+
 def test_from_report_accepts_repeated_element_skill_arguments(tmp_path, monkeypatch):
     captured = {}
     monkeypatch.setattr(app, "Downloader", lambda _cache: object())

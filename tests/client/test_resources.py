@@ -208,6 +208,31 @@ _FORM_MANIFEST = (b'<?xml version="1.0"?><version><f n="library/interfaces" v="1
                   b'<f n="multipleformpet/multipleformpetservice" v="96"/></version>')
 
 
+def test_offline_multiple_identical_starts_are_adopted(tmp_path):
+    """缓存里积累多份内容相同的 start.xml（同一版本）时直接用，不因份数报错。"""
+    from aoqi_client.resources import offline_fetch
+    start = START.replace("20260930468207480", "77").encode("utf-8")
+    cache = _offline_cache(tmp_path, MANIFEST_XML.encode("utf-8"), {
+        "start~1.xml": start, "start~2.xml": start,
+        "library/interfaces~11.swf": b"I"})
+    logs = []
+    res = offline_fetch(cache, keys=("interfaces",), log=logs.append)
+    assert res.files == {"interfaces": b"I"}
+    assert any("内容相同" in line for line in logs)
+
+
+def test_offline_multiple_conflicting_starts_still_error(tmp_path):
+    """内容不同就是版本歧义，仍要求显式指定 start，不按文件名猜。"""
+    from aoqi_client.resources import offline_fetch
+    first = START.replace("20260930468207480", "77").encode("utf-8")
+    second = START.replace("20260930468207480", "78").encode("utf-8")
+    cache = _offline_cache(tmp_path, MANIFEST_XML.encode("utf-8"), {
+        "start~1.xml": first, "start~2.xml": second,
+        "library/interfaces~11.swf": b"I"})
+    with pytest.raises(ResourceError, match="多个 start"):
+        offline_fetch(cache, keys=("interfaces",), log=lambda s: None)
+
+
 def test_offline_optional_resource_missing_is_skipped(tmp_path):
     """旧离线缓存没有形态表 SWF：跳过并记来源清单，不让整个入口失败。"""
     from aoqi_client.resources import offline_fetch

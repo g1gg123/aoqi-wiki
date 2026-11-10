@@ -133,11 +133,22 @@ def test_main_catches_unexpected_errors(monkeypatch, capsys):
     assert "内部错误" in out and "Traceback" not in out
 
 
+def test_cli_passes_start_option_to_run(monkeypatch):
+    """缓存里有多份内容不同的 start.xml 时，--start 要能传到离线读取。"""
+    seen = {}
+    monkeypatch.setattr(app, "run",
+                        lambda d, out, ov, log=print, offline_cache=False, start=None:
+                        seen.update(offline=offline_cache, start=start) or 0)
+    assert app.main(["--offline-cache", "--start", "start~1.xml"]) == 0
+    assert seen == {"offline": True, "start": "start~1.xml"}
+
+
 def test_default_overrides_relative_to_script(monkeypatch):
     # 审查 Important #3：从其他目录运行时也能找到修正表
     seen = {}
     monkeypatch.setattr(app, "run",
-                        lambda d, out, ov, log=print, offline_cache=False: seen.setdefault("ov", ov) and 0)
+                        lambda d, out, ov, log=print, offline_cache=False, start=None:
+                        seen.setdefault("ov", ov) and 0)
     monkeypatch.chdir(os.path.dirname(FIX))
     app.main([])
     assert seen["ov"] == os.path.join(os.path.dirname(os.path.abspath(app.__file__)), "overrides.json")
