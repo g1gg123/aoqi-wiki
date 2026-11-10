@@ -79,3 +79,92 @@ def test_single_segment_charges_the_same_total_but_has_a_steeper_threshold():
 
     assert single.counter("1:2", "格挡之力") == 800          # 900 > 800：不扣、也不格挡
     assert three.counter("1:2", "格挡之力") == 200           # 800 − 300 − 300，第三段 200 < 300
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-09 第十八轮 T2：三条**边界**锁（原来三条是「典型形态」，这三条钉住退化与余量）
+# ---------------------------------------------------------------------------
+
+
+def test_immune_exchange_insufficient_points_falls_back_to_block():
+    """**边界①：兑换点数不足** —— 每段 450% 时兑换要 900 点、格挡只要 450 点，800 点时只能格挡。
+
+    2 段/1 目标合计 900% ⇒ 每段 450%。800 点格挡之力：
+    - [免疫之力] 兑换门槛 900 > 800 ⇒ **不兑换**（没有「效果 免疫之力」事件、没有[免疫]状态）；
+    - 退化成格挡：第 1 段 800 ≥ 450 扣 450；第 2 段 350 < 450 扣不动。
+    ⇒ 余额 350。**「按名义总倍率」档**（兑换 1800、格挡门槛 900）下两段都够不着，余额会是 800
+    且不产生任何「计数 格挡之力」事件 ⇒ 本用例的双向断言都会红。
+    """
+    engine = make_engine(block_power=800, immune_power=True)
+
+    attack(engine, multiplier=4.5, split_total=9.0, segments=2)
+
+    exchanges = [e for e in engine.log if e.get("type") == "效果" and e.get("effect") == "免疫之力"]
+    assert exchanges == []                                    # 900 > 800：兑换不成立
+    assert not engine.statuses.has("1:2", "免疫")
+    spent = [e for e in engine.log if e.get("type") == "计数" and e.get("name") == "格挡之力"
+             and e.get("source") == "格挡"]
+    assert len(spent) == 1                                    # 只有一段扣得动
+    assert engine.counter("1:2", "格挡之力") == 350           # 800 − 450
+
+
+def test_immune_exchange_is_a_knife_edge_at_the_threshold():
+    """**边界①的刀口**：899 点差 1 点不兑换、900 点整点兑换（门槛是 `≥` 不是 `>`）。
+
+    「差 1 点」那一侧同时钉住回退方向：没兑换时仍按每段 450 点走格挡扣点（899 − 450 = 449）。
+    """
+    short = make_engine(block_power=899, immune_power=True)
+    attack(short, multiplier=4.5, split_total=9.0, segments=2)
+    assert not [e for e in short.log if e.get("effect") == "免疫之力"]
+    assert short.counter("1:2", "格挡之力") == 449            # 899 − round(4.5×100)
+
+    exact = make_engine(block_power=900, immune_power=True)
+    attack(exact, multiplier=4.5, split_total=9.0, segments=2)
+    got = [e for e in exact.log if e.get("effect") == "免疫之力"]
+    assert [e["cost"] for e in got] == [900]                  # round(4.5 × 200)
+    assert exact.counter("1:2", "格挡之力") == 0              # 兑换后不再扣格挡点
+
+
+def test_five_segments_interleave_immune_exchange_and_block_threshold():
+    """**边界②：≥3 段 × 门槛** —— 5 段/1 目标合计 1000% ⇒ 每段 200%，1300 点格挡之力。
+
+    逐段（每段兑换门槛 400、格挡门槛 200）：
+    1. 兑换 400 → 900（兑换成功的段不再扣格挡点）
+    2. 兑换 400 → 500
+    3. 兑换 400 → 100
+    4. 100 < 400 不兑换；格挡门槛 200 > 100 ⇒ 也扣不动
+    5. 同上
+    ⇒ 兑换 **3 次**、余额 **100**。**「按名义总倍率」档**（兑换 2000、格挡门槛 1000）下
+    第 1 段会扣 1000 到 300、之后扣不动 ⇒ 兑换 0 次、余额 300，本用例两条断言都会红。
+    """
+    engine = make_engine(block_power=1300, immune_power=True)
+
+    attack(engine, multiplier=2.0, split_total=10.0, segments=5)
+
+    exchanges = [e for e in engine.log if e.get("type") == "效果" and e.get("effect") == "免疫之力"]
+    assert [e["cost"] for e in exchanges] == [400, 400, 400]   # 只有前三段点位够
+    assert [e["segment"] for e in exchanges] == [1, 2, 3]
+    assert engine.counter("1:2", "格挡之力") == 100
+
+
+def test_single_segment_degenerates_and_cannot_discriminate():
+    """**边界③：单段退化** —— 单段 900% 时「每段倍率」= 「名义总倍率」，两档口径**同值**。
+
+    这条锁的是「退化形态不能当口径判据」这个事实本身：兑换 1800（= round(9×200)）、
+    余额 2000 − 1800 = 200。谁把每段算法换成名义总倍率，本用例都**不会红**（这是有意的），
+    但它钉住退化的行为（1800 而非 100），防止「退化时期望值也跟着漂」。
+    """
+    engine = make_engine(block_power=2000, immune_power=True)
+
+    attack(engine, multiplier=9.0, split_total=9.0, segments=1)
+
+    exchanges = [e for e in engine.log if e.get("type") == "效果" and e.get("effect") == "免疫之力"]
+    assert [e["cost"] for e in exchanges] == [1800]            # 与「名义总倍率」档同值
+    assert engine.counter("1:2", "格挡之力") == 200
+    # 门槛下限 100：9 层[神命启示]时 900 − 900 = 0 → 截到 100（不是 0、也不是负数）
+    floor_engine = make_engine(block_power=1000, immune_power=True)
+    floor_engine.add_status("1:2", Status("神命启示", "测试", tags=("正面",), stacks=20), "测试")
+    attack(floor_engine, multiplier=9.0, split_total=9.0, segments=1)
+    floors = [e for e in floor_engine.log if e.get("effect") == "免疫之力"]
+    assert [e["cost"] for e in floors] == [100]
+

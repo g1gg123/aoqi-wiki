@@ -8,6 +8,16 @@
 旧输入（tools/trial_regress.py 的 CASES）是当时的装配结果，插件与子句翻译的后续改动不会进入它们。
 本脚本按旧输入 scene.formation_affix 还原 --affix、sources.unit_panels 还原 --unit-panel、sources.formation_code.code 还原 --code；旧输入里养成插件（星神:/元魂:/星轮:）与
 重新装配结果的差异视为当时用 --unit-plugin 手工增减，补成同样的参数后再生成一次。
+
+**「手工增减」的判据（2026-11-09 第十八轮 H10 起，顺序写死）**：
+1. 旧输入 `sources.unit_plugins` 自己记下的 `{uid, op, plugin}` 最优先——记了 remove 就照旧删、
+   记了 add 就照旧加（10-05-anmoyan 末炎、10-05-siling 死令的 `星神:诛敌不息` 就在这一条上）；
+2. 否则看该单位是否**重识别**（`reidentified_units`：旧输入 `sources.trial_template` 没有该单位、
+   或模板号与本次装配不同）——是就**两个方向都不猜**，把新装配的养成插件保留（天觉 7573/7580
+   的 `星神:气贯星河`/`星神:神圣守护` 因此不再被当成手工删除；这一条会让这部分输入的读数换代）；
+3. 都不是 ⇒ 仍按「旧输入缺的当手工删、多出的当手工加」补参数（旧行为不变）。
+`regen-report.json` 每场的 `reidentified` 记下第 2 条命中的单位与模板号（旧 → 新）。
+
 场次在 trial_regress_cases.WHITEBOARD_PANELS 里时，白板精英的面板由那里的数值提供（合并进
 旧输入的 unit_panels，同一 uid 的字段以它为准，其他 uid 原样保留），供 tools/whiteboard_panel_probe.py 探测后补齐。
 场次在 trial_regress_cases.TRIAL_PLUGIN_OVERRIDES 里时（试用时手动卸下的养成插件，如冥皇与末炎的
@@ -21,6 +31,8 @@ tools/whiteboard_panel_probe.py 复用 override_args / merge_plugin_args，走�
 并打印「跳过（缺少数据） <名称>」）；不带时行为不变。2026-10-18 重建后仍有场次缺数据，
 见 docs/research/2026-10-18-试用回归重建规格.md。
 `--offline-cache`：只读 `--cache` 指向的本地缓存读官方资源，不联网。
+`--no-refill-template-stargods`：回退到 2026-11-09 之前的口径（重识别单位缺的养成插件仍按
+「试用时手工删过」补成删除参数）——补回前后的 A/B 就靠它，不用改代码。
 """
 import json
 import os
@@ -152,22 +164,102 @@ def _panel_args(old, panel, whiteboard_uid=WHITEBOARD_UID):
     return panel_args(panels)
 
 
-def _plugin_args(old, new):
-    """旧输入相对新装配多出/缺少的养成插件 → --unit-plugin 参数。"""
+def _plugin_args(old, new, refill_template_stargods=True):
+    """旧输入相对新装配多出/缺少的养成插件 → --unit-plugin 参数。
+
+    **旧输入自己记下的手工增减优先**（`sources.unit_plugins`，`{uid, op, plugin}`）：
+    记了 `remove` 就照旧删、记了 `add` 就照旧加——这是「试用时手工改过」的直接证据。
+
+    **重识别单位不再猜手工增减**（2026-11-09 第十八轮 H10）：该单位在旧输入里
+    `sources.trial_template` 没有记录、或模板号与本次装配不同时，视为「当时没识别 / 模板换代」，
+    旧输入缺的模板星神（如天觉 7573/7580 的 `星神:气贯星河`、`星神:神圣守护`）是**装配换代**
+    的结果，不是试用时手工删的 ⇒ 两个方向都不生成参数，差异只进 `regen-report.json` 的
+    `reidentified`。判据见 `reidentified_units`；没有命中这两条的单位行为完全不变。
+
+    `refill_template_stargods=False`（命令行 `--no-refill-template-stargods`）恢复 2026-11-09 之前
+    的口径：重识别单位也按「旧输入缺的当手工删」补成删除参数。回退时读数回到补回前（见交付说明）。
+    """
     args = []
+    recorded = unit_plugin_ops(old)
+    reidentified = reidentified_units(old, new) if refill_template_stargods else {}
     new_units = {u["uid"]: u for u in new.get("units") or []}
     for unit in old.get("units") or []:
         fresh = new_units.get(unit["uid"])
         if fresh is None:
             continue
+        uid = unit["uid"]
         old_ids, new_ids = _ids(unit), _ids(fresh)
         for pid in sorted(old_ids - new_ids):
-            if pid and pid.startswith(PROGRESSION_PREFIXES):
-                args += ["--unit-plugin", "%s=%s" % (unit["uid"], pid)]
+            if not (pid and pid.startswith(PROGRESSION_PREFIXES)):
+                continue
+            if recorded.get((uid, pid)) == "add":
+                args += ["--unit-plugin", "%s=%s" % (uid, pid)]
+            elif uid in reidentified:
+                continue
+            else:
+                args += ["--unit-plugin", "%s=%s" % (uid, pid)]
         for pid in sorted(new_ids - old_ids):
-            if pid and pid.startswith(PROGRESSION_PREFIXES):
-                args += ["--unit-plugin", "%s=-%s" % (unit["uid"], pid)]
+            if not (pid and pid.startswith(PROGRESSION_PREFIXES)):
+                continue
+            if recorded.get((uid, pid)) == "remove":
+                args += ["--unit-plugin", "%s=-%s" % (uid, pid)]
+            elif uid in reidentified:
+                continue
+            else:
+                args += ["--unit-plugin", "%s=-%s" % (uid, pid)]
     return args
+
+
+def unit_plugin_ops(data):
+    """旧输入里记下的手工养成插件操作 → {(uid, 插件ID): "add"|"remove"}（纯函数）。
+
+    `sources.unit_plugins` 是 `--unit-plugin` 应用后的记账；缺这个键（早期输入或没手工改过）
+    时返回空字典。只认带 `uid`/`plugin` 的字典项，`op` 不是 add/remove 的忽略。
+    """
+    out = {}
+    for item in ((data.get("sources") or {}).get("unit_plugins") or []):
+        if not isinstance(item, dict):
+            continue
+        uid, plugin, op = item.get("uid"), item.get("plugin"), item.get("op")
+        if not uid or not plugin or op not in ("add", "remove"):
+            continue
+        out[(uid, plugin)] = op
+    return out
+
+
+def unit_templates(data):
+    """输入里 `sources.trial_template` 的单位 → 模板号（没有该记账时为空字典）。
+
+    `sources.trial_template` 由 `aoqi_sim/inputs.py` 在按养成模板重建单位时写，键是单位 uid，
+    `template` 是当时选中的模板号（2/3/5）。旧输入缺这个键，说明当时该单位没走到模板装配。
+    """
+    out = {}
+    for uid, item in ((data.get("sources") or {}).get("trial_template") or {}).items():
+        if isinstance(item, dict):
+            out[uid] = item.get("template")
+    return out
+
+
+def reidentified_units(old, new):
+    """「旧输入里识别/模板变了」的单位 → {uid: [旧模板号, 新模板号]}（纯函数）。
+
+    判据只用输入自己的记账（不读产品代码、不改产品）：
+      1. 旧输入**没有**该单位的 `sources.trial_template` 记录、新装配有 ⇒ 当时没识别/没定模板；
+      2. 两边都有但模板号不同 ⇒ 模板换代（如天觉模板 5 → 3）。
+    这两种情况下旧输入缺的养成插件属于装配换代，不能当「试用时手工删除」补回去
+    （历史缺口：7573 拿到正确面板却没有 `星神:气贯星河`/`星神:神圣守护`，7580 自 2026-10-21 同样缺）。
+    """
+    old_templates, new_templates = unit_templates(old), unit_templates(new)
+    uid_order = [unit["uid"] for unit in old.get("units") or []]
+    uid_order += [unit["uid"] for unit in new.get("units") or [] if unit["uid"] not in uid_order]
+    changed = {}
+    for uid in uid_order:
+        before, after = old_templates.get(uid), new_templates.get(uid)
+        if after is None:
+            continue
+        if before is None or before != after:
+            changed[uid] = [before, after]
+    return changed
 
 
 def _affix(old):
@@ -213,6 +305,8 @@ def main():
         resource_args += ["--cache", argv[argv.index("--cache") + 1]]
     # --skip-missing：旧输入或检查结果不存在的场次跳过（重建后仍有没恢复的场次）
     skip_missing = "--skip-missing" in argv
+    # --no-refill-template-stargods：回退到 2026-11-09 之前的「插件补回」口径（重识别单位也按手工删处理）
+    refill = "--no-refill-template-stargods" not in argv
     os.makedirs(out_root, exist_ok=True)
     report = {}
     for name, inp, insp, n in cases:
@@ -232,7 +326,7 @@ def main():
             # 覆盖表（试用时手动卸下的养成插件）放进第一次装配：不带它的话，_plugin_args 会把
             # 旧输入多出的那个插件当成「当时手工加上」，第二次装配又补回来。
             new = _generate(code, insp, n, out, base_args + overrides)
-            plugin_args = _plugin_args(old, new)
+            plugin_args = _plugin_args(old, new, refill_template_stargods=refill)
             merged, notes = merge_plugin_args(overrides, plugin_args)
             for note in notes:
                 print("提示", name, note)
@@ -259,7 +353,10 @@ def main():
             if added or removed:
                 diff[unit["uid"]] = {"name": unit.get("name"), "新增": added, "去掉": removed}
         report[name] = {"override_args": overrides, "unit_plugin_args": plugin_args,
-                        "merged_plugin_args": merged, "override_notes": notes, "plugin_diff": diff}
+                        "merged_plugin_args": merged, "override_notes": notes, "plugin_diff": diff,
+                        # 第十八轮 H10：这些单位是「重识别 / 模板换代」，养成插件差异不猜手工增减
+                        "reidentified": reidentified_units(old, new),
+                        "refill_template_stargods": refill}
         print(name, "覆盖表", len(overrides) // 2, "处；手工养成插件", len(plugin_args) // 2,
               "处；插件差异单位", len(diff))
     json.dump(report, open(os.path.join(out_root, "regen-report.json"), "w", encoding="utf-8"),

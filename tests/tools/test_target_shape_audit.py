@@ -5,6 +5,7 @@
 **不依赖真实语料 / 官方资源**：全部用合成 inspection 片段；真实 65 场基线由
 `python tools/target_shape_audit.py` 跑，见 `docs/research/2026-11-07-多目标形态审计-工具与基线.md`。
 """
+import json
 import os
 import sys
 
@@ -622,3 +623,249 @@ def test_main_help_exits_zero(capsys):
         audit.main(["--help"])
     assert excinfo.value.code == 0
     assert "多目标形态审计" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# 独立口径（2026-11-09 第十八轮 H15）：从 trial_input 独立开跑，不读重放同步态
+# ---------------------------------------------------------------------------
+
+class _FakeUnit(object):
+    def __init__(self, uid, team, alive=True):
+        self.uid = uid
+        self.team = team
+        self.alive = alive
+
+
+class _FakeEngine(object):
+    """只提供 `state_summary` 需要的两件：`units` 与 `statuses.names`。"""
+
+    def __init__(self, units, statuses):
+        self.units = {unit.uid: unit for unit in units}
+        self.statuses = type("S", (), {"names": staticmethod(lambda uid: statuses.get(uid, []))})()
+
+
+def _engine_action(round_no, actor, skill_id=207580, count=3, targets=("0:1",), state=None,
+            extra=None, wide_attack=None):
+    """合成一条引擎独立出手。"""
+    return {"round": round_no, "actor": actor, "skill_id": skill_id, "kind": "ultimate",
+            "count": count, "repeat": 1, "no_attack": False, "official_ft": "伤害",
+            "state": state or {"focus": [], "alive_enemies": ["0:1"], "actor_alive": True},
+            "targets": list(targets), "target_count": len(targets),
+            "wide_present": wide_attack is not None, "wide_attack": wide_attack,
+            "from_queue": True, "extra": extra}
+
+
+def _skill_record(index, team, fighter, skill_id=207580, round_no=1, targets=None):
+    """合成一条战报技能记录；默认打对方 1 号、3 段（与 `_engine_action` 的默认目标对齐）。"""
+    return {"index": index, "kind": "skill", "skill_id": skill_id,
+            "reported_round_number": round_no, "execute_code": 1,
+            "source": {"team_id": team, "fighter_id": fighter},
+            "targets": targets if targets is not None
+            else [_target(1 - team, 1, att_hps=[-1, -1, -1])]}
+
+
+def test_state_summary_records_focus_alive_and_actor_alive_as_lists():
+    engine = _FakeEngine([_FakeUnit("0:1", 0), _FakeUnit("1:1", 1),
+                          _FakeUnit("1:2", 1), _FakeUnit("1:3", 1, alive=False)],
+                         {"1:1": ["集中·全体"]})
+    state = audit.state_summary(engine, engine.units["0:1"])
+    assert state == {"focus": ["1:1(全体)"], "alive_enemies": ["1:1", "1:2"],
+                     "actor_alive": True}
+    assert audit.state_focus_uids(state) == ["1:1"]
+    # JSON round-trip（对账时一边来自落盘 JSON）后仍判定相等
+    assert audit.state_summary_equal(state, json.loads(json.dumps(state))) is True
+
+
+def test_state_summary_equal_missing_side_counts_as_different():
+    """缺字段＝不可比，不能当「相同」：否则老 audit.json 会被误判成「真实机制差异」。"""
+    state = {"focus": [], "alive_enemies": [], "actor_alive": True}
+    assert audit.state_summary_equal(state, None) is False
+    assert audit.state_summary_equal(None, state) is False
+    assert audit.state_summary_equal(state, dict(state, actor_alive=False)) is False
+    assert audit.state_summary_equal(state, dict(state, alive_enemies=["0:9"])) is False
+    assert audit.state_summary_equal(state, dict(state, focus=["1:1(全体)"])) is False
+    assert audit.state_summary_equal(state, dict(state)) is True
+
+
+def test_align_independent_matches_by_round_and_actor_in_order():
+    records = [_skill_record(1, 1, 1), _skill_record(2, 0, 5, skill_id=107581),
+               _skill_record(3, 1, 1)]
+    actions = [_engine_action(1, "1:1", targets=("0:1",) * 3),
+               _engine_action(1, "0:5", skill_id=107581, count=3, targets=("1:1",) * 3),
+               _engine_action(2, "1:1", targets=("0:1",) * 3)]
+    rows, extra = audit.align_independent(records, actions)
+    assert [row["category"] for row in rows] == ["一致", "一致", "不可比"]
+    assert extra == 0
+    assert rows[0]["engine_skill_id"] == 207580
+    assert rows[2]["reason"] == audit.INDEPENDENT_UNMATCHED
+
+
+def test_align_independent_counts_skipped_actions_and_requires_same_round():
+    """同一出手者跨大回合出现时：**不跨大回合配对**（记录在第 1 大回合、引擎只有第 2 大回合
+    的出手 ⇒ 不可比）；配对成功时中间被跳过的引擎出手计入 `extra_actions`。"""
+    # 记录在第 1 大回合，引擎同一出手者只有第 2 大回合的出手 ⇒ 不配对
+    rows, extra = audit.align_independent(
+        [_skill_record(1, 0, 5, round_no=1)],
+        [_engine_action(2, "0:5", targets=("1:1",))])
+    assert rows[0]["category"] == "不可比"
+    assert extra == 0
+    # 记录在第 2 大回合，引擎先在第 1 大回合多打一次、第 2 大回合才轮到 ⇒ 多打那次计入 extra
+    rows2, extra2 = audit.align_independent(
+        [_skill_record(1, 0, 5, round_no=2)],
+        [_engine_action(1, "0:5", targets=("1:1",) * 3),
+         _engine_action(2, "0:5", targets=("1:1",) * 3)])
+    assert rows2[0]["category"] == "一致"
+    assert extra2 == 1
+
+
+def test_align_independent_skips_server_not_executed_records():
+    record = _skill_record(7, 1, 1, targets=[])
+    record["execute_code"] = -1
+    rows, extra = audit.align_independent([record], [_engine_action(1, "1:1")])
+    assert rows[0]["category"] == "不可比"
+    assert "ses == -1" in rows[0]["reason"]
+    assert extra == 0                                # 不消耗引擎出手
+
+
+def test_align_independent_reports_skill_mismatch_and_support_bucket():
+    record = _skill_record(1, 1, 1, skill_id=207580)
+    rows, _ = audit.align_independent([record], [_engine_action(1, "1:1", skill_id=107580)])
+    assert rows[0]["category"] == "技能号不同"
+    # 辅助技：战报目标全在己方、无 att_hps，引擎侧 no_attack ⇒ 单列、不进分母
+    support = _skill_record(2, 0, 5, skill_id=207435,
+                            targets=[_target(0, 3375, att_hps=None)])
+    action = _engine_action(1, "0:5", skill_id=207435, count=1, targets=())
+    action["no_attack"] = True
+    rows2, _ = audit.align_independent([support], [action])
+    assert rows2[0]["category"] == audit.SUPPORT_CATEGORY
+    assert audit.summarize(rows2)["comparable"] == 0
+
+
+def _indep_row(battle="b", record=1, category="一致", skill_id=207580, engine_skill=None,
+               count=3, state=None):
+    row = {"battle": battle, "record": record, "skill_id": skill_id,
+           "category": category, "engine_skill_id": engine_skill if engine_skill else skill_id,
+           "engine": {"count": count},
+           "engine_state": state or {"focus": [], "alive_enemies": ["0:1"], "actor_alive": True}}
+    return row
+
+
+def _cond_row(battle="b", record=1, category="一致", count=3, state=None):
+    return {"battle": battle, "record": record, "category": category,
+            "engine_skill_id": 207580, "engine": {"count": count},
+            "engine_state": state or {"focus": [], "alive_enemies": ["0:1"], "actor_alive": True}}
+
+
+def test_compare_independent_three_way_classification():
+    independent = [
+        _indep_row(record=1, category="一致"),
+        _indep_row(record=2, category="目标位换位", engine_skill=107580),      # 技能号不同
+        _indep_row(record=3, category="目标位换位", count=4),                  # count 不同
+        _indep_row(record=4, category="目标位换位",
+                   state={"focus": [], "alive_enemies": ["0:1", "0:2"],
+                          "actor_alive": True}),                              # 同步态不同
+        _indep_row(record=5, category="目标位换位"),                           # 技能/态全同 ⇒ 机制
+        _indep_row(record=6, category="不可比"),
+        # 技能与状态**都**不同：按写死的顺序先判「技能与 count 差异」
+        _indep_row(record=7, category="目标位换位", engine_skill=107581,
+                   state={"focus": [], "alive_enemies": ["0:1", "0:9"], "actor_alive": True}),
+    ]
+    conditional = [_cond_row(record=1), _cond_row(record=2, category="目标位换位"),
+                   _cond_row(record=3, category="目标位换位"), _cond_row(record=4, category="一致"),
+                   _cond_row(record=5, category="一致"), _cond_row(record=6, category="不可比"),
+                   _cond_row(record=7, category="目标位换位")]
+    detail, summary = audit.compare_independent(independent, conditional)
+    kinds = [item["kind"] for item in detail]
+    assert kinds == [audit.COMPARE_SAME, audit.DIFF_SKILL, audit.DIFF_SKILL,
+                     audit.DIFF_STATE, audit.DIFF_MECHANISM, audit.COMPARE_UNCOMPARABLE,
+                     audit.DIFF_SKILL]
+    assert detail[1]["skill_reason"] == "技能号不同"
+    assert detail[2]["skill_reason"] == "count 不同"
+    assert summary["kinds"][audit.DIFF_SKILL] == 3
+    assert summary["kinds"][audit.DIFF_MECHANISM] == 1
+    assert summary["agreement_change"]["条件一致→独立不一致"] == 2   # 状态差异 + 机制差异
+    assert summary["agreement_change"]["两侧同分类"] == 3             # 三条技能差异
+
+
+def test_compare_independent_marks_missing_conditional_record():
+    detail, summary = audit.compare_independent([_indep_row()], [])
+    assert detail[0]["kind"] == "条件口径缺少该记录"
+    assert summary["kinds"]["条件口径缺少该记录"] == 1
+
+
+def test_independent_functions_do_not_reference_replay():
+    """代码依赖点核查：独立口径的函数体里不出现 replay / 同步态 / report_status_record。
+
+    `judgments`/`applied` 只是 `Engine._execute` 的形参名（包装器必须原样转发），
+    所以不列入禁止集；它们是否被真正传值由 `from_replay` 自查位在端到端测试里断言。
+    """
+    import ast
+
+    source = open(os.path.join(ROOT, "tools", "target_shape_audit.py"), encoding="utf-8").read()
+    tree = ast.parse(source)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    forbidden = {"replay", "report_status_record", "sync", "report_status"}
+    for name in ("run_independent_input", "align_independent", "compare_independent",
+                 "state_summary", "state_summary_equal"):
+        node = functions[name]
+        used = {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)}
+        used |= {sub.attr for sub in ast.walk(node) if isinstance(sub, ast.Attribute)}
+        assert not (used & forbidden), "%s 引用了 %s" % (name, sorted(used & forbidden))
+    # 独立口径不读战报：`run_independent_input` 里不出现 battle / inspection
+    node = functions["run_independent_input"]
+    used = {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)}
+    assert not (used & {"battle", "inspection"}), sorted(used & {"battle", "inspection"})
+    # 重放只能出现在条件口径函数里（惰性导入，模块顶层不 import）
+    assert not any(isinstance(node, ast.ImportFrom) and node.module == "aoqi_sim.replay"
+                   for node in tree.body)
+    lazy = [node for node in ast.walk(functions["audit_battle"])
+            if isinstance(node, ast.ImportFrom) and node.module == "aoqi_sim.replay"]
+    assert len(lazy) == 1
+    # 观察点：包装 `_execute` 后只读 `current_targets`（引擎自己的最终目标）
+    assert "_execute" in {sub.attr for sub in ast.walk(node) if isinstance(sub, ast.Attribute)}
+    assert "current_targets" in source
+
+
+def test_module_imports_without_replay_dependency():
+    """把 `aoqi_sim.replay` 设成不可导入后，模块照样能导入并做纯口径计算。"""
+    import subprocess
+
+    code = ("import sys; sys.modules['aoqi_sim.replay'] = None\n"
+            "import tools.target_shape_audit as audit\n"
+            "rows, extra = audit.align_independent([], [])\n"
+            "assert rows == [] and extra == 0\n"
+            "assert audit.DIFF_KINDS == ('技能与 count 差异', '同步态差异', '真实机制差异')\n"
+            "print('ok')\n")
+    result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True,
+                            text=True, encoding="utf-8", errors="replace")
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "ok" in result.stdout
+
+
+def test_independent_audit_runs_end_to_end_without_replay(tmp_path):
+    """真实语料的最小端到端：一场小战斗独立开跑 + 对齐（缺语料时跳过）。"""
+    inspection = os.path.join(ROOT, "output", "battle", "e21-e1-a", "battle-inspection.json")
+    input_path = os.path.join(ROOT, "tmp", "zhanyi", "regen", "e21-e1-a.json")
+    if not (os.path.exists(inspection) and os.path.exists(input_path)):
+        pytest.skip("缺少 e21-e1-a 的语料或 regen 输入")
+    from aoqi_sim.plugins import load_dir
+    plugins = load_dir(os.path.join(ROOT, "plugins"))
+    rows, run = audit.audit_battle_independent(inspection, input_path, plugins)
+    assert run["error"] is None
+    assert run["actions"], "引擎独立开跑至少要有一次出手"
+    assert rows, "战报里至少有技能记录"
+    assert all("category" in row and row["mode"] == "independent" for row in rows)
+    # 自查位：独立开跑不应收到重放的 judgments/applied（战报判定/实际扣除）
+    assert not any(action["from_replay"] for action in run["actions"])
+    summary = audit.summarize(rows)
+    assert summary["comparable"] + summary["uncomparable"] + summary["support"] == summary["total"]
+    # 报告模板可渲染（含三分类块以外的全部小节）
+    for row in rows:
+        row["battle"] = "e21-e1-a"
+    report = {"corpus": "output/battle", "inputs": "tmp/zhanyi/regen",
+              "battles": 1, "summary": summary,
+              "battle_table": audit.independent_battle_table(rows),
+              "deviations": [], "deviation_total": 0, "runs": {"e21-e1-a": run}}
+    text = audit.render_independent_markdown(report)
+    assert "独立口径" in text
+    assert "e21-e1-a" in text

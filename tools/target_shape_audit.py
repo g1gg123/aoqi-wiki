@@ -7,6 +7,14 @@
 **不是**「引擎从开战独立模拟的选目标准确率」，**不能**与独立模拟准确率、胜负基准或门禁 `target`
 模块的一致率混用/对账（依据：`docs/research/2026-11-07-广域打击排除口径-独立验证.md` §7.3）。
 
+🆕 **独立口径（2026-11-09 第十八轮 H15，`--independent`）**：另有一条**从 `trial_input` 独立开跑**
+的路径——`run_independent_input()` 只做 `Engine(input, plugins).run()`（批量入口是 `run_independent()`），
+**不重放、不读 `replay.json`、不把战报状态同步进引擎、不替换技能与 `count`**；它记录的是**引擎自己**
+选的技能、`count` 与目标列表（`Engine.current_targets`，含 `[广域打击]` 补选与 `[集中]` 改写后的
+最终结果）。与战报记录的对齐口径见 §8；两条口径的差异按「**技能与 count 差异 / 同步态差异 /
+真实机制差异**」三分类对账（`compare_independent()`），**独立口径的分母只会更小、百分比只会更低，
+两者不能互相替代**。
+
 口径（与 docs/research/2026-11-07-多目标形态审计-工具与基线.md 一致）：
 
 0. **`engine.count` 的来源（2026-11-08 第十五轮 R10）**：预测用的 `count` 取自重放执行时的技能对象，
@@ -61,12 +69,39 @@
 7. 分组：是否落在 `[集中]` 窗口内（出手时敌阵有存活单位带 `集中*` 状态）、
    技能是否带 `[广域打击]`（`出手前` 钩子跑完后持有者拿到 `广域打击` 状态）、以及是否常规出手。
 
+8. **独立口径（`--independent`，2026-11-09 第十八轮 H15）**：
+   - 引擎侧：`run_independent()` 对同一份 `trial_input` 只调 `Engine(...).run()`。开头状态取输入的
+     `units[].initial`/`panel`，之后**全部由引擎自己推进**；**不 import/调用 `replay()`**，不装
+     `report_status_record`，不把战报的目标、判定、伤害、气势灌进引擎。每个出手在 `Engine._execute`
+     入口记下引擎**自己**的上下文（技能号、`count`、敌阵存活集合、`[集中]` 持有者、出手者是否存活），
+     出手返回后记下 `Engine.current_targets`（＝引擎最终目标列表，含 `[广域打击]` 补选与 `[集中]`
+     改写），它就是独立口径的「预测形态」。
+   - 真机侧：与条件口径完全相同的 `report_shape`（`kind == "fighter"` + `isse` 真 + 段数）。
+   - 对齐（`align_independent`，纯函数）：按战报技能记录顺序扫描，在引擎出手序列里从上次配对的
+     下一条起找**第一个「同一大回合（`reported_round_number` == 引擎 `round`）且同一出手者」**的
+     出手；找不到 ⇒ 该记录「不可比」，原因写「独立模拟在该大回合没有该单位的出手」。中间被跳过的
+     引擎出手计入 `extra_actions`（引擎自己多打的），**不影响分母**。
+   - 分类：沿用 §5 的 `classify_shape`（同一 `AGREED`/分母口径、同样的「辅助技目标」单列规则）。
+   - 两类差异对账（`compare_independent`，纯函数，输入是两份审计的 `records`）：只在**至少一侧
+     不一致**的记录上分三类，顺序固定——
+     ① **技能与 count 差异**：两侧执行的技能号或 `count` 不同（独立侧是引擎自己选的，条件侧是
+        重放执行的，`[强化出手]` 等会改 `count`）；
+     ② **同步态差异**：技能与 `count` 相同，但出手前的状态摘要不同（`[集中]` 持有者集合、敌阵
+        存活集合、出手者死活）——即条件口径的「真机态」与引擎自己走出来的态不一样；
+     ③ **真实机制差异**：技能、`count`、状态摘要全同，形态仍不同 ⇒ 属选目标规则层（`[集中]`
+        改写/并段、默认目标、`[广域打击]` 覆盖等）。
+   - **不能读成准确率**：独立口径把「引擎选技能 / 气势 / 生死漂移」也算进来，分母与条件口径不同，
+     两者逐场对账只说明**差多少、差在哪一层**，不能互相替代（见文件头 ⚠ 与交付说明 §限制）。
+
 用法：
     python tools/target_shape_audit.py --out tmp/round13/audit
     python tools/target_shape_audit.py --battle new-10-07-zx+暗天 --verbose
+    python tools/target_shape_audit.py --independent --out %TEMP%\\r18t\\audit_indep
+    python tools/target_shape_audit.py --independent --out <dir> --compare-condition <条件口径 audit.json>
 """
 
 import argparse
+import copy
 import json
 import sys
 import traceback
@@ -80,7 +115,6 @@ if str(ROOT) not in sys.path:
 
 from aoqi_sim.engine import Engine                        # noqa: E402
 from aoqi_sim.plugins import load_dir                    # noqa: E402
-from aoqi_sim.replay import replay                       # noqa: E402
 from aoqi_sim.sources import load_battle                 # noqa: E402
 from aoqi_sim.status import WIDE_ATTACK_STATUS           # noqa: E402
 
@@ -325,6 +359,38 @@ def focus_holders(engine, unit):
     return holders
 
 
+def state_summary(engine, unit):
+    """出手前的状态摘要（两类口径都记它，用于对账时区分「同步态差异」）。
+
+    只放**能影响选目标**的三件：`[集中]` 持有者（含范围）、敌阵存活集合、出手者是否存活。
+    刻意不记生命/气势/其他状态——那些差异会间接影响生死，但不构成「选目标层」的直接证据；
+    要更细的诊断请另开工具，不要在这里悄悄加字段（会改变对账的三分类口径）。
+    全部用 list（不是 tuple）：条件口径与独立口径可能一边来自 JSON、一边在内存里，
+    tuple/list 混用会让 `state_summary_equal` 误判成「不同」。
+    """
+    return {
+        "focus": ["%s(%s)" % (item["uid"], item["scope"])
+                  for item in sorted(focus_holders(engine, unit), key=lambda x: x["uid"])],
+        "alive_enemies": sorted(enemy.uid for enemy in engine.units.values()
+                                if enemy.team != unit.team and enemy.alive),
+        "actor_alive": bool(getattr(unit, "alive", True)),
+    }
+
+
+def state_focus_uids(state):
+    """状态摘要里的 `[集中]` 持有者 uid 列表（`uid(范围)` → `uid`）。"""
+    return [text.split("(")[0] for text in (state or {}).get("focus") or []]
+
+
+def state_summary_equal(left, right):
+    """两份状态摘要是否等价（缺字段按不同处理：缺＝不可比，不按相同算）。"""
+    if not left or not right:
+        return False
+    return (list(left.get("focus") or []) == list(right.get("focus") or [])
+            and list(left.get("alive_enemies") or []) == list(right.get("alive_enemies") or [])
+            and bool(left.get("actor_alive")) == bool(right.get("actor_alive")))
+
+
 def _rng_snapshot(engine):
     """预测调用 `pick_targets` 可能消费随机数（「目标及相邻」抽签）；先存状态，预测后还原。"""
     try:
@@ -557,7 +623,13 @@ def _shape_text(positions, segments):
 # ---------------------------------------------------------------------------
 
 def audit_battle(inspection_path, input_path, plugins, battle_index=0):
-    """审计一份检查结果（一场战斗），返回审计记录列表。"""
+    """审计一份检查结果（一场战斗），返回审计记录列表。
+
+    **条件口径**：走 `replay()` 把战报逐条同步进引擎，只在 `Engine._execute` 入口重算选目标。
+    `replay` 在这里**惰性导入**：独立口径（`--independent`）从不调用本函数，模块被导入时
+    不会拉起重放依赖（测试用 AST + 屏蔽 import 两种方式核查）。
+    """
+    from aoqi_sim.replay import replay
     inspection = json.loads(Path(inspection_path).read_text(encoding="utf-8-sig"))
     battles = inspection.get("battles") or []
     if battle_index >= len(battles):
@@ -573,6 +645,9 @@ def audit_battle(inspection_path, input_path, plugins, battle_index=0):
     def recording_execute(self, u, kind, skill, targets=None, judgments=None, applied=None,
                           from_queue=False, extra=None, target_count=None):
         record_index = getattr(self, "report_status_record", None)
+        # 出手前的状态摘要（第十八轮 H15）：与独立口径 `run_independent` 记同一组字段，
+        # 供 `compare_independent` 区分「同步态差异 / 真实机制差异」。
+        state = state_summary(self, u)
         context, error = None, None
         try:
             context = start_prediction(self, u, skill)
@@ -592,6 +667,7 @@ def audit_battle(inspection_path, input_path, plugins, battle_index=0):
                     "skill_no_attack": bool(skill.get("no_attack")),
                     "engine": context["info"] if context is not None else None,
                     "predicted": list(context["targets"]) if context is not None else None,
+                    "state": dict(state, alive_enemies=list(state["alive_enemies"])),
                     "actor": u.uid, "actor_race": u.spec.get("race_id"),
                     "from_normal_queue": bool(from_queue), "extra": extra}
             if error is not None:
@@ -661,6 +737,8 @@ def _join(battle, captured):
         if item is not None:
             base["engine"] = item.get("engine")
             base["predicted"] = item.get("predicted")
+            base["engine_state"] = item.get("state")      # 第十八轮 H15：出手前状态摘要
+            base["engine_skill_id"] = item.get("skill_id")
         if _is_skipped(record):
             base["reason"] = "ses == -1：服务端没有执行这条技能（真机没有有效目标）"
             rows.append(base)
@@ -695,6 +773,493 @@ def _join(battle, captured):
                                       base["real_inert"])
         rows.append(base)
     return rows
+
+
+# ---------------------------------------------------------------------------
+# 独立口径（2026-11-09 第十八轮 H15）：从 trial_input 独立开跑，不读重放同步态
+# ---------------------------------------------------------------------------
+#
+# 与上面「条件口径」的分工：
+#   - 条件口径（`audit_battle`）：`replay()` 把战报逐条同步进引擎，预测只在出手瞬间重算选目标；
+#     它回答「给定真机态 + 真机技能，选目标层是否同形」。
+#   - 独立口径（本节）：只用 `trial_input` + 插件，`Engine(...).run()` 自己走完；出手序列、技能、
+#     `count`、状态全部是引擎自己的。它回答「从开战独立模拟，选目标与真机的形态差多少」。
+# 本节的所有函数**都不 import / 不调用 `replay()`**（测试用 AST 与「屏蔽 aoqi_sim.replay 导入」
+# 两种方式核查；`audit_battle` 里的 `replay` 是函数内惰性导入）。
+
+INDEPENDENT_UNMATCHED = "独立模拟未走到（同一大回合里没有该单位的出手）"
+DIFF_SKILL = "技能与 count 差异"
+DIFF_STATE = "同步态差异"
+DIFF_MECHANISM = "真实机制差异"
+DIFF_KINDS = (DIFF_SKILL, DIFF_STATE, DIFF_MECHANISM)
+COMPARE_SAME = "两侧一致"
+COMPARE_UNCOMPARABLE = "不可比"
+
+
+def actor_uid(record):
+    """战报记录的出手者 uid（`队伍:fighter_id`），与输入 `units[].uid` 同一写法。"""
+    source = record.get("source") or {}
+    team, fighter = source.get("team_id"), source.get("fighter_id")
+    if team is None or fighter is None:
+        return None
+    return "%s:%s" % (team, fighter)
+
+
+def skill_is_buff_only_action(action):
+    """独立口径的技能侧辅助判据（字段名与 `skill_is_buff_only` 的输入对齐）。"""
+    return skill_is_buff_only({"official_ft": action.get("official_ft"),
+                               "skill_no_attack": action.get("no_attack")})
+
+
+def _independent_base(record):
+    """一条独立口径记录的公共字段（与条件口径 `_join` 的 base 同结构，便于对账）。"""
+    return {
+        "battle": "",
+        "record": record.get("index"),
+        "skill_id": record.get("skill_id"),
+        "round": record.get("reported_round_number"),
+        "actor": (record.get("source") or {}).get("fighter_id"),
+        "team": (record.get("source") or {}).get("team_id"),
+        "actor_uid": actor_uid(record),
+        "from_normal_queue": bool(record.get("from_normal_queue")),
+        "real_shape": report_shape(record),
+        "real_inert": report_inert_count(record),
+        "category": "不可比",
+        "layer": "",
+        "reason": "",
+        "mode": "independent",
+    }
+
+
+def align_independent(records, actions):
+    """战报技能记录 ↔ 引擎独立出手 的有序对齐 + 分类（纯函数）。
+
+    对齐规则（写死，报告里要照抄）：按战报技能记录顺序扫描，在引擎出手序列里从**上次配对的
+    下一条**起找第一个「同一大回合（`reported_round_number` == 引擎 `round`）且同一出手者」的
+    出手；找不到 ⇒ 不可比（`INDEPENDENT_UNMATCHED`）。被跳过的引擎出手计入 `extra_actions`
+    （引擎自己多打的），不占分母。`ses == -1` 的记录按条件口径同一纪律直接记不可比、不配对手。
+    """
+    rows = []
+    pointer = 0
+    extra_actions = 0
+    for record in records:
+        if record.get("kind") != "skill":
+            continue
+        base = _independent_base(record)
+        if _is_skipped(record):
+            base["reason"] = "ses == -1：服务端没有执行这条技能（真机没有有效目标）"
+            rows.append(base)
+            continue
+        actor, round_no = base["actor_uid"], base["round"]
+        match, skipped_here = None, 0
+        for offset in range(pointer, len(actions)):
+            action = actions[offset]
+            action_round = action.get("round")
+            if round_no is not None and action_round is not None:
+                if action_round > round_no:
+                    break
+                if action_round < round_no:
+                    skipped_here += 1
+                    continue
+            if action.get("actor") != actor:
+                skipped_here += 1
+                continue
+            match = offset
+            break
+        if match is None:
+            base["reason"] = INDEPENDENT_UNMATCHED
+            rows.append(base)
+            continue
+        extra_actions += skipped_here
+        pointer = match + 1
+        action = actions[match]
+        base["engine"] = {"count": action.get("count"),
+                          "no_attack": bool(action.get("no_attack")),
+                          "focus": state_focus_uids(action.get("state")),
+                          "wide_present": bool(action.get("wide_present")),
+                          "wide_attack": action.get("wide_attack"),
+                          "repeat": action.get("repeat")}
+        base["engine_state"] = action.get("state")
+        base["engine_skill_id"] = action.get("skill_id")
+        base["predicted"] = list(action.get("targets") or [])
+        base["extra_action_skips"] = skipped_here
+        engine_skill = action.get("skill_id")
+        if engine_skill != record.get("skill_id"):
+            base["category"] = "技能号不同"
+            base["layer"] = LAYERS["技能号不同"]
+            base["reason"] = "引擎独立开跑执行 %s、战报 %s" % (engine_skill, record.get("skill_id"))
+            rows.append(base)
+            continue
+        result = classify_shape(base["predicted"], base["real_shape"])
+        base.update(result)
+        base["hint"] = shape_hint(base["category"], base["predicted"], base["real_shape"],
+                                  base["real_inert"])
+        if buff_only_support(record, base["team"]) and skill_is_buff_only_action(action):
+            base["category"] = SUPPORT_CATEGORY
+            base["layer"] = LAYERS[SUPPORT_CATEGORY]
+            base["hint"] = shape_hint(SUPPORT_CATEGORY, base["predicted"], base["real_shape"],
+                                      base["real_inert"])
+        rows.append(base)
+    return rows, extra_actions
+
+
+def run_independent_input(battle_input, plugins, seed=None, max_rounds=None, max_events=None):
+    """真正独立地开跑一份战斗输入：`Engine(...).run()`，不重放、不同步战报。
+
+    返回 `{"actions": [...], "seed", "rounds", "winner", "reason", "error", "events"}`；
+    每个 action 记引擎**自己**的 `round`/出手者/技能号/`count`/出手前状态摘要/最终目标列表
+    （`Engine.current_targets`，含 `[广域打击]` 补选与 `[集中]` 改写）。
+    单场引擎异常（事件上限等）只记 `error`，不抛给调用方。
+    """
+    data = copy.deepcopy(battle_input)
+    scene = data.setdefault("scene", {})
+    if seed is not None:
+        scene["seed"] = int(seed)
+    if max_rounds is not None:
+        scene["max_rounds"] = max(int(scene.get("max_rounds") or 0), int(max_rounds))
+    actions = []
+    original_execute = Engine._execute
+
+    def recording_execute(self, u, kind, skill, targets=None, judgments=None, applied=None,
+                          from_queue=False, extra=None, target_count=None):
+        frame = {"actor": u.uid, "skill_id": skill.get("id"), "kind": kind,
+                 "count": skill.get("count", 1), "repeat": skill.get("repeat") or 1,
+                 "no_attack": bool(skill.get("no_attack")),
+                 "official_ft": skill.get("official_ft") or
+                                (skill.get("skill_class") or {}).get("ft"),
+                 "round": self.round, "turn": self.turn,
+                 "from_queue": bool(from_queue), "extra": extra,
+                 # 独立口径的自查位：judgments/applied 只有重放会传值（战报判定/实际扣除），
+                 # 独立开跑应当恒 False；`audit-independent.json` 的 `runs` 与测试都读它。
+                 "from_replay": judgments is not None or applied is not None,
+                 "state": state_summary(self, u),
+                 "targets": [], "target_count": None,
+                 "wide_present": False, "wide_attack": None}
+        actions.append(frame)
+        try:
+            return original_execute(self, u, kind, skill, targets=targets, judgments=judgments,
+                                    applied=applied, from_queue=from_queue, extra=extra,
+                                    target_count=target_count)
+        finally:
+            final = list(getattr(self, "current_targets", []) or [])
+            frame["targets"] = final
+            frame["target_count"] = getattr(self, "current_target_count", None)
+            # [广域打击] 分组代理：最终目标数超过 count ⇒ 补选过（独立口径不重算补选位数）
+            beyond = len(final) - int(frame["count"] or 0)
+            frame["wide_attack"] = beyond if beyond > 0 and not frame["no_attack"] else None
+            frame["wide_present"] = frame["wide_attack"] is not None
+
+    error, result, engine = None, {}, None
+    Engine._execute = recording_execute
+    try:
+        try:
+            engine = Engine(data, plugins) if max_events is None \
+                else Engine(data, plugins, max_events=int(max_events))
+            result = engine.run()
+        finally:
+            Engine._execute = original_execute
+    except Exception as exc:                     # 单场跑崩（事件上限等）不拖整轮
+        error = "%s: %s" % (type(exc).__name__, exc)
+    events = len(result.get("log") or []) if result else len(getattr(engine, "log", []) or [])
+    return {"actions": actions, "seed": scene.get("seed"), "rounds": result.get("rounds"),
+            "winner": result.get("winner"), "reason": result.get("reason"),
+            "error": error, "events": events}
+
+
+def audit_battle_independent(inspection_path, input_path, plugins, battle_index=0, seed=None,
+                             battle_input=None, run=None, max_rounds=None, max_events=None):
+    """独立口径审计一场：引擎从 `trial_input` 独立开跑，与战报记录逐条对齐分类。"""
+    inspection = json.loads(Path(inspection_path).read_text(encoding="utf-8-sig"))
+    battles = inspection.get("battles") or []
+    if battle_index >= len(battles):
+        raise ValueError("检查结果里没有第 %d 场" % (battle_index + 1))
+    battle = load_battle(str(inspection_path), battle_index + 1)
+    if battle_input is None:
+        battle_input = json.loads(Path(input_path).read_text(encoding="utf-8-sig"))
+    if run is None:
+        run = run_independent_input(battle_input, plugins, seed=seed, max_rounds=max_rounds,
+                                    max_events=max_events)
+    records = [record for record in battle.get("actions") or [] if record.get("kind") == "skill"]
+    rows, extra_actions = align_independent(records, run["actions"])
+    return rows, dict(run, extra_actions=extra_actions, records=len(records))
+
+
+def compare_independent(independent_rows, conditional_rows):
+    """两条口径逐条对账 → (明细, 汇总)；只在至少一侧不一致的记录上分三类（纯函数）。
+
+    分类顺序写死（报告要照抄）：
+    1. **技能与 count 差异**：独立侧执行的技能号 ≠ 战报技能号，或独立 `count` ≠ 条件口径
+       （＝重放执行）的 `count`；
+    2. **同步态差异**：技能与 `count` 相同，但出手前状态摘要（`[集中]` 持有者 / 敌阵存活集合 /
+       出手者死活）不同；
+    3. **真实机制差异**：三者全同、形态仍不同 ⇒ 选目标规则层（`[集中]` 改写并段、默认目标、
+       `[广域打击]` 覆盖等）。
+    """
+    conditional = {}
+    for row in conditional_rows or []:
+        conditional[(row.get("battle"), row.get("record"))] = row
+    detail = []
+    counts = Counter()
+    for row in independent_rows or []:
+        key = (row.get("battle"), row.get("record"))
+        cond = conditional.get(key)
+        item = {"battle": row.get("battle"), "record": row.get("record"),
+                "skill_id": row.get("skill_id"),
+                "independent_category": row.get("category"),
+                "conditional_category": (cond or {}).get("category"),
+                "independent_skill": row.get("engine_skill_id"),
+                "conditional_skill": (cond or {}).get("engine_skill_id"),
+                "independent_count": (row.get("engine") or {}).get("count"),
+                "conditional_count": ((cond or {}).get("engine") or {}).get("count"),
+                "kind": ""}
+        if cond is None:
+            item["kind"] = "条件口径缺少该记录"
+        elif row.get("category") == "不可比" or cond.get("category") == "不可比":
+            item["kind"] = COMPARE_UNCOMPARABLE
+        elif row.get("category") in AGREED and cond.get("category") in AGREED:
+            item["kind"] = COMPARE_SAME
+        elif (row.get("engine_skill_id") != row.get("skill_id")
+              or item["independent_count"] != item["conditional_count"]):
+            item["kind"] = DIFF_SKILL
+            item["skill_reason"] = ("技能号不同" if row.get("engine_skill_id") != row.get("skill_id")
+                                    else "count 不同")
+        elif not state_summary_equal(row.get("engine_state"), cond.get("engine_state")):
+            item["kind"] = DIFF_STATE
+        else:
+            item["kind"] = DIFF_MECHANISM
+        if item["kind"] not in (COMPARE_SAME, COMPARE_UNCOMPARABLE, "条件口径缺少该记录"):
+            # 形态变化方向：条件口径（近似「给定真机态」）一致、独立口径不一致 ⇒ 独立侧退步；
+            # 两侧都不一致但分类相同 ⇒ 同错不同落点（随机数/状态细节）；反过来只有 1 条量级。
+            mine = row.get("category") in AGREED
+            other = cond.get("category") in AGREED
+            item["agreement_change"] = ("条件一致→独立不一致" if other and not mine
+                                        else "两侧同分类" if other == mine
+                                        else "独立一致→条件不一致")
+        counts[item["kind"]] += 1
+        detail.append(item)
+    change = Counter(item.get("agreement_change") for item in detail
+                     if item.get("agreement_change"))
+    skill_reason = Counter(item.get("skill_reason") for item in detail if item.get("skill_reason"))
+    summary = {"total": len(detail), "counts": dict(counts),
+               "kinds": {name: counts.get(name, 0) for name in
+                         (COMPARE_SAME, DIFF_SKILL, DIFF_STATE, DIFF_MECHANISM,
+                          COMPARE_UNCOMPARABLE, "条件口径缺少该记录")},
+               "agreement_change": dict(change), "skill_reason": dict(skill_reason)}
+    return detail, summary
+
+
+def independent_battle_table(independent_rows, conditional_rows=None):
+    """逐场：独立口径 分子/分母 + 条件口径同场读数（有对账数据时）。"""
+    def bucket(rows):
+        table = OrderedDict()
+        for row in rows or []:
+            item = table.setdefault(row.get("battle"), {"total": 0, "comparable": 0,
+                                                        "agree": 0, "positions": 0,
+                                                        "uncomparable": 0, "support": 0})
+            item["total"] += 1
+            if row.get("category") == "不可比":
+                item["uncomparable"] += 1
+                continue
+            if row.get("category") == SUPPORT_CATEGORY:
+                item["support"] += 1
+                continue
+            item["comparable"] += 1
+            if row.get("category") in AGREED:
+                item["agree"] += 1
+            if row.get("positions_agree"):
+                item["positions"] += 1
+        return table
+    mine = bucket(independent_rows)
+    other = bucket(conditional_rows)
+    out = []
+    for battle in sorted(mine):
+        item = mine[battle]
+        cond = other.get(battle) or {}
+        out.append({
+            "battle": battle,
+            "total": item["total"], "comparable": item["comparable"],
+            "agree": item["agree"], "positions": item["positions"],
+            "uncomparable": item["uncomparable"], "support": item["support"],
+            "position_rate": round(100.0 * item["positions"] / item["comparable"], 2)
+            if item["comparable"] else None,
+            "shape_rate": round(100.0 * item["agree"] / item["comparable"], 2)
+            if item["comparable"] else None,
+            "conditional_comparable": cond.get("comparable"),
+            "conditional_positions": cond.get("positions"),
+            "conditional_agree": cond.get("agree"),
+            "delta_positions": (item["positions"] - cond["positions"]) if cond.get("comparable") else None,
+            "delta_agree": (item["agree"] - cond["agree"]) if cond.get("comparable") else None,
+        })
+    return out
+
+
+def render_independent_markdown(report):
+    """独立口径审计的 Markdown 摘要（含三条口径对账与逐场表）。"""
+    summary = report["summary"]
+    lines = ["# 多目标形态审计（独立口径：从 `trial_input` 独立开跑）", "",
+             "语料：`%s`（%d 场 / %d 条战报技能记录）；输入：`%s`" % (
+                 report["corpus"], report["battles"], summary["total"], report["inputs"]), "",
+             "> 口径：`Engine(input, plugins).run()` 自己走完，**不重放、不读 `replay.json` 的同步态、"
+             "不替换技能与 `count`**；对齐规则与三分类见工具文件头 §8。**本表不是条件口径的替代**，"
+             "两者逐场对账只说明差多少、差在哪一层。", "",
+             "## 总一致率（独立口径）", "",
+             "- **目标位一致率（选目标层）**：%d/%d = **%.2f%%**" % (
+                 summary["position_agree"], summary["comparable"],
+                 rate(summary, "position_agree")),
+             "- **形态完全一致率（含段数口径）**：%d/%d = **%.2f%%**" % (
+                 summary["agree"], summary["comparable"], rate(summary)),
+             "- 其中逐位一致 %d、并段一致 %d；不可比 %d（独立模拟未走到 %d 条 / 服务端未执行 %d 条）；"
+             "辅助技目标 %d（单列不进分母）" % (
+                 summary["consistent"], summary["merged"], summary["uncomparable"],
+                 (summary.get("reasons") or {}).get(INDEPENDENT_UNMATCHED, 0),
+                 (summary.get("reasons") or {}).get(
+                     "ses == -1：服务端没有执行这条技能（真机没有有效目标）", 0),
+                 summary.get("support", 0)), "",
+             "## 分类计数", "", "| 分类 | 层 | 条数 |", "| --- | --- | --- |"]
+    for name in CATEGORIES:
+        lines.append("| %s | %s | %d |" % (name, LAYERS.get(name) or "—",
+                                           summary["counts"].get(name, 0)))
+    compare = report.get("compare") or {}
+    if compare:
+        counts = compare.get("kinds") or {}
+        lines += ["", "## 与条件口径逐条对账（三分类）", "",
+                  "| 差异类型 | 条数 |", "| --- | --- |",
+                  "| 两侧一致 | %d |" % counts.get(COMPARE_SAME, 0),
+                  "| 技能与 count 差异 | %d |" % counts.get(DIFF_SKILL, 0),
+                  "| 同步态差异 | %d |" % counts.get(DIFF_STATE, 0),
+                  "| 真实机制差异 | %d |" % counts.get(DIFF_MECHANISM, 0),
+                  "| 不可比 | %d |" % counts.get(COMPARE_UNCOMPARABLE, 0),
+                  "", "变化方向：%s" % "，".join(
+                      "%s %d" % (key, value)
+                      for key, value in (compare.get("agreement_change") or {}).items()),
+                  "", "技能差异细分：%s" % "，".join(
+                      "%s %d" % (key, value)
+                      for key, value in (compare.get("skill_reason") or {}).items()),
+                  "", "条件口径读数（同一次运行）：目标位一致 %s/%s、形态一致 %s/%s" % (
+                      compare.get("conditional_positions"), compare.get("conditional_comparable"),
+                      compare.get("conditional_agree"), compare.get("conditional_comparable"))]
+    lines += ["", "## 逐场对账", "",
+              "| 场次 | 独立 可比较 | 独立 目标位一致 | 独立 形态一致 | 条件 可比较 | 条件 目标位一致 | Δ目标位 | Δ形态 |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for row in report.get("battle_table") or []:
+        lines.append("| %s | %d | %d | %d | %s | %s | %s | %s |" % (
+            row["battle"], row["comparable"], row["positions"], row["agree"],
+            row.get("conditional_comparable", "—"), row.get("conditional_positions", "—"),
+            row.get("delta_positions", "—"), row.get("delta_agree", "—")))
+    runs = report.get("runs") or {}
+    if runs:
+        errors = [name for name, item in runs.items() if item.get("error")]
+        lines += ["", "## 独立开跑状态", "",
+                  "- 场次 %d；引擎异常 %d 场%s" % (
+                      len(runs), len(errors),
+                      ("（%s）" % "，".join(errors)) if errors else ""),
+                  "- 引擎自己多出的出手（未占用分母）：%d 条" % sum(
+                      item.get("extra_actions") or 0 for item in runs.values())]
+    deviations = report.get("deviations") or []
+    if deviations:
+        lines += ["", "## 独立口径偏差清单（前 %d 条 / 共 %d 条）" % (
+            len(deviations), report.get("deviation_total", len(deviations))), "",
+                  "| 场次 | 记录 | 技能 | 分类 | 引擎目标位/段数 | 真机目标位/段数 | 线索 |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"]
+        for record in deviations:
+            lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
+                record.get("battle"), record.get("record"), record.get("skill_id"),
+                record["category"],
+                _shape_text(record.get("positions", {}).get("predicted"),
+                            record.get("segments", {}).get("predicted")),
+                _shape_text(record.get("positions", {}).get("real"),
+                            record.get("segments", {}).get("real")),
+                record.get("hint") or record.get("reason") or ""))
+    return "\n".join(lines) + "\n"
+
+
+def run_independent(battles_root=DEFAULT_BATTLES, inputs_root=DEFAULT_INPUTS,
+                    plugins_root=DEFAULT_PLUGINS, out=DEFAULT_OUT, names=None, top=30,
+                    verbose=False, seed=None, compare_condition=None, max_rounds=None,
+                    max_events=None):
+    """独立口径批量审计（`--independent`）；`compare_condition` 给条件口径 audit.json 时做三分类对账。"""
+    battles_root, inputs_root = Path(battles_root), Path(inputs_root)
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    plugins = load_dir(str(plugins_root))
+    all_records, battle_notes, runs = [], [], OrderedDict()
+    dirs = _battle_dirs(battles_root, names)
+    for number, directory in enumerate(dirs, 1):
+        inspection_path = directory / "battle-inspection.json"
+        input_path = inputs_root / (directory.name + ".json")
+        if not input_path.is_file():
+            battle_notes.append({"battle": directory.name,
+                                 "reason": "缺少独立模拟输入 %s" % input_path})
+            continue
+        try:
+            rows, run_info = audit_battle_independent(inspection_path, input_path, plugins,
+                                                      seed=seed, max_rounds=max_rounds,
+                                                      max_events=max_events)
+        except Exception as error:                     # 单场隔离：一场崩不拖累整轮
+            battle_notes.append({"battle": directory.name,
+                                 "reason": "%s: %s" % (type(error).__name__, error)})
+            if verbose:
+                print("[%d/%d] %s：%s" % (number, len(dirs), directory.name, error))
+            continue
+        for row in rows:
+            row["battle"] = directory.name
+        all_records.extend(rows)
+        runs[directory.name] = {key: run_info.get(key) for key in
+                                ("seed", "rounds", "winner", "reason", "error", "events",
+                                 "extra_actions", "records")}
+        if verbose:
+            print("[%d/%d] %s：引擎出手 %d 次 / 战报 %d 条 / 对齐后记录 %d 条" % (
+                number, len(dirs), directory.name, len(run_info.get("actions") or []),
+                run_info.get("records"), len(rows)))
+    summary = summarize(all_records)
+    reasons = Counter(row.get("reason") or "未写明" for row in all_records
+                      if row["category"] == "不可比")
+    summary["reasons"] = dict(reasons)
+    deviations = sorted((row for row in all_records if row["category"] not in AGREED),
+                        key=deviation_sort_key)
+    report = {
+        "mode": "independent",
+        "corpus": str(battles_root), "inputs": str(inputs_root),
+        "battles": len({row["battle"] for row in all_records}),
+        "summary": summary,
+        "battle_table": independent_battle_table(all_records),
+        "deviations": deviations[:top], "deviation_total": len(deviations),
+        "notes": battle_notes, "runs": dict(runs), "records": all_records,
+    }
+    compare = None
+    if compare_condition:
+        conditional = json.loads(Path(compare_condition).read_text(encoding="utf-8-sig"))
+        detail, compare_summary = compare_independent(all_records, conditional.get("records"))
+        cond_summary = conditional.get("summary") or {}
+        compare_summary["conditional_comparable"] = cond_summary.get("comparable")
+        compare_summary["conditional_positions"] = cond_summary.get("position_agree")
+        compare_summary["conditional_agree"] = cond_summary.get("agree")
+        report["battle_table"] = independent_battle_table(all_records, conditional.get("records"))
+        compare = {"source": str(compare_condition), "summary": compare_summary,
+                   "detail": detail}
+        report["compare"] = compare_summary
+    (out / "audit-independent.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    (out / "audit-independent.md").write_text(render_independent_markdown(report), encoding="utf-8")
+    if compare is not None:
+        (out / "audit-compare.json").write_text(
+            json.dumps(compare, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+    print("独立口径审计：%d 场 / %d 条战报技能记录" % (report["battles"], summary["total"]))
+    print("可比较 %d 条；目标位一致 %d（%.2f%%）；形态完全一致 %d（%.2f%%）" % (
+        summary["comparable"], summary["position_agree"], rate(summary, "position_agree"),
+        summary["agree"], rate(summary)))
+    print("分类：%s" % "，".join("%s %d" % (name, summary["counts"][name]) for name in CATEGORIES))
+    if reasons:
+        print("不可比原因：%s" % "，".join("%s×%d" % (key, value)
+                                          for key, value in reasons.most_common(5)))
+    if compare is not None:
+        kinds = compare["summary"]["kinds"]
+        print("与条件口径对账：两侧一致 %d；技能与 count 差异 %d；同步态差异 %d；真实机制差异 %d；不可比 %d" % (
+            kinds[COMPARE_SAME], kinds[DIFF_SKILL], kinds[DIFF_STATE], kinds[DIFF_MECHANISM],
+            kinds[COMPARE_UNCOMPARABLE]))
+    print("输出：%s" % (out / "audit-independent.json"))
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -825,7 +1390,8 @@ def run(battles_root=DEFAULT_BATTLES, inputs_root=DEFAULT_INPUTS, plugins_root=D
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="多目标形态审计：条件口径（真机态由重放同步 + 真机技能，出手瞬间重算选目标）"
-                    "对比真机战报；不可当独立模拟/胜率基准的准确率")
+                    "对比真机战报；不可当独立模拟/胜率基准的准确率。"
+                    "`--independent` 换成独立口径（从 trial_input 独立开跑，不读同步态）")
     parser.add_argument("--battles", default=str(DEFAULT_BATTLES), help="检查结果根目录")
     parser.add_argument("--inputs", default=str(DEFAULT_INPUTS),
                         help="独立模拟输入目录（按场次名对应 .json）")
@@ -834,7 +1400,27 @@ def main(argv=None):
     parser.add_argument("--battle", action="append", default=None, help="只审计这些场次（可重复）")
     parser.add_argument("--top", type=int, default=30, help="偏差清单条数（默认 30）")
     parser.add_argument("--verbose", action="store_true", help="打印每场进度")
+    parser.add_argument("--independent", action="store_true",
+                        help="独立口径：从 trial_input 独立开跑（不重放、不读同步态），"
+                             "写 audit-independent.json / .md")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="独立口径的随机种子（默认沿用输入 scene.seed）")
+    parser.add_argument("--max-rounds", type=int, default=None,
+                        help="独立口径的大回合上限（默认沿用输入 scene.max_rounds；"
+                             "语料里多为 20，而真机有打到 50+ 大回合的场次，覆盖率会因此下降）")
+    parser.add_argument("--max-events", type=int, default=None,
+                        help="独立口径的引擎事件上限（默认沿用 aoqi_sim.engine.MAX_EVENTS=20000；"
+                             "打满大回合的白板场次会超限抛 SimulationError，给个更大的值就能跑完）")
+    parser.add_argument("--compare-condition", default=None,
+                        help="条件口径的 audit.json；给了就做「技能与 count / 同步态 / 真实机制」三分类对账")
     args = parser.parse_args(argv)
+    if args.independent:
+        run_independent(args.battles, args.inputs, args.plugins, args.out, args.battle, args.top,
+                        args.verbose, args.seed, args.compare_condition, args.max_rounds,
+                        args.max_events)
+        return 0
+    if args.compare_condition:
+        parser.error("--compare-condition 只与 --independent 一起用（条件口径自身不需要对账）")
     run(args.battles, args.inputs, args.plugins, args.out, args.battle, args.top, args.verbose)
     return 0
 
