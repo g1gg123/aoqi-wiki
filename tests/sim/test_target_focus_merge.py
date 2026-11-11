@@ -576,3 +576,49 @@ def test_wide_attack_supplement_with_all_hidden_and_hidden_holder_excluded():
     assert attack(engine, SKILL2) == [("1:2", 1), ("1:2", 2), ("1:2", 3)]
     assert engine.current_target_count == 3
 
+
+# ---- 2026-11-11 第二十轮：横排与纵列分支在 [集中] 下的两阶段逐位改写与并段锁 ----
+
+def test_row_focus_merge_into_holder_segments_matching_j6_row():
+    """第二十轮：攻击1横排在 [集中·全体] 下逐位改写并段（对齐真机 J6-row = A）。
+
+    攻击者在 slot 6（横排 0、纵深 2）；敌方 slot 0(1:2)、slot 3(1:3)、slot 6(1:4) 在横排 0；
+    另外 slot 1(1:5) 带有 [集中·全体]。
+    自然目标：攻击者同横排 0 的三位 [1:2, 1:3, 1:4]；
+    第二阶段：敌阵 1:5 持有 [集中·全体]，三位全部被改写并段到 1:5 ⇒ ['1:5', '1:5', '1:5']。
+    """
+    row_skill = {"id": 940, "count": 3, "multiplier": 1.0, "target_rule": {"kind": "横排"}}
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 3, hp=BIG),
+                          make_unit(1, 4, 6, hp=BIG), make_unit(1, 5, 1, hp=BIG)])
+    add(engine, "1:5", "集中·全体")
+    assert engine.pick_targets(engine.units[ATTACKER], dict(row_skill), 3) == ["1:5", "1:5", "1:5"]
+    assert attack(engine, row_skill) == [("1:5", 1), ("1:5", 2), ("1:5", 3)]
+
+
+def test_column_focus_merge_into_holder_segments_matching_nmn_vs_nvdi():
+    """第二十轮：攻击1纵列在 [集中·全体] 下逐位改写并段（对齐真机 尼莫妮vs女帝 #20）。
+
+    攻击者在 slot 6；敌方 slot 0(1:2)、slot 1(1:3)、slot 2(1:4) 同在纵列 0；
+    其中 1:2 带有 [集中·全体]。
+    自然目标：纵列 0 的三位 [1:2, 1:3, 1:4]；
+    第二阶段：三位全部被改写并段到 1:2 ⇒ ['1:2', '1:2', '1:2']。
+    """
+    col_skill = {"id": 941, "count": 3, "multiplier": 1.0, "target_rule": {"kind": "纵列"}}
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG)])
+    add(engine, "1:2", "集中·全体")
+    assert engine.pick_targets(engine.units[ATTACKER], dict(col_skill), 3) == ["1:2", "1:2", "1:2"]
+    assert attack(engine, col_skill) == [("1:2", 1), ("1:2", 2), ("1:2", 3)]
+
+
+def test_row_and_column_without_focus_keep_natural_separate_targets():
+    """第二十轮：无 [集中] 时横排与纵列保持自然多目标不并段（对照组）。"""
+    row_skill = {"id": 940, "count": 3, "multiplier": 1.0, "target_rule": {"kind": "横排"}}
+    col_skill = {"id": 941, "count": 3, "multiplier": 1.0, "target_rule": {"kind": "纵列"}}
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
+                          make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG),
+                          make_unit(1, 6, 6, hp=BIG)])
+    assert engine.pick_targets(engine.units[ATTACKER], dict(row_skill), 3) == ["1:2", "1:5", "1:6"]
+    assert engine.pick_targets(engine.units[ATTACKER], dict(col_skill), 3) == ["1:2", "1:3", "1:4"]
+
+

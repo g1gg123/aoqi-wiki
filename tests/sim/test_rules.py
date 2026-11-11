@@ -63,6 +63,29 @@ def test_rule_status_records_mianshang_piecewise():
     assert "第十九轮已改" in mianshang
 
 
+def test_rule_status_records_round20_residual_updates():
+    """第二十轮（r20-mech）残差盘点与字面同步的文本锁（对齐 §14.3/§17.1/§18.2/F11）。"""
+    revive = RULE_STATUS["死亡复生"]
+    assert "复生份消耗" in revive
+    assert "remaining" in revive
+    assert "不等于 charges 合计" in revive
+
+    block = RULE_STATUS["格挡之力"]
+    assert "1916" in block
+    assert "规则复算" in block
+    assert "[1600,2800)" in block
+    assert "界面读数仍缺" in block
+
+    confuse = RULE_STATUS["灵力迷惑"]
+    assert confuse.startswith("部分验证")
+    assert "75/75" in confuse
+    assert "5,181" in confuse
+
+    mianshang = RULE_STATUS["免伤"]
+    assert "（L3-叠加 Q1a，A−）" in mianshang
+    assert "captain 2026-11-10 批准" in mianshang
+
+
 def test_side_order_and_first_side():
     units = [U("0:1", 4, 300), U("0:2", 0, 100), U("0:3", 2, 200)]
     assert side_order(units, "slot") == ["0:2", "0:3", "0:1"]

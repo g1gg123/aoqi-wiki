@@ -1191,7 +1191,13 @@ class Engine(object):
                         break
             return picked
         if rule.get("kind") in ("纵列", "横排"):
-            first = self.pick_target(u, skill, report=report, exclude=exclude)
+            # 2026-11-11 第二十轮（依据第十八轮 J6-row=A 与第二十轮 28条定位桶 A 尼莫妮vs女帝 #20 实测）：
+            # 横排与纵列同样接入两阶段「自然目标 + apply_focus 逐位改写与并段」。
+            # 第一阶段先按 ignore_focus=True 挑选同列/同行自然目标，第二阶段若敌阵有 [集中] 持有者
+            # 则对每个自然目标逐位套用 apply_focus 改写并段（多段落到同一集中持有者）；无集中持有者时返回自然目标。
+            first = self.pick_target(u, skill, report=report, exclude=exclude,
+                                     allow_hidden_fallback=allow_hidden_fallback,
+                                     ignore_focus=True)
             if first is None:
                 return []
             first_slot = self.units[first].slot
@@ -1202,7 +1208,21 @@ class Engine(object):
             candidates = sorted((enemy for enemy in self.units.values()
                                  if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
                                  and same_line(enemy.slot)), key=lambda enemy: (enemy.slot, enemy.uid))
-            return [enemy.uid for enemy in candidates[:count]]
+            natural = [enemy.uid for enemy in candidates[:count]]
+            enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
+                       if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
+            focus = {}
+            for uid, slot in enemies:
+                for name in self.statuses.names(uid):
+                    if name.startswith("集中"):
+                        sc = name.partition("·")[2]
+                        focus[uid] = sc if sc in ("横向", "纵向") else "全体"
+            if not focus:
+                return natural
+            hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
+            return [apply_focus(u.slot, enemies, focus, hidden, base,
+                                allow_hidden_fallback=allow_hidden_fallback)
+                    for base in natural]
         if rule.get("kind") == "目标及相邻":
             # 「攻击目标及目标相邻的2位精灵，合计造成900%攻击伤害」（潘多拉 7618，用户 2026-10-28 说明）：
             # 默认攻击目标（[集中]照常改写）+ 它上下左右相邻的存活精灵（同纵列 slot±1、同横排 slot±3），
@@ -1254,8 +1274,8 @@ class Engine(object):
         # 现在分两阶段：先按现有规则算 count 个**自然目标**（互不相同，规则/隐身口径不变），
         # 再对每个自然目标各套一次 [集中] 改写（允许重复），多段交给 _execute 的 segment_counts
         # （[灵力迷惑] 已是「同一单位占多个目标位」的先例）。
-        # 只改这一条分支：`各横排首位`/`纵列·横排`/`目标及相邻`/`目标与敌阵最后` 与单目标（count<=1）
-        # 仍走原来的逐位 exclude 路径（第十二轮合同：这四个分支与 pick_target 逐位不变）。
+        # 其它非通用分支：`各横排首位`/`目标及相邻`/`目标与敌阵最后` 与单目标（count<=1）
+        # 仍走原来的逐位 exclude 路径（纵列与横排已在第二十轮依据 J6-row 与尼莫妮vs女帝 #20 实测接入两阶段并段）。
         # 解神掌控/解神印记的早退分支（pick_target 里先于 [集中] 的两段）语义保持：**早退真的会触发**时
         # 整条走旧路径，不套 [集中] 改写（与改动前逐位相同）；只是带着状态、敌阵却没有对应状态的单位时
         # 早退根本不会触发，这时照常走两阶段（否则这些攻击者永远拿不到 [集中] 修正——t5 的 F3）。
