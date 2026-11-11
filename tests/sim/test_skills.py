@@ -70,6 +70,28 @@ def test_area_total_attack_parses_split_total():
     assert parse_skill("攻击敌阵所有精灵，合计造成900%攻击伤害")["attack"]["count"] == 9
 
 
+def test_row_total_attack_gains_horizontal_target_rule():
+    """「攻击1横排N位精灵，合计造成X%」要带横排规则（第二十一轮，桶 A 的 206581）。
+
+    官方原文 `SkillConfigSimple9999.as:4823-4825`（我自不休 6581 的超杀 206581）写的是
+    「攻击1横排2位精灵，合计造成600%攻击伤害」；同一分支的「1纵列」早就写了 `{"kind": "纵列"}`，
+    横排这一支之前漏了 ⇒ 退化成无约束的默认选目标（第二十轮桶 A 的 `nmn-vs-sbn` #19、
+    `尼莫妮vs女帝` #18）。范围（count / 合计分摊）本来就解析对了，这里只锁「补上规则、别改别的」。
+    """
+    for desc, count, total in (("攻击1横排2位精灵，合计造成600%攻击伤害", 2, 6.0),
+                               ("攻击1横排2位精灵，合计造成400%攻击伤害", 2, 4.0),
+                               ("攻击1横排2位精灵，合计造成800%攻击伤害", 2, 8.0),
+                               ("攻击1横排精灵，合计造成600%攻击伤害", 3, 6.0)):
+        attack = parse_skill(desc)["attack"]
+        assert attack["target_rule"] == {"kind": "横排"}, desc
+        assert attack["count"] == count and attack["split_total"] == total, desc
+    # 不是「1横排」的合计写法不许被这一支带走（行为零变化）
+    for desc in ("攻击3位精灵，合计造成900%攻击伤害",
+                 "攻击敌阵所有精灵，合计造成900%攻击伤害"):
+        assert "target_rule" not in parse_skill(desc)["attack"], desc
+    assert parse_skill("攻击1纵列精灵，合计造成300%攻击伤害")["attack"]["target_rule"] == {"kind": "纵列"}
+
+
 def test_regular_attack_does_not_gain_split_total():
     out = parse_skill("攻击1位精灵，造成200%攻击伤害")
 

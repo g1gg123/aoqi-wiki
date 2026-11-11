@@ -7,7 +7,7 @@ from aoqi_client.panel import parse_base_stats, sacred_plans
 from aoqi_sim.engine import Engine
 from aoqi_sim.inputs import (from_report, hero_entry, lineup_from_input, load_lineup, save_lineup,
                              skill_entry, slot_from_xy, from_formation)
-from aoqi_sim.model import normalize_input
+from aoqi_sim.model import TARGET_RULE_KINDS, normalize_input
 from tests.client.test_panel import EQUIP_NAMES, GIFT_NAMES, PROP_NAMES, STAGE, STAR, XML
 from tests.client.test_progression import CFG, RAW
 
@@ -107,6 +107,27 @@ def test_skill_entry_copies_target_rule():
     assert entry["target_rule"] == {"kind": "战力最高"} and entry["multiplier"] == 2.0
     assert entry["attack_range"] == "近身" and entry["damage_kind"] == "magic"
     assert entry["kind_hint"] == "ultimate" and entry["skill_class"] == official["209001"]
+
+
+def test_skill_entry_marks_row_total_attack_as_horizontal():
+    """装配链（`skill_entry`）里 206581 这类「攻击1横排N位精灵，合计造成X%」要带横排规则。
+
+    官方原文 `SkillConfigSimple9999.as:4823-4825`（我自不休 6581 的超杀 206581）：
+    「攻击1横排2位精灵，合计造成600%攻击伤害」⇒ 装配后 count=2、合计 600% 分摊到 2 位
+    （每位 300%）、`target_rule = {"kind": "横排"}`。缺这条规则时会退化成默认选目标，
+    正是第二十轮桶 A 的 `nmn-vs-sbn` #19 与 `尼莫妮vs女帝` #18。
+    """
+    desc = ("出手前，若自身有[龙尊权能]状态，则变为克制首位攻击目标的属性；\n"
+            "攻击1横排2位精灵，合计造成600%攻击伤害")
+    entry = skill_entry({"skills": {"206581": {"name": "万命归天吾执衡", "desc": desc}}}, "206581")
+    assert entry["id"] == 206581
+    assert entry["count"] == 2
+    assert entry["multiplier"] == 3.0 and entry["split_total"] == 6.0
+    assert entry["target_rule"] == {"kind": "横排"}
+    assert entry["clauses"] == ["出手前，若自身有[龙尊权能]状态，则变为克制首位攻击目标的属性"]
+    # 这个 kind 早在「攻击1横排N位精灵，造成X%伤害」（6802 星格）里就登记进输入校验白名单，
+    # 装配出的条目能直接过校验（2026-11 纵列曾因漏登记导致整份输入加载失败）
+    assert "横排" in TARGET_RULE_KINDS
 
 
 def test_skill_entry_no_attack_keeps_multiplier_unknown():

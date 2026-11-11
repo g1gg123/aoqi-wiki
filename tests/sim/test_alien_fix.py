@@ -13,6 +13,7 @@ from aoqi_sim.assemble import assemble_unit
 from aoqi_sim.engine import Engine
 from aoqi_sim.plugins import PluginError, load_dir, load_plugin, matches, select
 from aoqi_sim.skills import parse_skill
+from aoqi_sim.status import Status
 from tests.sim.last5_real_texts import REAL_TEXTS
 from tests.sim.simbuild import make_input, make_unit
 
@@ -275,6 +276,61 @@ def test_clone_still_counts_as_survivor_for_battle_end():
     eng.units["0:1"].alive, eng.units["0:1"].hp = False, 0
     outcome = eng.run()
     assert outcome["reason"] == "回合上限"
+
+
+# ---- 6855 超杀 206855 的异灵分支：攻击生命值最少的 3 位存活精灵（第二十一轮 t3 的锁）----
+#
+# 官方 `SkillConfigSimple9999.as:7175-7177`（6855 正序执律·秩序 的超杀 206855）原文：
+# 「攻击3位精灵，造成220%攻击伤害；出手后，吸收敌阵2点通灵之魂；异灵：攻击生命值最少的3位
+# 存活精灵，造成110%攻击伤害；出手后，降低敌阵2点通灵之魂」。第二十轮 28 条表把
+# `new-10-07-青年秩序` #13 登记成「异灵分支缺失」，实测这条分支**一直在**（解析 → 输入 alter →
+# `_alien_companion` → 引擎 `pick_by_rule`「生命值最少」），真机那次异灵攻击是记录 #14
+# （`si=206856`），引擎预测与真机完全一致；#13 是本体的普通 3 目标攻击（官方原文没有规则）。
+# 这 3 条锁只锁现状，不改行为。
+
+def test_order_6855_alien_ultimate_carries_lowest_health_rule():
+    """装配后：本体超杀保持「攻击3位精灵」（无选目标规则），异灵模板的超杀带「生命值最少」。"""
+    owner = assembled(6855, REAL_TEXTS[6855], 0, 0, 1, tags=["秩序"], element="21")
+    ultimate = owner["skills"]["ultimate"]
+    assert ultimate["id"] == 206855 and ultimate["count"] == 3 and ultimate["multiplier"] == 2.2
+    assert ultimate.get("target_rule") is None            # 官方原文「攻击3位精灵」没有规则
+    alien = owner["companion"]
+    assert alien["race_id"] == 6856
+    alien_ultimate = alien["skills"]["ultimate"]
+    assert alien_ultimate["id"] == 206856 and alien_ultimate["count"] == 3
+    assert alien_ultimate["multiplier"] == 1.1
+    assert alien_ultimate["target_rule"] == {"kind": "生命值最少"}
+    assert alien["skills"]["normal"].get("target_rule") is None
+
+
+def test_order_6855_alien_ultimate_picks_three_lowest_current_health():
+    """异灵超杀按**当前生命值**升序取 3 位（不是生命上限；与 6862 正理的同类实现同口径）。"""
+    owner = assembled(6855, REAL_TEXTS[6855], 0, 0, 1, tags=["秩序"], element="21")
+    foes = [make_unit(1, 2, 0, hp=1000, element="22"), make_unit(1, 3, 1, hp=900, element="22"),
+            make_unit(1, 4, 2, hp=800, element="22"), make_unit(1, 5, 3, hp=1200, element="22")]
+    eng = engine([owner, make_unit(0, 2, 1, element="21")] + foes)
+    alien = eng.units["0:1#异灵"]
+    skill = eng.skill_for(alien, "ultimate")
+    assert skill["target_rule"] == {"kind": "生命值最少"}
+    picked = eng.pick_targets(alien, skill, 3)
+    assert [eng.units[uid].hp for uid in picked] == [800, 900, 1000]     # 1200 被跳过
+
+
+def test_order_6855_alien_ultimate_still_follows_concentration():
+    """「生命值最少」仍吃 [集中]：三个目标位逐位改写并段到持有者（3 段）。"""
+    big = 10 ** 9
+    owner = assembled(6855, REAL_TEXTS[6855], 0, 0, 1, tags=["秩序"], element="21")
+    foes = [make_unit(1, 2, 0, hp=big, element="22"), make_unit(1, 3, 1, hp=big, element="22"),
+            make_unit(1, 4, 2, hp=big, element="22")]
+    eng = engine([owner, make_unit(0, 2, 1, element="21")] + foes)
+    alien = eng.units["0:1#异灵"]
+    eng.add_status("1:4", Status("集中·全体", "测试"), "测试")
+    skill = eng.skill_for(alien, "ultimate")
+    assert eng.pick_targets(alien, skill, 3) == ["1:4", "1:4", "1:4"]
+    start = len(eng.log)
+    eng.execute(alien, "ultimate", skill)
+    assert [(e.get("target"), e.get("segment")) for e in eng.log[start:] if e.get("type") == "伤害"] == [
+        ("1:4", 1), ("1:4", 2), ("1:4", 3)]
 
 
 # ---- 异灵不分[龙尊权能]（规格第四节 5）----

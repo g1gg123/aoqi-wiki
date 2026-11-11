@@ -219,12 +219,25 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
         candidates = [enemy for enemy in enemies
                       if row_of(enemy[1]) == row_of(base_slot) and depth_of(enemy[1]) == depth]
         return min(candidates, key=lambda e: e[0])[0] if candidates else base
-    if kind == "纵列":
-        candidates = [enemy for enemy in enemies if depth_of(enemy[1]) == depth_of(base_slot)]
-        return min(candidates, key=lambda e: (e[1], e[0]))[0] if candidates else base
-    if kind == "横排":
-        candidates = [enemy for enemy in enemies if row_of(enemy[1]) == row_of(base_slot)]
-        return min(candidates, key=lambda e: (e[1], e[0]))[0] if candidates else base
+    if kind in ("纵列", "横排"):
+        # 「攻击1纵列精灵」/「攻击1横排N位精灵」的**单目标**路径（重放 `target` 检查、
+        # `Engine.pick_targets` 的 `count <= 1` 与解神早退位）：自然范围由**不含 [集中]** 的自然首选
+        # 决定，再对这个自然行首/列首套一次 [集中] 改写——与 `Engine.pick_targets` 的两阶段同序
+        # （`ignore_focus` 取自然首选 → 该行/列前 count 位 → 逐位 `apply_focus`）。
+        # 旧写法先用**已被 [集中] 改写**的 base 定行/列、再取行首/列首，等于把集中持有者又换回
+        # 同行/同列的首格（2026-11-11 第二十一轮 t6：`new-10-05-尼莫妮vs女帝` target 模块 65→60；
+        # 无 [集中] 时两种写法逐位相同）。
+        natural = pick_with_status(attacker_slot, enemies, {}, hidden,
+                                   allow_hidden_fallback=allow_hidden_fallback)
+        if natural is None:
+            return None
+        natural_slot = next(slot for uid, slot in enemies if uid == natural)
+        same_line = ((lambda slot: depth_of(slot) == depth_of(natural_slot)) if kind == "纵列"
+                     else (lambda slot: row_of(slot) == row_of(natural_slot)))
+        candidates = [enemy for enemy in enemies if same_line(enemy[1])]
+        front = min(candidates, key=lambda e: (e[1], e[0]))[0] if candidates else natural
+        return apply_focus(attacker_slot, enemies, focus, hidden, front,
+                           allow_hidden_fallback=allow_hidden_fallback)
     if kind in ("战力最高", "战力最低"):
         candidates = _visible_or_all(enemies, hidden, allow_hidden_fallback)
         if not candidates:

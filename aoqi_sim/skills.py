@@ -253,6 +253,13 @@ def parse_skill(desc, classification=None):
             match = total
             if total.group(1) == "1纵列":
                 target_rule = {"kind": "纵列"}
+            elif total.group(1).startswith("1横排"):
+                # 「攻击1横排2位精灵，合计造成600%攻击伤害」（我自不休 6581 的超杀 206581，官方
+                # SkillConfigSimple9999.as:4823-4825 原文）与「攻击1横排精灵，合计造成600%攻击伤害」
+                # （影月 6989 的 206989）：官方原文写明攻击范围是 1 横排，与同一条分支里的「1纵列」
+                # 是同一套口径 ⇒ 补上横排规则，别退化成无约束的默认选目标（第二十轮桶 A 的
+                # nmn-vs-sbn #19、尼莫妮vs女帝 #18）。count 与合计分摊的解析不变。
+                target_rule = {"kind": "横排"}
         else:
             count = int(m.group(1))
             split_total = None
@@ -285,7 +292,8 @@ def parse_skill(desc, classification=None):
         elif (row_count is not None or column is not None or lowest_health is not None
               or able is not None or target_and_last is not None or target_adjacent is not None):
             attack["target_rule"] = target_rule
-        elif total is not None and total.group(1) == "1纵列":
+        elif total is not None and (total.group(1) == "1纵列"
+                                    or total.group(1).startswith("1横排")):
             attack["target_rule"] = target_rule
         if total is not None or target_adjacent is not None:
             attack["split_total"] = split_total

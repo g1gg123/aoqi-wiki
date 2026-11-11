@@ -44,6 +44,7 @@ import pytest
 
 from aoqi_sim.engine import Engine
 from aoqi_sim.rules.target import apply_focus, pick_with_status
+from aoqi_sim.skills import parse_skill
 from aoqi_sim.status import Status
 from tests.sim.simbuild import make_input, make_unit
 
@@ -620,5 +621,59 @@ def test_row_and_column_without_focus_keep_natural_separate_targets():
                           make_unit(1, 6, 6, hp=BIG)])
     assert engine.pick_targets(engine.units[ATTACKER], dict(row_skill), 3) == ["1:2", "1:5", "1:6"]
     assert engine.pick_targets(engine.units[ATTACKER], dict(col_skill), 3) == ["1:2", "1:3", "1:4"]
+
+
+# ---- 2026-11-11 第二十一轮：官方「攻击1横排N位精灵，合计造成X%」解析出的横排规则接进同一支 ----
+
+def test_parsed_row_total_skill_merges_two_segments_on_focus_holder():
+    """第二十一轮：官方 206581 原文解析出的横排规则，在 [集中·全体] 下逐位改写并段。
+
+    原文（`SkillConfigSimple9999.as:4823-4825`，我自不休 6581 超杀）：
+    「攻击1横排2位精灵，合计造成600%攻击伤害」⇒ `parse_skill` 给出 count=2 与
+    `target_rule = {"kind": "横排"}`；装配后走 `pick_targets` 的「横排」两阶段分支。
+
+    站位：攻击者 slot 6（横排 0、纵深 2）；敌方 1:2(slot 0)、1:3(slot 3) 在横排 0，
+    1:5(slot 1) 持 [集中·全体]。自然目标 = [1:2, 1:3]（同横排按格子编号取 2 位）；
+    第二阶段两位都被改写并段到 1:5 ⇒ `['1:5', '1:5']`、1:5 吃 2 段。
+    修复前这条技能没有规则，退化到默认选目标（跨排选 2 位），这正是第二十轮桶 A 的
+    `new-10-05-nmn-vs-sbn` #19 / `new-10-05-尼莫妮vs女帝` #18 的形态。
+    """
+    parsed = dict(parse_skill("攻击1横排2位精灵，合计造成600%攻击伤害")["attack"], id=206581)
+    assert parsed["target_rule"] == {"kind": "横排"} and parsed["count"] == 2
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 3, hp=BIG),
+                          make_unit(1, 5, 1, hp=BIG)])
+    add(engine, "1:5", "集中·全体")
+    assert engine.pick_targets(engine.units[ATTACKER], dict(parsed), 2) == ["1:5", "1:5"]
+    assert attack(engine, parsed) == [("1:5", 1), ("1:5", 2)]
+
+
+def test_parsed_row_total_skill_hits_once_when_the_row_has_one_alive():
+    """第二十一轮：#18 的形态——目标横排只剩 1 只存活 ⇒ 横排自然目标 1 位、改写后 1 段。
+
+    真机 `new-10-05-尼莫妮vs女帝` #18 是 `1:3362×1`（Row 2 只剩一只存活）；
+    修复前引擎按默认选目标跨排多选了 1 位（`1:3362×2`）。
+    """
+    parsed = dict(parse_skill("攻击1横排2位精灵，合计造成600%攻击伤害")["attack"], id=206581)
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 5, 1, hp=BIG)])
+    add(engine, "1:5", "集中·全体")
+    assert engine.pick_targets(engine.units[ATTACKER], dict(parsed), 2) == ["1:5"]
+    assert attack(engine, parsed) == [("1:5", 1)]
+
+
+def test_parsed_row_total_skill_single_target_keeps_focus_holder():
+    """第二十一轮 t6：206581（1 横排 2 位）的**单目标**路径也要保住 [集中] 改写。
+
+    单目标路径服务重放的 `target` 检查、`pick_targets` 的 `count <= 1` 与解神早退位。站位：
+    攻击者 slot 6（横排 0）；敌阵 1:2(slot 0)、1:3(slot 3) 在横排 0，1:9(slot 1)、1:5(slot 4)
+    在横排 1，其中 1:5 持 [集中·全体]。自然行首 = 1:2 ⇒ 改写一次 ⇒ **1:5**；
+    旧写法（先改写成 1:5、再取横排 1 的行首）会返回 1:9，把集中持有者换掉。
+    多目标路径不受影响：自然行 0 的 2 位并段到持有者（`['1:5', '1:5']`）。
+    """
+    parsed = dict(parse_skill("攻击1横排2位精灵，合计造成600%攻击伤害")["attack"], id=206581)
+    engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 3, hp=BIG),
+                          make_unit(1, 9, 1, hp=BIG), make_unit(1, 5, 4, hp=BIG)])
+    add(engine, "1:5", "集中·全体")
+    assert engine.pick_target(engine.units[ATTACKER], dict(parsed)) == "1:5"
+    assert engine.pick_targets(engine.units[ATTACKER], dict(parsed), 2) == ["1:5", "1:5"]
 
 

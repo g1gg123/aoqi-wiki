@@ -130,6 +130,23 @@ def test_real_buxiu_gains_its_own_domain_only(race, domain):
             assert not engine.statuses.has("0:%d" % race, other)
 
 
+def test_real_buxiu_ultimate_is_one_row_two_targets():
+    """6581 我自不休超杀 206581：官方 `SkillConfigSimple9999.as:4823-4825` 原文是
+    「攻击1横排2位精灵，合计造成600%攻击伤害」⇒ 整段装配后必须带横排规则、count=2、
+    合计 600% 按 2 位分摊（每位 300%）。缺这条规则就退化成无约束的默认选目标，
+    正是第二十轮桶 A 的 `new-10-05-nmn-vs-sbn` #19 与 `new-10-05-尼莫妮vs女帝` #18。
+    400% 档（6576/6591）同形，一起锁。
+    """
+    for race, total in ((6581, 6.0), (6576, 4.0)):
+        unit = real_unit(race)
+        out = attach_real(unit, race, ENTRY_PLUGINS)
+        assert out["clauses"] == [] and out["entries"] == []
+        ultimate = unit["skills"]["ultimate"]
+        assert ultimate["count"] == 2, race
+        assert ultimate["split_total"] == total and ultimate["multiplier"] == total / 2, race
+        assert ultimate["target_rule"] == {"kind": "横排"}, race
+
+
 # ---- 女仆助力（6933/7523）----
 
 def test_real_maid_spirits_attach_their_plugins_and_need_the_king():
