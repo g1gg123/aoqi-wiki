@@ -30,7 +30,8 @@ from tests.sim.test_trial_mode import RECIPE
 
 ALL_PLUGINS = load_dir("plugins")
 ENTRY_PLUGINS = load_dir("plugins/entries")
-HERO_PLUGIN_IDS = ("英雄技:306362", "英雄技:306641", "英雄技:307434", "英雄技:307517", "英雄技:307605")
+HERO_PLUGIN_IDS = ("英雄技:306362", "英雄技:306641", "英雄技:307434", "英雄技:307517", "英雄技:307605",
+                   "英雄技:306722")
 
 # 合成 raceId → (图鉴职业, 属性, 英雄技号)。测试不依赖真实 raceId，只有 heroSkillNo/职业/属性参与判定。
 RACE_SPEC = {
@@ -106,7 +107,7 @@ def _enemy(**kw):
 # ---------------------------------------------------------------- H1 通用入口
 
 def test_h1_登记表按hero_skill_id索引且原文是当前资源口径():
-    assert sorted(heroes.HERO_PLUGINS) == [306362, 306641, 307434, 307517, 307605]
+    assert sorted(heroes.HERO_PLUGINS) == [306362, 306641, 306722, 307434, 307517, 307605]
     for sid, plugin in heroes.HERO_PLUGINS.items():
         assert plugin["hero"]["skill_id"] == sid
         assert plugin["id"] == "英雄技:%d" % sid

@@ -1509,6 +1509,9 @@ def _apply_hero_plugin(plugin, units, team, src, warnings):
     name = heroes.hero_skill_name(src, skill_id) if src is not None else plugin["name"]
     text = (heroes.hero_skill_text(src, skill_id) if src is not None else None) or hero["text"]
     info = {"skill_id": skill_id, "name": name, "text": text, "plugin": plugin["id"]}
+    # 插件 note 里的口径与「未建模 / 推定」清单原样带进 sources.hero_skill，评审与账本按它核对
+    if plugin.get("note"):
+        info["note"] = plugin["note"]
     if text != hero["text"]:
         warnings.append("英雄技 %d「%s」的当前原文与插件登记不一致，效果按插件实现（差异需重核）"
                         % (skill_id, name))

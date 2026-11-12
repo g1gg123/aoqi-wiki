@@ -240,6 +240,9 @@ class Engine(object):
         self.last_predicted_damage = None
         self.complete_turns = 0                   # 双方完整回合合计
         self.team_turns = {0: 0, 1: 0}            # 各阵营自己的完整回合数
+        # 本大回合内各阵营已完成第几个自己阵营的完整回合（音织 6722 英雄技 306722 的
+        # 「第1、3个己阵完整回合结束时」用它判定；每个大回合开始时清零，见 begin_round）
+        self.round_team_turns = {0: 0, 1: 0}
         self.last_turn_side = None                 # 上一个开始完整回合的阵营（闪避灵力只在换边时扣）
         self.round_element_ults = defaultdict(int)  # (阵营, 属性) → 本大回合超杀次数（大回合开始清零）
         self._in_start = False                    # 正在执行开战钩子（见 _snapshot_hold）
@@ -650,6 +653,8 @@ class Engine(object):
         from . import carry_runtime
         carry_runtime.begin_round(self)
         self.round_element_ults.clear()
+        # 「本大回合内第几个己阵完整回合」按大回合重新数（[净化]类「第1、3个己阵完整回合结束时」）
+        self.round_team_turns = {0: 0, 1: 0}
         for u in self.units.values():
             self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
             self.unit_counters[(u.uid, "本大回合出手次数")] = 0
@@ -735,6 +740,7 @@ class Engine(object):
     def end_turn(self, side):
         """一方的一个完整回合结束：结束钩子 → 所有结束钩子结算后的钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
         self.team_turns[side] += 1
+        self.round_team_turns[side] = self.round_team_turns.get(side, 0) + 1
         # 「持续N个完整回合（双方完整回合都计）」的状态先递减：钩子里新获得的这类状态因此能活到下一个完整回合结束
         for unit in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
             self._tick(unit.uid, "双方完整回合")

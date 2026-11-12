@@ -41,7 +41,10 @@ UNMODELED_HERO_SKILLS = {}
 # start_checks 支持的静态选择器：装配期没有引擎，只能算静态位置关系
 STATIC_CHECK_SELECTORS = ("自身身前相邻1位精灵",)
 
-REQUIRE_KEYS = ("element_count_gte", "element_kinds_gte", "job_count_gte", "base_job_kinds_gte")
+# 「己阵使用神盾、神攻精灵大于等于N位」（音织 6722 英雄技 306722，2026-11-12）：按基础职业求和，
+# 口径与 job_count_gte 相同（只数上阵主精灵 + 契约精灵，属性/职业取开战时的值）
+REQUIRE_KEYS = ("element_count_gte", "element_kinds_gte", "job_count_gte", "base_job_kinds_gte",
+                "job_sum_gte")
 
 # 英雄技开战条件的计数对象（F 系列 S1，2026-10-21；用户对 E12 的回答）：
 #   计入：上阵主精灵 + 契约精灵（战报「契约」与阵型代码「召唤」，见 model.CONTRACT_KINDS）；
@@ -117,6 +120,20 @@ def check_requires(requires, where="hero.requires"):
                 if not (isinstance(n, int) and not isinstance(n, bool) and n >= 1):
                     raise PluginError("%s.job_count_gte：%s 的数量应为正整数" % (where, job))
             out[key] = {"jobs": dict(jobs)}
+        elif key == "job_sum_gte":              # {jobs: {基础职业名: 权重}, n: 正整数}
+            if not (isinstance(value, dict) and set(value) == {"jobs", "n"}
+                    and isinstance(value["jobs"], dict) and value["jobs"]
+                    and isinstance(value["n"], int) and not isinstance(value["n"], bool)
+                    and value["n"] >= 1):
+                raise PluginError("%s.job_sum_gte 应为 {jobs: {基础职业名: 正整数}, n: 正整数}" % where)
+            unknown_jobs = sorted(set(value["jobs"]) - set(BASE_JOBS))
+            if unknown_jobs:
+                raise PluginError("%s.job_sum_gte：未知基础职业 %s（可用：%s）"
+                                  % (where, "、".join(unknown_jobs), "、".join(BASE_JOBS)))
+            for job, weight in value["jobs"].items():
+                if not (isinstance(weight, int) and not isinstance(weight, bool) and weight >= 1):
+                    raise PluginError("%s.job_sum_gte：%s 的权重应为正整数" % (where, job))
+            out[key] = {"jobs": dict(value["jobs"]), "n": value["n"]}
         else:                                   # base_job_kinds_gte
             if not (isinstance(value, int) and not isinstance(value, bool) and value >= 1):
                 raise PluginError("%s.base_job_kinds_gte 应为正整数" % where)
@@ -182,6 +199,9 @@ def build_hero_registry(path=None):
         skill_id = hero["skill_id"]
         if skill_id in by_skill:
             raise PluginError("英雄技 %d 的插件重复：%s" % (skill_id, full))
+        # load_plugin 的规范化结果不带 note；原文里的口径/未建模清单要进 sources.hero_skill，这里补回去
+        if isinstance(data.get("note"), str) and data["note"]:
+            plugin["note"] = data["note"]
         by_skill[skill_id] = plugin
     return by_skill
 
@@ -341,6 +361,11 @@ def evaluate_requires(requires, units, team):
             if counts["base_job_kinds"] < want:
                 reasons.append("上阵主精灵与契约精灵只有 %d 种基础职业（%s），少于 %d 种"
                                % (counts["base_job_kinds"], "、".join(base_jobs) or "无", want))
+        elif key == "job_sum_gte":
+            total = sum(counts["jobs"].get(job, 0) * weight for job, weight in want["jobs"].items())
+            if total < want["n"]:
+                reasons.append("%s精灵合计 %d 位，少于 %d 位"
+                               % ("、".join(want["jobs"]), total, want["n"]))
     return {"active": not reasons, "reason": "；".join(reasons), "counts": counts}
 
 

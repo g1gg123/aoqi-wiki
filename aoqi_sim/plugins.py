@@ -46,6 +46,9 @@ ROUND_ATTACKED_COUNTER = "完整回合内受到攻击次数"
 SHIELD_LOSS_COUNTER = "累计减少灵盾值"
 _LOWEST_HEALTH_SELECTOR = re.compile(r"^己阵(存活)?生命值最低([1-9])位$")
 _ENEMY_BLOCK_POWER_SELECTOR = re.compile(r"^敌阵格挡之力最多([1-9])位$")
+# 「选择己阵拥有[格挡之力]最多且大于等于N点的M位精灵」（音织 6722 英雄技 306722）：
+# 先按格挡之力点数降序（并列按格子、uid），只保留点数 ≥ 阈值者，再取前 M 位
+_OWN_BLOCK_POWER_SELECTOR = re.compile(r"^己阵格挡之力最多且大于等于(\d+)点([1-9])位$")
 _ROW_VIGOUR_SELECTOR = re.compile(r"^目标同横排气势最高([1-9])位$")
 _ROW_DEFENSE_SELECTOR = re.compile(r"^同横排双防最大值最低其他([1-9])位$")
 # 「己阵站位最后的4位神平衡精灵(不包括自身)」（阿洛伊斯 6618 天命）：纵深从大到小取 N 位，
@@ -160,7 +163,8 @@ def is_registered_selector(selector):
     """检查插件可用的静态选择器和按数量展开的动态选择器。"""
     return isinstance(selector, str) and (selector in SELECTORS or any(
         pattern.fullmatch(selector) is not None
-        for pattern in (_ENEMY_BLOCK_POWER_SELECTOR, _ROW_VIGOUR_SELECTOR, _ROW_DEFENSE_SELECTOR,
+        for pattern in (_ENEMY_BLOCK_POWER_SELECTOR, _OWN_BLOCK_POWER_SELECTOR,
+                        _ROW_VIGOUR_SELECTOR, _ROW_DEFENSE_SELECTOR,
                         _OWN_BACK_SELECTOR, _OWN_FRONT_SELECTOR, _LOWEST_HEALTH_PRIORITY_SELECTOR,
                         _STATUS_HOLDER_SELECTOR, _DEAD_HIGHEST_HP_SELECTOR,
                         _ENEMY_RANDOM_PRIORITY_SELECTOR, _ATTACK_TARGET_BACK_SELECTOR,
@@ -205,6 +209,8 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "owner.team_sex_count_lte", "owner.team_same_element_count_gte", "team.actions_gte",
               "target.race_in", "owner.race_in", "team.psychic_count_lte_enemy")
 CONDITIONS = CONDITIONS + ("owner.alive", "owner.hp_gt")
+# 音织 6722 英雄技 306722（2026-11-12）：事件阵营在当前大回合内已完成第几个自己阵营的完整回合
+CONDITIONS = CONDITIONS + ("event.team_turns_in",)
 # 第 2 批 C1 新增：站位/状态持有者/资源阈值等条件
 CONDITIONS = CONDITIONS + ("owner.hp_rate_lt", "event.distinct_index_eq", "event.distinct_index_gte",
                            "team.status_all_dead", "team.resource_gte", "enemy.same_slot_alive",
@@ -422,6 +428,10 @@ def _check_trigger(t, where, declared=()):
         if key == "event.team_turns_mod" and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 event.team_turns_mod 应为正整数" % where)
+        if key == "event.team_turns_in" and (
+                not isinstance(value, list) or not value
+                or not all(isinstance(n, int) and not isinstance(n, bool) and n >= 1 for n in value)):
+            raise PluginError("%s：条件 event.team_turns_in 应为正整数列表（如 [1, 3]）" % where)
         if key in ("event.psychic_consumed_gte", "owner.psychic_total_gte") and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 %s 应为正整数" % (where, key))
@@ -1296,6 +1306,14 @@ def matches(cond, ctx, report_unsupported=None):
             if engine.team_turns.get(event_team, 0) % want != 0:
                 return False
             continue
+        if key == "event.team_turns_in":
+            engine, event_team = ctx.get("engine"), ctx.get("event_team")
+            if engine is None or event_team is None:
+                return False
+            nth = engine.round_team_turns.get(event_team, 0)
+            if nth not in set(want):
+                return False
+            continue
         if key == "event.psychic_consumed_gte":
             consumed = ctx.get("psychic_consumed")
             if consumed is None or consumed < want:
@@ -2146,6 +2164,16 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
                         key=lambda u: (-(engine.counter(u.uid, "格挡之力") if engine is not None else 0),
                                        u.slot, u.uid))[:count]
+    elif _OWN_BLOCK_POWER_SELECTOR.fullmatch(selector):
+        # 「己阵拥有[格挡之力]最多且大于等于N点的M位精灵」（音织 6722 英雄技 306722）：
+        # 只在己阵存活单位里选，按格挡之力点数降序（并列按格子、uid），点数不足阈值的一律不选
+        match = _OWN_BLOCK_POWER_SELECTOR.fullmatch(selector)
+        threshold, count = int(match.group(1)), int(match.group(2))
+        engine = ctx.get("engine")
+        points = {u.uid: (engine.counter(u.uid, "格挡之力") if engine is not None else 0) for u in units.values()}
+        picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive
+                         and points[u.uid] >= threshold),
+                        key=lambda u: (-points[u.uid], u.slot, u.uid))[:count]
     elif selector.startswith("己阵生命值上限最高"):
         count = int(selector[len("己阵生命值上限最高"):-1])
         picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive),

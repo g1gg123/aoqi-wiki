@@ -368,7 +368,7 @@ def test_新增条件enemy_resource_between的校验与判定():
 
 
 def test_英雄技登记表与规则状态已更新():
-    assert sorted(heroes.HERO_PLUGINS) == [306362, 306641, 307434, 307517, 307605]
+    assert sorted(heroes.HERO_PLUGINS) == [306362, 306641, 306722, 307434, 307517, 307605]
     assert heroes.UNMODELED_HERO_SKILLS == {}
     from aoqi_sim.rules import RULE_STATUS
     assert RESOURCE in RULE_STATUS and "最低减到 0" in RULE_STATUS[RESOURCE]
