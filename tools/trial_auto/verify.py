@@ -276,18 +276,26 @@ def _check_whiteboard(fighters, whiteboard, hero_hp=None, teams=None, hero_skill
     `hero_skill_hp` 是 `{"left": N, "right": M}`：该场代码声明的**英雄技**属性效果里的
     「生命值提升 N 点」（2026-11-04 B1：7266 英雄技 307266 给己阵精灵 +50000，同阵白板也吃，
     战报 1000054474 = 10 亿 + 50000 + 4474 浮动）。核对时按朝向把对应一侧的加成加进预期。
+
+    多只白板（2026-11-12 t17）：批次 JSON 只有一份**批次级**「生命」声明，而每格白板在游戏里
+    各自有一套滑条设定，逐只硬套必然误判（n4-d-41439 就因此停批）。所以白板单位多于 1 只、且
+    朝向已确认时改判：只要有一只落在窗口内就算通过，其余只进 rows 并在 notes 里写明「未核对」；
+    一只都不在窗口内才失败，并把逐只的差异都列进 problems（不掩盖真实的重置/写错）。单只场次与
+    「朝向未确认」仍走原来的逐只严格判定，逐位不变。返回值因此是 (rows, problems, notes)。
     """
     rows = []
     problems = []
+    notes = []
     declared = _int_or_none(whiteboard.get("生命"))
     if declared is None:
-        return rows, ["批次白板声明缺少「生命」，无法核对白板开战生命"]
+        return rows, ["批次白板声明缺少「生命」，无法核对白板开战生命"], notes
     bonus_by_team = {}
     if callable(hero_hp) and teams:
         try:
             bonus_by_team = hero_hp(fighters) or {}
         except Exception:  # noqa: BLE001 注入的解析器坏掉时按无加成处理，不能因此误判通过
             bonus_by_team = {}
+    checked = []          # [(row, 是否落在窗口内, 不符说明或 None)]，顺序同战报单位
     for fighter in fighters:
         race = _int_or_none(fighter.get("race_id"))
         if race is None or race not in WHITEBOARD_RACES:
@@ -306,25 +314,52 @@ def _check_whiteboard(fighters, whiteboard, hero_hp=None, teams=None, hero_skill
         row = {"team": team, "slot": slot, "max_hp": max_hp, "declared": declared,
                "hero_hp": bonus, "hero_skill_hp": skill_bonus, "diff": None}
         if max_hp is None:
-            problems.append("白板（%s 阵营 %s 号格）战报没有开战生命上限，无法核对白板声明"
-                            % (team, slot))
-            rows.append(row)
+            checked.append((row, False,
+                            "白板（%s 阵营 %s 号格）战报没有开战生命上限，无法核对白板声明"
+                            % (team, slot)))
             continue
         diff = max_hp - declared
         row["diff"] = diff
-        rows.append(row)
-        if not total_bonus <= diff <= total_bonus + WHITEBOARD_HP_BONUS_MAX:
-            parts = []
-            if bonus:
-                parts.append("超级英雄生命定值 +%d" % bonus)
-            if skill_bonus:
-                parts.append("英雄技属性生命 +%d" % skill_bonus)
-            extra = ("（含同阵 %s）" % "、".join(parts)) if parts else ""
-            problems.append("白板开战生命不符：%s 阵营 %s 号格 战报 %d，声明生命 %d%s"
-                            "（差 %d，应在 %d–%d，说明白板数值被重置或声明写错）"
-                            % (team, slot, max_hp, declared, extra, diff,
-                               total_bonus, total_bonus + WHITEBOARD_HP_BONUS_MAX))
-    return rows, problems
+        if total_bonus <= diff <= total_bonus + WHITEBOARD_HP_BONUS_MAX:
+            checked.append((row, True, None))
+            continue
+        parts = []
+        if bonus:
+            parts.append("超级英雄生命定值 +%d" % bonus)
+        if skill_bonus:
+            parts.append("英雄技属性生命 +%d" % skill_bonus)
+        extra = ("（含同阵 %s）" % "、".join(parts)) if parts else ""
+        checked.append((row, False,
+                        "白板开战生命不符：%s 阵营 %s 号格 战报 %d，声明生命 %d%s"
+                        "（差 %d，应在 %d–%d，说明白板数值被重置或声明写错）"
+                        % (team, slot, max_hp, declared, extra, diff,
+                           total_bonus, total_bonus + WHITEBOARD_HP_BONUS_MAX)))
+    rows = [item[0] for item in checked]
+    # 单只白板 / 朝向未确认：逐只严格核对，与旧行为逐位相同（teams 为空时加成按 0，多白板也照旧硬核）
+    if len(checked) <= 1 or not teams:
+        problems = [text for _row, _inside, text in checked if text]
+        return rows, problems, notes
+    # 多只白板（lineup 禁止同侧多格，实际只会两侧各 1 只）：批次 JSON 只有一份**批次级**「生命」
+    # 声明，硬套到每一只必然误判（2026-11-12 t17 定位、n4-d-41439 停批）。只要有一只落在窗口内就
+    # 算通过，其余只进 rows 并在 notes 里写明未核对；一只都不在窗口内才失败，并逐只列出差异。
+    inside = [item[0] for item in checked if item[1]]
+    outside = [item[0] for item in checked if not item[1]]
+    inside_desc = "、".join("%s 阵营 %s 号格" % (row["team"], row["slot"]) for row in inside)
+    outside_desc = "、".join("%s 阵营 %s 号格" % (row["team"], row["slot"]) for row in outside)
+    if not inside:
+        problems = [text for _row, _inside, text in checked if text]
+        notes.append("多白板场（%d 只）：没有一只落在声明窗口内，逐只列出差异"
+                     "（批次只有一份「生命」声明，这一场说明白板数值被重置或声明写错）"
+                     % len(checked))
+        return rows, problems, notes
+    if outside:
+        notes.append("多白板场（%d 只）：%s 在声明窗口内 ⇒ 通过；%s 未核对"
+                     "（批次只有一份「生命」声明，多白板时按窗口内的那一只判定）"
+                     % (len(checked), inside_desc, outside_desc))
+    else:
+        notes.append("多白板场（%d 只）：%s 都在声明窗口内 ⇒ 通过"
+                     % (len(checked), inside_desc))
+    return rows, problems, notes
 
 
 # ---------------------------------------------------------------- 对外入口
@@ -379,10 +414,11 @@ def verify_battle(battle, left_code, right_code, base_of, whiteboard=None, hero_
         result = _result(True, None, left_team, len(passing) > 1, [], checked["notes"])
         if whiteboard is not None:
             # 只把**已核对通过的那个朝向**的两支阵营的官方生命定值计进去
-            rows, problems = _check_whiteboard(fighters, whiteboard, hero_hp=hero_hp,
-                                               teams=(left_team, right_team),
-                                               hero_skill_hp=hero_skill_hp)
+            rows, problems, board_notes = _check_whiteboard(
+                fighters, whiteboard, hero_hp=hero_hp,
+                teams=(left_team, right_team), hero_skill_hp=hero_skill_hp)
             result["whiteboard"] = rows
+            result["notes"].extend(board_notes)
             if problems:
                 result["ok"] = False
                 result["kind"] = "whiteboard"

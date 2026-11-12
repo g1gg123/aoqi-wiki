@@ -670,8 +670,10 @@ def test_setup_lines_print_cultivation_per_experiment():
 
 
 def test_dry_run_prints_cultivation(tmp_path, capsys, monkeypatch):
+    # 2026-11-12：--dry-run 现在会离线读缓存做资源级预检，但**仍然不联网**
     monkeypatch.setattr(run_batch, "fetch_all",
-                        lambda *_a, **_k: pytest.fail("--dry-run 不该加载资源"))
+                        lambda *_a, **_k: pytest.fail("--dry-run 不许联网"))
+    monkeypatch.setattr(run_batch, "_load_src_offline", lambda _dir: ({"dictionary": {}}, None))
     path = tmp_path / "batch.json"
     path.write_text(json.dumps({
         "name": "养成批次",

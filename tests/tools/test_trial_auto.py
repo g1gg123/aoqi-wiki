@@ -1447,11 +1447,17 @@ def test_summary_lines_output_dir():
     assert "没有停批" in text
 
 
-def test_dry_run_does_not_load_resources(monkeypatch, tmp_path):
+def test_dry_run_reads_offline_but_never_networks(monkeypatch, tmp_path):
+    """2026-11-12：--dry-run 会离线读缓存做资源级预检（英雄技/契约），但**仍然不联网**。"""
     def _boom(*_args, **_kwargs):
-        raise AssertionError("--dry-run 不应加载官方资源")
+        raise AssertionError("--dry-run 不许联网（fetch_all 被调用）")
 
     monkeypatch.setattr(run_batch_mod, "fetch_all", _boom)
+
+    def _no_cache(*_args, **_kwargs):
+        raise RuntimeError("缓存里没有 start.xml")
+
+    monkeypatch.setattr(run_batch_mod, "offline_fetch", _no_cache)
     path = tmp_path / "batch.json"
     path.write_text(json.dumps(_batch_obj(), ensure_ascii=False), encoding="utf-8")
     code = run_batch_mod.main(["--batch", str(path), "--out", str(tmp_path / "out"),

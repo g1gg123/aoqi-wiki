@@ -20,14 +20,18 @@
 - `--debug-skip-import` 故意跳过某一侧的导入制造错配（只用于验证错配停批，不能当实验数据）；
 - **左阵皮肤检查**（2026-10-26 M1 实测：左阵用未拥有的皮肤会被游戏静默拒绝、不弹任何提示）：
   加载官方资源后、确认设定前检查每条实验 `left_code` 的 `r`（含 `a` 里的关联精灵），
-  发现皮肤逐条打印并退出码 2；`--allow-left-skins` 时只告警继续。`--dry-run` 不加载资源、
-  不做这项检查；
+  发现皮肤逐条打印并退出码 2；`--allow-left-skins` 时只告警继续。`--dry-run` 不做这项检查；
 - 启动时加载官方图鉴（战报核对需要 raceId→本体映射）：加载失败**拒绝启动**，
   不退回「不核对」；加载后先打印白板设定/手动设定，确认游戏里的实际状态后按回车开始；
 - 跑批期间阻止系统睡眠，每场开始前检测锁屏（锁定即停批）；
 - 坐标与状态探针还没校准（`ui_trial.py` 里全是占位值）时拒绝真机跑批（退出码 4），
   真机校准由后续里程碑在用户本机完成；
-- `--dry-run` 只解析批次 + 预检阵型代码，不驱动游戏、不加载资源、不需要管理员。
+- `--dry-run` 解析批次 + 预检阵型代码 + **离线**资源级预检（英雄技 / 召唤师契约，只读 cache/、
+  不联网），不驱动游戏、不需要管理员。资源不可用时退回「只做代码预检」并明确打印
+  「资源不可用，英雄技/契约未查」；代码问题退出码 1、英雄技/契约问题 2（与真跑一致）；左阵
+  皮肤检查仍只在真跑做（规格 2.1），`--dry-run` 不查；
+- `--dry-run-resources`：只做同一套预检，但**要求资源可用**，读不到离线缓存就退出码 3
+  （用来确认「预检真的查了英雄技/契约」，不让资源缺失被静默吞掉）。
 
 退出码：0 全部成功且未停批；1 有失败、停批或中止；2 批次文件/参数有误；
 3 环境问题（非管理员、找不到窗口、视口不符、官方资源不可用等）；4 坐标/探针未校准。
@@ -44,7 +48,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from aoqi_client.formation_code import base_race_of, game_parse     # noqa: E402
-from aoqi_client.resources import Downloader, fetch_all       # noqa: E402
+from aoqi_client.resources import Downloader, fetch_all, offline_fetch  # noqa: E402
 from aoqi_sim import sources as sim_sources                   # noqa: E402
 from tools.arena_rank import capture, ui, win32               # noqa: E402
 from tools.trial_auto import batch as trial_batch             # noqa: E402
@@ -215,8 +219,12 @@ def _build_parser():
                         help="左阵代码里出现皮肤编号时只打印警告并继续（左阵皮肤会被游戏静默拒绝，"
                              "一般别开）")
     parser.add_argument("--dry-run", action="store_true",
-                        help="只解析批次与预检代码，不驱动游戏、不加载资源（不需要管理员；"
-                             "左阵皮肤检查在真跑加载资源后进行）")
+                        help="只解析批次、预检代码并做离线资源级预检（英雄技 / 召唤师契约），"
+                             "不驱动游戏、不需要管理员；离线缓存不可用时退回只查代码并提示"
+                             "「资源不可用，英雄技/契约未查」；左阵皮肤检查在真跑加载资源后进行")
+    parser.add_argument("--dry-run-resources", action="store_true",
+                        help="同 --dry-run，但要求离线资源必须可用：读不到 cache/ 就退出码 3"
+                             "（防止英雄技/契约检查被静默跳过）")
     return parser
 
 
@@ -267,11 +275,48 @@ def _setup_lines(batch):
     return lines
 
 
+RESOURCE_UNAVAILABLE_HINT = "资源不可用，英雄技/契约未查"
+
+
+def _load_src_offline(cache_dir):
+    """**不联网**从本地缓存读官方资源，返回 `(src, resources_version)`；失败抛异常由调用方处理。
+
+    与真跑的 `_load_src`（联网 `fetch_all`）读的是同一组键、走同一个 `load_sources`，
+    所以预检与真跑的判据完全同源；区别只在数据来源是本地缓存。
+    """
+    fetched = offline_fetch(cache_dir, keys=sim_sources.KEYS, log=_print_line)
+    src = sim_sources.load_sources(fetched.files, fetched.provenance)
+    provenance = src.get("provenance") if isinstance(src, dict) else None
+    version = provenance.get("manifest_version") if isinstance(provenance, dict) else None
+    return src, version
+
+
+def resource_precheck(batch, src):
+    """资源级预检（英雄技 / 召唤师契约）→ `(退出码, 中文行)`。
+
+    判据与说明行与真跑**完全相同**（`hero_skill_problems` / `summoner_problems` 与
+    `hero_skill_lines` / `summoner_lines`），只差发现时机：真跑在加载资源后立刻拦截，
+    这里在离线读到资源后做同样的拦截，所以不会再出现「预检全绿、真跑被拦、白跑一场」。
+    左阵皮肤检查仍只在真跑做（规格 2.1 的记录口径，本轮不改它）。
+    """
+    lines = []
+    hero_problems = hero_skill_problems(batch.get("experiments"), src)
+    lone_summoners = summoner_problems(batch.get("experiments"), src)
+    if hero_problems or lone_summoners:
+        lines += hero_skill_lines(hero_problems) + summoner_lines(lone_summoners)
+        lines.append("已退出：请改好代码里的英雄技或契约后重跑。")
+        return 2, lines
+    return 0, lines
+
+
 def _dry_run(batch, capture_stop=runner.CAPTURE_STOP_MODE, capture_seconds=None,
-             skip_battle=False, skip_import_sides=None):
-    """只做批次解析与代码预检，不碰游戏、不加载资源；返回退出码。
+             skip_battle=False, skip_import_sides=None, cache_dir=None,
+             require_resources=False):
+    """批次解析 + 代码预检 + 离线资源级预检；不碰游戏。返回退出码。
 
     停抓包方式、窗口秒数、跳过战斗与调试开关也一起打出来（与真跑的设置对照）。
+    `require_resources`（`--dry-run-resources`）时资源读不到就退出码 3；
+    否则退回「只做代码预检」并明确打印 `RESOURCE_UNAVAILABLE_HINT`，不静默跳过。
     """
     _describe_batch(batch)
     for line in _setup_lines(batch):
@@ -293,7 +338,31 @@ def _dry_run(batch, capture_stop=runner.CAPTURE_STOP_MODE, capture_seconds=None,
         for side, label in (("left", "我方"), ("right", "对手")):
             for warning in checked[side]["warnings"]:
                 _print_line("      警告（%s）：%s" % (label, warning))
+    if cache_dir is None:
+        cache_dir = os.path.join(ROOT, "cache")
+    _print_line("资源级预检（离线读本地缓存，不联网）：%s" % cache_dir)
+    resource_code = 0
+    try:
+        src, resources_version = _load_src_offline(cache_dir)
+    except Exception as exc:  # noqa: BLE001 离线资源不可用：可退回，也可按 --dry-run-resources 报错
+        if require_resources:
+            _print_line("资源不可用，英雄技/契约未查（%s: %s）：--dry-run-resources 要求"
+                        "离线资源可用，先确认 cache/ 里有完整资源再重跑。"
+                        % (type(exc).__name__, exc))
+            return 3
+        _print_line("警告：%s（%s: %s）。本次预检只覆盖阵型代码；真跑仍会在加载资源后拦截，"
+                    "先跑一次 --dry-run-resources 确认更稳。"
+                    % (RESOURCE_UNAVAILABLE_HINT, type(exc).__name__, exc))
+    else:
+        _print_line("官方资源已加载（离线，版本 %s）" % (resources_version or "未知"))
+        resource_code, lines = resource_precheck(batch, src)
+        for line in lines:
+            _print_line("  %s" % line)
+        if resource_code == 0 and not lines:
+            _print_line("  [资源预检通过] 英雄技、召唤师契约都没有问题")
     _print_line("只做了预检，没有驱动游戏。")
+    if resource_code:
+        return resource_code
     return 0 if all_ok else 1
 
 
@@ -869,9 +938,11 @@ def main(argv=None):
         _print_line("给了 --skip-battle，但 ui_trial.BATTLE_SKIP 还是占位坐标："
                     "请先在 tools/trial_auto/ui_trial.py 里填战斗中右下角「跳过」的坐标，再重跑。")
         return 2
-    if args.dry_run:
+    if args.dry_run or args.dry_run_resources:
         return _dry_run(batch, args.capture_stop, args.capture_seconds,
-                        args.skip_battle, skip_sides)
+                        args.skip_battle, skip_sides,
+                        cache_dir=_resolve_cache(args.cache),
+                        require_resources=args.dry_run_resources)
     _describe_batch(batch)
     for line in _mode_lines(args.capture_stop, args.capture_seconds, args.skip_battle):
         _print_line(line)

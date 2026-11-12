@@ -197,10 +197,12 @@ def test_main_continues_when_left_all_base(tmp_path, monkeypatch, capsys):
 
 
 def test_dry_run_skips_skin_check(tmp_path, monkeypatch, capsys):
+    """--dry-run 现在会离线读资源（英雄技/契约预检），但**左阵皮肤检查仍只在真跑做**（规格 2.1）。"""
     skin = _code([{"p": 0, "r": 6986}])
-    # dry-run 不加载资源：真的去加载就报错，证明皮肤检查没跑
     monkeypatch.setattr(run_batch_mod, "make_base_of",
-                        lambda src: pytest.fail("--dry-run 不该加载图鉴做皮肤检查"))
+                        lambda src: pytest.fail("--dry-run 不该做左阵皮肤检查"))
+    monkeypatch.setattr(run_batch_mod, "_load_src_offline",
+                        lambda _dir: ({"dictionary": {}}, None))
     code = run_batch_mod.main(["--batch", str(_write_batch(tmp_path, skin)),
                                "--out", str(tmp_path / "out"), "--dry-run"])
     assert code == 0

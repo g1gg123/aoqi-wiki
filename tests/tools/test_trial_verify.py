@@ -319,3 +319,91 @@ def test_link_must_be_contract_in_report(ics, ok):
     assert result["ok"] is ok
     if not ok:
         assert any("不是契约" in problem for problem in result["problems"])
+
+
+# ---------------------------------------------------------------- 多白板（2026-11-12 t17）
+# 批次 JSON 只有一份**批次级**「生命」声明，而每格白板各自有一套滑条设定；旧实现逐只硬套
+# ⇒ 任何一场里白板 ≥2 只必误判（n4-d-41439 因此停批）。新判据：恰有一只落在窗口内就通过、
+# 0 只落在窗口内才失败（逐只列出差异）；单只场次与「朝向未确认」走原来的严格判定。
+WB2_LEFT = _code([{"p": 0, "r": 166645}, {"p": 4, "r": 6400}])
+WB2_RIGHT = _code([{"p": 2, "r": 6400}, {"p": 6, "r": 166645}])
+
+
+def test_whiteboard_multi_one_matches_passes_with_note():
+    """两侧各 1 只白板、只有一只落在窗口内 ⇒ 通过，并给另一只记 note（不判失败）。"""
+    fighters = [_f(1, 10001, 166645, 0, max_hp=1000000000 + 5544),
+                _f(1, 2, 6400, 4),
+                _f(2, 3, 6400, 2),
+                _f(2, 10002, 166645, 6, max_hp=4241850)]
+    result = _verify(fighters, WB2_LEFT, WB2_RIGHT, whiteboard=WB)
+    assert result["ok"] is True and result["kind"] is None
+    assert len(result["whiteboard"]) == 2
+    assert [row["diff"] for row in result["whiteboard"]] == [5544, 4241850 - 1000000000]
+    note = " ".join(result["notes"])
+    assert "多白板场（2 只）" in note and "未核对" in note
+    assert result["problems"] == []
+
+
+def test_whiteboard_multi_none_matches_fails_with_per_unit_diff():
+    """两只都不在窗口内 ⇒ 失败，并逐只列出差异（不掩盖真实重置）。"""
+    fighters = [_f(1, 10001, 166645, 0, max_hp=10000000 + 5544),
+                _f(1, 2, 6400, 4),
+                _f(2, 3, 6400, 2),
+                _f(2, 10002, 166645, 6, max_hp=4241850)]
+    result = _verify(fighters, WB2_LEFT, WB2_RIGHT, whiteboard=WB)
+    assert result["ok"] is False and result["kind"] == "whiteboard"
+    assert len(result["whiteboard"]) == 2
+    assert len(result["problems"]) == 2
+    assert all("白板开战生命不符" in text for text in result["problems"])
+    assert any("1 阵营 0 号格" in text for text in result["problems"])
+    assert any("2 阵营 6 号格" in text for text in result["problems"])
+    assert "多白板场（2 只）" in " ".join(result["notes"])
+
+
+def test_whiteboard_multi_all_match_passes():
+    """两只都落在窗口内（同一份声明恰好两格同值）⇒ 通过并记 note。"""
+    fighters = [_f(1, 10001, 166645, 0, max_hp=1000000000 + 5544),
+                _f(1, 2, 6400, 4),
+                _f(2, 3, 6400, 2),
+                _f(2, 10002, 166645, 6, max_hp=1000000000 + 3632)]
+    result = _verify(fighters, WB2_LEFT, WB2_RIGHT, whiteboard=WB)
+    assert result["ok"] is True and result["kind"] is None
+    assert "都在声明窗口内" in " ".join(result["notes"])
+    assert result["problems"] == []
+
+
+def test_whiteboard_single_unit_behavior_unchanged():
+    """单只白板：严格判定逐位不变（匹配通过、不匹配失败，且不带多白板 note）。"""
+    ok = _verify([_f(1, 1, 166645, 4, max_hp=1000000000 + 5544), _f(2, 1, 6400, 2)],
+                 WB_LEFT, RIGHT, whiteboard=WB)
+    assert ok["ok"] is True and ok["notes"] == [] and len(ok["whiteboard"]) == 1
+    bad = _verify([_f(1, 1, 166645, 4, max_hp=10000000 + 5544), _f(2, 1, 6400, 2)],
+                  WB_LEFT, RIGHT, whiteboard=WB)
+    assert bad["ok"] is False and bad["kind"] == "whiteboard"
+    assert len(bad["problems"]) == 1 and bad["notes"] == []
+
+
+def test_whiteboard_multi_without_declaration_keeps_strict_behavior():
+    """多只白板但批次没声明 / 朝向未确认时：保持原来的严格判定，不因「多只」就放行。"""
+    fighters = [_f(1, 10001, 166645, 0, max_hp=1000000000 + 5544),
+                _f(1, 2, 6400, 4),
+                _f(2, 3, 6400, 2),
+                _f(2, 10002, 166645, 6, max_hp=4241850)]
+    # 没声明：拒绝核对并给 note，与单只场次同一条
+    not_declared = _verify(fighters, WB2_LEFT, WB2_RIGHT)
+    assert not_declared["ok"] is True
+    assert not_declared["whiteboard"] == []
+    # 声明缺「生命」：直接判失败（旧行为）
+    missing = verify_mod.verify_battle(_battle(fighters), WB2_LEFT, WB2_RIGHT, base_of,
+                                       whiteboard={"超物攻": 100000})
+    assert missing["kind"] == "whiteboard"
+    assert "批次白板声明缺少「生命」" in missing["problems"][0]
+
+
+def test_whiteboard_multi_unconfirmed_orientation_stays_strict():
+    """朝向核对不通过时根本走不到白板判定（仍按 mismatch 报错，不因多白板放松）。"""
+    fighters = [_f(1, 10001, 166645, 0, max_hp=1000000000 + 5544),
+                _f(2, 10002, 166645, 6, max_hp=4241850)]
+    result = _verify(fighters, WB2_LEFT, WB2_RIGHT, whiteboard=WB)
+    assert result["ok"] is False and result["kind"] == "mismatch"
+
