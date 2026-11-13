@@ -7,11 +7,20 @@
         --out output/精灵试用/auto/<批次名> [--keep-raw] [--countdown 3] \\
         [--strategy wm_char] [--cache <缓存目录>] [--dry-run] \\
         [--capture-stop {window,battle_end}] [--capture-seconds 秒] \\
-        [--skip-battle] [--debug-skip-import {left,right} ...] [--allow-left-skins]
+        [--skip-battle] [--debug-skip-import {left,right} ...] [--allow-left-skins] \\
+        [--cultivation-strict]
 
 - 批次文件格式见 `tools/trial_auto/batch.py` 与规格 4.1 节（含白板声明、手动设定、
   特殊加成与养成方案声明）；每场导入代码后、设特殊加成之前，按实验的 `cultivation`
   把该侧精灵的养成切成「方案 `cultivation_scheme`」+ 指定养成页签并逐格读像素核对；
+- **养成切不到时的兜底**（主人 2026-11-13 指示，默认开）：面板打不开、方案页签没变蓝、
+  养成页签状态不对这三类界面态判定不再判本场失败、也不再停批——记一条中文警告（哪侧、
+  哪格、哪一步、读到的像素判定）后按「超完美」继续跑下一格/下一场；兜底时**一律先无条件关一次
+  面板**（模态面板会吃掉后续格子的点击，读不出状态也可能是面板真的开着），关不掉按硬失败。
+  留痕进 `manifest.cultivation_fallbacks`（每处一条）与日志（同一场同一侧只记一条汇总）。
+  要退回 2026-11-13 之前的严格行为（真正切不到就按原有中文原因判失败、停批）用
+  `--cultivation-strict` 或批次字段 `"cultivation_strict": true`；其它失败路径（代码非法、
+  白板超标、资源预检失败、进不了布阵页、关不掉面板/布阵页）的退出码与行为完全不变；
 - 真实依赖在这里组装：`arena_rank.ui` 的后台点击/状态等待、`arena_rank.capture`
   的多端口抓包、`paste.import_code`、`trial_replay.read_report`；
 - 停抓包两种方式（2026-10-26 M2）：`--capture-stop window`（默认，进入战斗后
@@ -218,6 +227,10 @@ def _build_parser():
     parser.add_argument("--allow-left-skins", action="store_true",
                         help="左阵代码里出现皮肤编号时只打印警告并继续（左阵皮肤会被游戏静默拒绝，"
                              "一般别开）")
+    parser.add_argument("--cultivation-strict", action="store_true",
+                        help="养成切换用旧严格行为：面板打不开或页签状态不对就判本场失败、"
+                             "整批停批（2026-11-13 之前的行为）。默认走兜底：记一条中文警告后"
+                             "按「超完美」继续（批次字段 cultivation_strict 同义）")
     parser.add_argument("--dry-run", action="store_true",
                         help="只解析批次、预检代码并做离线资源级预检（英雄技 / 召唤师契约），"
                              "不驱动游戏、不需要管理员；离线缓存不可用时退回只查代码并提示"
@@ -248,8 +261,12 @@ def _describe_batch(batch):
                        "：" + exp["note"] if exp["note"] else ""))
 
 
-def _setup_lines(batch):
-    """本批白板设定、手动设定与每条实验养成设定的中文行（`confirm_setup` 与 `--dry-run` 共用）。"""
+def _setup_lines(batch, cultivation_strict=None):
+    """本批白板设定、手动设定与每条实验养成设定的中文行（`confirm_setup` 与 `--dry-run` 共用）。
+
+    `cultivation_strict` 与批次字段同义：None 用批次声明（`batch["cultivation_strict"]`），
+    命令行给了就以命令行优先。切不到时到底「留痕后按超完美继续」还是「旧严格失败」要打印
+    在启动确认里，免得主人以为跑批仍在严格核对。"""
     whiteboard = batch.get("whiteboard") if isinstance(batch, dict) else None
     lines = []
     if whiteboard:
@@ -272,7 +289,29 @@ def _setup_lines(batch):
         lines.append("  %d. %s：%s"
                      % (index, exp.get("name") or "?",
                         trial_cultivation.setting_text(exp.get("cultivation"), scheme)))
+    strict = resolve_cultivation_strict(batch, cultivation_strict)
+    if strict:
+        lines.append("养成切不到时：旧严格行为（面板打不开、页签状态不对就判本场失败、停批）"
+                     "—— --cultivation-strict / cultivation_strict 打开时如此")
+    else:
+        lines.append("养成切不到时：兜底（面板打不开、页签状态不对只记一条中文警告，"
+                     "按「%s」继续跑下一格/下一场；主人 2026-11-13 口径）"
+                     "——要退回旧严格行为用 --cultivation-strict / cultivation_strict"
+                     % trial_cultivation.FALLBACK_PRESET)
     return lines
+
+
+def resolve_cultivation_strict(batch, strict=None):
+    """本批养成切换是否用旧严格行为（主人 2026-11-13）。
+
+    优先级：命令行 `--cultivation-strict`（True 才算打开）> 批次字段 `cultivation_strict`。
+    批次里没写就取 `batch.DEFAULT_CULTIVATION_STRICT`（False = 兜底）。
+    """
+    if strict:
+        return True
+    if isinstance(batch, dict) and "cultivation_strict" in batch:
+        return bool(batch.get("cultivation_strict"))
+    return trial_batch.DEFAULT_CULTIVATION_STRICT
 
 
 RESOURCE_UNAVAILABLE_HINT = "资源不可用，英雄技/契约未查"
@@ -311,7 +350,7 @@ def resource_precheck(batch, src):
 
 def _dry_run(batch, capture_stop=runner.CAPTURE_STOP_MODE, capture_seconds=None,
              skip_battle=False, skip_import_sides=None, cache_dir=None,
-             require_resources=False):
+             require_resources=False, cultivation_strict=None):
     """批次解析 + 代码预检 + 离线资源级预检；不碰游戏。返回退出码。
 
     停抓包方式、窗口秒数、跳过战斗与调试开关也一起打出来（与真跑的设置对照）。
@@ -319,7 +358,7 @@ def _dry_run(batch, capture_stop=runner.CAPTURE_STOP_MODE, capture_seconds=None,
     否则退回「只做代码预检」并明确打印 `RESOURCE_UNAVAILABLE_HINT`，不静默跳过。
     """
     _describe_batch(batch)
-    for line in _setup_lines(batch):
+    for line in _setup_lines(batch, cultivation_strict):
         _print_line(line)
     for line in _mode_lines(capture_stop, capture_seconds, skip_battle):
         _print_line(line)
@@ -638,7 +677,8 @@ def left_skin_lines(problems, allow_skins=False):
             for problem in problems or []]
 
 
-def confirm_setup(batch, input_fn=input, print_fn=_print_line, skip_import_sides=None):
+def confirm_setup(batch, input_fn=input, print_fn=_print_line, skip_import_sides=None,
+                  cultivation_strict=None):
     """启动前打印本批白板设定/手动设定，确认游戏实际状态后按回车开始；输入 q 取消。
 
     返回 False 表示用户取消。手动改动跨批次保留（修复规格第二节第 7 条），所以这里
@@ -647,7 +687,7 @@ def confirm_setup(batch, input_fn=input, print_fn=_print_line, skip_import_sides
     """
     for line in debug_skip_lines(skip_import_sides):
         print_fn(line)
-    for line in _setup_lines(batch):
+    for line in _setup_lines(batch, cultivation_strict):
         print_fn(line)
     print_fn("提醒：上一批的手动养成改动如果没改回，仍在游戏里。")
     print_fn("提醒：请先把游戏手动开到精灵试用摆阵主界面（本工具不做大厅路径，界面退到大厅就停批）。")
@@ -675,6 +715,16 @@ def summary_lines(outcome, out_dir=None):
         lines.append("停批：%s" % (outcome.get("stop_reason") or "未知原因"))
     else:
         lines.append("没有停批。")
+    # 养成兜底（主人 2026-11-13）：跑批结束时把留痕过的兜底条数列出来，明细在 manifest
+    fallbacks = runner.cultivation_fallbacks(results)
+    if fallbacks:
+        lines.append("养成兜底 %d 处（切不到就按「%s」继续，明细见 manifest.cultivation_fallbacks）："
+                     % (len(fallbacks), trial_cultivation.FALLBACK_PRESET))
+        for item in fallbacks:
+            lines.append("  %s：%s %s 号格 %s"
+                         % (item.get("run") or "?",
+                            "左阵" if item.get("side") == "left" else "右阵",
+                            item.get("slot"), trial_cultivation.step_problem(item.get("step"))))
     if out_dir:
         lines.append("产物目录：%s" % out_dir)
     return lines
@@ -739,12 +789,15 @@ IMPORT_REJECTED = "rejected"  # 单次导入：游戏判代码有误
 
 
 def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=None,
-                experiments=None):
+                experiments=None, cultivation_strict=None):
     """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。
 
     `skip_import_sides` 是 `--debug-skip-import` 的侧列表：命中的那一侧用
     `wrap_skip_import` 包住真实导入函数（不点击、不输入，阵容保持游戏里现有的），
     `import_ok` 照常检查（3.4）。
+
+    `cultivation_strict` 是养成切换是否用旧严格行为（None/False = 兜底，主人 2026-11-13）：
+    兜底时界面态切不到只记警告并按「超完美」继续，严格模式下才抛 `CultivationError`。
     """
     clicker = ui.Clicker(target, top=hwnd)
     raw_dir = os.path.join(out_dir, "raw")
@@ -889,7 +942,7 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
 
     def apply_cultivation(side, code, preset, scheme):
         return trial_cultivation.apply_cultivation(cultivation_ui, side, code, preset, scheme,
-                                                   log=log)
+                                                   log=log, strict=bool(cultivation_strict))
 
     deps = runner.Deps(
         clicker=clicker,
@@ -938,11 +991,14 @@ def main(argv=None):
         _print_line("给了 --skip-battle，但 ui_trial.BATTLE_SKIP 还是占位坐标："
                     "请先在 tools/trial_auto/ui_trial.py 里填战斗中右下角「跳过」的坐标，再重跑。")
         return 2
+    strict = resolve_cultivation_strict(batch, args.cultivation_strict)
+    batch["cultivation_strict"] = strict
     if args.dry_run or args.dry_run_resources:
         return _dry_run(batch, args.capture_stop, args.capture_seconds,
                         args.skip_battle, skip_sides,
                         cache_dir=_resolve_cache(args.cache),
-                        require_resources=args.dry_run_resources)
+                        require_resources=args.dry_run_resources,
+                        cultivation_strict=strict)
     _describe_batch(batch)
     for line in _mode_lines(args.capture_stop, args.capture_seconds, args.skip_battle):
         _print_line(line)
@@ -1012,7 +1068,8 @@ def main(argv=None):
         return 2
 
     _print_line("请先关闭 Windows 自动锁屏，锁屏后工具会停批。")
-    if not confirm_setup(batch, print_fn=_print_line, skip_import_sides=skip_sides):
+    if not confirm_setup(batch, print_fn=_print_line, skip_import_sides=skip_sides,
+                         cultivation_strict=strict):
         _print_line("已取消。")
         return 1
 
@@ -1034,7 +1091,8 @@ def main(argv=None):
 
     deps, cleanup = _build_deps(hwnd, target, args.out, args.strategy, _print_line, src,
                                skip_import_sides=skip_sides,
-                               experiments=batch.get("experiments"))
+                               experiments=batch.get("experiments"),
+                               cultivation_strict=strict)
     outcome = {"results": [], "stopped": False, "stop_reason": None, "unrun": []}
     interrupted = False
     system.keep_awake()

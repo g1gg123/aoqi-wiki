@@ -9,6 +9,23 @@
 - `apply_cultivation` 的完整流程（假界面记录点击、按点击更新假像素）；
 - 接入 `runner` 单场编排（次序、失败分类、结果进 manifest）。
 
+2026-11-13 增补（主人指示）：切不到「超完美」不再停批——
+
+- 默认兜底：面板打不开 / 方案页签没变蓝 / 养成页签状态不对时不抛异常，记一条中文警告
+  （哪侧、哪格、哪一步、读到的像素判定）后按「超完美」继续下一格与下一场；
+- 严格开关 `--cultivation-strict` / 批次字段 `cultivation_strict`：打开时与 2026-11-13
+  之前逐位一致（同样的中文失败原因、同样判本场失败）；
+- 兜底只管界面态判定，进不了布阵页、关不掉面板/布阵页、参数非法仍然硬失败；
+- 留痕进 `manifest.cultivation_fallbacks`，同一场同一侧日志只记一条汇总。
+
+2026-11-13 第二轮（t11，修 t4 的 F1/F2/F4）：
+
+- 兜底时**无条件关一次面板**：读不出状态（`scheme_before` 为 None）也可能是面板真的开着，
+  模态面板会吃掉后续格子的点击（t4 modal2 实测），所以先关再继续；关不掉按硬失败；
+- 警告前缀 `cultivation.FALLBACK_PREFIX`（「养成兜底：」）被锁住，改掉就让测试变红；
+- 用例条数口径（t4 F2 更正）：HEAD 收集 **80** 条 → 兜底实现后 **101** 条（+21）→
+  本轮 F1 修复后 **106** 条（+5）。
+
 像素用合成画面构造，界面用假对象，不碰真实游戏。
 """
 import json
@@ -277,12 +294,18 @@ class FakeCultivationUi(object):
 
     def __init__(self, schemes=None, presets=None, fail_open=0, broken_schemes=(),
                  broken_presets=(), extra_gold=(), enter_ok=True, close_panel_ok=True,
-                 close_lineup_ok=True, scheme_presets=None):
+                 close_lineup_ok=True, scheme_presets=None, fail_open_slots=(),
+                 unreadable_slots=()):
         self.schemes = dict(schemes or {})
         # {(格, 方案号): 养成页签}：游戏里每个方案各有自己的养成页签，切方案时连带切换
         self.scheme_presets = dict(scheme_presets or {})
         self.presets = dict(presets or {})
         self.fail_open = fail_open
+        # 这些格子点「配」永远打不开（面板打不开的兜底测试用，不消耗 fail_open 次数）
+        self.fail_open_slots = set(fail_open_slots)
+        # 这些格子「面板其实开了、但像素读不出」（t4 F1 的 modal2 场景：读回全是灰）
+        self.unreadable_slots = set(unreadable_slots)
+        self.unreadable = False
         self.broken_schemes = set(broken_schemes)
         self.broken_presets = set(broken_presets)
         self.extra_gold = set(extra_gold)
@@ -296,9 +319,12 @@ class FakeCultivationUi(object):
         self.canvas = _new_canvas()
 
     def _repaint(self):
-        """按当前面板状态重画假像素（只有打开面板时才有页签色块）。"""
+        """按当前面板状态重画假像素（只有打开面板时才有页签色块）。
+
+        `unreadable` 为真 = 面板真的开着、但截图里读不出任何页签颜色（像素判定「没打开」）。
+        """
         self.canvas = _new_canvas()
-        if not self.opened:
+        if not self.opened or self.unreadable:
             return
         scheme = self.schemes.get(self.slot, cultivation.DEFAULT_SCHEME)
         preset = self.presets.get(self.slot, "超完美")
@@ -318,6 +344,7 @@ class FakeCultivationUi(object):
     def close_panel(self):
         self.calls.append(("close_panel", self.slot))
         self.opened = False
+        self.unreadable = False
         self._repaint()
         return self.close_panel_ok
 
@@ -325,10 +352,19 @@ class FakeCultivationUi(object):
         self.clicks.append((x, y))
         for slot in range(9):
             if (x, y) == cultivation.slot_point(slot):
+                if self.opened:
+                    # 真机上养成方案面板是模态的：面板开着时点别格的「配」会被面板吃掉
+                    # （t4 F1 / modal2 实测：这一吞导致后一格记「成功」而游戏里其实没切）
+                    self.calls.append(("swallowed", slot))
+                    return
+                if slot in self.fail_open_slots:   # 这一格永远打不开面板
+                    return
                 if self.fail_open > 0:      # 模拟「配」点了没反应
                     self.fail_open -= 1
                     return
                 self.opened, self.slot = True, slot
+                # 面板真的开了，但这一格的像素读不出（读回全是灰 = 判定「没打开」）
+                self.unreadable = slot in self.unreadable_slots
                 self.calls.append(("open", slot))
                 self._repaint()
                 return
@@ -430,9 +466,11 @@ def test_apply_retries_open_once():
 
 
 def test_apply_open_failure_raises_after_retry():
+    # 严格模式（2026-11-13 之前的旧行为）：面板打不开就报错、不继续
     ui = FakeCultivationUi(fail_open=2)
     with pytest.raises(cultivation.CultivationError) as info:
-        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6)
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6,
+                                      strict=True)
     message = str(info.value)
     assert "左阵" in message and "0 号格" in message and "配" in message
     assert _clicks_at(ui, cultivation.slot_point(0)) == 2
@@ -441,7 +479,8 @@ def test_apply_open_failure_raises_after_retry():
 def test_apply_scheme_failure_retries_then_raises():
     ui = FakeCultivationUi(broken_schemes={5})
     with pytest.raises(cultivation.CultivationError) as info:
-        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 5)
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 5,
+                                      strict=True)
     message = str(info.value)
     assert "左阵" in message and "方案 5" in message
     assert _clicks_at(ui, cultivation.scheme_point(5)) == 2
@@ -451,7 +490,8 @@ def test_apply_preset_failure_retries_then_raises():
     # 初始养成不是目标（「完美」），点「超完美」没反应：重点 1 次后报错
     ui = FakeCultivationUi(presets={0: "完美"}, broken_presets={"超完美"})
     with pytest.raises(cultivation.CultivationError) as info:
-        cultivation.apply_cultivation(ui, "right", _code([{"p": 0, "r": 6400}]), "超完美", 6)
+        cultivation.apply_cultivation(ui, "right", _code([{"p": 0, "r": 6400}]), "超完美", 6,
+                                      strict=True)
     message = str(info.value)
     assert "右阵" in message and "超完美" in message
     assert _clicks_at(ui, cultivation.preset_point("超完美")) == 2
@@ -460,8 +500,10 @@ def test_apply_preset_failure_retries_then_raises():
 def test_apply_preset_other_tab_gold_is_failure():
     # 点了之后目标变金、但另一个还是金色：状态不对，重试后报错
     ui = FakeCultivationUi(extra_gold={"至尊"})
-    with pytest.raises(cultivation.CultivationError):
-        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6)
+    with pytest.raises(cultivation.CultivationError) as info:
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6,
+                                      strict=True)
+    assert "状态不对" in str(info.value)
 
 
 def test_apply_close_panel_failure_raises():
@@ -490,6 +532,205 @@ def test_apply_rejects_bad_arguments(preset, scheme):
     with pytest.raises(cultivation.CultivationError):
         cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), preset, scheme)
     assert ui.clicks == []
+
+
+# ================================================================ 兜底（主人 2026-11-13 指示）
+def test_apply_open_failure_falls_back_to_ultra_and_keeps_going():
+    """默认（strict=False）：面板打不开不再抛异常，记警告后按「超完美」继续下一格。
+
+    - 不抛 CultivationError，报告带 fallback / fallback_slots（留痕）；
+    - 点击次数与旧严格行为完全一样（只多点那些「配」，不额外点页签）；
+    - 警告写清哪侧、哪格、哪一步、读到的像素判定（蓝色 0 个 = 面板没打开）；
+    - 下一格照常切换。
+    """
+    code = _code([{"p": 0, "r": 6400}, {"p": 4, "r": 6401}])
+    ui = FakeCultivationUi(schemes={4: 2}, presets={4: "完美"}, fail_open_slots={0})
+    logs = []
+    report = cultivation.apply_cultivation(ui, "left", code, "超完美", 6, log=logs.append)
+
+    assert report["fallback"] is True
+    assert [entry["slot"] for entry in report["slots"]] == [0, 4]
+    assert report["slots"][0]["fallback"] is True
+    assert report["slots"][0]["fallback_step"] == cultivation.STEP_OPEN_PANEL
+    assert report["slots"][0]["fallback_preset"] == "超完美"
+    assert report["slots"][1].get("fallback", False) is False
+    # 第二格真的切成方案 6 + 超完美
+    assert ui.schemes[4] == 6 and ui.presets[4] == "超完美"
+    # 警告一条（每侧汇总），写明侧/格/步骤/像素判定
+    warnings = [line for line in logs if line.startswith("警告：")]
+    assert len(warnings) == 1
+    text = warnings[0]
+    assert "左阵" in text and "0 号格" in text and "面板打不开" in text
+    assert "超完美" in text and "蓝色方案页签 无" in text
+    # 逐格留痕也要真的写进报告（静默兜底会让这两条断言变红）
+    single = report["fallback_slots"][0]["warning"]
+    assert "左阵" in single and "0 号格" in single and "面板打不开" in single
+    assert "像素判定：" in single and "蓝色方案页签" in single
+    assert _clicks_at(ui, cultivation.slot_point(0)) == 2      # 与旧行为一样点 2 次
+    # 打不开的那一格不点任何页签
+    assert _clicks_at(ui, cultivation.preset_point("超完美")) == 1   # 只有第二格点过
+
+
+def test_apply_wrong_preset_tab_falls_back_with_warning():
+    """默认：养成页签点了状态不对（另一个还是金色）也不抛，留痕后按「超完美」继续。"""
+    ui = FakeCultivationUi(extra_gold={"至尊"})
+    logs = []
+    report = cultivation.apply_cultivation(ui, "right", _code([{"p": 0, "r": 6400}]),
+                                           "超完美", 6, log=logs.append)
+    assert report["fallback"] is True
+    entry = report["fallback_slots"][0]
+    assert entry["slot"] == 0 and entry["step"] == cultivation.STEP_PRESET_TAB
+    assert entry["preset"] == "超完美"
+    assert "金色养成页签 至尊" in entry["decision"]
+    assert "养成页签状态不对" in entry["warning"]
+    text = "\n".join(logs)
+    assert "右阵" in text and "超完美" in text and "养成页签状态不对" in text
+    assert _clicks_at(ui, cultivation.preset_point("超完美")) == 2
+
+
+def test_apply_scheme_tab_failure_falls_back():
+    """默认：方案页签点了没变蓝也走兜底（同属「切不到」的界面态判定）。"""
+    ui = FakeCultivationUi(broken_schemes={5})
+    logs = []
+    report = cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]),
+                                           "超完美", 5, log=logs.append)
+    assert report["fallback_slots"][0]["step"] == cultivation.STEP_SCHEME_TAB
+    assert "蓝色方案页签 6" in report["fallback_slots"][0]["decision"]
+    assert ui.close_panel_ok is True
+
+
+def test_apply_fallback_always_closes_panel_even_when_state_unreadable():
+    """t4 F1（medium）：面板其实已开、只是像素读不出时，兜底也必须先关一次面板。
+
+    模态面板会吃掉后续格子的点击（t4 modal2.out 实测：0 号格变了、4 号格报告成功却仍是原样）。
+    这里用假界面复现：0 号格的「配」真的打开了面板但 read() 读不出 → 兜底留痕，
+    然后必须发出关闭点击；4 号格才不会被模态面板吞掉，点击序列与状态都能对上。
+    """
+    code = _code([{"p": 0, "r": 6400}, {"p": 4, "r": 6401}])
+    ui = FakeCultivationUi(schemes={4: 2}, presets={4: "完美"}, unreadable_slots={0})
+    logs = []
+    report = cultivation.apply_cultivation(ui, "left", code, "超完美", 6, log=logs.append)
+
+    # 0 号格走兜底、留痕写清「面板打不开」；读到的状态是 None（像素判定「无蓝色」）
+    entry = report["fallback_slots"][0]
+    assert entry["slot"] == 0 and entry["step"] == cultivation.STEP_OPEN_PANEL
+    assert "蓝色方案页签 无" in entry["decision"]
+    # 关键：即使 scheme_before 是 None，也必须发一次关闭并记进 clicked
+    assert report["slots"][0]["scheme_before"] is None
+    assert report["slots"][0]["clicked"] == ["配", "配", "关闭"]
+    assert ("close_panel", 0) in ui.calls
+    # 关闭之后 4 号格才点得到：面板确实被关掉，第二格不是「被吞掉还报成功」
+    assert ui.opened is False
+    assert [call[1] for call in ui.calls if call[0] == "open"] == [0, 4]
+    # 被模态吞掉的只有 0 号格那次重试（面板当时真的开着）；4 号格一次都没被吞
+    swallowed = [call[1] for call in ui.calls if call[0] == "swallowed"]
+    assert swallowed == [0]
+    assert ui.schemes[4] == 6 and ui.presets[4] == "超完美"
+    assert report["slots"][1]["clicked"] == ["配", "方案6", "超完美", "关闭"]
+
+
+def test_apply_strict_mode_does_not_click_close_panel():
+    """严格模式（t4 验收第 3 条）：仍抛同型错误，且**不额外点关闭**（与 2026-11-13 之前逐位一致）。"""
+    # 面板打不开：严格模式直接抛，一次关闭都不点
+    ui = FakeCultivationUi(fail_open=2)
+    with pytest.raises(cultivation.CultivationError) as info:
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6,
+                                      strict=True)
+    assert str(info.value) == ("左阵 0 号格：点了 2 次「配」都没打开养成方案面板"
+                              "（6 个方案页签里蓝色不是恰好 1 个）")
+    assert not any(call[0] == "close_panel" for call in ui.calls)
+    # 「面板其实开着但读不出」：严格模式同样不关（旧行为就是直接失败、停批）
+    ui = FakeCultivationUi(unreadable_slots={0})
+    with pytest.raises(cultivation.CultivationError) as info:
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6,
+                                      strict=True)
+    assert "都没打开养成方案面板" in str(info.value)
+    assert not any(call[0] == "close_panel" for call in ui.calls)
+    # 养成页签状态不对：严格模式也不点关闭
+    ui = FakeCultivationUi(extra_gold={"至尊"})
+    with pytest.raises(cultivation.CultivationError) as info:
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6,
+                                      strict=True)
+    assert "养成页签状态不对" in str(info.value)
+    assert not any(call[0] == "close_panel" for call in ui.calls)
+
+def test_apply_fallback_close_panel_failure_is_hard_failure():
+    """兜底时关不掉面板：按硬失败抛与既有同型的 CultivationError（消息逐字相同）。"""
+    ui = FakeCultivationUi(close_panel_ok=False, unreadable_slots={0})
+    with pytest.raises(cultivation.CultivationError) as info:
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6)
+    assert str(info.value) == "左阵 0 号格：关闭养成方案面板后没有回到布阵页"
+    assert ("close_panel", 0) in ui.calls      # 确实试过关闭
+
+
+def test_apply_fallback_unreadable_logs_one_summary_with_prefix():
+    """警告前缀「养成兜底：」被锁住（t4 F4：去掉/改写前缀必须让测试变红）。"""
+    ui = FakeCultivationUi(unreadable_slots={0})
+    logs = []
+    cultivation.apply_cultivation(ui, "right", _code([{"p": 0, "r": 6400}]), "超完美", 6,
+                                  log=logs.append)
+    warnings = [line for line in logs if line.startswith("警告：")]
+    assert len(warnings) == 1
+    assert warnings[0].startswith("警告：" + cultivation.FALLBACK_PREFIX)
+    assert cultivation.FALLBACK_PREFIX == "养成兜底："
+
+
+def test_fallback_prefix_is_single_source_of_truth():
+    """单格警告与每侧汇总都必须带同一个前缀常量（不能一处改一处漏）。"""
+    single = cultivation.fallback_warning("left", 0, cultivation.STEP_OPEN_PANEL,
+                                          "超完美", cultivation.CultivationError("x"))
+    summary = cultivation.fallback_summary("left", "超完美", [
+        {"slot": 0, "step": cultivation.STEP_OPEN_PANEL, "decision": "读不到"}])
+    assert single.startswith(cultivation.FALLBACK_PREFIX)
+    assert summary.startswith(cultivation.FALLBACK_PREFIX)
+    assert cultivation.FALLBACK_PREFIX == "养成兜底："
+
+def test_apply_open_failure_raises_after_retry_in_strict_mode():
+    """严格开关打开：与 2026-11-13 之前逐位一致（报错文字、点击次数都不变）。"""
+    ui = FakeCultivationUi(fail_open=2)
+    with pytest.raises(cultivation.CultivationError) as info:
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6,
+                                      strict=True)
+    assert str(info.value) == ("左阵 0 号格：点了 2 次「配」都没打开养成方案面板"
+                              "（6 个方案页签里蓝色不是恰好 1 个）")
+    # 严格模式抛的是普通 CultivationError（不是内部用来区分兜底的 StepError）
+    assert not isinstance(info.value, cultivation.StepError)
+    assert type(info.value) is cultivation.CultivationError
+    assert _clicks_at(ui, cultivation.slot_point(0)) == 2
+
+
+def test_apply_hard_failures_still_raise_with_fallback_on():
+    """兜底只管「切不到」：进不了布阵页、关不掉面板/布阵页仍然抛 CultivationError。"""
+    with pytest.raises(cultivation.CultivationError, match="布阵页"):
+        cultivation.apply_cultivation(FakeCultivationUi(enter_ok=False), "left",
+                                      _code([{"p": 0, "r": 6400}]), "超完美", 6)
+    ui = FakeCultivationUi(schemes={0: 6}, presets={0: "超完美"}, close_panel_ok=False)
+    with pytest.raises(cultivation.CultivationError, match="关闭养成方案面板"):
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6)
+    ui = FakeCultivationUi(schemes={0: 6}, presets={0: "超完美"}, close_lineup_ok=False)
+    with pytest.raises(cultivation.CultivationError, match="关闭布阵页"):
+        cultivation.apply_cultivation(ui, "left", _code([{"p": 0, "r": 6400}]), "超完美", 6)
+    # 参数非法照旧（兜底不会把非法养成名称/方案号放过）
+    with pytest.raises(cultivation.CultivationError, match="不合法"):
+        cultivation.apply_cultivation(FakeCultivationUi(), "left",
+                                      _code([{"p": 0, "r": 6400}]), "乱写", 6)
+
+
+def test_panel_decision_text():
+    panel = cultivation.read_panel(
+        _pixels(_scheme_blocks(selected=3) + _preset_blocks(selected="完美")))
+    assert cultivation.panel_decision(panel) == (
+        "蓝色方案页签 3；金色养成页签 完美；方案判定 3；养成判定 完美")
+    assert cultivation.panel_decision(None) == (
+        "蓝色方案页签 读不到；金色养成页签 读不到；方案判定 无；养成判定 无")
+    assert cultivation.fallback_preset("至尊") == "超完美"
+
+
+def test_fallback_summary_one_line_per_side():
+    entries = [{"slot": 0, "step": cultivation.STEP_OPEN_PANEL,
+                "decision": cultivation.panel_decision(None)}]
+    text = cultivation.fallback_summary("right", "超完美", entries)
+    assert "右阵" in text and "1 格" in text and "0 号格" in text and "超完美" in text
 
 
 def test_apply_code_without_units_only_enters_and_leaves_lineup():
@@ -653,6 +894,205 @@ def test_batch_manifest_records_cultivation(tmp_path):
 
 
 # ================================================================ 启动确认与 dry run
+def test_parse_batch_reads_cultivation_strict():
+    """批次字段 cultivation_strict：缺省 False（兜底）；给了必须是布尔值。"""
+    assert batch_mod.parse_batch(_batch_obj())["cultivation_strict"] is False
+    obj = _batch_obj()
+    obj["cultivation_strict"] = True
+    assert batch_mod.parse_batch(obj)["cultivation_strict"] is True
+    obj["cultivation_strict"] = False
+    assert batch_mod.parse_batch(obj)["cultivation_strict"] is False
+    for bad in ("true", 1, 0, [], {}):
+        obj["cultivation_strict"] = bad
+        with pytest.raises(batch_mod.BatchError) as info:
+            batch_mod.parse_batch(obj)
+        assert "cultivation_strict" in str(info.value)
+
+
+def test_parse_batch_cultivation_strict_independent_of_scheme():
+    """严格开关与方案号是两个字段：只写 scheme 不会顺带打开严格模式。"""
+    obj = _batch_obj(cultivation_scheme=3)
+    parsed = batch_mod.parse_batch(obj)
+    assert parsed["cultivation_scheme"] == 3 and parsed["cultivation_strict"] is False
+
+
+def test_resolve_cultivation_strict_precedence():
+    """命令行 `--cultivation-strict` 优先于批次；批次优先于默认值。"""
+    assert run_batch.resolve_cultivation_strict({"cultivation_strict": True}, False) is True
+    assert run_batch.resolve_cultivation_strict({"cultivation_strict": False}, True) is True
+    assert run_batch.resolve_cultivation_strict({"cultivation_strict": True}, None) is True
+    assert run_batch.resolve_cultivation_strict({"cultivation_strict": False}, None) is False
+    # 批次里完全没这个键（旧批次文件）→ 默认兜底
+    assert run_batch.resolve_cultivation_strict({"experiments": []}, None) is False
+
+
+def test_run_one_real_apply_cultivation_fallback_keeps_batch_going(tmp_path):
+    """端到端：真 `apply_cultivation` 走兜底时，`run_one` 仍判 found、继续抓包与核对。
+
+    这条把「不再抛异常中断整批」锁在编排层：假界面面板打不开 -> 记警告 -> 按超完美继续
+    -> runner 不进失败分支 -> 战报核对通过 -> 整条实验 found。
+    """
+    ui = FakeCultivationUi(fail_open_slots={0})
+    code = _code([{"p": 0, "r": 6400}, {"p": 2, "r": 6401}])
+    logs = []
+    deps = FakeDeps()
+    deps.apply_cultivation = lambda side, exp_code, preset, scheme: (
+        cultivation.apply_cultivation(ui, side, exp_code, preset, scheme, log=logs.append))
+    exp = _experiment(cultivation={"left": "超完美", "right": None},
+                      left_code=code, right_code=_code([{"p": 0, "r": 6402}]))
+    result = runner.run_one(exp, [8000], deps, str(tmp_path))
+
+    assert result["status"] == "found", result["reason"]
+    assert deps._called("start_capture") and deps._called("parse")
+    left = result["runs"][0]["cultivation"]["left"]
+    assert left["fallback"] is True
+    assert [item["slot"] for item in left["fallback_slots"]] == [0]
+    assert any(line.startswith("警告：") for line in logs)
+    # 另一格（2 号格）照常打开与关闭面板（没有被前一格的兜底带偏）
+    opened = [call[1] for call in ui.calls if call[0] == "open"]
+    assert opened == [2]
+    assert _clicks_at(ui, cultivation.slot_point(2)) == 1
+    assert ("close_panel", 2) in ui.calls
+
+
+def test_run_one_strict_mode_fails_and_stops_like_before(tmp_path):
+    """严格开关（旧行为）：同一套假界面下 `run_one` 判失败、不开抓包。"""
+    ui = FakeCultivationUi(fail_open_slots={0})
+    code = _code([{"p": 0, "r": 6400}])
+    deps = FakeDeps()
+    deps.apply_cultivation = lambda side, exp_code, preset, scheme: (
+        cultivation.apply_cultivation(ui, side, exp_code, preset, scheme, strict=True))
+    exp = _experiment(cultivation={"left": "超完美", "right": None}, left_code=code,
+                      right_code=_code([{"p": 0, "r": 6402}]))
+    result = runner.run_one(exp, [8000], deps, str(tmp_path))
+
+    assert result["status"] == "failed"
+    assert result["failure_kind"] == "other"
+    assert "设置我方养成方案失败" in result["reason"]
+    assert "都没打开养成方案面板" in result["reason"]
+    assert not deps._called("start_capture")
+
+def test_batch_manifest_records_cultivation_fallback(tmp_path):
+    """兜底留痕进 manifest：哪一场、哪一侧、哪一格、哪一步、警告正文都写得出来。"""
+    batch = batch_mod.parse_batch({
+        "name": "兜底批次",
+        "experiments": [{"name": "trial-a",
+                         "left_code": _code([{"p": 0, "r": 6400}, {"p": 2, "r": 6401}]),
+                         "right_code": _code([{"p": 0, "r": 6402}]),
+                         "cultivation": {"left": "超完美", "right": None}}],
+    })
+    deps = FakeDeps()
+
+    def apply_cultivation(side, code, preset, scheme):
+        entry = {"slot": 0, "race": 6400, "step": cultivation.STEP_OPEN_PANEL,
+                 "preset": "超完美",
+                 "reason": "左阵 0 号格：点了 2 次「配」都没打开养成方案面板",
+                 "decision": cultivation.panel_decision(None),
+                 "warning": "养成兜底：左阵 0 号格 面板打不开（声明「超完美」）：…"}
+        return {"side": side, "preset": preset, "scheme": scheme, "slots": [],
+                "fallback": True, "fallback_slots": [entry]}
+
+    deps.apply_cultivation = apply_cultivation
+    outcome = runner.run_batch(batch, deps, str(tmp_path))
+    # 兜底不改变「成功」判定：战报核对通过就仍是 found，整批不停
+    assert outcome["results"][0]["status"] == "found"
+    assert outcome["stopped"] is False
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["cultivation_strict"] is False
+    entries = manifest["cultivation_fallbacks"]
+    assert len(entries) == 1
+    assert entries[0]["side"] == "left" and entries[0]["slot"] == 0
+    assert entries[0]["step"] == cultivation.STEP_OPEN_PANEL
+    assert "左阵 0 号格" in entries[0]["warning"] and "超完美" in entries[0]["warning"]
+
+
+def test_manifest_without_fallback_has_empty_list(tmp_path):
+    """没走兜底时 manifest.cultivation_fallbacks 是空列表（不能是 null 或缺键）。"""
+    batch = batch_mod.parse_batch(_batch_obj(names=("trial-a",)))
+    deps = FakeDeps()
+    deps.apply_cultivation = lambda side, code, preset, scheme: _cultivation_log()
+    runner.run_batch(batch, deps, str(tmp_path))
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["cultivation_fallbacks"] == []
+    assert manifest["cultivation_strict"] is False
+
+
+def test_manifest_strict_flag_records_true(tmp_path):
+    batch = batch_mod.parse_batch(_batch_obj(cultivation_strict=True))
+    deps = FakeDeps()
+    runner.run_batch(batch, deps, str(tmp_path))
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["cultivation_strict"] is True
+
+
+def test_build_deps_passes_cultivation_strict(monkeypatch):
+    """真机依赖里 `apply_cultivation` 要把严格开关带给真实实现（缺省 = 兜底）。"""
+    captured = {}
+    seen = []
+
+    class _Stop(Exception):
+        pass
+
+    def _fake_deps(**kwargs):
+        captured.update(kwargs)
+        raise _Stop()
+
+    monkeypatch.setattr(run_batch.runner, "Deps", _fake_deps)
+    monkeypatch.setattr(cultivation, "apply_cultivation",
+                        lambda *args, **kwargs: seen.append(kwargs.get("strict")))
+    for strict, expected in ((None, False), (True, True)):
+        with pytest.raises(_Stop):
+            run_batch._build_deps(None, None, "out", "wm_char", lambda _m: None,
+                                  {"dictionary": {}}, cultivation_strict=strict)
+        captured["apply_cultivation"]("left", _code([{"p": 0, "r": 6400}]), "超完美", 6)
+        assert seen[-1] is expected
+
+
+def test_summary_lines_lists_cultivation_fallbacks():
+    """跑批汇总里要列出兜底条数与每处位置（切不到不再悄悄发生）。"""
+    outcome = {"results": [
+        {"name": "trial-a", "status": "found", "reason": None,
+         "cultivation": {"left": {"side": "left", "preset": "超完美", "scheme": 6,
+                                  "slots": [], "fallback": True,
+                                  "fallback_slots": [
+                                      {"slot": 0, "step": cultivation.STEP_OPEN_PANEL,
+                                       "warning": "养成兜底：左阵 0 号格 面板打不开"}]}}},
+    ], "stopped": False, "stop_reason": None, "unrun": []}
+    text = "\n".join(run_batch.summary_lines(outcome))
+    assert "养成兜底 1 处" in text and "超完美" in text
+    assert "trial-a：左阵 0 号格 面板打不开" in text
+    empty = "\n".join(run_batch.summary_lines(
+        {"results": [{"name": "x", "status": "found"}], "stopped": False,
+         "stop_reason": None, "unrun": []}))
+    assert "养成兜底" not in empty
+
+
+def test_runner_cultivation_fallbacks_shape():
+    """`runner.cultivation_fallbacks` 只取走了兜底的侧，并带上场次与实验名。"""
+    results = [
+        {"name": "trial-a", "experiment": "exp-a",
+         "cultivation": {"left": {"fallback": True, "fallback_slots": [
+             {"slot": 2, "step": cultivation.STEP_PRESET_TAB, "warning": "w1"}]},
+                         "right": {"fallback": False, "fallback_slots": []}}},
+        {"name": "trial-b", "experiment": "exp-b", "cultivation": None},
+        {"name": "trial-c", "experiment": "exp-c",
+         "cultivation": {"right": {"fallback": True, "fallback_slots": [
+             {"slot": 0, "step": cultivation.STEP_SCHEME_TAB, "warning": "w2"}]}}},
+    ]
+    entries = runner.cultivation_fallbacks(results)
+    assert [(item["run"], item["side"], item["slot"]) for item in entries] == [
+        ("trial-a", "left", 2), ("trial-c", "right", 0)]
+    assert entries[0]["experiment"] == "exp-a" and entries[0]["warning"] == "w1"
+
+def test_setup_lines_print_cultivation_strict_mode():
+    """启动确认里要写清「切不到时」到底走兜底还是旧严格行为。"""
+    fallback = "\n".join(run_batch._setup_lines(batch_mod.parse_batch(_batch_obj())))
+    strict = "\n".join(run_batch._setup_lines(
+        batch_mod.parse_batch(_batch_obj(cultivation_strict=True))))
+    assert "兜底" in fallback and "按「超完美」继续" in fallback
+    assert "--cultivation-strict" in fallback
+    assert "旧严格行为" in strict and "兜底" not in strict
+
 def test_setup_lines_print_cultivation_per_experiment():
     batch = batch_mod.parse_batch({
         "name": "养成批次",
@@ -668,6 +1108,49 @@ def test_setup_lines_print_cultivation_per_experiment():
     assert "e1：左阵 超完美、右阵 超完美（方案 3）" in text
     assert "e2：左阵 不动、右阵 不动（方案 3）" in text
 
+
+def test_dry_run_other_failure_exit_codes_unchanged(tmp_path, capsys, monkeypatch):
+    """兜底不碰其它失败路径：代码非法仍 1、白板没声明仍 2、资源预检问题仍 2。"""
+    monkeypatch.setattr(run_batch, "fetch_all",
+                        lambda *_a, **_k: pytest.fail("--dry-run 不许联网"))
+    monkeypatch.setattr(run_batch, "_load_src_offline", lambda _dir: ({"dictionary": {}}, None))
+    # 代码非法：预检不过 -> 退出码 1（与 2026-11-13 之前一致）
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"name": "坏代码批次", "experiments": [
+        {"name": "e1", "left_code": "坏代码", "right_code": _code([{"p": 0, "r": 6402}])}
+    ]}, ensure_ascii=False), encoding="utf-8")
+    assert run_batch.main(["--batch", str(bad), "--out", str(tmp_path / "o"), "--dry-run"]) == 1
+    # 白板代码但批次没声明 whiteboard：批次解析就拒绝 -> 退出码 2
+    white = tmp_path / "white.json"
+    white.write_text(json.dumps({"name": "白板批次", "experiments": [
+        {"name": "e1", "left_code": _code([{"p": 0, "r": 6400}]),
+         "right_code": _code([{"p": 4, "r": WHITEBOARD_RACE}])}
+    ]}, ensure_ascii=False), encoding="utf-8")
+    assert run_batch.main(["--batch", str(white), "--out", str(tmp_path / "o"),
+                           "--dry-run"]) == 2
+    assert "whiteboard" in capsys.readouterr().out
+
+def test_dry_run_prints_cultivation_strict_from_cli(tmp_path, capsys, monkeypatch):
+    """`--cultivation-strict` 在 dry run 里也要打印出来（启动前就知道会不会严格失败）。"""
+    monkeypatch.setattr(run_batch, "fetch_all",
+                        lambda *_a, **_k: pytest.fail("--dry-run 不许联网"))
+    monkeypatch.setattr(run_batch, "_load_src_offline", lambda _dir: ({"dictionary": {}}, None))
+    path = tmp_path / "batch.json"
+    path.write_text(json.dumps({
+        "name": "养成批次",
+        "experiments": [{"name": "e1", "left_code": _code([{"p": 0, "r": 6400}]),
+                         "right_code": _code([{"p": 0, "r": 6402}]),
+                         "cultivation": "超完美"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    base = ["--batch", str(path), "--out", str(tmp_path / "out"), "--dry-run"]
+    assert run_batch.main(base) == 0
+    fallback_out = capsys.readouterr().out
+    assert "养成切不到时：兜底" in fallback_out
+    assert "--cultivation-strict" in fallback_out
+    assert run_batch.main(base + ["--cultivation-strict"]) == 0
+    strict_out = capsys.readouterr().out
+    assert "养成切不到时：旧严格行为" in strict_out
+    assert "养成切不到时：兜底" not in strict_out
 
 def test_dry_run_prints_cultivation(tmp_path, capsys, monkeypatch):
     # 2026-11-12：--dry-run 现在会离线读缓存做资源级预检，但**仍然不联网**

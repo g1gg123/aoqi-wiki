@@ -48,6 +48,9 @@ from tools.trial_auto.bonus import parse_bonus
 from tools.trial_auto.cultivation import (DEFAULT_SCHEME, SCHEME_NUMBERS,
                                           parse_cultivation)
 
+# 养成方案兜底（主人 2026-11-13）：默认不再因「面板打不开/页签状态不对」停批
+DEFAULT_CULTIVATION_STRICT = False
+
 DEFAULT_PORTS = [8000, 8001]
 DEFAULT_CULTIVATION_SCHEME = DEFAULT_SCHEME
 MIN_PORT = 1
@@ -183,6 +186,16 @@ def _parse_experiment(index, exp):
         "bonus": bonus,
         "cultivation": cultivation,
     }
+
+
+def _parse_cultivation_strict(value):
+    """批次级「养成切换严格模式」：缺省 False（走兜底）；给了就必须是布尔值。"""
+    if value is None:
+        return DEFAULT_CULTIVATION_STRICT
+    if not isinstance(value, bool):
+        raise BatchError("批次 cultivation_strict（养成切换严格模式）必须是 true/false（实际是%s）"
+                         % _type_name(value))
+    return value
 
 
 def _parse_cultivation_scheme(value):
@@ -369,7 +382,7 @@ def _check_invisible_fields(experiments):
 
 def parse_batch(obj):
     """解析批次对象，返回规范化后的 `{"name", "ports", "experiments", "whiteboard",
-    "manual_setup", "cultivation_scheme"}`。
+    "manual_setup", "cultivation_scheme", "cultivation_strict"}`。
 
     `obj` 是已经 `json.loads` 过的 dict；不合法抛 `BatchError`。
     """
@@ -379,6 +392,7 @@ def parse_batch(obj):
     whiteboard = _parse_whiteboard(obj.get("whiteboard"))
     manual_setup = _parse_manual_setup(obj.get("manual_setup"))
     cultivation_scheme = _parse_cultivation_scheme(obj.get("cultivation_scheme"))
+    cultivation_strict = _parse_cultivation_strict(obj.get("cultivation_strict"))
 
     experiments = obj.get("experiments")
     if not isinstance(experiments, list):
@@ -423,7 +437,8 @@ def parse_batch(obj):
     _check_invisible_fields(parsed)
     return {"name": name, "ports": ports, "experiments": parsed,
             "whiteboard": whiteboard, "manual_setup": manual_setup,
-            "cultivation_scheme": cultivation_scheme}
+            "cultivation_scheme": cultivation_scheme,
+            "cultivation_strict": cultivation_strict}
 
 
 def load_batch(path):

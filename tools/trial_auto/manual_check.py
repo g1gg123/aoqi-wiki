@@ -253,8 +253,10 @@ def _run_cultivation(hwnd, clicker, side, preset, code, scheme):
     cultivation_ui = run_batch.CultivationUi(hwnd, clicker, time.sleep, print)
     started = time.time()
     try:
+        # 手动核对保持旧严格行为（strict=True）：这里是「读像素核对界面」的用途，
+        # 不能像跑批那样把切不到悄悄按「超完美」放过。跑批的兜底见 apply_cultivation。
         report = cultivation.apply_cultivation(cultivation_ui, side, code, preset, scheme,
-                                               log=print)
+                                               log=print, strict=True)
     except cultivation.CultivationError as exc:
         print("CultivationError：%s" % exc)
         return 1

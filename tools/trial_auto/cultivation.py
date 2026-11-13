@@ -24,6 +24,20 @@
 本模块的坐标与颜色判定都是纯函数，界面操作只经注入的 `ui` 对象（见
 `apply_cultivation`），可以用合成像素与假界面测试。截图约滞后 2 秒，真机实现的
 `ui.read()` 负责在点击后等够 `run_batch.SCREEN_LAG` 再读像素（与 `bonus.py` 同口径）。
+
+**兜底（主人 2026-11-13 指示，2026-11-13 落地）**：界面态「切不到」——面板打不开
+（`STEP_OPEN_PANEL`）、方案页签点了没变蓝（`STEP_SCHEME_TAB`）、养成页签状态不对
+（`STEP_PRESET_TAB`）——不再中断整批。默认（`strict=False`）时记一条中文警告（哪侧、
+哪格、哪一步、读到的像素判定），然后**当作已切成「超完美」**继续跑下一格与下一场；
+报告里逐格留痕（`fallback_slots`），由 `runner` 汇总进 `manifest.cultivation_fallbacks`。
+`strict=True`（命令行 `--cultivation-strict` 或批次 `cultivation_strict`）时逐位退回
+2026-11-13 之前的严格行为：抛同样的中文 `CultivationError`、判本场失败、停批（且**不点关闭**）。
+进不了布阵页、关不掉面板/布阵页、参数非法等**不是**「切不到养成」，兜底不接管。
+
+兜底时**一律先关一次面板**（t4 F1，2026-11-13 第二轮）：读不出状态也可能是面板真的开着，
+养成方案面板是模态的，会吃掉后续格子的点击（那样后面几格会「报告成功」而游戏里其实没切）。
+关不掉就按硬失败抛与既有同型的错误，不继续往下跑。警告前缀固定 `FALLBACK_PREFIX`
+（「养成兜底：」），日志与 manifest 都靠它 grep 兜底记录。
 """
 from aoqi_sim.engine import WHITEBOARD_RACES
 from tools.arena_rank import ui as arena_ui
@@ -52,9 +66,41 @@ PRESET_GOLD_MARGIN = 60    # 养成页签：R - B >= 60 算选中
 OPEN_RETRIES = 1           # 点「配」打不开面板时重试几次
 CONFIRM_RETRIES = 1        # 方案/养成页签点了没变时重试几次
 
+# ---------------------------------------------------------------- 兜底（主人 2026-11-13 指示）
+# 界面上「切不到」的两种情况（面板打不开、页签点了状态不对）不再中断整批：记一条中文警告
+# （哪侧、哪格、哪一步、读到的像素判定）留痕，然后**当作已切成「超完美」**继续跑下一格/下一场。
+# 只有这两类界面态判定走兜底；进不了布阵页、关不掉面板/布阵页、参数非法等仍是硬失败。
+FALLBACK_PRESET = "超完美"
+# 警告前缀：主人与日志都靠这五个字 grep 兜底记录（t4 F4 要求被测试锁住，不许随手改）
+FALLBACK_PREFIX = "养成兜底："
+STEP_OPEN_PANEL = "打开养成方案面板"
+STEP_SCHEME_TAB = "点方案页签"
+STEP_PRESET_TAB = "点养成页签"
+# 每步失败时给人看的一句话（警告里写「哪一步」时用，比步骤名更直白）
+STEP_PROBLEMS = {
+    STEP_OPEN_PANEL: "面板打不开",
+    STEP_SCHEME_TAB: "方案页签没变蓝",
+    STEP_PRESET_TAB: "养成页签状态不对",
+}
+
 
 class CultivationError(Exception):
-    """养成方案没能按声明设好（消息简体中文，写明哪侧、哪格、哪一步）。"""
+    """养成方案没能按声明设好（消息简体中文，写明哪侧、哪格、哪一步）。
+
+    兜底留痕时还要能说清「哪一步」与「读到的像素判定」，所以额外带三个可选属性：
+
+    - `state`：失败那一刻读到的面板状态（`read_panel` 的返回结构或 None）；
+    - `step`：失败发生在哪一步（`STEP_OPEN_PANEL`/`STEP_SCHEME_TAB`/`STEP_PRESET_TAB`）；
+    - `tail`：消息里「哪侧哪格：」之后的那半句（严格模式的报错原文就是它）。
+
+    严格模式抛出的消息文字与 2026-11-13 之前**逐位相同**（同样由这三段拼出）。
+    """
+
+    def __init__(self, message, state=None, step=None, tail=None):
+        Exception.__init__(self, message)
+        self.state = state
+        self.step = step
+        self.tail = tail
 
 
 def side_label(side):
@@ -249,20 +295,60 @@ def _preset_confirmed(state, preset):
     return not any(selected for name, selected in presets.items() if name != preset)
 
 
+class StepError(CultivationError):
+    """「切不到养成」的三步之一失败（面板打不开 / 方案页签没变蓝 / 养成页签状态不对）。
+
+    是 `CultivationError` 的子类：严格模式直接抛出它，消息与 2026-11-13 之前**逐位相同**
+    （`str()` 就是那句话），所以运行期仍然按「设置养成方案失败」判本场失败、照旧停批；
+    默认模式由 `apply_cultivation` 接住，记警告后按「超完美」继续。
+    """
+
+
+def _raise_step(label, slot, tail, state, step):
+    """按既有消息格式抛 `StepError`，并带上「哪一步」与该处读到的状态。
+
+    消息文字 = 「<侧> <格> 号格：」+ `tail`，与 2026-11-13 之前逐位相同；多出来的
+    `state`/`step`/`tail` 三个属性只给兜底逻辑拼警告用。
+    """
+    message = "%s %d 号格：%s" % (label, slot, tail)
+    raise StepError(message, state=state, step=step, tail=tail)
+
+
+def _configure_slot(ui, side, slot, race, preset, scheme, clicked, log, label):
+    """把一格切到「方案 `scheme` + 养成页签 `preset`」，返回打开面板时读到的状态三项。
+
+    三步都成功才返回；「切不到」（面板打不开、方案页签没变蓝、养成页签状态不对）抛
+    `StepError` 给调用方决定是兜底还是严格失败。
+    """
+    state = _open_panel(ui, side, slot, clicked)
+    scheme_before = _state_scheme(state)
+    preset_before = _state_preset(state)
+    log("  %s %d 号格（race %d）：当前方案 %s、养成 %s"
+        % (label, slot, race, scheme_before, preset_before or "无"))
+    current = state
+    if scheme_before != scheme:
+        # 每个方案各有自己的养成页签：切方案后要按切换后读到的状态判断，不能沿用打开时的
+        current = _ensure_scheme(ui, side, slot, scheme, clicked)
+    if not _preset_confirmed(current, preset):
+        _ensure_preset(ui, side, slot, preset, clicked)
+    return state, scheme_before, preset_before
+
+
 def _open_panel(ui, side, slot, clicked):
     """点「配」打开养成方案面板并读回状态；打不开时重点 1 次，仍不行抛错。"""
     label = side_label(side)
     point = slot_point(slot)
+    state = None
     for _attempt in range(OPEN_RETRIES + 1):
         ui.click(*point)
         clicked.append("配")
         state = ui.read()
         if _state_scheme(state) is not None:
             return state
-    raise CultivationError(
-        "%s %d 号格：点了 %d 次「配」都没打开养成方案面板"
-        "（6 个方案页签里蓝色不是恰好 1 个）"
-        % (label, slot, OPEN_RETRIES + 1))
+    _raise_step(label, slot,
+                "点了 %d 次「配」都没打开养成方案面板（6 个方案页签里蓝色不是恰好 1 个）"
+                % (OPEN_RETRIES + 1),
+                state, STEP_OPEN_PANEL)
 
 
 def _ensure_scheme(ui, side, slot, scheme, clicked):
@@ -276,9 +362,10 @@ def _ensure_scheme(ui, side, slot, scheme, clicked):
         state = ui.read()
         if _state_scheme(state) == scheme:
             return state
-    raise CultivationError(
-        "%s %d 号格：点方案 %d 后该页签没有变蓝（重新点了 %d 次仍失败）"
-        % (label, slot, scheme, CONFIRM_RETRIES + 1))
+    _raise_step(label, slot,
+                "点方案 %d 后该页签没有变蓝（重新点了 %d 次仍失败）"
+                % (scheme, CONFIRM_RETRIES + 1),
+                state, STEP_SCHEME_TAB)
 
 
 def _ensure_preset(ui, side, slot, preset, clicked):
@@ -292,13 +379,85 @@ def _ensure_preset(ui, side, slot, preset, clicked):
         state = ui.read()
         if _preset_confirmed(state, preset):
             return state
-    raise CultivationError(
-        "%s %d 号格：点「%s」后养成页签状态不对"
-        "（应为金色且其余两个不是金色；重新点了 %d 次仍失败）"
-        % (label, slot, preset, CONFIRM_RETRIES + 1))
+    _raise_step(label, slot,
+                "点「%s」后养成页签状态不对（应为金色且其余两个不是金色；重新点了 %d 次仍失败）"
+                % (preset, CONFIRM_RETRIES + 1),
+                state, STEP_PRESET_TAB)
 
 
-def apply_cultivation(ui, side, code, preset, scheme, log=None):
+# ---------------------------------------------------------------- 兜底留痕（纯函数）
+def panel_decision(state):
+    """把一帧面板状态压成一条中文像素判定（警告与日志共用，便于事后追溯）。
+
+    `state` 不是 `read_panel` 的形状时（截图失败、没注入）一律写「读不到」。
+    """
+    data = state if isinstance(state, dict) else {}
+    schemes = data.get("schemes")
+    if isinstance(schemes, (list, tuple)) and len(schemes) == len(SCHEME_NUMBERS):
+        blue = ["%d" % number for number, selected in zip(SCHEME_NUMBERS, schemes) if selected]
+        blue_text = "、".join(blue) if blue else "无"
+    else:
+        blue_text = "读不到"
+    presets = data.get("presets")
+    if isinstance(presets, dict):
+        gold = [name for name in CULTIVATION_NAMES if presets.get(name)]
+        gold_text = "、".join(gold) if gold else "无"
+    else:
+        gold_text = "读不到"
+    scheme = data.get("scheme")
+    preset = data.get("preset")
+    return ("蓝色方案页签 %s；金色养成页签 %s；方案判定 %s；养成判定 %s"
+            % (blue_text, gold_text, scheme if scheme is not None else "无", preset or "无"))
+
+
+def fallback_preset(preset):
+    """兜底时实际按哪种养成继续：一律「超完美」（主人 2026-11-13 口径）。
+
+    `preset` 只是声明值，兜底不看它——声明的哪怕是「至尊」，切不到也按「超完美」跑完。
+    """
+    return FALLBACK_PRESET
+
+
+def fallback_summary(side, preset, entries):
+    """同一场同一侧的兜底汇总（日志里每侧只记这一条，逐格明细在 `fallback_slots`）。
+
+    写清哪侧、哪几格、每格哪一步、读到的像素判定，避免一次跑批刷出几十行警告。
+    """
+    label = side_label(side)
+    parts = []
+    for item in entries or []:
+        parts.append("%d 号格（%s；像素判定：%s）"
+                     % (item.get("slot"), step_problem(item.get("step")),
+                        item.get("decision") or "读不到"))
+    return ("%s%s共 %d 格切不到（声明「%s」，按「%s」继续）：%s"
+            % (FALLBACK_PREFIX, label, len(parts), preset, fallback_preset(preset),
+               "；".join(parts)))
+
+
+def step_problem(step):
+    """「哪一步」的中文说明（认不出就给原始值）。"""
+    return STEP_PROBLEMS.get(step, step or "切换养成")
+
+
+def fallback_warning(side, slot, step, preset, error, state=None, total=None):
+    """单格兜底留痕：写清哪侧、哪格、哪一步、读到的像素判定（进 manifest 逐格明细）。
+
+    `state` 缺省用 `error.state`（失败那一刻读到的面板状态）；`error` 可以是异常，
+    也可以是一段说明文字。`total` 给了就带上「第 i/N 格」，便于事后定位。
+    """
+    label = side_label(side)
+    detail = getattr(error, "tail", None) or str(error)
+    where = "%s %d 号格" % (label, slot)
+    if isinstance(total, tuple) and len(total) == 2:
+        where += "（第 %d/%d 格）" % total
+    return ("%s%s %s（声明「%s」）：%s；按「%s」继续"
+            "（像素判定：%s）"
+            % (FALLBACK_PREFIX, where, step_problem(step), preset, detail,
+               fallback_preset(preset),
+               panel_decision(state if state is not None else getattr(error, "state", None))))
+
+
+def apply_cultivation(ui, side, code, preset, scheme, log=None, strict=False):
     """把该侧每只有卡的精灵切成「方案 `scheme` + 养成页签 `preset`」。
 
     `ui` 要提供（真机实现见 `run_batch.CultivationUi`，测试里用假界面）：
@@ -311,14 +470,19 @@ def apply_cultivation(ui, side, code, preset, scheme, log=None):
     - `close_lineup()`：点布阵页关闭并等到回到摆阵主界面，返回是否到位。
 
     `preset` 为 None 时直接返回、一下都不点（报告按规格只有 `side`/`preset`/`slots` 三项）。
-    其余情况的报告：
+    其余情况的报告（未走兜底时 `fallback` 为 False、`fallback_slots` 为空，其余键与之前一致）：
 
-        {"side", "preset", "scheme",
+        {"side", "preset", "scheme", "fallback", "fallback_slots",
          "slots": [{"slot", "race", "scheme_before", "preset_before", "clicked"}, ...]}
 
     `scheme_before` 是打开面板时蓝色的方案号，`preset_before` 是打开时金色的养成页签名
     （没有就是 None），`clicked` 是这一格实际点过的动作（「配」/「方案N」/页签名/「关闭」）。
-    失败抛 `CultivationError`（中文，写明哪侧、哪格、哪一步）。
+
+    **兜底（主人 2026-11-13 指示）**：`strict=False`（默认）时，「面板打不开」「页签点了状态
+    不对」这两类界面态判定不再中断整批——记一条中文警告（哪侧、哪格、哪一步、读到的像素判定）
+    后按「超完美」继续这一格与后续格子，报告里那一格的 `fallback` 写明留痕内容。进不了布阵页、
+    关不掉面板/布阵页、参数非法等仍然抛 `CultivationError`（这类不是「切不到养成」）。
+    `strict=True` 时行为与 2026-11-13 之前**逐位一致**：任何一步设不好都抛同样的中文失败原因。
     """
     log = log or (lambda _message: None)
     if preset is None:
@@ -329,26 +493,54 @@ def apply_cultivation(ui, side, code, preset, scheme, log=None):
     if preset not in CULTIVATION_NAMES:
         raise CultivationError("养成页签「%s」不合法：只能是 %s"
                                % (preset, "、".join(CULTIVATION_NAMES)))
-    report = {"side": side, "preset": preset, "scheme": scheme, "slots": []}
+    fallback = fallback_preset(preset)
+    report = {"side": side, "preset": preset, "scheme": scheme, "slots": [],
+              "fallback": False, "fallback_slots": []}
     label = side_label(side)
     targets = slots_to_configure(code)
     log("%s：开始切换养成（%s，方案 %d，共 %d 只）"
         % (label, preset, scheme, len(targets)))
     if not ui.enter_lineup(side):
         raise CultivationError("%s：点「布阵」后没有进入布阵页" % label)
-    for slot, race in targets:
+    for position, (slot, race) in enumerate(targets, 1):
         clicked = []
-        state = _open_panel(ui, side, slot, clicked)
-        scheme_before = _state_scheme(state)
-        preset_before = _state_preset(state)
-        log("  %s %d 号格（race %d）：当前方案 %s、养成 %s"
-            % (label, slot, race, scheme_before, preset_before or "无"))
-        current = state
-        if scheme_before != scheme:
-            # 每个方案各有自己的养成页签：切方案后要按切换后读到的状态判断，不能沿用打开时的
-            current = _ensure_scheme(ui, side, slot, scheme, clicked)
-        if not _preset_confirmed(current, preset):
-            _ensure_preset(ui, side, slot, preset, clicked)
+        try:
+            state, scheme_before, preset_before = _configure_slot(
+                ui, side, slot, race, preset, scheme, clicked, log, label)
+        except StepError as exc:
+            # StepError 只有本模块的「切不到」三步会抛（参数非法与关面板/关布阵页都是
+            # 直接 CultivationError），所以这里不必再按 step 二次判断
+            if strict:
+                # 严格模式：抛与 2026-11-13 之前完全同型的 CultivationError（消息逐位相同）
+                raise CultivationError(str(exc), state=exc.state, step=exc.step,
+                                       tail=exc.tail)
+            # 兜底：这一格按「超完美」继续。**先无条件关一次面板**（t4 F1，2026-11-13）：
+            # 「读不出状态」（scheme_before 为 None）也可能是面板真的开着、只是像素没读对；
+            # 模态面板会吃掉后续格子的点击，让后面几格记「成功」而游戏里其实没切。
+            # 所以不管读没读到状态都关一次并等回布阵页，关不掉按硬失败（与既有同型）。
+            scheme_before = _state_scheme(exc.state)
+            preset_before = _state_preset(exc.state)
+            warning = fallback_warning(side, slot, exc.step, preset, exc,
+                                       state=exc.state, total=(position, len(targets)))
+            report["fallback"] = True
+            report["fallback_slots"].append({"slot": slot, "race": race,
+                                             "step": exc.step,
+                                             "preset": fallback,
+                                             "reason": str(exc),
+                                             "decision": panel_decision(exc.state),
+                                             "warning": warning})
+            if not ui.close_panel():
+                raise CultivationError("%s %d 号格：关闭养成方案面板后没有回到布阵页"
+                                       % (label, slot))
+            clicked.append("关闭")
+            report["slots"].append({"slot": slot, "race": race,
+                                    "scheme_before": scheme_before,
+                                    "preset_before": preset_before,
+                                    "clicked": clicked,
+                                    "fallback": True,
+                                    "fallback_step": exc.step,
+                                    "fallback_preset": fallback})
+            continue
         if not ui.close_panel():
             raise CultivationError("%s %d 号格：关闭养成方案面板后没有回到布阵页"
                                    % (label, slot))
@@ -357,6 +549,10 @@ def apply_cultivation(ui, side, code, preset, scheme, log=None):
                                 "scheme_before": scheme_before,
                                 "preset_before": preset_before,
                                 "clicked": clicked})
+    if report["fallback_slots"]:
+        # 同一场同一侧只记一条汇总（不刷屏）；逐格明细进报告的 fallback_slots，
+        # 由 runner 汇总进 manifest.cultivation_fallbacks，事后可逐格追溯
+        log("警告：" + fallback_summary(side, preset, report["fallback_slots"]))
     if not ui.close_lineup():
         raise CultivationError("%s：关闭布阵页后没有回到摆阵主界面" % label)
     return report

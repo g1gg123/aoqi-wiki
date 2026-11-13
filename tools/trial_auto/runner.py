@@ -154,7 +154,8 @@ class Deps(object):
       本场失败；没声明加成时缺省视为不检查（只为兼容旧调用方，真实跑批总会注入）。
     - `apply_cultivation(side, code, preset, scheme)`：把该侧每只精灵的养成切成指定页签，
       返回报告 dict，设不好抛异常（真实实现见 `cultivation.apply_cultivation`）。实验声明了
-      非 None 的养成而没注入时本场失败；没声明时缺省视为不切换。
+      非 None 的养成而没注入时本场失败；没声明时缺省视为不切换。兜底（默认开启）由真实实现
+      自己处理：界面态切不到时它记警告并按「超完美」继续，返回的报告带 `fallback_slots`。
     - `hero_hp(fighters)`：按战报阵营算官方「超级英雄生命定值」
       （`{team_id: 生命值}`，真实实现见 `run_batch.whiteboard_hero_hp`）。缺省不注入
       = 白板开战生命只核声明值本身（旧口径）。
@@ -403,8 +404,12 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
                     raise
                 except Exception as exc:  # noqa: BLE001 设不好就不开打
                     return fail("other", "设置%s养成方案失败：%s" % (label, exc))
-                log("[%s] %s养成方案已设置：%s（方案 %d）"
-                    % (artifact, label, preset, scheme))
+                fallback = (reports[side].get("fallback")
+                            if isinstance(reports[side], dict) else False)
+                log("[%s] %s养成方案已设置：%s（方案 %d）%s"
+                    % (artifact, label, preset, scheme,
+                       "——切不到的那几格已按「超完美」留痕继续（明细见清单 "
+                       "cultivation_fallbacks）" if fallback else ""))
             result["cultivation"] = reports
             if not _dep(deps, "wait_state")(ui_trial.STATE_TRIAL_SETUP, TRIAL_SETUP_TIMEOUT):
                 return fail("other", "设置养成方案后没能回到摆阵主界面（wait_state 超时）")
@@ -727,6 +732,35 @@ def _experiment_entries(experiments, results, unrun, prechecks):
     return entries
 
 
+def cultivation_fallbacks(results):
+    """汇总逐场结果里的养成兜底留痕：`[{"run","experiment","side","slot","step","warning"}]`。
+
+    取自每场结果的 `cultivation`（各侧 `apply_cultivation` 的报告）里的 `fallback_slots`，
+    写进 manifest，事后能追溯每一处兜底是「哪一场、哪一侧、哪一格、哪一步、读到的像素判定」。
+    """
+    entries = []
+    for run in results or []:
+        if not isinstance(run, dict):
+            continue
+        reports = run.get("cultivation")
+        if not isinstance(reports, dict):
+            continue
+        for side in ("left", "right"):
+            report = reports.get(side)
+            if not isinstance(report, dict) or not report.get("fallback"):
+                continue
+            for item in report.get("fallback_slots") or []:
+                if not isinstance(item, dict):
+                    continue
+                entries.append({"run": run.get("name"),
+                                "experiment": run.get("experiment"),
+                                "side": side,
+                                "slot": item.get("slot"),
+                                "step": item.get("step"),
+                                "warning": item.get("warning")})
+    return entries
+
+
 def _write_manifest(out_dir, batch, ports, created_at, experiments, results, stopped,
                     stop_reason, unrun, prechecks=None, recovered=None,
                     capture_stop=CAPTURE_STOP_MODE, capture_seconds=None, skip_battle=False):
@@ -736,6 +770,10 @@ def _write_manifest(out_dir, batch, ports, created_at, experiments, results, sto
     None 未停批或调用方没提供 `recover`。
     顶层追加本批实际用的停抓包方式/窗口秒数/跳过战斗/调试开关（2026-10-26，3.2～3.4）；
     `battle_end` 模式下 `capture_seconds` 写 None。
+
+    2026-11-13 追加 `cultivation_strict`（本批养成切换是不是旧严格模式）与
+    `cultivation_fallbacks`（每处兜底一条：哪一场、哪一侧、哪一格、哪一步、警告正文），
+    让「切不到就按超完美继续」有账可查。
     """
     prechecks = prechecks or {}
     found = sum(1 for run in results if run.get("status") == "found")
@@ -749,6 +787,11 @@ def _write_manifest(out_dir, batch, ports, created_at, experiments, results, sto
         "manual_setup": (batch.get("manual_setup") or "") if isinstance(batch, dict) else "",
         "cultivation_scheme": (batch.get("cultivation_scheme")
                                if isinstance(batch, dict) else None),
+        # 养成兜底（主人 2026-11-13）：False = 切不到就留痕后按「超完美」继续（默认）；
+        # True = 旧严格行为（切不到就失败停批）；明细见 cultivation_fallbacks
+        "cultivation_strict": bool(batch.get("cultivation_strict")
+                                   if isinstance(batch, dict) else False),
+        "cultivation_fallbacks": cultivation_fallbacks(results),
         "resources_version": (batch.get("resources_version")
                               if isinstance(batch, dict) else None),
         "strategy": batch.get("strategy") if isinstance(batch, dict) else None,
