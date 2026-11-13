@@ -7,6 +7,7 @@ import re
 import copy
 
 from .skills import PARAM_SCALE, parse_param
+from .stat import FALLBACK_NONE, FALLBACK_PARAMS, FALLBACK_REPLACE
 from .jobs import BASE_JOBS
 from .mods import ULTIMATE_COUNTER
 from .status import PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, VALUE_KEYED
@@ -484,6 +485,17 @@ _IMPLICIT_OPEN_EXTRA = re.compile(r"^额外获得\[[^\]]+\]$")
 _STRENGTHEN_ANY = re.compile(r"需消耗(?:目标)?(\d+)点\[强化之力\]，否则失效")
 _STRENGTHEN_UPGRADE = re.compile(r"可消耗(\d+)点\[强化之力\]强化至永久生效")
 _RESIST = re.compile(r"^目标可消耗(\d+)点\[抵抗之力\]令该效果无效$")
+# 降级族（「消耗 N 点，效果降低时变为 X / 否则效果数值变为 Y / 效果降低时失效」，契约 §2.1 的 21 处）：
+# 词法不同、语义同族（付不起 ⇒ 降一档）。必须**按资源名分流**——「效果降低时失效」两族共用
+# （强化之力 8 处 + 抵抗之力 2 处），这里的正则一律写 [抵抗之力]，强化之力那条不碰（契约 §3.3）。
+_RESIST_DEGRADE = re.compile(
+    r"(?:对每位目标)?消耗(?P<value>\d+)点\[抵抗之力\][，,]"
+    r"(?P<branch>效果降低时变为|否则效果数值变为)(?P<target>[^，；]*)")
+_RESIST_DEGRADE_FAIL = re.compile(
+    r"(?:对每位目标)?消耗(?P<value>\d+)点\[抵抗之力\][，,]效果降低时失效")
+_DEGRADE_PERCENT = re.compile(r"^(?P<percent>\d+(?:\.\d+)?)%$")
+_DEGRADE_LOWER_VIGOUR = re.compile(r"^降低气势(?P<value>\d+)点$")
+_DEGRADE_ENTRY = re.compile(r"^(?:仅)?(?:获得)?(?P<token>\[[^\]]+\])(?:（(?P<note>[^（）]*)）)?$")
 _PAREN = re.compile(r"（([^（）]*)）")
 _PROB_INSTANT_ATTACK = re.compile(
     r"^出手前，有(\d+(?:\.\d+)?)%概率获得\[瞬杀\]（持续1次攻击）?$")
@@ -607,6 +619,17 @@ def _annotations(text, allow_unknown=False):
     m = _STRENGTHEN_UPGRADE.search(text)
     if m is not None:
         out.append(("upgrade", {"kind": "强化之力", "value": int(m.group(1))}))
+        text = text[:m.start()] + text[m.end():]
+    # 降级族三种措辞（契约 §2.2 要点 3）：与二元族共用同一个 cost 出口，多带一个 fallback 子键
+    m = _RESIST_DEGRADE.search(text)
+    if m is not None:
+        out.append(("cost", {"kind": "抵抗之力", "value": int(m.group("value")),
+                             "fallback": _degrade_fallback(m.group("branch"), m.group("target"))}))
+        text = text[:m.start()] + text[m.end():]
+    m = _RESIST_DEGRADE_FAIL.search(text)
+    if m is not None:
+        out.append(("cost", {"kind": "抵抗之力", "value": int(m.group("value")),
+                             "fallback": {"type": FALLBACK_NONE}}))
         text = text[:m.start()] + text[m.end():]
     if re.match(r"^上述所有效果仅触发1次；若敌阵与自身同站位的精灵存活，则改为令该精灵获得上述效果$",
                 text.strip()):
@@ -1212,6 +1235,43 @@ def _extra_action_token(token):
     if match.group(1):
         effect["times"] = int(match.group(1))
     return effect
+
+
+def _degrade_effect(target):
+    """降级后落的那一条效果（换效果形态）：「降低气势100点」或「[超杀封印]」。
+
+    原文只改效果本身，没重写时长（契约 §5.2 N6）⇒ 这里只认原文写出来的时长；原文没写时不写
+    duration（与「下方同一句的满效果」各自独立，属待验证假设）。
+    """
+    text = target.strip()
+    lower = _DEGRADE_LOWER_VIGOUR.match(text)
+    if lower is not None:
+        return {"effect": "改气势", "value": -int(lower.group("value"))}
+    entry = _DEGRADE_ENTRY.match(text)
+    if entry is None:
+        raise _Reject(target)
+    effect = _entry_token_effect(entry.group("token"))
+    note = entry.group("note")
+    if note:
+        for kind, value in _annotations(note):
+            if kind == "duration":
+                effect["duration"] = value[0]
+            else:
+                raise _Reject(note)
+    return effect
+
+
+def _degrade_fallback(branch, target):
+    """降级族括号 → cost.fallback（三形态，契约 §4.2）。认不出时整句留未建模。"""
+    if branch == "效果降低时失效":
+        return {"type": FALLBACK_NONE}
+    if branch == "否则效果数值变为":
+        # 「否则效果数值变为20%」：同一个状态、参数变小（44 档两处）；其余字段继承满效果
+        percent = _DEGRADE_PERCENT.match(target.strip())
+        if percent is None:
+            raise _Reject(target)
+        return {"type": FALLBACK_PARAMS, "params": {"value": float(percent.group("percent")) / 100}}
+    return {"type": FALLBACK_REPLACE, "effects": [_degrade_effect(target)]}
 
 
 def _entry_token_effect(token, selector="自身"):

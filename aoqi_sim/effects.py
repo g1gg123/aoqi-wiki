@@ -9,6 +9,8 @@ from .jobs import BASE_JOBS, base_job
 from .miracle import MIRACLE_NAMES
 from .model import STATS
 from .mods import MOD_KEYS, WHEN_KEYS, WHEN_TRUE_KEYS
+from .stat import (FALLBACK_KINDS, FALLBACK_NONE, FALLBACK_PARAMS, FALLBACK_REPLACE,
+                   FALLBACK_TYPES)
 from .status import DURATION_UNITS, TAGS, Status, is_no_action_status
 
 
@@ -463,6 +465,10 @@ def validate_effect(d, where, declared=()):
     if name == "改气势" and "cost" in d and not _is_ref(d["cost"]):
         if d["cost"]["kind"] != "抵抗之力":
             raise PluginError("%s：改气势的 cost 只支持抵抗之力" % where)
+        if "fallback" in d["cost"]:
+            # 改气势的 cost 语义是「付得起 ⇒ 目标抵消、不减气势」，已经等价于降级族的「失效」形态；
+            # 再挂 fallback 只会把方向写反（与「加状态」的三分支相反），因此明确拒绝而不是静默忽略。
+            raise PluginError("%s：改气势的 cost 不支持 fallback（它已是「付得起 ⇒ 不降气势」的形态）" % where)
     if name == "加状态" and "upgrade" in d and "duration" not in d:
         raise PluginError("%s：加状态带 upgrade 时必须提供 duration" % where)
     if name == "毁灭伤害":
@@ -616,11 +622,16 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为通灵控制状态名" % where)
     if kind == "status_options" and not (isinstance(v, list) and v):
         raise PluginError("%s 应为状态选项列表" % where)
-    if kind == "cost" and not (isinstance(v, dict) and set(v) == {"kind", "value"}
-                               and v["kind"] in ("强化之力", "抵抗之力")
-                               and isinstance(v["value"], (int, float)) and not isinstance(v["value"], bool)
-                               and v["value"] >= 0):
-        raise PluginError("%s 应为 {kind: 强化之力/抵抗之力, value: 非负数值}" % where)
+    if kind == "cost":
+        # 契约 §4.2：cost 可以带可选的 fallback 子键（降价族），没有时写法与以前完全一样。
+        ok = (isinstance(v, dict) and set(v) in ({"kind", "value"}, {"kind", "value", "fallback"})
+              and v["kind"] in ("强化之力", "抵抗之力")
+              and isinstance(v["value"], (int, float)) and not isinstance(v["value"], bool)
+              and v["value"] >= 0)
+        if not ok:
+            raise PluginError("%s 应为 {kind: 强化之力/抵抗之力, value: 非负数值[, fallback]}" % where)
+        if "fallback" in v:
+            _check_fallback(v, where)
     if kind == "upgrade" and not (isinstance(v, dict) and set(v) == {"kind", "value"}
                                    and v["kind"] == "强化之力"
                                    and isinstance(v["value"], int) and not isinstance(v["value"], bool)
@@ -636,6 +647,78 @@ def _check_value(v, kind, where):
               and (_is_ref(left) or (isinstance(left, int) and not isinstance(left, bool) and left >= 1)))
         if not ok:
             raise PluginError("%s 应为 {unit: %s, left: 正整数}" % (where, "/".join(DURATION_UNITS)))
+
+
+def _check_fallback(cost, where):
+    """cost.fallback（降级族）的写法校验（契约 §4.2 三形态）。
+
+    只有抵抗之力有降级族原文（21 处全是抵抗之力）；强化之力的「付不起 ⇒ 失效」是另一族语义
+    （契约 §3.3），方向相反，因此**一律拒绝**带 fallback 的强化之力 cost。
+    """
+    fallback = cost["fallback"]
+    if cost.get("kind") not in FALLBACK_KINDS:
+        raise PluginError("%s：cost 的 fallback 只支持抵抗之力（%s 的「付不起 ⇒ 失效」不走降级族）"
+                          % (where, cost.get("kind")))
+    if not (isinstance(fallback, dict) and fallback.get("type") in FALLBACK_TYPES):
+        raise PluginError("%s：cost.fallback 的 type 应为 %s 之一"
+                          % (where, "/".join(FALLBACK_TYPES)))
+    kind = fallback["type"]
+    if kind == FALLBACK_NONE:
+        if set(fallback) != {"type"}:
+            raise PluginError("%s：cost.fallback(type=none) 只能写 {type: none}" % where)
+        return
+    if kind == FALLBACK_PARAMS:
+        if set(fallback) != {"type", "params"} or not isinstance(fallback["params"], dict) \
+                or not fallback["params"]:
+            raise PluginError("%s：cost.fallback(type=params) 应为 {type: params, params: 非空对象}" % where)
+        return
+    if set(fallback) != {"type", "effects"}:
+        raise PluginError("%s：cost.fallback(type=replace) 应为 {type: replace, effects: 积木列表}" % where)
+    effects = fallback["effects"]
+    if not (isinstance(effects, list) and effects and all(isinstance(item, dict) for item in effects)):
+        raise PluginError("%s：cost.fallback(type=replace) 的 effects 应为非空积木列表" % where)
+    for index, item in enumerate(effects):
+        validate_effect(item, "%s.fallback.effects[%d]" % (where, index))
+
+
+def _cost_fallback(cost):
+    """cost 声明的降级族分支；没有或不属于降级族时返回 None。"""
+    fallback = cost.get("fallback")
+    if fallback is None or cost.get("kind") not in FALLBACK_KINDS:
+        return None
+    return fallback
+
+
+def _power_cost_branch(engine, cost, uid, source):
+    """付一次 cost 并判定走哪一支，返回 (mode, fallback)。
+
+    mode：
+      full    —— 满效果照常落下；
+      skip    —— 什么都不落（二元族「令该效果无效」/ 强化之力付不起 / 降级族 type=none）；
+      replace —— 改为执行 fallback.effects，原效果不落；
+      params  —— 把 fallback.params 合并进参数后按满效果落下（其余字段继承满效果）。
+    **二元族（不带 fallback）的判定与改动前逐位一致**：
+      强化之力 付得起 ⇒ full、付不起 ⇒ skip；抵抗之力 付得起 ⇒ skip、付不起 ⇒ full。
+    **降级族（带 fallback，只有抵抗之力）**：付得起 ⇒ full（满效果），付不起 ⇒ 按 fallback.type 降级。
+    """
+    paid = engine.pay_power(uid, cost["kind"], cost["value"], source)
+    fallback = _cost_fallback(cost)
+    if fallback is None:
+        return ("full" if paid == (cost["kind"] == "强化之力") else "skip"), None
+    if paid:
+        return "full", None
+    kind = fallback["type"]
+    if kind == FALLBACK_NONE:
+        return "skip", None
+    if kind == FALLBACK_PARAMS:
+        return "params", fallback
+    return "replace", fallback
+
+
+def _apply_fallback_effects(engine, fallback, uid, ctx, source):
+    """降级族「换效果」：把 fallback.effects 施加到同一个目标（逐目标独立）。"""
+    for nested in fallback["effects"]:
+        apply_effect(engine, nested, [uid], ctx, source)
 
 
 def _resolve(v, params):
@@ -772,17 +855,26 @@ def apply_effect(engine, effect, targets, ctx, source):
             count = min(count, effect["cap"])
         for uid in targets:
             for _ in range(max(0, count)):
+                cost = effect.get("cost")
+                fallback = None
+                if cost is not None:
+                    # 每份各自付一次费（[最速之矛]每份各消耗 88 点[抵抗之力]）；
+                    # 抵抗之力够时「令该效果无效」（与「加状态」积木同一口径），不够才发放。
+                    # 带 fallback 的降级族（只有抵抗之力）付不起时按 fallback 降级，每份独立判定。
+                    mode, fallback = _power_cost_branch(engine, cost, uid, source)
+                    if mode == "skip":
+                        continue
+                    if mode == "replace":
+                        _apply_fallback_effects(engine, fallback, uid, ctx, source)
+                        continue
                 params = dict(effect.get("params") or {})
+                if fallback is not None:
+                    # 降级族「换数值」：每份各自按降级参数发放（本积木没有别的派生赋值，
+                    # 合并点与「加状态」的「派生之后最后覆盖」同一口径；审查 R2）。
+                    params.update(fallback["params"])
                 status = Status(effect["name"], source, charges=effect.get("charges"),
                                 duration=None if effect.get("permanent") else effect.get("duration"),
                                 tags=effect.get("tags") or (), params=params)
-                cost = effect.get("cost")
-                if cost is not None:
-                    # 每份各自付一次费（[最速之矛]每份各消耗 88 点[抵抗之力]）；
-                    # 抵抗之力够时「令该效果无效」（与「加状态」积木同一口径），不够才发放
-                    paid = engine.pay_power(uid, cost["kind"], cost["value"], source)
-                    if paid != (cost["kind"] == "强化之力"):
-                        continue
                 engine.add_status(uid, status, source)
     elif name == "按次数触发":
         # 「累计受到N次…后」（[命运审判]、[女仆助力·茜茜]）：逐次累加，达到阈值时结算一次，
@@ -1311,11 +1403,18 @@ def apply_effect(engine, effect, targets, ctx, source):
                 base = engine.known_base_hp(owner.uid) if owner is not None else None
                 if base is not None:
                     params["base_hp"] = base
+            fallback = None
             cost = effect.get("cost")
             if cost is not None:             # 强化之力：够才生效；抵抗之力：够则令效果无效
-                paid = engine.pay_power(uid, cost["kind"], cost["value"], source)
-                if paid != (cost["kind"] == "强化之力"):
+                mode, fallback = _power_cost_branch(engine, cost, uid, source)
+                if mode == "skip":
+                    continue                 # 二元族抵消 / 强化之力付不起 / 降级族 type=none
+                if mode == "replace":        # 降级族「换效果」：原状态不落，改落 fallback.effects
+                    _apply_fallback_effects(engine, fallback, uid, ctx, source)
                     continue
+                # mode == "params"（降级族「换数值」）不在这里合并：params 还要经过
+                # params_from_count / slot_boost / params_if / 疗愈衰减 amount / panel_param 等派生赋值，
+                # 提前合并会被派生值静默覆盖（审查 R2）。合并点见下方「降级数值最后覆盖」。
             duration = effect.get("duration")
             upgrade = effect.get("upgrade")
             if upgrade is not None and engine.pay_power(uid, upgrade["kind"], upgrade["value"], source):
@@ -1330,6 +1429,11 @@ def apply_effect(engine, effect, targets, ctx, source):
                     engine.unsupported("效果来源没有%s面板，无法计算状态参数" % panel_param["stat"], source)
                     continue
                 params["value"] = math.floor(value * panel_param["factor"])
+            if fallback is not None:
+                # 降级族「换数值」：所有派生赋值（params_from_count / slot_boost / params_if /
+                # 疗愈衰减 amount / 死亡复生 base_hp / panel_param）都算完之后，再用 fallback.params
+                # 覆盖满效果参数（只覆盖 fallback 里出现的键，其余一律继承满效果；审查 R2）。
+                params.update(fallback["params"])
             status = Status(effect["name"], source, stacks=effect.get("stacks", 1),
                             max_stacks=effect.get("max_stacks"), charges=effect.get("charges"),
                             duration=duration, tags=effect.get("tags") or (), params=params,
