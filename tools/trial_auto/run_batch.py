@@ -8,7 +8,7 @@
         [--strategy wm_char] [--cache <缓存目录>] [--dry-run] \\
         [--capture-stop {window,battle_end}] [--capture-seconds 秒] \\
         [--skip-battle] [--debug-skip-import {left,right} ...] [--allow-left-skins] \\
-        [--cultivation-strict]
+        [--allow-lone-summoners] [--cultivation-strict]
 
 - 批次文件格式见 `tools/trial_auto/batch.py` 与规格 4.1 节（含白板声明、手动设定、
   特殊加成与养成方案声明）；每场导入代码后、设特殊加成之前，按实验的 `cultivation`
@@ -60,9 +60,12 @@ from aoqi_client.formation_code import base_race_of, game_parse     # noqa: E402
 from aoqi_client.resources import Downloader, fetch_all, offline_fetch  # noqa: E402
 from aoqi_sim import sources as sim_sources                   # noqa: E402
 from tools.arena_rank import capture, ui, win32               # noqa: E402
+from tools.trial_auto import auto_select as trial_auto_select  # noqa: E402
 from tools.trial_auto import batch as trial_batch             # noqa: E402
 from tools.trial_auto import bonus as trial_bonus             # noqa: E402
 from tools.trial_auto import cultivation as trial_cultivation  # noqa: E402
+from tools.trial_auto import manual_select as trial_manual_select  # noqa: E402
+from tools.trial_auto import pet_avatar as trial_pet_avatar   # noqa: E402
 from tools.trial_auto import paste, precheck, runner, system, ui_trial  # noqa: E402
 
 SCREEN_LAG = 2.3   # M0 实测 PrintWindow 截图约滞后 2 秒：点击/滚动后至少等这么久再读像素
@@ -227,10 +230,25 @@ def _build_parser():
     parser.add_argument("--allow-left-skins", action="store_true",
                         help="左阵代码里出现皮肤编号时只打印警告并继续（左阵皮肤会被游戏静默拒绝，"
                              "一般别开）")
+    parser.add_argument("--allow-lone-summoners", action="store_true",
+                        help="代码里上阵了召唤师但没写契约时只打印警告并继续（适合故意不带契约"
+                             "的阵型；若游戏里仍残留上次契约，战报核对会按多出单位兜底拦住）")
     parser.add_argument("--cultivation-strict", action="store_true",
                         help="养成切换用旧严格行为：面板打不开或页签状态不对就判本场失败、"
                              "整批停批（2026-11-13 之前的行为）。默认走兜底：记一条中文警告后"
                              "按「超完美」继续（批次字段 cultivation_strict 同义）")
+    parser.add_argument("--manual-select", action="append", default=None, metavar="规则",
+                        help="导入阵型代码后暂停并打开对应布阵页，等待在游戏里手动选择"
+                             "契约兽/元能技（元素技、赋能技）/幻元技。支持 left、right、both、"
+                             "none、left:契约兽,元能技、right:幻元技 等（可重复）")
+    parser.add_argument("--manual-every-run", action="store_true",
+                        help="repeat > 1 时每场都重新导入代码并再次暂停手选（默认只在第 1 场"
+                             "手选，后续重复场跳过该侧重导以保留手选结果）")
+    parser.add_argument("--auto-select", action="append", default=None, metavar="规则",
+                        help="导入阵型代码后自动识别头像并点击选择 契约兽/元能技（元素技、赋能技）/幻元技。"
+                             "支持 left、right、both、left:契约兽,元能技 等（可重复）")
+    parser.add_argument("--auto-every-run", action="store_true",
+                        help="repeat > 1 时每场都重新导入代码并再次自动选择（默认只在第 1 场选）")
     parser.add_argument("--dry-run", action="store_true",
                         help="只解析批次、预检代码并做离线资源级预检（英雄技 / 召唤师契约），"
                              "不驱动游戏、不需要管理员；离线缓存不可用时退回只查代码并提示"
@@ -298,6 +316,38 @@ def _setup_lines(batch, cultivation_strict=None):
                      "按「%s」继续跑下一格/下一场；主人 2026-11-13 口径）"
                      "——要退回旧严格行为用 --cultivation-strict / cultivation_strict"
                      % trial_cultivation.FALLBACK_PRESET)
+    has_auto = any(
+        isinstance(exp, dict) and trial_auto_select.has_auto_select(exp.get("auto_select"))
+        for exp in experiments
+    )
+    if has_auto:
+        auto_every = bool(batch.get("auto_select_every_run")) if isinstance(batch, dict) else False
+        lines.append("导入后自动选技（头像识别→契约兽/元能技/幻元技；%s）："
+                     % ("repeat 每场都重导并自动重选" if auto_every
+                        else "仅首场导入并自动选技，repeat 后续场跳过该侧重导以保留选择"))
+        for index, exp in enumerate(experiments, 1):
+            if not isinstance(exp, dict):
+                continue
+            lines.append("  %d. %s：%s"
+                         % (index, exp.get("name") or "?",
+                            trial_auto_select.setting_text(exp.get("auto_select"))))
+    has_manual = any(
+        isinstance(exp, dict) and trial_manual_select.has_manual_select(exp.get("manual_select"))
+        for exp in experiments
+    )
+    if has_manual:
+        every_run = bool(batch.get("manual_select_every_run")) if isinstance(batch, dict) else False
+        lines.append("导入后手动选择（契约兽/元能技/幻元技；%s）："
+                     % ("repeat 每场都重导并暂停手选" if every_run
+                        else "仅首场导入并暂停手选，repeat 后续场跳过该侧重导以保留手选"))
+        for index, exp in enumerate(experiments, 1):
+            if not isinstance(exp, dict):
+                continue
+            lines.append("  %d. %s：%s"
+                         % (index, exp.get("name") or "?",
+                            trial_manual_select.setting_text(exp.get("manual_select"))))
+    elif not has_auto:
+        lines.append("导入后选技：无（按阵型代码直接开战）")
     return lines
 
 
@@ -330,7 +380,7 @@ def _load_src_offline(cache_dir):
     return src, version
 
 
-def resource_precheck(batch, src):
+def resource_precheck(batch, src, allow_lone_summoners=False):
     """资源级预检（英雄技 / 召唤师契约）→ `(退出码, 中文行)`。
 
     判据与说明行与真跑**完全相同**（`hero_skill_problems` / `summoner_problems` 与
@@ -341,16 +391,21 @@ def resource_precheck(batch, src):
     lines = []
     hero_problems = hero_skill_problems(batch.get("experiments"), src)
     lone_summoners = summoner_problems(batch.get("experiments"), src)
-    if hero_problems or lone_summoners:
-        lines += hero_skill_lines(hero_problems) + summoner_lines(lone_summoners)
-        lines.append("已退出：请改好代码里的英雄技或契约后重跑。")
+    blocked_summoners = [] if allow_lone_summoners else lone_summoners
+    if allow_lone_summoners and lone_summoners:
+        lines += summoner_lines(lone_summoners, allow_lone=True)
+    if hero_problems or blocked_summoners:
+        lines = hero_skill_lines(hero_problems) + summoner_lines(blocked_summoners) + lines
+        hint = "（如故意不带契约兽可加 --allow-lone-summoners 告警放行）" if blocked_summoners else ""
+        lines.append("已退出：请改好代码里的英雄技或契约后重跑%s。" % hint)
         return 2, lines
     return 0, lines
 
 
 def _dry_run(batch, capture_stop=runner.CAPTURE_STOP_MODE, capture_seconds=None,
              skip_battle=False, skip_import_sides=None, cache_dir=None,
-             require_resources=False, cultivation_strict=None):
+             require_resources=False, cultivation_strict=None,
+             allow_lone_summoners=False):
     """批次解析 + 代码预检 + 离线资源级预检；不碰游戏。返回退出码。
 
     停抓包方式、窗口秒数、跳过战斗与调试开关也一起打出来（与真跑的设置对照）。
@@ -394,7 +449,8 @@ def _dry_run(batch, capture_stop=runner.CAPTURE_STOP_MODE, capture_seconds=None,
                     % (RESOURCE_UNAVAILABLE_HINT, type(exc).__name__, exc))
     else:
         _print_line("官方资源已加载（离线，版本 %s）" % (resources_version or "未知"))
-        resource_code, lines = resource_precheck(batch, src)
+        resource_code, lines = resource_precheck(
+            batch, src, allow_lone_summoners=allow_lone_summoners)
         for line in lines:
             _print_line("  %s" % line)
         if resource_code == 0 and not lines:
@@ -619,6 +675,7 @@ def summoner_problems(experiments, src):
     """召唤师（职业编码含 26/36）没写契约的格子（2026-10-26 b2：右阵[灵初]万始归终·极
     没写契约，游戏自动带上上次的契约[灵初]炽狱狂神·龙炎，战报多出单位、核对不通过）。
 
+    若该实验该侧声明了导入后手选「契约兽」，则放行（用户会在导入后手动选契约兽）。
     返回 [{"experiment", "side", "slot", "race", "name"}]。
     """
     from aoqi_sim import lineup as sim_lineup
@@ -626,7 +683,12 @@ def summoner_problems(experiments, src):
     for experiment in experiments or []:
         if not isinstance(experiment, dict):
             continue
+        manual_select = experiment.get("manual_select")
+        auto_select = experiment.get("auto_select")
         for side in ("left", "right"):
+            if (trial_manual_select.has_manual_contract(manual_select, side)
+                    or trial_auto_select.has_explicit_auto_contract(auto_select, side)):
+                continue
             parsed = game_parse(experiment.get("%s_code" % side))
             if not isinstance(parsed, dict) or not parsed.get("ok"):
                 continue
@@ -642,12 +704,14 @@ def summoner_problems(experiments, src):
     return problems
 
 
-def summoner_lines(problems):
-    """召唤师没写契约的中文说明行。"""
-    return ["实验「%s」%s %s 号格的%s是召唤师，代码没写契约，游戏会自动带上上次的契约，"
-            "请在代码里写明契约精灵"
-            % (p.get("experiment"), "左阵" if p.get("side") == "left" else "右阵",
-               p.get("slot"), p.get("name") or p.get("race"))
+def summoner_lines(problems, allow_lone=False):
+    """召唤师没写契约的中文说明行；`allow_lone` 时改为「警告：」前缀。"""
+    prefix = "警告：" if allow_lone else ""
+    tail = ("将按无契约继续（请确保游戏里没有残留上次契约）"
+            if allow_lone else "请在代码里写明契约精灵或加 --allow-lone-summoners 告警继续")
+    return ["%s实验「%s」%s %s 号格的%s是召唤师，代码没写契约，游戏会自动带上上次的契约，%s"
+            % (prefix, p.get("experiment"), "左阵" if p.get("side") == "left" else "右阵",
+               p.get("slot"), p.get("name") or p.get("race"), tail)
             for p in problems or []]
 
 
@@ -784,12 +848,125 @@ class CultivationUi(object):
         return self._wait_state(ui_trial.STATE_TRIAL_SETUP)
 
 
+class ManualSelectUi(object):
+    """`manual_select.apply_manual_select` 要的界面操作（真机实现）。
+
+    导入代码后打开对应侧布阵页并暂停，等用户在游戏里手动选择契约兽/元能技/幻元技；
+    用户按回车后自动关回摆阵主界面（若还停在子弹窗则提示关掉再按回车重试）。
+    """
+
+    def __init__(self, hwnd, clicker, pause, log, input_fn=input, print_fn=_print_line,
+                 wait_fn=None, return_fn=None):
+        self.hwnd = hwnd
+        self.clicker = clicker
+        self.pause = pause
+        self.log = log
+        self.input_fn = input_fn
+        self.print_fn = print_fn
+        self._wait_state = wait_fn or (
+            lambda state, timeout: ui_trial.wait_for_state(hwnd, state, timeout=timeout, log=log)[0]
+        )
+        self._return_to_setup = return_fn or (
+            lambda: ui_trial.return_to_setup(hwnd, clicker, timeout=12.0, log=log, sleep=pause)
+        )
+
+    def enter_lineup(self, side):
+        self.clicker.click(*(ui_trial.LEFT_LINEUP if side == "left" else ui_trial.RIGHT_LINEUP))
+        found = self._wait_state(ui_trial.STATE_LINEUP, 8.0)
+        if found:
+            self.pause(UI_SETTLE)
+        return found
+
+    def prompt(self, side, items, exp_name=None, artifact=None):
+        label = trial_manual_select.side_label(side)
+        title = artifact or exp_name or "?"
+        items_text = trial_manual_select.format_items(items)
+        self.print_fn("")
+        self.print_fn("[%s] 请手动选择【%s】的：%s" % (title, label, items_text))
+        self.print_fn("  - 已为您打开%s布阵页，可在左侧栏点选 契约兽 / 元能技（元素技、赋能技） / 幻元技；" % label)
+        self.print_fn("  - 选好后请关掉子弹窗（留在布阵页或关回摆阵主界面均可），回终端按回车继续（输入 q 取消跑批）：")
+        answer = self.input_fn("")
+        return str(answer).strip().lower() != "q"
+
+    def ensure_setup(self, max_prompts=5):
+        for _attempt in range(max_prompts + 1):
+            if self._return_to_setup():
+                return True
+            self.print_fn("提示：游戏还没回到摆阵主界面（可能还有契约兽/元能技/幻元技子弹窗未关闭）。")
+            self.print_fn("请先关掉子弹窗，再回终端按回车继续（输入 q 取消跑批）：")
+            answer = self.input_fn("")
+            if str(answer).strip().lower() == "q":
+                raise runner.Aborted("用户在手动选择阶段取消跑批")
+        return False
+
+
+class AutoSelectUi(object):
+    """`auto_select.apply_auto_select` 要的真机界面操作（截屏 + 后台点击 + 前台滚轮）。"""
+
+    def __init__(self, hwnd, clicker, pause, log):
+        self.hwnd = hwnd
+        self.clicker = clicker
+        self.pause = pause
+        self.log = log
+
+    def enter_lineup(self, side):
+        self.clicker.click(*(ui_trial.LEFT_LINEUP if side == "left" else ui_trial.RIGHT_LINEUP))
+        found = ui_trial.wait_for_state(self.hwnd, ui_trial.STATE_LINEUP, timeout=8.0, log=self.log)[0]
+        if found:
+            self.pause(UI_SETTLE)
+        return found
+
+    def capture(self):
+        pixels = ui.render_pixels(self.hwnd)
+        offset = ui_trial._content_offset(self.hwnd)
+        return trial_auto_select.pixels_to_rgb_viewport(pixels, offset=offset)
+
+    def click(self, xy):
+        self.clicker.click(int(xy[0]), int(xy[1]))
+        self.pause(0.35)
+
+    def scroll(self, xy, notches):
+        trial_bonus.foreground_wheel(self.hwnd, xy, notches, log=self.log, settle=0.45)
+
+    def ensure_setup(self):
+        return ui_trial.return_to_setup(
+            self.hwnd, self.clicker, timeout=12.0, log=self.log, sleep=self.pause
+        )
+
+
+def _catalog_from_src(src, cache_dir=None):
+    """基于 `_load_src` 已解析好的图鉴/转换技字典构造 `PetAvatarCatalog`，避免重复读 SWF。"""
+    assets_root = os.path.join(ROOT, "web", "assets", "official")
+    manifest_path = os.path.join(assets_root, "manifest.json")
+    manifest = {}
+    if os.path.isfile(manifest_path):
+        import json as _json
+        with open(manifest_path, "r", encoding="utf-8") as stream:
+            manifest = _json.load(stream)
+    skin_idx = None
+    if cache_dir and manifest:
+        try:
+            from pathlib import Path as _Path
+            from tools.avatar_face_map import load_skin_index_from_cache
+            skin_idx, _ = load_skin_index_from_cache(_Path(cache_dir), manifest)
+        except Exception:  # noqa: BLE001
+            skin_idx = None
+    return trial_pet_avatar.PetAvatarCatalog(
+        pets=(src or {}).get("dictionary") or {},
+        manifest=manifest,
+        skin_index=skin_idx,
+        icon_root=assets_root,
+        attr_dir=os.path.join(assets_root, "attr"),
+        transform_skills=(src or {}).get("transform_skills") or {},
+    )
+
+
 IMPORT_RETRIES = 2          # 「代码有误」时重输的次数
 IMPORT_REJECTED = "rejected"  # 单次导入：游戏判代码有误
 
 
 def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=None,
-                experiments=None, cultivation_strict=None):
+                experiments=None, cultivation_strict=None, cache_dir=None):
     """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。
 
     `skip_import_sides` 是 `--debug-skip-import` 的侧列表：命中的那一侧用
@@ -944,6 +1121,22 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
         return trial_cultivation.apply_cultivation(cultivation_ui, side, code, preset, scheme,
                                                    log=log, strict=bool(cultivation_strict))
 
+    manual_select_ui = ManualSelectUi(hwnd, clicker, _pause, log)
+
+    def apply_manual_select(side, items, exp_name=None, artifact=None):
+        return trial_manual_select.apply_manual_select(
+            manual_select_ui, side, items, exp_name=exp_name, artifact=artifact, log=log)
+
+    auto_select_ui = AutoSelectUi(hwnd, clicker, _pause, log)
+    catalog_holder = {"cat": None}
+
+    def apply_auto_select(side, spec, code=None, exp_name=None):
+        if catalog_holder["cat"] is None:
+            catalog_holder["cat"] = _catalog_from_src(src, cache_dir=cache_dir)
+        return trial_auto_select.apply_auto_select(
+            auto_select_ui, side, spec, code=code,
+            catalog=catalog_holder["cat"], exp_name=exp_name, log=log)
+
     deps = runner.Deps(
         clicker=clicker,
         paste_import=wrap_skip_import(paste_import, skip_import_sides, log),
@@ -965,6 +1158,8 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
         should_abort=ui.escape_pressed,
         apply_bonus=apply_bonus,
         apply_cultivation=apply_cultivation,
+        apply_manual_select=apply_manual_select,
+        apply_auto_select=apply_auto_select,
     )
     return deps, cleanup
 
@@ -985,6 +1180,18 @@ def main(argv=None):
     except trial_batch.BatchError as exc:
         _print_line("批次文件有误：%s" % exc)
         return 2
+    try:
+        batch = trial_manual_select.apply_cli_manual_select(
+            batch, cli_specs=args.manual_select, every_run=args.manual_every_run)
+    except ValueError as exc:
+        _print_line("手动选择参数有误：%s" % exc)
+        return 2
+    try:
+        batch = trial_auto_select.apply_cli_auto_select(
+            batch, cli_specs=args.auto_select, every_run=args.auto_every_run)
+    except (ValueError, trial_auto_select.AutoSelectError) as exc:
+        _print_line("自动选技参数有误：%s" % exc)
+        return 2
     skip_sides = list(args.debug_skip_import or [])
     if args.skip_battle and ui_trial.BATTLE_SKIP == ui_trial.PLACEHOLDER:
         # 跳过按钮坐标还没校准：直接拒绝启动，避免跑到一半才发现点不到
@@ -998,7 +1205,8 @@ def main(argv=None):
                         args.skip_battle, skip_sides,
                         cache_dir=_resolve_cache(args.cache),
                         require_resources=args.dry_run_resources,
-                        cultivation_strict=strict)
+                        cultivation_strict=strict,
+                        allow_lone_summoners=args.allow_lone_summoners)
     _describe_batch(batch)
     for line in _mode_lines(args.capture_stop, args.capture_seconds, args.skip_battle):
         _print_line(line)
@@ -1059,13 +1267,12 @@ def main(argv=None):
                         "（或用 --allow-left-skins 只告警继续）。")
             return 2
 
-    hero_problems = hero_skill_problems(batch.get("experiments"), src)
-    lone_summoners = summoner_problems(batch.get("experiments"), src)
-    if hero_problems or lone_summoners:
-        for line in hero_skill_lines(hero_problems) + summoner_lines(lone_summoners):
-            _print_line(line)
-        _print_line("已退出：请改好代码里的英雄技或契约后重跑。")
-        return 2
+    res_code, res_lines = resource_precheck(
+        batch, src, allow_lone_summoners=args.allow_lone_summoners)
+    for line in res_lines:
+        _print_line(line)
+    if res_code:
+        return res_code
 
     _print_line("请先关闭 Windows 自动锁屏，锁屏后工具会停批。")
     if not confirm_setup(batch, print_fn=_print_line, skip_import_sides=skip_sides,
@@ -1092,7 +1299,8 @@ def main(argv=None):
     deps, cleanup = _build_deps(hwnd, target, args.out, args.strategy, _print_line, src,
                                skip_import_sides=skip_sides,
                                experiments=batch.get("experiments"),
-                               cultivation_strict=strict)
+                               cultivation_strict=strict,
+                               cache_dir=cache_dir)
     outcome = {"results": [], "stopped": False, "stop_reason": None, "unrun": []}
     interrupted = False
     system.keep_awake()

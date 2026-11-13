@@ -39,6 +39,7 @@
 
 本模块只做解析与校验，报错一律 `BatchError`、简体中文并点明第几条哪字段。
 """
+import copy
 import json
 
 from aoqi_client.formation_code import game_parse
@@ -47,6 +48,10 @@ from aoqi_sim.trial_replay import NAME_RE
 from tools.trial_auto.bonus import parse_bonus
 from tools.trial_auto.cultivation import (DEFAULT_SCHEME, SCHEME_NUMBERS,
                                           parse_cultivation)
+from tools.trial_auto.auto_select import AutoSelectError, parse_auto_select
+from tools.trial_auto.manual_select import (clone_manual_select,
+                                            empty_manual_select,
+                                            parse_manual_select)
 
 # 养成方案兜底（主人 2026-11-13）：默认不再因「面板打不开/页签状态不对」停批
 DEFAULT_CULTIVATION_STRICT = False
@@ -129,7 +134,8 @@ def _experiment_label(index, exp):
     return "第 %d 条实验" % index
 
 
-def _parse_experiment(index, exp):
+def _parse_experiment(index, exp, default_manual_select=None, default_every_run=False,
+                      default_auto_select=None, default_auto_every_run=False):
     """解析并规范化一条实验（返回新 dict，不修改入参）。"""
     if not isinstance(exp, dict):
         raise BatchError("第 %d 条实验必须是 JSON 对象（实际是%s）" % (index, _type_name(exp)))
@@ -177,6 +183,42 @@ def _parse_experiment(index, exp):
     except ValueError as exc:
         raise BatchError("%s的 %s" % (label, exc))
 
+    if "manual_select" in exp:
+        try:
+            manual_select = parse_manual_select(exp.get("manual_select"), "manual_select")
+        except ValueError as exc:
+            raise BatchError("%s的 %s" % (label, exc))
+    elif default_manual_select is not None:
+        manual_select = clone_manual_select(default_manual_select)
+    else:
+        manual_select = empty_manual_select()
+
+    if "manual_select_every_run" in exp and exp.get("manual_select_every_run") is not None:
+        every_run = exp.get("manual_select_every_run")
+        if not isinstance(every_run, bool):
+            raise BatchError("%s的 manual_select_every_run 必须是 true/false（实际是%s）"
+                             % (label, _type_name(every_run)))
+    else:
+        every_run = bool(default_every_run)
+
+    if "auto_select" in exp:
+        try:
+            auto_select = parse_auto_select(exp.get("auto_select"), "auto_select")
+        except (ValueError, AutoSelectError) as exc:
+            raise BatchError("%s的 %s" % (label, exc))
+    elif default_auto_select is not None:
+        auto_select = copy.deepcopy(default_auto_select)
+    else:
+        auto_select = None
+
+    if "auto_select_every_run" in exp and exp.get("auto_select_every_run") is not None:
+        auto_every_run = exp.get("auto_select_every_run")
+        if not isinstance(auto_every_run, bool):
+            raise BatchError("%s的 auto_select_every_run 必须是 true/false（实际是%s）"
+                             % (label, _type_name(auto_every_run)))
+    else:
+        auto_every_run = bool(default_auto_every_run)
+
     return {
         "name": name,
         "left_code": codes["left_code"],
@@ -185,7 +227,31 @@ def _parse_experiment(index, exp):
         "repeat": repeat,
         "bonus": bonus,
         "cultivation": cultivation,
+        "manual_select": manual_select,
+        "manual_select_every_run": every_run,
+        "auto_select": auto_select,
+        "auto_select_every_run": auto_every_run,
     }
+
+
+def _parse_auto_select_every_run(value):
+    """批次级「重复场是否每次都自动重选」：缺省 False；给了必须是布尔值。"""
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise BatchError("批次 auto_select_every_run 必须是 true/false（实际是%s）"
+                         % _type_name(value))
+    return value
+
+
+def _parse_manual_select_every_run(value):
+    """批次级「重复场是否每次都手选」：缺省 False；给了必须是布尔值。"""
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise BatchError("批次 manual_select_every_run 必须是 true/false（实际是%s）"
+                         % _type_name(value))
+    return value
 
 
 def _parse_cultivation_strict(value):
@@ -382,7 +448,8 @@ def _check_invisible_fields(experiments):
 
 def parse_batch(obj):
     """解析批次对象，返回规范化后的 `{"name", "ports", "experiments", "whiteboard",
-    "manual_setup", "cultivation_scheme", "cultivation_strict"}`。
+    "manual_setup", "cultivation_scheme", "cultivation_strict",
+    "manual_select", "manual_select_every_run"}`。
 
     `obj` 是已经 `json.loads` 过的 dict；不合法抛 `BatchError`。
     """
@@ -393,6 +460,16 @@ def parse_batch(obj):
     manual_setup = _parse_manual_setup(obj.get("manual_setup"))
     cultivation_scheme = _parse_cultivation_scheme(obj.get("cultivation_scheme"))
     cultivation_strict = _parse_cultivation_strict(obj.get("cultivation_strict"))
+    try:
+        default_manual_select = parse_manual_select(obj.get("manual_select"), "批次 manual_select")
+    except ValueError as exc:
+        raise BatchError(str(exc))
+    manual_select_every_run = _parse_manual_select_every_run(obj.get("manual_select_every_run"))
+    try:
+        default_auto_select = parse_auto_select(obj.get("auto_select"), "批次 auto_select")
+    except (ValueError, AutoSelectError) as exc:
+        raise BatchError(str(exc))
+    auto_select_every_run = _parse_auto_select_every_run(obj.get("auto_select_every_run"))
 
     experiments = obj.get("experiments")
     if not isinstance(experiments, list):
@@ -403,7 +480,11 @@ def parse_batch(obj):
     parsed = []
     seen = set()
     for index, exp in enumerate(experiments, 1):
-        item = _parse_experiment(index, exp)
+        item = _parse_experiment(index, exp,
+                                 default_manual_select=default_manual_select,
+                                 default_every_run=manual_select_every_run,
+                                 default_auto_select=default_auto_select,
+                                 default_auto_every_run=auto_select_every_run)
         if item["name"] in seen:
             raise BatchError("第 %d 条实验的 name=%r 与前面的实验重名（产物会互相覆盖）"
                              % (index, item["name"]))
@@ -438,7 +519,11 @@ def parse_batch(obj):
     return {"name": name, "ports": ports, "experiments": parsed,
             "whiteboard": whiteboard, "manual_setup": manual_setup,
             "cultivation_scheme": cultivation_scheme,
-            "cultivation_strict": cultivation_strict}
+            "cultivation_strict": cultivation_strict,
+            "manual_select": default_manual_select,
+            "manual_select_every_run": manual_select_every_run,
+            "auto_select": default_auto_select,
+            "auto_select_every_run": auto_select_every_run}
 
 
 def load_batch(path):

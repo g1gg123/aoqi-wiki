@@ -186,7 +186,7 @@ def _is_alien_companion(slot, race, matched_main):
     return False
 
 
-def _check_side(fighters, team, side, matched, base_of, heroes, label):
+def _check_side(fighters, team, side, matched, base_of, heroes, label, manual_contract=False):
     """核对一侧（把该侧预期单位与战报里该阵营的单位配对），返回问题与说明。"""
     problems = []
     notes = []
@@ -198,6 +198,10 @@ def _check_side(fighters, team, side, matched, base_of, heroes, label):
             continue
         index = _find_report_unit(fighters, team_indices, unit, matched, base_of)
         if index is None:
+            if unit["role"] == "link" and manual_contract:
+                notes.append("%s %d 号格：已声明手选契约兽，跳过代码里的契约/召唤精灵（raceId %d）核对"
+                             % (label, unit["slot"], unit["race"]))
+                continue
             problems.append("%s %d 号格：预期 %s（raceId %d），战报 无"
                             % (label, unit["slot"], ROLE_NAMES[unit["role"]], unit["race"]))
             continue
@@ -219,7 +223,7 @@ def _check_side(fighters, team, side, matched, base_of, heroes, label):
             problems.append(problem)
         if index is not None:
             matched.add(index)
-    # 战报该阵营多出来的单位：只允许已知伴生类型
+    # 战报该阵营多出来的单位：只允许已知伴生类型（启用手选契约兽时放行 ics=true 的契约/召唤单位）
     for index in team_indices:
         if index in matched:
             continue
@@ -230,6 +234,9 @@ def _check_side(fighters, team, side, matched, base_of, heroes, label):
             continue                       # 开战后登场（克隆、天觉）
         slot = _fighter_slot(fighter)
         race = _int_or_none(fighter.get("race_id"))
+        if manual_contract and _flag_true(fighter, "ics"):
+            notes.append("%s手选契约兽：战报 %s 号格 raceId %s（ics=true）" % (label, slot, race))
+            continue
         if _is_alien_companion(slot, race, matched_main):
             continue                       # 秩序异灵（同格、本体 + 1）
         problems.append("%s多出战报里没有的单位：raceId %s（%s 号格）" % (label, race, slot))
@@ -249,15 +256,18 @@ def _check_side(fighters, team, side, matched, base_of, heroes, label):
     return problems, notes
 
 
-def _check_sides(fighters, left_team, right_team, expected, base_of, battle):
+def _check_sides(fighters, left_team, right_team, expected, base_of, battle,
+                 manual_contract_sides=None):
     """按一个朝向核对双方；返回 `{"ok", "problems", "notes"}`。"""
     heroes = team_heroes(battle) if isinstance(battle, dict) else {}
+    manual_sides = set(manual_contract_sides or ())
     matched = set()
     problems, notes = [], []
-    for label, team, side in (("左阵", left_team, expected["left"]),
-                              ("右阵", right_team, expected["right"])):
-        side_problems, side_notes = _check_side(fighters, team, side, matched, base_of,
-                                                heroes, label)
+    for side_key, label, team, side in (("left", "左阵", left_team, expected["left"]),
+                                        ("right", "右阵", right_team, expected["right"])):
+        side_problems, side_notes = _check_side(
+            fighters, team, side, matched, base_of, heroes, label,
+            manual_contract=(side_key in manual_sides))
         problems.extend(side_problems)
         notes.extend(side_notes)
     return {"ok": not problems, "problems": problems, "notes": notes}
@@ -371,7 +381,7 @@ def _result(ok, kind, left_team, uncertain, problems, notes, whiteboard=None):
 
 
 def verify_battle(battle, left_code, right_code, base_of, whiteboard=None, hero_hp=None,
-                  hero_skill_hp=None):
+                  hero_skill_hp=None, manual_contract_sides=None):
     """核对一场战报与左右两段代码是否一致。
 
     返回 `{"ok", "kind", "orientation", "problems", "notes", "whiteboard"}`：
@@ -406,7 +416,8 @@ def verify_battle(battle, left_code, right_code, base_of, whiteboard=None, hero_
                         % (len(teams), "、".join(str(team) for team in teams))], [])
     candidates = []
     for left_team, right_team in ((teams[0], teams[1]), (teams[1], teams[0])):
-        checked = _check_sides(fighters, left_team, right_team, expected, base_of, battle)
+        checked = _check_sides(fighters, left_team, right_team, expected, base_of, battle,
+                               manual_contract_sides=manual_contract_sides)
         candidates.append((left_team, right_team, checked))
     passing = [item for item in candidates if item[2]["ok"]]
     if passing:

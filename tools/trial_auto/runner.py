@@ -24,7 +24,9 @@ import json
 import os
 import time
 
+from . import auto_select as auto_select_mod
 from . import batch as batch_mod
+from . import manual_select as manual_select_mod
 from . import precheck, ui_trial, verify as verify_mod
 from .batch import DEFAULT_PORTS
 
@@ -156,6 +158,13 @@ class Deps(object):
       返回报告 dict，设不好抛异常（真实实现见 `cultivation.apply_cultivation`）。实验声明了
       非 None 的养成而没注入时本场失败；没声明时缺省视为不切换。兜底（默认开启）由真实实现
       自己处理：界面态切不到时它记警告并按「超完美」继续，返回的报告带 `fallback_slots`。
+    - `apply_manual_select(side, items, exp_name=None, artifact=None)`：导入代码后暂停，
+      打开该侧布阵页并提示用户手动选择契约兽/元能技/幻元技，返回报告 dict（用户输 `q`
+      取消时返回 `{"aborted": True, ...}`）。实验声明了非空 `manual_select` 而没注入时
+      本场失败；没声明时缺省视为不暂停。
+    - `apply_auto_select(side, spec, code=None, exp_name=None)`：导入代码后自动打开
+      该侧布阵页，按阵型代码或显式规则自动识别并点击 契约兽/元能技/幻元技，返回选中计数
+      报告 dict。实验声明了非空 `auto_select` 而没注入时本场失败；没声明时跳过。
     - `hero_hp(fighters)`：按战报阵营算官方「超级英雄生命定值」
       （`{team_id: 生命值}`，真实实现见 `run_batch.whiteboard_hero_hp`）。缺省不注入
       = 白板开战生命只核声明值本身（旧口径）。
@@ -170,7 +179,7 @@ class Deps(object):
                  base_of=None, desktop_locked=None, recover=None,
                  sleep=None, log=None, should_abort=None, apply_bonus=None,
                  clock=None, apply_cultivation=None, hero_hp=None,
-                 hero_skill_hp=None):
+                 hero_skill_hp=None, apply_manual_select=None, apply_auto_select=None):
         self.clicker = clicker
         self.paste_import = paste_import
         self.import_ok = import_ok
@@ -189,6 +198,8 @@ class Deps(object):
         self.apply_bonus = apply_bonus
         self.clock = clock or time.time
         self.apply_cultivation = apply_cultivation
+        self.apply_manual_select = apply_manual_select
+        self.apply_auto_select = apply_auto_select
         # 白板开战生命的官方「超级英雄生命定值」解析器（`callable(fighters) -> {team: 定值}`）：
         # 同阵有 7580 时天觉技英雄部分的「己阵精灵增加生命 N 点」会加在白板上（2026-10-30）
         self.hero_hp = hero_hp
@@ -274,10 +285,16 @@ def _success_check(parsed, exp, deps, whiteboard):
                 skill_hp = None
         else:
             skill_hp = None
+        manual_contract_sides = tuple(
+            side for side in ("left", "right")
+            if manual_select_mod.has_manual_contract(exp.get("manual_select"), side)
+            or auto_select_mod.has_explicit_auto_contract(exp.get("auto_select"), side)
+        )
         verified = verify_mod.verify_battle(battle, exp.get("left_code"), exp.get("right_code"),
                                             base_of, whiteboard=whiteboard,
                                             hero_hp=_maybe_dep(deps, "hero_hp"),
-                                            hero_skill_hp=skill_hp)
+                                            hero_skill_hp=skill_hp,
+                                            manual_contract_sides=manual_contract_sides)
     except Exception as exc:  # noqa: BLE001 核对本身崩了也只能算本场失败，不能当成功
         return "other", "战报核对异常：%s: %s" % (type(exc).__name__, exc), None, None
     if not verified.get("ok"):
@@ -307,16 +324,38 @@ def _click_skip(deps, artifact, log, mark):
     log("[%s] 已点战斗中的「跳过」" % artifact)
 
 
+def _skip_import_sides_for_repeat(exp, index, manual_done, auto_done):
+    """重复场次决定哪一侧跳过重导（以保留已选好的契约兽/元能技/幻元技）。"""
+    if index <= 1:
+        return ()
+    declared_manual = exp.get("manual_select") or {}
+    declared_auto = exp.get("auto_select") or {}
+    manual_every = bool(exp.get("manual_select_every_run"))
+    auto_every = bool(exp.get("auto_select_every_run"))
+    skip = []
+    for side in ("left", "right"):
+        if manual_every and declared_manual.get(side):
+            continue
+        if auto_every and (declared_auto.get(side) or {}).get("items"):
+            continue
+        if side in (manual_done or ()) or side in (auto_done or ()):
+            skip.append(side)
+    return tuple(skip)
+
+
 def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard=None,
                 capture_stop=CAPTURE_STOP_MODE, capture_seconds=None, skip_battle=False,
-                cultivation_scheme=None):
+                cultivation_scheme=None, skip_import_sides=None, manual_done_sides=None,
+                auto_done_sides=None):
     """跑一场；返回该场结果 dict（不抛运行期异常，异常记进 reason）。
 
     `whiteboard` 是批次声明的白板设定（没有白板时 None）；只有核对通过才算成功。
 
     `capture_stop`/`capture_seconds` 是停抓包方式与实际窗口秒数（3.2，已经过
     `_resolve_capture` 校验）；`skip_battle` 是战斗中是否点「跳过」（3.3）；
-    `cultivation_scheme` 是切养成用的方案号（缺省 `batch.DEFAULT_CULTIVATION_SCHEME`）。
+    `cultivation_scheme` 是切养成用的方案号（缺省 `batch.DEFAULT_CULTIVATION_SCHEME`）；
+    `skip_import_sides` 是重复场沿用已手选阵型时跳过重导的侧；`manual_done_sides`
+    记录本实验已完成导入后手选的侧（`set`，由 `run_one`/`run_batch` 跨重复场传递）。
     结果的 `timing` 用注入的 `clock()` 记走到各步时的墙钟秒数；没走到的键不写，
     失败场只带已记录的部分。
     """
@@ -340,6 +379,8 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
         "orientation": None,
         "bonus": None,
         "cultivation": None,
+        "manual_select": None,
+        "auto_select": None,
         "timing": {},
         "started_at": started_at,
         "finished_at": None,
@@ -371,14 +412,90 @@ def _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard
         log("[%s] 已回到摆阵界面，开始导入阵型代码" % artifact)
 
         # 2. 导入我方 / 对手代码；任一失败都不开打、不抓包
+        skip_sides = set(skip_import_sides or ())
         for side, label, code in (("left", "我方", exp.get("left_code")),
                                   ("right", "对手", exp.get("right_code"))):
+            if side in skip_sides:
+                log("[%s] 沿用本实验已手选的%s阵型（跳过重新导入）" % (artifact, label))
+                continue
             if not _dep(deps, "paste_import")(side, code):
                 return fail("other", "导入%s代码失败：粘贴或确认没有执行成功" % label)
             if not _dep(deps, "import_ok")():
                 return fail("other", "导入%s代码失败：界面校验未通过"
                                      "（阵型区没有填充或弹出了导入失败提示）" % label)
             log("[%s] %s代码导入完成" % (artifact, label))
+
+        # 2a-auto. 导入阵型代码后，自动识别并点击 契约兽 / 元能技 / 幻元技
+        declared_auto = exp.get("auto_select") or {}
+        auto_every_run = bool(exp.get("auto_select_every_run"))
+        done_auto = auto_done_sides if isinstance(auto_done_sides, set) else set()
+        pending_auto = [
+            (side, declared_auto.get(side))
+            for side in ("left", "right")
+            if (declared_auto.get(side) or {}).get("items")
+            and (auto_every_run or side not in done_auto)
+        ]
+        if pending_auto:
+            apply_auto_select = _maybe_dep(deps, "apply_auto_select")
+            if apply_auto_select is None:
+                return fail("other", "实验声明了自动选技，但没有注入 apply_auto_select，无法自动选择")
+            auto_reports = {}
+            for side, spec in pending_auto:
+                label = "我方" if side == "left" else "对手"
+                try:
+                    report = apply_auto_select(side, spec, code=exp.get("%s_code" % side),
+                                               exp_name=exp.get("name"))
+                except (Aborted, ui_trial.LeftTrial):
+                    raise
+                except Exception as exc:  # noqa: BLE001 自动选技失败就不开打
+                    return fail("other", "%s自动选技失败：%s" % (label, exc))
+                auto_reports[side] = report
+                done_auto.add(side)
+                log("[%s] %s自动选技已完成：%s" % (artifact, label, report))
+            result["auto_select"] = auto_reports
+            mark("auto_selected")
+            if not _dep(deps, "wait_state")(ui_trial.STATE_TRIAL_SETUP, TRIAL_SETUP_TIMEOUT):
+                return fail("other", "自动选技完成后没能回到摆阵主界面（wait_state 超时）")
+
+        # 2a. 按实验声明在导入阵型代码后暂停，由用户手动选择契约兽 / 元能技 / 幻元技
+        declared_manual = exp.get("manual_select") or {}
+        every_run = bool(exp.get("manual_select_every_run"))
+        done_sides = manual_done_sides if isinstance(manual_done_sides, set) else set()
+        pending_manual = [
+            (side, list(declared_manual.get(side) or []))
+            for side in ("left", "right")
+            if declared_manual.get(side) and (every_run or side not in done_sides)
+        ]
+        if pending_manual:
+            apply_manual_select = _maybe_dep(deps, "apply_manual_select")
+            if apply_manual_select is None:
+                return fail("other", "实验声明了导入后手动选择，但没有注入 apply_manual_select，无法暂停选择")
+            manual_reports = {}
+            for side, items in pending_manual:
+                label = "我方" if side == "left" else "对手"
+                try:
+                    report = apply_manual_select(side, items, exp_name=exp.get("name"),
+                                                 artifact=artifact)
+                except (Aborted, ui_trial.LeftTrial):
+                    raise
+                except Exception as exc:  # noqa: BLE001 手选阶段失败就不开打
+                    return fail("other", "%s导入后手动选择失败：%s" % (label, exc))
+                if isinstance(report, dict) and report.get("aborted"):
+                    result["aborted"] = True
+                    result["failure_kind"] = "aborted"
+                    result["reason"] = "已中止：在导入后手动选择阶段取消"
+                    result["raw"] = raw_path
+                    result["raw_kept"] = bool(raw_path)
+                    log("[%s] 已中止：在导入后手动选择阶段取消" % artifact)
+                    return result
+                manual_reports[side] = report
+                done_sides.add(side)
+                log("[%s] %s手动选择已完成：%s"
+                    % (artifact, label, manual_select_mod.format_items(items)))
+            result["manual_select"] = manual_reports
+            mark("manual_selected")
+            if not _dep(deps, "wait_state")(ui_trial.STATE_TRIAL_SETUP, TRIAL_SETUP_TIMEOUT):
+                return fail("other", "手动选择完成后没能回到摆阵主界面（wait_state 超时）")
 
         # 2b. 按实验声明把每只精灵的养成切成指定页签（2026-10-26）：试用精灵的养成不固定，
         # 生命与模板 3 一样，按开战生命识别不出来，必须开打前显式切并读像素核对。
@@ -613,6 +730,8 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None,
         log("[%s] 预检不通过：%s" % (summary["name"], summary["reason"]))
         return summary
 
+    manual_done_sides = set()
+    auto_done_sides = set()
     # 2..5 逐场跑，单场异常隔离；按 ESC 立即停止剩余场次
     for index in range(1, repeat + 1):
         should_abort = _maybe_dep(deps, "should_abort")
@@ -621,9 +740,12 @@ def run_one(exp, ports, deps, out_dir, keep_raw=False, whiteboard=None,
             log("[%s] 检测到 ESC：第 %d 场起不再运行" % (summary["name"], index))
             break
         artifact = _artifact_name(summary["name"], index, repeat)
+        skip_sides = _skip_import_sides_for_repeat(exp, index, manual_done_sides, auto_done_sides)
         run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard,
                           capture_stop=capture_stop, capture_seconds=capture_seconds,
-                          skip_battle=skip_battle, cultivation_scheme=cultivation_scheme)
+                          skip_battle=skip_battle, cultivation_scheme=cultivation_scheme,
+                          skip_import_sides=skip_sides, manual_done_sides=manual_done_sides,
+                          auto_done_sides=auto_done_sides)
         summary["runs"].append(run)
         if run.get("aborted"):
             summary["aborted"] = True
@@ -714,6 +836,8 @@ def _experiment_entries(experiments, results, unrun, prechecks):
             "note": exp.get("note", ""),
             "repeat": exp.get("repeat", 1),
             "cultivation": exp.get("cultivation"),
+            "manual_select": exp.get("manual_select"),
+            "auto_select": exp.get("auto_select"),
             "status": status,
             "status_text": {"found": "成功", "failed": "失败", "unrun": "未执行"}[status],
             "failure_kind": failure.get("failure_kind") if failure else None,
@@ -792,6 +916,10 @@ def _write_manifest(out_dir, batch, ports, created_at, experiments, results, sto
         "cultivation_strict": bool(batch.get("cultivation_strict")
                                    if isinstance(batch, dict) else False),
         "cultivation_fallbacks": cultivation_fallbacks(results),
+        "manual_select_every_run": bool(batch.get("manual_select_every_run")
+                                        if isinstance(batch, dict) else False),
+        "auto_select_every_run": bool(batch.get("auto_select_every_run")
+                                      if isinstance(batch, dict) else False),
         "resources_version": (batch.get("resources_version")
                               if isinstance(batch, dict) else None),
         "strategy": batch.get("strategy") if isinstance(batch, dict) else None,
@@ -853,6 +981,8 @@ def run_batch(batch, deps, out_dir, keep_raw=False, capture_stop=CAPTURE_STOP_MO
     order = batch_mod.execution_order(experiments)
     total = len(order)
     prechecks = {}
+    manual_done_by_exp = {}
+    auto_done_by_exp = {}
 
     results = []
     processed = 0
@@ -900,10 +1030,15 @@ def run_batch(batch, deps, out_dir, keep_raw=False, capture_stop=CAPTURE_STOP_MO
             _snapshot(processed)
             continue
         log("[%d/%d] 开始：%s（第 %d 场）" % (position + 1, total, artifact, index))
+        exp_done_sides = manual_done_by_exp.setdefault(name, set())
+        exp_auto_done_sides = auto_done_by_exp.setdefault(name, set())
+        skip_sides = _skip_import_sides_for_repeat(exp, index, exp_done_sides, exp_auto_done_sides)
         try:
             run = _run_single(exp, ports, deps, out_dir, artifact, index, keep_raw, whiteboard,
                               capture_stop=capture_stop, capture_seconds=capture_seconds,
-                              skip_battle=skip_battle, cultivation_scheme=cultivation_scheme)
+                              skip_battle=skip_battle, cultivation_scheme=cultivation_scheme,
+                              skip_import_sides=skip_sides, manual_done_sides=exp_done_sides,
+                              auto_done_sides=exp_auto_done_sides)
         except Exception as exc:  # noqa: BLE001 单场异常隔离，按「其他失败」计入
             run = _exception_run(exp, artifact, index, exc)
         results.append(run)
