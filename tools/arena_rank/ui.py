@@ -79,24 +79,68 @@ def _mk_lparam(x, y):
     return (int(y) << 16) | (int(x) & 0xFFFF)
 
 
-def find_cef_target(top_hwnd):
-    """找 CEF 浏览器窗口（Chrome_WidgetWin_0）；没有就退回顶层窗口。"""
-    stack = [top_hwnd]
+OFFSCREEN_COORD_THRESHOLD = -16000
+
+
+def _enum_child_windows(top_hwnd):
     found = []
-    while stack:
-        current = stack.pop()
 
-        @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-        def _callback(hwnd, _lparam):
-            found.append(hwnd)
-            return True
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def _callback(hwnd, _lparam):
+        found.append(hwnd)
+        return True
 
-        user32.EnumChildWindows(current, _callback, 0)
-        for child in found:
-            cls = _class_name(child).lower()
-            if cls.startswith("chrome_widgetwin"):
-                return child
+    user32.EnumChildWindows(top_hwnd, _callback, 0)
+    return found
+
+
+def _window_title(hwnd):
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value
+
+
+def _child_target_rank(hwnd):
+    """为子窗口候选打分；不适合作输入目标的子窗口返回 None。"""
+    try:
+        if not user32.IsWindowVisible(hwnd):
+            return None
+        left, top, width, height = _window_rect(hwnd)
+    except (OSError, AttributeError):
+        return None
+    if left <= OFFSCREEN_COORD_THRESHOLD or top <= OFFSCREEN_COORD_THRESHOLD:
+        return None
+    if width < 100 or height < 100:
+        return None
+    cls = _class_name(hwnd).lower()
+    title = _window_title(hwnd).strip()
+    is_stage_size = abs(width - VIEWPORT[0]) <= 2 and abs(height - VIEWPORT[1]) <= 2
+    if cls.startswith("chrome_widgetwin"):
+        return (0 if is_stage_size else 2, 0 if is_stage_size else 1)
+    if title.lower() == "ruffle":
+        return (1, 0 if is_stage_size else 1)
+    if cls == "aoqi.rusthost" and is_stage_size and title != "功能面板":
+        return (3, 0)
+    return None
+
+
+def find_cef_target(top_hwnd):
+    """找前景可见的游戏渲染子窗口（CEF 或 Air奥奇 Ruffle/容器）；没有就退回顶层窗口。"""
+    candidates = []
+    for index, child in enumerate(_enum_child_windows(top_hwnd)):
+        rank = _child_target_rank(child)
+        if rank is not None:
+            candidates.append((rank, index, child))
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[0][2]
     return top_hwnd
+
+
+find_game_target = find_cef_target
 
 
 def _class_name(hwnd):
@@ -105,12 +149,70 @@ def _class_name(hwnd):
     return buf.value
 
 
+def viewport_client_offset(hwnd):
+    """游戏 960×560 舞台左上角相对顶层窗口客户区 (0, 0) 的偏移。
+
+    My奥奇传说Pro 为 `(0, 0)`；Air奥奇传说顶部有 40px 工具栏，故返回 `(0, 40)`。
+    """
+    try:
+        width, height = win32.client_size(hwnd)
+    except win32.Win32Error:
+        return 0, 0
+    if abs(width - VIEWPORT[0]) <= 2 and abs(height - VIEWPORT[1]) <= 2:
+        return 0, 0
+    target = find_cef_target(hwnd)
+    if target and target != hwnd:
+        try:
+            tw, th = win32.client_size(target)
+            if abs(tw - VIEWPORT[0]) <= 2 and abs(th - VIEWPORT[1]) <= 2:
+                hx, hy = win32.client_to_screen(hwnd, 0, 0)
+                tx, ty = win32.client_to_screen(target, 0, 0)
+                dx, dy = tx - hx, ty - hy
+                if 0 <= dx <= width and 0 <= dy <= height:
+                    return dx, dy
+        except win32.Win32Error:
+            pass
+    if abs(width - VIEWPORT[0]) <= 2 and VIEWPORT[1] < height <= VIEWPORT[1] + 80:
+        return 0, height - VIEWPORT[1]
+    return 0, 0
+
+
+def viewport_size(hwnd):
+    """返回游戏舞台有效尺寸 `(width, height)`（兼容顶部工具栏窗口，如 Air奥奇 960×600→960×560）。"""
+    width, height = win32.client_size(hwnd)
+    if abs(width - VIEWPORT[0]) <= 2 and abs(height - VIEWPORT[1]) <= 2:
+        return width, height
+    ox, oy = viewport_client_offset(hwnd)
+    if (ox, oy) != (0, 0):
+        return max(width - ox, 0), max(height - oy, 0)
+    target = find_cef_target(hwnd)
+    if target and target != hwnd:
+        try:
+            tw, th = win32.client_size(target)
+            if abs(tw - VIEWPORT[0]) <= 2 and abs(th - VIEWPORT[1]) <= 2:
+                return tw, th
+        except win32.Win32Error:
+            pass
+    return width, height
+
+
+def game_to_client(hwnd, x, y):
+    """把 960×560 游戏舞台坐标换算成顶层窗口客户区坐标。"""
+    ox, oy = viewport_client_offset(hwnd)
+    return int(x) + ox, int(y) + oy
+
+
+def game_to_screen(hwnd, x, y):
+    """把 960×560 游戏舞台坐标换算成屏幕坐标。"""
+    cx, cy = game_to_client(hwnd, x, y)
+    return win32.client_to_screen(hwnd, cx, cy)
+
+
 def game_window(title=None):
     win32.enable_dpi_awareness()
-    hwnd = win32.find_window(title or win32.default_game_title())
+    hwnd = win32.find_window(title)
     target = find_cef_target(hwnd)
-    width, height = win32.client_size(hwnd)
-    return hwnd, target, (width, height)
+    return hwnd, target, viewport_size(hwnd)
 
 
 def require_viewport(size, expected=VIEWPORT):
@@ -137,28 +239,67 @@ def background_activate(target):
     user32.PostMessageW(target, WM_SETFOCUS, 0, 0)
 
 
-class Clicker(object):
-    """后台点击器：向 CEF 窗口投递鼠标消息，不抢前台、不动真实鼠标。"""
+def _is_target_usable(target, top=None):
+    """检查当前输入目标句柄是否仍有效且在屏幕内（Air奥奇切页会把旧 WebView 移到 -31586）。"""
+    if not user32.IsWindow(target):
+        return False
+    if top and target != top:
+        is_vis = getattr(user32, "IsWindowVisible", None)
+        if callable(is_vis) and not is_vis(target):
+            return False
+        if hasattr(user32, "GetWindowRect"):
+            try:
+                left, top_pos, width, height = _window_rect(target)
+                if width > 0 and height > 0 and (
+                    left <= OFFSCREEN_COORD_THRESHOLD or top_pos <= OFFSCREEN_COORD_THRESHOLD
+                ):
+                    return False
+            except (OSError, AttributeError):
+                pass
+    return True
 
-    def __init__(self, target, top=None):
+
+class Clicker(object):
+    """点击器：默认后台向游戏子窗口投递鼠标消息（不抢前台），可选 foreground=True 走前台点击。"""
+
+    def __init__(self, target, top=None, foreground=False):
         self.target = target
         # 给了顶层窗口时，目标子窗口失效就按顶层窗口重新找（2026-10-26 跑批：
         # 中途点击与输入全部无效、5 分钟回不了主界面，换新句柄后一次就退回）
         self.top = top
-        background_activate(target)
+        self.foreground = bool(foreground)
+        if not self.foreground:
+            background_activate(target)
 
     def refresh(self):
-        """目标子窗口已失效时重新找 CEF 窗口；返回当前目标。"""
-        if self.top and not user32.IsWindow(self.target):
+        """目标子窗口已失效或被切到屏外时重新找游戏窗口；返回当前目标。"""
+        if self.top and not _is_target_usable(self.target, self.top):
             self.target = find_cef_target(self.top)
-            background_activate(self.target)
+            if not self.foreground:
+                background_activate(self.target)
         return self.target
+
+    def _post_coords(self, x, y):
+        if self.top and self.target == self.top:
+            vx, vy = viewport_client_offset(self.top)
+            return int(x) + vx, int(y) + vy
+        return int(x), int(y)
 
     def click(self, x, y, settle=0.03):
         if not (0 <= x < VIEWPORT[0] and 0 <= y < VIEWPORT[1]):
             raise UiError("点击坐标 (%d,%d) 超出 960×560 视口" % (x, y))
         self.refresh()
-        lparam = _mk_lparam(x, y)
+        if self.foreground:
+            top_hwnd = self.top or (user32.GetAncestor(self.target, 2) if hasattr(user32, "GetAncestor") else 0) or self.target
+            if top_hwnd != self.target:
+                cx, cy = game_to_client(top_hwnd, x, y)
+                win32.click_client(top_hwnd, cx, cy, settle=settle)
+            else:
+                cx, cy = self._post_coords(x, y)
+                win32.click_client(self.target, cx, cy, settle=settle)
+            return
+        px, py = self._post_coords(x, y)
+        lparam = _mk_lparam(px, py)
         user32.PostMessageW(self.target, WM_MOUSEMOVE, 0, lparam)
         time.sleep(settle)
         user32.PostMessageW(self.target, WM_LBUTTONDOWN, 0x0001, lparam)
@@ -166,7 +307,18 @@ class Clicker(object):
         user32.PostMessageW(self.target, WM_LBUTTONUP, 0, lparam)
 
     def move(self, x, y):
-        user32.PostMessageW(self.target, WM_MOUSEMOVE, 0, _mk_lparam(x, y))
+        self.refresh()
+        if self.foreground:
+            top_hwnd = self.top or (user32.GetAncestor(self.target, 2) if hasattr(user32, "GetAncestor") else 0) or self.target
+            if top_hwnd != self.target:
+                cx, cy = game_to_client(top_hwnd, x, y)
+                win32.move_cursor_client(top_hwnd, cx, cy)
+            else:
+                cx, cy = self._post_coords(x, y)
+                win32.move_cursor_client(self.target, cx, cy)
+            return
+        px, py = self._post_coords(x, y)
+        user32.PostMessageW(self.target, WM_MOUSEMOVE, 0, _mk_lparam(px, py))
 
 
 def _printwindow_bits(hwnd):
@@ -198,17 +350,18 @@ def _printwindow_bits(hwnd):
 
 
 def capture_printwindow(hwnd, path):
-    """PrintWindow(PW_RENDERFULLCONTENT) 截整个窗口（被遮挡也可用）。"""
-    width, height, bits = _printwindow_bits(hwnd)
+    """截取整个窗口并写成 BMP（优先 PrintWindow，黑屏时自动回退屏幕 BitBlt）。"""
+    width, height, bits = render_pixels(hwnd)
     win32._write_bmp(path, width, height, bits)  # noqa: SLF001 复用写 BMP
     return path
 
 
 def _content_offset(hwnd):
-    """窗口像素 → CEF 内容坐标的偏移（窗口边框 + 标题栏）。"""
+    """窗口像素 → 游戏 960×560 内容坐标的偏移（窗口边框 + 标题栏 + 顶部工具栏）。"""
     left, top, _width, _height = _window_rect(hwnd)
     cx, cy = win32.client_to_screen(hwnd, 0, 0)
-    return cx - left, cy - top
+    vx, vy = viewport_client_offset(hwnd)
+    return cx - left + vx, cy - top + vy
 
 
 # 界面指纹（状态探针）。
@@ -338,9 +491,56 @@ def _load_state_probes(path=None):
 _load_state_probes()
 
 
+def _viewport_is_black(pixels, offset=(0, 0)):
+    """检测视口采样点是否全黑（Ruffle Vulkan/DX12 等硬件合成窗口 PrintWindow 可能只拍出黑框）。"""
+    width, height, _bits = pixels
+    ox, oy = int(offset[0]), int(offset[1])
+    sample_xs = (120, 320, 480, 640, 840)
+    sample_ys = (80, 200, 320, 460)
+    checked = 0
+    for gx in sample_xs:
+        px = gx + ox
+        if not (0 <= px < width):
+            continue
+        for gy in sample_ys:
+            py = gy + oy
+            if not (0 <= py < height):
+                continue
+            checked += 1
+            rgb = block_color(pixels, gx, gy, size=1, offset=offset)
+            if rgb is not None and rgb != (0, 0, 0):
+                return False
+    return checked > 0
+
+
+def _can_fallback_bitblt(hwnd):
+    try:
+        return bool(user32.IsWindowVisible(hwnd)) and not win32.is_minimized(hwnd)
+    except (OSError, AttributeError):
+        return False
+
+
 def render_pixels(hwnd):
-    """取窗口像素，返回 (宽, 高, BGRA bytes)。"""
-    return _printwindow_bits(hwnd)
+    """取窗口像素，返回 (宽, 高, BGRA bytes)；PrintWindow 全黑且窗口可见时回退屏幕 BitBlt。"""
+    try:
+        pixels = _printwindow_bits(hwnd)
+    except UiError:
+        if _can_fallback_bitblt(hwnd):
+            try:
+                return win32.capture_window_bits(hwnd)
+            except win32.Win32Error:
+                pass
+        raise
+    try:
+        offset = _content_offset(hwnd)
+    except (win32.Win32Error, OSError, AttributeError):
+        offset = (0, 0)
+    if _viewport_is_black(pixels, offset) and _can_fallback_bitblt(hwnd):
+        try:
+            return win32.capture_window_bits(hwnd)
+        except win32.Win32Error:
+            pass
+    return pixels
 
 
 def block_color(pixels, x, y, size=DEFAULT_BLOCK, offset=(0, 0)):

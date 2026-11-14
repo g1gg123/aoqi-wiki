@@ -376,6 +376,7 @@ def foreground_wheel(hwnd, client_xy, notches, log=None, settle=0.6):
     import ctypes
     import ctypes.wintypes as wt
 
+    from tools.arena_rank import ui as arena_ui
     from tools.arena_rank import win32
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -392,7 +393,7 @@ def foreground_wheel(hwnd, client_xy, notches, log=None, settle=0.6):
             time.sleep(0.5)
         else:
             raise BonusError("没能把游戏窗口切到前台，取消滚动（避免滚到别的窗口）")
-        screen_x, screen_y = win32.client_to_screen(hwnd, client_xy[0], client_xy[1])
+        screen_x, screen_y = arena_ui.game_to_screen(hwnd, client_xy[0], client_xy[1])
         user32.SetCursorPos(screen_x, screen_y)
         time.sleep(0.15)
         delta = -120 if notches > 0 else 120

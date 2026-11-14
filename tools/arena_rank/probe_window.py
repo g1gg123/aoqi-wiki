@@ -135,17 +135,43 @@ def find_candidates(hwnd):
     return candidates
 
 
+def _import_ui():
+    try:
+        from tools.arena_rank import ui
+        return ui
+    except ImportError:
+        try:
+            from arena_rank import ui
+            return ui
+        except ImportError:
+            import ui  # type: ignore
+            return ui
+
+
 def find_browser_window(hwnd):
-    """找 CEF 的浏览器窗口（Chrome_WidgetWin_*），没有就退回归属本进程的可见子窗口。"""
+    """找前景可见的游戏渲染子窗口（CEF 或 Ruffle）；屏蔽移到屏外 (-31586) 的停放窗口。"""
+    ui = _import_ui()
+
     stack = [hwnd]
     widget_wins = []
     while stack:
         current = stack.pop()
         for child in _iter_direct_children(current):
             stack.append(child)
+            if not user32.IsWindowVisible(child):
+                continue
+            left, top, width, height = window_rect(child)
+            if left <= ui.OFFSCREEN_COORD_THRESHOLD or top <= ui.OFFSCREEN_COORD_THRESHOLD:
+                continue
+            if width < 100 or height < 100:
+                continue
             cls = class_name(child).lower()
-            if cls.startswith("chrome_widgetwin"):
+            title = window_text(child).strip().lower()
+            if cls.startswith("chrome_widgetwin") or title == "ruffle":
                 widget_wins.append(child)
+    best = ui.find_cef_target(hwnd)
+    if best != hwnd:
+        return best, widget_wins
     if widget_wins:
         return widget_wins[0], widget_wins
     return hwnd, []
@@ -238,25 +264,30 @@ def diff_bmp(path_a, path_b, threshold=8):
 
 
 def cmd_tree(args):
+    ui = _import_ui()
+
     win32.enable_dpi_awareness()
-    hwnd = win32.find_window(args.title or win32.default_game_title())
-    print("顶层窗口：")
+    hwnd = win32.find_window(args.title)
+    print("顶层窗口（游戏视口=%s，客户区偏移=%s）："
+          % (ui.viewport_size(hwnd), ui.viewport_client_offset(hwnd)))
     print_tree(hwnd)
     candidates = find_candidates(hwnd)
-    print("\n候选输入窗口（CEF 渲染窗口）：")
+    print("\n候选输入窗口（渲染子窗口）：")
     for candidate in candidates:
         print_tree(candidate, depth=1)
     browser, all_widget = find_browser_window(hwnd)
-    print("\n浏览器窗口：hwnd=%s class=%s；Chrome_WidgetWin 共 %d 个"
+    print("\n首选渲染窗口：hwnd=%s class=%s；可见在屏候选共 %d 个"
           % (browser, class_name(browser), len(all_widget)))
     return 0
 
 
 def _attach(args):
+    ui = _import_ui()
+
     win32.enable_dpi_awareness()
-    hwnd = win32.find_window(args.title or win32.default_game_title())
-    print("顶层窗口：%r class=%s 客户区=%s"
-          % (window_text(hwnd), class_name(hwnd), win32.client_size(hwnd)))
+    hwnd = win32.find_window(args.title)
+    print("顶层窗口：%r class=%s 客户区=%s 游戏视口=%s"
+          % (window_text(hwnd), class_name(hwnd), win32.client_size(hwnd), ui.viewport_size(hwnd)))
     return hwnd
 
 

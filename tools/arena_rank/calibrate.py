@@ -14,9 +14,10 @@ import sys
 import time
 
 try:
-    from . import win32
+    from . import ui, win32
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ui  # type: ignore
     import win32  # type: ignore
 
 VK_F8 = 0x77
@@ -24,25 +25,28 @@ VK_F9 = 0x78
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="记录游戏窗口客户区坐标")
-    parser.add_argument("--title", default=None, help="窗口标题子串（默认 My奥奇传说Pro）")
+    parser = argparse.ArgumentParser(description="记录游戏窗口舞台坐标（960×560 内容区）")
+    parser.add_argument("--title", default=None, help="窗口标题子串（缺省自动识别 My/Air 奥奇）")
     parser.add_argument("--labels", required=True, help="逗号分隔的点位标签，按顺序记录")
     parser.add_argument("--out", default="tmp/arena-rank-points.json", help="输出 JSON")
     parser.add_argument("--shot", default="tmp/arena-rank-window.bmp", help="F9 截图路径")
     args = parser.parse_args(argv)
 
     win32.enable_dpi_awareness()
-    hwnd = win32.find_window(args.title or win32.default_game_title())
-    width, height = win32.client_size(hwnd)
+    hwnd = win32.find_window(args.title)
+    width, height = ui.viewport_size(hwnd)
+    vx, vy = ui.viewport_client_offset(hwnd)
     title = win32.window_title(hwnd)
-    print("窗口：%s（hwnd=%s，客户区 %dx%d）" % (title, hwnd, width, height))
+    print("窗口：%s（hwnd=%s，游戏视口 %dx%d，客户区偏移 +%d,+%d）"
+          % (title, hwnd, width, height, vx, vy))
     labels = [item.strip() for item in args.labels.split(",") if item.strip()]
     points = {}
     index = 0
     print("把鼠标移到目标位置按 F8 记录；F9 截图；ESC 结束。")
     while index < len(labels):
-        x, y = win32.cursor_client_pos(hwnd)
-        print("\r当前客户区坐标：(%4d, %4d)  下一个标签：%-16s" % (x, y, labels[index]), end="")
+        cx, cy = win32.cursor_client_pos(hwnd)
+        x, y = cx - vx, cy - vy
+        print("\r当前舞台坐标：(%4d, %4d)  下一个标签：%-16s" % (x, y, labels[index]), end="")
         sys.stdout.flush()
         if win32.get_async_key_state(VK_F8):
             while win32.get_async_key_state(VK_F8):

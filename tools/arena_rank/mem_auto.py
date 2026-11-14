@@ -32,20 +32,40 @@ DEFAULT_ZONE_JOBS = [
 ]
 
 
-def _find_exe():
-    candidates = [
-        os.path.join(os.path.expanduser("~"), "Desktop", "alx", "My奥奇（64-bit）"),
-        os.path.join(os.path.expanduser("~"), "Desktop", "alx", "My奥奇(64-bit)"),
-    ]
+def _find_exe(exe_dir=None):
+    if exe_dir:
+        candidates = [exe_dir]
+    else:
+        desktop_alx = os.path.join(os.path.expanduser("~"), "Desktop", "alx")
+        candidates = [
+            os.path.join(desktop_alx, "My奥奇（64-bit）"),
+            os.path.join(desktop_alx, "My奥奇(64-bit)"),
+            os.path.join(desktop_alx, "air-aoqi"),
+        ]
+    known_names = ("My奥奇传说Pro 3.5.0.exe", "My奥奇传说Pro 3.3.8.exe",
+                   "Air奥奇传说.exe", "AirAoqi.exe")
     for directory in candidates:
-        exe = os.path.join(directory, "My奥奇传说Pro 3.3.8.exe")
-        if os.path.exists(exe):
-            return directory, exe
-    raise SystemExit("找不到 My奥奇传说Pro 3.3.8.exe（可用 --exe-dir 指定）")
+        if not os.path.isdir(directory):
+            continue
+        for name in known_names:
+            exe = os.path.join(directory, name)
+            if os.path.isfile(exe):
+                return directory, exe
+        try:
+            matches = sorted(
+                item for item in os.listdir(directory)
+                if item.lower().endswith(".exe")
+                and ("my奥奇传说" in item.lower() or "air奥奇传说" in item.lower())
+            )
+        except OSError:
+            matches = []
+        if matches:
+            return directory, os.path.join(directory, matches[-1])
+    raise SystemExit("找不到 My奥奇传说Pro 或 Air奥奇传说 可执行文件（可用 --exe-dir 指定）")
 
 
-def _kill_game(log=print):
-    root_pid = mem_capture.find_window_pid()
+def _kill_game(log=print, title=None):
+    root_pid = mem_capture.find_window_pid(title)
     if not root_pid:
         return
     log("结束当前游戏进程树（根进程 %d）……" % root_pid)
@@ -56,23 +76,26 @@ def _kill_game(log=print):
     time.sleep(3)
 
 
-def _blind_login(log=print, timeout=180.0):
+def _blind_login(log=print, timeout=180.0, title=None, foreground=False):
     """登录器会记住账号：按「START → 奥奇账号登录 → 快速开始游戏 → 进入奥奇传说」盲点，直到大厅。"""
     start = time.time()
     hwnd = None
     while time.time() - start < 60:
-        hwnd = win32.find_window()
+        try:
+            hwnd = win32.find_window(title)
+        except win32.Win32Error:
+            hwnd = None
         if hwnd:
             break
         time.sleep(2)
     if not hwnd:
         log("等不到游戏窗口")
         return False
-    _, target, size = ui.game_window()
+    _, target, size = ui.game_window(title)
     try:
-        clicker = ui.Clicker(target)
+        clicker = ui.Clicker(target, top=hwnd, foreground=True) if foreground else ui.Clicker(target, top=hwnd)
     except Exception as exc:  # noqa: BLE001
-        log("拿不到 CEF 目标：%s" % exc)
+        log("拿不到目标窗口：%s" % exc)
         return False
     sequence = [((472, 469), 4.0), ((517, 496), 5.0), ((482, 517), 6.0), ((440, 318), 4.0)]
     # 启动时可能弹「健康游戏忠告（1/2，知道了）」「适龄提示」等确认框
@@ -82,7 +105,7 @@ def _blind_login(log=print, timeout=180.0):
         if ui.match_state(hwnd, "lobby"):
             log("已进入大厅")
             return True
-        if sweep.ensure_lobby(timeout=3.0):
+        if sweep.ensure_lobby(title, timeout=3.0, foreground=foreground):
             log("已进入大厅")
             return True
         for point in dialog_confirms:
@@ -100,17 +123,21 @@ def _blind_login(log=print, timeout=180.0):
     return False
 
 
-def restart_game(exe_dir, exe, log=print):
-    _kill_game(log)
+def restart_game(exe_dir, exe, log=print, title=None, foreground=False):
+    _kill_game(log, title=title)
     log("重新启动登录器……")
     subprocess.Popen([exe], cwd=exe_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(22)
-    return _blind_login(log)
+    return _blind_login(log, title=title, foreground=foreground)
 
 
-def run_sweep(args_list, out_dir, log_path, log=print):
+def run_sweep(args_list, out_dir, log_path, log=print, title=None, foreground=False):
     command = [sys.executable, "-u", os.path.join("tools", "arena_rank", "mem_sweep.py")]
     command += args_list + ["--out", out_dir, "--deep"]
+    if title:
+        command += ["--title", title]
+    if foreground:
+        command += ["--foreground"]
     log("执行：%s" % " ".join(command))
     with open(log_path, "a", encoding="utf-8") as stream:
         stream.write("\n==== %s ====\n" % " ".join(command))
@@ -173,12 +200,13 @@ def build_jobs(gaps):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="免管理员全自动多轮采集/补漏（会重启游戏）")
     parser.add_argument("--dir", default="capture/deep", help="结果目录")
-    parser.add_argument("--exe-dir", default=None, help="登录器目录（默认自动找）")
+    parser.add_argument("--exe-dir", default=None, help="登录器目录（默认自动找 My/Air 奥奇）")
     parser.add_argument("--max-cycles", type=int, default=4)
     parser.add_argument("--log", default="capture/mem-auto-log.txt")
+    parser.add_argument("--title", default=None, help="游戏窗口标题子串（缺省自动识别 My/Air 奥奇）")
+    parser.add_argument("--foreground", action="store_true", help="改用前台真鼠点击")
     args = parser.parse_args(argv)
-    exe_dir, exe = (args.exe_dir, os.path.join(args.exe_dir, "My奥奇传说Pro 3.3.8.exe")) \
-        if args.exe_dir else _find_exe()
+    exe_dir, exe = _find_exe(args.exe_dir)
     os.makedirs(args.dir, exist_ok=True)
     os.makedirs(os.path.dirname(args.log) or ".", exist_ok=True)
     logfile = open(args.log, "a", encoding="utf-8")
@@ -203,22 +231,23 @@ def main(argv=None):
         if total_missing == 0:
             log("全部完整，结束")
             break
-        if not restart_game(exe_dir, exe, log):
+        if not restart_game(exe_dir, exe, log, title=args.title, foreground=args.foreground):
             log("重启/登录失败；等 60 秒后重试")
             time.sleep(60)
-            if not restart_game(exe_dir, exe, log):
+            if not restart_game(exe_dir, exe, log, title=args.title, foreground=args.foreground):
                 log("第二轮重启仍失败，跳过本轮")
                 continue
         jobs = build_jobs(gaps)
         log("本轮任务 %d 个" % len(jobs))
         for index, job_args in enumerate(jobs, 1):
             log("---- 任务 %d/%d：%s ----" % (index, len(jobs), " ".join(job_args)))
-            if not sweep.ensure_lobby(timeout=45):
+            if not sweep.ensure_lobby(args.title, timeout=45, foreground=args.foreground):
                 log("清场失败，尝试重新登录")
-                if not _blind_login(log):
+                if not _blind_login(log, title=args.title, foreground=args.foreground):
                     log("登录失败，跳过任务")
                     continue
-            run_sweep(job_args, args.dir, args.log, log)
+            run_sweep(job_args, args.dir, args.log, log,
+                      title=args.title, foreground=args.foreground)
             time.sleep(1.0)
         # 每轮结束合并
         merged, report = mem_merge.merge(collect_results([args.dir]))

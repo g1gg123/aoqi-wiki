@@ -25,6 +25,9 @@ INPUT_MOUSE = 0
 SW_RESTORE = 9
 VK_ESCAPE = 0x1B
 
+DEFAULT_GAME_TITLES = ("My奥奇传说Pro", "Air奥奇传说", "My奥奇")
+IGNORED_WINDOW_CLASSES = frozenset({"Aoqi.Dialog"})
+
 
 class Win32Error(Exception):
     pass
@@ -67,16 +70,32 @@ def list_windows(title_part=""):
     return result
 
 
+def _rank_window_candidate(item):
+    """为候选窗口排序：游戏标准尺寸（960x560 / 960x600）优先，其次大窗口与短标题。"""
+    hwnd, title = item[0], item[1]
+    try:
+        width, height = client_size(hwnd)
+    except Win32Error:
+        width, height = 0, 0
+    is_game_size = (width, height) in ((960, 560), (960, 600))
+    is_large = width >= 900 and height >= 500
+    return (0 if is_game_size else 1, 0 if is_large else 1, len(title))
+
+
 def find_window(title_part=None):
-    """按标题子串找窗口，返回 hwnd；找不到抛 Win32Error。title_part 缺省用游戏窗口标题。"""
-    title_part = title_part or default_game_title()
-    matches = [item for item in list_windows(title_part) if item[1]]
-    if not matches:
-        raise Win32Error("没有找到标题包含 %r 的可见窗口；当前窗口：%s"
-                         % (title_part, "、".join(t or "<无标题>" for _h, t, _c in list_windows())))
-    # 标题短的优先（避免命中奇怪的子窗口标题）
-    matches.sort(key=lambda item: len(item[1]))
-    return matches[0][0]
+    """按标题子串找窗口，返回 hwnd；找不到抛 Win32Error。title_part 缺省自动识别 My/Air 奥奇窗口。"""
+    title_parts = (title_part,) if title_part else default_game_titles()
+    for part in title_parts:
+        matches = [
+            item for item in list_windows(part)
+            if item[1] and (len(item) < 3 or item[2] not in IGNORED_WINDOW_CLASSES)
+        ]
+        if matches:
+            matches.sort(key=_rank_window_candidate)
+            return matches[0][0]
+    wanted = " / ".join(repr(p) for p in title_parts)
+    raise Win32Error("没有找到标题包含 %s 的可见窗口；当前窗口：%s"
+                     % (wanted, "、".join(t or "<无标题>" for _h, t, _c in list_windows())))
 
 
 def window_title(hwnd):
@@ -84,6 +103,19 @@ def window_title(hwnd):
     buf = ctypes.create_unicode_buffer(length + 1)
     user32.GetWindowTextW(hwnd, buf, length + 1)
     return buf.value
+
+
+def window_class(hwnd):
+    cls = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, cls, 256)
+    return cls.value
+
+
+def window_rect(hwnd):
+    rect = wt.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise Win32Error("GetWindowRect 失败")
+    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
 
 
 def client_size(hwnd):
@@ -205,7 +237,7 @@ def _send_mouse(flags, sx, sy):
 def click_client(hwnd, x, y, settle=0.05):
     """在窗口客户区坐标 (x, y) 处点一下左键。"""
     sx, sy = client_to_screen(hwnd, x, y)
-    if not focus_window(hwnd):
+    if not is_foreground(hwnd) and not focus_window(hwnd) and not force_foreground(hwnd):
         raise Win32Error("无法把游戏窗口切到前台（可能被其他窗口/系统弹窗挡住）")
     _send_mouse(MOUSEEVENTF_MOVE, sx, sy)
     time.sleep(settle)
@@ -233,14 +265,13 @@ def screenshot(hwnd, path):
     return path
 
 
-def _capture_bmp_bits(hwnd, width, height):
+def _capture_screen_rect_bits(left, top, width, height):
     screen_dc = user32.GetDC(None)
     mem_dc = gdi32.CreateCompatibleDC(screen_dc)
     bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
     old = gdi32.SelectObject(mem_dc, bitmap)
-    ox, oy = client_to_screen(hwnd, 0, 0)
     try:
-        ok = gdi32.BitBlt(mem_dc, 0, 0, width, height, screen_dc, ox, oy, SRCCOPY)
+        ok = gdi32.BitBlt(mem_dc, 0, 0, width, height, screen_dc, int(left), int(top), SRCCOPY)
         if not ok:
             raise Win32Error("BitBlt 截图失败")
         # biHeight 传负值，让 GetDIBits 直接给自上而下（top-down）的行
@@ -255,6 +286,19 @@ def _capture_bmp_bits(hwnd, width, height):
         gdi32.DeleteObject(bitmap)
         gdi32.DeleteDC(mem_dc)
         user32.ReleaseDC(None, screen_dc)
+
+
+def capture_window_bits(hwnd):
+    """通过屏幕 BitBlt 截取整窗矩形，返回 (width, height, bgra_bytes)（PrintWindow 黑屏时的兜底）。"""
+    left, top, width, height = window_rect(hwnd)
+    if width <= 0 or height <= 0:
+        raise Win32Error("窗口尺寸异常：%dx%d" % (width, height))
+    return width, height, _capture_screen_rect_bits(left, top, width, height)
+
+
+def _capture_bmp_bits(hwnd, width, height):
+    ox, oy = client_to_screen(hwnd, 0, 0)
+    return _capture_screen_rect_bits(ox, oy, width, height)
 
 
 def _write_bmp(path, width, height, bits):
@@ -278,6 +322,14 @@ def wait_key(vk, message, timeout=60.0, poll=0.05):
             return True
         time.sleep(poll)
     return False
+
+
+def default_game_titles():
+    """按优先级返回默认游戏窗口标题关键字列表（可用 AOQI_WINDOW_TITLE 覆盖）。"""
+    env_title = os.environ.get("AOQI_WINDOW_TITLE", "").strip()
+    if env_title:
+        return (env_title,)
+    return DEFAULT_GAME_TITLES
 
 
 def default_game_title():

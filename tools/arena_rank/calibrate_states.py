@@ -373,7 +373,7 @@ def read_bmp(path):
 def capture_frames(count=6, interval=0.35, title=None):
     """抓 `count` 帧整窗像素；返回 `(hwnd, frames)`。"""
     win32.enable_dpi_awareness()
-    hwnd = win32.find_window(title or win32.default_game_title())
+    hwnd = win32.find_window(title)
     frames = []
     for index in range(max(int(count), 1)):
         if index:
@@ -430,7 +430,7 @@ def main(argv=None):
                         help="反例截图（别的界面，可重复）：在反例里颜色也对得上的点不要")
     parser.add_argument("--offset", default="8,31", help="内容偏移，默认 8,31")
     parser.add_argument("--file", default=None, help="指纹文件路径（默认 tools/arena_rank/state_probes.json）")
-    parser.add_argument("--title", default=None, help="窗口标题子串（默认 My奥奇传说Pro）")
+    parser.add_argument("--title", default=None, help="窗口标题子串（缺省自动识别 My/Air 奥奇）")
     parser.add_argument("--dry-run", action="store_true", help="只打印候选，不写文件")
     parser.add_argument("--force", action="store_true",
                         help="旧指纹对不上也照样校准（确认游戏确实停在目标界面时用）")

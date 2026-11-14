@@ -78,19 +78,19 @@ def run(steps, title=None, expected_size=None, dry_run=False, log=print, countdo
         background=True):
     """执行点击序列，返回实际执行的动作数。"""
     win32.enable_dpi_awareness()
-    hwnd = win32.find_window(title or win32.default_game_title())
-    size = win32.client_size(hwnd)
-    log("窗口：%s（hwnd=%s，客户区 %dx%d）" % (win32.window_title(hwnd), hwnd, size[0], size[1]))
+    hwnd = win32.find_window(title)
+    size = ui.viewport_size(hwnd)
+    log("窗口：%s（hwnd=%s，游戏视口 %dx%d）" % (win32.window_title(hwnd), hwnd, size[0], size[1]))
     if expected_size:
         if abs(size[0] - expected_size[0]) > 2 or abs(size[1] - expected_size[1]) > 2:
-            raise ui.UiError("窗口客户区是 %dx%d，与记录的 %dx%d 不一致：请恢复窗口大小或重新校准。"
+            raise ui.UiError("游戏视口是 %dx%d，与记录的 %dx%d 不一致：请恢复窗口大小或重新校准。"
                              % (size[0], size[1], expected_size[0], expected_size[1]))
     if not dry_run:
         ui.require_viewport(size)
         target = ui.find_cef_target(hwnd) if background else hwnd
-        clicker = ui.Clicker(target) if background else None
+        clicker = ui.Clicker(target, top=hwnd) if background else None
         if background:
-            log("后台模式：向 CEF 窗口 hwnd=%s 投递鼠标消息（不抢前台）" % target)
+            log("后台模式：向目标窗口 hwnd=%s 投递鼠标消息（不抢前台）" % target)
     for index in range(countdown, 0, -1):
         log("%d 秒后开始……（按 ESC 取消）" % index)
         if not _wait(1.0, log):
@@ -126,7 +126,8 @@ def run(steps, title=None, expected_size=None, dry_run=False, log=print, countdo
                 clicker.click(x, y)
                 log("  [%d/%d] 后台点击 %d,%d（%s）" % (step_no, len(steps), x, y, note))
             else:
-                win32.click_client(hwnd, x, y)
+                cx, cy = ui.game_to_client(hwnd, x, y)
+                win32.click_client(hwnd, cx, cy)
                 log("  [%d/%d] 前台点击 %d,%d（%s）" % (step_no, len(steps), x, y, note))
             done += 1
             continue
@@ -150,10 +151,11 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="只打印步骤，不真正点击")
     parser.add_argument("--countdown", type=int, default=0, help="开始前倒计时秒数")
     parser.add_argument("--foreground", action="store_true", help="改用前台 SendInput 点击")
+    parser.add_argument("--title", default=None, help="覆盖宏里的窗口标题子串")
     args = parser.parse_args(argv)
     macro, steps, size = load_macro(args.file)
     print("序列：%s（%d 步）" % (macro.get("name") or os.path.basename(args.file), len(steps)))
-    done = run(steps, macro.get("window_title"), size, dry_run=args.dry_run,
+    done = run(steps, args.title or macro.get("window_title"), size, dry_run=args.dry_run,
                countdown=args.countdown, background=not args.foreground)
     print("完成 %d 步。" % done)
     return 0

@@ -196,11 +196,8 @@ _user32 = ctypes.windll.user32
 
 
 def _content_offset(hwnd):
-    """窗口像素 → CEF 内容坐标的偏移（窗口边框 + 标题栏）。"""
-    rect = wt.RECT()
-    _user32.GetWindowRect(hwnd, ctypes.byref(rect))
-    client_x, client_y = arena_win32.client_to_screen(hwnd, 0, 0)
-    return client_x - rect.left, client_y - rect.top
+    """窗口像素 → 游戏 960×560 内容坐标的偏移（窗口边框 + 标题栏 + 顶部工具栏）。"""
+    return arena_ui._content_offset(hwnd)  # noqa: SLF001 统一由 arena_ui 计算视口偏移
 
 
 def probe_hits(state, pixels, offset):
@@ -330,13 +327,18 @@ def return_to_setup(hwnd, clicker, timeout=RETURN_TIMEOUT, poll=0.6, settle=1.5,
     return False
 
 
-def recover_after_abort(hwnd, clicker=None, log=print, timeout=60.0):
+def recover_after_abort(hwnd, clicker=None, log=print, timeout=60.0, foreground=False):
     """停批/异常后的清场：退回精灵试用摆阵主界面；返回是否已清场。
 
     退到大厅、超时或出错都返回 False 并记日志（不盲点，避免把游戏留在更奇怪的位置）。
     """
     if clicker is None:
-        clicker = arena_ui.Clicker(arena_ui.find_cef_target(hwnd))
+        target = arena_ui.find_cef_target(hwnd)
+        clicker = (
+            arena_ui.Clicker(target, top=hwnd, foreground=True)
+            if foreground
+            else arena_ui.Clicker(target, top=hwnd)
+        )
     try:
         if return_to_setup(hwnd, clicker, timeout=timeout, log=log):
             log("清场完成：已回到精灵试用摆阵主界面。")

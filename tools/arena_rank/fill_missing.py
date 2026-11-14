@@ -590,13 +590,19 @@ def apply_ranks(result, mode, field, zone, ranks):
     return stats
 
 
-def run_fill(gaps_list, data_dir, ports, out_dir=None, log=print, assume_lobby=False):
+def run_fill(gaps_list, data_dir, ports, out_dir=None, log=print, assume_lobby=False,
+             title=None, foreground=False):
     """逐个有缺口的任务抓包补点、解析、写 fill-<时间>-<task>.json；返回 (来源列表, 警告)。"""
     out_dir = out_dir or data_dir
     os.makedirs(out_dir, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     written = []
     warnings = []
+    extra_kwargs = {}
+    if title:
+        extra_kwargs["title"] = title
+    if foreground:
+        extra_kwargs["foreground"] = True
     for gap in gaps_list:
         if not gap["missing"]:
             continue
@@ -609,13 +615,14 @@ def run_fill(gaps_list, data_dir, ports, out_dir=None, log=print, assume_lobby=F
         log("\n== 补 %s：缺 %d 条（%s），计划点击 %d 次 =="
             % (gap["name"], len(gap["missing"]), format_ranks(gap["missing"]),
                sweep.count_clicks(plan)))
-        if not sweep.ensure_lobby(log=log, timeout=60):
+        if not sweep.ensure_lobby(log=log, timeout=60, **extra_kwargs):
             log("  清场回大厅失败，跳过 %s" % gap["name"])
             continue
         etl, pcap = capture.default_paths(out_dir)
         capture.start_capture(etl, ports)
         try:
-            executed, failures = sweep.run_plan(plan, log=log, assume_lobby=assume_lobby)
+            executed, failures = sweep.run_plan(plan, log=log, assume_lobby=assume_lobby,
+                                                **extra_kwargs)
         finally:
             pcap = capture.stop_capture(etl, pcap)
         log("  %s：点击 %d 次、状态校验失败 %d 次，抓包 %s"
@@ -655,6 +662,8 @@ def main(argv=None):
                         help="管理员运行时倒计时多少秒开始")
     parser.add_argument("--assume-lobby", action="store_true",
                         help="大厅指纹判不出来时仍继续（只告警；确认游戏就在大厅、只是换了活动图时用）")
+    parser.add_argument("--title", default=None, help="游戏窗口标题子串（缺省自动识别 My/Air 奥奇）")
+    parser.add_argument("--foreground", action="store_true", help="改用前台真鼠点击")
     args = parser.parse_args(argv)
     data_dir = args.data
     out_dir = args.out or data_dir
@@ -705,7 +714,8 @@ def main(argv=None):
         ports = [int(item) for item in args.ports.split(",") if item.strip()]
         try:
             written, fill_warnings = run_fill(gap_list, data_dir, ports, out_dir=out_dir,
-                                              assume_lobby=args.assume_lobby)
+                                              assume_lobby=args.assume_lobby,
+                                              title=args.title, foreground=args.foreground)
         except capture.CaptureError as exc:
             print("抓包失败：%s" % exc)
             return 1

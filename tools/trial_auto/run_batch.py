@@ -223,7 +223,9 @@ def _build_parser():
                         choices=list(paste.STRATEGIES),
                         help="填代码策略（M0 实测：后台 Ctrl+V 粘不进去，默认逐字 %(default)s）")
     parser.add_argument("--window-title", default=None,
-                        help="游戏窗口标题子串（缺省用 My奥奇传说Pro）")
+                        help="游戏窗口标题子串（缺省自动识别 My奥奇传说Pro / Air奥奇传说）")
+    parser.add_argument("--foreground", action="store_true",
+                        help="改用前台真鼠点击（某些版本/渲染后端后台 PostMessage 无响应时启用）")
     parser.add_argument("--cache", default=os.path.join(ROOT, "cache"),
                         help="官方资源缓存目录（相对路径按仓库根目录解析，与 roster_main.py、"
                              "battle_sim_main.py 共用；默认 %(default)s）")
@@ -966,7 +968,8 @@ IMPORT_REJECTED = "rejected"  # 单次导入：游戏判代码有误
 
 
 def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=None,
-                experiments=None, cultivation_strict=None, cache_dir=None):
+                experiments=None, cultivation_strict=None, cache_dir=None,
+                foreground=False):
     """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。
 
     `skip_import_sides` 是 `--debug-skip-import` 的侧列表：命中的那一侧用
@@ -976,7 +979,11 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
     `cultivation_strict` 是养成切换是否用旧严格行为（None/False = 兜底，主人 2026-11-13）：
     兜底时界面态切不到只记警告并按「超完美」继续，严格模式下才抛 `CultivationError`。
     """
-    clicker = ui.Clicker(target, top=hwnd)
+    clicker = (
+        ui.Clicker(target, top=hwnd, foreground=True)
+        if foreground
+        else ui.Clicker(target, top=hwnd)
+    )
     raw_dir = os.path.join(out_dir, "raw")
     state = {"etl": None, "raw": None, "seq": 0}
 
@@ -1300,7 +1307,8 @@ def main(argv=None):
                                skip_import_sides=skip_sides,
                                experiments=batch.get("experiments"),
                                cultivation_strict=strict,
-                               cache_dir=cache_dir)
+                               cache_dir=cache_dir,
+                               foreground=args.foreground)
     outcome = {"results": [], "stopped": False, "stop_reason": None, "unrun": []}
     interrupted = False
     system.keep_awake()
@@ -1321,7 +1329,7 @@ def main(argv=None):
 
     if interrupted:
         # 停批清场已由 runner 在停批时调用；这里只兜 Ctrl+C / 致命异常留下的界面
-        ui_trial.recover_after_abort(hwnd, log=_print_line)
+        ui_trial.recover_after_abort(hwnd, log=_print_line, foreground=args.foreground)
     for line in summary_lines(outcome, args.out):
         _print_line(line)
     if interrupted:

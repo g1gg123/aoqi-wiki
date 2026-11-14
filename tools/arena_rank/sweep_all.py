@@ -52,7 +52,8 @@ def build_jobs(only, top_arena, top_paiwei):
     return jobs
 
 
-def run_one(job, out_dir, ports, raw_dir=None, assume_lobby=False, shot_dir=None):
+def run_one(job, out_dir, ports, raw_dir=None, assume_lobby=False, shot_dir=None,
+            title=None, foreground=False):
     """执行一次「抓包 + 扫榜 + 解析」；返回 (pcap, data_json 或 None, failures)。"""
     if job["mode"] == "arena":
         plan = sweep.plan_arena(job["field"], job["zone"], job["top"])
@@ -63,10 +64,15 @@ def run_one(job, out_dir, ports, raw_dir=None, assume_lobby=False, shot_dir=None
     print("开始：%s（%d 步，约 %.1f 分钟）" % (job["name"], len(plan),
                                               sweep.estimate_seconds(plan) / 60.0))
     print("=" * 70)
+    extra_kwargs = {}
+    if title:
+        extra_kwargs["title"] = title
+    if foreground:
+        extra_kwargs["foreground"] = True
     capture.start_capture(etl, ports)
     try:
         executed, failures = sweep.run_plan(plan, log=print, assume_lobby=assume_lobby,
-                                            shot_dir=shot_dir)
+                                            shot_dir=shot_dir, **extra_kwargs)
     finally:
         pcap = capture.stop_capture(etl, pcap)
     print("%s：点击 %d 次，状态校验失败 %d 次，抓包 %s"
@@ -104,7 +110,7 @@ def run_one(job, out_dir, ports, raw_dir=None, assume_lobby=False, shot_dir=None
         print("数据：%s" % data_json)
     if failures:
         # 有失败步骤时任务可能停在子页面：尽量清场回大厅，避免下一个任务从半途开始
-        sweep.recover_after_abort(log=print)
+        sweep.recover_after_abort(log=print, **extra_kwargs)
     return pcap, data_json, failures, duplicates
 
 
@@ -123,6 +129,10 @@ def main(argv=None):
                         help="大厅指纹判不出来时仍继续（只告警；确认游戏就在大厅、只是换了活动图时用）")
     parser.add_argument("--shot-dir", default=None,
                         help="把每个界面截几帧存到这里（界面改版后批量重建指纹用）")
+    parser.add_argument("--title", default=None,
+                        help="游戏窗口标题子串（缺省自动识别 My奥奇传说Pro / Air奥奇传说）")
+    parser.add_argument("--foreground", action="store_true",
+                        help="改用前台真鼠点击（Ruffle/部分窗口后台 PostMessage 无响应时启用）")
     args = parser.parse_args(argv)
     ports = [int(item) for item in args.ports.split(",") if item.strip()]
     jobs = build_jobs(args.only, args.top_arena, args.top_paiwei)
@@ -149,14 +159,14 @@ def main(argv=None):
         os.makedirs(args.out, exist_ok=True)
     win32.enable_dpi_awareness()
     try:
-        hwnd = win32.find_window()
+        hwnd = win32.find_window(args.title)
     except win32.Win32Error as exc:
         print("找不到游戏窗口：%s" % exc)
         return 2
     if not ui.wait_until_restored(hwnd, 600.0, print):
         print("窗口一直处于最小化状态，终止。")
         return 2
-    size = win32.client_size(hwnd)
+    size = ui.viewport_size(hwnd)
     try:
         ui.require_viewport(size)
     except ui.UiError as exc:
@@ -189,8 +199,14 @@ def main(argv=None):
                 input()
             except EOFError:
                 pass
+        run_extra = {}
+        if args.title:
+            run_extra["title"] = args.title
+        if args.foreground:
+            run_extra["foreground"] = True
         pcap, data_json, failures, duplicates = run_one(job, args.out, ports, raw_dir,
-                                                         args.assume_lobby, args.shot_dir)
+                                                         args.assume_lobby, args.shot_dir,
+                                                         **run_extra)
         summary.append({"job": job["name"], "pcap": pcap,
                         "data": data_json, "state_failures": failures,
                         "duplicates": duplicates})

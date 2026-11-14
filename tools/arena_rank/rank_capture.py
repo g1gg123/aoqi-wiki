@@ -208,16 +208,17 @@ def apply_click_plan_ranks(result, mode, ranks=None):
     return True, warning
 
 
-def do_check():
+def do_check(title=None):
     print("== 环境检查 ==")
     print("仓库根目录：%s" % ROOT)
     print("管理员权限：%s" % ("是" if capture.is_admin() else "否（抓包需要管理员 PowerShell）"))
     try:
         win32.enable_dpi_awareness()
-        hwnd = win32.find_window(win32.default_game_title())
+        hwnd = win32.find_window(title)
         width, height = win32.client_size(hwnd)
-        print("游戏窗口：%s（hwnd=%s，客户区 %dx%d）"
-              % (win32.window_title(hwnd), hwnd, width, height))
+        vw, vh = ui.viewport_size(hwnd)
+        print("游戏窗口：%s（hwnd=%s，客户区 %dx%d，游戏视口 %dx%d）"
+              % (win32.window_title(hwnd), hwnd, width, height, vw, vh))
     except win32.Win32Error as exc:
         print("游戏窗口：未找到（%s）" % exc)
     try:
@@ -357,15 +358,21 @@ def do_auto(args):
     for index in range(args.start_delay, 0, -1):
         print("%d 秒后开始……（ESC 取消）" % index)
         time.sleep(1)
+    run_extra = {}
+    if getattr(args, "title", None):
+        run_extra["title"] = args.title
+    if getattr(args, "foreground", False):
+        run_extra["foreground"] = True
     try:
         executed, failures = sweep.run_plan(
             plan, log=print, assume_lobby=getattr(args, "assume_lobby", False),
             shot_dir=getattr(args, "shot_dir", None),
-            verify=not getattr(args, "no_verify", False))
+            verify=not getattr(args, "no_verify", False),
+            **run_extra)
     finally:
         pcap = capture.stop_capture(etl, pcap)
     # ESC/连续失败中止时可能停在子页面：停抓包后尽力清场回大厅（不影响已抓数据）
-    sweep.recover_after_abort(log=print)
+    sweep.recover_after_abort(log=print, **run_extra)
     print("自动扫榜结束（执行 %d 次点击，状态校验失败 %d 次），抓包：%s"
           % (executed, failures, pcap))
     if args.parse:
@@ -384,9 +391,10 @@ def do_sweep(args):
     macro_data, steps, size = macro.load_macro(args.macro)
     print("宏：%s（展开后 %d 步）" % (macro_data.get("name") or args.macro, len(steps)))
     win32.enable_dpi_awareness()
-    hwnd = win32.find_window(macro_data.get("window_title") or win32.default_game_title())
-    current = win32.client_size(hwnd)
-    print("游戏窗口：%s（客户区 %dx%d）" % (win32.window_title(hwnd), current[0], current[1]))
+    target_title = getattr(args, "title", None) or macro_data.get("window_title")
+    hwnd = win32.find_window(target_title)
+    current = ui.viewport_size(hwnd)
+    print("游戏窗口：%s（游戏视口 %dx%d）" % (win32.window_title(hwnd), current[0], current[1]))
     if size and (abs(current[0] - size[0]) > 2 or abs(current[1] - size[1]) > 2):
         print("客户区尺寸与宏记录不一致（宏 %dx%d）：请恢复窗口大小或重新校准。" % (size[0], size[1]))
         return 2
@@ -398,7 +406,8 @@ def do_sweep(args):
         for index in range(args.countdown, 0, -1):
             print("%d 秒后开始……（ESC 取消）" % index)
             time.sleep(1)
-    done = macro.run(steps, macro_data.get("window_title"), size, log=print)
+    done = macro.run(steps, target_title, size, log=print,
+                     background=not getattr(args, "foreground", False))
     pcap = capture.stop_capture(etl, pcap)
     print("自动点击完成 %d 步，抓包：%s" % (done, pcap))
     if args.parse:
@@ -409,7 +418,8 @@ def do_sweep(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="排行榜/守阵数据抓取编排器")
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("check", help="检查管理员权限、pktmon、游戏窗口、依赖")
+    check_cmd = sub.add_parser("check", help="检查管理员权限、pktmon、游戏窗口、依赖")
+    check_cmd.add_argument("--title", default=None, help="窗口标题子串（缺省自动识别 My/Air 奥奇）")
     listen = sub.add_parser("listen", help="只抓包，不自动点击（手动操作游戏）")
     listen.add_argument("--out", default="capture/")
     listen.add_argument("--ports", default="8000,8001")
@@ -435,15 +445,19 @@ def main(argv=None):
     auto.add_argument("--no-verify", action="store_true",
                       help="巡游拍照模式：不校验界面、按固定节奏点击（配合 --shot-dir 用）")
     auto.add_argument("--raw-dir", default=None, help="把抓到的原始消息导出到该目录（首次实抓适配字段用）")
+    auto.add_argument("--title", default=None, help="游戏窗口标题子串（缺省自动识别 My/Air 奥奇）")
+    auto.add_argument("--foreground", action="store_true", help="改用前台真鼠点击")
     macro_cmd = sub.add_parser("sweep", help="抓包 + 执行自定义点击序列宏 + 解析")
     macro_cmd.add_argument("--macro", required=True, help="点击序列 JSON（macro.py 格式）")
     macro_cmd.add_argument("--out", default="capture/")
     macro_cmd.add_argument("--ports", default="8000,8001")
     macro_cmd.add_argument("--countdown", type=int, default=5)
     macro_cmd.add_argument("--parse", action="store_true")
+    macro_cmd.add_argument("--title", default=None, help="覆盖宏里的游戏窗口标题子串")
+    macro_cmd.add_argument("--foreground", action="store_true", help="改用前台真鼠点击")
     args = parser.parse_args(argv)
     if args.action == "check":
-        return do_check()
+        return do_check(getattr(args, "title", None))
     if args.action == "auto" and args.dry_run:
         return do_auto(args)
     if not capture.is_admin():

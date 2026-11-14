@@ -199,7 +199,8 @@ def main(argv=None):
     parser.add_argument("--top", type=int, default=None, help="扫前多少名（默认竞技场50、排位100）")
     parser.add_argument("--out", default="capture/", help="输出目录（默认 capture/，已 gitignore）")
     parser.add_argument("--poll", type=float, default=0.4, help="内存轮询间隔（秒，后台模式用）")
-    parser.add_argument("--title", default=None, help="窗口标题子串")
+    parser.add_argument("--title", default=None, help="窗口标题子串（缺省自动识别 My/Air 奥奇）")
+    parser.add_argument("--foreground", action="store_true", help="改用前台真鼠点击")
     parser.add_argument("--raw-dir", default=None, help="把收集到的消息导出到该目录")
     parser.add_argument("--dry-run", action="store_true", help="只打印计划，不点击不采集")
     parser.add_argument("--deep", action="store_true",
@@ -228,16 +229,16 @@ def main(argv=None):
 
     os.makedirs(args.out, exist_ok=True)
     name = _job_name(args)
-    title = args.title or win32.default_game_title()
-    hwnd = win32.find_window(title)
-    root_pid = mem_capture.find_window_pid(title)
+    hwnd = win32.find_window(args.title)
+    root_pid = mem_capture.find_window_pid(args.title)
     if not root_pid:
         print("找不到游戏进程，请确认登录器已打开游戏。")
         return 2
-    print("游戏窗口 hwnd=%s，根进程 PID=%s" % (hwnd, root_pid))
+    print("游戏窗口 hwnd=%s（%s），根进程 PID=%s" % (hwnd, win32.window_title(hwnd), root_pid))
+    foreground = bool(getattr(args, "foreground", False))
     if not ui.match_state(hwnd, "lobby"):
         # 被踢下线/停在登录页时，先用登录器记住的账号自动重登
-        if not sweep.recover_login(args.title, log=print):
+        if not sweep.recover_login(args.title, log=print, foreground=foreground):
             print("无法回到游戏大厅，退出。")
             return 2
     deep = bool(getattr(args, "deep", False))
@@ -445,8 +446,8 @@ def main(argv=None):
             thread.start()
     # 开始前再确认一次在大厅（登录后可能延迟弹出公告/活动页）
     if not ui.match_state(hwnd, "lobby"):
-        if not sweep.ensure_lobby(args.title, log=print, timeout=45):
-            if not sweep.recover_login(args.title, log=print):
+        if not sweep.ensure_lobby(args.title, log=print, timeout=45, foreground=foreground):
+            if not sweep.recover_login(args.title, log=print, foreground=foreground):
                 print("无法回到游戏大厅，退出。")
                 return 2
     if not ui.match_state(hwnd, "lobby"):
@@ -454,7 +455,8 @@ def main(argv=None):
         return 3
     executed, failures = 0, 0
     try:
-        executed, failures = sweep.run_plan(plan, log=print, title=args.title, on_step=on_step)
+        executed, failures = sweep.run_plan(plan, log=print, title=args.title, on_step=on_step,
+                                            foreground=foreground)
     finally:
         stop_event.set()
         for thread in threads:

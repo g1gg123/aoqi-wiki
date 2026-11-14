@@ -412,29 +412,23 @@ class MemoryFrameCollector(object):
 
 
 def find_window_pid(window_title_part=None):
-    """按窗口标题找游戏窗口所属进程 PID。"""
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    result = []
-    pattern = (window_title_part or "My奥奇").lower()
-    EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    """按窗口标题找游戏窗口所属进程 PID（自动识别 My奥奇传说Pro / Air奥奇传说）。"""
+    try:
+        from tools.arena_rank import win32
+    except ImportError:
+        try:
+            from arena_rank import win32
+        except ImportError:
+            import win32  # type: ignore
 
-    def _callback(hwnd, _lparam):
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length:
-            buffer = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buffer, length + 1)
-            title = buffer.value
-            if pattern in title.lower() and user32.IsWindowVisible(hwnd):
-                result.append((hwnd, title))
-        return True
-
-    user32.EnumWindows(EnumWindowsProc(_callback), 0)
-    if not result:
+    try:
+        hwnd = win32.find_window(window_title_part)
+    except win32.Win32Error:
         return None
-    hwnd, _title = min(result, key=lambda item: len(item[1]))
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
     pid = wt.DWORD(0)
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return int(pid.value)
+    return int(pid.value) or None
 
 
 def main(argv=None):

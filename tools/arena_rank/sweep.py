@@ -397,11 +397,17 @@ LOGIN_ENTER_SERVER = (482, 517)
 LOGIN_ENTER_GAME = (440, 318)
 
 
-def recover_login(title=None, log=print, timeout=120.0):
+def _make_clicker(target, foreground=False):
+    if foreground:
+        return ui.Clicker(target, foreground=True)
+    return ui.Clicker(target)
+
+
+def recover_login(title=None, log=print, timeout=120.0, foreground=False):
     """被踢下线/停在登录页时，用登录器记住的账号自动重新登录进大厅；返回是否成功。"""
     hwnd, target, size = ui.game_window(title)
     ui.require_viewport(size)
-    clicker = ui.Clicker(target)
+    clicker = _make_clicker(target, foreground=foreground)
     if ui.match_state(hwnd, "lobby"):
         return True
     log("检测到不在大厅，尝试自动重新登录……")
@@ -427,18 +433,18 @@ def recover_login(title=None, log=print, timeout=120.0):
         if ui.match_state(hwnd, "lobby"):
             log("  已进入大厅")
             return True
-    if ensure_lobby(title, log=log, timeout=30.0):
+    if ensure_lobby(title, log=log, timeout=30.0, foreground=foreground):
         return True
     log("自动重新登录失败（可能需要手动登录）")
     ui.save_current(hwnd, "login-failed")
     return False
 
 
-def ensure_lobby(title=None, log=print, timeout=60.0):
+def ensure_lobby(title=None, log=print, timeout=60.0, foreground=False):
     """清掉弹窗/活动页/各种子面板，直到回到大厅；返回是否成功。"""
     hwnd, target, size = ui.game_window(title)
     ui.require_viewport(size)
-    clicker = ui.Clicker(target)
+    clicker = _make_clicker(target, foreground=foreground)
     start = time.time()
     closed = 0
     while time.time() - start < timeout:
@@ -467,7 +473,7 @@ def ensure_lobby(title=None, log=print, timeout=60.0):
     return False
 
 
-def recover_after_abort(title=None, log=print, timeout=20.0):
+def recover_after_abort(title=None, log=print, timeout=20.0, foreground=False):
     """中止/连续失败后尽力退回大厅；失败只记日志、不抛异常。
 
     彩排/试点被 ESC 或用户中断时，脚本可能停在某个子页面（甚至因点击链跑偏误进精英关卡）。
@@ -478,7 +484,7 @@ def recover_after_abort(title=None, log=print, timeout=20.0):
         if ui.match_state(hwnd, "lobby"):
             return True
         log("当前不在大厅，尝试自动退回大厅……")
-        if ensure_lobby(title, log=log, timeout=timeout):
+        if ensure_lobby(title, log=log, timeout=timeout, foreground=foreground):
             return True
         log("未能自动回到大厅：请手动切回大厅（主页）后再继续。")
         try:
@@ -513,7 +519,7 @@ def _save_state_shots(hwnd, state, directory, frames=2, interval=0.25, log=print
 def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_every=0,
              title=None, on_step=None, max_consecutive_failures=3, recover_on_abort=True,
              assume_lobby=False, shot_dir=None, shot_frames=2, shot_interval=0.25,
-             verify=True, verify_wait=1.8):
+             verify=True, verify_wait=1.8, foreground=False):
     """执行步骤；返回 (实际点击次数, 失败状态校验次数)。dry_run 只打印不点击。
 
     `max_consecutive_failures`：连续这么多步状态校验失败就中止（默认 3），避免点击链跑偏后
@@ -545,18 +551,22 @@ def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_eve
     def abort(message):
         log(message)
         if recover_on_abort:
-            recover_after_abort(title, log=log)
+            if foreground:
+                recover_after_abort(title, log=log, foreground=True)
+            else:
+                recover_after_abort(title, log=log)
         return executed, failures
 
     hwnd, target, size = ui.game_window(title)
     if not ui.wait_until_restored(hwnd, 600.0, log):
         log("窗口一直处于最小化状态，终止。")
         return 0, 1
-    size = win32.client_size(hwnd)
+    size = ui.viewport_size(hwnd)
     ui.require_viewport(size)
-    clicker = ui.Clicker(target)
-    log("窗口：%s（hwnd=%s，CEF 目标=%s，客户区 %dx%d）——后台点击，不抢前台"
-        % (win32.window_title(hwnd), hwnd, target, size[0], size[1]))
+    clicker = _make_clicker(target, foreground=foreground)
+    mode_note = "前台真鼠点击" if foreground else "后台点击，不抢前台"
+    log("窗口：%s（hwnd=%s，目标=%s，视口 %dx%d）——%s"
+        % (win32.window_title(hwnd), hwnd, target, size[0], size[1], mode_note))
     if not ui.require_state(hwnd, "lobby", timeout=3.0, log=log,
                             assume=assume_lobby, save_tag="not-lobby"):
         return 0, 1
@@ -650,6 +660,8 @@ def main(argv=None):
                         help="把每个界面截几帧存到这里（界面改版后批量重建指纹用）")
     parser.add_argument("--no-verify", action="store_true",
                         help="巡游拍照模式：不校验界面、按固定节奏点击（配合 --shot-dir 用）")
+    parser.add_argument("--foreground", action="store_true",
+                        help="改用前台真鼠点击（Ruffle/部分窗口后台 PostMessage 无响应时启用）")
     args = parser.parse_args(argv)
     if args.mode == "arena":
         if not args.field or not args.zone:
@@ -661,7 +673,8 @@ def main(argv=None):
              checkpoint_dir=args.checkpoint_dir,
              checkpoint_every=args.checkpoint_every,
              title=args.title, assume_lobby=args.assume_lobby,
-             shot_dir=args.shot_dir, verify=not args.no_verify)
+             shot_dir=args.shot_dir, verify=not args.no_verify,
+             foreground=args.foreground)
     return 0
 
 

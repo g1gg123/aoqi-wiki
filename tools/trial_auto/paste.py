@@ -296,6 +296,7 @@ def _restore_foreground(game_hwnd, previous_hwnd, log=None):
 
 def _foreground_ctrl_v(target_hwnd, field_xy, text, top_hwnd, log=None):
     """档 c：设剪贴板 → 切前台 → 前台点输入框 → SendInput Ctrl+V → 尽量还原。"""
+    from tools.arena_rank import ui as arena_ui
     from tools.arena_rank import win32
 
     game_hwnd = top_hwnd or target_hwnd
@@ -310,7 +311,8 @@ def _foreground_ctrl_v(target_hwnd, field_xy, text, top_hwnd, log=None):
                          "（避免把剪贴板内容粘到别的窗口）")
     try:
         try:
-            win32.click_client(game_hwnd, field_xy[0], field_xy[1])
+            cx, cy = arena_ui.game_to_client(game_hwnd, field_xy[0], field_xy[1])
+            win32.click_client(game_hwnd, cx, cy)
         except Exception as exc:  # noqa: BLE001 win32.Win32Error 等
             raise PasteError("前台点击输入框失败：%s" % exc)
         time.sleep(0.15)
