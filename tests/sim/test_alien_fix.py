@@ -303,17 +303,39 @@ def test_order_6855_alien_ultimate_carries_lowest_health_rule():
     assert alien["skills"]["normal"].get("target_rule") is None
 
 
-def test_order_6855_alien_ultimate_picks_three_lowest_current_health():
-    """异灵超杀按**当前生命值**升序取 3 位（不是生命上限；与 6862 正理的同类实现同口径）。"""
+def test_order_6855_alien_ultimate_puts_lowest_current_health_first():
+    """异灵超杀「生命值最少」：**首位 = 当前生命最低那位**（规则解），其余两位随机（不写死身份）。
+
+    本条的机制点是「首位按**当前生命**判定」，所以几何特意让三种口径分人：
+      * 当前生命最低 = 1:4（800）⇒ 首位必须是它；
+      * `pick_single`（对位）会取 1:2（slot 0，同横排最近）；
+      * **生命上限**最低 = 1:2（1100，当前生命 1000）⇒ 首位若按 max_hp 判就会取错，本条变红。
+    其余两位在新口径下是**剩余可攻击候选**里等概率无放回随机（2026-11-14 主人口径、实现说明 §8 第 6 行：
+    旧期望 `hp=[800,900,1000]` → 实测 `final=['1:4','1:3','1:5']` ⇒ `hp=[800,900,1200]`），
+    所以只断言「首位 + 集合边界 + 互不相同」，**不断言第 2/3 位的身份顺序**。
+
+    旧口径（逐位补选「生命值最少」）在这套几何下仍是 800/900/1000，由
+    `tests/sim/test_multi_target_random.py::test_sequential_fallback_reproduces_the_old_expected_values` ⑥ 锁住。
+    """
     owner = assembled(6855, REAL_TEXTS[6855], 0, 0, 1, tags=["秩序"], element="21")
-    foes = [make_unit(1, 2, 0, hp=1000, element="22"), make_unit(1, 3, 1, hp=900, element="22"),
-            make_unit(1, 4, 2, hp=800, element="22"), make_unit(1, 5, 3, hp=1200, element="22")]
+    foes = [make_unit(1, 2, 0, element="22", initial={"max_hp": 1100, "hp": 1000, "vigour": 0}),
+            make_unit(1, 3, 1, element="22", initial={"max_hp": 3000, "hp": 900, "vigour": 0}),
+            make_unit(1, 4, 2, element="22", initial={"max_hp": 2000, "hp": 800, "vigour": 0}),
+            make_unit(1, 5, 3, element="22", initial={"max_hp": 1200, "hp": 1200, "vigour": 0})]
     eng = engine([owner, make_unit(0, 2, 1, element="21")] + foes)
     alien = eng.units["0:1#异灵"]
     skill = eng.skill_for(alien, "ultimate")
     assert skill["target_rule"] == {"kind": "生命值最少"}
     picked = eng.pick_targets(alien, skill, 3)
-    assert [eng.units[uid].hp for uid in picked] == [800, 900, 1000]     # 1200 被跳过
+    candidates = [unit for unit in eng.units.values() if unit.team == 1 and unit.alive]
+    lowest_current = min(candidates, key=lambda u: (u.hp, u.slot, u.uid))
+    lowest_max = min(candidates, key=lambda u: (u.max_hp, u.slot, u.uid))
+    assert picked[0] == lowest_current.uid                          # 首位 = 当前生命最低（规则解）
+    assert picked[0] != lowest_max.uid                              # 不是按生命上限
+    assert picked[0] != "1:2"                                       # 也不是 pick_single 对位那位
+    assert len(picked) == 3 and len(set(picked)) == 3               # 三位、无放回不重复
+    assert set(picked) <= {unit.uid for unit in candidates}         # ⊆ 可攻击存活候选
+    assert set(picked[1:]) <= {unit.uid for unit in candidates} - {picked[0]}
 
 
 def test_order_6855_alien_ultimate_still_follows_concentration():

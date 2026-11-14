@@ -43,7 +43,7 @@ slot 2（横排 2、纵深 0）同在纵列 0。默认目标按 (横排距离, �
 import pytest
 
 from aoqi_sim.engine import Engine
-from aoqi_sim.rules.target import apply_focus, pick_with_status
+from aoqi_sim.rules.target import apply_focus, pick_single, pick_with_status
 from aoqi_sim.skills import parse_skill
 from aoqi_sim.status import Status
 from tests.sim.simbuild import make_input, make_unit
@@ -259,12 +259,31 @@ def test_wide_attack_extra_slot_does_not_grow_after_focus_merge():
     assert engine.current_target_count == 2
 
 
-def test_wide_attack_without_focus_is_unchanged():
-    """没有 [集中] 持有者时补选仍排除已选目标 ⇒ 与改动前逐位相同（A/B 的 B 面）。"""
-    engine = make_engine([make_unit(1, 2, 1, hp=BIG), make_unit(1, 3, 2, hp=BIG),
-                          make_unit(1, 4, 5, hp=BIG)])
+def test_wide_attack_without_focus_keeps_positions_distinct_and_first_on_pair():
+    """[广域打击] 补选仍按自然目标去重 ⇒ 目标位互不相同、首位 = 对位（**不锁身份顺序**）。
+
+    锁什么（三条都是语义，与抽样无关）：
+      ① 首位 = 对位（`pick_single`：攻击者 slot 6 是横排 0，敌阵只有 1:2 同横排 ⇒ 1:2）；
+      ② 一共 3 个目标位且**互不相同**——补选不会重复打已经选过的单位（F1 的补选去重仍生效）；
+      ③ 每位各 1 段（没有 [集中] 持有者 ⇒ 改写是恒等映射、不存在并段），`current_target_count` = 3。
+
+    依据：主人口径 2026-11-14（首位 = 对位、第 2..N 位在剩余可攻击候选里等概率无放回随机）；
+    实现说明 §8 第 1 行（旧期望 `1:2,1:3,1:4` → 实测 `1:2,1:4,1:3`）。
+    旧期望把第 2/3 位的身份顺序写死；新口径下这两位是随机抽的（seed 0 恰好抽到 1:4、补选拿 1:3），
+    所以本测试只断言「首位 + 集合 + 段数」，**不断言尾部身份顺序**。
+    """
+    enemies = [make_unit(1, 2, 1, hp=BIG), make_unit(1, 3, 2, hp=BIG),
+               make_unit(1, 4, 5, hp=BIG)]
+    engine = make_engine(enemies)
     add_wide(engine, 1)
-    assert attack(engine, SKILL2) == [("1:2", 1), ("1:3", 1), ("1:4", 1)]
+    hits = attack(engine, SKILL2)
+    targets = [uid for uid, _segment in hits]
+    assert len(hits) == 3
+    assert all(segment == 1 for _uid, segment in hits)        # 每位各 1 段（无并段）
+    assert len(set(targets)) == 3                             # 互不相同：补选按自然目标去重
+    assert set(targets) == {"1:2", "1:3", "1:4"}               # 三位敌人都被打到
+    assert targets[0] == pick_single(engine.units[ATTACKER].slot,
+                                     [("1:2", 1), ("1:3", 2), ("1:4", 5)])   # 首位 = 对位
     assert engine.current_target_count == 3
 
 
@@ -333,9 +352,15 @@ def test_wide_attack_supplement_still_rewrites_to_focus_holder():
 def test_exclude_dedups_natural_targets_but_does_not_prune_focus_pool():
     """N1 的两种用途确实拆开了（直接 API 锁）：`exclude` 只去重自然目标，不参与构造 [集中] 改写池。
 
-    同一块 4 人敌阵、持有者 1:2 持[集中·全体]：`exclude=('1:2',)` 时第一阶段的自然目标仍是
-    `['1:5', '1:3']`（跳过被 exclude 的持有者、彼此不同），第二阶段两位都改写到持有者。
-    旧口径：`enemies` 按 `exclude` 过滤 ⇒ 改写池里没有持有者 ⇒ 恒等映射 ⇒ `['1:5', '1:3']`。
+    同一块 4 人敌阵、持有者 1:2 持[集中·全体]、`exclude=('1:2',)`：
+      * **第一阶段（自然目标）仍按 `exclude` 去重**：被排除的持有者不进自然目标 ⇒ 首位 = 对位
+        （`pick_single` 跳过 1:2 后取同横排的 1:5，它是唯一与攻击者 slot 6 同横排的候选）；
+        第二位是随机尾抽的，身份随 seed 变（seed 0 是 1:4、seed 1–3 是 1:3）⇒ **只断言集合边界**。
+      * **第二阶段（[集中] 改写）不看 `exclude`**：两位都改写到持有者 ⇒ `final == ['1:2','1:2']`。
+        这是本条的**机制点**，必须写死：旧口径（改写池按 `exclude` 过滤）会得到 `['1:5','1:3']`。
+
+    依据：主人口径 2026-11-14 的尾部随机（第 2 位不写死身份）；第十四轮 N1（2026-11-08）的
+    两种用途拆分；实现说明 §8 第 2 行（旧期望 `natural=['1:5','1:3']` → 实测 seed 0 `['1:5','1:4']`）。
     """
     engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
                           make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
@@ -343,8 +368,11 @@ def test_exclude_dedups_natural_targets_but_does_not_prune_focus_pool():
     natural = []
     final = engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 2,
                                 exclude=("1:2",), natural_out=natural)
-    assert natural == ["1:5", "1:3"]           # 自然目标挑选仍按 exclude 去重
-    assert final == ["1:2", "1:2"]             # [集中] 改写池不看 exclude
+    assert natural[0] == "1:5"                 # 首位 = 对位（跳过被 exclude 的持有者）
+    assert len(natural) == 2 and len(set(natural)) == 2       # 两位不同（补选仍按 exclude 去重）
+    assert set(natural) <= {"1:3", "1:4", "1:5"}               # 候选池 = 全部 − exclude
+    assert natural[1] in ("1:3", "1:4")                        # 第 2 位随机：身份不写死
+    assert final == ["1:2", "1:2"]             # [集中] 改写池不看 exclude（机制点）
 
 
 def test_wide_attack_adjacent_slot_rewrites_to_holder_when_not_a_natural_target():
@@ -421,14 +449,23 @@ def test_natural_out_is_empty_on_every_branch_that_does_not_rewrite(case_id, lab
 
 
 def test_natural_out_is_filled_by_the_general_two_phase_branch():
-    """R6① 的另一半：通用两阶段（`count >= 2` + 走得到改写）**才**回填自然目标。"""
+    """R6① 的另一半：通用两阶段（`count >= 2` + 走得到改写）**才**回填自然目标。
+
+    锁什么：`natural_out` 回填的是**[集中] 改写前**的自然目标，且首个自然是「对位」那位
+    （攻击者 slot 6 是横排 0 ⇒ 1:2）；第二位随机（seed 0 是 1:4、seed 1–3 是 1:3）⇒ 只断言集合边界；
+    改写后两位都并到持有者 ⇒ `final == ['1:2','1:2']`。
+    依据：主人口径 2026-11-14；实现说明 §8 第 3 行（旧期望 `natural=['1:2','1:5']` → 实测 `['1:2','1:4']`）。
+    """
     engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
                           make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
     add(engine, "1:2", "集中·全体")
     natural = []
     final = engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 2, natural_out=natural)
-    assert natural == ["1:2", "1:5"]           # 改写前的自然目标（互不相同）
-    assert final == ["1:2", "1:2"]             # 改写后并到持有者
+    assert natural[0] == "1:2"                 # 改写前首位 = 对位
+    assert len(natural) == 2 and len(set(natural)) == 2     # 两位不同的自然目标
+    assert set(natural) <= {"1:2", "1:3", "1:4", "1:5"}
+    assert natural[1] in ("1:3", "1:4")        # 第 2 位随机：身份不写死
+    assert final == ["1:2", "1:2"]             # 改写后并到持有者（机制点）
 
 
 def test_explicit_targets_skip_target_selection_so_natural_out_stays_empty(monkeypatch):
@@ -494,12 +531,15 @@ def test_focus_merge_with_wide_attack_and_split_total_keeps_the_total(count, wid
 # `exclude` 过滤），但**一条真机样本都没有** ⇒ 只把现状锁住，标「待试用」，不当已定口径。
 
 def test_wide_attack_supplement_vertical_scope_rewrites_to_holder():
-    """R5（t6）：`[集中·纵向]` 的**补选格**——补选里的目标位也按纵列改写到持有者（位数不变、身份变）。
+    """R5（t6）：`[集中·纵向]` 的**补选格**——补选里的目标位也按纵列改写到持有者（段数不变、身份变）。
 
     站位：攻击者 slot 6（横排 0）；1:2(slot 0，持[集中·纵向])、1:3(slot 1)、1:4(slot 2)、1:5(slot 3)。
-    1:2/1:3/1:4 同纵列 0、1:5 在纵列 1。count 2 的自然目标 = 1:2、1:5（1:2 是持有者本人 ⇒ 恒等，
-    1:5 不同纵列 ⇒ 不改写）；[广域打击·2] 的补选自然目标是 1:3、1:4，两位都在纵列 0 ⇒ 都写到 1:2
-    ⇒ `[1:2,1:5,1:2,1:2]`。旧口径（改写池按 `exclude` 过滤、持有者被剔出）是 `[1:2,1:5,1:3,1:4]`。
+    1:2/1:3/1:4 同纵列 0、1:5 在纵列 1。count 2 的自然目标 = 1:2（持有者本人）+ 随机尾（1:3/1:4 之一，
+    两者都在纵列 0 ⇒ 都被写到 1:2）；[广域打击·2] 的补选再拿另外两位自然目标，同样都在纵列 0 ⇒ 也写到 1:2。
+    ⇒ **4 段、其中持有者 1:2 占 3 段、纵列 1 的 1:5 恰好 1 段**（seed 0–3 稳定，见实现说明 §8 第 4 行）。
+
+    锁什么（语义，不锁随机尾的身份）：段数 = 4、持有者段号连续 = [1,2,3]、1:5 恰好出现 1 次、
+    `current_target_count` = 4。旧口径（改写池按 `exclude` 过滤、持有者被剔出）会是 1:3/1:4 各 1 段。
 
     **无真机样本、待试用**：r9-zx 虽是纵向，但它对本改动不敏感（补选 `natural=[]` 就早退）；
     本条只把现状锁住，不当已定口径。
@@ -508,17 +548,28 @@ def test_wide_attack_supplement_vertical_scope_rewrites_to_holder():
                           make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
     add(engine, "1:2", "集中·纵向")
     add_wide(engine, 2)
-    assert attack(engine, SKILL2) == [("1:2", 1), ("1:5", 1), ("1:2", 2), ("1:2", 3)]
+    hits = attack(engine, SKILL2)
+    targets = [uid for uid, _segment in hits]
+    assert len(hits) == 4 and len(targets) == 4
+    assert targets.count("1:2") == 3                     # 持有者吃 3 段（并段 = 目标位数）
+    assert targets.count("1:5") == 1                     # 纵列 1 的那位照打 1 段
+    assert set(targets) == {"1:2", "1:5"}                 # 不出现 1:3/1:4（都被改写到持有者）
+    assert [segment for uid, segment in hits if uid == "1:2"] == [1, 2, 3]   # 段号连续
     assert engine.current_target_count == 4
 
 
 def test_exclude_dedups_natural_targets_but_does_not_prune_horizontal_focus_pool():
     """R5（t6）：`[集中·横向]` 的**直接 API 格**——`exclude` 只去重自然目标，不参与构造改写池。
 
-    同一块 4 人敌阵、1:2(slot 0) 持[集中·横向]：`exclude=('1:2',)` 时第一阶段的自然目标是
-    `['1:5','1:3']`（跳过被 exclude 的持有者、彼此不同）；第二阶段 1:3 与 1:2 不同横排（1 ≠ 0）
-    ⇒ 原样保留，1:5 与 1:2 同横排（0 == 0）⇒ 改写到持有者 ⇒ 最终 `['1:2','1:3']`。
-    旧口径（改写池按 `exclude` 过滤）⇒ 池里没有持有者 ⇒ 恒等映射 ⇒ `['1:5','1:3']`。
+    同一块 4 人敌阵、1:2(slot 0) 持[集中·横向]（横排 0）、攻击者在 slot 6（横排 0）、`exclude=('1:2',)`：
+      * 第一阶段：首位 = 对位（跳过被 exclude 的持有者 ⇒ 同横排的 1:5）；第二位随机（seed 0 是 1:4、
+        seed 1–3 是 1:3）⇒ **只断言集合边界**，不锁身份顺序。
+      * 第二阶段：1:5 与持有者同横排（0 == 0）⇒ 改写到 1:2；1:3(slot 1，横排 1) / 1:4(slot 2，横排 2)
+        都不同横排 ⇒ 原样保留 ⇒ `final == ['1:2', <随机尾那一位>]`。
+    旧口径（改写池按 `exclude` 过滤）⇒ 池里没有持有者 ⇒ 恒等映射 ⇒ 首位仍是 1:5（不会被改写）。
+
+    依据：主人口径 2026-11-14（尾部随机、首位对位）；第十四轮 N1；实现说明 §8 第 5 行
+    （旧期望 `natural=['1:5','1:3'] / final=['1:2','1:3']` → 实测 seed 0 `['1:5','1:4'] / ['1:2','1:4']`）。
 
     **无真机样本、待试用**：语料里没有「[集中·横向] + 补选」的样本，本条只锁现状。
     """
@@ -528,8 +579,13 @@ def test_exclude_dedups_natural_targets_but_does_not_prune_horizontal_focus_pool
     natural = []
     final = engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 2,
                                 exclude=("1:2",), natural_out=natural)
-    assert natural == ["1:5", "1:3"]           # 自然目标挑选仍按 exclude 去重
-    assert final == ["1:2", "1:3"]             # 改写池不再被 exclude 过滤（横向只改同横排那一位）
+    assert natural[0] == "1:5"                 # 首位 = 对位（同横排、跳过被 exclude 的持有者）
+    assert len(natural) == 2 and len(set(natural)) == 2
+    assert natural[1] in ("1:3", "1:4")        # 第 2 位随机：身份不写死
+    assert len(final) == 2
+    assert final[0] == "1:2"                   # 同横排那一位被改写到持有者（机制点）
+    assert final[1] == natural[1]              # 不同横排的那位照打（不改写）
+    assert set(final) <= {"1:2", "1:3", "1:4"}
 
 
 def test_wide_attack_supplement_still_rewrites_when_jieshen_guard_is_in_the_cell():
