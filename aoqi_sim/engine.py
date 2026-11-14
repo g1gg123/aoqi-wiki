@@ -29,7 +29,8 @@ from .rules.choice import choose_skill, vigour_after
 from .rules.hit import hit_damage
 from .rules.judge import Judge
 from .rules.order import TurnQueue, first_side, queue_members
-from .rules.target import (apply_focus, depth_of, pick_by_rule, pick_single, pick_with_status)
+from .rules.target import (apply_focus, depth_of, pick_by_rule, pick_rest_random, pick_single,
+                           pick_with_status)
 from .status import (CLEAR_ON_ROUND, PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, WIDE_ATTACK_STATUS, Status,
                      StatusBook, is_no_action_status)
 
@@ -1143,6 +1144,58 @@ class Engine(object):
             return True
         return False
 
+    def _natural_targets(self, u, skill, count, exclude, allow_hidden_fallback, report=True):
+        """多目标技能的**自然目标**（[集中] 改写前）：首位按现行规则解出，第 2..N 位按规则项
+        `multi_target_tail` 选（2026-11-14 第二十三轮）。
+
+        **首位（对位）**：仍是 `pick_target(..., ignore_focus=True)` 的结果——默认单体规则
+        `rules/target.pick_single`，技能自带 `target_rule`（`生命值最少`/`战力最高`/…）时是那条规则解。
+        这是**主人口径**（2026-11-14），不是机制定案：离线复核里 `pick_single` 在 220 条多目标记录上
+        首位命中 217/220（98.6%，排除异灵后 218/220），只说明「与现行实现一致」，不说明「官方机制如此」。
+
+        **第 2..N 位**：`multi_target_tail="random"`（默认）时在「剩余可攻击候选」里等概率、无放回随机抽
+        （`rules/target.pick_rest_random`，候选 = 全部可攻击存活敌方 − 已选位，异灵由调用方的
+        `self._attackable` 过滤）；`"sequential"` 时退回旧逐位补选（同规则继续选下一位，与 HEAD 逐位相同）。
+        **第 2..N 位一律不可判**：语料没有「同几何重复 ≥6 次」样本，既证明不了等概率、也证明不了任何
+        确定性规则 ⇒ 这里只是按主人口径建模，不写成「已由战报定案」。
+
+        随机源只用 `self.judge.rng`（与暴击/格挡/闪避同一个 `random.Random`，不新开实例）；代价是
+        **多目标技能会挪动之后暴击/格挡/闪避的随机序列**，这是本轮接受的预期代价（门禁/重放
+        `auto_targeting=False`、显式传 `targets`，根本不进这里 ⇒ 门禁零差异）。
+        """
+        # `count <= 1` 的调用在本文件里**已被上游 `pick_targets` 的 `count <= 1` 门分流到旧逐位路径**，
+        # 下面两个早退只为把本函数写成独立的纯编排：`count <= 0` 与 HEAD 的 `range(0)` 空循环等价（返回 []），
+        # `count == 1` 与 HEAD 的单次循环等价。
+        if count <= 0:
+            return []
+        excluded = tuple(exclude or ())
+        first = self.pick_target(u, skill, report=report, exclude=excluded,
+                                 allow_hidden_fallback=allow_hidden_fallback,
+                                 ignore_focus=True)
+        if first is None:
+            return []
+        if count <= 1:
+            return [first]
+        if self.rules.get("multi_target_tail", "random") == "sequential":
+            natural = [first]
+            for index in range(1, count):
+                target = self.pick_target(u, skill, report=False,
+                                          exclude=excluded + tuple(natural),
+                                          allow_hidden_fallback=allow_hidden_fallback,
+                                          ignore_focus=True)
+                if target is None:
+                    break
+                natural.append(target)
+            return natural
+        enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
+                   if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
+        # [隐身] 池与多目标分支同源（全部可攻击存活敌方）：开选前还有可见单位时后续位不许退回选隐身
+        hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
+        rest = pick_rest_random(enemies, hidden, self.judge.rng, count - 1,
+                                exclude=excluded + (first,),
+                                allow_hidden_fallback=allow_hidden_fallback)
+        return [first] + rest
+
     def pick_targets(self, u, skill, count, report=True, exclude=(), natural_out=None):
         """按单体技能原有选目标规则逐个补选不同的存活敌方。
 
@@ -1165,6 +1218,19 @@ class Engine(object):
         `count <= 1` 旧逐位路径（`exclude` 里含持有者时那一位仍会避开持有者），N1 的候选池解耦
         在这一格**不生效**。这是与 HEAD 同形的既有口径（不是回归、语料 0 命中），只登记、不补锁。
         """
+        # **多目标时第 2..N 位按规则项 `multi_target_tail` 选**（2026-11-14 第二十三轮，主人口径）：
+        # 默认 `random` 在位阶 ≥2 且**无技能自带规则**的通用分支用「剩余可攻击候选里等概率、无放回随机抽」；
+        # `sequential` 退回旧逐位补选（与 HEAD 逐位相同，一键回退）。
+        #
+        # 下面这些分支**保持原集合逻辑、不做随机补选**（本轮明确不改，理由逐条）：
+        #   * `各横排首位`：集合由规则定义（每横排各取最靠前的一位），随机换人会破坏「横排首位」本身；
+        #   * `纵列`/`横排`：范围由规则定义（同一纵列/横排的前 count 位），集合换了就不叫「1纵列/1横排」；
+        #   * `目标及相邻`：范围由规则定义（只从目标上下左右相邻格取），相邻格之外的单位不许进来；
+        #   * `目标与敌阵最后`：第二位由规则定义（敌阵最后 1 位），不是自由位；
+        #   * `[广域打击]` 补选：补选的排除集按自然目标去重（F1 口径）已定，补选位仍走本函数的通用分支
+        #     （`extra_count >= 2` 时：首位=自然目标的规则解、其余位随机；`extra_count == 1` 仍走旧路径）；
+        #   * `repeat`：每轮各自重算，不缓存上一轮的目标（`_execute` 的 rounds 循环每轮再调一次本函数）。
+        # 这些分支保留的原逐位路径由 `sequential` 与既有测试锁对照，见实现说明 §「保持原集合逻辑的分支」。
         rule = skill.get("target_rule") or {}
         allow_hidden_fallback = all(
             self.statuses.has(enemy.uid, "隐身") for enemy in self.units.values()
@@ -1295,15 +1361,7 @@ class Engine(object):
                     break
                 picked.append(target)
             return picked
-        natural = []
-        for index in range(count):
-            target = self.pick_target(u, skill, report=report and index == 0,
-                                      exclude=tuple(exclude) + tuple(natural),
-                                      allow_hidden_fallback=allow_hidden_fallback,
-                                      ignore_focus=True)
-            if target is None:
-                break
-            natural.append(target)
+        natural = self._natural_targets(u, skill, count, exclude, allow_hidden_fallback, report=report)
         if natural_out is not None:              # 供 [广域打击] 补选按自然目标去重（第十三轮 F1）
             natural_out.extend(natural)
         if not natural:

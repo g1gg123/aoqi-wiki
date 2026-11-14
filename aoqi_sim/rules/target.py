@@ -129,6 +129,34 @@ def apply_focus(slot, enemies, focus, hidden, base_uid, allow_hidden_fallback=Tr
     return _redirect(slot, candidates, scopes, base_uid)
 
 
+def pick_rest_random(enemies, hidden, rng, count, exclude=(), allow_hidden_fallback=True):
+    """多目标技能的**第 2..N 位**：在「剩余可攻击候选」里等概率、无放回随机抽（2026-11-14 第二十三轮）。
+
+    首位目标由调用方按已有规则解出（默认单体规则 / 技能 target_rule / 解神早退），这里只负责其余位。
+
+    * `enemies`：[(uid, slot)]，只含**可被攻击的存活敌方**（调用方已按 `Engine._attackable` 剔除异灵）；
+    * `hidden`：[隐身] uids；`rng`：随机源由调用方传入——引擎传 `self.judge.rng`（与暴击/格挡/闪避
+      共用同一个 `random.Random`），本模块**不自己开 random 实例**，也不 import engine；
+    * `exclude`：已经选走的单位 = 首位目标 + 调用方的排除集（[广域打击] 补选传的是自然目标，F1 口径）。
+
+    口径四步（`RULE_STATUS`「多目标第2..N位选目标」）：
+    ① 候选 = 全部可攻击存活敌方 − `exclude`；
+    ② [隐身] 沿用多目标分支既有口径（`_visible_or_all`）：开选前还有可见单位时不退回选隐身，
+       开选前全员隐身才允许从全部候选里抽；
+    ③ 候选**先按 (slot, uid) 排序**再 `rng.sample`（与 `plugins._random_pick` 同一口径，同 seed 可复现）；
+    ④ 抽中的位再按 (slot, uid) 排回，同一个组合的位序稳定（不随抽样过程抖动）。
+
+    返回 uid 列表；候选为空（或 `count <= 0`）返回 `[]`，此时**不消耗随机数**。
+    """
+    taken = set(exclude or ())
+    pool = sorted((enemy for enemy in enemies if enemy[0] not in taken), key=lambda e: (e[1], e[0]))
+    pool = _visible_or_all(pool, hidden or set(), allow_hidden_fallback)
+    if count <= 0 or not pool:
+        return []
+    picked = rng.sample(pool, min(count, len(pool)))
+    return [uid for uid, _slot in sorted(picked, key=lambda e: (e[1], e[0]))]
+
+
 def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained, health=None, marked=None,
                  no_action=None, report_unsupported=None, allow_hidden_fallback=True):
     """按技能目标规则选一个敌方单位；所有规则均待验证。
