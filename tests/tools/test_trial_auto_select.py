@@ -651,3 +651,151 @@ def test_decode_formation_element_skill_targeting_summonee_slot():
     assert decoded["transforms"][0]["caster_base"] == 5201
     assert decoded["transforms"][0]["target_slot"] == 4
     assert decoded["transforms"][0]["target_base"] == 6521
+
+
+class _MultiCasterUi(_FakeAutoSelectUi):
+    """记录 spLeading 真实当前激活宿主（支持粘滞记住上次选中、滚动不改变选中、重画高亮边框）。"""
+
+    def __init__(self, leaders, persist_selection: bool = False):
+        super().__init__()
+        self.leaders = list(leaders)
+        self.persist_selection = persist_selection
+        self.active_leader_idx = 0
+        self.element_actions = []
+        self.illusion_actions = []
+
+    def click(self, xy):
+        self.clicks.append((self.state, xy))
+        if self.state == "lineup":
+            if self._hit(xy, as_mod.SIDEBAR_COORDS[ms_mod.ITEM_ELEMENT]):
+                self.state = "transform"
+                self.leading_offset = 0
+                if not self.persist_selection:
+                    self.active_leader_idx = 0
+                return
+            if self._hit(xy, as_mod.SIDEBAR_COORDS[ms_mod.ITEM_ILLUSION]):
+                self.state = "self_transform"
+                self.leading_offset = 0
+                if not self.persist_selection:
+                    self.active_leader_idx = 0
+                return
+
+        if self._hit(xy, as_mod.MODAL_CLOSE):
+            self.state = "lineup"
+            return
+
+        if self.state in ("transform", "self_transform"):
+            for i, pt in enumerate(as_mod.LEADING_CLICK_POINTS):
+                if self._hit(xy, pt) and self.leading_offset + i < len(self.leaders):
+                    self.active_leader_idx = self.leading_offset + i
+                    return
+
+        if self.state == "transform":
+            # 7087 在 (510, 260) -> (540, 290)；6986 在 (420, 180) -> (450, 210)
+            for center, tgt_race in (((540, 290), 7087), ((450, 210), 6986)):
+                if self._hit(xy, center):
+                    self.element_actions.append((self.leaders[self.active_leader_idx], tgt_race))
+                    self.state = "lineup"
+                    return
+        elif self.state == "self_transform":
+            for i, pt in enumerate(as_mod.SELF_ATTR_CLICKS):
+                if self._hit(xy, pt):
+                    self.illusion_actions.append((self.leaders[self.active_leader_idx], i))
+                    self.state = "lineup"
+                    return
+
+    def capture(self) -> np.ndarray:
+        frame = super().capture()
+        if self.state in ("transform", "self_transform"):
+            vis_slot = self.active_leader_idx - self.leading_offset
+            if 0 <= vis_slot < len(as_mod.LEADING_ICON_BOXES):
+                x, y, w, h = as_mod.LEADING_ICON_BOXES[vis_slot]
+                cv2.rectangle(frame, (max(0, x - 3), max(0, y - 3)), (x + w + 3, y + h + 3), (255, 230, 80), 3)
+        return frame
+
+
+def _multi_caster_catalog() -> pa_mod.PetAvatarCatalog:
+    cat = _synthetic_catalog()
+    pets = dict(cat.dictionary)
+    pets["6984"] = {**pets["6984"], "transformSkillNo": 506984}
+    pets["7237"] = {**pets["7237"], "transformSkillNo": 507237}
+    ts = dict(cat.transform_skills)
+    ts[506984] = {"id": 506984, "name": "元能技2", "desc": "", "type": 0, "effects": ["ARR_RACE_TYPE:26:ALL:"], "attributes": []}
+    ts[507237] = {"id": 507237, "name": "幻元技2", "desc": "", "type": 2, "effects": ["21,23"], "attributes": [21, 23]}
+    return pa_mod.PetAvatarCatalog(
+        pets=pets, manifest=None, icon_root=ASSETS_ROOT, attr_dir=ATTR_DIR, transform_skills=ts,
+    )
+
+
+def test_multi_element_casters_disambiguate_and_click_scrolled_or_zero_slot():
+    cat = _multi_caster_catalog()
+    spec = as_mod.parse_auto_select("left")["left"]
+
+    # Case A：两个元能师同时在场，仅第 2 个施法，且先配后排 [6984] 再配首位 [5201]（粘滞选框仍应切回 idx=0）
+    code_dual = _code(
+        pets=[{"p": 0, "r": 5201}, {"p": 1, "r": 6984}, {"p": 2, "r": 7078}, {"p": 3, "r": 6986}],
+        sc={"ts": {"s": [{"i": 506984, "s": [{"p": 2, "i": 0}]}, {"i": 502737, "s": [{"p": 3, "i": 0}]}]}},
+    )
+    ui_sticky = _MultiCasterUi(leaders=[5201, 6984, 7078], persist_selection=True)
+    counts = as_mod.apply_auto_select(ui_sticky, "left", spec, code=code_dual, catalog=cat)
+    assert counts["元能技"] == 2
+    assert ui_sticky.element_actions == [(6984, 7087), (5201, 6986)]
+
+    # Case B：目标元能师在 spLeading 第 5 格，向下滚动到可见第 0 格时仍必须点击（滚动不改变原激活项 7078）
+    code_scroll = _code(
+        pets=[{"p": 0, "r": 6984}, {"p": 1, "r": 7078}, {"p": 2, "r": 7237}, {"p": 3, "r": 6521}, {"p": 4, "r": 7319}],
+        sc={"ts": {"s": [{"i": 506984, "s": [{"p": 1, "i": 0}]}]}},
+    )
+    ui_scroll = _MultiCasterUi(leaders=[7078, 7237, 6521, 7319, 6984], persist_selection=True)
+    as_mod.apply_auto_select(ui_scroll, "left", spec, code=code_scroll, catalog=cat)
+    assert ui_scroll.scrolls
+    assert ui_scroll.element_actions == [(6984, 7087)]
+
+
+def test_multi_illusion_casters_select_distinct_casters_and_attributes():
+    cat = _multi_caster_catalog()
+    spec = as_mod.parse_auto_select("left")["left"]
+    code = _code(
+        pets=[{"p": 0, "r": 7319}, {"p": 1, "r": 7237}],
+        sc={"ts": {"s": [{"i": 507237, "s": [{"p": 1, "i": 1}]}, {"i": 502900, "s": [{"p": 0, "i": 0}]}]}},
+    )
+    ui = _MultiCasterUi(leaders=[7319, 7237], persist_selection=True)
+    counts = as_mod.apply_auto_select(ui, "left", spec, code=code, catalog=cat)
+    assert counts["幻元技"] == 2
+    # 7237 位于 slot 1 -> 属性23=神火(idx=2)；7319 位于 slot 0 -> 属性21=神草(idx=0)
+    assert ui.illusion_actions == [(7237, 2), (7319, 0)]
+
+
+def test_contract_summonee_and_attach_unit_resolve_element_and_illusion_casters():
+    cat = _synthetic_catalog()
+    # 主精灵 5201(502737) 与召唤契约兽皮肤 6986(本体6984，技能号 506984 按 500000+6984 推算) 同时施放元能技，
+    # 另有神使附属精灵(ar=2) 7335(本体7319，技能 502900) 施放幻元技
+    code = _code(
+        pets=[
+            {"p": 0, "r": 5201},
+            {"p": 1, "r": 7078, "ar": 1, "a": {"p": 4, "r": 6986}},
+            {"p": 2, "r": 6521, "ar": 2, "a": {"p": 2, "r": 7335}},
+        ],
+        sc={
+            "ts": {
+                "s": [
+                    {"i": 502737, "s": [{"p": 4, "i": 0}]},
+                    {"i": 506984, "s": [{"p": 1, "i": 0}]},
+                    {"i": 502900, "s": [{"p": 2, "i": 1}]},
+                ]
+            }
+        },
+    )
+    decoded = cat.decode_formation_auto_targets(code)
+    assert [t["caster_base"] for t in decoded["transforms"]] == [5201, 6984]
+    assert decoded["transforms"][1]["caster_slot"] == 4
+    assert decoded["self_transforms"][0]["caster_base"] == 7319
+    assert sorted(decoded["formation_bases"]) == [5201, 6521, 6984, 7078, 7319]
+
+
+def test_shorthand_without_caster_rejects_when_multiple_hosts_present():
+    cat = _synthetic_catalog()
+    spec = as_mod.parse_auto_select({"right": {"元能技": "夏因"}})["right"]
+    ui = _MultiCasterUi(leaders=[5201, 6984])
+    with pytest.raises(as_mod.AutoSelectError, match="多名宿主"):
+        as_mod.apply_auto_select(ui, "right", spec, code=_code([{"p": 0, "r": 5201}, {"p": 1, "r": 6984}, {"p": 2, "r": 7078}]), catalog=cat)

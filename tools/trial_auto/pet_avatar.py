@@ -493,6 +493,7 @@ class PetAvatarCatalog:
         ps = decoded.get("ps") if isinstance(decoded.get("ps"), list) else []
         units_by_slot: Dict[int, int] = {}
         board_targets_by_slot: Dict[int, int] = {}
+        linked_units: List[Tuple[int, int]] = []
         summons: List[Dict[str, Any]] = []
 
         for entry in ps:
@@ -500,26 +501,34 @@ class PetAvatarCatalog:
                 continue
             slot = entry.get("p")
             race = entry.get("r")
-            if not isinstance(slot, int) or not isinstance(race, int):
+            if not isinstance(slot, int) or isinstance(slot, bool) or not isinstance(race, int):
                 continue
             units_by_slot[slot] = race
             board_targets_by_slot[slot] = race
             link = entry.get("a")
-            if isinstance(link, dict) and isinstance(link.get("r"), int) and entry.get("ar") != GAME_LINK_CARRY:
-                link_slot = link.get("p")
+            if isinstance(link, dict) and isinstance(link.get("r"), int):
+                raw_link_slot = link.get("p")
                 link_race = int(link["r"])
-                if isinstance(link_slot, int) and not isinstance(link_slot, bool):
+                link_slot = (
+                    int(raw_link_slot)
+                    if isinstance(raw_link_slot, int) and not isinstance(raw_link_slot, bool)
+                    else slot
+                )
+                linked_units.append((link_slot, link_race))
+                if entry.get("ar") != GAME_LINK_CARRY:
                     board_targets_by_slot.setdefault(link_slot, link_race)
-                summons.append({
-                    "owner_slot": slot,
-                    "owner_race": race,
-                    "owner_base": self.base_race_of(race),
-                    "owner_name": self.name_of(race),
-                    "summonee_race": link_race,
-                    "summonee_base": self.base_race_of(link_race),
-                    "summonee_name": self.name_of(link_race),
-                })
+                    summons.append({
+                        "owner_slot": slot,
+                        "owner_race": race,
+                        "owner_base": self.base_race_of(race),
+                        "owner_name": self.name_of(race),
+                        "summonee_race": link_race,
+                        "summonee_base": self.base_race_of(link_race),
+                        "summonee_name": self.name_of(link_race),
+                    })
 
+        # 主精灵 + 契约兽/合体附属精灵统一纳入施法宿主索引，避免契约兽/附属位释放元能技/幻元技时漏检
+        all_units: List[Tuple[int, int]] = sorted(units_by_slot.items()) + linked_units
         src = self._transform_src()
         self_ids = self_element_skill_ids(src) if self.transform_skills else set()
         sc = decoded.get("sc") if isinstance(decoded.get("sc"), dict) else {}
@@ -529,12 +538,25 @@ class PetAvatarCatalog:
         transforms: List[Dict[str, Any]] = []
         self_transforms: List[Dict[str, Any]] = []
 
-        # 按 slot 建元素技持有者反查表（同一阵营最多一名主精灵持同一元素技）
         holder_by_skill: Dict[int, Tuple[int, int]] = {}
-        for slot, race in sorted(units_by_slot.items()):
+        self_holder_by_skill: Dict[int, Tuple[int, int]] = {}
+        for slot, race in all_units:
             skill = element_skill_of(src, race)
             if isinstance(skill, dict) and isinstance(skill.get("id"), int):
                 holder_by_skill.setdefault(skill["id"], (slot, race))
+            self_skill = self_element_skill_of(src, race)
+            if isinstance(self_skill, dict) and isinstance(self_skill.get("id"), int):
+                self_holder_by_skill.setdefault(self_skill["id"], (slot, race))
+
+        def _find_unit_by_base(inferred_base: int, preferred_slot: Optional[int] = None) -> Optional[Tuple[int, int]]:
+            if preferred_slot is not None:
+                for s, r in all_units:
+                    if s == preferred_slot and (r == inferred_base or self.base_race_of(r) == inferred_base):
+                        return (s, r)
+            for s, r in all_units:
+                if r == inferred_base or self.base_race_of(r) == inferred_base:
+                    return (s, r)
+            return None
 
         for entry in specs:
             if not isinstance(entry, dict):
@@ -549,16 +571,21 @@ class PetAvatarCatalog:
                 continue
 
             if skill_id in self_ids:
-                caster_race = board_targets_by_slot.get(target_or_caster_slot)
-                if caster_race is None:
+                caster_pair = self_holder_by_skill.get(skill_id)
+                if caster_pair is None and skill_id > 500000:
+                    caster_pair = _find_unit_by_base(skill_id - 500000, preferred_slot=target_or_caster_slot)
+                if caster_pair is None and target_or_caster_slot in board_targets_by_slot:
+                    caster_pair = (target_or_caster_slot, board_targets_by_slot[target_or_caster_slot])
+                if caster_pair is None:
                     continue
+                caster_slot, caster_race = caster_pair
                 attr_index = first.get("i")
                 if not isinstance(attr_index, int):
                     continue
                 attr_id = self_element_attribute(src, skill_id, attr_index)
                 attr_name = ATTRIBUTE_NAMES.get(attr_id) if isinstance(attr_id, int) else None
                 self_transforms.append({
-                    "caster_slot": target_or_caster_slot,
+                    "caster_slot": caster_slot,
                     "caster_race": caster_race,
                     "caster_base": self.base_race_of(caster_race),
                     "caster_name": self.name_of(caster_race),
@@ -574,21 +601,17 @@ class PetAvatarCatalog:
                 caster_pair = holder_by_skill.get(skill_id)
                 if caster_pair is None and skill_id > 500000:
                     # 离线图鉴/技能表滞后于最新精灵时，官方转换技号规律为 500000 + 本体 raceId
-                    inferred_base = skill_id - 500000
-                    for s, r in sorted(units_by_slot.items()):
-                        if r == inferred_base or self.base_race_of(r) == inferred_base:
-                            caster_pair = (s, r)
-                            break
+                    caster_pair = _find_unit_by_base(skill_id - 500000)
                 if caster_pair is None:
-                    # 离线目录缺技能表时，用阵上唯一带任意元素技的主精灵兜底
+                    # 离线目录缺技能表时，仅在阵上唯一带任意元素技时兜底，防止多宿主任意猜错
                     all_holders = [
-                        (s, r) for s, r in sorted(units_by_slot.items())
+                        (s, r) for s, r in all_units
                         if element_skill_of(src, r) is not None
                     ]
                     if len(all_holders) == 1:
                         caster_pair = all_holders[0]
-                    elif not self.transform_skills and len(units_by_slot) == 1:
-                        caster_pair = next(iter(units_by_slot.items()))
+                    elif not self.transform_skills and len(all_units) == 1:
+                        caster_pair = all_units[0]
                 caster_slot, caster_race = caster_pair if caster_pair else (None, None)
                 transforms.append({
                     "caster_slot": caster_slot,
@@ -604,6 +627,7 @@ class PetAvatarCatalog:
 
         return {
             "units_by_slot": units_by_slot,
+            "formation_bases": sorted({self.base_race_of(r) for _s, r in all_units}),
             "summons": summons,
             "transforms": transforms,
             "self_transforms": self_transforms,

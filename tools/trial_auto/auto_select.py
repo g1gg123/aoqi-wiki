@@ -449,11 +449,16 @@ def resolve_side_actions(
     """把一侧的 `auto_select` 规格 + 阵型代码合并成可执行动作计划。"""
     decoded = catalog.decode_formation_auto_targets(code) if code else {
         "units_by_slot": {},
+        "formation_bases": [],
         "summons": [],
         "transforms": [],
         "self_transforms": [],
     }
     units_by_slot = decoded["units_by_slot"]
+    formation_bases = list(
+        decoded.get("formation_bases")
+        or sorted({catalog.base_race_of(r) for r in units_by_slot.values()})
+    )
     items = side_spec.get("items") or []
     rules = side_spec.get("rules") or {}
 
@@ -466,19 +471,33 @@ def resolve_side_actions(
         if ITEM_CONTRACT in rules:
             plan[ITEM_CONTRACT] = _explicit_contract_actions(rules[ITEM_CONTRACT], units_by_slot, catalog)
         else:
-            plan[ITEM_CONTRACT] = list(decoded["summons"])
+            plan[ITEM_CONTRACT] = [dict(a) for a in decoded["summons"]]
 
     if ITEM_ELEMENT in items:
         if ITEM_ELEMENT in rules:
             plan[ITEM_ELEMENT] = _explicit_element_actions(rules[ITEM_ELEMENT], units_by_slot, catalog)
         else:
-            plan[ITEM_ELEMENT] = list(decoded["transforms"])
+            plan[ITEM_ELEMENT] = [dict(a) for a in decoded["transforms"]]
 
     if ITEM_ILLUSION in items:
         if ITEM_ILLUSION in rules:
             plan[ITEM_ILLUSION] = _explicit_illusion_actions(rules[ITEM_ILLUSION], catalog)
         else:
-            plan[ITEM_ILLUSION] = list(decoded["self_transforms"])
+            plan[ITEM_ILLUSION] = [dict(a) for a in decoded["self_transforms"]]
+
+    # 为每个动作附加同队候选宿主列表，供 spLeading 多宿主竞争匹配避免串位误选
+    for cat, host_key in (
+        (ITEM_CONTRACT, "owner_base"),
+        (ITEM_ELEMENT, "caster_base"),
+        (ITEM_ILLUSION, "caster_base"),
+    ):
+        cat_actions = plan[cat]
+        if not cat_actions:
+            continue
+        hosts = {a[host_key] for a in cat_actions if isinstance(a.get(host_key), int)}
+        peers = sorted({*formation_bases, *hosts})
+        for action in cat_actions:
+            action["peer_bases"] = peers
 
     return plan
 
@@ -531,11 +550,17 @@ def _select_leading_pet(
     catalog: PetAvatarCatalog,
     target_base: Optional[int],
     where: str,
+    peer_bases: Optional[Sequence[int]] = None,
+    force_click_zero: bool = False,
     log: Optional[Callable[[str], None]] = None,
 ) -> Tuple[np.ndarray, bool]:
-    """在右侧弹窗的左侧 `spLeading` 列表里定位并点击 `target_base`（`None` 时直接用第 0 个）。"""
+    """在右侧弹窗左侧 `spLeading` 列表定位并点击 `target_base`；返回 `(最新画面, 是否触发非首项/滚动点击)`。"""
     if target_base is None:
-        return modal_frame, True
+        if _box_has_content(modal_frame, LEADING_ICON_BOXES[1]):
+            raise AutoSelectError(
+                "%s：左侧列表存在多名宿主且未指明施法者，请改用 {施法者: 目标/属性} 格式指定" % where
+            )
+        return modal_frame, False
 
     if not catalog.avatar_fids_for(target_base, include_skin_group=True):
         # 本地 peticon 尚未更新该新精灵头像：只有左侧列表仅 1 名宿主时才安全保持默认首项
@@ -543,27 +568,39 @@ def _select_leading_pet(
             if log is not None:
                 log("    %s：本地缺少 %s(%d) 头像，左侧仅 1 名宿主，直接保持默认首项"
                     % (where, catalog.canonical_name(target_base), target_base))
-            return modal_frame, True
+            return modal_frame, False
         raise AutoSelectError(
             "%s：本地缺少 %s(%d) 头像且左侧有多名宿主，请先同步 web/assets/official/peticon/"
             % (where, catalog.canonical_name(target_base), target_base)
         )
+
+    # 同时传入同队已知宿主与队友本体，让每个槽位竞争最佳归属，避免把其他元能师误认成目标
+    competing = [
+        base for base in sorted({int(target_base), *(int(b) for b in (peer_bases or ()))})
+        if catalog.avatar_fids_for(base, include_skin_group=True)
+    ] or [target_base]
 
     cur_frame = modal_frame
     for scroll_step in range(LEADING_MAX_SCROLLS + 1):
         hits = catalog.match_slots(
             cur_frame,
             LEADING_ICON_BOXES,
-            candidate_races=[target_base],
+            candidate_races=competing,
             include_skin_group=True,
             min_score=0.52,
         )
-        for idx, hit in enumerate(hits):
-            if hit is not None:
-                if idx != 0:
-                    ui.click(LEADING_CLICK_POINTS[idx])
-                    cur_frame = _capture_after(ui, cur_frame, timeout=2.8, min_diff=1.2)
-                return cur_frame, True
+        matched = [
+            (idx, hit) for idx, hit in enumerate(hits)
+            if hit is not None and hit.get("base_race_id") == target_base
+        ]
+        if matched:
+            idx, _best_hit = max(matched, key=lambda pair: pair[1]["score"])
+            need_click = idx != 0 or scroll_step > 0 or force_click_zero
+            if need_click:
+                wait_timeout = 0.8 if (idx == 0 and scroll_step == 0 and force_click_zero) else 2.8
+                ui.click(LEADING_CLICK_POINTS[idx])
+                cur_frame = _capture_after(ui, cur_frame, timeout=wait_timeout, min_diff=1.2)
+            return cur_frame, bool(idx != 0 or scroll_step > 0)
         if scroll_step < LEADING_MAX_SCROLLS:
             ui.scroll(LEADING_SCROLL_AT, -3)
             cur_frame = _capture_after(ui, cur_frame, timeout=2.6, min_diff=1.2)
@@ -577,20 +614,26 @@ def _apply_contract_action(
     catalog: PetAvatarCatalog,
     action: Dict[str, Any],
     log: Callable[[str], None],
-) -> None:
+    force_click_zero: bool = False,
+) -> bool:
     ui.click(SIDEBAR_COORDS[ITEM_CONTRACT])
     modal_frame = _capture_after(ui, lineup_frame, timeout=3.0, min_diff=2.0)
 
     owner_base = action.get("owner_base")
     summonee_base = action.get("summonee_base")
-    cur_frame, _ = _select_leading_pet(ui, modal_frame, catalog, owner_base, "契约兽", log=log)
+    cur_frame, used_non_zero = _select_leading_pet(
+        ui, modal_frame, catalog, owner_base, "契约兽",
+        peer_bases=action.get("peer_bases"),
+        force_click_zero=force_click_zero,
+        log=log,
+    )
 
     if summonee_base is None:
         # 取消契约：在当前页 12 格上找契约标记/点第一个 btnCancelSummon，或若未知则报错
         ui.click(SUMMON_CANCEL_CLICKS[0])
         _ensure_modal_closed(ui, lineup_frame, cur_frame)
         log("    契约兽：已为 %s 执行取消契约" % action.get("owner_name", "契约者"))
-        return
+        return used_non_zero
 
     for page in range(SUMMON_MAX_PAGES):
         hits = catalog.match_slots(
@@ -616,7 +659,7 @@ def _apply_contract_action(
                 best_idx + 1,
                 best_score,
             ))
-            return
+            return used_non_zero
         if page + 1 < SUMMON_MAX_PAGES:
             prev_frame = cur_frame
             ui.click(SUMMON_NEXT_PAGE)
@@ -638,7 +681,8 @@ def _apply_element_action(
     catalog: PetAvatarCatalog,
     action: Dict[str, Any],
     log: Callable[[str], None],
-) -> None:
+    force_click_zero: bool = False,
+) -> bool:
     ui.click(SIDEBAR_COORDS[ITEM_ELEMENT])
     modal_frame = _capture_after(ui, lineup_frame, timeout=3.0, min_diff=2.0)
 
@@ -648,7 +692,12 @@ def _apply_element_action(
         ui.click(MODAL_CLOSE)
         raise AutoSelectError("元能技缺少目标精灵")
 
-    cur_frame, _ = _select_leading_pet(ui, modal_frame, catalog, caster_base, "元能技", log=log)
+    cur_frame, used_non_zero = _select_leading_pet(
+        ui, modal_frame, catalog, caster_base, "元能技",
+        peer_bases=action.get("peer_bases"),
+        force_click_zero=force_click_zero,
+        log=log,
+    )
     hit = catalog.scan_avatar_roi(
         cur_frame,
         TRANSFORM_FORM_ROI,
@@ -673,6 +722,7 @@ def _apply_element_action(
         hit["scale"],
         hit["score"],
     ))
+    return used_non_zero
 
 
 def _apply_illusion_action(
@@ -681,12 +731,18 @@ def _apply_illusion_action(
     catalog: PetAvatarCatalog,
     action: Dict[str, Any],
     log: Callable[[str], None],
-) -> None:
+    force_click_zero: bool = False,
+) -> bool:
     ui.click(SIDEBAR_COORDS[ITEM_ILLUSION])
     modal_frame = _capture_after(ui, lineup_frame, timeout=3.0, min_diff=2.0)
 
     caster_base = action.get("caster_base")
-    cur_frame, _ = _select_leading_pet(ui, modal_frame, catalog, caster_base, "幻元技", log=log)
+    cur_frame, used_non_zero = _select_leading_pet(
+        ui, modal_frame, catalog, caster_base, "幻元技",
+        peer_bases=action.get("peer_bases"),
+        force_click_zero=force_click_zero,
+        log=log,
+    )
 
     attr_name = action.get("attr_name")
     attr_index = action.get("attr_index")
@@ -722,6 +778,7 @@ def _apply_illusion_action(
         chosen_idx + 1,
         score_note,
     ))
+    return used_non_zero
 
 
 def apply_auto_select(
@@ -751,18 +808,19 @@ def apply_auto_select(
     try:
         lineup_frame = ui.capture()
         counts = {ITEM_CONTRACT: 0, ITEM_ELEMENT: 0, ITEM_ILLUSION: 0}
-        for action in plan[ITEM_CONTRACT]:
-            _apply_contract_action(ui, lineup_frame, cat, action, out_log)
-            counts[ITEM_CONTRACT] += 1
-            lineup_frame = ui.capture()
-        for action in plan[ITEM_ELEMENT]:
-            _apply_element_action(ui, lineup_frame, cat, action, out_log)
-            counts[ITEM_ELEMENT] += 1
-            lineup_frame = ui.capture()
-        for action in plan[ITEM_ILLUSION]:
-            _apply_illusion_action(ui, lineup_frame, cat, action, out_log)
-            counts[ITEM_ILLUSION] += 1
-            lineup_frame = ui.capture()
+        for item, runner in (
+            (ITEM_CONTRACT, _apply_contract_action),
+            (ITEM_ELEMENT, _apply_element_action),
+            (ITEM_ILLUSION, _apply_illusion_action),
+        ):
+            saw_non_zero = False
+            for action in plan[item]:
+                used_non_zero = runner(
+                    ui, lineup_frame, cat, action, out_log, force_click_zero=saw_non_zero,
+                )
+                saw_non_zero = saw_non_zero or used_non_zero
+                counts[item] += 1
+                lineup_frame = ui.capture()
         return counts
     finally:
         ui.ensure_setup()
