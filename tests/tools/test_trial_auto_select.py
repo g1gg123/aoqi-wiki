@@ -799,3 +799,158 @@ def test_shorthand_without_caster_rejects_when_multiple_hosts_present():
     ui = _MultiCasterUi(leaders=[5201, 6984])
     with pytest.raises(as_mod.AutoSelectError, match="多名宿主"):
         as_mod.apply_auto_select(ui, "right", spec, code=_code([{"p": 0, "r": 5201}, {"p": 1, "r": 6984}, {"p": 2, "r": 7078}]), catalog=cat)
+
+
+def _multi_hero_catalog() -> pa_mod.PetAvatarCatalog:
+    cat = _synthetic_catalog()
+    pets = dict(cat.dictionary)
+    pets["5201"] = {**pets["5201"], "job": "29", "heroSkillNo": 305201}
+    pets["6984"] = {**pets["6984"], "job": "39-22", "heroSkillNo": 306984}
+    pets["7078"] = {**pets["7078"], "job": "29-21", "heroSkillNo": 307078}
+    pets["7237"] = {**pets["7237"], "job": "29", "heroSkillNo": 307237}
+    pets["6521"] = {**pets["6521"], "job": "29", "heroSkillNo": 306521}
+    # 非超级英雄但历史遗留 heroSkillNo != 0（job="7"）不得被误算作超级英雄候选
+    pets["7319"] = {**pets["7319"], "job": "7", "heroSkillNo": 307319}
+    return pa_mod.PetAvatarCatalog(
+        pets=pets,
+        manifest=None,
+        icon_root=ASSETS_ROOT,
+        attr_dir=ATTR_DIR,
+        transform_skills=dict(cat.transform_skills),
+    )
+
+
+class _MultiHeroUi(_FakeAutoSelectUi):
+    """模拟 ActionHero 左侧头像（42,138,39,39）与 HeroSelectPanel（Rect 2..4 张卡 + unshift 重排 / Sq 5+ 张卡）。"""
+
+    def __init__(self, heroes, active_hero, centered_rect: bool = True):
+        super().__init__()
+        self.all_heroes = list(heroes)
+        self.active_hero = active_hero
+        self.centered_rect = centered_rect
+        self.panel_list = []
+
+    def _ordered_heroes(self):
+        return [self.active_hero] + [h for h in self.all_heroes if h != self.active_hero]
+
+    def _rect_boxes(self, n):
+        ox, oy, scale = 98.0625, 68.75, 0.875
+        if self.centered_rect:
+            total_w = 160 * n + 29 * (n - 1)
+            start_x = 452.5 - total_w / 2.0
+        else:
+            start_x = 69.0
+        boxes = []
+        for i in range(n):
+            fx = start_x + 189 * i + 10
+            fy = 107 + 24
+            boxes.append((
+                round(ox + fx * scale),
+                round(oy + fy * scale),
+                round(140 * scale),
+                round(226 * scale),
+            ))
+        return boxes
+
+    def click(self, xy):
+        self.clicks.append((self.state, xy))
+        if self.state == "lineup":
+            if self._hit(xy, as_mod.SIDEBAR_COORDS[as_mod.ITEM_HERO]):
+                if len(self.all_heroes) > 1:
+                    self.state = "hero_sq" if len(self.all_heroes) > 4 else "hero_rect"
+                    self.panel_list = self._ordered_heroes()
+                return
+        if self._hit(xy, as_mod.HERO_RECT_MODAL_CLOSE) or self._hit(xy, as_mod.HERO_SQ_MODAL_CLOSE):
+            self.state = "lineup"
+            return
+        if self.state == "hero_rect":
+            for i, (bx, by, bw, bh) in enumerate(self._rect_boxes(len(self.panel_list))):
+                if bx <= xy[0] <= bx + bw and by <= xy[1] <= by + bh:
+                    self.active_hero = self.panel_list[i]
+                    self.state = "lineup"
+                    return
+        elif self.state == "hero_sq":
+            for i, pt in enumerate(as_mod.HERO_SQ_CLICK_POINTS[:len(self.panel_list)]):
+                if self._hit(xy, pt):
+                    self.active_hero = self.panel_list[i]
+                    self.state = "lineup"
+                    return
+
+    def capture(self) -> np.ndarray:
+        frame = np.full((560, 960, 3), (32, 46, 78), dtype=np.uint8)
+        if self.state == "lineup":
+            cv2.rectangle(frame, (220, 90), (540, 480), (45, 90, 150), -1)
+            _paste_icon(frame, PETICON_DIR / ("%d.png" % self.active_hero), as_mod.HERO_SIDEBAR_BOX, add_badges=False)
+            return frame
+        if self.state == "hero_rect":
+            cv2.rectangle(frame, (110, 80), (850, 470), (26, 34, 58), -1)
+            for box in self._rect_boxes(len(self.panel_list)):
+                x, y, w, h = box
+                cv2.rectangle(frame, (x, y), (x + w, y + h), (90, 110, 150), 2)
+        elif self.state == "hero_sq":
+            cv2.rectangle(frame, (95, 50), (870, 500), (24, 30, 52), -1)
+            for i, rid in enumerate(self.panel_list):
+                _paste_icon(frame, PETICON_DIR / ("%d.png" % rid), as_mod.HERO_SQ_ICON_BOXES[i], add_badges=False)
+        return frame
+
+
+def test_decode_formation_multi_hero_and_filter_non_hero_jobs():
+    cat = _multi_hero_catalog()
+    code = _code(
+        pets=[
+            {"p": 0, "r": 5201},
+            {"p": 1, "r": 7319},  # job="7"，非超级英雄
+            {"p": 2, "r": 6521, "ar": 1, "a": {"p": 4, "r": 6986}},  # 契约位超级英雄皮肤 6986 -> 本体 6984
+            {"p": 5, "r": 7087},  # 本体 7078
+        ],
+        sc={"h": {"i": 307078}},
+    )
+    decoded = cat.decode_formation_auto_targets(code)
+    assert decoded["hero_peers"] == [5201, 6521, 6984, 7078]
+    assert 7319 not in decoded["hero_peers"]
+    assert len(decoded["heroes"]) == 1
+    assert decoded["heroes"][0]["hero_base"] == 7078
+    assert decoded["heroes"][0]["skill_id"] == 307078
+
+
+def test_multi_hero_selection_covers_rect_probe_and_sq_grid():
+    cat = _multi_hero_catalog()
+    spec = as_mod.parse_auto_select("left")["left"]
+
+    # Case A：已在侧栏激活正确超级英雄（零弹窗点击直接跳过）
+    code_2 = _code([{"p": 0, "r": 5201}, {"p": 1, "r": 6984}], sc={"h": {"i": 306984}})
+    ui_ok = _MultiHeroUi(heroes=[5201, 6984], active_hero=6984)
+    counts_ok = as_mod.apply_auto_select(ui_ok, "left", spec, code=code_2, catalog=cat)
+    assert counts_ok[as_mod.ITEM_HERO] == 1
+    assert ui_ok.active_hero == 6984
+    assert not any(c[0] == "lineup" and ui_ok._hit(c[1], as_mod.SIDEBAR_COORDS[as_mod.ITEM_HERO]) for c in ui_ok.clicks)
+
+    # Case B：3 名超级英雄（初始误选 5201，目标 7078，覆盖 centered 与 left-aligned + unshift 重排）
+    code_3 = _code([{"p": 0, "r": 5201}, {"p": 1, "r": 6984}, {"p": 2, "r": 7078}], sc={"h": {"i": 307078}})
+    for centered in (True, False):
+        ui_3 = _MultiHeroUi(heroes=[5201, 6984, 7078], active_hero=5201, centered_rect=centered)
+        counts_3 = as_mod.apply_auto_select(ui_3, "left", spec, code=code_3, catalog=cat)
+        assert counts_3[as_mod.ITEM_HERO] == 1
+        assert ui_3.active_hero == 7078
+
+    # Case C：5 名超级英雄触发 SelectSoloPetSq 方形头像直接命中
+    code_5 = _code(
+        [{"p": 0, "r": 5201}, {"p": 1, "r": 6984}, {"p": 2, "r": 7078}, {"p": 3, "r": 7237}, {"p": 4, "r": 6521}],
+        sc={"h": {"i": 307237}},
+    )
+    ui_5 = _MultiHeroUi(heroes=[5201, 6984, 7078, 7237, 6521], active_hero=5201)
+    counts_5 = as_mod.apply_auto_select(ui_5, "left", spec, code=code_5, catalog=cat)
+    assert counts_5[as_mod.ITEM_HERO] == 1
+    assert ui_5.active_hero == 7237
+
+
+def test_explicit_hero_skill_rule_and_cli_parsing():
+    cat = _multi_hero_catalog()
+    parsed = as_mod.parse_auto_select({"left": {"英雄技": 307078, "元能技": {"5201": "6984"}}})
+    assert parsed["left"]["items"] == ["英雄技", "元能技"]
+    plan = as_mod.resolve_side_actions(parsed["left"], _code([{"p": 0, "r": 5201}, {"p": 1, "r": 7078}, {"p": 2, "r": 6984}]), cat)
+    assert plan[as_mod.ITEM_HERO][0]["hero_base"] == 7078
+    assert plan[as_mod.ITEM_HERO][0]["skill_id"] == 307078
+
+    cli = as_mod.parse_cli_auto_select(["left:英雄技,元能技"])
+    assert cli["left"]["items"] == ["英雄技", "元能技"]

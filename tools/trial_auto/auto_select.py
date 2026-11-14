@@ -31,17 +31,47 @@ from tools.trial_auto.pet_avatar import (
     normalize_attribute_name,
 )
 
+ITEM_HERO = "英雄技"
+AUTO_SELECT_ITEMS = (ITEM_HERO, ITEM_CONTRACT, ITEM_ELEMENT, ITEM_ILLUSION)
+_AUTO_ITEM_ALIASES: Dict[str, str] = {
+    "英雄技": ITEM_HERO,
+    "英雄": ITEM_HERO,
+    "超级英雄": ITEM_HERO,
+    "hero": ITEM_HERO,
+}
+
 
 # ------------------------------------------------------------ 精确视口坐标（960x560）
 # FormationPanel (1136x640, scale=0.875, ox=-17, oy=0) 左侧功能键
 SIDEBAR_COORDS: Dict[str, Tuple[int, int]] = {
+    ITEM_HERO: (61, 166),
     ITEM_CONTRACT: (61, 236),
     ITEM_ELEMENT: (61, 306),
     ITEM_ILLUSION: (61, 376),
 }
+# ActionSelectionHero 左栏 45x45 头像框（在FormationPanel槽位1：x=56+12, y=73+80+5）
+HERO_SIDEBAR_BOX: Tuple[int, int, int, int] = (42, 138, 39, 39)
 
 # SelectSummon / SelectTransform / SelectSelfTransform 共用（真机实测 ox=58.125, oy=4.4375）
 MODAL_CLOSE: Tuple[int, int] = (875, 27)
+
+# SelectSoloPetSq (N > 4 英雄时使用，898x524 居中，5x2 方形头像)
+HERO_SQ_ICON_BOXES: List[Tuple[int, int, int, int]] = [
+    (
+        round(87.125 + (28 + 168 * col + 33 + 14) * 0.875),
+        round(40.75 + (105 + 193 * row + 16 + 13) * 0.875),
+        61,
+        61,
+    )
+    for row in range(2)
+    for col in range(5)
+]
+HERO_SQ_CLICK_POINTS: List[Tuple[int, int]] = [
+    (box[0] + 30, box[1] + 30) for box in HERO_SQ_ICON_BOXES
+]
+HERO_RECT_MODAL_CLOSE: Tuple[int, int] = (836, 94)
+HERO_SQ_MODAL_CLOSE: Tuple[int, int] = (849, 68)
+_HERO_RECT_CLICK_Y = 282
 
 LEADING_ICON_BOXES: List[Tuple[int, int, int, int]] = [
     (134, round(4.4375 + (66 + 114 * i + 11) * 0.875), 61, 61) for i in range(4)
@@ -101,19 +131,20 @@ class AutoSelectError(RuntimeError):
 
 # ------------------------------------------------------------ 配置解析与规范化
 def _canonical_item(text: Any, where: str) -> str:
-    value = str(text or "").strip()
-    if value not in MANUAL_SELECT_ITEMS:
-        raise AutoSelectError("%s 包含未知选技项 %r（可选：%s）" % (where, text, "、".join(MANUAL_SELECT_ITEMS)))
+    raw = str(text or "").strip()
+    value = _AUTO_ITEM_ALIASES.get(raw.lower(), _AUTO_ITEM_ALIASES.get(raw, raw))
+    if value not in AUTO_SELECT_ITEMS:
+        raise AutoSelectError("%s 包含未知选技项 %r（可选：%s）" % (where, text, "、".join(AUTO_SELECT_ITEMS)))
     return value
 
 
 def _normalize_items_list(value: Any, where: str) -> List[str]:
     if not isinstance(value, (list, tuple)) or not value:
-        raise AutoSelectError("%s 应为非空选技项列表（可选：%s）" % (where, "、".join(MANUAL_SELECT_ITEMS)))
+        raise AutoSelectError("%s 应为非空选技项列表（可选：%s）" % (where, "、".join(AUTO_SELECT_ITEMS)))
     seen = set()
     for entry in value:
         seen.add(_canonical_item(entry, where))
-    return [item for item in MANUAL_SELECT_ITEMS if item in seen]
+    return [item for item in AUTO_SELECT_ITEMS if item in seen]
 
 
 def _normalize_side_rules(raw_side: Any, where: str) -> Optional[Dict[str, Any]]:
@@ -125,10 +156,10 @@ def _normalize_side_rules(raw_side: Any, where: str) -> Optional[Dict[str, Any]]
         return {"items": _normalize_items_list(raw_side, where), "rules": {}}
     if not isinstance(raw_side, dict):
         raise AutoSelectError(
-            "%s 应为 true/\"auto\"、选技项列表或含 契约兽/元能技/幻元技 规则的对象" % where
+            "%s 应为 true/\"auto\"、选技项列表或含 英雄技/契约兽/元能技/幻元技 规则的对象" % where
         )
 
-    unknown = set(raw_side) - set(MANUAL_SELECT_ITEMS) - {"items"}
+    unknown = set(raw_side) - set(AUTO_SELECT_ITEMS) - {"items"}
     if unknown:
         raise AutoSelectError("%s 包含未知键：%s" % (where, "、".join(sorted(str(k) for k in unknown))))
 
@@ -136,7 +167,7 @@ def _normalize_side_rules(raw_side: Any, where: str) -> Optional[Dict[str, Any]]
     if "items" in raw_side:
         items = _normalize_items_list(raw_side["items"], where + ".items")
     rules: Dict[str, Any] = {}
-    for item in MANUAL_SELECT_ITEMS:
+    for item in AUTO_SELECT_ITEMS:
         if item not in raw_side:
             continue
         val = raw_side[item]
@@ -148,7 +179,7 @@ def _normalize_side_rules(raw_side: Any, where: str) -> Optional[Dict[str, Any]]
         if val not in (None, True):
             rules[item] = copy.deepcopy(val)
 
-    ordered = [item for item in MANUAL_SELECT_ITEMS if item in set(items)]
+    ordered = [item for item in AUTO_SELECT_ITEMS if item in set(items)]
     if not ordered:
         return None
     return {"items": ordered, "rules": rules}
@@ -207,7 +238,7 @@ def parse_cli_auto_select(specs: Sequence[str]) -> Dict[str, Dict[str, Any]]:
         for side in sides:
             existing = out.setdefault(side, {"items": [], "rules": {}})
             merged = set(existing["items"]) | set(items)
-            existing["items"] = [it for it in MANUAL_SELECT_ITEMS if it in merged]
+            existing["items"] = [it for it in AUTO_SELECT_ITEMS if it in merged]
     return out
 
 
@@ -285,7 +316,7 @@ def apply_cli_auto_select(
             else:
                 old = merged[side]
                 seen = set(old.get("items") or []) | set(cfg["items"])
-                old["items"] = [it for it in MANUAL_SELECT_ITEMS if it in seen]
+                old["items"] = [it for it in AUTO_SELECT_ITEMS if it in seen]
         return merged or None
 
     out["auto_select"] = _merge(out.get("auto_select"))
@@ -441,6 +472,63 @@ def _explicit_illusion_actions(rule: Any, catalog: PetAvatarCatalog) -> List[Dic
     return actions
 
 
+def _explicit_hero_actions(
+    rule: Any,
+    units_by_slot: Dict[int, int],
+    catalog: PetAvatarCatalog,
+) -> List[Dict[str, Any]]:
+    query = rule
+    if isinstance(rule, (list, tuple)):
+        if len(rule) != 1:
+            raise AutoSelectError("英雄技规则只能指定 1 位超级英雄（收到 %r）" % (rule,))
+        query = rule[0]
+    if isinstance(query, dict):
+        query = (
+            query.get("hero")
+            or query.get("英雄")
+            or query.get("caster")
+            or query.get("race")
+            or query.get("skill_id")
+            or query.get("id")
+        )
+    if query in (None, "", False):
+        raise AutoSelectError("英雄技显式规则不能为空：%r" % (rule,))
+
+    skill_id: Optional[int] = None
+    hero_base: Optional[int] = None
+    slot: Optional[int] = _slot_number_or_none(query)
+    if slot is not None:
+        if slot not in units_by_slot:
+            raise AutoSelectError("英雄技指定的 %d 号格上阵列表为空" % (slot + 1))
+        hero_race = units_by_slot[slot]
+        hero_base = catalog.base_race_of(hero_race)
+        skill_id = catalog.hero_skill_of(hero_race) or None
+    else:
+        raw_num: Optional[int] = None
+        if isinstance(query, int) and not isinstance(query, bool):
+            raw_num = query
+        elif isinstance(query, str) and query.strip().isdigit():
+            raw_num = int(query.strip())
+        if raw_num is not None and raw_num > 300000:
+            resolved_by_skill = catalog.resolve_hero_skill_base(
+                raw_num, preferred_races=list(units_by_slot.values()),
+            )
+            if resolved_by_skill is not None:
+                hero_base = resolved_by_skill
+                skill_id = raw_num
+        if hero_base is None:
+            hero_base = catalog.resolve_pet(query)
+            skill_id = catalog.hero_skill_of(hero_base) or None
+
+    return [{
+        "hero_slot": slot,
+        "hero_race": hero_base,
+        "hero_base": hero_base,
+        "hero_name": catalog.canonical_name(hero_base),
+        "skill_id": skill_id,
+    }]
+
+
 def resolve_side_actions(
     side_spec: Dict[str, Any],
     code: Optional[str],
@@ -450,6 +538,8 @@ def resolve_side_actions(
     decoded = catalog.decode_formation_auto_targets(code) if code else {
         "units_by_slot": {},
         "formation_bases": [],
+        "hero_peers": [],
+        "heroes": [],
         "summons": [],
         "transforms": [],
         "self_transforms": [],
@@ -459,14 +549,28 @@ def resolve_side_actions(
         decoded.get("formation_bases")
         or sorted({catalog.base_race_of(r) for r in units_by_slot.values()})
     )
+    hero_peers = list(decoded.get("hero_peers") or [])
     items = side_spec.get("items") or []
     rules = side_spec.get("rules") or {}
 
     plan: Dict[str, List[Dict[str, Any]]] = {
+        ITEM_HERO: [],
         ITEM_CONTRACT: [],
         ITEM_ELEMENT: [],
         ITEM_ILLUSION: [],
     }
+    auto_check_multi_hero = (
+        set(items) == set(MANUAL_SELECT_ITEMS)
+        and not rules
+        and len(hero_peers) >= 2
+        and bool(decoded.get("heroes"))
+    )
+    if ITEM_HERO in items or ITEM_HERO in rules or auto_check_multi_hero:
+        if ITEM_HERO in rules:
+            plan[ITEM_HERO] = _explicit_hero_actions(rules[ITEM_HERO], units_by_slot, catalog)
+        else:
+            plan[ITEM_HERO] = [dict(a) for a in (decoded.get("heroes") or ())]
+
     if ITEM_CONTRACT in items:
         if ITEM_CONTRACT in rules:
             plan[ITEM_CONTRACT] = _explicit_contract_actions(rules[ITEM_CONTRACT], units_by_slot, catalog)
@@ -484,6 +588,15 @@ def resolve_side_actions(
             plan[ITEM_ILLUSION] = _explicit_illusion_actions(rules[ITEM_ILLUSION], catalog)
         else:
             plan[ITEM_ILLUSION] = [dict(a) for a in decoded["self_transforms"]]
+
+    for action in plan[ITEM_HERO]:
+        hb = action.get("hero_base")
+        peers = set(hero_peers)
+        if len(peers) < 2 and formation_bases:
+            peers.update(formation_bases)
+        if isinstance(hb, int):
+            peers.add(hb)
+        action["hero_peers"] = sorted(peers)
 
     # 为每个动作附加同队候选宿主列表，供 spLeading 多宿主竞争匹配避免串位误选
     for cat, host_key in (
@@ -781,6 +894,124 @@ def _apply_illusion_action(
     return used_non_zero
 
 
+def _hero_rect_click_points(n_heroes: int) -> List[Tuple[int, int]]:
+    """`SelectSoloPetRect`（2..4 名超级英雄）卡片点击点：跳过首个已知误选位置，兼顾左对齐与居中排版。"""
+    y = _HERO_RECT_CLICK_Y
+    if n_heroes == 2:
+        xs = (577, 394, 228)
+    elif n_heroes == 3:
+        xs = (494, 659, 559, 394, 329, 228)
+    else:
+        xs = (394, 559, 725, 494, 659, 329, 228)
+    return [(x, y) for x in xs]
+
+
+def _hero_sidebar_match(
+    frame: np.ndarray,
+    catalog: PetAvatarCatalog,
+    competing_races: Sequence[int],
+) -> Optional[Dict[str, Any]]:
+    return catalog.match_slot(
+        frame,
+        HERO_SIDEBAR_BOX,
+        candidate_races=competing_races,
+        include_skin_group=True,
+        min_score=0.52,
+    )
+
+
+def _apply_hero_action(
+    ui: Any,
+    lineup_frame: np.ndarray,
+    catalog: PetAvatarCatalog,
+    action: Dict[str, Any],
+    log: Callable[[str], None],
+    force_click_zero: bool = False,
+) -> bool:
+    hero_base = action.get("hero_base")
+    hero_peers = [int(b) for b in (action.get("hero_peers") or ())]
+    hero_name = action.get("hero_name") or (
+        catalog.canonical_name(hero_base) if isinstance(hero_base, int) else "超级英雄"
+    )
+    if hero_base is None:
+        if len(hero_peers) >= 2:
+            raise AutoSelectError("英雄技：场上有多个超级英雄且未能确定目标英雄技(%s)" % action.get("skill_id"))
+        return False
+
+    if not catalog.avatar_fids_for(hero_base, include_skin_group=True):
+        if len(hero_peers) <= 1:
+            log("    英雄技：本地缺少 %s(%d) 头像，场内无其他超级英雄，保持默认" % (hero_name, hero_base))
+            return False
+        raise AutoSelectError(
+            "英雄技：本地缺少 %s(%d) 头像且场上有多个超级英雄，请先同步 web/assets/official/peticon/"
+            % (hero_name, hero_base)
+        )
+
+    competing = [
+        b for b in sorted({int(hero_base), *hero_peers})
+        if catalog.avatar_fids_for(b, include_skin_group=True)
+    ] or [int(hero_base)]
+
+    initial_hit = _hero_sidebar_match(lineup_frame, catalog, competing)
+    if initial_hit is not None and initial_hit.get("base_race_id") == hero_base:
+        log("    英雄技：已启用 %s（侧栏识别 %.2f）" % (hero_name, initial_hit["score"]))
+        return False
+
+    ui.click(SIDEBAR_COORDS[ITEM_HERO])
+    modal_frame = _capture_after(ui, lineup_frame, timeout=2.5, min_diff=2.0)
+    if _frame_diff(modal_frame, lineup_frame) < 2.0:
+        if len(hero_peers) >= 2:
+            raise AutoSelectError("英雄技：未弹出多超级英雄选择面板，无法切换至 %s(%d)" % (hero_name, hero_base))
+        return False
+
+    # N > 4 时为 5x2 方形头像盘（SelectSoloPetSq），可直接头像识别定位并一步点击
+    sq_hits = catalog.match_slots(
+        modal_frame,
+        HERO_SQ_ICON_BOXES,
+        candidate_races=competing,
+        include_skin_group=True,
+        min_score=0.52,
+    )
+    sq_matched = [
+        (idx, hit) for idx, hit in enumerate(sq_hits)
+        if hit is not None and hit.get("base_race_id") == hero_base
+    ]
+    if sq_matched:
+        idx, best_hit = max(sq_matched, key=lambda pair: pair[1]["score"])
+        ui.click(HERO_SQ_CLICK_POINTS[idx])
+        _ensure_modal_closed(ui, lineup_frame, modal_frame)
+        log("    英雄技：已选择 %s（网格 #%d 格，匹配度 %.2f）" % (hero_name, idx + 1, best_hit["score"]))
+        return False
+
+    # 2..4 名超级英雄为矩形立绘盘（SelectSoloPetRect），逐卡点选并回读左侧英雄技小头像校验
+    cur_lineup = lineup_frame
+    cur_modal = modal_frame
+    need_reopen = False
+    for pt in _hero_rect_click_points(len(hero_peers)):
+        if need_reopen:
+            ui.click(SIDEBAR_COORDS[ITEM_HERO])
+            cur_modal = _capture_after(ui, cur_lineup, timeout=2.5, min_diff=2.0)
+            if _frame_diff(cur_modal, cur_lineup) < 2.0:
+                break
+            need_reopen = False
+
+        ui.click(pt)
+        after = _capture_after(ui, cur_modal, timeout=0.6, min_diff=2.0)
+        if _frame_diff(after, cur_modal) < 2.0:
+            continue
+        cur_lineup = after
+        hit = _hero_sidebar_match(cur_lineup, catalog, competing)
+        if hit is not None and hit.get("base_race_id") == hero_base:
+            log("    英雄技：已切换至 %s（侧栏校验 %.2f）" % (hero_name, hit["score"]))
+            return False
+        need_reopen = True
+
+    if not need_reopen:
+        ui.click(HERO_RECT_MODAL_CLOSE)
+        _capture_after(ui, cur_modal, timeout=1.5, min_diff=1.5)
+    raise AutoSelectError("英雄技：多超级英雄选择面板中未找到 %s(%d)" % (hero_name, hero_base))
+
+
 def apply_auto_select(
     ui: Any,
     side: str,
@@ -790,7 +1021,7 @@ def apply_auto_select(
     exp_name: Optional[str] = None,
     log: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, int]:
-    """打开 `side` 阵型配置面板并自动完成 契约兽 / 元能技 / 幻元技 的点击选择。"""
+    """打开 `side` 阵型配置面板并自动完成 英雄技 / 契约兽 / 元能技 / 幻元技 的点击选择。"""
     if side not in SIDES:
         raise ValueError("未知阵营 %r" % side)
     out_log = log or (lambda _msg: None)
@@ -808,7 +1039,10 @@ def apply_auto_select(
     try:
         lineup_frame = ui.capture()
         counts = {ITEM_CONTRACT: 0, ITEM_ELEMENT: 0, ITEM_ILLUSION: 0}
+        if plan[ITEM_HERO] or ITEM_HERO in (spec.get("items") or ()):
+            counts[ITEM_HERO] = 0
         for item, runner in (
+            (ITEM_HERO, _apply_hero_action),
             (ITEM_CONTRACT, _apply_contract_action),
             (ITEM_ELEMENT, _apply_element_action),
             (ITEM_ILLUSION, _apply_illusion_action),
@@ -819,7 +1053,7 @@ def apply_auto_select(
                     ui, lineup_frame, cat, action, out_log, force_click_zero=saw_non_zero,
                 )
                 saw_non_zero = saw_non_zero or used_non_zero
-                counts[item] += 1
+                counts[item] = counts.get(item, 0) + 1
                 lineup_frame = ui.capture()
         return counts
     finally:

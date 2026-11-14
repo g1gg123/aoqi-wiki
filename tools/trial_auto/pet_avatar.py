@@ -27,6 +27,7 @@ from PIL import Image
 from aoqi_client import resources
 from aoqi_client.extract import create_param_names, extract_pets
 from aoqi_client.formation_code import GAME_LINK_CARRY, decode as decode_formation_code, race_info
+from aoqi_sim.jobs import hero_grantor
 from aoqi_sim.transform import (
     ELEMENT_SKILL,
     ENERGIZE_SKILL,
@@ -487,13 +488,54 @@ class PetAvatarCatalog:
     def _transform_src(self) -> Dict[str, Any]:
         return {"dictionary": self.dictionary, "transform_skills": self.transform_skills}
 
+    def hero_grantor_info(self, race_id: int) -> Tuple[bool, int]:
+        """判断精灵是否具备超级英雄授予资格，并返回 `(是否超级英雄, heroSkillNo)`。"""
+        base = self.base_race_of(race_id)
+        pet = self.dictionary.get(str(race_id)) or {}
+        base_pet = self.dictionary.get(str(base)) or {}
+        raw_skill = pet.get("heroSkillNo") or base_pet.get("heroSkillNo") or 0
+        try:
+            skill = int(raw_skill)
+        except (TypeError, ValueError):
+            skill = 0
+        job = pet.get("job") or base_pet.get("job")
+        ok, _why = hero_grantor(job, skill)
+        return bool(ok), skill
+
+    def hero_skill_of(self, race_id: int) -> int:
+        """返回精灵（皮肤沿本体）的有效超级英雄技能号，无资格返回 0。"""
+        ok, skill = self.hero_grantor_info(race_id)
+        return skill if ok else 0
+
+    def resolve_hero_skill_base(self, skill_id: int, preferred_races: Sequence[int] = ()) -> Optional[int]:
+        """由英雄技 ID（如 `307266`）反查本体 raceId（优先在 `preferred_races` 中匹配）。"""
+        for race in preferred_races:
+            if self.hero_skill_of(race) == skill_id:
+                return self.base_race_of(race)
+        for race in preferred_races:
+            base = self.base_race_of(race)
+            if skill_id > 300000 and base == skill_id - 300000:
+                return base
+        for k, entry in self.dictionary.items():
+            if not str(k).isdigit():
+                continue
+            rid = int(k)
+            if self.hero_skill_of(rid) == skill_id:
+                return self.base_race_of(rid)
+        if skill_id > 300000:
+            candidate = skill_id - 300000
+            if str(candidate) in self.dictionary or candidate in self.icon_paths:
+                return self.base_race_of(candidate)
+        return None
+
     def decode_formation_auto_targets(self, code: str) -> Dict[str, Any]:
-        """从阵型代码解析可由试炼阵型面板自动选择的契约兽、元能技与幻元技目标。"""
+        """从阵型代码解析可由试炼阵型面板自动选择的英雄技、契约兽、元能技与幻元技目标。"""
         decoded = decode_formation_code(code)
         ps = decoded.get("ps") if isinstance(decoded.get("ps"), list) else []
         units_by_slot: Dict[int, int] = {}
         board_targets_by_slot: Dict[int, int] = {}
         linked_units: List[Tuple[int, int]] = []
+        grantor_linked_units: List[Tuple[int, int]] = []
         summons: List[Dict[str, Any]] = []
 
         for entry in ps:
@@ -516,6 +558,7 @@ class PetAvatarCatalog:
                 )
                 linked_units.append((link_slot, link_race))
                 if entry.get("ar") != GAME_LINK_CARRY:
+                    grantor_linked_units.append((link_slot, link_race))
                     board_targets_by_slot.setdefault(link_slot, link_race)
                     summons.append({
                         "owner_slot": slot,
@@ -529,6 +572,7 @@ class PetAvatarCatalog:
 
         # 主精灵 + 契约兽/合体附属精灵统一纳入施法宿主索引，避免契约兽/附属位释放元能技/幻元技时漏检
         all_units: List[Tuple[int, int]] = sorted(units_by_slot.items()) + linked_units
+        grantor_units: List[Tuple[int, int]] = sorted(units_by_slot.items()) + grantor_linked_units
         src = self._transform_src()
         self_ids = self_element_skill_ids(src) if self.transform_skills else set()
         sc = decoded.get("sc") if isinstance(decoded.get("sc"), dict) else {}
@@ -548,12 +592,16 @@ class PetAvatarCatalog:
             if isinstance(self_skill, dict) and isinstance(self_skill.get("id"), int):
                 self_holder_by_skill.setdefault(self_skill["id"], (slot, race))
 
-        def _find_unit_by_base(inferred_base: int, preferred_slot: Optional[int] = None) -> Optional[Tuple[int, int]]:
+        def _find_unit_by_base(
+            inferred_base: int,
+            preferred_slot: Optional[int] = None,
+            pool: Sequence[Tuple[int, int]] = all_units,
+        ) -> Optional[Tuple[int, int]]:
             if preferred_slot is not None:
-                for s, r in all_units:
+                for s, r in pool:
                     if s == preferred_slot and (r == inferred_base or self.base_race_of(r) == inferred_base):
                         return (s, r)
-            for s, r in all_units:
+            for s, r in pool:
                 if r == inferred_base or self.base_race_of(r) == inferred_base:
                     return (s, r)
             return None
@@ -625,9 +673,44 @@ class PetAvatarCatalog:
                     "skill_id": skill_id,
                 })
 
+        # 超级英雄候选与代码声明的英雄技（sc.h.i）
+        hero_grantors: List[Tuple[int, int, int]] = []
+        for slot, race in grantor_units:
+            skill = self.hero_skill_of(race)
+            if skill:
+                hero_grantors.append((slot, race, skill))
+
+        hero_raw = (sc.get("h") or {}).get("i") if isinstance(sc.get("h"), dict) else None
+        hero_skill_id = hero_raw if isinstance(hero_raw, int) and not isinstance(hero_raw, bool) and hero_raw > 0 else None
+        hero_peers: List[int] = sorted({self.base_race_of(r) for _s, r, _sk in hero_grantors})
+        heroes: List[Dict[str, Any]] = []
+        if hero_skill_id is not None:
+            chosen_hero: Optional[Tuple[int, int]] = None
+            for slot, race, skill in hero_grantors:
+                if skill == hero_skill_id:
+                    chosen_hero = (slot, race)
+                    break
+            if chosen_hero is None and hero_skill_id > 300000:
+                chosen_hero = _find_unit_by_base(hero_skill_id - 300000, pool=grantor_units)
+            if chosen_hero is None and len(hero_grantors) == 1:
+                chosen_hero = (hero_grantors[0][0], hero_grantors[0][1])
+            hero_slot, hero_race = chosen_hero if chosen_hero else (None, None)
+            hero_base = self.base_race_of(hero_race) if hero_race is not None else None
+            if hero_base is not None and hero_base not in hero_peers:
+                hero_peers = sorted({*hero_peers, hero_base})
+            heroes.append({
+                "hero_slot": hero_slot,
+                "hero_race": hero_race,
+                "hero_base": hero_base,
+                "hero_name": self.name_of(hero_race) if hero_race is not None else ("英雄技 %d" % hero_skill_id),
+                "skill_id": hero_skill_id,
+            })
+
         return {
             "units_by_slot": units_by_slot,
             "formation_bases": sorted({self.base_race_of(r) for _s, r in all_units}),
+            "hero_peers": hero_peers,
+            "heroes": heroes,
             "summons": summons,
             "transforms": transforms,
             "self_transforms": self_transforms,
