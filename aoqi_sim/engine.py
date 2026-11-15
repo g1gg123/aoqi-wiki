@@ -320,6 +320,8 @@ class Engine(object):
         # 排队中的额外完整回合开启原因与来源：(side, uid) → {"opener": opener, "source": source}
         self._pending_turn_openers = {}
         self._current_opener_source = None
+        # 本大回合 begin_round 已就绪可立即普攻的[抢占先机]持有者；大回合途中新获得的不加入本集合，留待下一大回合
+        self._preempt_armed_uids = set()
 
     @contextmanager
     def _giver_scope(self, uid):
@@ -716,12 +718,15 @@ class Engine(object):
                     amount = supply.params.get("value", 0)
                 self.heal(u.uid, amount, "生命补给")
             self.remove_status(u.uid, "生命补给", "生命补给")
+        self._preempt_armed_uids.clear()
         self.fire("大回合开始")
         # [抢占先机]：大回合开始时立刻普攻 1 次（大回合开始钩子里获得的当回合生效，其他时机获得的留到下 1 个
-        # 大回合开始）；按完整回合计（社区资料「抢占先机：大回合初先手+1」），立即开始、优先于常规队列（待验证）
+        # 大回合开始；2026-11-15 r26-l0-preempt-v3 实证：回合中由[钥启神光]获得的[抢占先机]在本回合后续常规回合
+        # 仍放超杀而不提前消耗，留到下一大回合开始时插队普攻）；按完整回合计，立即开始、优先于常规队列
         for u in sorted(self.units.values(), key=lambda x: (x.team, x.slot, x.uid)):
             if u.alive and self.statuses.has(u.uid, "抢占先机"):
                 self.queue.grant_now(u.team, u.uid)
+                self._preempt_armed_uids.add(u.uid)
                 self._mark_turn_opener(u.team, u.uid, "抢占先机", "抢占先机")
                 self._emit({"type": "效果", "effect": "额外回合", "unit": u.uid, "team": u.team,
                             "when": "大回合开始", "source": "抢占先机"})
@@ -988,11 +993,16 @@ class Engine(object):
             if side is None:
                 break
             self.turn = self.queue.turns[side]
-            self.begin_turn(side, uid, opener=self._turn_opener(side, uid))
+            opener = self._turn_opener(side, uid)
+            self.begin_turn(side, uid, opener=opener)
             u = self.units[uid]
-            if u.alive and not self._skip_action(uid):
-                self._act(u, from_queue=not self.queue.extra)
-                self._drain_extra()
+            try:
+                if u.alive and not self._skip_action(uid):
+                    self._act(u, from_queue=not self.queue.extra)
+                    self._drain_extra()
+            finally:
+                if opener == "抢占先机":
+                    self._preempt_armed_uids.discard(uid)
             # 本方一个回合结束；被控制跳过出手也计 1 个完整回合
             # （精灵试用 ft-vs-wspl：薇斯佩拉首回合 ses=-1 被跳过，下一回合 pr=2）
             self.end_turn(side)
@@ -1032,8 +1042,10 @@ class Engine(object):
 
     def choose_kind(self, u, consume=True):
         """按气势、回气储备与超杀封印决定本次出手的技能类别。"""
-        if self.statuses.has(u.uid, "抢占先机"):  # 抢占先机的那次出手固定普攻，用掉状态（不消耗回气储备）
+        if u.uid in self._preempt_armed_uids and self.statuses.has(u.uid, "抢占先机"):
+            # 抢占先机的那次出手固定普攻、用掉状态（不消耗回气储备）；回合中非大回合开始获得的留待下一大回合
             if consume:
+                self._preempt_armed_uids.discard(u.uid)
                 self.remove_status(u.uid, "抢占先机", "抢占先机")
             return "normal"
         vigour = u.vigour
