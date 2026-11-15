@@ -288,19 +288,68 @@ _BACK_STEPS = {
 }
 
 RETURN_TIMEOUT = 300.0   # 战斗中要等它打完（实测一场约 30 秒，长战斗留余量）
+PARK_CURSOR = (20, 20)   # 点完弹窗后移开光标，避免悬停高亮影响按钮探针
+STUCK_FOREGROUND_AFTER = 4
+STUCK_STEP_RETRIES = 8
+UNKNOWN_LOG_INTERVAL = 15.0
+
+
+def _reactivate_clicker(hwnd, clicker):
+    """连续点击弹窗未关闭时刷新子窗口目标并补发后台激活。"""
+    if getattr(clicker, "foreground", True):
+        return
+    if isinstance(hwnd, int) and not isinstance(hwnd, bool) and hasattr(clicker, "target"):
+        refreshed = arena_ui.find_cef_target(hwnd)
+        if refreshed:
+            clicker.target = refreshed
+    if hasattr(clicker, "target") and clicker.target:
+        arena_ui.background_activate(clicker.target)
+
+
+def _foreground_click_once(hwnd, step, log=None):
+    """后台点击连续无效时的短暂切前台点击兜底，点完尽量还原原前台窗口。"""
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.GetForegroundWindow.restype = wt.HWND
+    u32.SetForegroundWindow.argtypes = [wt.HWND]
+    u32.SetForegroundWindow.restype = wt.BOOL
+    previous = u32.GetForegroundWindow()
+    try:
+        if not arena_win32.force_foreground(hwnd):
+            return False
+        cx, cy = arena_ui.game_to_client(hwnd, step[0], step[1])
+        arena_win32.click_client(hwnd, cx, cy)
+        return True
+    except Exception as exc:  # noqa: BLE001 切前台兜底失败不中断既有重试
+        if log:
+            log("    回主界面：切前台兜底点击失败：%s" % exc)
+        return False
+    finally:
+        if previous and previous != hwnd:
+            try:
+                u32.SetForegroundWindow(previous)
+            except Exception:  # noqa: BLE001 还原前台失败只忽略
+                pass
 
 
 def return_to_setup(hwnd, clicker, timeout=RETURN_TIMEOUT, poll=0.6, settle=1.5,
                     log=None, sleep=None):
     """按当前界面逐步退回精灵试用摆阵主界面。
 
-    返回 True 表示已在主界面；超时返回 False；界面退到大厅抛 `LeftTrial`。
-    战斗中、VS 加载等不认识的界面只等待、不盲点。`sleep(秒)` 可注入（支持 ESC 中止）。
+    返回 True 表示已在主界面；超时或同一弹窗连续点击无响应返回 False；
+    界面退到大厅抛 `LeftTrial`。战斗中、VS 加载等不认识的界面只等待、不盲点。
+    `sleep(秒)` 可注入（支持 ESC 中止）。
     """
     pause = sleep or time.sleep
     start = time.time()
     last = None
+    same_step_state = None
+    same_step_clicks = 0
+    unknown_since = None
+    next_unknown_log = UNKNOWN_LOG_INTERVAL
     while time.time() - start < timeout:
+        if isinstance(hwnd, int) and not isinstance(hwnd, bool) and arena_win32.is_minimized(hwnd):
+            if not arena_ui.wait_until_restored(hwnd, log=log):
+                return False
         try:
             state = current_state(hwnd)
         except arena_ui.UiError:
@@ -315,15 +364,59 @@ def return_to_setup(hwnd, clicker, timeout=RETURN_TIMEOUT, poll=0.6, settle=1.5,
             last = state
             pause(poll)
             continue
-        if state != last and log and state is not None:
+        if state is None:
+            now = time.time()
+            if unknown_since is None:
+                unknown_since = now
+            elif log and now - unknown_since >= next_unknown_log:
+                log("    回主界面：等待界面切换中（已 %.0fs）…" % (now - unknown_since))
+                next_unknown_log += UNKNOWN_LOG_INTERVAL
+            last = None
+            pause(poll)
+            continue
+        unknown_since = None
+        next_unknown_log = UNKNOWN_LOG_INTERVAL
+        if state != last and log:
             log("    回主界面：当前是%s" % state_label(state))
         last = state
         step = _BACK_STEPS.get(state)
-        if step is not None:
-            clicker.click(*step)
-            pause(settle)
-        else:
+        if step is None:
+            same_step_state = None
+            same_step_clicks = 0
             pause(poll)
+            continue
+        if state != same_step_state:
+            same_step_state = state
+            same_step_clicks = 0
+        same_step_clicks += 1
+        if same_step_clicks > STUCK_STEP_RETRIES:
+            if log:
+                log("    回主界面：连续 %d 次点击%s仍未退出，停止等待。"
+                    % (STUCK_STEP_RETRIES, state_label(state)))
+            return False
+        move_fn = getattr(clicker, "move", None)
+        if same_step_clicks >= 2:
+            if log:
+                log("    回主界面：仍在%s，第 %d 次重试点击"
+                    % (state_label(state), same_step_clicks))
+            if callable(move_fn):
+                move_fn(*PARK_CURSOR)
+                pause(0.05)
+            _reactivate_clicker(hwnd, clicker)
+        if (same_step_clicks >= STUCK_FOREGROUND_AFTER
+                and isinstance(hwnd, int) and not isinstance(hwnd, bool)
+                and not getattr(clicker, "foreground", False)
+                and not arena_win32.is_minimized(hwnd)):
+            if log:
+                log("    回主界面：后台点击%s连续 %d 次未生效，尝试短暂切前台点一次"
+                    % (state_label(state), same_step_clicks - 1))
+            if not _foreground_click_once(hwnd, step, log=log):
+                clicker.click(*step)
+        else:
+            clicker.click(*step)
+        if callable(move_fn):
+            move_fn(*PARK_CURSOR)
+        pause(max(settle, 2.3) if same_step_clicks >= 2 else settle)
     return False
 
 

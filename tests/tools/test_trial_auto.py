@@ -1719,3 +1719,122 @@ def test_build_deps_passes_hero_skill_hp(monkeypatch):
     skill_hp = captured.get("hero_skill_hp")
     assert callable(skill_hp)
     assert skill_hp(exp) == {"left": 50000, "right": 0}
+
+
+# ---------------------------------------------------------------- 结算面板防卡死回归（2026-11-15）
+def test_trial_result_probes_tolerate_air_edge_and_reject_other_states(monkeypatch):
+    """Air奥奇结算面板 (186,420) 框角偏色且 (480,470) 易受文字/悬停偏移影响，探针不得因此误判为未知界面。"""
+    probes = _real_state_probes(monkeypatch)
+    result_pts = probes[ui_trial.STATE_RESULT]
+    assert len(result_pts) == 7
+    # 模拟 Air奥奇结算面板：原本脆弱的框角 (186,420) 与按钮中心文字 (480,470) 偏离很大
+    pixels = _pixels(
+        960,
+        560,
+        (40, 40, 40),
+        _probe_spots(
+            result_pts,
+            overrides={(186, 420): (109, 149, 186), (480, 470): (240, 240, 240)},
+        ),
+    )
+    assert ui_trial.match_state(None, ui_trial.STATE_RESULT, pixels=pixels, offset=(0, 0)) is True
+    for state, points in probes.items():
+        if state == ui_trial.STATE_RESULT:
+            continue
+        other = _pixels(960, 560, (40, 40, 40), _probe_spots(points))
+        assert ui_trial.match_state(None, ui_trial.STATE_RESULT, pixels=other, offset=(0, 0)) is False, state
+
+
+def test_return_to_setup_unhovers_and_falls_back_to_foreground_on_stuck_result(monkeypatch):
+    """结算面板连续点不掉时：每次点击后移开光标、重试时补发激活、达到阈值切前台兜底。"""
+    from tools.arena_rank import ui as arena_ui
+    from tools.arena_rank import win32 as arena_win32
+
+    states = [ui_trial.STATE_RESULT] * 4 + [ui_trial.STATE_TRIAL_SETUP]
+    _fake_states(monkeypatch, states)
+
+    activated = []
+    fg_clicks = []
+    monkeypatch.setattr(arena_ui, "find_cef_target", lambda _h: 222)
+    monkeypatch.setattr(arena_ui, "background_activate", lambda h: activated.append(h))
+    monkeypatch.setattr(arena_win32, "is_minimized", lambda _h: False)
+    monkeypatch.setattr(ui_trial, "_foreground_click_once",
+                        lambda hwnd, step, log=None: fg_clicks.append((hwnd, step)) or True)
+
+    class _MovingClicker(object):
+        def __init__(self):
+            self.target = 111
+            self.foreground = False
+            self.clicks = []
+            self.moves = []
+
+        def click(self, x, y):
+            self.clicks.append((x, y))
+
+        def move(self, x, y):
+            self.moves.append((x, y))
+
+    clicker = _MovingClicker()
+    logs = []
+    ok = ui_trial.return_to_setup(999, clicker, timeout=300, sleep=lambda _s: None, log=logs.append)
+    assert ok is True
+    # 前 3 次走后台点击，第 4 次改走短暂切前台兜底
+    assert clicker.clicks == [ui_trial.RESULT_OK] * 3
+    assert fg_clicks == [(999, ui_trial.RESULT_OK)]
+    assert clicker.target == 222
+    assert 222 in activated
+    assert ui_trial.PARK_CURSOR in clicker.moves
+    assert any("切前台" in line for line in logs)
+
+
+def test_return_to_setup_aborts_stuck_dialog_early_even_with_none_flicker(monkeypatch):
+    """同一弹窗连续重试超限（即使中间闪过 None）应尽早返回 False，不再死等 300s。"""
+    pattern = [ui_trial.STATE_RESULT, None] * (ui_trial.STUCK_STEP_RETRIES + 2)
+    _fake_states(monkeypatch, pattern)
+    clicker = FakeClicker()
+    logs = []
+    ok = ui_trial.return_to_setup(None, clicker, timeout=300, sleep=lambda _s: None, log=logs.append)
+    assert ok is False
+    assert len(clicker.clicks) == ui_trial.STUCK_STEP_RETRIES
+    assert any("停止等待" in line for line in logs)
+
+
+def test_clicker_reactivates_background_window_when_not_foreground(monkeypatch):
+    """窗口失焦后（如滚轮切过前台或用户切窗），后台点击前会补发 background_activate。"""
+    from tools.arena_rank import ui as arena_ui
+
+    activations = []
+    posted = []
+    monkeypatch.setattr(arena_ui, "background_activate", lambda h: activations.append(h))
+
+    class _User32(object):
+        def __init__(self):
+            self.fg = 888
+
+        def IsWindow(self, h):
+            return h == 111
+
+        def IsWindowVisible(self, _h):
+            return True
+
+        def GetWindowRect(self, _h, _ptr):
+            return 1
+
+        def GetForegroundWindow(self):
+            return self.fg
+
+        def PostMessageW(self, h, *_a):
+            posted.append(h)
+            return 1
+
+    u32 = _User32()
+    monkeypatch.setattr(arena_ui, "user32", u32)
+    clicker = arena_ui.Clicker(111, top=999)
+    assert activations == [111]
+    clicker.click(10, 10, settle=0)
+    # 窗口不在前台时补发过一次激活
+    assert activations == [111, 111]
+    # 窗口本身在前台时不重复发激活
+    u32.fg = 999
+    clicker.click(10, 10, settle=0)
+    assert activations == [111, 111]

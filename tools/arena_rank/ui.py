@@ -273,11 +273,22 @@ class Clicker(object):
 
     def refresh(self):
         """目标子窗口已失效或被切到屏外时重新找游戏窗口；返回当前目标。"""
-        if self.top and not _is_target_usable(self.target, self.top):
-            self.target = find_cef_target(self.top)
-            if not self.foreground:
-                background_activate(self.target)
+        if self.top and (self.target == self.top or not _is_target_usable(self.target, self.top)):
+            refreshed = find_cef_target(self.top)
+            if refreshed != self.target:
+                self.target = refreshed
+                if not self.foreground:
+                    background_activate(self.target)
         return self.target
+
+    def _ensure_background_active(self):
+        """窗口失焦后（如切前台滚轮/用户切窗）补发后台激活，避免 PostMessage 点击被丢弃。"""
+        if self.foreground:
+            return
+        get_fg = getattr(user32, "GetForegroundWindow", None)
+        fg = get_fg() if callable(get_fg) else 0
+        if fg not in (self.target, self.top):
+            background_activate(self.target)
 
     def _post_coords(self, x, y):
         if self.top and self.target == self.top:
@@ -298,6 +309,7 @@ class Clicker(object):
                 cx, cy = self._post_coords(x, y)
                 win32.click_client(self.target, cx, cy, settle=settle)
             return
+        self._ensure_background_active()
         px, py = self._post_coords(x, y)
         lparam = _mk_lparam(px, py)
         user32.PostMessageW(self.target, WM_MOUSEMOVE, 0, lparam)
