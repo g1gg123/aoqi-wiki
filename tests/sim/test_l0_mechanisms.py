@@ -364,3 +364,41 @@ def test_mid_round_preempt_is_not_consumed_on_normal_turn_and_fires_next_round()
     assert not eng.statuses.has("0:1", "抢占先机")
 
 
+def test_first_team_and_slot_order_persist_when_deaths_invert_alive_speed():
+    """L0-常规队列与先手 Q2（18 场精确阵亡反转 + 全库 462 场 0 队列重排）：
+    战中快方减员导致存活全队速度之和反落后于慢方后，第 2 大回合先手方与同队槽位队列均不重排。"""
+    u0_front = make_unit(0, 1, 0, hp=50, pa=100, pd=0, md=0, speed=1618)
+    u0_back = make_unit(0, 2, 1, hp=10000, pa=100, pd=0, md=0, speed=1534)
+    u1_front = make_unit(1, 3, 0, hp=10000, pa=500, pd=0, md=0, speed=1498)
+    u1_back = make_unit(1, 4, 1, hp=10000, pa=100, pd=0, md=0, speed=1549)
+    eng = Engine(make_input([u0_front, u0_back, u1_front, u1_back], challenger=0), plugins={}, handlers={})
+    eng.begin()
+
+    eng._play_round(1)
+    r1_actors = [e.get("actor") for e in eng.log if e.get("type") == "出手" and e.get("round") == 1]
+    # 开战 队0 总速 3152 > 队1 3047：队0 先手；同队严格按槽位序（1:3 speed=1498 先于 1:4 speed=1549）
+    assert r1_actors == ["0:1", "1:3", "0:2", "1:4"]
+    assert not eng.units["0:1"].alive
+
+    # 进入第 2 大回合：队0 仅剩存活速度 1534 < 队1 存活总速 3047，但先手方仍维持队0
+    eng._play_round(2)
+    r2_actors = [e.get("actor") for e in eng.log if e.get("type") == "出手" and e.get("round") == 2]
+    assert r2_actors == ["0:2", "1:3", "1:4"]
+
+
+def test_status_stat_changes_do_not_alter_slot_queue_order():
+    """L0-常规队列与先手 Q2：双防/属性状态修改及深槽位更高初始速度均不重排同队常规队列（始终按 slot）。"""
+    u_slow_slot0 = make_unit(0, 1, 0, hp=10000, pa=100, pd=0, md=0, speed=100)
+    u_fast_slot1 = make_unit(0, 2, 2, hp=10000, pa=100, pd=0, md=0, speed=900)
+    u_enemy = make_unit(1, 3, 0, hp=100000, pa=10, pd=0, md=0, speed=5000)
+    eng = Engine(make_input([u_slow_slot0, u_fast_slot1, u_enemy], challenger=0), plugins={}, handlers={})
+    eng.begin()
+    eng.add_status("0:1", Status("双防提升", "测试", tags=("正面",),
+                                 params={"value": 0.5}), "测试")
+    eng._play_round(1)
+    r1_team0 = [e.get("actor") for e in eng.log
+                if e.get("type") == "出手" and e.get("round") == 1 and str(e.get("actor", "")).startswith("0:")]
+    assert r1_team0 == ["0:1", "0:2"]
+
+
+
