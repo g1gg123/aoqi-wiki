@@ -359,6 +359,75 @@ await check("gridHighlights 纯函数：契约/召唤进 summon、神使不进�
   assert(hl.summon.includes(3) && hl.effect.includes(3), "格 3 应同时具备 summon 与 effect 高亮");
 });
 
+// ---------------------------------------------------------------- 9. 契约兽也能授予元能技 / 施放幻元技
+// 主人口径 2026-11-16：契约兽的元能技、幻元技、英雄技都可用。契约兽 = 独立占格的契约/召唤精灵。
+await check("契约兽授予元能技：独立占格契约兽作元素师进候选与资格判定，神使不进", () => {
+  const byRace = {
+    1000: { name: "主人" },
+    7396: { name: "极", element_skill: 507396 },
+  };
+  const elementSkills = [{ id: 507396, name: "灵初元素极转换技", modeled: true }];
+  // 契约兽 7396 独立占 8 号格（ar=0）
+  const withContract = side.normalizeSide({
+    formation: { ps: [{ p: 0, r: 1000, ar: 0, a: { p: 8, r: 7396 } }], sc: {} },
+  });
+  const candidates = side.elementSkillCandidates(withContract, byRace, elementSkills);
+  assert(candidates.length === 1, "契约兽授予的元能技没进候选：" + candidates.length);
+  assert(candidates[0].granters.length === 1 && candidates[0].granters[0].slot === 8,
+    "授予者应为 8 号格的契约兽");
+  assert(side.isElementSkillValid(withContract, 507396, byRace) === true, "契约兽授予的元能技判成无资格");
+
+  // 只有主精灵、没有契约兽时仍然无候选
+  const withoutContract = side.normalizeSide({ formation: { ps: [{ p: 0, r: 1000 }], sc: {} } });
+  assert(side.elementSkillCandidates(withoutContract, byRace, elementSkills).length === 0, "没有元素师却有候选");
+
+  // 神使（ar=2 同格）不占自己的格 → 不进授予者池
+  const servant = side.normalizeSide({
+    formation: { ps: [{ p: 0, r: 1000, ar: 2, a: { p: 0, r: 7396 } }], sc: {} },
+  });
+  assert(side.elementSkillCandidates(servant, byRace, elementSkills).length === 0, "神使被当成元素师授予者");
+  assert(side.isElementSkillValid(servant, 507396, byRace) === false, "神使被当成元能技授予者");
+});
+
+await check("契约兽的元能技失效清除：契约兽下阵后清除，神使不顶替", () => {
+  const selfSkillIds = new Set([744701]);
+  const byRace = { 1000: { name: "主人" }, 7396: { name: "极", element_skill: 507396 }, 7447: { name: "诺雅", self_element_skill: 744701 } };
+  const prev = side.normalizeSide({
+    formation: {
+      ps: [{ p: 0, r: 1000, ar: 0, a: { p: 8, r: 7396 } }, { p: 4, r: 7447 }],
+      sc: { ts: { s: [{ i: 507396, s: [{ p: 0, i: 0 }] }, { i: 744701, s: [{ p: 4, i: 1 }] }] } },
+    },
+  });
+  const next = side.normalizeSide({
+    formation: {
+      ps: [{ p: 0, r: 1000 }, { p: 4, r: 7447 }],
+      sc: { ts: { s: [{ i: 507396, s: [{ p: 0, i: 0 }] }, { i: 744701, s: [{ p: 4, i: 1 }] }] } },
+    },
+  });
+  const res = side.cleanInvalidElementSkill(next, prev, byRace, selfSkillIds);
+  assert(res.cleared === true, "契约兽下阵后元能技应被清除");
+  assert(side.elementSkillOf(res.side, selfSkillIds) === null, "清除后仍有元能技");
+  assert(side.selfElementSkillsOf(res.side, selfSkillIds).length === 1, "幻元技被误删");
+});
+
+await check("transformCasters：主精灵与独立契约/召唤进池、神使不进、格式保留 main 标记", () => {
+  const s = side.normalizeSide({
+    formation: {
+      ps: [
+        { p: 0, r: 1000, ar: 2, a: { p: 0, r: 2000 } },
+        { p: 1, r: 1001, ar: 0, a: { p: 3, r: 2001 } },
+        { p: 4, r: 1002, ar: 1, a: { p: 7, r: 2002 } },
+        { p: 8, r: 1003 },
+      ],
+      sc: {},
+    },
+  });
+  const casters = side.transformCasters(s);
+  assert(JSON.stringify(casters.map((x) => [x.slot, x.main]))
+    === JSON.stringify([[0, true], [1, true], [3, false], [4, true], [7, false], [8, true]]),
+    "施放者池格号/主精灵标记不符：" + JSON.stringify(casters));
+});
+
 const failed = results.filter((r) => !r.ok);
 for (const r of results) console.log((r.ok ? "通过" : "失败") + "  " + r.name + (r.ok ? "" : "：" + r.why));
 console.log("通过 " + (results.length - failed.length) + "/" + results.length);

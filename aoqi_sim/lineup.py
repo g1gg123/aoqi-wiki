@@ -1170,8 +1170,9 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
     # 幻元技：按**实际解析出的背包实例**校验施放者与下标（皮肤按皮肤自己的 transformSkillNo，不按本体猜）
     mains = {e["p"]: {"r": e["r"]} for e in entries}
     side = {"formation": {"ps": decoded.get("ps"), "sc": decoded.get("sc")}}
-    transform_errors, _found = _side_transform_errors(src, side, name, mains, self_element_skill_ids(src),
-                                                      warnings=warnings)
+    transform_errors, _found = _side_transform_errors(
+        src, side, name, mains, self_element_skill_ids(src), warnings=warnings,
+        casters=_transform_casters(mains, links, src))
     errors += transform_errors
     return errors
 
@@ -1235,14 +1236,44 @@ def _entry_slot(entry):
     return slot if _is_slot(slot) else None
 
 
-def _side_transform_errors(src, side, name, mains, self_skill_ids, warnings=None):
+def _transform_casters(mains, links, src=None):
+    """主精灵 + **独立占格的契约/召唤精灵** → {格号: {"p": 格号, "r": raceId}}，供转换技授予/施放校验。
+
+    神使与主人同格、不占自己的格，不进施放者池；`ar=2` 却写了别的格的结构错误按独立占格处理
+    （与 `_validate_side_entries` 的 seats 口径一致）。契约兽的元能技/幻元技/英雄技都可用（主人口径 2026-11-16）。
+    """
+    out = {}
+    for slot, occupant in (mains or {}).items():
+        if isinstance(occupant, dict) and occupant.get("r") is not None:
+            out[slot] = {"p": slot, "r": occupant.get("r")}
+    for item in links or ():
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        entry, linked = item[0], item[1]
+        if not isinstance(linked, dict) or not _is_slot(linked.get("p")) \
+                or isinstance(linked.get("r"), bool) or not isinstance(linked.get("r"), int):
+            continue
+        same_cell = (entry.get("ar") == 2 and linked.get("p") == entry.get("p")
+                     and carry_kind(src, entry.get("r"), linked.get("r")) == "神使")
+        if same_cell:
+            continue
+        out.setdefault(linked["p"], {"p": linked["p"], "r": linked["r"]})
+    return out
+
+
+def _side_transform_errors(src, side, name, mains, self_skill_ids, warnings=None, casters=None):
     """转换技条目校验（试用与 PVP 我方都是**拒绝**，不是警告）。
 
+    `mains` 是主精灵（键为格号）；`casters` 缺省时等于 `mains`，给出时应包含**主精灵与独立占格的
+    契约/召唤精灵**——元能技的施放者（元素师/赋能师）与幻元技的施放者（幻元师）都可以是契约兽
+    （主人 2026-11-16 口径：契约兽的元能技、幻元技、英雄技都可用）。主精灵优先（契约兽自己占格，
+    与主人不同格，实际不会撞）。
+
     规则：
-    - 元能技（元素技/赋能技，非幻元技）：必须被本方某只上阵主精灵按实际 raceId 的 element_skill_of 持有；
-      否则拒绝。转换技配置表不可用时不能判定：只给警告，不拒绝。
-    - 幻元技：`p` 必须是本方主精灵所在格（幻元技的 `p` 是施放者自己），且该格精灵按实际 raceId 的
-      `transformSkillNo` 恰好持有这个幻元技；
+    - 元能技（元素技/赋能技，非幻元技）：必须被本方某只上阵主精灵或独立契约/召唤精灵按实际 raceId 的
+      element_skill_of 持有；否则拒绝。转换技配置表不可用时不能判定：只给警告，不拒绝。
+    - 幻元技：`p` 必须是本方主精灵或独立契约/召唤精灵所在格（幻元技的 `p` 是施放者自己），且该格精灵按
+      实际 raceId 的 `transformSkillNo` 恰好持有这个幻元技；
     - 幻元技：同一施放者格至多一条，出现两条则拒绝（「幻元技施放者 N 号格重复」）；
     - 幻元技：`i` 必须是配置可选属性列表里的下标；
     - 同一只精灵不能同时被元素技与幻元技改属性（元素技目标格 ∩ 幻元技施放者格 = 空）。
@@ -1252,6 +1283,16 @@ def _side_transform_errors(src, side, name, mains, self_skill_ids, warnings=None
     specs = _transform_entries(side)
     if specs is None:
         return ["%s：阵型代码里的元素技列表 ts.s 格式不对" % name], set()
+    # 授予者/施放者池：缺省只有主精灵；上层给出 casters 时还包含**独立占格的契约/召唤精灵**
+    # （契约兽可以是元素师/赋能师/幻元师，主人口径 2026-11-16）。主精灵优先，同格只留一个。
+    pool = {}
+    for slot, occupant in (mains or {}).items():
+        if isinstance(occupant, dict) and occupant.get("r") is not None:
+            pool[slot] = occupant
+    for slot, occupant in (casters or {}).items():
+        if slot in pool or not isinstance(occupant, dict) or occupant.get("r") is None:
+            continue
+        pool[slot] = occupant
     errors, found = [], set()
     element_slots, self_slots = set(), set()
     transform_skills = (src or {}).get("transform_skills")
@@ -1301,11 +1342,10 @@ def _side_transform_errors(src, side, name, mains, self_skill_ids, warnings=None
                 continue
             has_holder = any(
                 (element_skill_of(src, occupant.get("r")) or {}).get("id") == skill_id
-                for occupant in mains.values()
-                if isinstance(occupant, dict) and occupant.get("r") is not None
+                for occupant in pool.values()
             )
             if not has_holder:
-                errors.append("%s：元能技 %s 需要上阵持有它的元素师（本方上阵主精灵里没有）"
+                errors.append("%s：元能技 %s 需要上阵持有它的元素师（本方上阵主精灵与契约/召唤精灵里都没有）"
                               % (name, skill_id))
             continue
         found.add(skill_id)
@@ -1322,9 +1362,10 @@ def _side_transform_errors(src, side, name, mains, self_skill_ids, warnings=None
         if "i" not in first:
             errors.append("%s：幻元技 %s 缺少所选属性下标" % (name, skill_id))
             continue
-        occupant = mains.get(slot)
+        occupant = pool.get(slot)
         if occupant is None:
-            errors.append("%s：幻元技 %s 的施放者 %d 号格没有主精灵" % (name, skill_id, slot + 1))
+            errors.append("%s：幻元技 %s 的施放者 %d 号格没有主精灵或契约/召唤精灵"
+                          % (name, skill_id, slot + 1))
             continue
         index = first.get("i")
         if isinstance(index, bool) or not isinstance(index, int) or index < 0 \
@@ -1442,8 +1483,10 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None,
     if not (isinstance(affix, int) and not isinstance(affix, bool) and 0 <= affix <= 9):
         errors.append("%s：阵型加成应为 0–9 的整数" % name)
     # 幻元技与元能技条目（按官方类型判定）：非法一律**拒绝**（试用与 PVP 我方同口径）
+    # 元能技授予者与幻元技施放者可以是主精灵，也可以是**独立占格的契约/召唤精灵**（主人口径 2026-11-16）
     transform_errors, _found = _side_transform_errors(src, side, name, mains, self_element_skill_ids(src),
-                                                      warnings=warnings)
+                                                      warnings=warnings,
+                                                      casters=_transform_casters(mains, links, src))
     errors += transform_errors
     # ---- 第五点新增：结构性校验（本体去重、英雄技资格、携带关系、方案、覆盖、插件）----
     _validate_side_entries(src, side, team, errors, plugins)

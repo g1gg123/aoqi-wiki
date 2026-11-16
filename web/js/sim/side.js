@@ -878,15 +878,33 @@ export function gridHighlights(side, selfSkillIds) {
 }
 
 // ---------------------------------------------------------------- 元能技资格纯函数
+// 授予者池 = 主精灵 + **独立占格的契约/召唤精灵**（契约兽可以是元素师/赋能师/幻元师，
+// 主人口径 2026-11-16：契约兽的元能技、幻元技、英雄技都可用）。神使与主人同格，不进池。
+export function transformCasters(side) {
+  const out = [];
+  for (const u of unitList(side || emptySide())) {
+    if (u.role === "link" && !(u.entry && Number(u.entry.ar) === 2 && u.kind === "神使")) {
+      if (Number.isInteger(Number(u.slot))) {
+        out.push({ slot: Number(u.slot), race: u.race, main: false });
+      }
+      continue;
+    }
+    if (u.role === "main" && Number.isInteger(Number(u.slot))) {
+      out.push({ slot: Number(u.slot), race: u.race, main: true });
+    }
+  }
+  return out;
+}
+
 export function elementSkillCandidates(side, byRace, elementSkills) {
-  const mains = ((side && side.formation && side.formation.ps) || []).slice().sort((a, b) => a.p - b.p);
+  const casters = transformCasters(side).slice().sort((a, b) => a.slot - b.slot);
   const grantorsBySkill = {};
-  for (const m of mains) {
-    const meta = (byRace && byRace[m.r]) || {};
+  for (const m of casters) {
+    const meta = (byRace && byRace[m.race]) || {};
     const skillId = meta.element_skill;
     if (skillId != null) {
       const list = grantorsBySkill[skillId] || (grantorsBySkill[skillId] = []);
-      list.push({ slot: m.p, race: m.r, name: meta.name || "" });
+      list.push({ slot: m.slot, race: m.race, name: meta.name || "" });
     }
   }
   const out = [];
@@ -903,9 +921,8 @@ export function elementSkillCandidates(side, byRace, elementSkills) {
 export function isElementSkillValid(side, skillId, byRace) {
   if (skillId == null || skillId === "") return false;
   const targetId = Number(skillId);
-  const mains = ((side && side.formation && side.formation.ps) || []);
-  return mains.some((m) => {
-    const meta = (byRace && byRace[m.r]) || {};
+  return transformCasters(side).some((m) => {
+    const meta = (byRace && byRace[m.race]) || {};
     return Number(meta.element_skill) === targetId;
   });
 }

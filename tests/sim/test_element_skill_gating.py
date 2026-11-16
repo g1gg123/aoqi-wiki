@@ -428,3 +428,95 @@ def test_对手_tsd_含两只幻元师时_self_elements_只有一条且_self_ele
     # 第二条 1318 亚咪被忽略，保持原属性 26，并追加警告
     assert next(u for u in units if u["uid"] == "1:1318")["element"] == "26"
     assert any("一阵只能有一个幻元技生效，已忽略 507390（2 号格）" in w for w in _warnings), _warnings
+
+
+# ---------------------------------------------------------------- 6. 契约兽也能授予元能技 / 施放幻元技
+# 主人口径 2026-11-16：契约兽的元能技、幻元技、英雄技都是可使用的。契约兽 = 独立占格的契约/召唤精灵，
+# 它可以是元素师/赋能师（元能技授予者）、幻元师（幻元技施放者）。神使与主人同格，不进施放者池。
+def _contract_side(link_race, ts, ar=None, link_slot=8, main_race=9999):
+    entry = {"p": 0, "r": main_race, "a": {"p": link_slot, "r": link_race}}
+    if ar is not None:
+        entry["ar"] = ar
+    return {
+        "formation": {
+            "ps": [entry],
+            "sc": {"ts": ts},
+        },
+        "extras": {},
+        "affix": 0,
+        "scene_plugins_off": [],
+        "scene_plugins_add": [],
+        "pvp": None,
+    }
+
+
+def test_契约兽作为元素师可以授予元能技():
+    """契约兽（独立占格 8 号）持有元素技 507006、目标是主人 0 号格 → 校验通过。"""
+    src = make_src()
+    side = _contract_side(7505, {"s": [{"i": SKILL_ELEMENT_ISAAC, "s": [{"p": 0, "i": 0}]}]})
+    assert validate_side(src, side, 0) == []
+
+
+def test_契约兽作为元素师改属性走阵型代码应用():
+    """同一份阵容走转换技应用：目标格属性真的被改成神灵 26，契约兽自己也挂上[元素活化]。"""
+    from aoqi_sim.inputs import ELEMENT_SKILLS, _apply_formation_code
+
+    src = make_src()
+    src["transform_skills"] = dict(TRANSFORM_SKILLS)
+    sections = ELEMENT_SKILLS[SKILL_ELEMENT_ISAAC]
+    code_text = "{v0ps[{p0r9999ar0a{p8r7505}}]sc{ts{s[{s[{p0i0}]i507006}]}}}"
+    decoded = decode(formation_code(code_text))
+    units = [{"uid": "0:100", "team": 0, "race_id": 9999, "base_race_id": 9999, "slot": 0,
+              "element": "21", "name": "主人", "plugins": []},
+             {"uid": "0:208", "team": 0, "race_id": 7505, "base_race_id": 7505, "slot": 8,
+              "element": "21", "name": "契约以撒", "plugins": []}]
+    warnings = []
+    result = _apply_formation_code(src, formation_code(code_text), decoded, units, warnings)
+    assert units[0]["element"] == "26"
+    assert any(p["id"] == "元素技:507006:0:100" for p in units[0]["plugins"] if isinstance(p, dict))
+    assert result["formation_code"]["element_skills"][0]["skill_id"] == SKILL_ELEMENT_ISAAC
+    assert not any("未建模" in w for w in warnings), warnings
+    assert sections["element"] == "26"
+
+
+def test_契约兽作为幻元师可以施放幻元技():
+    """契约兽（独立占格 8 号）持有幻元技 507560，施放者写 8 号格、下标 0 → 校验通过。"""
+    src = make_src()
+    side = _contract_side(7560, {"s": [{"i": SKILL_SELF_KHUNWU, "s": [{"p": 8, "i": 0}]}]})
+    assert validate_side(src, side, 0) == []
+
+
+def test_PVP_我方契约兽也能授予元能技():
+    """PVP 我方走阵型代码 + 背包：契约兽（实例 7505，独立占 8 号格）持有 507006 → 校验通过。"""
+    from aoqi_sim.lineup import _validate_decoded_formation
+
+    src = make_src()
+    roster = {"pets": [
+        {"instance_id": 101, "race_id": 9999, "name": "普通精灵", "power": 1, "hp": 1,
+         "speed": 1, "raw": {}},
+        {"instance_id": 102, "race_id": 7505, "name": "以撒", "power": 1, "hp": 1,
+         "speed": 1, "raw": {}},
+    ]}
+    code = formation_code("{ps[{p0r9999a{p8r7505}ar0}]sc{ts{s[{s[{p0i0}]i507006}]}}}")
+    assert _validate_decoded_formation(src, code, roster, name="我方") == []
+
+
+def test_神使不能当元能技授予者():
+    """神使与主人同格（ar=2，格号同主人），不占自己的格 → 不进施放者池，仍按未上阵拒绝。"""
+    src = make_src()
+    side = _contract_side(7505, {"s": [{"i": SKILL_ELEMENT_ISAAC, "s": [{"p": 0, "i": 0}]}]},
+                          ar=2, link_slot=0)
+    errors = validate_side(src, side, 0)
+    assert any("需要上阵持有它的元素师" in e for e in errors), errors
+
+
+def test_元能技未上阵持有者的报错文案含契约召唤():
+    """拒绝文案要写明「主精灵与契约/召唤精灵里都没有」，不误导成只查主精灵。"""
+    src = make_src()
+    side = {
+        "formation": {"ps": [{"p": 0, "r": 9999}],
+                      "sc": {"ts": {"s": [{"i": SKILL_ELEMENT_ISAAC, "s": [{"p": 0, "i": 0}]}]}}},
+        "extras": {}, "affix": 0, "scene_plugins_off": [], "scene_plugins_add": [], "pvp": None,
+    }
+    errors = validate_side(src, side, 0)
+    assert any("主精灵与契约/召唤精灵里都没有" in e for e in errors), errors

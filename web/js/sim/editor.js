@@ -285,7 +285,7 @@ export async function render(c, params) {
       eleInvalid ? keepCurrent(curEleId, eleCandidateIds, "原值无资格") : null);
 
     const eleReason = eleCandidates.length ? null
-      : el("div", { class: "muted" }, "本方上阵主精灵里没有元素师/赋能师，元能技不可选。");
+      : el("div", { class: "muted" }, "本方上阵主精灵与契约/召唤精灵里没有元素师/赋能师，元能技不可选。");
     const eleWarn = eleInvalid ? el("div", { class: "sim-warn" },
       "元能技 " + curEleId + " 不属于当前上阵的元素师（原值无资格），运行会被后端拒绝；请改选或清空。") : null;
     const eleTargetSelect = curEleId ? el("select", {
@@ -295,10 +295,11 @@ export async function render(c, params) {
     },
       [...new Set(occupants.map((o) => o.slot))].map((slot) => el("option", { value: slot, selected: curEle.targetSlot === slot }, "目标 " + (slot + 1) + " 号格"))) : null;
 
-    // 幻元技（规格 2026-10-12 第 4 节）：每只上阵且持有幻元技的主精灵各自一行
-    const phantomHolders = mains
-      .map((entry) => ({ slot: entry.p, race: entry.r, skill: (byRace[entry.r] || {}).self_element_skill }))
-      .filter((x) => x.skill != null);
+    // 幻元技（规格 2026-10-12 第 4 节）：每只上阵且持有幻元技的单位各自一行；
+    // 持有者可以是主精灵，也可以是**独立占格的契约/召唤精灵**（契约兽的元能技/幻元技/英雄技都可用，主人口径 2026-11-16）
+    const phantomHolders = S.transformCasters(side)
+      .filter((u) => (byRace[u.race] || {}).self_element_skill != null)
+      .map((u) => ({ slot: u.slot, race: u.race, main: u.main, skill: byRace[u.race].self_element_skill }));
     const curSelfSkills = S.selfElementSkillsOf(side, selfSkillIds);
     const orphanSelfSkills = curSelfSkills.filter((cs) => !phantomHolders.some((h) => h.slot === cs.casterSlot));
 
@@ -332,7 +333,8 @@ export async function render(c, params) {
           ? el("option", { value: String(seg.index), selected: true }, "代码原值下标 " + seg.index) : null);
 
       phantomRows.push(el("div", { class: "sim-field-row" },
-        el("span", {}, (holder.slot + 1) + " 号格 " + shortName(names[holder.race] || holder.race) + "："),
+        el("span", {}, (holder.slot + 1) + " 号格 " + shortName(names[holder.race] || holder.race)
+          + (holder.main ? "" : "（契约兽）") + "："),
         attrSelect));
     }
 
