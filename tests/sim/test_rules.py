@@ -86,6 +86,42 @@ def test_rule_status_records_round20_residual_updates():
     assert "captain 2026-11-10 批准" in mianshang
 
 
+def test_rule_status_l0_l1_sync_2026_11_16():
+    """本轮 L0 六卡 + L1 五卡的 RULE_STATUS 同步锁。
+
+    只改状态文案，不把仍有精确留档的项（强化之力每大回合恢复、[神命启示]100 点、926761）
+    洗成“已验证”。文本锁同时防止后续把已闭环的 Q 退回旧的“待验证/待研究”。
+    """
+    assert RULE_STATUS["连携触发"].startswith("已验证")
+    assert "Q4" in RULE_STATUS["连携触发"] and "2026-11-15" in RULE_STATUS["连携触发"]
+    assert RULE_STATUS["连携储备"].startswith("部分验证")
+    assert "264/264" in RULE_STATUS["连携储备"] and "7/7" in RULE_STATUS["连携储备"]
+
+    dodge = RULE_STATUS["闪避灵力"]
+    assert dodge.startswith("已验证")
+    assert "r27" in dodge and "l1-dodge-afterhit" in dodge and "12 场" in dodge
+
+    hit_gain = RULE_STATUS["受击回气"]
+    assert hit_gain.startswith("已验证")
+    assert "r27" in hit_gain and "r29" in hit_gain and "max_vigour" in hit_gain
+
+    passive = RULE_STATUS["灵初被动气势"]
+    assert passive.startswith("已验证")
+    assert "Q3 已由 r29" in passive
+    assert "（2026-10-21，待验证）" not in passive
+
+    strengthen = RULE_STATUS["强化与抵抗之力"]
+    assert "强化之力每大回合恢复" in strengthen       # 未被主人口径覆盖的精确留档项
+    assert "未验证" in strengthen and "926761" in strengthen
+    assert "88 档" in strengthen and "受击目标付款" in strengthen
+
+    immune = RULE_STATUS["免疫之力"]
+    assert "[神命启示]" in immune and "待验证" in immune
+
+    assert "r26-l0-preempt-v3" in RULE_STATUS["抢占先机"]
+    assert "r25" in RULE_STATUS["通灵收集R2强化档"]
+
+
 def test_side_order_and_first_side():
     units = [U("0:1", 4, 300), U("0:2", 0, 100), U("0:3", 2, 200)]
     assert side_order(units, "slot") == ["0:2", "0:3", "0:1"]

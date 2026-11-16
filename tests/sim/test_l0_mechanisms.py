@@ -401,4 +401,48 @@ def test_status_stat_changes_do_not_alter_slot_queue_order():
     assert r1_team0 == ["0:1", "0:2"]
 
 
+def _element_506496_engine(target_race, king_power, target_tags=()):
+    """真实 506496 元素技 + 6496 精灵插件的最小开战场景（不经过插件文件改动）。"""
+    from aoqi_sim.plugins import load_dir
+
+    king = make_unit(0, 1, 0, hp=10 ** 6, speed=300, race_id=6496,
+                     plugins=["精灵:6496:幻梦成真"])
+    king["panel"]["强化之力"] = king_power
+    target = make_unit(0, 2, 1, hp=10 ** 6, speed=100, race_id=target_race,
+                       plugins=[{"id": "元素技:506496", "params": {"caster": "0:1"}}],
+                       tags=list(target_tags))
+    enemy = make_unit(1, 3, 0, hp=10 ** 6, speed=250)
+    inp = make_input([king, target, enemy])
+    inp["sources"] = {"formation_code": {"element_skills": [
+        {"skill_id": 506496, "caster_uid": "0:1", "target_uid": "0:2"}]}}
+    eng = Engine(inp, plugins=load_dir("plugins"), handlers={})
+    eng.begin()
+    return eng
+
+
+def test_element_506496_non_dream_target_gets_no_power_and_no_reserve():
+    """L0 r26：506496 对非梦之队 7514 只加[幻梦成真]/标签，不赋 220 强化之力；206496 不能挂[回气储备]。"""
+    eng = _element_506496_engine(7514, 0)
+    target = eng.units["0:2"]
+    assert "灵初梦之队" in target.tags
+    assert eng.statuses.has("0:2", "幻梦成真")
+    assert eng.powers[("0:2", "强化之力")] == 0
+
+    eng.current_kind = "ultimate"
+    eng.fire("出手结算后", actor=eng.units["0:1"])
+    assert not eng.statuses.has("0:2", "回气储备")
+
+
+def test_element_506496_dream_target_gets_220_power_and_can_take_reserve():
+    """L0 r26 正对照：506496 对灵初梦之队 6510 赋 220 强化之力；206496 可正常挂[回气储备]。"""
+    eng = _element_506496_engine(6510, 110, target_tags=("灵初梦之队",))
+    target = eng.units["0:2"]
+    assert eng.powers[("0:2", "强化之力")] == 220
+    assert not eng.statuses.has("0:2", "幻梦成真")
+
+    eng.current_kind = "ultimate"
+    eng.fire("出手结算后", actor=eng.units["0:1"])
+    assert eng.statuses.has("0:2", "回气储备")
+
+
 

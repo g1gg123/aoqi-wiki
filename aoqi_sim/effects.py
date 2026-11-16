@@ -90,7 +90,7 @@ IMPLEMENTED = {
     "累计伤害触发": {"counter": "str", "threshold": "count", "max_triggers": "count",
                     "effects": "effects", "reset_excess?": "bool", "damage?": "damage_note"},
     "分配状态": {"name": "str", "count": "count", "charges?": "count", "duration?": "duration",
-              "tags?": "tags", "params?": "dict"},
+              "tags?": "tags", "params?": "dict", "cost?": "cost"},
     "复制状态汇总": {"names": "string_list", "caps": "number_map"},
     "借出暴击率": {"max": "number"},
     "献祭生命": {"value": "number"},
@@ -763,11 +763,29 @@ def apply_effect(engine, effect, targets, ctx, source):
                          key=lambda unit: (unit.slot, unit.uid))
         if not ordered:
             return
+        params = dict(effect.get("params") or {})
+        cost = effect.get("cost")
+        if cost is not None:
+            # 88 档「合计 3 次」的整句付费（主人 2026-11-14 裁定）：受击目标付一次，
+            # 付得起 = 满效果；付不起 = fallback（这两处是「仅获得气势之种」⇔ 灵盾之种不落）。
+            target = ctx.get("target")
+            payer_uid = (target.uid if target is not None
+                         and target.uid in engine.units and engine.units[target.uid].alive
+                         else ordered[0].uid)
+            mode, fallback = _power_cost_branch(engine, cost, payer_uid, source)
+            if mode == "skip":
+                return
+            if mode == "replace":
+                for nested in fallback["effects"]:
+                    apply_effect(engine, nested, targets, ctx, source)
+                return
+            if mode == "params":
+                params.update(fallback["params"])
         for index in range(effect["count"]):
             unit = ordered[index % len(ordered)]
             engine.add_status(unit.uid, Status(effect["name"], source, charges=effect.get("charges", 1),
                                                duration=effect.get("duration"), tags=effect.get("tags") or (),
-                                               params=effect.get("params") or {}), source)
+                                               params=params), source)
     elif name == "复制状态汇总":
         owner = ctx.get("owner")
         if owner is None:

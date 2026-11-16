@@ -16,7 +16,7 @@ import re
 
 from aoqi_client.formation_code import (FormationCodeError, base_race_of, build_slots, decode,
                                         encode, pets_by_base, race_info)
-from aoqi_client.panel import panel_from_codes, template_key
+from aoqi_client.panel import template_key
 from aoqi_client.summon import base_race
 
 from .carry import MODELED_KINDS, carry_kind, owner_has_carry, carry_support_reason, book_effects_for
@@ -38,7 +38,8 @@ from .presets import PresetError, build_scene
 from .scheme import (SCHEME_COUNT, SCHEME_KEYS, SchemeError, active_index, astrolabe_quota,
                      astrolabe_quota_from_code, normalize_scheme,
                      normalize_schemes, scheme_codes, validate_astrolabe_code, validate_scheme)
-from .sources import _legend, _skill_desc, panel_from_raw, template_panel
+from .sources import (_legend, _skill_desc, dictionary_max_vigour, panel_from_codes_compat,
+                      panel_from_raw, template_panel)
 from .transform import (SELF_ELEMENT_SKILL, element_skill_attribute, element_skill_of,
                         self_element_skill_ids, self_element_skill_of, transform_skill,
                         transform_type)
@@ -253,12 +254,16 @@ def _attack_kind_of(pet):
 def _unit_skeleton(src, entry, team, fid, panel):
     race = int(entry["r"])
     pet = (src.get("dictionary") or {}).get(str(race)) or {}
-    return {"uid": uid_of(team, fid), "team": team, "fighter_id": fid, "race_id": race,
+    unit = {"uid": uid_of(team, fid), "team": team, "fighter_id": fid, "race_id": race,
             "element": _dictionary_element(src, race), "name": pet.get("orgName") or str(race),
             "slot": entry["p"], "panel": panel,
             "skills": {"normal": skill_entry(src, pet.get("norSkillNo")),
                        "ultimate": skill_entry(src, pet.get("ultSkillNo"))},
             "relation": None, "plugins": [], "tags": [], "initial": None}
+    # 满气势档位在单位骨架阶段就按图鉴确定，预览与运行读同一份；100 档不写字段。
+    if dictionary_max_vigour(src, race) == 150:
+        unit["max_vigour"] = 150
+    return unit
 
 
 def _whiteboard_unit(src, entry, extra, team, fid, hero, errors=None):
@@ -423,8 +428,7 @@ def _rebuild_panel(src, race, codes, where, errors, warnings):
     if base is None:
         errors.append("%s raceId %s 没有基础数据，无法按当前养成方案重算面板" % (where, race))
         return None
-    panel, w = panel_from_codes(codes, base, src["cfg"], src.get("star_plans"), src.get("stage_plans"),
-                                src.get("equip_names"))
+    panel, w = panel_from_codes_compat(codes, base, src)
     warnings += ["%s：%s" % (where, x) for x in w]
     return panel
 

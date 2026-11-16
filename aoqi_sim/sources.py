@@ -345,14 +345,77 @@ def _legend(src, race_id):
     return sid, legend_hp_rate(_skill_desc(src, sid))
 
 
-def _panel_from_codes_compat(codes, base, src):
-    """兼容星迹等无源兽神觉（sacred=''）模板配方：无神觉时源兽装备加成按 0 计。"""
+def panel_from_codes_compat(codes, base, src):
+    """兼容星迹等无源兽神觉（sacred=''）模板配方：无神觉时源兽装备加成按 0 计。
+
+    这是 `panel_from_codes` 的唯一兼容入口：`template_panel` / `trial_template_panel` 与
+    `lineup._rebuild_panel` 都必须走这里，避免「模板面板能算、布阵重算又抛 PanelError」。
+    """
     if not str(codes.get("sacred") or "").strip():
         props, warnings = progression_props(codes["stargod"], codes["badge"], codes["astrolabe"], src["cfg"])
-        equip = {name: 0.0 for name in src["equip_names"]}
+        equip = {name: 0.0 for name in src.get("equip_names") or ()}
         panel = compute_panel(codes["level"], base["growth"], base["stats"], codes["gifts"], equip, props)
         return panel, warnings
-    return panel_from_codes(codes, base, src["cfg"], src["star_plans"], src["stage_plans"], src["equip_names"])
+    return panel_from_codes(codes, base, src["cfg"], src.get("star_plans"), src.get("stage_plans"),
+                            src.get("equip_names"))
+
+
+# 兼容 r28 文档/外部脚本对旧私有名的引用；新代码统一调用公开名。
+_panel_from_codes_compat = panel_from_codes_compat
+
+
+def _int_value(value):
+    """图鉴字段宽松转整数；缺失、布尔、空串与非数字返回 None（不把缺失当成 0）。"""
+    if value is None or isinstance(value, bool) or value == "":
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text.split(",")[0])
+    except (TypeError, ValueError):
+        try:
+            return int(float(text.split(",")[0]))
+        except (TypeError, ValueError):
+            return None
+
+
+def dictionary_max_vigour(src, race_id):
+    """图鉴 `ultSuperSkillNo` → 目标自身满气势（150/100/None）。
+
+    客户端 `PetDictionaryDataItem.maxPower` 的 getter 是
+    `ultSuperSkillNo > 0 ? 150 : 100`；字段本身存在且为 0 时就是 100 档，不能拿本体覆盖。
+    只有皮肤记录**缺失该字段**（None/空串）时才沿 `groupRaceId` 找本体，和客户端读同一条记录
+    的语义保持一致；字段显式为 0 不回溯，避免把 100 档皮肤误升级成 150。
+    """
+    dictionary = (src or {}).get("dictionary") or {}
+    race = _int_value(race_id)
+    seen = set()
+    while race is not None and race not in seen:
+        seen.add(race)
+        pet = dictionary.get(str(race)) or dictionary.get(race)
+        if not isinstance(pet, dict):
+            return None
+        if "ultSuperSkillNo" in pet and pet.get("ultSuperSkillNo") not in (None, ""):
+            return 150 if (_int_value(pet.get("ultSuperSkillNo")) or 0) > 0 else 100
+        group = _int_value(pet.get("groupRaceId"))
+        if group in (None, 0) or group == race:
+            return None
+        race = group
+    return None
+
+
+def fill_max_vigour(src, units):
+    """给缺少显式 `max_vigour` 的单位补 150 档（100 档保持不设，由引擎回退 100）。
+
+    只补 `ultSuperSkillNo > 0` 的单位；显式值优先（重放/手工输入可以覆盖图鉴推导）。
+    """
+    for unit in units:
+        if not isinstance(unit, dict) or unit.get("max_vigour") is not None:
+            continue
+        value = dictionary_max_vigour(src, unit.get("race_id"))
+        if value == 150:
+            unit["max_vigour"] = 150
 
 
 def template_panel(src, race_id, strengthen_id=5, wildcard_converted=True):
@@ -371,7 +434,7 @@ def template_panel(src, race_id, strengthen_id=5, wildcard_converted=True):
     if race not in src["base"]:
         return {"race_id": race, "template_key": key, "template_id": strengthen_id,
                 "codes": codes, "panel": None, "warnings": ["raceId %s 没有基础数据" % race]}
-    panel, warnings = _panel_from_codes_compat(codes, src["base"][race], src)
+    panel, warnings = panel_from_codes_compat(codes, src["base"][race], src)
     return {"race_id": race, "template_key": key, "template_id": strengthen_id,
             "codes": codes, "panel": panel, "warnings": warnings}
 
@@ -397,7 +460,7 @@ def trial_template_panel(src, race, template_id, drop_stargod=None):
     parts.remove(drop_stargod)
     codes["stargod"] = "#".join(parts)
     race = int(race)
-    panel, warnings = _panel_from_codes_compat(codes, src["base"][race], src)
+    panel, warnings = panel_from_codes_compat(codes, src["base"][race], src)
     return dict(info, codes=codes, panel=panel, warnings=warnings, drop_stargod=drop_stargod)
 
 

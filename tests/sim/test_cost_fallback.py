@@ -3,13 +3,18 @@
 契约：`docs/research/2026-11-12-抵抗之力降级族-fallback契约.md`（t1，A 级逐原文核对）。
 三形态：replace（换效果）/ params（换数值）/ none（失效）；只有抵抗之力走降级族。
 """
+import json
+from pathlib import Path
+import re
+
 import pytest
 
 from aoqi_sim import stat
 from aoqi_sim.clauses import translate
-from aoqi_sim.effects import PluginError, validate_effect
+from aoqi_sim.effects import PluginError, apply_effect, validate_effect
 from aoqi_sim.engine import Engine
 from aoqi_sim.plugins import load_plugin
+from aoqi_sim.skills import parse_skill
 from tests.sim.simbuild import make_input, make_unit
 
 
@@ -37,6 +42,74 @@ def statuses(engine_, uid, name):
 def params_of(engine_, uid, name):
     got = statuses(engine_, uid, name)
     return got[0].params if got else None
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _walk_cost(value):
+    """递归收集带 cost 的效果积木（插件 -> triggers -> do -> fallback.effects）。"""
+    if isinstance(value, dict):
+        if isinstance(value.get("cost"), dict):
+            yield value
+        for nested in value.values():
+            for item in _walk_cost(nested):
+                yield item
+    elif isinstance(value, list):
+        for nested in value:
+            for item in _walk_cost(nested):
+                yield item
+
+
+def _clean_desc(desc):
+    """AS 描述里的 <br> 视作分句，其余 HTML 标签去掉（与 scan_21.py 同口径）。"""
+    return re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "；", desc, flags=re.I))
+
+
+def _official_cost_effects(desc, source, plugin_id="official"):
+    """parse_skill -> translate -> load_plugin 往返，返回该技能原文里的 cost 宿主积木。"""
+    out = []
+    parsed = parse_skill(_clean_desc(desc))
+    for clause in parsed["clauses"]:
+        plugin = translate(clause, source, plugin_id)
+        if plugin is None:
+            continue
+        load_plugin(plugin)          # 反向锁：原文翻译结果必须能过插件校验
+        out.extend(_walk_cost(plugin["triggers"]))
+    return out
+
+
+def _official_88_effects(desc, source="ultimate"):
+    """88 档原文 -> 插件 -> 两条分配状态积木（气势之种在前、灵盾之种在后）。"""
+    parsed = parse_skill(_clean_desc(desc))
+    clause = next(text for text in parsed["clauses"] if "气势之种" in text)
+    plugin = translate(clause, source, "official.88")
+    assert plugin is not None
+    load_plugin(plugin)
+    effects = [effect for trigger in plugin["triggers"] for effect in trigger["do"]
+               if effect.get("effect") == "分配状态"]
+    assert [effect["name"] for effect in effects] == ["气势之种", "灵盾之种"]
+    return plugin, effects
+
+
+def _run_official_88(effects, target_uid, target_resist, other_resist=1000):
+    owner = unit(1, resist=1000, slot=0)
+    foes = [unit(2, resist=other_resist, team=1, slot=0),
+            unit(3, resist=other_resist, team=1, slot=3),
+            unit(4, resist=other_resist, team=1, slot=6)]
+    for foe in foes:
+        if foe["uid"] == target_uid:
+            foe["panel"]["抵抗之力"] = target_resist
+    e = engine(owner, *foes)
+    e.begin()
+    ctx = {"team": 0, "owner": e.units["0:1"], "target": e.units[target_uid]}
+    for effect in effects:
+        apply_effect(e, effect, [foe["uid"] for foe in foes], ctx, "官方88档")
+    return e
+
+
+def _total_charges(engine_, uid, name):
+    return sum(status.charges or 1 for status in statuses(engine_, uid, name))
 
 
 # ---------------------------------------------------------------- 11 档阈值表
@@ -312,18 +385,192 @@ def test_panel_param_fallback_value_survives_derived_assignment():
         assert e.powers[("1:2", "抵抗之力")] == (0 if pool == 44 else 43)
 
 
-def test_official_88_clause_still_untranslated_reverse_lock():
-    """反向锁（R3）：88 档 2 处（溯光追忆「仅获得[气势之种]」那两处）的官方真句**整句仍未建模**。
+OFFICIAL_DESCS = {
+    206951: ("<font color='#00FFFF'>攻击1位精灵，造成200%攻击伤害；<br>出手后，令自身获得[连击]，"
+             "令目标同横排气势最高的1位存活精灵获得[超杀封印]（持续1次出手，消耗132点[抵抗之力]，"
+             "效果降低时变为降低气势100点）（上述所有效果仅触发1次）</font>"),
+    926949: ("1.拥有[灵初被动]；<br>2.进入战斗时，获得200点[格挡之力]（若自身同横排没有使用其他精灵，"
+             "则额外获得400点[格挡之力]）；<br>3.进入战斗时，若己阵使用的首位精灵的极限战斗力大于敌阵"
+             "使用的首位精灵，则令敌阵首位精灵获得[灵力枷锁]（持续1次出手，消耗200点[抵抗之力]，"
+             "效果降低时变为[超杀封印]），否则令敌阵首位精灵降低气势100点（消耗100点[抵抗之力]，"
+             "效果降低时失效）；"),
+    207018: ("<font color='#00FFFF'>出手前，令神攻目标获得[灵力迷惑]（持续1次完整出手；消耗200点"
+             "[抵抗之力]，效果降低时变为[超杀封印]），令非神攻目标获得[受伤提升·150%]（持续2次受击；"
+             "消耗176点[抵抗之力]，效果降低时变为[受伤提升·60%]）；<br>攻击1位精灵，造成200%攻击伤害</font>"),
+    207019: ("<font color='#00FFFF'>出手前，令目标所在纵列所有存活精灵合计获得3次[气势之种]与"
+             "[灵盾之种]（分别持续1次受击；消耗88点[抵抗之力]，效果降低时变为仅获得[气势之种]）；"
+             "<br>攻击1位精灵，造成400%攻击伤害</font>"),
+    927022: ("1.拥有[灵初被动]；<br>2.受到伤害后，永久获得[固伤提升·450]（可触发3次）；<br>"
+             "3.前3个大回合开始时，献祭自身50万点生命值令敌阵使用的精灵中存活且极限战斗力最低的1位"
+             "获得[灵力枷锁]（持续1次出手，消耗200点[抵抗之力]，效果降低时变为[超杀封印]）；"),
+    927416: ("1.拥有[灵初被动]；<br>2.攻击带有灵初负面的精灵后，令目标受到自身25%双攻最大值的毁灭伤害；"
+             "<br>3.获得[幻梦成真]后，令敌阵同横排的首位精灵获得[热血焚火]（持续3个己阵完整回合）与"
+             "[灵力枷锁]（持续1次出手，消耗200点[抵抗之力]，效果降低时变为[超杀封印]）；"),
+    207414: ("<font color='#00FFFF'>出手前，令目标永久获得[受伤提升·30%]（消耗44点[抵抗之力]，"
+             "否则效果数值变为20%）；<br>攻击1位精灵，造成150%攻击伤害；<br>出手后，获得[连击]</font>"),
+    207415: ("<font color='#00FFFF'>攻击1位精灵，造成200%攻击伤害；<br>出手后，令敌阵所有精灵获得"
+             "[伤害降低·30%]（持续6个敌阵完整回合；对每位目标消耗12点[抵抗之力]，效果降低时变为"
+             "[伤害降低·20%]）</font>"),
+    207419: ("<font color='#00FFFF'>攻击1位精灵，造成200%攻击伤害；<br>出手后，令目标获得[超杀封印]"
+             "（持续1次出手，消耗132点[抵抗之力]，效果降低时变为降低气势100点）</font>"),
+    107414: ("<font color='#00FFFF'>出手前，令目标永久获得[受伤提升·30%]（消耗44点[抵抗之力]，"
+             "否则效果数值变为20%）；<br>攻击1位精灵，造成150%攻击伤害；<br>出手后，获得[连击]</font>"),
+    207424: ("<font color='#00FFFF'>攻击1位精灵，造成200%攻击伤害；<br>出手后，令自身获得[连击]，"
+             "令目标同横排气势最高的1位存活精灵获得[超杀封印]（持续1次出手，消耗132点[抵抗之力]，"
+             "效果降低时变为降低气势100点；可触发3次）</font>"),
+    207425: ("<font color='#00FFFF'>出手前，令目标获得[集中·全体]（死亡时移除）、[疗愈衰减·75%]，"
+             "并永久获得[受伤提升·40%]（消耗88点[抵抗之力]，效果降低时变为[受伤提升·20%]）"
+             "（上述所有效果仅触发1次；若敌阵与自身同站位的精灵存活，则改为令该精灵获得上述效果）；"
+             "<br>攻击1位精灵，造成400%攻击伤害</font>"),
+    207428: ("<font color='#00FFFF'>出手前，令神攻目标获得[灵力迷惑]（持续1次完整出手；消耗200点"
+             "[抵抗之力]，效果降低时变为[超杀封印]），令非神攻目标获得[受伤提升·150%]（持续2次受击；"
+             "消耗176点[抵抗之力]，效果降低时变为[受伤提升·60%]）；<br>攻击1位精灵，造成200%攻击伤害</font>"),
+    207429: ("<font color='#00FFFF'>出手前，令目标所在纵列所有存活精灵合计获得3次[气势之种]与"
+             "[灵盾之种]（分别持续1次受击；消耗88点[抵抗之力]，效果降低时变为仅获得[气势之种]）；"
+             "<br>攻击1位精灵，造成400%攻击伤害</font>"),
+    927425: ("1.拥有[灵初被动]；<br>2.攻击带有灵初负面的精灵后，降低敌阵1点通灵之魂；<br>"
+             "3.进入战斗时，令敌阵与自身同站位的精灵获得[集中·全体]（死亡时移除）、[疗愈衰减·75%]，"
+             "并永久获得[受伤提升·40%]（消耗88点[抵抗之力]，效果降低时变为[受伤提升·20%]）；"),
+    927426: ("1.拥有[灵初被动]；<br>2.获得[固伤提升·1200]；<br>3.前3个大回合开始时，献祭自身50万点"
+             "生命值令敌阵使用的精灵中存活且极限战斗力最低的1位获得[灵力枷锁]（持续1次出手，"
+             "消耗200点[抵抗之力]，效果降低时变为[超杀封印]）；"),
+    927427: ("1.拥有[灵初被动]；<br>2.进入战斗时，获得200点[格挡之力]（若自身同横排没有使用其他精灵，"
+             "则额外获得400点[格挡之力]）；<br>3.进入战斗时，若己阵使用的首位精灵的极限战斗力大于敌阵"
+             "使用的首位精灵，则令敌阵首位精灵获得[灵力枷锁]（持续1次出手，消耗200点[抵抗之力]，"
+             "效果降低时变为[超杀封印]），否则令敌阵首位精灵降低气势100点（消耗100点[抵抗之力]，"
+             "效果降低时失效）；"),
+}
 
-    真句「出手前，令目标所在纵列所有存活精灵合计获得3次[气势之种]与[灵盾之种]
-    （分别持续1次受击；消耗88点[抵抗之力]，效果降低时变为仅获得[气势之种]）」：
-    既有 88 档模式要求「与[灵盾之种]（分别持续1次受击）」紧邻、且不接受降级括号 ⇒ translate 返回 None。
-    语义（「仅获得」裁掉哪一个、88 点合付一次还是逐目标付）待 t7 真机裁定，本轮**不猜**。
-    """
-    clause = ("出手前，令目标所在纵列所有存活精灵合计获得3次[气势之种]与[灵盾之种]"
-              "（分别持续1次受击；消耗88点[抵抗之力]，效果降低时变为仅获得[气势之种]）")
-    for source in ("ultimate", "normal", "legend"):
-        assert translate(clause, source, "子句:1") is None
+# 17 处可直接建模：12×1、44×2、88 换数值×2、132×3、176×2、200×7。
+DIRECT_COST_SITES = [
+    (206951, "ultimate", 132, "replace"),
+    (207415, "ultimate", 12, "replace"),
+    (207414, "normal", 44, "params"),
+    (107414, "normal", 44, "params"),
+    (207425, "ultimate", 88, "replace"),
+    (927425, "legend", 88, "replace"),
+    (207419, "ultimate", 132, "replace"),
+    (207424, "ultimate", 132, "replace"),
+    (207018, "ultimate", 176, "replace"),
+    (207428, "ultimate", 176, "replace"),
+    (926949, "legend", 200, "replace"),
+    (207018, "ultimate", 200, "replace"),
+    (927022, "legend", 200, "replace"),
+    (927416, "legend", 200, "replace"),
+    (207428, "ultimate", 200, "replace"),
+    (927426, "legend", 200, "replace"),
+    (927427, "legend", 200, "replace"),
+]
+
+
+@pytest.mark.parametrize("skill_id,source,tier,fallback_type", DIRECT_COST_SITES)
+def test_every_direct_official_site_roundtrips_to_cost_fallback(skill_id, source, tier, fallback_type):
+    """17 处可直接建模站点：parse_skill -> translate -> load_plugin -> cost.fallback。"""
+    costs = [effect["cost"] for effect in _official_cost_effects(OFFICIAL_DESCS[skill_id], source)]
+    matches = [cost for cost in costs if cost["value"] == tier]
+    assert matches, "技能 %s 未翻出 %s 档 cost；实际 %r" % (skill_id, tier, costs)
+    assert any(cost.get("fallback", {}).get("type") == fallback_type for cost in matches)
+
+
+def test_official_207424_local_trigger_limit_stays_on_status():
+    """「降低气势100点；可触发3次」的次数只约束[超杀封印]，不能被同句[连击]放大成整句限制。"""
+    parsed = parse_skill(_clean_desc(OFFICIAL_DESCS[207424]))
+    clause = next(text for text in parsed["clauses"] if "超杀封印" in text)
+    plugin = translate(clause, "ultimate", "official.207424")
+    assert plugin is not None
+    load_plugin(plugin)
+    trigger = next(item for item in plugin["triggers"]
+                   if any(effect.get("name") == "超杀封印" for effect in item["do"]))
+    assert trigger["limit"] == {"per_battle": 3}
+    assert not any(effect.get("effect") == "额外出手" for effect in trigger["do"])
+
+
+@pytest.mark.parametrize("skill_id", [926949, 927427])
+def test_zhuge_100_branch_never_generates_vigour_cost(skill_id):
+    """100 档 else 分支不可建模：不得生成 `改气势 + cost`，也不得生成 100 档 cost。"""
+    costs = [effect["cost"] for effect in _official_cost_effects(OFFICIAL_DESCS[skill_id], "legend")]
+    assert [cost["value"] for cost in costs] == [200]
+    assert not any(effect.get("effect") == "改气势" and "cost" in effect
+                   for effect in _official_cost_effects(OFFICIAL_DESCS[skill_id], "legend"))
+
+
+def test_official_88_cost_is_only_on_shield_seed_and_pays_once():
+    """88 档：cost 只挂[灵盾之种]；[气势之种]无 cost（付不起时仍发 3 次）。"""
+    _, effects = _official_88_effects(OFFICIAL_DESCS[207019])
+    assert effects[0]["name"] == "气势之种" and "cost" not in effects[0]
+    assert effects[1]["cost"] == {"kind": "抵抗之力", "value": 88,
+                                  "fallback": {"type": "none"}}
+
+
+def test_official_88_three_targets_pays_target_once_and_grants_full_column():
+    """3 目标纵列：受击目标 88 点付一次，全列合计各 3 次；队友/施放者不扣。"""
+    _, effects = _official_88_effects(OFFICIAL_DESCS[207019])
+    e = _run_official_88(effects, "1:3", target_resist=88, other_resist=1000)
+    assert e.powers[("1:3", "抵抗之力")] == 0
+    assert e.powers[("1:2", "抵抗之力")] == 1000
+    assert e.powers[("1:4", "抵抗之力")] == 1000
+    assert e.powers[("0:1", "抵抗之力")] == 1000
+    assert sum(_total_charges(e, uid, "气势之种") for uid in ("1:2", "1:3", "1:4")) == 3
+    assert sum(_total_charges(e, uid, "灵盾之种") for uid in ("1:2", "1:3", "1:4")) == 3
+    assert [_total_charges(e, uid, "气势之种") for uid in ("1:2", "1:3", "1:4")] == [1, 1, 1]
+    assert [_total_charges(e, uid, "灵盾之种") for uid in ("1:2", "1:3", "1:4")] == [1, 1, 1]
+
+
+def test_official_88_poor_target_pays_nothing_and_gets_only_vigour_seeds():
+    """受击目标 87：即使队友/施放者 1000，也一点不扣，只发 3 次气势之种、灵盾之种为 0。"""
+    _, effects = _official_88_effects(OFFICIAL_DESCS[207429])
+    e = _run_official_88(effects, "1:3", target_resist=87, other_resist=1000)
+    assert [e.powers[(uid, "抵抗之力")] for uid in ("1:2", "1:3", "1:4")] == [1000, 87, 1000]
+    assert sum(_total_charges(e, uid, "气势之种") for uid in ("1:2", "1:3", "1:4")) == 3
+    assert sum(_total_charges(e, uid, "灵盾之种") for uid in ("1:2", "1:3", "1:4")) == 0
+
+
+@pytest.mark.parametrize("target_uid,target_resist,expected", [
+    ("1:2", 88, [3]),
+    ("1:3", 88, [2, 1]),
+])
+def test_official_88_one_or_two_targets_keep_total_three(target_uid, target_resist, expected):
+    """1 目标 3 份、2 目标 2/1；付款方仍是 ctx.target，整句只扣一次 88。"""
+    _, effects = _official_88_effects(OFFICIAL_DESCS[207019])
+    if target_uid == "1:2":
+        e = engine(unit(1, resist=1000), unit(2, resist=target_resist, team=1, slot=0))
+        e.begin()
+        ctx = {"team": 0, "owner": e.units["0:1"], "target": e.units["1:2"]}
+        for effect in effects:
+            apply_effect(e, effect, ["1:2"], ctx, "官方88档")
+        assert e.powers[("1:2", "抵抗之力")] == 0
+        assert [_total_charges(e, "1:2", "气势之种")] == expected
+        assert [_total_charges(e, "1:2", "灵盾之种")] == expected
+    else:
+        e = engine(unit(1, resist=1000), unit(2, resist=0, team=1, slot=0),
+                   unit(3, resist=target_resist, team=1, slot=3))
+        e.begin()
+        ctx = {"team": 0, "owner": e.units["0:1"], "target": e.units["1:3"]}
+        for effect in effects:
+            apply_effect(e, effect, ["1:2", "1:3"], ctx, "官方88档")
+        assert e.powers[("1:3", "抵抗之力")] == 0
+        assert [_total_charges(e, uid, "气势之种") for uid in ("1:2", "1:3")] == expected
+        assert [_total_charges(e, uid, "灵盾之种") for uid in ("1:2", "1:3")] == expected
+
+
+def test_official_88_without_cost_bracket_keeps_old_plugin_shape():
+    """不带降级括号的旧 88 站点：两条分配状态都没有 cost（8 处旧站点逐位不变的代表锁）。"""
+    old = ("出手前，令目标所在纵列所有存活精灵合计获得3次[气势之种]与[灵盾之种]"
+           "（分别持续1次受击）")
+    _, effects = _official_88_effects(old)
+    assert all("cost" not in effect for effect in effects)
+    assert [effect["count"] for effect in effects] == [3, 3]
+
+
+def test_all_existing_plugin_cost_sites_still_load_without_fallback():
+    """plugins/ 既有 17 个 cost 站点全部可加载，且不得被本轮改动塞进 fallback。"""
+    sites = []
+    for path in sorted((REPO_ROOT / "plugins").rglob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        load_plugin(data, str(path))       # 每个既有插件都必须仍能通过校验
+        sites.extend(_walk_cost(data))
+    assert len(sites) == 17
+    assert all("fallback" not in effect["cost"] for effect in sites)
 
 
 def test_strengthen_power_failure_wording_stays_out_of_degrade_path():

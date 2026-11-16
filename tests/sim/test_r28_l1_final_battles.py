@@ -4,16 +4,22 @@
 另含 r29-l1-passive-q3 三场真机（2026-11-16）锁：满气势按目标自身 `max_vigour`（100/150）
 判定、以及主人两条大回合气势规则（R1 默认 50 + 起始 80 = 130；R2+ 无默认 50）。
 """
+import copy
 import json
 from pathlib import Path
 
+import pytest
+
 import aoqi_sim.clauses as clauses
 from aoqi_client.progconfig import ProgConfig
+from aoqi_sim import lineup
 from aoqi_sim.engine import Engine
+from aoqi_sim.inputs import from_report
 from aoqi_sim.plugins import load_plugin
-from aoqi_sim.sources import template_panel
+from aoqi_sim.sources import dictionary_max_vigour, template_panel
 from aoqi_sim.status import Status
 from tests.sim.simbuild import make_input, make_unit
+from tests.sim.test_trial_mode import battle, fighter, src_stub
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -284,3 +290,111 @@ def test_r29_round_start_base_50_and_round2_non_lingchu_vs_lingchu():
     assert engine.units["0:3"].vigour == 0        # 非灵初不自动回满：0 保持 0
     assert engine.units["0:4"].vigour == 150      # 非灵初保留未消耗的余气势
     assert engine.units["0:5"].vigour == 50
+
+
+# 星迹世代配方：index 14（sacred）为空串。兼容入口在 sources.panel_from_codes_compat；
+# lineup._rebuild_panel 若仍直调 panel_from_codes 会抛 PanelError。
+EMPTY_SACRED_RECIPE = ["120", "1#1#1#1#1#1#1#1#1#1#1#1", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+TRIAL_WHITEBOARD = {"whiteboard": {"生命": 10000000, "超物攻": 100000, "超魔攻": 100000,
+                                   "超物防": 100000, "超魔防": 100000}}
+
+
+def _trial_src_with_race(race, ult_super_skill=0):
+    """在 src_stub 上补一只可走模板 5 的星迹单位（sacred=''）。"""
+    src = src_stub()
+    src["dictionary"][str(race)] = {
+        "groupRaceId": 0, "attributes": "23", "job": "32", "orgName": "测试星迹单位",
+        "norSkillNo": 0, "ultSkillNo": 0, "legendSkillNo": None,
+        "ultSuperSkillNo": ult_super_skill,
+    }
+    src["dictionary"]["166645"] = {
+        "groupRaceId": 0, "attributes": "27", "job": "32", "orgName": "[灵初]御界次元·龙尊",
+        "norSkillNo": 0, "ultSkillNo": 0, "legendSkillNo": None,
+    }
+    src["base"][race] = copy.deepcopy(src["base"][6982])
+    src["ideals"]["PET_CONFIGS"][str(race)] = list(EMPTY_SACRED_RECIPE)
+    return src
+
+
+def _trial_side(ps, extras=None):
+    return {"formation": {"ps": ps, "sc": {}}, "extras": extras or {}, "affix": 0,
+            "scene_plugins_off": [], "scene_plugins_add": [], "pvp": None}
+
+
+@pytest.mark.parametrize("race,ult_super_skill", [(4819, 204819), (4450, 204450), (5025, 205025)])
+def test_trial_input_rebuilds_panel_with_empty_sacred_and_derives_max_vigour(race, ult_super_skill):
+    """任务 1/2：trial_input → _rebuild_panel 接受星迹 sacred=''，并由图鉴派生 max_vigour=150。"""
+    src = _trial_src_with_race(race, ult_super_skill)
+    left = _trial_side([{"p": 0, "r": race}])
+    right = _trial_side([{"p": 4, "r": 166645}], {"p4": TRIAL_WHITEBOARD})
+    inp, _warnings = lineup.trial_input(src, left, right, "精灵试用", {}, {})
+    unit = next(u for u in inp["units"] if u["uid"] == "0:100")
+    assert unit["panel"] is not None
+    assert unit["panel"]["生命"] > 0
+    assert unit["max_vigour"] == 150
+    engine = Engine(inp, {})
+    assert engine._max_vigour(engine.units["0:100"]) == 150
+
+
+def test_rebuild_panel_uses_shared_empty_sacred_compat():
+    """任务 1：lineup._rebuild_panel 必须复用 sources 的 sacred='' 兼容逻辑。"""
+    src = _trial_src_with_race(4819, 204819)
+    info = template_panel(src, 4819, 3, wildcard_converted=False)
+    assert info["codes"]["sacred"] == ""
+    errors, warnings = [], []
+    panel = lineup._rebuild_panel(src, 4819, info["codes"], "测试", errors, warnings)
+    assert errors == [] and warnings == []
+    assert panel is not None and panel["生命"] > 0
+
+
+def test_trial_input_100_tier_falls_back_to_100_without_max_vigour():
+    """任务 2 对照：ultSuperSkillNo=0 不写 max_vigour，Engine._max_vigour 回退 100。"""
+    src = _trial_src_with_race(4450, 0)
+    left = _trial_side([{"p": 0, "r": 4450}])
+    right = _trial_side([{"p": 4, "r": 166645}], {"p4": TRIAL_WHITEBOARD})
+    inp, _warnings = lineup.trial_input(src, left, right, "精灵试用", {}, {})
+    unit = next(u for u in inp["units"] if u["uid"] == "0:100")
+    assert "max_vigour" not in unit
+    engine = Engine(inp, {})
+    assert engine._max_vigour(engine.units["0:100"]) == 100
+
+
+def test_dictionary_max_vigour_skin_falls_back_only_when_field_is_missing():
+    """任务 2：皮肤记录缺 ultSuperSkillNo 时沿 groupRaceId 取本体；显式 0 是 100 档，不回溯。"""
+    src = {"dictionary": {
+        "1": {"raceId": 1, "groupRaceId": 0, "ultSuperSkillNo": 204450},
+        "2": {"raceId": 2, "groupRaceId": 1},
+        "3": {"raceId": 3, "groupRaceId": 1, "ultSuperSkillNo": 0},
+    }}
+    assert dictionary_max_vigour(src, 2) == 150
+    assert dictionary_max_vigour(src, 3) == 100
+    src["dictionary"]["1"]["ultSuperSkillNo"] = 0
+    assert dictionary_max_vigour(src, 2) == 100
+
+
+def test_from_report_suskill_derives_max_vigour_and_respects_explicit_value():
+    """任务 2：战报 raw.suskill>0 派生 150；显式 max_vigour 优先；0 档回退 100。"""
+    src = _trial_src_with_race(4450, 0)
+    enemy = fighter(1, fid=9001, race=166645)
+    raw_fighter = fighter(0, race=4450)
+    raw_fighter["raw"]["suskill"] = 204450
+    inp, _warnings = from_report(src, battle(raw_fighter, enemy), {}, trial=True)
+    unit = next(u for u in inp["units"] if u["uid"] == "0:3375")
+    assert unit["max_vigour"] == 150
+    engine = Engine(inp, {})
+    assert engine._max_vigour(engine.units["0:3375"]) == 150
+
+    explicit = fighter(0, race=4450)
+    explicit["raw"]["suskill"] = 204450
+    explicit["max_vigour"] = 100
+    inp, _warnings = from_report(src, battle(explicit, enemy), {}, trial=True)
+    unit = next(u for u in inp["units"] if u["uid"] == "0:3375")
+    assert unit["max_vigour"] == 100
+
+    plain = fighter(0, race=4450)
+    plain["raw"]["suskill"] = 0
+    inp, _warnings = from_report(src, battle(plain, enemy), {}, trial=True)
+    unit = next(u for u in inp["units"] if u["uid"] == "0:3375")
+    assert "max_vigour" not in unit
+    engine = Engine(inp, {})
+    assert engine._max_vigour(engine.units["0:3375"]) == 100

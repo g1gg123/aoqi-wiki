@@ -22,8 +22,8 @@ from .progression_plugins import progression_items
 from .power_max import fill_power_max
 from .skills import parse_skill
 from .carry import carry_kind
-from .sources import (_legend, _skill_desc, apply_swaps, enemy_panels, hero_bonus, panel_from_raw,
-                      team_heroes, template_panel)
+from .sources import (_legend, _skill_desc, apply_swaps, enemy_panels, fill_max_vigour, hero_bonus,
+                      panel_from_raw, team_heroes, template_panel)
 from .transform import (SELF_ELEMENT_SKILL, element_skill_attribute, self_element_attribute,
                         self_element_skill_of, transform_skill, transform_type)
 
@@ -279,6 +279,9 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
     敌方关卡单位的养成编码来自布阵模板，与我方一样交给养成插件解码器。
     """
     units = carried_units(units)
+    # 灵初被动满气势（r29）：从图鉴 `ultSuperSkillNo` 自动派生 150 档；显式 max_vigour 优先。
+    # 100 档不设字段，由 Engine._max_vigour 回退 ult_threshold=100。
+    fill_max_vigour(src, units)
     # 图鉴极限战斗力（模板 2）：缺 power_max 的单位按种族补（克隆/异灵跳过，已有值不覆盖）；
     # 必须在按战力选人的规则之前写好，结果由调用方汇总进 sources.power_max
     power_max_sources = fill_power_max(src, units)
@@ -2342,6 +2345,15 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             # 观察元数据：身份标记、头像、原始身份、初始技能／属性、初始 buffId（不参与引擎规则）
             "observation": observation_fields(f),
         }
+        # 满气势档位：战报 raw.suskill 是实战超必杀技号（4450/5025 = 204450/205025），
+        # 优先于图鉴字段；显式 f.max_vigour 再优先。100 档不写字段，由 _max_vigour 回退 100。
+        explicit_vigour = _number(f.get("max_vigour"))
+        if explicit_vigour is not None and explicit_vigour > 0:
+            unit["max_vigour"] = int(explicit_vigour)
+        else:
+            suskill = _first_int(raw.get("suskill"))
+            if suskill is not None and suskill > 0:
+                unit["max_vigour"] = 150
         if contract_candidate is not None:
             unit["tags"].append("天觉契约兽")
             linked_units.append({"uid": unit["uid"], "kind": "天觉契约兽",

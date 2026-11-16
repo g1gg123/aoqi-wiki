@@ -328,6 +328,10 @@ _STATUSES = {
     "联袂闪避": (("正面",), None, None),
     "灵力枷锁": (("灵初", "负面"), None, None),
     "灵力迷惑": (("灵初", "负面"), None, None),
+    # 「获得[热血焚火]…与[灵力枷锁]（降级括号）」的并列句：第一个效果是敌方负面状态，
+    # 只有带 cost/fallback 的第二个效果是本轮目标；单独写「获得[热血焚火]」仍按未知状态拒绝
+    # （tests/sim/test_clauses.py 的旧锁）。
+    "热血焚火": (("灵初", "负面"), None, None),
     "死亡复生": (("正面",), "hp_rate", "pct"),
     "疗愈衰减": (("灵初", "负面"), "value", "pct"),
     "逆克制不减伤": (("灵初", "正面"), None, None),
@@ -490,7 +494,9 @@ _RESIST = re.compile(r"^目标可消耗(\d+)点\[抵抗之力\]令该效果无�
 # （强化之力 8 处 + 抵抗之力 2 处），这里的正则一律写 [抵抗之力]，强化之力那条不碰（契约 §3.3）。
 _RESIST_DEGRADE = re.compile(
     r"(?:对每位目标)?消耗(?P<value>\d+)点\[抵抗之力\][，,]"
-    r"(?P<branch>效果降低时变为|否则效果数值变为)(?P<target>[^，；]*)")
+    r"(?P<branch>效果降低时变为|否则效果数值变为)(?P<target>[^，；]*)"
+    # 「…降低气势100点；可触发3次」：次数写在同一个括号里、位于降级效果之后。
+    r"(?:[；;]\s*(?P<trigger_count>可触发|仅触发)(?P<count>\d+)次)?")
 _RESIST_DEGRADE_FAIL = re.compile(
     r"(?:对每位目标)?消耗(?P<value>\d+)点\[抵抗之力\][，,]效果降低时失效")
 _DEGRADE_PERCENT = re.compile(r"^(?P<percent>\d+(?:\.\d+)?)%$")
@@ -625,6 +631,10 @@ def _annotations(text, allow_unknown=False):
     if m is not None:
         out.append(("cost", {"kind": "抵抗之力", "value": int(m.group("value")),
                              "fallback": _degrade_fallback(m.group("branch"), m.group("target"))}))
+        if m.group("count") is not None:
+            # 次数写在降级括号内、紧跟降级效果，只约束这一条状态；用独立类别避免被
+            # 「同一片段里还有无次数限制的并列动作」当成整句次数。
+            out.append(("local_limit", {"per_battle": int(m.group("count"))}))
         text = text[:m.start()] + text[m.end():]
     m = _RESIST_DEGRADE_FAIL.search(text)
     if m is not None:
@@ -1083,6 +1093,10 @@ def _object(obj, selector, notes, raw=None):
         if arg is not None and name not in _STATUSES and full in _STATUSES:
             # 状态名自身带「·」的（[命运领域·空]）：整名匹配状态表，不拆成「名·参数」
             name, arg = full, None
+        if name == "热血焚火" and selector == "自身":
+            # 它是给敌方横排首位的负面状态；单独给自身的写法仍按未知状态留在未建模里，
+            # 不改变 tests/sim/test_clauses.py 既有的拒绝锁。
+            raise _Reject(name)
         if name in _POINT_ENTRIES:
             # 用点数表示的状态（[神风聚灵]/[圣火助力]）：记成单位计数器，由词条插件按计数读取
             return {"effect": "改计数", "name": name, "value": charges or 1}
@@ -1680,6 +1694,7 @@ def _segment(seg, timing, leftovers=None, carry=None):
         if not optional_recharge_notes:
             part_leftovers.extend(value for kind, value in notes if kind == "unknown")
         limits += [v for k, v in notes if k == "limit"]
+        limits += [dict(v, _local=True) for k, v in notes if k == "local_limit"]
         effects.append(effect)
         explicit.append(bool(_parentheticals(part)))
     # 末尾次数说明跟在未知状态后时，仍适用于同组内已翻译的效果。
@@ -2643,6 +2658,30 @@ def _translate_action_tier(clause, source, plugin_id, origin, leftovers):
 
 def _translate_raw_c2(text, source, plugin_id, origin, skill_id, leftovers=None):
     """第 2 批 C2 里需要整句形状的特殊写法；认不出时返回 None，交回通用流程。"""
+    # 「进入战斗时，若己阵首位极限战斗力 > 敌阵首位，则…200 档降级…，否则…100 档改气势…」：
+    # 100 档的 `改气势 + cost` 方向相反、不可建模，因此只取 200 档动作；首位战力比较条件目前
+    # 没有通用条件键，按既有「条件未建模、只翻动作」口径在 note 明示。不按技能号特判：
+    # 所有同形文本共用这条规则。
+    first_power = re.match(
+        r"^进入战斗时，若己阵使用的首位精灵的极限战斗力大于敌阵使用的首位精灵，则"
+        r"(?P<then>.+?)，否则(?P<else>.+)$", text, re.S)
+    if first_power is not None:
+        else_action = first_power.group("else").strip()
+        unmodeled_else = re.match(
+            r"^令敌阵首位精灵降低气势100点（消耗\d+点\[抵抗之力\]，效果降低时失效）$",
+            else_action)
+        if unmodeled_else is not None:
+            try:
+                selector, effects, limits, _alive = _segment(first_power.group("then").strip(), "开战")
+            except _Reject:
+                return None
+            if effects and not limits:
+                return _batch1_plugin(
+                    text, plugin_id, origin, source,
+                    "首位极限战斗力比较条件未建模，按无条件成立处理（待验证）；"
+                    "100 档「降低气势100点 + 抵抗之力」不可建模，不生成 cost/fallback",
+                    [{"when": "开战", "target": selector, "do": effects}])
+            return None
     # 「…，令自身下1次受到攻击后令目标受到自身N%双攻最大值的毁灭伤害」（末炎 7136 超杀）：
     # 整句里前一段是「令目标受到…」的直接毁灭伤害，后一段是延迟触发，拆成两条
     delayed = re.search(r"，(?=令自身下1次受到攻击后令目标受到自身(\d+(?:\.\d+)?)%双攻最大值的毁灭伤害$)",
@@ -3639,8 +3678,14 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
                         raise _Reject("整体效果的触发限制冲突")
                     whole_limit[key] = value
     local_soul = []
-    local_limits = [dict((key, value) for key, value in item.items() if key != "whole")
-                    for _, _, _, seg_limits in parts for item in seg_limits if not item.get("whole")]
+    all_local_limits = [item for _, _, _, seg_limits in parts for item in seg_limits
+                        if not item.get("whole")]
+    # 括号内紧跟降级效果写出的次数只约束这一条；只有“全部局部次数都显式限定在本片段”时，
+    # 才允许同一句里还有不带次数的并列动作（否则仍按范围不明确拒绝）。
+    local_scoped = (any(item.get("_local") for item in all_local_limits)
+                    and not any(not item.get("_local") for item in all_local_limits))
+    local_limits = [dict((key, value) for key, value in item.items() if key not in ("whole", "_local"))
+                    for item in all_local_limits]
     local_unique = []
     for item in local_limits:
         if item not in local_unique:
@@ -3648,21 +3693,21 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
     bare = sum(1 for _, _, _, seg_limits in parts if not seg_limits)
     if not whole_limit and len(local_unique) > 1:
         raise _Reject("触发限制范围不明确")
-    if not whole_limit and len(local_unique) == 1 and bare:
+    if not whole_limit and len(local_unique) == 1 and bare and not local_scoped:
         # 次数限制只管紧跟它的那段效果（通灵师第一批口径，待验证）：没写次数、只改通灵之魂的片段
         # 单独成一个不带限制的触发器，其余片段仍按下面的保守规则处理
         local_soul = [item for item in parts if not item[3] and item[2] and all(
             effect.get("resource") == "通灵之魂" for effect in item[2])]
         parts = [item for item in parts if item not in local_soul]
         bare = sum(1 for _, _, _, seg_limits in parts if not seg_limits)
-    if not whole_limit and local_unique and bare and leftovers is None:
+    if not whole_limit and local_unique and bare and leftovers is None and not local_scoped:
         raise _Reject("触发限制范围不明确")
     for _, selector, effects, seg_limits in parts:
         target, filt = _target_filter(selector)
         actual_limit = dict(whole_limit)
         for item in seg_limits:
             for key, value in item.items():
-                if key == "whole":
+                if key in ("whole", "_local"):
                     continue
                 if key in actual_limit and actual_limit[key] != value:
                     raise _Reject("整体与片段的触发限制冲突")
@@ -4010,17 +4055,25 @@ def _translate_batch1_clause(clause, source, plugin_id, origin, skill_id):
     if source == "ultimate":
         match = re.match(
             r"^出手前，令目标所在纵列所有存活精灵合计获得(\d+)次\[气势之种\]与\[灵盾之种\]"
-            r"（分别持续1次受击）$", text)
+            r"（分别持续1次受击"
+            r"(?:[；;]\s*消耗(?P<cost>\d+)点\[抵抗之力\]\s*[，,]\s*"
+            r"效果降低时变为仅获得\[气势之种\])?"
+            r"）$", text)
         if match:
             count = int(match.group(1))
+            shield = {"effect": "分配状态", "name": "灵盾之种", "count": count,
+                      "charges": 1, "tags": ["灵初", "负面"]}
+            if match.group("cost") is not None:
+                # 88 点整句付一次，挂在会被裁掉的[灵盾之种]上：付不起时只留[气势之种]。
+                shield["cost"] = {"kind": "抵抗之力", "value": int(match.group("cost")),
+                                  "fallback": {"type": FALLBACK_NONE}}
             return _batch1_plugin(text, plugin_id, origin, source,
                                   "按目标纵列从前到后轮流发放，每种状态各发%d次；每份受击后生效并消耗（待验证）" % count,
                                   [{"when": "出手前", "if": _batch1_skill_condition(source, skill_id),
                                     "target": "目标同纵列所有存活", "do": [
                                         {"effect": "分配状态", "name": "气势之种", "count": count,
                                          "charges": 1, "tags": ["灵初", "负面"]},
-                                        {"effect": "分配状态", "name": "灵盾之种", "count": count,
-                                         "charges": 1, "tags": ["灵初", "负面"]}]}])
+                                        shield]}])
 
         match = re.match(
             r"^出手后，令自身获得自身(\d+(?:\.\d+)?)%基础生命值上限的灵盾值"
@@ -4085,17 +4138,23 @@ def _translate_batch1_clause(clause, source, plugin_id, origin, skill_id):
     if source == "legend":
         match = re.match(
             r"^前3个大回合开始时，献祭自身50万点生命值令敌阵使用的精灵中存活且"
-            r"极限战斗力最低的1位获得\[灵力枷锁\]（持续1次出手，目标可消耗264点"
-            r"\[抵抗之力\]令该效果无效）$", text)
+            r"极限战斗力最低的1位获得\[灵力枷锁\]（(?P<note>[^（）]*)）$", text)
         if match:
-            return _batch1_plugin(text, plugin_id, origin, source,
-                                  "前3个大回合开始时先献祭50万当前生命，最低保留1且不走伤害/灵盾；仅存活生命大于1时对敌阵power_max最低者施加枷锁（待验证）",
+            notes = _annotations(match.group("note"))
+            if not any(kind == "duration" for kind, _ in notes) \
+                    or not any(kind == "cost" for kind, _ in notes):
+                raise _Reject(match.group("note"))
+            selector = "敌阵存活极限战斗力最低1位"
+            effect = _status_effect("灵力枷锁", None, None, notes, selector)
+            note = "前3个大回合开始时先献祭50万当前生命，最低保留1且不走伤害/灵盾；仅存活生命大于1时对敌阵power_max最低者施加枷锁（待验证）"
+            cost = effect.get("cost") or {}
+            if "fallback" in cost:
+                note += "；抵抗之力不足时按降级族 fallback 处理（待验证）"
+            return _batch1_plugin(text, plugin_id, origin, source, note,
                                   [{"when": "大回合开始", "if": {"round.lte": 3, "owner.hp_gt": 1},
-                                    "target": "敌阵存活极限战斗力最低1位", "do": [
+                                    "target": selector, "do": [
                                         {"effect": "献祭生命", "value": 500000},
-                                        {"effect": "加状态", "name": "灵力枷锁", "tags": ["灵初", "负面"],
-                                         "duration": {"unit": "出手", "left": 1},
-                                         "cost": {"kind": "抵抗之力", "value": 264}}]}])
+                                        effect]}])
 
         match = re.match(
             r"^进入战斗时，令自身获得自身100%基础生命值上限的灵盾值，令自身同横排使用的精灵中"
