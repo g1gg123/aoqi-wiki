@@ -345,6 +345,16 @@ def _legend(src, race_id):
     return sid, legend_hp_rate(_skill_desc(src, sid))
 
 
+def _panel_from_codes_compat(codes, base, src):
+    """兼容星迹等无源兽神觉（sacred=''）模板配方：无神觉时源兽装备加成按 0 计。"""
+    if not str(codes.get("sacred") or "").strip():
+        props, warnings = progression_props(codes["stargod"], codes["badge"], codes["astrolabe"], src["cfg"])
+        equip = {name: 0.0 for name in src["equip_names"]}
+        panel = compute_panel(codes["level"], base["growth"], base["stats"], codes["gifts"], equip, props)
+        return panel, warnings
+    return panel_from_codes(codes, base, src["cfg"], src["star_plans"], src["stage_plans"], src["equip_names"])
+
+
 def template_panel(src, race_id, strengthen_id=5, wildcard_converted=True):
     """按精灵养成模板计算面板，并返回模板键、编码和属性解析警告。
 
@@ -361,8 +371,7 @@ def template_panel(src, race_id, strengthen_id=5, wildcard_converted=True):
     if race not in src["base"]:
         return {"race_id": race, "template_key": key, "template_id": strengthen_id,
                 "codes": codes, "panel": None, "warnings": ["raceId %s 没有基础数据" % race]}
-    panel, warnings = panel_from_codes(codes, src["base"][race], src["cfg"], src["star_plans"],
-                                       src["stage_plans"], src["equip_names"])
+    panel, warnings = _panel_from_codes_compat(codes, src["base"][race], src)
     return {"race_id": race, "template_key": key, "template_id": strengthen_id,
             "codes": codes, "panel": panel, "warnings": warnings}
 
@@ -388,8 +397,7 @@ def trial_template_panel(src, race, template_id, drop_stargod=None):
     parts.remove(drop_stargod)
     codes["stargod"] = "#".join(parts)
     race = int(race)
-    panel, warnings = panel_from_codes(codes, src["base"][race], src["cfg"], src["star_plans"],
-                                       src["stage_plans"], src["equip_names"])
+    panel, warnings = _panel_from_codes_compat(codes, src["base"][race], src)
     return dict(info, codes=codes, panel=panel, warnings=warnings, drop_stargod=drop_stargod)
 
 

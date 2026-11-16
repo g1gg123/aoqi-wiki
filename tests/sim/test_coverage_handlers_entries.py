@@ -215,20 +215,23 @@ def test_p1_scope_spirits_fully_covered():
 
 
 def test_real_lingchu_coverage_numbers_when_available():
-    """有 output/lingchu.json 时锁真实覆盖率：未建模 0 只、处理器未审计 0 行、本批 6 只全干净。
+    """有 output/lingchu.json 时锁真实覆盖率：188 只快照、未建模 0 只、处理器未审计 0 行、本批 6 只全干净。
 
-    其它精灵都没有未建模子句；唯一允许剩下的是任务明确排除的 7618（灵初王者阿瑞斯身份待确认）。
+    2026-11-15 重导出为 188 只后，仅剩以下 14 只处于「部分」覆盖（含历史排除项 7618 与新进/改文精灵）。
     """
     path = ROOT / "output" / "lingchu.json"
     if not path.exists():
         pytest.skip("没有 output/lingchu.json（数据文件不入库）")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     report = lingchu_status(data, ENTRY_IDS, HANDLER_RACES, GROUP_OF)
-    assert report["count"] == 181
-    assert report["states"]["未建模"] == 0
+    assert report["count"] == 188
+    assert report["states"] == {"已覆盖": 174, "部分": 14, "未建模": 0}
     assert "handler_unaudited" not in report
     remaining = {item["race_id"]: item["clauses"] for item in report["spirits"] if item["clauses"]}
-    assert set(remaining) <= {7618}, remaining
+    assert set(remaining) == {
+        6521, 6561, 6603, 6621, 6641, 6686, 6847,
+        7618, 7666, 7684, 7686, 7688, 7690, 7692,
+    }, remaining
     for race in (6567, 6984, 7560, 7632, 7648, 7664):
         item = next(spirit for spirit in report["spirits"] if spirit["race_id"] == race)
         assert item["state"] == "已覆盖"

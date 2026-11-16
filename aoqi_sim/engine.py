@@ -630,15 +630,32 @@ class Engine(object):
         if (unit.panel.get("暴击率") or 0) >= 1.5:
             self.crit_threshold_units.add(unit.uid)
 
+    def _max_vigour(self, unit):
+        """目标自身的气势满值：输入显式给出 `max_vigour` 时用它，否则回退规则阈值。
+
+        r29-l1-passive-q3（2026-11-16）实证：服务端判「满气势」用的是**目标自身**的
+        `maxPower`（客户端 getter `ultSuperSkillNo > 0 ? 150 : 100`），不是全局 100。
+        `6802-4450-1` R1 `act 11` 灵初 6802 命中气势 `130 ∈ [100, 150)` 的 4450
+        （`maxPower=150`）仍 `att_vgs='50'`、`avg=180`；同场 R3 `act 42` 命中气势 `150`
+        的 4450 则 `att_vgs='0'`、`avg=150`。`6802-5025-1/2` 同样在 `130` 给 `+50 → 180`。
+        未显式设置 `max_vigour` 的既有输入（95 场与单测）一律回退 `ult_threshold`，
+        行为逐位不变。
+        """
+        value = unit.spec.get("max_vigour")
+        if value is not None:
+            return value
+        return self.rules["ult_threshold"]
+
     def _round_restore_target(self, uid):
-        """大回合开始「回满气势」的恢复目标：100 + 插件声明的额外恢复（气贯星河 +20）。
+        """大回合开始「回满气势」的恢复目标：自身满气势 + 插件声明的额外恢复（气贯星河 +20）。
 
         E 系列第 2 轮（2026-10-21）证据：第 2、3 大回合开始时 7580/7616/7573 战报气势 120、
         7560（有[灵初被动]但实际没有气贯星河）100；已经 120/130 的单位不再增加。说明气贯星河的「额外获得 20 点」
         并入了灵初被动的回满目标，而不是在回满（100）之后再叠加——否则会得到 140（e10-b #17/#36、
         e11-a #18/#32、e11-b #17/#18/#31/#32、e5 #34/#58、e8 #24/#40、恶 #17）。待验证。
+        满气势本身按目标自己的 `_max_vigour`（r29：`maxPower=150` 的单位回满到 150）。
         """
-        target = self.rules["ult_threshold"]
+        target = self._max_vigour(self.units[uid]) if uid in self.units else self.rules["ult_threshold"]
         for plugin, _team, holder, params in self.bindings:
             if holder != uid:
                 continue
@@ -1054,7 +1071,12 @@ class Engine(object):
             if consume:
                 self.change_vigour(u.uid, 100 - u.vigour, "回气储备")
                 self.consume_status(u.uid, "回气储备", "回气储备")
-        kind = choose_skill(vigour, u.spec["skills"], self.rules)
+        max_vigour = self._max_vigour(u)
+        rules = self.rules
+        if max_vigour != self.rules["ult_threshold"]:
+            # 超杀门槛按单位自身满气势（r29：maxPower=150 的单位 130 仍是普攻、150 才是超杀）
+            rules = {**self.rules, "ult_threshold": max_vigour}
+        kind = choose_skill(vigour, u.spec["skills"], rules)
         if kind == "ultimate" and self.statuses.has(u.uid, "超杀封印"):
             kind = "normal"
             self._emit({"type": "效果", "effect": "超杀封印", "unit": u.uid, "note": "只能释放普攻"})
@@ -2008,8 +2030,16 @@ class Engine(object):
         因此：
         - 目标已被击杀（lethal，由调用方预判）→ 不加（战报 29/29 无 att_vgs）；
         - 目标带[灵初被动]（按变身来源判定）→ 不加（第 2 行）；
-        - 攻方带[灵初被动]且目标气势已达上限（ult_threshold）→ 不加（第 3 行）；
+        - 攻方带[灵初被动]且目标气势已达**目标自身满气势**（`_max_vigour`）→ 不加（第 3 行）；
         - 其余每次命中 +hit_gain（默认 50），不设 100 硬顶（非灵初攻方打满气势目标仍 +50）。
+
+        r29-l1-passive-q3（2026-11-16）把「满」从全局 `ult_threshold` 改为目标自身的
+        `_max_vigour`（输入显式 `max_vigour`，否则回退 `ult_threshold`）：`6802-4450-1`
+        R1 `act 11` 灵初 6802 命中气势 `130` 的 4450（`maxPower=150`）仍 `att_vgs='50'`、
+        `avg=180`；同场 R3 `act 42` 命中气势 `150 == maxPower` 的 4450 则 `att_vgs='0'`、
+        `avg=150`。`6802-5025-1/2` 同样在 `130` 给 `+50 → 180`。⇒ 服务端判满的阈值是
+        目标自身 `maxPower`（`ultSuperSkillNo > 0` 则 150，否则 100），不是全局 100。
+        未显式设置 `max_vigour` 的既有 95 场输入与单测仍按 `ult_threshold`，行为不变。
         多段口径（待验证）：同一次出手里同一个目标只加一次（`_vigour_paid` 在 `prepare_action`
         里清空）。95 场里非灵初目标的**多段命中样本为 0**，无法正证；这里沿用仓库已定案的
         「受击按出手计」口径（RULE_STATUS「状态持续计数」l3nr-a1/c2：一次出手对同一目标多段只算
@@ -2024,7 +2054,7 @@ class Engine(object):
         if self._lingchu_vigour(target):
             return 0
         if (self._lingchu_vigour(actor)
-                and target.vigour >= self.rules["ult_threshold"]):
+                and target.vigour >= self._max_vigour(target)):
             return 0
         self._vigour_paid.add(target.uid)
         return self.rules["hit_gain"]

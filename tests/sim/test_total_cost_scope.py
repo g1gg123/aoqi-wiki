@@ -168,3 +168,89 @@ def test_single_segment_degenerates_and_cannot_discriminate():
     floors = [e for e in floor_engine.log if e.get("effect") == "免疫之力"]
     assert [e["cost"] for e in floors] == [100]
 
+
+# ---------------------------------------------------------------------------
+# 2026-11-15 eng-guards：**不注入判定**的独立模拟锁
+# ---------------------------------------------------------------------------
+# 上面 7 条都走 attack() → execute(judgments=..., applied=...)，strike() 会把
+# `injected=True` 写进判定，engine.py 三处 `not j["injected"]` 的格挡之力门槛分支
+# 从未执行（只是重放同步路径在覆盖结果）。下面三条不传 judgments / decision /
+# applied，让引擎原生判定与原生伤害结算，逐段验证门槛用的是**分摊后的每段倍率**。
+#
+# 注意：不传 target_count —— 独立模拟里 targets 的段数就是 split_total 的分母
+# （engine.py: `denominator = len(targets) if target_count is None else target_count`）。
+# 若照 attack() 传 target_count=1，3 段会被当成「1 个目标分 3 倍」，每段都是名义总倍率。
+
+
+def attack_native(engine, multiplier, split_total, segments):
+    """一次出手分 segments 段打同一目标；判定、伤害、扣点全部由引擎原生计算。"""
+    skill = {"id": 999, "multiplier": multiplier, "split_total": split_total,
+             "count": segments, "clauses": []}
+    targets = ["1:2"] * segments
+    return engine.execute(engine.units["0:1"], "other", skill, targets=targets)
+
+
+def native_hits(engine):
+    """取本次出手的伤害事件，并确认它们都走的是非注入判定。"""
+    hits = [e for e in engine.log if e.get("type") == "伤害"]
+    assert all(e.get("injected") is False for e in hits), hits
+    return hits
+
+
+def test_native_block_threshold_uses_per_segment_multiplier_400_pool():
+    """用例 A：400 点池、3 段各 100% ⇒ 门槛 100，逐段 400/300/200 都够，三段全格挡。
+
+    若门槛被变异成名义总倍率 3.0（300 点）：第 1 段 400 ≥ 300、扣 100 剩 300；
+    第 2 段 300 ≥ 300、扣 100 剩 200；第 3 段 200 < 300 ⇒ 格挡结果变成
+    [True, True, False]（第 3 段仍会按「点数够就自动消耗」扣 100，但格挡断言已经不同）。
+    本用例不注入判定，直接钉住 engine.py 三处 `not j["injected"]` 的门槛分支。
+    """
+    engine = make_engine(block_power=400)
+
+    attack_native(engine, multiplier=1.0, split_total=3.0, segments=3)
+
+    hits = native_hits(engine)
+    assert len(hits) == 3
+    assert [e["segment"] for e in hits] == [1, 2, 3]
+    assert engine.current_action_multiplier == 1.0
+    assert [e["block"] for e in hits] == [True, True, True]
+    assert engine.counter("1:2", "格挡之力") == 100
+
+
+def test_native_block_threshold_uses_per_segment_multiplier_1000_pool():
+    """用例 B-1000：1000 点池、3 段各 300% ⇒ 门槛 300，三段全格挡、余额 100。
+
+    若门槛被变异成名义总倍率 9.0（900）：第 1 段 1000 ≥ 900 后扣 300 剩 700，
+    第 2/3 段 700、400 都 < 900 ⇒ 格挡结果变成 [True, False, False]（扣点仍按
+    「点数够就自动消耗」继续，但格挡断言已经 fail）。
+    """
+    engine = make_engine(block_power=1000)
+
+    attack_native(engine, multiplier=3.0, split_total=9.0, segments=3)
+
+    hits = native_hits(engine)
+    assert len(hits) == 3
+    assert [e["segment"] for e in hits] == [1, 2, 3]
+    assert engine.current_action_multiplier == 3.0
+    assert [e["block"] for e in hits] == [True, True, True]
+    assert engine.counter("1:2", "格挡之力") == 100
+
+
+def test_native_block_threshold_stops_at_third_segment_800_pool():
+    """用例 B-800：800 点池、3 段各 300% ⇒ 前两段格挡 [True, True, False]、余额 200。
+
+    若门槛被变异成名义总倍率 9.0（900）：三段都是 800/500/200 < 900 ⇒
+    格挡结果变成 [False, False, False]（扣点仍按「点数够就自动消耗」继续，
+    但格挡断言已经 fail）。
+    """
+    engine = make_engine(block_power=800)
+
+    attack_native(engine, multiplier=3.0, split_total=9.0, segments=3)
+
+    hits = native_hits(engine)
+    assert len(hits) == 3
+    assert [e["segment"] for e in hits] == [1, 2, 3]
+    assert engine.current_action_multiplier == 3.0
+    assert [e["block"] for e in hits] == [True, True, False]
+    assert engine.counter("1:2", "格挡之力") == 200
+

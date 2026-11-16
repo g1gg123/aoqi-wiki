@@ -46,6 +46,7 @@
 3 环境问题（非管理员、找不到窗口、视口不符、官方资源不可用等）；4 坐标/探针未校准。
 """
 import argparse
+import json
 import os
 import re
 import sys
@@ -415,6 +416,11 @@ def _dry_run(batch, capture_stop=runner.CAPTURE_STOP_MODE, capture_seconds=None,
     否则退回「只做代码预检」并明确打印 `RESOURCE_UNAVAILABLE_HINT`，不静默跳过。
     """
     _describe_batch(batch)
+    # 左阵本体拥有性：只提示、不阻塞（roster.json 缺失时 left_roster_problems 返回 []）
+    owned_races, skin_only_map = _load_roster_ownership()
+    for line in left_roster_lines(
+            left_roster_problems(batch.get("experiments"), owned_races, skin_only_map)):
+        _print_line(line)
     for line in _setup_lines(batch, cultivation_strict):
         _print_line(line)
     for line in _mode_lines(capture_stop, capture_seconds, skip_battle):
@@ -741,6 +747,131 @@ def left_skin_lines(problems, allow_skins=False):
             % (prefix, problem.get("experiment"), problem.get("slot"),
                problem.get("race"), problem.get("base"), SKIN_HINT)
             for problem in problems or []]
+
+
+# ---------------------------------------------------------------- 左阵本体拥有性检查（2026-11-15）
+# 左阵皮肤检查只看 base_of(r) != r；本体编号本身不在账号背包/仓库时它不会报错。
+# 这里补一条**只提示、不阻塞**的核查（白板 166645 走滑条，不受背包限制）。
+WHITEBOARD_EXEMPT_RACES = (166645,)
+
+
+def _load_roster_ownership(roster_path=None):
+    """读 `output/roster.json`，返回 `(owned_races, skin_only_map)`。
+
+    - `owned_races`：账号背包/仓库里出现过的**本体** `race_id` 集合（只收 int、排除 bool）；
+    - `skin_only_map`：只持有皮肤、没有本体的条目，形如
+      `{本体编号: [{"race_id": 皮肤编号, "source": "背包"/"仓库"}]}`；
+    - 文件不存在、读取失败、JSON 不合法或没有 `pets` 列表时返回 `(None, {})`，
+      绝不抛异常阻断既有的「无 roster」测试环境；
+    - `base_race_id` 与 `race_id` 相同（本体直出）的条目不进 `skin_only_map`；
+      同一本体后面如果真的出现在 `race_id` 里，也会从 `skin_only_map` 中剔除。
+    """
+    path = roster_path or os.path.join(ROOT, "output", "roster.json")
+    try:
+        with open(path, "r", encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError, TypeError):
+        return None, {}
+    pets = data.get("pets") if isinstance(data, dict) else None
+    if not isinstance(pets, list):
+        return None, {}
+    owned_races = set()
+    skin_only_map = {}
+    for pet in pets:
+        if not isinstance(pet, dict):
+            continue
+        race = pet.get("race_id")
+        base = pet.get("base_race_id")
+        if not isinstance(race, int) or isinstance(race, bool):
+            continue
+        owned_races.add(race)
+        if (isinstance(base, int) and not isinstance(base, bool)
+                and base != race):
+            skin_only_map.setdefault(base, []).append({
+                "race_id": race,
+                "source": pet.get("source") or pet.get("where") or "背包/仓库",
+            })
+    for base in list(skin_only_map):
+        if base in owned_races:
+            del skin_only_map[base]
+    return owned_races, skin_only_map
+
+
+def _left_roster_problems_of(name, slot, entry, where, owned_races, skin_only_map,
+                             exempt_races):
+    """一个精灵条目（主精灵或 `a` 里的关联）的本体拥有性问题；只看 `r`。"""
+    if not isinstance(entry, dict):
+        return []
+    race = entry.get("r")
+    if isinstance(race, bool) or not isinstance(race, int):
+        return []
+    if race in exempt_races or race in owned_races:
+        return []
+    return [{"experiment": name, "slot": slot, "race": race, "where": where,
+             "skins": list((skin_only_map or {}).get(race) or [])}]
+
+
+def left_roster_problems(experiments, owned_races, skin_only_map=None,
+                         exempt_races=WHITEBOARD_EXEMPT_RACES):
+    """检查左阵代码里的本体编号是否在 `output/roster.json` 的账号背包/仓库中。
+
+    - 只看每条实验的 `left_code`；检查 `ps[]` 每个精灵的 `r` 与它 `a` 里的 `r`；
+    - `owned_races is None`（没有 roster 数据）时返回 `[]`，保持向后兼容；
+    - 白板 `166645` 由 `exempt_races` 放行（它在试用里走滑条，不受背包限制）；
+    - `game_parse` 失败或 `r` 不是 int 时跳过（非法代码由已有 precheck 处理）；
+    - 右阵不检查（对手阵型不受本账号背包限制）；
+    - 每条问题带 `skins`：该本体只持有的皮肤记录（没有就是空列表）。
+    """
+    problems = []
+    if owned_races is None:
+        return problems
+    exempt = tuple(exempt_races or ())
+    for experiment in experiments or []:
+        if not isinstance(experiment, dict):
+            continue
+        name = experiment.get("name")
+        parsed = game_parse(experiment.get("left_code"))
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            continue
+        obj = parsed.get("object")
+        if not isinstance(obj, dict):
+            continue
+        for pet in obj.get("ps") or []:
+            if not isinstance(pet, dict):
+                continue
+            slot = pet.get("p")
+            if isinstance(slot, bool) or not isinstance(slot, int):
+                slot = 0
+            problems.extend(_left_roster_problems_of(
+                name, slot, pet, "主精灵", owned_races, skin_only_map, exempt))
+            link = pet.get("a")
+            if isinstance(link, dict):
+                link_slot = link.get("p")
+                if isinstance(link_slot, bool) or not isinstance(link_slot, int):
+                    link_slot = slot
+                problems.extend(_left_roster_problems_of(
+                    name, link_slot, link, "关联", owned_races, skin_only_map, exempt))
+    return problems
+
+
+def left_roster_lines(problems):
+    """左阵本体不在背包/仓库的中文提示行（非阻塞告警，不改退出码）。"""
+    lines = []
+    for problem in problems or []:
+        skins = []
+        for skin in problem.get("skins") or []:
+            value = skin.get("race_id") if isinstance(skin, dict) else skin
+            if value is None:
+                continue
+            skins.append(str(value))
+        if skins:
+            tail = "（仅持有皮肤 %s，待载体）" % "、".join(skins)
+        else:
+            tail = "（待载体）"
+        lines.append("提示：实验「%s」左阵 %s 号格的 %s 本体不在账号背包/仓库中%s"
+                     % (problem.get("experiment"), problem.get("slot"),
+                        problem.get("race"), tail))
+    return lines
 
 
 def confirm_setup(batch, input_fn=input, print_fn=_print_line, skip_import_sides=None,
@@ -1280,6 +1411,12 @@ def main(argv=None):
         _print_line(line)
     if res_code:
         return res_code
+
+    # 左阵本体拥有性：只提示、不阻塞，也不改变上面的资源预检返回值与退出码。
+    owned_races, skin_only_map = _load_roster_ownership()
+    for line in left_roster_lines(
+            left_roster_problems(batch.get("experiments"), owned_races, skin_only_map)):
+        _print_line(line)
 
     _print_line("请先关闭 Windows 自动锁屏，锁屏后工具会停批。")
     if not confirm_setup(batch, print_fn=_print_line, skip_import_sides=skip_sides,
