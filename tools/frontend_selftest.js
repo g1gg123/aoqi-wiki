@@ -1376,6 +1376,50 @@ async function main() {
     for (const line of lines) console.log("  [自检页] " + line);
   }
 
+  // ---- 属性图标：战斗单位 element 优先于图鉴静态属性，且支持「属性变化」事件 ----
+  {
+    const assetsMod = await load("assets.js");
+    const boardMod = await load("board.js");
+    const metaMod = await load("sim/meta.js");
+    const prevManifest = assetsMod.getManifest();
+    assetsMod.setManifest(assetsMod.parseManifest({
+      flash_native: { files: {
+        "attr/神草.png": { kind: "attr", name: "神草", frame: 21 },
+        "attr/神无极.png": { kind: "attr", name: "神无极", frame: 27 },
+        "attr/神暗.png": { kind: "attr", name: "神暗", frame: 24 },
+      } },
+      peticon: { files: {}, index: {} },
+    }, { root: "assets/official/" }));
+    try {
+      const metaTbl = metaMod.buildIndex([
+        { race_id: 7001, base_race_id: 7001, name: "测试草精灵", element: 21, element_name: "神草",
+          base_job: "神攻", base_job_known: true, job_codes: [22], special_jobs: [] },
+      ]);
+      const elemUnits = [
+        { uid: "0:1", team: 0, slot: 0, race_id: 7001, name: "测试草精灵", element: "27", initial: { max_hp: 100, hp: 100 } },
+      ];
+      const elemLog = [
+        { type: "开战" },
+        { type: "效果", effect: "属性变化", unit: "0:1", from: "27", to: "24", source: "测试" },
+      ];
+      const b0 = new StubElement("div");
+      boardMod.renderBoard(b0, state.foldState(elemUnits, elemLog, 0), null, null, { meta: metaTbl });
+      const icon0 = b0.querySelector(".asset-attr");
+      check("战报棋盘优先使用单位生效属性（element=27 神无极）而非图鉴原属性（21 神草）",
+        icon0 && icon0.getAttribute("src") === "assets/official/attr/神无极.png" &&
+        icon0.className.includes("asset-attr-override") &&
+        (icon0.getAttribute("title") || "").includes("原神草"));
+
+      const b1 = new StubElement("div");
+      boardMod.renderBoard(b1, state.foldState(elemUnits, elemLog, 1), null, null, { meta: metaTbl });
+      const icon1 = b1.querySelector(".asset-attr");
+      check("战报棋盘推进到「属性变化」事件后属性图标同步更新为神暗",
+        icon1 && icon1.getAttribute("src") === "assets/official/attr/神暗.png");
+    } finally {
+      assetsMod.setManifest(prevManifest);
+    }
+  }
+
   const failed = results.filter((r) => !r.ok);
   console.log("");
   console.log("前端自检：%d 项通过，%d 项失败", results.length - failed.length, failed.length);

@@ -1,7 +1,7 @@
 // 一方阵容 Side 的纯函数：结构与后端 aoqi_sim/lineup.py 一致（formation = 阵型代码解码结构 + extras 等附加项）。
 // 契约、召唤精灵占自己的格子；神使与主人同格。所有函数返回新对象，不修改入参。
 // 移动/交换/替换等改结构的函数一次操作原子成功或全部不变：先把整份阵容克隆出来落地，校验失败直接抛中文原因，不留下半成品。
-import { DROP_ZONE, LINK_KINDS, WHITEBOARD_RACE } from "./consts.js";
+import { DROP_ZONE, ELEMENTS, LINK_KINDS, WHITEBOARD_RACE } from "./consts.js";
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
 export const SCHEME_COUNT = 6;                 // P08：每个上阵单位 6 套养成方案
@@ -826,26 +826,53 @@ export function selfElementSkillOf(side, selfSkillIds) {
   return list.length ? list[0] : null;
 }
 
+const ELEMENT_ID_BY_NAME = Object.fromEntries(
+  Object.entries(ELEMENTS).map(([id, name]) => [name, Number(id)]),
+);
+
+// 由官方编号或神属性中文名解析数值属性编号；无法识别返回 null。
+export function elementIdOf(rawElement, name) {
+  if (rawElement !== null && rawElement !== undefined && rawElement !== "") {
+    const n = Number(rawElement);
+    if (Number.isInteger(n)) return n;
+  }
+  if (name && Object.prototype.hasOwnProperty.call(ELEMENT_ID_BY_NAME, String(name))) {
+    return ELEMENT_ID_BY_NAME[String(name)];
+  }
+  return null;
+}
+
 // 转换属性覆盖（纯函数）：计算布阵格中因元素技/幻元技发生属性覆盖的映射
-// 元素技：若当前技能有 element_name，则目标格得到 { name: element_name, source: "元素技" }（赋能技 element_name 为 null，不产生覆盖）
-// 幻元技：施放者格得到 { name: matched.name, source: "幻元" }
+// 元素技：若当前技能有目标属性，则目标格得到 { element_id, name, source: "元素技" }（赋能技无目标属性，不产生覆盖）
+// 幻元技：施放者格得到 { element_id, name: matched.name, source: "幻元" }
 // 两者同格时以幻元技为准
 export function elementOverridesOf(side, selfSkillIds, elementSkills, selfSkills) {
   const out = {};
-  const ele = elementSkillOf(side, selfSkillIds);
+  const ids = selfSkillIds != null ? selfSkillIds : new Set((selfSkills || []).map((s) => Number(s.id)));
+  const ele = elementSkillOf(side, ids);
   if (ele && ele.skillId != null && ele.targetSlot != null) {
     const eleDef = (elementSkills || []).find((s) => Number(s.id) === Number(ele.skillId));
-    if (eleDef && eleDef.element_name) {
-      out[Number(ele.targetSlot)] = { name: eleDef.element_name, source: "元素技" };
+    const eleName = eleDef && (eleDef.element_name || (eleDef.element != null ? ELEMENTS[String(eleDef.element)] : null));
+    if (eleDef && eleName) {
+      out[Number(ele.targetSlot)] = {
+        element_id: elementIdOf(eleDef.element, eleName),
+        name: eleName,
+        source: "元素技",
+      };
     }
   }
-  for (const seg of selfElementSkillsOf(side, selfSkillIds)) {
+  for (const seg of selfElementSkillsOf(side, ids)) {
     if (seg.casterSlot == null) continue;
     const sDef = (selfSkills || []).find((s) => Number(s.id) === Number(seg.skillId));
     const attrs = (sDef && sDef.attributes) || [];
     const matched = attrs.find((a) => Number(a.index) === Number(seg.index));
-    if (matched && matched.name) {
-      out[Number(seg.casterSlot)] = { name: matched.name, source: "幻元" };
+    const matchedName = matched && (matched.name || (matched.element != null ? ELEMENTS[String(matched.element)] : null));
+    if (matched && matchedName) {
+      out[Number(seg.casterSlot)] = {
+        element_id: elementIdOf(matched.element, matchedName),
+        name: matchedName,
+        source: "幻元",
+      };
     }
   }
   return out;

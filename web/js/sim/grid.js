@@ -4,8 +4,8 @@
 // 鼠标与触屏走**同一个**回调口径，两种输入的操作语义完全一致（规格第 4 节）。
 import { el, shortName } from "../util.js";
 import { attrIcon, avatar, jobIcons } from "../assets.js";
-import { DROP_ZONE, WHITEBOARD_RACE } from "./consts.js";
-import { gridSlot, occupantsAt } from "./side.js";
+import { DROP_ZONE, ELEMENTS, WHITEBOARD_RACE } from "./consts.js";
+import { elementIdOf, gridSlot, occupantsAt } from "./side.js";
 import { api } from "../api.js";
 import { elementLine, metaForUnit, metaOf, specialLabels, specialLine, specialText } from "./meta.js";
 
@@ -242,6 +242,19 @@ export function renderGrid(team, side, opts) {
           const fullName = (meta && meta.name) ? shortName(meta.name) : label;
           const override = (uIdx === 0 && o.elementOverrides) ? o.elementOverrides[slot] : null;
           const eleText = override ? elementLine(meta, override) : elementLine(meta);
+          const hasOverride = !!(override && (override.name || override.element_id != null || override.element != null));
+          const effectiveElementName = hasOverride
+            ? (override.name || ELEMENTS[String(override.element_id ?? override.element)] || (meta ? meta.element : null))
+            : (meta ? meta.element : null);
+          const effectiveElementId = hasOverride
+            ? elementIdOf(override.element_id ?? override.element, effectiveElementName)
+            : (meta ? meta.element_id : null);
+          const eleChanged = hasOverride && !!effectiveElementName
+            && (!meta || !meta.element || effectiveElementName !== meta.element);
+          const attrTitle = eleChanged
+            ? ("属性：" + effectiveElementName + "（" + (override.source || "幻元")
+              + "，原" + (meta && meta.element ? meta.element : "未知") + "）")
+            : null;
           const title = (meta && meta.name ? meta.name : label) + "　" + eleText
             + "　" + specialText(meta);
           const small = o.size !== "large";
@@ -258,7 +271,11 @@ export function renderGrid(team, side, opts) {
           // 属性图标独立 + 每个特殊职业/基础职业各一枚（全部按官方编号折帧取图；窄屏由 app.css 按档缩小）
           const iconSize = small ? 16 : 44;
           const icons = el("div", { class: "unit-icons" },
-            attrIcon(meta ? meta.element_id : null, meta ? meta.element : null, { size: iconSize }),
+            attrIcon(effectiveElementId, effectiveElementName, {
+              size: iconSize,
+              title: attrTitle,
+              className: eleChanged ? "asset-attr-override" : "",
+            }),
             jobIcons(meta, { size: iconSize }));
           const body = el("div", { class: "sim-unit-body" },
             el("div", { class: "unit-name" }, fullName,
@@ -270,7 +287,7 @@ export function renderGrid(team, side, opts) {
             small ? icons : null);
           const row2 = el("div", { class: "sim-unit occupied", title },
             // 头像与图标都是**增量装饰**：名称、属性/职业文字、特殊职业标签一条都不删
-            avatar({ raceId: u.race, name: fullName, elementId: meta ? meta.element_id : null,
+            avatar({ raceId: u.race, name: fullName, elementId: effectiveElementId,
               size: small ? "small" : "large" }),
             body,
             // 大格把属性/职业图标放到右上角（不再塞进底部名称条）；缩略格保持原行内布局

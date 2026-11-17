@@ -597,6 +597,12 @@ body.assets-on .sim-cell.drop-hover { background-image: none; }
 
 /* ---- 官方图标与头像（assets.js 的 DOM 层） ---- */
 .asset-icon { display: inline-block; vertical-align: -3px; flex: 0 0 auto; image-rendering: auto; }
+.asset-icon.asset-attr-override {
+  border-radius: 5px;
+  outline: 1.5px solid var(--hl-effect);
+  outline-offset: 0;
+  box-shadow: 0 0 6px rgba(248, 81, 73, .55);
+}
 .asset-icon.asset-fallback {
   min-width: 16px; height: 16px; line-height: 15px; text-align: center; font-size: 10px;
   border: 1px solid var(--line); border-radius: 4px; color: #ffe9b0; background: rgba(0, 0, 0, .3);

@@ -1249,6 +1249,107 @@ await check("K4 精灵库：同一只 6705 的卡片也出 属性 + 通灵师 + 
   }
 });
 
+await check("K5 元素技/幻元技生效后修改受作用目标的属性图标（同格神使不改、同属性不高亮、未知覆盖不退回原图）", () => {
+  const pets = [
+    { race_id: 6705, base_race_id: 6705, name: "[灵初]蛇心之缚·瑟柏娜", element: 21, element_name: "神草",
+      element_known: true, base_job: "神盾", base_job_known: true, job_codes: [38, 34],
+      special_jobs: [{ code: 38, name: "神通灵师" }] },
+    { race_id: 7560, base_race_id: 7560, name: "[灵初]创始开初·昆吾", element: 23, element_name: "神火",
+      element_known: true, base_job: "神平衡", base_job_known: true, job_codes: [42, 33],
+      special_jobs: [{ code: 42, name: "幻元师" }] },
+    { race_id: 6986, base_race_id: 6986, name: "[灵初]神使乙", element: 25, element_name: "神光",
+      element_known: true, base_job: "神速", base_job_known: true, job_codes: [21], special_jobs: [] },
+  ];
+  const manifest = assets.parseManifest({
+    flash_native: { files: {
+      "attr/神草.png": { kind: "attr", name: "神草", frame: 21 },
+      "attr/神火.png": { kind: "attr", name: "神火", frame: 23 },
+      "attr/神暗.png": { kind: "attr", name: "神暗", frame: 24 },
+      "attr/神光.png": { kind: "attr", name: "神光", frame: 25 },
+      "attr/神无极.png": { kind: "attr", name: "神无极", frame: 27 },
+      "job/通灵师.png": { kind: "job", name: "通灵师", frame: 28 },
+      "job/幻元师.png": { kind: "job", name: "幻元师", frame: 47 },
+      "job/神盾.png": { kind: "job", name: "神盾", frame: 24 },
+      "job/神平衡.png": { kind: "job", name: "神平衡", frame: 23 },
+      "job/神速.png": { kind: "job", name: "神速", frame: 21 },
+    } },
+    peticon: { files: {}, index: {} },
+  }, { root: "assets/official/" });
+  assets.setManifest(manifest);
+  try {
+    const index = meta.buildIndex(pets);
+    const selfSkillIds = new Set([756001]);
+    const elementSkills = [{ id: 507396, name: "灵初元素极转化技", element: "27", element_name: "神无极" }];
+    const selfSkills = [{ id: 756001, name: "昆吾幻元技", attributes: [{ index: 0, element: "24", name: "神暗" }, { index: 1, element: "23", name: "神火" }] }];
+    // 格 0: 主精灵 6705（神草）+ 同格神使 6986（神光），被元素技改为神无极
+    // 格 4: 幻元师 7560（神火），用幻元技 index=0 改为神暗
+    let s = side.placeMain(side.emptySide(), 0, 6705);
+    s = side.setLink(s, 0, 6986, "神使", 0, { carryKindOf: () => "神使" });
+    s = side.placeMain(s, 4, 7560);
+    s = side.setElementSkill(s, 507396, 0, selfSkillIds);
+    s = side.setSelfElementSkill(s, 756001, 4, 0, selfSkillIds);
+    const overrides = side.elementOverridesOf(s, selfSkillIds, elementSkills, selfSkills);
+
+    for (const sz of ["large", "small"]) {
+      const box = new StubElement("div");
+      box.append(grid.renderGrid(0, s, {
+        size: sz,
+        names: { 6705: "瑟柏娜", 7560: "昆吾", 6986: "神使乙" },
+        meta: index,
+        elementOverrides: overrides,
+      }));
+      const cell0Units = cellOf(box, 0).querySelectorAll(".sim-unit");
+      const main0Attr = cell0Units[0].querySelectorAll(".asset-attr")[0];
+      const servant0Attr = cell0Units[1].querySelectorAll(".asset-attr")[0];
+      assert(main0Attr.getAttribute("src") === "assets/official/attr/神无极.png",
+        sz + " 元素技目标格主精灵图标未改成神无极：" + main0Attr.getAttribute("src"));
+      assert(main0Attr.classList.contains("asset-attr-override"),
+        sz + " 元素技改属性后缺少 asset-attr-override 类");
+      assert(/元素技.*原神草/.test(main0Attr.getAttribute("title") || ""),
+        sz + " 元素技属性图标 title 缺少来源/原属性：" + main0Attr.getAttribute("title"));
+      assert(servant0Attr.getAttribute("src") === "assets/official/attr/神光.png"
+        && !servant0Attr.classList.contains("asset-attr-override"),
+        sz + " 同格神使属性图标被误改：" + servant0Attr.getAttribute("src"));
+
+      const cell4Attr = cellOf(box, 4).querySelectorAll(".asset-attr")[0];
+      assert(cell4Attr.getAttribute("src") === "assets/official/attr/神暗.png",
+        sz + " 幻元技施放者图标未改成神暗：" + cell4Attr.getAttribute("src"));
+      assert(cell4Attr.classList.contains("asset-attr-override"),
+        sz + " 幻元技改属性后缺少 asset-attr-override 类");
+      assert(/幻元.*原神火/.test(cell4Attr.getAttribute("title") || ""),
+        sz + " 幻元技属性图标 title 缺少来源/原属性：" + cell4Attr.getAttribute("title"));
+    }
+
+    // 幻元技选成自身原属性（index=1 -> 神火）：图标为神火，不加 override 高亮
+    const sSame = side.setSelfElementSkill(s, 756001, 4, 1, selfSkillIds);
+    const sameBox = new StubElement("div");
+    sameBox.append(grid.renderGrid(0, sSame, {
+      size: "large",
+      meta: index,
+      elementOverrides: side.elementOverridesOf(sSame, selfSkillIds, elementSkills, selfSkills),
+    }));
+    const sameAttr = cellOf(sameBox, 4).querySelectorAll(".asset-attr")[0];
+    assert(sameAttr.getAttribute("src") === "assets/official/attr/神火.png"
+      && !sameAttr.classList.contains("asset-attr-override"),
+      "幻元成原属性不应标 override：" + sameAttr.className);
+
+    // 仅传 { name, source } 也能识别新图标；未知属性名走文字降级，绝不回退旧图标
+    const customBox = new StubElement("div");
+    customBox.append(grid.renderGrid(0, s, {
+      size: "large",
+      meta: index,
+      elementOverrides: { 0: { name: "神暗", source: "幻元" }, 4: { name: "未登记新属性", source: "元素技" } },
+    }));
+    assert(cellOf(customBox, 0).querySelectorAll(".asset-attr")[0].getAttribute("src") === "assets/official/attr/神暗.png",
+      "无 element_id 的覆盖未按中文名找到神暗图标");
+    const unkAttr = cellOf(customBox, 4).querySelectorAll(".asset-attr")[0];
+    assert(unkAttr.tagName === "SPAN" && unkAttr.classList.contains("asset-attr-override"),
+      "未知属性覆盖退回旧图或未降级文字：" + unkAttr.tagName + "/" + unkAttr.getAttribute("src"));
+  } finally {
+    assets.setManifest(AVATAR_MANIFEST);
+  }
+});
+
 // ---------------------------------------------------------------- 汇总
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {

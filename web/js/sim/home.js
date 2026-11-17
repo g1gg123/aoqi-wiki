@@ -4,7 +4,7 @@ import { pvpLabel } from "../arena/data.js";
 import { el, fill, fmt, shortName, showError } from "../util.js";
 import { banner, maybeStart, onPageManifestReload } from "../avatar-sync.js";
 import { AFFIXES, TRIAL_SCENE, WHITEBOARD_RACE } from "./consts.js";
-import { counts, elementSkillOf, lineupErrors, normalizeSide, psychicOf, schemeState } from "./side.js";
+import { counts, elementOverridesOf, elementSkillOf, gridHighlights, lineupErrors, normalizeSide, psychicOf, schemeState, selfElementSkillsOf } from "./side.js";
 import { getState, rememberRequest, setSide, setState, sideOf } from "./store.js";
 import { renderGrid } from "./grid.js";
 import { loadCatalog } from "./library.js";
@@ -300,6 +300,12 @@ export function renderLineupCard(teamOrOpts, names, metaIndex, savedLineups, onU
       slotChips);
   }
 
+  const elementSkills = opts.elementSkills || [];
+  const selfSkills = opts.selfSkills || [];
+  const selfSkillIds = opts.selfSkillIds || new Set(selfSkills.map((s) => Number(s.id)));
+  const elementOverrides = opts.elementOverrides || elementOverridesOf(side, selfSkillIds, elementSkills, selfSkills);
+  const highlights = opts.highlights || gridHighlights(side, selfSkillIds);
+
   const summaryNodes = [
     el("div", {}, "上阵数量：" + sideCounts.occupied + " 只" + (sideCounts.mains ? "（主精灵 " + sideCounts.mains + (sideCounts.links ? "，契约 " + sideCounts.links : "") + (sideCounts.servants ? "，神使 " + sideCounts.servants : "") + "）" : "")),
     el("div", {}, "英雄技：", skillLabel((side.formation.sc.h || {}).i)),
@@ -309,14 +315,22 @@ export function renderLineupCard(teamOrOpts, names, metaIndex, savedLineups, onU
   if (psychic) {
     summaryNodes.push(el("div", {}, "通灵技：", skillLabel(psychic)));
   }
-  const ele = elementSkillOf(side);
+  const ele = elementSkillOf(side, selfSkillIds);
   if (ele && ele.skillId) {
     summaryNodes.push(el("div", {}, "元素技：", skillLabel(ele.skillId), (ele.targetSlot != null ? "（目标 " + (ele.targetSlot + 1) + " 号格）" : "")));
+  }
+  const selfEles = selfElementSkillsOf(side, selfSkillIds);
+  if (selfEles.length) {
+    for (const seg of selfEles) {
+      const ov = elementOverrides[Number(seg.casterSlot)];
+      summaryNodes.push(el("div", {}, "幻元技：", skillLabel(seg.skillId),
+        (seg.casterSlot != null ? "（" + (seg.casterSlot + 1) + " 号格" + (ov && ov.name ? " → " + ov.name : "") + "）" : "")));
+    }
   }
 
   return el("div", { class: "sim-card", style: "flex: 1; min-width: 280px;" },
     el("h3", {}, title),
-    renderGrid(team, side, { size: "small", names: cardNames, meta: cardMeta }),
+    renderGrid(team, side, { size: "small", names: cardNames, meta: cardMeta, elementOverrides, highlights }),
     ...summaryNodes,
     errors.length ? el("div", { class: "sim-warn" }, errors.join("；")) : null,
     el("div", { class: "controls" }, buttons),
@@ -327,6 +341,7 @@ export async function render(c) {
   let scenes = [{ name: TRIAL_SCENE, lineup: null, plugins: { "0": [], "1": [] } }];
   let names = {};
   let metaIndex = {};
+  let elementSkills = [], selfSkills = [];
   const top = el("div", {});
   const syncBar = el("div", {});                  // 头像补齐状态一行（同步中 / 刚完成 / 失败）
   c.replaceChildren(el("h2", {}, "试用模拟　", el("a", { href: "#/" }, "← 返回查看器")),
@@ -337,6 +352,12 @@ export async function render(c) {
     names = Object.fromEntries(catalog.map((p) => [p.race_id, p.name]));
     metaIndex = buildIndex(catalog);            // 布阵格元信息（属性／基础职业／全部特殊职业）
   } catch (err) { showError(top, err); return; }
+  try {
+    const options = await api.elementSkills();
+    elementSkills = options.skills || [];
+    selfSkills = options.self_skills || [];
+  } catch (e) { /* 留空 */ }
+  const selfSkillIds = new Set(selfSkills.map((s) => Number(s.id)));
   const body = el("div", {});
   top.append(body);
 
@@ -410,9 +431,17 @@ export async function render(c) {
         }
       }
       const speed = await teamSpeed(team, side, st.scene);
+      const elementOverrides = elementOverridesOf(side, selfSkillIds, elementSkills, selfSkills);
+      const highlights = gridHighlights(side, selfSkillIds);
       return el("div", { class: "sim-card" },
         el("h3", {}, team === 0 ? "左阵（我方）" : "右阵（敌方）"),
-        renderGrid(team, side, { size: "small", names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}), meta: metaIndex }),
+        renderGrid(team, side, {
+          size: "small",
+          names: Object.assign({}, names, (side.pvp && side.pvp.names) || {}),
+          meta: metaIndex,
+          elementOverrides,
+          highlights,
+        }),
         el("div", {}, "英雄技：", skillLabel((side.formation.sc.h || {}).i)),
         quotas.length ? el("div", { class: "muted" }, "星轮：" + quotas.join("；")
           + "（闪耀上限 3；装备数量不限，核心与连结基座始终计入面板）") : null,

@@ -27,13 +27,23 @@ function unitView(u, highlight, onClick, metaTable) {
   // 所以缺图鉴索引时属性图标照样能显示，职业图标退回文字/不显示，绝不猜。
   const meta = metaTable && u.race_id !== undefined && u.race_id !== null
     ? metaOf(metaTable, u.race_id, { fallbackName: u.name }) : null;
-  const elementId = meta && meta.element_id !== null && meta.element_id !== undefined
-    ? meta.element_id
-    : (u.element !== undefined && u.element !== null && u.element !== "" && Number.isFinite(Number(u.element))
-      ? Number(u.element) : null);
-  const elementName = (meta && meta.element) || ELEMENTS[String(elementId)] || null;
+  // 战斗单位的 u.element（含元素技/幻元技及战斗中属性变化）优先于图鉴静态属性
+  const unitElId = u.element !== undefined && u.element !== null && u.element !== "" && Number.isFinite(Number(u.element))
+    ? Number(u.element) : null;
+  const elementId = unitElId !== null
+    ? unitElId
+    : (meta && meta.element_id !== null && meta.element_id !== undefined ? meta.element_id : null);
+  const elementName = ELEMENTS[String(elementId)]
+    || (meta && meta.element_id === elementId ? meta.element : null)
+    || null;
+  const eleChanged = !!(meta && meta.element_id != null && elementId != null && Number(meta.element_id) !== Number(elementId));
+  const attrTitle = eleChanged
+    ? ("属性：" + (elementName || elementId) + "（原" + (meta.element || ELEMENTS[String(meta.element_id)] || meta.element_id) + "）")
+    : null;
   const icons = (elementId !== null || meta)
-    ? el("div", { class: "unit-icons" }, attrIcon(elementId, elementName), jobIcon(meta))
+    ? el("div", { class: "unit-icons" },
+      attrIcon(elementId, elementName, { title: attrTitle, className: eleChanged ? "asset-attr-override" : "" }),
+      jobIcon(meta))
     : null;
   // 卡片窄，数字行可能被省略号截断：完整数值放进 title，信息不丢
   const fullTitle = shortName(u.name) + "　生命 " + fmt(Math.round(u.hp)) + " / " + fmt(Math.round(u.maxHp || 0))

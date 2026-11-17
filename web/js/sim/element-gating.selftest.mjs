@@ -287,8 +287,10 @@ await check("elementOverridesOf 纯函数：元素技目标格生效、赋能技
     },
   });
   const ov1 = side.elementOverridesOf(s1, selfSkillIds, elementSkills, selfSkills);
-  assert(ov1[0] && ov1[0].name === "神无极" && ov1[0].source === "元素技", "元素技目标格覆盖异常：" + JSON.stringify(ov1[0]));
-  assert(ov1[4] && ov1[4].name === "神暗" && ov1[4].source === "幻元", "幻元技施放者格覆盖异常：" + JSON.stringify(ov1[4]));
+  assert(ov1[0] && ov1[0].name === "神无极" && ov1[0].source === "元素技" && ov1[0].element_id === 27,
+    "元素技目标格覆盖异常：" + JSON.stringify(ov1[0]));
+  assert(ov1[4] && ov1[4].name === "神暗" && ov1[4].source === "幻元" && ov1[4].element_id === 24,
+    "幻元技施放者格覆盖异常：" + JSON.stringify(ov1[4]));
 
   // 2) 赋能技（element_name 为 null）不产生覆盖
   const s2 = side.normalizeSide({
@@ -319,7 +321,12 @@ await check("elementOverridesOf 纯函数：元素技目标格生效、赋能技
     },
   });
   const ov3 = side.elementOverridesOf(s3, selfSkillIds, elementSkills, selfSkills);
-  assert(ov3[1] && ov3[1].name === "神光" && ov3[1].source === "幻元", "同格时未以幻元技为准：" + JSON.stringify(ov3[1]));
+  assert(ov3[1] && ov3[1].name === "神光" && ov3[1].source === "幻元" && ov3[1].element_id === 25,
+    "同格时未以幻元技为准：" + JSON.stringify(ov3[1]));
+
+  // 4) elementIdOf 支持数字/字符串编号与神属性中文名
+  assert(side.elementIdOf("22", "神水") === 22 && side.elementIdOf(null, "神幻") === 28 && side.elementIdOf(null, "未知") === null,
+    "elementIdOf 解析异常");
 });
 
 // ---------------------------------------------------------------- 8. gridHighlights 格子高亮纯函数

@@ -731,11 +731,12 @@ export function attrIcon(elementId, elementName, opts) {
   // 宁可留空让「属性：未知」的文本说话，也不要画一个「4」这种看不懂的数字徽标。
   if (!name) return null;
   const rel = attrIconRel(current, n);
-  const title = "属性：" + name;
-  if (rel) return iconNode(rel, { size: o.size || 16, className: "asset-attr",
+  const title = o.title || ("属性：" + name);
+  const extraClass = o.className ? " " + o.className : "";
+  if (rel) return iconNode(rel, { size: o.size || 16, className: "asset-attr" + extraClass,
     alt: title, title, text: name.slice(-1) || "属" });
-  return textIcon({ className: "asset-attr", alt: title,
-    title: title + "（没有对应的 Flash 原生图标，文字降级）", text: name.slice(-1) || "属" });
+  return textIcon({ className: "asset-attr" + extraClass, alt: title,
+    title: o.title ? o.title : (title + "（没有对应的 Flash 原生图标，文字降级）"), text: name.slice(-1) || "属" });
 }
 
 /**

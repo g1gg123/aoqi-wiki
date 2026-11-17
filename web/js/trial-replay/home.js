@@ -87,11 +87,19 @@ export async function render(c) {
 
   let names = {};
   let metaIndex = {};
+  let elementSkills = [];
+  let selfSkills = [];
   try {
     const catalog = await loadCatalog();
     names = Object.fromEntries(catalog.map((p) => [p.race_id, p.name]));
     metaIndex = buildIndex(catalog);
   } catch (_) {}
+  try {
+    const options = await api.elementSkills();
+    elementSkills = options.skills || [];
+    selfSkills = options.self_skills || [];
+  } catch (_) {}
+  const selfSkillIds = new Set(selfSkills.map((s) => Number(s.id)));
 
   // ----------------------------------------------------
   // 读取 capture 列表
@@ -277,6 +285,9 @@ export async function render(c) {
       team: 0,
       names,
       metaIndex,
+      elementSkills,
+      selfSkills,
+      selfSkillIds,
       from: "trial-replay",
       onUpdate: () => renderStep2(),
       onError: (err) => showError(msgBox, err),
@@ -285,6 +296,9 @@ export async function render(c) {
       team: 1,
       names,
       metaIndex,
+      elementSkills,
+      selfSkills,
+      selfSkillIds,
       from: "trial-replay",
       onUpdate: () => renderStep2(),
       onError: (err) => showError(msgBox, err),
@@ -608,6 +622,9 @@ export async function render(c) {
             team: 0,
             names,
             metaIndex,
+            elementSkills,
+            selfSkills,
+            selfSkillIds,
             from: "trial-replay",
             onUpdate: () => {
               renderModalRow();
@@ -619,6 +636,9 @@ export async function render(c) {
             team: 1,
             names,
             metaIndex,
+            elementSkills,
+            selfSkills,
+            selfSkillIds,
             from: "trial-replay",
             onUpdate: () => {
               renderModalRow();

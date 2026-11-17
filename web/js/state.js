@@ -8,7 +8,8 @@ function makeUnit(u) {
   const hp = ini && ini.hp != null ? ini.hp : maxHp;
   return {
     uid: u.uid, team: u.team != null ? u.team : TEAM_OF(u.uid), slot: u.slot != null ? u.slot : null,
-    name: u.name || u.uid, race_id: u.race_id, relation: u.relation || null, tags: u.tags || [],
+    name: u.name || u.uid, race_id: u.race_id, element: u.element !== undefined ? u.element : null,
+    relation: u.relation || null, tags: u.tags || [],
     maxHp, hp, shield: ini && ini.shield != null ? ini.shield : 0, vigour: ini && ini.vigour != null ? ini.vigour : 0,
     alive: hp > 0, statuses: {}, counters: {}, companion: false,
   };
@@ -68,6 +69,13 @@ export function applyEvent(state, e) {
       break;
     }
     case "伴生": { const u = unit(state, e.unit); if (u) u.companion = true; break; }
+    case "效果": {
+      if (e.effect === "属性变化") {
+        const u = unit(state, e.unit);
+        if (u && e.to !== undefined) u.element = e.to;
+      }
+      break;
+    }
     default: break;
   }
   return state;

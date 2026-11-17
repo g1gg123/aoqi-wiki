@@ -4,11 +4,12 @@
 import { api } from "../api.js";
 import { el, fill, fmt, shortName, showError } from "../util.js";
 import { AFFIXES, ELEMENTS } from "./consts.js";
-import { normalizeSide, setInstanceChoice, togglePlugin, unknownPlugins, unitList } from "./side.js";
+import { elementOverridesOf, gridHighlights, normalizeSide, setInstanceChoice, togglePlugin, unknownPlugins, unitList } from "./side.js";
 import { getState, setSide, sideOf } from "./store.js";
 import { openModal } from "./unit.js";
 import { makeDraggable, renderGrid, longTextSelect } from "./grid.js";
 import { loadCatalog } from "./library.js";
+import { buildIndex } from "./meta.js";
 
 const pluginLabel = (p) => (p && p.name ? p.name + "（" + p.id + "）" : (p ? p.id : ""));
 const pluginTitle = (p) => (p && p.effect ? p.effect : "");
@@ -285,18 +286,38 @@ export function openOpponentImport(onDone) {
       if (!select.value) { showError(listBox, new Error("先选一个抓包文件")); return; }
       listBox.replaceChildren(el("div", { class: "muted" }, "解析中…"));
       try {
-        const names = Object.fromEntries((await loadCatalog()).map((p) => [p.race_id, p.name]));
+        const catalog = await loadCatalog();
+        const names = Object.fromEntries(catalog.map((p) => [p.race_id, p.name]));
+        const metaIndex = buildIndex(catalog);
+        let elementSkills = [], selfSkills = [];
+        try {
+          const options = await api.elementSkills();
+          elementSkills = options.skills || [];
+          selfSkills = options.self_skills || [];
+        } catch (e) { /* 留空 */ }
+        const selfSkillIds = new Set(selfSkills.map((s) => Number(s.id)));
         const opps = (await api.opponents(select.value, port.value)).opponents;
-        listBox.replaceChildren(...opps.map((o) => el("div", { class: "sim-card" },
-          el("div", {}, el("b", {}, o.name || "（无名）"), "　UID " + o.uid + (o.warnings.length ? "　警告 " + o.warnings.length + " 条" : "")),
-          // 对手幻元技摘要（`cf.tsd` 的幻元技段）：显示成「幻元：神草（技能号）」
-          selfElementLine(o),
-          renderGrid(1, normalizeSide({ formation: o.formation }), { size: "small", names: Object.assign({}, names, o.names || {}) }),
-          el("button", { onclick: () => {
-            setSide(1, normalizeSide({ formation: o.formation, affix: (o.extra || {}).affix || 0,
-              pvp: { pcap: select.value, uid: o.uid, port: Number(port.value) || 8001, names: o.names || {} } }));
-            close(); if (onDone) onDone();
-          } }, "使用这个对手"))));
+        listBox.replaceChildren(...opps.map((o) => {
+          const oppSide = normalizeSide({ formation: o.formation });
+          const elementOverrides = elementOverridesOf(oppSide, selfSkillIds, elementSkills, selfSkills);
+          const highlights = gridHighlights(oppSide, selfSkillIds);
+          return el("div", { class: "sim-card" },
+            el("div", {}, el("b", {}, o.name || "（无名）"), "　UID " + o.uid + (o.warnings.length ? "　警告 " + o.warnings.length + " 条" : "")),
+            // 对手幻元技摘要（`cf.tsd` 的幻元技段）：显示成「幻元：神草（技能号）」
+            selfElementLine(o),
+            renderGrid(1, oppSide, {
+              size: "small",
+              names: Object.assign({}, names, o.names || {}),
+              meta: metaIndex,
+              elementOverrides,
+              highlights,
+            }),
+            el("button", { onclick: () => {
+              setSide(1, normalizeSide({ formation: o.formation, affix: (o.extra || {}).affix || 0,
+                pvp: { pcap: select.value, uid: o.uid, port: Number(port.value) || 8001, names: o.names || {} } }));
+              close(); if (onDone) onDone();
+            } }, "使用这个对手"));
+        }));
       } catch (err) { listBox.replaceChildren(); showError(listBox, err); }
     }
   });
