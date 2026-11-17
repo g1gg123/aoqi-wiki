@@ -59,3 +59,13 @@ def test_编辑器向网格传入幻元技属性覆盖():
 def test_PVP对手展示支持多条幻元技():
     source = _read("web", "js", "sim", "pvp.js")
     assert "self_elements" in source, "pvp.js 未处理 extra.self_elements 列表"
+
+
+@pytest.mark.skipif(_node() is None,
+                    reason="环境里没有 node（保留命令：node web/js/sim/editor-rail.selftest.mjs）")
+def test_编辑器左侧官方头像图标栏自检全部通过():
+    proc = subprocess.run([_node(), os.path.join("web", "js", "sim", "editor-rail.selftest.mjs")],
+                          cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    out = (proc.stdout or "") + (proc.stderr or "")
+    assert proc.returncode == 0, "编辑器左侧图标栏自检失败：\n" + out
+    assert "通过 1/1" in out, out

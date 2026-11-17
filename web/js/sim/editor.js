@@ -2,6 +2,7 @@
 // 拖拽入口：库→阵格（放入/替换）、主精灵→空格（移动）/→另一主精灵格（交换）、独立契约/召唤→空格（保持主人）。
 // 英雄技资格、召唤师默认、神使候选都读后端 /api/catalog、/api/summon、/api/carry，前端不维护职业编号表。
 import { api } from "../api.js";
+import { attrIcon, avatar } from "../assets.js";
 import { el, fill, shortName, showError } from "../util.js";
 import { banner, maybeStart, onPageManifestReload } from "../avatar-sync.js";
 import { AFFIXES, TRIAL_SCENE } from "./consts.js";
@@ -11,7 +12,7 @@ import { renderGrid, renderDropZone, carryOccupants, getDragPayload, longTextSel
 import { buildIndex, deferRefreshWhileDragging, ensureMeta, racesOfSide } from "./meta.js";
 import { createLibrary, loadCatalog, loadCatalogData } from "./library.js";
 import { openModal, openUnit } from "./unit.js";
-import { openAffix } from "./affix.js";
+import { affixEmblem, affixMeta, openAffix } from "./affix.js";
 import { renderPvpLeft } from "./pvp.js";
 import { createHeroChange, createHeroTracker } from "./hero.js";
 import * as LINK from "./link.js";
@@ -218,9 +219,69 @@ export async function render(c, params) {
     } catch (err) { fail(err); }
   }
 
-  // ------------------------------------------------------------ 左栏
-  function drawLeft() {
-    const side = sideOf(team);
+  // 当前已打开的侧栏配置弹窗刷新钩子（异步候选回来或改动阵容后同步刷新弹窗内容）
+  let modalRefresh = null;
+
+  function unitAvatar(race, labelText) {
+    const meta = metaIndex[String(race)] || null;
+    return avatar({
+      raceId: race,
+      name: shortName((meta && meta.name) || names[race] || labelText || String(race)),
+      elementId: meta ? meta.element_id : null,
+      size: "large",
+    });
+  }
+
+  function granterRace(granter, occupants) {
+    if (!granter) return null;
+    if (granter.race != null) return granter.race;
+    const occ = (occupants || []).find((o) => o.slot === granter.slot && !(o.role === "link" && o.kind === "神使"))
+      || (occupants || []).find((o) => o.slot === granter.slot);
+    return occ ? occ.race : null;
+  }
+
+  function railTile({ label, title, race, fallbackText, emptyText, cornerTop, cornerBottom, active, warn, muted, customIcon, onclick }) {
+    const frameCls = ["sim-rail-frame"];
+    if (active) frameCls.push("active");
+    if (warn) frameCls.push("warn");
+    if (muted) frameCls.push("empty");
+    const content = customIcon
+      ? customIcon
+      : (race != null
+        ? unitAvatar(race, fallbackText)
+        : (active
+          ? el("span", { class: "sim-rail-active-text" }, fallbackText || label)
+          : el("span", { class: "sim-rail-unused" }, emptyText || fallbackText || "未使用")));
+    return el("button", {
+      type: "button",
+      class: "sim-rail-tile" + (active ? " active" : "") + (warn ? " warn" : ""),
+      title: title || label,
+      onclick,
+    },
+      el("span", { class: frameCls.join(" ") },
+        content,
+        cornerTop ? el("span", { class: "sim-rail-corner top" }, cornerTop) : null,
+        cornerBottom ? el("span", { class: "sim-rail-corner bottom" }, cornerBottom) : null),
+      el("span", { class: "sim-rail-label" }, label));
+  }
+
+  function openRailModal(title, renderBody) {
+    const body = el("div", { class: "sim-rail-modal-body" });
+    let closeFn = () => {};
+    const drawModal = () => {
+      if (body.isConnected === false) { modalRefresh = null; return; }
+      renderBody(body, closeFn);
+    };
+    modalRefresh = drawModal;
+    closeFn = openModal(title, (box, close) => {
+      const done = () => { modalRefresh = null; close(); };
+      closeFn = done;
+      renderBody(body, done);
+      box.append(body, el("div", { class: "controls" }, el("button", { onclick: done }, "关闭")));
+    });
+  }
+
+  function sideContext(side) {
     const mains = side.formation.ps.slice().sort((a, b) => a.p - b.p);
     const occupants = [];
     for (let slot = 0; slot < 9; slot++) S.occupantsAt(side, slot).forEach((o) => occupants.push(Object.assign({ slot }, o)));
@@ -231,166 +292,512 @@ export async function render(c, params) {
     // 候选还在取或取失败时是「未知」，不能判成「无资格」（否则非灵初授予者会被误标）
     const heroKnown = !hero.loading && !hero.error;
     const heroInvalid = !!curHero && heroKnown && !heroIds.some((id) => Number(id) === Number(curHero));
-    const ele = S.elementSkillOf(side, selfSkillIds) || {};
-    const selfEle = S.selfElementSkillOf(side, selfSkillIds) || {};
-
-    const heroSelect = el("select", {
-      // 没有候选时禁用下拉，但**只要当前有值就必须可用**：否则导入/旧存档里的无资格原值
-      // 无处修正（Codex 验收 F13）。此时下拉里只有「无」+「原值无资格」，改选或清空都能走通。
-      disabled: !hero.list.length && !curHero,
-      onchange: (e) => { change(S.setHero(sideOf(team), e.target.value || null)); },
-    },
-      el("option", { value: "" }, "无"),
-      hero.list.map((x) => el("option", { value: x.id, selected: Number(curHero) === Number(x.id) },
-        x.name || (heroSkills.find((s) => Number(s.id) === Number(x.id)) || {}).name || ("英雄技 " + x.id),
-        "（授予者：" + x.granters.map((g) => (g.slot + 1) + " 号格 " + shortName(g.name)).join("、")
-        + (x.granters.length > 1 ? " 等 " + x.granters.length + " 只" : "") + "）")),
-      heroInvalid || (curHero && !heroKnown) ? keepCurrent(curHero, heroIds, "原值无资格") : null);
-
-    const heroReason = hero.list.length ? null
-      : el("div", { class: "muted" }, hero.loading
-        ? "正在向后端询问本方的英雄技候选（按整个图鉴判定资格）…"
-        : (hero.error
-          ? "英雄技候选接口不可用（" + hero.error + "），无法判定资格：既不能声称合法，也不按「无资格」处理。"
-          : "本方主精灵或独立契约/召唤精灵里没有「超级英雄职业成分 + 非零英雄技」的授予者，英雄技不可选。"));
-    const heroWarn = heroInvalid ? el("div", { class: "sim-warn" },
-      "存档/代码里的英雄技 " + curHero + " 不属于当前上阵授予者（原值无资格），可以保留查看，但运行会被后端拒绝；请改选或清空。") : null;
-
-    const psychicsSelect = el("select", { onchange: (e) => change(S.setPsychic(sideOf(team), e.target.value || null)) },
-      el("option", { value: "" }, "不指定"),
-      psychics.map((o) => { const sid = byRace[o.race].psychic_skill;
-        return el("option", { value: sid, selected: S.psychicOf(side) === sid }, shortName(names[o.race]) + "（" + sid + "）"); }),
-      keepCurrent(S.psychicOf(side), psychics.map((o) => byRace[o.race].psychic_skill), "代码原值"));
-
     const eleCandidates = S.elementSkillCandidates(side, byRace, elementSkills);
     const curEle = S.elementSkillOf(side, selfSkillIds) || {};
     const curEleId = curEle.skillId;
     const eleCandidateIds = eleCandidates.map((x) => x.id);
     const eleInvalid = !!curEleId && !eleCandidateIds.some((id) => Number(id) === Number(curEleId));
-
-    const eleSelect = el("select", {
-      // 没有候选时禁用下拉，但只要当前有值就必须可用以供改选或清空
-      disabled: !eleCandidates.length && !curEleId,
-      onchange: (e) => {
-        const val = e.target.value || null;
-        const targetSlot = curEle.targetSlot != null ? curEle.targetSlot : (mains.length ? mains[0].p : 0);
-        changeTransform(S.setElementSkill(sideOf(team), val, targetSlot, selfSkillIds), "element", targetSlot);
-      },
-    },
-      el("option", { value: "" }, "无"),
-      eleCandidates.map((s) => el("option", { value: s.id, selected: Number(curEleId) === Number(s.id) },
-        s.name + (s.modeled ? "" : (s.unmodeled_reason ? "（未完全建模：" + s.unmodeled_reason + "）" : "（部分建模）"))
-        + "（授予者：" + s.granters.map((g) => (g.slot + 1) + " 号格 " + shortName(g.name)).join("、")
-        + (s.granters.length > 1 ? " 等 " + s.granters.length + " 只" : "") + "）")),
-      eleInvalid ? keepCurrent(curEleId, eleCandidateIds, "原值无资格") : null);
-
-    const eleReason = eleCandidates.length ? null
-      : el("div", { class: "muted" }, "本方上阵主精灵与契约/召唤精灵里没有元素师/赋能师，元能技不可选。");
-    const eleWarn = eleInvalid ? el("div", { class: "sim-warn" },
-      "元能技 " + curEleId + " 不属于当前上阵的元素师（原值无资格），运行会被后端拒绝；请改选或清空。") : null;
-    const eleTargetSelect = curEleId ? el("select", {
-      onchange: (e) => changeTransform(
-        S.setElementSkillTarget(sideOf(team), Number(e.target.value), selfSkillIds), "element",
-        Number(e.target.value))
-    },
-      [...new Set(occupants.map((o) => o.slot))].map((slot) => el("option", { value: slot, selected: curEle.targetSlot === slot }, "目标 " + (slot + 1) + " 号格"))) : null;
-
-    // 幻元技（规格 2026-10-12 第 4 节）：每只上阵且持有幻元技的单位各自一行；
-    // 持有者可以是主精灵，也可以是**独立占格的契约/召唤精灵**（契约兽的元能技/幻元技/英雄技都可用，主人口径 2026-11-16）
     const phantomHolders = S.transformCasters(side)
       .filter((u) => (byRace[u.race] || {}).self_element_skill != null)
       .map((u) => ({ slot: u.slot, race: u.race, main: u.main, skill: byRace[u.race].self_element_skill }));
     const curSelfSkills = S.selfElementSkillsOf(side, selfSkillIds);
     const orphanSelfSkills = curSelfSkills.filter((cs) => !phantomHolders.some((h) => h.slot === cs.casterSlot));
+    return {
+      mains, occupants, psychics, hero, curHero, heroIds, heroKnown, heroInvalid,
+      eleCandidates, curEle, curEleId, eleCandidateIds, eleInvalid,
+      phantomHolders, curSelfSkills, orphanSelfSkills,
+    };
+  }
 
-    const phantomRows = [];
-    for (const holder of phantomHolders) {
-      const seg = curSelfSkills.find((cs) => cs.casterSlot === holder.slot);
-      const skillDef = selfSkills.find((s) => Number(s.id) === Number(holder.skill));
-      const attrs = (skillDef && skillDef.attributes) || [];
-      const attrSelect = el("select", {
+  function openPsychicModal() {
+    openRailModal("通灵技", (body, close) => {
+      const side = sideOf(team);
+      const { psychics } = sideContext(side);
+      const curPsychic = S.psychicOf(side);
+      const psychicsSelect = el("select", {
+        onchange: (e) => { change(S.setPsychic(sideOf(team), e.target.value || null)); drawModalOrClose(); },
+      },
+        el("option", { value: "" }, "不指定"),
+        psychics.map((o) => {
+          const sid = byRace[o.race].psychic_skill;
+          return el("option", { value: sid, selected: Number(curPsychic) === Number(sid) }, shortName(names[o.race]) + "（" + sid + "）");
+        }),
+        keepCurrent(curPsychic, psychics.map((o) => byRace[o.race].psychic_skill), "代码原值"));
+      function drawModalOrClose() { if (modalRefresh) modalRefresh(); }
+
+      const cards = el("div", { class: "sim-skill-cards" },
+        el("button", {
+          type: "button",
+          class: "sim-skill-card" + (!curPsychic ? " active" : ""),
+          onclick: () => { change(S.setPsychic(sideOf(team), null)); close(); },
+        },
+          el("span", { class: "sim-skill-card-empty" }, "无"),
+          el("span", { class: "sim-skill-card-body" },
+            el("b", {}, "不指定"),
+            el("span", { class: "muted" }, "不启用通灵技"))),
+        psychics.map((o) => {
+          const sid = byRace[o.race].psychic_skill;
+          const active = Number(curPsychic) === Number(sid);
+          return el("button", {
+            type: "button",
+            class: "sim-skill-card" + (active ? " active" : ""),
+            onclick: () => { change(S.setPsychic(sideOf(team), sid)); close(); },
+          },
+            unitAvatar(o.race),
+            el("span", { class: "sim-skill-card-body" },
+              el("b", {}, shortName(names[o.race] || o.race)),
+              el("span", { class: "muted" }, (o.slot + 1) + " 号格　技能 " + sid)));
+        }));
+
+      fill(body,
+        cards,
+        !psychics.length ? el("div", { class: "muted" }, "本方上阵单位里没有通灵师。") : null,
+        el("div", { class: "sim-modal-select-row" }, el("span", { class: "muted" }, "下拉选择："), longText(psychicsSelect, selectedText(psychicsSelect))));
+    });
+  }
+
+  function openHeroModal() {
+    openRailModal("英雄技", (body, close) => {
+      const side = sideOf(team);
+      const { occupants, hero, curHero, heroIds, heroKnown, heroInvalid } = sideContext(side);
+      const heroSelect = el("select", {
+        // 没有候选时禁用下拉，但**只要当前有值就必须可用**：否则导入/旧存档里的无资格原值
+        // 无处修正（Codex 验收 F13）。此时下拉里只有「无」+「原值无资格」，改选或清空都能走通。
+        disabled: !hero.list.length && !curHero,
+        onchange: (e) => { change(S.setHero(sideOf(team), e.target.value || null)); },
+      },
+        el("option", { value: "" }, "无"),
+        hero.list.map((x) => el("option", { value: x.id, selected: Number(curHero) === Number(x.id) },
+          x.name || (heroSkills.find((s) => Number(s.id) === Number(x.id)) || {}).name || ("英雄技 " + x.id),
+          "（授予者：" + x.granters.map((g) => (g.slot + 1) + " 号格 " + shortName(g.name)).join("、")
+          + (x.granters.length > 1 ? " 等 " + x.granters.length + " 只" : "") + "）")),
+        heroInvalid || (curHero && !heroKnown) ? keepCurrent(curHero, heroIds, "原值无资格") : null);
+
+      const heroReason = hero.list.length ? null
+        : el("div", { class: "muted" }, hero.loading
+          ? "正在向后端询问本方的英雄技候选（按整个图鉴判定资格）…"
+          : (hero.error
+            ? "英雄技候选接口不可用（" + hero.error + "），无法判定资格：既不能声称合法，也不按「无资格」处理。"
+            : "本方主精灵或独立契约/召唤精灵里没有「超级英雄职业成分 + 非零英雄技」的授予者，英雄技不可选。"));
+      const heroWarn = heroInvalid ? el("div", { class: "sim-warn" },
+        "存档/代码里的英雄技 " + curHero + " 不属于当前上阵授予者（原值无资格），可以保留查看，但运行会被后端拒绝；请改选或清空。") : null;
+
+      const cards = el("div", { class: "sim-skill-cards" },
+        el("button", {
+          type: "button",
+          class: "sim-skill-card" + (!curHero ? " active" : ""),
+          disabled: !hero.list.length && !curHero,
+          onclick: () => { change(S.setHero(sideOf(team), null)); close(); },
+        },
+          el("span", { class: "sim-skill-card-empty" }, "无"),
+          el("span", { class: "sim-skill-card-body" },
+            el("b", {}, "无英雄技"),
+            el("span", { class: "muted" }, "清空当前英雄技"))),
+        hero.list.map((x) => {
+          const active = Number(curHero) === Number(x.id);
+          const g0 = x.granters && x.granters[0];
+          const g0Race = granterRace(g0, occupants);
+          const skillName = x.name || (heroSkills.find((s) => Number(s.id) === Number(x.id)) || {}).name || ("英雄技 " + x.id);
+          return el("button", {
+            type: "button",
+            class: "sim-skill-card" + (active ? " active" : ""),
+            onclick: () => { change(S.setHero(sideOf(team), x.id)); close(); },
+          },
+            g0Race != null ? unitAvatar(g0Race, g0 && g0.name) : el("span", { class: "sim-skill-card-empty" }, "英"),
+            el("span", { class: "sim-skill-card-body" },
+              el("b", {}, skillName),
+              el("span", { class: "muted" }, "授予者：" + x.granters.map((g) => (g.slot + 1) + " 号格 " + shortName(g.name)).join("、"))));
+        }));
+
+      fill(body,
+        heroWarn,
+        cards,
+        heroReason,
+        el("div", { class: "sim-modal-select-row" }, el("span", { class: "muted" }, "下拉选择："), longText(heroSelect, selectedText(heroSelect))));
+    });
+  }
+
+  function openLinkModal() {
+    openRailModal("契约 / 召唤 / 神使", (body) => {
+      const side = sideOf(team);
+      const { mains, occupants } = sideContext(side);
+      const linked = occupants.filter((o) => o.role === "link");
+      const curPreview = linked.length ? el("div", { class: "sim-skill-cards" },
+        linked.map((u) => el("div", { class: "sim-skill-card active" },
+          unitAvatar(u.race),
+          el("div", { class: "sim-skill-card-body" },
+            el("b", {}, shortName(names[u.race] || u.race)),
+            el("span", { class: "muted" }, (u.slot + 1) + " 号格　" + (u.kind || "关联")
+              + (u.ownerSlot != null ? "（主人 " + (u.ownerSlot + 1) + " 号格）" : "")))))) : null;
+      fill(body,
+        curPreview,
+        mains.length ? linkBoxFor(side) : el("div", { class: "muted" }, "先放主精灵"));
+    });
+  }
+
+  function openElementModal() {
+    openRailModal("元能技", (body) => {
+      const side = sideOf(team);
+      const { mains, occupants, eleCandidates, curEle, curEleId, eleCandidateIds, eleInvalid } = sideContext(side);
+      const eleSelect = el("select", {
+        // 没有候选时禁用下拉，但只要当前有值就必须可用以供改选或清空
+        disabled: !eleCandidates.length && !curEleId,
         onchange: (e) => {
-          const val = e.target.value;
-          if (val === "") {
-            changeTransform(S.setSelfElementSkill(sideOf(team), null, holder.slot, 0, selfSkillIds), "self", holder.slot);
-          } else {
-            const curSide = sideOf(team);
-            const existingOther = S.selfElementSkillsOf(curSide, selfSkillIds).filter((cs) => Number(cs.casterSlot) !== Number(holder.slot));
-            if (existingOther.length > 0) {
-              const otherSlotsStr = existingOther.map((x) => (x.casterSlot + 1) + " 号格").join("、");
-              info("一阵只能有一个幻元技生效：已改为 " + (holder.slot + 1) + " 号格 " + shortName(names[holder.race] || holder.race) + "，清掉了 " + otherSlotsStr + " 的选择。");
-            }
-            changeTransform(S.setSelfElementSkill(curSide, holder.skill, holder.slot, Number(val), selfSkillIds), "self", holder.slot);
-          }
+          const val = e.target.value || null;
+          const targetSlot = curEle.targetSlot != null ? curEle.targetSlot : (mains.length ? mains[0].p : 0);
+          changeTransform(S.setElementSkill(sideOf(team), val, targetSlot, selfSkillIds), "element", targetSlot);
         },
       },
-        el("option", { value: "", selected: !seg }, "不变换"),
-        attrs.map((a) => el("option", {
-          value: a.index,
-          selected: seg != null && Number(seg.index) === Number(a.index)
-        }, (a.name || ("属性 " + a.element)) + (a.name ? "" : "（未知）"))),
-        seg && !attrs.some((a) => Number(a.index) === Number(seg.index))
-          ? el("option", { value: String(seg.index), selected: true }, "代码原值下标 " + seg.index) : null);
+        el("option", { value: "" }, "无"),
+        eleCandidates.map((s) => el("option", { value: s.id, selected: Number(curEleId) === Number(s.id) },
+          s.name + (s.modeled ? "" : (s.unmodeled_reason ? "（未完全建模：" + s.unmodeled_reason + "）" : "（部分建模）"))
+          + "（授予者：" + s.granters.map((g) => (g.slot + 1) + " 号格 " + shortName(g.name)).join("、")
+          + (s.granters.length > 1 ? " 等 " + s.granters.length + " 只" : "") + "）")),
+        eleInvalid ? keepCurrent(curEleId, eleCandidateIds, "原值无资格") : null);
 
-      phantomRows.push(el("div", { class: "sim-field-row" },
-        el("span", {}, (holder.slot + 1) + " 号格 " + shortName(names[holder.race] || holder.race)
-          + (holder.main ? "" : "（契约兽）") + "："),
-        attrSelect));
-    }
-
-    for (const orphan of orphanSelfSkills) {
-      const orphanSkillDef = selfSkills.find((s) => Number(s.id) === Number(orphan.skillId));
-      const orphanAttrs = (orphanSkillDef && orphanSkillDef.attributes) || [];
-      const orphanSelect = el("select", {
-        onchange: (e) => {
-          const val = e.target.value;
-          if (val === "") {
-            changeTransform(S.setSelfElementSkill(sideOf(team), null, orphan.casterSlot, 0, selfSkillIds), "self", orphan.casterSlot);
-          } else {
-            const curSide = sideOf(team);
-            const existingOther = S.selfElementSkillsOf(curSide, selfSkillIds).filter((cs) => Number(cs.casterSlot) !== Number(orphan.casterSlot));
-            if (existingOther.length > 0) {
-              const otherSlotsStr = existingOther.map((x) => (x.casterSlot + 1) + " 号格").join("、");
-              info("一阵只能有一个幻元技生效：已改为 " + (orphan.casterSlot + 1) + " 号格 " + orphan.skillId + "，清掉了 " + otherSlotsStr + " 的选择。");
-            }
-            changeTransform(S.setSelfElementSkill(curSide, orphan.skillId, orphan.casterSlot, Number(val), selfSkillIds), "self", orphan.casterSlot);
-          }
-        },
+      const eleReason = eleCandidates.length ? null
+        : el("div", { class: "muted" }, "本方上阵主精灵与契约/召唤精灵里没有元素师/赋能师，元能技不可选。");
+      const eleWarn = eleInvalid ? el("div", { class: "sim-warn" },
+        "元能技 " + curEleId + " 不属于当前上阵的元素师（原值无资格），运行会被后端拒绝；请改选或清空。") : null;
+      const occupiedSlots = [...new Set(occupants.map((o) => o.slot))];
+      const eleTargetSelect = curEleId ? el("select", {
+        onchange: (e) => changeTransform(
+          S.setElementSkillTarget(sideOf(team), Number(e.target.value), selfSkillIds), "element",
+          Number(e.target.value)),
       },
-        el("option", { value: "" }, "不变换"),
-        orphanAttrs.map((a) => el("option", {
-          value: a.index,
-          selected: Number(orphan.index) === Number(a.index)
-        }, (a.name || ("属性 " + a.element)) + (a.name ? "" : "（未知）"))),
-        orphanAttrs.some((a) => Number(a.index) === Number(orphan.index)) ? null
-          : el("option", { value: String(orphan.index), selected: true }, "代码原值下标 " + orphan.index));
+        occupiedSlots.map((slot) => el("option", { value: slot, selected: curEle.targetSlot === slot }, "目标 " + (slot + 1) + " 号格"))) : null;
 
-      phantomRows.push(el("div", { class: "sim-field-row" },
-        el("span", { class: "sim-warn" }, "代码原值 " + orphan.skillId + "（" + (orphan.casterSlot + 1) + " 号格）："),
-        orphanSelect));
-    }
+      const skillCards = el("div", { class: "sim-skill-cards" },
+        el("button", {
+          type: "button",
+          class: "sim-skill-card" + (!curEleId ? " active" : ""),
+          disabled: !eleCandidates.length && !curEleId,
+          onclick: () => {
+            const targetSlot = curEle.targetSlot != null ? curEle.targetSlot : (mains.length ? mains[0].p : 0);
+            changeTransform(S.setElementSkill(sideOf(team), null, targetSlot, selfSkillIds), "element", targetSlot);
+          },
+        },
+          el("span", { class: "sim-skill-card-empty" }, "无"),
+          el("span", { class: "sim-skill-card-body" },
+            el("b", {}, "无元能技"),
+            el("span", { class: "muted" }, "清空当前元能技"))),
+        eleCandidates.map((s) => {
+          const active = Number(curEleId) === Number(s.id);
+          const g0 = s.granters[0];
+          return el("button", {
+            type: "button",
+            class: "sim-skill-card" + (active ? " active" : ""),
+            onclick: () => {
+              const targetSlot = curEle.targetSlot != null ? curEle.targetSlot : (mains.length ? mains[0].p : 0);
+              changeTransform(S.setElementSkill(sideOf(team), s.id, targetSlot, selfSkillIds), "element", targetSlot);
+            },
+          },
+            g0 ? unitAvatar(g0.race, g0.name) : el("span", { class: "sim-skill-card-empty" }, "元"),
+            el("span", { class: "sim-skill-card-body" },
+              el("b", {}, s.name, " ", s.element_name ? attrIcon(s.element, s.element_name, { size: 16 }) : null),
+              el("span", { class: "muted" },
+                (s.element_name ? "目标变为 " + s.element_name + "　" : "赋能技　")
+                + "授予者：" + s.granters.map((g) => (g.slot + 1) + " 号格 " + shortName(g.name)).join("、")
+                + (s.modeled ? "" : (s.unmodeled_reason ? "（" + s.unmodeled_reason + "）" : "（部分建模）")))));
+        }));
 
-    const phantomReason = phantomRows.length ? null
-      : el("div", { class: "muted" }, "本方没有幻元师（上阵主精灵里没有持有幻元技的精灵）。");
-    const phantomNote = el("div", { class: "muted" }, "一阵只能有一个幻元技生效");
-    const phantomWarn = curSelfSkills.length > 1 ? el("div", { class: "sim-warn" },
-      "现有 " + curSelfSkills.length + " 条幻元技，一阵只能有一个生效，运行会被后端拒绝；请只保留一个。") : null;
+      const targetSection = curEleId ? el("div", {},
+        el("h4", {}, "选择作用目标格"),
+        el("div", { class: "sim-skill-cards" },
+          occupiedSlots.map((slot) => {
+            const occ0 = occupants.find((o) => o.slot === slot);
+            const active = curEle.targetSlot === slot;
+            return el("button", {
+              type: "button",
+              class: "sim-skill-card" + (active ? " active" : ""),
+              onclick: () => changeTransform(S.setElementSkillTarget(sideOf(team), slot, selfSkillIds), "element", slot),
+            },
+              occ0 ? unitAvatar(occ0.race) : el("span", { class: "sim-skill-card-empty" }, String(slot + 1)),
+              el("span", { class: "sim-skill-card-body" },
+                el("b", {}, (slot + 1) + " 号格 " + (occ0 ? shortName(names[occ0.race] || occ0.race) : "")),
+                el("span", { class: "muted" }, occ0 && occ0.role === "link" ? (occ0.kind || "关联精灵") : "主精灵")));
+          })),
+        el("div", { class: "sim-modal-select-row" }, el("span", { class: "muted" }, "目标格下拉："), eleTargetSelect)) : null;
+
+      fill(body,
+        eleWarn,
+        skillCards,
+        eleReason,
+        targetSection,
+        el("div", { class: "sim-modal-select-row" }, el("span", { class: "muted" }, "下拉选择："), longText(eleSelect, selectedText(eleSelect))));
+    });
+  }
+
+  function openPhantomModal() {
+    openRailModal("幻元技", (body) => {
+      const side = sideOf(team);
+      const { phantomHolders, curSelfSkills, orphanSelfSkills } = sideContext(side);
+      const applySelfAttr = (skillId, slot, rawVal, casterLabel) => {
+        if (rawVal === "" || rawVal === null || rawVal === undefined) {
+          changeTransform(S.setSelfElementSkill(sideOf(team), null, slot, 0, selfSkillIds), "self", slot);
+        } else {
+          const curSide = sideOf(team);
+          const existingOther = S.selfElementSkillsOf(curSide, selfSkillIds).filter((cs) => Number(cs.casterSlot) !== Number(slot));
+          if (existingOther.length > 0) {
+            const otherSlotsStr = existingOther.map((x) => (x.casterSlot + 1) + " 号格").join("、");
+            info("一阵只能有一个幻元技生效：已改为 " + (slot + 1) + " 号格 " + casterLabel + "，清掉了 " + otherSlotsStr + " 的选择。");
+          }
+          changeTransform(S.setSelfElementSkill(curSide, skillId, slot, Number(rawVal), selfSkillIds), "self", slot);
+        }
+      };
+
+      const phantomRows = [];
+      for (const holder of phantomHolders) {
+        const seg = curSelfSkills.find((cs) => cs.casterSlot === holder.slot);
+        const skillDef = selfSkills.find((s) => Number(s.id) === Number(holder.skill));
+        const attrs = (skillDef && skillDef.attributes) || [];
+        const casterLabel = shortName(names[holder.race] || holder.race);
+        const attrSelect = el("select", {
+          onchange: (e) => applySelfAttr(holder.skill, holder.slot, e.target.value, casterLabel),
+        },
+          el("option", { value: "", selected: !seg }, "不变换"),
+          attrs.map((a) => el("option", {
+            value: a.index,
+            selected: seg != null && Number(seg.index) === Number(a.index),
+          }, (a.name || ("属性 " + a.element)) + (a.name ? "" : "（未知）"))),
+          seg && !attrs.some((a) => Number(a.index) === Number(seg.index))
+            ? el("option", { value: String(seg.index), selected: true }, "代码原值下标 " + seg.index) : null);
+
+        const attrChips = el("div", { class: "sim-attr-chips" },
+          el("button", {
+            type: "button",
+            class: "sim-attr-chip" + (!seg ? " active" : ""),
+            onclick: () => applySelfAttr(holder.skill, holder.slot, "", casterLabel),
+          }, "不变换"),
+          attrs.map((a) => {
+            const active = seg != null && Number(seg.index) === Number(a.index);
+            return el("button", {
+              type: "button",
+              class: "sim-attr-chip" + (active ? " active" : ""),
+              onclick: () => applySelfAttr(holder.skill, holder.slot, a.index, casterLabel),
+            }, attrIcon(a.element, a.name, { size: 18 }), (a.name || ("属性 " + a.element)) + (a.name ? "" : "（未知）"));
+          }));
+
+        phantomRows.push(el("div", { class: "sim-phantom-card" },
+          el("div", { class: "sim-phantom-head" },
+            unitAvatar(holder.race, casterLabel),
+            el("div", { class: "sim-skill-card-body" },
+              el("b", {}, (holder.slot + 1) + " 号格 " + casterLabel + (holder.main ? "" : "（契约兽）")),
+              el("span", { class: "muted" }, (skillDef && skillDef.name) || ("幻元技 " + holder.skill))),
+            attrSelect),
+          attrChips));
+      }
+
+      for (const orphan of orphanSelfSkills) {
+        const orphanSkillDef = selfSkills.find((s) => Number(s.id) === Number(orphan.skillId));
+        const orphanAttrs = (orphanSkillDef && orphanSkillDef.attributes) || [];
+        const orphanSelect = el("select", {
+          onchange: (e) => applySelfAttr(orphan.skillId, orphan.casterSlot, e.target.value, String(orphan.skillId)),
+        },
+          el("option", { value: "" }, "不变换"),
+          orphanAttrs.map((a) => el("option", {
+            value: a.index,
+            selected: Number(orphan.index) === Number(a.index),
+          }, (a.name || ("属性 " + a.element)) + (a.name ? "" : "（未知）"))),
+          orphanAttrs.some((a) => Number(a.index) === Number(orphan.index)) ? null
+            : el("option", { value: String(orphan.index), selected: true }, "代码原值下标 " + orphan.index));
+
+        phantomRows.push(el("div", { class: "sim-field-row" },
+          el("span", { class: "sim-warn" }, "代码原值 " + orphan.skillId + "（" + (orphan.casterSlot + 1) + " 号格）："),
+          orphanSelect));
+      }
+
+      const phantomReason = phantomRows.length ? null
+        : el("div", { class: "muted" }, "本方没有幻元师（上阵主精灵里没有持有幻元技的精灵）。");
+      const phantomNote = el("div", { class: "muted" }, "一阵只能有一个幻元技生效");
+      const phantomWarn = curSelfSkills.length > 1 ? el("div", { class: "sim-warn" },
+        "现有 " + curSelfSkills.length + " 条幻元技，一阵只能有一个生效，运行会被后端拒绝；请只保留一个。") : null;
+
+      fill(body,
+        phantomNote,
+        phantomWarn,
+        phantomRows.length ? phantomRows : phantomReason);
+    });
+  }
+
+  // ------------------------------------------------------------ 左栏（官方头像图标式竖排）
+  function drawLeft() {
+    const side = sideOf(team);
+    const {
+      mains, occupants, psychics, hero, curHero, heroKnown, heroInvalid,
+      eleCandidates, curEle, curEleId, eleInvalid,
+      phantomHolders, curSelfSkills,
+    } = sideContext(side);
+
+    // 1. 通灵技
+    const curPsychic = S.psychicOf(side);
+    const matchedPsychic = curPsychic
+      ? psychics.find((o) => Number(byRace[o.race].psychic_skill) === Number(curPsychic))
+      : null;
+    const psychicTile = railTile({
+      label: "通灵技",
+      race: matchedPsychic ? matchedPsychic.race : null,
+      fallbackText: curPsychic ? "原值" : null,
+      emptyText: "未使用",
+      active: !!curPsychic,
+      warn: !!curPsychic && !matchedPsychic,
+      muted: !curPsychic && !psychics.length,
+      cornerBottom: matchedPsychic ? (matchedPsychic.slot + 1) + "格" : (curPsychic ? String(curPsychic) : null),
+      title: curPsychic
+        ? ("通灵技：" + (matchedPsychic ? shortName(names[matchedPsychic.race] || matchedPsychic.race) + "（" + curPsychic + "）" : "代码原值 " + curPsychic))
+        : (psychics.length ? "通灵技：未使用（点击选择）" : "通灵技：本阵无通灵师"),
+      onclick: openPsychicModal,
+    });
+
+    // 2. 英雄技
+    const matchedHero = curHero ? hero.list.find((x) => Number(x.id) === Number(curHero)) : null;
+    const heroGranter = matchedHero && matchedHero.granters && matchedHero.granters[0];
+    const heroGranterRace = granterRace(heroGranter, occupants);
+    const heroSkillName = (matchedHero && matchedHero.name)
+      || (heroSkills.find((s) => Number(s.id) === Number(curHero)) || {}).name
+      || (curHero ? "英雄技 " + curHero : null);
+    const heroTile = railTile({
+      label: "英雄技",
+      race: heroGranterRace,
+      fallbackText: curHero ? (heroInvalid ? "无资格" : (heroKnown ? String(curHero) : "校验中")) : null,
+      emptyText: "未使用",
+      active: !!curHero,
+      warn: heroInvalid,
+      muted: !curHero && !hero.list.length,
+      cornerBottom: matchedHero && matchedHero.granters.length > 1
+        ? "×" + matchedHero.granters.length
+        : (heroGranter ? (heroGranter.slot + 1) + "格" : null),
+      title: curHero
+        ? ("英雄技：" + heroSkillName + (heroInvalid ? "（原值无资格）"
+          : (matchedHero ? "（授予者：" + matchedHero.granters.map((g) => (g.slot + 1) + " 号格 " + shortName(g.name)).join("、") + "）" : "")))
+        : (hero.list.length ? "英雄技：未使用（点击选择）" : "英雄技：暂无可用授予者"),
+      onclick: openHeroModal,
+    });
+
+    // 3. 契约兽（契约 / 召唤 / 神使）
+    const linkedUnits = occupants.filter((o) => o.role === "link");
+    const firstLink = linkedUnits[0] || null;
+    const linkTile = railTile({
+      label: "契约兽",
+      race: firstLink ? firstLink.race : null,
+      emptyText: "未使用",
+      active: linkedUnits.length > 0,
+      muted: !linkedUnits.length && !mains.length,
+      cornerBottom: linkedUnits.length > 1
+        ? "×" + linkedUnits.length
+        : (firstLink ? (firstLink.kind || "关联") : null),
+      title: linkedUnits.length
+        ? ("契约 / 召唤 / 神使：" + linkedUnits.map((u) => (u.slot + 1) + " 号格 "
+          + shortName(names[u.race] || u.race) + (u.kind ? "（" + u.kind + "）" : "")).join("、"))
+        : (mains.length ? "契约 / 召唤 / 神使：未使用（点击设定）" : "契约 / 召唤 / 神使：先放主精灵"),
+      onclick: openLinkModal,
+    });
+
+    // 4. 元能技
+    const matchedEle = curEleId ? eleCandidates.find((x) => Number(x.id) === Number(curEleId)) : null;
+    const eleDef = curEleId ? elementSkills.find((s) => Number(s.id) === Number(curEleId)) : null;
+    const eleGranter = matchedEle && matchedEle.granters && matchedEle.granters[0];
+    const eleTile = railTile({
+      label: "元能技",
+      race: eleGranter ? eleGranter.race : null,
+      fallbackText: curEleId ? (eleInvalid ? "无资格" : String(curEleId)) : null,
+      emptyText: "未使用",
+      active: !!curEleId,
+      warn: eleInvalid,
+      muted: !curEleId && !eleCandidates.length,
+      cornerTop: eleDef && eleDef.element_name ? attrIcon(eleDef.element, eleDef.element_name, { size: 18 }) : null,
+      cornerBottom: curEleId && curEle.targetSlot != null ? "→" + (curEle.targetSlot + 1) + "格" : null,
+      title: curEleId
+        ? ("元能技：" + ((matchedEle && matchedEle.name) || (eleDef && eleDef.name) || curEleId)
+          + (eleInvalid ? "（原值无资格）" : "")
+          + (curEle.targetSlot != null ? "（目标 " + (curEle.targetSlot + 1) + " 号格"
+            + (eleDef && eleDef.element_name ? " → " + eleDef.element_name : "") + "）" : ""))
+        : (eleCandidates.length ? "元能技：未使用（点击选择）" : "元能技：本方无元素师/赋能师"),
+      onclick: openElementModal,
+    });
+
+    // 5. 幻元技
+    const firstSelf = curSelfSkills[0] || S.selfElementSkillOf(side, selfSkillIds) || null;
+    const selfCaster = firstSelf
+      ? (occupants.find((o) => o.slot === firstSelf.casterSlot && o.role === "main")
+        || occupants.find((o) => o.slot === firstSelf.casterSlot))
+      : null;
+    const selfDef = firstSelf ? selfSkills.find((s) => Number(s.id) === Number(firstSelf.skillId)) : null;
+    const selfAttr = selfDef && firstSelf
+      ? ((selfDef.attributes || []).find((a) => Number(a.index) === Number(firstSelf.index)) || null)
+      : null;
+    const phantomTile = railTile({
+      label: "幻元技",
+      race: selfCaster ? selfCaster.race : null,
+      fallbackText: firstSelf ? String(firstSelf.skillId) : null,
+      emptyText: "未使用",
+      active: curSelfSkills.length > 0,
+      warn: curSelfSkills.length > 1 || (!!firstSelf && !selfCaster),
+      muted: !curSelfSkills.length && !phantomHolders.length,
+      cornerTop: selfAttr && selfAttr.name ? attrIcon(selfAttr.element, selfAttr.name, { size: 18 }) : null,
+      cornerBottom: curSelfSkills.length > 1
+        ? "×" + curSelfSkills.length
+        : (firstSelf && firstSelf.casterSlot != null ? (firstSelf.casterSlot + 1) + "格" : null),
+      title: firstSelf
+        ? ("幻元技：" + (firstSelf.casterSlot != null ? (firstSelf.casterSlot + 1) + " 号格 " : "")
+          + (selfCaster ? shortName(names[selfCaster.race] || selfCaster.race) : firstSelf.skillId)
+          + (selfAttr && selfAttr.name ? " → " + selfAttr.name : "")
+          + (curSelfSkills.length > 1 ? "（现有 " + curSelfSkills.length + " 条，一阵只能生效 1 条）" : ""))
+        : (phantomHolders.length ? "幻元技：未使用（点击选择）" : "幻元技：本方没有幻元师"),
+      onclick: openPhantomModal,
+    });
+
+    // 6. 加成
+    const affixId = Number(side.affix || 0);
+    const affixInfo = affixMeta(affixId);
+    const hasPlugins = (side.scene_plugins_off || []).length > 0 || (side.scene_plugins_add || []).length > 0;
+    const affixOn = affixId > 0 || hasPlugins;
+    const affixTile = railTile({
+      label: "加成",
+      customIcon: affixOn ? affixEmblem(affixId, { withSwap: true }) : null,
+      emptyText: "未使用",
+      active: affixOn,
+      muted: !affixOn,
+      cornerTop: affixId > 0
+        ? el("span", { class: "sim-rail-affix-tag" }, affixInfo.short)
+        : (hasPlugins ? el("span", { class: "sim-rail-affix-tag" }, "规则") : null),
+      title: "加成：" + (AFFIXES[affixId] || "无加成")
+        + ((side.scene_plugins_off || []).length ? "；关闭插件 " + side.scene_plugins_off.length + " 项" : "")
+        + ((side.scene_plugins_add || []).length ? "；追加插件 " + side.scene_plugins_add.length + " 项" : ""),
+      onclick: () => openAffix(team, redraw),
+    });
+
+    // 7. 养成方案
+    const targetSchemeSlot = schemeSlot != null ? schemeSlot : selected;
+    const schemeOcc = targetSchemeSlot == null ? null : S.occupantsAt(side, targetSchemeSlot).find((o) => o.role === "main");
+    const schemeSt = schemeOcc ? S.schemeState(side, schemeOcc.key) : null;
+    const schemeTile = railTile({
+      label: "养成方案",
+      race: schemeOcc ? schemeOcc.race : null,
+      emptyText: "选格",
+      active: !!schemeOcc,
+      muted: !schemeOcc,
+      cornerBottom: schemeSt ? "方案" + (schemeSt.index + 1) : null,
+      title: schemeOcc
+        ? ("养成方案：" + (targetSchemeSlot + 1) + " 号格 " + shortName(names[schemeOcc.race] || schemeOcc.race)
+          + "（" + schemeSt.names[schemeSt.index] + "）")
+        : "养成方案：先点击一个有主精灵的格子，再打开方案 1–6",
+      onclick: () => {
+        const slot = schemeSlot != null ? schemeSlot : selected;
+        const occ = slot == null ? [] : S.occupantsAt(sideOf(team), slot);
+        if (!occ.some((o) => o.role === "main")) { fail(new Error("先点一个有主精灵的格子，再打开养成方案")); return; }
+        openSchemes(slot);
+      },
+    });
 
     fill(left,
-      el("div", {}, el("b", {}, "通灵技"), longText(psychicsSelect, selectedText(psychicsSelect))),
-      el("div", {}, el("b", {}, "英雄技"), longText(heroSelect, selectedText(heroSelect)), heroReason, heroWarn),
-      el("div", {}, el("b", {}, "契约 / 召唤 / 神使"), mains.length ? linkBoxFor(side) : el("div", { class: "muted" }, "先放主精灵")),
-      el("div", {}, el("b", {}, "元能技"), longText(eleSelect, selectedText(eleSelect)), eleReason, eleWarn, eleTargetSelect),
-      el("div", {}, el("b", {}, "幻元技"), phantomNote, phantomWarn, phantomRows.length ? phantomRows : phantomReason),
-      el("div", {}, el("b", {}, "加成"), "　" + AFFIXES[side.affix || 0] + "　", el("button", { onclick: () => openAffix(team, redraw) }, "设置")),
-      el("div", {}, el("b", {}, "养成方案"),
-        el("button", { onclick: () => {
-          const slot = schemeSlot != null ? schemeSlot : selected;
-          const occ = slot == null ? [] : S.occupantsAt(side, slot);
-          if (!occ.some((o) => o.role === "main")) { fail(new Error("先点一个有主精灵的格子，再打开养成方案")); return; }
-          openSchemes(slot);
-        } }, "打开方案 1–6"),
-        el("span", { class: "muted" }, "　" + (schemeSlot != null ? (schemeSlot + 1) + " 号格" : "（先点格子）"))));
+      psychicTile,
+      heroTile,
+      linkTile,
+      eleTile,
+      phantomTile,
+      affixTile,
+      schemeTile);
   }
 
   // 契约/召唤/神使：主人候选按 P10/P11 规则排序，选择保存在 ui 里，重建界面不重置
@@ -600,10 +1007,11 @@ export async function render(c, params) {
     () => !!getDragPayload() || document.body.classList.contains("sim-dragging"), drawMid);
   function redraw() {
     drawWarnings(); drawLeft(); drawMid();
+    if (modalRefresh) modalRefresh();
     // 元信息补齐是**异步一次**的：拿到后再重画中栏；期间格子照常可拖（不打断拖拽、不换落点 DOM）
-    ensureSideMeta().then((fresh) => { if (fresh) refreshMid(); }).catch(() => {});
+    ensureSideMeta().then((fresh) => { if (fresh) { drawLeft(); refreshMid(); } }).catch(() => {});
     const pending = sideOf(team).formation.ps.filter((e) => e.a && Number(e.ar) === 2 && !carryResults.has(e.r));
-    if (pending.length) Promise.all(pending.map((e) => carryInfo(e.r))).then(refreshMid);
+    if (pending.length) Promise.all(pending.map((e) => carryInfo(e.r))).then(() => { drawLeft(); refreshMid(); });
   }
   redraw();
   await drawRight();
