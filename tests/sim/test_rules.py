@@ -122,6 +122,30 @@ def test_rule_status_l0_l1_sync_2026_11_16():
     assert "r25" in RULE_STATUS["通灵收集R2强化档"]
 
 
+def test_rule_status_lianxie_reserve_charge_constraint_is_a_non_exhaustive_example_list():
+    """2026-11-17 t13 补账：charge 约束不能写成暗示「只有这几类」的穷尽清单。
+
+    t3 把「储备类」当成 charge 约束的全部；t9 的 F2 实测证明 ENG-3 的 charges=None 兜底是**可达**的
+    （[瞬杀] 固定 95 / regen 95 各 11 处、5 场；机制无变化，只有诊断字段与移除时点变化）。
+    这里锁住三件事：① 示例清单、非穷尽；② 指向 CONSUMED_STATUS_NAMES / Engine.consume_status 的 docstring；
+    ③ [瞬杀] 的实测读数与「机制无变化」结论；同时保留原有定案段（264/264、7/7）不被洗掉。
+    """
+    text = RULE_STATUS["连携储备"]
+    # ① 示例清单、非穷尽（补账的核心改写）
+    assert "示例清单" in text and "非穷尽" in text
+    assert "储备类是一次性状态" not in text          # 旧写法：把「储备类」当成全部
+    assert "储备类 5 名" not in text and "储备类5名" not in text
+    # ② 指向权威清单（engine.py 的模块级常量 + consume_status 的 docstring）
+    assert "CONSUMED_STATUS_NAMES" in text and "Engine.consume_status" in text
+    assert "12 个状态名" in text
+    # ③ ENG-3 兜底可达：已实测 [瞬杀]、固定/regen 各 11 处 5 场、机制无变化（对照门禁读数）
+    assert "[瞬杀]" in text and "11 处、5 场" in text
+    assert "兜底可达" in text and "机制无变化" in text
+    assert "52858/56416" in text
+    # 原有定案段仍在
+    assert text.startswith("部分验证") and "264/264" in text and "7/7" in text
+
+
 def test_side_order_and_first_side():
     units = [U("0:1", 4, 300), U("0:2", 0, 100), U("0:3", 2, 200)]
     assert side_order(units, "slot") == ["0:2", "0:3", "0:1"]

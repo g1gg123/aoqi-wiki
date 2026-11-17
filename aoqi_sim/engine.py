@@ -50,6 +50,15 @@ SKILL_CLAUSE_ID = re.compile(r"^子句:\d+:(normal|ultimate):")
 ALIEN_EXTRA = "异灵超杀"
 MAX_EVENTS = 20000
 MAX_DEPTH = 30
+# Engine.consume_status 会碰到的状态名清单（2026-11-17 二轮修复登记，纠正「只扫储备类 5 名」的错误前提）：
+# 前 10 个在调用点写字面量，最后 2 个由积木参数传名（「结算欣欣蒸荣」）。这份清单只用于「按次数消耗」审查，
+# 不驱动引擎逻辑；新增 consume_status 调用点时必须同步这里（tests/sim/test_l0_mechanisms.py 有防漂移锁，
+# 会从 engine.py / effects.py 源码扫显式传名的调用点逐一比对）。
+CONSUMED_STATUS_NAMES = (
+    "回气储备", "连携储备", "待发连携", "异灵超杀", "瞬杀", "元素火种",
+    "金玉团子", "气势之种", "灵盾之种", "危机信号",
+    "欣欣蒸荣", "圣庭之种",
+)
 # 写入效果给予者（giver）的白名单事件类型
 GIVER_EVENT_TYPES = frozenset(("状态", "状态结束", "灵盾", "灵盾减少", "回血", "气势", "伤害", "变身", "伴生"))
 # [血冠之力]首次达到 3 点给国王的选目标覆盖（持续 1 个完整回合）：按默认目标的横排打纵深最大的 1 位
@@ -317,9 +326,14 @@ class Engine(object):
         # 只有重放（战报会在记录末复活该单位）才让「本次出手里刚阵亡」的持有者排[待发连携]；
         # 纯模拟里阵亡单位不会被这样复活，放行只会白占每完整回合 4 次的连携额度（E 系列第 2 轮验收）
         self.links_allow_fresh_dead = False
-        # 排队中的额外完整回合开启原因与来源：(side, uid) → {"opener": opener, "source": source}
+        # 排队中的额外完整回合开启原因与来源：(side, uid[, phase]) → [{"opener": opener, "source": source}, ...]
+        # 2026-11-17 ENG-4：同一单位同一大回合可能有多个立即回合（[抢占先机] + 其它额外回合），
+        # 这里按排队顺序各存一条、逐个弹出；用单键覆盖会让[抢占先机]的记账落到别的立即回合上。
         self._pending_turn_openers = {}
         self._current_opener_source = None
+        # 本次完整回合是不是[抢占先机]的强制普攻回合：只由 _play_round 按当轮 opener 写入（None = 不在模拟回合内）。
+        # 不在模拟回合内（重放 / 直接调用 choose_kind）保持现有语义，避免改变重放与单测口径。
+        self._preempt_turn = None
         # 本大回合 begin_round 已就绪可立即普攻的[抢占先机]持有者；大回合途中新获得的不加入本集合，留待下一大回合
         self._preempt_armed_uids = set()
 
@@ -337,23 +351,35 @@ class Engine(object):
 
     def _mark_turn_opener(self, side, uid, opener, source=None, phase=None):
         key = (side, uid, phase) if phase else (side, uid)
-        self._pending_turn_openers[key] = {"opener": opener, "source": source}
+        self._pending_turn_openers.setdefault(key, []).append({"opener": opener, "source": source})
+
+    def _take_turn_opener(self, side, uid, phase=None):
+        """按排队顺序取出一个 opener 记账（同一单位同一大回合的多个立即回合各取各的，ENG-4）。"""
+        key = (side, uid, phase) if phase else (side, uid)
+        entries = self._pending_turn_openers.get(key)
+        if not entries:
+            return None
+        info = entries.pop(0)
+        if not entries:
+            self._pending_turn_openers.pop(key, None)
+        return info
 
     def _turn_opener(self, side, uid):
         if self.queue.extra:
-            info = self._pending_turn_openers.pop((side, uid), None) or {"opener": "额外完整回合", "source": None}
+            info = self._take_turn_opener(side, uid) or {"opener": "额外完整回合", "source": None}
             self._current_opener_source = info.get("source")
             return info["opener"]
-        if (side, uid, "front") in self._pending_turn_openers:
-            info = self._pending_turn_openers.pop((side, uid, "front"))
+        info = self._take_turn_opener(side, uid, "front")
+        if info is not None:
             self._current_opener_source = info.get("source")
             return info["opener"]
-        if (side, uid, "back") in self._pending_turn_openers and uid not in self.queue.queues.get(side, []):
-            info = self._pending_turn_openers.pop((side, uid, "back"))
-            self._current_opener_source = info.get("source")
-            return info["opener"]
-        if (side, uid) in self._pending_turn_openers:
-            info = self._pending_turn_openers.pop((side, uid))
+        if uid not in self.queue.queues.get(side, []):
+            info = self._take_turn_opener(side, uid, "back")
+            if info is not None:
+                self._current_opener_source = info.get("source")
+                return info["opener"]
+        info = self._take_turn_opener(side, uid)
+        if info is not None:
             self._current_opener_source = info.get("source")
             return info["opener"]
         self._current_opener_source = None
@@ -739,7 +765,10 @@ class Engine(object):
         self.fire("大回合开始")
         # [抢占先机]：大回合开始时立刻普攻 1 次（大回合开始钩子里获得的当回合生效，其他时机获得的留到下 1 个
         # 大回合开始；2026-11-15 r26-l0-preempt-v3 实证：回合中由[钥启神光]获得的[抢占先机]在本回合后续常规回合
-        # 仍放超杀而不提前消耗，留到下一大回合开始时插队普攻）；按完整回合计，立即开始、优先于常规队列
+        # 仍放超杀而不提前消耗，留到下一大回合开始时插队普攻）；按完整回合计，立即开始、优先于常规队列。
+        # **份数未建模（2026-11-17 ENG-1，待裁定）**：同一大回合开始持 ≥2 份时仍只排 1 个立即回合（状态整份移除）；
+        # 机制卡 L0-抢占先机 §2 明写「纯模拟保持『立即回合优先、一次普攻』，未建模、待验证」，219 场语料里
+        # 没有任何单位持有 31126/31127 ⇒ 在拿到「持 2 份 → 打 2 次立即普攻」的真机记录或官方原文直证前不改行为。
         for u in sorted(self.units.values(), key=lambda x: (x.team, x.slot, x.uid)):
             if u.alive and self.statuses.has(u.uid, "抢占先机"):
                 self.queue.grant_now(u.team, u.uid)
@@ -801,10 +830,21 @@ class Engine(object):
             opener_source = getattr(self, "_current_opener_source", None)
         elif opener == "regular":
             opener_source = None
-            self._pending_turn_openers.pop((side, uid), None)
+            # 只丢掉与这一个常规回合对应的一条记账：重放把[抢占先机]的立即回合当成大回合首条常规记录
+            # （replay 在 begin_round 之后清空 queue.immediate），所以「队首是抢占先机」这条到此作废；
+            # 其余记账（通灵立即出手等）要留给后面真正的额外回合取来源，不能整键清空（F1/F5，2026-11-17）。
+            head = (self._pending_turn_openers.get((side, uid)) or [None])[0]
+            if head is not None and head.get("opener") == "抢占先机":
+                self._take_turn_opener(side, uid)
         else:
-            info = self._pending_turn_openers.pop((side, uid), None)
-            opener_source = info.get("source") if info else getattr(self, "_current_opener_source", None)
+            # 到这里有两种来源：_play_round 已经用 _turn_opener 取过记账（来源写进 _current_opener_source）；
+            # 重放则自己合成 opener（replay.py 传「额外完整回合（战报）」）而从不调用 _turn_opener，
+            # 此时按队首记账回退取来源——但队首若是[抢占先机]就必须留着给它的那个回合（ENG-4，F1）。
+            opener_source = getattr(self, "_current_opener_source", None)
+            if opener_source is None and self._preempt_turn is None:
+                head = (self._pending_turn_openers.get((side, uid)) or [None])[0]
+                if head is not None and head.get("opener") != "抢占先机":
+                    opener_source = self._take_turn_opener(side, uid).get("source")
         self._emit({"type": "完整回合开始", "team": side, "team_turn": self.team_turns[side] + 1,
                     "opener": opener or "regular", "opener_source": opener_source})
         # 「完整回合内受到攻击次数」（[生灵赐福]判定）：每个完整回合开始清零；同一完整回合里的
@@ -1011,6 +1051,9 @@ class Engine(object):
                 break
             self.turn = self.queue.turns[side]
             opener = self._turn_opener(side, uid)
+            # 只有 opener 真的是「抢占先机」的这一个完整回合才强制普攻：同一单位同大回合若先有一个
+            # 别的立即回合（大回合开始钩子排的额外回合），它的 opener 不是抢占先机，不能替它消耗状态（ENG-4）。
+            self._preempt_turn = opener == "抢占先机"
             self.begin_turn(side, uid, opener=opener)
             u = self.units[uid]
             try:
@@ -1020,6 +1063,7 @@ class Engine(object):
             finally:
                 if opener == "抢占先机":
                     self._preempt_armed_uids.discard(uid)
+                self._preempt_turn = None
             # 本方一个回合结束；被控制跳过出手也计 1 个完整回合
             # （精灵试用 ft-vs-wspl：薇斯佩拉首回合 ses=-1 被跳过，下一回合 pr=2）
             self.end_turn(side)
@@ -1059,8 +1103,11 @@ class Engine(object):
 
     def choose_kind(self, u, consume=True):
         """按气势、回气储备与超杀封印决定本次出手的技能类别。"""
-        if u.uid in self._preempt_armed_uids and self.statuses.has(u.uid, "抢占先机"):
-            # 抢占先机的那次出手固定普攻、用掉状态（不消耗回气储备）；回合中非大回合开始获得的留待下一大回合
+        if (u.uid in self._preempt_armed_uids and self.statuses.has(u.uid, "抢占先机")
+                and self._preempt_turn in (None, True)):
+            # 抢占先机的那次出手固定普攻、用掉状态（不消耗回气储备）；回合中非大回合开始获得的留待下一大回合。
+            # `_preempt_turn` 为 False 时说明当前是同一单位本大回合的另一个立即回合（ENG-4），不在这里消耗。
+            # 不在模拟回合内（重放 / 直接调用）时为 None，保持原有语义。
             if consume:
                 self._preempt_armed_uids.discard(u.uid)
                 self.remove_status(u.uid, "抢占先机", "抢占先机")
@@ -3353,8 +3400,25 @@ class Engine(object):
                     apply_effect(self, effect, targets, ctx, "词条:" + name)
 
     def consume_status(self, uid, name, source, n=1):
+        """消耗 1 次（n 份）状态；没有「可触发次数」的状态按「整份消耗一次」处理。
+
+        2026-11-17 ENG-3：`StatusBook.consume` 对 `charges is None` 静默返回 False，会让储备类
+        一次性状态永远不消失、每次出手重复转换（探针：无 charges 的[连携储备]两个大回合排 8 条连携）。
+        可达性（2026-11-17 二轮修复订正）：`[瞬杀]` 是现行语料里**唯一**可达的 charges=None 消耗点——
+        语句「获得[瞬杀]（持续1次攻击）」只写 duration=出手/1、没有 charges（clauses 只为「N次」写法补），
+        所以本兜底把它的移除时点从「出手末到期」提前到「首击」，`状态结束` 的诊断字段从 reason=到期 变成
+        source=技能号。实测：固定 95 场 11 处、regen 95 场 11 处（各 5 场），全部单段单目标、固伤加成各只
+        应用 1 次 ⇒ 语料内机制无变化；把这一族恢复旧行为的对照门禁仍是 19 模块 52858/56416。
+        **待裁定**：一次攻击多段/多目标时 `[瞬杀]` 是否只加成首击（无样本）。
+        调用点全清单见模块级 CONSUMED_STATUS_NAMES；n > 1 时不猜语义，保持原样（静默不消耗）。
+        """
         if self.statuses.consume(uid, name, n):
             self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
+            return
+        status = self.statuses.get(uid, name)
+        if status is None or status.charges is not None or n > 1:
+            return
+        self.remove_status(uid, name, source)
 
     def reduce_status_stacks(self, uid, name, n, source):
         """按层数递减状态（没有「可触发次数」的计数状态用它）；层数减到 0 时整份移除。"""

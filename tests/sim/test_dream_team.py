@@ -262,15 +262,22 @@ def test_king_counts_distinct_lingchu_or_advanced_debuffs_before_action():
 
 
 def test_king_ultimate_targets_empowered_unit_and_spends_110_power():
-    king = _assembled(0, 1, 0, 6496, panel={"强化之力": 200})
+    """6496 超杀令赋能目标获得[回气储备]+[连携]；**110 点由赋能目标付**（r30 真机判读，2026-11-17）。
+
+    王者自己的池一分不少，收件人的池 -110；收件人付不起时只发[连携]（见 test_l1_plugin_gaps.py 的反向锁）。
+    """
+    king = _assembled(0, 1, 0, 6496, panel={"强化之力": 200})   # 开战后 200 + 506496 的 220 = 420
     empowered = _unit(0, 2, 1, 9000)
+    empowered["panel"]["强化之力"] = 150                        # 收件人要有池才付得起 110（r30 E2/E4 构型）
     inp = {"sources": {"formation_code": {"element_skills": [
         {"skill_id": 506496, "caster_uid": "0:1", "target_uid": "0:2"}]}}}
     king["plugins"].append({"id": "元素技:506496", "params": {"caster": "0:1"}})
     engine = _engine([king, empowered, _unit(1, 3, 0, 9001)], inp)
+    king_pool_before = engine.powers[("0:1", "强化之力")]
     engine.current_kind = "ultimate"
     engine.fire("出手结算后", actor=engine.units["0:1"])
-    assert engine.powers[("0:1", "强化之力")] == 310
+    assert engine.powers[("0:1", "强化之力")] == king_pool_before   # 王者（持有者）不掏钱
+    assert engine.powers[("0:2", "强化之力")] == 150 - 110          # 收件人付了 110
     assert engine.statuses.get("0:2", "回气储备").charges == 1
     assert engine.statuses.has("0:2", "待发连携")
 

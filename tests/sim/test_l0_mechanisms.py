@@ -119,7 +119,11 @@ def test_equal_team_speed_gives_first_turn_to_challenger_team_0():
 
 
 def test_link_to_empowered_ally_with_6496_fires_before_opponent():
-    """L0-连携 Q6 P1: 6496 的[回气储备]+[连携]发给赋能目标而非自身，且不走队列先于敌方插队出手。"""
+    """L0-连携 Q6 P1: 6496 的[回气储备]+[连携]发给赋能目标而非自身，且不走队列先于敌方插队出手。
+
+    [回气储备] 的 110 点由**赋能目标**付（r30 真机判读，2026-11-17）⇒ 收件人要有自己的强化之力池；
+    王者 6496 的池与本断言无关（付不起时只发[连携]，见 test_l1_plugin_gaps.py 的反向锁）。
+    """
     from aoqi_sim.plugins import load_dir
 
     u_6496 = make_unit(
@@ -131,6 +135,7 @@ def test_link_to_empowered_ally_with_6496_fires_before_opponent():
         0, 2, 1, speed=100, start_vigour=0, hp=10 ** 6, race_id=6510,
         plugins=[{"id": "元素技:506496", "params": {"caster": "0:1"}}],
     )
+    u_ally["panel"]["强化之力"] = 110           # 付费方是赋能目标（r30）：池够 110 才会发[回气储备]
     u_enemy = make_unit(1, 3, 0, speed=250, start_vigour=0, hp=10 ** 6)
 
     inp = make_input([u_6496, u_ally, u_enemy])
@@ -445,4 +450,251 @@ def test_element_506496_dream_target_gets_220_power_and_can_take_reserve():
     assert eng.statuses.has("0:2", "回气储备")
 
 
+# ---------------------------------------------------------------- 2026-11-17 引擎/积木层审计（ENG-3/ENG-4/ENG-5/ENG-6）
 
+
+def test_consume_status_without_charges_removes_whole_status():
+    """ENG-3：没有「可触发次数」的状态按「整份消耗一次」处理，不再静默失败。
+
+    审计探针：无 charges 的[连携储备] → 两个大回合共 8 条连携、状态始终不消失（CMD-07 P14）。
+    可达性（2026-11-17 二轮修复订正，原写「现行语料不可达」是错的）：现行语料**可达**——
+    [瞬杀] 由语句「获得[瞬杀]（持续1次攻击）」产生时没有 charges（clauses 只在原句带「N次」时补），
+    固定 95 / regen 95 各 11 处（5 场：new-10-05-nmn-vs-sbn / new-10-05-尼莫妮vs女帝 / e21-e5 /
+    e21-e8 / f21-e13），全部单段单目标；储备/种子/词条类产出点则都带 charges。
+    该族的机制变化见 test_instant_kill_statement_path_without_charges_is_consumed_on_first_strike
+    与 RULE_STATUS 的「按次数消耗类状态」；带 charges 的语义不变（逐次递减）。
+    """
+    u0 = make_unit(0, 1, 0, hp=10000, pa=100, pd=0, md=0, speed=200)
+    u1 = make_unit(1, 2, 0, hp=100000, pa=10, pd=0, md=0, speed=100)
+    eng = Engine(make_input([u0, u1]), plugins={}, handlers={})
+    eng.begin()
+
+    eng.add_status("0:1", Status("连携储备", "测试", tags=("灵初", "正面")), "测试")
+    assert eng.statuses.has("0:1", "连携储备") and eng.statuses.get("0:1", "连携储备").charges is None
+    eng.consume_status("0:1", "连携储备", "测试")
+    assert not eng.statuses.has("0:1", "连携储备")
+    assert [e for e in eng.log if e.get("type") == "状态结束" and e.get("name") == "连携储备"]
+
+    eng.add_status("0:1", Status("连携储备", "测试", charges=2), "测试")
+    eng.consume_status("0:1", "连携储备", "测试")
+    assert eng.statuses.get("0:1", "连携储备").charges == 1
+    eng.consume_status("0:1", "连携储备", "测试")
+    assert not eng.statuses.has("0:1", "连携储备")
+
+
+def test_link_reserve_without_charges_converts_only_once_per_action():
+    """ENG-3（行为锁）：无 charges 的[连携储备]只在下一次出手结算后转换 1 次，不再每次出手重复转换。"""
+    u0 = make_unit(0, 1, 0, hp=10000, pa=100, pd=0, md=0, speed=200)
+    u1 = make_unit(1, 2, 0, hp=100000, pa=10, pd=0, md=0, speed=100)
+    eng = Engine(make_input([u0, u1]), plugins={}, handlers={})
+    eng.begin()
+    eng.add_status("0:1", Status("连携储备", "测试", tags=("灵初", "正面")), "测试")
+
+    eng._play_round(1)
+    links = [e for e in eng.log if e.get("type") == "出手" and e.get("extra") == "连携"]
+    assert len(links) == 1
+    assert not eng.statuses.has("0:1", "连携储备")
+
+    eng._play_round(2)
+    links = [e for e in eng.log if e.get("type") == "出手" and e.get("extra") == "连携"]
+    assert len(links) == 1                    # 第 2 大回合不再转换
+
+
+def test_extra_turn_before_preempt_keeps_preempt_for_its_own_turn():
+    """ENG-4：同一单位同大回合先有一个「完整回合后」额外回合、又持[抢占先机]时，
+    强制普攻只落在抢占那个回合，不会被先到的立即回合抢走并提前消耗状态。
+
+    审计探针 P13（单键覆盖）：第 1 个立即回合被强制普攻并消耗状态，真正的抢占回合反而按气势放超杀。
+    可达性：需要同一单位同大回合既有额外完整回合又有[抢占先机] ⇒ 现行语料 0 场（抢占先机载体
+    7580/7238/7505/7517 都没有额外完整回合来源）。
+    """
+    u0 = make_unit(0, 1, 0, hp=10000, pa=100, pd=0, md=0, speed=200, start_vigour=130,
+                   plugins=["p_boot_extra"])
+    u1 = make_unit(1, 2, 0, hp=100000, pa=10, pd=0, md=0, speed=100)
+    plugins = {
+        "p_boot_extra": _hook_plugin("p_boot_extra", "大回合开始", {"owner.alive": True},
+                                     [{"effect": "额外回合", "when": "完整回合后"}],
+                                     limit={"per_battle": 1}),
+    }
+    eng = Engine(make_input([u0, u1]), plugins=plugins, handlers={})
+    eng.begin()
+    eng.add_status("0:1", Status("抢占先机", "测试", tags=("灵初", "正面"), charges=1), "测试")
+    eng._play_round(1)
+
+    openers = [e.get("opener") for e in eng.log
+               if e.get("type") == "完整回合开始" and e.get("team") == 0]
+    assert openers[:2] == ["完整回合后额外完整回合", "抢占先机"]
+    acts = [(e.get("actor"), e.get("kind"), e.get("from_queue")) for e in eng.log
+            if e.get("type") == "出手" and e.get("actor") == "0:1" and e.get("round") == 1]
+    # 第 1 个立即回合（钩子排的额外完整回合）按气势 130 放超杀；第 2 个（抢占）才是固定普攻
+    assert acts[:2] == [("0:1", "ultimate", False), ("0:1", "normal", False)]
+    assert not eng.statuses.has("0:1", "抢占先机")
+
+
+def test_single_preempt_stack_forces_one_normal_turn_and_keeps_regular_slot():
+    """[抢占先机] 1 份 = 1 次立即普攻，且不消耗同大回合的常规回合（r26-l0-preempt-v3 两场合同）。"""
+    u_slow = make_unit(0, 1, 0, hp=10000, pa=100, pd=0, md=0, speed=50, start_vigour=130)
+    u_fast = make_unit(1, 2, 0, hp=10000, pa=100, pd=0, md=0, speed=500)
+    eng = Engine(make_input([u_slow, u_fast]), plugins={}, handlers={})
+    eng.begin()
+    eng.add_status("0:1", Status("抢占先机", "测试", tags=("灵初", "正面"), charges=1), "测试")
+    eng._play_round(1)
+
+    acts = [(e.get("actor"), e.get("kind"), e.get("from_queue"))
+            for e in eng.log if e.get("type") == "出手"]
+    assert acts == [("0:1", "normal", False), ("1:2", "normal", True), ("0:1", "ultimate", True)]
+    assert not eng.statuses.has("0:1", "抢占先机")
+
+
+def test_preempt_two_stacks_still_acts_once_pending_ruling():
+    """ENG-1 现状锁（待裁定，不是机制正确性锁）：持 2 份[抢占先机]时当前只排 1 个立即普攻、状态整份移除。
+
+    机制卡 L0-抢占先机 §2 明写「纯模拟保持『立即回合优先、一次普攻』，未建模、待验证」；
+    219 场语料 0 例 31126/31127 持有者 ⇒ 在拿到「持 2 份 → 打 2 次立即普攻」的真机记录或
+    官方原文直证前不改行为（RULE_STATUS 的「抢占先机」条目已登记）。将来若裁定要改，这条锁要同步改。
+    """
+    u0 = make_unit(0, 1, 0, hp=10000, pa=100, pd=0, md=0, speed=50, start_vigour=130)
+    u1 = make_unit(1, 2, 0, hp=10000, pa=100, pd=0, md=0, speed=500)
+    eng = Engine(make_input([u0, u1]), plugins={}, handlers={})
+    eng.begin()
+    for _ in range(2):
+        eng.add_status("0:1", Status("抢占先机", "测试", tags=("灵初", "正面"), charges=1), "测试")
+    assert eng.statuses.get("0:1", "抢占先机").charges == 2
+
+    eng._play_round(1)
+    immediates = [e for e in eng.log if e.get("type") == "出手" and e.get("round") == 1
+                  and e.get("actor") == "0:1" and e.get("from_queue") is False]
+    assert len(immediates) == 1
+    assert not eng.statuses.has("0:1", "抢占先机")
+
+    eng._play_round(2)
+    immediates = [e for e in eng.log if e.get("type") == "出手" and e.get("round") == 2
+                  and e.get("actor") == "0:1" and e.get("from_queue") is False]
+    assert immediates == []
+
+
+def test_rule_status_locks_for_2026_11_17_engine_findings():
+    """ENG-5 / ENG-6：RULE_STATUS 已补[连击]/[二段连击]条目，并把 links_allow_fresh_dead 标成「仅重放生效」。"""
+    from aoqi_sim.rules import RULE_STATUS
+
+    combo = RULE_STATUS["连击"]
+    assert "无法叠加" in combo and "重选目标" in combo and "额外出手" in combo
+    double = RULE_STATUS["二段连击"]
+    assert "额外出手2次" in double and "2 段独立出手" in double and "待裁定" in double
+    revive = RULE_STATUS["待发连携与复活"]
+    assert "仅重放生效" in revive and "links_allow_fresh_dead" in revive and "纯模拟" in revive
+    preempt = RULE_STATUS["抢占先机"]
+    assert "份数未建模" in preempt and "31126/31127" in preempt
+    assert "插件作者硬约束" in RULE_STATUS["连携储备"]
+
+
+# ---------------------------------------------------------------- 2026-11-17 二轮修复（t6 审查 F1/F2/F5）
+
+
+def test_replay_synthesized_extra_turn_keeps_opener_source():
+    """F1（t6 审查，high）：重放自己合成 opener 时，「完整回合开始」仍要带引擎侧记下的来源名。
+
+    机理：replay.py 不调用 _turn_opener、直接 begin_turn(opener="额外完整回合（战报）")，所以
+    _current_opener_source 恒为 None；只有按队首记账回退取来源才能保留「通灵技 806898」这类标签
+    （审查实测改前 trial-28-c 21 条、new-10-05-nmn-vs-sbn 31 条，t3 改后变 0 条）。
+    """
+    u0 = make_unit(0, 1, 0, hp=10000, pa=100, pd=0, md=0, speed=200)
+    u1 = make_unit(1, 2, 0, hp=10000, pa=10, pd=0, md=0, speed=100)
+    eng = Engine(make_input([u0, u1]), plugins={}, handlers={})
+    eng.begin()
+    eng.grant_extra_turn(0, "0:1", "完整回合后", "通灵技 806898")
+
+    eng.begin_turn(0, "0:1", opener="额外完整回合（战报）")
+    starts = [e for e in eng.log if e.get("type") == "完整回合开始"]
+    assert starts[-1]["opener"] == "额外完整回合（战报）"
+    assert starts[-1]["opener_source"] == "通灵技 806898"
+    assert not eng._pending_turn_openers.get((0, "0:1"))
+
+
+def test_regular_begin_turn_drops_only_the_preempt_mark():
+    """F5（t6 审查，low）：begin_turn(opener="regular") 只丢掉与这一个常规回合对应的[抢占先机]记账，
+    其余排队记账（通灵立即出手等）要留给后面真正的额外回合取来源——整键清空会把它们一次丢光。
+    """
+    u0 = make_unit(0, 1, 0, hp=10000, pa=100, pd=0, md=0, speed=200)
+    u1 = make_unit(1, 2, 0, hp=10000, pa=10, pd=0, md=0, speed=100)
+    eng = Engine(make_input([u0, u1]), plugins={}, handlers={})
+    eng.begin()
+    eng.grant_extra_turn(0, "0:1", "完整回合后", "通灵技 806898")      # 队首：通灵立即出手
+    eng._mark_turn_opener(0, "0:1", "抢占先机", "抢占先机")             # 第二条：抢占先机
+
+    eng.begin_turn(0, "0:1", opener="regular")
+    entries = eng._pending_turn_openers.get((0, "0:1")) or []
+    assert len(entries) == 2                     # 旧写法（整键 pop）会在这里全丢
+
+    eng.begin_turn(0, "0:1", opener="额外完整回合（战报）")
+    starts = [e for e in eng.log if e.get("type") == "完整回合开始"]
+    assert starts[-1]["opener_source"] == "通灵技 806898"
+    entries = eng._pending_turn_openers.get((0, "0:1")) or []
+    assert [e["opener"] for e in entries] == ["抢占先机"]   # 抢占那条留给它自己的回合（ENG-4）
+
+    # 对照：队首就是[抢占先机]时，这一个常规回合（重放把抢占回合当大回合首条记录）确实把它用掉
+    eng2 = Engine(make_input([make_unit(0, 1, 0, hp=10000, pa=100, pd=0, md=0, speed=200),
+                              make_unit(1, 2, 0, hp=10000, pa=10, pd=0, md=0, speed=100)]),
+                  plugins={}, handlers={})
+    eng2.begin()
+    eng2._mark_turn_opener(0, "0:1", "抢占先机", "抢占先机")
+    eng2.begin_turn(0, "0:1", opener="regular")
+    assert not eng2._pending_turn_openers.get((0, "0:1"))
+
+
+def test_instant_kill_statement_path_without_charges_is_consumed_on_first_strike():
+    """F2（t6 审查，medium）：语句路径的[瞬杀]没有 charges（clauses 只为「N次」写法补），
+    2026-11-17 ENG-3 兜底让它在首击被整份消耗；改前是静默失败、由「出手」到期移除。
+
+    语料读数（本人复核，见说明文档 §8）：固定 95 / regen 95 各 11 处、5 场，全部单段单目标，
+    逐动作实测固伤加成各只应用 1 次 ⇒ 机制无变化，只有「状态结束」的诊断字段从 reason=到期
+    变成 source=技能号。一次攻击多段/多目标时是否只加成首击仍待裁定（RULE_STATUS「按次数消耗类状态」）。
+    """
+    eng = Engine(make_input([make_unit(0, 1, 0, hp=10 ** 7, pa=600, pd=0, md=100),
+                             make_unit(1, 2, 0, hp=10 ** 7, pa=10, pd=100, md=100)]),
+                 {}, handlers={})
+    eng.add_status("0:1", Status("瞬杀", "技能 206567", params={"value": 3999999},
+                                 duration={"unit": "出手", "left": 1}), "技能 206567")
+    assert eng.statuses.get("0:1", "瞬杀").charges is None
+
+    first = eng.strike("0:1", "1:2", 2, "技能 206567")
+    ends = [e for e in eng.log if e.get("type") == "状态结束" and e.get("name") == "瞬杀"]
+    assert len(ends) == 1
+    assert ends[0].get("source") == "技能 206567" and "reason" not in ends[0]
+    assert not eng.statuses.has("0:1", "瞬杀")
+
+    second = eng.strike("0:1", "1:2", 2, "技能 206567")
+    assert first == second + 3999999              # 第 2 段不再吃瞬杀固伤
+
+
+def test_consume_status_inventory_matches_registered_names():
+    """F2 防漂移锁：consume_status 的调用点状态名必须都在 engine.CONSUMED_STATUS_NAMES 里声明。
+
+    t3 的错前提是「只扫储备类 5 名、就断言现行语料不可达」；这里直接从源码扫显式传名的调用点，
+    新增一处没声明的消耗点就会变红，迫使作者按「是否有 charges」逐名核一遍。
+    清单落在 engine.py 模块级常量（rules/ 不在 t9 的写面内，RULE_STATUS 文案同步留待下一轮）。
+    """
+    import io
+    import os
+    import re
+
+    from aoqi_sim import engine as engine_mod
+
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    pattern = re.compile(r'consume_status\([^,()]+,\s*"([^"]+)"')
+    found = set()
+    for name in ("engine.py", "effects.py"):
+        with io.open(os.path.join(root, "aoqi_sim", name), encoding="utf-8") as handle:
+            found.update(pattern.findall(handle.read()))
+    assert "瞬杀" in found and len(found) >= 10, sorted(found)
+
+    declared = engine_mod.CONSUMED_STATUS_NAMES
+    missing = sorted(n for n in found if n not in declared)
+    assert not missing, "未声明到 engine.CONSUMED_STATUS_NAMES 的消耗点: %s" % missing
+    # 动态传名的两处（「消耗状态」积木、结算欣欣蒸荣）不被上面的正则捕获，但它们也必须在清单里点名
+    for name in ("欣欣蒸荣", "圣庭之种", "元素火种", "异灵超杀"):
+        assert name in declared, name
+    # [瞬杀] 的口径与语料读数必须写在 consume_status 的 docstring 里（防再现「储备类 5 名」的错误前提）
+    doc = engine_mod.Engine.consume_status.__doc__ or ""
+    assert "瞬杀" in doc and "首击" in doc and "待裁定" in doc
+    assert "11 处" in doc and "5 场" in doc and "CONSUMED_STATUS_NAMES" in doc

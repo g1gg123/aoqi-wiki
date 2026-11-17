@@ -359,10 +359,15 @@ def test_tianquan_applies_to_every_contract_by_its_job():
 
 
 def test_atlas_paid_protection_transfers_direct_damage_shield_from_source():
+    """6761 开战把[擎天庇佑]+[伤害提升·40%]发给同横排双防最低的队友，代价由**收件人**付。
+
+    收件人池设 440 = **每状态 220 × 2**（r30/r31 六场真机推定：两状态各计一次费，
+    见 docs/research/2026-11-17-926761按状态计费-实现说明.md）；付不起 440 时两个状态都不发。
+    """
     plugin = _translated_plugin(CLAUSES[10][3], "legend")
     owner = make_unit(0, 1, 0, hp=1000, pa=1, ma=1)
     protected = make_unit(0, 2, 3, hp=1000, pa=1, ma=1, pd=10, md=10)
-    protected["panel"]["强化之力"] = 220
+    protected["panel"]["强化之力"] = 440          # 每状态 220 × 2（B 级推定）
     foe = make_unit(1, 3, 0, hp=1000, pa=1, ma=1)
     engine = _engine_with_plugin(plugin, owner, friends=(protected,), enemies=(foe,))
     engine.begin()

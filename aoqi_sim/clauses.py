@@ -3790,6 +3790,28 @@ def _batch1_skill_condition(source, skill_id):
     return cond
 
 
+# 926761/926956「…获得[擎天庇佑]和[伤害提升·40%]（需消耗目标220点[强化之力]，否则失效）」的**每状态**成本。
+# 官方原文只写「消耗目标220点[强化之力]」，没说这 220 点是「一次覆盖两个状态」还是「每个状态各 220」。
+#
+# 2026-11-17 口径（**B 级推定 + 主人口径裁定**，不是「真机推出来的必然」；详见
+# docs/research/2026-11-17-926761按状态计费-实现说明.md）：
+#   - r30 本批（八场 = 施放者池 100/320 × 收件人池 320/100，output/11-17-manual/l1-926761-*.json）
+#     **没有判别力**：没有任何一臂是「付款方池 ≥440」的正样本。
+#   - 「每状态各计 220 ⇒ 两个状态合计 440」是**在「付款方 = 收件人」这个本身仍待裁定的前提下**、
+#     对「320 池也没落」的**一种**解释；另两种解释**都未被排除**：
+#       (ii) 施放者付，但施放者池 320 在战斗时未生效（D 臂面板显示 320 是主人确认的，但战报读不出版面；
+#            B 臂没装凌波微步、是 A 的复制；八场 6761 的 maxHp 全 = 模板 3 的 4,216,359 ⇒ 这条既不能证明也不能否证）；
+#      (iii) 原文括号里的「效果降低时失效」（本批没有该来源，但它同样能解释「一个都没落」）。
+#   - 采用 440 的理由是**口径裁定**：① 主人拍板按这个解释做；② 它在上述前提下能解释「320 池也没落」；
+#     ③ 与 6496 的「单一状态 110 点」（plugins/spirits/S/6496-王者梦之队.json）同向。
+#   - 要升格成 A（真机确证）需要一臂「付款方池 ≥440、且状态真的落地」的**正样本**。
+# **回退方式（两条数值等价，都是回到「一次 220 覆盖两个状态」）**：
+#   ① 最省事的写法：把本常量 220 改成 110（atlas_cost = 110 × 2 = 220，总价自动回来）；
+#   ② 或者保持常量 220、把下面的 atlas_cost 直接等于常量（即去掉 × 状态数）。
+#   两种写法数值完全等价；改完重跑 tests/sim/test_l1_plugin_gaps.py 的 926761 形状锁与行为锁即可。
+_ATLAS_POWER_COST_PER_STATE = 220
+
+
 def _translate_batch1_clause(clause, source, plugin_id, origin, skill_id):
     """第一批新增的通用句式；按句式翻译，不依赖精灵 raceId。"""
     global _SEGMENT_ALIVE_OWNER
@@ -3808,6 +3830,23 @@ def _translate_batch1_clause(clause, source, plugin_id, origin, skill_id):
     crisis = re.match(r"^拥有(\d+)次\[危机信号\]$", text)
     if crisis is not None:
         return None
+    # 「每个大回合开始时立刻普攻1次（若在出手时机，星迹黑龙作为契约精灵未被召唤，则无法普攻）」
+    # （星迹黑龙 4819 普攻 104819 被动 3；全量技能表实测只有 7 个「断罪神罚」技能号含这句，
+    # 见 docs/research/2026-11-17-L0L1实现-插件翻译层说明.md §2）：官方词条与[抢占先机]同义，
+    # 直接发该状态（引擎 Engine.begin_round 排立即回合、choose_kind 固定普攻并消耗 1 份）。
+    # 括号里的「契约精灵未被召唤则无法普攻」是条件，不建模，只写进 note（待验证）。
+    round_normal = re.match(r"^每个大回合开始时立刻普攻1次(（[^）]*）)?$", text)
+    if round_normal is not None:
+        condition = (round_normal.group(1) or "")[1:-1].strip()
+        note = ("发[抢占先机]：大回合开始时立刻普攻 1 次（由 Engine.begin_round 排立即回合、"
+                "choose_kind 固定普攻并消耗 1 份）")
+        if condition:
+            note += "；括号内条件「%s」未建模，按无条件成立处理（待验证）" % condition
+        return _batch1_plugin(
+            text, plugin_id, origin, source, note,
+            [{"when": "大回合开始", "target": "自身",
+              "do": [{"effect": "加状态", "name": "抢占先机", "tags": ["灵初", "正面"],
+                      "max_stacks": 1}]}])
     # 「若<条件>，则令…获得[A]」（白骑士 7188：条件句里是「第1个大回合开始时」；
     # 也可带前置时机「进入战斗时，」（帝一鸣 7001 之外的 7188/7253 天命））
     conditional_entry = _split_conditional_text(conditional_text)
@@ -4161,18 +4200,29 @@ def _translate_batch1_clause(clause, source, plugin_id, origin, skill_id):
             r"双防最大值最低的其他1位精灵获得\[擎天庇佑\]和\[伤害提升·40%\]"
             r"（需消耗目标220点\[强化之力\]，否则失效）$", text)
         if match:
+            # 两个状态各自计一次费 ⇒ 付款额 = 每状态 220 × 状态数（见 _ATLAS_POWER_COST_PER_STATE 的注释）
+            atlas_effects = [
+                {"effect": "加状态", "name": "擎天庇佑", "tags": ["灵初", "正面"],
+                 "record_source": True},
+                {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"],
+                  "params": {"value": 0.4}}]
+            atlas_cost = _ATLAS_POWER_COST_PER_STATE * len(atlas_effects)
             return _batch1_plugin(text, plugin_id, origin, source,
-                                  "开战时双防按超物防、超魔防面板较大值排序；选中目标一次扣220强化之力后同时获得两种状态，庇佑记录阿特拉斯来源（待验证）",
+                                  "开战时双防按超物防、超魔防面板较大值排序；选中目标一次扣 %d 点"
+                                  "强化之力（每个状态各 %d 点，共 %d 个状态）后同时获得两种状态、"
+                                  "付不起则两个都不发，庇佑记录阿特拉斯来源"
+                                  "（每状态各 %d = 合计 %d 属 **B 级推定 + 口径裁定**：r30 八场真机本批无判别力、"
+                                  "在「付款方=收件人」前提下 320 池也没落，440 只是其中一种解释；"
+                                  "「施放者付但 320 未生效」与「效果降低时失效」都未排除，待池 ≥440 正样本；"
+                                  "见 docs/research/2026-11-17-926761按状态计费-实现说明.md）"
+                                  % (atlas_cost, _ATLAS_POWER_COST_PER_STATE, len(atlas_effects),
+                                     _ATLAS_POWER_COST_PER_STATE, atlas_cost),
                                   [{"when": "开战", "target": "自身", "do": [
                                       {"effect": "加灵盾", "base": "owner", "base_hp_rate": 1.0}]},
                                    {"when": "开战",
                                     "target": "自身同横排使用的精灵中双防最大值最低的其他1位精灵", "do": [
-                                      {"effect": "付费后执行", "kind": "强化之力", "value": 220,
-                                       "effects": [
-                                           {"effect": "加状态", "name": "擎天庇佑", "tags": ["灵初", "正面"],
-                                            "record_source": True},
-                                           {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"],
-                                            "params": {"value": 0.4}}]}]}])
+                                      {"effect": "付费后执行", "kind": "强化之力", "value": atlas_cost,
+                                       "effects": atlas_effects}]}])
 
         if text == "进入战斗时，令己阵所有精灵获得[轮回跃境]":
             return _batch1_plugin(text, plugin_id, origin, source,
