@@ -142,17 +142,14 @@ def test_multiple_holders_follow_pick_with_status_tie_break():
 
 
 def test_jieshen_early_return_is_not_eaten_by_focus_merge():
-    """解神掌控/解神印记的早退分支语义保持：早退**真的会触发**时整次出手走旧路径，不套[集中]改写。
-
-    旧路径：第 1 位早退打带[解神印记]的敌人，第 2 位把它排除后才回到[集中·全体]。
-    （攻击者带状态、敌阵却没有对应状态时的「不该 bypass」由后面两条锁。）
-    """
+    """2026-11-20 官方描述口径（集中⑧ + l2-focus-n1 4/4 真机）：解神优先无视[集中]与[隐身]，
+    敌阵存在对应解神目标时，多目标全部目标位均锁定到解神目标，不再在第 2 位回落[集中]。"""
     engine = make_engine([make_unit(1, 2, 1, hp=BIG), make_unit(1, 3, 2, hp=BIG)])
     add(engine, ATTACKER, "解神掌控")
     add(engine, "1:2", "解神印记")
     add(engine, "1:3", "集中·全体")
-    assert engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 2) == ["1:2", "1:3"]
-    assert attack(engine, SKILL2) == [("1:2", 1), ("1:3", 1)]
+    assert engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 2) == ["1:2", "1:2"]
+    assert attack(engine, SKILL2) == [("1:2", 1), ("1:2", 2)]
 
 
 def test_jieshen_without_counterpart_still_gets_focus_merge():
@@ -301,33 +298,33 @@ def test_wide_attack_excludes_natural_targets_not_final_targets():
 
 
 def test_jieshen_guard_is_decided_once_on_the_pre_strike_candidate_set():
-    """G3 口径锁：早退 guard 按**出手前**候选集判一次、为真时整条走旧逐位路径（t9 判为「不是缺陷」）。
-
-    `helper=True` 时整条走旧逐位路径（与 HEAD 逐行相同）：第 1 位打带[解神印记]的 1:2（500 伤害
-    必死），第 2 位才把它排除、回到[集中·全体] ⇒ `["1:2","1:3"]`。目标在出手前一次选完（`strike`
-    在选目标之后），所以「第 1 位打死后 guard 再判一次」这种反事实在现结构里不可达——本测试锁的是
-    「**走不走旧逐位路径**」这一次选择（2026-11-08 第十四轮 R4 只改措辞，行为代码零变化）。
-    """
+    """2026-11-20 官方描述口径（集中⑧）：解神优先全目标位锁定 1:2 且无视 1:3 的[集中·全体]；
+    1:2（hp=100）在第 1 段阵亡后，第 2 段同样锁定已阵亡的 1:2 不转打 1:3。"""
     engine = make_engine([make_unit(1, 2, 1, hp=100), make_unit(1, 3, 2, hp=BIG)])
     add(engine, ATTACKER, "解神掌控")
     add(engine, "1:2", "解神印记")
     add(engine, "1:3", "集中·全体")
-    assert attack(engine, SKILL2) == [("1:2", 1), ("1:3", 1)]
+    assert attack(engine, SKILL2) == [("1:2", 1)]
 
 
 def test_wide_attack_keeps_old_exclude_when_targets_rewritten_before_strike():
-    """[灵力迷惑] 这类**出手前**改写目标后补选退回旧口径（exclude=最终目标）⇒ 逐位不变。
+    """2026-11-20 官方描述口径（灵力迷惑 Q1 + 广域打击）：
+    [灵力迷惑]「攻击时每位攻击目标都改为攻击自身」；广域打击仍按自然敌方目标去重，
+    且扩展出的额外目标位同样改为攻击自身（不会漏改去打敌方）。
+    - 2 位敌人 + count 2 + [广域打击·1]：自然敌方已占满 2 位，无第 3 名敌人 ⇒ 2 段全打自己；
+    - 3 位敌人 + count 2 + [广域打击·1]：补选出第 3 位同样被[灵力迷惑]改写 ⇒ 3 段全打自己。"""
+    engine2 = make_engine([make_unit(1, 2, 1, hp=BIG), make_unit(1, 3, 2, hp=BIG)])
+    add(engine2, ATTACKER, "灵力迷惑")
+    add_wide(engine2, 1)
+    assert attack(engine2, {"id": 904, "count": 2, "multiplier": 0.01}) == [
+        ("0:1", 1), ("0:1", 2)]
 
-    2 位敌人 + count 2 ⇒ 自然目标就是两位敌人；[灵力迷惑] 把两位目标都换成自己后，旧口径的
-    exclude 只有自己 ⇒ 补选仍会打到 1:2（第 3 段）。若改成「无条件按自然目标去重」，1:2/1:3 都被
-    排除 ⇒ 补选为空、只有 2 段，本测试变红。
-    """
-    engine = make_engine([make_unit(1, 2, 1, hp=BIG), make_unit(1, 3, 2, hp=BIG)])
-    add(engine, ATTACKER, "灵力迷惑")
-    add_wide(engine, 1)
-    # 倍率 1% 让攻击者自伤不至于死亡（灵力迷惑把前两位目标换成自己）
-    assert attack(engine, {"id": 904, "count": 2, "multiplier": 0.01}) == [
-        ("0:1", 1), ("0:1", 2), ("1:2", 1)]
+    engine3 = make_engine([make_unit(1, 2, 1, hp=BIG), make_unit(1, 3, 2, hp=BIG),
+                           make_unit(1, 4, 5, hp=BIG)])
+    add(engine3, ATTACKER, "灵力迷惑")
+    add_wide(engine3, 1)
+    assert attack(engine3, {"id": 904, "count": 2, "multiplier": 0.01}) == [
+        ("0:1", 1), ("0:1", 2), ("0:1", 3)]
 
 
 # ---- 2026-11-08 第十四轮 N1：[集中] 改写候选池与补选的 exclude 解耦 ----
@@ -400,51 +397,48 @@ def test_wide_attack_adjacent_slot_rewrites_to_holder_when_not_a_natural_target(
 # 2026-11-08 第十五轮 R6①（t6 的 R9）：7 个分支拆成 `parametrize`，任一分支回填自然目标时
 # 只红对应用例（此前挤在一个函数里、只报第一个）。`label` 只用于断言消息，`case_id` 是 pytest id。
 BRANCH_CASES = [
-    ("single-target", "单目标 count<=1",
-     {"id": 920, "count": 1, "multiplier": 1.0}, 1, False),
+    ("single-target", "单目标 count==1",
+     {"id": 920, "count": 1, "multiplier": 1.0}, 1, False, False),
     ("row-fronts", "各横排首位",
-     {"id": 921, "count": 3, "multiplier": 1.0, "target_rule": {"kind": "各横排首位"}}, 3, False),
+     {"id": 921, "count": 3, "multiplier": 1.0, "target_rule": {"kind": "各横排首位"}}, 3, False, True),
     ("column", "纵列",
-     {"id": 922, "count": 2, "multiplier": 1.0, "target_rule": {"kind": "纵列"}}, 2, False),
+     {"id": 922, "count": 2, "multiplier": 1.0, "target_rule": {"kind": "纵列"}}, 2, False, True),
     ("row", "横排",
-     {"id": 923, "count": 2, "multiplier": 1.0, "target_rule": {"kind": "横排"}}, 2, False),
+     {"id": 923, "count": 2, "multiplier": 1.0, "target_rule": {"kind": "横排"}}, 2, False, True),
     ("target-and-adjacent", "目标及相邻",
      {"id": 924, "count": 2, "multiplier": 1.0,
-      "target_rule": {"kind": "目标及相邻", "count": 2}}, 2, False),
+      "target_rule": {"kind": "目标及相邻", "count": 2}}, 2, False, True),
     ("target-and-last", "目标与敌阵最后",
      {"id": 925, "count": 2, "multiplier": 1.0,
-      "target_rule": {"kind": "目标与敌阵最后"}}, 2, False),
-    ("jieshen-early-return", "解神早退",
-     {"id": 926, "count": 2, "multiplier": 1.0}, 2, True),
+      "target_rule": {"kind": "目标与敌阵最后"}}, 2, False, True),
+    ("jieshen-locked", "解神全目标锁定",
+     {"id": 926, "count": 2, "multiplier": 1.0}, 2, True, True),
 ]
 
 
-@pytest.mark.parametrize("case_id, label, skill, count, jieshen", BRANCH_CASES,
+@pytest.mark.parametrize("case_id, label, skill, count, jieshen, fills_natural", BRANCH_CASES,
                          ids=[case[0] for case in BRANCH_CASES])
 def test_natural_out_is_empty_on_every_branch_that_does_not_rewrite(case_id, label, skill,
-                                                                   count, jieshen):
-    """R6①：`natural_out` 的参数契约——**只有通用两阶段分支**回填，其它路径必须为空。
-
-    单目标（`count <= 1`）、`各横排首位`、`纵列`/`横排`、`目标及相邻`、`目标与敌阵最后`、解神早退
-    （`BRANCH_CASES` 的 7 个用例，`纵列` 与 `横排` 分开摆）的自然目标 == 最终目标，不回填；`_execute`
-    因此退回「按最终目标处理」，与改动前逐位相同。一旦有人把 `natural_out.extend(...)` 挪到两阶段分支
-    之外，F1 的「补选按自然目标去重」就不再与这些路径等价（第十三轮的重放/回归读数会跟着变）。
-
-    2026-11-08 第十五轮 R9：拆成 `parametrize`，单分支破坏只红对应用例（`case_id` 即 pytest id）。
-    """
+                                                                   count, jieshen, fills_natural):
+    """R6① 升级契约（2026-11-20）：单目标（`count==1` 无 exclude）不回填 `natural_out`；
+    已接入两阶段改写并段的四个集合分支与解神全目标锁定分支均回填自然目标，供[广域打击]按自然目标去重。"""
 
     def board():
         return [make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
                 make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)]
 
     engine = make_engine(board())
-    add(engine, "1:2", "集中·全体")              # 有持有者：证明这些分支确实没走两阶段
+    add(engine, "1:2", "集中·全体")
     if jieshen:
         add(engine, ATTACKER, "解神掌控")
         add(engine, "1:3", "解神印记")
     natural = []
     final = engine.pick_targets(engine.units[ATTACKER], dict(skill), count, natural_out=natural)
-    assert natural == [], "%s：%s 分支不许回填 natural_out" % (case_id, label)
+    if fills_natural:
+        assert len(natural) == len(final) and len(set(natural)) == len(natural), (
+            "%s：%s 分支应回填互不相同的自然目标" % (case_id, label))
+    else:
+        assert natural == [], "%s：%s 分支不许回填 natural_out" % (case_id, label)
     assert final, "%s：%s 分支仍要选出目标" % (case_id, label)
 
 
@@ -589,25 +583,16 @@ def test_exclude_dedups_natural_targets_but_does_not_prune_horizontal_focus_pool
 
 
 def test_wide_attack_supplement_still_rewrites_when_jieshen_guard_is_in_the_cell():
-    """R6：**第 12 格**——解神早退 × N1 的连带面：主选走旧逐位路径，补选仍按两阶段改写。
-
-    站位同 board4；1:2(slot 0) 持[集中·全体] 且带[解神印记]，攻击者带[解神掌控]，[广域打击·2]。
-    主选调用 `exclude` 为空 ⇒ 早退 guard 为真 ⇒ 整条走旧逐位路径 ⇒ `[1:2,1:5]`（第 2 位排除 1:2
-    后取 1:5）。补选调用 `exclude=['1:2','1:5']` ⇒ guard 的候选集里没有带[解神印记]的单位 ⇒ 为假
-    ⇒ 走两阶段：自然目标 1:3、1:4 都被改写到持有者 ⇒ `[1:2,1:5,1:2,1:2]`。
-    旧口径（改写池按 `exclude` 过滤）是 `[1:2,1:5,1:3,1:4]`。
-
-    **因果按 t6 的 R8 写**：`_jieshen_early_return_would_fire` 在改前/改后的返回值**完全相同**
-    （这里两次调用都是 `True` / `False`），差异**不是**「guard 不再早退」，而是「改写候选池不再被
-    `exclude` 过滤」。**无真机样本、待试用**。
-    """
+    """2026-11-20 官方描述口径（集中⑧ + l2-focus-n1 4/4 真机）：
+    解神优先全目标位锁定且无视[集中]与[隐身]。敌阵 4 人中 1:2 带[解神印记]，攻击者带[解神掌控] +
+    [广域打击·2] ⇒ 主选 2 位与补选 2 位全部锁定到 1:2（4 段全落 1:2，其它目标 0 段）。"""
     engine = make_engine([make_unit(1, 2, 0, hp=BIG), make_unit(1, 3, 1, hp=BIG),
                           make_unit(1, 4, 2, hp=BIG), make_unit(1, 5, 3, hp=BIG)])
     add(engine, "1:2", "集中·全体")
     add(engine, "1:2", "解神印记")
     add(engine, ATTACKER, "解神掌控")
     add_wide(engine, 2)
-    assert attack(engine, SKILL2) == [("1:2", 1), ("1:5", 1), ("1:2", 2), ("1:2", 3)]
+    assert attack(engine, SKILL2) == [("1:2", 1), ("1:2", 2), ("1:2", 3), ("1:2", 4)]
     assert engine.current_target_count == 4
 
 

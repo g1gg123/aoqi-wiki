@@ -1203,53 +1203,94 @@ class Engine(object):
         return pick_with_status(u.slot, enemies, focus, hidden,
                                 allow_hidden_fallback=allow_hidden_fallback)
 
-    def _jieshen_early_return_would_fire(self, u, exclude=()):
-        """[解神掌控]/[解神印记] 的早退（`pick_target` 里先于 [集中] 的两段）这次出手会不会真的触发。
+    def _jieshen_priority_targets(self, u):
+        """敌阵中与当前出手者形成[解神掌控]/[解神印记]锁定的存活可攻击单位列表（不受 exclude/隐身过滤）。
 
-        早退只看「本次候选集里有没有对应状态的敌方单位」，候选集随目标位推进只会缩小；所以按外层
-        `exclude` 算一次就够——为真时任何一位都可能早退（走旧逐位路径保语义），为假时一位都不会
-        早退（照常走两阶段，拿得到 [集中] 修正）。[隐身] 不在候选过滤里（早退先于 `hidden` 生成，
-        `tests/sim/test_pick_target_jieshen.py` 的 T6 锁着这个顺序）。
+        官方词条原文：「优先攻击敌阵带有[解神印记]/[解神掌控]的精灵（无视[集中]与[隐身]的效果）」。
+        2026-11-18 真机 `l2-focus-n1` 4/4 同形：多目标与[广域打击]补选全部落到解神目标，[集中]持有者 0 段。
         """
-        if not (self.statuses.has(u.uid, "解神掌控") or self.statuses.has(u.uid, "解神印记")):
-            return False
+        has_ctrl = self.statuses.has(u.uid, "解神掌控")
+        has_mark = self.statuses.has(u.uid, "解神印记")
+        if not (has_ctrl or has_mark):
+            return []
+        result = []
+        seen = set()
+        for enemy in self.units.values():
+            if enemy.team == u.team or not enemy.alive or not self._attackable(enemy):
+                continue
+            matched = ((has_ctrl and self.statuses.has(enemy.uid, "解神印记")) or
+                       (has_mark and self.statuses.has(enemy.uid, "解神掌控")))
+            if matched and enemy.uid not in seen:
+                seen.add(enemy.uid)
+                result.append((enemy.uid, enemy.slot))
+        return result
+
+    def _jieshen_early_return_would_fire(self, u, exclude=()):
+        """兼容辅助：敌阵是否存在可触发[解神掌控]/[解神印记]优先锁定的存活可攻击单位。"""
         excluded = set(exclude or ())
+        return any(uid not in excluded for uid, _slot in self._jieshen_priority_targets(u))
+
+    def _effective_target_rule(self, u, skill):
+        """本次出手生效的选目标规则（考虑 [末位追击] 状态覆盖）。"""
+        if self.statuses.get(u.uid, ROW_LAST_STATUS) is not None:
+            return {"kind": "横排最后"}
+        rule = skill.get("target_rule")
+        return rule if isinstance(rule, dict) else None
+
+    def _has_priority_rule_match(self, u, rule, excluded, allow_hidden_fallback):
+        """检查剩余可攻击敌方中是否还有命中优先筛选规则（优先状态/优先隐身/优先克制/可行动优先）的单位。"""
+        kind = rule.get("kind")
         enemies = [enemy for enemy in self.units.values()
                    if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
                    and self._attackable(enemy)]
-        if self.statuses.has(u.uid, "解神掌控") and any(
-                self.statuses.has(enemy.uid, "解神印记") for enemy in enemies):
-            return True
-        if self.statuses.has(u.uid, "解神印记") and any(
-                self.statuses.has(enemy.uid, "解神掌控") for enemy in enemies):
-            return True
+        if not enemies:
+            return False
+        if kind == "优先隐身":
+            return any(self.statuses.has(enemy.uid, "隐身") for enemy in enemies)
+        visible_enemies = [enemy for enemy in enemies if not self.statuses.has(enemy.uid, "隐身")]
+        pool = visible_enemies or (enemies if allow_hidden_fallback else [])
+        if not pool:
+            return False
+        if kind == "优先状态":
+            status_name = rule.get("status")
+            return bool(status_name) and any(self.statuses.has(enemy.uid, status_name) for enemy in pool)
+        if kind == "优先克制":
+            return any(self.restraint_coef(u, enemy, report=False) > 1 for enemy in pool)
+        if kind == "可行动优先":
+            return any(
+                not any(is_no_action_status(self.statuses.get(enemy.uid, name))
+                        for name in self.statuses.names(enemy.uid))
+                for enemy in pool)
         return False
 
-    def _natural_targets(self, u, skill, count, exclude, allow_hidden_fallback, report=True):
-        """多目标技能的**自然目标**（[集中] 改写前）：首位按现行规则解出，第 2..N 位按规则项
-        `multi_target_tail` 选（2026-11-14 第二十三轮）。
+    def _natural_targets(self, u, skill, count, exclude, allow_hidden_fallback, report=True, as_tail=False):
+        """多目标技能的**自然目标**（[集中] 改写前）：
 
-        **首位（对位）**：仍是 `pick_target(..., ignore_focus=True)` 的结果——默认单体规则
-        `rules/target.pick_single`，技能自带 `target_rule`（`生命值最少`/`战力最高`/…）时是那条规则解。
-        这是**主人口径**（2026-11-14），不是机制定案：离线复核里 `pick_single` 在 220 条多目标记录上
-        首位命中 217/220（98.6%，排除异灵后 218/220），只说明「与现行实现一致」，不说明「官方机制如此」。
-
-        **第 2..N 位**：`multi_target_tail="random"`（默认）时在「剩余可攻击候选」里等概率、无放回随机抽
-        （`rules/target.pick_rest_random`，候选 = 全部可攻击存活敌方 − 已选位，异灵由调用方的
-        `self._attackable` 过滤）；`"sequential"` 时退回旧逐位补选（同规则继续选下一位，与 HEAD 逐位相同）。
-        **第 2..N 位一律不可判**：语料没有「同几何重复 ≥6 次」样本，既证明不了等概率、也证明不了任何
-        确定性规则 ⇒ 这里只是按主人口径建模，不写成「已由战报定案」。
-
-        随机源只用 `self.judge.rng`（与暴击/格挡/闪避同一个 `random.Random`，不新开实例）；代价是
-        **多目标技能会挪动之后暴击/格挡/闪避的随机序列**，这是本轮接受的预期代价（门禁/重放
-        `auto_targeting=False`、显式传 `targets`，根本不进这里 ⇒ 门禁零差异）。
+        * **无规则通用多目标**：首位按 `pick_target(..., ignore_focus=True)`（即对位 `pick_single`），
+          第 2..N 位按规则项 `multi_target_tail` 选（默认 `random` 在剩余可攻击候选里等概率无放回随机，
+          `sequential` 顺序补选）。当 `as_tail=True`（`[广域打击]` 扩展尾部）且 `multi_target_tail=="random"`
+          时，无规则及范围类技能的新增目标位直接作为总目标的尾部从剩余可攻击候选中等概率无放回抽取（2026-11-20 官方口径）。
+        * **排序类规则**（`生命值最少`/`战力最高`/`战力最低`/`敌阵最后`/`横排最后`/`身后相邻`）：
+          全 N 位逐位按规则排序选出（符合 206856 真机 D7 9/9 命中当前生命最低前 3 位实证）。
+        * **优先筛选类规则**（`优先状态`/`优先隐身`/`优先克制`/`可行动优先`）：
+          先尽量按规则选满符合优先条件的单位，剩余空位再按 `multi_target_tail` 从其余可攻击候选中补齐
+          （统一 count=1 与 count>=2 口径，之后由上游统一经 `_apply_focus_to_natural` 改写）。
         """
-        # `count <= 1` 的调用在本文件里**已被上游 `pick_targets` 的 `count <= 1` 门分流到旧逐位路径**，
-        # 下面两个早退只为把本函数写成独立的纯编排：`count <= 0` 与 HEAD 的 `range(0)` 空循环等价（返回 []），
-        # `count == 1` 与 HEAD 的单次循环等价。
         if count <= 0:
             return []
         excluded = tuple(exclude or ())
+        rule = self._effective_target_rule(u, skill)
+        rule_kind = rule.get("kind") if rule else None
+        tail_mode = self.rules.get("multi_target_tail", "random")
+        range_kinds = ("各横排首位", "纵列", "横排", "目标及相邻", "目标与敌阵最后")
+        # [广域打击] 扩展无规则通用多目标及范围类技能的额外位：在 random 口径下直接作为总目标的随机尾部抽取
+        if as_tail and (rule_kind is None or rule_kind in range_kinds) and tail_mode != "sequential":
+            enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
+                       if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
+            hidden = {uid for uid, _slot in enemies if self.statuses.has(uid, "隐身")}
+            return pick_rest_random(enemies, hidden, self.judge.rng, count,
+                                    exclude=excluded,
+                                    allow_hidden_fallback=allow_hidden_fallback)
         first = self.pick_target(u, skill, report=report, exclude=excluded,
                                  allow_hidden_fallback=allow_hidden_fallback,
                                  ignore_focus=True)
@@ -1257,9 +1298,11 @@ class Engine(object):
             return []
         if count <= 1:
             return [first]
-        if self.rules.get("multi_target_tail", "random") == "sequential":
+        ordered_kinds = ("生命值最少", "战力最高", "战力最低", "敌阵最后", "横排最后", "身后相邻")
+        priority_kinds = ("优先状态", "优先隐身", "优先克制", "可行动优先")
+        if tail_mode == "sequential" or rule_kind in ordered_kinds:
             natural = [first]
-            for index in range(1, count):
+            for _index in range(1, count):
                 target = self.pick_target(u, skill, report=False,
                                           exclude=excluded + tuple(natural),
                                           allow_hidden_fallback=allow_hidden_fallback,
@@ -1268,14 +1311,28 @@ class Engine(object):
                     break
                 natural.append(target)
             return natural
+        natural = [first]
+        if rule_kind in priority_kinds:
+            while len(natural) < count and self._has_priority_rule_match(
+                    u, rule, set(excluded) | set(natural), allow_hidden_fallback):
+                target = self.pick_target(u, skill, report=False,
+                                          exclude=excluded + tuple(natural),
+                                          allow_hidden_fallback=allow_hidden_fallback,
+                                          ignore_focus=True)
+                if target is None:
+                    break
+                natural.append(target)
+        remaining = count - len(natural)
+        if remaining <= 0:
+            return natural
         enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
                    if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
         # [隐身] 池与多目标分支同源（全部可攻击存活敌方）：开选前还有可见单位时后续位不许退回选隐身
         hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
-        rest = pick_rest_random(enemies, hidden, self.judge.rng, count - 1,
-                                exclude=excluded + (first,),
+        rest = pick_rest_random(enemies, hidden, self.judge.rng, remaining,
+                                exclude=excluded + tuple(natural),
                                 allow_hidden_fallback=allow_hidden_fallback)
-        return [first] + rest
+        return natural + rest
 
     def _apply_focus_to_natural(self, u, natural, allow_hidden_fallback):
         """对一组已定下来的自然目标逐位套用 [集中] 改写与并段（无集中持有者时原样返回）。
@@ -1299,7 +1356,7 @@ class Engine(object):
                             allow_hidden_fallback=allow_hidden_fallback)
                 for base in natural]
 
-    def pick_targets(self, u, skill, count, report=True, exclude=(), natural_out=None):
+    def pick_targets(self, u, skill, count, report=True, exclude=(), natural_out=None, as_tail=False):
         """按单体技能原有选目标规则逐个补选不同的存活敌方。
 
         多目标技能**开选前**算一次「敌阵是否全员隐身」，并把它作为后续每个目标位的
@@ -1307,38 +1364,60 @@ class Engine(object):
         只要开选前还有可见单位，后续目标位在可见单位被排除后就返回 None（少打一位），
         不再退回去打[隐身]单位；开选前全员隐身（r7-b4-solo 那两条）仍走旧口径。
 
-        `natural_out`：可选列表。通用两阶段分支拼完**自然目标（[集中] 改写前）**后 extend 进去，
-        供 [广域打击] 的补选按自然目标去重（2026-11-07 第十三轮 F1）。其它分支（单目标、解神早退、
-        四个自带集合分支）自然目标就是最终目标，不回填，调用方按最终目标处理即与改动前逐位相同。
+        `natural_out`：可选列表。两阶段改写分支（通用多目标、解神全目标锁定、以及已接入两阶段
+        改写的范围集合分支）拼完**自然目标（[集中] 改写前）**后 extend 进去，供 [广域打击] 的补选
+        按自然目标去重（2026-11-07 第十三轮 F1）。单目标（`count == 1` 且无 `exclude`）不回填。
 
-        `exclude` 的两种用途是**分开**的（2026-11-08 第十四轮 N1）：它只用于**自然目标挑选去重**
-        （两阶段的第一阶段、以及单目标/自带集合分支），**不参与**构造 [集中] 改写候选池（第二阶段的
-        `enemies`）——[广域打击] 补选时 `exclude` 是主选的自然目标，持有者常在其中，若把它从改写池
-        剔掉，补选就会逃出 [集中]。主调用（`exclude` 为空）两个集合逐位相同 ⇒ 与改动前一致。
+        `exclude` 的两种用途是**分开**的（2026-11-08 第十四轮 N1）：它只用于**自然目标挑选去重**，
+        **不参与**构造 [集中] 改写候选池（第二阶段的 `enemies`）与解神锁定池。
 
-        **补选只有 ≥2 位时才进两阶段**（2026-11-08 第十五轮 R7，与 `L2-广域打击` §4 Q3 一致）：
-        [广域打击] 的补选也走这里，但传的是补选位数 `extra_count`；`extra_count == 1` 命中下面的
-        `count <= 1` 旧逐位路径（`exclude` 里含持有者时那一位仍会避开持有者），N1 的候选池解耦
-        在这一格**不生效**。这是与 HEAD 同形的既有口径（不是回归、语料 0 命中），只登记、不补锁。
+        `as_tail=True`：供 `[广域打击]` 补选扩展总目标数使用——按官方原文「群体攻击时，攻击目标数量
+        增加 ARG」，跳过固定范围子分支的重复框选，对无规则通用多目标直接按 `multi_target_tail` 从
+        剩余可攻击候选中抽取新增尾部，并统一经 [集中] / 解神锁定改写（2026-11-20 官方口径）。
         """
-        # **多目标时第 2..N 位按规则项 `multi_target_tail` 选**（2026-11-14 第二十三轮，主人口径）：
-        # 默认 `random` 在位阶 ≥2 且**无技能自带规则**的通用分支用「剩余可攻击候选里等概率、无放回随机抽」；
-        # `sequential` 退回旧逐位补选（与 HEAD 逐位相同，一键回退）。
-        #
-        # 下面这些分支**保持原集合逻辑、不做随机补选**（本轮明确不改，理由逐条）：
-        #   * `各横排首位`：集合由规则定义（每横排各取最靠前的一位），随机换人会破坏「横排首位」本身；
-        #   * `纵列`/`横排`：范围由规则定义（同一纵列/横排的前 count 位），集合换了就不叫「1纵列/1横排」；
-        #   * `目标及相邻`：范围由规则定义（只从目标上下左右相邻格取），相邻格之外的单位不许进来；
-        #   * `目标与敌阵最后`：第二位由规则定义（敌阵最后 1 位），不是自由位；
-        #   * `[广域打击]` 补选：补选的排除集按自然目标去重（F1 口径）已定，补选位仍走本函数的通用分支
-        #     （`extra_count >= 2` 时：首位=自然目标的规则解、其余位随机；`extra_count == 1` 仍走旧路径）；
-        #   * `repeat`：每轮各自重算，不缓存上一轮的目标（`_execute` 的 rounds 循环每轮再调一次本函数）。
-        # 这些分支保留的原逐位路径由 `sequential` 与既有测试锁对照，见实现说明 §「保持原集合逻辑的分支」。
-        rule = skill.get("target_rule") or {}
+        if count <= 0:
+            return []
         allow_hidden_fallback = all(
             self.statuses.has(enemy.uid, "隐身") for enemy in self.units.values()
             if enemy.team != u.team and enemy.alive and self._attackable(enemy))
-        if rule.get("kind") == "各横排首位":
+        # 2026-11-20 官方描述口径（集中⑧ + l2-focus-n1 4/4 真机）：
+        # [解神掌控]/[解神印记]「优先攻击敌阵带有对应状态的精灵（无视[集中]与[隐身]的效果）」：
+        # 敌阵存在对应解神目标时，全目标位（含主选与[广域打击]补选）均锁定到解神目标，不再回落[集中]；
+        # 非解神隐身敌方不计入自然目标配额（全隐时隐身失效照常计入）；多只解神目标时先依次覆盖各解神目标，
+        # 超出部分锁定主解神目标。
+        jieshen = self._jieshen_priority_targets(u)
+        if jieshen:
+            excluded = set(exclude or ())
+            jieshen_uids = {uid for uid, _slot in jieshen}
+            avail_natural = sorted(
+                [(enemy.uid, enemy.slot) for enemy in self.units.values()
+                 if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
+                 and self._attackable(enemy)
+                 and (enemy.uid in jieshen_uids or allow_hidden_fallback
+                      or not self.statuses.has(enemy.uid, "隐身"))],
+                key=lambda e: (e[1], e[0]),
+            )
+            n = min(count, len(avail_natural))
+            if n <= 0:
+                return []
+            prioritized = [uid for uid, _slot in avail_natural if uid in jieshen_uids]
+            others = [uid for uid, _slot in avail_natural if uid not in jieshen_uids]
+            natural = (prioritized + others)[:n]
+            if natural_out is not None and (count > 1 or exclude):
+                natural_out.extend(natural)
+            locked = pick_single(u.slot, jieshen)
+            remaining_jieshen = [item for item in jieshen if item[0] not in excluded]
+            result = []
+            while remaining_jieshen and len(result) < n:
+                picked_uid = pick_single(u.slot, remaining_jieshen)
+                result.append(picked_uid)
+                remaining_jieshen = [item for item in remaining_jieshen if item[0] != picked_uid]
+            while len(result) < n:
+                result.append(locked)
+            return result
+
+        rule = self._effective_target_rule(u, skill) or {}
+        if not as_tail and rule.get("kind") == "各横排首位":
             # 2026-11-18/19 真机实证（206686 2/2 独吃 3 段）：与纵列/横排一致，先算自然各横排首位，
             # 再对每个自然目标逐位套用 apply_focus 改写并段。
             excluded = set(exclude or ())
@@ -1357,8 +1436,10 @@ class Engine(object):
                 excluded.add(front[0])
                 if len(natural) >= count:
                     break
+            if natural_out is not None:
+                natural_out.extend(natural)
             return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
-        if rule.get("kind") in ("纵列", "横排"):
+        if not as_tail and rule.get("kind") in ("纵列", "横排"):
             # 2026-11-11 第二十轮（依据第十八轮 J6-row=A 与第二十轮 28条定位桶 A 尼莫妮vs女帝 #20 实测）：
             # 横排与纵列同样接入两阶段「自然目标 + apply_focus 逐位改写与并段」。
             first = self.pick_target(u, skill, report=report, exclude=exclude,
@@ -1377,8 +1458,10 @@ class Engine(object):
                                  and (allow_hidden_fallback or not self.statuses.has(enemy.uid, "隐身"))),
                                 key=lambda enemy: (enemy.slot, enemy.uid))
             natural = [enemy.uid for enemy in candidates[:count]]
+            if natural_out is not None:
+                natural_out.extend(natural)
             return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
-        if rule.get("kind") == "目标及相邻":
+        if not as_tail and rule.get("kind") == "目标及相邻":
             # 「攻击目标及目标相邻的2位精灵，合计造成900%攻击伤害」（潘多拉 7618）：
             # 2026-11-18/19 真机实证（207618 4/4 独吃 3 段）：两阶段——先用 ignore_focus=True 选自然默认目标
             # 与其上下左右可见相邻自然目标（最多 limit 位），再对每个自然目标逐位套用 apply_focus 改写并段。
@@ -1397,14 +1480,16 @@ class Engine(object):
             pool = sorted((enemy for enemy in self.units.values()
                            if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
                            and enemy.uid != default and enemy.slot in near and self._attackable(enemy)
-                           and not self.statuses.has(enemy.uid, "隐身")),
+                           and (allow_hidden_fallback or not self.statuses.has(enemy.uid, "隐身"))),
                           key=lambda enemy: (enemy.slot, enemy.uid))
             limit = int(rule.get("count", 2))
             if len(pool) > limit:
                 pool = sorted(self.judge.rng.sample(pool, limit), key=lambda enemy: (enemy.slot, enemy.uid))
             natural = [default] + [enemy.uid for enemy in pool]
+            if natural_out is not None:
+                natural_out.extend(natural)
             return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
-        if rule.get("kind") == "目标与敌阵最后":
+        if not as_tail and rule.get("kind") == "目标与敌阵最后":
             # 「攻击目标与敌阵最后1位精灵」（诺雅通灵形态 7448/7472）：
             # 2026-11-18 真机实证（3/3 改写并段）：两阶段——先用 ignore_focus=True 选自然默认目标与敌阵最后 1 位
             # （两者同一位时不重复），再对每个自然目标逐位套用 apply_focus 改写并段。
@@ -1426,30 +1511,15 @@ class Engine(object):
                 last = min(pool, key=lambda enemy: (-enemy[1], enemy[0]))[0]
                 if last != default:
                     natural.append(last)
+            if natural_out is not None:
+                natural_out.extend(natural)
             return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
-        # 通用分支（2026-11-07 第十二轮，候选 A）：真机是「逐位改写 + 并段」——每个目标位各自按
-        # [集中] 的 scope 决定是否改写到持有者，多个目标位落到同一单位就每占一位打 1 段（第十一轮已定：
-        # r9-zx 同列 2 位→7061 2 段、t12 语料 #111 3 位→3 段、qiji2 #33 6 位→6 段、16 条「部分并」0 矛盾）。
-        # 旧代码把已选单位放进 exclude，从第 2 位起 focus 里已经没有持有者 ⇒ 只并 1 段。
-        # 现在分两阶段：先按现有规则算 count 个**自然目标**（互不相同，规则/隐身口径不变），
-        # 再对每个自然目标各套一次 [集中] 改写（允许重复），多段交给 _execute 的 segment_counts
-        # （[灵力迷惑] 已是「同一单位占多个目标位」的先例）。
-        # 其它非通用分支：`各横排首位`/`目标及相邻`/`目标与敌阵最后` 与单目标（count<=1）
-        # 仍走原来的逐位 exclude 路径（纵列与横排已在第二十轮依据 J6-row 与尼莫妮vs女帝 #20 实测接入两阶段并段）。
-        # 解神掌控/解神印记的早退分支（pick_target 里先于 [集中] 的两段）语义保持：**早退真的会触发**时
-        # 整条走旧路径，不套 [集中] 改写（与改动前逐位相同）；只是带着状态、敌阵却没有对应状态的单位时
-        # 早退根本不会触发，这时照常走两阶段（否则这些攻击者永远拿不到 [集中] 修正——t5 的 F3）。
-        if count <= 0 or (count == 1 and not exclude) or self._jieshen_early_return_would_fire(u, exclude):
-            picked = []
-            for index in range(count):
-                target = self.pick_target(u, skill, report=report and index == 0,
-                                          exclude=tuple(exclude) + tuple(picked),
-                                          allow_hidden_fallback=allow_hidden_fallback)
-                if target is None:
-                    break
-                picked.append(target)
-            return picked
-        natural = self._natural_targets(u, skill, count, exclude, allow_hidden_fallback, report=report)
+        if count == 1 and not exclude and not as_tail:
+            target = self.pick_target(u, skill, report=report, exclude=(),
+                                      allow_hidden_fallback=allow_hidden_fallback)
+            return [target] if target is not None else []
+        natural = self._natural_targets(u, skill, count, exclude, allow_hidden_fallback,
+                                        report=report, as_tail=as_tail)
         if natural_out is not None:              # 供 [广域打击] 补选按自然目标去重（第十三轮 F1）
             natural_out.extend(natural)
         return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
@@ -1782,13 +1852,21 @@ class Engine(object):
             if wide is not None:
                 extra_count = wide.params.get("value", 0)
                 if isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0:
-                    # 2026-11-07 第十三轮 F1：补选按**自然目标（[集中] 改写前）**去重。r9-zx 同列组窗口内
-                    # 2 个自然目标并到同一持有者后，用最终目标做 exclude 会让排除集从 2 变 1 ⇒ 多补选 1 位
-                    # （引擎 3 个目标位 vs 真机 2 位 / 2 段）。自然目标与最终目标不同（[灵力迷惑] 等出手前
-                    # 改写）时退回旧口径，逐位不变。
-                    exclude = natural_targets if targets == selected else targets
-                    targets.extend(self.pick_targets(u, skill, extra_count, report=False, exclude=exclude))
-                self.remove_status(u.uid, WIDE_ATTACK_STATUS, "广域打击")
+                    # 2026-11-20 官方描述口径（广域打击 Q1/Q2 + 灵力迷惑 Q1）：
+                    # 1. 按自然敌方目标集（natural_targets）去重，确保含[集中]并段或[灵力迷惑]自标时
+                    #    总目标位数不超过敌阵存活可攻击人数，也不会因 exclude 变成己方 uid 重复选人；
+                    # 2. 传 as_tail=True 按官方「群体攻击时，攻击目标数量增加 ARG」扩展总目标尾部；
+                    # 3. 攻击者持有[灵力迷惑]时，扩展出的额外目标位同样逐位改为攻击自身。
+                    extra_targets = self.pick_targets(
+                        u, skill, extra_count, report=False, exclude=natural_targets, as_tail=True)
+                    if extra_targets and applied is None and self.statuses.has(u.uid, "灵力迷惑"):
+                        extra_targets = [u.uid] * len(extra_targets)
+                    targets.extend(extra_targets)
+                # 广域打击 Q1 官方口径：ARG 是增加的目标数量，不扣减 ARG；
+                # 持续时长由状态自身 duration（如「持续1次出手」「持续2次出手」）交由出手末 _tick 到期清除，
+                # 仅对无 duration 的旧兼容状态保持一次性触发后立即移除。
+                if wide.duration is None:
+                    self.remove_status(u.uid, WIDE_ATTACK_STATUS, "广域打击")
                 self.current_targets = list(targets)
                 if target_count is None:
                     self.current_target_count = len(targets)
@@ -1839,8 +1917,13 @@ class Engine(object):
         rounds = [list(targets)]
         if repeat > 1 and applied is None and not skill.get("no_attack"):
             for _ in range(repeat - 1):
-                rounds.append(self.pick_targets(u, skill, skill.get("count", 1), report=False)
-                              if auto_targeting else list(targets))
+                if auto_targeting:
+                    round_targets = self.pick_targets(u, skill, skill.get("count", 1), report=False)
+                    if round_targets and self.statuses.has(u.uid, "灵力迷惑"):
+                        round_targets = [u.uid] * len(round_targets)
+                    rounds.append(round_targets)
+                else:
+                    rounds.append(list(targets))
             merged = list(targets)
             for extra_round in rounds[1:]:
                 merged.extend(uid for uid in extra_round if uid not in merged)

@@ -203,7 +203,9 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
                                 allow_hidden_fallback=allow_hidden_fallback)
     if kind == "优先状态":
         # 2026-11-18 真机实证（7257 2/2）：窗口内 [集中] 改写优先于优先状态；窗口外走规则。
-        candidates = [enemy for enemy in enemies if enemy[0] in marked]
+        # 2026-11-20 官方 [隐身] 词条口径：非全员隐身时先排除隐身单位，不越过隐身打标记目标。
+        visible_pool = _visible_or_all(enemies, hidden, allow_hidden_fallback)
+        candidates = [enemy for enemy in visible_pool if enemy[0] in marked]
         if candidates:
             chosen = pick_single(attacker_slot, candidates)
             return apply_focus(attacker_slot, enemies, focus, hidden, chosen,
@@ -245,8 +247,19 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
         return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=base,
                                 allow_hidden_fallback=allow_hidden_fallback)
     if kind == "横排最后":
-        candidates = [enemy for enemy in enemies if row_of(enemy[1]) == row_of(base_slot)]
-        return min(candidates, key=lambda e: (-depth_of(e[1]), e[0]))[0]
+        # 2026-11-20 官方描述口径统一（集中⑤ 末位追击与横排最后）：
+        # 先无视 [集中] 按自然默认目标确定横排、在可见候选中取纵深最大（同纵深 uid 最小）的 1 位，
+        # 再对该自然目标套用 apply_focus 改写，确保 count=1 与 count>=2 优先级完全一致（集中改写优先）。
+        natural = pick_with_status(attacker_slot, enemies, {}, hidden,
+                                   allow_hidden_fallback=allow_hidden_fallback)
+        if natural is None:
+            return None
+        natural_slot = next(slot for uid, slot in enemies if uid == natural)
+        row_enemies = [enemy for enemy in enemies if row_of(enemy[1]) == row_of(natural_slot)]
+        candidates = _visible_or_all(row_enemies, hidden, allow_hidden_fallback)
+        chosen = min(candidates, key=lambda e: (-depth_of(e[1]), e[0]))[0] if candidates else natural
+        return apply_focus(attacker_slot, enemies, focus, hidden, chosen,
+                           allow_hidden_fallback=allow_hidden_fallback)
     if kind == "身后相邻":
         depth = depth_of(base_slot) + 1
         candidates = [enemy for enemy in enemies
@@ -316,7 +329,9 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
         return base
     if kind == "优先克制":
         # 2026-11-19 真机实证（7390 3/3 窗口内 + 4/4 窗口外）：窗口内 [集中] 改写赢，窗口外优先打克制。
-        candidates = [enemy for enemy in enemies if enemy[0] in restrained]
+        # 2026-11-20 官方 [隐身] 词条口径：非全员隐身时先排除隐身单位，不越过隐身打克制目标。
+        visible_pool = _visible_or_all(enemies, hidden, allow_hidden_fallback)
+        candidates = [enemy for enemy in visible_pool if enemy[0] in restrained]
         if candidates:
             chosen = pick_single(attacker_slot, candidates)
             return apply_focus(attacker_slot, enemies, focus, hidden, chosen,
