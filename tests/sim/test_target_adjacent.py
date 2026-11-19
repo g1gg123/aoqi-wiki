@@ -22,18 +22,17 @@ def _skill():
     return skill
 
 
-def _engine(enemy_labels, seed=0):
-    """攻方 1 只放 4 号格（slot 4）；守方按界面格子号上阵，uid 为「1:<格子号>」。"""
-    units = [make_unit(0, 1, 4, hp=10 ** 6)] + [
+def _engine(enemy_labels, attacker_slot=4, seed=0):
+    """攻方 1 只默认放 4 号格（slot 4）；守方按界面格子号上阵，uid 为「1:<格子号>」。"""
+    units = [make_unit(0, 1, attacker_slot, hp=10 ** 6)] + [
         make_unit(1, label, label - 1, hp=10 ** 7) for label in enemy_labels]
     engine = Engine(make_input(units, seed=seed), {})
     engine.begin()
     return engine
 
 
-def _pick(engine, focus_label):
-    """用[集中·全体]把默认目标固定在 focus_label 号位，返回选出的目标。"""
-    engine.add_status("1:%d" % focus_label, Status("集中·全体", "测试", tags=("正面",)), "测试")
+def _pick_natural(engine):
+    """无 [集中] 干扰，直接按攻方站位自然选出默认目标及其相邻目标。"""
     skill = _skill()
     return engine.pick_targets(engine.units["0:1"], skill, skill["count"])
 
@@ -48,20 +47,20 @@ def test_parse_skeleton():
 
 
 def test_case1_lonely_target_alone():
-    """打 3 号位，相邻的 2、6 号都空：只打 1 位。"""
-    assert _pick(_engine([4, 5, 8, 3]), 3) == ["1:3"]
+    """打 3 号位（row=2），相邻的 2、6 号都空：只打 1 位。"""
+    assert _pick_natural(_engine([4, 5, 8, 3], attacker_slot=2)) == ["1:3"]
 
 
 def test_case2_center_with_two_neighbours():
-    """打 5 号位，相邻在场的是 4、8：三位。"""
-    assert sorted(_pick(_engine([4, 5, 8, 3]), 5)) == ["1:4", "1:5", "1:8"]
+    """打 5 号位（row=1），相邻在场的是 4、8：三位。"""
+    assert sorted(_pick_natural(_engine([4, 5, 8, 3], attacker_slot=1))) == ["1:4", "1:5", "1:8"]
 
 
 def test_case3_center_with_three_neighbours_picks_two_at_random():
-    """打 5 号位，4、6、8 都在：随机两位陪 5 号；换种子能选到不同组合。"""
+    """打 5 号位（row=1），4、6、8 都在：随机两位陪 5 号；换种子能选到不同组合。"""
     seen = set()
     for seed in range(12):
-        picked = _pick(_engine([4, 5, 8, 6], seed=seed), 5)
+        picked = _pick_natural(_engine([4, 5, 8, 6], attacker_slot=1, seed=seed))
         assert picked[0] == "1:5" and len(picked) == 3
         assert set(picked[1:]) <= {"1:4", "1:6", "1:8"}
         seen.add(tuple(sorted(picked[1:])))
@@ -69,30 +68,37 @@ def test_case3_center_with_three_neighbours_picks_two_at_random():
 
 
 def test_case4_two_adjacent_front_units():
-    """打 2 号位或 3 号位，两人相邻：都是这两位。"""
-    assert sorted(_pick(_engine([4, 8, 2, 3]), 2)) == ["1:2", "1:3"]
-    assert sorted(_pick(_engine([4, 8, 2, 3]), 3)) == ["1:2", "1:3"]
+    """打 2 号位（row=1）或 3 号位（row=2），两人相邻：都是这两位。"""
+    assert sorted(_pick_natural(_engine([4, 8, 2, 3], attacker_slot=1))) == ["1:2", "1:3"]
+    assert sorted(_pick_natural(_engine([4, 8, 2, 3], attacker_slot=2))) == ["1:2", "1:3"]
 
 
 def test_not_adjacent_across_columns_diagonally():
-    """斜对角不算相邻：打 5 号位时 1、3、7、9 号不会被选中。"""
-    assert _pick(_engine([1, 3, 5, 7, 9]), 5) == ["1:5"]
+    """斜对角不算相邻：打 5 号位（row=1）时 1、3、7、9 号不会被选中。"""
+    assert _pick_natural(_engine([1, 3, 5, 7, 9], attacker_slot=1)) == ["1:5"]
 
 
 def test_hidden_neighbour_skipped():
     """相邻精灵带[隐身]时跳过（用户 2026-10-28 确认）：打 5 号位，4 号隐身，只剩 8 号陪。"""
-    engine = _engine([4, 5, 8, 3])
+    engine = _engine([4, 5, 8, 3], attacker_slot=1)
     engine.add_status("1:4", Status("隐身", "测试", tags=("正面",)), "测试")
-    assert sorted(_pick(engine, 5)) == ["1:5", "1:8"]
+    assert sorted(_pick_natural(engine)) == ["1:5", "1:8"]
 
 
 def test_total_split_by_actual_hits():
     """900% 按实际受击人数平分：1 位吃满，2 位各 450%。"""
-    for labels, focus, expected in (([4, 5, 8, 3], 3, 9.0), ([4, 8, 2, 3], 2, 4.5)):
-        engine = _engine(labels)
-        targets = _pick(engine, focus)
+    for labels, attacker_slot, expected in (([4, 5, 8, 3], 2, 9.0), ([4, 8, 2, 3], 1, 4.5)):
+        engine = _engine(labels, attacker_slot=attacker_slot)
+        targets = _pick_natural(engine)
         engine.execute(engine.units["0:1"], "ultimate", _skill(), targets=targets,
                        judgments=[{"critical": False, "block": False} for _target in targets])
         hits = [item for item in engine.log if item["type"] == "伤害"]
         assert len(hits) == len(targets)
         assert {item["components"]["multiplier"] for item in hits} == {expected}
+
+
+def test_focus_merges_all_natural_adjacent_targets():
+    """2026-11-18/19 真机 4/4 实证（207618）：[集中·全体] 下自然 3 位全部逐位改写并段到持有者。"""
+    engine = _engine([4, 5, 8, 3], attacker_slot=1)
+    engine.add_status("1:3", Status("集中·全体", "测试", tags=("正面",)), "测试")
+    assert _pick_natural(engine) == ["1:3", "1:3", "1:3"]

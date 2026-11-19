@@ -398,7 +398,7 @@ def test_target_and_last_skips_hidden_last_enemy():
 
 
 def test_target_and_last_center_only_rewrites_the_default_target():
-    """[集中]只改写默认目标那一位，「敌阵最后」那一位不受影响。"""
+    """2026-11-18 真机 3/3 实证（L2-集中 §4①）：[集中·全体] 下「目标与敌阵最后」两阶段逐位改写并段到持有者。"""
     attacker = make_unit(0, 10, 4)
     enemies = [make_unit(1, 20, 0, hp=10 ** 6), make_unit(1, 21, 3, hp=10 ** 6),
                make_unit(1, 22, 8, hp=10 ** 6)]
@@ -407,7 +407,7 @@ def test_target_and_last_center_only_rewrites_the_default_target():
     skill = _target_skill()
     assert engine.pick_targets(engine.units["0:10"], skill, 2) == ["1:20", "1:22"]
     engine.add_status("1:21", Status("集中·全体", "测试", tags=("正面",), max_stacks=1), "测试")
-    assert engine.pick_targets(engine.units["0:10"], skill, 2) == ["1:21", "1:22"]
+    assert engine.pick_targets(engine.units["0:10"], skill, 2) == ["1:21", "1:21"]
 
 
 # ---------------------------------------------------------------- G2 至元御寰 / 无极灵力

@@ -1134,9 +1134,9 @@ class Engine(object):
         self.execute(u, kind, self.skill_for(u, kind), from_queue=from_queue, extra=extra)
 
     def _attackable(self, unit):
-        """能否被选为攻击目标：秩序 6855 的异灵不会被攻击（trial-32-D 白板两次都没选它；trial-34-zx6855 里
-        异灵只以 0 生命出现在目标列表里、从未受到伤害），待验证。"""
-        return (unit.spec.get("relation") or {}).get("kind") != "异灵"
+        """能否被选为攻击目标：异灵（trial-32-D / trial-34-zx6855）与 ar=2 携带神使（2026-11-19 全语料
+        is_chaser=True 7012/7076 skill isse=True 0/212 实证）均不进入受击候选池。"""
+        return (unit.spec.get("relation") or {}).get("kind") not in ("异灵", "神使")
 
     def pick_target(self, u, skill, report=True, exclude=(), allow_hidden_fallback=True,
                     ignore_focus=False):
@@ -1277,6 +1277,28 @@ class Engine(object):
                                 allow_hidden_fallback=allow_hidden_fallback)
         return [first] + rest
 
+    def _apply_focus_to_natural(self, u, natural, allow_hidden_fallback):
+        """对一组已定下来的自然目标逐位套用 [集中] 改写与并段（无集中持有者时原样返回）。
+
+        候选池为敌阵全部可攻击存活单位（不受外层 exclude 过滤，第十四轮 N1 口径）。
+        """
+        if not natural:
+            return []
+        enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
+                   if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
+        focus = {}
+        for uid, slot in enemies:
+            for name in self.statuses.names(uid):
+                if name.startswith("集中"):
+                    sc = name.partition("·")[2]
+                    focus[uid] = sc if sc in ("横向", "纵向") else "全体"
+        if not focus:
+            return natural
+        hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
+        return [apply_focus(u.slot, enemies, focus, hidden, base,
+                            allow_hidden_fallback=allow_hidden_fallback)
+                for base in natural]
+
     def pick_targets(self, u, skill, count, report=True, exclude=(), natural_out=None):
         """按单体技能原有选目标规则逐个补选不同的存活敌方。
 
@@ -1317,37 +1339,28 @@ class Engine(object):
             self.statuses.has(enemy.uid, "隐身") for enemy in self.units.values()
             if enemy.team != u.team and enemy.alive and self._attackable(enemy))
         if rule.get("kind") == "各横排首位":
+            # 2026-11-18/19 真机实证（206686 2/2 独吃 3 段）：与纵列/横排一致，先算自然各横排首位，
+            # 再对每个自然目标逐位套用 apply_focus 改写并段。
             excluded = set(exclude or ())
-            picked = []
             enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
                        if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
-            focus = {}
-            for uid, slot in enemies:
-                for name in self.statuses.names(uid):
-                    if name.startswith("集中"):
-                        scope = name.partition("·")[2]
-                        focus[uid] = scope if scope in ("横向", "纵向") else "全体"
             hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
+            natural = []
             for row in range(3):
-                candidates = [enemy for enemy in enemies if enemy[1] % 3 == row
-                              and enemy[0] not in hidden and enemy[0] not in excluded]
+                row_pool = [enemy for enemy in enemies if enemy[1] % 3 == row and enemy[0] not in excluded]
+                candidates = [enemy for enemy in row_pool if enemy[0] not in hidden] or (
+                    row_pool if allow_hidden_fallback else [])
                 if not candidates:
                     continue
                 front = min(candidates, key=lambda enemy: (enemy[1] // 3, enemy[0]))
-                available = [enemy for enemy in enemies if enemy[0] not in excluded]
-                target = pick_with_status(u.slot, available, focus, hidden, base_uid=front[0],
-                                          allow_hidden_fallback=allow_hidden_fallback)
-                if target is not None:
-                    picked.append(target)
-                    excluded.add(target)
-                    if len(picked) >= count:
-                        break
-            return picked
+                natural.append(front[0])
+                excluded.add(front[0])
+                if len(natural) >= count:
+                    break
+            return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
         if rule.get("kind") in ("纵列", "横排"):
             # 2026-11-11 第二十轮（依据第十八轮 J6-row=A 与第二十轮 28条定位桶 A 尼莫妮vs女帝 #20 实测）：
             # 横排与纵列同样接入两阶段「自然目标 + apply_focus 逐位改写与并段」。
-            # 第一阶段先按 ignore_focus=True 挑选同列/同行自然目标，第二阶段若敌阵有 [集中] 持有者
-            # 则对每个自然目标逐位套用 apply_focus 改写并段（多段落到同一集中持有者）；无集中持有者时返回自然目标。
             first = self.pick_target(u, skill, report=report, exclude=exclude,
                                      allow_hidden_fallback=allow_hidden_fallback,
                                      ignore_focus=True)
@@ -1360,27 +1373,17 @@ class Engine(object):
             excluded = set(exclude or ())
             candidates = sorted((enemy for enemy in self.units.values()
                                  if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
-                                 and same_line(enemy.slot)), key=lambda enemy: (enemy.slot, enemy.uid))
+                                 and self._attackable(enemy) and same_line(enemy.slot)),
+                                key=lambda enemy: (enemy.slot, enemy.uid))
             natural = [enemy.uid for enemy in candidates[:count]]
-            enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
-                       if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
-            focus = {}
-            for uid, slot in enemies:
-                for name in self.statuses.names(uid):
-                    if name.startswith("集中"):
-                        sc = name.partition("·")[2]
-                        focus[uid] = sc if sc in ("横向", "纵向") else "全体"
-            if not focus:
-                return natural
-            hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}
-            return [apply_focus(u.slot, enemies, focus, hidden, base,
-                                allow_hidden_fallback=allow_hidden_fallback)
-                    for base in natural]
+            return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
         if rule.get("kind") == "目标及相邻":
-            # 「攻击目标及目标相邻的2位精灵，合计造成900%攻击伤害」（潘多拉 7618，用户 2026-10-28 说明）：
-            # 默认攻击目标（[集中]照常改写）+ 它上下左右相邻的存活精灵（同纵列 slot±1、同横排 slot±3），
-            # 多于 N 位时随机取 N 位；合计倍率由 _execute 按实际受击人数平分。带[隐身]的相邻精灵跳过（用户确认）。
-            default = self.pick_target(u, skill, report=report, exclude=exclude)
+            # 「攻击目标及目标相邻的2位精灵，合计造成900%攻击伤害」（潘多拉 7618）：
+            # 2026-11-18/19 真机实证（207618 4/4 独吃 3 段）：两阶段——先用 ignore_focus=True 选自然默认目标
+            # 与其上下左右可见相邻自然目标（最多 limit 位），再对每个自然目标逐位套用 apply_focus 改写并段。
+            default = self.pick_target(u, skill, report=report, exclude=exclude,
+                                       allow_hidden_fallback=allow_hidden_fallback,
+                                       ignore_focus=True)
             if default is None:
                 return []
             excluded = set(exclude or ())
@@ -1398,28 +1401,31 @@ class Engine(object):
             limit = int(rule.get("count", 2))
             if len(pool) > limit:
                 pool = sorted(self.judge.rng.sample(pool, limit), key=lambda enemy: (enemy.slot, enemy.uid))
-            return [default] + [enemy.uid for enemy in pool]
+            natural = [default] + [enemy.uid for enemy in pool]
+            return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
         if rule.get("kind") == "目标与敌阵最后":
-            # 「攻击目标与敌阵最后1位精灵」（诺雅通灵形态 7448/7472）：默认攻击目标（[集中]照常改写这一位）
-            # + 敌阵最后 1 位存活精灵（纵深最大、同纵深取格子编号最大，跳过[隐身]）；两者是同一位时
-            # 只攻击 1 位，不重复；每位各受 N%（不平分）。全部待验证。
-            default = self.pick_target(u, skill, report=report, exclude=exclude)
+            # 「攻击目标与敌阵最后1位精灵」（诺雅通灵形态 7448/7472）：
+            # 2026-11-18 真机实证（3/3 改写并段）：两阶段——先用 ignore_focus=True 选自然默认目标与敌阵最后 1 位
+            # （两者同一位时不重复），再对每个自然目标逐位套用 apply_focus 改写并段。
+            default = self.pick_target(u, skill, report=report, exclude=exclude,
+                                       allow_hidden_fallback=allow_hidden_fallback,
+                                       ignore_focus=True)
             if default is None:
                 return []
             excluded = set(exclude or ())
-            enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
-                       if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
-                       and self._attackable(enemy)]
-            visible = [enemy for enemy in enemies if not self.statuses.has(enemy[0], "隐身")]
-            candidates = visible or enemies
-            picked = [default]
+            avail = [(enemy.uid, enemy.slot) for enemy in self.units.values()
+                     if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
+                     and self._attackable(enemy)]
+            visible = [enemy for enemy in avail if not self.statuses.has(enemy[0], "隐身")]
+            candidates = visible or (avail if allow_hidden_fallback else [])
+            natural = [default]
             if candidates:
                 deepest = max(depth_of(enemy[1]) for enemy in candidates)
                 pool = [enemy for enemy in candidates if depth_of(enemy[1]) == deepest]
                 last = min(pool, key=lambda enemy: (-enemy[1], enemy[0]))[0]
                 if last != default:
-                    picked.append(last)
-            return picked
+                    natural.append(last)
+            return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
         # 通用分支（2026-11-07 第十二轮，候选 A）：真机是「逐位改写 + 并段」——每个目标位各自按
         # [集中] 的 scope 决定是否改写到持有者，多个目标位落到同一单位就每占一位打 1 段（第十一轮已定：
         # r9-zx 同列 2 位→7061 2 段、t12 语料 #111 3 位→3 段、qiji2 #33 6 位→6 段、16 条「部分并」0 矛盾）。
@@ -1445,26 +1451,7 @@ class Engine(object):
         natural = self._natural_targets(u, skill, count, exclude, allow_hidden_fallback, report=report)
         if natural_out is not None:              # 供 [广域打击] 补选按自然目标去重（第十三轮 F1）
             natural_out.extend(natural)
-        if not natural:
-            return []
-        # [集中] 改写候选池（2026-11-08 第十四轮 N1）：**全部存活且可攻击的敌方**，不再按 `exclude`
-        # 过滤。`exclude` 只用于上一阶段的自然目标去重；拿它一起过滤候选池会让「持有者恰好在 exclude
-        # 里」的补选逃出 [集中]（qiji2 #33/#68：真机 6/4 段同一持有者，引擎 2 段 + 别家 4/2 位）。
-        # 主调用（`exclude` 为空）下与本改动前逐位相同。
-        enemies = [(enemy.uid, enemy.slot) for enemy in self.units.values()
-                   if enemy.team != u.team and enemy.alive and self._attackable(enemy)]
-        focus = {}
-        for uid, slot in enemies:
-            for name in self.statuses.names(uid):
-                if name.startswith("集中"):
-                    scope = name.partition("·")[2]
-                    focus[uid] = scope if scope in ("横向", "纵向") else "全体"
-        if not focus:                            # 没有 [集中] 持有者：改写是恒等映射（与改动前逐位相同）
-            return natural
-        hidden = {uid for uid, slot in enemies if self.statuses.has(uid, "隐身")}   # 与改写池同源
-        return [apply_focus(u.slot, enemies, focus, hidden, base,
-                            allow_hidden_fallback=allow_hidden_fallback)
-                for base in natural]
+        return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
 
     def _settle_borrowed_crit(self, unit):
         """完成金玉团子的借用暴击清算；没暴击时借入数值从行动者身上消失。"""

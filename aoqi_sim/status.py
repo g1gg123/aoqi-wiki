@@ -198,7 +198,12 @@ class StatusBook(object):
         if old.duration is None or status.duration is None:
             old.duration = None
         elif old.duration["unit"] == status.duration["unit"]:
-            old.duration["left"] = max(old.duration["left"], status.duration["left"])
+            if status.name == "集中·全体" and status.duration["unit"] == "对方完整回合":
+                # 2026-11-19 真机实证（next-e2b-7346 3/3 + e3b-7395 2/2 + 全语料 5 载体 165 次）：
+                # 到期型 [集中·全体] 同源重挂累加持续回合（如 3 次×3 = 第 9 个敌阵完整回合一并清除），非取 max。
+                old.duration["left"] += status.duration["left"]
+            else:
+                old.duration["left"] = max(old.duration["left"], status.duration["left"])
         else:
             old.duration = dict(status.duration)
         old.params.update(copy.deepcopy(status.params))

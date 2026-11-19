@@ -202,8 +202,13 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
         return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=base,
                                 allow_hidden_fallback=allow_hidden_fallback)
     if kind == "优先状态":
+        # 2026-11-18 真机实证（7257 2/2）：窗口内 [集中] 改写优先于优先状态；窗口外走规则。
         candidates = [enemy for enemy in enemies if enemy[0] in marked]
-        return pick_single(attacker_slot, candidates) if candidates else pick_with_status(
+        if candidates:
+            chosen = pick_single(attacker_slot, candidates)
+            return apply_focus(attacker_slot, enemies, focus, hidden, chosen,
+                               allow_hidden_fallback=allow_hidden_fallback)
+        return pick_with_status(
             attacker_slot, enemies, focus, hidden, allow_hidden_fallback=allow_hidden_fallback)
     if kind == "各横排首位":
         for row in range(3):
@@ -301,11 +306,22 @@ def pick_by_rule(rule, attacker_slot, enemies, focus, hidden, power, restrained,
         return pick_with_status(attacker_slot, enemies, focus, hidden, base_uid=base,
                                 allow_hidden_fallback=allow_hidden_fallback)
     if kind == "优先隐身":
+        # 2026-11-19 真机实证（7346 2/2 窗口内 + 2/2 窗口外）：窗口内 [集中] 改写赢，窗口外优先打隐身。
+        # 用 apply_focus 而非 pick_with_status，确保无 [集中] 时不因 base 在 hidden 中而被改掉。
         candidates = [enemy for enemy in enemies if enemy[0] in hidden]
-        return pick_single(attacker_slot, candidates) if candidates else base
+        if candidates:
+            chosen = pick_single(attacker_slot, candidates)
+            return apply_focus(attacker_slot, enemies, focus, hidden, chosen,
+                               allow_hidden_fallback=allow_hidden_fallback)
+        return base
     if kind == "优先克制":
+        # 2026-11-19 真机实证（7390 3/3 窗口内 + 4/4 窗口外）：窗口内 [集中] 改写赢，窗口外优先打克制。
         candidates = [enemy for enemy in enemies if enemy[0] in restrained]
-        return pick_single(attacker_slot, candidates) if candidates else base
+        if candidates:
+            chosen = pick_single(attacker_slot, candidates)
+            return apply_focus(attacker_slot, enemies, focus, hidden, chosen,
+                               allow_hidden_fallback=allow_hidden_fallback)
+        return base
     return base
 
 

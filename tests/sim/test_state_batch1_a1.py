@@ -105,6 +105,7 @@ def test_finna_attack_rule_skips_hidden_rows_and_front_units():
 
 
 def test_finna_attack_rule_applies_concentration_redirects():
+    """2026-11-18 真机 2/2 实证（206686）：[集中·全体] 下各横排首位 3 个自然位全部并段到持有者。"""
     skill = parse_skill(CLAUSES[7][3])["attack"]
     owner = make_unit(0, 1, 0)
     enemies = [make_unit(1, fid, slot) for fid, slot in enumerate((0, 3, 1, 4, 2, 8), 2)]
@@ -112,9 +113,7 @@ def test_finna_attack_rule_applies_concentration_redirects():
     engine.begin()
     engine.add_status("1:7", Status("集中·全体", "合成测试"), "合成测试")
     targets = engine.pick_targets(engine.units["0:1"], skill, 3)
-    assert targets[0] == "1:7"
-    assert len(targets) == 3
-    assert len(set(targets)) == 3
+    assert targets == ["1:7", "1:7", "1:7"]
 
 
 def test_dead_owner_turn_end_trigger_is_suppressed_by_engine():
