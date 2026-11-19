@@ -10,8 +10,8 @@ def choose(rule, attacker_slot, enemies, focus=None, hidden=None, power=None, re
 
 def test_target_rule_picker_is_registered_as_unverified():
     assert "技能选目标规则" in RULE_STATUS
-    assert RULE_STATUS["技能选目标规则"].startswith("待验证（")
-    assert "未经战报验证" in RULE_STATUS["技能选目标规则"]
+    assert RULE_STATUS["技能选目标规则"].startswith("部分验证（")
+    assert "真机实证" in RULE_STATUS["技能选目标规则"]
 
 
 def test_horizontal_last_uses_base_row_and_farthest_depth_then_uid():

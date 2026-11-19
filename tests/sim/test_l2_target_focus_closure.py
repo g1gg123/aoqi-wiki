@@ -97,3 +97,91 @@ def test_focus_all_expiry_duration_accumulates_on_same_source_regrant():
     st = engine.statuses.get("1:2", "集中·全体")
     assert st is not None
     assert st.duration == {"unit": "对方完整回合", "left": 9}
+
+
+def test_column_and_row_filter_hidden_unless_all_hidden():
+    """2026-11-19 真机实证（t1-hide-col-mix 3/3、t1-hide-col-all 3/3 + 206802 横排）：
+    非全隐时纵列/横排均在同列/同排收集时过滤隐身单位；全隐时隐身过滤失效，选中同列全部单位。"""
+    # y=0 纵列（槽 0,1,2）：0 隐身、1/2 可见
+    units = [
+        make_unit(0, 1, 4, hp=10 ** 6),
+        make_unit(1, 10, 0, hp=10 ** 6),
+        make_unit(1, 11, 1, hp=10 ** 6),
+        make_unit(1, 12, 2, hp=10 ** 6),
+    ]
+    engine = Engine(make_input(units), {})
+    engine.begin()
+    col_skill = {"id": 206919, "target_rule": {"kind": "纵列"}}
+    engine.add_status("1:10", Status("隐身", "测试", tags=("正面",)), "测试")
+    assert engine.pick_targets(engine.units["0:1"], col_skill, 3) == ["1:11", "1:12"]
+    # 全隐时纵列命中全部 3 只
+    engine.add_status("1:11", Status("隐身", "测试", tags=("正面",)), "测试")
+    engine.add_status("1:12", Status("隐身", "测试", tags=("正面",)), "测试")
+    assert engine.pick_targets(engine.units["0:1"], col_skill, 3) == ["1:10", "1:11", "1:12"]
+
+    # x=1 横排（槽 1,4,7）：1/7 隐身、4 可见
+    row_units = [
+        make_unit(0, 1, 4, hp=10 ** 6),
+        make_unit(1, 20, 1, hp=10 ** 6),
+        make_unit(1, 21, 4, hp=10 ** 6),
+        make_unit(1, 22, 7, hp=10 ** 6),
+    ]
+    row_eng = Engine(make_input(row_units), {})
+    row_eng.begin()
+    row_skill = {"id": 206802, "target_rule": {"kind": "横排"}}
+    row_eng.add_status("1:20", Status("隐身", "测试", tags=("正面",)), "测试")
+    row_eng.add_status("1:22", Status("隐身", "测试", tags=("正面",)), "测试")
+    assert row_eng.pick_targets(row_eng.units["0:1"], row_skill, 3) == ["1:21"]
+
+
+def test_wide_strike_single_extra_merges_into_focus_holder():
+    """2026-11-19 真机实证（t1-wide-q3-focus 3/3 7395 独吃 5 段 + ctrl 2/2 5 目标）：
+    [广域打击·1] 单补位（extra_count==1）同样经两阶段受 [集中·全体] 改写并段，不因持有者在 exclude 里而绕过。"""
+    units = [
+        make_unit(0, 1, 4, hp=10 ** 6),
+        make_unit(1, 10, 1, hp=10 ** 6),
+        make_unit(1, 11, 2, hp=10 ** 6),
+        make_unit(1, 12, 3, hp=10 ** 6),
+        make_unit(1, 13, 5, hp=10 ** 6),
+        make_unit(1, 14, 7, hp=10 ** 6),
+    ]
+    engine = Engine(make_input(units), {})
+    engine.begin()
+    engine.add_status("1:10", Status("集中·全体", "207395", tags=("正面",)), "207395")
+    skill = {"id": 206833}
+    natural_out = []
+    main = engine.pick_targets(engine.units["0:1"], skill, 4, natural_out=natural_out)
+    assert main == ["1:10"] * 4
+    assert "1:10" in natural_out
+    extra = engine.pick_targets(engine.units["0:1"], skill, 1, exclude=tuple(natural_out))
+    assert extra == ["1:10"]
+
+
+def test_all_hidden_focus_holder_absorbs_main_and_extra_vs_visible_ctrl():
+    """2026-11-19 真机实证（t1-focus-q9-allhidden 3/3 独吃 4 段 + t1-focus-q9-ctrl 2/2 只打可见 1 段）：
+    全隐时隐身中的 [集中·全体] 持有者照常改写主选与补选并段；存在可见单位时隐身持有者不截胡。"""
+    units = [
+        make_unit(0, 1, 4, hp=10 ** 6),
+        make_unit(1, 10, 0, hp=10 ** 6),
+        make_unit(1, 11, 1, hp=10 ** 6),
+        make_unit(1, 12, 2, hp=10 ** 6),
+        make_unit(1, 13, 4, hp=10 ** 6),
+        make_unit(1, 14, 5, hp=10 ** 6),
+    ]
+    engine = Engine(make_input(units), {})
+    engine.begin()
+    for uid in ("1:10", "1:11", "1:12", "1:13", "1:14"):
+        engine.add_status(uid, Status("隐身", "测试", tags=("正面",)), "测试")
+    engine.add_status("1:10", Status("集中·全体", "207395", tags=("正面",)), "207395")
+    skill = {"id": 207266}
+    nat = []
+    main = engine.pick_targets(engine.units["0:1"], skill, 2, natural_out=nat)
+    extra = engine.pick_targets(engine.units["0:1"], skill, 2, exclude=tuple(nat))
+    assert main + extra == ["1:10"] * 4
+
+    # 去掉 1:14 的隐身（留 1 个可见单位）=> 隐身持有者 1:10 不截胡，只打可见 1:14
+    engine.statuses.remove("1:14", "隐身")
+    nat2 = []
+    main2 = engine.pick_targets(engine.units["0:1"], skill, 2, natural_out=nat2)
+    extra2 = engine.pick_targets(engine.units["0:1"], skill, 2, exclude=tuple(nat2))
+    assert main2 + extra2 == ["1:14"]

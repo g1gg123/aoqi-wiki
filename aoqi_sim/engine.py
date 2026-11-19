@@ -1373,7 +1373,8 @@ class Engine(object):
             excluded = set(exclude or ())
             candidates = sorted((enemy for enemy in self.units.values()
                                  if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
-                                 and self._attackable(enemy) and same_line(enemy.slot)),
+                                 and self._attackable(enemy) and same_line(enemy.slot)
+                                 and (allow_hidden_fallback or not self.statuses.has(enemy.uid, "隐身"))),
                                 key=lambda enemy: (enemy.slot, enemy.uid))
             natural = [enemy.uid for enemy in candidates[:count]]
             return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
@@ -1438,7 +1439,7 @@ class Engine(object):
         # 解神掌控/解神印记的早退分支（pick_target 里先于 [集中] 的两段）语义保持：**早退真的会触发**时
         # 整条走旧路径，不套 [集中] 改写（与改动前逐位相同）；只是带着状态、敌阵却没有对应状态的单位时
         # 早退根本不会触发，这时照常走两阶段（否则这些攻击者永远拿不到 [集中] 修正——t5 的 F3）。
-        if count <= 1 or self._jieshen_early_return_would_fire(u, exclude):
+        if count <= 0 or (count == 1 and not exclude) or self._jieshen_early_return_would_fire(u, exclude):
             picked = []
             for index in range(count):
                 target = self.pick_target(u, skill, report=report and index == 0,

@@ -295,9 +295,9 @@ def test_wide_attack_excludes_natural_targets_not_final_targets():
     final = engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 2, natural_out=natural)
     assert final == ["1:3", "1:3"]                       # 最终目标：两位都并到持有者
     assert natural == ["1:2", "1:3"]                     # 自然目标（改写前）：仍是不同两位
-    # 按自然目标去重 ⇒ 已无可补选的敌人；按最终目标去重 ⇒ 还会多补 1 位（旧口径的 3 位：多打 1:2）
+    # 按自然目标去重 ⇒ 已无可补选的敌人；按最终目标去重 ⇒ 还会多补 1 位（2026-11-19 Q3 实证：单补位同样被 [集中·纵向] 改写到 1:3）
     assert engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 1, exclude=tuple(natural)) == []
-    assert engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 1, exclude=tuple(final)) == ["1:2"]
+    assert engine.pick_targets(engine.units[ATTACKER], dict(SKILL2), 1, exclude=tuple(final)) == ["1:3"]
 
 
 def test_jieshen_guard_is_decided_once_on_the_pre_strike_candidate_set():
