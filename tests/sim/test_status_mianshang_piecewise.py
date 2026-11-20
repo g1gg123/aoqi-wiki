@@ -103,8 +103,8 @@ def test_flash_dodge_still_consumes_one_piece():
     assert len(pieces(engine, target)) == 1
 
 
-def test_immuned_hit_consumes_no_piece():
-    """被[免疫]优先挡下的那次受击不消耗任何一份[免伤]（两份都留着）。"""
+def test_immuned_hit_consumes_one_piece():
+    """2026-11-20 真机 L3-06a（2/2 一致）：被[免疫]优先挡下的那次受击，同体[免伤]一并消耗 1 份（按份只吃 1 份，剩 1 份）。"""
     engine = make_engine()
     target = engine.units["1:2"].uid
     grant(engine, target)
@@ -114,7 +114,7 @@ def test_immuned_hit_consumes_no_piece():
     attack(engine, [target])
 
     assert last_hit(engine)["immune"] is True
-    assert len(pieces(engine, target)) == 2 and lefts(engine, target) == [1, 1]
+    assert len(pieces(engine, target)) == 1 and lefts(engine, target) == [1]
     assert not engine.statuses.has(target, "免疫")   # 免疫自己照常消耗
 
 
@@ -132,20 +132,17 @@ def test_terminal_power_hit_consumes_no_piece():
 
 
 def test_single_piece_preserve_is_unchanged():
-    """单份时的「被[免疫]挡下不消耗、闪避照常消耗」逐位不变（engine.py `_tick` 改成逐份挂起后的口径锁）。
-
-    改前 `_tick` 只挂起首份；单份时「首份 = 全份」，所以这里在改前改后都必须是 2 → 1。
-    """
+    """2026-11-20 真机 L3-06a（2/2 一致）：单份[免伤]在被[免疫]优先挡下时同段消耗 1 次（2 → 1 → 0）。"""
     engine = make_engine()
     target = engine.units["1:2"].uid
     grant(engine, target, left=2)
     grant(engine, target, name="免疫")
 
-    attack(engine, [target])                          # 免疫优先挡下
-    assert lefts(engine, target) == [2]
+    attack(engine, [target])                          # 免疫优先挡下，免伤同段消耗 1 次
+    assert lefts(engine, target) == [1]
 
-    attack(engine, [target])                          # 这次真正由[免伤]挡下 → 吃掉一次
-    assert lefts(engine, target) == [1] and last_hit(engine)["nullified"] is True
+    attack(engine, [target])                          # 这次真正由[免伤]挡下 → 吃掉最后一次
+    assert lefts(engine, target) == [] and last_hit(engine)["nullified"] is True
 
 
 def test_pieces_are_not_merged_again():

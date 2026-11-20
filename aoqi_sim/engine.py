@@ -3113,8 +3113,10 @@ class Engine(object):
         if event_hit["critical"]:
             self.current_action_critical = True
         self._preserve_received_attack_status(target_uid, "免疫", power)
-        self._preserve_received_attack_status(target_uid, "免伤",
-                                              power or (event_hit["immune"] and not damage_nullified))
+        # 2026-11-20 真机 L3-06a（l3-06a-im-vs-nullify-1/2，2/2 一致）：
+        # [免疫] 优先挡下该段（isIm=True）时，同体 [免伤]（40200）同段一并消耗（bd_bfs=0_40200_1），
+        # 故仅在 [终湮灵力]（power）绕过时保留 [免伤]，不再因 event_hit["immune"] 保留。
+        self._preserve_received_attack_status(target_uid, "免伤", power)
         if self.immune_observer is not None:
             expected = judgment.get("immune_reported") if judgment is not None else None
             obs_segment = judgment.get("segment_index") if judgment is not None else None

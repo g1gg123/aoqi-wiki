@@ -77,8 +77,9 @@ def test_immune_takes_precedence_over_damage_nullification():
     direct_attack(engine)
 
     assert seen == [(True, False)]
+    # 2026-11-20 真机 L3-06a（2/2 一致）：[免疫] 优先挡下时，同体 [免伤] 亦在同段消耗 1 次
     assert engine.statuses.has(target.uid, "免伤")
-    assert list(shared_pool_values(engine).values()) == [2]
+    assert list(shared_pool_values(engine).values()) == [1]
 
 
 def test_immunity_and_dodge_can_both_apply_and_consume_the_immunity():
