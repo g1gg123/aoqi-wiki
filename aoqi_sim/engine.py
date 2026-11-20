@@ -2647,7 +2647,15 @@ class Engine(object):
         }
 
     def _source_zone_components(self, a, t):
-        """返回本次攻击和受击使用的来源乘区明细与合并系数。"""
+        """返回本次攻击和受击使用的来源乘区明细与合并系数。
+
+        返回值契约固定为 3 元组 `(zones_up, zones_down, factor)`：
+        `zones_up` = 攻方各乘区的「伤害提升」、`zones_down` = 受方各乘区的「受伤减少」，
+        `factor` = 两份明细的合并系数。乘区只承载这两项（`mods.ZONE_MOD_KEYS`，2026-11-20 L4 收官
+        B 组 G1 复核）：其余修正项即使状态标了 `zone` 也不进乘区、照常并入普通修正，所以不会出现
+        「被 `status_mods(zoned=True)` 剔掉、又没有进 factor」的静默丢失，本函数的字段与返回值逐位不变。
+        `source_zones="add"` 时维持旧的空明细 + 1.0。
+        """
         if self.rules["source_zones"] == "add":
             return {}, {}, 1.0
         attacker_zones, target_zones = a.zone_mods(), t.zone_mods()
@@ -3187,10 +3195,24 @@ class Engine(object):
     def destroy(self, actor_uid, target_uid, value, source, notes=None):
         """毁灭伤害：仅[强化受伤降低]扩展自身受伤降低比例，先扣灵盾再扣生命。
 
-        E 系列（2026-10-21）已验证：受击方的最终减伤（积木 `最终减伤`／规则 `final_down`，与直接伤害同一
-        数据来源）同样作用于毁灭伤害，按「整段 − floor(整段 × 减伤率)」结算（e1-a：2,158,038 →
-        1,769,592，神圣守护 18%）。元魂觉醒减伤、[受伤降低]等其他乘区仍不作用于毁灭伤害；定值毁灭按同一
-        口径，待验证。百分比毁灭与定值毁灭都经过这里，因此两者一致。
+        2026-11-20 L4 42 场真机实证定案（证据见 `docs/research/机制手册/L4-毁灭伤害.md` §3/§6、
+        判读报告 `docs/research/2026-11-20-L4-42场真机判读与L4收官.md`，回归锁 `tests/sim/test_l4_closure.py`）：
+
+        - **敌方施加的毁灭伤害吃受击方最终减伤（A）**：积木 `最终减伤`／规则 `final_down`，与直接伤害同一
+          数据来源，按「整段 − floor(整段 × 减伤率)」结算。L4-01a/b：`44537652908`/`44537685579` 的
+          207210 打带 18% 神圣守护的 7573，逐场 `tn.ab_hps = -1_-820000_1`（820,000 =
+          1,000,000 − floor(1,000,000 × 0.18)）；`44537715135`/`44537739971` 打白板严格 `-1,000,000`。
+          E1（2026-10-21）2,158,038 → 1,769,592 是同口径的早期证据。
+        - **自身造成的自伤毁灭（`actor_uid == target_uid`）不吃自身最终减伤（A）**：L4-01c/d 里 6195 超杀
+          206195 令自身承受 30 万定值毁灭，在自身带 10%/18% 最终减伤的 4/4 场（`44537769698`/
+          `44537793229`/`44537821624`/`44537846592`，白板打它分别掉盾 4,663 = 5,181 − floor(5,181×0.10)
+          与 5,181，确证减伤确实存在）全部 16/16 段 `ab_shps = -1_-300000_*`，未打 0.90/0.82 折。
+        - **顺序先[强化受伤降低]、后最终减伤（A）**：L4-04a/b 无减伤基线 2,259,526 先按 60% 强化受伤降低 →
+          903,810，再 18% 最终减伤 → 903,810 − floor(903,810×0.18) = **741,125**（交换顺序是 741,124，
+          差 1 点），4 场 12/12 击逐位相等。
+
+        元魂觉醒减伤、[受伤降低]（[强化受伤降低]之外）等其他乘区仍不作用于毁灭伤害；百分比毁灭与定值
+        毁灭都经过这里，因此两者一致。
         """
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
@@ -3201,7 +3223,9 @@ class Engine(object):
             value = math.floor(value * (1 - reduction))
             notes.append("强化受伤降低：毁灭伤害降低%g%%" % (reduction * 100))
         final_values = [amount for amount, _source in t.final_down] if self.rules["final_down"] == "mul" else []
-        if final_values:
+        # 自伤毁灭（来源与受击是同一个单位）跳过自身最终减伤：2026-11-20 L4-01c/d A 级实证，
+        # 6195 自伤 30 万在自身 10%/18% 最终减伤下仍逐段 -300,000（见 docstring）。
+        if final_values and actor_uid != target_uid:
             final_factor = 1.0
             for amount in final_values:
                 final_factor *= 1 - amount
@@ -3242,13 +3266,20 @@ class Engine(object):
 
         来源单位取「持有者阵营里该本体的存活单位」，没有时退到任意该本体单位；都没有时记一条未支持。
         rate_of_hit / min_rate_of_hit 用不上时传 multiplier 与 min_value（两者相乘取大再与定值取大）。
+
+        `faction` 是**相对 target_uid 的阵营**：`"敌阵"` 取与目标不同队的一方、`"己阵"` 取与目标同队
+        的一方（2026-11-20 U30 修复；原实现写死 `team = 0 if faction == "己阵" else 1` 并选 `team != team`
+        的候选，左右阵一换即反转）。找不到时仍退回 `candidates[0]`。
         """
         wanted = set(race_ids)
-        team = 0 if faction == "己阵" else 1
+        target_team = self.units[target_uid].team if target_uid in self.units else 1
         candidates = [unit for unit in sorted(self.units.values(), key=lambda u: (u.slot, u.uid))
                       if _race_ids(unit) & wanted and unit.alive]
-        actor = next((unit for unit in candidates if unit.team != team), None) or (
-            candidates[0] if candidates else None)
+        if faction == "敌阵":
+            actor = next((unit for unit in candidates if unit.team != target_team), None)
+        else:
+            actor = next((unit for unit in candidates if unit.team == target_team), None)
+        actor = actor or (candidates[0] if candidates else None)
         if actor is None:
             self.unsupported("找不到本体 %s 的存活单位，无法结算毁灭伤害"
                              % "、".join(str(r) for r in sorted(wanted)), source)

@@ -39,6 +39,9 @@ STATUS_MODS = {
     # 通用缺口第 3 批（[凰临印记]）：受击后防暴率降低 30%（最多 3 层）；死亡时同纵列获得 60%（持续 2 次受击）
     "凰临印记·防暴降低": (("防暴率", -1),),
     "凰临印记·余威": (("防暴率", -1),),
+    # 2026-11-20 L4 收官 G6：最新灵初 7692 超杀「出手前，令目标获得防暴率降低80%」的状态名，
+    # 原缺口会让该状态静默不生效（`status_mods` 查不到就跳过）。回归锁见 tests/sim/test_l4_closure.py。
+    "防暴率降低": (("防暴率", -1),),
 }
 # 固定状态修正值。[斗志昂扬]不在这里：它的效果是「完整回合结束后获得[伤害提升·20%]与[受伤降低·10%]」，
 # 由词条插件 plugins/entries/斗志昂扬.json 发放，状态本身不直接提供修正（否则会重复计算）
@@ -47,14 +50,31 @@ CAPS = {"伤害提升": 1.5, "伤害降低": 0.6, "受伤降低": 0.6, "受伤�
 # 独立乘区的状态：状态名 → 乘区；插件「加状态」的 params.zone 也可以单独指定（如 107043 的「技能增伤」）。
 # 只在规则 source_zones=mul 时分开，add 模式照旧并入普通修正
 STATUS_ZONES = {"元素活化": "元素活化"}
+# 来源乘区只承载这两项（`Engine._source_zone_components` 的 3 元组契约 `(zones_up, zones_down, factor)`
+# 就按它们定义）：攻方的「伤害提升」逐乘区相乘、受方的「受伤减少」逐乘区相乘。
+# 其余修正项即使状态带了 params.zone 也不进乘区、照常并入普通修正——否则 `status_mods(zoned=True)`
+# 会把它从 flat 里剔掉而无处可用（静默丢失）。2026-11-20 L4 收官 B 组 G1 复核：现有语料 zone 只挂
+# 这两项（`plugins/spirits/SSS/7108-倾心永恋.json` 的伤害提升、`plugins/badges/觉醒{增,减}伤.json` 的
+# 伤害提升/受伤减少），返回字段与 `factor` 逐位不变。
+ZONE_MOD_KEYS = ("伤害提升", "受伤减少")
 # 后置乘区：攻方在英雄技增伤之后、受击方在英雄技受伤减少之后（精灵试用 trial-22：[元素活化]增伤 112 段、
 # 107043「第2次及以上」加成 23 段唯一位置；减伤一侧在倍率与暴击之间都对得上，按对称放）。其余乘区（元魂觉醒）不变
 LATE_ZONES = ("元素活化", "技能增伤")
 
 
 def zone_of(status):
-    """状态所属的独立乘区；普通状态返回 None。"""
-    return (status.params or {}).get("zone") or STATUS_ZONES.get(status.name)
+    """状态所属的独立乘区；普通状态返回 None。
+
+    只有 `ZONE_MOD_KEYS` 里的修正项才会被分到乘区：其余修正项即使状态带了 params.zone，也留在普通修正里
+    （2026-11-20 L4 收官 G1），避免 `status_mods(zoned=True)` 剔掉它却无人使用。
+    """
+    zone = (status.params or {}).get("zone") or STATUS_ZONES.get(status.name)
+    if not zone:
+        return None
+    spec = STATUS_MODS.get(status.name)
+    if spec is not None and not any(key in ZONE_MOD_KEYS for key, _sign in spec):
+        return None
+    return zone
 
 
 def status_mods(statuses, zoned=False):

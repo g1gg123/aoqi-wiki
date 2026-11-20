@@ -1334,6 +1334,11 @@ def apply_effect(engine, effect, targets, ctx, source):
         if owner is None:
             engine.unsupported("场景插件的%s没有攻击者" % name, source)
             return
+        # split_total 的分摊分母在整批结算前一次性快照存活目标数：
+        # 既排除开结算前已阵亡的目标，也避免循环内前一位被打死后拉高后一位分到的倍率
+        # （2026-11-20 L4 收官 A 组 U-split；回归锁 tests/sim/test_l4_closure.py）。
+        split_alive_count = (sum(1 for u in targets if engine.units[u].alive)
+                             if name == "毁灭伤害" and effect.get("split_total") else 0)
         for uid in targets:
             if name == "毁灭伤害":
                 if "value_from_hit" in effect:
@@ -1370,8 +1375,8 @@ def apply_effect(engine, effect, targets, ctx, source):
                         engine.destroy_rate(owner.uid, uid, multiplier * effect["rate_of_hit"], hit_source)
                 elif "rate" in effect:
                     rate = effect["rate"]
-                    if effect.get("split_total") and targets:
-                        rate /= len(targets)
+                    if effect.get("split_total") and split_alive_count:
+                        rate /= split_alive_count
                     engine.destroy_rate(owner.uid, uid, rate, source, of=effect.get("of", "双攻"))
                 else:
                     engine.destroy(owner.uid, uid, effect["value"], source)
