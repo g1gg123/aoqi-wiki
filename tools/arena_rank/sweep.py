@@ -14,6 +14,8 @@
     python tools/arena_rank/sweep.py --mode paiwei --top 100
 """
 import argparse
+import ctypes
+import ctypes.wintypes as wt
 import math
 import time
 import os
@@ -282,6 +284,68 @@ def _dismiss_unexpected(hwnd, clicker, log):
         recovered = True
     return recovered
 
+def _reactivate_clicker(hwnd, clicker):
+    """后台点击重试前刷新渲染子窗口句柄并补发后台激活（适配 Air奥奇 Ruffle/WebView2 切窗）。"""
+    if getattr(clicker, "foreground", False):
+        return
+    refresh = getattr(clicker, "refresh", None)
+    if callable(refresh):
+        try:
+            refresh()
+        except Exception:  # noqa: BLE001
+            pass
+    if isinstance(hwnd, int) and not isinstance(hwnd, bool) and hasattr(clicker, "target"):
+        try:
+            refreshed = ui.find_cef_target(hwnd)
+            if refreshed:
+                clicker.target = refreshed
+        except Exception:  # noqa: BLE001
+            pass
+    target = getattr(clicker, "target", None)
+    if target:
+        try:
+            ui.background_activate(target)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _foreground_click_once(hwnd, x, y, log=None):
+    """后台点击连续无效时的短暂切前台点击兜底，点完尽量还原原前台窗口。"""
+    if not (isinstance(hwnd, int) and not isinstance(hwnd, bool)):
+        return False
+    try:
+        if win32.is_minimized(hwnd):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    previous = 0
+    u32 = None
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetForegroundWindow.restype = wt.HWND
+        u32.SetForegroundWindow.argtypes = [wt.HWND]
+        u32.SetForegroundWindow.restype = wt.BOOL
+        previous = u32.GetForegroundWindow()
+    except Exception:  # noqa: BLE001
+        u32 = None
+    try:
+        if not win32.force_foreground(hwnd):
+            return False
+        cx, cy = ui.game_to_client(hwnd, x, y)
+        if log:
+            log("    后台点击未生效，短暂切前台点击（%d,%d）……" % (x, y))
+        win32.click_client(hwnd, cx, cy)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if u32 and previous and previous != hwnd:
+            try:
+                u32.SetForegroundWindow(previous)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _do_click_step(clicker, hwnd, step, log):
     """执行一次点击并按预期界面状态校验。
 
@@ -314,7 +378,15 @@ def _do_click_step(clicker, hwnd, step, log):
                 % (expect, step["x"] + offset_x, step["y"] + offset_y, attempt))
         if not ui.wait_until_restored(hwnd, 600.0, log):
             return False, last_elapsed
-        clicker.click(step["x"] + offset_x, step["y"] + offset_y)
+        if attempt >= 1 and not getattr(clicker, "foreground", False):
+            _reactivate_clicker(hwnd, clicker)
+        tx, ty = step["x"] + offset_x, step["y"] + offset_y
+        used_fg = False
+        if (attempts > 1 and attempt == attempts - 1
+                and not getattr(clicker, "foreground", False)):
+            used_fg = _foreground_click_once(hwnd, tx, ty, log=log)
+        if not used_fg:
+            clicker.click(tx, ty)
         if not expect:
             return True, 0.0
         timeout = step.get("timeout", 20.0) if attempt == 0 else min(2.5, step.get("timeout", 20.0))
@@ -355,13 +427,21 @@ def _turn_page(clicker, hwnd, step, log):
     expect = step.get("expect", "arena_more")
     region = step["indicator"]
     signature = ui.page_signature(hwnd, region)
+    last_attempt = len(_PAGE_RETRY_OFFSETS) - 1
     for attempt, (offset_x, offset_y) in enumerate(_PAGE_RETRY_OFFSETS):
         if attempt > 0:
             log("    页码区域没有变化，换点重试翻页（%d,%d）" % (step["x"] + offset_x,
                                                                 step["y"] + offset_y))
+            if not getattr(clicker, "foreground", False):
+                _reactivate_clicker(hwnd, clicker)
         if not ui.wait_until_restored(hwnd, 600.0, log):
             return False
-        clicker.click(step["x"] + offset_x, step["y"] + offset_y)
+        tx, ty = step["x"] + offset_x, step["y"] + offset_y
+        used_fg = False
+        if attempt == last_attempt and not getattr(clicker, "foreground", False):
+            used_fg = _foreground_click_once(hwnd, tx, ty, log=log)
+        if not used_fg:
+            clicker.click(tx, ty)
         ui.sleep(0.9, log)
         ui.wait_for_state(hwnd, expect, timeout=4.0)
         new_signature = ui.page_signature(hwnd, region)
@@ -397,7 +477,14 @@ LOGIN_ENTER_SERVER = (482, 517)
 LOGIN_ENTER_GAME = (440, 318)
 
 
-def _make_clicker(target, foreground=False):
+def _make_clicker(target, top=None, foreground=False):
+    if top is not None:
+        try:
+            if foreground:
+                return ui.Clicker(target, top=top, foreground=True)
+            return ui.Clicker(target, top=top)
+        except TypeError:
+            pass
     if foreground:
         return ui.Clicker(target, foreground=True)
     return ui.Clicker(target)
@@ -407,7 +494,7 @@ def recover_login(title=None, log=print, timeout=120.0, foreground=False):
     """被踢下线/停在登录页时，用登录器记住的账号自动重新登录进大厅；返回是否成功。"""
     hwnd, target, size = ui.game_window(title)
     ui.require_viewport(size)
-    clicker = _make_clicker(target, foreground=foreground)
+    clicker = _make_clicker(target, top=hwnd, foreground=foreground)
     if ui.match_state(hwnd, "lobby"):
         return True
     log("检测到不在大厅，尝试自动重新登录……")
@@ -444,7 +531,7 @@ def ensure_lobby(title=None, log=print, timeout=60.0, foreground=False):
     """清掉弹窗/活动页/各种子面板，直到回到大厅；返回是否成功。"""
     hwnd, target, size = ui.game_window(title)
     ui.require_viewport(size)
-    clicker = _make_clicker(target, foreground=foreground)
+    clicker = _make_clicker(target, top=hwnd, foreground=foreground)
     start = time.time()
     closed = 0
     while time.time() - start < timeout:
@@ -563,7 +650,7 @@ def run_plan(plan, log=print, dry_run=False, checkpoint_dir=None, checkpoint_eve
         return 0, 1
     size = ui.viewport_size(hwnd)
     ui.require_viewport(size)
-    clicker = _make_clicker(target, foreground=foreground)
+    clicker = _make_clicker(target, top=hwnd, foreground=foreground)
     mode_note = "前台真鼠点击" if foreground else "后台点击，不抢前台"
     log("窗口：%s（hwnd=%s，目标=%s，视口 %dx%d）——%s"
         % (win32.window_title(hwnd), hwnd, target, size[0], size[1], mode_note))

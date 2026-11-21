@@ -94,3 +94,15 @@ def test_default_wait_explains_backpack_and_warehouse_capture(monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt))
     default_wait()
     assert prompts == ["抓包已开始。可以：① 重新登录游戏（刷新背包）；② 打开精灵仓库，逐只点开要读取的精灵（补仓库数据，不用重新登录）；两者也可都做。完成后按回车……"]
+
+
+def test_run_capture_supports_multiple_ports(tmp_path):
+    seen = []
+    logs = []
+    run_capture(str(tmp_path), wait=lambda: None, log=logs.append, now=NOW,
+                ports=(8000, 8001),
+                runner=lambda args, **kw: seen.append(args) or Result())
+    assert seen[2] == ["pktmon", "filter", "add", "AOQI8000", "-p", "8000"]
+    assert seen[3] == ["pktmon", "filter", "add", "AOQI8001", "-p", "8001"]
+    assert seen[4][:3] == ["pktmon", "start", "--capture"]
+    assert any("8000,8001" in line for line in logs)

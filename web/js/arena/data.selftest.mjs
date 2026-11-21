@@ -318,6 +318,15 @@ eq("筛选：空 key 不筛", filterByBuff(qcRows, "").length, 5);
 eq("未知字段文案", unknownText({ affix: "表不可用", panel: "编码不完整" }), ["affix：表不可用", "panel：编码不完整"]);
 eq("没有未知字段时代码不显示", unknownText(null), []);
 
+// ---- Air奥奇传说 抓取选项透传
+eq("表单：带客户端与 Air 选项",
+  jobRequest({ kind: "sweep_all", only: "paiwei", title: " Air奥奇传说 ", foreground: true, assume_lobby: true }),
+  { kind: "sweep_all", only: "paiwei", title: "Air奥奇传说", foreground: true, assume_lobby: true });
+eq("表单：空客户端与未勾选不写字段",
+  jobRequest({ kind: "pilot", title: "   ", foreground: false, assume_lobby: false }),
+  { kind: "pilot" });
+check("表单：窗口标题含控制字符报错", Boolean(jobRequest({ kind: "pilot", title: "Air\nBad" }).error));
+
 const total = passed + failures.length;
 if (failures.length) {
   console.error("失败 " + failures.length + "/" + total + "：");

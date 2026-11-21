@@ -20,6 +20,9 @@ function hoursText(hours) {
 const ONLY_OPTIONS = [["", "全部（经典+传奇+排位）"], ["classic", "只扫经典"],
   ["legend", "只扫传奇"], ["paiwei", "只扫排位"]];
 
+const CLIENT_OPTIONS = [["", "自动识别（My/Air）"], ["Air奥奇传说", "Air奥奇传说"],
+  ["My奥奇传说Pro", "My奥奇传说Pro"]];
+
 // 还在跑时补一句：UAC 还没点、或背包更新在等你操作（原文照两个工具的交互方式）
 const WAITING_HINT = "还没弹出 UAC 就在 Windows 的确认框里点『是』；"
   + "背包更新的控制台窗口里会让你重新登录游戏或点开仓库精灵，完成后在那个窗口按回车。";
@@ -72,8 +75,16 @@ export async function render(c) {
   const topInput = el("input", { type: "number", min: "1", max: "100", placeholder: "50", size: "4" });
   const onlySelect = el("select", {},
     ONLY_OPTIONS.map(([value, label]) => el("option", { value }, label)));
+  const titleSelect = el("select", {},
+    CLIENT_OPTIONS.map(([value, label]) => el("option", { value }, label)));
+  const foregroundCheck = el("input", { type: "checkbox" });
+  const assumeLobbyCheck = el("input", { type: "checkbox" });
   const taskBox = el("span", {}, "任务 ", taskSelect, "　名次 ", ranksInput, "　前 N 名 ", topInput);
   const onlyBox = el("span", {}, "只扫 ", onlySelect);
+  const clientBox = el("div", { class: "controls" },
+    "客户端 ", titleSelect, "　",
+    el("label", {}, foregroundCheck, " 前台真鼠点击（Air/Ruffle 后台无效时）"), "　",
+    el("label", {}, assumeLobbyCheck, " 跳过大厅指纹校验（确认已在大厅）"));
   const arenaStart = el("button", { class: "primary" }, "开始抓取");
 
   const selectedKind = () => {
@@ -84,6 +95,7 @@ export async function render(c) {
     const kind = selectedKind();
     taskBox.style.display = kind === "task" ? "" : "none";
     onlyBox.style.display = kind === "sweep_all" ? "" : "none";
+    clientBox.style.display = kind === "dry_run" ? "none" : "";
   };
   const buildArenaForm = (data) => {
     arenaKinds = data.kinds || {};
@@ -97,7 +109,8 @@ export async function render(c) {
   };
   arenaStart.addEventListener("click", async () => {
     const body = jobRequest({ kind: selectedKind(), task: taskSelect.value, ranks: ranksInput.value,
-      top: topInput.value, only: onlySelect.value });
+      top: topInput.value, only: onlySelect.value, title: titleSelect.value,
+      foreground: Boolean(foregroundCheck.checked), assume_lobby: Boolean(assumeLobbyCheck.checked) });
     if (body.error) { fill(arenaStatus, el("div", { class: "error" }, body.error)); return; }
     arenaStart.disabled = true;
     try {
@@ -212,6 +225,7 @@ export async function render(c) {
       el("h3", {}, "更新排行榜守阵"),
       el("div", { class: "notice" }, ARENA_HINT),
       kindBox,
+      clientBox,
       el("div", { class: "controls" }, taskBox, onlyBox, arenaStart),
       arenaStatus),
     el("div", { class: "data-card" },

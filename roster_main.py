@@ -22,15 +22,29 @@ from aoqi_client.swf import SwfError
 DICT_KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate")
 PROG_KEYS = ("petbadgeservice", "astrolabeservice", "stargodservice", "sacredequipmentservice")
 SELF_CHECK_MARK = "特殊属性与服务器不一致"
+# 游戏服端口：My奥奇传说Pro 常用 8000，Air奥奇传说 常用 8001，默认同时抓/解两端口
+DEFAULT_PORTS = (8000, 8001)
 # 管理员 PowerShell 默认在 C:\Windows\system32，默认目录一律相对于程序所在目录
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def load_pets(pcap_path):
+def _parse_ports(text):
+    if text is None:
+        return DEFAULT_PORTS
+    if isinstance(text, (tuple, list, set)):
+        ports = [int(item) for item in text]
+    else:
+        ports = [int(item.strip()) for item in str(text).split(",") if item.strip()]
+    if not ports:
+        raise ValueError("端口列表不能为空")
+    return tuple(ports)
+
+
+def load_pets(pcap_path, ports=DEFAULT_PORTS):
     """返回 (精灵记录列表, warnings, 首包时间戳, 仓库列表)。"""
     with open(pcap_path, "rb") as f:
         data = f.read()
-    streams = server_streams(data)
+    streams = server_streams(data, port=ports)
     records, warehouse, warnings = find_pet_records(streams)
     pets = []
     for raw, source in records:
@@ -109,7 +123,7 @@ def decode_progression(pets, files, warnings):
     return mismatched
 
 
-def run(pcap_path, code, downloader, out_dir, log=print, replace=False):
+def run(pcap_path, code, downloader, out_dir, log=print, replace=False, ports=DEFAULT_PORTS):
     """replace=False（默认）时把本次抓到的精灵并入已有的 roster.json，见 roster_merge。"""
     decoded = None
     if code:
@@ -119,7 +133,7 @@ def run(pcap_path, code, downloader, out_dir, log=print, replace=False):
             log("阵型代码有误：%s" % e)
             return 1
     try:
-        pets, warnings, captured_at, warehouse = load_pets(pcap_path)
+        pets, warnings, captured_at, warehouse = load_pets(pcap_path, ports=ports)
     except (OSError, PcapError, MessageError) as e:
         log("读取抓包失败：%s" % e)
         return 1
@@ -236,12 +250,19 @@ def main(argv=None, admin=is_admin, capture=run_capture):
     p.add_argument("--cache", default=os.path.join(HERE, "cache"), help="资源缓存目录（默认为程序目录下的 cache）")
     p.add_argument("--capture-dir", default=os.path.join(HERE, "capture"),
                    help="自动抓包时抓包文件的保存目录（默认为程序目录下的 capture）")
+    p.add_argument("--ports", default="8000,8001",
+                   help="游戏服务器端口，逗号分隔（默认 8000,8001，同时兼容 My奥奇传说Pro 与 Air奥奇传说）")
     p.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载资源")
     p.add_argument("--delay", type=float, default=0.5, help="两次请求之间的最小间隔（秒）")
     p.add_argument("--replace", action="store_true",
                    help="覆盖已有的 roster.json/xlsx（默认把本次抓到的精灵并入已有导出）")
     a = p.parse_args(argv)
     try:
+        try:
+            ports = _parse_ports(a.ports)
+        except ValueError as e:
+            print("端口参数有误：%s" % e)
+            return 1
         if a.code:
             try:
                 decode(a.code)
@@ -254,13 +275,19 @@ def main(argv=None, admin=is_admin, capture=run_capture):
                 print("抓包需要管理员权限，请用管理员 PowerShell 运行，或用 --pcap 读取已有文件")
                 return 1
             try:
-                pcap = capture(a.capture_dir)
+                try:
+                    pcap = capture(a.capture_dir, ports=ports)
+                except TypeError:
+                    pcap = capture(a.capture_dir)
             except CaptureError as e:
                 print("抓包失败：%s" % e)
                 return 1
             print("抓包文件：%s（下次可用 --pcap 直接解析）" % pcap)
+        run_kwargs = {"replace": a.replace}
+        if ports != DEFAULT_PORTS:
+            run_kwargs["ports"] = ports
         return run(pcap, a.code, Downloader(a.cache, delay=a.delay, refresh=a.refresh), a.out,
-                   replace=a.replace)
+                   **run_kwargs)
     except KeyboardInterrupt:
         print("已取消")
         return 1

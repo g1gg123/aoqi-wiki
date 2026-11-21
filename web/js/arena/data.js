@@ -419,6 +419,15 @@ export function jobRequest(form) {
     }
   }
   if (kind === "sweep_all" && values.only) body.only = values.only;
+  const title = values.title === null || values.title === undefined ? "" : String(values.title).trim();
+  if (title) {
+    if (title.length > 64 || /[\x00-\x1f]/.test(title)) {
+      return { error: "窗口标题不能含控制字符且不超过 64 字" };
+    }
+    body.title = title;
+  }
+  if (values.foreground) body.foreground = true;
+  if (values.assume_lobby) body.assume_lobby = true;
   return body;
 }
 

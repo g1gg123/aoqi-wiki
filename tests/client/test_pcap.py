@@ -80,3 +80,12 @@ def test_upstream_and_other_ports_filtered():
     data = pcapng([up, other, down])
     assert len(tcp_streams(data)) == 3
     assert [s.data for s in server_streams(data)] == [b"down"]
+
+
+def test_server_streams_supports_multi_port_for_air_aoqi():
+    down_8000 = ether(ip_tcp("111.231.140.105", "192.168.3.8", 8000, 63527, 1, b"my"))
+    down_8001 = ether(ip_tcp("124.222.112.146", "192.168.3.8", 8001, 61695, 1, b"air"))
+    other = ether(ip_tcp("1.1.1.1", "192.168.3.8", 443, 2, 1, b"tls"))
+    data = pcapng([down_8000, down_8001, other])
+    assert [s.data for s in server_streams(data, port=(8000, 8001))] == [b"my", b"air"]
+    assert [s.data for s in server_streams(data, port=8001)] == [b"air"]

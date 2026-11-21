@@ -314,3 +314,200 @@ def test_run_batch_build_deps_passes_foreground_flag(monkeypatch):
         10, 20, "tmp/out", "wm_char", lambda _m: None, {},
     )
     assert created == [(20, 10, False)]
+
+
+# ================================================================ 6. sweep / sweep_all / rank_capture Air 加固
+
+
+def test_sweep_make_clicker_passes_top_and_falls_back_for_stubs(monkeypatch):
+    from tools.arena_rank import sweep
+
+    seen = []
+
+    class _FullClicker(object):
+        def __init__(self, target, top=None, foreground=False):
+            seen.append((target, top, foreground))
+
+    monkeypatch.setattr(sweep.ui, "Clicker", _FullClicker)
+    sweep._make_clicker(20, top=10)
+    sweep._make_clicker(20, top=10, foreground=True)
+    assert seen == [(20, 10, False), (20, 10, True)]
+
+    stub_seen = []
+
+    class _StubClicker(object):
+        def __init__(self, target):
+            stub_seen.append(target)
+
+    monkeypatch.setattr(sweep.ui, "Clicker", _StubClicker)
+    sweep._make_clicker(20, top=10)
+    assert stub_seen == [20]
+
+
+def test_sweep_click_step_reactivates_and_foreground_fallbacks_on_last_retry(monkeypatch):
+    from tools.arena_rank import sweep
+
+    reactivations = []
+    fg_clicks = []
+    bg_clicks = []
+
+    class _DummyClicker(object):
+        foreground = False
+        target = 20
+
+        def click(self, x, y):
+            bg_clicks.append((x, y))
+
+    monkeypatch.setattr(sweep.ui, "wait_until_restored", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sweep.ui, "sleep", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sweep.ui, "save_current", lambda *_a, **_kw: "debug.bmp")
+    monkeypatch.setattr(sweep, "_dismiss_unexpected", lambda *_a, **_kw: False)
+    monkeypatch.setattr(sweep, "_reactivate_clicker", lambda hwnd, clicker: reactivations.append((hwnd, clicker.target)))
+
+    def fake_fg_click(hwnd, x, y, log=None):
+        fg_clicks.append((hwnd, x, y))
+        return True
+
+    monkeypatch.setattr(sweep, "_foreground_click_once", fake_fg_click)
+    # 前 4 次失败，第 5 次（最后一次重试，走前台兜底）成功
+    calls = {"n": 0}
+
+    def fake_wait(hwnd, state, timeout=20.0, log=None):
+        calls["n"] += 1
+        return (calls["n"] >= 9, 0.1)
+
+    monkeypatch.setattr(sweep.ui, "wait_for_state", fake_wait)
+
+    step = {"kind": "click", "x": 764, "y": 60, "wait": 0.1,
+            "note": "关闭第 1 名守阵弹窗", "expect": "arena_detail",
+            "timeout": 2.0, "retry": True, "retry_mode": "wait"}
+    ok, _elapsed = sweep._do_click_step(_DummyClicker(), 100, step, lambda _m: None)
+    assert ok is True
+    assert len(reactivations) == 4
+    assert fg_clicks == [(100, 764, 60)]
+    assert len(bg_clicks) == 4
+
+
+def test_sweep_turn_page_reactivates_and_foreground_fallbacks(monkeypatch):
+    from tools.arena_rank import sweep
+
+    reactivations = []
+    fg_clicks = []
+    bg_clicks = []
+
+    class _DummyClicker(object):
+        foreground = False
+        target = 20
+
+        def click(self, x, y):
+            bg_clicks.append((x, y))
+
+    monkeypatch.setattr(sweep.ui, "wait_until_restored", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sweep.ui, "sleep", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sweep.ui, "wait_for_state", lambda *_a, **_kw: (True, 0.1))
+    monkeypatch.setattr(sweep, "_reactivate_clicker", lambda hwnd, clicker: reactivations.append(hwnd))
+    monkeypatch.setattr(sweep, "_foreground_click_once",
+                        lambda hwnd, x, y, log=None: fg_clicks.append((hwnd, x, y)) or True)
+
+    sigs = iter([(1, 1, 1), (1, 1, 1), (1, 1, 1), (9, 9, 9)])
+    monkeypatch.setattr(sweep.ui, "page_signature", lambda *_a, **_kw: next(sigs))
+
+    step = {"kind": "page", "x": 553, "y": 506, "wait": 0.5,
+            "note": "下一页", "expect": "paiwei_rank", "indicator": (470, 488, 560, 520)}
+    assert sweep._turn_page(_DummyClicker(), 100, step, lambda _m: None) is True
+    assert reactivations == [100, 100]
+    assert len(bg_clicks) == 2
+    assert fg_clicks == [(100, 543, 506)]
+
+
+def test_sweep_all_logs_window_and_saves_tag_on_lobby_check(monkeypatch, capsys):
+    from tools.arena_rank import sweep_all
+
+    captured = {}
+
+    def fake_gate(hwnd, state, **kwargs):
+        captured.update(kwargs)
+        return False
+
+    monkeypatch.setattr(sweep_all.capture, "is_admin", lambda: True)
+    monkeypatch.setattr(sweep_all.win32, "enable_dpi_awareness", lambda: None)
+    monkeypatch.setattr(sweep_all.win32, "find_window", lambda title=None: 500)
+    monkeypatch.setattr(sweep_all.win32, "window_title", lambda hwnd: "Air奥奇传说")
+    monkeypatch.setattr(sweep_all.win32, "client_size", lambda hwnd: (960, 600))
+    monkeypatch.setattr(sweep_all.ui, "wait_until_restored", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sweep_all.ui, "viewport_size", lambda hwnd: (960, 560))
+    monkeypatch.setattr(sweep_all.ui, "find_cef_target", lambda hwnd: 503)
+    monkeypatch.setattr(sweep_all.ui, "require_viewport", lambda size: None)
+    monkeypatch.setattr(sweep_all.ui, "require_state", fake_gate)
+
+    assert sweep_all.main(["--title", "Air奥奇传说", "--foreground"]) == 2
+    out = capsys.readouterr().out
+    assert "Air奥奇传说" in out
+    assert "目标=503" in out
+    assert "游戏视口 960x560" in out
+    assert captured.get("save_tag") == "not-lobby"
+
+
+def test_rank_capture_check_prints_target_and_offset(monkeypatch, capsys):
+    from tools.arena_rank import rank_capture
+
+    monkeypatch.setattr(rank_capture.capture, "is_admin", lambda: False)
+    monkeypatch.setattr(rank_capture.win32, "enable_dpi_awareness", lambda: None)
+    monkeypatch.setattr(rank_capture.win32, "find_window", lambda title=None: 500)
+    monkeypatch.setattr(rank_capture.win32, "window_title", lambda hwnd: "Air奥奇传说")
+    monkeypatch.setattr(rank_capture.win32, "client_size", lambda hwnd: (960, 600))
+    monkeypatch.setattr(rank_capture.ui, "viewport_size", lambda hwnd: (960, 560))
+    monkeypatch.setattr(rank_capture.ui, "find_cef_target", lambda hwnd: 503)
+    monkeypatch.setattr(rank_capture.ui, "viewport_client_offset", lambda hwnd: (0, 40))
+    monkeypatch.setattr(rank_capture.ui, "probe_state", lambda hwnd, state: (10, 11, 5))
+
+    assert rank_capture.do_check("Air奥奇传说") == 0
+    out = capsys.readouterr().out
+    assert "Air奥奇传说" in out
+    assert "目标=503" in out
+    assert "舞台偏移 (0, 40)" in out
+    assert "大厅指纹：命中 10/11（需要 5）" in out
+
+
+def test_sweep_all_caps_remaining_arena_zones_instead_of_skipping(monkeypatch, tmp_path):
+    """第 1 个战区检测到「更多排名」翻页重复 bug 时，后续 5 个战区改为只抓前 14 名，不再整区跳过。"""
+    import json
+    from tools.arena_rank import sweep, sweep_all
+
+    monkeypatch.setattr(sweep_all.capture, "is_admin", lambda: True)
+    monkeypatch.setattr(sweep_all.win32, "enable_dpi_awareness", lambda: None)
+    monkeypatch.setattr(sweep_all.win32, "find_window", lambda title=None: 500)
+    monkeypatch.setattr(sweep_all.win32, "window_title", lambda hwnd: "Air奥奇传说")
+    monkeypatch.setattr(sweep_all.win32, "client_size", lambda hwnd: (960, 600))
+    monkeypatch.setattr(sweep_all.ui, "wait_until_restored", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sweep_all.ui, "viewport_size", lambda hwnd: (960, 560))
+    monkeypatch.setattr(sweep_all.ui, "find_cef_target", lambda hwnd: 503)
+    monkeypatch.setattr(sweep_all.ui, "require_viewport", lambda size: None)
+    monkeypatch.setattr(sweep_all.ui, "require_state", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sweep_all.ui, "wait_for_state", lambda *_a, **_kw: (True, 0.0))
+    monkeypatch.setattr(sweep_all.time, "sleep", lambda *_a: None)
+
+    seen = []
+
+    def fake_run_one(job, out_dir, ports, raw_dir=None, assume_lobby=False, shot_dir=None,
+                     title=None, foreground=False, click_top=None):
+        seen.append((job["name"], job["mode"], job["top"], click_top))
+        # 第一个战区返回 36 条重复守阵（模拟翻页 bug），其余返回 0
+        dups = 36 if len(seen) == 1 else 0
+        return ("p.pcapng", "d.json", 0, dups)
+
+    monkeypatch.setattr(sweep_all, "run_one", fake_run_one)
+
+    code = sweep_all.main(["--out", str(tmp_path), "--start-delay", "0"])
+    assert code == 0
+    # 7 个任务全部执行，没有整区跳过
+    assert len(seen) == 7
+    assert seen[0] == ("竞技场-经典-战区1", "arena", 50, None)
+    for item in seen[1:6]:
+        assert item[1] == "arena" and item[2] == 50 and item[3] == sweep.ARENA_CLICKABLE_MAX_RANK
+    assert seen[6] == ("排位赛-传说榜前100", "paiwei", 100, None)
+
+    summary = json.loads((tmp_path / "sweep-all-summary.json").read_text(encoding="utf-8"))
+    assert len(summary) == 7
+    assert all(not item.get("skipped") for item in summary)
+    assert all(item.get("capped_top") == sweep.ARENA_CLICKABLE_MAX_RANK for item in summary[1:6])

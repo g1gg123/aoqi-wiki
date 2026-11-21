@@ -49,7 +49,7 @@ set PYTHONIOENCODING=utf-8
   python tools\arena_rank\rank_capture.py check
   echo.
   echo ==== 5 人试点（约 1 分钟）====
-  python tools\arena_rank\rank_capture.py auto --mode arena --field classic --zone 1 --top 5 --out capture\ --parse --raw-dir capture\raw-messages --no-prompt --start-delay 8
+  python tools\arena_rank\rank_capture.py auto --mode arena --field classic --zone 1 --top 5 --out capture\ --parse --raw-dir capture\raw-messages --no-prompt --start-delay 8 %*
   echo ==== 退出码 %ERRORLEVEL% ====
 ) > "%LOG%" 2>&1
 

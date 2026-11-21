@@ -122,6 +122,13 @@ def tcp_streams(data):
     return OrderedDict((k, _assemble(k, m, first_ts[k])) for k, m in segs.items())
 
 
+DEFAULT_GAME_PORTS = (8000, 8001)
+
+
 def server_streams(data, port=8000):
-    """源端口为 port 的下行流列表。"""
-    return [s for k, s in tcp_streams(data).items() if k[1] == port]
+    """源端口匹配 port（支持单个端口 int 或端口集合/元组，如 (8000, 8001)）的下行流列表。"""
+    if isinstance(port, int):
+        ports = (port,)
+    else:
+        ports = tuple(int(p) for p in port)
+    return [s for k, s in tcp_streams(data).items() if k[1] in ports]

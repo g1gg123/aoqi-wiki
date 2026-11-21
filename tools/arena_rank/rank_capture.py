@@ -217,8 +217,16 @@ def do_check(title=None):
         hwnd = win32.find_window(title)
         width, height = win32.client_size(hwnd)
         vw, vh = ui.viewport_size(hwnd)
-        print("游戏窗口：%s（hwnd=%s，客户区 %dx%d，游戏视口 %dx%d）"
-              % (win32.window_title(hwnd), hwnd, width, height, vw, vh))
+        target = ui.find_cef_target(hwnd)
+        offset = ui.viewport_client_offset(hwnd)
+        print("游戏窗口：%s（hwnd=%s，目标=%s，客户区 %dx%d，游戏视口 %dx%d，舞台偏移 %s）"
+              % (win32.window_title(hwnd), hwnd, target, width, height, vw, vh, offset))
+        try:
+            hits, total, need = ui.probe_state(hwnd, "lobby")
+            if need > 0:
+                print("大厅指纹：命中 %d/%d（需要 %d）" % (hits, total, need))
+        except Exception:  # noqa: BLE001 低权限下 PrintWindow 可能失败，不影响环境检查
+            pass
     except win32.Win32Error as exc:
         print("游戏窗口：未找到（%s）" % exc)
     try:
@@ -350,7 +358,10 @@ def do_auto(args):
     capture.start_capture(etl, ports)
     print("抓包已开始（端口 %s），ETL：%s" % (",".join(str(port) for port in ports), etl))
     print("请确认游戏停在【大厅（主页）】。")
-    print("点击会在后台投递，不会抢前台，你可以继续用电脑（ESC 可中止）。")
+    if getattr(args, "foreground", False):
+        print("当前为前台真鼠点击模式（ESC 可中止）。")
+    else:
+        print("点击会在后台投递，不会抢前台，你可以继续用电脑（ESC 可中止）。")
     if not getattr(args, "no_prompt", False):
         wait_enter("准备好了按回车开始……")
     else:

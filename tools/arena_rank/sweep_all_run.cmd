@@ -32,8 +32,9 @@ echo  数据目录：%CD%\capture
 echo ============================================================
 echo 扫：经典竞技场 3 战区前50 + 传奇竞技场 3 战区前50 + 排位赛前100
 echo 约 35~50 分钟，全程后台点击（不抢前台，可继续用电脑）。
-echo 请确认：游戏已登录、停在大厅（主页），窗口不要最小化。
+echo 请确认：Air奥奇传说 / My登录器 已登录、停在大厅（主页），窗口不要最小化。
 echo (Tip: restart the game launcher first for a fresh session - cached rank lists may skip 16_24_O.)
+echo (Extra args supported: e.g. --title Air奥奇传说 --foreground --assume-lobby)
 echo (Progress: double-click tools\arena_rank\watch_log.cmd (or sweep-all-log.txt); Ctrl+C to quit.)
 echo.
 
@@ -50,7 +51,7 @@ set PYTHONIOENCODING=utf-8
   python tools\arena_rank\sweep_all.py --dry-run
   echo.
   echo ==== 全量抓取 ====
-  python tools\arena_rank\sweep_all.py --out capture\
+  python tools\arena_rank\sweep_all.py --out capture\ %*
   echo ==== 退出码 %ERRORLEVEL% ====
 ) > "%LOG%" 2>&1
 

@@ -53,16 +53,18 @@ def build_jobs(only, top_arena, top_paiwei):
 
 
 def run_one(job, out_dir, ports, raw_dir=None, assume_lobby=False, shot_dir=None,
-            title=None, foreground=False):
-    """执行一次「抓包 + 扫榜 + 解析」；返回 (pcap, data_json 或 None, failures)。"""
+            title=None, foreground=False, click_top=None):
+    """执行一次「抓包 + 扫榜 + 解析」；返回 (pcap, data_json 或 None, failures, duplicates)。"""
+    effective_top = min(int(job["top"]), int(click_top)) if click_top else int(job["top"])
     if job["mode"] == "arena":
-        plan = sweep.plan_arena(job["field"], job["zone"], job["top"])
+        plan = sweep.plan_arena(job["field"], job["zone"], effective_top)
     else:
-        plan = sweep.plan_paiwei(job["top"])
+        plan = sweep.plan_paiwei(effective_top)
     etl, pcap = capture.default_paths(out_dir)
     print("\n" + "=" * 70)
-    print("开始：%s（%d 步，约 %.1f 分钟）" % (job["name"], len(plan),
-                                              sweep.estimate_seconds(plan) / 60.0))
+    top_note = "（前 %d 名，已避开第 2 页起翻页 bug）" % effective_top if effective_top < int(job["top"]) else ""
+    print("开始：%s%s（%d 步，约 %.1f 分钟）" % (job["name"], top_note, len(plan),
+                                                sweep.estimate_seconds(plan) / 60.0))
     print("=" * 70)
     extra_kwargs = {}
     if title:
@@ -99,9 +101,9 @@ def run_one(job, out_dir, ports, raw_dir=None, assume_lobby=False, shot_dir=None
             parse.dump_raw_messages(messages, os.path.join(raw_dir, job["name"]))
         print(parse.coverage_summary(result))
         if job["mode"] == "arena":
-            checks = parse.validate_expected(result, arena_top=job["top"])
+            checks = parse.validate_expected(result, arena_top=effective_top)
         else:
-            checks = parse.validate_expected(result, qc_top=job["top"])
+            checks = parse.validate_expected(result, qc_top=effective_top)
         print("目标核对：")
         for ok, text in checks:
             print("  [%s] %s" % ("通过" if ok else "不足", text))
@@ -172,11 +174,26 @@ def main(argv=None):
     except ui.UiError as exc:
         print(exc)
         return 2
+    try:
+        win_title = win32.window_title(hwnd)
+    except Exception:  # noqa: BLE001
+        win_title = ""
+    try:
+        target = ui.find_cef_target(hwnd)
+    except Exception:  # noqa: BLE001
+        target = hwnd
+    try:
+        client_w, client_h = win32.client_size(hwnd)
+    except Exception:  # noqa: BLE001
+        client_w, client_h = size
+    print("窗口：%s（hwnd=%s，目标=%s，客户区 %dx%d，游戏视口 %dx%d）"
+          % (win_title or "<未知>", hwnd, target, client_w, client_h, size[0], size[1]))
     if not ui.require_state(hwnd, "lobby", timeout=3.0, log=print,
-                            assume=args.assume_lobby):
+                            assume=args.assume_lobby, save_tag="not-lobby"):
         return 2
-    print("共 %d 个任务，游戏窗口正常。点击全部在后台投递（不抢前台），ESC 可中止当前战区。"
-          % len(jobs))
+    mode_note = "前台真鼠点击模式（会短暂切到游戏窗口）" if args.foreground else "点击全部在后台投递（不抢前台）"
+    print("共 %d 个任务，游戏窗口正常。%s，ESC 可中止当前战区。"
+          % (len(jobs), mode_note))
     print("提示：整个流程约 40~60 分钟，期间可以正常使用电脑，但不要移动/缩放登录器窗口。")
     for index in range(args.start_delay, 0, -1):
         print("%d 秒后开始……" % index)
@@ -185,38 +202,46 @@ def main(argv=None):
     raw_dir = os.path.join(args.out, "raw-messages") if args.raw else None
     arena_blocked = False
     for job in jobs:
-        if job["mode"] == "arena" and arena_blocked:
-            print("\n跳过 %s：前面的竞技场任务已检测到「更多排名」翻页按钮映射错误（客户端 bug，"
-                  "翻页后仍打开第 1 页玩家），继续跑只会重复抓同一批人。等游戏修复后重跑竞技场即可。"
-                  % job["name"])
-            summary.append({"job": job["name"], "pcap": None, "data": None,
-                            "state_failures": 0, "skipped": "arena-page-bug"})
-            continue
+        capped_top = None
+        if job["mode"] == "arena" and arena_blocked and int(job["top"]) > sweep.ARENA_CLICKABLE_MAX_RANK:
+            capped_top = sweep.ARENA_CLICKABLE_MAX_RANK
+            print("\n提示：前面的竞技场任务已检测到「更多排名」第 2 页起翻页重复 bug，%s 改为只抓前 %d 名"
+                  "（跳过第 %d~%d 名，避免重复点击）。"
+                  % (job["name"], capped_top, capped_top + 1, int(job["top"])))
         ready, _elapsed = ui.wait_for_state(hwnd, "lobby", timeout=5.0)
         if ready is False:
-            print("当前不在大厅（可能上一个战区没恢复到大厅），请手动回到大厅后按回车继续……")
-            try:
-                input()
-            except EOFError:
-                pass
+            if args.assume_lobby:
+                print("（--assume-lobby：未命中大厅指纹，按当前已在大厅继续执行 %s）" % job["name"])
+            else:
+                print("当前不在大厅（可能上一个战区没恢复到大厅），请手动回到大厅后按回车继续……")
+                try:
+                    input()
+                except EOFError:
+                    pass
         run_extra = {}
         if args.title:
             run_extra["title"] = args.title
         if args.foreground:
             run_extra["foreground"] = True
+        if capped_top is not None:
+            run_extra["click_top"] = capped_top
         pcap, data_json, failures, duplicates = run_one(job, args.out, ports, raw_dir,
                                                          args.assume_lobby, args.shot_dir,
                                                          **run_extra)
-        summary.append({"job": job["name"], "pcap": pcap,
+        item_summary = {"job": job["name"], "pcap": pcap,
                         "data": data_json, "state_failures": failures,
-                        "duplicates": duplicates})
-        if job["mode"] == "arena" and duplicates >= 5:
+                        "duplicates": duplicates}
+        if capped_top is not None:
+            item_summary["capped_top"] = capped_top
+        summary.append(item_summary)
+        if job["mode"] == "arena" and duplicates >= 5 and not arena_blocked:
             arena_blocked = True
             rest_arena = sum(1 for item in jobs[jobs.index(job) + 1:]
                              if item["mode"] == "arena")
             print("\n警告：检测到 %d 条重复守阵（同一玩家被重复打开），判断为客户端「更多排名」"
-                  "翻页 bug；后续 %d 个竞技场任务将跳过（排位赛仍会继续跑）。"
-                  % (duplicates, rest_arena))
+                  "翻页 bug；后续 %d 个竞技场任务将自动改为只抓前 %d 名（跳过第 2 页起重复格子，"
+                  "不再整区跳过；排位赛仍照常全量抓取）。"
+                  % (duplicates, rest_arena, sweep.ARENA_CLICKABLE_MAX_RANK))
         time.sleep(2.0)
     summary_path = os.path.join(args.out, "sweep-all-summary.json")
     with open(summary_path, "w", encoding="utf-8") as stream:
@@ -227,8 +252,10 @@ def main(argv=None):
             print("  %-16s 跳过（%s）" % (item["job"], item["skipped"]))
             continue
         extra = ""
+        if item.get("capped_top"):
+            extra += "，只抓前 %d 名" % item["capped_top"]
         if item.get("duplicates"):
-            extra = "，重复守阵 %d 条" % item["duplicates"]
+            extra += "，重复守阵 %d 条" % item["duplicates"]
         print("  %-16s 失败校验 %d 次%s → %s"
               % (item["job"], item["state_failures"], extra, item["data"]))
     return 0

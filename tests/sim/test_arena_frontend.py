@@ -26,7 +26,7 @@ def test_arena_data_selftest():
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, "守阵页纯函数自检失败：\n" + out
-    assert "通过 145/145" in out, out
+    assert "通过 148/148" in out, out
 
 
 def test_arena_route_registered_and_home_entry():

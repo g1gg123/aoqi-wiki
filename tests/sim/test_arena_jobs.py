@@ -572,3 +572,70 @@ def test_validate_request_rejects_kind_param_mismatch():
         with pytest.raises(ValueError):
             arena_jobs.validate_request(body)
     assert arena_jobs.validate_request({"kind": "dry_run", "only": "paiwei"})["only"] == "paiwei"
+
+
+def test_air_client_flags_passthrough_end_to_end(tmp_path, monkeypatch):
+    """Air奥奇传说 选项（title / foreground / assume_lobby）从请求校验、launch 到 run_job 全链路透传。"""
+    from arena_rank import run_job
+
+    params = arena_jobs.validate_request({
+        "kind": "sweep_all",
+        "only": "paiwei",
+        "title": "  Air奥奇传说  ",
+        "foreground": True,
+        "assume_lobby": True,
+    })
+    assert params["title"] == "Air奥奇传说"
+    assert params["foreground"] is True
+    assert params["assume_lobby"] is True
+
+    # 非法 title 拒绝
+    with pytest.raises(ValueError):
+        arena_jobs.validate_request({"kind": "pilot", "title": "Air\nBad"})
+    with pytest.raises(ValueError):
+        arena_jobs.validate_request({"kind": "pilot", "title": "A" * 65})
+
+    launched = {}
+
+    def fake_runner(command, need_admin):
+        launched["command"] = command
+        launched["need_admin"] = need_admin
+
+    cmd = arena_jobs.launch(str(tmp_path), str(tmp_path / "jobs"), "20261121-183000", params, fake_runner)
+    assert launched["need_admin"] is True
+    assert flag_value(cmd, "--title") == "Air奥奇传说"
+    assert flag_value(cmd, "--foreground") == "1"
+    assert flag_value(cmd, "--assume-lobby") == "1"
+
+    # build_command 对抓取任务透传，对 dry_run 忽略
+    for kind, extra in (("pilot", {}), ("sweep_all", {"only": "classic"}),
+                        ("task", {"task": "paiwei"}), ("fill_missing", {})):
+        sub = run_job.build_command(kind, "capture/", title="Air奥奇传说",
+                                    foreground=True, assume_lobby=True, **extra)
+        assert flag_value(sub, "--title") == "Air奥奇传说"
+        assert "--foreground" in sub and "--assume-lobby" in sub
+
+    dry = run_job.build_command("dry_run", "capture/", title="Air奥奇传说",
+                                foreground=True, assume_lobby=True)
+    assert "--title" not in dry and "--foreground" not in dry and "--assume-lobby" not in dry
+
+    # run_job.main 既接受 --foreground 1 也接受无值开关 --foreground
+    monkeypatch.setattr(run_job.capture, "is_admin", lambda: True)
+    seen = {}
+
+    def fake_popen(command, **kwargs):
+        seen["command"] = command
+        return FakeProcess(["ok"])
+
+    monkeypatch.setattr(run_job.subprocess, "Popen", fake_popen)
+    job_dir = tmp_path / "jobs"
+    code = run_job.main(["--job-dir", str(job_dir), "--job-id", "20261121-183001",
+                         "--kind", "pilot", "--out", "capture/",
+                         "--title", "Air奥奇传说", "--foreground", "1", "--assume-lobby", "1"])
+    assert code == 0
+    assert flag_value(seen["command"], "--title") == "Air奥奇传说"
+    assert "--foreground" in seen["command"] and "--assume-lobby" in seen["command"]
+    state = read_json(str(job_dir / "20261121-183001.json"))
+    assert state["args"]["title"] == "Air奥奇传说"
+    assert state["args"]["foreground"] is True
+    assert state["args"]["assume_lobby"] is True

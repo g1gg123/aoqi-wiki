@@ -92,12 +92,36 @@ def _int_of(value):
     return None
 
 
-def build_command(kind, out, only=None, task=None, ranks=None, top=None, python=None):
+def _bool_of(value):
+    """兼容 bool / "1" / "true" / "yes" / "on" 为 True，其余为 False。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _validate_title(title):
+    """校验可选窗口标题子串；空返回 None，含控制字符或超长抛 ValueError。"""
+    if title in (None, ""):
+        return None
+    text = str(title).strip()
+    if not text:
+        return None
+    if len(text) > 64 or any(ord(ch) < 32 for ch in text):
+        raise ValueError("窗口标题（title）不能含控制字符且不超过 64 字：%r" % (title,))
+    return text
+
+
+def build_command(kind, out, only=None, task=None, ranks=None, top=None, python=None,
+                  title=None, foreground=False, assume_lobby=False):
     """拼出子进程命令行（纯函数）。
 
     参数不合法抛 `ValueError`（中文原因）：未知种类、`only` 不在三选一、
     `ranks` 含数字/逗号/连字符/空格之外的字符、`top` 不是 1~100 的整数、
-    `kind=task` 缺 `task` 或 `task` 不是 7 个任务之一。
+    `kind=task` 缺 `task` 或 `task` 不是 7 个任务之一、`title` 非法。
     """
     if kind not in KINDS:
         raise ValueError("未知的抓取种类：%s（可用：%s）" % (kind, "、".join(KINDS)))
@@ -126,17 +150,29 @@ def build_command(kind, out, only=None, task=None, ranks=None, top=None, python=
             raise ValueError("前 N 名（top）应为 1 到 100 的整数：%r" % (top,))
         if kind != "task":
             raise ValueError("只有单个任务支持指定前 N 名：%s" % kind)
+    clean_title = _validate_title(title)
+    use_foreground = _bool_of(foreground)
+    use_assume_lobby = _bool_of(assume_lobby)
+
+    def _with_client_flags(command):
+        if clean_title:
+            command += ["--title", clean_title]
+        if use_foreground:
+            command += ["--foreground"]
+        if use_assume_lobby:
+            command += ["--assume-lobby"]
+        return command
 
     exe = python or sys.executable
     if kind == "pilot":
-        return [exe, _script(RANK_CAPTURE), "auto", "--mode", "arena", "--field", "classic",
-                "--zone", "1", "--top", "5", "--out", out, "--parse", "--no-prompt",
-                "--start-delay", "8"]
+        return _with_client_flags([exe, _script(RANK_CAPTURE), "auto", "--mode", "arena",
+                                   "--field", "classic", "--zone", "1", "--top", "5",
+                                   "--out", out, "--parse", "--no-prompt", "--start-delay", "8"])
     if kind == "sweep_all":
         command = [exe, _script(SWEEP_ALL), "--out", out]
         if only:
             command += ["--only", only]
-        return command
+        return _with_client_flags(command)
     if kind == "task":
         spec = TASK_BY_KEY[task]
         command = [exe, _script(RANK_CAPTURE), "auto", "--mode", spec["kind"]]
@@ -145,9 +181,10 @@ def build_command(kind, out, only=None, task=None, ranks=None, top=None, python=
         command += ["--top", str(number_top if number_top is not None else spec["top"])]
         if text_ranks:
             command += ["--ranks", text_ranks]
-        return command + ["--out", out, "--parse", "--no-prompt", "--start-delay", "8"]
+        return _with_client_flags(command + ["--out", out, "--parse", "--no-prompt",
+                                             "--start-delay", "8"])
     if kind == "fill_missing":
-        return [exe, _script(FILL_MISSING), "--data", out]
+        return _with_client_flags([exe, _script(FILL_MISSING), "--data", out])
     return [exe, _script(SWEEP_ALL), "--dry-run"]
 
 
@@ -177,7 +214,15 @@ def main(argv=None):
     parser.add_argument("--ranks", default=None, help="只点指定名次（补漏用），例如 1-5,8")
     parser.add_argument("--top", type=int, default=None, help="扫前多少名（1~100）")
     parser.add_argument("--out", default="capture/", help="抓包与数据输出目录")
+    parser.add_argument("--title", default=None,
+                        help="游戏窗口标题子串（缺省自动识别 My奥奇传说Pro / Air奥奇传说）")
+    parser.add_argument("--foreground", nargs="?", const="1", default=None,
+                        help="改用前台真鼠点击（Ruffle/部分窗口后台 PostMessage 无响应时启用）")
+    parser.add_argument("--assume-lobby", dest="assume_lobby", nargs="?", const="1", default=None,
+                        help="跳过大厅指纹校验（确认游戏已停在大厅时启用）")
     args = parser.parse_args(argv)
+    use_foreground = _bool_of(args.foreground)
+    use_assume_lobby = _bool_of(args.assume_lobby)
 
     job_dir = os.path.abspath(args.job_dir)
     job_id = args.job_id
@@ -191,9 +236,16 @@ def main(argv=None):
     log_path = os.path.join(job_dir, job_id + ".log")
     admin = capture.is_admin()
     started = time.time()
+    job_args = {"kind": args.kind, "out": args.out, "only": args.only,
+                "task": args.task, "ranks": args.ranks, "top": args.top}
+    if args.title:
+        job_args["title"] = args.title
+    if use_foreground:
+        job_args["foreground"] = True
+    if use_assume_lobby:
+        job_args["assume_lobby"] = True
     base = {"job_id": job_id, "kind": args.kind,
-            "args": {"kind": args.kind, "out": args.out, "only": args.only,
-                     "task": args.task, "ranks": args.ranks, "top": args.top},
+            "args": job_args,
             "command": [], "pid": os.getpid(), "started": started,
             "finished": None, "exit_code": None, "admin": admin,
             "log": job_id + ".log"}
@@ -208,7 +260,8 @@ def main(argv=None):
     _append_log(log_path, ["==== %s 开始 %s ====" % (KIND_NAMES.get(args.kind, args.kind), when)])
     try:
         command = build_command(args.kind, args.out, only=args.only, task=args.task,
-                                ranks=args.ranks, top=args.top)
+                                ranks=args.ranks, top=args.top, title=args.title,
+                                foreground=use_foreground, assume_lobby=use_assume_lobby)
     except ValueError as exc:
         return fail(2, "参数错误：%s" % exc)
     base["command"] = command

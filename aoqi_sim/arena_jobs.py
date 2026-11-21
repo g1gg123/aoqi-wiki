@@ -73,6 +73,17 @@ def validate_request(body):
         raise ValueError("只有单个任务支持选择任务：%s" % kind)
     if ("ranks" in params or "top" in params) and kind != "task":
         raise ValueError("只有单个任务支持指定名次或前 N 名：%s" % kind)
+    title = body.get("title")
+    if title not in (None, ""):
+        text = str(title).strip()
+        if text:
+            if len(text) > 64 or any(ord(ch) < 32 for ch in text):
+                raise ValueError("窗口标题（title）不能含控制字符且不超过 64 字：%s" % title)
+            params["title"] = text
+    if body.get("foreground"):
+        params["foreground"] = True
+    if body.get("assume_lobby"):
+        params["assume_lobby"] = True
     return params
 
 
@@ -82,12 +93,16 @@ def launch(program_dir, job_dir, job_id, params, runner):
     `need_admin = kind != "dry_run"`；提权与不提权的两种启动方式都在 `webjobs.default_runner` 里。
     """
     extra = [("kind", params.get("kind"))]
-    for key in ("only", "task", "ranks"):
+    for key in ("only", "task", "ranks", "title"):
         if params.get(key):
             extra.append((key, params[key]))
     if params.get("top"):
         extra.append(("top", params["top"]))
     if params.get("out"):
         extra.append(("out", params["out"]))
+    if params.get("foreground"):
+        extra.append(("foreground", "1"))
+    if params.get("assume_lobby"):
+        extra.append(("assume-lobby", "1"))
     return launch_job(program_dir, ("tools", "arena_rank", "run_job.py"), job_id, job_dir,
                       runner, params.get("kind") != "dry_run", extra_args=extra)

@@ -370,3 +370,24 @@ def test_main_passes_replace(monkeypatch):
     monkeypatch.setattr(app, "run", lambda pcap, code, d, out, **kw: seen.update(kw) or 0)
     assert app.main(["--pcap", "a.pcapng", "--replace"], admin=lambda: False) == 0
     assert seen == {"replace": True}
+
+
+def test_roster_captures_and_reads_port_8001_for_air_aoqi(tmp_path, monkeypatch):
+    from aoqi_client.gamemsg import PET_LIST_CMD
+    from tests.client.netbuild import ether, frame, ip_tcp, pcapng
+
+    pkt = ether(ip_tcp("124.222.112.146", "192.168.3.8", 8001, 61695, 1, frame({"_cmd": PET_LIST_CMD, "pl": PETS})))
+    pcap_path = tmp_path / "air-8001.pcapng"
+    pcap_path.write_bytes(pcapng([pkt]))
+    pets, warnings, _ts, _wh = app.load_pets(str(pcap_path))
+    assert len(pets) == len(PETS) and warnings == []
+
+    captured = {}
+
+    def fake_capture(out_dir, ports=None):
+        captured["ports"] = ports
+        return str(pcap_path)
+
+    monkeypatch.setattr(app, "run", lambda pcap, code, d, out, **kw: 0)
+    assert app.main([], admin=lambda: True, capture=fake_capture) == 0
+    assert captured["ports"] == (8000, 8001)

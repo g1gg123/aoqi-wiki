@@ -34,19 +34,43 @@ def _run(runner, args, check=True):
     return r
 
 
-def run_capture(out_dir, wait=default_wait, runner=subprocess.run, port=8000, log=print, now=None):
+DEFAULT_PORTS = (8000, 8001)
+
+
+def _normalize_ports(port, ports):
+    if ports is None:
+        return (int(port),)
+    if isinstance(ports, int):
+        return (int(ports),)
+    result = []
+    for item in ports:
+        value = int(item)
+        if value not in result:
+            result.append(value)
+    if not result:
+        raise CaptureError("至少需要指定一个抓包端口")
+    return tuple(result)
+
+
+def run_capture(out_dir, wait=default_wait, runner=subprocess.run, port=8000, ports=None,
+                log=print, now=None):
     """抓包直到 wait() 返回，返回 pcapng 的路径。出错或中断时也会停止抓包。"""
     os.makedirs(out_dir, exist_ok=True)
+    target_ports = _normalize_ports(port, ports)
     stamp = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
     etl = os.path.abspath(os.path.join(out_dir, "roster-%s.etl" % stamp))
     pcap = etl[:-len(".etl")] + ".pcapng"
     # 上次运行若被直接关掉窗口，pktmon 会一直在后台抓包，先停掉；未在运行时返回非 0，忽略
     _run(runner, ["pktmon", "stop"], check=False)
     _run(runner, ["pktmon", "filter", "remove"])
-    _run(runner, ["pktmon", "filter", "add", "AOQI", "-p", str(port)])
+    if len(target_ports) == 1:
+        _run(runner, ["pktmon", "filter", "add", "AOQI", "-p", str(target_ports[0])])
+    else:
+        for item in target_ports:
+            _run(runner, ["pktmon", "filter", "add", "AOQI%d" % item, "-p", str(item)])
     try:
         _run(runner, ["pktmon", "start", "--capture", "--pkt-size", "0", "-f", etl])
-        log("已开始抓包（端口 %d）" % port)
+        log("已开始抓包（端口 %s）" % ",".join(str(item) for item in target_ports))
         wait()
     finally:
         # start 失败时会话可能并未启动，stop 返回非 0 不能掩盖原来的错误
