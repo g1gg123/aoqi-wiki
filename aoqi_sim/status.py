@@ -151,13 +151,14 @@ class StatusBook(object):
                         if s.source == status.source and s.params.get("owner") == owner
                         and s.shared_key is None), None)
         elif status.name == "疗愈衰减":
-            # 每次获得各存一份，回血时全部份数的扣减量相加后一并移除（精灵试用 trial-24：路因加德一次回血正好少
-            # 小亚咪两份 45%，两份从哪来未定；trial-25 伊丽莎白每次只少一份，且上一份已在回血时用掉）
+            # 每次获得各存一份，回血时全部份数（含不同额度）的扣减量相加后一并移除（2026-11-21 L5 20 场真机 A 级全闭环：
+            # l5-batch2-decay-q1-v2 4/4 场证实不同额度 45%+100%/100%+45% 严格相加；l5-03 2/2 场证实满血触发回血仍消耗；
+            # l5-02b 2/2 场证实扣零一次性清空全部份数）。
             old = None
         elif status.name == "死亡复生":
             # 每份各存一份：每份保留自己的 hp_rate/base_hp（「恢复值 = 效果来源精灵基础生命值上限的指定比例」），
-            # 死亡时按规则 revive_pick 取一份结算并消耗那一份（规格 T15）。合并成一份会变成
-            # 「最后一次获得的参数说了算」——7545 同场先 100% 后 50%，复生数值从 3,565,869 变 1,782,934。
+            # 死亡时按规则 revive_pick（默认 earliest FIFO）取一份结算并消耗那一份（2026-11-21 l5-01a/b/c 6/6 场真机 A 级实证，
+            # 证伪 highest/latest；7545 开战先由天命 927545 拿 50%，后由解神拿 100%）。
             old = None
         elif status.name in PIECE_WISE:
             # 每次获得各存一份、各自计时、按份消耗（与 VALUE_KEYED 的限时条目同一存法）：[免伤] 两份同源时

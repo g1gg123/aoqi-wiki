@@ -201,7 +201,7 @@ CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.ta
               "team.alive_lt_enemy", "enemy.has_dead", "team.job_count_cmp", "event.blocked", "event.crit",
               "owner.target_same_row", "owner.front_adjacent_female", "team.god_element_kinds_gte",
               "enemy.dead_count_lte", "enemy.dead_count_gt", "enemy.any_status", "enemy.same_row_all_dead",
-              "owner.hp_full", "owner.is_servant", "targets.any_shield", "owner.element_target_alive",
+              "owner.hp_full", "owner.is_servant", "targets.any_shield", "target.has_shield", "owner.element_target_alive",
               "enemy.no_action_count_gte", "owner.first_action_battle", "team.same_god_element_gte",
               "team.god_elements_each_and_max_lte", "team.alive_god_element_kinds_gte",
               "event.vigour_before_gte", "event.status", "owner.tag", "owner.not_tag",
@@ -570,7 +570,7 @@ def _check_trigger(t, where, declared=()):
         if key == "enemy.any_status" and not (isinstance(value, str) and value):
             raise PluginError("%s：条件 enemy.any_status 应为非空状态名" % where)
         if key in ("enemy.same_row_all_dead", "owner.front_adjacent_female", "owner.hp_full",
-                   "owner.is_servant", "targets.any_shield", "owner.element_target_alive",
+                   "owner.is_servant", "targets.any_shield", "target.has_shield", "owner.element_target_alive",
                    "owner.first_action_battle") and not isinstance(value, bool):
             raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
         if key == "owner.resist_power_gte" and not (
@@ -880,6 +880,14 @@ def matches(cond, ctx, report_unsupported=None):
             found = any((units.get(uid) if isinstance(uid, str) else uid) is not None
                         and (units.get(uid) if isinstance(uid, str) else uid).shield > 0
                         for uid in targets)
+            if found != want:
+                return False
+            continue
+        if key == "target.has_shield":
+            units = ctx.get("units") or {}
+            t = ctx.get("target")
+            u = units.get(t) if isinstance(t, str) else t
+            found = bool(u is not None and u.shield > 0)
             if found != want:
                 return False
             continue

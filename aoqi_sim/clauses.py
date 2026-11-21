@@ -1884,6 +1884,10 @@ def _conditional_conditions(text, allow_unknown=False):
             key, value, inverse = "owner.element_target_alive", True, None
         elif atom == "攻击目标中有任意目标拥有灵盾值":
             key, value, inverse = "targets.any_shield", True, "targets.any_shield"
+        elif atom == "目标拥有灵盾值":
+            key, value, inverse = "target.has_shield", True, "target.has_shield"
+        elif atom == "目标没有灵盾值":
+            key, value, inverse = "target.has_shield", False, "target.has_shield"
         elif atom == "攻击男性精灵":
             key, value, inverse = "target.sex", "男", "target.sex"
         elif atom == "触发闪避":
@@ -1933,7 +1937,7 @@ def _conditional_conditions(text, allow_unknown=False):
         if inverse is not None:
             inverse_value = (not value) if key in (
                 "owner.has_contract", "actor.hp_full", "owner.hp_full", "owner.front_adjacent_female",
-                "targets.any_shield", "enemy.same_slot_alive") else value
+                "targets.any_shield", "target.has_shield", "enemy.same_slot_alive") else value
             if key == "enemy.no_action_count_gte":
                 # 「数量大于等于N」的反面是「数量小于等于 N-1」
                 inverse_value = max(0, int(value) - 1)
