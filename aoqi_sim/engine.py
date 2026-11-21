@@ -1023,18 +1023,19 @@ class Engine(object):
             if (status.params or {}).get(REMOVE_ON_UNBLOCKED_HIT):
                 self.remove_status(uid, status.name, "受击后未格挡未免疫")
 
-    def _tick(self, uid, unit, preserve=(), only=None):
+    def _tick(self, uid, unit, preserve=(), only=None, skip_piece_wise=False):
         # 被[终湮灵力]绕过或被[免疫]优先挡下的效果不消耗受击次数；其余状态照常递减。
         # only：只递减这些状态实例（出手末按出手扣时传「最后一段受击结算完时」的实例 id 集合）。
         # preserve 按名字逐份挂起：按份建模的同名状态（第十九轮起 [免伤] 每次获得各存一份）在被挡下的那次
         # 受击里必须每一份都保住，只挂起首份会让第二份照常被 tick 吃掉。单份状态与旧写法逐位相同。
+        # skip_piece_wise：只递减非按份状态（免疫无法行动分支先跑一次，按份状态留给出手末）。
         suspended = []
         for name in preserve:
             for status in self.statuses.get_all(uid, name):
                 suspended.append((status, status.duration))
                 status.duration = None
         try:
-            expired = self.statuses.tick(uid, unit, only=only)
+            expired = self.statuses.tick(uid, unit, only=only, skip_piece_wise=skip_piece_wise)
         finally:
             for status, duration in suspended:
                 status.duration = duration
@@ -1094,9 +1095,12 @@ class Engine(object):
             if is_no_action_status(status):
                 if self.statuses.has(uid, "免疫无法行动"):     # 免疫无法行动：不跳过出手，状态照旧递减
                     self._emit({"type": "免疫", "unit": uid, "what": name, "source": "免疫无法行动"})
-                    self._tick(uid, "出手")
+                    # 按份建模的[灵力枷锁]在这一次完整出手里也只消耗 1 份：递减退给本次出手结束的
+                    # `_tick(uid,"出手")`（否则这里吃 1 份、出手末再吃 1 份，一次出手跳 2 次）。
+                    self._tick(uid, "出手", skip_piece_wise=True)
                     return False
                 self._emit({"type": "跳过出手", "unit": uid, "reason": name})
+                # 被跳过也计 1 个完整回合，只消耗 1 份[灵力枷锁]（2026-11-22 l6-02：2 份各跳 1 次）
                 self._tick(uid, "出手")
                 return True
         return False

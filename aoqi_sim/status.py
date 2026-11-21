@@ -85,7 +85,12 @@ VALUE_KEYED = frozenset(("伤害提升", "受伤降低", "受伤提升", "伤害
 # [免伤]：真实口径是「两份同源 = 两份独立、按份消耗」（L3-叠加 Q1a，A−，2026-10-30）：l3fin-s1-1/3 开组里
 # 7213 给 7238 的两份[免伤]各自挡下一次受击（战报 rec9、rec11 都是 0 伤害），关组 l3ss-s1-off-1 一份只挡一个
 # 受击。合并成一份（次数相加 + 持续时间取长）会让第二次受击掉血，是本轮改掉的唯一与真实不符处。
-PIECE_WISE = frozenset(("免伤",))
+# [灵力枷锁]：2026-11-22 L6 12 场真机 A 级铁证（`l6-02-double-lock-stack`，`44568031309`/`44568042208`，
+# 2/2 场逐位一致）：R0 右阵 7185+6575 开战连挂 2 份给左阵白板（抵抗 0），R1 `#06` `ses=-1`、R2 `#14`
+# `ses=-1` 且 `cn.ad=['0_40099_1']`、R3 `#22` `ses=1` 正常出手 ⇒ **按份独立存储与消耗**（2 份跳 2 次，
+# 每次被跳过只消耗 1 份，最后 1 份消耗完才发 `0_40099`），证伪合并/刷新。存储与消耗与[免伤]同一套：
+# `add` 各存一份 + `tick` 一次「出手」只吃一份（先获得的先用），`_skip_action` 每次跳过只递减一份。
+PIECE_WISE = frozenset(("免伤", "灵力枷锁"))
 
 
 class StatusBook(object):
@@ -163,6 +168,7 @@ class StatusBook(object):
         elif status.name in PIECE_WISE:
             # 每次获得各存一份、各自计时、按份消耗（与 VALUE_KEYED 的限时条目同一存法）：[免伤] 两份同源时
             # 是两份独立、各挡一次受击（L3-叠加 Q1a，A−）。合并成一份会让第二次受击掉血。
+            # [灵力枷锁] 同理：`l6-02` 开战 2 份各跳 1 次（2026-11-22 L6 真机 A 级）。
             old = None
         elif status.name in ("生命补给", "气势补给", "天权圣令") or status.name.endswith("·计时"):
             # 每次获得各存一份，各自计时（生命补给等在下一个大回合开始时逐份结算后移除）；
@@ -260,8 +266,13 @@ class StatusBook(object):
             self._by_unit[uid].remove(status)
         return found
 
-    def tick(self, uid, unit, only=None):
-        """按持续单位递减一次；only 不为 None 时只递减这些状态实例（按 id 判，第十七轮）。"""
+    def tick(self, uid, unit, only=None, skip_piece_wise=False):
+        """按持续单位递减一次；only 不为 None 时只递减这些状态实例（按 id 判，第十七轮）。
+
+        skip_piece_wise：跳过按份建模的状态（[免伤]/[灵力枷锁]）。供「免疫无法行动」分支使用——那里
+        先递减一次非按份状态，按份状态的递减留给本次完整出手结束的 `_tick`，否则一次完整出手会吃掉
+        2 份[灵力枷锁]（2026-11-22 L6 真机口径：一次跳过/一次出手只消耗 1 份）。
+        """
         expired = []
         eaten = set()
         for s in list(self._by_unit.get(uid, ())):
@@ -270,7 +281,9 @@ class StatusBook(object):
             if only is not None and id(s) not in only:
                 continue
             if s.name in PIECE_WISE:
-                # 按份消耗：一次「受击」/「受到攻击」只吃掉一份（先获得的先用），其余份留到下次事件。
+                if skip_piece_wise:
+                    continue
+                # 按份消耗：一次「受击」/「受到攻击」/「出手」只吃掉一份（先获得的先用），其余份留到下次事件。
                 # 每份仍保留自己的剩余次数（各自计时），不合并成 max。
                 if s.name in eaten:
                     continue
