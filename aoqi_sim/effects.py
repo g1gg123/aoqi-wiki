@@ -715,6 +715,51 @@ def _power_cost_branch(engine, cost, uid, source):
     return "replace", fallback
 
 
+# 「N 次[强化消除]（目标可消耗 M 点[抵抗之力]令该效果无效）」：抵抗之力**按点逐份独立判定**。
+# 2026-11-22 真机 A 级铁证（`l3f-2a-s6-on-1/2` vs `s6-off-1/2`，4/4 场零误差；顶层复核已剥离初版
+# 坐标误读——左阵三只 position=(0,0),(0,1),(0,2) 同属 x=0 横排，6527 的「敌阵同横排 3 位」条件成立，
+# 成功挂上 [伤害提升·25%]）：6861 超杀 206861 发出 3 次[强化消除]（66 点抵抗）后，6527 打同一 7272 的
+# 核心非破击伤害由 1,756,602 精确降至 1,405,280 = 1/1.25（破击 167,200 不变，格挡/非格挡两态复现）⇒
+#   ① [灵初被动] 不免疫 [强化消除]（tags=("灵初","负面") 正确）；
+#   ② 抵抗 84 < 3×66：第 1 份扣 66 余 18 抵消，第 2 份 18 < 66 付不起 ⇒ 落地并移除 [伤害提升·25%]。
+# 旧实现只调 1 次 _power_cost_branch，84 ≥ 66 直接把整条 3 份吞掉（与真机冲突）。
+CHARGE_WISE_STATUSES = frozenset(("强化消除",))
+
+
+def _apply_charge_wise_status(engine, effect, uid, ctx, source):
+    """「N 次[强化消除]（抵抗之力按点）」：逐份独立付费判定，付不起的那份落地并触发一次移除效果。
+
+    逐份循环里每次只付一次 M 点：付得起 ⇒ 该份被抵消、什么都不落；付不起 ⇒ 以 charges=1 落一份
+    [强化消除]（触发一次「获得状态后」→ 词条移除一份状态），并**立刻清掉这一份已触发的实例**，
+    避免在目标身上残留无用的 [强化消除]。N 份全部抵消时既不留状态、也不触发任何移除。
+    """
+    charges = effect.get("charges") or 1
+    tags = effect.get("tags") or ()
+    params = dict(effect.get("params") or {})
+    landed = 0
+    for _ in range(int(charges)):
+        mode, fallback = _power_cost_branch(engine, effect["cost"], uid, source)
+        if mode == "skip":
+            continue                       # 这一份被抵抗之力抵消（或降级族 type=none）
+        if mode == "replace":              # 降级族「换效果」：这一份不落，改执行 fallback.effects
+            _apply_fallback_effects(engine, fallback, uid, ctx, source)
+            continue
+        if mode == "params":               # 降级族「换数值」：这一份按降级后的参数落
+            params.update(fallback["params"])
+        single = Status(effect["name"], source, stacks=1, max_stacks=effect.get("max_stacks"),
+                        charges=1, duration=effect.get("duration"), tags=tags,
+                        params=dict(params), shared_key=None)
+        if effect.get("record_source") and ctx.get("owner") is not None:
+            single.params["source_uid"] = ctx["owner"].uid
+        engine.add_status(uid, single, source)
+        landed += 1
+        # 即时触发型状态（activate_on_gain）在 add_status 里已经跑完移除效果，实例本身没有后续作用：
+        # 立刻清掉，避免残留（多份连发时也不会累积成同名多实例）。
+        for instance in list(engine.statuses.get_all(uid, effect["name"])):
+            engine.remove_status_instance(uid, instance, source)
+    return landed
+
+
 def _apply_fallback_effects(engine, fallback, uid, ctx, source):
     """降级族「换效果」：把 fallback.effects 施加到同一个目标（逐目标独立）。"""
     for nested in fallback["effects"]:
@@ -1428,6 +1473,12 @@ def apply_effect(engine, effect, targets, ctx, source):
                     params["base_hp"] = base
             fallback = None
             cost = effect.get("cost")
+            if (cost is not None and effect["name"] == "强化消除"
+                    and (effect.get("charges") or 1) > 1):
+                # 「N 次[强化消除]（目标可消耗 M 点[抵抗之力]令该效果无效）」：抵抗之力按点**逐份**判定，
+                # 不能只判一次就把整条 N 份吞掉。见 _apply_charge_wise_status 的注释与真机证据。
+                _apply_charge_wise_status(engine, effect, uid, ctx, source)
+                continue
             if cost is not None:             # 强化之力：够才生效；抵抗之力：够则令效果无效
                 mode, fallback = _power_cost_branch(engine, cost, uid, source)
                 if mode == "skip":

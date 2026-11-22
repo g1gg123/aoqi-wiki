@@ -922,7 +922,8 @@ class Engine(object):
                 self._remove_shared_pool(key)
         return consumed
 
-    def _finish_received_attack(self, uid, preserve=(), hook_dead=False, status_ids=None, pool_keys=None):
+    def _finish_received_attack(self, uid, preserve=(), hook_dead=False, status_ids=None, pool_keys=None,
+                                settled=()):
         """一次出手的所有段结算后，按目标消耗「受击」「受到攻击」类次数并递减时长。
 
         第十七轮（2026-11-09）改口径：「持续N次受击」的消耗单位由「每段」改为「每次出手 × 每个目标」——
@@ -943,7 +944,11 @@ class Engine(object):
         consumed = None
         if self.rules["hit_tick"] == "per_action" and not hook_dead:
             self._tick(uid, "受击", preserve=preserve, only=status_ids)
-            consumed = self._consume_shared_statuses(uid, "受击", preserve=preserve, only_pools=pool_keys)
+            # 共享池扣次：同一出手里跨到下一个不同目标时已由 `_settle_shared_pool_on_target_switch`
+            # 当场扣过（2026-11-22 l3f-4a 真机：跨目标立刻破池），这里只补扣还没结算的目标。
+            if uid not in set(settled):
+                consumed = self._consume_shared_statuses(uid, "受击", preserve=preserve,
+                                                         only_pools=pool_keys)
         self._consume_shared_statuses(uid, "受到攻击", preserve=preserve)
         self._tick(uid, "受到攻击", preserve=preserve)
         return consumed
@@ -955,6 +960,36 @@ class Engine(object):
         frame = self.execute_hit_record_stack[-1]
         frame["status_ids"][uid] = {id(status) for status in self.statuses.all(uid)}
         frame["pool_keys"][uid] = set(self.shared_status_pools)
+
+    def _settle_shared_pool_on_target_switch(self, uid):
+        """同一出手内跨到「下一个不同目标」时，前一个目标的「受击」共享池扣次**立即结算**。
+
+        真机 A 级铁证（2026-11-22 `l3f-4a-pool1-multiseg-1/2`，2/2 场一致）：R1 `#5` `7056` 授予全阵女性
+        1 次共享 `[免疫]`（持有者 `7056` + `7410`）；R1 `#6` `6802` 单次出手 `206802` 打中 `7056`（t0）与
+        `7410`（t1）：**`t0 7056 isIm=1`（吃掉共享池）、`t1 7410 isIm=0`（当次出手内立刻破池掉盾**
+        `-896,189`/`-920,750`）**。⇒ `remaining=1` 的池不能在整次出手末尾才扣，否则同一出手会同时免疫
+        两个目标（旧行为：两个目标都 isIm=1）。
+
+        口径：**同一目标的连续多段仍合并为 1 次**（该目标不再出现于后续段时才结算一次）；
+        `per_segment` 回退口径、出手之外的单独 `strike`（`_consume_hit_segment` 当场扣）都不受影响。
+        「受击」类**状态时长**递减仍留在出手末的 `_finish_received_attack`（只把共享池扣次提前）。
+        """
+        if self.rules["hit_tick"] != "per_action" or not self.execute_hit_record_stack:
+            return
+        frame = self.execute_hit_record_stack[-1]
+        if uid in frame["shared_settled"] or uid in frame["hook_dead"]:
+            return                      # 已结算；或该目标在「受击」钩子里被打死（沿用旧的不递减格）
+        if uid not in frame["pool_keys"]:
+            return                      # 本次出手还没有结算过该目标的受击段
+        frame["shared_settled"].add(uid)
+        preserve = ()
+        if self.execute_preserve_status_stack:
+            preserve = self.execute_preserve_status_stack[-1].get(uid, ())
+        consumed = self._consume_shared_statuses(uid, "受击", preserve=preserve,
+                                                 only_pools=frame["pool_keys"].get(uid))
+        event = frame["events"].get(uid)
+        if event is not None:
+            event["shared_pool"] = consumed
 
     def _hit_tick_per_action(self):
         """「受击」是否按出手×目标扣：规则项为 per_action，且当前在出手帧内（出手外的单次 strike 自成一次出手）。"""
@@ -1755,7 +1790,8 @@ class Engine(object):
         morph_revert = morph is not None and morph.params.get("revert") == "出手"
         hit_targets = set()
         preserved_statuses = {}
-        hit_record = {"events": {}, "hook_dead": set(), "status_ids": {}, "pool_keys": {}}
+        hit_record = {"events": {}, "hook_dead": set(), "status_ids": {}, "pool_keys": {},
+                      "shared_settled": set()}
         self.execute_target_stack.append(hit_targets)
         self.execute_preserve_status_stack.append(preserved_statuses)
         self.execute_hit_record_stack.append(hit_record)
@@ -1772,7 +1808,8 @@ class Engine(object):
                             target_uid, preserved_statuses.get(target_uid, ()),
                             hook_dead=target_uid in hit_record["hook_dead"],
                             status_ids=hit_record["status_ids"].get(target_uid),
-                            pool_keys=hit_record["pool_keys"].get(target_uid))
+                            pool_keys=hit_record["pool_keys"].get(target_uid),
+                            settled=hit_record["shared_settled"])
                         event = hit_record["events"].get(target_uid)
                         if event is not None and consumed is not None:
                             event["shared_pool"] = consumed
@@ -1936,8 +1973,13 @@ class Engine(object):
                 self.current_target_count = len(merged)
         segment_counts = {}
         try:
+            previous_target = None
             for round_index, round_targets in enumerate(rounds):
                 for i, tuid in enumerate(round_targets):
+                    if previous_target is not None and tuid != previous_target:
+                        # 同一出手内跨到下一个不同目标：前一个目标的共享池扣次立即结算（l3f-4a，见函数注释）
+                        self._settle_shared_pool_on_target_switch(previous_target)
+                    previous_target = tuid
                     if skill["multiplier"] is None and split_total is None:
                         self.unsupported("技能 %s 的伤害倍率未知" % skill["id"], source)
                         if not applied:
