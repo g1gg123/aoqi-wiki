@@ -185,6 +185,12 @@ class StatusBook(object):
             # 所以每份各存一份实例、各自按自己的 duration["unit"] 独立递减；只要还剩任意 1 份即视为隐身
             # （StatusBook.has 只看有没有），死亡/驱散由 remove() 一次移除全部份数。
             old = None
+        elif status.name == WIDE_ATTACK_STATUS:
+            # 2026-11-23 E6c 真机实证（l2u-e6c-wide-6868-purelc-1/2，battle_id 44589299285 / 44589318579，2/2 场）：
+            # 6868 满 4 层 [轮回灵力] 施放 206868（基础 2 目标），同技触发 2 层与 4 层两条 [广域打击·1]（持续 1 次出手），
+            # 面对 4 只存活可见敌阵实证 2/2 场均命中全部 4 个目标（2+1+1=4），证伪 max_stacks=1 覆盖截断（2+1=3）。
+            # 按份独立存储，各保留自己的 value 与 duration；出手时 engine._execute 汇总 get_all 全部份数并各自按 duration 计时。
+            old = None
         elif status.name in ("生命补给", "气势补给", "天权圣令") or status.name.endswith("·计时"):
             # 每次获得各存一份，各自计时（生命补给等在下一个大回合开始时逐份结算后移除）；
             # 「·计时」是「前N个大回合各挂一份、每份持续N个完整回合」写法用的独立计时状态，

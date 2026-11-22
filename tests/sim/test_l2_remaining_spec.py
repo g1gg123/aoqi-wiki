@@ -45,33 +45,60 @@ def _attack_hits(engine, skill, kind="ultimate"):
     return [(e["target"], e["segment"]) for e in engine.log[before:] if e["type"] == "伤害"]
 
 
-# ---- 1. 集中⑧：解神优先全目标锁定并无视[集中]与[隐身] ----
+# ---- 1. 集中⑧：解神优先全目标锁定并无视[集中]与[隐身]（阶段 1 自然配额仍扣除[隐身]） ----
 
 def test_jieshen_locks_all_main_and_wide_targets_ignoring_focus_and_hidden():
-    """敌阵 4 人：1:2 持[集中·全体]，1:3 持[解神掌控]且[隐身]；
-    攻击者持[解神印记] + count=2 + [广域打击·2] ⇒ 4 段全落 1:3，集中持有者 1:2 0 段。"""
-    enemies = [
+    """2026-11-22 真机 A 级口径（l2-focus-n1 4/4 + l2-mihuo-q1 3/3 + l2u-e1-jieshen-3e-ctrl 2/2）：
+    阶段 1 按可见敌方池定自然配额（含隐身解神者本身在内的一切[隐身]单位均不计入，全隐除外），
+    阶段 2 将全部配额锁定到解神目标并无视[集中]与[隐身]：
+    - 3 可见 + 1 隐身解神(1:3) + count=2 + [广域打击·2] ⇒ 3 段全落 1:3，集中持有者 1:2 0 段；
+    - 2 可见 + 1 隐身解神(1:3) + count=2 + [广域打击·2] ⇒ 2 段全落 1:3；
+    - 4 可见（含 1:3 未隐身） + count=2 + [广域打击·2] ⇒ 4 段全落 1:3。"""
+    enemies_4 = [
         make_unit(1, 2, 0, hp=BIG),
         make_unit(1, 3, 1, hp=BIG),
         make_unit(1, 4, 2, hp=BIG),
         make_unit(1, 5, 3, hp=BIG),
     ]
-    engine = _make_engine(enemies)
+    # 3 可见 + 1 隐身解神（对应 l2-focus-n1 4/4 与 l2-mihuo-q1 3/3）
+    engine = _make_engine(enemies_4)
     _add(engine, ATTACKER, "解神印记")
     _add(engine, "1:2", "集中·全体")
     _add(engine, "1:3", "解神掌控")
     _add(engine, "1:3", "隐身")
     _add(engine, ATTACKER, WIDE_ATTACK_STATUS, duration={"unit": "出手", "left": 1}, params={"value": 2})
     hits = _attack_hits(engine, {"id": 207266, "count": 2, "multiplier": 1.0})
-    assert hits == [("1:3", 1), ("1:3", 2), ("1:3", 3), ("1:3", 4)]
-    assert engine.current_target_count == 4
+    assert hits == [("1:3", 1), ("1:3", 2), ("1:3", 3)]
+    assert engine.current_target_count == 3
+
+    # 2 可见 + 1 隐身解神（对应 l2u-e1-jieshen-3e-ctrl 2/2）
+    engine_3 = _make_engine(enemies_4[:3])
+    _add(engine_3, ATTACKER, "解神印记")
+    _add(engine_3, "1:2", "集中·全体")
+    _add(engine_3, "1:3", "解神掌控")
+    _add(engine_3, "1:3", "隐身")
+    _add(engine_3, ATTACKER, WIDE_ATTACK_STATUS, duration={"unit": "出手", "left": 1}, params={"value": 2})
+    hits_3 = _attack_hits(engine_3, {"id": 207266, "count": 2, "multiplier": 1.0})
+    assert hits_3 == [("1:3", 1), ("1:3", 2)]
+    assert engine_3.current_target_count == 2
+
+    # 4 可见（1:3 未隐身，对应 wide-q2-7266-main 3/3）
+    engine_vis = _make_engine(enemies_4)
+    _add(engine_vis, ATTACKER, "解神印记")
+    _add(engine_vis, "1:2", "集中·全体")
+    _add(engine_vis, "1:3", "解神掌控")
+    _add(engine_vis, ATTACKER, WIDE_ATTACK_STATUS, duration={"unit": "出手", "left": 1}, params={"value": 2})
+    hits_vis = _attack_hits(engine_vis, {"id": 207266, "count": 2, "multiplier": 1.0})
+    assert hits_vis == [("1:3", 1), ("1:3", 2), ("1:3", 3), ("1:3", 4)]
+    assert engine_vis.current_target_count == 4
 
 
 def test_jieshen_locked_target_count_is_capped_by_alive_enemies():
-    """敌阵仅 1 只存活带[解神掌控]的单位时，count=2 + [广域打击·2] 只打 1 段，不凭空多段。"""
+    """敌阵仅 1 只存活带[解神掌控]（无论是否隐身：全隐时隐身失效）时，count=2 + [广域打击·2] 只打 1 段。"""
     engine = _make_engine([make_unit(1, 3, 1, hp=BIG)])
     _add(engine, ATTACKER, "解神印记")
     _add(engine, "1:3", "解神掌控")
+    _add(engine, "1:3", "隐身")
     _add(engine, ATTACKER, WIDE_ATTACK_STATUS, duration={"unit": "出手", "left": 1}, params={"value": 2})
     hits = _attack_hits(engine, {"id": 207266, "count": 2, "multiplier": 1.0})
     assert hits == [("1:3", 1)]
@@ -372,11 +399,13 @@ def test_priority_status_and_restraint_respect_hidden_unless_all_hidden():
 
 
 def test_jieshen_does_not_count_unrelated_hidden_enemy_and_covers_multiple_jieshen_targets():
-    """集中⑧ 边界：
-    1) 非解神隐身敌方不计入自然目标配额（敌阵 3 人中 1 解神+隐身、1 可见、1 无关隐身 ⇒ count=3 只打 2 段）；
+    """集中⑧ 边界（2026-11-22 真机口径）：
+    1) 任何[隐身]敌方（含隐身解神者与无关隐身者）均不计入阶段 1 自然目标配额（非全隐时）：
+       - 1 隐身解神 + 1 可见 + 1 无关隐身 ⇒ 可见数=1 ⇒ count=3 只打 1 段；
+       - 1 可见解神 + 1 可见 + 1 无关隐身 ⇒ 可见数=2 ⇒ count=3 打 2 段；
     2) 敌阵存在多只解神目标时依次覆盖各解神目标、余位锁定主解神目标，普通敌方 0 段。"""
     enemies = [
-        make_unit(1, 10, 0, hp=BIG),  # 解神掌控 + 隐身
+        make_unit(1, 10, 0, hp=BIG),  # 解神掌控
         make_unit(1, 11, 1, hp=BIG),  # 可见普通
         make_unit(1, 12, 2, hp=BIG),  # 无关隐身普通
     ]
@@ -385,7 +414,13 @@ def test_jieshen_does_not_count_unrelated_hidden_enemy_and_covers_multiple_jiesh
     _add(eng1, "1:10", "解神掌控")
     _add(eng1, "1:10", "隐身")
     _add(eng1, "1:12", "隐身")
-    assert eng1.pick_targets(eng1.units[ATTACKER], {"id": 9921, "count": 3}, 3) == ["1:10", "1:10"]
+    assert eng1.pick_targets(eng1.units[ATTACKER], {"id": 9921, "count": 3}, 3) == ["1:10"]
+
+    eng1_vis = _make_engine(enemies, attacker_slot=6)
+    _add(eng1_vis, ATTACKER, "解神印记")
+    _add(eng1_vis, "1:10", "解神掌控")
+    _add(eng1_vis, "1:12", "隐身")
+    assert eng1_vis.pick_targets(eng1_vis.units[ATTACKER], {"id": 9921, "count": 3}, 3) == ["1:10", "1:10"]
 
     # 敌阵 2 只带[解神印记]（1:10 在横排0，1:12 在横排2）+ 1 只普通可见（1:11）+ [集中·全体]在 1:11
     eng2 = _make_engine(enemies, attacker_slot=6)
@@ -436,3 +471,111 @@ def test_wide_attack_with_row_rule_samples_random_tail_from_remaining_rows():
         assert len(uids) == 3 and uids[2] in {"1:12", "1:13", "1:14", "1:15"}
         extra_seen.add(uids[2])
     assert len(extra_seen) >= 2
+
+
+# ---- 8. 2026-11-22 真机 39 场回归锁：连续出手×灵力迷惑、奇迹连打×灵力迷惑、float 广域打击与双份累加 ----
+
+def test_confuse_persists_across_consecutive_repeat_actions_and_expires_after_last_hit():
+    """灵力迷惑 Q1 真机 A 级（E2a l2u-e2a-mihuo-7607-6645 3/3）：
+    6645 超杀「连续出手 3 次」整串视为 1 次「出手」；持有持续 1 次出手的[灵力迷惑]时，
+    第 1/2/3 击全部自击，且仅在第 3 击结束后到期移除[灵力迷惑]。"""
+    from aoqi_sim.plugins import load_dir
+    plugins = load_dir("plugins")
+    attacker = make_unit(0, 6645, 6, hp=BIG, atk_p=1000, atk_m=1000, race_id=6645, base_race_id=6645)
+    attacker["plugins"] = ["精灵:6645:御界次元"]
+    attacker["skills"]["ultimate"] = {"id": 206645, "count": 1, "multiplier": 0.01}
+    attacker["vigour"] = 100
+    enemy = make_unit(1, 10, 0, hp=BIG)
+    engine = Engine(make_input([attacker, enemy]), plugins, judge=Judge(seed=0))
+    engine.begin()
+    uid = "0:6645"
+    _add(engine, uid, "灵力迷惑", duration={"unit": "出手", "left": 1})
+
+    before = len(engine.log)
+    engine.execute(engine.units[uid], "ultimate", engine.skill_for(engine.units[uid], "ultimate"), from_queue=True)
+    engine._drain_extra()
+    damages = [e for e in engine.log[before:] if e["type"] == "伤害"]
+    assert len(damages) == 3
+    assert [e["target"] for e in damages] == [uid, uid, uid]
+    assert not engine.statuses.has(uid, "灵力迷惑")
+
+
+def test_confuse_expires_after_first_miracle_segment_in_miracle_chain():
+    """灵力迷惑 Q1 真机 A 级（E2b l2u-e2b-mihuo-7076-7266 2/2）：
+    [奇迹连打]每段奇迹独立计为 1 次「出手」；持有持续 1 次出手的[灵力迷惑]时，
+    第 1 段奇迹自击并在段末到期清除[灵力迷惑]，第 2 段奇迹恢复正常攻击敌方。"""
+    from aoqi_sim.plugins import load_dir
+    plugins = load_dir("plugins")
+    attacker = make_unit(0, 7269, 6, hp=BIG, atk_p=1000, atk_m=1000, race_id=7269, base_race_id=7269)
+    attacker["skills"]["ultimate"] = {"id": 207269, "count": 1, "multiplier": 0.01}
+    attacker["vigour"] = 100
+    enemies = [make_unit(1, 10, 0, hp=BIG), make_unit(1, 11, 1, hp=BIG)]
+    engine = Engine(make_input([attacker] + enemies), plugins, judge=Judge(seed=0))
+    engine.begin()
+    uid = "0:7269"
+    _add(engine, uid, "奇迹连打")
+    engine.miracle_own[uid] = "炎"
+    engine.miracle_release[0] = ["炎", "光"]
+    engine.miracle_held[uid] = {"炎", "光"}
+    _add(engine, uid, "灵力迷惑", duration={"unit": "出手", "left": 1})
+
+    before = len(engine.log)
+    engine.execute(engine.units[uid], "ultimate", engine.skill_for(engine.units[uid], "ultimate"), from_queue=True)
+    seg_hits = []
+    cur = None
+    for e in engine.log[before:]:
+        if e["type"] == "奇迹段":
+            cur = e["miracle"]
+        elif e["type"] == "伤害":
+            seg_hits.append((cur, e["target"]))
+    # 第 1 段（炎之奇迹，count=1）全打自己；第 2 段（光之奇迹，count=2）全打敌方
+    assert [t for m, t in seg_hits if m == "炎"] == [uid]
+    light_targets = [t for m, t in seg_hits if m == "光"]
+    assert len(light_targets) == 2 and all(t in ("1:10", "1:11") for t in light_targets)
+    assert not engine.statuses.has(uid, "灵力迷惑")
+
+
+def test_wide_attack_accepts_float_value_from_clauses_and_stacks_additive():
+    """广域打击 float 值修复与同技多份按份叠加（2026-11-22 E4b 6840 34/34 全 4 目标 + 2026-11-23 E6c 6868 2/2 全 4 目标）：
+    1) clauses.py 解析 [广域打击·1] 得到 params={'value': 1.0}（float），count=3 须完整补选到 4 位；
+    2) 6868 206868 满 4 层 [轮回灵力] 同时挂出两份 max_stacks=1 的 [广域打击·1]（与 clauses.py 实际产物一致），
+       StatusBook.add 须按份独立存储而非按 max_stacks=1 截断覆盖，count=2 须补选 +2 到 4 位，出手末一并到期清除；
+    3) 异值异时长两份（[广域打击·1] 持续 1 次出手 + [广域打击·2] 持续 2 次出手）第 1 击累加 +3（2+3=5 位），
+       第 2 击仅剩 [广域打击·2] 补选 +2（2+2=4 位），第 3 击全部到期恢复 2 位。"""
+    enemies = [make_unit(1, 10 + i, i, hp=BIG) for i in range(5)]
+    eng1 = _make_engine(enemies, seed=0)
+    _add(eng1, ATTACKER, WIDE_ATTACK_STATUS, duration={"unit": "出手", "left": 1}, params={"value": 1.0})
+    hits1 = _attack_hits(eng1, {"id": 206840, "count": 3, "multiplier": 1.0})
+    assert len(hits1) == 4 and len({u for u, _ in hits1}) == 4
+
+    # 精确复现 6868 206868 子句产物：max_stacks=1、value=1.0、两份不同 source（子句:6868:ultimate:1 / :2）
+    eng2 = _make_engine(enemies, seed=0)
+    eng2.add_status(ATTACKER, Status(
+        WIDE_ATTACK_STATUS, "插件 子句:6868:ultimate:1", max_stacks=1,
+        duration={"unit": "出手", "left": 1}, tags=("正面",), params={"value": 1.0},
+    ), "插件 子句:6868:ultimate:1")
+    eng2.add_status(ATTACKER, Status(
+        WIDE_ATTACK_STATUS, "插件 子句:6868:ultimate:2", max_stacks=1,
+        duration={"unit": "出手", "left": 1}, tags=("正面",), params={"value": 1.0},
+    ), "插件 子句:6868:ultimate:2")
+    assert len(eng2.statuses.get_all(ATTACKER, WIDE_ATTACK_STATUS)) == 2
+    hits2 = _attack_hits(eng2, {"id": 206868, "count": 2, "multiplier": 1.0})
+    assert len(hits2) == 4 and len({u for u, _ in hits2}) == 4
+    assert eng2.statuses.get_all(ATTACKER, WIDE_ATTACK_STATUS) == []
+
+    # 异值异时长并行独立计时：第 1 击 2+1+2=5 位，第 2 击 2+2=4 位，第 3 击 2 位
+    eng3 = _make_engine(enemies, seed=0)
+    eng3.add_status(ATTACKER, Status(
+        WIDE_ATTACK_STATUS, "srcA", max_stacks=1,
+        duration={"unit": "出手", "left": 1}, tags=("正面",), params={"value": 1.0},
+    ), "srcA")
+    eng3.add_status(ATTACKER, Status(
+        WIDE_ATTACK_STATUS, "srcB", max_stacks=1,
+        duration={"unit": "出手", "left": 2}, tags=("正面",), params={"value": 2},
+    ), "srcB")
+    h_a = _attack_hits(eng3, {"id": 206868, "count": 2, "multiplier": 1.0})
+    assert len(h_a) == 5 and len({u for u, _ in h_a}) == 5
+    h_b = _attack_hits(eng3, {"id": 206868, "count": 2, "multiplier": 1.0})
+    assert len(h_b) == 4 and len({u for u, _ in h_b}) == 4
+    h_c = _attack_hits(eng3, {"id": 206868, "count": 2, "multiplier": 1.0})
+    assert len(h_c) == 2 and len({u for u, _ in h_c}) == 2

@@ -1106,6 +1106,13 @@ class Engine(object):
         self.end_round()
         self._check_end()
 
+    def _has_pending_consecutive_repeat(self, uid):
+        """该单位是否还有尚未执行的技能本体「连续出手」（如 6645 普攻×2 / 超杀×3）后续击次。"""
+        return any(
+            actor_uid == uid and kind.startswith(REPEAT_PREFIX) and ":" not in kind[len(REPEAT_PREFIX):]
+            for actor_uid, kind in self.pending_extra
+        )
+
     def _drain_extra(self):
         """依次执行本次出手后排队的额外出手（连击、连携），其中再排入的也一并执行。"""
         while self.pending_extra:
@@ -1419,11 +1426,13 @@ class Engine(object):
         allow_hidden_fallback = all(
             self.statuses.has(enemy.uid, "隐身") for enemy in self.units.values()
             if enemy.team != u.team and enemy.alive and self._attackable(enemy))
-        # 2026-11-20 官方描述口径（集中⑧ + l2-focus-n1 4/4 真机）：
+        # 2026-11-22 真机 A 级口径（集中⑧：l2-focus-n1 4/4 + l2-mihuo-q1 3/3 + l2u-e1-jieshen-3e-ctrl 2/2）：
         # [解神掌控]/[解神印记]「优先攻击敌阵带有对应状态的精灵（无视[集中]与[隐身]的效果）」：
-        # 敌阵存在对应解神目标时，全目标位（含主选与[广域打击]补选）均锁定到解神目标，不再回落[集中]；
-        # 非解神隐身敌方不计入自然目标配额（全隐时隐身失效照常计入）；多只解神目标时先依次覆盖各解神目标，
-        # 超出部分锁定主解神目标。
+        # 1. 阶段 1（自然目标配额）：仍按常规可见敌方池（排除所有[隐身]敌方，含带解神者本身；全隐时
+        #    allow_hidden_fallback=True 隐身失效照常计入）定自然目标数 n，避免隐身解神单位凭空增加段数
+        #    （真机 207266 count=2+[广域打击·2]：2可见+1隐身7545→2段，3可见+1隐身7545→3段，4可见→4段）；
+        # 2. 阶段 2（解神改写）：将已定出的 n 个目标位（含主选与[广域打击]补选）全部锁定到解神目标，
+        #    无视[集中]与[隐身]；多只解神目标时依次覆盖各解神目标，超出部分锁定主解神目标。
         jieshen = self._jieshen_priority_targets(u)
         if jieshen:
             excluded = set(exclude or ())
@@ -1432,8 +1441,7 @@ class Engine(object):
                 [(enemy.uid, enemy.slot) for enemy in self.units.values()
                  if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
                  and self._attackable(enemy)
-                 and (enemy.uid in jieshen_uids or allow_hidden_fallback
-                      or not self.statuses.has(enemy.uid, "隐身"))],
+                 and (allow_hidden_fallback or not self.statuses.has(enemy.uid, "隐身"))],
                 key=lambda e: (e[1], e[0]),
             )
             n = min(count, len(avail_natural))
@@ -1889,11 +1897,17 @@ class Engine(object):
         self.current_action_critical = False
         self.fire("出手前", actor=u, target=target)
         if auto_targeting and not skill.get("no_attack") and skill.get("count", 1) > 1:
-            wide = self.statuses.get(u.uid, WIDE_ATTACK_STATUS)
-            if wide is not None:
-                extra_count = wide.params.get("value", 0)
-                if isinstance(extra_count, int) and not isinstance(extra_count, bool) and extra_count > 0:
-                    # 2026-11-20 官方描述口径（广域打击 Q1/Q2 + 灵力迷惑 Q1）：
+            wides = self.statuses.get_all(u.uid, WIDE_ATTACK_STATUS)
+            if wides:
+                extra_count = 0
+                for wide in wides:
+                    val = wide.params.get("value", 0)
+                    # clauses.py 解析 [广域打击·N] 时将数值存为 float（如 1.0），须同时接受 int/float（排除 bool）
+                    # 并按层数累加（2026-11-22 E4b 6840 真机 4/4 场 34/34 击全 4 目标实证）。
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                        extra_count += int(val) * max(1, int(wide.stacks or 1))
+                if extra_count > 0:
+                    # 2026-11-20 官方描述口径 + 2026-11-22 E4a/E4b 8 场真机实证（广域打击 Q1/Q2 + 灵力迷惑 Q1）：
                     # 1. 按自然敌方目标集（natural_targets）去重，确保含[集中]并段或[灵力迷惑]自标时
                     #    总目标位数不超过敌阵存活可攻击人数，也不会因 exclude 变成己方 uid 重复选人；
                     # 2. 传 as_tail=True 按官方「群体攻击时，攻击目标数量增加 ARG」扩展总目标尾部；
@@ -1906,8 +1920,17 @@ class Engine(object):
                 # 广域打击 Q1 官方口径：ARG 是增加的目标数量，不扣减 ARG；
                 # 持续时长由状态自身 duration（如「持续1次出手」「持续2次出手」）交由出手末 _tick 到期清除，
                 # 仅对无 duration 的旧兼容状态保持一次性触发后立即移除。
-                if wide.duration is None:
-                    self.remove_status(u.uid, WIDE_ATTACK_STATUS, "广域打击")
+                no_dur = [wide for wide in wides if wide.duration is None]
+                if no_dur:
+                    if len(no_dur) == len(wides):
+                        self.remove_status(u.uid, WIDE_ATTACK_STATUS, "广域打击")
+                    else:
+                        bucket = self.statuses._by_unit.get(u.uid, [])
+                        for wide in no_dur:
+                            if wide in bucket:
+                                bucket.remove(wide)
+                                self._emit({"type": "状态结束", "unit": u.uid, "name": WIDE_ATTACK_STATUS,
+                                            "source": "广域打击"})
                 self.current_targets = list(targets)
                 if target_count is None:
                     self.current_target_count = len(targets)
@@ -2010,7 +2033,13 @@ class Engine(object):
             u.vigour = vigour_after(u.vigour, kind, self.rules)
             self._emit({"type": "气势", "unit": u.uid, "before": before, "after": u.vigour, "source": "出手"})
         if u.alive or servant_action:
-            self._tick(u.uid, "出手")
+            # 2026-11-22 真机 A 级实证（灵力迷惑 Q1：E2a l2u-e2a-mihuo-7607-6645 3/3 + E2b l2u-e2b-mihuo-7076-7266 2/2）：
+            # 技能本体「连续出手 N 次」（如 6645 206645×3，pending_extra 中为无附加标签的 REPEAT_PREFIX）
+            # 整串视为 1 次出手，[灵力迷惑] 在第 1..N-1 击结束时不消耗、至末击结束才到期（3/3 击全自击）；
+            # 而[奇迹连打]（_execute_miracle_chain，不走 REPEAT_PREFIX）每段奇迹各自算 1 次出手，
+            # 第 1 段末即消耗[灵力迷惑]、第 2 段恢复攻击敌方。
+            preserve_tick = ("灵力迷惑",) if self._has_pending_consecutive_repeat(u.uid) else ()
+            self._tick(u.uid, "出手", preserve=preserve_tick)
             self.fire("出手结算后", actor=u, target=target)
             if u.alive:
                 if had_link_reserve and self.statuses.has(u.uid, "连携储备"):
