@@ -34,10 +34,12 @@ import time
 
 try:
     from aoqi_client.amf3 import Amf3Error, decode as amf3_decode
+    from aoqi_client.memlive import recover_bare_frame as _recover_bare_frame
 except ImportError:  # 从 tools/arena_rank 目录直接运行时
     ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     sys.path.insert(0, ROOT)
     from aoqi_client.amf3 import Amf3Error, decode as amf3_decode
+    from aoqi_client.memlive import recover_bare_frame as _recover_bare_frame
 
 # 我们关心的下行命令（排行榜 / 守阵 / 主信息）。都是客户端 2026-10-10 版常量。
 FRIENDLY_COMMANDS = (
@@ -129,6 +131,9 @@ def scan_buffer(buffer, patterns=DEFAULT_PATTERNS, decode_fn=None, max_frames=40
     decoder = decode_fn or _decode_message
     found = []
     seen_offsets = set()
+    prefix = os.path.commonprefix(list(patterns)) if patterns else b""
+    if len(prefix) >= 2 and buffer.find(prefix) < 0:
+        return []
     for pattern in patterns:
         position = 0
         while len(found) < max_frames:
@@ -137,6 +142,8 @@ def scan_buffer(buffer, patterns=DEFAULT_PATTERNS, decode_fn=None, max_frames=40
                 break
             position = index + 1
             frame = recover_frame(buffer, index, decode_fn=decode_fn)
+            if frame is None and decode_fn is None:
+                frame = _recover_bare_frame(buffer, index)
             if frame is None:
                 continue
             if frame[:4] in seen_offsets:
@@ -222,8 +229,8 @@ class MemoryFrameCollector(object):
     """后台线程轮询游戏进程内存，收集「新出现」的下行帧。"""
 
     def __init__(self, root_pid, poll=0.4, log=print, full_scan_every=2.0,
-                 max_pid_writable_mb=256, exclude_pids=(), include_pids=(),
-                 hot_only_large_mb=1e9, max_region_mb=2.0):
+                 max_pid_writable_mb=1024, exclude_pids=(), include_pids=(),
+                 hot_only_large_mb=1e9, max_region_mb=16.0):
         self.root_pid = int(root_pid)
         self.all_pids = list_descendant_pids(self.root_pid)
         self.poll = float(poll)
@@ -261,26 +268,57 @@ class MemoryFrameCollector(object):
             kernel32.CloseHandle(handle)
         return total
 
-    def _resolve_pids(self):
-        chosen = []
-        for pid in self.all_pids:
-            if pid in self.exclude_pids:
-                continue
-            size = self._measure_pid(pid)
-            if size is None:
-                continue
-            self.pid_bytes[pid] = size
-            if pid in self.include_pids or size <= self.max_pid_writable_mb * 1048576:
-                chosen.append(pid)
-            elif size >= self.hot_only_large_mb * 1048576:
-                chosen.append(pid)
+    def _register_pid(self, pid):
+        pid = int(pid)
+        if pid in self.exclude_pids:
+            return False
+        size = self._measure_pid(pid)
+        if size is None:
+            return False
+        self.pid_bytes[pid] = size
+        if pid in self.include_pids or size <= self.max_pid_writable_mb * 1048576:
+            if pid not in self.pids:
+                self.pids.append(pid)
+                return True
+        elif size >= self.hot_only_large_mb * 1048576:
+            if pid not in self.pids:
+                self.pids.append(pid)
                 self.hot_only_pids.add(pid)
-        self.pids = chosen
+                return True
+        elif pid == self.root_pid and self.max_pid_writable_mb > 0:
+            # Air奥奇传说单进程（Aoqi.RustHost + Ruffle）超过阈值时保底按热点纳入，不丢主进程
+            if pid not in self.pids:
+                self.pids.append(pid)
+                self.hot_only_pids.add(pid)
+                return True
+        return False
+
+    def _resolve_pids(self):
+        self.pids = []
+        self.hot_only_pids = set()
+        self.pid_bytes = {}
+        for pid in self.all_pids:
+            self._register_pid(pid)
         if self.log:
             detail = ", ".join("%d:%.0fMB" % (pid, self.pid_bytes[pid] / 1048576.0)
                                for pid in self.all_pids if pid in self.pid_bytes)
-            self.log("    内存采集进程：%s（全部可读进程：%s；超过 %.0fMB 的进程跳过）"
-                     % (chosen, detail, self.max_pid_writable_mb))
+            self.log("    内存采集进程：%s（全部可读进程：%s；超过 %.0fMB 的子进程跳过）"
+                     % (self.pids, detail, self.max_pid_writable_mb))
+
+    def _refresh_pids(self):
+        added = []
+        for pid in list_descendant_pids(self.root_pid):
+            pid = int(pid)
+            if pid not in self.all_pids:
+                self.all_pids.append(pid)
+            if pid in self.pid_bytes:
+                continue
+            if self._register_pid(pid):
+                added.append(pid)
+        if added and self.log:
+            detail = ", ".join("%d:%.0fMB" % (pid, self.pid_bytes[pid] / 1048576.0)
+                               for pid in added if pid in self.pid_bytes)
+            self.log("    内存采集新增子进程：%s（%s）" % (added, detail))
 
     def _scan_regions(self, pid, regions):
         """扫描指定区域列表，返回新帧（按「进程+地址」去重：同一响应重复到达会写到新地址）。"""
@@ -320,13 +358,30 @@ class MemoryFrameCollector(object):
             self.stats["denied"] += 1
             return []
         try:
-            regions = list(iter_readable_regions(handle, True))
-            if self.max_region_mb:
-                limit = self.max_region_mb * 1048576
-                regions = [(base, size) for base, size in regions if size <= limit]
-            return regions
+            raw = list(iter_readable_regions(handle, True))
         finally:
             kernel32.CloseHandle(handle)
+        chunk_bytes = int(self.max_region_mb * 1048576) if self.max_region_mb else (16 * 1048576)
+        if chunk_bytes <= 0:
+            chunk_bytes = 16 * 1048576
+        overlap = 65536
+        step = max(overlap + 1, chunk_bytes - overlap)
+        regions = []
+        for base, size in raw:
+            size = int(size)
+            if size <= 0:
+                continue
+            if size <= chunk_bytes:
+                regions.append((base, size))
+            elif size <= 512 * 1048576:
+                offset = 0
+                while offset < size:
+                    length = min(chunk_bytes, size - offset)
+                    regions.append((base + offset, length))
+                    if offset + length >= size:
+                        break
+                    offset += step
+        return regions
 
     def scan_process_full(self, pid):
         """完整扫一个进程的全部可写区域（用于 Flash 插件进程这种超大进程的兜底扫描）。"""
@@ -344,17 +399,23 @@ class MemoryFrameCollector(object):
         """扫一轮，返回新帧。
 
         - full=False：小进程扫热点区域、超大进程扫热点区域（最快）；
-        - full=True：小进程全量扫可写区域；超大进程（Flash 插件）仍只扫热点区域
-          （4GB+ 全扫太慢，热点区域在预热时已学到）。
+        - full=True：增量发现新子进程，小进程全量扫可写区域；超大进程若已学到热点仍只扫热点，
+          若尚无热点则回退扫一次 `_all_regions` 学习热点。
         """
+        if full:
+            self._refresh_pids()
         new_items = []
         for pid in self.pids:
             hot = self.hot_regions.get(pid)
             if pid in self.hot_only_pids:
-                if not hot:
+                if hot:
+                    regions = sorted(hot.items())
+                    self.stats["hot_scans"] += 1
+                elif full:
+                    regions = self._all_regions(pid)
+                    self.stats["full_scans"] += 1
+                else:
                     continue
-                regions = sorted(hot.items())
-                self.stats["hot_scans"] += 1
             elif full or not hot:
                 regions = self._all_regions(pid)
                 if full:
@@ -438,9 +499,10 @@ def main(argv=None):
     parser.add_argument("--seconds", type=float, default=30.0, help="监听时长")
     parser.add_argument("--poll", type=float, default=0.4, help="轮询间隔（秒）")
     parser.add_argument("--pid", type=int, default=None, help="根进程 PID（默认按窗口标题找）")
+    parser.add_argument("--title", default=None, help="窗口标题子串（缺省自动识别 My/Air 奥奇）")
     parser.add_argument("--out", default=None, help="把收集到的消息写成 JSON")
     args = parser.parse_args(argv)
-    pid = args.pid or find_window_pid()
+    pid = args.pid or find_window_pid(args.title)
     if not pid:
         print("找不到游戏窗口/进程 PID（可用 --pid 指定）")
         return 2

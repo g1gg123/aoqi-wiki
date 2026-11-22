@@ -33,12 +33,15 @@
 """
 import copy
 import hashlib
+import inspect
 import json
 import threading
 import time
 from collections import OrderedDict
 
-DEFAULT_TITLE = "My奥奇"
+# 默认自动识别（后端 `find_window(None)` 同时找 Air 与 My 两套标题；None = 不限定标题子串）
+DEFAULT_TITLE = None
+AUTO_TITLE_LABEL = "自动识别（My/Air）"
 # 递归深度上限：消息 → p → 子结构 …（竞技场 `16_24_A` 的对手会再嵌一层）
 MAX_DEPTH = 4
 # 关注命令（与 `aoqi_client/memlive.WATCH_COMMANDS` 同一口径；这里复制一份，避免 import 依赖）
@@ -270,6 +273,25 @@ def _import_memlive():
     return memlive
 
 
+def _accepts_full(func):
+    """`func` 是否接受 `full` 参数（含 `**kwargs`）？拿不到签名就当不接受。"""
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    for parameter in signature.parameters.values():
+        if parameter.name == "full":
+            return True
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _auto_title_text():
+    """自动识别模式下提示里的窗口标题说明（与 `AUTO_TITLE_LABEL` 同一口径）。"""
+    return "自动识别 Air奥奇传说 / My奥奇传说Pro"
+
+
 # ---------------------------------------------------------------- 采集器
 
 class LiveWatcher(object):
@@ -284,8 +306,12 @@ class LiveWatcher(object):
 
     def __init__(self, title_part=DEFAULT_TITLE, poll=0.5, max_snapshots=20,
                  collector_factory=None, clock=time.time, log=None, window_timeout=15.0,
-                 stop_timeout=3.0, restart_wait=2.0):
-        self.title_part = title_part or DEFAULT_TITLE
+                 stop_timeout=3.0, restart_wait=2.0, full_scan_every=2.0):
+        # `title_part` 为空（None / 空串 / 全空白）= 自动识别 Air 与 My 两套窗口标题；
+        # `self._title` 只是给人看的说明，真实窗口标题由 `_create_collector` 回填
+        self.title_part = title_part.strip() if (isinstance(title_part, str)
+                                                and title_part.strip()) else None
+        self._title = self.title_part or AUTO_TITLE_LABEL
         try:
             self.poll = max(0.05, float(poll))
         except (TypeError, ValueError):
@@ -298,6 +324,12 @@ class LiveWatcher(object):
             self.window_timeout = max(0.0, float(window_timeout))
         except (TypeError, ValueError):
             self.window_timeout = 15.0
+        try:
+            # 每隔这么久做一次全量扫描（采集器 `scan_once(full=True)` 能扫到不在热点里的旧地址）；
+            # 采集器不支持 `full` 参数时就一直按无参调用（100% 兼容旧采集器/假采集器）
+            self.full_scan_every = max(0.0, float(full_scan_every))
+        except (TypeError, ValueError):
+            self.full_scan_every = 2.0
         try:
             # `stop()` 等采集线程退出的上限：warmup 可能要十几秒，但 HTTP 请求不能长时间挂着，
             # 超时就把收尾提示写进 notes、`_thread` 保留（`start()` 因此不会起第二份采集）
@@ -319,7 +351,6 @@ class LiveWatcher(object):
         self._collector = None
         self._phase = "stopped"
         self._pid = None
-        self._title = self.title_part
         self._started_at = None
         self._last_frame_at = None
         self._stats = dict((key, 0) for key in STAT_KEYS)
@@ -354,15 +385,30 @@ class LiveWatcher(object):
             return False
 
     def set_title(self, title):
-        """换监听窗口标题（只在没运行时生效；运行中忽略）。"""
-        if not isinstance(title, str) or not title.strip():
-            return self.state()
+        """换监听窗口标题（只在没运行时生效；运行中忽略）。
+
+        - `None` = 切回自动识别（`find_window(None)` 同时找 Air 与 My）；
+        - 空白字符串保持原值不变（老行为，避免误把用户输入的空格当成清空）；
+        - 非空字符串保存去空白后的标题。
+        """
         with self._lock:
             if self._phase in ("starting", "watching"):
                 return self.state()
-            self.title_part = title.strip()
-            self._title = self.title_part
+            if title is None:
+                self.title_part = None
+                self._title = AUTO_TITLE_LABEL
+            elif isinstance(title, str):
+                if not title.strip():
+                    return self.state()
+                self.title_part = title.strip()
+                self._title = self.title_part
+            else:
+                return self.state()
         return self.state()
+
+    def reset_title(self):
+        """切回自动识别（等价于 `set_title(None)`）。"""
+        return self.set_title(None)
 
     def start(self):
         """开始采集：已在跑就直接返回当前状态；旧线程还在收尾时先等一会儿，**绝不**起第二份。
@@ -396,6 +442,7 @@ class LiveWatcher(object):
                 self._error = None
                 self._pending_note = None
                 self._pid = None
+                self._title = self.title_part or AUTO_TITLE_LABEL
                 self._started_at = self._clock()
                 self._last_frame_at = None
                 self._notes = []
@@ -539,7 +586,8 @@ class LiveWatcher(object):
                 self._notes.append("已开始监听游戏下行消息：只统计开始监听之后新收到的消息"
                                    "（更早的旧帧会被跳过）——竞技场请重新点一次「查看守阵」，"
                                    "排位赛请重新匹配")
-            self._loop(collector, stop_event)
+            last_full = self._clock()                      # 预热已经全扫过一轮，从这里重新计时
+            self._loop(collector, stop_event, last_full)
         except _Unavailable as exc:
             self._fail(str(exc), phase="unsupported")
         except Exception as exc:                            # noqa: BLE001 - 采集异常不崩服务
@@ -560,7 +608,12 @@ class LiveWatcher(object):
                     self._phase = "stopped"
 
     def _create_collector(self, stop_event):
-        """建采集器：注入的工厂优先；否则找窗口 → 起 `MemoryFrameCollector`。"""
+        """建采集器：注入的工厂优先；否则找窗口 → 起 `MemoryFrameCollector`。
+
+        找窗口优先用模块的 `find_window(title_part)`（返回 `{"pid","title",...}` 或 None，
+        `title_part` 为 None 时同时识别 Air 与 My 两套标题），回退旧的 `find_window_pid(title_part)`。
+        找到真实窗口后把它实际的标题回填进 `state()["title"]`，页面上显示的就不是猜的说明。
+        """
         if self._factory is not None:
             return self._factory()
         try:
@@ -570,54 +623,99 @@ class LiveWatcher(object):
         supported = getattr(module, "is_supported", None)
         if not callable(supported) or not supported():
             raise _Unavailable("实时采集不可用：当前系统不是 Windows（只能读取本机游戏进程内存）")
+        find_window = getattr(module, "find_window", None)
         find_pid = getattr(module, "find_window_pid", None)
         collector_class = getattr(module, "MemoryFrameCollector", None)
-        if not callable(find_pid) or collector_class is None:
-            raise _Unavailable("实时采集模块缺少 find_window_pid()/MemoryFrameCollector()")
+        if collector_class is None or (not callable(find_window) and not callable(find_pid)):
+            raise _Unavailable("实时采集模块缺少 find_window()/find_window_pid()/MemoryFrameCollector()")
         deadline = (self._started_at or self._clock()) + self.window_timeout
         while not stop_event.is_set():
-            pid = _as_int(find_pid(self.title_part))
+            pid, window_title = self._find_window_pid(find_window, find_pid)
             if pid is not None:
                 with self._lock:
                     self._pid = pid
+                    if isinstance(window_title, str) and window_title.strip():
+                        self._title = window_title.strip()
                 return collector_class(root_pid=pid, poll=self.poll, log=self._log)
             remaining = deadline - self._clock()
             if remaining <= 0:
-                self._fail("找不到游戏窗口（标题包含「%s」）：请先启动游戏登录器再点开始"
-                           % self.title_part)
+                self._fail(self._window_note("找不到游戏窗口（%s）：请先启动游戏登录器再点开始"))
                 return None
             with self._lock:
                 if not self._notes:
-                    self._notes.append("正在等待游戏窗口（标题包含「%s」）…" % self.title_part)
+                    self._notes.append(self._window_note("正在等待游戏窗口（%s）…"))
             stop_event.wait(min(self.poll, max(0.05, remaining)))
         return None
 
-    def _loop(self, collector, stop_event):
-        """主循环：按 `poll` 秒拉一次新帧；没有新帧就空转（游戏没开=一直空，不算错）。"""
-        while not stop_event.is_set():
+    def _find_window_pid(self, find_window, find_pid):
+        """找窗口 → `(pid, 真实窗口标题或 None)`。
+
+        模块给了 `find_window` 就只用它（找不到再回退 `find_window_pid` 会让每轮多枚举一次窗口，
+        且两套实现可能各找各的）；`find_window` 抛异常按「暂时没找到」处理，继续等窗口。
+        """
+        if callable(find_window):
             try:
-                frames = self._scan(collector)
+                found = find_window(self.title_part)
+            except Exception as exc:                        # noqa: BLE001 - 找窗口失败只影响这一轮
+                self._log("按窗口标题查找失败（继续等待）：%s" % exc)
+                return None, None
+            if isinstance(found, dict):
+                pid = _as_int(found.get("pid"))
+                if pid is not None:
+                    title = found.get("title")
+                    return pid, title if isinstance(title, str) else None
+                return None, None
+            pid = _as_int(found)                            # 兼容只返回 pid 的实现
+            return pid, None
+        if not callable(find_pid):
+            return None, None
+        return _as_int(find_pid(self.title_part)), None
+
+    def _window_note(self, template):
+        """等待/找不到窗口的中文提示：自动识别时写清认的是哪两套标题。"""
+        if self.title_part:
+            return template % ("标题包含「%s」" % self.title_part)
+        return template % _auto_title_text()
+
+    def _loop(self, collector, stop_event, last_full=None):
+        """主循环：按 `poll` 秒拉一次新帧；没有新帧就空转（游戏没开=一直空，不算错）。
+
+        每隔 `full_scan_every` 秒让采集器做一次全量扫描（`scan_once(full=True)`），
+        扫到热点区域学不到、平时被跳过的旧地址；采集器不接受 `full` 参数就照旧无参调用。
+        """
+        while not stop_event.is_set():
+            now = self._clock()
+            if last_full is None:
+                last_full = now                          # 直接调用没给起点：从这一轮开始计时
+            want_full = (now - last_full) >= self.full_scan_every
+            try:
+                frames = self._scan(collector, full=want_full)
             except Exception as exc:                        # noqa: BLE001 - 读内存失败 → 终态
                 self._fail("读取游戏内存失败（请确认游戏/登录器正在运行，且与本查看器是同一个 "
                            "Windows 用户、同一权限级别）：%s" % exc)
                 return
+            if want_full:
+                last_full = now
             self._absorb_stats(collector)
             if frames:
-                now = self._clock()
                 with self._lock:
                     self._last_frame_at = now
                     for frame in frames:
                         self._absorb(frame, now)
             stop_event.wait(self.poll)
 
-    def _scan(self, collector):
-        """采集器的一轮新帧：`scan_once()`（拉模式）或 `poll()`；也接受 `{"messages": [...]}`。"""
+    def _scan(self, collector, full=False):
+        """采集器的一轮新帧：`scan_once()`（拉模式）或 `poll()`；也接受 `{"messages": [...]}`。
+
+        只有 `full` 为真且采集器**真的接受** `full` 参数时才传 `full=True`，否则无参调用
+        （无参 `FakeCollector.scan_once(self)` 与旧采集器都照常工作）。
+        """
         scan = getattr(collector, "scan_once", None)
         if not callable(scan):
             scan = getattr(collector, "poll", None)
         if not callable(scan):
             raise RuntimeError("采集器没有 scan_once()/poll() 方法")
-        batch = scan()
+        batch = scan(full=True) if (full and _accepts_full(scan)) else scan()
         if isinstance(batch, dict):
             for key in ("stats", "counters"):
                 self._merge_stats(batch.get(key))

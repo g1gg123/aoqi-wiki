@@ -372,6 +372,9 @@ check("停止后按 3 秒放慢轮询", timers.handles[timers.handles.length - 1
 
 const titleInput = all(simBox).find((node) => node.tagName === "input" && node.attrs.type === "text");
 check("状态卡有窗口标题输入框", Boolean(titleInput));
+const placeholder = String(titleInput.attrs.placeholder || "");
+check("标题输入框提示可留空自动识别 Air/My",
+  placeholder.includes("自动识别") && placeholder.includes("Air/My"), placeholder);
 titleInput.value = "  My奥奇传说Pro  ";
 buttons(simBox, "开始监听")[0].fire("click");
 await flush();
@@ -380,6 +383,49 @@ check("开始监听发了 POST", startCalls.length === 1);
 eq("开始监听请求体带窗口标题", JSON.parse(startCalls[0].options.body), { title: "My奥奇传说Pro" });
 check("开始后状态卡显示正在开始", text(simBox).includes("正在开始"));
 check("开始后回到 1 秒轮询", timers.handles[timers.handles.length - 1].ms === 1000);
+
+// ---------------------------------------------------------------- 客户端快捷下拉框
+const clientSelect = all(simBox).find((node) => node.tagName === "select");
+check("状态卡有客户端快捷下拉框", Boolean(clientSelect));
+const optionText = (node) => directText(node);
+eq("下拉框三个选项（留空自动识别 / Air / My）",
+  (clientSelect.children || []).filter((node) => node instanceof FakeNode).map(optionText),
+  ["自动识别（My/Air）", "Air奥奇传说", "My奥奇传说Pro"]);
+eq("下拉框的值与显示一一对应",
+  (clientSelect.children || []).filter((node) => node instanceof FakeNode).map((node) => node.value),
+  ["", "Air奥奇传说", "My奥奇传说Pro"]);
+check("运行中快捷下拉框也禁用", clientSelect.disabled === true);
+
+const startCount = () => calls.filter((item) => item.url === "/api/live/start").length;
+buttons(simBox, "停止监听")[0].fire("click");
+await flush();
+check("停止后快捷下拉框恢复可用", clientSelect.disabled === false);
+
+// 选 Air奥奇传说 → 点开始监听：发出的 POST 体带该标题
+clientSelect.value = "Air奥奇传说";
+clientSelect.fire("change");
+eq("下拉框选择同步写入标题输入框", titleInput.value, "Air奥奇传说");
+const beforeAir = startCount();
+buttons(simBox, "开始监听")[0].fire("click");
+await flush();
+eq("快捷下拉框选 Air 后点开始只发一次 POST", startCount(), beforeAir + 1);
+eq("快捷下拉框选 Air 后发出的请求体",
+  JSON.parse(calls.filter((item) => item.url === "/api/live/start").pop().options.body),
+  { title: "Air奥奇传说" });
+check("选 Air 开始后下拉框禁用", clientSelect.disabled === true);
+
+// 选回空串（自动识别）→ 点开始监听：发出的 POST 体是空对象
+buttons(simBox, "停止监听")[0].fire("click");
+await flush();
+clientSelect.value = "";
+clientSelect.fire("change");
+eq("下拉框选自动识别时标题输入框被清空", titleInput.value, "");
+const beforeAuto = startCount();
+buttons(simBox, "开始监听")[0].fire("click");
+await flush();
+eq("快捷下拉框选自动识别后点开始只发一次 POST", startCount(), beforeAuto + 1);
+eq("快捷下拉框选自动识别后发出的请求体",
+  JSON.parse(calls.filter((item) => item.url === "/api/live/start").pop().options.body), {});
 
 // ---------------------------------------------------------------- 上一拍没回来就跳过
 const handlesBefore = timers.handles.length;

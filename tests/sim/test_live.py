@@ -339,7 +339,8 @@ def test_start_waits_for_warmup_then_watches_and_stops_idempotently():
         gate.set()
         assert wait_until(lambda: watcher.state()["phase"] == "watching")
         state = watcher.state()
-        assert state["running"] is True and state["pid"] == 4321 and state["title"] == "My奥奇"
+        assert state["running"] is True and state["pid"] == 4321
+        assert state["title"] == live.AUTO_TITLE_LABEL
         assert state["stats"]["regions"] == 7 and state["stats"]["bytes"] == 4096
         assert collector.warmups == 1
         # 再点一次「开始」：已经在跑就直接返回，不重复起线程
@@ -499,6 +500,289 @@ def test_set_title_only_while_stopped():
     assert watcher.set_title("别的窗口")["title"] == "别的窗口"
     assert watcher.title_part == "别的窗口"
     assert watcher.set_title("  ")["title"] == "别的窗口"
+    assert watcher.set_title(None)["title"] == live.AUTO_TITLE_LABEL
+    assert watcher.title_part is None
+
+
+def test_default_title_is_auto_detect():
+    watcher = make_watcher()
+    state = watcher.state()
+    assert live.DEFAULT_TITLE is None
+    assert live.AUTO_TITLE_LABEL == "自动识别（My/Air）"
+    assert state["title"] == live.AUTO_TITLE_LABEL and watcher.title_part is None
+    # 传空白字符串也按「自动识别」处理（不是带着 "My奥奇" 去找窗口）
+    assert make_watcher(title_part="   ").title_part is None
+    assert make_watcher(title_part="  Air奥奇传说  ").title_part == "Air奥奇传说"
+
+
+def test_find_window_auto_detects_air_and_fills_real_title(monkeypatch):
+    """`find_window(None)` 自动识别 Air奥奇传说，真实窗口标题回填进 state()["title"]。"""
+    seen = {"title_part": "未调用"}
+
+    class FakeMemoryCollector(object):
+        def __init__(self, root_pid, poll=0.5, log=None):
+            self.pid = root_pid
+            self.stats = {"scans": 0, "frames": 0, "regions": 1, "bytes": 2, "denied": 0}
+
+        def warmup(self):
+            return None
+
+        def scan_once(self, full=False):
+            self.stats["scans"] += 1
+            return []
+
+        def stop(self, timeout=None):
+            return None
+
+    def find_window(title_part=None):
+        seen["title_part"] = title_part
+        return {"pid": 888, "title": "Air奥奇传说", "hwnd": 1, "class_name": "Chrome_WidgetWin_1"}
+
+    module = type("M", (), {"is_supported": staticmethod(lambda: True),
+                            "find_window": staticmethod(find_window),
+                            "find_window_pid": staticmethod(lambda title_part: 999),
+                            "MemoryFrameCollector": FakeMemoryCollector})
+    monkeypatch.setattr(live, "_import_memlive", lambda: module)
+    watcher = live.LiveWatcher(poll=0.01)
+    watcher.start()
+    try:
+        assert wait_until(lambda: watcher.state()["phase"] == "watching")
+        state = watcher.state()
+        assert seen["title_part"] is None                   # 自动识别：不限定标题子串
+        assert state["pid"] == 888 and state["title"] == "Air奥奇传说"
+        assert watcher.title_part is None                   # 自动识别不被真实标题改写
+    finally:
+        watcher.stop()
+
+
+def test_find_window_keeps_my_title_and_find_window_pid_fallback(monkeypatch):
+    """My 窗口的真实标题（带版本号）回填；没有 `find_window` 时回退 `find_window_pid`。"""
+    class FakeMemoryCollector(object):
+        def __init__(self, root_pid, poll=0.5, log=None):
+            self.pid = root_pid
+            self.stats = {"scans": 0, "frames": 0, "regions": 1, "bytes": 2, "denied": 0}
+
+        def warmup(self):
+            return None
+
+        def scan_once(self, full=False):
+            return []
+
+        def stop(self, timeout=None):
+            return None
+
+    module = type("M", (), {"is_supported": staticmethod(lambda: True),
+                            "find_window": staticmethod(
+                                lambda title_part=None: {"pid": 777, "title": "My奥奇传说Pro 3.5.0"}),
+                            "find_window_pid": staticmethod(lambda title_part: 777),
+                            "MemoryFrameCollector": FakeMemoryCollector})
+    monkeypatch.setattr(live, "_import_memlive", lambda: module)
+    watcher = live.LiveWatcher(poll=0.01)
+    watcher.start()
+    try:
+        assert wait_until(lambda: watcher.state()["phase"] == "watching")
+        assert watcher.state()["title"] == "My奥奇传说Pro 3.5.0"
+    finally:
+        watcher.stop()
+
+    # 只有 find_window_pid（最小 monkeypatch）时照旧能用，标题保持自动识别说明
+    legacy = type("M", (), {"is_supported": staticmethod(lambda: True),
+                            "find_window_pid": staticmethod(lambda title_part: 777),
+                            "MemoryFrameCollector": FakeMemoryCollector})
+    monkeypatch.setattr(live, "_import_memlive", lambda: legacy)
+    again = live.LiveWatcher(poll=0.01)
+    again.start()
+    try:
+        assert wait_until(lambda: again.state()["phase"] == "watching")
+        assert again.state()["pid"] == 777
+        assert again.state()["title"] == live.AUTO_TITLE_LABEL
+    finally:
+        again.stop()
+
+
+def test_missing_window_notes_use_auto_detect_wording(monkeypatch):
+    """自动识别模式下等待/找不到窗口的提示写清认的是哪两套标题；指定标题时仍写「标题包含」。"""
+    module = type("M", (), {"is_supported": staticmethod(lambda: True),
+                            "find_window": staticmethod(lambda title_part=None: None),
+                            "MemoryFrameCollector": object})
+    monkeypatch.setattr(live, "_import_memlive", lambda: module)
+    watcher = live.LiveWatcher(poll=0.01, window_timeout=0.05, title_part=None)
+    watcher.start()
+    assert wait_until(lambda: watcher.state()["phase"] == "error")
+    error = watcher.state()["error"]
+    assert error == ("找不到游戏窗口（自动识别 Air奥奇传说 / My奥奇传说Pro）："
+                     "请先启动游戏登录器再点开始"), error
+    watcher.stop()
+    named = live.LiveWatcher(title_part="别的窗口")
+    assert named._window_note("找不到游戏窗口（%s）：请先启动游戏登录器再点开始") == (
+        "找不到游戏窗口（标题包含「别的窗口」）：请先启动游戏登录器再点开始")
+    assert named._window_note("正在等待游戏窗口（%s）…") == (
+        "正在等待游戏窗口（标题包含「别的窗口」）…")
+    assert live.LiveWatcher(title_part=None)._window_note("正在等待游戏窗口（%s）…") == (
+        "正在等待游戏窗口（自动识别 Air奥奇传说 / My奥奇传说Pro）…")
+
+
+def test_set_title_air_and_reset_back_to_auto():
+    """`set_title("Air奥奇传说")` 生效；`reset_title()` 切回自动识别；运行中两者都被忽略。"""
+    watcher = make_watcher()
+    assert watcher.set_title("Air奥奇传说")["title"] == "Air奥奇传说"
+    assert watcher.title_part == "Air奥奇传说"
+    assert watcher.reset_title()["title"] == live.AUTO_TITLE_LABEL
+    assert watcher.title_part is None
+    # 非字符串（数字）不当作标题
+    assert watcher.set_title(123)["title"] == live.AUTO_TITLE_LABEL
+
+    collector = FakeCollector()
+    running = live.LiveWatcher(collector_factory=lambda: collector, poll=0.01)
+    running.start()
+    try:
+        assert wait_until(lambda: running.state()["phase"] == "watching")
+        assert running.set_title("Air奥奇传说")["title"] == live.AUTO_TITLE_LABEL
+        assert running.title_part is None
+        assert running.reset_title()["title"] == live.AUTO_TITLE_LABEL
+    finally:
+        running.stop()
+
+
+def test_live_start_without_title_switches_watcher_back_to_auto(monkeypatch):
+    """`POST /api/live/start {}` → 已有采集器 `reset_title()` 切回自动识别；StubWatcher 不受影响。"""
+    class FakeWatcher(object):
+        def __init__(self):
+            self.title_part = "Air奥奇传说"
+            self._title = "Air奥奇传说"
+            self.resets = 0
+            self.starts = 0
+
+        def state(self):
+            return {"running": False, "phase": "stopped", "title": self._title}
+
+        def set_title(self, title):
+            if title is None:
+                self.title_part = None
+                self._title = live.AUTO_TITLE_LABEL
+            elif isinstance(title, str) and title.strip():
+                self.title_part = title.strip()
+                self._title = self.title_part
+            return self.state()
+
+        def reset_title(self):
+            self.resets += 1
+            return self.set_title(None)
+
+        def start(self):
+            self.starts += 1
+            return self.state()
+
+    fake = FakeWatcher()
+    monkeypatch.setattr(webserver, "LIVE_WATCHER", fake)
+    assert webserver._live_watcher(None, None, reset_title=True) is fake
+    assert fake.resets == 1 and fake.title_part is None
+    assert fake.state()["title"] == live.AUTO_TITLE_LABEL
+    # StubWatcher 没有 reset_title：不报错、不调用任何东西
+    stub = StubWatcher()
+    monkeypatch.setattr(webserver, "LIVE_WATCHER", stub)
+    assert webserver._live_watcher(None, None, reset_title=True) is stub
+    assert stub.calls == []
+
+
+def test_accepts_full_detects_parameter_and_var_kwargs():
+    def with_full(full=False):
+        return full
+
+    def without():
+        return None
+
+    def with_kwargs(**kwargs):
+        return kwargs
+
+    assert live._accepts_full(with_full) is True
+    assert live._accepts_full(without) is False
+    assert live._accepts_full(with_kwargs) is True
+    assert live._accepts_full(len) is False          # 内建函数拿不到签名：当不接受
+    assert live._accepts_full(None) is False
+
+
+def test_loop_triggers_full_scan_every_full_scan_every():
+    """`_loop` 达到 `full_scan_every` 后向接受 `full` 的采集器传 `full=True`，其余轮次无参。"""
+    stop_event = threading.Event()
+    clock = FakeClock(1000.0)
+
+    class FullCollector(object):
+        def __init__(self):
+            self.calls = []
+            self.stats = {}
+
+        def scan_once(self, full=False):
+            self.calls.append(bool(full))
+            clock.advance(1.0)                          # 每扫一轮推进 1 秒
+            if len(self.calls) >= 5:
+                stop_event.set()
+            return []
+
+    collector = FullCollector()
+    watcher = live.LiveWatcher(clock=clock, poll=0.01, full_scan_every=2.0)
+    watcher._loop(collector, stop_event, last_full=clock())
+    # 第 1、2 轮还不满 2 秒；第 3 轮满 2 秒 → full=True；之后重新计时
+    assert collector.calls[:5] == [False, False, True, False, True]
+
+
+def test_loop_keeps_working_with_paramless_scan_once():
+    """无参 `scan_once(self)`（旧采集器/假采集器）不会被传 `full`，照常跑。"""
+    stop_event = threading.Event()
+    clock = FakeClock(1000.0)
+
+    class OldCollector(object):
+        def __init__(self):
+            self.calls = 0
+            self.stats = {}
+
+        def scan_once(self):
+            self.calls += 1
+            clock.advance(1.0)
+            if self.calls >= 4:
+                stop_event.set()
+            return []
+
+    collector = OldCollector()
+    watcher = live.LiveWatcher(clock=clock, poll=0.01, full_scan_every=1.0)
+    watcher._loop(collector, stop_event, last_full=clock())
+    assert collector.calls == 4
+
+    # `_scan` 直接调用时，`full=True` 也不会传给无参函数
+    plain = OldCollector()
+    assert watcher._scan(plain, full=True) == []
+
+
+def test_run_uses_full_scan_after_warmup():
+    """`_run` 以 warmup 之后的时刻作为全量扫描计时起点；`full_scan_every=0` 时每轮都全量。"""
+    clock = FakeClock(1000.0)
+    seen = []
+
+    class FullCollector(object):
+        def __init__(self):
+            self.pid = 4321
+            self.stats = {"scans": 0}
+
+        def warmup(self):
+            return 0
+
+        def scan_once(self, full=False):
+            seen.append(bool(full))
+            clock.advance(1.0)
+            return []
+
+        def stop(self, timeout=None):
+            return None
+
+    collector = FullCollector()
+    watcher = live.LiveWatcher(collector_factory=lambda: collector, clock=clock,
+                               poll=0.01, full_scan_every=0.0)
+    watcher.start()
+    try:
+        assert wait_until(lambda: len(seen) >= 2)
+    finally:
+        watcher.stop()
+    assert seen and all(seen)
 
 
 # ---------------------------------------------------------------- 并发竞态（V1）

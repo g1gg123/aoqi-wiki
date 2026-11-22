@@ -106,10 +106,49 @@ def test_is_supported_true_on_windows(monkeypatch):
 
 def test_find_window_pid_uses_backend(backend):
     assert memlive.find_window_pid() == ROOT_PID
-    assert backend.last_title_part == "My奥奇"
+    assert backend.last_title_part is None
+    assert memlive.find_window() == {"pid": ROOT_PID, "title": "", "class_name": ""}
     backend.window_pid = None
-    assert memlive.find_window_pid("奥奇") is None
-    assert backend.last_title_part == "奥奇"
+    assert memlive.find_window_pid("Air奥奇传说") is None
+    assert backend.last_title_part == "Air奥奇传说"
+    assert memlive.find_window("Air奥奇传说") is None
+
+
+def test_select_window_candidate_auto_detects_air_and_ignores_dialog(monkeypatch):
+    monkeypatch.delenv("AOQI_WINDOW_TITLE", raising=False)
+    windows = [
+        (101, "Air奥奇传说 · 客户端没有响应", "Aoqi.Dialog", 540, 252),
+        (102, "Air奥奇传说 - 记事本", "Notepad", 600, 400),
+        (103, "Air奥奇传说", "Aoqi.RustHost", 960, 600),
+    ]
+    picked = memlive._select_window_candidate(windows)
+    assert picked == (103, "Air奥奇传说", "Aoqi.RustHost", 960, 600)
+
+
+def test_select_window_candidate_prefers_my_then_explicit_air_and_env(monkeypatch):
+    monkeypatch.delenv("AOQI_WINDOW_TITLE", raising=False)
+    windows = [
+        (201, "Air奥奇传说", "Aoqi.RustHost", 960, 600),
+        (202, "My奥奇传说Pro 3.5.0", "Chrome_WidgetWin_1", 960, 560),
+    ]
+    assert memlive._select_window_candidate(windows)[0] == 202
+    assert memlive._select_window_candidate(windows, "Air奥奇传说")[0] == 201
+
+    monkeypatch.setenv("AOQI_WINDOW_TITLE", "Air奥奇传说")
+    assert memlive._select_window_candidate(windows)[0] == 201
+
+
+def test_windows_backend_find_window_returns_pid_and_title(monkeypatch):
+    monkeypatch.delenv("AOQI_WINDOW_TITLE", raising=False)
+    stub = object.__new__(memlive._WindowsBackend)
+    stub._enum_visible_windows = lambda: [
+        (101, "Air奥奇传说 · 客户端没有响应", "Aoqi.Dialog", 540, 252),
+        (103, "Air奥奇传说", "Aoqi.RustHost", 960, 600),
+    ]
+    stub._window_pid = lambda hwnd: 5566 if hwnd == 103 else 9999
+    assert stub.find_window() == {"pid": 5566, "title": "Air奥奇传说", "class_name": "Aoqi.RustHost"}
+    assert stub.find_window_pid() == 5566
+    assert stub.find_window("不存在的窗口") is None
 
 
 # ———————————————————————————— recover_frame ————————————————————————————
@@ -344,3 +383,223 @@ def test_watch_commands_matches_expected_set():
         "16_6_0", "16_6_2", "16_6_5", "16_6_6", "16_6_7", "16_6_10", "16_6_11",
     )
     assert len(memlive.WATCH_COMMANDS) == 12
+
+
+# ———————————————————————————— Air奥奇传说内存适配 ————————————————————————————
+
+class _MultiPidBackend(FakeBackend):
+    """支持多进程各自内存大小与独立区域的假后端（测 Air奥奇单进程大堆与动态子进程）。"""
+
+    def __init__(self, pid=ROOT_PID, sizes=None, pid_regions=None, children=()):
+        FakeBackend.__init__(self, pid=pid, children=children)
+        self.sizes = dict(sizes or {})
+        self.pid_regions = {int(k): dict(v) for k, v in (pid_regions or {}).items()}
+
+    def open_process(self, pid):
+        pid = int(pid)
+        if pid in self.denied:
+            return None
+        if pid not in self.sizes and pid not in self.pid_regions:
+            return None
+        self.opened += 1
+        return ("handle", pid)
+
+    def iter_readable_regions(self, handle):
+        pid = handle[1]
+        if pid in self.pid_regions:
+            for base in sorted(self.pid_regions[pid]):
+                yield base, len(self.pid_regions[pid][base])
+            return
+        if pid in self.sizes:
+            yield 0x400000, self.sizes[pid]
+
+    def read_region(self, handle, base, size):
+        pid = handle[1]
+        data = self.pid_regions.get(pid, {}).get(base)
+        if data is None:
+            return None
+        return bytes(data[:size])
+
+
+def test_air_default_accepts_process_over_256mb():
+    fake = _MultiPidBackend(sizes={ROOT_PID: 400 * 1048576})
+    previous = memlive.set_backend(fake)
+    try:
+        collector = make_collector()
+        assert collector.pids == [ROOT_PID]
+        assert collector.hot_only_pids == set()
+    finally:
+        memlive.set_backend(previous)
+
+
+def test_air_root_pid_over_1024mb_falls_back_to_hot_only_instead_of_dropping():
+    child_webview = ROOT_PID + 10
+    big_child_flash = ROOT_PID + 20
+    fake = _MultiPidBackend(
+        sizes={
+            ROOT_PID: 1200 * 1048576,          # Air奥奇主进程（Aoqi.RustHost + Ruffle）超过 1024MB
+            child_webview: 64 * 1048576,       # 闲置 WebView2 子进程
+            big_child_flash: 2500 * 1048576,   # 外部超大子进程（非 root_pid）仍跳过
+        },
+        children=(child_webview, big_child_flash),
+    )
+    previous = memlive.set_backend(fake)
+    try:
+        collector = make_collector()
+        assert ROOT_PID in collector.pids
+        assert ROOT_PID in collector.hot_only_pids
+        assert child_webview in collector.pids
+        assert child_webview not in collector.hot_only_pids
+        assert big_child_flash not in collector.pids
+    finally:
+        memlive.set_backend(previous)
+
+
+def test_air_default_max_region_scans_4mb_heap_segment(backend):
+    # 4MB 堆段（> 旧上限 2MB，<= 新上限 16MB）默认可扫出帧
+    blob = b"\x00" * 64 + NEW_FRAME + b"\x00" * (4 * 1048576)
+    backend.write(0x1000, b"\x00" * 64)
+    collector = make_collector()
+    collector.warmup()
+    backend.write(0x2000, blob)
+    items = collector.scan_once(full=True)
+    assert len(items) == 1
+    assert items[0]["command"] == "16_6_2"
+
+
+def test_hot_only_process_with_empty_hot_learns_on_full_scan(backend):
+    # 在大厅预热时内存里尚无帧（hot 为空）；之后进竞技场，full=True 时能学到热点并捕获
+    backend.write(0x1000, b"\x00" * 128)
+    collector = memlive.MemoryFrameCollector(
+        ROOT_PID, patterns=("16_24_F", "16_6_2"), max_pid_writable_mb=0, hot_only_large_mb=0)
+    assert collector.hot_only_pids == {ROOT_PID}
+    assert collector.warmup() == 0
+    assert collector.hot_regions.get(ROOT_PID) == {}
+
+    backend.write(0x3000, NEW_FRAME)
+    assert collector.scan_once(full=False) == []
+    items = collector.scan_once(full=True)
+    assert len(items) == 1
+    assert items[0]["command"] == "16_6_2"
+    assert 0x3000 in collector.hot_regions[ROOT_PID]
+
+
+def test_full_scan_discovers_newly_spawned_child_process():
+    child_pid = ROOT_PID + 5
+    fake = _MultiPidBackend(pid_regions={ROOT_PID: {0x1000: b"\x00" * 64}})
+    previous = memlive.set_backend(fake)
+    try:
+        collector = make_collector()
+        assert collector.pids == [ROOT_PID]
+        collector.warmup()
+
+        # 登录后拉起新子进程并收到对手阵容帧
+        fake.children.append(child_pid)
+        fake.pid_regions[child_pid] = {0x2000: NEW_FRAME}
+        items = collector.scan_once(full=True)
+        assert child_pid in collector.pids
+        assert len(items) == 1
+        assert items[0]["pid"] == child_pid
+        assert items[0]["command"] == "16_6_2"
+    finally:
+        memlive.set_backend(previous)
+
+
+def _sealed_amf3_body(cmd, with_bi=False):
+    """构造与真实奥奇服务器一致的 AMF3 密封对象体：{p, r, _cmd[, bi]}。"""
+    def _u29_str(text):
+        raw = text.encode("utf-8")
+        return bytes([(len(raw) << 1) | 1]) + raw
+
+    # p = {uid: 77, n: "无敌笑U"}（2 个密封字段）
+    p_obj = b"\x0a\x23\x01" + _u29_str("uid") + _u29_str("n") + b"\x04\x4d" + b"\x06" + _u29_str("无敌笑U")
+    if with_bi:
+        # 顶层 4 字段：{p, r, _cmd, bi}
+        return (b"\x0a\x43\x01" + _u29_str("p") + _u29_str("r") + _u29_str("_cmd") + _u29_str("bi")
+                + p_obj + b"\x04\x01" + b"\x06" + _u29_str(cmd) + b"\x04\x19")
+    # 顶层 3 字段：{p, r, _cmd}
+    return (b"\x0a\x33\x01" + _u29_str("p") + _u29_str("r") + _u29_str("_cmd")
+            + p_obj + b"\x04\x01" + b"\x06" + _u29_str(cmd))
+
+
+def test_recover_bare_frame_handles_intact_ruffle_bytearray():
+    body = _sealed_amf3_body("16_24_F", with_bi=False)
+    buf = b"\x00" * 40 + body + b"\x00" * 32
+    found = memlive.scan_buffer(buf, ("16_24_F",))
+    assert len(found) == 1
+    assert found[0]["command"] == "16_24_F"
+    assert found[0]["message"]["p"]["uid"] == 77
+    assert found[0]["message"]["p"]["n"] == "无敌笑U"
+    assert found[0]["frame"][5:] == body
+
+
+def test_recover_bare_frame_repairs_freed_8byte_prefix_for_16_24_F_and_16_6_2():
+    # 模拟 Air奥奇 Ruffle ByteArray 释放后前 8 字节被分配器空闲链表覆盖
+    body_f = _sealed_amf3_body("16_24_F", with_bi=False)
+    clobbered_f = b"\x00\x00\x00\x00\x00\x00\x00\x00" + body_f[8:]
+    buf_f = b"\xaa" * 32 + clobbered_f + b"\xbb" * 32
+    found_f = memlive.scan_buffer(buf_f, ("16_24_F",))
+    assert len(found_f) == 1
+    assert found_f[0]["command"] == "16_24_F"
+    assert found_f[0]["message"]["p"]["n"] == "无敌笑U"
+    assert found_f[0]["frame"][5:] == body_f
+
+    body_q = _sealed_amf3_body("16_6_2", with_bi=True)
+    clobbered_q = b"\x11\x22\x33\x44\x55\x66\x77\x88" + body_q[8:]
+    buf_q = b"\xcc" * 24 + clobbered_q + b"\xdd" * 24
+    found_q = memlive.scan_buffer(buf_q, ("16_6_2",))
+    assert len(found_q) == 1
+    assert found_q[0]["command"] == "16_6_2"
+    assert found_q[0]["message"]["bi"] == 25
+    assert found_q[0]["message"]["p"]["uid"] == 77
+    assert found_q[0]["frame"][5:] == body_q
+
+
+def test_chunk_regions_splits_large_heap_segments_with_overlap(backend):
+    collector = make_collector(max_region_mb=16.0)
+    chunks = collector._chunk_regions([(0x10000000, 35 * 1048576)])
+    assert len(chunks) == 3
+    assert chunks[0] == (0x10000000, 16 * 1048576)
+    # 相邻切片有 64KB 重叠，跨边界帧不会断裂
+    assert chunks[1][0] == chunks[0][0] + chunks[0][1] - memlive.DEFAULT_CHUNK_OVERLAP
+    assert chunks[-1][0] + chunks[-1][1] == 0x10000000 + 35 * 1048576
+
+
+def test_large_root_pid_discovers_new_region_after_warmup():
+    # 模拟 5GB Air奥奇主进程：预热后新分配堆段写入 16_24_F，full=True 时立即捕获
+    big_filler_base = 0x10000000
+    new_region_base = 0x20000000
+    body = _sealed_amf3_body("16_24_F", with_bi=False)
+    clobbered = b"\x00" * 8 + body[8:]
+
+    class _LargeRootBackend(FakeBackend):
+        def __init__(self):
+            FakeBackend.__init__(self, pid=ROOT_PID)
+            self.extra_regions = []
+
+        def iter_readable_regions(self, handle):
+            yield big_filler_base, 1200 * 1048576
+            for base, data in self.extra_regions:
+                yield base, len(data)
+
+        def read_region(self, handle, base, size):
+            for rbase, data in self.extra_regions:
+                if base == rbase:
+                    return bytes(data[:size])
+            return None
+
+    fake = _LargeRootBackend()
+    previous = memlive.set_backend(fake)
+    try:
+        collector = make_collector()
+        assert ROOT_PID in collector.large_root_pids
+        assert collector.warmup() == 0
+        # 预热后新分配堆段出现被释放的 Ruffle 16_24_F
+        fake.extra_regions.append((new_region_base, b"\x00" * 32 + clobbered + b"\x00" * 32))
+        items = collector.scan_once(full=True)
+        assert len(items) == 1
+        assert items[0]["command"] == "16_24_F"
+        assert items[0]["message"]["p"]["n"] == "无敌笑U"
+        assert new_region_base in collector.hot_regions[ROOT_PID]
+    finally:
+        memlive.set_backend(previous)

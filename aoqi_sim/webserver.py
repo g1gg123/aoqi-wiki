@@ -2314,11 +2314,13 @@ def _arena_qc_buffs(sim):
 
 # ---------------------------------------------------------------- 实时对手（#/live）
 
-def _live_watcher(sim=None, title=None):
+def _live_watcher(sim=None, title=None, reset_title=False):
     """实时对手采集器（模块级单例）：测试里 monkeypatch `LIVE_WATCHER` 换成假采集器。
 
     只读采集游戏内存，不需要 `SimContext`（官方资源只在详情/配置里按需加载）；
     `title` 只在「还没有采集器」或「采集器没在跑」时生效（运行中不改监听窗口）。
+    `title` 省略/为 None = **自动识别**（`find_window(None)` 同时找 Air奥奇传说 与 My奥奇传说Pro），
+    这时 `reset_title=True` 会让已有采集器切回自动识别（StubWatcher 没有 `reset_title` 就跳过）。
     「查 → 建」在 `_LIVE_LOCK` 里串行：并发请求只会建出一个采集器（`LiveWatcher()` 本身很轻，
     但两个线程各建一个就会各起一个后台线程、泄漏一个）。
     """
@@ -2327,7 +2329,7 @@ def _live_watcher(sim=None, title=None):
         if LIVE_WATCHER is None:
             from .live import LiveWatcher
 
-            LIVE_WATCHER = LiveWatcher(title_part=title or "My奥奇")
+            LIVE_WATCHER = LiveWatcher(title_part=title)
             return LIVE_WATCHER
         watcher = LIVE_WATCHER
     if title:
@@ -2338,6 +2340,10 @@ def _live_watcher(sim=None, title=None):
             state = watcher.state() if hasattr(watcher, "state") else {}
             if not state.get("running"):
                 watcher.title_part = title
+    elif reset_title and title is None:
+        resetter = getattr(watcher, "reset_title", None)
+        if callable(resetter):
+            resetter()                                      # 切回自动识别（运行中同样被忽略）
     return watcher
 
 
@@ -2347,12 +2353,19 @@ def _live_state(sim):
 
 
 def _live_start(sim, body, headers=None):
-    """POST /api/live/start：开始采集（已在跑就直接返回当前状态，不报错）。"""
+    """POST /api/live/start：开始采集（已在跑就直接返回当前状态，不报错）。
+
+    `title` 省略或为 None = 自动识别（Air奥奇传说 / My奥奇传说Pro），并让已有采集器切回自动识别；
+    给了 `title` 就必须是去空白后非空的字符串，否则中文 400。
+    """
     _check_local_origin(headers)
     title = body.get("title") if isinstance(body, dict) else None
     if title is not None and (not isinstance(title, str) or not title.strip()):
-        raise WebDataError("title 应为非空字符串（可省略，默认「My奥奇」）")
-    watcher = _live_watcher(sim, title.strip() if isinstance(title, str) else None)
+        raise WebDataError("title 应为非空字符串（可省略，默认自动识别 Air奥奇传说 / My奥奇传说Pro）")
+    if title is None:
+        watcher = _live_watcher(sim, None, reset_title=True)
+    else:
+        watcher = _live_watcher(sim, title.strip())
     return watcher.start()
 
 

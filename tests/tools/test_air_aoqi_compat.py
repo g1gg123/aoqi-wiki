@@ -511,3 +511,43 @@ def test_sweep_all_caps_remaining_arena_zones_instead_of_skipping(monkeypatch, t
     assert len(summary) == 7
     assert all(not item.get("skipped") for item in summary)
     assert all(item.get("capped_top") == sweep.ARENA_CLICKABLE_MAX_RANK for item in summary[1:6])
+
+
+# ================================================================ 7. mem_capture Air 内存与标题透传
+
+
+def test_mem_capture_collector_keeps_large_root_pid_and_refreshes_children(monkeypatch):
+    from tools.arena_rank import mem_capture
+
+    root_pid = 5000
+    child_pid = 5001
+    descendants = [root_pid]
+    sizes = {root_pid: 1300 * 1048576, child_pid: 80 * 1048576}
+
+    monkeypatch.setattr(mem_capture, "list_descendant_pids", lambda _pid: list(descendants))
+    monkeypatch.setattr(mem_capture, "_open_process", lambda pid: int(pid) if pid in sizes else 0)
+    monkeypatch.setattr(mem_capture.kernel32, "CloseHandle", lambda _h: 1)
+    monkeypatch.setattr(mem_capture, "iter_readable_regions",
+                        lambda handle, _w=True: [(0x400000, sizes[handle])])
+    monkeypatch.setattr(mem_capture, "read_region", lambda _h, _b, _s: None)
+
+    collector = mem_capture.MemoryFrameCollector(root_pid, log=None)
+    assert collector.max_pid_writable_mb == 1024
+    assert collector.max_region_mb == 16.0
+    assert collector.pids == [root_pid]
+    assert collector.hot_only_pids == {root_pid}
+
+    # 登录后新增子进程：full=True 时自动发现
+    descendants.append(child_pid)
+    collector.scan_once(full=True)
+    assert child_pid in collector.pids
+
+
+def test_mem_capture_main_passes_title_to_find_window_pid(monkeypatch):
+    from tools.arena_rank import mem_capture
+
+    seen = []
+    monkeypatch.setattr(mem_capture, "find_window_pid",
+                        lambda title=None: seen.append(title) or None)
+    assert mem_capture.main(["--title", "Air奥奇传说", "--seconds", "0.1"]) == 2
+    assert seen == ["Air奥奇传说"]

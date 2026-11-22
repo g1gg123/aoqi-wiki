@@ -44,8 +44,9 @@ def test_live_page_runtime_selftest():
     """页面运行期自检（最小 DOM 桩 + fetch 桩）：状态卡与开始/停止监听、1 秒轮询与离开页面停、
     上一拍没回来就跳过、对手列表与自动选中 latest（手动选中后不打断）、九宫格/布阵信息/阵型代码与复制、
     官方配置懒加载与 503 提示、载入试用模拟器敌方、详情失败、空状态指引（竞技场要「查看守阵」、
-    排位匹配成功推送）、页面文字里没有 null（94 项断言）。"""
-    _selftest("web/js/live/pages.selftest.mjs", "通过 94/94")
+    排位匹配成功推送）、页面文字里没有 null、客户端快捷下拉框（选 Air/自动识别后分别发
+    `{title: "Air奥奇传说"}` 与 `{}`）（107 项断言）。"""
+    _selftest("web/js/live/pages.selftest.mjs", "通过 107/107")
 
 
 def test_live_route_topnav_and_api_helpers():
@@ -121,5 +122,5 @@ def test_live_styles_present():
 @pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/arena/data.selftest.mjs）")
 def test_existing_frontend_selftests_unaffected():
     """现有前端自检不受影响（新增页面不改它们的公共部分）。"""
-    _selftest("web/js/arena/data.selftest.mjs", "通过 145/145")
+    _selftest("web/js/arena/data.selftest.mjs", "通过 148/148")
     _selftest("web/js/data/pages.selftest.mjs", "通过 57/57")

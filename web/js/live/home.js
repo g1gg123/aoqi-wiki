@@ -20,6 +20,10 @@ import {
 let timer = null;
 let watch = null;
 
+// 客户端快捷下拉框：[值, 显示文字]；空串 = 自动识别（后端同时找 Air 与 My 两套窗口标题）
+const CLIENT_OPTIONS = [["", "自动识别（My/Air）"], ["Air奥奇传说", "Air奥奇传说"],
+  ["My奥奇传说Pro", "My奥奇传说Pro"]];
+
 function stopPolling() {
   if (timer) { clearTimeout(timer); timer = null; }
   if (watch) { window.removeEventListener("hashchange", watch); watch = null; }
@@ -143,7 +147,11 @@ export async function render(c, query) {
     el("span", { class: "muted" }, "　只读：只看游戏下行的对手阵容消息，不点击、不发送上行包")));
 
   const titleInput = el("input", { type: "text", size: "24",
-    placeholder: "窗口标题（可留空，自动认游戏窗口）" });
+    placeholder: "窗口标题（可留空，自动识别 Air/My 奥奇）" });
+  // 快捷下拉框：只负责把值写进 titleInput（真正发出去的仍是 titleInput.value.trim()）
+  const clientSelect = el("select", { title: "客户端：选 Air奥奇传说 / My奥奇传说Pro，或留空自动识别" },
+    CLIENT_OPTIONS.map(([value, label]) => el("option", { value }, label)));
+  clientSelect.addEventListener("change", () => { titleInput.value = clientSelect.value; });
   const startBtn = el("button", { class: "primary" }, "开始监听");
   const stopBtn = el("button", {}, "停止监听");
   const phaseChip = el("span", { class: "chip" }, "读取中…");
@@ -156,7 +164,7 @@ export async function render(c, query) {
 
   c.append(
     el("div", { class: "live-status" },
-      el("div", { class: "controls" }, phaseChip, startBtn, stopBtn, titleInput),
+      el("div", { class: "controls" }, phaseChip, startBtn, stopBtn, clientSelect, titleInput),
       hintBox, statsBox, notesBox, errorBox),
     el("div", { class: "arena-body" },
       el("div", {}, el("h3", {}, "对手"), listBox),
@@ -178,6 +186,7 @@ export async function render(c, query) {
     startBtn.disabled = running || Boolean(st && st.phase === "unsupported");
     stopBtn.disabled = !running;
     titleInput.disabled = running;             // 监听开始后标题只在「开始监听」时生效
+    clientSelect.disabled = running;           // 快捷下拉框与标题输入框一起锁
     fill(hintBox, phaseHint(st));
     fill(statsBox, el("table", {}, stateLines(st).map((line) => el("tr", {},
       el("th", {}, line.label), el("td", { title: line.title || undefined }, line.value)))));
