@@ -175,6 +175,9 @@ SELECTORS = SELECTORS + (
     "自身同横排其他1位神幻或神无极",
     # S4「生命值最低的1位灵初龙脉梵天」（梵天 7686 治疗）：己阵 base_race_id == 7686 的存活单位
     "己阵生命值最低1位灵初龙脉梵天",
+    # B1「令生命值最低的1位灵初王者龙恢复…」（龙尊 7666 超杀 207666）：己阵本体 7666 的存活单位，
+    # 与上面的梵天同族；原文「灵初王者龙」= [灵初]至高王者·龙尊（7666），分身同 raceId，皮肤按本体归一
+    "己阵生命值最低1位灵初王者龙",
     # S5「下1位存活的灵初王者龙」（龙尊 7666 的[王者之刃]转让）：己阵本体 7666 的存活单位里按 (slot, uid) 取「下一位」
     "己阵下1位存活灵初王者龙",
     # S6「己阵所有神幻精灵」的元素版（元素技）：配 filter {"element": "28"} 使用
@@ -304,6 +307,9 @@ CONDITIONS = CONDITIONS + ("enemy.resource_between",)
 CONDITIONS = CONDITIONS + ("event.restraint_not_gt",)
 # C2「若消耗气势达到200」（龙尊 7666 超杀治疗强化）：读出手开始时的气势（Engine.current_vigour_before）
 CONDITIONS = CONDITIONS + ("owner.vigour_gte",)
+# 同族的「否则」半边：与 owner.vigour_gte 成对使用，落地原文「强化至」的**互斥分档**（同一时机只走一档；
+# 见 tests/sim/test_m2_spirits.py 与 2026-11-23-M2七只-独立审查.md R1）
+CONDITIONS = CONDITIONS + ("owner.vigour_lt",)
 # C3「己阵通灵次数大于敌阵」（英雄技 307006 的[因果魔心])
 CONDITIONS = CONDITIONS + ("team.psychic_count_gt_enemy",)
 # C4「出手目标里未被免疫/闪避/格挡的目标数 ≥ N」（英雄技 306840 的[时渊之力]）
@@ -619,9 +625,9 @@ def _check_trigger(t, where, declared=()):
         if key == "event.restraint_not_gt" and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
             raise PluginError("%s：条件 event.restraint_not_gt 应为非负的克制系数" % where)
-        if key == "owner.vigour_gte" and not (
+        if key in ("owner.vigour_gte", "owner.vigour_lt") and not (
                 isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
-            raise PluginError("%s：条件 owner.vigour_gte 应为非负气势值" % where)
+            raise PluginError("%s：条件 %s 应为非负气势值" % (where, key))
         if key == "team.psychic_count_gt_enemy" and not isinstance(value, bool):
             raise PluginError("%s：条件 team.psychic_count_gt_enemy 应为 true/false" % where)
         if key == "event.effective_target_count_gte" and not (
@@ -949,6 +955,18 @@ def _race_ids(unit):
     return {r for r in (spec.get("race_id"), spec.get("base_race_id")) if r is not None}
 
 
+def _vigour_before(ctx):
+    """本次出手开始时的气势（「若消耗气势达到200」口径，P7 推定）：引擎快照优先，其次事件值、持有者当前值。"""
+    engine = ctx.get("engine")
+    before = getattr(engine, "current_vigour_before", None) if engine is not None else None
+    if before is None:
+        before = ctx.get("event_vigour_before")
+        if before is None:
+            owner = ctx.get("owner")
+            before = owner.vigour if owner is not None else None
+    return before
+
+
 def matches(cond, ctx, report_unsupported=None):
     for key, want in cond.items():
         if key == "event.status":
@@ -1248,14 +1266,15 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "owner.vigour_gte":
             # 「若消耗气势达到200，则强化至恢复200%」（龙尊 7666 超杀）：读出手开始时的气势。
             # 【推定】官方没有「消耗量」字段，按出手开始时气势 ≥ N 判定（P7）。
-            engine = ctx.get("engine")
-            before = getattr(engine, "current_vigour_before", None) if engine is not None else None
-            if before is None:
-                owner = ctx.get("owner")
-                before = ctx.get("event_vigour_before")
-                if before is None and owner is not None:
-                    before = owner.vigour
+            before = _vigour_before(ctx)
             if before is None or before < want:
+                return False
+            continue
+        if key == "owner.vigour_lt":
+            # 同族的「否则」半边（原文「强化至」= 互斥分档）：出手开始气势 < N 才走这一档，
+            # 与 owner.vigour_gte 读同一个来源，避免两条触发器在同一次超杀里都结算
+            before = _vigour_before(ctx)
+            if before is None or before >= want:
                 return False
             continue
         if key == "team.psychic_count_gt_enemy":     # 己阵累计通灵次数 > 敌阵（[因果魔心]）
@@ -3030,6 +3049,11 @@ def select(selector, filt, ctx, units, allow_dead=()):
         # 「令生命值最低的1位灵初龙脉梵天恢复…」（梵天 7686 超杀 307686）：本体 raceId 7686 的存活单位
         picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive
                          and _race_ids(u) & {7686}), key=lambda u: (u.hp, u.slot, u.uid))[:1]
+    elif selector == "己阵生命值最低1位灵初王者龙":
+        # 「令生命值最低的1位灵初王者龙恢复…」（龙尊 7666 超杀 207666）：本体 7666 的存活单位按当前
+        # 生命升序取 1 位（分身同 raceId；「生命值最低」取当前生命值而非比例，与梵天 7686 同口径）
+        picked = sorted((u for u in units.values() if u.team == ctx["team"] and u.alive
+                         and _race_ids(u) & {7666}), key=lambda u: (u.hp, u.slot, u.uid))[:1]
     elif selector == "己阵下1位存活灵初王者龙":
         # 「令下1位存活的灵初王者龙获得[隐身]」（[王者之刃]转让）：己阵本体 7666 的存活单位，
         # 按 (slot, uid) 排序取持有者之后的第 1 位，到末尾从头找（与「己阵下1位存活精灵」同一口径）
