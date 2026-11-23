@@ -1305,8 +1305,16 @@ def matches(cond, ctx, report_unsupported=None):
                     continue
                 key_group = (unit.slot % 3) if axis == "x" else (unit.slot // 3)
                 groups[key_group] = groups.get(key_group, 0) + 1
-            if max(groups.values() or [0]) < want["n"]:
+            rows = sorted(row for row, count in groups.items() if count >= want["n"])
+            if not rows:
                 return False
+            # 2026-11-23（M3 · G1a/G1b）：官方原文是「则令**敌阵同横排**首位精灵…」，这里的「同横排」
+            # 指**达标的那一横排**，不是施放者所在横排。把达标排写进 ctx，交给同一次事件里
+            # 「敌阵同横排首位 / 末位 / 全体」选择器按它取人（见 _target_row_index）。
+            # 多排同时达标时原文未写取值顺序 ⇒【推定·待验证】：优先含持有者（施放者）的那一排，
+            # 否则取 x 索引最小的达标排。
+            ctx["row_element_rows"] = {"axis": axis, "element": str(want["element"]),
+                                       "rows": rows, "n": want["n"]}
             continue
         if key == "team.psychic_count_lte_enemy":    # 0 < 己阵累计通灵次数 ≤ 敌阵累计通灵次数
             engine = ctx.get("engine")
@@ -2543,8 +2551,9 @@ def select(selector, filt, ctx, units, allow_dead=()):
         if owner is None:
             picked = []
         else:
+            row = _target_row_index(ctx, owner)
             in_row = sorted((u for u in units.values() if u.team != owner.team and u.alive
-                             and u.slot % 3 == owner.slot % 3), key=lambda u: (u.slot, u.uid))
+                             and u.slot % 3 == row), key=lambda u: (u.slot, u.uid))
             if selector == "敌阵同横排全体":
                 # 「令敌阵同横排所有精灵获得…」（迷心咏叹·香颂 7210 天命）：与持有者同横排（slot % 3）的全部存活敌人
                 picked = in_row
@@ -3218,6 +3227,27 @@ def select(selector, filt, ctx, units, allow_dead=()):
     if selector == "己阵站位最前":
         picked = picked[:1]
     return [u.uid for u in picked]
+
+
+def _target_row_index(ctx, owner):
+    """「敌阵同横排」取哪一横排：同一次事件里 team.row_element_count_gte 达标时，优先用**达标排**。
+
+    官方原文（元素技 507688 / 507549）：「若己阵一横排使用的<神属性>精灵数量大于等于N位，
+    则令**敌阵同横排**首位精灵…」——「同横排」指达标的那一横排（2026-11-23 M3 · G1a/G1b 纠正：
+    此前一律取施放者所在横排，达标排 ≠ 施放者排时会打错人）。
+
+    多排同时达标时原文没写取值顺序 ⇒【推定·待验证】：优先含持有者（施放者）的达标排，
+    否则取 x 索引最小的达标排。ctx 里没有达标排信息（其余插件、y 轴、单独调用选择器）时
+    保持旧口径：持有者所在横排。
+    """
+    fallback = owner.slot % 3
+    info = ctx.get("row_element_rows")
+    if not isinstance(info, dict) or info.get("axis") != "x":
+        return fallback
+    rows = [row for row in (info.get("rows") or ()) if isinstance(row, int)]
+    if not rows:
+        return fallback
+    return fallback if fallback in rows else min(rows)
 
 
 def _row_position(units, first):

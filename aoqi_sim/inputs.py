@@ -1297,8 +1297,11 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
                 transform_ops.append({"uid": target_unit["uid"], "element": effective_elem})
             continue
 
-        # 2026-11-23：授予者不在场（caster 为 None）时也挂插件，params.caster 写 None
-        # （赋能技的词条只在少数触发器里用「施放者」，没有时选择器返回空、不报错）
+        # 2026-11-23：授予者不在场（caster 为 None）时也挂插件，params.caster 写 None。
+        # 注意（M3·X5 更正）：写 None 并不等于「安全」——引擎 _params 会把声明过的参数一律
+        # 按「不能为空」检验，真的开战时会抛 InputError: 单位 … 的插件 … 缺少参数 caster
+        # （engine.py:526-528）。真实对局里赋能技必由在场精灵施放，所以测试构造必须把授予者
+        # 放进队伍（否则只能拿到装配结果、跑不了战斗）。
         if skill_id in ELEMENT_EMPOWERMENT_SKILLS and target_uid is not None:
             target_unit = next(unit for unit in units if unit["uid"] == target_uid)
             plugin_id = "元素技:%s" % skill_id
