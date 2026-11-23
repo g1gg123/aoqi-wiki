@@ -1,0 +1,51 @@
+{
+  "id": "词条:星辉予愿",
+  "name": "星辉予愿",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "星辉予愿"
+  },
+  "note": "7692 诺雅超杀给目标的标记：若在 4 次受击内被击杀，则令攻击者获得 1 次[回气储备]。按「获得后的受击次数」计数（第 5 次受击才死不给），击杀时按行动者发放；多次获得按 1 份处理（待验证）。",
+  "activate_on_gain": true,
+  "triggers": [
+    {
+      "when": "受击",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "星辉予愿"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "星辉予愿受击次数",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "when": "首次死亡",
+      "if": {
+        "target.is_owner": true,
+        "owner.counter_lt": {
+          "name": "星辉予愿受击次数",
+          "value": 5
+        }
+      },
+      "target": "行动者",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "回气储备",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "charges": 1
+        }
+      ]
+    }
+  ]
+}

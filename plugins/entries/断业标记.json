@@ -1,0 +1,27 @@
+{
+  "id": "词条:断业标记",
+  "name": "断业标记",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "断业标记"
+  },
+  "note": "【推定】官方只有状态名、没有效果说明（entry_warnings 已登记）。按 7257 原文建模：被 7257 攻击时无视 100% 防御且不触发格挡；下 1 次死亡后解除（发放时带 params.remove_on_death，引擎在死亡时移除；本条另挂死亡时消耗以兼容旧存档）。",
+  "activate_on_gain": true,
+  "triggers": [
+    {
+      "when": "首次死亡",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "断业标记"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "移除状态",
+          "name": "断业标记"
+        }
+      ]
+    }
+  ]
+}

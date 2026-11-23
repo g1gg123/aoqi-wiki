@@ -1,0 +1,32 @@
+{
+  "id": "词条:圣魔护佑",
+  "name": "圣魔护佑",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "圣魔护佑"
+  },
+  "activate_on_gain": true,
+  "note": "己阵精灵出手前，若出手目标数大于等于4位，则令自身获得300万点灵盾值（每次消耗 1 层）。目标数取引擎 current_target_count（出手前已选定目标）。",
+  "triggers": [
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "圣魔护佑",
+        "event.target_count_gte": 4
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "value": 3000000
+        },
+        {
+          "effect": "减层",
+          "name": "圣魔护佑"
+        }
+      ]
+    }
+  ]
+}

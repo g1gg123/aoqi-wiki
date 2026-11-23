@@ -17,6 +17,7 @@ from tests.sim.simbuild import make_input, make_unit
 
 ENTRY_PLUGINS = load_dir("plugins/entries")
 ALL_PLUGINS = load_dir("plugins")
+SPIRIT_PLUGINS = load_dir("plugins/spirits")
 
 
 def _engine(units, plugins=None, **scene):
@@ -171,9 +172,13 @@ def test_real_dragon_emperor_mark_and_longwei():
     mark = _inline(unit, "子句:7257:ultimate:1")["triggers"][0]
     assert mark["target"] == "敌阵生命值上限最高1位存活精灵"
     assert mark["do"][0]["params"]["remove_on_death"] is True
-    longwei = _inline(unit, "子句:7257:ultimate:2")["triggers"][0]
+    # 20261120：这条原文由精灵插件覆盖（不再产内联子句）；仍是独立计时实例，3 个己阵完整回合
+    longwei_id = "精灵:7257:龙威断业"
+    assert longwei_id in _ids(unit)
+    assert longwei_id in SPIRIT_PLUGINS
+    longwei = SPIRIT_PLUGINS[longwei_id]["triggers"][0]
     assert longwei["do"][0]["name"] == "龙威断业·计时"
-    assert longwei["do"][0]["params"] == {"独立计时的完整回合数": 4}
+    assert longwei["do"][0]["params"] == {"独立计时的完整回合数": 3}
     legend = _inline(unit, "子句:7257:legend:3")["triggers"][0]
     assert [effect["key"] for effect in legend["do"]] == ["无视防御", "无视格挡"]
     assert legend["do"][0]["value"] == 1.0

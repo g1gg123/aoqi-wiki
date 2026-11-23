@@ -56,15 +56,18 @@ def test_case2_center_with_two_neighbours():
     assert sorted(_pick_natural(_engine([4, 5, 8, 3], attacker_slot=1))) == ["1:4", "1:5", "1:8"]
 
 
-def test_case3_center_with_three_neighbours_picks_two_at_random():
-    """打 5 号位（row=1），4、6、8 都在：随机两位陪 5 号；换种子能选到不同组合。"""
-    seen = set()
-    for seed in range(12):
+def test_case3_center_with_three_neighbours_takes_row_first():
+    """打 5 号位（row=1），4、6、8 都在：**同一横排**的 4、6 先入选，8（上下方向）只在横排不足时补位。
+
+    2026-11-23 口径修正（captain 裁定）：相邻候选先取「同一横排（y 相同）的其他格、按横向格距」，
+    不足时再补「同一纵列紧挨着的上下两格」；不再对候选做随机抽样。
+    依据：e2e 的 7618 用例（敌阵 slot 3/4/5，slot 3 → 4、5 各 300%，需 3 段）与用户 2026-10-28 的
+    「打 5 号位、上下相邻的 4 号与 8 号都在 → 三位各 300%」两种站位必须同时成立。
+    """
+    for seed in range(4):                       # 不再吃随机数：换种子结果相同
         picked = _pick_natural(_engine([4, 5, 8, 6], attacker_slot=1, seed=seed))
-        assert picked[0] == "1:5" and len(picked) == 3
-        assert set(picked[1:]) <= {"1:4", "1:6", "1:8"}
-        seen.add(tuple(sorted(picked[1:])))
-    assert len(seen) >= 2
+        assert picked[0] == "1:5", picked
+        assert sorted(picked) == ["1:4", "1:5", "1:6"], picked
 
 
 def test_case4_two_adjacent_front_units():

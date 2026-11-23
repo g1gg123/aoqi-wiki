@@ -5,32 +5,76 @@
   "source": {
     "kind": "赋能技",
     "skill_id": 506861,
-    "text": "选择己阵1位精灵，令其获得[元皇之力]；[元皇之力]：出手后，若自身的出手目标数量大于等于4，则令自身获得200万点灵盾值，令灵初元皇获得[集中·全体]与200万点灵盾值，所有效果仅触发1次"
+    "text": "选择己阵1位精灵，令其获得[元皇之力]",
+    "entry": {
+      "name": "元皇之力",
+      "text": "出手后，若自身的出手目标数量大于等于4，则令自身获得200万点灵盾值，令灵初元皇获得[集中·全体]（自身生命值低于生命值上限的50%时移除）与200万点灵盾值（上述所有效果仅触发1次）"
+    }
   },
-  "note": "生命值低于生命值上限的50%时移除[集中·全体]尚未实现；模拟中该状态按永久状态处理，并可被新的集中状态替换。",
-  "params": {"caster": null},
+  "note": "赋能技：阵型代码把本插件挂到所选目标（持有者）。2026-11-20 新版词条给[集中·全体]加了「自身生命值低于生命值上限的50%时移除」：用引擎内建的状态参数 params.until_hp_below_rate=0.5（engine._apply_damage 在扣血后按严格小于判定并移除，口径与原文「低于」一致），因此不需要额外触发器。200 万灵盾按原文「价值」直接给 value=2000000。",
+  "params": {
+    "caster": null
+  },
   "triggers": [
     {
       "when": "开战",
       "target": "自身",
-      "do": [{"effect": "加状态", "name": "元皇之力"}]
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元皇之力"
+        }
+      ]
     },
     {
       "when": "出手结算后",
-      "if": {"actor.is_owner": true, "event.target_count_gte": 4, "owner.status": "元皇之力"},
+      "if": {
+        "actor.is_owner": true,
+        "event.target_count_gte": 4,
+        "owner.status": "元皇之力"
+      },
       "target": "自身",
-      "do": [{"effect": "加灵盾", "value": 2000000}],
-      "limit": {"per_battle": 1, "group": "元皇之力", "group_mode": "same_event"}
+      "do": [
+        {
+          "effect": "加灵盾",
+          "value": 2000000
+        }
+      ],
+      "limit": {
+        "per_battle": 1,
+        "group": "元皇之力",
+        "group_mode": "same_event"
+      }
     },
     {
       "when": "出手结算后",
-      "if": {"actor.is_owner": true, "event.target_count_gte": 4, "owner.status": "元皇之力"},
+      "if": {
+        "actor.is_owner": true,
+        "event.target_count_gte": 4,
+        "owner.status": "元皇之力"
+      },
       "target": "施放者",
       "do": [
-        {"effect": "加灵盾", "value": 2000000},
-        {"effect": "加状态", "name": "集中·全体", "tags": ["正面"]}
+        {
+          "effect": "加灵盾",
+          "value": 2000000
+        },
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "tags": [
+            "正面"
+          ],
+          "params": {
+            "until_hp_below_rate": 0.5
+          }
+        }
       ],
-      "limit": {"per_battle": 1, "group": "元皇之力", "group_mode": "same_event"}
+      "limit": {
+        "per_battle": 1,
+        "group": "元皇之力",
+        "group_mode": "same_event"
+      }
     }
   ]
 }

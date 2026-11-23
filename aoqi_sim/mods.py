@@ -30,6 +30,10 @@ STATUS_MODS = {
     "伤害提升": (("伤害提升", 1),),
     "伤害降低": (("伤害降低", 1),),
     "受伤降低": (("受伤减少", 1),),
+    # 20261120 官方新写法[受伤减少·60%]（7698 天命）：与[受伤降低]同一修正项（待验证）
+    "受伤减少": (("受伤减少", 1),),
+    # 「防暴率提升60%」（7698 天命）：特殊属性提升，按百分数加到防暴率
+    "防暴率提升": (("防暴率", 1),),
     "受伤提升": (("受伤提升", 1),),
     "暴伤提升": (("暴伤提升", 1),),
     "暴击率提升": (("暴击率", 1),),
@@ -46,7 +50,13 @@ STATUS_MODS = {
 # 固定状态修正值。[斗志昂扬]不在这里：它的效果是「完整回合结束后获得[伤害提升·20%]与[受伤降低·10%]」，
 # 由词条插件 plugins/entries/斗志昂扬.json 发放，状态本身不直接提供修正（否则会重复计算）
 FIXED_VALUES = {"元素活化": 0.1}
-CAPS = {"伤害提升": 1.5, "伤害降低": 0.6, "受伤降低": 0.6, "受伤提升": 1.5}   # 官方词条说明中的上限
+CAPS = {"伤害提升": 1.5, "伤害降低": 0.6, "受伤降低": 0.6, "受伤减少": 0.6,
+        "受伤提升": 1.5}   # 官方词条说明中的上限（[受伤减少]沿用[受伤降低]的 60%，待验证）
+# 共用同一个上限的状态名 → 上限组（2026-11-23 M1-I1 缺陷 2）。[受伤降低] 与 [受伤减少] 写进同一个修正项
+# 「受伤减少」，各自按 60% 截断会把 60%+60% 叠到 1.2（30%+60% → 0.9），受击方减伤超过 100% 后
+# 1000 万的直接伤害直接变 0。改为同一组先相加、再按组上限截断一次；不在表里的状态仍按自己的名字截断
+# （[元素活化] 的 10% 不属于这 60%，与上表口径一致）。
+CAP_GROUPS = {"受伤降低": "受伤减少", "受伤减少": "受伤减少"}
 # 独立乘区的状态：状态名 → 乘区；插件「加状态」的 params.zone 也可以单独指定（如 107043 的「技能增伤」）。
 # 只在规则 source_zones=mul 时分开，add 模式照旧并入普通修正
 STATUS_ZONES = {"元素活化": "元素活化"}
@@ -78,9 +88,10 @@ def zone_of(status):
 
 
 def status_mods(statuses, zoned=False):
-    """一组状态 → {修正项: 合计值}。同名状态（可能有多份不同数值）先按名称相加，再按词条上限截断。
+    """一组状态 → {修正项: 合计值}。同名状态（可能有多份不同数值）先按上限组合计，再按词条上限截断。
 
-    zoned=True 时跳过属于独立乘区的状态（由 status_zone_mods 汇总）。
+    上限组见 `CAP_GROUPS`：[受伤降低] 与 [受伤减少] 共享 60% 上限，两者相加后只截一次（各截一次会叠到
+    1.2）。其余状态仍按自己的名字截断。zoned=True 时跳过属于独立乘区的状态（由 status_zone_mods 汇总）。
     """
     per_name = {}
     for s in statuses:
@@ -89,11 +100,12 @@ def status_mods(statuses, zoned=False):
         spec = STATUS_MODS.get(s.name)
         if spec is None:
             continue
+        cap_name = CAP_GROUPS.get(s.name, s.name)
         fixed = FIXED_VALUES.get(s.name)
         for key, sign in spec:
             value = (fixed.get(key, 0.0) if isinstance(fixed, dict)
                      else fixed if fixed is not None else (s.params.get("value") or 0)) * s.stacks
-            per_name[(s.name, key, sign)] = per_name.get((s.name, key, sign), 0.0) + value
+            per_name[(cap_name, key, sign)] = per_name.get((cap_name, key, sign), 0.0) + value
     out = {}
     for (name, key, sign), value in per_name.items():
         cap = CAPS.get(name)

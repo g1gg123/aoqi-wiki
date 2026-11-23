@@ -92,7 +92,9 @@ def test_from_report_code_pairs_duplicate_base_races_by_slots_and_warns_unmatche
 
     assert inp["sources"]["formation_code"]["element_skills"] == [
         {"skill_id": 506917, "caster_uid": "0:104", "target_uid": "0:103"}]
-    assert any("本体 6913" in warning and "依次配对" in warning for warning in warnings)
+    # 2026-11-23：同一本体多只、且两边数量相等时配对由位置唯一确定，不再记警告；
+    # 只有数量不一致（真的对不上人）时才提示。
+    assert not any("依次配对" in warning for warning in warnings), warnings
     assert any("代码格 8" in warning and "9999" in warning for warning in warnings)
     assert any("战报单位 0:105" in warning and "8000" in warning for warning in warnings)
 
@@ -149,9 +151,14 @@ def test_from_code_records_explicitly_unmodeled_element_skills_and_reason():
 
     inp, warnings = from_formation(src, code, roster, LINEUP, plugins=ability_library())
 
-    assert any("元素技 507096 未建模" in warning and "含义未定" in warning for warning in warnings)
+    # 2026-11-23（F19）：507096 已由 plugins/element/507096-奈非利塔.json 实现，不再记未建模，
+    # 改为把插件挂到所选目标（params.caster 写施放者 uid，没有施放者时为 None）。
+    assert not any("507096" in warning and "未建模" in warning for warning in warnings), warnings
     source_unit = inp["sources"]["unmodeled"]["0:96"]
-    assert any("己阵下1位存活的精灵" in entry for entry in source_unit["entries"])
+    assert not any("己阵下1位存活的精灵" in entry for entry in source_unit["entries"]), source_unit
+    attached = [item if isinstance(item, str) else item.get("id")
+                for unit in inp["units"] for item in unit.get("plugins") or []]
+    assert "元素技:507096" in attached, attached
 
 
 def test_unmatched_unmodeled_skill_uses_explicit_source_record_without_a_fake_unit(tmp_path):
@@ -379,7 +386,8 @@ def test_element_skills_lists_official_holders_outside_hardcoded_sets():
     assert empower["type"] == 1 and empower["holders"] == [7101]
 
     # 硬编码条目：部分建模的写那段文字，完全建模的是 None
-    assert rows[507395]["modeled"] is False and rows[507395]["unmodeled_reason"] == "灵盾部分"
+    # 2026-11-23（F19）：507395 的灵盾段已由 plugins/element/507395-白起.json 实现
+    assert rows[507395]["modeled"] is True and rows[507395]["unmodeled_reason"] is None
     assert rows[507495]["modeled"] is True and rows[507495]["unmodeled_reason"] is None
     assert rows[506917]["modeled"] is True and rows[506917]["unmodeled_reason"] is None
 

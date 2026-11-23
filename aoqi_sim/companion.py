@@ -33,9 +33,12 @@ def companion_spec(owner_spec, kind, uid, slot, source_spec=None, virtual_contra
         if not isinstance(source_spec, dict):
             raise CompanionError("克隆没有可克隆的精灵")
         template = copy.deepcopy(source_spec)
-        # 继承契约复制来的插件（「继承:」前缀）属于契约精灵的天命，克隆体没有该契约，不带过去
+        # 继承契约复制来的插件（「继承:」前缀）属于契约精灵的天命，克隆体没有该契约，不带过去；
+        # 英雄技插件（「英雄技:」前缀）属于上阵的那一位授予者，克隆体不是授予者，带过去会让
+        # 整场英雄技按份数重复结算（7686 释放分身后降魂翻倍，2026-11-23 定案）。
         template["plugins"] = [item for item in template.get("plugins") or []
-                               if not (item if isinstance(item, str) else item["id"]).startswith("继承:")]
+                               if not (item if isinstance(item, str) else item["id"]).startswith(
+                                   ("继承:", "英雄技:"))]
         # 只复制普攻、超杀、天命（含技能子句与词条插件）；本体专属能力随下面这些字段一起丢掉
         drop_clone_own_fields(template)
         template["name"] = owner_spec.get("name") or template.get("name")

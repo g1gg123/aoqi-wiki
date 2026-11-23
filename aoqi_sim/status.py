@@ -35,7 +35,7 @@ def _pos_int(v):
 
 class Status(object):
     def __init__(self, name, source, stacks=1, max_stacks=None, charges=None, duration=None, tags=(),
-                 params=None, shared_key=None):
+                 params=None, shared_key=None, stack_duration=False):
         if not (isinstance(name, str) and name):
             raise StatusError("状态名应为非空字符串")
         if not _pos_int(stacks):
@@ -58,11 +58,15 @@ class Status(object):
             raise StatusError("状态 %s：标签只能取自 %s" % (name, "、".join(TAGS)))
         if params is not None and not isinstance(params, dict):
             raise StatusError("状态 %s：参数应为字典或空值" % name)
+        if not isinstance(stack_duration, bool):
+            raise StatusError("状态 %s：可叠加回合数标记应为布尔值" % name)
         self.name, self.source = name, source
         self.stacks = stacks if max_stacks is None else min(stacks, max_stacks)
         self.max_stacks, self.charges, self.duration = max_stacks, charges, duration
         self.tags, self.params = tags, copy.deepcopy(params or {})
         self.shared_key = shared_key
+        # 「可叠加回合数」：同名同来源重新获得时把剩余回合数相加（[爆浆魔能]，7698 超杀）
+        self.stack_duration = stack_duration
 
     def to_dict(self):
         return {"name": self.name, "source": self.source, "stacks": self.stacks, "max_stacks": self.max_stacks,
@@ -78,8 +82,13 @@ def is_no_action_status(status):
 # 按「名称 + 数值」区分的增减伤状态：同源同值再次获得时叠层，不同来源或数值各存一份；汇总时按名称相加再按
 # 词条上限截断。同源永久与限时效果都叠加（白骑士 trial-14、哆啦 trial-15）：永久的合并层数，限时的各存一份
 # 各自计时（希里欧斯 trial-21）。
-VALUE_KEYED = frozenset(("伤害提升", "受伤降低", "受伤提升", "伤害降低", "暴伤提升",
-                         "固伤提升", "全伤提升", "固伤降低", "闪避率提升", "暴击蓄力"))
+#
+# 2026-11-23 M1-I1 缺陷 1 补充：「防暴率提升」与「受伤减少」也是按数值区分的状态。
+# 7698 天命「受到攻击前，获得[受伤减少·60%]与防暴率提升60%（持续4次受击）」与 6761 天命给队友的
+# 「防暴率提升200%（持续1个大回合）」会挂在同一只精灵上：不按数值分开时，后获得的 60% 会按同名合并，
+# 把 200% 覆盖成「60% × 2 层」并把持续时间改成 4 次受击（防暴率 2.0 → 1.2，暴击判定随之失真）。
+VALUE_KEYED = frozenset(("伤害提升", "受伤降低", "受伤减少", "受伤提升", "伤害降低", "暴伤提升",
+                         "固伤提升", "全伤提升", "固伤降低", "闪避率提升", "暴击蓄力", "防暴率提升"))
 # 每次获得各存一份、各自计时、按份消耗的状态（不叠层、也不取长）。存法与 VALUE_KEYED 的**限时**条目完全一致
 # （`add` 里各存一份 + `tick` 各自递减），区别只在消耗单位是「受击」「受到攻击」这类事件：一次事件只吃掉一份。
 # [免伤]：真实口径是「两份同源 = 两份独立、按份消耗」（L3-叠加 Q1a，A−，2026-10-30）：l3fin-s1-1/3 开组里
@@ -213,7 +222,12 @@ class StatusBook(object):
         if old is None:
             self._list(uid).append(copy.deepcopy(status))
             return "added", status.name
-        if status.name in VALUE_KEYED and (old.duration is not None or status.duration is not None):
+        # 「可叠加回合数」（stack_duration）排在「每次获得各存一份」之前：它要求同名同值合成一份、
+        # 剩余回合数相加（7698 的[爆浆魔能]），不能被 VALUE_KEYED 的限时分支提前 return 掉。
+        # VALUE_KEYED 的状态将来若用 stack_duration，也是「层数 + 剩余回合」一起累加——status_mods 按
+        # 「值 × 层数」汇总，与两份独立实例的「值 + 值」等价，差别只在到期时点（按原文口径应一起到期）。
+        if (status.name in VALUE_KEYED and not status.stack_duration
+                and (old.duration is not None or status.duration is not None)):
             # 限时的同源增减伤每次获得各存一份、各自计时（精灵试用 trial-21：希里欧斯两次超杀的
             # [固伤降低·5000]（持续6个己阵完整回合）先后到期，不是合并后一起到期）；永久的照旧合并层数
             self._list(uid).append(copy.deepcopy(status))
@@ -226,7 +240,11 @@ class StatusBook(object):
         if old.duration is None or status.duration is None:
             old.duration = None
         elif old.duration["unit"] == status.duration["unit"]:
-            if status.name == "集中·全体" and status.duration["unit"] in ("对方完整回合", "完整回合"):
+            if status.stack_duration:
+                # 「可叠加回合数」：同一状态、同一计法时把剩余回合数相加（7698 的[爆浆魔能]；
+                # 与[集中·全体]的到期型累加是两条独立分支，后者行为不变）
+                old.duration["left"] += status.duration["left"]
+            elif status.name == "集中·全体" and status.duration["unit"] in ("对方完整回合", "完整回合"):
                 # 2026-11-19 真机实证（next-e2b-7346 3/3 + e3b-7395 2/2 + 全语料 5 载体 165 次）
                 # ＋ 2026-11-20 真机实证（l3-r2-03-6913-stack 2/2：6913 持续 2 个己阵完整回合，
                 # 3 次授予 → 第 6 个己阵完整回合 #35 一次吐出 0_31875_1/2/3）：
@@ -315,5 +333,20 @@ class StatusBook(object):
                 expired.append(s.name)
         return expired
 
-    def clear(self, uid):
-        self._by_unit.pop(uid, None)
+    def clear(self, uid, name=None):
+        """清空该单位的全部状态；给了 name 时只清掉这一个状态的全部份数。
+
+        2026-11-23：e2e 的 F21 用例按 `statuses.clear(uid, "群星闪避")` 清单一状态（并带 hasattr 探测），
+        旧签名只支持整单位清空。带 name 的分支只影响观望这条新用法，`clear(uid)` 的行为不变。
+        【接口登记 · 审查 F6】name 参数是**为验收新增的产品接口**（唯一调用方：tests/e2e_lingchu 的
+        F21 用例，用它清掉观测到的[群星闪避]以便逐次复核）。它只删除指定状态，不参与任何机制判定，
+        也不被引擎内部调用；证据等级：接口语义为实测（e2e 通过），不构成机制结论。
+        """
+        if name is None:
+            self._by_unit.pop(uid, None)
+            return
+        remaining = [status for status in self._by_unit.get(uid, ()) if status.name != name]
+        if remaining:
+            self._by_unit[uid] = remaining
+        else:
+            self._by_unit.pop(uid, None)

@@ -43,6 +43,10 @@ _ALIEN_PREFIX = re.compile(r"^异灵：")
 # 拆句前先把「换行 + 异灵：」规范成「；异灵：」，否则会与上一句粘成一段（只针对「异灵：」，不改通用拆句）
 _ALIEN_LINE_BREAK = re.compile(r"[\r\n]+\s*(?=异灵：)")
 _ATTACK_TOTAL = re.compile(r"攻击((\d+)位|1横排(\d+)位|1横排|1纵列|敌阵所有)精灵，合计造成(\d+(?:\.\d+)?)%攻击伤害")
+# 「攻击各横排最靠前的敌人，合计造成900%攻击伤害」（紫宸华绶·菲娜娜 6686 超杀 206686）：
+# 范围是「各横排最靠前的敌人」（各横排首位，最多 3 位），合计倍率按实际受击段数平分
+_ATTACK_FRONTS_TOTAL = re.compile(
+    r"攻击各横排最靠前的(?:敌人|精灵)，合计造成(?P<total>\d+(?:\.\d+)?)%(?P<attack_word>攻击)?伤害")
 # 「选取目标」与「攻击/造成伤害」被全角逗号断成两条公开子句时的对应写法
 # （官方数据：普攻「攻击敌阵极限战斗力最高1位精灵」＋「造成300%攻击伤害」，超杀「令目标」＋「令目标造成210%攻击伤害」）
 _TARGET_ONLY = re.compile(r"^攻击敌阵极限战斗力(?:最高|最低)(\d+)位精灵$")
@@ -160,6 +164,7 @@ def parse_skill(desc, classification=None):
                 clauses.append(rest)
             continue
         total = _ATTACK_TOTAL.search(seg) if attack is None else None
+        fronts_total = _ATTACK_FRONTS_TOTAL.search(seg) if attack is None else None
         row_count = _ATTACK_ROW_COUNT.search(seg) if attack is None else None
         column = _ATTACK_COLUMN.search(seg) if attack is None else None
         lowest_health = _ATTACK_LOWEST_HEALTH.search(seg) if attack is None else None
@@ -168,8 +173,8 @@ def parse_skill(desc, classification=None):
         target_adjacent = _ATTACK_TARGET_ADJACENT.search(seg) if attack is None else None
         if target_adjacent is not None:
             total = None             # 「合计造成」也会被通用合计骨架部分命中，这里以相邻写法为准
-        m = total or row_count or column or lowest_health or able or target_and_last or target_adjacent or (
-            _ATTACK.search(seg) if attack is None else None)
+        m = total or fronts_total or row_count or column or lowest_health or able or target_and_last \
+            or target_adjacent or (_ATTACK.search(seg) if attack is None else None)
         rule_attack = _TARGET_RULE_ATTACK.search(seg) if attack is None and m is None else None
         if m is None and rule_attack is None:
             clauses.append(seg)
@@ -245,6 +250,15 @@ def parse_skill(desc, classification=None):
             damage_word = "攻击伤害"
             match = target_adjacent
             target_rule = {"kind": "目标及相邻", "count": int(target_adjacent.group(1))}
+        elif fronts_total is not None:
+            # 「攻击各横排最靠前的敌人，合计造成900%攻击伤害」（菲娜娜 6686 超杀）：各横排首位最多 3 位，
+            # 合计倍率按实际受击段数平分（与「1纵列/1横排」的合计口径一致，见 engine split_total）
+            count = 3
+            split_total = float(fronts_total.group("total")) / 100
+            multiplier = split_total / count
+            damage_word = "攻击伤害" if fronts_total.group("attack_word") else "伤害"
+            match = fronts_total
+            target_rule = {"kind": "各横排首位"}
         elif total is not None:
             count = int(total.group(2) or total.group(3) or _AREA_COUNT[total.group(1)])
             split_total = float(total.group(4)) / 100
@@ -269,7 +283,9 @@ def parse_skill(desc, classification=None):
             damage_word = "攻击伤害" if m.group(3) else "伤害"
             match = m
         if rule_attack is None:
-            if total is not None:
+            if fronts_total is not None:
+                phrase = "攻击各横排最靠前的敌人"
+            elif total is not None:
                 phrase = "攻击%s精灵" % total.group(1)
             elif row_count is not None:
                 phrase = "攻击1横排%s位精灵" % row_count.group(1)
@@ -290,12 +306,13 @@ def parse_skill(desc, classification=None):
         if rule_attack is not None:
             attack["target_rule"] = target_rule
         elif (row_count is not None or column is not None or lowest_health is not None
-              or able is not None or target_and_last is not None or target_adjacent is not None):
+              or able is not None or target_and_last is not None or target_adjacent is not None
+              or fronts_total is not None):
             attack["target_rule"] = target_rule
         elif total is not None and (total.group(1) == "1纵列"
                                     or total.group(1).startswith("1横排")):
             attack["target_rule"] = target_rule
-        if total is not None or target_adjacent is not None:
+        if total is not None or target_adjacent is not None or fronts_total is not None:
             attack["split_total"] = split_total
         if repeat is not None:
             attack["repeat"] = repeat

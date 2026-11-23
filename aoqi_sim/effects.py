@@ -54,7 +54,7 @@ IMPLEMENTED = {
               "upgrade?": "upgrade", "shared?": "count", "slot_boost?": "slot_boost",
               "panel_param?": "panel_param", "record_source?": "bool", "gain_counter?": "str",
               "params_if?": "params_if", "permanent?": "bool", "source_race?": "race_list",
-              "params_from_count?": "params_from_count"},
+              "params_from_count?": "params_from_count", "stack_duration?": "bool"},
     "移除状态": {"name": "str", "prefix?": "bool", "charges?": "count", "value?": "number",
                "from_owner?": "bool"},
     "按顺序移除状态": {"options": "status_options"},
@@ -70,13 +70,18 @@ IMPLEMENTED = {
     "改灵盾": {"to": "count"},
     "强化倍率": {"from": "multiplier_rate", "add_rate?": "number", "counter?": "str"},
     "倍率封顶": {"cap": "number", "counter?": "str"},
-    "概率执行": {"chance": "number", "effects": "effects", "otherwise?": "effects"},
+    # chance_if：「若<条件>，则强化至N%」（修诺 7700 天命「若击杀目标，则强化至100%」），
+    # 条件成立时把本次概率换成强化后的值
+    "概率执行": {"chance": "number", "effects": "effects", "otherwise?": "effects",
+             "chance_if?": "dict"},
     "结算危机信号": {},
     "独立计时触发": {"name": "str", "turns": "count", "effects": "effects", "selector?": "str",
                 "fire_at?": "count_list", "if?": "dict"},
     "加灵盾": {"value?": "number", "base_hp_rate?": "number", "base?": "str",
              "value_from_hit?": "hit_multiplier_pct", "split_total?": "bool",
-             "target_block_power?": "number"},
+             "target_block_power?": "number",
+             # 2026-11-23（规格 §3.2）：按「献祭至多比例生命」的实际献祭量 × 倍数取盾（[爆浆魔能]的 3 倍）
+             "value_from_sacrifice?": "number"},
     "重新触发状态获得": {"name": "str"},
     "加单位标签": {"tag": "str"},
     "增加强化之力上限": {"value": "count"},
@@ -144,6 +149,25 @@ IMPLEMENTED = {
     "变身": {"source": "str", "until?": "str"},
     # [异灵超杀]：消耗持有者的 1 次[异灵超杀]，令其异灵立刻超杀 1 次
     "异灵超杀": {},
+    # ---- 2026-11-23 · 20261120 批次（规格 §3.1 E1–E7）----
+    # E1 按本次「通灵」的实际消耗量分档：**所有**满足 min <= 实际消耗 的档各执行一次（顺序 = 声明顺序），
+    #    不是「取最高档」。amount 省略时取事件消耗量（ctx.psychic_consumed）。
+    "按消耗分档": {"tiers": "consumption_tiers", "amount?": "str"},
+    # E2 给持有者挂「下 1 次出手改写」：skill = 攻击骨架（沿用[强化出手]的 params.skill 结构），
+    #    pre = 出手前要授予的状态与参数。一次性、无目标时不消耗（沿用[强化出手]的既有口径）。
+    "下一次出手强化": {"skill": "dict", "pre?": "dict"},
+    # E3 数己阵空位 free，创建 min(free, n) 个克隆；free == 0 时执行 fallback
+    "按空位数创建伴生": {"kind": "str", "n": "count", "source?": "str", "fallback?": "effects"},
+    # E4 献祭自身至多 max_rate × 基础生命值上限的生命（保留 ≥1），产出实际献祭量 s 供后续积木引用
+    "献祭至多比例生命": {"max_rate": "number"},
+    # E5 累计「属性克制倍率之和」达阈值后执行 effects（500% → 5.0）
+    "累计克制触发": {"counter": "str", "threshold": "number", "max_triggers": "count",
+                "effects": "effects", "per_round?": "bool", "amount?": "number"},
+    # E6 令 selector（默认「目标身后1位精灵」）受到 rate × 攻击方双攻最大值（或 value）的溅射伤害；
+    #    伤害类型「溅射」，不参与格挡与暴击
+    "溅射伤害": {"rate?": "number", "value?": "number", "selector?": "str"},
+    # E7 「前N个大回合／每N个己阵完整回合」的通用计时器（兜底；能用「独立计时触发」时优先用它）
+    "按战斗时间结算": {"every": "count", "turns": "count", "effects": "effects", "side?": "side"},
 }
 NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", "暴伤提升", "随机增伤", "条件修正", "改气势", "百分比伤害",
                 "加状态", "移除状态", "加灵盾", "回血", "额外出手", "额外回合", "改计数", "毁灭伤害", "生命上限提升",
@@ -152,6 +176,10 @@ NEEDS_TARGET = {"属性加成", "伤害提升", "受伤减少", "最终减伤", 
 NEEDS_TARGET.add("累计伤害触发")
 NEEDS_TARGET.update(("奇迹持有", "奇迹共缔", "改属性"))
 NEEDS_TARGET.update(("创建伴生", "变身", "异灵超杀"))
+# 2026-11-23 · 20261120 批次：需要目标（target 一般写「自身」）的新积木。
+# 「溅射伤害」自己解析目标、「按战斗时间结算」不需要目标，故不入这张表。
+NEEDS_TARGET.update(("按消耗分档", "下一次出手强化", "按空位数创建伴生",
+                     "献祭至多比例生命", "累计克制触发"))
 NEEDS_TARGET.update(("分配状态", "复制状态汇总", "创建回合资源", "付费后执行", "随机选择执行",
                      "转移同横排灵盾", "触发天权圣令", "献祭生命", "移除格挡之力", "改灵盾",
                      "强化倍率", "结算危机信号", "清空灵盾", "独立计时触发", "通灵控制状态",
@@ -241,13 +269,56 @@ def validate_effect(d, where, declared=()):
         d = dict(d)
         d["effects"] = [validate_effect(item, "%s.effects[%d]" % (where, index), declared)
                          for index, item in enumerate(d["effects"])]
-    if name in ("付费后执行", "随机选择执行", "有状态时", "概率执行", "条件执行", "对选择器执行"):
+    if name in ("付费后执行", "随机选择执行", "有状态时", "概率执行", "条件执行", "对选择器执行",
+                "累计克制触发", "按战斗时间结算"):
         d = dict(d)
         d["effects"] = [validate_effect(item, "%s.effects[%d]" % (where, index), declared)
                          for index, item in enumerate(d["effects"])]
         if "otherwise" in d:
             d["otherwise"] = [validate_effect(item, "%s.otherwise[%d]" % (where, index), declared)
                               for index, item in enumerate(d["otherwise"])]
+    if name == "按消耗分档":
+        d = dict(d)
+        d["tiers"] = [dict(tier, effects=[validate_effect(item, "%s.tiers[%d].effects[%d]"
+                                                          % (where, index, n), declared)
+                                          for n, item in enumerate(tier["effects"])])
+                      for index, tier in enumerate(d["tiers"])]
+    if name == "按空位数创建伴生" and "fallback" in d:
+        d = dict(d)
+        d["fallback"] = [validate_effect(item, "%s.fallback[%d]" % (where, index), declared)
+                         for index, item in enumerate(d["fallback"])]
+    if name == "下一次出手强化":
+        from .plugins import is_registered_selector  # noqa: F401  (保持与其它积木一致的延迟导入)
+        skill = d["skill"]
+        unknown = sorted(set(skill) - {"count", "target_rule", "multiplier", "split_total",
+                                       "rest_multiplier", "phrase", "damage_word"})
+        if unknown:
+            raise PluginError("%s：下一次出手强化的 skill 不支持字段 %s"
+                              % (where, "、".join(unknown)))
+        pre = d.get("pre")
+        if pre is not None and not (
+                isinstance(pre, dict) and isinstance(pre.get("name"), str) and pre["name"]
+                and set(pre) <= {"name", "params", "duration", "stacks", "charges"}
+                and (pre.get("params") is None or isinstance(pre.get("params"), dict))):
+            raise PluginError("%s：下一次出手强化的 pre 应为 {name: 状态名, params?: 对象}" % where)
+    if name == "溅射伤害" and "selector" in d:
+        from .plugins import is_registered_selector
+        if not is_registered_selector(d["selector"]):
+            raise PluginError("%s：溅射伤害的 selector 未知选择器 %r" % (where, d["selector"]))
+    if name == "溅射伤害" and ("rate" in d) == ("value" in d):
+        raise PluginError("%s：溅射伤害的 rate 与 value 只能写一个" % where)
+    if name == "按空位数创建伴生" and "source" in d:
+        from .plugins import is_registered_selector
+        if d["source"] is not None and not is_registered_selector(d["source"]):
+            raise PluginError("%s：按空位数创建伴生的 source 未知选择器 %r" % (where, d["source"]))
+    if name == "按消耗分档" and d.get("amount", "event") != "event":
+        raise PluginError("%s：按消耗分档的 amount 只支持 event（本次通灵的实际消耗量）" % where)
+    if name == "累计克制触发":
+        if not (isinstance(d.get("counter"), str) and d["counter"]):
+            raise PluginError("%s：累计克制触发的 counter 应为非空计数名" % where)
+        if not (isinstance(d.get("threshold"), (int, float)) and not isinstance(d["threshold"], bool)
+                and d["threshold"] > 0):
+            raise PluginError("%s：累计克制触发的 threshold 应为正数（按倍率小数，400%% → 4.0）" % where)
     if name == "对选择器执行":
         # 嵌套积木的目标换成指定选择器；选择器必须在注册表里（与随机选择执行同一校验）
         from .plugins import is_registered_selector
@@ -282,8 +353,10 @@ def validate_effect(d, where, declared=()):
     if name == "回血" and sum(key in d for key in ("value", "base_hp_rate", "base_hp_rate_by_target_hp")) != 1:
         raise PluginError("%s：回血必须且只能填写 value、base_hp_rate 或 base_hp_rate_by_target_hp" % where)
     if name == "加灵盾" and sum(key in d for key in ("value", "base_hp_rate", "value_from_hit",
-                                                     "target_block_power")) != 1:
-        raise PluginError("%s：value、base_hp_rate、value_from_hit 与 target_block_power 只能写一个" % where)
+                                                     "target_block_power",
+                                                     "value_from_sacrifice")) != 1:
+        raise PluginError("%s：value、base_hp_rate、value_from_hit、target_block_power 与 "
+                          "value_from_sacrifice 只能写一个" % where)
     if name == "加灵盾" and "target_block_power" in d and not _is_ref(d["target_block_power"]) \
             and d["target_block_power"] <= 0:
         raise PluginError("%s：target_block_power 应为正数" % where)
@@ -430,6 +503,18 @@ def validate_effect(d, where, declared=()):
         raise PluginError("%s：倍率封顶的 cap 应为正数" % where)
     if name == "概率执行" and not _is_ref(d["chance"]) and not 0 <= d["chance"] <= 1:
         raise PluginError("%s：概率执行的 chance 应为 0 到 1 之间的比例" % where)
+    if name == "概率执行" and "chance_if" in d and not _is_ref(d["chance_if"]):
+        upgrade = d["chance_if"]
+        if not (isinstance(upgrade, dict) and set(upgrade) == {"if", "chance"}
+                and isinstance(upgrade["if"], dict) and upgrade["if"]
+                and isinstance(upgrade["chance"], (int, float))
+                and not isinstance(upgrade["chance"], bool)
+                and 0 <= upgrade["chance"] <= 1):
+            raise PluginError("%s：概率执行的 chance_if 应为 {if: 条件对象, chance: 0到1}" % where)
+        from .plugins import CONDITIONS
+        unknown = sorted(set(upgrade["if"]) - set(CONDITIONS))
+        if unknown:
+            raise PluginError("%s：概率执行的 chance_if 有未知条件 %s" % (where, "、".join(unknown)))
     if name == "加状态" and "shared" in d:
         duration = d.get("duration")
         if duration is not None and (_is_ref(duration) or not isinstance(duration, dict)
@@ -454,6 +539,8 @@ def validate_effect(d, where, declared=()):
         raise PluginError("%s：加灵盾的 split_total 应为布尔值" % where)
     if name == "加状态" and "record_source" in d and not isinstance(d["record_source"], bool):
         raise PluginError("%s：加状态的 record_source 应为布尔值" % where)
+    if name == "加状态" and "stack_duration" in d and not isinstance(d["stack_duration"], bool):
+        raise PluginError("%s：加状态的 stack_duration 应为布尔值" % where)
     if name == "按克制倍率降魂" and not _is_ref(d.get("per")) and d["per"] <= 0:
         raise PluginError("%s：按克制倍率降魂的 per 应为正数" % where)
     if name == "加状态" and d.get("name") == "疗愈衰减":
@@ -581,6 +668,17 @@ def _check_value(v, kind, where):
         raise PluginError("%s 应为 {name: 计数器名, value: 非负整数大回合额度}" % where)
     if kind == "effects" and not (isinstance(v, list) and v and all(isinstance(item, dict) for item in v)):
         raise PluginError("%s 应为非空积木列表" % where)
+    if kind == "consumption_tiers":
+        # 「按消耗分档」的档位：min 为触发该档的最小实际消耗量，允许多档同时成立
+        ok = (isinstance(v, list) and v and all(
+            isinstance(tier, dict) and set(tier) <= {"min", "effects", "selector"}
+            and isinstance(tier.get("min"), (int, float)) and not isinstance(tier["min"], bool)
+            and tier["min"] >= 0
+            and isinstance(tier.get("effects"), list) and tier["effects"]
+            and all(isinstance(item, dict) for item in tier["effects"])
+            for tier in v))
+        if not ok:
+            raise PluginError("%s 应为 [{min: 非负数, effects: 非空积木列表[, selector]}]" % where)
     if kind == "string_list" and not (isinstance(v, list) and v
                                        and all(isinstance(item, str) and item for item in v)):
         raise PluginError("%s 应为非空字符串列表" % where)
@@ -1151,9 +1249,19 @@ def apply_effect(engine, effect, targets, ctx, source):
         engine._emit({"type": "效果", "effect": "倍率封顶", "unit": owner.uid, "value": rate,
                       "source": source})
     elif name == "概率执行":
-        # 「有40%概率…，否则…」：按引擎随机数二选一
-        branch = effect["effects"] if engine.judge.rng.random() < effect["chance"] else (
-            effect.get("otherwise") or ())
+        # 「有40%概率…，否则…」：按引擎随机数二选一；chance_if 成立时改用强化后的概率
+        chance = effect["chance"]
+        upgrade = effect.get("chance_if")
+        if isinstance(upgrade, dict):
+            from .plugins import matches
+            if matches(upgrade.get("if") or {}, ctx):
+                chance = upgrade["chance"]
+        engine.roll_attempts += 1
+        if engine.judge.rng.random() < chance:
+            engine.roll_success += 1
+            branch = effect["effects"]
+        else:
+            branch = effect.get("otherwise") or ()
         for nested in branch:
             apply_effect(engine, nested, targets, ctx, source)
     elif name == "改灵盾":
@@ -1511,7 +1619,8 @@ def apply_effect(engine, effect, targets, ctx, source):
             status = Status(effect["name"], source, stacks=effect.get("stacks", 1),
                             max_stacks=effect.get("max_stacks"), charges=effect.get("charges"),
                             duration=duration, tags=effect.get("tags") or (), params=params,
-                            shared_key=shared_key)
+                            shared_key=shared_key,
+                            stack_duration=bool(effect.get("stack_duration")))
             if effect.get("record_source") and ctx.get("owner") is not None:
                 status.params["source_uid"] = ctx["owner"].uid
             if effect.get("gain_counter"):
@@ -1611,6 +1720,14 @@ def apply_effect(engine, effect, targets, ctx, source):
             elif name == "加灵盾" and "target_block_power" in effect:
                 # 「x点灵盾值（x等于目标持有的[格挡之力]乘以5000）」：按每个目标当前的格挡之力计算
                 amount = engine.counter(uid, "格挡之力") * effect["target_block_power"]
+            elif name == "加灵盾" and "value_from_sacrifice" in effect:
+                # 「献祭至多50%基础生命值上限的生命值，获得**3倍**灵盾值」（[爆浆魔能] 7698）：
+                # 倍率乘同一触发器里「献祭至多比例生命」产出的实际献祭量
+                sacrificed = ctx.get("sacrifice") or 0
+                if sacrificed <= 0:
+                    engine.unsupported("本次事件没有献祭量，无法计算灵盾值", source)
+                    continue
+                amount = int(round(sacrificed * effect["value_from_sacrifice"]))
             else:
                 base_uid = uid
                 based_on = effect.get("base")
@@ -1805,6 +1922,119 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name == "异灵超杀":                    # [异灵超杀]：targets 为持有者（规格第二节 A2）
         for uid in targets:
             engine.grant_alien_ultimate(uid, source)
+    # ---- 2026-11-23 · 20261120 批次（规格 §3.1 E1–E7）----
+    elif name == "按消耗分档":
+        # 「通灵时，根据消耗通灵之魂的数量获得额外效果：消耗6点及以上…；消耗12点及以上…」：
+        # 一次通灵可能同时满足多档，**所有**满足的档都执行（顺序 = 声明顺序），不是「取最高档」
+        consumed = ctx.get("psychic_consumed")
+        if consumed is None:
+            engine.unsupported("本次事件没有通灵消耗量，无法分档", source)
+            return
+        from .plugins import select as select_units
+        for tier in effect["tiers"]:
+            if consumed < tier["min"]:
+                continue
+            tier_targets = targets
+            if tier.get("selector"):
+                tier_targets = select_units(tier["selector"], {}, ctx, engine.units)
+                if not tier_targets:
+                    continue
+            for nested in tier["effects"]:
+                apply_effect(engine, nested, tier_targets, ctx, source)
+    elif name == "下一次出手强化":
+        # 给持有者挂一次性「下 1 次出手改写」：攻击骨架用 skill，出手前按 pre 授予状态。
+        # 复用既有的[强化出手]状态与 Engine._reinforced_skill 口径（无目标时不消耗）。
+        for uid in targets:
+            params = {"skill": dict(effect["skill"])}
+            if effect.get("pre"):
+                params["pre"] = dict(effect["pre"])
+            engine.add_status(uid, Status("强化出手", source, params=params, tags=("灵初", "正面")), source)
+    elif name == "按空位数创建伴生":
+        # 「在自身的下N个空位上释放分身」：先数己阵空位，创建 min(空位, n) 个克隆；没有空位时执行 fallback
+        from .plugins import select as select_units
+        for uid in targets:
+            free = engine.free_slots(engine.units[uid].team)
+            count = min(len(free), effect["n"])
+            if count <= 0:
+                for nested in effect.get("fallback") or ():
+                    apply_effect(engine, nested, [uid], ctx, source)
+                continue
+            source_uid = None
+            if effect.get("source"):
+                picked = select_units(effect["source"], {}, ctx, engine.units)
+                if not picked:
+                    engine.unsupported("没有可克隆的精灵，无法释放分身", source)
+                    continue
+                source_uid = picked[0]
+            engine.create_companions(uid, effect["kind"], count, source_uid=source_uid, source=source)
+    elif name == "献祭至多比例生命":
+        # 「可献祭自身至多50%基础生命值上限的生命值，获得3倍灵盾值」：保留至少 1 点生命，
+        # 实际献祭量写回 ctx（供同一触发器里后续的「加灵盾 value_from_sacrifice」取用）
+        for uid in targets:
+            unit = engine.units[uid]
+            if not unit.alive or unit.hp <= 1:
+                ctx["sacrifice"] = 0
+                continue
+            base = engine.known_base_hp(uid)
+            if base is None:
+                engine.unsupported("%s 没有基础生命值上限，无法计算献祭量" % uid, source)
+                ctx["sacrifice"] = 0
+                continue
+            want = math.floor(base * effect["max_rate"])
+            amount = min(max(0, want), unit.hp - 1)
+            if amount <= 0:
+                ctx["sacrifice"] = 0
+                continue
+            before = unit.hp
+            unit.hp = before - amount
+            ctx["sacrifice"] = amount
+            engine._emit({"type": "效果", "effect": "献祭生命", "unit": uid,
+                          "before": before, "after": unit.hp, "source": source})
+    elif name == "累计克制触发":
+        # 「己阵精灵每累计令N%攻击伤害触发属性克制，就…」：按段累加本次攻击的倍率（amount 可显式给出），
+        # 每跨过 threshold 结算一次；per_round 时每个大回合最多触发 1 次（计数随大回合清零）
+        amount = effect.get("amount")
+        if amount is None:
+            multiplier = (ctx.get("event_hit") or {}).get("multiplier")
+            if multiplier is None:
+                engine.unsupported("本次事件没有攻击倍率，无法累计克制", source)
+                return
+            amount = multiplier
+        for uid in targets:
+            key = effect["counter"]
+            used_key = key + "·已触发"
+            if effect.get("per_round"):
+                used_key += "·第%d回合" % engine.round
+            used = engine.counter(uid, used_key)
+            if used >= effect["max_triggers"]:
+                continue
+            before = engine.counter(uid, key)
+            total = before + amount
+            if total < effect["threshold"]:
+                engine.add_counter(uid, key, amount, source)
+                continue
+            engine.add_counter(uid, key, -before, source)      # 结算后清零（不保留本段溢出）
+            engine.add_counter(uid, used_key, 1, source, cap=effect["max_triggers"])
+            for nested in effect["effects"]:
+                apply_effect(engine, nested, [uid], ctx, source)
+    elif name == "溅射伤害":
+        # 「下1次攻击后，令目标身后1位精灵受到[溅射伤害·50%]」：不吃格挡与暴击的单段结算
+        from .plugins import select as select_units
+        picked = select_units(effect.get("selector") or "目标身后1位精灵", {}, ctx, engine.units)
+        if not picked:
+            return
+        for uid in picked:
+            engine.splash(targets[0] if targets else uid, uid, rate=effect.get("rate"),
+                          value=effect.get("value"), source=source)
+    elif name == "按战斗时间结算":
+        # 「前N个大回合／每N个完整回合」的通用计时器：累计到 every 的整数倍时执行 effects，超过 turns 后停止
+        side = effect.get("side") or "己阵"
+        team = ctx["team"] if side == "己阵" else 1 - ctx["team"]
+        turns = engine.team_turns.get(team, 0)
+        if turns <= 0 or turns > effect["turns"] or turns % effect["every"] != 0:
+            return
+        for nested in effect["effects"]:
+            apply_effect(engine, nested, targets, ctx, source)
     elif name == "奇迹持有":                    # 开战持有自己的专属奇迹（词条「X之奇迹」）
         for uid in targets:
             engine.grant_own_miracle(uid, effect["miracle"], source)

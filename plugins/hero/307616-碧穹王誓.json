@@ -1,0 +1,98 @@
+{
+  "id": "英雄技:307616",
+  "name": "碧穹王誓（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 307616
+  },
+  "hero": {
+    "skill_id": 307616,
+    "text": "己阵使用神草、神水、神火、神无极精灵大于等于4位且包含神属性种类大于等于3种时触发：己阵精灵在大回合内合计受到2000%倍率的攻击伤害与毁灭伤害后，令己阵所有精灵获得[伤害提升·60%]（持续6个己阵完整回合；每个大回合仅触发1次）",
+    "requires": {
+      "element_count_gte": {
+        "elements": [
+          "21",
+          "22",
+          "23",
+          "27"
+        ],
+        "n": 4
+      },
+      "element_kinds_any_gte": 3
+    }
+  },
+  "note": "只挂授予者。按「受击后」累计每段的倍率百分数（tier2：19 击不触发、+1 触发、+20 不再叠）。【未建模】「毁灭伤害」未计入：engine.destroy 不发受击后/攻击后事件（已与 core 对齐，不在本批改引擎）。大回合开始清零计数；每大回合仅 1 次（limit per_round=1）。",
+  "triggers": [
+    {
+      "when": "受击后",
+      "if": {
+        "target.side": "己阵"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "大回合内累计受到倍率",
+          "value": 0,
+          "value_from_hit": "multiplier_pct"
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "target.side": "己阵",
+        "owner.counter_gte": {
+          "name": "大回合内累计受到倍率",
+          "value": 2000
+        }
+      },
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "伤害提升",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "params": {
+            "value": 0.6
+          },
+          "duration": {
+            "unit": "完整回合",
+            "left": 6
+          }
+        },
+        {
+          "effect": "随机选择执行",
+          "selector": "自身",
+          "effects": [
+            {
+              "effect": "改计数",
+              "name": "大回合内累计受到倍率",
+              "value": 0,
+              "set": true
+            }
+          ]
+        }
+      ],
+      "limit": {
+        "per_round": 1
+      }
+    },
+    {
+      "when": "大回合开始",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "大回合内累计受到倍率",
+          "value": 0,
+          "set": true
+        }
+      ]
+    }
+  ]
+}

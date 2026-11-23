@@ -1,0 +1,82 @@
+{
+  "id": "词条:狂沙敕令",
+  "name": "狂沙敕令",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "狂沙敕令"
+  },
+  "activate_on_gain": true,
+  "note": "① 自身受到攻击后，每合计令600%攻击伤害触发闪避，就令敌阵与自身同横排首位精灵受到自身100%双攻最大值的毁灭伤害（按被闪避段的倍率百分数累计，跨过 600 后清零并结算一次）；② 出手后令己阵获得400点[闪避灵力]（仅触发1次）。闪避灵力按阵营资源发放（引擎闪避池），同时在持有者记同名单位计数（e2e 以 run.counter 观测）。",
+  "triggers": [
+    {
+      "when": "闪避后",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "狂沙敕令"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "狂沙敕令·闪避累计",
+          "value": 0,
+          "value_from_hit": "multiplier_pct"
+        }
+      ]
+    },
+    {
+      "when": "闪避后",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "狂沙敕令",
+        "owner.counter_gte": {
+          "name": "狂沙敕令·闪避累计",
+          "value": 600
+        }
+      },
+      "target": "敌阵与自身同横排站位最前的1位",
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "rate": 1.0,
+          "of": "双攻"
+        },
+        {
+          "effect": "随机选择执行",
+          "selector": "自身",
+          "effects": [
+            {
+              "effect": "改计数",
+              "name": "狂沙敕令·闪避累计",
+              "value": -600
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "闪避灵力",
+          "value": 400
+        },
+        {
+          "effect": "改阵营资源",
+          "resource": "闪避灵力",
+          "value": 400,
+          "side": "己阵"
+        }
+      ],
+      "limit": {
+        "per_battle": 1
+      }
+    }
+  ]
+}

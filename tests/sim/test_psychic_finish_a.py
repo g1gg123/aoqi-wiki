@@ -15,6 +15,7 @@ LIB = load_dir(str(ROOT / "plugins"))
 ENTRY_IDS = set(pid for pid in LIB if pid.startswith("词条:"))
 HEADER = "通灵时，根据消耗通灵之魂的数量获得额外效果："
 NIMO_8 = "消耗8点及以上：自身下1次出手获得强化：攻击1纵列精灵，合计造成300%攻击伤害"
+NIMO_6 = "消耗6点及以上：自身下1次出手获得强化：攻击生命值最高的目标前，获得[战意激增·450%]"
 NIMO_12 = "消耗12点及以上：令己阵生命值最低的2位精灵（包含死亡精灵）恢复自身30%基础生命值上限的生命值"
 NOYA_SAME = "进入战斗时，若己阵使用神光、神暗、神灵精灵中相同神属性精灵数量大于等于5位，则获得[星月同辉]"
 NOYA_MIXED = "若己阵使用神光、神暗、神灵、神无极精灵分别至少1位，且相同神属性精灵数量小于等于3位，则获得[星月异彩]"
@@ -50,8 +51,12 @@ def _engine(units):
 
 def test_all_six_finish_a_legends_assemble_without_unmodeled_clauses():
     for race in (6515, 6521):
-        nimo8 = NIMO_8 if race == 6515 else NIMO_8.replace("300%", "450%")
-        nimo_legend = HEADER + "\n消耗4点及以上：自身获得[连击]；" + nimo8 + "；" + NIMO_12
+        # 20261120：6521 的 6 点档改成「攻击生命值最高的目标前获得[战意激增·450%]」，8 点档作废；
+        # 6515 仍是 4 点连击 + 8 点纵列 300%。
+        if race == 6515:
+            nimo_legend = HEADER + "\n消耗4点及以上：自身获得[连击]；" + NIMO_8 + "；" + NIMO_12
+        else:
+            nimo_legend = HEADER + "\n" + NIMO_6 + "；" + NIMO_12
         unit, result = _assemble(0, race, 0, race, nimo_legend)
         assert result["clauses"] == []
         assert result["entries"] == []
@@ -121,15 +126,15 @@ def test_god_element_condition_atoms_translate_to_generic_conditions():
 
 
 def test_nimoni_eight_soul_tier_replaces_next_attack_and_expires():
-    for race, rate in ((6515, 3.0), (6521, 4.5)):
-        clause = NIMO_8.replace("300%", "%d%%" % int(rate * 100))
-        unit, result = _assemble(0, 1, 0, race,
-                                 HEADER + "\n消耗4点及以上：自身获得[连击]；" + clause)
+    for race, rate, threshold, clause in ((6515, 3.0, 8, NIMO_8), (6521, 4.5, 6, NIMO_6)):
+        legend = (HEADER + "\n消耗4点及以上：自身获得[连击]；" + clause) if race == 6515 \
+            else (HEADER + "\n" + clause)
+        unit, result = _assemble(0, 1, 0, race, legend)
         assert result["clauses"] == []
         enemies = [_unit(1, fid, slot, hp=100000) for fid, slot in ((9, 0), (8, 1), (7, 2), (6, 3))]
         engine = _engine([unit] + enemies)
         actor = engine.units["0:1"]
-        engine.fire("通灵", actor=actor, event_psychic=8)
+        engine.fire("通灵", actor=actor, event_psychic=threshold)
         skill = engine.skill_for(actor, "normal")
         assert skill["id"] == 101
         assert skill["count"] == 3

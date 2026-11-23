@@ -1,0 +1,34 @@
+{
+  "id": "词条:糖衣恶咒",
+  "name": "糖衣恶咒",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "糖衣恶咒"
+  },
+  "note": "7688 卡拉：己阵精灵恢复生命后，降低敌阵 3 点通灵之魂；每份消耗 1 次（超杀每次获得 2 次，最多 2 份）。复活不触发「回血后」（引擎口径）。",
+  "activate_on_gain": true,
+  "triggers": [
+    {
+      "when": "回血后",
+      "if": {
+        "target.side": "己阵",
+        "owner.alive": true,
+        "owner.status": "糖衣恶咒"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗状态",
+          "name": "糖衣恶咒"
+        },
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -3,
+          "side": "敌阵"
+        }
+      ]
+    }
+  ]
+}

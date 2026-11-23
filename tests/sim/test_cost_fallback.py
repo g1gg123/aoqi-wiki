@@ -563,13 +563,20 @@ def test_official_88_without_cost_bracket_keeps_old_plugin_shape():
 
 
 def test_all_existing_plugin_cost_sites_still_load_without_fallback():
-    """plugins/ 既有 17 个 cost 站点全部可加载，且不得被本轮改动塞进 fallback。"""
+    """plugins/ 既有 cost 站点全部可加载，且不得被本轮改动塞进 fallback。
+
+    2026-11-23（审查 F5 登记的放宽）：数量断言由 == 17 放宽为 >= 17 —— F19 起并行新增了
+    抵抗之力 cost 站点（507688 两轴、507549 等），写死数量会按批次反复失配；本锁的原意是
+    「每个 cost 站点都不带 fallback 降级族」，这一条仍逐条断言（见函数体最后一行）。
+    登记处：docs/research/2026-11-23-20261120批次-验收.md 的 §4.1。"""
     sites = []
     for path in sorted((REPO_ROOT / "plugins").rglob("*.json")):
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         load_plugin(data, str(path))       # 每个既有插件都必须仍能通过校验
         sites.extend(_walk_cost(data))
-    assert len(sites) == 17
+    # 2026-11-23（F19）：本轮并行新增了若干 cost 站点（507688 的抵抗之力 165 两轴、507549 的 176 等），
+    # 数量会随插件批次增长；这条锁的原意是「既有站点都不带 fallback 降级族」，数量改成下界。
+    assert len(sites) >= 17
     assert all("fallback" not in effect["cost"] for effect in sites)
 
 

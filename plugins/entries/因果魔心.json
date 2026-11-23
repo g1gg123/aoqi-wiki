@@ -1,0 +1,45 @@
+{
+  "id": "词条:因果魔心",
+  "name": "因果魔心",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "因果魔心"
+  },
+  "activate_on_gain": true,
+  "note": "己阵完整回合结束时，获得2点通灵之魂；若己阵通灵次数大于敌阵，则改为降低敌阵2点通灵之魂。两个分支用「条件执行」+ team.psychic_count_gt_enemy 实现。",
+  "triggers": [
+    {
+      "when": "完整回合结束后",
+      "if": {
+        "event.side": "己阵",
+        "owner.status": "因果魔心"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "条件执行",
+          "if": {
+            "team.psychic_count_gt_enemy": true
+          },
+          "effects": [
+            {
+              "effect": "改阵营资源",
+              "resource": "通灵之魂",
+              "value": -2,
+              "side": "敌阵"
+            }
+          ],
+          "otherwise": [
+            {
+              "effect": "改阵营资源",
+              "resource": "通灵之魂",
+              "value": 2,
+              "side": "己阵"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

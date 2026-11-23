@@ -24,8 +24,8 @@ CLAUSES = [
     (6558, "S", "ultimate", "出手后，令自身获得自身30%基础生命值上限的灵盾值（可触发3次；首次触发时额外令己阵生命值最低的1位存活精灵获得自身30%基础生命值上限的灵盾值）"),
     (6575, "A", "ultimate", "出手后，获得[连击]、400点[格挡之力]（可触发3次）、[八卦迷阵]（持续1次受击）"),
     (6612, "SSS", "legend", "前3个大回合开始时，献祭自身50万点生命值令敌阵使用的精灵中存活且极限战斗力最低的1位获得[灵力枷锁]（持续1次出手，目标可消耗264点[抵抗之力]令该效果无效）"),
-    (6621, "A", "legend", "自身死亡后失去上述效果"),
-    (6686, "SS", "ultimate", "攻击各横排最靠前的敌人，造成270%攻击伤害"),
+    # 6621 的旧登记「自身死亡后失去上述效果」随 20261120 官方改写一起删除（新文本由通用句式覆盖）
+    (6686, "SS", "ultimate", "攻击各横排最靠前的敌人，合计造成900%攻击伤害"),
     (6699, "S", "ultimate", "出手后，令自身获得[连击]，令目标同横排气势最高的1位存活精灵获得[超杀封印]（持续1次出手，目标可消耗264点[抵抗之力]令该效果无效；可触发3次）"),
     (6711, "SSS", "ultimate", "出手后，获得自身100%基础生命值上限的灵盾值（可触发3次）、[集中·全体]（持续2个敌阵完整回合）、1次[天权圣令]"),
     (6761, "S", "legend", "进入战斗时，令自身获得自身100%基础生命值上限的灵盾值，令自身同横排使用的精灵中双防最大值最低的其他1位精灵获得[擎天庇佑]和[伤害提升·40%]（需消耗目标220点[强化之力]，否则失效）"),
@@ -75,7 +75,7 @@ def test_every_last_spirit_clause_is_covered_by_exact_assembly(race, quality, so
     assert not result["clauses"]
 
 
-@pytest.mark.parametrize("race,index", [(6481, 0), (6621, 6)])
+@pytest.mark.parametrize("race,index", [(6481, 0)])
 def test_spirit_register_text_exactly_matches_attached_clause(race, index):
     clause = CLAUSES[index][3]
     registered = [text for _pid, text in SPIRIT_PLUGINS.get(race, ())]
@@ -83,9 +83,11 @@ def test_spirit_register_text_exactly_matches_attached_clause(race, index):
 
 
 def test_finna_attack_rule_selects_frontmost_live_enemy_in_each_row():
-    skill = parse_skill(CLAUSES[7][3])["attack"]
+    skill = parse_skill(CLAUSES[6][3])["attack"]
     assert skill["target_rule"] == {"kind": "各横排首位"}
-    assert skill["count"] == 3 and skill["multiplier"] == 2.7
+    # 20261120 官方改为「合计造成900%攻击伤害」：3 个自然位按实际段数平分（每段 300%）
+    assert skill["count"] == 3 and skill["split_total"] == 9.0
+    assert skill["multiplier"] == pytest.approx(3.0)
     owner = make_unit(0, 1, 0)
     enemies = [make_unit(1, fid, slot) for fid, slot in enumerate((0, 3, 1, 4, 2, 8), 2)]
     engine = Engine(make_input([owner] + enemies), {}, handlers={}, scene_handlers={})
@@ -94,7 +96,7 @@ def test_finna_attack_rule_selects_frontmost_live_enemy_in_each_row():
 
 
 def test_finna_attack_rule_skips_hidden_rows_and_front_units():
-    skill = parse_skill(CLAUSES[7][3])["attack"]
+    skill = parse_skill(CLAUSES[6][3])["attack"]
     owner = make_unit(0, 1, 0)
     enemies = [make_unit(1, fid, slot) for fid, slot in enumerate((0, 3, 1, 4, 2, 8), 2)]
     engine = Engine(make_input([owner] + enemies), {}, handlers={}, scene_handlers={})
@@ -106,7 +108,7 @@ def test_finna_attack_rule_skips_hidden_rows_and_front_units():
 
 def test_finna_attack_rule_applies_concentration_redirects():
     """2026-11-18 真机 2/2 实证（206686）：[集中·全体] 下各横排首位 3 个自然位全部并段到持有者。"""
-    skill = parse_skill(CLAUSES[7][3])["attack"]
+    skill = parse_skill(CLAUSES[6][3])["attack"]
     owner = make_unit(0, 1, 0)
     enemies = [make_unit(1, fid, slot) for fid, slot in enumerate((0, 3, 1, 4, 2, 8), 2)]
     engine = Engine(make_input([owner] + enemies), {}, handlers={}, scene_handlers={})
@@ -130,10 +132,10 @@ def test_dead_owner_turn_end_trigger_is_suppressed_by_engine():
 
 
 def test_helping_skeleton_will_parse_as_no_attack():
-    skill, clauses = parse_skill(CLAUSES[12][3])["attack"], parse_skill(CLAUSES[12][3])["clauses"]
+    skill, clauses = parse_skill(CLAUSES[11][3])["attack"], parse_skill(CLAUSES[11][3])["clauses"]
     assert skill["no_attack"] is True
     assert skill["multiplier"] == 0
-    assert clauses == [CLAUSES[12][3]]
+    assert clauses == [CLAUSES[11][3]]
 
 
 def test_ted_full_turn_state_caps_and_round_two_copies_aggregate_values():
@@ -261,7 +263,7 @@ def test_an_sacrifices_without_damage_formula_and_locks_minimum_power_enemy():
 
 
 def test_jiehuang_seal_uses_target_row_vigour_and_resistance_cost():
-    plugin = _translated_plugin(CLAUSES[8][3], "ultimate")
+    plugin = _translated_plugin(CLAUSES[7][3], "ultimate")
     owner = make_unit(0, 1, 0, hp=1000, pa=1, ma=1)
     target = make_unit(1, 2, 0, hp=1000000, pa=1, ma=1, start_vigour=10)
     row_high = make_unit(1, 3, 3, hp=1000000, pa=1, ma=1, start_vigour=60)
@@ -363,7 +365,7 @@ def test_atlas_paid_protection_transfers_direct_damage_shield_from_source():
     收件人池设 440 = **每状态 220 × 2**（r30/r31 六场真机推定：两状态各计一次费，
     见 docs/research/2026-11-17-926761按状态计费-实现说明.md）；付不起 440 时两个状态都不发。
     """
-    plugin = _translated_plugin(CLAUSES[10][3], "legend")
+    plugin = _translated_plugin(CLAUSES[9][3], "legend")
     owner = make_unit(0, 1, 0, hp=1000, pa=1, ma=1)
     protected = make_unit(0, 2, 3, hp=1000, pa=1, ma=1, pd=10, md=10)
     protected["panel"]["强化之力"] = 440          # 每状态 220 × 2（B 级推定）
@@ -416,7 +418,7 @@ def test_ares_cumulative_hit_discards_overflow_after_one_threshold_trigger():
 
 
 def test_archangel_no_attack_action_grants_crit_charge_without_strike_events():
-    clause = CLAUSES[12][3]
+    clause = CLAUSES[11][3]
     parsed = parse_skill(clause)
     plugin = _translated_plugin(clause, "ultimate")
     ultimate = dict(parsed["attack"], id=201)
@@ -461,8 +463,8 @@ def test_cycle_states_adjust_and_consume_first_death_soul_gain():
 
 
 def test_dodge_team_resource_instances_tick_three_own_turns_and_cap_creation():
-    plugin = _translated_plugin(CLAUSES[15][3], "ultimate")
-    combined = _translated_plugin(CLAUSES[14][3], "ultimate")
+    plugin = _translated_plugin(CLAUSES[14][3], "ultimate")
+    combined = _translated_plugin(CLAUSES[13][3], "ultimate")
     combined_timings = {effect["effect"]: trigger["when"]
                         for trigger in combined["triggers"] for effect in trigger["do"]}
     assert combined_timings["改气势"] == combined_timings["创建回合资源"] == "出手结算后"

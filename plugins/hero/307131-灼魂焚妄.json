@@ -1,0 +1,44 @@
+{
+  "id": "英雄技:307131",
+  "name": "灼魂焚妄（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 307131
+  },
+  "hero": {
+    "skill_id": 307131,
+    "text": "己阵使用神火、神无极精灵大于等于4位时触发：前5个己阵完整回合结束时，灵初御神令敌阵所有带有无法行动的存活精灵合计受到自身100%双攻最大值的毁灭伤害",
+    "requires": {
+      "element_count_gte": {
+        "elements": [
+          "23",
+          "27"
+        ],
+        "n": 4
+      }
+    }
+  },
+  "note": "只挂授予者（灵初御神本体/皮肤）。「敌阵所有带有无法行动的存活精灵」用 敌阵全体 + filter no_action_status（灵力枷锁/无法行动，走 status.is_no_action_status）；「合计受到」用 split_total 分摊 100% 双攻最大值。「前5个己阵完整回合」用 event.team_turns_lte=5（第 6 个起不再结算，tier2 有边界用例）。",
+  "triggers": [
+    {
+      "when": "完整回合结束后",
+      "if": {
+        "event.side": "己阵",
+        "event.team_turns_lte": 5
+      },
+      "target": "敌阵全体",
+      "filter": {
+        "no_action_status": true
+      },
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "rate": 1.0,
+          "of": "双攻",
+          "split_total": true
+        }
+      ]
+    }
+  ]
+}

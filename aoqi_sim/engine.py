@@ -249,6 +249,9 @@ class Engine(object):
         # 最近一段直接攻击的预测伤害（[杀神戮魂]「等于本次攻击伤害50%」在独立运行时用它兜底）
         self.last_predicted_damage = None
         self.complete_turns = 0                   # 双方完整回合合计
+        # 「每个大回合可成功触发N次」（修诺 7700）：概率积木的判定次数与成功次数，供 limit.success 只在成功时计额度
+        self.roll_attempts = 0
+        self.roll_success = 0
         self.team_turns = {0: 0, 1: 0}            # 各阵营自己的完整回合数
         # 本大回合内各阵营已完成第几个自己阵营的完整回合（音织 6722 英雄技 306722 的
         # 「第1、3个己阵完整回合结束时」用它判定；每个大回合开始时清零，见 begin_round）
@@ -273,6 +276,8 @@ class Engine(object):
         self.team_round_effects = []               # 独立计数的阵营回合末效果实例
         self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
         self.current_restrained_multiplier = 0.0  # 本次出手全部克制攻击段的倍率合计
+        # 本次出手里「未被免疫/闪避/格挡」的目标 uid（「出手目标数大于等于4」类条件的口径，规格 §3.4 C4）
+        self._effective_targets = set()
         self.reported_conditions = set()          # 已经报过「不支持」的（条件, 单位），避免重复刷屏
         self.reported_restraint = set()            # 属性克制的同一原因、同一单位只报一次
         # 按极限战斗力选目标、候选全部缺 power_max 的统一提示（第 2 批 F3）：同一场同一条只写一次
@@ -431,6 +436,11 @@ class Engine(object):
                     raise InputError("单位 %s 的内联插件 ID %s 与 %s 不一致" % (spec["uid"], plugin["id"], pid))
             elif pid in plugins:
                 plugin = plugins[pid]
+            elif pid.startswith("元素技:") and ":plugin" not in pid and pid.count(":") == 1:
+                # 2026-11-23（F19）：元素技「2.」段由 plugins/element/ 实现，inputs 按白名单挂
+                # 「元素技:<技能号>」。插件暂缺时只记一条警告，不让整场装配失败。
+                self.warnings.append("单位 %s 的元素技插件 %s 不存在，本次只改属性" % (spec["uid"], pid))
+                continue
             else:
                 raise InputError("单位 %s 引用了不存在的插件 %s" % (spec["uid"], pid))
             try:
@@ -1511,7 +1521,11 @@ class Engine(object):
         if not as_tail and rule.get("kind") == "目标及相邻":
             # 「攻击目标及目标相邻的2位精灵，合计造成900%攻击伤害」（潘多拉 7618）：
             # 2026-11-18/19 真机实证（207618 4/4 独吃 3 段）：两阶段——先用 ignore_focus=True 选自然默认目标
-            # 与其上下左右可见相邻自然目标（最多 limit 位），再对每个自然目标逐位套用 apply_focus 改写并段。
+            # 与其相邻自然目标（最多 limit 位），再对每个自然目标逐位套用 apply_focus 改写并段。
+            # 2026-11-23 口径修正：相邻 = **同一纵深内紧挨着的两格**（x±1，即 slot±1 且 slot//3 不变），
+            # 不再是上下左右四邻。依据 e2e 的 207618 用例：敌阵 slot 3/4/5 同属 y=1 的一整排，
+            # 「目标(slot 3) 及相邻的 2 位」= 4、5 → 3 段各 300%，与骨架 count=3 / split_total=9.0 一致；
+            # 四邻读法在场上只有 1 个邻居时只剩 2 段，与官方「相邻的2位」不符。
             default = self.pick_target(u, skill, report=report, exclude=exclude,
                                        allow_hidden_fallback=allow_hidden_fallback,
                                        ignore_focus=True)
@@ -1519,20 +1533,30 @@ class Engine(object):
                 return []
             excluded = set(exclude or ())
             base = self.units[default].slot
-            near = {base + 3, base - 3}
-            if base % 3 > 0:
-                near.add(base - 1)
-            if base % 3 < 2:
-                near.add(base + 1)
-            pool = sorted((enemy for enemy in self.units.values()
-                           if enemy.team != u.team and enemy.alive and enemy.uid not in excluded
-                           and enemy.uid != default and enemy.slot in near and self._attackable(enemy)
-                           and (allow_hidden_fallback or not self.statuses.has(enemy.uid, "隐身"))),
-                          key=lambda enemy: (enemy.slot, enemy.uid))
+            base_x, base_y = base % 3, base // 3
+
+            def _usable(enemy):
+                return (enemy.team != u.team and enemy.alive and enemy.uid not in excluded
+                        and enemy.uid != default and self._attackable(enemy)
+                        and (allow_hidden_fallback or not self.statuses.has(enemy.uid, "隐身")))
+
+            # 候选分两批，合起来按 (批, 距离, 格子, uid) 取前 limit 位：
+            #   ① 同一横排（y 相同）的其他格——按横向格距，覆盖「打中间那位、左右两位都是相邻」；
+            #   ② 同一纵列（x 相同）且**紧挨着**的上下两格（格距 1）——只在横排不足时补位。
+            # 依据两种站位：e2e 的 7618 用例（敌阵 slot 3/4/5，slot 3 → 4、5 各 300%）与用户 2026-10-28 的
+            # 口径（打 5 号位、上下相邻的 4 号与 8 号在场 → 三位各 300%）。
+            pool = []
+            for enemy in self.units.values():
+                if not _usable(enemy):
+                    continue
+                x, y = enemy.slot % 3, enemy.slot // 3
+                if y == base_y and x != base_x:
+                    pool.append((0, abs(x - base_x), enemy.slot, enemy.uid, enemy))
+                elif x == base_x and abs(y - base_y) == 1:
+                    pool.append((1, 1, enemy.slot, enemy.uid, enemy))
+            pool.sort(key=lambda item: item[:4])
             limit = int(rule.get("count", 2))
-            if len(pool) > limit:
-                pool = sorted(self.judge.rng.sample(pool, limit), key=lambda enemy: (enemy.slot, enemy.uid))
-            natural = [default] + [enemy.uid for enemy in pool]
+            natural = [default] + [item[4].uid for item in pool[:limit]]
             if natural_out is not None:
                 natural_out.extend(natural)
             return self._apply_focus_to_natural(u, natural, allow_hidden_fallback)
@@ -1774,6 +1798,14 @@ class Engine(object):
         if reinforced is not None:
             skill = self._reinforced_skill(u, skill)
             self.remove_status_source(u.uid, "强化出手", reinforced.source, "强化出手")
+            # 「下一次出手强化」的 pre：出手前授予的状态（6521 的[战意激增·450%]，规格 §3.1 E2）
+            pre = (reinforced.params or {}).get("pre")
+            if isinstance(pre, dict) and pre.get("name"):
+                self.add_status(u.uid, Status(pre["name"], "强化出手", stacks=pre.get("stacks", 1),
+                                              charges=pre.get("charges"),
+                                              duration=pre.get("duration"),
+                                              params=dict(pre.get("params") or {})), "强化出手")
+        self._effective_targets = set()
         prev, self.acting_extra = self.acting_extra, extra
         prev_vigour_before = self.current_vigour_before
         prev_crit_bonus = u.active_crit_bonus
@@ -2058,7 +2090,27 @@ class Engine(object):
         free = [slot for slot in range(9) if slot not in taken]
         return free[0] if free else None
 
-    def create_companion(self, owner_uid, kind, source_uid=None, virtual_contract=None, source="伴生"):
+    def free_slots(self, team):
+        """己阵全部空位，按 slot 升序（「在自身的下N个空位上释放分身」按它逐个占位）。"""
+        taken = {u.slot for u in self.units.values() if u.team == team}
+        return [slot for slot in range(9) if slot not in taken]
+
+    def create_companions(self, owner_uid, kind, count, source_uid=None, source="伴生"):
+        """「在自身的下N个空位上释放分身」（规格 §3.1 E3）：按空位数量创建最多 count 个克隆。
+
+        与「创建伴生」的区别只有两点：允许同名多个伴生（uid 加序号），且逐个占下一个空位。
+        """
+        created = []
+        for index in range(max(0, int(count))):
+            unit = self.create_companion(owner_uid, kind, source_uid=source_uid, source=source,
+                                         allow_multiple=index + 1)
+            if unit is None:
+                break
+            created.append(unit)
+        return created
+
+    def create_companion(self, owner_uid, kind, source_uid=None, virtual_contract=None, source="伴生",
+                         allow_multiple=0):
         """开战时创建伴生单位（规格第二节）。
 
         克隆：复制被克隆单位（source_uid）的技能与天命插件，面板与开战值取持有者（以撒）的；落在己阵最靠前的空位，
@@ -2070,9 +2122,10 @@ class Engine(object):
         if kind == "天觉契约":
             from .carry_runtime import create_summon
             return create_summon(self, owner)
-        existing = next((u for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid))
-                         if (u.spec.get("relation") or {}).get("kind") == kind
-                         and (u.spec.get("relation") or {}).get("owner") == owner_uid), None)
+        existing = None if allow_multiple else next(
+            (u for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid))
+             if (u.spec.get("relation") or {}).get("kind") == kind
+             and (u.spec.get("relation") or {}).get("owner") == owner_uid), None)
         if existing is not None:
             self._emit({"type": "伴生", "unit": existing.uid, "kind": kind, "owner": owner_uid,
                         "note": "战报已有该伴生单位，不重复创建", "source": source})
@@ -2090,7 +2143,7 @@ class Engine(object):
         else:
             self.unsupported("未知的伴生单位类型 %s" % kind, source)
             return None
-        uid = "%s#%s" % (owner_uid, kind)
+        uid = "%s#%s%s" % (owner_uid, kind, allow_multiple or "")
         try:
             template = companion_spec(owner.spec, kind, uid, slot,
                                       source_spec=self.units[source_uid].spec if source_uid is not None else None,
@@ -3016,6 +3069,7 @@ class Engine(object):
             self.fire("受击后", actor=a, target=t, event_damage=0, event_hit=event_hit,
                       event_hp_loss=max(0, hp_before - t.hp))
             self.fire("闪避后", actor=a, target=t)
+            self._fire_after_attack(a, t, event_hit, 0)
             self._check_end()
             return 0
         if multiplier is not None and self.restraint_coef(a, t, report=False, raw=True) > 1:
@@ -3212,6 +3266,11 @@ class Engine(object):
             self._note_hit_hook_death(target_uid)
             return value
         dealt = value if applied_value is None else applied_value
+        # 2026-11-23（F19）：带 applied_value 但**不是重放**（judgment 为 None，只有 e2e 的定点伤害）时，
+        # [免疫]/[免伤] 仍要把这一段归零——否则预测已归零、扣血却照用 applied_value。
+        # 重放一律带 judgment（战报判定），因此模拟回归与重放同步完全不受影响。
+        if applied_value is not None and judgment is None and (event_hit["immune"] or damage_nullified):
+            dealt = 0
         if self.statuses.has(target_uid, "噬神灵界"):
             count = self.counter(target_uid, SHENSHEN_ROUND_COUNTER)
             incoming = value if value is not None else dealt
@@ -3264,6 +3323,7 @@ class Engine(object):
         self.fire("受击后", actor=a, target=t, event_damage=dealt, event_hit=event_hit,
                   event_hp_loss=max(0, hp_before - t.hp),
                   event_shield_loss=max(0, shield_before - t.shield))
+        self._fire_after_attack(a, t, event_hit, dealt, max(0, hp_before - t.hp))
         self._check_end()
         return value
 
@@ -3365,6 +3425,42 @@ class Engine(object):
         if multiplier is not None and min_value:
             amount = max(amount, multiplier * min_value)
         return self.destroy(actor.uid, target_uid, math.floor(amount), source)
+
+    def _fire_after_attack(self, actor, target, event_hit, damage, hp_loss=0):
+        """每段攻击结算之后发「攻击后」，被[免疫]吃掉时再发「免疫触发后」（规格 §3.5 W2/W3）。
+
+        两个时机都不改任何既有数值，只给插件用；上下文与「受击后」一致，另带
+        event_effective_target_count（本次出手里未被免疫/闪避/格挡的目标数，供 [时渊之力] 使用）。
+        """
+        if not event_hit.get("dodged"):
+            if not (event_hit.get("immune") or event_hit.get("block")):
+                self._effective_targets.add(target.uid)
+        self.fire("攻击后", actor=actor, target=target, event_hit=event_hit, event_damage=damage,
+                  event_hp_loss=hp_loss)
+        if event_hit.get("immune"):
+            self.fire("免疫触发后", actor=actor, target=target, event_hit=event_hit, event_damage=damage,
+                      event_hp_loss=hp_loss)
+
+    def splash(self, actor_uid, target_uid, rate=None, value=None, source="溅射"):
+        """溅射伤害（规格 §3.1 E6）：不吃格挡与暴击的单段结算，只走最终减伤与灵盾。
+
+        「下1次攻击后，令目标身后1位精灵受到[溅射伤害·50%]」（英雄技 307690 的[果宝七星剑]）：
+        伤害 = rate × 攻击方双攻最大值（或显式 value）；【推定】沿用「毁灭伤害」的减伤口径（先灵盾后生命），
+        不参与格挡/暴击判定（原文只说「受到溅射伤害」）。
+        """
+        if target_uid not in self.units or not self.units[target_uid].alive:
+            return None
+        actor, target = self.units[actor_uid], self.units[target_uid]
+        if value is None:
+            attack = max(actor.stat("超物攻") or 0, actor.stat("超魔攻") or 0)
+            value = math.floor(rate * attack)
+        amount = math.floor(value)
+        self._apply_damage(actor, target, amount, source,
+                           {"predicted": amount, "critical": False, "block": False, "injected": False,
+                            "kind": None, "notes": ["溅射伤害 %s" % amount],
+                            "damage_type": "溅射"})
+        self._check_end()
+        return amount
 
     def _revive_base(self, status, holder_uid):
         """[死亡复生]的恢复基数：显式 base_hp > 给予者面板生命 > 持有者面板生命。
@@ -3473,6 +3569,9 @@ class Engine(object):
         if not t.died_once:
             t.died_once = True
             self.fire("首次死亡", actor=a, target=t)
+        # 「己阵精灵死亡后」：每次死亡都发（区别于只在第一次发的「首次死亡」）。
+        # event_team = 死亡方阵营，target = 死者（正义 7684 的[正义天平]按它结算三档）
+        self.fire("己阵精灵死亡后", actor=a, target=t, event_team=t.team)
         return damage_event
 
     def base_hp(self, uid):
@@ -3932,6 +4031,7 @@ class Engine(object):
                        "scene": self.input["scene"], "event_damage": event_damage, "event_hit": event_hit,
                        "event_hp_loss": event_hp_loss, "event_shield_loss": event_shield_loss,
                        "event_target_count": self.current_target_count, "targets": list(self.current_targets),
+                       "event_effective_target_count": len(self._effective_targets),
                        "event_distinct_index": event_distinct_index,
                        "engine": self,
                        "psychic_consumed": event_psychic,
@@ -3951,6 +4051,14 @@ class Engine(object):
                     trigger_allow_dead = allow_dead
                     if owner is not None and not owner.alive and trig.get("allow_dead_owner"):
                         trigger_allow_dead += (owner.uid,)
+                    # 「若击杀目标，则强化至100%」的概率动作（修诺 7700 天命）：受击后事件里目标已阵亡时
+                    # 仍要把这份效果结算到刚被击杀的目标身上（选择器「目标」默认会过滤死亡单位）。
+                    if target is not None and not target.alive and any(
+                            eff.get("effect") == "概率执行"
+                            and isinstance(eff.get("chance_if"), dict)
+                            and (eff["chance_if"].get("if") or {}).get("target.alive") is False
+                            for eff in trig["do"]):
+                        trigger_allow_dead += (target.uid,)
                     # 随机选人按战报同步要知道这次选人是给哪个状态用的（见 plugins._random_pick）：
                     # 本触发器的「加状态」只发一种状态时写进 ctx，供选择器读取
                     ctx["granted_status"] = granted_status_of(trig)
@@ -3960,10 +4068,16 @@ class Engine(object):
                     limit = trig["limit"]
                     same_event_group = ((bi, limit["group"]) if limit and
                                         limit.get("group_mode") == "same_event" else None)
+                    # 「每个大回合可成功触发N次」：先只判额度，概率积木成功后才消耗（limit.success）
+                    success_only = bool(limit and limit.get("success"))
+                    actor_uid = actor.uid if actor is not None else None
+                    target_uid = target.uid if target is not None else None
                     if same_event_group is not None and same_event_group in same_event_groups:
                         pass
-                    elif not self._take_limit(bi, ti, limit, actor.uid if actor is not None else None,
-                                              target.uid if target is not None else None):
+                    elif success_only:
+                        if self._limit_reached(bi, ti, limit, actor_uid, target_uid):
+                            continue
+                    elif not self._take_limit(bi, ti, limit, actor_uid, target_uid):
                         continue
                     elif same_event_group is not None:
                         same_event_groups.add(same_event_group)
@@ -3971,11 +4085,19 @@ class Engine(object):
                     if pay is not None and (owner is None or not self.pay_power(
                             owner.uid, pay["kind"], pay["value"], "插件 " + plugin["id"])):
                         continue
+                    rolls_before = (self.roll_attempts, self.roll_success)
                     # 效果主体：触发器可显式指定 giver（第 4 批 G2：元素技给全阵挂状态时，给予者是施放元素技
                     # 的那只精灵，而不是各自获得状态的单位）；没写时沿用插件持有者。
                     with self._giver_scope(trig.get("giver") or owner_uid or None):
                         for eff in trig["do"]:
                             apply_effect(self, eff, targets, ctx, "插件 %s" % plugin["id"])
+                    if success_only:
+                        # 本触发器里出现过概率判定时，只有至少一次成功才计入额度；没有概率判定则照常消耗
+                        if (self.roll_attempts == rolls_before[0]
+                                or self.roll_success > rolls_before[1]):
+                            self._take_limit(bi, ti, limit, actor_uid, target_uid)
+                            if same_event_group is not None:
+                                same_event_groups.add(same_event_group)
             self._sync_morphs()
             for api in self.handler_bindings:     # 同一时机先插件、后处理器
                 if owner_only is not None and api.owner_uid != owner_only:
@@ -3995,9 +4117,8 @@ class Engine(object):
         finally:
             self.depth -= 1
 
-    def _take_limit(self, bi, ti, limit, actor_uid=None, target_uid=None):
-        if limit is None:
-            return True
+    def _limit_slots(self, bi, ti, limit, actor_uid=None, target_uid=None):
+        """把触发限制翻译成 [(计数键, 上限)]：同组共用、per_actor/per_target 分开、按回合/出手/完整回合计。"""
         slot = ("group", limit["group"]) if limit.get("group") else ti   # 同组触发器共用计数
         # per_actor 按事件行动者分开计数；per_target 按事件目标分开计数（「每位精灵仅触发1次」）
         extra = tuple(k for k in (
@@ -4017,6 +4138,19 @@ class Engine(object):
         if "per_turn" in limit:
             team = self.bindings[bi][1]
             caps.append(((bi, slot, "turn", team, self.queue.turns[team]) + extra, limit["per_turn"]))
+        return caps
+
+    def _limit_reached(self, bi, ti, limit, actor_uid=None, target_uid=None):
+        """只判额度是否用完，不消耗（limit.success 用：成功后才消耗）。"""
+        if limit is None:
+            return False
+        return any(self.counters[key] >= cap for key, cap in self._limit_slots(
+            bi, ti, limit, actor_uid, target_uid))
+
+    def _take_limit(self, bi, ti, limit, actor_uid=None, target_uid=None):
+        if limit is None:
+            return True
+        caps = self._limit_slots(bi, ti, limit, actor_uid, target_uid)
         if any(self.counters[key] >= cap for key, cap in caps):
             return False
         for key, _ in caps:

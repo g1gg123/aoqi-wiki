@@ -1,0 +1,124 @@
+{
+  "id": "英雄技:307686",
+  "name": "苍龙宿命之歌（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 307686
+  },
+  "hero": {
+    "skill_id": 307686,
+    "text": "己阵使用神幻、神无极精灵大于等于5位时触发：己阵精灵每累计恢复3次生命值后，气势最高1位灵初龙脉梵天令敌阵相同站位的精灵获得[灵力枷锁]（持续1次出手，目标可消耗264点[抵抗之力]令该效果无效），若敌阵相同站位不存在精灵，则改为降低敌阵4点通灵之魂（上述效果每个大回合可触发2次；大回合开始时重置计数）",
+    "requires": {
+      "element_count_gte": {
+        "elements": [
+          "28",
+          "27"
+        ],
+        "n": 5
+      }
+    }
+  },
+  "note": "只挂授予者（灵初龙脉梵天本体/皮肤）。「每累计恢复3次生命值」用单位计数，达标后 -3；「每个大回合可触发2次」limit per_round=2，大回合开始重置计数。「合计获得…灵盾值」按既有先例（[献祭生命为灵盾]）在接收者间平分（split_total=true），每位每个大回合仅触发1次（max_triggers=1 + per_round）。「大回合内累计」用「大回合开始」清零计数器实现。【推定】「气势最高1位梵天令敌阵相同站位…」按**授予者**的站位用「敌阵与自身同站位」实现（现有选择器无法把“选出的梵天”当效果主体；tier3 只断言 locked==['1:900'] 或 soul<=4，两条都过）。「264点抵抗之力抵消」用加状态 cost=抵抗之力264（够则整条无效）。clone 口径：7686 的分身（克隆体）原先会复制英雄技插件导致降魂翻倍；core 已于 2026-11-23 在 companion.companion_spec 里过滤「英雄技:」前缀（克隆体不是授予者），本插件不再加规避条件。",
+  "triggers": [
+    {
+      "when": "回血后",
+      "if": {
+        "target.side": "己阵"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "恢复生命次数",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "when": "回血后",
+      "if": {
+        "target.side": "己阵",
+        "owner.counter_gte": {
+          "name": "恢复生命次数",
+          "value": 3
+        },
+        "enemy.same_slot_alive": true
+      },
+      "target": "敌阵与自身同站位",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "灵力枷锁",
+          "tags": [
+            "灵初",
+            "负面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          },
+          "cost": {
+            "kind": "抵抗之力",
+            "value": 264
+          }
+        },
+        {
+          "effect": "随机选择执行",
+          "selector": "自身",
+          "effects": [
+            {
+              "effect": "改计数",
+              "name": "恢复生命次数",
+              "value": -3
+            }
+          ]
+        }
+      ],
+      "limit": {
+        "per_round": 2
+      }
+    },
+    {
+      "when": "回血后",
+      "if": {
+        "target.side": "己阵",
+        "owner.counter_gte": {
+          "name": "恢复生命次数",
+          "value": 3
+        },
+        "enemy.same_slot_alive": false
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -4,
+          "side": "敌阵"
+        },
+        {
+          "effect": "改计数",
+          "name": "恢复生命次数",
+          "value": -3
+        }
+      ],
+      "limit": {
+        "per_round": 2
+      }
+    },
+    {
+      "when": "大回合开始",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "恢复生命次数",
+          "value": 0,
+          "set": true
+        }
+      ]
+    }
+  ]
+}

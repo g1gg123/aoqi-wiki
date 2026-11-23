@@ -362,20 +362,28 @@ def test_dragon_emperor_prefers_marked_enemy_and_ignores_defense_and_block():
 
 
 def test_dragon_emperor_longwei_gives_link_each_own_turn():
+    """20261120 新版：龙威断业 3 个己阵完整回合；每回合结束降低敌阵 2 魂，若该完整回合内有**其他**神速精灵出手才给 1 次[连携]。"""
     unit = _real(7257)
-    engine = _engine([unit, make_unit(0, 2, 1), make_unit(1, 9, 0)])
+    speed_ally = make_unit(0, 2, 1)
+    engine = _engine([unit, speed_ally, make_unit(1, 9, 0)])
     engine.begin()
     engine.add_status("1:9", Status("断业标记", "测试", tags=("灵初", "负面")), "测试")
     engine.current_kind = "ultimate"
     engine.fire("出手结算后", actor=engine.units["0:7257"], target=engine.units["1:9"])
     timer = engine.statuses.get("0:7257", "龙威断业·计时")
-    assert timer is not None and timer.params["独立计时的完整回合数"] == 4
+    assert timer is not None and timer.params["独立计时的完整回合数"] == 3
+    engine.units["0:2"].spec["job"] = "11"             # 11 → 基础职业神速（job_codes 取模 10）；不算持有者自身
+    engine.fire("出手结算后", actor=engine.units["0:2"], target=engine.units["1:9"])
+    soul = engine.resources[1].setdefault("通灵之魂", {"value": 8, "max": 14})
+    soul_before = soul["value"]
     engine.end_turn(0)
     assert engine.statuses.has("0:7257", "待发连携")
-    assert engine.statuses.get("0:7257", "龙威断业·计时").params["独立计时的完整回合数"] == 3
-    engine.statuses.remove("1:9", "断业标记")
-    engine.end_turn(0)
+    assert engine.resources[1]["通灵之魂"]["value"] == max(0, soul_before - 2)
     assert engine.statuses.get("0:7257", "龙威断业·计时").params["独立计时的完整回合数"] == 2
+    engine.end_turn(0)
+    assert engine.statuses.get("0:7257", "龙威断业·计时").params["独立计时的完整回合数"] == 1
+    engine.end_turn(0)
+    assert not engine.statuses.has("0:7257", "龙威断业·计时")
 
 
 # ---- 7495 启：[钥启神光]按累计减少灵盾值结算 ----

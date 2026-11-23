@@ -1,0 +1,53 @@
+{
+  "id": "英雄技:307683",
+  "name": "天翼星烬斩（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 307683
+  },
+  "hero": {
+    "skill_id": 307683,
+    "text": "己阵使用神幻、神无极精灵大于等于4位时触发：己阵精灵恢复生命值后，令己阵所有精灵获得[暴伤提升·40%]（持续1个大回合；每位精灵仅触发1次）",
+    "requires": {
+      "element_count_gte": {
+        "elements": [
+          "28",
+          "27"
+        ],
+        "n": 4
+      }
+    }
+  },
+  "note": "只挂授予者。触发对象是「己阵精灵恢复生命值后」——受击者 target 为被治疗单位，limit per_target 实现「每位精灵仅触发1次」（每位被治疗者各自只触发一次）。",
+  "triggers": [
+    {
+      "when": "回血后",
+      "if": {
+        "target.side": "己阵"
+      },
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "暴伤提升",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "params": {
+            "value": 0.4
+          },
+          "duration": {
+            "unit": "大回合",
+            "left": 1
+          }
+        }
+      ],
+      "limit": {
+        "per_battle": 1,
+        "per_target": true
+      }
+    }
+  ]
+}

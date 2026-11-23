@@ -1,0 +1,97 @@
+{
+  "id": "英雄技:307225",
+  "name": "群星归寂（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 307225
+  },
+  "hero": {
+    "skill_id": 307225,
+    "text": "己阵使用神速精灵大于等于5位时触发：前3个大回合可分别触发下列效果1次：大回合开始时，己阵神速精灵获得1次[群星闪避]：己阵神速精灵合计获得3次[连携]时，己阵神速精灵获得1次[群星闪避]",
+    "requires": {
+      "job_count_gte": {
+        "jobs": {
+          "神速": 5
+        }
+      }
+    }
+  },
+  "note": "只挂授予者。「获得[连携]」在引擎里体现为获得状态「待发连携」；只统计神速精灵。两条分支各自 limit per_round=1（前 3 个大回合各 1 次，用 round.lte 限制）。【已知】[群星闪避]的「触发次数全阵共享」属既有词条 plugins/entries/群星闪避.json，其 note 自述按持有者各自次数记账，本批未改该文件（已存在就复用）。",
+  "triggers": [
+    {
+      "when": "大回合开始",
+      "if": {
+        "round.lte": 3
+      },
+      "target": "己阵神速",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "群星闪避",
+          "max_stacks": 1,
+          "tags": [
+            "灵初",
+            "正面"
+          ]
+        }
+      ],
+      "limit": {
+        "per_round": 1
+      }
+    },
+    {
+      "when": "获得状态后",
+      "if": {
+        "event.status": "待发连携",
+        "target.side": "己阵",
+        "target.base_job_in": [
+          "神速"
+        ]
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "神速连携次数",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "when": "获得状态后",
+      "if": {
+        "event.status": "待发连携",
+        "target.side": "己阵",
+        "target.base_job_in": [
+          "神速"
+        ],
+        "round.lte": 3,
+        "owner.counter_gte": {
+          "name": "神速连携次数",
+          "value": 3
+        }
+      },
+      "target": "己阵神速",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "群星闪避",
+          "max_stacks": 1,
+          "tags": [
+            "灵初",
+            "正面"
+          ]
+        },
+        {
+          "effect": "改计数",
+          "name": "神速连携次数",
+          "value": -3
+        }
+      ],
+      "limit": {
+        "per_round": 1
+      }
+    }
+  ]
+}

@@ -170,6 +170,10 @@ class BitWriter(object):
         while len(self.bits) % 8:
             self.bits.append(0)
 
+    def align(self):
+        while len(self.bits) % 8:
+            self.bits.append(0)
+
     def tobytes(self):
         bits = list(self.bits)
         while len(bits) % 8:

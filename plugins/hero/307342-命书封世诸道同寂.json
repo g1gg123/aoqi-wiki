@@ -1,0 +1,108 @@
+{
+  "id": "英雄技:307342",
+  "name": "命书封世诸道同寂（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 307342
+  },
+  "hero": {
+    "skill_id": 307342,
+    "text": "己阵使用神无极精灵大于等于3位，且包含神属性种类大于等于3种时触发：进入战斗时，令己阵所有神无极精灵获得[同寂印记]，令所有其他精灵获得[诸道同寂]（持续3个大回合）",
+    "requires": {
+      "element_count_gte": {
+        "elements": [
+          "27"
+        ],
+        "n": 3
+      },
+      "element_kinds_any_gte": 3
+    }
+  },
+  "note": "只挂授予者（灵初王者薄伽丘本体/皮肤）。「所有其他精灵」用 filter element_not=27；「[同寂印记]」= 灵盾接收方（官方无说明，【推定】）；「诸道同寂」是记号状态，实际结算放在本插件里：攻击后若本次攻击触发属性克制，按倍率累计，跨过 400%（4.0）时令拥有[同寂印记]的存活精灵合计获得薄伽丘72%基础生命值上限的灵盾（base=owner），每位每个大回合仅触发1次（max_triggers=1 + per_round）。【未建模】灵初王者薄伽丘作为来源的判定：若授予者是皮肤则按皮肤面板。",
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "己阵全体",
+      "filter": {
+        "element": "27"
+      },
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "同寂印记",
+          "max_stacks": 1,
+          "tags": [
+            "灵初",
+            "正面"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "开战",
+      "target": "己阵全体",
+      "filter": {
+        "element_not": "27"
+      },
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "诸道同寂",
+          "max_stacks": 1,
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "duration": {
+            "unit": "大回合",
+            "left": 3
+          }
+        }
+      ]
+    },
+    {
+      "when": "攻击后",
+      "if": {
+        "actor.side": "己阵",
+        "target.restrained": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "累计克制触发",
+          "counter": "诸道同寂·克制累计",
+          "threshold": 4.0,
+          "max_triggers": 1,
+          "per_round": true,
+          "effects": [
+            {
+              "effect": "对选择器执行",
+              "selector": "拥有[同寂印记]的所有精灵",
+              "effects": [
+                {
+                  "effect": "加灵盾",
+                  "base_hp_rate": 0.72,
+                  "base": "owner",
+                  "split_total": true
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "when": "大回合开始",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "诸道同寂·克制累计",
+          "value": 0,
+          "set": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "id": "词条:紧急驰援",
+  "name": "紧急驰援",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "紧急驰援"
+  },
+  "activate_on_gain": true,
+  "note": "受到攻击前，若自身当前生命值小于等于最大生命值的30%，则获得自身40%基础生命值上限的灵盾值（每位精灵仅触发1次）。生命比例用 filter hp_rate_lte 实现「小于等于」。",
+  "triggers": [
+    {
+      "when": "攻击前",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "紧急驰援"
+      },
+      "filter": {
+        "hp_rate_lte": 0.3
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "base_hp_rate": 0.4
+        }
+      ],
+      "limit": {
+        "per_battle": 1
+      }
+    }
+  ]
+}

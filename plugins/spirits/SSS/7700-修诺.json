@@ -1,0 +1,117 @@
+{
+  "id": "精灵:7700:双曜神临",
+  "name": "修诺·双曜神临",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "出手前，若自身在第1纵列，则获得[无视格挡]（持续1次完整出手），否则获得[广域打击·1]（持续1次出手）"
+  },
+  "note": "20261120 新版：超杀出手前按站位（第 1 纵列 = slot // 3 == 0）获得[无视格挡]（1 次出手）或[广域打击·1]（1 次出手）；天命「攻击后，有 30% 概率令目标获得 1 次[光影轮回之门]（若击杀目标则强化至 100%；每个大回合可成功触发 2 次）」。",
+  "triggers": [
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.slot_in": [
+          0,
+          3,
+          6
+        ]
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "无视格挡",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          }
+        }
+      ]
+    },
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.slot_not_in": [
+          0,
+          3,
+          6
+        ]
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "广域打击",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 1
+          },
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          }
+        }
+      ]
+    },
+    {
+      "when": "攻击后",
+      "if": {
+        "actor.is_owner": true
+      },
+      "target": "目标",
+      "limit": {
+        "per_round": 2,
+        "success": true
+      },
+      "do": [
+        {
+          "effect": "概率执行",
+          "chance": 0.3,
+          "chance_if": {
+            "if": {
+              "target.alive": false
+            },
+            "chance": 1
+          },
+          "effects": [
+            {
+              "effect": "加状态",
+              "name": "光影轮回之门",
+              "tags": [
+                "灵初",
+                "负面"
+              ],
+              "max_stacks": 1
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "register": [
+    {
+      "races": [
+        7700
+      ],
+      "text": "出手前，若自身在第1纵列，则获得[无视格挡]（持续1次完整出手），否则获得[广域打击·1]（持续1次出手）"
+    },
+    {
+      "races": [
+        7700
+      ],
+      "text": "攻击后，有30%概率令目标获得1次[光影轮回之门]（若击杀目标，则强化至100%；每个大回合可成功触发2次）"
+    }
+  ]
+}

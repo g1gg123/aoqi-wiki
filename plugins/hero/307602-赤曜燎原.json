@@ -1,0 +1,70 @@
+{
+  "id": "英雄技:307602",
+  "name": "赤曜燎空（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 307602
+  },
+  "hero": {
+    "skill_id": 307602,
+    "text": "己阵使用神火、神无极精灵大于等于4位时触发：己阵累计4位不同精灵释放超杀后，令灵初龙君焰获得[赤曜烈阳]（持续4个己阵完整回合，仅触发1次）",
+    "requires": {
+      "element_count_gte": {
+        "elements": [
+          "23",
+          "27"
+        ],
+        "n": 4
+      }
+    }
+  },
+  "note": "只挂授予者（灵初龙君焰）。【推定·待验证】原文「累计4位不同精灵释放超杀」现有积木只能记合计次数，本批按「己阵累计释放4次超杀」实现（与 306362 恒灭终末同口径）；「仅触发1次」用 limit per_battle=1。",
+  "triggers": [
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "skill.kind": "ultimate"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "己阵超杀次数",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "skill.kind": "ultimate",
+        "owner.counter_gte": {
+          "name": "己阵超杀次数",
+          "value": 4
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "赤曜烈阳",
+          "max_stacks": 1,
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "duration": {
+            "unit": "完整回合",
+            "left": 4
+          }
+        }
+      ],
+      "limit": {
+        "per_battle": 1
+      }
+    }
+  ]
+}

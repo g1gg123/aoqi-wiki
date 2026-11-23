@@ -442,8 +442,10 @@ def test_from_report_warns_for_unmodeled_parts_of_element_skill():
     report = battle()
     report["fighters"][0]["raw"]["attr"] = "25"
     inp, warnings = from_report(src_stub(), report, {}, own_element_skills=(507395,))
-    assert "元能技 507395 的灵盾部分未建模" in warnings
-    assert "未建模：灵盾部分" in inp["units"][0]["plugins"][0]["plugin"]["note"]
+    # 2026-11-23（F19）：507395 的「2.」段已由 plugins/element/507395-白起.json 实现，
+    # 不再产生「灵盾部分未建模」警告，插件说明里也不再带「未建模」字样。
+    assert not any("灵盾部分" in warning for warning in warnings), warnings
+    assert "未建模" not in inp["units"][0]["plugins"][0]["plugin"]["note"]
 
 
 def test_lineup_round_trip_and_engine_runs(tmp_path):

@@ -94,15 +94,15 @@ def test_legend_creates_strength_trial_with_full_damage_counter():
     assert trial.params["threshold"] == 1000
     assert eng.counter("1:9", "力量试炼承伤") == 0
     eng.strike("0:1", "1:9", 1.0, "测试", applied_value=4000)
-    assert eng.counter("1:9", "力量试炼承伤") == 4      # 实际伤害 ÷ 1000，见文件头「假定」
+    # 2026-11-23（F18）：口径从「实际伤害 ÷ 1000」改成**单段倍率百分数**（1.0 倍率 = 100），
+    # 与官方「1000% 倍率」以及 e2e 的 999%/1000% 判别一致；求和值另记在「力量试炼累计」只作诊断。
+    assert eng.counter("1:9", "力量试炼承伤") == 100
 
 
-def test_unsupported_recorded_at_start():
+def test_start_records_no_unsupported():
+    """2026-11-23（F18）：[力量试炼]的达成结算与按极限战斗力选目标已实现，开战不再记未支持。"""
     eng, _ = _battle()
-    messages = "；".join(x["message"] for x in eng.unsupported_list)
-    for item in ("力量试炼", "极限战斗力"):
-        assert item in messages
-    assert all(x["source"] == "处理器 龙炎 race6568" for x in eng.unsupported_list)
+    assert eng.unsupported_list == []
 
 
 def test_full_run_smoke():
@@ -110,3 +110,47 @@ def test_full_run_smoke():
     eng = Engine(make_input([make_unit(0, 1, 0, hp=10 ** 7), longyan]), {})
     res = eng.run()
     assert res["rounds"] >= 1 and res["winner"] in (0, 1)
+
+
+def _play_two_rounds(our_speed, their_speed):
+    """打一场最小对局并跑完 2 个大回合，返回 (引擎, 持有者, 每轮结束时的状态快照)。"""
+    longyan = make_unit(1, 9, 0, race_id=6568, handlers=["handler:6568"], hp=10 ** 6,
+                        speed=our_speed)
+    eng = Engine(make_input([make_unit(0, 1, 0, hp=10 ** 8, speed=their_speed), longyan]), {})
+    eng.halt_on_end = False
+    eng.begin()
+    holder = eng.units["1:9"]
+    holder.hp = holder.max_hp // 3
+    eng.strike("0:1", "1:9", 10.0, "测试", applied_value=10 ** 5)     # 1000% 倍率，够阈值
+    snapshots = []
+    for number in (1, 2):
+        eng._play_round(number)
+        snapshots.append((eng.team_turns[0], eng.team_turns[1],
+                          eng.statuses.has("1:9", "力量试炼"),
+                          eng.statuses.has("1:9", "力量之王"),
+                          holder.hp, holder.max_hp))
+    return eng, holder, snapshots
+
+
+def test_trial_settles_when_own_full_turn_ends_first():
+    """2026-11-23（t23 / 复审 R1）：**己阵完整回合先结束**时第 2 个敌阵完整回合仍要结算。
+
+    这正是 e2e 抓不到的几何：状态若按「完整回合」（= 持有者自己的完整回合）计时，会在这个顺序下
+    于第 2 个敌阵回合结束前到期，handler 被 has_status 挡住 ⇒ 真实对局永不结算。计时必须用
+    「对方完整回合」（= 敌阵完整回合），与计数口径一致。
+    """
+    eng, holder, snap = _play_two_rounds(our_speed=10 ** 6, their_speed=1)
+    assert eng.first_team == 1, eng.first_team              # 己阵先手：己阵完整回合先结束
+    first, second = snap
+    assert first[2] is True and first[3] is False, first     # 第 1 个大回合后还没结算
+    assert second[2] is False and second[3] is True, second  # 第 2 个敌阵回合结束 → 结算
+    assert second[4] == second[5], second                    # 恢复 100% 基础生命值上限
+
+
+def test_trial_settles_when_enemy_full_turn_ends_first():
+    """反向顺序（敌阵先手）同样要结算：结算不能依赖行动顺序。"""
+    eng, holder, snap = _play_two_rounds(our_speed=1, their_speed=10 ** 6)
+    assert eng.first_team == 0, eng.first_team
+    first, second = snap
+    assert first[2] is True and first[3] is False, first
+    assert second[2] is False and second[4] == second[5], second

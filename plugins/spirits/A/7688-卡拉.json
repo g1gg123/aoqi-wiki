@@ -1,0 +1,94 @@
+{
+  "id": "精灵:7688:糖衣恶咒",
+  "name": "卡拉·糖衣恶咒与克制降魂",
+  "status": "待验证",
+  "source": {
+    "kind": "技能子句",
+    "text": "出手后，获得1次[死亡复生·50%]（可触发3次），获得2次[糖衣恶咒]，并降低敌阵3点通灵之魂"
+  },
+  "note": "20261120 新版：超杀出手后 1 次[死亡复生·50%]（按层数记，整场上限 3 次）、2 次[糖衣恶咒]（最多 2 层）并降低敌阵 3 点通灵之魂；天命「受到非属性克制的攻击后，降低敌阵 1 点通灵之魂」按克制系数 ≤1 判定（含被克制，[逆克制不减伤]不改变判据）。",
+  "triggers": [
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate"
+      },
+      "target": "自身",
+      "limit": {
+        "per_battle": 3,
+        "group": "卡拉超杀"
+      },
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "死亡复生",
+          "tags": [
+            "正面"
+          ],
+          "params": {
+            "hp_rate": 0.5
+          },
+          "charges": 1
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "糖衣恶咒",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "stacks": 2,
+          "max_stacks": 2
+        },
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -3,
+          "side": "敌阵"
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "target.is_owner": true,
+        "event.restraint_not_gt": 1,
+        "owner.alive": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -1,
+          "side": "敌阵"
+        }
+      ]
+    }
+  ],
+  "register": [
+    {
+      "races": [
+        7688
+      ],
+      "text": "出手后，获得1次[死亡复生·50%]（可触发3次），获得2次[糖衣恶咒]，并降低敌阵3点通灵之魂"
+    },
+    {
+      "races": [
+        7688
+      ],
+      "text": "受到非属性克制的攻击后，降低敌阵1点通灵之魂"
+    }
+  ]
+}

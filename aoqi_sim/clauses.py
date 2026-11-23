@@ -64,6 +64,7 @@ _SUBJECTS = (
     # ---- 第 2 批 C2 新增（注意：这几条要在通用「令自身与自身的契约精灵获得」之前，先到先匹配）----
     ("令自身与自身存活的契约精灵获得", "自身及契约精灵"),
     ("令敌阵同横排站位最前和最后的精灵分别获得", "敌阵同横排最前和最后"),
+    ("令敌阵同横排所有精灵获得", "敌阵同横排全体"),
     ("令自身和相邻1位精灵（优先选择身前精灵）获得", "自身及身前1位存活精灵"),
     ("令与自身相邻且相同神属性的1位精灵（优先先择身前精灵）获得", "己阵与自身同神属性优先身前1位"),
     ("令己阵下1位出手的神攻精灵获得", "己阵下1位出手的神攻精灵"),
@@ -163,15 +164,21 @@ def _trigger_target(when, cond, selector, effects):
     return trigger
 
 
+# 20261120 起官方出现「恢复其X%基础生命值上限的生命值」（6656/6799/7012/7237 等），与「恢复自身X%」同义
 _HEAL = re.compile(
-    r"^恢复(?:自身)?(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|"
+    r"^恢复(?:自身|其)?(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|"
     r"基础生命(?:值)?上限(\d+(?:\.\d+)?)%的生命值)$")
 # 「令己阵生命值比例少于等于灵初生神的随机1位其他精灵恢复自身X%基础生命值上限的生命值」（希里欧斯 7110）
 _ROW_RATIO_HEAL = re.compile(
     r"^令己阵生命值比例(?:少于等于|不大于|不高于)灵初生神的随机([1-9])位其他精灵"
-    r"恢复(?:自身)?(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值$")
+    r"恢复(?:自身|其)?(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值$")
 _LOWEST_HEALTH_HEAL = re.compile(
-    r"^令己阵生命值最低的([1-9])位(?:存活|（包含死亡精灵）)?精灵恢复自身"
+    r"^令己阵生命值最低的([1-9])位(?:存活|（包含死亡精灵）)?精灵恢复(?:自身|其)"
+    r"(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|基础生命(?:值)?上限(\d+(?:\.\d+)?)%的生命值)$")
+# 「令己阵同纵列精灵中生命值最低的2位恢复自身50%基础生命值上限的生命值」（果宝战神 7690 超杀）：
+# 范围是同纵列（slot // 3 相同）里生命最低的 N 位；没写「包含死亡精灵」时不复活
+_COLUMN_LOWEST_HEAL = re.compile(
+    r"^令己阵同纵列精灵中生命值最低的([1-9])位(?:存活|（包含死亡精灵）)?(?:精灵)?恢复(?:自身|其)"
     r"(?:(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值|基础生命(?:值)?上限(\d+(?:\.\d+)?)%的生命值)$")
 _LOWEST_HEALTH_SHIELD = re.compile(
     r"^令己阵生命值最低的([1-9])位(?:存活)?精灵获得自身(\d+(?:\.\d+)?)%基础生命值上限的灵盾值$")
@@ -254,12 +261,13 @@ _VIGOUR = re.compile(r"^(?:(\d+)点气势|气势(\d+)点)$")
 _PSYCHIC_SOUL_GAIN = re.compile(r"^(\d+)点通灵之魂$")
 _DODGE_SOUL_GAIN = re.compile(r"^(?:令己阵)?获得(\d+)点\[闪避灵力\]$")
 _PSYCHIC_SOUL_LOSS = re.compile(r"^降低敌阵(\d+)点通灵之魂$")
-_PSYCHIC_SOUL_ABSORB = re.compile(r"^吸收敌阵(\d+)点通灵之魂$")
+# 「完整出手后，吸收3点通灵之魂」（我自不动 6641 天命）：20261120 起官方省掉了「敌阵」二字
+_PSYCHIC_SOUL_ABSORB = re.compile(r"^吸收(?:敌阵)?(\d+)点通灵之魂$")
 # 「每有1位攻击目标就降低敌阵2点通灵之魂」（女皇 6845 超杀）
 _PSYCHIC_SOUL_PER_TARGET = re.compile(r"^每有1位攻击目标就降低敌阵(\d+)点通灵之魂$")
 # 「令自身与自身的契约精灵中生命比例较低的1位（包含死亡精灵）恢复自身X%基础生命值上限的生命值」（夏因 6561）
 _CONTRACT_LOW_HEAL = re.compile(
-    r"^令自身与自身的契约精灵中生命比例较低的([1-9])位恢复(?:自身)?"
+    r"^令自身与自身的契约精灵中生命比例较低的([1-9])位恢复(?:自身|其)?"
     r"(\d+(?:\.\d+)?)%基础生命(?:值)?上限的生命值$")
 # 「令己阵站位最后的4位神平衡精灵(不包括自身)消耗88点[强化之力]获得[伤害提升·40%]」（阿洛伊斯 6618 天命）
 _CONSUME_BACK_GAIN = re.compile(
@@ -267,6 +275,9 @@ _CONSUME_BACK_GAIN = re.compile(
     r"消耗(\d+)点\[强化之力\]获得(\[[^\]]+\])$")
 # 「且在下1次自身生命值比例低于30%时」（阿洛伊斯 6618 天命）
 _LOW_HP_ONCE = re.compile(r"^且?在下1次自身生命值比例低于(\d+(?:\.\d+)?)%时$")
+# 「前6个己阵完整回合结束后，…」（熊猫 6621 天命）：前 N 个己阵完整回合内生效，
+# 翻译成「己阵完整回合结束后」再给每条触发器加 event.team_turns_lte
+_PRE_TEAM_TURNS = re.compile(r"^前([1-9]\d*)个己阵完整回合结束后，")
 # 「令这4位神平衡精灵失去[伤害提升·40%]」（阿洛伊斯 6618 天命）
 _LOSE_BACK_STATUS = re.compile(
     r"^令这([1-9])位(神速|神攻|神平衡|神盾)精灵失去(\[[^\]]+\])$")
@@ -292,9 +303,13 @@ _STATUSES = {
     "伤害提升": (("灵初", "正面"), "value", "pct"),
     "伤害降低": (("灵初", "负面"), "value", "pct"),
     "受伤降低": (("灵初", "正面"), "value", "pct"),
+    # 20261120 起官方把[受伤降低]写成[受伤减少·60%]（7698 天命），与[受伤降低]同一修正项（待验证）
+    "受伤减少": (("灵初", "正面"), "value", "pct"),
     "受伤提升": (("灵初", "负面"), "value", "pct"),
     "暴伤提升": (("灵初", "正面"), "value", "pct"),
     "暴击率提升": (("灵初", "正面"), "value", "pct"),
+    # 「防暴率提升60%」（7698 天命）：特殊属性提升，参数按百分数
+    "防暴率提升": (("灵初", "正面"), "value", "pct"),
     "闪避率提升": (("正面",), "value", "pct"),
     "免伤": (("正面",), None, None),
     "斗志昂扬": (("灵初", "正面"), None, None),
@@ -432,6 +447,11 @@ _STATUSES = {
     "凰临印记·余威": (("灵初", "负面"), "value", "pct"),
     # 排位防御之力 id 25（2026-10-27）：标记状态，无数值，效果由场景处理器 scene:多职协同 实现
     "多职协同": (("灵初", "正面"), None, None),
+    # ---- 20261120 增量（M1）：只登记名称与参数写法，词条效果留给后续批次 ----
+    # [爆浆魔能]（7698 天命）与[光影轮回之门]（7700 天命）目前只有官方名称、没有词条说明，
+    # 由后续批次补上词条插件；这里只保证通用句式能翻译成「加状态」（不挂词条、不进 ENTRY_ON_GAIN）
+    "爆浆魔能": (("灵初", "正面"), None, None),
+    "光影轮回之门": (("灵初", "正面"), None, None),
 }
 # 这些词条状态本身永久（原句的持续时间只修饰同句的其他状态，白骑士 7188 的[净邪断魄]）
 PERMANENT_ENTRY_STATUSES = frozenset(("净邪断魄",))
@@ -456,9 +476,10 @@ _DURATIONS = (
     (re.compile(r"^持续(\d+)个敌阵完整回合$"), "完整回合", "敌阵"),
 )
 _LIMIT_WHOLE = re.compile(r"^(?:上述(?:所有)?|所有)效果(.+)$")   # 限制整段子句
-_LIMIT_ROUND = re.compile(r"^每个大回合(?:可触发|仅触发)(\d+)次$")
+# 「每个大回合可成功触发2次」（修诺 7700 天命）：只有概率判定成功时才计入额度
+_LIMIT_ROUND = re.compile(r"^每个大回合(?:可成功触发|可触发|仅触发)(\d+)次$")
 _LIMIT_BATTLE = re.compile(r"^(?:可触发|仅触发)(\d+)次$")
-_LIMIT_TEXT = re.compile(r"(?:可触发|仅触发)\d+次")
+_LIMIT_TEXT = re.compile(r"(?:可成功触发|可触发|仅触发)\d+次")
 _SHARED_COUNT = re.compile(r"^全阵共享(\d+)次$")
 # 「可触发N次」的次数在 A2 批次里用于多个对象各自计数：把份数读进 limit_self 供积木使用
 _LIMIT_SELF = re.compile(r"^(?:可触发|仅触发)(\d+)次$")
@@ -677,6 +698,11 @@ def _annotations(text, allow_unknown=False):
         if item == _STACKABLE:
             out.append(("stack", True))
             continue
+        if item == "可叠加回合数":
+            # 「获得[爆浆魔能]（持续3个己阵完整回合，可叠加回合数；…）」（7698 超杀）：
+            # 同名重新获得时把剩余回合数相加（由 StatusBook.add 按 stack_duration 处理）
+            out.append(("stack_duration", True))
+            continue
         if item == "下1次死亡后解除":
             # 「（下1次死亡后解除）」的标记（[断业标记] 7257）：由引擎在单位死亡时移除
             out.append(("remove_on_death", None))
@@ -777,6 +803,9 @@ def _annotations(text, allow_unknown=False):
                 out.append(("cost", {"kind": "抵抗之力", "value": int(m2.group(1))}))
                 continue
             limit = {"per_round" if m.re is _LIMIT_ROUND else "per_battle": int(m.group(1))}
+            if m.re is _LIMIT_ROUND and "成功" in item:
+                # 「每个大回合可成功触发N次」：概率判定失败不消耗额度（Engine.fire 的 success 限额）
+                limit["success"] = True
             if scope is not None:
                 limit["whole"] = True            # 「上述所有效果…」：限制整段子句的全部效果
             out.append(("limit", limit))
@@ -1002,6 +1031,8 @@ def _status_effect(name, arg, charges, notes, selector, stacks=None):
             effect["upgrade"] = value
         elif kind_ == "stack":
             effect.pop("max_stacks")
+        elif kind_ == "stack_duration":
+            effect["stack_duration"] = True
         elif kind_ == "remove_on_death":
             effect.setdefault("params", {})["remove_on_death"] = True
     if shared_notes:
@@ -1540,6 +1571,27 @@ def _segment(seg, timing, leftovers=None, carry=None):
             selector = "己阵存活生命值最低%s位" % match.group(1)
             effect = {"effect": "加灵盾", "base_hp_rate": float(lowest_shield.group(2)) / 100}
         return selector, [effect], limits, False
+    column_heal = _COLUMN_LOWEST_HEAL.match(heal_text)
+    if column_heal is not None:
+        # 「令己阵同纵列精灵中生命值最低的2位恢复自身50%基础生命值上限的生命值」（7690 超杀）：
+        # 同纵列里当前生命最低的 N 位；没写「包含死亡精灵」时不复活
+        notes = []
+        allow_dead_annotation = "包含死亡精灵" in _parentheticals(seg)
+        for paren in _parentheticals(seg):
+            if allow_dead_annotation and paren == "包含死亡精灵":
+                continue
+            notes += _annotations(paren)
+        limits = [value for kind, value in notes if kind == "limit"]
+        if any(kind != "limit" for kind, _ in notes):
+            raise _Reject("己阵同纵列生命值最低目标的回血说明")
+        rate = column_heal.group(2) or column_heal.group(3)
+        effect = {"effect": "回血", "base_hp_rate": float(rate) / 100}
+        if allow_dead_annotation:
+            selector = "己阵同纵列生命值最低%s位" % column_heal.group(1)
+            effect["revive"] = True
+        else:
+            selector = "己阵存活同纵列生命值最低%s位" % column_heal.group(1)
+        return selector, [effect], limits, False
     ratio_heal = _ROW_RATIO_HEAL.match(_strip_parentheticals(seg).strip())
     if ratio_heal is not None:
         notes = []
@@ -1626,6 +1678,12 @@ def _segment(seg, timing, leftovers=None, carry=None):
             selector = "己阵生命比例不高于自身随机1位其他存活精灵"
             rest = re.sub(r"^令己阵生命值比例(?:少于等于|不大于|不高于)灵初生神的随机[1-9]位其他精灵",
                           "", seg)
+        elif re.match(r"^(?:并)?令敌阵随机[1-9]位(?:存活)?精灵获得", seg) is not None:
+            # 「出手后，令敌阵随机1位存活精灵获得[灵力枷锁]…」（次元龙 6847 天命）：
+            # 随机选人沿用选择器「敌阵随机N位」（候选默认只含存活敌人）
+            enemy_random = re.match(r"^(?:并)?令敌阵随机([1-9])位(?:存活)?精灵获得(?P<rest>.+)$", seg)
+            selector = "敌阵随机%s位" % enemy_random.group(1)
+            rest = enemy_random.group("rest")
         elif _ALIVE_OBJ.match(seg) is not None:
             # 「存活的<名字>获得…」：只有 1 位持有者时按「己阵存活持有者 + 持有者存活」处理（元素极 7396）
             selector = "己阵存活持有者"
@@ -1780,6 +1838,8 @@ def _conditional_conditions(text, allow_unknown=False):
         enemy_status = re.match(r"^敌阵存在有\[([^\]]+)\]的存活精灵$", atom)
         target_count = re.match(r"^攻击(\d+)位不同的目标$", atom)
         resist = re.match(r"^自身拥有的\[抵抗之力\]大于等于(\d+)点$", atom)
+        block_power = re.match(r"^自身拥有的\[格挡之力\]大于等于(\d+)点$", atom)
+        slot_column = re.match(r"^自身在第([1-9])纵列$", atom)
         base_crit = re.match(r"^自身基础暴击率大于等于(\d+(?:\.\d+)?)%$", atom)
         resource_lte = re.match(r"^己阵\[([^\]]+)\]小于等于(\d+)点$", atom)
         contract_race = re.match(r"^契约精灵是([^，]+)$", atom)
@@ -1849,6 +1909,16 @@ def _conditional_conditions(text, allow_unknown=False):
             key, value, inverse = "owner.base_crit_gte", float(base_crit.group(1)) / 100, None
         elif resist:
             key, value, inverse = "owner.resist_power_gte", int(resist.group(1)), None
+        elif block_power:
+            # 「若自身拥有的[格挡之力]大于等于400点，则获得[瞬杀]」（神龙 7261 超杀）：
+            # 追加时把点数记在单位计数器「格挡之力」上
+            key, value, inverse = "owner.counter_gte", {
+                "name": "格挡之力", "value": int(block_power.group(1))}, None
+        elif slot_column:
+            # 「若自身在第1纵列，则…，否则…」（神魔无极·修诺 7700 超杀）：0 基纵列 = 纵深 slot // 3，
+            # 第 N 纵列的格子编号见 _column_slots；反面用 owner.slot_not_in
+            key, value, inverse = "owner.slot_in", _column_slots(int(slot_column.group(1)) - 1), \
+                "owner.slot_not_in"
         elif resource_lte:
             key, value, inverse = "team.resource_between", {
                 "name": resource_lte.group(1), "min": 0, "max": int(resource_lte.group(2))}, None
@@ -2388,6 +2458,38 @@ def _entry_effect_with_note(token, note, selector="自身"):
     return effect
 
 
+def _merge_conditional_extra(plugin, leftovers):
+    """把「若<条件>」+「则额外获得<状态>（说明）」两条未翻译片段并回同一时机的触发器。
+
+    只认这两条片段、且额外动作自己不带次数限制与另一个对象；认不出时原样返回，不吞掉未翻译内容。
+    「额外」承接同句前半段的时机（如熊猫 6621 的「前6个己阵完整回合结束后，…，若自身满血，则额外获得…」）。
+    """
+    if plugin is None or len(leftovers or ()) != 2 or not plugin.get("triggers"):
+        return leftovers
+    extra_if = re.match(r"^若(?P<condition>.+)$", leftovers[0].strip())
+    extra_gain = re.match(r"^则额外获得(?P<obj>.+)$", leftovers[1].strip())
+    if extra_if is None or extra_gain is None:
+        return leftovers
+    template = plugin["triggers"][-1]
+    try:
+        true_if, _false_if = _conditional_conditions(extra_if.group("condition"))
+        selector, effects, limits, _alive = _segment("获得" + extra_gain.group("obj"),
+                                                     template["when"])
+    except _Reject:
+        return leftovers
+    if not true_if or not effects or limits:
+        return leftovers
+    trigger = {"when": template["when"], "if": dict(template.get("if") or {}, **true_if),
+               "target": selector, "do": effects}
+    if template.get("filter"):
+        trigger["filter"] = dict(template["filter"])
+    if template.get("limit"):
+        trigger["limit"] = dict(template["limit"])
+    plugin["triggers"].append(trigger)
+    plugin["note"] += "；「若%s，则额外获得」承接同一时机单独结算" % extra_if.group("condition")
+    return []
+
+
 def _is_note(text):
     """一段括号说明是否是可识别的说明（用于判断该括号属于哪一个动作）。"""
     try:
@@ -2499,6 +2601,7 @@ def _translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None)
         if "上述所有效果" in clause and leftovers and not any(
                 trigger.get("limit") for trigger in plugin.get("triggers", ())):
             return None, [original_clause]
+        leftovers = _merge_conditional_extra(plugin, leftovers)
         # 剩下的片段里还有修饰其他片段的整体条件（概率、每…、根据…、直到…、期间…）时，
         # 已翻译的部分可能也受它约束，整条放弃；只有独立的「若…则…」分支可以单独留下。
         if any(_SCOPED_CONDITIONS.search(_strip_parentheticals(x))
@@ -2516,6 +2619,7 @@ def _translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None)
     if "上述所有效果" in clause and leftovers and not any(
             trigger.get("limit") for trigger in plugin.get("triggers", ())):
         return None, [original_clause]
+    leftovers = _merge_conditional_extra(plugin, leftovers)
     if any(_LIMIT_TEXT.search(x) for x in leftovers) and not any(
             trigger.get("limit") for trigger in plugin.get("triggers", ())):
         # 未翻译项自己的次数说明无法限制其他已翻译动作；有已解析限制的片段各自计数。
@@ -3169,6 +3273,17 @@ def _translate_raw_c2(text, source, plugin_id, origin, skill_id, leftovers=None)
 
 def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
     text = clause.strip()
+    # 「前N个己阵完整回合结束后，…」：按「己阵完整回合结束后」翻译，再给每条触发器加「完整回合数 ≤ N」
+    pre_team_turns = _PRE_TEAM_TURNS.match(text)
+    if pre_team_turns is not None:
+        window = int(pre_team_turns.group(1))
+        plugin = _translate_raw("己阵完整回合结束后，" + text[pre_team_turns.end():],
+                                source, plugin_id, origin, skill_id, leftovers)
+        if plugin is not None:
+            for trigger in plugin["triggers"]:
+                trigger.setdefault("if", {})["event.team_turns_lte"] = window
+            plugin["note"] += "；前 %d 个己阵完整回合内生效" % window
+        return plugin
     # 「令自身的神速或神攻职业的契约精灵获得[隐身]（持续1个大回合）、神盾或神平衡职业的契约精灵获得100万点灵盾」
     # （光明王 6833 天命）：去掉多写的「职业的」，给并列项补上「令自身的」主语，并把该顿号改成逗号，
     # 让两段各自按自己的契约精灵职业选对象
@@ -3319,6 +3434,13 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
                                 "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
                                 "note": "无时机的天命条件按进入战斗时翻译",
                                 "triggers": triggers}
+                # 「若携带契约精灵，则获得[X]（持续…）」（天蛮王 6603 天命）：没有自己的时机，
+                # 按同句开头的「进入战斗时」处理（前面补上时机再走通用翻译；「额外获得」另有承接分支）
+                if (condition in ("携带契约精灵", "自身携带契约精灵") and action.startswith("获得")
+                        and _find_top_separator(action, "，") is None
+                        and not action.startswith("额外")):
+                    return _translate_raw("进入战斗时，" + text, source, plugin_id, origin, skill_id,
+                                          leftovers)
                 # 「若<条件>，则<时机>，<动作>」：动作自带时机时逐条触发，并把条件并进每条触发器的条件
                 # （夏因 6561 天命：「若携带契约精灵，则在每4个己阵完整回合结束后，令…」）
                 if _find_top_separator(action, "，") is not None:
@@ -3593,6 +3715,45 @@ def _translate_raw(clause, source, plugin_id, origin, skill_id, leftovers=None):
                 trigger["when"] = when
         note = _finalize_batch2_triggers(conditional, head, text, round_pair)
         return _finish_triggers(plugin_id, origin, source, clause, conditional, note)
+    # 「有N%概率<动作>（…；每个大回合可成功触发K次）」（修诺 7700 天命）：翻译成「概率执行」积木，
+    # 括号里的「若击杀目标，则强化至100%」换成 chance_if，「可成功触发」换成 limit.success（失败不计额度）。
+    probability = re.match(r"^有(?P<chance>\d+(?:\.\d+)?)%概率(?P<rest>.+)$", body)
+    if probability is not None:
+        rest, probability_note = _split_middle_note(probability.group("rest"))
+        chance = float(probability.group("chance")) / 100
+        boost_if, boost_chance, success_limit = None, None, None
+        for item in (re.split(r"[；;]", probability_note or "") if probability_note else []):
+            item = item.strip()
+            if not item:
+                continue
+            kill_boost = re.match(r"^若击杀目标，则强化至(\d+(?:\.\d+)?)%$", item)
+            if kill_boost is not None:
+                # 「若击杀目标」：受击后事件里目标已阵亡 = 本次攻击击杀，概率强化到 100%
+                boost_if = {"target.alive": False}
+                boost_chance = float(kill_boost.group(1)) / 100
+                continue
+            limited = _LIMIT_ROUND.match(item)
+            if limited is not None:
+                success_limit = {"per_round": int(limited.group(1))}
+                if "成功" in item:
+                    success_limit["success"] = True
+                continue
+            raise _Reject("概率动作的括号说明")
+        # 「攻击后」映射到受击后；子句切分只允许出手类时机带「目标」，解析时按出手结算处理，触发器仍用 when
+        parse_timing = "出手结算后" if when == "受击后" else protection_timing
+        selector, effects, limits, _alive = _segment(rest.strip(), parse_timing, leftovers)
+        if not effects or limits:
+            raise _Reject("概率动作的说明")
+        rolled = {"effect": "概率执行", "chance": chance, "effects": effects}
+        if boost_if is not None:
+            rolled["chance_if"] = {"if": boost_if, "chance": boost_chance}
+        trigger = {"when": when, "if": dict(cond), "target": selector, "do": [rolled]}
+        if success_limit is not None:
+            trigger["limit"] = success_limit
+        return {"id": plugin_id, "name": "子句翻译", "status": "待验证",
+                "source": {"kind": "技能子句", "text": clause, "skill": origin or source},
+                "note": "按引擎随机数判定概率；概率失败不消耗「可成功触发」额度（待验证）",
+                "triggers": [trigger]}
     # 「…，若<条件>，则额外令<对象><效果>」（记忆 6917 超杀、光明王 6833 天命）：前半段照常按同一时机结算，
     # 额外的对象另起一条带条件的同时机触发器；效果不只限「获得[X]」（也可以是「减少N点[格挡之力]」等）
     extra_conditional = None
@@ -3828,6 +3989,49 @@ def _translate_batch1_clause(clause, source, plugin_id, origin, skill_id):
             conditional_text = text[prefix.end():]
     else:
         conditional_text = ""
+    # 「若携带契约精灵，则在每N个己阵完整回合结束后，令自身与自身的契约精灵中生命比例较低的1位
+    # （包含死亡精灵）恢复…，且自身每累计存活M个己阵完整回合，令自身的契约精灵获得1次[X]（可触发K次）」
+    # （夏因 6561 天命，U3）：契约判定用 owner.has_contract_or_dead（死亡的契约精灵也保留契约关系），
+    # 存活完整回合数改用单位计数器，每满 M 个触发一次、最多 K 次。
+    four_turn = re.match(
+        r"^若携带契约精灵，则在每(?P<mod>[1-9]\d*)个己阵完整回合结束后，"
+        r"令自身与自身的契约精灵中生命比例较低的(?P<count>[1-9])位（包含死亡精灵）恢复(?:自身|其)"
+        r"(?P<rate>\d+(?:\.\d+)?)%基础生命值上限的生命值（可触发(?P<heal_limit>\d+)次），"
+        r"且自身每累计存活(?P<alive>[1-9]\d*)个己阵完整回合，令自身的契约精灵获得1次"
+        r"\[(?P<status>[^\]]+)\]（可触发(?P<status_limit>\d+)次）$", text)
+    if four_turn is not None:
+        if int(four_turn.group("count")) != 1:
+            raise _Reject("契约回血的候选位数")
+        triggers = [
+            {"when": "完整回合结束后",
+             "if": {"event.side": "己阵", "event.team_turns_mod": int(four_turn.group("mod")),
+                    "owner.has_contract_or_dead": True},
+             "target": "自身及契约精灵生命比例较低1位",
+             "limit": {"per_battle": int(four_turn.group("heal_limit"))},
+             "do": [{"effect": "回血", "base_hp_rate": float(four_turn.group("rate")) / 100,
+                     "revive": True}]},
+            {"when": "完整回合结束后",
+             "if": {"event.side": "己阵", "owner.alive": True, "owner.has_contract_or_dead": True},
+             "target": "自身",
+             "do": [{"effect": "改计数", "name": "存活完整回合", "value": 1}]},
+        ]
+        alive, status_limit = int(four_turn.group("alive")), int(four_turn.group("status_limit"))
+        for index in range(1, status_limit + 1):
+            triggers.append({
+                "when": "完整回合结束后",
+                "if": {"event.side": "己阵", "owner.alive": True, "owner.has_contract": True,
+                       "owner.counter_eq": {"name": "存活完整回合", "value": alive * index}},
+                "target": "自身契约精灵",
+                "limit": {"per_battle": 1},
+                "do": [{"effect": "加状态", "name": four_turn.group("status"), "charges": 1,
+                        "tags": ["灵初", "正面"]}]})
+        return _batch1_plugin(
+            text, plugin_id, origin, source,
+            "携带契约时：每 %d 个己阵完整回合结束（累计）治疗持有者与契约精灵中生命比例较低者并复活契约；"
+            "自身每累计存活 %d 个己阵完整回合（死亡不计数）给契约精灵 1 次[%s]，最多 %d 次"
+            "（契约判定含死亡精灵，U3；待验证）"
+            % (int(four_turn.group("mod")), alive, four_turn.group("status"), status_limit),
+            triggers)
     # [危机信号]：持有 N 次，受到伤害后按顺序对敌阵同格单位做第一项能做的。
     # 这里不返回插件：天命「拥有N次[X]」统一由 assemble 走 make_status_effect 生成开战内联词条，
     # 由 plugins/entries/危机信号.json 的插件负责受击后结算。
@@ -4227,6 +4431,30 @@ def _translate_batch1_clause(clause, source, plugin_id, origin, skill_id):
                                     "target": "自身同横排使用的精灵中双防最大值最低的其他1位精灵", "do": [
                                       {"effect": "付费后执行", "kind": "强化之力", "value": atlas_cost,
                                        "effects": atlas_effects}]}])
+
+        match = re.match(
+            r"^进入战斗时，令自身获得自身200%基础生命值上限的灵盾值，令自身同横排使用的精灵中"
+            r"双防最大值最低的其他1位精灵获得自身100%基础生命值上限的灵盾值，防暴率提升200%"
+            r"（持续1个大回合），\[伤害提升·40%\]（需消耗目标220点\[强化之力\]，否则失效）$", text)
+        if match:
+            # 20261120 新文本（926761 重构）：3 项目标效果共用**单次** 220 点强化之力付费，
+            # 与旧文本的「每个状态各 220」不同（旧文本仍走上面的分支，保持不变）
+            return _batch1_plugin(
+                text, plugin_id, origin, source,
+                "开战时按双防最大值（超物防/超魔防较大值）给同横排其他 1 位队友发 100% 施放者基础生命的灵盾、"
+                "200% 防暴率提升（持续 1 个大回合）与[伤害提升·40%]；三项共用**单次** 220 点强化之力，"
+                "付不起则三项都不发（待验证）",
+                [{"when": "开战", "target": "自身", "do": [
+                    {"effect": "加灵盾", "base": "owner", "base_hp_rate": 2.0}]},
+                 {"when": "开战",
+                  "target": "自身同横排使用的精灵中双防最大值最低的其他1位精灵", "do": [
+                      {"effect": "付费后执行", "kind": "强化之力", "value": 220, "effects": [
+                          {"effect": "加灵盾", "base": "owner", "base_hp_rate": 1.0},
+                          {"effect": "加状态", "name": "防暴率提升", "tags": ["灵初", "正面"],
+                           "params": {"value": 2.0},
+                           "duration": {"unit": "大回合", "left": 1}},
+                          {"effect": "加状态", "name": "伤害提升", "tags": ["灵初", "正面"],
+                           "params": {"value": 0.4}}]}]}])
 
         if text == "进入战斗时，令己阵所有精灵获得[轮回跃境]":
             return _batch1_plugin(text, plugin_id, origin, source,

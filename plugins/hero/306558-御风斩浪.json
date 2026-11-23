@@ -1,0 +1,39 @@
+{
+  "id": "英雄技:306558",
+  "name": "御风斩浪（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 306558
+  },
+  "hero": {
+    "skill_id": 306558,
+    "text": "己阵使用神平衡精灵大于等于4位时触发：进入战斗时，己阵精灵获得3次[紧急驰援]",
+    "requires": {
+      "job_count_gte": {
+        "jobs": {
+          "神平衡": 4
+        }
+      }
+    }
+  },
+  "note": "只挂授予者；「3次」按 stacks=3 发放，词条「每位精灵仅触发1次」用 limit per_battle。",
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "己阵全体",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "紧急驰援",
+          "stacks": 3,
+          "max_stacks": 3,
+          "tags": [
+            "灵初",
+            "正面"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,94 @@
+{
+  "id": "元素技:507096",
+  "name": "灵初神灵奈非赋能技",
+  "status": "待验证",
+  "source": {
+    "kind": "赋能技",
+    "skill_id": 507096,
+    "text": "选择己阵1位精灵，令其获得[意驭虚形]"
+  },
+  "note": "赋能技：阵型代码把本插件挂到所选目标（持有者）。[意驭虚形] 按官方词条建模：①攻击后（每段结算后）若目标生命值没有减少，则获得 x 点[虚形之力]（x=本次攻击倍率百分数，用「改计数」value_from_hit=multiplier_pct）；②完整出手后（出手结算后）可消耗自身 600 点[虚形之力]，令敌阵降低 6 点通灵之魂，令己阵下 1 位存活的精灵获得 1 次[回气储备]（不消耗[强化之力]）与 1 次[连携]，每个大回合仅触发 1 次（limit per_round=1）。[虚形之力]只是计数器，不建状态词条。",
+  "params": {
+    "caster": null
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "意驭虚形",
+          "tags": [
+            "正面",
+            "灵初"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "攻击后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "意驭虚形",
+        "event.hp_unchanged": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "虚形之力",
+          "value": 0,
+          "value_from_hit": "multiplier_pct"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "意驭虚形",
+        "owner.counter_gte": {
+          "name": "虚形之力",
+          "value": 600
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改计数",
+          "name": "虚形之力",
+          "value": -600
+        },
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -6,
+          "side": "敌阵"
+        },
+        {
+          "effect": "对选择器执行",
+          "selector": "己阵下1位存活精灵",
+          "effects": [
+            {
+              "effect": "加状态",
+              "name": "回气储备",
+              "charges": 1,
+              "tags": [
+                "正面",
+                "灵初"
+              ]
+            },
+            {
+              "effect": "额外出手",
+              "kind": "连携"
+            }
+          ]
+        }
+      ],
+      "limit": {
+        "per_round": 1
+      }
+    }
+  ]
+}

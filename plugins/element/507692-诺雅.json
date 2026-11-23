@@ -1,0 +1,78 @@
+{
+  "id": "元素技:507692",
+  "name": "灵初神幻诺雅元素技",
+  "status": "待验证",
+  "source": {
+    "kind": "官方元能技",
+    "skill_id": 507692,
+    "text": "1.将1位精灵的属性变为神幻；\n2.进入战斗时，令己阵所有神幻精灵获得[元素活化]与[幻月绽星]"
+  },
+  "note": "改属性由 inputs.py 先完成。挂载：优先施放者（7692）一份，找不到施放者时回落每个匹配神幻单位，回落时 params.caster 取该单位自己（【推定】：官方未说明没有施放者时如何结算）。[幻月绽星]复生写在本插件里（不另建 activate_on_gain 词条，避免双触发/多发；plugins/entries/幻月绽星.json 是纯登记）：「全阵每个大回合最多 2 次」用**两个同形触发器 + 共享 group 额度**表达——一次出手结算两条（各取 1 位死亡者），两条共用 limit{per_round:2, group:幻月绽星}，所以一次出手最多复生 2 位、同回合第 3 位被额度挡住；同一次出手内只有 1 位死亡者时第二条触发器选不到目标、不消耗额度。前 3 个大回合由 round.lte 3 门控。",
+  "params": {
+    "caster": null
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "己阵指定神属性精灵",
+      "filter": {
+        "element": "28"
+      },
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元素活化",
+          "tags": [
+            "正面"
+          ]
+        },
+        {
+          "effect": "加状态",
+          "name": "幻月绽星",
+          "tags": [
+            "正面",
+            "灵初"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.status": "幻月绽星",
+        "round.lte": 3
+      },
+      "target": "己阵死亡神幻精灵1位",
+      "do": [
+        {
+          "effect": "回血",
+          "base_hp_rate": 0.5,
+          "revive": true
+        }
+      ],
+      "limit": {
+        "per_round": 2,
+        "group": "幻月绽星"
+      }
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.status": "幻月绽星",
+        "round.lte": 3
+      },
+      "target": "己阵死亡神幻精灵1位",
+      "do": [
+        {
+          "effect": "回血",
+          "base_hp_rate": 0.5,
+          "revive": true
+        }
+      ],
+      "limit": {
+        "per_round": 2,
+        "group": "幻月绽星"
+      }
+    }
+  ]
+}

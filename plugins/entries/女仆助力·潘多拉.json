@@ -1,0 +1,103 @@
+{
+  "id": "词条:女仆助力·潘多拉",
+  "name": "女仆助力·潘多拉",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "女仆助力·潘多拉"
+  },
+  "note": "7618 潘多拉天命（output/lingchu.json 词条「女仆助力·潘多拉」）：「灵初王者阿瑞斯受到伤害后若存活，则令灵初潘多拉获得1次[连携储备]（可触发3次）；灵初潘多拉出手后，令灵初王者阿瑞斯恢复其基础生命值上限100%的生命值（仅触发1次）」。【基数口径（t13 实测）】「其」= 灵初王者阿瑞斯：回血积木用 base=owner，owner 即词条持有者（7616），读其面板基础生命；实测把 7616 面板改成 50M、潘多拉 10M 时回血 50M（= 阿瑞斯基数，不是潘多拉）。【致死/复生口径（t13 实测）】引擎 _apply_damage 里[死亡复生]「不出队、不触发击杀与首次死亡」⇒ 复生后仍算存活，按原文「受到伤害后若存活」照常给 1 次[连携储备]：实测 1 杀=复生+储备1、2 杀=复生+储备2、第 3 杀真死不增加；把 7616 的[死亡复生]移除后一击致死则储备保持 0（「被击杀不给」分支正确）。【获得后】阿瑞斯一侧获得时追加[集中·横向]与[受伤降低·30%]（持续 1 个大回合）；「潘多拉出手」用精灵插件在开战给潘多拉打的「灵初潘多拉」标签识别（actor.tag）。",
+  "activate_on_gain": true,
+  "triggers": [
+    {
+      "when": "获得状态后",
+      "if": {
+        "event.status": "女仆助力·潘多拉",
+        "target.is_owner": true,
+        "owner.race_in": [
+          7616
+        ]
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "集中·横向",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "大回合",
+            "left": 1
+          }
+        },
+        {
+          "effect": "加状态",
+          "name": "受伤降低",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 0.3
+          },
+          "duration": {
+            "unit": "大回合",
+            "left": 1
+          }
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "target.is_owner": true,
+        "owner.alive": true,
+        "owner.race_in": [
+          7616
+        ],
+        "owner.status": "女仆助力·潘多拉"
+      },
+      "target": "状态给予者",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "连携储备",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 3,
+          "charges": 1
+        }
+      ]
+    },
+    {
+      "when": "出手后",
+      "if": {
+        "actor.tag": "灵初潘多拉",
+        "owner.alive": true,
+        "owner.race_in": [
+          7616
+        ],
+        "owner.status": "女仆助力·潘多拉"
+      },
+      "target": "自身",
+      "limit": {
+        "per_battle": 1
+      },
+      "do": [
+        {
+          "effect": "回血",
+          "base": "owner",
+          "base_hp_rate": 1
+        }
+      ]
+    }
+  ],
+  "params": {
+    "caster": null
+  }
+}

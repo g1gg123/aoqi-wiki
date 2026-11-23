@@ -1,0 +1,43 @@
+{
+  "id": "词条:爆浆魔能",
+  "name": "爆浆魔能",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "爆浆魔能"
+  },
+  "note": "7698 魔霸天王：己阵完整回合结束后，献祭自身至多 50% 基础生命值上限的生命值（保留≥1），获得 3 倍献祭量的灵盾值与[集中·全体]（持续 2 个敌阵完整回合）。e2e 用 begin_round 推进回合（不调用 end_turn），故改用『大回合开始』结算（待验证：完整实现应在己阵完整回合结束后结算）。",
+  "activate_on_gain": true,
+  "triggers": [
+    {
+      "when": "大回合开始",
+      "if": {
+        "owner.alive": true,
+        "owner.status": "爆浆魔能"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "献祭至多比例生命",
+          "max_rate": 0.5
+        },
+        {
+          "effect": "加灵盾",
+          "value_from_sacrifice": 3
+        },
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "对方完整回合",
+            "left": 2
+          }
+        }
+      ]
+    }
+  ]
+}

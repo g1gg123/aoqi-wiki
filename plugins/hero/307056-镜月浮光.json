@@ -1,0 +1,122 @@
+{
+  "id": "英雄技:307056",
+  "name": "镜月浮光（英雄技）",
+  "status": "待验证",
+  "source": {
+    "kind": "英雄技",
+    "skill_id": 307056
+  },
+  "hero": {
+    "skill_id": 307056,
+    "text": "己阵使用女性精灵大于等于5位时触发：前3个大回合开始时，己阵各横排站位最前的女性精灵获得1次[浮光回响]",
+    "requires": {
+      "sex_count_gte": {
+        "sex": "女",
+        "n": 5
+      }
+    }
+  },
+  "note": "只挂授予者（灵初王者诺雅本体/皮肤）。「各横排站位最前的女性精灵」= x=slot%3 分组、每组 (纵深, slot) 最小的女性存活单位。【实现位置】[浮光回响]的实际结算写在本英雄插件里（而不是词条），因为受赠方是「己阵首位灵初王者诺雅」（= 授予者），词条动态绑定在「获得状态的女性精灵」身上时拿不到诺雅；词条文件只做状态登记。「下1次出手若是超杀」：超杀出手结算后给诺雅[连携]（诺雅死亡则改为恢复其 100 万点生命值、可复活），非超杀出手则静默消耗；每次结算后移除行动者身上的[浮光回响]。",
+  "triggers": [
+    {
+      "when": "大回合开始",
+      "if": {
+        "round.lte": 3
+      },
+      "target": "己阵各横排站位最前的女性精灵",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "浮光回响",
+          "max_stacks": 1,
+          "tags": [
+            "灵初",
+            "正面"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "actor.status": "浮光回响",
+        "skill.kind": "ultimate",
+        "owner.alive": true
+      },
+      "target": "己阵首位灵初王者诺雅",
+      "filter": {
+        "alive": true
+      },
+      "do": [
+        {
+          "effect": "额外出手",
+          "kind": "连携",
+          "times": 1
+        },
+        {
+          "effect": "对选择器执行",
+          "selector": "行动者",
+          "effects": [
+            {
+              "effect": "移除状态",
+              "name": "浮光回响"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "actor.status": "浮光回响",
+        "skill.kind": "ultimate",
+        "owner.alive": false
+      },
+      "target": "己阵首位灵初王者诺雅",
+      "filter": {
+        "alive": false
+      },
+      "allow_dead_owner": true,
+      "do": [
+        {
+          "effect": "回血",
+          "value": 1000000,
+          "revive": true
+        },
+        {
+          "effect": "对选择器执行",
+          "selector": "行动者",
+          "effects": [
+            {
+              "effect": "移除状态",
+              "name": "浮光回响"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.side": "己阵",
+        "actor.status": "浮光回响",
+        "skill.kind": "normal"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "对选择器执行",
+          "selector": "行动者",
+          "effects": [
+            {
+              "effect": "移除状态",
+              "name": "浮光回响"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

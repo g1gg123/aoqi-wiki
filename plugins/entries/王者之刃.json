@@ -1,0 +1,65 @@
+{
+  "id": "词条:王者之刃",
+  "name": "王者之刃",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "王者之刃"
+  },
+  "note": "7666 龙尊与分身的[王者之刃]：出手后若触发暴击，令下 1 位灵初王者龙获得气势 100 点（每个大回合仅 1 次）；自身回合结束后移除自身的[隐身]，令下 1 位存活的灵初王者龙获得[隐身]。「下 1 位」按选择器『己阵下1位存活灵初王者龙』（本体 7666 归一，按格子顺序）。",
+  "activate_on_gain": true,
+  "triggers": [
+    {
+      "when": "攻击后",
+      "if": {
+        "actor.is_owner": true,
+        "event.crit": true,
+        "owner.status": "王者之刃"
+      },
+      "target": "己阵下1位存活灵初王者龙",
+      "limit": {
+        "per_round": 1
+      },
+      "do": [
+        {
+          "effect": "改气势",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.alive": true,
+        "owner.status": "王者之刃"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "移除状态",
+          "name": "隐身"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.alive": true,
+        "owner.status": "王者之刃"
+      },
+      "target": "己阵下1位存活灵初王者龙",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "隐身",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1
+        }
+      ]
+    }
+  ]
+}

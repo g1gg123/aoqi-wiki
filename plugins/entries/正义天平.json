@@ -1,0 +1,126 @@
+{
+  "id": "词条:正义天平",
+  "name": "正义天平",
+  "status": "待验证",
+  "activate_on_gain": true,
+  "source": {
+    "kind": "官方词条",
+    "name": "正义天平"
+  },
+  "note": "7684 天秤之冕·正义的[正义天平]（3 次）：己阵任一精灵死亡后，按敌阵死亡精灵数量分三档（0 / 1~2 / 3+）结算，每份状态触发后消耗；三档互斥，用 enemy.dead_count_lte / enemy.dead_count_gt 区分；[集中·全体]持续 3 个敌阵完整回合；0 位档额外降低敌阵 4 点通灵之魂。持有者阵亡后不再触发。官方「令灵初塔罗正义恢复自身…」按持有者（7684）结算（待验证：皮肤/本体归一）。",
+  "triggers": [
+    {
+      "when": "己阵精灵死亡后",
+      "if": {
+        "event.side": "己阵",
+        "owner.alive": true,
+        "owner.status": "正义天平",
+        "enemy.dead_count_lte": 0
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗状态",
+          "name": "正义天平"
+        },
+        {
+          "effect": "回血",
+          "base_hp_rate": 1
+        },
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "对方完整回合",
+            "left": 3
+          }
+        },
+        {
+          "effect": "改计数",
+          "name": "格挡之力",
+          "value": 800
+        },
+        {
+          "effect": "改阵营资源",
+          "resource": "通灵之魂",
+          "value": -4,
+          "side": "敌阵"
+        }
+      ]
+    },
+    {
+      "when": "己阵精灵死亡后",
+      "if": {
+        "event.side": "己阵",
+        "owner.alive": true,
+        "owner.status": "正义天平",
+        "enemy.dead_count_gt": 0,
+        "enemy.dead_count_lte": 2
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗状态",
+          "name": "正义天平"
+        },
+        {
+          "effect": "回血",
+          "base_hp_rate": 1
+        },
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "对方完整回合",
+            "left": 3
+          }
+        },
+        {
+          "effect": "改计数",
+          "name": "格挡之力",
+          "value": 400
+        }
+      ]
+    },
+    {
+      "when": "己阵精灵死亡后",
+      "if": {
+        "event.side": "己阵",
+        "owner.alive": true,
+        "owner.status": "正义天平",
+        "enemy.dead_count_gt": 2
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗状态",
+          "name": "正义天平"
+        },
+        {
+          "effect": "回血",
+          "base_hp_rate": 0.5
+        },
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "duration": {
+            "unit": "对方完整回合",
+            "left": 3
+          }
+        }
+      ]
+    }
+  ]
+}

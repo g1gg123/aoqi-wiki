@@ -1,0 +1,36 @@
+{
+  "id": "词条:终暗之力",
+  "name": "终暗之力",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "终暗之力"
+  },
+  "activate_on_gain": true,
+  "note": "攻击后，若触发暴击，则令敌阵存活精灵中双攻最大值最高1位受到自身50%双攻最大值的毁灭伤害（每个完整回合仅触发1次）。「攻击后」用引擎新增的每段结算时机，条件 event.crit；limit per_turn 实现「每个完整回合仅触发1次」。",
+  "triggers": [
+    {
+      "when": "攻击后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "终暗之力",
+        "event.crit": true
+      },
+      "target": "敌阵双攻最高",
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "rate": 0.5,
+          "of": "双攻"
+        },
+        {
+          "effect": "减层",
+          "name": "终暗之力"
+        }
+      ],
+      "limit": {
+        "per_turn": 1
+      }
+    }
+  ]
+}

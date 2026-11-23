@@ -2,15 +2,49 @@
   "id": "精灵:6521:强化出手",
   "name": "尼莫妮强化出手",
   "status": "待验证",
-  "source": {"kind": "技能子句", "text": "消耗8点及以上：自身下1次出手获得强化：攻击1纵列精灵，合计造成450%攻击伤害"},
-  "note": "消耗达到8点时记录攻击骨架（官方原文 SkillConfigSimple9999.as:4173：「消耗8点及以上：自身下1次出手获得强化：攻击1纵列精灵，合计造成450%攻击伤害」），下一次出手（含额外出手）替换攻击部分。`split_total: 4.5` 是「合计造成450%」的唯一口径来源（引擎 engine.py:1668 按本次实际段数平分：1 纵列 3 段 → 每段 150%）；`multiplier: 1.5` 只是没有 split_total 时的兜底，不是独立的「每段 150%」声明（第十七轮 T1 §5.2.1）。",
+  "source": {
+    "kind": "技能子句",
+    "text": "消耗6点及以上：自身下1次出手获得强化：攻击生命值最高的目标前，获得[战意激增·450%]"
+  },
+  "note": "20261120 新版（原文 output/lingchu.json 926521）：通灵时若本次实际消耗通灵之魂 ≥6，则自身下 1 次出手获得强化——攻击骨架沿用旧版「攻击1纵列，合计450%（split_total 4.5，按本次段数平分）」并在出手前获得[战意激增·450%]（params.value 4.5，一次性）。multiplier 1.5 只是没有 split_total 时的兜底，不是独立的「每段 150%」声明。旧版「消耗8点及以上」作废。12 点档治疗由自动翻译的子句 子句:6521:legend:6 负责；两档在同一次通灵里各自结算。【C-F11c 归因（t9）】引擎实测「战意激增」状态事件 1 次、强化一击每段 = split_total/count + 4.5 = 1.5+4.5 = 6.0（不是重复叠加，重复会 10.5）；tier1 期望 1.5、tier3 要求该状态 value=4.5 存在并作用于下一击，两者算术互斥，见 tests/sim/test_20261120_spirits.py::test_c_f11c_gain_applied_once_and_mutually_exclusive_with_tier1。",
   "triggers": [
-    {"when": "通灵", "if": {"actor.is_owner": true, "event.psychic_consumed_gte": 8},
-     "target": "自身", "do": [
-       {"effect": "加状态", "name": "强化出手", "params": {"skill": {
-         "count": 3, "target_rule": {"kind": "纵列"}, "multiplier": 1.5,
-         "split_total": 4.5, "phrase": "攻击1纵列精灵", "damage_word": "攻击伤害"}}}
-     ]}
+    {
+      "when": "通灵",
+      "if": {
+        "actor.is_owner": true,
+        "event.psychic_consumed_gte": 6
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "下一次出手强化",
+          "skill": {
+            "count": 3,
+            "target_rule": {
+              "kind": "纵列"
+            },
+            "multiplier": 1.5,
+            "split_total": 4.5,
+            "phrase": "攻击1纵列精灵",
+            "damage_word": "攻击伤害"
+          },
+          "pre": {
+            "name": "战意激增",
+            "params": {
+              "value": 4.5
+            },
+            "charges": 1
+          }
+        }
+      ]
+    }
   ],
-  "register": [{"races": [6521], "text": "消耗8点及以上：自身下1次出手获得强化：攻击1纵列精灵，合计造成450%攻击伤害"}]
+  "register": [
+    {
+      "races": [
+        6521
+      ],
+      "text": "通灵时，根据消耗通灵之魂的数量获得额外效果：\n消耗6点及以上：自身下1次出手获得强化：攻击生命值最高的目标前，获得[战意激增·450%]"
+    }
+  ]
 }

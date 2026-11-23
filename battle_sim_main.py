@@ -567,14 +567,19 @@ def _groups_of_dictionary(dictionary):
     return groups
 
 
-def _coverage_sources(cache):
+def _coverage_sources(cache, offline_cache=False, start=None):
     """coverage --lingchu 的附加资源：官方资源只读一次。
 
     同一份 `fetch_all + load_sources` 结果同时给出三个用途（第 4 批 G5-2）：
     `group_of`（图鉴 groupRaceId 归一）、`almighty`（龙尊专属技能单独一栏，第 2 批 F2）、
     `sources`（一并装配通灵形态技能的普攻/超杀子句，第 2 批 A）。
+    offline_cache=True 时只读本地缓存（离线回归，不联网取 start.xml）；start 只在离线模式下生效。
     """
-    src = load_sources(fetch_all(Downloader(cache), keys=KEYS).files)
+    if offline_cache:
+        fetched = offline_fetch(cache, keys=KEYS, start=start)
+    else:
+        fetched = fetch_all(Downloader(cache), keys=KEYS)
+    src = load_sources(fetched.files)
     return {"group_of": _groups_of_dictionary(src["dictionary"]), "almighty": src.get("almighty"),
             "sources": src}
 
@@ -591,7 +596,11 @@ def cmd_coverage(a):
         raise ValueError("--input、--lingchu 与 --progression 必须三选一")
     if a.progression:
         plugins = load_dir(a.plugins)
-        cfg = load_sources(fetch_all(Downloader(a.cache), keys=KEYS).files)["cfg"]
+        if getattr(a, "offline_cache", False):
+            fetched = offline_fetch(a.cache, keys=KEYS, start=getattr(a, "start", None))
+        else:
+            fetched = fetch_all(Downloader(a.cache), keys=KEYS)
+        cfg = load_sources(fetched.files)["cfg"]
         items = catalog(cfg, plugins)
         report = {"total": len(items), "items": items, "summary": progression_summary(items)}
         text = progression_summary_text(items)
@@ -603,7 +612,9 @@ def cmd_coverage(a):
     if a.lingchu:
         lingchu = _read_json(a.lingchu)
         # 官方资源只读一次：图鉴归一、龙尊专属技能栏与通灵形态技能装配共用同一份结果
-        extra = _coverage_sources(a.cache)
+        # 兼容旧测试的 1 参数 monkeypatch：离线参数只在真正启用时才传
+        extra = (_coverage_sources(a.cache, offline_cache=True, start=getattr(a, "start", None))
+                 if getattr(a, "offline_cache", False) else _coverage_sources(a.cache))
         report = lingchu_status(lingchu, group_of=extra["group_of"],
                                 almighty=extra.get("almighty"), sources=extra.get("sources"),
                                 **_lingchu_assembly(a))
@@ -773,6 +784,10 @@ def main(argv=None):
                     help="输出全部星神/星灵/元魂条目的分类清单（读资源配置），与前两项三选一")
     cv.add_argument("--plugins", default=str(HERE / "plugins"), help="插件目录（自动装配词条库）")
     cv.add_argument("--cache", default=str(HERE / "cache"))
+    cv.add_argument("--offline-cache", action="store_true",
+                    help="只读本地缓存读官方资源（不联网取 start.xml）；离线回归用")
+    cv.add_argument("--start",
+                    help="离线模式显式指定 start.xml（缓存里有多份且内容不同时才需要）")
     cv.add_argument("--out", required=True, help="输出目录")
     a = p.parse_args(argv)
     if a.command is None:

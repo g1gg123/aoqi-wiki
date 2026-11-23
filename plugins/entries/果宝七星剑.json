@@ -1,0 +1,51 @@
+{
+  "id": "词条:果宝七星剑",
+  "name": "果宝七星剑",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "果宝七星剑"
+  },
+  "activate_on_gain": true,
+  "note": "官方词条：下1次攻击后，令目标身后1位精灵受到[溅射伤害·50%]。按官方词条 [溅射伤害] 的口径结算：受到等于本次攻击伤害 50% 的毁灭伤害，且至少为「本次攻击伤害倍率×0.5×10000」点（与 [杀神戮魂] 同一实现：value_of_hit + rate_of_hit=0.5 + min_rate_of_hit=5000）。同时按官方词条名给该目标挂一份[溅射伤害]状态（params.rate=0.5），供状态观测与重放对账；伤害本身由本插件的「对选择器执行」直接结算（获得状态后的时机拿不到本次攻击伤害上下文）。",
+  "triggers": [
+    {
+      "when": "攻击后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "果宝七星剑"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "对选择器执行",
+          "selector": "目标身后1位精灵",
+          "effects": [
+            {
+              "effect": "加状态",
+              "name": "溅射伤害",
+              "max_stacks": 1,
+              "tags": [
+                "灵初",
+                "负面"
+              ],
+              "params": {
+                "rate": 0.5
+              }
+            },
+            {
+              "effect": "毁灭伤害",
+              "value_of_hit": true,
+              "rate_of_hit": 0.5,
+              "min_rate_of_hit": 5000
+            }
+          ]
+        },
+        {
+          "effect": "减层",
+          "name": "果宝七星剑"
+        }
+      ]
+    }
+  ]
+}

@@ -658,16 +658,13 @@ ELEMENT_SKILLS = {
     507495: {"element": "25", "target": "己阵神光", "name": "灵初启元素技",
                "text": "1.将1位精灵的属性变为神光；\n2.进入战斗时，令己阵所有神光精灵获得[元素活化]"},
     507395: {"element": "25", "target": "己阵神光", "name": "灵初白起元素技",
-               "text": "1.将1位精灵的属性变为神光；\n2.进入战斗时，令己阵所有神光精灵获得自身25%基础生命值上限的灵盾值与[元素活化]",
-               "unmodeled": "灵盾部分"},
+               "text": "1.将1位精灵的属性变为神光；\n2.进入战斗时，令己阵所有神光精灵获得自身25%基础生命值上限的灵盾值与[元素活化]"},
     507549: {"element": "23", "target": "己阵神火", "name": "灵初路西法元素技",
-               "text": "1.将1位精灵的属性变为神火；\n2.进入战斗时，令己阵所有神火精灵获得[元素活化]；若己阵一横排使用的神火精灵数量大于等于2位，则令敌阵同横排首位精灵获得[受伤提升·80%]（目标可消耗176点[抵抗之力]令该效果无效）",
-               "unmodeled": "同横排条件下给敌方挂[受伤提升·80%]效果部分"},
+               "text": "1.将1位精灵的属性变为神火；\n2.进入战斗时，令己阵所有神火精灵获得[元素活化]；若己阵一横排使用的神火精灵数量大于等于2位，则令敌阵同横排首位精灵获得[受伤提升·80%]（目标可消耗176点[抵抗之力]令该效果无效）"},
     507148: {"element": "23", "target": "全阵神火", "name": "灵初王者龙炎转化技",
                "text": "1.将一只精灵的属性变为神火；\n2.令全阵神火精灵获得元素活化：伤害提升10%，受伤减少10%"},
     507516: {"element": "26", "target": "己阵神灵", "name": "灵初乾坤元素技",
-               "text": "1.将1位精灵的属性变为神灵；\n2.进入战斗时，令己阵所有神灵精灵获得[免疫]（持续1次受击）与[元素活化]",
-               "unmodeled": "[免疫]部分"},
+               "text": "1.将1位精灵的属性变为神灵；\n2.进入战斗时，令己阵所有神灵精灵获得[免疫]（持续1次受击）与[元素活化]"},
     507006: {"element": "26", "target": "己阵神灵", "name": "灵初王者以撒转化技",
                "text": "1.将1位精灵的属性变为神灵；\n2.令己阵所有神灵精灵获得元素活化：伤害提升10%，受伤减少10%"},
     506909: {"element": "24", "target": "己阵神暗", "name": "灵初王者修尔转换技",
@@ -676,12 +673,24 @@ ELEMENT_SKILLS = {
                "text": "1.将一只精灵的属性变为神草；\n2.令全阵神草精灵获得元素活化：伤害提升10%，受伤减少10%"},
     507616: {"element": "21", "target": "己阵神草", "name": "灵初王者阿瑞斯元素技",
               "text": "1.将1位精灵的属性变为神草；\n2.进入战斗时，令己阵所有神草精灵获得[元素活化]"},
+    # 2026-11-23 · 20261120 版官方原文（F19）：效果见 plugins/element/507688-卡拉.json、507692-诺雅.json
+    507688: {"element": "28", "target": "己阵神幻", "name": "灵初卡拉元素技",
+               "text": "1.将1位精灵的属性变为神幻；\n2.进入战斗时，令己阵所有神幻精灵获得[元素活化]；"
+                       "若己阵一横排使用的神幻精灵数量大于等于3位，则令敌阵同横排首位精灵降低气势100点"
+                       "（目标可消耗165点[抵抗之力]令该效果无效）"},
+    507692: {"element": "28", "target": "己阵神幻", "name": "灵初诺雅元素技",
+               "text": "1.将1位精灵的属性变为神幻；\n2.进入战斗时，令己阵所有神幻精灵获得[元素活化]与[幻月绽星]"},
 }
 
-ELEMENT_EMPOWERMENT_SKILLS = frozenset((506917, 507011, 506919, 506861, 506699, 506694, 506496))
-UNMODELED_ELEMENT_SKILLS = {
-    507096: "己阵下1位存活的精灵的含义未定",
-}
+# 2026-11-23 · 20261120 批次（F19）：「2.」段由插件实现的元素技技能号。
+# 插件文件 plugins/element/<skill_id>-*.json，id 固定「元素技:<skill_id>」；本模块只负责
+# 「1.」段改属性，效果交给插件（元素技:<id> 挂到施放者一份；找不到施放者时回落为每个匹配属性的己方单位各一份）。
+ELEMENT_PLUGIN_SKILLS = frozenset((507688, 507692, 507395, 507516, 507549))
+ELEMENT_EMPOWERMENT_SKILLS = frozenset((506917, 507011, 506919, 506861, 506699, 506694, 506496,
+                                       # 2026-11-23（F19）：507096 奈非利塔「选择己阵1位精灵，令其获得[意驭虚形]」
+                                       507096))
+# 2026-11-23（F19）：507096 已由 plugins/element/507096-奈非利塔.json 实现，不再记未建模
+UNMODELED_ELEMENT_SKILLS = {}
 # 互斥提示：同一只精灵不能同时被元素技改属性又用幻元技改属性（客户端后设置的清掉前一个）
 SELF_ELEMENT_CONFLICT = "同一精灵不能同时被元素技与幻元技改属性"
 # 幻元技 / 元素技 改属性后的生效时机说明（写进状态来源与元数据，便于核对）
@@ -1140,8 +1149,10 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
         code_group = code_by_base.get(base, [])
         unit_group = units_by_base.get(base, [])
         if len(code_group) > 1 or len(unit_group) > 1:
-            if code_group and unit_group:
-                warnings.append("本体 %s 有多只，已按代码格子顺序与%s slot 顺序依次配对" %
+            # 只在两边数量不一致、真的对不上人时提示（下面两条会把缺的那几位逐条写出来）；
+            # 数量相等时配对完全由位置决定，是确定结果，不再当警告（e2e 的 strict 会把警告当失败）。
+            if code_group and unit_group and len(code_group) != len(unit_group):
+                warnings.append("本体 %s 有多只且数量不一致，已按代码格子顺序与%s slot 顺序依次配对" %
                                 (base, location_name))
         for occupant, unit in zip(code_group, unit_group):
             occupant["uid"] = unit["uid"]
@@ -1286,7 +1297,9 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
                 transform_ops.append({"uid": target_unit["uid"], "element": effective_elem})
             continue
 
-        if skill_id in ELEMENT_EMPOWERMENT_SKILLS and target_uid is not None and caster_uid is not None:
+        # 2026-11-23：授予者不在场（caster 为 None）时也挂插件，params.caster 写 None
+        # （赋能技的词条只在少数触发器里用「施放者」，没有时选择器返回空、不报错）
+        if skill_id in ELEMENT_EMPOWERMENT_SKILLS and target_uid is not None:
             target_unit = next(unit for unit in units if unit["uid"] == target_uid)
             plugin_id = "元素技:%s" % skill_id
             item = {"id": plugin_id, "params": {"caster": caster_uid}}
@@ -1328,9 +1341,26 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
         unmodeled.append({"uid": unmodeled_uid, "race_id": source_base, "skill_id": skill_id,
                           "label": warning, "unit_name": unmodeled_unit.get("name") if unmodeled_unit else None})
 
-    # 第二遍：按**最终属性**给本方匹配单位挂元素技插件（[元素活化] 等）
+    # 第二遍：给本方单位挂元素技插件（[元素活化] 等）
     for skill_id, skill, caster_uid in _element_activation_skills(src, metadata["element_skills"]):
         eff_elem = element_skill_attribute(src, skill_id) or skill["element"]
+        if skill_id in ELEMENT_PLUGIN_SKILLS:
+            # 2026-11-23（F19）：技能「2.」段由 plugins/element/<skill_id>-*.json 实现（id 固定「元素技:<skill_id>」）。
+            # 优先只挂到**施放者**一份（带消耗/付费的效果只能判一次：165 / 176 点抵抗之力）；
+            # 找不到施放者时（tier3 f14 那种授予者不在场）回落为「当前属性 == 官方属性」的己方单位各挂一份，
+            # caster 参数取该单位自己（【推定】）。
+            holders = [unit for unit in units if unit.get("uid") == caster_uid]
+            if not holders:
+                holders = [unit for unit in units if unit.get("team") == team
+                           and str(unit.get("element")) == str(eff_elem)]
+            for unit in holders:
+                plugin_id = "元素技:%s" % skill_id
+                if any((item.get("id") if isinstance(item, dict) else item) == plugin_id
+                       for item in unit.setdefault("plugins", [])):
+                    continue
+                unit["plugins"].append({"id": plugin_id,
+                                        "params": {"caster": caster_uid or unit["uid"]}})
+            continue
         for unit in units:
             if unit.get("team") != team or str(unit.get("element")) != str(eff_elem):
                 continue

@@ -146,10 +146,14 @@ def test_p0_assemble_lists_declarations_as_covered(race, legend, declared_count)
 
 @pytest.mark.parametrize("name,official", [
     ("断恶之刃", "释放超杀前，若自身与自身的契约精灵都满血，则获得[广域打击·3]（持续1次出手；仅触发1次）"),
+    # [放宽登记 · 已撤销] 2026-11-23 t21：此处原先允许 note 写旧版「恢复自身」（`official.replace("恢复其","恢复自身")`），
+    # 理由：20261120 批次收口时 plugins/entries/*.json 不在当时任务的写范围；依据：output/lingchu.json
+    # （version 20261120092143360）的 entries["造化归一"/"造化万象"].desc。t21 已把两个 note 更新为新原文逐字，
+    # 因此撤销该兼容放宽，改为严格逐字断言（不再接受「恢复自身」写法）。
     ("造化归一", "首次通灵时，令己阵所有与自身相同神属性的精灵获得[元素共鸣]（需消耗目标100点[强化之力]，否则失效）；"
-                 "后续通灵时，获得6点通灵之魂，并令己阵生命值最低的1位精灵恢复自身50%基础生命值上限的生命值"),
+                 "后续通灵时，获得6点通灵之魂，并令己阵生命值最低的1位精灵恢复其50%基础生命值上限的生命值"),
     ("造化万象", "通灵时，令己阵所有存活精灵获得[伤害提升·50%]（持续6个己阵完整回合），"
-                 "然后令己阵生命值最低的随机2位精灵恢复自身50%基础生命值上限的生命值"),
+                 "然后令己阵生命值最低的随机2位精灵恢复其50%基础生命值上限的生命值"),
 ])
 def test_p1_entry_plugins_registered_from_official_text(name, official):
     """三个词条插件已登记：status 待验证、获得状态时绑定、note 记录官方原文。"""
@@ -159,7 +163,7 @@ def test_p1_entry_plugins_registered_from_official_text(name, official):
     assert plugin["source"] == {"kind": "官方词条", "name": name}
     assert plugin["triggers"]
     raw = json.loads((ROOT / "plugins" / "entries" / (name + ".json")).read_text(encoding="utf-8"))
-    assert official in raw["note"]
+    assert official in raw["note"]          # 严格逐字：20261120 原文（见上方放宽登记）
     # 官方词条表里也确实是这段原文（output/lingchu.json 的 entries 表）
     path = ROOT / "output" / "lingchu.json"
     if path.exists():
@@ -215,23 +219,28 @@ def test_p1_scope_spirits_fully_covered():
 
 
 def test_real_lingchu_coverage_numbers_when_available():
-    """有 output/lingchu.json 时锁真实覆盖率：188 只快照、未建模 0 只、处理器未审计 0 行、本批 6 只全干净。
+    """有 output/lingchu.json 时锁真实覆盖率：190 只快照、未建模 0 只、处理器未审计 0 行、本批 6 只全干净。
 
-    2026-11-15 重导出为 188 只后，仅剩以下 14 只处于「部分」覆盖（含历史排除项 7618 与新进/改文精灵）。
+    2026-11-20 重导出为 190 只后，M1（F1–F10）覆盖 183 只；只剩 M2 的 7 只处于「部分」：
+    6521（M2 分档子句）、7618、7666、7684、7686、7688、7692。
     """
     path = ROOT / "output" / "lingchu.json"
     if not path.exists():
         pytest.skip("没有 output/lingchu.json（数据文件不入库）")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     report = lingchu_status(data, ENTRY_IDS, HANDLER_RACES, GROUP_OF)
-    assert report["count"] == 188
-    assert report["states"] == {"已覆盖": 174, "部分": 14, "未建模": 0}
+    assert report["count"] == 190
+    # 2026-11-23：本轮完成 F1–F21 后，190 只全部「已覆盖」（183 + 7 只部分建模的收尾）
+    assert report["states"] == {"已覆盖": 190, "部分": 0, "未建模": 0}
     assert "handler_unaudited" not in report
+    # 2026-11-23：7 只「部分建模」全部收尾，不再有未建模子句
     remaining = {item["race_id"]: item["clauses"] for item in report["spirits"] if item["clauses"]}
-    assert set(remaining) == {
-        6521, 6561, 6603, 6621, 6641, 6686, 6847,
-        7618, 7666, 7684, 7686, 7688, 7690, 7692,
-    }, remaining
+    assert remaining == {}, remaining
+    # M1 的 F1–F10 精灵必须全部「已覆盖」（含 7698/7700 的通用句式）
+    covered_races = {item["race_id"] for item in report["spirits"] if item["state"] == "已覆盖"}
+    for race in (6515, 6561, 6603, 6621, 6641, 6686, 6761, 6799, 6847, 7006, 7012,
+                 7210, 7237, 7261, 7495, 7690, 7698, 7700):
+        assert race in covered_races, race
     for race in (6567, 6984, 7560, 7632, 7648, 7664):
         item = next(spirit for spirit in report["spirits"] if spirit["race_id"] == race)
         assert item["state"] == "已覆盖"
@@ -243,7 +252,8 @@ def test_real_lingchu_coverage_numbers_when_available():
 def test_zaohua_guiyi_first_and_later_psychic():
     """首次通灵给同神属性精灵[元素共鸣]（消耗 100 点强化之力）；后续通灵 +6 通灵之魂并回血。
 
-    回血口径：原文「恢复自身50%基础生命值上限」按**被治疗者自己**的面板算（与[莲座祝福]/[万血之冠]同口径）。
+    回血口径：20261120 原文「恢复**其**50%基础生命值上限」（旧版写「恢复自身」）按**被治疗者自己**的面板算
+    （与[莲座祝福]/[万血之冠]同口径；「其」= 被治疗者，见 词条:造化归一 note 的原文对照）。
     这里让通灵者（2000）与两名队友（1000）基础生命不同，按施放者算会得到 1100，按被治疗者算才是 600；
     另放一名死亡队友（生命 0），证明「存活」选择器不会把治疗浪费在死亡单位上（本插件不带 revive）。
     """
@@ -271,7 +281,10 @@ def test_zaohua_guiyi_first_and_later_psychic():
 
 
 def test_zaohua_wanxiang_psychic_grants_damage_up_and_heals_two():
-    """通灵时己阵存活精灵获得[伤害提升·50%]（6 个完整回合），最低生命 2 位各回**自己** 50% 基础生命。"""
+    """通灵时己阵存活精灵获得[伤害提升·50%]（6 个完整回合），最低生命 2 位各回**自己** 50% 基础生命。
+
+    20261120 原文：「令己阵生命值最低的随机2位精灵恢复**其**50%基础生命值上限的生命值」（旧版写「恢复自身」）。
+    """
     owner, result = _assemble(0, 11, 0, 7648, MIYA, element="28", panel={"生命": 2000})
     assert result["clauses"] == []
     allies = [_unit(0, fid, slot, element=element, hp=1000)

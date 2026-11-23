@@ -137,7 +137,8 @@ INHERIT_SKIP = frozenset(("精灵:7397:圣盾形态",))
 _LOVE_BASE = 7042
 _LOVE_SKILLS = frozenset((107109, 207109, 107043, 207043))
 # 精灵试用 trial-23：蜜蕊可的「恢复自身X%」按施放者基础生命，坎德尔按被治疗者，两者文字相同。
-HEAL_BY_CASTER = frozenset((7274, 7282))
+# 果宝战神 7690 的「恢复自身X%」同样按施放者基础生命（官方原文写「自身」，非被治疗者）
+HEAL_BY_CASTER = frozenset((7274, 7282, 7690))
 ENTRY_STATUS_NAMES = frozenset(("星月同辉", "星月异彩", "创始合一", "创始开初"))
 # 「拥有N次[X]」里的 N 是状态自身份数（开战即持有）的词条；其余词条的 N 是触发次数
 ENTRY_CHARGE_STATUSES = frozenset(("危机信号",))
@@ -168,7 +169,8 @@ def _apply_caster_base_to_lowest_health_effects(plugin, base_race):
         return plugin
     for trigger in plugin.get("triggers", ()):
         target = trigger.get("target") or ""
-        if not target.startswith(("己阵生命值最低", "己阵存活生命值最低")):
+        if not target.startswith(("己阵生命值最低", "己阵存活生命值最低",
+                                  "己阵存活同纵列生命值最低", "己阵同纵列生命值最低")):
             continue
         for effect in trigger.get("do", ()):
             if effect.get("effect") in ("回血", "加灵盾"):

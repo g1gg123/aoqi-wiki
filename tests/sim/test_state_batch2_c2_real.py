@@ -233,14 +233,17 @@ def test_real_xiangsong_grants_lost_mind_to_enemy_row_edges():
     out = attach_real(unit, 7210, ENTRY_PLUGINS)
     assert out["clauses"] == [] and out["entries"] == []
     assert "词条:幻奏迷心" in _ids(unit)
-    front = make_unit(1, 9, 0, hp=1000000)
-    back = make_unit(1, 10, 6, hp=1000000)
+    row0 = make_unit(1, 9, 0, hp=1000000)
+    row0_far = make_unit(1, 10, 6, hp=1000000)
     middle = make_unit(1, 11, 3, hp=1000000)
-    engine = _engine([unit, front, middle, back])
+    other_row = make_unit(1, 12, 1, hp=1000000)
+    engine = _engine([unit, row0, row0_far, middle, other_row])
     engine.begin()
-    assert engine.statuses.get("1:9", "幻奏迷心").charges == 1
-    assert engine.statuses.get("1:10", "幻奏迷心").charges == 1
-    assert not engine.statuses.has("1:11", "幻奏迷心")
+    # 20261120 新版：敌阵同横排（slot % 3 相同）的**所有**精灵各获得 2 层[幻奏迷心]
+    for uid in ("1:9", "1:10", "1:11"):
+        status = engine.statuses.get(uid, "幻奏迷心")
+        assert status is not None and status.stacks == 2, (uid, status)
+    assert not engine.statuses.has("1:12", "幻奏迷心")
 
 
 def test_real_xiangsong_ultimate_grants_lost_mind():

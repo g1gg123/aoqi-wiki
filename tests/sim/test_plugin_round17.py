@@ -200,7 +200,8 @@ def test_qianghua_multiplier_times_count_equals_split_total(plugin_id, rate, per
     行为锁见 `tests/sim/test_psychic_finish_a.py:123-142`（替换下一次攻击、`count==3`、纵列、
     `split_total==rate`、`multiplier==rate/3`、出手后状态消失）。
     """
-    skill = SPIRITS[plugin_id]["triggers"][0]["do"][0]["params"]["skill"]
+    effect = SPIRITS[plugin_id]["triggers"][0]["do"][0]
+    skill = effect.get("skill") or effect["params"]["skill"]
     assert (skill["split_total"], skill["multiplier"], skill["count"]) == (rate, per_segment, count)
     assert skill["multiplier"] * skill["count"] == skill["split_total"]
     note = _raw("plugins/spirits/%s/%s.json" % ("SS" if plugin_id.startswith("精灵:6515") else "SSS",

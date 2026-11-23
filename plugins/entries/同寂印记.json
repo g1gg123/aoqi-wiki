@@ -1,0 +1,26 @@
+{
+  "id": "词条:同寂印记",
+  "name": "同寂印记",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "同寂印记"
+  },
+  "activate_on_gain": true,
+  "note": "官方无词条说明（entry_warnings 已登记）。【推定】作为[诸道同寂]的灵盾接收方记号：持有者获得 72% 薄伽丘基础生命值上限的灵盾。实际结算实现在 plugins/hero/307342-命书封世诸道同寂.json。",
+  "triggers": [
+    {
+      "when": "开战",
+      "if": {
+        "owner.status": "同寂印记"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "无操作",
+          "note": "记号状态；灵盾由英雄技 307342 的触发器发放"
+        }
+      ]
+    }
+  ]
+}

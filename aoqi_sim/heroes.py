@@ -44,7 +44,12 @@ STATIC_CHECK_SELECTORS = ("自身身前相邻1位精灵",)
 # 「己阵使用神盾、神攻精灵大于等于N位」（音织 6722 英雄技 306722，2026-11-12）：按基础职业求和，
 # 口径与 job_count_gte 相同（只数上阵主精灵 + 契约精灵，属性/职业取开战时的值）
 REQUIRE_KEYS = ("element_count_gte", "element_kinds_gte", "job_count_gte", "base_job_kinds_gte",
-                "job_sum_gte")
+                "job_sum_gte",
+                # 2026-11-23 · 20261120 批次（规格 §3.6 H1/H2）
+                # 「女性精灵 ≥5」（英雄技 307056/307090）
+                "sex_count_gte",
+                # 「神属性种类 ≥3」（英雄技 307342/307616/307690），用 counts["element_kinds"]
+                "element_kinds_any_gte")
 
 # 英雄技开战条件的计数对象（F 系列 S1，2026-10-21；用户对 E12 的回答）：
 #   计入：上阵主精灵 + 契约精灵（战报「契约」与阵型代码「召唤」，见 model.CONTRACT_KINDS）；
@@ -134,9 +139,16 @@ def check_requires(requires, where="hero.requires"):
                 if not (isinstance(weight, int) and not isinstance(weight, bool) and weight >= 1):
                     raise PluginError("%s.job_sum_gte：%s 的权重应为正整数" % (where, job))
             out[key] = {"jobs": dict(value["jobs"]), "n": value["n"]}
-        else:                                   # base_job_kinds_gte
+        elif key == "sex_count_gte":            # {sex: 女/男, n: 正整数}
+            if not (isinstance(value, dict) and set(value) == {"sex", "n"}
+                    and value["sex"] in ("女", "男")
+                    and isinstance(value["n"], int) and not isinstance(value["n"], bool)
+                    and value["n"] >= 1):
+                raise PluginError("%s.sex_count_gte 应为 {sex: 女/男, n: 正整数}" % where)
+            out[key] = {"sex": value["sex"], "n": value["n"]}
+        else:                                   # base_job_kinds_gte / element_kinds_any_gte
             if not (isinstance(value, int) and not isinstance(value, bool) and value >= 1):
-                raise PluginError("%s.base_job_kinds_gte 应为正整数" % where)
+                raise PluginError("%s.%s 应为正整数" % (where, key))
             out[key] = value
     return out
 
@@ -276,7 +288,22 @@ def find_hero_granters(src, units, team, skill_id, job_types=None):
             picked.append(unit)
     picked.sort(key=lambda unit: (unit.get("slot") if isinstance(unit.get("slot"), int) else 9,
                                   str(unit.get("uid", ""))))
-    return picked
+    # 同一本体的「本体 + 皮肤」两个 raceId 的 heroSkillNo 相同（如 7690/7691 都是 307690）：
+    # 它们是同一位精灵的两种外观，只算一位授予者（保留格子编号最小的那个），
+    # 不能按「多授予者」告警或让皮肤再挂一份插件（否则整场效果结算两次）。
+    deduped, seen = [], set()
+    for unit in picked:
+        race = unit.get("race_id")
+        try:
+            base = base_race_of(dictionary, int(race))
+        except (TypeError, ValueError):
+            base = None
+        key = base if base is not None else unit.get("uid")
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(unit)
+    return deduped
 
 
 def counted_units(units, team):
@@ -328,7 +355,9 @@ def evaluate_requires(requires, units, team):
               "element_kinds": len({code for code in elements if code in GOD_ELEMENTS}),
               "jobs": {job: sum(1 for item in jobs if item == job) for job in BASE_JOBS},
               "base_job_kinds": len(base_jobs),
-              "base_jobs": base_jobs}
+              "base_jobs": base_jobs,
+              # 2026-11-23（规格 §3.6 H1）：按性别计数，与 counted_units 同一对象
+              "sex": {sex: sum(1 for unit in counted if unit.get("sex") == sex) for sex in ("女", "男")}}
     reasons = []
     for key in REQUIRE_KEYS:
         if key not in requires:
@@ -349,6 +378,14 @@ def evaluate_requires(requires, units, team):
                                    % ("、".join(element_name(code) or code for code in want["elements"]),
                                       len(kinds), "、".join(element_name(code) or code for code in kinds) or "无",
                                       want["n"]))
+        elif key == "sex_count_gte":
+            got = counts["sex"].get(want["sex"], 0)
+            if got < want["n"]:
+                reasons.append("%s性精灵 %d 位，少于 %d 位" % (want["sex"], got, want["n"]))
+        elif key == "element_kinds_any_gte":
+            if counts["element_kinds"] < want:
+                reasons.append("上阵主精灵与契约精灵只有 %d 种神属性，少于 %d 种"
+                               % (counts["element_kinds"], want))
         elif key == "job_count_gte":
             for job in BASE_JOBS:
                 need = want["jobs"].get(job)

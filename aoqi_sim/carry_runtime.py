@@ -8,9 +8,18 @@ from .status import Status
 
 SOURCE = "龙尊专属技能"
 SUMMON_TEXT = "唤梦之湮，进入战斗时，若自身有[龙尊权能]状态，在己阵最后的空位召唤天觉契约精灵出战"
+# 20261120 起官方把后半句改成「恢复其100%基础生命值上限的生命值」；旧版仍保留，运行时两种原文都认。
 PSYCHIC_TEXT = ("第2、3个大回合开始时，若自身有[龙尊权能]状态，化身为龙形态（同时可视为变身状态），"
                 "解除无法回血效果、[疗愈衰减]，恢复自身100%基础生命值上限的生命值，获得[抢占先机]，"
-                "并令自身的天觉契约精灵恢复自身100%基础生命值上限的生命值")
+                "并令自身的天觉契约精灵恢复其100%基础生命值上限的生命值")
+PSYCHIC_TEXT_OLD = ("第2、3个大回合开始时，若自身有[龙尊权能]状态，化身为龙形态（同时可视为变身状态），"
+                    "解除无法回血效果、[疗愈衰减]，恢复自身100%基础生命值上限的生命值，获得[抢占先机]，"
+                    "并令自身的天觉契约精灵恢复自身100%基础生命值上限的生命值")
+PSYCHIC_TEXTS = (PSYCHIC_TEXT, PSYCHIC_TEXT_OLD)
+
+
+def _psychic_ok(text):
+    return _text(text) in tuple(_text(item) for item in PSYCHIC_TEXTS)
 
 
 def _text(text):
@@ -31,7 +40,7 @@ def almighty_support_reason(meta):
         return "超级英雄效果暂未支持"
     if _text(meta.get("summon")) != SUMMON_TEXT:
         return "召唤效果暂未支持"
-    if _text(meta.get("psychic")) != PSYCHIC_TEXT:
+    if not _psychic_ok(meta.get("psychic")):
         return "龙形态效果暂未支持"
     if not isinstance(meta.get("form"), int) or isinstance(meta.get("form"), bool) or meta["form"] <= 0:
         return "缺少龙形态配置"
@@ -48,7 +57,7 @@ def almighty_item_support(meta):
         return {"available": False, "reason": "缺少龙尊技能配置", "items": []}
     hero = hero_hp_value(meta)
     summon_ok = _text(meta.get("summon")) == SUMMON_TEXT
-    psychic_ok = _text(meta.get("psychic")) == PSYCHIC_TEXT
+    psychic_ok = _psychic_ok(meta.get("psychic"))
     form_ok = (isinstance(meta.get("form"), int) and not isinstance(meta.get("form"), bool)
                and meta["form"] > 0)
     return {"available": True, "reason": None, "items": [
@@ -221,7 +230,7 @@ def begin_round(engine):
         meta = owner.spec.get("almighty") or {}
         if not meta.get("psychic"):
             continue
-        if _text(meta.get("psychic")) != PSYCHIC_TEXT:
+        if not _psychic_ok(meta.get("psychic")):
             _report(engine, owner, "psychic", "龙尊通灵技原文无法解析，龙形态与恢复未执行")
             continue
         if engine.round not in (2, 3) or not engine.statuses.has(owner.uid, "龙尊权能"):

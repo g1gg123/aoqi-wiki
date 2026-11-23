@@ -1,0 +1,33 @@
+{
+  "id": "词条:血月君临",
+  "name": "血月君临",
+  "status": "待验证",
+  "source": {
+    "kind": "官方词条",
+    "name": "血月君临"
+  },
+  "activate_on_gain": true,
+  "note": "受到攻击前，令己阵获得600点[闪避灵力]；每次消耗 1 层。闪避灵力按阵营资源发放（引擎闪避池）。",
+  "triggers": [
+    {
+      "when": "攻击前",
+      "if": {
+        "target.is_owner": true,
+        "owner.status": "血月君临"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "改阵营资源",
+          "resource": "闪避灵力",
+          "value": 600,
+          "side": "己阵"
+        },
+        {
+          "effect": "减层",
+          "name": "血月君临"
+        }
+      ]
+    }
+  ]
+}
