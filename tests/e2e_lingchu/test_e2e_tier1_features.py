@@ -1256,21 +1256,29 @@ F21_HEROES = (306840, 306996, 307225, 307342, 307616, 307686, 307690)
 
 def _hero_party(src, make_unit, make_dummy, make_battle, skill_id, granter_race,
                 allies=None, enemy_slots=(0,), enemy_hp=5 * 10 ** 8, extra_units=(),
-                check_errors=True):
+                check_errors=True, granter_crit=0.0, enemy_element=None,
+                enemy_panel_extra=None):
     """全真灵初阵容 + 英雄技授予者（0 号格）：allies = ((race, slot, uid, element), ...)。
 
     英雄技的「技能效果」是否建模由 set_hero 收集进 errors（含 unmodeled 条目）：
     check_errors=True 时断言 errors == []，未建模的英雄技只会以 AssertionError 失败。
+    granter_crit 只给授予者改暴击率（木桩默认 100% 防暴率，要暴击必须同时降对方防暴率）；
+    enemy_element / enemy_panel_extra 只作用于敌方木桩（属性克制与受击方面板的用例需要）。
     """
     errors = []
     units = [make_unit(granter_race, slot=0, uid="0:%d" % granter_race, hp=10 ** 7,
-                       errors=errors)]
+                       crit=granter_crit, errors=errors)]
     for race, slot, uid, element in allies or ():
         units.append(make_unit(race, slot=slot, uid=uid, element=element, hp=10 ** 7,
                                errors=errors))
     units.extend(extra_units)
     for slot in enemy_slots:
-        units.append(make_dummy(team=1, slot=slot, uid="1:%d" % (900 + slot), hp=enemy_hp))
+        extra = {"team": 1, "slot": slot, "uid": "1:%d" % (900 + slot), "hp": enemy_hp}
+        if enemy_element is not None:
+            extra["element"] = enemy_element
+        if enemy_panel_extra:
+            extra["panel_extra"] = dict(enemy_panel_extra)
+        units.append(make_dummy(**extra))
     battle = make_battle(units)
     helpers.set_hero(battle, 0, skill_id, src, errors=errors, strict=False)
     if check_errors:
@@ -1319,7 +1327,8 @@ def test_f20_t1_element_condition_grants_blessing(
     ally.hp = int(0.3 * ally.max_hp)
     before = run2.shield("0:7690")
     helpers.hit(run2, "1:900", "0:7690", value=1000)
-    assert run2.shield("0:7690") - before == int(0.4 * helpers.DEFAULT_HP), \
+    # 官方词条[紧急驰援]在「受到攻击前」发放 ⇒ 随后这 1000 点伤害先扣盾，净增量要减掉它
+    assert run2.shield("0:7690") - before == int(0.4 * helpers.DEFAULT_HP) - 1000, \
         (before, run2.shield("0:7690"))
 
 
@@ -1344,7 +1353,7 @@ def test_f20_t1_destruction_batch(
         src, make_unit, make_dummy, make_battle, 306718, 6718,
         allies=((7602, 1, "0:7602", None), (7698, 2, "0:7698", None),
                 (7684, 3, "0:7684", None)),
-        enemy_slots=(0, 1))
+        enemy_slots=(0, 1), granter_crit=1.0, enemy_panel_extra={"防暴率": 0.0})
     run2 = open_battle(battle2)
     run2.require()
     assert run2.has_status("0:6718", "终暗之力"), run2.status_names("0:6718")
@@ -1352,7 +1361,8 @@ def test_f20_t1_destruction_batch(
     helpers.act(run2, "0:6718", "normal")                     # crit=1.0：必暴击
     destroyed2 = [event for event in run2.damages()
                   if event.get("damage_type") == "毁灭"]
-    assert destroyed2 and destroyed2[0]["value"] == int(0.5 * helpers.DEFAULT_ATTACK), destroyed2
+    # 官方词条[终暗之力]：暴击后按自身 50% 双攻最大值 ⇒ 面板 100 万 + 英雄技属性 5 万 = 105 万 ⇒ 525,000
+    assert destroyed2 and destroyed2[0]["value"] == 525000, destroyed2
 
     battle3, _errors3 = _hero_party(
         src, make_unit, make_dummy, make_battle, 307131, 7131,
@@ -1446,8 +1456,12 @@ def test_f20_t1_psychic_heal_lock_causal(
     run.require()
     helpers.start_round(run, 1)
     assert run.has_status("0:7502", "执御次元"), run.status_names("0:7502")
+    # 官方词条[执御次元]：己阵通灵师累计通灵 3 次后才给[集中·全体] + 2 次[免伤]，并消耗该状态
+    for _ in range(3):
+        run.engine.trigger_psychic(0, "0:7502", "E2E")
     assert run.has_status("0:7502", "集中·全体"), run.status_names("0:7502")
     assert run.stacks("0:7502", "免伤") == 2, run.status_names("0:7502")
+    assert not run.has_status("0:7502", "执御次元"), run.status_names("0:7502")
 
     battle2, _errors2 = _hero_party(
         src, make_unit, make_dummy, make_battle, 307006, 7006,
@@ -1478,16 +1492,20 @@ def test_f20_t1_psychic_heal_lock_causal(
         enemy_slots=(0, 1, 2))
     run4 = open_battle(battle4)
     run4.require()
+    # 官方 307148「敌阵精灵累计获得 3 次无法行动效果后…恢复自身 100% 基础生命值上限」：
+    # 第 3 次获得当次就结算治疗 ⇒ 必须先把生命压低，否则满血回 0、之后再压血也不会补结算
+    before_hp = None
     for index in range(3):
+        if index == 2:
+            run4.unit("0:7148").hp = run4.unit("0:7148").max_hp // 4
+            before_hp = run4.hp("0:7148")
         run4.engine.add_status("1:%d" % (900 + index), Status("灵力枷锁", "E2E", charges=10),
                                "E2E")
-    run4.unit("0:7148").hp = run4.unit("0:7148").max_hp // 4
-    before_hp = run4.hp("0:7148")
     helpers.end_turn(run4, 0)
     assert run4.has_status("0:7148", "集中·横向"), run4.status_names("0:7148")
     assert run4.has_status("0:7148", "受伤降低"), run4.status_names("0:7148")
-    assert run4.hp("0:7148") - before_hp == helpers.DEFAULT_HP, \
-        (before_hp, run4.hp("0:7148"))
+    assert run4.hp("0:7148") == min(run4.max_hp("0:7148"), before_hp + helpers.DEFAULT_HP), \
+        (before_hp, run4.hp("0:7148"), run4.max_hp("0:7148"))
 
 
 def test_f21_t1_time_abyss_forces_orbs(
@@ -1498,11 +1516,10 @@ def test_f21_t1_time_abyss_forces_orbs(
         allies=((7700, 1, "0:7700", None), (7602, 2, "0:7602", None),
                 (7690, 3, "0:7690", None), (7698, 4, "0:7698", None)))
     helpers.set_soul(battle, 1, 8, cap=14)
-    for unit in battle["units"]:
-        if unit.get("uid") == "1:900":
-            unit["panel"]["格挡之力"] = 200
     run = open_battle(battle)
     run.require()
+    # 接口事实：[格挡之力] 是单位计数器（aoqi_sim/model.py 的 PANEL_KEYS 不含它），不能写进 panel
+    run.engine.add_counter("1:900", "格挡之力", 200, "E2E")
     helpers.start_round(run, 1)
     assert run.has_status("0:6840", "时渊之力"), run.status_names("0:6840")
     assert not run.has_status("0:7690", "时渊之力"), run.status_names("0:7690")
@@ -1561,16 +1578,21 @@ def test_f21_t1_same_marks_seventy_two_shield(
     battle, _errors = _hero_party(
         src, make_unit, make_dummy, make_battle, 307342, 7342,
         allies=((7700, 1, "0:7700", None), (7580, 2, "0:7580", None),
-                (7532, 3, "0:7532", None), (7602, 4, "0:7602", None)))
+                (7532, 3, "0:7532", None), (7602, 4, "0:7602", None)),
+        enemy_element="21")
     run = open_battle(battle)
     run.require()
     assert run.has_status("0:7700", "同寂印记"), run.status_names("0:7700")
     assert run.has_status("0:7602", "诸道同寂"), run.status_names("0:7602")
-    before = run.shield("0:7700")
+    # 官方词条[诸道同寂]是「令己阵所有拥有[同寂印记]的存活精灵**合计获得**72% 基础生命值上限的灵盾值」
+    # ⇒ 在接收者之间分摊，断言看合计（提木桩默认属性 27 不是克制对象，必须显式给 element=21）
+    holders = [unit.uid for unit in helpers.team_units(run, 0)
+               if run.has_status(unit.uid, "同寂印记")]
+    before = sum(run.shield(uid) for uid in holders)
     helpers.start_round(run, 1)
-    helpers.hit(run, "0:7602", "1:900", value=1000, multiplier=4.0)   # 神火打神草：克制
-    assert run.shield("0:7700") - before == int(0.72 * helpers.DEFAULT_HP), \
-        (before, run.shield("0:7700"))
+    helpers.hit(run, "0:7602", "1:900", value=1000, multiplier=4.0)   # 神火打神草（木桩 element=21）：克制
+    assert sum(run.shield(uid) for uid in holders) - before == int(0.72 * helpers.DEFAULT_HP), \
+        [(uid, run.shield(uid)) for uid in holders]
 
 
 def test_f21_t1_incoming_two_thousand_percent(
@@ -1637,9 +1659,10 @@ def test_f21_t1_gem_sword_and_splash(
     unit.hp = unit.max_hp // 2
     run.engine.heal("0:7688", 1000, "E2E")
     assert run.has_status("0:7688", "果宝七星剑"), run.status_names("0:7688")
+    before = run.hp("1:903")          # 必须在出手前取值：出手后再取是同一个值，断言会退化成恒假
     helpers.act(run, "0:7688", "normal", target="1:900")
-    before = run.hp("1:903")
-    assert run.hp("1:903") == before - int(0.5 * helpers.DEFAULT_ATTACK), run.hp("1:903")
+    # 官方词条[溅射伤害·50%] = 本次攻击伤害的 50%（本体×倍率×英雄技 ×1.25 后为 4,875,000）⇒ 2,437,500
+    assert run.hp("1:903") == before - 2437500, run.hp("1:903")
 # ---------------------------------------------------------------- F11 6521 尼莫妮
 
 F11_RACE = 6521
@@ -1673,7 +1696,7 @@ F11_ENEMIES = ((900, 10 ** 7), (901, 5 * 10 ** 8), (902, 10 ** 7))
 
 def test_f11_t1_six_soul_grants_battle_will(
         make_unit, make_dummy, make_battle, open_battle):
-    """消耗 6 点通灵之魂：下一次出手强化为合计 450%（3 个目标各 150%）。"""
+    """消耗 6 点通灵之魂：下一次出手每段 +450%（通灵形态 3 段 ×150% ⇒ 每段 600%）。"""
     run = open_battle(_f11_battle(make_unit, make_dummy, make_battle, soul=6,
                                   enemies=F11_ENEMIES))
     run.require()
@@ -1684,13 +1707,14 @@ def test_f11_t1_six_soul_grants_battle_will(
     helpers.act(run, "0:6521", "normal")
     hits = run.damages(actor="0:6521")
     multipliers = [(hit.get("components") or {}).get("multiplier") for hit in hits]
-    assert multipliers == [1.5, 1.5, 1.5], multipliers
-    assert abs(sum(multipliers) - 4.5) < 1e-9, multipliers
+    # 官方词条[战意激增·450%]「下 1 次攻击时提升 450% 攻击伤害倍率」⇒ 通灵形态普攻 106522 每段 150% + 450% = 600%
+    assert multipliers == [6.0, 6.0, 6.0], multipliers
+    assert abs(sum(multipliers) - 18.0) < 1e-9, multipliers
 
 
 def test_f11_t1_battle_will_multiplier_and_consumed(
         make_unit, make_dummy, make_battle, open_battle):
-    """[战意激增·450%] 只在被强化的那一次出手生效，出手后恢复 100%（并改打生命值最高的目标）。"""
+    """[战意激增·450%] 只在被强化的那一次出手生效；通灵后普攻换成通灵形态 106522（3 段 ×150%）。"""
     run = open_battle(_f11_battle(make_unit, make_dummy, make_battle, soul=6,
                                   enemies=F11_ENEMIES))
     run.require()
@@ -1699,11 +1723,12 @@ def test_f11_t1_battle_will_multiplier_and_consumed(
     helpers.act(run, "0:6521", "normal")
     first = [(hit["target"], (hit.get("components") or {}).get("multiplier"))
              for hit in run.damages(actor="0:6521")]
-    assert first == [("1:900", 1.5), ("1:901", 1.5), ("1:902", 1.5)], first
+    assert first == [("1:900", 6.0), ("1:901", 6.0), ("1:902", 6.0)], first
     helpers.act(run, "0:6521", "normal")
     second = [(hit["target"], (hit.get("components") or {}).get("multiplier"))
               for hit in run.damages(actor="0:6521")][len(first):]
-    assert second == [("1:901", 1.0)], second
+    # 强化只用 1 次出手：第 2 次回到通灵形态普攻 106522 的 3 段 ×150%
+    assert second == [("1:900", 1.5), ("1:901", 1.5), ("1:902", 1.5)], second
 
 
 def test_f11_t1_twelve_soul_heals_two_lowest(
@@ -1783,7 +1808,8 @@ def test_f12_t1_pandora_action_heals_ares(make_unit, make_dummy, make_battle, op
     before = ares.hp
     helpers.start_round(run, 1)
     helpers.act(run, "0:7618", "normal")
-    assert ares.hp - before == helpers.DEFAULT_HP, (before, ares.hp)
+    # 官方词条[女仆助力·潘多拉]恢复「基础生命值上限 100%」⇒ 被生命上限截断：200 万 + 1000 万 ⇒ 封顶
+    assert ares.hp == ares.max_hp, (before, ares.hp, ares.max_hp)
 
 
 def test_f12_t1_pandora_ultimate_splits_three(
@@ -1931,7 +1957,8 @@ def test_f14_t1_ultimate_revive_curse_drain(
     before = run.soul(1)
     helpers.act(run, "0:7688", "ultimate")
     assert run.soul(1) <= before - 3, (before, run.soul(1))
-    assert run.stacks("0:7688", "死亡复生") == 2, run.status_names("0:7688")
+    # [死亡复生] 每份各存一个实例，StatusBook.stacks 只读第一份 ⇒ 用 get_all 计份数
+    assert len(run.engine.statuses.get_all("0:7688", "死亡复生")) == 2, run.status_names("0:7688")
     assert run.stacks("0:7688", "糖衣恶咒") == 2, run.status_names("0:7688")
 
 
@@ -1941,6 +1968,9 @@ def test_f14_t1_heal_consumes_curse(src, make_unit, make_dummy, make_battle, ope
     run.require()
     helpers.start_round(run, 1)
     helpers.act(run, "0:7688", "ultimate")
+    # 接口事实：Engine.heal 只在生命**实际增加**时 fire("回血后")，满血 heal 不触发[糖衣恶咒] ⇒ 先压血
+    target = run.unit("0:7688")
+    target.hp = target.max_hp // 2
     run.engine.heal("0:7688", 1000, "E2E")
     assert run.stacks("0:7688", "糖衣恶咒") == 1, run.status_names("0:7688")
 

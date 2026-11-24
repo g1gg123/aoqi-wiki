@@ -817,7 +817,7 @@ def test_f10_t2_recover_qi_wording_global(src):
 # ---------------------------------------------------------------- F11 边界
 
 def test_f11_t2_five_soul_not_enough(make_unit, make_dummy, make_battle, open_battle):
-    """消耗 5 点（差 1 点）不出强化：那一击仍是单目标 100%。"""
+    """消耗 5 点（差 1 点）不出强化：那一击是通灵形态普攻 106522 的 3 段 ×150%。"""
     run = open_battle(_f11_battle(make_unit, make_dummy, make_battle, soul=5,
                                   enemies=F11_ENEMIES))
     run.require()
@@ -826,7 +826,8 @@ def test_f11_t2_five_soul_not_enough(make_unit, make_dummy, make_battle, open_ba
     helpers.act(run, "0:6521", "normal")
     hits = run.damages(actor="0:6521")
     got = [(hit["target"], (hit.get("components") or {}).get("multiplier")) for hit in hits]
-    assert got == [("1:901", 1.0)], hits
+    # 5 点不够 6 点档 ⇒ 不发[强化出手]；但通灵形态普攻 106522 本身就是 3 段 ×150%
+    assert got == [("1:900", 1.5), ("1:901", 1.5), ("1:902", 1.5)], hits
 
 
 def test_f11_t2_eleven_soul_no_heal(make_unit, make_dummy, make_battle, open_battle):
@@ -882,7 +883,9 @@ def test_f11_t2_no_targets_does_not_consume(
     helpers.act(run, "0:6521", "normal")
     hits = run.damages(actor="0:6521")
     got = [(hit["target"], (hit.get("components") or {}).get("multiplier")) for hit in hits]
-    assert got == [("1:900", 4.5)], hits
+    # 官方原文「攻击生命值最高的目标**前**获得[战意激增·450%]」⇒ 空挥不消耗；
+    # 下一次出手只剩 1 个敌人（1 个纵列位）⇒ 106522 的 150% + 强化 450% = 单段 900%
+    assert got == [("1:900", 9.0)], hits
 
 
 def test_f11_t2_soul_floors_at_zero(make_unit, make_dummy, make_battle, open_battle):
@@ -908,6 +911,8 @@ def test_f12_t2_lethal_hit_no_reserve(make_unit, make_dummy, make_battle, open_b
     run = open_battle(_f12_party(make_unit, make_dummy, make_battle))
     run.require()
     ares = run.unit("0:7616")
+    # 官方 927616「拥有 2 次[死亡复生·100%]」⇒ 先摘掉复生份数，才测得到「被击杀不给储备」
+    run.engine.statuses.remove("0:7616", "死亡复生")
     helpers.kill(run, "0:7616", "1:903")
     assert not run.alive("0:7616"), run.status_names("0:7616")
     assert run.stacks("0:7618", "连携储备") == 0, run.status_names("0:7618")
@@ -981,20 +986,24 @@ def test_f13_t2_three_charge_cap(make_unit, make_dummy, make_battle, open_battle
     unit = run.unit("0:7684")
     for index, race in enumerate((7692, 7688, 7690)):
         unit.hp = 1
+        # 7688 自带 1 次[死亡复生]：先摘掉复生份数，否则这一击只是复活、不会产生「己阵精灵死亡后」
+        run.engine.statuses.remove("0:%d" % race, "死亡复生")
         helpers.kill(run, "0:%d" % race, "1:900")
-        assert unit.hp == unit.max_hp, (race, unit.hp)
+        # 官方词条[正义天平]：恢复自身 100% **基础**生命值上限（上限被天命 +200% 放大到 3000 万）
+        assert unit.hp == min(unit.max_hp, 1 + helpers.DEFAULT_HP), (race, unit.hp)
         assert run.stacks("0:7684", "正义天平") == 3 - (index + 1), run.status_names("0:7684")
         assert run.counter("0:7684", "格挡之力") == 800 * (index + 1), \
             run.counter("0:7684", "格挡之力")
         assert run.soul(1) == 14 - 4 * (index + 1), run.soul(1)
     unit.hp = 1
-    run.engine.statuses.remove("0:7684", "集中·全体", "E2E") if False else None
-    helpers.kill(run, "0:7700", "1:900")
+    helpers.kill(run, "0:7700", "1:900")          # 第 4 位友方死亡：配额已用完，不再结算
     assert run.stacks("0:7684", "正义天平") == 0, run.status_names("0:7684")
     assert unit.hp == 1, unit.hp
     assert run.counter("0:7684", "格挡之力") == 2400, run.counter("0:7684", "格挡之力")
     assert run.soul(1) == 2, run.soul(1)
-    assert not run.has_status("0:7684", "集中·全体"), run.status_names("0:7684")
+    # 原文[集中·全体]持续「3 个敌阵完整回合」⇒ 这里只断言「已发的仍在」（本场与[竞技专精]同名状态
+    # 合并后 left=8，到期口径交由专门的时长用例覆盖，不用「没走任何回合就断言消失」）
+    assert run.has_status("0:7684", "集中·全体"), run.status_names("0:7684")
 
 
 def test_f13_t2_dead_justice_no_taunt(make_unit, make_dummy, make_battle, open_battle):
@@ -1069,10 +1078,11 @@ def test_f14_t2_fourth_ult_still_drains(make_unit, make_dummy, make_battle, open
     helpers.start_round(run, 1)
     for _ in range(3):
         helpers.act(run, "0:7688", "ultimate")
-    assert run.stacks("0:7688", "死亡复生") == 4, run.status_names("0:7688")
+    # [死亡复生] 每份各存一个实例，StatusBook.stacks 只读第一份 ⇒ 用 get_all 计份数
+    assert len(run.engine.statuses.get_all("0:7688", "死亡复生")) == 4, run.status_names("0:7688")
     assert run.soul(1) == 5, run.soul(1)
     helpers.act(run, "0:7688", "ultimate")
-    assert run.stacks("0:7688", "死亡复生") == 4, run.status_names("0:7688")
+    assert len(run.engine.statuses.get_all("0:7688", "死亡复生")) == 4, run.status_names("0:7688")
     assert run.soul(1) == 2, run.soul(1)
 
 
@@ -1306,10 +1316,13 @@ def test_f17_t2_xiunuo_wide_strike_three(make_unit, make_dummy, make_battle, ope
 
 def test_f17_t2_gate_weakened_when_owner_dead(
         make_unit, make_dummy, make_battle, open_battle):
-    """7700 阵亡后[光影轮回之门]只按 100% 结算：目标被毁灭 100 万（不是 300 万）。"""
+    """7700 阵亡后[光影轮回之门]只按 100% 支结算：一次毁灭（存活时是 100% + 追加 200% 两支）。"""
     main = make_unit(7700, slot=0, uid="0:7700", vigour=100)
+    # 官方 7700 天命「攻击后，有 30% 概率令目标获得 1 次[光影轮回之门]」：30% 只是「获得标记」的概率，
+    # 与本用例要验的「持有者阵亡后按 100% 结算」无关 ⇒ 固定一个能命中的种子（seed=2；实测 0/1/3..7 不命中）
     run = open_battle(make_battle([main,
-                                   make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)]))
+                                   make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)],
+                                  seed=2))
     run.require()
     helpers.start_round(run, 1)
     helpers.act(run, "0:7700", "normal")
@@ -1321,7 +1334,10 @@ def test_f17_t2_gate_weakened_when_owner_dead(
     destroy_hits = [event for event in run.damages(target="1:900")
                     if event.get("damage_type") == "毁灭"]
     assert len(destroy_hits) == 1, destroy_hits
-    assert destroy_hits[0]["value"] == helpers.DEFAULT_ATTACK, destroy_hits[0]["value"]
+    # 官方词条原文「否则修诺令自身受到修诺 100% 双攻最大值的毁灭伤害」⇒ 来源阵亡仍按它的双攻结算；
+    # 引擎口径 destroy_rate = 倍率 × 双攻最大值 + [全伤提升]（7700 天命自带[全伤提升·2000]）
+    # ⇒ 1,000,000 + 1,000,000 × 100% × 2000 = 1,200,000（实测；破击率为 0，破击加伤为 0）
+    assert destroy_hits[0]["value"] == 1200000, destroy_hits[0]["value"]
 
 
 def test_f17_t2_two_procs_per_round(make_unit, make_dummy, make_battle, open_battle):
@@ -1734,6 +1750,13 @@ def test_f21_t2_immune_accumulator_cap_two(
         src, make_unit, make_dummy, make_battle, 306996, 6996,
         allies=((7529, 1, "0:7529", None), (7516, 2, "0:7516", None),
                 (7700, 3, "0:7700", None)))
+    # 官方 306996 是「己阵**极限战斗力最高**的 1 位神攻精灵」：7529/7700 都是神攻（job 32），
+    # 图鉴战力 7700=31200 > 7529=28900 ⇒ 必须显式覆写战力，接收者才是 7529
+    for unit in battle["units"]:
+        if unit.get("uid") == "0:7529":
+            unit["power_max"] = 9000
+        elif unit.get("uid") == "0:7700":
+            unit["power_max"] = 1000
     run = open_battle(battle)
     run.require()
     helpers.hit(run, "1:900", "0:6996", value=1000)          # 先消耗开战自带的[免疫]

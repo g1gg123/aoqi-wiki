@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 from aoqi_sim import inputs
+from aoqi_sim.status import Status
 
 from tests.e2e_lingchu import helpers
 
@@ -128,9 +129,14 @@ def _hero_granter(src, skill_id, exclude=()):
     return None
 
 
-def _element_setup(make_unit, make_dummy, elements, enemy_count=5):
-    """团队（4 个指定属性单位 + 1 个中性单位）与 5 个敌方木桩。"""
-    team = [make_unit(FILLER, slot=0, uid="0:c00", element="27", hp=10 ** 7)]
+def _element_setup(make_unit, make_dummy, elements, enemy_count=5, granter=None):
+    """团队（4 个指定属性单位 + 1 个中性/授予者单位）与 5 个敌方木桩。"""
+    if granter is None:
+        team = [make_unit(FILLER, slot=0, uid="0:c00", element="27", hp=10 ** 7)]
+    else:
+        # 赋能技（506861 元皇 / 507096 奈非利塔）的 params.caster 由 inputs 按**本体 raceId**
+        # 在队伍里找授予者填；授予者不在场时开战直接 InputError「缺少参数 caster」⇒ 授予者占 0 号格
+        team = [make_unit(granter, slot=0, uid="0:%d" % granter, element="27", hp=10 ** 7)]
     for index, element in enumerate(elements[:4]):
         team.append(_filler(make_unit, 1 + index, "0:e%02d" % index, element=element))
     return team, _enemies(make_dummy, count=enemy_count)
@@ -315,8 +321,11 @@ def test_t4_s05_new_spirits_20261120_5v5(
 
     # F17：7700 超杀的[广域打击] / [无视格挡]（按第 1 纵列判定）
     helpers.act(started, "0:7700", "ultimate")
-    assert started.has_status("0:7700", "广域打击") or started.has_status("0:7700", "无视格挡"), \
-        started.status_names("0:7700")
+    # 官方 207700：[无视格挡]/[广域打击·1] 都「持续 1 次（完整）出手」⇒ act 返回时已到期；
+    # 按状态**事件**断言（与 tier1 的 test_f17_t1_xiunuo_column_switch 同形），不断言存活状态
+    granted = [event.get("name") for event in started.events("状态")
+               if event.get("unit") == "0:7700"]
+    assert "广域打击" in granted or "无视格挡" in granted, granted
 
 
 # ---------------------------------------------------------------- 场景 6
@@ -430,7 +439,8 @@ def test_t4_s08_element_and_enable_all_stars(
     problems = []
     for skill_id, elements, target_uid, statuses, element_after in cases:
         try:
-            team, enemies = _element_setup(make_unit, make_dummy, elements)
+            granter = {ENABLE_YUANHUANG: 6861, ENABLE_NAIFEI: 7096}.get(skill_id)
+            team, enemies = _element_setup(make_unit, make_dummy, elements, granter=granter)
             battle = make_battle(team + enemies, max_rounds=MAX_ROUNDS)
             errors = []
             helpers.attach_element_skill(src, battle, skill_id, target_uid=target_uid,
@@ -463,12 +473,14 @@ def test_t4_s09_complex_hero_skills_cross_5v5(
                    HERO_SWORD)
     # 每个英雄技一场 5v5：授予者 + 4 位按条件配好的单位；敌方为受控木桩
     plans = {
-        HERO_ORBS: (("25", "28", "23", "27"), (22, 22, 22, 24), "时渊之力"),
+        # 官方 306840「己阵使用神攻精灵≥3 位**且基础职业≥3 种**」⇒ 职业必须凑满 3 种
+        HERO_ORBS: (("25", "28", "23", "27"), (22, 22, 23, 24), "时渊之力"),
         HERO_IMMUNE: (("26", "26", "27", "27"), (32, 32, 32, 32), "战意激增"),
         HERO_STARS: (("28", "28", "28", "28"), (21, 21, 21, 31), "群星闪避"),
         HERO_SAME: (("27", "27", "27", "25"), (22, 22, 22, 24), "同寂印记"),
         HERO_INCOMING: (("21", "23", "27", "27"), (22, 22, 23, 24), "伤害提升"),
-        HERO_MIRROR: (("28", "28", "27", "27"), (22, 22, 23, 24), "免疫"),
+        # 官方 307686 只产出「敌阵相同站位[灵力枷锁]」或「降低敌阵 4 点通灵之魂」，没有[免疫]
+        HERO_MIRROR: (("28", "28", "27", "27"), (22, 22, 23, 24), "灵力枷锁"),
         HERO_SWORD: (("28", "25", "23", "27"), (22, 22, 23, 24), "果宝七星剑"),
     }
     problems = []
@@ -494,16 +506,30 @@ def test_t4_s09_complex_hero_skills_cross_5v5(
             run.require()
             _assert_5v5(run)
             helpers.start_round(run, 1)
-            if status_name in ("伤害提升", "战意激增"):
-                # 需要先吃满累计伤害（2000% / 600%）才会触发
+            if status_name == "伤害提升":
+                # 307616：己阵累计受到 2000% 倍率伤害
                 for _ in range(4):
                     helpers.hit(run, "1:900", "0:7100", value=10 ** 6, multiplier=5.0)
-            elif status_name in ("果宝七星剑", "免疫"):
-                # 需要先恢复生命（累计 3 次）
+            elif status_name == "战意激增":
+                # 306996 只统计**被[免疫]吃掉**的攻击倍率（2026-11-24 M4/M5「免疫触发后」口径，
+                # plugins/hero/306996-流光一刹.json）：未被免疫吃掉的命中不再累计
+                for _ in range(4):
+                    _engine(run.engine.add_status, "0:7100",
+                            Status("免疫", "E2E", charges=1), "E2E")
+                    helpers.hit(run, "1:900", "0:7100", value=10 ** 6, multiplier=5.0)
+            elif status_name in ("果宝七星剑", "灵力枷锁"):
+                # 307690 / 307686 都以「己阵精灵恢复生命」计数（3 次）：满血 heal 不触发「回血后」⇒ 先压血
                 for _ in range(3):
+                    holder = run.unit("0:7100")
+                    holder.hp = max(1, holder.max_hp - 1000)
                     _engine(run.engine.heal, "0:7100", 1000, "E2E")
-            holds = [uid for uid in _team_uids(run, 0) if run.has_status(uid, status_name)]
-            assert holds, (status_name, [run.status_names(uid) for uid in _team_uids(run, 0)])
+            if status_name == "灵力枷锁":
+                # 官方 307686 的产出是「敌阵相同站位[灵力枷锁]」或「降低敌阵 4 点通灵之魂」
+                mirrored = [uid for uid in _team_uids(run, 1) if run.has_status(uid, "灵力枷锁")]
+                assert mirrored or run.soul(1) <= 4, (mirrored, run.soul(1))
+            else:
+                holds = [uid for uid in _team_uids(run, 0) if run.has_status(uid, status_name)]
+                assert holds, (status_name, [run.status_names(uid) for uid in _team_uids(run, 0)])
 
             finished = play(battle)
             _assert_finished(finished, rounds=MAX_ROUNDS)

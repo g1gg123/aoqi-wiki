@@ -48,7 +48,10 @@ IMPLEMENTED = {
     "百分比伤害": {"multiplier": "number"},
     "毁灭伤害": {"value?": "number", "rate?": "number", "rate_of_hit?": "number", "value_of_hit?": "bool",
               "value_from_hit?": "hit_multiplier_pct", "split_total?": "bool", "of?": "destroy_of",
-              "min_rate_of_hit?": "number", "actor_race?": "race_list", "by_race?": "race_list"},
+              "min_rate_of_hit?": "number", "actor_race?": "race_list", "by_race?": "race_list",
+              # allow_dead_source：opt-in，只给「来源阵亡也必须结算」的写法用（[光影轮回之门] 的 100% 支）。
+              # 毁灭伤害只需要来源的面板双攻，不需要它存活；默认仍只认存活来源，避免全局放宽。
+              "allow_dead_source?": "bool"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
               "upgrade?": "upgrade", "shared?": "count", "slot_boost?": "slot_boost",
@@ -204,12 +207,20 @@ def _is_ref(v):
     return isinstance(v, str) and v.startswith("$")
 
 
-def _unit_of_race(engine, race_ids, team):
-    """按本体 raceId 找伤害来源：优先对方阵营（「敌阵灵初X」），其次任意阵营的存活单位。"""
+def _unit_of_race(engine, race_ids, team, allow_dead=False):
+    """按本体 raceId 找伤害来源：优先对方阵营（「敌阵灵初X」），其次任意阵营的存活单位。
+
+    allow_dead=True 是 **opt-in**（只有积木写了 allow_dead_source 才传）：没有存活候选时允许退到
+    已阵亡的同一本体单位。毁灭伤害只需要来源的面板双攻，不需要它存活——[光影轮回之门] 的 100% 支
+    要在修诺阵亡时仍按它的双攻结算（官方原文：「否则修诺令自身受到修诺 100% 双攻最大值的毁灭伤害」）。
+    """
     from .plugins import _race_ids
     wanted = set(race_ids)
-    candidates = [unit for unit in sorted(engine.units.values(), key=lambda u: (u.slot, u.uid))
-                  if _race_ids(unit) & wanted and unit.alive]
+    ordered = [unit for unit in sorted(engine.units.values(), key=lambda u: (u.slot, u.uid))
+               if _race_ids(unit) & wanted]
+    candidates = [unit for unit in ordered if unit.alive]
+    if not candidates and allow_dead:
+        candidates = ordered
     return next((unit for unit in candidates if unit.team != team), None) or (
         candidates[0] if candidates else None)
 
@@ -1495,7 +1506,9 @@ def apply_effect(engine, effect, targets, ctx, source):
         race_ids = effect.get("by_race") or effect.get("actor_race")
         if race_ids:
             # 「受到敌阵灵初噩礼丝120%双攻最大值的毁灭伤害」：伤害来源按指定本体的存活单位确定
-            actor = _unit_of_race(engine, race_ids, ctx["team"])
+            # （写 allow_dead_source 才允许退到已阵亡的同一本体单位，见 _unit_of_race）
+            actor = _unit_of_race(engine, race_ids, ctx["team"],
+                                  allow_dead=bool(effect.get("allow_dead_source")))
             if actor is None:
                 engine.unsupported("找不到本体 %s 的存活单位，无法结算毁灭伤害"
                                    % "、".join(str(r) for r in race_ids), source)

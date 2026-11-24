@@ -285,11 +285,16 @@ def test_t3_f2_f11_6521_psychic_12_soul_recover_qi_and_boost_450(
     # 12 点档：生命值最低的 2 位恢复 30% 基础生命
     healed = [unit.hp for unit in units]
     assert healed[0] > before[0] and healed[1] > before[1], (before, healed)
-    # 6 点档：同一份消耗也要发[战意激增·450%]
-    status = run.status("0:6521", "战意激增")
-    assert status is not None, run.status_names("0:6521")
-    value = (status.params or {}).get("value")
-    assert value is not None and abs(float(value) - 4.5) < 1e-9, (value, status.to_dict())
+    # 6 点档：官方原文是「攻击生命值最高的目标**前**获得[战意激增·450%]」⇒ 通灵刚结束这一刻还没有，
+    # 出手时才发放并生效（本场只有 1 个纵列位 ⇒ 106522 的 450% + 强化 450% 落在同一目标 = 单段 900%）
+    assert run.status("0:6521", "战意激增") is None, run.status_names("0:6521")
+    assert run.has_status("0:6521", "强化出手"), run.status_names("0:6521")
+    helpers.act(run, "0:6521", "normal")
+    granted = [event.get("name") for event in run.events("状态")]
+    assert "战意激增" in granted, granted
+    multipliers = [(hit.get("components") or {}).get("multiplier")
+                   for hit in run.damages(actor="0:6521")]
+    assert multipliers == [9.0], multipliers
 
 
 # ---------------------------------------------------------------- 5) F2 × F8
@@ -327,6 +332,8 @@ def test_t3_f2_f8_6561_contract_with_6799_recover_qi(
         helpers.start_round(run, number)
         snapshot = (main.hp, contract.hp)
         helpers.act(run, "0:6561", "normal")
+        # 官方 926561「每 4 个**己阵完整回合**结束后」计的是完整回合，不是出手（只 act 不推进计数）
+        helpers.end_turn(run, 0)
         healed.append((main.hp, contract.hp) != snapshot)
     assert any(healed), healed
 
@@ -447,7 +454,9 @@ def _fixed_damage_run(make_unit, make_battle, open_battle, consume_first):
     run.require()
     _engine(run.engine.add_counter, "1:7684", "格挡之力", 100000, "E2E")
     helpers.start_round(run, 1)
-    helpers.act(run, "0:6621", "normal")          # 己阵完整回合结束 → 满血时获得[固伤提升·1250]
+    helpers.act(run, "0:6621", "normal")
+    # 官方 926621「**前 6 个己阵完整回合结束后**…若自身满血，则额外获得[固伤提升·1250]」⇒ 要推进完整回合
+    helpers.end_turn(run, 0)
     if consume_first:
         helpers.act(run, "0:6621", "normal")      # 把[固伤提升]消耗在一次普攻上
     seen = len(run.damages(actor="0:6621", target="1:7684"))
@@ -491,6 +500,7 @@ def test_t3_f7_f17_6621_vs_7698_shield_and_heal_prevention(
 
     helpers.start_round(run, 1)
     helpers.act(run, "0:6621", "normal")
+    helpers.end_turn(run, 0)                      # 己阵完整回合结束 → 满血时获得[固伤提升·1250]
     helpers.act(run, "0:6621", "ultimate")
     hits = run.damages(actor="0:6621", target="1:7698")
     assert hits, run.types()
@@ -511,6 +521,8 @@ def test_t3_f7_f17_6621_vs_7698_shield_and_heal_prevention(
     assert run.has_status("1:7698", "集中·全体"), run.status_names("1:7698")
 
     # F7：满血时的[固伤提升·1250] 按百分数倍率加算（格挡之前的核心伤害已单独结算）
+    # 上面那次超杀已把它用掉 ⇒ 断言前再走一次完整回合重发（状态每回合结束按满血重发）
+    helpers.end_turn(run, 0)
     assert run.has_status("0:6621", "固伤提升"), run.status_names("0:6621")
     assert components.get("fixed_up") == \
         round((components.get("multiplier") or 0) * 100) * 1250, components
@@ -585,8 +597,10 @@ def test_t3_f9_f21_7690_ult_heal_triggers_307690_hero_splash_sword(
     for index, element in enumerate(("25", "23", "27")):
         units.append(_filler(make_unit, 1 + index, "0:72%02d" % index, element=element))
     units.append(make_unit(granter, slot=4, uid="0:%d" % granter, magic=True))
-    enemies = [make_dummy(team=1, slot=index, uid="1:%d" % (900 + index), hp=5 * 10 ** 8)
-               for index in range(2)]
+    # 官方词条[溅射伤害·50%]的「目标身后 1 位」= 同横排（slot % 3）纵深 +1 = slot + 3（aoqi_sim/plugins.py）
+    # ⇒ 第二只木桩必须落在 slot 3，否则 1:900 身后为空、没有受害者，[溅射伤害] 永不出现
+    enemies = [make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8),
+               make_dummy(team=1, slot=3, uid="1:901", hp=5 * 10 ** 8)]
     battle = make_battle(units + enemies)
     errors = []
     helpers.set_hero(battle, 0, HERO_SWORD, src, errors=errors)
@@ -697,7 +711,18 @@ def test_t3_f11_f14_6521_heal_triggers_7688_sugar_curse_soul_drain(
 
     assert low.hp > before, (before, low.hp)
     assert run.soul(0) < soul_before, (soul_before, run.soul(0))
-    assert run.stacks("1:7688", "糖衣恶咒") < curses_before, run.status_names("1:7688")
+    # 官方词条[糖衣恶咒]「**己阵精灵**恢复生命后，降低**敌阵** 3 点通灵之魂」——「己阵」相对持有者阵营
+    # （7688 在队 1）⇒ 队 0 回血不消耗它
+    assert run.stacks("1:7688", "糖衣恶咒") == curses_before, run.status_names("1:7688")
+    # 队 1 自己回血才消耗 1 份，并扣队 0 3 点通灵之魂
+    wounded = run.unit("1:7688")
+    wounded.hp = wounded.max_hp // 2
+    # 上一步通灵已把队 0 的魂清空 ⇒ 先补回去，才看得到[糖衣恶咒]扣的 3 点
+    run.engine.resources[0]["通灵之魂"] = {"value": 14, "max": 14}
+    soul_now = run.soul(0)
+    _engine(run.engine.heal, "1:7688", 1000, "E2E")
+    assert run.stacks("1:7688", "糖衣恶咒") == curses_before - 1, run.status_names("1:7688")
+    assert run.soul(0) == soul_now - 3, (soul_now, run.soul(0))
 
 
 # ---------------------------------------------------------------- 17) F12 × F16
@@ -784,7 +809,9 @@ def test_t3_f13_f15_7684_ally_death_taunt_and_7692_star_wish_kill(
     justice = make_unit(R7684, slot=0, uid="0:7684", vigour=100, hp=10 ** 7)
     victim = make_unit(FILLER, slot=1, uid="0:7101", hp=10 ** 8)
     nuoya = make_unit(R7692, slot=4, uid="1:7692", team=1, vigour=100)
-    battle = make_battle([justice, victim, nuoya])
+    # 官方 927684「进入战斗时，**若自身拥有[竞技专精]状态**，则获得 3 次[正义天平]」，
+    # 而[竞技模式]只在竞技场/排位赛/玩家 pk 里给[竞技专精] ⇒ 场景必须开 pvp（与 _f13_party 同口径）
+    battle = make_battle([justice, victim, nuoya], pvp=True)
     run = open_battle(battle)
     run.require()
 
@@ -887,7 +914,11 @@ def test_t3_f16_f21_7686_clones_and_307686_hero_heal_3_mirror_lock(
     assert len(clones) == 1, [unit.uid for unit in clones]
 
     helpers.start_round(run, 1)
+    healed_unit = run.unit("0:7686")
     for _ in range(3):
+        # 官方 307686 按「己阵精灵每累计恢复 3 次生命值」计数，而 Engine.heal 只在生命**实际增加**时
+        # fire("回血后")（满血回 0 不触发）⇒ 每次先压血，才累计得到 3 次「恢复生命」
+        healed_unit.hp = max(1, healed_unit.max_hp - 1000)
         _engine(run.engine.heal, "0:7686", 1000, "E2E")
     # F21：气势最高的梵天（7686 在 0 号格）令敌阵 0 号格[灵力枷锁]，无同站位则降 4 点魂
     locked = [uid for uid in _team_uids(run, 1) if run.has_status(uid, "灵力枷锁")]
@@ -914,8 +945,11 @@ def test_t3_f17_f18_7698_taunt_absorbs_6568_for_trial_of_strength(
     helpers.hit(run, "0:7698", "1:6568", value=10 ** 6, multiplier=10.0)
     helpers.start_round(run, 1)
     helpers.act(run, "1:6568", "normal")
+    # 官方词条[力量试炼]「**2 个敌阵完整回合结束后**」——6568 在队 1 ⇒ 它的「敌阵」是队 0
+    helpers.end_turn(run, 0)
     helpers.start_round(run, 2)
     helpers.act(run, "1:6568", "normal")
+    helpers.end_turn(run, 0)
     assert run.has_status("1:6568", "力量之王"), run.status_names("1:6568")
     assert run.has_status("1:6568", "连携"), run.status_names("1:6568")
 
@@ -974,9 +1008,11 @@ def test_t3_f19_f21_507516_immune_feeds_306996_600pct_accumulator(
     granter = _hero_granter(src, HERO_IMMUNE)
     assert granter is not None, "官方图鉴没有 306996 的授予者"
     units = [make_unit(granter, slot=0, uid="0:%d" % granter, magic=True, hp=10 ** 7)]
+    # 官方 306996 的接收者是「己阵极限战斗力最高的 1 位**神攻**精灵」⇒ 队伍里必须有神攻（job 32），
+    # 否则 pick_by_rule 返回空、整条英雄技什么也不做
     for index in range(4):                                  # 神灵（26）4 位满足英雄技条件
         units.append(_filler(make_unit, 1 + index, "0:71%02d" % index, element="26",
-                             magic=True))
+                             magic=True, job=32 if index == 0 else None))
     battle = make_battle(units + [make_dummy(team=1, slot=0, uid="1:900", hp=10 ** 9)])
     errors = []
     helpers.set_hero(battle, 0, HERO_IMMUNE, src, errors=errors)
