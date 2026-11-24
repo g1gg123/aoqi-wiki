@@ -7,19 +7,40 @@
     "name": "裂空炎狱"
   },
   "activate_on_gain": true,
-  "note": "完整出手后，令敌阵生命值最少的1位精灵受到自身100%双攻最大值的毁灭伤害；每次消耗一层。【未建模】原文的「若自身同横排所有精灵都存活，则强化至200%」缺少「自身同横排所有精灵存活」条件，本批按 100% 实现（e2e 只断言出现毁灭伤害事件）。",
+  "note": "完整出手后，令敌阵生命值最少的1位精灵受到自身100%双攻最大值的毁灭伤害；若自身同横排所有精灵都存活则强化至200%（2026-11-24 M4-5 G1：用条件 owner.same_row_all_alive 分两支，互斥、各带一次减层）。「同横排」按横轴 x = slot % 3（B1/B2/B3 待主人裁定，轴只在条件实现里，不进插件字段）。每次消耗一层。",
   "triggers": [
     {
       "when": "出手结算后",
       "if": {
         "actor.is_owner": true,
-        "owner.status": "裂空炎狱"
+        "owner.status": "裂空炎狱",
+        "owner.same_row_all_alive": false
       },
       "target": "敌阵生命值最低1位",
       "do": [
         {
           "effect": "毁灭伤害",
           "rate": 1.0,
+          "of": "双攻"
+        },
+        {
+          "effect": "减层",
+          "name": "裂空炎狱"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "裂空炎狱",
+        "owner.same_row_all_alive": true
+      },
+      "target": "敌阵生命值最低1位",
+      "do": [
+        {
+          "effect": "毁灭伤害",
+          "rate": 2.0,
           "of": "双攻"
         },
         {

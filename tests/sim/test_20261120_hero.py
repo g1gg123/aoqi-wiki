@@ -302,6 +302,9 @@ def test_307602_four_ultimates_grant_solar_flame_once():
     counting = [trigger for trigger in plugin["triggers"]
                 if effects_of(trigger, "改计数")]
     assert len(counting) == 1 and counting[0]["if"]["skill.kind"] == "ultimate"
+    # 原文「己阵累计4位**不同精灵**释放超杀」（2026-11-24 M4-5 G3）：计数按行动者去重，
+    # 同一只连放 4 次不算（行为锁见 test_m4m5_hero.py）。
+    assert only_effect(counting[0], "改计数")["unique_actor"] is True
     assert only_effect(counting[0], "改计数")["name"] == "己阵超杀次数"
     grant = next(trigger for trigger in plugin["triggers"] if effects_of(trigger, "加状态"))
     assert grant["if"]["owner.counter_gte"] == {"name": "己阵超杀次数", "value": 4}
@@ -319,6 +322,10 @@ def test_306840_time_abyss_three_charges_each_round():
     assert grant["target"] == "己阵神攻"
     status = only_effect(grant, "加状态")
     assert status["name"] == "时渊之力" and status["charges"] == 3
+    # 原文「持续3次出手，**全阵共享触发次数**」（2026-11-24 M4-5 G2）：3 次额度是阵营级共享池，
+    # 不是每位持有者各 3 层。shared_unit=出手 表示池只由「消耗状态」积木扣，受击类时机不扣。
+    assert status["shared"] == 3, status
+    assert status["shared_unit"] == "出手", status
 
 
 def test_306996_immune_accumulator_two_per_round():
@@ -327,6 +334,9 @@ def test_306996_immune_accumulator_two_per_round():
                   if effects_of(trigger, "改计数")
                   and "value_from_hit" in effects_of(trigger, "改计数")[0]]
     assert len(accumulate) == 1, plugin["triggers"]
+    # 原文「每合计令600%攻击伤害**触发免疫**」（2026-11-24 M4-5 G4）：累计只发生在被[免疫]吃掉之后；
+    # 旧写法挂在「受击后」，未被免疫的 600% 命中也会累计（行为锁见 test_m4m5_hero.py）。
+    assert accumulate[0]["when"] == "免疫触发后", accumulate[0]
     counter = only_effect(accumulate[0], "改计数")
     assert counter["value_from_hit"] == "multiplier_pct"
     grant = next(trigger for trigger in plugin["triggers"] if effects_of(trigger, "加状态"))
@@ -452,6 +462,33 @@ def test_entry_jinji_aid_uses_le_30_percent_and_40_percent_base():
     assert trigger["when"] == "攻击前" and trigger["filter"] == {"hp_rate_lte": 0.3}
     assert only_effect(trigger, "加灵盾")["base_hp_rate"] == 0.4
     assert trigger["limit"] == {"per_battle": 1}
+
+
+def test_entry_rift_flame_200pct_when_row_alive():
+    """[裂空炎狱] 原文「（若自身同横排所有精灵都存活，则强化至200%）」→ 两支互斥、各带一次减层。
+
+    2026-11-24 M4-5 G1：旧实现只有 rate 1.0 一支（note 自述【未建模】）；行为锁（同排全存活 →
+    2,100,000、同排队友阵亡 → 1,050,000）见 tests/sim/test_m4m5_hero.py。
+    """
+    path = os.path.join(ENTRY_DIR, "裂空炎狱.json")
+    with open(path, encoding="utf-8-sig") as stream:
+        raw = json.load(stream)
+    plugin = load_plugin(raw, path)
+    trigger_ids = [trigger["if"]["owner.same_row_all_alive"] for trigger in plugin["triggers"]]
+    assert trigger_ids == [False, True], plugin["triggers"]
+    for trigger in plugin["triggers"]:
+        assert trigger["when"] == "出手结算后"
+        assert trigger["if"]["actor.is_owner"] is True
+        assert trigger["if"]["owner.status"] == "裂空炎狱"
+    plain, boosted = plugin["triggers"]
+    assert only_effect(plain, "毁灭伤害")["rate"] == 1.0
+    assert only_effect(plain, "毁灭伤害")["of"] == "双攻"
+    assert only_effect(boosted, "毁灭伤害")["rate"] == 2.0
+    assert only_effect(boosted, "毁灭伤害")["of"] == "双攻"
+    for trigger in plugin["triggers"]:
+        assert only_effect(trigger, "减层")["name"] == "裂空炎狱"
+    # 旧 note 里的【未建模】必须已经撤掉（避免文档与实现打架）
+    assert "【未建模】" not in raw.get("note", "")
 
 
 def test_entry_time_abyss_consumes_one_charge_and_drains():

@@ -54,7 +54,10 @@ IMPLEMENTED = {
               "upgrade?": "upgrade", "shared?": "count", "slot_boost?": "slot_boost",
               "panel_param?": "panel_param", "record_source?": "bool", "gain_counter?": "str",
               "params_if?": "params_if", "permanent?": "bool", "source_race?": "race_list",
-              "params_from_count?": "params_from_count", "stack_duration?": "bool"},
+              "params_from_count?": "params_from_count", "stack_duration?": "bool",
+              # shared_unit：全阵共享池的扣次单位（缺省按状态自身 duration，旧行为）。写「出手」表示
+              # 只由「消耗状态」积木扣次（2026-11-24 M4-5 G2：英雄技 306840 的全阵共享触发次数）。
+              "shared_unit?": "str"},
     "移除状态": {"name": "str", "prefix?": "bool", "charges?": "count", "value?": "number",
                "from_owner?": "bool"},
     "按顺序移除状态": {"options": "status_options"},
@@ -91,7 +94,10 @@ IMPLEMENTED = {
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool",
              "value_from_hit?": "hit_value", "panel_value?": "panel_param",
-             "value_from_shield_loss?": "bool"},
+             "value_from_shield_loss?": "bool",
+             # unique_actor：只对「不同行动者」各计一次（同一 (阵营, 计数名, 行动者) 只加一次）。
+             # 2026-11-24 M4-5 G3：英雄技 307602「己阵累计4位不同精灵释放超杀」。
+             "unique_actor?": "bool"},
     "累计伤害触发": {"counter": "str", "threshold": "count", "max_triggers": "count",
                     "effects": "effects", "reset_excess?": "bool", "damage?": "damage_note"},
     "分配状态": {"name": "str", "count": "count", "charges?": "count", "duration?": "duration",
@@ -520,6 +526,17 @@ def validate_effect(d, where, declared=()):
         if duration is not None and (_is_ref(duration) or not isinstance(duration, dict)
                                      or duration.get("unit") not in ("受击", "受到攻击")):
             raise PluginError("%s：全阵共享状态只支持受击、受到攻击或不写持续时间" % where)
+    if name == "加状态" and "shared_unit" in d:
+        # 共享池的扣次单位（2026-11-24 M4-5 G2）：只允许受击/受到攻击/出手三种；「出手」表示
+        # 只由「消耗状态」积木扣（时渊之力），受击类时机不扣。
+        if "shared" not in d:
+            raise PluginError("%s：加状态的 shared_unit 只能与 shared 一起使用" % where)
+        if d["shared_unit"] not in ("受击", "受到攻击", "出手"):
+            raise PluginError("%s：加状态的 shared_unit 只支持 受击、受到攻击、出手" % where)
+        duration = d.get("duration")
+        if duration is not None and (_is_ref(duration) or not isinstance(duration, dict)
+                                     or duration.get("unit") != d["shared_unit"]):
+            raise PluginError("%s：加状态的 shared_unit 必须与 duration.unit 一致（或不写持续时间）" % where)
     if name in ("加灵盾", "回血") and "base" in d:
         if d["base"] not in ("owner", "actor"):
             raise PluginError("%s：积木 %s 的 base 只支持 owner 或 actor" % (where, name))
@@ -1536,7 +1553,8 @@ def apply_effect(engine, effect, targets, ctx, source):
             else:
                 engine.strike(owner.uid, uid, effect["multiplier"], source)
     elif name == "加状态":
-        shared_key = (engine.new_shared_status_pool(source, effect["name"], effect["shared"])
+        shared_key = (engine.new_shared_status_pool(source, effect["name"], effect["shared"],
+                                                   unit=effect.get("shared_unit"))
                       if "shared" in effect else None)
         params_from_count = effect.get("params_from_count")
         count_value = None
@@ -1791,7 +1809,24 @@ def apply_effect(engine, effect, targets, ctx, source):
         for uid in targets:
             engine.grant_extra_turn(engine.units[uid].team, uid, effect["when"], source)
     elif name == "改计数":
+        # unique_actor：「累计N位不同精灵」按行动者去重（同一阵营、同一计数名里同一位行动者只计一次）。
+        # 2026-11-24 M4-5 G3：英雄技 307602「己阵累计4位不同精灵释放超杀后」——旧写法按次数累计，
+        # 同一只精灵连放 4 次超杀也会触发，与原文的「4位不同精灵」不符。
+        unique_actor = bool(effect.get("unique_actor"))
+        actor = ctx.get("actor") if unique_actor else None
+        if unique_actor and actor is None:
+            engine.unsupported("「不同精灵」计数缺少行动者，无法计入", source)
+            return
+        actors = None
+        if unique_actor:
+            actors = engine.counter_actors.setdefault((ctx.get("team"), effect["name"]), set())
+            if effect.get("set"):
+                actors.clear()           # 计数被重置成指定值时，已计入的行动者名单一并清空
         for uid in targets:
+            if actors is not None:
+                if actor.uid in actors:
+                    continue             # 同一位行动者只计一次
+                actors.add(actor.uid)
             delta = effect["value"]
             panel_value = effect.get("panel_value")
             if panel_value is not None:

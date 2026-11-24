@@ -316,6 +316,10 @@ CONDITIONS = CONDITIONS + ("team.psychic_count_gt_enemy",)
 CONDITIONS = CONDITIONS + ("event.effective_target_count_gte",)
 # C5「己阵某横排指定神属性数量 ≥ N」（元素技 507688/507549）：{element: 属性编号, n: 正整数[, axis]}
 CONDITIONS = CONDITIONS + ("team.row_element_count_gte",)
+# 2026-11-24 · M4-5 G1：英雄技 306553 [裂空炎狱]「若**自身同横排所有精灵都存活**，则强化至200%」。
+# 语义：持有者自身存活，且己阵同横轴（x = slot % 3，B1/B2/B3 待主人裁定前一律如此）没有阵亡单位。
+# 与 enemy.same_row_all_dead（敌阵同横排全灭）互为镜像；轴不进插件字段，裁定后只改这里。
+CONDITIONS = CONDITIONS + ("owner.same_row_all_alive",)
 MORPH_STATUS = "变身"                              # 「变身为某单位」的状态名（见 Engine.begin_morph）
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 # 伴生单位（克隆、异灵、天觉契约）不是玩家布置的单位：涉及「己阵单位」口径的条件（如
@@ -783,7 +787,7 @@ def _check_trigger(t, where, declared=()):
                 and value["value"] >= 0):
             raise PluginError("%s：条件 owner.status_charges_lte 应为 {name: 状态名, value: 非负整数}" % where)
         if key in ("actor.pending_action", "target.pending_action", "owner.same_row_dead", "owner.same_column_dead",
-                   "owner.row_speed_gt_enemy") \
+                   "owner.row_speed_gt_enemy", "owner.same_row_all_alive") \
                 and not isinstance(value, bool):
             raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
         if key == "enemy.same_row_status" and not (isinstance(value, str) and value):
@@ -1122,6 +1126,18 @@ def matches(cond, ctx, report_unsupported=None):
                     or dead_target.slot % 3 != owner.slot % 3 or dead_target.alive
                     or any(unit.team != owner.team and unit.alive
                            and unit.slot % 3 == owner.slot % 3 for unit in units.values())):
+                return False
+            continue
+        if key == "owner.same_row_all_alive":
+            # 「若自身同横排所有精灵都存活」（英雄技 306553 [裂空炎狱] 的 200% 强化分支）：
+            # 己阵同横轴（slot % 3）里没有阵亡单位，且持有者自己存活。镜像 enemy.same_row_all_dead。
+            owner, units = ctx.get("owner"), ctx.get("units") or {}
+            if owner is None:
+                return False
+            all_alive = owner.alive and not any(
+                unit.team == owner.team and unit.slot % 3 == owner.slot % 3 and not unit.alive
+                for unit in units.values())
+            if all_alive != want:
                 return False
             continue
         if key == "enemy.no_action_count_gte":

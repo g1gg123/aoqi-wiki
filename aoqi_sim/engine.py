@@ -314,6 +314,10 @@ class Engine(object):
                     register_scene(api, sid)
                 self.handler_bindings.append(api)
         self.counters = defaultdict(int)
+        # 「不同精灵」计数器（积木 改计数 的 unique_actor）：(阵营, 计数名) → 已计入的行动者 uid 集合。
+        # 2026-11-24 M4-5 G3：英雄技 307602「己阵累计**4位不同精灵**释放超杀」需要按行动者去重，
+        # 旧写法按次数累计，同一只连放 4 次也会触发。名单只在同名计数被 set 重置时清空。
+        self.counter_actors = {}
         self.round = 0
         self.turn = 0
         self.queue = TurnQueue()
@@ -870,12 +874,18 @@ class Engine(object):
             cost = max(400, math.floor(value * 0.5))
             self.change_resource(side, "闪避灵力", -cost, "完整回合开始前")
 
-    def new_shared_status_pool(self, source, name, count):
-        """为一次「加状态」积木执行建立独立共享次数池。"""
+    def new_shared_status_pool(self, source, name, count, unit=None):
+        """为一次「加状态」积木执行建立独立共享次数池。
+
+        unit：扣次单位（「加状态」的 shared_unit 字段）。None = 旧行为（按状态自身的 duration 在
+        「受击」/「受到攻击」时机扣）；写「出手」时该池只由「消耗状态」积木扣（见 consume_status），
+        受击类时机一律不扣 —— 2026-11-24 M4-5 G2：英雄技 306840「持续3次出手，全阵共享触发次数」
+        若按受击扣次，神攻精灵挨一次打就会平白消耗全阵的出手额度。
+        """
         self.shared_status_sequence += 1
         key = (source, self.shared_status_sequence)
         self.shared_status_pools[key] = {"source": source, "name": name, "remaining": count,
-                                         "holders": set()}
+                                         "holders": set(), "unit": unit}
         return key
 
     def add_shared_status_holder(self, key, uid):
@@ -925,6 +935,9 @@ class Engine(object):
             if pool is None:
                 self.statuses.remove_shared(uid, key)
                 consumed.append({"source": key[0], "index": key[1], "remaining": 0})
+                continue
+            if pool.get("unit") is not None and pool["unit"] != unit:
+                # 该池声明了别的扣次单位（时渊之力=出手）：受击/受到攻击时机不扣（2026-11-24 M4-5 G2）
                 continue
             pool["remaining"] -= 1
             consumed.append({"source": key[0], "index": key[1], "remaining": pool["remaining"]})
@@ -3677,6 +3690,23 @@ class Engine(object):
                 for effect in trigger["do"]:
                     apply_effect(self, effect, targets, ctx, "词条:" + name)
 
+    def _consume_shared_pool(self, uid, name, key, source, n=1):
+        """按「全阵共享触发次数」的池扣次（「消耗状态」积木的共享分支）。
+
+        2026-11-24 M4-5 G2：英雄技 306840 [时渊之力]「持续3次出手，全阵共享触发次数」——
+        额度属于整个阵营，任一位持有者出手消耗 1 次；池归零时把该池发放的所有持有者的状态一起移除
+        （全阵的[时渊之力]同时消失，见 _remove_shared_pool）。池已被移除（持有者全部阵亡等）时
+        只清掉这一份状态，不凭空造额度。
+        """
+        pool = self.shared_status_pools.get(key)
+        if pool is None:
+            if self.statuses.remove_shared(uid, key):
+                self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
+            return
+        pool["remaining"] -= n
+        if pool["remaining"] <= 0:
+            self._remove_shared_pool(key)
+
     def consume_status(self, uid, name, source, n=1):
         """消耗 1 次（n 份）状态；没有「可触发次数」的状态按「整份消耗一次」处理。
 
@@ -3690,6 +3720,15 @@ class Engine(object):
         **待裁定**：一次攻击多段/多目标时 `[瞬杀]` 是否只加成首击（无样本）。
         调用点全清单见模块级 CONSUMED_STATUS_NAMES；n > 1 时不猜语义，保持原样（静默不消耗）。
         """
+        status = self.statuses.get(uid, name)
+        if status is not None and status.shared_key is not None:
+            pool = self.shared_status_pools.get(status.shared_key)
+            if pool is not None and pool.get("unit") is not None:
+                # 全阵共享触发次数（池显式声明了扣次单位，本轮只有[时渊之力]）：扣池、不扣每位持有者的
+                # charges。未声明扣次单位的旧共享池（[莲座祝福]、[闪避率提升]等）保持原口径不变。
+                # 2026-11-24 M4-5 G2。
+                self._consume_shared_pool(uid, name, status.shared_key, source, n)
+                return
         if self.statuses.consume(uid, name, n):
             self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
             return
