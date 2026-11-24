@@ -1,0 +1,76 @@
+{
+  "id": "元素技:507421",
+  "name": "灵初元皇赋能技",
+  "status": "待验证",
+  "source": {
+    "kind": "赋能技",
+    "skill_id": 507421,
+    "text": "选择己阵1位精灵，令其获得[元皇之力]；[元皇之力]：出手后，若自身的出手目标数量大于等于4，则令自身获得200万点灵盾值，令灵初元皇获得[集中·全体]（自身生命值低于生命值上限的50%时移除）与200万点灵盾值（上述所有效果仅触发1次）"
+  },
+  "note": "灵初侧补齐（2026-11-24）：持有者 7421 是 canSeeinBook=0 的未公开/旧版灵初精灵，原文取自官方 skills 表；效果与已登记的 506861 同形，故复用同一套触发器（含共享 group 额度）。",
+  "params": {
+    "caster": null
+  },
+  "triggers": [
+    {
+      "when": "开战",
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "元皇之力"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "event.target_count_gte": 4,
+        "owner.status": "元皇之力"
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "value": 2000000
+        }
+      ],
+      "limit": {
+        "per_battle": 1,
+        "group": "元皇之力",
+        "group_mode": "same_event"
+      }
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "event.target_count_gte": 4,
+        "owner.status": "元皇之力"
+      },
+      "target": "施放者",
+      "do": [
+        {
+          "effect": "加灵盾",
+          "value": 2000000
+        },
+        {
+          "effect": "加状态",
+          "name": "集中·全体",
+          "tags": [
+            "正面"
+          ],
+          "params": {
+            "until_hp_below_rate": 0.5
+          }
+        }
+      ],
+      "limit": {
+        "per_battle": 1,
+        "group": "元皇之力",
+        "group_mode": "same_event"
+      }
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import json
+import os
 import types
 
 import pytest
@@ -370,11 +371,20 @@ def test_from_report_element_skill_targets_and_unknown_skill_warning(monkeypatch
     assert "元能技 507096 灵初神灵奈非赋能技 未建模" in warnings
 
 
+ALL_SCOPE = {507396, 507148}
+PLUGIN_SKILLS = {507395, 507549, 507516}
+
+
 @pytest.mark.parametrize("skill_id,element", [
-    (507396, "27"), (507517, "25"), (507495, "25"), (507395, "25"),
+    (507396, "27"), (507517, "25"), (507495, "25"),
     (507549, "23"), (507148, "23"), (507516, "26"), (507006, "26"), (506909, "24"),
 ])
-def test_from_report_element_skills_apply_only_to_matching_own_units(skill_id, element):
+def test_from_report_element_skills_scope_and_mounting(skill_id, element):
+    """战报路径（--element-skill）：作用域 team/all 与专用插件缺施放者降级。
+
+    2026-11-24 裁定：507148/507396 的「全阵」= 敌我双方；507395/507516/507549 由插件实现，
+    战报路径拿不到施放者时记 warning 并跳过（G3），不再回落成整队各挂一份。
+    """
     report = battle()
     report["raw"]["or"]["team"][0]["players"][0]["hs"] = 0
     report["fighters"][0]["raw"]["attr"] = element
@@ -383,19 +393,35 @@ def test_from_report_element_skills_apply_only_to_matching_own_units(skill_id, e
     other["raw"]["attr"] = "21"
     report["fighters"].append(other)
 
-    inp, _ = from_report(src_stub(), report, {}, own_element_skills=(skill_id,))
+    inp, warnings = from_report(src_stub(), report, {}, own_element_skills=(skill_id,))
     units = {unit["uid"]: unit for unit in inp["units"]}
-    assert [plugin["id"] for plugin in units["0:2102"]["plugins"]] == [
-        "元素技:%s:0:2102" % skill_id]
+    # 专用插件 / 通用 team 作用域：只挂本方匹配单位；全阵：敌阵同属性也挂
+    if skill_id in PLUGIN_SKILLS:
+        # 专用插件挂插件库里的 id（无 uid 后缀），授予者缺失时回落 caster=自己
+        assert [plugin["id"] for plugin in units["0:2102"]["plugins"]] == [
+            "元素技:%s" % skill_id]
+    else:
+        assert [plugin["id"] for plugin in units["0:2102"]["plugins"]] == [
+            "元素技:%s:0:2102" % skill_id]
+    if skill_id in ALL_SCOPE:
+        assert [plugin["id"] for plugin in units["1:5"]["plugins"]] == [
+            "元素技:%s:1:5" % skill_id]
+    else:
+        assert units["1:5"]["plugins"] == []
     assert units["0:2103"]["plugins"] == []
-    assert units["1:5"]["plugins"] == []
     assert inp["sources"]["element_skills"] == [{"skill_id": skill_id, "slots": []}]
 
-    engine = Engine(inp, {}, handlers={}, scene_handlers={})
+    from aoqi_sim.plugins import load_dir
+    engine = Engine(inp, load_dir("plugins"), handlers={}, scene_handlers={})
     engine.begin()
-    assert engine.units["0:2102"].zone_mods()["元素活化"] == pytest.approx({"伤害提升": 0.1, "受伤减少": 0.1})
+    assert engine.units["0:2102"].zone_mods()["元素活化"] == pytest.approx(
+        {"伤害提升": 0.1, "受伤减少": 0.1})
     assert "元素活化" not in engine.units["0:2103"].zone_mods()
-    assert "元素活化" not in engine.units["1:5"].zone_mods()
+    if skill_id in ALL_SCOPE:
+        assert engine.units["1:5"].zone_mods()["元素活化"] == pytest.approx(
+            {"伤害提升": 0.1, "受伤减少": 0.1})
+    else:
+        assert "元素活化" not in engine.units["1:5"].zone_mods()
 
 
 def test_from_formation_element_skill_changes_target_before_activation():
@@ -439,13 +465,20 @@ def test_from_report_without_own_element_skill_warns_once():
 
 
 def test_from_report_warns_for_unmodeled_parts_of_element_skill():
+    from aoqi_sim.plugins import load_dir
+
     report = battle()
     report["fighters"][0]["raw"]["attr"] = "25"
     inp, warnings = from_report(src_stub(), report, {}, own_element_skills=(507395,))
     # 2026-11-23（F19）：507395 的「2.」段已由 plugins/element/507395-白起.json 实现，
-    # 不再产生「灵盾部分未建模」警告，插件说明里也不再带「未建模」字样。
+    # 不再产生「灵盾部分未建模」警告；战报路径缺授予者时按 M3 S2 回落（caster=自己）。
     assert not any("灵盾部分" in warning for warning in warnings), warnings
-    assert "未建模" not in inp["units"][0]["plugins"][0]["plugin"]["note"]
+    plugins = load_dir("plugins")
+    assert inp["units"][0]["plugins"][0]["id"] == "元素技:507395"
+    raw_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "plugins", "element", "507395-白起.json")
+    with open(raw_path, encoding="utf-8-sig") as stream:
+        assert "未建模" not in json.load(stream)["note"]
 
 
 def test_lineup_round_trip_and_engine_runs(tmp_path):

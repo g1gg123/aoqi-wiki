@@ -25,10 +25,12 @@ from . import forms as forms_mod
 from .handlers import load_scene_handlers
 from .heroes import GRANTER_CONTRACT_KINDS
 from .initial import BASE_VIGOUR, companion_hp_rate, initial_state
-from .inputs import (ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT, _add_hero_skill_effects, _apply_formation_code,
-                     _apply_self_element, _assemble, _dictionary_element, _element_skill_plugin,
-                     _infer_active_psychics, _number, _panel_keys, _parse_transform_segments,
-                     _progression_codes, _record_hero_skill, _scene, apply_unit_plugins, from_formation,
+from .inputs import (ELEMENT_EMPOWERMENT_SKILLS, ELEMENT_SKILLS, SELF_ELEMENT_CONFLICT,
+                     _add_hero_skill_effects, _apply_formation_code,
+                     _apply_self_element, _assemble, _dictionary_element,
+                     _infer_active_psychics, _mount_element_plugins, _number, _panel_keys,
+                     _parse_transform_segments, _progression_codes, _record_hero_skill, _scene,
+                     apply_unit_plugins, from_formation,
                      hero_entry, normalize_active_psychic, skill_entry)
 from .inputs import attach_carry, carried_units
 from .jobs import hero_grantor, pet_jobs, summoner_rank
@@ -166,6 +168,7 @@ def lineup_from_opponent(src, opponent):
     if psychic is not None:
         sc["p"] = {"i": psychic}
     element = None
+    element_casts = []
     self_element = None
     self_elements = []
     tsd = str(cf.get("tsd") or "")
@@ -212,6 +215,11 @@ def lineup_from_opponent(src, opponent):
                 continue
             target = by_id.get(picks[0]["key"]) if picks and picks[0]["key"] is not None else None
             element = (skill_id, target["uid"] if target else None)
+            # 第二遍（元素技插件 / 赋能技）推迟到 pvp_input 的 from_formation 统一入口：
+            # 那里敌我双方第一遍都已完成、base_race_id 也已装配，跨队「全阵」才看得到对方单位。
+            element_casts.append({"skill_id": skill_id, "team": 1,
+                                  "target_uid": target["uid"] if target else None,
+                                  "caster_uid": None})
             # 第一遍改属性：元素技段在这里就把目标变成所选属性（幻元技段已经在上面改过自己）。
             # [元素活化] 等插件由 pvp_input 在**装配后**按最终属性挂（两遍顺序与阵型代码一致）。
             skill = ELEMENT_SKILLS.get(skill_id)
@@ -239,6 +247,7 @@ def lineup_from_opponent(src, opponent):
     addpi = cf.get("addpi")
     extra = {"affix": addpi if type(addpi) is int and 0 <= addpi <= 9 else 0,
              "hero_skill": hero, "psychic_skill": psychic, "element_skill": element,
+             "element_casts": element_casts,
              # 对手幻元技摘要，供 PVP 敌方卡片显示「昆吾 幻元：神草」
              "self_element": self_element,
              "self_elements": self_elements}
@@ -1625,9 +1634,12 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
     if errors:
         raise LineupError("布阵不合法", errors)
     codes = {}
+    formation_results = []
     for team, s in ((0, left), (1, right)):
         codes[str(team)] = _code_of(s)
-        _apply_formation_code(src, codes[str(team)], s["formation"], units, warnings, scene=scene, team=team)
+        formation_results.append(_apply_formation_code(
+            src, codes[str(team)], s["formation"], units, warnings, scene=scene, team=team,
+            defer_plugins=True))
     for u in units:
         book = (skill_books or {}).get(u["uid"])
         if book:
@@ -1637,6 +1649,11 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
             u["skill_book"] = {k: v for k, v in book.items() if int(k) not in catalog}
     entry_ids = {k for k in plugins if k.startswith(ENTRY_PREFIXES)}
     assembled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
+    # 第二遍：双方第一遍都已完成（含对方变色），统一挂元素技 / 赋能技插件（跨队「全阵」在这里生效）。
+    trial_element_casts = []
+    for result in formation_results:
+        trial_element_casts.extend(result["element_casts"])
+    _mount_element_plugins(src, units, trial_element_casts, warnings)
     # 英雄技「技能效果」（第 3 批 H1）：按阵营分别传入，双方都走通用入口
     hero_sources, hero_unmodeled = {}, {}
     for team, s in ((0, left), (1, right)):
@@ -1936,13 +1953,13 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     if enemy_errors:
         raise LineupError("右阵星灵配置不合法", enemy_errors)
     entry_ids = {k for k in plugins if k.startswith(ENTRY_PREFIXES)}
-    # 对手元能技：改属性在 `lineup_from_opponent` 里按 tsd 段完成（元素技 + 幻元技），
-    # 这里只按**最终属性**挂[元素活化]等插件，两遍顺序与阵型代码一致（先全部改属性，再生效）。
+    # 对手元能技：改属性在 `lineup_from_opponent` 里按 tsd 段完成（元素技 + 幻元技）；
+    # 第二遍挂载连同我方一起交给 from_formation 的统一入口（跨队「全阵」才看得到对方单位）。
     enemy_assembled = _assemble(src, enemy, entry_ids, handler_races, progressions, plugins)
     enemy_power_max = dict(getattr(enemy_assembled, "power_max", {}))
     skill_id = (extra["element_skill"] or (None, None))[0]
     skill = ELEMENT_SKILLS.get(skill_id) if skill_id is not None else None
-    if skill_id is not None and skill is None:
+    if skill_id is not None and skill is None and skill_id not in ELEMENT_EMPOWERMENT_SKILLS:
         # 未建模的类型 0 元素技：属性已在 `lineup_from_opponent` 里按官方配置改过，这里只补警告文字
         # （不重复改属性、也不挂插件）；找不到官方属性的照旧写「未建模」（规格 A3）。
         if element_skill_attribute(src, skill_id) is not None:
@@ -1951,10 +1968,6 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
             warning = "对手元能技 %s 未建模" % skill_id
         if warning not in warnings:
             warnings.append(warning)
-    if skill is not None:
-        for unit in enemy:
-            if str(unit.get("element")) == skill["element"]:
-                unit["plugins"].append(_element_skill_plugin(skill_id, unit["uid"], skill))
     left = spec if spec is not None else {"affix": 0, "scene_plugins_off": [], "scene_plugins_add": []}
     right = {"affix": extra["affix"], "scene_plugins_off": [], "scene_plugins_add": []}
     scene, scene_warnings = _scene_for(scene_name, presets, left, right, plugins)
@@ -1979,7 +1992,8 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     try:
         inp, w = from_formation(src, code, roster, enemy_lineup, instance_choice, scene=scene,
                                 entry_ids=entry_ids, handler_races=handler_races, plugins=plugins,
-                                extras=roster_extras, panel_info=panel_info)
+                                extras=roster_extras, panel_info=panel_info,
+                                element_casts=extra.get("element_casts") or ())
     except (ValueError, FormationCodeError) as e:
         raise LineupError("我方阵型代码或背包无法使用：%s" % e)
     warnings += w

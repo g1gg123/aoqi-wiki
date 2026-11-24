@@ -649,7 +649,7 @@ def _arena_adjust_plugins(src, units, scene, warnings, battle=None):
 
 
 ELEMENT_SKILLS = {
-    507396: {"element": "27", "target": "全阵神无极", "name": "灵初元素极转换技",
+    507396: {"element": "27", "target": "全阵神无极", "scope": "all", "name": "灵初元素极转换技",
               "text": "1.将1位精灵的属性变为神无极；\n2.令全阵神无极精灵获得[元素活化]，并获得[至元御寰]（持续3个大回合）",
               "extra_statuses": (("元素活化", None, None),
                                  ("至元御寰", {"unit": "大回合", "left": 3}, None))},
@@ -661,7 +661,7 @@ ELEMENT_SKILLS = {
                "text": "1.将1位精灵的属性变为神光；\n2.进入战斗时，令己阵所有神光精灵获得自身25%基础生命值上限的灵盾值与[元素活化]"},
     507549: {"element": "23", "target": "己阵神火", "name": "灵初路西法元素技",
                "text": "1.将1位精灵的属性变为神火；\n2.进入战斗时，令己阵所有神火精灵获得[元素活化]；若己阵一横排使用的神火精灵数量大于等于2位，则令敌阵同横排首位精灵获得[受伤提升·80%]（目标可消耗176点[抵抗之力]令该效果无效）"},
-    507148: {"element": "23", "target": "全阵神火", "name": "灵初王者龙炎转化技",
+    507148: {"element": "23", "target": "全阵神火", "scope": "all", "name": "灵初王者龙炎转化技",
                "text": "1.将一只精灵的属性变为神火；\n2.令全阵神火精灵获得元素活化：伤害提升10%，受伤减少10%"},
     507516: {"element": "26", "target": "己阵神灵", "name": "灵初乾坤元素技",
                "text": "1.将1位精灵的属性变为神灵；\n2.进入战斗时，令己阵所有神灵精灵获得[免疫]（持续1次受击）与[元素活化]"},
@@ -669,7 +669,7 @@ ELEMENT_SKILLS = {
                "text": "1.将1位精灵的属性变为神灵；\n2.令己阵所有神灵精灵获得元素活化：伤害提升10%，受伤减少10%"},
     506909: {"element": "24", "target": "己阵神暗", "name": "灵初王者修尔转换技",
                "text": "1.将1位精灵的属性变为神暗；\n2.令己阵所有神暗精灵获得元素活化：伤害提升10%，受伤减少10%"},
-    505972: {"element": "21", "target": "全阵神草", "name": "神运王者阿瑞斯元素技",
+    505972: {"element": "21", "target": "全阵神草", "scope": "all", "name": "神运王者阿瑞斯元素技",
                "text": "1.将一只精灵的属性变为神草；\n2.令全阵神草精灵获得元素活化：伤害提升10%，受伤减少10%"},
     507616: {"element": "21", "target": "己阵神草", "name": "灵初王者阿瑞斯元素技",
               "text": "1.将1位精灵的属性变为神草；\n2.进入战斗时，令己阵所有神草精灵获得[元素活化]"},
@@ -680,6 +680,10 @@ ELEMENT_SKILLS = {
                        "（目标可消耗165点[抵抗之力]令该效果无效）"},
     507692: {"element": "28", "target": "己阵神幻", "name": "灵初诺雅元素技",
                "text": "1.将1位精灵的属性变为神幻；\n2.进入战斗时，令己阵所有神幻精灵获得[元素活化]与[幻月绽星]"},
+    # 2026-11-24（灵初侧补齐）：507788 的持有者 7788 未进 output/lingchu.json（canSeeinBook=0），
+    # 但官方 skills 表原文完整，按通用神光元素技登记（与 507495/507517 同形）。
+    507788: {"element": "25", "target": "己阵神光", "name": "灵初启元素技",
+                "text": "1.将1位精灵的属性变为神光；\n2.进入战斗时，令己阵所有神光精灵获得[元素活化]"},
 }
 
 # 2026-11-23 · 20261120 批次（F19）：「2.」段由插件实现的元素技技能号。
@@ -688,7 +692,11 @@ ELEMENT_SKILLS = {
 ELEMENT_PLUGIN_SKILLS = frozenset((507688, 507692, 507395, 507516, 507549))
 ELEMENT_EMPOWERMENT_SKILLS = frozenset((506917, 507011, 506919, 506861, 506699, 506694, 506496,
                                        # 2026-11-23（F19）：507096 奈非利塔「选择己阵1位精灵，令其获得[意驭虚形]」
-                                       507096))
+                                       507096,
+                                       # 2026-11-24（灵初侧补齐）：以下 6 条的持有者都是 canSeeinBook=0 的
+                                       # 未公开/旧版灵初精灵（6951/7417/7421/7424/7432），原文取自官方 skills 表，
+                                       # 效果与已登记的 506699/506694/506496/506861 同形（507432 另有旧版词条）。
+                                       506951, 507417, 506960, 507421, 507424, 507432))
 # 2026-11-23（F19）：507096 已由 plugins/element/507096-奈非利塔.json 实现，不再记未建模
 UNMODELED_ELEMENT_SKILLS = {}
 # 互斥提示：同一只精灵不能同时被元素技改属性又用幻元技改属性（客户端后设置的清掉前一个）
@@ -791,6 +799,167 @@ def _int_or_none(value):
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+# ---------------------------------------------------------------- 元素技插件统一挂载（三条路径共用）
+#
+# 三条装配路径（阵型代码 / 战报 tsd 与 --element-skill / PVP 右阵）都只做**第一遍改属性**，
+# 把「技能号 + 施放者 + 目标 + 阵营」记成 cast；等双方单位全部就绪、并且都过了第一遍之后，
+# 再统一调用 `_mount_element_plugins` 做**第二遍挂载**（2026-11-24 主人裁定）：
+# 这样「全阵」才能看到对方单位，也保证对方变色后的最终属性已经生效。
+
+
+def element_skill_scope(skill):
+    """元素技作用域：显式 scope 优先；旧数据没有 scope 时按 target 前缀「全阵」推断。"""
+    scope = (skill or {}).get("scope")
+    if scope in ("team", "all"):
+        return scope
+    return "all" if str((skill or {}).get("target") or "").startswith("全阵") else "team"
+
+
+def _warn_once(warnings, text):
+    if warnings is not None and text not in warnings:
+        warnings.append(text)
+
+
+def infer_element_caster(units, skill_id, team):
+    """技能号 → 施放者 uid（官方约定：授予者本体 raceId = 技能号 − 500000）。
+
+    只认同一阵营、按本体 raceId 匹配（皮肤经 base_race_id 归一）；优先主精灵、再按格子编号。
+    找不到时返回 None —— 调用方按 G3 记 warning 并跳过需要施放者的插件，不抛 InputError。
+    """
+    number = _int_or_none(skill_id)
+    if number is None or number < 500000:
+        return None
+    base = number - 500000
+    candidates = []
+    for unit in units or ():
+        if unit.get("team") != team:
+            continue
+        if base not in (unit.get("race_id"), unit.get("base_race_id")):
+            continue
+        candidates.append(unit)
+    if not candidates:
+        return None
+
+    def rank(unit):
+        relation = unit.get("relation") or {}
+        return (bool(relation), unit.get("slot", 9), str(unit.get("uid")))
+
+    return sorted(candidates, key=rank)[0].get("uid")
+
+
+def _attach_element_plugin(unit, skill_id, caster_uid):
+    """给单位挂一条元素技/赋能技插件（按插件 ID 去重）；返回是否真的新挂。"""
+    plugin_id = "元素技:%s" % skill_id
+    plugins = unit.setdefault("plugins", [])
+    for item in plugins:
+        existing = item.get("id") if isinstance(item, dict) else item
+        if existing == plugin_id:
+            return False
+    plugins.append({"id": plugin_id, "params": {"caster": caster_uid}})
+    return True
+
+
+def element_casts_from_segments(segments, team, by_slot=None, by_instance=None):
+    """转换技分段 → 待挂载 cast 列表（只取第一条 entry 作为目标，与既有 tsd 口径一致）。"""
+    casts = []
+    for segment in segments or ():
+        if not isinstance(segment, dict):
+            continue
+        skill_id = _int_or_none(segment.get("skill_id"))
+        if skill_id is None:
+            continue
+        target_uid = None
+        entries = segment.get("entries") or []
+        if entries:
+            key = entries[0].get("key")
+            unit = by_slot.get(key) if by_slot else None
+            if unit is None and by_instance:
+                unit = by_instance.get(key)
+            if isinstance(unit, dict):
+                target_uid = unit.get("uid")
+        casts.append({"skill_id": skill_id, "team": team, "target_uid": target_uid,
+                      "caster_uid": None})
+    return casts
+
+
+def _mount_element_plugins(src, units, casts, warnings):
+    """第二遍：按 cast 列表挂元素技 / 赋能技插件。
+
+    - 赋能技（type 1）：挂到 cast 记录的**目标单位**；目标或施放者缺失时 warning + 跳过（G3）；
+    - 专用元素技（ELEMENT_PLUGIN_SKILLS）：挂到施放者一份；施放者缺失时 warning + 跳过（G3）；
+    - 通用元素技：按作用域 team/all，给当前属性匹配的单位各挂一份 `[元素活化]`（含 extra_statuses）；
+      双方同时携带同一个「全阵」技能时按 (单位, 技能号) 去重，给予者优先取本单位施放者。
+    """
+    if not casts:
+        return
+    by_uid = {unit.get("uid"): unit for unit in units or ()}
+    by_skill = {}
+    for cast in casts:
+        skill_id = _int_or_none(cast.get("skill_id"))
+        if skill_id is None:
+            continue
+        entry = dict(cast)
+        entry["skill_id"] = skill_id
+        if entry.get("caster_uid") is None:
+            entry["caster_uid"] = infer_element_caster(units, skill_id, entry.get("team"))
+        by_skill.setdefault(skill_id, []).append(entry)
+    mounted = set()
+    for skill_id in sorted(by_skill):
+        skill_casts = by_skill[skill_id]
+        skill = ELEMENT_SKILLS.get(skill_id)
+        if skill_id in ELEMENT_EMPOWERMENT_SKILLS:
+            for cast in skill_casts:
+                target = by_uid.get(cast.get("target_uid"))
+                caster_uid = cast.get("caster_uid")
+                if target is None:
+                    _warn_once(warnings, "赋能技 %s 没有可用的目标单位，本次跳过" % skill_id)
+                    continue
+                if caster_uid is None:
+                    _warn_once(warnings, "赋能技 %s 找不到在场的施放者，本次跳过" % skill_id)
+                    continue
+                _attach_element_plugin(target, skill_id, caster_uid)
+            continue
+        if skill_id in ELEMENT_PLUGIN_SKILLS:
+            for cast in skill_casts:
+                caster_uid = cast.get("caster_uid")
+                if caster_uid is not None and caster_uid in by_uid:
+                    _attach_element_plugin(by_uid[caster_uid], skill_id, caster_uid)
+                    continue
+                # 授予者不在场：保留 M3 S2 的回落口径（每只匹配属性的本单位各挂一份，caster=自己），
+                # 否则整队会「装配成功但完全没有效果」；连回落目标都没有时才 warning + 跳过。
+                wanted = str((ELEMENT_SKILLS.get(skill_id) or {}).get("element"))
+                holders = [unit for unit in (units or ())
+                           if unit.get("team") == cast.get("team")
+                           and str(unit.get("element")) == wanted]
+                if not holders:
+                    _warn_once(warnings, "元素技 %s 找不到在场的施放者，本次跳过" % skill_id)
+                    continue
+                for unit in holders:
+                    _attach_element_plugin(unit, skill_id, unit["uid"])
+            continue
+        if skill is None:
+            continue                       # 未建模类型 0：属性已在第一遍改过，告警由调用方记
+        scope = element_skill_scope(skill)
+        wanted = str(skill.get("element"))
+        for unit in sorted(units or (), key=lambda u: (u.get("team", 0), u.get("slot", 9),
+                                                       str(u.get("uid")))):
+            if str(unit.get("element")) != wanted:
+                continue
+            own = next((c for c in skill_casts if c.get("team") == unit.get("team")), None)
+            if scope == "team" and own is None:
+                continue
+            chosen = own or skill_casts[0]
+            key = (unit.get("uid"), skill_id)
+            if key in mounted:
+                continue
+            plugin = _element_skill_plugin(skill_id, unit.get("uid"), skill,
+                                           giver=chosen.get("caster_uid"))
+            plugins = unit.setdefault("plugins", [])
+            if not any(isinstance(item, dict) and item.get("id") == plugin["id"] for item in plugins):
+                plugins.append(plugin)
+            mounted.add(key)
 
 
 def _race_info_of(src):
@@ -1122,10 +1291,13 @@ def normalize_active_psychic(src, psychic_skill, units, team=0, race_info_by_id=
     return psychic_skill, ["生效通灵技 %d 在本阵营找不到对应的通灵师" % value]
 
 
-def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, report_units=False, team=0):
-    """共用阵型格子映射与 ts 分流：元能技改属性，赋能技给所选单位挂插件。
+def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, report_units=False, team=0,
+                           defer_plugins=False):
+    """共用阵型格子映射与 ts 分流：第一遍改属性并记 cast，第二遍统一挂元素技/赋能技插件。
 
-    team 指定按哪一方的单位配对（默认我方 0）：生效通灵技写进该阵营，[元素活化]只挂给该阵营的单位。
+    team 指定按哪一方的单位配对（默认我方 0）：生效通灵技写进该阵营。
+    `defer_plugins=True` 时**不在这里挂插件**，把 cast 放进返回值的 `element_casts`，
+    由调用方在双方第一遍都完成、单位合并之后统一调用 `_mount_element_plugins`（跨队「全阵」用）。
     """
     race_info_by_id = race_info(src.get("dictionary") or {})
     occupants = _formation_occupants(decoded)
@@ -1208,6 +1380,7 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
     # 第一遍：分流并立刻完成**所有**改属性（元素技目标 + 幻元技）；[元素活化] 等插件留到第二遍按最终属性挂。
     caster_offsets = {}
     transform_ops = []
+    element_casts = []
     role_of = {}
     for entry in specs:
         if not isinstance(entry, dict):
@@ -1295,20 +1468,16 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
                 target_unit["element"] = effective_elem
                 role_of[target_unit["uid"]] = "元素技"
                 transform_ops.append({"uid": target_unit["uid"], "element": effective_elem})
+            element_casts.append({"skill_id": skill_id, "team": team, "target_uid": target_uid,
+                                  "caster_uid": caster_uid})
             continue
 
-        # 2026-11-23：授予者不在场（caster 为 None）时也挂插件，params.caster 写 None。
-        # 注意（M3·X5 更正）：写 None 并不等于「安全」——引擎 _params 会把声明过的参数一律
-        # 按「不能为空」检验，真的开战时会抛 InputError: 单位 … 的插件 … 缺少参数 caster
-        # （engine.py:526-528）。真实对局里赋能技必由在场精灵施放，所以测试构造必须把授予者
-        # 放进队伍（否则只能拿到装配结果、跑不了战斗）。
-        if skill_id in ELEMENT_EMPOWERMENT_SKILLS and target_uid is not None:
-            target_unit = next(unit for unit in units if unit["uid"] == target_uid)
-            plugin_id = "元素技:%s" % skill_id
-            item = {"id": plugin_id, "params": {"caster": caster_uid}}
-            if not any((existing.get("id") if isinstance(existing, dict) else existing) == plugin_id
-                       for existing in target_unit.setdefault("plugins", [])):
-                target_unit["plugins"].append(item)
+        # 赋能技（type 1）：第一遍只记 cast（目标 + 施放者），第二遍统一挂插件。
+        # 施放者 / 目标缺失时由 _mount_element_plugins 记 warning + 跳过（G3），不再写
+        # params.caster=None 让引擎 _params 抛 InputError 崩掉整场。
+        if skill_id in ELEMENT_EMPOWERMENT_SKILLS:
+            element_casts.append({"skill_id": skill_id, "team": team, "target_uid": target_uid,
+                                  "caster_uid": caster_uid})
             continue
 
         # 未建模的类型 0 元素技：不在 ELEMENT_SKILLS 里、但官方转换技配置给出了转换属性时，
@@ -1344,33 +1513,9 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
         unmodeled.append({"uid": unmodeled_uid, "race_id": source_base, "skill_id": skill_id,
                           "label": warning, "unit_name": unmodeled_unit.get("name") if unmodeled_unit else None})
 
-    # 第二遍：给本方单位挂元素技插件（[元素活化] 等）
-    for skill_id, skill, caster_uid in _element_activation_skills(src, metadata["element_skills"]):
-        eff_elem = element_skill_attribute(src, skill_id) or skill["element"]
-        if skill_id in ELEMENT_PLUGIN_SKILLS:
-            # 2026-11-23（F19）：技能「2.」段由 plugins/element/<skill_id>-*.json 实现（id 固定「元素技:<skill_id>」）。
-            # 优先只挂到**施放者**一份（带消耗/付费的效果只能判一次：165 / 176 点抵抗之力）；
-            # 找不到施放者时（tier3 f14 那种授予者不在场）回落为「当前属性 == 官方属性」的己方单位各挂一份，
-            # caster 参数取该单位自己（【推定】）。
-            holders = [unit for unit in units if unit.get("uid") == caster_uid]
-            if not holders:
-                holders = [unit for unit in units if unit.get("team") == team
-                           and str(unit.get("element")) == str(eff_elem)]
-            for unit in holders:
-                plugin_id = "元素技:%s" % skill_id
-                if any((item.get("id") if isinstance(item, dict) else item) == plugin_id
-                       for item in unit.setdefault("plugins", [])):
-                    continue
-                unit["plugins"].append({"id": plugin_id,
-                                        "params": {"caster": caster_uid or unit["uid"]}})
-            continue
-        for unit in units:
-            if unit.get("team") != team or str(unit.get("element")) != str(eff_elem):
-                continue
-            plugin = _element_skill_plugin(skill_id, unit["uid"], skill, giver=caster_uid)
-            if not any(isinstance(item, dict) and item.get("id") == plugin["id"]
-                       for item in unit.setdefault("plugins", [])):
-                unit["plugins"].append(plugin)
+    # 第二遍：单侧调用时立刻挂；多阵营装配（defer_plugins=True）由调用方在合并后统一挂。
+    if not defer_plugins:
+        _mount_element_plugins(src, units, element_casts, warnings)
     if transform_ops:
         metadata["element_transforms"] = transform_ops
         metadata["element_transform_note"] = ELEMENT_TRANSFORM_NOTE
@@ -1378,7 +1523,8 @@ def _apply_formation_code(src, raw_code, decoded, units, warnings, scene=None, r
         # 只记**真正生效**的幻元技条目；没有幻元技时不写这个键（旧断言与旧输入结构不受影响）
         metadata["self_element_skills"] = self_element_skills
     return {"formation_code": metadata, "element_skills": element_skills,
-            "self_element_skills": self_element_skills, "unmodeled": unmodeled}
+            "self_element_skills": self_element_skills, "unmodeled": unmodeled,
+            "element_casts": element_casts}
 
 
 def _element_activation_skills(src, element_skill_rows):
@@ -2415,30 +2561,16 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     race_info_by_id = _race_info_of(src)
     # 应用任何转换技**之前**的战报属性（`cts[].attr`），供幻元技观察诊断比对
     observed_elements = {u["uid"]: u.get("element") for u in units}
+    enemy_element_casts = []
     if transform not in (None, "", 0, "0"):
         transform_metadata = {}
+        instance_map = _units_by_instance([u for u in units if u["team"] == 1])
         _apply_transform_string(src, transform, units, warnings, 1, metadata=transform_metadata,
-                                race_info_by_id=race_info_by_id,
-                                by_instance=_units_by_instance([u for u in units if u["team"] == 1]))
-        rows = [{"skill_id": seg["skill_id"], "target_uid": True} for seg in element_segments]
-        for skill_id, skill, caster_uid in _element_activation_skills(src, rows):
-            for unit in units:
-                if unit["team"] != 1 or str(unit.get("element")) != skill["element"]:
-                    continue
-                plugin = _element_skill_plugin(skill_id, unit["uid"], skill, giver=caster_uid)
-                if not any(isinstance(item, dict) and item.get("id") == plugin["id"]
-                           for item in unit.setdefault("plugins", [])):
-                    unit["plugins"].append(plugin)
-    for skill_id in own_skill_ids:
-        skill = ELEMENT_SKILLS.get(skill_id)
-        if skill is None:
-            continue
-        for unit in units:
-            if unit["team"] != 0 or str(unit.get("element")) != skill["element"]:
-                continue
-            plugin = _element_skill_plugin(skill_id, unit["uid"], skill)
-            if not any(isinstance(item, dict) and item.get("id") == plugin["id"] for item in unit["plugins"]):
-                unit["plugins"].append(plugin)
+                                race_info_by_id=race_info_by_id, by_instance=instance_map)
+        # 第二遍挂载推迟到 _assemble 之后（与阵型代码路径同一入口），这里只记 cast。
+        enemy_element_casts = element_casts_from_segments(element_segments, 1, by_instance=instance_map)
+    own_element_casts = [{"skill_id": skill_id, "team": 0, "target_uid": None, "caster_uid": None}
+                         for skill_id in own_skill_ids]
     contracts = []
     fighters_by_team = {(u["team"], str(u["fighter_id"])): u for u in units}
     for owner in units:
@@ -2545,10 +2677,14 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     formation_result = None
     if decoded_formation is not None:
         formation_result = _apply_formation_code(src, formation_code, decoded_formation, units, warnings,
-                                                 scene=battle_scene, report_units=True)
+                                                 scene=battle_scene, report_units=True, defer_plugins=True)
         element_skill_sources.extend(formation_result["element_skills"])
     arena_adjust_sources = _arena_adjust_plugins(src, units, battle_scene, warnings, battle=battle)
     assembled = _assemble(src, units, entry_ids, handler_races, progressions, plugins)
+    # 第二遍：双方第一遍都已完成、单位也装配完（含 base_race_id），统一挂元素技 / 赋能技插件。
+    formation_element_casts = formation_result["element_casts"] if formation_result is not None else []
+    _mount_element_plugins(src, units, formation_element_casts + own_element_casts
+                           + enemy_element_casts, warnings)
     # 英雄技「技能效果」（第 3 批 H1）：双方阵营都走通用入口。我方优先用阵型代码选中的技能号，
     # 没有阵型代码时用战报 or.team[].players[].hs；敌方一律用战报的 hs（战报是唯一来源）。
     battle_heroes = team_heroes(battle)
@@ -2709,7 +2845,7 @@ def _roster_unit(src, pet, slot, warnings, extra=None, cfg_out=None):
 
 
 def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, entry_ids=(), handler_races=(),
-                   plugins=None, extras=None, panel_info=None):
+                   plugins=None, extras=None, panel_info=None, element_casts=()):
     """阵型代码 + 背包导出 + 敌方阵容 → BattleInput。
 
     站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
@@ -2824,7 +2960,9 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
         if not attach_carry(src, owner, linked, kind):
             units.remove(linked)
     battle_scene = _scene(scene)
-    formation_result = _apply_formation_code(src, code, decoded, units, warnings, scene=battle_scene)
+    # 第一遍只改属性并记 cast（defer_plugins），第二遍等敌我单位合并、装配完 base_race_id 后统一挂。
+    formation_result = _apply_formation_code(src, code, decoded, units, warnings, scene=battle_scene,
+                                             defer_plugins=True)
     sc_part = decoded.get("sc") or {}
     hero_sid = formation_result["formation_code"]["hero_skill"]
     enemy = [copy.deepcopy(u) for u in lineup["units"]]
@@ -2833,6 +2971,10 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
             unit["element"] = _dictionary_element(src, unit.get("race_id"))
     arena_adjust_sources = _arena_adjust_plugins(src, units + enemy, battle_scene, warnings)
     assembled = _assemble(src, units + enemy, entry_ids, handler_races, progressions, plugins)
+    # 第二遍：我方阵型代码 + 外部（PVP 右阵 tsd）的 cast 一起挂；此时敌我双方第一遍都已完成。
+    _mount_element_plugins(src, units + enemy,
+                           list(formation_result.get("element_casts") or ()) + list(element_casts),
+                           warnings)
     # 英雄技「技能效果」（第 3 批 H1）：我方用阵型代码选中的技能号，敌方用对手阵容消息 cf.hs
     # （`lineup_from_opponent` 已存进敌方阵容的 hero 条目）。拿不到敌方英雄技号时只留摘要为空，不猜。
     hero_sources, hero_unmodeled = {}, {}

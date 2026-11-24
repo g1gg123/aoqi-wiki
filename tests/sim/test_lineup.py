@@ -49,7 +49,10 @@ def test_lineup_from_opponent_slots_relations_and_extra():
     # （本场 tsd 只有元素技段，所以是 None）
     assert extra == {"affix": 2, "hero_skill": 306486, "psychic_skill": 806477,
                      "element_skill": (507396, "1:12"), "self_element": None,
-                     "self_elements": []}
+                     "self_elements": [],
+                     # 2026-11-24：第二遍挂载推迟到合并后统一执行，这里只记 cast（施放者待推断）
+                     "element_casts": [{"skill_id": 507396, "team": 1,
+                                        "target_uid": "1:12", "caster_uid": None}]}
     assert formation["ps"] == [{"p": 0, "r": 6982, "ar": 2, "a": {"p": 0, "r": 7577}},
                                {"p": 8, "r": 7577}]
     assert formation["sc"]["h"] == {"i": 306486}

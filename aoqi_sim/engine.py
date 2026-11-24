@@ -450,14 +450,22 @@ class Engine(object):
             try:
                 params = self._params(plugin, given, "单位 %s" % spec["uid"])
             except InputError:
-                if not plugin.get("activate_on_gain"):
-                    raise
                 # activate_on_gain 的词条在「获得状态时」才绑定（见 add_status）；参数要到发放时才能
                 # 确定（例如[圣庭之种]的 caster = 发放这个状态的精灵）。装配期静态绑定拿不到发放者，
                 # 又不允许把参数改成可选，所以这里跳过静态绑定，等获得状态时用 status.giver 填参。
-                self.warnings.append("单位 %s 的词条 %s 需要发放状态时才能确定的参数，改为获得状态时绑定"
-                                     % (spec["uid"], pid))
-                continue
+                if plugin.get("activate_on_gain"):
+                    self.warnings.append("单位 %s 的词条 %s 需要发放状态时才能确定的参数，改为获得状态时绑定"
+                                         % (spec["uid"], pid))
+                    continue
+                # G3（2026-11-24 裁定）：元素技 / 赋能技插件缺施放者时只记 warning 并跳过，
+                # 不允许 params.caster=None 让整场开战抛 InputError 崩掉（装配层已优先跳过，
+                # 这里是外部输入 / 旧输入的最后一道保险）。
+                declared = plugin.get("params") or {}
+                if "caster" in declared and given.get("caster") is None:
+                    self.warnings.append("单位 %s 的插件 %s 缺少施放者 caster，本次跳过"
+                                         % (spec["uid"], pid))
+                    continue
+                raise
             out.append((plugin, spec["team"], spec["uid"], params))
         return out
 
