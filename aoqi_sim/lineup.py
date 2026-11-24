@@ -408,6 +408,126 @@ def _identity_of(src, race):
     return identity if identity is not None else base
 
 
+
+
+# ---------------------------------------------------------------- 模式与禁选（Phase 4）
+
+def _resolve_mode(mode=None, bans=None, mode_rule=None):
+    """归一 (模式键, ModeRule, BanList)；三者都可省略，省略时不做任何模式限制。
+
+    注意：这里**不读持久化禁选文件**（合法性校验必须可复现）；调用方要默认配置就先把
+    arena_config.get_mode_bans() 的结果显式传进来。
+    """
+    from . import arena_config
+
+    rule = mode_rule if isinstance(mode_rule, arena_config.ModeRule) else None
+    key = arena_config.normalize_mode(mode) if mode not in (None, "") else (
+        rule.mode if rule is not None else None)
+    if key is not None and (rule is None or rule.mode != key):
+        explicit = arena_config.normalize_bans(bans)
+        rule = arena_config.get_mode_rule(key, bans=explicit)
+    if rule is not None:
+        ban = arena_config.normalize_bans(bans) if bans is not None else rule.bans
+    else:
+        ban = arena_config.normalize_bans(bans)
+    return key, rule, ban
+
+
+def _mode_limits(rule, lineup=None):
+    """模式 + 显式 lineup 文本 → (主精灵上限, 契约/召唤上限)；两者都取更严格的一侧。"""
+    main_limit, link_limit = (9, 9) if lineup is None else (int(x) for x in str(lineup).split("+"))
+    if rule is not None:
+        main_limit = min(main_limit, rule.main_limit)
+        link_limit = min(link_limit, rule.link_limit)
+    return main_limit, link_limit
+
+
+def _base_lookup(src):
+    """一次建索引的 raceId → 本体（只给禁用名单这种逐只循环用，避免每只重扫图鉴）。"""
+    records = {}
+    for key, rec in (src.get("dictionary") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        try:
+            records[int(rec.get("raceId") or key)] = rec
+        except (TypeError, ValueError):
+            continue
+    cache = {}
+
+    def base_of(race):
+        try:
+            race = int(race)
+        except (TypeError, ValueError):
+            return race
+        if race not in cache:
+            cache[race] = base_race_of(records, race)
+        return cache[race]
+
+    return base_of
+
+
+def _formation_races(formation):
+    """阵型 → [(raceId, 中文位置)]，主精灵与契约/召唤/神使都算（用于禁用名单检查）。"""
+    out = []
+    for entry in (formation or {}).get("ps") or ():
+        if not isinstance(entry, dict):
+            continue
+        slot = entry.get("p")
+        where = ("%d 号格主精灵" % (slot + 1)) if isinstance(slot, int) else "主精灵"
+        if isinstance(entry.get("r"), int):
+            out.append((entry["r"], where))
+        link = entry.get("a")
+        if isinstance(link, dict) and isinstance(link.get("r"), int):
+            link_slot = link.get("p")
+            out.append((link["r"], ("%d 号格关联精灵" % (link_slot + 1))
+                        if isinstance(link_slot, int) else "关联精灵"))
+    return out
+
+
+def _ban_errors(src, formation, name, bans):
+    """禁用名单 → 中文错误列表（空即未命中）。
+
+    - banned_species：本体/精灵 ID；**皮肤与本体互相归并**（禁用本体则皮肤也被拦，
+      禁用皮肤则其本体与同本体形态也被拦）；
+    - banned_heroes：阵型 sc.h.i 命中的英雄技；
+    - banned_psychics：阵型 sc.p.i 命中的通灵技。
+    """
+    from . import arena_config
+
+    item = arena_config.normalize_bans(bans)
+    if item.is_empty():
+        return []
+    errors = []
+    base_of = _base_lookup(src)
+    banned_ids = arena_config.expand_banned_species(item, base_of)
+    seen = set()
+    for race, where in _formation_races(formation):
+        if race in seen:
+            continue
+        seen.add(race)
+        if not arena_config.species_is_banned(race, banned_ids, base_of):
+            continue
+        pet = _pet_of(src, race) or {}
+        base = base_of(race)
+        base_pet = _pet_of(src, base) or {}
+        label = pet.get("orgName") or base_pet.get("orgName") or str(race)
+        note = ""
+        if base != race:
+            note = "（本体 %s）" % (base_pet.get("orgName") or str(base))
+        errors.append("%s %s：%s（raceId %d）在禁用名单（banned_species）里%s"
+                      % (name, where, label, race, note))
+    sc = (formation or {}).get("sc") if isinstance(formation, dict) else None
+    sc = sc if isinstance(sc, dict) else {}
+    hero = (sc.get("h") or {}).get("i") if isinstance(sc.get("h"), dict) else None
+    if isinstance(hero, int) and not isinstance(hero, bool) and hero in item.banned_heroes:
+        errors.append("%s：英雄技 %d 在禁用名单（banned_heroes）里" % (name, hero))
+    psychic = (sc.get("p") or {}).get("i") if isinstance(sc.get("p"), dict) else None
+    if isinstance(psychic, int) and not isinstance(psychic, bool) \
+            and psychic in item.banned_psychics:
+        errors.append("%s：通灵技 %d 在禁用名单（banned_psychics）里" % (name, psychic))
+    return errors
+
+
 def check_panel_override(override, where):
     """面板覆盖校验；返回 (清洗后的覆盖, 中文错误列表)。
 
@@ -1175,7 +1295,7 @@ def _instance_reuse_errors(src, decoded, slots, name):
 
 
 def _validate_decoded_formation(src, code, roster, instance_choice=None, name="左阵", warnings=None,
-                                extras=None):
+                                extras=None, mode=None, bans=None, mode_rule=None):
     """**按实际阵型代码 + 背包**校验 PVP 我方：英雄技资格、携带/召唤关系、本体去重、白板数量。
 
     与 `validate_side` 是同一套判定，区别只是数据来源：PVP 我方没有请求里的 `formation.ps`，
@@ -1190,6 +1310,7 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
         decoded = decode(code)
     except FormationCodeError as e:
         return ["%s：阵型代码无法解析：%s" % (name, e)]
+    _mode, _rule, _bans = _resolve_mode(mode, bans, mode_rule)
     dictionary = src.get("dictionary") or {}
     errors = []
     # 代码里的编号必须在图鉴：伪造的编号解析不出实例，不检查就会绕过一切校验
@@ -1241,6 +1362,9 @@ def _validate_decoded_formation(src, code, roster, instance_choice=None, name="�
         src, side, name, mains, self_element_skill_ids(src), warnings=warnings,
         casters=_transform_casters(mains, links, src))
     errors += transform_errors
+    if not _bans.is_empty():
+        # 禁用名单按**实际解析出的实例 raceId** 归并（皮肤按本体一起拦），代码里的伪造组合也照拦
+        errors += _ban_errors(src, decoded, name, _bans)
     return errors
 
 
@@ -1468,10 +1592,16 @@ def _occupancy_errors(formation, team, lineup=None, name=None):
     return []
 
 
-def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None, warnings=None):
-    """一方阵容的结构、白板、人数、关系、资格与养成合法性检查；返回中文错误列表（空即通过）。"""
+def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None, warnings=None,
+                  mode=None, bans=None, mode_rule=None):
+    """一方阵容的结构、白板、人数、关系、资格与养成合法性检查；返回中文错误列表（空即通过）。
+
+    Phase 4：传 mode（arena_classic / arena_legend / ranked）时按该模式的上阵上限与禁用名单
+    硬校验（传奇 5+1 决不允许 6 主力）；三者省略时行为与旧版本逐字相同。
+    """
     name = SIDE_NAMES[team]
     errors = []
+    _mode, _rule, _bans = _resolve_mode(mode, bans, mode_rule)
     formation = side.get("formation") if isinstance(side, dict) else None
     ps = (formation or {}).get("ps")
     if not isinstance(ps, list):
@@ -1535,7 +1665,7 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None,
         element = data.get("element")
         if element is not None and not (isinstance(element, str) and element.isdigit()):
             errors.append("%s的属性编号应为数字字符串" % where)
-    main_limit, link_limit = (9, 9) if lineup is None else (int(x) for x in lineup.split("+"))
+    main_limit, link_limit = _mode_limits(_rule, lineup)
     contract_links = [x for x in links if x[2] != "神使"]
     if len(mains) > main_limit:
         errors.append("%s：主精灵最多 %d 只（现有 %d 只）" % (name, main_limit, len(mains)))
@@ -1557,6 +1687,8 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None,
     errors += transform_errors
     # ---- 第五点新增：结构性校验（本体去重、英雄技资格、携带关系、方案、覆盖、插件）----
     _validate_side_entries(src, side, team, errors, plugins)
+    if not _bans.is_empty():
+        errors += _ban_errors(src, formation, name, _bans)
     return errors
 
 
@@ -1978,13 +2110,21 @@ def _apply_defense_buff(src, scene, opponent, scene_name, warnings):
 
 
 def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instance_choice=None,
-              handler_races=(), left_extras=None, left_spec=None):
+              handler_races=(), left_extras=None, left_spec=None, mode=None, bans=None,
+              mode_rule=None):
     """PVP：我方阵型代码 + 背包，敌方对手阵容消息 → (战斗输入, warnings, 敌方 formation)。
 
     `left_spec` 是左阵 Side（`affix`/`scene_plugins_off`/`scene_plugins_add`/`extras`）：
     阵型加成写进 `scene.formation_affix`、场景开关按左阵解释、extras 按阵型与实例选择映射到实际 uid。
     不传 `left_spec` 时行为与旧版本完全一致（affix=0、无场景开关）；`left_extras`（旧形态）继续支持。
     """
+    _mode, _rule, _bans = _resolve_mode(mode, bans, mode_rule)
+    if _rule is not None:
+        if scene_name in (None, ""):
+            scene_name = _rule.scene
+        elif scene_name != _rule.scene:
+            raise LineupError("模式与场景不一致：%s 对应「%s」，收到「%s」"
+                              % (_rule.label, _rule.scene, scene_name))
     if scene_name not in PVP_SCENES:
         raise LineupError("PVP 场景只能是：%s" % "、".join(PVP_SCENES))
     # 我方合法性必须按**实际阵型代码 + 背包**校验（与左阵 extras 无关）：英雄技资格、携带/召唤关系、
@@ -1993,7 +2133,8 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     spec = _side_of(left_spec, 0) if left_spec is not None else None
     decoded_errors = _validate_decoded_formation(src, code, roster, instance_choice,
                                                  warnings=relation_warnings,
-                                                 extras=(spec or {}).get("extras"))
+                                                 extras=(spec or {}).get("extras"),
+                                                 mode=_mode, bans=_bans)
     if decoded_errors:
         raise LineupError("左阵不合法", decoded_errors)
     roles = None

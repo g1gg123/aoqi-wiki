@@ -1,0 +1,843 @@
+// 推荐攻阵页（#/recommend）：单守阵推荐 + 通用攻阵扫榜（184 守阵库）。
+//
+// 口径红线：页面顶部常驻横幅原样展示「模拟参考，不承诺真实胜率」与
+// 「星灵/星神/养成方案不随阵型代码自动同步」；所有胜率都只以 Wilson 95% 区间 + 相对排序展示，
+// 不出现「真实胜率」点值承诺。
+//
+// 安全：所有动态字符串一律走 el()/textContent，绝不拼 innerHTML；未知/用户输入
+// （守阵名、玩家名、错误原因）在 DOM stub 里也只能变成文字。
+import { getJSON, postJSON } from "../api.js";
+import { el, fill, fmt, showError } from "../util.js";
+import * as D from "./data.js";
+import { boardCells } from "../arena/data.js";
+
+//: 页面离开时必须清掉的定时器（模块级：hash 路由切走不会残留轮询）；
+//: 单守阵与扫榜各自独立，切 Tab / 并发跑任务时互不覆盖。
+let singlePollTimer = null;
+let sweepPollTimer = null;
+let liveTimer = null;
+let pageAlive = false;
+
+function stopTimers() {
+  if (singlePollTimer) { clearTimeout(singlePollTimer); singlePollTimer = null; }
+  if (sweepPollTimer) { clearTimeout(sweepPollTimer); sweepPollTimer = null; }
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+}
+
+function storageGet(key) {
+  try { return window.sessionStorage.getItem(key); } catch (err) { return null; }
+}
+
+function storageSet(key, value) {
+  try { window.sessionStorage.setItem(key, value); } catch (err) { /* 存不了就只留在内存 */ }
+}
+
+function storageRemove(key) {
+  try { window.sessionStorage.removeItem(key); } catch (err) { /* ignore */ }
+}
+
+function pctText(value) {
+  return D.pct(value);
+}
+
+function textNode(tag, value, attrs) {
+  return el(tag, attrs || {}, value === null || value === undefined ? "—" : String(value));
+}
+
+function boardNode(formation, names) {
+  const cells = boardCells(formation || { ps: [], sc: {} }, names || {});
+  return el("div", { class: "rec-board" }, cells.map((cell) => el("div", {
+    class: "rec-cell" + (cell.empty ? " empty" : ""),
+    title: "格子 " + cell.slot,
+  }, cell.empty ? "空" : [
+    el("div", { class: "rec-cell-name" }, cell.name),
+    el("div", { class: "muted" }, "#" + cell.race),
+    cell.companion ? el("div", { class: "muted" }, "同格：" + cell.companion.name) : null,
+  ])));
+}
+
+function progressBar(percent) {
+  const width = Math.max(0, Math.min(100, Number(percent) || 0));
+  return el("div", { class: "rec-progress" }, el("div", { class: "rec-progress-bar",
+    style: "width:" + width.toFixed(1) + "%" }), el("span", { class: "rec-progress-text" },
+    width.toFixed(1) + "%"));
+}
+
+function resultStatusBox() {
+  return { box: el("div", { class: "rec-status" }), error: el("div", {}) };
+}
+
+export async function render(c, query) {
+  stopTimers();
+  pageAlive = true;
+  const params = query || new URLSearchParams();
+  const state = {
+    rules: null, mode: D.normalizeMode(params.get("mode"), D.DEFAULT_MODE) || D.DEFAULT_MODE,
+    bi: 25, tab: "single", budget: "standard", bans: D.normalizeBans({}),
+    opponent: null, opponentRows: [], job: null, sweepJob: null,
+    autoFollow: false, lastFingerprint: "", sweepRows: [], expandedRank: null,
+    selectedRank: 1, lastLiveAt: null, saving: false,
+  };
+  const ui = {};
+  const status = resultStatusBox();
+  // 每个页面实例持有自己的 hashchange 监听句柄：dispose 只摘自己那一个
+  let hashHandler = null;
+
+  function setStatus(message, isError) {
+    fill(status.box, "");
+    if (message) status.box.append(el("div", { class: isError ? "error" : "muted" }, message));
+  }
+
+  // ---------------------------------------------------------------- 顶部
+  c.append(el("h2", {}, "推荐攻阵　", el("a", { href: "#/" }, "← 返回查看器"),
+    el("span", { class: "muted" }, "　模拟参考：Wilson 95% 区间 + 相对排序，不承诺真实胜率")));
+  c.append(el("div", { class: "rec-redline" },
+    D.REDLINES.map((text) => el("div", {}, "⚠ " + text)),
+    el("div", { class: "muted" }, D.REFERENCE_NOTE)));
+
+  // ---------------------------------------------------------------- 规则面板
+  const modeSelect = el("select", { title: "规则模式" },
+    D.MODES.map((item) => el("option", { value: item.key }, item.label)));
+  modeSelect.value = state.mode;
+  const biSelect = el("select", { title: "排位防御之力（仅排位赛生效）" },
+    D.DEFENSE_BUFF_IDS.map((value) => el("option", { value: String(value) },
+      "防御之力 " + value)));
+  biSelect.value = String(state.bi);
+  const biRow = el("span", {}, "排位防御之力：", biSelect,
+    el("span", { class: "muted" }, "（22 战意强化 / 24 强敌限制 / 25 多职协同；仅排位赛生效）"));
+  const speciesInput = el("input", { type: "text", class: "wide", placeholder: "禁用精灵/本体 raceId，逗号分隔（如 7532,7433）" });
+  const heroesInput = el("input", { type: "text", class: "wide", placeholder: "禁用英雄技 ID，逗号分隔（如 307605）" });
+  const psychicsInput = el("input", { type: "text", class: "wide", placeholder: "禁用通灵技 ID，逗号分隔" });
+  const saveRulesBtn = el("button", {}, "保存禁选配置");
+  const clearRulesBtn = el("button", {}, "一键清空禁选");
+  const rulesHint = el("div", { class: "muted" });
+
+  function applyBansToInputs(bans) {
+    speciesInput.value = D.idsText(bans.banned_species);
+    heroesInput.value = D.idsText(bans.banned_heroes);
+    psychicsInput.value = D.idsText(bans.banned_psychics);
+  }
+
+  function currentBans() {
+    return D.normalizeBans({
+      banned_species: speciesInput.value, banned_heroes: heroesInput.value,
+      banned_psychics: psychicsInput.value,
+    });
+  }
+
+  function drawRules() {
+    const info = D.modeInfo(state.mode);
+    biRow.style.display = info && info.defenseBuff ? "" : "none";
+    if (!info || !info.defenseBuff) biSelect.value = String(state.bi);
+    if (state.rules) {
+      const persisted = D.modeBans(state.rules, state.mode);
+      const overridden = (state.rules.modes || []).some((item) =>
+        D.normalizeMode(item.mode, null) === state.mode && item.overridden);
+      applyBansToInputs(persisted);
+      rulesHint.textContent = "配置：" + (state.rules.path || "内存")
+        + (overridden ? "（当前有运行时覆写）" : "")
+        + "；保存后作用于该模式的所有推荐与扫榜任务。";
+    }
+  }
+
+  const rulesBox = el("div", { class: "rec-rules" },
+    el("div", { class: "rec-rules-row" }, "规则模式：", modeSelect, biRow),
+    el("div", { class: "rec-rules-row" }, "禁选：",
+      el("div", { class: "rec-bans" },
+        el("label", {}, "禁用精灵 ", speciesInput),
+        el("label", {}, "禁用英雄技 ", heroesInput),
+        el("label", {}, "禁用通灵技 ", psychicsInput)),
+      el("div", { class: "controls" }, saveRulesBtn, clearRulesBtn)),
+    rulesHint);
+
+  modeSelect.addEventListener("change", () => {
+    state.mode = D.normalizeMode(modeSelect.value, D.DEFAULT_MODE);
+    drawRules();
+  });
+  biSelect.addEventListener("change", () => { state.bi = Number(biSelect.value); });
+
+  async function saveRules() {
+    if (state.saving) return;
+    state.saving = true;
+    saveRulesBtn.disabled = true;
+    const bans = currentBans();
+    if (bans.invalid.length) {
+      setStatus("禁选编号不合法：" + bans.invalid.join("、"), true);
+      state.saving = false;
+      saveRulesBtn.disabled = false;
+      return;
+    }
+    try {
+      state.rules = await postJSON("/api/recommend/rules", Object.assign({
+        mode: state.mode }, D.bansPayload(bans)));
+      drawRules();
+      setStatus("禁选配置已保存（" + state.mode + "）");
+    } catch (err) {
+      setStatus("保存失败：" + D.friendlyError(err), true);
+    } finally {
+      state.saving = false;
+      saveRulesBtn.disabled = false;
+    }
+  }
+  saveRulesBtn.addEventListener("click", saveRules);
+  clearRulesBtn.addEventListener("click", async () => {
+    applyBansToInputs(D.normalizeBans({}));
+    await saveRules();
+  });
+
+  // ---------------------------------------------------------------- Tab
+  const singlePane = el("div", { class: "rec-pane" });
+  const sweepPane = el("div", { class: "rec-pane" });
+  const tabButtons = {
+    single: el("button", { class: "rec-tab active" }, "单守阵推荐"),
+    sweep: el("button", { class: "rec-tab" }, "通用攻阵扫榜（184 守阵库）"),
+  };
+  function switchTab(tab) {
+    state.tab = tab;
+    for (const [key, button] of Object.entries(tabButtons)) {
+      button.className = "rec-tab" + (key === tab ? " active" : "");
+    }
+    singlePane.style.display = tab === "single" ? "" : "none";
+    sweepPane.style.display = tab === "sweep" ? "" : "none";
+  }
+  tabButtons.single.addEventListener("click", () => switchTab("single"));
+  tabButtons.sweep.addEventListener("click", () => switchTab("sweep"));
+  c.append(el("div", { class: "rec-tabs" }, tabButtons.single, tabButtons.sweep),
+    rulesBox, singlePane, sweepPane, status.box);
+
+  // ================================================================ 单守阵推荐
+  const liveToggle = el("input", { type: "checkbox" });
+  const liveChip = el("span", { class: "chip" }, "自动跟随：关");
+  const liveNowBtn = el("button", {}, "读取最新实时守阵");
+  const liveInfo = el("div", { class: "muted" }, "开启自动跟随后每 2 秒轮询 /api/recommend/live-opponent。");
+  const searchInput = el("input", { type: "text", class: "wide", placeholder: "搜索玩家名 / UID / 精灵 ID / 文件名" });
+  const opponentModeFilter = el("select", {},
+    D.SWEEP_MODES.map((item) => el("option", { value: item.key }, item.label)));
+  opponentModeFilter.value = state.mode;
+  const searchBtn = el("button", {}, "查询守阵库");
+  const opponentListBox = el("div", { class: "rec-opponent-list" });
+  const selectedBox = el("div", { class: "rec-selected" });
+  const budgetSelect = el("select", {}, D.BUDGETS.map((item) =>
+    el("option", { value: item.key }, item.label)));
+  budgetSelect.value = state.budget;
+  const startBtn = el("button", { class: "primary" }, "开始推荐");
+  const cancelBtn = el("button", {}, "取消");
+  const jobProgressBox = el("div", { class: "rec-job" });
+  const resultsBox = el("div", { class: "rec-results" });
+  const gapsBox = el("div", { class: "rec-gaps" });
+
+  singlePane.append(
+    el("div", { class: "rec-section" },
+      el("h3", {}, "守阵来源"),
+      el("div", { class: "rec-live-row" }, liveToggle, el("span", {}, "自动跟随实时守阵"),
+        liveChip, liveNowBtn),
+      liveInfo,
+      el("div", { class: "controls" }, searchInput, opponentModeFilter, searchBtn),
+      opponentListBox),
+    selectedBox,
+    el("div", { class: "rec-section" },
+      el("h3", {}, "推荐控制"),
+      el("div", { class: "controls" }, "预算：", budgetSelect, startBtn, cancelBtn),
+      jobProgressBox),
+    el("h3", {}, "候选攻阵（相对排序）"),
+    resultsBox,
+    el("h3", {}, "养成差异提醒"),
+    gapsBox);
+
+  function selectedSummary() {
+    const opponent = state.opponent;
+    if (!opponent) return null;
+    return el("div", {},
+      el("h3", {}, opponent.name || "—", "　",
+        el("span", { class: "muted" },
+          (opponent.taskName ? opponent.taskName + " · " : "")
+          + "场景 " + (opponent.scene || D.sceneForMode(state.mode) || "—")
+          + " · " + (opponent.rankText || "") + " · 战力 " + (opponent.powerText || "—")
+          + (opponent.bi ? " · 防御之力 " + opponent.bi : ""))),
+      el("div", { class: "rec-selected-body" },
+        boardNode(opponent.formation, opponent.names),
+        el("div", {},
+          el("div", { class: "muted" }, "规则模式：" + ((D.modeInfo(state.mode) || {}).label || state.mode)),
+          el("div", { class: "muted" }, "预算：" + state.budget
+            + "；种子与候选由后端按档位决定。"),
+          el("div", { class: "muted" }, "推荐结果只作模拟参考，不承诺真实胜率。"))));
+  }
+
+  function drawSelected() {
+    fill(selectedBox, selectedSummary() || el("div", { class: "muted" },
+      "还没有选择守阵：从上方守阵库挑一条，或在 #/live 点「一键推荐攻阵」。"));
+  }
+
+  function drawOpponentList(rows) {
+    if (!rows.length) {
+      fill(opponentListBox, el("div", { class: "muted" }, "没有符合条件的守阵。"));
+      return;
+    }
+    fill(opponentListBox,
+      el("div", { class: "muted" }, "共 " + rows.length + " 条（点击一行选中）"),
+      el("div", { class: "scroll" }, el("table", {},
+        el("tr", {}, el("th", {}, "任务"), el("th", {}, "名次"), el("th", {}, "玩家"),
+          el("th", { class: "num" }, "UID"), el("th", {}, "模式"), el("th", { class: "num" }, "战力"),
+          el("th", { class: "num" }, "防御之力")),
+        rows.map((row) => el("tr", { class: "rec-opponent-row",
+          onclick: () => {
+            state.opponent = row;
+            // 守阵自带的模式/防御之力同步到规则区：否则默认 ranked 下点传奇守阵会在后端
+            // 触发「模式与场景不一致」，排位守阵的 bi 也会丢。
+            if (row.mode) {
+              state.mode = row.mode;
+              modeSelect.value = row.mode;
+            }
+            if (row.bi) {
+              state.bi = Number(row.bi);
+              biSelect.value = String(state.bi);
+            }
+            drawRules();
+            drawSelected();
+          } },
+        el("td", {}, row.taskName || row.task),
+        el("td", {}, row.rankText || "—"),
+        el("td", {}, row.name),
+        el("td", { class: "num" }, row.uid === null || row.uid === undefined ? "—" : String(row.uid)),
+        el("td", {}, row.modeLabel),
+        el("td", { class: "num" }, row.powerText),
+        el("td", { class: "num" }, row.bi || "—"))))));
+  }
+
+  async function loadOpponents() {
+    try {
+      const data = await getJSON("/api/recommend/opponents?mode="
+        + encodeURIComponent(opponentModeFilter.value)
+        + "&limit=200&q=" + encodeURIComponent(searchInput.value || ""));
+      state.opponentRows = (data.opponents || []).map(D.opponentRow);
+      drawOpponentList(state.opponentRows);
+    } catch (err) {
+      fill(opponentListBox, el("div", { class: "error" }, "守阵库读取失败：" + D.friendlyError(err)));
+    }
+  }
+
+  searchBtn.addEventListener("click", loadOpponents);
+  opponentModeFilter.addEventListener("change", loadOpponents);
+
+  budgetSelect.addEventListener("change", () => { state.budget = budgetSelect.value; });
+
+  function drawJob(job) {
+    const view = D.jobView(job);
+    state.job = job;
+    fill(jobProgressBox,
+      el("div", { class: "controls" }, el("span", { class: "chip" + (view.running ? " active" : "") },
+        view.statusText), el("span", { class: "muted" }, view.phase || ""),
+        el("span", { class: "muted" }, view.elapsedText)),
+      progressBar(view.percent),
+      el("div", { class: "muted" }, view.message || ""),
+      view.error ? el("div", { class: "error" }, view.error) : null);
+    cancelBtn.disabled = !view.running;
+  }
+
+  function schedulePoll(kind) {
+    if (!pageAlive) return;
+    if (kind === "sweep") {
+      if (sweepPollTimer) clearTimeout(sweepPollTimer);
+      sweepPollTimer = setTimeout(() => { poll("sweep"); }, 1000);
+    } else {
+      if (singlePollTimer) clearTimeout(singlePollTimer);
+      singlePollTimer = setTimeout(() => { poll("single"); }, 1000);
+    }
+  }
+
+  async function poll(kind) {
+    if (!pageAlive) return;
+    const jobId = kind === "sweep"
+      ? (state.sweepJob && state.sweepJob.job_id) : (state.job && state.job.job_id);
+    if (!jobId) return;
+    try {
+      const job = await getJSON((kind === "sweep" ? "/api/recommend/sweep/jobs/" : "/api/recommend/jobs/")
+        + encodeURIComponent(jobId));
+      if (!pageAlive) return;                       // 请求回来时页面已经切走：不再画也不再排下一拍
+      if (kind === "sweep") {
+        state.sweepJob = job;
+        drawSweepJob(job);
+        if (job.status === "running") schedulePoll("sweep"); else drawSweepResult(job);
+      } else {
+        state.job = job;
+        drawJob(job);
+        if (job.status === "running") schedulePoll("single"); else drawRecommendResult(job);
+      }
+    } catch (err) {
+      setStatus("轮询任务失败：" + D.friendlyError(err), true);
+      if (pageAlive) schedulePoll(kind);
+    }
+  }
+
+  async function startRecommend() {
+    if (!state.opponent) { setStatus("先选一条守阵（守阵库或实时对手）", true); return; }
+    const bans = currentBans();
+    if (bans.invalid.length) { setStatus("禁选编号不合法：" + bans.invalid.join("、"), true); return; }
+    state.bans = bans;
+    const opponent = state.opponent;
+    const body = D.recommendBody({
+      mode: state.mode, budget: state.budget, bans,
+      opponentId: opponent.task && opponent.uid !== null && opponent.uid !== undefined
+        ? opponent.task + ":" + opponent.uid : null,
+      opponent: opponent.kind === "live" ? (opponent.message || null) : null,
+      scene: opponent.kind === "live" ? opponent.scene : null,
+      captureFile: opponent.captureFile || null,
+      // 排位防御之力：只有排位模式有意义（后端也会再校验一次）
+      bi: state.mode === "ranked" ? state.bi : null,
+    });
+    startBtn.disabled = true;
+    setStatus("正在提交推荐任务…");
+    fill(resultsBox, "");
+    fill(gapsBox, "");
+    try {
+      state.job = await postJSON("/api/recommend/jobs", body);
+      drawJob(state.job);
+      setStatus("任务已提交：" + state.job.job_id);
+      schedulePoll("single");
+    } catch (err) {
+      setStatus("提交失败：" + D.friendlyError(err), true);
+      startBtn.disabled = false;
+    }
+  }
+
+  startBtn.addEventListener("click", startRecommend);
+  cancelBtn.addEventListener("click", async () => {
+    if (!state.job || !state.job.job_id) return;
+    cancelBtn.disabled = true;
+    try {
+      const data = await postJSON("/api/recommend/jobs/" + encodeURIComponent(state.job.job_id) + "/cancel", {});
+      if (data && data.job) drawJob(data.job);
+    } catch (err) {
+      setStatus("取消失败：" + D.friendlyError(err), true);
+    }
+  });
+
+  function copyButton(code, label) {
+    const button = el("button", {}, label || "复制阵型代码");
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(String(code || ""));
+        button.textContent = "已复制（养成不随代码同步）";
+        setStatus(D.copyNotice());
+      } catch (err) {
+        button.textContent = "复制失败，请手动全选";
+        setStatus("浏览器不允许写剪贴板：" + D.friendlyError(err), true);
+      }
+    });
+    return button;
+  }
+
+  function simButton(row) {
+    const button = el("button", {}, "带入 #/sim 复验");
+    button.addEventListener("click", async () => {
+      await toSimulator(row.code, state.opponent);
+    });
+    return button;
+  }
+
+  function lineupText(lineup) {
+    if (!lineup) return "—";
+    const mains = (lineup.mains || []).map((item) => item.name || ("#" + item.race)).join(" / ");
+    const hero = lineup.hero ? "英雄技 " + lineup.hero : "无英雄技";
+    const psychic = lineup.psychic ? "通灵技 " + lineup.psychic : "无通灵技";
+    const transforms = (lineup.transforms || []).map((item) =>
+      "元能技 " + item.skill_id + (item.slot === null || item.slot === undefined
+        ? "" : "（" + (item.slot + 1) + " 号格）")).join("；");
+    return mains + "（" + hero + "；" + psychic + (transforms ? "；" + transforms : "") + "）";
+  }
+
+  function stopPropagation(node) {
+    node.addEventListener("click", (event) => {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+    return node;
+  }
+
+  function drawRecommendResult(job) {
+    const view = D.jobView(job);
+    startBtn.disabled = view.running;
+    cancelBtn.disabled = !view.running;
+    if (view.status === "failed") {
+      fill(resultsBox, el("div", { class: "error" }, "推荐失败：" + (view.error || "未知原因")));
+      return;
+    }
+    if (view.status === "cancelled") {
+      fill(resultsBox, el("div", { class: "muted" }, "任务已取消；已完成的候选可能不完整。"));
+      return;
+    }
+    const result = job.result || {};
+    const rows = D.rankingRows(result);
+    if (!rows.length) {
+      fill(resultsBox, el("div", { class: "muted" },
+        "没有可展示的候选" + (result.error ? "：" + result.error : "。")));
+      return;
+    }
+    const nodes = [el("div", { class: "muted" },
+      "模式：" + (result.mode_label || state.mode) + "；禁选："
+      + "精灵 " + ((result.bans || {}).banned_species || []).length + " 个、英雄技 "
+      + ((result.bans || {}).banned_heroes || []).length + " 个、通灵技 "
+      + ((result.bans || {}).banned_psychics || []).length + " 个；"
+      + "口径：" + D.REFERENCE_NOTE)];
+    nodes.push(el("div", { class: "rec-cards" }, rows.map((row) => {
+      const card = el("div", { class: "rec-card" + (row.rank === state.selectedRank ? " active" : ""),
+        onclick: () => { state.selectedRank = row.rank; drawRecommendResult(job); drawGaps(job, row.rank); } },
+      el("div", { class: "rec-card-head" }, el("span", { class: "rec-rank" }, "#" + row.rank),
+        el("span", {}, row.label),
+        el("span", { class: "muted" }, row.counts ? "（" + row.counts + " 胜场）" : "")),
+      el("div", { class: "rec-wilson" },
+        el("span", {}, "Wilson 95%：" + (row.wilson ? row.wilson.text : "—")),
+        el("span", { class: "muted" }, " 参考胜率 " + row.weightedText + "（不是承诺）")),
+      row.wilson ? el("div", { class: "rec-wilson-bar" },
+        el("div", { class: "rec-wilson-fill", style: "left:" + row.wilson.leftPct.toFixed(1)
+          + "%;width:" + Math.max(1, row.wilson.widthPct).toFixed(1) + "%" })) : null,
+      boardNode(D.formationFromLineup(row.lineup), D.namesFromLineup(row.lineup)),
+      el("div", { class: "muted" }, "阵容：" + lineupText(row.lineup)),
+      el("div", { class: "muted" }, "搜索变更："
+        + ((row.raw && (row.raw.mutation_note || row.raw.operator)) || "模板/守阵迁移基线")),
+      el("div", { class: "rec-code" }, "阵型代码：" + (row.code || "—")),
+      el("div", { class: "controls" }, stopPropagation(copyButton(row.code)),
+        stopPropagation(simButton(row))));
+      return card;
+    })));
+    fill(resultsBox, nodes);
+    drawGaps(job, state.selectedRank);
+  }
+
+  function drawGaps(job, rank) {
+    const result = (job && job.result) || {};
+    const payload = (result.build_gaps || {})[String(rank)];
+    const view = D.gapView(payload || { available: false, reason: "该候选没有养成差异数据" });
+    if (!view.available) {
+      fill(gapsBox, el("div", { class: "muted" }, view.note || "没有养成差异数据"));
+      return;
+    }
+    fill(gapsBox,
+      el("div", { class: "muted" }, (view.summary && view.summary.text) || "",
+        "；数据来自 output/roster.json；" + D.REDLINES[1]),
+      el("div", { class: "scroll" }, el("table", {},
+        el("tr", {}, el("th", {}, "号格"), el("th", {}, "精灵"), el("th", {}, "拥有"),
+          el("th", {}, "等级"), el("th", {}, "战力"), el("th", {}, "严重度"), el("th", {}, "差距与建议")),
+        view.items.map((item) => el("tr", {},
+          el("td", {}, item.posText),
+          el("td", {}, item.name, el("div", { class: "muted" }, "#" + item.speciesId
+            + (item.baseSpeciesId && item.baseSpeciesId !== item.speciesId
+              ? "（本体 " + item.baseSpeciesId + "）" : ""))),
+          el("td", {}, item.owned ? "是" : "否"),
+          el("td", { class: "num" }, item.level === null || item.level === undefined ? "—" : String(item.level)),
+          el("td", { class: "num" }, item.power === null || item.power === undefined ? "—" : fmt(item.power)),
+          el("td", {}, el("span", { class: "rec-sev rec-sev-" + item.severity }, item.severityLabel)),
+          el("td", {}, item.gaps.length
+            ? item.gaps.map((gap) => el("div", {}, "[" + gap.severityLabel + "] " + gap.detail
+              + (gap.suggestion ? "（建议：" + gap.suggestion + "）" : "")))
+            : item.summary))))));
+  }
+
+  // 实时守阵
+  function applyLive(view) {
+    if (!view) return false;
+    if (view.fingerprint && view.fingerprint === state.lastFingerprint) return false;
+    state.lastFingerprint = view.fingerprint || "";
+    state.lastLiveAt = Date.now();
+    if (state.autoFollow) {
+      state.opponent = view;
+      if (view.mode) state.mode = view.mode;
+      if (view.bi) state.bi = view.bi;
+      modeSelect.value = state.mode;
+      biSelect.value = String(state.bi);
+      drawRules();
+      drawSelected();
+    }
+    liveChip.textContent = "自动跟随：开（" + (view.name || "实时对手") + "）";
+    return true;
+  }
+
+  async function pollLive() {
+    if (!pageAlive || !state.autoFollow) return;
+    try {
+      const data = await getJSON("/api/recommend/live-opponent");
+      const view = D.liveOpponentView(data);
+      applyLive(view);
+      if (!view) liveChip.textContent = "自动跟随：开（等待守阵…）";
+    } catch (err) {
+      liveChip.textContent = "自动跟随：开（读取失败）";
+    }
+    if (pageAlive && state.autoFollow) liveTimer = setTimeout(pollLive, 2000);
+  }
+
+  liveToggle.addEventListener("change", () => {
+    state.autoFollow = Boolean(liveToggle.checked);
+    if (state.autoFollow) {
+      liveChip.textContent = "自动跟随：开";
+      pollLive();
+    } else {
+      if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+      liveChip.textContent = "自动跟随：关";
+    }
+  });
+  liveNowBtn.addEventListener("click", async () => {
+    try {
+      const data = await getJSON("/api/recommend/live-opponent");
+      const view = D.liveOpponentView(data);
+      if (!view) { liveInfo.textContent = data.reason || "还没有实时守阵"; return; }
+      state.autoFollow = true;
+      liveToggle.checked = true;
+      state.opponent = view;
+      if (view.mode) state.mode = view.mode;
+      if (view.bi) state.bi = view.bi;
+      modeSelect.value = state.mode;
+      biSelect.value = String(state.bi);
+      drawRules();
+      drawSelected();
+      liveChip.textContent = "自动跟随：开（" + view.name + "）";
+      liveInfo.textContent = "已载入实时守阵；自动跟随已开启。";
+    } catch (err) {
+      liveInfo.textContent = "读取实时守阵失败：" + D.friendlyError(err);
+    }
+  });
+
+  // ================================================================ 扫榜
+  const sweepModeSelect = el("select", {}, D.SWEEP_MODES.map((item) =>
+    el("option", { value: item.key }, item.label)));
+  sweepModeSelect.value = "all";
+  const sweepWeightSelect = el("select", {}, D.WEIGHT_MODES.map((item) =>
+    el("option", { value: item.key }, item.label)));
+  sweepWeightSelect.value = "rank";
+  const maxCandidatesInput = el("input", { type: "number", min: "1", max: "20", value: "5" });
+  const maxOpponentsInput = el("input", { type: "number", min: "1", placeholder: "全部" });
+  const seedsInput = el("input", { type: "number", min: "1", max: "30", value: "2" });
+  const codesInput = el("textarea", { rows: "3", class: "wide",
+    placeholder: "可选：自定义 AQ…LEGEND 阵型代码（每行一个；留空则用当前模式模板候选）" });
+  const sweepStartBtn = el("button", { class: "primary" }, "开始扫榜");
+  const sweepCancelBtn = el("button", {}, "取消");
+  const sweepProgressBox = el("div", { class: "rec-job" });
+  const leaderboardBox = el("div", { class: "rec-leaderboard" });
+  const sweepDetailBox = el("div", { class: "rec-sweep-detail" });
+
+  sweepPane.append(
+    el("div", { class: "rec-section" },
+      el("h3", {}, "扫榜参数"),
+      el("div", { class: "controls" }, "模式：", sweepModeSelect, "加权：", sweepWeightSelect),
+      el("div", { class: "controls" }, "候选上限 ", maxCandidatesInput,
+        " 守阵上限 ", maxOpponentsInput, " 种子 ", seedsInput),
+      codesInput,
+      el("div", { class: "controls" }, sweepStartBtn, sweepCancelBtn)),
+    sweepProgressBox,
+    el("h3", {}, "加权通吃率排行榜"),
+    leaderboardBox, sweepDetailBox);
+
+  function drawSweepJob(job) {
+    const view = D.jobView(job);
+    state.sweepJob = job;
+    fill(sweepProgressBox,
+      el("div", { class: "controls" }, el("span", { class: "chip" + (view.running ? " active" : "") },
+        view.statusText), el("span", { class: "muted" }, view.phase || ""),
+        el("span", { class: "muted" }, view.elapsedText)),
+      progressBar(view.percent),
+      el("div", { class: "muted" }, view.message || ""),
+      view.error ? el("div", { class: "error" }, view.error) : null);
+    sweepCancelBtn.disabled = !view.running;
+  }
+
+  async function startSweep() {
+    const form = {
+      mode: sweepModeSelect.value, weight: sweepWeightSelect.value,
+      maxCandidates: Number(maxCandidatesInput.value || 5),
+      maxOpponents: Number(maxOpponentsInput.value || 0),
+      seeds: Number(seedsInput.value || 2),
+      codes: codesInput.value || "", bans: currentBans(),
+    };
+    if (form.bans.invalid.length) {
+      setStatus("禁选编号不合法：" + form.bans.invalid.join("、"), true);
+      return;
+    }
+    sweepStartBtn.disabled = true;
+    fill(leaderboardBox, "");
+    fill(sweepDetailBox, "");
+    setStatus("正在提交扫榜任务…");
+    try {
+      state.sweepJob = await postJSON("/api/recommend/sweep/jobs", D.sweepBody(form));
+      drawSweepJob(state.sweepJob);
+      setStatus("扫榜任务已提交：" + state.sweepJob.job_id);
+      schedulePoll("sweep");
+    } catch (err) {
+      setStatus("提交失败：" + D.friendlyError(err), true);
+      sweepStartBtn.disabled = false;
+    }
+  }
+
+  sweepStartBtn.addEventListener("click", startSweep);
+  sweepCancelBtn.addEventListener("click", async () => {
+    if (!state.sweepJob || !state.sweepJob.job_id) return;
+    sweepCancelBtn.disabled = true;
+    try {
+      const data = await postJSON("/api/recommend/sweep/jobs/"
+        + encodeURIComponent(state.sweepJob.job_id) + "/cancel", {});
+      if (data && data.job) drawSweepJob(data.job);
+    } catch (err) {
+      setStatus("取消失败：" + D.friendlyError(err), true);
+    }
+  });
+
+  function drawSweepResult(job) {
+    const view = D.jobView(job);
+    sweepStartBtn.disabled = view.running;
+    sweepCancelBtn.disabled = !view.running;
+    if (view.status === "failed") {
+      fill(leaderboardBox, el("div", { class: "error" }, "扫榜失败：" + (view.error || "未知原因")));
+      return;
+    }
+    const result = job.result || {};
+    const rows = D.rankingRows(result);
+    if (!rows.length) {
+      fill(leaderboardBox, el("div", { class: "muted" },
+        "没有可展示的扫榜结果" + (result.error ? "：" + result.error : "。")));
+      return;
+    }
+    state.sweepRows = rows;
+    const info = result.weight_info || {};
+    fill(leaderboardBox,
+      el("div", { class: "muted" },
+        "模式：" + (result.mode_label || result.mode) + "；加权：" + (result.weight_label || result.weight_mode)
+        + "；守阵 " + (result.total_opponents || 0) + " 条；完成 " + (result.done_jobs || 0)
+        + "/" + (result.total_jobs || 0) + " 组；耗时 " + (result.elapsed_s || 0) + " s"
+        + (result.cancelled ? "；已取消（只展示已完成部分）" : "")),
+      el("div", { class: "muted" }, "加权口径：" + (info.formula || "—")),
+      el("div", { class: "scroll" }, el("table", {},
+        el("tr", {}, el("th", {}, "#"), el("th", {}, "来源/阵容"), el("th", { class: "num" }, "加权通吃"),
+          el("th", {}, "Wilson 95%"), el("th", { class: "num" }, ">=50%"), el("th", { class: "num" }, ">=70%"),
+          el("th", {}, "代码")),
+        rows.map((row) => el("tr", { class: "rec-leaderboard-row",
+          onclick: () => { state.expandedRank = state.expandedRank === row.rank ? null : row.rank; drawSweepDetail(job); } },
+        el("td", {}, "#" + row.rank),
+        el("td", {}, row.label, el("div", { class: "muted" }, row.summary)),
+        el("td", { class: "num" }, row.weightedText),
+        el("td", {}, row.wilson ? row.wilson.text : "—"),
+        el("td", { class: "num" }, String(row.coverage.c50)),
+        el("td", { class: "num" }, String(row.coverage.c70)),
+        el("td", {}, el("code", {}, row.code), el("div", { class: "controls" },
+          stopPropagation(copyButton(row.code, "复制")))))))));
+    drawSweepDetail(job);
+  }
+
+  function drawSweepDetail(job) {
+    const result = (job && job.result) || {};
+    const rows = D.rankingRows(result);
+    const row = rows.find((item) => item.rank === state.expandedRank);
+    if (!row) { fill(sweepDetailBox, ""); return; }
+    const detail = D.matchupRows(row.raw);
+    const table = (title, items) => el("div", {},
+      el("h4", {}, title),
+      items.length ? el("div", { class: "scroll" }, el("table", {},
+        el("tr", {}, el("th", {}, "守阵"), el("th", {}, "模式"), el("th", {}, "名次"),
+          el("th", { class: "num" }, "权重"), el("th", { class: "num" }, "胜率"), el("th", {}, "Wilson")),
+        items.map((item) => el("tr", {},
+          el("td", {}, item.name), el("td", {}, item.modeLabel), el("td", {}, item.rankText),
+          el("td", { class: "num" }, item.weightText), el("td", { class: "num" }, item.winText),
+          el("td", {}, item.wilson ? item.wilson.text : "—"))))) : el("div", { class: "muted" }, "无"));
+    fill(sweepDetailBox,
+      el("h3", {}, "#" + row.rank + " 守阵克制明细"),
+      el("div", { class: "controls" }, copyButton(row.code, "复制该攻阵阵型代码")),
+      table("最克守阵", detail.best),
+      table("最怕守阵", detail.worst),
+      el("details", {}, el("summary", {}, "全部守阵明细（" + detail.matchups.length + " 条）"),
+        table("逐守阵胜率", detail.matchups)),
+      el("div", { class: "muted" }, D.REDLINES.join("；") + "。" + D.REFERENCE_NOTE));
+  }
+
+  // ================================================================ 交接与清理
+
+  function applyHandoff(payload) {
+    if (!payload) return;
+    state.mode = payload.mode || state.mode;
+    state.bi = payload.bi || state.bi;
+    modeSelect.value = state.mode;
+    biSelect.value = String(state.bi);
+    state.opponent = {
+      kind: payload.source === "live" ? "live" : "library",
+      name: payload.name || (payload.opponent && payload.opponent.name) || "交接守阵",
+      uid: payload.uid,
+      mode: payload.mode, scene: payload.scene, bi: payload.bi,
+      rankText: "交接", powerText: "—", task: "",
+      formation: payload.formation || { ps: [], sc: {} },
+      names: payload.names || {},
+      message: payload.opponent || null,
+    };
+    switchTab("single");
+    drawRules();
+    drawSelected();
+    setStatus("已从实时对手载入守阵：" + state.opponent.name + "（模式 "
+      + ((D.modeInfo(state.mode) || {}).label || state.mode) + "）");
+  }
+
+  async function toSimulator(code, opponent) {
+    if (!code) { setStatus("这套候选没有阵型代码", true); return; }
+    try {
+      const decoded = await postJSON("/api/formation/decode", { code });
+      const formation = decoded.formation || { ps: [], sc: {} };
+      const affix = Number.isInteger(formation.a) ? formation.a : 0;
+      const stores = await import("../sim/store.js");
+      const patch = { scene: D.sceneForMode(state.mode) || "经典竞技场",
+        left: { formation, affix, extras: {}, pvp: { code } } };
+      if (opponent && opponent.kind === "live" && opponent.message) {
+        patch.right = { formation: opponent.formation || { ps: [], sc: {} },
+          pvp: { message: opponent.message, names: opponent.names || {} } };
+      } else if (opponent && opponent.task && opponent.uid !== null && opponent.uid !== undefined) {
+        const detail = await getJSON("/api/arena/defend?task=" + encodeURIComponent(opponent.task)
+          + "&uid=" + encodeURIComponent(opponent.uid));
+        patch.right = { formation: detail.formation || { ps: [], sc: {} },
+          affix: (detail.extra && detail.extra.affix) || 0, extras: {},
+          pvp: { arena: { task: opponent.task, uid: detail.uid, name: detail.name,
+            file: detail.file || null },
+            names: detail.names || {},
+            label: { player: detail.name, rank: detail.rank, task: opponent.taskName,
+              scene: D.sceneForMode(state.mode) } } };
+      }
+      stores.setState(patch);
+      location.hash = "#/sim";
+    } catch (err) {
+      setStatus("带入模拟器失败：" + D.friendlyError(err), true);
+    }
+  }
+
+  function dispose() {
+    pageAlive = false;
+    stopTimers();
+    if (hashHandler) {
+      window.removeEventListener("hashchange", hashHandler);
+      hashHandler = null;
+    }
+  }
+
+  switchTab("single");
+  drawRules();
+  drawSelected();
+  drawJob(null);
+
+  // 首次数据：规则（含持久化禁选）+ 守阵库
+  try {
+    state.rules = await getJSON("/api/recommend/rules");
+    drawRules();
+  } catch (err) {
+    rulesHint.textContent = "规则接口不可用：" + D.friendlyError(err) + "（仍可用默认模式）";
+  }
+  const handoff = D.decodeHandoff(storageGet(D.HANDOFF_KEY));
+  if (handoff) {
+    storageRemove(D.HANDOFF_KEY);
+    applyHandoff(handoff);
+  }
+  if (D.normalizeMode(params.get("mode"), null)) {
+    state.mode = D.normalizeMode(params.get("mode"), null);
+    modeSelect.value = state.mode;
+    drawRules();
+  }
+  if (Number(params.get("bi")) > 0) {
+    state.bi = Number(params.get("bi"));
+    biSelect.value = String(state.bi);
+  }
+  await loadOpponents();
+
+  hashHandler = () => {
+    if (!String(location.hash || "").startsWith("#/recommend")) dispose();
+  };
+  window.addEventListener("hashchange", hashHandler);
+}

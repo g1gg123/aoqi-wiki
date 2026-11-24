@@ -64,6 +64,19 @@ def build_parser():
     source.add_argument("--scene", default=None,
                         choices=["排位赛", "经典竞技场", "传奇竞技场"],
                         help="场景（默认按守阵来源自动判定：排位赛 / 竞技场）")
+    rules = parser.add_argument_group("Phase 4 模式与禁用名单")
+    rules.add_argument("--mode", default=None,
+                       help="模式：arena_classic / arena_legend / ranked（也认 classic、legend、5+1、rank 等别名；给定时自动推导场景并硬校验 5+1 主力上限）")
+    rules.add_argument("--ban-species", nargs="*", default=None, type=int,
+                       help="禁用精灵/本体 raceId（皮肤与本体互相归并）")
+    rules.add_argument("--ban-heroes", nargs="*", default=None, type=int,
+                       help="禁用英雄技 ID")
+    rules.add_argument("--ban-psychics", nargs="*", default=None, type=int,
+                       help="禁用通灵技 ID")
+    rules.add_argument("--rules-path", default=None,
+                       help="禁选配置 JSON 路径（默认 capture/recommend-rules.json；--mode 时自动合并）")
+    rules.add_argument("--no-saved-bans", action="store_true",
+                       help="不合并配置文件里的默认禁选，只用命令行给的")
     source.add_argument("--affix", type=int, default=None,
                         help="我方阵型加成 0–9（默认与守阵相同，对称口径）")
     args_group = parser.add_argument_group("候选与预算")
@@ -178,6 +191,9 @@ def main(argv=None):
             preset=args.preset, workers=args.jobs, top=args.top, verify=args.verify,
             verify_seeds=args.verify_seeds,
             allow_substitute=not args.no_substitute, affix=args.affix,
+            mode=args.mode, banned_species=args.ban_species or (),
+            banned_heroes=args.ban_heroes or (), banned_psychics=args.ban_psychics or (),
+            rules_path=args.rules_path, use_saved_bans=not args.no_saved_bans,
             max_candidates=args.max_candidates, coarse_seeds=args.coarse_seeds,
             fine_top_k=args.fine_top_k, fine_seeds=args.fine_seeds, seed_base=args.seed_base,
             enable_search=not args.no_search, search_rounds=args.search_rounds,

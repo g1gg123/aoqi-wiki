@@ -10,6 +10,7 @@ import { avatar } from "../assets.js";
 import { AFFIXES } from "../sim/consts.js";
 import { normalizeSide } from "../sim/side.js";
 import { getState, setSide, setState } from "../sim/store.js";
+import { HANDOFF_KEY, encodeHandoff, makeHandoff, modeForScene } from "../recommend/data.js";
 import {
   autoKeyOf, boardCells, clockText, cmdLabel, codeRows, configLines, downloadName, equipmentRows, isRunning,
   liveSide, modeLabel, opponentRows, panelRows, phaseHint, phaseText, pollDelay, sceneFor, skillRows, stateLines,
@@ -319,6 +320,32 @@ export async function render(c, query) {
       else setSide(1, normalizeSide(liveSide(detail, msg)));
       location.hash = "#/sim";
     });
+    // 一键推荐攻阵（Phase 4）：把当前实时守阵、推断的模式与场景、排位防御之力 bi 一起
+    // 交给 #/recommend（守阵通过 sessionStorage 传递，URL 只带 mode/bi，避免把长 JSON 塞进 hash）。
+    const recommendBtn = el("button", {
+      title: "把当前实时守阵、推断的模式与排位防御之力带到「推荐攻阵」页",
+    }, "一键推荐攻阵");
+    recommendBtn.addEventListener("click", () => {
+      const bi = detail.extra && detail.extra.defense_buff !== undefined
+        && detail.extra.defense_buff !== null ? Number(detail.extra.defense_buff) : null;
+      const inferredScene = scene || sceneFor(snap && snap.mode, getState().scene) || "";
+      const mode = modeForScene(inferredScene) || (snap && snap.mode === "paiwei"
+        ? "ranked" : "arena_classic");
+      const message = Object.assign({}, msg || {});
+      if (bi && message.defense_buff === undefined && message.bi === undefined) {
+        message.defense_buff = bi;
+      }
+      const handoff = makeHandoff({
+        source: "live", mode, scene: inferredScene || "经典竞技场", bi,
+        name: detail.name || (snap && snap.name) || "", uid: detail.uid,
+        formation: detail.formation || { ps: [], sc: {} },
+        names: detail.names || {}, opponent: message,
+      });
+      try { window.sessionStorage.setItem(HANDOFF_KEY, encodeHandoff(handoff)); }
+      catch (err) { /* 存不了也只影响交接参数，页面仍可手动选守阵 */ }
+      location.hash = "#/recommend?mode=" + encodeURIComponent(mode)
+        + (bi ? "&bi=" + encodeURIComponent(String(bi)) : "");
+    });
     const leftPvp = getState().left.pvp;
     const leftHint = leftPvp && leftPvp.code
       ? null
@@ -370,7 +397,7 @@ export async function render(c, query) {
             el("th", { class: "num" }, "战力"), el("th", {}, "身份")),
         petRows(pets, config))),
       warnBox([].concat(detail.warnings || [], config ? config.warnings || [] : [])),
-      el("div", { class: "controls" }, simBtn, downloadNode),
+      el("div", { class: "controls" }, simBtn, recommendBtn, downloadNode),
       leftHint,
       el("div", { class: "muted" }, "游戏导入时按本体匹配你的背包精灵；没有的精灵会空着。"
         + "实时对手只作敌方阵容来源，不是伤害公式依据。"));

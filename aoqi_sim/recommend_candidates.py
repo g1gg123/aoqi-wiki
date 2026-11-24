@@ -318,19 +318,29 @@ def _psychic_of(src, race):
     return value or None
 
 
-def _pick_psychic(src, inspected, preferred=None):
-    """通灵技：优先沿用模板/守阵的号（本方有对应通灵师时），否则用阵里第一只通灵师自己的号。"""
+def _pick_psychic(src, inspected, preferred=None, banned=()):
+    """通灵技：优先沿用模板/守阵的号（本方有对应通灵师且未禁用时），否则用阵里第一个未禁用号。"""
+    banned = set()
+    for value in banned or ():
+        try:
+            banned.add(int(value))
+        except (TypeError, ValueError):
+            continue
     own = []
     for item in inspected.get("mains") or ():
         race = item.get("r", item.get("race"))
         skill = _psychic_of(src, race)
-        if skill and skill not in own:
+        if skill and skill not in own and skill not in banned:
             own.append(skill)
     if preferred and preferred in own:
         return preferred, []
     if own:
+        if preferred and preferred in banned:
+            return own[0], ["通灵技 %s 在禁用名单（banned_psychics）里，改用 %s" % (preferred, own[0])]
         return own[0], ([] if not preferred else ["模板通灵技 %s 本方没有对应通灵师，改用 %s"
                                                  % (preferred, own[0])])
+    if preferred and preferred in banned:
+        return None, ["通灵技 %s 在禁用名单（banned_psychics）里，已去掉" % preferred]
     return None, ([] if not preferred else ["模板通灵技 %s 本方没有通灵师，已去掉" % preferred])
 
 
@@ -494,15 +504,27 @@ def _substitute(bases, by_base, used, target_race, allowed):
 
 
 def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of=None, bases=None,
-                         allow_substitute=True, hero_priority=HERO_PRIORITY):
-    """守阵骨架 → 我方阵容规格（`{mains, links, hero, psychic, transforms}`）；无解时返回原因。"""
+                         allow_substitute=True, hero_priority=HERO_PRIORITY, mode=None, bans=None):
+    """守阵骨架 → 我方阵容规格（`{mains, links, hero, psychic, transforms}`）；无解时返回原因。
+
+    Phase 4：bans 里的本体/精灵不参与迁移（视同「没有这只」，由安全替换池补位，替换池也排除禁用）。
+    """
+    from . import arena_config
+
+    _mode, _rule, _bans = lineup_mod._resolve_mode(mode, bans)
     maps = roster_maps(src, roster) if info is None else (info, by_base, base_of, bases)
     info, by_base, base_of, bases = maps
+    banned_ids = arena_config.expand_banned_species(_bans, base_of)
+    blocked = set(base for base in by_base
+                  if arena_config.species_is_banned(base, banned_ids, base_of))
+    allowed_bases = set(by_base) - blocked
     used, notes, missing = set(), [], []
+    if blocked:
+        notes.append("禁用名单：%d 只本体不参与迁移" % len(blocked))
     mains = []
     for item in skeleton.get("mains") or ():
         base = base_of(item["race"])
-        if base is not None and base in by_base and base not in used:
+        if base is not None and base in allowed_bases and base not in used:
             mains.append({"slot": item["slot"], "race": base})
             used.add(base)
         else:
@@ -512,7 +534,7 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
         base = base_of(item["race"]) if allow_substitute else None
         replacement = None
         if allow_substitute:
-            replacement = _substitute(bases, by_base, used, base or item["race"], set(by_base))
+            replacement = _substitute(bases, by_base, used, base or item["race"], allowed_bases)
         if replacement is None:
             return None, ["缺少本体 %s 且找不到可用替换" % (base or item["race"])]
         used.add(replacement)
@@ -533,14 +555,15 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
                           % (item["slot"] + 1, _name_of(bases, child_base)))
             continue
         chosen = None
-        if child_base is not None and owner_base in summoners and child_base in summoners[owner_base] \
+        if child_base is not None and child_base in allowed_bases \
+                and owner_base in summoners and child_base in summoners[owner_base] \
                 and child_base not in used:
             chosen = child_base
         elif allow_substitute:
             for candidate in sorted((summoners.get(owner_base) or {}), key=str):
-                if candidate in by_base and candidate not in used:
+                if candidate in allowed_bases and candidate not in used:
                     chosen = candidate
-                    notes.append("%d 号格：契约关系 %s → %s 不在召唤表，改为 %s"
+                    notes.append("%d 号格：契约关系 %s → %s 不在召唤表或已被禁用，改为 %s"
                                   % (item["slot"] + 1, _name_of(bases, owner_base),
                                      _name_of(bases, child_base), _name_of(bases, candidate)))
                     break
@@ -556,6 +579,10 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
         child_base = base_of(item["race"])
         if owner_base is None or child_base is None:
             continue
+        if child_base not in allowed_bases:
+            notes.append("%d 号格的同格附属 %s 在禁用名单里，已去掉"
+                          % (item["slot"] + 1, _name_of(bases, child_base)))
+            continue
         if child_base in used:
             notes.append("%d 号格的同格附属 %s 与队内本体重复，已去掉"
                           % (item["slot"] + 1, _name_of(bases, child_base)))
@@ -564,15 +591,20 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
         links.append({"kind": "神使", "owner_slot": item["owner_slot"], "slot": item["slot"],
                       "race": child_base})
     granted = _granted_for(src, mains, links)
+    banned_heroes = set(_bans.banned_heroes)
     hero = skeleton.get("hero")
     chosen_hero = None
-    if hero and hero in granted:
+    if hero and hero in granted and hero not in banned_heroes:
         chosen_hero = hero
     else:
-        chosen_hero = _first_priority(granted, hero_priority)
-        if hero and chosen_hero is not None:
+        chosen_hero = _first_priority(dict((key, value) for key, value in granted.items()
+                                           if key not in banned_heroes), hero_priority)
+        if hero and hero in banned_heroes and chosen_hero is not None:
+            notes.append("英雄技 %s 在禁用名单（banned_heroes）里，改用 %s" % (hero, chosen_hero))
+        elif hero and chosen_hero is not None:
             notes.append("英雄技 %s 本方授予不了，改用 %s" % (hero, chosen_hero))
-    psychic, psychic_notes = _pick_psychic(src, {"mains": mains}, skeleton.get("psychic"))
+    psychic, psychic_notes = _pick_psychic(src, {"mains": mains}, skeleton.get("psychic"),
+                                           banned=_bans.banned_psychics)
     notes.extend(psychic_notes)
     lineup = {"mains": mains, "links": links, "hero": chosen_hero, "psychic": psychic,
               "transforms": list(skeleton.get("transforms") or ())}
@@ -621,25 +653,42 @@ def _first_priority(granted, priority):
 
 # ---------------------------------------------------------------- 校验与修复
 
-def scene_limits(scene_name):
-    """场景的上阵上限 → (主精灵上限, 契约/召唤上限)；未知场景返回 (None, None)（不额外限制）。"""
-    text = lineup_mod.SCENE_LINEUPS.get(scene_name)
+def scene_limits(scene_name=None, mode=None):
+    """场景（或模式）的上阵上限 → (主精灵上限, 契约/召唤上限)；未知返回 (None, None)。
+
+    Phase 4：给 mode 时以模式规则为准（arena_legend = 5+1，main_limit 严格 5）。
+    """
+    from . import arena_config
+
+    text = None
+    if mode not in (None, ""):
+        text = arena_config.get_mode_rule(mode, bans=arena_config.EMPTY_BANS).lineup
+    elif scene_name:
+        text = lineup_mod.SCENE_LINEUPS.get(scene_name)
     if not text:
         return None, None
     main_limit, link_limit = (int(x) for x in str(text).split("+"))
     return main_limit, link_limit
 
 
-def trim_lineup(lineup, main_limit=None, link_limit=None, notes=None):
+def trim_lineup(lineup, main_limit=None, link_limit=None, notes=None, power_of=None):
     """按场景上限裁阵容（守阵迁移时 6 主也可能被搬进 5+1 的传奇竞技场）。
 
-    主精灵按格号保留前 N 只；被裁掉的主人的关联（契约/召唤/神使）一并去掉；关联再按上限截断。
+    主精灵默认按格号保留前 N 只；给了 power_of 时改为**保留战力最高的 N 只**（仍按原格号顺序输出），
+    避免把最强主力裁掉。被裁掉的主人的关联（契约/召唤/神使）一并去掉；关联再按上限截断。
     """
     notes = notes if notes is not None else []
     mains = sorted(lineup.get("mains") or (), key=lambda item: item.get("slot", 0))
     if main_limit is not None and len(mains) > main_limit:
-        dropped = mains[main_limit:]
-        mains = mains[:main_limit]
+        if callable(power_of):
+            keep = sorted(mains, key=lambda item: (-float(power_of(item.get("race")) or 0.0),
+                                                   item.get("slot", 0)))[:main_limit]
+            kept_slots = set(item.get("slot") for item in keep)
+            dropped = [item for item in mains if item.get("slot") not in kept_slots]
+            mains = [item for item in mains if item.get("slot") in kept_slots]
+        else:
+            dropped = mains[main_limit:]
+            mains = mains[:main_limit]
         notes.append("按场景上限只保留 %d 只主精灵（去掉 %s）"
                       % (main_limit, "、".join("%d 号格" % (item["slot"] + 1) for item in dropped)))
     kept = set(item.get("slot") for item in mains)
@@ -694,13 +743,126 @@ def lineup_of_code(decoded):
             "transforms": transforms}
 
 
-def validate_lineup(src, roster, lineup, base_of=None):
+
+
+def _count_errors(decoded, rule):
+    """模式上阵上限硬校验（主精灵 <= main_limit、契约/召唤 <= link_limit）。"""
+    if rule is None:
+        return []
+    plan = lineup_of_code(decoded)
+    mains = len(plan.get("mains") or ())
+    links = len([item for item in plan.get("links") or ()
+                 if item.get("kind") != "神使"])
+    errors = []
+    if mains > rule.main_limit:
+        errors.append("%s：主精灵最多 %d 只（现有 %d 只）"
+                      % (rule.label, rule.main_limit, mains))
+    if links > rule.link_limit:
+        errors.append("%s：契约/召唤精灵最多 %d 只（现有 %d 只）"
+                      % (rule.label, rule.link_limit, links))
+    return errors
+
+
+def _sanitize_bans(src, current, bans, base_of, by_base, bases, notes):
+    """把禁用名单从阵容规格里剔除/替换（就地修改 current，并在 notes 写中文原因）。"""
+    from . import arena_config
+
+    if bans.is_empty():
+        return
+    banned_ids = arena_config.expand_banned_species(bans, base_of)
+    blocked = set(base for base in by_base
+                  if arena_config.species_is_banned(base, banned_ids, base_of))
+    if not blocked:
+        return
+    allowed = set(by_base) - blocked
+    used = set()
+    for item in current.get("links") or ():
+        base = base_of(item.get("race"))
+        if base is not None:
+            used.add(base)
+    kept = []
+    for item in current.get("mains") or ():
+        base = base_of(item.get("race"))
+        if base is not None and base in blocked:
+            slot = item.get("slot", -1)
+            replacement = _substitute(bases, by_base, used, base, allowed)
+            if replacement is None:
+                notes.append("禁用名单：%d 号格 %s 没有可用替换，已去掉"
+                              % (slot + 1, _name_of(bases, base)))
+                continue
+            notes.append("禁用名单：%d 号格 %s 替换为 %s"
+                          % (slot + 1, _name_of(bases, base), _name_of(bases, replacement)))
+            item = dict(item, race=replacement)
+            base = replacement
+        used.add(base)
+        kept.append(item)
+    current["mains"] = kept
+    links = []
+    for item in current.get("links") or ():
+        base = base_of(item.get("race"))
+        if base is not None and base in blocked:
+            notes.append("禁用名单：%d 号格的%s %s 已去掉"
+                          % (item.get("slot", -1) + 1, item.get("kind") or "关联",
+                             _name_of(bases, base)))
+            continue
+        links.append(item)
+    current["links"] = links
+    banned_heroes = set(bans.banned_heroes)
+    if current.get("hero") in banned_heroes:
+        granted = _granted_for(src, current.get("mains") or (), current.get("links") or ())
+        usable = dict((key, value) for key, value in (granted or {}).items()
+                      if key not in banned_heroes)
+        replacement = _first_priority(usable, HERO_PRIORITY)
+        notes.append("禁用名单：英雄技 %s 已%s"
+                      % (current.get("hero"),
+                         ("改为 %s" % replacement) if replacement else "去掉（队内没有可用授予者）"))
+        current["hero"] = replacement
+    if current.get("psychic") in set(bans.banned_psychics):
+        psychic, psychic_notes = _pick_psychic(src, {"mains": current.get("mains") or ()},
+                                               None, banned=bans.banned_psychics)
+        current["psychic"] = psychic
+        notes.extend(psychic_notes)
+
+
+def _owned_power_of(by_base, base_of=None):
+    """本体 → 背包最强实例战力（power_max 优先；缺时退回 power）。"""
+    powers = {}
+    for base, pets in (by_base or {}).items():
+        values = []
+        for pet in pets or ():
+            value = pet.get("power_max") or pet.get("power")
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = 0.0
+            values.append(value)
+        powers[base] = max(values) if values else 0.0
+
+    def power_of(race):
+        try:
+            power = powers.get(int(race))
+        except (TypeError, ValueError):
+            return 0.0
+        if power is None and callable(base_of):
+            try:
+                power = powers.get(int(base_of(race)))
+            except (TypeError, ValueError):
+                power = None
+        return float(power or 0.0)
+
+    return power_of
+
+
+def validate_lineup(src, roster, lineup, base_of=None, mode=None, bans=None, power_of=None):
     """阵容规格 → (阵型代码, 解码结构, notes, errors, 修复后的阵容)；逐个去掉可选部件直到通过门禁。
 
-    修复顺序见 `REPAIR_ORDER`：元能技/幻元技 → 同格携带（`kind == "神使"`）→ 契约/召唤
-    （`kind ∈ {契约, 召唤}`）→ 英雄技。返回的第 5 项是**最终**阵容（已剔除被砍掉的部件），
-    与 `lineup_of_code(decoded)` 等价（单测两边都对）；调用方据此校验元数据与代码一致。
+    Phase 4：给 mode 时按模式上阵上限裁剪（传奇 5+1 先裁到 5 主），并按禁用名单剔除/替换
+    banned_species（含皮肤归并）、切换 banned_heroes / banned_psychics；返回的候选 100% 过
+    带模式与禁选的合法性门禁。修复顺序见 REPAIR_ORDER。
     """
+    from . import arena_config
+
+    _mode, _rule, _bans = lineup_mod._resolve_mode(mode, bans)
     current = {"mains": list(lineup.get("mains") or ()),
                "links": list(lineup.get("links") or ()),
                "hero": lineup.get("hero"), "psychic": lineup.get("psychic"),
@@ -708,6 +870,21 @@ def validate_lineup(src, roster, lineup, base_of=None):
     if not current["mains"]:
         return None, None, [], ["阵里没有主精灵"], current
     notes = []
+    maps = None
+    if (_rule is not None and len(current["mains"]) > _rule.main_limit) or not _bans.is_empty():
+        maps = roster_maps(src, roster)
+        info, by_base, base_of_fn, bases = maps
+        base_of = base_of or base_of_fn
+    if _rule is not None:
+        if power_of is None and maps is not None:
+            power_of = _owned_power_of(by_base, base_of)
+        trimmed = trim_lineup(current, _rule.main_limit, _rule.link_limit, notes,
+                              power_of=power_of)
+        current.update({"mains": trimmed["mains"], "links": trimmed["links"]})
+    if not _bans.is_empty():
+        _sanitize_bans(src, current, _bans, base_of, by_base, bases, notes)
+        if not current["mains"]:
+            return None, None, notes, ["禁用名单把主精灵全部剔除了"], current
     for _round in range(len(REPAIR_ORDER) + 1):
         try:
             code, decoded = code_from_lineup(current["mains"], current["links"], current["hero"],
@@ -716,7 +893,9 @@ def validate_lineup(src, roster, lineup, base_of=None):
             return None, None, notes, ["阵型代码生成失败：%s" % exc], current
         if not roundtrip_ok(code):
             return None, None, notes, ["阵型代码往返校验失败（encode→decode 不一致）"], current
-        errors = lineup_mod._validate_decoded_formation(src, code, roster, None, warnings=notes)
+        errors = lineup_mod._validate_decoded_formation(src, code, roster, None, warnings=notes,
+                                                        mode=_mode, bans=_bans)
+        errors += _count_errors(decoded, _rule)
         if not errors:
             return code, decoded, notes, [], current
         text = "；".join(str(item) for item in errors)
@@ -755,18 +934,32 @@ def _candidate(code, decoded, source, label, meta, notes, affix=None):
 def generate_candidates(src, roster, capture_dir=None, opponent=None, template_codes=(),
                         max_candidates=100, allow_substitute=True, include_capture=True,
                         include_templates=True, hero_priority=HERO_PRIORITY, log=None,
-                        scene_name=None, min_mains=3):
+                        scene_name=None, min_mains=3, mode=None, bans=None):
     """生成候选（来源 A + 来源 B 合并去重），返回 (候选列表, 统计)。
 
     `opponent` 不给时先看 `capture_dir` 里有哪些守阵；`scene_name` 给定时按该场景的上阵上限
     裁阵容（例如传奇竞技场 5+1，6 主守阵搬过来要裁到 5 主）；`min_mains` 之下的守阵（残局/坏抓包）不当模板。
+
+    Phase 4：给 mode 时按模式规则（含 5+1 主力上限）与禁用名单生成；所有产出候选都过
+    带模式+禁选的 `lineup` 硬校验（banned_species 剔除/安全替换、banned_heroes/psychics 切换）。
     """
-    main_limit, link_limit = scene_limits(scene_name)
+    from . import arena_config
+
+    _mode, _rule, _bans = lineup_mod._resolve_mode(mode, bans)
+    if _rule is not None:
+        if scene_name in (None, ""):
+            scene_name = _rule.scene
+        elif scene_name != _rule.scene:
+            raise ValueError("模式与场景不一致：%s 对应「%s」，收到「%s」"
+                             % (_rule.label, _rule.scene, scene_name))
+    main_limit, link_limit = scene_limits(scene_name, mode=_mode)
     log = log or (lambda *_args, **_kwargs: None)
     info, by_base, base_of, bases = roster_maps(src, roster)
     stats = {"templates_seen": 0, "source_a": 0, "source_b": 0, "skipped": 0,
              "skipped_reasons": {}, "deduped": 0, "truncated": False, "substitutions": 0,
-             "repairs": 0, "capture": {}, "warnings": []}
+             "repairs": 0, "capture": {}, "warnings": [],
+             "mode": _mode, "bans": _bans.to_dict()}
+    power_of = _owned_power_of(by_base, base_of)
     candidates, seen = [], set()
 
     def skip(reason):
@@ -801,11 +994,14 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                 continue
             lineup = _lineup_from_decoded(decoded, inspected, src, hero_priority)
             lineup_notes = []
-            lineup = trim_lineup(lineup, main_limit, link_limit, lineup_notes)
+            lineup = trim_lineup(lineup, main_limit, link_limit, lineup_notes,
+                                 power_of=power_of)
             if len(lineup["mains"]) < min_mains:
                 skip("模板主精灵不足 %d 只" % min_mains)
                 continue
-            code, final, notes, errors, _repaired = validate_lineup(src, roster, lineup, base_of)
+            code, final, notes, errors, _repaired = validate_lineup(src, roster, lineup, base_of,
+                                                                     mode=_mode, bans=_bans,
+                                                                     power_of=power_of)
             notes = lineup_notes + notes
             if code is None:
                 skip("模板不合法：%s" % (errors[0] if errors else ""))
@@ -830,17 +1026,17 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                 continue
             lineup, notes = lineup_from_skeleton(src, roster, skeleton, info, by_base, base_of, bases,
                                                  allow_substitute=allow_substitute,
-                                                 hero_priority=priority)
+                                                 hero_priority=priority, mode=_mode, bans=_bans)
             if lineup is None:
                 skip(notes[0] if notes else "守阵无法迁移")
                 continue
             stats["substitutions"] += sum(1 for note in notes if "替换为" in note)
-            lineup = trim_lineup(lineup, main_limit, link_limit, notes)
+            lineup = trim_lineup(lineup, main_limit, link_limit, notes, power_of=power_of)
             if len(lineup["mains"]) < min_mains:
                 skip("迁移后的主精灵不足 %d 只" % min_mains)
                 continue
             code, final, repair_notes, errors, _repaired = validate_lineup(
-                src, roster, lineup, base_of)
+                src, roster, lineup, base_of, mode=_mode, bans=_bans, power_of=power_of)
             if code is None:
                 skip("迁移后不合法：%s" % (errors[0] if errors else ""))
                 continue

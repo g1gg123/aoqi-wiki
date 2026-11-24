@@ -1420,6 +1420,29 @@ async function main() {
     }
   }
 
+  // ---- 推荐攻阵页（#/recommend）：纯函数自检 + 真实模块运行期自检 ----
+  // 两个文件都能被 import（失败时 throw）；CLI 单独运行时会自己打印通过数并 exit 1。
+  for (const name of ["recommend/data.selftest.mjs", "recommend/pages.selftest.mjs"]) {
+    const url = pathToFileURL(path.join(base, name)).href;
+    const lines = [];
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = (...args) => { lines.push(args.join(" ")); };
+    console.error = (...args) => { lines.push(args.join(" ")); };
+    let failure = null;
+    try {
+      await import(url);
+    } catch (err) {
+      failure = err && err.message ? err.message : String(err);
+    } finally {
+      console.log = originalLog;
+      console.error = originalError;
+    }
+    const summary = lines.filter((line) => /自检|失败/.test(line)).join("；");
+    check("推荐攻阵页自检：" + name, !failure, failure || summary || "没有输出");
+    for (const line of lines) console.log("  [推荐自检] " + line);
+  }
+
   const failed = results.filter((r) => !r.ok);
   console.log("");
   console.log("前端自检：%d 项通过，%d 项失败", results.length - failed.length, failed.length);

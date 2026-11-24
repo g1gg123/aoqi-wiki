@@ -37,10 +37,14 @@ from . import arena_jobs
 from . import avatar_jobs
 from . import forms as forms_mod
 from . import model_jobs, model_sync
+from . import recommend as recommend_mod
+from . import recommend_eval as recommend_eval_mod
+from . import recommend_jobs as recommend_jobs_mod
+from . import recommend_sweep as recommend_sweep_mod
 from . import roster_jobs
 from . import trial_replay, webdata, webjobs
 from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
-                     lineup_from_opponent, trial_input)
+                     _summon_pairs, lineup_from_opponent, trial_input)
 from .model import PANEL_KEYS
 from .trial_replay import TrialReplayError
 from .webdata import WebDataError
@@ -59,6 +63,12 @@ ENCODED_NOTE = "导出代码待游戏验证"
 # 两个工具都走 pktmon 抓包，所以同一时间只允许一个任务（见 _running_capture_job）。
 ARENA_JOB_RUNNER = None
 ROSTER_JOB_RUNNER = None
+
+#: Phase 4 推荐/扫榜：规则配置文件路径与任务管理器（测试可注入）
+RECOMMEND_RULES_PATH = None
+RECOMMEND_MANAGER = None
+_RECOMMEND_LOCK = threading.Lock()
+_RECOMMEND_MANAGERS = {}
 # 头像补齐任务的启动方式：None = avatar_jobs.default_runner（不需要管理员、无窗口）。
 # 测试里 monkeypatch 成假函数，**绝不真起 FFDec、不触网**。
 AVATAR_JOB_RUNNER = None
@@ -277,11 +287,11 @@ def _first(query, name):
     return value
 
 
-def _int_arg(query, name, label, low=None, high=None):
-    """查询参数里的整数：缺省返回 None；不是整数或超出范围时报中文 400。"""
+def _int_arg(query, name, label, low=None, high=None, default=None):
+    """查询参数里的整数：缺省返回 default（默认 None）；不是整数或超出范围时报中文 400。"""
     raw = _first(query, name)
     if raw is None or str(raw).strip() == "":
-        return None
+        return default
     try:
         value = int(str(raw).strip())
     except (TypeError, ValueError):
@@ -2523,6 +2533,289 @@ def _live_config(sim, key):
     return config
 
 
+# ---------------------------------------------------------------- 推荐攻阵（Phase 4）
+
+def _recommend_rules_path(program_dir):
+    """禁选配置持久化路径（测试可注入 RECOMMEND_RULES_PATH）。"""
+    return RECOMMEND_RULES_PATH or arena_config.default_rules_path(program_dir)
+
+
+def _recommend_rules_get(program_dir):
+    try:
+        return arena_config.rules_view(path=_recommend_rules_path(program_dir))
+    except arena_config.ModeRuleError as exc:
+        raise WebDataError(str(exc))
+
+
+def _recommend_rules_post(body, headers, program_dir):
+    """POST /api/recommend/rules：更新一个模式的禁用名单（落盘 JSON）。"""
+    _check_local_origin(headers)
+    if not isinstance(body, dict):
+        raise WebDataError("请求体应为 JSON 对象")
+    try:
+        mode = arena_config.normalize_mode(body.get("mode"))
+        ban = arena_config.BanList(body.get("banned_species"), body.get("banned_heroes"),
+                                   body.get("banned_psychics"))
+        path = _recommend_rules_path(program_dir)
+        arena_config.save_mode_bans(mode, ban.banned_species, ban.banned_heroes,
+                                    ban.banned_psychics, path=path)
+        view = arena_config.rules_view(path=path)
+    except arena_config.ModeRuleError as exc:
+        raise WebDataError(str(exc))
+    view["updated"] = {"mode": mode, "bans": ban.to_dict()}
+    return view
+
+
+def _recommend_capture_dir(sim, program_dir):
+    base = getattr(sim, "capture_dir", None) if sim is not None else None
+    return os.path.join(os.path.abspath(base or program_dir), "capture")
+
+
+def _recommend_arena_data(sim, program_dir, file_name=None):
+    directory = _recommend_capture_dir(sim, program_dir)
+    try:
+        return arena_mod.load(directory, name=file_name)
+    except (KeyError, OSError, ValueError) as exc:
+        raise WebDataError("读取守阵库失败（%s）：%s" % (directory, exc))
+
+
+def _recommend_opponents(sim, program_dir, flat):
+    """GET /api/recommend/opponents：184 守阵库列表（模式过滤 + 模糊搜索 + 分页）。"""
+    mode = recommend_sweep_mod.normalize_sweep_mode(flat.get("mode"), default="all")
+    query = flat.get("q") or flat.get("query") or ""
+    limit = _int_arg(flat, "limit", "limit", low=1, high=500, default=50)
+    offset = _int_arg(flat, "offset", "offset", low=0, default=0)
+    file_name = flat.get("file") or None
+    data = _recommend_arena_data(sim, program_dir, file_name)
+    rows = []
+    for task in data.get("tasks") or ():
+        if mode != recommend_sweep_mod.MODE_ALL:
+            if arena_config.mode_of_scene(task.get("scene")) != mode:
+                continue
+        for defend in task.get("defends") or ():
+            summary = recommend_sweep_mod.opponent_summary(task, defend)
+            if not recommend_sweep_mod._match_query(summary, query):
+                continue
+            try:
+                light, names, _warnings = arena_mod.formation_of(defend)
+            except Exception:                               # noqa: BLE001 - 单条坏数据不拖垮列表
+                light, names = {"ps": [], "sc": {}}, {}
+            summary["formation"] = light
+            summary["names"] = names
+            summary["pets_count"] = len(defend.get("pets") or ())
+            rows.append(summary)
+    rows.sort(key=lambda item: (item.get("task") or "", item.get("rank") is None,
+                                item.get("rank") if item.get("rank") is not None else 10 ** 6,
+                                str(item.get("opponent_id"))))
+    total = len(rows)
+    page = rows[offset:offset + limit]
+    return {"ok": True, "available": True, "mode": mode,
+            "mode_label": recommend_sweep_mod.mode_label(mode),
+            "query": query, "total": total, "limit": limit, "offset": offset,
+            "count": len(page), "opponents": page,
+            "by_mode": _recommend_mode_counts(data),
+            "rules": arena_config.mode_presets(),
+            "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+            "redlines": list(arena_config.REDLINES), "warnings": list(data.get("warnings") or ())}
+
+
+def _recommend_mode_counts(data):
+    counts = {}
+    for task in data.get("tasks") or ():
+        key = arena_config.SCENE_MODES.get(task.get("scene"))
+        if key is None:
+            continue
+        counts[key] = counts.get(key, 0) + len(task.get("defends") or ())
+    return counts
+
+
+def _recommend_live_opponent(sim):
+    """GET /api/recommend/live-opponent：当前最新实时守阵（只读，无数据返回 available=false）。"""
+    watcher = _live_watcher(sim)
+    state = watcher.state() if hasattr(watcher, "state") else {}
+    latest = (state or {}).get("latest")
+    empty = {"ok": True, "available": False, "reason": "还没有实时守阵快照：先在 #/live 开始监听并查看对手守阵",
+             "mode": None, "scene": None, "defense_buff": None, "bi": None,
+             "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+             "redlines": list(arena_config.REDLINES)}
+    if not latest:
+        return empty
+    try:
+        raw = watcher.snapshot(latest)
+    except Exception:                                      # noqa: BLE001 - 快照过期按无数据
+        raw = None
+    if not isinstance(raw, dict):
+        return empty
+    item = raw.get("item") or {}
+    live_mode = raw.get("mode")
+    mode = {"paiwei": arena_config.MODE_RANKED,
+            "arena": arena_config.MODE_ARENA_CLASSIC}.get(live_mode)
+    scene = arena_config.scene_of_mode(mode) if mode else None
+    buff = recommend_eval_mod._as_int(item.get("buff_id")) if live_mode == "paiwei" else None
+    message = {"uid": raw.get("uid"), "name": raw.get("name") or "",
+               "cf": item.get("formation") or {}, "cl": item.get("pets") or []}
+    opponent = message
+    try:
+        opponent = recommend_eval_mod.normalize_opponent(
+            dict(message, defense_buff=buff) if buff is not None else message)
+    except (TypeError, ValueError):                        # noqa: BLE001 - 结构异常时退回原始消息
+        opponent = message
+    return {"ok": True, "available": True, "fingerprint": raw.get("key"),
+            "updated_at": raw.get("found_at"), "live_mode": live_mode,
+            "mode": mode, "mode_label": arena_config.mode_label(mode) if mode else None,
+            "scene": scene, "defense_buff": buff, "bi": buff,
+            "uid": raw.get("uid"), "name": raw.get("name") or "",
+            "cmd": raw.get("cmd"), "power": raw.get("power"),
+            "status": "新守阵" if (state or {}).get("latest") == latest else "已更新",
+            "formation": raw.get("formation") or {"ps": [], "sc": {}},
+            "names": raw.get("names") or {},
+            "opponent": opponent,
+            "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+            "redlines": list(arena_config.REDLINES)}
+
+
+def _recommend_context(sim):
+    """用 SimContext 已加载的资源拼一份 recommend_eval 的 context（不重复解析 SWF）。"""
+    if sim is None:
+        raise SimUnavailable("服务未启用模拟功能，无法运行推荐任务")
+    src = sim.src()
+    roster_path = os.path.join(os.path.abspath(sim.roster_dir), "output", "roster.json")
+    roster = recommend_eval_mod.load_roster(roster_path)
+    return {"src": src, "plugins": sim.plugins(), "presets": sim.presets(),
+            "roster": roster, "handler_races": sim.handler_races(),
+            "summon_pairs": _summon_pairs(src),
+            "cache_dir": sim.cache_dir, "program_dir": sim.program_dir,
+            "roster_path": roster_path, "offline": True, "load_seconds": 0.0}
+
+
+def _recommend_manager(sim, program_dir):
+    """推荐/扫榜任务管理器（按目录隔离缓存；测试可注入 RECOMMEND_MANAGER）。"""
+    if RECOMMEND_MANAGER is not None:
+        return RECOMMEND_MANAGER
+    capture = _recommend_capture_dir(sim, program_dir)
+    roster_dir = os.path.abspath(getattr(sim, "roster_dir", None) or program_dir)
+    roster_path = os.path.join(roster_dir, "output", "roster.json")
+    key = (id(sim), os.path.abspath(program_dir), capture, roster_path)
+    with _RECOMMEND_LOCK:
+        manager = _RECOMMEND_MANAGERS.get(key)
+        if manager is None:
+            manager = recommend_jobs_mod.JobManager(
+                context_factory=(lambda: _recommend_context(sim)),
+                capture_dir=capture, program_dir=program_dir, roster_path=roster_path,
+                rules_path=_recommend_rules_path(program_dir))
+            _RECOMMEND_MANAGERS[key] = manager
+        return manager
+
+
+def _recommend_jobs_list(sim, program_dir, flat, default_kind=None):
+    kind = flat.get("kind") or default_kind
+    limit = _int_arg(flat, "limit", "limit", low=1, high=200, default=20)
+    manager = _recommend_manager(sim, program_dir)
+    return {"ok": True, "jobs": manager.list(kind=kind, limit=limit),
+            "running": [item["job_id"] for item in manager.running()],
+            "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+            "redlines": list(arena_config.REDLINES)}
+
+
+def _recommend_job_get(sim, program_dir, job_id):
+    manager = _recommend_manager(sim, program_dir)
+    job = manager.get(job_id)
+    if job is None:
+        raise NotFound("找不到推荐任务：%s" % job_id)
+    return job
+
+
+def _recommend_job_start(sim, body, headers, program_dir, kind):
+    _check_local_origin(headers)
+    manager = _recommend_manager(sim, program_dir)
+    try:
+        if kind == "sweep":
+            job = manager.start_sweep(body)
+        else:
+            job = manager.start_recommend(body)
+    except recommend_jobs_mod.JobError as exc:
+        raise WebDataError(str(exc))
+    except (arena_config.ModeRuleError, recommend_sweep_mod.SweepError, ValueError) as exc:
+        raise WebDataError(str(exc))
+    return job
+
+
+def _recommend_job_cancel(sim, program_dir, job_id, headers):
+    _check_local_origin(headers)
+    manager = _recommend_manager(sim, program_dir)
+    job = manager.cancel(job_id)
+    if job is None:
+        raise NotFound("找不到推荐任务：%s" % job_id)
+    return {"ok": True, "job": job}
+
+
+def _recommend_build_gaps(sim, program_dir, body):
+    """POST /api/recommend/build-gaps：攻阵（lineup / formation_code）+ 可选守阵 → 养成差异。"""
+    if not isinstance(body, dict):
+        raise WebDataError("请求体应为 JSON 对象")
+    roster_path = os.path.join(os.path.abspath(getattr(sim, "roster_dir", None) or program_dir),
+                              "output", "roster.json")
+    try:
+        result = recommend_jobs_mod.analyze_build_gaps(
+            attacker=body.get("lineup"), code=body.get("formation_code") or body.get("code"),
+            opponent=body.get("opponent"), roster_path=roster_path,
+            mode=body.get("mode"), bans=body.get("bans"))
+    except (ValueError, arena_config.ModeRuleError) as exc:
+        raise WebDataError(str(exc))
+    return result
+
+
+def _recommend_formation_code(sim, body):
+    """POST /api/recommend/formation-code：lineup → AQ…LEGEND + 往返校验。"""
+    if not isinstance(body, dict):
+        raise WebDataError("请求体应为 JSON 对象")
+    code = body.get("code")
+    try:
+        if code:
+            decoded = decode(str(code).strip())
+            normalized = encode(decoded)
+            roundtrip = normalized == str(code).strip()
+            return {"ok": True, "formation_code": str(code).strip(),
+                    "normalized_code": normalized, "code_roundtrip_ok": roundtrip,
+                    "lineup": recommend_candidates_lineup(decoded),
+                    "redlines": list(arena_config.REDLINES),
+                    "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+                    "note": arena_config.REDLINE_PROGRESSION}
+        lineup = body.get("lineup")
+        if not isinstance(lineup, dict):
+            raise WebDataError("需要 lineup（{mains, links, hero, psychic, transforms}）或 code")
+        mains = lineup.get("mains") or []
+        if not isinstance(mains, list) or not mains:
+            raise WebDataError("lineup.mains 不能为空")
+        affix = body.get("affix", lineup.get("affix", 0))
+        if isinstance(affix, bool) or not isinstance(affix, int) or not 0 <= affix <= 9:
+            raise WebDataError("affix 应为 0–9 的整数")
+        code_out, decoded = recommend_jobs_mod.cand_mod.code_from_lineup(
+            mains, lineup.get("links") or (), lineup.get("hero"), lineup.get("psychic"),
+            lineup.get("transforms") or (), affix=affix)
+    except (ValueError, TypeError) as exc:
+        if isinstance(exc, WebDataError):
+            raise
+        raise WebDataError("阵型代码生成失败：%s" % exc)
+    except Exception as exc:                                # noqa: BLE001 - 编解码失败给人话
+        raise WebDataError("阵型代码生成失败：%s：%s" % (type(exc).__name__, exc))
+    return {"ok": True, "formation_code": code_out,
+            "normalized_code": code_out,
+            "code_roundtrip_ok": recommend_jobs_mod.cand_mod.roundtrip_ok(code_out),
+            "lineup": recommend_candidates_lineup(decoded),
+            "redlines": list(arena_config.REDLINES),
+            "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+            "note": arena_config.REDLINE_PROGRESSION}
+
+
+def recommend_candidates_lineup(decoded):
+    """解码结构 → 公开阵容元数据（沿用 recommend_candidates.lineup_of_code 的口径）。"""
+    try:
+        return recommend_jobs_mod.cand_mod.lineup_of_code(decoded)
+    except Exception:                                       # noqa: BLE001 - 元数据只作展示
+        return None
+
+
 # ---------------------------------------------------------------- 新精灵头像的自动检查与后台补齐
 
 class AvatarJobError(WebDataError):
@@ -4137,6 +4430,22 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
         if path == "/api/arena/stats":
             return _arena_stats(need_sim(), _first(flat, "task"), _first(flat, "group"),
                                 _first(flat, "file"))
+        # 推荐攻阵（Phase 4）：规则/守阵库/实时守阵/异步任务/养成差异/阵型代码
+        if path == "/api/recommend/rules":
+            return _recommend_rules_get(program_dir)
+        if path == "/api/recommend/opponents":
+            return _recommend_opponents(sim, program_dir, flat)
+        if path == "/api/recommend/live-opponent":
+            return _recommend_live_opponent(sim)
+        if path == "/api/recommend/jobs":
+            return _recommend_jobs_list(sim, program_dir, flat, default_kind="recommend")
+        if path.startswith("/api/recommend/jobs/"):
+            return _recommend_job_get(sim, program_dir, path[len("/api/recommend/jobs/"):])
+        if path == "/api/recommend/sweep/jobs":
+            return _recommend_jobs_list(sim, program_dir, flat, default_kind="sweep")
+        if path.startswith("/api/recommend/sweep/jobs/"):
+            return _recommend_job_get(sim, program_dir,
+                                      path[len("/api/recommend/sweep/jobs/"):])
         # 实时对手（#/live）：采集只读内存，不需要 SimContext；详情/配置才按需用官方资源
         if path == "/api/live/state":
             return _live_state(sim)
@@ -4165,6 +4474,22 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
             return _formation_decode(body)
         if path == "/api/formation/encode":
             return _formation_encode(sim, body)
+        if path == "/api/recommend/rules":
+            return _recommend_rules_post(body, headers, program_dir)
+        if path == "/api/recommend/build-gaps":
+            return _recommend_build_gaps(sim, program_dir, body)
+        if path == "/api/recommend/formation-code":
+            return _recommend_formation_code(sim, body)
+        if path == "/api/recommend/jobs":
+            return _recommend_job_start(sim, body, headers, program_dir, "recommend")
+        if path.startswith("/api/recommend/jobs/") and path.endswith("/cancel"):
+            job_id = path[len("/api/recommend/jobs/"):-len("/cancel")]
+            return _recommend_job_cancel(sim, program_dir, job_id, headers)
+        if path == "/api/recommend/sweep/jobs":
+            return _recommend_job_start(sim, body, headers, program_dir, "sweep")
+        if path.startswith("/api/recommend/sweep/jobs/") and path.endswith("/cancel"):
+            job_id = path[len("/api/recommend/sweep/jobs/"):-len("/cancel")]
+            return _recommend_job_cancel(sim, program_dir, job_id, headers)
         if path == "/api/arena/jobs/start":
             return _arena_jobs_start(need_sim(), body, headers)
         if path == "/api/roster/jobs/start":
@@ -4218,7 +4543,9 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
             """异常 → HTTP 状态码：模拟资源不可用 503，布阵/路径/代码/养成编码问题 400，找不到 404。"""
             if isinstance(e, (LineupError, TrialReplayError)):
                 self._json(400, {"error": str(e), "details": list(e.details)})
-            elif isinstance(e, (WebDataError, FormationCodeError, PanelError)):
+            elif isinstance(e, (WebDataError, FormationCodeError, PanelError,
+                               arena_config.ModeRuleError, recommend_jobs_mod.JobError,
+                               recommend_sweep_mod.SweepError)):
                 payload = {"error": str(e)}
                 code = getattr(e, "code", None)        # 头像同步用它区分 cooldown/no_renderer/launch
                 if code:

@@ -424,10 +424,17 @@ class DefenderCache(object):
     所以同一份缓存在多场、多候选之间串行复用不会污染（单测里连跑多场再回头重跑第 0 颗种子验证）。
     """
 
-    def __init__(self, context, opponent, scene_name=DEFAULT_SCENE):
+    def __init__(self, context, opponent, scene_name=DEFAULT_SCENE, mode=None):
+        self.mode, rule, _bans = lineup_mod._resolve_mode(mode)
+        if rule is not None:
+            if scene_name in (None, ""):
+                scene_name = rule.scene
+            elif scene_name != rule.scene:
+                raise ValueError("模式与场景不一致：%s 对应「%s」，收到「%s」"
+                                 % (rule.label, rule.scene, scene_name))
         self.context = context
         self.opponent = opponent
-        self.scene_name = scene_name
+        self.scene_name = scene_name or DEFAULT_SCENE
         src = context["src"]
         plugins = context["plugins"]
         started = time.perf_counter()
@@ -493,7 +500,8 @@ class DefenderCache(object):
         except (ValueError, TypeError):
             buff_name = None
         return {"uid": self.opponent.get("uid"), "name": self.opponent.get("name"),
-                "scene": self.scene_name, "defense_buff": buff_id,
+                "scene": self.scene_name, "mode": self.mode,
+                "defense_buff": buff_id,
                 "defense_buff_name": buff_name,
                 "affix": self.affix, "unit_count": len(units), "units": units,
                 "hero_skill": (self.extra or {}).get("hero_skill"),
@@ -503,16 +511,17 @@ class DefenderCache(object):
                 "warnings": list(self.warnings)}
 
 
-def build_input(cache, code, affix=None):
+def build_input(cache, code, affix=None, mode=None, bans=None):
     """候选阵型代码 → (战斗输入, warnings)；与 `lineup.pvp_input(...)` 同口径（敌方走缓存）。
 
+    Phase 4：mode/bans 缺省时沿用 `cache.mode` / 空名单；给定时按模式与禁用名单硬校验。
     整段装配包在 `memoized_registry()` 里：图鉴索引只重建一次（见该上下文管理器的说明）。
     """
     with memoized_registry():
-        return _build_input(cache, code, affix)
+        return _build_input(cache, code, affix, mode=mode, bans=bans)
 
 
-def _build_input(cache, code, affix=None):
+def _build_input(cache, code, affix=None, mode=None, bans=None):
     """`build_input` 的实现体（不加记忆化，便于单测直接比对两种口径）。
 
     唯一有意的差别：`sources.left_spec.unit_roles` 不填（那是给前端预览用的角色表，
@@ -525,12 +534,18 @@ def _build_input(cache, code, affix=None):
     presets = context["presets"]
     roster = context["roster"]
     scene_name = cache.scene_name
+    effective_mode = mode if mode is not None else cache.mode
+    _mode, _rule, _bans = lineup_mod._resolve_mode(effective_mode, bans)
+    if _rule is not None and _rule.scene != scene_name:
+        raise LineupError("模式与场景不一致：%s 对应「%s」，缓存场景是「%s」"
+                          % (_rule.label, _rule.scene, scene_name))
     if scene_name not in lineup_mod.PVP_SCENES:
         raise LineupError("PVP 场景只能是：%s" % "、".join(lineup_mod.PVP_SCENES))
     left_affix = cache.affix if affix is None else int(affix)
     relation_warnings = []
     errors = lineup_mod._validate_decoded_formation(src, code, roster, None,
-                                                    warnings=relation_warnings, extras=None)
+                                                    warnings=relation_warnings, extras=None,
+                                                    mode=_mode, bans=_bans)
     if errors:
         raise LineupError("左阵不合法", errors)
     warnings = relation_warnings + list(cache.warnings)
@@ -753,11 +768,13 @@ _WORKER = {}
 
 
 def worker_config(cache_dir=None, program_dir=None, roster_path=None, opponent=None,
-                  scene_name=DEFAULT_SCENE, affix=None, offline=True):
-    """拼一份可 pickle 的 Worker 配置（只含路径与守阵规格，绝不放 `src`）。"""
+                  scene_name=DEFAULT_SCENE, affix=None, offline=True, mode=None, bans=None):
+    """拼一份可 pickle 的 Worker 配置（只含路径、守阵规格与模式/禁选，绝不放 `src`）。"""
+    ban = lineup_mod._resolve_mode(mode, bans)[2]
     return {"cache_dir": cache_dir, "program_dir": program_dir, "roster_path": roster_path,
             "offline": bool(offline), "opponent": opponent,
-            "scene_name": scene_name, "affix": affix}
+            "scene_name": scene_name, "affix": affix,
+            "mode": mode, "bans": ban.to_dict()}
 
 
 def worker_init(config):
@@ -768,18 +785,23 @@ def worker_init(config):
                            roster_path=config.get("roster_path"),
                            offline=config.get("offline", True))
     opponent = normalize_opponent(config["opponent"])
-    cache = DefenderCache(context, opponent, config.get("scene_name") or DEFAULT_SCENE)
+    cache = DefenderCache(context, opponent, config.get("scene_name") or DEFAULT_SCENE,
+                          mode=config.get("mode"))
     _WORKER = {"context": context, "cache": cache, "inputs": {},
+               "mode": config.get("mode"),
+               "bans": lineup_mod._resolve_mode(config.get("mode"), config.get("bans"))[2],
                "stats": {"resource_loads": 1, "defender_builds": 1, "candidates_built": 0,
                          "seeds_run": 0, "pid": os.getpid(),
                          "init_seconds": round(time.perf_counter() - started, 4)}}
     return _WORKER["stats"]
 
 
-def prime_worker(context, cache):
+def prime_worker(context, cache, mode=None, bans=None):
     """就地登记已加载好的一份资源与敌方缓存（`workers=1` 时不重复加载 4 s 的资源）。"""
     global _WORKER
     _WORKER = {"context": context, "cache": cache, "inputs": {},
+               "mode": mode if mode is not None else getattr(cache, "mode", None),
+               "bans": lineup_mod._resolve_mode(mode, bans)[2],
                "stats": {"resource_loads": 0, "defender_builds": 0, "candidates_built": 0,
                          "seeds_run": 0, "pid": os.getpid(), "init_seconds": 0.0, "primed": True}}
     return _WORKER["stats"]
@@ -810,7 +832,8 @@ def worker_eval(job):
     error = None
     if inp is None:
         try:
-            inp, _warnings = build_input(cache, job["code"], key[1])
+            inp, _warnings = build_input(cache, job["code"], key[1],
+                                         mode=_WORKER.get("mode"), bans=_WORKER.get("bans"))
         except Exception as exc:                      # noqa: BLE001 - 单套候选装配失败不能拖垮整批
             error = "装配失败：%s：%s" % (type(exc).__name__, exc)
         inputs[key] = inp
@@ -869,14 +892,17 @@ def worker_verify(job):
     try:
         full_inp, _warnings, _formation = lineup_mod.pvp_input(
             context["src"], code, context["roster"], cache.opponent, cache.scene_name,
-            context["presets"], context["plugins"], None, context["handler_races"], left_spec=left)
+            context["presets"], context["plugins"], None, context["handler_races"], left_spec=left,
+            mode=_WORKER.get("mode"), bans=_WORKER.get("bans"))
     except Exception as exc:                          # noqa: BLE001 - 复验失败要如实记录
         out["error"] = "pvp_input 装配失败：%s：%s" % (type(exc).__name__, exc)
         return out
     out["pvp_input_ok"] = True
     try:
         with memoized_registry():
-            cached_inp, _warnings = _build_input(cache, code, affix)
+            cached_inp, _warnings = _build_input(cache, code, affix,
+                                                 mode=_WORKER.get("mode"),
+                                                 bans=_WORKER.get("bans"))
     except Exception as exc:                          # noqa: BLE001
         out["error"] = "缓存装配失败：%s：%s" % (type(exc).__name__, exc)
         return out
@@ -946,8 +972,8 @@ class EvalPool(object):
     def close(self):
         self.runner.close()
 
-    def use_context(self, context, cache):
-        self.runner.use_context(context, cache)
+    def use_context(self, context, cache, mode=None, bans=None):
+        self.runner.use_context(context, cache, mode=mode, bans=bans)
         return self
 
     def run(self, jobs, target=None):
@@ -1021,10 +1047,10 @@ class JobRunner(object):
             self._pool.shutdown(wait=True)
             self._pool = None
 
-    def use_context(self, context, cache):
+    def use_context(self, context, cache, mode=None, bans=None):
         """把父进程已经加载好的资源与敌方缓存交给就地执行路径（`workers=1` 时不重复加载）。"""
         if self.in_process:
-            prime_worker(context, cache)
+            prime_worker(context, cache, mode=mode, bans=bans)
         return self
     def _ensure_pool(self):
         if self._pool is not None:

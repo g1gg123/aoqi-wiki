@@ -35,6 +35,7 @@ import copy
 import math
 
 from . import recommend_candidates as cand_mod
+from . import lineup as lineup_mod
 from .jobs import hero_grantor
 from .power_max import dictionary_power_max
 from .rules.target import depth_of, row_of
@@ -297,17 +298,25 @@ def match_tags(text):
     return hits
 
 
-def build_counter_pool(src, roster, frequency=None, base_of=None):
+def build_counter_pool(src, roster, frequency=None, base_of=None, bans=None):
     """背包（按本体归并皮肤、取最强实例）→ 五类对策池（含每类摘要）。
 
     frequency：可选 {本体: 权重}，给 flex_meta 加「高频强力位」偏好（守阵出现次数等）。
+    Phase 4：bans 里的本体（含皮肤归并）不进任何对策池 —— 单卡替换绝不产出被禁精灵。
     返回 {"units": {tag: [unit…]}, "summary": {…}}；unit = {race, name, power, base, tags}；
     每类按 (frequency, power) 降序，最多保留 POOL_LIMIT 只。
     """
+    from . import arena_config
+
     info, by_base, base_of_fn, bases = cand_mod.roster_maps(src, roster)
+    base_of = base_of or base_of_fn
+    item = arena_config.normalize_bans(bans)
+    banned_ids = arena_config.expand_banned_species(item, base_of)
     frequency = frequency or {}
     units = []
     for base in sorted(by_base):
+        if arena_config.species_is_banned(base, banned_ids, base_of):
+            continue
         pets = by_base.get(base) or []
         power = max([_number(pet.get("power_max")) or _number(pet.get("power")) or 0.0
                      for pet in pets] or [0.0])
@@ -414,20 +423,25 @@ class SearchContext(object):
     """
 
     def __init__(self, src, roster, scene_name=None, cache=None, hero_priority=None,
-                 counter_pool=None, frequency=None, log=None):
+                 counter_pool=None, frequency=None, log=None, mode=None, bans=None):
+        from . import arena_config
+
+        self.mode, self.mode_rule, self.bans = lineup_mod._resolve_mode(mode, bans)
         self.src = src
         self.roster = roster
-        self.scene_name = scene_name
+        self.scene_name = scene_name or (self.mode_rule.scene if self.mode_rule else None)
         self.cache = cache
         self.log = log or (lambda *_args, **_kwargs: None)
         self.info, self.by_base, self.base_of, self.bases = cand_mod.roster_maps(src, roster)
+        self.banned_species = arena_config.expand_banned_species(self.bans, self.base_of)
         self.hero_priority = tuple(hero_priority or cand_mod.HERO_PRIORITY)
         self.powers = self._owned_powers()
-        self.main_limit, self.link_limit = cand_mod.scene_limits(scene_name)
+        self.main_limit, self.link_limit = cand_mod.scene_limits(self.scene_name,
+                                                                 mode=self.mode)
         self.self_element_ids = self._self_element_skill_ids()
         self.enemy = enemy_features(src, cache, base_of=self.base_of)
         self.pool = counter_pool or build_counter_pool(src, roster, frequency=frequency,
-                                                      base_of=self.base_of)
+                                                      base_of=self.base_of, bans=self.bans)
         self.counter_priorities = counter_priorities(self.enemy)
         self.seen_signatures = set()
         self.seen_codes = set()
@@ -497,10 +511,11 @@ class SearchContext(object):
         return _int(pet.get("psychicsSkillNo")) or _int(base_pet.get("psychicsSkillNo")) or None
 
     def team_psychics(self, plan):
+        banned = set(self.bans.banned_psychics)
         out = []
         for unit in start_units(plan):
             skill = self.psychic_of(unit["race"])
-            if skill and skill not in out:
+            if skill and skill not in out and skill not in banned:
                 out.append(skill)
         return out
 
@@ -533,7 +548,8 @@ class SearchContext(object):
         self.generated += 1
         try:
             code, decoded, notes, errors, _repaired = cand_mod.validate_lineup(
-                self.src, self.roster, plan)
+                self.src, self.roster, plan, mode=self.mode, bans=self.bans,
+                power_of=self.power_of)
         except Exception as exc:                       # noqa: BLE001 - 单步变异失败不能拖垮搜索
             stats["rejected"] += 1
             self.rejected += 1
@@ -729,9 +745,12 @@ class SearchContext(object):
         return out, old_race
 
     def refresh_grants(self, plan):
-        """阵容变动后重挑英雄技/通灵技：能沿用就沿用，不能沿用换队内首个合法的。"""
+        """阵容变动后重挑英雄技/通灵技：能沿用就沿用，不能沿用换队内首个合法且未禁用的。"""
+        banned_heroes = set(self.bans.banned_heroes)
         granted = cand_mod._granted_for(self.src, plan.get("mains") or (),
                                         plan.get("links") or ())
+        granted = dict((skill, slots) for skill, slots in (granted or {}).items()
+                       if skill not in banned_heroes)
         if _int(plan.get("hero")) not in granted:
             plan["hero"] = cand_mod._first_priority(granted, self.hero_priority)
         own = self.team_psychics(plan)
@@ -758,7 +777,7 @@ class SearchContext(object):
                 if picked >= per_tag or len(proposals) >= limit * 3:
                     break
                 base = unit["race"]
-                if base in used:
+                if base in used or base in self.banned_species:
                     continue
                 for slot in flexible:
                     if picked >= per_tag:
@@ -830,10 +849,13 @@ class SearchContext(object):
         return picked
 
     def _hero_variants(self, plan):
+        banned = set(self.bans.banned_heroes)
         granted = cand_mod._granted_for(self.src, plan.get("mains") or (),
                                         plan.get("links") or ())
         out = []
         for skill in sorted(granted or ()):
+            if skill in banned:
+                continue
             if skill == _int(plan.get("hero")):
                 continue
             moved = copy.deepcopy(plan)
@@ -1116,6 +1138,8 @@ class SearchContext(object):
                                        ("defense_buff", "unit_count", "row_threat",
                                         "depth_front", "rows", "elements", "tags",
                                         "strongest_row")),
+                "mode": self.mode, "bans": self.bans.to_dict(),
+                "main_limit": self.main_limit, "link_limit": self.link_limit,
                 "per_round": list(self.per_round)}
 
 

@@ -24,6 +24,7 @@ import statistics
 import time
 
 from . import arena as arena_mod
+from . import arena_config
 from . import lineup as lineup_mod
 from . import recommend_candidates as cand_mod
 from . import recommend_eval as eval_mod
@@ -78,24 +79,32 @@ def auto_workers(preset, workers=None):
 
 # ---------------------------------------------------------------- 守阵选取
 
-def select_opponent(capture_dir, capture_file=None, index=None, task=None, uid=None, name=None):
+def select_opponent(capture_dir, capture_file=None, index=None, task=None, uid=None, name=None,
+                    mode=None):
     """从 capture/ 选一条守阵 → {"opponent", "scene", "task", "meta"}。
 
     - capture_file 给定时只读该文件（相对 capture_dir 的路径或文件名）；
     - 未指定 task / uid / name 时自动挑一条**带排位防御之力**的排位守阵
       （名次最高的那条），没有排位数据才退回竞技场；
+    - mode 给定时只在该模式的场景任务里挑（经典/传奇/排位三选一），
+      自动挑选逻辑仍优先排位防御之力；
     - index 是在候选守阵列表里的序号（0 起）。
     """
     directory = os.path.abspath(capture_dir)
     data = arena_mod.load(directory, name=capture_file)
+    mode = arena_config.normalize_mode(mode) if mode not in (None, "") else None
+    scene = arena_config.scene_of_mode(mode) if mode else None
     entries = []
     for item in data["tasks"]:
         if task is not None and item["key"] != task:
             continue
+        if scene is not None and item.get("scene") != scene:
+            continue
         for defend in item["defends"]:
             entries.append((item, defend))
     if not entries:
-        raise ValueError("capture/ 里没有可用的守阵（先跑排行抓取，或用 --opponent-json 指定）")
+        raise ValueError("capture/ 里没有可用的守阵（模式 %s / 场景 %s；先跑排行抓取，或用 --opponent-json 指定）"
+                         % (mode or "未指定", scene or "未指定"))
     chosen = None
     if uid is not None:
         chosen = next((pair for pair in entries
@@ -182,7 +191,9 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
               search_rounds=None, search_elites=None, search_budget=None,
               holdout_seeds=0, holdout_seed_start=1000, baseline_codes=None,
               baseline_file=None, compare_template_baseline=False,
-              comparable_tolerance=COMPARABLE_TOLERANCE, progress=None, log=None):
+              comparable_tolerance=COMPARABLE_TOLERANCE, progress=None, log=None,
+              mode=None, bans=None, banned_species=(), banned_heroes=(), banned_psychics=(),
+              rules_path=None, use_saved_bans=True):
     """一站式推荐：守阵 → 候选 → （局部搜索）→ 两阶段评估 → Top-N + AQ…LEGEND 导出。
 
     返回结构化报告（可直接 json.dump）；progress 是可选进度回调，主要给 CLI 打时间戳用。
@@ -191,11 +202,27 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     - 预算/种子：preset、max_candidates、coarse_seeds、fine_top_k、fine_seeds、seed_base、top；
     - 搜索：enable_search、search_rounds、search_elites、search_budget（算子配额覆写）；
     - 独立验证：holdout_seeds、holdout_seed_start（与搜索期种子严格不交，重叠立即抛错）；
-    - 人工基线：baseline_codes / baseline_file、compare_template_baseline、comparable_tolerance。
+    - 人工基线：baseline_codes / baseline_file、compare_template_baseline、comparable_tolerance；
+    - Phase 4 模式与禁选：mode（arena_classic/arena_legend/ranked，别名都认）、
+      banned_species / banned_heroes / banned_psychics（显式禁选）与 bans（对象形态）；
+      mode 给定时默认合并 capture/recommend-rules.json 里该模式的持久化禁选
+      （use_saved_bans=False 可关闭，rules_path 可换路径）。
+
+    口径红线：结果只展示 Wilson 95% 区间 + 相对排序（wilson_reference_only=True），
+    并在 disclaimers/redlines 里原样给出两条强制提示文案。
     """
     log = log or (lambda *_args, **_kwargs: None)
     progress = progress or (lambda *_args, **_kwargs: None)
     started = time.perf_counter()
+    mode = arena_config.normalize_mode(mode) if mode not in (None, "") else None
+    explicit_bans = arena_config.BanList(banned_species, banned_heroes, banned_psychics)
+    if bans is not None:
+        explicit_bans = explicit_bans.merged(bans)
+    saved_bans = arena_config.EMPTY_BANS
+    if mode is not None and use_saved_bans:
+        saved_bans = arena_config.get_mode_bans(mode, path=rules_path)
+    effective_bans = saved_bans.merged(explicit_bans)
+    mode_rule = arena_config.get_mode_rule(mode, bans=effective_bans) if mode else None
     params = cand_mod.resolve_params(preset, max_candidates=max_candidates,
                                      coarse_seeds=coarse_seeds, fine_top_k=fine_top_k,
                                      fine_seeds=fine_seeds, seed_base=seed_base, top=top)
@@ -227,25 +254,35 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         if not capture_dir:
             raise ValueError("需要对手守阵：capture_dir 或 opponent 至少给一个")
         selected = select_opponent(capture_dir, capture_file=capture_file,
-                                   index=capture_index, task=task, uid=uid, name=name)
+                                   index=capture_index, task=task, uid=uid, name=name,
+                                   mode=mode)
         opponent, meta = selected["opponent"], selected["meta"]
         scene_name = scene_name or selected["scene"]
     else:
         opponent = eval_mod.normalize_opponent(opponent)
         meta = dict(meta, kind="manual")
+    if mode_rule is not None:
+        if scene_name in (None, ""):
+            scene_name = mode_rule.scene
+        elif scene_name != mode_rule.scene:
+            raise ValueError("模式与场景不一致：%s 对应「%s」，收到「%s」"
+                             % (mode_rule.label, mode_rule.scene, scene_name))
     scene_name = scene_name or eval_mod.DEFAULT_SCENE
     if scene_name not in lineup_mod.PVP_SCENES:
         raise ValueError("场景只能是：%s（收到 %r）"
                          % ("、".join(lineup_mod.PVP_SCENES), scene_name))
-    cache = eval_mod.DefenderCache(context, opponent, scene_name)
+    cache = eval_mod.DefenderCache(context, opponent, scene_name, mode=mode)
     if affix is None:
         # 默认与守阵同款阵型加成（对称口径）：只用守阵真正注册的 0–9 值，不用另一套解析
         affix = cache.affix
         warnings.append("我方阵型加成按守阵同款 %d（对称口径；可用 --affix 覆写）" % affix)
     elif isinstance(affix, bool) or not isinstance(affix, int) or not 0 <= affix <= 9:
         raise ValueError("阵型加成应为 0–9 的整数（收到 %r）" % (affix,))
-    meta.update({"scene": scene_name, "defense_buff": opponent.get("defense_buff"),
-                 "unit_count": len(cache.enemy_units), "opponent_affix": cache.affix})
+    meta.update({"scene": scene_name, "mode": mode,
+                 "mode_label": mode_rule.label if mode_rule else None,
+                 "defense_buff": opponent.get("defense_buff"),
+                 "unit_count": len(cache.enemy_units), "opponent_affix": cache.affix,
+                 "bans": effective_bans.to_dict()})
 
     # ---- 候选 --------------------------------------------------------
     phase = time.perf_counter()
@@ -257,13 +294,14 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             context["src"], context["roster"], capture_dir=capture_dir, opponent=opponent,
             template_codes=codes, max_candidates=params["max_candidates"],
             allow_substitute=allow_substitute, hero_priority=hero_priority, log=log,
-            scene_name=scene_name)
+            scene_name=scene_name, mode=mode, bans=effective_bans)
     timings["candidates"] = time.perf_counter() - phase
     for index, candidate in enumerate(candidates):
         candidate["index"] = index            # 与评估任务的 index 一一对应（搜索新增的接着往后排）
     if not candidates:
         return _empty_report(meta, params, cand_stats, warnings, started, workers, cache=cache,
-                             scene_name=scene_name, affix=affix, search_params=search_params)
+                             scene_name=scene_name, affix=affix, search_params=search_params,
+                             mode=mode, mode_rule=mode_rule, bans=effective_bans)
     progress("候选 %d 套（模板 %d / 守阵 %d），开始粗筛…"
              % (len(candidates), cand_stats.get("source_a", 0), cand_stats.get("source_b", 0)))
 
@@ -274,7 +312,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         with eval_mod.memoized_registry():
             search_context = search_mod.SearchContext(
                 context["src"], context["roster"], scene_name=scene_name, cache=cache,
-                hero_priority=hero_priority, log=log)
+                hero_priority=hero_priority, log=log, mode=mode, bans=effective_bans)
         for candidate in candidates:
             search_context.register(candidate)
     timings["search_setup"] = time.perf_counter() - phase
@@ -284,7 +322,8 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                                     program_dir=context.get("program_dir"),
                                     roster_path=context.get("roster_path"), opponent=opponent,
                                     scene_name=scene_name, affix=affix,
-                                    offline=context.get("offline", True))
+                                    offline=context.get("offline", True),
+                                    mode=mode, bans=effective_bans)
     all_candidates = list(candidates)
     runs_by_index = {}
     rows = []
@@ -295,7 +334,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     baseline_report = None
     fine_index = set()
     with eval_mod.EvalPool(config, workers) as pool:
-        pool.use_context(context, cache)
+        pool.use_context(context, cache, mode=mode, bans=effective_bans)
         phase = time.perf_counter()
         _evaluate(pool, all_candidates, stage1_seeds, affix, stage="coarse",
                   max_rounds=params.get("max_rounds"))
@@ -416,7 +455,8 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                 comparison_seeds, baseline_code_list,
                 comparable_tolerance=comparable_tolerance,
                 max_rounds=params.get("max_rounds"),
-                top_stats=top_stats, comparison_source=comparison_source)
+                top_stats=top_stats, comparison_source=comparison_source,
+                mode=mode, bans=effective_bans)
             timings["baselines"] = time.perf_counter() - phase
 
         if verify and top_rows:
@@ -458,7 +498,13 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         "ok": True,
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "scene": scene_name,
-        "params": dict(params, workers=workers, affix=affix,
+        "mode": mode,
+        "mode_label": mode_rule.label if mode_rule else None,
+        "mode_rule": mode_rule.to_dict() if mode_rule else None,
+        "bans": effective_bans.to_dict(),
+        "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+        "redlines": list(arena_config.REDLINES),
+        "params": dict(params, workers=workers, affix=affix, mode=mode,
                        search=dict(search_params, enabled=bool(search_params["rounds"] > 0)),
                        holdout_seeds=int(holdout_seeds or 0),
                        holdout_seed_start=int(holdout_seed_start if holdout_seed_start is not None
@@ -786,7 +832,8 @@ def _load_baselines(codes=None, path=None):
 
 def _baseline_block(pool, context, displayed, params, affix, scene_name,
                     seeds, codes, comparable_tolerance=COMPARABLE_TOLERANCE,
-                    max_rounds=None, top_stats=None, comparison_source="same_seeds"):
+                    max_rounds=None, top_stats=None, comparison_source="same_seeds",
+                    mode=None, bans=None):
     """人工基线对照：与推荐 Top 10 **严格在同一套种子集**上逐套比较。
 
     - 每套基线先按 Phase 1 的模板口径**合法化**（皮肤归本体、按背包修复英雄技/通灵技、
@@ -803,10 +850,12 @@ def _baseline_block(pool, context, displayed, params, affix, scene_name,
     template_codes = [code for code in codes if code]
     legal = []
     with eval_mod.memoized_registry():
-        _info, _by_base, base_of, _bases = cand_mod.roster_maps(context["src"], context["roster"])
+        _info, by_base, base_of, _bases = cand_mod.roster_maps(context["src"], context["roster"])
+        power_of = cand_mod._owned_power_of(by_base, base_of)
         for position, code in enumerate(template_codes, 1):
             label = "人工基线 %d" % position
-            built = _legalize_code(context, code, label, base_of=base_of)
+            built = _legalize_code(context, code, label, base_of=base_of,
+                                   mode=mode, bans=bans, power_of=power_of)
             if built.get("error"):
                 legal.append({"label": label, "requested_code": code,
                               "error": built["error"]})
@@ -900,7 +949,7 @@ def _baseline_block(pool, context, displayed, params, affix, scene_name,
     }
 
 
-def _legalize_code(context, code, label, base_of=None):
+def _legalize_code(context, code, label, base_of=None, mode=None, bans=None, power_of=None):
     """单套阵型代码 → 合法候选（结构化还原 + validate_lineup 修复；失败返回 error 字符串）。
 
     **不走 generate_candidates 的模板路径**：那条路径要经过 build_slots 的背包实例认领，
@@ -918,8 +967,13 @@ def _legalize_code(context, code, label, base_of=None):
     try:
         normalized = cand_mod.normalize_races(decoded, base_of)
         plan = cand_mod.lineup_of_code(normalized)
+        if power_of is None:
+            _info2, by_base2, base_of2, _bases2 = cand_mod.roster_maps(context["src"],
+                                                                     context["roster"])
+            power_of = cand_mod._owned_power_of(by_base2, base_of2)
+            base_of = base_of or base_of2
         code_out, decoded_out, notes, errors, _repaired = cand_mod.validate_lineup(
-            context["src"], context["roster"], plan)
+            context["src"], context["roster"], plan, mode=mode, bans=bans, power_of=power_of)
     except Exception as exc:                           # noqa: BLE001
         return {"error": "%s 无法校验：%s：%s" % (label, type(exc).__name__, exc)}
     if code_out is None:
@@ -1005,12 +1059,20 @@ def _empty_search_report(search_params=None):
 
 
 def _empty_report(meta, params, cand_stats, warnings, started, workers, cache=None,
-                  scene_name=None, affix=None, search_params=None):
+                  scene_name=None, affix=None, search_params=None,
+                  mode=None, mode_rule=None, bans=None):
     """没有合法候选时的空报告：字段形状与正常报告一致，终端照常打印红线声明。"""
     return {"ok": False, "error": "没有生成任何合法候选",
             "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "scene": scene_name,
-            "params": dict(params, workers=workers, affix=affix, search=search_params or {}),
+            "mode": mode,
+            "mode_label": mode_rule.label if mode_rule else None,
+            "mode_rule": mode_rule.to_dict() if mode_rule else None,
+            "bans": arena_config.normalize_bans(bans).to_dict(),
+            "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+            "redlines": list(arena_config.REDLINES),
+            "params": dict(params, workers=workers, affix=affix, mode=mode,
+                           search=search_params or {}),
             "meta": meta,
             "opponent": cache.summary() if cache is not None else {},
             "candidates": cand_stats,
@@ -1034,6 +1096,11 @@ def format_report(report, top=None):
     """报告 → 终端文本（含守阵摘要、候选/搜索统计、耗时、Top-N 表、holdout 与基线对照、两条红线）。"""
     lines = [DIVIDER, "攻阵推荐（模拟参考）", DIVIDER]
     opponent_meta = report.get("meta") or {}
+    mode_label = report.get("mode_label") or "未指定模式（按场景）"
+    ban_text = _bans_text(report.get("bans") or {})
+    lines.append("模式：%s  禁选：%s" % (mode_label, ban_text))
+    if report.get("wilson_reference_only"):
+        lines.append("口径：Wilson 95% 胜率区间 + 相对排序（参考口径，不是真实胜率承诺）")
     opponent = report.get("opponent") or {}
     scene = report.get("scene")
     buff_text = _defense_buff_text(opponent.get("defense_buff"),
@@ -1237,6 +1304,18 @@ def _budget_text(budget):
         if value:
             parts.append("%s %d" % (search_mod.OPERATOR_LABELS.get(key, key), value))
     return "、".join(parts) or "无"
+
+
+def _bans_text(bans):
+    """禁选配置 → 终端短文本（三类各自列出，均为空时写「无」）。"""
+    bans = bans if isinstance(bans, dict) else {}
+    parts = []
+    for key, label in (("banned_species", "禁用精灵"), ("banned_heroes", "禁用英雄技"),
+                       ("banned_psychics", "禁用通灵技")):
+        values = list(bans.get(key) or ())
+        if values:
+            parts.append("%s %s" % (label, "、".join(str(value) for value in values)))
+    return "；".join(parts) or "无"
 
 
 def _defense_buff_text(buff_id, name=None, uid=None):

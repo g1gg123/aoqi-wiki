@@ -1,0 +1,473 @@
+// 推荐攻阵页运行期自检（Node + 最小 DOM 桩 + fetch 桩，不连网络、不读真实资源）：
+//   node web/js/recommend/pages.selftest.mjs
+// 驱动真实模块 web/js/recommend/home.js 的 render：口径横幅、规则/禁选、守阵选择、
+// 推荐任务进度/结果/养成差异、扫榜排行榜与展开明细、复制、错误/取消/空态、XSS、离开清理。
+// 也作为模块被 tools/frontend_selftest.js 直接 import（失败 throw，CLI 时 exit 1）。
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+// ---------------------------------------------------------------- DOM 桩
+class FakeNode {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.style = { cssText: "", display: "" };
+    this.handlers = {};
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.className = "";
+    this.textInput = "";
+  }
+  get textContent() {
+    return (this.children || []).map((child) =>
+      (child instanceof FakeNode ? child.textContent : String(child))).join("");
+  }
+  set textContent(value) { this.children = value === "" || value === null || value === undefined ? [] : [String(value)]; }
+  get innerHTML() {
+    return (this.children || []).map((child) => (child instanceof FakeNode ? child.outerHTML
+      : escapeText(child))).join("");
+  }
+  get outerHTML() {
+    return "<" + this.tagName.toLowerCase() + ' class="' + escapeText(this.className) + '">'
+      + this.innerHTML + "</" + this.tagName.toLowerCase() + ">";
+  }
+  setAttribute(key, value) { this.attrs[key] = value; if (key === "value") this.value = value; }
+  getAttribute(key) { return key in this.attrs ? this.attrs[key] : null; }
+  addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); }
+  removeEventListener(type, fn) { this.handlers[type] = (this.handlers[type] || []).filter((item) => item !== fn); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes.slice(); }
+  dispatchEvent(event) { this.fire((event && event.type) || "click", event); }
+  fire(type, event) { for (const fn of (this.handlers[type] || []).slice()) fn(event || {}); }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+}
+
+globalThis.Node = FakeNode;
+globalThis.document = { createElement: (tag) => new FakeNode(tag) };
+const windowHandlers = {};
+globalThis.window = {
+  addEventListener(type, fn) { (windowHandlers[type] = windowHandlers[type] || []).push(fn); },
+  removeEventListener(type, fn) {
+    windowHandlers[type] = (windowHandlers[type] || []).filter((item) => item !== fn);
+  },
+};
+globalThis.location = { hash: "#/recommend" };
+const clipboard = { text: null };
+Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true,
+  value: { clipboard: { writeText: async (text) => { clipboard.text = text; } } } });
+
+const escapeText = (value) => String(value === null || value === undefined ? "" : value)
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+// 定时器桩：页面调度只入队，由自检手动推进（可以精确测每拍进度与离开清理）
+const realSetTimeout = globalThis.setTimeout;
+const timers = [];
+let timerSeq = 0;
+globalThis.setTimeout = (fn, ms) => {
+  timerSeq += 1;
+  timers.push({ id: timerSeq, fn, ms, cancelled: false });
+  return timerSeq;
+};
+globalThis.clearTimeout = (id) => {
+  const item = timers.find((entry) => entry.id === Number(id));
+  if (item) item.cancelled = true;
+};
+
+// ---------------------------------------------------------------- 文本 / 查找
+function all(node, out) {
+  const list = out || [];
+  list.push(node);
+  for (const child of node.children || []) if (child instanceof FakeNode) all(child, list);
+  return list;
+}
+const text = (node) => (node.children || []).map((child) =>
+  (child instanceof FakeNode ? text(child) : String(child))).join(" ");
+function findText(root, needle) {
+  return all(root).filter((node) => text(node).includes(needle));
+}
+function findByClass(root, className) {
+  return all(root).filter((node) => String(node.className || "").split(/\s+/).includes(className));
+}
+function button(root, label) {
+  return all(root).find((node) => node.tagName === "BUTTON" && text(node).trim() === label) || null;
+}
+const tick = () => new Promise((resolve) => realSetTimeout(resolve, 0));
+const flushTicks = async (rounds) => {
+  for (let index = 0; index < (rounds || 30); index += 1) await Promise.resolve();
+};
+async function runTimers(limit) {
+  let used = 0;
+  while (timers.length && used < (limit || 12)) {
+    const item = timers.shift();
+    if (!item.cancelled) item.fn();
+    used += 1;
+    await flushTicks(4);
+  }
+}
+
+// ---------------------------------------------------------------- 桩数据与 fetch
+const EVIL = '<img src=x onerror="alert(1)">';
+const RULES = {
+  ok: true, path: "C:/合成/capture/recommend-rules.json", redlines: ["模拟参考，不承诺真实胜率",
+    "星灵/星神/养成方案不随阵型代码自动同步"],
+  modes: [
+    { mode: "arena_classic", label: "经典竞技场（6+1）", lineup: "6+1",
+      bans: { banned_species: [], banned_heroes: [], banned_psychics: [] }, persisted_bans: {},
+      overridden: false },
+    { mode: "arena_legend", label: "传奇竞技场（5+1）", lineup: "5+1",
+      bans: { banned_species: [7532], banned_heroes: [307605], banned_psychics: [] },
+      persisted_bans: { banned_species: [7532], banned_heroes: [307605], banned_psychics: [] },
+      overridden: false },
+    { mode: "ranked", label: "排位赛", lineup: "6+1",
+      bans: { banned_species: [], banned_heroes: [], banned_psychics: [] }, persisted_bans: {},
+      overridden: false },
+  ],
+};
+const OPPONENTS = {
+  ok: true, total: 2, mode: "all", opponents: [
+    { opponent_id: "paiwei:101", task: "paiwei", task_name: "排位赛·传说榜", name: "甲",
+      uid: 101, mode: "ranked", scene: "排位赛", rank: 1, power: 409000, bi: 25,
+      unit_count: 8, formation: { ps: [{ p: 0, r: 7532, ar: 2, a: { p: 0, r: 7573 } }],
+        sc: { h: { i: 307605 } } }, names: { "7532": "极", "7573": "终湮魔誓" } },
+    { opponent_id: "classic-zone1:202", task: "classic-zone1", task_name: "经典·战区1",
+      name: EVIL, uid: 202, mode: "arena_classic", scene: "经典竞技场", rank: 2,
+      power: 400000, bi: null, unit_count: 7,
+      formation: { ps: [{ p: 0, r: 6984 }], sc: {} }, names: { "6984": "雷" } },
+    { opponent_id: "legend-zone1:303", task: "legend-zone1", task_name: "传奇·战区1",
+      name: "丙", uid: 303, mode: "arena_legend", scene: "传奇竞技场", rank: 1,
+      power: 390000, bi: null, unit_count: 5,
+      formation: { ps: [{ p: 0, r: 7648 }], sc: {} }, names: { "7648": "弥娅" } },
+  ],
+};
+const RECOMMEND_RESULT = {
+  ok: true, mode: "arena_legend", mode_label: "传奇竞技场（5+1）",
+  bans: { banned_species: [7532], banned_heroes: [307605], banned_psychics: [] },
+  top: [{ rank: 1, label: "模板 1", formation_code: "AQTESTLEGEND", win_rate: 0.5,
+    wilson_lower: 0.3, wilson_upper: 0.7, mutation_note: "模板基线",
+    lineup: { mains: [{ slot: 0, race: 7666, name: "龙尊" }], links: [],
+      hero: 307502, psychic: 807648 } }],
+  rows: [], warnings: [],
+  build_gaps: { "1": { available: true, checked_fields: ["stargod"],
+    items: [{ species_id: 7666, base_species_id: 7666, pos: 1, slot: 0, name: "龙尊",
+      owned: true, level: 120, power: 40000, severity: "high",
+      gaps: [{ field: "stargod", severity: "high", detail: "星神缺失", suggestion: "补满" }],
+      summary: "星神缺失" }], redlines: ["模拟参考，不承诺真实胜率"] } },
+};
+const SWEEP_RESULT = {
+  ok: true, mode: "all", mode_label: "全部模式", weight_mode: "rank", weight_label: "按排名加权",
+  weight_info: { formula: "w = 1 / sqrt(rank)" }, total_opponents: 2, done_jobs: 6, total_jobs: 6,
+  elapsed_s: 1.2, cancelled: false,
+  ranking: [{ rank: 1, label: "模板 1", formation_code: "AQSWEEPLEGEND", weighted_winrate: 0.66,
+    unweighted_winrate: 0.6, wilson_low: 0.4, wilson_high: 0.8, coverage_50: 2, coverage_70: 1,
+    opponents_evaluated: 2, wins: 4, total: 6, lineup: { summary: "龙尊 / 弥娅", mains: [] },
+    best_matchups: [{ opponent_id: "a:1", name: "甲", mode: "ranked", rank: 1, win_rate: 1,
+      wilson_lower: 0.5, wilson_upper: 1, weight: 0.5 }],
+    worst_matchups: [{ opponent_id: "a:2", name: "乙", mode: "classic", rank: 2, win_rate: 0,
+      wilson_lower: 0, wilson_upper: 0.5 }],
+    matchups: [{ opponent_id: "a:1", name: "甲", win_rate: 1 }, { opponent_id: "a:2", name: "乙", win_rate: 0 }] }],
+};
+const calls = [];
+const scenario = { jobPolls: 0, sweepPolls: 0, jobPostError: false, jobStuck: false, live: null };
+globalThis.fetch = async (url, options) => {
+  const target = String(url);
+  calls.push({ url: target, options: options || {} });
+  const method = (options && options.method) || "GET";
+  let body = null;
+  if (target.startsWith("/api/recommend/rules") && method === "GET") body = RULES;
+  else if (target.startsWith("/api/recommend/rules") && method === "POST") body = RULES;
+  else if (target.startsWith("/api/recommend/opponents")) body = OPPONENTS;
+  else if (target === "/api/recommend/live-opponent") {
+    body = scenario.live || { ok: true, available: false, reason: "没有实时守阵" };
+  } else if (target === "/api/recommend/jobs" && method === "POST") {
+    if (scenario.jobPostError) return { ok: false, status: 500, json: async () => ({ error: "资源不可用" }) };
+    body = { job_id: "job1", kind: "recommend", status: "running", percent: 5, phase: "准备" };
+  } else if (target.startsWith("/api/recommend/jobs/job1/cancel")) {
+    body = { ok: true, job: { job_id: "job1", kind: "recommend", status: "cancelled",
+      percent: 40, phase: "已取消" } };
+  } else if (target === "/api/recommend/jobs/job1") {
+    scenario.jobPolls += 1;
+    if (scenario.jobStuck || scenario.jobPolls < 2) {
+      body = { job_id: "job1", kind: "recommend", status: "running", percent: 40 + scenario.jobPolls,
+        phase: "粗筛", message: "已完成粗筛", done: 1, total: 9, elapsed_s: 1.5 };
+    } else {
+      body = { job_id: "job1", kind: "recommend", status: "completed", percent: 100,
+        phase: "完成", message: "推荐完成", elapsed_s: 3.2, result: RECOMMEND_RESULT };
+    }
+  } else if (target === "/api/recommend/sweep/jobs" && method === "POST") {
+    body = { job_id: "sweep1", kind: "sweep", status: "running", percent: 10, phase: "准备" };
+  } else if (target === "/api/recommend/sweep/jobs/sweep1") {
+    scenario.sweepPolls += 1;
+    body = scenario.sweepPolls < 2
+      ? { job_id: "sweep1", kind: "sweep", status: "running", percent: 50, phase: "评估中",
+        done: 3, total: 6, message: "已完成 3/6 组" }
+      : { job_id: "sweep1", kind: "sweep", status: "completed", percent: 100, phase: "完成",
+        result: SWEEP_RESULT };
+  } else if (target === "/api/recommend/sweep/jobs/sweep1/cancel") {
+    body = { ok: true, job: { job_id: "sweep1", kind: "sweep", status: "cancelled", percent: 50 } };
+  } else if (target === "/api/formation/decode") {
+    body = { formation: { a: 6, ps: [{ p: 0, r: 7666 }], sc: {} } };
+  } else if (target.startsWith("/api/arena/defend")) {
+    body = { uid: 101, name: "甲", formation: { ps: [{ p: 0, r: 7532 }], sc: {} },
+      names: { "7532": "极" }, extra: { affix: 6 }, file: null };
+  } else {
+    throw new Error("自检没有准备这个接口：" + target);
+  }
+  return { ok: true, status: 200, json: async () => body };
+};
+
+// ---------------------------------------------------------------- 开始
+const failures = [];
+let passed = 0;
+function check(name, ok, extra) {
+  if (ok) { passed += 1; return; }
+  failures.push(name + (extra === undefined ? "" : "：" + String(extra)));
+}
+function has(name, textValue, needle) {
+  check(name, String(textValue).includes(needle), "文本是 " + JSON.stringify(String(textValue).slice(0, 300)));
+}
+function eq(name, actual, expected) {
+  check(name, JSON.stringify(actual) === JSON.stringify(expected), "实际 " + JSON.stringify(actual));
+}
+
+const D = await import(pathToFileURL(path.join(here, "data.js")).href);
+const home = await import(pathToFileURL(path.join(here, "home.js")).href);
+const box = new FakeNode("div");
+await home.render(box, new URLSearchParams("mode=arena_legend&bi=22"));
+
+// 口径横幅
+has("顶部常驻红线 1", text(box), "模拟参考，不承诺真实胜率");
+has("顶部常驻红线 2", text(box), "星灵/星神/养成方案不随阵型代码自动同步");
+has("顶部口径说明", text(box), "Wilson 95% 胜率区间");
+// 模式与禁选
+const selects = all(box).filter((node) => node.tagName === "SELECT");
+eq("规则模式下拉默认取 URL 参数", selects[0].value, "arena_legend");
+eq("排位防御之力继承 URL", selects[1].value, "22");
+const inputs = all(box).filter((node) => node.tagName === "INPUT");
+eq("禁选精灵输入预填持久化配置", inputs.find((node) => String(node.attrs.placeholder || "").includes("禁用精灵"))
+  .value, "7532");
+eq("禁选英雄技输入预填持久化配置", inputs.find((node) => String(node.attrs.placeholder || "").includes("禁用英雄技"))
+  .value, "307605");
+// Tab 与守阵库
+check("两个 Tab 存在", !!button(box, "单守阵推荐") && !!button(box, "通用攻阵扫榜（184 守阵库）"));
+eq("守阵库 3 条", findByClass(box, "rec-opponent-row").length, 3);
+// XSS：未知玩家名只能变成文字
+check("守阵名不注入元素", box.innerHTML.indexOf("<img") < 0 && box.innerHTML.includes("&lt;img"));
+// 选择守阵
+const rows = findByClass(box, "rec-opponent-row");
+rows[0].fire("click");
+has("选中守阵显示玩家名", text(box), "甲");
+has("选中守阵显示九宫格精灵", text(box), "极");
+has("选中守阵显示同格附属", text(box), "终湮魔誓");
+// 新行为：点选排位守阵会把规则模式同步成 ranked；本段后面验证 legend 持久化禁选，先显式切回
+selects[0].value = "arena_legend";
+selects[0].fire("change");
+eq("切回传奇后规则区恢复持久化禁用精灵", inputs.find((node) =>
+  String(node.attrs.placeholder || "").includes("禁用精灵")).value, "7532");
+// 保存禁选
+const saveBtn = button(box, "保存禁选配置");
+saveBtn.fire("click");
+await flushTicks(12);
+const saveCall = calls.filter((item) => item.url === "/api/recommend/rules"
+  && (item.options.method || "GET") === "POST").pop();
+check("保存禁选发出 POST", !!saveCall);
+eq("保存禁选请求模式", JSON.parse(saveCall.options.body).mode, "arena_legend");
+eq("保存禁选请求内容", JSON.parse(saveCall.options.body).banned_species, [7532]);
+// 发起推荐
+const startBtn = button(box, "开始推荐");
+startBtn.fire("click");
+await flushTicks(12);
+const jobPost = calls.filter((item) => item.url === "/api/recommend/jobs"
+  && (item.options.method || "GET") === "POST").pop();
+check("推荐任务已提交", !!jobPost);
+eq("推荐请求模式", JSON.parse(jobPost.options.body).mode, "arena_legend");
+eq("推荐请求禁选", JSON.parse(jobPost.options.body).bans.banned_species, [7532]);
+const jobBody = JSON.parse(jobPost.options.body);
+check("推荐请求带守阵库 ID", String(jobBody.opponent_id || "").includes(":101"));
+has("任务提交后显示 job id", text(box), "job1");
+// 推进两拍轮询：先运行中，再完成
+await runTimers(4);
+has("进度条显示百分数", text(box), "%");
+await runTimers(4);
+has("候选卡片显示 Wilson 区间", text(box), "Wilson 95%");
+has("候选卡片显示参考胜率并声明不是承诺", text(box), "不是承诺");
+has("候选卡片显示搜索变更", text(box), "模板基线");
+has("候选卡片显示阵型代码", text(box), "AQTESTLEGEND");
+has("养成差异默认展示 #1", text(box), "星神缺失");
+has("养成差异带红线", text(box), "星灵/星神/养成方案不随阵型代码自动同步");
+// 复制
+const copyBtn = all(box).find((node) => node.tagName === "BUTTON"
+  && text(node).includes("复制阵型代码"));
+copyBtn.fire("click");
+await flushTicks(8);
+eq("复制内容", clipboard.text, "AQTESTLEGEND");
+has("复制后提示养成不同步", text(box), "已复制；注意：星灵/星神/养成方案不随阵型代码自动同步");
+// 切到扫榜
+const sweepTab = button(box, "通用攻阵扫榜（184 守阵库）");
+sweepTab.fire("click");
+const panes = findByClass(box, "rec-pane");
+eq("扫榜 Tab 显示单守阵隐藏", [panes[0].style.display, panes[1].style.display], ["none", ""]);
+const sweepBtn = button(box, "开始扫榜");
+sweepBtn.fire("click");
+await flushTicks(12);
+const sweepPost = calls.filter((item) => item.url === "/api/recommend/sweep/jobs"
+  && (item.options.method || "GET") === "POST").pop();
+check("扫榜任务已提交", !!sweepPost);
+eq("扫榜请求加权模式", JSON.parse(sweepPost.options.body).weight_mode, "rank");
+await runTimers(4);
+await runTimers(4);
+has("扫榜排行榜显示加权通吃", text(box), "加权通吃");
+has("扫榜排行榜显示 Wilson 区间", text(box), "Wilson 95%");
+has("扫榜排行榜显示覆盖数", text(box), ">=50%");
+const row = findByClass(box, "rec-leaderboard-row")[0];
+row.fire("click");
+await flushTicks(6);
+has("展开明细显示最克守阵", text(box), "最克守阵");
+has("展开明细显示最怕守阵", text(box), "最怕守阵");
+has("展开明细显示全部守阵明细", text(box), "全部守阵明细");
+// 错误态：提交失败
+const backTab = button(box, "单守阵推荐");
+backTab.fire("click");
+scenario.jobPostError = true;
+button(box, "开始推荐").fire("click");
+await flushTicks(12);
+has("提交失败显示中文错误", text(box), "提交失败");
+scenario.jobPostError = false;
+// 取消态
+scenario.jobStuck = true;
+scenario.jobPolls = 0;
+button(box, "开始推荐").fire("click");
+await flushTicks(12);
+await runTimers(2);
+const cancelBtn = button(box, "取消");
+cancelBtn.fire("click");
+await flushTicks(10);
+const cancelCall = calls.filter((item) => item.url.includes("/cancel")).pop();
+check("取消发出 POST", !!cancelCall && (cancelCall.options.method || "GET") === "POST");
+has("取消后显示已取消", text(box), "已取消");
+scenario.jobStuck = false;
+// 空态：实时守阵不可用
+scenario.live = { ok: true, available: false, reason: "还没有实时守阵快照" };
+const liveBtn = button(box, "读取最新实时守阵");
+liveBtn.fire("click");
+await flushTicks(8);
+has("实时守阵空态给中文提示", text(box), "还没有实时守阵快照");
+
+// 排位 bi 透传 + 点选守阵同步模式/防御之力
+scenario.jobStuck = false;
+scenario.jobPostError = false;
+scenario.jobPolls = 0;
+timers.length = 0;                       // 清掉上段可能残留的轮询，避免串场
+const biBox = new FakeNode("div");
+await home.render(biBox, new URLSearchParams(""));
+const biSelects = all(biBox).filter((node) => node.tagName === "SELECT");
+eq("默认排位模式", biSelects[0].value, "ranked");
+const biRows = findByClass(biBox, "rec-opponent-row");
+biRows[0].fire("click");
+eq("点选排位守阵同步模式", biSelects[0].value, "ranked");
+eq("点选排位守阵同步防御之力", biSelects[1].value, "25");
+biSelects[1].value = "24";
+biSelects[1].fire("change");
+button(biBox, "开始推荐").fire("click");
+await flushTicks(12);
+const biPost = calls.filter((item) => item.url === "/api/recommend/jobs"
+  && (item.options.method || "GET") === "POST").pop();
+const biBody = JSON.parse(biPost.options.body);
+eq("排位推荐请求带 bi", biBody.bi, 24);
+eq("排位推荐请求模式", biBody.mode, "ranked");
+check("排位推荐请求带守阵 ID", String(biBody.opponent_id || "").includes(":101"));
+await runTimers(4);
+check("排位推荐完成后开始按钮恢复", button(biBox, "开始推荐").disabled === false);
+// 点选传奇/经典守阵：模式下拉与规则区（禁选输入）同步刷新，避免后端「模式与场景不一致」
+const classicRow = findByClass(biBox, "rec-opponent-row")[1];
+classicRow.fire("click");
+eq("点选经典守阵同步模式", biSelects[0].value, "arena_classic");
+const legendRow = findByClass(biBox, "rec-opponent-row")[2];
+legendRow.fire("click");
+eq("点选传奇守阵同步模式", biSelects[0].value, "arena_legend");
+const legendInputs = all(biBox).filter((node) => node.tagName === "INPUT");
+eq("点选传奇守阵后规则区显示持久化禁用精灵",
+  legendInputs.find((node) => String(node.attrs.placeholder || "").includes("禁用精灵")).value,
+  "7532");
+eq("点选传奇守阵后规则区显示持久化禁用英雄技",
+  legendInputs.find((node) => String(node.attrs.placeholder || "").includes("禁用英雄技")).value,
+  "307605");
+
+// 单守阵与扫榜轮询互不覆盖（独立 timer）
+scenario.jobPolls = 0;
+scenario.sweepPolls = 0;
+timers.length = 0;
+const parallelBox = new FakeNode("div");
+await home.render(parallelBox, new URLSearchParams(""));
+const parallelRows = findByClass(parallelBox, "rec-opponent-row");
+parallelRows[0].fire("click");
+button(parallelBox, "开始推荐").fire("click");
+await flushTicks(12);
+button(parallelBox, "通用攻阵扫榜（184 守阵库）").fire("click");
+button(parallelBox, "开始扫榜").fire("click");
+await flushTicks(12);
+await runTimers(10);
+check("并发轮询：单守阵完成后开始按钮恢复", button(parallelBox, "开始推荐").disabled === false);
+check("并发轮询：扫榜完成后开始按钮恢复", button(parallelBox, "开始扫榜").disabled === false);
+has("并发轮询：单守阵结果仍在", text(parallelBox), "AQTESTLEGEND");
+has("并发轮询：扫榜结果仍在", text(parallelBox), "加权通吃");
+check("并发轮询结束后没有遗留定时器", timers.filter((item) => !item.cancelled).length === 0);
+
+// 离开页面：hashchange 清理监听（不残留轮询）
+const before = calls.filter((item) => item.url === "/api/recommend/jobs/job1").length;
+location.hash = "#/";
+for (const handler of (windowHandlers.hashchange || []).slice()) handler({ type: "hashchange" });
+await flushTicks(8);
+check("离开页面后不再轮询", calls.filter((item) => item.url === "/api/recommend/jobs/job1").length === before);
+check("离开页面后移除 hashchange 监听", (windowHandlers.hashchange || []).length === 0);
+// live → recommend：sessionStorage 交接（模式/bi/守阵一次性带入）
+const store = new Map();
+window.sessionStorage = {
+  getItem: (key) => (store.has(key) ? store.get(key) : null),
+  setItem: (key, value) => store.set(key, String(value)),
+  removeItem: (key) => store.delete(key),
+};
+store.set("aoqi-recommend-handoff", JSON.stringify(D.makeHandoff({
+  source: "live", mode: "legend", scene: "传奇竞技场", bi: 24, name: "实时交接",
+  uid: 9, formation: { ps: [{ p: 0, r: 7532 }], sc: {} }, names: { "7532": "极" },
+  opponent: { uid: 9, name: "实时交接", cf: { ps: "0#0#0#0#0#0#0#0#0" }, cl: [] },
+})));
+const handoffBox = new FakeNode("div");
+await home.render(handoffBox, new URLSearchParams(""));
+has("交接守阵自动载入", text(handoffBox), "实时交接");
+has("交接模式自动选中", text(handoffBox), "传奇竞技场（5+1）");
+has("交接防御之力带入", text(handoffBox), "24");
+check("交接后清掉 sessionStorage", !store.has("aoqi-recommend-handoff"));
+const handoffSelects = all(handoffBox).filter((node) => node.tagName === "SELECT");
+eq("交接模式下拉值", handoffSelects[0].value, "arena_legend");
+
+// 空守阵库
+const emptyBox = new FakeNode("div");
+globalThis.fetch = async (url, options) => {
+  const target = String(url);
+  if (target.startsWith("/api/recommend/rules")) return { ok: true, status: 200, json: async () => RULES };
+  if (target.startsWith("/api/recommend/opponents")) {
+    return { ok: true, status: 200, json: async () => ({ ok: true, total: 0, opponents: [] }) };
+  }
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+await home.render(emptyBox, new URLSearchParams(""));
+has("空守阵库给空态", text(emptyBox), "没有符合条件的守阵");
+
+// ---------------------------------------------------------------- 结果
+const total = passed + failures.length;
+if (failures.length) {
+  const message = "推荐页运行期自检失败 " + failures.length + "/" + total + "：\n  - "
+    + failures.join("\n  - ");
+  const isMain = process.argv[1]
+    && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  if (isMain) { console.error(message); process.exit(1); }
+  throw new Error(message);
+}
+const isMain = process.argv[1]
+  && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (isMain) console.log("推荐页运行期自检通过 " + passed + "/" + total);

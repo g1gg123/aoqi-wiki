@@ -1,0 +1,838 @@
+# -*- coding: utf-8 -*-
+"""Phase 4：面向 184 条守阵库的「通用攻阵」批量扫榜。
+
+做四件事
+--------
+1. **守阵库加载**：只读复用 aoqi_sim.arena（capture/ 全量 184 条），支持按模式
+   （arena_classic / arena_legend / ranked / all）、上限与关键字筛选；
+2. **三种加权模式**：
+   - rank：按名次加权，w = 1 / sqrt(rank)（rank 从 1 起，平滑单调递减）；
+     无名次的守阵按「中位名次」兜底（rank = (N + 1) / 2），保证所有权重为正；
+   - power：按守阵总战力（formation.zdl，缺时整份守阵的 power 字段）正比加权；
+     缺战力的守阵按库内已知战力的均值兜底；
+   - uniform：均权 1 / N。
+   三种权重最后都归一化到 sum(w) = 1；全为 0 时退回均权。
+3. **高速多进程纯内存评估**：复用 recommend_eval 的 DefenderCache（同一守阵只装配一次）、
+   build_input 与 run_seeds；每套攻阵 × 每条守阵跑 seeds 颗种子，逐场统计；
+   支持 progress_cb 实时进度与 cancel_check / threading.Event 取消。
+4. **输出**：加权通吃率、非加权通吃率、Wilson 95% 区间、>=50% / >=70% 覆盖守阵数与占比、
+   最克/最怕守阵 Top K、全量逐守阵明细、AQ...LEGEND 阵型代码与阵容摘要。
+
+口径红线（结果顶层原样携带）
+----------------------------
+1. 模拟参考，不承诺真实胜率；
+2. 星灵/星神/养成方案不随阵型代码自动同步；
+3. 展示口径一律 Wilson 95% 区间 + 相对排序（wilson_reference_only = True）。
+"""
+import copy
+import json
+import math
+import multiprocessing
+import os
+import threading
+import time
+
+from . import arena as arena_mod
+from . import arena_config
+from . import lineup as lineup_mod
+from . import recommend_candidates as cand_mod
+from . import recommend_eval as eval_mod
+
+#: 加权模式（对外固定这三个键）
+WEIGHT_MODES = ("rank", "power", "uniform")
+WEIGHT_LABELS = {"rank": "按排名加权", "power": "按战力加权", "uniform": "均权"}
+
+#: 守阵筛选模式：三套规则 + all
+MODE_ALL = "all"
+SWEEP_MODES = (MODE_ALL,) + arena_config.MODE_KEYS
+
+#: 默认种子数（快速冒烟 1–2 颗；标准扫榜 3 颗；深度 5 颗以上）
+DEFAULT_SEEDS = 2
+MAX_SEEDS = 30
+
+#: 最克/最怕守阵默认各列 5 条
+DEFAULT_TOP_K = 5
+
+#: 覆盖率阈值
+COVERAGE_THRESHOLDS = (0.5, 0.7)
+
+
+class SweepError(ValueError):
+    """扫榜参数不合法（中文原因）。"""
+
+
+# ---------------------------------------------------------------- 守阵库
+
+def normalize_sweep_mode(value, default=MODE_ALL):
+    """all / 三套模式（含别名）→ 规范键；空值返回 default。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    text = str(value).strip()
+    if text.lower() in ("all", "全部", "所有", "*"):
+        return MODE_ALL
+    return arena_config.normalize_mode(text)
+
+
+def mode_label(mode):
+    if mode == MODE_ALL:
+        return "全部模式（经典/传奇/排位）"
+    return arena_config.mode_label(mode)
+
+
+def _power_of(defend):
+    """守阵总战力：formation.zdl 优先，退回采集条目的 power 字段。"""
+    formation = defend.get("formation") or {}
+    value = eval_mod._as_int(formation.get("zdl"))
+    if value is None:
+        value = eval_mod._as_int(defend.get("power"))
+    return value
+
+
+def opponent_summary(task, defend):
+    """一条守阵 → 扫榜用的轻量摘要（不含 pets/原始消息）。"""
+    scene = task.get("scene")
+    mode = arena_config.mode_of_scene(scene) if scene in arena_config.SCENE_MODES else None
+    pets = [record for record in (defend.get("pets") or ()) if isinstance(record, dict)]
+    races = sorted(set(eval_mod._as_int(record.get("r")) for record in pets)
+                   - set([None]))
+    uid = eval_mod._as_int(defend.get("uid"))
+    rank = eval_mod._as_int(defend.get("rank"))
+    buff = eval_mod._as_int(defend.get("buff_id")) if task.get("kind") == "paiwei" else None
+    ident = "%s:%s" % (task.get("key"), uid if uid is not None else (defend.get("name") or "?"))
+    return {"id": ident, "opponent_id": ident, "uid": uid, "name": defend.get("name") or "",
+            "task": task.get("key"), "task_name": task.get("name"), "kind": task.get("kind"),
+            "scene": scene, "mode": mode, "mode_label": arena_config.mode_label(mode) if mode else None,
+            "rank": rank, "power": _power_of(defend), "bi": buff,
+            "unit_count": len(pets), "races": races, "file": defend.get("file")}
+
+
+def _match_query(item, query):
+    text = str(query or "").strip().lower()
+    if not text:
+        return True
+    fields = [item.get("name"), str(item.get("uid")), item.get("task"), item.get("task_name"),
+              item.get("file")]
+    fields.extend(str(race) for race in item.get("races") or ())
+    return any(text in str(field).lower() for field in fields if field not in (None, ""))
+
+
+def _raw_weight(item, index, total, weight_mode, mean_power, median_rank):
+    """单条守阵的未归一权重（严格为正；三种口径见模块文档）。"""
+    if weight_mode == "uniform":
+        return 1.0
+    if weight_mode == "rank":
+        rank = item.get("rank")
+        if not isinstance(rank, int) or rank <= 0:
+            rank = median_rank
+        return 1.0 / math.sqrt(max(1.0, float(rank)))
+    if weight_mode == "power":
+        power = item.get("power")
+        if not isinstance(power, (int, float)) or power <= 0:
+            power = mean_power
+        return max(0.0, float(power or 0.0))
+    raise SweepError("未知加权模式：%r（可用：%s）" % (weight_mode, "、".join(WEIGHT_MODES)))
+
+
+def normalize_weights(values):
+    """权重列表 → 归一化（sum=1）；全 0/空时退回均权。"""
+    values = [max(0.0, float(value or 0.0)) for value in values]
+    total = sum(values)
+    if not values:
+        return []
+    if total <= 0:
+        return [1.0 / len(values) for _ in values]
+    return [value / total for value in values]
+
+
+def load_opponents(capture_dir, mode=MODE_ALL, max_opponents=None, query=None,
+                   capture_file=None):
+    """加载守阵库并按模式/关键字筛选 → 带权重与排名的列表。
+
+    返回 {"opponents", "total", "mode", "weight_mode", "warnings", "stats"}；
+    每条守阵字段见 opponent_summary，另加 weight（归一化前在 apply_weights 里加）。
+    """
+    mode = normalize_sweep_mode(mode)
+    directory = os.path.abspath(capture_dir)
+    data = arena_mod.load(directory, name=capture_file)
+    if mode == MODE_ALL:
+        scenes = set(arena_config.MODE_SCENES.values())
+    else:
+        scenes = set([arena_config.scene_of_mode(mode)])
+    items = []
+    for task in data.get("tasks") or ():
+        if task.get("scene") not in scenes:
+            continue
+        for defend in task.get("defends") or ():
+            item = opponent_summary(task, defend)
+            if not _match_query(item, query):
+                continue
+            # 评估用的原始守阵（cf + cl）：只留在 load_opponents 的结果里，HTTP 列表不返回它
+            item["cf"] = defend.get("formation") or {}
+            item["records"] = [record for record in (defend.get("pets") or ())
+                               if isinstance(record, dict)]
+            items.append(item)
+    items.sort(key=lambda item: (item.get("task") or "", item.get("rank") is None,
+                                 item.get("rank") if item.get("rank") is not None else 10 ** 6,
+                                 str(item.get("opponent_id"))))
+    if isinstance(max_opponents, int) and max_opponents > 0:
+        items = items[:max_opponents]
+    stats = {}
+    for item in items:
+        key = item.get("mode") or "unknown"
+        stats[key] = stats.get(key, 0) + 1
+    return {"opponents": items, "total": len(items), "mode": mode,
+            "warnings": list(data.get("warnings") or ()),
+            "stats": {"by_mode": stats, "with_rank": sum(1 for i in items if i.get("rank") is not None),
+                      "with_power": sum(1 for i in items if i.get("power") is not None),
+                      "with_bi": sum(1 for i in items if i.get("bi") is not None)}}
+
+
+def apply_weights(opponents, weight_mode="rank"):
+    """给守阵列表写 weight（归一化）与 weight_raw，返回 (列表, 口径说明)。"""
+    if weight_mode not in WEIGHT_MODES:
+        raise SweepError("未知加权模式：%r（可用：%s）" % (weight_mode, "、".join(WEIGHT_MODES)))
+    items = list(opponents or ())
+    if not items:
+        return [], {"weight_mode": weight_mode, "formula": "无守阵"}
+    powers = [item.get("power") for item in items if isinstance(item.get("power"), (int, float))
+              and item.get("power") > 0]
+    mean_power = (sum(powers) / float(len(powers))) if powers else 0.0
+    ranks = sorted(item.get("rank") for item in items
+                   if isinstance(item.get("rank"), int) and item.get("rank") > 0)
+    median_rank = ranks[len(ranks) // 2] if ranks else max(2.0, (len(items) + 1) / 2.0)
+    raw = [_raw_weight(item, index, len(items), weight_mode, mean_power, median_rank)
+           for index, item in enumerate(items)]
+    weights = normalize_weights(raw)
+    for item, value, weight in zip(items, raw, weights):
+        item["weight_raw"] = round(float(value), 9)
+        item["weight"] = round(float(weight), 9)
+    formulas = {
+        "rank": "w = 1 / sqrt(rank)（rank 从 1 起；无名次按中位名次 %.1f 兜底），再归一化"
+                % float(median_rank),
+        "power": "w = 守阵总战力（formation.zdl / power；缺战力按均值 %.1f 兜底），再归一化"
+                 % float(mean_power),
+        "uniform": "w = 1 / N（均权）",
+    }
+    return items, {"weight_mode": weight_mode, "label": WEIGHT_LABELS[weight_mode],
+                   "formula": formulas[weight_mode], "weight_sum": round(sum(weights), 9),
+                   "mean_power": round(float(mean_power), 3),
+                   "median_rank": round(float(median_rank), 3),
+                   "opponents": len(items)}
+
+
+# ---------------------------------------------------------------- 候选攻阵
+
+def _candidate_name(bases, race):
+    record = (bases or {}).get(race) or {}
+    return record.get("orgName") or record.get("name") or str(race)
+
+
+def _lineup_summary(plan, bases):
+    mains = []
+    for item in plan.get("mains") or ():
+        mains.append({"slot": item.get("slot"), "race": item.get("race"),
+                      "name": _candidate_name(bases, item.get("race"))})
+    links = []
+    for item in plan.get("links") or ():
+        links.append({"kind": item.get("kind"), "owner_slot": item.get("owner_slot"),
+                      "slot": item.get("slot"), "race": item.get("race"),
+                      "name": _candidate_name(bases, item.get("race"))})
+    mains.sort(key=lambda item: item.get("slot", -1))
+    return {"mains": mains, "links": links, "main_count": len(mains),
+            "link_count": len([item for item in links if item.get("kind") != "神使"]),
+            "hero": plan.get("hero"), "psychic": plan.get("psychic"),
+            "transforms": list(plan.get("transforms") or ()),
+            "summary": " / ".join(item["name"] for item in mains)}
+
+
+def _candidate_mode(mode):
+    """扫榜候选的合法性口径：all 时按最严格的传奇 5+1（三套规则下都合法）。"""
+    return arena_config.MODE_ARENA_LEGEND if mode == MODE_ALL else mode
+
+
+def _inspect_candidate(context, code, mode, bans):
+    """单套阵型代码 → (candidate | None, 中文错误)。"""
+    src, roster = context["src"], context["roster"]
+    if not isinstance(code, str) or not code.strip():
+        return None, "阵型代码为空"
+    try:
+        decoded = eval_mod.decode(code.strip())
+    except Exception as exc:                                # noqa: BLE001 - 解不开就是非法
+        return None, "阵型代码无法解析：%s：%s" % (type(exc).__name__, exc)
+    if not cand_mod.roundtrip_ok(code.strip()):
+        return None, "阵型代码往返校验失败（encode→decode 不一致）"
+    info, by_base, base_of, bases = cand_mod.roster_maps(src, roster)
+    rule = arena_config.get_mode_rule(_candidate_mode(mode), bans=bans) if mode else None
+    errors = lineup_mod._validate_decoded_formation(src, code.strip(), roster, None,
+                                                    mode=_candidate_mode(mode), bans=bans)
+    errors += cand_mod._count_errors(decoded, rule)
+    inspected = cand_mod.inspect_code(src, roster, decoded, info, by_base)
+    if not inspected.get("ok"):
+        errors.append("阵型结构与背包对不上：%s" % (inspected.get("errors") or ["未知原因"])[0])
+    elif not inspected.get("mains"):
+        errors.append("背包里没有这套阵型的主精灵")
+    if errors:
+        return None, "；".join(str(item) for item in errors[:3])
+    normalized = cand_mod.normalize_races(decoded, base_of)
+    plan = cand_mod.lineup_of_code(normalized)
+    return {"code": code.strip(), "label": None, "source": "manual", "roundtrip_ok": True,
+            "lineup": _lineup_summary(plan, bases), "plan": plan}, None
+
+
+def prepare_candidates(context, codes=(), mode=MODE_ALL, bans=None, max_candidates=5,
+                       capture_dir=None, scene_name=None):
+    """候选攻阵：自定义 AQ...LEGEND 代码优先，否则用当前模式模板库 Top N。
+
+    返回 {"candidates", "invalid", "stats", "mode"}；非法代码逐条给中文原因（不静默丢弃）。
+    """
+    mode = normalize_sweep_mode(mode)
+    candidate_mode = _candidate_mode(mode)
+    ban = arena_config.normalize_bans(bans)
+    invalid = []
+    candidates = []
+    stats = {"source": "manual" if codes else "templates", "requested": len(list(codes or ())),
+             "invalid": 0, "generated": 0}
+    seen = set()
+    for index, code in enumerate(codes or ()):
+        if not code:
+            continue
+        item, error = _inspect_candidate(context, code, mode, ban)
+        if item is None:
+            invalid.append({"code": str(code), "index": index, "error": error})
+            stats["invalid"] += 1
+            continue
+        if item["code"] in seen:
+            continue
+        seen.add(item["code"])
+        item["label"] = "自定义 %d" % (len(candidates) + 1)
+        candidates.append(item)
+        if len(candidates) >= max_candidates:
+            break
+    if candidates or codes:
+        stats["generated"] = len(candidates)
+        return {"candidates": candidates, "invalid": invalid, "stats": stats, "mode": mode}
+    scene = scene_name or (arena_config.scene_of_mode(candidate_mode) if candidate_mode else None)
+    with eval_mod.memoized_registry():
+        generated, gen_stats = cand_mod.generate_candidates(
+            context["src"], context["roster"], capture_dir=capture_dir,
+            max_candidates=max_candidates, scene_name=scene, mode=candidate_mode, bans=ban)
+    bases = cand_mod.roster_maps(context["src"], context["roster"])[3]
+    for index, item in enumerate(generated):
+        candidates.append({"code": item["code"], "label": item.get("label") or ("模板 %d" % (index + 1)),
+                           "source": item.get("source") or "template", "roundtrip_ok": True,
+                           "lineup": _lineup_summary(item.get("lineup") or {}, bases),
+                           "plan": item.get("lineup") or {},
+                           "warnings": list(item.get("warnings") or ())})
+    stats["generated"] = len(candidates)
+    stats["generation"] = dict((key, gen_stats.get(key)) for key in
+                               ("count", "source_a", "source_b", "skipped", "deduped",
+                                "substitutions", "repairs"))
+    stats["warnings"] = list(gen_stats.get("warnings") or ())
+    return {"candidates": candidates, "invalid": invalid, "stats": stats, "mode": mode}
+
+
+# ---------------------------------------------------------------- 多进程评估
+
+#: 每个 Worker 的常驻状态（资源 + 每条守阵的敌方装配缓存 + 禁选）
+_SWEEP = {}
+
+
+def sweep_worker_init(config):
+    """Worker 初始化：加载一次资源，之后按守阵懒装配并缓存。"""
+    started = time.perf_counter()
+    context = eval_mod.load_context(cache_dir=config.get("cache_dir"),
+                                    program_dir=config.get("program_dir"),
+                                    roster_path=config.get("roster_path"),
+                                    offline=config.get("offline", True))
+    _SWEEP.clear()
+    _SWEEP.update({"context": context, "caches": {},
+                   "bans": arena_config.normalize_bans((config or {}).get("bans")),
+                   "stats": {"resource_loads": 1, "defender_builds": 0, "matchups": 0,
+                             "seeds_run": 0, "pid": os.getpid(),
+                             "init_seconds": round(time.perf_counter() - started, 4)}})
+    return _SWEEP["stats"]
+
+
+def prime_sweep_worker(context, bans=None):
+    """单进程路径：直接复用父进程已加载的资源（workers=1 不重复加载）。"""
+    _SWEEP.clear()
+    _SWEEP.update({"context": context, "caches": {},
+                   "bans": arena_config.normalize_bans(bans),
+                   "stats": {"resource_loads": 0, "defender_builds": 0, "matchups": 0,
+                             "seeds_run": 0, "pid": os.getpid(), "init_seconds": 0.0,
+                             "primed": True}})
+    return _SWEEP["stats"]
+
+
+def _cache_of(opponent, scene, key=None):
+    """按守阵 id 缓存敌方装配（同一 Worker 内每条守阵只装配一次）。"""
+    key = key or opponent.get("opponent_id") or opponent.get("id") or "%s:%s" % (
+        opponent.get("uid"), opponent.get("name"))
+    cache = _SWEEP["caches"].get(key)
+    if cache is None:
+        cache = eval_mod.DefenderCache(_SWEEP["context"], eval_mod.normalize_opponent(opponent),
+                                       scene)
+        _SWEEP["caches"][key] = cache
+        _SWEEP["stats"]["defender_builds"] += 1
+    return cache
+
+
+def sweep_worker_eval(job):
+    """一个任务 = 一套攻阵 × 一条守阵 × seeds 颗种子 → 逐场轻量结果。"""
+    if not _SWEEP:
+        raise RuntimeError("扫榜 Worker 未初始化：请先调用 sweep_worker_init(config)")
+    opponent = job.get("opponent") or {}
+    code = job.get("code")
+    seeds = list(job.get("seeds") or ())
+    out = {"candidate_index": job.get("candidate_index"), "opponent_id": job.get("opponent_id"),
+           "runs": [], "error": None, "build_seconds": 0.0, "run_seconds": 0.0}
+    started = time.perf_counter()
+    try:
+        cache = _cache_of(opponent, job.get("scene") or "排位赛", key=job.get("opponent_id"))
+        inp, _warnings = eval_mod.build_input(cache, code, job.get("affix"),
+                                              mode=job.get("mode"), bans=_SWEEP.get("bans"))
+    except Exception as exc:                                # noqa: BLE001 - 单套失败不拖垮整批
+        out["error"] = "装配失败：%s：%s" % (type(exc).__name__, exc)
+        out["build_seconds"] = time.perf_counter() - started
+        out["runs"] = [{"seed": seed, "winner": None, "rounds": None, "reason": None,
+                        "alive": None, "unsupported": 0, "unsupported_unique": 0,
+                        "unsupported_samples": [], "max_round_hit": False,
+                        "error": out["error"]} for seed in seeds]
+        return out
+    out["build_seconds"] = time.perf_counter() - started
+    run_started = time.perf_counter()
+    try:
+        out["runs"] = eval_mod.run_seeds(inp, seeds, cache.context["plugins"],
+                                         max_rounds=job.get("max_rounds"))
+    except Exception as exc:                                # noqa: BLE001
+        out["error"] = "跑批失败：%s：%s" % (type(exc).__name__, exc)
+    out["run_seconds"] = time.perf_counter() - run_started
+    _SWEEP["stats"]["matchups"] += 1
+    _SWEEP["stats"]["seeds_run"] += len(seeds)
+    return out
+
+
+def _default_workers():
+    try:
+        count = os.cpu_count() or 1
+    except NotImplementedError:
+        count = 1
+    return max(1, min(8, int(count) - 1))
+
+
+def _cancel_requested(cancel_check=None, cancel_event=None):
+    if isinstance(cancel_event, threading.Event) and cancel_event.is_set():
+        return True
+    if callable(cancel_check):
+        try:
+            return bool(cancel_check())
+        except Exception:                                  # noqa: BLE001 - 取消钩子出错按未取消
+            return False
+    return False
+
+
+# ---------------------------------------------------------------- 主流程
+
+def _progress_reporter(progress_cb):
+    started = time.perf_counter()
+
+    def emit(phase, done, total, message, **extra):
+        if not callable(progress_cb):
+            return
+        percent = (100.0 * done / total) if total else 0.0
+        payload = {"phase": phase, "done": int(done), "total": int(total),
+                   "percent": round(min(100.0, max(0.0, percent)), 1),
+                   "message": message, "elapsed_s": round(time.perf_counter() - started, 3)}
+        payload.update(extra)
+        try:
+            progress_cb(payload)
+        except Exception:                                  # noqa: BLE001 - 进度回调失败不影响扫榜
+            pass
+
+    return emit
+
+
+def _matchup_rows(stats_list, top_k=DEFAULT_TOP_K):
+    """逐守阵明细 → (最克 Top K, 最怕 Bottom K)（排序确定性）。"""
+    valid = [item for item in stats_list if item.get("total")]
+    best = sorted(valid, key=lambda item: (-item.get("win_rate", 0.0),
+                                           -item.get("wilson_lower", 0.0),
+                                           item.get("rank") if item.get("rank") is not None else 10 ** 6,
+                                           str(item.get("opponent_id"))))[:top_k]
+    worst = sorted(valid, key=lambda item: (item.get("win_rate", 0.0),
+                                            item.get("wilson_lower", 0.0),
+                                            item.get("rank") if item.get("rank") is not None else 10 ** 6,
+                                            str(item.get("opponent_id"))))[:top_k]
+    return copy.deepcopy(best), copy.deepcopy(worst)
+
+
+def _summarize_candidate(candidate, per_opponent, opponents_by_id, top_k=DEFAULT_TOP_K):
+    """一套攻阵的逐守阵结果 → 排行榜行（加权通吃率、Wilson、覆盖、最克/最怕）。"""
+    stats_list = []
+    all_runs = []
+    for opponent_id, runs in per_opponent.items():
+        opponent = opponents_by_id.get(opponent_id) or {}
+        stats = eval_mod.aggregate_runs(runs)
+        all_runs.extend(runs)
+        stats_list.append({"opponent_id": opponent_id, "uid": opponent.get("uid"),
+                           "name": opponent.get("name"), "task": opponent.get("task"),
+                           "task_name": opponent.get("task_name"), "mode": opponent.get("mode"),
+                           "scene": opponent.get("scene"), "rank": opponent.get("rank"),
+                           "power": opponent.get("power"), "bi": opponent.get("bi"),
+                           "weight": opponent.get("weight"),
+                           "wins": stats.get("wins"), "total": stats.get("total"),
+                           "win_rate": stats.get("win_rate"),
+                           "wilson_lower": stats.get("wilson_lower"),
+                           "wilson_upper": stats.get("wilson_upper"),
+                           "avg_rounds": stats.get("avg_rounds"), "errors": stats.get("errors"),
+                           "max_round_rate": stats.get("max_round_rate")})
+    matched = [item for item in stats_list if item.get("total")]
+    total_weight = sum(item.get("weight") or 0.0 for item in matched)
+    if total_weight > 0:
+        weighted = sum((item.get("weight") or 0.0) * item["win_rate"] for item in matched) / total_weight
+    else:
+        weighted = 0.0
+    unweighted = (sum(item["win_rate"] for item in matched) / len(matched)) if matched else 0.0
+    overall = eval_mod.aggregate_runs(all_runs)
+    counts = {}
+    for threshold in COVERAGE_THRESHOLDS:
+        count = sum(1 for item in matched if item["win_rate"] >= threshold)
+        counts["coverage_%d" % int(round(threshold * 100))] = count
+        counts["coverage_%d_rate" % int(round(threshold * 100))] = (
+            float(count) / len(matched)) if matched else 0.0
+    best, worst = _matchup_rows(stats_list, top_k=top_k)
+    row = {
+        "rank": None,
+        "label": candidate.get("label"),
+        "source": candidate.get("source"),
+        "formation_code": candidate.get("code"),
+        "code": candidate.get("code"),
+        "code_roundtrip_ok": bool(candidate.get("roundtrip_ok", True)),
+        "lineup": candidate.get("lineup"),
+        "weighted_winrate": round(float(weighted), 9),
+        "unweighted_winrate": round(float(unweighted), 9),
+        "wilson_low": overall.get("wilson_lower"),
+        "wilson_high": overall.get("wilson_upper"),
+        "wilson": [overall.get("wilson_lower"), overall.get("wilson_upper")],
+        "wins": overall.get("wins"), "total": overall.get("total"),
+        "errors": overall.get("errors"),
+        "avg_rounds": overall.get("avg_rounds"),
+        "coverage_50": counts.get("coverage_50", 0),
+        "coverage_50_rate": round(counts.get("coverage_50_rate", 0.0), 9),
+        "coverage_70": counts.get("coverage_70", 0),
+        "coverage_70_rate": round(counts.get("coverage_70_rate", 0.0), 9),
+        "opponents_evaluated": len(matched),
+        "best_matchups": best,
+        "worst_matchups": worst,
+        "matchups": stats_list,
+        "warnings": list(candidate.get("warnings") or ()),
+    }
+    return row
+
+
+def _ranking_key(row):
+    return (-row.get("weighted_winrate", 0.0), -row.get("wilson_low", 0.0),
+            -row.get("coverage_70", 0), -row.get("unweighted_winrate", 0.0),
+            str(row.get("formation_code")))
+
+
+def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", codes=(),
+          max_candidates=5, max_opponents=None, seeds=DEFAULT_SEEDS, workers=None,
+          affix=None, top_k=DEFAULT_TOP_K, progress_cb=None, cancel_check=None,
+          cancel_event=None, capture_file=None, query=None, max_rounds=None,
+          cache_dir=None, program_dir=None, roster_path=None, offline=True, log=None,
+          bans=None, rules_path=None, use_saved_bans=True):
+    """通用攻阵批量扫榜主流程（结构化结果可直接 JSON 序列化）。
+
+    参数：
+    - mode：arena_classic / arena_legend / ranked / all（守阵库筛选口径）；
+    - weight_mode：rank / power / uniform；
+    - codes：自定义 AQ...LEGEND；为空时用当前模式模板库 Top max_candidates；
+    - seeds：每套攻阵 × 每条守阵的种子数；
+    - progress_cb(payload) 实时进度；cancel_check() 或 threading.Event 取消；
+    - affix：我方阵型加成（None = 与每条守阵同款，对称口径）；
+    - bans：显式禁选（BanList/dict）；use_saved_bans=True 且 mode != all 时，会合并
+      arena_config.get_mode_bans(mode, path=rules_path) 的持久化禁选（并集去重），
+      use_saved_bans=False 时只用显式 bans。
+    返回字段见模块文档；取消时 cancelled=True 并保留已完成部分。
+    """
+    log = log or (lambda *_args, **_kwargs: None)
+    started = time.perf_counter()
+    mode = normalize_sweep_mode(mode)
+    weight_mode = str(weight_mode or "rank").strip().lower()
+    if weight_mode not in WEIGHT_MODES:
+        raise SweepError("未知加权模式：%r（可用：%s）"
+                         % (weight_mode, "、".join(WEIGHT_MODES)))
+    try:
+        seeds = int(seeds)
+    except (TypeError, ValueError):
+        raise SweepError("seeds 应为正整数（收到 %r）" % (seeds,))
+    if not 1 <= seeds <= MAX_SEEDS:
+        raise SweepError("seeds 应在 1～%d 之间（收到 %d）" % (MAX_SEEDS, seeds))
+    try:
+        max_candidates = int(max_candidates)
+    except (TypeError, ValueError):
+        raise SweepError("max_candidates 应为正整数（收到 %r）" % (max_candidates,))
+    if max_candidates < 1:
+        raise SweepError("max_candidates 至少为 1（收到 %d）" % max_candidates)
+    if not capture_dir and context is None:
+        raise SweepError("需要 capture_dir 或 context：扫榜要加载守阵库与官方资源")
+    emit = _progress_reporter(progress_cb)
+    warnings = []
+    emit("loading", 0, 1, "加载资源与守阵库…")
+    if context is None:
+        context = eval_mod.load_context(cache_dir=cache_dir, program_dir=program_dir,
+                                        roster_path=roster_path, offline=offline, log=log)
+    if not capture_dir:
+        capture_dir = context.get("capture_dir") or os.path.join(
+            context.get("program_dir") or eval_mod.ROOT, "capture")
+    loaded = load_opponents(capture_dir, mode=mode, max_opponents=max_opponents,
+                            query=query, capture_file=capture_file)
+    opponents = loaded["opponents"]
+    warnings.extend(loaded["warnings"])
+    if not opponents:
+        raise SweepError("守阵库里没有符合条件的守阵（模式 %s、上限 %s、关键字 %r）"
+                         % (mode, max_opponents, query))
+    opponents, weight_info = apply_weights(opponents, weight_mode)
+    explicit_bans = arena_config.normalize_bans(bans)
+    saved_bans = arena_config.EMPTY_BANS
+    if mode != MODE_ALL and use_saved_bans:
+        saved_bans = arena_config.get_mode_bans(mode, path=rules_path)
+    bans = saved_bans.merged(explicit_bans)
+    prepared = prepare_candidates(context, codes=codes, mode=mode, bans=bans,
+                                  max_candidates=max_candidates, capture_dir=capture_dir)
+    candidates = prepared["candidates"]
+    warnings.extend(prepared["stats"].get("warnings") or ())
+    if not candidates:
+        detail = "；".join(item.get("error") for item in prepared["invalid"][:3]) or "模板库没有生成候选"
+        raise SweepError("没有可评估的合法攻阵：%s" % detail)
+    total_jobs = len(candidates) * len(opponents)
+    emit("candidates", 0, total_jobs,
+         "守阵 %d 条 × 攻阵 %d 套 = %d 个对局组（每组 %d 种子）"
+         % (len(opponents), len(candidates), total_jobs, seeds),
+         opponents=len(opponents), candidates=len(candidates))
+    def opponent_spec(item):
+        """扫榜摘要 → `lineup.pvp_input` 认的对手规格（cf 是抓包里的游戏阵型，cl 是原始记录）。"""
+        spec = {"uid": item.get("uid"), "name": item.get("name") or "",
+                "cf": item.get("cf") or {}, "cl": item.get("records") or []}
+        if item.get("bi") is not None:
+            spec["defense_buff"] = item.get("bi")
+        return spec
+
+    jobs = []
+    for cand_index, candidate in enumerate(candidates):
+        for opponent in opponents:
+            jobs.append({"candidate_index": cand_index, "code": candidate["code"],
+                         "affix": affix, "seeds": list(range(seeds)),
+                         "opponent": opponent_spec(opponent),
+                         "opponent_id": opponent["opponent_id"],
+                         "scene": opponent.get("scene") or "排位赛",
+                         "mode": opponent.get("mode"), "max_rounds": max_rounds})
+    results = {}
+    failures = []
+    cancelled = False
+    workers = max(1, int(workers)) if workers else _default_workers()
+    config = {"cache_dir": context.get("cache_dir"), "program_dir": context.get("program_dir"),
+              "roster_path": context.get("roster_path"),
+              "offline": context.get("offline", True), "bans": bans.to_dict()}
+    done = 0
+    if workers <= 1:
+        prime_sweep_worker(context, bans)
+        for job in jobs:
+            if _cancel_requested(cancel_check, cancel_event):
+                cancelled = True
+                break
+            reply = sweep_worker_eval(job)
+            results.setdefault(reply["candidate_index"], {})[reply["opponent_id"]] = reply["runs"]
+            if reply.get("error"):
+                failures.append({"candidate_index": reply["candidate_index"],
+                                 "opponent_id": reply["opponent_id"], "error": reply["error"]})
+            done += 1
+            emit("running", done, total_jobs, "已完成 %d/%d 组" % (done, total_jobs),
+                 opponents_total=len(opponents))
+    else:
+        mp_context = _mp_context()
+        pool = mp_context.Pool(processes=workers, initializer=sweep_worker_init,
+                               initargs=(config,))
+        try:
+            iterator = pool.imap_unordered(sweep_worker_eval, jobs, chunksize=1)
+            while True:
+                if _cancel_requested(cancel_check, cancel_event):
+                    cancelled = True
+                    pool.terminate()
+                    break
+                try:
+                    reply = next(iterator)
+                except StopIteration:
+                    break
+                results.setdefault(reply["candidate_index"], {})[reply["opponent_id"]] = reply["runs"]
+                if reply.get("error"):
+                    failures.append({"candidate_index": reply["candidate_index"],
+                                     "opponent_id": reply["opponent_id"], "error": reply["error"]})
+                done += 1
+                emit("running", done, total_jobs, "已完成 %d/%d 组" % (done, total_jobs),
+                     opponents_total=len(opponents))
+        finally:
+            try:
+                pool.close()
+            except Exception:                              # noqa: BLE001 - 已 terminate 时忽略
+                pass
+            try:
+                pool.join()
+            except Exception:                              # noqa: BLE001
+                pass
+    opponents_by_id = dict((item["opponent_id"], item) for item in opponents)
+    ranking = []
+    for index, candidate in enumerate(candidates):
+        per_opponent = results.get(index) or {}
+        row = _summarize_candidate(candidate, per_opponent, opponents_by_id, top_k=top_k)
+        row["matched_opponents"] = len([item for item in row["matchups"] if item.get("total")])
+        ranking.append(row)
+    ranking.sort(key=_ranking_key)
+    for position, row in enumerate(ranking, 1):
+        row["rank"] = position
+    elapsed = time.perf_counter() - started
+    by_task = {}
+    for item in opponents:
+        key = item.get("task") or "unknown"
+        by_task[key] = by_task.get(key, 0) + 1
+    result = {
+        "ok": True, "cancelled": cancelled,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "mode": mode, "mode_label": mode_label(mode),
+        "bans": bans.to_dict(),
+        "weight_mode": weight_mode, "weight_label": WEIGHT_LABELS[weight_mode],
+        "weight_info": weight_info,
+        "total_opponents": len(opponents),
+        "matched_opponents": ranking[0].get("matched_opponents") if ranking else 0,
+        "total_jobs": total_jobs, "done_jobs": done,
+        "seeds": seeds, "affix": affix, "top_k": top_k,
+        "elapsed_s": round(elapsed, 3),
+        "opponents_summary": {"by_mode": loaded["stats"]["by_mode"], "by_task": by_task,
+                              "with_rank": loaded["stats"]["with_rank"],
+                              "with_power": loaded["stats"]["with_power"],
+                              "with_bi": loaded["stats"]["with_bi"]},
+        "candidates": ranking,
+        "ranking": ranking,
+        "invalid_candidates": prepared["invalid"],
+        "candidate_stats": prepared["stats"],
+        "failures": failures[:20],
+        "warnings": warnings,
+        "params": {"mode": mode, "weight_mode": weight_mode, "seeds": seeds,
+                   "max_candidates": max_candidates, "max_opponents": max_opponents,
+                   "workers": workers, "affix": affix, "capture_file": capture_file,
+                   "query": query},
+        "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+        "reference_note": arena_config.WILSON_REFERENCE_NOTE,
+        "redlines": list(arena_config.REDLINES),
+        "disclaimers": ["模拟参考（Wilson 95% 置信区间 + 相对排序），不承诺真实胜率",
+                        arena_config.REDLINE_PROGRESSION],
+    }
+    emit("cancelled" if cancelled else "done", done, total_jobs,
+         "已取消（完成 %d/%d 组）" % (done, total_jobs) if cancelled
+         else "扫榜完成（%d 组，%d 套攻阵）" % (total_jobs, len(candidates)))
+    return result
+
+
+def _mp_context():
+    """spawn 上下文（Windows 默认就是 spawn；写死保证跨平台一致 + 可测）。"""
+    return multiprocessing.get_context("spawn")
+
+
+# ---------------------------------------------------------------- 终端输出
+
+DIVIDER = "=" * 96
+
+
+def _pct(value):
+    return "%.1f%%" % (100.0 * float(value or 0.0))
+
+
+def format_report(result, top=None):
+    """扫榜结果 → 终端排行榜文本（含 Wilson 区间、覆盖数、最克/最怕与两条红线）。"""
+    lines = [DIVIDER, "通用攻阵扫榜（模拟参考：Wilson 95% 区间 + 相对排序）", DIVIDER]
+    lines.append("模式：%s  加权：%s  守阵 %d 条（已完成 %d/%d 组）  种子 %d  耗时 %.1f s"
+                 % (result.get("mode_label"), result.get("weight_label"),
+                    result.get("total_opponents") or 0, result.get("done_jobs") or 0,
+                    result.get("total_jobs") or 0, result.get("seeds") or 0,
+                    result.get("elapsed_s") or 0.0))
+    lines.append("加权口径：%s" % ((result.get("weight_info") or {}).get("formula") or "-"))
+    summary = result.get("opponents_summary") or {}
+    lines.append("守阵分布：%s；有名次 %d、有战力 %d、有防御之力 %d"
+                 % ("、".join("%s %d" % (arena_config.mode_label(key), value)
+                              for key, value in sorted((summary.get("by_mode") or {}).items())),
+                    summary.get("with_rank") or 0, summary.get("with_power") or 0,
+                    summary.get("with_bi") or 0))
+    if result.get("cancelled"):
+        lines.append("【已取消】只展示已完成部分，未跑的对局按 0 场计。")
+    rows = list(result.get("ranking") or ())
+    if top is not None:
+        rows = rows[:int(top)]
+    lines.append("")
+    if not rows:
+        lines.append("（没有可展示的扫榜结果）")
+    else:
+        lines.append("%-3s %-52s %8s %-20s %6s %6s %5s %s"
+                     % ("#", "来源", "加权通吃", "Wilson 95% 区间", ">=50%", ">=70%", "场次",
+                        "阵型代码"))
+        for row in rows:
+            lines.append("%-3s %-52s %8s %-20s %6d %6d %5s %s"
+                         % (row.get("rank"),
+                            _clip("%s｜%s" % (row.get("label") or "",
+                                              (row.get("lineup") or {}).get("summary") or ""), 52),
+                            _pct(row.get("weighted_winrate")),
+                            "[%.3f, %.3f]" % (row.get("wilson_low") or 0.0,
+                                              row.get("wilson_high") or 0.0),
+                            row.get("coverage_50") or 0, row.get("coverage_70") or 0,
+                            "%d/%d" % (row.get("wins") or 0, row.get("total") or 0),
+                            row.get("formation_code") or ""))
+        for row in rows:
+            lines.append("")
+            lines.append("  #%s %s（加权通吃 %s，非加权 %s，>=50%% 覆盖 %d/%d，>=70%% 覆盖 %d/%d）"
+                         % (row.get("rank"), row.get("label"),
+                            _pct(row.get("weighted_winrate")), _pct(row.get("unweighted_winrate")),
+                            row.get("coverage_50") or 0, row.get("opponents_evaluated") or 0,
+                            row.get("coverage_70") or 0, row.get("opponents_evaluated") or 0))
+            for title, key in (("最克守阵", "best_matchups"), ("最怕守阵", "worst_matchups")):
+                items = row.get(key) or ()
+                if not items:
+                    continue
+                lines.append("    %s：" % title)
+                for item in items:
+                    lines.append("      %-34s %-6s 胜率 %s  Wilson [%.3f, %.3f]%s"
+                                 % (_clip(item.get("name") or item.get("opponent_id"), 34),
+                                    item.get("mode") or "-", _pct(item.get("win_rate")),
+                                    item.get("wilson_lower") or 0.0,
+                                    item.get("wilson_upper") or 0.0,
+                                    ("  第%s名" % item.get("rank"))
+                                    if item.get("rank") is not None else ""))
+    invalid = result.get("invalid_candidates") or ()
+    if invalid:
+        lines.append("")
+        lines.append("被拒绝的自定义阵型代码：")
+        for item in invalid:
+            lines.append("  - %s：%s" % (_clip(item.get("code"), 34), item.get("error")))
+    lines.append("")
+    for warning in result.get("warnings") or ():
+        lines.append("提示：" + str(warning))
+    if result.get("warnings"):
+        lines.append("")
+    lines.append(DIVIDER)
+    for text in result.get("redlines") or arena_config.REDLINES:
+        lines.append("声明：" + text)
+    lines.append("口径：%s（wilson_reference_only=True）" % (result.get("reference_note") or ""))
+    lines.append(DIVIDER)
+    return "\n".join(lines)
+
+
+def _clip(text, width):
+    text = str(text or "")
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def write_report(result, path):
+    """把结构化结果写到 JSON（UTF-8，不写 NaN）。"""
+    with open(path, "w", encoding="utf-8") as stream:
+        json.dump(result, stream, ensure_ascii=False, indent=1, default=str)
+        stream.write("\n")
+    return os.path.abspath(path)
