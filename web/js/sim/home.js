@@ -18,7 +18,8 @@ import { openModal } from "./unit.js";
 
 const speedCache = new Map();
 
-// 右阵对手来源 → 预览接口查询参数：排行榜守阵（arena）优先，其次抓包（pcap）。
+// 右阵对手来源 → 预览接口查询参数：排行榜守阵（arena）优先，其次抓包（pcap），
+// 实时对手（message）没有查询串参数（GET 预览接口不认识整条消息，见最终报告里的后端缺口）。
 export function opponentQuery(pvp) {
   if (!pvp) return {};
   if (pvp.arena) {
@@ -28,12 +29,31 @@ export function opponentQuery(pvp) {
     if (pvp.arena.file) out.arena_file = pvp.arena.file;
     return out;
   }
+  if (pvp.message) return {};
   return { pcap: pvp.pcap, uid: pvp.uid, port: pvp.port };
+}
+
+// 右阵来源文案：排行榜/抓包由 arena/data.js 的 pvpLabel 统一，实时对手消息在这里补一条
+// （pvpLabel 只认识 arena/pcap；改 arena/data.js 不在 Phase 0 的写面内）。
+export function sourceLabel(pvp) {
+  if (!pvp) return "";
+  if (pvp.message) {
+    const label = pvp.label || {};
+    const name = label.player || (pvp.message.name ? String(pvp.message.name) : "对手");
+    return "实时对手：" + name;
+  }
+  return pvpLabel(pvp);
 }
 
 // 单只主精灵的预览（与运行同一份方案/extras/实例）：缓存键把方案、覆盖与手选实例都算进去。
 // 速度与「星灵三颗上限」都读这一份响应，不重复请求。
 async function previewOf(team, entry, side, sceneName) {
+  // 实时对手（right.pvp.message）只能随 POST /api/simulate 提交：GET /api/unit-preview
+  // 没有传整条消息的查询参数，再请求也只会拿到「右阵预览需要对手抓包或排行榜守阵」。
+  // 直接给出原因，不制造无用 400；「开始战斗」不受影响（后端 _resolve_opponent 认 message）。
+  if (team === 1 && side.pvp && side.pvp.message) {
+    return { preview: null, error: "实时对手来源暂不支持单只预览（可直接「开始战斗」）" };
+  }
   const key = "p" + entry.p;
   const extra = side.extras[key] || {};
   const schemeIndex = schemeState(side, key).index;
@@ -400,7 +420,11 @@ export async function render(c) {
     if (mySeq !== drawSeq) return;
     if (pvp && !(sideOf(0).pvp && sideOf(0).pvp.code)) addReason("左阵：先导入我方阵型代码", null);
     const rightPvp = sideOf(1).pvp || {};
-    if (pvp && !(rightPvp.pcap || rightPvp.arena)) addReason("右阵：先从抓包或排行榜导入对手", null);
+    // 右阵来源白名单：抓包（pcap）、排行榜守阵（arena）、实时对手消息（message）。
+    // message 由 #/live「载入试用模拟器敌方」写入（后端 /api/simulate 走 opponent_from_message）。
+    if (pvp && !(rightPvp.pcap || rightPvp.arena || rightPvp.message)) {
+      addReason("右阵：先从抓包、排行榜或实时对手导入对手", null);
+    }
     if (!sideOf(0).formation.ps.length || !sideOf(1).formation.ps.length) addReason("双方都要至少上阵 1 只", null);
     const msg = el("div", {});
     const startBtn = el("button", { class: "big-link", disabled: reasons.length > 0,
@@ -449,7 +473,7 @@ export async function render(c) {
           + "（闪耀上限 3；装备数量不限，核心与连结基座始终计入面板）") : null,
         speedSummaryNode(speed),
         el("div", {}, "阵型加成：" + AFFIXES[side.affix || 0]
-          + (side.pvp ? "　" + pvpLabel(side.pvp) : "")),
+          + (side.pvp ? "　" + sourceLabel(side.pvp) : "")),
         errors.length ? el("div", { class: "sim-warn" }, errors.join("；")) : null,
         el("div", { class: "controls" }, buttons));
     };

@@ -7,6 +7,21 @@ export {
   DISPLAY_SLOTS, boardCells, configLines, equipmentRows, extraLines, panelRows, skillRows, unknownText,
 } from "../arena/data.js";
 
+// 试用模拟器的三个 PVP 场景（与 aoqi_sim/lineup.py 的 PVP_SCENES 同一口径）。
+export const PVP_SCENES = ["排位赛", "经典竞技场", "传奇竞技场"];
+
+/**
+ * 实时对手 → 试用模拟器场景：排位赛（16_6_*）固定「排位赛」；竞技场（16_24_*）消息本身
+ * 不区分经典/传奇（16_24_F 只有 p/r，r 实测恒为 1，不能当依据），所以沿用当前选择，
+ * 没有有效选择时默认「经典竞技场」（用户可在模拟器里切传奇）。其他命令返回空串（不改场景）。
+ */
+export function sceneFor(mode, current) {
+  const text = String(mode === null || mode === undefined ? "" : mode).trim();
+  if (text === "paiwei") return "排位赛";
+  if (text === "arena") return current === "传奇竞技场" ? "传奇竞技场" : "经典竞技场";
+  return "";
+}
+
 // ---------------------------------------------------------------- 命令号（消息口径）
 
 // 竞技场 `16_24_*`、排位赛 `16_6_*` 的中文名，取自逆向报告《AI排位》的消息表：
@@ -225,9 +240,16 @@ export function codeRows(detail, config) {
  */
 export function liveSide(detail, message) {
   const d = detail || {};
-  const msg = message || {};
   const extra = d.extra || {};
-  const name = d.name || msg.name || "";
+  const name = d.name || (message && message.name) || "";
+  // /api/live/detail 返回的 message 是 {uid,name,cf,cl}，**不带** 16_6_2 顶层的 bi；
+  // 排位守阵的防御之力在 detail.extra.defense_buff（竞技场的 extra 没有这个键）。
+  // 这里补进 message，后端 opponent_from_message 就能原样带进 pvp_input（不覆盖已有 bi/defense_buff）。
+  const msg = Object.assign({}, message || {});
+  const buff = extra.defense_buff;
+  if (buff !== null && buff !== undefined && msg.defense_buff === undefined && msg.bi === undefined) {
+    msg.defense_buff = Number(buff);
+  }
   return {
     formation: d.formation || { ps: [], sc: {} },
     affix: Number.isInteger(extra.affix) ? extra.affix : 0,

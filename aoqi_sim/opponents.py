@@ -43,6 +43,43 @@ def _records_of(records):
     return out
 
 
+def _defense_buff_int(value):
+    """`bi`/`defense_buff`/`buff_id` → 整数 id；缺失、null、0 与非整数值返回 None。
+
+    真实消息的 `bi` 常是字符串（"25"）或浮点（25.0），这里与 `live._as_int` 同口径归一；
+    0 表示「没有防御之力」。无法识别的值按 None 处理（与 `live.item_from_message` 一致），
+    不让一个坏字段把整场模拟变成 500——真正的非法 id 由 `paiwei_buffs` 在生效阶段报中文警告。
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value or None
+    if isinstance(value, float):
+        return int(value) if value.is_integer() and value else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            return int(text) or None
+    return None
+
+
+def _defense_buff_of(payload, player):
+    """原始消息里的防御之力 → `(找到了吗, 归一后的 id)`。
+
+    真实排位守阵（`16_6_2`）把 `bi` 放在**消息顶层**（与 `p` 并列）；实时快照给的是
+    `item_from_message()` 的 `buff_id`；前端转手时可能用 `defense_buff`。三种键都认，
+    消息顶层优先于玩家对象，键优先级 `bi` > `defense_buff` > `buff_id`。
+    """
+    sources = [payload] if player is payload else [payload, player]
+    for node in sources:
+        if not isinstance(node, dict):
+            continue
+        for key in ("bi", "defense_buff", "buff_id"):
+            if key in node:
+                return True, _defense_buff_int(node.get(key))
+    return False, None
+
+
 def opponent_from_message(payload):
     """单条对手消息 → 与 `opponents_from_messages()` 同构的对手 dict。
 
@@ -54,6 +91,12 @@ def opponent_from_message(payload):
     非法（不是对象、没有可用的 uid、cf/cl 形状不对）抛 `ValueError`（调用方转成中文 400）。
     与 `opponents_from_messages()` 的区别：那个是「扫一批消息、按 uid 保留最后一条」，
     这个只认单条对手、失败要报错（供 `right.pvp.message` 直接使用）。
+
+    排位守阵的防御之力（`16_6_2` **消息顶层**的 `bi`，与 `p` 并列）会原样带进返回体的
+    `defense_buff`：真实消息里 `bi` 可能是字符串 `"25"` 或浮点 `25.0`，按 `live._as_int`
+    同一口径归一成整数；缺失、null、0（没有防御之力）与无法识别的值都记 None。
+    实时快照/前端还会直接给 `defense_buff` 或 `buff_id`，同样接受（优先级 `bi` > `defense_buff` > `buff_id`）。
+    没有这些键时返回体**不新增** `defense_buff`，普通竞技场消息的形状与旧版本完全一致。
     """
     if not isinstance(payload, dict):
         raise ValueError("对手消息应为对象（{uid, name, cf, cl} 或 {_cmd, p}）")
@@ -89,7 +132,12 @@ def opponent_from_message(payload):
     if not isinstance(name, str) or not name:
         other = payload.get("name")
         name = other if isinstance(other, str) else ""
-    return {"uid": uid, "name": name, "cf": formation, "records": _records_of(records)}
+    opponent = {"uid": uid, "name": name, "cf": formation, "records": _records_of(records)}
+    found, defense_buff = _defense_buff_of(payload, player)
+    if found:
+        # 只有原始消息真的带防御之力键时才加（普通竞技场消息保持旧形状）
+        opponent["defense_buff"] = defense_buff
+    return opponent
 
 
 def opponents_from_pcap(path, port=8000):

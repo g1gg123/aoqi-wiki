@@ -185,6 +185,25 @@ def _encode_code(item):
         return None, ["阵型代码生成失败：%s" % exc]
 
 
+def empty_slots_as_zero(formation):
+    """`cf.ps` 里的 -1 空位 → 0（官方两种写法都是空位，语义相同）。
+
+    真实「查看守阵」消息里空格既可能是 0 也可能是 -1；`arena.formation_of` / `game_formation_of`
+    只把 0 当空格，-1 会被当成「记录缺失」逐格告警（真实抓包里约 18.5% 的解析告警都是这种噪音）。
+    这里只归一 -1（精确匹配 `#` 分隔后的单个词），其他负数/非数字原样保留，真实异常照旧报警；
+    返回新 dict（不改调用方传进来的原始消息），没有 -1 时原样返回。
+    """
+    if not isinstance(formation, dict):
+        return formation
+    ps = formation.get("ps")
+    if not isinstance(ps, str) or "-1" not in ps.split("#"):
+        return formation
+    slots = ["0" if part.strip() == "-1" else part for part in ps.split("#")]
+    normalized = dict(formation)
+    normalized["ps"] = "#".join(slots)
+    return normalized
+
+
 def build_snapshot(payload, message=None, cmd=None, found_at=None):
     """一条「cf + cl」结构 → 内部快照（含原始消息、精灵记录与轻量棋盘）。
 
@@ -196,6 +215,9 @@ def build_snapshot(payload, message=None, cmd=None, found_at=None):
     from . import arena
 
     item = item_from_message(payload, message=message, cmd=cmd)
+    # 快照里的阵型把 -1 空位归一成 0：详情/配置/阵型代码这条链路都不再逐格报无害告警
+    # （原始消息仍原样保存在 `message` 里，下载 JSON 时能看到真实写法）。
+    item["formation"] = empty_slots_as_zero(item.get("formation"))
     light, names, warnings = arena.formation_of(item)
     code, code_warnings = _encode_code(item)
     warnings = list(warnings) + list(code_warnings)

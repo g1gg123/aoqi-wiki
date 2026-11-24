@@ -75,6 +75,57 @@ class LineupError(ValueError):
         self.details = list(details or [message])
 
 
+# 装配后的空阵营硬校验（Phase 0）：两方至少各有 1 个有效单位，否则在装配期就报中文原因，
+# 不等引擎 normalize_input 抛「阵营 N 没有单位」才发现（PVP 批量跑时那样会白跑一整轮）。
+EMPTY_TEAM_NAMES = {0: "左阵（阵营 0）", 1: "右阵（阵营 1）"}
+
+
+def _empty_team_errors(units, warnings, kind="pvp"):
+    """装配完成后检查 team 0/1 是否为空；返回中文错误列表（两方都空时各一条）。
+
+    `units` 可以是完整战斗输入的 `units` 或装配中间的单位列表；`warnings` 用来判断
+    「空」是不是因为精灵不在背包/对手消息缺记录而被跳过（不能只写「为空」）。
+    `kind` 决定措辞：`pvp`（PVP 装配）与 `trial`（试用布阵）。
+    """
+    errors = []
+    hints = list(warnings or [])
+    for team in (0, 1):
+        if any(isinstance(unit, dict) and unit.get("team") == team for unit in units or []):
+            continue
+        name = EMPTY_TEAM_NAMES[team]
+        if team == 0:
+            skipped = [text for text in hints if "未拥有，已跳过" in text]
+            no_instance = [text for text in hints if "背包里没有可用实例" in text]
+            if skipped or no_instance:
+                reason = ("阵型里的精灵全部不在我方背包里（%d 只已跳过）"
+                          % (len(skipped) + len(no_instance)))
+            elif kind == "trial":
+                reason = "试用布阵里没有任何可用精灵"
+            else:
+                reason = "阵型代码里没有可用的上阵精灵（所有格位都是空的或未选中）"
+        elif kind == "trial":
+            reason = "试用布阵里没有任何可用精灵"
+        else:
+            missing = [text for text in hints
+                       if "不在消息里，已跳过" in text or "不在站位里" in text]
+            invalid = [text for text in hints if "不是合法的实例编号" in text]
+            if missing:
+                reason = "对手守阵消息里有 %d 只精灵缺少记录，已全部跳过" % len(missing)
+            elif invalid:
+                reason = "对手守阵的站位里有 %d 个非法格位（空位只允许 0 / -1）" % len(invalid)
+            else:
+                reason = "对手守阵的站位里没有任何精灵（ps 全是 0 / -1 空位）"
+        errors.append("%s装配后没有任何有效单位：%s" % (name, reason))
+    return errors
+
+
+def _raise_if_empty(units, warnings, where="PVP", kind="pvp"):
+    """双方有效单位数均须 >= 1；否则抛 `LineupError`（中文、逐条原因，接口按 400 返回）。"""
+    errors = _empty_team_errors(units, warnings, kind=kind)
+    if errors:
+        raise LineupError("%s装配失败：%s" % (where, "；".join(errors)), errors)
+
+
 def _int_or_none(value):
     number = _number(value)
     if number is None or number in (-1, 0):
@@ -117,7 +168,14 @@ def lineup_from_opponent(src, opponent):
         raise LineupError("对手站位 ps 应为 9 项，实际 %d 项" % len(ids))
     warnings, units, progressions, by_id = [], [], {}, {}
     for slot, rid in enumerate(ids):
-        if not rid:
+        # `cf.ps` 用 0 或 -1 表示空位：两者都是官方合法的占位符，不是「记录缺失」，
+        # 逐格告警只会制造无害噪音（真实抓包里 `-1` 空位约占全部解析告警的 18.5%）。
+        if rid in (0, -1):
+            continue
+        if rid < 0:
+            # 只放过 -1；其他负数仍然报出来，不能借「空位」名义吞掉异常格位
+            warnings.append("对手 %d 号格的精灵记录 %d 不是合法的实例编号（空位只允许 0 或 -1），已跳过"
+                            % (slot, rid))
             continue
         record = records.get(rid)
         if record is None:
@@ -1669,6 +1727,9 @@ def trial_input(src, left, right, scene_name, presets, plugins, handler_races=()
     if hero_sources:
         sources["hero_skill"] = hero_sources
     inp = {"version": 1, "units": units, "heroes": hero_field, "scene": scene, "sources": sources}
+    # 空阵营前置硬校验（Phase 0）：双方都要至少 1 个有效单位；否则在这里就报中文原因，
+    # 不再交给 normalize_input 抛「阵营 N 没有单位」（那样试用到开战才发现、PVP 会白跑批量）。
+    _raise_if_empty(units, warnings, where="试用布阵", kind="trial")
     scene["restraint"] = src.get("restraint")
     try:
         apply_unit_plugins(inp, _plugin_specs(left, 0) + _plugin_specs(right, 1), plugins)
@@ -1997,6 +2058,9 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
     except (ValueError, FormationCodeError) as e:
         raise LineupError("我方阵型代码或背包无法使用：%s" % e)
     warnings += w
+    # 空阵营前置硬校验（Phase 0）：先查「有没有单位」，再查人数上限；
+    # 我方精灵全不在背包时 from_formation 只会逐只警告并返回空列表，必须在这里拦住。
+    _raise_if_empty(inp["units"], warnings, where="PVP", kind="pvp")
     # PVP 双方按实际解析单位检查人数及场景限制，不能用代码或抓包导入绕过。
     lineup_text = scene.get("lineup") or SCENE_LINEUPS.get(scene_name)
     main_limit, link_limit = (int(x) for x in lineup_text.split("+"))

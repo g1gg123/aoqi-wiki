@@ -9,10 +9,10 @@ import { el, fill, fmt, shortName, showError } from "../util.js";
 import { avatar } from "../assets.js";
 import { AFFIXES } from "../sim/consts.js";
 import { normalizeSide } from "../sim/side.js";
-import { setSide } from "../sim/store.js";
+import { getState, setSide, setState } from "../sim/store.js";
 import {
   autoKeyOf, boardCells, clockText, cmdLabel, codeRows, configLines, downloadName, equipmentRows, isRunning,
-  liveSide, modeLabel, opponentRows, panelRows, phaseHint, phaseText, pollDelay, skillRows, stateLines,
+  liveSide, modeLabel, opponentRows, panelRows, phaseHint, phaseText, pollDelay, sceneFor, skillRows, stateLines,
   unknownText,
 } from "./data.js";
 
@@ -303,12 +303,26 @@ export async function render(c, query) {
           copyButton(row.code, "复制" + (row.label.indexOf("本体") >= 0 ? "本体代码" : "阵型代码")))))))
       : el("div", { class: "muted" }, "这条消息里没有阵型代码。");
 
-    const simBtn = el("button", { title: "把这只对手设为试用模拟器右阵（敌方）" }, "载入试用模拟器敌方");
+    // 载入模拟：右阵 + 场景（排位赛/竞技场）+ 防御之力一次带过去。防御之力已由 liveSide 补进
+    // pvp.message.defense_buff（/api/live/detail 的 message 不带 16_6_2 顶层 bi），后端
+    // opponent_from_message → pvp_input 会原样接住；左阵（我方阵型代码）仍须用户自己导入。
+    const scene = sceneFor(snap && snap.mode, getState().scene);
+    const simBtn = el("button", { title: scene
+      ? "把这只对手设为试用模拟器右阵，并自动选好场景「" + scene + "」与排位防御之力"
+      : "把这只对手设为试用模拟器右阵（敌方）" }, "载入试用模拟器敌方");
     simBtn.addEventListener("click", () => {
       // 先规范化再写右阵：normalizeSide 会原样保留 pvp（含 message/names/label）
-      setSide(1, normalizeSide(liveSide(detail, msg)));
+      const loaded = normalizeSide(liveSide(detail, msg));
+      // 有场景时**一次**写入场景 + 右阵（先跳转再设场景会让模拟首页按旧场景校验）；
+      // 没有场景（其他命令）时只写右阵，保持旧行为。
+      if (scene) setState({ scene, right: loaded });
+      else setSide(1, normalizeSide(liveSide(detail, msg)));
       location.hash = "#/sim";
     });
+    const leftPvp = getState().left.pvp;
+    const leftHint = leftPvp && leftPvp.code
+      ? null
+      : el("div", { class: "muted" }, "左阵（我方）还需要导入阵型代码；载入后「开始战斗」才能在模拟器里直接运行。");
     // 下载原始详情（含上行消息原文），方便离线分析；Blob 不可用时给中文提示
     const payloadText = JSON.stringify({ snapshot: snap, detail, message: msg }, null, 1);
     let downloadNode = el("span", { class: "muted" }, "这个浏览器不支持 Blob 下载，请手动复制详情");
@@ -357,6 +371,7 @@ export async function render(c, query) {
         petRows(pets, config))),
       warnBox([].concat(detail.warnings || [], config ? config.warnings || [] : [])),
       el("div", { class: "controls" }, simBtn, downloadNode),
+      leftHint,
       el("div", { class: "muted" }, "游戏导入时按本体匹配你的背包精灵；没有的精灵会空着。"
         + "实时对手只作敌方阵容来源，不是伤害公式依据。"));
   }

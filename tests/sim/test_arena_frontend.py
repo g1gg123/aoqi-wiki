@@ -128,14 +128,49 @@ def test_arena_jobs_entry_helpers_routes_and_panel():
 
 
 def test_sim_home_accepts_arena_enemy_source():
-    """模拟器右阵：预览查询串带 arena_*，来源校验接受 arena，卡片显示排行榜标签与入口。"""
+    """模拟器右阵：预览查询串带 arena_*，来源校验接受 arena/message，卡片显示来源标签与入口。"""
     home = _read("web", "js", "sim", "home.js")
     assert "opponentQuery" in home and "arena_task" in home and "arena_uid" in home
-    assert "rightPvp.pcap || rightPvp.arena" in home
+    # Phase 0：实时对手消息（#/live 载入）也是合法右阵来源，不再只认 pcap/arena
+    assert "rightPvp.pcap || rightPvp.arena || rightPvp.message" in home
+    assert "实时对手：" in home and "sourceLabel" in home
     assert "从排行榜导入" in home and 'location.hash = "#/arena"' in home
-    assert "pvpLabel(side.pvp)" in home
+    assert "sourceLabel(side.pvp)" in home
+    # 实时对手没有 GET 预览参数（整条消息只能随 POST /api/simulate 走）
+    assert "if (pvp.message) return {};" in home
+    # 开始战斗的请求体原样带场景与两方 Side（right 里含 pvp.message / 防御之力）
+    assert "const body2 = { scene: st.scene, left: sideOf(0), right: sideOf(1), n: st.n, seed: st.seed };" in home
     # 预览缓存键要包含对手来源，否则换对手后仍复用旧面板
     assert "JSON.stringify(opp)" in home
+
+
+@pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/live/p0.selftest.mjs）")
+def test_live_pvp_entry_selftest():
+    """实时对手 → PVP 模拟入口的纯函数自检：场景识别与防御之力 bi 透传（20 项）。"""
+    proc = subprocess.run([_node(), os.path.join("web", "js", "live", "p0.selftest.mjs")],
+                          cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    out = (proc.stdout or "") + (proc.stderr or "")
+    assert proc.returncode == 0, "实时对手 PVP 入口自检失败：\n" + out
+    assert "通过 20/20" in out, out
+
+
+def test_live_page_loads_pvp_scene_and_defense_buff():
+    """#/live 载入模拟：自动带场景（排位赛/竞技场）与防御之力 bi，一键跳 #/sim。"""
+    data = _read("web", "js", "live", "data.js")
+    page = _read("web", "js", "live", "home.js")
+    # 场景识别：排位赛固定、竞技场沿用传奇/默认经典
+    assert "export function sceneFor" in data
+    assert '"排位赛"' in data and '"经典竞技场"' in data and '"传奇竞技场"' in data
+    # 防御之力：/api/live/detail 的 message 不带 16_6_2 的 bi，由 detail.extra.defense_buff 补进 message
+    assert "defense_buff" in data and "msg.defense_buff" in data
+    # 页面一次写入场景 + 右阵（不能先跳转再设场景，否则模拟首页仍按旧场景校验）
+    assert "sceneFor(snap && snap.mode, getState().scene)" in page
+    assert "setState({ scene, right: loaded })" in page
+    assert "liveSide(detail, msg)" in page
+    assert "载入试用模拟器敌方" in page
+    # 与后端契约一致：POST /api/simulate 的 right.pvp.message 由 opponent_from_message 解析
+    server = _read("aoqi_sim", "webserver.py")
+    assert 'pvp.get("message")' in server and "opponent_from_message(message)" in server
 
 
 def test_arena_side_helper_matches_sim_side_shape():
