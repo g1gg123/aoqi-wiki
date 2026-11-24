@@ -1,0 +1,155 @@
+# -*- coding: utf-8 -*-
+"""命令行入口：针对当前读入的守阵，从背包生成并评估 Top-N 合法攻阵（Phase 1 MVP）。
+
+    python tools/recommend_attack.py                       # 自动挑一条带排位防御之力的守阵
+    python tools/recommend_attack.py --capture-file arena-merged.json --capture-index 0
+    python tools/recommend_attack.py --opponent-json tmp/opponent.json --scene 排位赛
+    python tools/recommend_attack.py --templates my_codes.txt --preset fast -j 8 --verify
+        [--max-candidates 100] [--coarse-seeds 3] [--fine-top-k 16] [--fine-seeds 20]
+        [--seed-base 0] [--top 10] [--affix N] [--json-out report.json]
+
+输出：守阵摘要（含场景与排位防御之力）、候选生成统计、粗筛/精评/总耗时、Top-N 表
+（胜率、Wilson 95% 区间、rank_score、场均回合/存活、惩罚、`AQ…LEGEND` 代码与往返校验），
+以及两条强制红线声明。
+
+退出码：0 正常；1 参数或运行错误；2 没有生成任何合法候选。
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from aoqi_sim import recommend                                    # noqa: E402
+from aoqi_sim import recommend_candidates as cand_mod             # noqa: E402
+
+
+def _log(text):
+    sys.stdout.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), text))
+    sys.stdout.flush()
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="recommend_attack.py",
+        description="针对守阵推荐 Top-N 合法攻阵（模拟参考：Wilson 95% 区间 + 相对排序）")
+    source = parser.add_argument_group("守阵来源")
+    source.add_argument("--capture-dir", default=os.path.join(ROOT, "capture"),
+                        help="采集目录（默认 <仓库>/capture）")
+    source.add_argument("--capture-file", default=None,
+                        help="只读该采集文件（相对 capture 目录的路径或文件名）")
+    source.add_argument("--capture-index", type=int, default=None,
+                        help="守阵列表里的序号（0 起；配合 --capture-file 指定某条守阵）")
+    source.add_argument("--task", default=None,
+                        help="只看某个任务：paiwei / classic-zone1 … legend-zone3")
+    source.add_argument("--uid", type=int, default=None, help="按对手 uid 选守阵")
+    source.add_argument("--name", default=None, help="按玩家名选守阵")
+    source.add_argument("--opponent-json", default=None,
+                        help="直接给一份对手 JSON（守阵消息/采集守阵/opponent dict 都可以）")
+    source.add_argument("--scene", default=None,
+                        choices=["排位赛", "经典竞技场", "传奇竞技场"],
+                        help="场景（默认按守阵来源自动判定：排位赛 / 竞技场）")
+    source.add_argument("--affix", type=int, default=None,
+                        help="我方阵型加成 0–9（默认与守阵相同，对称口径）")
+    args_group = parser.add_argument_group("候选与预算")
+    args_group.add_argument("--roster", default=os.path.join(ROOT, "output", "roster.json"),
+                            help="背包导出（默认 output/roster.json）")
+    args_group.add_argument("--templates", default=None,
+                            help="本人常用阵型代码文件（每行一个 AQ…LEGEND，或 JSON 数组/对象）")
+    args_group.add_argument("--user-codes", nargs="*", default=None,
+                            help="直接给阵型代码（可多个）")
+    args_group.add_argument("--preset", default="standard", choices=list(cand_mod.PRESET_NAMES),
+                            help="预算档位（默认 standard）")
+    args_group.add_argument("--max-candidates", type=int, default=None, help="候选上限（默认按档位）")
+    args_group.add_argument("--coarse-seeds", type=int, default=None, help="粗筛种子数")
+    args_group.add_argument("--fine-top-k", type=int, default=None, help="进入精评的套数")
+    args_group.add_argument("--fine-seeds", type=int, default=None, help="精评累计种子数")
+    args_group.add_argument("--seed-base", type=int, default=None, help="种子起点（默认 0）")
+    args_group.add_argument("--no-substitute", action="store_true",
+                            help="守阵迁移时不允许用同职责精灵替换缺失本体")
+    args_group.add_argument("--top", type=int, default=10, help="展示 Top-N（默认 10）")
+    args_group.add_argument("-j", "--jobs", type=int, default=None,
+                            help="Worker 进程数（默认 min(核数 - 1, 16)；1 = 单进程同步执行）")
+    args_group.add_argument("--json-out", default=None, help="把结构化报告写到该路径")
+    args_group.add_argument("--verify", action="store_true",
+                            help="对 Top-N 做 pvp_input 合法性复验与阵型代码往返复验")
+    args_group.add_argument("--verify-seeds", type=int, default=8,
+                            help="复验时逐场对比的种子数（默认 8）")
+    args_group.add_argument("--cache", default=None, help="离线资源缓存目录（默认 <仓库>/cache）")
+    args_group.add_argument("--online", action="store_true", help="允许按官方清单联网刷新资源")
+    args_group.add_argument("--quiet", action="store_true", help="不打印进度行")
+    return parser
+
+
+def load_opponent(path):
+    """读 --opponent-json：守阵消息、采集守阵或 opponent dict 都能用。"""
+    with open(path, encoding="utf-8-sig") as stream:
+        data = json.load(stream)
+    if isinstance(data, list):
+        if not data:
+            raise ValueError("对手 JSON 是空列表：%s" % path)
+        data = data[0]
+    if not isinstance(data, dict):
+        raise ValueError("对手 JSON 应为对象：%s" % path)
+    return data
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    progress = (lambda text: None) if args.quiet else _log
+    context = None
+    try:
+        progress("加载资源（%s）…" % ("联网" if args.online else "离线缓存"))
+        context = recommend.eval_mod.load_context(cache_dir=args.cache, program_dir=ROOT,
+                                                  roster_path=args.roster, offline=not args.online,
+                                                  log=(lambda text: None) if args.quiet else _log)
+        progress("资源加载 %.1f s" % context["load_seconds"])
+    except Exception as exc:                              # noqa: BLE001 - 资源不可用要给人话
+        _log("资源加载失败：%s" % exc)
+        return 1
+    opponent = None
+    if args.opponent_json:
+        try:
+            opponent = load_opponent(args.opponent_json)
+        except (OSError, ValueError) as exc:
+            _log("对手 JSON 读取失败：%s" % exc)
+            return 1
+    try:
+        report = recommend.recommend(
+            context=context, opponent=opponent, scene_name=args.scene,
+            capture_dir=None if opponent is not None else args.capture_dir,
+            capture_file=args.capture_file, capture_index=args.capture_index,
+            task=args.task, uid=args.uid, name=args.name,
+            template_codes=list(args.user_codes or ()), template_file=args.templates,
+            preset=args.preset, workers=args.jobs, top=args.top, verify=args.verify,
+            verify_seeds=args.verify_seeds,
+            allow_substitute=not args.no_substitute, affix=args.affix,
+            max_candidates=args.max_candidates, coarse_seeds=args.coarse_seeds,
+            fine_top_k=args.fine_top_k, fine_seeds=args.fine_seeds, seed_base=args.seed_base,
+            progress=progress)
+    except Exception as exc:                              # noqa: BLE001 - 命令行要给人话而不是栈
+        if os.environ.get("RECOMMEND_DEBUG"):
+            raise
+        _log("推荐失败：%s：%s" % (type(exc).__name__, exc))
+        return 1
+    text = recommend.format_report(report, top=args.top)
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+    if args.json_out:
+        recommend.write_report(report, args.json_out)
+        _log("结构化报告已写入：%s" % os.path.abspath(args.json_out))
+    if not report.get("ok"):
+        return 2
+    verify = report.get("verify")
+    if verify and not verify.get("all_ok"):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

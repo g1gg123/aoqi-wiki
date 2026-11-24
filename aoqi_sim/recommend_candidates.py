@@ -1,0 +1,952 @@
+# -*- coding: utf-8 -*-
+"""Phase 1 候选生成器：模板库驱动（本人常用模板 + 高分守阵迁移），100% 合法才收。
+
+两个来源
+--------
+- **来源 A（本人常用主力模板）**：外部文件（每行一个 `AQ…LEGEND` 阵型代码，或 JSON 数组/对象）
+  或直接传入的代码列表。解不开、含未拥有精灵、结构非法的模板**逐条记录跳过原因**，不崩；
+  能安全修复的（英雄技/通灵技/元能技换了授予者、皮肤号归本体）按背包修好再用。
+- **来源 B（高分守阵迁移库）**：扫描 `capture/` 下全部已抓取的排位/竞技场守阵（约 184 条），
+  抽阵容骨架（站位、契约/召唤、同格携带、英雄技、通灵技、元能技），对照 `output/roster.json`
+  （皮肤按本体归并，优先最高战力实例）映射成我方阵容；缺 1–2 只时用同职责/同系/已拥有的本体替换，
+  并自动补全能合法授予的英雄技/通灵技；元能技与契约关系只在合法时保留。
+
+合法性门禁
+----------
+每套候选都要过 `lineup._validate_decoded_formation`（与 `pvp_input` 的**第一道**校验同一套规则：
+图鉴编号、本体去重、6+1 / 5+1、授予者资格、契约/召唤/星轮配额、英雄技/通灵技/元素技合法…），
+再过 `formation_code.decode(encode(x)) == x` 往返校验，最后按规范阵容签名去重。
+"""
+import json
+import os
+import re
+
+from aoqi_client.formation_code import (FormationCodeError, base_race_of, build_slots, decode,
+                                        encode, independent_instance_ids, pets_by_base, race_info)
+
+from . import lineup as lineup_mod
+
+#: 三档预算（时间目标：fast 20–30 s、standard 30 s–2 min、deep 5–8 min）
+PRESETS = {
+    "fast": {"max_candidates": 40, "coarse_seeds": 3, "fine_top_k": 8, "fine_seeds": 6},
+    "standard": {"max_candidates": 100, "coarse_seeds": 3, "fine_top_k": 16, "fine_seeds": 20},
+    "deep": {"max_candidates": 120, "coarse_seeds": 5, "fine_top_k": 20, "fine_seeds": 30},
+}
+PRESET_NAMES = ("fast", "standard", "deep")
+
+#: 英雄技优先级（capture 里出现频率最高的前几条；没有采集数据时的兜底顺序）
+HERO_PRIORITY = (307605, 307616, 307690, 307686, 307502, 307434)
+
+#: 阵型代码里的格子编号 0–8、游戏默认阵型模板 id（与 `formation_code.GAME_DEFAULT_FORMATION_ID` 一致）
+DEFAULT_FORMATION_ID = 17
+SLOT_COUNT = 9
+
+#: 允许的降级顺序（校验失败时逐项去掉可选部件再试）：(字段, 报错关键词, 人读标签, 要剔除的关联种类)
+#: `links` 表示从候选阵容的 `links` 里挑出指定 `kind` 的关联去掉；其余字段直接清空。
+REPAIR_ORDER = (
+    ("transforms", ("元能技", "元素技", "赋能技", "幻元技", "转换技"), "元能技/幻元技", ()),
+    ("links", ("携带",), "同格携带（神使/天觉/书灵）", ("神使",)),
+    ("links", ("召唤表", "召唤关系"), "契约/召唤", ("契约", "召唤")),
+    ("hero", ("英雄技",), "英雄技", ()),
+)
+
+_CODE_LINE = re.compile(r"^\s*(AQ[A-Za-z0-9+/=]+LEGEND)\s*$")
+
+
+def resolve_params(preset="standard", **overrides):
+    """预算档位 + 单项覆写 → 参数 dict（非法值抛 ValueError，中文原因）。"""
+    if preset not in PRESETS:
+        raise ValueError("预算档位只能是：%s（收到 %r）" % ("、".join(PRESET_NAMES), preset))
+    params = dict(PRESETS[preset])
+    params["preset"] = preset
+    params.setdefault("seed_base", 0)
+    params.setdefault("top", 10)
+    aliases = {"max_candidates": "max_candidates", "coarse_seeds": "coarse_seeds",
+               "fine_top_k": "fine_top_k", "fine_seeds": "fine_seeds", "seed_base": "seed_base",
+               "top": "top"}
+    for key, target in aliases.items():
+        value = overrides.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("%s 应为整数（收到 %r）" % (key, value))
+        params[target] = value
+    if params["max_candidates"] < 1:
+        raise ValueError("max_candidates 至少为 1（收到 %d）" % params["max_candidates"])
+    if params["coarse_seeds"] < 1:
+        raise ValueError("coarse_seeds 至少为 1（收到 %d）" % params["coarse_seeds"])
+    if params["fine_seeds"] < params["coarse_seeds"]:
+        raise ValueError("fine_seeds（%d）不能小于 coarse_seeds（%d）"
+                         % (params["fine_seeds"], params["coarse_seeds"]))
+    if params["fine_top_k"] < 0:
+        raise ValueError("fine_top_k 不能为负数（收到 %d）" % params["fine_top_k"])
+    params["fine_top_k"] = min(params["fine_top_k"], params["max_candidates"])
+    params["top"] = max(1, min(int(params["top"]), params["fine_top_k"] or 1))
+    return params
+
+
+def seeds_of(params):
+    """两阶段种子：粗筛 `[base, base+coarse)`，精评只补 `[base+coarse, base+fine)`（互不重复）。"""
+    base = int(params.get("seed_base") or 0)
+    coarse = int(params["coarse_seeds"])
+    fine = int(params["fine_seeds"])
+    stage1 = list(range(base, base + coarse))
+    stage2 = list(range(base + coarse, base + fine))
+    return stage1, stage2
+
+
+# ---------------------------------------------------------------- 阵型代码
+
+def code_from_lineup(mains, links=(), hero=None, psychic=None, transforms=(), affix=0,
+                     formation_id=DEFAULT_FORMATION_ID, version=0):
+    """阵容规格 → (阵型代码, 解码结构)。
+
+    `mains`：`[{"slot": 0–8, "race": 本体 raceId}]`（每个格一只主精灵）；
+    `links`：`[{"kind": "契约"|"召唤"|"神使", "owner_slot": 格, "slot": 格, "race": 本体}]`，
+    契约/召唤写在主人的 `a` 里、**不**单独占 `ps` 条目（官方写法），神使与主人同格（`ar=2`）；
+    `transforms`：`[{"skill_id": 元能技号, "slot": 目标/施放者格, "index": 幻元技属性下标}]`。
+    """
+    entries = {}
+    for item in mains or ():
+        slot = int(item["slot"])
+        if not 0 <= slot < SLOT_COUNT:
+            raise ValueError("站位格号应为 0–8：%r" % (slot,))
+        entries[slot] = {"p": slot, "r": int(item["race"])}
+    for item in links or ():
+        owner_slot = int(item["owner_slot"])
+        slot = int(item["slot"])
+        owner = entries.get(owner_slot)
+        if owner is None:
+            continue                       # 主人不在阵里：这条关联没有落点，丢掉
+        if "a" in owner:
+            continue                       # 一个主人只能挂一个关联（阵型代码格式限制）
+        kind = item.get("kind") or "契约"
+        if kind == "神使":
+            owner["a"] = {"p": owner_slot, "r": int(item["race"])}
+            owner["ar"] = 2
+        else:
+            if slot in entries:
+                entries.pop(slot)          # 契约/召唤精灵不单独占 ps 条目（官方写法）
+            owner["a"] = {"p": slot, "r": int(item["race"])}
+            if kind == "召唤":
+                owner["ar"] = 1
+    ps = [entries[slot] for slot in sorted(entries)]
+    sc = {}
+    if hero:
+        sc["h"] = {"i": int(hero)}
+    if psychic:
+        sc["p"] = {"i": int(psychic)}
+    if transforms:
+        items = []
+        for item in transforms:
+            entry = {"i": int(item["skill_id"])}
+            selected = {}
+            if item.get("slot") is not None:
+                selected["p"] = int(item["slot"])
+                if item.get("index") is not None:
+                    selected["i"] = int(item["index"])
+            entry["s"] = [selected]
+            items.append(entry)
+        sc["ts"] = {"s": items}
+    decoded = {"v": int(version), "a": int(affix), "i": int(formation_id), "ps": ps}
+    if sc:
+        decoded["sc"] = sc
+    return encode(decoded), decoded
+
+
+def signature_of(decoded):
+    """规范化阵容签名（站位 + 关联 + 英雄技 + 通灵技 + 元能技；不含 `v/a/i`，便于去重）。"""
+    parts = []
+    ps = decoded.get("ps") if isinstance(decoded.get("ps"), list) else []
+    for entry in sorted(ps, key=lambda item: item.get("p", -1) if isinstance(item, dict) else -1):
+        if not isinstance(entry, dict):
+            continue
+        parts.append("p%s:%s" % (entry.get("p"), entry.get("r")))
+        link = entry.get("a")
+        if isinstance(link, dict):
+            parts.append("a%s>%s:%s:%s" % (entry.get("p"), link.get("p"), link.get("r"),
+                                           entry.get("ar")))
+    sc = decoded.get("sc") if isinstance(decoded.get("sc"), dict) else {}
+    for key in ("h", "p"):
+        item = sc.get(key) if isinstance(sc.get(key), dict) else {}
+        if item.get("i"):
+            parts.append("%s:%s" % (key, item["i"]))
+    specs = ((sc.get("ts") or {}).get("s") or []) if isinstance(sc.get("ts"), dict) else []
+    for entry in specs:
+        if isinstance(entry, dict):
+            parts.append("t:%s:%s" % (entry.get("i"), json.dumps(entry.get("s"),
+                                                                 ensure_ascii=False, sort_keys=True)))
+    return "|".join(parts)
+
+
+def roundtrip_ok(code):
+    """`decode(encode(x)) == x`：阵型代码往返编解码是否逐字段一致。"""
+    try:
+        decoded = decode(code)
+        return encode(decoded) == code
+    except (FormationCodeError, ValueError, KeyError, TypeError):
+        return False
+
+
+def normalize_races(decoded, base_of):
+    """把代码里的皮肤 raceId 一律归到本体（背包按本体认领实例），返回新的解码结构。"""
+    out = {"v": decoded.get("v", 0), "a": decoded.get("a", 0), "i": decoded.get("i", 0), "ps": []}
+    for entry in decoded.get("ps") or ():
+        if not isinstance(entry, dict):
+            continue
+        race = base_of(entry.get("r"))
+        if race is None:
+            continue
+        item = {"p": entry.get("p"), "r": race}
+        link = entry.get("a")
+        if isinstance(link, dict):
+            child = base_of(link.get("r"))
+            if child is not None:
+                item["a"] = {"p": link.get("p"), "r": child}
+                if entry.get("ar") is not None:
+                    item["ar"] = entry.get("ar")
+        out["ps"].append(item)
+    sc = decoded.get("sc")
+    if isinstance(sc, dict):
+        out["sc"] = json.loads(json.dumps(sc))
+    return out
+
+
+# ---------------------------------------------------------------- 阵容勘察
+
+def roster_maps(src, roster):
+    """(图鉴索引, 本体 → 背包精灵列表, raceId → 本体, 本体 → 图鉴记录)。"""
+    info = race_info(src.get("dictionary") or {})
+    by_base = pets_by_base(list((roster or {}).get("pets") or []), info)
+
+    def base_of(race):
+        try:
+            race = int(race)
+        except (TypeError, ValueError):
+            return None
+        record = info.get(race)
+        return record["base"] if isinstance(record, dict) else race
+
+    bases = {}
+    for race, record in info.items():
+        bases.setdefault(record["base"], record)
+    return info, by_base, base_of, bases
+
+
+def inspect_code(src, roster, decoded, info, by_base):
+    """按**实际解析出的背包实例**给出一份可读阵容（mains/links/实际 raceId/英雄技候选）。
+
+    复刻 `from_formation` 的实例认领口径（`build_slots` + `independent_instance_ids`），
+    但用**已经算好的** `info/by_base`，不重复 `race_info`（那是 60 ms 级开销）。
+    """
+    try:
+        slots, warnings = build_slots(decoded, by_base, info,
+                                      independent_instance_ids(decoded, info, by_base))
+    except (FormationCodeError, ValueError, KeyError, TypeError) as exc:
+        return {"ok": False, "errors": ["阵型结构无法解析：%s" % exc], "mains": [], "links": [],
+                "entries": [], "links_detail": [], "granted": {}, "all_skills": {}, "warnings": []}
+    mains, links, entries, links_detail = [], [], [], []
+    for slot in slots:
+        pet = slot.get("pet")
+        if pet is None:
+            continue
+        entry = {"p": slot["slot"], "r": pet["race_id"], "base": slot.get("base_race_id"),
+                 "name": pet.get("name"), "instance_id": pet.get("instance_id")}
+        main = True
+        for owner_slot, _kind in slot.get("link_owners") or ():
+            if owner_slot != slot["slot"]:
+                main = False
+        if main:
+            entries.append({"p": slot["slot"], "r": pet["race_id"]})
+            mains.append(entry)
+    for slot in slots:
+        pet, link_pet = slot.get("pet"), slot.get("link_pet")
+        if pet is None or link_pet is None or not slot.get("link_type"):
+            continue
+        owner = {"p": slot["slot"], "r": pet["race_id"], "base": slot.get("base_race_id")}
+        linked = {"p": link_pet.get("slot", slot["slot"]), "r": link_pet["race_id"],
+                  "base": info.get(int(link_pet["race_id"]), {}).get("base") or link_pet["race_id"],
+                  "name": link_pet.get("name"), "instance_id": link_pet.get("instance_id")}
+        links.append({"kind": slot["link_type"], "owner": owner, "linked": linked})
+        links_detail.append((owner, dict(linked, p=slot["slot"]), slot["link_type"]))
+        entries.append({"p": slot["slot"], "r": pet["race_id"]})
+        if slot["link_type"] != "神使":
+            entries.append({"p": linked["p"], "r": linked["r"]})
+    granted, all_skills = lineup_mod.hero_candidates(
+        src, lineup_mod.hero_grantor_entries(entries, links_detail))
+    return {"ok": True, "mains": mains, "links": links, "entries": entries,
+            "links_detail": links_detail, "granted": granted, "all_skills": all_skills,
+            "warnings": warnings}
+
+
+def _psychic_of(src, race):
+    pet = (src.get("dictionary") or {}).get(str(race)) or {}
+    value = pet.get("psychicsSkillNo")
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return None
+    return value or None
+
+
+def _pick_psychic(src, inspected, preferred=None):
+    """通灵技：优先沿用模板/守阵的号（本方有对应通灵师时），否则用阵里第一只通灵师自己的号。"""
+    own = []
+    for item in inspected.get("mains") or ():
+        race = item.get("r", item.get("race"))
+        skill = _psychic_of(src, race)
+        if skill and skill not in own:
+            own.append(skill)
+    if preferred and preferred in own:
+        return preferred, []
+    if own:
+        return own[0], ([] if not preferred else ["模板通灵技 %s 本方没有对应通灵师，改用 %s"
+                                                 % (preferred, own[0])])
+    return None, ([] if not preferred else ["模板通灵技 %s 本方没有通灵师，已去掉" % preferred])
+
+
+# ---------------------------------------------------------------- 守阵骨架
+
+def capture_templates(capture_dir, capture_name=None):
+    """扫描 `capture/` 的守阵 → 模板列表（按名次优先；排位在前，竞技场在后）。"""
+    from . import arena
+
+    data = arena.load(capture_dir, name=capture_name)
+    out = []
+    for task_index, task in enumerate(data["tasks"]):
+        for defend in task["defends"]:
+            out.append({"task": task["key"], "task_name": task["name"], "scene": task["scene"],
+                        "kind": task["kind"], "task_index": task_index,
+                        "uid": defend.get("uid"), "name": defend.get("name"),
+                        "rank": defend.get("rank"), "buff_id": defend.get("buff_id"),
+                        "formation": defend.get("formation") or {},
+                        "pets": [record for record in (defend.get("pets") or ())
+                                 if isinstance(record, dict)]})
+    out.sort(key=_template_order)
+    return out, {"files": len(data.get("files") or ()), "warnings": list(data.get("warnings") or ())}
+
+
+def _template_order(item):
+    rank = item.get("rank")
+    return (0 if item.get("rank") is not None else 1,
+            int(rank) if rank is not None else 10 ** 6,
+            0 if item.get("kind") == "paiwei" else 1,
+            str(item.get("uid")))
+
+
+def skeleton_of(template):
+    """守阵 → 阵容骨架：`{mains, contracts, carries, hero, psychic, transforms, affix}`。
+
+    关系来源：`sepi`（主人的契约/召唤精灵实例 id）与 `srpi`（契约精灵指向主人），
+    同格携带用 `cepi`（主人指向同格附属记录）。契约/召唤精灵**不**进 `mains`。
+    """
+    cf = template.get("formation") or {}
+    pets = {}
+    for record in template.get("pets") or ():
+        instance = _as_int(record.get("id"))
+        if instance is not None:
+            pets[instance] = record
+    ids = []
+    for token in str(cf.get("ps") or "").split("#"):
+        ids.append(_as_int(token) or 0)
+    if len(ids) != SLOT_COUNT:
+        return None, ["站位 ps 不是 9 项"]
+    slot_of = dict((rid, slot) for slot, rid in enumerate(ids) if rid)
+    mains, contracts, carries = [], [], []
+    for slot, rid in enumerate(ids):
+        if not rid:
+            continue
+        record = pets.get(rid)
+        if record is None:
+            continue
+        race = _as_int(record.get("r"))
+        if race is None:
+            continue
+        if _is_link_of(record, pets):
+            continue                                   # 契约/召唤精灵不单独当主精灵
+        mains.append({"slot": slot, "race": race, "instance": rid})
+    for slot, rid in enumerate(ids):
+        owner = pets.get(rid) or {}
+        child = _as_int(owner.get("sepi"))
+        if child is None or child == rid:
+            continue
+        record = pets.get(child) or {}
+        race = _as_int(record.get("r"))
+        child_slot = slot_of.get(child)
+        if race is None or child_slot is None:
+            continue
+        contracts.append({"owner_slot": slot, "slot": child_slot, "race": race,
+                          "owner_instance": rid, "instance": child})
+    for slot, rid in enumerate(ids):
+        owner = pets.get(rid) or {}
+        carry = _as_int(owner.get("cepi"))
+        if carry is None or carry == rid:
+            continue
+        record = pets.get(carry) or {}
+        race = _as_int(record.get("r"))
+        if race is None:
+            continue
+        carries.append({"owner_slot": slot, "slot": slot, "race": race,
+                        "owner_instance": rid, "instance": carry})
+    transforms = []
+    for segment in lineup_mod._parse_transform_segments(cf.get("tsd") or ""):
+        skill_id = segment.get("skill_id")
+        if not isinstance(skill_id, int):
+            continue
+        picks = segment.get("entries") or []
+        first = picks[0] if picks else {}
+        instance = first.get("key")
+        slot = slot_of.get(instance) if instance is not None else None
+        item = {"skill_id": skill_id, "slot": slot}
+        if first.get("index") is not None:
+            item["index"] = first.get("index")
+        transforms.append(item)
+    hero = _as_int(cf.get("hs"))
+    psychic = _as_int(cf.get("pcs"))
+    skeleton = {"mains": mains, "contracts": contracts, "carries": carries,
+                "hero": hero or None, "psychic": psychic or None,
+                "transforms": transforms,
+                "affix": _as_int(cf.get("addpi")) or 0,
+                "source": template}
+    return skeleton, []
+
+
+def _is_link_of(record, pets):
+    """这条记录是不是别人的契约/召唤精灵（有 `srpi` 指向阵内主人）。"""
+    owner = _as_int(record.get("srpi"))
+    return owner is not None and owner in pets and owner != _as_int(record.get("id"))
+
+
+def _as_int(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            return int(text)
+    return None
+
+
+# ---------------------------------------------------------------- 迁移 / 替换
+
+def _record_of(bases, race):
+    record = bases.get(race)
+    if isinstance(record, dict):
+        return record
+    return {}
+
+
+def _substitute(bases, by_base, used, target_race, allowed):
+    """缺失本体的安全替换：同属性优先、同职业大类次之、战力最高，且不与队内本体冲突。"""
+    target = _record_of(bases, target_race)
+    target_element = str(target.get("attributes") or "")
+    target_job = str(target.get("job") or "")[:1]
+    best, best_score = None, None
+    for base in by_base:
+        if base in used or base not in allowed:
+            continue
+        record = _record_of(bases, base)
+        score = 0
+        if target_element and str(record.get("attributes") or "") == target_element:
+            score += 4
+        if target_job and str(record.get("job") or "")[:1] == target_job:
+            score += 2
+        pets = by_base.get(base) or []
+        power = max([pet.get("power") or 0 for pet in pets] or [0])
+        candidate = (score, power)
+        if best_score is None or candidate > best_score or (
+                candidate == best_score and base < best):
+            best, best_score = base, candidate
+    return best
+
+
+def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of=None, bases=None,
+                         allow_substitute=True, hero_priority=HERO_PRIORITY):
+    """守阵骨架 → 我方阵容规格（`{mains, links, hero, psychic, transforms}`）；无解时返回原因。"""
+    maps = roster_maps(src, roster) if info is None else (info, by_base, base_of, bases)
+    info, by_base, base_of, bases = maps
+    used, notes, missing = set(), [], []
+    mains = []
+    for item in skeleton.get("mains") or ():
+        base = base_of(item["race"])
+        if base is not None and base in by_base and base not in used:
+            mains.append({"slot": item["slot"], "race": base})
+            used.add(base)
+        else:
+            missing.append(item)
+    substitutions = 0
+    for item in missing:
+        base = base_of(item["race"]) if allow_substitute else None
+        replacement = None
+        if allow_substitute:
+            replacement = _substitute(bases, by_base, used, base or item["race"], set(by_base))
+        if replacement is None:
+            return None, ["缺少本体 %s 且找不到可用替换" % (base or item["race"])]
+        used.add(replacement)
+        mains.append({"slot": item["slot"], "race": replacement})
+        notes.append("%d 号格：%s → 替换为 %s"
+                      % (item["slot"] + 1, _name_of(bases, base or item["race"]),
+                         _name_of(bases, replacement)))
+        substitutions += 1
+    links = []
+    summoners = ((src.get("summon_coeffs") or {}).get("summoners") or {})
+    for item in skeleton.get("contracts") or ():
+        owner_base = _base_on_slot(mains, item["owner_slot"])
+        child_base = base_of(item["race"])
+        if owner_base is None:
+            continue
+        if child_base in used and child_base != owner_base:
+            notes.append("%d 号格的契约精灵 %s 与队内本体重复，已去掉"
+                          % (item["slot"] + 1, _name_of(bases, child_base)))
+            continue
+        chosen = None
+        if child_base is not None and owner_base in summoners and child_base in summoners[owner_base] \
+                and child_base not in used:
+            chosen = child_base
+        elif allow_substitute:
+            for candidate in sorted((summoners.get(owner_base) or {}), key=str):
+                if candidate in by_base and candidate not in used:
+                    chosen = candidate
+                    notes.append("%d 号格：契约关系 %s → %s 不在召唤表，改为 %s"
+                                  % (item["slot"] + 1, _name_of(bases, owner_base),
+                                     _name_of(bases, child_base), _name_of(bases, candidate)))
+                    break
+        if chosen is None:
+            notes.append("%d 号格的契约/召唤精灵 %s 保留不了（召唤表里没有合法配对），已去掉"
+                          % (item["slot"] + 1, _name_of(bases, child_base)))
+            continue
+        used.add(chosen)
+        links.append({"kind": "契约", "owner_slot": item["owner_slot"], "slot": item["slot"],
+                      "race": chosen})
+    for item in skeleton.get("carries") or ():
+        owner_base = _base_on_slot(mains, item["owner_slot"])
+        child_base = base_of(item["race"])
+        if owner_base is None or child_base is None:
+            continue
+        if child_base in used:
+            notes.append("%d 号格的同格附属 %s 与队内本体重复，已去掉"
+                          % (item["slot"] + 1, _name_of(bases, child_base)))
+            continue
+        used.add(child_base)
+        links.append({"kind": "神使", "owner_slot": item["owner_slot"], "slot": item["slot"],
+                      "race": child_base})
+    granted = _granted_for(src, mains, links)
+    hero = skeleton.get("hero")
+    chosen_hero = None
+    if hero and hero in granted:
+        chosen_hero = hero
+    else:
+        chosen_hero = _first_priority(granted, hero_priority)
+        if hero and chosen_hero is not None:
+            notes.append("英雄技 %s 本方授予不了，改用 %s" % (hero, chosen_hero))
+    psychic, psychic_notes = _pick_psychic(src, {"mains": mains}, skeleton.get("psychic"))
+    notes.extend(psychic_notes)
+    lineup = {"mains": mains, "links": links, "hero": chosen_hero, "psychic": psychic,
+              "transforms": list(skeleton.get("transforms") or ())}
+    return lineup, notes
+
+
+def _base_on_slot(mains, slot):
+    for item in mains or ():
+        if item.get("slot") == slot:
+            return item.get("race")
+    return None
+
+
+def _name_of(bases, race):
+    record = _record_of(bases, race)
+    return record.get("orgName") or str(race)
+
+
+def _granted_for(src, mains, links):
+    """按骨架里的**本体**粗算英雄技授予者（真伪留给 `_validate_decoded_formation` 复核）。"""
+    entries = [{"p": item["slot"], "r": item["race"]} for item in mains or ()]
+    detail = []
+    for item in links or ():
+        if item["kind"] not in lineup_mod.GRANTER_CONTRACT_KINDS:
+            continue
+        owner_race = _base_on_slot(mains, item["owner_slot"])
+        detail.append(({"p": item["owner_slot"], "r": owner_race},
+                       {"p": item["slot"], "r": item["race"]}, item["kind"]))
+    empty = {"granted": {}, "all_skills": {}}
+    try:
+        granted, _all_skills = lineup_mod.hero_candidates(
+            src, lineup_mod.hero_grantor_entries(entries, detail))
+    except (KeyError, TypeError, ValueError):
+        return empty["granted"]
+    return granted
+
+
+def _first_priority(granted, priority):
+    for skill in priority or ():
+        if skill in granted:
+            return skill
+    for skill in sorted(granted or ()):
+        return skill
+    return None
+
+
+# ---------------------------------------------------------------- 校验与修复
+
+def scene_limits(scene_name):
+    """场景的上阵上限 → (主精灵上限, 契约/召唤上限)；未知场景返回 (None, None)（不额外限制）。"""
+    text = lineup_mod.SCENE_LINEUPS.get(scene_name)
+    if not text:
+        return None, None
+    main_limit, link_limit = (int(x) for x in str(text).split("+"))
+    return main_limit, link_limit
+
+
+def trim_lineup(lineup, main_limit=None, link_limit=None, notes=None):
+    """按场景上限裁阵容（守阵迁移时 6 主也可能被搬进 5+1 的传奇竞技场）。
+
+    主精灵按格号保留前 N 只；被裁掉的主人的关联（契约/召唤/神使）一并去掉；关联再按上限截断。
+    """
+    notes = notes if notes is not None else []
+    mains = sorted(lineup.get("mains") or (), key=lambda item: item.get("slot", 0))
+    if main_limit is not None and len(mains) > main_limit:
+        dropped = mains[main_limit:]
+        mains = mains[:main_limit]
+        notes.append("按场景上限只保留 %d 只主精灵（去掉 %s）"
+                      % (main_limit, "、".join("%d 号格" % (item["slot"] + 1) for item in dropped)))
+    kept = set(item.get("slot") for item in mains)
+    links = [item for item in (lineup.get("links") or ())
+             if item.get("owner_slot") in kept]
+    if len(links) != len(lineup.get("links") or ()):
+        notes.append("关联的主人不在了，已去掉对应契约/携带")
+    if link_limit is not None and len(links) > link_limit:
+        notes.append("按场景上限只保留 %d 个契约/召唤（去掉 %d 个）"
+                      % (link_limit, len(links) - link_limit))
+        links = links[:link_limit]
+    return dict(lineup, mains=mains, links=links)
+
+
+def lineup_of_code(decoded):
+    """阵型代码解码结构 → 与 `code_from_lineup` 对称的阵容规格。
+
+    候选阵容元数据一律由它从**最终代码**反推：修复（剔除元能技/携带/契约/英雄技）之后，
+    元数据与代码必然一致，不会残留旧字段。
+    """
+    mains, links = [], []
+    for entry in decoded.get("ps") or ():
+        if not isinstance(entry, dict) or not isinstance(entry.get("p"), int):
+            continue
+        mains.append({"slot": entry["p"], "race": entry.get("r")})
+        link = entry.get("a")
+        if not isinstance(link, dict):
+            continue
+        ar = entry.get("ar")
+        kind = "神使" if ar == 2 else ("召唤" if ar == 1 else "契约")
+        links.append({"kind": kind, "owner_slot": entry["p"], "slot": link.get("p"),
+                      "race": link.get("r")})
+    mains.sort(key=lambda item: item["slot"])
+    sc = decoded.get("sc") if isinstance(decoded.get("sc"), dict) else {}
+    hero = _as_int((sc.get("h") or {}).get("i")) if isinstance(sc.get("h"), dict) else None
+    psychic = _as_int((sc.get("p") or {}).get("i")) if isinstance(sc.get("p"), dict) else None
+    transforms = []
+    specs = ((sc.get("ts") or {}).get("s") or ()) if isinstance(sc.get("ts"), dict) else ()
+    for entry in specs:
+        if not isinstance(entry, dict):
+            continue
+        skill = _as_int(entry.get("i"))
+        if skill is None:
+            continue
+        selected = entry.get("s") if isinstance(entry.get("s"), list) else []
+        first = selected[0] if selected and isinstance(selected[0], dict) else {}
+        item = {"skill_id": skill, "slot": first.get("p")}
+        if first.get("i") is not None:
+            item["index"] = first.get("i")
+        transforms.append(item)
+    return {"mains": mains, "links": links, "hero": hero, "psychic": psychic,
+            "transforms": transforms}
+
+
+def validate_lineup(src, roster, lineup, base_of=None):
+    """阵容规格 → (阵型代码, 解码结构, notes, errors, 修复后的阵容)；逐个去掉可选部件直到通过门禁。
+
+    修复顺序见 `REPAIR_ORDER`：元能技/幻元技 → 同格携带（`kind == "神使"`）→ 契约/召唤
+    （`kind ∈ {契约, 召唤}`）→ 英雄技。返回的第 5 项是**最终**阵容（已剔除被砍掉的部件），
+    与 `lineup_of_code(decoded)` 等价（单测两边都对）；调用方据此校验元数据与代码一致。
+    """
+    current = {"mains": list(lineup.get("mains") or ()),
+               "links": list(lineup.get("links") or ()),
+               "hero": lineup.get("hero"), "psychic": lineup.get("psychic"),
+               "transforms": list(lineup.get("transforms") or ())}
+    if not current["mains"]:
+        return None, None, [], ["阵里没有主精灵"], current
+    notes = []
+    for _round in range(len(REPAIR_ORDER) + 1):
+        try:
+            code, decoded = code_from_lineup(current["mains"], current["links"], current["hero"],
+                                             current["psychic"], current["transforms"])
+        except (ValueError, FormationCodeError) as exc:
+            return None, None, notes, ["阵型代码生成失败：%s" % exc], current
+        if not roundtrip_ok(code):
+            return None, None, notes, ["阵型代码往返校验失败（encode→decode 不一致）"], current
+        errors = lineup_mod._validate_decoded_formation(src, code, roster, None, warnings=notes)
+        if not errors:
+            return code, decoded, notes, [], current
+        text = "；".join(str(item) for item in errors)
+        dropped = False
+        for field, keywords, label, kinds in REPAIR_ORDER:
+            if not any(keyword in text for keyword in keywords):
+                continue
+            if field == "links":
+                remaining = [item for item in current["links"] if item.get("kind") not in kinds]
+                if len(remaining) == len(current["links"]):
+                    continue          # 这一种类没有可去掉的关联：看下一条规则（不能误判成「已修复」）
+                current["links"] = remaining
+            else:
+                if not current.get(field):
+                    continue
+                current[field] = [] if field == "transforms" else None
+            notes.append("已去掉%s：%s" % (label, errors[0]))
+            dropped = True
+            break
+        if not dropped:
+            return None, None, notes, list(errors), current
+    return None, None, notes, ["校验多轮仍不通过"], current
+
+
+# ---------------------------------------------------------------- 候选汇总
+
+def _candidate(code, decoded, source, label, meta, notes, affix=None):
+    """候选（阵容元数据一律由最终代码反推，保证 `lineup` 与 `code` 不会打架）。"""
+    return {"code": code, "signature": signature_of(decoded), "affix": affix,
+            "source": source, "label": label, "meta": dict(meta or {}),
+            "lineup": lineup_of_code(decoded),
+            "warnings": list(notes or ()), "roundtrip_ok": roundtrip_ok(code),
+            "decoded": decoded}
+
+
+def generate_candidates(src, roster, capture_dir=None, opponent=None, template_codes=(),
+                        max_candidates=100, allow_substitute=True, include_capture=True,
+                        include_templates=True, hero_priority=HERO_PRIORITY, log=None,
+                        scene_name=None, min_mains=3):
+    """生成候选（来源 A + 来源 B 合并去重），返回 (候选列表, 统计)。
+
+    `opponent` 不给时先看 `capture_dir` 里有哪些守阵；`scene_name` 给定时按该场景的上阵上限
+    裁阵容（例如传奇竞技场 5+1，6 主守阵搬过来要裁到 5 主）；`min_mains` 之下的守阵（残局/坏抓包）不当模板。
+    """
+    main_limit, link_limit = scene_limits(scene_name)
+    log = log or (lambda *_args, **_kwargs: None)
+    info, by_base, base_of, bases = roster_maps(src, roster)
+    stats = {"templates_seen": 0, "source_a": 0, "source_b": 0, "skipped": 0,
+             "skipped_reasons": {}, "deduped": 0, "truncated": False, "substitutions": 0,
+             "repairs": 0, "capture": {}, "warnings": []}
+    candidates, seen = [], set()
+
+    def skip(reason):
+        stats["skipped"] += 1
+        key = str(reason).split("：", 1)[0][:40]
+        stats["skipped_reasons"][key] = stats["skipped_reasons"].get(key, 0) + 1
+
+    def add(candidate):
+        if candidate["signature"] in seen:
+            stats["deduped"] += 1
+            return False
+        seen.add(candidate["signature"])
+        candidates.append(candidate)
+        return True
+
+    # ---- 来源 A：本人常用模板 ----------------------------------------
+    if include_templates:
+        for index, raw_code in enumerate(template_codes or ()):
+            stats["templates_seen"] += 1
+            try:
+                decoded = decode(str(raw_code))
+            except (FormationCodeError, ValueError) as exc:
+                skip("阵型代码无法解析：%s" % exc)
+                continue
+            decoded = normalize_races(decoded, base_of)
+            inspected = inspect_code(src, roster, decoded, info, by_base)
+            if not inspected["ok"]:
+                skip("阵型结构与背包对不上：%s" % (inspected["errors"][0] if inspected["errors"] else ""))
+                continue
+            if not inspected["mains"]:
+                skip("阵型代码里没有我方拥有的主精灵")
+                continue
+            lineup = _lineup_from_decoded(decoded, inspected, src, hero_priority)
+            lineup_notes = []
+            lineup = trim_lineup(lineup, main_limit, link_limit, lineup_notes)
+            if len(lineup["mains"]) < min_mains:
+                skip("模板主精灵不足 %d 只" % min_mains)
+                continue
+            code, final, notes, errors, _repaired = validate_lineup(src, roster, lineup, base_of)
+            notes = lineup_notes + notes
+            if code is None:
+                skip("模板不合法：%s" % (errors[0] if errors else ""))
+                continue
+            stats["source_a"] += 1
+            stats["repairs"] += 1 if notes else 0
+            add(_candidate(code, final, "template", "模板 %d" % (index + 1),
+                           {"code": str(raw_code), "index": index}, notes))
+            log("模板 %d 已收（%s）" % (index + 1, "有修复" if notes else "原样可用"))
+
+    # ---- 来源 B：高分守阵迁移 ----------------------------------------
+    if include_capture and capture_dir:
+        templates, capture_stats = capture_templates(capture_dir)
+        stats["capture"] = capture_stats
+        stats["templates_seen"] += len(templates)
+        hero_freq = _hero_frequency(templates)
+        priority = list(hero_priority) + [skill for skill in hero_freq if skill not in hero_priority]
+        for template in templates:
+            skeleton, problems = skeleton_of(template)
+            if skeleton is None:
+                skip("守阵骨架解析失败：%s" % (problems[0] if problems else ""))
+                continue
+            lineup, notes = lineup_from_skeleton(src, roster, skeleton, info, by_base, base_of, bases,
+                                                 allow_substitute=allow_substitute,
+                                                 hero_priority=priority)
+            if lineup is None:
+                skip(notes[0] if notes else "守阵无法迁移")
+                continue
+            stats["substitutions"] += sum(1 for note in notes if "替换为" in note)
+            lineup = trim_lineup(lineup, main_limit, link_limit, notes)
+            if len(lineup["mains"]) < min_mains:
+                skip("迁移后的主精灵不足 %d 只" % min_mains)
+                continue
+            code, final, repair_notes, errors, _repaired = validate_lineup(
+                src, roster, lineup, base_of)
+            if code is None:
+                skip("迁移后不合法：%s" % (errors[0] if errors else ""))
+                continue
+            stats["source_b"] += 1
+            notes = notes + repair_notes
+            stats["repairs"] += 1 if repair_notes else 0
+            label = "%s 第%s名 %s" % (template["task_name"],
+                                       template["rank"] if template["rank"] is not None else "?",
+                                       template["name"] or template["uid"])
+            add(_candidate(code, final, "capture", label,
+                           {"task": template["task"], "uid": template["uid"],
+                            "name": template["name"], "rank": template["rank"],
+                            "buff_id": template["buff_id"], "affix": skeleton.get("affix")}, notes))
+            if len(candidates) >= max_candidates:
+                break                              # 已经够数：不再扫后面的守阵（结果与全扫后截断一致）
+
+    # ---- 截断 ---------------------------------------------------------
+    if len(candidates) > max_candidates:
+        stats["truncated"] = True
+        candidates = candidates[:max_candidates]
+    stats["count"] = len(candidates)
+    stats["by_source"] = {}
+    for candidate in candidates:
+        stats["by_source"][candidate["source"]] = stats["by_source"].get(candidate["source"], 0) + 1
+    stats["hero_skills"] = _counting(candidate["lineup"]["hero"] for candidate in candidates)
+    stats["psychic_skills"] = _counting(candidate["lineup"]["psychic"] for candidate in candidates)
+    stats["warnings"] = list(stats.get("capture", {}).get("warnings") or ())
+    return candidates, stats
+
+
+def _counting(values):
+    out = {}
+    for value in values:
+        if value is None:
+            continue
+        out[str(value)] = out.get(str(value), 0) + 1
+    return out
+
+
+def _hero_frequency(templates):
+    """守阵里英雄技的出现次数（高频优先，用于迁移时挑选可授予的英雄技）。"""
+    out = {}
+    for template in templates or ():
+        hero = _as_int((template.get("formation") or {}).get("hs"))
+        if hero:
+            out[hero] = out.get(hero, 0) + 1
+    return out
+
+
+def _lineup_from_decoded(decoded, inspected, src, hero_priority):
+    """来源 A 的代码 → 阵容规格（沿用代码里的英雄技/通灵技/元能技，失败时由 repair 去掉）。"""
+    mains = [{"slot": item["p"], "race": item["base"] or item["r"]} for item in inspected["mains"]]
+    links = []
+    for item in inspected["links"]:
+        links.append({"kind": item["kind"], "owner_slot": item["owner"]["p"],
+                      "slot": item["linked"]["p"], "race": item["linked"]["base"]})
+    sc = decoded.get("sc") if isinstance(decoded.get("sc"), dict) else {}
+    hero = _as_int((sc.get("h") or {}).get("i"))
+    psychic = _as_int((sc.get("p") or {}).get("i"))
+    transforms = []
+    for entry in ((sc.get("ts") or {}).get("s") or ()):
+        if not isinstance(entry, dict):
+            continue
+        skill = _as_int(entry.get("i"))
+        if skill is None:
+            continue
+        selected = entry.get("s") if isinstance(entry.get("s"), list) else []
+        first = selected[0] if selected and isinstance(selected[0], dict) else {}
+        item = {"skill_id": skill, "slot": first.get("p")}
+        if first.get("i") is not None:
+            item["index"] = first.get("i")
+        transforms.append(item)
+    if hero is None or hero not in (inspected.get("granted") or {}):
+        granted = inspected.get("granted") or {}
+        hero = hero if hero in granted else _first_priority(granted, hero_priority)
+    psychic, _notes = _pick_psychic(src, inspected, psychic)
+    return {"mains": mains, "links": links, "hero": hero, "psychic": psychic,
+            "transforms": transforms}
+
+
+def load_template_codes(path=None, codes=(), warnings=None):
+    """读来源 A 的自定义模板：命令行列表 + 文件（每行一个代码，或 JSON 数组/对象）。
+
+    返回 (代码列表, 错误列表)；文件不存在抛 ValueError。
+    """
+    out = [str(item).strip() for item in codes or () if str(item).strip()]
+    if path:
+        if not os.path.isfile(path):
+            raise ValueError("找不到阵型代码文件：%s" % path)
+        with open(path, encoding="utf-8-sig") as stream:
+            text = stream.read()
+        stripped = text.strip()
+        if stripped.startswith("[") or stripped.startswith("{"):
+            try:
+                data = json.loads(stripped)
+            except ValueError as exc:
+                raise ValueError("阵型代码文件 JSON 解析失败：%s" % exc)
+            found = []
+            _collect_codes(data, found)
+            out.extend(found)
+        else:
+            for line in text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                match = _CODE_LINE.match(line)
+                if match:
+                    out.append(match.group(1))
+                elif warnings is not None:
+                    warnings.append("跳过无法识别的行：%s" % line[:40])
+    return out, []
+
+
+def _collect_codes(node, out):
+    """从 JSON 结构里递归收集 `AQ…LEGEND` 代码（也认 `{"code": ...}` 与 `{"ps": [...]}` 规格）。"""
+    if isinstance(node, str):
+        text = node.strip()
+        if text.startswith("AQ") and text.endswith("LEGEND"):
+            out.append(text)
+        return
+    if isinstance(node, list):
+        for item in node:
+            _collect_codes(item, out)
+        return
+    if isinstance(node, dict):
+        for key in ("code", "formation_code", "codes", "templates"):
+            if key in node:
+                _collect_codes(node[key], out)
+                return
+        if isinstance(node.get("ps"), list):
+            try:
+                out.append(encode(node))
+            except (FormationCodeError, ValueError):
+                pass
+            return
+        for value in node.values():
+            if isinstance(value, (list, dict, str)):
+                _collect_codes(value, out)

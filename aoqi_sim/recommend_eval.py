@@ -1,0 +1,923 @@
+# -*- coding: utf-8 -*-
+"""Phase 1 评估底座：敌方装配缓存 + 纯内存跑批 + 多进程 Worker 池 + Wilson 排序。
+
+口径（与 `lineup.pvp_input(...)` + `engine.Engine(...).run()` 严格一致）
+------------------------------------------------------------------
+`lineup.pvp_input` 每次调用都会把敌方侧重新装配一遍（实测约 0.2–0.3 s），本模块把它拆成两半：
+
+1. `DefenderCache` 在**每个进程里只做一次**敌方侧装配：
+   `lineup.lineup_from_opponent`（对手消息 → 敌方单位/技能/阵型）→ 星轮配额校验
+   → `inputs._assemble`（敌方插件与处理器）→ 生效通灵技归一。
+   缓存对象只读，每场由 `inputs.from_formation` 自己 `copy.deepcopy` 敌方单位，
+   所以**不会**出现跨场/跨候选状态污染。
+2. `build_input(cache, code, affix)` 每个候选跑一次，镜像 `lineup.pvp_input` 的其余步骤
+   （我方合法性 → 场景 → 排位防御之力 → `from_formation` → 人数校验 → `fill_initial` → sources），
+   产出的战斗输入与 `pvp_input` 同口径；`tests/sim/test_p1_recommend.py` 逐场对比胜负/回合/存活。
+
+性能相关约定
+------------
+- 战斗输入只在内存里传递，**不写** `battle-*.json` 之类的磁盘文件；
+- 每场只保留轻量统计（胜负、回合、存活、不支持机制计数、异常信息），不保存事件日志；
+- Worker 池用 `spawn`（Windows 默认）：initializer 是模块级函数，参数全部可 pickle；
+  资源（官方资源、插件库、场景预设、背包、敌方缓存）由**每个 Worker 自己**加载一次，
+  绝不把十几 MB 的 `src` 跨进程传递。
+"""
+import copy
+import json
+import math
+import os
+import time
+from concurrent.futures import ProcessPoolExecutor
+
+from aoqi_client.formation_code import decode, encode
+from aoqi_client.resources import Downloader, fetch_all, offline_fetch
+
+from . import lineup as lineup_mod
+from .engine import Engine
+from .handlers import load_handlers
+from .inputs import _assemble, from_formation, hero_entry
+from .lineup import (ENTRY_PREFIXES, LineupError, _apply_defense_buff, _scene_for, _summon_pairs,
+                     fill_initial, lineup_from_opponent, normalize_active_psychic)
+from .paiwei_buffs import defense_buff_name
+from .plugins import load_dir
+from .presets import load_presets
+from .scheme import astrolabe_quota_from_code
+from .sources import KEYS, load_sources
+
+# ---------------------------------------------------------------- 常量
+
+#: Wilson 95% 置信区间的 z 值（标准正态双尾 0.05，与常规统计表一致）
+WILSON_Z = 1.959963984540054
+
+#: 稳定性惩罚系数：三项都写进结果的 `stability_penalty` 分项，排名透明可查
+ERROR_PENALTY = 4.0            # 单场报错比例（errors / total）：强惩罚（1/20 就有 0.2，强于任何僵局惩罚）
+UNSUPPORTED_PENALTY = 0.5      # 场均「不重复的不支持机制」条数惩罚的满额
+UNSUPPORTED_REF = 6.0          # 场均不重复条数达到该值即按满额 0.5 计
+MAX_ROUND_PENALTY = 0.6        # 打满回合上限（僵局）比例的惩罚满额
+
+DEFAULT_SCENE = "排位赛"
+#: 本仓库的默认路径（`program_dir` 缺省时按本文件位置推仓库根）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+# ---------------------------------------------------------------- Wilson 区间
+
+def wilson_interval(wins, total, z=WILSON_Z):
+    """精确 Wilson 得分区间（score interval），返回 (lower, upper)。
+
+    `total <= 0` 时返回 (0.0, 0.0)（没有样本就没有区间，不抛异常）。
+    `wins` 会被夹到 [0, total]（防御性：调用方传错也不产生负数下界）。
+    """
+    total = int(total or 0)
+    if total <= 0:
+        return 0.0, 0.0
+    wins = min(max(int(wins or 0), 0), total)
+    z2 = float(z) * float(z)
+    # 边界解析解：0/N 的下界与 N/N 的上界都正好是 0 / 1（不做浮点减法，避免 5.5e-17 这类噪声）
+    if wins == 0:
+        return 0.0, z2 / (total + z2)
+    if wins == total:
+        return 1.0 - z2 / (total + z2), 1.0
+    p = float(wins) / float(total)
+    denom = 1.0 + z2 / total
+    centre = (p + z2 / (2.0 * total)) / denom
+    margin = float(z) * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total) / denom
+    lower = max(0.0, centre - margin)
+    upper = min(1.0, centre + margin)
+    return lower, upper
+
+
+def _mean(values):
+    values = [v for v in values if isinstance(v, (int, float))]
+    return (sum(values) / float(len(values))) if values else None
+
+
+# ---------------------------------------------------------------- 统计与排序
+
+def aggregate_runs(runs):
+    """逐场轻量结果 → 一份统计（胜率、Wilson、回合、存活、不支持、异常）。
+
+    `win_rate` 的分母是**全部场次** `total`（含报错场次），与 `wilson_interval(wins, total)`
+    同口径；报错场次另由 `errors` 与稳定性惩罚体现，不会被当成胜利。
+    """
+    runs = list(runs or ())
+    total = len(runs)
+    ok = [row for row in runs if not row.get("error")]
+    errors = total - len(ok)
+    wins = sum(1 for row in ok if row.get("winner") == 0)
+    losses = sum(1 for row in ok if row.get("winner") == 1)
+    win_rate = (float(wins) / total) if total else 0.0
+    lower, upper = wilson_interval(wins, total)
+    max_round_hits = sum(1 for row in ok if row.get("max_round_hit"))
+    unsupported_unique = sum(int(row.get("unsupported_unique") or 0) for row in ok)
+    stats = {
+        "total": total, "valid": len(ok), "errors": errors,
+        "wins": wins, "losses": losses, "win_rate": win_rate,
+        "wilson_lower": lower, "wilson_upper": upper,
+        "avg_rounds": _mean([row.get("rounds") for row in ok]),
+        "max_round_hits": max_round_hits,
+        "max_round_rate": (float(max_round_hits) / len(ok)) if ok else 0.0,
+        "avg_alive": _mean([row.get("alive") for row in ok]),
+        "unsupported_total": sum(int(row.get("unsupported") or 0) for row in ok),
+        "unsupported_unique": unsupported_unique,
+        "unsupported_avg": (float(unsupported_unique) / len(ok)) if ok else 0.0,
+        "error_notes": [row["error"] for row in runs if row.get("error")][:5],
+        "unsupported_samples": _unsupported_samples(ok),
+        "seeds": [row.get("seed") for row in runs],
+    }
+    stats["stability_penalty"] = stability_penalty(stats)
+    stats["rank_score"] = rank_score(stats)
+    return stats
+
+
+def _unsupported_samples(ok):
+    out = []
+    for row in ok:
+        for text in row.get("unsupported_samples") or ():
+            if text not in out:
+                out.append(text)
+            if len(out) >= 5:
+                return out
+    return out
+
+
+def stability_penalty(stats):
+    """三项稳定性惩罚（分项透明）：报错比例、场均不支持机制、打满回合比例。"""
+    total = int(stats.get("total") or 0)
+    error_rate = (float(stats.get("errors") or 0) / total) if total else 0.0
+    unsupported = float(stats.get("unsupported_avg") or 0.0) / UNSUPPORTED_REF
+    unsupported = min(1.0, max(0.0, unsupported))
+    max_round = min(1.0, max(0.0, float(stats.get("max_round_rate") or 0.0)))
+    parts = {
+        "error_rate": error_rate,
+        "unsupported_rate": unsupported,
+        "max_round_rate": max_round,
+        "error": ERROR_PENALTY * error_rate,
+        "unsupported": UNSUPPORTED_PENALTY * unsupported,
+        "max_round": MAX_ROUND_PENALTY * max_round,
+    }
+    parts["total"] = parts["error"] + parts["unsupported"] + parts["max_round"]
+    return parts
+
+
+def rank_score(stats):
+    """排序主键：Wilson 下界 − 稳定性惩罚。"""
+    penalty = stats.get("stability_penalty") or stability_penalty(stats)
+    return float(stats.get("wilson_lower") or 0.0) - float(penalty.get("total") or 0.0)
+
+
+def _round(value, digits=9):
+    return round(float(value), digits) if isinstance(value, (int, float)) else None
+
+
+def sort_key(row):
+    """最终排序键（确定性）。
+
+    主键 `rank_score`；次级依次 `wilson_lower`、`win_rate`、`-avg_rounds`（回合越少越好）、
+    `avg_alive`（存活越多越好）。全部取整到 9 位小数，避免浮点尾位让 workers=1 / >1 出现顺序抖动。
+    没有有效场次的候选一律排最后。
+    """
+    stats = row.get("stats") or {}
+    if not stats.get("valid"):
+        return (1, 0.0, 0.0, 0.0, 0.0, 0.0, str(row.get("signature") or ""))
+    avg_rounds = stats.get("avg_rounds")
+    avg_alive = stats.get("avg_alive")
+    return (0,
+            -_round(row.get("rank_score", rank_score(stats))),
+            -_round(stats.get("wilson_lower")),
+            -_round(stats.get("win_rate")),
+            _round(avg_rounds, 6) if avg_rounds is not None else 1e9,
+            -(_round(avg_alive, 6) if avg_alive is not None else -1e9),
+            str(row.get("signature") or ""))
+
+
+def sort_rows(rows):
+    """按 `sort_key` 排序并写回 `rank`（1 起）；返回同一个列表（原地排序）。"""
+    rows = list(rows or ())
+    rows.sort(key=sort_key)
+    for index, row in enumerate(rows, 1):
+        row["rank"] = index
+    return rows
+
+
+# ---------------------------------------------------------------- 资源与守阵
+
+def load_roster(path=None):
+    """读背包导出 JSON（`output/roster.json`）；结构不对时抛 ValueError（中文原因）。"""
+    path = path or os.path.join(ROOT, "output", "roster.json")
+    if not os.path.isfile(path):
+        raise ValueError("找不到背包导出：%s（先运行 roster_main.py 导出背包）" % path)
+    try:
+        with open(path, encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError) as exc:
+        raise ValueError("背包导出读取失败：%s（%s）" % (path, exc))
+    if not isinstance(data, dict) or not isinstance(data.get("pets"), list):
+        raise ValueError("背包导出缺少 pets 列表：%s" % path)
+    data = dict(data)
+    data["pets"] = [pet for pet in data["pets"]
+                    if isinstance(pet, dict) and pet.get("race_id") is not None]
+    return data
+
+
+def load_context(cache_dir=None, program_dir=None, roster_path=None, offline=True, log=None):
+    """加载评估所需的全部常驻资源（每个进程一次）：官方资源、插件库、场景预设、背包、处理器表。
+
+    `offline=True`（默认）只读本地缓存、不联网；`offline=False` 允许按官方清单联网刷新。
+    """
+    root = os.path.abspath(program_dir or ROOT)
+    cache = os.path.abspath(cache_dir or os.path.join(root, "cache"))
+    log = log or (lambda *_args, **_kwargs: None)
+    started = time.perf_counter()
+    if offline:
+        fetched = offline_fetch(cache, keys=KEYS, log=log)
+    else:
+        fetched = fetch_all(Downloader(cache), keys=KEYS, log=log)
+    src = load_sources(fetched.files, provenance=getattr(fetched, "provenance", None))
+    plugins = load_dir(os.path.join(root, "plugins"))
+    presets = load_presets(os.path.join(root, "presets"))
+    handler_races = set(load_handlers())
+    roster = load_roster(roster_path or os.path.join(root, "output", "roster.json"))
+    return {"src": src, "plugins": plugins, "presets": presets, "roster": roster,
+            "handler_races": handler_races, "summon_pairs": _summon_pairs(src),
+            "cache_dir": cache, "program_dir": root, "roster_path": roster_path,
+            "offline": bool(offline), "load_seconds": time.perf_counter() - started}
+
+
+def normalize_opponent(spec):
+    """各种形态的守阵规格 → `lineup.pvp_input` 认的对手 dict（`{uid,name,cf,records,defense_buff?}`）。
+
+    兼容三类来源（**防御之力一律保留，绝不静默丢掉**）：
+
+    1. `arena.opponent_of()` / `opponents_from_messages()` 的输出：`{uid,name,cf,records}`；
+    2. 原始抓包消息：`{"_cmd": "16_6_2"|"16_24_F"|"16_6_11", "p": {...}, "bi": 25}`
+       （排位守阵的防御之力 `bi` 在**消息顶层**，与 `p` 并列）；
+    3. 采集文件里的一条守阵：`{"uid","name","formation","pets","buff_id"}`。
+
+    `defense_buff` 的取值顺序：`defense_buff` → `bi` → `buff_id` → 嵌套 `message/raw_msg` 里的同名键。
+    `None` 表示「排位守阵但没记录」，键不存在表示「竞技场，没有这个概念」（与 `arena.opponent_of` 一致）。
+    """
+    if not isinstance(spec, dict):
+        raise ValueError("守阵规格应为对象：%r" % (spec,))
+    payload = spec
+    raw_msg = spec.get("raw_msg")
+    if not isinstance(raw_msg, dict):
+        raw_msg = spec.get("message") if isinstance(spec.get("message"), dict) else None
+    if raw_msg is not None:
+        # 兼容 {uid, name, raw_msg:{_cmd, p, bi}} 这种「摘要 + 原始消息」的形态
+        merged = normalize_opponent(raw_msg)
+        for key in ("uid", "name"):
+            if spec.get(key) is not None:
+                merged[key] = spec[key]
+        return _with_defense_buff(merged, spec, raw_msg)
+    player = spec.get("p") if isinstance(spec.get("p"), dict) else spec
+    formation = player.get("cf")
+    if formation is None:
+        formation = player.get("formation")
+    if formation is None and payload is not player:
+        formation = payload.get("cf") or payload.get("formation")
+    records_in = player.get("cl")
+    if records_in is None:
+        records_in = player.get("records")
+    if records_in is None:
+        records_in = player.get("pets")
+    if records_in is None and payload is not player:
+        records_in = payload.get("cl") or payload.get("records") or payload.get("pets")
+    uid = player.get("uid")
+    if uid is None and payload is not player:
+        uid = payload.get("uid")
+    name = player.get("n")
+    if not isinstance(name, str) or not name:
+        name = player.get("name")
+    if not isinstance(name, str) or not name:
+        other = payload.get("name")
+        name = other if isinstance(other, str) else ""
+    opponent = {"uid": _as_int(uid), "name": name or "",
+                "cf": dict(formation) if isinstance(formation, dict) else {},
+                "records": _records_of(records_in)}
+    return _with_defense_buff(opponent, spec, payload)
+
+
+def _defense_buff_int(value):
+    """`bi`/`defense_buff`/`buff_id` → 整数 id；缺失、null、**0** 与非整数值返回 None。
+
+    与 `opponents._defense_buff_int`（Phase 0）逐条同口径：真实消息的 `bi` 常是字符串（"25"）
+    或浮点（25.0）；**0 表示「没有防御之力」**，不能留着 0 去 `paiwei_buffs` 那里误报
+    「防御之力 0 不是本赛季的防御之力」。
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value or None
+    if isinstance(value, float):
+        return int(value) if value.is_integer() and value else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            return int(text) or None
+    return None
+
+
+def _with_defense_buff(opponent, *sources):
+    """把防守方的防御之力补进对手 dict（键都不存在就保持不存在）。
+
+    键优先级与 Phase 0 的 `opponents._defense_buff_of` 一致：`bi` > `defense_buff` > `buff_id`；
+    取到的值统一过 `_defense_buff_int`（0 / "0" / 0.0 → None）。
+    """
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in ("bi", "defense_buff", "buff_id"):
+            if key not in source:
+                continue
+            out = dict(opponent)
+            out["defense_buff"] = _defense_buff_int(source.get(key))
+            return out
+    return opponent
+
+
+def _records_of(records):
+    """`cl[]`（列表）或 `{实例id: 记录}`（对象）→ `{实例id: 记录}`；id 不是整数的跳过。"""
+    out = {}
+    if isinstance(records, dict):
+        for key, record in records.items():
+            if not isinstance(record, dict):
+                continue
+            instance = _as_int(record.get("id", key))
+            if instance is not None:
+                out[instance] = record
+        return out
+    for record in records or ():
+        if not isinstance(record, dict):
+            continue
+        instance = _as_int(record.get("id"))
+        if instance is not None:
+            out[instance] = record
+    return out
+
+
+def _as_int(value):
+    """宽松转 int（bool 与非数字返回 None），兼容采集文件里的浮点/字符串编号。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            return int(text)
+    return None
+
+
+# ---------------------------------------------------------------- 敌方装配缓存
+
+def _raise_if_defender_empty(units, warnings):
+    """右阵（阵营 1）装配后没有任何有效单位 → LineupError（文案复用 lineup 的 Phase 0 口径）。"""
+    if any(isinstance(unit, dict) and unit.get("team") == 1 for unit in units or ()):
+        return
+    names = getattr(lineup_mod, "EMPTY_TEAM_NAMES", {1: "右阵（阵营 1）"})
+    prefix = names.get(1, "右阵（阵营 1）")
+    try:
+        errors = [text for text in lineup_mod._empty_team_errors(units, warnings, kind="pvp")
+                  if str(text).startswith(prefix)]
+    except (AttributeError, TypeError, ValueError):
+        errors = []
+    if not errors:
+        errors = ["%s装配后没有任何有效单位：对手守阵里没有可用的精灵记录" % prefix]
+    raise LineupError("右阵装配失败：%s" % "；".join(errors), errors)
+
+
+class DefenderCache(object):
+    """一次装配、多次复用：敌方单位/技能/阵型与生效通灵技只算一次。
+
+    缓存内容全部只读：`from_formation` 每次都会 `copy.deepcopy` 敌方单位，
+    所以同一份缓存在多场、多候选之间串行复用不会污染（单测里连跑多场再回头重跑第 0 颗种子验证）。
+    """
+
+    def __init__(self, context, opponent, scene_name=DEFAULT_SCENE):
+        self.context = context
+        self.opponent = opponent
+        self.scene_name = scene_name
+        src = context["src"]
+        plugins = context["plugins"]
+        started = time.perf_counter()
+        formation, enemy, progressions, extra, warnings = lineup_from_opponent(src, opponent)
+        errors = []
+        for unit in enemy:
+            astro_code = (progressions.get(unit["uid"]) or {}).get("astrolabe")
+            if astro_code:
+                errors += astrolabe_quota_from_code(
+                    astro_code, src, unit.get("race_id"), src.get("cfg"),
+                    where="右阵 %s（抓包来源的星灵）" % unit["uid"])["errors"]
+        if errors:
+            raise LineupError("右阵星灵配置不合法", errors)
+        entry_ids = {k for k in plugins if k.startswith(ENTRY_PREFIXES)}
+        assembled = _assemble(src, enemy, entry_ids, context["handler_races"], progressions, plugins)
+        # 空阵营前置硬校验（Phase 0 口径）：敌方一只都没装配出来时就报中文原因，
+        # 不要等每个候选都跑完 pvp_input 的最后一道校验才发现（那样白烧一整轮算力）。
+        _raise_if_defender_empty(enemy, warnings)
+        self.enemy_units = enemy
+        self.enemy_formation = formation
+        self.extra = extra
+        self.affix = extra.get("affix") or 0
+        self.element_casts = list(extra.get("element_casts") or ())
+        self.entry_ids = entry_ids
+        self.enemy_power_max = dict(getattr(assembled, "power_max", {}) or {})
+        self.warnings = list(warnings)
+        skill_id = (extra.get("element_skill") or (None, None))[0]
+        if skill_id is not None:
+            skill = lineup_mod.ELEMENT_SKILLS.get(skill_id)
+            if skill is None and skill_id not in lineup_mod.ELEMENT_EMPOWERMENT_SKILLS:
+                if lineup_mod.element_skill_attribute(src, skill_id) is not None:
+                    warning = "对手元能技 %s 只按官方配置改属性，其余效果未建模" % skill_id
+                else:
+                    warning = "对手元能技 %s 未建模" % skill_id
+                if warning not in self.warnings:
+                    self.warnings.append(warning)
+        self.enemy_lineup = {"version": 1, "units": enemy,
+                             "hero": hero_entry(src, extra.get("hero_skill")),
+                             "sources": {"kind": "opponent", "uid": opponent.get("uid"),
+                                         "name": opponent.get("name")}}
+        self.psychic_bound = None
+        if extra.get("psychic_skill") is not None:
+            bound, psychic_warnings = normalize_active_psychic(
+                src, extra.get("psychic_skill"), enemy, team=1)
+            self.psychic_bound = bound
+            for warning in psychic_warnings:
+                if warning not in self.warnings:
+                    self.warnings.append(warning)
+        self.build_seconds = time.perf_counter() - started
+        self.builds = 1
+
+    def summary(self):
+        """供报告用的守阵摘要（含场景与防御之力）。"""
+        units = []
+        for unit in self.enemy_units:
+            units.append({"uid": unit["uid"], "name": unit.get("name"),
+                          "race_id": unit.get("race_id"), "base_race_id": unit.get("base_race_id"),
+                          "slot": unit.get("slot"),
+                          "relation": copy.deepcopy(unit.get("relation"))})
+        buff_id = self.opponent.get("defense_buff")
+        try:
+            buff_name = defense_buff_name((self.context.get("src") or {}).get("qc_buffs"), buff_id)
+        except (ValueError, TypeError):
+            buff_name = None
+        return {"uid": self.opponent.get("uid"), "name": self.opponent.get("name"),
+                "scene": self.scene_name, "defense_buff": buff_id,
+                "defense_buff_name": buff_name,
+                "affix": self.affix, "unit_count": len(units), "units": units,
+                "hero_skill": (self.extra or {}).get("hero_skill"),
+                "psychic_skill": (self.extra or {}).get("psychic_skill"),
+                "psychic_skill_bound": self.psychic_bound,
+                "build_seconds": round(self.build_seconds, 4),
+                "warnings": list(self.warnings)}
+
+
+def build_input(cache, code, affix=None):
+    """候选阵型代码 → (战斗输入, warnings)；与 `lineup.pvp_input(...)` 同口径（敌方走缓存）。
+
+    整段装配包在 `memoized_registry()` 里：图鉴索引只重建一次（见该上下文管理器的说明）。
+    """
+    with memoized_registry():
+        return _build_input(cache, code, affix)
+
+
+def _build_input(cache, code, affix=None):
+    """`build_input` 的实现体（不加记忆化，便于单测直接比对两种口径）。
+
+    唯一有意的差别：`sources.left_spec.unit_roles` 不填（那是给前端预览用的角色表，
+    只影响 `sources` 报告字段，不影响战斗）。其余步骤逐步镜像 `pvp_input`：
+    我方合法性 → 场景 → 排位防御之力 → `from_formation` → 人数校验 → `fill_initial` → sources。
+    """
+    context = cache.context
+    src = context["src"]
+    plugins = context["plugins"]
+    presets = context["presets"]
+    roster = context["roster"]
+    scene_name = cache.scene_name
+    if scene_name not in lineup_mod.PVP_SCENES:
+        raise LineupError("PVP 场景只能是：%s" % "、".join(lineup_mod.PVP_SCENES))
+    left_affix = cache.affix if affix is None else int(affix)
+    relation_warnings = []
+    errors = lineup_mod._validate_decoded_formation(src, code, roster, None,
+                                                    warnings=relation_warnings, extras=None)
+    if errors:
+        raise LineupError("左阵不合法", errors)
+    warnings = relation_warnings + list(cache.warnings)
+    left = {"affix": left_affix, "scene_plugins_off": [], "scene_plugins_add": []}
+    right = {"affix": cache.affix, "scene_plugins_off": [], "scene_plugins_add": []}
+    scene, scene_warnings = _scene_for(scene_name, presets, left, right, plugins)
+    warnings = scene_warnings + warnings
+    defense_buff_record = _apply_defense_buff(src, scene, cache.opponent, scene_name, warnings)
+    if cache.psychic_bound is not None:
+        scene.setdefault("active_psychic", {"0": None, "1": None})["1"] = cache.psychic_bound
+    try:
+        inp, extra_warnings = from_formation(
+            src, code, roster, cache.enemy_lineup, None, scene=scene, entry_ids=cache.entry_ids,
+            handler_races=context["handler_races"], plugins=plugins, extras=None, panel_info={},
+            element_casts=cache.element_casts)
+    except LineupError:
+        raise
+    except (ValueError, TypeError) as exc:
+        raise LineupError("我方阵型代码或背包无法使用：%s" % exc)
+    warnings += extra_warnings
+    # 空阵营前置硬校验（Phase 0）：与 pvp_input 的**同一个调用**，我方精灵全不在背包时立刻拦住
+    lineup_mod._raise_if_empty(inp["units"], warnings, where="PVP", kind="pvp")
+    lineup_text = scene.get("lineup") or lineup_mod.SCENE_LINEUPS.get(scene_name)
+    main_limit, link_limit = (int(x) for x in lineup_text.split("+"))
+    count_errors = []
+    for team in (0, 1):
+        independent = [u for u in inp["units"] if u["team"] == team
+                       and (u.get("relation") or {}).get("kind") in (None, "契约", "召唤")]
+        mains = [u for u in independent if not u.get("relation")]
+        links = [u for u in independent if u.get("relation")]
+        if len(independent) > 7:
+            count_errors.append("%s：最多上阵 7 人（主精灵与契约/召唤精灵合计；现有 %d 人）"
+                                % (lineup_mod.SIDE_NAMES[team], len(independent)))
+        if len(mains) > main_limit:
+            count_errors.append("%s：主精灵最多 %d 只（现有 %d 只）"
+                                % (lineup_mod.SIDE_NAMES[team], main_limit, len(mains)))
+        if len(links) > link_limit:
+            count_errors.append("%s：契约/召唤精灵最多 %d 只（现有 %d 只）"
+                                % (lineup_mod.SIDE_NAMES[team], link_limit, len(links)))
+    if count_errors:
+        raise LineupError("PVP 布阵不合法", count_errors)
+    for team in (0, 1):
+        fill_initial(src, [u for u in inp["units"] if u["team"] == team],
+                     inp["heroes"].get(str(team)))
+    sources = inp.setdefault("sources", {})
+    if defense_buff_record is not None:
+        sources["defense_buff"] = {"1": defense_buff_record}
+    sources["left_spec"] = {"affix": left.get("affix", 0), "scene_plugins_off": [],
+                            "scene_plugins_add": [], "extras": [], "unit_roles": None,
+                            "panel_info": {}}
+    merged_power_max = dict(cache.enemy_power_max)
+    merged_power_max.update(sources.get("power_max") or {})
+    sources["power_max"] = merged_power_max
+    return inp, warnings
+
+
+# ---------------------------------------------------------------- 纯内存跑批
+
+def run_seeds(inp, seeds, plugins, max_rounds=None):
+    """同一份战斗输入按不同种子跑纯内存统计，返回逐场轻量结果（不含事件日志）。
+
+    - 只改 `scene.seed`：`Engine.__init__` 会在 `model.normalize_input` 里整份 `deepcopy`，
+      不会改回调用方传入的 dict（单测里连跑多场再回头重跑第 0 颗种子逐字段相等）；
+    - 单场异常只记 `error`，不拖垮整批；
+    - `max_round_hit`：打满回合上限（`reason == "回合上限"` 或 `rounds >= max_rounds`）。
+    """
+    scene = inp.get("scene") or {}
+    limit = max_rounds if max_rounds is not None else scene.get("max_rounds")
+    my_uids = [u["uid"] for u in inp.get("units") or () if int(u.get("team", 0)) == 0]
+    runs = []
+    for seed in seeds:
+        row = {"seed": int(seed), "winner": None, "rounds": None, "reason": None, "alive": None,
+               "unsupported": 0, "unsupported_unique": 0, "unsupported_samples": [],
+               "max_round_hit": False, "error": None}
+        try:
+            inp["scene"]["seed"] = int(seed)
+            result = Engine(inp, plugins).run()
+            final = result.get("final") or {}
+            row["winner"] = result.get("winner")
+            row["rounds"] = result.get("rounds")
+            row["reason"] = result.get("reason")
+            row["alive"] = sum(1 for uid in my_uids if (final.get(uid) or {}).get("alive"))
+            unsupported = result.get("unsupported") or ()
+            samples = []
+            for item in unsupported:
+                text = item.get("message") if isinstance(item, dict) else str(item)
+                text = str(text or "")
+                if text and text not in samples:
+                    samples.append(text)
+            row["unsupported"] = len(unsupported)
+            row["unsupported_unique"] = len(samples)
+            row["unsupported_samples"] = samples[:3]
+            row["max_round_hit"] = bool(result.get("reason") == "回合上限"
+                                        or (limit is not None and (result.get("rounds") or 0) >= limit))
+        except Exception as exc:                      # noqa: BLE001 - 单场失败不影响整批
+            row["error"] = "%s：%s" % (type(exc).__name__, exc)
+        runs.append(row)
+    return runs
+
+
+
+# ---------------------------------------------------------------- 图鉴索引记忆化
+
+#: 记忆化缓存：`{"depth": 嵌套层数, "saved": 保存的原函数, "cache": {标签: {键: 值}}, "refs": {id: 对象}}`
+_MEMO = {"depth": 0, "saved": None,
+         "cache": {"race_info": {}, "base_of": {}, "identity_of": {}, "report_race_info": {}},
+         "refs": {}}
+
+
+def _remember(label, key, factory):
+    """`(标签, 键)` 命中就复用；`_MEMO["refs"]` 抓住对象本体，避免 id 复用造成错配。"""
+    cache = _MEMO["cache"][label]
+    if key in cache:
+        return cache[key]
+    value = factory()
+    cache[key] = value
+    return value
+
+
+def _memo_wrapped_race_info(original):
+    def wrapper(dictionary, *args, **kwargs):
+        if args or kwargs or not isinstance(dictionary, dict):
+            return original(dictionary, *args, **kwargs)
+        _MEMO["refs"][id(dictionary)] = dictionary
+        return _remember("race_info", id(dictionary), lambda: original(dictionary))
+    wrapper.__name__ = getattr(original, "__name__", "race_info")
+    return wrapper
+
+
+def _dict_of(src):
+    dictionary = (src or {}).get("dictionary") if isinstance(src, dict) else None
+    return dictionary if isinstance(dictionary, dict) else None
+
+
+def _memo_wrapped_base_of(original):
+    def wrapper(src, race):
+        dictionary = _dict_of(src)
+        if dictionary is None:
+            return original(src, race)
+        _MEMO["refs"][id(dictionary)] = dictionary
+        key = (id(dictionary), race)
+        return _remember("base_of", key, lambda: original(src, race))
+    wrapper.__name__ = "_base_of"
+    return wrapper
+
+
+def _memo_wrapped_identity_of(original):
+    def wrapper(src, race):
+        dictionary = _dict_of(src)
+        if dictionary is None:
+            return original(src, race)
+        groups = (src or {}).get("form_groups") or ()
+        _MEMO["refs"][id(dictionary)] = dictionary
+        _MEMO["refs"][id(groups)] = groups
+        key = (id(dictionary), id(groups), race)
+        return _remember("identity_of", key, lambda: original(src, race))
+    wrapper.__name__ = "_identity_of"
+    return wrapper
+
+
+def _memo_wrapped_report_race_info(original):
+    def wrapper(src, *args, **kwargs):
+        dictionary = _dict_of(src)
+        if dictionary is None or args or kwargs:
+            return original(src, *args, **kwargs)
+        _MEMO["refs"][id(dictionary)] = dictionary
+        return _remember("report_race_info", id(dictionary), lambda: original(src))
+    wrapper.__name__ = "_report_race_info"
+    return wrapper
+
+
+class memoized_registry(object):
+    """评估期把 `lineup` / `inputs` 里几个「每次都重扫 9815 条图鉴」的纯函数记成一次。
+
+    为什么需要：`lineup._base_of` 每次调用都从图鉴重建 raceId 索引（实测约 6 ms），
+    `race_info`、`inputs._report_race_info` 各约 60 ms；一次候选的合法性校验会调用十几次
+    `_base_of`、三次 `race_info`，光这里就多花 200 ms 以上（100 套候选 = 20 s 白烧）。
+
+    这几个函数都是**只读 src 的纯函数**（同一个 src 下返回值恒等），所以只在本进程、只在这段
+    评估代码里按对象身份记忆化，退出时原样还原；不改仓库文件、不改战斗口径、不跨进程。
+    """
+
+    LABELS = ("race_info", "base_of", "identity_of", "report_race_info")
+
+    def __enter__(self):
+        if _MEMO["depth"] == 0:
+            from . import inputs as inputs_mod
+
+            saved = []
+            for module, name in ((lineup_mod, "race_info"), (inputs_mod, "race_info")):
+                original = getattr(module, name)
+                setattr(module, name, _memo_wrapped_race_info(original))
+                saved.append((module, name, original))
+            for name, factory in (("_base_of", _memo_wrapped_base_of),
+                                  ("_identity_of", _memo_wrapped_identity_of)):
+                original = getattr(lineup_mod, name)
+                setattr(lineup_mod, name, factory(original))
+                saved.append((lineup_mod, name, original))
+            original = inputs_mod._report_race_info
+            inputs_mod._report_race_info = _memo_wrapped_report_race_info(original)
+            saved.append((inputs_mod, "_report_race_info", original))
+            _MEMO["saved"] = saved
+        _MEMO["depth"] += 1
+        return self
+
+    def __exit__(self, *_exc):
+        _MEMO["depth"] -= 1
+        if _MEMO["depth"] > 0:
+            return False
+        for module, name, original in _MEMO["saved"] or ():
+            setattr(module, name, original)
+        _MEMO["saved"] = None
+        return False
+
+
+# ---------------------------------------------------------------- Worker 池
+
+#: 每个 Worker 进程的常驻状态（资源 + 敌方缓存 + 已装配的候选输入）
+_WORKER = {}
+
+
+def worker_config(cache_dir=None, program_dir=None, roster_path=None, opponent=None,
+                  scene_name=DEFAULT_SCENE, affix=None, offline=True):
+    """拼一份可 pickle 的 Worker 配置（只含路径与守阵规格，绝不放 `src`）。"""
+    return {"cache_dir": cache_dir, "program_dir": program_dir, "roster_path": roster_path,
+            "offline": bool(offline), "opponent": opponent,
+            "scene_name": scene_name, "affix": affix}
+
+
+def worker_init(config):
+    """Worker 进程初始化：加载一次常驻资源、装配一次敌方（**每个进程各一次**）。"""
+    global _WORKER
+    started = time.perf_counter()
+    context = load_context(cache_dir=config.get("cache_dir"), program_dir=config.get("program_dir"),
+                           roster_path=config.get("roster_path"),
+                           offline=config.get("offline", True))
+    opponent = normalize_opponent(config["opponent"])
+    cache = DefenderCache(context, opponent, config.get("scene_name") or DEFAULT_SCENE)
+    _WORKER = {"context": context, "cache": cache, "inputs": {},
+               "stats": {"resource_loads": 1, "defender_builds": 1, "candidates_built": 0,
+                         "seeds_run": 0, "pid": os.getpid(),
+                         "init_seconds": round(time.perf_counter() - started, 4)}}
+    return _WORKER["stats"]
+
+
+def prime_worker(context, cache):
+    """就地登记已加载好的一份资源与敌方缓存（`workers=1` 时不重复加载 4 s 的资源）。"""
+    global _WORKER
+    _WORKER = {"context": context, "cache": cache, "inputs": {},
+               "stats": {"resource_loads": 0, "defender_builds": 0, "candidates_built": 0,
+                         "seeds_run": 0, "pid": os.getpid(), "init_seconds": 0.0, "primed": True}}
+    return _WORKER["stats"]
+
+
+def worker_state():
+    """当前 Worker 的常驻状态摘要（测试用：验证资源与敌方装配只在初始化时各做一次）。"""
+    state = _WORKER.get("stats")
+    return dict(state) if state else None
+
+
+def worker_eval(job):
+    """Worker 任务：一个候选的一批种子 → 逐场结果。
+
+    `job = {"index", "code", "affix", "seeds"}`；返回 `{"index", "runs", "timings", "worker"}`。
+    同一 Worker 里同一候选的装配结果会被复用（粗筛跑过的候选进精评时不再重复装配）。
+    """
+    if not _WORKER:
+        raise RuntimeError("Worker 未初始化：请先调用 worker_init(config)")
+    cache = _WORKER["cache"]
+    inputs = _WORKER["inputs"]
+    affix = job.get("affix")
+    key = (job["code"], cache.affix if affix is None else int(affix))
+    started = time.perf_counter()
+    seeds = list(job.get("seeds") or ())
+    inp = inputs.get(key)
+    build_seconds = 0.0
+    error = None
+    if inp is None:
+        try:
+            inp, _warnings = build_input(cache, job["code"], key[1])
+        except Exception as exc:                      # noqa: BLE001 - 单套候选装配失败不能拖垮整批
+            error = "装配失败：%s：%s" % (type(exc).__name__, exc)
+        inputs[key] = inp
+        if inp is not None:
+            _WORKER["stats"]["candidates_built"] += 1
+        build_seconds = time.perf_counter() - started
+    if inp is None:
+        return {"index": job["index"], "error": error,
+                "runs": [{"seed": seed, "winner": None, "rounds": None, "reason": None,
+                          "alive": None, "unsupported": 0, "unsupported_unique": 0,
+                          "unsupported_samples": [], "max_round_hit": False, "error": error}
+                         for seed in seeds],
+                "timings": {"build_seconds": build_seconds, "run_seconds": 0.0},
+                "worker": dict(_WORKER["stats"])}
+    run_started = time.perf_counter()
+    runs = run_seeds(inp, seeds, cache.context["plugins"])
+    run_seconds = time.perf_counter() - run_started
+    _WORKER["stats"]["seeds_run"] += len(runs)
+    return {"index": job["index"], "runs": runs,
+            "timings": {"build_seconds": build_seconds, "run_seconds": run_seconds},
+            "worker": dict(_WORKER["stats"])}
+
+
+def worker_verify(job):
+    """Worker 任务：对一套候选同时跑「完整 `pvp_input`」与「缓存装配」，逐场比对两条口径。
+
+    返回 `{"index", "pvp_input_ok", "roundtrip_ok", "mismatch", "error", "build_seconds"}`；
+    `mismatch` 为 None 表示胜负/回合/存活/`sources.defense_buff` 全部一致。
+    """
+    if not _WORKER:
+        raise RuntimeError("Worker 未初始化：请先调用 worker_init(config)")
+    cache = _WORKER["cache"]
+    context = cache.context
+    code = job["code"]
+    affix = job.get("affix")
+    started = time.perf_counter()
+    effective = cache.affix if affix is None else int(affix)
+    out = {"index": job["index"], "label": job.get("label"), "pvp_input_ok": False,
+           "roundtrip_ok": roundtrip_ok(code), "mismatch": None, "error": None,
+           "affix": effective, "build_seconds": 0.0}
+    left = {"affix": effective, "scene_plugins_off": [], "scene_plugins_add": []}
+    try:
+        full_inp, _warnings, _formation = lineup_mod.pvp_input(
+            context["src"], code, context["roster"], cache.opponent, cache.scene_name,
+            context["presets"], context["plugins"], None, context["handler_races"], left_spec=left)
+    except Exception as exc:                          # noqa: BLE001 - 复验失败要如实记录
+        out["error"] = "pvp_input 装配失败：%s：%s" % (type(exc).__name__, exc)
+        return out
+    out["pvp_input_ok"] = True
+    try:
+        with memoized_registry():
+            cached_inp, _warnings = _build_input(cache, code, affix)
+    except Exception as exc:                          # noqa: BLE001
+        out["error"] = "缓存装配失败：%s：%s" % (type(exc).__name__, exc)
+        return out
+    out["build_seconds"] = time.perf_counter() - started
+    seeds = list(job.get("seeds") or ())
+    full_runs = run_seeds(full_inp, seeds, context["plugins"])
+    cached_runs = run_seeds(cached_inp, seeds, context["plugins"])
+    for expected, actual in zip(full_runs, cached_runs):
+        for key in ("seed", "winner", "rounds", "alive", "error"):
+            if expected.get(key) != actual.get(key):
+                out["mismatch"] = {"seed": expected.get("seed"), "field": key,
+                                   "pvp_input": expected.get(key), "cached": actual.get(key)}
+                return out
+    if len(full_runs) != len(cached_runs):
+        out["mismatch"] = {"field": "场次数", "pvp_input": len(full_runs),
+                           "cached": len(cached_runs)}
+        return out
+    defense_full = (full_inp.get("sources") or {}).get("defense_buff")
+    defense_cached = (cached_inp.get("sources") or {}).get("defense_buff")
+    if defense_full != defense_cached:
+        out["mismatch"] = {"field": "sources.defense_buff", "pvp_input": defense_full,
+                           "cached": defense_cached}
+    out["defense_buff"] = defense_full
+    return out
+
+
+def roundtrip_ok(code):
+    """阵型代码 `decode(encode(x)) == x`（复验用；生成器里有同名实现，这里避免跨模块依赖）。"""
+    try:
+        return encode(decode(code)) == code
+    except Exception:                                 # noqa: BLE001 - 解不开就是不合格
+        return False
+
+
+class JobRunner(object):
+    """统一的跑批入口：`workers=1` 就地串行，`workers>1` 走 spawn 进程池（同一条代码路径）。
+
+    两种模式的差别只有「谁来调 `worker_eval`」，因此相同候选 + 相同种子集必然得到**完全相同**的
+    逐场结果（统计在父进程统一做，见 `aggregate_runs`）。
+    """
+
+    def __init__(self, config, workers=1):
+        self.config = dict(config or {})
+        self.workers = max(1, int(workers or 1))
+        self._pool = None
+        self.in_process = self.workers <= 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+
+    def use_context(self, context, cache):
+        """把父进程已经加载好的资源与敌方缓存交给就地执行路径（`workers=1` 时不重复加载）。"""
+        if self.in_process:
+            prime_worker(context, cache)
+        return self
+    def _ensure_pool(self):
+        if self._pool is not None:
+            return self._pool
+        import multiprocessing
+
+        context = multiprocessing.get_context("spawn")     # Windows 默认就是 spawn，写死保证跨平台一致
+        self._pool = ProcessPoolExecutor(max_workers=self.workers, mp_context=context,
+                                         initializer=worker_init, initargs=(self.config,))
+        return self._pool
+
+    def run(self, jobs, target=None):
+        """跑一批任务；`target` 默认 `worker_eval`（复验时传 `worker_verify`）。"""
+        jobs = list(jobs or ())
+        if not jobs:
+            return []
+        target = target or worker_eval
+        if self.in_process:
+            if not _WORKER:
+                worker_init(self.config)
+            return [target(job) for job in jobs]
+        pool = self._ensure_pool()
+        return list(pool.map(target, jobs, chunksize=1))
