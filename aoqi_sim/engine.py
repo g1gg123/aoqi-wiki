@@ -791,13 +791,24 @@ class Engine(object):
         # **份数未建模（2026-11-17 ENG-1，待裁定）**：同一大回合开始持 ≥2 份时仍只排 1 个立即回合（状态整份移除）；
         # 机制卡 L0-抢占先机 §2 明写「纯模拟保持『立即回合优先、一次普攻』，未建模、待验证」，219 场语料里
         # 没有任何单位持有 31126/31127 ⇒ 在拿到「持 2 份 → 打 2 次立即普攻」的真机记录或官方原文直证前不改行为。
-        for u in sorted(self.units.values(), key=lambda x: (x.team, x.slot, x.uid)):
-            if u.alive and self.statuses.has(u.uid, "抢占先机"):
-                self.queue.grant_now(u.team, u.uid)
-                self._preempt_armed_uids.add(u.uid)
-                self._mark_turn_opener(u.team, u.uid, "抢占先机", "抢占先机")
-                self._emit({"type": "效果", "effect": "额外回合", "unit": u.uid, "team": u.team,
-                            "when": "大回合开始", "source": "抢占先机"})
+        # **立即回合的先后口径（2026-11-24，P3 靶点 A 修复）**：immediate 是跨阵营 FIFO，且优先于常规队列，
+        # 所以「双方同一时点都拿到立即回合时谁先」必须有一个与阵营编号无关的口径。此前这里按
+        # (team, slot, uid) 遍历 ⇒ 队 0 的立即回合永远排在队 1 前面，与先手方无关：纯阵营编号偏置。
+        # 实证（f21-f3-c 完全对称 2v2 镜像局）：原实现翻 challenger / order / 队伍标签后仍然
+        # 29/30 判队 0 胜；队 0 的[集中·全体]在第 2 个己阵完整回合前叠到 3 层，队 1 的那份被对方
+        # 完整回合递减到 0 后重新挂成 2 层 ⇒ 从第 1 个大回合起两队就不对称了。
+        # 现口径与本大回合常规队列一致：**先手方（first）的立即回合在前**，同方内仍按 (slot, uid)。
+        # 只改「同时获得时谁先」，不新增机制假设，不动[抢占先机]的份数口径。
+        for team in (first, 1 - first):
+            for u in sorted(self.units.values(), key=lambda x: (x.slot, x.uid)):
+                if u.team != team or not u.alive:
+                    continue
+                if self.statuses.has(u.uid, "抢占先机"):
+                    self.queue.grant_now(team, u.uid)
+                    self._preempt_armed_uids.add(u.uid)
+                    self._mark_turn_opener(team, u.uid, "抢占先机", "抢占先机")
+                    self._emit({"type": "效果", "effect": "额外回合", "unit": u.uid, "team": team,
+                                "when": "大回合开始", "source": "抢占先机"})
         return first
 
     def end_round(self):

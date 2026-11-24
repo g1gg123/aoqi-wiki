@@ -1,0 +1,2137 @@
+# -*- coding: utf-8 -*-
+"""真实 PVP 配对校准集（Phase 3 子任务三）：样本 Schema、存储、量化评估与「以战养战」错判归因。
+
+本模块只放纯函数与一个轻量存储类：
+
+- 不读写仓库数据目录（CalibrationStore 只在 add() 时惰性创建调用方给的根目录）；
+- 不 import 引擎（实时引擎路径惰性 import，缺失时降级成警告，不崩）；
+- 不修改任何插件 status（诊断只读 plugins.py 的 load_dir 结果）。
+
+样本 Schema（SCHEMA_VERSION = 1）
+--------------------------------
+必填：
+
+- scene：arena（经典竞技场）/ rank（排位赛）/ legend（传奇竞技场）。
+- attacker_formation_code：我方阵型代码，AQ…LEGEND。合法时用
+  aoqi_client.formation_code.decode 做一次真实解码校验（能 import 且非空时才校验；
+  import 失败只查首尾格式）。
+- actual_winner：实战胜负，规范化为 0（我方胜）/ 1（敌方胜）。接受与归一规则见
+  normalize_winner：整数 0/1、浮点 0.0/1.0、字符串 "0"/"1"、
+  英文 "attacker"/"defender"、中文 "我方"/"敌方"/"攻方"/"守方"/"攻击方"/"防守方"
+  （大小写与首尾空白不敏感）。其他值（2、-1、"x"、布尔）一律报错。
+- defender：对手信息 dict。defense_buff（排位防御之力，也就是官方 bi）必须是
+  None 或 1~9999 的整数；bi 可以写在 defender 里或样本顶层，导入时统一归一到
+  defender.defense_buff（两处同时给且不一致时报错）。对手单位（units / records /
+  cf.ps）、原始消息（cf.tsd）与可选 xzdl（极限战斗力，用于 24 强敌限制）等字段
+  原样保留、只做归因与指纹，不做额外校验。
+
+可选：
+
+- sample_id：不写时按内容指纹生成 "pvp-<fingerprint>"；显式给定时原样保留。
+- recorded_at：ISO 时间字符串；不写时导入补当前时间。不参与指纹。
+- tags：字符串列表；notes：字符串；两者都不参与指纹。
+- attacker_lineup：我方阵容的解析后描述（units 里每项带 race_id、
+  hero/heroes 与 element_skill），只用于归因提取，不用于引擎。只写必填的
+  attacker_formation_code 时，归因会自己用 formation_code.decode 解出 `ps[].r`
+  与解码结果里可能带的英雄技/元能技。`defender` 的种族号在记录的 `r` 上、
+  守阵英雄技在 `cf.hs`、元能技在 `cf.tsd`（真实 opponents.py / live.py 形状）。
+- attacker_roster_path：我方背包 JSON 路径（引擎路径用，格式同 roster_main 输出，
+  顶层 pets 列表）。
+- real_battle_path / real_battle：真实战报路径 / 内嵌战报（actions 列表，
+  形状同 aoqi_client.battle_report 的检查结果）。
+- recommended_top_k：推荐列表，每项 rank(int≥1)、formation_code(str)、
+  predicted_win_prob(0..1)、可选 wilson_low/wilson_high、actual_winner、played(bool)。
+- sim_prediction：模拟预测，predicted_win_prob(0..1)、wins、total、
+  seeds、sim_battle（log 列表，形状同引擎 result["log"]）。
+
+内部字段 fingerprint 由 fingerprint_of 计算并随样本落盘，用于去重。指纹只由「内容」
+决定：同一个语义的别名写法（actual_winner 写 0 / "我方" / "attacker"、阵型代码带首尾
+空格、scene 大小写、defender.bi 与 defense_buff、推荐的 formation_code 空格）会先被
+归一成同一份内容，因此 `fingerprint_of(原始样本) == fingerprint_of(normalize_sample(原始样本))`
+恒成立，别名写法导入第二次也会判为重复。
+
+落盘口径
+--------
+每个样本一个文件：<root>/samples/<fingerprint>.json（原子写：先写 .json.tmp，
+os.fsync 后 os.replace）。同内容重复导入时 created=False，不覆盖已有文件。
+
+指标口径
+--------
+- 预测胜方：p > 0.5 → 0（我方胜）；p < 0.5 → 1（敌方胜）；p == 0.5 → None
+  （平局，计入已评估分母但不计判对，返回体给 ties）。
+- accuracy = correct / evaluated。
+- brier_score = mean((p - y)**2)，y = 1.0 if actual_winner == 0 else 0.0；平局样本照样参与。
+- Top-3 命中率：在「recommended_top_k 里 rank <= 3 且至少一条带实战胜负
+  （条目级 actual_winner 为 0/1）」的对局里，Top-3 内有任意一套 actual_winner == 0
+  的比例；没有这类样本时为 None。played=True 但没写胜负的条目无法判定，不计入。
+- Wilson 95% 区间（z = 1.96）对 accuracy 给出 wilson_low/wilson_high。
+
+口径门禁（硬要求）
+------------------
+默认 min_samples = 20、min_accuracy = 0.85（可覆盖，比较用 >=）：
+
+- evaluated < min_samples（或 evaluated == 0）→ gate_status = "insufficient_samples"；
+- 否则 accuracy < min_accuracy → "uncalibrated"；
+- 否则 → "calibrated"。
+
+不通过时 wilson_reference_only = True，caveat 必含子串
+"模拟参考，不承诺真实胜率"；通过时 wilson_reference_only = False。
+"""
+import datetime
+import hashlib
+import json
+import math
+import os
+import pathlib
+import re
+
+SCHEMA_VERSION = 1
+SCENES = ("arena", "rank", "legend")
+SCENE_NAMES = {"arena": "经典竞技场", "rank": "排位赛", "legend": "传奇竞技场"}
+SCENE_TO_PVP = {"arena": "经典竞技场", "rank": "排位赛", "legend": "传奇竞技场"}
+
+WINNER_ATTACKER = 0                              # 0 = 我方胜
+WINNER_DEFENDER = 1                              # 1 = 敌方胜
+WINNER_TEXT = {0: "我方胜", 1: "敌方胜"}
+DRAW_PROB = 0.5                                  # p 正好等于它按平局处理
+DRAW_EPSILON = 0.0                               # 平局判定容差；0 表示精确等于 0.5
+WILSON_Z = 1.96
+GATE_MIN_SAMPLES = 20
+GATE_MIN_ACCURACY = 0.85
+GATE_CAVEAT = "模拟参考，不承诺真实胜率"
+GATE_OK_TEXT = "已通过当前校准门禁"
+GATE_STATUSES = ("calibrated", "uncalibrated", "insufficient_samples")
+PENDING_STATUSES = ("待验证",)                     # plugins.STATUSES 里「未验证」的那一档
+HERO_SKILL_RANGE = (300000, 399999)              # 英雄技编号段（30xxxx）
+ELEMENT_SKILL_RANGE = (500000, 599999)           # 元能技（元素技）/赋能技编号段（50xxxx）
+FINGERPRINT_LENGTH = 24
+# 参与指纹的只有「样本内容」：显式 sample_id、导入时间、自由文本 tags/notes、内部
+# fingerprint 与 schema_version 都不参与（与模块文档「tags 与 notes 两者都不参与指纹」一致）。
+FINGERPRINT_IGNORED = ("sample_id", "recorded_at", "notes", "tags", "fingerprint", "schema_version")
+# 单位/记录里表示种族号（raceId）的键：对手原始记录（cl[]、cf.ps[]）用 "r"。
+RACE_KEYS = ("race_id", "raceId", "race", "r")
+# 阵型/原始记录里表示英雄技（30xxxx）与元能技（元素技，50xxxx）的键。
+HERO_SKILL_KEYS = ("hs", "hero", "heroes", "hero_skill", "hero_skill_id")
+ELEMENT_SKILL_KEYS = ("tsd", "ts", "element_skill", "element_skill_id", "self_element_skills")
+DEFENDER_BUFF_MAX = 9999
+TOP_K_HIT_RANK = 3
+DEFAULT_STORE_DIR = os.path.join("data", "pvp_calibration")
+SAMPLE_FILE_SUFFIX = ".json"
+_ISO_FALLBACKS = ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S",
+                  "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%d")
+
+
+class CalibrationError(ValueError):
+    """样本不合法（errors 是 validate_sample 的结构化错误列表）。"""
+
+    def __init__(self, message, errors=None):
+        ValueError.__init__(self, message)
+        self.errors = list(errors or [])
+
+
+class EngineUnavailable(RuntimeError):
+    """实时引擎路径不可用（缺阵容、缺背包、缺官方资源或引擎报错）。"""
+
+
+# ---------------------------------------------------------------- 小工具
+def _now_iso():
+    """当前本地时间（带时区的 ISO 字符串）。"""
+    return datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+def _is_int(value):
+    """真整数（排除 bool）。"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value):
+    """有限数值（排除 bool、NaN、inf）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return value == value and abs(value) != float("inf")
+
+
+def _as_int(value):
+    """宽松转整数；空串、None、布尔、非数字都返回 None（不把缺失当 0）。"""
+    if value is None or isinstance(value, bool) or value == "":
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        try:
+            return int(float(str(value).strip()))
+        except (TypeError, ValueError):
+            return None
+
+
+def _error(field, message, code="value"):
+    """一条结构化错误。"""
+    return {"field": field, "message": message, "code": code}
+
+
+def _winner_accepts():
+    """normalize_winner 接受的等价写法（文档与报错文案共用）。"""
+    return ("0 / 1（整数或浮点）、\"0\" / \"1\"、\"attacker\" / \"defender\"、"
+            "\"我方\" / \"敌方\"、\"攻方\" / \"守方\"、\"攻击方\" / \"防守方\"")
+
+
+def normalize_winner(value):
+    """实战胜负 → 0（我方胜）/ 1（敌方胜）；不接受的值抛 ValueError。
+
+    接受的等价写法（大小写、首尾空白不敏感）：
+
+    - 整数（或值为整数的浮点）0 / 1；
+    - 字符串 "0" / "1"；
+    - "attacker" → 0、"defender" → 1；
+    - "我方" / "攻方" / "攻击方" → 0；"敌方" / "守方" / "防守方" → 1。
+
+    布尔值、其他整数（2、-1）、其他字符串（"x"）一律报错——绝不把两种
+    语义不同的写法悄悄归一。
+    """
+    if isinstance(value, bool):
+        raise ValueError("actual_winner 不能是布尔值：%r；接受 %s" % (value, _winner_accepts()))
+    if isinstance(value, int):
+        if value in (WINNER_ATTACKER, WINNER_DEFENDER):
+            return value
+        raise ValueError("actual_winner 只能是 0（我方胜）或 1（敌方胜）：%r" % (value,))
+    if isinstance(value, float):
+        if value == int(value) and int(value) in (WINNER_ATTACKER, WINNER_DEFENDER):
+            return int(value)
+        raise ValueError("actual_winner 只能是 0（我方胜）或 1（敌方胜）：%r" % (value,))
+    if isinstance(value, str):
+        text = value.strip().lower()
+        aliases = {"0": 0, "1": 1,
+                   "attacker": 0, "defender": 1,
+                   "我方": 0, "攻方": 0, "攻击方": 0,
+                   "敌方": 1, "守方": 1, "防守方": 1}
+        if text in aliases:
+            return aliases[text]
+        raise ValueError("actual_winner 无法识别：%r；接受 %s" % (value, _winner_accepts()))
+    raise ValueError("actual_winner 只能是 0（我方胜）或 1（敌方胜）：%r" % (value,))
+
+
+def _parse_iso(text):
+    """ISO 时间字符串 → datetime；解析失败抛 ValueError。"""
+    raw = text.strip()
+    candidate = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    if "." in candidate:
+        head, _sep, tail = candidate.partition(".")
+        digits = "".join(ch for ch in tail if ch.isdigit())
+        candidate = head + "." + (digits + "000000")[:6]
+        if candidate.endswith("+0000"):
+            candidate = candidate[:-5] + "+00:00"
+    try:
+        return datetime.datetime.fromisoformat(candidate)
+    except ValueError:
+        pass
+    for template in _ISO_FALLBACKS:
+        try:
+            return datetime.datetime.strptime(raw, template)
+        except ValueError:
+            continue
+    raise ValueError("recorded_at 不是可解析的 ISO 时间：%r（例：2026-11-24T23:55:53+08:00）" % (text,))
+
+
+def normalize_scene(value):
+    """场景归一：字符串去首尾空白并转小写（"RANK " → "rank"）；其他值原样返回交给校验报错。
+
+    归一函数只有这一份：`validate_sample`、`normalize_sample` 与 `canonical_payload`
+    都调它，保证「原始样本」「落盘样本」与「指纹内容」用的是同一个 scene。
+    """
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+# ---------------------------------------------------------------- defender 归一
+def _defender_copy(defender):
+    """defender 的浅副本，bi 归一到 defense_buff；冲突时抛 ValueError。"""
+    if not isinstance(defender, dict):
+        return defender
+    out = dict(defender)
+    if "bi" in out:
+        raw_bi = out.pop("bi")
+        if "defense_buff" in out and out["defense_buff"] != raw_bi:
+            raise ValueError("defender.bi=%r 与 defender.defense_buff=%r 同时给出且不一致"
+                             % (raw_bi, out["defense_buff"]))
+        out["defense_buff"] = raw_bi
+    return out
+
+
+def _normalize_defender_aliases(payload):
+    """顶层 bi 归一到 defender.defense_buff；返回新 dict（不改入参）。"""
+    out = dict(payload)
+    top_bi = out.pop("bi", None) if "bi" in out else None
+    defender = out.get("defender")
+    if isinstance(defender, dict):
+        defender = _defender_copy(defender)
+        if top_bi is not None:
+            if "defense_buff" in defender and defender["defense_buff"] != top_bi:
+                raise ValueError("样本顶层 bi=%r 与 defender.defense_buff=%r 同时给出且不一致"
+                                 % (top_bi, defender["defense_buff"]))
+            defender["defense_buff"] = top_bi
+        out["defender"] = defender
+    elif top_bi is not None:
+        raise ValueError("样本顶层 bi=%r 需要 defender 是对象才能归一" % (top_bi,))
+    return out
+
+
+def _defense_buff_error(value):
+    """防御之力的取值检查；合法返回 None，否则返回中文原因。"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return "defense_buff（防御之力 bi）必须是整数或 null：%r" % (value,)
+    if value < 1 or value > DEFENDER_BUFF_MAX:
+        return "defense_buff（防御之力 bi）应在 1~%d 之间：%r" % (DEFENDER_BUFF_MAX, value)
+    return None
+
+
+# ---------------------------------------------------------------- Schema 校验
+def _validate_common_fields(sample, errors):
+    """可选字段的基本类型校验。"""
+    if "sample_id" in sample and sample["sample_id"] is not None:
+        value = sample["sample_id"]
+        if not (isinstance(value, str) and value.strip()):
+            errors.append(_error("sample_id", "sample_id 应为非空字符串：%r" % (value,), "type"))
+    if "recorded_at" in sample and sample["recorded_at"] is not None:
+        value = sample["recorded_at"]
+        if not isinstance(value, str):
+            errors.append(_error("recorded_at", "recorded_at 应为 ISO 时间字符串：%r" % (value,), "type"))
+        else:
+            try:
+                _parse_iso(value)
+            except ValueError as e:
+                errors.append(_error("recorded_at", str(e), "format"))
+    if "tags" in sample and sample["tags"] is not None:
+        value = sample["tags"]
+        if not isinstance(value, list) or not all(isinstance(tag, str) and tag for tag in value):
+            errors.append(_error("tags", "tags 应为非空字符串的列表：%r" % (value,), "type"))
+    if "notes" in sample and sample["notes"] is not None and not isinstance(sample["notes"], str):
+        errors.append(_error("notes", "notes 应为字符串：%r" % (sample["notes"],), "type"))
+
+
+def _formation_decoder():
+    """aoqi_client.formation_code.decode；import 失败返回 None。"""
+    try:
+        from aoqi_client.formation_code import decode
+    except Exception:
+        return None
+    return decode
+
+
+def _validate_formation_code(sample, errors):
+    """阵型代码：必填、首尾格式、能 import 时真实解码。"""
+    field = "attacker_formation_code"
+    if field not in sample:
+        errors.append(_error(field, "缺少必填字段 %s（AQ…LEGEND 格式的我方阵型代码）" % field, "missing"))
+        return
+    code = sample[field]
+    if not isinstance(code, str) or not code.strip():
+        errors.append(_error(field, "应为非空字符串：%r" % (code,), "type"))
+        return
+    code = code.strip()
+    if not code.startswith("AQ") or not code.endswith("LEGEND"):
+        errors.append(_error(field, "阵型代码应以 AQ 开头、LEGEND 结尾：%r"
+                             % (code[:16] + "…" if len(code) > 16 else code,), "format"))
+        return
+    decode = _formation_decoder()
+    if decode is None:
+        return                                   # 无法 import 解码器时只查首尾格式（模块文档已写明）
+    try:
+        decode(code)
+    except Exception as e:                       # FormationCodeError 及解码器内部异常都算格式错误
+        errors.append(_error(field, "阵型代码无法解码：%s" % e, "format"))
+
+
+def _validate_topk(sample, errors):
+    """recommended_top_k 的逐项校验。"""
+    if "recommended_top_k" not in sample or sample["recommended_top_k"] is None:
+        return
+    value = sample["recommended_top_k"]
+    if not isinstance(value, list):
+        errors.append(_error("recommended_top_k", "recommended_top_k 应为列表：%r" % (value,), "type"))
+        return
+    for index, item in enumerate(value):
+        field = "recommended_top_k[%d]" % index
+        if not isinstance(item, dict):
+            errors.append(_error(field, "每项应为对象：%r" % (item,), "type"))
+            continue
+        rank = item.get("rank")
+        if not _is_int(rank) or rank < 1:
+            errors.append(_error(field + ".rank", "rank 应为 ≥1 的整数：%r" % (rank,), "value"))
+        code = item.get("formation_code")
+        if not isinstance(code, str) or not code.strip():
+            errors.append(_error(field + ".formation_code", "formation_code 应为非空字符串：%r" % (code,), "type"))
+        elif not (code.strip().startswith("AQ") and code.strip().endswith("LEGEND")):
+            errors.append(_error(field + ".formation_code", "阵型代码应以 AQ 开头、LEGEND 结尾", "format"))
+        prob = item.get("predicted_win_prob")
+        if not _is_number(prob) or not 0.0 <= float(prob) <= 1.0:
+            errors.append(_error(field + ".predicted_win_prob",
+                                 "predicted_win_prob 应为 0~1 的数值：%r" % (prob,), "range"))
+        low = item.get("wilson_low")
+        high = item.get("wilson_high")
+        for name, number in (("wilson_low", low), ("wilson_high", high)):
+            if number is None:
+                continue
+            if not _is_number(number) or not 0.0 <= float(number) <= 1.0:
+                errors.append(_error(field + "." + name, "%s 应为 0~1 的数值：%r" % (name, number), "range"))
+        if _is_number(low) and _is_number(high) and float(low) > float(high):
+            errors.append(_error(field + ".wilson_low", "wilson_low 不能大于 wilson_high：%r > %r"
+                                 % (low, high), "value"))
+        if "actual_winner" in item and item["actual_winner"] is not None:
+            try:
+                normalize_winner(item["actual_winner"])
+            except ValueError as e:
+                errors.append(_error(field + ".actual_winner", str(e), "value"))
+        if "played" in item and item["played"] is not None and not isinstance(item["played"], bool):
+            errors.append(_error(field + ".played", "played 应为布尔值：%r" % (item["played"],), "type"))
+
+
+def _validate_sim_prediction(sample, errors):
+    """sim_prediction 的字段校验。"""
+    if "sim_prediction" not in sample or sample["sim_prediction"] is None:
+        return
+    value = sample["sim_prediction"]
+    if not isinstance(value, dict):
+        errors.append(_error("sim_prediction", "sim_prediction 应为对象：%r" % (value,), "type"))
+        return
+    prob = value.get("predicted_win_prob")
+    if prob is not None and (not _is_number(prob) or not 0.0 <= float(prob) <= 1.0):
+        errors.append(_error("sim_prediction.predicted_win_prob",
+                             "predicted_win_prob 应为 0~1 的数值：%r" % (prob,), "range"))
+    for name in ("wins", "total"):
+        number = value.get(name)
+        if number is None:
+            continue
+        if not _is_int(number) or number < 0:
+            errors.append(_error("sim_prediction." + name, "%s 应为 ≥0 的整数：%r" % (name, number), "range"))
+    wins, total = value.get("wins"), value.get("total")
+    if _is_int(wins) and _is_int(total) and wins > total:
+        errors.append(_error("sim_prediction.wins", "wins 不能大于 total：%r > %r" % (wins, total), "value"))
+    seeds = value.get("seeds")
+    if seeds is not None and not isinstance(seeds, (list, int)):
+        errors.append(_error("sim_prediction.seeds", "seeds 应为整数或整数列表：%r" % (seeds,), "type"))
+    if isinstance(seeds, list) and not all(_is_int(seed) for seed in seeds):
+        errors.append(_error("sim_prediction.seeds", "seeds 列表里应全是整数：%r" % (seeds,), "type"))
+    sim_battle = value.get("sim_battle")
+    if sim_battle is not None and not isinstance(sim_battle, (dict, list)):
+        errors.append(_error("sim_prediction.sim_battle", "sim_battle 应为对象或列表：%r" % (sim_battle,), "type"))
+
+
+def validate_sample(sample):
+    """校验一条样本，返回结构化错误列表（空列表 = 合法）。
+
+    每项至少 field / message / code；field 用点号路径（如 recommended_top_k[0].rank）。
+    校验前会先做 bi → defense_buff 的归一，所以「只写 bi」的样本与
+    「只写 defense_buff」的样本校验结果一致。
+    """
+    if not isinstance(sample, dict):
+        return [_error("", "样本必须是对象（dict）：%r" % (sample,), "type")]
+    errors = []
+    try:
+        payload = _normalize_defender_aliases(sample)
+    except ValueError as e:
+        errors.append(_error("defender.defense_buff", str(e), "value"))
+        payload = dict(sample)
+    scene = payload.get("scene")
+    if "scene" not in payload:
+        errors.append(_error("scene", "缺少必填字段 scene（%s 之一）" % "、".join(SCENES), "missing"))
+    elif normalize_scene(scene) not in SCENES:
+        errors.append(_error("scene", "scene 只能是 %s 之一（大小写与首尾空白不敏感）：%r"
+                             % ("、".join(SCENES), scene), "value"))
+    _validate_formation_code(payload, errors)
+    if "actual_winner" not in payload:
+        errors.append(_error("actual_winner", "缺少必填字段 actual_winner（0=我方胜 / 1=敌方胜）", "missing"))
+    else:
+        try:
+            normalize_winner(payload["actual_winner"])
+        except ValueError as e:
+            errors.append(_error("actual_winner", str(e), "value"))
+    if "defender" not in payload:
+        errors.append(_error("defender", "缺少必填字段 defender（对手守阵信息）", "missing"))
+    else:
+        defender = payload["defender"]
+        if not isinstance(defender, dict):
+            errors.append(_error("defender", "defender 应为对象：%r" % (defender,), "type"))
+        else:
+            reason = _defense_buff_error(defender.get("defense_buff"))
+            if reason:
+                errors.append(_error("defender.defense_buff", reason, "value"))
+    for name in ("attacker_lineup", "real_battle"):
+        value = payload.get(name)
+        if value is not None and not isinstance(value, dict):
+            errors.append(_error(name, "%s 应为对象：%r" % (name, value), "type"))
+    for name in ("attacker_roster_path", "real_battle_path"):
+        value = payload.get(name)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            errors.append(_error(name, "%s 应为非空字符串：%r" % (name, value), "type"))
+    _validate_topk(payload, errors)
+    _validate_sim_prediction(payload, errors)
+    _validate_common_fields(payload, errors)
+    return errors
+
+
+def ensure_valid(sample):
+    """校验并返回归一化副本；不合法时抛 CalibrationError（errors 带明细）。"""
+    errors = validate_sample(sample)
+    if errors:
+        raise CalibrationError(_error_text(errors), errors)
+    return normalize_sample(sample)
+
+
+def _error_text(errors):
+    """结构化错误 → 一句中文（报错与命令行共用）。"""
+    text = "；".join("%s：%s" % (item["field"] or "样本", item["message"]) for item in errors)
+    return "样本不合法（%d 处）：%s" % (len(errors), text)
+
+
+# ---------------------------------------------------------------- 指纹与归一化
+def _canonical_winner(value):
+    """指纹里的实战胜负：能归一就归一成 0/1，非法值原样保留（由 validate_sample 报错）。"""
+    if value is None:
+        return None
+    try:
+        return normalize_winner(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def canonical_payload(sample):
+    """参与指纹的内容：只保留样本内容，并把「同一个意思的不同写法」规范成同一份。
+
+    忽略 key 见 FINGERPRINT_IGNORED（sample_id / recorded_at / notes / tags / fingerprint /
+    schema_version）。规范化的字段（都是同一个语义的别名/等价写法）：
+
+    - scene：走 normalize_scene（大小写、首尾空白）；
+    - actual_winner：走 normalize_winner（"我方" / "attacker" / 0 → 0）；
+    - attacker_formation_code 与 recommended_top_k[].formation_code：去掉首尾空白；
+    - recommended_top_k[].actual_winner：同样走 normalize_winner；
+    - defender 的 bi / defense_buff：走 _normalize_defender_aliases（bi 归一到 defense_buff）。
+
+    因此 `fingerprint_of(原始样本) == fingerprint_of(normalize_sample(原始样本))` 恒成立，
+    「先用别名写法导入、再用规范写法导入」会被判为同一条。
+    """
+    payload = {}
+    for key, value in (sample or {}).items():
+        if key in FINGERPRINT_IGNORED:
+            continue
+        payload[key] = value
+    try:
+        payload = _normalize_defender_aliases(payload)
+    except ValueError:
+        payload = dict(payload)
+    payload["schema_version"] = int(payload.get("schema_version") or SCHEMA_VERSION)
+    if "scene" in payload:
+        payload["scene"] = normalize_scene(payload["scene"])
+    code = payload.get("attacker_formation_code")
+    if isinstance(code, str):
+        payload["attacker_formation_code"] = code.strip()
+    if "actual_winner" in payload:
+        payload["actual_winner"] = _canonical_winner(payload["actual_winner"])
+    topk = payload.get("recommended_top_k")
+    if isinstance(topk, list):
+        rows = []
+        for item in topk:
+            if not isinstance(item, dict):
+                rows.append(item)
+                continue
+            row = dict(item)
+            if isinstance(row.get("formation_code"), str):
+                row["formation_code"] = row["formation_code"].strip()
+            if "actual_winner" in row:
+                row["actual_winner"] = _canonical_winner(row.get("actual_winner"))
+            rows.append(row)
+        payload["recommended_top_k"] = rows
+    return payload
+
+
+def fingerprint_of(sample):
+    """样本内容指纹：规范化 JSON（sort_keys=True）的 sha256 前 24 位。
+
+    sample_id、recorded_at、tags、notes 与内部 fingerprint 不参与，所以「显式 sample_id」
+    与「自动 sample_id」、或只有标签/备注不同的同一条对局，都是同一个指纹（用于去重）。
+    对原始样本与 `normalize_sample()` 的结果算出的指纹严格相同（见 canonical_payload）。
+    """
+    text = json.dumps(canonical_payload(sample), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:FINGERPRINT_LENGTH]
+
+
+def normalize_sample(sample):
+    """返回归一化副本（不修改入参）；不合法时抛 CalibrationError。"""
+    errors = validate_sample(sample)
+    if errors:
+        raise CalibrationError(_error_text(errors), errors)
+    payload = _normalize_defender_aliases(dict(sample))
+    out = dict(payload)
+    out["schema_version"] = SCHEMA_VERSION
+    out["recorded_at"] = payload.get("recorded_at") or _now_iso()
+    out["tags"] = list(payload.get("tags") or [])
+    out["notes"] = payload.get("notes") or ""
+    out["scene"] = normalize_scene(payload["scene"])
+    out["actual_winner"] = normalize_winner(payload["actual_winner"])
+    if isinstance(payload.get("attacker_formation_code"), str):
+        out["attacker_formation_code"] = payload["attacker_formation_code"].strip()
+    if "recommended_top_k" in out and out["recommended_top_k"] is not None:
+        rows = []
+        for item in out["recommended_top_k"]:
+            row = dict(item)
+            if row.get("actual_winner") is not None:
+                row["actual_winner"] = normalize_winner(row["actual_winner"])
+            if isinstance(row.get("formation_code"), str):
+                row["formation_code"] = row["formation_code"].strip()
+            rows.append(row)
+        out["recommended_top_k"] = rows
+    # 指纹必须在**全部规范化之后**算：canonical_payload 对同一语义的别名写法（"我方"/0、
+    # 首尾空格的阵型代码、bi/defense_buff）产出同一份内容，所以
+    # fingerprint_of(原始样本) == fingerprint_of(这里返回的样本) == out["fingerprint"]。
+    fingerprint = fingerprint_of(out)
+    out["fingerprint"] = fingerprint
+    out["sample_id"] = (str(payload["sample_id"]).strip()
+                        if payload.get("sample_id") else "pvp-" + fingerprint)
+    return out
+
+
+# ---------------------------------------------------------------- 存储
+def _atomic_write_text(path, text):
+    """原子写：同目录 .tmp → os.fsync → os.replace。"""
+    path = pathlib.Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(str(tmp), "w", encoding="utf-8", newline="\n") as stream:
+        stream.write(text)
+        stream.flush()
+        try:
+            os.fsync(stream.fileno())
+        except OSError:
+            pass
+    os.replace(str(tmp), str(path))
+
+
+class CalibrationStore(object):
+    """校准集存储：每个样本一个 <root>/samples/<fingerprint>.json。
+
+    - 目录惰性创建（只有 add 写入时才建），import 与 load_all 都不建目录；
+    - 写入原子（.tmp + os.replace）；
+    - 同指纹重复导入返回 created=False，不覆盖已有文件；
+    - 读不出来的文件记进 self.warnings 并跳过（不崩）。
+    """
+
+    def __init__(self, root_dir=DEFAULT_STORE_DIR):
+        self.root = pathlib.Path(root_dir)
+        self.warnings = []
+
+    @property
+    def samples_dir(self):
+        return self.root / "samples"
+
+    def path_of(self, fingerprint):
+        """该指纹对应的样本文件路径。"""
+        return self.samples_dir / (fingerprint + SAMPLE_FILE_SUFFIX)
+
+    def add(self, sample):
+        """导入一条样本 → {"sample_id", "fingerprint", "created", "path"}。
+
+        非法样本抛 CalibrationError；已存在同指纹样本时 created=False。
+        """
+        normalized = ensure_valid(sample)
+        fingerprint = normalized["fingerprint"]
+        path = self.path_of(fingerprint)
+        if path.exists():
+            existing = self._read_sample(path)
+            sample_id = (existing or {}).get("sample_id") or normalized["sample_id"]
+            return {"sample_id": sample_id, "fingerprint": fingerprint, "created": False, "path": str(path)}
+        self.samples_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(path, json.dumps(normalized, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        return {"sample_id": normalized["sample_id"], "fingerprint": fingerprint, "created": True,
+                "path": str(path)}
+
+    def _read_sample(self, path):
+        """读一个样本文件；失败时记警告返回 None。"""
+        try:
+            with open(str(path), encoding="utf-8-sig") as stream:
+                data = json.load(stream)
+        except (OSError, ValueError) as e:
+            self.warnings.append("%s 读取失败：%s" % (path, e))
+            return None
+        if not isinstance(data, dict):
+            self.warnings.append("%s 不是对象样本，已跳过" % path)
+            return None
+        if not data.get("fingerprint"):
+            try:
+                data["fingerprint"] = fingerprint_of(data)
+            except (TypeError, ValueError) as e:
+                self.warnings.append("%s 指纹计算失败：%s" % (path, e))
+        return data
+
+    def load_all(self):
+        """读回全部样本（按指纹排序）；目录不存在时返回空列表且不创建目录。"""
+        if not self.samples_dir.is_dir():
+            return []
+        samples = []
+        try:
+            names = sorted(os.listdir(str(self.samples_dir)))
+        except OSError as e:
+            self.warnings.append("%s 目录读取失败：%s" % (self.samples_dir, e))
+            return []
+        for name in names:
+            if not name.endswith(SAMPLE_FILE_SUFFIX):
+                continue
+            data = self._read_sample(self.samples_dir / name)
+            if data is not None:
+                samples.append(data)
+        samples.sort(key=lambda item: str(item.get("fingerprint") or ""))
+        return samples
+
+    def filter(self, scene=None, tags=None):
+        """按场景与标签过滤（tags 要求全部包含；可传单个字符串或列表）。"""
+        wanted = []
+        if isinstance(tags, str):
+            wanted = [tags]
+        elif isinstance(tags, (list, tuple)):
+            wanted = [tag for tag in tags if isinstance(tag, str)]
+        result = []
+        for sample in self.load_all():
+            if scene is not None and sample.get("scene") != scene:
+                continue
+            sample_tags = sample.get("tags") or []
+            if wanted and not all(tag in sample_tags for tag in wanted):
+                continue
+            result.append(sample)
+        return result
+
+    def summary(self):
+        """统计摘要：总数、分场景分布、带战报数、带 Top-K 数、带模拟预测数。"""
+        samples = self.load_all()
+        by_scene = {scene: 0 for scene in SCENES}
+        with_real_battle = 0
+        with_top_k = 0
+        with_sim_prediction = 0
+        tags = {}
+        for sample in samples:
+            scene = sample.get("scene")
+            if scene in by_scene:
+                by_scene[scene] += 1
+            if sample.get("real_battle_path") or sample.get("real_battle"):
+                with_real_battle += 1
+            if sample.get("recommended_top_k"):
+                with_top_k += 1
+            if sample.get("sim_prediction"):
+                with_sim_prediction += 1
+            for tag in sample.get("tags") or []:
+                tags[tag] = tags.get(tag, 0) + 1
+        return {"root": str(self.root), "total": len(samples), "by_scene": by_scene,
+                "with_real_battle": with_real_battle, "with_top_k": with_top_k,
+                "with_sim_prediction": with_sim_prediction, "tags": tags,
+                "warnings": list(self.warnings)}
+
+
+# ---------------------------------------------------------------- 指标
+def predicted_winner(prob):
+    """预测胜方：p > 0.5 → 0；p < 0.5 → 1；p == 0.5（容差内）→ None（平局）。"""
+    if not _is_number(prob):
+        raise ValueError("预测概率应为 0~1 的数值：%r" % (prob,))
+    number = float(prob)
+    if not 0.0 <= number <= 1.0:
+        raise ValueError("预测概率应在 0~1 之间：%r" % (prob,))
+    if abs(number - DRAW_PROB) <= DRAW_EPSILON:
+        return None
+    return WINNER_ATTACKER if number > DRAW_PROB else WINNER_DEFENDER
+
+
+def wilson_interval(successes, total, z=WILSON_Z):
+    """标准 Wilson score interval（95% 用 z=1.96）→ (low, high)；total == 0 时 (None, None)。"""
+    if not _is_int(total) or total <= 0:
+        return None, None
+    count = max(0, min(int(successes), int(total)))
+    p = count / float(total)
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    half = z * math.sqrt(p * (1.0 - p) / total + z2 / (4.0 * total * total)) / denom
+    return max(0.0, center - half), min(1.0, center + half)
+
+
+def _accuracy_block(pairs):
+    """[(prob, actual), …] → evaluated / correct / ties / accuracy。"""
+    evaluated = len(pairs)
+    correct = 0
+    ties = 0
+    for prob, actual in pairs:
+        winner = predicted_winner(prob)
+        if winner is None:
+            ties += 1
+        elif winner == actual:
+            correct += 1
+    accuracy = (correct / float(evaluated)) if evaluated else None
+    return {"evaluated": evaluated, "correct": correct, "ties": ties, "accuracy": accuracy}
+
+
+def brier_score(pairs):
+    """Brier 分数 = mean((p - y)^2)，y = 1.0 表示我方胜；没有样本时 None。"""
+    if not pairs:
+        return None
+    total = 0.0
+    for prob, actual in pairs:
+        target = 1.0 if actual == WINNER_ATTACKER else 0.0
+        total += (float(prob) - target) ** 2
+    return total / len(pairs)
+
+
+def _top3_block(samples):
+    """Top-3 推荐命中率。
+
+    参与 = recommended_top_k 里 rank <= 3 且带条目级 actual_winner（0/1）的对局；
+    命中 = 参与对局的 Top-3 条目里至少一条 actual_winner == 0（我方胜）。
+    """
+    evaluated = 0
+    hits = 0
+    for sample in samples:
+        top = sample.get("recommended_top_k") or []
+        feedback = []
+        for item in top:
+            if not isinstance(item, dict):
+                continue
+            rank = item.get("rank")
+            if not _is_int(rank) or rank > TOP_K_HIT_RANK:
+                continue
+            if item.get("actual_winner") is None:
+                continue
+            try:
+                feedback.append(normalize_winner(item["actual_winner"]))
+            except ValueError:
+                continue
+        if not feedback:
+            continue
+        evaluated += 1
+        if WINNER_ATTACKER in feedback:
+            hits += 1
+    rate = (hits / float(evaluated)) if evaluated else None
+    return {"top3_hits": hits, "top3_evaluated": evaluated, "top3_hit_rate": rate}
+
+
+def _gate(evaluated, accuracy, min_samples, min_accuracy):
+    """口径门禁状态机 → (gate_status, wilson_reference_only, caveat)。"""
+    if evaluated < min_samples or evaluated == 0:
+        status = "insufficient_samples"
+        reason = "样本不足：已评估 %d 场 < 门槛 %d 场" % (evaluated, min_samples)
+    elif accuracy is None or accuracy < min_accuracy:
+        status = "uncalibrated"
+        shown = "无法计算" if accuracy is None else "%.2f%%" % (accuracy * 100)
+        reason = "判对率 %s < 门槛 %.2f%%" % (shown, min_accuracy * 100)
+    else:
+        return ("calibrated", False,
+                "%s：已评估 %d 场、判对率 %.2f%% ≥ %.2f%%（样本下限 %d 场）；结论仍应随真实战报持续更新"
+                % (GATE_OK_TEXT, evaluated, accuracy * 100, min_accuracy * 100, min_samples))
+    caveat = "%s（%s）；Wilson 区间只作参考，不代表真实胜率区间" % (GATE_CAVEAT, reason)
+    return status, True, caveat
+
+
+# ---------------------------------------------------------------- 预测值收集
+def _probability_of(value):
+    """预测值归一：数字 → (float, extra)；对象取 predicted_win_prob/prob/p_win0。"""
+    if _is_number(value):
+        prob = float(value)
+        if not 0.0 <= prob <= 1.0:
+            raise ValueError("预测概率应在 0~1 之间：%r" % (value,))
+        return prob, {}
+    if isinstance(value, dict):
+        for key in ("predicted_win_prob", "prob", "p_win0", "p"):
+            if key in value and value[key] is not None:
+                prob, _extra = _probability_of(value[key])
+                extra = {name: value.get(name) for name in ("wins", "total", "seeds", "sim_battle")
+                         if value.get(name) is not None}
+                return prob, extra
+        raise ValueError("预测对象里没有 predicted_win_prob：%r" % (sorted(value),))
+    raise ValueError("预测值应为 0~1 的数值或含 predicted_win_prob 的对象：%r" % (value,))
+
+
+def _sample_prediction(sample):
+    """样本自带的 sim_prediction.predicted_win_prob → (prob, extra) 或 (None, {})。"""
+    data = sample.get("sim_prediction")
+    if not isinstance(data, dict) or data.get("predicted_win_prob") is None:
+        return None, {}
+    try:
+        return _probability_of(data["predicted_win_prob"])
+    except ValueError:
+        return None, {}
+
+
+def collect_predictions(samples, predictor=None, run_sim=False, engine_runner=None, seeds=(0, 1, 2),
+                        src=None, plugins=None, presets=None):
+    """收集每个样本的预测概率 → (rows, skipped, warnings, engine_info)。
+
+    优先级：predictor > 实时引擎（engine_runner，或 run_sim 且给了 src+plugins）
+    > 样本自带 sim_prediction。都没有时计入 skipped。
+    """
+    seed_list = [int(seed) for seed in (seeds or ()) if _is_int(seed)] or [0]
+    warnings = []
+    runner = engine_runner
+    if runner is None and run_sim:
+        if src is not None and plugins is not None:
+            runner = make_engine_runner(src, plugins, presets=presets)
+        else:
+            warnings.append("实时引擎路径不可用：没有传入官方资源（src）与插件库（plugins），"
+                            "本次只评估已有预测值")
+    rows = []
+    skipped = []
+    engine_info = {"attempted": 0, "succeeded": 0, "failed": 0}
+    for index, sample in enumerate(samples or []):
+        if not isinstance(sample, dict):
+            skipped.append({"sample_id": "样本%d" % (index + 1), "reason": "样本不是对象"})
+            continue
+        sample_id = sample.get("sample_id") or "样本%d" % (index + 1)
+        try:
+            actual = normalize_winner(sample.get("actual_winner"))
+        except ValueError as e:
+            skipped.append({"sample_id": sample_id, "reason": "actual_winner 不合法：%s" % e})
+            continue
+        prob = None
+        origin = None
+        extra = {}
+        if predictor is not None:
+            try:
+                prob, extra = _probability_of(predictor(sample))
+                origin = "predictor"
+            except Exception as e:                # 自定义预测器出错只跳过这一场
+                skipped.append({"sample_id": sample_id, "reason": "predictor 失败：%s：%s"
+                                % (type(e).__name__, e)})
+                continue
+        if prob is None and runner is not None:
+            engine_info["attempted"] += 1
+            try:
+                prob, extra = _probability_of(runner(sample, seed_list))
+                origin = "engine"
+                engine_info["succeeded"] += 1
+            except Exception as e:
+                engine_info["failed"] += 1
+                reason = "实时引擎失败：%s：%s" % (type(e).__name__, e)
+                warnings.append("%s：%s" % (sample_id, reason))
+                skipped.append({"sample_id": sample_id, "reason": reason})
+                continue
+        if prob is None:
+            prob, extra = _sample_prediction(sample)
+            origin = "sample"
+        if prob is None:
+            skipped.append({"sample_id": sample_id, "reason": "缺少模拟预测（sim_prediction / predictor / 引擎）"})
+            continue
+        winner = predicted_winner(prob)
+        rows.append({"sample": sample, "sample_id": sample_id, "scene": sample.get("scene"),
+                     "prob": prob, "actual": actual, "predicted": winner, "origin": origin,
+                     "tie": winner is None, "correct": (winner is not None and winner == actual),
+                     "extra": extra})
+    return rows, skipped, warnings, engine_info
+
+
+# ---------------------------------------------------------------- 实时引擎路径（可选）
+def defender_message(sample):
+    """样本 → pvp_input 可用的对手消息；缺 cf / records 时返回 None。"""
+    defender = (sample or {}).get("defender")
+    if not isinstance(defender, dict):
+        return None
+    message = {}
+    for key in ("uid", "name", "cf", "records"):
+        if key in defender:
+            message[key] = defender[key]
+    if not isinstance(message.get("cf"), dict) or not isinstance(message.get("records"), (dict, list)):
+        return None
+    if "defense_buff" in defender:
+        message["defense_buff"] = defender["defense_buff"]
+    return message
+
+
+def load_roster(path):
+    """读背包 JSON（pets 列表或裸列表）→ roster dict；读不了返回 None。"""
+    if not path:
+        return None
+    try:
+        with open(str(path), encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict):
+        return data if isinstance(data.get("pets"), list) else None
+    if isinstance(data, list):
+        return {"pets": data}
+    return None
+
+
+def make_engine_runner(src, plugins, presets=None, scene_names=None):
+    """官方资源 + 插件库 → engine_runner(sample, seeds)（惰性 import 引擎与 lineup）。"""
+
+    def runner(sample, seeds):
+        return engine_predict(sample, src=src, plugins=plugins, presets=presets, seeds=seeds,
+                              scene_names=scene_names)
+
+    return runner
+
+
+def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_names=None):
+    """按样本阵容跑批 → {"predicted_win_prob", "wins", "total", "seeds", "sim_battle", "warnings"}。
+
+    需要 attacker_formation_code、可读的 attacker_roster_path、defender 里的
+    cf + records；任何一项缺失或引擎报错都抛 EngineUnavailable（由调用方降级）。
+    """
+    if not src or not plugins:
+        raise EngineUnavailable("缺少官方资源或插件库")
+    code = (sample or {}).get("attacker_formation_code")
+    if not isinstance(code, str) or not code.strip():
+        raise EngineUnavailable("样本没有 attacker_formation_code")
+    opponent = defender_message(sample)
+    if opponent is None:
+        raise EngineUnavailable("样本 defender 缺少 cf（阵型）或 records（守阵精灵记录）")
+    roster = load_roster((sample or {}).get("attacker_roster_path"))
+    if roster is None:
+        raise EngineUnavailable("样本没有可读的 attacker_roster_path（我方背包 JSON）")
+    scene_name = (scene_names or SCENE_TO_PVP).get((sample or {}).get("scene"))
+    if scene_name is None:
+        raise EngineUnavailable("场景 %r 无法映射到 PVP 场景" % ((sample or {}).get("scene"),))
+    if _is_int(seeds):                            # 允许直接给单个种子（命令行侧始终是列表）
+        seeds = (seeds,)
+    seed_list = [int(seed) for seed in (seeds or ()) if _is_int(seed)] or [0]
+    # run_batch 只能跑「从 start 开始的连续 count 个种子」。非连续的种子（如 [0, 5, 10]）
+    # 必须逐种子跑，否则实际执行的是 0/1/2 —— 把一个假的种子集合报成真实跑批结果。
+    contiguous = seed_list == list(range(seed_list[0], seed_list[0] + len(seed_list)))
+    try:
+        from .lineup import pvp_input                 # 惰性 import：单测不触发
+        from .batch import run_batch
+    except Exception as e:
+        raise EngineUnavailable("引擎模块不可用：%s：%s" % (type(e).__name__, e))
+    try:
+        inp, warnings, _formation = pvp_input(src, code.strip(), roster, opponent, scene_name,
+                                              presets or {}, plugins)
+        if contiguous:
+            runs = [run_batch(inp, plugins, len(seed_list), seed_list[0])]
+        else:
+            # 逐种子跑（run_batch 内部每场都 deepcopy 输入，重复调用同一份 inp 安全）
+            runs = [run_batch(inp, plugins, 1, seed) for seed in seed_list]
+    except Exception as e:
+        raise EngineUnavailable("引擎运行失败：%s：%s" % (type(e).__name__, e))
+    battles = []
+    for run in runs:
+        battles.extend(row for row in run.get("battles") or []
+                       if row.get("error") is None
+                       and row.get("winner") in (WINNER_ATTACKER, WINNER_DEFENDER))
+    if not battles:
+        errors = [row.get("error") for run in runs for row in run.get("battles") or []
+                  if row.get("error")]
+        raise EngineUnavailable("所有种子都失败%s" % ("（首个错误：%s）" % errors[0] if errors else ""))
+    wins = sum(1 for row in battles if row["winner"] == WINNER_ATTACKER)
+    total = len(battles)
+    return {
+        "predicted_win_prob": wins / float(total),
+        "wins": wins, "total": total,
+        "seeds": [row.get("seed") for row in battles],
+        "sim_battle": {"wins": [wins, total - wins], "total": total,
+                       "rounds": [row.get("rounds") for row in battles],
+                       "reasons": sorted({row.get("reason") for row in battles if row.get("reason")}),
+                       "battles": [{"seed": row.get("seed"), "winner": row.get("winner"),
+                                    "rounds": row.get("rounds"), "reason": row.get("reason")}
+                                   for row in battles]},
+        "warnings": list(warnings),
+    }
+
+
+# ---------------------------------------------------------------- 评估
+def evaluate_calibration(samples, predictor=None, min_samples=GATE_MIN_SAMPLES, min_accuracy=GATE_MIN_ACCURACY,
+                         run_sim=False, seeds=(0, 1, 2), engine_runner=None, src=None, plugins=None,
+                         presets=None):
+    """量化评估 → 结构化结果（指标、分场景、Top-3、Wilson 区间、口径门禁）。
+
+    - predictor(sample)：返回 0~1 数值或 {"predicted_win_prob": …}；
+    - run_sim=True：在没有 engine_runner 时用 src + plugins 拼内置引擎运行器
+      （缺失则降级成警告，只评估已有预测值）；
+    - min_samples / min_accuracy：门禁门槛，比较用 >=。
+    """
+    samples = list(samples or [])
+    rows, skipped, warnings, engine_info = collect_predictions(
+        samples, predictor=predictor, run_sim=run_sim, engine_runner=engine_runner, seeds=seeds,
+        src=src, plugins=plugins, presets=presets)
+    pairs = [(row["prob"], row["actual"]) for row in rows]
+    block = _accuracy_block(pairs)
+    evaluated = block["evaluated"]
+    correct = block["correct"]
+    ties = block["ties"]
+    accuracy = block["accuracy"]
+    low, high = wilson_interval(correct, evaluated)
+    gate_status, reference_only, caveat = _gate(evaluated, accuracy, min_samples, min_accuracy)
+    by_scene = {}
+    for scene in SCENES:
+        scene_pairs = [(row["prob"], row["actual"]) for row in rows if row["scene"] == scene]
+        scene_block = _accuracy_block(scene_pairs)
+        scene_block["brier"] = brier_score(scene_pairs)
+        by_scene[scene] = scene_block
+    origins = {}
+    for row in rows:
+        origins[row["origin"]] = origins.get(row["origin"], 0) + 1
+    top3 = _top3_block(samples)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "total_samples": len(samples),
+        "evaluated": evaluated,
+        "correct": correct,
+        "wrong": evaluated - correct - ties,
+        "ties": ties,
+        "accuracy": accuracy,
+        "brier_score": brier_score(pairs),
+        "wilson_low": low,
+        "wilson_high": high,
+        "wilson_z": WILSON_Z,
+        "min_samples": min_samples,
+        "min_accuracy": min_accuracy,
+        "gate_status": gate_status,
+        "gate_passed": gate_status == "calibrated",
+        "wilson_reference_only": reference_only,
+        "caveat": caveat,
+        "top3_hits": top3["top3_hits"],
+        "top3_evaluated": top3["top3_evaluated"],
+        "top3_hit_rate": top3["top3_hit_rate"],
+        "by_scene": by_scene,
+        "prediction_origins": origins,
+        "skipped": skipped,
+        "engine": engine_info,
+        "warnings": warnings,
+        "rows": rows,
+    }
+
+
+# ---------------------------------------------------------------- 战报 / 模拟事件口径
+def _uid_text(team_id, fighter_id):
+    """队:号 形式的 uid；任一项缺失时 None（不拼半个 uid）。"""
+    team = _as_int(team_id)
+    fighter = _as_int(fighter_id)
+    if team is None or fighter is None:
+        return None
+    return "%d:%d" % (team, fighter)
+
+
+def _attack_total(attack):
+    """战报攻击结构 → 伤害合计：优先 total_hp，否则把 segments 的 hp 相加。"""
+    if not isinstance(attack, dict):
+        return None
+    if _is_number(attack.get("total_hp")):
+        return float(attack["total_hp"])
+    segments = attack.get("segments")
+    if isinstance(segments, list) and segments:
+        values = [segment.get("hp") for segment in segments if isinstance(segment, dict)]
+        values = [value for value in values if _is_number(value)]
+        if values:
+            return float(sum(values))
+    return None
+
+
+def _attack_shield(attack):
+    """战报攻击结构 → 灵盾伤害合计：优先 total_shield，否则把 segments 的 shield 相加。"""
+    if not isinstance(attack, dict):
+        return None
+    if _is_number(attack.get("total_shield")):
+        return abs(float(attack["total_shield"]))
+    segments = attack.get("segments")
+    if isinstance(segments, list) and segments:
+        values = [segment.get("shield") for segment in segments if isinstance(segment, dict)]
+        values = [value for value in values if _is_number(value)]
+        if values:
+            return abs(float(sum(values)))
+    return None
+
+
+def _statuses_of(action):
+    """战报 action 里的状态变化摘要（只取能拿到的名称，取不到时返回 []）。"""
+    names = []
+    for change in action.get("changes") or []:
+        if not isinstance(change, dict):
+            continue
+        normalized = change.get("normalized")
+        if isinstance(normalized, dict):
+            name = normalized.get("name") or normalized.get("status")
+            if isinstance(name, str) and name and name not in names:
+                names.append(name)
+    return names
+
+
+def _report_skill_records(actions):
+    """真实战报 actions → 按顺序的 skill 记录（只保留 kind == "skill"）。"""
+    records = []
+    for action in actions or []:
+        if not isinstance(action, dict) or action.get("kind") != "skill":
+            continue
+        source = action.get("source") or {}
+        raw = action.get("raw") or {}
+        actor = _uid_text(source.get("team_id", raw.get("cti")), source.get("fighter_id", raw.get("cci")))
+        si = _as_int(action.get("skill_id", raw.get("si")))
+        targets = []
+        for target in action.get("targets") or []:
+            if not isinstance(target, dict):
+                continue
+            targets.append({
+                "uid": _uid_text(target.get("team_id"), target.get("fighter_id")),
+                "damage": _attack_total(target.get("attack")),
+                "shield": _attack_shield(target.get("attack")),
+                "hp": target.get("reported_hp"),
+                "vigour": target.get("reported_vigour"),
+                "hit": target.get("hit"), "critical": target.get("critical"),
+                "block": target.get("block"), "immune": target.get("immunity"),
+            })
+        records.append({"index": len(records), "actor": actor, "si": si,
+                        "vigour": source.get("reported_vigour"),
+                        "round": action.get("reported_round_number"),
+                        "targets": targets, "statuses": _statuses_of(action)})
+    return records
+
+
+def _sim_skill_records(log):
+    """引擎 result["log"] → 按顺序的出手记录（type == "出手"，后随同 actor 的伤害事件）。"""
+    records = []
+    current = None
+    for event in log or []:
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "出手":
+            current = {"index": len(records), "actor": event.get("actor"),
+                       "si": _as_int(event.get("skill_id")), "vigour": event.get("vigour"),
+                       "round": event.get("round"), "targets": [], "statuses": []}
+            records.append(current)
+            continue
+        if current is None:
+            continue
+        if kind == "伤害" and event.get("actor") == current["actor"]:
+            current["targets"].append({
+                "uid": event.get("target"), "damage": event.get("value"),
+                "shield": event.get("shield_damage"), "hp": event.get("hp_after"),
+                "vigour": None, "critical": event.get("critical"), "block": event.get("block"),
+                "immune": event.get("immune"),
+            })
+        elif kind == "状态" and event.get("unit") == current["actor"]:
+            name = event.get("name")
+            if isinstance(name, str) and name and name not in current["statuses"]:
+                current["statuses"].append(name)
+    return records
+
+
+def _actions_of(battle):
+    """真实战报入参 → actions 列表（支持 {"actions": [...]}、{"battle": {...}} 与裸列表）。"""
+    if isinstance(battle, list):
+        return battle
+    if not isinstance(battle, dict):
+        return []
+    if isinstance(battle.get("actions"), list):
+        return battle["actions"]
+    inner = battle.get("battle")
+    if isinstance(inner, dict) and isinstance(inner.get("actions"), list):
+        return inner["actions"]
+    return []
+
+
+def _log_of(battle):
+    """模拟战报入参 → 引擎日志（支持 {"log": [...]}、{"battles": [{"log": …}]} 与裸列表）。"""
+    if isinstance(battle, list):
+        return battle
+    if not isinstance(battle, dict):
+        return []
+    if isinstance(battle.get("log"), list):
+        return battle["log"]
+    battles = battle.get("battles")
+    if isinstance(battles, list) and battles and isinstance(battles[0], dict):
+        return battles[0].get("log") or []
+    return []
+
+
+def _sum_field(records, key):
+    """一组目标的某个数值字段求和；全都没有数值时 None。"""
+    values = [record.get(key) for record in records if _is_number(record.get(key))]
+    if not values:
+        return None
+    return float(sum(values))
+
+
+def _compare_skill_records(real, sim):
+    """两条出手记录 → 可比字段表（取不到写 None 并注明）。"""
+    real_targets = [target.get("uid") for target in (real or {}).get("targets") or []]
+    sim_targets = [target.get("uid") for target in (sim or {}).get("targets") or []]
+    real_targets = [uid for uid in real_targets if uid]
+    sim_targets = [uid for uid in sim_targets if uid]
+    return [
+        {"field": "行动者", "real": (real or {}).get("actor"), "sim": (sim or {}).get("actor")},
+        {"field": "技能号", "real": (real or {}).get("si"), "sim": (sim or {}).get("si")},
+        {"field": "出手前气势", "real": (real or {}).get("vigour"), "sim": (sim or {}).get("vigour")},
+        {"field": "目标", "real": real_targets or None, "sim": sim_targets or None,
+         "note": None if (real_targets and sim_targets) else "至少一侧没有目标记录"},
+        {"field": "总伤害", "real": _sum_field((real or {}).get("targets") or [], "damage"),
+         "sim": _sum_field((sim or {}).get("targets") or [], "damage")},
+        {"field": "灵盾伤害", "real": _sum_field((real or {}).get("targets") or [], "shield"),
+         "sim": _sum_field((sim or {}).get("targets") or [], "shield")},
+        {"field": "目标生命", "real": {target.get("uid"): target.get("hp")
+                                     for target in (real or {}).get("targets") or []
+                                     if target.get("uid")} or None,
+         "sim": {target.get("uid"): target.get("hp")
+                 for target in (sim or {}).get("targets") or [] if target.get("uid")} or None},
+        {"field": "目标气势", "real": {target.get("uid"): target.get("vigour")
+                                     for target in (real or {}).get("targets") or []
+                                     if target.get("uid") and _is_number(target.get("vigour"))} or None,
+         "sim": None, "note": "引擎伤害事件不带目标气势，模拟侧记为未取到"},
+        {"field": "状态", "real": (real or {}).get("statuses") or None,
+         "sim": (sim or {}).get("statuses") or None,
+         "note": "战报取 action.changes 的状态名、模拟取同 actor 的「状态」事件；口径不完全可比"},
+    ]
+
+
+def first_skill_divergence(real_battle, sim_battle):
+    """按 (actor, si) 逐行对齐，定位首个分叉点。
+
+    - 真实侧只用 kind == "skill" 的 action；模拟侧只用 type == "出手" 的事件；
+    - 两边都空 → {"found": False, "reason": "两端都没有 skill 事件"}；
+    - 长度不同、前缀相同 → 以多出来那一条为分叉，diverged_field = "length"；
+    - 返回体含 index（0 基）、actor、real/sim（含 si 与目标/伤害/灵盾/气势）、
+      diverged_field、fields（逐字段对照表）。
+    """
+    real = _report_skill_records(_actions_of(real_battle))
+    sim = _sim_skill_records(_log_of(sim_battle))
+    if not real and not sim:
+        return {"found": False, "index": None, "actor": None, "real": None, "sim": None,
+                "diverged_field": None, "fields": [], "reason": "两端都没有 skill 事件"}
+    for index in range(min(len(real), len(sim))):
+        left, right = real[index], sim[index]
+        if (left.get("actor"), left.get("si")) == (right.get("actor"), right.get("si")):
+            continue
+        field = "actor" if left.get("actor") != right.get("actor") else "si"
+        return {"found": True, "index": index, "actor": left.get("actor") or right.get("actor"),
+                "real": left, "sim": right, "diverged_field": field,
+                "fields": _compare_skill_records(left, right), "reason": None}
+    if len(real) != len(sim):
+        index = min(len(real), len(sim))
+        left = real[index] if index < len(real) else None
+        right = sim[index] if index < len(sim) else None
+        return {"found": True, "index": index,
+                "actor": (left or right or {}).get("actor"),
+                "real": left, "sim": right, "diverged_field": "length",
+                "fields": _compare_skill_records(left or {}, right or {}),
+                "reason": "真实侧 %d 条、模拟侧 %d 条，第 %d 条起只有一侧有记录"
+                          % (len(real), len(sim), index)}
+    return {"found": False, "index": None, "actor": None, "real": None, "sim": None,
+            "diverged_field": None, "fields": [],
+            "reason": "两端的 (actor, si) 序列完全一致（共 %d 条）" % len(real)}
+
+
+# ---------------------------------------------------------------- 插件索引与待验证清单
+def _plugin_status(plugin):
+    """插件状态（缺字段时 None）。"""
+    return plugin.get("status") if isinstance(plugin, dict) else None
+
+
+def _source_skill_id(plugin, key="skill_id"):
+    """插件 source 里的技能号（缺失时 None）。"""
+    source = (plugin or {}).get("source")
+    if isinstance(source, dict):
+        return _as_int(source.get(key))
+    return None
+
+
+def _spirit_races(plugin_id, plugin):
+    """精灵插件 → 它覆盖的种族号列表（id 里的 精灵:<race>:<名> 与 register[].races）。"""
+    races = []
+    if isinstance(plugin_id, str) and plugin_id.startswith("精灵:"):
+        parts = plugin_id.split(":")
+        if len(parts) >= 2:
+            race = _as_int(parts[1])
+            if race is not None:
+                races.append(race)
+    for item in (plugin or {}).get("register") or []:
+        if not isinstance(item, dict):
+            continue
+        for race in item.get("races") or []:
+            number = _as_int(race)
+            if number is not None and number not in races:
+                races.append(number)
+    return races
+
+
+def plugin_index(plugins):
+    """插件库 → {"spirits": {race: [entry]}, "heroes": {sid: entry}, "elements": {sid: entry}}。"""
+    spirits = {}
+    heroes = {}
+    elements = {}
+    for plugin_id, plugin in (plugins or {}).items():
+        if not isinstance(plugin, dict):
+            continue
+        pid = plugin.get("id") or plugin_id
+        entry = {"id": pid, "name": plugin.get("name") or pid, "status": _plugin_status(plugin)}
+        if isinstance(pid, str) and pid.startswith("精灵:"):
+            for race in _spirit_races(pid, plugin):
+                spirits.setdefault(race, []).append(entry)
+        elif isinstance(pid, str) and pid.startswith("英雄技:"):
+            skill_id = _as_int(pid.split(":", 1)[1]) or _source_skill_id(plugin)
+            if skill_id is not None:
+                heroes[skill_id] = entry
+        elif isinstance(pid, str) and pid.startswith("元素技:"):
+            skill_id = _as_int(pid.split(":", 1)[1]) or _source_skill_id(plugin)
+            if skill_id is not None:
+                elements[skill_id] = entry
+    return {"spirits": spirits, "heroes": heroes, "elements": elements}
+
+
+def _ids_in_value(value, low, high, keys=None):
+    """从一个值里取落在 [low, high] 的编号（支持 int / 字符串 / 列表 / 对象）。"""
+    found = []
+
+    def visit(item, depth):
+        if depth > 5 or item is None or isinstance(item, bool):
+            return
+        if _is_int(item):
+            if low <= item <= high:
+                found.append(item)
+            return
+        if isinstance(item, str):
+            for chunk in re.split(r"[^0-9]+", item):
+                if chunk:
+                    number = int(chunk)
+                    if low <= number <= high:
+                        found.append(number)
+            return
+        if isinstance(item, (list, tuple)):
+            for child in item:
+                visit(child, depth + 1)
+            return
+        if isinstance(item, dict):
+            allowed = keys or ("id", "skill_id", "sid", "s", "hero", "heroes", "element_skill",
+                               "element_skill_id", "hero_skill", "hero_skill_id", "tsd", "ts")
+            for key, child in item.items():
+                if str(key) in allowed:
+                    visit(child, depth + 1)
+
+    visit(value, 0)
+    return found
+
+
+def _race_id(value):
+    """单值 → 有效种族号；空、非数字与 <=0 的占位（0 / -1）一律 None。"""
+    race = _as_int(value)
+    return race if race is not None and race > 0 else None
+
+
+def _races_of_units(value):
+    """单位列表 / 单个单位 / 编号列表 → 种族号列表。
+
+    键优先级 `RACE_KEYS`：`race_id` / `raceId` / `race`（`attacker_lineup.units` 等内部形状）
+    与 **`r`**（`opponents.py` / `live.py` 产出的对手原始记录 `{id, r}` 与 `cf.ps[]`
+    `{p, r}` 形状）。空、非数字与 <=0 的占位（0 / -1）跳过，不当作种族号。
+    """
+    races = []
+    items = value if isinstance(value, (list, tuple)) else [value]
+    for unit in items:
+        race = None
+        if isinstance(unit, dict):
+            for key in RACE_KEYS:
+                if key in unit:
+                    race = _race_id(unit[key])
+                    if race is not None:
+                        break
+            if race is None and isinstance(unit.get("spec"), dict):
+                spec = unit["spec"]
+                race = _race_id(spec.get("race_id")) or _race_id(spec.get("r"))
+        else:
+            race = _race_id(unit)
+        if race is not None and race not in races:
+            races.append(race)
+    return races
+
+
+def _formation_payload(code):
+    """AQ…LEGEND 阵型代码 → 解码后的 dict；缺解码器、格式不对或解码失败返回 None。
+
+    只用于归因提取（我方出战的 `ps[].r` 与解码结果里可能带的英雄技/元能技），
+    不参与校验，也绝不因为解码失败把样本判成非法（`validate_sample` 另有口径）。
+    """
+    if not isinstance(code, str) or not code.strip():
+        return None
+    decode = _formation_decoder()
+    if decode is None:
+        return None
+    try:
+        payload = decode(code.strip())
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _skill_ids(value, low, high, keys=None):
+    """在任意结构里按编号段取技能号（薄封装，统一用 `_ids_in_value` 的既有口径）。"""
+    return _ids_in_value(value, low, high, keys=keys)
+
+
+def _dedupe(values):
+    """保序去重。"""
+    out = []
+    for value in values:
+        if value not in out:
+            out.append(value)
+    return out
+
+
+def _record_race_map(records):
+    """`defender.records` → `{实例id: 种族id}`（`{实例id: 记录}` 与列表两种形态都兼容）。
+
+    实例 id 取记录字典的键（真实抓包的 `records` 是 `{1504: {...}}`），单个记录里的
+    `id` 作兜底（列表形态）；种族 id 按 `RACE_KEYS` 取（真实记录用 `r`），`<=0` 的
+    占位与无法识别的值跳过。
+    """
+    mapping = {}
+    if isinstance(records, dict):
+        items = list(records.items())
+    elif isinstance(records, list):
+        items = [(None, record) for record in records]
+    else:
+        return mapping
+    for key, record in items:
+        if not isinstance(record, dict):
+            continue
+        instance = _as_int(key) if key is not None else None
+        if instance is None:
+            instance = _as_int(record.get("id"))
+        race = None
+        for name in RACE_KEYS:
+            if name in record:
+                race = _race_id(record[name])
+                if race is not None:
+                    break
+        if instance is None or race is None:
+            continue
+        mapping[instance] = race
+    return mapping
+
+
+def _races_of_formation(formation, records=None):
+    """阵型对象（对手 `cf` 或阵型代码解码结果）→ 种族号列表。
+
+    `ps` 有两种形态，语义不同，绝不能混：
+
+    1. **`list[dict]`**（`live.py` 的轻量阵型、`formation_code.decode()` 的结果，形如
+       `[{"p": 0, "r": 7433}]`）：元素里的 `"r"` 就是**种族号**，直接按 `RACE_KEYS` 取；
+    2. **字符串**（真实 `16_6_2` / `16_24_F` 报文里的 `cf.ps`，形如
+       `"1504#1801#0#0#0#0#0#0#0"`）：里面是**精灵实例 ID**，不是种族号。真实报文把
+       种族号放在 `records[实例id]["r"]` 里，所以这里必须经 `records` 建「实例 → 种族」
+       映射来解析；没有 `records` 时**返回空列表**（宁可少归因，也不能把实例 ID 当种族号
+       混进种族列表——四位数实例 ID 会命中无关精灵插件，造成假归因）。
+    """
+    if not isinstance(formation, dict):
+        return []
+    ps = formation.get("ps")
+    if isinstance(ps, str):
+        mapping = _record_race_map(records)
+        if not mapping:
+            return []
+        races = []
+        for part in ps.split("#"):
+            race = mapping.get(_as_int(part))
+            if race is not None and race not in races:
+                races.append(race)
+        return races
+    return _races_of_units(ps)
+
+
+def _defender_records(defender):
+    """`defender.records` → 列表（`{实例id: 记录}` 与列表两种形态都兼容）。"""
+    if not isinstance(defender, dict):
+        return []
+    records = defender.get("records")
+    if isinstance(records, dict):
+        records = list(records.values())
+    if not isinstance(records, list):
+        return []
+    return [record for record in records if isinstance(record, dict)]
+
+
+def battle_units(sample):
+    """样本 → 双方出战种族、英雄技/元能技候选、防御之力（只做归因，不参与校验）。
+
+    三类来源合并去重（缺哪类就跳过哪类，不报错）：
+
+    1. **我方**：`attacker_lineup`（units/races + hero/heroes/element_skill），以及只提供
+       必填 `attacker_formation_code` 时由 `formation_code.decode` 解出的 `ps[].r`
+       与解码结果里可能带的英雄技/元能技（`hs` / `tsd` 等，存在才取）；
+    2. **敌方**：`defender.units` / `races`、`defender.records`（`{实例id: {id, r}}` 或列表）、
+       `defender.cf.ps[]`（`{p, r}` 形态）以及守阵英雄技 `cf.hs`、元能技 `cf.tsd`；
+    3. **真实战报** `real_battle.fighters`（race_id + team_id）。
+
+    真实 PVP 样本（`opponents.py` / `live.py` 同构）里种族号全在 `"r"` 上、英雄技在
+    `cf.hs` 上，所以这两处必须读；`<=0` 的占位（0 / -1）不算种族。
+    """
+    sample = sample or {}
+    attacker = []
+    defender = []
+    lineup = sample.get("attacker_lineup")
+    if isinstance(lineup, dict):
+        attacker.extend(_races_of_units(lineup.get("units")))
+        attacker.extend(_races_of_units(lineup.get("races")))
+    formation = _formation_payload(sample.get("attacker_formation_code"))
+    attacker.extend(_races_of_formation(formation))
+    defender_data = sample.get("defender")
+    cf = defender_data.get("cf") if isinstance(defender_data, dict) else None
+    records = _defender_records(defender_data)
+    if isinstance(defender_data, dict):
+        defender.extend(_races_of_units(defender_data.get("units")))
+        defender.extend(_races_of_units(defender_data.get("races")))
+        defender.extend(_races_of_units(records))
+        # 字符串 cf.ps 里是实例 ID，必须经 records 的「实例 → 种族」映射解析
+        defender.extend(_races_of_formation(cf, records))
+    real = sample.get("real_battle")
+    if isinstance(real, dict):
+        for fighter in real.get("fighters") or []:
+            if not isinstance(fighter, dict):
+                continue
+            race = _race_id(fighter.get("race_id")) or _race_id(fighter.get("raceId"))
+            if race is None:
+                continue
+            team = _as_int(fighter.get("team_id"))
+            if team == 0:
+                if race not in attacker:
+                    attacker.append(race)
+            elif team == 1:
+                if race not in defender:
+                    defender.append(race)
+    hero_ids = []
+    element_ids = []
+    low, high = HERO_SKILL_RANGE
+    element_low, element_high = ELEMENT_SKILL_RANGE
+    if isinstance(lineup, dict):
+        hero_ids.extend(_skill_ids(lineup.get("hero"), low, high))
+        hero_ids.extend(_skill_ids(lineup.get("heroes"), low, high))
+        element_ids.extend(_skill_ids(lineup.get("element_skill"), element_low, element_high))
+        element_ids.extend(_skill_ids(lineup.get("self_element_skills"), element_low, element_high))
+    hero_ids.extend(_skill_ids(sample.get("hero_skill"), low, high))
+    element_ids.extend(_skill_ids(sample.get("element_skill"), element_low, element_high))
+    if isinstance(formation, dict):
+        # 阵型代码解码结果：顶层与逐格都可能带英雄技/元能技（存在才取，不臆造编号）
+        for key in HERO_SKILL_KEYS:
+            hero_ids.extend(_skill_ids(formation.get(key), low, high, keys=HERO_SKILL_KEYS))
+        for key in ELEMENT_SKILL_KEYS:
+            element_ids.extend(_skill_ids(formation.get(key), element_low, element_high,
+                                          keys=ELEMENT_SKILL_KEYS))
+        hero_ids.extend(_skill_ids(formation.get("ps"), low, high, keys=HERO_SKILL_KEYS))
+        element_ids.extend(_skill_ids(formation.get("ps"), element_low, element_high,
+                                      keys=ELEMENT_SKILL_KEYS))
+    if isinstance(defender_data, dict):
+        hero_ids.extend(_skill_ids(defender_data.get("hero_skill"), low, high))
+        element_ids.extend(_skill_ids(defender_data.get("element_skill"), element_low, element_high))
+    if isinstance(cf, dict):
+        # 真实排位/竞技场守阵消息：英雄技在 cf.hs，元能技（元素技）在 cf.tsd
+        for key in HERO_SKILL_KEYS:
+            hero_ids.extend(_skill_ids(cf.get(key), low, high, keys=HERO_SKILL_KEYS))
+        for key in ELEMENT_SKILL_KEYS:
+            element_ids.extend(_skill_ids(cf.get(key), element_low, element_high, keys=ELEMENT_SKILL_KEYS))
+        hero_ids.extend(_skill_ids(cf.get("ps"), low, high, keys=HERO_SKILL_KEYS))
+        element_ids.extend(_skill_ids(cf.get("ps"), element_low, element_high, keys=ELEMENT_SKILL_KEYS))
+    if records:
+        # 对手原始记录里也可能带英雄技/元能技（只认显式技能键，避免把实例 id 误当技能号）
+        hero_ids.extend(_skill_ids(records, low, high, keys=HERO_SKILL_KEYS))
+        element_ids.extend(_skill_ids(records, element_low, element_high, keys=ELEMENT_SKILL_KEYS))
+    defense_buff = None
+    if isinstance(defender_data, dict):
+        # 原始样本可能只写 bi（归一由 _normalize_defender_aliases 负责，这里兜底）
+        defense_buff = _as_int(defender_data.get("defense_buff"))
+        if defense_buff is None:
+            defense_buff = _as_int(defender_data.get("bi"))
+    if defense_buff is None and isinstance(sample, dict):
+        defense_buff = _as_int(sample.get("bi"))
+    return {"attacker": _dedupe(attacker), "defender": _dedupe(defender),
+            "hero_ids": _dedupe(hero_ids), "element_ids": _dedupe(element_ids),
+            "defense_buff": defense_buff}
+
+
+def _defense_buff_status(buff_id):
+    """防御之力的验证状态：本赛季已建模的三条按「实战验证」，其余按「待验证」。"""
+    try:
+        from .paiwei_buffs import DEFENSE_BUFF_HANDLERS
+    except Exception:
+        DEFENSE_BUFF_HANDLERS = {}
+    return "实战验证" if buff_id in DEFENSE_BUFF_HANDLERS else "待验证"
+
+
+def _defense_buff_name(buff_id):
+    """本赛季三条防御之力的名字；其他 id 标「未建模的防御之力」（编号由表格的 ID 列给出）。"""
+    names = {22: "战意强化", 24: "强敌限制", 25: "多职协同"}
+    return names.get(buff_id, "未建模的防御之力")
+
+
+def _pending_entries(sample, index):
+    """该样本里标为「待验证」的精灵插件 / 英雄技 / 元能技 + 防御之力 → 条目列表。"""
+    units = battle_units(sample)
+    entries = []
+    for race in units["attacker"] + units["defender"]:
+        for plugin in (index.get("spirits") or {}).get(race, []):
+            entries.append({"kind": "精灵插件", "id": plugin["id"], "name": plugin["name"],
+                            "status": plugin["status"], "key": "%s|%d" % (plugin["id"], race)})
+    for skill_id in units["hero_ids"]:
+        plugin = (index.get("heroes") or {}).get(skill_id)
+        if plugin is not None:
+            entries.append({"kind": "英雄技", "id": plugin["id"], "name": plugin["name"],
+                            "status": plugin["status"], "key": plugin["id"]})
+    for skill_id in units["element_ids"]:
+        plugin = (index.get("elements") or {}).get(skill_id)
+        if plugin is not None:
+            entries.append({"kind": "元能技", "id": plugin["id"], "name": plugin["name"],
+                            "status": plugin["status"], "key": plugin["id"]})
+    buff = units["defense_buff"]
+    if buff is not None:
+        entries.append({"kind": "防御之力", "id": buff, "name": _defense_buff_name(buff),
+                        "status": _defense_buff_status(buff), "key": "防御之力|%d" % buff})
+    # 同一场里同一精灵可能同时出现在我方与敌方（镜像内战）：按 key 去重，
+    # 让「频次」= 出现该条目的错判场数，而不是同一场的重复条数。
+    unique, seen = [], set()
+    for entry in entries:
+        if entry["key"] in seen:
+            continue
+        seen.add(entry["key"])
+        unique.append(entry)
+    return [entry for entry in unique if entry.get("status") in PENDING_STATUSES]
+
+
+def _aggregate_pending(cases):
+    """把逐场的待验证条目按 (kind, id) 聚合、按频次降序。"""
+    counts = {}
+    for case in cases:
+        for entry in case.get("pending") or []:
+            key = (entry["kind"], str(entry["id"]))
+            bucket = counts.get(key)
+            if bucket is None:
+                bucket = {"kind": entry["kind"], "id": entry["id"], "name": entry["name"],
+                          "status": entry["status"], "count": 0, "samples": []}
+                counts[key] = bucket
+            bucket["count"] += 1
+            if case["sample_id"] not in bucket["samples"]:
+                bucket["samples"].append(case["sample_id"])
+    items = list(counts.values())
+    items.sort(key=lambda item: (-item["count"], item["kind"], str(item["id"])))
+    return items
+
+
+def _status_counts(plugins):
+    """插件库的状态分布（只读统计，用于证明诊断没有改动状态）。"""
+    counts = {}
+    for plugin in (plugins or {}).values():
+        status = _plugin_status(plugin)
+        if isinstance(status, str):
+            counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def load_plugins(path=None):
+    """只读加载插件目录 → (plugins, warnings)；目录缺失/加载失败都降级为空表。"""
+    warnings = []
+    if path is None:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plugins")
+    if not os.path.isdir(str(path)):
+        return {}, ["插件目录不存在，待验证清单只按样本内容给出：%s" % path]
+    try:
+        from .plugins import load_dir
+        return load_dir(str(path)), warnings
+    except Exception as e:
+        warnings.append("插件库加载失败（%s），待验证清单降级：%s" % (path, e))
+        return {}, warnings
+
+
+# ---------------------------------------------------------------- 错判归因
+def _try_probability(value):
+    """容错取概率（失败返回 (None, None)）。"""
+    try:
+        prob, _extra = _probability_of(value)
+        return prob, None
+    except ValueError:
+        return None, None
+
+
+def _resolve_real_battle(sample, notes):
+    """样本的真实战报：内嵌 real_battle 优先，其次读 real_battle_path。"""
+    real = sample.get("real_battle")
+    if isinstance(real, dict) and _actions_of(real):
+        return real
+    path = sample.get("real_battle_path")
+    if path:
+        try:
+            with open(str(path), encoding="utf-8-sig") as stream:
+                data = json.load(stream)
+        except (OSError, ValueError) as e:
+            notes.append("real_battle_path 读取失败：%s" % e)
+            return None
+        if isinstance(data, dict) and _actions_of(data):
+            return data
+        notes.append("real_battle_path 读到的文件里没有 actions 列表")
+        return None
+    if real is not None:
+        notes.append("real_battle 没有 actions 列表")
+    return None
+
+
+def _resolve_sim_battle(sample):
+    """样本的模拟战报：sim_prediction.sim_battle（log 或 battles）。"""
+    prediction = sample.get("sim_prediction")
+    if not isinstance(prediction, dict):
+        return None
+    sim = prediction.get("sim_battle")
+    if isinstance(sim, dict) and _log_of(sim):
+        return sim
+    if isinstance(sim, list) and sim:
+        return sim
+    return None
+
+
+def _sample_diff(sample, real_battle, sim_battle):
+    """降级摘要：样本级差异（没有战报事件流时用）。"""
+    real = sample.get("real_battle")
+    prediction = sample.get("sim_prediction") or {}
+    notes = []
+    if real_battle is None:
+        notes.append("没有可用的真实战报事件流（real_battle / real_battle_path）")
+    if sim_battle is None:
+        notes.append("没有可用的模拟战报事件流（sim_prediction.sim_battle）")
+    return {
+        "has_real_battle": real_battle is not None,
+        "has_sim_battle": sim_battle is not None,
+        "real_actions": len(_actions_of(real)) if isinstance(real, dict) else 0,
+        "sim_events": len(_log_of(sim_battle)) if sim_battle is not None else 0,
+        "predicted_win_prob": prediction.get("predicted_win_prob") if isinstance(prediction, dict) else None,
+        "wins": prediction.get("wins") if isinstance(prediction, dict) else None,
+        "total": prediction.get("total") if isinstance(prediction, dict) else None,
+        "notes": notes,
+    }
+
+
+def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=None, plugin_dir=None):
+    """错判场自动归因 + 「以战养战」待验证清单。
+
+    - predicted_winner 与 accuracy 同一套规则（平局 = None，按「未判对」计入错判场，
+      但在 case 里标 tie=True 并注明没有方向性分叉）；
+    - 有真实战报与模拟日志时按 (actor, si) 对齐，定位首个分叉点；
+    - 只有静态样本时降级输出样本级差异摘要（degraded = "no_battle_log"）；
+    - 传 plugins（dict）或 plugin_dir（路径，默认仓库 plugins/）时，只读提取双方出战精灵、
+      英雄技（30xxxx）、元能技（50xxxx）与防御之力 bi 里「待验证」的条目，按在错判场中
+      出现的频次降序汇总。不修改任何插件 status。
+    """
+    samples = list(samples or [])
+    if predictions is None:
+        predictions = {}
+    if isinstance(plugins, (str, os.PathLike)):
+        plugin_dir, plugins = str(plugins), None
+    warnings = []
+    if plugins is None:
+        plugins, plugin_warnings = load_plugins(plugin_dir)
+        warnings.extend(plugin_warnings)
+    index = plugin_index(plugins)
+    status_before = _status_counts(plugins)
+    cases = []
+    tie_cases = 0
+    for position, sample in enumerate(samples):
+        if not isinstance(sample, dict):
+            continue
+        sample_id = sample.get("sample_id") or "样本%d" % (position + 1)
+        try:
+            actual = normalize_winner(sample.get("actual_winner"))
+        except ValueError as e:
+            warnings.append("%s：actual_winner 不合法，已跳过（%s）" % (sample_id, e))
+            continue
+        prob = None
+        origin = None
+        if isinstance(predictions, dict) and sample_id in predictions:
+            prob, _origin = _try_probability(predictions[sample_id])
+            origin = "predictions"
+        elif predictor is not None:
+            try:
+                prob, _extra = _probability_of(predictor(sample))
+                origin = "predictor"
+            except Exception as e:
+                warnings.append("%s：predictor 失败（%s：%s）" % (sample_id, type(e).__name__, e))
+                continue
+        if prob is None:
+            prob, _extra = _sample_prediction(sample)
+            origin = "sample"
+        if prob is None:
+            continue
+        try:
+            predicted = predicted_winner(prob)
+        except ValueError as e:
+            warnings.append("%s：预测概率不合法，已跳过（%s）" % (sample_id, e))
+            continue
+        if predicted == actual:
+            continue
+        if predicted is None:
+            tie_cases += 1
+        case = {"sample_id": sample_id, "scene": sample.get("scene"), "actual_winner": actual,
+                "actual_text": WINNER_TEXT.get(actual), "predicted_winner": predicted,
+                "predicted_text": (WINNER_TEXT.get(predicted) if predicted is not None else "平局（未判对）"),
+                "predicted_win_prob": prob, "prediction_origin": origin,
+                "tie": predicted is None, "notes": []}
+        real_battle = _resolve_real_battle(sample, case["notes"])
+        sim_battle = _resolve_sim_battle(sample)
+        if real_battle is None or sim_battle is None:
+            case["divergence"] = None
+            case["degraded"] = "no_battle_log"
+            case["sample_diff"] = _sample_diff(sample, real_battle, sim_battle)
+        else:
+            case["divergence"] = first_skill_divergence(real_battle, sim_battle)
+            case["degraded"] = None
+            case["sample_diff"] = None
+        case["pending"] = _pending_entries(sample, index)
+        case["units"] = battle_units(sample)
+        if case["tie"]:
+            case["notes"].append("预测概率正好 0.5（平局口径：未判对），没有方向性分叉可比")
+        cases.append(case)
+    status_after = _status_counts(plugins)
+    if status_before != status_after:            # 防御性断言：诊断绝不改插件状态
+        warnings.append("插件状态在诊断期间发生变化（本不该发生）：%r → %r" % (status_before, status_after))
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": _now_iso(),
+        "total_samples": len(samples),
+        "mispredicted": len(cases),
+        "tie_cases": tie_cases,
+        "cases": cases,
+        "pending_ranking": _aggregate_pending(cases),
+        "plugin_status": {"before": status_before, "after": status_after,
+                          "readonly": status_before == status_after},
+        "plugins_loaded": len(plugins or {}),
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------- 报告
+def build_report(evaluation=None, diagnosis=None):
+    """把评估与归因结果拼成一份完整报告（JSON 与 Markdown 共用）。"""
+    evaluation = evaluation or {}
+    diagnosis = diagnosis or {"cases": [], "pending_ranking": [], "warnings": []}
+    gate = {"status": evaluation.get("gate_status"),
+            "passed": evaluation.get("gate_passed"),
+            "wilson_reference_only": evaluation.get("wilson_reference_only"),
+            "min_samples": evaluation.get("min_samples"),
+            "min_accuracy": evaluation.get("min_accuracy"),
+            "caveat": evaluation.get("caveat")}
+    warnings = list(evaluation.get("warnings") or []) + list(diagnosis.get("warnings") or [])
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": _now_iso(),
+        "gate": gate,
+        "caveat": evaluation.get("caveat"),
+        "evaluation": {key: value for key, value in evaluation.items() if key != "rows"},
+        "mispredictions": {"total_samples": diagnosis.get("total_samples"),
+                           "mispredicted": diagnosis.get("mispredicted"),
+                           "tie_cases": diagnosis.get("tie_cases"),
+                           "cases": diagnosis.get("cases") or [],
+                           "pending_ranking": diagnosis.get("pending_ranking") or [],
+                           "plugin_status": diagnosis.get("plugin_status"),
+                           "plugins_loaded": diagnosis.get("plugins_loaded")},
+        "pending_ranking": diagnosis.get("pending_ranking") or [],
+        "warnings": warnings,
+        "limits": ["模拟参考，不承诺真实胜率：指标基于模拟预测与真实战报的对照",
+                   "样本不足或无真实战报时只能作方向性参考",
+                   "错判归因的分叉点只定位到「首个 (actor, si) 不同的一手」，不自动判定根因",
+                   "待验证清单只统计标为待验证的插件与防御之力，未注册技能号不进入榜单"],
+    }
+
+
+def render_report_json(report, indent=2):
+    """报告 → JSON 文本（ensure_ascii=False，便于直接落盘与人工查看）。"""
+    return json.dumps(report, ensure_ascii=False, indent=indent, sort_keys=False, default=str)
+
+
+def _fmt_number(value, digits=4):
+    """数值格式化：None → —；浮点按位数；整数原样。"""
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, float):
+        if value == int(value) and abs(value) < 1e15:
+            return str(int(value))
+        return ("%." + str(digits) + "f") % value
+    return str(value)
+
+
+def _fmt_rate(value):
+    """比率 → 百分数文本；None → —。"""
+    if value is None:
+        return "—"
+    return "%.2f%%" % (float(value) * 100)
+
+
+def _cell(value):
+    """Markdown 表格单元格：列表用「、」连接、字典用 k=v、转义竖线、None 换成 —。"""
+    if value is None:
+        text = "—"
+    elif isinstance(value, (list, tuple)):
+        text = "、".join(_cell_text(item) for item in value) if value else "—"
+    elif isinstance(value, dict):
+        text = "；".join("%s=%s" % (key, _cell_text(item)) for key, item in value.items()) if value else "—"
+    else:
+        text = _cell_text(value)
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _cell_text(value):
+    """单元格里的单个值：浮点按整数优先显示。"""
+    if isinstance(value, float):
+        return _fmt_number(value)
+    if isinstance(value, dict):
+        return "；".join("%s=%s" % (key, _cell_text(item)) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return "、".join(_cell_text(item) for item in value)
+    return str(value)
+
+
+def _table(headers, rows):
+    """Markdown 表格。"""
+    lines = ["| " + " | ".join(headers) + " |",
+             "| " + " | ".join("---" for _ in headers) + " |"]
+    for row in rows:
+        lines.append("| " + " | ".join(_cell(item) for item in row) + " |")
+    return "\n".join(lines)
+
+
+def _scene_rows(evaluation):
+    """分场景表行。"""
+    rows = []
+    for scene in SCENES:
+        block = (evaluation.get("by_scene") or {}).get(scene) or {}
+        rows.append([SCENE_NAMES.get(scene, scene), block.get("evaluated", 0), block.get("correct", 0),
+                     block.get("ties", 0), _fmt_rate(block.get("accuracy")),
+                     _fmt_number(block.get("brier"))])
+    return rows
+
+
+def _case_rows(diagnosis):
+    """错判场逐场分叉表的行。"""
+    rows = []
+    for case in diagnosis.get("cases") or []:
+        divergence = case.get("divergence") or {}
+        if not divergence.get("found"):
+            fork = "无分叉"
+        else:
+            real = divergence.get("real") or {}
+            sim = divergence.get("sim") or {}
+            if divergence.get("diverged_field") == "actor":
+                fork = "第 %s 条：行动者 %s → %s（真实技能 #%s）" % (
+                    divergence.get("index"), real.get("actor"), sim.get("actor"),
+                    real.get("si") if real.get("si") is not None else "—")
+            else:
+                fork = "第 %s 条：真实 #%s → 模拟 #%s（行动者 %s）" % (
+                    divergence.get("index"),
+                    real.get("si") if real.get("si") is not None else "—",
+                    sim.get("si") if sim.get("si") is not None else "—",
+                    divergence.get("actor"))
+        rows.append([case.get("sample_id"), SCENE_NAMES.get(case.get("scene"), case.get("scene") or "—"),
+                     case.get("actual_text") or case.get("actual_winner"),
+                     case.get("predicted_text") or _fmt_number(case.get("predicted_winner")),
+                     _fmt_number(case.get("predicted_win_prob")),
+                     fork,
+                     "无战报（降级）" if case.get("degraded") == "no_battle_log" else "有战报"])
+    return rows
+
+
+def render_report_markdown(report):
+    """报告 → 中文 Markdown（含口径门禁横幅、分场景表、错判场分叉表、待验证榜单）。"""
+    report = report or {}
+    gate = report.get("gate") or {}
+    evaluation = report.get("evaluation") or {}
+    diagnosis = report.get("mispredictions") or {}
+    lines = []
+    lines.append("# 真实 PVP 校准报告")
+    lines.append("")
+    lines.append("生成时间：%s　　样本库版本：schema %s" % (report.get("generated_at") or "—",
+                                                       report.get("schema_version")))
+    lines.append("")
+    lines.append("## 口径门禁")
+    lines.append("")
+    if gate.get("passed"):
+        lines.append("> ✅ **口径门禁：已通过 —— %s**" % (gate.get("status") or "calibrated"))
+        lines.append("> %s" % (gate.get("caveat") or "已通过当前校准门禁"))
+    else:
+        lines.append("> ⚠️ **口径门禁：未通过 —— %s**" % (gate.get("status") or "insufficient_samples"))
+        lines.append("> %s" % (gate.get("caveat") or "模拟参考，不承诺真实胜率"))
+    lines.append("> 门槛：已评估 ≥ %s 场且判对率 ≥ %s" % (
+        _fmt_number(gate.get("min_samples")),
+        _fmt_rate(gate.get("min_accuracy"))))
+    lines.append("> Wilson 区间参考性：%s" % ("只作参考" if gate.get("wilson_reference_only") else "可作参考"))
+    lines.append("")
+    lines.append("## 总览")
+    lines.append("")
+    lines.append(_table(
+        ["指标", "数值"],
+        [["样本总数", evaluation.get("total_samples")],
+         ["已评估", evaluation.get("evaluated")],
+         ["判对", evaluation.get("correct")],
+         ["判错", evaluation.get("wrong")],
+         ["平局（未判对）", evaluation.get("ties")],
+         ["判对率", _fmt_rate(evaluation.get("accuracy"))],
+         ["Brier 分数", _fmt_number(evaluation.get("brier_score"))],
+         ["Wilson 95% 区间", "%s ~ %s" % (_fmt_rate(evaluation.get("wilson_low")),
+                                          _fmt_rate(evaluation.get("wilson_high")))],
+         ["Top-3 命中率", "%s（%s / %s）" % (_fmt_rate(evaluation.get("top3_hit_rate")),
+                                            _fmt_number(evaluation.get("top3_hits")),
+                                            _fmt_number(evaluation.get("top3_evaluated")))]]))
+    lines.append("")
+    lines.append("## 分场景")
+    lines.append("")
+    lines.append(_table(["场景", "已评估", "判对", "平局", "判对率", "Brier"], _scene_rows(evaluation)))
+    lines.append("")
+    lines.append("## 错判场归因")
+    lines.append("")
+    cases = diagnosis.get("cases") or []
+    if not cases:
+        lines.append("无错判场（或没有可评估的预测值）。")
+    else:
+        lines.append("共 %d 场错判（其中平局 %s 场）。" % (len(cases), _fmt_number(diagnosis.get("tie_cases"))))
+        lines.append("")
+        lines.append(_table(["样本", "场景", "实战", "预测", "概率", "首个分叉（下标：真实 → 模拟）", "战报"],
+                            _case_rows(diagnosis)))
+        lines.append("")
+        lines.append("### 逐场分叉字段")
+        lines.append("")
+        for case in cases[:20]:
+            divergence = case.get("divergence") or {}
+            lines.append("**%s**（实战 %s / 预测 %s）" % (
+                case.get("sample_id"), case.get("actual_text") or case.get("actual_winner"),
+                case.get("predicted_text") or case.get("predicted_winner")))
+            if divergence.get("found"):
+                lines.append("")
+                lines.append("首个分叉：第 %s 条，行动者 %s，%s。" % (
+                    divergence.get("index"), divergence.get("actor"),
+                    "技能号不同" if divergence.get("diverged_field") == "si"
+                    else ("行动者不同" if divergence.get("diverged_field") == "actor" else "两侧条数不同")))
+                lines.append("")
+                rows = []
+                for field in divergence.get("fields") or []:
+                    real = field.get("real")
+                    sim = field.get("sim")
+                    rows.append([field.get("field"),
+                                 real if isinstance(real, (list, dict)) else _fmt_number(real),
+                                 sim if isinstance(sim, (list, dict)) else _fmt_number(sim),
+                                 field.get("note") or ""])
+                lines.append(_table(["字段", "真实战报", "模拟", "备注"], rows))
+            else:
+                lines.append("")
+                lines.append("未定位到分叉：%s（降级：%s）。" % (
+                    divergence.get("reason") or "无战报事件流",
+                    case.get("degraded") or "—"))
+                for note in (case.get("sample_diff") or {}).get("notes") or []:
+                    lines.append("- %s" % note)
+            lines.append("")
+    lines.append("## 待验证条目排行")
+    lines.append("")
+    ranking = report.get("pending_ranking") or diagnosis.get("pending_ranking") or []
+    if not ranking:
+        lines.append("没有待验证条目（插件库缺失或错判场里没有待验证项）。")
+    else:
+        lines.append("按在错判场中出现的频次降序：")
+        lines.append("")
+        lines.append(_table(["类型", "编号/ID", "名称", "状态", "出现次数", "涉及样本"],
+                            [[item.get("kind"), item.get("id"), item.get("name"), item.get("status"),
+                              item.get("count"), "、".join(item.get("samples") or [])] for item in ranking]))
+    lines.append("")
+    warnings = report.get("warnings") or []
+    if warnings:
+        lines.append("## 警告")
+        lines.append("")
+        for warning in warnings:
+            lines.append("- %s" % warning)
+        lines.append("")
+    lines.append("## 已知限制")
+    lines.append("")
+    for limit in report.get("limits") or []:
+        lines.append("- %s" % limit)
+    lines.append("")
+    return "\n".join(lines)

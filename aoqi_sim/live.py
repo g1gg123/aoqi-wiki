@@ -49,6 +49,20 @@ WATCH_COMMANDS = ("16_24_A", "16_24_E", "16_24_F", "16_24_L", "16_24_O",
                   "16_6_0", "16_6_2", "16_6_5", "16_6_6", "16_6_7", "16_6_10", "16_6_11")
 # 命令前缀 → 玩法；不在表里的算 other（仍然可能是对手阵容，按结构抽）
 COMMAND_MODES = (("16_24", "arena"), ("16_6", "paiwei"))
+# 命令实证状态（证据见 docs/research/2026-11-09-实时对手-消息口径.md §2.1 与 2026-11-21
+# 抓包复核）：True = capture/ 里有真实下行样本（16_24_A 9 / 16_24_F 120 / 16_24_L 2 /
+# 16_24_O 6 / 16_6_0 1 / 16_6_2 100 / 16_6_10 25）；False = 0 条样本。
+# 16_6_11 的 p.rival 形状目前只有客户端常量/结构推断，必须标「待实机抓包复验」。
+VERIFIED_COMMANDS = frozenset(("16_24_A", "16_24_F", "16_24_L", "16_24_O",
+                               "16_6_0", "16_6_2", "16_6_10"))
+COMMAND_KINDS = {"16_24_A": "arena_info", "16_24_E": "arena_challenge",
+                 "16_24_F": "arena_defend", "16_24_L": "arena_top5",
+                 "16_24_O": "arena_rank", "16_6_0": "paiwei_self",
+                 "16_6_2": "paiwei_defend", "16_6_5": "paiwei_match",
+                 "16_6_6": "paiwei_match", "16_6_7": "paiwei_match",
+                 "16_6_10": "paiwei_rank", "16_6_11": "paiwei_match_rival"}
+MATCH_RIVAL_NOTE = ("16_6_11 匹配成功消息的 p.rival 形状来自客户端常量/结构推断，"
+                    "待实机抓包复验")
 MODES = ("arena", "paiwei", "other")
 STATE_PHASES = ("stopped", "starting", "watching", "error", "unsupported")
 STAT_KEYS = ("scans", "frames", "regions", "bytes", "denied")
@@ -84,6 +98,55 @@ def _as_int(value):
     return None
 
 
+def _as_number(value):
+    """尽量转数值（极限战斗力 `xzdl`）：缺失/非法返回 None；bool 不当数字。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return _finite_number(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            try:
+                return _finite_number(float(text))
+            except ValueError:
+                return None
+    return None
+
+
+def _finite_number(value):
+    """NaN/inf → None；整数值的 float 转 int，其余原样。"""
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _power_max_by_race(records):
+    """`cl[]` 原始记录里的 `xzdl` → `{raceId: 极限战斗力}`（与 opponents 同一口径）。
+
+    raceId 取记录的 `r`（种族 id），不是 `id`（实例 id）；缺失/null/非数字的记录跳过。
+    这是并行字段，`pets` / `records` 的原有形状完全不变。
+    """
+    out = {}
+    if not isinstance(records, list):
+        return out
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        race = _as_int(record.get("r"))
+        power = _as_number(record.get("xzdl"))
+        if race is None or power is None:
+            continue
+        out[race] = power
+    return out
+
+
 def canonical_json(value):
     """解码后结构的规范化 JSON：同一份响应不管内存里有多少副本都是同一串。"""
     return json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
@@ -102,6 +165,29 @@ def mode_of(cmd):
         if text.startswith(prefix):
             return mode
     return "other"
+
+
+def protocol_meta(cmd):
+    """命令 → 诚实元信息 `{"message_kind", "protocol_verified", "protocol_note"}`。
+
+    与 `aoqi_sim/opponents.protocol_meta` 同一口径：只有 capture/ 里真有下行样本的
+    命令才给 True（16_24_F / 16_6_2 等）；16_6_11 与 0 样本命令给 False，note 明确写
+    「待实机抓包复验」。未知命令（含没有 _cmd 的调用）同样不能声称已实证。
+    """
+    kind = COMMAND_KINDS.get(cmd, "unknown_command")
+    verified = cmd in VERIFIED_COMMANDS
+    if verified:
+        note = ("已实证：capture/ 的 9 份 pcapng 里有该命令的真实下行样本"
+                "（16_24_A 9、16_24_F 120、16_24_L 2、16_24_O 6、16_6_0 1、"
+                "16_6_2 100、16_6_10 25 条；"
+                "见 docs/research/2026-11-09-实时对手-消息口径.md §2.1）")
+    elif cmd == "16_6_11":
+        note = MATCH_RIVAL_NOTE
+    elif isinstance(cmd, str) and cmd:
+        note = "命令 %s 在 capture/ 里没有真实下行样本，结构未实证，待实机抓包复验" % cmd
+    else:
+        note = "没有 _cmd 或命令不在已知表里：无法判断消息来源，待实机抓包复验"
+    return {"message_kind": kind, "protocol_verified": verified, "protocol_note": note}
 
 
 def _is_opponent_payload(node):
@@ -141,9 +227,12 @@ def opponent_payloads(node, depth=0, found=None):
 def item_from_message(payload, message=None, cmd=None):
     """含 `cf`/`cl` 的字典 → `arena` 守阵条目形状。
 
-    返回 `{"uid","name","formation"(cf),"pets"(cl),"speed","cmd"}`；消息**顶层**有 `bi`
-    （排位赛的防御之力）时多一个 `buff_id`（值可为 None）。`message` 是整个解码消息，
-    用来兜底 `_cmd`/`speed`/`bi`；`payload` 已经是整条消息时也可以只传它。
+    返回 `{"uid","name","formation"(cf),"pets"(cl),"speed","cmd","power_max",
+    "power_max_by_race"}`；消息**顶层**有 `bi`（排位赛的防御之力）时多一个 `buff_id`
+    （值可为 None）。`power_max` 是阵型级 `cf.xzdl`（极限战斗力），`power_max_by_race`
+    是精灵级 `cl[].xzdl`（键是记录的 `r`，不是实例 `id`）；两者缺失/非法都回 None / {}，
+    不改变 `formation` / `pets` 的既有形状。`message` 是整个解码消息，用来兜底
+    `_cmd`/`speed`/`bi`；`payload` 已经是整条消息时也可以只传它。
     """
     if not isinstance(payload, dict):
         raise ValueError("对手阵容结构应为对象")
@@ -163,10 +252,13 @@ def item_from_message(payload, message=None, cmd=None):
     command = cmd if isinstance(cmd, str) and cmd else source.get("_cmd")
     if not isinstance(command, str):
         command = None
-    item = {"uid": uid, "name": name,
-            "formation": payload.get("cf") if isinstance(payload.get("cf"), dict) else {},
-            "pets": [record for record in (payload.get("cl") or []) if isinstance(record, dict)],
-            "speed": speed, "cmd": command}
+    formation = payload.get("cf") if isinstance(payload.get("cf"), dict) else {}
+    records = payload.get("cl")
+    pets = [record for record in records if isinstance(record, dict)] if isinstance(records, list) else []
+    item = {"uid": uid, "name": name, "formation": formation, "pets": pets,
+            "speed": speed, "cmd": command,
+            "power_max": _as_number(formation.get("xzdl")),
+            "power_max_by_race": _power_max_by_race(pets)}
     if "bi" in source:
         item["buff_id"] = _as_int(source.get("bi"))
     return item
@@ -224,6 +316,10 @@ def build_snapshot(payload, message=None, cmd=None, found_at=None):
     power = _as_int((item.get("formation") or {}).get("zdl"))
     if power is None:
         power = _as_int(item.get("power"))
+    power_max = _as_number((item.get("formation") or {}).get("xzdl"))
+    if power_max is None:
+        power_max = _as_number(item.get("power_max"))
+    meta = protocol_meta(item.get("cmd"))
     return {"key": snapshot_key(payload),
             "cmd": item.get("cmd"),
             "mode": mode_of(item.get("cmd")),
@@ -231,6 +327,11 @@ def build_snapshot(payload, message=None, cmd=None, found_at=None):
             "name": item.get("name") or "",
             "found_at": found_at,
             "power": power,
+            "power_max": power_max,
+            "pet_power_max": dict(item.get("power_max_by_race") or {}),
+            "message_kind": meta["message_kind"],
+            "protocol_verified": meta["protocol_verified"],
+            "protocol_note": meta["protocol_note"],
             "item": item,
             "message": message if isinstance(message, dict) else {},
             "formation": light,
@@ -241,19 +342,37 @@ def build_snapshot(payload, message=None, cmd=None, found_at=None):
 
 
 def public_snapshot(raw):
-    """内部快照 → `GET /api/live/state` 里的轻量一项（不带 `pets` 表与原始消息）。"""
+    """内部快照 → `GET /api/live/state` 里的轻量一项（不带 `pets` 表与原始消息）。
+
+    **未实证命令**（16_6_11 等 0 样本命令，见 `protocol_meta`）额外追加
+    `message_kind` / `protocol_verified` / `protocol_note` 与极限战斗力
+    `power_max` / `pet_power_max`，让页面能诚实显示「待实机抓包复验」；
+    **已实证命令**（16_24_F / 16_6_2 等）保持原有键集合不变——
+    `/api/live/state` 的 JSON 形状被现有测试锁定（tests/sim/test_live.py:1181），
+    不能因为加元信息改变它（实证状态在 build_snapshot 与 /api/live/detail 里仍可读到）。
+    """
     raw = raw or {}
-    return {"key": raw.get("key"),
-            "cmd": raw.get("cmd"),
-            "mode": raw.get("mode"),
-            "uid": raw.get("uid"),
-            "name": raw.get("name") or "",
-            "found_at": raw.get("found_at"),
-            "power": raw.get("power"),
-            "formation": copy.deepcopy(raw.get("formation") or {"ps": [], "sc": {}}),
-            "names": dict(raw.get("names") or {}),
-            "code": raw.get("code"),
-            "base_applied": bool(raw.get("base_applied"))}
+    meta = protocol_meta(raw.get("cmd"))
+    snapshot = {"key": raw.get("key"),
+                "cmd": raw.get("cmd"),
+                "mode": raw.get("mode"),
+                "uid": raw.get("uid"),
+                "name": raw.get("name") or "",
+                "found_at": raw.get("found_at"),
+                "power": raw.get("power"),
+                "formation": copy.deepcopy(raw.get("formation") or {"ps": [], "sc": {}}),
+                "names": dict(raw.get("names") or {}),
+                "code": raw.get("code"),
+                "base_applied": bool(raw.get("base_applied"))}
+    if not meta["protocol_verified"]:
+        protocol_verified = raw.get("protocol_verified")
+        snapshot["power_max"] = raw.get("power_max")
+        snapshot["pet_power_max"] = dict(raw.get("pet_power_max") or {})
+        snapshot["message_kind"] = raw.get("message_kind") or meta["message_kind"]
+        snapshot["protocol_verified"] = (False if protocol_verified is None
+                                         else protocol_verified)
+        snapshot["protocol_note"] = raw.get("protocol_note") or meta["protocol_note"]
+    return snapshot
 
 
 def _ps_count(value):

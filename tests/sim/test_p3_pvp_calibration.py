@@ -1,0 +1,1078 @@
+# -*- coding: utf-8 -*-
+"""真实 PVP 配对校准集（aoqi_sim/pvp_calibration.py 与 tools/pvp_calibration.py）的测试。
+
+全部使用 tmp_path / tempfile 临时目录，绝不写仓库的 data/pvp_calibration。
+不跑引擎（实时引擎路径只在 CLI 里以「资源不可用 → 降级」的方式冒烟）。
+"""
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from aoqi_client.formation_code import encode
+from aoqi_sim import pvp_calibration as calib
+from aoqi_sim.opponents import opponent_from_message
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CLI = os.path.join(ROOT, "tools", "pvp_calibration.py")
+DATA_DIR = os.path.join(ROOT, "data", "pvp_calibration")
+# 测试开始时该目录本来就不存在的话，测试结束后也不许被创建（规格「不污染」）
+DATA_EXISTED = os.path.exists(DATA_DIR)
+
+CODE = encode({"ps": [{"p": 0, "r": 6471}, {"p": 1, "r": 6491}], "sc": 0})
+
+
+def _sample(**overrides):
+    """一条最小合法样本（可覆盖任意字段）。"""
+    sample = {"scene": "arena", "actual_winner": 0, "attacker_formation_code": CODE,
+              "defender": {"name": "对手", "defense_buff": 25}}
+    sample.update(overrides)
+    return sample
+
+
+def _pred(prob, actual, **overrides):
+    """带 sim_prediction 的样本。"""
+    return _sample(actual_winner=actual, sim_prediction={"predicted_win_prob": prob}, **overrides)
+
+
+def _topk(rank, prob, winner=None, code=CODE):
+    """recommended_top_k 的一条。"""
+    item = {"rank": rank, "formation_code": code, "predicted_win_prob": prob}
+    if winner is not None:
+        item["actual_winner"] = winner
+    return item
+
+
+def _fields(errors):
+    return [item["field"] for item in errors]
+
+
+def _real_battle():
+    """两手的真实战报（action 形状与 battle_report 一致）。"""
+    return {"actions": [
+        {"kind": "skill", "reported_round_number": 1, "skill_id": 101,
+         "source": {"team_id": 0, "fighter_id": 1, "reported_vigour": 100},
+         "targets": [{"team_id": 1, "fighter_id": 1, "reported_hp": 500, "reported_vigour": 50,
+                      "hit": True, "critical": False, "block": False, "immunity": False,
+                      "attack": {"segments": [{"hp": 500, "shield": 0, "vigour": 50}]}}]},
+        {"kind": "skill", "reported_round_number": 1, "skill_id": 102,
+         "source": {"team_id": 0, "fighter_id": 1, "reported_vigour": 80},
+         "targets": [{"team_id": 1, "fighter_id": 1, "reported_hp": 100,
+                      "attack": {"segments": [{"hp": 400, "shield": 100, "vigour": 40}]}}]},
+    ]}
+
+
+def _sim_battle():
+    """与真实战报前两手对齐、第二手技能号不同（分叉点在 index 1）。"""
+    return {"log": [
+        {"type": "出手", "actor": "0:1", "skill_id": 101, "kind": "normal", "vigour": 100,
+         "seq": 1, "round": 1},
+        {"type": "伤害", "actor": "0:1", "target": "1:1", "value": 500, "shield_damage": 0,
+         "hp_damage": 500, "hp_after": 500, "seq": 2, "round": 1},
+        {"type": "出手", "actor": "0:1", "skill_id": 999, "kind": "ultimate", "vigour": 80,
+         "seq": 3, "round": 1},
+        {"type": "伤害", "actor": "0:1", "target": "1:1", "value": 300, "shield_damage": 100,
+         "hp_damage": 200, "hp_after": 300, "seq": 4, "round": 1},
+    ]}
+
+
+FAKE_PLUGINS = {
+    "精灵:101:甲": {"id": "精灵:101:甲", "name": "甲", "status": "待验证",
+                  "register": [{"races": [101]}]},
+    "精灵:102:乙": {"id": "精灵:102:乙", "name": "乙", "status": "文档确认",
+                  "register": [{"races": [102]}]},
+    "精灵:202:敌": {"id": "精灵:202:敌", "name": "敌", "status": "待验证",
+                  "register": [{"races": [202]}]},
+    "英雄技:301111": {"id": "英雄技:301111", "name": "英雄甲", "status": "待验证"},
+    "元素技:501111": {"id": "元素技:501111", "name": "元能甲", "status": "待验证"},
+}
+
+
+# ================================================================ 1. Schema 校验
+def test_valid_sample_has_no_errors():
+    assert calib.validate_sample(_sample()) == []
+
+
+def test_missing_required_fields():
+    errors = calib.validate_sample({})
+    assert set(_fields(errors)) == {"scene", "attacker_formation_code", "actual_winner", "defender"}
+    assert all(item["code"] == "missing" for item in errors)
+
+
+@pytest.mark.parametrize("winner", [2, -1, "x", True, "attacker2"])
+def test_invalid_actual_winner(winner):
+    errors = calib.validate_sample(_sample(actual_winner=winner))
+    assert "actual_winner" in _fields(errors)
+
+
+@pytest.mark.parametrize("winner,expected", [
+    (0, 0), (1, 1), (0.0, 0), (1.0, 1), ("0", 0), ("1", 1),
+    ("attacker", 0), ("defender", 1), ("我方", 0), ("敌方", 1),
+    ("攻方", 0), ("守方", 1), ("  敌方  ", 1),
+])
+def test_actual_winner_aliases(winner, expected):
+    assert calib.normalize_winner(winner) == expected
+    assert calib.validate_sample(_sample(actual_winner=winner)) == []
+
+
+@pytest.mark.parametrize("code", ["NOTAQLEGEND", "AQabcLEGEND", "AQ!!!LEGEND", "", "AQ", "  "])
+def test_invalid_formation_code(code):
+    errors = calib.validate_sample(_sample(attacker_formation_code=code))
+    assert "attacker_formation_code" in _fields(errors)
+
+
+def test_invalid_scene():
+    errors = calib.validate_sample(_sample(scene="pvp"))
+    assert _fields(errors) == ["scene"]
+
+
+@pytest.mark.parametrize("buff", ["x", -1, 0, 1.5, True, 10000])
+def test_invalid_defense_buff(buff):
+    errors = calib.validate_sample(_sample(defender={"defense_buff": buff}))
+    assert "defender.defense_buff" in _fields(errors)
+
+
+def test_bi_alias_normalized_and_same_fingerprint():
+    top_bi = _sample(bi=25)
+    nested = _sample(defender={"name": "对手", "defense_buff": 25})
+    assert calib.validate_sample(top_bi) == []
+    assert calib.fingerprint_of(top_bi) == calib.fingerprint_of(nested)
+    normalized = calib.normalize_sample(top_bi)
+    assert normalized["defender"]["defense_buff"] == 25
+    assert "bi" not in normalized
+
+
+def test_bi_conflict_reports_error():
+    errors = calib.validate_sample(_sample(bi=25, defender={"defense_buff": 24}))
+    assert "defender.defense_buff" in _fields(errors)
+    assert "不一致" in errors[0]["message"]
+
+
+def test_invalid_topk_fields():
+    errors = calib.validate_sample(_sample(recommended_top_k=[
+        {"rank": 0, "formation_code": CODE, "predicted_win_prob": 1.5,
+         "wilson_low": 0.9, "wilson_high": 0.1},
+        {"rank": 1, "formation_code": "BAD", "predicted_win_prob": 0.5, "actual_winner": 2},
+    ]))
+    fields = _fields(errors)
+    assert "recommended_top_k[0].rank" in fields
+    assert "recommended_top_k[0].predicted_win_prob" in fields
+    assert "recommended_top_k[0].wilson_low" in fields
+    assert "recommended_top_k[1].formation_code" in fields
+    assert "recommended_top_k[1].actual_winner" in fields
+
+
+def test_invalid_recorded_at():
+    errors = calib.validate_sample(_sample(recorded_at="昨天"))
+    assert "recorded_at" in _fields(errors)
+
+
+def test_ensure_valid_raises_with_errors():
+    with pytest.raises(calib.CalibrationError) as info:
+        calib.ensure_valid(_sample(scene="x"))
+    assert info.value.errors and info.value.errors[0]["field"] == "scene"
+
+
+def test_sample_id_and_recorded_at_not_in_fingerprint():
+    first = _sample(sample_id="a", recorded_at="2026-01-01T00:00:00+08:00", notes="甲")
+    second = _sample(sample_id="b", recorded_at="2026-02-02T00:00:00+08:00", notes="乙")
+    assert calib.fingerprint_of(first) == calib.fingerprint_of(second)
+    assert calib.normalize_sample(first)["sample_id"] == "a"
+    assert calib.normalize_sample(second)["sample_id"] == "b"
+
+
+# ================================================================ 2. 存储
+def test_store_add_and_reload(tmp_path):
+    root = tmp_path / "store"
+    store = calib.CalibrationStore(root)
+    assert not root.exists()                      # 构造不建目录
+    result = store.add(_sample())
+    assert result["created"] is True
+    reopened = calib.CalibrationStore(root)
+    samples = reopened.load_all()
+    assert len(samples) == 1
+    assert samples[0]["scene"] == "arena"
+    assert samples[0]["defender"]["defense_buff"] == 25
+    assert samples[0]["fingerprint"] == result["fingerprint"]
+
+
+def test_store_duplicate_fingerprint(tmp_path):
+    store = calib.CalibrationStore(tmp_path / "store")
+    first = store.add(_sample())
+    second = store.add(_sample(recorded_at="2026-11-01T00:00:00+08:00", notes="再来一次"))
+    assert first["created"] is True
+    assert second["created"] is False
+    assert second["sample_id"] == first["sample_id"]
+    assert len(store.load_all()) == 1
+    assert store.load_all()[0]["notes"] == ""
+
+
+def test_store_atomic_write_leaves_no_tmp(tmp_path):
+    root = tmp_path / "store"
+    store = calib.CalibrationStore(root)
+    store.add(_sample())
+    names = os.listdir(str(store.samples_dir))
+    assert names and all(name.endswith(".json") for name in names)
+
+
+def test_store_filter_by_scene_and_tags(tmp_path):
+    store = calib.CalibrationStore(tmp_path / "store")
+    store.add(_sample(scene="arena", tags=["上分", "测试"], defender={"name": "a"}))
+    store.add(_sample(scene="rank", tags=["上分"], defender={"name": "b"}))
+    store.add(_sample(scene="rank", tags=["练习"], defender={"name": "c"}))
+    assert len(store.filter(scene="rank")) == 2
+    assert len(store.filter(tags="上分")) == 2
+    assert len(store.filter(scene="rank", tags=["上分"])) == 1
+    assert len(store.filter()) == 3
+
+
+def test_store_summary(tmp_path):
+    store = calib.CalibrationStore(tmp_path / "store")
+    store.add(_sample(scene="arena", tags=["x"], real_battle=_real_battle()))
+    store.add(_sample(scene="legend", tags=["x"], recommended_top_k=[_topk(1, 0.8, 0)]))
+    store.add(_sample(scene="rank", sim_prediction={"predicted_win_prob": 0.7}, defender={"name": "z"}))
+    summary = store.summary()
+    assert summary["total"] == 3
+    assert summary["by_scene"] == {"arena": 1, "rank": 1, "legend": 1}
+    assert summary["with_real_battle"] == 1
+    assert summary["with_top_k"] == 1
+    assert summary["with_sim_prediction"] == 1
+    assert summary["tags"] == {"x": 2}
+
+
+def test_store_load_all_missing_dir_returns_empty(tmp_path):
+    store = calib.CalibrationStore(tmp_path / "nope")
+    assert store.load_all() == []
+    assert not (tmp_path / "nope").exists()
+
+
+# ================================================================ 3. 指标数学
+def test_accuracy_and_ties():
+    samples = [_pred(0.9, 0), _pred(0.1, 1), _pred(0.5, 0)]
+    result = calib.evaluate_calibration(samples)
+    assert result["evaluated"] == 3
+    assert result["correct"] == 2
+    assert result["ties"] == 1
+    assert result["wrong"] == 0
+    assert result["accuracy"] == pytest.approx(2.0 / 3.0)
+
+
+def test_predicted_winner_rules():
+    assert calib.predicted_winner(0.5000001) == 0
+    assert calib.predicted_winner(0.4999999) == 1
+    assert calib.predicted_winner(0.5) is None
+    assert calib.predicted_winner(1.0) == 0
+    assert calib.predicted_winner(0.0) == 1
+    with pytest.raises(ValueError):
+        calib.predicted_winner(1.5)
+
+
+def test_brier_known_values():
+    # p=1.0/actual=0 → 0；p=0.0/actual=1 → 0；p=0.5/actual=0 → 0.25
+    pairs = [(1.0, 0), (0.0, 1), (0.5, 0)]
+    assert calib.brier_score(pairs) == pytest.approx(0.25 / 3.0)
+    result = calib.evaluate_calibration([_pred(1.0, 0), _pred(0.0, 1), _pred(0.5, 0)])
+    assert result["brier_score"] == pytest.approx(0.25 / 3.0)
+    assert calib.brier_score([]) is None
+
+
+def test_top3_hit_rate():
+    samples = [
+        _sample(recommended_top_k=[_topk(1, 0.6, 1), _topk(2, 0.5, 0), _topk(3, 0.4)]),
+        _sample(defender={"name": "b"}, recommended_top_k=[_topk(1, 0.7, 1), _topk(2, 0.6, 1)]),
+        _sample(defender={"name": "c"}, recommended_top_k=[_topk(4, 0.9, 0)]),   # rank>3 不参与
+    ]
+    result = calib.evaluate_calibration(samples)
+    assert result["top3_evaluated"] == 2
+    assert result["top3_hits"] == 1
+    assert result["top3_hit_rate"] == pytest.approx(0.5)
+
+
+def test_top3_none_without_feedback():
+    result = calib.evaluate_calibration([_sample(), _sample(defender={"name": "b"})])
+    assert result["top3_evaluated"] == 0
+    assert result["top3_hits"] == 0
+    assert result["top3_hit_rate"] is None
+
+
+def test_wilson_known_interval():
+    low, high = calib.wilson_interval(17, 20)
+    assert low == pytest.approx(0.6396, abs=1e-3)
+    assert high == pytest.approx(0.9476, abs=1e-3)
+    assert calib.wilson_interval(0, 0) == (None, None)
+    assert calib.wilson_interval(0, 1)[0] == pytest.approx(0.0)
+
+
+def test_by_scene_breakdown():
+    samples = [_pred(0.9, 0, scene="arena"), _pred(0.9, 1, scene="rank"),
+               _pred(0.5, 0, scene="rank")]
+    result = calib.evaluate_calibration(samples)
+    assert result["by_scene"]["arena"]["evaluated"] == 1
+    assert result["by_scene"]["arena"]["accuracy"] == pytest.approx(1.0)
+    assert result["by_scene"]["rank"]["evaluated"] == 2
+    assert result["by_scene"]["rank"]["correct"] == 0
+    assert result["by_scene"]["rank"]["ties"] == 1
+    assert result["by_scene"]["legend"]["evaluated"] == 0
+    assert result["by_scene"]["legend"]["accuracy"] is None
+
+
+# ================================================================ 4. 口径门禁
+def _samples_with_hits(total, hits, scene="arena"):
+    """total 场里恰好 hits 场判对（其余判错：预测敌方胜、实际我方胜）。"""
+    samples = []
+    for index in range(total):
+        correct = index < hits
+        prob = 0.9 if correct else 0.1
+        samples.append(_pred(prob, 0, scene=scene, defender={"name": "对手%d" % index}))
+    return samples
+
+
+def test_gate_insufficient_samples():
+    result = calib.evaluate_calibration(_samples_with_hits(10, 10))
+    assert result["gate_status"] == "insufficient_samples"
+    assert result["wilson_reference_only"] is True
+    assert "模拟参考，不承诺真实胜率" in result["caveat"]
+    assert result["accuracy"] == pytest.approx(1.0)
+
+
+def test_gate_uncalibrated_80_percent():
+    result = calib.evaluate_calibration(_samples_with_hits(20, 16))
+    assert result["evaluated"] == 20
+    assert result["accuracy"] == pytest.approx(0.80)
+    assert result["gate_status"] == "uncalibrated"
+    assert result["wilson_reference_only"] is True
+    assert "模拟参考，不承诺真实胜率" in result["caveat"]
+
+
+def test_gate_calibrated_at_exactly_85_percent():
+    result = calib.evaluate_calibration(_samples_with_hits(20, 17))
+    assert result["evaluated"] == 20
+    assert result["accuracy"] == pytest.approx(0.85)
+    assert result["gate_status"] == "calibrated"
+    assert result["wilson_reference_only"] is False
+    assert "已通过当前校准门禁" in result["caveat"]
+    assert "模拟参考，不承诺真实胜率" not in result["caveat"]
+
+
+def test_gate_calibrated_at_90_percent():
+    result = calib.evaluate_calibration(_samples_with_hits(20, 18))
+    assert result["gate_status"] == "calibrated"
+    assert result["accuracy"] == pytest.approx(0.90)
+
+
+def test_gate_custom_thresholds_override():
+    samples = _samples_with_hits(6, 5)              # 5/6 ≈ 83.3%
+    default = calib.evaluate_calibration(samples)
+    assert default["gate_status"] == "insufficient_samples"
+    custom = calib.evaluate_calibration(samples, min_samples=5, min_accuracy=0.8)
+    assert custom["gate_status"] == "calibrated"
+    strict = calib.evaluate_calibration(samples, min_samples=5, min_accuracy=0.9)
+    assert strict["gate_status"] == "uncalibrated"
+
+
+def test_gate_zero_evaluated_is_insufficient():
+    result = calib.evaluate_calibration([_sample()], min_samples=0)
+    assert result["evaluated"] == 0
+    assert result["gate_status"] == "insufficient_samples"
+    assert result["wilson_reference_only"] is True
+    assert "模拟参考，不承诺真实胜率" in result["caveat"]
+
+
+def test_predictor_path_and_skip():
+    samples = [_sample(actual_winner=0), _sample(defender={"name": "b"}, actual_winner=1)]
+    result = calib.evaluate_calibration(samples, predictor=lambda sample: 0.9 if sample["actual_winner"] == 0 else 0.1)
+    assert result["evaluated"] == 2
+    assert result["prediction_origins"] == {"predictor": 2}
+    skipped = calib.evaluate_calibration([_sample()], predictor=lambda sample: None)
+    assert skipped["evaluated"] == 0
+    assert skipped["skipped"][0]["reason"].startswith("predictor 失败")
+
+
+def test_predictor_dict_return_and_engine_runner():
+    samples = [_sample(actual_winner=0)]
+    result = calib.evaluate_calibration(samples, predictor=lambda sample: {"predicted_win_prob": 0.8})
+    assert result["accuracy"] == pytest.approx(1.0)
+
+    def fake_runner(sample, seeds):
+        return {"predicted_win_prob": 0.2, "wins": 1, "total": 5, "seeds": list(seeds)}
+
+    result = calib.evaluate_calibration(samples, engine_runner=fake_runner, seeds=(3, 4))
+    assert result["evaluated"] == 1
+    assert result["prediction_origins"] == {"engine": 1}
+    assert result["engine"]["succeeded"] == 1
+    assert result["correct"] == 0                      # 0.2 → 预测敌方胜，实际我方胜
+
+
+def test_run_sim_without_resources_degrades():
+    result = calib.evaluate_calibration([_sample()], run_sim=True)
+    assert result["evaluated"] == 0
+    assert any("实时引擎路径不可用" in warning for warning in result["warnings"])
+
+
+# ================================================================ 5. 错判归因
+def test_first_divergence_by_si():
+    divergence = calib.first_skill_divergence(_real_battle(), _sim_battle())
+    assert divergence["found"] is True
+    assert divergence["index"] == 1
+    assert divergence["actor"] == "0:1"
+    assert divergence["real"]["si"] == 102
+    assert divergence["sim"]["si"] == 999
+    assert divergence["diverged_field"] == "si"
+    fields = {item["field"]: item for item in divergence["fields"]}
+    assert fields["总伤害"]["real"] == pytest.approx(400.0)
+    assert fields["灵盾伤害"]["real"] == pytest.approx(100.0)
+    assert fields["总伤害"]["sim"] == pytest.approx(300.0)
+    assert fields["技能号"]["real"] == 102
+
+
+def test_first_divergence_by_actor():
+    real = {"actions": [{"kind": "skill", "skill_id": 101,
+                         "source": {"team_id": 0, "fighter_id": 2}, "targets": []}]}
+    sim = {"log": [{"type": "出手", "actor": "0:1", "skill_id": 101, "vigour": 0}]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["index"] == 0
+    assert divergence["diverged_field"] == "actor"
+    assert divergence["real"]["actor"] == "0:2"
+    assert divergence["sim"]["actor"] == "0:1"
+
+
+def test_first_divergence_length():
+    real = {"actions": [{"kind": "skill", "skill_id": 101,
+                         "source": {"team_id": 0, "fighter_id": 1}, "targets": []}]}
+    sim = {"log": [{"type": "出手", "actor": "0:1", "skill_id": 101, "vigour": 0},
+                   {"type": "出手", "actor": "0:1", "skill_id": 102, "vigour": 0}]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["index"] == 1
+    assert divergence["diverged_field"] == "length"
+    assert divergence["real"] is None
+    assert divergence["sim"]["si"] == 102
+
+
+def test_first_divergence_identical_and_empty():
+    real = {"actions": [
+        {"kind": "skill", "skill_id": 101, "source": {"team_id": 0, "fighter_id": 1}, "targets": []},
+        {"kind": "representer_event", "skill_id": 555, "source": {}, "targets": []},
+    ]}
+    sim = {"log": [{"type": "出手", "actor": "0:1", "skill_id": 101, "vigour": 0}]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is False
+    assert divergence["index"] is None
+    empty = calib.first_skill_divergence({}, {})
+    assert empty["found"] is False
+    assert "都没有" in empty["reason"]
+
+
+def test_diagnose_captures_first_divergence():
+    sample = _sample(actual_winner=1, sample_id="bad-1",
+                     sim_prediction={"predicted_win_prob": 0.9, "sim_battle": _sim_battle()},
+                     real_battle=_real_battle())
+    diagnosis = calib.diagnose_mispredictions([sample], plugins=FAKE_PLUGINS)
+    assert diagnosis["mispredicted"] == 1
+    case = diagnosis["cases"][0]
+    assert case["sample_id"] == "bad-1"
+    assert case["predicted_winner"] == 0
+    assert case["actual_winner"] == 1
+    divergence = case["divergence"]
+    assert divergence["found"] is True
+    assert (divergence["index"], divergence["actor"], divergence["real"]["si"],
+            divergence["sim"]["si"]) == (1, "0:1", 102, 999)
+
+
+def test_diagnose_degraded_without_battle_log():
+    sample = _sample(actual_winner=1, sample_id="no-log",
+                     sim_prediction={"predicted_win_prob": 0.9})
+    diagnosis = calib.diagnose_mispredictions([sample], plugins=FAKE_PLUGINS)
+    case = diagnosis["cases"][0]
+    assert case["divergence"] is None
+    assert case["degraded"] == "no_battle_log"
+    assert case["sample_diff"]["has_real_battle"] is False
+    assert any("真实战报" in note for note in case["sample_diff"]["notes"])
+
+
+def test_diagnose_pending_ranking_frequency_order():
+    first = _sample(actual_winner=1, sample_id="p1",
+                    attacker_lineup={"units": [{"race_id": 101}], "hero": 301111},
+                    defender={"element_skill": 501111, "defense_buff": 99,
+                              "units": [{"race_id": 202}]},
+                    sim_prediction={"predicted_win_prob": 0.9})
+    second = _sample(actual_winner=1, sample_id="p2",
+                     attacker_lineup={"units": [{"race_id": 101}]},
+                     defender={"defense_buff": 22},
+                     sim_prediction={"predicted_win_prob": 0.9})
+    diagnosis = calib.diagnose_mispredictions([first, second], plugins=FAKE_PLUGINS)
+    ranking = diagnosis["pending_ranking"]
+    assert ranking[0]["id"] == "精灵:101:甲"
+    assert ranking[0]["count"] == 2
+    by_id = {item["id"]: item for item in ranking}
+    assert by_id["精灵:202:敌"]["count"] == 1
+    assert by_id["英雄技:301111"]["count"] == 1
+    assert by_id["元素技:501111"]["count"] == 1
+    assert by_id[99]["count"] == 1                       # 防御之力 99 未建模 → 待验证
+    assert "防御之力 22" not in json.dumps(ranking, ensure_ascii=False)   # 本赛季已建模，不算待验证
+    assert "精灵:102:乙" not in by_id                     # 文档确认，不算待验证
+    assert diagnosis["plugin_status"]["readonly"] is True
+
+
+def test_diagnose_tie_case_counted_and_flagged():
+    sample = _sample(actual_winner=0, sample_id="tie-1",
+                     sim_prediction={"predicted_win_prob": 0.5})
+    diagnosis = calib.diagnose_mispredictions([sample], plugins=FAKE_PLUGINS)
+    assert diagnosis["mispredicted"] == 1
+    assert diagnosis["tie_cases"] == 1
+    case = diagnosis["cases"][0]
+    assert case["tie"] is True
+    assert case["predicted_winner"] is None
+    assert any("平局" in note for note in case["notes"])
+
+
+def _plugin_files():
+    """仓库 plugins/ 下全部 JSON 的 (路径, mtime, 状态)。"""
+    paths = []
+    for root, _dirs, files in os.walk(os.path.join(ROOT, "plugins")):
+        for name in files:
+            if name.endswith(".json"):
+                paths.append(os.path.join(root, name))
+    return sorted((path, os.stat(path).st_mtime_ns) for path in paths)
+
+
+def test_diagnose_with_real_plugins_does_not_touch_status():
+    plugin_dir = os.path.join(ROOT, "plugins")
+    if not os.path.isdir(plugin_dir):
+        pytest.skip("plugins/ 目录不存在")
+    from aoqi_sim.plugins import load_dir
+    plugins = load_dir(plugin_dir)
+    spirit_id = next(pid for pid in sorted(plugins)
+                     if pid.startswith("精灵:") and plugins[pid]["status"] == "待验证")
+    race = int(spirit_id.split(":")[1])
+    hero_id = next(pid for pid in sorted(plugins)
+                   if pid.startswith("英雄技:") and plugins[pid]["status"] == "待验证")
+    element_id = next(pid for pid in sorted(plugins)
+                      if pid.startswith("元素技:") and plugins[pid]["status"] == "待验证")
+    sample = _sample(actual_winner=1, sample_id="real-1",
+                     attacker_lineup={"units": [{"race_id": race}],
+                                      "hero": int(hero_id.split(":")[1])},
+                     defender={"element_skill": int(element_id.split(":")[1])},
+                     sim_prediction={"predicted_win_prob": 0.9})
+    before_files = _plugin_files()
+    before_status = calib._status_counts(plugins)
+    diagnosis = calib.diagnose_mispredictions([sample], plugins=plugins)
+    after_files = _plugin_files()
+    ranking = {item["id"]: item for item in diagnosis["pending_ranking"]}
+    assert spirit_id in ranking
+    assert hero_id in ranking
+    assert element_id in ranking
+    assert diagnosis["plugin_status"]["before"] == before_status
+    assert diagnosis["plugin_status"]["after"] == before_status
+    assert diagnosis["plugin_status"]["readonly"] is True
+    assert before_files == after_files                    # 插件文件一个字节都没被碰
+
+
+def test_load_plugins_missing_dir_degrades(tmp_path):
+    plugins, warnings = calib.load_plugins(tmp_path / "no-plugins")
+    assert plugins == {}
+    assert warnings and "插件目录不存在" in warnings[0]
+    diagnosis = calib.diagnose_mispredictions(
+        [_sample(actual_winner=1, sim_prediction={"predicted_win_prob": 0.9})],
+        plugin_dir=str(tmp_path / "no-plugins"))
+    assert diagnosis["plugins_loaded"] == 0
+    assert diagnosis["pending_ranking"] == []
+    assert any("插件目录不存在" in warning for warning in diagnosis["warnings"])
+
+
+# ================================================================ 6. 报告
+def _report_for(samples, plugins=None):
+    evaluation = calib.evaluate_calibration(samples)
+    diagnosis = calib.diagnose_mispredictions(samples, plugins=plugins or FAKE_PLUGINS)
+    return calib.build_report(evaluation, diagnosis)
+
+
+def test_render_report_json_sections():
+    samples = _samples_with_hits(20, 16)
+    samples[0]["real_battle"] = _real_battle()
+    samples[0]["sim_prediction"] = {"predicted_win_prob": 0.9, "sim_battle": _sim_battle()}
+    samples[0]["attacker_lineup"] = {"units": [{"race_id": 101}], "hero": 301111}
+    samples[0]["actual_winner"] = 1
+    samples[0]["sample_id"] = "json-1"
+    report = _report_for(samples)
+    text = calib.render_report_json(report)
+    data = json.loads(text)
+    assert data["gate"]["status"] == "uncalibrated"
+    assert "模拟参考，不承诺真实胜率" in data["gate"]["caveat"]
+    assert data["evaluation"]["evaluated"] == 20
+    assert isinstance(data["mispredictions"]["cases"], list)
+    assert data["pending_ranking"]
+    assert data["schema_version"] == calib.SCHEMA_VERSION
+
+
+def test_render_report_markdown_sections_failed_gate():
+    report = _report_for(_samples_with_hits(20, 16))
+    text = calib.render_report_markdown(report)
+    assert "## 口径门禁" in text
+    assert "模拟参考，不承诺真实胜率" in text
+    assert "## 错判场归因" in text
+    assert "## 待验证条目排行" in text
+    assert "## 总览" in text
+    assert "判对率" in text
+
+
+def test_render_report_markdown_passed_gate():
+    report = _report_for(_samples_with_hits(20, 17))
+    text = calib.render_report_markdown(report)
+    assert "已通过" in text
+    assert "calibrated" in text
+    assert "模拟参考，不承诺真实胜率" in text     # 「已知限制」里始终保留免责声明
+
+
+# ================================================================ 7. CLI 端到端
+def _read_text(path):
+    """读 UTF-8 文本（with 打开，避免资源警告）。"""
+    with open(path, encoding="utf-8") as stream:
+        return stream.read()
+
+
+def _read_json_file(path):
+    """读 JSON 文件。"""
+    return json.loads(_read_text(path))
+
+
+def _run_cli(args, env_extra=None):
+    """跑 CLI → (退出码, 标准输出, 标准错误)。"""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.update(env_extra or {})
+    proc = subprocess.run([sys.executable, CLI] + list(args), cwd=ROOT, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return (proc.returncode, proc.stdout.decode("utf-8", "replace"),
+            proc.stderr.decode("utf-8", "replace"))
+
+
+def _write_samples(path, samples):
+    with open(str(path), "w", encoding="utf-8") as stream:
+        json.dump(samples, stream, ensure_ascii=False)
+    return str(path)
+
+
+def test_cli_help_runs():
+    code, out, _err = _run_cli(["--help"])
+    assert code == 0
+    assert "import" in out and "diagnose" in out
+    for sub in ("import", "validate", "list", "eval", "diagnose"):
+        code, out, _err = _run_cli([sub, "--help"])
+        assert code == 0
+        assert "usage" in out
+
+
+def test_cli_end_to_end(tmp_path):
+    store = str(tmp_path / "store")
+    samples = []
+    for index in range(3):
+        samples.append({"sample_id": "cli-%d" % index, "scene": "arena",
+                        "actual_winner": 0 if index < 2 else 1,
+                        "attacker_formation_code": CODE,
+                        "defender": {"name": "对手%d" % index, "defense_buff": 25},
+                        "tags": ["测试"],
+                        "sim_prediction": {"predicted_win_prob": 0.9 if index < 2 else 0.9}})
+    source = _write_samples(tmp_path / "in.json", samples)
+    code, out, err = _run_cli(["import", "--dir", store, "--file", source])
+    assert code == 0, err
+    assert "新增 3 条 / 重复 0 条 / 非法 0 条" in out
+
+    code, out, err = _run_cli(["validate", "--dir", store])
+    assert code == 0, err
+    assert "通过 3 条 / 非法 0 条" in out
+
+    code, out, err = _run_cli(["list", "--dir", store])
+    assert code == 0, err
+    assert "样本总数：3" in out
+    assert "经典竞技场 3" in out
+
+    report_json = str(tmp_path / "report.json")
+    report_md = str(tmp_path / "report.md")
+    code, out, err = _run_cli(["eval", "--dir", store, "--out-json", report_json,
+                               "--out-md", report_md])
+    assert code == 0, err
+    assert "口径门禁：insufficient_samples" in out
+    data = _read_json_file(report_json)
+    assert data["evaluation"]["evaluated"] == 3
+    assert data["gate"]["status"] == "insufficient_samples"
+    assert "模拟参考，不承诺真实胜率" in data["gate"]["caveat"]
+    markdown = _read_text(report_md)
+    assert "## 口径门禁" in markdown
+    assert "模拟参考，不承诺真实胜率" in markdown
+
+    diag_json = str(tmp_path / "diag.json")
+    diag_md = str(tmp_path / "diag.md")
+    code, out, err = _run_cli(["diagnose", "--dir", store, "--plugins", os.path.join(ROOT, "plugins"),
+                               "--out-json", diag_json, "--out-md", diag_md])
+    assert code == 0, err
+    diagnosis = _read_json_file(diag_json)
+    assert diagnosis["mispredictions"]["mispredicted"] == 1
+    assert os.path.exists(diag_md)
+    assert "## 错判场归因" in _read_text(diag_md)
+
+
+def test_cli_duplicate_import_counts(tmp_path):
+    store = str(tmp_path / "store")
+    sample = {"scene": "rank", "actual_winner": 1, "attacker_formation_code": CODE,
+              "defender": {"name": "同一个对手", "bi": 22}}
+    source = _write_samples(tmp_path / "one.json", sample)
+    code, out, _err = _run_cli(["import", "--dir", store, "--file", source])
+    assert code == 0
+    assert "新增 1 条" in out
+    code, out, _err = _run_cli(["import", "--dir", store, "--file", source])
+    assert code == 0
+    assert "新增 0 条 / 重复 1 条 / 非法 0 条" in out
+
+
+def test_cli_invalid_exit_codes(tmp_path):
+    store = str(tmp_path / "store")
+    bad = {"scene": "pvp", "actual_winner": 2, "attacker_formation_code": "BAD",
+           "defender": {"defense_buff": "x"}}
+    source = _write_samples(tmp_path / "bad.json", bad)
+    code, out, _err = _run_cli(["import", "--dir", store, "--file", source])
+    assert code == 2
+    assert "非法 1 条" in out
+    assert "scene" in out
+    code, out, _err = _run_cli(["validate", "--dir", store, "--file", source])
+    assert code == 2
+    assert "非法 1 条" in out
+    code, _out, _err = _run_cli(["validate", "--dir", store,
+                                 "--file", str(tmp_path / "missing.json")])
+    assert code == 1
+
+
+def test_cli_run_sim_degrades_without_resources(tmp_path):
+    store = str(tmp_path / "store")
+    sample = {"scene": "arena", "actual_winner": 0, "attacker_formation_code": CODE,
+              "defender": {"name": "对手"}, "sim_prediction": {"predicted_win_prob": 0.6}}
+    source = _write_samples(tmp_path / "one.json", sample)
+    _run_cli(["import", "--dir", store, "--file", source])
+    empty_cache = tmp_path / "empty-cache"
+    empty_cache.mkdir()
+    code, out, err = _run_cli(["eval", "--dir", store, "--run-sim", "--cache", str(empty_cache)])
+    assert code == 0, err
+    assert "口径门禁" in out
+    assert "实时引擎" in out
+    assert "已评估 1" in out
+
+
+def test_cli_import_single_sample_by_arguments(tmp_path):
+    store = str(tmp_path / "store")
+    code, out, err = _run_cli(["import", "--dir", store, "--scene", "arena",
+                               "--actual-winner", "0", "--formation-code", CODE,
+                               "--defense-buff", "25", "--tag", "命令行"])
+    assert code == 0, err
+    assert "新增 1 条" in out
+    code, out, _err = _run_cli(["list", "--dir", store])
+    assert "样本总数：1" in out
+
+
+# ================================================================ 9. 真实 PVP 样本形态的归因提取（缺陷 1）
+# 真实 opponents.py / live.py 产出的对手信息：种族号在 "r" 上（records 与 cf.ps），
+# 守阵英雄技在 cf.hs，元能技在 cf.tsd。样本只写必填 attacker_formation_code（不重复手写
+# attacker_lineup）时，必须能从阵型代码解出我方 ps[].r。
+REAL_RACES = (7433, 7600)
+REAL_HERO = 307605
+REAL_ELEMENT = 507396
+
+
+def _real_defender(**overrides):
+    """opponents.py 同构的对手 dict（含 -1 空位占位）。"""
+    defender = {"name": "真实对手", "bi": 25,
+                "cf": {"ps": [{"p": 0, "r": REAL_RACES[0]}, {"p": 1, "r": REAL_RACES[1]},
+                              {"p": 2, "r": -1}],
+                       "hs": REAL_HERO, "tsd": "%d#1" % REAL_ELEMENT},
+                "records": {1504: {"id": 1504, "r": REAL_RACES[0]},
+                            1801: {"id": 1801, "r": REAL_RACES[1]}}}
+    defender.update(overrides)
+    return defender
+
+
+def _real_sample(**overrides):
+    sample = {"scene": "rank", "actual_winner": 0,
+              "attacker_formation_code": CODE,          # 只给必填阵型代码
+              "defender": _real_defender()}
+    sample.update(overrides)
+    return sample
+
+
+REAL_PLUGINS = {
+    "精灵:%d:甲" % REAL_RACES[0]: {"id": "精灵:%d:甲" % REAL_RACES[0], "name": "甲",
+                                 "status": "待验证", "register": [{"races": [REAL_RACES[0]]}]},
+    "精灵:%d:乙" % REAL_RACES[1]: {"id": "精灵:%d:乙" % REAL_RACES[1], "name": "乙",
+                                 "status": "待验证", "register": [{"races": [REAL_RACES[1]]}]},
+    "英雄技:%d" % REAL_HERO: {"id": "英雄技:%d" % REAL_HERO, "name": "英雄甲", "status": "待验证"},
+    "元素技:%d" % REAL_ELEMENT: {"id": "元素技:%d" % REAL_ELEMENT, "name": "元能甲",
+                                "status": "待验证"},
+    # 已实证的条目不该进待验证清单
+    "精灵:9999:已验证": {"id": "精灵:9999:已验证", "name": "已验证", "status": "实战验证",
+                        "register": [{"races": [9999]}]},
+}
+
+
+def test_battle_units_reads_real_opponent_shape():
+    """只给阵型代码 + `list[dict]` 形态（live 轻量阵型 / decode 结果）的 defender：
+
+    双方精灵、英雄技、元能技都要抽到。协议**字符串**形态的 cf.ps 是实例 ID，
+    另有专门用例（见 test_battle_units_string_ps_*）。
+    """
+    units = calib.battle_units(_real_sample())
+    assert units["attacker"] == [6471, 6491]                # 阵型代码解码出的 ps[].r
+    assert units["defender"] == list(REAL_RACES)            # records / cf.ps 的 "r"，-1 占位忽略
+    assert units["hero_ids"] == [REAL_HERO]                 # cf.hs
+    assert units["element_ids"] == [REAL_ELEMENT]           # cf.tsd
+    assert units["defense_buff"] == 25                      # defender.bi
+
+
+INSTANCES = (1504, 1801)
+PS_STRING = "1504#1801#0#0#0#0#0#0#0"      # 真实 16_6_2 报文的 cf.ps：精灵**实例 ID**
+
+
+def _instance_records():
+    """真实 `cl[]` 同构的 records：实例 id 在键上，种族号在 `r` 上。"""
+    return {INSTANCES[0]: {"id": INSTANCES[0], "r": REAL_RACES[0]},
+            INSTANCES[1]: {"id": INSTANCES[1], "r": REAL_RACES[1]}}
+
+
+def test_battle_units_string_ps_holds_instance_ids_not_races():
+    """字符串 cf.ps 是实例 ID：必须经 records 映射解析，实例 ID 绝不混进种族列表。"""
+    defender = {"name": "真实对手", "cf": {"ps": PS_STRING}, "records": _instance_records()}
+    units = calib.battle_units({"attacker_formation_code": CODE, "defender": defender})
+    assert units["defender"] == list(REAL_RACES)          # [7433, 7600]
+    assert not any(instance in units["defender"] for instance in INSTANCES)
+    assert units["defense_buff"] is None
+
+
+def test_battle_units_string_ps_without_records_degrades_to_empty():
+    """只有协议字符串 cf.ps、没有 records：安全降级为空（绝不把实例 ID 当种族号）。"""
+    units = calib.battle_units({"attacker_formation_code": CODE,
+                                "defender": {"cf": {"ps": PS_STRING}}})
+    assert units["defender"] == []
+    assert units["attacker"] == [6471, 6491]              # 我方仍从阵型代码解出
+
+
+def test_battle_units_resolves_string_ps_through_records_list():
+    """records 为列表形态时同样按「实例 → 种族」解析；0 / -1 值不算种族。"""
+    defender = {"name": "对手", "cf": {"ps": PS_STRING},
+                "records": [{"id": INSTANCES[0], "r": REAL_RACES[0]},
+                            {"id": INSTANCES[1], "r": str(REAL_RACES[1])},
+                            {"id": 1802, "r": 0}, {"id": 1803, "r": -1}]}
+    units = calib.battle_units({"attacker_formation_code": CODE, "defender": defender})
+    assert units["defender"] == list(REAL_RACES)
+    assert not any(instance in units["defender"] for instance in INSTANCES)
+
+
+def test_battle_units_from_real_16_6_2_message():
+    """端到端：真实 16_6_2 报文经 opponent_from_message() 后归因提取正确。"""
+    message = {"_cmd": "16_6_2", "r": 1, "bi": 25,
+               "p": {"uid": 7, "n": "真实对手", "sp": 5000,
+                     "cf": {"ps": PS_STRING, "hs": REAL_HERO, "tsd": "%d#1" % REAL_ELEMENT},
+                     "cl": [{"id": INSTANCES[0], "r": REAL_RACES[0]},
+                            {"id": INSTANCES[1], "r": REAL_RACES[1]}]}}
+    defender = opponent_from_message(message)
+    assert defender["cf"]["ps"] == PS_STRING               # 原始协议写法原样保留
+    units = calib.battle_units({"scene": "rank", "actual_winner": 0, "defender": defender})
+    assert units["defender"] == list(REAL_RACES)
+    assert not any(instance in units["defender"] for instance in INSTANCES)
+    assert units["hero_ids"] == [REAL_HERO]
+    assert units["element_ids"] == [REAL_ELEMENT]
+    assert units["defense_buff"] == 25
+
+
+def test_battle_units_merges_explicit_lineup_with_formation_code():
+    """显式 attacker_lineup 与阵型代码解出的种族合并去重（不重复、保持出现顺序）。"""
+    sample = _real_sample(attacker_lineup={
+        "units": [{"race_id": 6471}, {"race_id": 7532}],
+        "hero": 301111, "element_skill": 501111})
+    units = calib.battle_units(sample)
+    assert units["attacker"] == [6471, 7532, 6491]
+    assert 301111 in units["hero_ids"] and REAL_HERO in units["hero_ids"]
+    assert 501111 in units["element_ids"] and REAL_ELEMENT in units["element_ids"]
+
+
+def test_battle_units_ignores_broken_formation_code():
+    """阵型代码解不了时 attacker 为空，但绝不抛异常（归因不能因坏代码崩掉）。"""
+    units = calib.battle_units(_real_sample(attacker_formation_code="AQ坏代码LEGEND"))
+    assert units["attacker"] == []
+    assert units["defender"] == list(REAL_RACES)
+
+
+def test_pending_ranking_counts_mirror_race_once():
+    """镜像内战：同一精灵在双方都出场时，「频次」按场次算（同一场不重复计数）。"""
+    mirror_code = encode({"ps": [{"p": 0, "r": REAL_RACES[0]}], "sc": 0})
+    mirror = {"scene": "rank", "actual_winner": 0, "attacker_formation_code": mirror_code,
+              "defender": {"cf": {"ps": [{"p": 0, "r": REAL_RACES[0]}]},
+                           "records": {1: {"id": 1, "r": REAL_RACES[0]}}}}
+    units = calib.battle_units(mirror)
+    assert units["attacker"] == [REAL_RACES[0]] and units["defender"] == [REAL_RACES[0]]
+    diagnosis = calib.diagnose_mispredictions([mirror], predictor=lambda _s: 0.2,
+                                              plugins=REAL_PLUGINS)
+    entry = next(item for item in diagnosis["pending_ranking"]
+                 if item["id"] == "精灵:%d:甲" % REAL_RACES[0])
+    assert entry["count"] == 1 and len(entry["samples"]) == 1
+
+
+def test_diagnose_pending_ranking_on_real_shape():
+    """真实形态样本 + 插件索引：pending_ranking 非空且命中待验证精灵/英雄技/元能技。"""
+    diagnosis = calib.diagnose_mispredictions([_real_sample()], predictor=lambda _s: 0.2,
+                                              plugins=REAL_PLUGINS)
+    assert diagnosis["mispredicted"] == 1
+    ranking = diagnosis["pending_ranking"]
+    assert ranking, "真实形态样本的待验证清单不能为空"
+    kinds = {(item["kind"], str(item["id"])) for item in ranking}
+    assert ("精灵插件", "精灵:%d:甲" % REAL_RACES[0]) in kinds
+    assert ("精灵插件", "精灵:%d:乙" % REAL_RACES[1]) in kinds
+    assert ("英雄技", "英雄技:%d" % REAL_HERO) in kinds
+    assert ("元能技", "元素技:%d" % REAL_ELEMENT) in kinds
+    # 已实证条目、以及实战验证的防御之力 25 都不进清单
+    assert all(item["status"] == "待验证" for item in ranking)
+    assert all("9999" not in str(item["id"]) for item in ranking)
+    assert diagnosis["plugin_status"]["readonly"] is True
+
+
+# ================================================================ 10. 指纹口径自洽（缺陷 2）
+def _fp_variants():
+    """(说明, 样本)：全部是「同一场真实对局」的不同写法，必须产出同一个指纹。"""
+    base = {"scene": "rank", "attacker_formation_code": CODE, "actual_winner": 0,
+            "defender": {"name": "对手", "defense_buff": 25}}
+    return [
+        ("基线", dict(base)),
+        ('winner="我方"', dict(base, actual_winner="我方")),
+        ('winner="attacker"', dict(base, actual_winner="attacker")),
+        ("阵型代码带首尾空格", dict(base, attacker_formation_code="  " + CODE + "  ")),
+        ("tags 不同", dict(base, tags=["上分", "夜战"])),
+        ("notes 不同", dict(base, notes="换一条备注")),
+        ("scene 大写带空格", dict(base, scene=" RANK ")),
+        ("defender 用 bi 写", dict(base, defender={"name": "对手", "bi": 25})),
+        ("顶层 bi 写法", dict(base, defender={"name": "对手"}, bi=25)),
+    ]
+
+
+def test_fingerprint_is_stable_across_alias_spellings():
+    """同一语义的别名写法必须同一指纹：winner/tags/notes/空格/scene/bi。"""
+    expected = calib.fingerprint_of(_fp_variants()[0][1])
+    for label, sample in _fp_variants():
+        assert calib.fingerprint_of(sample) == expected, label
+
+
+def test_fingerprint_of_raw_equals_fingerprint_of_normalized():
+    """fingerprint_of(原始) == fingerprint_of(归一化) == 归一化后的 fingerprint。"""
+    for label, sample in _fp_variants():
+        normalized = calib.normalize_sample(sample)
+        assert calib.fingerprint_of(sample) == calib.fingerprint_of(normalized), label
+        assert calib.fingerprint_of(normalized) == normalized["fingerprint"], label
+        assert normalized["actual_winner"] in (0, 1), label
+        assert normalized["scene"] == "rank", label
+        assert normalized["attacker_formation_code"] == CODE, label
+
+
+def test_store_dedupes_alias_spellings(tmp_path):
+    """先用别名写法导入、再用规范写法导入（tags/notes 不同）→ 判重复、只落一份。"""
+    store = calib.CalibrationStore(str(tmp_path / "store"))
+    first = store.add(dict(_fp_variants()[0][1]))
+    assert first["created"] is True
+    alias = dict(_fp_variants()[0][1], actual_winner="我方", tags=["上分"], notes="另一条备注",
+                 attacker_formation_code=" " + CODE + " ", scene=" Rank ")
+    second = store.add(alias)
+    assert second["created"] is False
+    assert second["fingerprint"] == first["fingerprint"]
+    with_spaces = store.add(dict(_fp_variants()[0][1], attacker_formation_code="  " + CODE))
+    assert with_spaces["created"] is False
+    assert len(store.load_all()) == 1
+
+
+def test_loaded_sample_fingerprint_is_self_consistent(tmp_path):
+    """落盘样本重新加载后，fingerprint_of(loaded) == loaded["fingerprint"]（严格自洽）。"""
+    store = calib.CalibrationStore(str(tmp_path / "store"))
+    store.add(_fp_variants()[0][1])
+    store.add(dict(_fp_variants()[0][1], scene="arena", actual_winner=1))
+    loaded = store.load_all()
+    assert len(loaded) == 2
+    for sample in loaded:
+        assert sample["fingerprint"]
+        assert calib.fingerprint_of(sample) == sample["fingerprint"]
+        assert calib.fingerprint_of(calib.normalize_sample(sample)) == sample["fingerprint"]
+
+
+def test_tags_and_notes_are_documented_as_ignored():
+    """FINGERPRINT_IGNORED 与模块文档口径一致：tags / notes 都不参与指纹。"""
+    assert "tags" in calib.FINGERPRINT_IGNORED
+    assert "notes" in calib.FINGERPRINT_IGNORED
+    assert "sample_id" in calib.FINGERPRINT_IGNORED
+    assert "recorded_at" in calib.FINGERPRINT_IGNORED
+
+
+# ================================================================ 11. 引擎路径的种子口径（缺陷 3）
+def _engine_sample(tmp_path):
+    """engine_predict 需要的最小样本：阵型代码 + 可读背包 + cf/records。"""
+    roster = tmp_path / "roster.json"
+    roster.write_text(json.dumps({"pets": []}), encoding="utf-8")
+    return {"scene": "rank", "actual_winner": 0,
+            "attacker_formation_code": CODE, "attacker_roster_path": str(roster),
+            "defender": {"cf": {"ps": [{"p": 0, "r": REAL_RACES[0]}]},
+                         "records": {1: {"id": 1, "r": REAL_RACES[0]}}}}
+
+
+def _patch_engine(monkeypatch, calls, winner_of=None):
+    """把 pvp_input / run_batch 换成假实现，并记录每次 run_batch 的 (n, seed)。"""
+    def fake_pvp_input(src, code, roster, opponent, scene, presets, plugins):
+        return {"units": []}, [], None
+
+    def fake_run_batch(inp, plugins, n, seed, on_battle=None):
+        calls.append((n, seed))
+        battles = []
+        for index in range(n):
+            one = seed + index
+            winner = winner_of(one) if winner_of else (0 if one % 2 == 0 else 1)
+            battles.append({"i": index, "seed": one, "winner": winner, "reason": "测试",
+                            "rounds": 3, "error": None})
+        return {"battles": battles}
+
+    monkeypatch.setattr("aoqi_sim.lineup.pvp_input", fake_pvp_input)
+    monkeypatch.setattr("aoqi_sim.batch.run_batch", fake_run_batch)
+
+
+def test_engine_predict_contiguous_seeds_use_single_batch(monkeypatch, tmp_path):
+    """连续种子 [3, 4, 5] → 一次 run_batch(n=3, seed=3)。"""
+    calls = []
+    _patch_engine(monkeypatch, calls)
+    result = calib.engine_predict(_engine_sample(tmp_path), src={"x": 1}, plugins={"p": 1},
+                                  seeds=[3, 4, 5])
+    assert calls == [(3, 3)]
+    assert result["seeds"] == [3, 4, 5]
+    assert result["total"] == 3
+
+
+def test_engine_predict_non_contiguous_seeds_run_each_seed(monkeypatch, tmp_path):
+    """非连续种子 [0, 5, 10] 必须逐种子跑，绝不退化成 0/1/2，并正确汇总胜率。"""
+    calls = []
+    _patch_engine(monkeypatch, calls, winner_of=lambda seed: 0 if seed in (0, 10) else 1)
+    result = calib.engine_predict(_engine_sample(tmp_path), src={"x": 1}, plugins={"p": 1},
+                                  seeds=[0, 5, 10])
+    assert calls == [(1, 0), (1, 5), (1, 10)]
+    assert result["seeds"] == [0, 5, 10]           # 不是 [0, 1, 2]
+    assert (result["wins"], result["total"]) == (2, 3)
+    assert result["predicted_win_prob"] == pytest.approx(2 / 3.0)
+    assert [row["seed"] for row in result["sim_battle"]["battles"]] == [0, 5, 10]
+
+
+def test_engine_predict_scalar_and_empty_seeds(monkeypatch, tmp_path):
+    """单个整数种子与空种子集合都要能用（命令行侧始终是列表）。"""
+    calls = []
+    _patch_engine(monkeypatch, calls)
+    result = calib.engine_predict(_engine_sample(tmp_path), src={"x": 1}, plugins={"p": 1},
+                                  seeds=7)
+    assert calls == [(1, 7)] and result["seeds"] == [7]
+    calls.clear()
+    result = calib.engine_predict(_engine_sample(tmp_path), src={"x": 1}, plugins={"p": 1},
+                                  seeds=[])
+    assert calls == [(1, 0)] and result["seeds"] == [0]
+
+
+# ================================================================ 8. 不污染仓库数据目录
+def test_repo_data_dir_not_created():
+    if DATA_EXISTED:
+        pytest.skip("测试开始时 data/pvp_calibration 已存在（不是本测试创建的，不做断言）")
+    assert not os.path.exists(DATA_DIR), "测试不应在仓库 data/pvp_calibration 里写任何东西"
