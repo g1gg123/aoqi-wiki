@@ -1,7 +1,8 @@
 // 更新数据页的运行期自检（Node + 最小 DOM 桩 + fetch 桩，不连网络、不读真实数据）：
 //   node web/js/data/pages.selftest.mjs
-// 驱动真实模块 web/js/data/home.js 的 render：两张工具卡、表单与请求体、轮询与状态、
-// 合并后的最近任务表、日志尾部、离开页面停轮询。只断言接线与渲染结果，不测样式。
+// 驱动真实模块 web/js/data/home.js 的 render：三张工具卡（守阵 / 背包 / 精灵头像）的表单与请求体、
+// 第 4 张「新精灵检测与自动建模」卡的状态摘要与缺口明细、三个模型按钮的禁用态与请求体、
+// 轮询与状态、合并后的最近任务表、日志尾部、离开页面停轮询。只断言接线与渲染结果，不测样式。
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -95,17 +96,86 @@ const RUNNING_ROSTER = { job_id: ROSTER_ID, kind: "roster", state: "等待提权
 const FAILED_ROSTER = Object.assign({}, RUNNING_ROSTER, { pending: false, pid: 4322, finished: 1792400700,
   exit_code: 1, state: "失败" });
 
+// 第 4 张卡（新精灵检测与自动建模）的桩：默认全覆盖、dsh 可用、没有在跑的任务
+const MODEL_SCAN_ID = "20261124-160000";
+const MODEL_BUILD_ID = "20261124-161000";
+function modelStatus(extra) {
+  return Object.assign({
+    auto_scan_enabled: true,
+    dsh: { available: true, reason: null, script: "d.sh", bridge: "b.json" },
+    running: null,
+    jobs: [],
+    kinds: { scan: "刷新官方资源并扫描新精灵建模缺口", build: "调用 dsh 自动生成待验证 JSON 插件并过门禁" },
+    scan: {
+      known: true,
+      state: { known: true, version: "v-20261124", checked_at: "2026-11-24T15:00:00",
+        total: 190, covered: 190, partial: 0, unmodeled: 0,
+        auto_candidates: 0, manual_only: 0, added_races: [], offline_fallback: false },
+      report: null,
+      gaps: { auto_candidates: [], manual_only: [] },
+    },
+    last_build: null,
+    reload: { version: 0, job_id: null, reloaded_at: null },
+    notes: [],
+    job_dir: "C:/合成/cache/model-jobs",
+  }, extra || {});
+}
+function gapModel() {
+  const auto = [
+    { race_id: 7692, name: "幻月绽星·诺雅", quality: "SS", is_new: true,
+      clauses: ["攻击1位精灵，造成200%攻击伤害", "出手后，获得50点气势"],
+      entries: ["光影轮回之门"], hero_gaps: [{ skill_id: 307690, name: "新英雄技", desc: "出手后…" }] },
+    { race_id: 7690, name: "果宝特攻·果宝战神", quality: "SS", is_new: true,
+      clauses: ["某条未建模子句"], entries: [], hero_gaps: [] },
+  ];
+  const manual = [
+    { race_id: 7692, name: "幻月绽星·诺雅", quality: "SS", is_new: true,
+      reasons: ["元素技 507999 需要人工同步登记 inputs.ELEMENT_PLUGIN_SKILLS / ELEMENT_EMPOWERMENT_SKILLS"],
+      element_gaps: [{ skill_id: 507999 }], psychic_gaps: [], almighty_gaps: [] },
+  ];
+  return modelStatus({
+    scan: {
+      known: true,
+      state: { known: true, version: "v-20261124", checked_at: "2026-11-24T17:00:00",
+        total: 192, covered: 189, partial: 1, unmodeled: 2,
+        auto_candidates: 2, manual_only: 1, added_races: [7692, 7690], offline_fallback: false },
+      report: null,
+      gaps: { auto_candidates: auto, manual_only: manual },
+    },
+  });
+}
+function runningModel(kind, text) {
+  return Object.assign(gapModel(), {
+    running: { job_id: kind === "build" ? MODEL_BUILD_ID : MODEL_SCAN_ID, kind,
+      state: "运行中", text },
+  });
+}
+
 // 场景由测试自己摆：在跑的/已完成的任务与列表分开控制，避免依赖轮询次数
 const scenario = {
   arena: { kinds: KINDS, tasks: TASKS, jobs: [], running: null },
   roster: { kinds: ROSTER_KINDS, jobs: [], running: null },
+  model: modelStatus(),
 };
 const calls = [];
 globalThis.fetch = async (url, options) => {
   const target = String(url);
   calls.push({ url: target, options });
   let body;
-  if (target.startsWith("/api/arena/jobs/log")) {
+  if (target.startsWith("/api/model/sync/log")) {
+    body = { job_id: MODEL_BUILD_ID, lines: ["==== 自动建模 开始 ====", "模型行"] };
+  } else if (target.startsWith("/api/model/scan/start")) {
+    scenario.model = runningModel("scan", "正在扫描建模缺口…");
+    body = { job_id: MODEL_SCAN_ID, kind: "scan", state: "启动中" };
+  } else if (target.startsWith("/api/model/build/start")) {
+    scenario.model = runningModel("build", "正在dsh 自动建模…");
+    body = { job_id: MODEL_BUILD_ID, kind: "build", state: "启动中" };
+  } else if (target.startsWith("/api/model/reload")) {
+    scenario.model = Object.assign({}, scenario.model, { reload: { version: 3, job_id: "b9" } });
+    body = { reload: { version: 3, job_id: "b9", reloaded_at: 1792400000 }, notes: [] };
+  } else if (target.startsWith("/api/model/status")) {
+    body = scenario.model;
+  } else if (target.startsWith("/api/arena/jobs/log")) {
     body = { job_id: ARENA_ID, lines: ["==== 5 人试点 开始 ====", "守阵行"] };
   } else if (target.startsWith("/api/roster/jobs/log")) {
     body = { job_id: ROSTER_ID, lines: ["==== 更新背包与仓库灵初精灵 开始 ====", "背包行"] };
@@ -267,6 +337,106 @@ await flush();
 check("连点两行只显示最后一次的日志",
   all(box).some((node) => node.tagName === "pre" && directText(node).includes("背包行"))
   && !all(box).some((node) => node.tagName === "pre" && directText(node).includes("守阵行")));
+
+// ---------------------------------------------------------------- 第 4 张卡：新精灵检测与自动建模
+check("第 4 张卡：新精灵检测与自动建模", pageText().includes("新精灵检测与自动建模"));
+check("模型卡：资源版本与上次扫描", pageText().includes("资源版本：v-20261124")
+  && pageText().includes("上次扫描：2026-11-24T15:00:00"));
+check("模型卡：覆盖数与可自动/人工计数", pageText().includes("已覆盖 190/190")
+  && pageText().includes("可一键自动建模 0 只　需人工跟进 0 只"), pageText().slice(-600));
+check("模型卡：热重载版本 v0", pageText().includes("热重载版本：v0"));
+check("模型卡：dsh 桥接可用", pageText().includes("dsh 桥接：可用"));
+check("模型卡有扫描/建模/热重载三个按钮", buttons(box, "立即扫描新精灵").length === 1
+  && buttons(box, "一键自动建模").length === 1 && buttons(box, "热重载插件").length === 1);
+check("全覆盖时建模按钮禁用", buttons(box, "一键自动建模")[0].disabled === true);
+check("全覆盖时建模按钮 title 说明原因",
+  String(buttons(box, "一键自动建模")[0].attrs.title).includes("全部已覆盖"));
+check("全覆盖时说明没有未建模技能", pageText().includes("没有未建模技能：全部已覆盖"));
+check("模型卡有「启用智能体团队协作」复选框",
+  all(box).some((node) => node.tagName === "label"
+    && directText(node).includes("启用智能体团队协作")));
+
+// 切到「有缺口」：明细（NEW 标 / raceId / 中文摘要）出现，建模按钮启用
+scenario.model = gapModel();
+timers.handles[0].fn();
+await flush();
+const gapText = pageText();
+check("有缺口时列出两张清单", gapText.includes("缺口明细：可一键 2 只、需人工 1 只"));
+check("可一键清单标出 NEW", all(box).some((node) => node.tagName === "span" && directText(node) === "NEW"));
+check("缺口行带 raceId 与名称", gapText.includes("#7692 幻月绽星·诺雅"));
+check("缺口行带自动摘要", gapText.includes("缺词条：光影轮回之门")
+  && gapText.includes("缺英雄技 307690"));
+check("人工项带中文原因", gapText.includes("元素技需人工登记"));
+check("有缺口时建模按钮启用", buttons(box, "一键自动建模")[0].disabled === false);
+
+// 点「一键自动建模」：默认不带 agent_team；运行中按钮变「建模中…」
+buttons(box, "一键自动建模")[0].fire("click");
+await flush();
+const buildPosted = calls.filter((item) => item.url.startsWith("/api/model/build/start"));
+eq("点建模只发一次请求", buildPosted.length, 1);
+eq("建模默认不启用智能体团队", JSON.parse(buildPosted[0].options.body), {});
+check("建模启动后页面显示任务 id", pageText().includes(MODEL_BUILD_ID));
+check("运行中建模按钮变「建模中…」并禁用", buttons(box, "建模中…")[0].disabled === true);
+check("运行中扫描按钮禁用", buttons(box, "立即扫描新精灵")[0].disabled === true);
+check("运行中显示当前阶段", pageText().includes("正在dsh 自动建模"));
+check("运行中自动显示模型日志", all(box).some((node) => node.tagName === "pre"
+  && directText(node).includes("模型行")));
+
+// 勾选「启用智能体团队协作」再建模：请求体带 agent_team
+scenario.model = gapModel();
+timers.handles[0].fn();
+await flush();
+const teamLabel = all(box).find((node) => node.tagName === "label"
+  && directText(node).includes("启用智能体团队协作"));
+const teamCheck = all(teamLabel).find((node) => node.tagName === "input");
+check("团队协作复选框存在", Boolean(teamCheck));
+teamCheck.checked = true;
+buttons(box, "一键自动建模")[0].fire("click");
+await flush();
+const teamPosted = calls.filter((item) => item.url.startsWith("/api/model/build/start"));
+eq("勾选后建模请求带 agent_team",
+  JSON.parse(teamPosted[teamPosted.length - 1].options.body).agent_team, true);
+
+// 点「立即扫描新精灵」：请求体带 force:true；扫描中按钮变「扫描中…」
+scenario.model = gapModel();
+timers.handles[0].fn();
+await flush();
+buttons(box, "立即扫描新精灵")[0].fire("click");
+await flush();
+const scanPosted = calls.filter((item) => item.url.startsWith("/api/model/scan/start"));
+eq("点扫描只发一次请求", scanPosted.length, 1);
+eq("扫描请求体带 force", JSON.parse(scanPosted[0].options.body), { force: true });
+check("扫描启动后显示扫描任务", pageText().includes(MODEL_SCAN_ID) && pageText().includes("扫描中…"));
+
+// 点「热重载插件」：调接口并显示已重载版本号
+scenario.model = gapModel();
+timers.handles[0].fn();
+await flush();
+buttons(box, "热重载插件")[0].fire("click");
+await flush();
+check("点热重载调接口", calls.some((item) => item.url.startsWith("/api/model/reload")));
+check("热重载后显示已重载版本号", pageText().includes("已热重载插件，当前版本 v3"));
+check("热重载后摘要显示 v3", pageText().includes("热重载版本：v3"));
+
+// 最近建模任务列表：点一行读它的日志
+scenario.model = Object.assign(gapModel(), {
+  jobs: [
+    { job_id: MODEL_BUILD_ID, kind: "build", state: "已结束", exit_code: 0,
+      started: 1792402000, text: "已结束" },
+    { job_id: "20261124-150000", kind: "scan", state: "失败", exit_code: 5,
+      started: 1792401000, text: "失败：官方资源不可用" },
+  ],
+});
+timers.handles[0].fn();
+await flush();
+check("列出最近建模任务", pageText().includes("最近建模任务（点一行看日志）"));
+const modelRows = all(box).filter((node) => String(node.className || "").includes("model-job-row"));
+eq("最近建模任务列出两条", modelRows.length, 2);
+modelRows[0].fire("click");
+await flush();
+check("点建模任务行读它的日志",
+  calls.some((item) => item.url.startsWith("/api/model/sync/log?id=" + MODEL_BUILD_ID)));
+check("模型卡整段渲染没有 null/undefined", !/null|undefined/.test(pageText()));
 
 // 离开页面（hashchange）→ 停轮询
 fireWindow("hashchange");

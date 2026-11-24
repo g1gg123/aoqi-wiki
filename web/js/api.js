@@ -83,6 +83,15 @@ export const api = {
   avatarSync: (id) => getJSON("/api/avatar/sync" + query({ job: id })),
   avatarSyncLog: (id, lines) => getJSON("/api/avatar/sync/log" + query({ id, lines })),
   avatarSyncStart: (body) => postJSON("/api/avatar/sync/start", body || {}),
+  // 新精灵检测与一键自动建模（档位 A）：status 只读文件（不加载官方资源、绝不启动任务）；
+  // modelJob/modelLog 是任务状态与日志尾部；scan/build 起后台任务（不需要管理员）；
+  // reload 清缓存并重载插件注册表（自动建模后的手动按钮）
+  modelStatus: () => getJSON("/api/model/status"),
+  modelJob: (jobId) => getJSON("/api/model/sync" + query({ job: jobId })),
+  modelLog: (id, lines) => getJSON("/api/model/sync/log" + query({ id, lines })),
+  startModelScan: (body) => postJSON("/api/model/scan/start", body || {}),
+  startModelBuild: (body) => postJSON("/api/model/build/start", body || {}),
+  reloadModel: () => postJSON("/api/model/reload", {}),
   // 守阵精灵出场统计：task = 7 个任务之一或 all；group = base（按本体）/ race（按记录 raceId）
   arenaStats: (task, group, file) => getJSON("/api/arena/stats" + query(Object.assign({ task, group },
     file ? { file } : {}))),

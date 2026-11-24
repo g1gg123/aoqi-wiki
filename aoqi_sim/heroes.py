@@ -221,6 +221,18 @@ def build_hero_registry(path=None):
 HERO_PLUGINS = build_hero_registry()
 
 
+def reload_hero_registry(path=None):
+    """热重载英雄技插件注册表（自动建模写出新的 plugins/hero/*.json 后立刻生效）。
+
+    与 `assemble.reload_spirit_registries` 同一用法：给了 path 用它（测试里的临时目录），
+    否则按默认布局；`HERO_PLUGINS` 整体换引用（模块内部与 `inputs.heroes.HERO_PLUGINS`
+    都是按模块属性读，换引用没问题）。返回 {技能号: 插件}。
+    """
+    global HERO_PLUGINS
+    HERO_PLUGINS = build_hero_registry(path)
+    return HERO_PLUGINS
+
+
 def hero_skill_name(src, skill_id):
     """英雄技名称：优先取当前资源技能表，其次插件名，最后技能号。"""
     item = ((src or {}).get("skills") or {}).get(str(skill_id))

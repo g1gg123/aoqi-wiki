@@ -3,9 +3,10 @@
 // 两个「开始」按钮都禁用，后端也会跨两个任务目录再判一次。
 // 页面不加载官方资源：只看任务状态与日志尾部，数据本身在各自的页面里看。
 import { api } from "../api.js";
-import { el, fill, fmt, showError } from "../util.js";
+import { el, fill, fmt, keyActivate, showError } from "../util.js";
 import { getManifest, onManifestReload, statusText } from "../assets.js";
 import { absentText, coverageText, maybeStart } from "../avatar-sync.js";
+import * as modelSync from "../model-sync.js";
 import { formatTime, jobRequest, jobStateText, jobSummary } from "../arena/data.js";
 import { ARENA_HINT, ROSTER_HINT, doneText, mergeJobs, rosterRequest, runningOf, toolText } from "./jobs.js";
 
@@ -44,9 +45,10 @@ export async function render(c) {
   c.append(el("h2", {}, "更新数据　", el("a", { href: "#/" }, "← 返回查看器"),
     el("span", { class: "muted" }, "　触发本机抓包：排行榜守阵、背包与仓库灵初精灵")));
   c.append(el("div", { class: "notice" },
-    el("div", {}, "两项都要管理员权限：点开始后会弹出 Windows 管理员确认（UAC），请点『是』。"),
-    el("div", {}, "两处都用 pktmon 抓包，所以同一时间只能跑一个任务；"
-      + "跑的时候可以继续用电脑，完成后回这个页面看状态与日志。")));
+    el("div", {}, "守阵抓取与背包更新需要管理员权限：点开始后会弹出 Windows 管理员确认（UAC），请点『是』。"),
+    el("div", {}, "这两项都用 pktmon 抓包，所以同一时间只能跑一个任务；"
+      + "跑的时候可以继续用电脑，完成后回这个页面看状态与日志。"),
+    el("div", {}, "新精灵检测与自动建模不需要管理员，也不会和抓包任务互相阻塞。")));
   // 官方静态资源状态只在这里说一句（设计 §7.2：别的页面不为缺图报错，界面自动走 CSS + 文字降级）
   const assetStat = getManifest();
   const assetLine = el("div", { class: "asset-status" + (assetStat.available ? "" : " is-off") },
@@ -220,6 +222,182 @@ export async function render(c) {
     }
   });
 
+  // ---------------------------------------------------------------- 新精灵检测与自动建模卡
+  // 数据页不加载官方资源：只读 status（扫描状态 / 报告 / dsh 可用性）与任务日志。
+  // 轮询并入下面的 refreshOnce()（同一拍，不新增定时器）。
+  let modelData = null;
+  let modelLogId = null;
+  let selectedModelJob = null;                // 卡片里点选的建模任务（看它的日志）
+  const modelBox = el("div", {});
+  const modelGapsBox = el("div", {});
+  const modelRunBox = el("div", {});
+  const modelReloadNote = el("div", {});
+  const modelLogBox = el("div", { class: "muted" }, "建模任务运行后这里显示日志尾部。");
+  const modelScanBtn = el("button", { class: "primary" }, "立即扫描新精灵");
+  const modelBuildBtn = el("button", { class: "primary" }, "一键自动建模");
+  const modelReloadBtn = el("button", {}, "热重载插件");
+  const modelTeamCheck = el("input", { type: "checkbox" });   // 可选：让 dsh 用智能体团队协作
+
+  let modelLogSeq = 0;                        // 连点任务行时只认最后一次日志响应
+  const loadModelLog = async (jobId) => {
+    const token = ++modelLogSeq;
+    modelLogId = jobId;
+    try {
+      const data = await api.modelLog(jobId, 80);
+      if (token !== modelLogSeq) return;
+      fill(modelLogBox, el("h4", {}, "建模任务日志（" + jobId + "）"),
+        el("pre", { class: "job-log" }, (data.lines || []).join("\n")));
+    } catch (err) {
+      if (token !== modelLogSeq) return;
+      fill(modelLogBox, el("h4", {}, "建模任务日志（" + jobId + "）"),
+        el("div", { class: "muted" }, "读不到日志：" + message(err)));
+    }
+  };
+
+  const gapGroup = (title, rows, manual) => rows.length ? el("div", { class: "model-gap-group" },
+    el("div", { class: "muted" }, title),
+    el("ul", { class: "model-gap-list" }, rows.map((row) => el("li", {},
+      row.isNew ? el("span", { class: "data-new" }, "NEW") : null,
+      el("span", { class: "model-gap-name" }, "#" + (row.raceId === null ? "—" : row.raceId) + " " + row.name),
+      el("span", { class: "muted" }, "（" + row.quality + "）"),
+      el("div", { class: manual ? "model-gap-why" : "muted" }, row.summary),
+      row.details.length ? el("div", { class: "model-gap-detail" }, row.details.join("；")) : null)))) : null;
+
+  const drawModel = (st) => {
+    if (!st || st.error) {
+      fill(modelBox, el("div", { class: "error" }, "读取新精灵检测状态失败：" + message(st && st.error)));
+      modelScanBtn.disabled = false;
+      modelBuildBtn.disabled = true;
+      modelBuildBtn.setAttribute("title", "状态读不到：先确认本地服务与 /api/model/status 是否正常");
+      return;
+    }
+    modelData = st;
+    const counts = modelSync.gapCounts(st);
+    const running = modelSync.runningJob(st);
+    const reload = st.reload || {};
+    const dsh = st.dsh || {};
+    const version = Number(reload.version) || 0;
+    const lines = [
+      el("div", {}, "资源版本：" + (counts.version === null ? "—" : counts.version)
+        + "　上次扫描：" + (counts.checkedAt === null ? "—" : counts.checkedAt)
+        + (counts.offlineFallback === true ? "（用的是本地缓存）" : "")),
+      el("div", {}, "已覆盖 " + fmt(counts.covered) + "/" + fmt(counts.total)
+        + "（部分 " + fmt(counts.partial) + "、未建模 " + fmt(counts.unmodeled) + "）"),
+      el("div", {}, "可一键自动建模 " + fmt(counts.autoCount) + " 只　需人工跟进 "
+        + fmt(counts.manualCount) + " 只"
+        + (counts.addedCount === null ? "" : "　本次新增 " + counts.addedCount + " 只")),
+      el("div", {}, "热重载版本：v" + version),
+      el("div", { class: dsh.available ? "" : "muted" },
+        "dsh 桥接：" + (dsh.available ? "可用" : "不可用")
+        + (dsh.available ? "" : "（" + (dsh.reason || "原因未知") + "）")),
+    ];
+    const notes = Array.isArray(st.notes) ? st.notes : [];
+    if (notes.length) {
+      lines.push(el("div", { class: "model-notes muted" }, notes.map((note) => el("div", {}, note))));
+    }
+    fill(modelBox, lines);
+
+    // 缺口明细：可一键（纯声明式 JSON）/ 需人工（元素技、通灵、龙尊机制），默认展开
+    const rows = modelSync.gapRows(st);
+    const autoRows = rows.filter((row) => row.kind === "auto");
+    const manualRows = rows.filter((row) => row.kind === "manual");
+    if (autoRows.length || manualRows.length) {
+      fill(modelGapsBox, el("details", { class: "model-gaps", open: true },
+        el("summary", {}, "缺口明细：可一键 " + autoRows.length + " 只、需人工 " + manualRows.length + " 只"),
+        gapGroup("可一键自动建模（纯声明式 JSON，标「待验证」）", autoRows, false),
+        gapGroup("需人工处理（元素技 / 通灵 / 引擎机制）", manualRows, true)));
+    } else if (!counts.known) {
+      fill(modelGapsBox, el("div", { class: "muted" },
+        "还没有扫描过官方资源：先点『立即扫描新精灵』刷新扫描状态。"));
+    } else {
+      fill(modelGapsBox, el("div", { class: "muted" }, "没有未建模技能：全部已覆盖，无需建模。"));
+    }
+
+    // 运行状态 + 最近一次建模结果 + 最近任务（点一行看日志）
+    const runLines = [];
+    if (running) {
+      runLines.push(el("div", {}, "当前任务 " + (running.job_id || "—") + "："
+        + (running.text || running.state || "运行中")));
+    }
+    const summary = modelSync.buildSummaryText(st.last_build);
+    if (summary) {
+      runLines.push(el("div", {}, "最近建模：" + summary));
+      const added = st.last_build && Array.isArray(st.last_build.added_files) ? st.last_build.added_files : [];
+      if (added.length) runLines.push(el("div", { class: "muted" }, "新增「待验证」文件：" + added.join("、")));
+    } else {
+      runLines.push(el("div", { class: "muted" },
+        "还没有建模任务：扫描到可自动建模的缺口后，点『一键自动建模』。"));
+    }
+    runLines.push(el("div", { class: "muted" },
+      "dsh 的会话与日志可在 http://127.0.0.1:3080 查看；自动生成的插件一律标「待验证」，需人工核对后才会升级。"));
+    const jobs = (Array.isArray(st.jobs) ? st.jobs : []).slice(0, 8);
+    if (jobs.length) {
+      runLines.push(el("div", { class: "muted" }, "最近建模任务（点一行看日志）："));
+      runLines.push(el("div", { class: "model-job-list" }, jobs.map((job) => {
+        const pick = () => { selectedModelJob = job.job_id; loadModelLog(job.job_id); drawModel(modelData); };
+        return el("div", Object.assign({
+          class: "model-job-row" + (job.job_id === modelLogId ? " is-active" : ""),
+        }, keyActivate(pick, "查看建模任务 " + job.job_id)),
+        el("span", {}, (job.kind === "build" ? "建模 " : "扫描 ") + (job.job_id || "—")),
+        el("span", { class: "muted" }, "　" + (job.text || job.state || "—") + "　" + formatTime(job.started)));
+      })));
+    }
+    fill(modelRunBox, runLines);
+
+    // 按钮状态：运行中禁用「扫描」；「建模」还要求 dsh 可用 + 有可自动缺口
+    const decision = modelSync.canStartBuild(st);
+    modelBuildBtn.disabled = !decision.ok;
+    modelBuildBtn.setAttribute("title", decision.ok
+      ? "让 dsh 生成「待验证」JSON 插件并跑门禁（不需要管理员，几分钟）"
+      : String(decision.reason || ""));
+    modelBuildBtn.textContent = running && running.kind === "build" ? "建模中…" : "一键自动建模";
+    modelScanBtn.disabled = Boolean(running);
+    modelScanBtn.textContent = running && running.kind === "scan" ? "扫描中…" : "立即扫描新精灵";
+    modelReloadBtn.disabled = false;
+  };
+
+  modelScanBtn.addEventListener("click", async () => {
+    modelScanBtn.disabled = true;
+    try {
+      const res = await api.startModelScan({ force: true });
+      fill(modelRunBox, el("div", {}, "已启动扫描任务 " + res.job_id + "（" + res.state + "）"));
+      await refresh();
+    } catch (err) {
+      fill(modelRunBox, el("div", { class: "error" }, "启动扫描失败：" + message(err)));
+      modelScanBtn.disabled = false;
+    }
+  });
+
+  modelBuildBtn.addEventListener("click", async () => {
+    modelBuildBtn.disabled = true;
+    const team = Boolean(modelTeamCheck.checked);
+    try {
+      const res = await api.startModelBuild(team ? { agent_team: true } : {});
+      fill(modelRunBox, el("div", {}, "已启动建模任务 " + res.job_id + "（" + res.state + "）"
+        + (team ? "，启用智能体团队协作" : "")));
+      await refresh();
+    } catch (err) {
+      fill(modelRunBox, el("div", { class: "error" }, "启动建模失败：" + message(err)));
+      modelBuildBtn.disabled = false;
+    }
+  });
+
+  modelReloadBtn.addEventListener("click", async () => {
+    modelReloadBtn.disabled = true;
+    try {
+      const res = await api.reloadModel();
+      const state = (res && res.reload) || {};
+      const version = state.version === null || state.version === undefined ? "—" : state.version;
+      fill(modelReloadNote, el("div", { class: "notice" },
+        "已热重载插件，当前版本 v" + version + "；新增的精灵插件已生效。"));
+      await refresh();
+    } catch (err) {
+      fill(modelReloadNote, el("div", { class: "error" }, "热重载失败：" + message(err)));
+    } finally {
+      modelReloadBtn.disabled = false;
+    }
+  });
+
   c.append(el("div", { class: "data-cards" },
     el("div", { class: "data-card" },
       el("h3", {}, "更新排行榜守阵"),
@@ -240,10 +418,21 @@ export async function render(c) {
       avatarStatus,
       avatarReloadNote,
       el("div", { class: "controls" }, avatarBtn),
-      avatarLog)));
+      avatarLog),
+    el("div", { class: "data-card model-card" },
+      el("h3", {}, "新精灵检测与自动建模"),
+      el("div", { class: "muted" }, "官方出新精灵或新技能后，先在这里扫描建模缺口；"
+        + "可一键让 dsh 生成「待验证」的声明式 JSON 插件（纯数据、不碰引擎源码），"
+        + "生成后自动热加载，布阵页与精灵库不用刷新。"),
+      modelBox, modelGapsBox,
+      el("div", { class: "controls" }, modelScanBtn, modelBuildBtn,
+        el("label", {}, modelTeamCheck, " 启用智能体团队协作")),
+      el("div", { class: "controls" }, modelReloadBtn),
+      modelRunBox, modelReloadNote, modelLogBox)));
 
   c.append(el("h2", {}, "最近更新任务"),
-    el("div", { class: "muted" }, "两类任务合并、按开始时间倒序；点一行看它的日志尾部。"),
+    el("div", { class: "muted" }, "守阵与背包两类任务合并、按开始时间倒序；点一行看它的日志尾部。"
+      + "（新精灵建模任务在上一张卡里单独列出。）"),
     dirBox, listBox, logBox);
 
   let logSeq = 0;                            // 日志请求序号：连点任务行时只认最后一次
@@ -317,19 +506,23 @@ export async function render(c) {
   }
 
   async function refreshOnce() {
-    let arenaData, rosterData, avatarState;
+    let arenaData, rosterData, avatarState, modelState;
     try {
-      const both = await Promise.all([api.arenaJobs(), api.rosterJobs(),
-        api.avatarStatus().catch((err) => ({ error: err }))]);
-      arenaData = both[0];
-      rosterData = both[1];
-      avatarState = both[2];
+      // 建模状态并入同一拍（不新增定时器）；接口单独失败只让那张卡显示错误，不拖垮整页
+      const results = await Promise.all([api.arenaJobs(), api.rosterJobs(),
+        api.avatarStatus().catch((err) => ({ error: err })),
+        api.modelStatus().catch((err) => ({ error: err }))]);
+      arenaData = results[0];
+      rosterData = results[1];
+      avatarState = results[2];
+      modelState = results[3];
     } catch (err) {
       fill(listBox, el("div", { class: "error" }, "读取任务状态失败：" + message(err)));
       return;
     }
     if (!formBuilt) { buildArenaForm(arenaData); formBuilt = true; }
     drawAvatar(avatarState);
+    drawModel(modelState);
     const groups = [
       { tool: "arena", kinds: arenaData.kinds || arenaKinds, jobs: arenaData.jobs || [],
         running: arenaData.running || null },
@@ -351,6 +544,10 @@ export async function render(c) {
     // 运行中的任务自动显示日志；否则显示选中的那一条
     const show = runningOf(groups) || lastRows.find((row) => row.job.job_id === selected) || null;
     if (show) await loadLog(show);
+    // 建模任务日志：正在跑的建模优先，其次卡片里点选的那条（同一拍内拉，不另起定时器）
+    const runningModel = modelSync.runningJob(modelState);
+    const modelJobId = (runningModel && runningModel.job_id) || selectedModelJob;
+    if (modelJobId && (runningModel || modelJobId !== modelLogId)) await loadModelLog(modelJobId);
   }
 
   // 从头像补齐完成到「无刷新换图」：清单重新加载 → 这一页只更新状态行与卡片（页面没有头像，

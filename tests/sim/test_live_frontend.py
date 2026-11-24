@@ -123,4 +123,4 @@ def test_live_styles_present():
 def test_existing_frontend_selftests_unaffected():
     """现有前端自检不受影响（新增页面不改它们的公共部分）。"""
     _selftest("web/js/arena/data.selftest.mjs", "通过 148/148")
-    _selftest("web/js/data/pages.selftest.mjs", "通过 57/57")
+    _selftest("web/js/data/pages.selftest.mjs", "通过 92/92")

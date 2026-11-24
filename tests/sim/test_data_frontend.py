@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""更新数据页（#/data）：纯函数自检 + 页面运行期自检（Node）+ 路由/接口/静态接线检查。"""
+"""更新数据页（#/data）：纯函数自检 + 页面运行期自检（Node）+ 路由/接口/静态接线检查。
+
+第 4 张卡「新精灵检测与自动建模」的自检在 web/js/model-sync.selftest.mjs（纯函数与挂载控制器），
+页面级渲染与按钮状态在 web/js/data/pages.selftest.mjs。"""
 import io
 import os
 import shutil
@@ -37,8 +40,16 @@ def test_data_jobs_selftest():
 def test_data_page_runtime_selftest():
     """页面运行期自检（最小 DOM 桩 + fetch 桩）：两张工具卡与表单默认态、两个请求体、
     轮询与运行中/已完成/失败状态、合并任务表、任务目录、日志尾部、连点只认最后一次、
-    离开页面停轮询、页面文字里没有 null（57 项断言）。"""
-    _selftest("web/js/data/pages.selftest.mjs", "通过 57/57")
+    离开页面停轮询、页面文字里没有 null；第 4 张「新精灵检测与自动建模」卡的状态摘要、
+    缺口明细（NEW 标）、三个按钮的禁用态与请求体、运行中阶段与日志、点选任务看日志（92 项断言）。"""
+    _selftest("web/js/data/pages.selftest.mjs", "通过 92/92")
+
+
+@pytest.mark.skipif(_node() is None, reason="环境里没有 node（保留命令：node web/js/model-sync.selftest.mjs）")
+def test_model_sync_selftest():
+    """新精灵检测与自动建模的纯函数 + 挂载控制器（113 项断言）：缺口计数与明细、可建模判定、
+    提示条四态（运行中 / 刚热加载 / 有缺口 / 零噪音）、建模摘要、3 秒轮询与 dispose 清理。"""
+    _selftest("web/js/model-sync.selftest.mjs", "通过 114/114")
 
 
 def test_data_route_registered_and_home_entry():
@@ -85,6 +96,37 @@ def test_data_page_static_wiring():
     css = _read("web", "app.css")
     for needle in (".data-cards", ".data-card", ".job-log"):
         assert needle in css, needle
+
+
+def test_model_card_static_wiring():
+    """第 4 张卡与 model-sync 的静态接线：接口名、无 DOM 字符串注入、样式类、两个模拟页挂载。"""
+    api = _read("web", "js", "api.js")
+    for name in ("modelStatus:", "modelJob:", "modelLog:", "startModelScan:",
+                 "startModelBuild:", "reloadModel:"):
+        assert name in api, name
+    server = _read("aoqi_sim", "webserver.py")
+    for path in ('"/api/model/status"', '"/api/model/sync"', '"/api/model/sync/log"',
+                 '"/api/model/scan/start"', '"/api/model/build/start"', '"/api/model/reload"'):
+        assert path in server, path
+    page = _read("web", "js", "data", "home.js")
+    for needle in ("新精灵检测与自动建模", "立即扫描新精灵", "一键自动建模", "热重载插件",
+                   "启用智能体团队协作", "api.modelStatus", "api.startModelScan",
+                   "api.startModelBuild", "api.reloadModel", "api.modelLog",
+                   "http://127.0.0.1:3080", "clearInterval"):
+        assert needle in page, needle
+    # 红线：一律走 util 的 el/fill，不写 DOM 字符串、不直接造元素
+    for source in (page, _read("web", "js", "model-sync.js"),
+                   _read("web", "js", "sim", "home.js"), _read("web", "js", "sim", "editor.js")):
+        assert "document.createElement" not in source and "innerHTML" not in source
+        assert "insertAdjacentHTML" not in source and "outerHTML" not in source
+    css = _read("web", "app.css")
+    for needle in (".model-gaps", ".model-gap-list", ".data-new", ".model-job-row",
+                   ".asset-sync.is-warn", ".asset-sync.is-muted"):
+        assert needle in css, needle
+    for relative in (("web", "js", "sim", "home.js"), ("web", "js", "sim", "editor.js")):
+        source = _read(*relative)
+        for needle in ("mountModelBanner", "modelSyncBar"):
+            assert needle in source, (relative, needle)
 
 
 def test_roster_wrapper_window_stays_visible():

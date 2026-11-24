@@ -5,6 +5,7 @@ import { api } from "../api.js";
 import { attrIcon, avatar } from "../assets.js";
 import { el, fill, shortName, showError } from "../util.js";
 import { banner, maybeStart, onPageManifestReload } from "../avatar-sync.js";
+import { mountModelBanner } from "../model-sync.js";
 import { AFFIXES, TRIAL_SCENE } from "./consts.js";
 import * as S from "./side.js";
 import { getLoadWarnings, getState, setSide, sideOf } from "./store.js";
@@ -33,11 +34,12 @@ export async function render(c, params) {
   const returnLabel = isTrialReplay ? "← 返回试用回放" : "← 返回主界面";
   const data = await loadCatalogData();
   const catalog = await loadCatalog();
-  const baseOf = S.baseOfMap(catalog);
+  // 这四个映射都随热重载（onReload）重新赋值：新精灵要能立刻出现在精灵库并拖上阵
+  let baseOf = S.baseOfMap(catalog);
   // 去重身份（把官方形态组算同一只）只用于「能不能同时上阵」；PVP 实例匹配仍用 baseOf（皮肤本体）
-  const dedupeOf = S.dedupeMap(catalog);
-  const names = Object.fromEntries(catalog.map((p) => [p.race_id, p.name]));
-  const byRace = Object.fromEntries(catalog.map((p) => [p.race_id, p]));
+  let dedupeOf = S.dedupeMap(catalog);
+  let names = Object.fromEntries(catalog.map((p) => [p.race_id, p.name]));
+  let byRace = Object.fromEntries(catalog.map((p) => [p.race_id, p]));
   // 布阵格元信息（属性／基础职业／全部特殊职业）：图鉴一次装入；皮肤与 PVP 对手这类不在
   // [灵初] 列表里的 race 只补一次（ensureSideMeta），渲染始终同步，拖拽中不换 DOM。
   let metaIndex = buildIndex(catalog);
@@ -64,11 +66,12 @@ export async function render(c, params) {
   const msg = el("div", {});
   const warnBox = el("div", {});
   const syncBar = el("div", {});              // 头像补齐状态一行（同步中 / 刚完成 / 失败）
+  const modelSyncBar = el("div", {});         // 新精灵检测/自动建模一行（运行中 / 刚热加载 / 有缺口）
   const left = el("div", { class: "sim-side-panel sim-card" });
   const mid = el("div", { class: "sim-board-panel" });
   const right = el("div", { class: "sim-card sim-library-panel" });
   c.replaceChildren(el("h2", {}, (team === 0 ? "左阵（我方）" : "右阵（敌方）") + " 布阵　",
-    el("a", { href: returnHref }, returnLabel)), msg, warnBox, syncBar,
+    el("a", { href: returnHref }, returnLabel)), msg, warnBox, syncBar, modelSyncBar,
     el("div", { class: "sim-editor" }, left, mid, right));
 
   const scene = () => (isTrialReplay ? { name: TRIAL_SCENE, lineup: null } : (scenes.find((s) => s.name === getState().scene) || { name: TRIAL_SCENE, lineup: null }));
@@ -975,6 +978,8 @@ export async function render(c, params) {
 
   // 精灵库句柄：头像补齐后只需 `refresh()`（只重画列表，不动筛选与页码——`st` 在 createLibrary 闭包里）
   let libHandle = null;
+  // 热重载后重拉到的图鉴（新精灵插件 / 新图鉴记录）：重建精灵库时直接用它，绕过模块级缓存
+  let catalogFresh = null;
 
   async function drawRight() {
     if (isPvp() && team === 0) { await renderPvpLeft(right, redraw, { handleDrop, baseOf }); return; }
@@ -982,6 +987,7 @@ export async function render(c, params) {
     libHandle = await createLibrary(right, {
       team,
       groups: data.groups,
+      catalog: catalogFresh || undefined,
       onDropTarget: handleDrop,
       onPick: (pet) => {
         const target = selected == null ? nextEmpty(sideOf(team)) : selected;
@@ -1020,6 +1026,33 @@ export async function render(c, params) {
   onPageManifestReload(c, () => {
     redraw();
     if (libHandle && typeof libHandle.refresh === "function") libHandle.refresh();
+  });
+  // 新精灵检测/自动建模：首次拉一次状态，任务在跑就每 3 秒跟进度；切页面（hashchange）自动清理定时器。
+  // 热重载生效后重拉一次图鉴并重建精灵库（新精灵不用整页刷新就能拖上阵）。
+  mountModelBanner(modelSyncBar, {
+    onReload: async () => {
+      try {
+        const fresh = await api.catalog();
+        if (fresh && Array.isArray(fresh.pets)) {
+          // 名称 / 本体 / 去重身份 / 元信息一起换掉，精灵库与九宫格都按新图鉴显示
+          catalogFresh = fresh;
+          baseOf = S.baseOfMap(fresh.pets);
+          dedupeOf = S.dedupeMap(fresh.pets);
+          names = Object.fromEntries(fresh.pets.map((p) => [p.race_id, p.name]));
+          byRace = Object.fromEntries(fresh.pets.map((p) => [p.race_id, p]));
+          metaIndex = buildIndex(fresh.pets);
+        }
+      } catch (err) {
+        catalogFresh = null;                       // 拉不到就退回旧图鉴，不影响已有布局
+      }
+      try {
+        await drawRight();
+        redraw();
+        info("新精灵插件已热加载：图鉴与精灵库已就地刷新");
+      } catch (err) {
+        // 重建失败保持原界面（提示条仍写着已热加载，用户可手动刷新）
+      }
+    },
   });
   // 打开布阵页时自动查一次「有没有新精灵没有头像」：满足条件才起一次后台补齐（失败不弹错）
   let lastStatus = null;

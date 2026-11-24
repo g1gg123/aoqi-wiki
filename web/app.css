@@ -1018,9 +1018,28 @@ tr.arena-active td { background: var(--mid); }
 .data-card h3 { margin: 0 0 6px; font-size: 14px; color: var(--accent); }
 .data-card h4 { margin: 10px 0 4px; font-size: 13px; }
 .data-card .data-job-kind { margin-right: 10px; white-space: nowrap; }
+/* 新精灵检测与自动建模卡：缺口明细与日志较长，占整行更好读 */
+.data-card.model-card { flex: 1 1 100%; }
 .job-log { max-height: 240px; overflow: auto; background: rgba(0, 0, 0, .34); border: 1px solid var(--line-soft);
   padding: 4px 6px; font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 0; border-radius: 6px;
   color: #d9cba8; }
+/* 新精灵检测与自动建模卡：缺口明细（可一键 / 需人工）与最近建模任务，长名称允许换行 */
+.model-gaps { margin: 6px 0; font-size: 12px; }
+.model-gaps summary { cursor: pointer; color: var(--muted); margin-bottom: 4px; }
+.model-gap-group { margin: 6px 0 2px; }
+.model-gap-list { margin: 4px 0 4px 18px; padding: 0; }
+.model-gap-list li { margin: 4px 0; overflow-wrap: anywhere; }
+.model-gap-list .model-gap-name { color: var(--text); }
+.model-gaps .data-new { display: inline-block; font-size: 10px; line-height: 1.4; padding: 0 3px;
+  margin-right: 4px; border: 1px solid var(--warn); border-radius: 4px; color: var(--warn); }
+.model-gap-why { color: var(--warn); font-size: 11.5px; }
+.model-gap-detail { color: var(--muted); font-size: 11px; margin-top: 1px; }
+.model-notes { margin: 4px 0; font-size: 11.5px; }
+.model-job-list { margin: 2px 0 6px; }
+.model-job-row { font-size: 12px; padding: 2px 4px; border-left: 3px solid transparent; cursor: pointer;
+  border-radius: 4px; overflow-wrap: anywhere; }
+.model-job-row:hover, .model-job-row:focus { background: rgba(255, 255, 255, .03); }
+.model-job-row.is-active { border-left-color: var(--accent); background: rgba(255, 255, 255, .04); }
 
 /* 精灵出场统计页（#/arena/stats）：格子里要显示外观明细，允许换行 */
 .arena-stats td { white-space: normal; }
@@ -1066,6 +1085,8 @@ tr.arena-active td { background: var(--mid); }
 .asset-sync.is-busy { color: var(--accent); }
 .asset-sync.is-done { color: var(--hp); }
 .asset-sync.is-error { color: var(--warn); }
+.asset-sync.is-warn { color: var(--warn); }
+.asset-sync.is-muted { color: var(--muted); }
 
 /* 窄屏顶栏：隐藏装饰圆环与长提示，保证不横向溢出 */
 @media (max-width: 640px) {

@@ -3,6 +3,7 @@ import { api } from "../api.js";
 import { pvpLabel } from "../arena/data.js";
 import { el, fill, fmt, shortName, showError } from "../util.js";
 import { banner, maybeStart, onPageManifestReload } from "../avatar-sync.js";
+import { mountModelBanner } from "../model-sync.js";
 import { AFFIXES, TRIAL_SCENE, WHITEBOARD_RACE } from "./consts.js";
 import { counts, elementOverridesOf, elementSkillOf, gridHighlights, lineupErrors, normalizeSide, psychicOf, schemeState, selfElementSkillsOf } from "./side.js";
 import { getState, rememberRequest, setSide, setState, sideOf } from "./store.js";
@@ -344,8 +345,9 @@ export async function render(c) {
   let elementSkills = [], selfSkills = [];
   const top = el("div", {});
   const syncBar = el("div", {});                  // 头像补齐状态一行（同步中 / 刚完成 / 失败）
+  const modelSyncBar = el("div", {});             // 新精灵检测/自动建模一行（运行中 / 刚热加载 / 有缺口）
   c.replaceChildren(el("h2", {}, "试用模拟　", el("a", { href: "#/" }, "← 返回查看器")),
-    el("div", { class: "notice" }, "独立运行结果未经整场验证，仅供参考"), syncBar, top);
+    el("div", { class: "notice" }, "独立运行结果未经整场验证，仅供参考"), syncBar, modelSyncBar, top);
   try {
     const catalog = await loadCatalog();
     scenes = (await api.presets()).scenes;
@@ -484,6 +486,21 @@ export async function render(c) {
   }
   await draw();
 
+  // 新精灵检测/自动建模：首次拉一次状态，任务在跑就每 3 秒跟进度；切页面（hashchange）自动清理定时器。
+  // 热重载生效后就地重画两张阵容卡（新精灵插件不必整页刷新）。
+  mountModelBanner(modelSyncBar, {
+    onReload: async () => {
+      try {
+        // 重拉一次图鉴（名字与元信息）：新精灵插件生效后，阵容卡与格子显示的就是新数据
+        const fresh = await api.catalog();
+        if (fresh && Array.isArray(fresh.pets)) {
+          names = Object.fromEntries(fresh.pets.map((p) => [p.race_id, p.name]));
+          metaIndex = buildIndex(fresh.pets);
+        }
+      } catch (err) { /* 拉不到就按旧图鉴重画，不影响现有布局 */ }
+      draw().catch(() => {});
+    },
+  });
   // 头像补齐完成 → 清单重新加载 → 同一份 draw() 就地重绘（不刷新页面；格子尺寸写死，布局不跳）
   onPageManifestReload(c, () => { draw().catch(() => {}); });
   // 打开页面时自动查一次「有没有新精灵没有头像」：满足条件才起一次后台补齐（失败不弹错）

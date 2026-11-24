@@ -10,6 +10,7 @@ import datetime
 import functools
 import inspect
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -35,6 +36,7 @@ from . import arena_config
 from . import arena_jobs
 from . import avatar_jobs
 from . import forms as forms_mod
+from . import model_jobs, model_sync
 from . import roster_jobs
 from . import trial_replay, webdata, webjobs
 from .lineup import (PVP_SCENES, SCENE_LINEUPS, SIDE_NAMES, WHITEBOARD_RACE, LineupError,
@@ -60,12 +62,16 @@ ROSTER_JOB_RUNNER = None
 # 头像补齐任务的启动方式：None = avatar_jobs.default_runner（不需要管理员、无窗口）。
 # 测试里 monkeypatch 成假函数，**绝不真起 FFDec、不触网**。
 AVATAR_JOB_RUNNER = None
+# 新精灵自动建模任务的启动方式：None = model_jobs.default_runner（不需要管理员、无窗口）。
+# 测试里 monkeypatch 成假函数，**绝不真起子进程、绝不真调 dsh**。
+MODEL_JOB_RUNNER = None
 # 实时对手采集器单例：None = 第一次用到时按 `aoqi_sim.live.LiveWatcher` 建（**import 时不建线程**）。
 # 测试里 monkeypatch 这个模块级变量（或 `_live_watcher`）换成假采集器。
 LIVE_WATCHER = None
 # 「查 → 建」的串行化：HTTP 层是多线程的，两个请求同时第一次进 `_live_watcher` 不能各建一个采集器
 # （那会各起一个后台线程、泄漏一个）。与抓取任务的 `_START_LOCK` 同一写法。
 _LIVE_LOCK = threading.Lock()
+_LOG = logging.getLogger(__name__)
 
 
 class RawResponse(object):
@@ -99,6 +105,10 @@ class SimContext(object):
         self._loaded = None
         self._plugins = self._presets = self._pairs = None
         self.summon_warning = None
+        # 热重载：自动建模写出新插件后，不重启服务就让它生效（见 reload / reload_if_needed）
+        self._reload_version = 0
+        self._reloaded_job_id = None
+        self._last_reloaded_at = None
 
     def _default_loader(self):
         from aoqi_client.resources import Downloader, fetch_all
@@ -169,6 +179,53 @@ class SimContext(object):
                 self._pairs = False
                 self.summon_warning = "召唤表不可用，跳过契约合法性检查：%s" % e
         return self._pairs or None
+
+    def reload_state(self):
+        """热重载的即时状态（网页据此判断「刚写的插件生效了没有」）。"""
+        return {"version": self._reload_version, "job_id": self._reloaded_job_id,
+                "reloaded_at": self._last_reloaded_at}
+
+    def reload(self, include_sources=True, job_id=None):
+        """清掉常驻缓存并**就地重载插件注册表**（自动建模后不用重启网页服务）。
+
+        - `include_sources=True` 时连官方资源一起丢掉（资源版本可能变了，下次调用重新解析）；
+        - 插件注册表当场重载：`assemble.reload_spirit_registries` 与 `heroes.reload_hero_registry`，
+          新写的 `plugins/spirits|hero|entries` JSON 立刻生效；
+        - 目录不存在（测试里的临时 `program_dir`、只起查看器）时**安全回退**到默认插件布局；
+        - 重载失败只记警告并保留旧注册表，绝不因为重载失败把服务打挂。
+        返回 `reload_state()`。
+        """
+        from .assemble import reload_spirit_registries
+        from .heroes import reload_hero_registry
+
+        program = os.path.abspath(self.program_dir)
+        spirits_dir = os.path.join(program, "plugins", "spirits")
+        hero_dir = os.path.join(program, "plugins", "hero")
+        with self._lock:
+            self._plugins = None
+            self._presets = None
+            self._pairs = None
+            self.summon_warning = None
+            if include_sources:
+                self._loaded = None
+            try:
+                reload_spirit_registries(spirits_dir if os.path.isdir(spirits_dir) else None)
+            except Exception as exc:                      # noqa: BLE001 - 重载失败保留旧注册表
+                _LOG.warning("重载精灵插件注册表失败（保留旧注册表）：%s", exc)
+            try:
+                reload_hero_registry(hero_dir if os.path.isdir(hero_dir) else None)
+            except Exception as exc:                      # noqa: BLE001 - 同上
+                _LOG.warning("重载英雄技插件注册表失败（保留旧注册表）：%s", exc)
+            self._reload_version += 1
+            self._reloaded_job_id = job_id
+            self._last_reloaded_at = time.time()
+            return self.reload_state()
+
+    def reload_if_needed(self, job_id, should_reload):
+        """有该重载的新任务、且这个任务还没重载过时自动重载一次；否则只返回当前状态。"""
+        if should_reload and job_id and job_id != self._reloaded_job_id:
+            return self.reload(include_sources=True, job_id=job_id)
+        return self.reload_state()
 
 
 def _skill_no(pet, field):
@@ -1097,11 +1154,15 @@ def _element_skills(sim):
         item = skills.get(str(sid)) or {}
         transform = transform_skill(src, sid) or {}
         official_type = transform_type(src, sid)
-        modeled = (sid in ELEMENT_SKILLS and not skill.get("unmodeled")) or sid in ELEMENT_EMPOWERMENT_SKILLS
+        # 2026-11-24：通用元素技（ELEMENT_SKILLS）、专用元素技插件与赋能技都算已建模；
+        # 幻元技走 self_skills（配置驱动），这里也不应报未建模。
+        modeled = bool((sid in ELEMENT_SKILLS and not skill.get("unmodeled"))
+                       or sid in ELEMENT_EMPOWERMENT_SKILLS
+                       or official_type == 2)
         # 未建模原因：硬编码表里有 unmodeled 的写那段文字；不在两个硬编码集合里的按官方类型给中文原因
         if sid in ELEMENT_SKILLS:
             unmodeled_reason = skill.get("unmodeled")
-        elif sid in ELEMENT_EMPOWERMENT_SKILLS:
+        elif sid in ELEMENT_EMPOWERMENT_SKILLS or official_type == 2:
             unmodeled_reason = None
         elif official_type == 0:
             unmodeled_reason = "只按官方配置改属性，其余效果未建模"
@@ -1125,6 +1186,7 @@ def _element_skills(sim):
         attributes = [{"index": index, "element": str(element), "name": jobs.element_name(element)}
                       for index, element in enumerate(item.get("attributes") or [])]
         self_skills.append({"id": number, "name": item.get("name") or "未知",
+                            "modeled": True,
                             "attributes": attributes, "holders": list(holders.get(number) or [])})
     self_skills.sort(key=lambda row: row["id"] if isinstance(row["id"], int) else 0)
     return {"skills": out, "self_skills": self_skills}
@@ -2795,6 +2857,165 @@ def _roster_jobs_start(sim, body, headers=None):
     return {"job_id": job_id, "state": "等待提权"}
 
 
+# ---------------------------------------------------------------- 新精灵自动探测与一键自动建模
+
+class ModelJobError(WebDataError):
+    """建模接口的 400：带一个 `code`（`running` / `no_dsh` / `launch` / `bad_args`）供前端区分。"""
+
+    def __init__(self, message, code=None):
+        super(ModelJobError, self).__init__(message)
+        self.code = code
+
+
+def _model_dirs(sim, program_dir):
+    """建模相关的目录：程序目录、缓存目录、任务目录（`<缓存>/model-jobs`）、图鉴输出目录。
+
+    `sim` 为 None（只起查看器、不启用模拟）时按 `program_dir` 推：缓存目录就当
+    `<程序目录>/cache`，这样 `/api/model/status` 在没有 SimContext 的测试里也能跑
+    （它只读文件，不加载官方资源）。
+    """
+    program = os.path.abspath(sim.program_dir if sim is not None else program_dir)
+    cache = os.path.abspath(sim.cache_dir) if sim is not None else os.path.join(program, "cache")
+    return {"program": program, "cache": cache, "job_dir": model_jobs.jobs_dir(cache),
+            "out": os.path.join(program, "output")}
+
+
+def _model_jobs_list(directory, limit=20):
+    """建模任务列表（`limit=None` 看全部，互斥判定要用全部）。"""
+    return model_jobs.list_jobs(directory, model_jobs.pid_alive, limit=limit)
+
+
+def _model_running(directory):
+    """正在跑的建模任务（没有就是 None）。"""
+    return model_jobs.running_job(_model_jobs_list(directory, limit=None))
+
+
+def _reload_state_of(sim):
+    return sim.reload_state() if sim is not None else None
+
+
+def _model_status(sim, program_dir, auto=False):
+    """GET /api/model/status：只读扫描状态 / 报告 / dsh 可用性；顺带把该热重载的重载掉。
+
+    **不加载官方资源**（不碰 `SimContext.src()`）、**绝不触发扫描**；唯一副作用是
+    「最新一次成功的扫描/建模还没重载」时调一次 `sim.reload_if_needed`（清缓存 + 重载注册表）。
+    """
+    dirs = _model_dirs(sim, program_dir)
+    reload_state = _reload_state_of(sim)
+    pending = model_jobs.reload_candidate(dirs["job_dir"], reload_state)
+    if pending is not None and sim is not None:
+        sim.reload_if_needed(pending["job_id"], True)
+        reload_state = _reload_state_of(sim)
+    return model_jobs.status_summary(dirs["program"], dirs["cache"], enabled=bool(auto),
+                                     running=_model_running(dirs["job_dir"]),
+                                     reload_state=reload_state)
+
+
+def _model_job_status(sim, program_dir, job_id=None):
+    """GET /api/model/sync：一条任务的运行状态（缺 `job` 用正在跑的那条 / 最近一条）。"""
+    dirs = _model_dirs(sim, program_dir)
+    jobs = _model_jobs_list(dirs["job_dir"], limit=None)
+    if job_id not in (None, ""):
+        text = str(job_id)
+        if not webjobs.JOB_ID_RE.match(text):
+            raise WebDataError("任务 id 不合法（只允许数字、字母、下划线和连字符）：%s" % job_id)
+        entry = next((item for item in jobs if item.get("job_id") == text), None)
+        if entry is None:
+            raise NotFound("找不到建模任务：%s" % text)
+    else:
+        entry = model_jobs.running_job(jobs) or (jobs[0] if jobs else None)
+        if entry is None:
+            raise NotFound("还没有建模任务")
+    summary = model_jobs.job_summary(entry)
+    if sim is not None and entry.get("finished") \
+            and model_sync.int_or_none(entry.get("exit_code")) == 0:
+        pending = model_jobs.reload_candidate(dirs["job_dir"], sim.reload_state())
+        if pending is not None and pending["job_id"] == entry.get("job_id"):
+            sim.reload_if_needed(pending["job_id"], True)
+    summary["reload"] = _reload_state_of(sim)
+    return summary
+
+
+def _model_job_log(sim, program_dir, job_id, lines=None):
+    """GET /api/model/sync/log：日志尾部（id 非法 400、日志不存在 404）。"""
+    if not job_id:
+        raise WebDataError("缺少任务 id（id）")
+    dirs = _model_dirs(sim, program_dir)
+    try:
+        tail = model_jobs.log_tail(dirs["job_dir"], job_id, lines)
+    except ValueError as exc:
+        raise WebDataError(str(exc))
+    return {"job_id": job_id, "lines": tail}
+
+
+def _reserve_model_job(dirs, params):
+    """在 `_START_LOCK` 里占位一个建模任务：返回 `(job_id, 占位状态, 参数)`。
+
+    HTTP 层是多线程的，「查有没有任务在跑 → 定 id → 写占位」必须串行，否则两次并发 POST
+    会算出同一个任务 id、抢同一份状态文件。建模任务**只和自己互斥**：抓包任务要 pktmon +
+    管理员，与建模互不影响，所以这里不查 `_running_capture_job`。
+    """
+    directory = dirs["job_dir"]
+    with _START_LOCK:
+        current = _model_running(directory)
+        if current is not None:
+            raise ModelJobError("已有建模任务在运行（%s，%s）"
+                                % (current.get("job_id"), current.get("state")), code="running")
+        os.makedirs(directory, exist_ok=True)
+        base_id = model_jobs.new_job_id(time.time())
+        job_id, index = base_id, 1
+        while os.path.exists(os.path.join(directory, job_id + ".json")):
+            index += 1
+            job_id = "%s-%d" % (base_id, index)
+        args = dict(params, out=dirs["out"], cache=dirs["cache"])
+        placeholder = webjobs.pending_state(job_id, params["kind"], args)
+        placeholder["progress"] = {"stage": "resources" if params["kind"] == "scan"
+                                   else "snapshot"}
+        _write_job_state(directory, job_id, placeholder)
+    return job_id, placeholder, args
+
+
+def _model_job_start(sim, kind, body, headers=None):
+    """POST /api/model/{scan,build}/start：写占位状态 → **不提权**启动 `tools/model/run_job.py`。
+
+    「已有任务在跑 / 参数不合法 / 没有 dsh」都在**起进程之前**用中文 400 拒绝（带 `code`）。
+    测试注入 `MODEL_JOB_RUNNER` 时跳过 dsh 可用性检查（既不读用户主目录，也不起进程）。
+    """
+    _check_local_origin(headers)
+    if sim is None:
+        raise SimUnavailable("服务未启用模拟功能")
+    try:
+        params = model_jobs.validate_start(kind, body)
+    except ValueError as exc:
+        raise ModelJobError(str(exc), code="bad_args")
+    dirs = _model_dirs(sim, None)
+    dsh = model_jobs.dsh_availability()
+    if kind == "build" and MODEL_JOB_RUNNER is None and not dsh["available"]:
+        raise ModelJobError(dsh["reason"] or "本机没有可用的 dsh 派发脚本", code="no_dsh")
+    job_id, placeholder, args = _reserve_model_job(dirs, params)
+    runner = MODEL_JOB_RUNNER or model_jobs.default_runner(dirs["program"])
+    try:
+        command = model_jobs.launch(dirs["program"], dirs["cache"], job_id, kind, args,
+                                    runner=runner)
+    except Exception as exc:                              # noqa: BLE001 - 起进程失败一律中文 400
+        _write_job_state(dirs["job_dir"], job_id,
+                         dict(placeholder, finished=time.time(), exit_code=-1,
+                              error="启动失败：%s" % exc))
+        raise ModelJobError("启动建模任务失败：%s" % exc, code="launch")
+    return {"job_id": job_id, "kind": kind, "state": "启动中", "params": params,
+            "command": command, "dsh": dsh}
+
+
+def _model_reload(sim, headers=None):
+    """POST /api/model/reload：立刻清缓存并重载插件注册表（自动建模后的手动按钮）。"""
+    _check_local_origin(headers)
+    if sim is None:
+        raise SimUnavailable("服务未启用模拟功能")
+    state = sim.reload(include_sources=True)
+    return {"reload": state,
+            "notes": ["已清掉常驻缓存并重载插件注册表；官方资源在下次调用模拟接口时重新解析"]}
+
+
 # ---------------------------------------------------------------- 出场统计（#/arena/stats）
 
 def _arena_dict_record(dictionary, race_id):
@@ -3810,7 +4031,7 @@ def _trial_replay_lineup(root, flat):
     return {"left": data["left"], "right": data["right"], "swap": data.get("swap", False)}
 
 
-def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False):
+def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_scan_auto=False):
     def param(query, name):
         values = query.get(name)
         if not values or not values[0]:
@@ -3906,6 +4127,13 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False):
             return _avatar_job_log(sim, program_dir, _first(flat, "id"), _first(flat, "lines"))
         if path == "/api/avatar/sync":
             return _avatar_job_status(sim, program_dir, _first(flat, "job"))
+        # 新精灵自动建模（档位 A）：status 只读文件（不加载官方资源、绝不触发扫描）
+        if path == "/api/model/status":
+            return _model_status(sim, program_dir, model_scan_auto)
+        if path == "/api/model/sync/log":
+            return _model_job_log(sim, program_dir, _first(flat, "id"), _first(flat, "lines"))
+        if path == "/api/model/sync":
+            return _model_job_status(sim, program_dir, _first(flat, "job"))
         if path == "/api/arena/stats":
             return _arena_stats(need_sim(), _first(flat, "task"), _first(flat, "group"),
                                 _first(flat, "file"))
@@ -3943,6 +4171,12 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False):
             return _roster_jobs_start(need_sim(), body, headers)
         if path == "/api/avatar/sync/start":
             return _avatar_job_start(sim, body, headers)
+        if path == "/api/model/scan/start":
+            return _model_job_start(sim, "scan", body, headers)
+        if path == "/api/model/build/start":
+            return _model_job_start(sim, "build", body, headers)
+        if path == "/api/model/reload":
+            return _model_reload(sim, headers)
         if path == "/api/live/start":
             return _live_start(sim, body, headers)
         if path == "/api/live/stop":
@@ -4108,12 +4342,39 @@ def _clean_staging(root):
         pass
 
 
-def make_server(root, port, web_dir, program_dir, sim=None, avatar_auto=False):
-    """起服务。`avatar_auto` 默认 **False**：只有 `web_main.py` 按环境变量算过之后才传 True。
+def _start_model_auto_scan(sim, program_dir, delay=0.1):
+    """服务绑定端口后，起一个 daemon 线程异步扫一次新精灵（失败只记警告）。
 
-    这样 pytest 里任何 `make_server(...)`（大量既有用例）拿到的都是「关」，不会有人不小心起 FFDec 进程；
-    要测自动触发的用例显式传 `avatar_auto=True` 并注入假 runner。
+    **默认不跑**：只有 `make_server(..., model_scan_auto=True)`（即 `web_main.py` 读到环境变量
+    `AOQI_MODEL_AUTO_SCAN` 不是 0）且 `sim` 存在时才进来。线程里复用 `_model_job_start` 的
+    参数校验、互斥与占位逻辑，所以「扫描失败 / 已有任务在跑 / 没有官方资源」都不会影响服务启动。
+    """
+    def run():
+        try:
+            if delay:
+                time.sleep(delay)
+            _model_job_start(sim, "scan", {"force": False, "offline": False}, None)
+        except Exception as exc:                          # noqa: BLE001 - 自动探测不许影响服务
+            _LOG.warning("新精灵自动探测没有启动：%s", exc)
+
+    thread = threading.Thread(target=run, name="aoqi-model-auto-scan", daemon=True)
+    thread.start()
+    return thread
+
+
+def make_server(root, port, web_dir, program_dir, sim=None, avatar_auto=False,
+                model_scan_auto=False):
+    """起服务。
+
+    `avatar_auto` / `model_scan_auto` 默认都是 **False**：只有 `web_main.py` 按环境变量算过之后才传 True。
+    这样 pytest 里任何 `make_server(...)`（大量既有用例）拿到的都是「关」，不会有人不小心起 FFDec
+    进程或 dsh 子进程；要测自动触发的用例显式传 True 并注入假 runner。
+    `model_scan_auto=True` 且给了 `sim` 时，绑定端口成功后在后台扫一次（daemon 线程，异常只记警告）。
     """
     _clean_staging(root)
-    return _Server(("127.0.0.1", port),
-                   make_handler(root, web_dir, program_dir, sim, avatar_auto=avatar_auto))
+    server = _Server(("127.0.0.1", port),
+                     make_handler(root, web_dir, program_dir, sim, avatar_auto=avatar_auto,
+                                  model_scan_auto=model_scan_auto))
+    if model_scan_auto and sim is not None:
+        _start_model_auto_scan(sim, program_dir)
+    return server

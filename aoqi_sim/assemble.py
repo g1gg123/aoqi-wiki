@@ -84,9 +84,13 @@ ENGINE_CLAUSES = (
     re.compile(r"^若携带契约精灵，则在进入战斗时召唤契约精灵$"),
 )
 
-def build_spirit_registry(path=None):
-    """从精灵插件登记生成原句表与仅按子句挂载的插件集合。"""
-    root = Path(path) if path is not None else Path(__file__).resolve().parent.parent / "plugins" / "spirits"
+def _spirit_plugins_root(path=None):
+    """精灵插件目录：显式路径优先，否则固定为程序目录下的 plugins/spirits。"""
+    return Path(path) if path is not None else Path(__file__).resolve().parent.parent / "plugins" / "spirits"
+
+
+def _scan_spirit_registry(root):
+    """扫一遍精灵插件目录 → (原句表, 仅按子句挂载的集合, 依赖表, 伴生表)；不改模块级注册表。"""
     entries = {}
     on_clause = set()
     seen = set()
@@ -115,13 +119,46 @@ def build_spirit_registry(path=None):
             for race in entry["races"]:
                 entries.setdefault(race, []).append(
                     ((entry["order"], relative, index), (pid, entry["text"])))
+    return ({race: [pair for key, pair in sorted(items, key=lambda item: item[0])]
+             for race, items in entries.items()}, on_clause, requirements, companions)
+
+
+def build_spirit_registry(path=None):
+    """从精灵插件登记生成原句表与仅按子句挂载的插件集合。
+
+    不给 path 时（模块导入那一次）顺带就地更新 SPIRIT_REQUIREMENTS / SPIRIT_COMPANIONS；
+    给了 path（测试里的临时目录、热重载）只返回结果，不动模块级注册表。
+    """
+    plugins, on_clause, requirements, companions = _scan_spirit_registry(
+        _spirit_plugins_root(path))
     if path is None:
         SPIRIT_REQUIREMENTS.clear()
         SPIRIT_REQUIREMENTS.update(requirements)
         SPIRIT_COMPANIONS.clear()
         SPIRIT_COMPANIONS.update(companions)
-    return {race: [pair for key, pair in sorted(items, key=lambda item: item[0])]
-            for race, items in entries.items()}, on_clause
+    return plugins, on_clause
+
+
+def reload_spirit_registries(path=None):
+    """热重载精灵插件注册表：新精灵/新命中的插件立刻生效，不用重启网页服务。
+
+    - `SPIRIT_PLUGINS` / `ON_CLAUSE_PLUGINS` 重新赋值（装配时一律按模块属性读，换引用没问题）；
+    - `SPIRIT_REQUIREMENTS` / `SPIRIT_COMPANIONS` **就地 clear() + update()**：inputs、trial_replay
+      在 import 时已经拿走了这两个 dict 的引用，换引用会让它们一直看旧内容；
+    - 置 `_BASE_HANDLER_RACES = None`：处理器新增 BASE_RACE_IDS 后，下次装配重新算。
+    path 给了就用它（测试里的临时 plugins/spirits），否则按默认布局；返回各表条数（写日志用）。
+    """
+    global SPIRIT_PLUGINS, ON_CLAUSE_PLUGINS, _BASE_HANDLER_RACES
+    plugins, on_clause, requirements, companions = _scan_spirit_registry(
+        _spirit_plugins_root(path))
+    SPIRIT_PLUGINS, ON_CLAUSE_PLUGINS = plugins, on_clause
+    SPIRIT_REQUIREMENTS.clear()
+    SPIRIT_REQUIREMENTS.update(requirements)
+    SPIRIT_COMPANIONS.clear()
+    SPIRIT_COMPANIONS.update(companions)
+    _BASE_HANDLER_RACES = None
+    return {"plugins": len(plugins), "on_clause": len(on_clause),
+            "requirements": len(requirements), "companions": len(companions)}
 
 
 # 专属插件仅覆盖通用翻译器不能安全表达的少数句式；原文用于装配时精确去重。
