@@ -1,16 +1,25 @@
 # -*- coding: utf-8 -*-
-"""命令行入口：针对当前读入的守阵，从背包生成并评估 Top-N 合法攻阵（Phase 1 MVP）。
+"""命令行入口：针对当前读入的守阵，从背包生成并评估 Top-N 合法攻阵（Phase 1 + Phase 2）。
 
     python tools/recommend_attack.py                       # 自动挑一条带排位防御之力的守阵
     python tools/recommend_attack.py --capture-file arena-merged.json --capture-index 0
     python tools/recommend_attack.py --opponent-json tmp/opponent.json --scene 排位赛
     python tools/recommend_attack.py --templates my_codes.txt --preset fast -j 8 --verify
-        [--max-candidates 100] [--coarse-seeds 3] [--fine-top-k 16] [--fine-seeds 20]
+        [--max-candidates 100] [--coarse-seeds 3] [--fine-top-k 20] [--fine-seeds 20]
         [--seed-base 0] [--top 10] [--affix N] [--json-out report.json]
 
-输出：守阵摘要（含场景与排位防御之力）、候选生成统计、粗筛/精评/总耗时、Top-N 表
-（胜率、Wilson 95% 区间、rank_score、场均回合/存活、惩罚、`AQ…LEGEND` 代码与往返校验），
-以及两条强制红线声明。
+Phase 2（启发式局部搜索 / 防过拟合独立验证 / 人工基线对照）：
+
+    python tools/recommend_attack.py --preset standard --holdout-seeds 30 --holdout-seed-start 1000
+        [--no-search] [--search-rounds 2] [--search-elites 8]
+        [--search-position-swaps 16] [--search-counter-subs 12] [--search-skill-switches 10]
+        [--search-crossover 10]
+        [--baseline-codes AQ…LEGEND AQ…LEGEND] [--baseline-file baselines.txt]
+        [--compare-template-baseline]
+
+输出：守阵摘要（含场景与排位防御之力）、候选生成统计、局部搜索遥测、粗筛/精评/总耗时、
+Top-N 表（胜率、Wilson 95% 区间、rank_score、场均回合/存活、惩罚、AQ…LEGEND 代码与往返校验）、
+独立 holdout 验证（Top3 vs 纯模板基线 Top3）与人工基线对照，以及两条强制红线声明。
 
 退出码：0 正常；1 参数或运行错误；2 没有生成任何合法候选。
 """
@@ -27,6 +36,7 @@ if ROOT not in sys.path:
 
 from aoqi_sim import recommend                                    # noqa: E402
 from aoqi_sim import recommend_candidates as cand_mod             # noqa: E402
+from aoqi_sim import recommend_search as search_mod               # noqa: E402
 
 
 def _log(text):
@@ -83,6 +93,36 @@ def build_parser():
     args_group.add_argument("--cache", default=None, help="离线资源缓存目录（默认 <仓库>/cache）")
     args_group.add_argument("--online", action="store_true", help="允许按官方清单联网刷新资源")
     args_group.add_argument("--quiet", action="store_true", help="不打印进度行")
+
+    search = parser.add_argument_group("Phase 2 局部搜索")
+    search.add_argument("--no-search", action="store_true",
+                        help="关闭局部搜索，回归纯模板库基线（A/B 对比用）")
+    search.add_argument("--search-rounds", type=int, default=None,
+                        help="局部搜索轮数（默认按档位：fast 1 / standard 2 / deep 3）")
+    search.add_argument("--search-elites", type=int, default=None,
+                        help="每轮参战精英数（默认按档位：fast 4 / standard 8 / deep 10）")
+    search.add_argument("--search-position-swaps", type=int, default=None,
+                        help="每轮站位微调配额（跨精英合计）")
+    search.add_argument("--search-counter-subs", type=int, default=None,
+                        help="每轮单卡对策替换配额")
+    search.add_argument("--search-skill-switches", type=int, default=None,
+                        help="每轮技能与属性切换配额")
+    search.add_argument("--search-crossover", type=int, default=None,
+                        help="每轮精英交叉配额（deep 档默认开启）")
+
+    validation = parser.add_argument_group("Phase 2 独立验证与基线")
+    validation.add_argument("--holdout-seeds", type=int, default=0,
+                            help="独立验证种子数（默认 0 = 不做 holdout；与搜索期种子必须不交）")
+    validation.add_argument("--holdout-seed-start", type=int, default=1000,
+                            help="独立验证种子起点（默认 1000）")
+    validation.add_argument("--compare-template-baseline", action="store_true",
+                            help="在 holdout 上额外对比纯模板基线 Top3（默认在开启搜索时也会算）")
+    validation.add_argument("--baseline-codes", nargs="+", default=None,
+                            help="人工基线阵型代码（可多套，AQ…LEGEND）")
+    validation.add_argument("--baseline-file", default=None,
+                            help="人工基线代码文件（每行一个 AQ…LEGEND，或 JSON 数组/对象）")
+    validation.add_argument("--comparable-tolerance", type=float, default=0.05,
+                            help="人工基线「强度相近」容差（默认 0.05，即 5 个百分点）")
     return parser
 
 
@@ -97,6 +137,15 @@ def load_opponent(path):
     if not isinstance(data, dict):
         raise ValueError("对手 JSON 应为对象：%s" % path)
     return data
+
+
+def search_overrides(args):
+    """命令行逐项覆写 → search_budget（只把真的给了值的键传下去）。"""
+    mapping = {"position_swap": args.search_position_swaps,
+               "counter_sub": args.search_counter_subs,
+               "skill_switch": args.search_skill_switches,
+               "crossover": args.search_crossover}
+    return dict((key, value) for key, value in mapping.items() if value is not None)
 
 
 def main(argv=None):
@@ -131,6 +180,12 @@ def main(argv=None):
             allow_substitute=not args.no_substitute, affix=args.affix,
             max_candidates=args.max_candidates, coarse_seeds=args.coarse_seeds,
             fine_top_k=args.fine_top_k, fine_seeds=args.fine_seeds, seed_base=args.seed_base,
+            enable_search=not args.no_search, search_rounds=args.search_rounds,
+            search_elites=args.search_elites, search_budget=search_overrides(args),
+            holdout_seeds=args.holdout_seeds, holdout_seed_start=args.holdout_seed_start,
+            baseline_codes=args.baseline_codes, baseline_file=args.baseline_file,
+            compare_template_baseline=args.compare_template_baseline,
+            comparable_tolerance=args.comparable_tolerance,
             progress=progress)
     except Exception as exc:                              # noqa: BLE001 - 命令行要给人话而不是栈
         if os.environ.get("RECOMMEND_DEBUG"):

@@ -179,15 +179,19 @@ def sort_key(row):
     """
     stats = row.get("stats") or {}
     if not stats.get("valid"):
-        return (1, 0.0, 0.0, 0.0, 0.0, 0.0, str(row.get("signature") or ""))
+        return (1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, str(row.get("signature") or ""))
     avg_rounds = stats.get("avg_rounds")
     avg_alive = stats.get("avg_alive")
+    # Phase 2 精英保留（Elitism）：上面的主/次键完全相等时，**纯模板/守阵迁移**的行排在搜索变异之前。
+    # 只影响「同分」这一层，不会让搜索方案在任何可度量指标上占优的情况下被压下去。
+    elite = 1 if row.get("source") == "search" else 0
     return (0,
             -_round(row.get("rank_score", rank_score(stats))),
             -_round(stats.get("wilson_lower")),
             -_round(stats.get("win_rate")),
             _round(avg_rounds, 6) if avg_rounds is not None else 1e9,
             -(_round(avg_alive, 6) if avg_alive is not None else -1e9),
+            elite,
             str(row.get("signature") or ""))
 
 
@@ -220,12 +224,32 @@ def load_roster(path=None):
     return data
 
 
-def load_context(cache_dir=None, program_dir=None, roster_path=None, offline=True, log=None):
+#: 进程级资源缓存：相同（缓存目录、程序目录、背包、离线标志）只解析一次。
+#: 官方资源解析约 6.6 s，测试与工具常连续加载多次；复用同一份只读资源既省时间，
+#: 也避免同一进程里第二次解析 SWF（本机 Python 3.8 上偶发 AVM 解析抖动）。
+_CONTEXT_CACHE = {}
+
+
+def clear_context_cache():
+    """清空进程级资源缓存（资源目录内容变化后由测试/工具调用）。"""
+    _CONTEXT_CACHE.clear()
+
+
+def load_context(cache_dir=None, program_dir=None, roster_path=None, offline=True, log=None,
+                 reuse=True):
     """加载评估所需的全部常驻资源（每个进程一次）：官方资源、插件库、场景预设、背包、处理器表。
 
-    `offline=True`（默认）只读本地缓存、不联网；`offline=False` 允许按官方清单联网刷新。
+    offline=True（默认）只读本地缓存、不联网；offline=False 允许按官方清单联网刷新。
+    reuse=True（默认）时同一进程内相同参数的调用复用已加载的只读资源（见 _CONTEXT_CACHE）；
+    需要一份全新的资源对象时传 reuse=False。
     """
     root = os.path.abspath(program_dir or ROOT)
+    if reuse:
+        cache_path = os.path.abspath(cache_dir or os.path.join(root, "cache"))
+        roster_file = os.path.abspath(roster_path or os.path.join(root, "output", "roster.json"))
+        cached = _CONTEXT_CACHE.get((cache_path, root, roster_file, bool(offline)))
+        if cached is not None:
+            return dict(cached)
     cache = os.path.abspath(cache_dir or os.path.join(root, "cache"))
     log = log or (lambda *_args, **_kwargs: None)
     started = time.perf_counter()
@@ -238,10 +262,14 @@ def load_context(cache_dir=None, program_dir=None, roster_path=None, offline=Tru
     presets = load_presets(os.path.join(root, "presets"))
     handler_races = set(load_handlers())
     roster = load_roster(roster_path or os.path.join(root, "output", "roster.json"))
-    return {"src": src, "plugins": plugins, "presets": presets, "roster": roster,
-            "handler_races": handler_races, "summon_pairs": _summon_pairs(src),
-            "cache_dir": cache, "program_dir": root, "roster_path": roster_path,
-            "offline": bool(offline), "load_seconds": time.perf_counter() - started}
+    context = {"src": src, "plugins": plugins, "presets": presets, "roster": roster,
+               "handler_races": handler_races, "summon_pairs": _summon_pairs(src),
+               "cache_dir": cache, "program_dir": root, "roster_path": roster_path,
+               "offline": bool(offline), "load_seconds": time.perf_counter() - started}
+    if reuse:
+        roster_file = os.path.abspath(roster_path or os.path.join(root, "output", "roster.json"))
+        _CONTEXT_CACHE[(cache, root, roster_file, bool(offline))] = dict(context)
+    return context
 
 
 def normalize_opponent(spec):
@@ -798,7 +826,21 @@ def worker_eval(job):
                 "timings": {"build_seconds": build_seconds, "run_seconds": 0.0},
                 "worker": dict(_WORKER["stats"])}
     run_started = time.perf_counter()
-    runs = run_seeds(inp, seeds, cache.context["plugins"])
+    # 任务级回合上限（Phase 2 fast 档快筛口径）：只临时改这份**已装配输入**的 scene.max_rounds，
+    # 跑完立刻还原，所以同一 Worker 里同一候选进精评时仍是引擎默认口径。
+    limit = job.get("max_rounds")
+    scene = inp.get("scene") if isinstance(inp.get("scene"), dict) else {}
+    saved = scene.get("max_rounds")
+    if limit:
+        scene["max_rounds"] = int(limit)
+    try:
+        runs = run_seeds(inp, seeds, cache.context["plugins"], max_rounds=limit)
+    finally:
+        if limit:
+            if saved is None:
+                scene.pop("max_rounds", None)
+            else:
+                scene["max_rounds"] = saved
     run_seconds = time.perf_counter() - run_started
     _WORKER["stats"]["seeds_run"] += len(runs)
     return {"index": job["index"], "runs": runs,
@@ -867,6 +909,91 @@ def roundtrip_ok(code):
         return encode(decode(code)) == code
     except Exception:                                 # noqa: BLE001 - 解不开就是不合格
         return False
+
+
+class EvalPool(object):
+    """**一次进程池、多阶段复用**：粗筛 → 搜索轮次 → 精评 → holdout → 人工基线 → 复验。
+
+    与「每个阶段各开一次 JobRunner」的唯一区别是 **整条推荐流程只 spawn 一次 Worker**：
+    每个 Worker 的资源加载（约 4–7 s）、敌方装配（约 0.3–0.5 s）与已装配候选输入跨阶段全部复用。
+    实测本机（32 线程）16 个 Worker 冷启动约 16 s，若每个阶段各开一次会重复付 2–4 次。
+
+    用法：
+        with EvalPool(config, workers) as pool:
+            pool.use_context(context, cache)
+            pool.evaluate(jobs, stage="coarse")
+            ...
+            pool.run(verify_jobs, target=worker_verify)
+    统计累积在 `replies`（index → 逐场结果），与 JobRunner 的逐场结果逐字段一致。
+    """
+
+    def __init__(self, config, workers=1):
+        self.runner = JobRunner(config, workers)
+        self.workers = self.runner.workers
+        self.in_process = self.runner.in_process
+        self.workers_seen = {}
+        self.replies = {}
+        self.stage_seconds = {}
+
+    def __enter__(self):
+        self.runner.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        self.runner.close()
+
+    def use_context(self, context, cache):
+        self.runner.use_context(context, cache)
+        return self
+
+    def run(self, jobs, target=None):
+        """原样跑一批任务（返回 reply 列表；复验等需要 reply 级字段时用它）。"""
+        return self.runner.run(list(jobs or ()), target=target)
+
+    def evaluate(self, jobs, target=None, stage=None):
+        """跑一批评估任务并**累积**逐场结果：返回 {index: reply}，结果留在 `replies` 里。"""
+        jobs = list(jobs or ())
+        started = time.perf_counter()
+        replies = self.runner.run(jobs, target=target)
+        if stage:
+            self.stage_seconds[stage] = self.stage_seconds.get(stage, 0.0) + (
+                time.perf_counter() - started)
+        out = {}
+        for reply in replies:
+            index = reply.get("index")
+            self._note_worker(reply.get("worker") or {})
+            if reply.get("worker"):
+                self.replies.setdefault(index, []).extend(reply.get("runs") or ())
+            out[index] = reply
+        return out
+
+    def runs_of(self, index):
+        """某个候选跨阶段累计的逐场结果（粗筛 + 精评追加）。"""
+        return list(self.replies.get(index) or ())
+
+    def _note_worker(self, stats):
+        pid = stats.get("pid") if isinstance(stats, dict) else None
+        if pid is not None:
+            self.workers_seen[pid] = dict(stats)
+
+    def upsert_worker(self, stats):
+        """把就地执行路径（workers=1）的 Worker 统计也记进来。"""
+        self._note_worker(stats or {})
+
+    def worker_summary(self):
+        """报告用：Worker 进程数、资源加载次数、敌方装配次数、已装配候选数。"""
+        seen = self.workers_seen
+        return {"workers": self.workers, "worker_processes": len(seen) or 1,
+                "resource_loads": sum(1 for item in seen.values() if item.get("resource_loads")),
+                "defender_builds": sum(1 for item in seen.values() if item.get("defender_builds")),
+                "candidates_built": sum(int(item.get("candidates_built") or 0)
+                                        for item in seen.values()),
+                "stage_seconds": dict((key, round(value, 3))
+                                      for key, value in self.stage_seconds.items())}
 
 
 class JobRunner(object):

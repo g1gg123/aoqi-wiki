@@ -26,11 +26,17 @@ from aoqi_client.formation_code import (FormationCodeError, base_race_of, build_
 
 from . import lineup as lineup_mod
 
-#: 三档预算（时间目标：fast 20–30 s、standard 30 s–2 min、deep 5–8 min）
+#: 三档预算（时间目标：fast 20–30 s、standard ≤2–2.5 min、deep 5–8 min）
+#: Phase 2 起 fast 只粗筛 28 套（搜索再补 ~12 套定向变异），standard/deep 把精评提到 Top 20。
+#: fast 档另外把回合上限压到 10（快筛口径：10 回合内没打完按「打满回合」计惩罚），
+#: 这样 20 回合僵局那种「一场 3 s」的长尾不会把 20–30 s 的目标预算吃掉；standard/deep 用引擎默认 20。
 PRESETS = {
-    "fast": {"max_candidates": 40, "coarse_seeds": 3, "fine_top_k": 8, "fine_seeds": 6},
-    "standard": {"max_candidates": 100, "coarse_seeds": 3, "fine_top_k": 16, "fine_seeds": 20},
-    "deep": {"max_candidates": 120, "coarse_seeds": 5, "fine_top_k": 20, "fine_seeds": 30},
+    "fast": {"max_candidates": 18, "coarse_seeds": 3, "fine_top_k": 6, "fine_seeds": 6,
+             "max_rounds": 10, "refine_top_k": 0, "refine_seeds": 0},
+    "standard": {"max_candidates": 90, "coarse_seeds": 3, "fine_top_k": 20, "fine_seeds": 30,
+                 "max_rounds": None, "refine_top_k": 5, "refine_seeds": 30},
+    "deep": {"max_candidates": 120, "coarse_seeds": 5, "fine_top_k": 20, "fine_seeds": 30,
+             "max_rounds": None, "refine_top_k": 8, "refine_seeds": 30},
 }
 PRESET_NAMES = ("fast", "standard", "deep")
 
@@ -63,7 +69,8 @@ def resolve_params(preset="standard", **overrides):
     params.setdefault("top", 10)
     aliases = {"max_candidates": "max_candidates", "coarse_seeds": "coarse_seeds",
                "fine_top_k": "fine_top_k", "fine_seeds": "fine_seeds", "seed_base": "seed_base",
-               "top": "top"}
+               "top": "top", "max_rounds": "max_rounds", "refine_top_k": "refine_top_k",
+               "refine_seeds": "refine_seeds"}
     for key, target in aliases.items():
         value = overrides.get(key)
         if value is None:
@@ -80,6 +87,13 @@ def resolve_params(preset="standard", **overrides):
                          % (params["fine_seeds"], params["coarse_seeds"]))
     if params["fine_top_k"] < 0:
         raise ValueError("fine_top_k 不能为负数（收到 %d）" % params["fine_top_k"])
+    rounds = params.get("max_rounds")
+    if rounds is not None and (isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1):
+        raise ValueError("max_rounds 应为正整数或 None（收到 %r）" % (rounds,))
+    for key in ("refine_top_k", "refine_seeds"):
+        value = params.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            raise ValueError("%s 应为非负整数（收到 %r）" % (key, value))
     params["fine_top_k"] = min(params["fine_top_k"], params["max_candidates"])
     params["top"] = max(1, min(int(params["top"]), params["fine_top_k"] or 1))
     return params
@@ -93,6 +107,21 @@ def seeds_of(params):
     stage1 = list(range(base, base + coarse))
     stage2 = list(range(base + coarse, base + fine))
     return stage1, stage2
+
+
+def seeds_refine(params):
+    """定序补种子：只给精评 Top refine_top_k 套补 [base+fine, base+fine+refine)（默认空）。
+
+    Phase 2 标准/深度档在精评之后再加这一轮，专门压低「Top 3 边界」的选择偏差：
+    精评 20–30 种子里，真实胜率 0.88 的方案有一定概率报到 30/30，从而被误排到更强的模板前面；
+    给 Top 5 再补 30 颗种子后，这类误判基本消失（实测见验收报告）。
+    """
+    base = int(params.get("seed_base") or 0)
+    fine = int(params["fine_seeds"])
+    count = int(params.get("refine_seeds") or 0)
+    if count <= 0:
+        return []
+    return list(range(base + fine, base + fine + count))
 
 
 # ---------------------------------------------------------------- 阵型代码

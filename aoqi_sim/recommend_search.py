@@ -1,0 +1,1124 @@
+# -*- coding: utf-8 -*-
+"""Phase 2：启发式局部搜索与对策优化（在 Phase 1 模板库候选之上做定向变异）。
+
+做四件事
+--------
+1. **三个搜索算子**（每步变异都先过轻量合法性预筛 + 规范代码去重，100% 合法才送评估）：
+   - position_swap：9 宫格站位微调（同排换位 / 跨排换位 / 移至空格；同步维护 links 携带与
+     transforms 目标格指向），并按守阵特征做定向启发式（敌方高威胁横排 / 首位对位、
+     bi=24 强敌限制下「最高极限战斗力横排」的分散）；
+   - counter_sub：单卡对策替换（保留核心骨架，替换 1–2 个灵活位；对策池由离线技能/词条文本自动标注）；
+   - skill_switch：技能与属性切换（英雄技 sc.h、通灵技 sc.p、元素/赋能技目标格 sc.ts、
+     幻元技自选属性下标 i）；
+2. **精英交叉** crossover：两个高分父代的站位骨架 / 灵活位 / 技能配置融合；
+3. **对策池**：扫描 output/roster.json（按本体归并皮肤取最强实例）+ 官方技能表与词条表文本，
+   自动标注 dispel / immunity / anti_stealth / shield_break / flex_meta 并缓存一次；
+4. **遥测**：每个算子的 generated / valid / deduped / rejected、有效候选数、耗时与对策池摘要。
+
+口径（与引擎逐格一致）
+----------------------
+- 格位编号 0–8；**横排** = slot % 3（aoqi_sim.rules.target.row_of，与排位防御之力
+  「24 强敌限制」选横排完全同一判据），纵深 = slot // 3（第 1 纵列 = 格子 0/1/2，见 clauses.py 口径）；
+- bi=24 的削弱对象是**我方**：scene_paiwei._strong_enemy_start 只挂在守方（阵营 1），
+  _enemy_board_units 取 api.units(1 - api.team) = 我方开战单位，再按上面同一套 row_of
+  算极限战斗力之和取最高 1 排 → 双攻双防各 −250000。所以算子 1 的启发式就是
+  「别让主力挤在被削弱排」，而不是猜守方的横排；
+- 我方极限战斗力取背包 power_max（与 inputs._assemble 写进单位 power_max 的同一来源）；
+  守方单位若缺 power_max，按图鉴口径 power_max.dictionary_power_max 补（与 fill_power_max 同源）。
+
+红线（与 Phase 1 同一套，不新增口径）
+-------------------------------------
+搜索只产出**合法阵型代码**，不参与胜率承诺；排序仍由 recommend_eval 的
+「Wilson 95% 置信下界 − 三项稳定性惩罚」决定。
+"""
+import copy
+import math
+
+from . import recommend_candidates as cand_mod
+from .jobs import hero_grantor
+from .power_max import dictionary_power_max
+from .rules.target import depth_of, row_of
+from .transform import SELF_ELEMENT_SKILL, transform_skill
+
+#: 9 宫格与横排数（横排 = slot % 3，见模块文档）
+SLOT_COUNT = 9
+ROW_COUNT = 3
+
+#: 算子名（报告与遥测的键，按演示顺序）
+OPERATORS = ("position_swap", "counter_sub", "skill_switch", "crossover")
+
+#: 算子中文名（终端与报告用）
+OPERATOR_LABELS = {"position_swap": "站位微调", "counter_sub": "对策替换",
+                   "skill_switch": "技能切换", "crossover": "精英交叉"}
+
+#: 三档搜索预算：rounds = 局部搜索轮数；elites = 每轮参战精英数；
+#: operators = 该档每轮各算子**总**配额（跨精英合计，不是每个精英各一份）。
+SEARCH_PRESETS = {
+    "fast": {"rounds": 1, "elites": 4,
+             "operators": {"position_swap": 8, "counter_sub": 0, "skill_switch": 0,
+                           "crossover": 0}},
+    "standard": {"rounds": 1, "elites": 8,
+                 "operators": {"position_swap": 16, "counter_sub": 12, "skill_switch": 10,
+                               "crossover": 0}},
+    "deep": {"rounds": 3, "elites": 10,
+             "operators": {"position_swap": 18, "counter_sub": 14, "skill_switch": 12,
+                           "crossover": 10}},
+}
+
+#: 对策标签（顺序即兜底优先级）
+COUNTER_TAGS = ("dispel", "immunity", "anti_stealth", "shield_break", "flex_meta")
+COUNTER_TAG_NAMES = {"dispel": "驱散/净化", "immunity": "免疫/霸体", "anti_stealth": "反隐/显形",
+                     "shield_break": "破盾/穿透", "flex_meta": "通用强力位"}
+
+#: 对策标签的关键词规则：(必须出现的词, 同时需要的限定词 或 ())
+#: 文案来自官方技能表 src["skills"] 与词条表 src["entries"]（离线）。
+TAG_RULES = {
+    "dispel": (("清除", ("增益", "状态", "效果")),
+               ("解除", ("异常", "控制", "负面", "无法", "状态", "限制")),
+               ("净化", ()), ("驱散", ())),
+    "immunity": (("免疫", ()), ("霸体", ()), ("免控", ()), ("异常免疫", ())),
+    "anti_stealth": (("优先攻击隐身", ()), ("反隐", ()), ("显形", ()), ("破隐", ()),
+                     ("无视隐身", ()), ("优先攻击", ("隐身",))),
+    "shield_break": (("无视格挡", ()), ("无视护盾", ()), ("无视灵盾", ()), ("破盾", ()),
+                     ("穿透", ()), ("固伤", ()), ("真伤", ()), ("毁灭伤害", ())),
+}
+
+#: 我方单位技能号来源字段（官方图鉴记录；缺省 0 表示没有该技能）
+SKILL_FIELDS = ("norSkillNo", "ultSkillNo", "ultSuperSkillNo", "heroSkillNo", "psychicsSkillNo",
+                "legendSkillNo", "dragonJobSkillNo", "largeSkillNo", "yuanLiSkillNo",
+                "transformSkillNo")
+
+#: 敌方特征判定用的文本关键词（只做「有没有」的粗判，决定对策标签优先级）
+ENEMY_FEATURE_WORDS = {"stealth": ("隐身",), "shield": ("灵盾", "护盾"),
+                       "buff": ("增益", "提升", "免疫"),
+                       "control": ("控制", "负面", "无法行动", "封印", "眩晕")}
+
+#: 每类对策池最多保留的本体数（抽样空间上限）
+POOL_LIMIT = 40
+
+
+def _int(value):
+    """宽松转整数（bool / None / 非数字返回 None）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            return int(text)
+    return None
+
+
+def _number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def search_preset(name="standard", **overrides):
+    """三档搜索预算 + 单项覆写 → dict（非法档位抛 ValueError，中文原因）。"""
+    if name not in SEARCH_PRESETS:
+        raise ValueError("搜索预算档位只能是：%s（收到 %r）" % ("、".join(SEARCH_PRESETS), name))
+    preset = copy.deepcopy(SEARCH_PRESETS[name])
+    preset["preset"] = name
+    rounds = overrides.get("rounds")
+    if rounds is not None:
+        if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 0:
+            raise ValueError("搜索轮数应为非负整数（收到 %r）" % (rounds,))
+        preset["rounds"] = rounds
+    elites = overrides.get("elites")
+    if elites is not None:
+        if isinstance(elites, bool) or not isinstance(elites, int) or elites < 1:
+            raise ValueError("每轮精英数应为正整数（收到 %r）" % (elites,))
+        preset["elites"] = elites
+    operators = overrides.get("operators")
+    if operators:
+        merged = dict(preset["operators"])
+        for key, value in operators.items():
+            if key not in OPERATORS:
+                raise ValueError("未知搜索算子 %r（可选：%s）" % (key, "、".join(OPERATORS)))
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError("%s 的配额应为非负整数（收到 %r）" % (key, value))
+            merged[key] = value
+        preset["operators"] = merged
+    return preset
+
+
+# ---------------------------------------------------------------- 阵容骨架助手（纯函数）
+
+def plan_of(lineup):
+    """lineup 元数据 → 可变异的最小阵容规格（deep copy，不改入参）。
+
+    结构：{mains: [{slot, race}], links: [{kind, owner_slot, slot, race}], hero, psychic,
+    transforms}（与 recommend_candidates.code_from_lineup 的入参同构）。
+    """
+    lineup = lineup or {}
+    mains = []
+    for item in lineup.get("mains") or ():
+        slot = _int(item.get("slot"))
+        race = _int(item.get("race"))
+        if slot is None or race is None:
+            continue
+        mains.append({"slot": slot, "race": race})
+    links = []
+    for item in lineup.get("links") or ():
+        owner = _int(item.get("owner_slot"))
+        slot = _int(item.get("slot"))
+        race = _int(item.get("race"))
+        if owner is None or slot is None or race is None:
+            continue
+        links.append({"kind": item.get("kind") or "契约", "owner_slot": owner, "slot": slot,
+                      "race": race})
+    transforms = []
+    for item in lineup.get("transforms") or ():
+        skill = _int(item.get("skill_id"))
+        if skill is None:
+            continue
+        entry = {"skill_id": skill, "slot": _int(item.get("slot"))}
+        if item.get("index") is not None:
+            entry["index"] = _int(item.get("index"))
+        transforms.append(entry)
+    return {"mains": sorted(mains, key=lambda it: it["slot"]),
+            "links": sorted(links, key=lambda it: (it["owner_slot"], it["kind"])),
+            "hero": _int(lineup.get("hero")), "psychic": _int(lineup.get("psychic")),
+            "transforms": transforms}
+
+
+def main_slots(plan):
+    return sorted(int(item["slot"]) for item in plan.get("mains") or ())
+
+
+def main_race_of(plan, slot):
+    for item in plan.get("mains") or ():
+        if int(item["slot"]) == int(slot):
+            return _int(item.get("race"))
+    return None
+
+
+def occupied_slots(plan):
+    """阵里被占用的格子：主精灵的格 + 契约/召唤/神使的 a.p 格（神使与主人同格）。"""
+    out = set(main_slots(plan))
+    for item in plan.get("links") or ():
+        owner = _int(item.get("owner_slot"))
+        slot = _int(item.get("slot"))
+        if (item.get("kind") or "契约") == "神使":
+            if owner is not None:
+                out.add(owner)
+        elif slot is not None:
+            out.add(slot)
+    return out
+
+
+def start_units(plan):
+    """开战就在场的单位（主精灵 + 契约/召唤 + 神使），与 bi=24 的计数口径一致。
+
+    bi=24（scene_paiwei._enemy_board_units）把主精灵、契约/召唤与神使都算进横排战力之和；
+    异灵/克隆/天觉这类开战后才出现的不算（搜索只处理阵型代码里的这些格子，正好同口径）。
+    """
+    units = []
+    for item in plan.get("mains") or ():
+        units.append({"slot": int(item["slot"]), "race": _int(item["race"]), "kind": "main"})
+    for item in plan.get("links") or ():
+        kind = item.get("kind") or "契约"
+        slot = _int(item.get("slot"))
+        owner = _int(item.get("owner_slot"))
+        units.append({"slot": owner if kind == "神使" and owner is not None else slot,
+                      "race": _int(item.get("race")), "kind": kind})
+    return [unit for unit in units if unit["slot"] is not None and unit["race"] is not None]
+
+
+def row_totals(plan, powers, rows=ROW_COUNT):
+    """按横排 = slot % 3（引擎口径）汇总极限战斗力；缺战力按 0 计（与 _strong_enemy_start 一致）。"""
+    totals = dict((row, 0.0) for row in range(rows))
+    for unit in start_units(plan):
+        totals[row_of(unit["slot"])] += float(powers.get(unit["race"]) or 0.0)
+    return totals
+
+
+def _row_value(mapping, row):
+    """从 row → 值 的映射里取值（兼容 int 键与 JSON 化后的 str 键）。"""
+    mapping = mapping or {}
+    if row in mapping:
+        return mapping[row]
+    return mapping.get(str(row)) or 0.0
+
+
+def strongest_row(totals):
+    """和最高的横排；并列取横排编号小的（与 _strong_enemy_start 的 min(totals, key=(-total,row)) 一致）。"""
+    return min(totals, key=lambda row: (-totals[row], row))
+
+
+# ---------------------------------------------------------------- 对策池
+
+def skill_texts(src, race):
+    """一个本体（按图鉴记录）全部技能与词条文本 → 一段文本（离线技能表 + 词条表）。
+
+    技能号来源：图鉴记录的 SKILL_FIELDS；文本取 src["skills"]（官方技能表）的 name + desc，
+    再把描述里出现的 [词条] 名称换成词条原文（src["entries"]），这样「免疫初级负面效果」
+    这类写在词条里的机制也能命中。皮肤记录自己的技能号优先，缺失再看 groupRaceId 本体。
+    """
+    dictionary = (src or {}).get("dictionary") or {}
+    pet = dictionary.get(str(race)) or {}
+    base = dictionary.get(str(pet.get("groupRaceId") or 0)) or {}
+    parts = []
+    for field in SKILL_FIELDS:
+        for record in (pet, base):
+            skill_id = _int(record.get(field))
+            if not skill_id:
+                continue
+            item = (src.get("skills") or {}).get(str(skill_id)) or {}
+            parts.append(str(item.get("name") or ""))
+            parts.append(str(item.get("desc") or ""))
+    text = " ".join(parts)
+    entries = (src or {}).get("entries") or {}
+    if entries and "[" in text:
+        for name, item in entries.items():
+            if not isinstance(item, dict):
+                continue
+            if "[" + str(name) + "]" in text:
+                text += " " + str(item.get("desc") or "")
+    return text
+
+
+def match_tags(text):
+    """文本 → 命中的对策标签列表（按 COUNTER_TAGS 顺序，去重）。"""
+    hits = []
+    for tag in COUNTER_TAGS:
+        if tag == "flex_meta":
+            continue
+        for word, qualifiers in TAG_RULES.get(tag) or ():
+            if word not in text:
+                continue
+            if qualifiers and not any(qual in text for qual in qualifiers):
+                continue
+            hits.append(tag)
+            break
+    return hits
+
+
+def build_counter_pool(src, roster, frequency=None, base_of=None):
+    """背包（按本体归并皮肤、取最强实例）→ 五类对策池（含每类摘要）。
+
+    frequency：可选 {本体: 权重}，给 flex_meta 加「高频强力位」偏好（守阵出现次数等）。
+    返回 {"units": {tag: [unit…]}, "summary": {…}}；unit = {race, name, power, base, tags}；
+    每类按 (frequency, power) 降序，最多保留 POOL_LIMIT 只。
+    """
+    info, by_base, base_of_fn, bases = cand_mod.roster_maps(src, roster)
+    frequency = frequency or {}
+    units = []
+    for base in sorted(by_base):
+        pets = by_base.get(base) or []
+        power = max([_number(pet.get("power_max")) or _number(pet.get("power")) or 0.0
+                     for pet in pets] or [0.0])
+        name = (bases.get(base) or {}).get("name")
+        if not name:
+            name = ((src.get("dictionary") or {}).get(str(base)) or {}).get("orgName") or str(base)
+        units.append({"race": base, "name": name, "power": float(power),
+                      "tags": match_tags(skill_texts(src, base)),
+                      "frequency": float(frequency.get(base) or 0.0)})
+    pool = dict((tag, []) for tag in COUNTER_TAGS)
+    for unit in units:
+        for tag in unit["tags"]:
+            pool[tag].append(unit)
+    pool["flex_meta"] = list(units)
+    for tag in COUNTER_TAGS:
+        pool[tag] = sorted(pool[tag], key=lambda item: (-item["frequency"], -item["power"],
+                                                       item["race"]))[:POOL_LIMIT]
+    summary = {"tags": dict((tag, len(pool[tag])) for tag in COUNTER_TAGS),
+               "units": len(units),
+               "rules": dict((tag, [word for word, _q in (TAG_RULES.get(tag) or ())])
+                             for tag in COUNTER_TAGS if tag != "flex_meta"),
+               "source": "官方技能表 src[skills] + 词条表 src[entries]（离线）",
+               "frequency": "守阵出现频率 + 本体极限战斗力"}
+    return {"units": pool, "summary": summary}
+
+
+# ---------------------------------------------------------------- 守阵特征
+
+def enemy_features(src, cache, base_of=None):
+    """守阵 → 搜索用特征：横排分布/威胁、属性、防御之力、可用对策标签优先级。
+
+    - row_threat：各横排（slot % 3）守方单位极限战斗力之和，判断「哪些横排压力大」；
+    - depth_front：各横排首列（slot // 3 == 0）的守方战力之和，判断「首位点杀压力」；
+    - stealth/shield/buff/control：守方技能/词条文本里有没有对应机制，决定对策标签优先级。
+    """
+    opponent = getattr(cache, "opponent", None) or {}
+    buff = _int(opponent.get("defense_buff"))
+    units = list(getattr(cache, "enemy_units", ()) or ())
+    base_of = base_of or (lambda race: race)
+    rows = dict((row, 0) for row in range(ROW_COUNT))
+    row_threat = dict((row, 0.0) for row in range(ROW_COUNT))
+    depth_front = dict((row, 0.0) for row in range(ROW_COUNT))
+    elements = {}
+    tags = {"stealth": False, "shield": buff == 22, "buff": False, "control": False}
+    total = 0.0
+    for unit in units:
+        slot = _int(unit.get("slot"))
+        race = _int(unit.get("race_id"))
+        if slot is None or race is None:
+            continue
+        power = _number(unit.get("power_max"))
+        if power is None:
+            try:
+                power = dictionary_power_max(src, race)[0]
+            except Exception:                          # noqa: BLE001 - 特征分析失败不拖垮搜索
+                power = None
+        power = float(power or 0.0)
+        total += power
+        row = row_of(slot)
+        rows[row] += 1
+        row_threat[row] += power
+        if depth_of(slot) == 0:
+            depth_front[row] += power
+        element = str(unit.get("element") or "")
+        if element:
+            elements[element] = elements.get(element, 0) + 1
+        text = skill_texts(src, base_of(race))
+        for key, words in ENEMY_FEATURE_WORDS.items():
+            if any(word in text for word in words):
+                tags[key] = True
+    return {"defense_buff": buff, "unit_count": len(units), "total_power": round(total, 3),
+            "rows": dict(rows), "row_threat": dict((row, round(value, 3))
+                                                   for row, value in row_threat.items()),
+            "depth_front": dict((row, round(value, 3))
+                                for row, value in depth_front.items()),
+            "elements": dict(sorted(elements.items())), "tags": tags,
+            "strongest_row": strongest_row(row_threat) if total else 0}
+
+
+def counter_priorities(features):
+    """守阵特征 → 对策标签优先级（守方有对应机制才排前面，最后固定带通用位）。"""
+    tags = features.get("tags") or {}
+    ordered = []
+    if tags.get("stealth"):
+        ordered.append("anti_stealth")
+    if tags.get("shield") or features.get("defense_buff") == 22:
+        ordered.append("shield_break")
+    if tags.get("buff"):
+        ordered.append("dispel")
+    if tags.get("control"):
+        ordered.append("immunity")
+    for tag in COUNTER_TAGS:
+        if tag not in ordered:
+            ordered.append(tag)
+    return ordered
+
+# ---------------------------------------------------------------- 搜索上下文
+
+class SearchContext(object):
+    """一次推荐内的搜索状态：背包/战力/对策池/守阵特征/已见代码 + 每个算子的遥测。
+
+    生命周期与一次 recommend() 相同；register() 先登记 Phase 1 模板候选，保证搜索不会
+    产出与模板重复的代码；candidate_of() 是唯一的「合法性预筛 + 去重」出口。
+    """
+
+    def __init__(self, src, roster, scene_name=None, cache=None, hero_priority=None,
+                 counter_pool=None, frequency=None, log=None):
+        self.src = src
+        self.roster = roster
+        self.scene_name = scene_name
+        self.cache = cache
+        self.log = log or (lambda *_args, **_kwargs: None)
+        self.info, self.by_base, self.base_of, self.bases = cand_mod.roster_maps(src, roster)
+        self.hero_priority = tuple(hero_priority or cand_mod.HERO_PRIORITY)
+        self.powers = self._owned_powers()
+        self.main_limit, self.link_limit = cand_mod.scene_limits(scene_name)
+        self.self_element_ids = self._self_element_skill_ids()
+        self.enemy = enemy_features(src, cache, base_of=self.base_of)
+        self.pool = counter_pool or build_counter_pool(src, roster, frequency=frequency,
+                                                      base_of=self.base_of)
+        self.counter_priorities = counter_priorities(self.enemy)
+        self.seen_signatures = set()
+        self.seen_codes = set()
+        self.stats = dict((op, {"generated": 0, "valid": 0, "deduped": 0, "rejected": 0})
+                          for op in OPERATORS)
+        self.generated = 0
+        self.valid = 0
+        self.deduped = 0
+        self.rejected = 0
+        self.seconds = 0.0
+        self.rounds = 0
+        self.per_round = []
+        self.notes = []
+
+    # ---- 基础信息 ------------------------------------------------------
+    def _owned_powers(self):
+        """本体 → 极限战斗力（背包 power_max；缺时退回 power）。"""
+        powers = {}
+        for base, pets in (self.by_base or {}).items():
+            values = []
+            for pet in pets:
+                value = _number(pet.get("power_max"))
+                if value is None:
+                    value = _number(pet.get("power"))
+                if value is not None:
+                    values.append(float(value))
+            powers[base] = max(values) if values else 0.0
+        return powers
+
+    def _self_element_skill_ids(self):
+        table = (self.src or {}).get("transform_skills") or {}
+        out = set()
+        for skill_id, item in table.items():
+            if isinstance(item, dict) and item.get("type") == SELF_ELEMENT_SKILL:
+                number = _int(item.get("id", skill_id))
+                if number is not None:
+                    out.add(number)
+        return out
+
+    def power_of(self, race):
+        return float(self.powers.get(self.base_of(race), 0.0) or 0.0)
+
+    def is_self_element(self, skill_id):
+        return _int(skill_id) in self.self_element_ids
+
+    def name_of(self, race):
+        record = (self.bases or {}).get(self.base_of(race)) or {}
+        if record.get("name"):
+            return record["name"]
+        return ((self.src.get("dictionary") or {}).get(str(race)) or {}).get("orgName") or str(race)
+
+    def hero_skill_of(self, race):
+        dictionary = self.src.get("dictionary") or {}
+        pet = dictionary.get(str(race)) or {}
+        base_pet = dictionary.get(str(self.base_of(race))) or {}
+        skill = _int(pet.get("heroSkillNo")) or _int(base_pet.get("heroSkillNo")) or 0
+        if not skill:
+            return None
+        job = pet.get("job") or base_pet.get("job")
+        ok, _why = hero_grantor(job, skill, self.src.get("job_types"))
+        return skill if ok else None
+
+    def psychic_of(self, race):
+        dictionary = self.src.get("dictionary") or {}
+        pet = dictionary.get(str(race)) or {}
+        base_pet = dictionary.get(str(self.base_of(race))) or {}
+        return _int(pet.get("psychicsSkillNo")) or _int(base_pet.get("psychicsSkillNo")) or None
+
+    def team_psychics(self, plan):
+        out = []
+        for unit in start_units(plan):
+            skill = self.psychic_of(unit["race"])
+            if skill and skill not in out:
+                out.append(skill)
+        return out
+
+    def hero_grantors(self, plan):
+        """{英雄技: [授予者格…]}（主精灵 + 独立占格的契约/召唤，与 hero_candidates 同口径）。"""
+        out = {}
+        for unit in start_units(plan):
+            if unit["kind"] not in ("main", "契约", "召唤"):
+                continue
+            skill = self.hero_skill_of(unit["race"])
+            if skill:
+                out.setdefault(skill, []).append(unit["slot"])
+        return dict((skill, sorted(set(slots))) for skill, slots in out.items())
+
+    # ---- 合法性预筛 + 去重 ---------------------------------------------
+    def register(self, candidate):
+        """登记一个已存在的候选（Phase 1 模板），保证搜索不重复产出同一套阵容。"""
+        signature = candidate.get("signature")
+        if signature:
+            self.seen_signatures.add(signature)
+        code = candidate.get("code")
+        if code:
+            self.seen_codes.add(code)
+
+    def candidate_of(self, plan, operator, parent=None, note="", extra_meta=None):
+        """变异方案 → 合法候选（不过门禁/重复时返回 None，并如实累计遥测）。"""
+        stats = self.stats.setdefault(operator, {"generated": 0, "valid": 0, "deduped": 0,
+                                                "rejected": 0})
+        stats["generated"] += 1
+        self.generated += 1
+        try:
+            code, decoded, notes, errors, _repaired = cand_mod.validate_lineup(
+                self.src, self.roster, plan)
+        except Exception as exc:                       # noqa: BLE001 - 单步变异失败不能拖垮搜索
+            stats["rejected"] += 1
+            self.rejected += 1
+            self.log("搜索：%s 变异被拒（%s）" % (OPERATOR_LABELS.get(operator, operator), exc))
+            return None
+        if code is None:
+            stats["rejected"] += 1
+            self.rejected += 1
+            if errors:
+                self.log("搜索：%s 变异不合法（%s）" % (OPERATOR_LABELS.get(operator, operator),
+                                                    errors[0]))
+            return None
+        stats["valid"] += 1
+        self.valid += 1
+        signature = cand_mod.signature_of(decoded)
+        if signature in self.seen_signatures or code in self.seen_codes:
+            stats["deduped"] += 1
+            self.deduped += 1
+            return None
+        self.seen_signatures.add(signature)
+        self.seen_codes.add(code)
+        label = "%s·%s" % (OPERATOR_LABELS.get(operator, operator), note or "变异")
+        meta = {"operator": operator, "operator_label": OPERATOR_LABELS.get(operator, operator),
+                "parent_code": parent.get("code") if parent else None,
+                "parent_label": parent.get("label") if parent else None,
+                "mutation_note": note}
+        if extra_meta:
+            meta.update(extra_meta)
+        return {"code": code, "signature": signature, "affix": None, "source": "search",
+                "label": label, "meta": meta, "lineup": cand_mod.lineup_of_code(decoded),
+                "warnings": list(notes), "roundtrip_ok": True, "decoded": decoded,
+                "operator": operator, "parent_code": meta["parent_code"],
+                "mutation_note": note}
+
+    # ---- 启发式代价 ----------------------------------------------------
+    def position_cost(self, plan):
+        """站位方案 → 可比代价元组（越小越好）。
+
+        - bi=24（强敌限制）：守方处理器削**我方**和最高的横排，代价 = 该排里核心单位的战力之和
+          （第一项）、该排总战力（第二项）→ 越小 = 主力越分散 / 由非核心承压；
+        - 其他守阵：代价 = 核心单位所在横排的敌方威胁（row_threat，第一项）与首列威胁
+          （depth_front，第二项）的归一化和 → 越小 = 主力避开高威胁横排与首位对位。
+        """
+        core = self.core_slots(plan)
+        units = start_units(plan)
+        if self.enemy.get("defense_buff") == 24:
+            totals = row_totals(plan, dict((unit["race"], self.power_of(unit["race"]))
+                                          for unit in units))
+            row = strongest_row(totals)
+            hit = [unit for unit in units if row_of(unit["slot"]) == row]
+            core_power = sum(self.power_of(unit["race"]) for unit in hit
+                             if unit["kind"] == "main" and unit["slot"] in core)
+            return (round(core_power, 3), round(totals[row], 3), row)
+        threat = self.enemy.get("row_threat") or {}
+        front = self.enemy.get("depth_front") or {}
+        total = sum(threat.values()) or 1.0
+        exposure = front_exposure = 0.0
+        for unit in units:
+            if unit["kind"] != "main" or unit["slot"] not in core:
+                continue
+            row = row_of(unit["slot"])
+            exposure += float(_row_value(threat, row))
+            if depth_of(unit["slot"]) == 0:
+                front_exposure += float(_row_value(front, row))
+        return (round(exposure / total, 6), round(front_exposure / total, 6), 0)
+
+    def core_slots(self, plan):
+        """核心骨架 = 英雄技授予者 + 通灵师 + 幻元技施放者 + 战力最高 2 只主精灵（去重后限量）。"""
+        mains = list(plan.get("mains") or ())
+        ordered = []
+        hero = _int(plan.get("hero"))
+        if hero:
+            slots = self.hero_grantors(plan).get(hero) or []
+            if slots:
+                ordered.append(slots[0])
+        psychic = _int(plan.get("psychic"))
+        if psychic:
+            for unit in start_units(plan):
+                if unit["kind"] == "main" and self.psychic_of(unit["race"]) == psychic:
+                    ordered.append(unit["slot"])
+                    break
+        for item in plan.get("transforms") or ():
+            if self.is_self_element(item.get("skill_id")) and _int(item.get("slot")) is not None:
+                ordered.append(_int(item.get("slot")))
+                break
+        for item in sorted(mains, key=lambda it: (-self.power_of(it["race"]), it["slot"])):
+            ordered.append(item["slot"])
+        core = []
+        for slot in ordered:
+            if slot is None or slot in core:
+                continue
+            core.append(slot)
+        limit = self.main_limit or len(mains) or 6
+        cap = max(1, min(4, int(limit) - 1))
+        return set(core[:cap])
+
+    # ---- 算子 1：9 宫格站位微调 ----------------------------------------
+    def move_unit(self, plan, from_slot, to_slot):
+        """把主精灵从 from_slot 换/移到 to_slot，同步维护 links 与 transforms（返回新方案）。"""
+        from_slot, to_slot = int(from_slot), int(to_slot)
+        if from_slot == to_slot:
+            return None
+        out = copy.deepcopy(plan)
+        slots = dict((int(item["slot"]), int(item["race"])) for item in out.get("mains") or ())
+        if from_slot not in slots:
+            return None
+        race = slots.pop(from_slot)
+        if to_slot in slots:
+            other = slots.pop(to_slot)
+            slots[to_slot] = race
+            slots[from_slot] = other
+        else:
+            slots[to_slot] = race
+        out["mains"] = [{"slot": slot, "race": slots[slot]} for slot in sorted(slots)]
+        links = []
+        for item in out.get("links") or ():
+            item = dict(item)
+            kind = item.get("kind") or "契约"
+            if item.get("owner_slot") == from_slot:
+                item["owner_slot"] = to_slot
+                if kind == "神使":
+                    item["slot"] = to_slot
+            elif item.get("owner_slot") == to_slot:
+                item["owner_slot"] = from_slot
+                if kind == "神使":
+                    item["slot"] = from_slot
+            links.append(item)
+        out["links"] = links
+        transforms = []
+        for item in out.get("transforms") or ():
+            item = dict(item)
+            slot = _int(item.get("slot"))
+            if slot == from_slot:
+                item["slot"] = to_slot
+            elif slot == to_slot:
+                item["slot"] = from_slot
+            transforms.append(item)
+        out["transforms"] = transforms
+        return out
+
+    def position_swap_plans(self, plan, limit):
+        """按代价升序给出换位方案（同排换位、跨排换位、移至空格）；不劣于原方案的才入选。"""
+        if limit <= 0:
+            return []
+        base_cost = self.position_cost(plan)
+        slots = main_slots(plan)
+        occupied = occupied_slots(plan)
+        proposals = []
+        for index, first in enumerate(slots):
+            for second in slots[index + 1:]:
+                moved = self.move_unit(plan, first, second)
+                if moved is None:
+                    continue
+                cost = self.position_cost(moved)
+                if cost <= base_cost:
+                    proposals.append((cost, (first, second), moved,
+                                      "%d↔%d 号格换位" % (first + 1, second + 1)))
+        for first in slots:
+            for target in range(SLOT_COUNT):
+                if target in occupied:
+                    continue
+                moved = self.move_unit(plan, first, target)
+                if moved is None:
+                    continue
+                cost = self.position_cost(moved)
+                if cost <= base_cost:
+                    proposals.append((cost, (first, target), moved,
+                                      "%d→%d 号格移空位" % (first + 1, target + 1)))
+        proposals.sort(key=lambda item: (item[0], item[1]))
+        return [(item[2], item[3]) for item in proposals[:limit]]
+
+    # ---- 算子 2：单卡对策替换 ------------------------------------------
+    def replace_unit(self, plan, slot, base):
+        """把一个主精灵换成 base，去掉它名下的关联/幻元技，并重挑英雄技与通灵技。"""
+        slot = int(slot)
+        old_race = main_race_of(plan, slot)
+        out = copy.deepcopy(plan)
+        out["mains"] = [{"slot": int(item["slot"]),
+                         "race": int(base) if int(item["slot"]) == slot else int(item["race"])}
+                        for item in out.get("mains") or ()]
+        links = []
+        for item in out.get("links") or ():
+            if int(item["owner_slot"]) == slot:
+                continue                       # 原主人的契约/召唤/神使一并去掉
+            if self.base_of(item["race"]) == base:
+                continue                       # 新本体与关联精灵重复（本体去重）
+            links.append(item)
+        out["links"] = links
+        out["transforms"] = [item for item in out.get("transforms") or ()
+                             if not (self.is_self_element(item.get("skill_id"))
+                                     and _int(item.get("slot")) == slot)]
+        self.refresh_grants(out)
+        return out, old_race
+
+    def refresh_grants(self, plan):
+        """阵容变动后重挑英雄技/通灵技：能沿用就沿用，不能沿用换队内首个合法的。"""
+        granted = cand_mod._granted_for(self.src, plan.get("mains") or (),
+                                        plan.get("links") or ())
+        if _int(plan.get("hero")) not in granted:
+            plan["hero"] = cand_mod._first_priority(granted, self.hero_priority)
+        own = self.team_psychics(plan)
+        if _int(plan.get("psychic")) not in own:
+            plan["psychic"] = own[0] if own else None
+        return plan
+
+    def counter_sub_plans(self, plan, limit):
+        """按对策优先级轮转生成替换方案（保留核心骨架，只动灵活位）。"""
+        if limit <= 0:
+            return []
+        core = self.core_slots(plan)
+        mains = list(plan.get("mains") or ())
+        flexible = [item["slot"] for item in mains if item["slot"] not in core]
+        if not flexible:
+            return []
+        used = set(self.base_of(item["race"]) for item in start_units(plan))
+        flexible.sort(key=lambda slot: (self.power_of(main_race_of(plan, slot) or 0), slot))
+        per_tag = max(1, int(math.ceil(float(limit) / max(1, len(self.counter_priorities)))))
+        proposals = []
+        for tag in self.counter_priorities:
+            picked = 0
+            for unit in self.pool["units"].get(tag) or ():
+                if picked >= per_tag or len(proposals) >= limit * 3:
+                    break
+                base = unit["race"]
+                if base in used:
+                    continue
+                for slot in flexible:
+                    if picked >= per_tag:
+                        break
+                    old = main_race_of(plan, slot)
+                    if old is None or self.base_of(old) == base:
+                        continue
+                    moved, _old = self.replace_unit(plan, slot, base)
+                    note = "%d 号格 %s→%s（%s）" % (slot + 1, self.name_of(old),
+                                                   self.name_of(base),
+                                                   COUNTER_TAG_NAMES.get(tag, tag))
+                    proposals.append((tag, moved, note))
+                    picked += 1
+                    break
+        return [(item[1], item[2]) for item in proposals[:limit]]
+
+    # ---- 算子 3：技能与属性切换 ----------------------------------------
+    def _element_target_slots(self, plan):
+        """元素技/赋能技可以指向的合法目标格：被占用的格子，且不是幻元技施放者格。"""
+        self_casters = set(_int(item.get("slot")) for item in plan.get("transforms") or ()
+                           if self.is_self_element(item.get("skill_id")))
+        return sorted(slot for slot in occupied_slots(plan) if slot not in self_casters)
+
+    def _team_element_skills(self, plan):
+        """队内可用的元素技/赋能技技能号（持有者必须是本方上阵单位，与校验同口径）。"""
+        out = []
+        dictionary = self.src.get("dictionary") or {}
+        for unit in start_units(plan):
+            if unit["kind"] not in ("main", "契约", "召唤"):
+                continue
+            record = dictionary.get(str(unit["race"])) or {}
+            skill_id = _int(record.get("transformSkillNo"))
+            if not skill_id or skill_id in out:
+                continue
+            item = transform_skill(self.src, skill_id)
+            if item is None or item.get("type") not in (0, 1):
+                continue
+            out.append(skill_id)
+        return out
+
+    def _attribute_order(self, attributes):
+        """幻元技属性下标的优先顺序：先按「对守阵属性更占优」排，再按下标升序。"""
+        coeffs = ((self.src.get("restraint") or {}).get("coeffs") or {})
+        elements = [str(item) for item in (self.enemy.get("elements") or {})]
+        scores = {}
+        for index, attribute in enumerate(attributes or ()):
+            attack = defense = 0.0
+            for element in elements:
+                attack += float(((coeffs.get(str(attribute)) or {}).get(element)) or 1.0)
+                defense += float(((coeffs.get(element) or {}).get(str(attribute))) or 1.0)
+            scores[index] = round(attack - defense, 6)
+        return sorted(range(len(attributes or ())),
+                      key=lambda index: (-scores.get(index, 0.0), index))
+
+    def skill_switch_plans(self, plan, limit):
+        """英雄技 / 通灵技 / 元素技目标格 / 幻元技属性下标 / 队内其他元素技（轮转凑满 limit）。"""
+        if limit <= 0:
+            return []
+        kinds = [self._hero_variants(plan), self._psychic_variants(plan),
+                 self._element_target_variants(plan), self._self_element_variants(plan),
+                 self._element_skill_variants(plan)]
+        picked = []
+        index = 0
+        while len(picked) < limit and any(index < len(kind) for kind in kinds):
+            for kind in kinds:
+                if index < len(kind) and len(picked) < limit:
+                    picked.append(kind[index])
+            index += 1
+        return picked
+
+    def _hero_variants(self, plan):
+        granted = cand_mod._granted_for(self.src, plan.get("mains") or (),
+                                        plan.get("links") or ())
+        out = []
+        for skill in sorted(granted or ()):
+            if skill == _int(plan.get("hero")):
+                continue
+            moved = copy.deepcopy(plan)
+            moved["hero"] = skill
+            out.append((moved, "英雄技→%s" % skill))
+        return out
+
+    def _psychic_variants(self, plan):
+        out = []
+        for skill in self.team_psychics(plan):
+            if skill == _int(plan.get("psychic")):
+                continue
+            moved = copy.deepcopy(plan)
+            moved["psychic"] = skill
+            out.append((moved, "通灵技→%s" % skill))
+        return out
+
+    def _element_target_variants(self, plan):
+        out = []
+        targets = self._element_target_slots(plan)
+        for index, item in enumerate(plan.get("transforms") or ()):
+            if self.is_self_element(item.get("skill_id")):
+                continue
+            current = _int(item.get("slot"))
+            for slot in targets:
+                if slot == current:
+                    continue
+                moved = copy.deepcopy(plan)
+                moved["transforms"][index]["slot"] = slot
+                out.append((moved, "元素技 %s 目标→%d 号格" % (item.get("skill_id"), slot + 1)))
+        return out
+
+    def _self_element_variants(self, plan):
+        out = []
+        for index, item in enumerate(plan.get("transforms") or ()):
+            skill_id = _int(item.get("skill_id"))
+            if not self.is_self_element(skill_id):
+                continue
+            item_skill = transform_skill(self.src, skill_id)
+            attributes = list((item_skill or {}).get("attributes") or ())
+            for position in self._attribute_order(attributes):
+                if position == _int(item.get("index")):
+                    continue
+                moved = copy.deepcopy(plan)
+                moved["transforms"][index]["index"] = position
+                out.append((moved, "幻元技 %s 属性→%s（下标 %d）"
+                            % (skill_id, attributes[position], position)))
+        return out
+
+    def _element_skill_variants(self, plan):
+        """把当前元素技/赋能技换成队内另一只元素师/赋能师的技能（目标格沿用第一个合法格）。"""
+        out = []
+        current = set(_int(item.get("skill_id")) for item in plan.get("transforms") or ()
+                      if not self.is_self_element(item.get("skill_id")))
+        targets = self._element_target_slots(plan)
+        if not targets:
+            return out
+        target = targets[0]
+        for skill in self._team_element_skills(plan):
+            if skill in current:
+                continue
+            moved = copy.deepcopy(plan)
+            moved["transforms"] = [item for item in moved.get("transforms") or ()
+                                   if self.is_self_element(item.get("skill_id"))]
+            moved["transforms"].append({"skill_id": skill, "slot": target})
+            out.append((moved, "元素技→%s" % skill))
+        return out
+
+    # ---- 算子 4：精英交叉 ----------------------------------------------
+    def crossover_plans(self, base_plan, other_plan, limit):
+        """父代 A（base_plan）× 父代 B（other_plan）→ 三种融合方案。"""
+        if limit <= 0:
+            return []
+        out = []
+        for factory, note in ((self._arrangement_crossover, "A 本体 × B 排布"),
+                              (self._skill_crossover, "A 骨架 × B 技能"),
+                              (self._flexible_crossover, "A 骨架 × B 灵活位")):
+            moved = factory(base_plan, other_plan)
+            if moved is not None:
+                out.append((moved, note))
+        return out[:limit]
+
+    def _arrangement_crossover(self, base_plan, other_plan):
+        """同一批本体重新排布：按 B 的格位摆放 A 的单位（B 没有的按 A 顺序填剩余空格）。"""
+        base_by_slot = dict((int(item["slot"]), int(item["race"]))
+                            for item in base_plan.get("mains") or ())
+        if len(base_by_slot) < 2:
+            return None
+        other_slot_of = dict((self.base_of(item["race"]), int(item["slot"]))
+                             for item in other_plan.get("mains") or ())
+        free = set(range(SLOT_COUNT))
+        assigned, used = {}, set()
+        for slot in sorted(base_by_slot):
+            target = other_slot_of.get(self.base_of(base_by_slot[slot]))
+            if target is not None and target not in used:
+                assigned[slot] = target
+                used.add(target)
+                free.discard(target)
+        for slot in sorted(base_by_slot):
+            if slot in assigned:
+                continue
+            if not free:
+                return None
+            target = min(free)
+            assigned[slot] = target
+            used.add(target)
+            free.discard(target)
+        if all(assigned[slot] == slot for slot in base_by_slot):
+            return None                        # 与父代 A 排布完全相同：没有交叉意义
+        moved = copy.deepcopy(base_plan)
+        moved["mains"] = sorted([{"slot": assigned[slot], "race": base_by_slot[slot]}
+                                 for slot in base_by_slot], key=lambda item: item["slot"])
+        main_cells = set(assigned.values())
+        links = []
+        for item in base_plan.get("links") or ():
+            owner_slot = int(item["owner_slot"])
+            if owner_slot not in base_by_slot:
+                continue
+            kind = item.get("kind") or "契约"
+            child_slot = assigned[owner_slot] if kind == "神使" else int(item["slot"])
+            if kind != "神使" and child_slot in main_cells:
+                continue                       # 关联格被主精灵占了：这一条去掉
+            links.append({"kind": kind, "owner_slot": assigned[owner_slot],
+                          "slot": child_slot, "race": item["race"]})
+        moved["links"] = links
+        transforms = []
+        for item in base_plan.get("transforms") or ():
+            item = dict(item)
+            slot = _int(item.get("slot"))
+            if slot in assigned:
+                item["slot"] = assigned[slot]
+            transforms.append(item)
+        moved["transforms"] = transforms
+        self.refresh_grants(moved)
+        return moved
+
+    def _skill_crossover(self, base_plan, other_plan):
+        """A 的站位/本体 + B 的英雄技/通灵技/转换技（合法性由预筛兜底）。"""
+        if not other_plan.get("hero") and not other_plan.get("psychic") \
+                and not other_plan.get("transforms"):
+            return None
+        moved = copy.deepcopy(base_plan)
+        moved["hero"] = _int(other_plan.get("hero")) or moved.get("hero")
+        moved["psychic"] = _int(other_plan.get("psychic")) or moved.get("psychic")
+        moved["transforms"] = copy.deepcopy(other_plan.get("transforms") or [])
+        self.refresh_grants(moved)
+        return moved
+
+    def _flexible_crossover(self, base_plan, other_plan):
+        """A 的站位骨架 + B 的同格位本体（只换 A 的灵活位，本体不重复）。"""
+        core = self.core_slots(base_plan)
+        other_by_slot = dict((int(item["slot"]), int(item["race"]))
+                             for item in other_plan.get("mains") or ())
+        used = set(self.base_of(item["race"]) for item in base_plan.get("mains") or ())
+        replaced, mains = set(), []
+        for item in base_plan.get("mains") or ():
+            slot = int(item["slot"])
+            race = int(item["race"])
+            candidate = other_by_slot.get(slot)
+            if slot not in core and candidate is not None:
+                base = self.base_of(candidate)
+                if base not in used and base != self.base_of(race):
+                    used.add(base)
+                    replaced.add(slot)
+                    race = base
+            mains.append({"slot": slot, "race": race})
+        if not replaced:
+            return None
+        moved = copy.deepcopy(base_plan)
+        moved["mains"] = mains
+        main_bases = set(self.base_of(item["race"]) for item in mains)
+        links = []
+        for item in base_plan.get("links") or ():
+            if int(item["owner_slot"]) in replaced:
+                continue                       # 新精灵不一定能带原关联，由预筛兜底
+            if self.base_of(item["race"]) in main_bases:
+                continue                       # 与主精灵本体重复
+            links.append(dict(item))
+        moved["links"] = links
+        self.refresh_grants(moved)
+        return moved
+
+    # ---- 一轮提案 ------------------------------------------------------
+    def _round_robin(self, streams, quota, operator, sink=None):
+        """轮转消费多个精英的方案流：每个精英轮流出 1 套，直到配额用满或全部流枯竭。
+
+        Phase 2 复审修复点：旧实现把整份剩余配额一次塞给第一套精英，search_elites>1 时
+        多精英池会退化成「只变异 Elite #1」（独立探针实测 8 套变异 100% 同一父代）。
+        现在先给每个精英各生成一份候选池，再按精英顺序轮流取，保证只要某个精英还能产出，
+        就不会被别的精英挤掉配额。
+        """
+        produced = 0
+        parents = set()
+        streams = [(candidate, list(plans)) for candidate, plans in streams]
+        while produced < quota and any(plans for _candidate, plans in streams):
+            progressed = False
+            for candidate, plans in streams:
+                if not plans:
+                    continue
+                if produced >= quota:
+                    break
+                moved, note = plans.pop(0)
+                progressed = True
+                built = self.candidate_of(moved, operator, candidate, note)
+                if built is not None:
+                    if sink is not None:
+                        sink.append(built)
+                    parents.add(str(candidate.get("code") or candidate.get("label")))
+                    produced += 1
+            if not progressed:
+                break
+        return produced, len(parents)
+
+    def propose(self, elites, round_index=0, budget=None):
+        """对精英集合做一轮变异，返回合法去重后的新候选（按算子配额，多精英轮转）。"""
+        budget = dict(budget or {})
+        candidates = []
+        plans = []
+        for row in elites or ():
+            candidate = row.get("candidate") or row
+            plan = plan_of(candidate.get("lineup"))
+            if plan.get("mains"):
+                plans.append((candidate, plan))
+        for operator in OPERATORS:
+            quota = int(budget.get(operator) or 0)
+            if quota <= 0 or not plans:
+                continue
+            produced = 0
+            parents = 0
+            if operator == "position_swap":
+                streams = [(candidate, self.position_swap_plans(plan, quota))
+                           for candidate, plan in plans]
+                produced, parents = self._round_robin(streams, quota, operator, candidates)
+            elif operator == "counter_sub":
+                streams = [(candidate, self.counter_sub_plans(plan, quota))
+                           for candidate, plan in plans]
+                produced, parents = self._round_robin(streams, quota, operator, candidates)
+            elif operator == "skill_switch":
+                streams = [(candidate, self.skill_switch_plans(plan, quota))
+                           for candidate, plan in plans]
+                produced, parents = self._round_robin(streams, quota, operator, candidates)
+            elif operator == "crossover":
+                streams = []
+                for index, (first_candidate, first_plan) in enumerate(plans):
+                    moves = []
+                    for second_candidate, second_plan in plans[index + 1:]:
+                        for moved, note in self.crossover_plans(first_plan, second_plan,
+                                                                quota):
+                            moves.append((moved, "%s×%s %s"
+                                          % (first_candidate.get("label") or "A",
+                                             second_candidate.get("label") or "B", note)))
+                    if moves:
+                        streams.append((first_candidate, moves))
+                produced, parents = self._round_robin(streams, quota, operator, candidates)
+            # 遥测里记下「本轮该算子实际由几个不同精英产出过候选」
+            self.per_round.append({"round": round_index, "operator": operator,
+                                   "produced": produced, "parents": parents})
+        self.rounds = max(self.rounds, round_index + 1)
+        return candidates
+
+    # ---- 遥测 ----------------------------------------------------------
+    def summary(self, seconds=None):
+        """报告用摘要：每算子 generated/valid/deduped/rejected + 总计 + 对策池/守阵特征。"""
+        if seconds is not None:
+            self.seconds = float(seconds)
+        operators = {}
+        for operator in OPERATORS:
+            stats = dict(self.stats.get(operator) or {})
+            for key in ("generated", "valid", "deduped", "rejected"):
+                stats.setdefault(key, 0)
+            stats["label"] = OPERATOR_LABELS.get(operator, operator)
+            operators[operator] = stats
+        return {"enabled": True, "rounds": self.rounds, "operators": operators,
+                "total_generated": self.generated, "total_valid": self.valid,
+                "total_deduped": self.deduped, "total_rejected": self.rejected,
+                "search_seconds": round(self.seconds, 3),
+                "counter_pool_summary": dict(self.pool.get("summary") or {}),
+                "counter_priorities": list(self.counter_priorities),
+                "enemy_features": dict((key, self.enemy.get(key)) for key in
+                                       ("defense_buff", "unit_count", "row_threat",
+                                        "depth_front", "rows", "elements", "tags",
+                                        "strongest_row")),
+                "per_round": list(self.per_round)}
+
+
+def propose_round(context, elites, round_index=0, budget=None):
+    """便捷入口：一轮提案（recommend 与单测共用同一条代码路径）。"""
+    return context.propose(elites, round_index=round_index, budget=budget)

@@ -1,30 +1,36 @@
 # -*- coding: utf-8 -*-
-"""Phase 1：多进程缓存评估器 + 模板库攻阵推荐器（MVP）。
+"""Phase 1 + Phase 2：模板库 + 启发式局部搜索的攻阵推荐器。
 
-做三件事
+做四件事
 --------
-1. **候选**：`recommend_candidates.generate_candidates` 从「本人常用阵型代码」与
+1. **候选**：recommend_candidates.generate_candidates 从「本人常用阵型代码」与
    「capture/ 里 184 条排位/竞技场守阵」迁移出 50–150 套 100% 合法的攻阵；
-2. **评估**：`recommend_eval` 的敌方装配缓存 + 多进程 Worker 池，两阶段（粗筛 → 精评）
-   纯内存跑批，给出胜率、Wilson 95% 区间、稳定性惩罚与排序；
-3. **导出**：Top-N 生成可直接导入游戏的 `AQ…LEGEND` 阵型代码，并做法定往返校验。
+2. **搜索（Phase 2）**：recommend_search 在模板精英上做四类定向变异（9 宫格站位微调 /
+   单卡对策替换 / 技能与属性切换 / 精英交叉），每步先过合法性预筛 + 规范代码去重；
+3. **评估**：recommend_eval 的敌方装配缓存 + 多进程 Worker 池（EvalPool 全流程只 spawn 一次），
+   两阶段（粗筛 → 精评）纯内存跑批，给出胜率、Wilson 95% 区间、稳定性惩罚与排序；
+4. **导出与验证**：Top-N 生成可直接导入游戏的 AQ…LEGEND 阵型代码、法定往返校验；
+   可选**独立 holdout 种子集**（与搜索期严格不交）防过拟合对比与**人工基线对照**。
 
-红线（结果里 `disclaimers` 与终端文本都会原样出现）
-------------------------------------------------------
-1. `模拟参考（Wilson 95% 置信区间 + 相对排序），不承诺真实胜率`
-2. `星灵/星神/养成方案不随阵型代码自动同步`
+红线（结果里 disclaimers 与终端文本都会原样出现）
+--------------------------------------------------
+1. 模拟参考（Wilson 95% 置信区间 + 相对排序），不承诺真实胜率
+2. 星灵/星神/养成方案不随阵型代码自动同步
 """
 import datetime
 import json
 import os
+import statistics
 import time
 
 from . import arena as arena_mod
 from . import lineup as lineup_mod
 from . import recommend_candidates as cand_mod
 from . import recommend_eval as eval_mod
+from . import recommend_search as search_mod
+from aoqi_client.formation_code import decode as decode_formation
 
-#: 强制红线声明（JSON 字段 `disclaimers` 与 CLI 文本都必须原样出现）
+#: 强制红线声明（JSON 字段 disclaimers 与 CLI 文本都必须原样出现）
 DISCLAIMER_SIM = "模拟参考（Wilson 95% 置信区间 + 相对排序），不承诺真实胜率"
 DISCLAIMER_PROGRESSION = "星灵/星神/养成方案不随阵型代码自动同步"
 DISCLAIMERS = (DISCLAIMER_SIM, DISCLAIMER_PROGRESSION)
@@ -32,9 +38,18 @@ DISCLAIMERS = (DISCLAIMER_SIM, DISCLAIMER_PROGRESSION)
 #: 默认 Worker 数上限（按核数自动取；每个 Worker 常驻约 230 MB，16 个约 3.7 GB）
 MAX_WORKERS = 16
 
+#: 精评阶段为「纯模板最强精英」保留的席位下限（防过拟合的精英保留策略，Phase 2）
+TEMPLATE_ELITE_QUOTA = 3
+
+#: 人工基线对照的「强度相近」容差（胜率差 5 个百分点以内视为相近）
+COMPARABLE_TOLERANCE = 0.05
+
+#: holdout 至少评估的方案数（spec：最终 Top-N 至少 Top 10）
+HOLDOUT_TOP_N = 10
+
 
 def default_workers():
-    """默认并发：`min(核数 − 1, 16)`（留一个核给主进程），单核机器退回 1。
+    """默认并发：min(核数 − 1, 16)（留一个核给主进程），单核机器退回 1。
 
     实测这台 32 线程机器：8 个 Worker 时 standard 档约 100 s，16 个约 55–60 s。
     """
@@ -45,15 +60,31 @@ def default_workers():
     return max(1, min(int(count) - 1, MAX_WORKERS))
 
 
+#: fast 档的 Worker 上限（实测：16 个 Worker 时 16 个进程各自冷加载离线资源要 ~19 s，
+#: 而 fast 档只有 18–26 个候选任务，8 个 Worker 的冷加载 ~11 s + 三波评估反而更快）。
+#: standard/deep 的候选多，16 个 Worker 仍然是更优选择。
+FAST_WORKERS_CAP = 8
+
+
+def auto_workers(preset, workers=None):
+    """按预算档位取 Worker 数：fast 取 min(default, 8)，其余取 default；显式给值一律照用。"""
+    if workers is not None:
+        return max(1, int(workers))
+    count = default_workers()
+    if preset == "fast":
+        count = min(count, FAST_WORKERS_CAP)
+    return max(1, count)
+
+
 # ---------------------------------------------------------------- 守阵选取
 
 def select_opponent(capture_dir, capture_file=None, index=None, task=None, uid=None, name=None):
-    """从 `capture/` 选一条守阵 → `{"opponent", "scene", "task", "meta"}`。
+    """从 capture/ 选一条守阵 → {"opponent", "scene", "task", "meta"}。
 
-    - `capture_file` 给定时只读该文件（相对 `capture_dir` 的路径或文件名）；
-    - 未指定 `task` / `uid` / `name` 时自动挑一条**带排位防御之力**的排位守阵
+    - capture_file 给定时只读该文件（相对 capture_dir 的路径或文件名）；
+    - 未指定 task / uid / name 时自动挑一条**带排位防御之力**的排位守阵
       （名次最高的那条），没有排位数据才退回竞技场；
-    - `index` 是在候选守阵列表里的序号（0 起）。
+    - index 是在候选守阵列表里的序号（0 起）。
     """
     directory = os.path.abspath(capture_dir)
     data = arena_mod.load(directory, name=capture_file)
@@ -67,7 +98,8 @@ def select_opponent(capture_dir, capture_file=None, index=None, task=None, uid=N
         raise ValueError("capture/ 里没有可用的守阵（先跑排行抓取，或用 --opponent-json 指定）")
     chosen = None
     if uid is not None:
-        chosen = next((pair for pair in entries if eval_mod._as_int(pair[1].get("uid")) == int(uid)), None)
+        chosen = next((pair for pair in entries
+                       if eval_mod._as_int(pair[1].get("uid")) == int(uid)), None)
     elif name:
         chosen = next((pair for pair in entries if pair[1].get("name") == name), None)
     if chosen is None:
@@ -80,7 +112,8 @@ def select_opponent(capture_dir, capture_file=None, index=None, task=None, uid=N
         else:
             position = int(index)
             if not 0 <= position < len(ordered):
-                raise ValueError("--capture-index 超出范围：%d（共 %d 条）" % (position, len(ordered)))
+                raise ValueError("--capture-index 超出范围：%d（共 %d 条）"
+                                 % (position, len(ordered)))
             chosen = ordered[position]
     item, defend = chosen
     opponent = arena_mod.opponent_of(defend)
@@ -104,27 +137,80 @@ def _opponent_order(pair):
             str(defend.get("uid")))
 
 
+# ---------------------------------------------------------------- holdout 校验
+
+def seed_sets(params, holdout_seeds=0, holdout_seed_start=1000):
+    """(搜索/精评种子集, holdout 种子集)；holdout 与搜索期**严格不交**，否则抛 ValueError。
+
+    搜索期种子集按 spec 取 [seed_base, seed_base + max(coarse_seeds, fine_seeds) - 1]。
+    """
+    base = int(params.get("seed_base") or 0)
+    span = max(int(params["coarse_seeds"]),
+               int(params["fine_seeds"]) + int(params.get("refine_seeds") or 0))
+    search_seeds = set(range(base, base + span))
+    holdout_seeds = int(holdout_seeds or 0)
+    start = int(holdout_seed_start if holdout_seed_start is not None else 1000)
+    if holdout_seeds < 0:
+        raise ValueError("holdout_seeds 不能为负数（收到 %d）" % holdout_seeds)
+    holdout = set(range(start, start + holdout_seeds))
+    overlap = sorted(search_seeds & holdout)
+    if overlap:
+        raise ValueError(
+            "独立验证种子集与搜索期种子集有交集（%d 颗：%s）：搜索期 %d–%d，holdout %d–%d。"
+            "holdout 起点必须 ≥ %d（或结束 < %d），否则会数据泄露/过拟合"
+            % (len(overlap), _seed_range_text(overlap), base, base + span - 1,
+               start, start + holdout_seeds - 1, base + span, base))
+    return sorted(search_seeds), sorted(holdout)
+
+
+def _seed_range_text(seeds):
+    """种子列表 → 紧凑区间文字（如 "1000–1029（共 30 颗）"）。"""
+    seeds = list(seeds or ())
+    if not seeds:
+        return "无"
+    return "%d–%d（共 %d 颗）" % (min(seeds), max(seeds), len(seeds))
+
+
 # ---------------------------------------------------------------- 推荐主流程
 
 def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, capture_file=None,
               capture_index=None, task=None, uid=None, name=None, template_codes=(),
               template_file=None, preset="standard", workers=None, top=None, verify=False,
-              verify_seeds=8, allow_substitute=True, affix=None, hero_priority=cand_mod.HERO_PRIORITY,
-              max_candidates=None, coarse_seeds=None, fine_top_k=None, fine_seeds=None,
-              seed_base=None, progress=None, log=None):
-    """一站式推荐：守阵 → 候选 → 两阶段评估 → Top-N + `AQ…LEGEND` 导出。
+              verify_seeds=8, allow_substitute=True, affix=None,
+              hero_priority=cand_mod.HERO_PRIORITY, max_candidates=None, coarse_seeds=None,
+              fine_top_k=None, fine_seeds=None, seed_base=None, enable_search=True,
+              search_rounds=None, search_elites=None, search_budget=None,
+              holdout_seeds=0, holdout_seed_start=1000, baseline_codes=None,
+              baseline_file=None, compare_template_baseline=False,
+              comparable_tolerance=COMPARABLE_TOLERANCE, progress=None, log=None):
+    """一站式推荐：守阵 → 候选 → （局部搜索）→ 两阶段评估 → Top-N + AQ…LEGEND 导出。
 
-    返回结构化报告（可直接 `json.dump`）；`progress` 是可选进度回调 `progress(text)`，
-    主要给 CLI 打时间戳用。参数非法抛 ValueError（中文原因）。
+    返回结构化报告（可直接 json.dump）；progress 是可选进度回调，主要给 CLI 打时间戳用。
+    参数非法抛 ValueError（中文原因）：
+
+    - 预算/种子：preset、max_candidates、coarse_seeds、fine_top_k、fine_seeds、seed_base、top；
+    - 搜索：enable_search、search_rounds、search_elites、search_budget（算子配额覆写）；
+    - 独立验证：holdout_seeds、holdout_seed_start（与搜索期种子严格不交，重叠立即抛错）；
+    - 人工基线：baseline_codes / baseline_file、compare_template_baseline、comparable_tolerance。
     """
     log = log or (lambda *_args, **_kwargs: None)
     progress = progress or (lambda *_args, **_kwargs: None)
     started = time.perf_counter()
-    params = cand_mod.resolve_params(preset, max_candidates=max_candidates, coarse_seeds=coarse_seeds,
-                                     fine_top_k=fine_top_k, fine_seeds=fine_seeds,
-                                     seed_base=seed_base, top=top)
-    workers = default_workers() if workers is None else max(1, int(workers))
-    warnings = []
+    params = cand_mod.resolve_params(preset, max_candidates=max_candidates,
+                                     coarse_seeds=coarse_seeds, fine_top_k=fine_top_k,
+                                     fine_seeds=fine_seeds, seed_base=seed_base, top=top)
+    search_params = search_mod.search_preset(preset, rounds=search_rounds, elites=search_elites,
+                                             operators=search_budget)
+    if not enable_search:
+        search_params["rounds"] = 0
+        search_params["operators"] = dict((key, 0) for key in search_mod.OPERATORS)
+    stage1_seeds, stage2_seeds = cand_mod.seeds_of(params)
+    refine_seeds = cand_mod.seeds_refine(params)
+    search_seed_span, holdout_seed_list = seed_sets(
+        params, holdout_seeds=holdout_seeds, holdout_seed_start=holdout_seed_start)
+    baseline_code_list, baseline_warnings = _load_baselines(baseline_codes, baseline_file)
+    workers = auto_workers(preset, workers)
+    warnings = list(baseline_warnings)
     timings = {}
 
     if context is None:
@@ -140,8 +226,8 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     if opponent is None:
         if not capture_dir:
             raise ValueError("需要对手守阵：capture_dir 或 opponent 至少给一个")
-        selected = select_opponent(capture_dir, capture_file=capture_file, index=capture_index,
-                                   task=task, uid=uid, name=name)
+        selected = select_opponent(capture_dir, capture_file=capture_file,
+                                   index=capture_index, task=task, uid=uid, name=name)
         opponent, meta = selected["opponent"], selected["meta"]
         scene_name = scene_name or selected["scene"]
     else:
@@ -173,86 +259,237 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             allow_substitute=allow_substitute, hero_priority=hero_priority, log=log,
             scene_name=scene_name)
     timings["candidates"] = time.perf_counter() - phase
+    for index, candidate in enumerate(candidates):
+        candidate["index"] = index            # 与评估任务的 index 一一对应（搜索新增的接着往后排）
     if not candidates:
         return _empty_report(meta, params, cand_stats, warnings, started, workers, cache=cache,
-                             scene_name=scene_name, affix=affix)
+                             scene_name=scene_name, affix=affix, search_params=search_params)
     progress("候选 %d 套（模板 %d / 守阵 %d），开始粗筛…"
              % (len(candidates), cand_stats.get("source_a", 0), cand_stats.get("source_b", 0)))
 
-    # ---- 两阶段评估 ---------------------------------------------------
-    stage1_seeds, stage2_seeds = cand_mod.seeds_of(params)
+    # ---- 搜索上下文（先登记模板，保证搜索不重复产出同一套）---------------
+    phase = time.perf_counter()
+    search_context = None
+    if search_params["rounds"] > 0:
+        with eval_mod.memoized_registry():
+            search_context = search_mod.SearchContext(
+                context["src"], context["roster"], scene_name=scene_name, cache=cache,
+                hero_priority=hero_priority, log=log)
+        for candidate in candidates:
+            search_context.register(candidate)
+    timings["search_setup"] = time.perf_counter() - phase
+
+    # ---- 评估（整个流程只开一次进程池）---------------------------------
     config = eval_mod.worker_config(cache_dir=context.get("cache_dir"),
                                     program_dir=context.get("program_dir"),
                                     roster_path=context.get("roster_path"), opponent=opponent,
                                     scene_name=scene_name, affix=affix,
                                     offline=context.get("offline", True))
+    all_candidates = list(candidates)
     runs_by_index = {}
-    workers_seen = {}
+    rows = []
     finalists = []
     verify_report = None
-    phase = time.perf_counter()
-    with eval_mod.JobRunner(config, workers) as runner:
-        runner.use_context(context, cache)
-        jobs = [{"index": index, "code": candidate["code"], "affix": affix, "seeds": stage1_seeds}
-                for index, candidate in enumerate(candidates)]
-        for reply in runner.run(jobs):
-            runs_by_index[reply["index"]] = list(reply["runs"])
-            _note_worker(reply.get("worker") or {}, workers_seen)
-        timings["coarse"] = time.perf_counter() - phase
-        coarse_rows = eval_mod.sort_rows(_build_rows(candidates, runs_by_index, affix=affix))
-        finalists = coarse_rows[:params["fine_top_k"]]
+    search_report = _empty_search_report(search_params)
+    holdout_report = None
+    baseline_report = None
+    fine_index = set()
+    with eval_mod.EvalPool(config, workers) as pool:
+        pool.use_context(context, cache)
         phase = time.perf_counter()
-        if stage2_seeds and finalists:
-            progress("粗筛 %.1f s，晋级 %d 套精评到 %d 种子…"
-                     % (timings["coarse"], len(finalists), params["fine_seeds"]))
-            jobs = [{"index": row["index"], "code": row["code"], "affix": affix,
-                     "seeds": stage2_seeds} for row in finalists]
-            for reply in runner.run(jobs):
-                runs_by_index[reply["index"]].extend(reply["runs"])
-                _note_worker(reply.get("worker") or {}, workers_seen)
+        _evaluate(pool, all_candidates, stage1_seeds, affix, stage="coarse",
+                  max_rounds=params.get("max_rounds"))
+        timings["coarse"] = time.perf_counter() - phase
+        rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix))
+        progress("粗筛 %.1f s，最好的一套胜率 %.0f%%"
+                 % (timings["coarse"], 100.0 * (rows[0]["stats"]["win_rate"] if rows else 0.0)))
+
+        # ---- 局部搜索（多轮，每轮从当前精英池变异）--------------------
+        if search_context is not None and search_params["rounds"] > 0:
+            search_phase = time.perf_counter()
+            for round_index in range(int(search_params["rounds"])):
+                elites = _elite_rows(rows, search_params["elites"])
+                proposals = search_mod.propose_round(
+                    search_context, elites, round_index=round_index,
+                    budget=search_params["operators"])
+                if not proposals:
+                    break
+                offset = len(all_candidates)
+                for candidate in proposals:
+                    candidate["index"] = offset
+                    offset += 1
+                all_candidates.extend(proposals)
+                _evaluate(pool, proposals, stage1_seeds, affix, stage="search",
+                          max_rounds=params.get("max_rounds"))
+                rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix))
+                progress("搜索第 %d 轮：新增合法去重变异 %d 套（累计 %d 套候选）"
+                         % (round_index + 1, len(proposals), len(all_candidates)))
+            timings["search"] = time.perf_counter() - search_phase
+            search_report = search_context.summary(timings["search"])
+
+        # ---- 精评（模板精英保留席位 + 全局竞争）------------------------
+        fine_rows = _fine_selection(rows, params["fine_top_k"])
+        fine_index = set(row["index"] for row in fine_rows)
+        phase = time.perf_counter()
+        if stage2_seeds and fine_rows:
+            progress("粗筛 %.1f s，晋级 %d 套精评到 %d 种子（其中纯模板保留 %d 席）…"
+                     % (timings["coarse"], len(fine_rows), params["fine_seeds"],
+                        min(TEMPLATE_ELITE_QUOTA, len(fine_rows))))
+            jobs = [{"index": row["index"], "code": row["code"], "affix": row["affix"],
+                     "seeds": stage2_seeds, "max_rounds": params.get("max_rounds")}
+                    for row in fine_rows]
+            _evaluate(pool, jobs, None, affix, stage="fine", raw_jobs=True,
+                      max_rounds=params.get("max_rounds"))
         timings["fine"] = time.perf_counter() - phase
 
-        rows = eval_mod.sort_rows(_build_rows(candidates, runs_by_index, affix=affix))
-        finalist_index = set(row["index"] for row in finalists)
-        ranked_final = [row for row in rows if row["index"] in finalist_index]
-        displayed = ranked_final or rows
+        # ---- 定序补种子（只给 Top refine_top_k 套；压低 Top 3 边界的选择偏差）----
+        phase = time.perf_counter()
+        refine_rows = []
+        if refine_seeds and int(params.get("refine_top_k") or 0) > 0:
+            ranked_now = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix))
+            refine_rows = [row for row in ranked_now
+                           if (row.get("stats") or {}).get("valid")][:int(params["refine_top_k"])]
+            if refine_rows:
+                progress("定序补种子：Top %d 套再补 %d 颗种子（共 %d 颗）…"
+                         % (len(refine_rows), len(refine_seeds),
+                            params["fine_seeds"] + params["refine_seeds"]))
+                jobs = [{"index": row["index"], "code": row["code"], "affix": row["affix"],
+                         "seeds": refine_seeds, "max_rounds": params.get("max_rounds")}
+                        for row in refine_rows]
+                _evaluate(pool, jobs, None, affix, stage="refine", raw_jobs=True,
+                          max_rounds=params.get("max_rounds"))
+        timings["refine"] = time.perf_counter() - phase
+
+        rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix))
+        finalist_rows = [row for row in rows if row["index"] in fine_index]
+        displayed = finalist_rows or rows
+        # 展示集合过滤掉「没进精评」的粗筛行之后必须重编连续名次：sort_rows 编的是全集名次，
+        # 直接拿它展示会出现 1,2,3,4,5,13 这种跳号（终端 # 列、report rows/top/export/holdout.rows 都会受影响）。
+        for position, row in enumerate(displayed, 1):
+            row["rank"] = position
+        coarse_only_rows = [row for row in rows if row["index"] not in fine_index]
+        for position, row in enumerate(coarse_only_rows, 1):
+            row["rank"] = position
         top_rows = displayed[:params["top"]]
         phase = time.perf_counter()
         export = _export_codes(top_rows)
         timings["export"] = time.perf_counter() - phase
+
+        # ---- 独立 holdout 验证（防过拟合门禁）--------------------------
+        if holdout_seed_list and displayed:
+            phase = time.perf_counter()
+            progress("独立验证：在 holdout 种子 %s 上重跑 Top %d…"
+                     % (_seed_range_text(holdout_seed_list),
+                        min(len(displayed), max(HOLDOUT_TOP_N, params["top"]))))
+            holdout_report = _holdout_block(
+                pool, displayed, rows, params, affix, holdout_seed_list,
+                template_quota=TEMPLATE_ELITE_QUOTA, fine_index=fine_index,
+                compare_template=bool(compare_template_baseline or enable_search),
+                max_rounds=params.get("max_rounds"))
+            timings["holdout"] = time.perf_counter() - phase
+
+        # ---- 人工基线对照 ---------------------------------------------
+        # **种子集必须严格一致**：开启 holdout 时基线跑 holdout 种子，Top10 的胜率也取同一批
+        # holdout 统计（holdout_report["stats"]），不再拿搜索期的 row["win_rate"] 比；
+        # 未开 holdout 时两边都跑同一套「搜索期精评种子」（stage1 + stage2，不含只给 Top5 的
+        # refine 种子），并在报告里写明对比来源。
+        if baseline_code_list:
+            phase = time.perf_counter()
+            if holdout_seed_list:
+                comparison_seeds = list(holdout_seed_list)
+                comparison_source = "holdout"
+                holdout_stats_now = (holdout_report or {}).get("stats") or {}
+                top_stats = dict((row["index"], holdout_stats_now.get(row["index"]) or {})
+                                 for row in displayed[:HOLDOUT_TOP_N])
+            else:
+                comparison_seeds = list(stage1_seeds + stage2_seeds)
+                comparison_source = "same_seeds"
+                top_stats = _holdout_stats(pool, displayed[:HOLDOUT_TOP_N], comparison_seeds,
+                                           affix, offset=30000,
+                                           max_rounds=params.get("max_rounds"))
+            progress("人工基线对照：%d 套（%s，对比口径 %s）…"
+                     % (len(baseline_code_list), _seed_range_text(comparison_seeds),
+                        "独立 holdout 种子" if comparison_source == "holdout"
+                        else "与推荐同批精评种子"))
+            baseline_report = _baseline_block(
+                pool, context, displayed, params, affix, scene_name,
+                comparison_seeds, baseline_code_list,
+                comparable_tolerance=comparable_tolerance,
+                max_rounds=params.get("max_rounds"),
+                top_stats=top_stats, comparison_source=comparison_source)
+            timings["baselines"] = time.perf_counter() - phase
+
         if verify and top_rows:
             phase = time.perf_counter()
             progress("复验 Top-%d（pvp_input 合法性 + 阵型代码往返）…" % len(top_rows))
-            verify_report = verify_top(top_rows, runner, seeds=(stage1_seeds + stage2_seeds)[:verify_seeds])
+            verify_report = verify_top(top_rows, pool,
+                                       seeds=(stage1_seeds + stage2_seeds)[:verify_seeds])
             timings["verify"] = time.perf_counter() - phase
-        if runner.in_process:
-            _note_worker(eval_mod.worker_state() or {}, workers_seen)
+        if pool.in_process:
+            pool.upsert_worker(eval_mod.worker_state() or {})
+        worker_summary = pool.worker_summary()
     timings["total"] = time.perf_counter() - started
+
+    # ---- 报告 ---------------------------------------------------------
+    if search_report.get("enabled"):
+        search_report["promoted_to_top"] = sum(1 for row in top_rows
+                                               if row["source"] == "search")
+        search_report["promoted_to_top_ratio"] = (
+            float(search_report["promoted_to_top"]) / len(top_rows)) if top_rows else 0.0
+        search_report["evaluated"] = len(all_candidates) - len(candidates)
+        search_report["produced"] = dict(
+            (op, sum(1 for row in rows if row["source"] == "search"
+                     and (row["candidate"].get("operator") == op)))
+            for op in search_mod.OPERATORS)
+        search_report["elites_per_round"] = int(search_params["elites"])
+        search_report["budget"] = dict(search_params["operators"])
+    if holdout_report is not None:
+        holdout_report["rows"] = _holdout_rows_public(displayed, holdout_report["stats"])
+
+    public_rows = []
+    holdout_stats = (holdout_report or {}).get("stats") or {}
+    for row in displayed:
+        public_rows.append(public_row(row, holdout=holdout_stats.get(row["index"])))
+    public_top = []
+    for row in top_rows:
+        public_top.append(public_row(row, holdout=holdout_stats.get(row["index"])))
 
     report = {
         "ok": True,
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "scene": scene_name,
-        "params": dict(params, workers=workers, affix=affix),
+        "params": dict(params, workers=workers, affix=affix,
+                       search=dict(search_params, enabled=bool(search_params["rounds"] > 0)),
+                       holdout_seeds=int(holdout_seeds or 0),
+                       holdout_seed_start=int(holdout_seed_start if holdout_seed_start is not None
+                                              else 1000),
+                       baseline_count=len(baseline_code_list)),
         "opponent": cache.summary(),
         "meta": meta,
         "candidates": cand_stats,
+        "search": search_report,
         "evaluation": {
             "coarse": {"seeds": stage1_seeds, "candidates": len(candidates),
                        "seconds": round(timings.get("coarse") or 0.0, 3)},
-            "fine": {"seeds": stage2_seeds, "top_k": len(finalists),
+            "fine": {"seeds": stage2_seeds, "top_k": len(fine_index),
                      "two_stage_seeds": stage1_seeds + stage2_seeds,
                      "seconds": round(timings.get("fine") or 0.0, 3)},
-            "workers": workers, "worker_processes": len(workers_seen),
-            "resource_loads": sum(1 for item in workers_seen.values() if item.get("resource_loads")),
-            "defender_builds": sum(1 for item in workers_seen.values() if item.get("defender_builds")),
-            "candidates_built": sum(int(item.get("candidates_built") or 0)
-                                    for item in workers_seen.values()),
+            "refine": {"seeds": refine_seeds, "top_k": len(refine_rows),
+                       "seconds": round(timings.get("refine") or 0.0, 3)},
+            "workers": workers, "worker_processes": worker_summary["worker_processes"],
+            "resource_loads": worker_summary["resource_loads"],
+            "defender_builds": worker_summary["defender_builds"],
+            "candidates_built": worker_summary["candidates_built"],
+            "stage_seconds": worker_summary["stage_seconds"],
+            "search_candidates": len(all_candidates) - len(candidates),
             "seconds": dict((key, round(value, 3)) for key, value in timings.items()),
         },
-        "rows": [public_row(row) for row in displayed],
-        "top": [public_row(row) for row in top_rows],
-        "coarse_only": [public_row(row) for row in rows if row["index"] not in finalist_index],
+        "rows": public_rows,
+        "top": public_top,
+        "coarse_only": [public_row(row, holdout=holdout_stats.get(row["index"]))
+                        for row in coarse_only_rows],
+        "holdout": _public_holdout(holdout_report),
+        "baselines": _public_baselines(baseline_report),
         "export": export,
         "verify": verify_report,
         "disclaimers": list(DISCLAIMERS),
@@ -260,6 +497,51 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         "timings": dict((key, round(value, 3)) for key, value in timings.items()),
     }
     return report
+
+
+def _evaluate(pool, items, seeds, affix, stage=None, raw_jobs=False, max_rounds=None):
+    """把候选/任务统一成 jobs 交给进程池（raw_jobs=True 时 items 已经是 jobs）。"""
+    if raw_jobs:
+        jobs = list(items)
+    else:
+        jobs = [{"index": item.get("index"), "code": item["code"], "affix": affix,
+                 "seeds": list(seeds), "max_rounds": max_rounds} for item in items]
+    if not jobs:
+        return {}
+    return pool.evaluate(jobs, stage=stage)
+
+
+def _elite_rows(rows, count):
+    """当前精英池：按统一排序取前 count 套（只取有有效场次的）。"""
+    valid = [row for row in rows if (row.get("stats") or {}).get("valid")]
+    return valid[:max(1, int(count or 1))]
+
+
+def _fine_selection(rows, fine_top_k):
+    """精评入围集合 = 全局 Top（按 rank_score）+ 纯模板最强精英保留席位（Elitism，防过拟合）。
+
+    模板席位先占（最多 TEMPLATE_ELITE_QUOTA 席，取模板内部排名最前的几套），再用全局排名补齐；
+    这样「原本最强的模板方案」不会因为搜索新方案挤进来而失去精评机会，holdout 对比才有意义。
+    """
+    valid = [row for row in rows if (row.get("stats") or {}).get("valid")]
+    if not valid:
+        return []
+    limit = max(0, int(fine_top_k or 0))
+    if limit <= 0:
+        return []
+    template_rows = [row for row in valid if row["source"] != "search"]
+    search_rows = [row for row in valid if row["source"] == "search"]
+    quota = min(TEMPLATE_ELITE_QUOTA, len(template_rows), limit)
+    selected = list(template_rows[:quota])
+    chosen = set(row["index"] for row in selected)
+    for row in valid:
+        if len(selected) >= limit:
+            break
+        if row["index"] in chosen:
+            continue
+        selected.append(row)
+        chosen.add(row["index"])
+    return selected
 
 
 def _note_worker(stats, seen):
@@ -271,13 +553,15 @@ def _note_worker(stats, seen):
 
 
 def _build_rows(candidates, runs_by_index, affix=None):
-    """候选 + 逐场结果 → 待排序的行（index/code/source/label/stats/…；不写 `rank`）。
+    """候选 + 逐场结果 → 待排序的行（index/code/source/label/stats/…；不写 rank）。
 
-    `affix` 是本次评估**实际生效**的我方阵型加成：候选自身没指定（`None`）时就是它。
-    行里必须写生效值，否则复验（`verify_top`）会拿 `None` 落回守阵加成，与评估口径不一致。
+    affix 是本次评估**实际生效**的我方阵型加成：候选自身没指定（None）时就是它。
     """
     rows = []
-    for index, candidate in enumerate(candidates):
+    for position, candidate in enumerate(candidates):
+        index = candidate.get("index")
+        if index is None:
+            index = position
         runs = runs_by_index.get(index)
         if not runs:
             continue
@@ -286,20 +570,28 @@ def _build_rows(candidates, runs_by_index, affix=None):
         rows.append({"index": index, "candidate": candidate, "code": candidate["code"],
                      "signature": candidate["signature"], "source": candidate["source"],
                      "label": candidate["label"], "affix": effective_affix,
+                     "operator": candidate.get("operator"),
+                     "parent_code": candidate.get("parent_code"),
+                     "mutation_note": candidate.get("mutation_note"),
                      "warnings": list(candidate.get("warnings") or ()),
                      "lineup": candidate.get("lineup"), "meta": candidate.get("meta") or {},
                      "roundtrip_ok": candidate.get("roundtrip_ok", True),
                      "stats": stats, "stability": stats["stability_penalty"],
                      "rank_score": stats["rank_score"], "seeds": list(stats.get("seeds") or ()),
+                     "win_rate": stats.get("win_rate"),
+                     "wilson_lower": stats.get("wilson_lower"),
+                     "wilson_upper": stats.get("wilson_upper"),
+                     "avg_rounds": stats.get("avg_rounds"), "avg_alive": stats.get("avg_alive"),
+                     "errors": stats.get("errors"),
                      "runs": len(runs)})
     return rows
 
 
-def public_row(row):
+def public_row(row, holdout=None):
     """行 → 可 JSON 序列化的公开结构（去掉内部 decoded/实例对象）。"""
     stats = row.get("stats") or {}
     lineup = row.get("lineup") or {}
-    return {
+    out = {
         "rank": row.get("rank"),
         "label": row.get("label"),
         "source": row.get("source"),
@@ -309,7 +601,11 @@ def public_row(row):
         "code_roundtrip_ok": bool(row.get("roundtrip_ok")),
         "signature": row.get("signature"),
         "meta": row.get("meta") or {},
-        "stats": dict((key, value) for key, value in stats.items() if key != "stability_penalty"),
+        "operator": row.get("operator"),
+        "parent_code": row.get("parent_code"),
+        "mutation_note": row.get("mutation_note"),
+        "stats": dict((key, value) for key, value in stats.items()
+                      if key != "stability_penalty"),
         "win_rate": stats.get("win_rate"),
         "wilson_lower": stats.get("wilson_lower"),
         "wilson_upper": stats.get("wilson_upper"),
@@ -328,29 +624,344 @@ def public_row(row):
                    "transforms": lineup.get("transforms")},
         "warnings": row.get("warnings") or (),
     }
+    if holdout is not None:
+        out["holdout"] = holdout
+    return out
 
+
+# ---------------------------------------------------------------- holdout / 基线
+
+def _holdout_stats(pool, rows, seeds, affix, offset=0, max_rounds=None):
+    """在 holdout 种子上独立评估一批方案 → {index: 统计}（不污染评估期累计结果）。"""
+    jobs = [{"index": offset + position, "code": row["code"], "affix": affix,
+             "seeds": list(seeds), "max_rounds": max_rounds}
+            for position, row in enumerate(rows)]
+    replies = pool.run(jobs)
+    runs = {}
+    for reply in replies:
+        runs[reply["index"]] = list(reply.get("runs") or ())
+    out = {}
+    for position, row in enumerate(rows):
+        stats = eval_mod.aggregate_runs(runs.get(offset + position) or ())
+        out[row["index"]] = {"wins": stats["wins"], "total": stats["total"],
+                             "win_rate": stats["win_rate"],
+                             "wilson_lower": stats["wilson_lower"],
+                             "wilson_upper": stats["wilson_upper"],
+                             "avg_rounds": stats["avg_rounds"], "errors": stats["errors"],
+                             "rank_score": stats["rank_score"]}
+    return out
+
+
+def _row_win_rate(row):
+    """行 → 胜率（内部行把胜率放在 stats 里；公开行也有同名键，两种形态都能读）。"""
+    value = row.get("win_rate")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    stats = row.get("stats") or {}
+    return float(stats.get("win_rate") or 0.0)
+
+
+def _mean_of(rows, key):
+    values = [row.get(key) for row in rows if isinstance(row.get(key), (int, float))]
+    return (sum(values) / float(len(values))) if values else 0.0
+
+
+def _holdout_block(pool, displayed, rows, params, affix, holdout_seed_list,
+                   template_quota=TEMPLATE_ELITE_QUOTA, fine_index=None,
+                   compare_template=True, max_rounds=None):
+    """独立 holdout 验证块：Top-N 方案 + 纯模板基线 Top 3 在同一独立种子集上对比。
+
+    template_rows 只取**进过精评**的纯模板候选（fine_index），这样「纯模板 Top 3」真的是
+    「纯模板粗筛 → 精评」口径选出来的，不会拿一个只有 3 种子的粗筛读数去比。
+    """
+    top_n = displayed[:max(HOLDOUT_TOP_N, params["top"])]
+    template_rows = [row for row in rows if row["source"] != "search"
+                     and (fine_index is None or row["index"] in fine_index)]
+    baseline_rows = template_rows[:max(1, int(template_quota or 1))]
+    stats = _holdout_stats(pool, top_n, holdout_seed_list, affix, offset=0,
+                           max_rounds=max_rounds)
+    # 纯模板基线 Top 3 常常同时就在 Top-N 里：直接复用上面已算好的统计，只对真正缺失的候选补跑。
+    baseline_stats = {}
+    missing = []
+    for row in baseline_rows:
+        if row["index"] in stats:
+            baseline_stats[row["index"]] = stats[row["index"]]
+        else:
+            missing.append(row)
+    if missing:
+        baseline_stats.update(_holdout_stats(pool, missing, holdout_seed_list, affix,
+                                             offset=10000, max_rounds=max_rounds))
+    top3 = [stats.get(row["index"]) or {} for row in top_n[:3]]
+    top10 = [stats.get(row["index"]) or {} for row in top_n[:10]]
+    baseline_top3 = [baseline_stats.get(row["index"]) or {} for row in baseline_rows[:3]]
+    top3_rate = _mean_of(top3, "win_rate")
+    top3_lower = _mean_of(top3, "wilson_lower")
+    top10_rate = _mean_of(top10, "win_rate")
+    baseline_rate = _mean_of(baseline_top3, "win_rate") if compare_template else None
+    baseline_lower = _mean_of(baseline_top3, "wilson_lower") if compare_template else None
+    delta = (top3_rate - baseline_rate) if baseline_rate is not None else None
+    block = {
+        "seeds": list(holdout_seed_list),
+        "seed_count": len(holdout_seed_list),
+        "seed_range": _seed_range_text(holdout_seed_list),
+        "top3_avg_win_rate": top3_rate,
+        "top3_avg_wilson_lower": top3_lower,
+        "top10_avg_win_rate": top10_rate,
+        "top_rows": len(top_n),
+        "stats": stats,
+        "baseline_stats": baseline_stats,
+        "template_baseline": None,
+        "delta_top3_vs_template": delta,
+    }
+    if compare_template:
+        block["template_baseline"] = {
+            "labels": [row["label"] for row in baseline_rows[:3]],
+            "codes": [row["code"] for row in baseline_rows[:3]],
+            "top3_avg_win_rate": baseline_rate,
+            "top3_avg_wilson_lower": baseline_lower,
+            "note": "纯模板基线 Top 3：只按模板候选内部排名选（不看搜索结果），"
+                    "与模板 + 局部搜索的 Top 3 在同一独立 holdout 种子集上对比",
+        }
+        block["gate_ok"] = bool(delta is not None and delta >= -1e-9)
+        block["gate_rule"] = "局部搜索 Top 3 平均 holdout 胜率 ≥ 纯模板基线 Top 3"
+    return block
+
+
+def compare_search_vs_template(displayed, rows, stats, baseline_stats,
+                               template_quota=TEMPLATE_ELITE_QUOTA):
+    """独立函数：用已有统计对比「模板 + 搜索 Top 3」与「纯模板 Top 3」（holdout 或任意既定种子集）。
+
+    displayed 是按统一 rank_score 排好序的最终展示行；rows 是全部已评估行（含模板与搜索候选）。
+    返回 {search_top3_avg_win_rate, template_top3_avg_win_rate, delta, gate_ok}。
+    """
+    top_n = list(displayed)[:HOLDOUT_TOP_N]
+    template_rows = [row for row in rows if row["source"] != "search"]
+    baseline_rows = template_rows[:max(1, int(template_quota or 1))]
+    top3 = [stats.get(row["index"]) or {} for row in top_n[:3]]
+    base3 = [baseline_stats.get(row["index"]) or {} for row in baseline_rows[:3]]
+    top_rate = _mean_of(top3, "win_rate")
+    base_rate = _mean_of(base3, "win_rate")
+    return {"search_top3_avg_win_rate": top_rate, "template_top3_avg_win_rate": base_rate,
+            "delta": top_rate - base_rate, "gate_ok": bool(top_rate - base_rate >= -1e-9),
+            "search_top3_labels": [row["label"] for row in top_n[:3]],
+            "template_top3_labels": [row["label"] for row in baseline_rows[:3]]}
+
+
+def _holdout_rows_public(displayed, stats):
+    """holdout 逐项明细（只列被评估的方案，Top 顺序）。"""
+    out = []
+    for row in displayed:
+        item = stats.get(row["index"])
+        if item is None:
+            continue
+        out.append({"rank": row.get("rank"), "label": row.get("label"),
+                    "source": row.get("source"), "code": row.get("code"),
+                    "win_rate": item["win_rate"], "wilson_lower": item["wilson_lower"],
+                    "wilson_upper": item["wilson_upper"], "wins": item["wins"],
+                    "total": item["total"], "errors": item["errors"]})
+    return out
+
+
+def _public_holdout(block):
+    """holdout 块 → JSON 报告用的公开结构（去掉内部 index 键的 stats）。"""
+    if not block:
+        return None
+    out = dict(block)
+    out.pop("stats", None)
+    out.pop("baseline_stats", None)
+    return out
+
+
+# ---------------------------------------------------------------- 人工基线
+
+def _load_baselines(codes=None, path=None):
+    """人工基线阵型代码：命令行列表 + 文件（每行一个 AQ…LEGEND，或 JSON 数组/对象）。"""
+    warnings = []
+    try:
+        items, _errors = cand_mod.load_template_codes(path, codes or (), warnings)
+    except ValueError as exc:
+        raise ValueError("人工基线阵型代码读取失败：%s" % exc)
+    return items, warnings
+
+
+def _baseline_block(pool, context, displayed, params, affix, scene_name,
+                    seeds, codes, comparable_tolerance=COMPARABLE_TOLERANCE,
+                    max_rounds=None, top_stats=None, comparison_source="same_seeds"):
+    """人工基线对照：与推荐 Top 10 **严格在同一套种子集**上逐套比较。
+
+    - 每套基线先按 Phase 1 的模板口径**合法化**（皮肤归本体、按背包修复英雄技/通灵技、
+      去掉非法关联），修不好就如实记 error，不伪造数据；
+    - **种子集一致性（Phase 2 复审修复）**：基线的胜率跑在 seeds 上，推荐 Top 10 的胜率必须取
+      同一套种子集上的统计，而不是搜索期（粗筛+精评+定序）的 row["win_rate"]：
+      - 开启 holdout 时由调用方传入 holdout_report["stats"]（comparison_source="holdout"）；
+      - 未开 holdout 时传同一套「搜索期精评种子」上的统计（comparison_source="same_seeds"）；
+      - 两者都没传时，这里就地按同一套 seeds 给 Top 10 补跑一次（绝不再用搜索期胜率）。
+    - 比较口径：胜率差在 comparable_tolerance（默认 0.05）以内视为「强度相近」；
+    - 汇总两项门禁指标：Top 10 里相对 3 套基线均值/中位数相近或更优的方案数、
+      以及 3 套基线中被 Top 10 追平或超越的套数。
+    """
+    template_codes = [code for code in codes if code]
+    legal = []
+    with eval_mod.memoized_registry():
+        _info, _by_base, base_of, _bases = cand_mod.roster_maps(context["src"], context["roster"])
+        for position, code in enumerate(template_codes, 1):
+            label = "人工基线 %d" % position
+            built = _legalize_code(context, code, label, base_of=base_of)
+            if built.get("error"):
+                legal.append({"label": label, "requested_code": code,
+                              "error": built["error"]})
+                continue
+            legal.append({"label": label, "requested_code": code,
+                          "code": built["code"], "lineup": built["lineup"]})
+    stats = {}
+    jobs = []
+    for position, item in enumerate(legal):
+        if item.get("error"):
+            continue
+        jobs.append({"index": 20000 + position, "code": item["code"], "affix": affix,
+                     "seeds": list(seeds), "max_rounds": max_rounds})
+    replies = pool.run(jobs) if jobs else []
+    runs = dict((reply["index"], list(reply.get("runs") or ())) for reply in replies)
+    for position, item in enumerate(legal):
+        if item.get("error"):
+            continue
+        item_stats = eval_mod.aggregate_runs(runs.get(20000 + position) or ())
+        stats[position] = item_stats
+    top10 = list(displayed)[:10]
+    if top_stats is None:
+        # 调用方没给「同一套种子集」的统计时，就地用同一套 seeds 给 Top 10 补跑一次，
+        # 绝不再拿搜索期胜率去比（那会把搜索期种子与验证期种子混用）。
+        top_stats = _holdout_stats(pool, top10, seeds, affix, offset=30000,
+                                   max_rounds=max_rounds)
+    top10_rates = [float((top_stats.get(row["index"]) or {}).get("win_rate") or 0.0)
+                   for row in top10]
+    baseline_rates = [float(stats[position]["win_rate"]) for position in sorted(stats)]
+    mean_rate = (sum(baseline_rates) / len(baseline_rates)) if baseline_rates else 0.0
+    median_rate = statistics.median(baseline_rates) if baseline_rates else 0.0
+    comparisons = []
+    matched = 0
+    for position, item in enumerate(legal):
+        if item.get("error"):
+            comparisons.append({"label": item["label"], "code": item["requested_code"],
+                                "error": item["error"]})
+            continue
+        item_stats = stats.get(position) or {}
+        better = [row for row in top10
+                  if float((top_stats.get(row["index"]) or {}).get("win_rate") or 0.0)
+                  >= float(item_stats.get("win_rate") or 0.0) - comparable_tolerance]
+        if better:
+            matched += 1
+        comparisons.append({
+            "label": item["label"], "requested_code": item["requested_code"],
+            "code": item["code"], "win_rate": item_stats.get("win_rate"),
+            "wilson_lower": item_stats.get("wilson_lower"),
+            "wilson_upper": item_stats.get("wilson_upper"),
+            "rank_score": item_stats.get("rank_score"),
+            "errors": item_stats.get("errors"), "total": item_stats.get("total"),
+            "wins": item_stats.get("wins"),
+            "matched_by_top10": bool(better),
+            "top10_similar_or_better": len(better),
+            "closest_top10": ({"rank": better[0].get("rank"), "label": better[0].get("label"),
+                               "win_rate": float((top_stats.get(better[0]["index"])
+                                                  or {}).get("win_rate") or 0.0)}
+                              if better else None)})
+    similar_to_mean = sum(1 for rate in top10_rates if rate >= mean_rate - comparable_tolerance)
+    similar_to_median = sum(1 for rate in top10_rates
+                            if rate >= median_rate - comparable_tolerance)
+    total_count = len(legal)
+    gate_need = min(2, total_count) if total_count else 2
+    return {
+        "seeds": list(seeds), "seed_count": len(seeds),
+        "seed_range": _seed_range_text(seeds),
+        "comparison_source": comparison_source,
+        "comparison_seeds": list(seeds),
+        "comparison_seed_count": len(seeds),
+        "comparison_note": ("人工基线与推荐 Top 10 都在同一套独立 holdout 种子上评估"
+                            if comparison_source == "holdout"
+                            else "人工基线与推荐 Top 10 都在同一套搜索期精评种子上评估"
+                                 "（未开 holdout；该口径不是独立验证）"),
+        "top10_rates": top10_rates,
+        "top10_stats": dict((row["index"], top_stats.get(row["index"]) or {})
+                            for row in top10),
+        "comparable_tolerance": comparable_tolerance,
+        "top10_size": len(top10),
+        "baseline_win_rate_mean": mean_rate,
+        "baseline_win_rate_median": median_rate,
+        "baselines_matched_by_top10": matched,
+        "matched_by_top10": [item["label"] for item in comparisons
+                             if item.get("matched_by_top10")],
+        "top10_similar_or_better_vs_mean": similar_to_mean,
+        "top10_similar_or_better_vs_median": similar_to_median,
+        "gate_need": gate_need,
+        "gate_ok": bool(matched >= gate_need),
+        "gate_rule": "至少 2 套人工基线被推荐 Top 10 追平或超越"
+                     "（Top 10 中相对基线均值/中位数强度相近或更优的方案数另行给出）",
+        "rows": comparisons, "stats": stats,
+    }
+
+
+def _legalize_code(context, code, label, base_of=None):
+    """单套阵型代码 → 合法候选（结构化还原 + validate_lineup 修复；失败返回 error 字符串）。
+
+    **不走 generate_candidates 的模板路径**：那条路径要经过 build_slots 的背包实例认领，
+    对带契约/神使的阵型会重排关联（实测会丢掉一个主精灵），等于悄悄改弱人工基线。
+    这里直接把阵型代码还原成阵容结构（lineup_of_code），再交给同一个 validate_lineup 门禁
+    （皮肤归本体 → 合法性校验 → 必要时逐项修复），基线强度与用户手配的一致。
+    """
+    try:
+        decoded = decode_formation(code)
+    except Exception as exc:                           # noqa: BLE001 - 基线失败要如实记录
+        return {"error": "%s 无法解析：%s：%s" % (label, type(exc).__name__, exc)}
+    if base_of is None:
+        _info, _by_base, base_of, _bases = cand_mod.roster_maps(context["src"],
+                                                               context["roster"])
+    try:
+        normalized = cand_mod.normalize_races(decoded, base_of)
+        plan = cand_mod.lineup_of_code(normalized)
+        code_out, decoded_out, notes, errors, _repaired = cand_mod.validate_lineup(
+            context["src"], context["roster"], plan)
+    except Exception as exc:                           # noqa: BLE001
+        return {"error": "%s 无法校验：%s：%s" % (label, type(exc).__name__, exc)}
+    if code_out is None:
+        return {"error": "%s 不合法（%s）" % (label, "；".join(str(item) for item in errors[:2])
+                                            or "未知原因")}
+    return {"code": code_out, "lineup": cand_mod.lineup_of_code(decoded_out),
+            "notes": list(notes), "errors": list(errors)}
+
+
+def _public_baselines(block):
+    """人工基线块 → JSON 报告用的公开结构（去掉内部 stats）。"""
+    if not block:
+        return None
+    out = dict(block)
+    out.pop("stats", None)
+    return out
+
+
+# ---------------------------------------------------------------- 导出与复验
 
 def _export_codes(rows):
-    """Top-N 的 `AQ…LEGEND` 导出与往返校验统计。"""
+    """Top-N 的 AQ…LEGEND 导出与往返校验统计。"""
     exported = []
     for row in rows:
         code = row.get("code")
         ok = bool(row.get("roundtrip_ok")) if code else False
         if code and not ok:
             ok = cand_mod.roundtrip_ok(code)
-        exported.append({"rank": row.get("rank"), "label": row.get("label"), "formation_code": code,
-                         "code_roundtrip_ok": ok})
-    return {"count": len(exported), "roundtrip_ok": sum(1 for item in exported if item["code_roundtrip_ok"]),
+        exported.append({"rank": row.get("rank"), "label": row.get("label"),
+                         "formation_code": code, "code_roundtrip_ok": ok})
+    return {"count": len(exported),
+            "roundtrip_ok": sum(1 for item in exported if item["code_roundtrip_ok"]),
             "items": exported}
 
 
 def verify_top(rows, runner, seeds=()):
-    """独立复验 Top-N：完整 `lineup.pvp_input` 装配 + `formation_code` 往返，逐场对比缓存路径。
+    """独立复验 Top-N：完整 lineup.pvp_input 装配 + formation_code 往返，逐场对比缓存路径。
 
-    与评估走同一个 `JobRunner`（多进程时并行复验）：每套候选在 Worker 里把两条口径各装配一遍，
+    与评估走同一个进程池（多进程时并行复验）：每套候选在 Worker 里把两条口径各装配一遍，
     逐场比较**胜负、回合数、我方存活数、sources.defense_buff**。
 
-    返回 `{"checked", "pvp_input_ok", "code_roundtrip_ok", "outcome_match", "mismatches", "errors"}`。
+    返回 {"checked", "pvp_input_ok", "code_roundtrip_ok", "outcome_match", "mismatches", "errors"}。
     """
     jobs = [{"index": row.get("index"), "label": row.get("label"), "code": row.get("code"),
              "affix": row.get("affix"), "seeds": list(seeds)} for row in rows if row.get("code")]
@@ -378,17 +989,35 @@ def verify_top(rows, runner, seeds=()):
     return report
 
 
+def _empty_search_report(search_params=None):
+    """没有局部搜索时的搜索块（形状与开启时一致，enabled=False）。"""
+    search_params = search_params or {}
+    return {"enabled": False, "rounds": 0,
+            "operators": dict((op, {"generated": 0, "valid": 0, "deduped": 0, "rejected": 0,
+                                    "label": search_mod.OPERATOR_LABELS.get(op, op)})
+                              for op in search_mod.OPERATORS),
+            "total_generated": 0, "total_valid": 0, "total_deduped": 0, "total_rejected": 0,
+            "evaluated": 0, "promoted_to_top": 0, "promoted_to_top_ratio": 0.0,
+            "search_seconds": 0.0, "counter_pool_summary": {}, "counter_priorities": [],
+            "enemy_features": {}, "per_round": [],
+            "budget": dict((search_params or {}).get("operators") or {}),
+            "elites_per_round": int((search_params or {}).get("elites") or 0)}
+
+
 def _empty_report(meta, params, cand_stats, warnings, started, workers, cache=None,
-                  scene_name=None, affix=None):
+                  scene_name=None, affix=None, search_params=None):
     """没有合法候选时的空报告：字段形状与正常报告一致，终端照常打印红线声明。"""
     return {"ok": False, "error": "没有生成任何合法候选",
             "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "scene": scene_name,
-            "params": dict(params, workers=workers, affix=affix), "meta": meta,
+            "params": dict(params, workers=workers, affix=affix, search=search_params or {}),
+            "meta": meta,
             "opponent": cache.summary() if cache is not None else {},
             "candidates": cand_stats,
+            "search": _empty_search_report(search_params),
             "rows": [], "top": [], "coarse_only": [],
             "evaluation": {"coarse": {}, "fine": {}, "workers": workers, "worker_processes": 0},
+            "holdout": None, "baselines": None,
             "export": {"count": 0, "roundtrip_ok": 0, "items": []},
             "verify": None, "disclaimers": list(DISCLAIMERS),
             "warnings": warnings + list(cand_stats.get("warnings") or ()),
@@ -402,8 +1031,8 @@ DIVIDER = "=" * 78
 
 
 def format_report(report, top=None):
-    """报告 → 终端文本（含守阵摘要、候选统计、耗时、Top-N 表与两条强制红线声明）。"""
-    lines = [DIVIDER, "Phase 1 攻阵推荐（模拟参考）", DIVIDER]
+    """报告 → 终端文本（含守阵摘要、候选/搜索统计、耗时、Top-N 表、holdout 与基线对照、两条红线）。"""
+    lines = [DIVIDER, "攻阵推荐（模拟参考）", DIVIDER]
     opponent_meta = report.get("meta") or {}
     opponent = report.get("opponent") or {}
     scene = report.get("scene")
@@ -427,18 +1056,56 @@ def format_report(report, top=None):
         reasons = sorted((candidates.get("skipped_reasons") or {}).items(),
                          key=lambda item: -item[1])[:4]
         lines.append("  跳过原因：" + "；".join("%s×%d" % (key, value) for key, value in reasons))
+    search = report.get("search") or {}
+    if search.get("enabled"):
+        lines.append("局部搜索：%d 轮（每轮精英 %s、算子配额 %s）  耗时 %.1f s"
+                     % (search.get("rounds") or 0, search.get("elites_per_round") or "-",
+                        _budget_text(search.get("budget") or {}),
+                        search.get("search_seconds") or 0.0))
+        operators = search.get("operators") or {}
+        for key in search_mod.OPERATORS:
+            stats = operators.get(key) or {}
+            if not stats.get("generated"):
+                continue
+            lines.append("  %s：生成 %d、合法 %d、去重跳过 %d、拒绝 %d"
+                         % (stats.get("label") or key, stats.get("generated") or 0,
+                            stats.get("valid") or 0, stats.get("deduped") or 0,
+                            stats.get("rejected") or 0))
+        lines.append("  合计：生成 %d、合法 %d、去重 %d、拒绝 %d；进入最终 Top-%d 的新方案 %d 套（%.0f%%）"
+                     % (search.get("total_generated") or 0, search.get("total_valid") or 0,
+                        search.get("total_deduped") or 0, search.get("total_rejected") or 0,
+                        len(report.get("top") or ()), search.get("promoted_to_top") or 0,
+                        100.0 * (search.get("promoted_to_top_ratio") or 0.0)))
+        pool_summary = search.get("counter_pool_summary") or {}
+        if pool_summary.get("tags"):
+            lines.append("  对策池：%s（共 %s 只本体）"
+                         % ("、".join("%s %d" % (search_mod.COUNTER_TAG_NAMES.get(tag, tag), count)
+                                     for tag, count in sorted(pool_summary["tags"].items())),
+                            pool_summary.get("units")))
+        enemy = search.get("enemy_features") or {}
+        if enemy.get("row_threat"):
+            lines.append("  守阵横排战力（slot %% 3）：%s  优先对策：%s"
+                         % ("、".join("排%d=%s" % (int(row) + 1, _fmt(value, "%.0f"))
+                                     for row, value in sorted(enemy["row_threat"].items())),
+                            "、".join(search_mod.COUNTER_TAG_NAMES.get(tag, tag)
+                                     for tag in (search.get("counter_priorities") or ()))))
+    else:
+        lines.append("局部搜索：关闭（纯模板库基线，便于 A/B 对比）")
     evaluation = report.get("evaluation") or {}
     coarse = evaluation.get("coarse") or {}
     fine = evaluation.get("fine") or {}
     if coarse:
-        lines.append("粗筛：%s 套 × %d 种子（%.1f s）  精评：Top %s 套 × %d 种子（%.1f s）"
+        max_rounds = (report.get("params") or {}).get("max_rounds")
+        lines.append("粗筛：%s 套 × %d 种子（%.1f s）  精评：Top %s 套 × %d 种子（%.1f s）%s"
                      % (coarse.get("candidates"), len(coarse.get("seeds") or ()),
                         coarse.get("seconds") or 0.0, fine.get("top_k") or 0,
-                        len(fine.get("two_stage_seeds") or ()), fine.get("seconds") or 0.0))
-        lines.append("总耗时 %.1f s（候选生成 %.1f s、导出 %.1f s%s）  workers=%s（%s 个进程，"
-                     "资源加载各 1 次、敌方装配各 1 次）"
+                        len(fine.get("two_stage_seeds") or ()), fine.get("seconds") or 0.0,
+                        ("  回合上限 %d（快筛口径）" % max_rounds) if max_rounds else ""))
+        lines.append("总耗时 %.1f s（候选生成 %.1f s、局部搜索 %.1f s、导出 %.1f s%s）  "
+                     "workers=%s（%s 个进程，资源加载各 1 次、敌方装配各 1 次）"
                      % ((report.get("timings") or {}).get("total") or 0.0,
                         (report.get("timings") or {}).get("candidates") or 0.0,
+                        (report.get("timings") or {}).get("search") or 0.0,
                         (report.get("timings") or {}).get("export") or 0.0,
                         ("、复验 %.1f s" % ((report.get("timings") or {}).get("verify") or 0.0))
                         if (report.get("timings") or {}).get("verify") is not None else "",
@@ -456,11 +1123,12 @@ def format_report(report, top=None):
     if not rows:
         lines.append("（没有可展示的推荐结果）")
     else:
-        lines.append("%-3s %-26s %6s %-20s %7s %6s %5s %4s %s"
-                     % ("#", "来源", "胜率", "Wilson 95% 区间", "rank分", "回合", "存活", "错", "阵型代码"))
+        lines.append("%-3s %-30s %6s %-20s %7s %6s %5s %4s %s"
+                     % ("#", "来源", "胜率", "Wilson 95% 区间", "rank分", "回合", "存活", "错",
+                        "阵型代码"))
         for row in rows:
-            lines.append("%-3s %-26s %6s %-20s %7s %6s %5s %4s %s"
-                         % (row.get("rank"), _short(row.get("label"), 26),
+            lines.append("%-3s %-30s %6s %-20s %7s %6s %5s %4s %s"
+                         % (row.get("rank"), _short(_row_source_text(row), 30),
                             "%.0f%%" % (100.0 * (row.get("win_rate") or 0.0)),
                             "[%.3f, %.3f]" % (row.get("wilson_lower") or 0.0,
                                               row.get("wilson_upper") or 0.0),
@@ -469,18 +1137,54 @@ def format_report(report, top=None):
                             _fmt(row.get("avg_alive"), "%.1f"),
                             row.get("errors") or 0,
                             row.get("formation_code") or ""))
-            penalty = row.get("stability_penalty") or {}
-            notes = []
-            if penalty.get("error"):
-                notes.append("报错惩罚 %.2f" % penalty["error"])
-            if penalty.get("unsupported"):
-                notes.append("未支持机制惩罚 %.2f（场均 %.1f 条）"
-                             % (penalty["unsupported"], row.get("unsupported_avg") or 0.0))
-            if penalty.get("max_round"):
-                notes.append("僵局惩罚 %.2f（打满 %.0f%%）"
-                             % (penalty["max_round"], 100.0 * (row.get("max_round_rate") or 0.0)))
-            if notes:
-                lines.append("    " + "；".join(notes))
+            note = _row_penalty_text(row)
+            if note:
+                lines.append("    " + note)
+    holdout = report.get("holdout")
+    if holdout:
+        lines.append("")
+        lines.append("独立验证（防过拟合）：holdout 种子 %s，评估 Top %d"
+                     % (holdout.get("seed_range") or "-", holdout.get("top_rows") or 0))
+        lines.append("  Top3 平均胜率 %.1f%%（Wilson 下界均值 %.3f）；Top10 平均胜率 %.1f%%"
+                     % (100.0 * (holdout.get("top3_avg_win_rate") or 0.0),
+                        holdout.get("top3_avg_wilson_lower") or 0.0,
+                        100.0 * (holdout.get("top10_avg_win_rate") or 0.0)))
+        template = holdout.get("template_baseline")
+        if template:
+            lines.append("  纯模板基线 Top3 平均胜率 %.1f%%（Wilson 下界均值 %.3f）；"
+                         "差值 %+.1f 个百分点 → 门禁 %s"
+                         % (100.0 * (template.get("top3_avg_win_rate") or 0.0),
+                            template.get("top3_avg_wilson_lower") or 0.0,
+                            100.0 * (holdout.get("delta_top3_vs_template") or 0.0),
+                            "通过" if holdout.get("gate_ok") else "未通过"))
+    baselines = report.get("baselines")
+    if baselines:
+        lines.append("")
+        lines.append("人工基线对照：%d 套，对比种子 %s（%s；容差 %.2f 视为强度相近）"
+                     % (len(baselines.get("rows") or ()), baselines.get("seed_range") or "-",
+                        "独立 holdout 种子，与推荐 Top10 同批"
+                        if baselines.get("comparison_source") == "holdout"
+                        else "与推荐 Top10 同批精评种子（未开 holdout）",
+                        baselines.get("comparable_tolerance") or 0.0))
+        for item in baselines.get("rows") or ():
+            if item.get("error"):
+                lines.append("  %s：%s" % (item.get("label"), item.get("error")))
+                continue
+            lines.append("  %s：胜率 %.1f%%（Wilson %.3f–%.3f）  被 Top10 追平/超越 %s，"
+                         "相近或更优 %d 套"
+                         % (item.get("label"), 100.0 * (item.get("win_rate") or 0.0),
+                            item.get("wilson_lower") or 0.0, item.get("wilson_upper") or 0.0,
+                            "是" if item.get("matched_by_top10") else "否",
+                            item.get("top10_similar_or_better") or 0))
+        lines.append("  汇总：Top10 中相对基线均值（%.1f%%）相近或更优 %d 套、相对中位数（%.1f%%）"
+                     "%d 套；%d/%d 套基线被 Top10 追平或超越 → 门禁 %s"
+                     % (100.0 * (baselines.get("baseline_win_rate_mean") or 0.0),
+                        baselines.get("top10_similar_or_better_vs_mean") or 0,
+                        100.0 * (baselines.get("baseline_win_rate_median") or 0.0),
+                        baselines.get("top10_similar_or_better_vs_median") or 0,
+                        baselines.get("baselines_matched_by_top10") or 0,
+                        len(baselines.get("rows") or ()),
+                        "通过" if baselines.get("gate_ok") else "未通过"))
     verify = report.get("verify")
     if verify:
         lines.append("")
@@ -501,8 +1205,42 @@ def format_report(report, top=None):
     return "\n".join(lines)
 
 
+def _row_source_text(row):
+    """行 → 终端「来源」列：模板/守阵迁移保留原标签，搜索方案加上算子与父代。"""
+    if row.get("source") == "search":
+        return "搜索·%s（%s）" % (search_mod.OPERATOR_LABELS.get(row.get("operator"),
+                                                               row.get("operator") or "变异"),
+                                 row.get("label") or "")
+    return row.get("label") or ""
+
+
+def _row_penalty_text(row):
+    """行的稳定性惩罚说明（与 Phase 1 同口径）。"""
+    penalty = row.get("stability_penalty") or {}
+    notes = []
+    if penalty.get("error"):
+        notes.append("报错惩罚 %.2f" % penalty["error"])
+    if penalty.get("unsupported"):
+        notes.append("未支持机制惩罚 %.2f（场均 %.1f 条）"
+                     % (penalty["unsupported"], row.get("unsupported_avg") or 0.0))
+    if penalty.get("max_round"):
+        notes.append("僵局惩罚 %.2f（打满 %.0f%%）"
+                     % (penalty["max_round"], 100.0 * (row.get("max_round_rate") or 0.0)))
+    return "；".join(notes)
+
+
+def _budget_text(budget):
+    """算子配额 → 紧凑文本。"""
+    parts = []
+    for key in search_mod.OPERATORS:
+        value = (budget or {}).get(key)
+        if value:
+            parts.append("%s %d" % (search_mod.OPERATOR_LABELS.get(key, key), value))
+    return "、".join(parts) or "无"
+
+
 def _defense_buff_text(buff_id, name=None, uid=None):
-    """防御之力展示串：`25（多职协同）`；没记录写「未记录」；竞技场守阵没有这个概念。"""
+    """防御之力展示串：25（多职协同）；没记录写「未记录」；竞技场守阵没有这个概念。"""
     if buff_id is None and name is None:
         if uid is None:
             return "未记录"
