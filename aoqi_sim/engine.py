@@ -4209,7 +4209,11 @@ class Engine(object):
             return
         # 存活判定不计异灵（2026-10-09 秩序异灵修正规格 D）：一方只剩异灵时判负（异灵不可被攻击，
         # 不应让战斗继续）；其他伴生（克隆体）照常计入。
-        alive = {t: any(u.alive and (u.spec.get("relation") or {}).get("kind") != "异灵"
+        # 2026-11-24：ar=2 携带神使同样不进受击候选池（_attackable，2026-11-19 全语料的 isse 实证），
+        # 但它原本仍计存活 ⇒ 一方只剩神使时永远打不死，双方空挥到回合上限
+        # （new-10-07-青年秩序 实测 100 回合 / 7 万事件）。与异灵同口径：不可攻击者不计存活；
+        # 神使的主精灵还活着时，由主精灵本身计入存活，因此这里排除全部神使不会误判。
+        alive = {t: any(u.alive and (u.spec.get("relation") or {}).get("kind") not in ("异灵", "神使")
                         for u in self.units.values() if u.team == t) for t in (0, 1)}
         if not alive[0] and not alive[1]:
             raise _BattleOver(1 - self.input["scene"]["challenger"], "双方同时全灭（挑战方判负，待验证）")

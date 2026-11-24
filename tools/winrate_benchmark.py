@@ -3,7 +3,7 @@
 
     python tools/winrate_benchmark.py --inputs <输入目录> --out <输出目录>
         [--cases <用例 JSON>] [--seeds 30] [--seed 0] [--max-rounds 100] [--max-events N]
-        [--only 对打|白板] [--skip-missing] [--isolate] [--plugins <插件目录>]
+        [--only 对打|白板] [--skip-missing] [--isolate] [--jobs N] [--plugins <插件目录>]
 
 不看战报做模拟：每个种子只把 ``scene["seed"]`` 换成 ``--seed + i``，其余输入原样。
 输出 ``<out>/cases/<名称>.json``（一场的汇总 + 每个种子的胜负，不写日志与曲线）、
@@ -262,6 +262,9 @@ def main(argv=None):
     parser.add_argument("--skip-missing", action="store_true", help="输入或检查结果不存在时跳过")
     parser.add_argument("--isolate", action="store_true",
                         help="逐场开子进程（本机解释器偶发 access violation 时只丢该场）")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="同时跑的子进程数（默认 1 = 旧的进程内串行，行为与输出逐字节不变；"
+                             ">1 时逐场开子进程并发，单场语义与 --isolate 相同、结果汇总顺序不变）")
     parser.add_argument("--single-case", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--single-input", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--single-inspection", default=None, help=argparse.SUPPRESS)
@@ -275,20 +278,61 @@ def main(argv=None):
         return 1
 
 
+def _jobs_of(args):
+    """并发度：默认 1；非法值（<=0、非整数）一律退回 1，保证旧行为不受影响。"""
+    try:
+        jobs = int(getattr(args, "jobs", 1) or 1)
+    except (TypeError, ValueError):
+        return 1
+    return max(1, jobs)
+
+
+def run_plan_parallel(plan, args, jobs):
+    """并发跑多场：同时最多 jobs 个逐场子进程，按 plan 顺序产出 case。
+
+    每场走的都是 run_case_isolated（即 --isolate 的单场入口：子进程跑 --single-case
+    并把汇总写进 <out>/cases/<名称>.json），所以：
+    * 单场语义、种子顺序、落盘内容与 --isolate 完全一致；
+    * 父进程按 plan 顺序读取结果，汇总与报告顺序跟串行完全相同；
+    * 单场子进程崩溃只丢该场（占位汇总 + 原因），不会拖垮整批。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(item):
+        return run_case_isolated(item, args)
+
+    with ThreadPoolExecutor(max_workers=max(1, int(jobs))) as pool:
+        for case in pool.map(one, plan):     # map 保序：与串行的打印/汇总顺序一致
+            yield case
+
+
+def _serial_case(item, plugins, args):
+    """串行路径的单场：进程内跑模拟并落盘（与旧版 _run 循环体逐字等价）。"""
+    case, sims = _sim_case(item, plugins, args)
+    _write_json(os.path.join(args.out, "cases", item["name"] + ".json"),
+                _case_file(case, sims))
+    return case
+
+
 def _run(args):
     if args.single_case:                     # 隔离子进程：只跑这一场，汇总由父进程写
         return _run_single(args)
     plan, skipped = _plan(args)
-    plugins = load_dir(args.plugins)
-    cases = []
+    jobs = _jobs_of(args)
+    plugins = load_dir(args.plugins) if jobs <= 1 else None   # 并发路径由子进程各自加载
     total = len(plan)
+    if jobs > 1:
+        source = run_plan_parallel(plan, args, jobs)
+    elif args.isolate:
+        source = (run_case_isolated(item, args) for item in plan)
+    else:
+        source = (_serial_case(item, plugins, args) for item in plan)
+    cases = []
     for index, item in enumerate(plan, 1):
-        if args.isolate:
-            case = run_case_isolated(item, args)
-        else:
-            case, sims = _sim_case(item, plugins, args)
-            _write_json(os.path.join(args.out, "cases", item["name"] + ".json"),
-                        _case_file(case, sims))
+        case = next(source, None)
+        if case is None:                     # 结果数与用例数必须一致，不静默丢场
+            raise RuntimeError("结果数与用例数不一致：第 %d 场（%s）没有结果"
+                               % (index, item["name"]))
         cases.append(case)
         divergence = case.get("divergence")
         note = ""

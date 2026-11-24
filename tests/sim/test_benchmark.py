@@ -539,3 +539,47 @@ def test_isolate_子进程崩溃只丢该场(tmp_path, capsys, monkeypatch):
                       "--seeds", "1", "--plugins", str(tmp_path / "plugins"), "--isolate"]) == 0
     summary2 = json.loads((out2 / "summary.json").read_text(encoding="utf-8"))
     assert "没有写出结果文件" in summary2["cases"][0]["error"]
+
+
+def _two_case_files(tmp_path):
+    """两份同构用例（duel / duel2）：用来验证并发与串行输出逐字节一致。"""
+    inputs, cases, _insp = _cli_files(tmp_path)
+    inp = json.loads((inputs / "duel.json").read_text(encoding="utf-8"))
+    (inputs / "duel2.json").write_text(json.dumps(inp, ensure_ascii=False), encoding="utf-8")
+    items = json.loads(cases.read_text(encoding="utf-8"))
+    cases.write_text(json.dumps(items + [dict(items[0], name="duel2")]), encoding="utf-8")
+    return inputs, cases
+
+
+def test_jobs_并发与串行输出逐字节一致(tmp_path):
+    tool = _tool()
+    inputs, cases = _two_case_files(tmp_path)
+    outs = {}
+    for jobs in ("1", "2"):
+        out = tmp_path / ("out" + jobs)
+        code = tool.main(["--inputs", str(inputs), "--out", str(out), "--cases", str(cases),
+                          "--seeds", "3", "--plugins", str(tmp_path / "plugins"),
+                          "--jobs", jobs])
+        assert code == 0
+        outs[jobs] = out
+    for name in ("summary.json", "report.md", "cases/duel.json", "cases/duel2.json"):
+        assert (outs["1"] / name).read_bytes() == (outs["2"] / name).read_bytes(), name
+    summary = json.loads((outs["2"] / "summary.json").read_text(encoding="utf-8"))
+    # 不新增输出字段（输出格式与旧版一致），也不打乱用例顺序
+    assert "jobs" not in summary["params"]
+    assert summary["params"]["ran"] == 2
+    assert [case["name"] for case in summary["cases"]] == ["duel", "duel2"]
+
+
+def test_jobs_非法值退回串行():
+    tool = _tool()
+    for value in (0, -3, "x", None):
+        assert tool._jobs_of(_namespace(jobs=value)) == 1
+    assert tool._jobs_of(_namespace(jobs=6)) == 6
+    assert tool._jobs_of(_namespace()) == 1          # 老调用方没有 jobs 字段时也不炸
+
+
+def test_child_command_不带_jobs_避免子进程再次并发():
+    tool = _tool()
+    item = {"name": "某场", "input": "in/x.json", "inspection": "i.json", "number": 1}
+    assert "--jobs" not in tool.child_command(_namespace(jobs=8), item)

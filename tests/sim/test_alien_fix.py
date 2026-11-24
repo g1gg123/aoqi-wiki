@@ -364,3 +364,36 @@ def test_alien_does_not_receive_dragon_authority():
     assert not eng.statuses.has("0:1#异灵", "龙尊权能")
     assert "龙尊" not in eng.units["0:1#异灵"].spec["tags"]
     assert "龙尊" in eng.units["0:1"].spec["tags"]
+
+
+# ---- D2：只剩「ar=2 携带神使」判负（2026-11-24，new-10-07-青年秩序 僵局回归）----
+#
+# 2026-11-19 起 `_attackable` 把 ar=2 携带神使也排除出受击候选池（全语料 isse 实证），
+# 但 `_check_end` 只把异灵排除出存活判定 ⇒ 一方只剩神使时既打不死、也不判负，
+# 双方空挥到回合上限（实测 new-10-07-青年秩序：100 回合 / 7 万事件 / 单种子 7-9 秒）。
+# 与异灵同口径：不可攻击者不计存活；神使的主精灵还活着时由主精灵本身计入。
+
+def test_battle_ends_when_only_the_carried_servant_remains():
+    """一方只剩 ar=2 携带神使（主人已死）→ 判负「全灭」；神使本身仍在场。"""
+    owner = make_unit(1, 1, 0, hp=1000, element="22")
+    servant = make_unit(1, 2, 1, hp=10 ** 9, relation={"kind": "神使", "owner": "1:1"}, element="22")
+    eng = engine([make_unit(0, 9, 0, hp=10 ** 9, element="21"), owner, servant],
+                 start=False, max_rounds=2)
+    eng.halt_on_end = True
+    eng.begin()
+    eng.units["1:1"].alive, eng.units["1:1"].hp = False, 0
+    outcome = eng.run()
+    assert (outcome["winner"], outcome["reason"]) == (0, "全灭")
+    assert outcome["final"]["1:2"]["alive"] is True          # 神使照常在场上，只是不计存活
+
+
+def test_carried_servant_with_live_owner_does_not_end_battle():
+    """神使的主人还活着时照常计入存活：不因为排除神使而提前判负。"""
+    owner = make_unit(1, 1, 0, hp=10 ** 9, element="22")
+    servant = make_unit(1, 2, 1, hp=10 ** 9, relation={"kind": "神使", "owner": "1:1"}, element="22")
+    eng = engine([make_unit(0, 9, 0, hp=10 ** 9, element="21"), owner, servant],
+                 start=False, max_rounds=2)
+    eng.halt_on_end = True
+    eng.begin()
+    outcome = eng.run()
+    assert outcome["reason"] == "回合上限"
