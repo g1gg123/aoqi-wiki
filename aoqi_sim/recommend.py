@@ -1293,6 +1293,11 @@ def _row_penalty_text(row):
     if penalty.get("max_round"):
         notes.append("僵局惩罚 %.2f（打满 %.0f%%）"
                      % (penalty["max_round"], 100.0 * (row.get("max_round_rate") or 0.0)))
+    if penalty.get("runaway"):
+        # 机制叠加刷分（reward hacking）护栏：阈值按真机标定（单完整回合内单只精灵出手 > 5）
+        notes.append("刷分可疑惩罚 %.2f（%.0f%% 场次出现单完整回合单只精灵出手 %d 次，真机上界 5）"
+                     % (penalty["runaway"], 100.0 * (row.get("runaway_rate") or 0.0),
+                        int(row.get("max_actions_per_turn") or 0)))
     return "；".join(notes)
 
 

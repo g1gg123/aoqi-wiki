@@ -110,6 +110,14 @@ def register(api, psychic):
     def on_turn_end(api, ctx):
         if ctx["event_team"] != api.team:
             return
+        if _is_immediate_turn(api):
+            # 2026-11-25 修复（P3-2）：通灵技的「然后立刻出手1次」是**额外的一次出手**，
+            # 不是「己阵完整回合」。引擎把这类立即回合也走 end_turn → 触发「完整回合结束」，
+            # 于是「己阵完整回合结束后，根据全阵精灵在完整回合内的合计出手次数获得通灵之魂」
+            # 会在通灵自己排出的那一击结束后再结算一次：魂够了 → 再通灵 → 又排立即回合 → 无限自喂养。
+            # 合成探针（tmp/audit_extra/repro_loop.py）修前 2631 出手 / 526 次通灵 / 打满 20000 事件上限。
+            # 官方原文的收集规则限定在「己阵完整回合结束后」，所以立即回合结束时一律不收魂。
+            return
         actors = [api.unit(uid) for uid in set(api.turn_actors(api.team))]
         for rule in rules:
             if rule["type"] != "回合内出手":
@@ -416,6 +424,17 @@ def _hit_matches(event, hit):
     if event == "闪避":
         return bool(hit.get("dodged"))
     return False
+
+
+def _is_immediate_turn(api):
+    """当前这个「完整回合」是不是引擎的**立即额外回合**（通灵立刻出手 / 涤世诏令 / 抢占先机）。
+
+    `TurnQueue.extra` 只在 `take_turn()` 从 `immediate` 队列取回合时置真；大回合初/末追加的额外回合
+    走常规队列（`append`/`push_front`），`extra` 为假——它们仍然是「己阵完整回合」，照常收魂。
+    """
+    engine = getattr(api, "_engine", None)
+    queue = getattr(engine, "queue", None)
+    return bool(getattr(queue, "extra", False))
 
 
 def _is_transformed(api, uid):

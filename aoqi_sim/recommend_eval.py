@@ -55,6 +55,21 @@ UNSUPPORTED_PENALTY = 0.5      # 场均「不重复的不支持机制」条数�
 UNSUPPORTED_REF = 6.0          # 场均不重复条数达到该值即按满额 0.5 计
 MAX_ROUND_PENALTY = 0.6        # 打满回合上限（僵局）比例的惩罚满额
 
+#: 「机制叠加刷分（reward hacking）」诊断阈值，**按真机标定**。
+#:
+#: 2026-11-25 用 tmp/zhanyi 的 95 场真实战报重放（fixed 口径、8526 个出手样本）统计：
+#: 「单个完整回合内同一只精灵的最多出手数」实测上界是 **5**（10 场），从未出现 6 次及以上
+#: （分布 1×46、2×23、3×14、4×2、5×10）。另统计「单方单个大回合的完整回合数」实测最高 15
+#: （new-10-13-jlsy-1，6986 的[战神不息]），所以回合数本身在真机里可以很大，**不单独判红**，只作佐证输出。
+#:
+#: 背景：推荐器曾用「本体 6984+6645+6631+6988+7094+7213+7217」打守阵「虎民」时给出假 100% 胜率，
+#: 日志里单只 6655 次元在**一个完整回合内出手 9 次**——远超真机 5 次的上界。
+#: 阈值取「严格大于真机上界」，既有真机依据，也不会误伤 5 次以内的正常连携/连续出手。
+RUNAWAY_ACTIONS_PER_TURN = 5
+#: 刷分场次的惩罚满额（与其余三项同一量纲：runaway_rate × RUNAWAY_PENALTY）。
+#: 只有真的出现越界场次才产生非零值；没有越界时恒为 0，历史读数逐位不变。
+RUNAWAY_PENALTY = 1.5
+
 DEFAULT_SCENE = "排位赛"
 #: 本仓库的默认路径（`program_dir` 缺省时按本文件位置推仓库根）
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -109,6 +124,8 @@ def aggregate_runs(runs):
     win_rate = (float(wins) / total) if total else 0.0
     lower, upper = wilson_interval(wins, total)
     max_round_hits = sum(1 for row in ok if row.get("max_round_hit"))
+    # 机制叠加刷分（reward hacking）：单完整回合内同一只精灵出手数越过真机上界的场次
+    runaway_runs = sum(1 for row in ok if row.get("runaway"))
     unsupported_unique = sum(int(row.get("unsupported_unique") or 0) for row in ok)
     stats = {
         "total": total, "valid": len(ok), "errors": errors,
@@ -124,6 +141,12 @@ def aggregate_runs(runs):
         "error_notes": [row["error"] for row in runs if row.get("error")][:5],
         "unsupported_samples": _unsupported_samples(ok),
         "seeds": [row.get("seed") for row in runs],
+        # 刷分诊断（2026-11-25）：阈值见 RUNAWAY_ACTIONS_PER_TURN 的真机标定说明
+        "runaway_runs": runaway_runs,
+        "runaway_rate": (float(runaway_runs) / len(ok)) if ok else 0.0,
+        "max_actions_per_turn": max((int(row.get("max_actions_per_turn") or 0) for row in ok), default=0),
+        "max_turns_per_round": max((int(row.get("max_turns_per_round") or 0) for row in ok), default=0),
+        "max_psychic_per_round": max((int(row.get("max_psychic_per_round") or 0) for row in ok), default=0),
     }
     stats["stability_penalty"] = stability_penalty(stats)
     stats["rank_score"] = rank_score(stats)
@@ -142,21 +165,29 @@ def _unsupported_samples(ok):
 
 
 def stability_penalty(stats):
-    """三项稳定性惩罚（分项透明）：报错比例、场均不支持机制、打满回合比例。"""
+    """四项稳定性惩罚（分项透明）：报错比例、场均不支持机制、打满回合比例、机制叠加刷分比例。
+
+    第四项 runaway 只在真的出现越界场次时非零；没有越界场次（历史所有读数）时恒为 0，
+    因此 rank_score 与排序不受影响。
+    """
     total = int(stats.get("total") or 0)
     error_rate = (float(stats.get("errors") or 0) / total) if total else 0.0
     unsupported = float(stats.get("unsupported_avg") or 0.0) / UNSUPPORTED_REF
     unsupported = min(1.0, max(0.0, unsupported))
     max_round = min(1.0, max(0.0, float(stats.get("max_round_rate") or 0.0)))
+    runaway = min(1.0, max(0.0, float(stats.get("runaway_rate") or 0.0)))
     parts = {
         "error_rate": error_rate,
         "unsupported_rate": unsupported,
         "max_round_rate": max_round,
+        "runaway_rate": runaway,
         "error": ERROR_PENALTY * error_rate,
         "unsupported": UNSUPPORTED_PENALTY * unsupported,
         "max_round": MAX_ROUND_PENALTY * max_round,
+        "runaway": RUNAWAY_PENALTY * runaway,
     }
-    parts["total"] = parts["error"] + parts["unsupported"] + parts["max_round"]
+    parts["total"] = (parts["error"] + parts["unsupported"] + parts["max_round"]
+                      + parts["runaway"])
     return parts
 
 
@@ -602,6 +633,58 @@ def _build_input(cache, code, affix=None, mode=None, bans=None):
     return inp, warnings
 
 
+# ---------------------------------------------------------------- 刷分（reward hacking）诊断
+
+def scan_runaway(log, team=0):
+    """从引擎事件日志里读出「机制叠加刷分」指标（默认只看挑战方 team=0）。
+
+    返回 dict：
+
+    - max_actions_per_turn：单个完整回合内、同一只精灵的最多出手次数（真机上界 5）；
+    - max_turns_per_round：该阵营单个大回合拿到的完整回合数（真机上界 15，仅作佐证）；
+    - max_psychic_per_round：该阵营单个大回合触发通灵的次数（真机上界 3，仅作佐证）；
+    - runaway：max_actions_per_turn > RUNAWAY_ACTIONS_PER_TURN，即判定为机制叠加刷分。
+
+    口径：引擎里一个「完整回合」是**一个出手位**（`TurnQueue.take_turn` 每次取一个单位），
+    所以「一个完整回合内同一只精灵出手多次」只可能来自连携/连击/连续出手的额外出手叠加。
+    日志为 None 或为空时全部返回 0（不抛异常，保持 run_seeds 的容错口径）。
+    """
+    out = {"max_actions_per_turn": 0, "max_turns_per_round": 0,
+           "max_psychic_per_round": 0, "runaway": False}
+    team = int(team)
+    current = None
+    actions = {}
+    turns = {}
+    psychics = {}
+    for event in log or ():
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "完整回合开始":
+            current = (event.get("round"), event.get("team"), event.get("team_turn"))
+            key = (event.get("round"), event.get("team"))
+            turns[key] = turns.get(key, 0) + 1
+        elif kind == "出手" and current is not None:
+            bucket = actions.setdefault(current, {})
+            bucket[event.get("actor")] = bucket.get(event.get("actor"), 0) + 1
+        elif kind == "通灵":
+            key = (event.get("round"), event.get("team"))
+            psychics[key] = psychics.get(key, 0) + 1
+    for (round_no, turn_team, _turn), bucket in actions.items():
+        if turn_team is None or int(turn_team) != team:
+            continue
+        if bucket:
+            top = max(bucket.values())
+            if top > out["max_actions_per_turn"]:
+                out["max_actions_per_turn"] = int(top)
+    out["max_turns_per_round"] = max((value for (round_no, turn_team), value in turns.items()
+                                       if turn_team is not None and int(turn_team) == team), default=0)
+    out["max_psychic_per_round"] = max((value for (round_no, turn_team), value in psychics.items()
+                                         if turn_team is not None and int(turn_team) == team), default=0)
+    out["runaway"] = out["max_actions_per_turn"] > RUNAWAY_ACTIONS_PER_TURN
+    return out
+
+
 # ---------------------------------------------------------------- 纯内存跑批
 
 def run_seeds(inp, seeds, plugins, max_rounds=None):
@@ -619,10 +702,14 @@ def run_seeds(inp, seeds, plugins, max_rounds=None):
     for seed in seeds:
         row = {"seed": int(seed), "winner": None, "rounds": None, "reason": None, "alive": None,
                "unsupported": 0, "unsupported_unique": 0, "unsupported_samples": [],
-               "max_round_hit": False, "error": None}
+               "max_round_hit": False, "error": None,
+               "max_actions_per_turn": 0, "max_turns_per_round": 0,
+               "max_psychic_per_round": 0, "runaway": False}
         try:
             inp["scene"]["seed"] = int(seed)
             result = Engine(inp, plugins).run()
+            # 机制叠加刷分诊断：只扫日志、不改战斗，代价是一次线性遍历
+            row.update(scan_runaway(result.get("log"), team=0))
             final = result.get("final") or {}
             row["winner"] = result.get("winner")
             row["rounds"] = result.get("rounds")
