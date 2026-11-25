@@ -119,4 +119,16 @@ export const api = {
   trialStudies: () => getJSON("/api/trial-replays"),
   trialSamples: (study, params) => getJSON("/api/trial-replay/samples" + query(Object.assign({ study, format: "json" }, params || {}))),
   trialLineup: (study) => getJSON("/api/trial-replay/lineup?study=" + q(study)),
+  // PVP 基准导出（#/pvp-export）：状态、记录列表/详情/人工补录、live/watch 控制、导入、同步校准、守阵候选
+  pvpStatus: () => getJSON("/api/pvp-export/status"),
+  pvpRecords: (params) => getJSON("/api/pvp-export/records" + query(params)),
+  pvpRecord: (key, params) => getJSON("/api/pvp-export/records/" + q(key) + query(params)),
+  pvpRecordPatch: (key, body) => postJSON("/api/pvp-export/records/" + q(key) + "/patch", body || {}),
+  pvpLiveStart: (body) => postJSON("/api/pvp-export/live/start", body || {}),
+  pvpLiveStop: () => postJSON("/api/pvp-export/live/stop", {}),
+  pvpWatchStart: (body) => postJSON("/api/pvp-export/watch/start", body || {}),
+  pvpWatchStop: () => postJSON("/api/pvp-export/watch/stop", {}),
+  pvpImport: (body) => postJSON("/api/pvp-export/import", body || {}),
+  pvpSyncCalibration: (body) => postJSON("/api/pvp-export/sync-calibration", body || {}),
+  pvpCaptureDefenders: (params) => getJSON("/api/pvp-export/capture-defenders" + query(params)),
 };

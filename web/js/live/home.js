@@ -145,7 +145,9 @@ export async function render(c, query) {
   const params = query || new URLSearchParams();
 
   c.append(el("h2", {}, "实时对手　", el("a", { href: "#/" }, "← 返回查看器"),
-    el("span", { class: "muted" }, "　只读：只看游戏下行的对手阵容消息，不点击、不发送上行包")));
+    el("span", { class: "muted" }, "　只读：只看游戏下行的对手阵容消息，不点击、不发送上行包"),
+    "　", el("a", { href: "#/pvp-export", title: "把这局的战报与守阵同步到 PVP 基准库" },
+      "PVP 基准导出 →")));
 
   const titleInput = el("input", { type: "text", size: "24",
     placeholder: "窗口标题（可留空，自动识别 Air/My 奥奇）" });

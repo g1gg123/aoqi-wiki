@@ -1443,6 +1443,30 @@ async function main() {
     for (const line of lines) console.log("  [推荐自检] " + line);
   }
 
+  // ---- PVP 基准导出页（#/pvp-export）：纯函数自检 + 页面运行期自检 ----
+  // 两个文件都能被 import（失败时 throw 或 process.exitCode=1）；CLI 单独运行时会自己打印通过数。
+  for (const name of ["pvp-export/data.selftest.mjs", "pvp-export/pages.selftest.mjs"]) {
+    const url = pathToFileURL(path.join(base, name)).href;
+    const lines = [];
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = (...args) => { lines.push(args.join(" ")); };
+    console.error = (...args) => { lines.push(args.join(" ")); };
+    let failure = null;
+    try {
+      await import(url);
+    } catch (err) {
+      failure = err && err.message ? err.message : String(err);
+    } finally {
+      console.log = originalLog;
+      console.error = originalError;
+    }
+    const summary = lines.filter((line) => /^通过 |失败/.test(line)).slice(-1).join("；");
+    check("PVP 基准导出页自检：" + name, !failure && !lines.some((line) => /^失败/.test(line)),
+      failure || summary || "没有输出");
+    for (const line of lines) console.log("  [PVP 自检] " + line);
+  }
+
   const failed = results.filter((r) => !r.ok);
   console.log("");
   console.log("前端自检：%d 项通过，%d 项失败", results.length - failed.length, failed.length);

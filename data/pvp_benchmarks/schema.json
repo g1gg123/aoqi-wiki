@@ -1,0 +1,342 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://aoqi-wiki.local/data/pvp_benchmarks/schema.json",
+  "title": "Air奥奇传说 PVP 基准目录（data/pvp_benchmarks/）",
+  "description": "本文件描述 tools/air_pvp_export.py 写出的三种 JSON：battles/<record_key>/record.json（基准记录元数据）、battles/<record_key>/defender.json（配对到的对手守阵）、index.json（基准目录索引）。三者都以 kind 字段区分；同一 stream 里出现多个文档时用 oneOf 逐个校验。目录规范与三种采集工作流见 README.md。\n\n诚实原则（schema 层的约束）：\n1. scene 只允许 arena / legend / rank 或 null；判不出时必须是 null，不允许猜一个值；\n2. attacker_formation_code 缺失时必须是 null，且同时出现在 missing_fields 里，不允许写占位串；\n3. defender 缺失时 defender_summary 必须是 null，且 defender_path 也必须是 null；\n4. calibration_ready 为 true 时 missing_fields 必须为空数组（即四个必填项齐备）。\n\n注意：校准集样本（aoqi_sim.pvp_calibration SCHEMA v1）不在本文件范围内，见 tools/pvp_calibration.py。",
+  "oneOf": [
+    { "$ref": "#/definitions/record" },
+    { "$ref": "#/definitions/defender" },
+    { "$ref": "#/definitions/index" }
+  ],
+  "definitions": {
+    "record": {
+      "title": "record.json（基准记录元数据）",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "schema_version", "kind", "record_key", "battle_id_source", "created_at", "updated_at",
+        "sources", "source_info", "scene", "scene_source", "scene_confidence", "winner",
+        "actual_winner", "reported_winner", "own_team_id", "own_team_source", "opponent",
+        "defender_source", "defender_path", "defender_summary", "attacker_formation_code",
+        "attacker_formation_source", "attacker_summary", "real_battle_path",
+        "battle_inspection_path", "battle_summary", "missing_reasons", "missing_fields",
+        "missing_notes", "calibration_ready", "calibration_sample_status"
+      ],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "kind": { "const": "air-pvp-benchmark-record" },
+        "record_key": {
+          "type": "string",
+          "pattern": "^(bi_[0-9]+|fp_[0-9a-f]{16})$",
+          "description": "bi_<battle_id>；战报没有 bi 时是 fp_<内容指纹前16位>"
+        },
+        "battle_id": { "type": ["integer", "null"], "description": "战报 raw.bi；缺失为 null" },
+        "battle_id_source": { "enum": ["bi", "fingerprint"] },
+        "created_at": { "type": "string", "description": "ISO 时间（带时区）" },
+        "updated_at": { "type": "string" },
+        "update_count": { "type": "integer", "minimum": 0 },
+        "sources": {
+          "type": "array",
+          "description": "同一 record_key 的全部观测来源（先到的在前）",
+          "items": { "$ref": "#/definitions/source_info" }
+        },
+        "source_info": { "$ref": "#/definitions/source_info" },
+        "scene": {
+          "enum": ["arena", "legend", "rank", null],
+          "description": "协议里没有 scene 字段：由命令族或 --scene 推断；判不出必须是 null"
+        },
+        "scene_source": { "enum": ["explicit", "command", "unknown"] },
+        "scene_confidence": { "enum": ["explicit", "high", "medium", "low", "unknown"] },
+        "scene_note": { "type": ["string", "null"] },
+        "winner": {
+          "enum": [0, 1, null],
+          "description": "己方视角胜负：0 = 我方胜，1 = 敌方胜（与 pvp_calibration 的 actual_winner 同口径）"
+        },
+        "actual_winner": { "enum": [0, 1, null], "description": "与 winner 相同（下游按这个名字取值）" },
+        "winner_source": { "enum": ["win_team_id", "unresolved"] },
+        "reported_winner": {
+          "type": ["integer", "string", "boolean", "null"],
+          "description": "战报原始的 win（获胜队伍号），原样保留供核对"
+        },
+        "own_team_id": { "type": ["integer", "null"] },
+        "own_team_source": { "enum": ["ownTeamIds", "exporter_nickname", "none"] },
+        "opponent": {
+          "type": "object",
+          "required": ["team_id", "player_name", "player_names", "uid", "matched", "match"],
+          "properties": {
+            "team_id": { "type": ["integer", "null"] },
+            "player_name": { "type": "string" },
+            "player_names": { "type": "array", "items": { "type": "string" } },
+            "uid": { "type": ["integer", "null"], "description": "战报里没有敌方 uid，正常为 null" },
+            "matched": { "type": "boolean" },
+            "match": { "enum": ["uid", "name", "none"] }
+          }
+        },
+        "defender_source": {
+          "type": "string",
+          "description": "live:<命令> / capture:<任务> / explicit-json / batch:<文件名> / none"
+        },
+        "defender_path": { "enum": ["defender.json", null] },
+        "defender_summary": {
+          "description": "守阵摘要；没配对到时必须是 null",
+          "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/defender_summary" }]
+        },
+        "attacker_formation_code": {
+          "type": ["string", "null"],
+          "pattern": "^AQ[A-Za-z0-9+/=]+LEGEND$",
+          "description": "我方进攻阵型码（内部格式，aoqi_client.formation_code.decode 能解）；还原不了时必须是 null"
+        },
+        "attacker_formation_source": { "enum": ["explicit", "roster_formation", "none"] },
+        "attacker_formation_self_check": {
+          "description": "阵型码自检：decode↔encode 往返 + 官方格式 game_parse",
+          "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/self_check" }]
+        },
+        "attacker_formation_note": { "type": ["string", "null"] },
+        "attacker_summary": { "$ref": "#/definitions/attacker_summary" },
+        "attacker_roster_path": { "type": ["string", "null"] },
+        "real_battle_path": {
+          "type": "string",
+          "description": "battle-inspection.json 的绝对路径（该文件顶层带 actions，符合 pvp_calibration 的 real_battle_path 契约）"
+        },
+        "battle_inspection_path": { "const": "battle-inspection.json" },
+        "battle_summary": {
+          "type": "object",
+          "required": ["command", "fighters", "actions", "action_counts", "protocol_status"],
+          "properties": {
+            "command": { "type": ["string", "null"] },
+            "fighters": { "type": "integer", "minimum": 0 },
+            "actions": { "type": "integer", "minimum": 0 },
+            "action_counts": { "type": "object" },
+            "team_speeds": { "type": "array" },
+            "protocol_status": { "type": ["string", "null"] },
+            "reported_winner": { "type": ["integer", "null"] },
+            "pve": { "type": ["boolean", "null"] }
+          }
+        },
+        "protocol_status": { "type": ["string", "null"] },
+        "pve": { "type": ["boolean", "null"] },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "notes": { "type": "array", "items": { "type": "string" } },
+        "missing_reasons": { "type": "object", "description": "缺项 → 中文原因" },
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "missing_fields": {
+          "type": "array",
+          "items": { "enum": ["scene", "actual_winner", "defender", "attacker_formation_code"] },
+          "uniqueItems": true,
+          "description": "缺什么写什么，不许写占位；空数组等价于 calibration_ready = true"
+        },
+        "missing_notes": { "type": "array", "items": { "type": "string" } },
+        "calibration_ready": { "type": "boolean" },
+        "calibration_sample_status": { "enum": ["ready", "blocked"] },
+        "calibration_sample_preview": {
+          "description": "就绪样本的预览（守阵只给摘要，完整内容在 defender.json）",
+          "type": ["object", "null"]
+        },
+        "calibration_sync": {
+          "description": "最近一次同步进校准集的结果（没同步过为 null）",
+          "type": ["object", "null"]
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "calibration_ready": { "const": true } } },
+          "then": {
+            "properties": {
+              "missing_fields": { "maxItems": 0 },
+              "scene": { "enum": ["arena", "legend", "rank"] },
+              "attacker_formation_code": { "type": "string" },
+              "defender_summary": { "type": "object" },
+              "winner": { "enum": [0, 1] }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "defender_summary": { "type": "null" } } },
+          "then": { "properties": { "defender_path": { "type": "null" } } }
+        }
+      ]
+    },
+    "source_info": {
+      "title": "一条观测来源",
+      "type": "object",
+      "required": ["kind", "protocol_verified"],
+      "properties": {
+        "kind": { "enum": ["live", "aoqi-battle-replay", "raw-message", "pcapng", "battle-inspection", "report", "unknown"] },
+        "path": { "type": ["string", "null"], "description": "输入文件的绝对路径（live 为 null）" },
+        "command": { "type": ["string", "null"] },
+        "time_ms": { "type": ["integer", "null"] },
+        "reported_time": { "type": ["string", "null"] },
+        "imported_at": { "type": "string" },
+        "protocol_verified": { "type": "boolean", "description": "只有 capture/ 或 output/ 里真有下行样本的命令才是 true" },
+        "protocol_note": { "type": "string" },
+        "note": { "type": ["string", "null"] }
+      }
+    },
+    "defender_summary": {
+      "title": "对手守阵摘要（record.json 里）",
+      "type": "object",
+      "required": ["uid", "name", "records", "source", "captured_at"],
+      "properties": {
+        "uid": { "type": ["integer", "null"] },
+        "name": { "type": "string" },
+        "records": { "type": "integer", "minimum": 0, "description": "守阵原始养成记录条数" },
+        "formation_ps": { "type": ["string", "null"], "description": "cf.ps 九格站位（实例 id）" },
+        "formation_id": { "type": ["integer", "null"] },
+        "hero_skill": { "type": ["integer", "null"] },
+        "defense_buff": {
+          "type": ["integer", "null"],
+          "description": "排位防御之力 bi；竞技场守阵没有这个概念，恒为 null"
+        },
+        "source": { "type": "string" },
+        "captured_at": { "type": "string" },
+        "protocol_verified": { "type": ["boolean", "null"] }
+      }
+    },
+    "self_check": {
+      "title": "阵型码自检结果",
+      "type": "object",
+      "properties": {
+        "decode_ok": { "type": "boolean" },
+        "encode_round_trip": { "type": ["boolean", "null"] },
+        "game_parse_ok": { "type": ["boolean", "null"] },
+        "game_parse_errors": { "type": "array", "items": { "type": "string" } },
+        "encode_error": { "type": "string" },
+        "game_parse_error": { "type": "string" }
+      }
+    },
+    "attacker_summary": {
+      "title": "我方上阵原始信息（缺阵型码时人工补码的原料）",
+      "type": "object",
+      "required": ["team_id", "player_name", "fighter_count", "fighters", "note"],
+      "properties": {
+        "team_id": { "type": ["integer", "null"] },
+        "player_name": { "type": "string" },
+        "hero_skill": { "type": ["integer", "null"], "description": "战报玩家层 hs（英雄技）" },
+        "formation_id": { "type": ["integer", "null"], "description": "战报玩家层 fm（阵型 id）" },
+        "fighter_count": { "type": "integer", "minimum": 0 },
+        "fighters": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["fighter_id", "race_id", "slot", "cell"],
+            "properties": {
+              "fighter_id": { "type": ["integer", "null"] },
+              "race_id": { "type": ["integer", "null"] },
+              "name": { "type": "string" },
+              "slot": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "maximum": 8,
+                "description": "格子编号 n = y*3 + x（与 aoqi_sim.inputs.slot_from_xy 同口径）"
+              },
+              "cell": {
+                "type": "object",
+                "properties": { "x": { "type": ["integer", "null"] }, "y": { "type": ["integer", "null"] } }
+              },
+              "identity_flags": { "type": "object" },
+              "hp": { "type": ["integer", "null"] },
+              "max_hp": { "type": ["integer", "null"] },
+              "vigour": { "type": ["integer", "null"] }
+            }
+          }
+        },
+        "note": { "type": "string" }
+      }
+    },
+    "defender": {
+      "title": "defender.json（配对到的对手守阵）",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["schema_version", "kind", "uid", "name", "cf", "records", "source", "captured_at"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "kind": { "const": "air-pvp-benchmark-defender" },
+        "uid": { "type": ["integer", "null"] },
+        "name": { "type": "string" },
+        "cf": {
+          "type": "object",
+          "description": "守阵阵型：ps 九格站位（实例 id 字符串）、id、addpi、hs（英雄技）、tsd（元素技）、xzdl 等，原样保留"
+        },
+        "records": {
+          "type": "object",
+          "description": "实例 id → 原始养成记录（r = 种族 id）。落盘后键必然是字符串（JSON 限制）",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["id", "r"],
+            "properties": { "id": { "type": "integer" }, "r": { "type": "integer" } }
+          }
+        },
+        "defense_buff": {
+          "type": ["integer", "null"],
+          "description": "排位防御之力 bi（1~9999）。竞技场守阵不写这个键，绝不虚构"
+        },
+        "power_max": { "type": ["integer", "null"], "description": "cf.xzdl（极限战斗力，24 强敌限制用）" },
+        "power_max_by_race": { "type": "object" },
+        "source": { "type": "string" },
+        "captured_at": { "type": "string" },
+        "message_kind": { "type": "string" },
+        "protocol_verified": { "type": "boolean" },
+        "protocol_note": { "type": "string" }
+      }
+    },
+    "index": {
+      "title": "index.json（基准目录索引）",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["schema_version", "kind", "updated_at", "stats", "entries"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "kind": { "const": "air-pvp-benchmark-index" },
+        "updated_at": { "type": "string" },
+        "stats": {
+          "type": "object",
+          "required": ["total", "by_scene", "calibration_ready", "missing"],
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "by_scene": {
+              "type": "object",
+              "required": ["arena", "legend", "rank", "unknown"],
+              "additionalProperties": { "type": "integer", "minimum": 0 }
+            },
+            "calibration_ready": { "type": "integer", "minimum": 0 },
+            "calibration_blocked": { "type": "integer", "minimum": 0 },
+            "missing": { "type": "object", "description": "缺失字段 → 场数" },
+            "by_source": { "type": "object" },
+            "by_scene_confidence": { "type": "object" }
+          }
+        },
+        "entries": {
+          "type": "object",
+          "description": "record_key → 摘要（与 battles/<record_key>/record.json 一一对应）",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["record_key", "scene", "calibration_ready", "missing_fields", "source_kind"],
+            "properties": {
+              "record_key": { "type": "string" },
+              "battle_id": { "type": ["integer", "null"] },
+              "scene": { "enum": ["arena", "legend", "rank", null] },
+              "scene_source": { "type": ["string", "null"] },
+              "scene_confidence": { "type": ["string", "null"] },
+              "winner": { "type": ["integer", "null"] },
+              "own_team_id": { "type": ["integer", "null"] },
+              "opponent": { "type": "object" },
+              "defender_source": { "type": ["string", "null"] },
+              "attacker_formation_code_present": { "type": "boolean" },
+              "calibration_ready": { "type": "boolean" },
+              "missing_fields": { "type": "array", "items": { "type": "string" } },
+              "source_kind": { "type": "string" },
+              "source_path": { "type": ["string", "null"] },
+              "command": { "type": ["string", "null"] },
+              "tags": { "type": "array", "items": { "type": "string" } },
+              "created_at": { "type": ["string", "null"] },
+              "updated_at": { "type": ["string", "null"] },
+              "fighters": { "type": ["integer", "null"] },
+              "actions": { "type": ["integer", "null"] },
+              "pve": { "type": ["boolean", "null"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}

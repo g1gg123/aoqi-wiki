@@ -21,6 +21,15 @@
 
 测试注入：所有 Win32 调用都收在「后端」对象里（见 ``set_backend()``），
 ``tests/client/test_memlive.py`` 换成假后端跑，不碰真实进程、不需要管理员权限。
+
+命令表可扩展（2026-11-25 起）：
+- ``WATCH_COMMANDS`` 是**实时对手**的既有口径，成员与顺序**保持不变**（有精确断言的测试）；
+- ``PVP_BATTLE_REVIEW_COMMANDS`` 是「战报回顾 / 战斗结果」类命令（没有实机样本，只作为
+  额外去搜的命令），``PVP_BENCHMARK_COMMANDS = WATCH_COMMANDS + PVP_BATTLE_REVIEW_COMMANDS``
+  供战报基准导出使用；
+- ``MemoryFrameCollector(..., commands=...)`` 是 ``patterns=`` 的别名（同一份命令表，
+  命令名或字节串都接受），**默认仍是 WATCH_COMMANDS**。扫描路径本来就走 ``self.patterns``，
+  所以传扩展命令表时整条链路都生效；``self.commands`` 只是配套的可读命令名元组。
 """
 import hashlib
 import os
@@ -54,6 +63,21 @@ WATCH_COMMANDS = (
 
 # 与 WATCH_COMMANDS 对应的字节串（内存里搜的就是它们）。
 DEFAULT_PATTERNS = tuple(command.encode("ascii") for command in WATCH_COMMANDS)
+
+# 「战报回顾 / 战斗结果」类命令（2026-11-25 从客户端 SWF 的 ABC 静态常量解出，
+# 见 docs/research/2026-11-25-air-aoqi竞技场排位历史战报自动查询与导出方案.md §3）：
+#   16_6_25 = QCClient.cmdReviewBattleRecord（排位赛：回顾战斗记录）
+#   16_6_12 = 排位赛战斗结束推送（onFinishFightMsg，与 16_6_8 同族）
+#   16_6_29 = CMDGetBattleResultOnly（排位赛：只取战斗结果）
+#   16_24_H = ArenaV3Client.cmdReviewChallengeRecord（竞技场：回顾挑战记录）
+#
+# **实证状态**：这 4 条在 capture/ 的 9 份 pcapng 里出现 0 次，形状未实机复验；
+# 它们只被当作「额外去内存里搜的命令」，收不到不影响既有口径，也绝不能被当成
+# 「已通」——tools/air_pvp_export.py 对没有实机样本的来源一律标 protocol_verified=false。
+PVP_BATTLE_REVIEW_COMMANDS = ("16_24_H", "16_6_12", "16_6_25", "16_6_29")
+
+# 战报基准导出的完整命令表（只读常量；不改变 WATCH_COMMANDS 本身）。
+PVP_BENCHMARK_COMMANDS = WATCH_COMMANDS + PVP_BATTLE_REVIEW_COMMANDS
 
 # 单帧消息体上限（超过就不是帧，别拿去解码）。
 MAX_BODY = 2 * 1024 * 1024
@@ -416,6 +440,21 @@ def _pattern_bytes(patterns):
     return result
 
 
+def _command_names(pattern_list):
+    """命令表 → 命令名字符串元组（bytes 按 ASCII 还原）；顺序与调用方给的一致。
+
+    ``MemoryFrameCollector.commands`` 用它对外暴露「这次到底在搜哪些命令」，
+    与 ``patterns``（字节串形态，扫描时真正用的是它）一一对应。
+    """
+    names = []
+    for pattern in pattern_list or ():
+        if isinstance(pattern, bytes):
+            names.append(pattern.decode("ascii", "replace"))
+        else:
+            names.append(str(pattern))
+    return tuple(names)
+
+
 def recover_frame(buffer, hit_index, window=16000, decode_fn=None, max_body=MAX_BODY):
     """从内存片段里「命令字符串命中位置」向前回溯帧头，返回完整帧字节或 None。
 
@@ -624,15 +663,27 @@ class MemoryFrameCollector(object):
 
     ``messages`` 是累计列表（[(发现时间, 帧条目)]），长时间监听时由服务层自己消费/清理；
     只要拿新帧的话优先用 ``on_frame`` 回调或 ``scan_once()`` 的返回值。
+
+    命令表：``commands=`` 是 ``patterns=`` 的别名（命令名或字节串都接受），**默认仍是
+    ``WATCH_COMMANDS``**——既有调用方（含 ``aoqi_sim.live`` 与 ``tests/client``）一个字节都不用改；
+    战报基准导出传 ``commands=PVP_BENCHMARK_COMMANDS`` 即可多搜 4 条「战报回顾 / 战斗结果」命令。
+    两者同时给时以显式 ``commands`` 为准；``self.commands`` 是命令名元组，``self.patterns`` 是
+    与之对应的字节串（扫描时真正用的是后者）。
     """
 
     def __init__(self, root_pid, patterns=WATCH_COMMANDS, poll=0.5, log=None,
                  on_frame=None, clock=time.time, full_scan_every=2.0,
-                 max_pid_writable_mb=1024, hot_only_large_mb=1e9, max_region_mb=16.0):
+                 max_pid_writable_mb=1024, hot_only_large_mb=1e9, max_region_mb=16.0,
+                 commands=None):
         self.backend = _win()
         self.root_pid = int(root_pid)
         self.pid = self.root_pid            # 服务层习惯用 pid 指的同一个值
-        self.patterns = tuple(_pattern_bytes(patterns))
+        # 命令名（str，对外可读）与字节串（扫描时真正用的）一一对应。
+        # `commands` 是 `patterns` 的别名：给了就整份替换，没给就完全走原有的 patterns 口径，
+        # 所以旧调用方（默认 WATCH_COMMANDS）的行为逐字节不变。
+        selected = patterns if commands is None else commands
+        self.commands = _command_names(selected)
+        self.patterns = tuple(_pattern_bytes(selected))
         self.poll = float(poll)
         self.log = log
         self.on_frame = on_frame
@@ -950,10 +1001,10 @@ class MemoryFrameCollector(object):
         self._warmed_up = True
         self._last_full_scan = self.clock()
         if old and self.log:
-            commands = {}
+            counts = {}
             for item in old:
-                commands[item["command"]] = commands.get(item["command"], 0) + 1
-            self.log("    内存预热：已存在的旧帧 %d 条（%s），不计入本次" % (len(old), commands))
+                counts[item["command"]] = counts.get(item["command"], 0) + 1
+            self.log("    内存预热：已存在的旧帧 %d 条（%s），不计入本次" % (len(old), counts))
         return len(old)
 
     # —— 后台线程 ——

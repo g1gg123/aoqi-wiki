@@ -1,0 +1,18 @@
+# Air 奥奇传说 PVP 基准目录：采集数据只落本地，不入库、不外发。
+#
+# 为什么整份忽略：battles/ 里是**真实玩家对局**（含对手 uid、昵称、守阵养成、战报流）。
+# 这份目录只保留规范文件（README.md / schema.json / .gitignore），数据一律不进 git。
+
+# 采集产物
+battles/
+index.json
+*.pcapng
+*.pcap
+*.etl
+*.aoqireplay
+
+# 原子写中间文件
+*.tmp
+
+# 本地临时/调试产物
+*.log
