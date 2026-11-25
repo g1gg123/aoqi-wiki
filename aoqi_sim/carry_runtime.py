@@ -244,12 +244,21 @@ def create_summon(engine, owner, hero_hp=None):
 
 
 def begin_round(engine):
-    """第2、3大回合恢复与永久龙形态；不触发通灵，也不消耗通灵之魂。"""
+    """第2、3大回合恢复与永久龙形态；不触发通灵，也不消耗通灵之魂。
+
+    2026-11-25（B10）：龙化**不要求主人存活**。官方原文只写「若自身有[龙尊权能]状态」，
+    没有「若自身存活」；11-25-13-22 的 1:2288 在 record 25 阵亡、R2 复活到 2,913,044
+    （= 面板生命），同场天觉 1:2332 在 record 13 阵亡、R2 复活到 4,132,451（= 面板生命）。
+    所以这里：主人阵亡时照样进入龙化、用 `heal(..., revive=True)` 原地复活到
+    「100% 基础生命值上限」；天觉阵亡时同样复活（原有逻辑）。复活值优先取
+    `known_base_hp`（面板生命 > 战报 R2/R3 复活读数 base_hp > 开战快照反推）。
+
+    顺序按官方原文：先解除无法回血/[疗愈衰减]，再恢复生命（对死亡单位同样生效），
+    复活成功后再挂[龙形态]与[抢占先机]，最后处理天觉契约精灵。
+    """
     for owner in list(engine.units.values()):
-        if not owner.alive:
-            continue
         block = _book(owner).get("block_per_round") or 0
-        if block:
+        if block and owner.alive:
             engine.add_counter(owner.uid, "格挡之力", block, "书灵")
         meta = owner.spec.get("almighty") or {}
         if not meta.get("psychic"):
@@ -259,6 +268,25 @@ def begin_round(engine):
             continue
         if engine.round not in (2, 3) or not engine.statuses.has(owner.uid, "龙尊权能"):
             continue
+        owner_dead = not owner.alive
+        # 官方顺序第 1 步：解除无法回血效果与[疗愈衰减]（死亡单位也要解，否则复活会被衰减扣）
+        for status in list(engine.statuses.all(owner.uid)):
+            if status.name in ("无法回血", "疗愈衰减") or status.params.get("no_heal") or "无法回血" in status.tags:
+                engine.remove_status(owner.uid, status.name, SOURCE)
+        # 官方顺序第 2 步：恢复自身 100% 基础生命值上限；阵亡时这条结算等于原地复活
+        base = engine.known_base_hp(owner.uid)
+        if base is not None:
+            engine.heal(owner.uid, base, SOURCE, revive=owner_dead)
+            if owner_dead and owner.alive:
+                engine._emit({"type": "龙化复活", "unit": owner.uid, "hp": owner.hp,
+                              "base_hp": base, "source": SOURCE})
+        else:
+            _report(engine, owner, "hp", "缺少主人基础生命，无法计算龙形态回血")
+        if not owner.alive:
+            # 复活失败（缺基础生命）：保持死亡，不再挂形态，避免状态落到尸体上
+            _report(engine, owner, "revive", "主人阵亡且缺少基础生命，龙化复活未执行")
+            continue
+        # 官方顺序第 3 步：化身为龙形态（永久，技能永久替换）
         if not engine.statuses.has(owner.uid, "龙形态"):
             if not owner.spec.get("form_skills") or not meta.get("form"):
                 _report(engine, owner, "form", "缺少官方龙形态技能模板，未执行变形")
@@ -271,15 +299,9 @@ def begin_round(engine):
                         engine._binding_off.add(index)
                 engine._emit({"type": "变身", "unit": owner.uid, "race_id": meta["form"],
                               "normal": owner.spec["form_skills"]["normal"]["id"],
-                              "ultimate": owner.spec["form_skills"]["ultimate"]["id"], "source": SOURCE})
-        for status in list(engine.statuses.all(owner.uid)):
-            if status.name in ("无法回血", "疗愈衰减") or status.params.get("no_heal") or "无法回血" in status.tags:
-                engine.remove_status(owner.uid, status.name, SOURCE)
-        base = engine.known_base_hp(owner.uid)
-        if base is not None:
-            engine.heal(owner.uid, base, SOURCE)
-        else:
-            _report(engine, owner, "hp", "缺少主人基础生命，无法计算龙形态回血")
+                              "ultimate": owner.spec["form_skills"]["ultimate"]["id"],
+                              "revived": bool(owner_dead), "source": SOURCE})
+        # 官方顺序第 4 步：获得[抢占先机]
         engine.add_status(owner.uid, Status("抢占先机", SOURCE, tags=("灵初", "正面")), SOURCE)
         for child in list(engine.units.values()):
             if (child.spec.get("relation") or {}).get("kind") != "天觉契约" or child.spec["relation"].get("owner") != owner.uid:
@@ -290,6 +312,8 @@ def begin_round(engine):
                 continue
             dead = not child.alive
             engine.heal(child.uid, base, SOURCE, revive=True)
-            # 官方天命「恢复生命值后」在天觉复活时同样生效，其他复活保持原有语义。
             if dead and child.alive:
+                engine._emit({"type": "龙化复活", "unit": child.uid, "hp": child.hp,
+                              "base_hp": base, "source": SOURCE})
+                # 官方天命「恢复生命值后」在天觉复活时同样生效，其他复活保持原有语义。
                 engine.fire("回血后", target=child)

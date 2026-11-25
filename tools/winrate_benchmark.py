@@ -9,8 +9,9 @@
 输出 ``<out>/cases/<名称>.json``（一场的汇总 + 每个种子的胜负，不写日志与曲线）、
 ``<out>/summary.json``（参数、分组汇总、逐场汇总）与 ``<out>/report.md``。
 
-``--max-events``：引擎事件上限（默认沿用 ``aoqi_sim.engine.MAX_EVENTS``）。打满 100 大回合的
-白板场次会超过 20000 个事件，本来整场种子都报错；给个更大的值就能跑完。
+``--max-events``：引擎事件上限。不传时按 ``--max-rounds`` 自动放大（每回合预留 4000 条；
+100 回合 = 400000，不低于引擎默认 20000），打满 100 大回合的白板场次也能跑完；显式传值
+时完全尊重该值。放大只放宽检查上限、不改变随机序列。
 
 ``--isolate``：逐场开子进程（当前解释器 + 本脚本 + 同样的参数 + ``--single-case <名称>``）。
 本机 Python 3.8.6 偶发解释器级 access violation，整批会一起死；隔离后只丢该场，
@@ -53,6 +54,21 @@ def _write_text(path, text):
 
 def _write_json(path, data):
     _write_text(path, json.dumps(data, ensure_ascii=False, indent=2, default=str))
+
+
+def effective_max_events(max_events, max_rounds):
+    """本工具实际使用的引擎事件上限。
+
+    显式给了 --max-events 就完全尊重；没给时按回合上限放大：引擎默认 20000 是给短战斗
+    准备的，而白板场双方都打不死、打满 100 个大回合的累计事件会超过它（11-25 排查：
+    e21-e9 / new-10-05-雷(无诛敌)-vs-白板(300w防) / new-10-07-qiji2 三场所有种子都报
+    「事件数超过上限 20000」）。放大只放宽检查上限、不改变随机序列，本来不超限的场次
+    结果逐字节不变。
+    """
+    if max_events is not None:
+        return int(max_events)
+    from aoqi_sim.engine import MAX_EVENTS
+    return max(int(MAX_EVENTS), int(max_rounds or 0) * 4000)
 
 
 def initial_hp_of(inp):
@@ -213,7 +229,7 @@ def _sim_case(item, plugins, args):
     report_curve = report_hp_curve(battle)
     max_hp = max_hp_of(item["inp"])
     sims = run_case(item["inp"], plugins, args.seeds, args.seed, args.max_rounds,
-                    args.max_events)
+                    effective_max_events(args.max_events, args.max_rounds))
     case = summarize_case(item["name"], item["group"], outcome, sims, report_curve, max_hp)
     return case, sims
 
@@ -346,7 +362,10 @@ def _run(args):
 
     summary = {"params": {"inputs": os.path.abspath(args.inputs), "seeds": args.seeds,
                           "seed": args.seed, "max_rounds": args.max_rounds,
-                          "max_events": args.max_events, "isolate": bool(args.isolate),
+                          "max_events": effective_max_events(args.max_events, args.max_rounds),
+                          "max_events_source": ("--max-events" if args.max_events is not None
+                                                else "按 --max-rounds 自动放大（默认）"),
+                          "isolate": bool(args.isolate),
                           "only": args.only,
                           "skip_missing": bool(args.skip_missing),
                           "plugins": os.path.abspath(args.plugins),

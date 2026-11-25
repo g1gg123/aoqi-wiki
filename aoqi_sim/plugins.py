@@ -2384,10 +2384,21 @@ def select(selector, filt, ctx, units, allow_dead=()):
         target = units.get(row.get("target_uid")) if row is not None else None
         picked = [target] if target is not None else []
     elif selector == "敌阵下1位出手":
+        # 「令敌阵下1位出手的精灵获得…」：下一位**真正会出手**的敌方。已持有[灵力枷锁]/[无法行动]的精灵
+        # 这一次出手会被 `_skip_action` 整次取消、并不算「出手」，所以要跳过它们再看下一位：
+        # 2026-11-25 直证——11-25-13-22 第 6 层发锁落到 record 28 的 1:1520；nmn-vs-sbn record 33 里
+        # `207396` 超杀与第 6 层同时发锁，真机分别落在 record 34 的 1:3341 与 record 40 的 1:3252，
+        # 旧写法把两把都压在同一位身上（该单位连跳两次、后面那一位反而没被拦）。
         owner, engine = ctx.get("owner"), ctx.get("engine")
         side = 1 - owner.team if owner is not None else 1 - ctx["team"]
         queue = engine.queue.queues[side] if engine is not None else []
-        picked = [units[uid] for uid in queue if uid in units and units[uid].alive][:1]
+        statuses = ctx.get("statuses") or (engine.statuses if engine is not None else None)
+        alive = [uid for uid in queue if uid in units and units[uid].alive]
+        picked = [units[uid] for uid in alive
+                  if statuses is None or not any(is_no_action_status(status)
+                                                 for status in statuses.all(uid))][:1]
+        if not picked:                      # 全员都已被锁：退回队列首位，照旧发一份
+            picked = [units[uid] for uid in alive][:1]
     elif selector == "目标所在横排双攻最高1位":
         target = ctx.get("target")
         candidates = [] if target is None else [

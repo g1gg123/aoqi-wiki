@@ -55,6 +55,81 @@ class _Check(object):
                 "skipped": dict(self.skipped), "differences": list(self.diffs)}
 
 
+class _ReportOnlyUnits(object):
+    """B9：战报 cts 外单位（输入 sources.unknown_report_units 已登记）的聚合登记表。
+
+    这些单位只出现在战报的 trl[] 里、开场快照与输入里都没有（battle_report 把它们登记成
+    battle["unknown_report_units"]，inputs 原样透传到 sources.unknown_report_units）。
+    重放**不装配**它们：不借别人的面板、不猜种族，也不让它们进队列。遇到它们的同步、伤害段、
+    身份变化时只在这里聚合计数——不写逐条「不在输入中，跳过同步」噪声，也不进 unexplained
+    与任何一致率的分子/分母。
+
+    **未登记**的未知 uid 仍由调用方写诊断（note 返回 False），防止把真缺口一起藏掉。
+    """
+
+    CHANNELS = {"sync": "生命/气势同步", "damage": "伤害段", "identity": "身份/属性变化观察"}
+
+    def __init__(self, entries=None):
+        self.entries = {}
+        for item in entries or []:
+            if not isinstance(item, dict):
+                continue
+            uid = item.get("uid")
+            if not uid or str(uid) in self.entries:
+                continue
+            self.entries[str(uid)] = copy.deepcopy(item)
+        self.seen = {}
+
+    def note(self, uid, channel, record=None, detail=None):
+        """登记一次遇到「已登记的 cts 外单位」；uid 未登记时返回 False（调用方照旧写诊断）。"""
+        if uid not in self.entries:
+            return False
+        item = self.seen.setdefault(uid, {"count": 0, "channels": {}, "records": [], "details": []})
+        item["count"] += 1
+        item["channels"][channel] = item["channels"].get(channel, 0) + 1
+        if isinstance(record, int) and not isinstance(record, bool) and record not in item["records"]:
+            item["records"].append(record)
+        if detail is not None and len(item["details"]) < 20:
+            item["details"].append(detail)
+        return True
+
+    def result(self):
+        """汇总字段：注册了但一条都没遇上的单位也列出来（times_seen=0），便于核对登记是否有效。"""
+        out = []
+        for uid in sorted(self.entries, key=_uid_sort_key):
+            meta = self.entries[uid]
+            item = self.seen.get(uid) or {"count": 0, "channels": {}, "records": [], "details": []}
+            out.append({
+                "uid": uid, "team_id": meta.get("team_id"), "fighter_id": meta.get("fighter_id"),
+                "times_seen": item["count"],
+                "channels": {self.CHANNELS.get(k, k): v for k, v in sorted(item["channels"].items())},
+                "records_seen": sorted(item["records"]),
+                # 登记来源（战报侧）的元数据：出现记录、归类、hp 采样，全部照抄不推断
+                "registered_records": meta.get("records") or [],
+                "reason": (meta.get("suspected_kind") or meta.get("reason")
+                           or meta.get("note") or "未登记原因"),
+                "hp_always_zero": meta.get("hp_always_zero"),
+                "hp_samples": (meta.get("hp_samples") or [])[:10],
+                "kinds": meta.get("kinds") or [],
+                "representer_buff_ids": meta.get("representer_buff_ids") or [],
+                "execute_buffer_ids": meta.get("execute_buffer_ids") or [],
+                "details": item["details"],
+                # 红线：这些单位不进 unexplained、也不进任何一致率
+                "counted_in_unexplained": False, "counted_in_consistency": False,
+                "note": "战报 cts 外单位：重放不装配、不猜面板；同步/伤害/身份观察只聚合登记",
+            })
+        return out
+
+
+def _uid_sort_key(uid):
+    """uid 排序键：先队伍号再单位号，非数字部分按字符串（兼容 "2:5" 这类占位）。"""
+    team, _, fighter = str(uid).partition(":")
+    try:
+        return (0, int(team), int(fighter), str(uid))
+    except (TypeError, ValueError):
+        return (1, str(team), 0, str(uid))
+
+
 def _uid(team, fighter_id):
     """战报单位 → uid；队伍 id 不是 0/1 时返回带原值的占位，交给「不在输入中」的诊断处理。"""
     if team in (0, 1) and not isinstance(team, bool):
@@ -103,8 +178,14 @@ def _queues(rec):
     return out
 
 
-def _sync(eng, uid, numbers, diagnostics, where):
+def _sync(eng, uid, numbers, diagnostics, where, report_only=None, record=None):
     if uid not in eng.units:
+        # B9：战报 cts 外单位（输入已登记）→ 只聚合登记，不写逐条噪声诊断；未登记的未知 uid 照旧写
+        if report_only is not None and report_only.note(
+                uid, "sync", record=record,
+                detail={"record": record, "reported_hp": _num(numbers.get("ahp")),
+                        "reported_vigour": _num(numbers.get("avg"))}):
+            return
         diagnostics.append("%s：单位 %s 不在输入中，跳过同步" % (where, uid))
         return
     hp = _num(numbers.get("ahp"))
@@ -125,12 +206,12 @@ def _sync(eng, uid, numbers, diagnostics, where):
     eng.sync_unit(uid, hp=hp, vigour=_num(numbers.get("avg")))
 
 
-def _sync_targets(eng, rec, diagnostics, where):
+def _sync_targets(eng, rec, diagnostics, where, report_only=None):
     for t in rec.get("targets") or []:
         if t.get("kind", "fighter") != "fighter":
             continue
         _sync(eng, _uid(t["team_id"], t["fighter_id"]), (t.get("raw") or {}).get("tn") or {},
-              diagnostics, where)
+              diagnostics, where, report_only=report_only, record=rec.get("index"))
 
 
 def _hit_flags(target):
@@ -145,7 +226,7 @@ def _reported_dodge(target):
     return target.get("kind", "fighter") == "fighter" and isse is True and ishit is False
 
 
-def _hits(rec, eng, diagnostics, where):
+def _hits(rec, eng, diagnostics, where, report_only=None):
     out = []
     for t in rec.get("targets") or []:
         if t.get("kind", "fighter") != "fighter":
@@ -158,6 +239,13 @@ def _hits(rec, eng, diagnostics, where):
             continue
         uid = _uid(t["team_id"], t["fighter_id"])
         if uid not in eng.units:
+            # B9：已登记的 cts 外单位只聚合（不进伤害样本，也不影响一致率）
+            if report_only is not None and report_only.note(
+                    uid, "damage", record=rec.get("index"),
+                    detail={"record": rec.get("index"),
+                            "reported_hp": _num(tn.get("ahp")),
+                            "reported_damage": tn.get("att_hps")}):
+                continue
             diagnostics.append("%s：伤害目标 %s 不在输入中，这段伤害不执行" % (where, uid))
             continue
         hp_damage = _num_parts(tn.get("att_hps"))
@@ -244,6 +332,25 @@ def _explain_ses(rec, table):
     return explain_execute_code(raw.get("ses"), table)
 
 
+def _note_ses_mismatch(rec, where, diagnostics, skipped_action):
+    """B8：战报的 ses（服务器执行返回码，-1 = 这次技能没成功执行）与引擎自己「拦没拦」对不上时如实写诊断。
+
+    只写诊断、不改任何预测：引擎没拦就按引擎自身结果结算，气势与伤害差异照常计入 checks；
+    引擎多拦了也照实记一条（战报 ses=1 说明真机是正常结算的）。**绝不拿 ses 反推预测结果**
+    （11-25-13-22 record 28：战报 ses=-1、引擎未拦截 ⇒ 气势 130 vs 0 如实记差异）。
+    """
+    raw = rec.get("raw") if isinstance(rec.get("raw"), dict) else {}
+    ses = raw.get("ses") if "ses" in raw else rec.get("execute_code")
+    if not isinstance(ses, int) or isinstance(ses, bool):
+        return
+    if ses != 1 and not skipped_action:
+        diagnostics.append("%s：战报 ses=%d（技能未成功执行），引擎没有拦截，按引擎自身结果结算并如实计差异"
+                           % (where, ses))
+    elif ses == 1 and skipped_action:
+        diagnostics.append("%s：战报 ses=1（技能正常执行），引擎按无法行动拦截，本次拦截属引擎误判"
+                           % where)
+
+
 def _is_player_layer(target):
     """玩家层目标（`prl[]`）：代表记录的玩家层资源条，不是精灵。
 
@@ -287,7 +394,7 @@ def _dimensions(rec):
 
 
 
-def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
+def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1, report_only=None):
     """把 t=1/t=6 的观察元数据同步到重放侧，并记录与引擎变身／形态事件的对照。
 
     重放侧分两层（2026-11-25 B7）：
@@ -338,9 +445,14 @@ def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
             continue
         ledger["seen"].add(key)
         if uid not in eng.units:
-            diagnostics.append("%s：变化记录 %s 的单位 %s 不在输入中，未同步观察（单位号 %r / 队伍号 %r）"
-                               % (where, change.get("path"), uid, subject.get("fighter_id"),
-                                  subject.get("team_id")))
+            report_only_unit = (report_only is not None and report_only.note(
+                uid, "identity", record=rec.get("index"),
+                detail={"record": rec.get("index"), "path": change.get("path"),
+                        "kind": change["kind"], "type": change["type"]}))
+            if not report_only_unit:
+                diagnostics.append("%s：变化记录 %s 的单位 %s 不在输入中，未同步观察（单位号 %r / 队伍号 %r）"
+                                   % (where, change.get("path"), uid, subject.get("fighter_id"),
+                                      subject.get("team_id")))
             ledger["events"].append({
                 "record": rec.get("index"), "path": change.get("path"), "unit": uid,
                 "role": role, "role_field": subject.get("role_field"),
@@ -350,8 +462,10 @@ def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
                 "timing": normalized.get("timing"), "timing_name": normalized.get("timing_name"),
                 "timing_confirmed": normalized.get("timing") is not None,
                 "before": None, "after": None, "engine_morph": False,
-                "prediction_supported": False,
-                "unit_note": "单位不在输入中：只登记观察与原始 path/record，不同步、不驱动引擎",
+                "prediction_supported": False, "report_only": report_only_unit,
+                "unit_note": ("B9 已登记的 cts 外单位：只登记观察与原始 path/record，不同步、不驱动引擎"
+                              if report_only_unit else
+                              "单位不在输入中：只登记观察与原始 path/record，不同步、不驱动引擎"),
                 "note": "观察同步：协议记录的变身／属性变化；不由它触发引擎变身钩子，不计入一致率"})
             ledger["counts"][change["kind"]] = ledger["counts"].get(change["kind"], 0) + 1
             continue
@@ -1680,6 +1794,9 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
     eng.dodge_observer = observe_dodge
     eng.immune_observer = observe_immune
     unexplained, diagnostics, damage_samples = [], [], []
+    # B9：战报 cts 外单位（battle_report 登记 → inputs 透传到 sources.unknown_report_units）。
+    # 它们只做聚合登记：不装配、不猜面板、不写逐条噪声诊断，也不进 unexplained 与一致率。
+    report_only = _ReportOnlyUnits((battle_input or {}).get("sources", {}).get("unknown_report_units"))
     dodge_observed_targets = []
     # 观察同步的独立台账：使用说明见 _apply_identity_observation
     observation_ledger = {"events": [], "seen": set(), "counts": {}, "duplicate_skipped": 0,
@@ -1701,7 +1818,7 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
         for event, where, rec in events:
             log_start = len(eng.log)
             _fire_psychic(eng, event, psychic_log, diagnostics, where)
-            _sync_targets(eng, rec, diagnostics, where)
+            _sync_targets(eng, rec, diagnostics, where, report_only=report_only)
             for e in eng.log[log_start:]:
                 e["report_record"] = rec.get("index")
 
@@ -1732,6 +1849,14 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
     current_round, turns, prev_side, window = None, {}, None, None
     last_skill = [None, None, None]              # 上一条技能记录的 (阵营, 出手者, 大回合)
     preempt_round = set()                        # 本大回合开始时有[抢占先机]的单位（立即回合）
+    # B10：大回合边界与「大回合首条技能记录」拆开。
+    # 战报把「第 2、3 个大回合开始」的结算写成**代表事件**（11-25-13-22 的 rec 46/47 是 200209 的代表事件），
+    # 旧写法要等该大回合第一条**技能**记录（rec 51）才 end_round/begin_round，龙化变身与复活因此晚了 5 条记录。
+    # 现在：遇到新的大回合号就在**该大回合首条记录**（含代表事件）上收尾上一大回合并 begin_round；
+    # 队列初始化 / 先手方 / begin_turn 仍留在该大回合首条**技能**记录（R1 的开场口径与旧行为逐位一致）。
+    round_opened = False                         # 本大回合是否已经调用过 begin_round
+    round_first = None                           # begin_round 返回的先手方（留给首条技能记录对账）
+    round_skill_pending = False                  # 本大回合还没有技能记录完成 queue_init/first_side 对账
     # 先手方的观察字段（不是判定）：玩家层速度 sp。官方 battle SWF 里没有 sp 使用点，
     # 「sp 高者先手」是推断（U13），所以只记录、不参与 first_side 的 checked/matched。
     sp_observation = _sp_observation(battle.get("team_speeds"))
@@ -1765,7 +1890,40 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
     def observe_skipped_record(rec, where):
         # 不执行预测的记录仍有可追溯的协议观察；仅修改独立观察台账。
         for phase in (1, 2, None):
-            _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where, phase=phase)
+            _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where, phase=phase,
+                                        report_only=report_only)
+
+    def open_round_at(rec):
+        """B10 大回合边界：本条记录是不是某个新大回合的首条记录（含代表事件）。
+
+        是 ⇒ 先收尾上一个完整回合（end_turn + 通灵对账）与大回合（end_round），再 begin_round(新号)，
+        让「第 2、3 个大回合开始」的钩子（龙化变身、龙化复活/回血、[抢占先机]）落在战报同一条记录上。
+        第 1 大回合**不在这里** begin_round：那一步仍由该大回合首条技能记录执行，R1 队列初始化与旧行为一致；
+        同一大回合内的后续记录只返回 False（不重复开回合）。
+
+        放在代表事件处理**之后**调用：本条记录的通灵之魂/灵盾窗口口径与旧行为一致（先关窗口再开新回合），
+        只有引擎事件的时间戳前移到这条记录上。
+        """
+        nonlocal current_round, prev_side, round_opened, round_first, round_skill_pending, preempt_round
+        rnd = rec.get("reported_round_number")
+        if not isinstance(rnd, int) or isinstance(rnd, bool) or rnd == current_round:
+            return False
+        if current_round is None:               # 第 1 大回合：只记账，begin_round(1) 留给首条技能记录
+            current_round = rnd
+            round_skill_pending = True
+            return True
+        if prev_side is not None:               # 上一个完整回合的收尾只做一次（首条技能记录不再重复）
+            end_turn_with_psychic_check(prev_side, rec.get("index"))
+            prev_side = None
+        eng.end_round()
+        current_round = rnd
+        round_first = eng.begin_round(rnd)
+        round_opened = True
+        round_skill_pending = True
+        # [抢占先机]：大回合开始时持有（含龙化的「获得[抢占先机]」）就排立即回合
+        preempt_round = {u.uid for u in eng.units.values()
+                         if u.alive and eng.statuses.has(u.uid, "抢占先机")}
+        return True
 
     for position, rec in enumerate(actions):
         tag_log(rec.get("index"))
@@ -1803,17 +1961,21 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 pending_psychic_reports.append({"record": rec.get("index"), "team": event["team"]})
                 pending_psychic_events.append((event, where, rec))
             else:
-                _sync_targets(eng, rec, diagnostics, where)
+                _sync_targets(eng, rec, diagnostics, where, report_only=report_only)
+            # B10：代表事件也可能是某个大回合的首条记录（11-25-13-22 rec 46/47）⇒ 在这里开新大回合
+            open_round_at(rec)
             continue
         src = rec.get("source")
         if rec.get("kind") != "skill" or not src:
             observe_skipped_record(rec, where)
+            open_round_at(rec)
             continue
         team, actor = src["team_id"], _uid(src["team_id"], src["fighter_id"])
         rnd, turn = rec.get("reported_round_number"), rec.get("reported_player_round_number")
         regular = bool(rec.get("from_normal_queue"))
         after = _queues(rec)
         ctx = {"record": rec.get("index"), "path": rec.get("path"), "round": rnd, "turn": turn, "unit": actor}
+        open_round_at(rec)                       # B10：大回合边界先开（出手者不在输入也照样开回合）
         if actor not in eng.units:
             observe_skipped_record(rec, where)
             diagnostics.append("%s：出手者 %s 不在输入中，跳过整条记录" % (where, actor))
@@ -1821,11 +1983,12 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 tn = ((target_report.get("raw") or {}).get("tn") or {})
                 if _reported_dodge(target_report):
                     checks["dodge"].skip("出手者不在输入")
-            _sync_targets(eng, rec, diagnostics, where)
+            _sync_targets(eng, rec, diagnostics, where, report_only=report_only)
             if after is not None:
                 eng.queue.restore(after, team)
             continue
-        round_start = rnd != current_round
+        # 本大回合首条**技能**记录：队列初始化 / 先手方 / begin_turn 都在这里对账（B10 拆分后由边界置位）
+        round_start = round_skill_pending
         # 同一单位连续两条技能记录，且它本大回合开始时带[抢占先机] = 该额外回合的后续出手
         # （战报把它们也标成 fbs/常规出手，但不是新回合，不能拿队列首位/回合归属对账；
         # E 系列第 2 轮 R2：e10-b #18/#37、e8 #25、恶 #18）
@@ -1834,17 +1997,21 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
         last_skill[:] = [team, actor, rnd]
         extra_turn_first = False
         if round_start:
-            if prev_side is not None:
-                end_turn_with_psychic_check(prev_side, rec.get("index"))
-            if current_round is not None:
-                eng.end_round()
-            current_round = rnd
-            first = eng.begin_round(rnd if isinstance(rnd, int) else eng.round + 1)
-            # [抢占先机]的立即回合排在大回合所有常规回合之前；战报把它的额外出手也写在队首，
-            # 首条记录的阵营可能不是先手方。把立即回合并入队列后再与 seqa/seqb 对账。
-            preempt = {u.uid for u in eng.units.values()
-                       if u.alive and eng.statuses.has(u.uid, "抢占先机")}
-            preempt_round = preempt
+            round_skill_pending = False
+            if not round_opened:
+                # 第 1 大回合（或该大回合的首条记录不是技能记录但没有 rnd 的旧数据）：照旧在这里 begin_round
+                if prev_side is not None:
+                    end_turn_with_psychic_check(prev_side, rec.get("index"))
+                first = eng.begin_round(rnd if isinstance(rnd, int) else eng.round + 1)
+                round_opened = True
+                # [抢占先机]的立即回合排在大回合所有常规回合之前；战报把它的额外出手也写在队首，
+                # 首条记录的阵营可能不是先手方。把立即回合并入队列后再与 seqa/seqb 对账。
+                preempt_round = {u.uid for u in eng.units.values()
+                                 if u.alive and eng.statuses.has(u.uid, "抢占先机")}
+            else:
+                # 大回合边界已在更早的记录上开过（B10）：这里不再重复 begin_round，只用它的先手方对账
+                first = round_first
+            preempt = preempt_round
             predicted = eng.queue.snapshot(include_immediate=True)
             if after is None:
                 checks["queue_init"].skip("队伍对应未知或缺少队列字段")
@@ -1934,7 +2101,8 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 miracle_run = None
         pred_extra = eng.peek_extra()[0]
         # 观察同步：t=1/t=6 的元数据只登记与对照，不驱动引擎的变身钩子（规格 C2 / T08）
-        _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where)
+        _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where,
+                                   report_only=report_only)
         if miracle_seg is not None:
             checks["extra_action"].skip("奇迹连打的后续段")
             extra_kind = "奇迹连打"
@@ -1997,7 +2165,7 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
         else:
             pred = eng.choose_kind(u)
             checks["skill_choice"].check(pred == kind, dict(ctx, vigour=u.vigour), kind, pred)
-        hits = _hits(rec, eng, diagnostics, where)
+        hits = _hits(rec, eng, diagnostics, where, report_only=report_only)
         for target_report in rec.get("targets") or []:
             tn = ((target_report.get("raw") or {}).get("tn") or {})
             target_uid = _uid(target_report.get("team_id"), target_report.get("fighter_id"))
@@ -2045,9 +2213,11 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 execution_segments.append((h["uid"], segment, applied_value))
         if skipped_action:
             diagnostics.append("%s：出手者 %s 处于无法行动状态，本条不结算（空放）" % (where, actor))
+            _note_ses_mismatch(rec, where, diagnostics, skipped_action=True)
         elif not executed:
             diagnostics.append("%s：出手者 %s 在同步状态下已死亡，本条不执行" % (where, actor))
         else:
+            _note_ses_mismatch(rec, where, diagnostics, skipped_action=False)
             # 重放按战报同步随机选人（规格 2.3）：本条记录「结算后」出现的状态获得挂到引擎上，
             # 服务于这些状态的随机选择器直接取战报的获得者，不消耗引擎随机数；执行完立刻清掉
             eng.report_status_gains = _report_status_gains(rec)
@@ -2205,10 +2375,12 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                     removed += list((Counter(expected[t]) - Counter(after[t])).elements())
                     added += list((Counter(after[t]) - Counter(expected[t])).elements())
                 unexplained.append(dict(ctx, removed=removed, added=added))
-        _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where, phase=2)
-        _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where, phase=None)
-        _sync(eng, actor, cn, diagnostics, where)
-        _sync_targets(eng, rec, diagnostics, where)
+        _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where, phase=2,
+                                    report_only=report_only)
+        _apply_identity_observation(eng, rec, observation_ledger, diagnostics, where, phase=None,
+                                    report_only=report_only)
+        _sync(eng, actor, cn, diagnostics, where, report_only=report_only, record=rec.get("index"))
+        _sync_targets(eng, rec, diagnostics, where, report_only=report_only)
         if after is not None:
             eng.queue.restore(after, eng.queue.last_side)
     if miracle_run is not None:
@@ -2247,6 +2419,9 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             # amount = 战报给的值、applied = 实际扣掉的（魂不够时小于 amount，另见 diagnostics）
             "psychic_deductions": psychic_deductions,
             "unexplained_queue_changes": unexplained[:MAX_DIFFS], "unexplained_count": len(unexplained),
+            # B9：战报 cts 外单位的聚合登记（不进 unexplained、不进任何一致率；未登记的未知 uid 照旧写诊断）
+            "known_report_only_units": report_only.result(),
+            "known_report_only_count": sum(item["times_seen"] for item in report_only.result()),
             "diagnostics": diagnostics, "unsupported_count": len(eng.unsupported_list),
             "team_speeds": battle.get("team_speeds"),
             # 先手方的观察字段（不是 check）：玩家层 sp 明细与逐大回合对照，语义待证（U13）
@@ -2359,6 +2534,14 @@ def replay_text(result):
                                               _skipped_text(c["skipped"])))
     lines.append("待解释的队列变化：%d 条" % result["unexplained_count"])
     lines.append("未实现机制记录：%d 处" % result["unsupported_count"])
+    known_units = result.get("known_report_only_units") or []
+    if known_units:
+        lines.append("战报 cts 外单位（已登记，只聚合、不进 unexplained 与一致率）：%d 个" % len(known_units))
+        for item in known_units:
+            lines.append("  %s：遇到 %d 次（%s），登记记录 %s，归类 %s"
+                         % (item.get("uid"), item.get("times_seen"),
+                            "；".join("%s %d" % (k, v) for k, v in (item.get("channels") or {}).items()) or "—",
+                            item.get("registered_records"), item.get("reason")))
     observed = result.get("observation_sync") or {}
     if observed.get("events"):
         lines.append("观察同步（按战报同步的元数据，不计入一致率）：%d 条，其中重复记录幂等跳过 %d 条；"
@@ -2394,6 +2577,27 @@ def replay_text(result):
     return "\n".join(lines) + "\n"
 
 
+def _merge_report_only(results):
+    """多场汇总：把每场的 known_report_only_units 按 uid 合并（次数相加、记录号按场保留）。"""
+    merged = {}
+    for result in results:
+        for item in result.get("known_report_only_units") or []:
+            uid = item.get("uid")
+            if not uid:
+                continue
+            slot = merged.setdefault(uid, {"uid": uid, "team_id": item.get("team_id"),
+                                          "times_seen": 0, "channels": {}, "reason": item.get("reason"),
+                                          "records_seen": [], "counted_in_unexplained": False,
+                                          "counted_in_consistency": False})
+            slot["times_seen"] += item.get("times_seen") or 0
+            for key, value in (item.get("channels") or {}).items():
+                slot["channels"][key] = slot["channels"].get(key, 0) + value
+            for record in item.get("records_seen") or []:
+                if record not in slot["records_seen"]:
+                    slot["records_seen"].append(record)
+    return [merged[uid] for uid in sorted(merged, key=_uid_sort_key)]
+
+
 def summarize(results):
     total = {}
     for r in results:
@@ -2407,7 +2611,10 @@ def summarize(results):
     return {"battles": [{"battle_id": r.get("battle_id"), "rates": {c["key"]: _rate(c) for c in r["checks"]}}
                         for r in results],
             "checks": [total[k] for k, _ in CHECKS if k in total],
-            "unexplained_count": sum(r["unexplained_count"] for r in results)}
+            "unexplained_count": sum(r["unexplained_count"] for r in results),
+            # B9：多场汇总时把 cts 外单位按 uid 合并（只聚合，不进一致率）
+            "known_report_only_units": _merge_report_only(results),
+            "known_report_only_count": sum(r.get("known_report_only_count") or 0 for r in results)}
 
 
 def summary_text(summary):
@@ -2419,6 +2626,11 @@ def summary_text(summary):
                                               "—" if rate is None else "%.1f%%" % (rate * 100),
                                               _skipped_text(c["skipped"])))
     lines.append("待解释的队列变化：%d 条" % summary["unexplained_count"])
+    known_units = summary.get("known_report_only_units") or []
+    if known_units:
+        lines.append("战报 cts 外单位（已登记，只聚合）：%s"
+                     % "；".join("%s×%d" % (item.get("uid"), item.get("times_seen"))
+                                for item in known_units))
     names = [n for _, n in CHECKS]
     lines += ["", "每场一致率：战报 | " + " | ".join(names)]
     for b in summary["battles"]:

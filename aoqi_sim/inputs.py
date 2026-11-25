@@ -2506,6 +2506,54 @@ def detect_trial_templates(src, battle, units, progressions, trial_units, warnin
     return detected_all
 
 
+def dragon_revive_base_hp(battle, units):
+    """从战报 R2/R3 的龙化复活记录里取「基础生命值上限」（B10）。
+
+    官方原文（7588/7580 通灵技）：「第2、3个大回合开始时…恢复自身100%基础生命值上限的生命值，
+    …并令自身的天觉契约精灵恢复其100%基础生命值上限的生命值」。死亡后这条结算表现为
+    「原地复活、生命等于基础生命值上限」，四组真实战报逐位吻合：
+
+    - 7588 `1:2288`：开战 3,013,044 → R2 复活 2,913,044（= 面板生命）；
+    - 7574 `1:2332`：开战 10,556,126 → R2 复活 4,132,451（= 面板生命）；
+    - 7580 `0:3384`：开战 3,203,519 → R2 复活 3,153,519（= 面板生命）；
+    - 7573 `1:10002`：开战 8,029,272 → R2 复活 3,964,636（= 面板生命）。
+
+    所以把战报里的复活读数直接当 `base_hp`（`known_base_hp` 的面板优先，其次才是它），
+    独立模拟的龙化复活血量才正确；战报没有这条读数时什么都不写（不猜）。只认
+    「前一读数 = 0、本读数 > 0、且所在大回合是 2 或 3」的形态，避免把普通回血/复生误当基础生命。
+    返回 `{uid: {"hp", "record", "round"}}`。
+    """
+    dragon_units = set()
+    for unit in units:
+        almighty = unit.get("almighty") or {}
+        relation = unit.get("relation") or {}
+        if almighty.get("psychic") or relation.get("kind") == "天觉契约":
+            dragon_units.add(unit.get("uid"))
+    series = {}
+    for action in battle.get("actions") or []:
+        record = action.get("index")
+        rnd = action.get("reported_round_number")
+        for target in action.get("targets") or []:
+            if target.get("kind") != "fighter":
+                continue
+            uid = uid_of(target.get("team_id"), target.get("fighter_id"))
+            hp = target.get("reported_hp")
+            if uid not in dragon_units or hp is None:
+                continue
+            series.setdefault(uid, []).append((record if record is not None else 0, rnd, hp))
+    out = {}
+    for uid, rows in series.items():
+        prev_zero = False
+        for record, rnd, hp in rows:
+            if hp == 0:
+                prev_zero = True
+                continue
+            if prev_zero and isinstance(rnd, int) and rnd in (2, 3):
+                out[uid] = {"hp": hp, "record": record, "round": rnd}
+                break
+            prev_zero = False
+    return out
+
 def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_overrides=None, scene=None,
                 entry_ids=(), handler_races=(), plugins=None, own_element_skills=(), opponent=None, trial=False,
                 formation_code=None, unit_templates=None):
@@ -2955,6 +3003,25 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
     if src.get("provenance"):
         # 线上 fetch 的真实 Resources 来源清单（版本选择依据、指纹、表提取状态）随输入留档
         result["sources"]["provenance"] = copy.deepcopy(src["provenance"])
+    # B10：R2/R3 龙化复活读数 → base_hp（没有面板的单位靠它算「100% 基础生命值上限」）
+    revives = dragon_revive_base_hp(battle, units)
+    for unit in units:
+        entry = revives.get(unit.get("uid"))
+        if entry is None or (unit.get("panel") or {}).get("生命"):
+            continue
+        unit["base_hp"] = entry["hp"]
+        unit["base_hp_source"] = "战报 R%d 龙化复活值（B10）" % entry["round"]
+    if revives:
+        result["sources"]["dragon_revive"] = {
+            uid: dict(entry, note="R2/R3 龙化复活读数，写入 base_hp（独立模拟用）")
+            for uid, entry in sorted(revives.items())}
+    # B9：cts 外单位（战报 trl 里有、开场快照没登记）随输入留档，不装配、不猜面板
+    unknown_units = battle.get("unknown_report_units") or []
+    if unknown_units:
+        result["sources"]["unknown_report_units"] = copy.deepcopy(unknown_units)
+        warnings.append("战报有 %d 个 cts 外单位（%s），不装配进输入；重放按「不在输入中」跳过同步"
+                        % (len(unknown_units),
+                           "、".join(str(item.get("uid")) for item in unknown_units)))
     return result, warnings
 
 

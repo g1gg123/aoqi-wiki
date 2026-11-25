@@ -481,6 +481,85 @@ def _mapped(raw, path, diagnostics=None, skill_execute=None):
     return fighters, actions
 
 
+def _unknown_report_units(fighters, actions):
+    """战报里出现、但开场快照 `cts[]` 未登记的单位（B9：cts 外单位）。
+
+    客户端把 `trl[].tci` 当目标单位 id；如果它不在 `cts[]` 里，说明这个单位是开战后才出现的
+    （召唤物、形态载体等），或者协议只给了 id、没有给任何元数据。**这里只做登记与归类**：
+    不从其它单位借 raceId / 面板，也不把它当作输入单位；没有证据的字段一律留空。
+
+    11-25-13-22 的 `1:2266` 与 new-10-13-jlsy-1 的 `1:3383` 两个真实样本的共同特征：
+    报告生命恒为 0、无出手/受击，且只出现在「玩家层有变化」的记录里（通灵之魂条 220486
+    的整块结算记录）。归因因此写成「形态/载体（推断）」并保留全部记录号，供后续取证。
+    """
+    known = set()
+    for fighter in fighters:
+        team_id, fighter_id = fighter.get("team_id"), fighter.get("fighter_id")
+        if team_id is not None and fighter_id is not None:
+            known.add((team_id, fighter_id))
+    found = {}
+    for action in actions:
+        targets = action.get("targets") or []
+        has_representer = any(target.get("kind") == "representer" for target in targets)
+        representer_buff_ids = []
+        for target in targets:
+            if target.get("kind") != "representer":
+                continue
+            for entry in ((target.get("raw") or {}).get("tn") or {}).get("rl") or []:
+                if isinstance(entry, dict) and entry.get("pbid") is not None:
+                    if entry["pbid"] not in representer_buff_ids:
+                        representer_buff_ids.append(entry["pbid"])
+        for target in targets:
+            if target.get("kind") != "fighter":
+                continue
+            team_id, fighter_id = target.get("team_id"), target.get("fighter_id")
+            if team_id is None or fighter_id is None or (team_id, fighter_id) in known:
+                continue
+            entry = found.setdefault((team_id, fighter_id), {
+                "uid": "%s:%s" % (team_id, fighter_id), "team_id": team_id,
+                "fighter_id": fighter_id, "records": [], "kinds": [],
+                "execute_buffer_ids": [], "representer_buff_ids": [], "hp_samples": []})
+            record = action.get("index")
+            if record is not None and record not in entry["records"]:
+                entry["records"].append(record)
+            kind = action.get("kind")
+            if kind and kind not in entry["kinds"]:
+                entry["kinds"].append(kind)
+            buffer_id = action.get("execute_buffer_id")
+            if buffer_id is not None and buffer_id not in entry["execute_buffer_ids"]:
+                entry["execute_buffer_ids"].append(buffer_id)
+            for buffer_id in representer_buff_ids:
+                if buffer_id not in entry["representer_buff_ids"]:
+                    entry["representer_buff_ids"].append(buffer_id)
+            if target.get("reported_hp") is not None:
+                entry["hp_samples"].append(target["reported_hp"])
+    out = []
+    for entry in sorted(found.values(), key=lambda item: (item["team_id"], item["fighter_id"])):
+        entry["records"].sort()
+        entry["representer_buff_ids"].sort()
+        entry["count"] = len(entry["records"])
+        entry["first_record"] = entry["records"][0] if entry["records"] else None
+        entry["last_record"] = entry["records"][-1] if entry["records"] else None
+        entry["hp_always_zero"] = bool(entry["hp_samples"]) and all(
+            value == 0 for value in entry["hp_samples"])
+        entry["suspected_kind"] = _suspected_unknown_unit_kind(entry)
+        out.append(entry)
+    return out
+
+
+def _suspected_unknown_unit_kind(entry):
+    """cts 外单位的**保守归类**：只写证据支撑的那部分，不猜 raceId 与面板。
+
+    - 报告生命恒为 0 且只出现在玩家层有变化的记录里 → 「形态/载体」；
+    - 报告生命恒为 0 → 「开战后登场、无独立生命」；
+    - 其它 → 「未知」，并保留记录号。
+    """
+    if not entry.get("hp_always_zero"):
+        return "未知（战报未提供元数据）"
+    if entry.get("representer_buff_ids"):
+        return "通灵师形态/载体（推断：报告生命恒 0，仅出现在玩家层资源条记录）"
+    return "开战后登场的形态/载体（推断：报告生命恒 0，无独立生命）"
+
 def _assign_queues(fighters, actions):
     """确定 seqa/seqb（左/右常规行动队列）对应的队伍，并写入 queue_after。
 
@@ -696,6 +775,7 @@ def inspect_messages(messages, skill_execute=None):
                       "battle_id": raw.get("bi"), "version": raw.get("ver"),
                       "reported_winner": raw.get("win"), "raw": raw,
                       "fighters": [], "actions": [], "action_counts": {}, "simulation_ready": False,
+                      "unknown_report_units": [],
                       "team_speeds": [], "diagnostics": diagnostics,
                       "skill_execute_table": table, "skill_execute_source": source_note,
                       "judgment_dimensions": dict(JUDGMENT_DIMENSIONS),
@@ -716,6 +796,18 @@ def inspect_messages(messages, skill_execute=None):
                     if note:
                         battle["limitations"].append(note)
                     battle["action_counts"] = dict(Counter(a["kind"] for a in battle["actions"]))
+                    # B9：cts 外单位（战报 trl 里出现、开场快照没登记）。只登记与归类，不补 raceId/面板。
+                    battle["unknown_report_units"] = _unknown_report_units(
+                        battle["fighters"], battle["actions"])
+                    for entry in battle["unknown_report_units"]:
+                        _note(diagnostics,
+                              "cts 未登记的单位 %s 出现在记录 %s（%s；报告生命恒为 0=%s）"
+                              % (entry["uid"], entry["records"], entry["suspected_kind"],
+                                 entry["hp_always_zero"]))
+                    if battle["unknown_report_units"]:
+                        battle["limitations"].append(
+                            "战报有 %d 个 cts 外单位：只登记 id 与记录号，不推断 raceId/面板"
+                            % len(battle["unknown_report_units"]))
                     battle["protocol_status"] = "client_mapped_unverified"
                 except ValueError as e:
                     battle["protocol_status"] = "invalid_structure"
