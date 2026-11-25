@@ -14,8 +14,9 @@
    （``基础 × 10000/(10000+防御)``，保底 1 点）；模块不存在或接口不匹配时**安全降级为 None**，
    绝不 ImportError（并行开发期间双向兼容）。
 4. **关闭灵初子系统**：三个 ``enable_lingchu_*`` 全部为 False ⇒ 携带/通灵/奇迹零开销跳过。
-5. **示例精灵处理器**：``StarWeaverHandler`` 只用 ``HandlerAPI``（含 Track A 新增的
-   ``unit_resource`` / ``add_unit_resource``，缺失时安全回退），出手后与「星能」「领域值」联动。
+5. **示例精灵处理器**：``StarWeaverHandler`` 只用 ``HandlerAPI`` 的正式公开接口
+   （``unit_resource`` / ``add_unit_resource`` / ``add_team_resource``，阵营级为 Track C 补齐的
+   原 §3.8 遗留项），出手后与「星能」「领域值」联动；文件里没有任何对引擎实例的私有穿透。
 6. **可直接跑通**：``make_example_next_scene()`` + ``run_example_next_battle()`` 就能打完整场。
 
 注意：本模板**默认不注册**（``register=False``），不污染全局时代注册表；``aoqi_sim/eras/__init__.py``
@@ -24,6 +25,7 @@
 import math
 
 from ..era import EraPack, EraSubsystem, ResourceSpec, register_era
+from ..era_adapter import ExampleNextAdapter
 
 EXAMPLE_NEXT_ERA_ID = "example_next"
 
@@ -173,42 +175,6 @@ def build_percent_armor_pipeline():
 
 # ---- 示例精灵处理器（HandlerAPI） -----------------------------------------
 
-def _read_unit_resource(api, uid, name, default=0.0):
-    """读单位资源：优先用 Track A 新增的 ``api.unit_resource``，缺失时回退引擎接口。"""
-    getter = getattr(api, "unit_resource", None)
-    if callable(getter):
-        return getter(uid, name, default)
-    engine = getattr(api, "_engine", None)
-    getter = getattr(engine, "unit_resource", None)
-    if callable(getter):
-        return getter(uid, name, default)
-    unit = getattr(engine, "units", {}).get(uid) if engine is not None else None
-    return getattr(unit, "era_resources", {}).get(name, default) if unit is not None else default
-
-
-def _add_unit_resource(api, uid, name, delta, reason):
-    adder = getattr(api, "add_unit_resource", None)
-    if callable(adder):
-        return adder(uid, name, delta, reason=reason)
-    engine = getattr(api, "_engine", None)
-    adder = getattr(engine, "add_unit_resource", None)
-    if callable(adder):
-        return adder(uid, name, delta, reason=reason)
-    return None
-
-
-def _add_team_resource(api, team, name, delta, reason):
-    """阵营资源：``HandlerAPI`` 目前只透传单位资源，阵营资源走引擎接口（同样带回退）。"""
-    adder = getattr(api, "add_team_resource", None)
-    if callable(adder):
-        return adder(team, name, delta, reason=reason)
-    engine = getattr(api, "_engine", None)
-    adder = getattr(engine, "add_team_resource", None)
-    if callable(adder):
-        return adder(team, name, delta, reason=reason)
-    return None
-
-
 class StarWeaverHandler(object):
     """星织者（raceId 9001）：出手后星能未满则 +1，并给己方「领域值」+1。
 
@@ -228,10 +194,13 @@ class StarWeaverHandler(object):
         actor = ctx.get("actor")
         if actor is None or actor.uid != api.owner_uid:
             return
-        stars = _read_unit_resource(api, api.owner_uid, STAR_ENERGY, 0.0)
+        # 只走 HandlerAPI 的正式公开接口：单位资源与阵营资源都有专用方法
+        # （阵营级 team_resource / set_team_resource / add_team_resource 是 Track C 补齐的原 §3.8 遗留项），
+        # 处理器不需要、也不允许穿透到引擎实例上。
+        stars = api.unit_resource(api.owner_uid, STAR_ENERGY, 0.0)
         if stars < STAR_ENERGY_MAX:
-            _add_unit_resource(api, api.owner_uid, STAR_ENERGY, 1, "星织者")
-        _add_team_resource(api, api.team, DOMAIN_VALUE, 1, "星织者")
+            api.add_unit_resource(api.owner_uid, STAR_ENERGY, 1, reason="星织者")
+        api.add_team_resource(api.team, DOMAIN_VALUE, 1, reason="星织者")
 
 
 def build_example_next_handlers():
@@ -280,6 +249,10 @@ def build_example_next_era(*, era_id=EXAMPLE_NEXT_ERA_ID, register=False, domain
         enable_lingchu_psychic=False,
         enable_lingchu_miracle=False,
         metadata={"source": "aoqi_sim.eras.template_next", "subsystem": subsystem},
+        # 版本化输入适配器（Track C）：把 sides/fighters 这类极简结构归约成标准 BattleInput，
+        # 见 aoqi_sim/era_adapter.py 的 ExampleNextAdapter。挂在这里以后
+        # get_era_adapter("example_next") 直接拿到的就是它。
+        adapter=ExampleNextAdapter(),
     )
     if register:
         register_era(pack, replace=True)

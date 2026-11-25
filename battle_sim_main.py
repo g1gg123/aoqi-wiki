@@ -36,6 +36,8 @@ from aoqi_client.resources import Downloader, FetchError, ResourceError, fetch_a
 from aoqi_sim.compare import compare, injected_judgements
 from aoqi_sim.effects import PluginError
 from aoqi_sim.engine import Engine, SimulationError
+from aoqi_sim.era import get_era, list_eras
+from aoqi_sim.era_adapter import get_era_adapter
 from aoqi_sim.handlers import load_handlers, load_scene_handlers
 from aoqi_sim.inputs import (apply_unit_panels, apply_unit_plugins, from_formation, from_report,
                              lineup_from_input, load_lineup, parse_unit_panel, parse_unit_plugin,
@@ -444,6 +446,59 @@ def cmd_presets(a):
     return 0
 
 
+def era_summary(era_id):
+    """一个时代包的展示摘要：子系统、伤害管线与输入适配器。
+
+    只读 EraPack 的公开字段，不加载任何官方资源，也不触发时代包注册（list_eras 内含内置 lingchu）。
+    """
+    pack = get_era(era_id)
+    adapter = get_era_adapter(era_id)
+    pipeline = getattr(pack, "damage_pipeline", None)
+    stages = tuple(getattr(pipeline, "stages", ()) or ())
+    return {
+        "id": pack.id,
+        "name": pack.name,
+        "description": getattr(pack, "description", "") or "",
+        "subsystems": [getattr(sub, "name", type(sub).__name__) for sub in (pack.subsystems or ())],
+        "damage_pipeline": None if pipeline is None else {
+            "name": getattr(pipeline, "name", type(pipeline).__name__),
+            "stage_count": len(stages),
+            "stages": [getattr(stage, "name", "?") for stage in stages],
+        },
+        "adapter": {
+            "class": type(adapter).__name__,
+            "schema_version": getattr(adapter, "schema_version", None),
+            "id": getattr(adapter, "era_id", None),
+            "mounted": getattr(pack, "adapter", None) is not None,
+        },
+    }
+
+
+def cmd_eras(a):
+    """列出已注册时代包：id、name、子系统、伤害管线与适配器概要（--json 便于脚本化与测试）。"""
+    rows = [era_summary(era_id) for era_id in list_eras()]
+    if getattr(a, "json", False):
+        print(_dump(rows))
+        return 0
+    lines = ["时代包：%d 个" % len(rows)]
+    for row in rows:
+        lines.append("%s｜%s" % (row["id"], row["name"]))
+        lines.append("  子系统：%s" % ("、".join(row["subsystems"]) or "无"))
+        pipeline = row["damage_pipeline"]
+        if pipeline is None:
+            lines.append("  伤害管线：默认 hit_damage（逐乘区减法，未挂自定义管线）")
+        else:
+            lines.append("  伤害管线：%s（%d 阶段：%s）" % (
+                pipeline["name"], pipeline["stage_count"], "、".join(pipeline["stages"]) or "无"))
+        adapter = row["adapter"]
+        lines.append("  适配器：%s（schema_version %s，%s）" % (
+            adapter["class"], adapter["schema_version"], "已挂载" if adapter["mounted"] else "缺省回退"))
+        if row["description"]:
+            lines.append("  说明：%s" % row["description"])
+    print("\n".join(lines))
+    return 0
+
+
 def _assembly(a, plugins=None):
     """自动装配用的插件 ID（词条 + 养成）、处理器 raceId，以及养成插件解析需要的插件目录。"""
     if plugins is None:
@@ -487,7 +542,10 @@ def cmd_run(a):
     inp = _read_json(a.input)
     if a.seed is not None:
         inp.setdefault("scene", {})["seed"] = a.seed
-    result = Engine(inp, load_dir(a.plugins)).run()
+    engine = Engine(inp, load_dir(a.plugins))
+    result = engine.run()
+    # 无破坏地透出时代包 ID（Track C）：既有字段名与类型全部不变，只多一个 "era"
+    result["era"] = engine.era_id
     files = {"sim-result.json": _dump(result), "sim-log.txt": log_text(result, inp)}
     if getattr(a, "records", False):
         from aoqi_sim.sim_records import build_records, records_text
@@ -501,8 +559,8 @@ def cmd_run(a):
                     skill_names[sk["id"]] = sk["name"]
         files["records.txt"] = records_text(built, names, skill_names=skill_names)
     _write(Path(a.out), files)
-    print("模拟完成：胜方 %s（%s），不支持的机制 %d 处，结果在 %s" % (
-        result["winner"], result["reason"], len(result["unsupported"]), a.out))
+    print("模拟完成：胜方 %s（%s），不支持的机制 %d 处，时代 %s，结果在 %s" % (
+        result["winner"], result["reason"], len(result["unsupported"]), result["era"], a.out))
     return 0
 
 
@@ -756,6 +814,8 @@ def main(argv=None):
         parser.add_argument("--presets", default=str(HERE / "presets"), help="场景预设目录")
     ps = sub.add_parser("presets", help="列出可用的场景预设")
     ps.add_argument("--presets", default=str(HERE / "presets"), help="场景预设目录")
+    er = sub.add_parser("eras", help="列出已注册的时代包（子系统/伤害管线/输入适配器概要）")
+    er.add_argument("--json", action="store_true", help="以 JSON 输出（便于脚本化与测试）")
     for name, helptext in (("run", "运行一场模拟"), ("compare", "与战报对照")):
         s = sub.add_parser(name, help=helptext)
         s.add_argument("--input", required=True)
@@ -796,6 +856,8 @@ def main(argv=None):
     try:
         if a.command == "presets":
             return cmd_presets(a)
+        if a.command == "eras":
+            return cmd_eras(a)
         if a.command == "from-report":
             return cmd_from_report(a, Downloader(a.cache))
         if a.command == "from-code":

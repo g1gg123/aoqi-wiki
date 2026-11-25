@@ -222,6 +222,10 @@ class EraPack(object):
     enable_lingchu_miracle: bool = False
     # 时代自有的扩展数据（引擎不解释，只供本时代子系统/处理器读取）
     metadata: Dict[str, Any] = field(default_factory=dict)
+    # 版本化输入适配器（见 aoqi_sim/era_adapter.py）：aoqi_client → aoqi_sim 的输入边界。
+    # None 表示本时代不提供适配器，get_era_adapter() 回退到通用 EraAdapter(era_id=pack.id)；
+    # 放在最后一个字段，保证既有 EraPack(...) 无论是关键字还是按位构造都逐字兼容。
+    adapter: Any = None
 
     def get_resource_spec(self, name, scope=None):
         """按名字（可再限定作用域）取资源声明；没有时返回 None。"""

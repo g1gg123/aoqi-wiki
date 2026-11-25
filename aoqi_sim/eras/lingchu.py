@@ -16,6 +16,7 @@
 - 所有子系统钩子保持空实现 ⇒ ``_emit_era`` 派发不产生任何事件与状态改动。
 """
 from ..era import EraPack, EraSubsystem, register_era
+from ..era_adapter import LingchuAdapter
 
 # 持有者死亡时清除的状态（阶段 0 已有战报：连携储备 5/5、隐身 12/12 在击杀那条记录清除）
 DEATH_CLEARED_STATUSES = frozenset(("连携储备", "隐身"))
@@ -124,6 +125,9 @@ LINGCHU_ERA = EraPack(
         "whiteboard_floor_base": 3600,
         "whiteboard_floor_percent": 5,
     },
+    # 版本化输入适配器（aoqi_client → aoqi_sim 的边界，见 aoqi_sim/era_adapter.py）：
+    # 灵初标准 BattleInput 原样通过，客户端原始字段/养成摘要按别名表归约。
+    adapter=LingchuAdapter(),
 )
 
 register_era(LINGCHU_ERA)

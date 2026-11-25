@@ -6,6 +6,7 @@
 """
 import importlib
 import pkgutil
+from typing import Optional
 
 from ..plugins import TIMINGS
 from ..query import query_units
@@ -151,6 +152,35 @@ class HandlerAPI(object):
         if reason is None:
             return adder(uid, name, delta)
         return adder(uid, name, delta, reason=reason)
+
+    # ---- 阵营级时代资源（Track C 补齐 §3.8 遗留项）----
+    # 与 Engine.team_resource / set_team_resource / add_team_resource 签名逐字对齐；
+    # 每一处都用 hasattr/getattr 安全守卫，老引擎（或只实现单位级的引擎）缺少对应方法时
+    # 读返回 default、写与增减静默返回 None，处理器不需要再写 api._engine 穿透或自己兜底。
+    def team_resource(self, team: int, key: str, default: float = 0.0):
+        """读取阵营资源；Track B 的 `Engine.team_resource` 尚未合并时返回 default。"""
+        getter = getattr(self._engine, "team_resource", None)
+        if getter is None:
+            return default
+        return getter(team, key, default)
+
+    def set_team_resource(self, team: int, key: str, value: float, *, reason: Optional[str] = None):
+        """设置阵营资源（按时代声明裁剪并记事件）；引擎未提供接口时静默跳过。"""
+        setter = getattr(self._engine, "set_team_resource", None)
+        if setter is None:
+            return None
+        if reason is None:
+            return setter(team, key, value)
+        return setter(team, key, value, reason=reason)
+
+    def add_team_resource(self, team: int, key: str, delta: float, *, reason: Optional[str] = None):
+        """增减阵营资源，返回增量后的值；引擎未提供接口时静默跳过（返回 None）。"""
+        adder = getattr(self._engine, "add_team_resource", None)
+        if adder is None:
+            return None
+        if reason is None:
+            return adder(team, key, delta)
+        return adder(team, key, delta, reason=reason)
 
     def units(self, team=None, alive=True):
         """按 (阵营, 格子, uid) 排序的单位列表（只读使用）；team 为 None 时取双方，alive 为 True 时只取存活单位。"""

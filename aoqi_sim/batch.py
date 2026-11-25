@@ -8,6 +8,7 @@ P09：`summary["speed"]` 给出每方全阵速度与贡献明细，口径与引�
 import copy
 
 from .engine import Engine
+from .era import default_era_id
 
 # 与 lineup.TEAM_SPEED_KINDS 一致（导入失败时的兜底常量）
 SPEED_KINDS = (None, "克隆")
@@ -140,7 +141,9 @@ def run_batch(inp, plugins, n, seed, on_battle=None):
                "avg_alive": [_mean([b["alive"][t] for b in ok]) for t in (0, 1)],
                "failed": n - len(ok), "unsupported_total": sum(b["unsupported"] for b in ok),
                "unsupported_by_unit": unsupported_by_unit,
-               "speed": speed_summary(speed_used, n, len(ok))}
+               "speed": speed_summary(speed_used, n, len(ok)),
+               # 时代包 ID（Track C 无破坏透出）：缺省回退 lingchu，既有字段名与类型全部不变
+               "era": inp.get("era") or default_era_id()}
     return {"summary": summary, "units": summarize_units(inp, results), "battles": battles}
 
 

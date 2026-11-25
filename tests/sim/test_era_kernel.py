@@ -629,3 +629,59 @@ def test_multiple_eras_are_isolated():
     assert b.rules["ult_threshold"] == 150
     assert a.era is get_era("t_era_a") and b.era is get_era("t_era_b")
     assert a.era_id == "t_era_a" and b.era_id == "t_era_b"
+
+
+# --------------------------------------------------- 时代包输入适配器（Track C）
+
+def test_era_pack_adapter_field_defaults_to_none():
+    """adapter 是可选字段：既有 EraPack(...) 无论是按关键字还是按位构造都兼容。"""
+    keyword = EraPack(id="t_adapter_default", name="缺省适配器")
+    positional = EraPack("t_adapter_positional", "按位构造")
+    assert keyword.adapter is None and positional.adapter is None
+    assert positional.id == "t_adapter_positional" and positional.combo_grant_limit == 4
+
+
+def test_lingchu_era_carries_versioned_adapter():
+    from aoqi_sim.era_adapter import LingchuAdapter, get_era_adapter
+
+    assert isinstance(LINGCHU_ERA.adapter, LingchuAdapter)
+    assert LINGCHU_ERA.adapter.era_id == LINGCHU_ERA.id == BUILTIN
+    assert LINGCHU_ERA.adapter.schema_version == 1
+    assert get_era_adapter(BUILTIN) is LINGCHU_ERA.adapter
+
+
+def test_example_next_era_carries_versioned_adapter():
+    from aoqi_sim.era_adapter import ExampleNextAdapter
+
+    pack = next_era.build_example_next_era()
+    assert isinstance(pack.adapter, ExampleNextAdapter)
+    assert pack.adapter.era_id == next_era.EXAMPLE_NEXT_ERA_ID == pack.id
+    assert pack.adapter.schema_version == 1
+
+
+def test_template_next_uses_public_handler_api_for_team_resources():
+    """§3.8 遗留项已补齐：template_next 只走 HandlerAPI 公开接口，不再穿透引擎实例。"""
+    import io
+    import os
+
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    path = os.path.join(root, "aoqi_sim", "eras", "template_next.py")
+    with io.open(path, encoding="utf-8") as handle:
+        source = handle.read()
+    assert "._engine" not in source
+    assert "api.add_team_resource(" in source
+    assert "api.unit_resource(" in source and "api.add_unit_resource(" in source
+
+
+def test_handler_api_exposes_team_resource_methods():
+    """HandlerAPI 三个阵营级方法与 Engine 签名对齐（Track C 补齐原 §3.8 遗留项）。"""
+    from aoqi_sim.handlers import HandlerAPI
+
+    for name in ("team_resource", "set_team_resource", "add_team_resource"):
+        assert callable(getattr(HandlerAPI, name)), name
+    api = HandlerAPI.__new__(HandlerAPI)
+    api._engine = object()
+    api.owner_uid, api.team, api.callbacks = "0:1", 0, {}
+    assert api.team_resource(0, "领域值", 3.0) == 3.0     # 缺方法时安全回退
+    assert api.set_team_resource(0, "领域值", 1.0) is None
+    assert api.add_team_resource(0, "领域值", 1.0) is None
