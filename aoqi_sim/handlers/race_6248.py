@@ -34,8 +34,30 @@
 「受到的反弹伤害降为0」（引擎无反弹机制）、「攻击满气势的目标，不会增加目标气势」（目标不会因被
 攻击获得气势）。
 
-未实现（规格 §4 的排除项，证据不足，不得猜着上线）：6249 的 [复生·Ⅲ]、[连携]、双攻提升 20%、
-普攻超杀合计 8 次共用额度。
+6249（无极神虾）形态的普攻 106249／超杀 206249 子句（2026-11-25 P2 补齐，证据见
+`docs/research/2026-11-03-6249复生连携-U3U5证据.md`）：
+
+    出手后，令己阵随机1位死亡精灵获得[复生·Ⅲ]，令与自身相邻的随机1位处于变身状态的精灵获得
+    双攻提升20%（持续1个大回合）与[连携]（所有效果普攻超杀合计可触发8次）
+
+- [复生·Ⅲ]：己阵随机 1 位**已阵亡**精灵**立刻**复活，恢复量 = 效果来源（6249）的 100% 生命值上限，
+  并解除它的「无法回血」（术语原文「解除无法回血效果，并恢复一定生命值（恢复数值等于效果来源精灵的
+  100%生命值上限）」）。直接证据 2 次：`f21-e14-e15` #53 复活 7573、#69 复活 7580，恢复量都恰好
+  822044 = 6249 的开战生命上限（≠ 被复活者自己的上限）。
+- [连携]：与 6249 **正交相邻**（同纵深列差 1，或同列纵深差 1；**对角不算**）的随机 1 位处于变身状态
+  （`变身`/`变身契约`/`龙形态`）的己阵精灵获得 1 次[连携]（引擎 `grant_extra_action` 的
+  [待发连携]，由 `_trigger_links` 在本次出手结算后立刻排一次额外出手）。直接证据 9 次：e13 #46/#55/
+  #61/#64、e14 #53/#60/#69/#80/#82，下一条记录都是 7580 的额外出手；只有对角候选的 5 次一次都没给。
+- 顺序：同一「出手结算后」里**先复生、后连携**（e14 #69：出手瞬间 7580 已死，本条先复活它、再把它
+  选为连携目标）。
+- 上限：「所有效果普攻超杀合计可触发8次」按原文实现为单位计数器，只有真的发出效果才计 1 次
+  （**未验证**：语料里每场最多 4/5 次，从未触到上限）。
+
+仍有意不实现（无任何可观测证据，不得猜着上线）：
+- 「双攻提升20%（持续1个大回合）」：显示串全库 0 命中（40117 从不出现）、数值段不序列化属性加成、
+  伤害比值被龙形态等未建模机制淹没（实际/预测 0.48～2.2 倍，无稳定 +20% 信号）。整场只报一次
+  `unsupported`；**整条形态技能子句因此继续留在输入的未建模清单里**，不写进
+  `HANDLER_COVERED_CLAUSES` 做数字美容。
 
 设计决定：
 - D2 解除时机用「出手开始」而不是「出手前」：`prepare_action` 早于 `miracle_plan()`，否则变身中的
@@ -62,7 +84,8 @@ from ..status import Status
 SOURCE = "处理器 兰德斯 race6248"
 RACE_IDS = (6248,)
 BASE_RACE_IDS = (6248,)                      # 皮肤 6250/6252/6254（图鉴 groupRaceId 6248）经 handler_for 回退
-TRANSLATE_SKILLS = True                      # 只负责天命；普攻/超杀子句（6249 的复生/连携）仍交给通用翻译
+TRANSLATE_SKILLS = True                      # 天命由本处理器实现；技能子句照常交给通用翻译（6249 的整句翻不出来，
+                                             # 复生/连携改由下面的「出手结算后」按形态技能号在运行时结算）
 # 处理器真正实现了的原文（逐字来自 coverage 的审计清单，见实施说明 §4.3）。排除项与只做了一半的子句
 # （「免疫初级负面效果，受到的反弹伤害降为0」里的反弹、「[潮汐之力]…变身为无极神虾」里的虾技能）不进这里，
 # 让它们继续留在审计清单里，不给覆盖率做数字美容。
@@ -71,6 +94,9 @@ HANDLER_COVERED_CLAUSES = (
     "[潮汐之力]：己阵精灵受到攻击前，若未处于变身状态，则消耗1点[潮汐之力]变身为无极神虾"
     "（下1次出手前解除）并获得80万点灵盾值",
     "受伤减少60%",
+    # 2026-11-25 P2：6249 形态的[复生·Ⅲ]与[连携]已按术语原文实现（术语定义这两句逐字登记为已覆盖）
+    "[复生·Ⅲ]：解除无法回血效果，并恢复一定生命值（恢复数值等于效果来源精灵的100%生命值上限）",
+    "[连携]：在己阵精灵出手后，立刻出手1次",
 )
 
 TIDE = "潮汐之力"
@@ -85,12 +111,21 @@ IMMUNE_TAGS = (("初级", "负面"), ("控制",))    # 与 plugins/entries/灵�
 # 「处于变身状态」在本仓库包含三类（psychic_runtime._is_transformed 同一口径）：任一类在场都不再触发
 TRANSFORM_NAMES = ("变身", "变身契约", "龙形态")
 
+# ---- 6249（无极神虾）形态的普攻 106249／超杀 206249 ----
+FORM_SKILL_IDS = (106249, 206249)             # 第一次通灵后 psychic_runtime.set_skill 换上的两个技能号
+COMBO_TERM = "连携"
+NO_HEAL = "无法回血"                           # [复生·Ⅲ] 的「解除无法回血效果」
+FORM_TRIGGER_COUNTER = "6249效果触发"           # 「所有效果普攻超杀合计可触发8次」
+FORM_TRIGGER_LIMIT = 8
+FORM_NOT_MODELED = "6249双攻未建模提示"         # 整场只报一次的计数器名
+
 
 def register(api):
     api.on("开战", on_start)
     api.on("通灵", on_psychic, when_dead=True)     # 通灵师阵亡仍通灵（研究口径），充能照发（U7 只约束受击侧）
     api.on("受击", on_hit)                        # 引擎在扣灵盾、扣生命之前发这个钩子
     api.on("出手开始", on_action_start, when_dead=True)   # 只做清理，见 D4
+    api.on("出手结算后", on_action_settled)        # 6249 形态的[复生·Ⅲ]与[连携]
 
 
 def on_start(api, ctx):
@@ -156,6 +191,111 @@ def on_action_start(api, ctx):
                         % (actor.uid, current, origin), SOURCE)
         return
     api.change_element(actor.uid, origin, SOURCE)
+
+
+def on_action_settled(api, ctx):
+    """6249 形态普攻/超杀「出手后，令己阵随机1位死亡精灵获得[复生·Ⅲ]，令与自身相邻的随机1位
+    处于变身状态的精灵获得双攻提升20%（持续1个大回合）与[连携]」：**先复生、后连携**。
+
+    只在 6248 自己（第一次通灵后技能号已换成 106249/206249）身上触发；6248 本体的普攻 106248／
+    超杀 206248 没有这句（那两句的子句清单里 0 条形态子句）。
+    """
+    owner, actor = ctx.get("owner"), ctx.get("actor")
+    if owner is None or actor is None or actor.uid != owner.uid:
+        return                                   # 只算 6248 自己出手
+    if not _is_owner(owner) or not _in_form(api, owner.uid, ctx.get("skill_id")):
+        return                                   # 只有无极神虾形态才会用这两个技能号
+    _report_unmodeled(api, owner)
+    if api.counter(owner.uid, FORM_TRIGGER_COUNTER) >= FORM_TRIGGER_LIMIT:
+        return                                   # 「所有效果普攻超杀合计可触发8次」（按原文，未验证）
+    fired = False
+    dead = [u for u in api.units(team=owner.team, alive=False) if not u.alive and u.uid != owner.uid]
+    if dead:
+        # [复生·Ⅲ]：己阵随机 1 位已阵亡精灵立刻复活，恢复量 = 效果来源（6249）的 100% 生命值上限
+        target = _pick(api, dead).uid
+        api.remove_status(target, NO_HEAL, SOURCE)          # 「解除无法回血效果」
+        api.revive(target, _source_max_hp(api, owner.uid), SOURCE)
+        fired = True
+    candidates = [u for u in api.units(team=owner.team)
+                  if u.uid != owner.uid and _orthogonal(owner.slot, u.slot)
+                  and any(api.has_status(u.uid, name) for name in TRANSFORM_NAMES)]
+    if candidates:
+        # [连携]：「在己阵精灵出手后，立刻出手1次」——引擎的[待发连携]在本次出手结算后立刻排额外出手
+        api.grant_extra_action(_pick(api, candidates).uid, COMBO_TERM, SOURCE)
+        fired = True
+    if fired:
+        api.add_counter(owner.uid, FORM_TRIGGER_COUNTER, 1, SOURCE, cap=FORM_TRIGGER_LIMIT)
+
+
+def _source_max_hp(api, uid):
+    """[复生·Ⅲ] 的恢复量 = 效果来源精灵的 100% **生命值上限**（不是「基础生命值上限」）。
+
+    术语原文没有「基础」两字；真机 e14 #53/#69 两次复生都恰好 822044 = 6249 的**开战生命上限**
+    `initial.max_hp`（面板生命 722044 + 己阵英雄技 50000 + 超级英雄技 50000），若按面板生命只有
+    722044、差 100000（B4 的同一笔加成）。所以取运行时 `unit.max_hp`。
+    """
+    unit = api.unit(uid)
+    return int(unit.max_hp or 0)
+
+
+def _report_unmodeled(api, owner):
+    """「双攻提升20%（持续1个大回合）」未建模：整场只报一次，避免每条出手都刷诊断。"""
+    if api.counter(owner.uid, FORM_NOT_MODELED):
+        return
+    api.add_counter(owner.uid, FORM_NOT_MODELED, 1, SOURCE)
+    api.unsupported("6249 形态普攻/超杀「双攻提升20%（持续1个大回合）」未建模，"
+                    "本处理器只结算[复生·Ⅲ]与[连携]", SOURCE)
+
+
+def _in_form(api, uid, skill_id=None):
+    """当前是否处于 6249（无极神虾）形态：本次技能号或单位已换上的普攻/超杀号是 106249/206249。
+
+    psychic_runtime 第一次通灵时 set_skill 换成形态技能（永久），重放里战报的 si 也会给出形态号，
+    两个来源都认。种族号（change_race 写成 6249）不作判据：形态与种族由同一步切换，但技能号才是
+    「这一句挂在哪个技能上」的直接依据。
+    """
+    if _skill_number(skill_id) in FORM_SKILL_IDS:
+        return True
+    skills = api.unit(uid).spec.get("skills") or {}
+    for kind in ("normal", "ultimate"):
+        skill = skills.get(kind)
+        if isinstance(skill, dict) and _skill_number(skill.get("id")) in FORM_SKILL_IDS:
+            return True
+    return False
+
+
+def _orthogonal(slot, other):
+    """正交相邻：同纵深（行）列差 1，或同列（列）纵深差 1。**对角不算**。
+
+    战报 9 次连携全部给「同纵深、相邻列」的 7580；只有对角候选（7573 在 (2,2)）的 5 次一次都没给
+    （docs/research/2026-11-03-6249复生连携-U3U5证据.md §3.2）。格子编号与本仓库既有口径一致：
+    slot % 3 是横排、slot // 3 是纵深（plugins.py 的「身前相邻」「同纵深横排相邻」）。
+    「身前/身后」无样本，按四邻域（正交）实现。
+    """
+    if not isinstance(slot, int) or not isinstance(other, int) or slot == other:
+        return False
+    same_row = slot // 3 == other // 3 and abs(slot % 3 - other % 3) == 1
+    same_column = slot % 3 == other % 3 and abs(slot // 3 - other // 3) == 1
+    return same_row or same_column
+
+
+def _pick(api, items):
+    """按引擎随机数从候选里取 1 个（「随机1位」；候选只有 1 个时不消耗随机数）。"""
+    units = list(items)
+    if len(units) == 1:
+        return units[0]
+    index = int(api.random() * len(units))
+    return units[min(len(units) - 1, max(0, index))]
+
+
+def _skill_number(value):
+    """技能号归一成 int；布尔/空值/非数字一律 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_owner(owner):

@@ -376,7 +376,8 @@ def _assert_known_handler_bindings(engine):
     """只锁已知时机上的已知回调与 when_dead 位；无关的额外回调/时机一律不影响。"""
     bound = _known_handler_bindings(engine)
     expected = {"开战": [("on_start", False)], "通灵": [("on_psychic", True)],
-                "受击": [("on_hit", False)], "出手开始": [("on_action_start", True)]}
+                "受击": [("on_hit", False)], "出手开始": [("on_action_start", True)],
+                "出手结算后": [("on_action_settled", False)]}
     for timing, items in expected.items():
         assert timing in bound, "缺少时机 %s 的回调" % timing
         for name, when_dead in items:
@@ -533,12 +534,13 @@ def test_covered_clauses_are_verbatim_and_exclusions_stay_audited():
     assert "拥有1次[潮汐之力]，每次通灵后获得1次[潮汐之力]" not in audit
     assert "受伤减少60%" not in audit
     assert not any(clause.startswith("[潮汐之力]：") for clause in audit)
-    # 排除项与只做了一半的句子必须继续出现在审计清单里
+    # 排除项与只做了一半的句子必须继续出现在审计清单里（616/双攻 都不做数字美容）
     assert audit == ["免疫初级负面效果，受到的反弹伤害降为0",          # 反弹伤害降为0 未建模
-                     "攻击满气势的目标，不会增加目标气势",              # 空操作，未建模
-                     "[复生·Ⅲ]：解除无法回血效果，并恢复一定生命值"
-                     "（恢复数值等于效果来源精灵的100%生命值上限）",   # 6249，排除
-                     "[连携]：在己阵精灵出手后，立刻出手1次"]          # 6249，排除
+                     "攻击满气势的目标，不会增加目标气势"]              # 空操作，未建模
+    # [复生·Ⅲ]/[连携] 两条术语定义已按原文实现（2026-11-25 P2），不再进审计；
+    # 6249 的技能整句（含双攻提升20%）仍留在未建模清单里（见下面的形态子句测试）
+    assert not any(clause.startswith("[复生·Ⅲ]") for clause in audit)
+    assert not any(clause.startswith("[连携]") for clause in audit)
     # 效果在处理器里，词条仍如实记为未建模（规格 §3.4 的代价）
     assert result["entries"] == ["潮汐之力"]
     assert result["clauses"] == []
@@ -549,5 +551,195 @@ def test_covered_clauses_are_verbatim_and_exclusions_stay_audited():
         "[潮汐之力]：己阵精灵受到攻击前，若未处于变身状态，则消耗1点[潮汐之力]变身为无极神虾"
         "（下1次出手前解除）并获得80万点灵盾值",
         "受伤减少60%",
+        "[复生·Ⅲ]：解除无法回血效果，并恢复一定生命值（恢复数值等于效果来源精灵的100%生命值上限）",
+        "[连携]：在己阵精灵出手后，立刻出手1次",
     ]
     assert result["handler_unaudited"] == audit
+
+
+# ---- 6249（无极神虾）形态：普攻 106249／超杀 206249 的[复生·Ⅲ]与[连携] ----
+#
+# 逐字原文（客户端 SkillConfigSimple9999.as:1355-1358 / 1431-1434，普攻与超杀逐字相同）：
+#   出手后，令己阵随机1位死亡精灵获得[复生·Ⅲ]，令与自身相邻的随机1位处于变身状态的精灵获得
+#   双攻提升20%（持续1个大回合）与[连携]（所有效果普攻超杀合计可触发8次）
+# 直接证据：f21-e14-e15 #53/#69 的复生（恢复量 = 6249 生命上限 822044）、e13/e14 共 9 次连携；
+# 详见 docs/research/2026-11-03-6249复生连携-U3U5证据.md。
+
+FORM_CLAUSE = ("出手后，令己阵随机1位死亡精灵获得[复生·Ⅲ]，令与自身相邻的随机1位处于变身状态的精灵"
+               "获得双攻提升20%（持续1个大回合）与[连携]（所有效果普攻超杀合计可触发8次）")
+FORM_NORMAL = {"id": 106249, "multiplier": 1.0, "count": 1, "clauses": [FORM_CLAUSE]}
+FORM_ULTIMATE = {"id": 206249, "multiplier": 1.0, "count": 1, "clauses": [FORM_CLAUSE]}
+
+
+def form_battle(owner_hp=500000, ally_hp=10 ** 7, ally_slot=2, ally_element="21"):
+    """6248（0:1，slot 1）+ 队友（0:2）+ 敌人（1:3）；克制表关掉，只看本机制。"""
+    owner = landes(element="27", hp=owner_hp, slot=1)
+    ally = make_unit(0, 2, ally_slot, hp=ally_hp, element=ally_element)
+    enemy = make_unit(1, 3, 0, hp=10 ** 9, element="22")
+    engine = Engine(make_input([owner, ally, enemy], rules={"restraint": "off"},
+                               resources={"0": {}, "1": {}}), {})
+    engine.begin()
+    return engine
+
+
+def shrimp(engine, uid="0:1"):
+    """进入 6249 形态：psychic_runtime 首次通灵做的两步（换形态技能 + 切种族）。"""
+    unit = engine.units[uid]
+    unit.spec["skills"]["normal"] = dict(FORM_NORMAL)
+    unit.spec["skills"]["ultimate"] = dict(FORM_ULTIMATE)
+    engine.change_race(uid, 6249, "通灵形态", form=True)
+
+
+def owner_act(engine, kind="normal", target="1:3", uid="0:1"):
+    unit = engine.units[uid]
+    return engine.execute(unit, kind, unit.spec["skills"][kind], targets=[target],
+                          judgments=[dict(NO_CRIT)])
+
+
+def test_form_revives_dead_ally_with_the_source_max_hp():
+    """[复生·Ⅲ]：己阵随机 1 位已阵亡精灵立刻复活，恢复量 = 6249 的 100% 生命上限，并解除无法回血。
+
+    反证依据：e14 #53 复活的 7573 上限 10,765,896、#69 复活的 7580 上限 3,253,519，都远大于
+    822044（6249 的上限）⇒ 恢复量不是被复活者自己的上限。这里把队友上限设得比 6249 大，
+    用 500000 这个「来源上限」把两种口径区分开。
+    """
+    engine = form_battle(owner_hp=500000, ally_hp=10 ** 7)
+    shrimp(engine)
+    # 己阵英雄技 + 超级英雄技会把开战生命上限抬高（B4：真机 822044 = 面板 722044 + 5万 + 5万）；
+    # 术语原文是「100%生命值上限」（没有「基础」两字），所以基数取运行时 max_hp
+    engine.units["0:1"].max_hp = 600000
+    engine.add_status("0:2", Status("无法回血", "测试", max_stacks=1), "测试")
+    kill(engine, "0:2")
+    owner_act(engine)
+    ally = engine.units["0:2"]
+    assert ally.alive
+    assert ally.hp == 600000                     # 6249 的开战生命上限，不是队友自己的 10^7
+    assert engine.units["0:1"].panel["生命"] == 500000   # 面板生命不是基数（差 100000）
+    assert not engine.statuses.has("0:2", "无法回血")
+
+
+def test_form_revive_needs_a_dead_ally():
+    """没有死亡精灵时不复生（原文「令己阵随机1位死亡精灵」）。"""
+    engine = form_battle()
+    shrimp(engine)
+    owner_act(engine)
+    assert engine.units["0:2"].alive             # 本来就活着，没有被「复活」成满血
+    assert engine.units["0:2"].hp == 10 ** 7
+
+
+@pytest.mark.parametrize("status_name", ["变身", "变身契约", "龙形态"])
+def test_form_combo_targets_orthogonally_adjacent_transformed_ally(status_name):
+    """[连携]：正交相邻（同纵深列差 1）且处于变身状态的队友获得 1 次[待发连携]。
+
+    三类变身状态都算（psychic_runtime._is_transformed 同一口径）；证据里 9 次连携的接收者都是
+    龙形态（7581）的 7580。
+    """
+    engine = form_battle(ally_slot=2)            # 6249 在 slot 1（0,1）、队友在 slot 2（0,2）：同纵深相邻
+    shrimp(engine)
+    engine.add_status("0:2", Status(status_name, "测试", max_stacks=1), "测试")
+    owner_act(engine)
+    assert engine.pending_extra == [("0:2", "连携")]
+
+
+@pytest.mark.parametrize("ally_slot", [5, 8])   # 5 = 对角（1,2）；8 = 既不同列也不同横排
+def test_form_combo_ignores_diagonal_and_non_adjacent_ally(ally_slot):
+    """「相邻」= 四邻域（正交），对角不算：证据里只有对角候选的 5 次一次都没给连携。"""
+    engine = form_battle(ally_slot=ally_slot)
+    shrimp(engine)
+    engine.add_status("0:2", Status("变身", "测试", max_stacks=1), "测试")
+    owner_act(engine)
+    assert engine.pending_extra == []
+
+
+def test_form_combo_needs_a_transformed_ally():
+    """相邻但没处于变身状态：不发连携。"""
+    engine = form_battle(ally_slot=2)
+    shrimp(engine)
+    owner_act(engine)
+    assert engine.pending_extra == []
+
+
+def test_form_revive_runs_before_combo():
+    """同一条「出手结算后」里先复生、后连携：本条刚复活的队友能当上连携目标（e14 #69）。"""
+    engine = form_battle(owner_hp=500000, ally_hp=10 ** 7, ally_slot=2)
+    shrimp(engine)
+    engine.add_status("0:2", Status("龙形态", "测试", max_stacks=1), "测试")
+    kill(engine, "0:2")
+    owner_act(engine)
+    assert engine.units["0:2"].alive
+    assert engine.pending_extra == [("0:2", "连携")]
+
+
+def test_form_effects_only_in_shrimp_form():
+    """6248 本体的普攻 106248／超杀 206248 没有这句：没进形态就什么都不发（也不报未建模）。"""
+    engine = form_battle()
+    kill(engine, "0:2")
+    owner_act(engine)
+    assert not engine.units["0:2"].alive
+    assert engine.pending_extra == []
+    assert engine.counter("0:1", "6249效果触发") == 0
+    assert not any("双攻提升20%" in item["message"] for item in engine.unsupported_list)
+
+
+def test_form_effects_do_not_trigger_for_other_actor():
+    """只有 6248 自己出手才结算；队友出手不复活、不发连携。"""
+    owner = landes(element="27", slot=1)
+    ally = make_unit(0, 2, 2, hp=10 ** 7, element="21")
+    corpse = make_unit(0, 4, 4, hp=10 ** 7, element="21")
+    enemy = make_unit(1, 3, 0, hp=10 ** 9, element="22")
+    engine = Engine(make_input([owner, ally, corpse, enemy], rules={"restraint": "off"}), {})
+    engine.begin()
+    shrimp(engine)
+    engine.add_status("0:2", Status("变身", "测试", max_stacks=1), "测试")
+    kill(engine, "0:4")
+    act(engine, "0:2")
+    assert not engine.units["0:4"].alive
+    assert engine.pending_extra == []
+
+
+def test_form_trigger_counter_counts_only_fired_actions():
+    """「所有效果普攻超杀合计可触发8次」：只有真的发出效果才计 1 次。"""
+    engine = form_battle()
+    shrimp(engine)
+    kill(engine, "0:2")
+    owner_act(engine)
+    assert engine.counter("0:1", "6249效果触发") == 1
+    owner_act(engine)                            # 没有死亡队友、也没有相邻变身队友 ⇒ 不计
+    assert engine.counter("0:1", "6249效果触发") == 1
+
+
+def test_form_trigger_counter_stops_after_eight():
+    """轮满 8 次后不再复生／不再发连携（按原文，语料里从未触到上限，标未验证）。"""
+    engine = form_battle()
+    shrimp(engine)
+    engine.add_counter("0:1", "6249效果触发", 8, SOURCE)
+    kill(engine, "0:2")
+    owner_act(engine)
+    assert not engine.units["0:2"].alive
+
+
+def test_form_double_attack_up_is_reported_once():
+    """「双攻提升20%」无任何可观测证据 ⇒ 不实现，整场只报一次 unsupported（不硬凑）。"""
+    engine = form_battle()
+    shrimp(engine)
+    owner_act(engine)
+    owner_act(engine)
+    messages = [item["message"] for item in engine.unsupported_list
+                if "双攻提升20%" in item["message"]]
+    assert len(messages) == 1
+    assert messages[0].endswith("本处理器只结算[复生·Ⅲ]与[连携]）") or "复生·Ⅲ" in messages[0]
+
+
+def test_form_skill_clause_stays_unmodeled_after_assembly():
+    """6249 形态技能整句（含双攻提升20%）仍进未建模清单：半句实现不写成「已覆盖」。"""
+    unit = make_unit(0, 1, 0, race_id=6248)
+    unit["base_race_id"] = 6248
+    unit["skills"] = {"normal": {"id": 106248, "clauses": []},
+                      "ultimate": {"id": 206248, "clauses": []}}
+    unit["psychic"] = {"skill_id": 806248, "spec": {"trigger": {"kind": "threshold", "n": 10}},
+                       "form": {"race_id": 6249, "normal": dict(FORM_NORMAL),
+                                "ultimate": dict(FORM_ULTIMATE)}}
+    result = assemble_unit(unit, "", (), tuple(load_handlers()))
+    assert unit["handlers"] == ["handler:6248"]
+    assert any(clause.startswith("通灵形态普攻：") for clause in result["clauses"])
+    assert any("双攻提升20%" in clause for clause in result["clauses"])
