@@ -21,7 +21,7 @@ from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
 from .progression_plugins import progression_items
 from .power_max import fill_power_max
 from .skills import parse_skill
-from .carry import carry_kind
+from .carry import carry_inherit, carry_kind, inherited_panel
 from .sources import (_legend, _skill_desc, apply_swaps, enemy_panels, fill_max_vigour, hero_bonus,
                       panel_from_raw, team_heroes, template_panel)
 from .transform import (SELF_ELEMENT_SKILL, element_skill_attribute, self_element_attribute,
@@ -235,10 +235,21 @@ def carried_units(units):
 
 
 def attach_carry(src, owner, linked, kind):
-    """按官方类型挂携带资料，返回关联是否占初始战斗单位。"""
+    """按官方类型挂携带资料，返回关联是否占初始战斗单位。
+
+    天觉召唤额外写 `carry_inherit`（官方说明里的百分比）与缺失面板的兜底：官方原文的「自身」指
+    召唤兽自己（证据见 carry.carry_inherit），所以**模板自带面板时一律不动**；只有模板完全没有面板
+    （手工输入、旧输入、拿不到养成）时才按比例复制主人面板，避免召唤兽变成「0 血 0 防」。
+    """
     if kind == "天觉召唤":
         linked["relation"] = {"kind": "天觉契约", "owner": owner["uid"]}
         linked["slot"] = None
+        inherit = carry_inherit(src, owner.get("race_id"), linked.get("race_id"))
+        if inherit:
+            linked["carry_inherit"] = inherit
+            if linked.get("panel") is None and owner.get("panel") is not None:
+                linked["panel"] = inherited_panel(owner["panel"], inherit)
+                linked["panel_source"] = "主人面板按官方携带配置比例继承（模板缺面板时的兜底）"
         owner["summon"] = linked
         return False
     if kind == "书灵":
@@ -512,6 +523,54 @@ def _same_base_race(first, second, race_bases):
     first_base = race_bases.get(first_id, first_id)
     second_base = race_bases.get(second_id, second_id)
     return first_base == second_base
+
+
+def _record_race(record):
+    """养成记录里的 raceId（`r`）；没有或无法转换时返回 None。"""
+    if not isinstance(record, dict):
+        return None
+    value = record.get("r")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+# 战报的 fighter_id 是**实例号**，背包/对手记录也按实例号索引；两边撞号时旧实现整份照抄了
+# 另一只精灵的养成面板（2026-11-25 战报 11-25-13-22：0:2209 是 raceId 7574 逆时空·终湮灵，
+# 背包 2209 是 5895 寂灭无生·法纳斯，生命 37,240 被当成 1181 万血单位的面板）。所以按实例号
+# 取面板之前必须确认「这就是同一只精灵」，只允许下面四类官方关系，其余一律拒配。
+def _compatible_race(src, report_race, record_race, race_bases=None):
+    """战报 raceId 与养成记录 raceId 是否属于同一只精灵 → (是否兼容, 中文依据/原因)。
+
+    兼容判定只用官方数据，不猜：
+    1. 同一 raceId；
+    2. 同一本体：沿官方 `groupRaceId` 链归到同一个根（皮肤 / 灵初版 / 炫彩版）；
+    3. 官方形态组：`MultipleFormPetConfig.FORM_CONF`（`src["form_groups"]`）同组，自由切换形态；
+    4. 通灵形态：两者的通灵技与天命技都相同且通灵技非空（通灵师本体与通灵形态）。
+    记录里没有 raceId（旧数据、白板）时按「无法判定」放行，返回 `(True, None)`。
+    """
+    report, record = _race_number(report_race), _race_number(record_race)
+    if not isinstance(report, int) or not isinstance(record, int):
+        return True, None
+    if report == record:
+        return True, None
+    bases = race_bases if race_bases is not None else _report_race_bases(src)
+    if bases.get(report, report) == bases.get(record, record):
+        return True, "同一本体（groupRaceId 归并皮肤/灵初版）"
+    from .forms import form_identity
+    groups = (src or {}).get("form_groups")
+    identity = form_identity(report, groups)
+    if identity is not None and identity == form_identity(record, groups):
+        return True, "官方形态组（MultipleFormPetConfig）"
+    first, second = _dictionary_pet(src, report) or {}, _dictionary_pet(src, record) or {}
+    psychic = _psychic_skill_number(first)
+    if (psychic is not None and psychic == _psychic_skill_number(second)
+            and first.get("legendSkillNo") == second.get("legendSkillNo")):
+        return True, "同一通灵技与天命技（通灵形态）"
+    return False, "raceId %d 与 %d 不是同一只精灵" % (report, record)
 
 
 def _dictionary_pet(src, race_id):
@@ -1893,27 +1952,142 @@ def _summon_records(battle, fighters_by_team, warnings=None):
     return events
 
 
-def _identify_aliens(units, warnings):
-    """声明了伴生种类「异灵」的本体（秩序 6855、恒规秩序龙尊 7355）的异灵：同格、种族号为本体 +1 的未关联单位。
+# 官方图鉴里「异灵」记录的特征（7356 灵初秩序追击者 / 6856 正序执律·秩序追击者 / 7382 鹤隐异灵）：
+# canSeeinBook = 0（不进图鉴的从属单位）、raceId = 本体 raceId + 1、组内归属本体（7356/7382 的
+# groupRaceId 都是 7355，6856 是它自己）。神使没有这些特征（神使是玩家自己的精灵，图鉴可见）。
+ALIEN_RACE_OFFSET = 1
+
+
+def _hidden_race(src, race):
+    """官方图鉴里是否「不进图鉴的从属单位」（`canSeeinBook` 为假）；查不到记录时返回 None。"""
+    pet = _dictionary_pet(src, race)
+    if pet is None:
+        return None
+    value = pet.get("canSeeinBook")
+    if value in (None, ""):
+        return None
+    return str(value).strip() in ("0", "False", "false")
+
+
+def _declares_alien_text(src, unit):
+    """官方原文是否声明了「异灵」机制（技能子句含「异灵：」或天命含「创造异灵」）。
+
+    `unit["skills"]` 的普攻/超杀条目已经带 `alter`（`skills.parse_skill` 拆出的「异灵：」部分），
+    天命的「创造异灵」在大回合开始时由本体插件结算，这里只读原文、不据此改机制。
+    """
+    skills = unit.get("skills") or {}
+    if any(isinstance(skills.get(kind), dict) and skills[kind].get("alter")
+           for kind in ("normal", "ultimate")):
+        return True
+    try:
+        legend_id, _rate = _legend(src, _race_number(unit.get("race_id")))
+    except (KeyError, TypeError, ValueError):
+        return False
+    text = _skill_desc(src, legend_id) or ""
+    return "创造异灵" in text
+
+
+def _alien_owner_base(src, race_bases, owner):
+    """本体 raceId：优先用装配时已算好的 `base_race_id`，其次官方 groupRaceId 归并，最后退回 raceId。
+
+    `_identify_aliens` 在 `_assemble` 之前执行，此时 `base_race_id` 还没写进单位（皮肤 7381 的
+    本体 7355 只在图鉴里），旧实现因此永远查不到 `SPIRIT_COMPANIONS`，把 7382 误判成神使。
+    """
+    base = _race_number(owner.get("base_race_id"))
+    if isinstance(base, int) and base:
+        return base
+    race = _race_number(owner.get("race_id"))
+    if not isinstance(race, int):
+        return race
+    if race_bases:
+        return race_bases.get(race, race)
+    return race
+
+
+def _identify_aliens(units, warnings, src=None, race_bases=None):
+    """声明了「异灵」机制的本体的异灵：同格、种族号为本体 +1、图鉴 CanSeeinBook 为假的未关联单位。
 
     先于同格神使推断认出，否则会被当成神使。技能与插件在 _assemble 第二遍改用本体的异灵模板。
-    只认精灵插件声明了 companion 的本体；7355 由插件在本体开战（有[龙尊权能]）时创建，战报里已有的那个异灵在这里认出。
+
+    两种识别依据（任一成立即可，都不针对单只精灵）：
+    - 精灵插件声明了 `companion: 异灵`（秩序 6855、恒规秩序龙尊 7355）；
+    - 官方原文声明了「异灵」机制（技能含「异灵：」子句或天命写「创造异灵」），同时官方图鉴
+      把候选单位标成 `canSeeinBook = 0` 的从属记录——这条让没有插件的新精灵也能认出，且不会把
+      玩家自己的精灵（图鉴可见）误判成异灵。
+    候选还必须是同阵营同格、自身尚无关联、raceId 正好是本体 +1（`ALIEN_RACE_OFFSET`）。
     """
+    from .forms import form_identity
+    groups = (src or {}).get("form_groups")
     for owner in units:
-        companion = SPIRIT_COMPANIONS.get(_race_number(owner.get("base_race_id", owner.get("race_id"))))
-        if not companion or companion.get("kind") != "异灵":
+        base = _alien_owner_base(src, race_bases, owner)
+        companion = SPIRIT_COMPANIONS.get(base) or SPIRIT_COMPANIONS.get(_race_number(owner.get("race_id")))
+        declared_by_plugin = bool(companion and companion.get("kind") == "异灵")
+        declared_by_text = bool(src) and _declares_alien_text(src, owner)
+        if not (declared_by_plugin or declared_by_text):
             continue
-        skills = owner.get("skills") or {}
-        if not any(isinstance(skills.get(kind), dict) and skills[kind].get("alter") for kind in ("normal", "ultimate")):
+        owner_race = _race_number(owner.get("race_id"))
+        if not isinstance(owner_race, int):
             continue
         for u in units:
             if (u is owner or u["team"] != owner["team"] or u["slot"] != owner["slot"]
                     or u.get("relation") is not None):
                 continue
-            if _race_number(u.get("race_id")) == _race_number(owner.get("race_id")) + 1:
-                u["relation"] = {"kind": "异灵", "owner": owner["uid"]}
-                warnings.append("队 %d 单位 %s（%s）为 %s 的异灵（同格，按「异灵：」原文装配，待验证）"
-                                % (u["team"], u["fighter_id"], u.get("name"), owner["uid"]))
+            race = _race_number(u.get("race_id"))
+            if not isinstance(race, int) or race != owner_race + ALIEN_RACE_OFFSET:
+                continue
+            hidden = _hidden_race(src, race) if src else None
+            if hidden is False:
+                continue                    # 图鉴可见 = 玩家自己的精灵（神使/契约），不是异灵
+            if hidden is None and not declared_by_plugin:
+                continue                    # 没有官方图鉴证据时只认插件声明的本体
+            if hidden is None and form_identity(race, groups) is not None:
+                continue                    # 官方形态组成员不是异灵（形态切换用同一株本体）
+            u["relation"] = {"kind": "异灵", "owner": owner["uid"]}
+            if hidden is None:
+                basis = "插件声明的异灵，图鉴缺少该 raceId 记录"
+            elif declared_by_plugin:
+                basis = "插件声明的异灵 + 图鉴 canSeeinBook=0"
+            else:
+                basis = "官方原文「异灵」+ 图鉴 canSeeinBook=0"
+            warnings.append("队 %d 单位 %s（%s）为 %s 的异灵（同格、raceId %d = 本体 %d + 1，%s；待验证）"
+                            % (u["team"], u["fighter_id"], u.get("name"), owner["uid"],
+                               race, owner_race, basis))
+
+
+def _fill_summon_panels(src, units, warnings):
+    """天觉召唤单位完全没有面板时的回退：按官方携带配置的比例复制主人面板。
+
+    官方说明「唤梦之湮，召唤终湮灵出战，终湮灵拥有自身100%全属性和血量」里的**「自身」是召唤兽自己**
+    （证据见 `carry.carry_inherit`：被召唤的 7573 = 2 ×（它自己的面板 + 5 万），换成主人面板对不上；
+    11-25-13-22 的两个天觉反推 panel_hp 4,685,897 / 4,182,450，同样远离主人面板 3,700,128 / 2,913,044），
+    所以召唤兽**自己的**养成记录（背包 `cppl`、对手阵容记录、养成模板）永远优先；只有在它一份面板都
+    拿不到、而主人有面板时才走这里，并在诊断里标明这是「缺失回退、待验证」，不冒充官方继承口径。
+
+    返回 `{uid: {"owner", "stats_rate", "hp_rate", "source"}}`，写进 `sources.summon_panels`。
+    """
+    units_by_uid = {unit["uid"]: unit for unit in units}
+    out = {}
+    for unit in units:
+        relation = unit.get("relation") or {}
+        if relation.get("kind") != "天觉契约" or unit.get("panel") is not None:
+            continue
+        owner = units_by_uid.get(relation.get("owner"))
+        if owner is None or owner.get("panel") is None:
+            continue
+        inherit = carry_inherit(src, owner.get("race_id"), unit.get("race_id"))
+        if inherit is None:
+            continue
+        unit["panel"] = inherited_panel(owner["panel"], inherit)
+        unit["carry_inherit"] = inherit
+        unit["panel_source"] = "主人面板按官方携带配置比例继承（召唤兽自己没有养成记录时的回退）"
+        warnings.append("队 %d 单位 %s（%s）没有自己的养成记录，按官方携带配置「拥有自身%d%%全属性和血量」"
+                        "复制主人 %s 的面板；官方「自身」指召唤兽自己，这里只是缺失回退（待验证）"
+                        % (unit["team"], unit["uid"], unit.get("name") or "",
+                           int(round(inherit.get("stats_rate", 1.0) * 100)), owner["uid"]))
+        out[unit["uid"]] = {"owner": owner["uid"], "stats_rate": inherit.get("stats_rate"),
+                            "hp_rate": inherit.get("hp_rate"), "source": inherit.get("source"),
+                            "basis": "官方携带配置继承比例（召唤兽缺面板时的回退，待验证）"}
+    return out
 
 
 def _clone_flag(unit, key):
@@ -2449,12 +2623,14 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         else:
             opponent_unmatched.append(normalized_fid)
     units, progressions, linked_units = [], {}, []
+    # 按实例号取面板被 raceId 校验拒掉的单位（机型可读诊断，随输入写进 sources.panel_rejects）
+    panel_rejects = []
     book = skill_book_from_report(src, battle, {uid_of(f["team_id"], f["fighter_id"]): f.get("race_id")
                                                 for f in battle.get("fighters") or []})
     for f in battle.get("fighters") or []:
         team, fid = f["team_id"], f["fighter_id"]
         raw = f.get("raw") or {}
-        record, panel = None, None
+        record, panel, panel_reject = None, None, None
         uid = uid_of(team, fid)
         if trial:
             race = f.get("race_id")
@@ -2473,21 +2649,48 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                 trial_units[uid] = template_key(race, src.get("dictionary") or {})
                 warnings.append("试用单位 %s（%s）没有养成模板 5" % (fid, f.get("name") or ""))
         elif team == 0 and fid in raws:
-            record = apply_swaps(raws[fid], swaps)
-            p, w = panel_from_raw(src, record)
-            warnings += ["我方 %s：%s" % (fid, x) for x in w]
-            panel = _panel_keys(p)
+            candidate = apply_swaps(raws[fid], swaps)
+            accepted, reason = _compatible_race(src, f.get("race_id"), _record_race(candidate), race_bases)
+            if accepted:
+                record = candidate
+                p, w = panel_from_raw(src, record)
+                warnings += ["我方 %s：%s" % (fid, x) for x in w]
+                panel = _panel_keys(p)
+            else:
+                panel_reject = {"uid": uid, "team": team, "fighter_id": fid, "source": "背包",
+                                "report_race": _race_number(f.get("race_id")),
+                                "record_race": _record_race(candidate), "reason": reason}
         elif team == 1 and fid in enemies:
-            panel = _panel_keys(enemies[fid]["panel"])
+            enemy_info = enemies[fid]
+            accepted, reason = _compatible_race(src, f.get("race_id"), enemy_info.get("race_id"), race_bases)
+            if accepted:
+                panel = _panel_keys(enemy_info["panel"])
+            else:
+                panel_reject = {"uid": uid, "team": team, "fighter_id": fid, "source": "布阵模板",
+                                "report_race": _race_number(f.get("race_id")),
+                                "record_race": _race_number(enemy_info.get("race_id")), "reason": reason}
         elif team == 1:
             opponent_record = _opponent_record(opponent_records, fid)
             if opponent_record is not None:
-                record = opponent_record
-                p, w = panel_from_raw(src, record)
-                warnings += ["敌方 %s：%s" % (fid, x) for x in w]
-                panel = _panel_keys(p)
-            elif str(fid) in overrides:
+                accepted, reason = _compatible_race(src, f.get("race_id"), _record_race(opponent_record),
+                                                    race_bases)
+                if accepted:
+                    record = opponent_record
+                    p, w = panel_from_raw(src, record)
+                    warnings += ["敌方 %s：%s" % (fid, x) for x in w]
+                    panel = _panel_keys(p)
+                else:
+                    panel_reject = {"uid": uid, "team": team, "fighter_id": fid, "source": "对手阵容记录",
+                                    "report_race": _race_number(f.get("race_id")),
+                                    "record_race": _record_race(opponent_record), "reason": reason}
+            if panel is None and str(fid) in overrides:
                 panel = dict(overrides[str(fid)])
+        if panel_reject is not None:
+            panel_rejects.append(panel_reject)
+            warnings.append("队 %d 单位 %s（%s）的战报 raceId %s 与%s的实例记录 raceId %s 不是同一只精灵，"
+                            "不采用它的面板（%s）；继续按关系或模板回退"
+                            % (team, uid, f.get("name") or "", panel_reject["report_race"],
+                               panel_reject["source"], panel_reject["record_race"], panel_reject["reason"]))
         contract_candidate = None
         if panel is None and team in contract_candidates:
             candidates = [candidate for candidate in contract_candidates[team] if not candidate["used"]]
@@ -2632,7 +2835,7 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                                   for item in linked_units)
             if relation_owner == owner["uid"] or linked_evidence or _clone_flag(linked, "ibs") is True:
                 linked["relation"] = {"kind": "天觉契约", "owner": owner["uid"]}
-    _identify_aliens(units, warnings)
+    _identify_aliens(units, warnings, src, race_bases)
     _identify_clones(units, warnings, linked_units)
     _infer_relations(units, warnings, src)     # 克隆体的面板取本体，须先于下面的「没有面板」告警
     if decoded_formation is not None:
@@ -2662,6 +2865,8 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
         warnings.append("队 %d 单位 %s（%s）为 %s 的异灵，复制本体面板（生命已核对，攻防待验证）"
                         % (unit["team"], unit["fighter_id"], unit.get("name"), owner["uid"]))
         linked_units.append({"uid": unit["uid"], "kind": "异灵", "record_id": None, "owner": owner["uid"]})
+    # 天觉召唤缺面板的回退（试用模式不参与：试用按战报开战生命反解自己的养成模板，见 detect_trial_templates）
+    summon_panels = {} if trial else _fill_summon_panels(src, units, warnings)
     # 试用养成模板逐只识别（E 系列 A，2026-10-21）：必须在关系识别（克隆/异灵/天觉）之后、装配插件之前，
     # 因为模板换了面板与养成编码（星神/元魂/星轮插件）都要跟着换。
     trial_template_sources = None
@@ -2729,6 +2934,12 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
                                 "气势最高者为主体，其余为神使（待验证）", "unmodeled": unmodeled}}
     if hero_sources:
         result["sources"]["hero_skill"] = hero_sources
+    if panel_rejects:
+        # 按实例号取面板被 raceId 校验拒掉的单位：uid、战报 raceId、记录 raceId、来源与原因
+        result["sources"]["panel_rejects"] = panel_rejects
+    if summon_panels:
+        # 天觉召唤走到「主人面板回退」的单位（官方「自身」=召唤兽自己，这里只是缺面板时的兜底）
+        result["sources"]["summon_panels"] = summon_panels
     if formation_result is not None:
         result["sources"]["formation_code"] = formation_result["formation_code"]
     # 幻元技观察诊断：单位持有幻元技、战报属性 ≠ 图鉴属性、且战报属性在可选列表里时逐条记录

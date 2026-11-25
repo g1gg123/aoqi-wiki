@@ -3,6 +3,7 @@ import copy
 import math
 import re
 
+from .carry import inherited_panel
 from .companion import summon_spec
 from .status import Status
 
@@ -164,6 +165,28 @@ def after_opening(engine):
             engine.raise_max_hp(unit.uid, anti, "防暴率生命加成")
 
 
+def _ensure_summon_panel(engine, owner, template):
+    """天觉模板完全没有面板时，按官方携带配置的比例复制主人面板（缺失回退，不冒充官方口径）。
+
+    官方说明「唤梦之湮，召唤终湮灵出战，终湮灵拥有自身100%全属性和血量」里的**「自身」是召唤兽自己**
+    （2026-10-09 规格第二节第 6 条三条实测：被召唤的 7573 = 2 ×（它自己的模板面板 + 5 万），
+    换成主人 7580 的面板就对不上），所以模板自带面板（真实 PVP 阵容、试用模板、战报反解）时一律不动；
+    只有手工/旧输入压根没给面板时才兜底，否则召唤兽会以「0 血 0 防」参战。
+    """
+    if isinstance(template.get("panel"), dict) and template["panel"]:
+        return False
+    panel = getattr(owner, "panel", None)
+    if not isinstance(panel, dict) or not panel:
+        return False
+    inherit = template.get("carry_inherit") or {"stats_rate": 1.0, "hp_rate": 1.0,
+                                                "source": "CarryConfigXML"}
+    template["panel"] = inherited_panel(panel, inherit)
+    template["panel_source"] = "主人面板按官方携带配置比例继承（模板完全没有面板时的回退，待验证）"
+    engine.warnings.append("单位 %s 的天觉模板没有面板，按官方携带配置复制主人 %s 的面板（缺失回退，待验证）"
+                           % (template.get("uid"), owner.uid))
+    return True
+
+
 def create_summon(engine, owner, hero_hp=None):
     """最大空位创建完整独立模板；已有战报单位保留，只有新单位执行自己的开战钩子。"""
     existing = next((u for u in engine.units.values() if (u.spec.get("relation") or {}).get("kind") == "天觉契约"
@@ -184,6 +207,7 @@ def create_summon(engine, owner, hero_hp=None):
         return None
     uid = template["uid"] if template["uid"] not in engine.units else owner.uid + "#天觉契约"
     template = summon_spec(owner.spec, uid, free[-1])
+    _ensure_summon_panel(engine, owner, template)
     unit = engine._new_unit(template)
     engine.initialize_entry(unit)
     amount = _hero_hp(engine, owner.team) if hero_hp is None else hero_hp

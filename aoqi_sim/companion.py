@@ -60,6 +60,16 @@ def companion_spec(owner_spec, kind, uid, slot, source_spec=None, virtual_contra
                      "panel": copy.deepcopy(owner_spec.get("panel")), "relation": relation,
                      "initial": None, "handlers": []})
     if kind == "异灵":
+        # 异灵 raceId = **本体 raceId + 1**（皮肤按皮肤算）。官方图鉴：7355→7356（灵初秩序追击者）、
+        # 6855→6856（正序执律·秩序追击者）、7355 的皮肤 7381→7382（鹤隐异灵，skills = 7381 的 +1）。
+        # 装配侧的 `assemble._alien_companion` 按 base_race + 1 算，7381 会拿到 7356（基础版异灵），
+        # 与战报里的真实单位（7382）不是一个 raceId；伴生创建这一层按本体 raceId 纠正，
+        # 保证「战报已有异灵」与「引擎自建异灵」是同一个身份（B3 去重与对号都依赖它）。
+        owner_race = owner_spec.get("race_id")
+        if isinstance(owner_race, int) and not isinstance(owner_race, bool) and owner_race > 0:
+            template["race_id"] = owner_race + 1
+        template["base_race_id"] = owner_spec.get("base_race_id") or template.get("base_race_id")
+        template["panel_source"] = "异灵复制本体面板（生命与本体相同，trial-34-zx6855）"
         # 继承本体的养成插件与天命词条（精灵试用 trial-35）
         template["plugins"] = list(template.get("plugins") or []) + companion_inherited_plugins(
             owner_spec.get("plugins"), template.get("plugins"))

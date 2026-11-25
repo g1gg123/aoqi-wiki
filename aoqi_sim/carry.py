@@ -19,6 +19,8 @@
 2. 「这就是同一只精灵」的**去重与皮肤归组**按本体（沿 `groupRaceId` 链到根）判定。
 第 1 步不能用本体归并替代（那会让配置里没写的皮肤也通过），第 2 步才是拿来去重的。
 """
+import copy
+import math
 import re
 
 from aoqi_client.formation_code import base_race_of
@@ -87,6 +89,69 @@ def build_carry(carry_rows, dictionary):
                     "carrier_bases": sorted({base_race_of(records, x) for x in carriers}),
                     "carried_bases": sorted({base_race_of(records, x) for x in carried}),
                     "desc": row.get("sdes") or "", "gimmick": row.get("gimmick") or ""})
+    return out
+
+
+# 天觉召唤说明里的「属性继承」原文（CarryConfigXML.sdes，全部 type=8 行都是这一句的变体）：
+#   「唤梦之湮，召唤终湮灵出战，终湮灵拥有自身100%全属性和血量」
+# **「自身」指召唤兽自己**，不是主人。开战值链可以逐位复算（2026-11-25 复核，全部命中）：
+#   终湮神 3,708,082 = 面板 3,658,082 + 5 万；
+#   被召唤的 7573 8,029,272 = 2 ×（**7573 自己的**模板 5 面板 3,964,636 + 5 万）；
+#   模板 3 的 7573（防暴率 2.18 ≥ 200% 触发 initial.py 的「生命与生命上限提升 25%」）
+#     10,640,896 = 2 ×（floor(4,216,359 × 1.25) + 5 万），多一份英雄技 5 万时 10,765,896 = 2 ×（(4,216,359 + 5 万) × 1.25 + 5 万）；
+#   换成主人 7580 的面板只有 7,416,164，与任何一场都对不上。
+# 11-25-13-22 的两个天觉反推 panel_hp = 4,685,897 / 4,182,450（自己模板 3 是 4,216,359），
+# 也远离主人面板（3,700,128 / 2,913,044）。所以比例只用来缩放**召唤兽自己的面板**（100% 即原样），
+# 主人面板仅在召唤兽完全没有面板时兜底，并标明这是缺失回退。
+_INHERIT_FULL = re.compile(r"拥有自身\s*(\d+(?:\.\d+)?)\s*%\s*全属性(?:和|与)\s*血量")
+_INHERIT_STATS = re.compile(r"拥有自身\s*(\d+(?:\.\d+)?)\s*%\s*全属性")
+_INHERIT_HP = re.compile(r"拥有自身\s*(\d+(?:\.\d+)?)\s*%\s*血量")
+
+
+def carry_inherit(src, owner_race, carried_race):
+    """官方携带配置（CarryConfigXML）里召唤兽的属性继承比例；无法确认时返回 None。
+
+    结构：`{"stats_rate": 1.0, "hp_rate": 1.0, "desc": 官方原文, "source": "CarryConfigXML"}`。
+    只解析 type=8（天觉召唤）行；没有这一句时返回 None（不猜比例）。
+    """
+    try:
+        carried = int(carried_race)
+    except (TypeError, ValueError):
+        return None
+    for row in carry_rows_for(src, owner_race) or []:
+        if row["type"] != "天觉召唤" or carried not in row["carried"]:
+            continue
+        text = row.get("desc") or ""
+        full = _INHERIT_FULL.search(text)
+        stats = _INHERIT_STATS.search(text)
+        hp = _INHERIT_HP.search(text)
+        if not (full or stats or hp):
+            return {"stats_rate": 1.0, "hp_rate": 1.0, "desc": text,
+                    "source": "CarryConfigXML", "parsed": False}
+        # 「全属性和血量」一句写全时两项同值；只写其中一项时另一项按 100%（原文即 100%）
+        stats_rate = float((full or stats).group(1)) / 100.0 if (full or stats) else 1.0
+        hp_rate = float((full or hp).group(1)) / 100.0 if (full or hp) else 1.0
+        return {"stats_rate": stats_rate, "hp_rate": hp_rate, "desc": text,
+                "source": "CarryConfigXML", "parsed": True}
+    return None
+
+
+def inherited_panel(panel, inherit, copy_panel=None):
+    """按继承比例复制一份面板（深拷贝，不改入参）；比例 1.0 时逐字段原样复制。
+
+    只有数值字段参与缩放：生命按 `floor(value × hp_rate)`、其余属性按 `floor(value × stats_rate)`，
+    取整口径与引擎其它百分比加成一致（向下取整）；非数值字段（如 `source` 之类的标注）原样带走。
+    """
+    if not isinstance(panel, dict):
+        return None
+    out = copy.deepcopy(copy_panel if copy_panel is not None else panel)
+    stats_rate = float((inherit or {}).get("stats_rate", 1.0))
+    hp_rate = float((inherit or {}).get("hp_rate", 1.0))
+    for key, value in list(out.items()):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            continue
+        rate = hp_rate if key == "生命" else stats_rate
+        out[key] = value if rate == 1.0 else int(math.floor(value * rate))
     return out
 
 

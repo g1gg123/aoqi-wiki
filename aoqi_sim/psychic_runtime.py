@@ -259,16 +259,21 @@ def register(api, psychic):
             should_trigger = ctx["event_team"] == api.team and turn > 0 and turn % trigger["turns"] == 0
         blocked = should_trigger and api.has_status(api.owner_uid, MIAOYUAN)
         if blocked:
-            # [命运渺远]：满足条件也不触发通灵（魂照常收集）；重放只记录、不改变战报触发
+            # [命运渺远]：满足条件也不触发通灵（魂照常收集）。重放里同样必须让「预测」为否——
+            # 官方「禁止通灵」是硬门，不是只给模拟看的参数：11-25-13-22 的 0:2138 在记录 31
+            # 拿到[命运渺远]（战报显示串 buffId 30183「专用-神运命运神-禁止通灵」）后，接下来 6 个
+            # 己阵完整回合魂都够 14 点却一次没通灵；引擎此前照样发「通灵预测」，这条场次因此
+            # 多出 9 条假预测（记录 34/37/39/40/41/44/51/52 等）。
             engine._emit({"type": "通灵控制", "unit": api.owner_uid, "name": MIAOYUAN,
                           "blocked": True, "external": engine.psychic_external, "source": source})
-            if engine.psychic_external:
-                blocked = False
         if not engine.psychic_external:
             if should_trigger and not blocked:
                 engine.trigger_psychic(api.team, api.owner_uid, source)
             return
-        if should_trigger:
+        forced = (getattr(engine, "pending_forced_psychics", None) or {}).pop(api.team, None)
+        if forced is not None and not blocked:
+            engine._emit({"type": "通灵预测", "team": api.team, "unit": forced, "forced": True})
+        if should_trigger and not blocked:
             engine._emit({"type": "通灵预测", "team": api.team, "unit": api.owner_uid})
         # 重放：预测之后立刻应用战报通灵。管理器绑定在专属处理器前面，通灵回合因此排在同一回合末其他额外回合
         # （如雷的诏令）之前，与正常模拟时的顺序一致（研究：诏令排在同一时刻的通灵之后；104320 记录 76–82）
@@ -305,6 +310,18 @@ def register(api, psychic):
         if engine.psychic_external:
             engine._emit({"type": "通灵控制", "unit": api.owner_uid, "name": ZOULIN,
                           "external": True, "source": source})
+            # [命运骤临]的「立刻通灵」是**不走阈值**的触发：只要拿到这个状态就消耗当前全部魂
+            # （可以远低于阈值）。重放里战报的这类强制通灵没有别的预测来源，只能由引擎的同一
+            # 机制给出预测，否则对账永远记成「战报触发、引擎没预测」。
+            # 证据 11-25-13-22：1:2255 三次通灵（记录 33/36/43）分别消耗 10/5/15 点，
+            # 而阈值是 14 ⇒ 三次都不是满条触发；同场 6600 的[诛命之力]在记录 31/34/52 达到
+            # 3 点并发放[命运骤临]（引擎日志「插件 词条:诛命之力」），与三次触发一一对应。
+            # 预测**记在己方下一个完整回合末**：`psychic_trigger` 的对账窗口就是回合末那一次
+            # `end_turn`（`replay.end_turn_with_psychic_check` 只看这段日志），而战报的强制通灵
+            # 也在下一次回合末才被应用，这样两边落在同一个窗口里。
+            pending = getattr(engine, "pending_forced_psychics", None)
+            if pending is not None:
+                pending[api.team] = api.owner_uid
             return
         engine.trigger_psychic(api.team, api.owner_uid, source)
 
@@ -347,6 +364,12 @@ def register(api, psychic):
             for kind in ("normal", "ultimate"):
                 if form.get(kind):
                     api.set_skill(uid, kind, form[kind], source)
+            # 通灵形态同时切换身份：官方「化身为通灵形态」，战报在触发记录里给出 transform
+            # （raceId = 形态号，属性**不变**——11-25-13-22 的 0:2138 7335→7336 ca=[27]、
+            # 1:2255 7560→7561 ca=[22]，与本体属性相同）。形态永久，不还原。
+            form_race = form.get("race_id")
+            if form_race:
+                api._engine.change_race(uid, form_race, "通灵形态", form=True, emit_unchanged=True)
         api.grant_extra_turn(api.team, uid, "完整回合后", source, opener="通灵立即出手")
 
     api.on("开战", on_start)

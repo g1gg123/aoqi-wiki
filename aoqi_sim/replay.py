@@ -28,6 +28,7 @@ CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn
           # checked/matched 恒为 0，事件单独记在 replay 结果的 observation_sync 里。
           ("observation_sync", "观察同步（不计入一致率）"))
 MAX_DIFFS = 500                                  # 每个检查模块最多保存的差异条数（查看器要能列出全部）
+# 变身状态名（引擎的 [变身]）；身份观察的对账不再只看这个状态，见 _reconcile_identity_observations
 MORPH_STATUS = "变身"
 # 变化记录里会改身份／技能／属性的类型：t=1（transform）与 t=6（transform_attr）。
 # t=3/5 只让已有单位登场，不改身份（2026-10-10 客户端调研 2.3 / 2.10）。
@@ -289,11 +290,17 @@ def _dimensions(rec):
 def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
     """把 t=1/t=6 的观察元数据同步到重放侧，并记录与引擎变身／形态事件的对照。
 
-    这里**只做观察同步**：先看引擎自己有没有产生变身事件，再按 `o` 时机（1=技能前、2=技能后）
-    记下协议观察，绝不因为战报说「变身了」就去调 `begin_morph`／`end_morph`，
-    也不改写单位的面板、技能子句与持续时间（规格 C2）。因此：
-    - 没有对应预测能力的项目记为「未验证」，单独进 observation ledger，不进任何一致率；
-    - 同一个 (单位, 变化, 时机) 只记一次，重复记录幂等。
+    重放侧分两层（2026-11-25 B7）：
+
+    - **安全状态同步**：引擎此刻的 `race`/属性与观察不一致时，按战报把身份补上
+      （`Engine.sync_identity`，日志带 `synced=True`），让后续的属性克制与伤害用变身后的身份；
+      这只补状态，**不**调 `begin_morph`／`end_morph`，也不改技能子句与持续时间（规格 C2）。
+    - **引擎已执行判定**：整场结束后 `_reconcile_identity_observations` 按「单位 + 目标身份 +
+      记录窗口」把观察和引擎自己写的 `变身`／`属性变化` 事件配对，配上才标 `engine_morph=True`。
+      因此「引擎已建模的变身」与「重放观察同步」始终分开，不虚报。
+
+    没有预测能力的项目记为「未验证」，单独进 observation ledger，不进任何一致率；
+    同一个 (单位, 变化, 时机) 只记一次，重复记录幂等。
     """
     for change in _identity_changes(rec):
         normalized = change["normalized"]
@@ -349,8 +356,29 @@ def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
             ledger["counts"][change["kind"]] = ledger["counts"].get(change["kind"], 0) + 1
             continue
         unit = eng.units.get(uid)
-        engine_morph = bool(unit is not None and eng.statuses.has(uid, MORPH_STATUS))
         timing = normalized.get("timing")
+        observed_race, observed_element = _identity_observed(change)
+        # 安全状态同步：延到**本条记录处理完**再补（`_flush_identity_sync`）。先让引擎自己的机制
+        # （通灵形态、[变身契约]、龙形态、克制变色）在同一条记录里把身份改掉，再按战报纠正差异——
+        # 这样「引擎已建模的变身」不会被同步提前占掉，`engine_morph` 才有机会为真。
+        synced = False
+        sync_detail = None
+        pending = None
+        if unit is not None and timing is not None:
+            if observed_element is not None and change["type"] == 6:
+                # 属性是**技能期间**的身份（战报 `o=1` 的 ca 就是这一手的属性）：立刻同步，
+                # 后续的属性克制与伤害才用对的值。
+                synced = eng.sync_identity(uid, element=observed_element)
+                if synced and getattr(eng, "identity_syncs", None):
+                    detail = eng.identity_syncs[-1]
+                    sync_detail = {"before": detail["before"], "after": detail["after"]}
+                    diagnostics.append("第 %s 条记录：%s 的属性观察与引擎不一致，已按战报安全同步（%s → %s）"
+                                       % (rec.get("index"), uid, detail["before"].get("element"),
+                                          detail["after"].get("element")))
+            if observed_race is not None or (observed_element is not None and change["type"] == 1):
+                # 种族（变身）延到本条记录处理完之后：先让引擎自己的通灵形态/契约/龙形态写事件。
+                pending = {"race_id": observed_race, "element": observed_element
+                           if change["type"] == 1 else None}
         entry = {"record": rec.get("index"), "path": change.get("path"), "unit": uid,
                  "type": change["type"], "kind": change["kind"],
                  "role": role, "role_field": subject.get("role_field"),
@@ -358,7 +386,11 @@ def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
                  "subject": dict(entry_subject),
                  "timing": timing, "timing_name": normalized.get("timing_name"),
                  "timing_confirmed": timing is not None,
-                 "engine_morph": engine_morph,
+                 # engine_morph 由整场结束后的 _reconcile_identity_observations 判定：
+                 # 引擎自己写过同单位、同目标身份、同记录窗口的变身／属性变化事件才为 True。
+                 "engine_morph": None,
+                 "observed_race_id": observed_race, "observed_element": observed_element,
+                 "synced": synced, "sync_detail": sync_detail,
                  "race_id": normalized.get("race_id"),
                  "face_id": normalized.get("face_id"),
                  "normal_skill_id": normalized.get("normal_skill_id"),
@@ -366,7 +398,7 @@ def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
                  "race_type_ids": normalized.get("race_type_ids"),
                  # 协议给了 cr/cf/cn/cu/ca，但引擎的变身机制不是由它驱动的：没有预测能力
                  "prediction_supported": False,
-                 "note": "观察同步：协议记录的变身／属性变化；不由它触发引擎变身钩子，不计入一致率"}
+                 "note": "观察同步：协议记录的变身／属性变化；身份不一致时按战报安全同步，不计入一致率"}
         if subject_note:
             entry["subject_note"] = subject_note
             diagnostics.append("%s：%s 变化记录 %s 的%s（path %s）"
@@ -390,12 +422,153 @@ def _apply_identity_observation(eng, rec, ledger, diagnostics, where, phase=1):
             if "ca" in change["raw"]:
                 state["race_type_ids"] = list(normalized.get("race_type_ids") or [])
         entry["after"] = dict(state)
+        if pending is not None:
+            entry["sync_pending"] = pending
+            ledger.setdefault("pending_sync", []).append(entry)
         ledger["events"].append(entry)
         ledger["counts"][change["kind"]] = ledger["counts"].get(change["kind"], 0) + 1
-        if engine_morph:
-            ledger["engine_morph_matched"].append(entry)
-        elif change["type"] == 1 and normalized.get("race_id") is not None:
-            ledger["unpredicted"].append(entry)
+
+
+
+def _identity_observed(change):
+    """一条身份变化观察 → (目标种族, 目标属性)。属性取 `race_type_ids` 唯一一项时；其余为 None。"""
+    normalized = change.get("normalized") or {}
+    race_id = normalized.get("race_id") if change.get("type") == 1 else None
+    elements = normalized.get("race_type_ids")
+    # 战报的 `ca`（race_type_ids）是整数，引擎的 `unit.element` 与克制表都用字符串（"27"），
+    # 必须归一，否则克制表查不到该行，倍率会静默变成 1.0（把属性克制整体抹掉）。
+    element = str(elements[0]) if isinstance(elements, list) and len(elements) == 1 else None
+    return race_id, element
+
+
+def _identity_change_index(eng):
+    """引擎日志 → {unit: {"race": [(record, race_id, event)], "element": [(record, element, event)]}}。
+
+    只收**引擎自己执行**的身份变化：
+    - `变身` 事件：`race_id` 直接给出的（龙形态、通灵形态、契约变身）或 `source_unit` 来源单位的当前种族；
+    - `效果`/`属性变化` 事件。
+    重放侧的安全同步（`Engine.sync_identity`）不写日志、只记 `identity_syncs`，因此不会混进来。
+    """
+    index = {}
+    for event in eng.log:
+        if event.get("synced"):
+            continue
+        kind, value = None, None
+        if event.get("type") == "变身":
+            kind, value = "race", event.get("race_id")
+            if value is None:
+                source = eng.units.get(event.get("source_unit"))
+                value = source.spec.get("race_id") if source is not None else None
+        elif event.get("type") == "效果" and event.get("effect") == "属性变化":
+            kind, value = "element", event.get("to")
+        if kind is None or value is None:
+            continue
+        slot = index.setdefault(event.get("unit"), {"race": [], "element": []})
+        slot[kind].append((event.get("record"), value, event))
+    return index
+
+
+def _flush_identity_sync(eng, ledger, diagnostics=None):
+    """把一条记录里攒下的身份安全同步落下去（记录处理完之后调用）。
+
+    先让引擎自己的变身/属性变化机制跑完，再按战报观察补差异：引擎已经改对的条目 `synced` 为假
+    （`engine_morph` 有机会为真），只有引擎没跟上的才真正同步、并标 `synced=True`。
+    """
+    pending = ledger.get("pending_sync") or []
+    if not pending:
+        return
+    for entry in pending:
+        want = entry.get("sync_pending") or {}
+        uid = entry.get("unit")
+        if uid not in eng.units:
+            entry["synced"] = False
+            continue
+        entry["synced"] = eng.sync_identity(uid, race_id=want.get("race_id"),
+                                            element=want.get("element"))
+        if entry["synced"]:
+            detail = eng.identity_syncs[-1] if getattr(eng, "identity_syncs", None) else None
+            if detail is not None:
+                entry["sync_detail"] = {"before": detail["before"], "after": detail["after"]}
+            if diagnostics is not None:
+                diagnostics.append("第 %s 条记录：%s 的%s观察与引擎身份不一致，已按战报安全同步（%s → %s）"
+                                   % (entry.get("record"), uid, entry.get("kind"),
+                                      entry.get("sync_detail", {}).get("before"),
+                                      entry.get("sync_detail", {}).get("after")))
+    ledger["pending_sync"] = []
+
+
+IDENTITY_MATCH_WINDOW = 2
+# 种族（t=1）的配对窗口放宽：龙形态在「第 2、3 个大回合开始」的**代表事件**触发，
+# 而引擎的重放在该大回合第一条**技能**记录才 begin_round（11-25-13-22：观察记录 46/47、
+# 引擎事件记录 51，差 5 条）。属性变化仍用 2 条。
+IDENTITY_RACE_WINDOW = 6
+
+
+def _identity_event_key(event):
+    """引擎事件的去重键：优先 `seq`（日志自增号），没有时退回对象 id。"""
+    seq = event.get("seq") if isinstance(event, dict) else None
+    return seq if seq is not None else id(event)
+
+
+def _reconcile_identity_observations(eng, ledger, diagnostics, window=IDENTITY_MATCH_WINDOW):
+    """整场结束后把身份变化观察与引擎自己的变身／属性变化事件配对（B7）。
+
+    配对口径：同一单位 + 目标身份（种族 / 属性）相同 + 记录号相差不超过 `window`；取最近的一条。
+    `window=2` 覆盖两类已知的时点差：
+    - 龙形态在「第 2、3 个大回合开始」触发，引擎的重放在该大回合第一条**技能**记录才 `begin_round`，
+      而战报的 transform 是回合开始代表事件（11-25-13-22 记录 46/47 vs 引擎记录 51）；
+    - 契约变身是「出手后」获得状态、下一条记录出手时才切身份（记录 16 观察 vs 记录 17 引擎事件）。
+
+    配上的标 `engine_morph=True`（引擎**真的执行了**同一变身），配不上的保持 False 并保留
+    `synced`（按战报安全同步了身份，但没有对应机制）。这不改变一致率——观察同步永远不计分。
+    """
+    index = _identity_change_index(eng)
+    matched, unpredicted = [], []
+    # 同一条引擎事件（`seq`）最多配对给一条观察：战报里 `t=1` 与 `t=6`、或相邻记录的身份变化可能
+    # 指向引擎的同一次变身，重复配对会把「已建模」的条数虚增。
+    used_seqs = set()
+    for entry in ledger["events"]:
+        kind = "race" if entry.get("type") == 1 else "element"
+        expected = entry.get("observed_race_id") if kind == "race" else entry.get("observed_element")
+        record = entry.get("record")
+        entry["engine_morph"] = False
+        if expected is None or record is None:
+            entry["note"] = ("观察同步：这条没有可对账的身份值（只有技能/外观字段）"
+                            if expected is None else entry.get("note"))
+            continue
+        limit = IDENTITY_RACE_WINDOW if kind == "race" else window
+        candidates = [item for item in index.get(entry.get("unit"), {}).get(kind, [])
+                      if isinstance(item[0], int) and abs(item[0] - record) <= limit
+                      and item[1] == expected
+                      and _identity_event_key(item[2]) not in used_seqs]
+        if not candidates:
+            entry["engine_event"] = None
+            # 没有引擎事件时再分两种：同步补上的（引擎没跟上）与身份本来就一致的（引擎没执行机制，
+            # 但状态已经是对的）。两种都不虚报 engine_morph，只在 `state_matched` 里如实区分。
+            entry["state_matched"] = not entry.get("synced")
+            entry["note"] = ("观察同步：引擎没有对应身份变化，已按战报安全同步（engine_morph=False）"
+                             if entry.get("synced") else
+                             "观察同步：身份本来就一致、引擎未执行机制（engine_morph=False，state_matched=True）")
+            unpredicted.append(entry)
+            continue
+        candidates.sort(key=lambda item: (abs(item[0] - record), item[0]))
+        record_no, value, event = candidates[0]
+        used_seqs.add(_identity_event_key(event))
+        entry["engine_morph"] = True
+        entry["state_matched"] = True
+        entry["engine_event"] = {"seq": event.get("seq"), "record": record_no, "type": event.get("type"),
+                                 "source": event.get("source"), "race_id": event.get("race_id"),
+                                 "to": event.get("to"), "delta_records": record_no - record}
+        entry["note"] = ("观察同步：引擎已执行同一变身（%s，记录差 %+d）"
+                         % (event.get("source") or event.get("type"), record_no - record))
+        matched.append(entry)
+    ledger["engine_morph_matched"] = matched
+    ledger["unpredicted"] = unpredicted
+    if matched:
+        diagnostics.append("观察同步：身份变化 %d/%d 条与引擎变身／属性变化事件一对一配对"
+                           "（race_window=%d / element_window=%d）"
+                           % (len(matched), len(matched) + len(unpredicted),
+                              IDENTITY_RACE_WINDOW, window))
 
 
 def _observation_result(ledger):
@@ -1455,6 +1628,12 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             check.skip("终湮灵力")
         elif cost is None:
             check.skip("倍率未知")
+        elif not target.panel or target.panel.get("格挡率") is None:
+            # 格挡之力 = 格挡率 × 600（官方 LingChuSkillSulingConfig 属性说明：「进入战斗时，获得
+            # #V1# 点[格挡之力]（[格挡之力]点数=格挡率*600）」）。目标没有面板（敌方未还原、天觉召唤
+            # 未继承主人面板）时格挡率未知 ⇒ 格挡之力只能算成 0，预测必然偏低。这属于输入缺口，
+            # 与 observe_dodge 的「攻击方缺少面板」同口径排除，不记成机制差异。
+            check.skip("目标缺少格挡率面板")
         else:
             predicted = False if no_block else points >= cost   # 无视格挡或已换成免疫：预测不格挡
             check.check(predicted == expected, dict(ctx, unit=target.uid), expected, predicted,
@@ -1532,8 +1711,12 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
         """在重放实际处理回合末时，对账此前窗口的战报通灵与本次引擎预测。"""
         log_start = len(eng.log)
         eng.end_turn(side)
-        predicted = set(event.get("team") for event in eng.log[log_start:]
+        window_events = eng.log[log_start:]
+        predicted = set(event.get("team") for event in window_events
                         if event.get("type") == "通灵预测")
+        # 强制通灵（[命运骤临]「立刻通灵」）与阈值型预测同属「引擎预测本次通灵」，只作诊断明细
+        forced = set(event.get("team") for event in window_events
+                     if event.get("type") == "通灵预测" and event.get("forced"))
         reports = list(pending_psychic_reports)
         pending_psychic_reports[:] = []
         reported = set(event["team"] for event in reports)
@@ -1543,7 +1726,7 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             checks["psychic_trigger"].check(
                 (team in reported) == (team in predicted),
                 {"record": check_record, "round": eng.round, "turn": None, "unit": "阵营 %d" % team,
-                 "team": team},
+                 "team": team, "forced": team in forced},
                 team in reported, team in predicted)
 
     current_round, turns, prev_side, window = None, {}, None, None
@@ -1586,6 +1769,7 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
 
     for position, rec in enumerate(actions):
         tag_log(rec.get("index"))
+        _flush_identity_sync(eng, observation_ledger, diagnostics)
         where = "第 %s 条记录" % rec.get("index")
         if rec.get("kind") == "representer_event":
             observe_skipped_record(rec, where)
@@ -2038,6 +2222,10 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                                actions, psychic_buffers, len(eng.log),
                                diagnostics=diagnostics, applied=psychic_deductions)
     tag_log(None)                                # 收尾阶段（暂存的通灵、最后一条记录的回合末）仍记在最后一条记录上
+    # 身份变化观察的「引擎已执行」判定放在整场结束后：引擎的变身事件是它自己写的，
+    # 只有全量日志都在、记录号也打完标签，才能按「单位 + 目标身份 + 记录窗口」可靠配对（B7）。
+    _flush_identity_sync(eng, observation_ledger, diagnostics)
+    _reconcile_identity_observations(eng, observation_ledger, diagnostics)
     # 先手方观察（A3）：sp 明细 + 每个大回合的对照，只作观察字段（不是 check，不改一致率）
     compared = [item for item in first_side_rounds if item["consistent"] is not None]
     first_side_observations = dict(sp_observation,

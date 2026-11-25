@@ -205,6 +205,14 @@ class Engine(object):
         self.rules = merge_rules(scene["rules"])
         self.judge = judge or Judge(scene["seed"])
         self.max_events = max_events
+        # 惰性缓存：按阵营的「开战固定生命加成」之和（见 opening_hp_bonus）与逐单位反推出的基础生命值上限
+        self._opening_hp_bonus = None
+        self._derived_base_hp = {}
+        self._transform_origin_race = {}          # [变身契约] 变身前的种族（出手结束还原用）
+        # 重放：[命运骤临]「立刻通灵」的待发预测（阵营 → 通灵师 uid），到己方下个完整回合末发「通灵预测」
+        self.pending_forced_psychics = {}
+        # 重放的安全身份同步明细（不写 log，见 sync_identity）
+        self.identity_syncs = []
         self.units = {}
         for spec in self.input["units"]:
             self._new_unit(spec)
@@ -1858,6 +1866,17 @@ class Engine(object):
                 and transform_contract.element != u.element:
             restore_element = u.element
             self.change_element(u.uid, transform_contract.element, TRANSFORM_STATUS)
+        # [变身契约] 的种族同样只看本次出手：战报在 207629「出手后变身为契约精灵」的同一/下一条
+        # 记录给出 transform（1:2200 7629→6877，属性 ca=[27] 不变；出手结束变回 7629，
+        # 11-25-13-22 记录 16/17、29/32、53）。
+        restore_race = None
+        if transform_contract is not None:
+            contract_race = transform_contract.spec.get("race_id")
+            if contract_race is not None:
+                restore_race = self._transform_origin_race.get(u.uid, u.spec.get("race_id"))
+                # 身份可能已被重放侧的「安全同步」提前补上：引擎这一步仍要留事件（emit_unchanged），
+                # 否则重放无法把战报的 transform 观察配到「引擎已执行」的变身。
+                self.change_race(u.uid, contract_race, TRANSFORM_STATUS, form=True, emit_unchanged=True)
         morph = self.statuses.get(u.uid, MORPH_STATUS)
         morph_revert = morph is not None and morph.params.get("revert") == "出手"
         hit_targets = set()
@@ -1896,6 +1915,9 @@ class Engine(object):
                         # [变身契约] 的属性只在这次出手期间生效；本次出手若另有[元素变化]改写，
                         # 上一步已按它恢复，这里再兜底保证不会把变身属性带到后续出手。
                         self.change_element(u.uid, restore_element, TRANSFORM_STATUS + "结束")
+                    if restore_race is not None:
+                        self.change_race(u.uid, restore_race, TRANSFORM_STATUS + "结束", form=True)
+                        self._transform_origin_race.pop(u.uid, None)
                     if transformed:
                         self.remove_status(u.uid, TRANSFORM_STATUS, TRANSFORM_STATUS)
                     if morph_revert and self.statuses.get(u.uid, MORPH_STATUS) is morph:
@@ -3627,10 +3649,65 @@ class Engine(object):
         """
         return self.known_base_hp(uid) or self.units[uid].max_hp
 
+    def opening_hp_bonus(self, team):
+        """**某一方阵营**的「开战固定生命加成」定值之和，不属于基础生命值上限。
+
+        官方英雄技（307605「王血不朽」/ 307616「碧穹王誓」）原文：「属性效果：**己阵**精灵获得超物攻、
+        超魔攻、超物防、超魔防、**生命值提升50000点**，伤害提升25%，受伤降低20%」（官方技能表
+        src["skills"]；另见 docs/research/2026-11-04-英雄技生命加成-白板核对修复.md）。所以这里只算
+        **这一方自己的**英雄技，绝不能把敌阵英雄技加进来。
+
+        超级英雄技（7580/7588 的 `almighty["hero"]`）原文同样写「**基础效果：己阵精灵增加生命50000点**」，
+        与英雄技是两个独立来源、各算一次；运行时由 `carry_runtime.after_opening` 把这笔定值加进生命上限
+        （`_hero_hp(engine, team)`，见 carry_runtime.py 与 sources.py 的 `hero_hp + super_hp` 口径）。
+        因此某个单位的基础生命值上限 = 战报开战上限 − 己阵英雄技定值 − 己阵超级英雄技定值。
+
+        真机证据（11-25-13-22，PVP）：两队各有「英雄技 307605/307616（各 50,000）+ 7588 超级英雄技
+        （50,000）」⇒ 每队 +100,000：队 0 五个有背包面板的单位（0:2181/2138/2207/2134/2176）逐个
+        max_hp − 面板生命 = 100,000；队 1 的 1:2255 由两条独立算式印证同一基数
+        3,493,870 − 100,000 = 3,393,870：灵盾 2,206,015 = 65% × 3,393,870、1,018,161 = 30% × 3,393,870；
+        7588 龙化「恢复自身 100% 基础生命」复活 2,913,044 = 3,013,044 − 100,000。
+        交叉证据（同构成）：f21-e13 / f21-e14-e15 / new-10-13-jlsy-1 都是「英雄技 50,000 + 7580 超级英雄技
+        50,000」⇒ 双方单位都正好 +100,000；而 new-10-05-nmn-vs-sbn 两队的 14 只单位 `almighty` 全为空
+        （无 7580/7588）⇒ 真实增量只有 +50,000 —— 正好反证「两类加成各算一次、且只算己阵」。
+        本值只用于「单位没有面板时反推基础生命」，单位 base_hp 显式值与面板生命优先。
+        """
+        key = team if isinstance(team, int) and not isinstance(team, bool) else team
+        if self._opening_hp_bonus is None:
+            self._opening_hp_bonus = {}
+        if key in self._opening_hp_bonus:
+            return self._opening_hp_bonus[key]
+        hero = (self.input.get("heroes") or {}).get(str(team)) or {}
+        try:
+            total = max(0, int(hero.get("hp") or 0))
+        except (TypeError, ValueError):
+            total = 0
+        # 超级英雄技（7580/7588 的 almighty["hero"]）：与英雄技是两个独立来源，只算这一方自己的。
+        # 延迟导入避免 engine ↔ carry_runtime 的循环（carry_runtime 只在运行时读 engine 实例）。
+        from . import carry_runtime
+        total += max(0, int(carry_runtime._hero_hp(self, team) or 0))
+        self._opening_hp_bonus[key] = total
+        return total
+
     def known_base_hp(self, uid):
-        """面板生命或手填的 base_hp；都没有时返回 None。"""
+        """基础生命值上限：面板生命 > 手填 base_hp > 「开战上限 − 开战固定生命加成」反推；都没有时 None。
+
+        第三种只对**没有面板**的单位生效（敌方、天觉召唤兽等），用的是战报开战快照里的 max_hp
+        （initial.computed 的计算预览不是战报值，不参与反推）。口径见 opening_hp_bonus 的注释。
+        """
         u = self.units[uid]
-        return u.panel.get("生命") or u.spec.get("base_hp") or None
+        base = u.panel.get("生命") or u.spec.get("base_hp") or None
+        if base:
+            return base
+        if uid in self._derived_base_hp:
+            return self._derived_base_hp[uid]
+        initial = u.spec.get("initial") or {}
+        snapshot = initial.get("max_hp") if initial and not initial.get("computed") else None
+        bonus = self.opening_hp_bonus(u.team)
+        if snapshot and bonus and snapshot > bonus:
+            self._derived_base_hp[uid] = snapshot - bonus
+            return self._derived_base_hp[uid]
+        return None
 
     def _snapshot_hold(self, uid, what, source):
         """开战钩子期间，带战报开战快照的单位不再叠加生命、灵盾、气势（快照已包含）。"""
@@ -3642,6 +3719,11 @@ class Engine(object):
         return False
 
     def add_status(self, uid, status, source):
+        if status.name == TRANSFORM_STATUS and uid not in self._transform_origin_race:
+            # [变身契约] 开始时记下**变身前的种族**：出手结束要还原的就是它。不能等到出手开始再读
+            # 当前种族——重放侧的身份安全同步可能已经把种族补成契约精灵了（11-25-13-22 的 1:2200
+            # 7629→6877，战报记录 16/17 的 transform 一对）。
+            self._transform_origin_race[uid] = self.units[uid].spec.get("race_id")
         if status.name.startswith("集中"):
             team = self.units[uid].team
             for ally in self.units.values():
@@ -4030,6 +4112,53 @@ class Engine(object):
         unit.element = element
         self._emit({"type": "效果", "effect": "属性变化", "unit": uid, "from": old, "to": element,
                     "source": source})
+
+    def change_race(self, uid, race_id, source, form=None, emit_unchanged=False):
+        """切换单位当前种族（raceId）并记录**规范变身事件**；形态结束时可再调一次切回。
+
+        `spec["race_id"]` 是运行时身份：种族相关规则（种族击杀、按本体选择器等）与重放的
+        `transform` 观察对账都读它；开战输入本身不回写。与 `change_element` 一样，形态本身
+        （龙形态/通灵形态/契约变身）由调用方负责，这里只改身份 + 写日志。
+
+        `emit_unchanged=True`：身份已是目标种族时也写一条事件（带 `unchanged`）。引擎的形态切换
+        可能被重放侧的「身份安全同步」提前做过——那次同步只是把观察值补上，不代表引擎没执行机制，
+        所以引擎这一步仍然要留下可对账的事件。
+        """
+        unit = self.units[uid]
+        old = unit.spec.get("race_id")
+        if old == race_id and not emit_unchanged:
+            return
+        unit.spec["race_id"] = race_id
+        event = {"type": "变身", "unit": uid, "race_id": race_id, "from_race_id": old,
+                 "source": source, "form": bool(form) if form is not None else None}
+        if old == race_id:
+            event["unchanged"] = True
+        self._emit(event)
+
+    def sync_identity(self, uid, race_id=None, element=None, source="战报同步"):
+        """重放专用：按战报观察把单位身份（种族 / 属性）同步成真机值。
+
+        与 `change_race`/`change_element` 分开：**不写战斗日志**（协议观察不污染时间轴，U15），
+        只记进 `identity_syncs`，由重放写进 observation ledger 与诊断；对账时**不算**
+        「引擎已建模的变身」（`engine_morph` 仍为假），只让后续的属性克制/伤害用正确的身份。
+        返回是否真的改了东西。
+        """
+        unit = self.units[uid]
+        before = {"race_id": unit.spec.get("race_id"), "element": unit.element}
+        changed = False
+        if race_id is not None and unit.spec.get("race_id") != race_id:
+            unit.spec["race_id"] = race_id
+            changed = True
+        if element is not None and unit.element != element:
+            unit.element = element
+            changed = True
+        if changed:
+            # 不写 log：这是重放的记账，不是引擎机制（U15 要求协议观察不污染战斗日志/时间轴）。
+            # 明细记在 `identity_syncs` 里，由重放写进 observation ledger 与诊断。
+            self.identity_syncs.append({"unit": uid, "source": source, "before": dict(before),
+                                        "after": {"race_id": unit.spec.get("race_id"),
+                                                  "element": unit.element}})
+        return changed
 
     def set_skill(self, uid, kind, skill, source):
         if kind not in ("normal", "ultimate"):

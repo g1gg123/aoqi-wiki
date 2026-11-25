@@ -2526,11 +2526,15 @@ def select(selector, filt, ctx, units, allow_dead=()):
             key=lambda u: (u.slot, u.uid))
     elif selector in ("己阵生效通灵师", "敌阵生效通灵师"):
         # 「己阵/敌阵生效通灵师」：引擎实际绑定通灵管理器的那一位（scene.active_psychic 选中的）；
-        # 没有生效通灵师时不选任何人（四只我自不休的[命运领域]按它发放控制状态）
+        # 没有生效通灵师时不选任何人（四只我自不休的[命运领域]按它发放控制状态）。
+        # **不按存活过滤**：官方通灵控制状态的原文只要求**发放者**存活（各词条的 `if` 里已写
+        # `owner.alive`），接收方是「该队的通灵师」这个身份，阵亡后照样能收到——真机铁证
+        # 11-25-13-22：0:2138 在记录 31 已阵亡，仍在这条记录拿到 `30183`[命运渺远]，之后 6 个
+        # 己阵完整回合魂够 14 点却一次没通灵；带上存活过滤会让[诛命之力]的两次发放都落空。
         engine = ctx.get("engine")
         team = ctx["team"] if selector == "己阵生效通灵师" else 1 - ctx["team"]
         bound = getattr(engine, "bound_psychics", {}).get(team, ()) if engine is not None else ()
-        picked = [units[uid] for uid in bound if uid in units and units[uid].alive]
+        picked = [units[uid] for uid in bound if uid in units]
     elif selector == "己阵已受到攻击的存活单位":
         # 「己阵所有已受到攻击的精灵」：引擎在每段直接攻击结算前记一次标记（含被闪避、被免疫的段）
         engine = ctx.get("engine")
@@ -3192,7 +3196,12 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = sorted((u for u in units.values() if (u.team == ctx["team"]) == mine),
                         key=lambda u: (u.slot, u.uid))
     include_dead = (selector in ("自身神使", "自身异灵", "自身天觉契约精灵", "己阵事件目标以外随机3位", "自身及契约精灵生命比例较低1位",
-                                 "己阵死亡神幻精灵1位", "己阵首位灵初王者诺雅")
+                                 "己阵死亡神幻精灵1位", "己阵首位灵初王者诺雅",
+                                 # 「己阵/敌阵生效通灵师」是「该队通灵师」这个**身份**，不是场上存活单位：
+                                 # 官方通灵控制状态原文只要求发放者存活（各词条 if 里写了 owner.alive），
+                                 # 接收方阵亡照样能收到（11-25-13-22 记录 31：0:2138 已阵亡仍拿到
+                                 # 30183[命运渺远]；带存活过滤会让[诛命之力]两次发放全落空）。
+                                 "己阵生效通灵师", "敌阵生效通灵师")
                     or _DEAD_HIGHEST_HP_SELECTOR.fullmatch(selector) is not None
                     or _DEAD_FULL_VIGOUR_FRONT_SELECTOR.fullmatch(selector) is not None
                     or _LOWEST_HEALTH_PRIORITY_SELECTOR.fullmatch(selector) is not None
