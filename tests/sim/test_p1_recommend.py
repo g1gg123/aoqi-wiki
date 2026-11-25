@@ -732,9 +732,11 @@ def test_code_helpers_roundtrip_and_signature():
         links=[{"kind": "契约", "owner_slot": 1, "slot": 2, "race": 7573}],
         hero=306260, psychic=808001, transforms=[{"skill_id": 507396, "slot": 0}])
     assert fc.encode(fc.decode(code)) == code
+    assert fc.game_parse(code)["ok"] is True
     assert cand_mod.roundtrip_ok(code) is True
     assert decoded["ps"] == [{"p": 0, "r": 7505},
-                             {"p": 1, "r": 7580, "a": {"p": 2, "r": 7573}}]
+                             {"p": 1, "r": 7580, "ar": 1, "a": {"p": 2, "r": 7573}}]
+    assert decoded["sc"]["ts"]["s"] == [{"s": [{"p": 0, "i": 0}], "i": 507396}]
     assert cand_mod.signature_of(decoded) == cand_mod.signature_of(fc.decode(code))
     assert "h:306260" in cand_mod.signature_of(decoded)
     with pytest.raises(ValueError):

@@ -131,12 +131,14 @@ const clamp01 = (value) => Math.max(0, Math.min(1, Number(value)));
 /** 行（推荐行/扫榜行）→ Wilson 95% 区间视图；没有有效样本返回 null。 */
 export function wilsonView(row) {
   const source = row || {};
-  let low = source.wilson_low;
-  let high = source.wilson_high;
-  if (low === undefined || low === null) {
-    const pair = source.wilson || [];
-    low = pair[0];
-    high = pair[1];
+  let low = source.wilson_low !== undefined && source.wilson_low !== null
+    ? source.wilson_low : source.wilson_lower;
+  let high = source.wilson_high !== undefined && source.wilson_high !== null
+    ? source.wilson_high : source.wilson_upper;
+  if (low === undefined || low === null || high === undefined || high === null) {
+    const pair = Array.isArray(source.wilson) ? source.wilson : [];
+    if (low === undefined || low === null) low = pair[0];
+    if (high === undefined || high === null) high = pair[1];
   }
   if (low === undefined || low === null || high === undefined || high === null) return null;
   low = clamp01(low);
@@ -171,10 +173,17 @@ export function coverageView(row) {
   };
 }
 
-/** 排行榜行（推荐/扫榜统一）：供表格直接渲染。 */
+/** 排行榜行（推荐/扫榜统一）：供表格直接渲染。
+ * 注意：单守阵推荐（aoqi_sim/recommend.py）里的 payload.candidates 是候选生成统计对象（dict），
+ * 真正的推荐结果列表在 payload.top / payload.rows；扫榜在 payload.ranking。
+ * 必须逐项按 Array.isArray 选取，不能用 `||` 短路到非数组对象。
+ */
 export function rankingRows(payload) {
-  const rows = payload && (payload.ranking || payload.candidates || payload.top || payload.rows);
-  return (Array.isArray(rows) ? rows : []).map((row, index) => ({
+  const sources = payload
+    ? [payload.ranking, payload.top, payload.candidates, payload.rows]
+    : [];
+  const rows = sources.find((item) => Array.isArray(item)) || [];
+  return rows.map((row, index) => ({
     rank: row.rank === null || row.rank === undefined ? index + 1 : row.rank,
     label: row.label || ("候选 " + (index + 1)),
     source: row.source || "",

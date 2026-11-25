@@ -790,10 +790,12 @@ class JobManager(object):
         report["redlines"] = list(REDLINES)
         report["disclaimers"] = list(DISCLAIMERS)
         report["job_meta"] = meta
-        # 养成差异提醒：给 Top 3 候选各算一份（缺口对比目标守阵 / 背包同水准）
+        # 补齐候选阵容里每只精灵的展示名（recommend.py 的 lineup_of_code 只带 slot/race）
+        _enrich_report_lineup_names(report, context)
+        # 养成差异提醒：给全部 Top 候选各算一份（缺口对比目标守阵 / 背包同水准）
         gaps = {}
         roster = context.get("roster")
-        for row in (report.get("top") or ())[:3]:
+        for row in (report.get("top") or ()):
             code = row.get("formation_code") or row.get("code")
             if not code:
                 continue
@@ -851,6 +853,7 @@ class JobManager(object):
             result["cancelled"] = True
         result["wilson_reference_only"] = arena_config.WILSON_REFERENCE_ONLY
         result["redlines"] = list(REDLINES)
+        _enrich_report_lineup_names(result, context)
         self._update(job, phase="已取消" if result.get("cancelled") else "完成",
                      percent=100.0 if not result.get("cancelled") else job.get("percent") or 0.0,
                      message="扫榜已取消（完成 %s/%s 组）"
@@ -909,6 +912,47 @@ class JobManager(object):
         if include_result:
             out["result"] = job.get("result")
         return out
+
+
+def _enrich_report_lineup_names(report, context):
+    """为推荐结果 top/rows 里 lineup.mains/links 补齐中文精灵名（不覆盖已有 name）。"""
+    if not isinstance(report, dict) or not isinstance(context, dict):
+        return
+    names = {}
+    dictionary = ((context.get("src") or {}).get("dictionary")
+                  if isinstance(context.get("src"), dict) else None) or {}
+    for key, entry in dictionary.items():
+        if not isinstance(entry, dict):
+            continue
+        label = entry.get("orgName") or entry.get("name")
+        if label:
+            names[str(key)] = label
+    for pet in _roster_pets(context.get("roster")):
+        label = pet.get("name") or pet.get("base_name")
+        if not label:
+            continue
+        for field in ("race_id", "base_race_id"):
+            rid = eval_mod._as_int(pet.get(field))
+            if rid is not None and str(rid) not in names:
+                names[str(rid)] = label
+    if not names:
+        return
+    for key in ("top", "rows", "ranking", "candidates"):
+        rows = report.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            lineup = row.get("lineup")
+            if not isinstance(lineup, dict):
+                continue
+            for group in ("mains", "links"):
+                for item in lineup.get(group) or ():
+                    if isinstance(item, dict) and not item.get("name") and item.get("race") is not None:
+                        found = names.get(str(item.get("race")))
+                        if found:
+                            item["name"] = found
 
 
 def _public_params(params):

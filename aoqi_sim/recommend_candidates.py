@@ -22,7 +22,8 @@ import os
 import re
 
 from aoqi_client.formation_code import (FormationCodeError, base_race_of, build_slots, decode,
-                                        encode, independent_instance_ids, pets_by_base, race_info)
+                                        encode, game_encode, game_parse, independent_instance_ids,
+                                        pets_by_base, race_info, to_game)
 
 from . import lineup as lineup_mod
 
@@ -128,12 +129,17 @@ def seeds_refine(params):
 
 def code_from_lineup(mains, links=(), hero=None, psychic=None, transforms=(), affix=0,
                      formation_id=DEFAULT_FORMATION_ID, version=0):
-    """阵容规格 → (阵型代码, 解码结构)。
+    """阵容规格 → (游戏可导入阵型代码, 解码结构)。
 
-    `mains`：`[{"slot": 0–8, "race": 本体 raceId}]`（每个格一只主精灵）；
-    `links`：`[{"kind": "契约"|"召唤"|"神使", "owner_slot": 格, "slot": 格, "race": 本体}]`，
-    契约/召唤写在主人的 `a` 里、**不**单独占 `ps` 条目（官方写法），神使与主人同格（`ar=2`）；
-    `transforms`：`[{"skill_id": 元能技号, "slot": 目标/施放者格, "index": 幻元技属性下标}]`。
+    严格走 `aoqi_client.formation_code.to_game` + `game_encode`（复刻游戏客户端导出算法）：
+    - 顶层键顺序固定为 `v, ps, sc, a, i`；
+    - `mains`：`[{"slot": 0–8, "race": 本体 raceId}]`（每个格一只主精灵）；
+    - `links`：`[{"kind": "契约"|"召唤"|"神使", "owner_slot": 格, "slot": 格, "race": 本体}]`，
+      契约/召唤统一写 `ar=1`（`GAME_LINK_SUMMON`）并写在主人的 `a` 里、不单独占 `ps` 条目；
+      神使与主人同格并写 `ar=2`（`GAME_LINK_CARRY`）；游戏端缺 `ar` 会直接报「阵型代码有误，导入失败」；
+    - `transforms`：`[{"skill_id": 元能技号, "slot": 目标/施放者格, "index": 幻元技属性下标}]`，
+      每个位置项写齐整数 `p` 与 `i`（未指定 `index` 时按 `0`）；
+    - `sc` 写齐 `h{i}`、`p{i}`、`ts{s[]}`。
     """
     entries = {}
     for item in mains or ():
@@ -151,14 +157,13 @@ def code_from_lineup(mains, links=(), hero=None, psychic=None, transforms=(), af
             continue                       # 一个主人只能挂一个关联（阵型代码格式限制）
         kind = item.get("kind") or "契约"
         if kind == "神使":
-            owner["a"] = {"p": owner_slot, "r": int(item["race"])}
             owner["ar"] = 2
+            owner["a"] = {"p": owner_slot, "r": int(item["race"])}
         else:
             if slot in entries:
                 entries.pop(slot)          # 契约/召唤精灵不单独占 ps 条目（官方写法）
+            owner["ar"] = 1                # 游戏 SpreadPet.R_SUMMON=1（契约与召唤都必须带 ar=1）
             owner["a"] = {"p": slot, "r": int(item["race"])}
-            if kind == "召唤":
-                owner["ar"] = 1
     ps = [entries[slot] for slot in sorted(entries)]
     sc = {}
     if hero:
@@ -168,19 +173,18 @@ def code_from_lineup(mains, links=(), hero=None, psychic=None, transforms=(), af
     if transforms:
         items = []
         for item in transforms:
-            entry = {"i": int(item["skill_id"])}
-            selected = {}
+            targets = []
             if item.get("slot") is not None:
-                selected["p"] = int(item["slot"])
-                if item.get("index") is not None:
-                    selected["i"] = int(item["index"])
-            entry["s"] = [selected]
-            items.append(entry)
+                index = item.get("index")
+                targets.append({"p": int(item["slot"]),
+                                "i": int(index) if index is not None else 0})
+            items.append({"s": targets, "i": int(item["skill_id"])})
         sc["ts"] = {"s": items}
-    decoded = {"v": int(version), "a": int(affix), "i": int(formation_id), "ps": ps}
+    raw = {"v": int(version), "a": int(affix), "i": int(formation_id), "ps": ps}
     if sc:
-        decoded["sc"] = sc
-    return encode(decoded), decoded
+        raw["sc"] = sc
+    obj, _warnings = to_game(raw, formation_id=int(formation_id), affix=int(affix))
+    return game_encode(obj), obj
 
 
 def signature_of(decoded):
@@ -209,10 +213,13 @@ def signature_of(decoded):
 
 
 def roundtrip_ok(code):
-    """`decode(encode(x)) == x`：阵型代码往返编解码是否逐字段一致。"""
+    """`decode(encode(x)) == x` 且通过游戏客户端官方导入解析器 `game_parse` 校验。"""
     try:
         decoded = decode(code)
-        return encode(decoded) == code
+        if encode(decoded) != code:
+            return False
+        checked = game_parse(code)
+        return bool(checked.get("ok"))
     except (FormationCodeError, ValueError, KeyError, TypeError):
         return False
 
@@ -723,8 +730,8 @@ def lineup_of_code(decoded):
                       "race": link.get("r")})
     mains.sort(key=lambda item: item["slot"])
     sc = decoded.get("sc") if isinstance(decoded.get("sc"), dict) else {}
-    hero = _as_int((sc.get("h") or {}).get("i")) if isinstance(sc.get("h"), dict) else None
-    psychic = _as_int((sc.get("p") or {}).get("i")) if isinstance(sc.get("p"), dict) else None
+    hero = (_as_int((sc.get("h") or {}).get("i")) or None) if isinstance(sc.get("h"), dict) else None
+    psychic = (_as_int((sc.get("p") or {}).get("i")) or None) if isinstance(sc.get("p"), dict) else None
     transforms = []
     specs = ((sc.get("ts") or {}).get("s") or ()) if isinstance(sc.get("ts"), dict) else ()
     for entry in specs:

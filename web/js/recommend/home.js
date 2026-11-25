@@ -7,7 +7,8 @@
 // 安全：所有动态字符串一律走 el()/textContent，绝不拼 innerHTML；未知/用户输入
 // （守阵名、玩家名、错误原因）在 DOM stub 里也只能变成文字。
 import { getJSON, postJSON } from "../api.js";
-import { el, fill, fmt, showError } from "../util.js";
+import { avatar } from "../assets.js";
+import { el, fill, fmt, shortName, showError } from "../util.js";
 import * as D from "./data.js";
 import { boardCells } from "../arena/data.js";
 
@@ -45,15 +46,28 @@ function textNode(tag, value, attrs) {
 }
 
 function boardNode(formation, names) {
-  const cells = boardCells(formation || { ps: [], sc: {} }, names || {});
-  return el("div", { class: "rec-board" }, cells.map((cell) => el("div", {
-    class: "rec-cell" + (cell.empty ? " empty" : ""),
-    title: "格子 " + cell.slot,
-  }, cell.empty ? "空" : [
-    el("div", { class: "rec-cell-name" }, cell.name),
-    el("div", { class: "muted" }, "#" + cell.race),
-    cell.companion ? el("div", { class: "muted" }, "同格：" + cell.companion.name) : null,
-  ])));
+  const nameMap = names || {};
+  const cells = boardCells(formation || { ps: [], sc: {} }, nameMap);
+  return el("div", { class: "rec-board" }, cells.map((cell) => {
+    const fullName = cell.empty ? "" : (nameMap[String(cell.race)] || cell.name || String(cell.race));
+    const displayName = cell.empty ? "" : shortName(fullName);
+    const compName = cell.companion
+      ? shortName(nameMap[String(cell.companion.race)] || cell.companion.name || String(cell.companion.race))
+      : "";
+    return el("div", {
+      class: "rec-cell" + (cell.empty ? " empty" : ""),
+      title: cell.empty ? ("空格（格 " + (cell.slot + 1) + "）") : (fullName + "（#" + cell.race + " · 格 " + (cell.slot + 1) + "）"),
+    },
+    el("span", { class: "slotno" }, String(cell.slot + 1)),
+    cell.empty ? "空" : el("div", { class: "rec-unit" },
+      avatar({ raceId: cell.race, name: fullName, size: "small" }),
+      el("div", { class: "rec-unit-info" },
+        el("div", { class: "rec-cell-name" }, displayName),
+        el("div", { class: "muted" }, "#" + cell.race),
+        cell.companion ? el("div", { class: "rec-unit-comp muted" },
+          avatar({ raceId: cell.companion.race, name: compName, size: "small" }),
+          el("span", {}, "同格：" + compName)) : null)));
+  }));
 }
 
 function progressBar(percent) {
@@ -76,8 +90,84 @@ export async function render(c, query) {
     bi: 25, tab: "single", budget: "standard", bans: D.normalizeBans({}),
     opponent: null, opponentRows: [], job: null, sweepJob: null,
     autoFollow: false, lastFingerprint: "", sweepRows: [], expandedRank: null,
-    selectedRank: 1, lastLiveAt: null, saving: false,
+    selectedRank: 1, lastLiveAt: null, saving: false, petNames: {},
   };
+  const requestedRaces = new Set();
+
+  function rememberNames(map) {
+    if (!map || typeof map !== "object") return;
+    for (const [k, v] of Object.entries(map)) {
+      if (v && String(v) !== String(k)) state.petNames[String(k)] = String(v);
+    }
+  }
+
+  function rememberNamesFromResult(result) {
+    if (!result || typeof result !== "object") return;
+    for (const gap of Object.values(result.build_gaps || {})) {
+      for (const item of (gap && gap.items) || []) {
+        if (item && item.name) {
+          if (item.species_id !== undefined && item.species_id !== null) {
+            state.petNames[String(item.species_id)] = item.name;
+          }
+          if (item.base_species_id !== undefined && item.base_species_id !== null) {
+            state.petNames[String(item.base_species_id)] = item.name;
+          }
+        }
+      }
+    }
+    for (const row of D.rankingRows(result)) {
+      rememberNames(D.namesFromLineup(row.lineup));
+    }
+  }
+
+  function missingRacesFromResult(result) {
+    const missing = [];
+    const seen = new Set();
+    for (const row of D.rankingRows(result)) {
+      const lineup = row.lineup || {};
+      for (const group of [lineup.mains, lineup.links]) {
+        for (const item of group || []) {
+          if (!item || item.race === undefined || item.race === null) continue;
+          const key = String(item.race);
+          if (!state.petNames[key] && !requestedRaces.has(key) && !seen.has(key)) {
+            seen.add(key);
+            missing.push(key);
+          }
+        }
+      }
+    }
+    return missing;
+  }
+
+  async function ensureResultPetNames(job) {
+    const result = (job && job.result) || {};
+    rememberNamesFromResult(result);
+    const missing = missingRacesFromResult(result);
+    if (!missing.length) return;
+    for (const id of missing) requestedRaces.add(id);
+    try {
+      const data = await getJSON("/api/catalog?race=" + encodeURIComponent(missing.join(",")));
+      if (!pageAlive) return;
+      let added = false;
+      for (const pet of (data && data.pets) || []) {
+        if (pet && pet.name) {
+          if (pet.race_id !== undefined && pet.race_id !== null) {
+            state.petNames[String(pet.race_id)] = pet.name;
+            added = true;
+          }
+          if (pet.base_race_id !== undefined && pet.base_race_id !== null && !state.petNames[String(pet.base_race_id)]) {
+            state.petNames[String(pet.base_race_id)] = pet.name;
+            added = true;
+          }
+        }
+      }
+      if (added && state.job && state.job.job_id === job.job_id) {
+        drawRecommendResult(job, true);
+      }
+    } catch (err) {
+      // 图鉴接口不可用时降级显示 #raceId，不阻断页面
+    }
+  }
   const ui = {};
   const status = resultStatusBox();
   // 每个页面实例持有自己的 hashchange 监听句柄：dispose 只摘自己那一个
@@ -386,6 +476,7 @@ export async function render(c, query) {
       bi: state.mode === "ranked" ? state.bi : null,
     });
     startBtn.disabled = true;
+    state.selectedRank = 1;
     setStatus("正在提交推荐任务…");
     fill(resultsBox, "");
     fill(gapsBox, "");
@@ -435,15 +526,21 @@ export async function render(c, query) {
     return button;
   }
 
-  function lineupText(lineup) {
+  function lineupText(lineup, names) {
     if (!lineup) return "—";
-    const mains = (lineup.mains || []).map((item) => item.name || ("#" + item.race)).join(" / ");
+    const nameMap = names || state.petNames || {};
+    const labelOf = (item) => {
+      const raw = item.name || nameMap[String(item.race)];
+      return raw ? shortName(raw) : ("#" + item.race);
+    };
+    const mains = (lineup.mains || []).map(labelOf).join(" / ");
+    const links = (lineup.links || []).map((item) => (item.kind || "关联") + " " + labelOf(item)).join("；");
     const hero = lineup.hero ? "英雄技 " + lineup.hero : "无英雄技";
     const psychic = lineup.psychic ? "通灵技 " + lineup.psychic : "无通灵技";
     const transforms = (lineup.transforms || []).map((item) =>
       "元能技 " + item.skill_id + (item.slot === null || item.slot === undefined
         ? "" : "（" + (item.slot + 1) + " 号格）")).join("；");
-    return mains + "（" + hero + "；" + psychic + (transforms ? "；" + transforms : "") + "）";
+    return mains + (links ? "；" + links : "") + "（" + hero + "；" + psychic + (transforms ? "；" + transforms : "") + "）";
   }
 
   function stopPropagation(node) {
@@ -453,7 +550,7 @@ export async function render(c, query) {
     return node;
   }
 
-  function drawRecommendResult(job) {
+  function drawRecommendResult(job, skipFetch) {
     const view = D.jobView(job);
     startBtn.disabled = view.running;
     cancelBtn.disabled = !view.running;
@@ -466,11 +563,16 @@ export async function render(c, query) {
       return;
     }
     const result = job.result || {};
+    rememberNamesFromResult(result);
+    if (!skipFetch) ensureResultPetNames(job);
     const rows = D.rankingRows(result);
     if (!rows.length) {
       fill(resultsBox, el("div", { class: "muted" },
         "没有可展示的候选" + (result.error ? "：" + result.error : "。")));
       return;
+    }
+    if (!rows.some((row) => row.rank === state.selectedRank)) {
+      state.selectedRank = rows[0].rank;
     }
     const nodes = [el("div", { class: "muted" },
       "模式：" + (result.mode_label || state.mode) + "；禁选："
@@ -479,8 +581,9 @@ export async function render(c, query) {
       + ((result.bans || {}).banned_psychics || []).length + " 个；"
       + "口径：" + D.REFERENCE_NOTE)];
     nodes.push(el("div", { class: "rec-cards" }, rows.map((row) => {
+      const mergedNames = Object.assign({}, state.petNames, D.namesFromLineup(row.lineup));
       const card = el("div", { class: "rec-card" + (row.rank === state.selectedRank ? " active" : ""),
-        onclick: () => { state.selectedRank = row.rank; drawRecommendResult(job); drawGaps(job, row.rank); } },
+        onclick: () => { state.selectedRank = row.rank; drawRecommendResult(job, true); drawGaps(job, row.rank); } },
       el("div", { class: "rec-card-head" }, el("span", { class: "rec-rank" }, "#" + row.rank),
         el("span", {}, row.label),
         el("span", { class: "muted" }, row.counts ? "（" + row.counts + " 胜场）" : "")),
@@ -490,8 +593,8 @@ export async function render(c, query) {
       row.wilson ? el("div", { class: "rec-wilson-bar" },
         el("div", { class: "rec-wilson-fill", style: "left:" + row.wilson.leftPct.toFixed(1)
           + "%;width:" + Math.max(1, row.wilson.widthPct).toFixed(1) + "%" })) : null,
-      boardNode(D.formationFromLineup(row.lineup), D.namesFromLineup(row.lineup)),
-      el("div", { class: "muted" }, "阵容：" + lineupText(row.lineup)),
+      boardNode(D.formationFromLineup(row.lineup), mergedNames),
+      el("div", { class: "muted" }, "阵容：" + lineupText(row.lineup, mergedNames)),
       el("div", { class: "muted" }, "搜索变更："
         + ((row.raw && (row.raw.mutation_note || row.raw.operator)) || "模板/守阵迁移基线")),
       el("div", { class: "rec-code" }, "阵型代码：" + (row.code || "—")),

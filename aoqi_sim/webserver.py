@@ -2772,11 +2772,17 @@ def _recommend_formation_code(sim, body):
     code = body.get("code")
     try:
         if code:
-            decoded = decode(str(code).strip())
-            normalized = encode(decoded)
-            roundtrip = normalized == str(code).strip()
-            return {"ok": True, "formation_code": str(code).strip(),
+            from aoqi_client.formation_code import game_encode, game_parse, to_game
+            raw_code = str(code).strip()
+            decoded = decode(raw_code)
+            obj, _warnings = to_game(decoded)
+            normalized = game_encode(obj)
+            parsed = game_parse(raw_code)
+            roundtrip = bool(recommend_jobs_mod.cand_mod.roundtrip_ok(raw_code) and parsed.get("ok"))
+            return {"ok": True, "formation_code": normalized,
+                    "input_code": raw_code,
                     "normalized_code": normalized, "code_roundtrip_ok": roundtrip,
+                    "game_errors": list(parsed.get("errors") or ()),
                     "lineup": recommend_candidates_lineup(decoded),
                     "redlines": list(arena_config.REDLINES),
                     "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,

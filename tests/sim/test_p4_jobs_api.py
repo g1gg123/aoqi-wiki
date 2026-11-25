@@ -135,10 +135,12 @@ def test_job_manager_recommend_completes_and_embeds_gaps():
         kwargs["progress"]("加载资源…")
         kwargs["progress"]("生成候选…")
         kwargs["progress"]("粗筛…")
+        top = [{"rank": rank, "formation_code": CODE, "code": CODE,
+                "lineup": {"mains": [{"slot": 0, "race": 7532}], "links": []}}
+               for rank in range(1, 5)]
         return {"ok": True, "mode": kwargs["mode"],
-                "top": [{"rank": 1, "formation_code": CODE, "code": CODE,
-                         "lineup": {"mains": [{"slot": 0, "race": 7532}], "links": []}}],
-                "rows": [], "warnings": []}
+                "candidates": {"total": 12, "legal": 4},
+                "top": top, "rows": [], "warnings": []}
 
     manager = rj.JobManager(context_factory={"roster": ROSTER}, runner=runner)
     job = manager.start_recommend({"mode": "legend", "budget": "fast",
@@ -149,7 +151,9 @@ def test_job_manager_recommend_completes_and_embeds_gaps():
     result = final["result"]
     assert result["wilson_reference_only"] is True
     assert result["redlines"] == [ac.REDLINE_SIM, ac.REDLINE_PROGRESSION]
+    assert result["top"][0]["lineup"]["mains"][0]["name"] == "精灵7532"
     assert result["build_gaps"]["1"]["available"] is True
+    assert result["build_gaps"]["4"]["available"] is True
     assert result["build_gaps"]["1"]["items"][0]["species_id"] == 7532
     assert manager.list(kind="recommend")[0]["job_id"] == job["job_id"]
     assert manager.get("nope") is None

@@ -147,9 +147,11 @@ const OPPONENTS = {
 const RECOMMEND_RESULT = {
   ok: true, mode: "arena_legend", mode_label: "传奇竞技场（5+1）",
   bans: { banned_species: [7532], banned_heroes: [307605], banned_psychics: [] },
+  // 与真实 aoqi_sim/recommend.py 返回同形：candidates 是统计对象（非数组），候选列表在 top/rows
+  candidates: { total: 90, legal: 60 },
   top: [{ rank: 1, label: "模板 1", formation_code: "AQTESTLEGEND", win_rate: 0.5,
     wilson_lower: 0.3, wilson_upper: 0.7, mutation_note: "模板基线",
-    lineup: { mains: [{ slot: 0, race: 7666, name: "龙尊" }], links: [],
+    lineup: { mains: [{ slot: 0, race: 7666, name: "龙尊" }, { slot: 1, race: 6984 }], links: [],
       hero: 307502, psychic: 807648 } }],
   rows: [], warnings: [],
   build_gaps: { "1": { available: true, checked_fields: ["stargod"],
@@ -214,6 +216,9 @@ globalThis.fetch = async (url, options) => {
   } else if (target.startsWith("/api/arena/defend")) {
     body = { uid: 101, name: "甲", formation: { ps: [{ p: 0, r: 7532 }], sc: {} },
       names: { "7532": "极" }, extra: { affix: 6 }, file: null };
+  } else if (target.startsWith("/api/catalog")) {
+    body = { pets: [{ race_id: 7666, base_race_id: 7666, name: "[灵初]至高王者·龙尊" },
+      { race_id: 6984, base_race_id: 6984, name: "[灵初]殛灭战神·雷" }] };
   } else {
     throw new Error("自检没有准备这个接口：" + target);
   }

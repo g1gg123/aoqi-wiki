@@ -1113,12 +1113,17 @@ tr.arena-active td { background: var(--mid); }
 .rec-opponent-row:hover { background: var(--panel-3); }
 .rec-selected { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px; margin: 8px 0; }
 .rec-selected-body { display: flex; gap: 16px; flex-wrap: wrap; }
-.rec-board { display: grid; grid-template-columns: repeat(3, minmax(88px, 1fr)); gap: 6px;
-  max-width: 340px; }
-.rec-cell { border: 1px solid var(--line); border-radius: 6px; min-height: 52px; padding: 4px 6px;
-  font-size: 12px; background: var(--panel-2); overflow-wrap: anywhere; }
+.rec-board { display: grid; grid-template-columns: repeat(3, minmax(118px, 1fr)); gap: 6px;
+  max-width: 440px; }
+.rec-cell { position: relative; border: 1px solid var(--line); border-radius: 6px; min-height: 60px;
+  padding: 5px 7px; font-size: 12px; background: var(--panel-2); overflow-wrap: anywhere; }
+.rec-cell .slotno { position: absolute; right: 5px; top: 2px; font-size: 10px; color: var(--muted); }
 .rec-cell.empty { color: var(--muted); display: flex; align-items: center; justify-content: center; }
-.rec-cell-name { color: var(--accent); }
+.rec-unit { display: flex; align-items: flex-start; gap: 6px; min-width: 0; padding-right: 12px; }
+.rec-unit-info { min-width: 0; flex: 1 1 auto; }
+.rec-unit-comp { display: flex; align-items: center; gap: 4px; margin-top: 2px; font-size: 11px; }
+.rec-unit-comp > .asset-avatar.small { width: 18px; height: 18px; font-size: 10px; }
+.rec-cell-name { color: var(--accent); font-weight: 500; line-height: 1.25; }
 .rec-job { margin: 6px 0; }
 .rec-progress { position: relative; border: 1px solid var(--line); border-radius: 6px; height: 16px;
   background: var(--panel-2); overflow: hidden; }

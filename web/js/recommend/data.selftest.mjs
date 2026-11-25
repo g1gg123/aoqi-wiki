@@ -70,6 +70,8 @@ eq("Wilson 上下界夹到 0–1", D.wilsonView({ wilson_low: -1, wilson_high: 2
   "[0.0% ~ 100.0%]");
 eq("Wilson 没有样本返回 null", D.wilsonView({}), null);
 eq("Wilson 支持 [low, high] 形态", D.wilsonView({ wilson: [0.25, 0.5] }).text, "[25.0% ~ 50.0%]");
+eq("Wilson 支持 wilson_lower/upper 形态",
+  D.wilsonView({ wilson_lower: 0.3, wilson_upper: 0.7 }).text, "[30.0% ~ 70.0%]");
 eq("百分比格式化", D.pct(0.4567), "45.7%");
 eq("百分比非法值", D.pct(null), "—");
 eq("覆盖率文案", D.coverageView({ coverage_50: 2, coverage_70: 1, opponents_evaluated: 4 }).text50,
@@ -88,6 +90,15 @@ eq("排行榜 Wilson", rows[0].wilson.text, "[50.0% ~ 73.0%]");
 eq("排行榜覆盖数", rows[0].coverage.c50, 2);
 eq("排行榜阵容摘要", rows[0].summary, "甲 / 乙");
 eq("排行榜应用序号兜底", D.rankingRows({ ranking: [{ label: "x" }] })[0].rank, 1);
+const realRecommendRows = D.rankingRows({
+  candidates: { total: 90, legal: 60 },
+  top: [{ rank: 1, label: "真实模板 1", code: "AQREALLEGEND", win_rate: 0.75,
+    wilson_lower: 0.53, wilson_upper: 0.89, wins: 15, total: 20 }],
+  rows: [{ rank: 1, label: "全量 1" }, { rank: 2, label: "全量 2" }],
+});
+eq("单守阵推荐不被对象型 candidates 统计短路（取 top）", realRecommendRows.length, 1);
+eq("单守阵推荐读取真实 formation_code/code", realRecommendRows[0].code, "AQREALLEGEND");
+eq("单守阵推荐读取真实 wilson_lower/upper", realRecommendRows[0].wilson.text, "[53.0% ~ 89.0%]");
 
 const matchups = D.matchupRows({ best_matchups: [{ opponent_id: "a:1", name: "甲", mode: "ranked",
   rank: 2, power: 100, bi: 25, win_rate: 0.8, wilson_lower: 0.6, wilson_upper: 0.9, weight: 0.12 }],
