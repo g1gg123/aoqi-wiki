@@ -4,6 +4,7 @@
 条件与选择器中的「己阵/敌阵」相对于插件绑定的阵营：单位插件绑定到该单位所在阵营，场景插件由
 scene.plugins 指定阵营。
 """
+import copy
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job, has_job_code, job_codes
 from .miracle import MIRACLE_NAMES
 from .model import CONTRACT_KINDS
+from .query import query_units, validate_query
 from .rules.target import POWER_MAX_FALLBACK_HINT, POWER_MAX_WHITEBOARD_HINT, WHITEBOARD_POWER_MAX
 from .status import DURATION_UNITS, PER_ACTION, REPORT_BUFF_IDS, is_no_action_status
 
@@ -851,13 +853,21 @@ def _check_trigger(t, where, declared=()):
             and pay["value"] >= 1):
         raise PluginError("%s：pay 应为 {kind: 强化之力, value: 正整数}" % where)
     target = t.get("target")
-    if isinstance(target, str):
+    if isinstance(target, dict):
+        # 结构化查询选择器（见 query.py）：加载期硬校验，未知字段/非法枚举/非法 prefer 立即失败。
+        # 深拷贝一份存进已加载插件，避免调用方后续改写原始配置（含嵌套的 prefer / 列表）。
+        target = copy.deepcopy(target)
+        try:
+            validate_query(target)
+        except ValueError as e:
+            raise PluginError("%s：target 查询非法：%s" % (where, e))
+    elif isinstance(target, str):
         # 「己阵随机N位<属性列表>精灵」：属性名必须来自官方神属性表，认不出的（如「神木」）拒绝加载，
         # 不能悄悄当成未知选择器放过
         element_random = re.fullmatch(r"^己阵随机[1-9]位(.+)精灵$", target)
         if element_random is not None and _OWN_RANDOM_ELEMENT_SELECTOR.fullmatch(target) is None:
             raise PluginError("%s：未知的神属性名 %r" % (where, element_random.group(1)))
-    if target is not None and not is_registered_selector(target):
+    if target is not None and not isinstance(target, dict) and not is_registered_selector(target):
         raise PluginError("%s：未知选择器 %r" % (where, target))
     filt = t.get("filter", {})
     for key, value in filt.items():
@@ -2200,14 +2210,72 @@ def _random_pick(ctx, candidates, count, status=None):
     return engine.judge.rng.sample(pool, min(count, len(pool)))
 
 
+def _filter_picked(picked, filt, ctx):
+    """按触发器 filter 过滤候选（字符串选择器与 dict target 共用的同一段逻辑）。
+
+    从 select() 原样抽出：调用顺序、键名与判定口径完全不变；dict target 的
+    query_units 结果作为候选列表经过这里，filter 不再被忽略。
+    """
+    if "tag" in filt:
+        picked = [u for u in picked if filt["tag"] in u.tags]
+    if "not_tag" in filt:
+        picked = [u for u in picked if filt["not_tag"] not in u.tags]
+    if "target.base_job" in filt:                # 官方基础职业（job 编号个位 1-4），见 jobs.base_job
+        picked = [u for u in picked if base_job(u.spec.get("job")) == filt["target.base_job"]]
+    if "sex" in filt:
+        picked = [u for u in picked if u.spec.get("sex") == filt["sex"]]
+    if "race_in" in filt:
+        picked = [u for u in picked if _race_ids(u) & set(filt["race_in"])]
+    if "element" in filt:                        # 按当前神属性筛（元素技变色之后）
+        picked = [u for u in picked if str(u.element) == str(filt["element"])]
+    if "element_not" in filt:                    # 「所有其他精灵」：当前神属性不等于指定值
+        picked = [u for u in picked if str(u.element) != str(filt["element_not"])]
+    if "alive" in filt:                          # 按存活状态筛（false = 只要已死亡的单位）
+        picked = [u for u in picked if bool(u.alive) == bool(filt["alive"])]
+    if filt.get("no_action_status"):             # 只保留带「无法行动类」状态的单位
+        statuses = ctx.get("statuses")
+        picked = [u for u in picked if statuses is not None
+                  and any(is_no_action_status(status) for status in statuses.all(u.uid))]
+    if "job_code_in" in filt:
+        # 复合职业（如「38-31」）里任一段命中即算（图鉴 job 字段，见 jobs.job_codes）
+        wanted = set(filt["job_code_in"])
+        picked = [u for u in picked if wanted & set(job_codes(u.spec.get("job")))]
+    if "no_status" in filt:
+        statuses = ctx.get("statuses")
+        picked = [u for u in picked if statuses is not None and not statuses.has(u.uid, filt["no_status"])]
+    if "status_from_owner" in filt:
+        owner, statuses = ctx.get("owner"), ctx.get("statuses")
+        picked = [u for u in picked if owner is not None and statuses is not None and any(
+            status.name == filt["status_from_owner"]
+            and status.params.get("source_uid") == owner.uid for status in statuses.all(u.uid))]
+    if "hp_rate_lte" in filt:
+        picked = [u for u in picked if u.max_hp > 0 and u.hp / float(u.max_hp) <= filt["hp_rate_lte"]]
+    if "hp_rate_gt" in filt:
+        picked = [u for u in picked if u.max_hp > 0 and u.hp / float(u.max_hp) > filt["hp_rate_gt"]]
+    return picked
+
+
 def select(selector, filt, ctx, units, allow_dead=()):
     """返回事件可用单位的 uid 列表；全体选择按 (格子, uid) 排序。
 
     默认只选存活单位。uid 出现在 allow_dead 里时，明确选择器（自身/行动者/目标）可以选中已死亡的单位
     （用于「击杀」「首次死亡」这类目标就是刚死亡单位的事件）；全体选择始终只含存活单位。
+    selector 也可以是 query.py 的结构化 dict：query_units 的结果作为候选，仍会经过同一个 filt 过滤。
     """
     if selector is None:
         return []
+    if isinstance(selector, dict):
+        # 结构化查询选择器：交给 query.query_units（事件上下文同时作为 actor/target 锚点来源）
+        engine = ctx.get("engine") if isinstance(ctx, dict) else None
+        owner = ctx.get("owner") if isinstance(ctx, dict) else None
+        team = ctx.get("team") if isinstance(ctx, dict) else None
+        owner_uid = getattr(owner, "uid", None) if owner is not None else None
+        picked = [units[uid] for uid in
+                  query_units(engine, owner_uid, team, selector,
+                              event=ctx if isinstance(ctx, dict) else None)
+                  if uid in units]
+        # 查询结果作为候选，继续走与字符串选择器相同的 filter 过滤（同时声明 filter 时不再被忽略）
+        return [u.uid for u in _filter_picked(picked, filt, ctx)]
     explicit = selector in ("自身", "行动者", "目标", "目标神攻", "目标非神攻")
     lowest_health = _LOWEST_HEALTH_SELECTOR.match(selector) if isinstance(selector, str) else None
     same_column_lowest = (_SAME_COLUMN_LOWEST_SELECTOR.match(selector)
@@ -3221,42 +3289,7 @@ def select(selector, filt, ctx, units, allow_dead=()):
                     or (same_column_lowest is not None and same_column_lowest.group(1) is None))
     picked = [u for u in picked if u is not None and
               (u.alive or (explicit and u.uid in allow_dead) or include_dead)]
-    if "tag" in filt:
-        picked = [u for u in picked if filt["tag"] in u.tags]
-    if "not_tag" in filt:
-        picked = [u for u in picked if filt["not_tag"] not in u.tags]
-    if "target.base_job" in filt:                # 官方基础职业（job 编号个位 1-4），见 jobs.base_job
-        picked = [u for u in picked if base_job(u.spec.get("job")) == filt["target.base_job"]]
-    if "sex" in filt:
-        picked = [u for u in picked if u.spec.get("sex") == filt["sex"]]
-    if "race_in" in filt:
-        picked = [u for u in picked if _race_ids(u) & set(filt["race_in"])]
-    if "element" in filt:                        # 按当前神属性筛（元素技变色之后）
-        picked = [u for u in picked if str(u.element) == str(filt["element"])]
-    if "element_not" in filt:                    # 「所有其他精灵」：当前神属性不等于指定值
-        picked = [u for u in picked if str(u.element) != str(filt["element_not"])]
-    if "alive" in filt:                          # 按存活状态筛（false = 只要已死亡的单位）
-        picked = [u for u in picked if bool(u.alive) == bool(filt["alive"])]
-    if filt.get("no_action_status"):             # 只保留带「无法行动类」状态的单位
-        statuses = ctx.get("statuses")
-        picked = [u for u in picked if statuses is not None
-                  and any(is_no_action_status(status) for status in statuses.all(u.uid))]
-    if "job_code_in" in filt:
-        # 复合职业（如「38-31」）里任一段命中即算（图鉴 job 字段，见 jobs.job_codes）
-        wanted = set(filt["job_code_in"])
-        picked = [u for u in picked if wanted & set(job_codes(u.spec.get("job")))]
-    if "no_status" in filt:
-        statuses = ctx.get("statuses")
-        picked = [u for u in picked if statuses is not None and not statuses.has(u.uid, filt["no_status"])]
-    if "status_from_owner" in filt:
-        owner, statuses = ctx.get("owner"), ctx.get("statuses")
-        picked = [u for u in picked if owner is not None and statuses is not None and any(
-            status.name == filt["status_from_owner"]
-            and status.params.get("source_uid") == owner.uid for status in statuses.all(u.uid))]
-    if "hp_rate_lte" in filt:
-        picked = [u for u in picked if u.max_hp > 0 and u.hp / float(u.max_hp) <= filt["hp_rate_lte"]]
-    if "hp_rate_gt" in filt:
-        picked = [u for u in picked if u.max_hp > 0 and u.hp / float(u.max_hp) > filt["hp_rate_gt"]]
+    picked = _filter_picked(picked, filt, ctx)
     team_job = {"己阵神速": "神速", "己阵神攻": "神攻", "己阵神平衡": "神平衡", "己阵神盾": "神盾"}.get(selector)
     if team_job is not None:
         picked = [u for u in picked if base_job(u.spec.get("job")) == team_job]

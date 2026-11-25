@@ -10,6 +10,7 @@ BattleInput 是纯 dict（便于 JSON 往返）：
             "handlers": {"0": ["scene:<名>"], "1": [...]},
             "rules": {规则覆盖}, "lineup": "6+1" 等或 None, "resources": {"0": {名称: {"value", "max"}}},
             "stop_on_unsupported": 遇到未实现的机制是否立即中止（默认 false：记录并继续）},
+  "era": "lingchu"（可选，时代包 ID；缺省回退 aoqi_sim.era.default_era_id()，见 aoqi_sim/era.py）,
   "sources": {来源说明，引擎不读取}
 }
 单位：{"uid", "team", "fighter_id", "race_id", "element", "name", "slot", "panel", "skills", "skill_book",
@@ -103,6 +104,7 @@ def normalize_input(data):
             raise InputError("阵营 %d 没有单位" % team)
     out["heroes"] = _check_heroes(out.get("heroes"))
     out["scene"] = _check_scene(out.get("scene"))
+    _check_era(out)
     out.setdefault("sources", {})
     return out, _lineup_warnings(units, out["scene"])
 
@@ -312,6 +314,26 @@ def _check_heroes(heroes):
                 raise InputError("heroes.%s.%s 应为数值" % (key, field))
         out[key] = dict(hero)
     return out
+
+
+def _check_era(out):
+    """顶层可选的 "era"（时代包 ID）。
+
+    **缺省时绝不写入新键**：既有输入的规范化结果与重构前逐键相同（快照/字典等价对比测试不受影响），
+    缺省时代由 ``Engine.__init__`` 回退到 ``aoqi_sim.era.default_era_id()``（即 "lingchu"）。
+    """
+    if "era" not in out:
+        return
+    era = out.get("era")
+    if era is None:                 # 显式 null 视为未提供：删掉键，保持与缺省完全等价
+        out.pop("era", None)
+        return
+    if not isinstance(era, str):
+        raise InputError("era 应为时代包 ID 字符串")
+    era = era.strip()
+    if not era:
+        raise InputError("era 不能为空字符串")
+    out["era"] = era
 
 
 def _check_scene(scene):

@@ -34,16 +34,21 @@ from .rules.target import (apply_focus, depth_of, pick_by_rule, pick_rest_random
 from .status import (CLEAR_ON_ROUND, PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, WIDE_ATTACK_STATUS, Status,
                      StatusBook, is_no_action_status)
 
+# ---- 时代包（EraPack）：微内核从 self.era 读时代策略 ----
+# 灵初专属常量的权威定义已迁到 aoqi_sim/eras/lingchu.py；本模块仍 re-export 同名常量，
+# 外部（inputs.py / lineup.py / replay.py / handlers/ / tools/ / 既有测试）的
+# `from aoqi_sim.engine import WHITEBOARD_RACES`、`engine.SOUL_GAIN_REDUCERS` 一类写法完全不变。
+from .era import default_era_id, get_era, list_eras
+from .eras.lingchu import (COMBO_GRANT_LIMIT, DEATH_CLEARED_STATUSES, FORMATION_AFFIXES,
+                           ROUND_RESET_PREFIXES, SHENSHEN_ROUND_COUNTER, SHENSHEN_ROUND_LIMIT,
+                           SHENSHEN_SHIELD, SOUL_GAIN_REDUCERS, WHITEBOARD_RACES)
 REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「连续出手」带上原技能类别，如 连续出手:ultimate
 # 变身为某单位的状态名（参数 source 为来源单位 uid，revert 为「出手」时在持有者本次出手结束后变回）
 MORPH_STATUS = "变身"
-# 持有者死亡时清除的状态（阶段 0 已有战报：连携储备 5/5、隐身 12/12 在击杀那条记录清除）
-DEATH_CLEARED_STATUSES = frozenset(("连携储备", "隐身"))
-# 每完整回合全阵「获得[连携]」的次数上限：官方 EntryConfigXML【连携】原文
-# 「在己阵精灵出手后，立刻出手1次（1个完整回合内全阵精灵最多合计获得4次[连携]）」，
-# 而【连携储备】原文是「下1次出手后，获得[连携]」⇒ 储备转换也算一次「获得」，与直接授予共用这 4 次
-# （t33，2026-11-04 晚按官方原文回退了 t24 的「储备不占额度」+ 自造 COMBO_TOTAL_LIMIT 口径）。
-COMBO_GRANT_LIMIT = 4
+# 持有者死亡时清除的状态（`LINGCHU_ERA.death_cleared_statuses`）
+# 每完整回合全阵「获得[连携]」的次数上限（`LINGCHU_ERA.combo_grant_limit`；官方 EntryConfigXML【连携】
+# 「1个完整回合内全阵精灵最多合计获得4次[连携]」，而【连携储备】转换也算一次「获得」，共用这 4 次）
+# ——以上两类取值已迁到 aoqi_sim/eras/lingchu.py，本模块只 re-export。
 # 技能子句插件 ID（装配时为 子句:<raceId>:<normal/ultimate>:N）：变身时复制来源单位的、关闭持有者自身的
 SKILL_CLAUSE_ID = re.compile(r"^子句:\d+:(normal|ultimate):")
 # 异灵超杀的额外出手类型（规格第二节 A2）：不消耗异灵自身的气势
@@ -63,33 +68,15 @@ CONSUMED_STATUS_NAMES = (
 GIVER_EVENT_TYPES = frozenset(("状态", "状态结束", "灵盾", "灵盾减少", "回血", "气势", "伤害", "变身", "伴生"))
 # [血冠之力]首次达到 3 点给国王的选目标覆盖（持续 1 个完整回合）：按默认目标的横排打纵深最大的 1 位
 ROW_LAST_STATUS = "末位追击"
-SHENSHEN_SHIELD = 1000000
-SHENSHEN_ROUND_LIMIT = 5
-SHENSHEN_ROUND_COUNTER = "噬神灵界本回合次数"
-# 每个大回合开始时清零的计数名前缀（[净穹灵力]的移除额度、[无极灵力]的层数标记、
-# [血冠眷属]「上限1200点，每个大回合开始时重置」的每位持有者贡献额度、
-# [恒灭之境]「每个大回合仅触发1次」的己阵超杀次数计数）
-ROUND_RESET_PREFIXES = ("阵营净穹", "净穹", "无极", "血冠灵力", "恒灭计数")
-# 令「获得通灵之魂」减少的阵营资源：持有该资源的阵营每次正向获得通灵之魂前，先减去它的当前值
-# （[恒灭之境]：英雄技 306362，层数即减免点数；多个资源时相加，最低减到 0，见 RULE_STATUS）
-SOUL_GAIN_REDUCERS = ("恒灭之境",)
-# 精灵试用的白板精英（战报 raceId；外观为御界次元·龙尊）：只认这一个 raceId，不按名字判断
-WHITEBOARD_RACES = (166645,)
+# 噬神灵界（灵初专属）：盾值 / 每大回合上限 / 计数名，引擎从 `LINGCHU_ERA.metadata` 读（默认回退这三个常量）
+# 每个大回合开始时清零的计数名前缀（`LINGCHU_ERA.round_reset_prefixes`）
+# 令「获得通灵之魂」减少的阵营资源（`LINGCHU_ERA.soul_gain_reducers`）
+# 白板精英 raceId（`LINGCHU_ERA.whiteboard_races`）
 # 白板保底伤害的攻击修正：基础攻击 20 × 120 × 1.5 = 3600（不在面板里，见 RULE_STATUS「白板保底伤害」）
 WHITEBOARD_FLOOR_BASE = 3600
 # 白板保底伤害的百分数：每段 = floor((攻击 + 3600) × 5%) + 1
 WHITEBOARD_FLOOR_PERCENT = 5
-FORMATION_AFFIXES = {
-    1: (("超物攻", 0.05, "rate"),),
-    2: (("超魔攻", 0.05, "rate"),),
-    3: (("超物防", 0.10, "rate"), ("超魔防", 0.10, "rate")),
-    4: (("暴击率", 0.15, "flat"),),
-    5: (("防暴率", 0.20, "flat"),),
-    6: (("命中率", 0.20, "flat"), ("抵抗之力", 20, "power")),
-    7: (("闪避率", 0.20, "flat"), ("强化之力", 50, "power")),
-    8: (("破击率", 0.20, "flat"),),
-    9: (("格挡率", 0.20, "flat"),),
-}
+# 阵型加成表（`LINGCHU_ERA.formation_affixes`）
 
 
 def whiteboard_floor_damage(attack, multiplier=None):
@@ -156,6 +143,9 @@ class UnitState(object):
         self.unique_bonuses = set()               # 已生效过的「不可叠加」属性加成（积木 unique 字段）
         self.status_mods = dict                  # 由引擎替换为「当前状态携带的修正」，见 mods.py
         self.status_zone_mods = dict             # 由引擎替换为「独立乘区状态携带的修正」
+        # 时代资源（EraPack.resource_specs 里 scope="unit" 的那些）：{资源名: 当前值}。
+        # 灵初时代 resource_specs 为空 ⇒ 恒为空字典，不参与任何结算（零回归）。
+        self.era_resources = {}
 
     def mod(self, key):
         """战斗中修正项（伤害提升、受伤减少、暴伤提升、特殊属性等）= 定值 + 状态携带 + 本次生效的条件修正。"""
@@ -202,7 +192,24 @@ class Engine(object):
                  block_observer=None):
         self.input, self.warnings = normalize_input(battle_input)
         scene = self.input["scene"]
-        self.rules = merge_rules(scene["rules"])
+        # 时代包（EraPack）：输入顶层可选的 "era"（如 "example_next"），缺省 "lingchu" ——
+        # 既有输入不带该字段时行为完全不变；未知时代直接报错，不做静默回退。
+        self.era_id = self.input.get("era") or default_era_id()
+        try:
+            self.era = get_era(self.era_id)
+        except KeyError:
+            raise InputError("未注册的时代包：%s（已注册：%s）"
+                             % (self.era_id, "、".join(list_eras())))
+        # 三层规则合并：DEFAULT_RULES -> era.default_rules -> scene.rules（场景覆盖优先，
+        # 仍走 rules.merge_rules 的逐键覆盖与取值校验；灵初 era.default_rules 为空 ⇒ 结果不变）。
+        merged_rules = dict(self.era.default_rules or {})
+        merged_rules.update(scene["rules"] or {})
+        self.rules = merge_rules(merged_rules)
+        # 灵初专属机制（噬神灵界）的三个口径：由时代包 metadata 给出，缺省回退模块常量
+        meta = self.era.metadata or {}
+        self._shenshen_shield = meta.get("shenshen_shield", SHENSHEN_SHIELD)
+        self._shenshen_round_limit = meta.get("shenshen_round_limit", SHENSHEN_ROUND_LIMIT)
+        self._shenshen_round_counter = meta.get("shenshen_round_counter", SHENSHEN_ROUND_COUNTER)
         self.judge = judge or Judge(scene["seed"])
         self.max_events = max_events
         # 惰性缓存：按阵营的「开战固定生命加成」之和（见 opening_hp_bonus）与逐单位反推出的基础生命值上限
@@ -213,10 +220,18 @@ class Engine(object):
         self.pending_forced_psychics = {}
         # 重放的安全身份同步明细（不写 log，见 sync_identity）
         self.identity_syncs = []
+        # 状态簿必须在建立单位**之前**就绪：UnitState.stat() 会经 status_mods() 读 self.statuses，
+        # 而单位的时代资源（ResourceSpec.stat_scale）在 _new_unit 里就要按属性算初值。
+        # 2026-11-25 复核修复：此前 self.statuses 在单位循环之后才创建 ⇒ 任何带 stat_scale 的
+        # EraPack 都会在 Engine(...) 构造期抛 AttributeError（灵初 resource_specs 为空，不受影响）。
+        self.statuses = StatusBook()
         self.units = {}
         for spec in self.input["units"]:
             self._new_unit(spec)
         self.resources = {0: {}, 1: {}}
+        # 时代阵营资源（EraPack.resource_specs 里 scope="team" 的那些）：{阵营: {资源名: 当前值}}。
+        # 与开战输入里的 scene.resources 分开存放（后者是灵初的通灵之魂/闪避灵力等既有资源）。
+        self.team_era_resources = {0: {}, 1: {}}
         self.psychic_total = {0: 0, 1: 0}          # 阵营整场累计消耗的通灵之魂（通灵累计消耗条件使用）
         self.turn_actors = {0: [], 1: []}
         self.team_action_history = {0: [], 1: []}     # 各阵营整场的出手单位顺序（不随完整回合清空）
@@ -224,7 +239,6 @@ class Engine(object):
         for team in (0, 1):
             for name, r in scene["resources"][str(team)].items():
                 self.resources[team][name] = {"value": r.get("value", 0), "max": r.get("max")}
-        self.statuses = StatusBook()
         # 每个阵营「曾经持有过某状态」的单位（获得时记录，死亡或状态被移除后仍保留）：
         # 供条件 team.status_all_dead（「己阵所有带有[X]的精灵都死亡」）判断
         self.status_holders = {0: {}, 1: {}}
@@ -353,6 +367,8 @@ class Engine(object):
         self._preempt_turn = None
         # 本大回合 begin_round 已就绪可立即普攻的[抢占先机]持有者；大回合途中新获得的不加入本集合，留待下一大回合
         self._preempt_armed_uids = set()
+        # 时代子系统的初始化钩子（灵初三个子系统都是空实现 ⇒ 不产生任何事件、不改任何状态）
+        self._emit_era("on_init")
 
     @contextmanager
     def _giver_scope(self, uid):
@@ -419,6 +435,8 @@ class Engine(object):
         if zoned:
             u.status_zone_mods = (lambda uid: lambda: status_zone_mods(self.statuses.all(uid)))(u.uid)
         self.units[u.uid] = u
+        # 单位侧时代资源的初值（开战时静默播种，事件由 begin() 的 _init_era_resources 统一发）
+        self._seed_unit_era_resources(u)
         return u
 
     def _bind(self, plugins):
@@ -485,9 +503,13 @@ class Engine(object):
         绑定的 uid 记在 bound_psychics 里，供「己阵/敌阵生效通灵师」这类选择器使用。
         生效通灵技已设定却一个通灵师都没绑上时（阵型代码写了皮肤号又无法归一，或该阵营没有通灵师）
         要报 unsupported：此前是静默跳过，整场 0 次通灵却毫无提示。"""
-        active = (self.input.get("scene") or {}).get("active_psychic") or {}
         out = []
         self.bound_psychics = {0: [], 1: []}
+        # 通灵管理器是灵初时代专属：新世代（enable_lingchu_psychic=False）整体不启用，
+        # 既不绑定处理器也不报「没有匹配的通灵师」，零开销跳过。
+        if not self.era.enable_lingchu_psychic:
+            return out
+        active = (self.input.get("scene") or {}).get("active_psychic") or {}
         for spec in sorted(self.input["units"], key=lambda s: (s["slot"], s["uid"])):
             chosen = active.get(str(spec.get("team")))
             if spec.get("psychic") and chosen is not None and _int_or_none(spec["psychic"].get("skill_id")) != chosen:
@@ -602,6 +624,8 @@ class Engine(object):
         self._emit({"type": "开战"})
         self._apply_formation_affixes()
         self._refill_powers()
+        # 时代资源的开战初始化（灵初 resource_specs 为空 ⇒ 直接返回，不产生任何事件）
+        self._init_era_resources()
         # 按养成面板判断，不含关卡与阵型加成（同类的防暴率≥200% 规则已核对：关卡加成不计入）
         self.crit_threshold_units = {u.uid for u in self.units.values() if (u.panel.get("暴击率") or 0) >= 1.5}
         for team in (0, 1):
@@ -619,14 +643,20 @@ class Engine(object):
                                  % (team, len(dragons)), "龙尊觉醒")
             for u in dragons:
                 self.add_status(u.uid, Status("龙尊权能", "龙尊觉醒", tags=("正面",)), "龙尊觉醒")
+        # 携带/天觉召唤/书灵是灵初时代专属：由 era.enable_lingchu_carry 门控，
+        # 保持原有「书灵 → 开战钩子 → 天觉召唤」的精确顺序与事件流（零回归）。
         self._in_start = True
         try:
-            from . import carry_runtime
-            carry_runtime.before_opening(self)
+            if self.era.enable_lingchu_carry:
+                from . import carry_runtime
+                carry_runtime.before_opening(self)
             self.fire("开战")
-            carry_runtime.after_opening(self)
+            if self.era.enable_lingchu_carry:
+                from . import carry_runtime
+                carry_runtime.after_opening(self)
         finally:
             self._in_start = False
+        self._emit_era("on_battle_start")
         # 格挡之力只在开战按面板换算一次，放在开战钩子之后：团队格挡这类开战属性加成要算进来
         # （条件修正的格挡率不参与换算，它只在具体结算里生效）。
         for u in self.units.values():
@@ -663,7 +693,7 @@ class Engine(object):
             return
         self._formation_units.add(unit.uid)
         affix = self.input["scene"]["formation_affix"][str(unit.team)]
-        for stat, value, mode in FORMATION_AFFIXES.get(affix, ()):
+        for stat, value, mode in (self.era.formation_affixes or {}).get(affix, ()):
             if mode == "power":
                 unit.panel[stat] = (unit.panel.get(stat) or 0) + value
                 self._emit({"type": "效果", "effect": "属性加成", "unit": unit.uid, "key": stat,
@@ -726,15 +756,17 @@ class Engine(object):
         """大回合开始：按存活单位建队，灵初被动回满气势，再触发钩子（钩子可以改队列）。返回先手方。"""
         self.round = n
         self._emit({"type": "大回合开始"})
-        from . import carry_runtime
-        carry_runtime.begin_round(self)
+        if self.era.enable_lingchu_carry:
+            from . import carry_runtime
+            carry_runtime.begin_round(self)
+        self._reset_era_resources("round_begin")
         self.round_element_ults.clear()
         # 「本大回合内第几个己阵完整回合」按大回合重新数（[净化]类「第1、3个己阵完整回合结束时」）
         self.round_team_turns = {0: 0, 1: 0}
         for u in self.units.values():
             self.unit_counters[(u.uid, "本大回合超杀次数")] = 0
             self.unit_counters[(u.uid, "本大回合出手次数")] = 0
-            self.unit_counters[(u.uid, SHENSHEN_ROUND_COUNTER)] = 0
+            self.unit_counters[(u.uid, self._shenshen_round_counter)] = 0
         prefix, suffix = ROUND_SKILL_COUNTER.split("%d")
         for key in list(self.unit_counters):
             if key[1].startswith(prefix) and key[1].endswith(suffix):
@@ -742,7 +774,7 @@ class Engine(object):
         self._refill_powers()
         # 每大回合清零的单位/阵营计数（[净穹灵力]的移除额度、[无极灵力]的层数标记）
         for key in list(self.unit_counters):
-            if key[1].startswith(ROUND_RESET_PREFIXES):
+            if key[1].startswith(tuple(self.era.round_reset_prefixes or ())):
                 self.unit_counters[key] = 0
         # 「每个大回合开始时层数清空」的状态：带 CLEAR_ON_ROUND 参数的状态整份移除，层数随之归零
         # （第 4 批 G2，[无极灵力]）。用状态参数声明、由这里统一处理，不在引擎里写状态名特判。
@@ -793,6 +825,7 @@ class Engine(object):
             self.remove_status(u.uid, "生命补给", "生命补给")
         self._preempt_armed_uids.clear()
         self.fire("大回合开始")
+        self._emit_era("on_round_begin", n)
         # [抢占先机]：大回合开始时立刻普攻 1 次（大回合开始钩子里获得的当回合生效，其他时机获得的留到下 1 个
         # 大回合开始；2026-11-15 r26-l0-preempt-v3 实证：回合中由[钥启神光]获得的[抢占先机]在本回合后续常规回合
         # 仍放超杀而不提前消耗，留到下一大回合开始时插队普攻）；按完整回合计，立即开始、优先于常规队列。
@@ -829,6 +862,7 @@ class Engine(object):
             self._tick(uid, "大回合")
             if changed is not None and not self.statuses.has(uid, "属性被改"):
                 self.change_element(uid, original, "属性被改到期")
+        self._emit_era("on_round_end", self.round)
 
     def end_turn(self, side):
         """一方的一个完整回合结束：结束钩子 → 所有结束钩子结算后的钩子 → 该方状态按「完整回合」递减 → 连携计数清零。"""
@@ -858,6 +892,7 @@ class Engine(object):
         self.combo_used[side] = 0
         self.turn_actors[side].clear()
         self._emit({"type": "完整回合结束", "team": side, "team_turn": self.team_turns[side]})
+        self._emit_era("on_turn_end", side, self.team_turns[side])
 
     def begin_turn(self, side, uid=None, opener=None):
         """一方完整回合开始前：先触发「完整回合开始」时机（[命运渺远]解除计数用它递减），
@@ -886,6 +921,8 @@ class Engine(object):
                 head = (self._pending_turn_openers.get((side, uid)) or [None])[0]
                 if head is not None and head.get("opener") != "抢占先机":
                     opener_source = self._take_turn_opener(side, uid).get("source")
+        # 行动轮（完整回合）开始的资源重置：写在事件之前，让 on_turn_begin 读到清零后的值
+        self._reset_era_resources("turn_begin", team=side, uid=uid)
         self._emit({"type": "完整回合开始", "team": side, "team_turn": self.team_turns[side] + 1,
                     "opener": opener or "regular", "opener_source": opener_source})
         # 「完整回合内受到攻击次数」（[生灵赐福]判定）：每个完整回合开始清零；同一完整回合里的
@@ -893,6 +930,7 @@ class Engine(object):
         for unit in self.units.values():
             self.unit_counters[(unit.uid, ROUND_ATTACKED_COUNTER)] = 0
         self.fire("完整回合开始", event_team=side)
+        self._emit_era("on_turn_begin", side, self.team_turns[side] + 1)
         if side == self.last_turn_side:
             return
         self.last_turn_side = side
@@ -1232,7 +1270,8 @@ class Engine(object):
     def _attackable(self, unit):
         """能否被选为攻击目标：异灵（trial-32-D / trial-34-zx6855）与 ar=2 携带神使（2026-11-19 全语料
         is_chaser=True 7012/7076 skill isse=True 0/212 实证）均不进入受击候选池。"""
-        return (unit.spec.get("relation") or {}).get("kind") not in ("异灵", "神使")
+        return ((unit.spec.get("relation") or {}).get("kind")
+                not in tuple(self.era.non_living_kinds or ()))
 
     def pick_target(self, u, skill, report=True, exclude=(), allow_hidden_fallback=True,
                     ignore_focus=False):
@@ -1703,6 +1742,8 @@ class Engine(object):
 
     def miracle_plan(self, u):
         """超杀按持有的奇迹拆段的段序：持有词条[奇迹连打]的单位，按阵营释放顺序表取其持有的奇迹；否则为空。"""
+        if not self.era.enable_lingchu_miracle:
+            return []                             # 非灵初世代：奇迹五王整体不启用，零开销跳过
         if not self.statuses.has(u.uid, miracle_rules.MIRACLE_STATUS) or self.statuses.has(u.uid, MORPH_STATUS):
             return []                             # 变身中用的是来源单位的技能，不按自己的奇迹拆段
         held = self.miracle_held.get(u.uid, set())
@@ -1710,12 +1751,16 @@ class Engine(object):
 
     def grant_own_miracle(self, uid, name, source):
         """开战持有自己的专属奇迹（词条「X之奇迹」）：持有但尚未释放，不进释放顺序表。"""
+        if not self.era.enable_lingchu_miracle:
+            return
         self.miracle_own[uid] = name
         self.miracle_held[uid].add(name)
         self._emit({"type": "效果", "effect": "奇迹持有", "unit": uid, "miracle": name, "source": source})
 
     def bond_miracle(self, uid, source):
         """[灵初·奇迹共缔]：自己的专属奇迹追加到本阵营释放顺序表末尾，并让己阵其他五王获得它（不论存活与否）。"""
+        if not self.era.enable_lingchu_miracle:
+            return
         own = self.miracle_own.get(uid)
         if own is None:
             self.unsupported("灵初奇迹共缔的单位没有专属奇迹", source)
@@ -1781,6 +1826,8 @@ class Engine(object):
 
         [元素变化·进攻]等「整串消耗一次」的效果在这里结算（规格第一节第 3 条）；段内的变色已在各段结束时变回。
         """
+        if not self.era.enable_lingchu_miracle:
+            return
         self.fire("奇迹连打结束", actor=self.units[uid])
 
     def execute(self, u, kind, skill, targets=None, judgments=None, applied=None, from_queue=False, extra=None,
@@ -1834,6 +1881,10 @@ class Engine(object):
         extra：额外出手的类型（连击、二段连击、连携），常规出手为 None。target_count 为重放战报中的
         受击目标总数；省略时按 targets 数量计算。
         """
+        # 时代子系统的「出手前」钩子：新世代可以在这里消耗/生成时代资源（灵初子系统全部空实现 ⇒ 无事件）
+        action_ctx = {"kind": kind, "skill": skill, "targets": list(targets or ()),
+                      "from_queue": from_queue, "extra": extra, "target_count": target_count}
+        self._emit_era("on_action_before", u.uid, action_ctx)
         reinforced = self.statuses.get(u.uid, "强化出手")
         if reinforced is not None:
             skill = self._reinforced_skill(u, skill)
@@ -1929,6 +1980,8 @@ class Engine(object):
                             "skill_id": self.current_skill_id,
                             "queues": {str(k): list(v) for k, v in self.queue.snapshot().items()},
                         })
+                    # 时代子系统的「出手后」钩子（灵初子系统全部空实现 ⇒ 无事件、无状态改动）
+                    self._emit_era("on_action_after", u.uid, action_ctx)
 
     def _restore_pending_elements(self, duration):
         """「持续1次出手」的属性改写到期：变回原属性（[灵初亚咪]的「变为克制…的属性」）。"""
@@ -2174,6 +2227,9 @@ class Engine(object):
         """
         owner = self.units[owner_uid]
         if kind == "天觉契约":
+            if not self.era.enable_lingchu_carry:
+                self.unsupported("当前时代不支持天觉契约召唤", source)
+                return None
             from .carry_runtime import create_summon
             return create_summon(self, owner)
         existing = None if allow_multiple else next(
@@ -2210,6 +2266,7 @@ class Engine(object):
         self._emit({"type": "伴生", "unit": uid, "kind": kind, "owner": owner_uid, "slot": slot,
                     "source": source, "source_unit": source_uid, "race_id": template.get("race_id"),
                     "virtual_contract": template.get("virtual_contract")})
+        self._init_era_unit_resources(unit)
         return unit
 
     def grant_alien_ultimate(self, owner_uid, source):
@@ -2457,9 +2514,10 @@ class Engine(object):
                 continue
             if not self.statuses.has(u.uid, "待发连携"):
                 continue
-            if self.combo_used[u.team] >= COMBO_GRANT_LIMIT:
+            combo_limit = self.era.combo_grant_limit
+            if self.combo_used[u.team] >= combo_limit:
                 self._emit({"type": "效果", "effect": "额外出手", "unit": u.uid, "kind": "连携",
-                            "note": "本完整回合连携已达 %d 次" % COMBO_GRANT_LIMIT, "source": "待发连携"})
+                            "note": "本完整回合连携已达 %d 次" % combo_limit, "source": "待发连携"})
                 break
             self.consume_status(u.uid, "待发连携", "待发连携")
             self.combo_used[u.team] += 1
@@ -2594,10 +2652,12 @@ class Engine(object):
         # 白板精英的直接伤害是服务端保底 floor(5%×(攻击+3600))+1，与目标防御、增减伤、暴击、格挡都无关
         # （精灵试用 trial-9，见 RULE_STATUS「白板保底伤害」）。放在「双攻相等判不出类型」之前：白板双攻常设成
         # 相等，旧代码会把它整段记「不支持」。判定照常在下面按原顺序结算（随机数消耗顺序不变），只是不影响伤害值。
-        if self.rules["whiteboard_floor"] == "additive" and a.spec.get("race_id") in WHITEBOARD_RACES:
+        if (self.rules["whiteboard_floor"] == "additive"
+                and a.spec.get("race_id") in tuple(self.era.whiteboard_races or ())):
             return self._whiteboard_additive(a, t, multiplier, judgment, decision, dodge_bonus, skip_dodge,
                                              stats_a, stats_t, kind)
-        if self.rules["whiteboard_floor"] == "on" and a.spec.get("race_id") in WHITEBOARD_RACES:
+        if (self.rules["whiteboard_floor"] == "on"
+                and a.spec.get("race_id") in tuple(self.era.whiteboard_races or ())):
             if kind is None:
                 kind = clone_attack_kind(a.spec)     # 双攻相等：按图鉴职业十位（白板 job "32" → 魔）
             j = (dict(decision) if decision is not None else
@@ -2887,6 +2947,11 @@ class Engine(object):
                 late_down *= 1 - rate
             else:
                 zone_down *= 1 - rate
+        # 时代定制的伤害管线（EraPack.damage_pipeline）：为 None 时**绝不传 pipeline 参数**，
+        # 保证既与「未合入 pipeline 支持的 hit.py」100% 兼容，也让灵初的调用逐个字节不变。
+        pipeline_kwargs = {}
+        if self.era.damage_pipeline is not None:
+            pipeline_kwargs["pipeline"] = self.era.damage_pipeline
         value, notes = hit_damage(attack, defense, multiplier, a.mod("伤害提升"),
                                   t.mod("受伤减少"), j["critical"], j["block"], self.rules,
                                   hero_up=a.hero_up, hero_down=t.hero_down,
@@ -2895,7 +2960,7 @@ class Engine(object):
                                   damage_down=a.mod("伤害降低"),
                                   crit_bonus=a.mod("暴伤提升"),
                                   restraint=restraint, vigour=vigour, restraint_restore=restore,
-                                  late_up=late_up, late_down=late_down)
+                                  late_up=late_up, late_down=late_down, **pipeline_kwargs)
         return value, notes
 
     def restraint_coef(self, a, t, report=True, raw=False):
@@ -3339,12 +3404,13 @@ class Engine(object):
         if applied_value is not None and judgment is None and (event_hit["immune"] or damage_nullified):
             dealt = 0
         if self.statuses.has(target_uid, "噬神灵界"):
-            count = self.counter(target_uid, SHENSHEN_ROUND_COUNTER)
+            counter_name = self._shenshen_round_counter
+            count = self.counter(target_uid, counter_name)
             incoming = value if value is not None else dealt
-            if count < SHENSHEN_ROUND_LIMIT:
-                absorbed = min(SHENSHEN_SHIELD, max(0, incoming))
-                self.unit_counters[(target_uid, SHENSHEN_ROUND_COUNTER)] = count + 1
-                if absorbed < SHENSHEN_SHIELD:
+            if count < self._shenshen_round_limit:
+                absorbed = min(self._shenshen_shield, max(0, incoming))
+                self.unit_counters[(target_uid, counter_name)] = count + 1
+                if absorbed < self._shenshen_shield:
                     self.add_counter(target_uid, "吞噬灵力", 1, "噬神灵界")
                 self._emit({"type": "效果", "effect": "噬神护盾", "unit": target_uid,
                             "absorbed": absorbed, "source": "噬神灵界"})
@@ -3628,7 +3694,8 @@ class Engine(object):
         for status in list(self.statuses.all(t.uid)):
             # 「（下1次死亡后解除）」的状态（[断业标记] 7257）：死亡即移除，之后复活也不再有
             # [连携储备]、[隐身]：持有者死亡时清除（阶段 0：128 场战报 5/5、12/12）
-            if (status.params or {}).get("remove_on_death") or status.name in DEATH_CLEARED_STATUSES:
+            if ((status.params or {}).get("remove_on_death")
+                    or status.name in self.era.death_cleared_statuses):
                 self.remove_status_instance(t.uid, status, "死亡解除")
         self.queue.remove(t.uid)
         self._emit({"type": "死亡", "unit": t.uid, "by": a.uid})
@@ -3639,6 +3706,7 @@ class Engine(object):
         # 「己阵精灵死亡后」：每次死亡都发（区别于只在第一次发的「首次死亡」）。
         # event_team = 死亡方阵营，target = 死者（正义 7684 的[正义天平]按它结算三档）
         self.fire("己阵精灵死亡后", actor=a, target=t, event_team=t.team)
+        self._emit_era("on_unit_death", t.uid, a.uid)
         return damage_event
 
     def base_hp(self, uid):
@@ -3684,8 +3752,9 @@ class Engine(object):
             total = 0
         # 超级英雄技（7580/7588 的 almighty["hero"]）：与英雄技是两个独立来源，只算这一方自己的。
         # 延迟导入避免 engine ↔ carry_runtime 的循环（carry_runtime 只在运行时读 engine 实例）。
-        from . import carry_runtime
-        total += max(0, int(carry_runtime._hero_hp(self, team) or 0))
+        if self.era.enable_lingchu_carry:
+            from . import carry_runtime
+            total += max(0, int(carry_runtime._hero_hp(self, team) or 0))
         self._opening_hp_bonus[key] = total
         return total
 
@@ -4084,7 +4153,7 @@ class Engine(object):
         reducer = None
         if name == "通灵之魂" and delta > 0:
             active = [(res, self.resources[team].get(res, {}).get("value", 0))
-                      for res in SOUL_GAIN_REDUCERS]
+                      for res in (self.era.soul_gain_reducers or ())]
             total = sum(value for _res, value in active if value > 0)
             if total > 0:
                 reduced = min(delta, total)
@@ -4357,16 +4426,171 @@ class Engine(object):
             self.counters[key] += 1
         return True
 
+    # ---- 时代包（EraPack）：生命周期派发与通用资源接口 ----
+
+    def _emit_era(self, hook_name, *args, **kwargs):
+        """把生命周期钩子派发给 ``era.subsystems`` 里的所有子系统。
+
+        灵初的三个子系统都是**空实现**（只承载声明），所以这里派发不产生任何事件与状态改动；
+        新世代在自己的子系统里覆写钩子即可参与生命周期，**不需要改 engine.py**。
+        """
+        for subsystem in (getattr(self.era, "subsystems", ()) or ()):
+            handler = getattr(subsystem, hook_name, None)
+            if handler is None:
+                continue
+            handler(self, *args, **kwargs)
+
+    def _era_resource_event(self, scope, owner, name, before, after, reason, init=False):
+        """记录一条时代资源变化事件（type="时代资源"）；灵初时代不产生此类事件。"""
+        event = {"type": "时代资源", "scope": scope, "owner": owner, "resource": name,
+                 "before": before, "after": after}
+        if reason:
+            event["source"] = reason
+        if init:
+            event["init"] = True
+        return self._emit(event)
+
+    def _seed_unit_era_resources(self, unit):
+        """静默给单位播种时代资源初值（不开事件；开战事件由 _init_era_resources 统一发）。"""
+        specs = tuple(self.era.unit_resource_specs())
+        if not specs:
+            return
+        for spec in specs:
+            unit.era_resources[spec.name] = spec.compute_initial(unit)
+
+    def _init_era_resources(self):
+        """开战初始化：单位资源按最终属性校准、阵营资源取初值，并各记一条初始化事件。
+
+        ``era.resource_specs`` 为空时**直接返回** ⇒ 灵初不产生任何额外事件（零回归红线）。
+        """
+        specs = tuple(getattr(self.era, "resource_specs", ()) or ())
+        if not specs:
+            return
+        # 单位资源：阵型加成等开战修正已落地，按单位最终属性重算一次
+        for unit in sorted(self.units.values(), key=lambda u: (u.team, u.slot, u.uid)):
+            for spec in self.era.unit_resource_specs():
+                before = unit.era_resources.get(spec.name, spec.compute_initial(unit))
+                value = spec.compute_initial(unit)
+                unit.era_resources[spec.name] = value
+                self._era_resource_event("unit", unit.uid, spec.name, before, value, "开战", init=True)
+        # 阵营资源：初值（阵营资源不支持 stat_scale，compute_initial 的 unit 参数缺省）
+        for team in (0, 1):
+            bucket = self.team_era_resources.setdefault(team, {})
+            for spec in self.era.team_resource_specs():
+                value = spec.compute_initial()
+                bucket[spec.name] = value
+                self._era_resource_event("team", team, spec.name, value, value, "开战", init=True)
+
+    def _init_era_unit_resources(self, unit, reason="伴生登场"):
+        """动态生成单位（伴生/克隆等）补发时代资源初始化事件。
+
+        资源初值已由 _new_unit 里的 _seed_unit_era_resources 静默播种；这里只负责在日志里留一条
+        ``init`` 事件，让「单位何时带着多少时代资源入场」可从事件流复原。灵初 spec 为空 ⇒ 直接返回。
+        """
+        specs = tuple(self.era.unit_resource_specs())
+        if not specs:
+            return
+        for spec in specs:
+            value = unit.era_resources.get(spec.name, spec.compute_initial(unit))
+            self._era_resource_event("unit", unit.uid, spec.name, value, value, reason, init=True)
+
+    def _reset_era_resources(self, timing, team=None, uid=None):
+        """按 ``ResourceSpec.reset_on`` 重置资源。
+
+        - ``"round_begin"``：所有单位资源 + 双方阵营资源都回到初值；
+        - ``"turn_begin"``：只重置「该阵营的阵营资源」与「该行动者的单位资源」。
+
+        灵初时代没有带 reset_on 的资源 ⇒ 不产生任何事件。
+        """
+        specs = tuple(getattr(self.era, "resource_specs", ()) or ())
+        if not specs:
+            return
+        teams = (team,) if team in (0, 1) else (0, 1)
+        for spec in specs:
+            if spec.reset_on != timing:
+                continue
+            if spec.scope == "team":
+                for side in teams:
+                    bucket = self.team_era_resources.setdefault(side, {})
+                    value = spec.compute_initial()
+                    before = bucket.get(spec.name, value)
+                    bucket[spec.name] = value
+                    if value != before:
+                        self._era_resource_event("team", side, spec.name, before, value, "重置")
+                continue
+            if timing == "turn_begin":
+                targets = [self.units[uid]] if uid in self.units else []
+            else:
+                targets = sorted(self.units.values(), key=lambda u: (u.team, u.slot, u.uid))
+            for unit in targets:
+                value = spec.compute_initial(unit)
+                before = unit.era_resources.get(spec.name, value)
+                unit.era_resources[spec.name] = value
+                if value != before:
+                    self._era_resource_event("unit", unit.uid, spec.name, before, value, "重置")
+
+    # ---- 时代资源的公共读写接口（EraSubsystem / HandlerAPI / 测试与重放共用） ----
+
+    def unit_resource(self, uid, name, default=0.0):
+        """单位时代资源的当前值（没有该资源时返回 default）。"""
+        unit = self.units.get(uid)
+        if unit is None:
+            return default
+        return unit.era_resources.get(name, default)
+
+    def set_unit_resource(self, uid, name, value, *, reason=None):
+        """设置单位时代资源（按 spec 的上下限裁剪）并记一条事件；返回设置后的值。"""
+        unit = self.units[uid]
+        spec = self.era.get_resource_spec(name, scope="unit")
+        value = float(spec.clamp(value)) if spec is not None else float(value)
+        before = unit.era_resources.get(name, 0.0)
+        unit.era_resources[name] = value
+        self._era_resource_event("unit", uid, name, before, value, reason)
+        return value
+
+    def add_unit_resource(self, uid, name, delta, *, reason=None):
+        """增减单位时代资源（经 set_unit_resource 裁剪并记事件）；返回新值。"""
+        current = self.unit_resource(uid, name, 0.0)
+        return self.set_unit_resource(uid, name, current + float(delta), reason=reason)
+
+    def team_resource(self, team, name, default=0.0):
+        """阵营时代资源的当前值（没有该资源时返回 default）。"""
+        return self.team_era_resources.get(team, {}).get(name, default)
+
+    def set_team_resource(self, team, name, value, *, reason=None):
+        """设置阵营时代资源（按 spec 的上下限裁剪）并记一条事件；返回设置后的值。"""
+        spec = self.era.get_resource_spec(name, scope="team")
+        value = float(spec.clamp(value)) if spec is not None else float(value)
+        bucket = self.team_era_resources.setdefault(team, {})
+        before = bucket.get(name, 0.0)
+        bucket[name] = value
+        self._era_resource_event("team", team, name, before, value, reason)
+        return value
+
+    def add_team_resource(self, team, name, delta, *, reason=None):
+        """增减阵营时代资源（经 set_team_resource 裁剪并记事件）；返回新值。"""
+        return self.set_team_resource(team, name, self.team_resource(team, name, 0.0) + float(delta),
+                                      reason=reason)
+
     def _check_end(self):
         if not self.halt_on_end:
             return
+        # 时代子系统的特殊胜负裁定优先：任一子系统返回 (winner, reason) 就立刻结束
+        # （灵初三个子系统都返回 None ⇒ 行为与事件流零变化）。
+        for subsystem in (self.era.subsystems or ()):
+            result = subsystem.on_check_end(self)
+            if result:
+                winner, reason = result
+                raise _BattleOver(winner, reason)
         # 存活判定不计异灵（2026-10-09 秩序异灵修正规格 D）：一方只剩异灵时判负（异灵不可被攻击，
         # 不应让战斗继续）；其他伴生（克隆体）照常计入。
         # 2026-11-24：ar=2 携带神使同样不进受击候选池（_attackable，2026-11-19 全语料的 isse 实证），
         # 但它原本仍计存活 ⇒ 一方只剩神使时永远打不死，双方空挥到回合上限
         # （new-10-07-青年秩序 实测 100 回合 / 7 万事件）。与异灵同口径：不可攻击者不计存活；
         # 神使的主精灵还活着时，由主精灵本身计入存活，因此这里排除全部神使不会误判。
-        alive = {t: any(u.alive and (u.spec.get("relation") or {}).get("kind") not in ("异灵", "神使")
+        # 名单由时代包给出（灵初：异灵、神使），新世代可以声明自己的「不算存活」伴生类型。
+        non_living = tuple(self.era.non_living_kinds or ())
+        alive = {t: any(u.alive and (u.spec.get("relation") or {}).get("kind") not in non_living
                         for u in self.units.values() if u.team == t) for t in (0, 1)}
         if not alive[0] and not alive[1]:
             raise _BattleOver(1 - self.input["scene"]["challenger"], "双方同时全灭（挑战方判负，待验证）")

@@ -8,6 +8,7 @@ import importlib
 import pkgutil
 
 from ..plugins import TIMINGS
+from ..query import query_units
 
 
 def load_handlers():
@@ -92,6 +93,11 @@ class HandlerAPI(object):
         return self._engine.round
 
     @property
+    def era(self):
+        """当前世代（平行轨道 Track B 的 `Engine.era`）；引擎还没合并时安全返回 None。"""
+        return getattr(self._engine, "era", None)
+
+    @property
     def current_kind(self):
         return self._engine.current_kind
 
@@ -121,11 +127,48 @@ class HandlerAPI(object):
     def resource(self, team, name):
         return self._engine.resources.get(team, {}).get(name, {}).get("value", 0)
 
+    def unit_resource(self, uid, name, default=0.0):
+        """读取单位资源；Track B 的 `Engine.unit_resource` 尚未合并时返回 default。"""
+        getter = getattr(self._engine, "unit_resource", None)
+        if getter is None:
+            return default
+        return getter(uid, name, default)
+
+    def set_unit_resource(self, uid, name, value, *, reason=None):
+        """设置单位资源；引擎未提供接口时静默跳过（并行开发期间的兼容垫片）。"""
+        setter = getattr(self._engine, "set_unit_resource", None)
+        if setter is None:
+            return None
+        if reason is None:
+            return setter(uid, name, value)
+        return setter(uid, name, value, reason=reason)
+
+    def add_unit_resource(self, uid, name, delta, *, reason=None):
+        """增减单位资源；引擎未提供接口时静默跳过（并行开发期间的兼容垫片）。"""
+        adder = getattr(self._engine, "add_unit_resource", None)
+        if adder is None:
+            return None
+        if reason is None:
+            return adder(uid, name, delta)
+        return adder(uid, name, delta, reason=reason)
+
     def units(self, team=None, alive=True):
         """按 (阵营, 格子, uid) 排序的单位列表（只读使用）；team 为 None 时取双方，alive 为 True 时只取存活单位。"""
         out = [u for u in self._engine.units.values()
                if (team is None or u.team == team) and (not alive or u.alive)]
         return sorted(out, key=lambda u: (u.team, u.slot, u.uid))
+
+    def query(self, spec, *, actor_uid=None, event=None):
+        """按组合式查询 DSL（见 aoqi_sim/query.py）选目标，返回 uid 列表。
+
+        `actor_uid` 用于在不修改调用方 event 的前提下补充`actor`上下文（`anchor`/`exclude`
+        里的 "actor" 随之生效）：内部复制一份 event 再写入，调用方的 dict 不会被改动。
+        """
+        payload = event
+        if actor_uid is not None:
+            payload = dict(event) if isinstance(event, dict) else {}
+            payload["actor"] = self._engine.units.get(actor_uid)
+        return query_units(self._engine, self.owner_uid, self.team, spec, event=payload)
 
     def rule(self, key):
         """当前生效的规则项（只读），例如 ult_threshold。"""
