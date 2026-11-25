@@ -243,6 +243,7 @@ export async function render(c, query) {
   modeSelect.addEventListener("change", () => {
     state.mode = D.normalizeMode(modeSelect.value, D.DEFAULT_MODE);
     drawRules();
+    drawSelected();
   });
   biSelect.addEventListener("change", () => { state.bi = Number(biSelect.value); });
 
@@ -337,17 +338,21 @@ export async function render(c, query) {
   function selectedSummary() {
     const opponent = state.opponent;
     if (!opponent) return null;
+    const activeScene = D.sceneForMode(state.mode) || opponent.scene || "—";
     return el("div", {},
       el("h3", {}, opponent.name || "—", "　",
         el("span", { class: "muted" },
           (opponent.taskName ? opponent.taskName + " · " : "")
-          + "场景 " + (opponent.scene || D.sceneForMode(state.mode) || "—")
+          + "场景 " + activeScene
           + " · " + (opponent.rankText || "") + " · 战力 " + (opponent.powerText || "—")
           + (opponent.bi ? " · 防御之力 " + opponent.bi : ""))),
       el("div", { class: "rec-selected-body" },
         boardNode(opponent.formation, opponent.names),
         el("div", {},
           el("div", { class: "muted" }, "规则模式：" + ((D.modeInfo(state.mode) || {}).label || state.mode)),
+          opponent.kind === "live" && opponent.liveMode === "arena"
+            ? el("div", { class: "muted" }, "实时竞技场守阵（16_24_F）经典/传奇共用，推荐与场景以上方规则模式为准。")
+            : null,
           el("div", { class: "muted" }, "预算：" + state.budget
             + "；种子与候选由后端按档位决定。"),
           el("div", { class: "muted" }, "推荐结果只作模拟参考，不承诺真实胜率。"))));
@@ -470,7 +475,8 @@ export async function render(c, query) {
       opponentId: opponent.task && opponent.uid !== null && opponent.uid !== undefined
         ? opponent.task + ":" + opponent.uid : null,
       opponent: opponent.kind === "live" ? (opponent.message || null) : null,
-      scene: opponent.kind === "live" ? opponent.scene : null,
+      // 16_24_F 经典/传奇共用协议：scene 始终跟用户当前选中的规则模式走，不传守阵旧 scene
+      scene: D.sceneForMode(state.mode),
       captureFile: opponent.captureFile || null,
       // 排位防御之力：只有排位模式有意义（后端也会再校验一次）
       bi: state.mode === "ranked" ? state.bi : null,
@@ -636,6 +642,17 @@ export async function render(c, query) {
   }
 
   // 实时守阵
+  function syncModeFromLive(view) {
+    if (!view || !view.mode) return;
+    // 16_24_F 实时竞技场协议在经典（6+1）与传奇（5+1）里完全共用：
+    // 若用户已经处于传奇或经典模式，新到 arena 守阵时保留用户当前选择，不强行改回经典。
+    if (view.liveMode === "arena"
+        && (state.mode === "arena_legend" || state.mode === "arena_classic")) {
+      return;
+    }
+    state.mode = view.mode;
+  }
+
   function applyLive(view) {
     if (!view) return false;
     if (view.fingerprint && view.fingerprint === state.lastFingerprint) return false;
@@ -643,7 +660,7 @@ export async function render(c, query) {
     state.lastLiveAt = Date.now();
     if (state.autoFollow) {
       state.opponent = view;
-      if (view.mode) state.mode = view.mode;
+      syncModeFromLive(view);
       if (view.bi) state.bi = view.bi;
       modeSelect.value = state.mode;
       biSelect.value = String(state.bi);
@@ -685,7 +702,7 @@ export async function render(c, query) {
       state.autoFollow = true;
       liveToggle.checked = true;
       state.opponent = view;
-      if (view.mode) state.mode = view.mode;
+      syncModeFromLive(view);
       if (view.bi) state.bi = view.bi;
       modeSelect.value = state.mode;
       biSelect.value = String(state.bi);

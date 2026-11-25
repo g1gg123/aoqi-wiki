@@ -740,9 +740,9 @@ class JobManager(object):
                 mode=params["mode"])
             opponent = dict(selected["opponent"], defense_buff=params["bi"])
             meta = dict(selected["meta"], scene=arena_config.scene_of_mode(params["mode"]))
-        # 请求显式给了 mode、没显式给 scene 时，以 mode 对应场景为准：
-        # 守阵库条目可能来自另一套规则（如 ranked 下点传奇守阵），不能拿旧 task.scene 去撞 mode。
-        if not params.get("scene") and params.get("mode"):
+        # 推荐任务以用户选择的 mode 为准（16_24_F 实时协议本身不区分经典/传奇，前端或旧页可能带入
+        # 守阵来源的旧 scene，统一按 mode 映射到对应场景，避免跨模式点选/切模式报「模式与场景不一致」）。
+        if params.get("mode"):
             mode_scene = arena_config.scene_of_mode(params["mode"])
             if mode_scene:
                 scene = mode_scene

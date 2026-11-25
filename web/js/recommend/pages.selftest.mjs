@@ -450,6 +450,30 @@ check("交接后清掉 sessionStorage", !store.has("aoqi-recommend-handoff"));
 const handoffSelects = all(handoffBox).filter((node) => node.tagName === "SELECT");
 eq("交接模式下拉值", handoffSelects[0].value, "arena_legend");
 
+// 实时 16_24_F（经典/传奇共用）：已在传奇模式时读取实时竞技场守阵不覆盖为经典，提交 scene 跟随所选模式
+scenario.live = {
+  ok: true, available: true, live_mode: "arena", mode: "arena_classic", scene: "经典竞技场",
+  bi: null, fingerprint: "live-arena-legend-1", name: "龙骑士飞鹰探索", uid: 777,
+  formation: { ps: [{ p: 0, r: 7616 }], sc: {} }, names: { "7616": "阿瑞斯" },
+  opponent: { uid: 777, name: "龙骑士飞鹰探索", cf: { ps: "1#0#0#0#0#0#0#0#0" }, cl: [] },
+};
+const legendLiveBox = new FakeNode("div");
+await home.render(legendLiveBox, new URLSearchParams("mode=arena_legend"));
+const legendLiveSelects = all(legendLiveBox).filter((node) => node.tagName === "SELECT");
+button(legendLiveBox, "读取最新实时守阵").fire("click");
+await flushTicks(12);
+eq("传奇模式下读实时 16_24_F 保持传奇模式不被覆盖为经典", legendLiveSelects[0].value, "arena_legend");
+has("传奇模式下守阵卡片显示传奇场景", text(legendLiveBox), "场景 传奇竞技场");
+const prevCallCount = calls.length;
+button(legendLiveBox, "开始推荐").fire("click");
+await flushTicks(12);
+const livePost = calls.slice(prevCallCount).find((item) =>
+  item.url === "/api/recommend/jobs" && item.options && item.options.method === "POST");
+const livePostBody = livePost ? JSON.parse(livePost.options.body) : {};
+eq("传奇模式提交实时守阵推荐 mode=arena_legend", livePostBody.mode, "arena_legend");
+eq("传奇模式提交实时守阵推荐 scene=传奇竞技场（不残留经典竞技场）", livePostBody.scene, "传奇竞技场");
+scenario.live = null;
+
 // 空守阵库
 const emptyBox = new FakeNode("div");
 globalThis.fetch = async (url, options) => {

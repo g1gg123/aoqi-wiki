@@ -260,6 +260,18 @@ def test_run_recommend_mode_scene_and_explicit_bi(tmp_path):
     assert final["status"] == "completed", final["error"]
     assert captured["scene_name"] == "排位赛"
     assert captured["opponent"]["defense_buff"] == 22
+    # 16_24_F 经典/传奇共用协议：用户切到传奇竞技场（5+1）即使请求里残留旧 scene="经典竞技场"，
+    # 也应以 mode 为准映射为「传奇竞技场」，不炸模式与场景不一致
+    captured.clear()
+    manager_live = rj.JobManager(context_factory={"roster": ROSTER},
+                                 capture_dir=str(capture), runner=runner)
+    job_live = manager_live.start_recommend({
+        "mode": "arena_legend", "budget": "fast", "scene": "经典竞技场",
+        "opponent": _opponent(),
+    })
+    final_live = _wait(manager_live, job_live["job_id"])
+    assert final_live["status"] == "completed", final_live["error"]
+    assert captured["scene_name"] == "传奇竞技场"
 
 
 def test_run_sweep_passes_saved_bans_options():

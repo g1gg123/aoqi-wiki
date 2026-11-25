@@ -373,6 +373,7 @@ export function liveOpponentView(payload) {
   const mode = normalizeMode(source.mode, null);
   return {
     kind: "live",
+    liveMode: source.live_mode || "",
     name: source.name || "实时对手",
     uid: source.uid,
     mode,
