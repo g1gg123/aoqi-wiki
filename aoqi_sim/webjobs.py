@@ -164,18 +164,40 @@ def log_tail(job_dir, job_id, lines=80):
 
 # ---------------------------------------------------------------- 进程判活
 
+_WIN_KERNEL32 = None
+
+
+def _win_kernel32():
+    """独立 kernel32 WinDLL 实例并补齐 64 位句柄签名（不污染全局 ctypes.windll）。"""
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is None:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.GetExitCodeProcess.restype = wt.BOOL
+        k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+        k32.CloseHandle.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        _WIN_KERNEL32 = k32
+    return _WIN_KERNEL32
+
+
 def _pid_alive_windows(pid):
     """Windows：`OpenProcess` + `GetExitCodeProcess`，`STILL_ACTIVE`（259）算活。"""
     import ctypes
+    import ctypes.wintypes as wt
 
     process_query_limited_information = 0x1000
     still_active = 259
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    kernel32 = _win_kernel32()
+    handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
     if not handle:
         return False
     try:
-        code = ctypes.c_ulong()
+        code = wt.DWORD()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
             return False
         return code.value == still_active

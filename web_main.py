@@ -8,8 +8,10 @@ PVP 战报基准导出（/api/pvp-export/*）在同一个服务上无侵入挂�
 只多一层请求 handler 继承包装，不改 aoqi_sim/webserver.py；关闭服务时自动停掉 live / watch-dir 线程。
 """
 import argparse
+import faulthandler
 import os
 import sys
+import traceback
 
 from aoqi_sim.avatar_jobs import auto_enabled
 from aoqi_sim.model_jobs import auto_scan_enabled
@@ -83,6 +85,11 @@ def create_server(port=None, root=None, cache=None, roster_dir=None, capture_dir
 
 
 def main(argv=None):
+    # 开启原生崩溃堆栈输出：若遇到 C 扩展/ctypes 致命错误，终端会直接打印堆栈而不是无声闪退
+    try:
+        faulthandler.enable(all_threads=True)
+    except Exception:                                     # noqa: BLE001 - 无 stderr 时忽略
+        pass
     p = argparse.ArgumentParser(description="战报重放查看器与试用模拟器（只读，只监听本机）")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="端口，默认 8765")
     p.add_argument("--root", default=None, help="数据根目录，默认是程序目录下的 output")
@@ -110,20 +117,24 @@ def main(argv=None):
         print("端口 %d 无法使用（可能已被占用）：%s" % (a.port, e), file=sys.stderr)
         return 1
     print("重放查看器与试用模拟器已启动：http://127.0.0.1:%d/ （数据根目录 %s，按 Ctrl+C 停止）"
-          % (server.server_address[1], root))
+          % (server.server_address[1], root), flush=True)
     print("官方资源在第一次调用模拟接口时加载（缓存目录 %s，游戏端口 %d）；头像自动补齐：%s"
-          % (cache, a.port_game, "开（AOQI_AVATAR_AUTO_SYNC 未设为 0）" if auto else "关（AOQI_AVATAR_AUTO_SYNC=0）"))
+          % (cache, a.port_game, "开（AOQI_AVATAR_AUTO_SYNC 未设为 0）" if auto else "关（AOQI_AVATAR_AUTO_SYNC=0）"),
+          flush=True)
     print("新精灵自动探测：%s"
           % ("开（AOQI_MODEL_AUTO_SCAN 未设为 0；启动后后台扫描一次建模缺口）" if model_auto
-             else "关（AOQI_MODEL_AUTO_SCAN=0；仍可在网页里手动扫描/建模）"))
+             else "关（AOQI_MODEL_AUTO_SCAN=0；仍可在网页里手动扫描/建模）"), flush=True)
     manager = getattr(server, "pvp_export_manager", None)
     if manager is not None:
         print("PVP 基准导出：/api/pvp-export/status（基准目录 %s；校准集目录 %s）"
-              % (manager.benchmark_dir, manager.calibration_dir))
+              % (manager.benchmark_dir, manager.calibration_dir), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        print("收到中断信号（Ctrl+C），正在关闭查看器…", file=sys.stderr, flush=True)
+    except Exception:                                     # noqa: BLE001 - 异常退出时打印完整堆栈
+        traceback.print_exc()
+        return 1
     finally:
         server.server_close()
     return 0

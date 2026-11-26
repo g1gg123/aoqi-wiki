@@ -275,7 +275,13 @@ def sibling_handler_race(race_id, base_race_id, handler_races, texts_of, base_of
     if not matches:
         return None
     if len(matches) > 1:
-        _LOG.warning("单位 %s 有多个同本体处理器原文一致，取 %s", race_id, matches[0])
+        # 同一处理器模块声明了多个 RACE_IDS（如 race_6986 的 6986 与 7433）时实际指向同一实现，
+        # 不存在歧义，避免在多线程/多进程模拟时反复刷屏告警。
+        from .handlers import load_handlers
+        handlers = load_handlers()
+        distinct = {handlers[m] for m in matches if m in handlers}
+        if not (all(m in handlers for m in matches) and len(distinct) == 1):
+            _LOG.warning("单位 %s 有多个同本体处理器原文一致，取 %s", race_id, matches[0])
     return matches[0]
 
 

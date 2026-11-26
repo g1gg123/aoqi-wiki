@@ -60,6 +60,16 @@ def test_sibling_handler_race_chooses_smallest_and_warns(caplog):
     assert "单位 9002 有多个同本体处理器原文一致，取 9001" in caplog.text
 
 
+def test_sibling_handler_race_same_module_no_warning(caplog):
+    """同一处理器模块挂了多个 RACE_IDS（如 race_6986 的 6986 与 7433）时不应刷屏告警。"""
+    same_texts = ("普攻原文", "超杀原文", "天命原文")
+    texts = {7338: same_texts, 6986: same_texts, 7433: same_texts}
+    base_of = lambda race: 6984 if race in (6984, 6986, 7338, 7433) else race
+    result = sibling_handler_race(7338, 6984, {6986, 7433}, texts.get, base_of)
+    assert result == 6986
+    assert "有多个同本体处理器原文一致" not in caplog.text
+
+
 def _handler_module():
     module = types.ModuleType("test_skin_handler_9001")
     module.RACE_IDS = (9001,)
