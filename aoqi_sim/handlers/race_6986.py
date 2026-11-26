@@ -26,6 +26,12 @@ from ..status import Status
 
 SOURCE = "处理器 殛战神女 race6986"
 RACE_IDS = (6986, 7433)
+# 6984 族路由（R2-A1）：灵初雷 6984 与逆时空·殛战神女 6986 同本体同原文，处理器已按 6984 的实测
+# 口径实现全部效果（见下方 HANDLER_COVERED_CLAUSES 的三条天命原句与 on_round_start 的注释）。
+# 声明 BASE_RACE_IDS 后，`handlers.handler_for` 与 `assemble` 的 `_base_handler_races()` 会把
+# 图鉴 groupRaceId 归一到 6984 的皮肤（7338 等）与同本体变体稳定路由到本处理器，
+# 不再依赖「技能原文逐字一致」的 sibling_handler_race 兜底。
+BASE_RACE_IDS = (6984,)
 _JOB_PRIORITY = {"神盾": 0, "神平衡": 1, "神攻": 2, "神速": 3}
 
 # 处理器已经实现了同样效果、由装配处（assemble.take）登记为「已由处理器覆盖」的原句：
@@ -66,7 +72,10 @@ def register(api):
 
 
 def on_start(api, ctx):
-    api.unsupported("殛战神女：[龙尊觉醒]按极限战力选人未实现", SOURCE)
+    # 「[龙尊觉醒]按极限战力选人」已经实现（下面就是按职业优先级 + 极限战斗力挑决战之敌），
+    # 旧实现在这里每场无条件下发一条「未实现」的 unsupported，属于**虚假误报**：
+    # 它让 6984/6986/7433/7338 全族每场都对不上「unsupported 空」的门禁，也淹没了真正缺失的机制。
+    # R2-A1 起改为**只在真正缺数据时**才诊断（见下方 missing_power 分支），正常对局零上报。
     owner = ctx["owner"]
     enemies = api.units(team=1 - owner.team, alive=True)
     if not enemies:
@@ -77,6 +86,9 @@ def on_start(api, ctx):
                   if _JOB_PRIORITY.get(base_job(unit.spec.get("job")), len(_JOB_PRIORITY)) == priority]
     missing_power = [unit for unit in candidates if _power_max(unit) is None]
     if missing_power:
+        # 诊断只在**确实缺极限战斗力**时才发一次：此时只能按格子顺序选人（不是「未实现」，
+        # 而是官方数据不足），并如实说明退化口径。
+        api.unsupported("殛战神女：[龙尊觉醒]选人缺少敌阵极限战斗力，改按格子顺序选", SOURCE)
         target = min(candidates, key=lambda unit: (unit.slot, unit.uid))
     else:
         target = min(candidates, key=lambda unit: (-_power_max(unit), unit.slot, unit.uid))

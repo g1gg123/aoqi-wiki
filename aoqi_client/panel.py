@@ -143,14 +143,90 @@ def panel_from_codes(codes, base, cfg, star_plans, stage_plans, equip_names):
     return panel, warnings
 
 
+# 形态回退（R2-A2）比对用的养成元数据字段：这四项一起描述「这只精灵的养成模板长什么样」，
+# 官方对同一只精灵的本体与形态给的是同一份值（星神档位、元魂、天迹星轮、源兽神觉）。
+_FORM_META_FIELDS = ("recStarPower", "recBadgeIdStr", "astrolabeDefine", "sacredEquipmentInfo")
+
+
+def _int_or_zero(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _visible_in_book(pet):
+    """官方图鉴的 `canSeeinBook` 是否可见；字段缺失时按可见处理（旧桩数据/皮肤记录）。"""
+    if not isinstance(pet, dict):
+        return False
+    value = pet.get("canSeeinBook")
+    if value in (None, ""):
+        return True
+    return str(value).strip() not in ("0", "False", "false")
+
+
+def _form_base_race(race_id, dictionary):
+    """「不进图鉴的本体形态记录」→ 它的本体 raceId（形态键回退，R2-A2）。
+
+    官方把天觉/龙形态这类**本体形态**单独登记成一条图鉴记录（如 7581 寂灭·破坏圣龙、
+    7561 创始圣灵），它们与本体共用同一句天命技、同一套养成元数据，但 `canSeeinBook` 为 0、
+    `groupRaceId` 为 0（皮肤走 `groupRaceId`，形态不走），因此 `IdealProductionContents.PET_CONFIGS`
+    里只有本体的配方键。
+
+    判定只用官方字段，不写死任何编号：
+      1. 自身记录 `canSeeinBook` 为假（不进图鉴的从属/形态记录）；
+      2. 自身 `groupRaceId` 为 0（皮肤另有 `groupRaceId`，不在这里处理）；
+      3. raceId − 1 的记录在图鉴里**可见**；
+      4. 两者天命技号相同且非空；
+      5. 两者的四项养成元数据（`recStarPower`/`recBadgeIdStr`/`astrolabeDefine`/
+         `sacredEquipmentInfo`）逐字相同。
+    四条同时满足时返回 raceId − 1，否则返回 None（不猜）。真实资源里这条规则命中 198 条，
+    其中「自身无配方、本体有配方」的 39 条正是 7581/7561 这类形态；命中集里**没有任何一条**
+    出现「自身有配方且与本体配方不同」的情形（2026-11-26 离线核对），所以回退不会改变既有配方。
+    """
+    race = _int_or_zero(race_id)
+    if not race:
+        return None
+    pet = dictionary.get(str(race)) or {}
+    if not isinstance(pet, dict) or _visible_in_book(pet):
+        return None
+    if _int_or_zero(pet.get("groupRaceId")):
+        return None
+    legend = pet.get("legendSkillNo")
+    if legend in (None, "", 0, "0"):
+        return None
+    parent = dictionary.get(str(race - 1)) or {}
+    if not isinstance(parent, dict) or not _visible_in_book(parent):
+        return None
+    if parent.get("legendSkillNo") != legend:
+        return None
+    for field in _FORM_META_FIELDS:
+        value, base_value = pet.get(field), parent.get(field)
+        if value in (None, "") or base_value in (None, ""):
+            return None
+        if str(value) != str(base_value):
+            return None
+    return race - 1
+
+
 def template_key(race_id, dictionary):
-    """模板配方的键：图鉴 groupRaceId 非 0 时用它（皮肤/形态归到本体），否则用 raceId。"""
+    """模板配方的键：图鉴 groupRaceId 非 0 时用它（皮肤/形态归到本体），否则用 raceId。
+
+    本体形态记录（7581 寂灭·破坏圣龙 / 7561 创始圣灵 这类 `canSeeinBook=0` 且没有
+    `groupRaceId` 的记录）在 `PET_CONFIGS` 里没有自己的配方键，按官方字段回退到
+    raceId − 1 的本体（判定见 `_form_base_race`，纯数据驱动、不写死编号）。
+    """
     pet = dictionary.get(str(race_id)) or {}
     try:
         group = int(pet.get("groupRaceId") or 0)
     except (TypeError, ValueError):
         group = 0
-    return str(group or race_id)
+    if group:
+        return str(group)
+    form_base = _form_base_race(race_id, dictionary)
+    if form_base is not None:
+        return str(form_base)
+    return str(race_id)
 
 
 def template_codes(recipe, template_id, gift_names, wildcard_converted=True):

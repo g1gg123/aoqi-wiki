@@ -3119,6 +3119,12 @@ def _roster_unit(src, pet, slot, warnings, extra=None, cfg_out=None):
     power_max = _number(pet.get("power_max"))
     if power_max is not None:
         unit["power_max"] = power_max
+    # E1 闭环（R2-A1）：我方 PVP 背包单位与对手/模板路径**同源**补攻击类型。
+    # 面板双攻相等（常见于 7629 问道无生·极 一类「双攻同值」强卡）时，引擎按「双攻相等判不出
+    # 伤害类型」整段跳过伤害、并把「attack_kind 缺失」写进 unsupported；这里按图鉴官方职业补齐。
+    # 延迟导入避免模块顶层循环（lineup 依赖 inputs）。
+    from .lineup import _fill_attack_kind
+    _fill_attack_kind(src, unit)
     return unit
 
 

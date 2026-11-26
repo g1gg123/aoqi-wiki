@@ -237,6 +237,27 @@ def _base_handler_races():
 _BASE_HANDLER_RACES = None
 
 
+def base_handler_race(base_race_id, handler_races):
+    """本体 raceId → 声明了该本体 BASE_RACE_IDS 的处理器给自己注册的 raceId（没有则 None）。
+
+    只在本体 raceId **自身没有注册处理器**时由装配使用：6248/6362/7560 这类处理器
+    把自己也写进了 RACE_IDS，它们走的是精确命中分支，不会落到这里。
+    """
+    base = _race_number(base_race_id)
+    if not isinstance(base, int):
+        return None
+    from .handlers import load_handlers
+    registry = load_handlers()
+    for candidate in sorted(set(handler_races or ())):
+        mod = registry.get(candidate)
+        if mod is None or base not in (getattr(mod, "BASE_RACE_IDS", ()) or ()):
+            continue
+        if base in getattr(mod, "RACE_IDS", ()):
+            continue                                  # 本体自己已注册：交给精确命中分支
+        return _race_number(candidate)
+    return None
+
+
 def sibling_handler_race(race_id, base_race_id, handler_races, texts_of, base_of=None):
     """同本体的处理器与单位三段技能原文都相同时，返回最小处理器 raceId。
 
@@ -474,6 +495,15 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
     handled_race = race_id if race_id in handler_races else None
     if handled_race is None and base_race in handler_races and base_race in _base_handler_races():
         handled_race = base_race                 # 处理器声明了 BASE_RACE_IDS：同本体的皮肤也用它
+    base_alias = None
+    if handled_race is None and base_race in _base_handler_races() and base_race not in handler_races:
+        # 本体 raceId 自身**没有注册处理器**、但某个处理器把本体写进了 BASE_RACE_IDS 时，
+        # 用它注册的那个 raceId 处理该单位（R2-A1：6984 族 → handler:6986）。
+        # 6248/6362/7560 这些「本体本身已注册」的处理器永远不会命中这一条，
+        # 既有装配结果与 alias 记录逐位不变。
+        base_alias = base_handler_race(base_race, handler_races)
+        if base_alias is not None:
+            handled_race = base_alias
     if handled_race is None:
         alias = sibling_handler_race(race_id, base_race, handler_races, texts_of, base_of)
         if alias is not None:
@@ -481,6 +511,9 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             if handler_aliases is not None:
                 handler_aliases.append({"uid": unit.get("uid"), "race_id": race_id,
                                         "handler_race": alias, "reason": "同本体技能原文一致"})
+    if base_alias is not None and handler_aliases is not None:
+        handler_aliases.append({"uid": unit.get("uid"), "race_id": race_id,
+                                "handler_race": base_alias, "reason": "同本体（BASE_RACE_IDS）"})
     handled = handled_race is not None
     # 处理器声明 TRANSLATE_SKILLS 时只负责天命，普攻/超杀/技能簿子句照常翻译（如昆吾的「出手后，获得[连击]」）
     translate_skills = handled and _handler_translates_skills(handled_race)

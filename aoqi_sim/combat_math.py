@@ -57,6 +57,28 @@ def _int_or_none(value):
         return None
 
 
+def first_element_part(value):
+    """复合属性取首个非空成分；单值原样返回（克制查表键解析，见 Engine 的同名说明）。
+
+    战报 `fighters[].race_type_ids` 有多个值时（如弥梦离 6917 的 `[10023, 23]`），装配把
+    `element` 写成逗号串（`"10023,23"`）；而官方克制表 `scene.restraint.coeffs` 只有单一属性
+    键，直接查表必然落到「未收录」分支并按 1.0 计。这里只做查表键的解析，**不改**
+    `unit.element` 本体（`element` 在幻元技 / 元素技 / 克制变色里另有语义）。
+
+    口径依据（trial-28-A 双向真机判定，2026-11-26）：取首成分 10023 时
+    `0:3300(26) -> 1:3284(10023,23)` = 2,164,164，与真机逐位相等；取末成分 / 取各成分最大 /
+    各成分连乘三种口径全部偏离（+44.7% / +44.7% / −33.5%）。三属性场景未取证。
+
+    M1（R2-A1）：本函数从 `engine._first_element_part` 提升为公共实现，引擎侧保留
+    `_first_element_part = first_element_part` 别名以兼容既有引用与单测；行为逐位不变。
+    """
+    if isinstance(value, str) and "," in value:
+        for part in value.split(","):
+            if part.strip():
+                return part.strip()
+    return value
+
+
 def apply_ops(ran, ops):
     """把预测值的后处理按顺序套到区间两端；任一端为 None 时整个区间作废。"""
     if any(x is None for x in ran):

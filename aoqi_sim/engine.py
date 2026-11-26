@@ -44,8 +44,8 @@ from .eras.lingchu import (COMBO_GRANT_LIMIT, DEATH_CLEARED_STATUSES, FORMATION_
 # ---- 物理瘦身（Track C）：纯数值公式与单位状态已迁出，这里原位 re-export ----
 # 外部（replay.py / mods.py / handlers/ / tools/ / 既有测试）对下列名字的 import 与属性访问全部不变。
 from .combat_math import (WHITEBOARD_FLOOR_BASE, WHITEBOARD_FLOOR_PERCENT, _f32, _int_or_none,
-                          apply_ops, break_extra, damage_components, predict_with_conditions,
-                          source_zone_components, whiteboard_floor_damage)
+                          apply_ops, break_extra, damage_components, first_element_part,
+                          predict_with_conditions, source_zone_components, whiteboard_floor_damage)
 from .unit_state import UnitState
 
 REPEAT_PREFIX = "连续出手:"                  # 待执行额外出手里「连续出手」带上原技能类别，如 连续出手:ultimate
@@ -98,23 +98,9 @@ class _BattleOver(Exception):
 # from aoqi_sim.engine import UnitState / _f32 / whiteboard_floor_damage 全部仍然有效。
 
 
-def _first_element_part(value):
-    """复合属性取首个非空成分；单值原样返回。
-
-    战报 `fighters[].race_type_ids` 有多个值时（如弥梦离 6917 的 `[10023, 23]`），装配把
-    `element` 写成逗号串（`"10023,23"`）；而官方克制表 `scene.restraint.coeffs` 只有单一属性
-    键，直接查表必然落到「未收录」分支并按 1.0 计。这里只做查表键的解析，**不改**
-    `unit.element` 本体（`element` 在幻元技 / 元素技 / 克制变色里另有语义）。
-
-    口径依据（trial-28-A 双向真机判定，2026-11-26）：取首成分 10023 时
-    `0:3300(26) -> 1:3284(10023,23)` = 2,164,164，与真机逐位相等；取末成分 / 取各成分最大 /
-    各成分连乘三种口径全部偏离（+44.7% / +44.7% / −33.5%）。三属性场景未取证。
-    """
-    if isinstance(value, str) and "," in value:
-        for part in value.split(","):
-            if part.strip():
-                return part.strip()
-    return value
+# M1（R2-A1）：复合属性查表键的解析已提升为 `combat_math.first_element_part`，这里保留同名别名，
+# 既有引用（`from aoqi_sim.engine import _first_element_part`、单测与引擎内部调用点）全部仍然有效。
+_first_element_part = first_element_part
 
 
 class Engine(object):
@@ -3301,12 +3287,35 @@ class Engine(object):
             self.fire("免疫触发后", actor=actor, target=target, event_hit=event_hit, event_damage=damage,
                       event_hp_loss=hp_loss)
 
+    # 「非直接伤害」归零（R2-A2，灵初被动第 3 条「受到的非直接伤害降为0」）：
+    # 官方口径把「非直接伤害」定义在客户端 `BufferConsts.BUFF_HARM_SOURCE`（`bhs` 来源名族：
+    # 爆炸/烧伤/冻伤/电伤/中毒/溅射/…/反弹…）；引擎目前只有 `splash` 一个通道属于这一族，
+    # 因此**只在该通道**归零，不写进 `_apply_damage`（那里同时服务直接伤害与毁灭伤害）。
+    # **毁灭伤害明确不属于该族**（A 级真机证据：e1-a 43956707098 #5/#11/#17 与 e1-b 43956707341
+    # #5，茜茜 7156 的 207156 打带[灵初被动]的 7573 照常掉血，比值 0.82 = 神圣守护 18%；
+    # 见 docs/research/机制手册/L1-灵初被动.md §7.4 与 plugins/entries/灵初被动.json 的 note）。
+    # F1–F4 门禁实测：只改 splash 不改变任何一场（95 场里 splash 通道 0 次命中），
+    # 若把归零写进 destroy/_apply_damage 会立刻让 463 段毁灭伤害退步，故不做。
+    NON_DIRECT_DAMAGE_TYPES = ("溅射",)
+
+    def _lingchu_nullifies(self, t, damage_type, source=None):
+        """目标带[灵初被动]且该通道属于「非直接伤害」族时返回 True（本次伤害降为 0）。"""
+        if damage_type not in self.NON_DIRECT_DAMAGE_TYPES:
+            return False
+        if t is None or not self.statuses.has(t.uid, "灵初被动"):
+            return False
+        return True
+
     def splash(self, actor_uid, target_uid, rate=None, value=None, source="溅射"):
         """溅射伤害（规格 §3.1 E6）：不吃格挡与暴击的单段结算，只走最终减伤与灵盾。
 
         「下1次攻击后，令目标身后1位精灵受到[溅射伤害·50%]」（英雄技 307690 的[果宝七星剑]）：
         伤害 = rate × 攻击方双攻最大值（或显式 value）；【推定】沿用「毁灭伤害」的减伤口径（先灵盾后生命），
         不参与格挡/暴击判定（原文只说「受到溅射伤害」）。
+
+        **灵初被动（R2-A2）**：溅射属于官方「非直接伤害」族（客户端 `BufferConsts.BUFF_HARM_SOURCE`
+        的「溅射」来源名），所以目标带[灵初被动]时本次伤害**降为 0**（不扣盾、不扣血、不触发死亡），
+        但照常返回 0 并结束本次结算；毁灭伤害**不在**该族，本函数之外的 `destroy` 不受影响。
         """
         if target_uid not in self.units or not self.units[target_uid].alive:
             return None
@@ -3315,6 +3324,15 @@ class Engine(object):
             attack = max(actor.stat("超物攻") or 0, actor.stat("超魔攻") or 0)
             value = math.floor(rate * attack)
         amount = math.floor(value)
+        if self._lingchu_nullifies(target, "溅射", source):
+            # 归零也照常发一条伤害事件（value=0），这样重放/记录侧能看到「这一次被归零」，
+            # 而不是凭空少了一条段。
+            self._apply_damage(actor, target, 0, source,
+                               {"predicted": 0, "critical": False, "block": False, "injected": False,
+                                "kind": None, "notes": ["灵初被动：非直接伤害降为 0"],
+                                "damage_type": "溅射"})
+            self._check_end()
+            return 0
         self._apply_damage(actor, target, amount, source,
                            {"predicted": amount, "critical": False, "block": False, "injected": False,
                             "kind": None, "notes": ["溅射伤害 %s" % amount],

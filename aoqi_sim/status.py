@@ -17,6 +17,12 @@ CLEAR_ON_ROUND = "clear_on_round"
 # 同一次完整出手内同一个 group 只结算一次（跨出手不累计）。
 PER_ACTION = "per_action"
 WIDE_ATTACK_STATUS = "广域打击"
+# 到期型状态「同源重挂累加持续回合」的白名单（实现见 StatusBook.add 的累加分支）：
+# · [集中·全体]：2026-11-19 真机实证（next-e2b-7346 3/3 + e3b-7395 2/2 + 全语料 5 载体 165 次）
+#   ＋ 2026-11-20（l3-r2-03-6913-stack 2/2）。
+# · [执辉圣骑]：2026-11-26 真机 A 级（l3tg-b1-1，1v1）。
+# M3（R2-A1）：常量本体迁到这里（原先只定义在 clauses.py），clauses.py 改为从本模块导入并保留同名符号。
+ACCUMULATE_DURATION_STATUSES = frozenset(("集中·全体", "执辉圣骑"))
 # 战报里能直接看到「谁获得」的状态：状态名 → 显示串 buffId。
 # 重放按它把随机选人的结果同步成战报的结果（见 replay._report_status_gains 与 plugins._random_pick）。
 # 依据：精灵试用 big-1d-ares 4 场、30 次超杀 207616，[连携储备] 在结算后显示串里是 buffId 40165
@@ -244,7 +250,7 @@ class StatusBook(object):
                 # 「可叠加回合数」：同一状态、同一计法时把剩余回合数相加（7698 的[爆浆魔能]；
                 # 与[集中·全体]的到期型累加是两条独立分支，后者行为不变）
                 old.duration["left"] += status.duration["left"]
-            elif status.name in ("执辉圣骑", "集中·全体") and status.duration["unit"] in (
+            elif status.name in ACCUMULATE_DURATION_STATUSES and status.duration["unit"] in (
                     "对方完整回合", "完整回合"):
                 # 到期型同名状态同源重挂时**累加**持续回合，非取 max：
                 # · [集中·全体]：2026-11-19 真机实证（next-e2b-7346 3/3 + e3b-7395 2/2 + 全语料

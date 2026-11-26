@@ -10,7 +10,7 @@ from .skills import PARAM_SCALE, parse_param
 from .stat import FALLBACK_NONE, FALLBACK_PARAMS, FALLBACK_REPLACE
 from .jobs import BASE_JOBS
 from .mods import ULTIMATE_COUNTER
-from .status import PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, VALUE_KEYED
+from .status import ACCUMULATE_DURATION_STATUSES, PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, VALUE_KEYED
 
 # 「出手后」映射到引擎的「出手结算后」：基础气势（超杀清零）与「持续N次出手」的递减都在「出手后」钩子之后，
 # 技能文字里的出手后效果应在它们之后生效（与雷 race6986 的处理一致）。
@@ -455,10 +455,10 @@ _STATUSES = {
 }
 # 这些词条状态本身永久（原句的持续时间只修饰同句的其他状态，白骑士 7188 的[净邪断魄]）
 PERMANENT_ENTRY_STATUSES = frozenset(("净邪断魄",))
-# 到期型状态「同源重挂累加持续回合」（实现见 status.StatusBook.add）：这类状态的「可触发N次」修饰的是
-# 效果被触发 N 次、每次各发一份（3 份并行、各持 N 个完整回合），不能翻成 limit.per_battle
-# —— 那会把状态在第 N 次后永久掐掉，之后的受击不再结算。
-ACCUMULATE_DURATION_STATUSES = frozenset(("集中·全体", "执辉圣骑"))
+# 到期型状态「同源重挂累加持续回合」的白名单（实现见 status.StatusBook.add，常量本体已迁到 status.py）；
+# 这类状态的「可触发N次」修饰的是效果被触发 N 次、每次各发一份（3 份并行、各持 N 个完整回合），
+# 不能翻成 limit.per_battle —— 那会把状态在第 N 次后永久掐掉，之后的受击不再结算。
+# M3（R2-A1）：这里只**导入复用**（见文件顶部 from .status import），不再重复定义。
 # 这些状态原句写「持续N次攻击」时，含义是「由词条在攻击后自行移除」，不按出手时长递减：
 # [焚烬封魔]（炎龙侠 7004）在持有者出手前把倍率封顶，攻击后逐个目标结算毁灭伤害，整次出手结算后移除（1 次攻击 = 1 次出手）
 _ATTACK_SCOPED_STATUSES = frozenset(("焚烬封魔",))
