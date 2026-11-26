@@ -117,6 +117,21 @@ def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _first_element_part(value):
+    """复合属性取值 → 首成分（去掉首尾空白后按逗号取第一段）。
+
+    Phase 2（C1）：官方属性编号是单一数字（21–28 等），但下游可能拼成 `"10023,23"` 这类复合串；
+    查 `restraint.coeffs` 必须用**单个属性编号**，拿整串查会静默落到 `or 1.0`（当成无克制）。
+    与 engine-opt 的 P0-1 完全同一判据：只拆首个逗号段，其他段丢弃。
+    """
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    return text.split(",")[0].strip()
+
+
 def search_preset(name="standard", **overrides):
     """三档搜索预算 + 单项覆写 → dict（非法档位抛 ValueError，中文原因）。"""
     if name not in SEARCH_PRESETS:
@@ -303,12 +318,14 @@ def build_counter_pool(src, roster, frequency=None, base_of=None, bans=None):
 
     frequency：可选 {本体: 权重}，给 flex_meta 加「高频强力位」偏好（守阵出现次数等）。
     Phase 4：bans 里的本体（含皮肤归并）不进任何对策池 —— 单卡替换绝不产出被禁精灵。
+    Phase 2（P0-2）：名称改用原始图鉴记录的 orgName（旧口径 race_info 的 name 也来自 orgName，
+    这里显式走 roster_maps_full 的 full，替换提示里才能出现真名而不是编号）。
     返回 {"units": {tag: [unit…]}, "summary": {…}}；unit = {race, name, power, base, tags}；
     每类按 (frequency, power) 降序，最多保留 POOL_LIMIT 只。
     """
     from . import arena_config
 
-    info, by_base, base_of_fn, bases = cand_mod.roster_maps(src, roster)
+    info, by_base, base_of_fn, bases, full = cand_mod.roster_maps_full(src, roster)
     base_of = base_of or base_of_fn
     item = arena_config.normalize_bans(bans)
     banned_ids = arena_config.expand_banned_species(item, base_of)
@@ -320,9 +337,8 @@ def build_counter_pool(src, roster, frequency=None, base_of=None, bans=None):
         pets = by_base.get(base) or []
         power = max([_number(pet.get("power_max")) or _number(pet.get("power")) or 0.0
                      for pet in pets] or [0.0])
-        name = (bases.get(base) or {}).get("name")
-        if not name:
-            name = ((src.get("dictionary") or {}).get(str(base)) or {}).get("orgName") or str(base)
+        name = ((full or {}).get(base) or {}).get("orgName") \
+            or (bases.get(base) or {}).get("name") or str(base)
         units.append({"race": base, "name": name, "power": float(power),
                       "tags": match_tags(skill_texts(src, base)),
                       "frequency": float(frequency.get(base) or 0.0)})
@@ -432,7 +448,8 @@ class SearchContext(object):
         self.scene_name = scene_name or (self.mode_rule.scene if self.mode_rule else None)
         self.cache = cache
         self.log = log or (lambda *_args, **_kwargs: None)
-        self.info, self.by_base, self.base_of, self.bases = cand_mod.roster_maps(src, roster)
+        (self.info, self.by_base, self.base_of, self.bases,
+         self.full) = cand_mod.roster_maps_full(src, roster)
         self.banned_species = arena_config.expand_banned_species(self.bans, self.base_of)
         self.hero_priority = tuple(hero_priority or cand_mod.HERO_PRIORITY)
         self.powers = self._owned_powers()
@@ -546,10 +563,11 @@ class SearchContext(object):
                                                 "rejected": 0})
         stats["generated"] += 1
         self.generated += 1
+        parent_affix = parent.get("affix") if isinstance(parent, dict) else None
         try:
             code, decoded, notes, errors, _repaired = cand_mod.validate_lineup(
                 self.src, self.roster, plan, mode=self.mode, bans=self.bans,
-                power_of=self.power_of)
+                power_of=self.power_of, affix=parent_affix)
         except Exception as exc:                       # noqa: BLE001 - 单步变异失败不能拖垮搜索
             stats["rejected"] += 1
             self.rejected += 1
@@ -578,7 +596,8 @@ class SearchContext(object):
                 "mutation_note": note}
         if extra_meta:
             meta.update(extra_meta)
-        return {"code": code, "signature": signature, "affix": None, "source": "search",
+        return {"code": code, "signature": signature,
+                "affix": 0 if parent_affix is None else int(parent_affix), "source": "search",
                 "label": label, "meta": meta, "lineup": cand_mod.lineup_of_code(decoded),
                 "warnings": list(notes), "roundtrip_ok": True, "decoded": decoded,
                 "operator": operator, "parent_code": meta["parent_code"],
@@ -819,15 +838,22 @@ class SearchContext(object):
         return out
 
     def _attribute_order(self, attributes):
-        """幻元技属性下标的优先顺序：先按「对守阵属性更占优」排，再按下标升序。"""
+        """幻元技属性下标的优先顺序：先按「对守阵属性更占优」排，再按下标升序。
+
+        Phase 2（C1）：复合属性（如 `"10023,23"`）先拆首成分再查克制表——旧口径直接拿整串查
+        `restraint.coeffs`，查不到就静默按 1.0（无克制）估算，等于把复合属性当普通属性。
+        与 engine-opt 的 P0-1 同源：只在**查表键**上拆段，属性本身原样保留。
+        """
         coeffs = ((self.src.get("restraint") or {}).get("coeffs") or {})
-        elements = [str(item) for item in (self.enemy.get("elements") or {})]
+        elements = [_first_element_part(item) for item in (self.enemy.get("elements") or {})]
+        elements = [item for item in elements if item]
         scores = {}
         for index, attribute in enumerate(attributes or ()):
+            key = _first_element_part(attribute)
             attack = defense = 0.0
             for element in elements:
-                attack += float(((coeffs.get(str(attribute)) or {}).get(element)) or 1.0)
-                defense += float(((coeffs.get(element) or {}).get(str(attribute))) or 1.0)
+                attack += float(((coeffs.get(key) or {}).get(element)) or 1.0)
+                defense += float(((coeffs.get(element) or {}).get(key)) or 1.0)
             scores[index] = round(attack - defense, 6)
         return sorted(range(len(attributes or ())),
                       key=lambda index: (-scores.get(index, 0.0), index))

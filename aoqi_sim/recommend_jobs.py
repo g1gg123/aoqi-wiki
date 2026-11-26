@@ -44,6 +44,10 @@ DISCLAIMERS = ["模拟参考（Wilson 95% 置信区间 + 相对排序），不�
 MAX_JOBS = 40                      # 内存里最多保留的任务数（超过丢最老的已结束任务）
 JOB_ID_RE_LEN = 12
 
+#: holdout 种子数上限（Phase 2 / P2-5）：默认 0 = 不做独立验证（不增加线上默认耗时）；
+#: 显式传 1–100 时才跑，起点由 recommend() 的 holdout_seed_start（默认 1000）决定。
+HOLDOUT_SEEDS_MAX = 100
+
 
 class JobError(ValueError):
     """任务参数不合法（中文原因，HTTP 层映射成 400）。"""
@@ -124,7 +128,11 @@ def _codes_field(value):
 
 
 def validate_recommend_payload(body):
-    """POST /api/recommend/jobs 的请求体 → 规范化参数字典。"""
+    """POST /api/recommend/jobs 的请求体 → 规范化参数字典。
+
+    Phase 2（P2-5）：新增 `holdout_seeds`（0–100，**默认 0**，仅透传不增加线上默认耗时）、
+    `baseline_codes` / `baseline_file`（人工基线，可选）。越界一律 400（中文原因）。
+    """
     if body is None:
         body = {}
     if not isinstance(body, dict):
@@ -136,7 +144,11 @@ def validate_recommend_payload(body):
               "top": _int_field(body, "top", 1, 20, 5),
               "workers": _int_field(body, "workers", 1, 32, None),
               "verify": bool(body.get("verify", True)),
-              "affix": _int_field(body, "affix", 0, 9, None)}
+              "affix": _int_field(body, "affix", 0, 9, None),
+              "holdout_seeds": _int_field(body, "holdout_seeds", 0, HOLDOUT_SEEDS_MAX, 0),
+              "baseline_codes": _codes_field(body.get("baseline_codes")),
+              "baseline_file": (str(body.get("baseline_file")).strip()
+                                if body.get("baseline_file") else None)}
     params["bi"] = _int_field(body, "bi", 1, None, None)
     opponent = body.get("opponent")
     if opponent is not None:
@@ -776,7 +788,11 @@ class JobManager(object):
                   "preset": budget, "workers": params.get("workers"),
                   "top": params.get("top") or 5, "verify": bool(params.get("verify", True)),
                   "affix": params.get("affix"), "progress": progress,
-                  "use_saved_bans": True}
+                  "use_saved_bans": True,
+                  # Phase 2（P2-5）：holdout 与人工基线默认不启用，显式给了才透传
+                  "holdout_seeds": int(params.get("holdout_seeds") or 0),
+                  "baseline_codes": list(params.get("baseline_codes") or ()),
+                  "baseline_file": params.get("baseline_file") or None}
         if self.rules_path:
             kwargs["rules_path"] = self.rules_path
         if self.capture_dir:
@@ -807,6 +823,13 @@ class JobManager(object):
                                               "error": "%s：%s" % (type(exc).__name__, exc),
                                               "redlines": list(REDLINES)}
         report["build_gaps"] = gaps
+        # Phase 2（P2-5）：holdout 摘要写进 job_meta（不复制整个 stats，避免响应体膨胀）
+        holdout = report.get("holdout")
+        if holdout:
+            report["job_meta"] = dict(meta or {}, holdout={
+                key: holdout.get(key) for key in
+                ("seed_count", "seed_range", "top3_avg_win_rate", "top10_avg_win_rate",
+                 "delta_top3_vs_template", "gate_ok")})
         self._update(job, phase="完成", percent=100.0, done=job.get("total") or 0,
                      message="推荐完成：%d 套候选" % len(report.get("top") or ()))
         self._finish(job, "completed", result=report)

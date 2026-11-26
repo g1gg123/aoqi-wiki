@@ -507,3 +507,30 @@ def test_frontend_static_registration(server):
     assert status == 200 and "模拟参考，不承诺真实胜率" in body
     status, body = get(base + "/app.css")
     assert status == 200 and ".rec-redline" in body
+
+# ---------------------------------------------------------------- Phase 2：P2-5 holdout / 基线透传
+
+def test_validate_recommend_payload_holdout_defaults_to_zero():
+    """P2-5：线上默认 holdout_seeds=0（不增加默认耗时），baseline 为空。"""
+    params = rj.validate_recommend_payload({})
+    assert params["holdout_seeds"] == 0
+    assert params["baseline_codes"] == []
+    assert params["baseline_file"] is None
+
+
+def test_validate_recommend_payload_accepts_holdout_and_baselines():
+    """P2-5：显式 holdout_seeds / baseline_codes / baseline_file 原样透传。"""
+    params = rj.validate_recommend_payload({
+        "holdout_seeds": 30, "baseline_codes": ["AQ1LEGEND", " AQ2LEGEND "],
+        "baseline_file": " baselines.txt "})
+    assert params["holdout_seeds"] == 30
+    assert params["baseline_codes"] == ["AQ1LEGEND", "AQ2LEGEND"]
+    assert params["baseline_file"] == "baselines.txt"
+
+
+@pytest.mark.parametrize("value", [101, -1])
+def test_validate_recommend_payload_rejects_bad_holdout(value):
+    """P2-5：holdout_seeds 越界一律 400（JobError）。"""
+    with pytest.raises(rj.JobError):
+        rj.validate_recommend_payload({"holdout_seeds": value})
+

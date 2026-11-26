@@ -144,6 +144,38 @@ def normalize_weights(values):
     return [value / total for value in values]
 
 
+def _stratified_sample(items, limit):
+    """all 模式按模式分层抽样：轮流从每个模式桶里取，避免 `max_opponents=15` 全落在经典。
+
+    诊断（Phase 1 / S6）：旧实现先按 `(task, rank)` 排序再取前 N，而经典 3 个战区各 14 条排在
+    最前，于是 `max_opponents=15` 一条传奇都没有 → 5+1 候选 matched=0、通吃率失去意义。
+    这里只改 `mode=all` 的抽样顺序，单模式行为完全不变。
+    """
+    if not isinstance(limit, int) or limit <= 0 or len(items) <= limit:
+        return list(items)[:limit] if limit else list(items)
+    buckets = {}
+    order = []
+    for item in items:
+        key = item.get("mode") or "unknown"
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(item)
+    out = []
+    index = 0
+    while len(out) < limit:
+        progressed = False
+        for key in order:
+            bucket = buckets[key]
+            if index < len(bucket) and len(out) < limit:
+                out.append(bucket[index])
+                progressed = True
+        if not progressed:
+            break
+        index += 1
+    return out
+
+
 def load_opponents(capture_dir, mode=MODE_ALL, max_opponents=None, query=None,
                    capture_file=None):
     """加载守阵库并按模式/关键字筛选 → 带权重与排名的列表。
@@ -175,7 +207,10 @@ def load_opponents(capture_dir, mode=MODE_ALL, max_opponents=None, query=None,
                                  item.get("rank") if item.get("rank") is not None else 10 ** 6,
                                  str(item.get("opponent_id"))))
     if isinstance(max_opponents, int) and max_opponents > 0:
-        items = items[:max_opponents]
+        if mode == MODE_ALL:
+            items = _stratified_sample(items, max_opponents)
+        else:
+            items = items[:max_opponents]
     stats = {}
     for item in items:
         key = item.get("mode") or "unknown"
@@ -246,8 +281,44 @@ def _lineup_summary(plan, bases):
 
 
 def _candidate_mode(mode):
-    """扫榜候选的合法性口径：all 时按最严格的传奇 5+1（三套规则下都合法）。"""
+    """扫榜候选的合法性口径：all 时按最严格的传奇 5+1（三套规则下都合法）。
+
+    注意：这个「最严格」只用于**手工代码**校验；自动生成的候选改用 `_bucket_modes()`
+    分桶生成（Phase 2 / S1），否则 6+1 守阵会被 5 主候选去打。
+    """
     return arena_config.MODE_ARENA_LEGEND if mode == MODE_ALL else mode
+
+
+def _scene_capacity(scene=None, mode=None):
+    """场景/模式的上阵主精灵上限（6 或 5；未知返回 None）。"""
+    main_limit, _link = cand_mod.scene_limits(scene, mode=mode)
+    return main_limit
+
+
+def _bucket_modes(mode, scene_name=None):
+    """模式 → 需要生成的候选桶：all 时按 6+1 / 5+1 各生成一桶（Phase 2 / S1）。
+
+    诊断结论：旧实现 `mode=all` 统一用传奇 5+1 规则生成 5 主候选，却要打 142/184 条 6+1 守阵
+    （77.2% 是「以少打多」），加权通吃率被系统性低估。现在按守阵自身的编队容量分桶：
+    6+1（经典 + 排位）用 `arena_classic` 规则生成 6 主，5+1（传奇）用 `arena_legend` 生成 5 主。
+    """
+    if mode != MODE_ALL:
+        return [mode]
+    out = [arena_config.MODE_ARENA_CLASSIC, arena_config.MODE_ARENA_LEGEND]
+    if scene_name:
+        main_limit = _scene_capacity(scene_name)
+        mapped = arena_config.mode_of_scene(scene_name)
+        if mapped is None:
+            return out
+        out = [mapped] if main_limit is None else [m for m in out
+                                                   if _scene_capacity(None, mode=m) == main_limit]
+        if not out:
+            out = [mapped]
+    return out
+
+
+def _bucket_label(main_limit):
+    return "%d+1" % int(main_limit) if main_limit else "未知编队"
 
 
 def _inspect_candidate(context, code, mode, bans):
@@ -275,15 +346,21 @@ def _inspect_candidate(context, code, mode, bans):
         return None, "；".join(str(item) for item in errors[:3])
     normalized = cand_mod.normalize_races(decoded, base_of)
     plan = cand_mod.lineup_of_code(normalized)
+    # Phase 2（P1-4）：手写代码的阵型加成由代码自带；这里如实解出来，供报告做口径自查
+    affix_in_code = eval_mod._as_int(decoded.get("a"))
     return {"code": code.strip(), "label": None, "source": "manual", "roundtrip_ok": True,
+            "affix_in_code": affix_in_code,
             "lineup": _lineup_summary(plan, bases), "plan": plan}, None
 
 
 def prepare_candidates(context, codes=(), mode=MODE_ALL, bans=None, max_candidates=5,
-                       capture_dir=None, scene_name=None):
+                       capture_dir=None, scene_name=None, affix=None):
     """候选攻阵：自定义 AQ...LEGEND 代码优先，否则用当前模式模板库 Top N。
 
     返回 {"candidates", "invalid", "stats", "mode"}；非法代码逐条给中文原因（不静默丢弃）。
+
+    Phase 2（P1-4）：`affix` 会写进自动生成候选的阵型代码（评估档位 = 交付档位）；
+    候选行统一带 `affix_in_code` / `affix_evaluated` / `affix_match`，显式档位与代码不一致会被报告发现。
     """
     mode = normalize_sweep_mode(mode)
     candidate_mode = _candidate_mode(mode)
@@ -305,29 +382,72 @@ def prepare_candidates(context, codes=(), mode=MODE_ALL, bans=None, max_candidat
             continue
         seen.add(item["code"])
         item["label"] = "自定义 %d" % (len(candidates) + 1)
+        item["affix"] = item.get("affix_in_code")
+        item["affix_evaluated"] = int(affix) if affix is not None else item.get("affix_in_code")
+        item["affix_match"] = (None if item.get("affix_in_code") is None
+                               else item["affix_in_code"] == item["affix_evaluated"])
         candidates.append(item)
         if len(candidates) >= max_candidates:
             break
     if candidates or codes:
         stats["generated"] = len(candidates)
         return {"candidates": candidates, "invalid": invalid, "stats": stats, "mode": mode}
-    scene = scene_name or (arena_config.scene_of_mode(candidate_mode) if candidate_mode else None)
-    with eval_mod.memoized_registry():
-        generated, gen_stats = cand_mod.generate_candidates(
-            context["src"], context["roster"], capture_dir=capture_dir,
-            max_candidates=max_candidates, scene_name=scene, mode=candidate_mode, bans=ban)
+    # ---- 自动生成：按编队容量分桶（Phase 2 / S1）----
+    buckets = []
+    for bucket_mode in _bucket_modes(mode, scene_name=scene_name):
+        scene = scene_name or arena_config.scene_of_mode(bucket_mode)
+        main_limit, _link_limit = cand_mod.scene_limits(scene, mode=bucket_mode)
+        buckets.append((bucket_mode, scene, main_limit))
     bases = cand_mod.roster_maps(context["src"], context["roster"])[3]
-    for index, item in enumerate(generated):
-        candidates.append({"code": item["code"], "label": item.get("label") or ("模板 %d" % (index + 1)),
-                           "source": item.get("source") or "template", "roundtrip_ok": True,
-                           "lineup": _lineup_summary(item.get("lineup") or {}, bases),
-                           "plan": item.get("lineup") or {},
-                           "warnings": list(item.get("warnings") or ())})
+    # all 模式每个桶至少 1 套（否则 5+1 守阵一条对局也打不了）；单模式仍严格服从 max_candidates
+    per_bucket = max(1, int(max_candidates) // max(1, len(buckets)))
+    gen_stats_all = []
+    for bucket_index, (bucket_mode, scene, main_limit) in enumerate(buckets):
+        quota = per_bucket if bucket_index < len(buckets) - 1 else max(
+            1, int(max_candidates) - per_bucket * (len(buckets) - 1))
+        with eval_mod.memoized_registry():
+            generated, gen_stats = cand_mod.generate_candidates(
+                context["src"], context["roster"], capture_dir=capture_dir,
+                max_candidates=quota, scene_name=scene, mode=bucket_mode, bans=ban,
+                affix=affix)
+        gen_stats_all.append(dict(gen_stats, mode=bucket_mode, main_limit=main_limit))
+        for index, item in enumerate(generated):
+            if item["code"] in seen:
+                continue
+            seen.add(item["code"])
+            label = item.get("label") or ("模板 %d" % (index + 1))
+            if len(buckets) > 1:
+                label = "%s·%s" % (_bucket_label(main_limit), label)
+            affix_in_code = eval_mod._as_int(item.get("affix"))
+            candidates.append({"code": item["code"], "label": label,
+                               "source": item.get("source") or "template",
+                               "roundtrip_ok": True,
+                               "affix": item.get("affix"),
+                               "affix_in_code": affix_in_code,
+                               "affix_evaluated": (int(affix) if affix is not None
+                                                   else affix_in_code),
+                               "affix_match": (None if affix is None
+                                               else affix_in_code == int(affix)),
+                               "lineup": _lineup_summary(item.get("lineup") or {}, bases),
+                               "plan": item.get("lineup") or {},
+                               "mode": bucket_mode, "main_limit": main_limit,
+                               "warnings": list(item.get("warnings") or ())})
+            if len(candidates) >= max_candidates and bucket_index == len(buckets) - 1:
+                break
     stats["generated"] = len(candidates)
-    stats["generation"] = dict((key, gen_stats.get(key)) for key in
-                               ("count", "source_a", "source_b", "skipped", "deduped",
-                                "substitutions", "repairs"))
-    stats["warnings"] = list(gen_stats.get("warnings") or ())
+    stats["buckets"] = [{"mode": item.get("mode"), "main_limit": item.get("main_limit"),
+                         "count": item.get("count"), "source_a": item.get("source_a"),
+                         "source_b": item.get("source_b"), "skipped": item.get("skipped")}
+                        for item in gen_stats_all]
+    stats["generation"] = dict((key, sum(int(item.get(key) or 0) for item in gen_stats_all))
+                               for key in ("count", "source_a", "source_b", "skipped",
+                                           "deduped", "substitutions", "repairs"))
+    warnings_out = []
+    for item in gen_stats_all:
+        for text in (item.get("warnings") or ()):
+            if text not in warnings_out:
+                warnings_out.append(text)
+    stats["warnings"] = warnings_out
     return {"candidates": candidates, "invalid": invalid, "stats": stats, "mode": mode}
 
 
@@ -508,6 +628,12 @@ def _summarize_candidate(candidate, per_opponent, opponents_by_id, top_k=DEFAULT
         "formation_code": candidate.get("code"),
         "code": candidate.get("code"),
         "code_roundtrip_ok": bool(candidate.get("roundtrip_ok", True)),
+        "main_limit": candidate.get("main_limit"),
+        "bucket_mode": candidate.get("mode"),
+        # Phase 2（P1-4）：扫榜候选也必须能自查「评估档位 = 交付代码档位」
+        "affix_in_code": candidate.get("affix_in_code"),
+        "affix_evaluated": candidate.get("affix_evaluated"),
+        "affix_match": candidate.get("affix_match"),
         "lineup": candidate.get("lineup"),
         "weighted_winrate": round(float(weighted), 9),
         "unweighted_winrate": round(float(unweighted), 9),
@@ -600,16 +726,33 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
         saved_bans = arena_config.get_mode_bans(mode, path=rules_path)
     bans = saved_bans.merged(explicit_bans)
     prepared = prepare_candidates(context, codes=codes, mode=mode, bans=bans,
-                                  max_candidates=max_candidates, capture_dir=capture_dir)
+                                  max_candidates=max_candidates, capture_dir=capture_dir,
+                                  affix=affix)
     candidates = prepared["candidates"]
     warnings.extend(prepared["stats"].get("warnings") or ())
     if not candidates:
         detail = "；".join(item.get("error") for item in prepared["invalid"][:3]) or "模板库没有生成候选"
         raise SweepError("没有可评估的合法攻阵：%s" % detail)
-    total_jobs = len(candidates) * len(opponents)
-    emit("candidates", 0, total_jobs,
-         "守阵 %d 条 × 攻阵 %d 套 = %d 个对局组（每组 %d 种子）"
-         % (len(opponents), len(candidates), total_jobs, seeds),
+    total_pairs = len(candidates) * len(opponents)
+    total_jobs = total_pairs
+    skipped_preview = 0
+    if mode == MODE_ALL:
+        # 按编队容量匹配（S1）：6+1 候选只打 6+1 守阵、5+1 只打 5+1，跨桶对局直接跳过
+        matched = 0
+        for cand in candidates:
+            for opp in opponents:
+                cand_limit = cand.get("main_limit")
+                opp_limit = _scene_capacity(opp.get("scene"), mode=opp.get("mode"))
+                if cand_limit and opp_limit and cand_limit != opp_limit:
+                    continue
+                matched += 1
+        skipped_preview = total_pairs - matched
+        total_jobs = matched
+    message = ("守阵 %d 条 × 攻阵 %d 套 = %d 个对局组（每组 %d 种子）"
+               % (len(opponents), len(candidates), total_jobs, seeds))
+    if skipped_preview:
+        message += "；按编队容量匹配，跨编队 %d 组已跳过" % skipped_preview
+    emit("candidates", 0, total_jobs, message,
          opponents=len(opponents), candidates=len(candidates))
     def opponent_spec(item):
         """扫榜摘要 → `lineup.pvp_input` 认的对手规格（cf 是抓包里的游戏阵型，cl 是原始记录）。"""
@@ -619,15 +762,28 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
             spec["defense_buff"] = item.get("bi")
         return spec
 
+    # ---- 对局构建：all 模式按编队容量匹配（6+1 候选只打 6+1 守阵，5+1 只打 5+1）----
+    def opponent_capacity(opponent):
+        return _scene_capacity(opponent.get("scene"), mode=opponent.get("mode"))
+
     jobs = []
+    skipped_pairs = 0
     for cand_index, candidate in enumerate(candidates):
+        cand_limit = candidate.get("main_limit")
         for opponent in opponents:
+            opp_limit = opponent_capacity(opponent)
+            if mode == MODE_ALL and cand_limit and opp_limit and cand_limit != opp_limit:
+                skipped_pairs += 1
+                continue
             jobs.append({"candidate_index": cand_index, "code": candidate["code"],
                          "affix": affix, "seeds": list(range(seeds)),
                          "opponent": opponent_spec(opponent),
                          "opponent_id": opponent["opponent_id"],
                          "scene": opponent.get("scene") or "排位赛",
                          "mode": opponent.get("mode"), "max_rounds": max_rounds})
+    if not jobs:
+        raise SweepError("没有可评估的对局：候选与守阵的编队容量不匹配（%d 组被跳过）"
+                         % skipped_pairs)
     results = {}
     failures = []
     cancelled = False
@@ -706,6 +862,8 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
         "total_opponents": len(opponents),
         "matched_opponents": ranking[0].get("matched_opponents") if ranking else 0,
         "total_jobs": total_jobs, "done_jobs": done,
+        # Phase 2（S1）：all 模式按编队容量分桶后，跨桶的对局被跳过；如实记账
+        "skipped_pairs": skipped_pairs,
         "seeds": seeds, "affix": affix, "top_k": top_k,
         "elapsed_s": round(elapsed, 3),
         "opponents_summary": {"by_mode": loaded["stats"]["by_mode"], "by_task": by_task,

@@ -793,3 +793,167 @@ def test_code_helpers_roundtrip_and_signature():
     assert "h:306260" in cand_mod.signature_of(decoded)
     with pytest.raises(ValueError):
         cand_mod.code_from_lineup([{"slot": 9, "race": 7505}])
+
+
+# ---------------------------------------------------------------- Phase 2：P0-1 / P0-2 / P1-3 / P1-4
+
+def test_sort_key_coarse_stage_uses_upper_bound_only_as_tiebreak():
+    """P0-1：coarse_stage 只在并列层用 wilson_upper；默认口径完全不变。"""
+    low_upper = {"index": 0, "signature": "a", "source": "capture",
+                 "stats": {"valid": 1, "total": 3, "win_rate": 1.0, "wilson_lower": 0.4385,
+                           "wilson_upper": 0.70, "avg_rounds": 5.0, "avg_alive": 3.0}}
+    high_upper = {"index": 1, "signature": "b", "source": "capture",
+                  "stats": {"valid": 1, "total": 3, "win_rate": 1.0, "wilson_lower": 0.4385,
+                            "wilson_upper": 0.90, "avg_rounds": 9.0, "avg_alive": 3.0}}
+    # 默认排序：回合少的在前（low_upper 更快）
+    assert [r["index"] for r in ev.sort_rows([high_upper, low_upper])] == [0, 1]
+    # 粗筛期：上界更高的排在前面（同样的 wilson_lower，样本更不像 3 场运气）
+    assert [r["index"] for r in ev.sort_rows([high_upper, low_upper], coarse_stage=True)] == [1, 0]
+    # 非粗筛期不允许因为 upper 改变排序键
+    assert ev.sort_key(high_upper) == ev.sort_key(high_upper, coarse_stage=False)
+
+
+def test_signature_of_includes_formation_affix():
+    """P1-4：signature 首位纳入阵型加成 a，同阵不同加成必须区分。"""
+    _code0, decoded0 = cand_mod.code_from_lineup([{"slot": 0, "race": 7505}], affix=0)
+    _code7, decoded7 = cand_mod.code_from_lineup([{"slot": 0, "race": 7505}], affix=7)
+    zero = cand_mod.signature_of(decoded0)
+    seven = cand_mod.signature_of(decoded7)
+    assert zero != seven
+    assert zero.startswith("a0|") and seven.startswith("a7|")
+    assert cand_mod.signature_of(fc.decode(_code0)) == zero
+
+
+def test_export_codes_reports_affix_match():
+    """P1-4：导出块给出 affix_in_code / affix_evaluated / affix_match。"""
+    code, _decoded = cand_mod.code_from_lineup([{"slot": 0, "race": 7505}], affix=6)
+    good = {"rank": 1, "label": "a", "code": code, "affix": 6, "roundtrip_ok": True}
+    bad = {"rank": 2, "label": "b", "code": code, "affix": 0, "roundtrip_ok": True}
+    block = recommend._export_codes([good, bad])
+    assert block["affix_match"] == 1
+    items = dict((item["rank"], item) for item in block["items"])
+    assert items[1]["affix_in_code"] == 6 and items[1]["affix_match"] is True
+    assert items[2]["affix_match"] is False
+
+
+def test_public_row_carries_affix_match():
+    """P1-4：公开行带 affix_match，前端与报告都能自查口径是否贯通。"""
+    code, _decoded = cand_mod.code_from_lineup([{"slot": 0, "race": 7505}], affix=0)
+    row = {"index": 0, "rank": 1, "label": "x", "source": "template", "code": code,
+           "affix": 0, "signature": "s", "roundtrip_ok": True,
+           "stats": {"valid": 1, "total": 3, "win_rate": 1.0,
+                     "wilson_lower": 0.4, "wilson_upper": 0.9}}
+    assert recommend.public_row(row)["affix_match"] is True
+    assert recommend.public_row(dict(row, affix=6))["affix_match"] is False
+
+
+def test_substitute_prefers_same_attribute_over_higher_power():
+    """P0-2：同属性候选必须击败战力更高的异属性候选（旧实现评分恒 0 → 退化成战力最高）。"""
+    full = {100: {"attributes": "27", "job": "26-23", "orgName": "目标"},
+            200: {"attributes": "27", "job": "21", "orgName": "同属性低战力"},
+            300: {"attributes": "11", "job": "21", "orgName": "异属性高战力"}}
+    by_base = {200: [{"power_max": 1000}], 300: [{"power_max": 9000}]}
+    power_of = lambda race: 1000.0 if race == 200 else 9000.0
+    picked = cand_mod._substitute(full, by_base, set(), 100, set(by_base),
+                                  full=full, power_of=power_of)
+    assert picked == 200
+
+
+def test_substitute_falls_back_to_power_when_target_unknown():
+    """P0-2：目标本体不在图鉴（无属性/职业）时退回战力优先，且结果确定。"""
+    full = {200: {"attributes": "27", "job": "21"}, 300: {"attributes": "11", "job": "21"}}
+    by_base = {200: [{"power_max": 1000}], 300: [{"power_max": 9000}]}
+    power_of = lambda race: 1000.0 if race == 200 else 9000.0
+    first = cand_mod._substitute(full, by_base, set(), 999999, set(by_base),
+                                 full=full, power_of=power_of)
+    second = cand_mod._substitute(full, by_base, set(), 999999, set(by_base),
+                                  full=full, power_of=power_of)
+    assert first == second == 300
+
+
+def test_substitute_respects_used_and_protected():
+    """P0-2：已用本体与受保护本体都不会被再次选中。"""
+    full = {100: {"attributes": "27", "job": "21"},
+            200: {"attributes": "27", "job": "21"},
+            300: {"attributes": "27", "job": "21"}}
+    by_base = {200: [{"power_max": 9000}], 300: [{"power_max": 1000}]}
+    power_of = lambda race: 9000.0 if race == 200 else 1000.0
+    picked = cand_mod._substitute(full, by_base, {200}, 100, set(by_base),
+                                  full=full, power_of=power_of)
+    assert picked == 300
+    assert cand_mod._substitute(full, by_base, set(), 100, set(by_base),
+                                full=full, power_of=power_of,
+                                protected={200}) == 300
+
+
+def test_lineup_from_skeleton_keeps_carry_same_base_as_main(ctx):
+    """P0-2：同格神使可与主精灵同本体（seat_used / carry_used 拆开）；两只同本体神使仍去重。"""
+    _info, by_base, _base_of, _bases, _full = cand_mod.roster_maps_full(ctx["src"], ctx["roster"])
+    owned = sorted(by_base)
+    if not owned:
+        pytest.skip("背包没有本体")
+    base = owned[0]
+    skeleton = {"mains": [{"slot": 0, "race": base}], "contracts": [],
+                "carries": [{"owner_slot": 0, "slot": 0, "race": base},
+                            {"owner_slot": 0, "slot": 1, "race": base}],
+                "hero": None, "psychic": None, "affix": 0}
+    with ev.memoized_registry():
+        lineup, notes = cand_mod.lineup_from_skeleton(ctx["src"], ctx["roster"], skeleton)
+    assert lineup is not None, notes
+    assert [item["race"] for item in lineup["mains"]] == [base]
+    carry_races = [item["race"] for item in lineup["links"] if item["kind"] == "神使"]
+    # 主精灵 + 同本体神使可以共存；第二只同本体神使仍被去重
+    assert carry_races == [base], notes
+    assert any("另一只神使本体重复" in text for text in notes), notes
+
+
+def test_generate_candidates_rejects_underfull_template_and_backfills(ctx):
+    """P1-3：来源 A 的 4 主残阵在 6+1 不得静默收下；补位后必须满编且记账。"""
+    info, by_base, base_of, _bases, full = cand_mod.roster_maps_full(ctx["src"], ctx["roster"])
+    owned = sorted(by_base)
+    if len(owned) < 4:
+        pytest.skip("背包本体不足 4 只")
+    residual = cand_mod.code_from_lineup(
+        [{"slot": 0, "race": owned[0]}, {"slot": 2, "race": owned[1]},
+         {"slot": 4, "race": owned[2]}, {"slot": 6, "race": owned[3]}])[0]
+    with ev.memoized_registry():
+        cands, stats = cand_mod.generate_candidates(
+            ctx["src"], ctx["roster"], template_codes=[residual], max_candidates=5,
+            capture_dir=None, include_capture=False, scene_name="排位赛", mode="ranked")
+    assert stats["underfull"]["template"] == 1, stats
+    for candidate in cands:
+        assert len(candidate["lineup"]["mains"]) == 6, candidate["label"]
+    if not cands:
+        pytest.skip("背包可用本体不足以补位到 6 主")
+    assert stats["underfull"]["backfilled"] >= 1, stats
+
+
+def test_generate_candidates_legend_backfills_or_trims_to_five(ctx):
+    """P1-3：传奇 5+1 下 4 主欠编会被拦下并补位到 5 主。"""
+    info, by_base, base_of, _bases, full = cand_mod.roster_maps_full(ctx["src"], ctx["roster"])
+    owned = sorted(by_base)
+    if len(owned) < 4:
+        pytest.skip("背包本体不足 4 只")
+    residual = cand_mod.code_from_lineup(
+        [{"slot": 0, "race": owned[0]}, {"slot": 2, "race": owned[1]},
+         {"slot": 4, "race": owned[2]}, {"slot": 6, "race": owned[3]}])[0]
+    with ev.memoized_registry():
+        cands, stats = cand_mod.generate_candidates(
+            ctx["src"], ctx["roster"], template_codes=[residual], max_candidates=5,
+            capture_dir=None, include_capture=False, scene_name="传奇竞技场",
+            mode="arena_legend")
+    assert stats["underfull"]["template"] == 1, stats
+    for candidate in cands:
+        assert len(candidate["lineup"]["mains"]) == 5, candidate["label"]
+
+
+def test_generate_candidates_never_emits_residual_lineup(ctx):
+    """P1-3：任何模式的候选都必须满编（绝不允许把 4 主残阵放进 6+1 候选池）。"""
+    with ev.memoized_registry():
+        cands, stats = cand_mod.generate_candidates(
+            ctx["src"], ctx["roster"], capture_dir=CAPTURE, max_candidates=18,
+            scene_name="排位赛", mode="ranked")
+    assert cands, stats
+    for candidate in cands:
+        assert len(candidate["lineup"]["mains"]) == 6, (
+            candidate["label"], len(candidate["lineup"]["mains"]))

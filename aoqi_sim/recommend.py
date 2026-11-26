@@ -48,6 +48,10 @@ COMPARABLE_TOLERANCE = 0.05
 #: holdout 至少评估的方案数（spec：最终 Top-N 至少 Top 10）
 HOLDOUT_TOP_N = 10
 
+#: 精评席位硬顶倍率（Phase 2 / P0-1）：全胜候选保送后最多放大到 `fine_cap_ratio × fine_top_k`，
+#: 防止「候选池普遍饱和」时精评规模失控（standard 档 20 → 40 套 × 30 种子）。
+FINE_CAP_RATIO = 2.0
+
 
 def default_workers():
     """默认并发：min(核数 − 1, 16)（留一个核给主进程），单核机器退回 1。
@@ -294,7 +298,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             context["src"], context["roster"], capture_dir=capture_dir, opponent=opponent,
             template_codes=codes, max_candidates=params["max_candidates"],
             allow_substitute=allow_substitute, hero_priority=hero_priority, log=log,
-            scene_name=scene_name, mode=mode, bans=effective_bans)
+            scene_name=scene_name, mode=mode, bans=effective_bans, affix=affix)
     timings["candidates"] = time.perf_counter() - phase
     for index, candidate in enumerate(candidates):
         candidate["index"] = index            # 与评估任务的 index 一一对应（搜索新增的接着往后排）
@@ -333,13 +337,17 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     holdout_report = None
     baseline_report = None
     fine_index = set()
+    fine_info = {"all_win": 0, "all_win_total": 0, "template_quota": 0, "by_rank": 0,
+                 "selected": 0, "cap": 0, "valid": 0,
+                 "fine_top_k": int(params.get("fine_top_k") or 0)}
     with eval_mod.EvalPool(config, workers) as pool:
         pool.use_context(context, cache, mode=mode, bans=effective_bans)
         phase = time.perf_counter()
         _evaluate(pool, all_candidates, stage1_seeds, affix, stage="coarse",
                   max_rounds=params.get("max_rounds"))
         timings["coarse"] = time.perf_counter() - phase
-        rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix))
+        rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix),
+                                  coarse_stage=True)
         progress("粗筛 %.1f s，最好的一套胜率 %.0f%%"
                  % (timings["coarse"], 100.0 * (rows[0]["stats"]["win_rate"] if rows else 0.0)))
 
@@ -360,20 +368,25 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                 all_candidates.extend(proposals)
                 _evaluate(pool, proposals, stage1_seeds, affix, stage="search",
                           max_rounds=params.get("max_rounds"))
-                rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix))
+                rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix),
+                                          coarse_stage=True)
                 progress("搜索第 %d 轮：新增合法去重变异 %d 套（累计 %d 套候选）"
                          % (round_index + 1, len(proposals), len(all_candidates)))
             timings["search"] = time.perf_counter() - search_phase
             search_report = search_context.summary(timings["search"])
 
-        # ---- 精评（模板精英保留席位 + 全局竞争）------------------------
-        fine_rows = _fine_selection(rows, params["fine_top_k"])
+        # ---- 精评（全胜保送 + 模板保底 + 全局竞争）--------------------
+        fine_rows, fine_info = _fine_selection(rows, params["fine_top_k"],
+                                               params.get("fine_cap_ratio")
+                                               or FINE_CAP_RATIO)
         fine_index = set(row["index"] for row in fine_rows)
         phase = time.perf_counter()
         if stage2_seeds and fine_rows:
-            progress("粗筛 %.1f s，晋级 %d 套精评到 %d 种子（其中纯模板保留 %d 席）…"
+            progress("粗筛 %.1f s，晋级 %d 套精评到 %d 种子（全胜保送 %d 席、"
+                     "纯模板保留 %d 席，硬顶 %d）…"
                      % (timings["coarse"], len(fine_rows), params["fine_seeds"],
-                        min(TEMPLATE_ELITE_QUOTA, len(fine_rows))))
+                        fine_info.get("all_win", 0), fine_info.get("template_quota", 0),
+                        fine_info.get("cap", 0)))
             jobs = [{"index": row["index"], "code": row["code"], "affix": row["affix"],
                      "seeds": stage2_seeds, "max_rounds": params.get("max_rounds")}
                     for row in fine_rows]
@@ -514,6 +527,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         "meta": meta,
         "candidates": cand_stats,
         "search": search_report,
+        "fine_selection": fine_info,
         "evaluation": {
             "coarse": {"seeds": stage1_seeds, "candidates": len(candidates),
                        "seconds": round(timings.get("coarse") or 0.0, 3)},
@@ -563,31 +577,60 @@ def _elite_rows(rows, count):
     return valid[:max(1, int(count or 1))]
 
 
-def _fine_selection(rows, fine_top_k):
-    """精评入围集合 = 全局 Top（按 rank_score）+ 纯模板最强精英保留席位（Elitism，防过拟合）。
+def _fine_selection(rows, fine_top_k, fine_cap_ratio=FINE_CAP_RATIO):
+    """精评入围集合 = 粗筛全胜保送 + 纯模板精英保底 + 全局 Top 补齐（Phase 2 / P0-1）。
 
-    模板席位先占（最多 TEMPLATE_ELITE_QUOTA 席，取模板内部排名最前的几套），再用全局排名补齐；
-    这样「原本最强的模板方案」不会因为搜索新方案挤进来而失去精评机会，holdout 对比才有意义。
+    为什么改：粗筛只有 3 颗种子，wilson_lower 只有 4 个离散值（0.4385/0.2077/0.0615/0.0），
+    128 套候选被压成 4 档；旧实现只取 `fine_top_k` 名，实测把 24 套「3/3 全胜且独立 30 种子仍 ≥90%」
+    的方案挡在精评之外（漏荐率 22.2%）。现在的顺序是：
+
+    1. **粗筛全胜保送**：`win_rate >= 1 - 1e-9` 一律进精评（3 场全胜是唯一无噪声的信号）；
+    2. **模板精英保底**：最多 TEMPLATE_ELITE_QUOTA 席，且**要求 `win_rate > 0`**（0 胜模板不占席）；
+    3. **全局 Top 补齐** 至 `fine_top_k`；
+    4. **硬顶 `fine_cap_ratio × fine_top_k`**：全胜过多时按 rank_score 截断，防精评耗时爆炸。
+
+    返回 `(selected, info)`；info 是报告用的记账（all_win / template_quota / by_rank / selected / cap）。
     """
+    info = {"all_win": 0, "all_win_total": 0, "template_quota": 0, "by_rank": 0,
+            "selected": 0, "cap": 0, "valid": 0, "fine_top_k": 0}
     valid = [row for row in rows if (row.get("stats") or {}).get("valid")]
-    if not valid:
-        return []
+    info["valid"] = len(valid)
     limit = max(0, int(fine_top_k or 0))
-    if limit <= 0:
-        return []
-    template_rows = [row for row in valid if row["source"] != "search"]
-    search_rows = [row for row in valid if row["source"] == "search"]
+    info["fine_top_k"] = limit
+    if not valid or limit <= 0:
+        return [], info
+    ratio = max(1.0, float(fine_cap_ratio or 1.0))
+    cap = max(limit, int(round(limit * ratio)))
+    info["cap"] = cap
+    selected, chosen = [], set()
+
+    def take(row, bucket):
+        if row["index"] in chosen or len(selected) >= cap:
+            return False
+        chosen.add(row["index"])
+        selected.append(row)
+        info[bucket] = info.get(bucket, 0) + 1
+        return True
+
+    # ① 粗筛全胜保送（同一 win_rate 层里没有判别力，全部纳入）
+    all_win_rows = [row for row in valid
+                    if float((row.get("stats") or {}).get("win_rate") or 0.0) >= 1.0 - 1e-9]
+    info["all_win_total"] = len(all_win_rows)
+    for row in all_win_rows:
+        take(row, "all_win")
+    # ② 模板精英保底（必须是真有胜场的模板，避免 0 胜残阵占席）
+    template_rows = [row for row in valid if row["source"] != "search"
+                     and float((row.get("stats") or {}).get("win_rate") or 0.0) > 0.0]
     quota = min(TEMPLATE_ELITE_QUOTA, len(template_rows), limit)
-    selected = list(template_rows[:quota])
-    chosen = set(row["index"] for row in selected)
+    for row in template_rows[:quota]:
+        take(row, "template_quota")
+    # ③ 全局 Top 补齐至 fine_top_k（rows 已按 sort_key 排好）
     for row in valid:
         if len(selected) >= limit:
             break
-        if row["index"] in chosen:
-            continue
-        selected.append(row)
-        chosen.add(row["index"])
-    return selected
+        take(row, "by_rank")
+    info["selected"] = len(selected)
+    return selected, info
 
 
 def _note_worker(stats, seen):
@@ -633,6 +676,23 @@ def _build_rows(candidates, runs_by_index, affix=None):
     return rows
 
 
+def _row_affix_match(row):
+    """公开行用：导出代码里的 a 与评估用的 affix 是否一致（解不开返回 None）。
+
+    Phase 2（P1-4）：评估口径 = 交付口径，这条断言写进每一行，防止「评估 6 档、导出 0 档」回归。
+    """
+    code = row.get("code")
+    if not code:
+        return None
+    try:
+        affix_in_code = int(decode_formation(code).get("a") or 0)
+    except Exception:                                      # noqa: BLE001
+        return None
+    expected = row.get("affix")
+    expected = 0 if expected is None else int(expected)
+    return affix_in_code == expected
+
+
 def public_row(row, holdout=None):
     """行 → 可 JSON 序列化的公开结构（去掉内部 decoded/实例对象）。"""
     stats = row.get("stats") or {}
@@ -668,6 +728,7 @@ def public_row(row, holdout=None):
         "lineup": {"mains": lineup.get("mains"), "links": lineup.get("links"),
                    "hero": lineup.get("hero"), "psychic": lineup.get("psychic"),
                    "transforms": lineup.get("transforms")},
+        "affix_match": _row_affix_match(row),
         "warnings": row.get("warnings") or (),
     }
     if holdout is not None:
@@ -719,8 +780,12 @@ def _holdout_block(pool, displayed, rows, params, affix, holdout_seed_list,
 
     template_rows 只取**进过精评**的纯模板候选（fine_index），这样「纯模板 Top 3」真的是
     「纯模板粗筛 → 精评」口径选出来的，不会拿一个只有 3 种子的粗筛读数去比。
+
+    Phase 2（P2-5）：`top_n` 加上 `len(displayed)` 上限保护——候选不足时（例如 fast 档只有
+    6 套进精评）不能因为 `max(HOLDOUT_TOP_N, top)` 越界。holdout 仍然只读 `pool.run`，
+    绝不写 `pool.replies`、绝不参与排序。
     """
-    top_n = displayed[:max(HOLDOUT_TOP_N, params["top"])]
+    top_n = displayed[:min(max(HOLDOUT_TOP_N, int(params["top"] or 0)), len(displayed))]
     template_rows = [row for row in rows if row["source"] != "search"
                      and (fine_index is None or row["index"] in fine_index)]
     baseline_rows = template_rows[:max(1, int(template_quota or 1))]
@@ -855,7 +920,7 @@ def _baseline_block(pool, context, displayed, params, affix, scene_name,
         for position, code in enumerate(template_codes, 1):
             label = "人工基线 %d" % position
             built = _legalize_code(context, code, label, base_of=base_of,
-                                   mode=mode, bans=bans, power_of=power_of)
+                                   mode=mode, bans=bans, power_of=power_of, affix=affix)
             if built.get("error"):
                 legal.append({"label": label, "requested_code": code,
                               "error": built["error"]})
@@ -949,7 +1014,8 @@ def _baseline_block(pool, context, displayed, params, affix, scene_name,
     }
 
 
-def _legalize_code(context, code, label, base_of=None, mode=None, bans=None, power_of=None):
+def _legalize_code(context, code, label, base_of=None, mode=None, bans=None, power_of=None,
+                   affix=None):
     """单套阵型代码 → 合法候选（结构化还原 + validate_lineup 修复；失败返回 error 字符串）。
 
     **不走 generate_candidates 的模板路径**：那条路径要经过 build_slots 的背包实例认领，
@@ -973,7 +1039,8 @@ def _legalize_code(context, code, label, base_of=None, mode=None, bans=None, pow
             power_of = cand_mod._owned_power_of(by_base2, base_of2)
             base_of = base_of or base_of2
         code_out, decoded_out, notes, errors, _repaired = cand_mod.validate_lineup(
-            context["src"], context["roster"], plan, mode=mode, bans=bans, power_of=power_of)
+            context["src"], context["roster"], plan, mode=mode, bans=bans, power_of=power_of,
+            affix=affix)
     except Exception as exc:                           # noqa: BLE001
         return {"error": "%s 无法校验：%s：%s" % (label, type(exc).__name__, exc)}
     if code_out is None:
@@ -995,17 +1062,33 @@ def _public_baselines(block):
 # ---------------------------------------------------------------- 导出与复验
 
 def _export_codes(rows):
-    """Top-N 的 AQ…LEGEND 导出与往返校验统计。"""
+    """Top-N 的 AQ…LEGEND 导出与往返校验统计。
+
+    Phase 2（P1-4）：额外给出 `affix_in_code`（代码里的 a 字段）与 `affix_match`
+    （`a == row.affix`）——评估用 6 档、导出码却是 0 档这种口径断裂必须能被报告发现。
+    """
     exported = []
     for row in rows:
         code = row.get("code")
         ok = bool(row.get("roundtrip_ok")) if code else False
         if code and not ok:
             ok = cand_mod.roundtrip_ok(code)
+        affix_in_code = None
+        if code:
+            try:
+                affix_in_code = int(decode_formation(code).get("a") or 0)
+            except Exception:                              # noqa: BLE001 - 解不开就是 None
+                affix_in_code = None
+        expected = row.get("affix")
+        expected = 0 if expected is None else int(expected)
         exported.append({"rank": row.get("rank"), "label": row.get("label"),
-                         "formation_code": code, "code_roundtrip_ok": ok})
+                         "formation_code": code, "code_roundtrip_ok": ok,
+                         "affix_in_code": affix_in_code,
+                         "affix_evaluated": expected,
+                         "affix_match": (affix_in_code is not None and affix_in_code == expected)})
     return {"count": len(exported),
             "roundtrip_ok": sum(1 for item in exported if item["code_roundtrip_ok"]),
+            "affix_match": sum(1 for item in exported if item["affix_match"]),
             "items": exported}
 
 

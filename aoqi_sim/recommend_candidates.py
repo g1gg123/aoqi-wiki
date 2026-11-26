@@ -188,8 +188,12 @@ def code_from_lineup(mains, links=(), hero=None, psychic=None, transforms=(), af
 
 
 def signature_of(decoded):
-    """规范化阵容签名（站位 + 关联 + 英雄技 + 通灵技 + 元能技；不含 `v/a/i`，便于去重）。"""
-    parts = []
+    """规范化阵容签名（阵型加成 + 站位 + 关联 + 英雄技 + 通灵技 + 元能技；不含 `v/i`）。
+
+    Phase 2（P1-4）：首位纳入阵型加成 `a`。旧口径不含 `a`，「同阵不同加成」会被误判成同一套
+    而丢掉一个搜索维度；现在评估用几档加成，候选代码就是几档，签名必须能区分。
+    """
+    parts = ["a%d" % (_as_int(decoded.get("a")) or 0)]
     ps = decoded.get("ps") if isinstance(decoded.get("ps"), list) else []
     for entry in sorted(ps, key=lambda item: item.get("p", -1) if isinstance(item, dict) else -1):
         if not isinstance(entry, dict):
@@ -252,7 +256,19 @@ def normalize_races(decoded, base_of):
 
 def roster_maps(src, roster):
     """(图鉴索引, 本体 → 背包精灵列表, raceId → 本体, 本体 → 图鉴记录)。"""
-    info = race_info(src.get("dictionary") or {})
+    info, by_base, base_of, bases, _full = roster_maps_full(src, roster)
+    return info, by_base, base_of, bases
+
+
+def roster_maps_full(src, roster):
+    """同 roster_maps，但多返回一份原始图鉴记录映射：本体 → dictionary 里的完整记录。
+
+    Phase 2（P0-2）：race_info() 只保留 name/quality/base/sex 四个键，而替换评分需要
+    attributes（属性）、job（职业）与 orgName（名称）。这里从 src["dictionary"] 直接取原始
+    记录，按本体归并（皮肤与本体同源，取本体那份）。
+    """
+    dictionary = src.get("dictionary") or {}
+    info = race_info(dictionary)
     by_base = pets_by_base(list((roster or {}).get("pets") or []), info)
 
     def base_of(race):
@@ -266,7 +282,21 @@ def roster_maps(src, roster):
     bases = {}
     for race, record in info.items():
         bases.setdefault(record["base"], record)
-    return info, by_base, base_of, bases
+    full = {}
+    for race, record in info.items():
+        base = record["base"]
+        if base in full:
+            continue
+        raw = dictionary.get(str(base)) or dictionary.get(str(race))
+        if not isinstance(raw, dict):
+            raw = {}
+        full[base] = {"attributes": raw.get("attributes"),
+                      "job": raw.get("job"),
+                      "orgName": raw.get("orgName") or record.get("name") or str(base),
+                      "name": record.get("name") or raw.get("orgName") or str(base),
+                      "quality": record.get("quality"),
+                      "base": base}
+    return info, by_base, base_of, bases, full
 
 
 def inspect_code(src, roster, decoded, info, by_base):
@@ -508,54 +538,86 @@ def _record_of(bases, race):
     return {}
 
 
-def _substitute(bases, by_base, used, target_race, allowed):
-    """缺失本体的安全替换：同属性优先、同职业大类次之、战力最高，且不与队内本体冲突。"""
-    target = _record_of(bases, target_race)
-    target_element = str(target.get("attributes") or "")
-    target_job = str(target.get("job") or "")[:1]
-    best, best_score = None, None
+def _substitute(bases, by_base, used, target_race, allowed, full=None, power_of=None,
+                protected=()):
+    """缺失本体的安全替换：同属性优先(+4)、同职业大类次之(+2)、归一化战力(0~3)、确定性排序。
+
+    Phase 2（P0-2）：旧实现从 race_info() 取 attributes/job，而 race_info 只保留
+    name/quality/base/sex 四个键 ⇒ 两项评分恒为 0，实际退化成「战力最高」。现在改从
+    full（roster_maps_full 的原始图鉴记录）取；战力改用调用方统一的 power_of（power_max 优先），
+    并压缩到 0~3，避免「战力」压过「属性/职业」这两项结构信号。
+    """
+    target = _record_of(full if full is not None else bases, target_race)
+    target_element = str(target.get("attributes") or "").strip()
+    target_job = str(target.get("job") or "").strip()[:1]
+    powers = {}
     for base in by_base:
-        if base in used or base not in allowed:
+        if base in used or base not in allowed or base in protected:
             continue
-        record = _record_of(bases, base)
-        score = 0
-        if target_element and str(record.get("attributes") or "") == target_element:
-            score += 4
-        if target_job and str(record.get("job") or "")[:1] == target_job:
-            score += 2
-        pets = by_base.get(base) or []
-        power = max([pet.get("power") or 0 for pet in pets] or [0])
-        candidate = (score, power)
-        if best_score is None or candidate > best_score or (
-                candidate == best_score and base < best):
-            best, best_score = base, candidate
+        if callable(power_of):
+            try:
+                powers[base] = float(power_of(base) or 0.0)
+            except (TypeError, ValueError):
+                powers[base] = 0.0
+        else:
+            pets = by_base.get(base) or []
+            values = [pet.get("power_max") or pet.get("power") or 0 for pet in pets]
+            powers[base] = float(max(values) if values else 0.0)
+    if not powers:
+        return None
+    max_power = max(powers.values()) or 1.0
+    best, best_key = None, None
+    for base in sorted(powers):
+        record = _record_of(full if full is not None else bases, base)
+        element = str(record.get("attributes") or "").strip()
+        job = str(record.get("job") or "").strip()[:1]
+        score = 0.0
+        if target_element and element and element == target_element:
+            score += 4.0
+        if target_job and job and job == target_job:
+            score += 2.0
+        score += 3.0 * (powers[base] / max_power)
+        key = (round(score, 6), round(powers[base], 6), -base)
+        if best_key is None or key > best_key:
+            best, best_key = base, key
     return best
 
 
 def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of=None, bases=None,
-                         allow_substitute=True, hero_priority=HERO_PRIORITY, mode=None, bans=None):
-    """守阵骨架 → 我方阵容规格（`{mains, links, hero, psychic, transforms}`）；无解时返回原因。
+                         allow_substitute=True, hero_priority=HERO_PRIORITY, mode=None, bans=None,
+                         full=None, power_of=None):
+    """守阵骨架 → 我方阵容规格（{mains, links, hero, psychic, transforms}）；无解时返回原因。
 
     Phase 4：bans 里的本体/精灵不参与迁移（视同「没有这只」，由安全替换池补位，替换池也排除禁用）。
+    Phase 2（P0-2）：替换评分接通图鉴属性/职业；主精灵 seat_used 与神使 carry_used 拆成两套，
+    与引擎 lineup._seat_duplicate_errors「独立单位 ↔ 同格神使允许同本体共存」同源。
     """
     from . import arena_config
 
     _mode, _rule, _bans = lineup_mod._resolve_mode(mode, bans)
-    maps = roster_maps(src, roster) if info is None else (info, by_base, base_of, bases)
-    info, by_base, base_of, bases = maps
+    if info is None:
+        info, by_base, base_of, bases, full = roster_maps_full(src, roster)
+    elif full is None:
+        _i, _b, _bo, _bs, full = roster_maps_full(src, roster)
+        info, by_base, base_of, bases = info, by_base, base_of or _bo, bases
+    if power_of is None:
+        power_of = _owned_power_of(by_base, base_of)
     banned_ids = arena_config.expand_banned_species(_bans, base_of)
     blocked = set(base for base in by_base
                   if arena_config.species_is_banned(base, banned_ids, base_of))
     allowed_bases = set(by_base) - blocked
-    used, notes, missing = set(), [], []
+    # 主精灵与独立占格的契约/召唤共用一套「独立单位」去重；同格神使单独一套（引擎口径允许两组同本体共存）
+    seat_used, carry_used = set(), set()
+    used = seat_used
+    notes, missing = [], []
     if blocked:
         notes.append("禁用名单：%d 只本体不参与迁移" % len(blocked))
     mains = []
     for item in skeleton.get("mains") or ():
         base = base_of(item["race"])
-        if base is not None and base in allowed_bases and base not in used:
+        if base is not None and base in allowed_bases and base not in seat_used:
             mains.append({"slot": item["slot"], "race": base})
-            used.add(base)
+            seat_used.add(base)
         else:
             missing.append(item)
     substitutions = 0
@@ -563,14 +625,15 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
         base = base_of(item["race"]) if allow_substitute else None
         replacement = None
         if allow_substitute:
-            replacement = _substitute(bases, by_base, used, base or item["race"], allowed_bases)
+            replacement = _substitute(bases, by_base, seat_used, base or item["race"], allowed_bases,
+                                      full=full, power_of=power_of)
         if replacement is None:
             return None, ["缺少本体 %s 且找不到可用替换" % (base or item["race"])]
-        used.add(replacement)
+        seat_used.add(replacement)
         mains.append({"slot": item["slot"], "race": replacement})
         notes.append("%d 号格：%s → 替换为 %s"
-                      % (item["slot"] + 1, _name_of(bases, base or item["race"]),
-                         _name_of(bases, replacement)))
+                      % (item["slot"] + 1, _name_of(full or bases, base or item["race"]),
+                         _name_of(full or bases, replacement)))
         substitutions += 1
     links = []
     summoners = ((src.get("summon_coeffs") or {}).get("summoners") or {})
@@ -579,28 +642,29 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
         child_base = base_of(item["race"])
         if owner_base is None:
             continue
-        if child_base in used and child_base != owner_base:
+        if child_base in seat_used and child_base != owner_base:
             notes.append("%d 号格的契约精灵 %s 与队内本体重复，已去掉"
-                          % (item["slot"] + 1, _name_of(bases, child_base)))
+                          % (item["slot"] + 1, _name_of(full or bases, child_base)))
             continue
         chosen = None
         if child_base is not None and child_base in allowed_bases \
                 and owner_base in summoners and child_base in summoners[owner_base] \
-                and child_base not in used:
+                and child_base not in seat_used:
             chosen = child_base
         elif allow_substitute:
             for candidate in sorted((summoners.get(owner_base) or {}), key=str):
-                if candidate in allowed_bases and candidate not in used:
+                if candidate in allowed_bases and candidate not in seat_used:
                     chosen = candidate
                     notes.append("%d 号格：契约关系 %s → %s 不在召唤表或已被禁用，改为 %s"
-                                  % (item["slot"] + 1, _name_of(bases, owner_base),
-                                     _name_of(bases, child_base), _name_of(bases, candidate)))
+                                  % (item["slot"] + 1, _name_of(full or bases, owner_base),
+                                     _name_of(full or bases, child_base),
+                                     _name_of(full or bases, candidate)))
                     break
         if chosen is None:
             notes.append("%d 号格的契约/召唤精灵 %s 保留不了（召唤表里没有合法配对），已去掉"
-                          % (item["slot"] + 1, _name_of(bases, child_base)))
+                          % (item["slot"] + 1, _name_of(full or bases, child_base)))
             continue
-        used.add(chosen)
+        seat_used.add(chosen)
         links.append({"kind": "契约", "owner_slot": item["owner_slot"], "slot": item["slot"],
                       "race": chosen})
     for item in skeleton.get("carries") or ():
@@ -610,13 +674,14 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
             continue
         if child_base not in allowed_bases:
             notes.append("%d 号格的同格附属 %s 在禁用名单里，已去掉"
-                          % (item["slot"] + 1, _name_of(bases, child_base)))
+                          % (item["slot"] + 1, _name_of(full or bases, child_base)))
             continue
-        if child_base in used:
-            notes.append("%d 号格的同格附属 %s 与队内本体重复，已去掉"
-                          % (item["slot"] + 1, _name_of(bases, child_base)))
+        # 同格神使只与「其他神使」去重；可与主精灵/契约召唤同本体（引擎口径）
+        if child_base in carry_used:
+            notes.append("%d 号格的同格附属 %s 与队内另一只神使本体重复，已去掉"
+                          % (item["slot"] + 1, _name_of(full or bases, child_base)))
             continue
-        used.add(child_base)
+        carry_used.add(child_base)
         links.append({"kind": "神使", "owner_slot": item["owner_slot"], "slot": item["slot"],
                       "race": child_base})
     granted = _granted_for(src, mains, links)
@@ -648,8 +713,9 @@ def _base_on_slot(mains, slot):
 
 
 def _name_of(bases, race):
+    """本体 → 展示名：优先原始图鉴记录的 orgName（roster_maps_full 的 full），退回 name/编号。"""
     record = _record_of(bases, race)
-    return record.get("orgName") or str(race)
+    return record.get("orgName") or record.get("name") or str(race)
 
 
 def _granted_for(src, mains, links):
@@ -797,7 +863,7 @@ def _count_errors(decoded, rule):
     return errors
 
 
-def _sanitize_bans(src, current, bans, base_of, by_base, bases, notes):
+def _sanitize_bans(src, current, bans, base_of, by_base, bases, notes, full=None, power_of=None):
     """把禁用名单从阵容规格里剔除/替换（就地修改 current，并在 notes 写中文原因）。"""
     from . import arena_config
 
@@ -812,20 +878,22 @@ def _sanitize_bans(src, current, bans, base_of, by_base, bases, notes):
     used = set()
     for item in current.get("links") or ():
         base = base_of(item.get("race"))
-        if base is not None:
+        if base is not None and item.get("kind") != "神使":
             used.add(base)
     kept = []
     for item in current.get("mains") or ():
         base = base_of(item.get("race"))
         if base is not None and base in blocked:
             slot = item.get("slot", -1)
-            replacement = _substitute(bases, by_base, used, base, allowed)
+            replacement = _substitute(full or bases, by_base, used, base, allowed,
+                                      full=full, power_of=power_of)
             if replacement is None:
                 notes.append("禁用名单：%d 号格 %s 没有可用替换，已去掉"
-                              % (slot + 1, _name_of(bases, base)))
+                              % (slot + 1, _name_of(full or bases, base)))
                 continue
             notes.append("禁用名单：%d 号格 %s 替换为 %s"
-                          % (slot + 1, _name_of(bases, base), _name_of(bases, replacement)))
+                          % (slot + 1, _name_of(full or bases, base),
+                             _name_of(full or bases, replacement)))
             item = dict(item, race=replacement)
             base = replacement
         used.add(base)
@@ -887,12 +955,16 @@ def _owned_power_of(by_base, base_of=None):
     return power_of
 
 
-def validate_lineup(src, roster, lineup, base_of=None, mode=None, bans=None, power_of=None):
+def validate_lineup(src, roster, lineup, base_of=None, mode=None, bans=None, power_of=None,
+                    require_full=False, affix=None):
     """阵容规格 → (阵型代码, 解码结构, notes, errors, 修复后的阵容)；逐个去掉可选部件直到通过门禁。
 
     Phase 4：给 mode 时按模式上阵上限裁剪（传奇 5+1 先裁到 5 主），并按禁用名单剔除/替换
     banned_species（含皮肤归并）、切换 banned_heroes / banned_psychics；返回的候选 100% 过
     带模式与禁选的合法性门禁。修复顺序见 REPAIR_ORDER。
+
+    Phase 2：require_full=True 时要求**满编**（主精灵数 == 规则上限），欠编直接判不合法；
+    affix 给定时写进阵型代码的 a 字段（评估口径与交付口径一致）。
     """
     from . import arena_config
 
@@ -905,24 +977,32 @@ def validate_lineup(src, roster, lineup, base_of=None, mode=None, bans=None, pow
         return None, None, [], ["阵里没有主精灵"], current
     notes = []
     maps = None
-    if (_rule is not None and len(current["mains"]) > _rule.main_limit) or not _bans.is_empty():
-        maps = roster_maps(src, roster)
-        info, by_base, base_of_fn, bases = maps
+    full = None
+    info = by_base = bases = None
+    if ((_rule is not None and len(current["mains"]) > _rule.main_limit)
+            or not _bans.is_empty() or require_full):
+        info, by_base, base_of_fn, bases, full = roster_maps_full(src, roster)
         base_of = base_of or base_of_fn
     if _rule is not None:
-        if power_of is None and maps is not None:
+        if power_of is None and by_base is not None:
             power_of = _owned_power_of(by_base, base_of)
         trimmed = trim_lineup(current, _rule.main_limit, _rule.link_limit, notes,
                               power_of=power_of)
         current.update({"mains": trimmed["mains"], "links": trimmed["links"]})
     if not _bans.is_empty():
-        _sanitize_bans(src, current, _bans, base_of, by_base, bases, notes)
+        _sanitize_bans(src, current, _bans, base_of, by_base, bases, notes,
+                       full=full, power_of=power_of)
         if not current["mains"]:
             return None, None, notes, ["禁用名单把主精灵全部剔除了"], current
+    if require_full and _rule is not None and len(current["mains"]) < _rule.main_limit:
+        return None, None, notes, [
+            "%s：主精灵不足 %d/%d（要求满编）"
+            % (_rule.label, len(current["mains"]), _rule.main_limit)], current
     for _round in range(len(REPAIR_ORDER) + 1):
         try:
             code, decoded = code_from_lineup(current["mains"], current["links"], current["hero"],
-                                             current["psychic"], current["transforms"])
+                                             current["psychic"], current["transforms"],
+                                             affix=0 if affix is None else int(affix))
         except (ValueError, FormationCodeError) as exc:
             return None, None, notes, ["阵型代码生成失败：%s" % exc], current
         if not roundtrip_ok(code):
@@ -968,7 +1048,7 @@ def _candidate(code, decoded, source, label, meta, notes, affix=None):
 def generate_candidates(src, roster, capture_dir=None, opponent=None, template_codes=(),
                         max_candidates=100, allow_substitute=True, include_capture=True,
                         include_templates=True, hero_priority=HERO_PRIORITY, log=None,
-                        scene_name=None, min_mains=3, mode=None, bans=None):
+                        scene_name=None, min_mains=3, mode=None, bans=None, affix=None):
     """生成候选（来源 A + 来源 B 合并去重），返回 (候选列表, 统计)。
 
     `opponent` 不给时先看 `capture_dir` 里有哪些守阵；`scene_name` 给定时按该场景的上阵上限
@@ -976,6 +1056,9 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
 
     Phase 4：给 mode 时按模式规则（含 5+1 主力上限）与禁用名单生成；所有产出候选都过
     带模式+禁选的 `lineup` 硬校验（banned_species 剔除/安全替换、banned_heroes/psychics 切换）。
+
+    Phase 2（P1-3/P1-4）：`affix` 写进阵型代码的 a 字段（评估口径 = 交付口径）；来源 A/B 统一
+    要求满编（`require_full`）；欠编阵容进 `underfull_*` 并尽可能补位，绝不静默收下残阵。
     """
     from . import arena_config
 
@@ -988,13 +1071,15 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                              % (_rule.label, _rule.scene, scene_name))
     main_limit, link_limit = scene_limits(scene_name, mode=_mode)
     log = log or (lambda *_args, **_kwargs: None)
-    info, by_base, base_of, bases = roster_maps(src, roster)
+    info, by_base, base_of, bases, full = roster_maps_full(src, roster)
     stats = {"templates_seen": 0, "source_a": 0, "source_b": 0, "skipped": 0,
              "skipped_reasons": {}, "deduped": 0, "truncated": False, "substitutions": 0,
              "repairs": 0, "capture": {}, "warnings": [],
+             "underfull": {"capture": 0, "template": 0, "backfilled": 0},
              "mode": _mode, "bans": _bans.to_dict()}
     power_of = _owned_power_of(by_base, base_of)
     candidates, seen = [], set()
+    code_affix = 0 if affix is None else int(affix)
 
     def skip(reason):
         stats["skipped"] += 1
@@ -1010,6 +1095,7 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
         return True
 
     # ---- 来源 A：本人常用模板 ----------------------------------------
+    underfull_templates = []
     if include_templates:
         for index, raw_code in enumerate(template_codes or ()):
             stats["templates_seen"] += 1
@@ -1033,9 +1119,20 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
             if len(lineup["mains"]) < min_mains:
                 skip("模板主精灵不足 %d 只" % min_mains)
                 continue
+            if main_limit is not None and len(lineup["mains"]) < main_limit:
+                # 欠编模板先排队，满编候选不足时再补位（绝不静默收下残阵）
+                underfull_templates.append((dict(lineup), index, raw_code,
+                                            lineup_notes + ["模板缺编 %d/%d"
+                                                            % (len(lineup["mains"]),
+                                                               main_limit)]))
+                stats["underfull"]["template"] += 1
+                skip("模板主精灵不足 %d/%d（缺编）" % (len(lineup["mains"]), main_limit))
+                continue
             code, final, notes, errors, _repaired = validate_lineup(src, roster, lineup, base_of,
                                                                      mode=_mode, bans=_bans,
-                                                                     power_of=power_of)
+                                                                     power_of=power_of,
+                                                                     require_full=True,
+                                                                     affix=code_affix)
             notes = lineup_notes + notes
             if code is None:
                 skip("模板不合法：%s" % (errors[0] if errors else ""))
@@ -1043,17 +1140,17 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
             stats["source_a"] += 1
             stats["repairs"] += 1 if notes else 0
             add(_candidate(code, final, "template", "模板 %d" % (index + 1),
-                           {"code": str(raw_code), "index": index}, notes))
+                           {"code": str(raw_code), "index": index}, notes, affix=code_affix))
             log("模板 %d 已收（%s）" % (index + 1, "有修复" if notes else "原样可用"))
 
     # ---- 来源 B：高分守阵迁移 ----------------------------------------
+    underfull_capture = []
     if include_capture and capture_dir:
         templates, capture_stats = capture_templates(capture_dir, scene_name=scene_name, mode=_mode)
         stats["capture"] = capture_stats
         stats["templates_seen"] += len(templates)
         hero_freq = _hero_frequency(templates)
         priority = list(hero_priority) + [skill for skill in hero_freq if skill not in hero_priority]
-        underfull_capture = []
         for template in templates:
             skeleton, problems = skeleton_of(template)
             if skeleton is None:
@@ -1061,7 +1158,8 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                 continue
             lineup, notes = lineup_from_skeleton(src, roster, skeleton, info, by_base, base_of, bases,
                                                  allow_substitute=allow_substitute,
-                                                 hero_priority=priority, mode=_mode, bans=_bans)
+                                                 hero_priority=priority, mode=_mode, bans=_bans,
+                                                 full=full, power_of=power_of)
             if lineup is None:
                 skip(notes[0] if notes else "守阵无法迁移")
                 continue
@@ -1071,8 +1169,15 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                 skip("迁移后的主精灵不足 %d 只" % min_mains)
                 continue
             code, final, repair_notes, errors, _repaired = validate_lineup(
-                src, roster, lineup, base_of, mode=_mode, bans=_bans, power_of=power_of)
+                src, roster, lineup, base_of, mode=_mode, bans=_bans, power_of=power_of,
+                require_full=True, affix=code_affix)
             if code is None:
+                if main_limit is not None and len(lineup["mains"]) < main_limit:
+                    underfull_capture.append((dict(lineup), notes + list(repair_notes or ()),
+                                              template, errors))
+                    stats["underfull"]["capture"] += 1
+                    skip("迁移后缺编 %d/%d" % (len(lineup["mains"]), main_limit))
+                    continue
                 skip("迁移后不合法：%s" % (errors[0] if errors else ""))
                 continue
             notes = notes + repair_notes
@@ -1082,24 +1187,51 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
             cand = _candidate(code, final, "capture", label,
                               {"task": template["task"], "uid": template["uid"],
                                "name": template["name"], "rank": template["rank"],
-                               "buff_id": template["buff_id"], "affix": skeleton.get("affix")}, notes)
-            # 6+1 模式（排位赛 / 经典竞技场）下，把缺编模板（例如 5+1 传奇守阵，少 1 只主力）
-            # 先放到兜底队列，只在满编模板凑不够 max_candidates 时才补入。
-            if main_limit is not None and len(cand["lineup"]["mains"]) < main_limit:
-                underfull_capture.append((cand, bool(repair_notes)))
-                continue
+                               "buff_id": template["buff_id"], "affix": skeleton.get("affix")},
+                              notes, affix=code_affix)
             stats["source_b"] += 1
             stats["repairs"] += 1 if repair_notes else 0
             add(cand)
             if len(candidates) >= max_candidates:
                 break                              # 已经够数：不再扫后面的守阵（结果与全扫后截断一致）
-        if len(candidates) < max_candidates and underfull_capture:
-            for cand, has_repair in underfull_capture:
-                stats["source_b"] += 1
-                stats["repairs"] += 1 if has_repair else 0
-                add(cand)
-                if len(candidates) >= max_candidates:
-                    break
+
+    # ---- 欠编补位：满编候选不足时才用（显式补到 main_limit，绝不静默收下残阵）----
+    if len(candidates) < max_candidates and main_limit is not None:
+        pending = ([(plan, notes, None, None, "template") for plan, _idx, _raw, notes
+                    in underfull_templates]
+                   + [(plan, notes, template, _errors, "capture")
+                      for plan, notes, template, _errors in underfull_capture])
+        for plan, base_notes, template, _errors, kind in pending:
+            if len(candidates) >= max_candidates:
+                break
+            filled, fill_notes = backfill_lineup(plan, full, by_base, base_of, main_limit,
+                                                 power_of=power_of)
+            if filled is None or len(filled["mains"]) < main_limit:
+                continue
+            label = ("模板补位" if kind == "template"
+                     else "%s 第%s名 %s（补位）" % (template["task_name"],
+                                                   template["rank"]
+                                                   if template["rank"] is not None else "?",
+                                                   template["name"] or template["uid"]))
+            notes = list(base_notes) + list(fill_notes)
+            code, final, repair_notes, errors, _repaired = validate_lineup(
+                src, roster, filled, base_of, mode=_mode, bans=_bans, power_of=power_of,
+                require_full=True, affix=code_affix)
+            if code is None:
+                skip("补位后仍不合法：%s" % (errors[0] if errors else ""))
+                continue
+            notes = notes + list(repair_notes or ())
+            meta = ({"code": None, "index": None, "backfilled": True} if kind == "template"
+                    else {"task": template["task"], "uid": template["uid"],
+                          "name": template["name"], "rank": template["rank"],
+                          "buff_id": template["buff_id"], "backfilled": True})
+            if add(_candidate(code, final, kind if kind == "capture" else "template",
+                              label, meta, notes, affix=code_affix)):
+                stats["underfull"]["backfilled"] += 1
+                if kind == "template":
+                    stats["source_a"] += 1
+                else:
+                    stats["source_b"] += 1
 
     # ---- 截断 ---------------------------------------------------------
     if len(candidates) > max_candidates:
@@ -1113,6 +1245,61 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
     stats["psychic_skills"] = _counting(candidate["lineup"]["psychic"] for candidate in candidates)
     stats["warnings"] = list(stats.get("capture", {}).get("warnings") or ())
     return candidates, stats
+
+
+def backfill_lineup(plan, full, by_base, base_of, main_limit, power_of=None):
+    """欠编阵容 → 补到 main_limit 只主精灵（返回新规格与中文说明；补不齐返回 None）。
+
+    Phase 2（P1-3）：只挑**未上阵且不与既有本体冲突**的可用本体，评分与 `_substitute` 同源
+    （同属性 +4 / 同职业首字 +2 / 归一化战力 0~3），确定性排序；不改动任何 pocket 之外的字段。
+    """
+    if not main_limit or int(main_limit) <= 0:
+        return None, []
+    mains = [dict(item) for item in (plan.get("mains") or ())]
+    notes = []
+    used = set()
+    for item in mains:
+        base = base_of(item.get("race"))
+        if base is not None:
+            used.add(base)
+    allowed = set(by_base or ()) - used
+    occupied = set(int(item["slot"]) for item in mains if item.get("slot") is not None)
+    free_slots = [slot for slot in range(SLOT_COUNT) if slot not in occupied]
+    if not free_slots:
+        return None, ["没有空位可以补位"]
+    guard = 0
+    while len(mains) < int(main_limit) and allowed:
+        guard += 1
+        if guard > SLOT_COUNT + 1:
+            break
+        # 目标属性按「已上阵本体的属性众数」推断，缺失时退回战力最高
+        counts = {}
+        for item in mains:
+            record = _record_of(full or {}, base_of(item.get("race")))
+            element = str(record.get("attributes") or "").strip()
+            if element:
+                counts[element] = counts.get(element, 0) + 1
+        probe_race = None
+        if counts:
+            popular = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            for race, record in (full or {}).items():
+                if str(record.get("attributes") or "").strip() == popular:
+                    probe_race = race
+                    break
+        replacement = _substitute(full or {}, by_base, used, probe_race, allowed,
+                                  full=full, power_of=power_of)
+        if replacement is None:
+            break
+        slot = free_slots.pop(0)
+        mains.append({"slot": slot, "race": replacement})
+        used.add(replacement)
+        allowed.discard(replacement)
+        notes.append("补位：%d 号格补入 %s" % (slot + 1, _name_of(full or {}, replacement)))
+    if len(mains) < int(main_limit):
+        return None, notes + ["可用本体不足，补不到 %d 只" % int(main_limit)]
+    return {"mains": mains, "links": list(plan.get("links") or ()),
+            "hero": plan.get("hero"), "psychic": plan.get("psychic"),
+            "transforms": list(plan.get("transforms") or ())}, notes
 
 
 def _counting(values):

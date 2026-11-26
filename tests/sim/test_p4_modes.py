@@ -159,6 +159,39 @@ def test_candidates_legend_bans_are_fully_legal(ctx):
         assert candidate["roundtrip_ok"]
 
 
+def test_candidates_legend_are_full_five_mains(ctx):
+    """P1-3：传奇 5+1 的候选必须满编 5 主（欠编只能补位或丢弃，绝不静默收下 4 主残阵）。"""
+    with ev.memoized_registry():
+        candidates, stats = cand_mod.generate_candidates(
+            ctx["src"], ctx["roster"], capture_dir=CAPTURE, max_candidates=6,
+            scene_name="传奇竞技场", mode="arena_legend")
+    assert candidates, stats
+    for candidate in candidates:
+        assert len(candidate["lineup"]["mains"]) == 5, (candidate["label"], candidate["lineup"])
+        assert candidate["roundtrip_ok"], candidate["label"]
+    # 欠编观测字段必须存在（本批守阵都是 5+1 满编时计数就是 0，字段不能缺）
+    assert set(("capture", "template", "backfilled")) <= set(stats.get("underfull") or {})
+
+
+def test_validate_lineup_require_full_rejects_underfull_legend(ctx):
+    """P1-3：require_full=True 时 4 主在传奇 5+1 下直接判不合法，且不改动既有（默认）口径。"""
+    _info, by_base, _base_of, _bases, _full = cand_mod.roster_maps_full(ctx["src"], ctx["roster"])
+    owned = sorted(by_base)
+    if len(owned) < 4:
+        pytest.skip("背包本体不足 4 只")
+    plan = {"mains": [{"slot": index, "race": race} for index, race in enumerate(owned[:4])],
+            "links": [], "hero": None, "psychic": None, "transforms": []}
+    code, _decoded, notes, errors, repaired = cand_mod.validate_lineup(
+        ctx["src"], ctx["roster"], plan, mode="arena_legend", require_full=True)
+    assert code is None and errors, notes
+    assert any("满编" in text for text in errors), errors
+    assert len(repaired["mains"]) == 4
+    # 不给 require_full 时保持旧行为（欠编门禁只在生成侧强制），避免影响 hand 校验路径
+    code2, _decoded2, _notes2, errors2, _rep2 = cand_mod.validate_lineup(
+        ctx["src"], ctx["roster"], plan, mode="arena_legend")
+    assert code2 is not None, errors2
+
+
 def test_validate_lineup_trims_and_substitutes_banned(ctx):
     owned = _owned_races(ctx["roster"])
     races = [race for race in HEX_RACES if race in owned][:6]

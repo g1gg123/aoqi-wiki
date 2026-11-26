@@ -201,16 +201,20 @@ def _round(value, digits=9):
     return round(float(value), digits) if isinstance(value, (int, float)) else None
 
 
-def sort_key(row):
+def sort_key(row, coarse_stage=False):
     """最终排序键（确定性）。
 
-    主键 `rank_score`；次级依次 `wilson_lower`、`win_rate`、`-avg_rounds`（回合越少越好）、
-    `avg_alive`（存活越多越好）。全部取整到 9 位小数，避免浮点尾位让 workers=1 / >1 出现顺序抖动。
+    主键 rank_score；次级依次 wilson_lower、win_rate、-avg_rounds（回合越少越好）、
+    avg_alive（存活越多越好）。全部取整到 9 位小数，避免浮点尾位让 workers=1 / >1 出现顺序抖动。
     没有有效场次的候选一律排最后。
+
+    Phase 2（P0-1）：`coarse_stage=True` 时在 rank_score / wilson_lower **并列**的那一层优先用
+    `wilson_upper`（降序）——粗筛只有 3 颗种子，wilson_lower 只有 4 个离散值，同等下界里「上界更高」
+    的那套样本更少被 3 场运气撑起来，保留它比按回合数排序更稳。默认 False，精评与最终排序口径零变化。
     """
     stats = row.get("stats") or {}
     if not stats.get("valid"):
-        return (1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, str(row.get("signature") or ""))
+        return (1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, str(row.get("signature") or ""))
     avg_rounds = stats.get("avg_rounds")
     avg_alive = stats.get("avg_alive")
     win_rate = float(stats.get("win_rate") or 0.0)
@@ -225,9 +229,12 @@ def sort_key(row):
     # Phase 2 精英保留（Elitism）：上面的主/次键完全相等时，**纯模板/守阵迁移**的行排在搜索变异之前。
     # 只影响「同分」这一层，不会让搜索方案在任何可度量指标上占优的情况下被压下去。
     elite = 1 if row.get("source") == "search" else 0
+    # 粗筛专用：rank_score / wilson_lower 并列时优先高上界；非粗筛期恒为 0.0，不影响任何排序
+    coarse_tie = (-round(float(stats.get("wilson_upper") or 0.0), 9)) if coarse_stage else 0.0
     return (0,
             -_round(row.get("rank_score", rank_score(stats))),
             -_round(stats.get("wilson_lower")),
+            coarse_tie,
             -_round(win_rate),
             rounds_key,
             -(_round(avg_alive, 6) if avg_alive is not None else -1e9),
@@ -235,10 +242,10 @@ def sort_key(row):
             str(row.get("signature") or ""))
 
 
-def sort_rows(rows):
-    """按 `sort_key` 排序并写回 `rank`（1 起）；返回同一个列表（原地排序）。"""
+def sort_rows(rows, coarse_stage=False):
+    """按 sort_key 排序并写回 rank（1 起）；返回同一个列表（原地排序）。"""
     rows = list(rows or ())
-    rows.sort(key=sort_key)
+    rows.sort(key=lambda row: sort_key(row, coarse_stage=coarse_stage))
     for index, row in enumerate(rows, 1):
         row["rank"] = index
     return rows

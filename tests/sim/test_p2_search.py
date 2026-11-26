@@ -567,22 +567,55 @@ def test_baseline_code_parsing(tmp_path):
         recommend._load_baselines(None, str(tmp_path / "missing.txt"))
 
 
+def _fine_row(index, source, win_rate, rounds=3.0, wilson_upper=0.6):
+    """合成一行：`_fine_selection` 只读 stats 里的 win_rate / wilson_upper / valid。"""
+    return {"index": index, "source": source, "code": "AQ%dLEGEND" % index, "affix": None,
+            "label": str(index), "signature": str(index),
+            "stats": {"valid": 1, "total": 3, "win_rate": win_rate, "wilson_lower": 0.1,
+                      "wilson_upper": wilson_upper, "avg_rounds": rounds, "avg_alive": 3.0}}
+
+
 def test_fine_selection_keeps_template_elites():
-    """精评入围：全局 Top 与纯模板最强精英同台竞争，且模板保留席位不会被搜索方案挤掉。"""
+    """精评入围：全胜保送 + 模板保底（要求有胜场）+ 全局 Top 补齐。"""
     rows = []
-    for index in range(20):
-        source = "search" if index < 12 else "capture"
-        rows.append({"index": index, "source": source,
-                     "code": "AQ%dLEGEND" % index, "affix": None, "label": str(index),
-                     "signature": str(index), "stats": {"valid": 1, "total": 3}})
-    # 全局按 index 排序（搜索方案更强），模板在最后
+    for index in range(12):
+        rows.append(_fine_row(index, "search", 1.0 / 3.0))
+    for index in range(12, 20):
+        rows.append(_fine_row(index, "capture", 1.0 / 3.0))
     rows.sort(key=lambda row: row["index"])
-    selected = recommend._fine_selection(rows, 6)
-    assert len(selected) == 6
+    selected, info = recommend._fine_selection(rows, 6)
+    assert len(selected) == 6, info
     sources = [row["source"] for row in selected]
-    assert sources.count("capture") >= recommend.TEMPLATE_ELITE_QUOTA
+    assert sources.count("capture") >= recommend.TEMPLATE_ELITE_QUOTA, info
     template_indexes = [row["index"] for row in selected if row["source"] == "capture"]
-    assert template_indexes == [12, 13, 14]          # 模板内部排名最前的 3 套
+    assert template_indexes == [12, 13, 14], info   # 模板内部排名最前的 3 套
+    assert info["template_quota"] == 3 and info["all_win"] == 0 and info["by_rank"] == 3
+
+
+def test_fine_selection_auto_promotes_all_win_and_caps_budget():
+    """P0-1：粗筛全胜一律保送；超过 `fine_cap_ratio × fine_top_k` 按硬顶截断并如实记账。"""
+    rows = [_fine_row(index, "capture", 1.0) for index in range(30)]
+    selected, info = recommend._fine_selection(rows, 6)
+    assert info["all_win_total"] == 30, info
+    assert info["all_win"] == 12 and info["cap"] == 12, info    # 2 × 6 硬顶截断
+    assert len(selected) == 12, info
+    assert info["selected"] == 12
+    rows2 = [_fine_row(index, "search", 1.0) for index in range(4)]
+    selected2, info2 = recommend._fine_selection(rows2, 6)
+    assert len(selected2) == 4 and info2["all_win"] == 4 and info2["cap"] == 12
+    assert info2["all_win_total"] == 4
+
+
+def test_fine_selection_zero_win_template_does_not_take_quota():
+    """P0-1：0 胜模板不占保底席（旧实现会塞 3 套 0 胜模板进精评）。"""
+    rows = [_fine_row(index, "search", 1.0) for index in range(3)]
+    rows += [_fine_row(10 + index, "capture", 0.0) for index in range(4)]
+    selected, info = recommend._fine_selection(rows, 6)
+    assert info["template_quota"] == 0, info
+    search_rows = [row for row in selected if row["source"] == "search"]
+    assert len(search_rows) == 3, info
+    # 0 胜模板只能通过「全局 Top 补齐」进精评（limit=6 还有空位），绝不走 template_quota
+    assert [row["index"] for row in selected[:3]] == [0, 1, 2], info
 
 
 def test_compare_search_vs_template_function():
@@ -951,4 +984,95 @@ def test_holdout_block_reuses_top_stats(ctx):
     assert set(block["baseline_stats"]) == {0, 1, 2}
     assert block["template_baseline"]["top3_avg_win_rate"] == pytest.approx(1.0)
     assert block["gate_ok"] is True
+
+
+# ---------------------------------------------------------------- Phase 2：C1 / P0-2 / P2-5
+
+@pytest.mark.parametrize("value,expected", [
+    ("10023,23", "10023"),
+    ("10023, 23", "10023"),
+    (" 27 ", "27"),
+    (23, "23"),
+    (None, ""),
+    ("", ""),
+])
+def test_first_element_part_splits_composite_attribute(value, expected):
+    """C1：复合属性先拆首成分再查克制表（与 engine-opt P0-1 同源）。"""
+    assert search_mod._first_element_part(value) == expected
+
+
+def test_attribute_order_uses_first_part_of_composite_attribute(ctx):
+    """C1：复合属性在查 restraint.coeffs 时必须按首成分命中，而不是静默 1.0。"""
+    from aoqi_sim import recommend as rec_mod
+    sel = rec_mod.select_opponent(CAPTURE, task="paiwei", uid=24088786)
+    cache = ev.DefenderCache(ctx, sel["opponent"], "排位赛")
+    context = search_mod.SearchContext(ctx["src"], ctx["roster"], scene_name="排位赛",
+                                       cache=cache)
+    coeffs = ((ctx["src"].get("restraint") or {}).get("coeffs") or {})
+    attributes = [21, 22, 23, 24, 25, 28]
+    plain = context._attribute_order(attributes)
+    composite = context._attribute_order(["10023,23", "10024,24", "10025,25",
+                                          "10021,21", "10022,22", "10028,28"])
+    assert len(plain) == len(composite) == len(attributes)
+    # 复合写法拆出首成分后应与「对应首成分」的纯属性排序完全一致
+    mapped = [int(attributes[i]) for i in composite]
+    expected = [int(attributes[i]) for i in plain]
+    if not coeffs:
+        pytest.skip("缺少克制表资源")
+    assert mapped != [] and set(mapped) == set(expected)
+
+
+def test_counter_sub_plans_uses_roster_full_for_names(ctx):
+    """P0-2：对策池的名字来自原始图鉴记录 orgName（不是编号字符串）。"""
+    from aoqi_sim import recommend as rec_mod
+    sel = rec_mod.select_opponent(CAPTURE, task="paiwei", uid=24088786)
+    cache = ev.DefenderCache(ctx, sel["opponent"], "排位赛")
+    context = search_mod.SearchContext(ctx["src"], ctx["roster"], scene_name="排位赛",
+                                       cache=cache)
+    assert context.full, "SearchContext 必须持有原始图鉴记录映射"
+    sample = next(iter(context.full.values()))
+    assert sample.get("orgName") and not str(sample.get("orgName")).isdigit()
+    pool = context.pool.get("units") or {}
+    names = [item["name"] for tag in pool for item in pool[tag][:3]]
+    assert names and all(not str(name).isdigit() for name in names)
+
+
+def test_holdout_block_caps_top_n_to_displayed(ctx):
+    """P2-5：候选不足时 holdout 不能越界 IndexError（fast 档只有 6 套进精评）。"""
+    seeds = [1000, 1001]
+    rows = [{"index": index, "rank": index + 1, "label": "模板%d" % (index + 1),
+             "source": "capture", "code": "AQ%dLEGEND" % index,
+             "stats": {"valid": 2, "total": 3}} for index in range(3)]
+    displayed = [dict(row) for row in rows]
+    params = {"top": 10, "coarse_seeds": 2, "fine_seeds": 3, "seed_base": 0, "fine_top_k": 3}
+    pool = _FakePool(wins_for=lambda job: 2)
+    block = recommend._holdout_block(pool, displayed, rows, params, 0, seeds,
+                                     fine_index=set(row["index"] for row in rows))
+    assert len(block["stats"]) == 3
+    assert block["top_rows"] == 3, "top_n 必须被 len(displayed) 夹住"
+    # holdout 绝不写 pool.replies（不参与排序）：桩对象没有 replies，一旦被写入就会出现在属性里
+    assert not hasattr(pool, "replies"), "holdout 不允许写 pool.replies"
+
+
+def test_search_candidate_inherits_parent_affix(ctx):
+    """P1-4：搜索变异体的 affix 必须继承父候选（评估口径 = 交付口径）。"""
+    from aoqi_sim import recommend as rec_mod
+    sel = rec_mod.select_opponent(CAPTURE, task="paiwei", uid=24088786)
+    cache = ev.DefenderCache(ctx, sel["opponent"], "排位赛")
+    context = search_mod.SearchContext(ctx["src"], ctx["roster"], scene_name="排位赛",
+                                       cache=cache)
+    with ev.memoized_registry():
+        cands, _stats = cand_mod.generate_candidates(
+            ctx["src"], ctx["roster"], capture_dir=CAPTURE, max_candidates=2,
+            scene_name="排位赛", mode="ranked", affix=6)
+    assert cands, "需要至少一套候选"
+    parent = cands[0]
+    assert parent["affix"] == 6
+    plan = search_mod.plan_of(parent["lineup"])
+    proposals = context.position_swap_plans(plan, 1)
+    if not proposals:
+        pytest.skip("这套阵容没有可换位的方案")
+    built = context.candidate_of(proposals[0][0], "position_swap", parent, proposals[0][1])
+    assert built is not None
+    assert built["affix"] == 6
 
