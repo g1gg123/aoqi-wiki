@@ -2386,6 +2386,22 @@ def _arena_qc_buffs(sim):
 
 # ---------------------------------------------------------------- 实时对手（#/live）
 
+def _live_max_snapshots(default=20):
+    """实时对手快照保留条数：`AOQI_LIVE_MAX_SNAPSHOTS` 可选覆盖。
+
+    默认 20 是既有契约（`LiveWatcher(max_snapshots=20)`，测试也锁了默认值）；
+    环境变量只在显式设置且为正整数时生效，非法值一律回落默认值。
+    """
+    raw = os.environ.get("AOQI_LIVE_MAX_SNAPSHOTS", "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 def _live_watcher(sim=None, title=None, reset_title=False):
     """实时对手采集器（模块级单例）：测试里 monkeypatch `LIVE_WATCHER` 换成假采集器。
 
@@ -2401,7 +2417,7 @@ def _live_watcher(sim=None, title=None, reset_title=False):
         if LIVE_WATCHER is None:
             from .live import LiveWatcher
 
-            LIVE_WATCHER = LiveWatcher(title_part=title)
+            LIVE_WATCHER = LiveWatcher(title_part=title, max_snapshots=_live_max_snapshots())
             return LIVE_WATCHER
         watcher = LIVE_WATCHER
     if title:

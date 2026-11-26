@@ -20,6 +20,8 @@ import {
 // 轮询句柄与「离开页面就停」的监听都是模块级的：切页面后旧页面不许继续拉接口
 let timer = null;
 let watch = null;
+// 「切回标签页立刻补一拍」的监听（同样模块级，离开页面要摘掉）
+let visibility = null;
 
 // 客户端快捷下拉框：[值, 显示文字]；空串 = 自动识别（后端同时找 Air 与 My 两套窗口标题）
 const CLIENT_OPTIONS = [["", "自动识别（My/Air）"], ["Air奥奇传说", "Air奥奇传说"],
@@ -28,6 +30,10 @@ const CLIENT_OPTIONS = [["", "自动识别（My/Air）"], ["Air奥奇传说", "A
 function stopPolling() {
   if (timer) { clearTimeout(timer); timer = null; }
   if (watch) { window.removeEventListener("hashchange", watch); watch = null; }
+  if (visibility && typeof document !== "undefined" && document.removeEventListener) {
+    document.removeEventListener("visibilitychange", visibility);
+  }
+  visibility = null;
 }
 
 const message = (err) => (err && err.message ? err.message : err);
@@ -476,6 +482,18 @@ export async function render(c, query) {
   // 先挂「离开页面就停」：首次 refresh 还没回来就切走时，定时器不会再被起起来
   watch = () => stopPolling();
   window.addEventListener("hashchange", watch);
+
+  // 从游戏 Alt+Tab 切回浏览器时立刻补一拍：后台标签页的 setTimeout 会被浏览器压到
+  // 约 1 分钟一拍，只等下一拍会一直看到旧快照（只影响观感，不影响后端采集）。
+  // 无 DOM 环境（Node 自检）没有 addEventListener，这段整体跳过。
+  if (typeof document !== "undefined" && document.addEventListener) {
+    visibility = () => {
+      if (document.hidden || !watch) return;
+      if (timer) { clearTimeout(timer); timer = null; }   // 取消挂起的那一拍，避免双链
+      poll();
+    };
+    document.addEventListener("visibilitychange", visibility);
+  }
   const first = await refresh();
   if (!watch) return;                   // 首次 refresh 期间已经离开页面
   scheduleNext(first);

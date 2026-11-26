@@ -65,7 +65,9 @@ MATCH_RIVAL_NOTE = ("16_6_11 匹配成功消息的 p.rival 形状来自客户端
                     "待实机抓包复验")
 MODES = ("arena", "paiwei", "other")
 STATE_PHASES = ("stopped", "starting", "watching", "error", "unsupported")
-STAT_KEYS = ("scans", "frames", "regions", "bytes", "denied")
+# 采集器统计键：前 5 个是既有契约；`undecoded`（命中命令串但没解出帧）与
+# `warm_regions`（当前温热块数）是 2026-11-26 新增的观测项，只增不改。
+STAT_KEYS = ("scans", "frames", "regions", "bytes", "denied", "undecoded", "warm_regions")
 # 已见帧 digest 的上限：内存副本很多，只留最近这些（防止长时间运行无限涨）
 MAX_SEEN_FRAMES = 4000
 # `stop()` 超时（`warmup()` 还没返回）时的收尾提示：只进 `notes`（临时字段 `_pending_note`），
@@ -380,6 +382,34 @@ def _ps_count(value):
     if not isinstance(value, str):
         return None
     return len(value.split("#"))
+
+
+def _formation_without_records(node, depth=0, found=None):
+    """消息树里「`cf` 带 `ps`、但 `cl` 是空列表」的结构（诊断静默丢弃用）。
+
+    正常阵容要求 `cl` 非空（`_is_opponent_payload`），空 `cl` 的消息既不产快照、
+    也走不到 `_records_without_formation`（它同样要求 `cl` 里有 dict）——
+    以前这种消息只剩一个命令计数，页面看不到任何原因。
+    """
+    if found is None:
+        found = []
+    if isinstance(node, dict):
+        formation = node.get("cf")
+        records = node.get("cl")
+        if (isinstance(formation, dict) and "ps" in formation
+                and isinstance(records, list) and not records):
+            found.append(node)
+            return found
+        if depth >= MAX_DEPTH:
+            return found
+        for value in node.values():
+            _formation_without_records(value, depth + 1, found)
+    elif isinstance(node, list):
+        if depth >= MAX_DEPTH:
+            return found
+        for value in node:
+            _formation_without_records(value, depth + 1, found)
+    return found
 
 
 def _records_without_formation(node, depth=0, found=None):
@@ -836,7 +866,10 @@ class LiveWatcher(object):
                            "Windows 用户、同一权限级别）：%s" % exc)
                 return
             if want_full:
-                last_full = now
+                # 与 memlive 采集线程同一口径：按「扫完的时刻」重新计时。
+                # 5GB 进程一轮 full 要数秒，用扫描开始前的 now 会每轮都 full，
+                # 0.5 秒的热点快拍被饿死（竞技场 16_24_F 常错过黄金窗口的主因之一）。
+                last_full = self._clock()
             self._absorb_stats(collector)
             if frames:
                 with self._lock:
@@ -907,13 +940,16 @@ class LiveWatcher(object):
             return
 
     def _note_missing_formation(self, message, cmd):
-        """有 `cl` 精灵记录却没有可用 `cf.ps`：记一条「可能是改版」的诊断（不刷屏）。"""
+        """阵型残缺的诊断（不刷屏）：缺 `cf.ps`，或 `cf.ps` 有值但 `cl` 为空。"""
         if not isinstance(cmd, str) or cmd not in WATCH_COMMANDS:
             return
-        if not _records_without_formation(message):
+        if _records_without_formation(message):
+            self._note_defect(cmd, "missing",
+                              "收到 %s 的精灵记录但缺 cf.ps（可能是改版消息），已跳过" % cmd)
             return
-        self._note_defect(cmd, "missing",
-                          "收到 %s 的精灵记录但缺 cf.ps（可能是改版消息），已跳过" % cmd)
+        if _formation_without_records(message):
+            self._note_defect(cmd, "empty_records",
+                              "收到 %s 的阵型（cf.ps 有值）但精灵记录 cl 为空，已跳过" % cmd)
 
     def _note_defect(self, cmd, reason, text):
         """把一条诊断写进 `notes`；同一（命令, 原因）只在本次会话里记一次。"""
@@ -996,3 +1032,6 @@ class LiveWatcher(object):
                 del self._order[self.max_snapshots:]
                 for old in dropped:
                     self._raw.pop(old, None)
+                    # 同步清掉去重键：否则被挤出后「再点一次同一个守阵」永远不再出现
+                    # （payload 相同 → key 相同 → 被 _seen_keys 吞掉，页面毫无反应）。
+                    self._seen_keys.discard(old)

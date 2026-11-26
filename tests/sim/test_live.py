@@ -271,6 +271,60 @@ def test_ingest_keeps_newest_first_and_limits_snapshots():
     assert watcher.snapshot(keys[-1])["uid"] == 24
 
 
+def test_evicted_snapshot_can_reappear_after_same_key_is_ingested_again():
+    """被 max_snapshots 挤出后，同一份响应再来一次要能重新显示（并成为 latest）。
+
+    旧实现淘汰时只删 `_raw/_order`，`_seen_keys` 永远保留 → 同一个守阵再点一次
+    会被内容去重吞掉：命令计数 +1、列表纹丝不动、页面毫无提示。
+    """
+    watcher = make_watcher(max_snapshots=2)
+    first = watcher.ingest(message(p=player(uid=1)))[0]
+    watcher.ingest(message(p=player(uid=2)))
+    watcher.ingest(message(p=player(uid=3)))            # first 被挤出
+    assert watcher.snapshot(first) is None
+
+    again = watcher.ingest(message(p=player(uid=1)))    # 同一 payload 再来一次
+    assert again == [first]
+    state = watcher.state()
+    assert state["latest"] == first and len(state["snapshots"]) == 2
+    assert watcher.snapshot(first)["uid"] == 1
+
+
+def test_ingest_12_member_16_6_11_is_paiwei_with_defense_buff():
+    """实机 16_6_11 是 12 成员密封对象：排位快照要进 paiwei 并带防御之力。"""
+    watcher = make_watcher()
+    msg = {"_cmd": "16_6_11", "isk": 0, "rs": 0, "score": 1200, "r": 0, "lmt": 0,
+           "bi": 25, "ai": 0, "ruid": 77, "rn": "对手甲", "cl": [],
+           "p": player(uid=77)}
+    keys = watcher.ingest(msg)
+    assert len(keys) == 1
+    snapshot = watcher.state()["snapshots"][0]
+    assert snapshot["cmd"] == "16_6_11" and snapshot["mode"] == "paiwei"
+    assert snapshot["message_kind"] == "paiwei_match_rival"
+    assert snapshot["protocol_verified"] is False        # 结构仍是推断口径，保持诚实
+    raw = watcher.snapshot(keys[0])
+    assert raw["item"]["buff_id"] == 25
+    assert len(raw["item"]["pets"]) == 3
+
+
+def test_ingest_notes_formation_with_empty_records():
+    """cf.ps 有值但 cl 为空：不再静默丢弃，要留一条中文 note（同命令只记一次）。"""
+    watcher = make_watcher()
+    msg = {"_cmd": "16_24_F",
+           "p": {"uid": 5, "n": "空记录", "cf": formation(), "cl": []}}
+    assert watcher.ingest(msg) == []
+    notes = watcher.state()["notes"]
+    assert sum(1 for note in notes if "cl 为空" in note) == 1
+    watcher.ingest(msg)
+    assert sum(1 for note in watcher.state()["notes"] if "cl 为空" in note) == 1
+
+
+def test_live_watch_commands_matches_memlive():
+    """两处命令表必须逐字一致：memlive 改表而 live 没跟会静默漏计/漏分支。"""
+    from aoqi_client import memlive
+    assert live.WATCH_COMMANDS == memlive.WATCH_COMMANDS
+
+
 def test_ingest_multiple_opponents_in_one_response_are_all_kept():
     watcher = make_watcher()
     both = {"_cmd": "16_24_A", "p": {"top5": [player(1), player(2)]}}
@@ -722,8 +776,10 @@ def test_loop_triggers_full_scan_every_full_scan_every():
     collector = FullCollector()
     watcher = live.LiveWatcher(clock=clock, poll=0.01, full_scan_every=2.0)
     watcher._loop(collector, stop_event, last_full=clock())
-    # 第 1、2 轮还不满 2 秒；第 3 轮满 2 秒 → full=True；之后重新计时
-    assert collector.calls[:5] == [False, False, True, False, True]
+    # 第 1、2 轮还不满 2 秒；第 3 轮满 2 秒 → full=True；
+    # **按扫完的时刻重新计时**（2026-11-26 修复：旧口径用扫描开始前的 now，
+    # 5GB 进程一轮 full 要数秒时会每轮都 full，0.5 秒热点快拍被饿死）→ 再等 3 轮。
+    assert collector.calls[:5] == [False, False, True, False, False]
 
 
 def test_loop_keeps_working_with_paramless_scan_once():
@@ -1108,7 +1164,8 @@ class StubWatcher(object):
     def state(self):
         return {"running": self.running, "phase": "watching" if self.running else "stopped",
                 "pid": 4321, "title": self.title, "started_at": 1.0, "last_frame_at": 2.0,
-                "stats": {"scans": 1, "frames": 1, "regions": 2, "bytes": 3, "denied": 0},
+                "stats": {"scans": 1, "frames": 1, "regions": 2, "bytes": 3, "denied": 0,
+                          "undecoded": 4, "warm_regions": 1},
                 "commands": {"16_6_2": 1},
                 "snapshots": [live.public_snapshot(self.raw)],
                 "latest": self.raw["key"], "notes": [], "error": None}
@@ -1176,7 +1233,9 @@ def test_api_live_state_shape(server, stub_watcher):
     assert set(data) >= {"running", "phase", "pid", "title", "started_at", "last_frame_at",
                         "stats", "commands", "snapshots", "latest", "notes", "error"}
     assert data["phase"] in ("stopped", "starting", "watching", "error", "unsupported")
-    assert set(data["stats"]) == {"scans", "frames", "regions", "bytes", "denied"}
+    # 2026-11-26 新增 undecoded / warm_regions 两个观测键（旧 5 键不变）
+    assert set(data["stats"]) == {"scans", "frames", "regions", "bytes", "denied",
+                                  "undecoded", "warm_regions"}
     snapshot = data["snapshots"][0]
     assert set(snapshot) == {"key", "cmd", "mode", "uid", "name", "found_at", "power",
                              "formation", "names", "code", "base_applied"}
