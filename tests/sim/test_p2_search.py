@@ -1049,6 +1049,10 @@ def test_holdout_block_caps_top_n_to_displayed(ctx):
     block = recommend._holdout_block(pool, displayed, rows, params, 0, seeds,
                                      fine_index=set(row["index"] for row in rows))
     assert len(block["stats"]) == 3
+    # R2-B1：新增的排序损失/校准落差观测字段（只加不减，不参与门禁）
+    for key in ("best3_holdout_avg_win_rate", "ordering_loss",
+                "top1_holdout_win_rate", "top1_fine_win_rate", "top1_calibration_gap"):
+        assert key in block, key
     assert block["top_rows"] == 3, "top_n 必须被 len(displayed) 夹住"
     # holdout 绝不写 pool.replies（不参与排序）：桩对象没有 replies，一旦被写入就会出现在属性里
     assert not hasattr(pool, "replies"), "holdout 不允许写 pool.replies"
@@ -1075,4 +1079,61 @@ def test_search_candidate_inherits_parent_affix(ctx):
     built = context.candidate_of(proposals[0][0], "position_swap", parent, proposals[0][1])
     assert built is not None
     assert built["affix"] == 6
+
+
+
+# ---------------------------------------------------------------- R2-B1：M2 / M5 / M6
+
+def test_empty_report_includes_fine_selection_block():
+    """M2：没有合法候选的空报告也要有 fine_selection 块（形状与正常报告一致）。"""
+    from aoqi_sim import recommend as rec_mod
+    params = {"fine_top_k": 7, "preset": "fast"}
+    report = rec_mod._empty_report({}, params, {}, [], 0.0, 1, cache=None,
+                                   scene_name="排位赛", affix=0,
+                                   search_params={"operators": {}, "elites": 0})
+    assert report["ok"] is False
+    block = report["fine_selection"]
+    for key in ("all_win", "all_win_total", "template_quota", "by_rank", "selected",
+                "cap", "valid", "fine_top_k"):
+        assert key in block, key
+    assert block["fine_top_k"] == 7 and block["selected"] == 0
+    assert report["rows"] == [] and report["top"] == [] and report["coarse_only"] == []
+
+
+def test_holdout_stats_uses_row_level_affix():
+    """M6：holdout 逐行取 row["affix"]（候选自带档位），不是写死的全局 affix。"""
+    seen = {}
+
+    class Pool(object):
+        def run(self, jobs):
+            seen["jobs"] = jobs
+            return [{"index": job["index"], "worker": {}, "runs": []} for job in jobs]
+
+    rows = [{"index": 1, "code": "AQ1LEGEND", "affix": 6},
+            {"index": 2, "code": "AQ2LEGEND", "affix": None},
+            {"index": 3, "code": "AQ3LEGEND", "affix": 0}]
+    recommend._holdout_stats(Pool(), rows, [1000, 1001], affix=3)
+    affixes = [job["affix"] for job in seen["jobs"]]
+    assert affixes == [6, 3, 0], affixes
+    # job index 是 offset + 位置（与 pool.replies 的累计键错开），不是 row["index"]
+    assert [job["index"] for job in seen["jobs"]] == [0, 1, 2]
+
+
+def test_backfill_lineup_skips_races_already_in_links(ctx):
+    """M5：补位时把已有契约/召唤的本体也算「已用」，不会被挑中再撞硬校验。"""
+    info, by_base, base_of, bases, full = cand_mod.roster_maps_full(ctx["src"], ctx["roster"])
+    owned = sorted(by_base)
+    assert len(owned) >= 4, "背包里至少要有 4 个本体才能构造这条用例"
+    first, second, third = owned[0], owned[1], owned[2]
+    plan = {"mains": [{"slot": 0, "race": first}], "links": [
+        {"kind": "召唤", "owner_slot": 0, "slot": 1, "race": second}],
+        "hero": None, "psychic": None, "transforms": []}
+    filled, notes = cand_mod.backfill_lineup(plan, full, by_base, base_of, 2)
+    assert filled is not None, notes
+    races = [item["race"] for item in filled["mains"]]
+    assert second not in races, "契约本体被补进主精灵位：%r（%r）" % (races, notes)
+    assert first in races
+    # 只上阵 1 只时，本该补进的就是第二只以外的本体（不能是契约本体）
+    assert len(races) == 2
+    assert third in races or second not in races
 

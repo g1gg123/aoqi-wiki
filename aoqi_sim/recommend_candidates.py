@@ -32,8 +32,16 @@ from . import lineup as lineup_mod
 #: fast 档另外把回合上限压到 10（快筛口径：10 回合内没打完按「打满回合」计惩罚），
 #: 这样 20 回合僵局那种「一场 3 s」的长尾不会把 20–30 s 的目标预算吃掉；standard/deep 用引擎默认 20。
 PRESETS = {
-    "fast": {"max_candidates": 18, "coarse_seeds": 3, "fine_top_k": 6, "fine_seeds": 6,
-             "max_rounds": 10, "refine_top_k": 0, "refine_seeds": 0},
+    # fast（Round 2 / R2-B1 调优）：精评从 6 颗提到 8 颗——6 颗时 wilson 下界只有
+    # 0/0.031/0.097/0.188/0.300/0.436/0.610/1.0 这几个离散值，3/6 与 4/6 一步就是 16.7pp，
+    # 「精评运气好」的候选很容易被排到前面（Round 2 实测 ranked fast 有一条 3/6 含 1 场僵局
+    # 的候选把 holdout 50% 的那套挤到第 4）；提到 8 颗后步长 0.0849，且 6 套 × 8 颗共 48 场
+    # 与旧口径（6 套 × 6 颗 = 36 场）同一量级，本机实测 ranked 档总耗时反降（粗筛 18 套
+    # 的 3 种子结果全部复用为精评的第一批）。
+    # 再给 Top 4 套补 4 颗**搜索期之后**的定序种子：只影响排序，不进 holdout、不改展示集合，
+    # 把「最强 3 套」的选择从 8 颗摊到 12 颗（Wilson 步长 2.5pp 量级）。
+    "fast": {"max_candidates": 18, "coarse_seeds": 3, "fine_top_k": 6, "fine_seeds": 8,
+             "max_rounds": 10, "refine_top_k": 4, "refine_seeds": 4},
     "standard": {"max_candidates": 90, "coarse_seeds": 3, "fine_top_k": 20, "fine_seeds": 30,
                  "max_rounds": None, "refine_top_k": 5, "refine_seeds": 30},
     "deep": {"max_candidates": 120, "coarse_seeds": 5, "fine_top_k": 20, "fine_seeds": 30,
@@ -1260,6 +1268,12 @@ def backfill_lineup(plan, full, by_base, base_of, main_limit, power_of=None):
     used = set()
     for item in mains:
         base = base_of(item.get("race"))
+        if base is not None:
+            used.add(base)
+    # M5（Round 2）：契约/召唤/同格携带的本体也并进 used——补位时挑到「已经在契约里」的本体，
+    # 会撞上本体去重与契约冲突的硬校验，白白浪费一次补位机会（甚至补不满）。
+    for link in (plan.get("links") or ()):
+        base = base_of(link.get("race"))
         if base is not None:
             used.add(base)
     allowed = set(by_base or ()) - used

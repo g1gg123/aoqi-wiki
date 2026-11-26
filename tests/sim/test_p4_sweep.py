@@ -332,3 +332,191 @@ def test_sweep_affix_reaches_generated_candidates(ctx):
     row = result["ranking"][0]
     assert row["affix_in_code"] == 6, row
     assert row["affix_match"] is True, row
+
+
+# ---------------------------------------------------------------- R2-B2：多样性选择 + 组合覆盖
+
+def _cand(label, mains, links=()):
+    """构造候选：lineup 只要 mains/links 的 race 就能算结构指纹。"""
+    return {"code": "AQ%sLEGEND" % label, "label": label, "source": "template",
+            "lineup": {"mains": [{"slot": index, "race": race}
+                                 for index, race in enumerate(mains)],
+                       "links": [{"kind": "召唤", "owner_slot": 0, "slot": 6, "race": race}
+                                 for race in links]}}
+
+
+def test_diversity_select_avoids_near_duplicates_and_is_deterministic():
+    """R2-B2：候选池里 5 套高度雷同 + 3 套互补时，选择器不会把 5 套雷同全选中。"""
+    pool = [_cand("dup%d" % index, [7532, 7580, 7110, 6984, 7648, 7211])
+            for index in range(5)]
+    pool.append(_cand("alt1", [7355, 6561, 7094, 7686, 7666, 7605]))
+    pool.append(_cand("alt2", [6612, 6362, 6581, 6711, 7042, 7502]))
+    pool.append(_cand("alt3", [7690, 7688, 7684, 7683, 7692, 7664]))
+    picked, info = sw.diversity_select(pool, 3)
+    assert len(picked) == 3
+    assert picked[0]["label"] == "dup0", "第 1 名必须保底入选"
+    labels = [item["label"] for item in picked]
+    assert len([label for label in labels if label.startswith("dup")]) == 1, labels
+    assert info["pool_size"] == 8 and info["selected"] == 3
+    # 主键是「带来多少新上阵本体」：第 2、3 套必然各带进新本体
+    assert info["new_races_gained"] >= 10, info
+    assert info["distinct_main_races"] >= 15, info
+    assert info["diversity_avg_distance"] > 0.4, info
+    # 确定性：同一输入重复选择给出同一顺序
+    again, info2 = sw.diversity_select(pool, 3)
+    assert [item["label"] for item in again] == labels
+    assert info2 == info
+
+
+def test_diversity_select_prefers_new_main_races_over_mere_distance():
+    """主键是「新上阵本体数」：单纯坐标位置远、但本体重复的候选不会被优先。"""
+    pool = [_cand("base", [1, 2, 3, 4, 5, 6]),
+            _cand("same_races", [1, 2, 3, 4, 5, 6]),      # 完全同本体（会换契约，但主精灵相同）
+            _cand("new_races", [1, 2, 3, 7, 8, 9])]
+    pool[1]["lineup"]["links"] = [{"kind": "召唤", "owner_slot": 0, "slot": 6, "race": 99}]
+    picked, _info = sw.diversity_select(pool, 2)
+    assert [item["label"] for item in picked] == ["base", "new_races"], picked
+
+
+def test_diversity_select_keeps_pool_when_smaller_than_limit():
+    pool = [_cand("a", [1, 2, 3]), _cand("b", [4, 5, 6])]
+    picked, info = sw.diversity_select(pool, 5)
+    assert [item["label"] for item in picked] == ["a", "b"]
+    assert info["pool_size"] == 2 and info["selected"] == 2
+    empty, info3 = sw.diversity_select([], 3)
+    assert empty == [] and info3["selected"] == 0
+
+
+def test_structural_distance_is_symmetric_and_bounded():
+    a = _cand("a", [1, 2, 3], [9])
+    b = _cand("b", [1, 2, 3], [9])
+    c = _cand("c", [4, 5, 6], [8])
+    assert sw.structural_distance(a, b) == 0.0
+    assert sw.structural_distance(a, c) == 1.0
+    assert sw.structural_distance(a, c) == sw.structural_distance(c, a)
+    half = _cand("d", [1, 2, 9])
+    value = sw.structural_distance(a, half)
+    assert 0.0 < value < 1.0
+
+
+def _row(code, label, wins):
+    """排行榜行：wins 是 {opponent_id: win_rate}。"""
+    return {"formation_code": code, "label": label,
+            "matchups": [{"opponent_id": key, "win_rate": value, "rank": 1}
+                         for key, value in wins.items()]}
+
+
+def test_portfolio_coverage_counts_single_best_and_oracle_union():
+    """R2-B2：best_single_cov50 / oracle_cov50 / complementarity_gain 计算精确。"""
+    ranking = [
+        _row("A", "甲", {"o1": 1.0, "o2": 0.0, "o3": 0.0, "o4": 0.0}),
+        _row("B", "乙", {"o1": 0.0, "o2": 1.0, "o3": 0.0, "o4": 0.5}),
+        _row("C", "丙", {"o1": 0.0, "o2": 0.0, "o3": 0.6, "o4": 0.0}),
+    ]
+    info = sw.portfolio_coverage(ranking)
+    assert info["opponents"] == 4 and info["candidates"] == 3
+    assert info["best_single_cov50"] == 2, info          # B: o2 与 o4
+    assert info["best_single_rate50"] == 0.5
+    assert info["oracle_cov50"] == 4                     # 联合：o1 o2 o3 o4 全覆盖
+    assert info["oracle_rate50"] == 1.0
+    assert info["complementarity_gain"] == 0.5
+    assert info["coverage_50_by_candidate"][0]["cov50"] == 1
+    assert info["coverage_50_by_candidate"][1]["cov50"] == 2
+
+
+def test_portfolio_coverage_does_not_inflate_missing_matchups():
+    """某套没打到的守阵按 0 胜率计，不能凭空算进覆盖。"""
+    ranking = [_row("A", "甲", {"o1": 1.0}), _row("B", "乙", {"o2": 1.0})]
+    info = sw.portfolio_coverage(ranking)
+    assert info["opponents"] == 2
+    assert info["best_single_cov50"] == 1
+    assert info["oracle_cov50"] == 2
+    assert info["best_single_rate50"] == 0.5
+
+
+def test_portfolio_tiers_group_by_opponent_rank():
+    """分档摘要：按守阵名次段聚合，给出该档组合/单套覆盖率与最强候选。"""
+    ranking = [
+        {"formation_code": "A", "label": "甲",
+         "matchups": [{"opponent_id": "o1", "win_rate": 1.0, "rank": 2},
+                      {"opponent_id": "o2", "win_rate": 0.0, "rank": 8},
+                      {"opponent_id": "o3", "win_rate": 0.0, "rank": 15},
+                      {"opponent_id": "o4", "win_rate": 0.0, "rank": None}]},
+        {"formation_code": "B", "label": "乙",
+         "matchups": [{"opponent_id": "o1", "win_rate": 0.0, "rank": 2},
+                      {"opponent_id": "o2", "win_rate": 1.0, "rank": 8},
+                      {"opponent_id": "o3", "win_rate": 0.0, "rank": 15},
+                      {"opponent_id": "o4", "win_rate": 0.0, "rank": None}]},
+    ]
+    info = sw.portfolio_coverage(ranking)
+    tiers = info["opponent_tiers"]
+    assert set(tiers) == {"1–5", "6–10", "11–20", "无名次"}, tiers
+    assert tiers["1–5"]["opponents"] == 1 and tiers["1–5"]["oracle_cov50"] == 1
+    assert tiers["1–5"]["best_single_label"] == "甲"
+    assert tiers["6–10"]["best_single_label"] == "乙"
+    assert tiers["11–20"]["oracle_cov50"] == 0
+    assert tiers["无名次"]["oracle_rate50"] == 0.0
+
+
+def test_tier_of_boundaries():
+    assert sw._tier_of(1) == "1–5"
+    assert sw._tier_of(5) == "1–5"
+    assert sw._tier_of(6) == "6–10"
+    assert sw._tier_of(20) == "11–20"
+    assert sw._tier_of(21) == "21+"
+    assert sw._tier_of(None) == "无名次"
+    assert sw._tier_of(0) == "无名次"
+
+
+def test_sweep_records_diversity_and_portfolio(ctx):
+    """R2-B2：自动候选走多样性选择，并在结果里给出 portfolio / coverage_summary。"""
+    result = sw.sweep(context=ctx, capture_dir=CAPTURE, mode="ranked", weight_mode="uniform",
+                      max_candidates=3, max_opponents=4, seeds=1, workers=1, top_k=2)
+    stats = result["candidate_stats"]
+    assert stats.get("selection") == "diversity", stats
+    diversity = stats.get("diversity") or []
+    assert diversity and diversity[0]["pool_legal"] >= diversity[0]["selected"]
+    assert 0.0 <= diversity[0]["diversity_avg_distance"] <= 1.0
+    portfolio = result["portfolio"]
+    assert portfolio["opponents"] >= 1
+    assert portfolio["best_single_cov50"] <= portfolio["oracle_cov50"]
+    summary = result["coverage_summary"]
+    assert summary["complementarity_gain"] == pytest.approx(
+        summary["oracle_rate50"] - summary["best_single_rate50"])
+    assert result["failures"] == []
+    for row in result["ranking"]:
+        assert row["code_roundtrip_ok"] is True
+
+
+def test_sweep_all_mode_keeps_buckets_paired_with_diversity(ctx):
+    """mode=all：每个容量桶内部各自做多样性选择，6+1↔6+1、5+1↔5+1 仍然精准配对。"""
+    result = sw.sweep(context=ctx, capture_dir=CAPTURE, mode="all", weight_mode="uniform",
+                      max_candidates=4, max_opponents=6, seeds=1, workers=1, top_k=2)
+    by_limit = {}
+    for row in result["ranking"]:
+        by_limit.setdefault(row["main_limit"], []).append(row)
+        for matchup in row["matchups"]:
+            opp_limit = sw._scene_capacity(matchup.get("scene"), mode=matchup.get("mode"))
+            if opp_limit:
+                assert opp_limit == row["main_limit"]
+    assert set(by_limit) == {5, 6}, by_limit.keys()
+    diversity = result["candidate_stats"]["diversity"]
+    assert {item["main_limit"] for item in diversity} == {5, 6}
+    assert result["failures"] == []
+
+
+def test_sweep_seeds_three_aggregates_per_opponent(ctx):
+    """seeds=3：每条守阵 3 颗种子，逐守阵 total=3、候选 total=守阵数 × 3。"""
+    result = sw.sweep(context=ctx, capture_dir=CAPTURE, mode="ranked", weight_mode="uniform",
+                      max_candidates=1, max_opponents=2, seeds=3, workers=1, top_k=1)
+    row = result["ranking"][0]
+    assert row["opponents_evaluated"] >= 1
+    for matchup in row["matchups"]:
+        assert matchup["total"] == 3, matchup
+        assert matchup["wins"] + (matchup["total"] - matchup["wins"]) == 3
+    assert row["total"] == 3 * row["opponents_evaluated"]
+    summary = result["coverage_summary"]
+    assert summary["opponents"] == row["opponents_evaluated"]
+    assert 0.0 <= summary["best_single_rate50"] <= 1.0
+
+

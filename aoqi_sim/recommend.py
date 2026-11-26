@@ -399,8 +399,11 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         refine_rows = []
         if refine_seeds and int(params.get("refine_top_k") or 0) > 0:
             ranked_now = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix))
+            # 只给**进了精评**的候选补种子：补种子的唯一用途是拉开 Top 3 的排序，
+            # 没进精评的候选根本不参与展示与导出，给它补种子纯属浪费
             refine_rows = [row for row in ranked_now
-                           if (row.get("stats") or {}).get("valid")][:int(params["refine_top_k"])]
+                           if (row.get("stats") or {}).get("valid")
+                           and row["index"] in fine_index][:int(params["refine_top_k"])]
             if refine_rows:
                 progress("定序补种子：Top %d 套再补 %d 颗种子（共 %d 颗）…"
                          % (len(refine_rows), len(refine_seeds),
@@ -534,7 +537,10 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             "fine": {"seeds": stage2_seeds, "top_k": len(fine_index),
                      "two_stage_seeds": stage1_seeds + stage2_seeds,
                      "seconds": round(timings.get("fine") or 0.0, 3)},
+            # P0-1（Round 2）：定序补种子那一波的精确名单（不只记条数），
+            # 让「精评种子 → 定序补种」在报告里可复核
             "refine": {"seeds": refine_seeds, "top_k": len(refine_rows),
+                       "labels": [row.get("label") for row in refine_rows],
                        "seconds": round(timings.get("refine") or 0.0, 3)},
             "workers": workers, "worker_processes": worker_summary["worker_processes"],
             "resource_loads": worker_summary["resource_loads"],
@@ -721,6 +727,14 @@ def public_row(row, holdout=None):
         "avg_alive": stats.get("avg_alive"),
         "errors": stats.get("errors"),
         "max_round_rate": stats.get("max_round_rate"),
+        # R2-B1：僵局/刷分/报错的**观测字段**在行级也直接可读（原先只在 stats 里有），
+        # 全部是新增键，既有字段与含义 100% 不变
+        "max_round_hits": stats.get("max_round_hits"),
+        "valid": stats.get("valid"),
+        "unsupported_total": stats.get("unsupported_total"),
+        "unsupported_unique": stats.get("unsupported_unique"),
+        "runaway_runs": stats.get("runaway_runs"),
+        "runaway_rate": stats.get("runaway_rate"),
         "unsupported_avg": stats.get("unsupported_avg"),
         "stability_penalty": stats.get("stability_penalty"),
         "total": stats.get("total"), "wins": stats.get("wins"),
@@ -739,8 +753,15 @@ def public_row(row, holdout=None):
 # ---------------------------------------------------------------- holdout / 基线
 
 def _holdout_stats(pool, rows, seeds, affix, offset=0, max_rounds=None):
-    """在 holdout 种子上独立评估一批方案 → {index: 统计}（不污染评估期累计结果）。"""
-    jobs = [{"index": offset + position, "code": row["code"], "affix": affix,
+    """在 holdout 种子上独立评估一批方案 → {index: 统计}（不污染评估期累计结果）。
+
+    M6（Round 2）：每行的阵型加成取**行级** `row["affix"]`（`_build_rows` 已按
+    「候选自带 affix → 否则本次评估 affix」折算出实际生效值），只有行里没有该键时才退回
+    调用方传入的全局 affix。旧实现写死全局 affix，候选自带不同档位时 holdout 会按错误
+    档位重跑，与评估期口径断裂。
+    """
+    jobs = [{"index": offset + position, "code": row["code"],
+             "affix": row["affix"] if row.get("affix") is not None else affix,
              "seeds": list(seeds), "max_rounds": max_rounds}
             for position, row in enumerate(rows)]
     replies = pool.run(jobs)
@@ -808,6 +829,18 @@ def _holdout_block(pool, displayed, rows, params, affix, holdout_seed_list,
     top3_rate = _mean_of(top3, "win_rate")
     top3_lower = _mean_of(top3, "wilson_lower")
     top10_rate = _mean_of(top10, "win_rate")
+    # R2-B1 观测（只加不减）：排序损失 = 终选集合里 holdout 最好的 3 套均值 − 实际 Top 3 均值；
+    # 校准落差 = Top1 的精评胜率 → holdout 胜率。两个数都只读已有统计，不改排序、不改门禁。
+    holdout_rates = sorted([float((stats.get(row["index"]) or {}).get("win_rate") or 0.0)
+                            for row in displayed
+                            if (stats.get(row["index"]) or {}).get("win_rate") is not None],
+                           reverse=True)
+    best3_rate = (sum(holdout_rates[:3]) / float(len(holdout_rates[:3]))
+                  if holdout_rates else None)
+    top1_row = displayed[0] if displayed else None
+    top1_holdout = ((stats.get(top1_row["index"]) or {}).get("win_rate")
+                    if top1_row is not None else None)
+    top1_fine = _row_win_rate(top1_row) if top1_row is not None else None
     baseline_rate = _mean_of(baseline_top3, "win_rate") if compare_template else None
     baseline_lower = _mean_of(baseline_top3, "wilson_lower") if compare_template else None
     delta = (top3_rate - baseline_rate) if baseline_rate is not None else None
@@ -818,6 +851,14 @@ def _holdout_block(pool, displayed, rows, params, affix, holdout_seed_list,
         "top3_avg_win_rate": top3_rate,
         "top3_avg_wilson_lower": top3_lower,
         "top10_avg_win_rate": top10_rate,
+        # R2-B1：排序损失与校准落差（只作观测，不参与门禁与排序）
+        "best3_holdout_avg_win_rate": best3_rate,
+        "ordering_loss": (None if best3_rate is None
+                          else (best3_rate - top3_rate)),
+        "top1_holdout_win_rate": top1_holdout,
+        "top1_fine_win_rate": top1_fine,
+        "top1_calibration_gap": (None if top1_holdout is None or top1_fine is None
+                                 else (top1_fine - top1_holdout)),
         "top_rows": len(top_n),
         "stats": stats,
         "baseline_stats": baseline_stats,
@@ -1160,6 +1201,11 @@ def _empty_report(meta, params, cand_stats, warnings, started, workers, cache=No
             "opponent": cache.summary() if cache is not None else {},
             "candidates": cand_stats,
             "search": _empty_search_report(search_params),
+            # M2（Round 2）：空报告也要有 fine_selection 块，与正常报告字段对齐，
+            # 下游（CLI 文本/JSON 消费方）不用再写 .get() 兜底判断是否存在。
+            "fine_selection": {"all_win": 0, "all_win_total": 0, "template_quota": 0,
+                               "by_rank": 0, "selected": 0, "cap": 0, "valid": 0,
+                               "fine_top_k": int((params or {}).get("fine_top_k") or 0)},
             "rows": [], "top": [], "coarse_only": [],
             "evaluation": {"coarse": {}, "fine": {}, "workers": workers, "worker_processes": 0},
             "holdout": None, "baselines": None,
@@ -1299,6 +1345,20 @@ def format_report(report, top=None):
                      % (100.0 * (holdout.get("top3_avg_win_rate") or 0.0),
                         holdout.get("top3_avg_wilson_lower") or 0.0,
                         100.0 * (holdout.get("top10_avg_win_rate") or 0.0)))
+        # R2-B1：排序损失与校准落差（Top1 精评 vs holdout）一并展示，避免只看 Top3 均值
+        best3 = holdout.get("best3_holdout_avg_win_rate")
+        if best3 is not None:
+            lines.append("  排序损失（终选 6 套里 holdout 最好的 3 套 %.1f%% − 实际 Top3 %.1f%%）"
+                         "= %+.1f 个百分点"
+                         % (100.0 * best3,
+                            100.0 * (holdout.get("top3_avg_win_rate") or 0.0),
+                            100.0 * (best3 - (holdout.get("top3_avg_win_rate") or 0.0))))
+        drift = holdout.get("top1_calibration_gap")
+        if drift is not None:
+            lines.append("  校准落差（Top1 精评 %.1f%% → holdout %.1f%%）= %+.1f 个百分点"
+                         % (100.0 * (holdout.get("top1_fine_win_rate") or 0.0),
+                            100.0 * (holdout.get("top1_holdout_win_rate") or 0.0),
+                            100.0 * drift))
         template = holdout.get("template_baseline")
         if template:
             lines.append("  纯模板基线 Top3 平均胜率 %.1f%%（Wilson 下界均值 %.3f）；"

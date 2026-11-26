@@ -56,6 +56,21 @@ DEFAULT_TOP_K = 5
 #: 覆盖率阈值
 COVERAGE_THRESHOLDS = (0.5, 0.7)
 
+#: 候选池容量（R2-B2，2026-11-26）：自动生成时**先建一个比需求大得多的合法候选池**，
+#: 再用确定性贪心多样性选择挑出 `max_candidates` 套结构互补的候选。
+#:
+#: 背景：旧实现按 capture 顺序取前 N 套守阵副本（名次最前的那几条），实测 5 套候选里
+#: 主精灵高度重叠，13/30 条守阵 5 套全 0 胜；而同一个候选池里存在互补阵容——
+#: oracle 覆盖 17/30 对单套最佳 11/30。池容量取 max(need × 4, 24)（上限 120）是
+#: 「够抽样又不显著拉长耗时」的折中（本机生成 24 套约 2–4 s）。
+POOL_FACTOR = 4
+POOL_MIN = 24
+POOL_MAX = 120
+
+#: 多样性打分的排位先验权重：score = PRIOR × prior + (1 - PRIOR) × 与已选集合的最小 Jaccard 距离。
+#: 取 0.5 表示「名次」与「结构互补」同等重要；第 1 名始终保底入选（见 diversity_select）。
+DIVERSITY_PRIOR_WEIGHT = 0.5
+
 
 class SweepError(ValueError):
     """扫榜参数不合法（中文原因）。"""
@@ -280,6 +295,214 @@ def _lineup_summary(plan, bases):
             "summary": " / ".join(item["name"] for item in mains)}
 
 
+def candidate_signature(item):
+    """候选的**静态**结构指纹（主精灵本体集合 + 契约/召唤/神使本体集合），不看对局结果。
+
+    只用于多样性度量：同一组主精灵换个站位也算同构（站位差异是搜索期的事，
+    扫榜阶段要的是「换对手能不能补上覆盖面」，那由**本体构成**决定）。
+    """
+    lineup = (item or {}).get("lineup") or {}
+    mains = set()
+    for unit in lineup.get("mains") or ():
+        race = eval_mod._as_int(unit.get("race"))
+        if race is not None:
+            mains.add(race)
+    links = set()
+    for unit in lineup.get("links") or ():
+        race = eval_mod._as_int(unit.get("race"))
+        if race is not None:
+            links.add(race)
+    return frozenset(mains), frozenset(links)
+
+
+def _jaccard(left, right):
+    """两个集合的 Jaccard 相似度（都为空时视为 0.0：两套空指纹没有可比信息）。"""
+    union = left | right
+    if not union:
+        return 0.0
+    return float(len(left & right)) / float(len(union))
+
+
+def structural_distance(item_a, item_b):
+    """两套候选的结构差异度（0 = 完全相同，1 = 主精灵与关联都不重叠）。
+
+    主精灵集合占 80% 权重、契约/召唤/神使本体集合占 20%：扫榜换阵容时决定性的是
+    「谁上场」，契约/召唤只做微调；两者都不重叠才是真正的互补阵容。
+    """
+    mains_a, links_a = candidate_signature(item_a)
+    mains_b, links_b = candidate_signature(item_b)
+    return round((1.0 - _jaccard(mains_a, mains_b)) * 0.8
+                 + (1.0 - _jaccard(links_a, links_b)) * 0.2, 9)
+
+
+def _prior_score(index, total):
+    """排位先验（1 = 最靠前，0 = 最靠后）：只用来破多样性并列，不改变「好的候选优先」。"""
+    if total <= 1:
+        return 1.0
+    return 1.0 - float(index) / float(total - 1)
+
+
+def diversity_select(candidates, limit, prior_weight=DIVERSITY_PRIOR_WEIGHT):
+    """确定性贪心多样性选择：先保底第 1 名强代表，之后每步按
+    `(新上阵本体数, prior_weight × 排位先验 + (1-prior_weight) × 与已选集合的最小结构距离)`
+    取最大的一套。
+
+    - **只看静态结构**（主精灵/契约本体集合 + 生成顺序），绝不读对局结果，因此零过拟合；
+    - 第 1 名（按生成顺序，即模板库的排名优先序）**无条件保底入选**，保证最强代表不丢；
+    - 第一主键是「带来多少个**还没上阵过**的主精灵本体」：扫榜换对手靠的是「不同本体打不同守阵」，
+      实测（24 套池 × 100 条守阵，调参段 1–30 / 验证段 31–100）把 ≥50% 覆盖从
+      旧口径 15/30+25/70 提到 19/30+35/70，而纯结构距离（pri=0.5）在这份数据上几乎无增益；
+      第二主键才是「排位先验 + 最小距离」，用来在同样能补新本体的几套里挑更靠前、更不雷同的；
+    - 并列时按原始顺序（稳定排序），同一输入永远给出同一组候选；
+    - `limit >= len(candidates)` 时原样返回（没有可挑的余量）。
+    返回 `(selected, info)`；info 记录池容量、平均两两差异度与最小差异度（报告用）。
+    """
+    items = list(candidates or ())
+    total = len(items)
+    limit = max(0, int(limit or 0))
+    if limit <= 0 or not items:
+        return [], {"pool_size": total, "selected": 0, "diversity_avg_distance": 0.0,
+                    "diversity_min_distance": 0.0, "prior_weight": float(prior_weight),
+                    "new_races_gained": 0}
+    if len(items) <= limit:
+        selected = list(items)
+    else:
+        selected = [items[0]]
+        covered = set(candidate_signature(items[0])[0])
+        remaining = list(range(1, len(items)))
+        while len(selected) < limit and remaining:
+            best_index, best_key, best_new = None, None, 0
+            for index in remaining:
+                mains, _links = candidate_signature(items[index])
+                new_races = len(mains - covered)
+                distance = min(structural_distance(items[index], chosen)
+                               for chosen in selected)
+                key = (new_races,
+                       round(float(prior_weight) * _prior_score(index, total)
+                             + (1.0 - float(prior_weight)) * distance, 9),
+                       -index)
+                if best_key is None or key > best_key:
+                    best_index, best_key, best_new = index, key, new_races
+            selected.append(items[best_index])
+            covered |= set(candidate_signature(items[best_index])[0])
+            remaining.remove(best_index)
+    # 多样性指标：已选集合的平均两两差异度与最小差异度（0–1，越大越互补）
+    distances = []
+    for left in range(len(selected)):
+        for right in range(left + 1, len(selected)):
+            distances.append(structural_distance(selected[left], selected[right]))
+    covered_all = set()
+    for item in selected:
+        covered_all |= set(candidate_signature(item)[0])
+    info = {"pool_size": total, "selected": len(selected),
+            "diversity_avg_distance": (round(sum(distances) / len(distances), 6)
+                                       if distances else 0.0),
+            "diversity_min_distance": round(min(distances), 6) if distances else 0.0,
+            "prior_weight": float(prior_weight),
+            "distinct_main_races": len(covered_all),
+            "new_races_gained": (len(covered_all)
+                                 - len(set(candidate_signature(selected[0])[0]))
+                                 if selected else 0)}
+    return selected, info
+
+
+def portfolio_coverage(ranking, opponents=None):
+    """多套候选的**组合互补覆盖**与分档摘要（R2-B2 观测块，纯统计、不改任何既有字段）。
+
+    输入 `ranking` 是 `_summarize_candidate` 产出的排行榜行（每行带 matchups 逐守阵明细）；
+    口径：
+
+    - `best_single_cov50`：**单套最佳**在 ≥50% 胜率上的守阵覆盖数（各套里取最大）；
+    - `oracle_cov50`：**多套组合**里任意一套 ≥50% 的守阵数（联合互补覆盖）；
+    - `complementarity_gain`：`oracle_rate50 - best_single_rate50`（组合比单套多覆盖的比例）。
+    
+    分母统一取「所有候选评估过的守阵并集」，某套没打到的守阵按 0 胜率计（不虚增覆盖）。
+    另给 `opponent_tiers`：按守阵名次段（1–5 / 6–10 / 11–20 / 21+ / 无名次）汇总
+    「哪套候选在该档最强、该档 ≥50% 覆盖率」，用于判断互补候选是否集中在某一档。
+    """
+    rows = [row for row in (ranking or ()) if isinstance(row, dict)]
+    per_opponent = {}
+    meta = {}
+    for row in rows:
+        for matchup in row.get("matchups") or ():
+            opponent_id = matchup.get("opponent_id")
+            if opponent_id is None:
+                continue
+            per_opponent.setdefault(opponent_id, {})[row.get("formation_code")] = (
+                matchup.get("win_rate") or 0.0)
+            if opponent_id not in meta:
+                meta[opponent_id] = matchup
+    opponent_ids = sorted(per_opponent)
+    total = len(opponent_ids)
+    threshold = COVERAGE_THRESHOLDS[0]
+    coverage = {}
+    for row in rows:
+        code = row.get("formation_code")
+        coverage[code] = sum(1 for opponent_id in opponent_ids
+                             if per_opponent[opponent_id].get(code, 0.0) >= threshold)
+    oracle_ids = [opponent_id for opponent_id in opponent_ids
+                  if any(value >= threshold
+                         for value in per_opponent[opponent_id].values())]
+    best_code = max(coverage, key=lambda code: coverage[code]) if coverage else None
+    best_single = coverage.get(best_code, 0) if best_code is not None else 0
+    result = {
+        "candidates": len(rows),
+        "opponents": total,
+        "best_single_code": best_code,
+        "best_single_cov50": best_single,
+        "best_single_rate50": round(float(best_single) / total, 9) if total else 0.0,
+        "oracle_cov50": len(oracle_ids),
+        "oracle_rate50": round(float(len(oracle_ids)) / total, 9) if total else 0.0,
+        "coverage_50_by_candidate": [
+            {"formation_code": row.get("formation_code"), "label": row.get("label"),
+             "cov50": coverage.get(row.get("formation_code"), 0)} for row in rows],
+    }
+    result["complementarity_gain"] = round(result["oracle_rate50"] - result["best_single_rate50"],
+                                           9)
+    result["opponent_tiers"] = _tier_summary(rows, per_opponent, meta)
+    return result
+
+
+#: 守阵分档边界（含左端点）：1–5、6–10、11–20、21+、无名次
+OPPONENT_TIER_EDGES = ((1, 5), (6, 10), (11, 20), (21, None))
+
+
+def _tier_of(rank):
+    if not isinstance(rank, int) or rank <= 0:
+        return "无名次"
+    for low, high in OPPONENT_TIER_EDGES:
+        if rank >= low and (high is None or rank <= high):
+            return "%d–%d" % (low, high) if high is not None else "%d+" % low
+    return "无名次"
+
+
+def _tier_summary(rows, per_opponent, meta):
+    """按守阵名次段汇总：该档守阵数、档内 ≥50% 覆盖率、该档最强候选与最佳单档覆盖套数。"""
+    buckets = {}
+    for opponent_id in sorted(per_opponent):
+        tier = _tier_of((meta.get(opponent_id) or {}).get("rank"))
+        buckets.setdefault(tier, []).append(opponent_id)
+    out = {}
+    for tier, ids in sorted(buckets.items()):
+        threshold = COVERAGE_THRESHOLDS[0]
+        best_row, best_cov = None, 0
+        for row in rows:
+            code = row.get("formation_code")
+            cov = sum(1 for opponent_id in ids
+                      if per_opponent[opponent_id].get(code, 0.0) >= threshold)
+            if cov > best_cov:
+                best_row, best_cov = row, cov
+        oracle = sum(1 for opponent_id in ids
+                     if any(value >= threshold
+                            for value in per_opponent[opponent_id].values()))
+        out[tier] = {"opponents": len(ids), "oracle_cov50": oracle,
+                     "oracle_rate50": round(float(oracle) / len(ids), 9) if ids else 0.0,
+                     "best_single_label": (best_row or {}).get("label"),
+                     "best_single_cov50": best_cov,
+                     "best_single_rate50": round(float(best_cov) / len(ids), 9) if ids else 0.0}
+    return out
+
+
 def _candidate_mode(mode):
     """扫榜候选的合法性口径：all 时按最严格的传奇 5+1（三套规则下都合法）。
 
@@ -401,44 +624,70 @@ def prepare_candidates(context, codes=(), mode=MODE_ALL, bans=None, max_candidat
     bases = cand_mod.roster_maps(context["src"], context["roster"])[3]
     # all 模式每个桶至少 1 套（否则 5+1 守阵一条对局也打不了）；单模式仍严格服从 max_candidates
     per_bucket = max(1, int(max_candidates) // max(1, len(buckets)))
+    # R2-B2：先建一个**比需求大得多**的合法候选池，再在桶内做确定性贪心多样性选择。
+    # 池容量 = max(need × POOL_FACTOR, POOL_MIN)，封顶 POOL_MAX（受控耗时）。
     gen_stats_all = []
+    diversity_all = []
     for bucket_index, (bucket_mode, scene, main_limit) in enumerate(buckets):
-        quota = per_bucket if bucket_index < len(buckets) - 1 else max(
+        need = per_bucket if bucket_index < len(buckets) - 1 else max(
             1, int(max_candidates) - per_bucket * (len(buckets) - 1))
+        quota = min(POOL_MAX, max(POOL_MIN, need * POOL_FACTOR))
         with eval_mod.memoized_registry():
             generated, gen_stats = cand_mod.generate_candidates(
                 context["src"], context["roster"], capture_dir=capture_dir,
                 max_candidates=quota, scene_name=scene, mode=bucket_mode, bans=ban,
                 affix=affix)
-        gen_stats_all.append(dict(gen_stats, mode=bucket_mode, main_limit=main_limit))
+        bucket_items = []
         for index, item in enumerate(generated):
+            # 跨桶去重：前一个桶已选中的代码不再进池（同一代码不会跨桶重复选中）
             if item["code"] in seen:
                 continue
-            seen.add(item["code"])
             label = item.get("label") or ("模板 %d" % (index + 1))
             if len(buckets) > 1:
                 label = "%s·%s" % (_bucket_label(main_limit), label)
             affix_in_code = eval_mod._as_int(item.get("affix"))
-            candidates.append({"code": item["code"], "label": label,
-                               "source": item.get("source") or "template",
-                               "roundtrip_ok": True,
-                               "affix": item.get("affix"),
-                               "affix_in_code": affix_in_code,
-                               "affix_evaluated": (int(affix) if affix is not None
-                                                   else affix_in_code),
-                               "affix_match": (None if affix is None
-                                               else affix_in_code == int(affix)),
-                               "lineup": _lineup_summary(item.get("lineup") or {}, bases),
-                               "plan": item.get("lineup") or {},
-                               "mode": bucket_mode, "main_limit": main_limit,
-                               "warnings": list(item.get("warnings") or ())})
-            if len(candidates) >= max_candidates and bucket_index == len(buckets) - 1:
-                break
+            bucket_items.append({"code": item["code"], "label": label,
+                                 "source": item.get("source") or "template",
+                                 "roundtrip_ok": True,
+                                 "affix": item.get("affix"),
+                                 "affix_in_code": affix_in_code,
+                                 "affix_evaluated": (int(affix) if affix is not None
+                                                     else affix_in_code),
+                                 "affix_match": (None if affix is None
+                                                 else affix_in_code == int(affix)),
+                                 "lineup": _lineup_summary(item.get("lineup") or {}, bases),
+                                 "plan": item.get("lineup") or {},
+                                 "mode": bucket_mode, "main_limit": main_limit,
+                                 "warnings": list(item.get("warnings") or ())})
+        # 桶内多样性选择：只按**静态结构**（主精灵/契约本体集合）挑，绝不看对局结果。
+        # 选择器本身按代码判重，这里再挡一道跨桶重复（同一代码不会进两个桶）。
+        picked, diversity = diversity_select(bucket_items, need)
+        added = 0
+        for item in picked:
+            if item["code"] in seen:
+                continue
+            seen.add(item["code"])
+            candidates.append(item)
+            added += 1
+        diversity["mode"] = bucket_mode
+        diversity["main_limit"] = main_limit
+        diversity["pool_generated"] = len(generated)
+        diversity["pool_legal"] = len(bucket_items)
+        diversity["requested"] = need
+        diversity["picked"] = added
+        diversity_all.append(diversity)
+        gen_stats_all.append(dict(gen_stats, mode=bucket_mode, main_limit=main_limit,
+                                  pool_count=len(bucket_items), picked=added, requested=need))
     stats["generated"] = len(candidates)
     stats["buckets"] = [{"mode": item.get("mode"), "main_limit": item.get("main_limit"),
                          "count": item.get("count"), "source_a": item.get("source_a"),
-                         "source_b": item.get("source_b"), "skipped": item.get("skipped")}
+                         "source_b": item.get("source_b"), "skipped": item.get("skipped"),
+                         "pool_count": item.get("pool_count"), "picked": item.get("picked"),
+                         "requested": item.get("requested")}
                         for item in gen_stats_all]
+    # R2-B2 观测块：候选池容量与已选集合的结构差异度（纯静态，零过拟合）
+    stats["diversity"] = diversity_all
+    stats["selection"] = "diversity"
     stats["generation"] = dict((key, sum(int(item.get(key) or 0) for item in gen_stats_all))
                                for key in ("count", "source_a", "source_b", "skipped",
                                            "deduped", "substitutions", "repairs"))
@@ -847,6 +1096,17 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
     ranking.sort(key=_ranking_key)
     for position, row in enumerate(ranking, 1):
         row["rank"] = position
+    # R2-B2 观测块：单套最佳 vs 多套组合的互补覆盖 + 分档摘要（纯统计，不参与排序）
+    portfolio = {"portfolio": portfolio_coverage(ranking)}
+    portfolio["coverage_summary"] = {
+        "best_single_cov50": portfolio["portfolio"]["best_single_cov50"],
+        "best_single_rate50": portfolio["portfolio"]["best_single_rate50"],
+        "oracle_cov50": portfolio["portfolio"]["oracle_cov50"],
+        "oracle_rate50": portfolio["portfolio"]["oracle_rate50"],
+        "complementarity_gain": portfolio["portfolio"]["complementarity_gain"],
+        "opponents": portfolio["portfolio"]["opponents"],
+        "candidates": portfolio["portfolio"]["candidates"],
+    }
     elapsed = time.perf_counter() - started
     by_task = {}
     for item in opponents:
@@ -872,6 +1132,9 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
                               "with_bi": loaded["stats"]["with_bi"]},
         "candidates": ranking,
         "ranking": ranking,
+        # R2-B2：组合互补覆盖观测块（既有字段 100% 不变，这里只新增）
+        "portfolio": portfolio["portfolio"],
+        "coverage_summary": portfolio["coverage_summary"],
         "invalid_candidates": prepared["invalid"],
         "candidate_stats": prepared["stats"],
         "failures": failures[:20],
@@ -964,6 +1227,34 @@ def format_report(result, top=None):
                                     item.get("wilson_upper") or 0.0,
                                     ("  第%s名" % item.get("rank"))
                                     if item.get("rank") is not None else ""))
+    portfolio = result.get("portfolio") or {}
+    if portfolio:
+        lines.append("")
+        lines.append("组合互补覆盖（多套候选里任意一套 >=50%%）：单套最佳 %d/%d（%.1f%%），"
+                     "组合 %d/%d（%.1f%%），互补增益 %+.1f 个百分点"
+                     % (portfolio.get("best_single_cov50") or 0,
+                        portfolio.get("opponents") or 0,
+                        100.0 * (portfolio.get("best_single_rate50") or 0.0),
+                        portfolio.get("oracle_cov50") or 0,
+                        portfolio.get("opponents") or 0,
+                        100.0 * (portfolio.get("oracle_rate50") or 0.0),
+                        100.0 * (portfolio.get("complementarity_gain") or 0.0)))
+        tiers = portfolio.get("opponent_tiers") or {}
+        if tiers:
+            lines.append("  分档覆盖：%s"
+                         % "；".join("%s 名次 %d 条（组合 %.0f%% / 单套最佳 %.0f%%）"
+                                    % (tier, value.get("opponents") or 0,
+                                       100.0 * (value.get("oracle_rate50") or 0.0),
+                                       100.0 * (value.get("best_single_rate50") or 0.0))
+                                    for tier, value in sorted(tiers.items())))
+    diversity = (result.get("candidate_stats") or {}).get("diversity") or []
+    if diversity:
+        lines.append("  候选多样性：%s"
+                     % "；".join("%s 池 %s 套→选 %s 套（平均结构距离 %.2f）"
+                                % (_bucket_label(item.get("main_limit")),
+                                   item.get("pool_legal"), item.get("selected"),
+                                   item.get("diversity_avg_distance") or 0.0)
+                                for item in diversity))
     invalid = result.get("invalid_candidates") or ()
     if invalid:
         lines.append("")

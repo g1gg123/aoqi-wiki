@@ -49,11 +49,42 @@ from .sources import KEYS, load_sources
 #: Wilson 95% 置信区间的 z 值（标准正态双尾 0.05，与常规统计表一致）
 WILSON_Z = 1.959963984540054
 
-#: 稳定性惩罚系数：三项都写进结果的 `stability_penalty` 分项，排名透明可查
-ERROR_PENALTY = 4.0            # 单场报错比例（errors / total）：强惩罚（1/20 就有 0.2，强于任何僵局惩罚）
-UNSUPPORTED_PENALTY = 0.5      # 场均「不重复的不支持机制」条数惩罚的满额
-UNSUPPORTED_REF = 6.0          # 场均不重复条数达到该值即按满额 0.5 计
-MAX_ROUND_PENALTY = 0.6        # 打满回合上限（僵局）比例的惩罚满额
+#: 稳定性惩罚系数：四项都写进结果的 `stability_penalty` 分项，排名透明可查。
+#:
+#: Round 2（2026-11-26）量纲重标定——**所有非致命惩罚改成「以一场胜场为尺子」**：
+#: 排序主键是 Wilson 下界的差，胜负每多赢一场带来的下界增量在 6 颗种子时约 0.09–0.11、
+#: 在 30–96 颗时只有 0.010–0.033。旧口径把惩罚写死成「满额」（僵局满额 0.6、不支持满额 0.5），
+#: 于是 6 种子里 1 场偶发僵局（0.6 × 1/6 = 0.100）会压过一场真实胜负（约 0.09），
+#: 而大约束样本（30 颗）里 1 场僵局只值 0.020，量纲又变成「一场抵三场」——同一惩罚在不同
+#: 样本量下含义完全不同，这才是 ranked fast 掉出排序的直接原因（见 Round 2 调研）。
+#:
+#: 现在的口径：非致命项 `惩罚值 = 场胜率等价量 × one_win_step(total)`，即
+#: - 僵局（max_round）：**1 场**偶发僵局 = 0.8 场胜率（严格小于 1 场胜负）；
+#:   一半场次打满 = 0.8 × 总场次的一半，封顶 16 场（`MAX_ROUND_CAP_WINS`）；
+#: - 不支持机制（unsupported）：场均 1 条 = 0.4 场胜率（严格小于 1 场胜负），
+#:   封顶 4 场（`UNSUPPORTED_CAP_WINS`，约等于场均 10 条）；
+#: - 报错（error）与刷分（runaway）是硬护栏，保持旧口径的绝对满额（与样本量无关）：
+#:   报错 1/20 场 = 0.2、刷分 1/2 场 = 0.75，仍然强于任何非致命项。
+#:
+#: `one_win_step(total)` 是「总场次 +1 但胜场不变」的 Wilson 下界损失——它随样本量单调变小，
+#: 正是「不同种子数下同一惩罚的量纲」；`total <= 0` 时退回 1 颗种子的步长（0.2065），
+#: 保证只有 `stability_penalty(stats)`（没有 total）的调用方也有确定的有限值。
+MAX_ROUND_WINS_PER_RUN = 0.8   # 1 场打满回合 = 0.8 场胜率（严格小于 1 场胜负）
+MAX_ROUND_CAP_WINS = 16.0      # 僵局惩罚封顶 16 场胜率（20 场及以上的僵局不再加倍）
+UNSUPPORTED_WINS_PER_AVG = 0.4  # 场均每 1 条不支持机制 = 0.4 场胜率（严格小于 1 场胜负）
+UNSUPPORTED_CAP_WINS = 4.0     # 不支持机制惩罚封顶 4 场胜率（场均 10 条以上不再加倍）
+
+#: 报错与刷分是「硬护栏」，保持旧口径（与样本量无关的绝对满额），不改动：
+#: 报错每 1% 场次 = 0.04、刷分每 1% 场次 = 0.015，且都只在真的出现时才非零。
+ERROR_PENALTY = 4.0            # 单场报错比例（errors / total）：强惩罚
+RUNAWAY_PENALTY = 1.5          # 刷分比例满额（与历史读数逐位一致）
+
+#: 兼容旧名（Phase 2 常量）：新口径下 max_round / unsupported 的上限改由
+#: 「场胜率等价量 × one_win_step」决定，这两个旧满额值不再参与计算，只保留常量名给
+#: 外部脚本与文档引用（不要拿它们做判断）。
+UNSUPPORTED_REF = 6.0          # 旧口径：场均不重复条数达到该值即按满额计
+UNSUPPORTED_PENALTY = 0.5      # 旧口径满额（仅兼容，不参与计算）
+MAX_ROUND_PENALTY = 0.6        # 旧口径满额（仅兼容，不参与计算）
 
 #: 「机制叠加刷分（reward hacking）」诊断阈值，**按真机标定**。
 #:
@@ -66,10 +97,6 @@ MAX_ROUND_PENALTY = 0.6        # 打满回合上限（僵局）比例的惩罚�
 #: 日志里单只 6655 次元在**一个完整回合内出手 9 次**——远超真机 5 次的上界。
 #: 阈值取「严格大于真机上界」，既有真机依据，也不会误伤 5 次以内的正常连携/连续出手。
 RUNAWAY_ACTIONS_PER_TURN = 5
-#: 刷分场次的惩罚满额（与其余三项同一量纲：runaway_rate × RUNAWAY_PENALTY）。
-#: 只有真的出现越界场次才产生非零值；没有越界时恒为 0，历史读数逐位不变。
-RUNAWAY_PENALTY = 1.5
-
 DEFAULT_SCENE = "排位赛"
 #: 本仓库的默认路径（`program_dir` 缺省时按本文件位置推仓库根）
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -164,27 +191,83 @@ def _unsupported_samples(ok):
     return out
 
 
+def one_win_step(total):
+    """「总场次 +1 但胜场不变」时 Wilson 下界的损失——一次**胜负**在本样本量下的量纲。
+
+    Round 2（2026-11-26）新增：所有非致命惩罚都改成以它为尺子，避免「6 颗种子下 1 场僵局
+    压过一场真实胜负、30 颗种子下同一条惩罚又变成三场」这种随样本量漂移的量纲。
+
+    - total <= 0 退回 1 颗种子的步长（0.206549），没有场次信息时也有确定值；
+    - total == 1 只有 0/1 两个胜场（步长一样），按 1 颗种子算；
+    - 其余按「中间胜场数」取 (w, total) 与 (w-1, total) 的 Wilson 下界差，w = total // 2。
+    """
+    total = int(total or 0)
+    if total <= 1:
+        return wilson_interval(1, 1)[0] - wilson_interval(0, 1)[0]
+    wins = total // 2
+    return (wilson_interval(wins, total)[0]
+            - wilson_interval(max(0, wins - 1), total)[0])
+
+
+def _as_count(value, fallback=0.0):
+    """宽松转非负浮点（None/非数字退回 fallback）；惩罚分项都用它兜底，不抛异常。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return float(fallback)
+    return max(0.0, float(value))
+
+
 def stability_penalty(stats):
     """四项稳定性惩罚（分项透明）：报错比例、场均不支持机制、打满回合比例、机制叠加刷分比例。
 
-    第四项 runaway 只在真的出现越界场次时非零；没有越界场次（历史所有读数）时恒为 0，
-    因此 rank_score 与排序不受影响。
+    Round 2（2026-11-26）量纲重标定：四个分项的原值（error_rate / unsupported_rate /
+    max_round_rate / runaway_rate）口径不变，但**系数改成以「一场胜率的 Wilson 增量」为尺子**
+    （见文件头常量说明与 one_win_step）：
+
+    - 报错：ERROR_PENALTY × error_rate（旧口径的绝对满额，1/20 场 = 0.2，硬护栏）；
+    - 不支持机制：UNSUPPORTED_WINS_PER_AVG × unsupported_avg × one_win_step，场均 1 条
+      = 0.4 场胜率（封顶 4 场）；旧口径「满额 0.5、6 条即满」会把 1 条就罚成 1.2 场胜负，
+      在 E1 去重后（实测均条 ~0.6 且多为非致命项）明显过度压制胜率主信号；
+    - 打满回合：MAX_ROUND_WINS_PER_RUN × max_round_hits × one_win_step，**1 场僵局
+      = 0.8 场胜率**（封顶 16 场）；旧口径 6 种子里 1/6 场就是 0.100，直接压过一场真实胜负；
+    - runaway：RUNAWAY_PENALTY × runaway_rate（旧口径的绝对满额，1/2 场 = 0.75 硬护栏），
+      只在真的出现越界场次时非零，历史读数（0 触发）逐位不变。
+
+    返回值保留原有键（四个 *_rate 与四个分项名、total），另加：
+    - wins_equivalent：各分项折算成「几场胜率」（便于报告与单测直接读，不必反推公式）；
+    - total_wins_equivalent：四项合计的场胜率；
+    - one_win_step：本样本量下单场胜负的量纲（total <= 0 时是 1 颗种子的步长）。
     """
     total = int(stats.get("total") or 0)
     error_rate = (float(stats.get("errors") or 0) / total) if total else 0.0
-    unsupported = float(stats.get("unsupported_avg") or 0.0) / UNSUPPORTED_REF
-    unsupported = min(1.0, max(0.0, unsupported))
-    max_round = min(1.0, max(0.0, float(stats.get("max_round_rate") or 0.0)))
-    runaway = min(1.0, max(0.0, float(stats.get("runaway_rate") or 0.0)))
+    error_rate = min(1.0, max(0.0, error_rate))
+    unsupported_avg = _as_count(stats.get("unsupported_avg"))
+    unsupported = min(1.0, unsupported_avg / UNSUPPORTED_REF)
+    max_round = min(1.0, _as_count(stats.get("max_round_rate")))
+    max_round_hits = stats.get("max_round_hits")
+    if isinstance(max_round_hits, bool) or not isinstance(max_round_hits, (int, float)):
+        # 没有场次计数时按比例 × 总场次近似（旧口径只有比例，行为等价于按比例缩放）
+        max_round_hits = max_round * total
+    max_round_hits = max(0.0, float(max_round_hits))
+    runaway = min(1.0, _as_count(stats.get("runaway_rate")))
+    step = one_win_step(total)
+    wins_equivalent = {
+        "unsupported": min(UNSUPPORTED_CAP_WINS, UNSUPPORTED_WINS_PER_AVG * unsupported_avg),
+        "max_round": min(MAX_ROUND_CAP_WINS, MAX_ROUND_WINS_PER_RUN * max_round_hits),
+    }
     parts = {
         "error_rate": error_rate,
         "unsupported_rate": unsupported,
         "max_round_rate": max_round,
         "runaway_rate": runaway,
+        "one_win_step": step,
+        "wins_equivalent": wins_equivalent,
+        "total_wins_equivalent": sum(wins_equivalent.values()),
+        # 硬护栏保持旧口径（绝对满额、与样本量无关）
         "error": ERROR_PENALTY * error_rate,
-        "unsupported": UNSUPPORTED_PENALTY * unsupported,
-        "max_round": MAX_ROUND_PENALTY * max_round,
         "runaway": RUNAWAY_PENALTY * runaway,
+        # 非致命项按「场胜率等价量 × 单场量纲」折算
+        "unsupported": wins_equivalent["unsupported"] * step,
+        "max_round": wins_equivalent["max_round"] * step,
     }
     parts["total"] = (parts["error"] + parts["unsupported"] + parts["max_round"]
                       + parts["runaway"])

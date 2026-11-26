@@ -360,15 +360,25 @@ def test_wilson_interval_edges():
 
 
 def test_stability_penalty_lowers_rank():
-    """errors > 0、场均不支持机制高、打满回合比例高时惩罚生效并拉低排序。"""
+    """errors > 0、场均不支持机制高、打满回合比例高时惩罚生效并拉低排序。
+
+    Round 2（2026-11-26）量纲重标定后的期望值：
+    - 报错仍是硬护栏（绝对满额，1/5 场 = 0.8）；
+    - 不支持机制按「0.4 场胜率 / 场均 1 条、封顶 4 场」折算，再乘本样本量的单场量纲
+      （10 颗种子 = 0.06841），所以 6 条/场 = 2.4 场胜率；
+    - 僵局按「0.8 场胜率 / 场、封顶 16 场」折算，10 场全僵局 = 8 场胜率。
+    """
     clean = ev.aggregate_runs(_wilson_rows(6, 10))
     errored = ev.aggregate_runs(_wilson_rows(6, 10, errors=2))
     unsupported = ev.aggregate_runs(_wilson_rows(6, 10, unsupported_unique=6))
     stalemate = ev.aggregate_runs(_wilson_rows(6, 10, max_round_hits=10))
+    step = ev.one_win_step(10)
     assert clean["stability_penalty"]["total"] == 0.0
     assert errored["stability_penalty"]["error"] == pytest.approx(ev.ERROR_PENALTY * 0.2)
-    assert unsupported["stability_penalty"]["unsupported"] == pytest.approx(ev.UNSUPPORTED_PENALTY)
-    assert stalemate["stability_penalty"]["max_round"] == pytest.approx(ev.MAX_ROUND_PENALTY)
+    assert unsupported["stability_penalty"]["wins_equivalent"]["unsupported"] == pytest.approx(2.4)
+    assert unsupported["stability_penalty"]["unsupported"] == pytest.approx(2.4 * step)
+    assert stalemate["stability_penalty"]["wins_equivalent"]["max_round"] == pytest.approx(8.0)
+    assert stalemate["stability_penalty"]["max_round"] == pytest.approx(8.0 * step)
     for row in (errored, unsupported, stalemate):
         assert row["rank_score"] < clean["rank_score"]
         assert row["rank_score"] == pytest.approx(row["wilson_lower"]
@@ -378,6 +388,70 @@ def test_stability_penalty_lowers_rank():
     ranked = ev.sort_rows(rows)
     assert ranked[0]["index"] == 3                    # 干净的那套排第一
     assert ranked[-1]["index"] == 0                   # 报错的那套排最后
+
+
+def test_stability_penalty_scales_with_wilson_sample_step():
+    """Round 2 量纲校准：非致命惩罚以「一场胜负的 Wilson 增量」为尺子。
+
+    - 6 颗种子下 1 场偶发僵局的罚分**必须严格小于** 3/6 → 4/6 的那一步；
+    - 同一条「场均 1 条不支持机制」在 6 颗与 30 颗种子下都只值 0.4 场胜负（量纲不漂移）；
+    - 报错与刷分仍是硬护栏：1/20 场报错 = 0.2，任何非致命项都压不过它。
+    """
+    stats_6 = ev.aggregate_runs(_wilson_rows(3, 6, max_round_hits=1))
+    stats_clean = ev.aggregate_runs(_wilson_rows(3, 6))
+    step_3_to_4 = ev.wilson_interval(4, 6)[0] - ev.wilson_interval(3, 6)[0]
+    assert stats_clean["stability_penalty"]["total"] == 0.0
+    assert 0.0 < stats_6["stability_penalty"]["total"] < step_3_to_4
+    assert stats_6["stability_penalty"]["wins_equivalent"]["max_round"] == pytest.approx(
+        ev.MAX_ROUND_WINS_PER_RUN)
+    assert stats_6["stability_penalty"]["one_win_step"] == pytest.approx(ev.one_win_step(6))
+    # 同一个「1 条 unsupported」在两种样本量下都折算 0.4 场胜负，但绝对罚分随样本量变小
+    few = ev.stability_penalty({"total": 6, "unsupported_avg": 1.0})
+    many = ev.stability_penalty({"total": 30, "unsupported_avg": 1.0})
+    assert few["wins_equivalent"]["unsupported"] == pytest.approx(
+        many["wins_equivalent"]["unsupported"])
+    assert few["unsupported"] > many["unsupported"] > 0.0
+    assert many["unsupported"] < ev.one_win_step(30)
+    # 硬护栏：报错/刷分保持旧口径的绝对满额
+    errored = ev.stability_penalty({"total": 20, "errors": 1})
+    assert errored["error"] == pytest.approx(ev.ERROR_PENALTY * 0.05)
+    runaway = ev.stability_penalty({"total": 10, "runaway_rate": 0.5})
+    assert runaway["runaway"] == pytest.approx(ev.RUNAWAY_PENALTY * 0.5)
+
+
+def test_stability_penalty_big_stalemate_still_suppressed():
+    """大比例僵局与频繁报错仍被有效压制（不是只把惩罚调小）。"""
+    clean = ev.aggregate_runs(_wilson_rows(5, 6))
+    stalemate = ev.aggregate_runs(_wilson_rows(5, 6, max_round_hits=6))
+    noisy = ev.aggregate_runs(_wilson_rows(5, 6, errors=3, unsupported_unique=6))
+    for row in (stalemate, noisy):
+        assert row["rank_score"] < clean["rank_score"]
+        assert row["stability_penalty"]["total"] > 0.1
+    rows = [{"index": 0, "signature": "a", "stats": stalemate},
+            {"index": 1, "signature": "b", "stats": clean}]
+    ranked = ev.sort_rows(rows)
+    assert ranked[0]["index"] == 1, ranked
+
+
+def test_one_win_step_monotone_and_safe():
+    """one_win_step 随样本量单调变小；0/1 场都有确定有限值。"""
+    values = [ev.one_win_step(total) for total in (6, 10, 30, 96, 300)]
+    assert all(value > 0.0 for value in values)
+    assert values == sorted(values, reverse=True)
+    assert ev.one_win_step(0) == pytest.approx(ev.one_win_step(1))
+    assert ev.one_win_step(1) == pytest.approx(ev.wilson_interval(1, 1)[0])
+
+
+def test_ordering_survives_one_soft_penalty_on_small_sample():
+    """6 颗种子：3/6 胜含 1 场僵局仍排在 2/6 胜无僵局之前（旧口径会被反超）。"""
+    def make(wins, hits):
+        stats = ev.aggregate_runs(_wilson_rows(wins, 6, max_round_hits=hits))
+        return {"index": wins * 10 + hits, "signature": str(wins * 10 + hits), "stats": stats}
+    with_penalty = make(3, 1)
+    below = make(2, 0)
+    assert with_penalty["stats"]["rank_score"] > below["stats"]["rank_score"]
+    ranked = ev.sort_rows([below, with_penalty])
+    assert ranked[0]["index"] == with_penalty["index"]
 
 
 def test_sort_key_prefers_fewer_rounds_and_more_alive():
@@ -418,6 +492,10 @@ def test_recommend_report_codes_and_disclaimers(ctx, sample, tmp_path):
     assert report["verify"]["pvp_input_ok"] == len(report["top"])
     assert report["verify"]["code_roundtrip_ok"] == len(report["top"])
     assert report["evaluation"]["worker_processes"] >= 1
+    # R2-B1：僵局/刷分观测字段在公开行里直接可读（新增键，既有字段不变）
+    for row in report["rows"]:
+        assert "max_round_hits" in row and "runaway_runs" in row and "runaway_rate" in row
+        assert "unsupported_unique" in row and "valid" in row
     assert report["evaluation"]["candidates_built"] >= 1
     text = recommend.format_report(report, top=3)
     for line in recommend.DISCLAIMERS:
