@@ -72,6 +72,11 @@ def _arm_preempt(engine, uids):
         engine.add_status(uid, Status("抢占先机", "测试"), "测试")
 
 
+def _immediate_pairs(queue):
+    """immediate 是 (阵营, uid, advance) 三元组（[抢占先机] 用 advance=False）；只投影前两位。"""
+    return [(side, uid) for side, uid, _advance in queue.immediate]
+
+
 def test_preempt_immediate_turns_follow_first_side_not_team_zero():
     """双方同时获得[抢占先机]时，立即回合顺序必须跟先手方（修复前恒为队 0 优先）。"""
     for challenger, expected in ((0, [(0, "0:1"), (1, "1:1")]),
@@ -80,13 +85,13 @@ def test_preempt_immediate_turns_follow_first_side_not_team_zero():
         _arm_preempt(engine, ("0:1", "1:1"))
         engine.begin_round(1)
         assert engine.first_team == challenger          # 速度相等 ⇒ 挑战方先手
-        assert engine.queue.immediate == expected
+        assert _immediate_pairs(engine.queue) == expected
         # 同方内部仍按 (格子, uid) 升序
         engine2 = _mirror_engine(challenger)
         _arm_preempt(engine2, ("0:2", "0:1", "1:2", "1:1"))
         engine2.begin_round(1)
         first_side = engine2.first_team
-        side_uids = [uid for side, uid in engine2.queue.immediate if side == first_side]
+        side_uids = [uid for side, uid, _advance in engine2.queue.immediate if side == first_side]
         assert side_uids == sorted(side_uids)
 
 
@@ -95,7 +100,7 @@ def test_preempt_immediate_only_present_side_is_unaffected():
     engine = _mirror_engine(1)
     _arm_preempt(engine, ("0:2",))
     engine.begin_round(1)
-    assert engine.queue.immediate == [(0, "0:2")]
+    assert _immediate_pairs(engine.queue) == [(0, "0:2")]
 
 
 # ——————————————————————————— 靶点 A：真实镜像局的胜负对称（f21-f3-c）

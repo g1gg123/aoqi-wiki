@@ -146,6 +146,24 @@ def _num(v):
         return None
 
 
+def _observed_random_up(rng, actual):
+    """从预测区间与真机值反解本次实际生效的随机增伤（只读观测，不参与任何判定）。
+
+    区间是「随机增伤取下界 / 上界各算一次」的两端，同一条乘区链对随机增伤线性可分，
+    故 rand = (actual - low) / (high - low) 的归一化位置（0 = 下界，1 = 上界）。
+    区间缺失、上下界相等或真机值缺失时返回 None（无法反解）。
+    """
+    if not rng or len(rng) != 2 or actual is None:
+        return None
+    low, high = rng
+    if high == low:
+        return None
+    try:
+        return round((actual - low) / float(high - low), 6)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
 def _sum_num(v):
     """把逗号分隔的数值逐项相加；缺失或任一项无效时返回 None。"""
     if v is None or v == "":
@@ -2063,7 +2081,9 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                 checks["turn_side"].check(side == team, ctx, team, side)
             extra_turn_first = False
             if eng.queue.immediate:
-                side0, uid0 = eng.queue.immediate.pop(0)
+                # immediate 是 (阵营, uid, advance) 三元组（order.TurnQueue.grant_now）；
+                # 这里只关心「是不是该方该单位的立即回合」，第三位 advance 与重放无关。
+                side0, uid0, _advance0 = eng.queue.immediate.pop(0)
                 extra_turn_first = not regular and side0 == team and uid0 == actor
             else:
                 eng.queue.forced = None          # 非立即完整回合已消耗预测的强制回合
@@ -2349,6 +2369,11 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                     "capped": segment["capped"],
                     "predicted": p if event is not None else None,
                     "range": rng,
+                    # P0-2 取证观测（只读、不驱动任何判定）：用真机值反解「本次实际生效的随机增伤」，
+                    # 供「随机增伤区间/来源是否齐全」的批量台账使用。区间退化（上下界相等）或无区间时记 None。
+                    # 口径：range 两端是「随机增伤取 ll / hh 各算一次」的结果，同一条乘区链线性可分，
+                    # 故 rand = ll + (actual - r0) / (r1 - r0) × (hh - ll)。
+                    "random_up_observed": _observed_random_up(rng, segment["value"]),
                     "kill_unscaled": kill_unscaled,
                     "notes": notes,
                     "skip": skip_reason,

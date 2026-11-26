@@ -34,7 +34,10 @@ class TurnQueue(object):
         self.turns = {0: 0, 1: 0}
         self.last_side = None
         self.first = 0
-        self.immediate = []      # 立即开始的额外完整回合 [(阵营, uid)]，先进先出
+        # 立即开始的额外完整回合 [(阵营, uid, advance)]，先进先出。
+        # advance 为 False 时该回合**不推进交替指针**（[抢占先机] 的额外回合：战报 f21-e14-e15
+        # 记录 9/10 实证「队 0 的抢占先机额外回合」后面紧跟的仍是队 0 的常规回合）。
+        self.immediate = []
         self.forced = None       # 下一个非立即完整回合强制归该方
         self.extra = False       # 最近一次 take_turn 是否为额外完整回合
 
@@ -53,9 +56,15 @@ class TurnQueue(object):
         """大回合初的额外完整回合：插到该方队首。"""
         self.queues[side].insert(0, uid)
 
-    def grant_now(self, side, uid):
-        """立即开始的额外完整回合（通灵、敕令）：优先于常规队列。"""
-        self.immediate.append((side, uid))
+    def grant_now(self, side, uid, advance=True):
+        """立即开始的额外完整回合（通灵、敕令）：优先于常规队列。
+
+        advance=False 只用于 [抢占先机]：该额外回合不把交替指针交给该方，之后仍按原来的
+        last_side 交替。其余立即回合（通灵「然后立刻出手1次」、敕令等）保持 advance=True。
+        依据：95 场 40 条可判定样本里，[抢占先机] 16 同方 / 4 换方（不推进更优），
+        通灵立即回合 3 同方 / 5 换方（推进更优），大回合末额外回合 0 同方 / 2 换方（推进正确）。
+        """
+        self.immediate.append((side, uid, bool(advance)))
 
     def next_side(self):
         """下一个回合属于哪一方：立即回合优先，其次强制回合；否则先手方开始轮流，一方队列空时另一方继续；都空返回 None。"""
@@ -75,9 +84,11 @@ class TurnQueue(object):
     def take_turn(self):
         """开始下一个回合：该方回合序号加 1。返回 (阵营, uid)，没有回合时返回 (None, None)。"""
         if self.immediate:
-            side, uid = self.immediate.pop(0)
+            side, uid, advance = self.immediate.pop(0)
             self.turns[side] += 1
-            self.last_side, self.extra = side, True
+            if advance:
+                self.last_side = side
+            self.extra = True
             return side, uid
         self.extra = False
         if self.forced is not None and not self.queues[self.forced]:
@@ -95,7 +106,7 @@ class TurnQueue(object):
         for q in self.queues.values():
             while uid in q:
                 q.remove(uid)
-        self.immediate = [x for x in self.immediate if x[1] != uid]
+        self.immediate = [x for x in self.immediate if x[1] != uid]   # 三元组按 uid 位过滤
 
     def snapshot(self, include_immediate=False):
         """常规队列快照。
@@ -107,7 +118,7 @@ class TurnQueue(object):
         """
         out = {t: list(q) for t, q in self.queues.items()}
         if include_immediate:
-            for side, uid in reversed(self.immediate):
+            for side, uid, _advance in reversed(self.immediate):
                 out.setdefault(side, []).insert(0, uid)
         return out
 

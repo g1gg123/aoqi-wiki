@@ -7,6 +7,11 @@ from tests.sim.simbuild import make_input, make_unit
 NO_CRIT = {"critical": False, "block": False}
 
 
+def _immediate_pairs(queue):
+    """immediate 是 (阵营, uid, advance) 三元组（[抢占先机] 用 advance=False）；只投影前两位。"""
+    return [(side, uid) for side, uid, _advance in queue.immediate]
+
+
 def battle():
     units = [make_unit(0, 1, 0, hp=1000000, normal=3.33, ultimate=6.66,
                        race_id=6986, tags=["龙尊"], handlers=["handler:6986"]),
@@ -253,7 +258,7 @@ def test_edict_spends_cost_heals_refills_and_grants_immediate(vigour, cost):
     engine.end_turn(0)
     assert engine.counter(owner.uid, "战意") == 2
     assert owner.hp == owner.max_hp and owner.vigour == max(100, vigour)
-    assert engine.queue.immediate == [(0, owner.uid)]
+    assert _immediate_pairs(engine.queue) == [(0, owner.uid)]
     assert engine.counter(owner.uid, "战斗狂潮") == 1
     assert engine.queue.forced is None
     assert not any("涤世诏令" in e["message"] for e in engine.unsupported_list)
@@ -267,7 +272,7 @@ def test_edict_once_per_turn_and_frenzy_stacks():
     engine.add_counter(owner.uid, "战斗狂潮", 1, "测试", cap=1)
     engine.end_turn(0)
     assert engine.counter(owner.uid, "战意") == 14
-    assert engine.queue.immediate == [(0, owner.uid)]
+    assert _immediate_pairs(engine.queue) == [(0, owner.uid)]
     assert engine.counter(owner.uid, "战斗狂潮") == 2          # 狂潮可叠加
 
 
@@ -298,7 +303,7 @@ def test_edict_only_own_side_and_dead_costs_ten_and_revives():
     assert engine.counter(lei.uid, "战意") == 2
     assert lei.alive and lei.hp == min(lei.max_hp, engine.base_hp(lei.uid))
     assert lei.vigour >= 100
-    assert engine.queue.immediate == [(0, lei.uid)]
+    assert _immediate_pairs(engine.queue) == [(0, lei.uid)]
     assert engine.counter(lei.uid, "战斗狂潮") == 1          # 立即回合在前，狂潮保留
 
 
@@ -365,4 +370,4 @@ def test_edict_uses_base_hp_and_configured_ult_threshold():
     assert engine.units["0:1"].hp == 1100
     assert engine.units["0:1"].vigour == 150
     assert engine.counter("0:1", "战意") == 0
-    assert engine.queue.immediate == [(0, "0:1")]
+    assert _immediate_pairs(engine.queue) == [(0, "0:1")]

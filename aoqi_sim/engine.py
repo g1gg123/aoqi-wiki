@@ -98,6 +98,25 @@ class _BattleOver(Exception):
 # from aoqi_sim.engine import UnitState / _f32 / whiteboard_floor_damage 全部仍然有效。
 
 
+def _first_element_part(value):
+    """复合属性取首个非空成分；单值原样返回。
+
+    战报 `fighters[].race_type_ids` 有多个值时（如弥梦离 6917 的 `[10023, 23]`），装配把
+    `element` 写成逗号串（`"10023,23"`）；而官方克制表 `scene.restraint.coeffs` 只有单一属性
+    键，直接查表必然落到「未收录」分支并按 1.0 计。这里只做查表键的解析，**不改**
+    `unit.element` 本体（`element` 在幻元技 / 元素技 / 克制变色里另有语义）。
+
+    口径依据（trial-28-A 双向真机判定，2026-11-26）：取首成分 10023 时
+    `0:3300(26) -> 1:3284(10023,23)` = 2,164,164，与真机逐位相等；取末成分 / 取各成分最大 /
+    各成分连乘三种口径全部偏离（+44.7% / +44.7% / −33.5%）。三属性场景未取证。
+    """
+    if isinstance(value, str) and "," in value:
+        for part in value.split(","):
+            if part.strip():
+                return part.strip()
+    return value
+
+
 class Engine(object):
     def __init__(self, battle_input, plugins, judge=None, max_events=MAX_EVENTS, handlers=None, scene_handlers=None,
                  block_observer=None):
@@ -756,7 +775,18 @@ class Engine(object):
                 if u.team != team or not u.alive:
                     continue
                 if self.statuses.has(u.uid, "抢占先机"):
-                    self.queue.grant_now(team, u.uid)
+                    # 交替指针口径（Phase 2 项 2）：[抢占先机] 的立即回合**只有在该单位不是
+                    # 本方常规队列队首时**才不推进交替指针（真·插队）；它本来就是队首时按常规回合
+                    # 处理、照常推进。两侧真机证据都要能对上，才不是拿一个反例换另一个：
+                    # ① 不推进（插队）：f21-e14-e15 record 9 = 0:3372 拿到[抢占先机]额外回合
+                    #    （queue_after 里仍留在队 0 第 6 位、不消耗队位），record 10 紧接着仍是
+                    #    队 0 的 0:3375 常规回合（队首弹出）⇒ 插队没有把指针交给对方。
+                    # ② 推进（队首）：r28-l1-final/l1-passive-q3-6802-150-1 的 #9/#13/#15 —
+                    #    4819 大回合开始拿到[抢占先机]立刻普攻（130→180，pr1），随后 #13 是
+                    #    6802（另一队，pr1），#15 才回到 4819 超杀（180→0，pr2）⇒ 队首单位的
+                    #    立即回合照常推进，与常规回合同义。该链由 test_l1_engine_gaps 锁定。
+                    queue = self.queue.queues.get(team) or []
+                    self.queue.grant_now(team, u.uid, advance=bool(queue) and queue[0] == u.uid)
                     self._preempt_armed_uids.add(u.uid)
                     self._mark_turn_opener(team, u.uid, "抢占先机", "抢占先机")
                     self._emit({"type": "效果", "effect": "额外回合", "unit": u.uid, "team": team,
@@ -2679,8 +2709,12 @@ class Engine(object):
                     self.reported_restraint.add(marker)
                     self.unsupported("单位 %s 没有属性（element），属性克制按 1 计" % unit.uid, "属性克制")
             return 1.0
-        row = table["coeffs"].get(a.element, {})
-        coefficient = row.get(t.element)
+        # 复合属性（逗号串，见 _first_element_part）按首个成分查表：官方克制表只有单一属性键，
+        # 直接拿 "10023,23" 查必然落到「未收录」并按 1.0 计（trial-28-A 的 156% 偏差）。
+        attacker_key = _first_element_part(a.element)
+        target_key = _first_element_part(t.element)
+        row = table["coeffs"].get(attacker_key, {})
+        coefficient = row.get(target_key)
         if coefficient is None:
             marker = ("未收录属性组合", a.uid)
             if report and marker not in self.reported_restraint:
@@ -2704,15 +2738,19 @@ class Engine(object):
         table = self.input["scene"]["restraint"]
         if table is None or target.element is None:
             return
+        # 档位判定与查表都按首个成分：复合属性的 element 本体保持原样，只在解析时拆解
+        # （与 restraint_coef 共用同一口径，避免「变色算的档」与「伤害算的档」不一致）。
+        current = _first_element_part(unit.element)
+        target_element = _first_element_part(target.element)
         candidates = ()
         for start in (21, 10021):
             tier = tuple(str(n) for n in range(start, start + 8))
-            if unit.element in tier:
+            if current in tier:
                 candidates = tier
                 break
         best, coefficient = unit.element, 1.0
         for element in candidates:
-            value = table["coeffs"].get(element, {}).get(target.element, 1.0)
+            value = table["coeffs"].get(element, {}).get(target_element, 1.0)
             if value > coefficient:
                 best, coefficient = element, value
         if best != unit.element:
@@ -2726,15 +2764,17 @@ class Engine(object):
         table = self.input["scene"]["restraint"]
         if table is None or by.element is None:
             return
+        current = _first_element_part(unit.element)
+        by_element = _first_element_part(by.element)
         candidates = ()
         for start in (21, 10021):
             tier = tuple(str(n) for n in range(start, start + 8))
-            if unit.element in tier:
+            if current in tier:
                 candidates = tier
                 break
         best, coefficient = unit.element, 1.0
         for element in candidates:
-            value = table["coeffs"].get(by.element, {}).get(element, 1.0)
+            value = table["coeffs"].get(by_element, {}).get(element, 1.0)
             if value > coefficient:
                 best, coefficient = element, value
         changed = self.statuses.get(uid, "属性被改")

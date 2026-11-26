@@ -96,7 +96,10 @@ def test_preempt_turn_is_immediate_and_keeps_regular_slot():
     engine.begin()
     engine.add_status("0:1", Status("抢占先机", "测试"), "测试")
     engine.begin_round(1)
-    assert engine.queue.immediate == [(0, "0:1")]
+    # immediate 是 (阵营, uid, advance) 三元组。advance 只在「该单位不是本方常规队列队首」时为 False
+    # （真·插队，见 engine.begin_round 的注释与 test_order_queue）；这里 0:1 就是队首 ⇒ advance=True。
+    assert [(side, uid) for side, uid, _advance in engine.queue.immediate] == [(0, "0:1")]
+    assert [advance for _side, _uid, advance in engine.queue.immediate] == [True]
     assert engine.queue.snapshot()[0].count("0:1") == 1
     assert engine.queue.snapshot(include_immediate=True)[0][0] == "0:1"
 

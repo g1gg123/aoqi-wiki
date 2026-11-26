@@ -422,6 +422,11 @@ def test_queue_grant_now_takes_priority_and_marks_extra():
     assert q.take_turn() == (1, "b1") and q.extra is False
 
 
+def _immediate_pairs(q):
+    """immediate 是 (阵营, uid, advance) 三元组（[抢占先机] 用 advance=False）；这里只投影前两位。"""
+    return [(side, uid) for side, uid, _advance in q.immediate]
+
+
 def test_queue_immediate_cleared_by_start_round_and_remove():
     q = _queue_with(["a1"], ["b1"])
     q.grant_now(1, "b1")
@@ -436,7 +441,7 @@ def test_queue_restore_keeps_immediate():
     q = _queue_with(["a1"], ["b1"])
     q.grant_now(0, "a1")
     q.restore({0: [], 1: ["b1"]}, 1)
-    assert q.immediate == [(0, "a1")]
+    assert _immediate_pairs(q) == [(0, "a1")]
 
 
 def test_queue_empty_take_turn_resets_extra():

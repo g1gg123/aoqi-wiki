@@ -33,7 +33,7 @@ from .inputs import (ELEMENT_EMPOWERMENT_SKILLS, ELEMENT_SKILLS, SELF_ELEMENT_CO
                      apply_unit_plugins, from_formation,
                      hero_entry, normalize_active_psychic, skill_entry)
 from .inputs import attach_carry, carried_units
-from .jobs import hero_grantor, pet_jobs, summoner_rank
+from .jobs import hero_grantor, job_codes, pet_jobs, summoner_rank
 from .model import PANEL_KEYS, InputError, normalize_input, uid_of
 from .paiwei_buffs import defense_buff_scene
 from .presets import PresetError, build_scene
@@ -146,7 +146,7 @@ def _opponent_unit(src, record, slot, warnings):
     warnings += ["对手 %s：%s" % (record.get("id"), x) for x in w]
     race = int(record["r"])
     pet = (src.get("dictionary") or {}).get(str(race)) or {}
-    return {"uid": uid_of(1, int(record["id"])), "team": 1, "fighter_id": int(record["id"]), "race_id": race,
+    unit = {"uid": uid_of(1, int(record["id"])), "team": 1, "fighter_id": int(record["id"]), "race_id": race,
             "element": _dictionary_element(src, race), "name": pet.get("orgName") or record.get("n") or "",
             "slot": slot, "panel": _panel_keys(p),
             "skills": {
@@ -154,6 +154,9 @@ def _opponent_unit(src, record, slot, warnings):
                 "ultimate": skill_entry(src, _opponent_skill_id(record, "us", pet, "ultSkillNo")),
             },
             "relation": None, "plugins": [], "tags": [], "initial": None}
+    # 对手面板双攻相等时同样补官方职业攻击类型（真实排行榜守阵里 7629/7535/7536 等约 9.9% 单位命中）
+    _fill_attack_kind(src, unit)
+    return unit
 
 
 def lineup_from_opponent(src, opponent):
@@ -313,9 +316,60 @@ def lineup_from_opponent(src, opponent):
     return formation, units, progressions, extra, warnings
 
 
-def _attack_kind_of(pet):
-    tens = str(pet.get("job") or "")[:1]
-    return {"2": "物", "3": "魔"}.get(tens)
+# 职业编号十位 → 攻击类型（2x 物理、3x 魔法，见 jobs.FALLBACK_JOB_NAMES：21「物理神速」/31「魔法神速」）。
+# 注意它与官方 JobTypeConfigXML 的 type 取值语义**不同**（type: 1/3 物理、2/4 魔法），
+# 所以只在官方职业表缺席（测试桩、旧资源）时用作兜底。
+_ATTACK_KIND_OF_JOB_TENS = {"2": "物", "3": "魔"}
+
+
+def _attack_kind_of(pet, job_types=None):
+    """图鉴记录 → 「物」/「魔」/None。
+
+    优先用官方 JobTypeConfigXML 的 type（经 `jobs.pet_jobs` 逐编号取第一个可判值）：覆盖
+    1–6 单编号、13/14/15 龙骑·世界BOSS、16 神职BOSS、17–20 赋能师/五行师、40–43 天觉者/幻元师
+    这些旧实现（取 `job` 首字符按 {2:物,3:魔}）全部落 None 的档位。
+    官方表缺席时逐编号退回**编号十位**映射（2x→物、3x→魔；比旧实现多看后续编号），
+    仍判不出返回 None（不猜）。
+    """
+    job = (pet or {}).get("job")
+    if job_types:
+        kind = pet_jobs(job, job_types)["attack"]
+        if kind in ("物", "魔"):
+            return kind
+    for code in job_codes(job):
+        kind = _ATTACK_KIND_OF_JOB_TENS.get(str(code % 100)[:1])
+        if kind is not None:
+            return kind
+    return None
+
+
+def _panel_attack_kind(panel):
+    """面板双攻能判出物/魔时返回它；双攻相等或缺失时返回 None（交给图鉴职业补）。"""
+    if not isinstance(panel, dict):
+        return None
+    physical, magical = panel.get("超物攻"), panel.get("超魔攻")
+    if physical is None or magical is None or physical == magical:
+        return None
+    return "物" if physical > magical else "魔"
+
+
+def _fill_attack_kind(src, unit):
+    """面板判不出攻击类型时按图鉴官方职业补齐 `attack_kind`。
+
+    **只在面板双攻相等（或缺失）时补**：面板能判的 389 只单位仍走 `damage.attack_kind` 的
+    「较高者为准」口径，既有结果逐位不变（95 场实测：面板判定与官方职业判定 385 一致 / 4 不一致，
+    那 4 只必须保持面板口径）。补的是 `combat_math.predict_with_conditions` 里
+    「`attack_kind` 缺失 → 判不出伤害类型 → 整段伤害不结算」的那一类。
+    """
+    if unit.get("attack_kind") in ("物", "魔"):
+        return
+    if _panel_attack_kind(unit.get("panel")) is not None:
+        return
+    race = unit.get("race_id")
+    pet = (src.get("dictionary") or {}).get(str(race)) or {}
+    kind = _attack_kind_of(pet, src.get("job_types"))
+    if kind in ("物", "魔"):
+        unit["attack_kind"] = kind
 
 
 def _unit_skeleton(src, entry, team, fid, panel):
@@ -330,6 +384,9 @@ def _unit_skeleton(src, entry, team, fid, panel):
     # 满气势档位在单位骨架阶段就按图鉴确定，预览与运行读同一份；100 档不写字段。
     if dictionary_max_vigour(src, race) == 150:
         unit["max_vigour"] = 150
+    # 面板双攻相等（常见于养成模板 5 的白板/同攻单位）时补官方职业攻击类型：
+    # 否则引擎按「双攻相等判不出类型」整段跳过伤害（unsupported 暴涨、回合数被拉长）。
+    _fill_attack_kind(src, unit)
     return unit
 
 
@@ -360,7 +417,7 @@ def _whiteboard_unit(src, entry, extra, team, fid, hero, errors=None):
     panel["生命"] = 0                              # 开战生命直接写 initial；面板生命只作「基础生命」用，白板记 0
     unit = _unit_skeleton(src, entry, team, fid, panel)
     unit["element"] = str(data.get("element") or pet.get("attributes") or "27")
-    unit["attack_kind"] = data.get("attack_kind") or _attack_kind_of(pet)
+    unit["attack_kind"] = data.get("attack_kind") or _attack_kind_of(pet, src.get("job_types"))
     vigour = BASE_VIGOUR + int(panel.get("起始气势") or 0)
     unit["initial"] = {"max_hp": hp, "hp": hp, "vigour": vigour, "shield": 0,
                        "computed": True, "runtime_max_hp": hp, "runtime_hp": hp}
