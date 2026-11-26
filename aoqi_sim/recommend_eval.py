@@ -213,14 +213,23 @@ def sort_key(row):
         return (1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, str(row.get("signature") or ""))
     avg_rounds = stats.get("avg_rounds")
     avg_alive = stats.get("avg_alive")
+    win_rate = float(stats.get("win_rate") or 0.0)
+    # 有胜场时：赢越快（回合越少）越好；全败（win_rate==0）时：撑得越久（回合越多）越好，
+    # 避免 1 回合被秒的残编阵反而靠更短 avg_rounds 排到满编阵前面。
+    if avg_rounds is None:
+        rounds_key = 1e9
+    elif win_rate > 0.0:
+        rounds_key = _round(avg_rounds, 6)
+    else:
+        rounds_key = -_round(avg_rounds, 6)
     # Phase 2 精英保留（Elitism）：上面的主/次键完全相等时，**纯模板/守阵迁移**的行排在搜索变异之前。
     # 只影响「同分」这一层，不会让搜索方案在任何可度量指标上占优的情况下被压下去。
     elite = 1 if row.get("source") == "search" else 0
     return (0,
             -_round(row.get("rank_score", rank_score(stats))),
             -_round(stats.get("wilson_lower")),
-            -_round(stats.get("win_rate")),
-            _round(avg_rounds, 6) if avg_rounds is not None else 1e9,
+            -_round(win_rate),
+            rounds_key,
             -(_round(avg_alive, 6) if avg_alive is not None else -1e9),
             elite,
             str(row.get("signature") or ""))

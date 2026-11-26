@@ -725,6 +725,58 @@ def test_trim_lineup_helpers():
     assert cand_mod.scene_limits("精灵试用") == (None, None)
 
 
+def test_trim_lineup_preserves_carry_alongside_contract():
+    """神使（同格携带）不占契约/召唤配额：1 契约 + 1 神使在 link_limit=1 下必须同时保留。"""
+    lineup_data = {
+        "mains": [{"slot": i, "race": 100 + i} for i in range(6)],
+        "links": [
+            {"kind": "契约", "owner_slot": 0, "slot": 6, "race": 201},
+            {"kind": "神使", "owner_slot": 1, "slot": 1, "race": 202},
+        ],
+        "hero": None, "psychic": None, "transforms": [],
+    }
+    notes = []
+    trimmed = cand_mod.trim_lineup(lineup_data, 6, 1, notes)
+    assert len(trimmed["mains"]) == 6
+    assert [item["kind"] for item in trimmed["links"]] == ["契约", "神使"]
+    assert not notes
+    # 若真有 2 个契约/召唤 + 1 个神使，只裁掉多余的契约/召唤，神使仍保留
+    lineup_two = dict(lineup_data, links=lineup_data["links"] + [
+        {"kind": "召唤", "owner_slot": 2, "slot": 7, "race": 203},
+    ])
+    notes2 = []
+    trimmed2 = cand_mod.trim_lineup(lineup_two, 6, 1, notes2)
+    assert [item["kind"] for item in trimmed2["links"]] == ["契约", "神使"]
+    assert any("契约/召唤" in note for note in notes2)
+
+
+def test_ranked_candidates_prefer_full_six_plus_one_over_legend_five_plus_one(ctx):
+    """排位赛（6+1）生成候选时：优先排位/满编 6 主阵，不能被 5+1 传奇模板挤占。"""
+    with ev.memoized_registry():
+        cands, stats = cand_mod.generate_candidates(
+            ctx["src"], ctx["roster"], capture_dir=CAPTURE,
+            max_candidates=18, mode="ranked")
+    assert len(cands) == 18, stats
+    assert all(len(c["lineup"]["mains"]) == 6 for c in cands), [
+        (c["label"], len(c["lineup"]["mains"])) for c in cands
+    ]
+    assert all("传奇" not in c["label"] for c in cands)
+
+
+def test_sort_key_zero_win_rate_prefers_longer_survival_rounds():
+    """全败（win_rate==0）时：撑更多回合的排在 1 回合被秒的残编阵前面。"""
+    def zero_stats(rounds):
+        row = ev.aggregate_runs(_wilson_rows(0, 6))
+        row["avg_rounds"] = rounds
+        return row
+    rows = [
+        {"index": 0, "signature": "wiped", "stats": zero_stats(1.0)},
+        {"index": 1, "signature": "fought", "stats": zero_stats(5.0)},
+    ]
+    ranked = ev.sort_rows(rows)
+    assert [row["index"] for row in ranked] == [1, 0]
+
+
 def test_code_helpers_roundtrip_and_signature():
     """code_from_lineup / signature_of / roundtrip_ok 的纯函数行为。"""
     code, decoded = cand_mod.code_from_lineup(

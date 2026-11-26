@@ -353,11 +353,21 @@ def _pick_psychic(src, inspected, preferred=None, banned=()):
 
 # ---------------------------------------------------------------- 守阵骨架
 
-def capture_templates(capture_dir, capture_name=None):
-    """扫描 `capture/` 的守阵 → 模板列表（按名次优先；排位在前，竞技场在后）。"""
+def capture_templates(capture_dir, capture_name=None, scene_name=None, mode=None):
+    """扫描 `capture/` 的守阵 → 模板列表（按模式/编队容量匹配优先，再按名次）。
+
+    未指定 scene_name / mode 时保持历史口径（名次优先、排位在前）；
+    指定模式/场景时：同场景 > 同编队容量（如 排位 6+1 ↔ 经典 6+1）> 小容量场景（如 传奇 5+1），
+    避免排位赛/经典竞技场 6+1 推荐被 5+1 传奇竞技场模板挤占候选席位。
+    """
     from . import arena
 
     data = arena.load(capture_dir, name=capture_name)
+    target_scene = scene_name
+    if not target_scene and mode not in (None, ""):
+        from . import arena_config
+        target_scene = arena_config.scene_of_mode(mode)
+    target_main, _target_link = scene_limits(target_scene, mode=mode)
     out = []
     for task_index, task in enumerate(data["tasks"]):
         for defend in task["defends"]:
@@ -368,16 +378,28 @@ def capture_templates(capture_dir, capture_name=None):
                         "formation": defend.get("formation") or {},
                         "pets": [record for record in (defend.get("pets") or ())
                                  if isinstance(record, dict)]})
-    out.sort(key=_template_order)
+    out.sort(key=lambda item: _template_order(item, target_scene=target_scene,
+                                              target_main=target_main))
     return out, {"files": len(data.get("files") or ()), "warnings": list(data.get("warnings") or ())}
 
 
-def _template_order(item):
+def _template_order(item, target_scene=None, target_main=None):
     rank = item.get("rank")
-    return (0 if item.get("rank") is not None else 1,
+    base = (0 if item.get("rank") is not None else 1,
             int(rank) if rank is not None else 10 ** 6,
             0 if item.get("kind") == "paiwei" else 1,
             str(item.get("uid")))
+    if not target_scene and target_main is None:
+        return base
+    item_scene = item.get("scene")
+    item_main, _item_link = scene_limits(item_scene)
+    if target_scene and item_scene == target_scene:
+        tier = 0
+    elif target_main is not None and item_main is not None and item_main >= target_main:
+        tier = 1
+    else:
+        tier = 2
+    return (tier,) + base
 
 
 def skeleton_of(template):
@@ -703,10 +725,15 @@ def trim_lineup(lineup, main_limit=None, link_limit=None, notes=None, power_of=N
              if item.get("owner_slot") in kept]
     if len(links) != len(lineup.get("links") or ()):
         notes.append("关联的主人不在了，已去掉对应契约/携带")
-    if link_limit is not None and len(links) > link_limit:
-        notes.append("按场景上限只保留 %d 个契约/召唤（去掉 %d 个）"
-                      % (link_limit, len(links) - link_limit))
-        links = links[:link_limit]
+    if link_limit is not None:
+        # 神使（同格携带）不占契约/召唤配额（与 _count_errors / recommend_eval 口径一致）
+        non_carries = [item for item in links if item.get("kind") != "神使"]
+        if len(non_carries) > link_limit:
+            notes.append("按场景上限只保留 %d 个契约/召唤（去掉 %d 个）"
+                          % (link_limit, len(non_carries) - link_limit))
+            kept_ids = set(id(item) for item in non_carries[:link_limit])
+            links = [item for item in links
+                     if item.get("kind") == "神使" or id(item) in kept_ids]
     return dict(lineup, mains=mains, links=links)
 
 
@@ -1021,11 +1048,12 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
 
     # ---- 来源 B：高分守阵迁移 ----------------------------------------
     if include_capture and capture_dir:
-        templates, capture_stats = capture_templates(capture_dir)
+        templates, capture_stats = capture_templates(capture_dir, scene_name=scene_name, mode=_mode)
         stats["capture"] = capture_stats
         stats["templates_seen"] += len(templates)
         hero_freq = _hero_frequency(templates)
         priority = list(hero_priority) + [skill for skill in hero_freq if skill not in hero_priority]
+        underfull_capture = []
         for template in templates:
             skeleton, problems = skeleton_of(template)
             if skeleton is None:
@@ -1047,18 +1075,31 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
             if code is None:
                 skip("迁移后不合法：%s" % (errors[0] if errors else ""))
                 continue
-            stats["source_b"] += 1
             notes = notes + repair_notes
-            stats["repairs"] += 1 if repair_notes else 0
             label = "%s 第%s名 %s" % (template["task_name"],
                                        template["rank"] if template["rank"] is not None else "?",
                                        template["name"] or template["uid"])
-            add(_candidate(code, final, "capture", label,
-                           {"task": template["task"], "uid": template["uid"],
-                            "name": template["name"], "rank": template["rank"],
-                            "buff_id": template["buff_id"], "affix": skeleton.get("affix")}, notes))
+            cand = _candidate(code, final, "capture", label,
+                              {"task": template["task"], "uid": template["uid"],
+                               "name": template["name"], "rank": template["rank"],
+                               "buff_id": template["buff_id"], "affix": skeleton.get("affix")}, notes)
+            # 6+1 模式（排位赛 / 经典竞技场）下，把缺编模板（例如 5+1 传奇守阵，少 1 只主力）
+            # 先放到兜底队列，只在满编模板凑不够 max_candidates 时才补入。
+            if main_limit is not None and len(cand["lineup"]["mains"]) < main_limit:
+                underfull_capture.append((cand, bool(repair_notes)))
+                continue
+            stats["source_b"] += 1
+            stats["repairs"] += 1 if repair_notes else 0
+            add(cand)
             if len(candidates) >= max_candidates:
                 break                              # 已经够数：不再扫后面的守阵（结果与全扫后截断一致）
+        if len(candidates) < max_candidates and underfull_capture:
+            for cand, has_repair in underfull_capture:
+                stats["source_b"] += 1
+                stats["repairs"] += 1 if has_repair else 0
+                add(cand)
+                if len(candidates) >= max_candidates:
+                    break
 
     # ---- 截断 ---------------------------------------------------------
     if len(candidates) > max_candidates:
