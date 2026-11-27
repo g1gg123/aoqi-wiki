@@ -1816,13 +1816,16 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name in ("加灵盾", "回血"):
         healee = None
         if name == "回血" and effect.get("by_race"):
-            # 「恢复灵初兰德斯 50% 基础生命值上限的生命值」：按指定本体的**存活**单位定位接收者与治疗基数
-            # （与毁灭伤害的 by_race 同一 _unit_of_race 口径；找不到存活单位时整条跳过，不猜、不复活）。
+            # 「恢复灵初X 50% 基础生命值上限的生命值」：按指定本体的单位定位接收者与治疗基数；
+            # revive=True 时允许选中已阵亡的指定本体并将其复活（2026-11-27 真机 v27-r2-a1/a2 实证：[光影轮回之门]
+            # 敌阵修诺阵亡「否则」支先复活阵亡敌修诺至 50% 基础生命上限，再结算 100% 毁灭伤害）。
             healee = _unit_of_race(engine, effect["by_race"], ctx["team"],
+                                   allow_dead=bool(effect.get("revive")),
                                    enemy_only=bool(effect.get("enemy_only")))
             if healee is None:
-                engine.unsupported("找不到本体 %s 的存活单位，无法结算回血"
-                                   % "、".join(str(r) for r in effect["by_race"]), source)
+                engine.unsupported("找不到本体 %s 的%s单位，无法结算回血"
+                                   % ("、".join(str(r) for r in effect["by_race"]),
+                                      "可用" if effect.get("revive") else "存活"), source)
                 return
             targets = [healee.uid]
         for uid in targets:

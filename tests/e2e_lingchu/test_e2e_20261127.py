@@ -535,8 +535,11 @@ def test_gate_mirror_match_dead_enemy_7700_never_uses_own_7700(
     helpers.act(run, "1:901", "normal", target="0:900")
     values = [event["value"] for event in run.damages(target="1:901")
               if event.get("damage_type") == "毁灭"]
-    # 阵亡敌阵 7700（50 万双攻 + 全伤提升·3000×100 = 80 万），绝不能按己阵 7700 的 200 万×300% 结算
+    # 阵亡敌阵 7700（50 万双攻 + 全伤提升·3000×100 = 80 万），绝不能按己阵 7700 的 200 万×300% 结算；
+    # 且实机 v27-r2-a1/a2 5/5 次证实：敌阵 7700 阵亡支先令阵亡敌阵 7700 复活并恢复 50% 基础生命上限，不奶己阵 7700
     assert values == [800_000], values
+    assert run.alive("0:7700"), "阵亡敌阵 7700 应由[光影轮回之门]否则支复活至 50% 基础生命上限"
+    assert run.hp("0:7700") == int(0.5 * BASE_HP), run.hp("0:7700")
     assert run.unit("1:7700").hp == 1_000_000, "己阵 7700 绝不能被敌方[光影轮回之门]回血"
     assert not run.has_status("1:901", "光影轮回之门")
 
@@ -561,9 +564,12 @@ def test_gate_single_300_hit_does_not_double_kill_through_revive(
     assert run.alive("1:900"), "单段 300% 毁灭只应触发 1 次[死亡复生]，不应拆成 200%+100% 二连击打死"
 
 
-def test_7712_dead_psychic_with_bound_psychic_skill_revives_20_plus_50_no_phantom_shield(
+def test_7712_dead_psychic_real_server_order_legend_revives_then_shield(
         make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races, lingchu_races):
-    """7712 绑定通灵技 807712 后阵亡通灵：先由通灵技本体复活至 20% 生命（无 30% 灵盾），再由天命回血 50% 至 70%。"""
+    """实机 v27-r2-b-7712-dead-psychic #017 回归锁：
+    ① 天命每大回合 3 次未耗尽时，阵亡 7712 触发通灵先由天命复活自己至 50%（changeset=2），
+       再由 807712 通灵技按存活态发放 30% 灵盾（changeset=4）并跳过 20% 复活支；
+    ② 天命 3 次耗尽后阵亡 7712 触发通灵，天命不触发，807712 按阵亡态走 20% 复活支（0 灵盾）。"""
     unit, texts = _spirit(make_unit, entry_ids, handler_races, lingchu_races, R7712, 4, "0:7712")
     _bind_psychic(unit, texts, 807712)
     orth = _spirit(make_unit, entry_ids, handler_races, lingchu_races, 7150, 1, "0:9001")[0]
@@ -574,11 +580,44 @@ def test_7712_dead_psychic_with_bound_psychic_skill_revives_20_plus_50_no_phanto
     run.engine.add_status("0:9001", Status("变身", "E2E"), "E2E")
     helpers.kill(run, "0:7712", "1:900")
     assert not run.alive("0:7712")
+    # 第 1 次通灵（天命额度内）：天命先复活至 50%，随后 807712 见已存活发放 30% 灵盾
     run.engine.trigger_psychic(0, "0:7712", "E2E")
     assert run.alive("0:7712")
-    assert run.shield("0:7712") == 0, "阵亡通灵不应白得存活分支的 30% 灵盾"
-    assert run.hp("0:7712") == int(0.7 * BASE_HP), run.hp("0:7712")
+    assert run.hp("0:7712") == int(0.5 * BASE_HP), run.hp("0:7712")
+    assert run.shield("0:7712") == int(0.3 * BASE_HP), run.shield("0:7712")
     assert run.has_status("0:9001", "待发连携"), run.status_names("0:9001")
+    # 用完本大回合剩余 2 次天命额度
+    run.engine.trigger_psychic(0, "0:7712", "E2E")
+    run.engine.trigger_psychic(0, "0:7712", "E2E")
+    # 第 4 次通灵（天命 3 次已耗尽）且 7712 阵亡：仅走 807712 阵亡 20% 复活支、0 灵盾
+    helpers.kill(run, "0:7712", "1:900")
+    assert not run.alive("0:7712") and run.shield("0:7712") == 0
+    run.engine.trigger_psychic(0, "0:7712", "E2E")
+    assert run.alive("0:7712")
+    assert run.hp("0:7712") == int(0.2 * BASE_HP), run.hp("0:7712")
+    assert run.shield("0:7712") == 0, run.shield("0:7712")
+
+
+def test_307690_healed_target_row_gets_gem_sword(
+        make_unit, make_dummy, make_battle, open_battle):
+    """实机 3 场回归锁（v27-d2-2 / v27-r2-d-1 / v27-r2-d-2）：
+    307690「己阵精灵恢复生命值后，令自身同横排精灵中双攻最大值最高1位获得[果宝七星剑]」的
+    「自身同横排」属于被治疗精灵（target），而非授予者 7690（owner）。"""
+    p0 = make_unit(7690, slot=0, uid="0:7690", hp=BASE_HP, element="25")   # x=0 授予者
+    p3 = make_unit(7700, slot=3, uid="0:7700", hp=BASE_HP, element="27")   # x=0 同排高攻
+    p1 = make_unit(6847, slot=1, uid="0:6847", hp=BASE_HP, element="23")   # x=1 被治疗者
+    p2 = make_unit(7688, slot=2, uid="0:7688", hp=BASE_HP, element="28")   # x=2 凑 4 属
+    p0["plugins"].append("英雄技:307690")
+    p3["panel"]["超物攻"] = 5 * 10 ** 6
+    p1["panel"]["超物攻"] = 2 * 10 ** 6
+    enemy = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)
+    run = open_battle(make_battle([p0, p3, p1, p2, enemy]))
+    run.require()
+    helpers.start_round(run, 1)
+    run.unit("0:6847").hp = BASE_HP // 2
+    run.engine.heal("0:6847", 1000, "E2E")
+    assert run.has_status("0:6847", "果宝七星剑"), run.status_names("0:6847")
+    assert not run.has_status("0:7700", "果宝七星剑"), "不应错发到授予者 7690 所在的 x=0 横排"
 
 
 def test_7712_real_server_psychic_loop_gains_4_plus_5_on_immediate_turn(

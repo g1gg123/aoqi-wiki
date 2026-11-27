@@ -4115,12 +4115,11 @@ class Engine(object):
                         with self._giver_scope(api.owner_uid):
                             fn(api, ctx)
 
-            # 「通灵」时机必须先执行通灵管理器本体（psychic_runtime.on_psychic：阵亡复活 20% / 存活加 30% 灵盾 /
-            # 切通灵形态 / 排立即出手），再执行各单位天命/词条的「通灵时」响应插件。
-            # 否则阵亡的 7712/7704 触发通灵时，天命插件会先于 on_psychic 把自己复活，导致 on_psychic 误判为存活
-            # 而额外送出 30% 灵盾并跳过原本的 20% 复活分支。其余时机维持先插件、后处理器。
-            if timing == "通灵":
-                _fire_handlers()
+            # 全时机统一先插件、后处理器（含「通灵」时机）：
+            # 2026-11-27 真机 v27-r2-b-7712-dead-psychic.json #010/#017/#024/#028 实证：
+            # 阵亡 7712 触发通灵（#017）时，先由天命插件（changeset=2）将生命最低（0）的自己复活至 50%（+1,731,993），
+            # 再由通灵技本体 on_psychic（changeset=4）按存活态发放 30% 灵盾（+1,039,195）并跳过 20% 复活支；
+            # 当本大回合天命 3 次上限耗尽后阵亡通灵时，插件不触发，on_psychic 按阵亡态走 20% 复活支（0 灵盾）。
             same_event_groups = set()
             for bi, (plugin, team, owner_uid, params) in enumerate(self.bindings):
                 if owner_only is not None and owner_uid != owner_only:
@@ -4208,8 +4207,7 @@ class Engine(object):
                             if same_event_group is not None:
                                 same_event_groups.add(same_event_group)
             self._sync_morphs()
-            if timing != "通灵":
-                _fire_handlers()
+            _fire_handlers()
         finally:
             self.depth -= 1
 

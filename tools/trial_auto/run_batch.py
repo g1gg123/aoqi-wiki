@@ -214,6 +214,9 @@ def _build_parser():
                              "默认 %(default)s 秒）")
     parser.add_argument("--skip-battle", action="store_true",
                         help="进入战斗后点右下角「跳过」（可选，需先在 ui_trial.BATTLE_SKIP 校准坐标）")
+    parser.add_argument("--skip-bonus", action="store_true",
+                        help="跳过特殊加成面板读写与自动清零（保留游戏里手动勾选的如「竞技专精」等加成；"
+                             "批次实验不能同时声明 bonus）")
     parser.add_argument("--debug-skip-import", action="append", default=None,
                         choices=("left", "right"), metavar="{left,right}",
                         help="调试：跳过指定一侧的导入，让阵容与代码故意错配（可重复；"
@@ -1100,7 +1103,7 @@ IMPORT_REJECTED = "rejected"  # 单次导入：游戏判代码有误
 
 def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=None,
                 experiments=None, cultivation_strict=None, cache_dir=None,
-                foreground=False):
+                foreground=False, skip_bonus=False):
     """组装真实依赖；返回 `(runner.Deps, cleanup)`，`cleanup` 用于中止/异常收尾停抓包。
 
     `skip_import_sides` 是 `--debug-skip-import` 的侧列表：命中的那一侧用
@@ -1248,10 +1251,13 @@ def _build_deps(hwnd, target, out_dir, strategy, log, src, skip_import_sides=Non
                 log("收尾停抓包失败：%s" % exc)
             state["etl"] = None
 
-    bonus_ui = BonusUi(hwnd, clicker, _pause, log, trial_bonus.load_templates())
+    if skip_bonus:
+        apply_bonus = None
+    else:
+        bonus_ui = BonusUi(hwnd, clicker, _pause, log, trial_bonus.load_templates())
 
-    def apply_bonus(side, names):
-        return trial_bonus.apply_bonus(bonus_ui, side, names, log=log)
+        def apply_bonus(side, names):
+            return trial_bonus.apply_bonus(bonus_ui, side, names, log=log)
 
     cultivation_ui = CultivationUi(hwnd, clicker, _pause, log)
 
@@ -1336,6 +1342,17 @@ def main(argv=None):
         _print_line("给了 --skip-battle，但 ui_trial.BATTLE_SKIP 还是占位坐标："
                     "请先在 tools/trial_auto/ui_trial.py 里填战斗中右下角「跳过」的坐标，再重跑。")
         return 2
+    if args.skip_bonus:
+        conflict = [
+            exp.get("name") or "?"
+            for exp in (batch.get("experiments") or [])
+            if isinstance(exp, dict)
+            and any((exp.get("bonus") or {}).get(side) for side in ("left", "right"))
+        ]
+        if conflict:
+            _print_line("给了 --skip-bonus，但实验声明了 bonus 字段（%s）：两者冲突，请二选一。"
+                        % "、".join(conflict))
+            return 2
     strict = resolve_cultivation_strict(batch, args.cultivation_strict)
     batch["cultivation_strict"] = strict
     if args.dry_run or args.dry_run_resources:
@@ -1445,7 +1462,8 @@ def main(argv=None):
                                experiments=batch.get("experiments"),
                                cultivation_strict=strict,
                                cache_dir=cache_dir,
-                               foreground=args.foreground)
+                               foreground=args.foreground,
+                               skip_bonus=args.skip_bonus)
     outcome = {"results": [], "stopped": False, "stop_reason": None, "unrun": []}
     interrupted = False
     system.keep_awake()

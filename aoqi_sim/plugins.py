@@ -3264,13 +3264,16 @@ def select(selector, filt, ctx, units, allow_dead=()):
                 -(_power_value(u) if _power_value(u) is not None else 0), u.slot, u.uid))
         picked = ordered[:2]
     elif selector == "自身同横排双攻最大值最高1位":
-        # 「令自身同横排精灵中双攻最大值最高1位获得[果宝七星剑]」（英雄技 307690）：含持有者自己
-        owner = ctx.get("owner")
+        # 「己阵精灵恢复生命值后，令自身同横排精灵中双攻最大值最高1位获得[果宝七星剑]」（英雄技 307690）：
+        # 2026-11-27 真机 3 场铁证（v27-d2-2 #015→#017、v27-r2-d-1 #028→#031、v27-r2-d-2 #026→#028）：
+        # 「自身」指本次「回血后」的被治疗精灵（ctx["target"]），不是英雄技授予者 7690（ctx["owner"]）；
+        # 无 target 时退回 owner。含被治疗者自己。
+        anchor = ctx.get("target") or ctx.get("owner")
         def _pair_attack(unit):
             return max(unit.stat("超物攻") or 0, unit.stat("超魔攻") or 0)
-        picked = [] if owner is None else sorted(
-            (u for u in units.values() if u.team == owner.team and u.alive
-             and u.slot % 3 == owner.slot % 3),
+        picked = [] if anchor is None else sorted(
+            (u for u in units.values() if u.team == anchor.team and u.alive
+             and u.slot % 3 == anchor.slot % 3),
             key=lambda u: (-_pair_attack(u), u.slot, u.uid))[:1]
     elif selector == "目标身后1位精灵":
         # 「令目标身后1位精灵受到[溅射伤害·50%]」（[果宝七星剑]）：同一横排、纵深 + 1 的那一格

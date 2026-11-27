@@ -515,7 +515,7 @@ def test_entry_gem_sword_splits_low_and_high_multiplier_branches():
     path = os.path.join(ENTRY_DIR, "果宝七星剑.json")
     with open(path, encoding="utf-8-sig") as stream:
         plugin = load_plugin(json.load(stream), path)
-    assert plugin["status"] == "待验证" and plugin["activate_on_gain"] is True
+    assert plugin["status"] == "实战验证" and plugin["activate_on_gain"] is True
     low, high = plugin["triggers"]
     # 分支 1（< 800%）：攻击前获得[战意激增·200%]，本次攻击当击生效
     assert low["when"] == "攻击前" and low["target"] == "自身"

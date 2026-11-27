@@ -83,9 +83,9 @@ def test_plugin_directories_validate(plugin_dirs):
 
 
 EXPECTED_STATUS = {
-    "plugins/entries/倒悬之诗.json": "待验证",
-    "plugins/entries/果宝七星剑.json": "待验证",
-    "plugins/entries/光影轮回之门.json": "待验证",
+    "plugins/entries/倒悬之诗.json": "实战验证",
+    "plugins/entries/果宝七星剑.json": "实战验证",
+    "plugins/entries/光影轮回之门.json": "实战验证",
     "plugins/spirits/SSS/7700-修诺.json": "实战验证",
     "plugins/spirits/SS/7712-兰德斯.json": "实战验证",
     "plugins/spirits/S/7704-兰德斯.json": "实战验证",
