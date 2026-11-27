@@ -176,7 +176,12 @@ def test_vertical_seed_distribution_and_both_hit_rewards():
     engine.execute(actor, "ultimate", {"id": 201, "count": 1, "multiplier": 0.1},
                    targets=["1:2"], judgments=[{"critical": False, "block": False, "dodge": False}])
     assert engine.statuses.has("0:1", "气势补给")
-    assert engine.units["0:1"].shield == 500000
+    # [灵盾之种] 的「受到攻击后令攻击者获得50万点灵盾值」**真机零命中**（R2-A3 2026-11-27：
+    # 803 份战报 / 113,777 条记录无一次 50 万灵盾获得、显示串 40152 也未出现），按原文数值结算
+    # 会给战报白送灵盾，所以 `结算灵盾之种` 只消耗状态、不落数值（见 aoqi_sim/effects.py）。
+    assert engine.units["0:1"].shield == 0
+    assert any(e.get("type") == "不支持" and "灵盾之种" in e.get("message", "")
+               for e in engine.log)
     assert engine.statuses.get("1:2", "气势之种").charges == 1
     assert engine.statuses.get("1:2", "灵盾之种").charges == 1
     assert engine.statuses.get("1:3", "气势之种").charges == 1

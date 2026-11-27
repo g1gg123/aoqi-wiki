@@ -1220,9 +1220,20 @@ def apply_effect(engine, effect, targets, ctx, source):
                                                 params={"value": 50}), source)
             engine.consume_status(owner.uid, "气势之种", source)
     elif name == "结算灵盾之种":
+        # [灵盾之种] 原句「灵初负面，受到攻击后，令攻击者获得50万点灵盾值」（官方 EntryConfigXML）。
+        # **真机零命中**（R2-A3 2026-11-27 取证）：803 份战报 / 113,777 条记录里没有任何一次
+        # 50 万灵盾获得，连它的显示串 40152 都只在「4015 2」这类无关数字里出现过，即 206532 的
+        # 「合计获得3次[气势之种]与[灵盾之种]」整条投放都没有兑现（语料里 206532 共 439 次释放、
+        # 目标侧 0 条 40148/40152、0 条 50 万盾）。硬编码 500000 是**照原文推的数值**、不是观测值，
+        # 每发一次都会给战报侧白送一笔不存在的灵盾（l3tg-e1-1/e1-2 各 7 条、l3tg-e2 14 条假失败）。
+        # 保持积木注册（原文仍要能翻译），但不落数值、只把状态按受击消耗掉并记一条诊断——
+        # 等真机观测到 50 万之后再按观测口径打开（见 docs/research 的 R2-A3 报告）。
         owner, actor = ctx.get("owner"), ctx.get("actor")
         if owner is not None and actor is not None and engine.statuses.has(owner.uid, "灵盾之种"):
-            engine.add_shield(actor.uid, 500000, source)
+            engine.unsupported(
+                "[灵盾之种]「受到攻击后，令攻击者获得50万点灵盾值」真机零命中（803 份战报无一次 50 万"
+                "灵盾获得、显示串 40152 也未出现），按原文数值结算会给战报白送灵盾，本次不落数值",
+                source)
             engine.consume_status(owner.uid, "灵盾之种", source)
     elif name == "触发天权圣令":
         owner = ctx.get("owner")
