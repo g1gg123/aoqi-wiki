@@ -229,18 +229,30 @@ def test_tianwang_paomagic_stacks_duration():
     assert sacrifice[1]["effect"] == "加灵盾" and sacrifice[1]["value_from_sacrifice"] == 3
 
 
-def test_xiunuo_column_switch_and_gate_chance():
+def test_xiunuo_column_switch_and_gate_limit():
+    """20261127 新版：第 1 纵列拿[无视格挡]+[全伤提升·5000]，其余纵列拿[广域打击·1]；天命改无条件 3 次。
+
+    旧版是 [0, 3, 6]（错位坐标）与「30% 概率、击杀强化至 100%、每大回合成功 2 次」，均已作废；
+    这里把两处纵列坐标、追加的[全伤提升·5000]与无概率的天命上限一起锁住。
+    """
     plugin = _spirit("精灵:7700:双曜神临")
     first = plugin["triggers"][0]
-    assert first["if"]["owner.slot_in"] == [0, 3, 6]
+    assert first["if"]["owner.slot_in"] == [0, 1, 2]
     assert first["do"][0]["name"] == "无视格挡"
+    assert first["do"][0]["duration"] == {"unit": "出手", "left": 1}
+    full = first["do"][1]
+    assert full["name"] == "全伤提升" and full["params"] == {"value": 5000}
+    assert full["duration"] == {"unit": "大回合", "left": 1}
     second = plugin["triggers"][1]
-    assert second["if"]["owner.slot_not_in"] == [0, 3, 6]
+    assert second["if"]["owner.slot_not_in"] == [0, 1, 2]
     assert second["do"][0]["name"] == "广域打击"
     gate = plugin["triggers"][2]
-    assert gate["limit"] == {"per_round": 2, "success": True}
-    roll = gate["do"][0]
-    assert roll["chance"] == 0.3 and roll["chance_if"]["chance"] == 1.0
+    assert gate["limit"] == {"per_round": 3}
+    assert gate["do"][0]["effect"] == "加状态"
+    assert gate["do"][0]["name"] == "光影轮回之门"
+    # 旧版的「30% 概率 / 击杀强化至 100% / 成功 2 次」写法彻底移除
+    assert all(effect["effect"] != "概率执行"
+               for trigger in plugin["triggers"] for effect in trigger["do"])
 
 
 

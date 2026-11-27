@@ -18,6 +18,16 @@ class PluginError(ValueError):
     pass
 
 
+def _is_immediate_turn(engine):
+    """当前这个「完整回合」是不是引擎的**立即额外回合**（通灵立刻出手 / 涤世诏令 / 抢占先机）。
+
+    与 `psychic_runtime._is_immediate_turn` 同一判定（`TurnQueue.extra` 只在从 immediate 队列取回合时置真）：
+    「每 N 个己阵完整回合」类计数不把立即回合算进去。这里单独写一份，避免 effects → psychic_runtime 的循环依赖。
+    """
+    queue = getattr(engine, "queue", None)
+    return bool(getattr(queue, "extra", False))
+
+
 # 面板属性能写的组：四项超属性之外，特殊属性（暴击率等）也按定值加到面板（积木「属性加成」）。
 # 特殊属性只有定值加法：面板里的特殊属性是绝对值，比例写法（rate）在判定里读不到。
 STAT_GROUPS = {"超物攻": ("超物攻",), "超魔攻": ("超魔攻",), "超物防": ("超物防",), "超魔防": ("超魔防",),
@@ -50,8 +60,8 @@ IMPLEMENTED = {
               "value_from_hit?": "hit_multiplier_pct", "split_total?": "bool", "of?": "destroy_of",
               "min_rate_of_hit?": "number", "actor_race?": "race_list", "by_race?": "race_list",
               # allow_dead_source：opt-in，只给「来源阵亡也必须结算」的写法用（[光影轮回之门] 的 100% 支）。
-              # 毁灭伤害只需要来源的面板双攻，不需要它存活；默认仍只认存活来源，避免全局放宽。
-              "allow_dead_source?": "bool"},
+              # enemy_only：opt-in，只认**敌阵**（team != ctx["team"]）的指定本体，镜像战绝不回退到己方单位。
+              "allow_dead_source?": "bool", "enemy_only?": "bool"},
     "加状态": {"name": "str", "stacks?": "count", "max_stacks?": "count", "charges?": "count",
               "duration?": "duration", "tags?": "tags", "params?": "dict", "cost?": "cost",
               "upgrade?": "upgrade", "shared?": "count", "slot_boost?": "slot_boost",
@@ -92,7 +102,16 @@ IMPLEMENTED = {
     "加单位标签": {"tag": "str"},
     "增加强化之力上限": {"value": "count"},
     "回血": {"value?": "number", "base_hp_rate?": "number", "base_hp_rate_by_target_hp?": "hp_rate_map",
-             "base?": "str", "revive?": "bool"},
+             "base?": "str", "revive?": "bool",
+             # by_race：按指定本体（raceId）的**存活**单位定位治疗基准与接收者；
+             # enemy_only：只认对方阵营（「敌阵修诺」），镜像战不误奶己方同种族单位。
+             "by_race?": "race_list", "enemy_only?": "bool"},
+    # 「衰减状态参数」：按己阵完整回合数逐步削弱某个状态参数（[受伤降低·60%] 每 5 个己阵完整回合衰减 20%，
+    # 最低 20%）。计数存在该状态实例自己的 params 里，状态到期/被驱散即随状态消失，不需要额外插件。
+    # source：只衰减**指定来源**的状态实例（7720 天命只削弱自己挂的那份[受伤降低]，
+    # 不误伤别处给的同类词条）；不写时沿用旧口径（对同名全部实例生效）。
+    "衰减状态参数": {"name": "str", "param_key?": "str", "step": "number", "min": "number",
+                "every_turns?": "count", "source?": "str"},
     "额外出手": {"kind": "extra_kind", "times?": "count"},
     "额外回合": {"when": "turn_when"},
     "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool",
@@ -207,17 +226,18 @@ def _is_ref(v):
     return isinstance(v, str) and v.startswith("$")
 
 
-def _unit_of_race(engine, race_ids, team, allow_dead=False):
-    """按本体 raceId 找伤害来源：优先对方阵营（「敌阵灵初X」），其次任意阵营的存活单位。
+def _unit_of_race(engine, race_ids, team, allow_dead=False, enemy_only=False):
+    """按本体 raceId 找伤害/治疗来源：优先对方阵营（「敌阵灵初X」），其次任意阵营的存活单位。
 
     allow_dead=True 是 **opt-in**（只有积木写了 allow_dead_source 才传）：没有存活候选时允许退到
-    已阵亡的同一本体单位。毁灭伤害只需要来源的面板双攻，不需要它存活——[光影轮回之门] 的 100% 支
-    要在修诺阵亡时仍按它的双攻结算（官方原文：「否则修诺令自身受到修诺 100% 双攻最大值的毁灭伤害」）。
+    已阵亡的同一本体单位。
+    enemy_only=True 是 **opt-in**：只从对方阵营（unit.team != team）里找，镜像战中敌阵该本体阵亡时
+    绝不错误回退到己方存活的同种族单位（[光影轮回之门] 镜像战修复）。
     """
     from .plugins import _race_ids
     wanted = set(race_ids)
     ordered = [unit for unit in sorted(engine.units.values(), key=lambda u: (u.slot, u.uid))
-               if _race_ids(unit) & wanted]
+               if (_race_ids(unit) & wanted) and (not enemy_only or unit.team != team)]
     candidates = [unit for unit in ordered if unit.alive]
     if not candidates and allow_dead:
         candidates = ordered
@@ -369,6 +389,18 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：%s 的 source 未知选择器 %r" % (where, name, d["source"]))
     if name == "回血" and sum(key in d for key in ("value", "base_hp_rate", "base_hp_rate_by_target_hp")) != 1:
         raise PluginError("%s：回血必须且只能填写 value、base_hp_rate 或 base_hp_rate_by_target_hp" % where)
+    if name == "回血" and "by_race" in d and "base_hp_rate" not in d:
+        # by_race 结算的是「healee 自身基础生命值上限 × 比例」，必须同时给出比例；
+        # 定值（value）与按目标生命比例分档（base_hp_rate_by_target_hp）不走这条通道。
+        raise PluginError("%s：回血的 by_race 需要与 base_hp_rate 同写" % where)
+    if name == "衰减状态参数":
+        every = d.get("every_turns", 1)
+        if d["step"] <= 0:
+            raise PluginError("%s：衰减状态参数的 step 应为正数" % where)
+        if d["min"] < 0:
+            raise PluginError("%s：衰减状态参数的 min 不能为负" % where)
+        if not (isinstance(every, int) and not isinstance(every, bool) and every >= 1):
+            raise PluginError("%s：衰减状态参数的 every_turns 应为正整数" % where)
     if name == "加灵盾" and sum(key in d for key in ("value", "base_hp_rate", "value_from_hit",
                                                      "target_block_power",
                                                      "value_from_sacrifice")) != 1:
@@ -1519,7 +1551,8 @@ def apply_effect(engine, effect, targets, ctx, source):
             # 「受到敌阵灵初噩礼丝120%双攻最大值的毁灭伤害」：伤害来源按指定本体的存活单位确定
             # （写 allow_dead_source 才允许退到已阵亡的同一本体单位，见 _unit_of_race）
             actor = _unit_of_race(engine, race_ids, ctx["team"],
-                                  allow_dead=bool(effect.get("allow_dead_source")))
+                                  allow_dead=bool(effect.get("allow_dead_source")),
+                                  enemy_only=bool(effect.get("enemy_only")))
             if actor is None:
                 engine.unsupported("找不到本体 %s 的存活单位，无法结算毁灭伤害"
                                    % "、".join(str(r) for r in race_ids), source)
@@ -1675,12 +1708,18 @@ def apply_effect(engine, effect, targets, ctx, source):
     elif name == "移除状态":
         for uid in targets:
             if effect.get("from_owner"):
-                # 「令这4位精灵失去[伤害提升·40%]」：只移除效果来源（owner）发放的那几份
+                # 「令这4位精灵失去[伤害提升·40%]」：只移除效果来源（owner）发放的那几份。
+                # Phase 3 batch1 补充：发放时没写 record_source（没有 params.source_uid）的状态，
+                # 追加「status.source 与本次触发来源一致、且接收者就是持有者自己」这一条退路——
+                # 7712/7704 的「出手开始，清除自身施加的[变身]」既不会误伤队友（uid 必须是 owner 自己），
+                # 也不会误伤别的插件/敌方施加的同名状态（source 必须逐字相同）。
                 owner = ctx.get("owner")
                 if owner is None:
                     continue
                 for status in [s for s in engine.statuses.get_all(uid, effect["name"])
-                               if s.params.get("source_uid") == owner.uid]:
+                               if s.params.get("source_uid") == owner.uid
+                               or (s.params.get("source_uid") is None
+                                   and s.source == source and uid == owner.uid)]:
                     engine.remove_status_instance(uid, status, source)
                 continue
             if effect.get("prefix"):
@@ -1739,7 +1778,53 @@ def apply_effect(engine, effect, targets, ctx, source):
             if unit.shield > 0:
                 amount = unit.shield
                 engine.lose_shield(uid, amount, source)
+    elif name == "衰减状态参数":
+        # 「每5个己阵完整回合结束后，数值衰减20%，最低衰减至20%」（7720 天命）。
+        # 计数存在**每个状态实例自己的 params** 里（_decay_turns），状态到期/被驱散即随状态消失。
+        # 通灵立即回合（额外完整回合）不算「己阵完整回合」：与 psychic_runtime._is_immediate_turn 同一判定。
+        if _is_immediate_turn(engine):
+            return
+        key = effect.get("param_key") or "value"
+        every = effect.get("every_turns", 1)
+        floor = effect["min"]
+        # 只衰减指定来源的实例（可选）：7720 天命只削弱自己挂的那份[受伤降低·60%]，
+        # 别处给的[受伤降低·30%]/[受伤降低·10%] 不该被它一起削（Phase 4 P1-2）。
+        only_source = effect.get("source")
+        for uid in targets:
+            for status in engine.statuses.get_all(uid, effect["name"]):
+                if only_source is not None and status.source != only_source:
+                    continue
+                params = status.params if isinstance(status.params, dict) else {}
+                if not isinstance(status.params, dict):
+                    status.params = params = {}
+                turns = int(params.get("_decay_turns", 0)) + 1
+                params["_decay_turns"] = turns
+                if turns % every:
+                    continue
+                current = params.get(key, 0.0) or 0.0
+                # 已经到（或低于）下限就不再往「max(floor, …)」里抬：否则外部给的更低数值
+                # 会被这里**反向抬高**到 min（Phase 4 P1-2）
+                if float(current) <= floor:
+                    continue
+                value = max(floor, round(float(current) - effect["step"], 10))
+                if value == current:
+                    continue
+                params[key] = value
+                engine._emit({"type": "效果", "effect": "衰减状态参数", "unit": uid,
+                              "name": effect["name"], "key": key, "from": current, "to": value,
+                              "turns": turns, "source": source})
     elif name in ("加灵盾", "回血"):
+        healee = None
+        if name == "回血" and effect.get("by_race"):
+            # 「恢复灵初兰德斯 50% 基础生命值上限的生命值」：按指定本体的**存活**单位定位接收者与治疗基数
+            # （与毁灭伤害的 by_race 同一 _unit_of_race 口径；找不到存活单位时整条跳过，不猜、不复活）。
+            healee = _unit_of_race(engine, effect["by_race"], ctx["team"],
+                                   enemy_only=bool(effect.get("enemy_only")))
+            if healee is None:
+                engine.unsupported("找不到本体 %s 的存活单位，无法结算回血"
+                                   % "、".join(str(r) for r in effect["by_race"]), source)
+                return
+            targets = [healee.uid]
         for uid in targets:
             if "value" in effect:
                 amount = effect["value"]

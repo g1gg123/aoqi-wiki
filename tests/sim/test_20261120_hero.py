@@ -504,18 +504,37 @@ def test_entry_time_abyss_consumes_one_charge_and_drains():
         assert trigger["limit"] == {"per_action": 1, "group": "时渊降魂"}
 
 
-def test_entry_gem_sword_uses_splash_damage_entry_formula():
-    """[果宝七星剑] = 对身后 1 位发[溅射伤害·50%]；按官方[溅射伤害]词条用本次攻击伤害结算。"""
+def test_entry_gem_sword_splits_low_and_high_multiplier_branches():
+    """[果宝七星剑] 20261127 新版双分支：<800% 攻击前加战意，>=800% 攻击后溅射当前生命最高 1 位。
+
+    官方原文（20261127）：① 攻击前，若本次攻击伤害倍率小于 800%，则获得[战意激增·200%]；
+    ② 攻击后，若本次攻击伤害倍率大于等于 800%，则令敌阵生命值最高的 1 位精灵受到[溅射伤害·50%]。
+    两个分支都消耗 1 层[果宝七星剑]——减层必须在触发器外层 do（target 自身），放进
+    「对选择器执行.effects」就会把层数减到被溅射的敌方精灵身上。
+    """
     path = os.path.join(ENTRY_DIR, "果宝七星剑.json")
     with open(path, encoding="utf-8-sig") as stream:
         plugin = load_plugin(json.load(stream), path)
-    [trigger] = plugin["triggers"]
-    assert trigger["when"] == "攻击后" and trigger["target"] == "自身"
-    nested = only_effect(trigger, "对选择器执行")
-    assert nested["selector"] == "目标身后1位精灵"
+    assert plugin["status"] == "待验证" and plugin["activate_on_gain"] is True
+    low, high = plugin["triggers"]
+    # 分支 1（< 800%）：攻击前获得[战意激增·200%]，本次攻击当击生效
+    assert low["when"] == "攻击前" and low["target"] == "自身"
+    assert low["if"] == {"actor.is_owner": True, "owner.status": "果宝七星剑",
+                         "event.multiplier_lt": 8.0}
+    willpower = only_effect(low, "加状态")
+    assert willpower["name"] == "战意激增" and willpower["params"] == {"value": 2.0}
+    assert only_effect(low, "减层")["name"] == "果宝七星剑"
+    # 分支 2（>= 800%）：攻击后对敌阵**当前生命值最高**1 位结算[溅射伤害·50%]
+    assert high["when"] == "攻击后" and high["target"] == "自身"
+    assert high["if"] == {"actor.is_owner": True, "owner.status": "果宝七星剑",
+                          "event.multiplier_gte": 8.0}
+    nested = only_effect(high, "对选择器执行")
+    assert nested["selector"] == "敌阵生命值最高1位精灵"
     status = only_effect({"do": nested["effects"]}, "加状态")
     assert status["name"] == "溅射伤害" and status["params"] == {"rate": 0.5}
     damage = only_effect({"do": nested["effects"]}, "毁灭伤害")
     assert damage["value_of_hit"] is True
     assert damage["rate_of_hit"] == 0.5 and damage["min_rate_of_hit"] == 5000
-    assert only_effect(trigger, "减层")["name"] == "果宝七星剑"
+    assert only_effect(high, "减层")["name"] == "果宝七星剑"
+    # 减层绝不能落在敌方目标那一层
+    assert all(effect["effect"] != "减层" for effect in nested["effects"])

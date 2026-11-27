@@ -219,27 +219,33 @@ def test_p1_scope_spirits_fully_covered():
 
 
 def test_real_lingchu_coverage_numbers_when_available():
-    """有 output/lingchu.json 时锁真实覆盖率：190 只快照、未建模 0 只、处理器未审计 0 行、本批 6 只全干净。
+    """有 output/lingchu.json 时锁真实覆盖率：193 只快照全「已覆盖」、未建模子句与词条都是 0。
 
-    2026-11-20 重导出为 190 只后，M1（F1–F10）覆盖 183 只；只剩 M2 的 7 只处于「部分」：
-    6521（M2 分档子句）、7618、7666、7684、7686、7688、7692。
+    2026-11-27 重导出为 193 只（version=20261127188505350）：Batch 1 做完引擎原语、Batch 2
+    补齐 7700/7704/7712/7720 的词条与精灵插件后，193 只全部「已覆盖」。
     """
     path = ROOT / "output" / "lingchu.json"
     if not path.exists():
         pytest.skip("没有 output/lingchu.json（数据文件不入库）")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
+    assert data["version"] == "20261127188505350"
     report = lingchu_status(data, ENTRY_IDS, HANDLER_RACES, GROUP_OF)
-    assert report["count"] == 190
-    # 2026-11-23：本轮完成 F1–F21 后，190 只全部「已覆盖」（183 + 7 只部分建模的收尾）
-    assert report["states"] == {"已覆盖": 190, "部分": 0, "未建模": 0}
+    assert report["count"] == 193
+    # 2026-11-27：193 只全部「已覆盖」，没有「部分」也没有「未建模」
+    assert report["states"] == {"已覆盖": 193, "部分": 0, "未建模": 0}
     assert "handler_unaudited" not in report
-    # 2026-11-23：7 只「部分建模」全部收尾，不再有未建模子句
+    # 未建模子句为空：逐只复核（不只是计数）
     remaining = {item["race_id"]: item["clauses"] for item in report["spirits"] if item["clauses"]}
     assert remaining == {}, remaining
+    # 未建模词条为空
+    assert report["entries"] == []
     # M1 的 F1–F10 精灵必须全部「已覆盖」（含 7698/7700 的通用句式）
     covered_races = {item["race_id"] for item in report["spirits"] if item["state"] == "已覆盖"}
     for race in (6515, 6561, 6603, 6621, 6641, 6686, 6761, 6799, 6847, 7006, 7012,
                  7210, 7237, 7261, 7495, 7690, 7698, 7700):
+        assert race in covered_races, race
+    # Phase 3 batch2 的四只（20261127 新增）必须在「已覆盖」名单里
+    for race in (7700, 7704, 7712, 7720):
         assert race in covered_races, race
     for race in (6567, 6984, 7560, 7632, 7648, 7664):
         item = next(spirit for spirit in report["spirits"] if spirit["race_id"] == race)

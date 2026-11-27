@@ -159,8 +159,9 @@ def test_t3_f1_f5_6686_front_row_split_and_6641_soul_absorb(
     """6686 各横排首位 900% 均分 + 6641 完整出手后吸 3 点魂：同一队互不干扰。"""
     attacker = make_unit(R6686, slot=0, uid="0:6686", vigour=100, magic=True)
     absorber = make_unit(R6641, slot=1, uid="0:6641")
+    # 「攻击各横排最靠前的敌人」：横排 = 同 slot % 3，所以三个横排要取不同 x 的格子
     enemies = [make_dummy(team=1, slot=slot, uid="1:%d" % (900 + slot), hp=5 * 10 ** 7)
-               for slot in (0, 3, 6)]
+               for slot in (0, 1, 2)]
     battle = make_battle([attacker, absorber] + enemies)
     helpers.set_soul(battle, 1, 9, cap=14)
     run = open_battle(battle)
@@ -535,7 +536,8 @@ def test_t3_f8_f15_6561_and_7692_heal_revive_and_lianxie(
         src, make_unit, make_dummy, make_battle, open_battle):
     """7692 给同横排神幻 6561 [连携]：6561 多打一次，超杀复活仍归自己的契约。"""
     nuoya = make_unit(R7692, slot=0, uid="0:7692", vigour=100)
-    owner, partner = _contract_party(src, make_unit, R6561, "0:6561", 1, 4)
+    # 7692 在 slot 0（横排 x=0）⇒ 6561 也要落在 x=0 的格子上才吃得到[连携]
+    owner, partner = _contract_party(src, make_unit, R6561, "0:6561", 3, 6)
     enemy = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)
     run = open_battle(make_battle([nuoya, owner, partner, enemy]))
     run.require()
@@ -588,17 +590,21 @@ def test_t3_f9_f13_7690_column_heal_and_7684_pvp_taunt(
 # ---------------------------------------------------------------- 13) F9 × F21
 
 
-def test_t3_f9_f21_7690_ult_heal_triggers_307690_hero_splash_sword(
+def test_t3_f9_f21_7690_ult_heal_triggers_307690_hero_two_branches(
         src, make_unit, make_dummy, make_battle, open_battle):
-    """7690 超杀治疗同纵列 → 307690 给同横排双攻最高者[果宝七星剑] → 攻击后身后 1 位[溅射伤害·50%]。"""
+    """7690 超杀治疗 → 307690 给同横排双攻最高者[果宝七星剑] → 持剑者按倍率走两条分支。
+
+    20261127 新版（官方词条）：① 本次攻击倍率 <800% ⇒ 攻击前获得[战意激增·200%]（当击生效、
+    不溅射）；② >=800% ⇒ 攻击后对敌阵**当前生命值最高**1 位结算[溅射伤害·50%]。
+    旧版「攻击后固定打目标身后 1 位（slot+3）」已作废，所以这里不再按身后摆木桩；两条分支各
+    消耗 1 层[果宝七星剑]，因此中间要再治疗一次补第 2 层。
+    """
     granter = _hero_granter(src, HERO_SWORD, exclude=(R7690,))
     assert granter is not None, "官方图鉴没有 307690 的授予者"
     units = [make_unit(R7690, slot=0, uid="0:7690", vigour=100, crit=0.5)]
     for index, element in enumerate(("25", "23", "27")):
         units.append(_filler(make_unit, 1 + index, "0:72%02d" % index, element=element))
     units.append(make_unit(granter, slot=4, uid="0:%d" % granter, magic=True))
-    # 官方词条[溅射伤害·50%]的「目标身后 1 位」= 同横排（slot % 3）纵深 +1 = slot + 3（aoqi_sim/plugins.py）
-    # ⇒ 第二只木桩必须落在 slot 3，否则 1:900 身后为空、没有受害者，[溅射伤害] 永不出现
     enemies = [make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8),
                make_dummy(team=1, slot=3, uid="1:901", hp=5 * 10 ** 8)]
     battle = make_battle(units + enemies)
@@ -613,14 +619,36 @@ def test_t3_f9_f21_7690_ult_heal_triggers_307690_hero_splash_sword(
     helpers.act(run, "0:7690", "ultimate")        # 治疗同纵列 → 触发英雄技
     holders = [uid for uid in _team_uids(run, 0) if run.has_status(uid, "果宝七星剑")]
     assert holders, "没有[果宝七星剑]"
-
-    # 持剑者出手后，目标身后 1 位获得[溅射伤害·50%]
     sword = holders[0]
-    if run.unit(sword) is not None and run.unit(sword).alive:
-        helpers.act(run, sword, "normal")
-    splashed = [uid for uid in _team_uids(run, 1)
-                if any("溅射" in name for name in run.status_names(uid))]
-    assert splashed, [run.status_names(uid) for uid in _team_uids(run, 1)]
+
+    # 分支①：普攻 < 800% ⇒ 攻击前拿到[战意激增·200%]并**当击生效**（引擎记一条「战意激增当击生效」），
+    # 敌阵没有任何人吃到[溅射伤害]、[果宝七星剑]被消耗 1 层
+    helpers.act(run, sword, "normal", target="1:900")
+    boost = [event for event in run.events("效果")
+             if event.get("effect") == "战意激增当击生效" and event.get("unit") == sword]
+    assert boost and boost[0].get("value") == 2.0, run.events("效果")
+    splashed = [uid for uid in _team_uids(run, 1) if run.has_status(uid, "溅射伤害")]
+    assert splashed == [], [run.status_names(uid) for uid in _team_uids(run, 1)]
+    assert not run.has_status(sword, "果宝七星剑"), run.status_names(sword)
+
+    # 分支②：再治疗一次补第 2 层，并把持剑者超杀改成单段 800%（原超杀是 3 段合计 600%）
+    low.hp = low.max_hp // 5
+    run.engine.heal("0:7200", 1000, "E2E")
+    assert run.has_status(sword, "果宝七星剑"), run.status_names(sword)
+    run.engine.remove_status(sword, "战意激增", "E2E")      # 清掉分支①留下的战意，倍率才是干净的 800%
+    run.unit("1:900").hp = 10 ** 7               # 让 1:901 成为敌阵**当前生命值最高**
+    skill = run.unit(sword).spec["skills"]["ultimate"]
+    skill.pop("split_total", None)               # 合计倍率会把每段摊薄，这里要单段 800%
+    skill["count"] = 1
+    skill["multiplier"] = 8.0
+    helpers.act(run, sword, "ultimate", target="1:900")
+    assert run.has_status("1:901", "溅射伤害"), run.status_names("1:901")
+    assert not run.has_status("1:900", "溅射伤害"), run.status_names("1:900")
+    # 官方[溅射伤害·50%]：本次攻击伤害的 50%，且至少为倍率×0.5×10000（800% ⇒ 4,000,000）
+    main = [hit for hit in run.damages(actor=sword) if hit["target"] == "1:900"][-1]
+    splash = [hit for hit in run.damages(actor=sword) if hit["target"] == "1:901"][-1]
+    expected = max(int((main.get("value") or 0) * 0.5), 8 * 100 * 5000)
+    assert splash.get("value") == expected, (splash.get("value"), expected)
 
 
 # ---------------------------------------------------------------- 14) F10 × F17
@@ -628,7 +656,11 @@ def test_t3_f9_f21_7690_ult_heal_triggers_307690_hero_splash_sword(
 
 def test_t3_f10_f17_20261120_7257_and_7700_soul_and_gate(
         make_unit, make_dummy, make_battle, open_battle):
-    """20261120 的 7257（[断业标记] / [龙威断业]）与 7700（[光影轮回之门] 击杀强化到 100%）同场。"""
+    """20261120 的 7257（[断业标记] / [龙威断业]）与 7700（[光影轮回之门] 无条件标记）同场。
+
+    20261127：7700 天命第 3 条去掉「30% 概率 / 击杀强化至 100% / 每大回合 2 次」，改成无条件 3 次，
+    所以这里不再依赖「打穿只剩 1000 生命的木桩」来触发强化——标记只看「攻击后」这一次结算。
+    """
     xiuer = make_unit(R7257, slot=0, uid="0:7257", vigour=100)
     xiunuo = make_unit(R7700, slot=1, uid="0:7700", vigour=100)
     big = make_dummy(team=1, slot=0, uid="1:900", hp=10 ** 9)
@@ -647,7 +679,7 @@ def test_t3_f10_f17_20261120_7257_and_7700_soul_and_gate(
     assert any(name.startswith("龙威断业") for name in run.status_names("0:7257")), \
         run.status_names("0:7257")
 
-    # 7700 超杀两段攻击打穿只剩 1000 生命的 1:901 → [光影轮回之门] 强化到 100%
+    # 7700 超杀两段攻击：命中谁就给谁挂[光影轮回之门]（与是否击杀无关）
     helpers.act(run, "0:7700", "ultimate")
     marked = [uid for uid in ("1:900", "1:901") if run.has_status(uid, "光影轮回之门")]
     assert marked, [run.status_names(uid) for uid in ("1:900", "1:901")]
@@ -659,11 +691,12 @@ def test_t3_f10_f17_20261120_7257_and_7700_soul_and_gate(
 def test_t3_f10_f19_7210_20261120_and_507688_kala_element_row(
         src, make_unit, make_dummy, make_battle, open_battle):
     """507688 把 7210 变成神幻凑满同横排 3 位神幻 → 敌阵同排首位 -100 气势；7210 自身 2 次[幻奏迷心]。"""
+    # 「一横排神幻 ≥3」：横排 = 同 slot % 3 ⇒ 三只要落在 x=0 的 0/3/6
     units = [make_unit(R7688, slot=0, uid="0:7688", hp=10 ** 7)]           # 28
-    units.append(_filler(make_unit, 1, "0:7500", element="28"))            # 28
-    units.append(make_unit(R7210, slot=2, uid="0:7210", hp=10 ** 7))       # 由元素技变 28
+    units.append(_filler(make_unit, 3, "0:7500", element="28"))            # 28
+    units.append(make_unit(R7210, slot=6, uid="0:7210", hp=10 ** 7))       # 由元素技变 28
     drained = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8, vigour=100)
-    control = make_dummy(team=1, slot=3, uid="1:903", hp=5 * 10 ** 8, vigour=100)
+    control = make_dummy(team=1, slot=1, uid="1:903", hp=5 * 10 ** 8, vigour=100)
     battle = make_battle(units + [drained, control])
     errors = []
     helpers.attach_element_skill(src, battle, ELEMENT_KALA, target_uid="0:7210", errors=errors)
@@ -834,14 +867,16 @@ def test_t3_f13_f15_7684_ally_death_taunt_and_7692_star_wish_kill(
 def test_t3_f14_f19_7688_element_507688_and_507549_resist_threshold(
         src, make_unit, make_dummy, make_battle, open_battle):
     """同一队两个元素技：507688 的 165 点被 170 抵抗挡住，507549 的 176 点挡不住。"""
+    # 横排 = 同 slot % 3：神幻三只落在 x=0 的 0/3/6，神火两只落在 x=1 的 1/4；
+    # 两个元素技各处理**不同**横排（x=0 与 x=1），所以两只木桩要放在 0 与 1
     units = [make_unit(R7688, slot=0, uid="0:7688", hp=10 ** 7)]
     for index, element in enumerate(("28", "28")):
-        units.append(_filler(make_unit, 1 + index, "0:75%02d" % index, element=element))
+        units.append(_filler(make_unit, 3 + 3 * index, "0:75%02d" % index, element=element))
     for index, element in enumerate(("23", "23")):
-        units.append(_filler(make_unit, 3 + index, "0:76%02d" % index, element=element))
+        units.append(_filler(make_unit, 1 + 3 * index, "0:76%02d" % index, element=element))
     front_row_one = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8, vigour=100,
                                panel_extra={"抵抗之力": 170})
-    front_row_two = make_dummy(team=1, slot=3, uid="1:903", hp=5 * 10 ** 8, vigour=100,
+    front_row_two = make_dummy(team=1, slot=1, uid="1:903", hp=5 * 10 ** 8, vigour=100,
                                panel_extra={"抵抗之力": 170})
     battle = make_battle(units + [front_row_one, front_row_two])
     errors = []
@@ -855,10 +890,11 @@ def test_t3_f14_f19_7688_element_507688_and_507549_resist_threshold(
 
     spends = [(event.get("value"), event.get("paid")) for event in run.events("消耗")
               if event.get("what") == "抵抗之力"]
-    # 165 点：170 抵抗够付 → 降气势生效；176 点：付不起 → [受伤提升·80%] 生效
+    # 165 点：170 抵抗够付 ⇒ 目标付费令效果无效（气势不减）；176 点：付不起 ⇒ [受伤提升·80%] 生效
     assert (165, True) in spends, spends
     assert (176, False) in spends, spends
-    assert run.vigour("1:900") <= 0, run.vigour("1:900")
+    # 开战气势 = 底 50 + 木桩起始 100 = 150；165 那一条被抵消，所以 1:900 保持 150
+    assert run.vigour("1:900") == 150, run.vigour("1:900")
     assert run.has_status("1:903", "受伤提升"), run.status_names("1:903")
     assert not run.has_status("1:900", "受伤提升"), run.status_names("1:900")
 
@@ -870,7 +906,8 @@ def test_t3_f15_f19_7692_and_507692_element_revive_synergy(
         src, make_unit, make_dummy, make_battle, open_battle):
     """507692 把非神幻队友变神幻：它立刻拿到[元素活化]/[幻月绽星]，并进入 7692 的同横排[连携]名单。"""
     nuoya = make_unit(R7692, slot=0, uid="0:7692", vigour=100)
-    converted = _filler(make_unit, 1, "0:7500", element="21")     # 神草 → 由元素技变神幻
+    # 横排 = 同 slot % 3：7692 在 x=0 ⇒ 被变的队友要落在 x=0 才进[连携]名单
+    converted = _filler(make_unit, 3, "0:7500", element="21")     # 神草 → 由元素技变神幻
     enemy = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)
     battle = make_battle([nuoya, converted, enemy])
     errors = []

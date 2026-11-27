@@ -9,6 +9,7 @@ import json
 import pytest
 
 from aoqi_sim import carry_runtime, inputs
+from aoqi_sim.assemble import assemble_unit
 from aoqi_sim.engine import Engine
 from aoqi_sim.model import normalize_input
 from aoqi_sim.status import Status
@@ -1643,15 +1644,19 @@ def test_f21_t1_mirror_slot_lock_or_drain(
     assert run2.soul(1) == 4, run2.soul(1)
 
 
-def test_f21_t1_gem_sword_and_splash(
-        src, make_unit, make_dummy, make_battle, open_battle):
-    """307690：恢复生命 → 同横排双攻最高者[果宝七星剑]；攻击后身后 1 位吃[溅射伤害·50%]。"""
+def _gem_sword_battle(src, make_unit, make_dummy, make_battle, enemy_slots=(0, 3)):
+    """307690 的固定阵容：0:7688 同横排双攻最高 ⇒ 恢复生命后拿到[果宝七星剑]。"""
     battle, _errors = _hero_party(
         src, make_unit, make_dummy, make_battle, 307690, 7690,
         allies=((7688, 3, "0:7688", None), (7602, 1, "0:7602", None),
                 (7700, 2, "0:7700", None)),
-        enemy_slots=(0, 3))
+        enemy_slots=enemy_slots)
     battle["units"][1]["panel"]["超物攻"] = 2 * 10 ** 6     # 0:7688 双攻最高
+    return battle
+
+
+def _gem_sword_run(battle, open_battle):
+    """开战 + 治疗 1 次生命，确认[果宝七星剑]已挂到 0:7688。"""
     run = open_battle(battle)
     run.require()
     helpers.start_round(run, 1)
@@ -1659,10 +1664,52 @@ def test_f21_t1_gem_sword_and_splash(
     unit.hp = unit.max_hp // 2
     run.engine.heal("0:7688", 1000, "E2E")
     assert run.has_status("0:7688", "果宝七星剑"), run.status_names("0:7688")
-    before = run.hp("1:903")          # 必须在出手前取值：出手后再取是同一个值，断言会退化成恒假
+    return run
+
+
+def test_f21_t1_gem_sword_low_multiplier_grants_willpower(
+        src, make_unit, make_dummy, make_battle, open_battle):
+    """20261127 分支①：本次攻击伤害倍率 <800% ⇒ 攻击前获得[战意激增·200%]（当击生效）。
+
+    判错理由：仍按旧版「攻击后溅射身后 1 位」实现 ⇒ 1:903 掉血、本用例红；没当击生效 ⇒
+    倍率停在 2.0（普攻 200%）；把「低于/不低于」写反 ⇒ 与分支②互相打脸；漏减层 ⇒ 出手后
+    仍持有[果宝七星剑]。
+    """
+    run = _gem_sword_run(_gem_sword_battle(src, make_unit, make_dummy, make_battle), open_battle)
+    untouched = run.hp("1:903")       # 必须在出手前取值，否则断言退化成恒真
     helpers.act(run, "0:7688", "normal", target="1:900")
-    # 官方词条[溅射伤害·50%] = 本次攻击伤害的 50%（本体×倍率×英雄技 ×1.25 后为 4,875,000）⇒ 2,437,500
-    assert run.hp("1:903") == before - 2437500, run.hp("1:903")
+    # [战意激增·200%] 计入**本击**：普攻 200% + 200% = 400%
+    assert run.multipliers(actor="0:7688", target="1:900") == [4.0], run.multipliers(actor="0:7688")
+    assert run.hp("1:903") == untouched, (untouched, run.hp("1:903"))   # 低倍率分支没有溅射
+    assert not run.has_status("1:903", "溅射伤害"), run.status_names("1:903")
+    assert not run.has_status("0:7688", "果宝七星剑"), run.status_names("0:7688")
+
+
+def test_f21_t1_gem_sword_high_multiplier_splashes_highest_current_hp(
+        src, make_unit, make_dummy, make_battle, open_battle):
+    """20261127 分支②：本次攻击伤害倍率 >=800% ⇒ 攻击后对敌阵**当前生命值最高**1 位溅射。
+
+    判错理由：按生命值**上限**最高选人（两只木桩上限相同，会挑错）⇒ 打到 1:900；沿用旧版
+    「身后 1 位」⇒ 也打错人；不加[溅射伤害]状态 / 不带倍率下限（8×100×5000=4,000,000）⇒ 数值红；
+    把低倍率分支的[战意激增]也发出来 ⇒ 倍率不止 8.0。
+    """
+    battle = _gem_sword_battle(src, make_unit, make_dummy, make_battle)
+    battle["units"][1]["skills"]["ultimate"]["multiplier"] = 8.0     # 让超杀达到 800%
+    run = _gem_sword_run(battle, open_battle)
+    run.unit("1:900").hp = 10 ** 7          # 1:903 才是敌阵当前生命值最高
+    helpers.act(run, "0:7688", "ultimate", target="1:900")
+    assert run.multipliers(actor="0:7688", target="1:900") == [8.0], \
+        run.multipliers(actor="0:7688")     # 高倍率分支不加[战意激增]
+    assert run.has_status("1:903", "溅射伤害"), run.status_names("1:903")
+    assert not run.has_status("1:900", "溅射伤害"), run.status_names("1:900")
+    assert not run.has_status("0:7688", "果宝七星剑"), run.status_names("0:7688")
+    hits = run.damages(actor="0:7688")
+    main = [hit for hit in hits if hit["target"] == "1:900"]
+    splash = [hit for hit in hits if hit["target"] == "1:903"]
+    assert len(main) == 1 and len(splash) == 1, (main, splash)
+    # 官方[溅射伤害·50%]：等于本次攻击伤害 50% 的毁灭伤害，且至少为倍率×0.5×10000（8×0.5×10000=40,000 ×100）
+    expected = max(int((main[0].get("value") or 0) * 0.5), 8 * 100 * 5000)
+    assert splash[0].get("value") == expected, (splash[0].get("value"), expected)
 # ---------------------------------------------------------------- F11 6521 尼莫妮
 
 F11_RACE = 6521
@@ -1990,7 +2037,7 @@ def test_f14_t1_revive_at_half_hp(src, make_unit, make_dummy, make_battle, open_
 F15_RACE = 7692
 
 
-def _f15_party(make_unit, make_dummy, make_battle, allies=(("27", 1), ("28", 2), ("21", 3)),
+def _f15_party(make_unit, make_dummy, make_battle, allies=(("27", 3), ("28", 6), ("21", 1)),
                enemies=(4,)):
     units = [make_unit(F15_RACE, slot=0, uid="0:7692", vigour=100)]
     for index, (element, slot) in enumerate(allies):
@@ -2090,7 +2137,8 @@ def test_f16_t1_blade_and_stealth(make_unit, make_dummy, make_battle, open_battl
 def test_f16_t1_ultimate_row_split(make_unit, make_dummy, make_battle, open_battle):
     """超杀：攻击 1 横排合计 450%，目标获得[暴击乏力·120%]。"""
     units = [make_unit(F16_RACE, slot=0, uid="0:7666", vigour=100, crit=0.5)]
-    for slot in (1, 2):
+    # 「攻击1横排」按仓库统一坐标 = 同 slot % 3（rules/target.py 的 row_of）⇒ 两只木桩要放在 1 与 4
+    for slot in (1, 4):
         units.append(make_dummy(team=1, slot=slot, uid="1:%d" % (910 + slot), hp=5 * 10 ** 8))
     run = open_battle(make_battle(units))
     run.require()
@@ -2174,25 +2222,83 @@ def test_f17_t1_legend_pre_hit_defense(make_unit, make_dummy, make_battle, open_
     assert any("受伤减少" in name for name in names), names
 
 
-def test_f17_t1_xiunuo_column_switch(make_unit, make_dummy, make_battle, open_battle):
-    """7700 超杀：第 1 纵列拿[无视格挡]，否则拿[广域打击·1]。"""
-    main = make_unit(F17_XIUNUO, slot=0, uid="0:7700", vigour=100)
+# 2026-11-27 快照（output/lingchu.json 927700 / 207700）里 7700 的两条原文。
+# 离线官方资源缓存（20261120）仍是旧文案（[全伤提升·2000] + 30% 概率标记 + 没有[全伤提升·5000]），
+# 所以凡是断言「新文案数值」的用例都必须用下面的 _xiunuo_20261127 重新装配。
+LEGEND_7700_20261127 = (
+    "1.拥有[灵初被动]；\n"
+    "2.拥有[全伤提升·3000]；\n"
+    "3.攻击后，令目标获得1次[光影轮回之门]（每个大回合可触发3次）")
+ULT_7700_20261127 = ("出手前，若自身在第1纵列，则获得[无视格挡]（持续1次完整出手），"
+                     "获得[全伤提升·5000]（持续1个大回合），否则获得[广域打击·1]（持续1次出手）")
+
+
+def _xiunuo_20261127(make_unit, entry_ids, handler_races, **kwargs):
+    """按 20261127 快照原文重新装配 7700（超杀子句 + 天命都换新文案）。
+
+    make_unit(assemble=False) 只取面板/图鉴/技能骨架，装配交给 assemble_unit，
+    这样 [全伤提升·3000] 与新版超杀子句才是唯一来源，不会混进离线缓存里的旧文案。
+    """
+    unit = make_unit(7700, assemble=False, **kwargs)
+    unit["skills"]["ultimate"]["clauses"] = [ULT_7700_20261127]
+    assemble_unit(unit, LEGEND_7700_20261127, entry_ids, handler_races)
+    return unit
+
+
+def _gained(run, uid):
+    """该单位本次里「获得状态」的名称序列（按日志顺序；同名多次照原样重复）。"""
+    return [event.get("name") for event in run.events("状态")
+            if event.get("unit") == uid and event.get("action", "added") in ("added", None)]
+
+
+def _xiunuo_run(make_unit, make_dummy, make_battle, open_battle, slot):
+    """7700 站到 slot 上并面对 5 只木桩（足够 [广域打击·1] 多打 1 位）。"""
+    main = make_unit(F17_XIUNUO, slot=slot, uid="0:7700", vigour=100)
     units = [main]
-    for slot in range(3):
-        units.append(make_dummy(team=1, slot=slot, uid="1:%d" % (900 + slot), hp=5 * 10 ** 8))
+    for enemy_slot in range(5):
+        units.append(make_dummy(team=1, slot=enemy_slot, uid="1:%d" % (900 + enemy_slot),
+                                hp=5 * 10 ** 8))
     run = open_battle(make_battle(units))
     run.require()
     helpers.start_round(run, 1)
     helpers.act(run, "0:7700", "ultimate")
-    assert any(event.get("unit") == "0:7700" and event.get("name") == "无视格挡"
-               for event in run.events("状态")), run.events("状态")[:5]
+    return run
 
 
-def test_f17_t1_xiunuo_kill_marks_gate(make_unit, make_dummy, make_battle, open_battle):
-    """7700 击杀目标：强化到 100% 的[光影轮回之门]。"""
+def test_f17_t1_xiunuo_column_switch(make_unit, make_dummy, make_battle, open_battle):
+    """7700 超杀站位分支：第 1 纵列（slot 1/2）拿[无视格挡]+[全伤提升·5000]，其余（slot 3/6）拿[广域打击·1]。
+
+    判错理由：坐标退回旧版 [0, 3, 6] ⇒ slot 3/6 会拿到[无视格挡]+[全伤提升·5000]；
+    漏写新版追加的[全伤提升·5000] ⇒ 参数断言红；新旧两套子句同时生效（旧原文未登记）
+    ⇒ [无视格挡]/[广域打击] 出现 2 份。只测 slot=0 挡不住这些写法，所以四个格子都测。
+    """
+    for slot in (1, 2):
+        run = _xiunuo_run(make_unit, make_dummy, make_battle, open_battle, slot)
+        gained = _gained(run, "0:7700")
+        assert gained.count("无视格挡") == 1, (slot, gained)      # 持续 1 次出手：出手后已到期，只能看日志
+        whole = [status.params.get("value") for status in run.statuses("0:7700", "全伤提升")]
+        assert whole.count(5000) == 1, (slot, whole)             # [全伤提升·5000]（持续 1 个大回合）仍在身上
+        assert "广域打击" not in gained, (slot, gained)
+    for slot in (3, 6):
+        run = _xiunuo_run(make_unit, make_dummy, make_battle, open_battle, slot)
+        gained = _gained(run, "0:7700")
+        assert gained.count("广域打击") == 1, (slot, gained)
+        assert "无视格挡" not in gained, (slot, gained)
+        whole = [status.params.get("value") for status in run.statuses("0:7700", "全伤提升")]
+        assert 5000 not in whole, (slot, whole)
+
+
+def test_f17_t1_xiunuo_attack_marks_gate(make_unit, make_dummy, make_battle, open_battle):
+    """7700 天命第 3 条（20261127）：攻击后**无条件**令目标获得 1 次[光影轮回之门]。
+
+    旧版是「30% 概率，若击杀目标则强化至 100%」；本用例用一只打不死的木桩（击杀不可能发生）
+    反向锁住「无概率、不依赖击杀」。
+    """
     main = make_unit(F17_XIUNUO, slot=0, uid="0:7700", vigour=100)
-    run = open_battle(make_battle([main, make_dummy(team=1, slot=0, uid="1:900", hp=1000)]))
+    run = open_battle(make_battle([main,
+                                   make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)]))
     run.require()
     helpers.start_round(run, 1)
     helpers.act(run, "0:7700", "normal")
+    assert run.alive("1:900"), "木桩不该被击杀，否则「不依赖击杀」这个判据就失效了"
     assert run.has_status("1:900", "光影轮回之门"), run.status_names("1:900")

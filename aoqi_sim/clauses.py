@@ -447,11 +447,16 @@ _STATUSES = {
     "凰临印记·余威": (("灵初", "负面"), "value", "pct"),
     # 排位防御之力 id 25（2026-10-27）：标记状态，无数值，效果由场景处理器 scene:多职协同 实现
     "多职协同": (("灵初", "正面"), None, None),
+    # ---- Phase 3 batch1（2026-11-27）：7720 超杀「获得[倒悬之诗]（持续6个敌阵完整回合）」 ----
+    # 效果由 mods.STATUS_MODS 的「防暴率 +100%（params.value，缺省 1.0）」随状态生命周期生效/失效。
+    "倒悬之诗": (("灵初", "正面"), None, None),
     # ---- 20261120 增量（M1）：只登记名称与参数写法，词条效果留给后续批次 ----
     # [爆浆魔能]（7698 天命）与[光影轮回之门]（7700 天命）目前只有官方名称、没有词条说明，
     # 由后续批次补上词条插件；这里只保证通用句式能翻译成「加状态」（不挂词条、不进 ENTRY_ON_GAIN）
     "爆浆魔能": (("灵初", "正面"), None, None),
-    "光影轮回之门": (("灵初", "正面"), None, None),
+    # 7700 插件用 tags ["灵初","负面"] 发放（官方词条是受击惩罚类标记）；这里与插件保持一致，
+    # 否则自动翻译出来的那份会是「正面」，同一状态两种标签对账时会对不上（Phase 4 P1-1）。
+    "光影轮回之门": (("灵初", "负面"), None, None),
 }
 # 这些词条状态本身永久（原句的持续时间只修饰同句的其他状态，白骑士 7188 的[净邪断魄]）
 PERMANENT_ENTRY_STATUSES = frozenset(("净邪断魄",))
@@ -951,6 +956,29 @@ def _cumulative_hit_status(name, hits):
             "charges": max(1, int(hits))}
 
 
+def _resolve_duration_side(duration, side, selector):
+    """把「持续N个己阵/敌阵完整回合」的计数方换算成状态自身的倒计时单位。
+
+    常规路径与并列宾语快路径（`_entry_effect_with_note`）共用这一份口径：
+    - `side` 为 None（原文只写「持续N个完整回合」）时原样返回；
+    - 状态持有方按选择器判断（「自身」「己阵…」「自身…」算己方；目标类选择器算敌方）；
+    - 计数方与持有方不是同一阵营时改按「对方完整回合」递减（例如给自己挂「持续2个敌阵完整回合」）；
+    - 选择器既不是己方也不是敌方时抛 `_Reject`（计数方不明确，不猜）。
+    """
+    if side is None:
+        return duration
+    allied = (selector == "自身" or selector.startswith("己阵")
+              or selector.startswith("自身"))
+    enemy = selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体", "敌阵所有精灵",
+                         "敌阵同横排首位", "敌阵同横排末位", "敌阵同横排双攻最高",
+                         "敌阵下1位出手", "目标同横排生命上限最低1位", "行动者")
+    if not allied and not enemy:
+        raise _Reject("完整回合的计数方与对象阵营不明确")
+    if (side == "己阵") != allied:
+        return dict(duration, unit="对方完整回合")
+    return duration
+
+
 def _status_effect(name, arg, charges, notes, selector, stacks=None):
     if name == "集中":
         if arg not in ("全体", "横向", "纵向"):
@@ -1014,18 +1042,7 @@ def _status_effect(name, arg, charges, notes, selector, stacks=None):
                 continue
             if duration["unit"] == "出手" and name in ("免疫", "免伤", "闪避率提升"):
                 duration = dict(duration, unit="受到攻击")
-            if side is not None:
-                allied = (selector == "自身" or selector.startswith("己阵")
-                          or selector.startswith("自身"))
-                enemy = selector in ("目标", "目标神攻", "目标非神攻", "攻击目标全体", "敌阵所有精灵",
-                                     "敌阵同横排首位", "敌阵同横排末位", "敌阵同横排双攻最高",
-                                     "敌阵下1位出手", "目标同横排生命上限最低1位", "行动者")
-                if not allied and not enemy:
-                    raise _Reject("完整回合的计数方与对象阵营不明确")
-                if (side == "己阵") != allied:
-                    # 计数方与状态持有者不是同一阵营（例如给自己挂「持续2个敌阵完整回合」）：按对方完整回合递减
-                    duration = dict(duration, unit="对方完整回合")
-            effect["duration"] = duration
+            effect["duration"] = _resolve_duration_side(duration, side, selector)
         elif kind_ == "cost":
             effect["cost"] = value
         elif kind_ == "params_if":
@@ -2460,7 +2477,9 @@ def _entry_effect_with_note(token, note, selector="自身"):
             effect["charges"] = charges
     for kind, value in _annotations(note):
         if kind == "duration":
-            effect["duration"] = value[0]
+            # `value` 是 ({"unit", "left"}, side)：原文「持续N个己阵/敌阵完整回合」的计数方要按
+            # 发放对象的阵营换算（与常规路径共用 _resolve_duration_side，E3 修复）。
+            effect["duration"] = _resolve_duration_side(value[0], value[1], selector)
         elif kind == "cost":
             effect["cost"] = value
         elif kind == "limit":
@@ -2566,14 +2585,29 @@ def _translate_partial(clause, source, plugin_id, origin=None, *, skill_id=None)
             if "否则失效" in clause or not (left_note or right_note):
                 parallel = None
         if parallel is not None:
+            prefix = subject.rpartition("令")[2] if "令" in subject else ""
             try:
-                left_effect = _entry_effect_with_note(left_token, left_note)
-                right_effect = _entry_effect_with_note(right_token, right_note)
+                # 说明里的「持续N个己阵/敌阵完整回合」按**发放对象**（prefix）的阵营换算
+                # （E3：并列宾语各自的括号说明也要走 _resolve_duration_side）
+                left_effect = _entry_effect_with_note(left_token, left_note, prefix or "自身")
+                right_effect = _entry_effect_with_note(right_token, right_note, prefix or "自身")
             except _Reject:
                 left_effect = right_effect = None
-            prefix = subject.rpartition("令")[2] if "令" in subject else ""
             timing = "开战" if clause.startswith("进入战斗时") else "出手结算后"
+            # E2：并列宾语快路径必须保留外层已解析的前置条件（「若自身拥有[竞技专精]状态，则…」），
+            # 再按技能类别补 actor.is_owner / skill.kind。快路径在 _translate_partial 里位于
+            # 「若…，则…」条件句之前，cond 一定是 _translate_raw 解析出来的空字典，这里显式从
+            # clause 的条件头补回，保证与常规路径同一份条件口径。
             trigger_cond = {}
+            conditional = re.match(r"^[^，]*(?:，[^，若]*)?，若(?P<condition>.+?)，则", clause)
+            if conditional is not None:
+                condition_text = conditional.group("condition").strip()
+                true_if, _false_if = _conditional_conditions(condition_text)
+                trigger_cond.update(true_if)
+            elif _strip_parentheticals(clause).find("若") >= 0:
+                # 句子里出现「若」却认不出完整的「若<条件>，则」：条件归属无法确定，
+                # 宁可整条不翻译，也不能把条件丢掉当成无条件成立（E2 的反向保护）。
+                raise _Reject("并列宾语的整句条件无法确定")
             if source in ("normal", "ultimate"):
                 trigger_cond["actor.is_owner"] = True
                 trigger_cond["skill.kind"] = source

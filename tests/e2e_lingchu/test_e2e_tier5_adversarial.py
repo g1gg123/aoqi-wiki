@@ -16,6 +16,7 @@ from aoqi_sim import inputs
 from aoqi_sim.status import Status
 
 from tests.e2e_lingchu import helpers
+from tests.e2e_lingchu.test_e2e_tier1_features import _xiunuo_20261127
 
 FILLER = 7150                       # 通用中性精灵（官方图鉴存在、不依赖契约/召唤）
 JOBS = {"神攻": 32, "神盾": 22, "神平衡": 39, "神速": 21}
@@ -317,19 +318,27 @@ def test_t5_08_immune_accumulator_boundary_600_and_minus_600(
 
 
 def test_t5_09_gate_of_light_and_shadow_alive_dead_and_kill(
-        make_unit, make_dummy, make_battle, open_battle):
-    """[光影轮回之门] 三态回归锁（D-M6-1）：修诺存活 300%、修诺阵亡 100%、击杀当次仍给标记。
+        make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races):
+    """[光影轮回之门] 三态回归锁（D-M6-1）：修诺存活 300%+回血、修诺阵亡 100%、攻击后无条件标记。
+
+    20261127：7700 天命自带[全伤提升·3000]（旧版 2000），第 3 条改成**无条件**给标记
+    （旧版「30% 概率、击杀强化至 100%、每大回合 2 次」全部作废）。
 
     官方词条原文「出手前，若敌阵修诺存活，则修诺令自身受到修诺 300% 双攻最大值的毁灭伤害，
     否则修诺令自身受到修诺 100% 双攻最大值的毁灭伤害，并令修诺恢复 50% 基础生命值上限的生命值」。
 
     判错理由：两支 if 写错（写成 target.is_owner）⇒ 三态全部零事件；「阵亡支」只认存活来源 ⇒ 第 2 段
-    零事件；把 300% 写成一档 ⇒ 第 1 段的两次毁灭变成一次。数值口径 = 倍率 x 双攻最大值 + [全伤提升·2000]。
+    零事件；把 300% 写成一档 ⇒ 第 1 段的两次毁灭变成一次；按种族定位的回血漏写 ⇒ 修诺血量不变；
+    数值口径 = 倍率 × 双攻最大值 + 倍率百分数 × [全伤提升·3000]。
     """
-    def _destroy_values(kill_owner):
-        units = [make_unit(7700, slot=0, uid="0:7700", vigour=100),
+    def _marked_run(kill_owner):
+        # 己阵留一只替死队友：1v1 里修诺一死整队即全灭，引擎会在毁灭伤害那一刻抛 _BattleOver，
+        # 把同一触发器后面那条「减层」截断（那是 1v1 构造的假象，不是插件的问题）。
+        units = [_xiunuo_20261127(make_unit, entry_ids, handler_races,
+                                  slot=0, uid="0:7700", vigour=100),
+                 make_dummy(team=0, slot=2, uid="0:7150", hp=5 * 10 ** 8),
                  make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)]
-        run = open_battle(make_battle(units, seed=2))           # seed=2：30% 那一抽命中
+        run = open_battle(make_battle(units))
         run.require()
         helpers.start_round(run, 1)
         helpers.act(run, "0:7700", "normal")
@@ -337,23 +346,38 @@ def test_t5_09_gate_of_light_and_shadow_alive_dead_and_kill(
         if kill_owner:
             helpers.kill(run, "0:7700", "1:900")
             assert not run.alive("0:7700")
+        return run
+
+    def _destroy_values(kill_owner):
+        run = _marked_run(kill_owner)
+        assert run.has_status("1:900", "光影轮回之门"), run.status_names("1:900")
         helpers.start_round(run, 2)
         helpers.act(run, "1:900", "normal")
+        # 「1 次[光影轮回之门]」= 下 1 次出手前结算一次，随后消耗（P1-1）
+        assert not run.has_status("1:900", "光影轮回之门"), run.status_names("1:900")
         return [event["value"] for event in run.damages(target="1:900")
                 if event.get("damage_type") == "毁灭"]
 
-    assert _destroy_values(False) == [1200000, 2400000], "修诺存活：100% + 追加 200% 两支"
-    assert _destroy_values(True) == [1200000], "修诺阵亡：只剩 100% 支"
+    assert _destroy_values(False) == [3900000], \
+        "修诺存活：单段 300%（不拆 200%+100%），随后消耗标记"
+    assert _destroy_values(True) == [1300000], "修诺阵亡：单段 100% 支，随后消耗标记"
 
-    # 击杀当次仍给标记（概率被强化到 100%）：目标阵亡后依然拿得到状态
-    units = [make_unit(7700, slot=0, uid="0:7700", vigour=100),
-             make_dummy(team=1, slot=0, uid="1:900", hp=1000)]
-    run = open_battle(make_battle(units, seed=5))
-    run.require()
-    helpers.start_round(run, 1)
-    helpers.act(run, "0:7700", "normal")
-    granted = [event.get("name") for event in run.events("状态")]
-    assert not run.alive("1:900"), "本段前提：一击必杀"
+    # 2026-11-27 真机实证（v27-a1-1/2 100/100 次触发）：敌阵修诺存活且掉血时不回血
+    run = _marked_run(False)
+    unit_7700 = run.unit("0:7700")
+    unit_7700.hp = 1
+    helpers.start_round(run, 2)
+    helpers.act(run, "1:900", "normal")
+    heals = [event for event in run.events("回血")
+             if event.get("unit") == "0:7700" and "光影轮回之门" in (event.get("source") or "")]
+    assert heals == [], heals
+
+    # 攻击后无条件标记：默认种子（seed=0）下同样成立——旧版要靠固定 seed=2/seed=5 抽中 30%，
+    # 新版没有概率这一层，所以「换个种子就红」的写法本身就是回归判据。
+    fresh = _marked_run(False)
+    assert fresh.has_status("1:900", "光影轮回之门"), fresh.status_names("1:900")
+    granted = [event.get("name") for event in fresh.events("状态")
+               if event.get("unit") == "1:900"]
     assert "光影轮回之门" in granted, granted
 
 

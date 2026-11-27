@@ -28,7 +28,9 @@ from .status import Status
 SOURCE = "通灵技"
 IMPLEMENTED = ("首次死亡", "开战", "回合内出手", "敌方无法行动", "伤害累计", "存活属性计数",
                "出手目标数", "出手次数表", "阵营资源阈值", "神平衡增减伤",
-               "变身后", "变身状态出手受击")
+               "变身后", "变身状态出手受击",
+               # 807712/807704：己阵完整回合结束后按「处于变身状态的存活精灵」数量收魂（含括号强化档）
+               "回合结束变身存活数")
 # [命运领域·空/诛/降]给通灵师挂的两个控制状态（四只我自不休）：[命运渺远]阻止通灵、[命运骤临]立刻通灵。
 # 两者相抵；[命运渺远]的解除计数存在状态的层数里（N+1 层，持有者所在阵营完整回合开始时递减）。
 MIAOYUAN = "命运渺远"
@@ -110,13 +112,32 @@ def register(api, psychic):
     def on_turn_end(api, ctx):
         if ctx["event_team"] != api.team:
             return
+        # 2026-11-27 真机实证（verify-20261127 v27-b1-1/2、v27-b2-1/2、v27-b3 共 5 场 150+ 次通灵）：
+        # 807712/807704 的规则 3「己阵完整回合结束后，按处于变身状态的存活精灵数量收魂（≥2→+2，≥3→+5）」
+        # 在通灵师自己的**通灵立即回合**结束时同样触发（#020/#021/#034/#037：变身无极神虾 0→4 后，
+        # 立即回合结束立刻 4→9 (+5)，因 4+5=9<12 不会自循环，下一位队友出手再 +5 触发通灵）。
+        # 因此在 _is_immediate_turn 早退之前单独结算「回合结束变身存活数」；其余规则（特别是 P3-2
+        # 6631 的「出手次数表」）继续保持立即回合不收魂，防止自喂养环回归。
+        for rule in rules:
+            if rule["type"] == "回合结束变身存活数":
+                transformed = sum(1 for unit in api.units(api.team, alive=True)
+                                  if _is_transformed(api, unit.uid))
+                boost = rule.get("boost")
+                if boost is not None and transformed >= boost["count"]:
+                    gain = boost["n"]
+                elif transformed >= rule["count"]:
+                    gain = rule["n"]
+                else:
+                    gain = 0
+                if gain:
+                    api.change_resource(api.team, "通灵之魂", gain, source)
         if _is_immediate_turn(api):
             # 2026-11-25 修复（P3-2）：通灵技的「然后立刻出手1次」是**额外的一次出手**，
             # 不是「己阵完整回合」。引擎把这类立即回合也走 end_turn → 触发「完整回合结束」，
             # 于是「己阵完整回合结束后，根据全阵精灵在完整回合内的合计出手次数获得通灵之魂」
             # 会在通灵自己排出的那一击结束后再结算一次：魂够了 → 再通灵 → 又排立即回合 → 无限自喂养。
             # 合成探针（tmp/audit_extra/repro_loop.py）修前 2631 出手 / 526 次通灵 / 打满 20000 事件上限。
-            # 官方原文的收集规则限定在「己阵完整回合结束后」，所以立即回合结束时一律不收魂。
+            # 官方原文的其余收集规则在立即回合结束时一律不收魂。
             return
         actors = [api.unit(uid) for uid in set(api.turn_actors(api.team))]
         for rule in rules:

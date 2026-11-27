@@ -17,7 +17,8 @@ from tests.e2e_lingchu.test_e2e_tier1_features import (  # noqa: F401 - 复用�
     _coverage, _f1_attack,
     _f2_battle, _f4_state, _f5_battle, _f6_battle, _f7_battle, _f8_party, _f9_party,
     _f11_battle, _f12_party, _f13_party, _f14_battle, _f15_party, _f16_party,
-    _f18_longyan, _f19_battle, _hero_party, _read_json, _restraint_elements, no_network,
+    _f18_longyan, _f19_battle, _hero_party, _read_json, _restraint_elements, _xiunuo_20261127,
+    no_network,
 )
 from aoqi_sim.status import Status
 
@@ -1315,14 +1316,16 @@ def test_f17_t2_xiunuo_wide_strike_three(make_unit, make_dummy, make_battle, ope
 
 
 def test_f17_t2_gate_weakened_when_owner_dead(
-        make_unit, make_dummy, make_battle, open_battle):
-    """7700 阵亡后[光影轮回之门]只按 100% 支结算：一次毁灭（存活时是 100% + 追加 200% 两支）。"""
-    main = make_unit(7700, slot=0, uid="0:7700", vigour=100)
-    # 官方 7700 天命「攻击后，有 30% 概率令目标获得 1 次[光影轮回之门]」：30% 只是「获得标记」的概率，
-    # 与本用例要验的「持有者阵亡后按 100% 结算」无关 ⇒ 固定一个能命中的种子（seed=2；实测 0/1/3..7 不命中）
+        make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races):
+    """7700 阵亡后[光影轮回之门]只按 100% 支结算：一次毁灭（存活时是 100% + 追加 200% 两支）。
+
+    20261127 新版：天命第 3 条改成**无条件**「令目标获得 1 次[光影轮回之门]（每个大回合可触发 3 次）」，
+    旧版的「30% 概率 / 击杀强化至 100%」已删除 ⇒ 不再需要固定种子，标记一定挂上。
+    """
+    main = _xiunuo_20261127(make_unit, entry_ids, handler_races,
+                            slot=0, uid="0:7700", vigour=100)
     run = open_battle(make_battle([main,
-                                   make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)],
-                                  seed=2))
+                                   make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)]))
     run.require()
     helpers.start_round(run, 1)
     helpers.act(run, "0:7700", "normal")
@@ -1335,25 +1338,30 @@ def test_f17_t2_gate_weakened_when_owner_dead(
                     if event.get("damage_type") == "毁灭"]
     assert len(destroy_hits) == 1, destroy_hits
     # 官方词条原文「否则修诺令自身受到修诺 100% 双攻最大值的毁灭伤害」⇒ 来源阵亡仍按它的双攻结算；
-    # 引擎口径 destroy_rate = 倍率 × 双攻最大值 + [全伤提升]（7700 天命自带[全伤提升·2000]）
-    # ⇒ 1,000,000 + 1,000,000 × 100% × 2000 = 1,200,000（实测；破击率为 0，破击加伤为 0）
-    assert destroy_hits[0]["value"] == 1200000, destroy_hits[0]["value"]
+    # 引擎口径 destroy_rate = 倍率 × 双攻最大值 + [全伤提升]（倍率百分数 × 数值）；
+    # 20261127 天命自带[全伤提升·3000] ⇒ 1,000,000 + 100 × 3000 = 1,300,000
+    # （旧版[全伤提升·2000] 时是 1,200,000；破击率为 0，破击加击为 0）
+    assert destroy_hits[0]["value"] == 1300000, destroy_hits[0]["value"]
 
 
-def test_f17_t2_two_procs_per_round(make_unit, make_dummy, make_battle, open_battle):
-    """每大回合最多 2 次[光影轮回之门]：3 次击杀只给前 2 次标记。"""
-    main = make_unit(7700, slot=0, uid="0:7700", vigour=100)
+def test_f17_t2_three_procs_per_round(
+        make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races):
+    """每大回合最多 3 次[光影轮回之门]（20261127：旧版「2 次 + 30% 概率」已作废）。
+
+    判错理由：仍写死 2 次 ⇒ 第 3 位没标记；上限没生效（漏 limit）⇒ 第 4 位也被标记。
+    """
+    main = _xiunuo_20261127(make_unit, entry_ids, handler_races,
+                            slot=0, uid="0:7700", vigour=100)
     units = [main]
-    for slot in range(3):
-        units.append(make_dummy(team=1, slot=slot, uid="1:%d" % (900 + slot), hp=1000))
-    units.append(make_dummy(team=1, slot=4, uid="1:903", hp=5 * 10 ** 8))
+    for slot in range(4):
+        units.append(make_dummy(team=1, slot=slot, uid="1:%d" % (900 + slot), hp=5 * 10 ** 8))
     run = open_battle(make_battle(units))
     run.require()
     helpers.start_round(run, 1)
-    for _ in range(3):
-        helpers.act(run, "0:7700", "normal")
-    marked = [uid for uid in run.engine.units if run.has_status(uid, "光影轮回之门")]
-    assert len(marked) == 2, marked
+    for slot in range(4):                    # 4 次攻击、4 个不同目标：前 3 次标记，第 4 次不再标记
+        helpers.act(run, "0:7700", "normal", target="1:%d" % (900 + slot))
+    marked = sorted(uid for uid in run.engine.units if run.has_status(uid, "光影轮回之门"))
+    assert marked == ["1:900", "1:901", "1:902"], marked
 
 
 def test_f17_t2_pre_hit_reduction_expires(make_unit, make_dummy, make_battle, open_battle):

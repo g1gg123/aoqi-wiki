@@ -83,10 +83,13 @@ def _engine(units, plugins=None):
 
 # ---------------------------------------------------------------- 原文快照（七只精灵插件）
 
-def test_snapshot_version_is_the_authoritative_20261120():
-    """口径锚：插件文字必须来自这份快照；换版时这条先红，提醒重跑快照断言。"""
-    assert LINGCHU["version"] == "20261120092143360"
-    assert LINGCHU["count"] == 190
+def test_snapshot_version_is_the_authoritative_20261127():
+    """口径锚：插件文字必须来自这份快照；换版时这条先红，提醒重跑快照断言。
+
+    2026-11-27 重导出：version=20261127188505350、count=193（新增 7704/7712/7720 与另外两只）。
+    """
+    assert LINGCHU["version"] == "20261127188505350"
+    assert LINGCHU["count"] == 193
 
 
 @pytest.mark.parametrize("race", sorted(SEVEN))

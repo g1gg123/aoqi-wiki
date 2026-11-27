@@ -86,6 +86,17 @@ def _rule(text):
     m = re.match(r"^己阵精灵变身后，获得(\d+)点通灵之魂$", text)
     if m:
         return {"type": "变身后", "n": int(m.group(1))}
+    # 807712/807704（无垠海鸣 / 无垠潮生，灵初兰德斯 7704/7712）：
+    # 「己阵完整回合结束后，若己阵处于变身状态的存活精灵数量大于等于2位，则获得2点通灵之魂
+    #  （若精灵数量大于等于3位，则强化至5点通灵之魂）」。变身状态沿用本仓库的三类口径
+    # （变身 / 变身契约 / 龙形态，见 psychic_runtime._is_transformed）；括号里的强化档是**替换**而非叠加。
+    m = re.match(r"^己阵完整回合结束后，若己阵处于变身状态的存活精灵数量大于等于(\d+)位，则获得(\d+)点通灵之魂"
+                 r"(?:（若精灵数量大于等于(\d+)位，则强化至(\d+)点通灵之魂）)?$", text)
+    if m:
+        rule = {"type": "回合结束变身存活数", "count": int(m.group(1)), "n": int(m.group(2))}
+        if m.group(3):
+            rule["boost"] = {"count": int(m.group(3)), "n": int(m.group(4))}
+        return rule
     m = re.match(r"^己阵处于变身状态的精灵，完整出手后获得(\d+)点通灵之魂，受到攻击后获得(\d+)点通灵之魂$", text)
     if m:
         return {"type": "变身状态出手受击", "action": int(m.group(1)), "hit": int(m.group(2))}

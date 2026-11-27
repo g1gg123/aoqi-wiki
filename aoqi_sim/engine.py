@@ -132,6 +132,14 @@ class Engine(object):
         self._opening_hp_bonus = None
         self._derived_base_hp = {}
         self._transform_origin_race = {}          # [变身契约] 变身前的种族（出手结束还原用）
+        # [战意激增] 的实例记账（Phase 3 batch1 §2.6 / Phase 4 P2-1）：出手开始时身上的那份参与本次倍率、
+        # 出手末消耗；「攻击前」期间新获得的几份由 strike 补进**每一段**的倍率（只按 id 排除出手前已有份）。
+        self._willpower_at_action_start = set()
+        # 是否正处于「一次出手的攻击段结算」中：只有这种上下文才补「攻击前」新获得的[战意激增]，
+        # 单独调用 strike（单测、毁灭伤害旁路）不受影响。
+        self._willpower_in_action = 0
+        # 已化身为通灵形态的单位（官方「化身为通灵形态」；见 change_race 的 source == "通灵形态"）
+        self.psychic_form_uids = set()
         # 重放：[命运骤临]「立刻通灵」的待发预测（阵营 → 通灵师 uid），到己方下个完整回合末发「通灵预测」
         self.pending_forced_psychics = {}
         # 重放的安全身份同步明细（不写 log，见 sync_identity）
@@ -2013,6 +2021,11 @@ class Engine(object):
         # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
         # 攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
         bonus = self.statuses.get(u.uid, "战意激增")
+        # 出手开始时身上的全部 [战意激增] 实例：本次出手只有最近获得的那一份参与倍率（既有口径），
+        # 其余旧份既不参与也不被消耗；「攻击前」期间新获得的几份由 strike 里的
+        # _absorb_attack_started_willpower 补进本段倍率（Phase 3 batch1 §2.6）。
+        self._willpower_at_action_start = {id(s) for s in self.statuses.get_all(u.uid, "战意激增")}
+        self._willpower_in_action += 1
         enhancement = u.active_multiplier
         split_total = skill.get("split_total")
         if split_total is not None:
@@ -2092,6 +2105,14 @@ class Engine(object):
         finally:
             if targets and bonus is not None:
                 self.remove_status_source(u.uid, "战意激增", bonus.source, source)
+            # 「攻击前」期间新获得的 [战意激增] 已在 strike 里计入当击倍率；原文是「下 1 次攻击」，
+            # 因此出手末按同一口径把它们一并消耗掉（与出手前那份同样处理）。
+            if targets:
+                for status in [s for s in self.statuses.get_all(u.uid, "战意激增")
+                               if id(s) not in self._willpower_at_action_start]:
+                    self.remove_status_instance(u.uid, status, source)
+            self._willpower_in_action = max(0, self._willpower_in_action - 1)
+            self._willpower_at_action_start = set()
         self.fire("出手后", actor=u, target=target)   # 设计 3.2：钩子「出手后」→ 气势变化
         lingchu_normal = kind == "normal" and self._normal_vigour_lingchu(u)   # 灵初被动：攻击不增加自身气势
         if u.alive and kind in ("normal", "ultimate") and not lingchu_normal:
@@ -2798,6 +2819,40 @@ class Engine(object):
         """把预测值的后处理按顺序套到区间两端（薄委托）：实现见 aoqi_sim/combat_math.py。"""
         return apply_ops(ran, ops)
 
+    def _absorb_attack_started_willpower(self, actor, multiplier):
+        """把「攻击前」期间新获得的[战意激增]计入**本段**倍率，返回 (新倍率, 本次吃进的状态实例列表)。
+
+        为什么需要这一步：`_execute` 在进入攻击段循环之前只读一次 [战意激增]
+        （`_execute` 的「战意激增：本次出手的每段攻击倍率加上状态参数」），并把那一份实例留到出手末
+        统一移除。插件可以在更晚的「攻击前」时机再挂一份（[圣火助力] 的「攻击前 … 获得[战意激增·200%]」、
+        [秩序灵力] 的「攻击前 … 行动者获得[战意激增·200%]」、[果宝七星剑] 一类倍率强化写法），
+        这份新状态按原文就是「下 1 次攻击」的加成，必须落在**本次** strike 上；否则会白白留到出手末被清掉。
+
+        防双重叠加：只排除「出手开始时就已经在身上」的实例（`self._willpower_at_action_start`）——
+        它们已由 `_execute` 开头的 bonus 读入，再算一次就重复了。**出手期间新获得**的每一份对本次出手的
+        每一段都生效（原文「下1次攻击」作用于整次出手：多目标时第 2、3 段同样要吃到，Phase 4 P2-1），
+        单个 strike 内部只调用本方法一次，所以同一段不会重复相加。
+        返回的新倍率供 strike 直接使用；吃进的状态实例由 `_execute` 收尾时统一移除
+        （出手末的 `remove_status_source` 会连新挂的一起清掉，这正是「出手后消耗」的口径）。
+        """
+        if multiplier is None:
+            return multiplier, []
+        if not getattr(self, "_willpower_in_action", 0):
+            return multiplier, []          # 不在出手的攻击段里（单独 strike）：沿用既有口径
+        # 出手开始时就已经在身上的那几份：本次出手的倍率口径是「只用最近获得的那一份」（既有语义），
+        # 这里只补**本次出手期间新获得**的，避免把更早的旧份也叠进来改变既有回归。
+        at_start = getattr(self, "_willpower_at_action_start", set())
+        extra, eaten = 0.0, []
+        for status in self.statuses.get_all(actor.uid, "战意激增"):
+            if id(status) in at_start:
+                continue
+            extra += status.params.get("value", 0) * max(1, status.stacks or 1)
+            eaten.append(status)
+        if eaten:
+            self._emit({"type": "效果", "effect": "战意激增当击生效", "unit": actor.uid,
+                        "value": extra, "multiplier": multiplier + extra, "source": "攻击前"})
+        return (multiplier + extra if eaten else multiplier), eaten
+
     def strike(self, actor_uid, target_uid, multiplier, source, judgment=None, applied_value=None, segment=None):
         """一段直接伤害，返回引擎算出的伤害（算不出时为 None）。applied_value 不为 None 时按它扣血（重放用）。"""
         a, t = self.units[actor_uid], self.units[target_uid]
@@ -2812,6 +2867,10 @@ class Engine(object):
         self.fire("攻击前", actor=a, target=t,
                   event_hit={"multiplier": multiplier},
                   event_distinct_index=len(seen_targets) + (0 if target_uid in seen_targets else 1))
+        # 「攻击前」期间新获得的[战意激增]当击生效：_execute 在进入攻击段循环之前只读过**出手前**已有的
+        # 那一份（见本方法上方的 bonus 计算），[圣火助力]/[秩序灵力]一类插件在「攻击前」挂上的 [战意激增]
+        # 若不在这里补，本次 strike 的伤害与格挡消耗都按旧倍率结算，而状态又会在出手末被清掉（白丢）。
+        multiplier, consumed_now = self._absorb_attack_started_willpower(a, multiplier)
         if not t.alive:
             return None
         if self.execute_target_stack:
@@ -3927,6 +3986,15 @@ class Engine(object):
         self._emit({"type": "效果", "effect": "属性变化", "unit": uid, "from": old, "to": element,
                     "source": source})
 
+    def psychic_formificates(self, uid):
+        """该单位当前是否已化身为通灵形态（官方「化身为通灵形态」，由 psychic_runtime 的首次通灵切换身份）。
+
+        权威标记是 `change_race(..., source="通灵形态", form=True)` 写下的**当前种族 ≠ 原种族**这一事实：
+        这里额外维护一份 uid 集合（`psychic_form_uids`），供插件条件 `owner.in_psychic_form` 判定，
+        与通灵形态切换完全同步（同一处调用点写、不依赖 raceId 的具体编号规律）。
+        """
+        return uid in getattr(self, "psychic_form_uids", ())
+
     def change_race(self, uid, race_id, source, form=None, emit_unchanged=False):
         """切换单位当前种族（raceId）并记录**规范变身事件**；形态结束时可再调一次切回。
 
@@ -3943,6 +4011,10 @@ class Engine(object):
         if old == race_id and not emit_unchanged:
             return
         unit.spec["race_id"] = race_id
+        if source == "通灵形态":
+            # 通灵形态是永久形态（psychic_runtime 首次通灵时切换，不会恢复）：登记下来供
+            # 插件条件 owner.in_psychic_form 判定（Phase 3 batch1 §2.4）。
+            self.psychic_form_uids.add(uid)
         event = {"type": "变身", "unit": uid, "race_id": race_id, "from_race_id": old,
                  "source": source, "form": bool(form) if form is not None else None}
         if old == race_id:
@@ -4026,6 +4098,29 @@ class Engine(object):
             allow_dead += (actor.uid,)
         self.depth += 1
         try:
+            def _fire_handlers():
+                for api in self.handler_bindings:
+                    if owner_only is not None and api.owner_uid != owner_only:
+                        continue
+                    owner = self.units[api.owner_uid] if api.owner_uid is not None else None
+                    ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
+                           "event_team": event_team, "params": {}, "round": self.round,
+                           "skill_id": self.current_skill_id, "psychic_consumed": event_psychic,
+                           "event_status": event_status,
+                           "event_damage": event_damage, "event_hit": event_hit, "event_hp_loss": event_hp_loss,
+                           "event_shield_loss": event_shield_loss}
+                    for fn, when_dead in list(api.callbacks.get(timing, ())):
+                        if owner is not None and not owner.alive and target is not owner and not when_dead:
+                            continue
+                        with self._giver_scope(api.owner_uid):
+                            fn(api, ctx)
+
+            # 「通灵」时机必须先执行通灵管理器本体（psychic_runtime.on_psychic：阵亡复活 20% / 存活加 30% 灵盾 /
+            # 切通灵形态 / 排立即出手），再执行各单位天命/词条的「通灵时」响应插件。
+            # 否则阵亡的 7712/7704 触发通灵时，天命插件会先于 on_psychic 把自己复活，导致 on_psychic 误判为存活
+            # 而额外送出 30% 灵盾并跳过原本的 20% 复活分支。其余时机维持先插件、后处理器。
+            if timing == "通灵":
+                _fire_handlers()
             same_event_groups = set()
             for bi, (plugin, team, owner_uid, params) in enumerate(self.bindings):
                 if owner_only is not None and owner_uid != owner_only:
@@ -4113,21 +4208,8 @@ class Engine(object):
                             if same_event_group is not None:
                                 same_event_groups.add(same_event_group)
             self._sync_morphs()
-            for api in self.handler_bindings:     # 同一时机先插件、后处理器
-                if owner_only is not None and api.owner_uid != owner_only:
-                    continue
-                owner = self.units[api.owner_uid] if api.owner_uid is not None else None
-                ctx = {"actor": actor, "target": target, "owner": owner, "team": api.team,
-                       "event_team": event_team, "params": {}, "round": self.round,
-                       "skill_id": self.current_skill_id, "psychic_consumed": event_psychic,
-                       "event_status": event_status,
-                       "event_damage": event_damage, "event_hit": event_hit, "event_hp_loss": event_hp_loss,
-                       "event_shield_loss": event_shield_loss}
-                for fn, when_dead in list(api.callbacks.get(timing, ())):
-                    if owner is not None and not owner.alive and target is not owner and not when_dead:
-                        continue
-                    with self._giver_scope(api.owner_uid):
-                        fn(api, ctx)
+            if timing != "通灵":
+                _fire_handlers()
         finally:
             self.depth -= 1
 

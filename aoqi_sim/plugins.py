@@ -104,6 +104,16 @@ _ENEMY_SAME_COLUMN_SELECTOR = re.compile(r"^敌阵与自身同纵列(其他)?的
 _SAME_ELEMENT_ADJACENT_SELECTOR = re.compile(r"^己阵与自身同神属性优先身前的([1-9])位$")
 # 「敌阵生命值上限最高的存活精灵」
 _ENEMY_HIGHEST_HP_SELECTOR = re.compile(r"^敌阵生命值上限最高的?([1-9])位存活精灵$")
+# Phase 3 batch1（2026-11-27）E5：「敌阵生命值最高1位精灵」——按**当前 hp** 降序（不是生命值上限）。
+# 原文见 7720 一类「令敌阵生命值最高1位精灵…」写法；并列按 (格子, uid) 升序。
+_ENEMY_HIGHEST_CURRENT_HP_SELECTOR = re.compile(r"^敌阵生命值最高的?([1-9])位(?:存活)?精灵$")
+# Phase 3 batch1 E6：「己阵与自身相邻的随机1位处于变身状态的存活精灵」（7712/7704 天命的[连携]对象）。
+# 「相邻」= 正交四邻域（同横排左右、同纵列前后，不含对角）；「变身状态」沿用仓库既有三类口径
+# （变身 / 变身契约 / 龙形态，见 psychic_runtime._is_transformed）。随机抽取走引擎确定性 RNG（_random_pick）。
+_OWN_ADJACENT_TRANSFORMED_SELECTOR = re.compile(r"^己阵与自身相邻的?随机([1-9])位处于变身状态的存活精灵$")
+# 「处于变身状态」的状态名（与下面定义的 MORPH_STATUS / TRANSFORM_STATUS、psychic_runtime.FORM_STATUS
+# 同一口径；这里写字符串字面量，因为 MORPH_STATUS 在本模块后面才定义）
+TRANSFORMED_STATUSES = ("变身", "变身契约", "龙形态")
 # 「令自身与[爱侣]精灵获得…」（恋人 7255 超杀）：[X] 为状态名，选持有者与该状态的己方存活持有者
 _SELF_AND_STATUS_HOLDERS = re.compile(r"^自身及持有\[([^\]]+)\]的存活精灵$")
 # 「己阵存活带[灵初奇迹团队]生命值上限最高1位」（阿瑞斯的灵之奇迹）：先按标签筛存活单位，再取生命上限最高的 N 位
@@ -229,7 +239,8 @@ def is_registered_selector(selector):
                         _SAME_ELEMENT_ADJACENT_SELECTOR, _ENEMY_HIGHEST_HP_SELECTOR,
                         _SELF_AND_STATUS_HOLDERS, _TAG_HIGHEST_HP_SELECTOR,
                         _DEAD_FULL_VIGOUR_FRONT_SELECTOR, _OWN_RANDOM_ELEMENT_SELECTOR,
-                        _SAME_COLUMN_LOWEST_SELECTOR)
+                        _SAME_COLUMN_LOWEST_SELECTOR,
+                        _ENEMY_HIGHEST_CURRENT_HP_SELECTOR, _OWN_ADJACENT_TRANSFORMED_SELECTOR)
         + _DYNAMIC_SELECTORS))
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
@@ -282,6 +293,7 @@ CONDITIONS = CONDITIONS + ("owner.hp_rate_lt", "event.distinct_index_eq", "event
 CONDITIONS = CONDITIONS + ("actor.pending_action", "target.pending_action", "owner.same_row_dead", "owner.same_column_dead",
                            "owner.jobs_in", "owner.same_element_race", "both_sides.row_element_kinds_gte",
                            "both_sides.row_god_element_kinds_gte", "any_race_alive",
+                           "enemy.race_alive", "enemy.race_not_alive",
                            "owner.team_no_status", "owner.team_has_status",
                            "target.hp_rate_gte_owner", "target.element_in", "actor.same_element_race",
                            "actor.element_in", "owner.row_speed_gt_enemy", "enemy.same_row_status")
@@ -322,6 +334,9 @@ CONDITIONS = CONDITIONS + ("team.row_element_count_gte",)
 # 语义：持有者自身存活，且己阵同横轴（x = slot % 3，B1/B2/B3 待主人裁定前一律如此）没有阵亡单位。
 # 与 enemy.same_row_all_dead（敌阵同横排全灭）互为镜像；轴不进插件字段，裁定后只改这里。
 CONDITIONS = CONDITIONS + ("owner.same_row_all_alive",)
+# Phase 3 batch1（2026-11-27）：持有者是否已化身为**通灵形态**（官方「化身为通灵形态」，
+# 由 psychic_runtime 首次通灵时的 change_race(source="通灵形态") 登记，见 Engine.psychic_formificates）。
+CONDITIONS = CONDITIONS + ("owner.in_psychic_form",)
 MORPH_STATUS = "变身"                              # 「变身为某单位」的状态名（见 Engine.begin_morph）
 TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵（持续1次完整出手）」，见 Engine.execute
 # 伴生单位（克隆、异灵、天觉契约）不是玩家布置的单位：涉及「己阵单位」口径的条件（如
@@ -800,7 +815,8 @@ def _check_trigger(t, where, declared=()):
                            for code in value)):
             raise PluginError("%s：条件 owner.jobs_in 应为正整数职业编号列表" % where)
         if key in ("owner.same_element_race", "actor.same_element_race", "owner.race_in",
-                   "any_race_alive", "team.race_in", "team.no_race_in") and (
+                   "any_race_alive", "enemy.race_alive", "enemy.race_not_alive",
+                   "team.race_in", "team.no_race_in") and (
                 not isinstance(value, list) or not value
                 or not all(isinstance(r, int) and not isinstance(r, bool) and r >= 1 for r in value)):
             raise PluginError("%s：条件 %s 应为 raceId 列表" % (where, key))
@@ -811,7 +827,8 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 %s 应为非负整数" % (where, key))
         if key == "miracle.active" and not isinstance(value, bool):
             raise PluginError("%s：条件 miracle.active 应为布尔值" % where)
-        if key in ("owner.morphed", "owner.top_power_same_race") and not isinstance(value, bool):
+        if key in ("owner.morphed", "owner.top_power_same_race", "owner.in_psychic_form") \
+                and not isinstance(value, bool):
             raise PluginError("%s：条件 %s 应为布尔值" % (where, key))
         if key in ("actor.relation_kind_not", "owner.relation_kind_not") and value not in (
                 "契约", "召唤", "神使", "克隆", "异灵"):
@@ -1696,6 +1713,17 @@ def matches(cond, ctx, report_unsupported=None):
             if not any(unit.alive and (_race_ids(unit) & set(want)) for unit in units.values()):
                 return False
             continue
+        if key in ("enemy.race_alive", "enemy.race_not_alive"):
+            # 「若敌阵修诺存活」（[光影轮回之门]）：只检查**敌阵**（team != ctx["team"]）是否存在该本体存活单位，
+            # 镜像战里己方修诺存活不会误判成「敌阵修诺存活」。
+            units = ctx.get("units") or {}
+            team = ctx.get("team")
+            wanted = set(want)
+            alive = any(unit.alive and unit.team != team and (_race_ids(unit) & wanted)
+                        for unit in units.values())
+            if (key == "enemy.race_alive") != alive:
+                return False
+            continue
         if key == "owner.row_speed_gt_enemy":
             # 「己阵同横排存活精灵的速度之和大于敌阵同横排存活精灵的速度之和」（噩礼丝 7228 天命）：
             # 只数上阵单位（不含契约/召唤/神使），缺速度按 0 计
@@ -1766,6 +1794,16 @@ def matches(cond, ctx, report_unsupported=None):
             continue
         if key == "miracle.active":              # 当前出手是否在奇迹连打的某一段里（普通出手为 false）
             if (ctx.get("miracle") is not None) != want:
+                return False
+            continue
+        if key == "owner.in_psychic_form":       # 持有者已化身为通灵形态（官方「化身为通灵形态」）
+            # 权威标记由 Engine.change_race 的 source == "通灵形态" 登记（psychic_runtime 首次通灵时写），
+            # 与形态切换完全同步；重放的「身份安全同步」不登记（那只是观察值，不代表机制已执行）。
+            owner, engine = ctx.get("owner"), ctx.get("engine")
+            if owner is None or engine is None:
+                return False
+            actual = bool(getattr(engine, "psychic_formificates", lambda uid: False)(owner.uid))
+            if actual != want:
                 return False
             continue
         if key == "owner.morphed":               # 持有者正处于「变身为某单位」（技能换成来源单位的）
@@ -3256,6 +3294,24 @@ def select(selector, filt, ctx, units, allow_dead=()):
         count = int(_ENEMY_HIGHEST_HP_SELECTOR.fullmatch(selector).group(1))
         picked = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
                         key=lambda u: (-u.max_hp, u.slot, u.uid))[:count]
+    elif _ENEMY_HIGHEST_CURRENT_HP_SELECTOR.fullmatch(selector):
+        # 「敌阵生命值最高N位精灵」：按**当前 hp**（不是生命值上限）降序；受伤后目标会切换
+        count = int(_ENEMY_HIGHEST_CURRENT_HP_SELECTOR.fullmatch(selector).group(1))
+        picked = sorted((u for u in units.values() if u.team != ctx["team"] and u.alive),
+                        key=lambda u: (-u.hp, u.slot, u.uid))[:count]
+    elif _OWN_ADJACENT_TRANSFORMED_SELECTOR.fullmatch(selector):
+        # 「己阵与自身相邻的随机N位处于变身状态的存活精灵」（7712/7704 天命）
+        count = int(_OWN_ADJACENT_TRANSFORMED_SELECTOR.fullmatch(selector).group(1))
+        owner = ctx.get("owner")
+        picked = []
+        if owner is not None:
+            candidates = [u for u in units.values()
+                          if u.team == owner.team and u.alive and u.uid != owner.uid
+                          and abs((u.slot % 3) - (owner.slot % 3))
+                          + abs((u.slot // 3) - (owner.slot // 3)) == 1
+                          and any(ctx.get("statuses") is not None
+                                  and ctx["statuses"].has(u.uid, name) for name in TRANSFORMED_STATUSES)]
+            picked = _random_pick(ctx, candidates, count)
     elif lowest_health is not None:
         living_only = lowest_health.group(1) is not None
         count = int(lowest_health.group(2))

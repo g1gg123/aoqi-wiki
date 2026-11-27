@@ -389,8 +389,10 @@ def test_t4_s07_front_row_break_and_soul_5v5(
             make_unit(R6621, slot=2, uid="0:6621", vigour=100),
             make_unit(granter, slot=3, uid="0:%d" % granter, hp=10 ** 7),
             _filler(make_unit, 4, "0:7104", element="25")]
+    # 「各横排最靠前的敌人」按仓库统一坐标 = 同 slot % 3（rules/target.py 的 row_of）；
+    # 五个木桩要覆盖 x ∈ {0, 1, 2} 三个横排，否则 6686 超杀只打得到 2 个横排（Phase 4 P0-2）
     enemies = [make_dummy(team=1, slot=slot, uid="1:%d" % (900 + slot), hp=10 ** 9)
-               for slot in (0, 1, 3, 4, 6)]
+               for slot in (0, 1, 2, 3, 4)]
     battle = make_battle(team + enemies, max_rounds=MAX_ROUNDS)
     helpers.set_soul(battle, 1, 9, cap=14)
     hero_errors = []

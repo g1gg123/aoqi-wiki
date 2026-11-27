@@ -46,7 +46,14 @@ STATUS_MODS = {
     # 2026-11-20 L4 收官 G6：最新灵初 7692 超杀「出手前，令目标获得防暴率降低80%」的状态名，
     # 原缺口会让该状态静默不生效（`status_mods` 查不到就跳过）。回归锁见 tests/sim/test_l4_closure.py。
     "防暴率降低": (("防暴率", -1),),
+    # Phase 3 batch1（2026-11-27）：7720 超杀「令自身获得[倒悬之诗]（持续6个敌阵完整回合）」，
+    # 效果 = 防暴率 +100%（取 params.value，未写时按 1.0）。做成**状态绑定**而不是开战插件：
+    # 这份状态只在超杀出手后才挂上，6 个敌阵完整回合到期或被驱散后必须自动失效。
+    "倒悬之诗": (("防暴率", 1),),
 }
+# 状态没有写 params.value 时的缺省修正值（只有明确「不带参数也是一个值」的状态才登记，
+# 其余状态仍按「params.value 缺省 = 0」的老口径，不改变既有语义）。
+DEFAULT_VALUES = {"倒悬之诗": 1.0}
 # 固定状态修正值。[斗志昂扬]不在这里：它的效果是「完整回合结束后获得[伤害提升·20%]与[受伤降低·10%]」，
 # 由词条插件 plugins/entries/斗志昂扬.json 发放，状态本身不直接提供修正（否则会重复计算）
 FIXED_VALUES = {"元素活化": 0.1}
@@ -103,8 +110,15 @@ def status_mods(statuses, zoned=False):
         cap_name = CAP_GROUPS.get(s.name, s.name)
         fixed = FIXED_VALUES.get(s.name)
         for key, sign in spec:
-            value = (fixed.get(key, 0.0) if isinstance(fixed, dict)
-                     else fixed if fixed is not None else (s.params.get("value") or 0)) * s.stacks
+            if fixed is not None:
+                raw = fixed.get(key, 0.0) if isinstance(fixed, dict) else fixed
+            elif (s.params or {}).get("value") is not None:
+                raw = s.params["value"]
+            else:
+                # 状态没写参数时的缺省修正（[倒悬之诗] 不带参数也是 +100% 防暴率）；
+                # 未登记的状态仍是 0，与既有口径一致。
+                raw = DEFAULT_VALUES.get(s.name, 0.0)
+            value = raw * s.stacks
             per_name[(cap_name, key, sign)] = per_name.get((cap_name, key, sign), 0.0) + value
     out = {}
     for (name, key, sign), value in per_name.items():

@@ -31,6 +31,18 @@ _BLOCK_POWER = re.compile(r"(\d+)点\[格挡之力\]")
 _OWN_ENTRY = re.compile(r"\[[^\]]*\]")
 _OWN_COUNT_BEFORE_ENTRY = re.compile(r"(\d+)(次|层|点)\s*(?=\[)")
 _OWN_PARENTHETICAL = re.compile(r"[（(][^）)]*[）)]")
+# 「拥有」句括号里夹着**数值/回合演化语义**时不能当纯说明剥掉（E10 假绿根治）：7698/7720 一类写法
+# 「拥有[受伤降低·60%]（每5个己阵完整回合结束后，数值衰减20%，最低衰减至20%）」里的括号是效果本体，
+# 剥掉就等于把「衰减」静默丢掉。这里只留判定用的白名单关键词，命中即整段括号保留进 remainder。
+#
+# 精细化说明（2026-11-27 全库核对）：规格列出的「持续」如果单独成词会把「拥有[免疫]（持续1次受击）」
+# 这类**纯时长说明**也算成演化括号——全库 7529/7516/7238/7228/7210/6996/6989 共 7 只会因此从「已覆盖」
+# 掉成「部分」，属于误报。所以「持续」只在同时带演化语义（叠加 / 回合数 / 衰减 / 最低…至）时才算，
+# 独立的「持续N个大回合 / N次受击」仍按纯时长说明剥离（与改动前逐位一致）。
+_OWN_EVOLVING_PARENTHETICAL = re.compile(r"衰减|每\d+个[^（）]*回合|最低[^（）]*至|最高[^（）]*至|叠加|上限|回合数|解除")
+# 「拥有」句的 remainder 若已被精灵插件的 register 覆盖（原文逐字出现在登记里），只跳过未建模告警，
+# 词条与「免疫气势降低」的自动装配照旧（规格 §2.7）。
+_OWN_REMAINDER_SKIP_WARN = re.compile(r"\s+")
 _OWN_IMMUNE_POWER = re.compile(r"免疫气势降低效果?")
 _OWN_CONNECTORS_EDGE = re.compile(r"^[、，与和及]+|[、，与和及]+$")
 _OWN_LIFE_MAX_UP = re.compile(LIFE_MAX_UP_PATTERN)
@@ -223,6 +235,26 @@ UNMODELED_ENTRIES = {
     "吞噬灵力": "[尘渊新界]与封印移除未建模",
 }
 
+# E11（Phase 3 batch1）：引擎**内置机制名**白名单——它们没有 plugins/entries 插件、也不在
+# clauses 的状态表里，但语义由引擎/处理器/精灵插件自身实现（或由子句合法生成），
+# 非「拥有」句里引用它们是合法的，不能当成未知词条。
+# 全库 193 只逐条核对（2026-11-27）：这张表 + clauses 的 _STATUSES + plugins/entries + 连击类，
+# 恰好让「未建模词条」保持为空；表外新增名会立刻落进 unmodeled["entries"]。
+ENGINE_BUILTIN_ENTRIES = frozenset((
+    # [集中·全体/横向/纵向]：clauses 的内部状态名（基础名「集中」），由引擎改写攻击目标实现
+    "集中", "集中·全体", "集中·横向", "集中·纵向",
+    # 引擎原生内置状态：由引擎自己挂/读，没有词条插件也不需要（规格 §2.7 明确列出）
+    "无法回血", "变身", "变身契约", "龙形态", "免疫气势降低",
+    # 通灵 / 龙尊 / 阵营资源类
+    "轮回灵力", "气运纵横", "龙尊权能", "圣裁灵力", "罪裁灵力", "乐颂灵愿", "幽忆灵力",
+    "秩序龙魂", "秩序灵力", "元素火种", "元素环链", "元素之心", "战意", "战神领域", "战神不息",
+    "决战之敌", "生灵赐福", "解神掌控", "解神印记", "意驭虚形", "希望领域", "玄皇之力", "冥皇之力",
+    "元皇之力", "界皇之力", "和鸣之力", "虚构神域", "虚构灵力", "骸笔成界", "噬神灵界",
+    "超星龙息", "超级龙神", "超级蓄能", "永久气势补给", "爱心泉涌", "无限幻梦", "因缘果报",
+    # 「女仆助力」系列：由对应精灵插件按名字发放/消费（洛世琦 7523、伊丽莎白 6933）
+    "女仆助力·洛世琦", "女仆助力·伊丽莎白",
+))
+
 
 def _base_handler_races():
     """声明了 BASE_RACE_IDS 的处理器所覆盖的本体 raceId；其余处理器只按 raceId 精确匹配（皮肤技能号可能不同）。"""
@@ -390,17 +422,58 @@ def _clause_text(text):
     return _SKILL_PREFIX.sub("", (text or "").strip(), count=1)
 
 
+def _entry_known(name, entry_ids):
+    """词条基础名是否「已知」：词条插件 / 引擎内置状态表 / 引擎内置机制名 / 额外出手类。
+
+    E11（Phase 3 batch1）：非「拥有」句里出现 `[词条名]` 时用它判断要不要落进未建模清单。
+    只读判定，不改任何装配结果。
+    """
+    from .clauses import _EXTRA, _STATUSES
+    from .effects import EXTRA_KINDS
+
+    if "词条:" + name in entry_ids:
+        return True
+    return name in _STATUSES or name in ENGINE_BUILTIN_ENTRIES or name in _EXTRA or name in EXTRA_KINDS
+
+
+def _unknown_entry_refs(clause):
+    """非「拥有」句里的 `[词条名]`（基础名 = 去掉 `·参数`）→ 原文出现顺序的名单。"""
+    out = []
+    for match in re.finditer(r"\[([^\]]+)\]", clause or ""):
+        name = match.group(1).split("·")[0]
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
 def _own_clause_remainder(clause):
     """「拥有…」子句去掉方括号词条后剩下的文字（判断方括号外还有没有别的效果）。
 
-    剥离规则：去掉 `[...]`、紧贴方括号的份数前缀（N次/N点/N层）、括号说明、「免疫气势降低效果」
+    剥离规则：去掉 `[...]`、紧贴方括号的份数前缀（N次/N点/N层）、**纯说明性**括号、「免疫气势降低效果」
     与首尾连接词。返回剩余文字（可能为空串）。
+
+    E10（Phase 3 batch1）：含数值/回合演化语义的括号（衰减、每N个…回合、最低/最高…至、叠加、上限、回合数、解除）
+    **绝不剥离**——它们是效果本体（7720「拥有[受伤降低·60%]（每5个己阵完整回合结束后，数值衰减20%，
+    最低衰减至20%）」），剥掉就等于把「衰减」静默丢掉。
+    单独的「持续N个大回合 / N次受击」是纯时长说明，仍按说明剥离（全库 7 只据此保持「已覆盖」，零误报）。
     """
     body = clause[len("拥有"):]
     body = _OWN_COUNT_BEFORE_ENTRY.sub("", body)
+    kept = []
+
+    def keep_evolving(match):
+        text = match.group(0)
+        if _OWN_EVOLVING_PARENTHETICAL.search(text):
+            kept.append(text)
+            return " \x00%d\x00 " % (len(kept) - 1)
+        return ""
+
+    body = _OWN_PARENTHETICAL.sub(keep_evolving, body)
     body = _OWN_ENTRY.sub("", body)
-    body = _OWN_PARENTHETICAL.sub("", body)
     body = _OWN_IMMUNE_POWER.sub("", body)
+    body = _OWN_CONNECTORS_EDGE.sub("", body.strip())
+    for index, text in enumerate(kept):
+        body = body.replace("\x00%d\x00" % index, text[1:-1])
     return _OWN_CONNECTORS_EDGE.sub("", body.strip())
 
 
@@ -528,6 +601,19 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 continue                  # 只在实际出现克制降魂子句时附加，避免究的通灵子句混挂该效果
             _attach_spirit(unit, spirit_id)
 
+    def covered_by_register(text):
+        """这段原文是否已被该精灵的插件 register 覆盖（E10：只用于跳过未建模告警，不影响装配）。"""
+        flat = _OWN_REMAINDER_SKIP_WARN.sub("", text or "")
+        if not flat:
+            return False
+        for _spirit_id, original in spirit_plugins:
+            if not original:
+                continue
+            original_flat = _OWN_REMAINDER_SKIP_WARN.sub("", original)
+            if flat in original_flat or _clause_text(original) == _clause_text(text):
+                return True
+        return False
+
     def take(label, source, n, clause, translation_clause=None, strict_translation_clause=False,
              multiplier=None, pid_tag=None, skill_id=None):
         """能翻译的子句挂内联插件；处理器仅放行明确交给翻译器的原句。
@@ -598,6 +684,14 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
                 translated.append({"id": pid, "plugin": plugin})
                 clauses.extend("%s：%s（部分未翻译）" % (label, x) for x in rest)
                 return
+        # E11（Phase 3 batch1）：非「拥有」句里引用、却既没有词条插件也没有引擎内置实现的
+        # [词条名]，必须进未建模清单——否则「整句没翻译」只说明句子没翻，「词条缺失」会被隐藏。
+        # 有专属处理器的单位不在这里重复报：它们的未建模子句走「clauses + handler_unaudited」两条既有通道，
+        # 词条覆盖属于处理器自己的契约（6362 的 [复生·Ⅲ] 就是「处理器有意不实现、整句留在未建模」的例子）。
+        if not handled:
+            for name in _unknown_entry_refs(source_clause):
+                if not _entry_known(name, entry_ids) and name not in entries:
+                    entries.append(name)
         clauses.append("%s：%s" % (label, source_clause))
 
     tier_header_re = _TIER_HEADER_RE
@@ -834,6 +928,13 @@ def assemble_unit(unit, legend_desc, entry_ids, handler_races, progression_items
             if rest:
                 # 无方括号的特殊属性提升（「拥有暴击率提升10%」）：按「进入战斗时获得」走 clauses.py 的
                 # _BARE_STAT 路径；翻译不了时 take() 会原文进未建模清单，不再静默丢弃。
+                #
+                # E10（Phase 3 batch1）：数值/回合演化括号（「每5个己阵完整回合结束后，数值衰减20%，
+                # 最低衰减至20%」）翻译不了时**必须**进未建模清单——它不再是「已知无害的说明」。
+                # 允许精灵插件的 register 覆盖它（原文逐字出现在登记里时只跳过告警，词条与
+                # 「免疫气势降低」的装配照旧）。
+                if covered_by_register(rest):
+                    continue
                 take("天命", "legend", n, clause, translation_clause="进入战斗时，获得" + rest)
     for item in translated:                      # 子句插件排在词条插件之后，同一时机先结算常驻词条
         _attach(unit, item)
