@@ -276,10 +276,14 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         raise ValueError("场景只能是：%s（收到 %r）"
                          % ("、".join(lineup_mod.PVP_SCENES), scene_name))
     cache = eval_mod.DefenderCache(context, opponent, scene_name, mode=mode)
+    # R2-B3：`affix is None` = 调用方没指定（自动跟随守阵），此时允许搜索探索更优档位；
+    # 显式整数 = 用户锁定（`--affix 7`），搜索绝不改档位，既有单测语义 100% 保持。
+    affix_locked = affix is not None
     if affix is None:
         # 默认与守阵同款阵型加成（对称口径）：只用守阵真正注册的 0–9 值，不用另一套解析
         affix = cache.affix
-        warnings.append("我方阵型加成按守阵同款 %d（对称口径；可用 --affix 覆写）" % affix)
+        warnings.append("我方阵型加成按守阵同款 %d（对称口径；可用 --affix 覆写；"
+                        "未显式锁定时搜索会探索更优档位）" % affix)
     elif isinstance(affix, bool) or not isinstance(affix, int) or not 0 <= affix <= 9:
         raise ValueError("阵型加成应为 0–9 的整数（收到 %r）" % (affix,))
     meta.update({"scene": scene_name, "mode": mode,
@@ -317,6 +321,11 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             search_context = search_mod.SearchContext(
                 context["src"], context["roster"], scene_name=scene_name, cache=cache,
                 hero_priority=hero_priority, log=log, mode=mode, bans=effective_bans)
+            # R2-B3：记下预算档位（affix 搜索的精英上限按档位取）与显式锁定的阵型加成。
+            # 用户显式给 `affix=K` 时锁定，affix_switch 算子一律不产出；自动跟随守阵时不锁。
+            search_mod.set_search_preset(search_context, preset)
+            if affix_locked:
+                search_context.affix_lock = int(affix)
         for candidate in candidates:
             search_context.register(candidate)
     timings["search_setup"] = time.perf_counter() - phase
@@ -566,11 +575,18 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
 
 
 def _evaluate(pool, items, seeds, affix, stage=None, raw_jobs=False, max_rounds=None):
-    """把候选/任务统一成 jobs 交给进程池（raw_jobs=True 时 items 已经是 jobs）。"""
+    """把候选/任务统一成 jobs 交给进程池（raw_jobs=True 时 items 已经是 jobs）。
+
+    R2-B3（候选级 affix 贯通）：每个 job 的 `affix` 优先取**候选自身**的有效档位
+    （`item["affix"]`，由 affix_switch 算子或调用方写死），只有候选没指定时才回落到本次
+    评估的全局 `affix`。旧实现一律写全局值，搜索出的不同档位变体会被按同一个档位评估，
+    「评估口径 = 交付口径」的断言（affix_match）就是假的。
+    """
     if raw_jobs:
         jobs = list(items)
     else:
-        jobs = [{"index": item.get("index"), "code": item["code"], "affix": affix,
+        jobs = [{"index": item.get("index"), "code": item["code"],
+                 "affix": (item.get("affix") if item.get("affix") is not None else affix),
                  "seeds": list(seeds), "max_rounds": max_rounds} for item in items]
     if not jobs:
         return {}
@@ -807,8 +823,12 @@ def _holdout_block(pool, displayed, rows, params, affix, holdout_seed_list,
     绝不写 `pool.replies`、绝不参与排序。
     """
     top_n = displayed[:min(max(HOLDOUT_TOP_N, int(params["top"] or 0)), len(displayed))]
-    template_rows = [row for row in rows if row["source"] != "search"
-                     and (fine_index is None or row["index"] in fine_index)]
+    # R2-B3（受控对照口径修正）：纯模板基线**固定为「模板候选 Top N（与搜索无关）」**，
+    # 不再用 fine_index 过滤。旧实现让基线集合随「搜索变异体占了多少精评席位」变化：
+    # 搜索变体一多，排在后面的弱模板被挤出精评，基线反而只剩最强的一条（实测同一守阵、
+    # 同一 holdout 种子上基线从 0.383 抬到 0.767），门禁的基准值被搜索自己改写，
+    # 不是可控的 A/B。现在基线与搜索完全解耦：候选池相同 → 基线集合与读数必然相同。
+    template_rows = [row for row in rows if row.get("source") != "search"]
     baseline_rows = template_rows[:max(1, int(template_quota or 1))]
     stats = _holdout_stats(pool, top_n, holdout_seed_list, affix, offset=0,
                            max_rounds=max_rounds)

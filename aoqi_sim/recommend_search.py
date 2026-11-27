@@ -36,6 +36,7 @@ import math
 
 from . import recommend_candidates as cand_mod
 from . import lineup as lineup_mod
+from .combat_math import first_element_part
 from .jobs import hero_grantor
 from .power_max import dictionary_power_max
 from .rules.target import depth_of, row_of
@@ -45,26 +46,36 @@ from .transform import SELF_ELEMENT_SKILL, transform_skill
 SLOT_COUNT = 9
 ROW_COUNT = 3
 
-#: 算子名（报告与遥测的键，按演示顺序）
-OPERATORS = ("position_swap", "counter_sub", "skill_switch", "crossover")
+#: 算子名（报告与遥测的键，按演示顺序；affix_switch 排最后，只在三档都留了配额时启用）
+OPERATORS = ("position_swap", "counter_sub", "skill_switch", "crossover", "affix_switch")
 
 #: 算子中文名（终端与报告用）
 OPERATOR_LABELS = {"position_swap": "站位微调", "counter_sub": "对策替换",
-                   "skill_switch": "技能切换", "crossover": "精英交叉"}
+                   "skill_switch": "技能切换", "crossover": "精英交叉",
+                   "affix_switch": "阵型加成切换"}
 
 #: 三档搜索预算：rounds = 局部搜索轮数；elites = 每轮参战精英数；
 #: operators = 该档每轮各算子**总**配额（跨精英合计，不是每个精英各一份）。
+#: R2-B3：affix_switch 的配额刻意压得很小——fast 档本身只有 18 候选 + 3 种子粗筛，
+#: 一股脑塞进几十个 affix 变体会把原本的好候选挤出精评（Round 2 探针 A 的教训）。
+#: fast 只给 1 个精英试 2 档、standard 2 个、deep 4 个，总计新增评估量 < 5% 候选数。
 SEARCH_PRESETS = {
     "fast": {"rounds": 1, "elites": 4,
              "operators": {"position_swap": 8, "counter_sub": 0, "skill_switch": 0,
-                           "crossover": 0}},
+                           "crossover": 0, "affix_switch": 1}},
     "standard": {"rounds": 1, "elites": 8,
                  "operators": {"position_swap": 16, "counter_sub": 12, "skill_switch": 10,
-                               "crossover": 0}},
+                               "crossover": 0, "affix_switch": 4}},
     "deep": {"rounds": 3, "elites": 10,
              "operators": {"position_swap": 18, "counter_sub": 14, "skill_switch": 12,
-                           "crossover": 10}},
+                           "crossover": 10, "affix_switch": 6}},
 }
+
+#: affix 搜索的**精英探索上限**（跨精英合计）：只有排序最靠前的这 1/2 套精英会派生 affix 变体。
+AFFIX_ELITES = {"fast": 1, "standard": 2, "deep": 4}
+
+#: 合法阵型加成档位（官方 `FormationAffixAttributeConfig` 的 0–9；只读静态表，绝不编造编号）。
+AFFIX_RANGE = tuple(range(10))
 
 #: 对策标签（顺序即兜底优先级）
 COUNTER_TAGS = ("dispel", "immunity", "anti_stealth", "shield_break", "flex_meta")
@@ -117,19 +128,27 @@ def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def _first_element_part(value):
-    """复合属性取值 → 首成分（去掉首尾空白后按逗号取第一段）。
+#: M1（R2-B3）：复合属性查表键的解析直接复用 `combat_math.first_element_part`，
+#: 不在本模块维护第二份实现——两处判据一旦漂移，搜索期属性排序与引擎克制结算就会不同源。
+#: 保留同名别名以兼容既有外部/单测引用（`_first_element_part is first_element_part`）。
+_first_element_part = first_element_part
 
-    Phase 2（C1）：官方属性编号是单一数字（21–28 等），但下游可能拼成 `"10023,23"` 这类复合串；
-    查 `restraint.coeffs` 必须用**单个属性编号**，拿整串查会静默落到 `or 1.0`（当成无克制）。
-    与 engine-opt 的 P0-1 完全同一判据：只拆首个逗号段，其他段丢弃。
+
+def element_key(value):
+    """任意属性取值 → `restraint.coeffs` 的**单值查表键**（字符串，缺失时为空串）。
+
+    `combat_math.first_element_part` 的口径是「字符串才拆逗号、其余原样返回」，所以这里先做
+    轻量规整（None → 空串、其他类型 → `str().strip()`），再交给同一个函数拆首成分。
+    这样既保持与引擎完全同源，又让 `_attribute_order` 的键是稳定的字符串（旧口径：
+    `None → ""`、`23 → "23"`、`" 27 " → "27"`、`"10023, 23" → "10023"`）。
     """
     if value is None:
         return ""
     text = str(value).strip()
     if not text:
         return ""
-    return text.split(",")[0].strip()
+    part = first_element_part(text)
+    return str(part or "").strip()
 
 
 def search_preset(name="standard", **overrides):
@@ -460,8 +479,12 @@ class SearchContext(object):
         self.pool = counter_pool or build_counter_pool(src, roster, frequency=frequency,
                                                       base_of=self.base_of, bans=self.bans)
         self.counter_priorities = counter_priorities(self.enemy)
+        # R2-B3：affix 搜索开关——`affix_lock` 是把用户/调用方**显式锁定**的阵型加成；
+        # 锁定时 affix_switch 算子一律不产出（尊重 --affix K 的语义，绝不擅自改用户的档位）。
+        self.affix_lock = None
         self.seen_signatures = set()
         self.seen_codes = set()
+        self.affix_variants = []
         self.stats = dict((op, {"generated": 0, "valid": 0, "deduped": 0, "rejected": 0})
                           for op in OPERATORS)
         self.generated = 0
@@ -472,6 +495,7 @@ class SearchContext(object):
         self.rounds = 0
         self.per_round = []
         self.notes = []
+        self.search_preset_name = None
 
     # ---- 基础信息 ------------------------------------------------------
     def _owned_powers(self):
@@ -557,17 +581,23 @@ class SearchContext(object):
         if code:
             self.seen_codes.add(code)
 
-    def candidate_of(self, plan, operator, parent=None, note="", extra_meta=None):
-        """变异方案 → 合法候选（不过门禁/重复时返回 None，并如实累计遥测）。"""
+    def candidate_of(self, plan, operator, parent=None, note="", extra_meta=None,
+                      affix=None):
+        """变异方案 → 合法候选（不过门禁/重复时返回 None，并如实累计遥测）。
+
+        R2-B3：`affix` 显式给出时（affix_switch 算子）就用它写进阵型代码的 a 字段；
+        缺省时沿用父候选的档位（`position_swap` 等既有算子行为一字不变）。
+        """
         stats = self.stats.setdefault(operator, {"generated": 0, "valid": 0, "deduped": 0,
                                                 "rejected": 0})
         stats["generated"] += 1
         self.generated += 1
         parent_affix = parent.get("affix") if isinstance(parent, dict) else None
+        target_affix = parent_affix if affix is None else affix
         try:
             code, decoded, notes, errors, _repaired = cand_mod.validate_lineup(
                 self.src, self.roster, plan, mode=self.mode, bans=self.bans,
-                power_of=self.power_of, affix=parent_affix)
+                power_of=self.power_of, affix=target_affix)
         except Exception as exc:                       # noqa: BLE001 - 单步变异失败不能拖垮搜索
             stats["rejected"] += 1
             self.rejected += 1
@@ -594,10 +624,13 @@ class SearchContext(object):
                 "parent_code": parent.get("code") if parent else None,
                 "parent_label": parent.get("label") if parent else None,
                 "mutation_note": note}
+        if affix is not None:
+            meta["affix_from"] = (0 if parent_affix is None else int(parent_affix))
+            meta["affix_to"] = int(affix)
         if extra_meta:
             meta.update(extra_meta)
         return {"code": code, "signature": signature,
-                "affix": 0 if parent_affix is None else int(parent_affix), "source": "search",
+                "affix": 0 if target_affix is None else int(target_affix), "source": "search",
                 "label": label, "meta": meta, "lineup": cand_mod.lineup_of_code(decoded),
                 "warnings": list(notes), "roundtrip_ok": True, "decoded": decoded,
                 "operator": operator, "parent_code": meta["parent_code"],
@@ -845,11 +878,11 @@ class SearchContext(object):
         与 engine-opt 的 P0-1 同源：只在**查表键**上拆段，属性本身原样保留。
         """
         coeffs = ((self.src.get("restraint") or {}).get("coeffs") or {})
-        elements = [_first_element_part(item) for item in (self.enemy.get("elements") or {})]
+        elements = [element_key(item) for item in (self.enemy.get("elements") or {})]
         elements = [item for item in elements if item]
         scores = {}
         for index, attribute in enumerate(attributes or ()):
-            key = _first_element_part(attribute)
+            key = element_key(attribute)
             attack = defense = 0.0
             for element in elements:
                 attack += float(((coeffs.get(key) or {}).get(element)) or 1.0)
@@ -1064,7 +1097,117 @@ class SearchContext(object):
         self.refresh_grants(moved)
         return moved
 
+    # ---- 算子 5：阵型加成（affix）切换 ---------------------------------
+    def affix_switch_plans(self, plan, limit, current=None, lock=None, order=None):
+        """同一套阵容只换阵型加成 → 若干 (plan, note, affix) 方案（保留站位/关联/技能一字不动）。
+
+        - **显式锁定尊重**：\`lock\` 不为 None（用户 --affix K / 调用方写死档位）时一律返回 []，
+          绝不擅自改用户指定的档位；
+        - \`current\` 是父候选当前的档位（缺省按 0）；
+        - \`order\` 是候选档位顺序（缺省 AFFIX_RANGE 去掉当前档），已按「对守阵属性的克制收益」排好序，
+          由调用方（propose）从 SearchContext 的守阵特征算出来，保证确定性；
+        - 只产出**合法档位**（0–9，官方 FormationAffixAttributeConfig 口径），绝不编造编号。
+        """
+        if limit <= 0 or lock is not None:
+            return []
+        current = 0 if current is None else int(current)
+        candidates = [int(value) for value in (order if order is not None else AFFIX_RANGE)
+                      if int(value) in AFFIX_RANGE and int(value) != current]
+        out = []
+        for affix in candidates[:max(0, int(limit))]:
+            out.append((copy.deepcopy(plan), "阵型加成 %d→%d" % (current, affix), affix))
+        return out
+
+    def affix_order(self, plan=None):
+        """候选档位的**确定性优先顺序**：先按「对守阵属性更占优」，再按官方档位升序。
+
+        口径与 \`_attribute_order\` 同源（读 \`restraint.coeffs\` 的属性克制系数 × 官方
+        \`formation_affixes\` 的加成描述）：攻击向档位（超物攻/超魔攻/暴击/破击）在己方属性
+        克制守阵属性时优先，防御向档位（超防/防暴/格挡/闪避/命中/抵抗）在守阵属性克制己方时优先；
+        没有任何克制信息时退化成纯档位升序（\`AFFIX_RANGE\`），不引入随机性。
+        """
+        coeffs = ((self.src.get("restraint") or {}).get("coeffs") or {})
+        enemy_elements = [element_key(item) for item in (self.enemy.get("elements") or {})]
+        enemy_elements = [item for item in enemy_elements if item]
+        own_elements = self._own_elements(plan)
+        attack = defense = 0.0
+        for mine in own_elements:
+            for theirs in enemy_elements:
+                attack += float(((coeffs.get(mine) or {}).get(theirs)) or 1.0)
+                defense += float(((coeffs.get(theirs) or {}).get(mine)) or 1.0)
+        tags = self.enemy.get("tags") or {}
+        # 官方档位语义（FormationAffixAttributeConfig.desc）：1 超物攻 / 2 超魔攻 / 4 暴击 / 8 破击 偏攻，
+        # 3 双防 / 5 防暴 / 9 格挡 / 7 闪避 偏守，6 命中+抵抗 视守方是否有闪避/护盾，0 无加成排最后。
+        score = {}
+        aggro = attack >= defense
+        for affix in AFFIX_RANGE:
+            value = 0.0
+            if affix in (1, 2, 4, 8):
+                value += 2.0 if aggro else 0.5
+            elif affix in (3, 5, 7, 9):
+                value += 2.0 if not aggro else 0.5
+            elif affix == 6:
+                value += 1.5 if tags.get("stealth") else 0.5
+            else:
+                value += 0.0
+            score[affix] = round(value, 6)
+        # 当前生效档位本身没有意义（要探索的是「别的档」）：调用方会把它从顺序里剔掉
+        return sorted(AFFIX_RANGE, key=lambda affix: (-score.get(affix, 0.0), affix))
+
+    def _own_elements(self, plan):
+        """我方阵容的属性集合（按图鉴 attributes 首成分，缺省为空）——只用于 affix 顺序估算。"""
+        dictionary = self.src.get("dictionary") or {}
+        out = []
+        for unit in start_units(plan):
+            record = dictionary.get(str(unit["race"])) or {}
+            key = element_key(record.get("attributes"))
+            if key and key not in out:
+                out.append(key)
+        if not out:
+            out = [element_key(item) for item in (self.enemy.get("elements") or {})][:1]
+        return [item for item in out if item]
+
     # ---- 一轮提案 ------------------------------------------------------
+    def _affix_switch_round(self, plans, quota, sink):
+        """affix_switch 的每轮执行：只给排序最靠前的少数精英派生档位变体（防挤爆粗筛）。
+
+        返回 (produced, parents)；\`self.affix_variants\` 记下每一条「1→2 档」变体，
+        供报告统计「最终推荐里出现了几条由 affix 搜索产出的变体」。
+        """
+        if quota <= 0 or not plans:
+            return 0, 0
+        limit = int(AFFIX_ELITES.get(self.preset_name(), AFFIX_ELITES["standard"]))
+        produced = 0
+        parents = 0
+        for candidate, plan in plans[:max(1, limit)]:
+            if produced >= quota:
+                break
+            current = candidate.get("affix")
+            current = 0 if current is None else int(current)
+            order = [value for value in self.affix_order(plan) if value != current]
+            moves = self.affix_switch_plans(plan, quota - produced, current=current,
+                                            lock=self.affix_lock, order=order)
+            got = 0
+            for moved, note, affix in moves:
+                built = self.candidate_of(moved, "affix_switch", candidate, note, affix=affix)
+                if built is None:
+                    continue
+                sink.append(built)
+                self.affix_variants.append({"code": built["code"], "affix": affix,
+                                            "from": current, "parent_code": candidate.get("code"),
+                                            "label": built.get("label")})
+                got += 1
+                produced += 1
+                if produced >= quota:
+                    break
+            if got:
+                parents += 1
+        return produced, parents
+
+    def preset_name(self):
+        """当前搜索档位名（预算里的 \`preset\`；缺省按 standard 口径）。"""
+        return str(getattr(self, "search_preset_name", None) or "standard")
+
     def _round_robin(self, streams, quota, operator, sink=None):
         """轮转消费多个精英的方案流：每个精英轮流出 1 套，直到配额用满或全部流枯竭。
 
@@ -1136,9 +1279,13 @@ class SearchContext(object):
                     if moves:
                         streams.append((first_candidate, moves))
                 produced, parents = self._round_robin(streams, quota, operator, candidates)
+            elif operator == "affix_switch":
+                produced, parents = self._affix_switch_round(plans, quota, candidates)
             # 遥测里记下「本轮该算子实际由几个不同精英产出过候选」
             self.per_round.append({"round": round_index, "operator": operator,
                                    "produced": produced, "parents": parents})
+            if operator == "affix_switch" and produced:
+                self.notes.append("阵型加成切换产出 %d 套（精英 %d）" % (produced, parents))
         self.rounds = max(self.rounds, round_index + 1)
         return candidates
 
@@ -1166,7 +1313,19 @@ class SearchContext(object):
                                         "strongest_row")),
                 "mode": self.mode, "bans": self.bans.to_dict(),
                 "main_limit": self.main_limit, "link_limit": self.link_limit,
-                "per_round": list(self.per_round)}
+                "per_round": list(self.per_round),
+                # R2-B3：affix 搜索遥测（只加不减；默认关闭时计数恒 0）
+                "affix_search": {"enabled": self.affix_lock is None,
+                                 "locked_affix": self.affix_lock,
+                                 "variants": len(self.affix_variants)},
+                "affix_variants": [dict(item) for item in self.affix_variants]}
+
+
+def set_search_preset(context, preset):
+    """把预算档位名记到搜索上下文（affix_switch 的精英上限按档位取）。"""
+    if context is not None:
+        context.search_preset_name = str(preset or "standard")
+    return context
 
 
 def propose_round(context, elites, round_index=0, budget=None):

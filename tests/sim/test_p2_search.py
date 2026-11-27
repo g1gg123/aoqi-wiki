@@ -512,7 +512,12 @@ def test_search_presets_match_three_budget_tiers():
                                           operators={"counter_sub": 5})
     assert overridden["rounds"] == 2 and overridden["elites"] == 3
     assert overridden["operators"]["counter_sub"] == 5
-    assert search_mod.OPERATORS == ("position_swap", "counter_sub", "skill_switch", "crossover")
+    # R2-B3：affix_switch 追加在最后（三档都给小额配额；fast 仍只做站位 + 阵型加成）
+    assert search_mod.OPERATORS == ("position_swap", "counter_sub", "skill_switch", "crossover",
+                                    "affix_switch")
+    assert fast["operators"]["affix_switch"] > 0
+    assert 0 < fast["operators"]["affix_switch"] <= 2, "fast 的 affix 配额必须极小，防止挤爆粗筛"
+    assert deep["operators"]["affix_switch"] >= standard["operators"]["affix_switch"]
 
 
 def test_empty_search_report_shape():
@@ -991,14 +996,34 @@ def test_holdout_block_reuses_top_stats(ctx):
 @pytest.mark.parametrize("value,expected", [
     ("10023,23", "10023"),
     ("10023, 23", "10023"),
+    ("10023,,23", "10023"),
+])
+def test_first_element_part_splits_composite_attribute(value, expected):
+    """C1/M1：复合属性先拆首成分再查克制表（与 combat_math.first_element_part 同源）。
+
+    R2-B3（M1）：recommend_search._first_element_part 就是 combat_math.first_element_part
+    本身（同一个函数对象），不再维护第二份实现；None / 整数这类非字符串输入按后者原样返回，
+    查表键的规整（None→""、int→str、strip）统一由 element_key 负责。
+    """
+    from aoqi_sim.combat_math import first_element_part
+    assert search_mod._first_element_part is first_element_part
+    assert search_mod.first_element_part is first_element_part
+    assert search_mod._first_element_part(value) == expected
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("10023,23", "10023"),
+    ("10023, 23", "10023"),
     (" 27 ", "27"),
     (23, "23"),
     (None, ""),
     ("", ""),
+    ("   ", ""),
 ])
-def test_first_element_part_splits_composite_attribute(value, expected):
-    """C1：复合属性先拆首成分再查克制表（与 engine-opt P0-1 同源）。"""
-    assert search_mod._first_element_part(value) == expected
+def test_element_key_normalizes_table_key(value, expected):
+    """M1：查表键统一规整后再交给同源函数拆首成分（旧口径逐条保持）。"""
+    assert search_mod.element_key(value) == expected
+    assert search_mod._first_element_part is search_mod.first_element_part
 
 
 def test_attribute_order_uses_first_part_of_composite_attribute(ctx):
@@ -1137,3 +1162,279 @@ def test_backfill_lineup_skips_races_already_in_links(ctx):
     assert len(races) == 2
     assert third in races or second not in races
 
+# ---------------------------------------------------------------- R2-B3：形态/机制感知替换
+
+def _synthetic_src(records, skills, entries=None):
+    """构造一份**纯合成**的官方资源（只含本组用例需要的字段），不依赖真实缓存。"""
+    return {"dictionary": records, "skills": skills, "entries": entries or {}}
+
+
+def _synthetic_substitute_case():
+    """合成四只精灵：目标（灵初 SP，复生+灵盾+免疫）、同机制低阶、异机制同阶、异机制低阶。"""
+    records = {
+        "100": {"raceId": 100, "orgName": "[灵初]目标本体", "quality": "SP", "attributes": "27",
+                "job": "26-23", "norSkillNo": 1, "ultSkillNo": 2},
+        "200": {"raceId": 200, "orgName": "同机制低阶", "quality": "S", "attributes": "27",
+                "job": "21", "norSkillNo": 1, "ultSkillNo": 2},
+        "300": {"raceId": 300, "orgName": "[灵初]异机制同阶", "quality": "SP", "attributes": "27",
+                "job": "21", "norSkillNo": 3, "ultSkillNo": 4},
+        "400": {"raceId": 400, "orgName": "异机制低阶", "quality": "A", "attributes": "11",
+                "job": "21", "norSkillNo": 3, "ultSkillNo": 4},
+    }
+    skills = {
+        "1": {"name": "甲", "desc": "攻击1位精灵，造成200%攻击伤害；获得[死亡复生·40%]并拥有[灵盾]"},
+        "2": {"name": "乙", "desc": "免疫负面效果"},
+        "3": {"name": "丙", "desc": "攻击1位精灵，造成100%攻击伤害"},
+        "4": {"name": "丁", "desc": "提升暴击率"},
+    }
+    src = _synthetic_src(records, skills)
+    full = dict((int(key), {"attributes": value["attributes"], "job": value["job"],
+                            "orgName": value["orgName"]})
+                for key, value in records.items())
+    return src, full
+
+
+def test_unit_profile_reads_only_official_static_fields():
+    """R2-B3：形态画像只从 dictionary/skills 提取（阶位 = 品质 + 时代标记，机制 = 自身技能文本）。"""
+    src, _full = _synthetic_substitute_case()
+    target = cand_mod.unit_profile(src, 100)
+    assert target["quality"] == "SP" and target["era"] == "灵初"
+    assert target["tier"] == cand_mod.QUALITY_TIERS["SP"] + cand_mod.ERA_TIERS["灵初"]
+    assert {"复生", "灵盾", "免疫"} <= set(target["tags"])
+    low = cand_mod.unit_profile(src, 200)
+    assert low["tier"] < target["tier"]
+    other = cand_mod.unit_profile(src, 300)
+    assert other["tier"] == target["tier"] and not (set(target["tags"]) & set(other["tags"]))
+    assert cand_mod.unit_profile(src, 100) is target, "同一 src 必须命中缓存"
+    assert cand_mod.unit_profile(src, 999999)["tier"] == 0
+    assert cand_mod.unit_profile(None, 100)["tags"] == ()
+
+
+def test_substitute_prefers_mechanism_overlap_at_equal_structure():
+    """R2-B3：同属性同职业时，机制重叠的候选必须压过「高战力但无机制」的候选。"""
+    src, _full = _synthetic_substitute_case()
+    # 三只都同阶位（灵初 SP = 8）、同属性、同职业、同战力：只差「机制重叠」这一项
+    src["dictionary"]["200"]["orgName"] = "[灵初]同机制同阶"
+    src["dictionary"]["200"]["quality"] = "SP"
+    src["dictionary"]["300"]["quality"] = "SP"
+    src["dictionary"]["300"]["orgName"] = "[灵初]异机制同阶2"
+    full = {100: {"attributes": "27", "job": "21"}, 200: {"attributes": "27", "job": "21"},
+            300: {"attributes": "27", "job": "21"}}
+    by_base = {200: [{"power_max": 1000}], 300: [{"power_max": 1000}]}
+    power_of = lambda race: 1000.0
+    assert cand_mod.unit_profile(src, 200)["tier"] == cand_mod.unit_profile(src, 100)["tier"]
+    picked = cand_mod._substitute(full, by_base, set(), 100, set(by_base), full=full,
+                                  power_of=power_of, src=src)
+    assert picked == 200, picked
+    assert set(cand_mod.unit_profile(src, 200)["tags"]) &         set(cand_mod.unit_profile(src, 100)["tags"])
+    assert not (set(cand_mod.unit_profile(src, 300)["tags"]) &
+                set(cand_mod.unit_profile(src, 100)["tags"]))
+    # 机制重叠分本身：完全重合 1.0、无交集 0.0、任一侧为空 0.0
+    assert cand_mod._tag_overlap(("复生", "灵盾"), ("复生", "灵盾")) == pytest.approx(1.0)
+    assert cand_mod._tag_overlap(("复生",), ("灵盾",)) == 0.0
+    assert cand_mod._tag_overlap((), ()) == 0.0
+
+
+def test_substitute_penalizes_tier_downgrade_but_keeps_structure_first():
+    """R2-B3：阶位降级扣分，但同属性结构信号仍优先（降阶惩罚上限 < 同属性 4.0）。"""
+    records = {
+        "100": {"raceId": 100, "orgName": "[灵初]目标", "quality": "SP", "attributes": "27",
+                "job": "21", "norSkillNo": 1},
+        "200": {"raceId": 200, "orgName": "灵初同阶", "quality": "SP", "attributes": "27",
+                "job": "21", "norSkillNo": 1},
+        "300": {"raceId": 300, "orgName": "低阶异属性", "quality": "A", "attributes": "11",
+                "job": "21", "norSkillNo": 1},
+    }
+    skills = {"1": {"name": "甲", "desc": "攻击1位精灵，造成200%攻击伤害"}}
+    src = _synthetic_src(records, skills)
+    full = {100: {"attributes": "27", "job": "21"}, 200: {"attributes": "27", "job": "21"},
+            300: {"attributes": "11", "job": "21"}}
+    by_base = {200: [{"power_max": 1000}], 300: [{"power_max": 9000}]}
+    power_of = lambda race: 1000.0 if race == 200 else 9000.0
+    assert cand_mod._substitute(full, by_base, set(), 100, set(by_base), full=full,
+                                power_of=power_of, src=src) == 200
+    assert cand_mod._tier_score(5, 8) == pytest.approx(cand_mod.TIER_UP_CAP)
+    assert cand_mod._tier_score(8, 5) == pytest.approx(-2.7)
+    assert cand_mod._tier_score(0, 8) == 0.0
+    assert -cand_mod._tier_score(9, 0) < 4.0
+
+
+def test_substitute_is_deterministic_and_reason_is_observable():
+    """R2-B3：同输入同输出（确定性 tie-break），替换理由写清属性/职业/机制/阶位。"""
+    src, _full = _synthetic_substitute_case()
+    src["dictionary"]["200"]["orgName"] = "[灵初]同机制同阶"
+    src["dictionary"]["200"]["quality"] = "SP"
+    src["dictionary"]["300"]["quality"] = "SP"
+    src["dictionary"]["300"]["orgName"] = "[灵初]异机制同阶2"
+    full = {100: {"attributes": "27", "job": "21"}, 200: {"attributes": "27", "job": "21"},
+            300: {"attributes": "27", "job": "21"}}
+    by_base = {200: [{"power_max": 1000}], 300: [{"power_max": 1000}]}
+    power_of = lambda race: 1000.0
+    first = cand_mod._substitute(full, by_base, set(), 100, set(by_base), full=full,
+                                 power_of=power_of, src=src)
+    second = cand_mod._substitute(full, dict(by_base), set(), 100, set(by_base),
+                                  full=dict(full), power_of=power_of, src=src)
+    assert first == second == 200
+    reason = cand_mod.substitute_reason(full, 100, 200, full=full, src=src)
+    for token in ("同属性", "同职业", "机制重叠", "阶位"):
+        assert token in reason, reason
+
+
+def test_lineup_from_skeleton_records_substitution_reason(ctx):
+    """R2-B3：迁移替换的 notes 带上机制/阶位依据（可观测；不改既有 JSON 字段形状）。"""
+    _info, by_base, _base_of, _bases, _full = cand_mod.roster_maps_full(ctx["src"],
+                                                                       ctx["roster"])
+    owned = sorted(by_base)
+    assert len(owned) >= 2, "背包里至少要有 2 个本体"
+    skeleton = {"mains": [{"slot": 0, "race": 9999999}, {"slot": 1, "race": owned[0]}],
+                "contracts": [], "carries": [], "hero": None, "psychic": None, "affix": 0}
+    with ev.memoized_registry():
+        lineup, notes = cand_mod.lineup_from_skeleton(ctx["src"], ctx["roster"], skeleton)
+    assert lineup is not None, notes
+    assert any("替换为" in note for note in notes), notes
+    assert any("替换依据" in note and "阶位" in note for note in notes), notes
+
+
+# ---------------------------------------------------------------- R2-B3：affix 局部搜索
+
+def test_affix_switch_plans_only_legal_affixes_and_respects_lock():
+    """R2-B3：affix_switch 只产出 0–9 合法档位；**显式锁定**时一律不产出。"""
+    context = object.__new__(search_mod.SearchContext)
+    plan = {"mains": [{"slot": 0, "race": 7505}], "links": [], "hero": None, "psychic": None,
+            "transforms": []}
+    free = search_mod.SearchContext.affix_switch_plans(context, plan, 3, current=6)
+    # 缺省顺序 = AFFIX_RANGE 去掉当前档位（0,1,2,…），绝不重复产出当前档
+    assert [item[2] for item in free] == [0, 1, 2], free
+    for _moved, note, affix in free:
+        assert affix in search_mod.AFFIX_RANGE
+        assert "6→%d" % affix in note
+    assert search_mod.SearchContext.affix_switch_plans(context, plan, 3, current=6,
+                                                       lock=6) == []
+    assert search_mod.SearchContext.affix_switch_plans(context, plan, 0) == []
+    ordered = search_mod.SearchContext.affix_switch_plans(context, plan, 2, current=0,
+                                                          order=[3, 11, 1, -1])
+    assert [item[2] for item in ordered] == [3, 1]
+
+
+def test_affix_switch_generates_distinct_signatures(ctx, sample):
+    """R2-B3：同阵不同 affix 的变体签名不同、代码不同，且只有 a 字段变。"""
+    context = sample["context"]
+    parent = sample["candidates"][0]
+    plan = search_mod.plan_of(parent["lineup"])
+    current = parent.get("affix") or 0
+    moves = context.affix_switch_plans(plan, 2, current=current,
+                                       order=context.affix_order(plan))
+    assert moves, "affix_switch 没有产出任何方案"
+    seen = {parent["signature"]}
+    for moved, note, affix in moves:
+        built = context.candidate_of(moved, "affix_switch", parent, note, affix=affix)
+        assert built is not None, note
+        assert built["affix"] == affix
+        assert fc.decode(built["code"]).get("a") == affix
+        assert built["signature"].startswith("a%d|" % affix)
+        assert built["signature"] not in seen, "同阵不同档位必须被 signature 区分"
+        seen.add(built["signature"])
+        assert [(item["slot"], item["race"]) for item in built["lineup"]["mains"]] == \
+               [(item["slot"], item["race"]) for item in parent["lineup"]["mains"]]
+        assert built["meta"]["affix_from"] == current and built["meta"]["affix_to"] == affix
+
+
+def test_recommend_evaluates_each_affix_variant_with_its_own_affix(ctx, sample):
+    """R2-B3：评估层用**候选自身的 affix** 跑对战，不是写死全局 cache.affix。"""
+    seen = []
+
+    class Pool(object):
+        def evaluate(self, jobs, stage=None, target=None):
+            seen.extend(jobs)
+            return {}
+
+    code = sample["candidates"][0]["code"]
+    candidates = [
+        {"index": 0, "code": code, "affix": 7},
+        {"index": 1, "code": code, "affix": None},
+        {"index": 2, "code": code, "affix": 0},
+    ]
+    recommend._evaluate(Pool(), candidates, [0], 6)
+    assert [job["affix"] for job in seen] == [7, 6, 0]
+    for affix in (7, 6, 0):
+        inp, _warnings = ev.build_input(sample["cache"], code, affix)
+        assert inp["scene"]["formation_affix"]["0"] == affix
+        assert inp["sources"]["left_spec"]["affix"] == affix
+
+
+def test_recommend_locks_explicit_affix_and_search_keeps_default(ctx, sample):
+    """R2-B3：显式 --affix K 锁定（不产出 affix 变体）；未指定时按守阵同款且允许探索。"""
+    code = sample["candidates"][0]["code"]
+    locked = recommend.recommend(
+        context=ctx, opponent=sample["opponent"], scene_name="排位赛", capture_dir=None,
+        template_codes=[code, code], preset="fast", workers=1,
+        top=2, max_candidates=2, coarse_seeds=1, fine_top_k=1, fine_seeds=2, affix=7)
+    assert locked["params"]["affix"] == 7
+    assert locked["search"]["affix_search"]["locked_affix"] == 7
+    assert locked["search"]["affix_variants"] == []
+    assert all(row["affix"] == 7 for row in locked["top"])
+    assert locked["export"]["affix_match"] == locked["export"]["count"]
+    auto = recommend.recommend(
+        context=ctx, opponent=sample["opponent"], scene_name="排位赛", capture_dir=None,
+        template_codes=[code, code], preset="fast", workers=1,
+        top=2, max_candidates=2, coarse_seeds=1, fine_top_k=1, fine_seeds=2)
+    assert auto["search"]["affix_search"]["locked_affix"] is None
+    assert auto["params"]["affix"] == sample["cache"].affix
+    assert auto["export"]["affix_match"] == auto["export"]["count"]
+    assert all(row["affix_match"] for row in auto["rows"])
+
+
+def test_affix_order_is_deterministic_and_covers_all_tiers(ctx):
+    """R2-B3：候选档位顺序确定、覆盖 0–9 全部合法档位（不编造编号）。"""
+    from aoqi_sim import recommend as rec_mod
+    sel = rec_mod.select_opponent(CAPTURE, task="paiwei", uid=24088786)
+    cache = ev.DefenderCache(ctx, sel["opponent"], "排位赛")
+    context = search_mod.SearchContext(ctx["src"], ctx["roster"], scene_name="排位赛",
+                                       cache=cache)
+    plan = {"mains": [{"slot": 0, "race": sorted(context.by_base)[0]}], "links": [],
+            "hero": None, "psychic": None, "transforms": []}
+    first = context.affix_order(plan)
+    assert first == context.affix_order(plan), "档位顺序必须确定（无随机）"
+    assert sorted(first) == list(search_mod.AFFIX_RANGE)
+# ---------------------------------------------------------------- R2-B3：holdout 基线口径
+
+def test_holdout_template_baseline_ignores_fine_index():
+    """R2-B3（受控对照口径）：纯模板基线固定为「模板候选 Top N」，**不随精评席位变化**。
+
+    旧口径把基线限制在 fine_index 里：搜索变体一多、弱模板被挤出精评后，基线反而只剩最强的
+    一条，门禁基准被搜索自己抬高（同一守阵同一 holdout 种子，基线会从 0.383 跳到 0.767）。
+    这里用桩池验证：无论 fine_index 给什么，基线的标签、代码与统计都完全一致。
+    """
+
+    class Pool(object):
+        def run(self, jobs):
+            return [{"index": job["index"], "worker": {},
+                     "runs": [{"seed": seed, "winner": 0 if job["index"] < 2 else 1,
+                               "rounds": 3, "alive": 1, "unsupported": 0,
+                               "unsupported_unique": 0, "max_round_hit": False, "error": None}
+                              for seed in job["seeds"]]}
+                    for job in jobs]
+
+    def rows():
+        out = []
+        for index in range(6):
+            out.append({"index": index, "rank": index + 1, "label": "行%d" % index,
+                        "source": "capture" if index < 2 else "search",
+                        "code": "AQ%dLEGEND" % index, "affix": 6,
+                        "stats": {"valid": 3, "total": 3, "win_rate": 1.0,
+                                  "wilson_lower": 0.4, "wilson_upper": 1.0}})
+        return out
+
+    params = {"top": 10, "coarse_seeds": 2, "fine_seeds": 3, "seed_base": 0, "fine_top_k": 6}
+    seeds = [1000, 1001, 1002]
+    all_rows = rows()
+    displayed = [dict(row) for row in all_rows]
+    no_fine = recommend._holdout_block(Pool(), displayed, all_rows, params, 6, seeds,
+                                       fine_index=None)
+    narrow = recommend._holdout_block(Pool(), displayed, all_rows, params, 6, seeds,
+                                      fine_index={1})
+    assert no_fine["template_baseline"]["labels"] == ["行0", "行1"]
+    assert narrow["template_baseline"]["labels"] == ["行0", "行1"], "基线不能被 fine_index 过滤"
+    assert (no_fine["template_baseline"]["top3_avg_win_rate"]
+            == narrow["template_baseline"]["top3_avg_win_rate"])
+    assert no_fine["template_baseline"]["codes"] == narrow["template_baseline"]["codes"]

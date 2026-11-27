@@ -537,6 +537,177 @@ def _as_int(value):
     return None
 
 
+# ---------------------------------------------------------------- 形态/机制画像（R2-B3）
+
+#: 官方图鉴 `quality` 字段 → 阶位分（只认客观取值；空串与未收录一律 0）
+QUALITY_TIERS = {"SP": 5, "SSS": 4, "SS": 3, "S": 2, "A": 1}
+
+#: 官方名称里的**时代标记** → 阶位分。`[炫彩]` 是外观（皮肤）标记，不计阶位。
+ERA_TIERS = {"灵初": 3, "神运": 2, "星迹": 1}
+
+_ERA_MARK = re.compile(r"^\s*\[([^\]]+)\]")
+
+#: 核心机制职能标签 → 提取规则 `{标签: ((必须命中的词, 需要同时出现的限定词或 []), …)}`。
+#: **只从该精灵自身的官方技能文本里提取**（`src["skills"]` 的 name+desc，含词条展开），
+#: 不读任何对局结果、不写死精灵 ID 白名单。
+MECHANISM_RULES = {
+    "通灵": (("通灵", ()),),
+    "先机": (("抢占先机", ()),),
+    "复生": (("死亡复生", ()), ("复生", ()), ("复活", ())),
+    "灵盾": (("灵盾", ()), ("护盾", ())),
+    "援护": (("援护", ()), ("承伤", ())),
+    "驱散": (("驱散", ()), ("清除", ("增益", "状态", "效果", "异常", "负面")),
+             ("解除", ("异常", "控制", "负面", "无法", "限制", "状态"))),
+    "免疫": (("免疫", ()), ("免控", ()), ("霸体", ())),
+    "连击": (("额外出手", ()), ("连击", ()), ("连续出手", ())),
+    "变身": (("变身", ()), ("龙形态", ()), ("化身", ())),
+    "毁灭": (("毁灭", ()),),
+    "固伤": (("固伤", ()), ("真伤", ())),
+    "减伤": (("受伤降低", ()), ("减伤", ()), ("格挡", ())),
+}
+
+#: 机制标签全集（顺序即报告展示顺序）；`英雄技` 由 `heroSkillNo` 客观字段判定，不进规则表。
+MECHANISM_TAGS = ("通灵", "先机", "复生", "灵盾", "援护", "驱散", "免疫", "连击",
+                  "变身", "毁灭", "固伤", "减伤", "英雄技")
+
+#: 该项技能号字段（与 recommend_search.SKILL_FIELDS 同源；这里只用于机制文本提取）
+PROFILE_SKILL_FIELDS = ("norSkillNo", "ultSkillNo", "ultSuperSkillNo", "heroSkillNo",
+                        "psychicsSkillNo", "legendSkillNo", "dragonJobSkillNo",
+                        "largeSkillNo", "yuanLiSkillNo", "transformSkillNo")
+
+#: 机制重叠分权重：目标与候选的机制标签 Jaccard × 该权重（上限 2.5，严格小于同属性 4.0）
+MECHANISM_WEIGHT = 2.5
+
+#: 阶位对齐权重：升级温和加分（每档 0.6、封顶 1.8），降阶惩罚（每档 0.9、封顶 3.0）。
+#: 降阶惩罚上限 3.0 仍小于「同属性 4.0」，保证结构信号（属性/职业）继续压过阶位信号。
+TIER_UP_WEIGHT = 0.6
+TIER_UP_CAP = 1.8
+TIER_DOWN_WEIGHT = 0.9
+TIER_DOWN_CAP = 3.0
+
+
+def _era_of(name):
+    """官方名称 → 时代标记（`[灵初]` 等）；没有标记或标记不在表里返回空串。"""
+    match = _ERA_MARK.match(str(name or ""))
+    if not match:
+        return ""
+    mark = match.group(1).strip()
+    return mark if mark in ERA_TIERS else ""
+
+
+def _skill_text_of(src, race):
+    """一个精灵（含皮肤归并）自身全部官方技能文本 → 一段文本（技能表 name+desc + 词条展开）。
+
+    与 `recommend_search.skill_texts` 同口径但彼此独立（避免候选层反向依赖搜索层）：
+    皮肤记录自己的技能号优先，缺失再看 `groupRaceId` 本体；描述里出现的 `[词条]`
+    再追加词条原文，这样「免疫初级负面效果」这类写在词条里的机制也能命中。
+    """
+    dictionary = (src or {}).get("dictionary") or {}
+    pet = dictionary.get(str(race)) or {}
+    base = _as_int(pet.get("groupRaceId")) or _as_int(race)
+    group = dictionary.get(str(base)) or {}
+    skills = (src or {}).get("skills") or {}
+    parts = []
+    for field in PROFILE_SKILL_FIELDS:
+        for record in (pet, group):
+            skill_id = _as_int(record.get(field))
+            if not skill_id:
+                continue
+            item = skills.get(str(skill_id)) or {}
+            parts.append(str(item.get("name") or ""))
+            parts.append(str(item.get("desc") or ""))
+    text = " ".join(parts)
+    entries = (src or {}).get("entries") or {}
+    if entries and "[" in text:
+        for name, item in entries.items():
+            if not isinstance(item, dict):
+                continue
+            if ("[" + str(name) + "]") in text:
+                text += " " + str(item.get("desc") or "")
+    return text
+
+
+def _tag_hits(text, rules=None):
+    """技能文本 → 命中的机制标签列表（按 MECHANISM_TAGS 顺序，去重、确定性）。"""
+    rules = rules if rules is not None else MECHANISM_RULES
+    out = []
+    for tag in MECHANISM_TAGS:
+        for rule in rules.get(tag) or ():
+            word = rule[0]
+            qualifiers = rule[1] if len(rule) > 1 else ()
+            if word not in text:
+                continue
+            if qualifiers and not any(qual in text for qual in qualifiers):
+                continue
+            out.append(tag)
+            break
+    return out
+
+
+def _build_profile(src, race):
+    """本体 → 只读静态画像（`tier`/`tags`/`quality`/`era`/`name`）。"""
+    dictionary = (src or {}).get("dictionary") or {}
+    pet = dictionary.get(str(race)) or {}
+    base = _as_int(pet.get("groupRaceId")) or _as_int(race)
+    group = dictionary.get(str(base)) or pet
+    quality = str(group.get("quality") or pet.get("quality") or "").strip()
+    name = str(group.get("orgName") or pet.get("orgName") or "")
+    era = _era_of(name)
+    tier = int(QUALITY_TIERS.get(quality, 0)) + int(ERA_TIERS.get(era, 0))
+    text = _skill_text_of(src, race)
+    tags = _tag_hits(text)
+    if _as_int(group.get("heroSkillNo")) or _as_int(pet.get("heroSkillNo")):
+        tags.append("英雄技")
+    return {"race": base, "name": name, "quality": quality, "era": era, "tier": tier,
+            "tags": tuple(sorted(tags)), "text_chars": len(text)}
+
+
+def unit_profile(src, race):
+    """单只精灵的形态/机制画像（只读官方静态数据，按 `src` 缓存，避免重复解析）。
+
+    返回 `{race, name, quality, era, tier, tags}`；资源缺失或结构异常时返回全 0/空画像，
+    绝不抛异常（替换评分不能因为图鉴缺一只就崩）。
+    """
+    empty = {"race": race, "name": str(race), "quality": "", "era": "", "tier": 0,
+             "tags": (), "text_chars": 0}
+    if not isinstance(src, dict):
+        return empty
+    cache = src.get("_unit_profile_cache")
+    if not isinstance(cache, dict):
+        cache = {}
+        src["_unit_profile_cache"] = cache
+    key = str(race)
+    profile = cache.get(key)
+    if profile is None:
+        try:
+            profile = _build_profile(src, race)
+        except (KeyError, TypeError, ValueError):
+            profile = dict(empty)
+        cache[key] = profile
+    return profile
+
+
+def _tag_overlap(left, right):
+    """两组机制标签的 Jaccard；任一侧为空时返回 0.0（「都没有标签」不等于「完全匹配」）。"""
+    left = set(left or ())
+    right = set(right or ())
+    if not left or not right:
+        return 0.0
+    return float(len(left & right)) / float(len(left | right))
+
+
+def _tier_score(target_tier, candidate_tier):
+    """阶位对齐分：目标无阶位信息时恒 0（保持旧口径）；升级温和加分、降阶按档惩罚。"""
+    target_tier = int(target_tier or 0)
+    candidate_tier = int(candidate_tier or 0)
+    if target_tier <= 0:
+        return 0.0
+    if candidate_tier >= target_tier:
+        return min(TIER_UP_CAP, TIER_UP_WEIGHT * float(candidate_tier - target_tier))
+    gap = target_tier - candidate_tier
+    return -min(TIER_DOWN_CAP, TIER_DOWN_WEIGHT * float(gap))
+
+
 # ---------------------------------------------------------------- 迁移 / 替换
 
 def _record_of(bases, race):
@@ -547,17 +718,29 @@ def _record_of(bases, race):
 
 
 def _substitute(bases, by_base, used, target_race, allowed, full=None, power_of=None,
-                protected=()):
-    """缺失本体的安全替换：同属性优先(+4)、同职业大类次之(+2)、归一化战力(0~3)、确定性排序。
+                protected=(), src=None):
+    """缺失本体的安全替换：同属性(+4)、同职业大类(+2)、机制重叠(0~2.5)、阶位对齐(±)、战力(0~3)。
 
     Phase 2（P0-2）：旧实现从 race_info() 取 attributes/job，而 race_info 只保留
     name/quality/base/sex 四个键 ⇒ 两项评分恒为 0，实际退化成「战力最高」。现在改从
     full（roster_maps_full 的原始图鉴记录）取；战力改用调用方统一的 power_of（power_max 优先），
     并压缩到 0~3，避免「战力」压过「属性/职业」这两项结构信号。
+
+    R2-B3（形态/机制感知）：再叠加两项**纯静态官方数据**信号（`src` 给定时才启用，缺省行为零变化）：
+
+    - 机制职能重叠 `MECHANISM_WEIGHT × Jaccard(目标tags, 候选tags)`（0~2.5）：避免拿「没有核心机制」
+      的精灵顶替高阶关键功能位（冻结/驱散/复生/护盾/通灵各有各的职能）；
+    - 阶位对齐 `_tier_score`（升级 +0.6/档、封顶 +1.8；降阶 −0.9/档、封顶 −3.0）：避免拿低时代/
+      低品质形态顶替高阶关键位，但不禁止（降阶惩罚上限 3.0 < 同属性 4.0，结构信号仍占先）。
     """
     target = _record_of(full if full is not None else bases, target_race)
     target_element = str(target.get("attributes") or "").strip()
     target_job = str(target.get("job") or "").strip()[:1]
+    target_profile = unit_profile(src, target_race) if src is not None else None
+    profiles = {}
+    if src is not None:
+        for race in sorted(full if full is not None else ()):  # 只在替换池上算，确定性且省时
+            profiles[race] = unit_profile(src, race)
     powers = {}
     for base in by_base:
         if base in used or base not in allowed or base in protected:
@@ -584,11 +767,43 @@ def _substitute(bases, by_base, used, target_race, allowed, full=None, power_of=
             score += 4.0
         if target_job and job and job == target_job:
             score += 2.0
+        if target_profile is not None:
+            candidate_profile = profiles.get(base) or unit_profile(src, base)
+            score += MECHANISM_WEIGHT * _tag_overlap(target_profile.get("tags"),
+                                                     candidate_profile.get("tags"))
+            score += _tier_score(target_profile.get("tier"), candidate_profile.get("tier"))
         score += 3.0 * (powers[base] / max_power)
         key = (round(score, 6), round(powers[base], 6), -base)
         if best_key is None or key > best_key:
             best, best_key = base, key
     return best
+
+
+def substitute_reason(bases, target_race, replacement, full=None, src=None):
+    """替换理由（可观测、写进 notes）：属性/职业/机制/阶位/战力逐项对齐情况。
+
+    只读静态官方数据，返回人读中文串（不含任何对局结果）；调用方把它拼进替换摘要里，
+    **不改既有 JSON 字段的形状**（notes 本来就是字符串列表）。
+    """
+    target = _record_of(full if full is not None else bases, target_race)
+    picked = _record_of(full if full is not None else bases, replacement)
+    parts = []
+    target_element = str(target.get("attributes") or "").strip()
+    picked_element = str(picked.get("attributes") or "").strip()
+    if target_element and picked_element:
+        parts.append("同属性" if target_element == picked_element else "异属性")
+    target_job = str(target.get("job") or "").strip()[:1]
+    picked_job = str(picked.get("job") or "").strip()[:1]
+    if target_job and picked_job:
+        parts.append("同职业" if target_job == picked_job else "异职业")
+    if src is not None:
+        target_profile = unit_profile(src, target_race)
+        picked_profile = unit_profile(src, replacement)
+        shared = sorted(set(target_profile.get("tags") or ()) & set(picked_profile.get("tags") or ()))
+        parts.append("机制重叠 %s" % ("、".join(shared) if shared else "无"))
+        parts.append("阶位 %d→%d" % (int(target_profile.get("tier") or 0),
+                                    int(picked_profile.get("tier") or 0)))
+    return "；".join(parts)
 
 
 def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of=None, bases=None,
@@ -634,7 +849,7 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
         replacement = None
         if allow_substitute:
             replacement = _substitute(bases, by_base, seat_used, base or item["race"], allowed_bases,
-                                      full=full, power_of=power_of)
+                                      full=full, power_of=power_of, src=src)
         if replacement is None:
             return None, ["缺少本体 %s 且找不到可用替换" % (base or item["race"])]
         seat_used.add(replacement)
@@ -642,6 +857,10 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
         notes.append("%d 号格：%s → 替换为 %s"
                       % (item["slot"] + 1, _name_of(full or bases, base or item["race"]),
                          _name_of(full or bases, replacement)))
+        # R2-B3：替换理由可观测（属性/职业/机制重叠/阶位对齐），不改既有 notes 结构
+        reason = substitute_reason(bases, base or item["race"], replacement, full=full, src=src)
+        if reason:
+            notes.append("  替换依据（%s）：%s" % (_name_of(full or bases, replacement), reason))
         substitutions += 1
     links = []
     summoners = ((src.get("summon_coeffs") or {}).get("summoners") or {})
@@ -1213,7 +1432,7 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
             if len(candidates) >= max_candidates:
                 break
             filled, fill_notes = backfill_lineup(plan, full, by_base, base_of, main_limit,
-                                                 power_of=power_of)
+                                                 power_of=power_of, src=src)
             if filled is None or len(filled["mains"]) < main_limit:
                 continue
             label = ("模板补位" if kind == "template"
@@ -1255,7 +1474,7 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
     return candidates, stats
 
 
-def backfill_lineup(plan, full, by_base, base_of, main_limit, power_of=None):
+def backfill_lineup(plan, full, by_base, base_of, main_limit, power_of=None, src=None):
     """欠编阵容 → 补到 main_limit 只主精灵（返回新规格与中文说明；补不齐返回 None）。
 
     Phase 2（P1-3）：只挑**未上阵且不与既有本体冲突**的可用本体，评分与 `_substitute` 同源
@@ -1301,7 +1520,7 @@ def backfill_lineup(plan, full, by_base, base_of, main_limit, power_of=None):
                     probe_race = race
                     break
         replacement = _substitute(full or {}, by_base, used, probe_race, allowed,
-                                  full=full, power_of=power_of)
+                                  full=full, power_of=power_of, src=src)
         if replacement is None:
             break
         slot = free_slots.pop(0)
