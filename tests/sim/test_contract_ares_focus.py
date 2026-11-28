@@ -47,7 +47,8 @@ def test_ares_ult_207397_grants_shield_but_not_focus():
     assert skill["id"] == 207398
     eng.execute(eng.units["0:1"], "ultimate", skill)
     shields = [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"]
-    assert shields == [1500], "floor(1000 × 150%%) = 1500：%r" % (shields,)
+    # 2026-11-28 实机 xf-1-2 #039 证实按阿瑞斯自身基础生命（base="owner"）算盾：4000 × 150% = 6000
+    assert shields == [6000], "floor(4000 × 150%%) = 6000：%r" % (shields,)
     # 关键断言：7397 的原文里没有[集中·全体]，因此这里不能出现集中
     assert not eng.statuses.has("0:2", "集中·全体")
     assert not eng.statuses.has("0:1", "集中·全体")
@@ -73,7 +74,8 @@ def test_ares_normal_107397_grants_half_shield_only_in_form():
     assert skill["id"] == 107398
     eng.execute(eng.units["0:1"], "normal", skill)
     shields = [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"]
-    assert shields == [1000], "floor(2000 × 50%%) = 1000：%r" % (shields,)
+    # 2026-11-28 实机 xf-1-2 #039 证实按阿瑞斯自身基础生命（base="owner"）算盾：4000 × 50% = 2000
+    assert shields == [2000], "floor(4000 × 50%%) = 2000：%r" % (shields,)
     assert not eng.statuses.has("0:2", "集中·全体")
 
 

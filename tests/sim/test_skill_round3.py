@@ -354,8 +354,9 @@ def test_ares_7397_legend_shield_limit_and_ult_support():
     revives = eng.statuses.get_all("0:2", "死亡复生")
     assert len(revives) == 3
     assert all(item.charges == 1 and item.params["base_hp"] == 4000 for item in revives)
-    # 同回合第二次超杀时阿瑞斯在圣盾形态（只有前 3 个大回合会变身）：辅助气势最高神攻，150% 被辅助者基础生命
-    assert [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"] == [1500] * 3
+    # 同回合第二次超杀时阿瑞斯在圣盾形态（只有前 3 个大回合会变身）：辅助气势最高神攻，
+    # 2026-11-28 实机 xf-1-2 #039 证实按阿瑞斯自身基础生命（base="owner"）150% 算盾：4000 × 150% = 6000
+    assert [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"] == [6000] * 3
 
 
 # ---- 极 7532：继承契约天命、变身为契约精灵 ----
@@ -440,7 +441,8 @@ def test_ares_shield_form_does_not_attack_and_uses_form_skill():
     hits_before = sum(1 for e in eng.log if e["type"] == "伤害")
     eng.execute(u, "ultimate", form_skill)                             # 第二次（同回合）：不攻击，只辅助神攻
     assert sum(1 for e in eng.log if e["type"] == "伤害") == hits_before
-    assert [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"] == [1500]
+    # 2026-11-28 实机 xf-1-2 #039 证实按阿瑞斯自身基础生命（base="owner"）150% 算盾：4000 × 150% = 6000
+    assert [e["value"] for e in eng.log if e["type"] == "灵盾" and e["unit"] == "0:2"] == [6000]
 
 
 def test_first_and_rest_target_multipliers():

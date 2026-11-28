@@ -262,6 +262,41 @@ def test_morph_action_rule_reads_action_start_snapshot():
     assert engine.resources[0]["通灵之魂"]["value"] == 2
 
 
+def test_806248_transform_rules_dodge_no_attack_and_same_turn_chain():
+    """2026-11-28 真机回归锁（verify-20261128-transform xf-3-1/2）：
+    1) 受击 +1 仅命中（含盾吸）触发，闪避（outcome='闪避'）不给魂；
+    2) 纯辅助无攻击形态技（current_action_no_attack=True，如 7434 圣剑形态 107435/207435）不触发 +2；
+    3) 同一完整回合内同一单位的连携/连击链只给 1 次 +2，不双计 +4。"""
+    engine = battle("己阵处于变身状态的精灵，完整出手后获得2点通灵之魂，受到攻击后获得1点通灵之魂")
+    ally, enemy = engine.units["0:2"], engine.units["1:3"]
+    engine.add_status(ally.uid, Status("圣剑形态", "测试"), "测试")
+    # 1. 闪避受击不给魂；命中受击给 +1
+    dodged = dict(hit_event(1.0), outcome="闪避")
+    engine.fire("受击后", actor=enemy, target=ally, event_damage=0, event_hit=dodged)
+    assert engine.resources[0].get("通灵之魂", {}).get("value", 0) == 0
+    engine.fire("受击后", actor=enemy, target=ally, event_damage=100, event_hit=hit_event(1.0))
+    assert engine.resources[0]["通灵之魂"]["value"] == 1
+    # 2. 纯辅助无攻击形态技（no_attack）不给 +2
+    engine.current_action_no_attack = True
+    engine.fire("出手结算后", actor=ally)
+    engine.current_action_no_attack = False
+    assert engine.resources[0]["通灵之魂"]["value"] == 1
+    # 3. 同一完整回合内同一变身单位连续出手 2 次（连携储备/连击）仅记 1 次 +2
+    engine.begin_turn(0, ally.uid)
+    engine.turn_actors[0].append(ally.uid)
+    engine.fire("出手结算后", actor=ally)
+    engine.turn_actors[0].append(ally.uid)
+    engine.fire("出手结算后", actor=ally)
+    assert engine.resources[0]["通灵之魂"]["value"] == 3
+    engine.end_turn(0)
+    # 下一完整回合再次出手照常 +2
+    engine.begin_turn(0, ally.uid)
+    engine.turn_actors[0].append(ally.uid)
+    engine.fire("出手结算后", actor=ally)
+    assert engine.resources[0]["通灵之魂"]["value"] == 5
+    engine.end_turn(0)
+
+
 def test_dodge_damage_rule_remains_explicitly_unsupported():
     rule = {"type": "伤害累计", "side": "攻击", "event": "闪避", "per": 1.0, "n": 1}
     assert "伤害累计" in IMPLEMENTED

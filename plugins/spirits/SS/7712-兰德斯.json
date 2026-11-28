@@ -20,7 +20,10 @@
           "effect": "加状态",
           "name": "变身",
           "tags": [],
-          "max_stacks": 1
+          "max_stacks": 1,
+          "params": {
+            "morph_element": "27"
+          }
         },
         {
           "effect": "加状态",

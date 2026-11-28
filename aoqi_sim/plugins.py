@@ -15,7 +15,7 @@ from .miracle import MIRACLE_NAMES
 from .model import CONTRACT_KINDS
 from .query import query_units, validate_query
 from .rules.target import POWER_MAX_FALLBACK_HINT, POWER_MAX_WHITEBOARD_HINT, WHITEBOARD_POWER_MAX
-from .status import DURATION_UNITS, PER_ACTION, REPORT_BUFF_IDS, is_no_action_status
+from .status import DURATION_UNITS, PER_ACTION, REPORT_BUFF_IDS, TRANSFORMED_STATUSES, is_no_action_status
 
 TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻击前", "受击", "受击后", "闪避后", "获得无法行动", "获得状态后",
            "击杀", "首次死亡", "出手后", "出手结算后", "完整回合结束", "完整回合结束后", "大回合结束", "通灵", "回血后",
@@ -111,9 +111,7 @@ _ENEMY_HIGHEST_CURRENT_HP_SELECTOR = re.compile(r"^敌阵生命值最高的?([1-
 # 「相邻」= 正交四邻域（同横排左右、同纵列前后，不含对角）；「变身状态」沿用仓库既有三类口径
 # （变身 / 变身契约 / 龙形态，见 psychic_runtime._is_transformed）。随机抽取走引擎确定性 RNG（_random_pick）。
 _OWN_ADJACENT_TRANSFORMED_SELECTOR = re.compile(r"^己阵与自身相邻的?随机([1-9])位处于变身状态的存活精灵$")
-# 「处于变身状态」的状态名（与下面定义的 MORPH_STATUS / TRANSFORM_STATUS、psychic_runtime.FORM_STATUS
-# 同一口径；这里写字符串字面量，因为 MORPH_STATUS 在本模块后面才定义）
-TRANSFORMED_STATUSES = ("变身", "变身契约", "龙形态")
+# 「处于变身状态」的状态名统一从 aoqi_sim.status.TRANSFORMED_STATUSES 导入（见文件顶部）
 # 「令自身与[爱侣]精灵获得…」（恋人 7255 超杀）：[X] 为状态名，选持有者与该状态的己方存活持有者
 _SELF_AND_STATUS_HOLDERS = re.compile(r"^自身及持有\[([^\]]+)\]的存活精灵$")
 # 「己阵存活带[灵初奇迹团队]生命值上限最高1位」（阿瑞斯的灵之奇迹）：先按标签筛存活单位，再取生命上限最高的 N 位

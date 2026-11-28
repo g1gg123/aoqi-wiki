@@ -620,6 +620,63 @@ def test_307690_healed_target_row_gets_gem_sword(
     assert not run.has_status("0:7700", "果宝七星剑"), "不应错发到授予者 7690 所在的 x=0 横排"
 
 
+def test_7434_holy_sword_form_counts_as_transformed_for_807712_and_link(
+        make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races, lingchu_races):
+    """实机 v27-b1/b3/r2-b #008 回归锁：7434 变身[圣剑形态]必须同时触发：
+    ① 807712 规则 2「己阵精灵变身后 +4 魂」；
+    ② 807712 规则 3「回合结束变身存活数」计数；
+    ③ 7712 天命 3「与自身相邻处于变身状态的存活精灵获得[连携]」。"""
+    unit, texts = _spirit(make_unit, entry_ids, handler_races, lingchu_races, R7712, 4, "0:7712")
+    spec = _bind_psychic(unit, texts, 807712)
+    spec["trigger"]["n"] = 999
+    spec["cap"] = 999
+    ally_sword = make_unit(7434, slot=7, uid="0:7434", hp=BASE_HP, element="25")
+    ally_other = make_unit(7150, slot=1, uid="0:7150", hp=BASE_HP, element="27")
+    enemy = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)
+    battle = make_battle([unit, ally_sword, ally_other, enemy])
+    helpers.set_soul(battle, 0, 0, cap=999)
+    run = open_battle(battle)
+    run.require()
+    helpers.start_round(run, 1)
+    # 7434 进入圣剑形态 → 立刻触发 807712 变身后 +4 魂
+    run.engine.add_status("0:7434", Status("圣剑形态", "E2E"), "E2E")
+    assert _soul(run) == 4, _soul(run)
+    # 与另一位变身态（龙形态）凑齐 2 位 → 回合结束规则 3 +2 魂
+    run.engine.add_status("0:7150", Status("龙形态", "E2E"), "E2E")
+    assert _own_turn_gain(run) == 2, "圣剑形态 + 龙形态 = 2 位变身存活，应 +2 魂"
+    # 仅保留 0:7434 为变身态，7712 通灵时应精准给相邻 0:7434 发[连携]
+    run.engine.remove_status("0:7150", "龙形态", "E2E")
+    run.engine.trigger_psychic(0, "0:7712", "E2E")
+    assert run.has_status("0:7434", "待发连携"), run.status_names("0:7434")
+    assert not run.has_status("0:7150", "待发连携"), run.status_names("0:7150")
+
+
+def test_7712_shrimp_morph_switches_element_22_to_27_and_restores(
+        make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races, lingchu_races):
+    """实机 v27-r2-b #011/#018 回归锁：7712（神水 22）通灵形态出手后变身无极神虾切为神无极（27），
+    下一次出手开始先解除变身并还原为神水（22）；若中途被第三方改属性则不覆盖回滚。"""
+    unit, _ = _spirit(make_unit, entry_ids, handler_races, lingchu_races, R7712, 0, "0:7712")
+    unit["element"] = "22"
+    enemy = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)
+    run = open_battle(make_battle([unit, enemy]))
+    run.require()
+    run.engine.change_race("0:7712", R7712, "通灵形态", form=True, emit_unchanged=True)
+    helpers.start_round(run, 1)
+    assert run.unit("0:7712").element == "22"
+    helpers.act(run, "0:7712", "normal")
+    assert run.has_status("0:7712", "变身")
+    assert run.unit("0:7712").element == "27", "变身无极神虾后应切为神无极(27)"
+    # 解除变身时还原为 22
+    run.engine.remove_status("0:7712", "变身", "测试解除")
+    assert run.unit("0:7712").element == "22", "解除变身后应还原为神水(22)"
+    # 若变身期间被第三方改写为 23（神火），解除变身不覆盖第三方属性
+    helpers.act(run, "0:7712", "normal")
+    assert run.unit("0:7712").element == "27"
+    run.engine.change_element("0:7712", "23", "第三方改属性")
+    run.engine.remove_status("0:7712", "变身", "测试解除")
+    assert run.unit("0:7712").element == "23", "中途被第三方改属性后解除变身不应误回滚"
+
+
 def test_7712_real_server_psychic_loop_gains_4_plus_5_on_immediate_turn(
         make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races, lingchu_races):
     """实机 v27-b1/b2/b3 回归锁：7712 + 2 位变身队友触发通灵后，立即回合变身(+4) + 回合结束(+5) 稳定停在 9 魂，不自循环。"""
@@ -649,3 +706,24 @@ def test_7712_real_server_psychic_loop_gains_4_plus_5_on_immediate_turn(
     assert _soul(run) == 9, _soul(run)
     assert run.shield("0:7712") == int(0.8 * BASE_HP), run.shield("0:7712")
     assert len([e for e in run.events("通灵") if e.get("unit") == "0:7712"]) == 1
+
+
+def test_7397_holy_shield_form_uses_owner_base_hp_for_ally_shield(
+        make_unit, make_dummy, make_battle, open_battle, entry_ids, handler_races, lingchu_races):
+    """实机 xf-1-2 #039 回归锁：7397 圣盾形态普攻 107398 辅助 10 亿血白板神攻时，
+    灵盾值严格按 7397（owner）自身 50% 基础生命上限结算（base='owner'），而非目标 10 亿血的 50%。"""
+    ares, _ = _spirit(make_unit, entry_ids, handler_races, lingchu_races, 7397, 7, "0:7397", hp=4_044_420)
+    whiteboard = make_dummy(team=0, slot=3, uid="0:wb", hp=1_000_000_000, element="27")
+    whiteboard["job"] = "22"
+    enemy = make_dummy(team=1, slot=0, uid="1:900", hp=5 * 10 ** 8)
+    run = open_battle(make_battle([ares, whiteboard, enemy]))
+    run.require()
+    helpers.start_round(run, 1)
+    run.unit("0:wb").vigour = 150
+    # 7397 先进入圣盾形态，再以圣盾形态普攻（107398，no_attack）辅助高气势白板神攻
+    run.engine.add_status("0:7397", Status(
+        "圣盾形态", "E2E", tags=("正面",),
+        params={"no_attack": 1, "form_skill_offset": 1},
+    ), "E2E")
+    helpers.act(run, "0:7397", "normal")
+    assert run.shield("0:wb") == int(0.5 * 4_044_420), run.shield("0:wb")

@@ -30,8 +30,8 @@ from .rules.judge import Judge
 from .rules.order import TurnQueue, first_side, queue_members
 from .rules.target import (apply_focus, depth_of, pick_by_rule, pick_rest_random, pick_single,
                            pick_with_status)
-from .status import (CLEAR_ON_ROUND, PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, WIDE_ATTACK_STATUS, Status,
-                     StatusBook, is_no_action_status)
+from .status import (CLEAR_ON_ROUND, PER_ACTION, REMOVE_ON_UNBLOCKED_HIT, TRANSFORMED_STATUSES,
+                     WIDE_ATTACK_STATUS, Status, StatusBook, is_no_action_status)
 
 # ---- 时代包（EraPack）：微内核从 self.era 读时代策略 ----
 # 灵初专属常量的权威定义已迁到 aoqi_sim/eras/lingchu.py；本模块仍 re-export 同名常量，
@@ -219,6 +219,7 @@ class Engine(object):
         self.current_action_multiplier = None
         self.current_target_count = 0             # 本次出手的实际受击目标数量（重放时可取战报值）
         self.current_action_critical = False       # 本次完整出手是否至少触发一次暴击
+        self.current_action_no_attack = False      # 本次出手是否为纯辅助无攻击形态技能（圣剑/圣盾形态）
         self.team_round_effects = []               # 独立计数的阵营回合末效果实例
         self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
         self.current_restrained_multiplier = 0.0  # 本次出手全部克制攻击段的倍率合计
@@ -1774,10 +1775,10 @@ class Engine(object):
         """
         # 出手开始时记录「是否已变身」快照（第 2 批 C）：同一次「出手结算后」钩子里先结算的插件可能刚挂上
         # [变身契约]，排在后面的、从契约继承来的「出手后」子句读快照就不会把这次出手当成已变身。
-        # 变身状态 = [变身契约] 或 [龙形态]（与 plugins.matches 的 owner.transformed 同一口径）；
-        # [龙形态] 在大回合开始时挂上，快照里自然是已变身，行为不变。
-        transformed_at_start = (self.statuses.has(u.uid, TRANSFORM_STATUS)
-                                or self.statuses.has(u.uid, "龙形态"))
+        # 变身状态快照覆盖 TRANSFORMED_STATUSES 中除 MORPH_STATUS 外的全部形态（变身契约 / 龙形态 / 圣剑形态 / 圣盾形态）；
+        # MORPH_STATUS（变身）可能在随后的 prepare_action（出手开始）被 6248 潮汐之力解除，故仍由调用方结合实时状态判定。
+        transformed_at_start = any(self.statuses.has(u.uid, name)
+                                   for name in TRANSFORMED_STATUSES if name != MORPH_STATUS)
         # 本次出手里刚阵亡的单位（[待发连携]结算用：同记录阵亡、下一条记录被复活的持有者也要把连携排上，
         # E 系列第 2 轮 R6）
         self.deaths_this_action = set()
@@ -1833,6 +1834,7 @@ class Engine(object):
                                               params=dict(pre.get("params") or {})), "强化出手")
         self._effective_targets = set()
         prev, self.acting_extra = self.acting_extra, extra
+        prev_no_attack, self.current_action_no_attack = self.current_action_no_attack, bool(skill.get("no_attack"))
         prev_vigour_before = self.current_vigour_before
         prev_crit_bonus = u.active_crit_bonus
         prev_multiplier = u.active_multiplier
@@ -1892,6 +1894,7 @@ class Engine(object):
                             event["shared_pool"] = consumed
                 finally:
                     self.acting_extra = prev
+                    self.current_action_no_attack = prev_no_attack
                     self.current_vigour_before = prev_vigour_before
                     u.active_crit_bonus = prev_crit_bonus
                     u.active_multiplier = prev_multiplier
@@ -3642,6 +3645,16 @@ class Engine(object):
                                       self._params(entry, given, "动态状态 %s" % status.name)))
         if status.name == "元素共鸣" and outcome != "immune":
             self._activate_status_entry(uid, status.name)
+        if outcome != "immune" and status.params.get("morph_element") is not None:
+            # 临时变身附带属性切换（如 7712/7704 变身无极神虾 4856 切为神无极 ca=27，v27-r2-b #011/#018 实证）：
+            # 记下变身前属性，待该状态移除且当前属性仍为变身属性时自动还原（不覆盖中途第三方改属性）。
+            morph_el = str(status.params["morph_element"])
+            current_el = self.units[uid].element
+            for s in self.statuses.get_all(uid, status.name):
+                if s.params.get("morph_element") == status.params["morph_element"] and "origin_element" not in s.params:
+                    s.params["origin_element"] = current_el
+            if current_el != morph_el:
+                self.change_element(uid, morph_el, source)
         if outcome != "immune" and is_no_action_status(status):
             # 事件带本次获得的状态名：「获得[灵力枷锁]后」按原文只能由[灵力枷锁]触发，
             # 不能放宽成任何无法行动状态（第 2 批 D）。通灵收魂规则「敌方无法行动」仍按不带条件的时机。
@@ -3737,22 +3750,41 @@ class Engine(object):
                         "stacks": status.stacks, "source": source})
         return True
 
+    def _restore_morph_element(self, uid, removed, source):
+        """带 morph_element 的临时变身状态移除时还原原属性（当前属性已被第三方改写时不覆盖）。"""
+        unit = self.units.get(uid)
+        if unit is None:
+            return
+        for status in removed:
+            morph_el = status.params.get("morph_element")
+            origin_el = status.params.get("origin_element")
+            if morph_el is None or origin_el is None:
+                continue
+            if unit.element == str(morph_el) and str(origin_el) != str(morph_el):
+                self.change_element(uid, str(origin_el), "%s解除" % source)
+
     def remove_status(self, uid, name, source):
-        shared_keys = {status.shared_key for status in self.statuses.get_all(uid, name)
+        existing = list(self.statuses.get_all(uid, name))
+        shared_keys = {status.shared_key for status in existing
                        if status.shared_key is not None}
         if self.statuses.remove(uid, name) is not None:
             self._emit({"type": "状态结束", "unit": uid, "name": name, "source": source})
             for key in shared_keys:
                 self._forget_shared_status_holder(key, uid)
+            self._restore_morph_element(uid, existing, source)
 
     def remove_status_source(self, uid, name, status_source, source=None):
-        shared_keys = {status.shared_key for status in self.statuses.get_all(uid, name)
-                       if status.source == status_source and status.shared_key is not None}
+        existing = [status for status in self.statuses.get_all(uid, name)
+                    if status.source == status_source]
+        shared_keys = {status.shared_key for status in existing
+                       if status.shared_key is not None}
         if self.statuses.remove_source(uid, name, status_source) is not None:
+            actual_source = status_source if source is None else source
             self._emit({"type": "状态结束", "unit": uid, "name": name,
-                        "source": status_source if source is None else source})
+                        "source": actual_source})
             for key in shared_keys:
                 self._forget_shared_status_holder(key, uid)
+            self._restore_morph_element(uid, existing, actual_source)
 
     def remove_status_instance(self, uid, status, source):
         """只移除一个指定状态实例，供各自计时的独立效果使用。"""
@@ -3763,6 +3795,7 @@ class Engine(object):
         self._emit({"type": "状态结束", "unit": uid, "name": status.name, "source": source})
         if status.shared_key is not None:
             self._forget_shared_status_holder(status.shared_key, uid)
+        self._restore_morph_element(uid, (status,), source)
         return True
 
     def status_source(self, uid, name, source):

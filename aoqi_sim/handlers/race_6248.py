@@ -79,6 +79,7 @@
 队友变 `cr=6375`、6248 本人变 `cr=4856`，两者 `cn=104856 / cu=204856 / ca=27` 完全相同
 （取证见 `docs/research/2026-11-02-兰德斯6248神运天命-建模取证.md` §1.3）。
 """
+from ..status import TRANSFORMED_STATUSES as TRANSFORM_NAMES
 from ..status import Status
 
 SOURCE = "处理器 兰德斯 race6248"
@@ -108,8 +109,7 @@ SHIELD = 800000                              # 「获得80万点灵盾值」
 TAKEN_REDUCTION = 0.6                        # 「2.受伤减少60%」，常驻
 IMMUNE = "神运天命·免疫初级"
 IMMUNE_TAGS = (("初级", "负面"), ("控制",))    # 与 plugins/entries/灵初被动.json 同一标签口径
-# 「处于变身状态」在本仓库包含三类（psychic_runtime._is_transformed 同一口径）：任一类在场都不再触发
-TRANSFORM_NAMES = ("变身", "变身契约", "龙形态")
+# 「处于变身状态」统一从 aoqi_sim.status.TRANSFORMED_STATUSES 导入（alias TRANSFORM_NAMES）
 
 # ---- 6249（无极神虾）形态的普攻 106249／超杀 206249 ----
 FORM_SKILL_IDS = (106249, 206249)             # 第一次通灵后 psychic_runtime.set_skill 换上的两个技能号
