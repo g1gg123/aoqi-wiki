@@ -120,7 +120,7 @@ def select_opponent(capture_dir, capture_file=None, index=None, task=None, uid=N
         if index is None:
             paiwei = [pair for pair in ordered
                       if pair[0]["kind"] == "paiwei"
-                      and eval_mod._as_int(pair[1].get("buff_id")) in (22, 24, 25)]
+                      and eval_mod._as_int(pair[1].get("buff_id")) in arena_config.DEFENSE_BUFF_IDS]
             chosen = paiwei[0] if paiwei else ordered[0]
         else:
             position = int(index)
@@ -146,7 +146,7 @@ def _opponent_order(pair):
     return (0 if item["kind"] == "paiwei" else 1,
             0 if rank is not None else 1,
             rank if rank is not None else 10 ** 6,
-            0 if buff in (22, 24, 25) else 1,
+            0 if buff in arena_config.DEFENSE_BUFF_IDS else 1,
             str(defend.get("uid")))
 
 
@@ -1487,7 +1487,7 @@ def _bans_text(bans):
 
 
 def _defense_buff_text(buff_id, name=None, uid=None):
-    """防御之力展示串：25（多职协同）；没记录写「未记录」；竞技场守阵没有这个概念。"""
+    """防御之力展示串：26（繁花成阵）；没记录写「未记录」；竞技场守阵没有这个概念。"""
     if buff_id is None and name is None:
         if uid is None:
             return "未记录"

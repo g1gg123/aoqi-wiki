@@ -2,7 +2,7 @@
 """Phase 0：实时排位读阵（`16_6_2` 顶层 `bi`）→ `pvp_input` → 引擎，及配套的空阵营/空位告警。
 
 覆盖：
-1. 真实 `capture/` 里带 `bi ∈ {22, 24, 25}` 的排位守阵消息：`opponent_from_message` 保留
+1. 真实 `capture/` 里带 `bi ∈ {22, 24, 26}` 的排位守阵消息：`opponent_from_message` 保留
    `defense_buff`，`pvp_input` 写入 `sources.defense_buff` 并挂上对应场景处理器，开战效果真实生效，
    引擎能正常跑出胜负；
 2. 无 `bi` 的竞技场消息兼容（不出现 `defense_buff`、不挂排位处理器）；
@@ -34,8 +34,9 @@ CACHE_PLAY = os.path.join(ROOT, "cache", "play")
 ROSTER_PATH = os.path.join(ROOT, "output", "roster.json")
 CAPTURE_DIR = os.path.join(ROOT, "capture")
 GAME_PORTS = (8000, 8001)
-BUFF_HANDLERS = {22: "scene:战意强化", 24: "scene:强敌限制", 25: "scene:多职协同"}
-BUFF_CALLBACKS = {22: "_willpower_start", 24: "_strong_enemy_start", 25: "_multi_job_start"}
+# 本赛季（2026-11-27 换季）排位守阵的防御之力：22/24/26；25 多职协同已退场（处理器保留供历史回放）。
+BUFF_HANDLERS = {22: "scene:战意强化", 24: "scene:强敌限制", 26: "scene:繁花成阵"}
+BUFF_CALLBACKS = {22: "_willpower_start", 24: "_strong_enemy_init", 26: "_flower_start"}
 EMPTY_PS = "0#0#0#0#0#0#0#0#0"
 MINUS_ONE_PS = "-1#-1#-1#-1#-1#-1#-1#-1#-1"
 
@@ -93,8 +94,8 @@ def _resource_files():
 
 
 def _sample_message(messages):
-    """任选一条真实的排位守阵（优先 25），避免某份抓包缺某个 bi 时 KeyError。"""
-    for buff in (25, 22, 24):
+    """任选一条真实的排位守阵（优先 26），避免某份抓包缺某个 bi 时 KeyError。"""
+    for buff in (26, 24, 22, 25):
         if buff in messages["paiwei"]:
             return messages["paiwei"][buff]
     return next(iter(messages["paiwei"].values()))
@@ -194,9 +195,14 @@ def test_opponent_from_message_normalizes_buff_spellings():
     assert "defense_buff" not in plain
 
 
+def _scene_api(engine, team):
+    """取某方最后一条场景处理器绑定（HandlerAPI 本体；场景处理器在建引擎时最后追加）。"""
+    return next(item for item in reversed(engine.handler_bindings) if item.team == team)
+
+
 # ---------------------------------------------------------------- 2. 真实排位守阵：装配 + 引擎
 
-@pytest.mark.parametrize("buff_id", [22, 24, 25])
+@pytest.mark.parametrize("buff_id", [22, 24, 26])
 def test_real_ranked_buff_reaches_sources_and_engine(world, messages, buff_id):
     message = copy.deepcopy(messages["paiwei"].get(buff_id))
     if message is None:
@@ -223,13 +229,13 @@ def test_real_ranked_buff_reaches_sources_and_engine(world, messages, buff_id):
     if buff_id == 22:                                # 战意强化：守方全员开战 200 万灵盾
         shields = [unit.shield for unit in engine.units.values() if unit.team == 1]
         assert shields and max(shields) >= 2000000
-    elif buff_id == 24:                              # 强敌限制：敌阵最高战力横排双攻双防 -25 万
+    elif buff_id == 24:                              # 强敌限制：大回合开始敌阵全员双攻 -15 万
+        engine.begin_round(1)
         down = [unit.flat.get("超物攻", 0.0) for unit in engine.units.values() if unit.team == 0]
-        assert any(value <= -250000 for value in down), down
-    else:                                            # 多职协同：职业齐全时给多数职业挂三个状态
-        holders = [uid for uid, unit in engine.units.items()
-                   if unit.team == 1 and engine.statuses.has(uid, "多职协同")]
-        assert holders, "真实 25 号守阵没有挂上[多职协同]"
+        assert any(value <= -150000 for value in down), down
+    else:                                            # 繁花成阵：开战只做条件判定，真实阵容不一定满足
+        assert isinstance(_scene_api(engine, 1)._paiwei_flower_active, bool)
+        engine.begin_round(1)                        # 前 3 个大回合的授予逻辑不报错、能正常推进
 
     # 能正常跑出胜负（另起一份，避免重复 begin）
     fresh = copy.deepcopy(inp)

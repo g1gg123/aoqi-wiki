@@ -48,7 +48,7 @@ def test_mode_presets_contract():
     assert classic.defense_buff_enabled is False
     assert legend.defense_buff_enabled is False
     assert ranked.defense_buff_enabled is True
-    assert list(ranked.defense_buff_ids) == [22, 24, 25]
+    assert list(ranked.defense_buff_ids) == [22, 24, 26]
     assert classic.defense_buff_ids == ()
 
 

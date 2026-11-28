@@ -194,7 +194,7 @@ export async function render(c, query) {
       "防御之力 " + value)));
   biSelect.value = String(state.bi);
   const biRow = el("span", {}, "排位防御之力：", biSelect,
-    el("span", { class: "muted" }, "（22 战意强化 / 24 强敌限制 / 25 多职协同；仅排位赛生效）"));
+    el("span", { class: "muted" }, "（22 战意强化 / 24 强敌限制 / 26 繁花成阵；仅排位赛生效）"));
   const speciesInput = el("input", { type: "text", class: "wide", placeholder: "禁用精灵/本体 raceId，逗号分隔（如 7532,7433）" });
   const heroesInput = el("input", { type: "text", class: "wide", placeholder: "禁用英雄技 ID，逗号分隔（如 307605）" });
   const psychicsInput = el("input", { type: "text", class: "wide", placeholder: "禁用通灵技 ID，逗号分隔" });

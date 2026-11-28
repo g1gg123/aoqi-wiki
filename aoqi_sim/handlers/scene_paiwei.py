@@ -1,8 +1,15 @@
-"""排位赛守阵规则（id 20、22、23、24、25；规则每季可能更换，状态待验证）。
+"""排位赛守阵规则（id 20、22、23、24、25、26；规则每季可能更换，状态待验证）。
 
 id → 处理器的对照表在 `aoqi_sim/paiwei_buffs.py`：新口径按守阵玩家选的防御之力（`16_6_2` 顶层 `bi`）
 只挂一条，走 `register_scene`；`register` 只给旧调用用（仍只启用 20/22/23 三条）。
+
+本赛季（2026-11-27）排位守阵只出现 22 战意强化、24 强敌限制、26 繁花成阵；24 的官方原文整条改写
+（由「削战力之和最高的 1 横排」改为「削敌阵全员双攻与暴击率，最高战力 2 位出手后解除」），
+25 多职协同本季 0 样本、处理器原样保留供历史回放。规格
+`docs/superpowers/specs/2026-11-28-排位新赛季防御之力-design.md`。
 """
+import math
+
 from ..heroes import COUNTED_CONTRACT_KINDS, counted_units
 from ..jobs import BASE_JOBS, base_job
 from ..rules.target import row_of
@@ -10,18 +17,31 @@ from ..status import Status
 
 
 SCENE_IDS = ("scene:专职强化", "scene:战意强化", "scene:同属干扰",
-             "scene:强敌限制", "scene:多职协同")
-# 旧调用 `register` 只启用 2026-10-04 口径的三条（id 20/22/23）；24/25 一律按守阵 buff_id 走 register_scene。
+             "scene:强敌限制", "scene:多职协同", "scene:繁花成阵")
+# 旧调用 `register` 只启用 2026-10-04 口径的三条（id 20/22/23）；24/25/26 一律按守阵 buff_id 走 register_scene。
 LEGACY_SCENE_IDS = SCENE_IDS[:3]
 SOURCE_20 = "排位赛守阵规则 id 20"
 SOURCE_22 = "排位赛守阵规则 id 22"
 SOURCE_23 = "排位赛守阵规则 id 23"
 SOURCE_24 = "排位赛守阵规则 id 24"
 SOURCE_25 = "排位赛守阵规则 id 25"
+SOURCE_26 = "排位赛守阵规则 id 26"
 
-# id 24 强敌限制：选极限战斗力之和最高的 1 横排，双攻双防各减这个定值。
-STRONG_ENEMY_POWER_DOWN = 250000
-STRONG_ENEMY_STATS = ("超物攻", "超魔攻", "超物防", "超魔防")
+# id 24 强敌限制（2026-11-27 新版）：令敌阵全员双攻各降 15 万、暴击率降 60%，
+# 待敌阵极限战斗力最高的 2 位精灵都出手后解除。
+STRONG_ENEMY_ATK_DOWN = 150000
+STRONG_ENEMY_ATK_STATS = ("超物攻", "超魔攻")
+STRONG_ENEMY_CRIT_DOWN = 0.6
+
+# id 26 繁花成阵（2026-11-27 新增）：女精灵 ≥7 且基础职业种类 ≤2 时触发。
+FLOWER_MIN_FEMALES = 7
+FLOWER_MAX_JOB_KINDS = 2
+FLOWER_PREEMPT_ROUNDS = 3
+FLOWER_HEAL_RATE = 0.5
+FLOWER_SHIELD = 1500000
+FLOWER_ABSORB_SOUL = 3
+FLOWER_MAX_PER_ROUND = 4
+FLOWER_MARK = "抢占先机"
 
 # id 25 多职协同：四个基础职业齐全且最多的一种 ≥3 位时，给该职业的精灵三个状态，各持续 6 个己阵完整回合；
 # 其他基础职业的精灵出手后各延长 3 个己阵完整回合：每只其他职业精灵每个大回合各 1 次
@@ -59,11 +79,17 @@ def register_scene(api, scene_id):
         api.on("受击后", _same_element_after_hit)
         api.on("完整回合结束后", _same_element_turn_end)
     elif scene_id == "scene:强敌限制":
-        api.on("开战", _strong_enemy_start)
+        api.on("开战", _strong_enemy_init)
+        api.on("大回合开始", _strong_enemy_round_start)
+        api.on("出手结算后", _strong_enemy_after_action)
     elif scene_id == "scene:多职协同":
         api.on("开战", _multi_job_start)
         api.on("受击后", _multi_job_after_hit)
         api.on("出手结算后", _multi_job_after_action)
+    elif scene_id == "scene:繁花成阵":
+        api.on("开战", _flower_start)
+        api.on("大回合开始", _flower_round_start)
+        api.on("完整回合结束后", _flower_turn_end)
     else:
         raise ValueError("未知排位赛守阵规则：%s" % scene_id)
 
@@ -209,29 +235,70 @@ def _power_of(unit):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def _strong_enemy_start(api, ctx):
-    """开战：令敌阵极限战斗力之和最高的 1 横排所有精灵双攻、双防各降 25 万（不判免疫、不判抵抗）。"""
-    enemies = _enemy_board_units(api)
-    if not enemies:
+def _strong_enemy_init(api, ctx):
+    """开战：只初始化实例状态，保证「大回合开始」之前被检查也安全（规格第 3.1 节）。"""
+    api._paiwei_strong_enemy_applied = []
+    api._paiwei_strong_enemy_watch = set()
+    api._paiwei_strong_enemy_acted = set()
+
+
+def _strong_enemy_state(api):
+    """读三个状态容器；开战钩子还没跑过（例如直接进大回合）时补建，避免 AttributeError。"""
+    if getattr(api, "_paiwei_strong_enemy_applied", None) is None:
+        _strong_enemy_init(api, None)
+    return api._paiwei_strong_enemy_applied
+
+
+def _strong_enemy_clear(api):
+    """解除本大回合已施加的全部减益并清空三个状态容器（可重入：容器本来就空时什么都不做）。"""
+    for uid, stat, delta in list(_strong_enemy_state(api)):
+        api.remove_bonus(uid, stat, delta, "flat", SOURCE_24)
+    api._paiwei_strong_enemy_applied = []
+    api._paiwei_strong_enemy_watch = set()
+    api._paiwei_strong_enemy_acted = set()
+
+
+def _strong_enemy_round_start(api, ctx):
+    """大回合开始：先解除上回合未解除的减益（防叠加刷新），再对敌阵全员施加新的减益。
+
+    新版原文（2026-11-27）：大回合开始时令敌阵所有精灵获得双攻降低 15 万点、暴击率降低 60%，
+    敌阵极限战斗力最高的 2 位精灵分别出手后解除。不判免疫、不判抵抗。
+    """
+    _strong_enemy_clear(api)
+    candidates = _enemy_board_units(api)
+    if not candidates:
         return
-    powers = {unit.uid: _power_of(unit) for unit in enemies}
+    powers = {unit.uid: _power_of(unit) for unit in candidates}
     if all(value is None for value in powers.values()):
-        api.unsupported("强敌限制：敌阵缺极限战斗力，无法选横排", SOURCE_24)
+        api.unsupported("强敌限制：敌阵缺极限战斗力，无法选定战力最高2位精灵", SOURCE_24)
         return
     missing = [uid for uid, value in powers.items() if value is None]
     if missing:
         api.report_power_fallback(
-            "强敌限制：敌阵有 %d 只单位缺极限战斗力，选横排时缺失的按 0 计" % len(missing))
-    by_row = {}
-    for unit in enemies:
-        by_row.setdefault(row_of(unit.slot), []).append(unit)
-    totals = {}
-    for row, units in by_row.items():
-        totals[row] = sum(powers[unit.uid] or 0 for unit in units)
-    best = min(totals, key=lambda row: (-totals[row], row))       # 和最高；并列取横排编号小的
-    for unit in by_row[best]:
-        for stat in STRONG_ENEMY_STATS:
-            api.add_bonus(unit.uid, stat, -STRONG_ENEMY_POWER_DOWN, "flat", SOURCE_24)
+            "强敌限制：敌阵有 %d 只单位缺极限战斗力，选定战力最高2位时缺失的按 0 计" % len(missing))
+    watch = sorted(candidates, key=lambda unit: (-(powers[unit.uid] or 0), unit.slot, unit.uid))[:2]
+    api._paiwei_strong_enemy_watch = set(unit.uid for unit in watch)
+    for unit in api.units(1 - api.team, alive=True):
+        for stat in STRONG_ENEMY_ATK_STATS:
+            api.add_bonus(unit.uid, stat, -STRONG_ENEMY_ATK_DOWN, "flat", SOURCE_24)
+            api._paiwei_strong_enemy_applied.append((unit.uid, stat, -STRONG_ENEMY_ATK_DOWN))
+        api.add_bonus(unit.uid, "暴击率", -STRONG_ENEMY_CRIT_DOWN, "flat", SOURCE_24)
+        api._paiwei_strong_enemy_applied.append((unit.uid, "暴击率", -STRONG_ENEMY_CRIT_DOWN))
+
+
+def _strong_enemy_after_action(api, ctx):
+    """出手结算后：监控的最高战力 2 位**各自**都至少出手 1 次后，立即解除敌阵全员减益。
+
+    只看出手者是否属于 watch，不看次数：目标 1 出手两次而目标 2 一次没出手时不能提前解除。
+    """
+    if not _strong_enemy_state(api):
+        return
+    actor = ctx["actor"]
+    if actor is None or actor.uid not in api._paiwei_strong_enemy_watch:
+        return
+    api._paiwei_strong_enemy_acted.add(actor.uid)
+    if api._paiwei_strong_enemy_watch <= api._paiwei_strong_enemy_acted:
+        _strong_enemy_clear(api)
 
 
 # ---------------------------------------------------------------- id 25 多职协同
@@ -311,3 +378,84 @@ def _multi_job_after_action(api, ctx):
                 extended = True
     if extended:                  # 已到期的不恢复，什么都没延长时不占用额度
         api._paiwei_multi_job_extended.add(key)
+
+
+# ---------------------------------------------------------------- id 26 繁花成阵
+
+def _flower_board_units(api):
+    """己阵当前存活、独立占格的上阵单位（主精灵 + 契约/召唤）。
+
+    同格的神使、异灵、克隆体与天觉契约不独立占格，不算站位候选（规格第 3.2 节）。
+    """
+    out = []
+    for unit in api.units(api.team, alive=True):
+        relation = unit.spec.get("relation")
+        kind = relation.get("kind") if isinstance(relation, dict) else None
+        if kind is None or kind in COUNTED_CONTRACT_KINDS:
+            out.append(unit)
+    return out
+
+
+def _flower_state(api):
+    """读 26 号的激活标记；开战钩子还没跑过时补建，避免 AttributeError。"""
+    if getattr(api, "_paiwei_flower_active", None) is None:
+        api._paiwei_flower_active = False
+        api._paiwei_flower_round = 0
+        api._paiwei_flower_count = 0
+    return api._paiwei_flower_active
+
+
+def _flower_start(api, ctx):
+    """开战：女精灵 ≥7 且基础职业种类 ≤2 时激活（计数口径与英雄技一致）。"""
+    api._paiwei_flower_active = False
+    api._paiwei_flower_round = 0
+    api._paiwei_flower_count = 0
+    counted = _counted_specs(api)
+    if not counted:
+        return
+    if any("sex" not in spec or spec.get("sex") is None for spec in counted):
+        api.unsupported("繁花成阵：己阵单位缺少性别数据，无法统计女精灵数量", SOURCE_26)
+        return
+    females = sum(1 for spec in counted if spec.get("sex") == "女")
+    job_kinds = set(base_job(spec.get("job")) for spec in counted
+                    if base_job(spec.get("job")) in BASE_JOBS)
+    if females >= FLOWER_MIN_FEMALES and 1 <= len(job_kinds) <= FLOWER_MAX_JOB_KINDS:
+        api._paiwei_flower_active = True
+
+
+def _flower_round_start(api, ctx):
+    """前 3 个大回合开始：站位最前与最后的各 1 位获得[抢占先机]（同一单位只授 1 次）。"""
+    if not _flower_state(api) or not (1 <= api.round <= FLOWER_PREEMPT_ROUNDS):
+        return
+    candidates = _flower_board_units(api)
+    if not candidates:
+        return
+    first = min(candidates, key=lambda unit: (unit.slot // 3, unit.slot, unit.uid))
+    last = min(candidates, key=lambda unit: (-(unit.slot // 3), -unit.slot, unit.uid))
+    uids = [first.uid] if first.uid == last.uid else [first.uid, last.uid]
+    for uid in uids:
+        api.add_status(uid, Status(FLOWER_MARK, SOURCE_26, tags=("正面",)), SOURCE_26)
+
+
+def _flower_turn_end(api, ctx):
+    """己阵完整回合结束后：回血、全体灵盾与吸收敌阵通灵之魂各结算 1 次，每大回合最多 4 次。"""
+    if not _flower_state(api) or ctx["event_team"] != api.team:
+        return
+    if api._paiwei_flower_round != api.round:
+        api._paiwei_flower_round = api.round
+        api._paiwei_flower_count = 0
+    if api._paiwei_flower_count >= FLOWER_MAX_PER_ROUND:
+        return
+    api._paiwei_flower_count += 1
+    alive_allies = api.units(api.team, alive=True)
+    if alive_allies:
+        lowest = min(alive_allies, key=lambda unit: (unit.hp, unit.slot, unit.uid))
+        amount = int(math.floor(api.base_hp(lowest.uid) * FLOWER_HEAL_RATE))
+        api.heal(lowest.uid, amount, SOURCE_26)
+    for unit in alive_allies:
+        api.add_shield(unit.uid, FLOWER_SHIELD, SOURCE_26)
+    enemy = 1 - api.team
+    amount = min(FLOWER_ABSORB_SOUL, max(0, api.resource(enemy, "通灵之魂")))
+    if amount > 0:
+        api.change_resource(enemy, "通灵之魂", -amount, SOURCE_26)
+        api.change_resource(api.team, "通灵之魂", amount, SOURCE_26)

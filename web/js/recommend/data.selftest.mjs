@@ -42,6 +42,9 @@ eq("模式 → 场景", D.sceneForMode("arena_legend"), "传奇竞技场");
 eq("场景 → 模式", D.modeForScene("排位赛"), "ranked");
 eq("未知场景 → null", D.modeForScene("切磋"), null);
 eq("防御之力展示", D.biLabel(22), "22");
+eq("本赛季防御之力 26", D.biLabel(26), "26");
+eq("退场防御之力 25", D.biLabel(25), "25 号");
+eq("本赛季 id 表", D.DEFENSE_BUFF_IDS.join(","), "22,24,26");
 eq("未记录防御之力", D.biLabel(null), "未记录");
 
 // ---------------------------------------------------------------- 禁选

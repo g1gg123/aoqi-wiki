@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from aoqi_sim.engine import Engine
 from aoqi_sim.handlers import load_scene_handlers
 from aoqi_sim.presets import build_scene, load_preset
@@ -193,3 +195,240 @@ def test_ranked_preset_has_no_hardcoded_rules():
     assert preset["status"] == "待验证"
     assert "防守方规则按守阵玩家的防御之力" in preset["note"]
     assert "from-report 用 --defense-buff 指定" in preset["note"]
+
+# ---------------------------------------------------------------- id 24 强敌限制（2026-11-27 新版）
+
+def strong(defenders, enemies, rules=("scene:强敌限制",), round_no=1):
+    """守方挂 24 处理器并进入指定大回合（新版效果在「大回合开始」才施加）。"""
+    engine, api = battle(defenders, enemies=enemies, rules=rules)
+    engine.begin_round(round_no)
+    return engine, api
+
+
+def test_strong_enemy_round_start_lowers_all_enemies_and_clears_after_two_watchers():
+    """大回合开始：敌阵全员双攻各 −15 万、暴击率 −60%；最高战力 2 位各出手 1 次后立即解除。"""
+    enemies = [make_unit(0, 1, 0, job=21, power_max=3000000),
+               make_unit(0, 2, 1, job=22, power_max=2000000),
+               make_unit(0, 3, 2, job=23, power_max=1000000)]
+    engine, api = strong([defender(99, 8, 24)], enemies)
+    assert api._paiwei_strong_enemy_watch == {"0:1", "0:2"}
+    for uid in ("0:1", "0:2", "0:3"):
+        unit = api.unit(uid)
+        assert unit.flat["超物攻"] == -150000
+        assert unit.flat["超魔攻"] == -150000
+        assert unit.flat["暴击率"] == pytest.approx(-0.6)
+        assert unit.stat("超物攻") == unit.panel["超物攻"] - 150000
+
+    engine.fire("出手结算后", actor=api.unit("0:1"))
+    assert api.unit("0:2").flat["超物攻"] == -150000          # 另一位还没出手：不得提前解除
+    engine.fire("出手结算后", actor=api.unit("0:1"))           # 同一个出手两次也不能解除
+    assert api.unit("0:2").flat["超物攻"] == -150000
+    engine.fire("出手结算后", actor=api.unit("0:3"))           # 不在监控里的单位出手不算
+    assert api.unit("0:2").flat["超物攻"] == -150000
+    engine.fire("出手结算后", actor=api.unit("0:2"))
+    for uid in ("0:1", "0:2", "0:3"):
+        assert api.unit(uid).flat["超物攻"] == 0
+        assert api.unit(uid).flat["超魔攻"] == 0
+        assert api.unit(uid).flat["暴击率"] == pytest.approx(0.0)
+    assert api._paiwei_strong_enemy_applied == []
+    assert api._paiwei_strong_enemy_watch == set() and api._paiwei_strong_enemy_acted == set()
+    assert not any(item["message"].startswith("强敌限制") for item in engine.unsupported_list)
+
+
+def test_strong_enemy_new_round_refreshes_without_stacking():
+    """上回合未解除的减益在新大回合开始时先还原，再重新施加，不会叠加成 −30 万。"""
+    enemies = [make_unit(0, 1, 0, job=21, power_max=3000000),
+               make_unit(0, 2, 1, job=22, power_max=2000000)]
+    engine, api = strong([defender(99, 8, 24)], enemies)
+    engine.begin_round(2)
+    assert api.unit("0:1").flat["超物攻"] == -150000
+    assert api.unit("0:2").flat["暴击率"] == pytest.approx(-0.6)
+    removes = [event for event in engine.log if event.get("effect") == "解除属性加成"]
+    assert len(removes) == 6                                   # 2 只 × 3 条
+    engine.begin_round(3)
+    assert api.unit("0:1").flat["超物攻"] == -150000
+
+
+def test_strong_enemy_watch_picks_two_highest_powers_only():
+    """监控对象只取最高战力 2 位：第 3 位战力再高也不进入监控，其出手不参与解除判定。"""
+    enemies = [make_unit(0, 1, 0, job=21, power_max=100),
+               make_unit(0, 2, 1, job=22, power_max=200),
+               make_unit(0, 3, 2, job=23, power_max=300)]
+    _engine, api = strong([defender(99, 8, 24)], enemies)
+    assert api._paiwei_strong_enemy_watch == {"0:2", "0:3"}
+
+
+def test_strong_enemy_single_survivor_is_watched_alone():
+    enemies = [make_unit(0, 1, 0, job=21, power_max=3000000)]
+    engine, api = strong([defender(99, 8, 24)], enemies)
+    assert api._paiwei_strong_enemy_watch == {"0:1"}
+    engine.fire("出手结算后", actor=api.unit("0:1"))
+    assert api.unit("0:1").flat["超物攻"] == 0
+
+
+def test_strong_enemy_reports_when_all_power_missing():
+    enemies = [make_unit(0, 1, 0, job=21), make_unit(0, 2, 1, job=22)]
+    engine, api = strong([defender(99, 8, 24)], enemies)
+    assert all(api.unit(uid).flat["超物攻"] == 0 for uid in ("0:1", "0:2"))
+    assert any(item["message"] == "强敌限制：敌阵缺极限战斗力，无法选定战力最高2位精灵"
+               for item in engine.unsupported_list)
+
+
+def test_strong_enemy_counts_missing_power_as_zero():
+    enemies = [make_unit(0, 1, 0, job=21),                      # 缺战力（按 0）
+               make_unit(0, 2, 1, job=22, power_max=1)]
+    engine, api = strong([defender(99, 8, 24)], enemies)
+    assert api._paiwei_strong_enemy_watch == {"0:2", "0:1"}     # 1 > 0，两只都在监控里（不足 2 位时取全部）
+    assert any("缺极限战斗力" in item["message"] and "按 0 计" in item["message"]
+               for item in engine.unsupported_list)
+
+
+def test_strong_enemy_skips_companion_kinds_in_watch():
+    """克隆/异灵/天觉不参与「最高战力 2 位」的选择（神使、契约/召唤照旧算）。"""
+    enemies = [make_unit(0, 1, 0, job=21, power_max=100),
+               make_unit(0, 2, 1, job=22, power_max=100,
+                         relation={"kind": "契约", "owner": "0:1"}),
+               make_unit(0, 3, 2, job=23, power_max=999999,
+                         relation={"kind": "克隆", "owner": "0:1"})]
+    _engine, api = strong([defender(99, 8, 24)], enemies)
+    assert api._paiwei_strong_enemy_watch == {"0:1", "0:2"}
+
+
+# ---------------------------------------------------------------- id 26 繁花成阵
+
+def flower_units(females=7, job=21, extra=None):
+    units = [defender(10 + index, index, job, sex="女") for index in range(females)]
+    return units if extra is None else units + extra
+
+
+def test_flower_activates_only_with_seven_females_and_at_most_two_job_kinds():
+    _engine, api = battle(flower_units(7), rules=("scene:繁花成阵",))
+    assert api._paiwei_flower_active is True
+
+    _engine, api = battle(flower_units(6), rules=("scene:繁花成阵",))
+    assert api._paiwei_flower_active is False
+
+    mixed = [defender(10 + index, index, 21) for index in range(7)]
+    mixed.append(defender(20, 7, 22))
+    mixed.append(defender(21, 8, 23))
+    _engine, api = battle(mixed, rules=("scene:繁花成阵",))
+    assert api._paiwei_flower_active is False              # 基础职业 3 种 > 2
+
+    male = [defender(10 + index, index, 21) for index in range(7)]
+    male.append(defender(20, 7, 21, sex="女"))
+    male[0]["sex"] = "男"
+    male[1]["sex"] = "男"
+    _engine, api = battle(male, rules=("scene:繁花成阵",))
+    assert api._paiwei_flower_active is False              # 只有 5 位女精灵
+
+
+def test_flower_requires_sex_data():
+    units = flower_units(7)
+    units[0].pop("sex")
+    engine, api = battle(units, rules=("scene:繁花成阵",))
+    assert api._paiwei_flower_active is False
+    assert any(item["message"] == "繁花成阵：己阵单位缺少性别数据，无法统计女精灵数量"
+               for item in engine.unsupported_list)
+
+    units = flower_units(7)
+    units[0]["sex"] = None
+    engine, api = battle(units, rules=("scene:繁花成阵",))
+    assert api._paiwei_flower_active is False
+
+
+def test_flower_does_not_count_companion_kinds():
+    units = flower_units(6)
+    units.append(defender(20, 8, 21, sex="女", relation={"kind": "神使", "owner": "1:10"}))
+    _engine, api = battle(units, rules=("scene:繁花成阵",))
+    assert api._paiwei_flower_active is False              # 神使不算第 7 位女精灵
+
+    contract = flower_units(6)
+    contract.append(defender(20, 6, 21, sex="女", relation={"kind": "契约", "owner": "1:10"}))
+    _engine, api = battle(contract, rules=("scene:繁花成阵",))
+    assert api._paiwei_flower_active is True               # 契约/召唤算第 7 位
+
+
+def test_flower_round_start_grants_preempt_to_front_and_back_on_first_three_rounds():
+    units = [defender(10 + index, index, 21, sex="女") for index in range(8)]
+    engine, api = battle(units, rules=("scene:繁花成阵",))
+    for round_no in (1, 2, 3):
+        engine.begin_round(round_no)
+        source = "排位赛守阵规则 id 26"
+        assert api.status_source("1:10", "抢占先机", source) is not None
+        assert api.status_source("1:17", "抢占先机", source) is not None
+        assert api.status_source("1:13", "抢占先机", source) is None
+
+    def granted():
+        return [event for event in engine.log
+                if event.get("type") == "状态" and event.get("name") == "抢占先机"]
+
+    assert len(granted()) == 6                           # 3 个大回合 × 2 位
+    engine.begin_round(4)                                # 第 4 个大回合不再授予
+    assert len(granted()) == 6
+
+
+def test_flower_round_start_dedupes_single_unit():
+    """只剩 1 位存活候选时「最前」与「最后」是同一单位，只授 1 次。"""
+    units = [defender(10 + index, index, 21, sex="女") for index in range(7)]
+    engine, api = battle(units, rules=("scene:繁花成阵",))
+    assert api._paiwei_flower_active is True
+    engine.begin_round(1)
+    # 第 1 个大回合：两个不同单位各 1 份
+    assert len(engine.statuses.get_all("1:10", "抢占先机")) == 1
+    assert len(engine.statuses.get_all("1:16", "抢占先机")) == 1
+    for uid in ("1:10", "1:11", "1:12", "1:13", "1:14", "1:15"):
+        engine.destroy(uid, "0:1", 1000000, "测试死亡")
+    engine.begin_round(2)
+    # 只剩 1:16 候选：最前 == 最后 ⇒ 只授 1 份（第 1 回合那份已被引擎的立即回合消耗）
+    assert len(engine.statuses.get_all("1:16", "抢占先机")) == 1
+
+
+def test_flower_turn_end_heals_shields_and_absorbs_souls_at_most_four_times():
+    units = [defender(10 + index, index, 21, sex="女") for index in range(8)]
+    engine, api = battle(units, rules=("scene:繁花成阵",))
+    api.unit("1:11").hp = 1000
+    base = api.base_hp("1:11")
+
+    engine.end_turn(1)
+    assert api.unit("1:11").hp == 1000 + base // 2
+    assert all(api.unit(unit.uid).shield == 1500000 for unit in api.units(1))
+    assert api.resource(0, "通灵之魂") == 7 and api.resource(1, "通灵之魂") == 13
+
+    for _ in range(3):
+        engine.end_turn(1)
+    assert api.resource(0, "通灵之魂") == 0 and api.resource(1, "通灵之魂") == 20
+    engine.end_turn(1)                                     # 第 5 次：本大回合额度已用完
+    assert api.resource(1, "通灵之魂") == 20
+    assert api.unit("1:17").shield == 1500000 * 4
+
+    engine.begin_round(2)                                  # 切换大回合后重新计数
+    engine.end_turn(1)
+    assert api.unit("1:17").shield == 1500000 * 5
+
+
+def test_flower_turn_end_ignores_enemy_complete_turn():
+    units = [defender(10 + index, index, 21, sex="女") for index in range(7)]
+    engine, api = battle(units, rules=("scene:繁花成阵",))
+    engine.end_turn(0)
+    assert api.unit("1:10").shield == 0
+    assert api.resource(0, "通灵之魂") == 10
+
+
+def test_flower_turn_end_absorbs_only_available_souls():
+    units = [defender(10 + index, index, 21, sex="女") for index in range(7)]
+    engine, api = battle(units, rules=("scene:繁花成阵",))
+    engine.resources[0]["通灵之魂"]["value"] = 2
+    engine.end_turn(1)
+    assert api.resource(0, "通灵之魂") == 0 and api.resource(1, "通灵之魂") == 12
+    engine.resources[0]["通灵之魂"]["value"] = 0
+    engine.end_turn(1)
+    assert api.resource(1, "通灵之魂") == 12               # 敌阵 0 点时己阵不增加
+
+
+def test_flower_inactive_does_nothing_after_activation_failure():
+    units = [defender(10 + index, index, 21) for index in range(6)]
+    engine, api = battle(units, rules=("scene:繁花成阵",))
+    engine.begin_round(1)
+    engine.end_turn(1)
+    assert api.unit("1:10").shield == 0
+    assert not api.has_status("1:10", "抢占先机")

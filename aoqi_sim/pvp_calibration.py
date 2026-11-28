@@ -1635,19 +1635,21 @@ def battle_units(sample):
             "defense_buff": defense_buff}
 
 
+#: 已建模的排位防御之力 id → 官方名称。
+#: 2026-11-27 换季：本赛季是 22 战意强化、24 强敌限制、26 繁花成阵；25 多职协同已退场，
+#: 但处理器本体仍保留在 scene_paiwei 里供历史回放使用 ⇒ 历史样本里的 bi=25 依然算「已建模」，
+#: 不能记进待验证清单（否则会把已经验证过的机制误报成缺口）。
+_MODELED_DEFENSE_BUFFS = {22: "战意强化", 24: "强敌限制", 25: "多职协同", 26: "繁花成阵"}
+
+
 def _defense_buff_status(buff_id):
-    """防御之力的验证状态：本赛季已建模的三条按「实战验证」，其余按「待验证」。"""
-    try:
-        from .paiwei_buffs import DEFENSE_BUFF_HANDLERS
-    except Exception:
-        DEFENSE_BUFF_HANDLERS = {}
-    return "实战验证" if buff_id in DEFENSE_BUFF_HANDLERS else "待验证"
+    """防御之力的验证状态：已建模的 id 按「实战验证」，其余按「待验证」。"""
+    return "实战验证" if buff_id in _MODELED_DEFENSE_BUFFS else "待验证"
 
 
 def _defense_buff_name(buff_id):
-    """本赛季三条防御之力的名字；其他 id 标「未建模的防御之力」（编号由表格的 ID 列给出）。"""
-    names = {22: "战意强化", 24: "强敌限制", 25: "多职协同"}
-    return names.get(buff_id, "未建模的防御之力")
+    """已建模防御之力的官方名称；其余 id 标「未建模的防御之力」（编号由表格的 ID 列给出）。"""
+    return _MODELED_DEFENSE_BUFFS.get(buff_id, "未建模的防御之力")
 
 
 def _pending_entries(sample, index):

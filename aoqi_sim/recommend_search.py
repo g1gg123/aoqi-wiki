@@ -6,7 +6,7 @@
 1. **三个搜索算子**（每步变异都先过轻量合法性预筛 + 规范代码去重，100% 合法才送评估）：
    - position_swap：9 宫格站位微调（同排换位 / 跨排换位 / 移至空格；同步维护 links 携带与
      transforms 目标格指向），并按守阵特征做定向启发式（敌方高威胁横排 / 首位对位、
-     bi=24 强敌限制下「最高极限战斗力横排」的分散）；
+     bi=24 强敌限制下「极限战斗力最高 2 位」的分散）；
    - counter_sub：单卡对策替换（保留核心骨架，替换 1–2 个灵活位；对策池由离线技能/词条文本自动标注）；
    - skill_switch：技能与属性切换（英雄技 sc.h、通灵技 sc.p、元素/赋能技目标格 sc.ts、
      幻元技自选属性下标 i）；
@@ -17,12 +17,14 @@
 
 口径（与引擎逐格一致）
 ----------------------
-- 格位编号 0–8；**横排** = slot % 3（aoqi_sim.rules.target.row_of，与排位防御之力
-  「24 强敌限制」选横排完全同一判据），纵深 = slot // 3（第 1 纵列 = 格子 0/1/2，见 clauses.py 口径）；
-- bi=24 的削弱对象是**我方**：scene_paiwei._strong_enemy_start 只挂在守方（阵营 1），
-  _enemy_board_units 取 api.units(1 - api.team) = 我方开战单位，再按上面同一套 row_of
-  算极限战斗力之和取最高 1 排 → 双攻双防各 −250000。所以算子 1 的启发式就是
-  「别让主力挤在被削弱排」，而不是猜守方的横排；
+- 格位编号 0–8；**横排** = slot % 3（aoqi_sim.rules.target.row_of），纵深 = slot // 3
+  （第 1 纵列 = 格子 0/1/2，见 clauses.py 口径）；
+- bi=24 的削弱对象是**我方**：`scene:强敌限制`（2026-11-27 新版，scene_paiwei._strong_enemy_round_start）
+  只挂在守方（阵营 1），`_enemy_board_units` 取 api.units(1 - api.team) = 我方开战单位，
+  再选其中极限战斗力最高的 2 位作「解除条件监控对象」；减益本身按大回合对敌阵**全员**施加
+  （双攻各 −150000、暴击率 −0.6），监控的 2 位都出手后解除。所以这里的启发式（按横排收敛
+  极限战斗力、避免主力集中在同一排）只是**近似代价**——旧版「只削 1 排」已不再成立，
+  真正受影响的是战力最高的 2 位；算子 1 的排序仍沿用按排汇总的口径（近似，不改变引擎）；
 - 我方极限战斗力取背包 power_max（与 inputs._assemble 写进单位 power_max 的同一来源）；
   守方单位若缺 power_max，按图鉴口径 power_max.dictionary_power_max 补（与 fill_power_max 同源）。
 
@@ -248,8 +250,8 @@ def occupied_slots(plan):
 def start_units(plan):
     """开战就在场的单位（主精灵 + 契约/召唤 + 神使），与 bi=24 的计数口径一致。
 
-    bi=24（scene_paiwei._enemy_board_units）把主精灵、契约/召唤与神使都算进横排战力之和；
-    异灵/克隆/天觉这类开战后才出现的不算（搜索只处理阵型代码里的这些格子，正好同口径）。
+    bi=24（scene_paiwei._enemy_board_units）把主精灵、契约/召唤与神使都算进「最高战力 2 位」的
+    候选；异灵/克隆/天觉这类开战后才出现的不算（搜索只处理阵型代码里的这些格子，正好同口径）。
     """
     units = []
     for item in plan.get("mains") or ():
@@ -264,7 +266,7 @@ def start_units(plan):
 
 
 def row_totals(plan, powers, rows=ROW_COUNT):
-    """按横排 = slot % 3（引擎口径）汇总极限战斗力；缺战力按 0 计（与 _strong_enemy_start 一致）。"""
+    """按横排 = slot % 3（引擎口径）汇总极限战斗力；缺战力按 0 计（与 24 号处理器的取战力口径一致）。"""
     totals = dict((row, 0.0) for row in range(rows))
     for unit in start_units(plan):
         totals[row_of(unit["slot"])] += float(powers.get(unit["race"]) or 0.0)
@@ -280,7 +282,11 @@ def _row_value(mapping, row):
 
 
 def strongest_row(totals):
-    """和最高的横排；并列取横排编号小的（与 _strong_enemy_start 的 min(totals, key=(-total,row)) 一致）。"""
+    """和最高的横排；并列取横排编号小的（守阵威胁特征与旧版 24 的横排口径一致）。
+
+    注：2026-11-27 的新版 24 已不再「选最高 1 排」——改为敌阵全员双减、我方最高战力 2 位
+    出手后解除，所以这里只服务于 enemy_features 的横排威胁描述与算子 1 的近似代价。
+    """
     return min(totals, key=lambda row: (-totals[row], row))
 
 
@@ -640,8 +646,9 @@ class SearchContext(object):
     def position_cost(self, plan):
         """站位方案 → 可比代价元组（越小越好）。
 
-        - bi=24（强敌限制）：守方处理器削**我方**和最高的横排，代价 = 该排里核心单位的战力之和
-          （第一项）、该排总战力（第二项）→ 越小 = 主力越分散 / 由非核心承压；
+        - bi=24（强敌限制）：代价 = 战力之和最高那一排里核心单位的战力之和（第一项）、该排总战力
+          （第二项）→ 越小 = 主力越分散 / 由非核心承压。**注意**：2026-11-27 的新版 24 是「敌阵
+          全员双减、我方最高战力 2 位出手后解除」，按横排汇总只是近似口径，引擎行为不以它为准；
         - 其他守阵：代价 = 核心单位所在横排的敌方威胁（row_threat，第一项）与首列威胁
           （depth_front，第二项）的归一化和 → 越小 = 主力避开高威胁横排与首位对位。
         """

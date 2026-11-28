@@ -22,7 +22,7 @@ export const MODES = [
 ];
 export const MODE_KEYS = MODES.map((item) => item.key);
 export const DEFAULT_MODE = "ranked";
-export const DEFENSE_BUFF_IDS = [22, 24, 25];
+export const DEFENSE_BUFF_IDS = [22, 24, 26];
 export const SWEEP_MODES = [{ key: "all", label: "全部模式（经典/传奇/排位）" }].concat(MODES);
 export const WEIGHT_MODES = [
   { key: "rank", label: "按排名加权（1/sqrt(名次)）" },

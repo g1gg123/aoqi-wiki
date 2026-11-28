@@ -3931,6 +3931,24 @@ class Engine(object):
             event["zone"] = zone
         self._emit(event)
 
+    def remove_bonus(self, uid, key, value, mode, source, zone=None):
+        """解除此前通过 add_bonus 施加的属性加成，按相同 (key, value, mode, zone) 逆向减除并记录日志。
+
+        与 add_bonus 严格对称：add_bonus 加多少这里就减多少，供场景处理器在效果到期时精确还原；
+        不碰 unique_bonuses（「同一效果只生效一次」的登记不随解除回滚，重复获得仍不会再叠加）。
+        """
+        u = self.units[uid]
+        if zone is not None and self.rules["source_zones"] == "mul" and key in ("伤害提升", "受伤减少"):
+            mods = u.zone_flat.setdefault(zone, {})
+            mods[key] = mods.get(key, 0.0) - value
+        else:
+            (u.rate if mode == "rate" else u.flat)[key] -= value
+        event = {"type": "效果", "effect": "解除属性加成", "unit": uid, "key": key, "value": value,
+                 "mode": mode, "source": source}
+        if zone is not None:
+            event["zone"] = zone
+        self._emit(event)
+
     def add_final_down(self, uid, value, source):
         """追加一项整段伤害最后相乘的最终减伤。"""
         self.units[uid].final_down.append((value, source))

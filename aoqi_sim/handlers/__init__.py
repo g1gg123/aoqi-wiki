@@ -58,8 +58,8 @@ class HandlerAPI(object):
     _PASS = ("add_status", "consume_status", "remove_status", "remove_status_source", "status_source",
              "counter", "add_counter", "add_shield", "heal", "has_status", "reduce_status_stacks",
              "strike", "destroy", "destroy_rate", "change_vigour", "change_resource", "grant_extra_action", "grant_extra_turn",
-             "force_next_turn", "unsupported", "base_hp", "add_bonus", "set_skill", "revive", "change_element",
-             "pay_power", "report_power_fallback")
+             "force_next_turn", "unsupported", "base_hp", "add_bonus", "remove_bonus", "set_skill",
+             "revive", "change_element", "pay_power", "report_power_fallback")
 
     def __init__(self, engine, owner_uid, team=None):
         self._engine, self.owner_uid = engine, owner_uid

@@ -31,7 +31,7 @@ NEEDED = {
     # 特殊精灵的自由切换形态表：MultipleFormPetConfig.FORM_CONF（组 → 同组 raceId，2–4 个）
     "multipleformpet": "multipleformpet/multipleformpetservice",
     "arenav3service": "arenav3/arenav3service",
-    # 排位赛守阵防御之力：QCBuffConfig.BUFF_DETAIL（25 条，字段 id/name/describe/handler）
+    # 排位赛守阵防御之力：QCBuffConfig.BUFF_DETAIL（26 条，字段 id/name/describe/handler）
     "qualifyingcompetitionservice": "qualifyingcompetition/qualifyingcompetitionservice",
 }
 # 可选资源：读者（sources.load_sources）缺表时能降级，所以离线缓存里没有、或下载失败时
