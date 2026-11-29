@@ -949,8 +949,10 @@ def test_roster_formation_is_used_only_on_exact_match(tmp_path):
     assert record["attacker_formation_self_check"]["encode_round_trip"] is True
     assert record["attacker_roster_path"] == os.path.abspath(matching)
 
+    # 「不一致」要用**不同本体**：7382 是 7355 的异灵形态（同一本体），按本体归一后不算不同。
+    # 这里换成 7616（阿瑞斯，本体 7616），本场战报里根本没有它。
     other = tmp_path / "bench2"
-    wrong = _roster(tmp_path, {0: 7631, 2: 7382})
+    wrong = _roster(tmp_path, {0: 7631, 2: 7616})
     export.import_inputs([path], _options(other, roster_path=wrong))
     rejected = _record_by_key(other, "bi_1000")
     assert rejected["attacker_formation_code"] is None
@@ -1786,3 +1788,174 @@ def test_backfill_code_cli_skips_unverified_with_reason(tmp_path):
     assert exit_code == 2, output
     assert "未通过核验" in output and "战报主精灵" in output
 
+
+# ================================================================ 15. 2026-11-29 实机两处缺陷回归
+#
+# Bug 1：阵型码按规范写本体 raceId，战报 cts[].raceId 是穿皮肤后的皮肤 raceId；同格还会有
+#        icr=True 的猎手/替身附加单位。核验函数既没把皮肤归到本体、也没过滤 icr，导致 100% 正确
+#        的真实攻阵码被误拒（实机 bi_44701251259 / bi_44700865792）。
+# Bug 2：live（CLI 与 Web）调反编时没加载 cache/ 里的图鉴与 SummonConfig，含契约精灵的场次全部
+#        报「召唤表 SummonConfig 不可用」。
+def _summary_fighter(fid, race, x, y, ias=False, ibs=False, ics=False, icr=False, team=0):
+    """battle_report 的 fighter 形状（position + identity_flags + is_chaser）。"""
+    return {"team_id": team, "fighter_id": fid, "race_id": race, "name": "U%d" % fid,
+            "position": {"x": x, "y": y},
+            "identity_flags": {"ias": ias, "ibs": ibs, "ics": ics, "is": False},
+            "is_chaser": icr, "hp": 100, "max_hp": 100, "vigour": 100}
+
+
+def _fake_pet_dictionary():
+    """10 只精灵的最小图鉴：皮肤 → 本体的 groupRaceId 链（数字与实机误拒场一致）。"""
+    rows = [(7532, 0), (7721, 7532), (7605, 0), (7631, 7605), (7580, 0), (7588, 7580),
+            (7355, 0), (7381, 7355), (7382, 7355), (7319, 0), (7335, 7319), (6877, 0),
+            (6567, 0), (6569, 6567)]
+    return dict((str(race), {"raceId": race, "groupRaceId": group}) for race, group in rows)
+
+
+def test_verify_normalizes_skin_and_filters_icr():
+    """实机 Bug 1 回归：本体 raceId 的阵型码 vs 皮肤 raceId 的战报 + 同格 icr 猎手 → 核验通过。"""
+    summary = export.attacker_summary({"fighters": [
+        _summary_fighter(2188, 7721, 0, 0),                 # 0 号格：皮肤 7721（本体 7532）
+        _summary_fighter(2208, 7631, 1, 0),                 # 1 号格：皮肤 7631（本体 7605）
+        _summary_fighter(2207, 7588, 0, 1),                 # 3 号格：皮肤 7588（本体 7580）
+        _summary_fighter(2210, 7382, 1, 1, icr=True),       # 4 号格：猎手/替身，不占格
+        _summary_fighter(2181, 7381, 1, 1),                 # 4 号格：皮肤 7381（本体 7355）
+        _summary_fighter(2092, 6877, 0, 2, ics=True),       # 契约/召唤精灵，不进主精灵核验
+        _summary_fighter(2138, 7335, 1, 2),                 # 7 号格：皮肤 7335（本体 7319）
+    ]}, 0)
+    # battle_report 只在 is_chaser 里给 icr；attacker_summary 必须把它补进 identity_flags
+    icr_row = [row for row in summary["fighters"] if row["fighter_id"] == 2210][0]
+    assert icr_row["identity_flags"]["icr"] is True
+
+    code = encode_code({"ps": [{"p": 0, "r": 7532}, {"p": 1, "r": 7605}, {"p": 3, "r": 7580},
+                               {"p": 4, "r": 7355}, {"p": 7, "r": 7319}],
+                        "sc": {"h": {"i": 307605}}, "a": 0, "i": 17})
+    ok, detail = export.verify_code_against_summary(code, summary,
+                                                    dictionary=_fake_pet_dictionary())
+    assert ok is True
+    assert detail["dictionary_available"] is True
+    assert detail["report_slots"] == {"0": 7532, "1": 7605, "3": 7580, "4": 7355, "7": 7319}
+    assert detail["report_slots_raw"]["0"] == 7721 and detail["report_slots_raw"]["4"] == 7381
+    # icr 单位不会被记成同格的第二只主精灵
+    assert [item for item in detail["normalized"] if item["slot"] == 4][0]["skin"] == 7381
+    assert {item["slot"] for item in detail["normalized"]} == {0, 1, 3, 4, 7}
+    assert "皮肤→本体" in detail["normalization_note"]
+
+
+def test_verify_still_refuses_different_base_after_normalization():
+    """归一化之后本体或格子不同仍必须严格拒绑（不许拿皮肤号模糊放过）。"""
+    summary = export.attacker_summary({"fighters": [_summary_fighter(1, 7721, 0, 0)]}, 0)
+    dictionary = _fake_pet_dictionary()
+    # 本体不同：7721 归到 7532，代码写 7605 → 拒绑，差异里同时带本体与皮肤号
+    code = encode_code({"ps": [{"p": 0, "r": 7605}], "sc": {"h": {"i": 307605}}, "a": 0, "i": 17})
+    ok, detail = export.verify_code_against_summary(code, summary, dictionary=dictionary)
+    assert ok is False and detail["diff"]
+    assert detail["diff"][0]["report"] == 7532 and detail["diff"][0]["report_raw"] == 7721
+    # 格子不同：本体 7532 写到 1 号格 → 同样拒绑
+    code2 = encode_code({"ps": [{"p": 1, "r": 7532}], "sc": {"h": {"i": 307605}}, "a": 0, "i": 17})
+    ok2, detail2 = export.verify_code_against_summary(code2, summary, dictionary=dictionary)
+    assert ok2 is False and detail2["diff"]
+
+
+def test_verify_falls_back_to_raw_compare_without_dictionary(monkeypatch):
+    """图鉴不可用时的平滑回退：不做归一，按原始 raceId 直接比对（皮肤号会因此对不上）。"""
+    monkeypatch.setattr(export, "official_sources", lambda *args, **kwargs: (None, None))
+    summary = export.attacker_summary({"fighters": [_summary_fighter(1, 7721, 0, 0)]}, 0)
+    code = encode_code({"ps": [{"p": 0, "r": 7532}], "sc": {"h": {"i": 307605}}, "a": 0, "i": 17})
+    ok, detail = export.verify_code_against_summary(code, summary)
+    assert ok is False
+    assert detail["dictionary_available"] is False
+    assert "图鉴不可用" in detail["normalization_note"]
+
+
+def test_official_sources_is_process_singleton(monkeypatch):
+    """官方资源在进程内只离线解析一次（live 每帧都核验也不能反复读 SWF）。"""
+    export.reset_official_sources()
+    calls = []
+
+    def fake_official_sources(cache_dir=None, log=None):
+        calls.append(cache_dir)
+        return {"7532": {"raceId": 7532}}, {"7532": {}}
+
+    monkeypatch.setattr(export, "_official_sources", fake_official_sources)
+    try:
+        first = export.official_sources("cache-singleton")
+        second = export.official_sources("cache-singleton")
+        assert first[0] is second[0] and first[1] is second[1]
+        assert len(calls) == 1
+        # 同一路径不同写法（末尾斜杠）也命中同一份缓存
+        assert export.official_sources("cache-singleton")[0] is first[0]
+        assert len(calls) == 1
+    finally:
+        export.reset_official_sources()
+
+
+def _contract_battle(battle_id=9001):
+    """一场只有 1 主精灵 + 1 契约精灵的最小战报（raw.or 形状，反编器直接吃）。"""
+    def cts(iid, race, x, y, **flags):
+        row = {"id": iid, "raceId": race, "x": x, "y": y,
+               "ias": False, "ibs": False, "ics": False, "icr": False}
+        row.update(flags)
+        return row
+
+    return {"battle_id": battle_id, "raw": {"or": {"team": [
+        {"id": 0, "players": [{"name": "我", "hs": 307605, "fm": 17, "cts": [
+            cts(11, 7532, 0, 0),
+            cts(12, 6569, 1, 0, ics=True),
+        ]}]},
+        {"id": 1, "players": [{"name": "对手"}]},
+    ]}}}
+
+
+def test_reconstruct_attacker_code_defaults_to_offline_summon_config(tmp_path, monkeypatch):
+    """Bug 2 回归：不传 dictionary/summoners，反编默认走离线资源（含契约精灵也能归属）。"""
+    roster_path = _write(tmp_path / "roster.json", {"pets": [
+        {"instance_id": 11, "race_id": 7532},
+        {"instance_id": 12, "race_id": 6569},
+    ]})
+    monkeypatch.setattr(export, "official_sources",
+                        lambda *args, **kwargs: (_fake_pet_dictionary(), {7532: {6567: 1.0}}))
+    result = export.reconstruct_attacker_code(_contract_battle(), 0, roster_path=roster_path)
+    assert result["ok"] is True and result["code"]
+    assert "SummonConfig" not in (result.get("failure") or "")
+    decoded = formation_code.decode(result["code"])
+    by_slot = dict((entry["p"], entry) for entry in decoded["ps"])
+    assert by_slot[0]["r"] == 7532
+    assert by_slot[0]["a"] == {"p": 1, "r": 6567, "f": 6569}
+
+
+def test_live_session_defaults_to_offline_summon_config(tmp_path, monkeypatch):
+    """live 路径同样默认离线加载（Web 启动的 Options 不传 load_sources 也能反编）。"""
+    out_dir = tmp_path / "bench"
+    out_dir.mkdir()
+    roster_path = _write(tmp_path / "roster.json", {"pets": [
+        {"instance_id": 1001, "race_id": 7631},
+        {"instance_id": 1002, "race_id": 7381},
+    ]})
+    monkeypatch.setattr(export, "official_sources",
+                        lambda *args, **kwargs: (_fake_pet_dictionary(), {7355: {7605: 1.0}}))
+    collector = _FakeCollector([[
+        {"command": "16_24_E", "message": {"_cmd": "16_24_E", "br": _report(battle_id=8300)}},
+    ]])
+    export.run_live(_live_args(), export.Options(
+        out_dir=str(out_dir), capture_dir=str(tmp_path / "none"), use_capture_fallback=False,
+        roster_path=roster_path, own_profile=False),
+        collector_factory=lambda session: collector, log=[])
+    record = _record_by_key(out_dir, "bi_8300")
+    assert record["attacker_formation_source"] == "battle_report_reconstructed"
+    assert record["attacker_formation_code"]
+    assert record["attacker_formation_verify"]["dictionary_available"] is True
+
+
+def test_reconstruct_attacker_code_auto_loads_real_cache():
+    """实机口径：不传任何官方资源，直接从 cache/ 离线读图鉴与 SummonConfig 反编含契约战报。"""
+    cache_dir = os.path.join(ROOT, "cache")
+    battle_path = os.path.join(BENCH_DIR, "battles", "bi_44640524400", "battle-inspection.json")
+    roster = os.path.join(ROOT, "output", "roster.json")
+    if not (os.path.isdir(cache_dir) and os.path.isfile(battle_path) and os.path.isfile(roster)):
+        pytest.skip("没有真实战报 / 背包 / 官方资源缓存，跳过")
+    inspection = json.load(open(battle_path, encoding="utf-8-sig"))
+    result = export.reconstruct_attacker_code(inspection["battles"][0], 0, roster_path=roster)
+    assert result["ok"] is True
+    assert result["code"].startswith("AQ") and result["code"].endswith("LEGEND")
+    assert "SummonConfig" not in (result.get("failure") or "")

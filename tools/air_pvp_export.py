@@ -78,11 +78,13 @@ status + battles[]。所以本工具写出的 battle-inspection.json 是**同一
 """
 import argparse
 import datetime
+import glob
 import hashlib
 import json
 import os
 import pathlib
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1119,13 +1121,22 @@ def attacker_summary(battle, own_team_id):
         if _as_int(fighter.get("team_id")) != int(own_team_id):
             continue
         position = fighter.get("position") or {}
+        # battle_report 的 identity_flags 只覆盖 ias/ibs/ics/is；icr（猎手/替身，客户端
+        # FighterInfo.isChaser）只在 is_chaser 里 —— 不补进这里，核验就永远看不到 icr 标记，
+        # 会把 icr 单位当成同格的第二只主精灵（2026-11-29 实机误拒的根因之一）。
+        flags = dict(fighter.get("identity_flags") or {})
+        if "icr" not in flags:
+            if fighter.get("is_chaser") is not None:
+                flags["icr"] = fighter.get("is_chaser")
+            elif isinstance(fighter.get("raw"), dict) and "icr" in fighter["raw"]:
+                flags["icr"] = fighter["raw"].get("icr")
         fighters.append({
             "fighter_id": _as_int(fighter.get("fighter_id")),
             "race_id": _as_int(fighter.get("race_id")),
             "name": _text(fighter.get("name")),
             "slot": slot_from_xy(position.get("x"), position.get("y")),
             "cell": {"x": _as_int(position.get("x")), "y": _as_int(position.get("y"))},
-            "identity_flags": fighter.get("identity_flags") or {},
+            "identity_flags": flags,
             "hp": fighter.get("hp"), "max_hp": fighter.get("max_hp"),
             "vigour": fighter.get("vigour"),
         })
@@ -1186,11 +1197,86 @@ def _formation_slot_races(decoded):
     return out
 
 
-def _battle_slot_races(summary):
-    """attacker_summary → ({格子: 种族}, 问题列表)；同格多单位时判为歧义。"""
+# 图鉴 → {raceId(int): 记录} 的进程内缓存：base_race_of 要 int 键，而官方图鉴是 str 键。
+# 键用 id(dict) 并在值里强引用该字典（避免回收后 id 复用），一次进程只会有一两份图鉴。
+_DICT_PETS_CACHE = {}
+
+
+def _dict_pets_by_id(dictionary):
+    """官方图鉴（str 键）→ {int(raceId): 记录}；空图鉴返回 {}。"""
+    if not isinstance(dictionary, dict) or not dictionary:
+        return {}
+    key = id(dictionary)
+    cached = _DICT_PETS_CACHE.get(key)
+    if cached is not None and cached[0] is dictionary:
+        return cached[1]
+    by_id = {}
+    for table_key, record in dictionary.items():
+        if not isinstance(record, dict):
+            continue
+        race = _as_int(record.get("raceId") or table_key)
+        if race is None or race <= 0:
+            continue
+        by_id[int(race)] = record
+    _DICT_PETS_CACHE[key] = (dictionary, by_id)
+    return by_id
+
+
+def _base_race_of(dictionary, race):
+    """皮肤 raceId → 本体 raceId（沿 groupRaceId 链到根）；图鉴不可用/查不到时原样返回。"""
+    value = _as_int(race)
+    if value is None:
+        return None
+    by_id = _dict_pets_by_id(dictionary)
+    if not by_id:
+        return int(value)
+    return formation_code.base_race_of(by_id, int(value))
+
+
+def _base_slots(slots, dictionary):
+    """{格子: raceId} → ({格子: 本体 raceId}, 归一化记录列表)；无图鉴时原样返回。"""
+    by_id = _dict_pets_by_id(dictionary)
+    if not by_id:
+        return dict(slots), []
+    out = {}
+    normalized = []
+    for slot, race in slots.items():
+        base = formation_code.base_race_of(by_id, int(race))
+        out[slot] = base
+        if base != race:
+            normalized.append({"slot": slot, "skin": race, "base": base})
+    return out, normalized
+
+
+def _normalization_note(dictionary, report_notes, code_notes=None):
+    """皮肤→本体归一化的中文说明（写进 verify 明细，如实记录换了什么）。"""
+    code_notes = list(code_notes or [])
+    if not _dict_pets_by_id(dictionary):
+        return "图鉴不可用：未做皮肤→本体归一化，按战报原始 raceId 直接比对"
+    if not report_notes and not code_notes:
+        return "图鉴已加载：本场没有需要归一的皮肤号"
+    parts = []
+    for item in list(report_notes)[:8]:
+        parts.append("%d 号格 %s→%s" % (item["slot"], item["skin"], item["base"]))
+    for item in code_notes[:4]:
+        parts.append("%d 号格代码 %s→%s" % (item["slot"], item["skin"], item["base"]))
+    return "战报 raceId 已按图鉴归到本体（皮肤→本体）：" + "、".join(parts)
+
+
+def _battle_slot_races(summary, dictionary=None):
+    """attacker_summary → ({格子: 本体种族}, 问题列表)；同格多单位时判为歧义。
+
+    口径：`ias`（克隆）/`ibs`（后登场）/`icr`（猎手/替身）不占阵型格，一律排除；
+    `ics`（契约/召唤）**保留**——背包阵型帧的 `ps` 里契约精灵按独立格写（`a` 关联不一定齐），
+    与 `_summary_main_races` 的「主精灵核验」口径不同，这里不能按主精灵过滤。
+    有图鉴时先把皮肤 raceId 归到本体，免得「背包阵型写本体、战报写皮肤」被误判成不一致。
+    """
     slots = {}
     problems = []
     for fighter in summary.get("fighters") or []:
+        flags = fighter.get("identity_flags") or {}
+        if any(flags.get(key) is True for key in ("ias", "ibs", "icr")):
+            continue
         slot = fighter.get("slot")
         race = fighter.get("race_id")
         if slot is None:
@@ -1199,28 +1285,36 @@ def _battle_slot_races(summary):
         if race is None or race <= 0:
             problems.append("单位 %s 缺少 raceId，无法写进 ps" % fighter.get("fighter_id"))
             continue
+        base = _base_race_of(dictionary, race)
         if slot in slots:
-            if slots[slot] != race:
-                problems.append("格子 %d 上有多个种族（%d 与 %d，通常是同格的神使/附属），"
-                                "无法无歧义还原 ps" % (slot, slots[slot], race))
+            if slots[slot] != base:
+                problems.append("格子 %d 上有多个本体种族（%d 与 %d，通常是同格的神使/附属），"
+                                "无法无歧义还原 ps" % (slot, slots[slot], base))
             continue
-        slots[slot] = race
+        slots[slot] = base
     return slots, problems
 
 
-def _summary_main_races(summary):
-    """attacker_summary 的**出战主精灵**集合 → ({格子: 种族}, 问题列表)。
+def _summary_main_races(summary, dictionary=None):
+    """attacker_summary 的**出战主精灵**集合 → ({格子: 本体种族}, 问题列表, 归一化记录, 原始格子)。
 
-    「主精灵」= 战报里**不是**契约/召唤精灵（`ics`）、也**不是**开战后登场的克隆体（`ias`）或
-    天觉一类（`ibs`）的单位：这些才是阵型码 `ps` 里真正占格的主人。契约/召唤精灵在代码里也
-    占格，但战报分不清它是哪一格契约的；克隆/召唤登场更是本不在阵型里。所以核验**只比主精灵**
-    （与需求 1.2 的「我方主精灵集合」口径一致）；同格多主精灵时判为歧义。
+    「主精灵」= 战报里**不是**契约/召唤精灵（`ics`）、**不是**开战后登场的克隆体（`ias`）或
+    天觉一类（`ibs`）、也**不是**猎手/替身类附加单位（`icr`）的单位：这些才是阵型码 `ps` 里
+    真正占格的主人。契约/召唤精灵在代码里也占格，但战报分不清它是哪一格契约的；克隆/召唤
+    登场与本场猎手/替身更是不占阵型格。所以核验**只比主精灵**（与反编器 `_slots_of_cts` 同一
+    口径）；同格多主精灵时判为歧义。
+
+    有图鉴时把战报 raceId 沿 groupRaceId 归到本体（阵型码按规范写本体，战报写的是穿皮肤后
+    的 raceId），并把「哪个格子换了什么」放进归一化记录，供 verify 如实留档；无图鉴时平滑
+    回退成直接比对。
     """
     slots = {}
     problems = []
+    normalized = []
+    raw_slots = {}
     for fighter in summary.get("fighters") or []:
         flags = fighter.get("identity_flags") or {}
-        if flags.get("ics") is True or flags.get("ias") is True or flags.get("ibs") is True:
+        if any(flags.get(key) is True for key in ("ias", "ibs", "icr", "ics")):
             continue
         slot = fighter.get("slot")
         race = fighter.get("race_id")
@@ -1230,12 +1324,16 @@ def _summary_main_races(summary):
         if race is None or race <= 0:
             problems.append("单位 %s 缺少 raceId" % fighter.get("fighter_id"))
             continue
-        if slot in slots and slots[slot] != race:
-            problems.append("格子 %d 上有多个主精灵种族（%d 与 %d），无法无歧义核验"
-                            % (slot, slots[slot], race))
+        base = _base_race_of(dictionary, race)
+        raw_slots.setdefault(slot, race)
+        if base != race:
+            normalized.append({"slot": slot, "skin": race, "base": base})
+        if slot in slots and slots[slot] != base:
+            problems.append("格子 %d 上有多个主精灵本体种族（%d 与 %d），无法无歧义核验"
+                            % (slot, slots[slot], base))
             continue
-        slots[slot] = race
-    return slots, problems
+        slots[slot] = base
+    return slots, problems, normalized, raw_slots
 
 
 def formation_main_races(code):
@@ -1253,33 +1351,50 @@ def formation_main_races(code):
     return _formation_slot_races(decoded), decoded, []
 
 
-def verify_code_against_summary(code, summary):
+def verify_code_against_summary(code, summary, dictionary=None, cache_dir=None):
     """阵型码 ↔ 战报我方出战主精灵核验 → (是否一致, 核验明细 dict)。
 
-    **诚实红线**：只有主精灵的「格子→种族」逐格完全相同才算一致；不一致、或战报/代码任何一侧
-    有歧义（同格多个主精灵、缺坐标、缺 raceId）都算不通过，并把差异逐条写进明细。
+    **诚实红线**：只有主精灵的「格子→本体种族」逐格完全相同才算一致；不一致、或战报/代码任何
+    一侧有歧义（同格多个主精灵、缺坐标、缺 raceId）都算不通过，并把差异逐条写进明细。
+
+    皮肤 vs 本体：阵型码按官方规范写**本体 raceId**，而战报 `cts[].raceId` 是穿皮肤后的
+    raceId。图鉴可用时双方都先经 `formation_code.base_race_of` 归到本体再比对（归一化说明
+    写进 detail 的 normalized / normalization_note）；图鉴不可用时平滑回退成直接比对。
     """
     detail = {"ok": False, "code_ok": False, "code_slots": {}, "report_slots": {},
-              "diff": [], "problems": [], "code_hero": None, "report_hero": None}
+              "report_slots_raw": {}, "normalized": [], "normalization_note": None,
+              "dictionary_available": None, "diff": [], "problems": [],
+              "code_hero": None, "report_hero": None}
+    if dictionary is None:
+        # 核验本身也要图鉴：调用方没传时走进程内单例（离线读一次 cache/，不联网）
+        dictionary, _summoners = official_sources(cache_dir)
+    detail["dictionary_available"] = bool(_dict_pets_by_id(dictionary))
     try:
         code_slots, decoded, problems = formation_main_races(code)
     except ExportError as exc:
         detail["problems"].append(str(exc))
         return False, detail
     detail["code_ok"] = True
+    code_slots, code_normalized = _base_slots(code_slots, dictionary)
     detail["code_slots"] = dict((str(key), value) for key, value in code_slots.items())
     detail["problems"].extend(problems)
     combo = decoded.get("sc") if isinstance(decoded, dict) else None
     if isinstance(combo, dict) and isinstance(combo.get("h"), dict):
         detail["code_hero"] = _as_int(combo["h"].get("i"))
-    report_slots, report_problems = _summary_main_races(summary or {})
+    report_slots, report_problems, normalized, raw_slots = _summary_main_races(
+        summary or {}, dictionary)
     detail["report_slots"] = dict((str(key), value) for key, value in report_slots.items())
+    detail["report_slots_raw"] = dict((str(key), value) for key, value in raw_slots.items())
+    detail["normalized"] = ([dict(item, side="report") for item in normalized]
+                            + [dict(item, side="code") for item in code_normalized])
+    detail["normalization_note"] = _normalization_note(dictionary, normalized, code_normalized)
     detail["problems"].extend(report_problems)
     detail["report_hero"] = _as_int((summary or {}).get("hero_skill"))
     for slot in sorted(set(code_slots) | set(report_slots)):
         left, right = code_slots.get(slot), report_slots.get(slot)
         if left != right:
-            detail["diff"].append({"slot": slot, "code": left, "report": right})
+            detail["diff"].append({"slot": slot, "code": left, "report": right,
+                                   "report_raw": raw_slots.get(slot)})
     if detail["problems"]:
         return False, detail
     if not report_slots:
@@ -1301,10 +1416,16 @@ def format_verify_detail(detail):
     detail = detail or {}
     parts = []
     for item in (detail.get("diff") or [])[:6]:
-        parts.append("%s 号格 代码=%r 战报=%r" % (item.get("slot"), item.get("code"),
-                                                 item.get("report")))
+        raw = item.get("report_raw")
+        got = item.get("report")
+        if raw is not None and raw != got:
+            got = "%r（皮肤号 %r）" % (got, raw)
+        parts.append("%s 号格 代码=%r 战报=%s" % (item.get("slot"), item.get("code"), got))
     for problem in (detail.get("problems") or [])[:4]:
         parts.append(str(problem))
+    note = detail.get("normalization_note")
+    if note and (detail.get("normalized") or not detail.get("dictionary_available")):
+        parts.append(note)
     return "；".join(parts)
 
 
@@ -1370,11 +1491,12 @@ def write_active_code(out_dir, code, scene=None, source="web", timestamp=None):
     return payload
 
 
-def resolve_code_from_active(battle_summary, out_dir, scene=None):
+def resolve_code_from_active(battle_summary, out_dir, scene=None, dictionary=None, cache_dir=None):
     """出战阵型码文件 → (code, source, self_check, note, verify)；不绑定返回 (None, ..., 原因)。
 
-    **一致才绑定**：主精灵格子→种族逐格相同（英雄技也一致）才回传 code，来源标
+    **一致才绑定**：主精灵格子→本体种族逐格相同（英雄技也一致）才回传 code，来源标
     `active_code_verified`；不一致一律拒绑并把差异写进 note（调用方再落到 warnings）。
+    皮肤 vs 本体统一走 `verify_code_against_summary`（内部按图鉴归一，说明写进 verify）。
     """
     info = load_active_code(out_dir)
     if info is None:
@@ -1382,7 +1504,8 @@ def resolve_code_from_active(battle_summary, out_dir, scene=None):
     if info.get("problem"):
         return None, "none", None, info["problem"], None
     code = info.get("code")
-    ok, detail = verify_code_against_summary(code, battle_summary)
+    ok, detail = verify_code_against_summary(code, battle_summary, dictionary=dictionary,
+                                             cache_dir=cache_dir)
     if not ok:
         return None, "none", None, (
             "%s 里的阵型码与本场战报我方出战主精灵不一致，拒绝绑定（%s）"
@@ -1393,8 +1516,13 @@ def resolve_code_from_active(battle_summary, out_dir, scene=None):
             "%s 记录的场景是 %s，与本场 %s 不同，拒绝绑定"
             % (ACTIVE_CODE_NAME, scene_hint, scene)), detail
     check = formation_self_check(code, formation_code.decode(code))
-    note = ("出战阵型码（%s，更新于 %s）与本场我方出战主精灵逐格一致（英雄技 %r），自动绑定"
-            % (info.get("source") or "unknown", info.get("updated_at") or "未知", detail["report_hero"]))
+    skin_note = ""
+    if detail.get("normalized"):
+        skin_note = "（战报皮肤号已按图鉴归到本体 %d 格）" % len(
+            [item for item in detail["normalized"] if item.get("side") != "code"])
+    note = ("出战阵型码（%s，更新于 %s）与本场我方出战主精灵逐格一致（英雄技 %r），自动绑定%s"
+            % (info.get("source") or "unknown", info.get("updated_at") or "未知",
+               detail["report_hero"], skin_note))
     return code, "active_code_verified", check, note, detail
 
 def formation_self_check(code, decoded):
@@ -1429,24 +1557,61 @@ def formation_self_check(code, decoded):
 #   - 战报**没有**阵型加成 `a`、**没有**生效通灵技 `sc.p`、**没有**元能技 `sc.ts`：一律留缺省。
 
 
+# 官方资源（图鉴 / 召唤表）的**进程内单例**：反编与核验每次都要用，而离线读一遍 SWF 本机约 4.5 秒。
+# 所以在 _official_sources 外面加一层缓存：同一个 cache_dir 只解析一次，失败也缓存（不在每帧/每场重试）。
+_OFFICIAL_CACHE = {}
+_OFFICIAL_CACHE_LOCK = threading.RLock()
+
+
+def reset_official_sources(cache_dir=None):
+    """清空进程内官方资源缓存（单测用来模拟「重新加载 / 资源不可用」）。"""
+    with _OFFICIAL_CACHE_LOCK:
+        if cache_dir is None:
+            _OFFICIAL_CACHE.clear()
+        else:
+            _OFFICIAL_CACHE.pop(os.path.abspath(str(cache_dir)), None)
+
+
+def official_sources(cache_dir=None, log=None):
+    """离线读官方资源 → (dictionary, summoners)；进程内只解析一次（线程安全）。
+
+    只读本地 `cache/`（`offline_fetch`），**不联网**、不在每帧扫描时重读 SWF。
+    `reconstruct_attacker_code`、核验函数与 `LiveSession` 都默认走这里，
+    调用方不再需要手动传 dictionary / summoners。
+    """
+    key = os.path.abspath(str(cache_dir or DEFAULT_CACHE_DIR))
+    with _OFFICIAL_CACHE_LOCK:
+        cached = _OFFICIAL_CACHE.get(key)
+        if cached is not None:
+            return cached["dictionary"], cached["summoners"]
+        dictionary, summoners = _official_sources(key, log=log)
+        _OFFICIAL_CACHE[key] = {"dictionary": dictionary, "summoners": summoners}
+        return dictionary, summoners
+
+
 def _reconstruct_sources(options, warnings=None):
     """Options 上的官方资源 → (dictionary, summoners)；没传时按需离线加载（只读缓存）。
 
-    加载一次就缓存在 options 上（同一次导入/采集里所有战报共用），失败只写一条告警并返回
-    (None, None)：反编照样能做 decode/encode/官方口径自检，只是跳过反向试装配、
-    有契约精灵时放弃反编（诚实降级，不拼半成品码）。
+    一次导入/采集里只探测一次（结果缓存在 options 上，进程内另有 official_sources 单例）。
+    加载失败只写一条告警并返回 (None, None)：反编照样能做 decode/encode/官方口径自检，
+    只是跳过反向试装配、有契约精灵时放弃反编（诚实降级，不拼半成品码）。
+    `load_sources=False` 可显式关闭（`--no-load-sources` / 单测想验证降级路径时）。
     """
     dictionary = getattr(options, "dictionary", None)
     summoners = getattr(options, "summoners", None)
-    if dictionary is not None or getattr(options, "_reconstruct_probed", False):
+    if dictionary is not None and summoners is not None:
         return dictionary, summoners
-    if not getattr(options, "load_sources", False):
-        # 库调用/单测默认不读官方资源（读 SWF 很重，而且会让反编的成功率依赖本机缓存）；
-        # 命令行与 live 采集显式打开，才按 cache_dir 离线加载一次。
+    if getattr(options, "_reconstruct_probed", False):
+        return dictionary, summoners
+    if not getattr(options, "load_sources", True):
         return dictionary, summoners
     options._reconstruct_probed = True
     cache_dir = getattr(options, "cache_dir", None) or DEFAULT_CACHE_DIR
-    dictionary, summoners = _official_sources(cache_dir)
+    loaded_dictionary, loaded_summoners = official_sources(cache_dir)
+    if dictionary is None:
+        dictionary = loaded_dictionary
+    if summoners is None:
+        summoners = loaded_summoners
     options.dictionary = dictionary
     options.summoners = summoners
     if dictionary is None and isinstance(warnings, list):
@@ -1465,40 +1630,102 @@ def _reconstruct_fail(reason, warnings, missing, source_fields, verify):
             "source": formation_code.RECONSTRUCT_SOURCE, "failure": reason}
 
 
+def _newest_pet_update(cache_dir):
+    """缓存里最新的一份图鉴增量表（petdictionarydataupdate~*.swf）→ 路径或 None。
+
+    版本清单（start.xml → versiondata）记录的是**上一次联网时**的版本；游戏热更新会在 cache/
+    里留下更新的图鉴增量表（本机实测 2026-11-27 的增量表比 start.xml 指向的 11-20 版新）。
+    皮肤→本体归一只需要这一张表的 groupRaceId，所以按文件修改时间取最新一份做**补充**；
+    不换技能表 / 面板等其他资源，也不改版本清单本身的选择结果。
+    """
+    pattern = os.path.join(str(cache_dir or DEFAULT_CACHE_DIR), "play", "pet",
+                           "petdictionarydataupdate~*.swf")
+    candidates = []
+    for path in glob.glob(pattern):
+        try:
+            candidates.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[-1][1]
+
+
+def _augment_dictionary(dictionary, interfaces_bytes, cache_dir, log):
+    """把缓存里最新的图鉴增量表合并进版本清单图鉴（只补 raceId 记录；失败只降级）。"""
+    path = _newest_pet_update(cache_dir)
+    if not dictionary or not path or not interfaces_bytes:
+        return dictionary
+    try:
+        from aoqi_client.extract import create_param_names, extract_pets
+        names = create_param_names(interfaces_bytes)
+        with open(path, "rb") as stream:
+            extra = extract_pets(stream.read(), names)
+    except Exception as exc:                       # noqa: BLE001 - 增量表坏只降级
+        log("  提示：图鉴增量表 %s 解析失败，皮肤→本体按版本清单图鉴处理（%s）"
+            % (os.path.basename(path), exc))
+        return dictionary
+    merged = dict(dictionary)
+    changed = 0
+    for key, record in extra.items():
+        if not isinstance(record, dict):
+            continue
+        race = _as_int(record.get("raceId") or key)
+        if race is None or race <= 0:
+            continue
+        merged[str(race)] = record
+        changed += 1
+    if changed:
+        log("  图鉴补充：%s 合并 %d 条（皮肤→本体用最新增量表）"
+            % (os.path.basename(path), changed))
+    return merged
+
+
 def _official_sources(cache_dir=None, log=None):
     """离线读官方资源 → (dictionary, summoners)；不可用时返回 (None, None) 并把原因写进 log。
 
     只读 `cache/` 里已经下载好的 SWF（`aoqi_client.resources.offline_fetch`），**不联网**：
     反编只需要图鉴（本体归组）与召唤表（契约归属），拿不到就诚实降级（不做反向试装配、
-    有契约精灵时直接放弃反编）。
+    有契约精灵时直接放弃反编）。这是**不缓存**的原始读法；正常调用请走 official_sources()。
     """
     log = log or (lambda *_args: None)
+    cache_dir = cache_dir or DEFAULT_CACHE_DIR
     try:
         from aoqi_client.resources import offline_fetch
         from aoqi_sim.sources import KEYS, load_sources
-        resources = offline_fetch(cache_dir or DEFAULT_CACHE_DIR, keys=KEYS,
-                                  log=lambda *_args: None)
+        resources = offline_fetch(cache_dir, keys=KEYS, log=lambda *_args: None)
         src = load_sources(resources.files)
     except Exception as exc:                       # noqa: BLE001 - 资源不可用只降级，不中断采集
         log("  提示：官方资源不可用（%s：%s），战报反编只做 decode/encode 自检"
             % (type(exc).__name__, exc))
         return None, None
     dictionary = src.get("dictionary") or None
+    dictionary = _augment_dictionary(dictionary, (resources.files or {}).get("interfaces"),
+                                     cache_dir, log)
     summoners = ((src.get("summon_coeffs") or {}).get("summoners")) or None
     return dictionary, summoners
 
 
 def reconstruct_attacker_code(battle, own_team_id, roster_path=None, dictionary=None, summoners=None,
-                              log=None):
+                              log=None, cache_dir=None):
     """战报 → 我方进攻阵型码（`formation_code.reconstruct_attacker_formation_code` 的薄包装）。
 
     `roster_path` 不存在或读不了时返回失败结构（缺背包就无法把实例号换成皮肤 raceId）。
+    `dictionary` / `summoners` 没传时默认从本地 cache/ 离线加载（进程内单例）：有契约/召唤
+    精灵的场次不再报「召唤表 SummonConfig 不可用」。
     """
     log = log or (lambda *_args: None)
     roster = _read_json_or_none(roster_path) if roster_path else None
     if not isinstance(roster, dict) or not isinstance(roster.get("pets"), list):
         return _reconstruct_fail("没有可读的背包 JSON（%r）" % (roster_path,), [], [], {},
                                  {"decode_ok": False})
+    if dictionary is None or summoners is None:
+        loaded_dictionary, loaded_summoners = official_sources(cache_dir, log=log)
+        if dictionary is None:
+            dictionary = loaded_dictionary
+        if summoners is None:
+            summoners = loaded_summoners
     result = formation_code.reconstruct_attacker_formation_code(
         battle, own_team_id, roster, dictionary=dictionary, summoners=summoners)
     for note in result.get("warnings") or []:
@@ -1506,26 +1733,32 @@ def reconstruct_attacker_code(battle, own_team_id, roster_path=None, dictionary=
     return result
 
 
-def _code_verify_of_reconstruction(result, summary):
+def _code_verify_of_reconstruction(result, summary, dictionary=None):
     """反编结果 → `attacker_formation_verify`（与 verify_code_against_summary 同形）。"""
     detail = result.get("verify") or {}
-    report_slots, _problems = _summary_main_races(summary)
-    return {"ok": bool(result.get("ok")),
-            "code_ok": bool(detail.get("decode_ok")),
-            "code_slots": dict((str(row.get("slot")), row.get("expected"))
-                               for row in detail.get("slot_match") or []),
-            "report_slots": dict((str(key), value) for key, value in report_slots.items()),
-            "diff": list(detail.get("slot_diff") or []),
-            "problems": [],
-            "code_hero": result.get("hero_skill"),
-            "report_hero": _as_int((summary or {}).get("hero_skill")),
-            "source": formation_code.RECONSTRUCT_SOURCE,
-            "fields": result.get("source_fields"),
-            "missing": result.get("missing_fields"),
-            "game_parse_ok": detail.get("game_parse_ok"),
-            "encode_round_trip": detail.get("encode_round_trip"),
-            "build_slots_ok": detail.get("build_slots_ok"),
-            "failure": result.get("failure")}
+    report_slots, _problems, normalized, raw_slots = _summary_main_races(summary, dictionary)
+    verify = {"ok": bool(result.get("ok")),
+              "code_ok": bool(detail.get("decode_ok")),
+              "code_slots": dict((str(row.get("slot")), row.get("expected"))
+                                 for row in detail.get("slot_match") or []),
+              "report_slots": dict((str(key), value) for key, value in report_slots.items()),
+              "report_slots_raw": dict((str(key), value) for key, value in raw_slots.items()),
+              "normalized": [dict(item, side="report") for item in normalized],
+              "normalization_note": _normalization_note(dictionary, normalized),
+              "dictionary_available": bool(_dict_pets_by_id(dictionary)),
+              "diff": list(detail.get("slot_diff") or []),
+              "problems": [],
+              "code_hero": result.get("hero_skill"),
+              "report_hero": _as_int((summary or {}).get("hero_skill")),
+              "source": formation_code.RECONSTRUCT_SOURCE,
+              "fields": result.get("source_fields"),
+              "missing": result.get("missing_fields"),
+              "game_parse_ok": detail.get("game_parse_ok"),
+              "encode_round_trip": detail.get("encode_round_trip"),
+              "build_slots_ok": detail.get("build_slots_ok"),
+              "unverified_slots": list(detail.get("unverified_slots") or []),
+              "failure": result.get("failure")}
+    return verify
 
 
 # ---------------------------------------------------------------- 我方阵型池（内存被动采集）
@@ -1609,11 +1842,15 @@ class OwnFormationPool(object):
         return added or None
 
     def match(self, summary):
-        """按本场战报核验 → (entry, verify_detail) 或 (None, 最近一次的核验明细)。"""
+        """按本场战报核验 → (entry, verify_detail) 或 (None, 最近一次的核验明细)。
+
+        核验与 `.active_attack_code.json` 走同一个函数：皮肤→本体归一 + icr/ias/ibs/ics 过滤。
+        """
         summary = summary or {}
         best = None
         for entry in reversed(self.entries):
-            ok, detail = verify_code_against_summary(entry["code"], summary)
+            ok, detail = verify_code_against_summary(entry["code"], summary,
+                                                     dictionary=self.dictionary)
             if best is None:
                 best = (None, detail)
             if ok:
@@ -1675,7 +1912,8 @@ def resolve_attacker_code(explicit_code, summary, scene=None, out_dir=None,
             notes.append("内存池里的 %d 份我方阵型都与本场出战主精灵不一致，拒绑（%s）"
                          % (len(own_pool), format_verify_detail(detail) or "主精灵集合不同"))
     if active_code and out_dir:
-        code, source, check, note, detail = resolve_code_from_active(summary, out_dir, scene)
+        code, source, check, note, detail = resolve_code_from_active(
+            summary, out_dir, scene, dictionary=dictionary)
         if code:
             return code, source, check, note, detail
         if note:
@@ -1711,7 +1949,9 @@ def resolve_attacker_code(explicit_code, summary, scene=None, out_dir=None,
         return reject("；".join(notes + ["背包 formation.code 无法解码（%s：%s）"
                                          % (type(exc).__name__, exc)]))
     roster_slots = _formation_slot_races(decoded_again)
-    battle_slots, problems = _battle_slot_races(summary)
+    # 背包阵型与战报可能一侧写本体、一侧写皮肤：两边都经图鉴归到本体再比（无图鉴时原样比对）
+    roster_slots, _roster_normalized = _base_slots(roster_slots, dictionary)
+    battle_slots, problems = _battle_slot_races(summary, dictionary)
     if problems:
         return reject("；".join(notes + ["战报侧上阵信息不够无歧义："
                                          + "；".join(problems[:4])]))
@@ -1760,18 +2000,21 @@ def resolve_code_from_reconstruction(battle, own_team_id, summary, roster_path=N
     result = reconstruct_attacker_code(battle, own_team_id, roster_path=roster_path,
                                        dictionary=dictionary, summoners=summoners, log=log)
     if result.get("code") is None or not result.get("ok"):
-        verify = _code_verify_of_reconstruction(result, summary)
+        verify = _code_verify_of_reconstruction(result, summary, dictionary)
         reason = result.get("failure") or "反编自检未通过"
         return None, "none", None, ("战报反编未能给出可用阵型码：%s" % reason), verify, result
     code = result["code"]
     decoded = result.get("decoded") or formation_code.decode(code)
     check = formation_self_check(code, decoded)
-    detail = _code_verify_of_reconstruction(result, summary)
+    detail = _code_verify_of_reconstruction(result, summary, dictionary)
     slot_count = len(_formation_slot_races(decoded))
+    unverified = detail.get("unverified_slots") or []
     note = ("战报反编：主精灵 %d 格 + 契约/召唤占格与战报 own_team 逐格一致（英雄技 %r）；"
-            "来源 battle_report_reconstructed；战报不携带 %s，这些字段留缺省"
+            "来源 battle_report_reconstructed；战报不携带 %s，这些字段留缺省%s"
             % (slot_count, result.get("hero_skill"),
-               "、".join(result.get("missing_fields") or []) or "（无缺项）"))
+               "、".join(result.get("missing_fields") or []) or "（无缺项）",
+               ("；%d 个格子的背包实例缺失，反向试装配跳过（记为未核验）" % len(unverified))
+               if unverified else ""))
     return code, formation_code.RECONSTRUCT_SOURCE, check, note, detail, result
 
 # ---------------------------------------------------------------- 记录组装
@@ -1784,7 +2027,7 @@ class Options(object):
                  calibration_dir=DEFAULT_CALIBRATION_DIR, defender_json=None,
                  own_names=None, active_code=True, own_profile=True, verify_records=True,
                  reconstruct_code=True, dictionary=None, summoners=None, cache_dir=None,
-                 load_sources=False):
+                 load_sources=True):
         self.out_dir = out_dir
         self.capture_dir = capture_dir
         self.use_capture_fallback = bool(use_capture_fallback)
@@ -1812,7 +2055,10 @@ class Options(object):
         self.dictionary = dictionary
         self.summoners = summoners
         self.cache_dir = cache_dir
-        # 是否允许按需离线加载官方资源（图鉴 / 召唤表）；单测与库调用默认不加载
+        # 是否允许按需离线加载官方资源（图鉴 / 召唤表）。默认打开：反编要知道契约归属、
+        # 核验要把战报皮肤 raceId 归到本体；读的是本地 cache/，而且 official_sources 有
+        # 进程内单例（只解析一次），不会在每帧扫描时重读 SWF、也不联网。
+        # 显式 False（--no-load-sources / 单测验证降级路径）才跳过。
         self.load_sources = bool(load_sources)
         # 实时采集到的我方阵型池（OwnFormationPool）；live 时由会话创建，其余流程可注入
         self.own_pool = None
@@ -3181,6 +3427,8 @@ def backfill_formation_code(out_dir=DEFAULT_OUT_DIR, code=None, keys=None, all_m
                           EXIT_INVALID)
     check = formation_self_check(text, decoded)
     slot_count = len(_formation_slot_races(decoded))
+    # 补录也要图鉴：阵型码写本体、记录里的 attacker_summary 是战报的皮肤 raceId
+    dictionary, _summoners = _reconstruct_sources(options)
     if keys:
         missing = [key for key in targets if not store.record_path(key).is_file()]
         if missing:
@@ -3196,11 +3444,11 @@ def backfill_formation_code(out_dir=DEFAULT_OUT_DIR, code=None, keys=None, all_m
             summary["skipped"].append({"record_key": key,
                                        "reason": "记录里没有 attacker_summary（战报可能没落盘）"})
             continue
-        ok, detail = verify_code_against_summary(text, battle_summary)
+        ok, detail = verify_code_against_summary(text, battle_summary, dictionary=dictionary)
         if ok:
             source = "manual_backfill_verified"
-            note = ("backfill-code 人工补录：阵型码主精灵与本场战报逐格一致（英雄技 %r）"
-                    % (detail.get("report_hero"),))
+            note = ("backfill-code 人工补录：阵型码主精灵与本场战报逐格一致（英雄技 %r）；%s"
+                    % (detail.get("report_hero"), detail.get("normalization_note") or ""))
         elif force:
             source = "manual_backfill_forced"
             note = ("backfill-code --force 强制绑定：**未通过**出战主精灵核验（%s）"
@@ -3295,7 +3543,13 @@ def reconstruct_attack_codes(out_dir=DEFAULT_OUT_DIR, keys=None, options=None, l
                                        "reason": "battle-inspection.json 缺失或没有 battles[0]"})
             continue
         own_team_id = record.get("own_team_id")
-        summary_obj = record.get("attacker_summary") or attacker_summary(battle, own_team_id)
+        # 按当前口径重算 attacker_summary（旧记录可能缺 icr 标记 —— 那是 battle_report 后来才补的），
+        # 重算不出来（判不出我方队伍号）时退回记录里原有的那份。
+        summary_obj = attacker_summary(battle, own_team_id)
+        if not summary_obj.get("fighters"):
+            summary_obj = record.get("attacker_summary") or summary_obj
+        else:
+            record["attacker_summary"] = summary_obj
         result = reconstruct_attacker_code(battle, own_team_id,
                                            roster_path=options.roster_path,
                                            dictionary=dictionary, summoners=summoners)
@@ -3308,12 +3562,15 @@ def reconstruct_attack_codes(out_dir=DEFAULT_OUT_DIR, keys=None, options=None, l
         code = result["code"]
         decoded = result.get("decoded") or formation_code.decode(code)
         check = formation_self_check(code, decoded)
-        detail = _code_verify_of_reconstruction(result, summary_obj)
+        detail = _code_verify_of_reconstruction(result, summary_obj, dictionary)
         slot_count = len(_formation_slot_races(decoded))
+        unverified = detail.get("unverified_slots") or []
         note = ("战报反编：主精灵 %d 格 + 契约/召唤占格与战报 own_team 逐格一致（英雄技 %r）；"
-                "战报不携带 %s，这些字段留缺省"
+                "战报不携带 %s，这些字段留缺省%s"
                 % (slot_count, result.get("hero_skill"),
-                   "、".join(result.get("missing_fields") or []) or "（无缺项）"))
+                   "、".join(result.get("missing_fields") or []) or "（无缺项）",
+                   ("；%d 个格子的背包实例缺失，反向试装配跳过（记为未核验）" % len(unverified))
+                   if unverified else ""))
         record["attacker_formation_code"] = code
         record["attacker_formation_source"] = formation_code.RECONSTRUCT_SOURCE
         record["attacker_formation_self_check"] = check
@@ -3336,6 +3593,7 @@ def reconstruct_attack_codes(out_dir=DEFAULT_OUT_DIR, keys=None, options=None, l
             summary["failed"].append({"record_key": key, "reason": "写入失败：%s" % exc})
             continue
         row = {"record_key": key, "code": code, "slots": slot_count,
+               "unverified_slots": list(detail.get("unverified_slots") or []),
                "missing_fields": list(result.get("missing_fields") or []),
                "calibration_ready": bool(record.get("calibration_ready")),
                "still_missing": list(record.get("missing_fields") or [])}

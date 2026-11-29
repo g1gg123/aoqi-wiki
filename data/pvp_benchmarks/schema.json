@@ -101,7 +101,7 @@
         },
         "attacker_formation_note": { "type": ["string", "null"] },
         "attacker_formation_verify": {
-          "description": "阵型码 ↔ 战报我方出战主精灵的核验明细（{ok, code_slots, report_slots, diff, problems, code_hero, report_hero}）；没核验过是 null",
+          "description": "阵型码 ↔ 战报我方出战主精灵的核验明细（{ok, code_slots, report_slots, report_slots_raw, normalized, normalization_note, dictionary_available, diff, problems, code_hero, report_hero}；反编来源另有 unverified_slots）；report_slots 是按图鉴归到本体后的值、report_slots_raw 保留战报原始皮肤号；没核验过是 null",
           "type": ["object", "null"]
         },
         "winner_verdict": {

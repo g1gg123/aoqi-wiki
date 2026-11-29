@@ -237,7 +237,10 @@ GET  /api/pvp/active-attack-code   → {available, code, scene, updated_at, sour
 服务端只落一个 `data/pvp_benchmarks/.active_attack_code.json`（已 gitignore）。`live` 采到新战报时：
 
 1. 解码该阵型码得到**我方主精灵**（`ps` 里没有被 `a` 引用的条目）；
-2. 与战报 `own_team` 的出战主精灵（排除 `ics` 契约/召唤、`ias` 克隆、`ibs` 后登场）逐格比对；
+2. 与战报 `own_team` 的出战主精灵逐格比对：排除 `ics` 契约/召唤、`ias` 克隆、`ibs` 后登场、
+   `icr` 猎手/替身；有本地图鉴时双方 raceId 都先经 `formation_code.base_race_of` 归到**本体**
+   （阵型码写本体、战报写皮肤，直接比 raceId 会把正确代码误拒；归一化说明写进 verify 的
+   `normalized` / `normalization_note`，图鉴不可用时平滑回退直接比对）；
 3. **逐格一致（且英雄技一致）才绑定**，来源标 `attacker_formation_source = "active_code_verified"`；
    不一致**拒绑**，差异写进 `record.json` 的 `warnings` 与 `attacker_formation_verify`。
 
@@ -264,7 +267,7 @@ python tools/air_pvp_export.py backfill-code --all-missing --code "AQ…LEGEND"
 | 2 | 内存实采的我方阵型帧（`2_2_10` / `16_5_0`） | `live:<cmd>` | **无实机样本**，形状只从 SWF 常量池/字节码读出 |
 | 3 | `.active_attack_code.json`（推荐页静默上报） | `active_code_verified` | 需要用户复制过一次 |
 | 4 | 背包 `formation`（`roster_main --code`） | `roster_formation` | 需要带 `--code` 抓包 |
-| 5 | **战报 + 背包反编** | `battle_report_reconstructed` | 14 场真实战报全部还原通过 |
+| 5 | **战报 + 背包反编** | `battle_report_reconstructed` | 22 场真实战报全部还原通过（16 场校准就绪） |
 
 第 2 级的协议依据（只读解 SWF 的 ABC 常量池与字节码，见
 `docs/research/2026-11-29-我方进攻阵型自动采集与真实PVP校准.md` §1）：
@@ -303,6 +306,12 @@ python tools/air_pvp_export.py reconstruct-attack-codes --no-load-sources
 反编自检四道，**全部通过才写码**：① `decode` 成功；② `encode` 往返逐字相同；
 ③ `to_game → game_encode → game_parse` 通过（游戏认这份代码）；
 ④ `build_slots` 反向试装配后与战报逐格一致（主精灵、契约/召唤、空位）。
+若某个格子的**背包实例不在当前 `output/roster.json`**（背包快照比战报旧），该格没有实例
+可装配，只记进 `verify.unverified_slots` 并在 warnings 写明「记为未核验」，不因此判失败——
+格号与位置仍然严格比对；这类格子多数是背包里还没有的新皮肤（2026-11-29 实机 8 场里 1 格）。
+
+图鉴与召唤表**默认自动离线加载**（`<cache_dir>` 里的本地 SWF，进程内单例只解析一次，不联网）；
+`--no-load-sources` 才关掉（此时只做 decode/encode 自检，有契约精灵的场次会放弃反编）。
 
 `live` 采集时第 2～5 级自动串联；`--no-reconstruct-code` 关掉第 5 级，`--no-active-code` 关掉第 3 级。
 ### 4.2.4 按对手昵称回查 `capture/*-rank-data.json`（`lookup-defender`）

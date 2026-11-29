@@ -1079,6 +1079,9 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
     # —— 主精灵：格号 → 本体 raceId（官方导出写本体）+ 皮肤号（与本体不同时写 f）——
     entries = {}
     instances = {}
+    # 背包里查不到实例的格子：种族只能取战报 raceId，反向试装配没有实例可放 ⇒ 这些格
+    # 记为「未核验」而不是「不一致」（背包快照早于本场时很常见；不因此判失败，也不悄悄放过）
+    unverified = []
     for slot, iid, report_race in mains:
         pet = by_instance.get(iid) if iid is not None else None
         skin = _int_of((pet or {}).get("race_id")) or report_race
@@ -1086,6 +1089,7 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
             return _reconstruct_fail("%d 号格的主精灵既没有背包记录也没有 raceId" % slot,
                                      warnings, missing, source_fields, verify)
         if pet is None:
+            unverified.append(slot)
             warnings.append("%d 号格的实例 %s 不在当前背包 JSON 里，种族取战报 raceId %s"
                             % (slot, iid, report_race))
         elif report_race is not None and report_race != skin:
@@ -1193,8 +1197,10 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
         verify["game_parse_error"] = "%s：%s" % (type(exc).__name__, exc)
     ok = bool(verify["decode_ok"] and verify["encode_round_trip"] and verify["game_parse_ok"])
     # 反向试装配：只有给了图鉴与背包才能做，逐格比对主精灵/契约的 (格号, raceId)
+    verify["unverified_slots"] = sorted(unverified)
     if dictionary and verify["decode_ok"]:
-        slot_ok, slot_rows, slot_diff = _verify_slots_by_build(decoded, pets, dictionary, entries, warnings)
+        slot_ok, slot_rows, slot_diff = _verify_slots_by_build(
+            decoded, pets, dictionary, entries, warnings, unverified_slots=unverified)
         verify["build_slots_ok"] = slot_ok
         verify["slot_match"] = slot_rows
         verify["slot_diff"] = slot_diff
@@ -1209,8 +1215,13 @@ def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=
     }
 
 
-def _verify_slots_by_build(decoded, pets, dictionary, entries, warnings):
-    """反编出的代码按官方口径装配回来，与战报的 (格号 → race) 逐格比对。"""
+def _verify_slots_by_build(decoded, pets, dictionary, entries, warnings, unverified_slots=None):
+    """反编出的代码按官方口径装配回来，与战报的 (格号 → race) 逐格比对。
+
+    unverified_slots：背包里查不到实例的格号。这些格没有实例可供反向装配（构建出来是
+    空格），所以只标成「未核验」并写进 warnings，**不判成不一致**——否则背包快照比战报旧时
+    会把一份按战报正确还原的代码误判成失败。格号/位置仍然严格比对（空格不会被当成对上）。
+    """
     info = race_info(dictionary)
     by_base = pets_by_base(pets, info)
     try:
@@ -1226,7 +1237,8 @@ def _verify_slots_by_build(decoded, pets, dictionary, entries, warnings):
         link = entry.get("a") or {}
         if isinstance(link.get("p"), int) and link["p"] != slot:
             expected_slots.setdefault(link["p"], {"r": link.get("r")})
-    rows, diff = [], []
+    skipped = set(int(slot) for slot in (unverified_slots or ()))
+    rows, diff, skipped_hit = [], [], []
     for slot in range(9):
         got = slots[slot]
         expected = expected_slots.get(slot)
@@ -1240,11 +1252,25 @@ def _verify_slots_by_build(decoded, pets, dictionary, entries, warnings):
         row = {"slot": slot, "expected": expected_race, "got": got_race,
                "expected_link": expected_link, "got_link": got_link,
                "got_skin": pet.get("race_id"), "got_link_skin": link.get("race_id")}
+        if slot in skipped and expected_race is not None and got_race is None:
+            # 背包缺实例：反向装配拿不到这一格的实例，只记「未核验」，不判不一致
+            row["verified"] = False
+            row["reason"] = "背包缺该格实例，反向试装配无法覆盖"
+            rows.append(row)
+            skipped_hit.append(slot)
+            continue
+        row["verified"] = True
         rows.append(row)
         if expected_race is None and got_race is None:
             continue
         if expected_race != got_race or expected_link != got_link:
             diff.append(row)
+    if skipped_hit:
+        note = ("%d 个格子（%s）的背包实例不在当前背包 JSON 里，"
+                "反向试装配跳过这些格、记为未核验（不判失败）"
+                % (len(skipped_hit), "、".join(str(s) for s in skipped_hit)))
+        if note not in warnings:
+            warnings.append(note)
     for note in build_warnings or ():
         if note not in warnings:
             warnings.append(note)
