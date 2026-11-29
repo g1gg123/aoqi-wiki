@@ -461,8 +461,8 @@ _STATUSES = {
 # 这些词条状态本身永久（原句的持续时间只修饰同句的其他状态，白骑士 7188 的[净邪断魄]）
 PERMANENT_ENTRY_STATUSES = frozenset(("净邪断魄",))
 # 到期型状态「同源重挂累加持续回合」的白名单（实现见 status.StatusBook.add，常量本体已迁到 status.py）；
-# 这类状态的「可触发N次」修饰的是效果被触发 N 次、每次各发一份（3 份并行、各持 N 个完整回合），
-# 不能翻成 limit.per_battle —— 那会把状态在第 N 次后永久掐掉，之后的受击不再结算。
+# 它只管「同名同源重挂时持续回合数相加」（3 → 6 → 9），**不参与额度翻译**：原句的「可触发N次」照样
+# 翻成 limit.per_battle=N（2026-11-28 定案，见 _segment 末尾注释）。
 # M3（R2-A1）：这里只**导入复用**（见文件顶部 from .status import），不再重复定义。
 # 这些状态原句写「持续N次攻击」时，含义是「由词条在攻击后自行移除」，不按出手时长递减：
 # [焚烬封魔]（炎龙侠 7004）在持有者出手前把倍率封顶，攻击后逐个目标结算毁灭伤害，整次出手结算后移除（1 次攻击 = 1 次出手）
@@ -1804,15 +1804,13 @@ def _segment(seg, timing, leftovers=None, carry=None):
         for effect in effects:
             if effect.get("effect") == "加状态" and effect.get("name") in PERMANENT_ENTRY_STATUSES:
                 effect.pop("duration", None)
-    # 「获得[A]与[B]（持续N个敌阵完整回合，可触发3次）」里的「可触发3次」修饰的是**超杀后效果**每次
-    # 各发一份状态（3 份并行、各持 N 个完整回合），不是「1 份状态最多被触发 3 次」⇒ 这类整句不能再
-    # 生成 limit.per_battle，否则 3 次超杀后状态永久消失，后续受击不再结算。
-    # 只对 ACCUMULATE_DURATION_STATUSES 白名单内的纯状态宾语生效（当前口径见 status.StatusBook.add 的
-    # 累加分支），其余句式（灵盾/资源/额外出手等）行为不变。
-    if limits and effects and all(
-            effect.get("effect") == "加状态" and effect.get("duration") is not None
-            and effect.get("name") in ACCUMULATE_DURATION_STATUSES for effect in effects):
-        limits = [value for value in limits if "per_battle" not in value or value.get("per_round")]
+    # 「获得[A]与[B]（持续N个敌阵完整回合，可触发3次）」口径（2026-11-28 定案）：
+    # 「可触发3次」= **整场只触发 3 次**，仍照常生成 limit.per_battle=3；而 status.StatusBook.add 的
+    # 到期型同源重挂累加负责把 3 份各持 N 个完整回合的持续回合数叠加（3 → 6 → 9）。
+    # 两条口径并行：第 4 次超杀不再发新状态，前 3 份覆盖的 9 个完整回合照常给盾
+    # （真机 l3tg-b1-1 记录 6/12/18 各发一份、记录 41/47/53/59 仍给盾、记录 59 统一清空）。
+    # 曾短暂引入「白名单状态一律去掉 per_battle」的分支（9f7aafb），会导致第 4 次超杀后无限续挂，
+    # 已回退；不要再用 ACCUMULATE_DURATION_STATUSES 在这里过滤额度。
     return selector, effects, limits, alive_owner
 
 
