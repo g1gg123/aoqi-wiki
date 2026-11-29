@@ -433,6 +433,13 @@ def _inherit_contract(unit, units, library, out):
                      and c["relation"].get("owner") == unit["uid"]), None)
     if contract is None or not ({contract.get("race_id"), contract.get("base_race_id")} & set(names)):
         return
+    # 装配可能对同一批单位跑两遍（PVP 里 `pvp_input` 先给右阵补极限战斗力、`from_formation` 再带着右阵
+    # 重装一次），本函数只做「追加」；不按 ID 去重会让敌方极（7532 系）的契约天命/超杀子句整份复制两遍，
+    # 实战里表现为开战灵盾、生命补给、变身超杀全部翻倍（2026-11-29 16 场真实 PVP：1:2737 开战灵盾
+    # 引擎 8,513,732 = 2 × 4,256,866，战报只有 4,256,866）。与 `_inherit_servant_legend3` 同一写法。
+    existing = {item if isinstance(item, str) else item.get("id")
+                for item in unit.get("plugins") or []
+                if isinstance(item, str) or (isinstance(item, dict) and item.get("id"))}
     for item in contract.get("plugins") or []:
         pid = item if isinstance(item, str) else item["id"]
         # 只继承技能与天命：词条、子句翻译、精灵插件；星神/元魂/星轮/元素技是契约自己的养成与阵容效果
@@ -458,10 +465,13 @@ def _inherit_contract(unit, units, library, out):
                   "triggers": triggers}
         if body.get("params"):
             plugin["params"] = dict(body["params"])
+        if new_id in existing:
+            continue                               # 同一契约插件已经继承过（重复装配不得再追加）
         entry = {"id": new_id, "plugin": plugin}
         if isinstance(item, dict) and item.get("params"):
             entry["params"] = dict(item["params"])
         unit["plugins"].append(entry)
+        existing.add(new_id)
     for handler in contract.get("handlers") or []:
         out[unit["uid"]]["entries"].append("继承契约专属处理器 %s（未实现）" % handler)
 

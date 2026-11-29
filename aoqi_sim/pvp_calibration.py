@@ -1154,6 +1154,27 @@ def _attack_shield(attack):
     return None
 
 
+def _target_deals_damage(target):
+    """目标是否真的吃到生命/灵盾伤害（纯状态、增益、回气、触发记录都不算）。
+
+    战报的 `targets` 与引擎的「伤害」事件口径不同：战报一条技能记录会把**所有被技能选中**的单位
+    （含只挂状态、只回气、只触发效果的）都列进 `trl[]`，直接数 `targets` 会把 6~13 个状态目标
+    误读成「真实打了 13 个目标」。判定实际打击面只能看数值段。
+    """
+    if not isinstance(target, dict):
+        return False
+    for key in ("damage", "shield"):
+        value = target.get(key)
+        if _is_number(value) and abs(float(value)) > 0:
+            return True
+    return False
+
+
+def _damage_target_count(records):
+    """一组目标里「真的有伤害」的数量。"""
+    return sum(1 for target in records or [] if _target_deals_damage(target))
+
+
 def _statuses_of(action):
     """战报 action 里的状态变化摘要（只取能拿到的名称，取不到时返回 []）。"""
     names = []
@@ -1194,7 +1215,8 @@ def _report_skill_records(actions):
         records.append({"index": len(records), "actor": actor, "si": si,
                         "vigour": source.get("reported_vigour"),
                         "round": action.get("reported_round_number"),
-                        "targets": targets, "statuses": _statuses_of(action)})
+                        "targets": targets, "damage_targets": _damage_target_count(targets),
+                        "statuses": _statuses_of(action)})
     return records
 
 
@@ -1209,7 +1231,8 @@ def _sim_skill_records(log):
         if kind == "出手":
             current = {"index": len(records), "actor": event.get("actor"),
                        "si": _as_int(event.get("skill_id")), "vigour": event.get("vigour"),
-                       "round": event.get("round"), "targets": [], "statuses": []}
+                       "round": event.get("round"), "targets": [], "damage_targets": 0,
+                       "statuses": []}
             records.append(current)
             continue
         if current is None:
@@ -1225,6 +1248,8 @@ def _sim_skill_records(log):
             name = event.get("name")
             if isinstance(name, str) and name and name not in current["statuses"]:
                 current["statuses"].append(name)
+    for record in records:                        # 「伤害」事件已按数值判断是否真的造成伤害
+        record["damage_targets"] = _damage_target_count(record["targets"])
     return records
 
 
@@ -1275,7 +1300,11 @@ def _compare_skill_records(real, sim):
         {"field": "技能号", "real": (real or {}).get("si"), "sim": (sim or {}).get("si")},
         {"field": "出手前气势", "real": (real or {}).get("vigour"), "sim": (sim or {}).get("vigour")},
         {"field": "目标", "real": real_targets or None, "sim": sim_targets or None,
-         "note": None if (real_targets and sim_targets) else "至少一侧没有目标记录"},
+         "note": ("含纯状态/增益目标，不能当打击面；实际打击面看下一行"
+                  if (real_targets and sim_targets) else "至少一侧没有目标记录")},
+        {"field": "有伤害目标数", "real": _damage_target_count((real or {}).get("targets") or []),
+         "sim": _damage_target_count((sim or {}).get("targets") or []),
+         "note": "只数有生命/灵盾伤害的目标（战报 targets 会把纯状态目标一起列出）"},
         {"field": "总伤害", "real": _sum_field((real or {}).get("targets") or [], "damage"),
          "sim": _sum_field((sim or {}).get("targets") or [], "damage")},
         {"field": "灵盾伤害", "real": _sum_field((real or {}).get("targets") or [], "shield"),

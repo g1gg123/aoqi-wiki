@@ -63,8 +63,12 @@ EXTRA_KEYS = ("whiteboard", "plugins_add", "plugins_remove", "plugins", "panel_o
 ROLE_NAMES = {None: "主精灵", "main": "主精灵", "link": "契约/召唤精灵", "servant": "神使", "clone": "克隆"}
 # 单位插件允许的前缀（养成条目与词条、精灵/子句内联插件）；`场景:` 只能作为场景开关
 UNIT_PLUGIN_PREFIXES = ("词条:", "星神:", "星灵:", "元魂:", "精灵:", "子句:")
-# 全阵速度（先手判定）计入的 relation 种类：主体与克隆；契约/召唤、神使、异灵都不计（P09）
-TEAM_SPEED_KINDS = (None, "克隆")
+# 全阵速度（先手判定）计入的 relation 种类：只计主体；契约/召唤、神使、异灵、克隆都不计。
+# 2026-11-29 真实 PVP 复核（16 场、32 个阵营）：战报玩家层 `sp` = 主体面板速度和，**克隆不计**——
+# 引擎原口径把克隆（如 7682 的 2 只 1540）算进去，32 组里 7 组先手被翻转；按「只计主体」重算后
+# 32/32 与 `sp` 相差 ≤2（面板速度取整残差）。详见
+# docs/research/2026-11-29-真实PVP错判深挖与高杠杆Bug修复.md
+TEAM_SPEED_KINDS = (None,)
 
 
 class LineupError(ValueError):
@@ -1752,7 +1756,8 @@ def validate_side(src, side, team, lineup=None, summon_pairs=None, plugins=None,
 def team_speed(units):
     """全阵速度（先手判定口径）：relation kind ∈ TEAM_SPEED_KINDS 且存活的单位速度求和（P09）。
 
-    与 `engine.begin_round` 的先手求和同一谓词：契约/召唤兽不计，神使与异灵不计，克隆计入。
+    与 `engine.begin_round` 的先手求和同一谓词：只计主体，契约/召唤兽、神使、异灵与克隆都不计。
+    克隆不计是 2026-11-29 的 16 场真实 PVP 复核结论（战报玩家层 `sp` 不含克隆）。
     返回 {阵营: 合计}；缺失/非数值的速度按 0 累加，未知明细见 `team_speed_detail`。
     """
     out = {}

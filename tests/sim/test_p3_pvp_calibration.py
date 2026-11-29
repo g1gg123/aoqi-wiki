@@ -427,6 +427,40 @@ def test_first_divergence_by_si():
     assert fields["技能号"]["real"] == 102
 
 
+def test_first_divergence_target_count_excludes_status_only_targets():
+    """目标数必须拆成「含状态目标」与「有伤害目标」。
+
+    战报一条技能记录会把只挂状态、只回气、只触发效果的单位也列进 `trl[]`（真实 PVP 里
+    一条超杀记录 6~13 个目标、实际只有 0~2 个吃伤害），旧读数「真实 13 个目标 vs 模拟 3 个」
+    就是把状态目标当成了打击面。变异思路：让 `_target_deals_damage` 把「只有气势变化」的
+    目标也算有伤害，本测试立刻红。
+    """
+    real = {"actions": [
+        {"kind": "skill", "skill_id": 101, "source": {"team_id": 0, "fighter_id": 1},
+         "targets": [
+             {"team_id": 1, "fighter_id": 1,
+              "attack": {"segments": [{"hp": 500, "shield": 0, "vigour": 0}]}},
+             {"team_id": 1, "fighter_id": 2,
+              "attack": {"segments": [{"hp": 0, "shield": 100, "vigour": 0}]}},
+             {"team_id": 0, "fighter_id": 1,
+              "attack": {"segments": [{"hp": 0, "shield": 0, "vigour": -130}]}},
+             {"team_id": 1, "fighter_id": 3, "attack": None},
+         ]},
+    ]}
+    sim = {"log": [
+        {"type": "出手", "actor": "0:1", "skill_id": 999, "vigour": 100},
+        {"type": "伤害", "actor": "0:1", "target": "1:1", "value": 500, "shield_damage": 0},
+        {"type": "伤害", "actor": "0:1", "target": "1:2", "value": 0, "shield_damage": 100},
+    ]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is True and divergence["index"] == 0
+    fields = {item["field"]: item for item in divergence["fields"]}
+    assert len(fields["目标"]["real"]) == 4          # 含状态目标照旧列出
+    assert fields["有伤害目标数"]["real"] == 2         # 生命 500 + 灵盾 100；气势 -130 与纯状态不算
+    assert fields["有伤害目标数"]["sim"] == 2
+    assert "纯状态" in fields["目标"]["note"]
+
+
 def test_first_divergence_by_actor():
     real = {"actions": [{"kind": "skill", "skill_id": 101,
                          "source": {"team_id": 0, "fighter_id": 2}, "targets": []}]}

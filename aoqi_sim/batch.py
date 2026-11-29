@@ -1,8 +1,8 @@
 """试用模拟器：同一份战斗输入按不同种子批量运行，并汇总胜负与单位统计。
 
 P09：`summary["speed"]` 给出每方全阵速度与贡献明细，口径与引擎判先手时一致
-（`aoqi_sim/engine.py` 的 `begin_round`：只累加 relation.kind 为「主体／克隆」的存活单位面板速度，
-契约／召唤精灵、神使、异灵都不参与）。求和复用 `aoqi_sim/lineup.py` 的 `team_speed_detail`
+（`aoqi_sim/engine.py` 的 `begin_round`：只累加 relation.kind 为「主体」的存活单位面板速度，
+契约／召唤精灵、神使、异灵、克隆都不参与）。求和复用 `aoqi_sim/lineup.py` 的 `team_speed_detail`
 （由 Lead 维护的同一口径函数），取不到时用同一谓词就地兜底并在 `basis` 里注明来源。
 """
 import copy
@@ -10,9 +10,9 @@ import copy
 from .engine import Engine
 from .era import default_era_id
 
-# 与 lineup.TEAM_SPEED_KINDS 一致（导入失败时的兜底常量）
-SPEED_KINDS = (None, "克隆")
-SPEED_NOTE = ("与先手计算同一口径：只计主体与克隆（契约／召唤精灵、神使、异灵不参与），"
+# 与 lineup.TEAM_SPEED_KINDS 一致（导入失败时的兜底常量；2026-11-29 起克隆不计）
+SPEED_KINDS = (None,)
+SPEED_NOTE = ("与先手计算同一口径：只计主体（契约／召唤精灵、神使、异灵、克隆都不参与），"
               "取第 1 个大回合开始时的存活状态；这是开战总速度，大回合中的单体速度变化不影响它。"
               "缺面板速度的单位引擎按 0 计入先手，统计单列为 unknown，不能据此宣称确定先手。")
 

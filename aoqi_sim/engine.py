@@ -708,9 +708,11 @@ class Engine(object):
                 if (status.params or {}).get(CLEAR_ON_ROUND):
                     self.remove_status_instance(uid, status, "大回合开始清空")
         if self.first_team is None:              # 先手方在第一个大回合按全员速度决定，整场不变（2 种阵容配置实测）
+            # 与 `lineup.TEAM_SPEED_KINDS` 同一谓词：只计主体（relation 为 None）。克隆虽然开战就存在，
+            # 但战报玩家层 `sp` 不含克隆——16 场真实 PVP 里 7 组先手因此被翻转（2026-11-29 复核）。
             speed = {t: sum(u.speed or 0 for u in self.units.values()
                             if u.team == t and u.alive
-                            and (u.spec["relation"] or {}).get("kind") in (None, "克隆")) for t in (0, 1)}
+                            and (u.spec["relation"] or {}).get("kind") is None) for t in (0, 1)}
             self.first_team = first_side(speed, self.rules["first"], self.input["scene"]["challenger"])
         first = self.first_team
         self.queue.start_round(queue_members(self.units.values()), self.rules["order"], first)

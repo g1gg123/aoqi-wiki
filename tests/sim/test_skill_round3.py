@@ -391,6 +391,27 @@ def test_inherit_contract_copies_skills_and_legend_but_not_progression():
         load_plugin(p["plugin"])
 
 
+def test_inherit_contract_is_idempotent_across_two_assemblies():
+    """同一份单位被装配两遍时，继承插件不得重复追加（2026-11-29 真实 PVP：敌阵极的
+    开战灵盾被复制两份，引擎 8,513,732 = 2 × 战报 4,256,866）。
+
+    变异思路：去掉 `_inherit_contract` 里 `new_id in existing` 的守卫，本测试立刻红。
+    """
+    from aoqi_sim.inputs import _inherit_contract
+    ji, ares = _ji_units()
+    ji["plugins"] = ["精灵:7532:极", "词条:灵初被动"]
+    ares["plugins"] = ["精灵:7397:阿瑞斯", {"id": "词条:受伤降低", "params": {"value": 1}}]
+    library = load_dir(os.path.join(ROOT, "plugins"))
+    out = {"0:1": {"entries": []}, "0:2": {"entries": []}}
+    _inherit_contract(ji, [ji, ares], library, out)
+    first_ids = [p["id"] for p in ji["plugins"] if isinstance(p, dict)]
+    assert first_ids.count("继承:0:2:词条:受伤降低") == 1
+    _inherit_contract(ji, [ji, ares], library, out)             # 第二遍装配
+    second_ids = [p["id"] for p in ji["plugins"] if isinstance(p, dict)]
+    assert second_ids == first_ids                                # 不重复追加
+    assert second_ids.count("继承:0:2:词条:受伤降低") == 1
+
+
 def test_inherit_contract_skipped_for_other_contracts():
     from aoqi_sim.inputs import _inherit_contract
     ji, other = _ji_units()
