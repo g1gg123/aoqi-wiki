@@ -59,7 +59,10 @@
           "description": "战报原始的 win（获胜队伍号），原样保留供核对"
         },
         "own_team_id": { "type": ["integer", "null"] },
-        "own_team_source": { "enum": ["ownTeamIds", "exporter_nickname", "none"] },
+        "own_team_source": {
+          "enum": ["ownTeamIds", "exporter_nickname", "own_player_name_match", "none"],
+          "description": "own_player_name_match = 排位消息没有 ownTeamIds/nn 时，按己方玩家名白名单（--own-name / AOQI_OWN_PLAYER_NAMES / .own_profile.json）唯一反推"
+        },
         "opponent": {
           "type": "object",
           "required": ["team_id", "player_name", "player_names", "uid", "matched", "match"],
@@ -74,7 +77,7 @@
         },
         "defender_source": {
           "type": "string",
-          "description": "live:<命令> / capture:<任务> / explicit-json / batch:<文件名> / none"
+          "description": "live:<命令> / capture:<采集文件名> / explicit-json / batch:<文件名> / none；capture 来源的采集时间另见 defender_summary.captured_time"
         },
         "defender_path": { "enum": ["defender.json", null] },
         "defender_summary": {
@@ -86,12 +89,25 @@
           "pattern": "^AQ[A-Za-z0-9+/=]+LEGEND$",
           "description": "我方进攻阵型码（内部格式，aoqi_client.formation_code.decode 能解）；还原不了时必须是 null"
         },
-        "attacker_formation_source": { "enum": ["explicit", "roster_formation", "none"] },
+        "attacker_formation_source": {
+          "enum": ["explicit", "roster_formation", "active_code_verified",
+                   "manual_backfill_verified", "manual_backfill_forced",
+                   "battle_report_reconstructed", "live:2_2_10", "live:16_5_0", "none"],
+          "description": "active_code_verified = 推荐页上报的 .active_attack_code.json 与战报我方主精灵逐格一致；manual_backfill_* = backfill-code 人工补录（forced 表示未通过核验、已写 warnings）；battle_report_reconstructed = 战报 + 背包反编（站 位/契约/英雄技来自战报，皮肤种族来自背包，四道自检全过）；live:<cmd> = 内存实采的我方阵型帧（2_2_10 / 16_5_0 无实机样本，采信前同样逐格核验）"
+        },
         "attacker_formation_self_check": {
           "description": "阵型码自检：decode↔encode 往返 + 官方格式 game_parse",
           "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/self_check" }]
         },
         "attacker_formation_note": { "type": ["string", "null"] },
+        "attacker_formation_verify": {
+          "description": "阵型码 ↔ 战报我方出战主精灵的核验明细（{ok, code_slots, report_slots, diff, problems, code_hero, report_hero}）；没核验过是 null",
+          "type": ["object", "null"]
+        },
+        "winner_verdict": {
+          "description": "按逐条目标生命轨迹推出的终局（{winner, loser, teams, consistent, note}）：只做交叉核对，不覆盖 reported_winner",
+          "type": ["object", "null"]
+        },
         "attacker_summary": { "$ref": "#/definitions/attacker_summary" },
         "attacker_roster_path": { "type": ["string", "null"] },
         "real_battle_path": {

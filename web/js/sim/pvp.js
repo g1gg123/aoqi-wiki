@@ -96,6 +96,15 @@ export async function renderPvpLeft(container, onDone, opts) {
   const refresh = () => { if (onDone) onDone(); renderPvpLeft(container, onDone, opts); };
   const commit = (next, text) => { setSide(team, next); if (text) info(text); refresh(); };
 
+  // 静默上报「我方当前出战阵型」：服务端只落一个 data/pvp_benchmarks/.active_attack_code.json，
+  // live 采集新战报时用它和战报 own_team 的出战主精灵逐格核验，一致才自动绑定（失败不影响编辑）。
+  async function reportActiveCode(code) {
+    const text = String(code || "").trim();
+    if (!text) return;
+    try { await api.reportActiveAttackCode({ code: text, source: "sim-editor" }); }
+    catch (err) { /* 静默失败：不影响导入体验，也不谎称已上报 */ }
+  }
+
   // ---------------------------------------------------------------- 阵型代码
   const cur0 = sideOf(team);
   const ta = el("textarea", { rows: 4, class: "wide", placeholder: "粘贴我方阵型代码（AQ…LEGEND）" }, (cur0.pvp && cur0.pvp.code) || "");
@@ -110,6 +119,7 @@ export async function renderPvpLeft(container, onDone, opts) {
           { formation: Object.assign({}, data.formation, affix ? { a: affix } : {}), affix: affix,
             extras: {}, pvp: Object.assign({}, sideOf(0).pvp, { code: ta.value.trim(), instance_choice: {} }) })));
         info("已导入我方阵型代码（含代码里的阵型加成；自定义养成方案与面板覆盖不随代码恢复）。");
+        reportActiveCode(ta.value);
         refresh();
       } catch (err) { showError(msg, err); }
     } }, "导入"),

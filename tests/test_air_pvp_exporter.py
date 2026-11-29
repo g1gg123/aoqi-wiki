@@ -8,6 +8,8 @@ import json
 import os
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from types import SimpleNamespace
 
 import pytest
@@ -16,10 +18,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from aoqi_client import memlive                                            # noqa: E402
+from aoqi_client import formation_code, memlive                            # noqa: E402
 from aoqi_client.formation_code import decode as decode_code, encode as encode_code  # noqa: E402
 from tests.client.netbuild import ether, frame, ip_tcp, pcapng             # noqa: E402
 from tools import air_pvp_export as export                                # noqa: E402
+
+# 本机主机名是中文，urllib 的代理探测会调 socket.getfqdn 抛 UnicodeDecodeError：一律走空代理 opener
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 CLI = os.path.join(ROOT, "tools", "air_pvp_export.py")
 CALIB_CLI = os.path.join(ROOT, "tools", "pvp_calibration.py")
@@ -136,11 +141,14 @@ def test_watch_commands_unchanged():
 
 def test_battle_review_commands_are_new_readonly_constants():
     assert memlive.PVP_BATTLE_REVIEW_COMMANDS == ("16_24_H", "16_6_12", "16_6_25", "16_6_29")
+    assert memlive.PVP_OWN_FORMATION_COMMANDS == ("2_2_10", "16_5_0")
     assert memlive.PVP_BENCHMARK_COMMANDS == (
-        memlive.WATCH_COMMANDS + memlive.PVP_BATTLE_REVIEW_COMMANDS)
-    assert len(memlive.PVP_BENCHMARK_COMMANDS) == 16
-    assert len(set(memlive.PVP_BENCHMARK_COMMANDS)) == 16
-    assert all(command.startswith("16_") for command in memlive.PVP_BENCHMARK_COMMANDS)
+        memlive.WATCH_COMMANDS + memlive.PVP_BATTLE_REVIEW_COMMANDS
+        + memlive.PVP_OWN_FORMATION_COMMANDS)
+    assert len(memlive.PVP_BENCHMARK_COMMANDS) == 18
+    assert len(set(memlive.PVP_BENCHMARK_COMMANDS)) == 18
+    # 前 16 条仍是 16_*（既有口径不变），后 2 条是我方阵型命令（2_2_10 / 16_5_0）
+    assert all(command.startswith("16_") for command in memlive.PVP_BENCHMARK_COMMANDS[:16])
 
 
 class _FakeBackend(object):
@@ -194,8 +202,9 @@ def test_collector_commands_is_alias_of_patterns(fake_backend):
 
     extended = memlive.MemoryFrameCollector(4000, commands=memlive.PVP_BENCHMARK_COMMANDS)
     assert extended.commands == memlive.PVP_BENCHMARK_COMMANDS
-    assert len(extended.patterns) == 16
+    assert len(extended.patterns) == 18
     assert b"16_6_25" in extended.patterns
+    assert b"2_2_10" in extended.patterns and b"16_5_0" in extended.patterns
 
     # 两个都给时以显式 commands 为准（patterns 的默认值不生效）
     both = memlive.MemoryFrameCollector(4000, patterns=("16_24_F",),
@@ -984,6 +993,83 @@ def test_same_cell_companions_block_derivation(tmp_path):
     assert "同格" in record["attacker_formation_note"]
 
 
+# ================================================================ 10. 我方阵型帧（2_2_10 / 16_5_0）
+def _own_formation_frame(ps="2176#1444#2188#0#0#0#0#0#0", **kwargs):
+    """我方阵型帧：形状按 SWF 字节码（FormationData.setFormationInfos 的 fis/cfid/fl），
+
+    但**没有实机样本**——本仓库 capture/ 与 output/ 里 2_2_10 / 16_5_0 出现 0 次。"""
+    item = {"id": 17, "lv": 10, "ps": ps, "hs": 306553, "addpi": 6}
+    item.update(kwargs)
+    return {"_cmd": "2_2_10", "cfid": 17, "fl": 10, "fis": [item]}
+
+
+def test_own_formation_commands_are_extension_only():
+    """两条我方阵型命令只进扩展表：WATCH_COMMANDS 不变，扩展表追加在末尾。"""
+    assert memlive.PVP_OWN_FORMATION_COMMANDS == ("2_2_10", "16_5_0")
+    assert not set(memlive.PVP_OWN_FORMATION_COMMANDS) & set(memlive.WATCH_COMMANDS)
+    assert memlive.PVP_BENCHMARK_COMMANDS[-2:] == memlive.PVP_OWN_FORMATION_COMMANDS
+
+
+def test_own_formation_frame_parser_needs_known_shape(tmp_path):
+    """形状不认识时宁可返回 None + 中文原因，绝不猜。"""
+    records, reason = formation_code.own_formation_from_message({"_cmd": "16_24_F"})
+    assert records is None and "不是我方阵型命令" in reason
+    records, reason = formation_code.own_formation_from_message({"_cmd": "2_2_10", "fis": []})
+    assert records is None and "形状与 SWF 字节码不符" in reason
+    records, reason = formation_code.own_formation_from_message(
+        {"_cmd": "2_2_10", "fis": [{"id": 17, "ps": "1#2#3"}]})
+    assert records is None and "9 项" in reason
+
+
+def test_own_formation_frame_becomes_valid_code():
+    """能读出的帧 → 标准 AQ…LEGEND 代码（官方口径自检通过）。"""
+    races = {2176: 7396, 1444: 6557, 2188: 7629}
+    records, reason = formation_code.own_formation_from_message(
+        _own_formation_frame(), race_of_instance=races.get)
+    assert reason is None and len(records) == 1
+    assert records[0]["instances"] == [2176, 1444, 2188]
+    assert records[0]["current"] is True and records[0]["addpi"] == 6
+    code, warnings = formation_code.own_formation_code(records[0], races)
+    assert code and code.startswith("AQ") and code.endswith("LEGEND")
+    decoded = formation_code.decode(code)
+    assert [(e["p"], e["r"]) for e in decoded["ps"]] == [(0, 7396), (1, 6557), (2, 7629)]
+    assert decoded["sc"] == {"h": {"i": 306553}}
+    assert decoded["a"] == 6 and decoded["i"] == 17
+    assert warnings == []
+
+
+def test_own_formation_pool_requires_slot_level_match(tmp_path):
+    """内存池只在「主精灵逐格一致」时才给码；不一致时拒绑并给中文原因。"""
+    races = {2176: 7396, 1444: 6557, 2188: 7629}
+    pool = export.OwnFormationPool(roster_races=races)
+    assert pool.accept(_own_formation_frame()) is not None
+    assert len(pool) == 1 and pool.entries[0]["protocol_verified"] is False
+    assert "待实机抓包复验" in pool.entries[0]["protocol_note"]
+    def _normalized(fid, race, x, y):
+        """battle_report 规范化后的出战单位（attacker_summary 读的就是这份形状）。"""
+        return {"fighter_id": fid, "team_id": 0, "race_id": race, "name": str(fid),
+                "position": {"x": x, "y": y},
+                "identity_flags": {"ias": False, "ibs": False, "ics": False, "is": False}}
+
+    battle = {"fighters": [_normalized(2176, 7396, 0, 0), _normalized(1444, 6557, 1, 0),
+                           _normalized(2188, 7629, 2, 0)],
+              "raw": {"or": {"team": [{"players": [{"name": "我", "hs": 306553}]}]}}}
+    matching = export.attacker_summary(battle, 0)
+    code, source, check, note, detail = export.resolve_attacker_code(
+        None, matching, active_code=False, own_pool=pool)
+    assert code is not None and source == "live:2_2_10"
+    assert detail["ok"] is True and check["game_parse_ok"] is True
+    assert "内存实采" in note and "协议状态" in note
+    # 换一个格子（主精灵不一致）→ 拒绑
+    other = dict(matching)
+    other["fighters"] = [dict(item, slot=(item["slot"] + 3) % 9) for item in matching["fighters"]]
+    code, source, note, _detail = None, None, None, None
+    code, source, _check, note, detail = export.resolve_attacker_code(
+        None, other, active_code=False, own_pool=pool)
+    assert code is None and source == "none"
+    assert "内存池里" in note and "不一致" in note
+
+
 # ================================================================ 9. 小工具口径
 def test_winner_from_report_refuses_ambiguous_values():
     assert export.winner_from_report(1, 0) == (1, "win_team_id")
@@ -1176,3 +1262,527 @@ def test_cli_status_on_missing_dir(tmp_path):
     code, output = _run([CLI, "status", "--out-dir", str(tmp_path / "nothing")])
     assert code == 0
     assert "记录总数：0 场" in output
+
+
+# ================================================================ 13. 排位解析 / 守阵回查 / 阵型码绑定
+def _rank_report(battle_id=990100, win=0, own_team=0, own_name="JKjk1520", enemy="对手甲",
+                 own_mains=None, enemy_mains=None, wipe=None):
+    """排位战报：**没有 nn、也没有 ownTeamIds**（16_6_12/25/29 的真实形状）。
+
+    `own_mains` / `enemy_mains` 是 [(格号, raceId, 是否契约)]；`wipe` 给 "own" / "enemy" 时把那一方
+    的所有单位终局生命写成 0（用来核对「终局生命 → 胜负」的交叉检查）。
+    """
+    own_mains = own_mains or [(2, 7381, False)]
+    enemy_mains = enemy_mains or [(0, 7616, False)]
+    def units(prefix, rows):
+        return [_fighter(prefix + index, race, slot % 3, slot // 3, "U%d" % index, ics=ics)
+                for index, (slot, race, ics) in enumerate(rows)]
+
+    own = {"id": 11, "name": own_name, "nn": own_name, "hs": 307517, "sp": 9000, "fm": 17,
+           "fl": 10, "items": [], "drs": [], "ea": {}, "pcbfs": "",
+           "cts": units(1001, own_mains)}
+    other = {"id": 12, "name": enemy, "nn": enemy, "hs": 307616, "sp": 8000, "fm": 17,
+             "fl": 10, "items": [], "drs": [], "ea": {}, "pcbfs": "",
+             "cts": units(2001, enemy_mains)}
+    if own_team == 0:
+        teams = [{"id": 0, "players": [own]}, {"id": 1, "players": [other]}]
+    else:
+        teams = [{"id": 0, "players": [other]}, {"id": 1, "players": [own]}]
+    targets = []
+    for unit in own["cts"] + other["cts"]:
+        team_id = 0 if unit["id"] >= 1000 and unit["id"] < 2000 else 1
+        if own_team == 1:
+            team_id = 1 - team_id
+        dead = (wipe == "own" and team_id == 0) or (wipe == "enemy" and team_id == 1)
+        targets.append({"tci": unit["id"], "tti": team_id, "tpi": 1, "tpn": "x",
+                        "isIm": False, "isse": True, "iscr": False, "ishit": True,
+                        "issb": False, "isbl": False,
+                        "tn": {"ahp": 0 if dead else 500, "avg": 100}})
+    return {
+        "ver": 1, "bi": battle_id, "win": win, "pve": False, "nn": "", "un": "10001", "lun": "",
+        "or": {"sn": "", "team": teams},
+        "fr": [{"bfn": 0, "isf": 0, "pr": 0, "pbn": "", "pan": "", "rl": [
+            {"isor": False, "epbi": 200047, "cti": 0, "cci": 1001, "cpn": own_name,
+             "csn": 1, "eps": [], "orrt": 1, "si": 107631, "prl": [], "trl": targets}]}],
+    }
+
+
+def test_rank_report_infers_own_team_from_own_names():
+    """排位消息没有 ownTeamIds / nn：按己方白名单反推我方队伍号，绝不把己方昵称当对手。"""
+    report = _rank_report()
+    team, source, note = export.resolve_own_team(report, [], own_names=["JKjk1520"])
+    assert team == 0 and source == "own_player_name_match" and "队伍 0" in note
+    opponent = export._opponent_of({"raw": report}, team, own_names=["JKjk1520"])
+    assert opponent["player_name"] == "对手甲"
+    assert "JKjk1520" not in opponent["player_names"]
+    assert opponent["excluded"] == [{"team_id": 0, "reason": "own_team_id"}]
+
+
+def test_rank_report_without_own_names_never_uses_own_nickname():
+    """连白名单都没有时：宁可判不出对手，也不能把己方玩家名写成对手名。"""
+    report = _rank_report()
+    team, source, note = export.resolve_own_team(report, [], own_names=[])
+    assert team is None and source == "none"
+    assert "ownTeamIds" in note and "白名单" in note
+    opponent = export._opponent_of({"raw": report}, None, own_names=[])
+    # 两支队伍都可能是对手：不做判断，但把歧义如实写出来（不拼成一个「对手名」）
+    assert opponent["ambiguous"]
+    assert opponent["team_id"] == 0
+
+
+def test_rank_winner_matches_final_verdict():
+    """win 是获胜队伍号：own=0 时 win=0 → 我方胜；win=1 → 敌方胜。"""
+    for win, own_team, expected in ((0, 0, 0), (1, 0, 1), (1, 1, 0), (0, 1, 1)):
+        report = _rank_report(win=win, own_team=own_team,
+                              wipe="enemy" if win == own_team else "own")
+        team, _source, _note = export.resolve_own_team(report, [], own_names=["JKjk1520"])
+        assert team == own_team
+        winner, reason = export.winner_from_report(report["win"], team)
+        assert winner == expected and reason == "win_team_id"
+
+
+def test_final_verdict_detects_wipe_direction():
+    battle = {"fighters": [{"team_id": 0, "fighter_id": 1001},
+                           {"team_id": 1, "fighter_id": 2001}],
+              "actions": [{"targets": [{"kind": "fighter", "fighter_id": 1001,
+                                       "reported_hp": 0},
+                                      {"kind": "fighter", "fighter_id": 2001,
+                                       "reported_hp": 500}]}]}
+    verdict = export.final_verdict(battle)
+    assert verdict["winner"] == 1 and verdict["loser"] == 0
+    assert verdict["teams"]["0"]["wiped"] is True
+    # 没有全灭记录时判不出（宁可判不出，也不瞎猜）
+    calm = export.final_verdict({"fighters": [{"team_id": 0, "fighter_id": 1}], "actions": []})
+    assert calm["winner"] is None and calm["note"]
+
+
+def test_build_record_downgrades_contradictory_winner(tmp_path):
+    """战报 win 与终局生命矛盾时：不写错胜负，降级为未判定并留明文原因。"""
+    report = _rank_report(battle_id=990120, win=0, own_team=0, wipe="own")
+    path = _write(tmp_path / "rank.json", {"_cmd": "16_6_12", "br": report})
+    out_dir = tmp_path / "bench"
+    export.Options  # noqa: B018 - 明确用到 Options
+    options = export.Options(out_dir=str(out_dir), capture_dir=str(tmp_path / "none"),
+                             use_capture_fallback=False,
+                             roster_path=str(tmp_path / "none.json"),
+                             own_names=["JKjk1520"], active_code=False, own_profile=False)
+    export.import_inputs([path], options)
+    record = _record_by_key(out_dir, "bi_990120")
+    assert record["own_team_id"] == 0
+    assert record["reported_winner"] == 0
+    assert record["winner_verdict"]["winner"] == 1
+    assert record["winner_verdict"]["consistent"] is False
+    assert record["actual_winner"] is None
+    assert "不一致" in record["missing_reasons"]["actual_winner"]
+
+
+def _rank_capture(tmp_path, name="对手甲", uid=200429530, races=(7616, 7617), when="20261127-184628"):
+    """造一份最简 capture rank-data（排位守阵）。"""
+    pets = [{"id": 3000 + index, "r": race, "n": "P%d" % index, "xzdl": 30000,
+             "sepi": 0, "cepi": 0} for index, race in enumerate(races)]
+    ps = "#".join(str(3000 + index) for index in range(len(pets))) + "#0" * (9 - len(pets))
+    data = {
+        "source": "pcap",
+        "job": {"name": "排位赛-传说榜前100", "mode": "paiwei", "top": 100},
+        "qc": {"rank_lists": [], "defends": [{
+            "order": 1, "cmd": "16_6_2", "path": ["p"], "name": name, "uid": uid,
+            "formation": {"ps": ps, "id": 17, "addpi": 1, "hs": 307616, "zdl": 400000},
+            "pets": pets, "buff_id": 25, "rank": 1, "rank_source": "rank_list"}]},
+    }
+    capture = tmp_path / "capture"
+    capture.mkdir(exist_ok=True)
+    _write(capture / ("roster-%s-rank-data.json" % when), data)
+    return str(capture)
+
+
+def test_capture_history_lookup_marks_source_and_overlap(tmp_path):
+    """按对手昵称回查 capture 历史守阵：带文件名、采集时间与主精灵重叠度，绝不自动绑定。"""
+    capture = _rank_capture(tmp_path)
+    pool = export.load_capture_defenders(capture)
+    assert len(pool.capture_files) == 1
+    summary = {"fighters": [{"race_id": 7616, "slot": 0, "identity_flags": {}},
+                             {"race_id": 7617, "slot": 1, "identity_flags": {}}]}
+    rows, detail = pool.lookup_history("对手甲", summary=summary)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["file"].endswith("roster-20261127-184628-rank-data.json")
+    assert row["captured_time"] == "2026-11-27T18:46:28+08:00"
+    assert row["exact"] is True and row["overlap_ratio"] == 1.0
+    assert detail["note"] is None
+    # 名字对不上时如实说「没有」，不做模糊匹配
+    empty, detail2 = pool.lookup_history("另一个玩家", summary=summary)
+    assert empty == [] and "没有玩家" in detail2["note"]
+    # 己方白名单里的名字一律不当对手
+    own, detail3 = pool.lookup_history("对手甲", summary=summary, owned=["对手甲"])
+    assert own == [] and "己方白名单" in detail3["note"]
+
+
+def test_find_capture_defenders_reports_partial_overlap(tmp_path):
+    """历史守阵与战报重叠不足时：exact=False，仍如实列出文件与比例。"""
+    capture = _rank_capture(tmp_path, races=(7616, 7000))
+    rows, detail = export.find_capture_defenders(
+        capture, player_name="对手甲",
+        summary={"fighters": [{"race_id": 7616, "slot": 0, "identity_flags": {}}]})
+    assert len(rows) == 1 and rows[0]["exact"] is False
+    assert rows[0]["overlap"] == [7616] and rows[0]["overlap_ratio"] == 0.5
+    assert detail["name"] == "对手甲"
+
+
+def test_own_profile_file_and_env_supply_own_names(tmp_path, monkeypatch):
+    """--own-name / 环境变量 / .own_profile.json 三处合并（并且去重保序）。"""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    _write(bench / export.OWN_PROFILE_NAME, {"names": ["甲", "乙"]})
+    monkeypatch.setenv(export.OWN_NAMES_ENV, "丙,甲")
+    info = export.load_own_profile(str(bench), ["丁"])
+    assert info["names"] == ["丁", "丙", "甲", "乙"]
+    assert info["sources"] == ["cli", "env", "profile"]
+    assert info["profile_present"] is True
+
+
+def test_own_names_can_come_from_verified_records(tmp_path):
+    """已落盘的高置信记录（ownTeamIds / 导出者昵称）也补充己方昵称。"""
+    path = _write(tmp_path / "arena.json", {
+        "messages": [_defender(), {"_cmd": "16_24_E", "br": _report(battle_id=1310)}]})
+    bench = tmp_path / "bench"
+    export.import_inputs([path], _options(bench, code=CODE, scene="arena"))
+    names = export.own_names_from_store(str(bench))
+    assert [name for name, _key in names] == ["我"]
+    info = export.load_own_profile(str(bench), verify_records=True)
+    assert "verified_records" in info["sources"] and "我" in info["names"]
+
+
+def test_active_code_binds_only_when_main_units_match(tmp_path):
+    """出战阵型码：主精灵逐格一致才自动绑定，不一致拒绑并给出差异。"""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    report = _rank_report(battle_id=1320, own_mains=[(2, 7381, False)])
+    summary = export.attacker_summary({"fighters": [
+        {"team_id": 0, "fighter_id": 1001, "race_id": 7381, "name": "乙",
+         "position": {"x": 2, "y": 0}, "identity_flags": {}}]}, 0)
+    good = encode_code({"ps": [{"p": 2, "r": 7381}], "sc": {"h": {"i": 307517}}, "a": 0, "i": 17})
+    export.write_active_code(str(bench), good, scene="rank", source="test")
+    code, source, check, note, detail = export.resolve_code_from_active(summary, str(bench), "rank")
+    assert code == good and source == "active_code_verified" and check["decode_ok"] is True
+    assert detail["ok"] is True and note
+    # 换了站位（0 号格）就不一致：拒绑，并点名差异
+    summary_wrong = export.attacker_summary({"fighters": [
+        {"team_id": 0, "fighter_id": 1001, "race_id": 7381, "name": "乙",
+         "position": {"x": 0, "y": 0}, "identity_flags": {}}]}, 0)
+    code2, source2, _check2, note2, detail2 = export.resolve_code_from_active(
+        summary_wrong, str(bench), "rank")
+    assert code2 is None and source2 == "none"
+    assert detail2["ok"] is False and detail2["diff"]
+    assert "不一致" in note2 and "拒绝绑定" in note2
+    # 契约/召唤精灵（ics）不参与主精灵核验：它出现与否都不影响判定
+    summary_ics = export.attacker_summary({"fighters": [
+        {"team_id": 0, "fighter_id": 1001, "race_id": 7381, "name": "乙",
+         "position": {"x": 2, "y": 0}, "identity_flags": {}},
+        {"team_id": 0, "fighter_id": 1002, "race_id": 6521, "name": "丙",
+         "position": {"x": 0, "y": 0}, "identity_flags": {"ics": True}}]}, 0)
+    ok3, _d3 = export.verify_code_against_summary(good, summary_ics)
+    assert ok3 is True
+    assert summary["team_id"] == 0 and report["win"] == 0
+
+
+def test_active_code_scene_mismatch_is_refused(tmp_path):
+    """上报的代码记录的是竞技场，本场是排位 → 拒绑（场景不符宁可缺项）。"""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    code = encode_code({"ps": [{"p": 2, "r": 7381}], "sc": {"h": {"i": 307517}}, "a": 0, "i": 17})
+    export.write_active_code(str(bench), code, scene="arena", source="test")
+    summary = export.attacker_summary({"fighters": [
+        {"team_id": 0, "fighter_id": 1001, "race_id": 7381, "name": "乙",
+         "position": {"x": 2, "y": 0}, "identity_flags": {}}]}, 0)
+    got, source, _check, note, _detail = export.resolve_code_from_active(
+        summary, str(bench), "rank")
+    assert got is None and source == "none" and "场景" in note
+
+
+def test_active_code_post_rejects_bad_code(tmp_path):
+    with pytest.raises(export.ExportError):
+        export.write_active_code(str(tmp_path), "NOT-A-CODE", scene="arena")
+    assert not os.path.exists(export.active_code_path(str(tmp_path)))
+
+
+def test_reparse_refreshes_rank_records(tmp_path):
+    """reparse：旧记录（己方昵称被当成对手）→ 反推出 own_team_id 与胜负。"""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    report = _rank_report(battle_id=1330, win=0, own_team=0)
+    export.Options
+    options = export.Options(out_dir=str(bench), capture_dir=str(tmp_path / "none"),
+                             use_capture_fallback=False,
+                             roster_path=str(tmp_path / "none.json"), active_code=False,
+                             own_profile=False)
+    path = _write(tmp_path / "rank.json", {"_cmd": "16_6_12", "br": report})
+    export.import_inputs([path], options, )
+    record = _record_by_key(bench, "bi_1330")
+    # 模拟旧版本解析结果：没有 own_team_id、对手名是己方昵称
+    record.update({"own_team_id": None, "own_team_source": "none", "actual_winner": None,
+                   "winner": None,
+                   "opponent": {"team_id": 0, "player_name": "JKjk1520",
+                                "player_names": ["JKjk1520", "对手甲"], "uid": None,
+                                "matched": False, "match": "none"}})
+    export.finalize_record(record, export.BenchmarkStore(str(bench)).read_defender("bi_1330"))
+    export.BenchmarkStore(str(bench)).write(record, None, None)
+    summary = export.reparse_records(out_dir=str(bench), own_names=["JKjk1520"],
+                                     active_code=False, own_profile=False)
+    assert summary["total"] == 1 and summary["updated"] == 1 and summary["failed"] == 0
+    refreshed = _record_by_key(bench, "bi_1330")
+    assert refreshed["own_team_id"] == 0
+    assert refreshed["own_team_source"] == "own_player_name_match"
+    assert refreshed["actual_winner"] == 0
+    assert refreshed["opponent"]["player_name"] == "对手甲"
+    assert "JKjk1520" not in refreshed["opponent"]["player_names"]
+    # index.json 也一起刷新（摘要里带的就是 0 = 我方胜）
+    index = json.load(open(str(bench / "index.json"), encoding="utf-8"))
+    assert index["entries"]["bi_1330"]["winner"] == 0
+
+
+def test_reparse_keeps_existing_defender_and_creation_time(tmp_path):
+    """重解析不丢当年配对到的守阵，也不改 created_at（它不是一次新采集）。"""
+    path = _write(tmp_path / "arena.json", {
+        "messages": [_defender(), {"_cmd": "16_24_E", "br": _report(battle_id=1340)}]})
+    bench = tmp_path / "bench"
+    export.import_inputs([path], _options(bench, code=CODE, scene="arena"))
+    before = _record_by_key(bench, "bi_1340")
+    summary = export.reparse_records(out_dir=str(bench), capture_dir=str(tmp_path / "none"),
+                                     use_capture_fallback=False, active_code=False,
+                                     own_profile=False, code=CODE)
+    after = _record_by_key(bench, "bi_1340")
+    assert summary["failed"] == 0
+    assert after["created_at"] == before["created_at"]
+    assert after["defender_summary"]["name"] == "对手甲"
+    assert after["defender_source"] == before["defender_source"]
+    assert after["calibration_ready"] is True
+
+
+def test_refresh_index_rebuilds_from_records(tmp_path):
+    path = _write(tmp_path / "arena.json", {
+        "messages": [_defender(), {"_cmd": "16_24_E", "br": _report(battle_id=1350)}]})
+    bench = tmp_path / "bench"
+    export.import_inputs([path], _options(bench, code=CODE, scene="arena"))
+    os.remove(str(bench / "index.json"))
+    index = export.refresh_index(str(bench))
+    assert index["entries"]["bi_1350"]["calibration_ready"] is True
+    assert json.load(open(str(bench / "index.json"), encoding="utf-8"))["stats"]["total"] == 1
+
+
+def test_backfill_code_single_and_all_missing(tmp_path):
+    """backfill-code：只绑定通过主精灵核验的场次；--force 才强制并留明文告警。"""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    # 两场：一场我方主精灵是 7381@2，一场是 7616@0
+    options = export.Options(out_dir=str(bench), capture_dir=str(tmp_path / "none"),
+                             use_capture_fallback=False,
+                             roster_path=str(tmp_path / "none.json"), active_code=False,
+                             own_profile=False, own_names=["JKjk1520"])
+    path_a = _write(tmp_path / "a.json", {"_cmd": "16_6_12", "br": _rank_report(
+        battle_id=1360, own_mains=[(2, 7381, False)])})
+    path_b = _write(tmp_path / "b.json", {"_cmd": "16_6_12", "br": _rank_report(
+        battle_id=1361, own_mains=[(0, 7616, False)])})
+    export.import_inputs([path_a, path_b], options)
+    code = encode_code({"ps": [{"p": 2, "r": 7381}], "sc": {"h": {"i": 307517}}, "a": 0, "i": 17})
+    summary = export.backfill_formation_code(out_dir=str(bench), code=code, all_missing=True,
+                                             own_profile=False)
+    bound = [item["record_key"] for item in summary["bound"]]
+    skipped = [item["record_key"] for item in summary["skipped"]]
+    assert bound == ["bi_1360"] and skipped == ["bi_1361"]
+    record = _record_by_key(bench, "bi_1360")
+    assert record["attacker_formation_code"] == code
+    assert record["attacker_formation_source"] == "manual_backfill_verified"
+    assert record["calibration_ready"] is False          # 守阵还缺（本场没配 capture）
+    assert "attacker_formation_code" not in record["missing_fields"]
+    other = _record_by_key(bench, "bi_1361")
+    assert other["attacker_formation_code"] is None
+    # --force 才绑定，并把核验差异写进 warnings
+    forced = export.backfill_formation_code(out_dir=str(bench), code=code,
+                                            keys=["bi_1361"], force=True,
+                                            own_profile=False)
+    assert [item["record_key"] for item in forced["bound"]] == ["bi_1361"]
+    forced_record = _record_by_key(bench, "bi_1361")
+    assert forced_record["attacker_formation_source"] == "manual_backfill_forced"
+    assert any("核验不通过" in item for item in forced_record["warnings"])
+    # 单条模式 + 不存在的记录 → 参数错误
+    with pytest.raises(export.ExportError):
+        export.backfill_formation_code(out_dir=str(bench), code=code,
+                                       keys=["bi_nope"], own_profile=False)
+
+
+def test_backfill_code_cli_all_missing(tmp_path):
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    options = export.Options(out_dir=str(bench), capture_dir=str(tmp_path / "none"),
+                             use_capture_fallback=False,
+                             roster_path=str(tmp_path / "none.json"), active_code=False,
+                             own_profile=False, own_names=["JKjk1520"])
+    path = _write(tmp_path / "a.json", {"_cmd": "16_6_12", "br": _rank_report(
+        battle_id=1370, own_mains=[(2, 7381, False)])})
+    export.import_inputs([path], options)
+    code = encode_code({"ps": [{"p": 2, "r": 7381}], "sc": {"h": {"i": 307517}}, "a": 0, "i": 17})
+    exit_code, output = _run([CLI, "backfill-code", "--out-dir", str(bench), "--code", code,
+                              "--all-missing"])
+    assert exit_code == 0, output
+    assert "已绑定 1 场" in output
+
+
+
+# ================================================================ 14. 出战阵型码 API（服务端）与活采集自动绑定
+def _sea_new(tmp_path):
+    """最小查看器服务（tmp 基准目录）+ 起线程；调用方负责 close()。"""
+    import threading
+    import web_main
+
+    holder = {}
+    server = web_main.create_server(
+        port=0, root=str(tmp_path / "out"), cache=str(tmp_path / "cache"),
+        roster_dir=str(tmp_path), capture_dir=str(tmp_path),
+        benchmark_dir=str(tmp_path / "bench"), calibration_dir=str(tmp_path / "calib"),
+        pvp_export=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    holder["server"] = server
+    holder["base"] = "http://127.0.0.1:%d" % server.server_address[1]
+    return holder
+
+
+def _json_call(base, path, method="GET", body=None, headers=None):
+    import urllib.request
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = dict(headers or {})
+    if data is not None:
+        headers.setdefault("Content-Type", "application/json")
+    request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    try:
+        with OPENER.open(request, timeout=20) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            return exc.code, json.loads(raw)
+        except ValueError:
+            return exc.code, {"raw": raw}
+
+
+def test_active_code_api_get_post_and_validation(tmp_path):
+    """GET/POST /api/pvp/active-attack-code：读写 .active_attack_code.json，坏码 400、外站 400。"""
+    holder = _sea_new(tmp_path)
+    try:
+        base = holder["base"]
+        status, data = _json_call(base, "/api/pvp/active-attack-code")
+        assert status == 200 and data["available"] is False and data["code"] is None
+        status, data = _json_call(base, "/api/pvp/active-attack-code", "POST", {"code": "NOT-AQ"})
+        assert status == 400 and "阵型代码" in data["error"]
+        status, data = _json_call(base, "/api/pvp/active-attack-code", "POST",
+                                  {"code": CODE}, {"Origin": "http://evil.example"})
+        assert status == 400
+        status, data = _json_call(base, "/api/pvp/active-attack-code", "POST",
+                                  {"code": CODE, "scene": "arena", "source": "test"})
+        assert status == 200 and data["code"] == CODE and data["scene"] == "arena"
+        target = tmp_path / "bench" / ".active_attack_code.json"
+        assert target.is_file()
+        payload = json.load(open(str(target), encoding="utf-8"))
+        assert payload["code"] == CODE and payload["source"] == "test"
+        status, data = _json_call(base, "/api/pvp/active-attack-code")
+        assert status == 200 and data["available"] is True and data["code"] == CODE
+    finally:
+        holder["server"].shutdown()
+        holder["server"].server_close()
+
+
+def test_active_code_api_unknown_path_is_404(tmp_path):
+    """没挂 PVP 导出管理器时：未知 /api 路径照旧 404（新接口不吞别的路由）。"""
+    holder = _sea_new(tmp_path)
+    try:
+        status, data = _json_call(holder["base"], "/api/pvp/active-attack-code-nope")
+        assert status == 404
+    finally:
+        holder["server"].shutdown()
+        holder["server"].server_close()
+
+
+def test_live_session_binds_active_code_only_when_verified(tmp_path):
+    """live 采集：出战阵型码与战报我方主精灵一致才绑定，不一致拒绑并留明文告警。"""
+    out_dir = tmp_path / "bench"
+    out_dir.mkdir()
+    code = encode_code({"ps": [{"p": 2, "r": 7381}], "sc": {"h": {"i": 307517}}, "a": 0, "i": 17})
+    export.write_active_code(str(out_dir), code, scene="arena", source="test")
+    collector = _FakeCollector([[
+        {"command": "16_24_F", "message": _defender()},
+        {"command": "16_24_E", "message": {"_cmd": "16_24_E",
+                                           "br": _report(battle_id=8200)}},
+    ]])
+    lines = []
+    export.run_live(_live_args(), export.Options(
+        out_dir=str(out_dir), capture_dir=str(tmp_path / "none"), use_capture_fallback=False,
+        roster_path=str(tmp_path / "none.json"), own_profile=False),
+        collector_factory=lambda session: collector, log=lines.append)
+    record = _record_by_key(out_dir, "bi_8200")
+    assert record["attacker_formation_code"] == code
+    assert record["attacker_formation_source"] == "active_code_verified"
+    assert record["calibration_ready"] is True
+
+
+def test_live_session_refuses_mismatched_active_code(tmp_path):
+    """出战阵型码与战报我方主精灵不一致：拒绑、留告警、仍照常落盘。"""
+    out_dir = tmp_path / "bench"
+    out_dir.mkdir()
+    other = encode_code({"ps": [{"p": 5, "r": 7616}], "sc": {"h": {"i": 307517}}, "a": 0, "i": 17})
+    export.write_active_code(str(out_dir), other, scene="arena", source="test")
+    collector = _FakeCollector([[
+        {"command": "16_24_F", "message": _defender()},
+        {"command": "16_24_E", "message": {"_cmd": "16_24_E",
+                                           "br": _report(battle_id=8210)}},
+    ]])
+    lines = []
+    export.run_live(_live_args(), export.Options(
+        out_dir=str(out_dir), capture_dir=str(tmp_path / "none"), use_capture_fallback=False,
+        roster_path=str(tmp_path / "none.json"), own_profile=False),
+        collector_factory=lambda session: collector, log=lines.append)
+    record = _record_by_key(out_dir, "bi_8210")
+    assert record["attacker_formation_code"] is None
+    assert record["attacker_formation_source"] == "none"
+    assert "attacker_formation_code" in record["missing_fields"]
+    assert any("阵型码" in item for item in record["warnings"])
+    assert any("拒绝绑定" in line for line in lines)
+
+
+def test_reparse_cli_refreshes_rank_records(tmp_path):
+    """reparse --own-name 命令行：4 场排位式的旧记录被修复（不再把己方昵称当对手）。"""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    options = export.Options(out_dir=str(bench), capture_dir=str(tmp_path / "none"),
+                             use_capture_fallback=False,
+                             roster_path=str(tmp_path / "none.json"), active_code=False,
+                             own_profile=False)
+    path = _write(tmp_path / "rank.json", {"_cmd": "16_6_12", "br": _rank_report(
+        battle_id=8220, win=1, own_team=0)})
+    export.import_inputs([path], options)
+    code, output = _run([CLI, "reparse", "--out-dir", str(bench),
+                         "--own-name", "JKjk1520", "--no-active-code"])
+    assert code == 0, output
+    assert "重解析完成" in output
+    record = _record_by_key(bench, "bi_8220")
+    assert record["own_team_id"] == 0
+    assert record["own_team_source"] == "own_player_name_match"
+    assert record["opponent"]["player_name"] == "对手甲"
+
+
+def test_backfill_code_cli_skips_unverified_with_reason(tmp_path):
+    """backfill-code CLI：不匹配的场次跳过并打印主精灵明细，退出码 2。"""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    options = export.Options(out_dir=str(bench), capture_dir=str(tmp_path / "none"),
+                             use_capture_fallback=False,
+                             roster_path=str(tmp_path / "none.json"), active_code=False,
+                             own_profile=False, own_names=["JKjk1520"])
+    path = _write(tmp_path / "rank.json", {"_cmd": "16_6_12", "br": _rank_report(
+        battle_id=8230, own_mains=[(0, 7616, False)])})
+    export.import_inputs([path], options)
+    code = encode_code({"ps": [{"p": 2, "r": 7381}], "sc": {"h": {"i": 307517}}, "a": 0, "i": 17})
+    exit_code, output = _run([CLI, "backfill-code", "--out-dir", str(bench), "--code", code,
+                              "--all-missing"])
+    assert exit_code == 2, output
+    assert "未通过核验" in output and "战报主精灵" in output
+

@@ -3082,6 +3082,69 @@ def _arena_jobs_log(sim, job_id, lines=None):
     return {"job_id": job_id, "lines": tail}
 
 
+def _pvp_benchmark_dir(program_dir, server=None):
+    """PVP 基准目录：优先服务上挂的 PVP 管理器，其次 <程序目录>/data/pvp_benchmarks。
+
+    管理器（`/api/pvp-export/*`）可能被配置到别的目录（测试全部是 tmp_path），出战阵型码必须
+    和它落在同一个目录里，否则 live 采集读不到推荐页刚上报的代码。
+    """
+    manager = getattr(server, "pvp_export_manager", None) if server is not None else None
+    directory = getattr(manager, "benchmark_dir", None)
+    if directory:
+        return os.path.abspath(directory)
+    return os.path.join(os.path.abspath(program_dir), "data", "pvp_benchmarks")
+
+
+def _active_code_module():
+    """惰性 import tools/air_pvp_export.py（读写出战阵型码只走它这一处）。"""
+    try:
+        from tools import air_pvp_export as export
+    except Exception as exc:                           # noqa: BLE001
+        raise WebDataError("阵型码状态模块不可用（tools/air_pvp_export.py）：%s" % exc)
+    return export
+
+
+def _pvp_active_code_get(program_dir, server=None):
+    """GET /api/pvp/active-attack-code：读我方当前出战阵型码（没有文件时 code=null）。"""
+    export = _active_code_module()
+    directory = _pvp_benchmark_dir(program_dir, server)
+    info = export.load_active_code(directory)
+    if info is None:
+        return {"available": False, "code": None, "scene": None, "updated_at": None,
+                "source": None, "path": export.active_code_path(directory),
+                "note": "还没有上报过我方出战阵型码（在推荐页点「复制阵型代码」即可静默上报）"}
+    payload = {"available": bool(info.get("code")) and not info.get("problem"),
+               "code": info.get("code"), "scene": info.get("scene"),
+               "updated_at": info.get("updated_at"), "source": info.get("source"),
+               "path": info.get("path")}
+    if info.get("problem"):
+        payload["problem"] = info["problem"]
+    return payload
+
+
+def _pvp_active_code_post(program_dir, body, headers=None, server=None):
+    """POST /api/pvp/active-attack-code：写入我方当前出战阵型码（带格式校验）。"""
+    _check_local_origin(headers)
+    export = _active_code_module()
+    if not isinstance(body, dict):
+        raise WebDataError("请求体应为 JSON 对象")
+    code = body.get("code")
+    scene = body.get("scene")
+    source = body.get("source") or "web"
+    if not isinstance(code, str) or not code.strip():
+        raise WebDataError("缺少阵型代码 code")
+    if scene is not None and not isinstance(scene, str):
+        raise WebDataError("scene 应为字符串或 null：%r" % (scene,))
+    try:
+        payload = export.write_active_code(_pvp_benchmark_dir(program_dir, server), code,
+                                          scene=scene, source=source)
+    except export.ExportError as exc:
+        raise WebDataError(str(exc))
+    return {"ok": True, "code": payload["code"], "scene": payload["scene"],
+            "updated_at": payload["updated_at"], "source": payload["source"],
+            "path": export.active_code_path(_pvp_benchmark_dir(program_dir, server)),
+            "note": "已记录为「我方当前出战阵型码」；live 采集新战报时会核验出战主精灵，一致才自动绑定"}
+
 def _check_local_origin(headers):
     """抓取只接受本机页面发起：请求头有 `Origin` 时校验主机名。"""
     origin = headers.get("Origin") if headers else None
@@ -4346,7 +4409,12 @@ def _trial_replay_lineup(root, flat):
     return {"left": data["left"], "right": data["right"], "swap": data.get("swap", False)}
 
 
-def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_scan_auto=False):
+def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_scan_auto=False,
+                 server_holder=None):
+    def current_server():
+        """当前服务实例（由 make_server 事后反填；直接调用 make_handler 时是 None）。"""
+        return (server_holder or {}).get("server")
+
     def param(query, name):
         values = query.get(name)
         if not values or not values[0]:
@@ -4468,6 +4536,9 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
         if path.startswith("/api/recommend/sweep/jobs/"):
             return _recommend_job_get(sim, program_dir,
                                       path[len("/api/recommend/sweep/jobs/"):])
+        # 我方出战阵型码（推荐页静默上报 → live 采集时核验绑定；纯本地文件，不加载官方资源）
+        if path == "/api/pvp/active-attack-code":
+            return _pvp_active_code_get(program_dir, current_server())
         # 实时对手（#/live）：采集只读内存，不需要 SimContext；详情/配置才按需用官方资源
         if path == "/api/live/state":
             return _live_state(sim)
@@ -4524,6 +4595,8 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
             return _model_job_start(sim, "build", body, headers)
         if path == "/api/model/reload":
             return _model_reload(sim, headers)
+        if path == "/api/pvp/active-attack-code":
+            return _pvp_active_code_post(program_dir, body, headers, current_server())
         if path == "/api/live/start":
             return _live_start(sim, body, headers)
         if path == "/api/live/stop":
@@ -4721,9 +4794,13 @@ def make_server(root, port, web_dir, program_dir, sim=None, avatar_auto=False,
     `model_scan_auto=True` 且给了 `sim` 时，绑定端口成功后在后台扫一次（daemon 线程，异常只记警告）。
     """
     _clean_staging(root)
+    # handler 在 server 之前建好，所以用一个小字典把 server 反填给它（出战阵型码要读
+    # 服务上的 PVP 管理器目录，测试里那是一个 tmp_path）
+    holder = {}
     server = _Server(("127.0.0.1", port),
                      make_handler(root, web_dir, program_dir, sim, avatar_auto=avatar_auto,
-                                  model_scan_auto=model_scan_auto))
+                                  model_scan_auto=model_scan_auto, server_holder=holder))
+    holder["server"] = server
     if model_scan_auto and sim is not None:
         _start_model_auto_scan(sim, program_dir)
     return server

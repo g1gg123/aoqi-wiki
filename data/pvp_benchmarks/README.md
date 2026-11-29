@@ -36,6 +36,8 @@
 ├── README.md                            # 本文件（入库）
 ├── schema.json                          # record.json / index.json / defender.json 的 JSON Schema（入库）
 ├── .gitignore                           # 采集产物一律忽略（入库）
+├── .own_profile.json                    # 己方玩家名白名单（本机，忽略）
+├── .active_attack_code.json             # 我方当前出战阵型码（推荐页上报，本机，忽略）
 ├── index.json                           # 索引：schema_version / updated_at / stats / entries（忽略）
 └── battles/                             # 一场一个目录（忽略）
     └── <record_key>/
@@ -188,6 +190,132 @@ python tools/air_pvp_export.py sync-calibration --scene rank --calibration-dir D
 同步时对每条就绪记录：组装样本 → `pvp_calibration.validate_sample` 校验 →
 `CalibrationStore.add` 原子导入（同指纹返回 `created=False`，**不会覆盖**已有样本）。
 打印「新增 / 重复 / 跳过(未就绪) / 非法」四类计数，并把结果回写进 `record.json` 的 `calibration_sync`。
+
+### 4.2.1 重解析历史记录（`reparse` / `refresh-index`）
+
+旧的 `record.json` 是按当时的解析规则算出来的（例如 4 场排位当初没识别出我方队伍号，
+把己方昵称当成了对手）。解析规则改进后，可以**只读**已落盘的 `battle-inspection.json` 重算：
+
+```powershell
+# 全部记录重解析（战报原文一个字节都不改；created_at / 已配对守阵 / 已绑定阵型码原样保留）
+python tools/air_pvp_export.py reparse
+
+# 只重解析这几条
+python tools/air_pvp_export.py reparse --record bi_44640597674 --record bi_44642050548
+
+# 只按 record.json 重建 index.json（记录本身不动）
+python tools/air_pvp_export.py refresh-index
+```
+
+重解析会打印每条记录的字段变化（旧值 → 新值）；`winner_verdict` 是新增的交叉核对：按逐条目标
+生命轨迹推出「谁全灭」，与战报 `win` 对照，矛盾时把胜负降级为未判定并在 `missing_reasons` 写明原因。
+
+### 4.2.2 己方身份白名单（排位战报必需）
+
+排位下行消息（`16_6_12` / `16_6_25` / `16_6_29`）**没有 `ownTeamIds`、也没有导出者昵称 `nn`**。
+要反推「哪支队伍是我方」，需要至少一处己方玩家名来源（四处合并、去重保序）：
+
+| 来源 | 写法 |
+| --- | --- |
+| 命令行 | `--own-name JKjk1520`（可重复，或逗号分隔） |
+| 环境变量 | `$env:AOQI_OWN_PLAYER_NAMES = "JKjk1520"` |
+| 配置文件 | `data/pvp_benchmarks/.own_profile.json` → `{"names": ["JKjk1520"]}`（已 gitignore） |
+| 历史记录 | 已落盘中 `own_team_source` 是 `ownTeamIds` / `exporter_nickname` 的记录里带的己方昵称（自动） |
+
+识别成功后 `own_team_source = "own_player_name_match"`；**判不出时绝不把己方昵称写成对手名**
+（对手名留空 + `opponent.ambiguous` 说明 + `missing_reasons.defender`）。
+
+### 4.2.3 我方出战阵型码：上报、自动绑定与历史补录
+
+推荐页点「复制阵型代码」（以及布阵器 PVP 页签点「导入」）时会**静默**上报当前阵型码：
+
+```text
+POST /api/pvp/active-attack-code   {"code": "AQ…LEGEND", "scene": "rank", "source": "recommend-page"}
+GET  /api/pvp/active-attack-code   → {available, code, scene, updated_at, source, path}
+```
+
+服务端只落一个 `data/pvp_benchmarks/.active_attack_code.json`（已 gitignore）。`live` 采到新战报时：
+
+1. 解码该阵型码得到**我方主精灵**（`ps` 里没有被 `a` 引用的条目）；
+2. 与战报 `own_team` 的出战主精灵（排除 `ics` 契约/召唤、`ias` 克隆、`ibs` 后登场）逐格比对；
+3. **逐格一致（且英雄技一致）才绑定**，来源标 `attacker_formation_source = "active_code_verified"`；
+   不一致**拒绑**，差异写进 `record.json` 的 `warnings` 与 `attacker_formation_verify`。
+
+历史记录可以事后补录（每场都要过同一套核验）：
+
+```powershell
+python tools/air_pvp_export.py backfill-code --record bi_44640524400 --code "AQ…LEGEND"
+python tools/air_pvp_export.py backfill-code --all-missing --code "AQ…LEGEND"
+# 确实要强制绑定（未通过核验）时才加 --force：来源标 manual_backfill_forced，并把差异写进 warnings
+```
+
+`--all-missing` 只绑定通过核验的场次，未通过的**逐条打印**「代码主精灵 / 战报主精灵」明细，
+方便换一套代码再来一次。绑定后自动更新 `attacker_formation_source`、`missing_fields`、
+`calibration_ready` 与 `index.json`。
+
+
+### 4.2.5 自动采集我方进攻阵型码（`2_2_10` / `16_5_0` + 战报反编）
+
+三条来源，优先级从高到低（前一级拿不到才走下一级，**每一级都要过同一套逐格核验**）：
+
+| 优先级 | 来源 | `attacker_formation_source` | 实证状态 |
+| --- | --- | --- | --- |
+| 1 | `--code` 显式指定 | `explicit` | — |
+| 2 | 内存实采的我方阵型帧（`2_2_10` / `16_5_0`） | `live:<cmd>` | **无实机样本**，形状只从 SWF 常量池/字节码读出 |
+| 3 | `.active_attack_code.json`（推荐页静默上报） | `active_code_verified` | 需要用户复制过一次 |
+| 4 | 背包 `formation`（`roster_main --code`） | `roster_formation` | 需要带 `--code` 抓包 |
+| 5 | **战报 + 背包反编** | `battle_report_reconstructed` | 14 场真实战报全部还原通过 |
+
+第 2 级的协议依据（只读解 SWF 的 ABC 常量池与字节码，见
+`docs/research/2026-11-29-我方进攻阵型自动采集与真实PVP校准.md` §1）：
+
+- `FormationClient.cmdLoadFormationInfos = "2_2_10"`（`PJXExtension` 扩展）→ 下行由
+  `FormationService.onLoadFormationInfos` 交给 `FormationData.setFormationInfos(params)`，
+  逐字段读 `fis`（阵型数组）/ `cfid` / `fl` / `plan` / `cpid` / `cbid` / `utp`；
+- `FormationService.CmdGetDefend = "16_5_0"`（同族「取我方守阵」命令，形状未解出）；
+- `2_2_10` / `16_5_0` 在 `capture/` 的 7 份 pcapng 与 `output/` 的 2573 份 json/pcap 里**出现 0 次**，
+  所以每个条目的 `protocol_verified` 恒为 `false`、note 写「待实机抓包复验」。
+
+> `16_6_0`（排位主信息）确实带一份 `dinfo.p.cf`，但那是**守阵**不是进攻阵型，不放进本表。
+
+第 5 级的字段口径（14 场真实战报逐场核对）：
+
+| 字段 | 来源 | 说明 |
+| --- | --- | --- |
+| `ps[].p` | 战报 `cts[].x/y`（`n = y*3 + x`） | 逐格站位 |
+| `ps[].r` / `ps[].f` | `cts[].id` → `output/roster.json` 的 `instance_id` → `race_id` → 图鉴本体 | `r` 写本体、`f` 记皮肤（与官方导出一致） |
+| `ps[].a` / `ar` | `cts[]` 里 `ics=true` 的契约/召唤精灵 + 官方召唤表唯一主人 | 战报不给归属，只能靠 `SummonConfig.POWER_COEFFS` 唯一确定 |
+| `sc.h` | `players[0].hs` | 战报直接给 |
+| `sc.p` / `sc.ts` / `a` | **战报不携带** | 一律留缺省并写进 `missing_fields`，绝不臆造 |
+
+`i`（阵型 id）取 `players[0].fm`。`ias`/`ibs` 真（克隆、开战后登场）与 `icr` 真（猎手/替身）
+**都不占阵型格**，反编时排除。
+
+命令行：
+
+```powershell
+python tools/air_pvp_export.py reconstruct-attack-codes
+python tools/air_pvp_export.py reconstruct-attack-codes --record bi_44640524400
+# 只做 decode/encode 自检、不读官方资源（有契约精灵的场次会放弃反编）
+python tools/air_pvp_export.py reconstruct-attack-codes --no-load-sources
+```
+
+反编自检四道，**全部通过才写码**：① `decode` 成功；② `encode` 往返逐字相同；
+③ `to_game → game_encode → game_parse` 通过（游戏认这份代码）；
+④ `build_slots` 反向试装配后与战报逐格一致（主精灵、契约/召唤、空位）。
+
+`live` 采集时第 2～5 级自动串联；`--no-reconstruct-code` 关掉第 5 级，`--no-active-code` 关掉第 3 级。
+### 4.2.4 按对手昵称回查 `capture/*-rank-data.json`（`lookup-defender`）
+
+```powershell
+python tools/air_pvp_export.py lookup-defender --record bi_44640597674
+python tools/air_pvp_export.py lookup-defender --name "NessAyy" --own-name JKjk1520
+```
+
+只做**回查与如实标注**：候选带 `capture:<文件名>`、采集时间（文件名里的 `YYYYMMDD-HHMMSS`）与
+主精灵重叠度。`exact=True` 只表示「那一刻的快照与战报对手出战主精灵完全一致」，**不等于**「本场
+就是这套守阵」（守阵可能已经换过），所以它只用于人工确认，不自动绑定。名字落在己方白名单里的
+守阵一律不当对手。
 
 ### 4.3 用校准集做评估（`tools/pvp_calibration.py`）
 

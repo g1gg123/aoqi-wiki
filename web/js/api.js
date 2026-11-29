@@ -131,4 +131,7 @@ export const api = {
   pvpImport: (body) => postJSON("/api/pvp-export/import", body || {}),
   pvpSyncCalibration: (body) => postJSON("/api/pvp-export/sync-calibration", body || {}),
   pvpCaptureDefenders: (params) => getJSON("/api/pvp-export/capture-defenders" + query(params)),
+  // 我方出战阵型码（推荐页「复制阵型代码」/ 布阵器「导入」时静默上报；live 采集据此核验后自动绑定）
+  reportActiveAttackCode: (body) => postJSON("/api/pvp/active-attack-code", body || {}),
+  activeAttackCode: () => getJSON("/api/pvp/active-attack-code"),
 };

@@ -953,3 +953,467 @@ def to_game(formation, formation_id=None, affix=None, base_of=None):
     obj = {"v": GAME_LATEST_VERSION, "ps": pets, "sc": _game_combo_of(formation.get("sc"), warnings),
            "a": affix, "i": formation_id}
     return obj, warnings
+
+
+# ================================================================ 战报反编我方进攻阵型
+#
+# 实证口径（2026-11-29，data/pvp_benchmarks/battles 的 14 场真实战报逐场核对）：
+#   - `raw.or.team[own].players[0].cts[]` 的 `id` 与 output/roster.json 的实例号 100% 相等
+#     （唯一例外是战斗中变身/天觉替换，此时 raceId 变成临时代码，见 persistent 说明）；
+#   - `ias`/`ibs` 真 = 开战后登场的克隆体 / 天觉一类，**不占阵型格**（14 场里这些单位
+#     100% 不在守阵 cf.ps 的站位上）；
+#   - `icr` 真 = 猎手/替身类附加单位（客户端 `FighterInfo.isChaser` → `transFromRaceId`），
+#     同样**不占阵型格**；
+#   - `ics` 真 = 契约/召唤精灵，**占自己的格**，官方阵型对象里只写在召唤者的 `a` 里（`ar=1`）；
+#   - 战报**没有**阵型加成 `a`、**没有**生效通灵技 `sc.p`、**没有**元能技 `sc.ts`：
+#     这三项一律留缺省并计入 `missing_fields`，绝不臆造。
+RECONSTRUCT_SOURCE = "battle_report_reconstructed"
+
+
+def _int_of(value):
+    """值 → int；bool 与非整数返回 None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _slots_of_cts(cts):
+    """`cts[]` → (主精灵, 契约/召唤, 开战后登场, 猎手)；每项都是 (格号, 实例号, 战报种族)。"""
+    mains, contracts, appeared, chasers = [], [], [], []
+    for item in cts or ():
+        if not isinstance(item, dict):
+            continue
+        x, y = _int_of(item.get("x")), _int_of(item.get("y"))
+        if x is None or y is None or not (0 <= x <= 2 and 0 <= y <= 2):
+            continue
+        slot = y * 3 + x
+        entry = (slot, _int_of(item.get("id")), _int_of(item.get("raceId")))
+        if item.get("ias") is True or item.get("ibs") is True:
+            appeared.append(entry)
+        elif item.get("icr") is True:
+            chasers.append(entry)
+        elif item.get("ics") is True:
+            contracts.append(entry)
+        else:
+            mains.append(entry)
+    return mains, contracts, appeared, chasers
+
+
+def _pet_entry(slot, skin_race, base_race):
+    """(格号, 皮肤 raceId) → 官方精灵条目：`r` 写本体（与官方导出一致），皮肤不同再写 `f`。"""
+    entry = {"p": slot, "r": base_race or skin_race}
+    if base_race and skin_race and base_race != skin_race:
+        entry["f"] = skin_race
+    return entry
+
+def reconstruct_attacker_formation_code(battle, own_team_id, roster, dictionary=None, summoners=None,
+                                        strict=True):
+    """战报 + 背包 → 我方进攻阵型（内部 AQ…LEGEND 代码）与逐字段来源说明。
+
+    参数：
+      battle         战报本体（含 `raw.or`；也可以直接传 battle-inspection 的 `battles[0]`）；
+      own_team_id    我方队伍号（`raw.or.team` 的下标）；
+      roster         背包 `{"pets": [...]}` 或 pets 列表（要 `instance_id`/`race_id`）；
+      dictionary     图鉴 `{raceId: 记录}`（可选；给了才能做本体归组、通灵技反查与反向试装配），
+      summoners      `{本体: {本体: 系数}}`（`summon_coeffs.summoners`；契约归属必需），
+      strict         True 时任何一项无法唯一确定就返回 None（不拼半成品码）。
+
+    返回 dict：
+      `code`            反编出的代码（失败为 None）；
+      `decoded`         `decode(code)` 的结果；
+      `source_fields`   每个字段的证据来源（`battle` / `roster` / `summon` / `default`）；
+      `missing_fields`  战报不携带、只能留缺省的字段（`a` / `sc.p` / `sc.ts` …）；
+      `warnings`        中文说明（含战报种族与背包种族不一致这类观察）；
+      `verify`          自检明细（decode/encode 往返、`game_parse`、`build_slots` 逐格比对）；
+      `ok`              自检是否全部通过。
+    """
+    warnings = []
+    missing = []
+    source_fields = {}
+    verify = {"decode_ok": False, "encode_round_trip": None, "game_parse_ok": None,
+              "build_slots_ok": None, "slot_match": [], "slot_diff": []}
+    raw = (battle or {}).get("raw") if isinstance(battle, dict) else None
+    if not isinstance(raw, dict):
+        return _reconstruct_fail("战报没有 raw（不是 battle_report 的规范化结果）", warnings, missing, source_fields, verify)
+    teams = ((raw.get("or") or {}).get("team")) or []
+    team = None
+    for index, item in enumerate(teams):
+        if own_team_id is not None and index == int(own_team_id):
+            team = item
+    if not isinstance(team, dict) or not (team.get("players") or []):
+        return _reconstruct_fail("找不到我方队伍（own_team_id=%r）" % (own_team_id,), warnings, missing, source_fields, verify)
+    player = team["players"][0]
+    if not isinstance(player, dict):
+        return _reconstruct_fail("我方玩家不是对象", warnings, missing, source_fields, verify)
+    pets = roster if isinstance(roster, list) else (roster or {}).get("pets")
+    if not isinstance(pets, list) or not pets:
+        return _reconstruct_fail("没有可用的背包 JSON（缺 pets）", warnings, missing, source_fields, verify)
+    by_instance = {}
+    for pet in pets:
+        if not isinstance(pet, dict):
+            continue
+        iid = _int_of(pet.get("instance_id"))
+        if iid is not None:
+            by_instance[iid] = pet
+    base_of = _base_map(dictionary)
+
+    def base_race(race):
+        value = _int_of(race)
+        if value is None:
+            return None
+        return base_of.get(value, value)
+
+    mains, contracts, appeared, chasers = _slots_of_cts(player.get("cts"))
+    if not mains:
+        return _reconstruct_fail("战报里没有可用的我方主精灵", warnings, missing, source_fields, verify)
+    if appeared:
+        warnings.append("战报里 %d 个开战后登场/克隆单位不占阵型格（%s），已排除"
+                        % (len(appeared), "、".join("id=%s" % (iid,) for _s, iid, _r in appeared)))
+    if chasers:
+        warnings.append("战报里 %d 个猎手/替身类附加单位不占阵型格（%s），已排除；"
+                        % (len(chasers), "、".join("id=%s" % (iid,) for _s, iid, _r in chasers)))
+
+    # —— 主精灵：格号 → 本体 raceId（官方导出写本体）+ 皮肤号（与本体不同时写 f）——
+    entries = {}
+    instances = {}
+    for slot, iid, report_race in mains:
+        pet = by_instance.get(iid) if iid is not None else None
+        skin = _int_of((pet or {}).get("race_id")) or report_race
+        if skin is None:
+            return _reconstruct_fail("%d 号格的主精灵既没有背包记录也没有 raceId" % slot,
+                                     warnings, missing, source_fields, verify)
+        if pet is None:
+            warnings.append("%d 号格的实例 %s 不在当前背包 JSON 里，种族取战报 raceId %s"
+                            % (slot, iid, report_race))
+        elif report_race is not None and report_race != skin:
+            warnings.append("%d 号格实例 %s 战报 raceId=%s 与背包 raceId=%s 不同（战斗中变身/替换），"
+                            "阵型码按背包皮肤号写" % (slot, iid, report_race, skin))
+        if slot in entries:
+            return _reconstruct_fail("%d 号格出现多个主精灵，无法无歧义还原 ps" % slot,
+                                     warnings, missing, source_fields, verify)
+        entries[slot] = _pet_entry(slot, skin, base_race(skin))
+        instances[slot] = iid
+    source_fields["ps[].p/r"] = "battle（cts 的 x/y 与 id）+ roster（实例 → 皮肤 raceId → 图鉴本体）"
+    source_fields["ps[].f"] = "battle/roster（皮肤 raceId；与本体相同则省略）"
+
+    # —— 契约/召唤：按官方召唤表唯一归属——
+    if contracts:
+        if not summoners:
+            return _reconstruct_fail("有契约/召唤精灵但召唤表 SummonConfig 不可用，无法确定归属",
+                                     warnings, missing, source_fields, verify)
+        for slot, iid, report_race in contracts:
+            pet = by_instance.get(iid) if iid is not None else None
+            skin = _int_of((pet or {}).get("race_id")) or report_race
+            if skin is None:
+                return _reconstruct_fail("%d 号格的契约精灵缺少种族号" % slot, warnings, missing, source_fields, verify)
+            target = base_race(skin)
+            owners = [owner for owner, entry in entries.items()
+                      if target in (summoners.get(base_of.get(entry["r"], entry["r"])) or {})]
+            if len(owners) != 1:
+                return _reconstruct_fail(
+                    "%d 号格的契约/召唤精灵 %s（实例 %s）在召唤表里有 %d 个候选主人（%s），无法唯一归属"
+                    % (slot, skin, iid, len(owners),
+                       "、".join("%d 号格" % owner for owner in sorted(owners)) or "无"),
+                    warnings, missing, source_fields, verify)
+            owner = owners[0]
+            if owner == slot:
+                return _reconstruct_fail("%d 号格的契约精灵归属到自己这一格" % slot,
+                                         warnings, missing, source_fields, verify)
+            entry = entries[owner]
+            if "a" in entry:
+                return _reconstruct_fail("%d 号格已有契约/召唤精灵，无法再挂 %d 号格"
+                                         % (owner, slot), warnings, missing, source_fields, verify)
+            entry["a"] = _pet_entry(slot, skin, base_race(skin))
+            entry["ar"] = GAME_LINK_SUMMON
+            warnings.append("%d 号格的契约/召唤精灵（实例 %s）按召唤表归到 %d 号格"
+                            % (slot, iid, owner))
+        source_fields["ps[].a/ar"] = "battle（ics 标记）+ summon（SummonConfig.POWER_COEFFS 唯一主人）"
+    else:
+        source_fields["ps[].a/ar"] = "无契约/召唤精灵"
+
+    # —— 阵型 id / 英雄技：战报直接给 ——
+    formation_id = _int_of(player.get("fm"))
+    if formation_id is None:
+        missing.append("i（阵型 id）")
+    source_fields["i"] = "battle（players[0].fm）" if formation_id is not None else "缺省"
+    hero = _int_of(player.get("hs"))
+    combo = {}
+    if hero and hero > 0:
+        combo["h"] = {"i": hero}
+        source_fields["sc.h"] = "battle（players[0].hs）"
+    else:
+        missing.append("sc.h（英雄技）")
+    # 生效通灵技 sc.p：战报的 ppbf.pbid 是玩家层「通灵条 buffer」，不是技能号，不能拿来顶替。
+    missing.append("sc.p（生效通灵技）")
+    warnings.append("战报只给玩家层通灵条 ppbf.pbid=%r（buffer，不是技能号），生效通灵技 sc.p 留缺省；"
+                    "由 pvp_input 在阵营唯一通灵师时按唯一性推定" % ((player.get("ppbf") or {}).get("pbid"),))
+    missing.append("sc.ts（元素技/赋能技/幻元技）")
+    warnings.append("战报不携带元能技（pl.tsd），sc.ts 留缺省")
+    missing.append("a（阵型加成档位 addpi）")
+    warnings.append("战报不携带阵型加成档位（addpi），a=0 留缺省；本场模拟因此少一层阵型加成")
+
+    formation = {}
+    formation["ps"] = [entries[slot] for slot in sorted(entries)]
+    if combo:
+        formation["sc"] = combo
+    formation["a"] = 0
+    if formation_id is not None:
+        formation["i"] = formation_id
+    if strict and missing and any("i（阵型 id）" == item for item in missing):
+        return _reconstruct_fail("缺阵型 id，不拼码", warnings, missing, source_fields, verify)
+    try:
+        code = encode(formation)
+    except FormationCodeError as exc:
+        return _reconstruct_fail("阵型对象无法编码：%s" % exc, warnings, missing, source_fields, verify)
+    except TypeError as exc:
+        return _reconstruct_fail("阵型对象无法编码：%s" % exc, warnings, missing, source_fields, verify)
+    verify["decode_ok"] = True
+    try:
+        decoded = decode(code)
+    except FormationCodeError as exc:
+        return _reconstruct_fail("反编出的代码无法解码：%s" % exc, warnings, missing, source_fields, verify)
+    try:
+        verify["encode_round_trip"] = (encode(decoded) == code)
+    except FormationCodeError:
+        verify["encode_round_trip"] = False
+    # 官方口径自检：internal → to_game → game_encode → game_parse（与 formation_self_check 同一套）。
+    try:
+        game_obj, game_warnings = to_game(decoded)
+        game_code = game_encode(game_obj)
+        parsed = game_parse(game_code)
+        verify["game_parse_ok"] = bool(parsed.get("ok"))
+        verify["game_parse_errors"] = list(parsed.get("errors") or [])[:5]
+        verify["game_code"] = game_code
+        if game_warnings:
+            verify["game_notes"] = list(game_warnings)[:5]
+    except Exception as exc:                       # noqa: BLE001 - 自检失败只记录
+        verify["game_parse_error"] = "%s：%s" % (type(exc).__name__, exc)
+    ok = bool(verify["decode_ok"] and verify["encode_round_trip"] and verify["game_parse_ok"])
+    # 反向试装配：只有给了图鉴与背包才能做，逐格比对主精灵/契约的 (格号, raceId)
+    if dictionary and verify["decode_ok"]:
+        slot_ok, slot_rows, slot_diff = _verify_slots_by_build(decoded, pets, dictionary, entries, warnings)
+        verify["build_slots_ok"] = slot_ok
+        verify["slot_match"] = slot_rows
+        verify["slot_diff"] = slot_diff
+        ok = ok and slot_ok
+    else:
+        warnings.append("没有图鉴，跳过反向试装配自检（只做 decode/encode/game_parse）")
+    return {
+        "code": code, "decoded": decoded, "source_fields": source_fields,
+        "missing_fields": missing, "warnings": warnings, "verify": verify, "ok": ok,
+        "source": RECONSTRUCT_SOURCE, "formation_id": formation_id, "hero_skill": hero,
+        "main_slots": sorted(entries), "contract_slots": [slot for slot, _iid, _race in contracts],
+    }
+
+
+def _verify_slots_by_build(decoded, pets, dictionary, entries, warnings):
+    """反编出的代码按官方口径装配回来，与战报的 (格号 → race) 逐格比对。"""
+    info = race_info(dictionary)
+    by_base = pets_by_base(pets, info)
+    try:
+        slots, build_warnings = build_slots(decoded, by_base, info)
+    except FormationCodeError as exc:
+        warnings.extend([str(exc)])
+        return False, [], []
+    base_of = _base_map(dictionary)
+    # 独立占格的契约/召唤精灵（a.p != p）自己也占一格，装配后那一格会有单位；
+    # 期望值必须同样算上它，否则「契约精灵占了自己的格」会被误判成差异。
+    expected_slots = dict((slot, entry) for slot, entry in entries.items())
+    for slot, entry in entries.items():
+        link = entry.get("a") or {}
+        if isinstance(link.get("p"), int) and link["p"] != slot:
+            expected_slots.setdefault(link["p"], {"r": link.get("r")})
+    rows, diff = [], []
+    for slot in range(9):
+        got = slots[slot]
+        expected = expected_slots.get(slot)
+        pet = got.get("pet") or {}
+        link = got.get("link_pet") or {}
+        expected_race = (expected or {}).get("r")
+        expected_link = ((expected or {}).get("a") or {}).get("r")
+        got_race = base_of.get(pet.get("race_id"), pet.get("race_id"))
+        got_link = base_of.get(link.get("race_id"), link.get("race_id"))
+        # 皮肤与本体都算同一身份：装配回来的是背包实例的皮肤 raceId，代码写的是本体。
+        row = {"slot": slot, "expected": expected_race, "got": got_race,
+               "expected_link": expected_link, "got_link": got_link,
+               "got_skin": pet.get("race_id"), "got_link_skin": link.get("race_id")}
+        rows.append(row)
+        if expected_race is None and got_race is None:
+            continue
+        if expected_race != got_race or expected_link != got_link:
+            diff.append(row)
+    for note in build_warnings or ():
+        if note not in warnings:
+            warnings.append(note)
+    return (not diff), rows, diff
+
+
+def _reconstruct_fail(reason, warnings, missing, source_fields, verify):
+    """反编失败 → 统一结构（`code=None`，原因写进 warnings 第一条）。"""
+    warnings.insert(0, reason)
+    return {"code": None, "decoded": None, "source_fields": source_fields,
+            "missing_fields": missing, "warnings": warnings, "verify": verify, "ok": False,
+            "source": RECONSTRUCT_SOURCE, "failure": reason}
+
+
+def _base_map(dictionary):
+    """图鉴 → {raceId: 本体 raceId}（沿 groupRaceId 链到根；链不通时取自身）。"""
+    by_id = {}
+    for key, record in (dictionary or {}).items():
+        if not isinstance(record, dict):
+            continue
+        rid = _int_of(record.get("raceId") or key)
+        if rid:
+            by_id[rid] = record
+    return dict((rid, base_race_of(by_id, rid)) for rid in by_id)
+
+# ================================================================ 我方阵型帧（2_2_10 / 16_5_0）
+#
+# 形状来源（只读解 SWF 的 ABC 常量池与字节码，见 docs/research/2026-11-29 报告 §1）：
+#   `FormationClient.cmdLoadFormationInfos = "2_2_10"` → 下行由
+#   `FormationService.onLoadFormationInfos` 处理 → `FormationData.setFormationInfos(params)`，
+#   逐字段读 `fis`（阵型数组）、`cfid`（当前阵型 id）、`fl`（等级）、`plan`、`cpid`、`cbid`、
+#   `utp`；单条阵型的字段来自 `onFormationPositionChange` / `onFormationChanged`：
+#   `id` / `lv` / `ps` / `hs` / `pcs` / `tsd` / `addpi` / `p`（方案）。
+#   `16_5_0 = CmdGetDefend`（formation 扩展）是同族「取我方守阵」命令，形状未解出。
+#
+# **实证状态**：capture/ 的 7 份 pcapng 与 output/ 的 2573 份 json/pcap 里这两条命令出现 0 次，
+# 所以 `protocol_verified` 恒为 False；调用方必须再做「与战报出战单位逐格一致」的核验才允许采信。
+OWN_FORMATION_PROTOCOL_VERIFIED = False
+OWN_FORMATION_COMMANDS = ("2_2_10", "16_5_0")
+
+
+def _int_or_none(value):
+    """值 → int；bool 与非整数返回 None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _instances_of_ps(value):
+    """`cf.ps` / 阵型 `ps` 的 `#` 串 → [(格号, 实例号)]；0 / -1 / 空都是空位。"""
+    if isinstance(value, (list, tuple)):
+        parts = [str(item) for item in value]
+    else:
+        parts = str(value or "").split("#")
+    if len(parts) != 9:
+        return None
+    out = []
+    for slot, part in enumerate(parts):
+        text = part.strip()
+        if not text or text in ("0", "-1"):
+            continue
+        try:
+            instance = int(text)
+        except ValueError:
+            return None
+        if instance > 0:
+            out.append((slot, instance))
+    return out
+
+
+def own_formation_from_message(message, race_of_instance=None):
+    """我方阵型帧 → 轻量阵型记录列表；形状不认识时返回 (None, 中文原因)。
+
+    返回 `([{"id", "level", "ps", "slots", "hs", "pcs", "tsd", "addpi", "plan",
+    "instances"}], None)`；`slots` 是 [(格号, 实例号, raceId 或 None)]。
+    `race_of_instance(instance_id)` 用来把实例号换成种族号（背包 `instance_id → race_id`）。
+    本函数**只按字段名取数**，认不出就返回 None —— 绝不猜位置或凭空补值。
+    """
+    if not isinstance(message, dict):
+        return None, "阵型帧不是对象"
+    command = message.get("_cmd")
+    if command not in OWN_FORMATION_COMMANDS:
+        return None, "命令 %r 不是我方阵型命令（只认 %s）" % (command, "、".join(OWN_FORMATION_COMMANDS))
+    candidates = []
+    raw_items = message.get("fis")
+    if isinstance(raw_items, list):
+        candidates = [item for item in raw_items if isinstance(item, dict)]
+    elif isinstance(raw_items, dict):
+        candidates = [item for item in raw_items.values() if isinstance(item, dict)]
+    if not candidates:
+        # 单条阵型对象（16_5_0 或 2_2_14 同族响应）：顶层带 ps 才认
+        if isinstance(message.get("ps"), (str, list)):
+            candidates = [message]
+        else:
+            return None, "阵型帧里没有 fis（阵型数组）也没有顶层 ps：形状与 SWF 字节码不符，未采信"
+    records = []
+    for item in candidates:
+        parsed = _instances_of_ps(item.get("ps"))
+        if parsed is None:
+            continue
+        slots = []
+        for slot, instance in parsed:
+            race = None
+            if callable(race_of_instance):
+                try:
+                    race = _int_or_none(race_of_instance(instance))
+                except Exception:                       # noqa: BLE001 - 查表失败不致命
+                    race = None
+            slots.append({"slot": slot, "instance_id": instance, "race_id": race})
+        records.append({"id": _int_or_none(item.get("id")),
+                        "level": _int_or_none(item.get("lv")),
+                        "plan": _int_or_none(item.get("p")) or _int_or_none(message.get("plan")),
+                        "ps": str(item.get("ps")),
+                        "slots": slots,
+                        "instances": [slot["instance_id"] for slot in slots],
+                        "hs": _int_or_none(item.get("hs")) or _int_or_none(message.get("hs")),
+                        "pcs": _int_or_none(item.get("pcs")) or _int_or_none(message.get("pcs")),
+                        "tsd": item.get("tsd") if isinstance(item.get("tsd"), str) else None,
+                        "addpi": _int_or_none(item.get("addpi")),
+                        "current": bool(message.get("cfid") is not None
+                                        and _int_or_none(message.get("cfid")) == _int_or_none(item.get("id")))})
+    if not records:
+        return None, "阵型数组里没有一条能读出 9 项 ps 的阵型，未采信"
+    return records, None
+
+
+def own_formation_code(record, roster_races, dictionary=None):
+    """一条我方阵型记录 → (内部阵型码, 提示列表)。
+
+    `roster_races` 是 `{实例号: raceId}`（背包），用来把 `ps` 的实例号换成皮肤 raceId；
+    再按图鉴 `groupRaceId` 归到本体（官方导出写本体 + 皮肤 `f`）。**契约/召唤关系、
+    元能技目标、生效通灵技都从阵型帧自己的字段读**（`pcs` / `tsd`），不从战报猜。
+    """
+    warnings = []
+    base_of = _base_map(dictionary)
+
+    def base_race(race):
+        value = _int_or_none(race)
+        if value is None:
+            return None
+        return base_of.get(value, value)
+
+    entries = []
+    for slot in record.get("slots") or []:
+        instance = slot.get("instance_id")
+        race = _int_or_none(slot.get("race_id")) or _int_or_none((roster_races or {}).get(instance))
+        if race is None:
+            warnings.append("%d 号格的实例 %s 在背包里查不到 raceId，该格留空" % (slot.get("slot"), instance))
+            continue
+        entries.append({"p": slot["slot"], "r": base_race(race), "instance_id": instance,
+                        **({"f": race} if base_race(race) != race else {})})
+    if not entries:
+        return None, warnings + ["阵型帧里没有任何能在背包里对上种族的格子"]
+    formation = {"ps": [dict((key, value) for key, value in entry.items() if key != "instance_id")
+                        for entry in entries]}
+    combo = {}
+    if _int_or_none(record.get("hs")):
+        combo["h"] = {"i": _int_or_none(record.get("hs"))}
+    if _int_or_none(record.get("pcs")):
+        combo["p"] = {"i": _int_or_none(record.get("pcs"))}
+    if combo:
+        formation["sc"] = combo
+    formation["a"] = _int_or_none(record.get("addpi")) or 0
+    if _int_or_none(record.get("id")) is not None:
+        formation["i"] = _int_or_none(record.get("id"))
+    try:
+        return encode(formation), warnings
+    except FormationCodeError as exc:
+        return None, warnings + ["阵型帧无法编码成阵型码：%s" % exc]

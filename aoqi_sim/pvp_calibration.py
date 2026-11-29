@@ -921,8 +921,29 @@ def collect_predictions(samples, predictor=None, run_sim=False, engine_runner=No
 
 
 # ---------------------------------------------------------------- 实时引擎路径（可选）
+def _records_with_int_keys(records):
+    """守阵精灵记录 → 键能转成整数的都转回 int（JSON 往返会把 int 键变成字符串）。"""
+    if isinstance(records, list):
+        return records
+    out = {}
+    for key, value in records.items():
+        instance = key
+        if isinstance(key, str) and key.strip().lstrip("-").isdigit():
+            try:
+                instance = int(key)
+            except (TypeError, ValueError):
+                instance = key
+        out[instance] = value
+    return out
+
+
 def defender_message(sample):
-    """样本 → pvp_input 可用的对手消息；缺 cf / records 时返回 None。"""
+    """样本 → pvp_input 可用的对手消息；缺 cf / records 时返回 None。
+
+    `records` 的键在 JSON 里一律是字符串（JSON 对象键只能是字符串），而 `lineup_from_opponent`
+    按整数实例号查记录；这里统一把能转成整数的键转回去，否则读回来的样本会
+    「6 只精灵缺少记录、右阵装配后没有任何有效单位」——这是真实数据跑 eval 的阻断性兼容 bug。
+    """
     defender = (sample or {}).get("defender")
     if not isinstance(defender, dict):
         return None
@@ -932,6 +953,7 @@ def defender_message(sample):
             message[key] = defender[key]
     if not isinstance(message.get("cf"), dict) or not isinstance(message.get("records"), (dict, list)):
         return None
+    message["records"] = _records_with_int_keys(message["records"])
     if "defense_buff" in defender:
         message["defense_buff"] = defender["defense_buff"]
     return message

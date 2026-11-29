@@ -31,8 +31,8 @@ if ROOT not in sys.path:
 from aoqi_sim.pvp_calibration import (                                   # noqa: E402
     CalibrationError, CalibrationStore, DEFAULT_STORE_DIR, EngineUnavailable, GATE_MIN_ACCURACY,
     GATE_MIN_SAMPLES, SCENES, SCENE_NAMES, SCHEMA_VERSION, build_report, diagnose_mispredictions,
-    ensure_valid, evaluate_calibration, load_plugins, render_report_json, render_report_markdown,
-    validate_sample)
+    ensure_valid, evaluate_calibration, load_plugins, make_engine_runner, render_report_json,
+    render_report_markdown, validate_sample)
 
 EXIT_OK = 0
 EXIT_IO = 1
@@ -326,12 +326,33 @@ def cmd_eval(args):
 
 
 def cmd_diagnose(args):
-    """错判场归因 + 待验证清单。"""
+    """错判场归因 + 待验证清单（--run-sim 时用实时引擎重新预测，不再依赖样本自带预测值）。"""
     store = CalibrationStore(args.dir)
     samples = store.load_all()
     plugin_dir = args.plugins
-    diagnosis = diagnose_mispredictions(samples, plugin_dir=plugin_dir)
-    evaluation = evaluate_calibration(samples)
+    predictor = None
+    engine_runner = None
+    src = plugins = presets = None
+    degraded = None
+    if getattr(args, "run_sim", False):
+        try:
+            src, plugins, presets = _engine_sources(args)
+        except EngineUnavailable as e:
+            degraded = str(e)
+        else:
+            engine_runner = make_engine_runner(src, plugins, presets=presets)
+            seed_list = _parse_seeds(getattr(args, "seeds", "0,1,2"))
+            # diagnose_mispredictions 的 predictor 只收 sample；引擎 runner 还要 seeds。
+            # evaluation 那边用**原始 runner**（它自己会传 seeds），两边口径必须一致。
+            predictor = lambda sample, _runner=engine_runner, _seeds=seed_list: _runner(sample, _seeds)
+    diagnosis = diagnose_mispredictions(samples, predictor=predictor, plugin_dir=plugin_dir)
+    if degraded:
+        diagnosis["warnings"].insert(0, "实时引擎资源加载失败，本次归因只用样本自带预测值：%s" % degraded)
+    evaluation = evaluate_calibration(
+        samples, run_sim=getattr(args, "run_sim", False),
+        seeds=_parse_seeds(getattr(args, "seeds", "0,1,2")),
+        engine_runner=engine_runner if getattr(args, "run_sim", False) else None,
+        src=src, plugins=plugins, presets=presets)
     report = build_report(evaluation, diagnosis)
     _print("总样本 %d 场，错判 %d 场（其中平局 %d 场）"
            % (diagnosis["total_samples"], diagnosis["mispredicted"], diagnosis["tie_cases"]))
@@ -412,6 +433,10 @@ def build_parser():
     diagnosis = sub.add_parser("diagnose", help="错判场归因与待验证清单")
     add_dir(diagnosis)
     diagnosis.add_argument("--plugins", help="插件目录（默认仓库 plugins/，只读）")
+    diagnosis.add_argument("--run-sim", action="store_true",
+                           help="用实时引擎重新预测（错判归因才看得到首个分叉）")
+    diagnosis.add_argument("--seeds", default="0,1,2", help="跑批种子，逗号分隔（默认 0,1,2）")
+    diagnosis.add_argument("--cache", help="官方资源缓存目录（默认仓库 cache/）")
     diagnosis.add_argument("--out-json", help="输出 JSON 报告路径")
     diagnosis.add_argument("--out-md", help="输出 Markdown 报告路径")
     diagnosis.set_defaults(func=cmd_diagnose)

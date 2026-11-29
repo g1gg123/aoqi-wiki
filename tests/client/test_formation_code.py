@@ -1,7 +1,12 @@
 import base64
+import json
+import os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
 
+from aoqi_client import formation_code
 from aoqi_client.formation_code import (FormationCodeError, build_slots, decode, encode, pets_by_base,
                                         race_info, slot_of, ui_pos)
 
@@ -258,3 +263,52 @@ def test_encode_matches_compact_text_and_padding():
 def test_encode_rejects_unencodable(bad):
     with pytest.raises(FormationCodeError):
         encode(bad)
+
+
+def test_reconstruct_attacker_formation_code_from_real_battle():
+    """真实战报 + 真实背包 → 反编阵型码，四道自检全过（缺省项如实列出）。
+
+    只读仓库里的真实数据；文件不存在就跳过（与同目录的冒烟测试同一条红线）。
+    """
+    inspection_path = os.path.join(ROOT, "data", "pvp_benchmarks", "battles",
+                                   "bi_44640524400", "battle-inspection.json")
+    roster_path = os.path.join(ROOT, "output", "roster.json")
+    if not (os.path.isfile(inspection_path) and os.path.isfile(roster_path)):
+        pytest.skip("没有真实战报 / 背包，跳过")
+    inspection = json.load(open(inspection_path, encoding="utf-8-sig"))
+    roster = json.load(open(roster_path, encoding="utf-8-sig"))
+    battle = inspection["battles"][0]
+    # 契约精灵的归属要官方召唤表、皮肤归本体要图鉴；缓存不可用就跳过（不联网、不伪造）
+    from tools.air_pvp_export import _official_sources
+    dictionary, summoners = _official_sources(os.path.join(ROOT, "cache"))
+    if not dictionary or not summoners:
+        pytest.skip("官方资源缓存不可用，跳过需要召唤表的反编测试")
+    result = formation_code.reconstruct_attacker_formation_code(
+        battle, 0, roster, dictionary=dictionary, summoners=summoners)
+    assert result["ok"] is True
+    code = result["code"]
+    assert code.startswith("AQ") and code.endswith("LEGEND")
+    verify = result["verify"]
+    assert verify["decode_ok"] is True and verify["encode_round_trip"] is True
+    assert verify["game_parse_ok"] is True
+    # 战报不携带的字段必须如实列进缺省项，而不是悄悄补 0
+    assert any("sc.p（生效通灵技）" == item for item in result["missing_fields"])
+    assert any("sc.ts" in item for item in result["missing_fields"])
+    assert any("a（阵型加成档位 addpi）" == item for item in result["missing_fields"])
+    # 契约/召唤精灵按召唤表归到唯一主人（0 号格），并占自己的格
+    decoded = formation_code.decode(code)
+    by_slot = dict((entry["p"], entry) for entry in decoded["ps"])
+    # 契约精灵 6569 是皮肤，`r` 写本体 6567、`f` 记皮肤号（与官方导出一致）
+    assert by_slot[0].get("a") == {"p": 6, "r": 6567, "f": 6569}
+    assert by_slot[0].get("ar") == 1
+    # 开战后登场/克隆单位不占格
+    assert 3 not in by_slot and 7 not in by_slot
+
+
+def test_reconstruct_refuses_without_roster():
+    """没有背包就反编不了（实例号换不出种族），必须返回失败结构而不是拼半个码。"""
+    battle = {"raw": {"or": {"team": [{"players": [{"name": "我", "hs": 306553, "fm": 17,
+                                          "cts": [{"id": 1, "raceId": 7396, "x": 0, "y": 0}]}]}]}}}
+    result = formation_code.reconstruct_attacker_formation_code(battle, 0, {})
+    assert result["ok"] is False and result["code"] is None
+    assert "背包" in result["failure"]

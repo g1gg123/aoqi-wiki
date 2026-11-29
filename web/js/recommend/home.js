@@ -509,7 +509,19 @@ export async function render(c, query) {
     }
   });
 
-  function copyButton(code, label) {
+  // 复制成功之后**静默**把我方当前出战阵型码上报给服务端（失败不阻塞复制体验）：
+  // 服务端只落一个 data/pvp_benchmarks/.active_attack_code.json，live 采集新战报时才用它
+  // 与战报 own_team 的出战主精灵核验，一致才自动绑定（诚实红线：核验不过就拒绑）。
+  async function reportActiveCode(code, scene) {
+    const text = String(code || "").trim();
+    if (!text) return;
+    try {
+      await postJSON("/api/pvp/active-attack-code", {
+        code: text, scene: scene || null, source: "recommend-page"});
+    } catch (err) { /* 静默失败：不影响复制，也不谎称已上报 */ }
+  }
+
+  function copyButton(code, label, activeScene) {
     const button = el("button", {}, label || "复制阵型代码");
     button.addEventListener("click", async () => {
       try {
@@ -519,7 +531,10 @@ export async function render(c, query) {
       } catch (err) {
         button.textContent = "复制失败，请手动全选";
         setStatus("浏览器不允许写剪贴板：" + D.friendlyError(err), true);
+        return;
       }
+      const scene = activeScene === undefined ? D.sceneForMode(state.mode) : activeScene;
+      reportActiveCode(code, scene);
     });
     return button;
   }

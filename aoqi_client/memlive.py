@@ -78,8 +78,22 @@ DEFAULT_PATTERNS = tuple(command.encode("ascii") for command in WATCH_COMMANDS)
 # 「已通」——tools/air_pvp_export.py 对没有实机样本的来源一律标 protocol_verified=false。
 PVP_BATTLE_REVIEW_COMMANDS = ("16_24_H", "16_6_12", "16_6_25", "16_6_29")
 
+# 「我方阵型」类命令（2026-11-29 从客户端 SWF 的 ABC 常量池直接解出，见
+# docs/research/2026-11-29-我方进攻阵型自动采集与真实PVP校准.md §1）：
+#   2_2_10 = FormationClient.cmdLoadFormationInfos（PJXExtension 扩展：加载阵型信息，
+#            下行由 FormationService.onLoadFormationInfos 处理，响应顶层含 fis/cfid/fl/…）
+#   16_5_0 = FormationService.CmdGetDefend（formation 扩展：取我方守阵）
+#
+# **实证状态**：这两条在 capture/ 的 7 份 pcapng 与 output/ 的 2573 份 json/pcap 里
+# 都出现 0 次（请求与响应都没有），形状只从 ABC 字节码读出，**未实机复验**；
+# 因此 tools/air_pvp_export.py 对它们产生的我方阵型码一律 protocol_verified=false，
+# 且只有「按出战单位核验逐格一致」时才会绑定到战报上。
+# 16_6_0（排位主信息，已在 WATCH_COMMANDS 里）确实带一份我方守阵 dinfo.p.cf，
+# 但那是**守阵**不是进攻阵型，所以不放进本表，也不能当进攻阵型码用。
+PVP_OWN_FORMATION_COMMANDS = ("2_2_10", "16_5_0")
+
 # 战报基准导出的完整命令表（只读常量；不改变 WATCH_COMMANDS 本身）。
-PVP_BENCHMARK_COMMANDS = WATCH_COMMANDS + PVP_BATTLE_REVIEW_COMMANDS
+PVP_BENCHMARK_COMMANDS = WATCH_COMMANDS + PVP_BATTLE_REVIEW_COMMANDS + PVP_OWN_FORMATION_COMMANDS
 
 # 单帧消息体上限（超过就不是帧，别拿去解码）。
 MAX_BODY = 2 * 1024 * 1024
@@ -925,7 +939,33 @@ def scan_buffer_stats(buffer, patterns, decode_fn=None, max_frames=400):
     stats = {"pattern_hits": 0, "undecoded": 0, "undecoded_offsets": []}
     if not pattern_list:
         return [], stats
-    # 公共前缀快速预检（WATCH_COMMANDS 均以 b"16_" 开头）：99%+ 无关堆块只需 1 趟查找
+    # 公共前缀快速预检（WATCH_COMMANDS 均以 b"16_" 开头）：99%+ 无关堆块只需 1 趟查找。
+    # 2026-11-29：命令表混入了不同前缀的我方阵型命令（2_2_10 / 16_5_0），整表的公共前缀
+    # 会退化成空串、让快速路径永远失效。所以先按「前 2 个字符」分组，各组分别走快速路径：
+    # 语义与把每条 pattern 各扫一遍逐字等价（只是把同一前缀的 pattern 合并成 1 趟 find）。
+    if decode_fn is None:
+        groups = OrderedDict()
+        for pattern in pattern_list:
+            groups.setdefault(pattern[:2], []).append(pattern)
+        if len(groups) > 1:
+            found = []
+            for group_prefix, group in groups.items():
+                prefix = os.path.commonprefix(group) if len(group) > 1 else b""
+                if len(prefix) >= 2:
+                    if buffer.find(prefix) < 0:
+                        continue
+                    items, _info = _scan_buffer_fast(
+                        buffer, group, prefix, {"pattern_hits": 0, "undecoded": 0,
+                                                "undecoded_offsets": []},
+                        max_frames - len(found))
+                else:
+                    items = []
+                    for pattern in group:
+                        items.extend(scan_buffer_stats(buffer, (pattern,), max_frames=max_frames)[0])
+                found.extend(items)
+                if len(found) >= max_frames:
+                    break
+            return found[:max_frames], stats
     prefix = os.path.commonprefix(pattern_list)
     if len(prefix) >= 2 and buffer.find(prefix) < 0:
         return [], stats

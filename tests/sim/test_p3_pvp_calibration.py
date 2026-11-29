@@ -830,6 +830,28 @@ INSTANCES = (1504, 1801)
 PS_STRING = "1504#1801#0#0#0#0#0#0#0"      # 真实 16_6_2 报文的 cf.ps：精灵**实例 ID**
 
 
+def test_defender_message_normalizes_string_record_keys():
+    """JSON 往返把 records 的整数键变成字符串：defender_message 必须还原成 int 键。
+
+    这是真实数据跑 eval 的阻断性兼容 bug：样本从 samples/*.json 读回来时 records 的键全是
+    字符串，而 lineup_from_opponent 按整数实例号查记录，于是「6 只精灵缺少记录、右阵装配后
+    没有任何有效单位」，9 场全部跳过、calibrated_ready 永远是 0。
+    """
+    from aoqi_sim.pvp_calibration import defender_message
+
+    sample = {"defender": {"name": "对手", "cf": {"ps": "1504#0#0#0#0#0#0#0#0"},
+                          "records": {"1504": {"id": 1504, "r": REAL_RACES[0]}}}}
+    message = defender_message(sample)
+    assert message is not None
+    assert list(message["records"]) == [1504]
+    assert message["records"][1504]["r"] == REAL_RACES[0]
+    # 非数字键原样保留（不丢数据，也不硬转）
+    sample2 = {"defender": {"cf": {"ps": "1#0#0#0#0#0#0#0#0"},
+                           "records": {"x1": {"id": 1}, "1504": {"id": 1504}}}}
+    message2 = defender_message(sample2)
+    assert set(message2["records"]) == {"x1", 1504}
+
+
 def _instance_records():
     """真实 `cl[]` 同构的 records：实例 id 在键上，种族号在 `r` 上。"""
     return {INSTANCES[0]: {"id": INSTANCES[0], "r": REAL_RACES[0]},

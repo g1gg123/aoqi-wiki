@@ -6,6 +6,10 @@
 # 采集产物
 battles/
 index.json
+# 本机身份/状态文件（己方玩家名白名单、我方当前出战阵型码）：只落本地，不入库
+.own_profile.json
+.active_attack_code.json
+.*.json
 *.pcapng
 *.pcap
 *.etl
