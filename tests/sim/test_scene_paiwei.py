@@ -396,14 +396,16 @@ def test_flower_turn_end_heals_shields_and_absorbs_souls_at_most_four_times():
 
     for _ in range(3):
         engine.end_turn(1)
-    assert api.resource(0, "通灵之魂") == 0 and api.resource(1, "通灵之魂") == 20
+    # 敌阵原有 10 点魂：第 1~3 次扣 3→7/4/1，第 4 次只够扣 1→0；守阵 4 次均固定 +3（10→22）
+    assert api.resource(0, "通灵之魂") == 0 and api.resource(1, "通灵之魂") == 22
     engine.end_turn(1)                                     # 第 5 次：本大回合额度已用完
-    assert api.resource(1, "通灵之魂") == 20
+    assert api.resource(1, "通灵之魂") == 22
     assert api.unit("1:17").shield == 1500000 * 4
 
     engine.begin_round(2)                                  # 切换大回合后重新计数
     engine.end_turn(1)
     assert api.unit("1:17").shield == 1500000 * 5
+    assert api.resource(1, "通灵之魂") == 25
 
 
 def test_flower_turn_end_ignores_enemy_complete_turn():
@@ -414,15 +416,28 @@ def test_flower_turn_end_ignores_enemy_complete_turn():
     assert api.resource(0, "通灵之魂") == 10
 
 
-def test_flower_turn_end_absorbs_only_available_souls():
+def test_flower_turn_end_gains_full_souls_when_enemy_short_or_empty():
+    """真机回放 bi=44703619285：敌阵魂不足 3 点或为 0 时，敌阵只扣余量至 0、守阵仍固定 +3。"""
     units = [defender(10 + index, index, 21, sex="女") for index in range(7)]
     engine, api = battle(units, rules=("scene:繁花成阵",))
+
+    # 敌阵 2 魂（<3）：敌阵 2→0，守阵固定 +3（10→13）
     engine.resources[0]["通灵之魂"]["value"] = 2
     engine.end_turn(1)
-    assert api.resource(0, "通灵之魂") == 0 and api.resource(1, "通灵之魂") == 12
-    engine.resources[0]["通灵之魂"]["value"] = 0
+    assert api.resource(0, "通灵之魂") == 0 and api.resource(1, "通灵之魂") == 13
+
+    # 敌阵 0 魂：敌阵保持 0 且不写多余扣魂日志，守阵仍固定 +3（13→16）
+    log_before = len(engine.log)
     engine.end_turn(1)
-    assert api.resource(1, "通灵之魂") == 12               # 敌阵 0 点时己阵不增加
+    assert api.resource(0, "通灵之魂") == 0 and api.resource(1, "通灵之魂") == 16
+    enemy_soul_events = [e for e in engine.log[log_before:]
+                         if e.get("type") == "阵营资源" and e.get("team") == 0]
+    assert enemy_soul_events == []
+
+    # 敌阵 5 魂（>=3）：敌阵 5→2，守阵固定 +3（16→19）
+    engine.resources[0]["通灵之魂"]["value"] = 5
+    engine.end_turn(1)
+    assert api.resource(0, "通灵之魂") == 2 and api.resource(1, "通灵之魂") == 19
 
 
 def test_flower_inactive_does_nothing_after_activation_failure():

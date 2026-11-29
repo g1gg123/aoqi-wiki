@@ -438,7 +438,11 @@ def _flower_round_start(api, ctx):
 
 
 def _flower_turn_end(api, ctx):
-    """己阵完整回合结束后：回血、全体灵盾与吸收敌阵通灵之魂各结算 1 次，每大回合最多 4 次。"""
+    """己阵完整回合结束后：回血、全体灵盾与吸收敌阵通灵之魂各结算 1 次，每大回合最多 4 次。
+
+    真机回放（2026-11-29 排位繁花成阵 bi=44703619285，pr 1/2/4/17/18/19/20）证实：
+    敌阵通灵之魂为 0 或不足 3 点时，敌阵只扣除实际余量（最低至 0），守阵仍固定获得 3 点通灵之魂。
+    """
     if not _flower_state(api) or ctx["event_team"] != api.team:
         return
     if api._paiwei_flower_round != api.round:
@@ -455,7 +459,7 @@ def _flower_turn_end(api, ctx):
     for unit in alive_allies:
         api.add_shield(unit.uid, FLOWER_SHIELD, SOURCE_26)
     enemy = 1 - api.team
-    amount = min(FLOWER_ABSORB_SOUL, max(0, api.resource(enemy, "通灵之魂")))
-    if amount > 0:
-        api.change_resource(enemy, "通灵之魂", -amount, SOURCE_26)
-        api.change_resource(api.team, "通灵之魂", amount, SOURCE_26)
+    loss = min(FLOWER_ABSORB_SOUL, max(0, api.resource(enemy, "通灵之魂")))
+    if loss > 0:
+        api.change_resource(enemy, "通灵之魂", -loss, SOURCE_26)
+    api.change_resource(api.team, "通灵之魂", FLOWER_ABSORB_SOUL, SOURCE_26)
