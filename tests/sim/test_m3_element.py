@@ -315,15 +315,15 @@ def test_m3_507692_revive_only_first_three_rounds(plugins):
 
 # ---------------------------------------------------------------- 507395 白起
 
-def test_m3_507395_shield_is_quarter_of_each_recipient(plugins):
-    """核心：己阵每只神光按**自己**面板生命的 25% 得灵盾，并各得 [元素活化]。"""
+def test_m3_507395_shield_is_quarter_of_caster(plugins):
+    """核心（2026-11-30 竞技场 bi_44723024834 实证）：己阵每只神光按**施放者**面板生命的 25% 得灵盾，并各得 [元素活化]。"""
     units = [unit(0, 900, 0, "25", plugin=(507395, "0:900")),
              unit(0, 920, 1, "25", hp=800000), unit(0, 921, 3, "25", hp=400000),
              unit(1, 910, 0)]
     engine = start(units, plugins)
     assert engine.units["0:900"].shield == 250000
-    assert engine.units["0:920"].shield == 200000
-    assert engine.units["0:921"].shield == 100000
+    assert engine.units["0:920"].shield == 250000
+    assert engine.units["0:921"].shield == 250000
     for uid in ("0:900", "0:920", "0:921"):
         assert "元素活化" in engine.statuses.names(uid), uid
 

@@ -266,13 +266,13 @@ def test_g3_element_plugin_without_caster_falls_back_and_never_crashes():
 # ---------------------------------------------------------------- A2 / A3 基数
 
 
-def test_a2_baiqi_shield_uses_recipient_base_hp():
-    """507395：灵盾 = 各接收者自身基础生命 × 25%，不是施放者 7395 的。"""
+def test_a2_baiqi_shield_uses_caster_base_hp():
+    """507395（2026-11-30 竞技场 bi_44723024834 / bi_44723076993 实证）：灵盾 = 施放者 7395 基础生命 × 25%（7/7 神光均 944,318）。"""
     caster = _unit(0, 1, 0, "25", hp=1_000_000, race=7395)
     caster["plugins"].append({"id": "元素技:507395", "params": {"caster": "0:1"}})
     ally = _unit(0, 2, 1, "25", hp=4_000_000, race=9001)
     engine = _begin([caster, ally, _unit(1, 9, 0, "27", race=9101)])
-    assert engine.units["0:2"].shield == 1_000_000        # 4,000,000 × 25%
+    assert engine.units["0:2"].shield == 250_000          # 施放者 1,000,000 × 25%（非接收者 4,000,000 × 25%）
     assert engine.units["0:1"].shield == 250_000          # 1,000,000 × 25%
 
 

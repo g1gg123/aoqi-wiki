@@ -140,7 +140,8 @@ def test_baiqi_grants_shield_quarter_base_hp_and_activation():
     [trigger] = plugin["triggers"]
     assert trigger["filter"] == {"element": "25"}
     [shield] = with_effect(trigger, "加灵盾")
-    assert shield == {"effect": "加灵盾", "base_hp_rate": 0.25}
+    # 2026-11-30 竞技场 bi_44723024834 / bi_44723076993 实证：灵盾基数取施放者 owner 基础生命 25%
+    assert shield == {"effect": "加灵盾", "base_hp_rate": 0.25, "base": "owner"}
     assert names_of(trigger) == ["元素活化"]
 
 

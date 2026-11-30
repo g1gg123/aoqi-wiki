@@ -2197,6 +2197,41 @@ def _identify_clones(units, warnings, linked_units):
                             % (clone["team"], clone["fighter_id"], clone.get("name"), owner["uid"],
                                identity_source, source["uid"] if source is not None else "无"))
 
+    # 2026-11-30 真机实证（stage2a 2a-2-306553-four-balanced-1，bi=44723650510）：
+    # 7666/7682（至高王者·龙尊）等通过「按空位数创建伴生 kind=克隆 source=自身」产生的自身分身，
+    # 不在 SPIRIT_COMPANIONS 登记表里，但战报 cts[] 显式带 ias=True 且与同队唯一非 ias 同本体单位共享 base_race_id。
+    # 此前漏标 relation.kind="克隆" 会导致 heroes.counted_units 把 2 个分身当成主精灵计入英雄技开战条件
+    # （2a-2 实测 4 主神平衡 + 2 克隆不触发 306553，引擎此前误算 6 >= 5 触发）。
+    for clone in units:
+        if clone.get("relation") is not None or _clone_flag(clone, "ias") is not True:
+            continue
+        clone_base = _race_number(clone.get("base_race_id", clone.get("race_id")))
+        if clone_base is None:
+            continue
+        same_base_owners = [
+            u for u in units
+            if u is not clone and u["team"] == clone["team"]
+            and u.get("relation") is None
+            and _clone_flag(u, "ias") is not True
+            and _race_number(u.get("base_race_id", u.get("race_id"))) == clone_base
+        ]
+        if len(same_base_owners) != 1:
+            continue
+        owner = same_base_owners[0]
+        clone["relation"] = {"kind": "克隆", "owner": owner["uid"], "source": owner["uid"]}
+        drop_clone_own_fields(clone)
+        observation = clone.setdefault("observation", {})
+        observation["clone_identity_source"] = "客户端 ias=true（同本体分身）"
+        if owner.get("panel") is not None:
+            clone["panel"] = copy.deepcopy(owner["panel"])
+        clone["tags"] = list(dict.fromkeys(list(clone.get("tags") or []) + ["克隆"]))
+        linked_units.append({"uid": clone["uid"], "kind": "克隆", "record_id": None,
+                             "owner": owner["uid"], "source": owner["uid"],
+                             "identity_source": "客户端 ias=true（同本体分身）",
+                             "source_ambiguous": False})
+        warnings.append("队 %d 单位 %s（%s）为 %s 的同本体克隆体（客户端 ias=true），不计入英雄技/全阵速度"
+                        % (clone["team"], clone["fighter_id"], clone.get("name"), owner["uid"]))
+
 
 
 def sync_clone_panels(units):
