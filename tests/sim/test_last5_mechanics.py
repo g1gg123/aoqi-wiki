@@ -118,10 +118,14 @@ def test_clone_attack_kind_follows_source():
     assert eng.units["0:1#克隆"].spec.get("attack_kind") == clone_attack_kind(ji.spec)
 
 
-def test_clone_placed_at_front_empty_slot():
-    """克隆落在己阵最靠前的空位（纵深最小，同纵深取格子编号小者）：己阵占用 0 与 4，空位最前是 1。"""
+def test_clone_placed_at_owner_plus_one_wrapping():
+    """克隆落在「本体 slot + 1 起、越界回绕」的首个空位：己阵占用 0 与 4，本体在 4，故落 5。
+
+    2026-12-01 口径（Phase 2 全量实证：22 组真实战报克隆事件 22/22 命中）：旧断言「最靠前空位」
+    在 23 场 PVP 上 0/22。这里同步成实测规则，保留原用例的其余语义。
+    """
     eng, owner, ji = clone_engine()
-    assert eng.units["0:1#克隆"].slot == 1
+    assert eng.units["0:1#克隆"].slot == 5
 
 
 def test_only_strongest_of_same_race_clones():

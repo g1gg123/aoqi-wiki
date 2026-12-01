@@ -9,7 +9,7 @@
     {"when": "出手结算后", "if": {"actor.is_owner": true, "owner.status": "力量之王"},
      "target": "敌阵存活极限战斗力最高1位", "do": [
        {"effect": "毁灭伤害", "value": 3990000},
-       {"effect": "消耗状态", "name": "力量之王"}
+       {"effect": "消耗状态", "name": "力量之王", "on": "owner"}
      ]}
   ]
 }

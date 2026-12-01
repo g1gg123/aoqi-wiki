@@ -3173,6 +3173,70 @@ def _roster_unit(src, pet, slot, warnings, extra=None, cfg_out=None):
     return unit
 
 
+
+
+def _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, warnings):
+    """从背包记录 raw.cppl 忠实恢复我方「天觉召唤」（B1，Phase 2 实证）。
+
+    战报反编的攻阵码只写主精灵、不携带 `sc.p`/天觉模板，而服务器背包记录里 `raw.cppl` 是
+    「当前选中的携带精灵」的完整养成记录（与 `2_1_R`/`2_1_S` 同源）。对 `carry_kind == "天觉召唤"`
+    的配对按官方携带表建独立模板并挂到主人身上；书灵等其它类型**一律不动**（保持最小风险）。
+    阵型代码里显式写了 `a`（ar=2 同格携带）的主人已由上面的关联循环处理，这里跳过、不覆盖。
+
+    Phase 2 实证：`output/roster.json` 的 `2207`(7588 星光入怀·路因加德) 的 `raw.cppl.r = 7574`，
+    装配后 `0:2203 (7574)` 的 `base_hp = 4,635,897` 与 `bi_44722972598` 逐位 ±0 一致。
+    """
+    if not isinstance(placed, dict) or not placed:
+        return
+    from .lineup import _fill_attack_kind, _opponent_skill_id, _panel_keys
+    for owner in list(placed.values()):
+        if not isinstance(owner, dict) or owner.get("team") != 0:
+            continue
+        if owner.get("summon") or (owner.get("relation") or {}).get("kind"):
+            continue                                   # 阵型代码显式携带优先，不覆盖
+        pet = pet_of_instance.get(owner.get("fighter_id"))
+        if pet is None:
+            continue
+        cppl = (pet.get("raw") or {}).get("cppl")
+        if not isinstance(cppl, dict):
+            continue
+        race = _first_int(cppl.get("r"))
+        if not race or race <= 0:
+            continue
+        if carry_kind(src, owner.get("race_id"), race) != "天觉召唤":
+            continue                                   # 书灵/神使等不动
+        fighter_id = _first_int(cppl.get("id")) or (pet.get("instance_id") or 0) + 100000
+        uid = uid_of(0, fighter_id)
+        if uid in {u.get("uid") for u in units if isinstance(u, dict)}:
+            warnings.append("我方 %s：天觉召唤实例 %s 与阵型单位冲突，已跳过" % (owner["uid"], fighter_id))
+            continue
+        panel = None
+        try:
+            raw_panel, panel_warnings = panel_from_raw(src, cppl)
+            panel = _panel_keys(raw_panel)
+            warnings += ["我方 %s（天觉召唤 %s）：%s" % (owner["uid"], fighter_id, x)
+                         for x in panel_warnings]
+        except Exception as e:                          # 缺 cfg / 编码不全：安全回退，交给 attach_carry 兜底
+            warnings.append("我方 %s：天觉召唤 %s 的面板按背包记录算不出来（%s），已留空由携带配置兜底"
+                            % (owner["uid"], fighter_id, e))
+        dictionary_pet = (src.get("dictionary") or {}).get(str(race)) or {}
+        linked = {"uid": uid, "team": 0, "fighter_id": fighter_id, "race_id": race,
+                  "element": _dictionary_element(src, race),
+                  "name": dictionary_pet.get("orgName") or cppl.get("n") or "",
+                  "slot": None, "panel": panel,
+                  "skills": {
+                      "normal": skill_entry(src, _opponent_skill_id(cppl, "ns", dictionary_pet, "norSkillNo")),
+                      "ultimate": skill_entry(src, _opponent_skill_id(cppl, "us", dictionary_pet, "ultSkillNo")),
+                  },
+                  "relation": None, "plugins": [], "tags": [], "initial": None}
+        _fill_attack_kind(src, linked)
+        # attach_carry 对天觉召唤返回 False ＝「不占初始战斗单位」（由引擎开战创建），不是失败。
+        attach_carry(src, owner, linked, "天觉召唤")
+        progressions[uid] = _progression_codes(cppl)
+        warnings.append("我方 %s：按背包记录 raw.cppl 恢复天觉召唤 %s（race %d）"
+                        % (owner["uid"], uid, race))
+
+
 def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, entry_ids=(), handler_races=(),
                    plugins=None, extras=None, panel_info=None, element_casts=()):
     """阵型代码 + 背包导出 + 敌方阵容 → BattleInput。
@@ -3223,6 +3287,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     avoid = independent_instance_ids(decoded, info, by_base)
     slots, warnings = build_slots(decoded, by_base, info, avoid)
     units, placed, progressions = [], {}, {}
+    pet_of_instance = {}                             # 实例ID → 背包记录（cppl 天觉恢复要用）
 
     def take_progression(pet, unit, detail=None):
         """把单位最终生效的三类养成编码交给装配：**必须用 `_roster_unit` 返回的最终 codes**。
@@ -3244,6 +3309,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
         detail = {}
         unit = _roster_unit(src, pet, slot, warnings, extra=extra, cfg_out=detail)
         detail["extras"] = extra
+        pet_of_instance[pet["instance_id"]] = pet
         return unit, detail
 
     for s in slots:
@@ -3288,6 +3354,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
                 panel_info[s["link_pet"]["instance_id"]] = detail
         if not attach_carry(src, owner, linked, kind):
             units.remove(linked)
+    _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, warnings)
     battle_scene = _scene(scene)
     # 第一遍只改属性并记 cast（defer_plugins），第二遍等敌我单位合并、装配完 base_race_id 后统一挂。
     formation_result = _apply_formation_code(src, code, decoded, units, warnings, scene=battle_scene,

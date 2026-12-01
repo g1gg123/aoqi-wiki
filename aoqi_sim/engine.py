@@ -735,6 +735,12 @@ class Engine(object):
                     self.change_vigour(u.uid, amount, "气势补给")
             if vigour_supplies:
                 self.remove_status(u.uid, "气势补给", "气势补给")
+        # [生命补给] 独立于存活判定：战报实证 `ebi=200209` 的「死→活」共 66 例
+        # （bi_44722972598 #49/#50 的 0:2188/1:1350/1:988、bi_44723244304 #40/#41 的
+        #  0:2188/0:2092/1:2239/1:1756，涵盖 25%/75%/定值 100 万三类），
+        # 都发生在「大回合开始时」且当事人当时已阵亡 ⇒ 生命补给按 revive=True 结算。
+        # 气势补给仍只对存活单位生效（两者按同一份状态发放，但结算口径不同）。
+        for u in self.units.values():
             supplies = self.statuses.get_all(u.uid, "生命补给")
             if not supplies:
                 continue
@@ -748,7 +754,7 @@ class Engine(object):
                     amount = math.floor(base * supply.params["rate"])
                 else:
                     amount = supply.params.get("value", 0)
-                self.heal(u.uid, amount, "生命补给")
+                self.heal(u.uid, amount, "生命补给", revive=not u.alive)
             self.remove_status(u.uid, "生命补给", "生命补给")
         self._preempt_armed_uids.clear()
         self.fire("大回合开始")
@@ -2144,9 +2150,26 @@ class Engine(object):
         return predicted
 
     # ---- 伴生单位（克隆体、异灵，规格第二节）----
-    def _free_slot(self, team):
-        """己阵最靠前的空位：纵深 slot // 3 最小，同纵深取格子编号小者（即 slot 最小的空位）；没有时为 None。"""
+    def _free_slot(self, team, start_slot=None):
+        """己阵空位。
+
+        默认（`start_slot is None`）保持原口径：**最靠前的空位**（slot 最小者），没有时为 None。
+        传 `start_slot` 时改按「从 `start_slot + 1` 起、越界回绕、取第一个空位」——
+        这是 [克隆] 的实测落位（Phase 2：全量 22 组真实战报克隆事件 **22/22 命中**；
+        原 `free[0]` 命中 **0/22**）。
+        """
         taken = {u.slot for u in self.units.values() if u.team == team}
+        if start_slot is not None:
+            try:
+                start_slot = int(start_slot)
+            except (TypeError, ValueError):
+                start_slot = None
+        if start_slot is not None:
+            for i in range(9):
+                slot = (start_slot + 1 + i) % 9
+                if slot not in taken:
+                    return slot
+            return None
         free = [slot for slot in range(9) if slot not in taken]
         return free[0] if free else None
 
@@ -2197,7 +2220,8 @@ class Engine(object):
             if source_uid not in self.units:
                 self.unsupported("克隆没有可克隆的精灵", source)
                 return None
-            slot = self._free_slot(owner.team)
+            # [克隆] 落位实测：从本体 slot + 1 起递增回绕（22/22 命中，见 _free_slot 注释）
+            slot = self._free_slot(owner.team, start_slot=owner.slot)
             if slot is None:
                 self.unsupported("己阵没有空位，无法创建克隆体", source)
                 return None

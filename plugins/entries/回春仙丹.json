@@ -10,7 +10,7 @@
                                   "owner.status": "回春仙丹"},
      "target": "己阵生命值最低1位", "limit": {"per_battle": 1}, "do": [
        {"effect": "回血", "base_hp_rate": 0.3, "base": "owner", "revive": true},
-       {"effect": "消耗状态", "name": "回春仙丹"}
+       {"effect": "消耗状态", "name": "回春仙丹", "on": "owner"}
      ]}
   ]
 }

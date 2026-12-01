@@ -140,12 +140,12 @@ IMPLEMENTED = {
     "结算灵盾之种": {},
     "无操作": {"note": "str"},
     "生命上限提升": {"rate": "number"},
-    "消耗状态": {"name": "str", "n?": "count"},
+    "消耗状态": {"name": "str", "n?": "count", "on?": "str"},
     "结算欣欣蒸荣": {"target?": "reward_target", "name?": "str"},
     "变为克制属性": {"of?": "str", "duration?": "str"},
     "变为被克制属性": {"by?": "str", "duration?": "duration"},
     "变为己阵最高战力神攻属性": {},
-    "减层": {"name": "str"},
+    "减层": {"name": "str", "on?": "str"},
     # 通灵控制：[命运渺远]（阻止通灵，带解除计数）/ [命运骤临]（立刻通灵），两者相抵
     "通灵控制状态": {"name": "psychic_control", "turns?": "count", "turns_step?": "number",
                 "turns_min?": "number", "stage?": "str"},
@@ -278,6 +278,23 @@ def _check_refs(v, declared, where):
             _check_refs(x, declared, "%s[%d]" % (where, n))
 
 
+def _consume_targets(effect, targets, ctx):
+    """`消耗状态` / `减层` 的目标解析：支持可选参数 `on: "owner"`。
+
+    这两个积木默认按触发器的 `target` 结算是历史行为——当触发器写的是「敌阵…」或队友时，
+    扣掉的是**被选中的敌方/队友**身上的同名状态，而不是持有者自己的那一份，导致
+    「每层只能用一次」的词条（[裂空炎狱]/[终暗之力]/[力量之王]/[回春仙丹]）被无限重触发
+    （Phase 2 实证：9416101 的 0:1426 第 1 大回合把 [裂空炎狱] 连打 7 次，真机只 1 次）。
+    写 `"on": "owner"` 时改为结算**效果持有者自身**；省略时完全保持原行为。
+    """
+    if effect.get("on") != "owner":
+        return targets
+    owner = ctx.get("owner")
+    uid = getattr(owner, "uid", None)
+    if uid is None:
+        return targets
+    return [uid]
+
 def validate_effect(d, where, declared=()):
     if not isinstance(d, dict) or "effect" not in d:
         raise PluginError("%s 缺少 effect" % where)
@@ -306,6 +323,8 @@ def validate_effect(d, where, declared=()):
         d = dict(d)
         d["effects"] = [validate_effect(item, "%s.effects[%d]" % (where, index), declared)
                          for index, item in enumerate(d["effects"])]
+    if name in ("消耗状态", "减层") and d.get("on") not in (None, "owner"):
+        raise PluginError("%s：积木 %s 的 on 只支持 \"owner\"" % (where, name))
     if name in ("付费后执行", "随机选择执行", "有状态时", "概率执行", "条件执行", "对选择器执行",
                 "累计克制触发", "按战斗时间结算"):
         d = dict(d)
@@ -1995,6 +2014,7 @@ def apply_effect(engine, effect, targets, ctx, source):
         for uid in targets:
             engine.raise_max_hp(uid, effect["rate"], source)
     elif name == "消耗状态":                    # 用掉 n 次（次数用完或没有次数的状态整份移除）
+        targets = _consume_targets(effect, targets, ctx)
         for uid in targets:
             status = engine.statuses.get(uid, effect["name"])
             if status is None:
@@ -2206,7 +2226,7 @@ def apply_effect(engine, effect, targets, ctx, source):
             if candidates and candidates[0].element is not None:
                 engine.change_element(uid, candidates[0].element, source)
     elif name == "减层":
-        for uid in targets:
+        for uid in _consume_targets(effect, targets, ctx):
             engine.reduce_status_stacks(uid, effect["name"], 1, source)
     elif name == "通灵控制状态":
         # [命运渺远]/[命运骤临]：由 psychic_runtime 负责相抵、叠加与「立刻通灵」；

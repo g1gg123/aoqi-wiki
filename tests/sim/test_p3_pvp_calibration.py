@@ -1073,7 +1073,7 @@ def _engine_sample(tmp_path):
 
 def _patch_engine(monkeypatch, calls, winner_of=None):
     """把 pvp_input / run_batch 换成假实现，并记录每次 run_batch 的 (n, seed)。"""
-    def fake_pvp_input(src, code, roster, opponent, scene, presets, plugins):
+    def fake_pvp_input(src, code, roster, opponent, scene, presets, plugins, **kwargs):
         return {"units": []}, [], None
 
     def fake_run_batch(inp, plugins, n, seed, on_battle=None):

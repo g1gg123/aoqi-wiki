@@ -1017,8 +1017,15 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
     except Exception as e:
         raise EngineUnavailable("引擎模块不可用：%s：%s" % (type(e).__name__, e))
     try:
+        # handler_races 必传：6248/6362/6568/6986/7433/7560 等专属处理器只在拿到注册表时才装配，
+        # 漏传会让校准集与生产推荐器（webserver.py:3642、recommend_eval.py:1081）口径分裂。
+        from .handlers import load_handlers
+        handler_races = set(load_handlers())
+    except Exception as e:
+        raise EngineUnavailable("处理器注册表不可用：%s：%s" % (type(e).__name__, e))
+    try:
         inp, warnings, _formation = pvp_input(src, code.strip(), roster, opponent, scene_name,
-                                              presets or {}, plugins)
+                                              presets or {}, plugins, handler_races=handler_races)
         if contiguous:
             runs = [run_batch(inp, plugins, len(seed_list), seed_list[0])]
         else:

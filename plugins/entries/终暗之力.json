@@ -25,7 +25,8 @@
         },
         {
           "effect": "减层",
-          "name": "终暗之力"
+          "name": "终暗之力",
+          "on": "owner"
         }
       ],
       "limit": {
