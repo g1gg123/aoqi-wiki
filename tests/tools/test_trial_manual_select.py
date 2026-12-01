@@ -408,6 +408,7 @@ def test_runner_stops_and_recovers_when_user_cancels_manual_select(tmp_path):
 def test_dry_run_with_manual_select_and_summoner_skip(tmp_path, monkeypatch, capsys):
     # 6400 是没写契约的召唤师
     src = {"dictionary": {"6400": {"raceId": 6400, "job": "26-22", "orgName": "万始归终·极"},
+                          "6401": {"raceId": 6401, "job": "22", "orgName": "普通 2"},
                           "6402": {"raceId": 6402, "job": "22", "orgName": "普通"}}}
     monkeypatch.setattr(run_batch_mod, "_load_src_offline", lambda _d: (src, "v1"))
     batch_path = tmp_path / "batch.json"

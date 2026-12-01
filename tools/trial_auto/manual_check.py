@@ -9,6 +9,7 @@
     python tools/trial_auto/manual_check.py skip                  # 点一次战斗中「跳过」（M2 现场校准坐标）
     python tools/trial_auto/manual_check.py bonus-count           # 主界面左右阵已勾加成条数
     python tools/trial_auto/manual_check.py bonus left 多职协同,战意强化   # 设加成（- 表示清空）
+    python tools/trial_auto/manual_check.py calibrate-bonus [side] # 从当前游戏采样并更新特殊加成文字模板
     python tools/trial_auto/manual_check.py cultivation left 超完美 "AQ…LEGEND" [方案号]
                                                                    # 单次切养成并打印报告
     python tools/trial_auto/manual_check.py import-loop left <代码A> <代码B> \\
@@ -347,6 +348,34 @@ def main(argv):
                   % (ok, deps.import_ok(), time.time() - started))
         return 0
     bonus_ui = run_batch.BonusUi(hwnd, clicker, time.sleep, print, bonus.load_templates())
+    if cmd == "calibrate-bonus":
+        side = argv[1] if len(argv) >= 2 else "right"
+        if side not in bonus.SIDES:
+            print("参数有误：side 只能是 left 或 right（实际 %r）" % (side,))
+            return 2
+        labels_path = os.path.join(HERE, "trial_bonus_labels.json")
+        with open(labels_path, "r", encoding="utf-8") as stream:
+            raw = json.load(stream)
+        templates = bonus.load_templates(labels_path)
+        if not bonus_ui.open(side):
+            print("打不开%s「加成设置」面板，请先停在精灵试用摆阵主界面。" % side)
+            return 1
+        try:
+            updated = {}
+            updated.update(bonus.sample_panel_templates(bonus_ui._getter(), templates=templates))
+            for notches in bonus.SCROLL_STEPS:
+                bonus_ui.scroll(notches)
+                time.sleep(0.6)
+                updated.update(bonus.sample_panel_templates(bonus_ui._getter(), templates=templates))
+        finally:
+            bonus_ui.close()
+        raw.update(updated)
+        raw["_说明"] = ("精灵试用「特殊加成」面板按钮文字模板（%s 校准，共 %d 项）："
+                        "标签文字区 2×2 平均后的灰度，56×10"
+                        % (time.strftime("%Y-%m-%d"), len(bonus.BONUS_NAMES)))
+        write_result(labels_path, raw)
+        print("已采样并写入 %d 项模板到 %s：%s" % (len(updated), labels_path, "、".join(sorted(updated))))
+        return 0
     if cmd == "bonus-count":
         print("左阵 %d 条，右阵 %d 条" % (bonus_ui.count("left"), bonus_ui.count("right")))
         return 0

@@ -20,6 +20,7 @@ import time
 VIEWPORT = (960, 560)
 
 VK_CONTROL = 0x11
+VK_A = 0x41
 VK_V = 0x56
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
@@ -35,9 +36,14 @@ STRATEGY_WM_CHAR = "wm_char"
 STRATEGY_FOREGROUND_CTRL_V = "foreground_ctrl_v"
 STRATEGIES = (STRATEGY_POST_CTRL_V, STRATEGY_WM_CHAR, STRATEGY_FOREGROUND_CTRL_V)
 
-# 扫描码（Set 1）：Ctrl 左键 0x1D、V 键 0x2F
+# 扫描码（Set 1）：Ctrl 左键 0x1D、A 键 0x1E、V 键 0x2F
 SCAN_CONTROL = 0x1D
+SCAN_A = 0x1E
 SCAN_V = 0x2F
+
+# `wm_char` 逐字节流：2026-11-29 实测 5ms/字会把 Air奥奇（Ruffle）的主线程堵死，
+# 这里放宽到 15ms/字；只在用户显式指定 wm_char（My奥奇 CEF）或自动选择回退时使用。
+WM_CHAR_INTERVAL = 0.015
 
 
 class PasteError(Exception):
@@ -235,7 +241,7 @@ def _background_typing(target_hwnd, field_xy, text, clicker):
         if code > 0xFFFF:
             raise PasteError("阵型代码里有超出一个 UTF-16 单元的字符，无法用 WM_CHAR 逐字输入")
         _post_message(target_hwnd, WM_CHAR, code, 0)  # 任务说明规定 lParam 填 0
-        time.sleep(0.005)
+        time.sleep(WM_CHAR_INTERVAL)
     time.sleep(0.15)
 
 
@@ -249,22 +255,22 @@ def _send_key_event(vk, scan_code, key_up=False):
         raise PasteError("发送键盘事件失败（SendInput 返回 %r，可能前台已切换）" % (sent,))
 
 
-def _send_ctrl_v():
-    """发 Ctrl+V；中途失败也要补 keyup，避免把 Ctrl 留在按下状态。"""
+def _send_ctrl_key(vk, scan_code):
+    """发一次 Ctrl+<键>；中途失败也要补 keyup，避免把 Ctrl 留在按下状态。"""
     _prepare_ctypes()
     ctrl_down = False
-    v_down = False
+    key_down = False
     try:
         _send_key_event(VK_CONTROL, SCAN_CONTROL)
         ctrl_down = True
         time.sleep(0.02)
-        _send_key_event(VK_V, SCAN_V)
-        v_down = True
+        _send_key_event(vk, scan_code)
+        key_down = True
         time.sleep(0.02)
     finally:
-        if v_down:
+        if key_down:
             try:
-                _send_key_event(VK_V, SCAN_V, key_up=True)
+                _send_key_event(vk, scan_code, key_up=True)
             except PasteError:
                 pass
         if ctrl_down:
@@ -272,6 +278,24 @@ def _send_ctrl_v():
                 _send_key_event(VK_CONTROL, SCAN_CONTROL, key_up=True)
             except PasteError:
                 pass
+    time.sleep(0.05)
+
+
+def _send_ctrl_a():
+    """Ctrl+A 全选输入框内容（空输入框上无副作用）。"""
+    _send_ctrl_key(VK_A, SCAN_A)
+
+
+def _send_ctrl_v():
+    """先 Ctrl+A 全选，再 Ctrl+V 覆盖。
+
+    2026-11-29 主人实跑：导入失败重试时输入框里可能还留着上一次的残留代码，
+    直接 Ctrl+V 会把新代码拼在旧内容后面，游戏判「阵型代码有误」。先全选再粘贴
+    可以保证覆盖整个旧内容；空输入框上按 Ctrl+A 无副作用。
+    """
+    _send_ctrl_a()
+    time.sleep(0.02)
+    _send_ctrl_key(VK_V, SCAN_V)
     time.sleep(0.1)
 
 

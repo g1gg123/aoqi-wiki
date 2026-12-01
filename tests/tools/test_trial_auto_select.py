@@ -618,7 +618,10 @@ def test_match_slots_handles_light_bg_alpha_and_tr_badge():
 
 def test_allow_lone_summoners_warns_instead_of_blocking(tmp_path, capsys):
     lone_code = _code([{"p": 0, "r": 6561}])  # 召唤师但代码没写契约 a
-    pets = {"6561": {"id": 6561, "raceId": 6561, "groupRaceId": 0, "orgName": "[灵初]圣绽希望·夏因", "job": "26"}}
+    pets = {"6561": {"id": 6561, "raceId": 6561, "groupRaceId": 0, "orgName": "[灵初]圣绽希望·夏因", "job": "26"},
+            # 右阵代码里的 6521 也要在图鉴里，否则新的「图鉴存在性」硬预检会先拦住
+            "6521": {"id": 6521, "raceId": 6521, "groupRaceId": 0,
+                     "orgName": "[灵初]影帆启航·尼莫妮", "job": "28-23"}}
     batch = batch_mod.parse_batch({
         "name": "lone-summoner",
         "experiments": [{"name": "e1", "left_code": lone_code, "right_code": RIGHT_CODE}],

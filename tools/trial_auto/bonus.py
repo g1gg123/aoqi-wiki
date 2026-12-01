@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""精灵试用「特殊加成」：读面板、按实验勾选并核对（2026-10-26 M0 真机校准）。
+"""精灵试用「特殊加成」：读面板、按实验勾选并核对（2026-10-26 M0 校准，2026-11-27 同步 27 项）。
 
-主界面左右阵各有「加成设置」，点开是「特殊加成」面板：13 行×2 列共 26 项（含排位守阵
-buff），**点名字切换勾选、可多选、关面板即生效**，导入阵型代码不带它；战报里也看不出勾了
-哪几项，所以只能靠「勾完逐项读回核对」来保证批次声明与游戏一致。
+主界面左右阵各有「加成设置」，点开是「特殊加成」面板：共 27 项（14 行×2 列，末行仅第 1 列有
+「溯灵强化」；名单顺序直接对齐官方 `petusetrialv2` 的 `PUTContentsUpdate.TEAM_BUFF`），
+**点名字切换勾选、可多选、关面板即生效**，导入阵型代码不带它；战报里也看不出勾了哪几项，
+所以只能靠「勾完逐项读回核对」来保证批次声明与游戏一致。
 
 实测要点：
 - 面板每次打开都回到列表顶部，一屏完整露出 6 行（第 1～6 行）；
@@ -11,8 +12,9 @@ buff），**点名字切换勾选、可多选、关面板即生效**，导入阵
   （用户 2026-10-26 同意）；滚动不按整行对齐，所以行位置一律在截图里现场定位；
 - 一行完整露出时，按钮左边缘那一列底色连续 25 像素；只露半截的行点了无效，跳过；
 - 勾选框没勾是一整块黑，勾上后有黄色对勾；
-- 按钮文字用 26 个灰度模板（`trial_bonus_labels.json`）做归一化相关，整列按「名单里连续的
-  几项」联合解码（列表顺序固定），单行认错也不会整体错；
+- 按钮文字用灰度模板（`trial_bonus_labels.json`）做归一化相关，整列按「名单里连续的几项」
+  联合解码（列表顺序固定），单行认错也不会整体错；个别赛季新增项（如 2026-11-27 的
+  「繁花成阵」）尚未采集模板时，自动按同列其余已知行联合定位，不阻断跑批；
 - 主界面一栏最多显示 4 条已勾加成（深色框高 38、间距 48），「当前无加成」框只有 24 高。
 
 本模块的像素函数只读 `get(x, y) -> (r, g, b)`（内容坐标），勾选流程只经注入的 `ui` 操作界面，
@@ -22,24 +24,30 @@ import json
 import os
 import time
 
+# 2026-11-27 官方 `petusetrialv2~2026112734379379.swf` (`PUTContentsUpdate.TEAM_BUFF`) 精确顺序：
+# 共 27 项，2 列排版（第 14 行仅第 1 列有「溯灵强化」，第 2 列为空 None）。
 BONUS_ROWS = (
-    ("环境变换", "强敌限制"),
+    ("环境变换", "战意强化"),
+    ("繁花成阵", "强敌限制"),
+    ("格挡阵之力", "物攻阵之力"),
+    ("物防阵之力", "超攻阵之力"),
+    ("暴击阵之力", "闪避阵之力"),
+    ("命中阵之力", "魔攻阵之力"),
+    ("智慧阵之力", "奇迹阵之力"),
+    ("神速强化", "专职强化"),
+    ("神盾专精", "同属干扰"),
     ("多职协同", "无序有序"),
     ("固伤降低", "七彩炫目"),
     ("职业专攻", "免疫强化"),
     ("女性强化", "同属强化"),
-    ("溯灵强化", "格挡阵之力"),
-    ("物攻阵之力", "物防阵之力"),
-    ("超攻阵之力", "暴击阵之力"),
-    ("闪避阵之力", "命中阵之力"),
-    ("魔攻阵之力", "智慧阵之力"),
-    ("奇迹阵之力", "神速强化"),
-    ("专职强化", "神盾专精"),
-    ("战意强化", "同属干扰"),
+    ("溯灵强化", None),
 )
-BONUS_COLUMNS = tuple(tuple(row[col] for row in BONUS_ROWS) for col in (0, 1))
-BONUS_NAMES = tuple(name for row in BONUS_ROWS for name in row)
-TOP_PAGE = frozenset(name for row in BONUS_ROWS[:6] for name in row)   # 打开即完整露出的 12 项
+BONUS_COLUMNS = tuple(
+    tuple(row[col] for row in BONUS_ROWS if row[col] is not None)
+    for col in (0, 1)
+)
+BONUS_NAMES = tuple(name for row in BONUS_ROWS for name in row if name is not None)
+TOP_PAGE = frozenset(name for row in BONUS_ROWS[:6] for name in row if name is not None)   # 打开即完整露出的 12 项
 
 SIDES = ("left", "right")
 OPEN_BUTTON = {"left": (103, 395), "right": (872, 395)}   # 主界面「加成设置」
@@ -56,8 +64,10 @@ LIST_TOP, LIST_BOTTOM = 186, 438
 ROW_HEIGHT = 25
 PATCH_W, PATCH_H = 56, 10
 SHIFTS = tuple((dx, dy) for dy in (-2, -1, 0, 1, 2) for dx in (-1, 0, 1))
-MIN_ROW_SCORE = 0.85       # 解码后每行得分下限（M0 实测最差 0.94）
+MIN_ROW_SCORE = 0.80       # 解码后已模板化每行得分下限（兼容 My奥奇 Flash 与 Air奥奇 Ruffle 渲染）
 MIN_DECODE_MARGIN = 0.10   # 最佳起点比次佳起点的平均得分至少高出多少
+ROW_ALIGN_TOLERANCE = 2    # 左右两列同一行按钮顶边 y 允许的像素抖动（兼容 Ruffle 抗锯齿）
+MAX_MISSING_TEMPLATES_PER_COL = 3   # 单列允许缺失模板的新增项上限（超出视为模板文件残缺）
 CHECK_YELLOW_MIN = 40      # 勾选框区域黄色像素多于此数视为已勾（实测已勾 >100、未勾 0）
 
 # 主界面已勾加成栏
@@ -153,8 +163,14 @@ def _corr(a, b):
     return sum(x * y for x, y in zip(a, b)) / float(len(a))
 
 
-def load_templates(path=None):
-    """读文字模板 → `{名字: (整段归一化, 左半段归一化)}`；缺项或格式不对抛 `BonusError`。"""
+def load_templates(path=None, require_all=False):
+    """读文字模板 → `{名字: (整段归一化, 左半段归一化)}`；文件损坏或缺失过多抛 `BonusError`。
+
+    默认 `require_all=False`：允许个别赛季新增项（如「繁花成阵」）尚未采样模板——解码时
+    靠同列其余已知行联合定位即可准确认出该行位置；但已存在的键若长度/类型损坏仍一律报错，
+    单列缺超过 `MAX_MISSING_TEMPLATES_PER_COL` 项也视为模板残缺报错。
+    传入 `require_all=True` 时要求 `BONUS_NAMES` 全量齐备。
+    """
     if path is None:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trial_bonus_labels.json")
     try:
@@ -162,47 +178,91 @@ def load_templates(path=None):
             raw = json.load(stream)
     except (OSError, ValueError) as exc:
         raise BonusError("读不了特殊加成文字模板 %s：%s" % (path, exc))
+    if not isinstance(raw, dict):
+        raise BonusError("特殊加成文字模板格式不对（应为 JSON 对象）：%s" % path)
     templates = {}
+    missing = []
     for name in BONUS_NAMES:
+        if name not in raw:
+            missing.append(name)
+            continue
         values = raw.get(name)
         if not isinstance(values, list) or len(values) != PATCH_W * PATCH_H:
             raise BonusError("特殊加成文字模板缺少或损坏：%s" % name)
         templates[name] = (_normalize(values), _normalize(_left_half(values)))
+    if require_all and missing:
+        raise BonusError("特殊加成文字模板缺少或损坏：%s" % "、".join(missing))
+    for col in (0, 1):
+        col_missing = [name for name in BONUS_COLUMNS[col] if name not in templates]
+        if len(col_missing) > MAX_MISSING_TEMPLATES_PER_COL:
+            raise BonusError("特殊加成文字模板第 %d 列缺失过多（缺 %d 项：%s）"
+                             % (col + 1, len(col_missing), "、".join(col_missing)))
     return templates
 
 
 def _row_scores(get, col, top, templates):
-    """该行与本列 13 个名字的得分（整段与左半段相关各半，取 15 个偏移里的最高）。"""
+    """该行与本列已有模板的名字得分（整段与左半段相关各半，取 15 个偏移里的最高）。"""
     patches = []
     for dx, dy in SHIFTS:
         values = _patch(get, col, top, dx, dy)
         patches.append((_normalize(values), _normalize(_left_half(values))))
     scores = {}
     for name in BONUS_COLUMNS[col]:
-        full_t, left_t = templates[name]
+        tpl = templates.get(name)
+        if tpl is None:
+            continue
+        full_t, left_t = tpl
         scores[name] = max(0.5 * _corr(full_p, full_t) + 0.5 * _corr(left_p, left_t)
                            for full_p, left_p in patches)
     return scores
 
 
 def _decode_column(get, col, tops, templates):
-    """按「名单里连续的几项」联合解码一列；返回 (起始行号, 每行得分)。"""
+    """按「名单里连续的几项」联合解码一列；返回 (起始行号, 每行得分列表，未采模板项为 None)。"""
     names = BONUS_COLUMNS[col]
+    if len(tops) > len(names):
+        raise BonusError("特殊加成面板第 %d 列露出 %d 行，超过已知 %d 项（可能是热更新新增了更多条目）"
+                         % (col + 1, len(tops), len(names)))
     rows = [_row_scores(get, col, top, templates) for top in tops]
+    min_scored = min(len(tops), max(2, len(tops) - MAX_MISSING_TEMPLATES_PER_COL))
     candidates = []
     for start in range(0, len(names) - len(tops) + 1):
-        per_row = [rows[i][names[start + i]] for i in range(len(tops))]
-        candidates.append((sum(per_row) / len(per_row), start, per_row))
+        per_row = [rows[i].get(names[start + i]) for i in range(len(tops))]
+        scored = [score for score in per_row if score is not None]
+        if len(scored) < min_scored:
+            continue
+        candidates.append((sum(scored) / float(len(scored)), start, per_row, scored))
+    if not candidates:
+        raise BonusError("特殊加成面板第 %d 列缺少足够文字模板，无法解码" % (col + 1))
     candidates.sort(key=lambda item: -item[0])
-    best_avg, best_start, per_row = candidates[0]
+    best_avg, best_start, per_row, scored = candidates[0]
     if len(candidates) > 1 and best_avg - candidates[1][0] < MIN_DECODE_MARGIN:
         raise BonusError("特殊加成面板第 %d 列认不准（最佳与次佳起点只差 %.3f）"
                          % (col + 1, best_avg - candidates[1][0]))
-    worst = min(per_row)
+    worst = min(scored)
     if worst < MIN_ROW_SCORE:
         raise BonusError("特殊加成面板第 %d 列有一行文字对不上模板（得分 %.3f，可能是热更新改了"
                          "列表，请重新校准）" % (col + 1, worst))
     return best_start, per_row
+
+
+def _columns_aligned(start_0, tops_0, start_1, tops_1):
+    """两列是否对齐：起点相同，且逐行 y 差 ≤ `ROW_ALIGN_TOLERANCE`。
+
+    支持奇数总项（如 27 项：第 1 列 14 项、第 2 列 13 项）：滚到底部时第 1 列比第 2 列
+    多露最后 1 行，只要前 `len(tops_1)` 行对齐且第 1 列恰好触底就视为合法对齐。
+    """
+    if start_0 != start_1:
+        return False
+    if len(tops_0) == len(tops_1):
+        pair_count = len(tops_0)
+    elif (len(BONUS_COLUMNS[0]) == len(BONUS_COLUMNS[1]) + 1
+          and len(tops_0) == len(tops_1) + 1
+          and start_0 + len(tops_0) == len(BONUS_COLUMNS[0])):
+        pair_count = len(tops_1)
+    else:
+        return False
+    return all(abs(tops_0[i] - tops_1[i]) <= ROW_ALIGN_TOLERANCE for i in range(pair_count))
 
 
 def read_panel(get, templates):
@@ -219,10 +279,42 @@ def read_panel(get, templates):
         for index, top in enumerate(tops):
             result.append({"name": BONUS_COLUMNS[col][start + index], "col": col, "top": top,
                            "checked": is_checked(get, col, top), "score": scores[index]})
-    if starts[0] != starts[1]:
-        raise BonusError("特殊加成面板两列对不齐（第 1 列从第 %d 行起、第 2 列从第 %d 行起）"
-                         % (starts[0][0] + 1, starts[1][0] + 1))
+    if not _columns_aligned(starts[0][0], starts[0][1], starts[1][0], starts[1][1]):
+        raise BonusError("特殊加成面板两列对不齐（第 1 列从第 %d 行起 %d 行、第 2 列从第 %d 行起 %d 行）"
+                         % (starts[0][0] + 1, len(starts[0][1]),
+                            starts[1][0] + 1, len(starts[1][1])))
     return result
+
+
+def sample_panel_templates(get, templates=None, start_row=None):
+    """从当前特殊加成面板画面采样所有可见整行的灰度模板 → `{名称: [560 个整数灰度]}`。
+
+    `start_row` 为 None 时，先用 `read_panel(get, templates)` 解码出当前起始行，再逐行采样；
+    传入整数 `start_row` 时直接按 `BONUS_ROWS[start_row:]` 对齐采样（用于全量重采/换客户端字体）。
+    """
+    sampled = {}
+    if start_row is None:
+        if templates is None:
+            templates = load_templates()
+        rows = read_panel(get, templates)
+        for row in rows:
+            values = _patch(get, row["col"], row["top"])
+            sampled[row["name"]] = [int(round(v)) for v in values]
+        return sampled
+    tops_by_col = [find_rows(get, col) for col in (0, 1)]
+    if not tops_by_col[0] or not tops_by_col[1]:
+        raise BonusError("特殊加成面板没有找到完整露出的行，无法采样模板")
+    if not _columns_aligned(start_row, tops_by_col[0], start_row, tops_by_col[1]):
+        raise BonusError("特殊加成面板两列不对齐，无法按第 %d 行起点采样模板" % (start_row + 1))
+    for col in (0, 1):
+        names = BONUS_COLUMNS[col]
+        for index, top in enumerate(tops_by_col[col]):
+            row_idx = start_row + index
+            if row_idx >= len(names):
+                raise BonusError("采样越界：第 %d 列第 %d 行超出已知列表" % (col + 1, row_idx + 1))
+            values = _patch(get, col, top)
+            sampled[names[row_idx]] = [int(round(v)) for v in values]
+    return sampled
 
 
 def click_point(row):

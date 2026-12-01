@@ -5,7 +5,7 @@
 
     python tools/trial_auto/run_batch.py --batch tmp/trial-batch.json \\
         --out output/精灵试用/auto/<批次名> [--keep-raw] [--countdown 3] \\
-        [--strategy wm_char] [--cache <缓存目录>] [--dry-run] \\
+        [--strategy auto] [--cache <缓存目录>] [--dry-run] \\
         [--capture-stop {window,battle_end}] [--capture-seconds 秒] \\
         [--skip-battle] [--debug-skip-import {left,right} ...] [--allow-left-skins] \\
         [--allow-lone-summoners] [--cultivation-strict]
@@ -13,6 +13,11 @@
 - 批次文件格式见 `tools/trial_auto/batch.py` 与规格 4.1 节（含白板声明、手动设定、
   特殊加成与养成方案声明）；每场导入代码后、设特殊加成之前，按实验的 `cultivation`
   把该侧精灵的养成切成「方案 `cultivation_scheme`」+ 指定养成页签并逐格读像素核对；
+- **填代码策略自动选择**（2026-11-29 主人实跑卡死修复）：`--strategy auto`（默认）按窗口
+  识别——Air奥奇传说 / Ruffle（顶层标题含「air奥奇」「airaoqi」，或子窗口标题 `Ruffle`、
+  类名 `aoqi.rusthost`）用 `foreground_ctrl_v`（一次性 Ctrl+V，只触发 1 次输入事件，避免
+  逐字 WM_CHAR 连续上百次 `Event.CHANGE` 把客户端主线程堵死）；My奥奇传说Pro（CEF）用
+  `wm_char`（后台逐字，15ms/字）。显式指定三档中任意一档时以命令行为准；
 - **养成切不到时的兜底**（主人 2026-11-13 指示，默认开）：面板打不开、方案页签没变蓝、
   养成页签状态不对这三类界面态判定不再判本场失败、也不再停批——记一条中文警告（哪侧、
   哪格、哪一步、读到的像素判定）后按「超完美」继续跑下一格/下一场；兜底时**一律先无条件关一次
@@ -35,8 +40,9 @@
 - 跑批期间阻止系统睡眠，每场开始前检测锁屏（锁定即停批）；
 - 坐标与状态探针还没校准（`ui_trial.py` 里全是占位值）时拒绝真机跑批（退出码 4），
   真机校准由后续里程碑在用户本机完成；
-- `--dry-run` 解析批次 + 预检阵型代码 + **离线**资源级预检（英雄技 / 召唤师契约，只读 cache/、
-  不联网），不驱动游戏、不需要管理员。资源不可用时退回「只做代码预检」并明确打印
+- `--dry-run` 解析批次 + 预检阵型代码 + **离线**资源级预检（英雄技 / 召唤师契约 /
+  图鉴存在性 / 同本体重复，只读 cache/、不联网），不驱动游戏、不需要管理员。资源不可用时
+  退回「只做代码预检」并明确打印
   「资源不可用，英雄技/契约未查」；代码问题退出码 1、英雄技/契约问题 2（与真跑一致）；左阵
   皮肤检查仍只在真跑做（规格 2.1），`--dry-run` 不查；
 - `--dry-run-resources`：只做同一套预检，但**要求资源可用**，读不到离线缓存就退出码 3
@@ -70,6 +76,67 @@ from tools.trial_auto import pet_avatar as trial_pet_avatar   # noqa: E402
 from tools.trial_auto import paste, precheck, runner, system, ui_trial  # noqa: E402
 
 SCREEN_LAG = 2.3   # M0 实测 PrintWindow 截图约滞后 2 秒：点击/滚动后至少等这么久再读像素
+
+# 2026-11-29 实测：`foreground_ctrl_v` 在 Air奥奇（Ruffle）下既抢前台又粘不进去；
+# Air奥奇与 My奥奇均默认走纯后台 `wm_char`（不抢前台，间隔已节流到 15ms/字）。
+# 显式指定 `--strategy foreground_ctrl_v` / `post_ctrl_v` 时仍以命令行为准。
+STRATEGY_AUTO = "auto"
+
+# Air奥奇传说（Ruffle）窗口识别：顶层标题 / 渲染子窗口标题与类名
+AIR_AOQI_TITLE_PARTS = ("air奥奇", "airaoqi")
+RUFFLE_WINDOW_TITLES = ("ruffle",)
+AIR_AOQI_WINDOW_CLASSES = ("aoqi.rusthost",)
+
+
+def _window_text(getter, hwnd):
+    """安全读窗口标题/类名：句柄为空或 Win32 读取失败时返回空串。"""
+    if not hwnd:
+        return ""
+    try:
+        return str(getter(hwnd) or "")
+    except Exception:  # noqa: BLE001 句柄失效等只影响策略识别，不阻断跑批
+        return ""
+
+
+def is_air_aoqi_window(hwnd=None, target=None):
+    """窗口是否 Air奥奇传说 / Ruffle（决定默认粘贴策略）。"""
+    title = _window_text(win32.window_title, hwnd).lower().replace(" ", "")
+    if any(part in title for part in AIR_AOQI_TITLE_PARTS):
+        return True
+    target_title = _window_text(win32.window_title, target).strip().lower()
+    if target_title in RUFFLE_WINDOW_TITLES:
+        return True
+    target_class = _window_text(win32.window_class, target).strip().lower()
+    return target_class in AIR_AOQI_WINDOW_CLASSES
+
+
+def resolve_paste_strategy(requested, hwnd=None, target=None):
+    """`--strategy` → 实际粘贴策略（纯函数，便于单元测试）。
+
+    - `requested` 已是 `paste.STRATEGIES` 之一：原样返回（显式指定优先）；
+    - `requested` 为 `auto` / `None`：Air奥奇与 My奥奇均默认走纯后台 `wm_char`
+      （2026-11-29 真机实测 `foreground_ctrl_v` 在 Air奥奇下既抢前台又粘不进去）；
+    - 其他值：抛 `ValueError`（命令行 choices 已挡住，这里防直接调用拼错）。
+    """
+    if requested in paste.STRATEGIES:
+        return requested
+    if requested not in (STRATEGY_AUTO, None):
+        raise ValueError("未知的粘贴策略 %r（只支持 auto / %s）"
+                         % (requested, " / ".join(paste.STRATEGIES)))
+    return paste.STRATEGY_WM_CHAR
+
+
+def paste_strategy_lines(strategy, requested=None):
+    """实际策略与原因的中文说明行（找到窗口后打印）。"""
+    source = "命令行显式指定" if requested in paste.STRATEGIES else "默认纯后台"
+    if strategy == paste.STRATEGY_FOREGROUND_CTRL_V:
+        reason = "短暂切前台一次性 Ctrl+V（会抢占前台；仅在显式指定时使用）"
+    elif strategy == paste.STRATEGY_POST_CTRL_V:
+        reason = "后台 PostMessage Ctrl+V"
+    else:
+        reason = ("纯后台逐字 WM_CHAR（%.3f 秒/字），不抢前台"
+                  % paste.WM_CHAR_INTERVAL)
+    return ["填代码策略：%s（%s）" % (strategy, source), "  %s" % reason]
 
 
 class BonusUi(object):
@@ -223,9 +290,10 @@ def _build_parser():
                              "只用于验证错配停批，不能当实验数据）")
     parser.add_argument("--countdown", type=int, default=0,
                         help="开始前倒计时秒数（按 ESC 取消）")
-    parser.add_argument("--strategy", default=paste.STRATEGY_WM_CHAR,
-                        choices=list(paste.STRATEGIES),
-                        help="填代码策略（M0 实测：后台 Ctrl+V 粘不进去，默认逐字 %(default)s）")
+    parser.add_argument("--strategy", default=STRATEGY_AUTO,
+                        choices=[STRATEGY_AUTO, *paste.STRATEGIES],
+                        help="填代码策略（默认 %(default)s：统一用纯后台逐字 wm_char、不抢前台；"
+                             "也可显式指定 post_ctrl_v / wm_char / foreground_ctrl_v）")
     parser.add_argument("--window-title", default=None,
                         help="游戏窗口标题子串（缺省自动识别 My奥奇传说Pro / Air奥奇传说）")
     parser.add_argument("--foreground", action="store_true",
@@ -256,12 +324,13 @@ def _build_parser():
     parser.add_argument("--auto-every-run", action="store_true",
                         help="repeat > 1 时每场都重新导入代码并再次自动选择（默认只在第 1 场选）")
     parser.add_argument("--dry-run", action="store_true",
-                        help="只解析批次、预检代码并做离线资源级预检（英雄技 / 召唤师契约），"
+                        help="左阵皮肤检查在真跑加载资源后进行；只解析批次、预检代码并做"
+                             "离线资源级预检（英雄技 / 召唤师契约 / 图鉴存在性 / 同本体重复），"
                              "不驱动游戏、不需要管理员；离线缓存不可用时退回只查代码并提示"
-                             "「资源不可用，英雄技/契约未查」；左阵皮肤检查在真跑加载资源后进行")
+                             "「资源不可用，英雄技/契约未查」")
     parser.add_argument("--dry-run-resources", action="store_true",
                         help="同 --dry-run，但要求离线资源必须可用：读不到 cache/ 就退出码 3"
-                             "（防止英雄技/契约检查被静默跳过）")
+                             "（防止英雄技/契约/图鉴/同本体重复检查被静默跳过）")
     return parser
 
 
@@ -378,6 +447,11 @@ def _load_src_offline(cache_dir):
 
     与真跑的 `_load_src`（联网 `fetch_all`）读的是同一组键、走同一个 `load_sources`，
     所以预检与真跑的判据完全同源；区别只在数据来源是本地缓存。
+
+    注意：离线只按 cache/ 里的 `start.xml` 版本清单取图鉴。`cache/play/pet/` 下可能出现比
+    `start.xml` 更新的 `petdictionarydataupdate~...swf`（例如 2026-11-27 的两份），它们不会
+    被自动并入 ⇒ 11-27 才新增的编号（如 7712/7714/7716/7718/7720/7783）在离线预检里会
+    判「图鉴缺失」。批次应只使用 `start.xml` 版本已有的编号，或先联网刷新 cache/。
     """
     fetched = offline_fetch(cache_dir, keys=sim_sources.KEYS, log=_print_line)
     src = sim_sources.load_sources(fetched.files, fetched.provenance)
@@ -386,24 +460,174 @@ def _load_src_offline(cache_dir):
     return src, version
 
 
-def resource_precheck(batch, src, allow_lone_summoners=False):
-    """资源级预检（英雄技 / 召唤师契约）→ `(退出码, 中文行)`。
+UNKNOWN_RACE_HINT = "游戏会按不存在/过期精灵处理，导入必然失败"
 
-    判据与说明行与真跑**完全相同**（`hero_skill_problems` / `summoner_problems` 与
-    `hero_skill_lines` / `summoner_lines`），只差发现时机：真跑在加载资源后立刻拦截，
-    这里在离线读到资源后做同样的拦截，所以不会再出现「预检全绿、真跑被拦、白跑一场」。
-    左阵皮肤检查仍只在真跑做（规格 2.1 的记录口径，本轮不改它）。
+
+def _race_int(value):
+    """`r` 字段 → int；不是 int（含 bool）返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def known_race_ids(src):
+    """`src["dictionary"]` 里所有 int 形式的 raceId（记录里的 raceId 优先，退到键）。"""
+    ids = set()
+    dictionary = (src or {}).get("dictionary") or {}
+    for key, record in dictionary.items():
+        value = record.get("raceId") if isinstance(record, dict) else None
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            ids.add(value)
+            continue
+        try:
+            ids.add(int(value if value is not None else key))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
+def _unknown_race_of(name, side, slot, where, entry, known):
+    race = _race_int(entry.get("r"))
+    if race is None or race == precheck.WHITEBOARD_RACE or race in known:
+        return []
+    return [{"experiment": name, "side": side, "slot": slot, "race": race, "where": where}]
+
+
+def unknown_race_problems(experiments, src):
+    """左右阵所有 `r`（主精灵与 `a`）是否都在官方图鉴里（白板 166645 豁免）。
+
+    `src["dictionary"]` 为空（离线资源没读到 / 最小 mock）时返回 `[]`，不误报；
+    非空时任何图鉴里查不到的编号都会在资源预检里硬拦（退出码 2）。
+    """
+    known = known_race_ids(src)
+    problems = []
+    if not known:
+        return problems
+    for experiment in experiments or []:
+        if not isinstance(experiment, dict):
+            continue
+        name = experiment.get("name")
+        for side in ("left", "right"):
+            parsed = game_parse(experiment.get("%s_code" % side))
+            if not isinstance(parsed, dict) or not parsed.get("ok"):
+                continue
+            obj = parsed.get("object")
+            if not isinstance(obj, dict):
+                continue
+            for pet in obj.get("ps") or []:
+                if not isinstance(pet, dict):
+                    continue
+                slot = pet.get("p")
+                problems.extend(_unknown_race_of(name, side, slot, "主精灵", pet, known))
+                link = pet.get("a")
+                if isinstance(link, dict):
+                    link_slot = link.get("p")
+                    if isinstance(link_slot, bool) or not isinstance(link_slot, int):
+                        link_slot = slot
+                    problems.extend(_unknown_race_of(name, side, link_slot, "关联", link, known))
+    return problems
+
+
+def unknown_race_lines(problems):
+    """图鉴缺失编号的中文说明行。"""
+    lines = []
+    for problem in problems or []:
+        side = "左阵" if problem.get("side") == "left" else "右阵"
+        lines.append("实验「%s」%s %s 号格的%s精灵 %s 不在官方图鉴中（%s），"
+                     "请改用图鉴里存在的编号"
+                     % (problem.get("experiment"), side, problem.get("slot"),
+                        problem.get("where"), problem.get("race"), UNKNOWN_RACE_HINT))
+    return lines
+
+
+def duplicate_base_problems(experiments, base_of):
+    """左右阵每侧「同本体重复独立站位」（皮肤 + 本体、两个同本体皮肤都算）。
+
+    只统计独立占格精灵（`ps` 每项 + `ar=1` 且 `a.p != p` 的关联），`ar=2` 同格携带不算；
+    白板 166645 跳过（数量由 `precheck` 规则 2 单独拦）。
+    """
+    problems = []
+    if not callable(base_of):
+        return problems
+    for experiment in experiments or []:
+        if not isinstance(experiment, dict):
+            continue
+        name = experiment.get("name")
+        for side in ("left", "right"):
+            parsed = game_parse(experiment.get("%s_code" % side))
+            if not isinstance(parsed, dict) or not parsed.get("ok"):
+                continue
+            obj = parsed.get("object")
+            if not isinstance(obj, dict):
+                continue
+            groups = {}
+            for slot, race, _entry in precheck.independent_entries(obj):
+                race = _race_int(race)
+                if race is None or race == precheck.WHITEBOARD_RACE:
+                    continue
+                try:
+                    base = base_of(race)
+                except Exception:  # noqa: BLE001 映射函数异常时退回自身，至少能查到完全同编号
+                    base = race
+                groups.setdefault(base, []).append({"race": race, "slot": slot})
+            for base, members in sorted(groups.items()):
+                if len(members) >= 2:
+                    problems.append({"experiment": name, "side": side, "base": base,
+                                     "members": members})
+    return problems
+
+
+def duplicate_base_lines(problems):
+    """同本体重复上阵的中文说明行。"""
+    lines = []
+    for problem in problems or []:
+        side = "左阵" if problem.get("side") == "left" else "右阵"
+        members = problem.get("members") or []
+        detail = "、".join("%s（%s 号格）" % (member.get("race"), member.get("slot"))
+                          for member in members)
+        lines.append("实验「%s」%s同本体重复上阵：本体 %s 有 %d 只独立站位（%s），"
+                     "游戏不允许同本体重复站位"
+                     % (problem.get("experiment"), side, problem.get("base"),
+                        len(members), detail))
+    return lines
+
+
+def resource_precheck(batch, src, allow_lone_summoners=False):
+    """资源级预检（英雄技 / 召唤师契约 / 图鉴存在性 / 同本体重复）→ `(退出码, 中文行)`。
+
+    判据与说明行与真跑**完全相同**（`hero_skill_problems` / `summoner_problems` /
+    `unknown_race_problems` / `duplicate_base_problems`），只差发现时机：真跑在加载资源后
+    立刻拦截，这里在离线读到资源后做同样的拦截，所以不会再出现「预检全绿、真跑被拦、
+    白跑一场」。左阵皮肤检查仍只在真跑做（规格 2.1 的记录口径，本轮不改它）。
+
+    2026-11-29 新增两条硬拦截（都要求图鉴可用）：
+    - 左右阵所有精灵编号必须在 `src["dictionary"]` 里（白板 166645 豁免）；
+    - 左右阵每侧不允许同本体重复独立站位（皮肤+本体、两个同本体皮肤都算）。
+    `src["dictionary"]` 为空时 `unknown_race_problems` 返回空（最小 mock 不误报）。
     """
     lines = []
-    hero_problems = hero_skill_problems(batch.get("experiments"), src)
-    lone_summoners = summoner_problems(batch.get("experiments"), src)
+    experiments = batch.get("experiments")
+    hero_problems = hero_skill_problems(experiments, src)
+    lone_summoners = summoner_problems(experiments, src)
+    unknown_races = unknown_race_problems(experiments, src)
+    # 图鉴为空（最小 mock / 资源没读到）时没有本体映射可用，跳过同本体重复检查
+    duplicate_bases = (duplicate_base_problems(experiments, make_base_of(src or {}))
+                       if known_race_ids(src) else [])
     blocked_summoners = [] if allow_lone_summoners else lone_summoners
     if allow_lone_summoners and lone_summoners:
         lines += summoner_lines(lone_summoners, allow_lone=True)
-    if hero_problems or blocked_summoners:
-        lines = hero_skill_lines(hero_problems) + summoner_lines(blocked_summoners) + lines
-        hint = "（如故意不带契约兽可加 --allow-lone-summoners 告警放行）" if blocked_summoners else ""
-        lines.append("已退出：请改好代码里的英雄技或契约后重跑%s。" % hint)
+    if hero_problems or blocked_summoners or unknown_races or duplicate_bases:
+        lines = (unknown_race_lines(unknown_races) + duplicate_base_lines(duplicate_bases)
+                 + hero_skill_lines(hero_problems) + summoner_lines(blocked_summoners)
+                 + lines)
+        if unknown_races or duplicate_bases:
+            lines.append("已退出：请把阵型代码改成「图鉴里存在 + 每侧同本体不重复」的合法阵型后重跑。")
+        else:
+            hint = ("（如故意不带契约兽可加 --allow-lone-summoners 告警放行）"
+                    if blocked_summoners else "")
+            lines.append("已退出：请改好代码里的英雄技或契约后重跑%s。" % hint)
         return 2, lines
     return 0, lines
 
@@ -466,6 +690,8 @@ def _dry_run(batch, capture_stop=runner.CAPTURE_STOP_MODE, capture_seconds=None,
             _print_line("  %s" % line)
         if resource_code == 0 and not lines:
             _print_line("  [资源预检通过] 英雄技、召唤师契约都没有问题")
+            _print_line("  （图鉴编号与同本体重复也已核对：左右阵精灵都在离线图鉴中，"
+                        "每侧同本体只占 1 个独立站位）")
     _print_line("只做了预检，没有驱动游戏。")
     if resource_code:
         return resource_code
@@ -1378,6 +1604,13 @@ def main(argv=None):
     _print_line("窗口：%s（hwnd=%s，CEF=%s，客户区 %dx%d）"
                 % (win32.window_title(hwnd), hwnd, target, size[0], size[1]))
     try:
+        paste_strategy = resolve_paste_strategy(args.strategy, hwnd=hwnd, target=target)
+    except ValueError as exc:
+        _print_line(str(exc))
+        return 2
+    for line in paste_strategy_lines(paste_strategy, args.strategy):
+        _print_line(line)
+    try:
         ui_trial.require_trial_viewport(size)
     except Exception as exc:  # noqa: BLE001
         _print_line(str(exc))
@@ -1408,7 +1641,7 @@ def main(argv=None):
                     % (type(exc).__name__, exc))
         return 3
     batch["resources_version"] = resources_version
-    batch["strategy"] = args.strategy
+    batch["strategy"] = paste_strategy
 
     # 2.1（2026-10-26 M2 前）：左阵代码里的皮肤编号——左阵用账号没拥有的皮肤会被静默拒绝，
     # 只有加载官方图鉴拿到本体映射后才能查；给 --allow-left-skins 时只警告、继续运行。
@@ -1457,7 +1690,7 @@ def main(argv=None):
         _print_line("游戏不在精灵试用摆阵主界面：请手动开到精灵试用（大厅悬停「战术」→「精灵试用」）后重跑。")
         return 3
 
-    deps, cleanup = _build_deps(hwnd, target, args.out, args.strategy, _print_line, src,
+    deps, cleanup = _build_deps(hwnd, target, args.out, paste_strategy, _print_line, src,
                                skip_import_sides=skip_sides,
                                experiments=batch.get("experiments"),
                                cultivation_strict=strict,

@@ -47,7 +47,10 @@ def _panel_getter(first_row, checked=(), top=190, partial=True):
             if clip and not (clip[0] <= yy <= clip[1]):
                 continue
             pixels[(spec["scan"], yy)] = (120, 100, 60)
-        values = raw[name]
+        values = raw.get(name)
+        if values is None:
+            # 尚未采样的新增项（如「繁花成阵」）：填非模板合成灰度，验证按同列邻居推理定位
+            values = [90 + ((idx * 17) % 80) for idx in range(bonus.PATCH_W * bonus.PATCH_H)]
         x0 = spec["label"][0]
         for py in range(bonus.PATCH_H):
             for px in range(bonus.PATCH_W):
@@ -62,9 +65,11 @@ def _panel_getter(first_row, checked=(), top=190, partial=True):
                     pixels[(xx, yy)] = (230, 200, 40)
 
     for col in (0, 1):
+        col_len = len(bonus.BONUS_COLUMNS[col])
         for index, row_top in enumerate(tops):
-            paint_row(col, first_row + index, row_top)
-        if partial and first_row > 0:
+            if first_row + index < col_len:
+                paint_row(col, first_row + index, row_top)
+        if partial and first_row > 0 and first_row - 1 < col_len:
             # 上方只露半截的一行：从列表顶边开始，不算完整行
             paint_row(col, first_row - 1, bonus.LIST_TOP - 22, clip=(bonus.LIST_TOP, 999))
 
@@ -79,11 +84,16 @@ def templates():
     return bonus.load_templates(LABELS)
 
 
-def test_names_are_26_unique_and_top_page_is_first_six_rows():
-    assert len(bonus.BONUS_NAMES) == 26
-    assert len(set(bonus.BONUS_NAMES)) == 26
-    assert "多职协同" in bonus.TOP_PAGE and "战意强化" not in bonus.TOP_PAGE
-    assert set(_raw_labels()) - {"_说明"} == set(bonus.BONUS_NAMES)
+def test_names_are_27_unique_and_top_page_is_first_six_rows():
+    assert len(bonus.BONUS_NAMES) == 27
+    assert len(set(bonus.BONUS_NAMES)) == 27
+    assert len(bonus.BONUS_COLUMNS[0]) == 14
+    assert len(bonus.BONUS_COLUMNS[1]) == 13
+    assert "战意强化" in bonus.TOP_PAGE and "繁花成阵" in bonus.TOP_PAGE
+    assert "多职协同" not in bonus.TOP_PAGE and "溯灵强化" not in bonus.TOP_PAGE
+    # 既有 26 项旧模板全部有效，新增「繁花成阵」允许暂未采样
+    assert set(_raw_labels()) - {"_说明"} <= set(bonus.BONUS_NAMES)
+    assert len(set(bonus.BONUS_NAMES) - (set(_raw_labels()) - {"_说明"})) <= 1
 
 
 def test_find_rows_skips_partial_rows():
@@ -93,24 +103,29 @@ def test_find_rows_skips_partial_rows():
 
 
 def test_read_panel_top_page(templates):
-    get, tops = _panel_getter(0, checked={"多职协同", "格挡阵之力"})
+    get, tops = _panel_getter(0, checked={"战意强化", "繁花成阵", "格挡阵之力"})
     rows = bonus.read_panel(get, templates)
     names = [row["name"] for row in rows]
     assert names[:6] == list(bonus.BONUS_COLUMNS[0][:6])
     assert names[6:] == list(bonus.BONUS_COLUMNS[1][:6])
     checked = sorted(row["name"] for row in rows if row["checked"])
-    assert checked == sorted(["多职协同", "格挡阵之力"])
-    assert all(row["score"] > 0.99 for row in rows)
+    assert checked == sorted(["战意强化", "繁花成阵", "格挡阵之力"])
+    assert all(row["score"] > 0.99 for row in rows if row["score"] is not None)
     first = rows[0]
     assert bonus.click_point(first) == (bonus.LABEL_CLICK_X[0], tops[0] + bonus.ROW_HEIGHT // 2)
 
 
-def test_read_panel_mid_scroll_decodes_start(templates):
-    get, _tops = _panel_getter(7, checked={"战意强化"})
+def test_read_panel_bottom_odd_row_scroll_decodes_start(templates):
+    # 滚到底部（第 9~14 行）：第 1 列 6 行（末行「溯灵强化」），第 2 列 5 行（末行「同属强化」）
+    get, _tops = _panel_getter(8, checked={"溯灵强化", "多职协同"})
     rows = bonus.read_panel(get, templates)
-    assert rows[0]["name"] == bonus.BONUS_COLUMNS[0][7]
-    assert rows[-1]["name"] == bonus.BONUS_COLUMNS[1][-1]
-    assert [row["name"] for row in rows if row["checked"]] == ["战意强化"]
+    col0 = [row for row in rows if row["col"] == 0]
+    col1 = [row for row in rows if row["col"] == 1]
+    assert len(col0) == 6 and len(col1) == 5
+    assert col0[0]["name"] == bonus.BONUS_COLUMNS[0][8]
+    assert col0[-1]["name"] == "溯灵强化"
+    assert col1[-1]["name"] == "同属强化"
+    assert sorted(row["name"] for row in rows if row["checked"]) == ["多职协同", "溯灵强化"]
 
 
 def test_read_panel_rejects_empty_screen(templates):
@@ -118,13 +133,26 @@ def test_read_panel_rejects_empty_screen(templates):
         bonus.read_panel(lambda x, y: (20, 20, 20), templates)
 
 
-def test_load_templates_rejects_missing_name(tmp_path):
+def test_load_templates_rejects_missing_when_strict_or_too_many_missing(tmp_path):
     raw = _raw_labels()
     raw.pop("同属干扰")
     path = tmp_path / "labels.json"
     path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(bonus.BonusError, match="同属干扰"):
+        bonus.load_templates(str(path), require_all=True)
+    # 缺超过单列上限时即使默认非严格模式也拒绝
+    for name in bonus.BONUS_COLUMNS[1][:bonus.MAX_MISSING_TEMPLATES_PER_COL + 1]:
+        raw.pop(name, None)
+    path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(bonus.BonusError, match="缺失过多"):
         bonus.load_templates(str(path))
+
+
+def test_sample_panel_templates_captures_new_label(templates):
+    get, _tops = _panel_getter(0)
+    sampled = bonus.sample_panel_templates(get, templates=templates)
+    assert "繁花成阵" in sampled and len(sampled["繁花成阵"]) == bonus.PATCH_W * bonus.PATCH_H
+    assert len(sampled) == 12
 
 
 def _main_getter(side, entries, empty_box=False):
@@ -171,7 +199,7 @@ def test_parse_batch_reads_bonus():
 
 
 # ---------------------------------------------------------------- 勾选流程（假界面）
-VIEWS = {0: 0, 3: 4, 10: 7}   # 滚动累计格数 → 第一完整行（模拟真机：顶部、中段、到底）
+VIEWS = {0: 0, 3: 4, 13: 8}   # 滚动累计格数 → 第一完整行（模拟真机：顶部 0..5、中段 4..9、到底 8..13）
 
 
 class FakeBonusUi(object):
@@ -201,8 +229,9 @@ class FakeBonusUi(object):
         first = self._first()
         rows = []
         for col in (0, 1):
-            for index in range(first, min(first + 6, 13)):
-                name = bonus.BONUS_COLUMNS[col][index]
+            col_names = bonus.BONUS_COLUMNS[col]
+            for index in range(first, min(first + 6, len(col_names))):
+                name = col_names[index]
                 rows.append({"name": name, "col": col, "top": 190 + (index - first) * ROW_GAP,
                              "checked": name in self.checked, "score": 1.0})
         return rows
@@ -237,17 +266,17 @@ def test_apply_empty_and_already_empty_does_not_open():
 
 
 def test_apply_top_items_uses_count_without_scroll():
-    ui = FakeBonusUi(checked={"女性强化"})
-    report = bonus.apply_bonus(ui, "right", ["多职协同"])
-    assert ui.checked == {"多职协同"}
+    ui = FakeBonusUi(checked={"强敌限制"})
+    report = bonus.apply_bonus(ui, "right", ["战意强化"])
+    assert ui.checked == {"战意强化"}
     assert report["verified"] == "count" and report["foreground_scrolls"] == 0
     assert not any(call[0] == "scroll" for call in ui.calls)
 
 
 def test_apply_bottom_leftover_triggers_full_pass():
-    ui = FakeBonusUi(checked={"同属干扰"})
-    report = bonus.apply_bonus(ui, "left", ["多职协同"])
-    assert ui.checked == {"多职协同"}
+    ui = FakeBonusUi(checked={"溯灵强化"})
+    report = bonus.apply_bonus(ui, "left", ["战意强化"])
+    assert ui.checked == {"战意强化"}
     assert report["verified"] == "full"
     assert report["foreground_scrolls"] == 2
     assert set(report["states"]) == set(bonus.BONUS_NAMES)
@@ -255,15 +284,15 @@ def test_apply_bottom_leftover_triggers_full_pass():
 
 def test_apply_bottom_item_scrolls_and_checks():
     ui = FakeBonusUi()
-    report = bonus.apply_bonus(ui, "right", ["战意强化", "物攻阵之力"])
-    assert ui.checked == {"战意强化", "物攻阵之力"}
+    report = bonus.apply_bonus(ui, "right", ["多职协同", "溯灵强化"])
+    assert ui.checked == {"多职协同", "溯灵强化"}
     assert report["verified"] == "full"
     assert [call for call in ui.calls if call[0] == "scroll"] == [("scroll", 3), ("scroll", 7)] \
         or [call for call in ui.calls if call[0] == "scroll"] == [("scroll", 3), ("scroll", 10)]
 
 
 def test_apply_four_items_full_pass_without_count_check():
-    names = ["环境变换", "强敌限制", "多职协同", "无序有序"]
+    names = ["环境变换", "战意强化", "繁花成阵", "强敌限制"]
     ui = FakeBonusUi()
     report = bonus.apply_bonus(ui, "left", names)
     assert ui.checked == set(names)
@@ -274,9 +303,9 @@ def test_apply_four_items_full_pass_without_count_check():
 
 
 def test_apply_raises_when_click_has_no_effect():
-    ui = FakeBonusUi(broken={"多职协同"})
-    with pytest.raises(bonus.BonusError, match="多职协同"):
-        bonus.apply_bonus(ui, "left", ["多职协同"])
+    ui = FakeBonusUi(broken={"战意强化"})
+    with pytest.raises(bonus.BonusError, match="战意强化"):
+        bonus.apply_bonus(ui, "left", ["战意强化"])
 
 
 def test_apply_rejects_unknown_name():
