@@ -282,7 +282,7 @@ def register(api, psychic):
                     continue
             elif target is None or target.team != api.team:
                 continue
-            points = int(round(multiplier * 100))
+            points = _attack_damage_points(rule["event"], hit)
             if points:
                 api.add_counter(api.owner_uid, _damage_counter(index), points, source)
             if rule["side"] == "受击":
@@ -477,7 +477,11 @@ def _damage_counter(index):
 
 
 def _settle_damage_rule(api, rule, index, source):
-    """累计值按整数百分数保存；攻击侧口径已由 trial-24 证实，R4/R5（受击侧）待验证。"""
+    """累计值按整数百分数保存；攻击侧口径已由 trial-24 证实，R4/R5（受击侧）待验证。
+
+    累计量由调用方（`on_after_hit` 的 `_attack_damage_points`）算好，这里只负责
+    「满档发魂 + 扣掉已花掉的额度」。
+    """
     threshold = int(round(rule["per"] * 100))
     if threshold <= 0:
         return
@@ -488,6 +492,36 @@ def _settle_damage_rule(api, rule, index, source):
         return
     api.change_resource(api.team, "通灵之魂", count * rule["n"], source)
     api.add_counter(api.owner_uid, name, -(count * threshold), source)
+
+
+def _attack_damage_points(event, hit):
+    """一次命中的「攻击伤害」点数（百分数整数），用于「每合计令 N% 攻击伤害触发 X」类收集规则。
+
+    官方原文写的是「每合计令 600% **攻击伤害**触发属性克制」，不是「每 600% 技能倍率」。
+    两者的区别由 2026-12-03 Wave10 的 w9-1（双通灵师）两场钉死：究用 200% 通灵形态技能
+    打神火昆吾时，倍率 200% × 克制 1.5 × 暴击 2 = **600%**，真机在**每一次**这种命中的记录上
+    都出现 +6（w9-1-1 记录 74/94/125/157/189/221/253、w9-1-2 记录 63/83/114/146/178/210/242/274，
+    共 15 次，其中后几次因魂条内部值超过显示上限 14 而在战报里表现为 +4/+2/-4），
+    而同一场里 100% 普攻的克制暴击**被格挡**（×0.5 ⇒ 150%）就没有单独触发。
+    因此口径是「倍率 × 克制系数 × 暴击倍率 × 格挡倍率」四项直接乘区的积：
+      200% 克制暴击不格挡 = 600（满档一次），
+      100% 克制暴击被格挡 = 150（攒 4 次才满），
+      非克制（克制 1.0）根本不进这条规则（由 `_hit_matches` 先过滤）。
+    随机增伤、固伤、破击加伤等不进本口径（它们不是「攻击伤害倍率」的乘区，
+    且真机 15 次触发的记录位置与它们无关）。
+
+    """
+    multiplier = hit.get("multiplier")
+    if multiplier is None:
+        return 0
+    if event != "属性克制":
+        return int(round(multiplier * 100))
+    points = multiplier * 100 * (hit.get("restraint") or 1.0)
+    if hit.get("critical"):
+        points *= 2.0
+    if hit.get("block"):
+        points *= 0.5
+    return int(round(points))
 
 
 def _hit_matches(event, hit):
