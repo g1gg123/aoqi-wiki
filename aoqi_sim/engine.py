@@ -867,6 +867,12 @@ class Engine(object):
                     opener_source = self._take_turn_opener(side, uid).get("source")
         # 行动轮（完整回合）开始的资源重置：写在事件之前，让 on_turn_begin 读到清零后的值
         self._reset_era_resources("turn_begin", team=side, uid=uid)
+        # 本回合的 opener 记到引擎上：psychic_runtime._is_immediate_turn 要靠它区分「立即出手回合」
+        # （通灵「然后立刻出手1次」/ [抢占先机]，不是完整回合）与「额外完整回合」（大回合初/完整回合后/
+        # 大回合末，仍然是完整回合，照常结算「己阵完整回合结束后」的收魂规则）。
+        # 2026-12-02 Wave5 靶点 1：bi_44723024834 真机记录 31（6986 「完整回合后额外完整回合」结束时
+        # proa=12, prob=6, vc=6）证明这类额外完整回合要收魂；引擎原先只因它走 immediate 队列就早退不收。
+        self.current_turn_opener = opener or "regular"
         self._emit({"type": "完整回合开始", "team": side, "team_turn": self.team_turns[side] + 1,
                     "opener": opener or "regular", "opener_source": opener_source})
         # 「完整回合内受到攻击次数」（[生灵赐福]判定）：每个完整回合开始清零；同一完整回合里的

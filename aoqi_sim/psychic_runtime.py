@@ -34,6 +34,11 @@ IMPLEMENTED = ("首次死亡", "开战", "回合内出手", "敌方无法行动"
 # [命运领域·空/诛/降]给通灵师挂的两个控制状态（四只我自不休）：[命运渺远]阻止通灵、[命运骤临]立刻通灵。
 # 两者相抵；[命运渺远]的解除计数存在状态的层数里（N+1 层，持有者所在阵营完整回合开始时递减）。
 MIAOYUAN = "命运渺远"
+# 「额外完整回合」的 opener（`Engine.grant_extra_turn` / 重放写入的记账）：这类回合仍然是**己阵完整回合**，
+# 「己阵完整回合结束后」的收魂规则照常结算。其余走 `TurnQueue.immediate` 的（「通灵立即出手」、
+# 「抢占先机」）才是真正不算完整回合的立即出手回合。见 `_is_immediate_turn`。
+EXTRA_FULL_TURN_OPENERS = ("大回合初额外完整回合", "完整回合后额外完整回合", "大回合末额外完整回合",
+                           "额外完整回合", "额外完整回合（战报）")
 ZOULIN = "命运骤临"
 CONTROL_STATUSES = (MIAOYUAN, ZOULIN)
 # 引擎的「变身」状态名（engine.MORPH_STATUS 同一口径）。engine 在模块级导入本模块，这里不反向导入：
@@ -494,7 +499,18 @@ def _is_immediate_turn(api):
     """
     engine = getattr(api, "_engine", None)
     queue = getattr(engine, "queue", None)
-    return bool(getattr(queue, "extra", False))
+    if not getattr(queue, "extra", False):
+        return False
+    # 2026-12-02 Wave5 靶点 1：`immediate` 队列里既有「立即出手回合」（通灵「然后立刻出手1次」、
+    # [抢占先机]），也有**真正的额外完整回合**（`Engine.grant_extra_turn(..., "完整回合后")`，如
+    # 6986 涤世诏令）——后者在大回合序号里占自己的一回合，官方「己阵完整回合结束后…获得通灵之魂」
+    # 照常结算。原先只看 `queue.extra` 会把两者一起早退掉，真机 bi_44723024834 记录 31 反证：
+    # 6986 的「完整回合后额外完整回合」结束时 `proa=12, prob=6, vc=6`（+6 魂）。改为按本回合的
+    # opener 判：只有「通灵立即出手」「抢占先机」这类立即出手回合才早退。
+    opener = getattr(engine, "current_turn_opener", None)
+    if opener is None:
+        return True
+    return opener not in EXTRA_FULL_TURN_OPENERS
 
 
 def _is_transformed(api, uid):

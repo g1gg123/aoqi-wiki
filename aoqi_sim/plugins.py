@@ -88,6 +88,13 @@ _OWN_BACK_SELECTOR = re.compile(r"^己阵站位最后([1-9])位(?:(神速|神攻
 # 「己阵站位最前的2位神速精灵」（第 3 批 H6 破天道魂断归墟）：纵深 slot // 3 从大到小…
 # 反过来取：纵深小者优先，同纵深取格子编号小者
 _OWN_FRONT_SELECTOR = re.compile(r"^己阵站位最前([1-9])位(?:(神速|神攻|神平衡|神盾))?(其他)?精灵$")
+# 「己阵气势最高且站位最后1位」（法纳斯 6890/6898 通灵：「通灵后，令己阵气势最高且站位最后的1位精灵
+# 获得[连携]」）。后缀「不含自身」把本次发放的持有者（通灵师自己）排除出候选池——战报铁证见
+# docs/research/2026-12-02-Wave5-PVP冲刺与额外出手深化报告.md 靶点 3：精灵试用 trial-30（2 人队）
+# 里 20 条「通灵授予的[连携]」额外出手，期望的出手者 20/20 全是 0:3282（月影王 6913），引擎却 20/20
+# 全归给 0:3279（法纳斯自己）；3 人队的 trial-30-fns+ng、trial-28-c/28-d、trial-31-nocontract
+# 在加上这个后缀后逐条不变（0 退步）。
+_HIGHEST_VIGOUR_LAST_SELECTOR = re.compile(r"^己阵气势最高且站位最后1位(不含自身)?$")
 # 「己阵生命值最低2位优先神盾神平衡精灵」（第 3 批 H2 万血之冠）：先在指定职业里按当前生命升序取，
 # 不足再从其余精灵里补；沿用「己阵生命值最低N位」含死亡单位的口径
 _LOWEST_HEALTH_PRIORITY_SELECTOR = re.compile(
@@ -152,6 +159,7 @@ SELECTORS = ("自身", "行动者", "目标", "己阵全体", "敌阵全体", "�
                      "敌阵气势最高1位", "己阵神平衡或神盾通灵师", "己阵神攻或神速通灵师",
                      "己阵其他存活极限战斗力最低1位", "己阵其他存活极限战斗力最高1位",
                      "敌阵极限战斗力最高神攻或神速优先", "己阵气势最高且站位最后1位",
+                     "己阵气势最高且站位最后1位不含自身",
                      "施放者", "敌阵与施放者同格", "己阵随机2位神攻", "敌阵双攻最高",
                      "目标同横排存活单位", "攻击目标所在横排存活单位",
                      "敌阵首位", "目标与身后相邻1位", "敌阵同横排站位靠前2位",
@@ -256,7 +264,8 @@ def is_registered_selector(selector):
                         _SELF_AND_STATUS_HOLDERS, _TAG_HIGHEST_HP_SELECTOR,
                         _DEAD_FULL_VIGOUR_FRONT_SELECTOR, _OWN_RANDOM_ELEMENT_SELECTOR,
                         _SAME_COLUMN_LOWEST_SELECTOR,
-                        _ENEMY_HIGHEST_CURRENT_HP_SELECTOR, _OWN_ADJACENT_TRANSFORMED_SELECTOR)
+                        _ENEMY_HIGHEST_CURRENT_HP_SELECTOR, _OWN_ADJACENT_TRANSFORMED_SELECTOR,
+                        _HIGHEST_VIGOUR_LAST_SELECTOR)
         + _DYNAMIC_SELECTORS))
 CONDITIONS = ("actor.side", "target.side", "event.side", "actor.tag", "target.tag", "actor.is_owner",
               "actor.is_owner_or_servant", "actor.is_servant", "target.not_restrained",
@@ -2720,8 +2729,15 @@ def select(selector, filt, ctx, units, allow_dead=()):
         picked = [] if owner is None else sorted(
             (u for u in units.values() if u.team == owner.team
              and (u.slot % 3 == owner.slot % 3 or u.slot // 3 == owner.slot // 3)), key=lambda u: (u.slot, u.uid))
-    elif selector == "己阵气势最高且站位最后1位":
-        allies = [u for u in units.values() if u.team == ctx["team"] and u.alive]
+    elif _HIGHEST_VIGOUR_LAST_SELECTOR.fullmatch(selector):
+        # 「己阵气势最高且站位最后1位」：气势最高者；并列时取纵深（slot // 3）最大，再并列取 slot 最大，
+        # 再并列取 uid 最大。后缀「不含自身」把本次发放的持有者排除出候选池（法纳斯 6890/6898 通灵，
+        # 见 _HIGHEST_VIGOUR_LAST_SELECTOR 的证据注释）——不做这个排除时，并列 0 气势的 2 人队里
+        # 会取到通灵师自己（trial-30 的 20 条额外出手全部归属错）。
+        exclude_owner = _HIGHEST_VIGOUR_LAST_SELECTOR.fullmatch(selector).group(1) is not None
+        owner = ctx.get("owner")
+        allies = [u for u in units.values() if u.team == ctx["team"] and u.alive
+                  and not (exclude_owner and owner is not None and u.uid == owner.uid)]
         picked = sorted(allies, key=lambda u: (u.vigour, u.slot // 3, u.slot, u.uid), reverse=True)[:1]
     elif _OWN_FRONT_SELECTOR.fullmatch(selector):
         # 「己阵站位最前的N位（职业）精灵」（第 3 批 H6）：纵深（slot // 3）从小到大，
