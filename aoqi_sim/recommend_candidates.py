@@ -1107,6 +1107,13 @@ def _sanitize_bans(src, current, bans, base_of, by_base, bases, notes, full=None
         base = base_of(item.get("race"))
         if base is not None and item.get("kind") != "神使":
             used.add(base)
+    # 先占住**不会被禁用**的存活本体：替换是原地发生的，若只累计「已处理过的前序格位」，
+    # 1 号格的禁用位可能换成 5 号格里的同一本体 → 生成代码后必然报「本体重复上阵」
+    # （2026-12-02 真实背包下 [6874, 7580, 7573, 7648, 7666, 6984] 禁用 6874 时命中）。
+    for item in current.get("mains") or ():
+        base = base_of(item.get("race"))
+        if base is not None and base not in blocked:
+            used.add(base)
     kept = []
     for item in current.get("mains") or ():
         base = base_of(item.get("race"))

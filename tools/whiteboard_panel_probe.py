@@ -38,6 +38,7 @@ FIXED_DEFENSES 里的场次（10-05-siling、10-05-anmoyan）防御按规格固�
 """
 import argparse
 import collections
+import concurrent.futures
 import json
 import os
 import subprocess
@@ -61,6 +62,9 @@ DEFAULT_CASES = ("10-05-siling", "10-05-anmoyan", "trial-28-b", "trial-28-c", "t
 # 防御已有依据、规格固定 300 万的场次（我方打白板恒为核心 1：854001/854002、1320003）；
 # 仍要跑探测确认 300 万被选中，没被唯一选中就记「未定（规格固定）」并在报告写明。
 FIXED_DEFENSES = {"10-05-siling": 3000000, "10-05-anmoyan": 3000000}
+# 资源参数（`--offline-cache` / `--cache <目录>`）：透传给每次 `from-report` 生成，
+# 不传时每个候选都会联网取资源，10 场 × 8 候选要跑很久。
+RESOURCE_ARGS = []
 
 
 # ----------------------------------------------------------------- 纯函数
@@ -287,7 +291,38 @@ def _candidate_panels(whiteboards, candidate):
                 for uid, info in whiteboards.items())
 
 
-def probe_case(name, code, out_root, case):
+def _probe_candidate(name, code, out_root, case, old, whiteboards, candidate):
+    """一个防御候选：写输入 → 重放 → 返回该候选下每只白板的样本计数。
+
+    候选之间互不依赖（输入/重放目录都带候选值），`probe_case` 可并发跑。
+    """
+    _name, inp_path, insp_path, battle_no = case
+    panels = _candidate_panels(whiteboards, candidate)
+    unit_panels = merged_unit_panels(old, panels)
+    inp_out = os.path.join(out_root, "inputs", "%s-%d.json" % (name, candidate))
+    affix_arguments, _affix_detail = regen.affix_args(old, name, insp_path)
+    args = affix_arguments + regen.panel_args(unit_panels) + list(RESOURCE_ARGS)
+    formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
+    if formation:                                 # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
+        args += ["--code", formation]
+    new = regen._generate(code, insp_path, battle_no, inp_out, args + overrides_for(name))
+    plugin_args = regen._plugin_args(old, new)
+    merged_args, notes = regen.merge_plugin_args(overrides_for(name), plugin_args)
+    for note in notes:
+        print("%s 提示：%s" % (name, note))
+    if plugin_args:                               # 与 regen 相同：手工增减的养成插件再生成一次
+        new = regen._generate(code, insp_path, battle_no, inp_out, args + merged_args)
+    rep_out = os.path.join(out_root, "replay", name, str(candidate))
+    samples = _replay(code, inp_out, insp_path, battle_no, rep_out)
+    return unit_panels, dict((uid, count_samples(samples, uid)) for uid in whiteboards)
+
+
+def overrides_for(name):
+    """试用时手动卸下的养成插件（冥皇/末炎的诛敌不息）→ `--unit-plugin` 参数。"""
+    return regen.override_args(name)
+
+
+def probe_case(name, code, out_root, case, jobs=1):
     """探测一场；单只或多只白板都按 uid 分别统计 → 报告字典。"""
     _name, inp_path, insp_path, battle_no = case
     with open(inp_path, encoding="utf-8") as stream:
@@ -297,30 +332,28 @@ def probe_case(name, code, out_root, case):
     whiteboards = _whiteboard_case(old, battle)
     uids = list(whiteboards)
     in_dir = os.path.join(out_root, "inputs")
-    overrides = regen.override_args(name)          # 试用时手动卸下的养成插件（冥皇/末炎的诛敌不息）
+    os.makedirs(in_dir, exist_ok=True)
     unit_panels = []
-    for candidate in DEFENSE_CANDIDATES:
-        panels = _candidate_panels(whiteboards, candidate)
-        unit_panels = merged_unit_panels(old, panels)
-        inp_out = os.path.join(in_dir, "%s-%d.json" % (name, candidate))
-        args = ["--affix", regen._affix(old)] + regen.panel_args(unit_panels)
-        formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
-        if formation:                             # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
-            args += ["--code", formation]
-        new = regen._generate(code, insp_path, battle_no, inp_out, args + overrides)
-        plugin_args = regen._plugin_args(old, new)
-        merged_args, notes = regen.merge_plugin_args(overrides, plugin_args)
-        for note in notes:
-            print("%s 提示：%s" % (name, note))
-        if plugin_args:                           # 与 regen 相同：手工增减的养成插件再生成一次
-            new = regen._generate(code, insp_path, battle_no, inp_out, args + merged_args)
-        rep_out = os.path.join(out_root, "replay", name, str(candidate))
-        samples = _replay(code, inp_out, insp_path, battle_no, rep_out)
+    results = {}
+    jobs = max(1, int(jobs or 1))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = dict((pool.submit(_probe_candidate, name, code, out_root, case, old, whiteboards,
+                                    candidate), candidate)
+                       for candidate in DEFENSE_CANDIDATES)
+        for future in concurrent.futures.as_completed(futures):
+            candidate = futures[future]
+            unit_panels, counts = future.result()
+            results[candidate] = (unit_panels, counts)
+    unit_panels = results[DEFENSE_CANDIDATES[-1]][0]  # 报告里的面板取最后一个候选（与旧口径一致）
+    for candidate in DEFENSE_CANDIDATES:          # 报告按候选值排序，不受并发完成顺序影响
+        counts_by_uid = results[candidate][1]
         for uid in uids:
-            counts = count_samples(samples, uid)
+            counts = counts_by_uid[uid]
             whiteboards[uid]["candidates"].append({
                 "defense": candidate, "exact": counts["exact"], "fit": counts["fit"],
-                "checked": counts["checked"], "input": inp_out, "replay": rep_out})
+                "checked": counts["checked"],
+                "input": os.path.join(in_dir, "%s-%d.json" % (name, candidate)),
+                "replay": os.path.join(out_root, "replay", name, str(candidate))})
             print("%s %s 候选防御 %d：逐点 %d / 含区间 %d / 可比较 %d"
                   % (name, uid, candidate, counts["exact"], counts["fit"], counts["checked"]))
     for uid in uids:
@@ -471,14 +504,26 @@ def _write_text(path, text):
 
 def main(argv=None):
     """命令行入口；返回退出码（0 成功、1 失败）。"""
+    global RESOURCE_ARGS
     parser = argparse.ArgumentParser(description="白板面板探测：逐场试出白板的超攻/超防/生命")
     parser.add_argument("code", help="代码目录（工作树，含 battle_sim_main.py）")
     parser.add_argument("out", help="输出目录")
     parser.add_argument("--cases", default=None, help="逗号分隔的场次名，缺省为规格列出的 17 场")
+    parser.add_argument("--offline-cache", action="store_true",
+                        help="只用本地缓存读官方资源，不联网（透传给每次 from-report）")
+    parser.add_argument("--cache", default=None, help="官方资源缓存目录（配合 --offline-cache）")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="同一场里并发生成/重放的候选数（默认 1；并发时请同时加 --offline-cache，"
+                             "避免多个进程同时下载资源缓存）")
     args = parser.parse_args(argv)
 
     code = os.path.abspath(args.code)
     out_root = os.path.abspath(args.out)
+    RESOURCE_ARGS = []
+    if args.offline_cache:
+        RESOURCE_ARGS.append("--offline-cache")
+    if args.cache:
+        RESOURCE_ARGS += ["--cache", os.path.abspath(args.cache)]
     names = [x.strip() for x in args.cases.split(",") if x.strip()] if args.cases else list(DEFAULT_CASES)
     by_name = dict((case[0], case) for case in CASES)
     unknown = [name for name in names if name not in by_name]
@@ -491,7 +536,7 @@ def main(argv=None):
     failures = []
     for name in names:
         try:
-            cases.append(probe_case(name, code, out_root, by_name[name]))
+            cases.append(probe_case(name, code, out_root, by_name[name], jobs=args.jobs))
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
             failures.append({"name": name, "error": str(exc)})
             print("失败 %s：%s" % (name, exc))

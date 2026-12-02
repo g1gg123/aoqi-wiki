@@ -9,6 +9,12 @@
 本脚本按旧输入 scene.formation_affix 还原 --affix、sources.unit_panels 还原 --unit-panel、sources.formation_code.code 还原 --code；旧输入里养成插件（星神:/元魂:/星轮:）与
 重新装配结果的差异视为当时用 --unit-plugin 手工增减，补成同样的参数后再生成一次。
 
+**阵型加成（2026-12-02，Wave3 Stage 4.2）**：`--affix` 不再只看旧输入的 `scene.formation_affix`。
+试用记录（检查结果同目录的 `manifest.json`，或 `docs/research/trial-batches/*.json` 的批次单）里
+的 `left_code`/`right_code` 是**当时真正导入游戏的阵型代码**，顶层 `a` 就是阵型加成档位；
+l3* 27 场旧输入写成 `null`/`0`（重建管线没带 `--affix`），而记录里两侧是 1（l3w1n-7056 左 0 右 1）。
+优先用记录还原左右两侧（旧输入某一侧是非 0 整数＝显式配置时尊重旧输入），没有记录时行为不变。
+
 **「手工增减」的判据（2026-11-09 第十八轮 H10 起，顺序写死）**：
 1. 旧输入 `sources.unit_plugins` 自己记下的 `{uid, op, plugin}` 最优先——记了 remove 就照旧删、
    记了 add 就照旧加（10-05-anmoyan 末炎、10-05-siling 死令的 `星神:诛敌不息` 就在这一条上）；
@@ -34,6 +40,7 @@ tools/whiteboard_panel_probe.py 复用 override_args / merge_plugin_args，走�
 `--no-refill-template-stargods`：回退到 2026-11-09 之前的口径（重识别单位缺的养成插件仍按
 「试用时手工删过」补成删除参数）——补回前后的 A/B 就靠它，不用改代码。
 """
+import glob
 import json
 import os
 import re
@@ -43,9 +50,16 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from trial_regress_cases import CASES, TRIAL_PLUGIN_OVERRIDES, WHITEBOARD_PANELS  # noqa: E402
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:                     # 供 `from aoqi_client...` 解阵型代码（脚本以 tools/ 为 sys.path[0]）
+    sys.path.insert(0, ROOT)
+from aoqi_client.formation_code import decode  # noqa: E402
+
 PROGRESSION_PREFIXES = ("星神:", "元魂:", "星轮:")
 WHITEBOARD_UID = "1:10001"                    # 战报里的白板精英（阵营 1、fighter_id 10001）
 _PLUGIN_ARG = re.compile(r"^(\d+:\d+)=(-)?(.+)$")
+TRIAL_BATCH_DIR = os.path.join(ROOT, "docs", "research", "trial-batches")
+_TRIAL_BATCH_CACHE = None
 
 
 def load_cases(path):
@@ -268,6 +282,146 @@ def _affix(old):
     return str(affix or 0)
 
 
+def _explicit_affix(value):
+    """旧输入里的**显式**阵型加成：0–9 的非 0 整数（bool 与 None 都不算）。"""
+    return type(value) is int and 0 < value <= 9
+
+
+def _code_affix(code):
+    """阵型代码顶层 `a`（阵型加成档位 0–9）→ int；没有代码/解不开/非法时 None（不猜）。"""
+    if not code:
+        return None
+    try:
+        value = decode(str(code)).get("a")
+    except Exception:                                  # 坏代码由后续生成步骤报，这里只按「没有」处理
+        return None
+    return value if type(value) is int and 0 <= value <= 9 else None
+
+
+def _affix_pair(left_code, right_code):
+    """左/右阵型代码 → {"0": 左加成, "1": 右加成}（各自可能为 None）。"""
+    return {"0": _code_affix(left_code), "1": _code_affix(right_code)}
+
+
+def _manifest_affixes(name, inspection):
+    """检查结果同目录的 `manifest.json`（trial_auto 逐场记录）→ ({"0","1"}, 文件) 或 None。
+
+    manifest 的 `experiments[].runs[].name` 就是场次名（如 `l3tg-a1-1`），`left_code`/`right_code`
+    是那一场真正导入游戏的阵型；同一实验名下的多条 run 共用同一对代码。
+    """
+    if not inspection:
+        return None
+    path = os.path.join(os.path.dirname(os.path.abspath(inspection)), "manifest.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return None
+    for experiment in data.get("experiments") or ():
+        if not isinstance(experiment, dict):
+            continue
+        names = [experiment.get("name")]
+        names += [run.get("name") for run in experiment.get("runs") or () if isinstance(run, dict)]
+        if name not in names:
+            continue
+        pair = _affix_pair(experiment.get("left_code"), experiment.get("right_code"))
+        if pair["0"] is None and pair["1"] is None:
+            continue
+        return pair, path
+    return None
+
+
+def _trial_batch_index():
+    """`docs/research/trial-batches/*.json` 的实验清单 → [(实验名, 文件, 实验字典)]（只读一次）。"""
+    global _TRIAL_BATCH_CACHE
+    if _TRIAL_BATCH_CACHE is not None:
+        return _TRIAL_BATCH_CACHE
+    entries = []
+    for path in sorted(glob.glob(os.path.join(TRIAL_BATCH_DIR, "*.json"))):
+        try:
+            with open(path, encoding="utf-8") as stream:
+                data = json.load(stream)
+        except (OSError, ValueError):
+            continue
+        for experiment in data.get("experiments") or ():
+            if isinstance(experiment, dict) and experiment.get("name"):
+                entries.append((str(experiment["name"]), path, experiment))
+    _TRIAL_BATCH_CACHE = entries
+    return entries
+
+
+def _trial_batch_affixes(name):
+    """批次单里「实验名是场次名前缀」的那一条 → ({"0","1"}, 文件) 或 None（最长前缀优先）。
+
+    批次单记的是实验级代码（`l3w1n-7056`、`l3ss4-w4on`），场次名在其后加 `-1/-2`；
+    后缀必须是空、`-` 或数字，避免 `l3ss4-w4on-probe` 之类误配。
+    """
+    best = None
+    for experiment_name, path, experiment in _trial_batch_index():
+        if not name.startswith(experiment_name):
+            continue
+        rest = name[len(experiment_name):]
+        if rest and rest[0] not in "-0123456789":
+            continue
+        if best is None or len(experiment_name) > len(best[0]):
+            best = (experiment_name, path, experiment)
+    if best is None:
+        return None
+    pair = _affix_pair(best[2].get("left_code"), best[2].get("right_code"))
+    if pair["0"] is None and pair["1"] is None:
+        return None
+    return pair, best[1]
+
+
+def trial_affixes(name, inspection=None):
+    """该场试用**真正使用**的阵型加成 → ({"0","1"}, 证据) 或 None；没有记录时不猜。
+
+    证据顺序：① 检查结果同目录的 manifest（逐场记录，最精确）；② 批次单（实验名前缀）。
+    """
+    found = _manifest_affixes(name, inspection)
+    if found is not None:
+        return found[0], {"kind": "manifest", "file": found[1]}
+    found = _trial_batch_affixes(name)
+    if found is not None:
+        return found[0], {"kind": "batch", "file": found[1]}
+    return None
+
+
+def affix_args(old, name=None, inspection=None):
+    """本次生成要带的阵型加成参数 → (`--affix` / `--right-affix` 参数列表, 明细)。
+
+    旧输入某一侧是**非 0 整数**（显式配置）时尊重旧输入；否则用试用记录里的阵型代码还原。
+    右阵加成只有在拿到记录时才写（旧行为不传 `--right-affix`，保持 68 场历史口径不变）。
+    明细写进 `regen-report.json`，便于逐场审计（左右各自来源）。
+    """
+    scene = (old.get("scene") or {}).get("formation_affix")
+    scene = scene if isinstance(scene, dict) else {}
+    old_left, old_right = scene.get("0"), scene.get("1")
+    found = trial_affixes(name, inspection) if name else None
+    pair, evidence = (found if found is not None else ({}, None))
+    left_source = right_source = "旧输入"
+    left = old_left if _explicit_affix(old_left) else None
+    right = old_right if _explicit_affix(old_right) else None
+    if pair.get("0") is not None and left is None:
+        left, left_source = pair["0"], "试用记录"
+    if pair.get("1") is not None and right is None:
+        right, right_source = pair["1"], "试用记录"
+    if left is None:
+        left, left_source = 0, "默认"
+    if right is None:
+        right, right_source = 0, "默认"
+    args = ["--affix", str(left)]
+    if right:
+        args += ["--right-affix", str(right)]
+    detail = {"left": left, "left_source": left_source,
+              "right": right, "right_source": right_source,
+              "evidence": (evidence or {}).get("kind"),
+              "evidence_file": (evidence or {}).get("file")}
+    return args, detail
+
+
 def _keep_active_psychic(old, new):
     """没有阵型代码时，沿用旧输入里手工指定的生效通灵技（多位通灵师的试用场次靠它）；有改动返回真。"""
     kept = ((old.get("scene") or {}).get("active_psychic") or {})
@@ -317,7 +471,8 @@ def main():
         old = json.load(open(inp, encoding="utf-8"))
         out = os.path.join(out_root, name + ".json")
         overrides = override_args(name)
-        base_args = (["--affix", _affix(old)] + _panel_args(old, WHITEBOARD_PANELS.get(name))
+        affix_arguments, affix_detail = affix_args(old, name, insp)
+        base_args = (affix_arguments + _panel_args(old, WHITEBOARD_PANELS.get(name))
                      + resource_args)
         formation = ((old.get("sources") or {}).get("formation_code") or {}).get("code")
         if formation:                             # 阵型代码提供赋能目标、英雄技、生效通灵技（战报不记录）
@@ -356,9 +511,13 @@ def main():
                         "merged_plugin_args": merged, "override_notes": notes, "plugin_diff": diff,
                         # 第十八轮 H10：这些单位是「重识别 / 模板换代」，养成插件差异不猜手工增减
                         "reidentified": reidentified_units(old, new),
+                        # Wave3 Stage 4.2：左右阵型加成与来源（旧输入 / 试用记录 / 默认）
+                        "affix": affix_detail,
                         "refill_template_stargods": refill}
         print(name, "覆盖表", len(overrides) // 2, "处；手工养成插件", len(plugin_args) // 2,
-              "处；插件差异单位", len(diff))
+              "处；插件差异单位", len(diff), "；阵型加成", affix_detail["left"], "/",
+              affix_detail["right"], "(", affix_detail["left_source"], "/",
+              affix_detail["right_source"], ")")
     json.dump(report, open(os.path.join(out_root, "regen-report.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
 

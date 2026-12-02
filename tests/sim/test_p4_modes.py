@@ -28,6 +28,29 @@ pytestmark = pytest.mark.skipif(
 HEX_RACES = [7532, 6874, 7580, 7573, 7648, 7666]
 
 
+def _assemblable_bases(ctx, preferred=HEX_RACES):
+    """背包里「阵型代码能按本体配对到实例」的本体 raceId，按战斗力降序。
+
+    2026-11-30 起背包里有离线图鉴快照还不认识的新皮肤（7532 的皮肤 7721 在 11-27 的资源里
+    没有记录），`formation_code.pets_by_base` 只按图鉴 `groupRaceId` 归本体，这类精灵会被判
+    「未拥有」——这是**资源快照晚于背包数据**的数据换代，不是功能回归。用例因此不再写死
+    7532 这类编号：优先保留原用例的 HEX_RACES（仍然可解析的部分），不足时按战斗力从背包本体补齐。
+    """
+    from aoqi_client.formation_code import race_info
+
+    info = race_info(ctx["src"]["dictionary"])
+    power = {}
+    for pet in ctx["roster"].get("pets") or ():
+        race = pet["race_id"]
+        base = info[race]["base"] if race in info else race
+        if base not in info or base == 166645:          # 图鉴不认识 / 白板精英不能当主精灵
+            continue
+        power[base] = max(power.get(base, 0), pet.get("power") or 0)
+    order = [race for race in preferred if race in power]
+    order += sorted((race for race in power if race not in order), key=lambda race: -power[race])
+    return order
+
+
 @pytest.fixture(scope="module")
 def ctx():
     return ev.load_context(cache_dir=CACHE, program_dir=ROOT, roster_path=ROSTER, offline=True)
@@ -97,7 +120,8 @@ def test_legend_rejects_six_mains(ctx, legend_opponent):
 
 
 def test_pvp_input_legend_hard_rejects_six_mains(ctx, legend_opponent):
-    code = _code(HEX_RACES)
+    # 六只本体都必须能在背包里配到实例（资源快照晚于背包时的皮肤见 _assemblable_bases）
+    code = _code(_assemblable_bases(ctx)[:6])
     with pytest.raises(lineup.LineupError) as excinfo:
         lineup.pvp_input(ctx["src"], code, ctx["roster"], legend_opponent["opponent"],
                          "传奇竞技场", ctx["presets"], ctx["plugins"], None,
@@ -137,6 +161,28 @@ def test_decoded_bans_species_skin_and_hero_psychic(ctx):
     errors = lineup._validate_decoded_formation(ctx["src"], psychic_code, ctx["roster"], None,
                                                 bans={"banned_psychics": [807648]})
     assert any("banned_psychics" in text for text in errors), errors
+
+
+def test_sanitize_bans_never_substitutes_base_already_in_lineup():
+    """禁用位原地替换时不能选中**后排还在阵里**的同一本体（否则代码必然重复上阵）。
+
+    2026-12-02 真实背包命中过：`used` 只累计前序格位时，1 号格的禁用位换成了 5 号格的本体。
+    """
+    from aoqi_sim.recommend_candidates import _sanitize_bans
+
+    _mode, _rule, bans = lineup._resolve_mode(None, {"banned_species": [100]})
+    full = {100: {"name": "禁用本体", "attributes": "1", "job": "1"},
+            200: {"name": "可用替换", "attributes": "2", "job": "2"},
+            300: {"name": "后排本体", "attributes": "3", "job": "3"}}
+    by_base = {100: [{"power": 10}], 200: [{"power": 20}], 300: [{"power": 30}]}
+    current = {"mains": [{"slot": 0, "race": 100}, {"slot": 4, "race": 300}],
+               "links": [], "hero": None, "psychic": None, "transforms": []}
+    notes = []
+    _sanitize_bans(object(), current, bans, lambda race: race, by_base, full, notes,
+                   full=full, power_of=lambda race: {100: 10, 200: 20, 300: 30}[race])
+    races = [item["race"] for item in current["mains"]]
+    assert races == [200, 300], notes
+    assert any("禁用名单" in note for note in notes), notes
 
 
 # ---------------------------------------------------------------- 候选生成
@@ -193,8 +239,13 @@ def test_validate_lineup_require_full_rejects_underfull_legend(ctx):
 
 
 def test_validate_lineup_trims_and_substitutes_banned(ctx):
-    owned = _owned_races(ctx["roster"])
-    races = [race for race in HEX_RACES if race in owned][:6]
+    """6 主先按传奇上限裁到 5，再把禁用本体安全替换掉（两条理由都要在 notes 里）。
+
+    禁用对象取**战斗力最高**的那只本体：裁剪按战斗力保留前 5 ⇒ 被禁的那只一定留在阵里，
+    `_sanitize_bans` 必须真的替换（否则就可能出现「裁剪刚好把被禁的那只删掉了、只留一条
+    裁剪原因的假通过」——2026-11-30 的 7532 就是这种数据换代造成的假通过）。
+    """
+    races = _assemblable_bases(ctx)[:6]
     plan = {"mains": [{"slot": index, "race": race} for index, race in enumerate(races)],
             "links": [], "hero": None, "psychic": None, "transforms": []}
     code, decoded, notes, errors, repaired = cand_mod.validate_lineup(
@@ -216,27 +267,28 @@ def test_scene_limits_mode_override():
 # ---------------------------------------------------------------- 搜索
 
 def test_search_context_excludes_banned(ctx, legend_opponent):
+    banned = _assemblable_bases(ctx)[0]          # 背包里真实可上阵的本体（见 _assemblable_bases）
     cache = ev.DefenderCache(ctx, legend_opponent["opponent"], "传奇竞技场",
                              mode="arena_legend")
     with ev.memoized_registry():
         context = search_mod.SearchContext(ctx["src"], ctx["roster"],
                                            scene_name="传奇竞技场", cache=cache,
                                            mode="arena_legend",
-                                           bans={"banned_species": [7532],
+                                           bans={"banned_species": [banned],
                                                  "banned_heroes": [307605],
                                                  "banned_psychics": [807648]})
     pool = search_mod.build_counter_pool(ctx["src"], ctx["roster"],
-                                         bans={"banned_species": [7532]})
+                                         bans={"banned_species": [banned]})
     races = [unit["race"] for tag in search_mod.COUNTER_TAGS
              for unit in pool["units"].get(tag) or ()]
-    assert 7532 not in races
-    plan = {"mains": [{"slot": 0, "race": 7532}, {"slot": 1, "race": 7648}],
+    assert banned not in races
+    plan = {"mains": [{"slot": 0, "race": banned}, {"slot": 1, "race": 7648}],
             "links": [], "hero": None, "psychic": None, "transforms": []}
     # 变异输入里带被禁精灵时，候选预筛会做安全替换（禁止只是「不能产出它」，不是「拒绝整条方案」）
     candidate = context.candidate_of(plan, "position_swap")
     assert candidate is not None
     races = [item["race"] for item in candidate["lineup"]["mains"]]
-    assert 7532 not in races and len(races) <= 5
+    assert banned not in races and len(races) <= 5
     variants = context._hero_variants({"mains": [{"slot": 0, "race": 7605}], "links": [],
                                        "hero": None, "psychic": None, "transforms": []})
     assert all(item.get("hero") != 307605 for item, _note in variants)
@@ -257,7 +309,7 @@ def test_build_input_legend_rejects_six_mains(ctx, legend_opponent):
     cache = ev.DefenderCache(ctx, legend_opponent["opponent"], "传奇竞技场",
                              mode="arena_legend")
     with pytest.raises(lineup.LineupError):
-        ev.build_input(cache, _code(HEX_RACES), mode="arena_legend")
+        ev.build_input(cache, _code(_assemblable_bases(ctx)[:6]), mode="arena_legend")
 
 
 def test_defense_buff_only_in_ranked(ctx, classic_opponent):

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Phase 4：通用攻阵批量扫榜（recommend_sweep）与 CLI 参数单测。
 
-覆盖：守阵库筛选、三种加权公式、Wilson/覆盖率/最克最怕汇总、进度回调、取消、
-真实 184 守阵库的小规模冒烟（2 条守阵 × 1 套攻阵 × 1 种子）。
+覆盖：守阵库筛选（分区不变量 + 下限守卫）、三种加权公式、Wilson/覆盖率/最克最怕汇总、
+进度回调、取消、真实守阵库的小规模冒烟（2 条守阵 × 1 套攻阵 × 1 种子）。
 """
 import math
 import os
@@ -45,12 +45,30 @@ def _runs(wins, losses):
 # ---------------------------------------------------------------- 守阵库
 
 @pytest.mark.skipif(not os.path.isdir(CAPTURE), reason="缺少 capture/")
-@pytest.mark.parametrize("mode,expected", [("all", 184), ("arena_classic", 42),
-                                           ("arena_legend", 42), ("ranked", 100)])
-def test_load_opponents_mode_counts(mode, expected):
-    loaded = sw.load_opponents(CAPTURE, mode=mode)
-    assert loaded["total"] == expected
+def test_load_opponents_mode_counts_partition_and_floor():
+    """守阵库按模式分区：`all` 恒等于三个子模式之和，且不低于真实抓包的下限。
+
+    原用例写死 184/42/42/100（2026-11-27 抓包快照）。2026-11-30 重新抓包后是 183/41/42/99：
+    排行榜条目会随抓包换代增减（排位赛传说榜 100 → 99 是真实数据变化，不是解析回归），
+    因此这里不再锁死条数，改锁**不变量**：
+    1. 分区恒等式 `all == classic + legend + ranked`（解析器丢/重算守阵会先破坏它）；
+    2. 每个模式都要有条目且 `stats.by_mode` 与按模式的条数一致；
+    3. 下限守卫：真实抓包里三个模式都远多于这些条数，跌破说明解析链路坏了；
+    4. 每条守阵的 `cf.ps` 必须是 9 项（装配前提）。
+    """
+    counts = {mode: sw.load_opponents(CAPTURE, mode=mode) for mode in
+              ("all", "arena_classic", "arena_legend", "ranked")}
+    total = {mode: loaded["total"] for mode, loaded in counts.items()}
+    assert total["all"] == total["arena_classic"] + total["arena_legend"] + total["ranked"]
+    assert total["arena_classic"] >= 36 and total["arena_legend"] >= 36 and total["ranked"] >= 90
+    loaded = counts["all"]
     assert loaded["stats"]["by_mode"]
+    assert sum(loaded["stats"]["by_mode"].values()) == loaded["total"]
+    for mode, item in ((mode, item) for mode, loaded in counts.items() for item in loaded["opponents"]):
+        slots = str((item.get("cf") or {}).get("ps") or "").split("#")
+        assert len(slots) == 9, (mode, item.get("opponent_id"), slots)
+    assert len({item["opponent_id"] for item in counts["arena_legend"]["opponents"]}) == \
+        total["arena_legend"]
 
 
 @pytest.mark.skipif(not os.path.isdir(CAPTURE), reason="缺少 capture/")
@@ -518,5 +536,3 @@ def test_sweep_seeds_three_aggregates_per_opponent(ctx):
     summary = result["coverage_summary"]
     assert summary["opponents"] == row["opponents_evaluated"]
     assert 0.0 <= summary["best_single_rate50"] <= 1.0
-
-

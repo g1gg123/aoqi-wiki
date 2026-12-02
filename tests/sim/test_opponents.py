@@ -22,6 +22,37 @@ def enemy_raw(attr="23"):
     return raw
 
 
+def test_panel_from_raw_treats_missing_shenjue_as_no_sacred():
+    """`shenjue` 为 null 的精灵按「没有源兽神觉」算面板，不再抛「养成编码不完整」。
+
+    2026-11-30 真实排位守阵（`capture/roster-20261130-123542.pcapng`，uid 162571123）里
+    4 只 1 级精灵的 `shenjue` 全是 null；与 `aoqi_client.progression.decode_shenjue` 的
+    「空串 / 编号 0 / 0#0#0|0:0 = 没有源兽」同口径。
+    """
+    src = src_stub()
+    base = enemy_raw()
+    panel, warnings = panel_from_raw(src, dict(base, shenjue=None))
+    zero, _ = panel_from_raw(src, dict(base, shenjue="0#0#0|0:0"))
+    sacred, _ = panel_from_raw(src, dict(base, shenjue=RAW["shenjue"]))
+    assert warnings == []
+    assert panel == zero                       # null 与「编号 0」等价
+    assert panel["生命"] < sacred["生命"]      # 没有源兽神觉 ⇒ 少一份定值加成
+
+
+def test_lineup_from_opponent_tolerates_level1_unit_without_shenjue():
+    """真实守阵里「1 级精灵 + shenjue=null」不能把整份阵容判死（实例 1457 的现场形状）。"""
+    from aoqi_sim.lineup import lineup_from_opponent
+
+    record = dict(enemy_raw(), id=1457, lv=1, zdl=1082, shenjue=None)
+    opponent = {"uid": 162571123, "name": "合成守阵",
+                "cf": {"ps": "-1#1457#-1#5#-1#-1#-1#-1#-1", "addpi": 0, "hs": 0},
+                "records": {1457: record, 5: enemy_raw()}}
+    _formation, units, _progressions, _extra, warnings = lineup_from_opponent(src_stub(), opponent)
+    assert sorted(unit["fighter_id"] for unit in units) == [5, 1457]
+    assert all(unit["panel"] and unit["panel"]["生命"] > 0 for unit in units)
+    assert not any("养成编码不完整" in text for text in warnings)
+
+
 def report_with_enemies(*fighters):
     result = battle()
     result["fighters"] = [result["fighters"][0]] + list(fighters)

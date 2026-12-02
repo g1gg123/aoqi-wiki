@@ -5,6 +5,7 @@
 不读官方资源、不碰真实语料**。真实 regen 与四套试用基线见
 `docs/research/2026-11-09-第十八轮-工具离线项-实现说明.md`。
 """
+import json
 import os
 import sys
 
@@ -209,3 +210,61 @@ def test_parse_plugin_arg_and_errors():
 def test_affix_reads_my_side_only():
     assert regen._affix({"scene": {"formation_affix": {"0": 8, "1": 3}}}) == "8"
     assert regen._affix({}) == "0"
+
+
+# ---------------------------------------------------------------------------
+# 阵型加成还原（Wave3 Stage 4.2）：旧输入丢档时用试用记录里的阵型代码补
+# ---------------------------------------------------------------------------
+
+def _code(affix):
+    from aoqi_client.formation_code import encode
+
+    return encode({"v": 0, "ps": [{"p": 4, "r": 7395}],
+                   "sc": {"h": {"i": 0}, "p": {"i": 0}}, "a": affix, "i": 17})
+
+
+def test_affix_args_uses_manifest_codes_when_old_input_lost_affix(tmp_path):
+    """l3tg-a1-1/2 的现场形状：旧输入 `{"0": null, "1": 0}`，manifest 两侧都是 1 档。"""
+    inspection = tmp_path / "l3-next-b1-rest2" / "l3tg-a1-1.json"
+    inspection.parent.mkdir()
+    inspection.write_text("{}", encoding="utf-8")
+    (inspection.parent / "manifest.json").write_text(json.dumps({"experiments": [
+        {"name": "l3tg-a1", "left_code": _code(1), "right_code": _code(1),
+         "runs": [{"name": "l3tg-a1-1"}, {"name": "l3tg-a1-2"}]}]}, ensure_ascii=False),
+        encoding="utf-8")
+    old = {"scene": {"formation_affix": {"0": None, "1": 0}}}
+    args, detail = regen.affix_args(old, "l3tg-a1-2", str(inspection))
+    assert args == ["--affix", "1", "--right-affix", "1"]
+    assert detail["left"] == 1 and detail["right"] == 1
+    assert detail["left_source"] == detail["right_source"] == "试用记录"
+    assert detail["evidence"] == "manifest"
+
+
+def test_affix_args_uses_batch_sheet_for_left_zero_right_one(tmp_path, monkeypatch):
+    """l3w1n-7056 的形状：批次单里左 0 右 1（没有 manifest 时按实验名前缀取）。"""
+    monkeypatch.setattr(regen, "TRIAL_BATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(regen, "_TRIAL_BATCH_CACHE", None)
+    (tmp_path / "2026-10-31-l3-next-w1-7056.json").write_text(json.dumps({"experiments": [
+        {"name": "l3w1n-7056", "left_code": _code(0), "right_code": _code(1)}]}),
+        encoding="utf-8")
+    args, detail = regen.affix_args(
+        {"scene": {"formation_affix": {"0": None, "1": 0}}}, "l3w1n-7056-1", None)
+    assert args == ["--affix", "0", "--right-affix", "1"]
+    assert detail["right_source"] == "试用记录" and detail["evidence"] == "batch"
+
+
+def test_affix_args_keeps_explicit_nonzero_old_affix(tmp_path):
+    """旧输入自己写死的非 0 档位（显式配置）不被记录覆盖。"""
+    args, detail = regen.affix_args(
+        {"scene": {"formation_affix": {"0": 8, "1": 0}}}, "没有记录的场次", None)
+    assert args == ["--affix", "8"]
+    assert detail["left_source"] == "旧输入"
+
+
+def test_affix_args_without_evidence_keeps_zero_and_no_right_affix():
+    """68 场历史口径：没有记录、旧输入是 0 ⇒ 只传 `--affix 0`（不写右阵加成）。"""
+    args, detail = regen.affix_args(
+        {"scene": {"formation_affix": {"0": 0, "1": 0}}}, "f21-e13", None)
+    assert args == ["--affix", "0"]
+    assert detail == {"left": 0, "left_source": "默认", "right": 0,
+                      "right_source": "默认", "evidence": None, "evidence_file": None}

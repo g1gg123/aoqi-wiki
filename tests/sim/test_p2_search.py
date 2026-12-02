@@ -440,23 +440,49 @@ def test_skill_switch_kunwu_and_miya_index_variants(ctx, sample):
 # ---------------------------------------------------------------- 4. 精英交叉
 
 def test_crossover_combines_two_parents_and_stays_legal(ctx, sample):
-    """精英交叉：双父代融合（排布/技能/灵活位），结果合法、互不重复、与父代不同。"""
+    """精英交叉：双父代融合（排布/技能/灵活位），结果合法、互不重复、至少一条是真融合。
+
+    交叉的三个变体里，「A 骨架 × B 技能」在 A 完全没有技能选择、或 B 的幻元技目标格在 A 上
+    不适用时，规范代码会退化成 A 本身——这是算子的预期行为（搜索侧按代码去重，不会多算一个
+    候选），不是非法产物。2026-11-30 抓包换代后排位榜第 1 名就是这种「5 主、无技能选择」的
+    守阵，所以用例改为：优先挑「三个变体全部是新组合」的一对父代；一对都没有时要求至少一条
+    新组合，绝不接受「全部等于父代」。
+    """
     context = sample["context"]
-    first = _plan(sample["candidates"][0])
-    second = _plan(sample["candidates"][1])
-    proposals = context.crossover_plans(first, second, 3)
-    assert proposals, "精英交叉没有产出任何方案"
+    plans = [_plan(candidate) for candidate in sample["candidates"]]
+    chosen = fallback = None
+    for index in range(len(plans)):
+        for other in range(index + 1, len(plans)):
+            proposals = context.crossover_plans(plans[index], plans[other], 3)
+            if not proposals:
+                continue
+            parents = {_validate(ctx, plans[index])[0], _validate(ctx, plans[other])[0]}
+            children = []
+            for moved, note in proposals:
+                code, errors = _validate(ctx, moved)
+                children.append((code, errors, note))
+            novel = [item for item in children if item[0] is not None and item[0] not in parents]
+            if fallback is None and novel:
+                fallback = (parents, children)
+            if len(novel) == len(children) == 3:
+                chosen = (parents, children)
+                break
+        if chosen is not None:
+            break
+    selected = chosen if chosen is not None else fallback
+    assert selected, "所有候选对的精英交叉都没有产出任何新方案"
+    parents, children = selected
     seen = set()
-    for moved, note in proposals:
-        code, errors = _validate(ctx, moved)
+    novel = 0
+    for code, errors, note in children:
         assert code is not None, errors
         assert code not in seen
         seen.add(code)
         assert "×" in note or "A " in note
-        # 与两个父代都不同（否则不算交叉）
-        first_code, _e1 = _validate(ctx, first)
-        second_code, _e2 = _validate(ctx, second)
-        assert code not in (first_code, second_code)
+        novel += int(code not in parents)
+    assert novel >= 1, "至少要有 1 条与双父代都不同的后代（否则不算交叉）"
+    if chosen is not None:
+        assert novel == len(children), "挑中的父代对里每个变体都应是新组合"
 
 
 # ---------------------------------------------------------------- 5. 合法性预筛与去重

@@ -654,17 +654,31 @@ def apply_swaps(raw, swaps):
 
 
 def panel_from_raw(src, raw):
-    """背包原始记录（含 sgs/badge/astrolabe/shenjue/ip/lv/r）→ 面板。用于替换星神后的重算。"""
+    """背包/对手原始记录（含 sgs/badge/astrolabe/shenjue/ip/lv/r）→ 面板。用于替换星神后的重算。
+
+    源兽神觉按官方口径「缺省即没有」：真实守阵消息里低等级精灵的 `shenjue` 就是 `null`
+    （2026-11-30 抓包 `roster-20261130-123542.pcapng` 里 uid 162571123 的 4 只 1 级精灵全部为 null），
+    与 `aoqi_client.progression.decode_shenjue` 的「空串 / 编号 0 / 0#0#0|0:0 = 没有源兽」一致，
+    此时不计源兽神觉加成；只有**非空且编号非 0**的编码解析失败才按「养成编码不完整」报错。
+    """
     props, warnings = progression_props(raw.get("sgs"), raw.get("badge"), raw.get("astrolabe"), src["cfg"])
     try:
-        head, levels = raw["shenjue"].split("|")
-        star_level, stage_level = [int(x) for x in levels.split(":")]
+        sacred = raw.get("shenjue")
+        if sacred in (None, ""):
+            equip = {}
+        else:
+            head, levels = str(sacred).split("|")
+            if head.split("#")[0] in ("0", ""):
+                equip = {}                       # 编号 0 = 没有源兽（与 decode_shenjue 同口径）
+            else:
+                star_level, stage_level = [int(x) for x in levels.split(":")]
+                equip = sacred_props(head, star_level, stage_level, src["star_plans"],
+                                     src["stage_plans"], src["equip_names"])
         gifts = dict(zip(src["gift_names"], [float(x) for x in str(raw["ip"]).split("#")]))
         base = src["base"][int(raw["r"])]
         level = int(raw["lv"])
-    except (KeyError, ValueError, AttributeError):
+    except (KeyError, ValueError, AttributeError, TypeError):
         raise PanelError("实例 %s 的养成编码不完整" % raw.get("id"))
-    equip = sacred_props(head, star_level, stage_level, src["star_plans"], src["stage_plans"], src["equip_names"])
     return compute_panel(level, base["growth"], base["stats"], gifts, equip, props), warnings
 
 
