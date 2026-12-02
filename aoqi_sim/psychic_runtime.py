@@ -139,17 +139,28 @@ def register(api, psychic):
                     gain = 0
                 if gain:
                     api.change_resource(api.team, "通灵之魂", gain, source)
-        if _is_immediate_turn(api):
-            # 2026-11-25 修复（P3-2）：通灵技的「然后立刻出手1次」是**额外的一次出手**，
-            # 不是「己阵完整回合」。引擎把这类立即回合也走 end_turn → 触发「完整回合结束」，
-            # 于是「己阵完整回合结束后，根据全阵精灵在完整回合内的合计出手次数获得通灵之魂」
-            # 会在通灵自己排出的那一击结束后再结算一次：魂够了 → 再通灵 → 又排立即回合 → 无限自喂养。
-            # 合成探针（tmp/audit_extra/repro_loop.py）修前 2631 出手 / 526 次通灵 / 打满 20000 事件上限。
-            # 官方原文的其余收集规则在立即回合结束时一律不收魂。
-            return
+        # 2026-12-02 Wave8 真机实证（三场黛安娜试用战报 + 一场真实 PVP）：
+        # 通灵「然后立刻出手1次」排出的这个立即回合，在真机里**就是「己阵完整回合」**——
+        # 战报 pr（每方累计完整回合序号）照常 +1，该回合结束也照常结算「己阵完整回合结束后」的收魂：
+        #   l0-psychic-q1-7200-solo #19/#20（立刻出手 +[连携] 两次 107201，pr 都是 4）→ #20 记录 +2 魂；
+        #   l0-psychic-q1-7200-1/-2 #16（pr=4）→ +6 魂（黛安娜 + 另一只神速同回合出手）；
+        #   bi_44757602869 #21（pr=4）→ +2 魂。
+        # 因此「回合内出手」类规则在立即回合上**不再早退**，与重放口径一致（重放里该类回合的 opener 是
+        # 「额外完整回合（战报）」，本来就在 EXTRA_FULL_TURN_OPENERS 里、不早退）——此前独立模拟
+        # （opener=「通灵立即出手」）反而少算了这一次收魂，造成同一机制在两种模式下结果不同。
+        # 仍然早退的只有「出手次数表」等按本回合出手条目数结算的规则，保留 P3-2 的自喂养防线
+        # （合成探针 tmp/audit_extra/repro_loop.py：修前 2631 出手 / 526 次通灵 / 打满 20000 事件上限）。
+        immediate = _is_immediate_turn(api)
+        # 证据范围：本轮只有**周期型**通灵师（黛安娜 807200/807202「每3个己阵完整回合结束后」）
+        # 有「立即回合照常收魂」的真机铁证；**阈值型**通灵师在立即回合的收魂口径没有任何真机样本，
+        # 本轮不改，继续保持 2026-11-25 P3-2 的「立即回合不收魂」，避免把只在一个通灵师上
+        # 验证过的口径推广到全库。
+        collect_immediate = immediate and (spec.get("trigger") or {}).get("kind") == "period"
         actors = [api.unit(uid) for uid in set(api.turn_actors(api.team))]
         for rule in rules:
             if rule["type"] != "回合内出手":
+                continue
+            if immediate and not collect_immediate:
                 continue
             count = sum(1 for u in actors if _matches(u, rule["filter"]))
             if count == 0:
@@ -163,6 +174,8 @@ def register(api, psychic):
                                and not api.has_status(unit.uid, extra["no_status"]))
                 gain += unmarked * extra["n"]
             api.change_resource(api.team, "通灵之魂", gain, source)
+        if immediate:
+            return
 
         for rule in rules:
             kind = rule["type"]
