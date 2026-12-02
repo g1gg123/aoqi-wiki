@@ -98,6 +98,14 @@ def test_souls_ignore_display_cap_but_other_resources_keep_caps():
 
 
 def test_psychic_rule_status_records_verified_and_uncertain_rules():
+    """RULE_STATUS["通灵"] 必须同时写明「已证实的部分」与「仍未定的部分」。
+
+    Wave 2（2026-12-02）把 95 场 411 次触发的时点统计并进条目，断言因此改成按要点匹配；
+    「双方同时满足的先后」仍未定，必须继续留在条目里，不能被写丢。
+    """
     from aoqi_sim.rules import RULE_STATUS
-    assert RULE_STATUS["通灵"] == (
-        "已验证（14 场：完整回合末触发、消耗全部、额外完整回合、形态整场持续）；双方同时满足的先后待验证")
+    text = RULE_STATUS["通灵"]
+    assert text.startswith("已验证（14 场")
+    for key in ("完整回合末触发", "消耗全部", "额外完整回合", "形态整场持续", "411/411"):
+        assert key in text, key
+    assert "双方同时满足的先后待验证" in text

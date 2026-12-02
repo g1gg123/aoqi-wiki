@@ -130,17 +130,19 @@ def test_6521_new_thresholds_and_old_eight_point_removed():
 
 
 def test_c_f11c_gain_applied_once_and_mutually_exclusive_with_tier1():
-    """C-F11c 归因锁：6 点档的[战意激增·450%]只作用一次（B+G=6.0），与 tier1 的 B=1.5 互斥。
+    """C-F11c 归因锁（2026-12-02 真机定标后重写）：6 点档的[战意激增·450%]只强化**一击**。
 
     官方原文（output/lingchu.json 926521）：通灵时「消耗6点及以上：自身下1次出手获得强化：
-    攻击生命值最高的目标前，获得[战意激增·450%]」。
-    · B = 通灵形态普攻 106522 的每段倍率 = split_total / count = 4.5 / 3 = 1.5；
-    · G = 本次获得的[战意激增]参数 = 4.5；
-    · 引擎口径（aoqi_sim/engine.py 战意激增分支）：出手时每段 = B + G，结算后消耗；
-      实测「战意激增」状态事件 1 次、每段 6.0 = 1.5 + 4.5 ⇒ 不是重复叠加（重复会是 10.5）。
-    · tier1 `test_f11_t1_six_soul_grants_battle_will`（test_e2e_tier1_features.py:1687）断言每段 1.5；
-      tier3 `test_t3_f2_f11_...`（test_e2e_tier3_pairwise.py:289-292）断言通灵后[战意激增]=4.5 存在。
-    若 G 作用于该击 ⇒ 6.0 ≠ 1.5：两条期望在同一增益下算术互斥（6.0 - 1.5 = 4.5 = G）。
+    攻击生命值最高的目标前，获得[战意激增·450%]」；官方词条[战意激增]：「下1次攻击时，
+    提升ARG攻击伤害倍率」——「1 次攻击」不是「每段」。
+    · B = 通灵形态普攻 106522 的每段基础倍率 = split_total / 段数 = 4.5 / 3 = 1.5；
+    · G = 本次获得的[战意激增]参数 = 4.5，只加在**第一段**；
+    · 于是 3 段时 6.0 / 1.5 / 1.5，2 段时 6.75 / 2.25，单段时 9.0 —— 总倍率恒为 4.5+4.5=9.0。
+    真机证据（逐段伤害严格正比于倍率，因为 aoqi_sim/damage.py 的减法模型伤害 = 倍率 × K）：
+    · bi_44723076993 #28 护盾 2500600 / 625150 / 625150 = 4:1:1；#74 生命 4422522 / 1105630 / 1105630 = 4:1:1；
+    · bi_44723024834 #19 956439 / 318813 = 3:1（#21 同一目标同一击 318813，即第二段的 2.25 倍率那一击）；
+      #27 5923314 / 1974438、#70 2762666 / (912091+8797)、#119 2762666 / 920888、#142 5390612 / 1796870 全为 3:1。
+    旧口径「每段都 +4.5」在 3 段时是 6.0×3=18.0（真机的 2 倍），2 段时 13.5（真机的 1.5 倍），已被上列样本证伪。
     """
     plugin = _spirit("精灵:6521:强化出手")
     reinforcement = plugin["triggers"][0]["do"][0]
@@ -148,8 +150,8 @@ def test_c_f11c_gain_applied_once_and_mutually_exclusive_with_tier1():
     base = skill["split_total"] / skill["count"]
     gain = pre["params"]["value"]
     assert (base, gain) == (1.5, 4.5)
-    assert base + gain == 6.0            # 引擎：每段 = B + G（只加一次）
-    assert (base + gain) != base         # tier1 期望 B；tier3 要求 G 存在并作用于下一击 → 互斥
+    assert base + gain == 6.0            # 首段 = B + G
+    assert abs((base + gain) + base * 2 - 9.0) < 1e-9   # 3 段合计 = 6.0 + 1.5 + 1.5 = 9.0
     assert pre["charges"] == 1           # 一次性：出手后消耗
 
 def test_pandora_and_ares_maid_assist():

@@ -1743,7 +1743,12 @@ F11_ENEMIES = ((900, 10 ** 7), (901, 5 * 10 ** 8), (902, 10 ** 7))
 
 def test_f11_t1_six_soul_grants_battle_will(
         make_unit, make_dummy, make_battle, open_battle):
-    """消耗 6 点通灵之魂：下一次出手每段 +450%（通灵形态 3 段 ×150% ⇒ 每段 600%）。"""
+    """消耗 6 点通灵之魂：下一击 +450%（通灵形态 3 段 ×150%，只在**第一段**加成 ⇒ 600/150/150）。
+
+    2026-12-02 真机定标（bi_44723076993 #28/#74、bi_44723024834 #19/#27/#70/#119/#142）：
+    战报逐段伤害比 3 段时 4:1:1、2 段时 3:1，总倍率恒为 4.5+4.5=9.0 —— [战意激增] 只强化一击，
+    旧口径「每段都 +450%」3 段会打出 18.0（真机的 2 倍）。
+    """
     run = open_battle(_f11_battle(make_unit, make_dummy, make_battle, soul=6,
                                   enemies=F11_ENEMIES))
     run.require()
@@ -1754,9 +1759,9 @@ def test_f11_t1_six_soul_grants_battle_will(
     helpers.act(run, "0:6521", "normal")
     hits = run.damages(actor="0:6521")
     multipliers = [(hit.get("components") or {}).get("multiplier") for hit in hits]
-    # 官方词条[战意激增·450%]「下 1 次攻击时提升 450% 攻击伤害倍率」⇒ 通灵形态普攻 106522 每段 150% + 450% = 600%
-    assert multipliers == [6.0, 6.0, 6.0], multipliers
-    assert abs(sum(multipliers) - 18.0) < 1e-9, multipliers
+    # 官方词条[战意激增·450%]「下 1 次攻击时提升 450% 攻击伤害倍率」⇒ 只有第一段 150% + 450% = 600%，其余段仍 150%
+    assert multipliers == [6.0, 1.5, 1.5], multipliers
+    assert abs(sum(multipliers) - 9.0) < 1e-9, multipliers
 
 
 def test_f11_t1_battle_will_multiplier_and_consumed(
@@ -1770,7 +1775,8 @@ def test_f11_t1_battle_will_multiplier_and_consumed(
     helpers.act(run, "0:6521", "normal")
     first = [(hit["target"], (hit.get("components") or {}).get("multiplier"))
              for hit in run.damages(actor="0:6521")]
-    assert first == [("1:900", 6.0), ("1:901", 6.0), ("1:902", 6.0)], first
+    # 强化只作用本次出手的第一段（2026-12-02 真机：3 段 4:1:1、2 段 3:1，总倍率 9.0）
+    assert first == [("1:900", 6.0), ("1:901", 1.5), ("1:902", 1.5)], first
     helpers.act(run, "0:6521", "normal")
     second = [(hit["target"], (hit.get("components") or {}).get("multiplier"))
               for hit in run.damages(actor="0:6521")][len(first):]

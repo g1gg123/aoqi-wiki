@@ -175,6 +175,29 @@ def test_alien_follows_owner_with_same_kind_and_does_not_trade_soul():
     assert eng.resources[1]["通灵之魂"]["value"] == 17         # 异灵超杀本身照常降 3 点魂
 
 
+def test_soul_trade_limited_to_once_per_complete_turn():
+    """[秩序龙魂]「每个完整回合仅触发1次」：同一完整回合只兑换 1 次，下个己阵完整回合恢复。
+
+    官方 EntryConfigXML 词条「秩序龙魂」原文：「上限3点；己阵其他精灵释放超杀技后，灵初秩序消耗1点
+    [秩序龙魂]获得1次[异灵超杀]（每个完整回合仅触发1次）」。真机 22 场 202 条异灵出手里，
+    同一异灵同一（大回合, pr）重复 0 组（2026-12-02 取证，见插件 note）。
+    """
+    eng = order_engine()
+    eng.add_counter("0:1", "秩序龙魂", 3, "测试")
+    act(eng, "0:3", "ultimate")
+    assert eng.counter("0:1", "秩序龙魂") == 2
+    # 同一完整回合（queue.turns 未推进）：把标记手动清掉后再来一次己阵超杀，兑换应被限额拦下
+    eng.consume_status("0:1", "异灵超杀", "测试")
+    act(eng, "0:3", "ultimate")
+    assert eng.counter("0:1", "秩序龙魂") == 2
+    assert not eng.statuses.has("0:1", "异灵超杀")
+    # 进入下一个己阵完整回合后恢复兑换
+    eng.queue.turns[0] += 1
+    act(eng, "0:3", "ultimate")
+    assert eng.counter("0:1", "秩序龙魂") == 1
+    assert not eng.statuses.has("0:1", "异灵超杀")
+
+
 def test_ally_ultimate_trades_one_soul_for_alien_follow_up_and_queues_last():
     """己阵其他精灵超杀后：消耗 1 点龙魂换 1 次[异灵超杀]，异灵随从超杀排在已待发的额外出手之后。"""
     eng = order_engine()

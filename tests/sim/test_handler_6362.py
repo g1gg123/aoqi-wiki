@@ -169,22 +169,57 @@ def test_replay_seeded_souls_are_not_reduced():
     assert event["before"] == 7 and event["reduced"] == 1
 
 
-# ---- 7. [复生·Ⅲ] 不触发 + unsupported 只报一次 ----
+# ---- 7. [复生·Ⅲ] / [时光回溯]（2026-12-02 由「未建模」改为已实现）----
 
-def test_revive_clause_is_not_applied_and_reported_once():
-    """超杀里的[复生·Ⅲ]未建模：不挂状态、不复活，整场只留一条 unsupported。"""
+def test_revive_clause_heals_two_lowest_alive_immediately():
+    """超杀里的[复生·Ⅲ]：即时治疗己阵存活里生命值最低的 2 位，恢复量 = 来源 100% 生命值上限。
+
+    2026-12-02 真机定标（bi_44723024834 #126：6363 用 206363 给 1:6887 / 1:7115 各 +746222，
+    746222 = 6363 当场生命值上限；两人都是**存活**单位 ⇒ 即时回血，不是挂「死亡复生」状态）。
+    旧契约断言「[复生·Ⅲ] 不触发 + unsupported 只报一次」已被该样本推翻。
+    """
+    engine = battle()
+    owner, ally = engine.units["0:1"], engine.units["0:2"]
+    owner.hp, ally.hp = 1, 2
+    act(engine)
+    assert owner.hp == owner.max_hp                   # 1 + 来源 max_hp，截到上限
+    assert ally.hp == ally.max_hp                     # 2 + 来源 max_hp，截到上限
+    assert soul(engine, 0) == 2                       # +2 照常结算
+    assert not [item for item in engine.unsupported_list if "复生·Ⅲ" in item["message"]]
+    assert engine.unit_counters[("0:1", "超杀复生次数")] == 1
+
+
+def test_revive_clause_skips_dead_allies_and_caps_at_three():
+    """「己阵生命值最低的2位」只取存活单位（#126 两位都是存活，无阵亡样本可区分）；
+    「可触发3次」按整场计：第 4 次超杀不再治疗。"""
     engine = battle()
     engine.destroy("1:3", "0:2", 10 ** 9, "测试")
     assert not engine.units["0:2"].alive
-    act(engine)
-    act(engine)
-    assert soul(engine, 0) == 4                         # +2 照常结算两次
-    for unit in engine.units.values():
-        assert not any("复生" in status.name for status in engine.statuses.all(unit.uid))
-    assert engine.units["0:2"].alive is False           # 没有复活
-    messages = [item["message"] for item in engine.unsupported_list if "复生·Ⅲ" in item["message"]]
-    assert len(messages) == 1
-    assert messages[0].startswith("超杀「令己阵生命值最低的2位精灵获得[复生·Ⅲ]")
+    engine.units["0:1"].hp = 1
+    for _ in range(4):
+        act(engine)
+    assert engine.units["0:2"].alive is False          # 阵亡队友不会被选中
+    assert engine.unit_counters[("0:1", "超杀复生次数")] == 3   # 上限 3 次
+    assert soul(engine, 0) == 8                        # +2 照常结算 4 次
+
+
+def test_time_trace_round_start_gives_vigour_or_revives():
+    """天命 3 [时光回溯]：大回合开始存活 +50 气势；阵亡则按[复生·Ⅲ]复活到自身 100% 生命值上限。
+
+    真机直证 bi_44723024834： #8 R1 开始 130→180；#55 R2 开始已阵亡 → 复活到 746222；
+    #106 R3 开始 180→230。整场至多 4 次（「持续4个大回合」）。
+    """
+    engine = battle()
+    owner = engine.units["0:1"]
+    before = owner.vigour
+    engine.begin_round(2)
+    assert owner.vigour == before + 50
+    owner.alive = False
+    owner.hp = 0
+    engine.begin_round(3)
+    assert owner.alive is True
+    assert owner.hp == owner.max_hp
+    assert engine.unit_counters[("0:1", "时光回溯次数")] == 2
 
 
 # ---- 8. 层数相加、最低减到 0 ----

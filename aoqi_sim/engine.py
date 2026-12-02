@@ -2029,9 +2029,14 @@ class Engine(object):
         if not skill.get("no_attack"):
             self._consume_critical_charge(u)
         source = "技能 %s" % skill["id"]
-        # 战意激增：本次出手的每段攻击倍率加上状态参数（伤害与格挡消耗都用加后的倍率），
-        # 攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
+        # 战意激增（官方词条「下1次攻击时，提升ARG攻击伤害倍率」）：只强化**一**击 —— 落在本次出手
+        # 的第一段；攻击段结算完后消耗；没有攻击目标时不消耗（见 RULE_STATUS「战意激增」）。
+        # 2026-12-02 真机定标（6521 尼莫妮强化纵列攻击 106526/206526，bi_44723076993 #28/#74、
+        # bi_44723024834 #19/#27/#70/#119/#142）：3 段时逐段伤害比 4:1:1、2 段时 3:1，
+        # 即「合计450%」按段数平分后再把 +450% 只加在一段上，总倍率恒为 4.5+4.5=9.0；
+        # 旧口径「每段都 +4.5」在 3 段时会打出 18.0，正好是真机的 2 倍。
         bonus = self.statuses.get(u.uid, "战意激增")
+        willpower_bonus = bonus.params.get("value", 0) if bonus is not None else 0.0
         # 出手开始时身上的全部 [战意激增] 实例：本次出手只有最近获得的那一份参与倍率（既有口径），
         # 其余旧份既不参与也不被消耗；「攻击前」期间新获得的几份由 strike 里的
         # _absorb_attack_started_willpower 补进本段倍率（Phase 3 batch1 §2.6）。
@@ -2054,17 +2059,17 @@ class Engine(object):
             multiplier = split_total / denominator if denominator else None
         else:
             multiplier = skill["multiplier"]
-        if bonus is not None and multiplier is not None:
-            multiplier = multiplier + bonus.params.get("value", 0)
         if multiplier is not None:
             # 「超杀的攻击伤害倍率永久提升N%」（炎龙侠 7004 天命）：先加永久提升，再叠加出手前的强化倍率
             multiplier = multiplier + self.unit_counters[(u.uid, "技能倍率提升·" + str(kind))]
         if enhancement and skill["multiplier"] is not None:
             # [强化倍率]：出手前钩子写入的倍率加强值，直接加到本次出手的每段倍率上
             multiplier = (multiplier or 0.0) + enhancement
-        # 只读记录：本次出手的实际每段倍率（「获得等于本次攻击伤害倍率的[X]」按它取百分数）；
+        # 只读记录：本次出手的每段倍率（「获得等于本次攻击伤害倍率的[X]」按它取百分数）；
+        # 记的是**首段**倍率（含[战意激增]），与改动前的口径一致，避免影响依赖它的其它机制；
         # 辅助技等没有直接攻击的出手记 None（这类出手没有攻击伤害倍率）
-        self.current_action_multiplier = None if skill.get("no_attack") else multiplier
+        self.current_action_multiplier = None if skill.get("no_attack") else (
+            None if multiplier is None else multiplier + willpower_bonus)
         # 「连续出手N次，攻击1位精灵，造成100%攻击伤害」（次元龙 6847 普攻）：一次出手里执行 N 轮攻击，
         # 每轮各自按选目标规则重新选目标；出手前/出手结算后各只触发一次（重放按战报逐段给值，不启用）
         repeat = max(1, int(skill.get("repeat") or 1))
@@ -2100,8 +2105,10 @@ class Engine(object):
                             continue
                     segment_multiplier = multiplier
                     if i > 0 and skill.get("rest_multiplier") is not None:   # 其他攻击目标的倍率（首位用 multiplier）
-                        segment_multiplier = skill["rest_multiplier"] + (
-                            bonus.params.get("value", 0) if bonus is not None else 0)
+                        segment_multiplier = skill["rest_multiplier"]
+                    # [战意激增] 只加强本次出手的第一段（其余段吃「合计 N%」平分下来的基础倍率）
+                    if willpower_bonus and multiplier is not None and round_index == 0 and i == 0:
+                        segment_multiplier = segment_multiplier + willpower_bonus
                     segment_counts[tuid] = segment_counts.get(tuid, 0) + 1
                     predicted.append(self.strike(u.uid, tuid, segment_multiplier, source,
                                                  judgment=judgments[i] if judgments else None,

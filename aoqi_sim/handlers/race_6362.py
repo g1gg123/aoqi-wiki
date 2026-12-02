@@ -13,10 +13,12 @@
   的通用翻译口径一致（`when: 出手结算后` + `actor.is_owner` + `skill.kind: ultimate`），
   区别只在「整句因为 [复生·Ⅲ] 翻不出来」时仍能把 +2 结出来。
 
-有意不实现（如实留在未建模/审计清单里，不伪装覆盖）：
-- 超杀里的「令己阵生命值最低的2位精灵获得[复生·Ⅲ]（可触发3次）」：[复生·Ⅲ] 与 6249 同属未建模
-  （只有 2 次直接证据、恢复量 = 给予者生命上限），本处理器**不挂[复生·Ⅲ]**；整场第一次超杀时记一条
-  `unsupported`（只报一次），整句继续留在输入的未建模清单里——半句实现不写成「已覆盖」。
+2026-12-02 补齐两条（真机包级实证，见文件尾「[复生·Ⅲ] / [时光回溯] 实现说明」）：
+- 超杀「令己阵生命值最低的2位精灵获得[复生·Ⅲ]（可触发3次）」：已实现（即时回血/复活，
+  恢复量 = 来源精灵 100% 生命值上限，整场至多 3 次）。
+- 天命 3「大回合开始时，触发[时光回溯]（持续4个大回合）」：已实现（阵亡则按 [复生·Ⅲ] 复活，
+  存活则 +50 气势，整场至多 4 次）。
+两条原文同时出现在 6362 本体与皮肤 6363 上，因此放在本处理器里一起覆盖。
 - 天命 [恒灭之境] 的**发放**：由英雄技 306362 插件（`plugins/hero/306362-恒灭终末.json`）负责，
   本处理器**不发放**、也不重复实现减免。减免是引擎既有能力：`change_resource` 按
   `engine.SOUL_GAIN_REDUCERS = ("恒灭之境",)` 在该阵营每次获得通灵之魂前先减当前层数（最低减到 0）。
@@ -52,23 +54,75 @@ TRANSLATE_SKILLS = True                      # 只负责天命与自己的超杀
 HANDLER_COVERED_CLAUSES = ()                 # 见文件头「覆盖率口径」：没有一句是完整实现的
 
 SOUL_GAIN = 2                                # 「并获得2点通灵之魂」
-REVIVE_NOTICE = "复生·Ⅲ未建模提示"           # 整场只报一次的计数器名
+REVIVE_LIMIT = 3                             # 超杀「（可触发3次）」
+REVIVE_TARGETS = 2                           # 「己阵生命值最低的2位精灵」
+TRACE_ROUNDS = 4                             # [时光回溯]「持续4个大回合」
+TRACE_VIGOUR = 50                            # 「否则获得气势50点」
+REVIVE_TIMES = "超杀复生次数"                  # 计数器：已用掉几次「可触发3次」
+TRACE_TIMES = "时光回溯次数"                   # 计数器：[时光回溯]已触发几次
+NO_HEAL = "无法回血"
 
 
 def register(api):
     api.on("出手结算后", on_action_settled)
+    api.on("大回合开始", on_round_start, when_dead=True)
 
 
 def on_action_settled(api, ctx):
-    """超杀「出手后，…并获得2点通灵之魂」：只结算 +2，[复生·Ⅲ] 留在未建模。"""
+    """超杀「出手后，令己阵生命值最低的2位精灵获得[复生·Ⅲ]（可触发3次），并获得2点通灵之魂」。"""
     owner, actor = ctx.get("owner"), ctx.get("actor")
     if owner is None or actor is None or actor.uid != owner.uid:
         return                                   # 只算持有者自己的超杀（队友/敌阵超杀不加）
     if api.current_kind != "ultimate":
         return                                   # 非超杀不加
     api.change_resource(api.team, "通灵之魂", SOUL_GAIN, SOURCE)
-    # [复生·Ⅲ]（可触发3次）未建模：整场只报一次，避免每条超杀都刷诊断
-    if api.counter(owner.uid, REVIVE_NOTICE) == 0:
-        api.add_counter(owner.uid, REVIVE_NOTICE, 1, SOURCE)
-        api.unsupported("超杀「令己阵生命值最低的2位精灵获得[复生·Ⅲ]（可触发3次）」未建模，"
-                        "本次只结算 +2 点通灵之魂", SOURCE)
+    # [复生·Ⅲ]（可触发3次）：整场至多 3 次；每次取存活己阵里生命值最低的 2 位，即时结算治疗。
+    # 真机直证 bi_44723024834 #126（6363 用 206363）：1:6887 与 1:7115 各 +746222，
+    # 746222 = 6363 当场生命值上限；两个人当时都是**存活**单位 ⇒ 是即时回血，不是挂「死亡复生」状态。
+    if api.counter(owner.uid, REVIVE_TIMES) >= REVIVE_LIMIT:
+        return
+    targets = _lowest(api, owner, REVIVE_TARGETS)
+    if not targets:
+        return
+    amount = _source_max_hp(api, owner.uid)
+    for uid in targets:
+        _revive(api, uid, amount)
+    api.add_counter(owner.uid, REVIVE_TIMES, 1, SOURCE, cap=REVIVE_LIMIT)
+
+
+def on_round_start(api, ctx):
+    """天命 3「大回合开始时，触发[时光回溯]（持续4个大回合）」：阵亡则[复生·Ⅲ]，否则 +50 气势。
+
+    真机直证（bi_44723024834，玩家层 `ebi=200062`「神运诺亚复活buff」= 时光回溯结算位，
+    单位身上 `30012`「神运用-时光回溯标记与美术」= 标记）：#8 R1 开始存活 +50 气势（130→180）；
+    #55 R2 开始已阵亡 → 复活到 746222（同时清 3 份 30012）；#106 R3 开始存活 +50 气势（180→230）。
+    """
+    owner = ctx.get("owner")
+    if owner is None:
+        return
+    if api.counter(owner.uid, TRACE_TIMES) >= TRACE_ROUNDS:
+        return                                   # 「持续4个大回合」
+    api.add_counter(owner.uid, TRACE_TIMES, 1, SOURCE, cap=TRACE_ROUNDS)
+    if owner.alive:
+        api.change_vigour(owner.uid, TRACE_VIGOUR, SOURCE)
+    else:
+        _revive(api, owner.uid, _source_max_hp(api, owner.uid))
+
+
+def _revive(api, uid, amount):
+    """[复生·Ⅲ]：先解除[无法回血]，再按来源精灵的 100% 生命值上限恢复（已阵亡则复活）。"""
+    api.remove_status(uid, NO_HEAL, SOURCE)
+    api.heal(uid, amount, SOURCE, True)
+
+
+def _source_max_hp(api, uid):
+    """恢复量 = 效果来源精灵的 100% **生命值上限**（原文没有「基础」两字，取运行时 max_hp）。"""
+    unit = api.unit(uid)
+    return int(unit.max_hp or 0)
+
+
+def _lowest(api, owner, count):
+    """己阵存活单位里生命值最低的 count 位（同值按格子、uid 稳定排序）。"""
+    alive = [unit for unit in api.units(team=owner.team, alive=True)]
+    alive.sort(key=lambda unit: (unit.hp, unit.slot, unit.uid))
+    return [unit.uid for unit in alive[:count]]

@@ -31,7 +31,11 @@ RACE_IDS 只写本体 7560：处理器按单位输入里的 base_race_id（图�
 - 「持续2个己阵完整回合」用状态的「完整回合」单位（该方完整回合结束递减，敌阵完整回合不递减）；引擎没有
   「己阵完整回合」这一独立单位，口径按最接近的写法取。
 - 「敌阵拥有[格挡之力]最多的2位」按引擎单位计数器「格挡之力」排序，不足 2 位时有几位减几位，并列按 uid。
-- 开战统计只算上阵精灵（relation 为 None 或契约），不算召唤物与神使；判定用单位当前属性（UnitState.element）。
+- 「上阵精灵」= relation 为 None 或契约，召唤物/神使/天觉契约/异灵/克隆都不算；开战统计与
+  通灵时的「己阵存活精灵」都按这个口径（2026-12-02 取证：bi_44722972598 的 1:1354，前两次通灵
+  （#21/#33）上阵存活属性 ≥3 种时拿到 65% 灵盾，后两次（#43/#46）只剩 {21,22} 两种、真实战报
+  只有通灵技自己 30% 盾；把天觉契约 1:1364 算进去会凑满 3 种，是本条原先与战报不一致的原因）。
+  判定用单位当前属性（UnitState.element）。
 """
 import math
 
@@ -71,12 +75,24 @@ def _is_owner_race(api, owner):
     return owner.spec.get("base_race_id") == RACE_IDS[0] or owner.spec.get("race_id") in RACE_IDS
 
 
+def _is_seated(unit):
+    """上阵精灵：`relation` 为 None 或「契约」（召唤物、神使、天觉、异灵、克隆都不算）。
+
+    官方原文的「己阵存活精灵」按上阵口径理解：天觉契约等单位不占玩家布置的格子。
+    2026-12-02 取证（bi_44722972598 的 7566 昆吾）：第 1/2 次通灵（记录 21/33）己阵上阵存活属性
+    为 {27,23,21,22} / {27,21,22}（≥3 种）时拿到 65% 灵盾；第 3/4 次（记录 43/46）上阵存活只剩
+    {21,22} 两种，真实战报只给了通灵技自己的 30% 灵盾（ab_shps 仅 1043136），没有 2260128。
+    把天觉契约（1:1364，属性 24→23）算进去会凑满 3 种，正是本条与战报不一致的原因。
+    """
+    relation = unit.spec.get("relation")
+    return not isinstance(relation, dict) or relation.get("kind") in (None, "契约")
+
+
 def _element_counts(api, team):
     """该方上阵精灵的当前属性计数（relation 为 None 或契约）。"""
     counts = {}
     for unit in api.units(team=team, alive=False):
-        relation = unit.spec.get("relation")
-        if isinstance(relation, dict) and relation.get("kind") not in (None, "契约"):
+        if not _is_seated(unit):
             continue
         if unit.element is not None:
             counts[unit.element] = counts.get(unit.element, 0) + 1
@@ -84,8 +100,8 @@ def _element_counts(api, team):
 
 
 def _alive_elements(api, team):
-    """该方存活精灵的当前属性集合。"""
-    return {unit.element for unit in api.units(team=team)}
+    """该方存活**上阵精灵**的当前属性集合（口径与 `_element_counts` 相同，不含伴生单位）。"""
+    return {unit.element for unit in api.units(team=team) if _is_seated(unit)}
 
 
 def on_start(api, ctx):
