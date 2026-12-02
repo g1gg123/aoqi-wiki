@@ -12,7 +12,7 @@ import re
 from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job, has_job_code, job_codes
 from .miracle import MIRACLE_NAMES
-from .model import CONTRACT_KINDS, COUNTED_CONTRACT_KINDS
+from .model import CONTRACT_KINDS, COUNTED_CONTRACT_KINDS, counted_relation
 from .query import query_units, validate_query
 from .rules.target import POWER_MAX_FALLBACK_HINT, POWER_MAX_WHITEBOARD_HINT, WHITEBOARD_POWER_MAX
 from .status import DURATION_UNITS, PER_ACTION, REPORT_BUFF_IDS, TRANSFORMED_STATUSES, is_no_action_status
@@ -51,8 +51,7 @@ def counted_lineup_unit(unit):
     受伤降低 30%）与后续每次通灵 +6 魂两重收益。
     """
     relation = unit.spec.get("relation") or {}
-    kind = relation.get("kind")
-    return kind is None or kind in COUNTED_CONTRACT_KINDS
+    return counted_relation(relation)
 
 
 # 神属性名 → 图鉴属性编号（选择器「己阵随机N位<属性列表>」按名字解析时用；psychic.ELEMENTS 也已含神幻，
@@ -1160,7 +1159,7 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "team.alive_god_element_kinds_gte":
             wanted = set(want["elements"])
             elements = {str(unit.spec.get("element")) for unit in (ctx.get("units") or {}).values()
-                        if unit.team == ctx["team"] and unit.alive
+                        if unit.team == ctx["team"] and unit.alive and counted_lineup_unit(unit)
                         and str(unit.spec.get("element")) in wanted}
             if len(elements) < want["value"]:
                 return False
@@ -1263,7 +1262,7 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "team.job_count_cmp":
             units = ctx.get("units") or {}
             roster = [u for u in units.values()
-                      if u.team == ctx.get("team") and u.spec.get("relation") is None]
+                      if u.team == ctx.get("team") and counted_lineup_unit(u)]
             counts = {job: sum(1 for u in roster if base_job(u.spec.get("job")) == job)
                       for job in BASE_JOBS}
             left = sum(counts[job] for job in want["left"])
@@ -1751,15 +1750,16 @@ def matches(cond, ctx, report_unsupported=None):
             continue
         if key == "owner.row_speed_gt_enemy":
             # 「己阵同横排存活精灵的速度之和大于敌阵同横排存活精灵的速度之和」（噩礼丝 7228 天命）：
-            # 只数上阵单位（不含契约/召唤/神使），缺速度按 0 计
+            # 2026-12-02 Wave6：原文「精灵」按「己阵使用…精灵」同一口径计数（含契约/召唤，
+            # 排除神使/克隆/异灵/天觉），缺速度按 0 计
             owner, units = ctx.get("owner"), ctx.get("units") or {}
             if owner is None:
                 return False
             mine = sum(u.speed or 0 for u in units.values() if u.team == owner.team and u.alive
-                       and u.spec.get("relation") is None
+                       and counted_lineup_unit(u)
                        and u.slot % 3 == owner.slot % 3)
             theirs = sum(u.speed or 0 for u in units.values() if u.team != owner.team and u.alive
-                         and u.spec.get("relation") is None
+                         and counted_lineup_unit(u)
                          and u.slot % 3 == owner.slot % 3)
             if (mine > theirs) != want:
                 return False
@@ -1916,14 +1916,15 @@ def matches(cond, ctx, report_unsupported=None):
             continue
         if key in ("both_sides.row_element_kinds_gte", "both_sides.row_god_element_kinds_gte"):
             # 「所在横排双方使用的所有精灵属性（或神属性）种类大于等于N种」：持有者所在横排（slot % 3）
-            # 里双方的上阵单位（不含契约/召唤/神使），属性种类去重计数；神属性只数 GOD_ELEMENTS 里的
+            # 里双方「使用」的精灵（含契约/召唤，排除神使/克隆/异灵/天觉），属性种类去重计数；
+            # 神属性只数 GOD_ELEMENTS 里的
             owner, units = ctx.get("owner"), ctx.get("units") or {}
             if owner is None:
                 return False
             god_only = key == "both_sides.row_god_element_kinds_gte"
             kinds = set()
             for unit in units.values():
-                if unit.slot % 3 != owner.slot % 3 or unit.spec.get("relation") is not None:
+                if unit.slot % 3 != owner.slot % 3 or not counted_lineup_unit(unit):
                     continue
                 element = str(unit.element)
                 if element and (not god_only or element in GOD_ELEMENTS):
@@ -1946,14 +1947,16 @@ def matches(cond, ctx, report_unsupported=None):
             if owner is None or units is None:
                 return False
             members = list(units.values()) if isinstance(units, dict) else list(units or ())
-            teammates = [unit for unit in members if unit.team == owner.team]
+            # 「己阵使用女性精灵≥N」：与英雄技开战条件同一口径（含契约/召唤，排除神使/克隆/异灵/天觉）
+            teammates = [unit for unit in members
+                         if unit.team == owner.team and counted_lineup_unit(unit)]
             for unit in teammates:
                 spec = getattr(unit, "spec", None)
                 if not isinstance(spec, dict) or "sex" not in spec:
                     if report_unsupported is not None:
                         report_unsupported("owner.team_sex_count_gte", unit, "单位缺少性别数据，无法统计队伍性别数量")
                     return False
-            # 是否计入契约/召唤/神使单位待验证；按开战输入阵容统计，包含已阵亡单位。
+            # 按开战输入阵容统计，包含已阵亡单位（阵亡不影响「使用」口径）。
             count = sum(1 for unit in teammates if unit.spec.get("sex") == want["sex"])
             if count < want["count"]:
                 return False
@@ -2024,7 +2027,7 @@ def matches(cond, ctx, report_unsupported=None):
             if owner is None or units is None:
                 return False
             count = sum(1 for unit in units.values() if unit.team == owner.team
-                        and unit.spec.get("relation") is None
+                        and counted_lineup_unit(unit)
                         and unit.spec.get("sex") == want["sex"])
             if count > want["count"]:
                 return False
@@ -2035,7 +2038,7 @@ def matches(cond, ctx, report_unsupported=None):
             if owner is None or units is None:
                 return False
             count = sum(1 for unit in units.values() if unit.team == owner.team and unit.uid != owner.uid
-                        and unit.spec.get("relation") is None
+                        and counted_lineup_unit(unit)
                         and str(unit.spec.get("element")) == element)
             if count < want:
                 return False

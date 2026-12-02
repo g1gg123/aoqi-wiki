@@ -24,7 +24,8 @@ from pathlib import Path
 from aoqi_client.formation_code import base_race_of
 
 from .jobs import BASE_JOBS, base_job, element_name, hero_grantor
-from .model import CONTRACT_KINDS, COUNTED_CONTRACT_KINDS as MODEL_COUNTED_CONTRACT_KINDS
+from .model import (CONTRACT_KINDS, COUNTED_CONTRACT_KINDS as MODEL_COUNTED_CONTRACT_KINDS,
+                    counted_relation)
 from .plugins import GOD_ELEMENTS, PluginError, load_plugin
 
 # 插件目录与 `assemble.build_spirit_registry` 一样固定为程序目录下的 plugins/hero
@@ -333,7 +334,7 @@ def counted_units(units, team):
             continue
         relation = unit.get("relation") or {}
         kind = relation.get("kind")
-        if kind is None or kind in COUNTED_CONTRACT_KINDS:
+        if counted_relation(relation):
             counted.append(unit)
             continue
         excluded.append({"uid": unit.get("uid"), "relation": kind,

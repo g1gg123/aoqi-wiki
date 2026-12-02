@@ -44,6 +44,21 @@ CONTRACT_KINDS = ("契约", "召唤", "天觉契约")
 # （战报铁证：敌方 7662 第 2 次及以后的通灵各自「-18 后 +6」，+6 只可能来自造化归一的
 # 「后续通灵时，获得6点通灵之魂」）。这里把口径提到 model，两处共用同一个常量。
 COUNTED_CONTRACT_KINDS = tuple(kind for kind in CONTRACT_KINDS if kind != "天觉契约")
+
+
+def counted_relation(relation):
+    """「己阵使用…精灵」计数对象：上阵主精灵 + 独立占格的契约/召唤精灵。
+
+    relation 为 None（上阵主精灵）或 kind 属于 COUNTED_CONTRACT_KINDS 时计入；
+    神使（同格）、书灵（不产生战斗单位）、异灵、克隆体、天觉契约都不计。
+    2026-12-02 Wave6：该判断原先在 plugins.counted_lineup_unit 与 heroes.counted_units
+    各写一份，inputs 的女娲英雄技（306643）仍按 `relation is None` 只数主精灵；
+    现在统一走这里，dict 与 Unit 两种调用方共用同一口径。
+    """
+    kind = (relation or {}).get("kind")
+    return kind is None or kind in COUNTED_CONTRACT_KINDS
+
+
 # 技能选目标规则的 kind 白名单（第 2 批 E1）。rules/target.py 实现的规则由
 # `rules.target.IMPLEMENTED_KINDS` 反查这份白名单（见 tests/sim/test_generic_gaps_2.py），
 # 新增 kind 时两处都要登记：这里的输入校验与 rules 里的选目标实现。

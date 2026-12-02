@@ -17,7 +17,8 @@ from . import heroes
 from .psychic_runtime import psychic_gaps
 from .damage import clone_attack_kind, skill_multiplier
 from .miracle import TEAM_RACES as MIRACLE_TEAM_RACES
-from .model import CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, uid_of
+from .model import (CONTRACT_KINDS, DEFAULT_SCENE, PANEL_KEYS, RELATIONS, counted_relation,
+                    uid_of)
 from .progression_plugins import progression_items
 from .power_max import fill_power_max
 from .skills import parse_skill
@@ -1662,7 +1663,7 @@ WEAVER_FIXED_DAMAGE = 5000          # [生灵赐福]触发时给攻击者的[固
 
 
 def _add_weaver_hero_skill(skill_id, units, team=0):
-    """阵型选择女娲英雄技 306643、且己阵上阵单位（不含契约）里神草+神无极合计 ≥ 4 位时：
+    """阵型选择女娲英雄技 306643、且己阵使用单位（含契约/召唤）里神草+神无极合计 ≥ 4 位时：
 
     己阵获得 3 次[生灵赐福]（用阵营资源表示全阵共享的次数池）。池由第一位上阵单位在开战时发放一次；
     每个上阵单位各挂一条「攻击前」触发器：本次攻击目标在本完整回合内已受到攻击 ≥ 2 次时消耗 1 次，
@@ -1672,11 +1673,14 @@ def _add_weaver_hero_skill(skill_id, units, team=0):
     """
     if skill_id != WEAVER_HERO_SKILL:
         return None
-    members = [unit for unit in units if unit.get("team") == team and unit.get("relation") is None]
+    # 2026-12-02 Wave6：官方原文是「己阵使用…精灵」，与英雄技开战条件同一口径
+    # （上阵主精灵 + 契约/召唤，排除神使/克隆/异灵/天觉）；此前只数 relation is None 的主精灵。
+    members = [unit for unit in units
+               if unit.get("team") == team and counted_relation(unit.get("relation"))]
     matched = sum(1 for unit in members if str(unit.get("element")) in WEAVER_HERO_ELEMENTS)
     if matched < WEAVER_HERO_REQUIRED:
         return {"active": False,
-                "reason": "神草、神无极主精灵 %d 位，少于 %d 位" % (matched, WEAVER_HERO_REQUIRED),
+                "reason": "神草、神无极精灵 %d 位，少于 %d 位" % (matched, WEAVER_HERO_REQUIRED),
                 "counts": {"members": matched}}
     text = "己阵使用神草、神无极精灵大于等于4位时触发：己阵获得3次[生灵赐福]"
     for index, unit in enumerate(members):
