@@ -24,7 +24,7 @@ from pathlib import Path
 from aoqi_client.formation_code import base_race_of
 
 from .jobs import BASE_JOBS, base_job, element_name, hero_grantor
-from .model import CONTRACT_KINDS
+from .model import CONTRACT_KINDS, COUNTED_CONTRACT_KINDS as MODEL_COUNTED_CONTRACT_KINDS
 from .plugins import GOD_ELEMENTS, PluginError, load_plugin
 
 # 插件目录与 `assemble.build_spirit_registry` 一样固定为程序目录下的 plugins/hero
@@ -55,7 +55,9 @@ REQUIRE_KEYS = ("element_count_gte", "element_kinds_gte", "job_count_gte", "base
 #   计入：上阵主精灵 + 契约精灵（战报「契约」与阵型代码「召唤」，见 model.CONTRACT_KINDS）；
 #   不计：神使、书灵（不产生战斗单位）、异灵、克隆体、天觉（type=8 召唤，内部关系种类是「天觉契约」）。
 # 天觉没有证据，按「不计」处理并在 excluded 里写「待验证」。
-COUNTED_CONTRACT_KINDS = tuple(kind for kind in CONTRACT_KINDS if kind != "天觉契约")
+# 2026-12-02 Wave4：常量已上提到 model（词条谓词 plugins.team.god_element* 与英雄技共用同一口径），
+# 这里保留同名再导出，外部引用不受影响。
+COUNTED_CONTRACT_KINDS = MODEL_COUNTED_CONTRACT_KINDS
 
 # 英雄技授予者允许的独立关联身份；天觉虽然属于 CONTRACT_KINDS，但不能授予
 GRANTER_CONTRACT_KINDS = ("契约", "召唤")

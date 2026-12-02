@@ -144,21 +144,36 @@ def test_enemy_row_all_dead_triggers_only_when_the_last_enemy_in_owner_row_dies(
     assert engine.counter("0:1", "待发连携") == 0
 
 
-def test_god_element_condition_excludes_relations_and_counts_distinct_opening_elements():
+def test_god_element_condition_counts_contract_but_not_other_relations():
+    """「己阵使用…神属性精灵」计数：主精灵 + **独立占格的契约/召唤精灵**；神使/异灵/克隆/天觉契约不计。
+
+    2026-12-02 Wave4：本用例原名 `test_god_element_condition_excludes_relations_and_counts_distinct_opening_elements`，
+    断言的是「契约精灵不计入」。该口径已被真机推翻：bi_44723076993 / bi_44723024834 的敌方阵容
+    6407/6887/7120(契约)/6677/7115 = 神光 5 只，真机 7662 第 2 次及以后的每次通灵都是
+    「先扣 18 魂、同一记录再 +6 魂」，+6 只能来自天命 [造化归一] 的「后续通灵时，获得6点通灵之魂」
+    ⇒ 契约精灵必须计入「己阵使用…精灵」（与英雄技 counted_units 同一口径，见 model.COUNTED_CONTRACT_KINDS）。
+    本用例改为锁新口径，并保留「神使/异灵/克隆/天觉契约不计」这一半不变量。
+    """
     plugin = load_plugin({"id": "batch2.gods", "name": "合成测试", "status": "待验证", "triggers": [
         {"when": "开战", "if": {"team.god_element_kinds_gte": 2}, "target": "自身",
          "do": [{"effect": "改计数", "name": "已触发", "value": 1}]}
     ]})
     owner = make_unit(0, 1, 0, plugins=["batch2.gods"], element="21")
     same_element = make_unit(0, 2, 1, element="21")
-    attached = make_unit(0, 3, 2, element="22", relation={"kind": "契约", "owner": "0:1"})
+    attached = make_unit(0, 3, 2, element="22", relation={"kind": "异灵", "owner": "0:1"})
     enemy = make_unit(1, 4, 0)
     data = make_input([owner, same_element, attached, enemy])
     data["sources"] = {}
     engine = Engine(data, {"batch2.gods": plugin}, handlers={}, scene_handlers={})
     engine.begin()
+    # 异灵不计入 ⇒ 只有神草 21 一种
     assert engine.counter("0:1", "已触发") == 0
-    engine.units["0:2"].spec["element"] = "22"
+    # 同一个占格单位改成契约精灵 ⇒ 神草 + 神水 两种，条件成立
+    engine.units["0:3"].spec["relation"] = {"kind": "契约", "owner": "0:1"}
+    engine.fire("开战")
+    assert engine.counter("0:1", "已触发") == 1
+    # 神使同样不计：换回 0 种新属性
+    engine.units["0:3"].spec["relation"] = {"kind": "神使", "owner": "0:1"}
     engine.fire("开战")
     assert engine.counter("0:1", "已触发") == 1
 

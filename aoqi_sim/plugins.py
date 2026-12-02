@@ -12,7 +12,7 @@ import re
 from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job, has_job_code, job_codes
 from .miracle import MIRACLE_NAMES
-from .model import CONTRACT_KINDS
+from .model import CONTRACT_KINDS, COUNTED_CONTRACT_KINDS
 from .query import query_units, validate_query
 from .rules.target import POWER_MAX_FALLBACK_HINT, POWER_MAX_WHITEBOARD_HINT, WHITEBOARD_POWER_MAX
 from .status import DURATION_UNITS, PER_ACTION, REPORT_BUFF_IDS, TRANSFORMED_STATUSES, is_no_action_status
@@ -37,6 +37,24 @@ TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻�
 # 神属性（神草、神水、神火、神暗、神光、神灵、神无极、神幻），与 psychic.ELEMENTS 一致；
 # 神幻编号 28 与 battleconfig 的 RaceTypeConfigXML 克制表一致（2026-10-08 核实）
 GOD_ELEMENTS = frozenset(("21", "22", "23", "24", "25", "26", "27", "28"))
+def counted_lineup_unit(unit):
+    """「己阵使用…精灵」条件的计数对象：上阵主精灵 + 独立占格的契约/召唤精灵。
+
+    口径与英雄技开战条件同一份（`model.COUNTED_CONTRACT_KINDS`，F 系列 S1 用户回答）：
+    神使（同格）、书灵（不产生战斗单位）、异灵、克隆体、天觉契约都不计入。
+
+    2026-12-02 Wave4 修正：此前 `team.god_element*` 三个谓词写死 `relation is None`，把契约精灵
+    排除在外，与英雄技条件分裂。战报铁证 bi_44723076993 / bi_44723024834（敌方阵容
+    6407/6887/7120(契约)/6677/7115 = 神光 5 只）：真机 7662 第 2 次及以后的每次通灵都是
+    「先扣 18 魂、同一记录再 +6 魂」，+6 只可能来自天命 [造化归一] 的「后续通灵时，获得6点通灵之魂」
+    ⇒ 该天命在真机里是生效的；引擎只数到 4 只、条件失败，全队因此丢掉 [元素共鸣]（伤害提升 40%、
+    受伤降低 30%）与后续每次通灵 +6 魂两重收益。
+    """
+    relation = unit.spec.get("relation") or {}
+    kind = relation.get("kind")
+    return kind is None or kind in COUNTED_CONTRACT_KINDS
+
+
 # 神属性名 → 图鉴属性编号（选择器「己阵随机N位<属性列表>」按名字解析时用；psychic.ELEMENTS 也已含神幻，
 # 2026-11-02 t5 补齐，两处编号必须一致）
 ELEMENT_CODES = {"神草": "21", "神水": "22", "神火": "23", "神暗": "24", "神光": "25",
@@ -1105,7 +1123,7 @@ def matches(cond, ctx, report_unsupported=None):
         if key == "team.god_element_kinds_gte":
             units = ctx.get("units") or {}
             elements = {str(unit.spec.get("element")) for unit in units.values()
-                        if unit.team == ctx["team"] and unit.spec.get("relation") is None
+                        if unit.team == ctx["team"] and counted_lineup_unit(unit)
                         and str(unit.spec.get("element")) in GOD_ELEMENTS}
             if len(elements) < want:
                 return False
@@ -1115,7 +1133,7 @@ def matches(cond, ctx, report_unsupported=None):
             wanted = set(want["elements"])
             for unit in (ctx.get("units") or {}).values():
                 element = str(unit.spec.get("element"))
-                if (unit.team == ctx["team"] and unit.spec.get("relation") is None and element in wanted):
+                if (unit.team == ctx["team"] and counted_lineup_unit(unit) and element in wanted):
                     counts[element] = counts.get(element, 0) + 1
             if max(counts.values() or [0]) < want["value"]:
                 return False
@@ -1125,7 +1143,7 @@ def matches(cond, ctx, report_unsupported=None):
             wanted = set(want["elements"])
             for unit in (ctx.get("units") or {}).values():
                 element = str(unit.spec.get("element"))
-                if (unit.team == ctx["team"] and unit.spec.get("relation") is None and element in wanted):
+                if (unit.team == ctx["team"] and counted_lineup_unit(unit) and element in wanted):
                     counts[element] = counts.get(element, 0) + 1
             if len(counts) != len(wanted) or max(counts.values() or [0]) > want["max"]:
                 return False

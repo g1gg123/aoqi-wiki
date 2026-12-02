@@ -35,6 +35,15 @@ SKILL_KINDS = ("normal", "ultimate")
 RELATIONS = ("契约", "召唤", "神使", "克隆", "异灵", "天觉契约")
 # 契约精灵：战报路径记作「契约」，阵型代码路径记作「召唤」（背包 sppl 召唤契约精灵），两者同指
 CONTRACT_KINDS = ("契约", "召唤", "天觉契约")
+# 「己阵使用…精灵」计数对象（F 系列 S1，2026-10-21；用户对 E12 的回答）：
+#   计入：上阵主精灵 + 独立占格的契约/召唤精灵（战报「契约」与阵型代码「召唤」同指）；
+#   不计：神使、书灵（不产生战斗单位）、异灵、克隆体、天觉（type=8 召唤，关系种类是「天觉契约」）。
+# 2026-12-02 Wave4：原本只有英雄技开战条件（heroes.counted_units）按这个口径计数，
+# 词条/技能的「己阵使用神X精灵 N 位」谓词（plugins 的 team.god_element*）却把契约精灵排除在外，
+# 导致 bi_44723076993 / bi_44723024834 敌阵 5 只神光只数到 4 只、天命 [造化归一] 不触发
+# （战报铁证：敌方 7662 第 2 次及以后的通灵各自「-18 后 +6」，+6 只可能来自造化归一的
+# 「后续通灵时，获得6点通灵之魂」）。这里把口径提到 model，两处共用同一个常量。
+COUNTED_CONTRACT_KINDS = tuple(kind for kind in CONTRACT_KINDS if kind != "天觉契约")
 # 技能选目标规则的 kind 白名单（第 2 批 E1）。rules/target.py 实现的规则由
 # `rules.target.IMPLEMENTED_KINDS` 反查这份白名单（见 tests/sim/test_generic_gaps_2.py），
 # 新增 kind 时两处都要登记：这里的输入校验与 rules 里的选目标实现。
