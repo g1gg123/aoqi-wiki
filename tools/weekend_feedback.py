@@ -488,15 +488,23 @@ def evaluate(calibration_dir, seeds, min_samples, out_dir, runner=None):
     return code, output, eval_json, eval_md
 
 
-def diagnose(calibration_dir, seeds, out_dir, runner=None):
-    """Step 2b：`pvp_calibration.py diagnose --run-sim` → (code, output, json, md)。"""
+def diagnose(calibration_dir, seeds, out_dir, runner=None, bench_dir=None):
+    """Step 2b：`pvp_calibration.py diagnose --run-sim` → (code, output, json, md)。
+
+    `bench_dir` 会透传成 `--bench-dir`：样本只带 `record_key`/失效的 `real_battle_path` 时，
+    `diagnose` 要按只读方式回查 `<bench_dir>/battles/<record_key>/battle-inspection.json`。
+    不传时用 `pvp_calibration.py` 自己的默认（仓库 data/pvp_benchmarks），行为与旧版一致。
+    """
     runner = runner or run_command
     diag_json = os.path.join(out_dir, "diagnose.json")
     diag_md = os.path.join(out_dir, "diagnose.md")
-    code, output = runner([os.path.join("tools", "pvp_calibration.py"), "diagnose",
-                           "--dir", calibration_dir, "--run-sim",
-                           "--seeds", seeds,
-                           "--out-json", diag_json, "--out-md", diag_md])
+    argv = [os.path.join("tools", "pvp_calibration.py"), "diagnose",
+            "--dir", calibration_dir, "--run-sim",
+            "--seeds", seeds,
+            "--out-json", diag_json, "--out-md", diag_md]
+    if bench_dir:
+        argv += ["--bench-dir", bench_dir]
+    code, output = runner(argv)
     return code, output, diag_json, diag_md
 
 # ---------------------------------------------------------------- 修复单
@@ -831,7 +839,7 @@ def run_pipeline(bench_dir=DEFAULT_BENCH_DIR, calibration_dir=DEFAULT_CALIBRATIO
             raise FeedbackError("pvp_calibration.py eval 失败（退出码 %d）" % code, EXIT_PIPELINE)
         log("Step 2/4：错判归因（--run-sim）……")
         code, output, diag_json, diag_md = diagnose(calibration_dir, seeds, out_dir,
-                                                   runner=runner)
+                                                   runner=runner, bench_dir=bench_dir)
         log(output.rstrip())
         if code != EXIT_OK:
             raise FeedbackError("pvp_calibration.py diagnose 失败（退出码 %d）" % code,

@@ -1132,3 +1132,163 @@ def test_repo_data_dir_not_created():
     if DATA_EXISTED:
         pytest.skip("测试开始时 data/pvp_calibration 已存在（不是本测试创建的，不做断言）")
     assert not os.path.exists(DATA_DIR), "测试不应在仓库 data/pvp_calibration 里写任何东西"
+
+
+
+# ---------------------------------------------------------------- Wave 11C Stage 4.3：diagnose 回查
+
+_INSPECTION_ACTIONS = [
+    {"kind": "skill", "skill_id": 201, "source": {"team_id": 0, "fighter_id": 1,
+                                                  "reported_vigour": 50},
+     "targets": [], "reported_round_number": 1, "raw": {"cti": 0, "cci": 1, "si": 201}},
+    {"kind": "skill", "skill_id": 202, "source": {"team_id": 1, "fighter_id": 9,
+                                                  "reported_vigour": 50},
+     "targets": [], "reported_round_number": 1, "raw": {"cti": 1, "cci": 9, "si": 202}},
+]
+
+
+def _inspection_payload(actions=None):
+    """`battle-inspection.json` 的最小合法形状（顶层 actions 是 real_battle_path 的契约）。"""
+    actions = actions if actions is not None else _INSPECTION_ACTIONS
+    return {"schema_version": 1, "kind": "battle-inspection", "status": "found",
+            "actions": actions, "record_key": "bi_1", "battle_id": 1,
+            "battles": [{"actions": actions}]}
+
+
+def _sim_log(mismatch_at=None):
+    """引擎事件流（形状同 result["log"]）：与真实侧逐条对齐，`mismatch_at` 处改成别的技能号。"""
+    log = []
+    for index, action in enumerate(_INSPECTION_ACTIONS):
+        si = action["skill_id"]
+        if mismatch_at == index:
+            si += 1000
+        log.append({"type": "出手", "actor": "%d:%d" % (action["source"]["team_id"],
+                                                        action["source"]["fighter_id"]),
+                    "skill_id": si, "round": 1, "vigour": 50})
+    return log
+
+
+def _engine_predictor(mismatch_at=None):
+    """模拟 `--run-sim` 的引擎 predictor：同时给概率与引擎事件流。"""
+
+    def predictor(_sample_):
+        return {"predicted_win_prob": 0.9, "sim_battle": {"log": _sim_log(mismatch_at=mismatch_at)}}
+
+    return predictor
+
+
+def _write_inspection(root, record_key, payload=None):
+    """在 tmp_path 下伪造 `<root>/battles/<record_key>/battle-inspection.json`（**只读回查**用）。"""
+    directory = os.path.join(str(root), "battles", record_key)
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "battle-inspection.json")
+    with open(path, "w", encoding="utf-8") as stream:
+        json.dump(payload if payload is not None else _inspection_payload(), stream,
+                  ensure_ascii=False)
+    return path
+
+
+def test_diagnose_backfills_real_battle_from_record_key(tmp_path):
+    """样本只有 `record_key`（没有 real_battle / real_battle_path）→ 只读回查到本地战报。
+
+    这正是 Wave 11C 之前 3 场真实错判全部显示 no_battle_log 的根因之一：
+    样本没内联战报，diagnose 也不去 battles/<record_key>/ 找。
+    """
+    _write_inspection(tmp_path, "bi_1")
+    sample = _sample(actual_winner=1, sample_id="with-key", record_key="bi_1")
+    diagnosis = calib.diagnose_mispredictions(
+        [sample], predictor=_engine_predictor(mismatch_at=0), plugins=FAKE_PLUGINS,
+        bench_dirs=[str(tmp_path)])
+    case = diagnosis["cases"][0]
+    assert case["record_key"] == "bi_1"
+    assert case["degraded"] is None
+    assert case["divergence"]["found"] is True
+    assert case["divergence"]["index"] == 0
+    assert any("回查" in note for note in case["notes"])
+
+
+def test_diagnose_backfills_from_real_battle_path_record_key(tmp_path):
+    """样本只带 `real_battle_path`（指向已失效的绝对路径）→ 用路径里的 record_key 回查。
+
+    `sync-calibration` 写的 absolute path 换机器/换检出就失效，这是第二个真实根因。
+    """
+    _write_inspection(tmp_path, "bi_44722972598")
+    stale = os.path.join(str(tmp_path), "gone", "battles", "bi_44722972598",
+                         "battle-inspection.json")
+    sample = _sample(actual_winner=1, sample_id="stale-path", real_battle_path=stale)
+    diagnosis = calib.diagnose_mispredictions(
+        [sample], predictor=_engine_predictor(mismatch_at=0), plugins=FAKE_PLUGINS,
+        bench_dirs=[str(tmp_path)])
+    case = diagnosis["cases"][0]
+    assert case["record_key"] == "bi_44722972598"
+    assert case["degraded"] is None
+    assert case["divergence"]["found"] is True
+    assert any("real_battle_path 读取失败" in note for note in case["notes"])
+
+
+def test_diagnose_uses_engine_sim_battle_from_predictor():
+    """predictor（`--run-sim` 的引擎）返回的 `sim_battle.log` 必须被用于对齐。
+
+    此前只读 sample["sim_prediction"]，引擎明明跑了却永远拿不到事件流。
+    """
+    real_battle = {"actions": _INSPECTION_ACTIONS}
+
+    def predictor(_sample_):
+        return {"predicted_win_prob": 0.9, "sim_battle": {"log": _sim_log(mismatch_at=1)}}
+
+    sample = _sample(actual_winner=1, sample_id="engine-log", real_battle=real_battle)
+    diagnosis = calib.diagnose_mispredictions([sample], predictor=predictor,
+                                              plugins=FAKE_PLUGINS)
+    case = diagnosis["cases"][0]
+    assert case["degraded"] is None
+    assert case["divergence"]["found"] is True
+    assert case["divergence"]["index"] == 1
+    assert case["divergence"]["real"]["si"] == 202
+    assert case["divergence"]["sim"]["si"] == 1202
+
+
+def test_diagnose_prefers_inline_real_battle_over_backfill(tmp_path):
+    """内嵌 real_battle 优先：本地哪怕也有同名记录，也不去读（顺序与旧口径一致）。"""
+    _write_inspection(tmp_path, "bi_1", _inspection_payload(actions=[]))   # 空 actions＝读不出
+    inline = {"actions": _INSPECTION_ACTIONS}
+    sample = _sample(actual_winner=1, sample_id="inline", record_key="bi_1",
+                     real_battle=inline)
+    diagnosis = calib.diagnose_mispredictions(
+        [sample], predictor=_engine_predictor(mismatch_at=0), plugins=FAKE_PLUGINS,
+        bench_dirs=[str(tmp_path)])
+    case = diagnosis["cases"][0]
+    assert case["degraded"] is None
+    assert not any("回查" in note for note in case["notes"])
+
+
+def test_diagnose_still_degrades_when_nothing_found(tmp_path):
+    """回查也找不到（目录里没有这条 record_key）→ 仍然如实降级成 no_battle_log，不假装有战报。"""
+    sample = _sample(actual_winner=1, sample_id="missing", record_key="bi_404")
+    diagnosis = calib.diagnose_mispredictions(
+        [sample], predictor=lambda _s: 0.9, plugins=FAKE_PLUGINS, bench_dirs=[str(tmp_path)])
+    case = diagnosis["cases"][0]
+    assert case["degraded"] == "no_battle_log"
+    assert case["divergence"] is None
+    assert case["sample_diff"]["has_real_battle"] is False
+
+
+def test_diagnose_backfill_is_read_only(tmp_path):
+    """回查全程只读：跑完之后战报文件内容与 mtime 都不变。"""
+    path = _write_inspection(tmp_path, "bi_1")
+    before = open(path, "rb").read()
+    mtime = os.path.getmtime(path)
+    sample = _sample(actual_winner=1, sample_id="readonly", record_key="bi_1")
+    calib.diagnose_mispredictions([sample], predictor=lambda _s: 0.9, plugins=FAKE_PLUGINS,
+                                  bench_dirs=[str(tmp_path)])
+    assert open(path, "rb").read() == before
+    assert os.path.getmtime(path) == mtime
+
+
+def test_record_key_of_sample_variants():
+    """`_record_key_of_sample`：显式键优先、路径兜底、拿不到就 None（绝不猜）。"""
+    assert calib._record_key_of_sample({"record_key": "bi_9"}) == "bi_9"
+    assert calib._record_key_of_sample({"source_record": "bi_8"}) == "bi_8"
+    assert calib._record_key_of_sample(
+        {"real_battle_path": os.path.join("x", "battles", "bi_7", "battle-inspection.json")}) == "bi_7"
+    assert calib._record_key_of_sample({}) is None
+    assert calib._record_key_of_sample({"real_battle_path": "/tmp/other.json"}) is None

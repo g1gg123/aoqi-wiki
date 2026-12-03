@@ -345,7 +345,11 @@ def cmd_diagnose(args):
             # diagnose_mispredictions 的 predictor 只收 sample；引擎 runner 还要 seeds。
             # evaluation 那边用**原始 runner**（它自己会传 seeds），两边口径必须一致。
             predictor = lambda sample, _runner=engine_runner, _seeds=seed_list: _runner(sample, _seeds)
-    diagnosis = diagnose_mispredictions(samples, predictor=predictor, plugin_dir=plugin_dir)
+    # 回查目录：`--bench-dir` 显式给时只查它；否则由 `diagnose_mispredictions` 走默认顺序
+    # （样本自带 benchmark_dir → 仓库 data/pvp_benchmarks）。
+    bench_dirs = [getattr(args, "bench_dir", None)] if getattr(args, "bench_dir", None) else None
+    diagnosis = diagnose_mispredictions(samples, predictor=predictor, plugin_dir=plugin_dir,
+                                        bench_dirs=bench_dirs)
     if degraded:
         diagnosis["warnings"].insert(0, "实时引擎资源加载失败，本次归因只用样本自带预测值：%s" % degraded)
     evaluation = evaluate_calibration(
@@ -437,6 +441,9 @@ def build_parser():
                            help="用实时引擎重新预测（错判归因才看得到首个分叉）")
     diagnosis.add_argument("--seeds", default="0,1,2", help="跑批种子，逗号分隔（默认 0,1,2）")
     diagnosis.add_argument("--cache", help="官方资源缓存目录（默认仓库 cache/）")
+    diagnosis.add_argument("--bench-dir", default=os.path.join(ROOT, "data", "pvp_benchmarks"),
+                           help="实采基准目录（默认 data/pvp_benchmarks）：样本缺战报时按"
+                                " record_key 只读回查 battles/<record_key>/battle-inspection.json")
     diagnosis.add_argument("--out-json", help="输出 JSON 报告路径")
     diagnosis.add_argument("--out-md", help="输出 Markdown 报告路径")
     diagnosis.set_defaults(func=cmd_diagnose)

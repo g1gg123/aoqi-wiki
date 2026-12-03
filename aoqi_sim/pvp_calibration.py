@@ -1044,6 +1044,16 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
         raise EngineUnavailable("所有种子都失败%s" % ("（首个错误：%s）" % errors[0] if errors else ""))
     wins = sum(1 for row in battles if row["winner"] == WINNER_ATTACKER)
     total = len(battles)
+    # 归因（`diagnose --run-sim`）需要**引擎事件流**才能与真实战报按 (actor, si) 对齐。
+    # 此前这里只放 wins/rounds/battles 摘要，`first_skill_divergence` 拿到空 log 就判成
+    # 「两端都没有 skill 事件」，3 场真实错判因此全部显示 no_battle_log（Wave 11C Stage 4.3）。
+    # 只带**首场**的完整 log：种子再多也只对齐一场，避免把多份 log 混成一条序列。
+    first_log = None
+    for run in runs:
+        found = run.get("first_log")
+        if found:
+            first_log = found
+            break
     return {
         "predicted_win_prob": wins / float(total),
         "wins": wins, "total": total,
@@ -1051,6 +1061,10 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
         "sim_battle": {"wins": [wins, total - wins], "total": total,
                        "rounds": [row.get("rounds") for row in battles],
                        "reasons": sorted({row.get("reason") for row in battles if row.get("reason")}),
+                       "log": first_log,
+                       "log_note": ("首场（种子 %s）的引擎事件流；归因只对齐这一场"
+                                    % (battles[0].get("seed") if battles else None))
+                       if first_log else "引擎没有产出事件流",
                        "battles": [{"seed": row.get("seed"), "winner": row.get("winner"),
                                     "rounds": row.get("rounds"), "reason": row.get("reason")}
                                    for row in battles]},
@@ -1797,8 +1811,85 @@ def _try_probability(value):
         return None, None
 
 
-def _resolve_real_battle(sample, notes):
-    """样本的真实战报：内嵌 real_battle 优先，其次读 real_battle_path。"""
+DEFENDER_INSPECTION_NAME = "battle-inspection.json"
+
+
+def _record_key_of_sample(sample):
+    """样本 → 实采记录键（`record_key` 优先，其次从 `real_battle_path` / `source_record` 推断）。
+
+    `sync-calibration` 写出的样本带的是**绝对路径** `real_battle_path`，指向
+    `<bench>/battles/<record_key>/battle-inspection.json`；路径在别的机器/别的检出上会失效，
+    所以这里再兜一层：从路径最后两级倒推 `record_key`。拿不到返回 None（绝不猜）。
+    """
+    for key in ("record_key", "source_record"):
+        value = sample.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    path = sample.get("real_battle_path")
+    if not isinstance(path, str) or not path.strip():
+        return None
+    normalized = os.path.normpath(path)
+    parent = os.path.basename(os.path.dirname(normalized))
+    leaf = os.path.basename(normalized)
+    # <bench>/battles/<record_key>/battle-inspection.json → record_key
+    if leaf == DEFENDER_INSPECTION_NAME and parent:
+        return parent
+    return None
+
+
+def _benchmark_dirs(sample, bench_dirs=None):
+    """候选基准目录：显式参数优先，其次 `sample` 自带的目录，最后仓库默认 data/pvp_benchmarks。"""
+    out = []
+    for path in list(bench_dirs or ()):
+        if path:
+            out.append(str(path))
+    own = sample.get("benchmark_dir") if isinstance(sample, dict) else None
+    if isinstance(own, str) and own.strip():
+        out.append(own.strip())
+    default_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "data", "pvp_benchmarks")
+    out.append(default_dir)
+    seen, unique = set(), []
+    for path in out:
+        full = os.path.abspath(path)
+        if full not in seen:
+            seen.add(full)
+            unique.append(full)
+    return unique
+
+
+def _inspection_from_benchmark(sample, notes, bench_dirs=None):
+    """按 `record_key` 只读回查 `<bench>/battles/<record_key>/battle-inspection.json`。
+
+    Wave 11C Stage 4.3：32 场真实 PVP 冒烟里 3 场错判全部显示 `no_battle_log`，而战报其实就在
+    本地 `data/pvp_benchmarks/battles/<record_key>/`。根因是样本只带 `real_battle_path`
+    （换机器/换检出就失效）或压根没内联 `real_battle`，`diagnose` 便无从对齐两端。
+
+    **严格只读**：只 `open` 读，绝不写 `data/` 下任何文件；读到的内容走内存回填。
+    `bench_dirs` 为 None 时按 `_benchmark_dirs` 的顺序找，找到第一份带 `actions` 的就用。
+    """
+    record_key = _record_key_of_sample(sample)
+    if not record_key:
+        return None
+    for root in _benchmark_dirs(sample, bench_dirs):
+        path = os.path.join(root, "battles", record_key, DEFENDER_INSPECTION_NAME)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8-sig") as stream:
+                data = json.load(stream)
+        except (OSError, ValueError) as e:
+            notes.append("回查 %s 失败：%s" % (path, e))
+            continue
+        if isinstance(data, dict) and _actions_of(data):
+            notes.append("按 record_key %s 回查本地战报：%s" % (record_key, path))
+            return data
+        notes.append("回查到的 %s 里没有 actions 列表" % path)
+    return None
+
+
+def _resolve_real_battle(sample, notes, bench_dirs=None):
+    """样本的真实战报：内嵌 real_battle > real_battle_path > 按 record_key 只读回查基准目录。"""
     real = sample.get("real_battle")
     if isinstance(real, dict) and _actions_of(real):
         return real
@@ -1809,13 +1900,17 @@ def _resolve_real_battle(sample, notes):
                 data = json.load(stream)
         except (OSError, ValueError) as e:
             notes.append("real_battle_path 读取失败：%s" % e)
-            return None
+            data = None
         if isinstance(data, dict) and _actions_of(data):
             return data
-        notes.append("real_battle_path 读到的文件里没有 actions 列表")
-        return None
-    if real is not None:
+        if data is not None:
+            notes.append("real_battle_path 读到的文件里没有 actions 列表")
+    elif real is not None:
         notes.append("real_battle 没有 actions 列表")
+    # 前两条都不行（含「路径失效」）：按 record_key 只读回查本地基准目录
+    found = _inspection_from_benchmark(sample, notes, bench_dirs)
+    if found is not None:
+        return found
     return None
 
 
@@ -1853,12 +1948,17 @@ def _sample_diff(sample, real_battle, sim_battle):
     }
 
 
-def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=None, plugin_dir=None):
+def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=None, plugin_dir=None,
+                            bench_dirs=None):
     """错判场自动归因 + 「以战养战」待验证清单。
 
     - predicted_winner 与 accuracy 同一套规则（平局 = None，按「未判对」计入错判场，
       但在 case 里标 tie=True 并注明没有方向性分叉）；
     - 有真实战报与模拟日志时按 (actor, si) 对齐，定位首个分叉点；
+    - 真实战报缺失时按 `record_key` **只读**回查 `<bench>/battles/<record_key>/battle-inspection.json`
+      （Wave 11C Stage 4.3：32 场真实 PVP 里 3 场错判此前全部卡在 no_battle_log）；
+    - `bench_dirs` 指定回查用的基准目录（省略时依次试样本自带的 `benchmark_dir` 与仓库
+      `data/pvp_benchmarks`）；单测用 tmp_path 隔离，不碰真实 data/；
     - 只有静态样本时降级输出样本级差异摘要（degraded = "no_battle_log"）；
     - 传 plugins（dict）或 plugin_dir（路径，默认仓库 plugins/）时，只读提取双方出战精灵、
       英雄技（30xxxx）、元能技（50xxxx）与防御之力 bi 里「待验证」的条目，按在错判场中
@@ -1888,18 +1988,19 @@ def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=N
             continue
         prob = None
         origin = None
+        extra = {}
         if isinstance(predictions, dict) and sample_id in predictions:
             prob, _origin = _try_probability(predictions[sample_id])
             origin = "predictions"
         elif predictor is not None:
             try:
-                prob, _extra = _probability_of(predictor(sample))
+                prob, extra = _probability_of(predictor(sample))
                 origin = "predictor"
             except Exception as e:
                 warnings.append("%s：predictor 失败（%s：%s）" % (sample_id, type(e).__name__, e))
                 continue
         if prob is None:
-            prob, _extra = _sample_prediction(sample)
+            prob, extra = _sample_prediction(sample)
             origin = "sample"
         if prob is None:
             continue
@@ -1916,9 +2017,17 @@ def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=N
                 "actual_text": WINNER_TEXT.get(actual), "predicted_winner": predicted,
                 "predicted_text": (WINNER_TEXT.get(predicted) if predicted is not None else "平局（未判对）"),
                 "predicted_win_prob": prob, "prediction_origin": origin,
+                # 实采记录键：修复单靠它把样本 ID 对回 battles/<record_key>/（没有就如实写 None）
+                "record_key": _record_key_of_sample(sample),
                 "tie": predicted is None, "notes": []}
-        real_battle = _resolve_real_battle(sample, case["notes"])
+        real_battle = _resolve_real_battle(sample, case["notes"], bench_dirs=bench_dirs)
+        # 模拟事件流：样本自带优先，其次是**本次实时引擎**刚跑出来的 event log（predictor 返回体里的
+        # sim_battle）。此前只读 sample["sim_prediction"]，`diagnose --run-sim` 明明跑了引擎，
+        # 却因为 sample 是磁盘上的旧内容而永远拿不到 sim_battle——3 场错判因此被误报成
+        # no_battle_log（Wave 11C Stage 4.3）。
         sim_battle = _resolve_sim_battle(sample)
+        if sim_battle is None and isinstance(extra, dict):
+            sim_battle = _resolve_sim_battle({"sim_prediction": extra})
         if real_battle is None or sim_battle is None:
             case["divergence"] = None
             case["degraded"] = "no_battle_log"

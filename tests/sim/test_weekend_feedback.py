@@ -483,3 +483,51 @@ def test_cli_status_and_run_dispatch(tmp_path, monkeypatch, capsys):
     assert wf.main(["status", "--bench-dir", bench, "--calibration-dir", calib, "--json"]) == wf.EXIT_OK
     payload = json.loads(capsys.readouterr().out)
     assert payload["bench"]["total"] == 2
+
+# ---------------------------------------------------------------- Wave 11C Stage 4.3：--bench-dir 透传
+
+def test_diagnose_passes_bench_dir_to_cli(tmp_path):
+    """`bench_dir` 必须透传成 `--bench-dir`：否则 diagnose 找不到 battles/<record_key>/。
+
+    Wave 11C Stage 4.3 的第二个盲区：样本只带 record_key 或失效的绝对 real_battle_path 时，
+    `diagnose` 要按只读方式回查基准目录里的战报；weekend_feedback 不传这个目录就白改。
+    """
+    calls = []
+
+    def runner(argv):
+        calls.append(list(argv))
+        return 0, "ok"
+
+    wf.diagnose(str(tmp_path / "calib"), "0,1", str(tmp_path / "out"), runner=runner,
+                bench_dir=str(tmp_path / "bench"))
+    argv = calls[0]
+    assert "--bench-dir" in argv
+    assert argv[argv.index("--bench-dir") + 1] == str(tmp_path / "bench")
+    assert "--run-sim" in argv
+
+
+def test_diagnose_omits_bench_dir_when_not_given(tmp_path):
+    """不传 `bench_dir` 时命令行与旧版一致（默认走 pvp_calibration 自己的 data/pvp_benchmarks）。"""
+    calls = []
+
+    def runner(argv):
+        calls.append(list(argv))
+        return 0, "ok"
+
+    wf.diagnose(str(tmp_path / "calib"), "0,1", str(tmp_path / "out"), runner=runner)
+    assert "--bench-dir" not in calls[0]
+
+
+def test_run_pipeline_forwards_bench_dir_to_diagnose(tmp_path):
+    """`run_pipeline` 要把 `bench_dir` 一路传给 diagnose（修复单才有真实分叉可写）。"""
+    bench, calib = _bench_and_calib(tmp_path)
+    runner = StubRunner(eval_report(), diag_report([misprediction("pvp-1")]))
+    wf.run_pipeline(bench_dir=bench, calibration_dir=calib,
+                    out_dir=str(tmp_path / "out"),
+                    history_dir=str(tmp_path / "history"), do_sync=False,
+                    runner=runner, log=lambda text: None)
+    diag_calls = [call for call in runner.calls if "diagnose" in " ".join(call)]
+    assert diag_calls
+    argv = list(diag_calls[0])
+    assert "--bench-dir" in argv
+    assert argv[argv.index("--bench-dir") + 1] == bench

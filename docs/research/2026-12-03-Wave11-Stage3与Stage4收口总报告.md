@@ -64,3 +64,24 @@
 > 在真实 PVP 校准集（≥ 20 场）胜负判对率稳定达到 **`≥ 85%–90%`** 之前，前端攻阵推荐维持 **「Wilson 95% 置信区间 + 相对排序（模拟参考）」**。
 
 当前真实 PVP 校准集已达 **32 场 `29/32 = 90.62%`（Brier `0.0966`）**，首次在样本量与准确率上同时满足门槛数值条件；前端 `web/js/recommend/data.js` 暂继续维持诚实参考口径，待周末通过 `python tools/weekend_feedback.py run` 滚动沉淀至 50 场确认稳定后，再由您拍板是否放开置信胜率点值展示。
+
+---
+
+## 五、Wave 11C · Stage 4 深化收口补充（2026-12-03）
+
+在 Wave 11A/11B 提交（`c2ab42a`）基础上，完成 Stage 4 最后四处深水区闭环：
+
+1. **Stage 4.1 对手守阵全链路 `zdl` 透传补齐**：
+   - 全链路审计确认 `capture/*-rank-data.json → arena.opponent_of → air_pvp_export → pvp_calibration.defender_message` 均完整保留 `zdl`（32 场 241 条 `cl[]` 记录 `zdl` 覆盖 100% / `xzdl` 0%），仅最后一环 `aoqi_sim/lineup.py:_opponent_unit` 丢弃了 `xzdl`/`zdl`；
+   - 已在 `aoqi_sim/lineup.py` 补齐显式 `xzdl > 0`（第 1 级）与 `zdl > 0`（第 3 级）透传，并在 `tests/sim/test_stage4_xzdl_fallback.py` 新增对手守阵端到端单测。至此**背包、战报、对手守阵三条路径全部打通三级兜底**。
+2. **Stage 4.3 `diagnose` `no_battle_log` 盲区彻底清零（3 → 0）**：
+   - 根因定位为三点叠加：`real_battle_path` 绝对路径失效、缺按 `record_key` 回查 `battles/<record_key>/battle-inspection.json`、以及 `aoqi_sim/batch.py:run_batch` 与 `aoqi_sim/pvp_calibration.py:engine_predict` 丢弃了首场引擎事件流 `first_log`；
+   - 修复后在 `tools/weekend_feedback.py run --no-sync` 32 场实跑中 `no_battle_log` 降至 **0 次**，历史基线自动滚动命中上一轮快照（新增 0 / 翻盘 0 / 持续 3），3 场持续错判均产出精确首分叉：
+     - `bi_44722972598`（预测 20%）：第 1 条分叉（行动者 `0:2188`，真实技能 `206877` / 模拟技能 `207382`）
+     - `bi_44679182042`（预测 10%）：第 6 条分叉（行动者 `0:2217`，真实技能 `207682` / 模拟技能 `207682`）
+     - `bi_44723417995`（预测 0%）：第 1 条分叉（行动者 `0:2214`，真实技能 `207382` / 模拟技能 `207382`）
+3. **Stage 4.2 `l3*` 元素技与白板未定场终检**：
+   - 确认 `l3tg-a1-1/2` 缺元素技属上游战报协议与当次阵型码不含 `sc.ts`（非 `regen_trial_inputs.py` 解析漏读），且仓库含 `sc.ts` 的 170 个场次与 171 场回归集交集为 0；剩余 13 条白板防御「未定」中 9 条同源于 7580 龙形态伤害乘区，均严守红线不猜值。
+4. **Stage 4.3 7 场阻塞样本守阵只读回查**：
+   - 经 `lookup-defender` 只读核查，7 场 `missing: ["defender"]` 对手（突击者狂暴清涛、墨染清漓、6好65、sppt格斗家、奥空、fgh4、清瀞）均不在现有 7 份 `capture/` 142 名玩家守阵池中，须后续在游戏内查看守阵或抓包补录。
+

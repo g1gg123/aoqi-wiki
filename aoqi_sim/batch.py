@@ -79,8 +79,14 @@ def summarize_units(inp, results):
 
 
 def run_batch(inp, plugins, n, seed, on_battle=None):
-    """跑 n 场（第 i 场种子 seed+i）；单场异常记 error，不影响其他场。"""
+    """跑 n 场（第 i 场种子 seed+i）；单场异常记 error，不影响其他场。
+
+    返回体另带 `first_log`：**第一场成功运行**的引擎事件流（只取引用，不复制、不额外占内存）。
+    归因（`pvp_calibration.engine_predict` → `first_skill_divergence`）靠它与真实战报按
+    (actor, si) 对齐；没有它错判场只能降级成 no_battle_log（Wave 11C Stage 4.3）。
+    """
     battles, results = [], []
+    first_log = None
     wins = [0, 0]
     unsupported_by_unit = {}
     speed_used = None                              # (明细, 先手方, 场次序号, 取值时机, 来源)
@@ -123,6 +129,8 @@ def run_batch(inp, plugins, n, seed, on_battle=None):
                           captured.get("phase"), captured.get("basis"))
         if result is not None:
             results.append(result)
+            if first_log is None:
+                first_log = result.get("log")
             final = result.get("final") or {}
             row.update({"winner": result["winner"], "reason": result["reason"], "rounds": result["rounds"],
                         "alive": [sum(1 for u in one["units"] if u["team"] == t and final.get(u["uid"], {}).get("alive"))
@@ -144,7 +152,8 @@ def run_batch(inp, plugins, n, seed, on_battle=None):
                "speed": speed_summary(speed_used, n, len(ok)),
                # 时代包 ID（Track C 无破坏透出）：缺省回退 lingchu，既有字段名与类型全部不变
                "era": inp.get("era") or default_era_id()}
-    return {"summary": summary, "units": summarize_units(inp, results), "battles": battles}
+    return {"summary": summary, "units": summarize_units(inp, results), "battles": battles,
+            "first_log": first_log}
 
 
 # ---------------------------------------------------------------- P09 全阵速度

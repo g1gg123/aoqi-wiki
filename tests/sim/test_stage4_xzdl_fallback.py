@@ -365,3 +365,48 @@ def test_dragon_awakening_uses_zdl_proxy_top_two():
     assert chosen == {"0:2", "0:3"}
     assert not any("龙尊权能" in item["message"] for item in engine.unsupported_list)
 
+
+def test_opponent_defender_lineup_passes_xzdl_and_zdl_to_fill_power_max(monkeypatch):
+    """Stage 4.1 闭环：对手守阵（16_24_F / 16_6_2 cl[] 结构）经 lineup_from_opponent 透传 xzdl/zdl。
+
+    - 显式正 xzdl → 第 1 级保留（不写 zdl，不被图鉴或 zdl 覆盖）；
+    - 无 xzdl 且图鉴可算（RACE）→ 第 2 级图鉴模板2压过 zdl；
+    - 无 xzdl 且缺图鉴、带正 zdl → 第 3 级 zdl代理生效；
+    - 无 xzdl 且 zdl <= 0 / 缺失 → 保持 None，不臆造。
+    """
+    from aoqi_sim import lineup
+
+    monkeypatch.setattr(
+        lineup, "panel_from_raw",
+        lambda _src, _rec: ({"生命": 100000, "超物攻": 50000, "超魔攻": 0,
+                             "超物防": 10000, "超魔防": 10000, "速度": 1000}, []),
+    )
+    src = _assemble_src()
+    opponent = {
+        "cf": {"ps": "101#102#103#104#0#0#0#0#0"},
+        "records": {
+            101: {"id": 101, "r": ZDL_ONLY_RACE, "xzdl": 41234, "zdl": 31000, "lv": 120},
+            102: {"id": 102, "r": RACE, "xzdl": 0, "zdl": 29999, "lv": 120},
+            103: {"id": 103, "r": ZDL_ONLY_RACE, "zdl": 34567, "lv": 120},
+            104: {"id": 104, "r": ZDL_ONLY_RACE, "zdl": 0, "lv": 120},
+        },
+    }
+    _fmt, units, _prog, _extra, _warnings = lineup.lineup_from_opponent(src, opponent)
+    by_fid = {u["fighter_id"]: u for u in units}
+    assert by_fid[101]["power_max"] == 41234
+    assert "zdl" not in by_fid[101]
+    assert by_fid[102]["zdl"] == 29999
+    assert by_fid[103]["zdl"] == 34567
+    assert "zdl" not in by_fid[104]
+
+    assembled = _assemble(src, units, set(), ())
+    assert by_fid[101]["power_max"] == 41234
+    assert "power_max_source" not in by_fid[101]
+    assert by_fid[102]["power_max"] == _dictionary_value()
+    assert by_fid[102]["power_max_source"]["kind"] == "图鉴模板2"
+    assert by_fid[103]["power_max"] == 34567
+    assert by_fid[103]["power_max_source"]["kind"] == "zdl代理"
+    assert assembled.power_max["1:103"]["proxy"] == 34567
+    assert by_fid[104].get("power_max") is None
+
+

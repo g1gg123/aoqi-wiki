@@ -158,6 +158,15 @@ def _opponent_unit(src, record, slot, warnings):
                 "ultimate": skill_entry(src, _opponent_skill_id(record, "us", pet, "ultSkillNo")),
             },
             "relation": None, "plugins": [], "tags": [], "initial": None}
+    # 极限战斗力三级兜底通道（Wave 11C Stage 4.1）：显式 xzdl > 图鉴模板 2 > zdl代理 > None。
+    # 真实对手抓包（16_24_F / 16_6_2）cl[] 里 100% 带 zdl、0% 带 xzdl，透传给 fill_power_max 兜底。
+    power_max = _number(record.get("xzdl"))
+    if power_max is not None and power_max > 0:
+        unit["power_max"] = power_max
+    else:
+        zdl = _number(record.get("zdl"))
+        if zdl is not None and zdl > 0:
+            unit["zdl"] = zdl
     # 对手面板双攻相等时同样补官方职业攻击类型（真实排行榜守阵里 7629/7535/7536 等约 9.9% 单位命中）
     _fill_attack_kind(src, unit)
     return unit
