@@ -1388,3 +1388,125 @@ def test_record_key_of_sample_variants():
         {"real_battle_path": os.path.join("x", "battles", "bi_7", "battle-inspection.json")}) == "bi_7"
     assert calib._record_key_of_sample({}) is None
     assert calib._record_key_of_sample({"real_battle_path": "/tmp/other.json"}) is None
+# ================================================================ 5c. ses=-1 空放对齐（Wave 13B）
+def test_report_skill_records_marks_skipped_from_execute_code_and_raw_ses():
+    """战报空放的两种写法都要认：`execute_code` 与原始 `raw.ses`；读不到时不算空放。
+
+    变异思路：把 `skipped` 写死 False，前两个断言立刻红；只认 `execute_code` 而不回退
+    `raw.ses`，第 2 条立刻红。
+    """
+    actions = [
+        {"kind": "skill", "skill_id": 207381, "execute_code": -1,
+         "source": {"team_id": 0, "fighter_id": 2181}, "targets": []},
+        {"kind": "skill", "skill_id": 207588, "raw": {"ses": -1},
+         "source": {"team_id": 0, "fighter_id": 2207}, "targets": []},
+        {"kind": "skill", "skill_id": 207409, "execute_code": 1,
+         "source": {"team_id": 1, "fighter_id": 2584}, "targets": []},
+        {"kind": "skill", "skill_id": 207380,
+         "source": {"team_id": 1, "fighter_id": 2597}, "targets": []},
+    ]
+    records = calib._report_skill_records(actions)
+    assert [record["skipped"] for record in records] == [True, True, False, False]
+    assert [record["execute_code"] for record in records] == [-1, -1, 1, None]
+    # 旧字段一字不改
+    assert [(record["actor"], record["si"]) for record in records] == [
+        ("0:2181", 207381), ("0:2207", 207588), ("1:2584", 207409), ("1:2597", 207380)]
+
+
+def test_sim_skill_records_emits_skipped_record_for_skip_event():
+    """模拟侧「跳过出手」收成一条 `skipped=True`、无技能号、无目标的空放记录。
+
+    变异思路：删掉 `跳过出手` 分支，条数与 `skipped` 全部断言红。
+    """
+    log = [
+        {"type": "出手", "actor": "0:2212", "skill_id": 207617, "vigour": 130},
+        {"type": "伤害", "actor": "0:2212", "target": "1:1364", "value": 100},
+        {"type": "跳过出手", "unit": "0:2181", "reason": "灵力枷锁"},
+        {"type": "出手", "actor": "1:2584", "skill_id": 207409, "vigour": 130},
+    ]
+    records = calib._sim_skill_records(log)
+    assert len(records) == 3
+    assert records[1]["actor"] == "0:2181" and records[1]["skipped"] is True
+    assert records[1]["si"] is None and records[1]["targets"] == []
+    assert records[1]["skip_reason"] == "灵力枷锁"
+    assert records[0]["skipped"] is False and records[0]["damage_targets"] == 1
+    assert records[2]["actor"] == "1:2584" and records[2]["skipped"] is False
+
+
+def test_first_divergence_pairs_real_skipped_with_sim_skip():
+    """同角色 `ses=-1` vs 模拟「跳过出手」= 同一空放回合，不报假分叉（Wave 13B 主用例）。
+
+    形状取自 `bi_44723417995` #013/#014/#015：真实 #013 是 `0:2181` 空放（ses=-1）、
+    #014 `1:2584` 常规、#015 `1:2597` 额外出手；模拟第 5 手是 `0:2181` 跳过出手、
+    第 6/7 手与真实一致。旧口径会在第 5 手报「行动者分叉 0:2181 → 1:2584」。
+    """
+    real = {"actions": [
+        {"kind": "skill", "skill_id": 207617, "execute_code": 1,
+         "source": {"team_id": 0, "fighter_id": 2212}, "targets": []},
+        {"kind": "skill", "skill_id": 207381, "execute_code": -1,
+         "source": {"team_id": 0, "fighter_id": 2181}, "targets": []},
+        {"kind": "skill", "skill_id": 207409, "execute_code": 1,
+         "source": {"team_id": 1, "fighter_id": 2584}, "targets": []},
+        {"kind": "skill", "skill_id": 207380, "execute_code": 1,
+         "source": {"team_id": 1, "fighter_id": 2597}, "targets": []},
+    ]}
+    sim = {"log": [
+        {"type": "出手", "actor": "0:2212", "skill_id": 207617, "vigour": 130},
+        {"type": "跳过出手", "unit": "0:2181", "reason": "灵力枷锁"},
+        {"type": "出手", "actor": "1:2584", "skill_id": 207409, "vigour": 130},
+        {"type": "出手", "actor": "1:2597", "skill_id": 207380, "vigour": 130},
+    ]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is False
+    assert "完全一致" in divergence["reason"]
+
+
+def test_first_divergence_keeps_skipped_mismatch_when_sim_actually_acted():
+    """反向保护：真实空放、模拟真的出了手 ⇒ 仍报分叉（不把真差异洗成一致）。
+
+    变异思路：把「两侧都空放才放行」改成「只要有一侧空放就放行」，本测试立刻红。
+    """
+    real = {"actions": [
+        {"kind": "skill", "skill_id": 207381, "execute_code": -1,
+         "source": {"team_id": 0, "fighter_id": 2181}, "targets": []},
+    ]}
+    sim = {"log": [
+        {"type": "出手", "actor": "0:2181", "skill_id": 207381, "vigour": 130},
+    ]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is True
+    assert divergence["index"] == 0
+    fields = {item["field"]: item for item in divergence["fields"]}
+    assert fields["空放"]["real"] is True and fields["空放"]["sim"] is False
+
+
+def test_first_divergence_skipped_mismatch_other_actor_still_reports():
+    """真实空放、模拟在同一位置换成了别的角色 ⇒ 仍报行动者分叉。"""
+    real = {"actions": [
+        {"kind": "skill", "skill_id": 207381, "execute_code": -1,
+         "source": {"team_id": 0, "fighter_id": 2181}, "targets": []},
+    ]}
+    sim = {"log": [
+        {"type": "跳过出手", "unit": "0:2207", "reason": "灵力枷锁"},
+    ]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is True
+    assert divergence["diverged_field"] == "actor"
+
+
+def test_sim_skill_records_without_skip_is_byte_identical():
+    """没有「跳过出手」事件时，输出与旧版逐字相同（只多 `skipped` 一个字段）。"""
+    log = [
+        {"type": "出手", "actor": "0:1", "skill_id": 101, "vigour": 100},
+        {"type": "伤害", "actor": "0:1", "target": "1:1", "value": 500, "critical": True},
+        {"type": "状态", "unit": "0:1", "name": "待发连携"},
+    ]
+    records = calib._sim_skill_records(log)
+    assert len(records) == 1
+    record = records[0]
+    assert record["actor"] == "0:1" and record["si"] == 101
+    assert record["damage_targets"] == 1
+    assert record["statuses"] == ["待发连携"]
+    assert record["skipped"] is False
+    assert "skip_reason" not in record          # 只在空放记录上出现
+

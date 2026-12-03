@@ -1223,6 +1223,12 @@ def _report_skill_records(actions, roles=None):
     `roles` 可选：`{uid: (team, base_race_id, slot)}`（见 `_real_fighter_roles`）。
     传了就顺带记 `role_key`，供 `first_skill_divergence` 做伴生 uid 归一；
     不传时行为与旧版逐字一致（只多一个恒为 None 的字段）。
+
+    Wave 13B（纯观测层）补 `skipped`：战报 `execute_code == -1`（服务端原始返回码 `ses == -1`）
+    表示这次技能没有成功执行（空放，通常是 [灵力枷锁]/[无法行动]）。模拟侧同一时点是引擎的
+    「跳过出手」事件 —— 两者是同一个空放回合，观测层必须对齐，否则每个空放都会被误报成
+    「行动者分叉」（Wave 13 专题 1.2：`bi_44723417995` 第 5 手）。这里只**记录**事实，
+    不改变任何预测值与过滤条件；两个字段都读不到时 `skipped=False`（与旧版逐字一致）。
     """
     records = []
     for action in actions or []:
@@ -1232,6 +1238,10 @@ def _report_skill_records(actions, roles=None):
         raw = action.get("raw") or {}
         actor = _uid_text(source.get("team_id", raw.get("cti")), source.get("fighter_id", raw.get("cci")))
         si = _as_int(action.get("skill_id", raw.get("si")))
+        # 空放标记：优先 action.execute_code，其次原始记录 raw.ses；都读不到时 None（= 不知道）
+        execute_code = _as_int(action.get("execute_code"))
+        if execute_code is None:
+            execute_code = _as_int(raw.get("ses"))
         targets = []
         for target in action.get("targets") or []:
             if not isinstance(target, dict):
@@ -1250,6 +1260,7 @@ def _report_skill_records(actions, roles=None):
                         "round": action.get("reported_round_number"),
                         "targets": targets, "damage_targets": _damage_target_count(targets),
                         "statuses": _statuses_of(action),
+                        "skipped": execute_code == -1, "execute_code": execute_code,
                         "role_key": (roles or {}).get(actor)})
     return records
 
@@ -1259,6 +1270,11 @@ def _sim_skill_records(log, roles=None):
 
     `roles` 可选：`{uid: (team, base_race_id, slot)}`（见 `_sim_unit_roles`）；
     不传时与旧版逐字一致。
+
+    Wave 13B（纯观测层）：`type == "跳过出手"`（引擎 `_skip_action` 判定无法行动）也收成
+    一条**空放记录**（`skipped=True`、`si=None`、无目标），与战报侧 `ses == -1` 的空放一一
+    对应。该记录不接管后续「伤害」「状态」事件（`current` 置空），因此对没有空放的日志，
+    输出与旧版逐字相同。
     """
     records = []
     current = None
@@ -1270,8 +1286,18 @@ def _sim_skill_records(log, roles=None):
             current = {"index": len(records), "actor": event.get("actor"),
                        "si": _as_int(event.get("skill_id")), "vigour": event.get("vigour"),
                        "round": event.get("round"), "targets": [], "damage_targets": 0,
-                       "statuses": [], "role_key": (roles or {}).get(event.get("actor"))}
+                       "statuses": [], "skipped": False,
+                       "role_key": (roles or {}).get(event.get("actor"))}
             records.append(current)
+            continue
+        if kind == "跳过出手":              # 空放：与战报 ses == -1 同一时点（Wave 13B）
+            unit = event.get("unit")
+            current = None
+            records.append({"index": len(records), "actor": unit, "si": None, "vigour": None,
+                            "round": event.get("round"), "targets": [], "damage_targets": 0,
+                            "statuses": [], "skipped": True,
+                            "skip_reason": event.get("reason"),
+                            "role_key": (roles or {}).get(unit)})
             continue
         if current is None:
             continue
@@ -1425,6 +1451,22 @@ def _same_action_record(left, right, real_roles=None, sim_roles=None):
     已知边界：异灵与持有者同格，若一方是持有者、另一方是异灵且技能号相同，也会判为同一行动
     （「同队同角色」口径的固有近似；只影响观测层分叉定位，不影响任何预测值）。
     """
+    # Wave 13B：空放对齐（纯观测层）。真实 `ses == -1` 的空放与模拟的「跳过出手」是同一个
+    # 空放回合：真实侧带技能号（服务端记下了它本想放的技能）、模拟侧 si 为 None，字面永远不同。
+    # 这段必须**排在字面比较之前**：真实空放、模拟真的出了手时，字面 (actor, si) 可能相同，
+    # 但那是真差异（模拟没把这次出手判成空放），必须照旧报分叉。
+    left_skipped = bool(left.get("skipped"))
+    right_skipped = bool(right.get("skipped"))
+    if left_skipped or right_skipped:
+        if left_skipped != right_skipped:       # 一侧空放、另一侧真出手 ⇒ 分叉（不猜）
+            return False
+        left_uid = left.get("actor") or ""
+        right_uid = right.get("actor") or ""
+        if left_uid and left_uid == right_uid:
+            return True
+        left_key = (real_roles or {}).get(left.get("actor"))
+        right_key = (sim_roles or {}).get(right.get("actor"))
+        return left_key is not None and left_key == right_key
     if (left.get("actor"), left.get("si")) == (right.get("actor"), right.get("si")):
         return True
     if left.get("si") is None or right.get("si") is None or left.get("si") != right.get("si"):
@@ -1503,6 +1545,9 @@ def _compare_skill_records(real, sim):
     return [
         {"field": "行动者", "real": (real or {}).get("actor"), "sim": (sim or {}).get("actor")},
         {"field": "技能号", "real": (real or {}).get("si"), "sim": (sim or {}).get("si")},
+        {"field": "空放", "real": bool((real or {}).get("skipped")),
+         "sim": bool((sim or {}).get("skipped")),
+         "note": "战报 execute_code/ses == -1 = 这次技能没有成功执行；模拟侧对应引擎「跳过出手」事件"},
         {"field": "出手前气势", "real": (real or {}).get("vigour"), "sim": (sim or {}).get("vigour")},
         {"field": "目标", "real": real_targets or None, "sim": sim_targets or None,
          "note": ("含纯状态/增益目标，不能当打击面；实际打击面看下一行"
