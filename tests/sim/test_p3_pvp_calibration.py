@@ -498,6 +498,102 @@ def test_first_divergence_identical_and_empty():
     assert "都没有" in empty["reason"]
 
 
+
+# ================================================================ 5b. 伴生 uid 归一（Wave 12-B2）
+def test_base_of_mapping_follows_group_race_chain():
+    """图鉴 groupRaceId 链归本体；缺图鉴时返回空表（调用方回落到原始 race_id）。"""
+    src = {"dictionary": {
+        "7682": {"raceId": 7682},
+        "7683": {"raceId": 7683, "groupRaceId": 7682},
+        "7684": {"raceId": 7684, "groupRaceId": 7683},
+        "9001": {"raceId": 9001, "groupRaceId": 9001},
+    }}
+    mapping = calib.base_of_mapping(src)
+    assert mapping[7682] == 7682
+    assert mapping[7683] == 7682
+    assert mapping[7684] == 7682          # 链式归到根
+    assert mapping[9001] == 9001          # 自指停在自身
+    assert calib.base_of_mapping(None) == {}
+    assert calib.base_of_mapping({}) == {}
+
+
+def test_role_key_requires_team_race_slot():
+    """角色键 (team, base_race_id, slot)：缺任一项不建键，避免「同队同本体」被误并。"""
+    assert calib._role_key(0, 7682, 2) == (0, 7682, 2)
+    assert calib._role_key(0, 7683, 2, {7683: 7682}) == (0, 7682, 2)
+    assert calib._role_key(0, 7682, None) is None
+    assert calib._role_key(None, 7682, 2) is None
+    assert calib._role_key(0, None, 2) is None
+
+
+def test_first_divergence_matches_engine_companion_uid_by_role():
+    """引擎自建伴生 uid（`0:2216#克隆1`）与战报 uid（`0:2217`）同角色同技能号 ⇒ 不算分叉。
+
+    变异思路：把 `_same_action_record` 的归一分支删掉，本测试立刻红（会报第 0 条 actor 分叉）。
+    """
+    real = {"fighters": [{"team_id": 0, "fighter_id": 2216, "race_id": 7682, "position": {"x": 1, "y": 0}},
+                         {"team_id": 0, "fighter_id": 2217, "race_id": 7682, "position": {"x": 2, "y": 0}}],
+            "actions": [{"kind": "skill", "skill_id": 207682,
+                         "source": {"team_id": 0, "fighter_id": 2217}, "targets": []},
+                        {"kind": "skill", "skill_id": 207682,
+                         "source": {"team_id": 0, "fighter_id": 2216}, "targets": []}]}
+    sim = {"log": [
+        # 引擎自建克隆体的身份来自「伴生」事件（race_id / slot 与战报同角色）
+        {"type": "伴生", "unit": "0:2216#克隆1", "kind": "克隆", "owner": "0:2216",
+         "slot": 2, "race_id": 7682},
+        {"type": "出手", "actor": "0:2216#克隆1", "skill_id": 207682, "vigour": 230},
+        {"type": "出手", "actor": "0:2216", "skill_id": 207682, "vigour": 130}]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is False
+    assert "完全一致" in divergence["reason"]
+
+
+def test_first_divergence_keeps_actor_diff_with_different_race():
+    """角色键不同（同格但不同本体）仍然算分叉，且带上归一字段。"""
+    real = {"fighters": [{"team_id": 0, "fighter_id": 2188, "race_id": 7721, "position": {"x": 0, "y": 0}}],
+            "actions": [{"kind": "skill", "skill_id": 206877,
+                         "source": {"team_id": 0, "fighter_id": 2188}, "targets": []}]}
+    sim = {"log": [{"type": "伴生", "unit": "0:2181#异灵", "kind": "异灵", "owner": "0:2181",
+                    "slot": 3, "race_id": 7381},
+                   {"type": "出手", "actor": "0:2181#异灵", "skill_id": 207382, "vigour": 0}],
+           "units": [{"uid": "0:2181", "team": 0, "race_id": 7380, "slot": 3},
+                     {"uid": "0:2188", "team": 0, "race_id": 7721, "slot": 0}]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is True
+    assert divergence["index"] == 0
+    assert divergence["real_actor"] == "0:2188"
+    assert divergence["sim_actor"] == "0:2181#异灵"
+    assert divergence["actor_role_key"] is None
+    assert divergence["actor_roles"]["real"] == [0, 7721, 0]
+    assert divergence["actor_roles"]["sim"] == [0, 7381, 3]
+
+
+def test_first_divergence_sim_companion_role_from_log_event():
+    """模拟侧伴生 uid 的身份从「伴生」事件补齐（带 race_id / slot）。"""
+    log = [{"type": "伴生", "unit": "0:2216#克隆1", "kind": "克隆", "owner": "0:2216",
+            "slot": 2, "race_id": 7682},
+           {"type": "出手", "actor": "0:2216#克隆1", "skill_id": 207682, "vigour": 230}]
+    sim = {"log": log}
+    roles = calib._sim_unit_roles([], log, None)
+    assert roles["0:2216#克隆1"] == (0, 7682, 2)
+    real = {"fighters": [{"team_id": 0, "fighter_id": 2217, "race_id": 7682, "position": {"x": 2, "y": 0}}],
+            "actions": [{"kind": "skill", "skill_id": 207682,
+                         "source": {"team_id": 0, "fighter_id": 2217}, "targets": []}]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is False
+
+
+def test_first_divergence_without_roles_keeps_old_behaviour():
+    """既不传图鉴也没有 fighters/units 时，归一不生效、行为与旧版逐字一致。"""
+    real = {"actions": [{"kind": "skill", "skill_id": 207682,
+                         "source": {"team_id": 0, "fighter_id": 2217}, "targets": []}]}
+    sim = {"log": [{"type": "出手", "actor": "0:2216#克隆1", "skill_id": 207682, "vigour": 230}]}
+    divergence = calib.first_skill_divergence(real, sim)
+    assert divergence["found"] is True
+    assert divergence["diverged_field"] == "actor"
+    assert divergence["actor_role_key"] is None
+
+
 def test_diagnose_captures_first_divergence():
     sample = _sample(actual_winner=1, sample_id="bad-1",
                      sim_prediction={"predicted_win_prob": 0.9, "sim_battle": _sim_battle()},

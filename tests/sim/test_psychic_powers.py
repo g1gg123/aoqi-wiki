@@ -242,9 +242,13 @@ def test_wudi_power_consumes_once_and_applies_the_correct_branch(dead, expected)
     eng.fire("出手前", actor=owner)
     assert eng.counter(owner.uid, "无敌之力") == 0
     assert eng.statuses.has(owner.uid, expected)
-    crit = eng.statuses.get(owner.uid, "暴击率提升")
-    assert crit.params["value"] == 0.5
-    assert crit.max_stacks == 1 and crit.duration == {"unit": "出手", "left": 1}
+    # 2026-12-03 Wave12 Batch A：暴击率提升 → 引擎原生[暴击蓄力]（按份消耗、每次出手最多吃一份、
+    # 取数值最高的一份，见 engine._consume_critical_charge），不再是常驻暴击率加成。
+    crit = eng.statuses.get(owner.uid, "暴击蓄力")
+    assert crit is not None and crit.params["value"] == 0.5
+    assert crit.charges == 1 and crit.max_stacks == 1
+    # [暴击蓄力] 不写 duration（与 6510/307434 一致）：它按 charges 消耗，不按回合递减
+    assert crit.duration is None
     if dead:
         assert eng.statuses.get(owner.uid, "暴伤提升").params["value"] == 0.4
         assert not eng.statuses.has(owner.uid, "广域打击")

@@ -2,12 +2,20 @@
   "id": "词条:焚寂之力",
   "name": "焚寂之力",
   "status": "待验证",
-  "source": {"kind": "官方词条", "name": "焚寂之力"},
-  "note": "只实现出手前的暴伤提升；攻击不触发格挡仍未建模",
+  "source": {"kind": "官方词条", "name": "焚寂之力",
+   "text": "出手前，获得[暴伤提升·100%]（持续1次出手），且攻击不会触发格挡"},
+  "note": "官方原文见 source.text（docs/research/2026-10-08-专用状态第2批C1规格.md 第 322 行；由 6847 次元龙天命 926847「出手前，若敌阵死亡精灵数量小于等于1位，则获得1次[炎统之力]，否则获得1次[焚寂之力]」发放，见 aoqi_sim/clauses.py 的转换分支）。2026-12-03 Wave12 Batch A：在原有 `暴伤提升`（params.value 1.0，持续 1 次出手）旁补齐第二个原生状态 `无视格挡`（duration 出手/1）——engine.strike 里 `no_block = statuses.has(actor, \"无视格挡\")` 让本段不做格挡判定、也不让目标消耗[格挡之力]；出手前挂上即可覆盖本次出手的全部攻击段。待验证：多段攻击时是否每段都无视格挡（按状态持续整次出手实现）；[暴伤提升·100%] 与其它来源的同名状态按 mods 的「名称+数值+来源」口径合并，见机制卡 L3-叠加。",
   "triggers": [
-    {"when": "出手前", "if": {"actor.is_owner": true}, "target": "自身", "do": [
-      {"effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"], "max_stacks": 1,
-       "params": {"value": 1.0}, "duration": {"unit": "出手", "left": 1}}
-    ]}
+    {
+      "when": "出手前",
+      "if": {"actor.is_owner": true},
+      "target": "自身",
+      "do": [
+        {"effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"], "max_stacks": 1,
+         "params": {"value": 1.0}, "duration": {"unit": "出手", "left": 1}},
+        {"effect": "加状态", "name": "无视格挡", "tags": ["正面"], "max_stacks": 1,
+         "duration": {"unit": "出手", "left": 1}}
+      ]
+    }
   ]
 }

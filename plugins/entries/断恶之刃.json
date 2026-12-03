@@ -2,15 +2,45 @@
   "id": "词条:断恶之刃",
   "name": "断恶之刃",
   "status": "待验证",
-  "source": {"kind": "官方词条", "name": "断恶之刃"},
+  "source": {
+    "kind": "官方词条",
+    "name": "断恶之刃",
+    "text": "释放超杀前，若自身与自身的契约精灵都满血，则获得[广域打击·3]（持续1次出手；仅触发1次）"
+  },
   "activate_on_gain": true,
-  "note": "官方原文：释放超杀前，若自身与自身的契约精灵都满血，则获得[广域打击·3]（持续1次出手；仅触发1次）。已建模：超杀出手前、自身满血、携带契约精灵时获得[广域打击·3]（params.value 3，持续 1 次出手，整场仅 1 次）。未建模：「自身的契约精灵都满血」——引擎没有「聚合己阵多只契约精灵生命比例」的条件/计数积木（条件只有 owner.hp_full 与单目标的 hp_rate 筛选，触发器条件不能跨目标聚合），负向写法「任一契约精灵未满血则本次不触发」也无法表达；当前按「自身满血 + 携带契约精灵」发放，契约精灵受伤时仍可能多触发一次（整场仍只 1 次）。待验证：多条契约精灵/召唤物是否都算「自身的契约精灵」；超杀被闪避/免疫时是否照常触发；[广域打击]本身「每次出手扣几点」见机制卡 L2-广域打击（本插件只负责按条件授予）。",
+  "note": "官方原文：释放超杀前，若自身与自身的契约精灵都满血，则获得[广域打击·3]（持续1次出手；仅触发1次）\n\n官方原文见 source.text（output/lingchu.json 的 entries「断恶之刃」，referenced_by 927664：正义 7664 天命「3.若携带契约精灵，则在进入战斗时，获得1次[死亡复生·50%]、1次[暴击蓄力·100%]、[断恶之刃]」）。2026-12-03 Wave12 Batch A：条件「自身与自身的契约精灵都满血」原先只实现了一半（`owner.hp_full` + `owner.has_contract`），契约精灵受伤时仍可能触发；现补上引擎新增的通用条件 `owner.contracts_hp_full`——按 `relation.owner == owner.uid` 且 `relation.kind ∈ model.CONTRACT_KINDS`（契约/召唤/天觉契约）找出属于持有者的契约单位，**至少 1 只且全部存活满血**才为 true。三个条件并存（`owner.hp_full` + `owner.has_contract` + `owner.contracts_hp_full`）后，语义与原文完全对齐；`limit.per_battle: 1` 仍是整场只发 1 次。待验证：多只契约精灵时是否都算「自身的契约精灵」（本实现要求全部满血）；超杀被闪避/免疫时是否照常触发；[广域打击]本身「每次出手扣几点」见机制卡 L2-广域打击（本插件只负责按条件授予）。",
   "triggers": [
-    {"when": "出手前",
-     "if": {"actor.is_owner": true, "skill.kind": "ultimate", "owner.hp_full": true,
-            "owner.has_contract": true, "owner.status": "断恶之刃"},
-     "target": "自身", "limit": {"per_battle": 1},
-     "do": [{"effect": "加状态", "name": "广域打击", "tags": ["正面"], "max_stacks": 1,
-             "params": {"value": 3}, "duration": {"unit": "出手", "left": 1}}]}
+    {
+      "when": "出手前",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate",
+        "owner.hp_full": true,
+        "owner.has_contract": true,
+        "owner.contracts_hp_full": true,
+        "owner.status": "断恶之刃"
+      },
+      "target": "自身",
+      "limit": {
+        "per_battle": 1
+      },
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "广域打击",
+          "tags": [
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 3
+          },
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          }
+        }
+      ]
+    }
   ]
 }

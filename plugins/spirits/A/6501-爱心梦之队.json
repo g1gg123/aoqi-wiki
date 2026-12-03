@@ -2,26 +2,101 @@
   "id": "精灵:6501:幻梦成真",
   "name": "爱心幻梦成真",
   "status": "待验证",
-  "source": {"kind": "官方天命与超杀", "text": "获得[幻梦成真]后获得[爱心泉涌]；回合结束治疗；超杀治疗并吸收通灵之魂"},
-  "note": "[爱心泉涌]持续3个己阵完整回合；40%阈值按被治疗者生命比例计算并允许复活。",
+  "source": {
+    "kind": "官方天命与超杀",
+    "text": "获得[幻梦成真]后获得[爱心泉涌]；回合结束治疗；超杀治疗并吸收通灵之魂"
+  },
+  "note": "[爱心泉涌]持续3个己阵完整回合；40%阈值按被治疗者生命比例计算并允许复活。2026-12-03 Wave12 Batch A：官方原文触发器的「恢复**自身**20%/50%基础生命值上限」（触发器 #2/#3）里的「自身」= 效果来源（6501 爱心梦之队本体），不是被治疗者；旧实现不写 base，引擎按**被治疗者自己**的面板生命算量。现给两处 `回血` 都补上 `\"base\": \"owner\"`，并同步补齐 aoqi_sim/effects.py 里`base_hp_rate_by_target_hp` 分支的 base 支持（此前只有 `base_hp_rate` 分支读 base）。分档阈值不变：仍按被治疗者自己的当前生命比例选 20%/40%。见 tests/sim/test_trial_e21.py 里「回血带 base=owner」的既有断言（同一口径的另一处实现）。",
   "register": [
-    {"races": [6501], "text": "获得[幻梦成真]后，获得[爱心泉涌]（持续3个己阵完整回合）"},
-    {"races": [6501], "text": "己阵完整回合结束后，爱心令己阵生命值最低的2位精灵（包含死亡精灵）恢复自身20%基础生命值上限的生命值（若目标当前生命值小于等于其生命值上限的40%，则恢复比例强化至40%）"},
-    {"races": [6501], "text": "出手后，令己阵生命最低1位精灵恢复自身50%基础生命值上限的生命值（可触发3次），然后每有1位存活的灵初梦之队精灵就吸收敌阵1点通灵之魂（最多5点）"}
+    {
+      "races": [
+        6501
+      ],
+      "text": "获得[幻梦成真]后，获得[爱心泉涌]（持续3个己阵完整回合）"
+    },
+    {
+      "races": [
+        6501
+      ],
+      "text": "己阵完整回合结束后，爱心令己阵生命值最低的2位精灵（包含死亡精灵）恢复自身20%基础生命值上限的生命值（若目标当前生命值小于等于其生命值上限的40%，则恢复比例强化至40%）"
+    },
+    {
+      "races": [
+        6501
+      ],
+      "text": "出手后，令己阵生命最低1位精灵恢复自身50%基础生命值上限的生命值（可触发3次），然后每有1位存活的灵初梦之队精灵就吸收敌阵1点通灵之魂（最多5点）"
+    }
   ],
   "triggers": [
-    {"when": "获得状态后", "if": {"event.status": "幻梦成真", "target.is_owner": true},
-     "target": "自身", "do": [{"effect": "加状态", "name": "爱心泉涌",
-       "duration": {"unit": "完整回合", "left": 3}, "tags": ["正面", "灵初"]}]},
-    {"when": "完整回合结束后", "if": {"event.side": "己阵", "owner.status": "爱心泉涌"},
-     "target": "己阵生命值最低2位",
-     "do": [{"effect": "回血", "base_hp_rate_by_target_hp":
-       {"threshold": 0.4, "at_or_below": 0.4, "above": 0.2}, "revive": true}]},
-    {"when": "出手结算后", "if": {"actor.is_owner": true, "skill.kind": "ultimate"},
-     "target": "己阵生命值最低1位", "do": [
-       {"effect": "回血", "base_hp_rate": 0.5, "revive": true},
-       {"effect": "吸收阵营资源", "resource": "通灵之魂",
-        "value_from_team_count": {"tag": "灵初梦之队", "max": 5, "alive": true}}],
-     "limit": {"per_battle": 3}}
+    {
+      "when": "获得状态后",
+      "if": {
+        "event.status": "幻梦成真",
+        "target.is_owner": true
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "加状态",
+          "name": "爱心泉涌",
+          "duration": {
+            "unit": "完整回合",
+            "left": 3
+          },
+          "tags": [
+            "正面",
+            "灵初"
+          ]
+        }
+      ]
+    },
+    {
+      "when": "完整回合结束后",
+      "if": {
+        "event.side": "己阵",
+        "owner.status": "爱心泉涌"
+      },
+      "target": "己阵生命值最低2位",
+      "do": [
+        {
+          "effect": "回血",
+          "base_hp_rate_by_target_hp": {
+            "threshold": 0.4,
+            "at_or_below": 0.4,
+            "above": 0.2
+          },
+          "revive": true,
+          "base": "owner"
+        }
+      ]
+    },
+    {
+      "when": "出手结算后",
+      "if": {
+        "actor.is_owner": true,
+        "skill.kind": "ultimate"
+      },
+      "target": "己阵生命值最低1位",
+      "do": [
+        {
+          "effect": "回血",
+          "base_hp_rate": 0.5,
+          "revive": true,
+          "base": "owner"
+        },
+        {
+          "effect": "吸收阵营资源",
+          "resource": "通灵之魂",
+          "value_from_team_count": {
+            "tag": "灵初梦之队",
+            "max": 5,
+            "alive": true
+          }
+        }
+      ],
+      "limit": {
+        "per_battle": 3
+      }
+    }
   ]
 }

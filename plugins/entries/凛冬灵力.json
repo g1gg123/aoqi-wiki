@@ -2,15 +2,89 @@
   "id": "词条:凛冬灵力",
   "name": "凛冬灵力",
   "status": "待验证",
-  "source": {"kind": "官方词条", "name": "凛冬灵力"},
+  "source": {
+    "kind": "官方词条",
+    "name": "凛冬灵力",
+    "text": "攻击或受到攻击后，消耗所有[凛冬灵力]，每消耗1点就吸收敌阵2点通灵之魂（若自身是天觉契约兽，则削弱至吸收1点通灵之魂）"
+  },
   "activate_on_gain": true,
-  "note": "攻击或受到攻击后，消耗全部[凛冬灵力]（单位计数器，每个大回合最多获得 6 点），每消耗 1 点就吸收敌阵 2 点通灵之魂（敌阵剩余不足时按剩余量吸收；若自身是天觉契约兽则每点只吸收 1 点——天觉者身份条件未建模，这里按 2 点/点记，写明假设）。「受到攻击后」按每个受击段判定，第一段就会把点数全部消耗，因此同一出手的后续段不再触发。待验证。",
+  "note": "官方原文见 source.text（output/lingchu.json 的 entries「凛冬灵力」，referenced_by 927607：阿里阿德涅 7607 天命「3.己阵完整回合结束后，若自身存活，获得1点[凛冬灵力]（每个大回合可触发6次）」）。2026-12-03 Wave12 Batch A 订正：原文的「若自身是天觉契约兽，则削弱至吸收1点通灵之魂」原先未建模（旧 note 写明按 2 点/点记）；现把两组触发器拆成**互斥两档**——① owner.relation_kind = 「天觉契约」⇒ 每点吸收 1 点；② owner.relation_kind_not = 「天觉契约」⇒ 每点吸收 2 点。两档是同一关系种类字段的正反两面，天然互斥且覆盖全部情况（上阵主精灵的 relation 为 None，不属于「天觉契约」，落第 ② 档按 2 点/点结算）。口径说明：官方的「天觉契约兽」= 引擎 relation.kind == 「天觉契约」的单位（由 carry.py 的携带类型「天觉召唤」创建，两者不是同一个字符串，见 inputs.attach_carry 与 companion.summon_spec）。「攻击或受到攻击后」在本引擎映到「受击后」时机（clauses.py 的时段映射），「受到攻击后」按每个受击段判定：第一段就会把点数全部消耗，因此同一出手的后续段不再触发；「攻击后」那半边（7607 自身出手）由既有路径结算，本词条只负责消耗与吸收。待验证：多段攻击里「攻击后」与「受击后」的先后与合计口径；被闪避/免疫的受击段是否也消耗（按引擎现状算「受到攻击后」，含被闪避、被免疫的段）。",
   "triggers": [
-    {"when": "受击后", "if": {"actor.is_owner": true, "owner.counter_gte":
-                              {"name": "凛冬灵力", "value": 1}},
-     "target": "自身", "do": [{"effect": "消耗计数并吸收", "name": "凛冬灵力", "per": 2}]},
-    {"when": "受击后", "if": {"target.is_owner": true, "owner.counter_gte":
-                              {"name": "凛冬灵力", "value": 1}},
-     "target": "自身", "do": [{"effect": "消耗计数并吸收", "name": "凛冬灵力", "per": 2}]}
+    {
+      "when": "受击后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.relation_kind": "天觉契约",
+        "owner.counter_gte": {
+          "name": "凛冬灵力",
+          "value": 1
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗计数并吸收",
+          "name": "凛冬灵力",
+          "per": 1
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "actor.is_owner": true,
+        "owner.relation_kind_not": "天觉契约",
+        "owner.counter_gte": {
+          "name": "凛冬灵力",
+          "value": 1
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗计数并吸收",
+          "name": "凛冬灵力",
+          "per": 2
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "target.is_owner": true,
+        "owner.relation_kind": "天觉契约",
+        "owner.counter_gte": {
+          "name": "凛冬灵力",
+          "value": 1
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗计数并吸收",
+          "name": "凛冬灵力",
+          "per": 1
+        }
+      ]
+    },
+    {
+      "when": "受击后",
+      "if": {
+        "target.is_owner": true,
+        "owner.relation_kind_not": "天觉契约",
+        "owner.counter_gte": {
+          "name": "凛冬灵力",
+          "value": 1
+        }
+      },
+      "target": "自身",
+      "do": [
+        {
+          "effect": "消耗计数并吸收",
+          "name": "凛冬灵力",
+          "per": 2
+        }
+      ]
+    }
   ]
 }

@@ -1054,6 +1054,12 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
         if found:
             first_log = found
             break
+    # 伴生 uid 归一（Wave 12-B2）：把**开战单位身份**（uid / team / race / slot）随事件流一起带回，
+    # 只剩观测所需的 4~5 个字段，不放整份输入。它只进 sim_battle 供诊断对齐，不参与预测。
+    units_brief = [{"uid": unit.get("uid"), "team": unit.get("team"),
+                    "race_id": unit.get("race_id"), "base_race_id": unit.get("base_race_id"),
+                    "slot": unit.get("slot")}
+                   for unit in (inp.get("units") or []) if isinstance(unit, dict)]
     return {
         "predicted_win_prob": wins / float(total),
         "wins": wins, "total": total,
@@ -1062,6 +1068,7 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
                        "rounds": [row.get("rounds") for row in battles],
                        "reasons": sorted({row.get("reason") for row in battles if row.get("reason")}),
                        "log": first_log,
+                       "units": units_brief,
                        "log_note": ("首场（种子 %s）的引擎事件流；归因只对齐这一场"
                                     % (battles[0].get("seed") if battles else None))
                        if first_log else "引擎没有产出事件流",
@@ -1210,8 +1217,13 @@ def _statuses_of(action):
     return names
 
 
-def _report_skill_records(actions):
-    """真实战报 actions → 按顺序的 skill 记录（只保留 kind == "skill"）。"""
+def _report_skill_records(actions, roles=None):
+    """真实战报 actions → 按顺序的 skill 记录（只保留 kind == "skill"）。
+
+    `roles` 可选：`{uid: (team, base_race_id, slot)}`（见 `_real_fighter_roles`）。
+    传了就顺带记 `role_key`，供 `first_skill_divergence` 做伴生 uid 归一；
+    不传时行为与旧版逐字一致（只多一个恒为 None 的字段）。
+    """
     records = []
     for action in actions or []:
         if not isinstance(action, dict) or action.get("kind") != "skill":
@@ -1237,12 +1249,17 @@ def _report_skill_records(actions):
                         "vigour": source.get("reported_vigour"),
                         "round": action.get("reported_round_number"),
                         "targets": targets, "damage_targets": _damage_target_count(targets),
-                        "statuses": _statuses_of(action)})
+                        "statuses": _statuses_of(action),
+                        "role_key": (roles or {}).get(actor)})
     return records
 
 
-def _sim_skill_records(log):
-    """引擎 result["log"] → 按顺序的出手记录（type == "出手"，后随同 actor 的伤害事件）。"""
+def _sim_skill_records(log, roles=None):
+    """引擎 result["log"] → 按顺序的出手记录（type == "出手"，后随同 actor 的伤害事件）。
+
+    `roles` 可选：`{uid: (team, base_race_id, slot)}`（见 `_sim_unit_roles`）；
+    不传时与旧版逐字一致。
+    """
     records = []
     current = None
     for event in log or []:
@@ -1253,7 +1270,7 @@ def _sim_skill_records(log):
             current = {"index": len(records), "actor": event.get("actor"),
                        "si": _as_int(event.get("skill_id")), "vigour": event.get("vigour"),
                        "round": event.get("round"), "targets": [], "damage_targets": 0,
-                       "statuses": []}
+                       "statuses": [], "role_key": (roles or {}).get(event.get("actor"))}
             records.append(current)
             continue
         if current is None:
@@ -1272,6 +1289,173 @@ def _sim_skill_records(log):
     for record in records:                        # 「伤害」事件已按数值判断是否真的造成伤害
         record["damage_targets"] = _damage_target_count(record["targets"])
     return records
+
+
+# ---------------------------------------------------------------- 伴生 uid 归一（Wave 12-B2）
+def base_of_mapping(src):
+    """官方资源 → `{raceId: 本体 raceId}`（沿图鉴 `groupRaceId` 链到根）。
+
+    只读 `src["dictionary"]`；没有图鉴时返回空字典 —— 调用方据此回落到原始 `race_id`，
+    保证不依赖重资源（单测里 src 常为 None）也能干净退化。
+    """
+    dictionary = (src or {}).get("dictionary") if isinstance(src, dict) else None
+    if not isinstance(dictionary, dict):
+        return {}
+    records = {}
+    for key, record in dictionary.items():
+        if not isinstance(record, dict):
+            continue
+        race = _as_int(record.get("raceId"))
+        if race is None:
+            race = _as_int(key)
+        if race is None:
+            continue
+        records[race] = record
+    out = {}
+    for race in records:
+        current = race
+        seen = set()
+        while current in records:
+            seen.add(current)
+            group = _as_int(records[current].get("groupRaceId"))
+            if not group or group in seen:
+                break
+            current = group
+        out[race] = current
+    return out
+
+
+def _role_key(team, race_id, slot, base_of=None):
+    """角色映射键 `(team, base_race_id, slot)`：缺图鉴时 base 退回原始 raceId；缺任一项返回 None。"""
+    team = _as_int(team)
+    race = _as_int(race_id)
+    slot = _as_int(slot)
+    if team is None or race is None or slot is None:
+        # slot 缺失时不建键：避免「同队同本体」被误并成同一角色
+        return None
+    return (team, (base_of or {}).get(race, race), slot)
+
+
+def _slot_of_fighter(fighter):
+    """战报 fighter → 格子编号：优先显式 slot，其次 position(x, y)（与 inputs.slot_from_xy 同口径）。"""
+    slot = _as_int(fighter.get("slot"))
+    if slot is not None:
+        return slot
+    position = fighter.get("position")
+    if isinstance(position, dict):
+        x, y = _as_int(position.get("x")), _as_int(position.get("y"))
+        if x is not None and y is not None:
+            return y * 3 + x
+    return None
+
+
+def _real_fighters(battle):
+    """真实战报 → 开战 fighters 列表（顶层或 battles[0]，两处都兼容）。"""
+    if not isinstance(battle, dict):
+        return []
+    fighters = battle.get("fighters")
+    if isinstance(fighters, list):
+        return fighters
+    battles = battle.get("battles")
+    if isinstance(battles, list):
+        for item in battles:
+            if isinstance(item, dict) and isinstance(item.get("fighters"), list):
+                return item["fighters"]
+    return []
+
+
+def _real_fighter_roles(battle, base_of=None):
+    """真实战报 `fighters` → `{uid: (team, base_race_id, slot)}`（uid 形如 `0:2217`）。"""
+    roles = {}
+    for fighter in _real_fighters(battle):
+        if not isinstance(fighter, dict):
+            continue
+        uid = _uid_text(fighter.get("team_id"), fighter.get("fighter_id"))
+        if uid is None:
+            continue
+        key = _role_key(fighter.get("team_id"),
+                        fighter.get("race_id", fighter.get("raceId")),
+                        _slot_of_fighter(fighter), base_of)
+        if key is not None:
+            roles[uid] = key
+    return roles
+
+
+def _sim_unit_roles(units, log=None, base_of=None):
+    """模拟侧 `{uid: (team, base_race_id, slot)}`：输入 units + 引擎「伴生」事件。
+
+    输入 units 覆盖开战单位；引擎自建的伴生 uid（`0:2181#异灵`、`0:2216#克隆1`）不在输入里，
+    由日志里的「伴生」事件补出（事件带 unit / race_id / slot）。任一侧都取不到身份时不建键，
+    归一退回「字面 uid 相同」的老口径。
+    """
+    roles = {}
+    for unit in units or []:
+        if not isinstance(unit, dict):
+            continue
+        uid = unit.get("uid")
+        if not isinstance(uid, str) or not uid:
+            continue
+        team = unit.get("team")
+        if _as_int(team) is None:
+            team = _as_int(str(uid).split(":")[0])
+        race = unit.get("base_race_id")
+        if _as_int(race) is None:
+            race = unit.get("race_id")
+        key = _role_key(team, race, unit.get("slot"), base_of)
+        if key is not None:
+            roles[uid] = key
+    for event in log or []:
+        if not isinstance(event, dict) or event.get("type") != "伴生":
+            continue
+        uid = event.get("unit")
+        if not isinstance(uid, str) or not uid:
+            continue
+        team = _as_int(str(uid).split(":")[0])
+        key = _role_key(team, event.get("race_id"), event.get("slot"), base_of)
+        if key is not None:
+            roles[uid] = key
+    return roles
+
+
+def _same_action_record(left, right, real_roles=None, sim_roles=None):
+    """两条出手记录是否同一行动：字面相同直接算；否则按 (team, base_race_id, slot) + si 归一。
+
+    归一分支只放行「至少一方是引擎自建伴生 uid（含 `#`）」或「同队同角色」的配对 ——
+    角色键本身带 team，因此等价于「同一队、同一本体、同一格子、同一技能号」。
+    已知边界：异灵与持有者同格，若一方是持有者、另一方是异灵且技能号相同，也会判为同一行动
+    （「同队同角色」口径的固有近似；只影响观测层分叉定位，不影响任何预测值）。
+    """
+    if (left.get("actor"), left.get("si")) == (right.get("actor"), right.get("si")):
+        return True
+    if left.get("si") is None or right.get("si") is None or left.get("si") != right.get("si"):
+        return False
+    left_key = (real_roles or {}).get(left.get("actor"))
+    right_key = (sim_roles or {}).get(right.get("actor"))
+    if left_key is None or right_key is None or left_key != right_key:
+        return False
+    left_uid = left.get("actor") or ""
+    right_uid = right.get("actor") or ""
+    return "#" in left_uid or "#" in right_uid or left_key[0] == right_key[0]
+
+
+def _sim_units_of(sim_battle):
+    """模拟战报里可选携带的输入单位摘要（引擎路径会写 `units`；旧数据没有时返回 []）。"""
+    if not isinstance(sim_battle, dict):
+        return []
+    units = sim_battle.get("units")
+    return units if isinstance(units, list) else []
+
+
+def _actor_role_info(left, right, real_roles, sim_roles):
+    """分叉字典的归一字段：`real_actor` / `sim_actor` / `actor_role_key` / `actor_roles`。"""
+    real_uid = (left or {}).get("actor")
+    sim_uid = (right or {}).get("actor")
+    real_key = (real_roles or {}).get(real_uid) if real_uid else None
+    sim_key = (sim_roles or {}).get(sim_uid) if sim_uid else None
+    common = list(real_key) if (real_key is not None and real_key == sim_key) else None
+    return {"real_actor": real_uid, "sim_actor": sim_uid, "actor_role_key": common,
+            "actor_roles": {"real": list(real_key) if real_key else None,
+                            "sim": list(sim_key) if sim_key else None}}
 
 
 def _actions_of(battle):
@@ -1345,7 +1529,7 @@ def _compare_skill_records(real, sim):
     ]
 
 
-def first_skill_divergence(real_battle, sim_battle):
+def first_skill_divergence(real_battle, sim_battle, base_of=None, units=None):
     """按 (actor, si) 逐行对齐，定位首个分叉点。
 
     - 真实侧只用 kind == "skill" 的 action；模拟侧只用 type == "出手" 的事件；
@@ -1353,33 +1537,53 @@ def first_skill_divergence(real_battle, sim_battle):
     - 长度不同、前缀相同 → 以多出来那一条为分叉，diverged_field = "length"；
     - 返回体含 index（0 基）、actor、real/sim（含 si 与目标/伤害/灵盾/气势）、
       diverged_field、fields（逐字段对照表）。
+
+    2026-12-03 Wave12-B2（纯观测层）：引擎自建的伴生 uid（`0:2181#异灵`、`0:2216#克隆1`）
+    与真实战报里的 uid（`0:2210`、`0:2217`）字面不同，旧口径会把同一个异灵/克隆体的同一行动
+    误报成「行动者分叉」。现在按 `(team, base_race_id, slot)` + `si` 归一：
+    真实侧映射由战报 `fighters` 得出，模拟侧由 `units`（开战输入）+ 日志「伴生」事件得出。
+    `base_of` 缺省时不归并皮肤（退回原始 race_id），也不影响任何预测值。
+
+    返回体在原有字段之外补 `real_actor` / `sim_actor` / `actor_role_key` / `actor_roles`，
+    原有消费者与既有断言全部不变。
     """
-    real = _report_skill_records(_actions_of(real_battle))
-    sim = _sim_skill_records(_log_of(sim_battle))
+    roles_real = _real_fighter_roles(real_battle, base_of)
+    roles_sim = _sim_unit_roles(units if units is not None else _sim_units_of(sim_battle),
+                                _log_of(sim_battle), base_of)
+    real = _report_skill_records(_actions_of(real_battle), roles_real)
+    sim = _sim_skill_records(_log_of(sim_battle), roles_sim)
     if not real and not sim:
         return {"found": False, "index": None, "actor": None, "real": None, "sim": None,
-                "diverged_field": None, "fields": [], "reason": "两端都没有 skill 事件"}
+                "diverged_field": None, "fields": [], "reason": "两端都没有 skill 事件",
+                "real_actor": None, "sim_actor": None, "actor_role_key": None,
+                "actor_roles": {"real": None, "sim": None}}
     for index in range(min(len(real), len(sim))):
         left, right = real[index], sim[index]
-        if (left.get("actor"), left.get("si")) == (right.get("actor"), right.get("si")):
+        if _same_action_record(left, right, roles_real, roles_sim):
             continue
         field = "actor" if left.get("actor") != right.get("actor") else "si"
-        return {"found": True, "index": index, "actor": left.get("actor") or right.get("actor"),
-                "real": left, "sim": right, "diverged_field": field,
-                "fields": _compare_skill_records(left, right), "reason": None}
+        out = {"found": True, "index": index, "actor": left.get("actor") or right.get("actor"),
+               "real": left, "sim": right, "diverged_field": field,
+               "fields": _compare_skill_records(left, right), "reason": None}
+        out.update(_actor_role_info(left, right, roles_real, roles_sim))
+        return out
     if len(real) != len(sim):
         index = min(len(real), len(sim))
         left = real[index] if index < len(real) else None
         right = sim[index] if index < len(sim) else None
-        return {"found": True, "index": index,
-                "actor": (left or right or {}).get("actor"),
-                "real": left, "sim": right, "diverged_field": "length",
-                "fields": _compare_skill_records(left or {}, right or {}),
-                "reason": "真实侧 %d 条、模拟侧 %d 条，第 %d 条起只有一侧有记录"
-                          % (len(real), len(sim), index)}
-    return {"found": False, "index": None, "actor": None, "real": None, "sim": None,
-            "diverged_field": None, "fields": [],
-            "reason": "两端的 (actor, si) 序列完全一致（共 %d 条）" % len(real)}
+        out = {"found": True, "index": index,
+               "actor": (left or right or {}).get("actor"),
+               "real": left, "sim": right, "diverged_field": "length",
+               "fields": _compare_skill_records(left or {}, right or {}),
+               "reason": "真实侧 %d 条、模拟侧 %d 条，第 %d 条起只有一侧有记录"
+                         % (len(real), len(sim), index)}
+        out.update(_actor_role_info(left, right, roles_real, roles_sim))
+        return out
+    out = {"found": False, "index": None, "actor": None, "real": None, "sim": None,
+           "diverged_field": None, "fields": [],
+           "reason": "两端的 (actor, si) 序列完全一致（共 %d 条）" % len(real)}
+    out.update(_actor_role_info(None, None, roles_real, roles_sim))
+    return out
 
 
 # ---------------------------------------------------------------- 插件索引与待验证清单
@@ -1949,7 +2153,7 @@ def _sample_diff(sample, real_battle, sim_battle):
 
 
 def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=None, plugin_dir=None,
-                            bench_dirs=None):
+                            bench_dirs=None, src=None):
     """错判场自动归因 + 「以战养战」待验证清单。
 
     - predicted_winner 与 accuracy 同一套规则（平局 = None，按「未判对」计入错判场，
@@ -1975,6 +2179,8 @@ def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=N
         warnings.extend(plugin_warnings)
     index = plugin_index(plugins)
     status_before = _status_counts(plugins)
+    # 伴生 uid 归一的图鉴本体映射（Wave 12-B2）：没传 src 时为空表 ⇒ base 退回原始 race_id
+    base_of = base_of_mapping(src)
     cases = []
     tie_cases = 0
     for position, sample in enumerate(samples):
@@ -2033,7 +2239,9 @@ def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=N
             case["degraded"] = "no_battle_log"
             case["sample_diff"] = _sample_diff(sample, real_battle, sim_battle)
         else:
-            case["divergence"] = first_skill_divergence(real_battle, sim_battle)
+            # 2026-12-03 Wave12-B2：伴生 uid 归一需要「图鉴本体映射」与「模拟侧开战单位」。
+            # 二者都缺失时自动退回原始 race_id 与字面 uid（与旧行为逐字一致）。
+            case["divergence"] = first_skill_divergence(real_battle, sim_battle, base_of=base_of)
             case["degraded"] = None
             case["sample_diff"] = None
         case["pending"] = _pending_entries(sample, index)

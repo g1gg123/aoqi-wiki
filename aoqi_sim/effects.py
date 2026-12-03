@@ -603,8 +603,9 @@ def validate_effect(d, where, declared=()):
     if name in ("加灵盾", "回血") and "base" in d:
         if d["base"] not in ("owner", "actor"):
             raise PluginError("%s：积木 %s 的 base 只支持 owner 或 actor" % (where, name))
-        if "base_hp_rate" not in d:
-            raise PluginError("%s：积木 %s 的 base 只能与 base_hp_rate 一起使用" % (where, name))
+        if "base_hp_rate" not in d and "base_hp_rate_by_target_hp" not in d:
+            raise PluginError("%s：积木 %s 的 base 只能与 base_hp_rate 或 "
+                              "base_hp_rate_by_target_hp 一起使用" % (where, name))
         if "value" in d:
             raise PluginError("%s：积木 %s 的 base 不能与 value 同时出现" % (where, name))
     if name == "吸收" and d.get("what") not in ("暴击率", "格挡之力"):
@@ -1854,11 +1855,23 @@ def apply_effect(engine, effect, targets, ctx, source):
             elif name == "回血" and "base_hp_rate_by_target_hp" in effect:
                 unit = engine.units[uid]
                 rates = effect["base_hp_rate_by_target_hp"]
+                # 分档只看**被治疗者自己**的当前生命比例（与 base 无关：base 只决定「按谁的基础生命算量」）
                 ratio = unit.hp / float(unit.max_hp) if unit.max_hp > 0 else 0
                 rate = rates["at_or_below"] if ratio <= rates["threshold"] else rates["above"]
-                base = engine.known_base_hp(uid)
+                # 2026-12-03 Wave12 Batch A：分档分支此前没读 `base`，与 base_hp_rate 分支口径不一致。
+                # 原文「恢复**自身**X%基础生命值上限」（6501 爱心梦之队触发器 #2）要求按效果来源（owner）
+                # 的基础生命；补上后与 base_hp_rate 分支同一套解析（base 缺省仍取被治疗者自己）。
+                base_uid = uid
+                based_on = effect.get("base")
+                if based_on is not None:
+                    base_unit = ctx.get(based_on)
+                    if base_unit is None:
+                        engine.unsupported("插件效果来源缺少单位（%s），无法计算回血" % based_on, source)
+                        continue
+                    base_uid = base_unit.uid
+                base = engine.known_base_hp(base_uid)
                 if base is None:
-                    engine.unsupported("%s 没有基础生命值上限，无法计算回血" % uid, source)
+                    engine.unsupported("%s 没有基础生命值上限，无法计算回血" % base_uid, source)
                     continue
                 amount = math.floor(base * rate)
             elif name == "加灵盾" and "value_from_hit" in effect:

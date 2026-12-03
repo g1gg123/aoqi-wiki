@@ -160,7 +160,10 @@ def test_p1_entry_plugins_registered_from_official_text(name, official):
     plugin = LIB["词条:" + name]
     assert plugin["status"] == "待验证"
     assert plugin["activate_on_gain"] is True
-    assert plugin["source"] == {"kind": "官方词条", "name": name}
+    # 2026-12-03 Wave12 Batch A：[断恶之刃] 补了官方原文与条件说明（source.text），
+    # 其余两个词条仍只写 kind/name；只要求 kind 与 name 逐字一致，不锁死 source 的全部键。
+    assert plugin["source"]["kind"] == "官方词条"
+    assert plugin["source"]["name"] == name
     assert plugin["triggers"]
     raw = json.loads((ROOT / "plugins" / "entries" / (name + ".json")).read_text(encoding="utf-8"))
     assert official in raw["note"]          # 严格逐字：20261120 原文（见上方放宽登记）

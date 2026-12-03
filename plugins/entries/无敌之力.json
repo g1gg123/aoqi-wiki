@@ -2,36 +2,103 @@
   "id": "词条:无敌之力",
   "name": "无敌之力",
   "status": "待验证",
-  "source": {"kind": "官方词条", "name": "无敌之力"},
-  "note": "出手前自动消耗1点。先扣点并标记本次出手，再按敌阵是否有死亡精灵选择广域打击或暴伤提升；暴击蓄力近似为暴击率提升50%，多个同类效果只取最高值目前无法表达。",
+  "source": {
+    "kind": "官方词条",
+    "name": "无敌之力",
+    "text": "出手前，可消耗1点[无敌之力]触发以下效果：若敌阵没有死亡精灵，则令自身获得[广域打击·2]（持续1次出手）与[暴击蓄力·50%]，否则令自身获得[暴伤提升·40%]（持续1次出手）与[暴击蓄力·50%]"
+  },
+  "note": "官方原文见 source.text（output/lingchu.json 的 entries「无敌之力」，referenced_by 926821/926809）。执行顺序：出手前先扣 1 点[无敌之力]并挂「无敌之力本次触发」标记，再按敌阵是否有死亡精灵二选一发放主效果；两条分支都额外给 [暴击蓄力·50%]。2026-12-03 Wave12 Batch A 订正：原先用「暴击率提升」近似暴击蓄力，现已换成引擎原生 `暴击蓄力`（charges=1 + params.value 0.5，无 duration）——它是「按份消耗、每次出手最多消耗一份、取数值最高的一份」的引擎状态（engine._consume_critical_charge，出手开始结算），不是常驻暴击率加成；写法与 6510-超能梦之队、307434-剑纵星澜、6789-因缘果报一致，并通过 tests/sim/test_l1_plugin_gaps.py 的 PLG-2 charges 扫描锁。[广域打击·2] 与 [暴伤提升·40%] 各自「持续 1 次出手」。待验证：原文的「可消耗」（是否可放弃触发）按必触发实现；多条同类[广域打击]/[暴伤提升]的合并口径见机制卡 L2-广域打击与 L3-叠加。",
   "triggers": [
     {
       "when": "出手前",
-      "if": {"actor.is_owner": true, "owner.counter_gte": {"name": "无敌之力", "value": 1}},
+      "if": {
+        "actor.is_owner": true,
+        "owner.counter_gte": {
+          "name": "无敌之力",
+          "value": 1
+        }
+      },
       "target": "自身",
       "do": [
-        {"effect": "改计数", "name": "无敌之力", "value": -1},
-        {"effect": "加状态", "name": "无敌之力本次触发", "duration": {"unit": "出手", "left": 1}},
-        {"effect": "加状态", "name": "暴击率提升", "tags": ["灵初", "正面"], "max_stacks": 1,
-         "params": {"value": 0.5}, "duration": {"unit": "出手", "left": 1}}
+        {
+          "effect": "改计数",
+          "name": "无敌之力",
+          "value": -1
+        },
+        {
+          "effect": "加状态",
+          "name": "无敌之力本次触发",
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          }
+        },
+        {
+          "effect": "加状态",
+          "name": "暴击蓄力",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "charges": 1,
+          "params": {
+            "value": 0.5
+          },
+          "max_stacks": 1
+        }
       ]
     },
     {
       "when": "出手前",
-      "if": {"actor.is_owner": true, "owner.status": "无敌之力本次触发", "enemy.has_dead": false},
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "无敌之力本次触发",
+        "enemy.has_dead": false
+      },
       "target": "自身",
       "do": [
-        {"effect": "加状态", "name": "广域打击", "tags": ["灵初", "正面"], "max_stacks": 1,
-         "params": {"value": 2}, "duration": {"unit": "出手", "left": 1}}
+        {
+          "effect": "加状态",
+          "name": "广域打击",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "max_stacks": 1,
+          "params": {
+            "value": 2
+          },
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          }
+        }
       ]
     },
     {
       "when": "出手前",
-      "if": {"actor.is_owner": true, "owner.status": "无敌之力本次触发", "enemy.has_dead": true},
+      "if": {
+        "actor.is_owner": true,
+        "owner.status": "无敌之力本次触发",
+        "enemy.has_dead": true
+      },
       "target": "自身",
       "do": [
-        {"effect": "加状态", "name": "暴伤提升", "tags": ["灵初", "正面"],
-         "params": {"value": 0.4}, "duration": {"unit": "出手", "left": 1}}
+        {
+          "effect": "加状态",
+          "name": "暴伤提升",
+          "tags": [
+            "灵初",
+            "正面"
+          ],
+          "params": {
+            "value": 0.4
+          },
+          "duration": {
+            "unit": "出手",
+            "left": 1
+          }
+        }
       ]
     }
   ]

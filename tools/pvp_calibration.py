@@ -348,8 +348,10 @@ def cmd_diagnose(args):
     # 回查目录：`--bench-dir` 显式给时只查它；否则由 `diagnose_mispredictions` 走默认顺序
     # （样本自带 benchmark_dir → 仓库 data/pvp_benchmarks）。
     bench_dirs = [getattr(args, "bench_dir", None)] if getattr(args, "bench_dir", None) else None
+    # src 只用于「伴生 uid 归一」的图鉴本体映射（Wave 12-B2）：资源不可用时为 None，
+    # 归一自动退回原始 race_id，诊断行为与旧版逐字一致。
     diagnosis = diagnose_mispredictions(samples, predictor=predictor, plugin_dir=plugin_dir,
-                                        bench_dirs=bench_dirs)
+                                        bench_dirs=bench_dirs, src=src)
     if degraded:
         diagnosis["warnings"].insert(0, "实时引擎资源加载失败，本次归因只用样本自带预测值：%s" % degraded)
     evaluation = evaluate_calibration(

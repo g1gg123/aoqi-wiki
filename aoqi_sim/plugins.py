@@ -12,7 +12,7 @@ import re
 from .effects import NEEDS_TARGET, PluginError, validate_effect
 from .jobs import BASE_JOBS, base_job, has_job_code, job_codes
 from .miracle import MIRACLE_NAMES
-from .model import CONTRACT_KINDS, COUNTED_CONTRACT_KINDS, counted_relation
+from .model import CONTRACT_KINDS, COUNTED_CONTRACT_KINDS, RELATIONS, counted_relation
 from .query import query_units, validate_query
 from .rules.target import POWER_MAX_FALLBACK_HINT, POWER_MAX_WHITEBOARD_HINT, WHITEBOARD_POWER_MAX
 from .status import DURATION_UNITS, PER_ACTION, REPORT_BUFF_IDS, TRANSFORMED_STATUSES, is_no_action_status
@@ -333,6 +333,13 @@ CONDITIONS = CONDITIONS + ("miracle.active",)
 CONDITIONS = CONDITIONS + ("owner.relation_kind_not",
                            "owner.morphed", "actor.relation_kind_not", "owner.top_power_same_race",
                            "enemy.row_block_power_max_gte", "enemy.row_block_power_max_lt")
+# Wave12 Batch A（2026-12-03）：
+# · owner.relation_kind —— 与 owner.relation_kind_not 对称的正向判定（支持单字符串或列表）；
+#   [凛冬灵力]「若自身是天觉契约兽，则削弱至吸收1点通灵之魂」用它分档（关系种类只有 「天觉契约」
+#   一种，carry.py 的 type=8 是携带类型名「天觉召唤」，两者不是同一个字符串）。
+# · owner.contracts_hp_full —— 属于 owner 的契约/召唤单位（model.CONTRACT_KINDS，含天觉契约）
+#   至少 1 只且**全部**存活满血时为 True（[断恶之刃]「自身与自身的契约精灵都满血」）。
+CONDITIONS = CONDITIONS + ("owner.relation_kind", "owner.contracts_hp_full")
 # 秩序异灵修正（2026-10-09）：行动者是某个持有者的异灵、或是持有者本人与其异灵（不改 actor.is_servant 的含义）
 CONDITIONS = CONDITIONS + ("actor.is_alien", "actor.is_owner_or_alien")
 # 通用缺口第 3 批（H1-4）：插件持有者是否为本阵营授予了这个英雄技的主精灵（见 heroes.find_hero_granters）
@@ -366,6 +373,31 @@ TRANSFORM_STATUS = "变身契约"                     # 「变身为契约精灵
 # 伴生单位（克隆、异灵、天觉契约）不是玩家布置的单位：涉及「己阵单位」口径的条件（如
 # owner.top_power_same_race 的同种族战力比较）要排除它们，否则克隆体会把本体挤下去（第 1 批 T2）
 COMPANION_RELATION_KINDS = frozenset(("克隆", "异灵", "天觉契约"))
+# 关联类型（unit.spec["relation"]["kind"]）的全集：与 model.RELATIONS 同一份。
+# 注意与「携带类型」区分：carry.py 的 type=8 携带类型叫「天觉召唤」，它创建的单位
+# relation.kind 是「天觉契约」（见 inputs.attach_carry / companion.summon_spec）。
+RELATION_KIND_NAMES = RELATIONS
+
+
+def _relation_kind_value_ok(value, key):
+    """relation_kind / relation_kind_not 的取值校验：单个关联类型名，或非空的关联类型名列表。
+
+    2026-12-03 Wave12 Batch A 起兼容列表（旧插件只写单个字符串，语义与行为完全不变）。
+    """
+    if isinstance(value, str):
+        return value in RELATION_KIND_NAMES
+    if isinstance(value, (list, tuple)):
+        return bool(value) and all(isinstance(item, str) and item in RELATION_KIND_NAMES
+                                   for item in value)
+    return False
+
+
+def _relation_kind_matches(unit, want, negate=False):
+    """单位的关系种类是否命中 want（单名或名单）；negate 时取反。缺关系数据按「不是」处理。"""
+    kind = (unit.spec.get("relation") or {}).get("kind") if unit is not None else None
+    wanted = (want,) if isinstance(want, str) else tuple(want)
+    hit = kind in wanted
+    return (not hit) if negate else hit
 FILTERS = ("tag", "not_tag", "target.base_job", "sex", "no_status", "status_from_owner",
            "hp_rate_lte", "hp_rate_gt", "race_in", "job_code_in",
            # 2026-11-23（规格 §3.3/§2.20）：按当前神属性筛（元素技变色之后）；element_not =
@@ -854,9 +886,12 @@ def _check_trigger(t, where, declared=()):
         if key in ("owner.morphed", "owner.top_power_same_race", "owner.in_psychic_form") \
                 and not isinstance(value, bool):
             raise PluginError("%s：条件 %s 应为布尔值" % (where, key))
-        if key in ("actor.relation_kind_not", "owner.relation_kind_not") and value not in (
-                "契约", "召唤", "神使", "克隆", "异灵"):
-            raise PluginError("%s：条件 %s 应为关联类型" % (where, key))
+        if key in ("actor.relation_kind_not", "owner.relation_kind_not",
+                   "owner.relation_kind") and not _relation_kind_value_ok(value, key):
+            raise PluginError("%s：条件 %s 应为关联类型或关联类型列表（%s）"
+                              % (where, key, "、".join(RELATION_KIND_NAMES)))
+        if key == "owner.contracts_hp_full" and not isinstance(value, bool):
+            raise PluginError("%s：条件 owner.contracts_hp_full 应为 true/false" % where)
         if key in ("enemy.row_block_power_max_gte", "enemy.row_block_power_max_lt") and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 0):
             raise PluginError("%s：条件 %s 应为非负整数" % (where, key))
@@ -1437,9 +1472,13 @@ def matches(cond, ctx, report_unsupported=None):
             snapshot = (engine.action_transformed.get(owner.uid)
                         if engine is not None and hasattr(engine, "action_transformed") else None)
             if snapshot is None:
-                # 没有出手上下文（大回合开始、开战等时机）：仍读实时状态
-                actual = (statuses.has(owner.uid, TRANSFORM_STATUS)
-                          or statuses.has(owner.uid, "龙形态"))
+                # 没有出手上下文（大回合开始、开战等时机）：仍读实时状态。
+                # 2026-12-03 Wave12-B1：直接对齐单一事实来源 status.TRANSFORMED_STATUSES ——
+                # 旧写法只查 [变身契约] 与 [龙形态]，漏了 [圣剑形态]（7434）/ [圣盾形态]（7397），
+                # 也没有 [变身]（MORPH_STATUS）。注意 engine.py:1803-1804 的出手开始快照**有意排除**
+                # MORPH_STATUS（6248 潮汐之力会在 prepare_action 里解除它），那份不动；无出手上下文时
+                # 按名单原样认全部 5 种形态。
+                actual = any(statuses.has(owner.uid, name) for name in TRANSFORMED_STATUSES)
             else:
                 # 有出手上下文：读出手开始时的快照（第 2 批 C），同一次出手里后挂上的[变身契约]不算
                 actual = snapshot
@@ -1844,14 +1883,33 @@ def matches(cond, ctx, report_unsupported=None):
             if morphed != want:
                 return False
             continue
-        if key == "actor.relation_kind_not":     # 行动者不是指定关联类型的单位（如异灵不触发己阵出手的[异灵超杀]）
-            actor = ctx.get("actor")
-            if actor is None or (actor.spec.get("relation") or {}).get("kind") == want:
+        if key in ("actor.relation_kind_not", "owner.relation_kind_not"):
+            # 行动者/持有者**自己**不是指定关联类型的单位（异灵不触发己阵出手的[异灵超杀]、
+            # 克隆体不再放分身防递归）。2026-12-03 Wave12：want 兼容单字符串或关联类型列表，
+            # 单字符串时与原实现（kind == want 即失败）逐字等价。
+            who = ctx.get("actor") if key == "actor.relation_kind_not" else ctx.get("owner")
+            if who is None or _relation_kind_matches(who, want):
                 return False
             continue
-        if key == "owner.relation_kind_not":     # 持有者**自己**不是指定关联类型的单位（克隆体不再放分身，防递归）
+        if key == "owner.relation_kind":        # 持有者**自己**是指定关联类型的单位（[凛冬灵力]的天觉契约兽分档）
             owner = ctx.get("owner")
-            if owner is None or (owner.spec.get("relation") or {}).get("kind") == want:
+            if owner is None or not _relation_kind_matches(owner, want):
+                return False
+            continue
+        if key == "owner.contracts_hp_full":
+            # 「自身与自身的契约精灵都满血」（[断恶之刃]）：属于 owner 的契约/召唤单位
+            # （CONTRACT_KINDS：契约、召唤、天觉契约）**至少 1 只**且全部存活满血。
+            # owner 自己是否满血由 owner.hp_full 单独判定，这里只看契约那一半。
+            owner, units = ctx.get("owner"), ctx.get("units")
+            if owner is None:
+                return False
+            members = list(units.values()) if isinstance(units, dict) else list(units or ())
+            contracts = [unit for unit in members
+                         if (unit.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
+                         and unit.spec["relation"].get("owner") == owner.uid]
+            all_full = bool(contracts) and all(
+                unit.alive and unit.hp >= unit.max_hp for unit in contracts)
+            if all_full != want:
                 return False
             continue
         if key == "owner.top_power_same_race":   # 持有者是己阵同种族单位中极限战斗力最高的一位（同值取先上阵者）

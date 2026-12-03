@@ -316,6 +316,41 @@ def test_owner_transformed_still_reads_live_status_outside_action():
     assert engine.statuses.has("0:104", "测试标记")
 
 
+def test_owner_transformed_live_branch_follows_transformed_statuses():
+    """无出手上下文时，实时分支按 status.TRANSFORMED_STATUSES 认全部 5 种形态（Wave12-B1）。
+
+    变异思路：把 `actual` 改回旧的「只查 [变身契约] + [龙形态]」，本测试对
+    [圣剑形态]/[圣盾形态]/[变身] 三项立刻红。
+    """
+    from aoqi_sim.status import TRANSFORMED_STATUSES, Status
+    for name in TRANSFORMED_STATUSES:
+        unit = make_unit(0, 104, 4, race_id=9001, base_race_id=9001)
+        unit["plugins"] = [
+            _inline("测试:回合开始标记", [{"when": "大回合开始",
+                                           "if": {"owner.transformed": True}, "target": "自身",
+                                           "do": [{"effect": "加状态", "name": "测试标记"}]}]),
+        ]
+        engine = _engine([unit, make_unit(1, 9, 0)], handlers={})
+        engine.begin()
+        engine.add_status("0:104", Status(name, "测试"), "测试")
+        engine.fire("大回合开始")
+        assert engine.statuses.has("0:104", "测试标记"), "形态 %s 未被 owner.transformed 实时分支识别" % name
+
+
+def test_owner_transformed_live_branch_false_without_any_form():
+    """没有任何形态状态时，实时分支为 False（名单之外不误判）。"""
+    unit = make_unit(0, 104, 4, race_id=9001, base_race_id=9001)
+    unit["plugins"] = [
+        _inline("测试:回合开始标记", [{"when": "大回合开始",
+                                       "if": {"owner.transformed": True}, "target": "自身",
+                                       "do": [{"effect": "加状态", "name": "测试标记"}]}]),
+    ]
+    engine = _engine([unit, make_unit(1, 9, 0)], handlers={})
+    engine.begin()
+    engine.fire("大回合开始")
+    assert not engine.statuses.has("0:104", "测试标记")
+
+
 # ---- D. 「获得[灵力枷锁]后」不能放宽成任何无法行动 ----
 
 def _status_engine(unit):
