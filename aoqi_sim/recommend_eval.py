@@ -175,6 +175,26 @@ def aggregate_runs(runs):
         "max_turns_per_round": max((int(row.get("max_turns_per_round") or 0) for row in ok), default=0),
         "max_psychic_per_round": max((int(row.get("max_psychic_per_round") or 0) for row in ok), default=0),
     }
+    # 2026-12-03（B-3）：四项鲁棒性指标，全部从**已有**场次结果直接算，不额外跑模拟。
+    # - worst_alive：非报错场次里的最低我方存活数（防团灭下限；越大越稳）
+    # - worst_rounds：非报错场次里的最大回合数（最差拖局风险；越小越干脆）
+    # - first_side_rate：我方拿到首大回合先手的比例（拿不到信息时 None）
+    # - win_rate_std：样本胜率的抽样标准差 sqrt(p(1-p)/n)，供报告展示稳定性
+    alive_values = [row.get("alive") for row in ok if isinstance(row.get("alive"), (int, float))]
+    round_values = [row.get("rounds") for row in ok if isinstance(row.get("rounds"), (int, float))]
+    # 注意：不能用 `flag in (0, True)` 判「我方先手」——Python 里 `1 == True`，会把
+    # first_side=1（敌方先手）也算成我方先手。这里显式区分 bool 与 int。
+    first_flags = [row.get("first_side") for row in ok
+                   if isinstance(row.get("first_side"), (int, bool))
+                   and not isinstance(row.get("first_side"), float)]
+    own_first = [flag for flag in first_flags
+                 if flag is True or (isinstance(flag, int) and not isinstance(flag, bool)
+                                     and flag == 0)]
+    stats["worst_alive"] = min(alive_values) if alive_values else None
+    stats["worst_rounds"] = max(round_values) if round_values else None
+    stats["first_side_rate"] = (float(len(own_first)) / len(first_flags)) if first_flags else None
+    rate = float(win_rate) if total else 0.0
+    stats["win_rate_std"] = math.sqrt(rate * (1.0 - rate) / total) if total > 1 else 0.0
     stats["stability_penalty"] = stability_penalty(stats)
     stats["rank_score"] = rank_score(stats)
     return stats
@@ -287,9 +307,14 @@ def _round(value, digits=9):
 def sort_key(row, coarse_stage=False):
     """最终排序键（确定性）。
 
-    主键 rank_score；次级依次 wilson_lower、win_rate、-avg_rounds（回合越少越好）、
-    avg_alive（存活越多越好）。全部取整到 9 位小数，避免浮点尾位让 workers=1 / >1 出现顺序抖动。
+    主键 rank_score；次级依次 wilson_lower、win_rate、**first_side_rate（优先稳拿先手）**、
+    **worst_alive（优先防团灭下限）**、-avg_rounds（回合越少越好）、avg_alive（存活越多越好）。
+    全部取整到 9 位小数，避免浮点尾位让 workers=1 / >1 出现顺序抖动。
     没有有效场次的候选一律排最后。
+
+    2026-12-03（B-3）：新增 first_side_rate / worst_alive 两级，位置在 win_rate 之后、
+    回合/存活均值与 elite/signature 之前——专治「Top 候选同为 100% 胜率、Wilson 下界完全
+    相同时只能靠 signature 字符串字典序排」的盲区。两项都拿不到时退化到原来的顺序。
 
     Phase 2（P0-1）：`coarse_stage=True` 时在 rank_score / wilson_lower **并列**的那一层优先用
     `wilson_upper`（降序）——粗筛只有 3 颗种子，wilson_lower 只有 4 个离散值，同等下界里「上界更高」
@@ -314,11 +339,21 @@ def sort_key(row, coarse_stage=False):
     elite = 1 if row.get("source") == "search" else 0
     # 粗筛专用：rank_score / wilson_lower 并列时优先高上界；非粗筛期恒为 0.0，不影响任何排序
     coarse_tie = (-round(float(stats.get("wilson_upper") or 0.0), 9)) if coarse_stage else 0.0
+    # 2026-12-03（B-3）：胜率持平时（尤其 Top 候选同为 100% 且 Wilson 下界完全相等）改用
+    # **先手稳定性 / 防团灭下限** 分先后，彻底消除「同 100% 靠 signature 字符串字典序乱排」。
+    # 取负数实现降序：first_side_rate 越高越前、worst_alive 越大越前。
+    # 两项缺失（None）时给「最差哨兵」，保证它们永远排在确定有值的候选之后。
+    first_side_rate = stats.get("first_side_rate")
+    first_rate_key = -_round(first_side_rate, 6) if first_side_rate is not None else 2.0
+    worst_alive = stats.get("worst_alive")
+    worst_alive_key = -(_round(worst_alive, 6) if worst_alive is not None else -1e9)
     return (0,
             -_round(row.get("rank_score", rank_score(stats))),
             -_round(stats.get("wilson_lower")),
             coarse_tie,
             -_round(win_rate),
+            first_rate_key,
+            worst_alive_key,
             rounds_key,
             -(_round(avg_alive, 6) if avg_alive is not None else -1e9),
             elite,
@@ -392,14 +427,52 @@ def load_context(cache_dir=None, program_dir=None, roster_path=None, offline=Tru
     presets = load_presets(os.path.join(root, "presets"))
     handler_races = set(load_handlers())
     roster = load_roster(roster_path or os.path.join(root, "output", "roster.json"))
+    # 2026-12-03（离线滞后防御）：离线跑在过期 `start~*.xml` 上时，背包里的新皮肤会在图鉴里
+    # 查不到，进而让候选校验/装配「静默丢卡」。这里提前算一份可读清单，交给上层写进 warnings。
+    cache_warnings = _cache_lag_warnings(src, roster, offline)
     context = {"src": src, "plugins": plugins, "presets": presets, "roster": roster,
                "handler_races": handler_races, "summon_pairs": _summon_pairs(src),
                "cache_dir": cache, "program_dir": root, "roster_path": roster_path,
-               "offline": bool(offline), "load_seconds": time.perf_counter() - started}
+               "offline": bool(offline), "load_seconds": time.perf_counter() - started,
+               "cache_warnings": cache_warnings}
     if reuse:
         roster_file = os.path.abspath(roster_path or os.path.join(root, "output", "roster.json"))
         _CONTEXT_CACHE[(cache, root, roster_file, bool(offline))] = dict(context)
     return context
+
+
+def _cache_lag_warnings(src, roster, offline):
+    """离线资源滞后提示 → 中文 warning 列表（无问题返回空列表）。
+
+    只在 `offline=True` 且背包里确实有「图鉴查不到的 race_id」时报警：这就是本地
+    `start~*.xml` 没刷新的典型症状（新皮肤/新精灵未被收录）。提示里点名具体编号，并写明
+    建议动作，避免用户无感地跑在旧版本资源上而把误差归因到引擎。
+    """
+    if not offline:
+        return []
+    dictionary = (src or {}).get("dictionary") or {}
+    missing = []
+    for pet in (roster or {}).get("pets") or ():
+        if not isinstance(pet, dict):
+            continue
+        race = pet.get("race_id")
+        if race is None or str(race) in dictionary:
+            continue
+        base = pet.get("base_race_id")
+        if base is not None and str(base) in dictionary:
+            label = "%s（本体 #%s）" % (race, base)
+        else:
+            label = "%s（本体也缺）" % (race,)
+        name = pet.get("name")
+        if name:
+            label = "%s %s" % (name, label)
+        if label not in missing:
+            missing.append(label)
+    if not missing:
+        return []
+    head = "离线图鉴比背包旧：%d 个精灵编号查不到（%s）" % (
+        len(missing), "、".join(missing[:6]) + ("…" if len(missing) > 6 else ""))
+    return [head + "；已按本体元数据兜底，建议刷新本地 start.xml 缓存后重跑"]
 
 
 def normalize_opponent(spec):
@@ -591,6 +664,10 @@ class DefenderCache(object):
         self.entry_ids = entry_ids
         self.enemy_power_max = dict(getattr(assembled, "power_max", {}) or {})
         self.warnings = list(warnings)
+        # 2026-12-03（离线滞后防御）：资源滞后提示随守阵缓存一起透出（每次推荐的 warnings 都带上）。
+        for text in context.get("cache_warnings") or ():
+            if text not in self.warnings:
+                self.warnings.append(text)
         skill_id = (extra.get("element_skill") or (None, None))[0]
         if skill_id is not None:
             skill = lineup_mod.ELEMENT_SKILLS.get(skill_id)
@@ -801,7 +878,7 @@ def run_seeds(inp, seeds, plugins, max_rounds=None):
     for seed in seeds:
         row = {"seed": int(seed), "winner": None, "rounds": None, "reason": None, "alive": None,
                "unsupported": 0, "unsupported_unique": 0, "unsupported_samples": [],
-               "max_round_hit": False, "error": None,
+               "max_round_hit": False, "error": None, "first_side": None,
                "max_actions_per_turn": 0, "max_turns_per_round": 0,
                "max_psychic_per_round": 0, "runaway": False}
         try:
@@ -814,6 +891,8 @@ def run_seeds(inp, seeds, plugins, max_rounds=None):
             row["rounds"] = result.get("rounds")
             row["reason"] = result.get("reason")
             row["alive"] = sum(1 for uid in my_uids if (final.get(uid) or {}).get("alive"))
+            # B-3：首个大回合先手方（0 = 我方先手）。引擎结果里没有就直接留 None，不猜。
+            row["first_side"] = result.get("first_side")
             unsupported = result.get("unsupported") or ()
             samples = []
             for item in unsupported:

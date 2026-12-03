@@ -1282,7 +1282,8 @@ def _candidate(code, decoded, source, label, meta, notes, affix=None):
 def generate_candidates(src, roster, capture_dir=None, opponent=None, template_codes=(),
                         max_candidates=100, allow_substitute=True, include_capture=True,
                         include_templates=True, hero_priority=HERO_PRIORITY, log=None,
-                        scene_name=None, min_mains=3, mode=None, bans=None, affix=None):
+                        scene_name=None, min_mains=3, mode=None, bans=None, affix=None,
+                        benchmark_dir=None, benchmark_codes=None):
     """生成候选（来源 A + 来源 B 合并去重），返回 (候选列表, 统计)。
 
     `opponent` 不给时先看 `capture_dir` 里有哪些守阵；`scene_name` 给定时按该场景的上阵上限
@@ -1306,7 +1307,7 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
     main_limit, link_limit = scene_limits(scene_name, mode=_mode)
     log = log or (lambda *_args, **_kwargs: None)
     info, by_base, base_of, bases, full = roster_maps_full(src, roster)
-    stats = {"templates_seen": 0, "source_a": 0, "source_b": 0, "skipped": 0,
+    stats = {"templates_seen": 0, "source_a": 0, "source_b": 0, "source_benchmark": 0, "skipped": 0,
              "skipped_reasons": {}, "deduped": 0, "truncated": False, "substitutions": 0,
              "repairs": 0, "capture": {}, "warnings": [],
              "underfull": {"capture": 0, "template": 0, "backfilled": 0},
@@ -1328,11 +1329,39 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
         candidates.append(candidate)
         return True
 
-    # ---- 来源 A：本人常用模板 ----------------------------------------
+    # ---- 来源 C：真实 PVP 战报里的我方胜阵（可选，接在来源 A 之前）----
+    # 只做「把战报胜阵并入模板列表」这一件事：后续满编/合法性/去重全部复用来源 A 的同一套
+    # 校验路径，因此不会绕过任何既有红线（模式/禁选/本体不重复/满编）。
+    benchmark_seen = 0
+    if benchmark_dir or benchmark_codes:
+        if benchmark_codes is None:
+            benchmark_codes = benchmark_template_codes(benchmark_dir, scene_name=scene_name,
+                                                       mode=_mode, warnings=stats["warnings"])
+        benchmark_list = list(benchmark_codes or ())
+        benchmark_seen = len(benchmark_list)
+        merged, seen_codes = [], set()
+        for code, _label in benchmark_list:
+            if code in seen_codes:
+                continue
+            seen_codes.add(code)
+            merged.append(code)
+        for code in template_codes or ():
+            if code not in seen_codes:
+                seen_codes.add(code)
+                merged.append(code)
+        template_codes = merged
+        stats["templates_seen"] += 0           # 真实计数器在下面的循环里按 len(template_codes) 起
+        stats["benchmark_seen"] = benchmark_seen
+
+    # ---- 来源 A：本人常用模板（含并入的来源 C 战报胜阵）-----------------
+    # benchmark_labels：code → 「战报胜阵 bi_xxxx」，命中即把候选 source 标成 benchmark，
+    # 便于报告区分「用户自己的模板」与「真实打过的胜阵」。
+    benchmark_labels = dict((code, label) for code, label in (benchmark_codes or ()))
     underfull_templates = []
     if include_templates:
         for index, raw_code in enumerate(template_codes or ()):
             stats["templates_seen"] += 1
+            is_benchmark = str(raw_code) in benchmark_labels
             try:
                 decoded = decode(str(raw_code))
             except (FormationCodeError, ValueError) as exc:
@@ -1371,11 +1400,18 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
             if code is None:
                 skip("模板不合法：%s" % (errors[0] if errors else ""))
                 continue
-            stats["source_a"] += 1
+            label = (benchmark_labels[str(raw_code)] if is_benchmark
+                     else "模板 %d" % (index + 1))
+            meta = {"code": str(raw_code), "index": index}
+            if is_benchmark:
+                meta["benchmark"] = True
+                stats["source_benchmark"] += 1
+            else:
+                stats["source_a"] += 1
             stats["repairs"] += 1 if notes else 0
-            add(_candidate(code, final, "template", "模板 %d" % (index + 1),
-                           {"code": str(raw_code), "index": index}, notes, affix=code_affix))
-            log("模板 %d 已收（%s）" % (index + 1, "有修复" if notes else "原样可用"))
+            add(_candidate(code, final, "benchmark" if is_benchmark else "template", label,
+                           meta, notes, affix=code_affix))
+            log("%s 已收（%s）" % (label, "有修复" if notes else "原样可用"))
 
     # ---- 来源 B：高分守阵迁移 ----------------------------------------
     underfull_capture = []
@@ -1590,6 +1626,123 @@ def _lineup_from_decoded(decoded, inspected, src, hero_priority):
     psychic, _notes = _pick_psychic(src, inspected, psychic)
     return {"mains": mains, "links": links, "hero": hero, "psychic": psychic,
             "transforms": transforms}
+
+
+#: 战报基准目录里「我方胜阵」的默认场景映射（index.json 的 scene 字段 → 推荐场景名）
+BENCHMARK_SCENE_NAMES = {"arena": "经典竞技场", "legend": "传奇竞技场", "rank": "排位赛"}
+
+
+def benchmark_template_codes(benchmark_dir=None, scene_name=None, mode=None, limit=None,
+                             warnings=None):
+    """真实 PVP 战报里的**我方胜阵** → 阵型代码列表（来源 C）。
+
+    读取 `<benchmark_dir>/index.json` 与各 `battles/<record_key>/record.json`，只收同时满足：
+
+    1. `calibration_ready` 为真（守阵/胜负/攻阵码齐备，不是半截记录）；
+    2. `actual_winner` == `own_team_id`（该场**我方实际获胜**——输了的那套阵不该进候选池）；
+    3. `attacker_formation_code` 非空且 `decode`/`encode` 往返通过（与 `load_template_codes`
+       同一道合法性口径）。
+
+    `scene_name` 给定时只收同场景；`mode` 给定时用 `scene_of_mode` 换算（传奇竞技场 5+1 等）。
+    结果按 `created_at` **倒序去重**（同一套阵只留最新一次获胜的记录）。返回 `[(code, label)]`，
+    `label` 形如 `战报胜阵 bi_44772349431`，供候选 `meta` 追溯来源。
+
+    目录不存在或 `index.json` 读不了时返回空列表（**不抛错**：战报库是可选增强来源，
+    没有它时推荐器仍应按模板库 + 守阵迁移正常工作）。
+    """
+    from aoqi_client import formation_code as _fc  # 延迟导入：本模块顶层不依赖客户端包
+
+    root = os.path.abspath(benchmark_dir or "")
+    if not root or not os.path.isdir(root):
+        return []
+    index_path = os.path.join(root, "index.json")
+    if not os.path.isfile(index_path):
+        return []
+    try:
+        with open(index_path, encoding="utf-8-sig") as stream:
+            index = json.load(stream)
+    except (OSError, ValueError) as exc:
+        if warnings is not None:
+            warnings.append("战报基准索引读取失败，已跳过来源 C：%s（%s）" % (index_path, exc))
+        return []
+    entries = index.get("entries")
+    if not isinstance(entries, dict):
+        return []
+    target_scene = scene_name
+    if mode not in (None, ""):
+        try:
+            from . import arena_config
+            rule = arena_config.get_mode_rule(mode, bans=arena_config.EMPTY_BANS)
+            target_scene = rule.scene or target_scene
+        except Exception:                                       # noqa: BLE001 - 模式解析失败不阻断
+            pass
+    picked = []
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        item_key = entry.get("record_key") or key
+        if not entry.get("calibration_ready"):
+            continue
+        # index.json 只有 `winner`（己方视角：0 = 我方胜、1 = 敌方胜），没有 `actual_winner`；
+        # 两者在 record.json 里同值，这里两种键都认，取到即用。
+        winner = entry.get("actual_winner")
+        if winner is None:
+            winner = entry.get("winner")
+        own = entry.get("own_team_id")
+        if winner is None or own is None or winner != own:
+            continue
+        if target_scene:
+            scene = BENCHMARK_SCENE_NAMES.get(entry.get("scene") or "")
+            if scene is not None and scene != target_scene:
+                continue
+        record_path = os.path.join(root, "battles", str(entry.get("record_key") or key),
+                                   "record.json")
+        # 索引里**不写**阵型码（它是采集产物，只在 record.json 里），所以以 record.json 为准；
+        # 索引里万一带了同名字段则优先用它，保持兼容。
+        code = entry.get("attacker_formation_code")
+        if not code and os.path.isfile(record_path):
+            try:
+                with open(record_path, encoding="utf-8-sig") as stream:
+                    code = (json.load(stream) or {}).get("attacker_formation_code")
+            except (OSError, ValueError):
+                code = None
+        if not isinstance(code, str) or not code.strip():
+            continue
+        code = code.strip()
+        # 战报反编出来的代码**没有顶层 `v`**（战报不携带版本号），直接 `game_parse` 会被判
+        # 「阵型代码有误」而全军覆没。正确做法：`decode` 读出阵容规格后按官方导出口径
+        # **重建一份规范代码**，再走 `roundtrip_ok`（decode↔encode 往返 + game_parse 双校验）。
+        # 这样既保住「游戏认这份代码」，又不会因为缺 `v` 误杀全部真实胜阵。
+        try:
+            decoded = _fc.decode(code)
+            lineup = lineup_of_code(decoded)
+            code, decoded = code_from_lineup(
+                lineup.get("mains") or (), lineup.get("links") or (), lineup.get("hero"),
+                lineup.get("psychic"), lineup.get("transforms") or (),
+                affix=decoded.get("a") or 0, formation_id=decoded.get("i") or None)
+        except Exception as exc:                                # noqa: BLE001
+            if warnings is not None:
+                warnings.append("战报胜阵 %s 的阵型代码无法重建，已跳过：%s" % (item_key, exc))
+            continue
+        try:
+            if not roundtrip_ok(code):
+                continue
+        except Exception:                                       # noqa: BLE001
+            continue
+        picked.append({"key": item_key, "code": code,
+                       "created_at": entry.get("created_at") or "",
+                       "scene": entry.get("scene"), "decoded": decoded})
+    # 采集时间倒序（字符串 ISO 时间可直接比较）；同 code 只留最新
+    picked.sort(key=lambda item: (item["created_at"], item["key"]), reverse=True)
+    out, seen = [], set()
+    for item in picked:
+        if item["code"] in seen:
+            continue
+        seen.add(item["code"])
+        out.append((item["code"], "战报胜阵 %s" % item["key"]))
+        if limit is not None and len(out) >= int(limit):
+            break
+    return out
 
 
 def load_template_codes(path=None, codes=(), warnings=None):

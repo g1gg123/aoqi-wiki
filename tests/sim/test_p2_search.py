@@ -539,8 +539,13 @@ def test_search_presets_match_three_budget_tiers():
     assert overridden["rounds"] == 2 and overridden["elites"] == 3
     assert overridden["operators"]["counter_sub"] == 5
     # R2-B3：affix_switch 追加在最后（三档都给小额配额；fast 仍只做站位 + 阵型加成）
+    # 2026-12-03（B-4）：再追加 speed_boost（抢先手换人）与 hero_guard（英雄技授予者护位），
+    # 两者都是条件触发型算子（后手才出 / 授予者在前排才出），给小额配额。
     assert search_mod.OPERATORS == ("position_swap", "counter_sub", "skill_switch", "crossover",
-                                    "affix_switch")
+                                    "affix_switch", "speed_boost", "hero_guard")
+    for tier in (fast, standard, deep):
+        assert tier["operators"].get("speed_boost", 0) > 0
+        assert tier["operators"].get("hero_guard", 0) > 0
     assert fast["operators"]["affix_switch"] > 0
     assert 0 < fast["operators"]["affix_switch"] <= 2, "fast 的 affix 配额必须极小，防止挤爆粗筛"
     assert deep["operators"]["affix_switch"] >= standard["operators"]["affix_switch"]

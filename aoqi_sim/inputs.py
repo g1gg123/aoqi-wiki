@@ -594,10 +594,45 @@ def _dictionary_pet(src, race_id):
     return pet if isinstance(pet, dict) else None
 
 
+def _dictionary_pet_with_base(src, race_id, base_race_id=None):
+    """图鉴记录，缺皮肤时按本体兜底 → (pet, fallback_from)。
+
+    2026-12-03（离线滞后防御）：`race_id` 不在离线图鉴里（典型是缓存 `start~*.xml` 过期、
+    新皮肤没被收录），但 `base_race_id` 在图鉴里时，回退用本体的图鉴元数据（职业/属性/技能等）。
+    返回的 `fallback_from` 是真发生兜底时的原 `race_id`（否则 None），供调用方追加明确 warning。
+    本体也查不到时退化成 `(None, None)`，绝不抛错——图鉴缺项不应让整只单位消失。
+    """
+    pet = _dictionary_pet(src, race_id)
+    if pet is not None:
+        return pet, None
+    if base_race_id is None:
+        return None, None
+    base_pet = _dictionary_pet(src, base_race_id)
+    if base_pet is None:
+        return None, None
+    try:
+        return base_pet, int(race_id)
+    except (TypeError, ValueError):
+        return base_pet, None
+
+
 def _dictionary_element(src, race_id):
     pet = _dictionary_pet(src, race_id) or {}
     element = pet.get("attributes")
     return None if element in (None, "", "0", 0) else element
+
+
+def _dictionary_element_with_base(src, race_id, base_race_id=None):
+    """属性；缺皮肤时按本体兜底 → (element | None, fallback_from | None)。
+
+    与 `_dictionary_pet_with_base` 同一口径：只在「皮肤查不到、本体查得到」时回退，
+    并如实回报被兜底的原 raceId，供调用方写中文 warning。
+    """
+    pet, fallback = _dictionary_pet_with_base(src, race_id, base_race_id)
+    element = (pet or {}).get("attributes")
+    if element in (None, "", "0", 0):
+        return None, None
+    return element, fallback
 
 
 def _stage_defense_plugin(uid, amount):
@@ -3167,8 +3202,17 @@ def _roster_unit(src, pet, slot, warnings, extra=None, cfg_out=None):
         if key in PANEL_KEYS:
             panel[key] = value
             panel_source[key] = "手工覆盖"
+    # 2026-12-03（离线滞后防御）：图鉴缺该皮肤时按 base_race_id 兜底取属性，并写明确 warning，
+    # 绝不因为「离线图鉴少一条」就让整只单位消失或抛错。
+    element, fallback_from = _dictionary_element_with_base(
+        src, pet["race_id"], pet.get("base_race_id"))
+    if element is None:
+        element = _dictionary_element(src, pet["race_id"])
+    if fallback_from is not None:
+        warnings.append("离线图鉴缺少皮肤 #%s，已按本体 #%s 兜底；建议刷新本地 start.xml 缓存"
+                        % (fallback_from, pet.get("base_race_id")))
     unit = {"uid": uid_of(0, pet["instance_id"]), "team": 0, "fighter_id": pet["instance_id"],
-            "race_id": pet["race_id"], "element": _dictionary_element(src, pet["race_id"]),
+            "race_id": pet["race_id"], "element": element,
             "name": pet.get("name") or "", "slot": slot, "panel": {k: panel.get(k) for k in PANEL_KEYS},
             "skills": {"normal": skill_entry(src, raw.get("ns")), "ultimate": skill_entry(src, raw.get("us"))},
             "relation": None, "plugins": [], "tags": [], "initial": None}

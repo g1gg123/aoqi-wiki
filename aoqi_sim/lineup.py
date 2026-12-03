@@ -310,6 +310,13 @@ def lineup_from_opponent(src, opponent):
                     if warning not in warnings:
                         warnings.append(warning)
     addpi = cf.get("addpi")
+    # 2026-12-03：非法 addpi 仍退化为 0（保持既有行为），但不再静默——战报/抓包里的加成档位
+    # 读不到时，双方差一个档位的面板差会被误当成引擎偏差，必须让调用方看见。
+    if addpi is not None and not (type(addpi) is int and 0 <= addpi <= 9):
+        warning = ("对手阵型加成 addpi=%r 不是 0–9 的整数，已按 0 处理"
+                   "（该场双方面板可能少算一档加成）" % (addpi,))
+        if warning not in warnings:
+            warnings.append(warning)
     extra = {"affix": addpi if type(addpi) is int and 0 <= addpi <= 9 else 0,
              "hero_skill": hero, "psychic_skill": psychic, "element_skill": element,
              "element_casts": element_casts,

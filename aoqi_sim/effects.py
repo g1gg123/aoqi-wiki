@@ -117,6 +117,7 @@ IMPLEMENTED = {
     "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool",
              "value_from_hit?": "hit_value", "panel_value?": "panel_param",
              "value_from_shield_loss?": "bool",
+    "value_from_destroy?": "bool",
              # unique_actor：只对「不同行动者」各计一次（同一 (阵营, 计数名, 行动者) 只加一次）。
              # 2026-11-24 M4-5 G3：英雄技 307602「己阵累计4位不同精灵释放超杀」。
              "unique_actor?": "bool"},
@@ -1977,6 +1978,19 @@ def apply_effect(engine, effect, targets, ctx, source):
             if effect.get("value_from_shield_loss"):
                 # 「累计减少的灵盾值」（[钥启神光]）：按本次「灵盾减少」事件的实际减少量累加
                 delta += max(0, ctx.get("event_shield_loss") or 0)
+            if effect.get("value_from_destroy"):
+                # 2026-12-03（A-2）：「攻击伤害与毁灭伤害」合计口径（307616 碧穹王誓）。
+                # 毁灭伤害走 engine.destroy，不发「受击后」事件，本钩子拿不到它的倍率；
+                # 引擎在 _note_destroy_points 里记了累计值，这里按「自上次读取以来的新增量」
+                # 计入，避免同一笔毁灭在多次受击后里被重复累加。
+                points = getattr(engine, "destroy_points", {}) or {}
+                _tgt = ctx.get("target")
+                row = points.get(getattr(_tgt, "uid", None)) or {}
+                total = float(row.get("total_pct") or 0.0)
+                consumed = float(row.get("consumed_pct") or 0.0)
+                if total > consumed:
+                    delta += total - consumed
+                    row["consumed_pct"] = total
             if effect.get("set"):                # 设为指定值（例如大回合开始清空点数）
                 delta = effect["value"] - engine.counter(uid, effect["name"])
             engine.add_counter(uid, effect["name"], delta, source, cap=effect.get("cap"))

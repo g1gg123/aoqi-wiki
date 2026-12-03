@@ -231,6 +231,10 @@ class Engine(object):
         self.power_fallback_reported = set()
         self.combo_used = {0: 0, 1: 0}            # 本完整回合已「获得[连携]」的次数（直接授予与储备转换共用）
         self.first_team = None                    # 整场的先手方（第一个大回合决定）
+        # 2026-12-03（A-2）：受击方 uid → 本场累计承受的「毁灭伤害等效倍率百分数」。
+        # 只给 `value_from_destroy` 积木读取（307616 碧穹王誓的「攻击伤害与毁灭伤害」合计），
+        # 不改变任何既有判定。
+        self.destroy_points = {}
         self.pending_extra = []                   # 待执行的额外出手 [(uid, 类型)]
         self.acting_extra = None                  # 正在执行的额外出手类型
         self.plugin_registry = plugins or {}
@@ -510,6 +514,9 @@ class Engine(object):
             self._emit({"type": "结束", "winner": winner, "reason": reason})
         return {"winner": winner, "reason": reason, "rounds": self.round, "log": self.log,
                 "unsupported": self.unsupported_list, "warnings": self.warnings,
+                # 2026-12-03（B-3）：透出整场先手方（0/1），供推荐器统计 first_side_rate；
+                # 战斗没走到大回合时为 None（不猜）。
+                "first_side": self.first_team,
                 "final": {uid: {"hp": u.hp, "max_hp": u.max_hp, "shield": u.shield, "vigour": u.vigour,
                                 "alive": u.alive} for uid, u in self.units.items()},
                 "rules": self.rules, "rule_status": RULE_STATUS}
@@ -686,6 +693,8 @@ class Engine(object):
             carry_runtime.begin_round(self)
         self._reset_era_resources("round_begin")
         self.round_element_ults.clear()
+        # 2026-12-03（A-2）：按大回合清零未消费的毁灭等效倍率累计，避免跨大回合泄漏
+        self.destroy_points.clear()
         # 「本大回合内第几个己阵完整回合」按大回合重新数（[净化]类「第1、3个己阵完整回合结束时」）
         self.round_team_turns = {0: 0, 1: 0}
         for u in self.units.values():
@@ -3317,8 +3326,36 @@ class Engine(object):
         self._apply_damage(a, t, value, source, {"predicted": value, "critical": False, "block": False,
                                                  "injected": False, "kind": None, "notes": notes,
                                                  "damage_type": "毁灭"})
+        # 2026-12-03（A-2）：毁灭伤害**不触发**「受击后」事件（`destroy` 与直伤是两条结算路径，
+        # 见本函数 docstring），但官方 307616 碧穹王誓要求「合计受到 2000% 倍率的**攻击伤害与
+        # 毁灭伤害**」。这里给受击方记一条「本次毁灭的倍率百分数」累计，插件用
+        # `value_from_destroy` 积木读取——**只影响显式声明要它的插件**，其余 50 个注册了
+        # 「受击后」的插件行为一字不变（它们走的是 `fire("受击后")`，这里的记录不会触发任何钩子）。
+        self._note_destroy_points(t, value)
         self._check_end()
         return None
+
+    def _note_destroy_points(self, target, value):
+        """记录一次毁灭伤害的「等效倍率百分数」，供 `value_from_destroy` 积木读取。
+
+        口径：官方把毁灭伤害与攻击伤害并列成「倍率的攻击伤害与毁灭伤害」累计，所以这里
+        把**实际结算后的伤害值**按受击方的双攻最大值折算成百分数——与实际承受伤害同源，
+        避免用「技能文案的倍率」在减伤/护盾之后对不上。
+
+        只在 `self.destroy_points` 里累积，不写日志、不发事件、不改变任何判定。
+        """
+        def stat_of(unit, key):
+            return unit.panel.get(key) if unit.panel else None
+
+        attack = max(stat_of(target, "超物攻") or 0, stat_of(target, "超魔攻") or 0)
+        if attack <= 0:
+            pct = 0.0
+        else:
+            pct = float(value) / float(attack) * 100.0
+        row = self.destroy_points.setdefault(target.uid, {"total_pct": 0.0, "hits": 0})
+        row["total_pct"] += pct
+        row["hits"] += 1
+        row["last_pct"] = pct
 
     def destroy_rate(self, actor_uid, target_uid, rate, source, of="双攻"):
         """按双攻（或双防）最大值倍率造成毁灭伤害，并沿用直接攻击的破击加伤。"""

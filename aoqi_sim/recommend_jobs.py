@@ -596,13 +596,20 @@ class JobManager(object):
 
     def __init__(self, context_factory=None, capture_dir=None, program_dir=None,
                  roster_path=None, runner=None, sweep_runner=None, rules_path=None,
-                 max_jobs=MAX_JOBS):
+                 max_jobs=MAX_JOBS, benchmark_dir=None):
         self._lock = threading.RLock()
         self._jobs = {}
         self._order = []
         self.context_factory = context_factory
         self.capture_dir = os.path.abspath(capture_dir) if capture_dir else None
         self.program_dir = program_dir
+        # 2026-12-03（B-1）：真实战报胜阵目录。默认取 <program_dir>/data/pvp_benchmarks，
+        # 只有 index.json 确实存在时才当作可用来源（指向不存在的目录时静默退回纯模板）。
+        base_dir = program_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        candidate = os.path.abspath(benchmark_dir or
+                                    os.path.join(base_dir, "data", "pvp_benchmarks"))
+        self.benchmark_dir = (candidate
+                              if os.path.isfile(os.path.join(candidate, "index.json")) else None)
         self.roster_path = roster_path
         self.rules_path = rules_path
         self.runner = runner or recommend_mod.recommend
@@ -789,7 +796,9 @@ class JobManager(object):
                   "top": params.get("top") or 5, "verify": bool(params.get("verify", True)),
                   "affix": params.get("affix"), "progress": progress,
                   "use_saved_bans": True,
-                  # Phase 2（P2-5）：holdout 与人工基线默认不启用，显式给了才透传
+                  # Phase 2（P2-5）：holdout 与人工基线默认不启用，显式给了才透传。
+                  # B-3（2026-12-03）：holdout_seeds == 0 时不再静默——报告会加一条
+                  # 「未启用独立种子 holdout 复核」的 warning（见 recommend.py 报告组装）。
                   "holdout_seeds": int(params.get("holdout_seeds") or 0),
                   "baseline_codes": list(params.get("baseline_codes") or ()),
                   "baseline_file": params.get("baseline_file") or None}
@@ -798,6 +807,9 @@ class JobManager(object):
         if self.capture_dir:
             # 即使守阵是显式给的，capture_dir 仍是候选模板库（守阵迁移）的来源，必须继续传
             kwargs["capture_dir"] = self.capture_dir
+        if self.benchmark_dir:
+            # B-1（2026-12-03）：本机真实战报胜阵自动参与候选（来源 C）。
+            kwargs["benchmark_dir"] = self.benchmark_dir
         report = self.runner(**kwargs)
         if job["_cancel"].is_set():
             raise _Cancelled()

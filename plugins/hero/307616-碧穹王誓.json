@@ -22,7 +22,7 @@
       "element_kinds_any_gte": 3
     }
   },
-  "note": "只挂授予者。按「受击后」累计每段的倍率百分数（tier2：19 击不触发、+1 触发、+20 不再叠）。【未建模】「毁灭伤害」未计入：engine.destroy 不发受击后/攻击后事件（已与 core 对齐，不在本批改引擎）。大回合开始清零计数；每大回合仅 1 次（limit per_round=1）。",
+  "note": "只挂授予者。按「受击后」累计每段的倍率百分数（tier2：19 击不触发、+1 触发、+20 不再叠）。2026-12-03（A-2）：官方原文要求「合计受到2000%倍率的攻击伤害**与毁灭伤害**」，此前「毁灭伤害」完全未计入（engine.destroy 不发受击后事件）。现由引擎在 destroy 里记 destroy_points，本插件用 value_from_destroy 按「自上次读取以来的新增量」补计，不重复累加。大回合开始清零计数；每大回合仅 1 次（limit per_round=1）。",
   "triggers": [
     {
       "when": "受击后",
@@ -35,7 +35,8 @@
           "effect": "改计数",
           "name": "大回合内累计受到倍率",
           "value": 0,
-          "value_from_hit": "multiplier_pct"
+          "value_from_hit": "multiplier_pct",
+          "value_from_destroy": true
         }
       ]
     },

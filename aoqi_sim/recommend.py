@@ -197,7 +197,8 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
               baseline_file=None, compare_template_baseline=False,
               comparable_tolerance=COMPARABLE_TOLERANCE, progress=None, log=None,
               mode=None, bans=None, banned_species=(), banned_heroes=(), banned_psychics=(),
-              rules_path=None, use_saved_bans=True):
+              rules_path=None, use_saved_bans=True, benchmark_dir=None,
+              benchmark_codes=None):
     """一站式推荐：守阵 → 候选 → （局部搜索）→ 两阶段评估 → Top-N + AQ…LEGEND 导出。
 
     返回结构化报告（可直接 json.dump）；progress 是可选进度回调，主要给 CLI 打时间戳用。
@@ -251,6 +252,12 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         timings["load_resources"] = time.perf_counter() - phase
     elif "src" not in context:
         raise ValueError("context 缺少 src：请用 recommend_eval.load_context() 的返回值")
+    if context is not None:
+        # 2026-12-03（离线滞后防御）：把 load_context 算出的「图鉴比背包旧」提示透出到报告，
+        # 否则用户会在旧资源上跑出偏低胜率却不知道原因。
+        for text in context.get("cache_warnings") or ():
+            if text not in warnings:
+                warnings.append(text)
 
     # ---- 守阵 --------------------------------------------------------
     meta = {}
@@ -302,14 +309,34 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             context["src"], context["roster"], capture_dir=capture_dir, opponent=opponent,
             template_codes=codes, max_candidates=params["max_candidates"],
             allow_substitute=allow_substitute, hero_priority=hero_priority, log=log,
-            scene_name=scene_name, mode=mode, bans=effective_bans, affix=affix)
+            scene_name=scene_name, mode=mode, bans=effective_bans, affix=affix,
+            benchmark_dir=benchmark_dir, benchmark_codes=benchmark_codes)
     timings["candidates"] = time.perf_counter() - phase
     for index, candidate in enumerate(candidates):
         candidate["index"] = index            # 与评估任务的 index 一一对应（搜索新增的接着往后排）
     if not candidates:
-        return _empty_report(meta, params, cand_stats, warnings, started, workers, cache=cache,
-                             scene_name=scene_name, affix=affix, search_params=search_params,
-                             mode=mode, mode_rule=mode_rule, bans=effective_bans)
+        report = _empty_report(meta, params, cand_stats, warnings, started, workers, cache=cache,
+                               scene_name=scene_name, affix=affix, search_params=search_params,
+                               mode=mode, mode_rule=mode_rule, bans=effective_bans)
+        # B-2（2026-12-03）：0 候选时给出**可操作**的中文提示，而不是只回一句「没有生成任何
+        # 合法候选」。只有「一个候选来源都没给」时才替换 error 文案；给了来源但全被校验刷掉的
+        # 情形保留原 error，另加一条诊断（否则会掩盖真实的非法原因）。
+        if not (codes or capture_dir or benchmark_dir or benchmark_codes):
+            hint = ("没有提供任何候选来源：模板库与守阵迁移都是空的。请至少给出一种来源——"
+                    "传入 --capture-dir（守阵库迁移）、--templates/--user-codes（常用阵型库），"
+                    "或 --benchmark-templates（真实战报胜阵，存在 data/pvp_benchmarks 时默认开启）")
+            report["error"] = hint
+            if hint not in report["warnings"]:
+                report["warnings"].insert(0, hint)
+        else:
+            counts = "模板 %d 套 / 守阵 %d 套 / 战报胜阵 %d 套" % (
+                cand_stats.get("source_a", 0), cand_stats.get("source_b", 0),
+                cand_stats.get("source_benchmark", 0))
+            note = ("候选来源非空但全部未通过校验（%s）：请检查背包是否含阵型里的本体、"
+                    "场景主力上限是否满足，详见 skipped_reasons" % counts)
+            if note not in report["warnings"]:
+                report["warnings"].insert(0, note)
+        return report
     progress("候选 %d 套（模板 %d / 守阵 %d），开始粗筛…"
              % (len(candidates), cand_stats.get("source_a", 0), cand_stats.get("source_b", 0)))
 
@@ -519,6 +546,23 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     for row in top_rows:
         public_top.append(public_row(row, holdout=holdout_stats.get(row["index"])))
 
+    # ---- B-3（2026-12-03）：Wilson 并列标记 + 守阵无判别力告警 ----------------
+    tie_info = _tie_diagnostics(public_top)
+    for index, item in enumerate(public_top):
+        item["tied_with_top"] = bool(tie_info["rows"].get(index))
+    report_tie = int(tie_info.get("top_tie_count") or 0)
+    no_discrimination = _no_discrimination_warning(public_top)
+    if no_discrimination and no_discrimination not in warnings:
+        warnings.append(no_discrimination)
+
+    # B-3（2026-12-03）：holdout 未启用时**绝不静默**。线上默认 holdout_seeds=0，
+    # 若不给提示，用户会把「搜索期 30 颗种子满分」当成已过拟合验证。
+    if not holdout_seed_list:
+        holdout_note = ("未启用独立种子 holdout 复核（holdout_seeds=0）：当前胜率只来自搜索期种子，"
+                        "可能存在种子过拟合；需要复核时加 --holdout-seeds 10")
+        if holdout_note not in warnings:
+            warnings.append(holdout_note)
+
     report = {
         "ok": True,
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -537,7 +581,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                        baseline_count=len(baseline_code_list)),
         "opponent": cache.summary(),
         "meta": meta,
-        "candidates": cand_stats,
+        "candidates": dict(cand_stats, benchmark_dir=benchmark_dir or None),
         "search": search_report,
         "fine_selection": fine_info,
         "evaluation": {
@@ -561,6 +605,11 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         },
         "rows": public_rows,
         "top": public_top,
+        # B-3（2026-12-03）：Top-1 与其他候选「Wilson 区间重叠且 rank_score 相同」的并列数，
+        # 以及逐候选的 tied_with_top 标记（已写进 public_top 各行）。
+        "top_tie_count": report_tie,
+        "top_tied": [index for index in range(len(public_top))
+                     if public_top[index].get("tied_with_top")],
         "coarse_only": [public_row(row, holdout=holdout_stats.get(row["index"]))
                         for row in coarse_only_rows],
         "holdout": _public_holdout(holdout_report),
@@ -808,6 +857,71 @@ def _row_win_rate(row):
 def _mean_of(rows, key):
     values = [row.get(key) for row in rows if isinstance(row.get(key), (int, float))]
     return (sum(values) / float(len(values))) if values else 0.0
+
+
+def _tie_diagnostics(public_top):
+    """Wilson 并列诊断 → {"rows": {序号: bool}, "top_tie_count": int}。
+
+    2026-12-03（B-3）：Top-1 与某个候选的 **Wilson 区间重叠**、且 **rank_score 差 < 1e-6**
+    时视为「统计上不可区分」。这种候选取胜只靠后面的次级键（先手/存活/字典序），
+    报告必须标出来，不能让用户以为 Top-1 真的更强。
+
+    `rows` 的键是 0 基序号（Top-1 自己也算：存在其他并列项时 Top-1 的 tied_with_top 为真）。
+    """
+    rows, top_tie_count = {}, 0
+    if not public_top:
+        return {"rows": rows, "top_tie_count": 0}
+    head = public_top[0]
+    head_stats = (head.get("stats") or {})
+    head_lower = head.get("wilson_lower", head_stats.get("wilson_lower"))
+    head_upper = head.get("wilson_upper", head_stats.get("wilson_upper"))
+    head_score = head.get("rank_score", head_stats.get("rank_score"))
+
+    def _num(value):
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    h_low, h_up, h_score = _num(head_lower), _num(head_upper), _num(head_score)
+    for index, item in enumerate(public_top):
+        stats = item.get("stats") or {}
+        low = _num(item.get("wilson_lower", stats.get("wilson_lower")))
+        up = _num(item.get("wilson_upper", stats.get("wilson_upper")))
+        score = _num(item.get("rank_score", stats.get("rank_score")))
+        tied = False
+        if index > 0 and None not in (h_low, h_up, low, up):
+            overlap = (low <= h_up) and (h_low <= up)
+            same_score = (h_score is not None and score is not None
+                          and abs(score - h_score) < 1e-6)
+            tied = bool(overlap and same_score)
+        if tied:
+            top_tie_count += 1
+            rows[index] = True
+            rows[0] = True
+    for index in list(rows):
+        if rows[index]:
+            rows[index] = True
+    return {"rows": rows, "top_tie_count": top_tie_count}
+
+
+def _no_discrimination_warning(public_top):
+    """Top 候选几乎全是满胜率时的告警文案（无问题返回 None）。
+
+    2026-12-03（B-3）：多个候选同时逼近 100% 胜率，说明**该守阵在当前模拟器下区分度有限**
+    （机制未建模越多，越容易全员满分）。这不是「必胜」，必须提醒用户结合 holdout 与未建模
+    告警甄别，否则会把「看不见风险」当作「研究透了」。
+    """
+    if len(public_top) < 2:
+        return None
+    rates = []
+    for item in public_top:
+        stats = item.get("stats") or {}
+        value = item.get("win_rate", stats.get("win_rate"))
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            rates.append(float(value))
+    if len(rates) < 2 or any(rate < 0.95 for rate in rates[:2]):
+        return None
+    return ("当前模拟器下 Top %d 候选胜率均 >= 95%%（最高 %.0f%%），该守阵区分度有限："
+            "已按先手稳定性与最低存活人数二次排序，请结合 holdout 与未建模告警甄别，"
+            "不要把「模拟满分」当作必胜" % (len(public_top), 100.0 * max(rates)))
 
 
 def _holdout_block(pool, displayed, rows, params, affix, holdout_seed_list,

@@ -103,6 +103,11 @@ def build_parser():
                             help="对 Top-N 做 pvp_input 合法性复验与阵型代码往返复验")
     args_group.add_argument("--verify-seeds", type=int, default=8,
                             help="复验时逐场对比的种子数（默认 8）")
+    args_group.add_argument("--benchmark-dir", default=None,
+                            help="真实 PVP 战报基准目录（默认 <仓库>/data/pvp_benchmarks；"
+                                 "本地存在 index.json 时自动把其中的我方胜阵纳入候选来源 C）")
+    args_group.add_argument("--no-benchmark-templates", action="store_true",
+                            help="关闭「真实战报胜阵入池」（默认在本地存在 data/pvp_benchmarks 时开启）")
     args_group.add_argument("--cache", default=None, help="离线资源缓存目录（默认 <仓库>/cache）")
     args_group.add_argument("--online", action="store_true", help="允许按官方清单联网刷新资源")
     args_group.add_argument("--quiet", action="store_true", help="不打印进度行")
@@ -161,6 +166,24 @@ def search_overrides(args):
     return dict((key, value) for key, value in mapping.items() if value is not None)
 
 
+def resolve_benchmark_dir(args):
+    """`--benchmark-dir` / `--no-benchmark-templates` → 实际要用的战报基准目录（None = 不用）。
+
+    默认行为：本地存在 `<仓库>/data/pvp_benchmarks/index.json` 就自动纳入真实胜阵；
+    显式 `--no-benchmark-templates` 关掉；`--benchmark-dir` 覆盖默认位置（指向没有 index.json
+    的目录时返回 None，让 `recommend` 退回纯模板 + 守阵迁移，不报错）。
+    """
+    if getattr(args, "no_benchmark_templates", False):
+        return None
+    explicit = getattr(args, "benchmark_dir", None)
+    candidate = os.path.abspath(explicit or os.path.join(ROOT, "data", "pvp_benchmarks"))
+    if not os.path.isfile(os.path.join(candidate, "index.json")):
+        if explicit:
+            _log("战报基准目录里没有 index.json，已跳过来源 C：%s" % candidate)
+        return None
+    return candidate
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     progress = (lambda text: None) if args.quiet else _log
@@ -174,6 +197,9 @@ def main(argv=None):
     except Exception as exc:                              # noqa: BLE001 - 资源不可用要给人话
         _log("资源加载失败：%s" % exc)
         return 1
+    benchmark_dir = resolve_benchmark_dir(args)
+    if benchmark_dir:
+        progress("真实战报胜阵入池：%s" % benchmark_dir)
     opponent = None
     if args.opponent_json:
         try:
@@ -202,6 +228,7 @@ def main(argv=None):
             baseline_codes=args.baseline_codes, baseline_file=args.baseline_file,
             compare_template_baseline=args.compare_template_baseline,
             comparable_tolerance=args.comparable_tolerance,
+            benchmark_dir=benchmark_dir,
             progress=progress)
     except Exception as exc:                              # noqa: BLE001 - 命令行要给人话而不是栈
         if os.environ.get("RECOMMEND_DEBUG"):

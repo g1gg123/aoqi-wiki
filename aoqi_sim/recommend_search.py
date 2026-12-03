@@ -49,10 +49,12 @@ SLOT_COUNT = 9
 ROW_COUNT = 3
 
 #: 算子名（报告与遥测的键，按演示顺序；affix_switch 排最后，只在三档都留了配额时启用）
-OPERATORS = ("position_swap", "counter_sub", "skill_switch", "crossover", "affix_switch")
+OPERATORS = ("position_swap", "counter_sub", "skill_switch", "crossover", "affix_switch",
+             "speed_boost", "hero_guard")
 
 #: 算子中文名（终端与报告用）
 OPERATOR_LABELS = {"position_swap": "站位微调", "counter_sub": "对策替换",
+                   "speed_boost": "抢先手换人", "hero_guard": "英雄技授予者护位",
                    "skill_switch": "技能切换", "crossover": "精英交叉",
                    "affix_switch": "阵型加成切换"}
 
@@ -62,15 +64,21 @@ OPERATOR_LABELS = {"position_swap": "站位微调", "counter_sub": "对策替换
 #: 一股脑塞进几十个 affix 变体会把原本的好候选挤出精评（Round 2 探针 A 的教训）。
 #: fast 只给 1 个精英试 2 档、standard 2 个、deep 4 个，总计新增评估量 < 5% 候选数。
 SEARCH_PRESETS = {
+    # 2026-12-03（B-4）：新增 speed_boost（抢先手换人）与 hero_guard（英雄技授予者护位）。
+    # 两者都是**条件触发型**算子（后手才出 / 授予者在前排才出），多数守阵下产出 0 套，
+    # 因此给出的配额很小，对 fast 档耗时的实际影响可忽略；standard/deep 各给 4–6 套。
     "fast": {"rounds": 1, "elites": 4,
              "operators": {"position_swap": 8, "counter_sub": 0, "skill_switch": 0,
-                           "crossover": 0, "affix_switch": 1}},
+                           "crossover": 0, "affix_switch": 1,
+                           "speed_boost": 2, "hero_guard": 2}},
     "standard": {"rounds": 1, "elites": 8,
                  "operators": {"position_swap": 16, "counter_sub": 12, "skill_switch": 10,
-                               "crossover": 0, "affix_switch": 4}},
+                               "crossover": 0, "affix_switch": 4,
+                               "speed_boost": 6, "hero_guard": 4}},
     "deep": {"rounds": 3, "elites": 10,
              "operators": {"position_swap": 18, "counter_sub": 14, "skill_switch": 12,
-                           "crossover": 10, "affix_switch": 6}},
+                           "crossover": 10, "affix_switch": 6,
+                           "speed_boost": 6, "hero_guard": 6}},
 }
 
 #: affix 搜索的**精英探索上限**（跨精英合计）：只有排序最靠前的这 1/2 套精英会派生 affix 变体。
@@ -817,6 +825,159 @@ class SearchContext(object):
             plan["psychic"] = own[0] if own else None
         return plan
 
+    # ---- 算子 6：抢先手换人（speed_boost）------------------------------
+    def _race_speed(self, race):
+        """本体开战速度（优先取背包实际养成速度，其次回退图鉴/mock 的 speed；查不到返回 0）。
+
+        只用于**搜索期的启发式排序**，不进引擎、不改任何战斗判定——引擎自己的先手是按
+        存活主体速度求和现算的（见 `engine.py:710-716`），这里只是提前估一下方向。
+        """
+        base = self.base_of(race)
+        pets = (self.by_base or {}).get(base) or []
+        if pets:
+            # 与 build_slots 同口径：同一本体有多只时按战斗力最高的实例取面板速度
+            best = max(pets, key=lambda p: float(_number(p.get("power")) or 0.0))
+            value = _number(best.get("speed"))
+            if value is None:
+                value = _number((best.get("fp_all") or {}).get("速度"))
+            if value is not None and value > 0:
+                return float(value)
+        dictionary = self.src.get("dictionary") or {}
+        for key in (str(base), str(race)):
+            pet = dictionary.get(key) or {}
+            value = _number(pet.get("speed"))
+            if value:
+                return float(value)
+        return 0.0
+
+    def team_speed(self, plan):
+        """上阵独立单位（主精灵 + 契约/召唤，不含神使）的速度和 —— 与引擎先手口径同源。"""
+        total = 0.0
+        for item in plan.get("mains") or ():
+            total += self._race_speed(item.get("race"))
+        for item in plan.get("links") or ():
+            if (item.get("kind") or "契约") == "神使":
+                continue                       # 神使与主人同格，不单独计速
+            total += self._race_speed(item.get("race"))
+        return total
+
+    def enemy_speed(self):
+        total = 0.0
+        enemy_units = (self.enemy.get("units")
+                       or getattr(self.cache, "enemy_units", None) or ())
+        for unit in enemy_units:
+            if not isinstance(unit, dict):
+                continue
+            relation = unit.get("relation") or {}
+            if relation.get("kind") not in (None, "契约", "召唤"):
+                continue
+            value = _number(unit.get("speed"))
+            if value is None:
+                value = _number((unit.get("panel") or {}).get("速度"))
+            if value is None:
+                value = self._race_speed(unit.get("race_id") or unit.get("race"))
+            total += float(value or 0.0)
+        return total
+
+    def speed_gap(self, plan):
+        """(own_speed, enemy_speed, delta)；delta = own − enemy，> 0 表示我方抢先手。"""
+        own = self.team_speed(plan)
+        enemy = self.enemy_speed()
+        return own, enemy, own - enemy
+
+    def speed_boost_plans(self, plan, limit, window=600.0):
+        """后手且差距可追时，定向换入高速单位抢回先手。
+
+        2026-12-03（B-4-1）：5 场真实 PVP 里 `sp` 差 8~38 点就决定整场先手（`team_speeds`
+        实测 9340 vs 9311 / 9340 vs 9302），而旧算子没有任何「换速度」的搜索维度。
+        这里只在 **delta <= 0 且 |delta| <= window** 时出手：差太多时单卡换人也追不上，
+        白白浪费评估预算。
+        """
+        if limit <= 0:
+            return []
+        own, enemy, delta = self.speed_gap(plan)
+        if own <= 0 or enemy <= 0:
+            return []
+        if delta > 0 or -delta > float(window):
+            return []
+        slots = main_slots(plan)
+        if not slots:
+            return []
+        current = dict((slot, main_race_of(plan, slot)) for slot in slots)
+        used_bases = set(self.base_of(race) for race in current.values() if race)
+        flexible = [slot for slot in slots if slot not in set(self.core_slots(plan))]
+        candidates = flexible or slots
+        need = -delta + 1.0                        # 至少反超 1 点
+        proposals = []
+        for slot in candidates:
+            old_race = current.get(slot)
+            old_speed = self._race_speed(old_race) if old_race else 0.0
+            for base, pets in (self.by_base or {}).items():
+                if base in used_bases:
+                    continue                       # 本体去重
+                if base in self.banned_species:
+                    continue                 # 显式禁选（已按本体归并）
+                gain = self._race_speed(base) - old_speed
+                if gain < need:
+                    continue
+                moved, _old = self.replace_unit(plan, slot, base)
+                proposals.append((gain, slot, base, moved,
+                                  "%d 号格 %s→%s（速度 +%.0f，追平先手）"
+                                  % (slot + 1, self.name_of(old_race or base),
+                                     self.name_of(base), gain)))
+        proposals.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [(item[3], item[4]) for item in proposals[:limit]]
+
+    # ---- 算子 7：英雄技授予者护位（hero_guard）-------------------------
+    def hero_grantor_slots(self, plan):
+        """当前生效英雄技的授予者所在格位列表（可能多位都能授予）。"""
+        hero = _int(plan.get("hero"))
+        if not hero:
+            return []
+        out = []
+        for item in plan.get("mains") or ():
+            slot = _int(item.get("slot"))
+            race = _int(item.get("race"))
+            if slot is None or race is None:
+                continue
+            if self.hero_skill_of(race) == hero:
+                out.append(slot)
+        return out
+
+    def hero_guard_plans(self, plan, limit):
+        """把英雄技授予者从「高危前排」换到安全的非核心格位。
+
+        2026-12-03（B-4-2）：`307616 碧穹王誓` 这类「大回合内累计受伤后给全阵 [伤害提升·60%]」
+        的光环，授予者活得越久收益越大；而旧 `position_swap` 只按「守阵威胁代价」排序，
+        没有「保护光环」这个目标。这里只看**前排（slot // 3 == 0）**的授予者。
+        """
+        if limit <= 0:
+            return []
+        grantors = [slot for slot in self.hero_grantor_slots(plan) if slot // 3 == 0]
+        if not grantors:
+            return []
+        core = set(self.core_slots(plan))
+        slots = main_slots(plan)
+        # 备选落点：后排（slot//3 >= 1）、非核心、已被主精灵占用（换位即可）
+        safe = [slot for slot in slots
+                if slot // 3 >= 1 and slot not in core and slot not in grantors]
+        if not safe:
+            return []
+        proposals = []
+        for grantor in grantors:
+            depth_front = self.enemy.get("depth_front") or {}
+            row = row_of(grantor)
+            threat = float(depth_front.get(row, depth_front.get(str(row), 0)) or 0)
+            for target in safe:
+                moved = self.move_unit(plan, grantor, target)
+                if moved is None:
+                    continue
+                proposals.append(((-threat, grantor, target), moved,
+                                  "英雄技授予者 %d→%d 号格（移出首列，保护光环）"
+                                  % (grantor + 1, target + 1)))
+        proposals.sort(key=lambda item: item[0])
+        return [(item[1], item[2]) for item in proposals[:limit]]
+
     def counter_sub_plans(self, plan, limit):
         """按对策优先级轮转生成替换方案（保留核心骨架，只动灵活位）。"""
         if limit <= 0:
@@ -1286,6 +1447,14 @@ class SearchContext(object):
                     if moves:
                         streams.append((first_candidate, moves))
                 produced, parents = self._round_robin(streams, quota, operator, candidates)
+            elif operator == "speed_boost":
+                streams = [(candidate, self.speed_boost_plans(plan, quota))
+                           for candidate, plan in plans]
+                produced, parents = self._round_robin(streams, quota, operator, candidates)
+            elif operator == "hero_guard":
+                streams = [(candidate, self.hero_guard_plans(plan, quota))
+                           for candidate, plan in plans]
+                produced, parents = self._round_robin(streams, quota, operator, candidates)
             elif operator == "affix_switch":
                 produced, parents = self._affix_switch_round(plans, quota, candidates)
             # 遥测里记下「本轮该算子实际由几个不同精英产出过候选」
@@ -1293,6 +1462,10 @@ class SearchContext(object):
                                    "produced": produced, "parents": parents})
             if operator == "affix_switch" and produced:
                 self.notes.append("阵型加成切换产出 %d 套（精英 %d）" % (produced, parents))
+            elif operator == "speed_boost" and produced:
+                self.notes.append("抢先手换人产出 %d 套（精英 %d）" % (produced, parents))
+            elif operator == "hero_guard" and produced:
+                self.notes.append("英雄技授予者护位产出 %d 套（精英 %d）" % (produced, parents))
         self.rounds = max(self.rounds, round_index + 1)
         return candidates
 

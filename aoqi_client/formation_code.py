@@ -192,11 +192,31 @@ def race_info(dict_pets):
 
 
 def pets_by_base(pets, info):
-    """按本体 raceId 归组背包精灵；图鉴里查不到的精灵以自身 raceId 为本体。"""
+    """按本体 raceId 归组背包精灵；图鉴里查不到的精灵按 base_race_id 兜底，再查不到才以自身 raceId 为本体。
+
+    2026-12-03（离线滞后防御）：本地 `start~*.xml` 缓存过期时，图鉴里会**缺少新皮肤**
+    （例：缓存停在 manifest 20261120092143360 时没有 7721 道隐无名·极），此时旧实现直接用
+    `rid` 当本体，导致新皮肤在 `by_base` 里对不上阵型代码里的本体槽位、被整只跳过（表现为
+    「代码格 N 的本体 XXXX 对应不上我方单位」）。背包记录自带 `base_race_id`，先回退到它
+    （若该本体也在 `info` 里则取 `info[base]["base"]`，兼容皮肤套皮肤），只有完全没有
+    `base_race_id` 时才退回 `rid`。
+    """
     out = {}
     for p in pets:
         rid = p["race_id"]
-        base = info[rid]["base"] if rid in info else rid
+        if rid in info:
+            base = info[rid]["base"]
+        else:
+            base = p.get("base_race_id")
+            if base is None:
+                base = rid
+            else:
+                try:
+                    base = int(base)
+                except (TypeError, ValueError):
+                    pass
+                if base in info:
+                    base = info[base]["base"]
         out.setdefault(base, []).append(p)
     return out
 
