@@ -468,3 +468,30 @@ def test_hit_damage_staged_order_trial17():
     # K2：白骑士 300%，[伤害降低·30%]、[受伤提升]叠满 150%、英雄技受伤减少 0.2，暴击：英雄技受伤减少在[受伤提升]之前
     assert hit_damage(939852, 200000, 3, 0.4, 0, True, False, rules, zone_up=1.05, damage_down=0.3,
                       damage_taken_up=1.5, hero_down=0.2)[0] == 9578170 - 442500
+
+
+def test_rule_status_wave14_sync_2026_12_04():
+    """Wave 14 落账锁（2026-12-04）：全库唯一 待研究 项闭环 + 9 条状态同步的关键字。
+
+    只锁文本，不锁战斗行为：任何对 RULE_STATUS 的改写若丢掉下列结论关键字即变红。
+    """
+    # ① 全字典不再有 待研究 开头的条目（技能选择与气势 已升 A）
+    assert not any(str(v).startswith("待研究") for v in RULE_STATUS.values())
+
+    # ② 技能选择与气势：升级为已验证 A，保留三项定量锚点
+    pick = RULE_STATUS["技能选择与气势"]
+    assert pick.startswith("已验证（A")
+    assert "51,625" in pick and "68/68" in pick
+
+    # ③ 恒灭之境：挂层升 A（减魂仍待验证），保留 16/16 与状态号锚点
+    heng = RULE_STATUS["恒灭之境"]
+    assert heng.startswith("部分验证（挂层机制已验证 A")
+    assert "16/16" in heng and "220458" in heng
+
+    # ④ 变身状态：7397 圣盾形态 0.2% 系 大回合 left:1 到期所致，非 Bug
+    morph = RULE_STATUS["变身状态（owner.morphed）"]
+    assert "7397" in morph and "大回合 left:1" in morph
+
+    # ⑤ 龙尊觉醒：全库 0 支 >=3 位 + 校准集双侧 2 位的定量结论
+    dragon = RULE_STATUS["龙尊觉醒"]
+    assert "0 支" in dragon and "{2: 32}" in dragon

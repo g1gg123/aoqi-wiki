@@ -275,7 +275,10 @@ def test_dragon_awakening_without_dragons_does_nothing():
     engine = duel()
     engine.begin()
     assert not any(event["type"] == "状态" for event in engine.log)
-    assert RULE_STATUS["龙尊觉醒"] == "约定（我方按极限战斗力取前 2；敌方缺数据时上阵龙尊全部持有），待验证"
+    # Wave 14（2026-12-04）在原句末尾追加了全库核验段，原句语义不变：改锁前缀 + 追加段。
+    dragon_status = RULE_STATUS["龙尊觉醒"]
+    assert dragon_status.startswith("约定（我方按极限战斗力取前 2；敌方缺数据时上阵龙尊全部持有），待验证")
+    assert "2026-12-04 Wave 14" in dragon_status
 
 
 def test_destroy_effect_hits_each_target_and_shield():
