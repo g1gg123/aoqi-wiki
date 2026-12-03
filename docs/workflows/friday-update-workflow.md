@@ -9,7 +9,7 @@
 
 1. **止损分级**：不是每只新精灵都值得跑 0 误差精校——只有进排位/竞技场主流、且文案存在高危歧义的 1～2 只才上真机，其余用草案放行或通用解析兜底。
 2. **只测歧义点**：真机只验证 1～3 个说不准的口径（加减/乘法、满血触发、基数归属、文案背离等），不重复测已覆盖的通用句型。
-3. **周末实战倒逼**：冷门分支（如极罕见的阵亡触发支、高阈值支）周五不硬测，等周末排位真实战报重放真的暴露分叉再精准补修。
+3. **周末实战反哺**：冷门分支（如极罕见的阵亡触发支、高阈值支）周五不硬测，等周末排位真实战报重放真的暴露分叉再精准补修；`tools/weekend_feedback.py`（`status` / `live` / `run`）把这条闭环自动化。
 4. **重活全交给工具与底层执行**：拉资源、SWF diff、写插件 JSON、写单测、读战报判读都走脚本与 `dsh_dispatch.py`，人只做 **1 次拍板 + 最多 1 次启动跑批**。
 
 ---
@@ -26,11 +26,13 @@ flowchart LR
     S3 --> DONE1["周五收工\n等待周末排位战报倒逼"]
     S3B --> S4["阶段 4\n仅针对歧义点跑 2~6 场真机\n自动判读升级 实战验证"]
     S4 --> DONE1
+    DONE1 --> S5["阶段 5\n周末实战反哺\nstatus → live → run\n产出《下周修复单》"]
+    S5 --> S3
 ```
 
 ---
 
-## 五步操作清单
+## 六步操作清单（阶段 0～5）
 
 ### 阶段 0：备份上周基线 & 拉取最新官方资源（1 分钟）
 
@@ -121,7 +123,71 @@ python tools/trial_auto/run_batch.py --batch "$wdir/trial-batch.json" --out "out
 
 ---
 
-### 阶段 5：周末实战倒逼（替代周五提前穷举）
+### 阶段 5：周末实战反哺（替代周五提前穷举，已自动化）
 
-- 周末排位/竞技场榜单更新后，用已有 `arena_rank` + `web_main.py` 重放查看器回放实战战报；
-- **实战中真正打出首分叉/伤害偏差的分支**再开单补测修复，实战没碰到的冷门分支继续保持 `待验证` 即可。
+> 一句话：**周五不穷举，周末用真实战报倒逼**。三个命令构成完整闭环，产物全部落在
+> `%TEMP%\aoqi_weekend_feedback\` 下，不污染 git 仓库。
+
+#### 5.1 开打前/打完后先做离线体检（秒级，不跑模拟）
+
+```powershell
+python tools/weekend_feedback.py status
+```
+
+输出：实采总场次、按场景分布（arena / rank / legend）、`calibration_ready` vs `calibration_blocked`
+与未同步差值，以及**每条阻塞记录的具体缺失字段 + 可执行补录建议**：
+
+- 缺 `attacker_formation_code` → 给出 `air_pvp_export.py backfill-code --record <key>` 模板；
+- 缺 `defender` → 提示先在游戏里查看该对手守阵（`16_24_F` / `16_6_2`）再重新导入，
+  或补 `--defender-json`；同时给出 `lookup-defender --record <key>` 回查命令；
+- 缺 `scene` / `actual_winner` → 给出 `--scene` 重导入 / `reparse` 命令。
+
+`--json` 可拿机器可读版本（同一份 `bench_status()` 的返回值）。
+
+#### 5.2 周末开打时挂机采集（可选）
+
+```powershell
+python tools/weekend_feedback.py live --poll 1.0
+```
+
+等价于 `python tools/air_pvp_export.py live`（参数原样透传），启动与退出都会提示「打完后跑 run」。
+不想用包装入口时直接跑 `air_pvp_export.py live` 也一样。
+
+#### 5.3 一键跑完整闭环，产出《下周修复单》
+
+```powershell
+python tools/weekend_feedback.py run
+```
+
+四步串联（每一步都幂等）：
+
+1. `air_pvp_export.py sync-calibration` 增量同步就绪样本（`--no-sync` 可跳过）；
+2. `pvp_calibration.py eval --run-sim --seeds 0,1,…,9` 与 `pvp_calibration.py diagnose --run-sim`，
+   产出 `eval.json` / `eval.md` / `diagnose.json` / `diagnose.md`；
+3. 与基线快照比对：样本数、判对率、Brier、**新增错判场 / 翻盘判对场 / 持续错判场**；
+   基线优先取 `--baseline <old_eval.json>`，否则取 `--history-dir` 里最近一次快照（本工具写出的
+   `baseline.json`，带错判场清单）；
+4. 生成 `summary.json` 与 **`next_week_fix_sheet.md`（下周修复单草稿）**。
+
+默认产物目录 `%TEMP%\aoqi_weekend_feedback\<YYYYMMDD-HHMMSS>`；常用参数：
+
+```powershell
+python tools/weekend_feedback.py run --no-sync --seeds 0,1,2,3,4,5,6,7,8,9 --min-samples 20
+python tools/weekend_feedback.py run --baseline "C:\somewhere\eval.json" --out-dir "D:\tmp\feedback"
+```
+
+《下周修复单》包含四块：
+
+1. **校准门禁状态**：场次是否 ≥ 20、判对率是否达到 `85%–90%`、Brier 读数，以及
+   「攻阵推荐 UI 只展示 Wilson 95% 区间 + 相对排序、不承诺真实胜率」的口径提示；
+2. **错判场清单**：sample_id 与实采 `record_key` 对照、场景、对手、实际胜方、预测胜率、
+   诊断归因摘要，并按新增 / 翻盘 / 持续三档分类；
+3. **阻塞样本补录清单**：逐条缺失字段 + 采集侧原因 + 可执行命令；
+4. **下一周推荐行动**：先补齐阻塞样本 → 持续错判场优先定性 → 新增错判场做法医 → 修完复跑。
+
+#### 5.4 修复与回归
+
+- 只对**实战中真实触发并导致偏差**的机制开单补测修复；实战没碰到的冷门分支继续保持 `待验证`。
+- 修完机制后再跑一次 `python tools/weekend_feedback.py run`，确认判对率不退步、Brier 不上升；
+  两次快照会自动对比，新增/翻盘/持续三档一目了然。
+- 需要看逐条重放细节时，仍用 `web_main.py`（`#/trial-replay`、`#/arena`）配合诊断视图。

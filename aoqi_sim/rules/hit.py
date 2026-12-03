@@ -76,7 +76,7 @@ def hit_damage(attack, defense, multiplier, damage_up, damage_taken_down, critic
         _append_crit_note(notes, rules, crit_bonus)
     if block:
         base *= rules.get("block_factor", 0.5)
-        notes.append("格挡倍率为近似值")
+        notes.append("格挡倍率 ×%s（612 条样本实证）" % rules.get("block_factor", 0.5))
     if staged_requested:
         notes.append("旧选项退回末尾取整")
     return int(math.floor(base)), notes

@@ -2859,6 +2859,12 @@ def from_report(src, battle, raws, swaps=(), formation_id=None, enemy_panel_over
             power_max = _number(record.get("xzdl"))
             if power_max is not None:
                 unit["power_max"] = power_max
+            else:
+                # 三级兜底的第 3 级通道：显式 xzdl 缺失时把单宠当前战力 zdl 透传给
+                # `fill_power_max`（仅当图鉴模板 2 也算不出时才启用）。已有 xzdl 的输入逐字节不变。
+                zdl = _number(record.get("zdl"))
+                if zdl is not None and zdl > 0:
+                    unit["zdl"] = zdl
             progressions[unit["uid"]] = _progression_codes(record)
         elif team == 1 and fid in enemies:
             progressions[unit["uid"]] = enemies[fid].get("codes") or {}
@@ -3176,6 +3182,13 @@ def _roster_unit(src, pet, slot, warnings, extra=None, cfg_out=None):
     power_max = _number(pet.get("power_max"))
     if power_max is not None:
         unit["power_max"] = power_max
+    else:
+        # 三级兜底的第 3 级通道（背包路径）：没有 power_max（xzdl）时把单宠当前战力透传给
+        # `fill_power_max`。背包导出的 `power` 与 `raw.zdl` 在本机 169/169 逐位相等，
+        # 但只认 raw.zdl（不拿导出层派生值冒充原始字段）。
+        zdl = _number((pet.get("raw") or {}).get("zdl"))
+        if zdl is not None and zdl > 0:
+            unit["zdl"] = zdl
     # E1 闭环（R2-A1）：我方 PVP 背包单位与对手/模板路径**同源**补攻击类型。
     # 面板双攻相等（常见于 7629 问道无生·极 一类「双攻同值」强卡）时，引擎按「双攻相等判不出
     # 伤害类型」整段跳过伤害、并把「attack_kind 缺失」写进 unsupported；这里按图鉴官方职业补齐。

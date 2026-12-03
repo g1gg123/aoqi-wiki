@@ -48,7 +48,7 @@ def test_block_stage_halves_value_and_floors():
                         damage_taken_down=0.0, critical=False, block=True, rules={})
     value, notes = LINGCHU_STAGED_PIPELINE.run(ctx)
     assert value == 40000               # floor(80000 × 0.5)
-    assert "格挡倍率为近似值" in notes
+    assert "格挡倍率 ×0.5（612 条样本实证）" in notes
 
 
 def test_fixed_terms_are_added_after_block():

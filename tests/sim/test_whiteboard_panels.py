@@ -117,10 +117,10 @@ def test_白板面板表_五字段齐全且取值合理():
         for field, value in panel.items():
             assert isinstance(value, int) and not isinstance(value, bool), "%s.%s 不是整数" % (name, field)
             assert value > 0, "%s.%s 不是正整数" % (name, field)
-        # 攻击下限放宽到 5 万：e21-e2-b 的探测反解是 81360（4249 ≈ 5181×0.82，像被最终减伤 0.82 削过），
-        # 按工具口径照写；防御仍是 10 万起（实测最低就是 10 万，没有更低的证据）。
+        # 攻击统一 10 万起：e21-e2-b 曾经的 81360 已按 2026-12-03 Wave11A 更正为 10 万
+        # （旧反解漏了受击方 18% 最终减伤，见本文件另一条回归锁与修复报告）；实测最低就是 10 万。
         for field in ("超物攻", "超魔攻"):
-            assert 50000 <= panel[field] <= 3000000, "%s.%s=%s 不在 5 万～300 万" % (
+            assert 100000 <= panel[field] <= 3000000, "%s.%s=%s 不在 10 万～300 万" % (
                 name, field, panel[field])
         for field in ("超物防", "超魔防"):
             assert 100000 <= panel[field] <= 3000000, "%s.%s=%s 不在 10 万～300 万" % (

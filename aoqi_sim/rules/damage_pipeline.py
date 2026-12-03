@@ -174,6 +174,11 @@ def _crit_factor(ctx: DamageContext) -> float:
     return rules.get("crit_factor", 2.0) + ctx.crit_bonus
 
 
+def _block_note(rules) -> str:
+    """格挡说明：2026-12-02 95 场 612 条格挡样本已把倍率实证为 0.5，不再标「近似值」。"""
+    return "格挡倍率 ×%s（612 条样本实证）" % (rules or {}).get("block_factor", 0.5)
+
+
 def append_crit_note(notes, rules, crit_bonus) -> None:
     """暴伤提升的近似说明（只有非零时才记，与旧 `_append_crit_note` 逐字一致）。"""
     if crit_bonus:
@@ -196,7 +201,7 @@ def _stage_core(ctx: DamageContext) -> None:
             append_crit_note(ctx.notes, ctx.rules, ctx.crit_bonus)
         if ctx.block:
             ctx.base *= (ctx.rules or {}).get("block_factor", 0.5)
-            ctx.notes.append("格挡倍率为近似值")
+            ctx.notes.append(_block_note(ctx.rules))
         ctx.done = True
         return
     ctx.base = ctx.attack - ctx.defense
@@ -310,7 +315,7 @@ def _stage_block(ctx: DamageContext) -> None:
     if not ctx.block:
         return
     ctx.base = ctx.step((ctx.rules or {}).get("block_factor", 0.5))
-    ctx.notes.append("格挡倍率为近似值")
+    ctx.notes.append(_block_note(ctx.rules))
 
 
 # 顺序必须与旧 hit.py 的 staged 分支完全一致（含每步取整），否则依赖精确伤害/notes 的单测会漂移。

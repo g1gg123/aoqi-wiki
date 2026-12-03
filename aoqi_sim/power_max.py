@@ -10,7 +10,12 @@
 
     极限战斗力 = 等级项 + 星神 + 元魂 + 星轮 + 源兽神觉
 
-只补「图鉴口径」：单位已有的 `power_max`（背包 `xzdl`、试用白板 14186）一律不覆盖。
+只补「图鉴口径」，并按三级优先级兜底（绝不覆盖更高优先级来源）：
+
+1. 显式 `xzdl` / `power_max`（实采或输入配置）→ 原样保留；
+2. 图鉴模板 2 计算结果（本模块）→ `power_max_source = {"kind": "图鉴模板2", …}`；
+3. 仅当 1、2 都拿不到时，用单宠当前战力 `zdl` 代理 → `power_max_source = {"kind": "zdl代理", …}`
+   （条件与依据见 `docs/research/2026-12-02-Wave3-Stage4输入卫生与门禁清零报告.md` §1.6）。
 """
 import re
 import xml.etree.ElementTree as ET
@@ -22,6 +27,11 @@ from .jobs import pet_jobs
 from .sources import PETDATA_XML, class_constants
 
 TEMPLATE_ID = 2                                   # 图鉴极限战斗力用的养成模板（完美极品）
+# `zdl` 代理兜底（第 3 级，Wave 3 §1.6 的可选后续项）：只在「显式 xzdl 与图鉴计算都不可用」时启用。
+ZDL_SOURCE_KIND = "zdl代理"
+ZDL_FIELD = "zdl"
+ZDL_NOTE = ("单宠当前战力（抓包 cl[].zdl / 背包 raw.zdl）代理极限战斗力："
+            "仅在缺 xzdl 且图鉴模板 2 算不出时兜底；排序口径弱于图鉴口径（Wave 3 §1.6）")
 DEFAULT_STARGOD_LEVEL = 6                         # stargodSlotMaxLevel 为 0 或缺失时星神按 6 级
 ATTACK_GIFTS = {"物": "超物攻", "魔": "超魔攻"}    # 攻击类型 → 只算这一项超攻天赋
 FIXED_GIFTS = ("生命", "速度", "超物防", "超魔防")
@@ -423,33 +433,86 @@ def dictionary_power_max(src, race_id):
     return value, detail
 
 
-def fill_power_max(src, units):
-    """给缺 `power_max` 的单位补图鉴口径的值 → {uid: 明细}。
+def zdl_proxy(unit, zdl=None):
+    """单位上的单宠当前战力 `zdl` → 正整数；非法/非正/布尔一律 None（绝不臆造）。
 
-    只补缺失或不是数值的：背包 `xzdl`、试用白板 14186 等已有值不覆盖；克隆（面板取以撒）与异灵
-    （不参与按战力选人）整只跳过。补上的单位另写 `power_max_source = {"kind": "图鉴模板2", "parts": …}`，
-    算不出的只写 `power_max_source = {"kind": "图鉴模板2", "reason": …}`，不留半截数值。
+    取值顺序（三级兜底的第 3 级，Wave 3 §1.6）：显式参数 `zdl` → 单位顶层 `zdl` → 单位 `raw.zdl`
+    （抓包 `cl[]` 记录挂在原始记录下）。只接受能转成正整数的值：`None` / `0` / 负数 / `-1` /
+    非数字字符串 / 布尔都不算数，交由调用方保持 `None`。
     """
-    if not (src or {}).get("power_tables"):
-        return {}                                              # 官方表不可用：整体跳过，不改任何单位
+    candidates = [zdl]
+    if isinstance(unit, dict):
+        candidates.append(unit.get(ZDL_FIELD))
+        raw = unit.get("raw")
+        if isinstance(raw, dict):
+            candidates.append(raw.get(ZDL_FIELD))
+    for candidate in candidates:
+        value = _int(candidate)
+        if value is not None and value > 0:
+            return value
+    return None
+
+
+def _zdl_detail(zdl):
+    """`zdl` 代理的明细骨架：与图鉴口径的 `_detail` 同结构，`parts` 全 0、代理值单列在 `proxy`。
+
+    保持 `template` / `parts` / `reason` 三个键不缺席，方便调用方统一读取；
+    代理值单独放在 `proxy`，不混进图鉴分项（`parts` 各键都为 0，一眼就能看出不是图鉴算出来的）。
+    """
+    detail = _detail()
+    detail["proxy"] = int(zdl)
+    detail["note"] = ZDL_NOTE
+    return detail
+
+
+def fill_power_max(src, units):
+    """给缺 `power_max` 的单位补值 → {uid: 明细}（三级优先级，绝不覆盖更高优先级来源）。
+
+    1. 显式 `xzdl` / `power_max`（实采或输入配置）→ 原样保留，本函数不碰；
+    2. 图鉴模板 2（`dictionary_power_max`）→ 与既有逻辑、`power_max_source` 元数据完全一致；
+    3. **新增兜底**：仅当 1、2 都拿不到（`None`）且单位上有正整数 `zdl` 时，回填 `power_max = int(zdl)`，
+       并在 `power_max_source` 里显式标 `{"kind": "zdl代理", …}`；
+    4. 全无时保持 `None`（只写一条 `power_max_source.reason`，不留半截数值）。
+
+    克隆（面板取以撒）与异灵（不参与按战力选人）整只跳过，与既有口径一致。
+    官方图鉴表不可用时**也会**走第 3 级兜底：只要单位上有 `zdl`，就不该退回 `None`。
+    """
+    if not isinstance(src, dict):
+        src = {}
     summary = {}
+    tables_ok = bool(src.get("power_tables"))
     for unit in units or ():
         if not isinstance(unit, dict):
             continue
         if ((unit.get("relation") or {}).get("kind")) in SKIP_RELATIONS:
             continue
         if _number(unit.get("power_max")):
-            continue
-        try:
-            value, detail = dictionary_power_max(src, unit.get("race_id"))
-        except Exception as exc:                               # noqa: BLE001 - 单只失败不影响整场装配
-            value, detail = None, _detail("计算失败：%s: %s" % (type(exc).__name__, exc))
-        if value is None:
-            unit["power_max_source"] = {"kind": "图鉴模板2", "reason": detail.get("reason")}
-        else:
+            continue                                           # 第 1 级：显式来源，原样保留
+        detail = None
+        value = None
+        if tables_ok:
+            try:
+                value, detail = dictionary_power_max(src, unit.get("race_id"))
+            except Exception as exc:                           # noqa: BLE001 - 单只失败不影响整场装配
+                value, detail = None, _detail("计算失败：%s: %s" % (type(exc).__name__, exc))
+        if value is not None:
             unit["power_max"] = int(value)
             unit["power_max_source"] = {"kind": "图鉴模板2", "parts": dict(detail["parts"])}
+        else:
+            zdl = zdl_proxy(unit)
+            if zdl is None:
+                if not tables_ok:
+                    # 官方表不可用 + 没有 zdl：与既有口径一致，整只不动（不写 reason，也不臆造 0）
+                    continue
+                unit["power_max_source"] = {"kind": "图鉴模板2",
+                                            "reason": detail.get("reason") if isinstance(detail, dict)
+                                            else "计算失败"}
+            else:
+                detail = _zdl_detail(zdl)
+                unit["power_max"] = zdl
+                unit["power_max_source"] = {"kind": ZDL_SOURCE_KIND, "proxy": zdl,
+                                            "reason": None, "note": ZDL_NOTE}
         uid = unit.get("uid")
         if isinstance(uid, str):
-            summary[uid] = detail
+            summary[uid] = detail if isinstance(detail, dict) else _detail()
     return summary

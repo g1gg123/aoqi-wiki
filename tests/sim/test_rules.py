@@ -200,7 +200,7 @@ def test_hit_damage_subtractive_and_approximations():
                       zone_factor=0.95, random_up=0.12)[0] == 1149
     value, notes = hit_damage(600, 100, 1.0, 0, 0, True, True, DEFAULT_RULES)
     assert value == int(500 * 2.0 * 0.5)
-    assert notes == ["逐乘区向下取整", "格挡倍率为近似值"]
+    assert notes == ["逐乘区向下取整", "格挡倍率 ×0.5（612 条样本实证）"]
     # 攻击低于防御：核心取 1，暴击在其后（精灵试用：雷 333%/666% 打 300 万防白板核心 2，末炎 400% 不暴击 1、暴击 2）
     note = "攻击不高于防御，核心取 1（精灵试用确认）"
     assert hit_damage(100, 600, 1.0, 0, 0, False, False, DEFAULT_RULES) == (

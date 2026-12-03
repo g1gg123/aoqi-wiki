@@ -26,7 +26,12 @@ from aoqi_sim.rules.hit import hit_damage
 
 ZERO_DEFENSE_NOTE = "攻击不高于防御，核心取 1（精灵试用确认）"
 STAGED_NOTE = "逐乘区向下取整"
-BLOCK_NOTE = "格挡倍率为近似值"
+BLOCK_NOTE = "格挡倍率 ×0.5（612 条样本实证）"
+
+
+def _block_note(rules):
+    """与生产侧同一口径：格挡倍率连同实际倍率一起写进说明（测试内副本，冻结参考实现用）。"""
+    return "格挡倍率 ×%s（612 条样本实证）" % (rules or {}).get("block_factor", 0.5)
 
 
 # ---------------------------------------------------------------- 冻结参考实现
@@ -54,7 +59,7 @@ def _staged_reference(attack, defense, multiplier, damage_up, damage_taken_down,
                              else "暴伤提升按加算叠到暴击倍率")
         if block:
             base *= rules.get("block_factor", 0.5)
-            notes.append(BLOCK_NOTE)
+            notes.append(_block_note(rules))
         return int(math.floor(base)), notes
 
     base = attack - defense
@@ -118,7 +123,7 @@ def _staged_reference(attack, defense, multiplier, damage_up, damage_taken_down,
     if block:
         block_factor = rules.get("block_factor", 0.5)
         base = step(block_factor)
-        notes.append(BLOCK_NOTE)
+        notes.append(_block_note(rules))
     return int(base), notes
 
 
