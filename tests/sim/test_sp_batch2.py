@@ -248,7 +248,10 @@ def test_jiu_plugin_uses_action_total_restrained_multiplier():
     actor = eng.units["0:1"]
     skill = {"id": 101, "multiplier": 1.0}
     eng.execute(actor, "normal", skill, targets=["1:9", "1:8"], applied=[0, 0])
-    assert eng.current_restrained_multiplier == 2.0
+    # 2026-12-04 Wave 15（F2）：累计口径改为「技能倍率 × 克制 × 暴击 × 格挡」，两段各
+    # 1.0 × 1.5 = 1.5 ⇒ 3.0（旧口径只加技能倍率，这里是 2.0；证据见 RULE_STATUS
+    # 「通灵师克制降魂」与 tests/sim/test_wave15_restrained_drain.py）。
+    assert eng.current_restrained_multiplier == 3.0
     assert eng.resources[1]["通灵之魂"]["value"] == 3
     eng.execute(actor, "normal", skill, targets=["1:7"], applied=[0])
     assert eng.current_restrained_multiplier == 0.0

@@ -228,7 +228,7 @@ def test_507011_accumulates_immune_multiplier_and_locks_enemy_in_caster_slot():
 def test_506919_accumulates_dodge_multiplier_and_selects_two_living_attackers():
     owner = make_unit(0, 1, 0, hp=100000000)
     caster = make_unit(0, 2, 4)
-    attacker_a = make_unit(0, 3, 1, job=12)
+    attacker_a = make_unit(0, 3, 1, job=32)
     attacker_b = make_unit(0, 4, 2, job=22)
     defender = make_unit(1, 9, 0, hp=100000000)
     inp = plugin_input("元素技:506919", [owner, caster, attacker_a, attacker_b, defender], "0:2")

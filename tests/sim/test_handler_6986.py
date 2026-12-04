@@ -47,8 +47,8 @@ def decision_target(engine, uid="0:1"):
 
 
 def test_decision_enemy_prefers_job_before_power_max():
-    foes = [make_unit(1, 2, 0, job=4, power_max=10),
-            make_unit(1, 3, 1, job=2, power_max=1000)]
+    foes = [make_unit(1, 2, 0, job=24, power_max=10),
+            make_unit(1, 3, 1, job=22, power_max=1000)]
     engine = decision_battle(foes)
     assert decision_target(engine) == "1:2"
     status = marked_unit(engine, "1:2")
@@ -58,9 +58,9 @@ def test_decision_enemy_prefers_job_before_power_max():
 
 
 def test_decision_enemy_picks_highest_power_max_within_job():
-    foes = [make_unit(1, 2, 0, job=4, power_max=10),
-            make_unit(1, 3, 1, job=4, power_max=20),
-            make_unit(1, 4, 2, job=3, power_max=1000)]
+    foes = [make_unit(1, 2, 0, job=24, power_max=10),
+            make_unit(1, 3, 1, job=24, power_max=20),
+            make_unit(1, 4, 2, job=23, power_max=1000)]
     engine = decision_battle(foes)
     assert decision_target(engine) == "1:3"
 

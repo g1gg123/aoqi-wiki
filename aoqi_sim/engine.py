@@ -55,8 +55,9 @@ MORPH_STATUS = "变身"
 # 每完整回合全阵「获得[连携]」的次数上限（`LINGCHU_ERA.combo_grant_limit`；官方 EntryConfigXML【连携】
 # 「1个完整回合内全阵精灵最多合计获得4次[连携]」，而【连携储备】转换也算一次「获得」，共用这 4 次）
 # ——以上两类取值已迁到 aoqi_sim/eras/lingchu.py，本模块只 re-export。
-# 技能子句插件 ID（装配时为 子句:<raceId>:<normal/ultimate>:N）：变身时复制来源单位的、关闭持有者自身的
-SKILL_CLAUSE_ID = re.compile(r"^子句:\d+:(normal|ultimate):")
+# 技能子句插件 ID（常规槽为 子句:<raceId>:<normal|ultimate>:N，技能簿为 子句:<raceId>:<skill_id>:N）：
+# 变身时复制来源单位的、关闭持有者自身的；不匹配 legend（天命）子句。
+SKILL_CLAUSE_ID = re.compile(r"^子句:\d+:(?:normal|ultimate|\d+):")
 # 异灵超杀的额外出手类型（规格第二节 A2）：不消耗异灵自身的气势
 ALIEN_EXTRA = "异灵超杀"
 MAX_EVENTS = 20000
@@ -222,7 +223,9 @@ class Engine(object):
         self.current_action_no_attack = False      # 本次出手是否为纯辅助无攻击形态技能（圣剑/圣盾形态）
         self.team_round_effects = []               # 独立计数的阵营回合末效果实例
         self.current_from_queue = False           # 当前出手是否来自常规队列（否则是连续出手）
-        self.current_restrained_multiplier = 0.0  # 本次出手全部克制攻击段的倍率合计
+        # 本次出手全部克制攻击段的「技能倍率 × 克制 × 暴击 × 格挡」合计（2026-12-04 Wave 15 F2 起；
+        # 旧口径只加技能倍率。每次 `_execute` 开头复位 ⇒ 余数不跨出手）
+        self.current_restrained_multiplier = 0.0
         # 本次出手里「未被免疫/闪避/格挡」的目标 uid（「出手目标数大于等于4」类条件的口径，规格 §3.4 C4）
         self._effective_targets = set()
         self.reported_conditions = set()          # 已经报过「不支持」的（条件, 单位），避免重复刷屏
@@ -2121,6 +2124,7 @@ class Engine(object):
                     segment_multiplier = multiplier
                     if i > 0 and skill.get("rest_multiplier") is not None:   # 其他攻击目标的倍率（首位用 multiplier）
                         segment_multiplier = skill["rest_multiplier"]
+                    base_segment_multiplier = segment_multiplier
                     # [战意激增] 只加强本次出手的第一段（其余段吃「合计 N%」平分下来的基础倍率）
                     if willpower_bonus and multiplier is not None and round_index == 0 and i == 0:
                         segment_multiplier = segment_multiplier + willpower_bonus
@@ -2128,7 +2132,8 @@ class Engine(object):
                     predicted.append(self.strike(u.uid, tuid, segment_multiplier, source,
                                                  judgment=judgments[i] if judgments else None,
                                                  applied_value=applied[i] if applied else None,
-                                                 segment=segment_counts[tuid]))
+                                                 segment=segment_counts[tuid],
+                                                 base_multiplier=base_segment_multiplier))
                     if not u.alive and not servant_action:
                         self._settle_borrowed_crit(u)
                         return predicted
@@ -2904,7 +2909,8 @@ class Engine(object):
                         "value": extra, "multiplier": multiplier + extra, "source": "攻击前"})
         return (multiplier + extra if eaten else multiplier), eaten
 
-    def strike(self, actor_uid, target_uid, multiplier, source, judgment=None, applied_value=None, segment=None):
+    def strike(self, actor_uid, target_uid, multiplier, source, judgment=None, applied_value=None,
+               segment=None, base_multiplier=None):
         """一段直接伤害，返回引擎算出的伤害（算不出时为 None）。applied_value 不为 None 时按它扣血（重放用）。"""
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
@@ -2921,6 +2927,9 @@ class Engine(object):
         # 「攻击前」期间新获得的[战意激增]当击生效：_execute 在进入攻击段循环之前只读过**出手前**已有的
         # 那一份（见本方法上方的 bonus 计算），[圣火助力]/[秩序灵力]一类插件在「攻击前」挂上的 [战意激增]
         # 若不在这里补，本次 strike 的伤害与格挡消耗都按旧倍率结算，而状态又会在出手末被清掉（白丢）。
+        # 2026-12-04 Wave 15（F2 实证修复，Phase 2C 裁定）：保留不含[战意激增]的基础段倍率供克制降魂使用；
+        # 单独调用 strike（未传 base_multiplier）时取传入的原始 multiplier（不含 _absorb_attack_started_willpower）。
+        drain_base_multiplier = multiplier if base_multiplier is None else base_multiplier
         multiplier, consumed_now = self._absorb_attack_started_willpower(a, multiplier)
         if not t.alive:
             return None
@@ -3027,8 +3036,8 @@ class Engine(object):
             self._fire_after_attack(a, t, event_hit, 0)
             self._check_end()
             return 0
-        if multiplier is not None and self.restraint_coef(a, t, report=False, raw=True) > 1:
-            self.current_restrained_multiplier += multiplier
+        # 2026-12-04 Wave 15（F2）：克制降魂的累计点**不在这里**。要等 critical / block 定案之后才能按
+        # 「技能倍率 × 克制 × 暴击 × 格挡」累加，见下方构造 event_hit 之后的同名注释块。
         # 攻击者有[无视格挡]时本段不能格挡；[免疫之力]优先于格挡（见 RULE_STATUS「免疫之力」）
         no_block = self.statuses.has(actor_uid, "无视格挡") and not power
         if not no_block and self.conditional_mods(a, self.strike_context(a, t)).get("无视格挡"):
@@ -3202,6 +3211,22 @@ class Engine(object):
                      "dodged": False, "dodge_probability": dodge_probability,
                      "multiplier": multiplier,
                      "restraint": self.restraint_coef(a, t, report=False, raw=True)}
+        # 2026-12-04 Wave 15（F2 实证修复，`bi_44723417995` 同构）：克制降魂的累计口径由「只加技能倍率」
+        # 改为「基础段倍率（不含[战意激增]）× 克制系数 × 暴击倍率 × 格挡倍率」：
+        # ① bi_44723417995 #40/#43 实证：带[战意激增·450%]的 107336（2.0→6.5）打克制目标时，#43 格挡非暴击
+        #    实机 0 扣魂（2.0×1.5×0.5=1.5<2.0，若计入战意激增则 4.875 会误扣 −2）、#40 实机 −3（若计入则会扣 −4）；
+        # ② 全库 15 场 / 392 次究完整出手里，12 笔判别样本（单段 + 技能倍率 2.0 + 该记录出现 vc = −3）全部显示
+        #    floor(2.0 × 1.5 × 2.0 / 2.0) = 3，纯倍率口径 1 与 12/12 实测冲突。未观测边界：107320/207320、多段与跨出手余数。
+        # 位置约束（两条都必须守）：① 在闪避早退 `return 0` 之后 —— 闪避段没有伤害，不参与累计；
+        # ② 在 `event_hit` 构造之后 —— 要等 critical / block 定案才能乘暴击 / 格挡倍率，而重放时
+        # `judgment` 注入的 critical / block 会原样落进 event_hit。余数不跨出手：`_execute` 开头已复位。
+        if drain_base_multiplier is not None and event_hit["restraint"] > 1:
+            eff_mult = drain_base_multiplier * event_hit["restraint"]
+            if event_hit["critical"]:
+                eff_mult *= float(self.rules["crit_factor"])
+            if event_hit["block"]:
+                eff_mult *= float(self.rules["block_factor"])
+            self.current_restrained_multiplier += eff_mult
         if event_hit["critical"]:
             self.current_action_critical = True
         self._preserve_received_attack_status(target_uid, "免疫", power)
@@ -3283,7 +3308,7 @@ class Engine(object):
         self._check_end()
         return value
 
-    def destroy(self, actor_uid, target_uid, value, source, notes=None):
+    def destroy(self, actor_uid, target_uid, value, source, notes=None, rate=None):
         """毁灭伤害：仅[强化受伤降低]扩展自身受伤降低比例，先扣灵盾再扣生命。
 
         2026-11-20 L4 42 场真机实证定案（证据见 `docs/research/机制手册/L4-毁灭伤害.md` §3/§6、
@@ -3304,6 +3329,10 @@ class Engine(object):
 
         元魂觉醒减伤、[受伤降低]（[强化受伤降低]之外）等其他乘区仍不作用于毁灭伤害；百分比毁灭与定值
         毁灭都经过这里，因此两者一致。
+
+        rate：按倍率结算时（destroy_rate）透传的技能倍率，只给「受到毁灭伤害」事件读取——官方
+        「累计受到2000%倍率的…毁灭伤害」按**技能文案倍率**折算（rate × 100），不是按实际伤害除以
+        受击方双攻；定值毁灭没有倍率，传 None。默认 None 与旧调用完全等价（2026-12-04 H3b 闭环）。
         """
         a, t = self.units[actor_uid], self.units[target_uid]
         if not t.alive:
@@ -3332,6 +3361,13 @@ class Engine(object):
         # `value_from_destroy` 积木读取——**只影响显式声明要它的插件**，其余 50 个注册了
         # 「受击后」的插件行为一字不变（它们走的是 `fire("受击后")`，这里的记录不会触发任何钩子）。
         self._note_destroy_points(t, value)
+        # 2026-12-04（H3b 闭环）：毁灭伤害的**独立即时事件**。这里仍然**不发**「受击后」——红线：
+        # destroy 与直伤是两条结算路径，50 个注册了「受击后」的插件与 value_from_destroy 行为必须
+        # 一字不变。本时机只服务显式声明「受到毁灭伤害」的插件（[龙盾鎏辉] 用它按倍率即时累计，
+        # 不再把变身拖到下一次受击）。上下文：actor = 施加者、target = 受击方、
+        # event_damage = 实际结算伤害、event_hit.multiplier = 技能倍率（定值毁灭为 None）。
+        self.fire("受到毁灭伤害", actor=a, target=t, event_damage=value,
+                  event_hit={"multiplier": rate, "damage_type": "毁灭"})
         self._check_end()
         return None
 
@@ -3376,7 +3412,7 @@ class Engine(object):
             whole_up = round(rate * 100, 6) * sum((s.params.get("value") or 0) * s.stacks for s in whole)
             value = math.floor(value + whole_up)
             notes.append("全伤提升 %g" % whole_up)
-        self.destroy(actor_uid, target_uid, value, source, notes=notes)
+        self.destroy(actor_uid, target_uid, value, source, notes=notes, rate=rate)
         return value
 
     def destroy_by_race(self, race_ids, target_uid, *, rate=None, value=None,

@@ -117,7 +117,10 @@ IMPLEMENTED = {
     "改计数": {"name": "str", "value": "number", "cap?": "number", "set?": "bool",
              "value_from_hit?": "hit_value", "panel_value?": "panel_param",
              "value_from_shield_loss?": "bool",
-    "value_from_destroy?": "bool",
+             "value_from_destroy?": "bool",
+             # 2026-12-04（H3b 闭环）：「受到毁灭伤害」事件里按本次毁灭的**技能倍率百分数**累加，
+             # 与 value_from_destroy（延到下一次受击后、按实际伤害/双攻折算）互不影响。
+             "value_from_destroy_event?": "bool",
              # unique_actor：只对「不同行动者」各计一次（同一 (阵营, 计数名, 行动者) 只加一次）。
              # 2026-11-24 M4-5 G3：英雄技 307602「己阵累计4位不同精灵释放超杀」。
              "unique_actor?": "bool"},
@@ -464,6 +467,8 @@ def validate_effect(d, where, declared=()):
             raise PluginError("%s：独立计时触发的 if 有未知条件 %s" % (where, "、".join(unknown)))
     if name == "改计数" and "value_from_shield_loss" in d and d["value_from_shield_loss"] is not True:
         raise PluginError("%s：改计数的 value_from_shield_loss 只能写 true（按本次减少的灵盾值累加）" % where)
+    if name == "改计数" and "value_from_destroy_event" in d and d["value_from_destroy_event"] is not True:
+        raise PluginError("%s：改计数的 value_from_destroy_event 只能写 true（按本次毁灭伤害的技能倍率百分数累加）" % where)
     if name == "移除状态" and "from_owner" in d and d["from_owner"] is not True:
         raise PluginError("%s：移除状态的 from_owner 只能写 true（只移除效果来源发放的那几份）" % where)
     if name == "按数量加状态":
@@ -1562,7 +1567,10 @@ def apply_effect(engine, effect, targets, ctx, source):
                     engine.add_counter(uid, "格挡之力", -amount, source)
                     engine.add_counter(owner.uid, "格挡之力", amount, source)
     elif name == "按克制倍率降魂":
-        value = math.floor(engine.current_restrained_multiplier / effect["per"])
+        # 2026-12-04 Wave 15（F2）：累计器现在存的是「技能倍率 × 克制 × 暴击 × 格挡」的浮点和
+        # （各项都是 0.5 / 1.5 / 2.0 这类二进制可表示值的乘积，仍会出现 3.9999999999999996 一类的
+        # 末位误差）。先 round 到 9 位再 floor，避免 6.0 被截成 5.999…→ 少算一整档。
+        value = math.floor(round(engine.current_restrained_multiplier / effect["per"], 9))
         if value > 0:
             engine.change_resource(1 - ctx["team"], "通灵之魂", -value, source)
     elif name in ("百分比伤害", "毁灭伤害"):
@@ -1991,6 +1999,14 @@ def apply_effect(engine, effect, targets, ctx, source):
             if effect.get("value_from_shield_loss"):
                 # 「累计减少的灵盾值」（[钥启神光]）：按本次「灵盾减少」事件的实际减少量累加
                 delta += max(0, ctx.get("event_shield_loss") or 0)
+            if effect.get("value_from_destroy_event"):
+                # 2026-12-04（H3b 闭环）：引擎在 destroy() 里补发「受到毁灭伤害」事件，
+                # event_hit.multiplier = 本次毁灭的**技能倍率**（destroy_rate 透传）。官方
+                # 「累计受到2000%倍率的…毁灭伤害」按技能文案倍率折算：rate × 100（100%+300% = 400）。
+                # 定值毁灭没有倍率（rate=None）：按 0 安全跳过，不报 unsupported。
+                rate = (ctx.get("event_hit") or {}).get("multiplier")
+                if rate is not None:
+                    delta += rate * 100
             if effect.get("value_from_destroy"):
                 # 2026-12-03（A-2）：「攻击伤害与毁灭伤害」合计口径（307616 碧穹王誓）。
                 # 毁灭伤害走 engine.destroy，不发「受击后」事件，本钩子拿不到它的倍率；
@@ -2075,8 +2091,12 @@ def apply_effect(engine, effect, targets, ctx, source):
             engine.heal(reward.uid, 1000000, source, revive=True)
         engine.consume_status(actor.uid, effect.get("name") or "欣欣蒸荣", source)
     elif name == "变为克制属性":                # 选中的单位变为克制事件目标（ctx target，默认）的属性
-        other = ctx.get(effect.get("of", "target"))
+        of_key = effect.get("of", "target")
+        other = ctx.get(of_key)
         if other is None:
+            # 出手前若本次出手没有攻击目标（例如辅助技能或空目标战报记录），静默跳过不报 unsupported
+            if of_key == "target" and ctx.get("actor") is not None and not engine.current_targets:
+                return
             engine.unsupported("变为克制属性没有事件目标", source)
             return
         for uid in targets:

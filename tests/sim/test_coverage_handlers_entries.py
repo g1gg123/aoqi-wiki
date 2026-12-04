@@ -222,20 +222,23 @@ def test_p1_scope_spirits_fully_covered():
 
 
 def test_real_lingchu_coverage_numbers_when_available():
-    """有 output/lingchu.json 时锁真实覆盖率：193 只快照全「已覆盖」、未建模子句与词条都是 0。
+    """有 output/lingchu.json 时锁真实覆盖率：195 只快照全「已覆盖」、未建模子句与词条都是 0。
 
     2026-11-27 重导出为 193 只（version=20261127188505350）：Batch 1 做完引擎原语、Batch 2
     补齐 7700/7704/7712/7720 的词条与精灵插件后，193 只全部「已覆盖」。
+    2026-12-04 周五更新重导出为 195 只（version=20261203961480060）：新增
+    7722 [灵初]圣冕黄金龙尊 与 7740 [灵初]霜冕极魄·冰灵王（两族的天命/技能子句在当日批次
+    已落库，本轮只读核验 ⇒ 195 只仍然全部「已覆盖」，未建模子句与词条均为 0）。
     """
     path = ROOT / "output" / "lingchu.json"
     if not path.exists():
         pytest.skip("没有 output/lingchu.json（数据文件不入库）")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
-    assert data["version"] == "20261127188505350"
+    assert data["version"] == "20261203961480060"
     report = lingchu_status(data, ENTRY_IDS, HANDLER_RACES, GROUP_OF)
-    assert report["count"] == 193
-    # 2026-11-27：193 只全部「已覆盖」，没有「部分」也没有「未建模」
-    assert report["states"] == {"已覆盖": 193, "部分": 0, "未建模": 0}
+    assert report["count"] == 195
+    # 2026-12-04：195 只全部「已覆盖」，没有「部分」也没有「未建模」
+    assert report["states"] == {"已覆盖": 195, "部分": 0, "未建模": 0}
     assert "handler_unaudited" not in report
     # 未建模子句为空：逐只复核（不只是计数）
     remaining = {item["race_id"]: item["clauses"] for item in report["spirits"] if item["clauses"]}
@@ -249,6 +252,9 @@ def test_real_lingchu_coverage_numbers_when_available():
         assert race in covered_races, race
     # Phase 3 batch2 的四只（20261127 新增）必须在「已覆盖」名单里
     for race in (7700, 7704, 7712, 7720):
+        assert race in covered_races, race
+    # 2026-12-04 周五更新新增的两只（20261203 导出的 195 只快照）同样必须「已覆盖」
+    for race in (7722, 7740):
         assert race in covered_races, race
     for race in (6567, 6984, 7560, 7632, 7648, 7664):
         item = next(spirit for spirit in report["spirits"] if spirit["race_id"] == race)

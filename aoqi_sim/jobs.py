@@ -25,6 +25,17 @@ import re
 BASE_JOBS = ("神速", "神攻", "神平衡", "神盾")
 _BASE_NAMES = {1: "神速", 2: "神攻", 3: "神平衡", 4: "神盾"}
 
+# 真基础职业白名单（Wave 16 P0-1）：只有这 8 个**编号**是真基础职业。
+# 不能按「个位 1–4」推断——1/2/3/4（利爪/魔法/射击/治疗）、11/13/14（巨人物理/世界BOSS/龙骑物理）、
+# 42/43（物理/魔法幻元师）的个位也是 1–4，但它们**不是**基础职业；旧写法会把 42 判成神攻、43 判成神平衡，
+# 全库 9,856 条图鉴记录里有 2,340 条（23.74%）因此错判（Wave 16 Phase 1 §2.2）。
+_BASE_CODES = {
+    21: "神速", 31: "神速",
+    22: "神攻", 32: "神攻",
+    23: "神平衡", 33: "神平衡",
+    24: "神盾", 34: "神盾",
+}
+
 # 攻击类型：官方 `JobTypeConfigXML.type` 的十位。1/3 物理，2/4 魔法，0 无。
 _ATTACK_OF_TENS = {"1": "物", "2": "魔", "3": "物", "4": "魔"}
 
@@ -41,12 +52,17 @@ def job_codes(job):
 
 
 def base_job(job):
-    """复合职业从左向右跳过通灵师、超级英雄等非基础职业。"""
+    """复合职业从左向右跳过通灵师、超级英雄、幻元师、天觉者等非基础职业。
+
+    只把真基础职业编号 {21/31, 22/32, 23/33, 24/34} 当作基础职业（Wave 16 P0-1）：图鉴 job 里还有
+    「42 = 物理幻元师、43 = 魔法幻元师」这类**特殊职业**，个位也是 1–4，按个位推断会把昆吾 `42,28-23`
+    判成神攻、亚咪 `43-31` 判成神平衡。旧写法全库错判 2,340/9,856 条（Wave 16 Phase 1 §2.2 / §2.5）。
+    """
     for number in job_codes(job):
         if number < 0:
             return None
-        if number % 10 in _BASE_NAMES:
-            return _BASE_NAMES[number % 10]
+        if number in _BASE_CODES:
+            return _BASE_CODES[number]
     return None
 
 
@@ -96,8 +112,8 @@ def attack_kind(job, job_types=None):
 
 
 def base_job_of_code(code):
-    """单个职业编号 → 基础职业名或 None（例如 31 → 神速）。"""
-    return _BASE_NAMES.get(int(code) % 10) if int(code) > 0 else None
+    """单个职业编号 → 基础职业名或 None（例如 31 → 神速、42 → None）。"""
+    return _BASE_CODES.get(int(code))
 
 
 # ---------------------------------------------------------------- UI 职业分组
@@ -172,7 +188,9 @@ def is_known_code(code, job_types=None):
     """编号是否在官方职业表（或兜底表）里；未知编号不能猜名称。"""
     if job_types:
         return str(code) in job_types or code in job_types
-    return code in FALLBACK_JOB_NAMES or code % 10 in _BASE_NAMES
+    # 没有官方表时只认兜底表里的编号：以前还用「个位 1–4」兜底，等于把 1/2/3/4/11/13/14/42/43 都当成
+    # 已知职业，与 base_job 的误判同源（Wave 16 P2-1）。
+    return code in FALLBACK_JOB_NAMES
 
 
 # ---------------------------------------------------------------- 布阵格显示（规格 §3.2）

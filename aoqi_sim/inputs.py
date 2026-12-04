@@ -349,6 +349,23 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
                           texts_of=texts_of, base_of=base_of, handler_aliases=handler_aliases,
                           audit_handlers=audit_handlers)
         r["clauses"].extend(psychic_notes)
+        companion = u.get("companion")
+        if isinstance(companion, dict) and not companion.get("job"):
+            # 伴生模板（异灵/克隆）的技能走本体「异灵：」原文，但基础职业只在图鉴里，模板自己不会带过来：
+            # 先按模板 raceId、再按本体 raceId + 1 回查图鉴，兜底用本体职业（Wave 16 P0-3）。
+            dictionary = src.get("dictionary") or {}
+            owner_race = _race_number(u.get("race_id"))
+            candidates = [companion.get("race_id")]
+            if isinstance(owner_race, int) and not isinstance(owner_race, bool):
+                candidates.append(owner_race + 1)
+            for race_id in candidates:
+                pet_of_companion = (dictionary.get(str(_race_number(race_id)))
+                                    if race_id is not None else None)
+                if isinstance(pet_of_companion, dict) and pet_of_companion.get("job"):
+                    companion["job"] = pet_of_companion.get("job")
+                    break
+            if not companion.get("job"):
+                companion["job"] = u.get("job")
         out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": r["clauses"],
                          "entries": list(r["entries"]) + unmodeled}
         if r.get("handler_race_id") is not None:
@@ -363,6 +380,15 @@ def _assemble(src, units, entry_ids, handler_races, progressions=None, plugins=N
             continue
         owner = next((o for o in units if o["uid"] == u["relation"].get("owner")), None)
         template = (owner or {}).get("companion")
+        if not u.get("job"):
+            # 第一遍对异灵在赋值 job 之前就 continue，所以异灵的 job 一直是 None；图鉴里异灵本体是有
+            # 职业的（7356 灵初秩序追击者 / 7380 鹤隐异灵 / 6856 正序执律 = 21）。按异灵自己的 raceId
+            # 回查图鉴，兜底用模板职业与本体职业（Wave 16 P0-3；Phase 1 §3.1 根因一）。
+            pet_of_alien = (src.get("dictionary") or {}).get(str(_race_number(u.get("race_id")))) or {}
+            if not isinstance(pet_of_alien, dict):
+                pet_of_alien = {}
+            u["job"] = (pet_of_alien.get("job") or (template or {}).get("job")
+                        or (owner or {}).get("job"))
         if template is None:
             out[u["uid"]] = {"race_id": u["race_id"], "name": u["name"], "clauses": [], "entries": []}
             continue

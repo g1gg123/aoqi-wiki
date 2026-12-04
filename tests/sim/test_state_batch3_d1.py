@@ -372,7 +372,7 @@ def test_dragon_emperor_longwei_gives_link_each_own_turn():
     engine.fire("出手结算后", actor=engine.units["0:7257"], target=engine.units["1:9"])
     timer = engine.statuses.get("0:7257", "龙威断业·计时")
     assert timer is not None and timer.params["独立计时的完整回合数"] == 3
-    engine.units["0:2"].spec["job"] = "11"             # 11 → 基础职业神速（job_codes 取模 10）；不算持有者自身
+    engine.units["0:2"].spec["job"] = "21"             # 21 = 物理神速（job 白名单 21/31）；不算持有者自身
     engine.fire("出手结算后", actor=engine.units["0:2"], target=engine.units["1:9"])
     soul = engine.resources[1].setdefault("通灵之魂", {"value": 8, "max": 14})
     soul_before = soul["value"]

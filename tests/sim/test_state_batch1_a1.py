@@ -329,7 +329,7 @@ def test_ted_only_recognizes_terminal_god_base_race_7580():
 
 def test_tianquan_instances_trigger_after_two_enemy_turn_ends():
     owner = make_unit(0, 1, 0, hp=1000, pa=1, ma=1)
-    contract = make_unit(0, 2, 3, hp=1000, pa=1, ma=1, job=4,
+    contract = make_unit(0, 2, 3, hp=1000, pa=1, ma=1, job=24,
                          relation={"kind": "契约", "owner": "0:1"})
     foe = make_unit(1, 3, 0)
     engine = Engine(make_input([owner, contract, foe]), dict(ENTRY_PLUGINS), handlers={}, scene_handlers={})
@@ -347,9 +347,9 @@ def test_tianquan_instances_trigger_after_two_enemy_turn_ends():
 
 def test_tianquan_applies_to_every_contract_by_its_job():
     owner = make_unit(0, 1, 0, hp=1000, pa=1, ma=1)
-    shield_contract = make_unit(0, 2, 3, hp=1000, pa=1, ma=1, job=4,
+    shield_contract = make_unit(0, 2, 3, hp=1000, pa=1, ma=1, job=24,
                                 relation={"kind": "契约", "owner": "0:1"})
-    speed_contract = make_unit(0, 4, 6, hp=1000, pa=1, ma=1, job=1,
+    speed_contract = make_unit(0, 4, 6, hp=1000, pa=1, ma=1, job=21,
                                relation={"kind": "召唤", "owner": "0:1"})
     foe = make_unit(1, 3, 0)
     engine = Engine(make_input([owner, shield_contract, speed_contract, foe]), dict(ENTRY_PLUGINS),

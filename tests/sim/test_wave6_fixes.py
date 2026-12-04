@@ -64,11 +64,11 @@ def test_weaver_hero_skill_counts_contract_units():
 
 def test_job_count_cmp_counts_contracts():
     gte = {"left": ["神盾"], "op": "gte", "right": ["神速", "神攻"]}
-    main = [U("0:1", 0, 0, job=4), U("0:2", 0, 1, job=1), U("0:3", 0, 2, job=2)]
+    main = [U("0:1", 0, 0, job=24), U("0:2", 0, 1, job=21), U("0:3", 0, 2, job=22)]
     assert not matches({"team.job_count_cmp": gte}, _ctx(main))
-    with_contract = main + [U("0:4", 0, 3, job=4, relation={"kind": "契约", "owner": "0:1"})]
+    with_contract = main + [U("0:4", 0, 3, job=24, relation={"kind": "契约", "owner": "0:1"})]
     assert matches({"team.job_count_cmp": gte}, _ctx(with_contract))
-    with_attached = main + [U("0:4", 0, 3, job=4, relation={"kind": "神使", "owner": "0:1"})]
+    with_attached = main + [U("0:4", 0, 3, job=24, relation={"kind": "神使", "owner": "0:1"})]
     assert not matches({"team.job_count_cmp": gte}, _ctx(with_attached))
 
 

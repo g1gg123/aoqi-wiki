@@ -49,10 +49,10 @@ def _souls(eng, team):
 
 
 def test_job_count_cmp_counts_dead_roster_but_excludes_attached_units():
-    owner = make_unit(0, 1, 0, job=4)
-    speed = make_unit(0, 2, 1, job=1)
-    attack = make_unit(0, 3, 2, job=2)
-    attached_shield = make_unit(0, 4, 3, job=4, relation={"kind": "神使", "owner": "0:1"})
+    owner = make_unit(0, 1, 0, job=24)
+    speed = make_unit(0, 2, 1, job=21)
+    attack = make_unit(0, 3, 2, job=22)
+    attached_shield = make_unit(0, 4, 3, job=24, relation={"kind": "神使", "owner": "0:1"})
     eng = _engine([owner, speed, attack, attached_shield])
     ctx = {"team": 0, "units": eng.units}
     cmp_gte = {"left": ["神盾"], "op": "gte", "right": ["神速", "神攻"]}
@@ -61,7 +61,7 @@ def test_job_count_cmp_counts_dead_roster_but_excludes_attached_units():
     assert not matches({"team.job_count_cmp": cmp_gte}, ctx)
     assert matches({"team.job_count_cmp": cmp_lt}, ctx)
 
-    dead_shield = make_unit(0, 5, 4, job=4)
+    dead_shield = make_unit(0, 5, 4, job=24)
     eng = _engine([owner, speed, attack, attached_shield, dead_shield])
     eng.units["0:5"].alive = False
     ctx = {"team": 0, "units": eng.units}
@@ -71,16 +71,16 @@ def test_job_count_cmp_counts_dead_roster_but_excludes_attached_units():
 def test_serbena_second_psychic_selects_the_two_barrier_branches():
     text = ("后续通灵时，若己阵使用的神盾精灵数量大于等于神速与神攻精灵，则获得[逆鳞结界]"
             "（持续3个己阵完整回合），否则获得[獠牙结界]（持续3个己阵完整回合）")
-    owner = _assembled_unit(0, 1, 0, 6701, text, job=4)
-    eng = _engine([owner, make_unit(0, 2, 1, job=4), make_unit(0, 3, 2, job=1),
-                   make_unit(0, 4, 3, job=2), make_unit(1, 9, 0)])
+    owner = _assembled_unit(0, 1, 0, 6701, text, job=24)
+    eng = _engine([owner, make_unit(0, 2, 1, job=24), make_unit(0, 3, 2, job=21),
+                   make_unit(0, 4, 3, job=22), make_unit(1, 9, 0)])
     eng.unit_counters[("0:1", "通灵次数")] = 2
     eng.fire("通灵", actor=eng.units["0:1"])
     assert eng.statuses.get("0:1", "逆鳞结界").duration == {"unit": "完整回合", "left": 3}
     assert not eng.statuses.has("0:1", "獠牙结界")
 
-    owner = _assembled_unit(0, 11, 0, 6705, text, job=4)
-    eng = _engine([owner, make_unit(0, 12, 1, job=1), make_unit(0, 13, 2, job=2),
+    owner = _assembled_unit(0, 11, 0, 6705, text, job=24)
+    eng = _engine([owner, make_unit(0, 12, 1, job=21), make_unit(0, 13, 2, job=22),
                    make_unit(1, 19, 0)])
     eng.unit_counters[("0:11", "通灵次数")] = 2
     eng.fire("通灵", actor=eng.units["0:11"])

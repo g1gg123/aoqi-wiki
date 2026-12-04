@@ -83,13 +83,16 @@ def _engine(units, plugins=None):
 
 # ---------------------------------------------------------------- 原文快照（七只精灵插件）
 
-def test_snapshot_version_is_the_authoritative_20261127():
+def test_snapshot_version_is_the_authoritative_20261204():
     """口径锚：插件文字必须来自这份快照；换版时这条先红，提醒重跑快照断言。
 
     2026-11-27 重导出：version=20261127188505350、count=193（新增 7704/7712/7720 与另外两只）。
+    2026-12-04 周五更新重导出：version=20261203961480060、count=195（新增 7722 [灵初]圣冕黄金龙尊、
+    7740 [灵初]霜冕极魄·冰灵王）。本条按设计在换版时先红，本次已随快照刷新同步
+    （Wave 15 Phase 2B：过期快照门禁修复，除版本号与只数外无其它改动）。
     """
-    assert LINGCHU["version"] == "20261127188505350"
-    assert LINGCHU["count"] == 193
+    assert LINGCHU["version"] == "20261203961480060"
+    assert LINGCHU["count"] == 195
 
 
 @pytest.mark.parametrize("race", sorted(SEVEN))

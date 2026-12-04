@@ -32,6 +32,11 @@ TIMINGS = ("开战", "大回合开始", "完整回合开始", "出手前", "攻�
            # 「攻击后」：每**段**攻击结算之后（「攻击后若触发暴击…」「攻击后若目标生命值没有减少…」
            # 「攻击后有N%概率…」），见 Engine.strike 的两个出口。
            "攻击后",
+           # 「受到毁灭伤害」：每次毁灭伤害结算之后（Engine.destroy 在 _note_destroy_points 之后、
+           # _check_end 之前发）。上下文 actor/target/event_damage，另带 event_hit.multiplier =
+           # 技能倍率（destroy_rate 透传；定值毁灭为 None）。这里**不发「受击后」**：既有 50 个
+           # 「受击后」插件与 value_from_destroy 一律零变化（2026-12-04 H3b 闭环）。
+           "受到毁灭伤害",
            # 「免疫触发后」：本次攻击被 [免疫] 吃掉之后（「每合计令N%攻击伤害触发免疫」）
            "免疫触发后")
 # 神属性（神草、神水、神火、神暗、神光、神灵、神无极、神幻），与 psychic.ELEMENTS 一致；
@@ -340,6 +345,10 @@ CONDITIONS = CONDITIONS + ("owner.relation_kind_not",
 # · owner.contracts_hp_full —— 属于 owner 的契约/召唤单位（model.CONTRACT_KINDS，含天觉契约）
 #   至少 1 只且**全部**存活满血时为 True（[断恶之刃]「自身与自身的契约精灵都满血」）。
 CONDITIONS = CONDITIONS + ("owner.relation_kind", "owner.contracts_hp_full")
+# 2026-12-04（周五 7740）：持有者的**存活契约精灵**里是否至少有 1 位处于变身状态（只读）。
+# 7740 超杀「若自身的契约精灵处于变身状态，则令其获得1次[回气储备]」；变身名单沿用
+# status.TRANSFORMED_STATUSES 这一份单一事实来源（与 owner.transformed 读实时状态时同一口径）。
+CONDITIONS = CONDITIONS + ("contract.transformed",)
 # 秩序异灵修正（2026-10-09）：行动者是某个持有者的异灵、或是持有者本人与其异灵（不改 actor.is_servant 的含义）
 CONDITIONS = CONDITIONS + ("actor.is_alien", "actor.is_owner_or_alien")
 # 通用缺口第 3 批（H1-4）：插件持有者是否为本阵营授予了这个英雄技的主精灵（见 heroes.find_hero_granters）
@@ -692,6 +701,8 @@ def _check_trigger(t, where, declared=()):
             raise PluginError("%s：条件 owner.status_stacks_gte 应为 {name: 状态名, stacks: 正整数}" % where)
         if key in ("owner.has_contract", "owner.has_contract_or_dead") and not isinstance(value, bool):
             raise PluginError("%s：条件 %s 应为 true/false" % (where, key))
+        if key == "contract.transformed" and not isinstance(value, bool):
+            raise PluginError("%s：条件 contract.transformed 应为 true/false" % where)
         if key in ("team.dead_count_gte", "team.dead_count_lt") and not (
                 isinstance(value, int) and not isinstance(value, bool) and value >= 1):
             raise PluginError("%s：条件 %s 应为正整数" % (where, key))
@@ -2163,6 +2174,23 @@ def matches(cond, ctx, report_unsupported=None):
                 (unit.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
                 and unit.spec["relation"].get("owner") == owner.uid for unit in members)
             if has_contract != want:
+                return False
+            continue
+        if key == "contract.transformed":
+            # 2026-12-04：7740 超杀「若自身的契约精灵处于变身状态，则令其获得1次[回气储备]」。
+            # 只读：持有者存在**存活**的契约/召唤单位（CONTRACT_KINDS，含天觉契约），且其中至少
+            # 1 位处于变身状态（名单统一取 status.TRANSFORMED_STATUSES）。没有契约单位时恒为 False，
+            # 与 owner.has_contract 的「存活」口径一致；阵亡的契约精灵不可能处于变身状态。
+            owner, units, statuses = ctx.get("owner"), ctx.get("units"), ctx.get("statuses")
+            if owner is None or units is None or statuses is None:
+                return False
+            members = list(units.values()) if isinstance(units, dict) else list(units or ())
+            contracts = [unit for unit in members if unit.alive
+                         and (unit.spec.get("relation") or {}).get("kind") in CONTRACT_KINDS
+                         and unit.spec["relation"].get("owner") == owner.uid]
+            actual = any(statuses.has(unit.uid, name) for unit in contracts
+                         for name in TRANSFORMED_STATUSES)
+            if actual != want:
                 return False
             continue
         if key in ("actor.sex", "target.sex", "owner.sex"):

@@ -70,6 +70,10 @@ def companion_spec(owner_spec, kind, uid, slot, source_spec=None, virtual_contra
             template["race_id"] = owner_race + 1
         template["base_race_id"] = owner_spec.get("base_race_id") or template.get("base_race_id")
         template["panel_source"] = "异灵复制本体面板（生命与本体相同，trial-34-zx6855）"
+        # 基础职业：异灵模板是从本体图鉴抄出来的，模板自己没有 job 字段；缺了就继承本体，
+        # 否则 7403 这类 `actor.base_job_in` 条件永远不成立（Wave 16 P0-3，Phase 1 §3.1）。
+        if not template.get("job") and owner_spec.get("job"):
+            template["job"] = owner_spec.get("job")
         # 继承本体的养成插件与天命词条（精灵试用 trial-35）
         template["plugins"] = list(template.get("plugins") or []) + companion_inherited_plugins(
             owner_spec.get("plugins"), template.get("plugins"))

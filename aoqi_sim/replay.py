@@ -5,6 +5,7 @@
 结果是诊断，不是独立预测。设计见 docs/superpowers/specs/2026-10-02-battle-replay-design.md。
 """
 import copy
+import os
 from collections import Counter
 
 from aoqi_client.protocol import explain_execute_code
@@ -13,6 +14,7 @@ from . import miracle as miracle_rules
 # 精灵试用的白板精英（战报 raceId；外观为御界次元·龙尊）：常量只在引擎侧定义一份
 from .engine import REPEAT_PREFIX, WHITEBOARD_RACES, Engine
 from .model import uid_of
+from .plugins import TRANSFORM_STATUS
 
 CHECKS = (("queue_init", "队列初始化"), ("first_side", "先手方"), ("turn_side", "回合交替"),
           ("regular_actor", "常规出手者"), ("skill_choice", "技能选择"), ("target", "选目标"),
@@ -1732,12 +1734,244 @@ def _fire_psychic(eng, event, psychic_log, diagnostics, where):
                         "nth": event["nth"], "engine_value": fired["engine_value"]})
 
 
-def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
+# ---------------------------------------------------------------- other 技能倍率兜底（Wave 16 P0-2）
+#
+# 重放里 kind == "other" 的技能（契约变身/形态技能、战报技能号与引擎技能槽对不上）以前一律造
+# {"id": sid, "multiplier": None}，引擎于是在 engine.py:2118 报「技能 X 的伤害倍率未知」并整段不出伤害：
+# 32 场 PVP 重放共 51 次，全部落在变身/形态技能上；独立模拟 0 次（引擎自己只选普攻/超杀）。
+# Wave 16 按三级优先级补齐骨架，**kind 保持 other**（checks["skill_choice"] 仍按「其他技能」跳过）：
+#   1 同局单位技能表（零 I/O）：契约精灵/克隆模板/天觉模板/通灵形态就持有该技能；
+#   2 调用方传入的 src（inputs.skill_entry，官方原文）；
+#   3 仓库 cache/ 的离线资源（只读、不联网），覆盖同局没有对应皮肤单位的 107629/207629 等。
+# 三级都拿不到倍率时仍返回 {"id": sid, "multiplier": None}（原行为），不把无倍率的辅助技当攻击技。
+
+_OFFLINE_SKILL_SRC = {"loaded": False, "src": None}
+# load_sources 会无条件读的离线资源键：interfaces（参数名）、图鉴两张、PetDataService、
+# battleconfig（技能/克制）、sacredequipmentservice（星轮/神觉）、formationservice（转换技）、
+# idealpetservice、configureformation，以及 load_config 需要的 petbadgeservice /
+# astrolabeservice / stargodservice。multipleformpet / arenav3service / qualifyingcompetitionservice
+# 都有「缺表」分支，不必读（少读一份是一份）。
+_OFFLINE_MIN_KEYS = ("interfaces", "petdictionarydata", "petdictionarydataupdate", "petdataservice",
+                     "battleconfig", "sacredequipmentservice", "formationservice",
+                     "idealpetservice", "configureformation", "petbadgeservice",
+                     "astrolabeservice", "stargodservice")
+
+
+def _repo_cache_dir():
+    """仓库自带的离线缓存目录（本文件在 <仓库>/aoqi_sim/ 下）。"""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache")
+
+
+def offline_skill_src():
+    """离线缓存里的官方来源（懒加载并缓存，**绝不联网**）。
+
+    目录不存在、离线资源缺版本或解析失败时一律静默缓存 None 并返回 None——兜底失败就退回原行为，
+    不把异常抛给重放调用方。测试可以替换本函数以免真读缓存（见 tests/sim/test_wave16_fixes.py）。
+    """
+    if _OFFLINE_SKILL_SRC["loaded"]:
+        return _OFFLINE_SKILL_SRC["src"]
+    _OFFLINE_SKILL_SRC["loaded"] = True
+    src = None
+    try:
+        cache = _repo_cache_dir()
+        if os.path.isdir(cache):
+            from aoqi_client.resources import offline_fetch
+
+            from .sources import load_sources
+
+            fetched = offline_fetch(cache, keys=_OFFLINE_MIN_KEYS, log=lambda *_a, **_k: None)
+            src = load_sources(fetched.files)
+    except Exception:                                # noqa: BLE001 - 兜底路径，失败即回退
+        src = None
+    _OFFLINE_SKILL_SRC["src"] = src
+    return src
+
+
+def _skill_has_damage(entry):
+    """技能条目是否带可结算的伤害骨架（倍率或合计倍率）。"""
+    return isinstance(entry, dict) and (entry.get("multiplier") is not None
+                                        or entry.get("split_total") is not None)
+
+
+def _spec_skill_entries(spec):
+    """单位定义里可能出现的技能条目（只读遍历，不改入参）。"""
+    if not isinstance(spec, dict):
+        return
+    holders = [spec.get("skills"), spec.get("form_skills")]
+    psychic = spec.get("psychic")
+    if isinstance(psychic, dict):
+        # 通灵形态的普攻/超杀：inputs 写在 psychic["form"]（老结构试过 psychic["form_skills"]）
+        holders.append(psychic.get("form_skills"))
+        holders.append(psychic.get("form"))
+    summon = spec.get("summon")
+    if isinstance(summon, dict):
+        holders.append(summon.get("skills"))
+    holders.append(spec.get("skill_book"))
+    for holder in holders:
+        if not isinstance(holder, dict):
+            continue
+        for entry in holder.values():
+            if isinstance(entry, dict):
+                yield entry
+
+
+def _same_skill_id(left, right):
+    """技能号比较（战报给 int，skill_book 的键与部分条目是字符串）。"""
+    try:
+        return int(left) == int(right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _resolve_other_skill(sid, eng, src=None):
+    """kind == "other" 的技能 → 带倍率骨架的技能条目（浅拷贝，不动原单位 spec）。
+
+    三级优先级见文件上方注释；返回条目的 `multiplier_source` 写明倍率来源，便于审计。
+    """
+    for uid in sorted(eng.units, key=str):
+        spec = getattr(eng.units[uid], "spec", None)
+        for entry in _spec_skill_entries(spec):
+            if _same_skill_id(entry.get("id"), sid) and _skill_has_damage(entry):
+                skill = dict(entry)
+                skill["multiplier_source"] = "同局单位技能表"
+                return skill
+    from .inputs import skill_entry
+
+    if src:
+        try:
+            entry = skill_entry(src, sid)
+        except Exception:                            # noqa: BLE001 - 缺表/解析失败一律当拿不到
+            entry = None
+        if _skill_has_damage(entry):
+            skill = dict(entry)
+            skill["multiplier_source"] = "官方原文(src)"
+            return skill
+    cached = offline_skill_src()
+    if cached:
+        try:
+            entry = skill_entry(cached, sid)
+        except Exception:                            # noqa: BLE001
+            entry = None
+        if _skill_has_damage(entry):
+            skill = dict(entry)
+            skill["multiplier_source"] = "官方原文(离线缓存)"
+            return skill
+    return {"id": sid, "multiplier": None}
+
+
+_SIBLING_SKILLS = {"src_id": None, "index": None}
+# 「同本体皮肤技能槽」索引（Wave 17 P0-1）：32 场 PVP 里 3 个 uid、6 场的装配 race 与战报开战 race
+# 是不同皮肤（7721 vs 7629），`skill_for` 永远返回装配皮肤的技能号，战报的 107629/207629 被判成
+# other —— 连带 `skill["kind"] == "ultimate"` 的 [变身契约] 触发器一次都不成立（Wave 17 Phase 1
+# §4.2 的 A1/C1 合计 20 次）。本组函数只把这种「同本体其它皮肤的技能号」按该皮肤的技能槽归类，
+# **不改技能骨架**（骨架仍由 `_resolve_other_skill` 按 sid 取），也**不写**任何单位 spec。
+
+
+def _sibling_base(race, parents):
+    """沿 groupRaceId 链归并到本体 raceId（防环：链上重复、自指或断链立即停）。"""
+    seen = set()
+    current = race
+    while True:
+        seen.add(current)
+        parent = parents.get(current, 0)
+        if not parent or parent == current or parent in seen:
+            return current
+        current = parent
+
+
+def _sibling_skill_index(dictionary):
+    """图鉴表 → 同本体技能槽索引（只读，按 `id(dictionary)` 在进程内缓存一次）。
+
+    返回 `{"base_of": {race: 本体 race}, "owners": {技能号: [(race, "normal"|"ultimate"), ...]}}`；
+    表为空或不可用时返回 None，调用方退回「不归类」的原行为。
+    """
+    if not isinstance(dictionary, dict) or not dictionary:
+        return None
+    if _SIBLING_SKILLS["src_id"] == id(dictionary) and _SIBLING_SKILLS["index"] is not None:
+        return _SIBLING_SKILLS["index"]
+    parents, owners = {}, {}
+    for key, record in dictionary.items():
+        if not isinstance(record, dict):
+            continue
+        try:
+            race = int(record.get("raceId") or key)
+        except (TypeError, ValueError):
+            continue
+        try:
+            parent = int(record.get("groupRaceId") or 0)
+        except (TypeError, ValueError):
+            parent = 0
+        parents[race] = 0 if parent == race else parent
+        for field, slot in (("norSkillNo", "normal"), ("ultSkillNo", "ultimate")):
+            try:
+                sid = int(record.get(field) or 0)
+            except (TypeError, ValueError):
+                continue
+            if sid:
+                owners.setdefault(sid, []).append((race, slot))
+    index = {"base_of": {race: _sibling_base(race, parents) for race in parents},
+             "owners": owners}
+    _SIBLING_SKILLS["src_id"] = id(dictionary)
+    _SIBLING_SKILLS["index"] = index
+    return index
+
+
+def _sibling_skill_kind(unit, sid, src=None):
+    """技能号属于「同一本体的其它皮肤/形态种族」的哪个技能槽，命中返回 normal/ultimate，否则 None。
+
+    `src` 显式传入时按 `src["dictionary"]` 建索引；`src is None` 时复用 `offline_skill_src()`
+    （只读仓库 cache/、绝不联网；拿不到就返回 None）。本体的取法：优先装配期算好的
+    `spec["base_race_id"]`，缺失时按图鉴 groupRaceId 链归并 `spec["race_id"]`。
+    """
+    if sid is None:
+        return None
+    try:
+        sid = int(sid)
+    except (TypeError, ValueError):
+        return None
+    if src is not None:
+        index = _sibling_skill_index((src or {}).get("dictionary"))
+    else:
+        cached = offline_skill_src()
+        index = _sibling_skill_index((cached or {}).get("dictionary")) if cached else None
+    if not index:
+        return None
+    owners = index["owners"].get(sid)
+    if not owners:
+        return None
+    spec = getattr(unit, "spec", None) or {}
+    mine = spec.get("base_race_id")
+    if mine is None:
+        mine = index["base_of"].get(spec.get("race_id"), spec.get("race_id"))
+    try:
+        mine = int(mine)
+    except (TypeError, ValueError):
+        return None
+    for owner_race, slot in owners:
+        if index["base_of"].get(owner_race, owner_race) == mine:
+            return slot
+    return None
+
+
+def _sibling_skill_allowed(engine, uid):
+    """同本体皮肤技能号归类的前置条件：单位不在变身期（[变身契约] / [变身]）。
+
+    变身期间技能已按来源单位走（`skill_for` 的契约分支 / `begin_morph`），此时把本体皮肤的
+    技能槽套回来会归错；[龙形态]/[圣盾形态]/[圣剑形态] 不走这里（技能号由引擎自己换）。
+    """
+    return (not engine.statuses.has(uid, TRANSFORM_STATUS)
+            and not engine.statuses.has(uid, MORPH_STATUS))
+
+
+def replay(battle_input, battle, plugins, handlers=None, skill_execute=None, src=None):
     """逐步重放一场战报。
 
     `skill_execute` 是可选的 SkillExecuteXML 快照（{返回码: {name, effect_id, type}}），用来解释
     每条出手记录的 ses：不传时依次用战报检查结果里的小表快照（`battle["skill_execute_table"]`，
     旧版检查结果没有该键）与已算好的解释；都没有就只保留原码并写明缺表。旧调用不受影响。
+
+    `src` 是可选的官方来源（`sources.load_sources` 的结果）：只有 kind == "other" 的技能要补倍率骨架
+    时才用到（第二级优先级）；不传时先查同局单位技能表，再查仓库 `cache/` 离线缓存（只读、不联网）。
     """
     inp = copy.deepcopy(battle_input)
     inp.setdefault("scene", {})["stop_on_unsupported"] = False
@@ -1983,12 +2217,13 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             # B10：代表事件也可能是某个大回合的首条记录（11-25-13-22 rec 46/47）⇒ 在这里开新大回合
             open_round_at(rec)
             continue
-        src = rec.get("source")
-        if rec.get("kind") != "skill" or not src:
+        # 变量名不用 src：replay() 的形参 src 是调用方传入的官方来源（kind == "other" 的倍率兜底要用）
+        record_source = rec.get("source")
+        if rec.get("kind") != "skill" or not record_source:
             observe_skipped_record(rec, where)
             open_round_at(rec)
             continue
-        team, actor = src["team_id"], _uid(src["team_id"], src["fighter_id"])
+        team, actor = record_source["team_id"], _uid(record_source["team_id"], record_source["fighter_id"])
         rnd, turn = rec.get("reported_round_number"), rec.get("reported_player_round_number")
         regular = bool(rec.get("from_normal_queue"))
         after = _queues(rec)
@@ -2168,12 +2403,26 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
             skill = book[str(sid)]
             kind = skill.get("kind_hint") or "other"
         else:
-            skill = skills[kind] if kind != "other" else {"id": sid, "multiplier": None}
+            skill = skills[kind] if kind != "other" else _resolve_other_skill(sid, eng, src)
         # 官方非攻击/未知类别不能因匹配到常规槽位就变成普攻/超杀。
         # 缺表的旧输入仍按原技能位重放；倍率与目标骨架不由分类生成。
-        if ("kind_hint" in skill and skill["kind_hint"] is None
-                and ("skill_class" not in skill or skill["skill_class"] is not None)):
+        official_non_attack = ("kind_hint" in skill and skill["kind_hint"] is None
+                               and ("skill_class" not in skill or skill["skill_class"] is not None))
+        if official_non_attack:
             kind = "other"
+        # 同本体皮肤技能槽归一（Wave 17 P0-1）：战报技能号属于「同一本体的其它皮肤/形态种族」的技能槽时，
+        # 按那个槽归好**执行**类别（技能骨架仍由 _resolve_other_skill 按 sid 取，不改任何单位 spec）。
+        # 变身期（[变身契约]/[变身]）不归类：那期间技能已按来源单位走，套回本体皮肤槽反而会归错。
+        # 口径 A/B（Phase 2 实测，32 场 PVP 重放 19 模块合计）：只改执行类别 = 9265/12487，
+        # skill_choice 504/517 与基线逐位相同；直接把 kind 改成技能槽 = 9269/12497，但 skill_choice
+        # 509/523（分子 +5、分母 +6，命中率 97.49%→97.32%）⇒ 按「不造成 skill_choice 回退」取前者。
+        # 95 场复盘两种口径都是 55050/61454。
+        exec_kind = kind
+        if (kind == "other" and not official_non_attack
+                and _sibling_skill_allowed(eng, u.uid)):
+            sibling = _sibling_skill_kind(u, sid, src)
+            if sibling:
+                exec_kind = sibling
         if miracle_seg is not None:
             skill = miracle_rules.build_segment_skill(skill, miracle_seg[0])
         if miracle_seg is not None:
@@ -2257,7 +2506,7 @@ def replay(battle_input, battle, plugins, handlers=None, skill_execute=None):
                     chain_segment = (names[0], 0, len(names))
                     skill = miracle_rules.build_segment_skill(skill, names[0])   # 倍率检查按段骨架
             eng.execute(
-                u, kind, skill,
+                u, exec_kind, skill,
                 targets=[uid for uid, segment, value in execution_segments],
                 judgments=[{"critical": segment["critical"], "block": segment["block"],
                             "dodge": segment.get("dodge", False),
