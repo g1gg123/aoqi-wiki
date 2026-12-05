@@ -524,7 +524,11 @@ def test_search_presets_match_three_budget_tiers():
     standard = search_mod.search_preset("standard")
     deep = search_mod.search_preset("deep")
     assert fast["rounds"] == 1 and fast["operators"]["position_swap"] > 0
-    assert fast["operators"]["counter_sub"] == 0 and fast["operators"]["crossover"] == 0
+    # R2-REC-2（2026-12-05）：fast 档 `counter_sub` 从 0 提到 2（定向高价值核心替换），
+    # `crossover` / `skill_switch` 仍是 0（fast 档不做组合爆炸型算子）。
+    assert fast["operators"]["counter_sub"] == 2
+    assert fast["operators"]["crossover"] == 0
+    assert fast["operators"]["skill_switch"] == 0
     for key in ("position_swap", "counter_sub", "skill_switch"):
         assert standard["operators"][key] > 0
     assert standard["operators"]["crossover"] == 0

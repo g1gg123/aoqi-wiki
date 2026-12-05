@@ -80,6 +80,26 @@ _CODE_LINE = re.compile(r"^\s*(AQ[A-Za-z0-9+/=]+LEGEND)\s*$")
 #: 在守阵迁移**之前**先补，保证「我常用的阵」不会因为守阵库够多而被整体挤掉。
 TEMPLATE_BACKFILL_RESERVE = 2
 
+#: R2-REC-2（2026-12-05）：高价值新核心注入的判据（全部只看**静态官方数据 + 守阵库统计**，
+#: 不参与任何胜率计算）：我方已拥有、阶位 >= 7（灵初 SP 及以上）且在守阵库里高频出场
+#: （出场率 >= 15% **或** 出场 >= 15 条守阵），但候选池里**一次都没出现**的本体，
+#: 按「守阵出场次数 → 战力」降序补 1~2 套满编候选（放在候选列表最前，粗筛前块一定覆盖到）。
+#: 现实例子：`7722 圣冕黄金·龙尊`（皮肤 7736）今日 184 条守阵里出场 39 次（21.2%），
+#: 但「战报只赢过 1 场」这条来源约束会让它进不了候选池。
+META_CORE_TIER = 7
+META_CORE_MIN_COUNT = 15
+META_CORE_MIN_RATE = 0.15
+META_CORE_MAX_INJECT = 2
+#: 候选池小于这个数时不注入（避免把 `max_candidates=1/2` 的极小预算场景挤掉正常候选）
+META_CORE_MIN_POOL = 4
+#: 单次注入最多尝试几个（格位 × 基础候选）组合：防止守阵库很大时在注入上耗掉候选生成预算
+META_CORE_MAX_ATTEMPTS = 8
+#: 每个核心自己的尝试上限（超出就换下一个核心，避免一个「换进去就不合法」的核心吃光全局配额）
+META_CORE_ATTEMPTS_PER_CORE = 6
+#: 为「稀缺核心」保留的代表数上限：只给最容易在截断/早停里丢掉的 1~2 个核心保代表，
+#: 不能把所有含高阶核心的候选都算进前块（那会让分块早停失效）。
+META_CORE_COVER_LIMIT = 2
+
 def resolve_params(preset="standard", **overrides):
     """预算档位 + 单项覆写 → 参数 dict（非法值抛 ValueError，中文原因）。"""
     if preset not in PRESETS:
@@ -683,6 +703,11 @@ def _is_link_of(record, pets):
     """这条记录是不是别人的契约/召唤精灵（有 `srpi` 指向阵内主人）。"""
     owner = _as_int(record.get("srpi"))
     return owner is not None and owner in pets and owner != _as_int(record.get("id"))
+
+
+def _number(value):
+    """宽松取数值（bool / None / 非数字返回 None；R2-REC-2 注入路径用）。"""
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def _as_int(value):
@@ -1932,6 +1957,7 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
 
     # ---- 来源 B：高分守阵迁移 ----------------------------------------
     underfull_capture = []
+    templates = []
     if include_capture and capture_dir:
         templates, capture_stats = capture_templates(capture_dir, scene_name=scene_name, mode=_mode)
         stats["capture"] = capture_stats
@@ -1964,6 +1990,23 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
             code, final, repair_notes, errors, _repaired = validate_lineup(
                 src, roster, lineup, base_of, mode=_mode, bans=_bans, power_of=power_of,
                 require_full=True, affix=source_affix, maps=cand_maps)
+            # R2-REC-2（2026-12-05）：`require_full` 在**没有模式规则**（mode=None，例如 CLI 只给
+            # `--scene`）时不会生效——`validate_lineup` 只在 `_rule is not None` 时校验满编。
+            # 于是排位守阵迁移出 3 主 / 5 主也能静默进池（实测 NessAyy 场 `main_counts`
+            # 出现 `{'3': 1, '5': 1, '6': 16}`）。这里按**场景**上限补一道门禁：
+            # 欠编一律走 underfull 补位（有席才补），绝不静默收下残阵。
+            # 注意：满编要读 `_repaired`（validate_lineup 第 5 个返回值 = 修复后的阵容规格），
+            # `final` 是**解码结构**（有 `ps` 没有 `mains`），拿它数主精灵会恒为 0。
+            if (code is not None and main_limit is not None
+                    and len((_repaired or {}).get("mains") or ()) < int(main_limit)):
+                underfull_capture.append((dict(lineup), notes + list(repair_notes or ()),
+                                          template, ["迁移后主精灵 %d/%d（欠编）"
+                                                     % (len((_repaired or {}).get("mains") or ()),
+                                                        main_limit)]))
+                stats["underfull"]["capture"] += 1
+                skip("迁移后缺编 %d/%d"
+                     % (len((_repaired or {}).get("mains") or ()), main_limit))
+                continue
             if code is None:
                 if main_limit is not None and len(lineup["mains"]) < main_limit:
                     underfull_capture.append((dict(lineup), notes + list(repair_notes or ()),
@@ -2028,6 +2071,87 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                 else:
                     stats["source_b"] += 1
 
+
+    # ---- 高价值新核心注入（R2-REC-2）-----------------------------------
+    # 只做静态统计：我方已拥有 + 阶位 >= 7 + 守阵库高频出场（>=15 条或 >=15%）+ 候选池 0 次出现。
+    # 命中就派 1~2 套满编候选，**插在候选列表最前**（粗筛前块一定覆盖到，不会被早停跳过）；
+    # 满编与 protected 保护由 `inject_core_candidates` 内的硬校验兜住。
+    meta_core_info = {"enabled": False, "injected": 0, "attempts": 0, "cores": [],
+                      "base_races": [], "labels": [], "total_defends": len(templates or ()),
+                      "thresholds": {"tier": META_CORE_TIER, "count": META_CORE_MIN_COUNT,
+                                       "rate": META_CORE_MIN_RATE},
+                      "eligible": [], "missing": []}
+    core_frequency = {}
+    if templates and len(candidates) >= META_CORE_MIN_POOL and main_limit:
+        core_frequency, total_defends = capture_core_frequency(templates, base_of)
+        cores, core_scan = high_value_cores(
+            src, roster, templates, candidates, base_of=base_of, by_base=by_base, bans=_bans,
+            frequency=core_frequency, total_defends=total_defends)
+        meta_core_info.update({"enabled": True, "total_defends": int(total_defends),
+                               "eligible": core_scan.get("eligible") or [],
+                               "missing": core_scan.get("missing") or [],
+                               "thresholds": core_scan.get("thresholds") or
+                                               meta_core_info["thresholds"]})
+        if cores:
+            injected, inject_info = inject_core_candidates(
+                src, roster, candidates, cores, base_of=base_of, by_base=by_base, full=full,
+                power_of=power_of, main_limit=main_limit, hero_priority=hero_priority,
+                affix=(code_affix if affix is not None else None), mode=_mode, bans=_bans,
+                maps=cand_maps)
+            meta_core_info.update(inject_info)
+            if injected:
+                candidates = injected + candidates
+                log("高价值新核心注入 %d 套：%s" % (len(injected),
+                                                    "、".join(item["label"] for item in injected)))
+        # R2-REC-2（2026-12-05）：**覆盖保护**。截断（`candidates[:max_candidates]`）发生在后面，
+        # 旧口径下注入把生力军插到最前，反而可能把「原本已经含有高价值核心」的那几套挤出 18 席
+        # ——实测 CLI 带战报胜阵入池时 squeeas / bmz易 的 `7722` 覆盖从 4/1 掉到 **0/0**。
+        # 这里按「**稀缺度**」挑代表：某个合格核心在候选池里只出现 1~2 套时最容易被挤掉，
+        # 优先给它保一个代表（`meta.core_cover`，粗筛前块据此保护，不会被早停裁掉）。
+        # 只挑 `META_CORE_COVER_LIMIT` 个，绝不能把所有含高阶核心的候选都标上——那会让
+        # 「前块保护」覆盖整个候选池，早停彻底失效（实测粗筛从 9/18 退回 18/18）。
+        eligible_set = set(int(race) for race in (meta_core_info.get("eligible") or ()))
+        if eligible_set and candidates:
+            positions = {}
+            for position, candidate in enumerate(candidates):
+                if (candidate.get("meta") or {}).get("meta_core"):
+                    continue                      # 注入候选本身就带着核心，不重复标记
+                for race in sorted(eligible_set & _lineup_bases(
+                        candidate.get("lineup") or {}, base_of)):
+                    positions.setdefault(race, []).append(position)
+            ranked = sorted(positions.items(),
+                            key=lambda item: (len(item[1]),
+                                              -int(core_frequency.get(item[0]) or 0),
+                                              item[0]))
+            for race, slots in ranked[:META_CORE_COVER_LIMIT]:
+                candidate = candidates[slots[0]]
+                meta = dict(candidate.get("meta") or {})
+                covered = list(meta.get("core_cover") or [])
+                if race not in covered:
+                    covered.append(race)
+                meta["core_cover"] = covered
+                candidate["meta"] = meta
+            # 真正的保护 = **重排**：注入候选 → 带核心覆盖的候选 → 其余（保持原顺序）。
+            # 只标 meta 不重排没有意义——截断取的是列表前 `max_candidates` 个。
+            injected_rows = [item for item in candidates
+                             if (item.get("meta") or {}).get("meta_core")]
+            covered_rows = [item for item in candidates
+                            if (item.get("meta") or {}).get("core_cover")
+                            and not (item.get("meta") or {}).get("meta_core")]
+            others = [item for item in candidates
+                      if not (item.get("meta") or {}).get("core_cover")
+                      and not (item.get("meta") or {}).get("meta_core")]
+            candidates = injected_rows + covered_rows + others
+            meta_core_info["cover_cores"] = [race for race, _slots
+                                             in ranked[:META_CORE_COVER_LIMIT]]
+            meta_core_info["cover_counts"] = dict(
+                (str(race), len(slots)) for race, slots in ranked[:META_CORE_COVER_LIMIT])
+    stats["meta_core_injected"] = int(meta_core_info.get("injected") or 0)
+    stats["meta_core"] = dict(meta_core_info, cores=[int(item) for item in meta_core_info["cores"]],
+                              base_races=[int(item) for item in meta_core_info["base_races"]])
+    # 守阵库出场频次（局部搜索 `counter_sub` 用它挑「高频但精英阵没带」的核心本体）
+    stats["core_frequency"] = dict((str(key), int(value))
+                                   for key, value in sorted(core_frequency.items()))
     # ---- 截断 ---------------------------------------------------------
     if len(candidates) > max_candidates:
         stats["truncated"] = True
@@ -2118,6 +2242,321 @@ def backfill_lineup(plan, full, by_base, base_of, main_limit, power_of=None, src
     return {"mains": mains, "links": list(plan.get("links") or ()),
             "hero": plan.get("hero"), "psychic": plan.get("psychic"),
             "transforms": list(plan.get("transforms") or ())}, notes
+
+
+
+def capture_core_frequency(templates, base_of=None):
+    """守阵模板列表 → `({本体: 出场守阵数}, 守阵总数)`（R2-REC-2，只读统计，不参与胜率）。
+
+    「出场」= 该守阵的精灵记录里出现过这个本体（主精灵 / 契约 / 召唤 / 同格携带都算；
+    皮肤按 `base_of` 归并到本体）。**同一守阵同一本体只记 1 次**，与
+    `arena.appearance_stats` 的出场率口径一致，但不依赖 `arena` 模块（纯函数，便于单测）。
+    """
+    counts = {}
+    total = 0
+    for template in templates or ():
+        total += 1
+        bases = set()
+        for record in (template or {}).get("pets") or ():
+            if not isinstance(record, dict):
+                continue
+            race = _as_int(record.get("r"))
+            if race is None:
+                continue
+            base = base_of(race) if callable(base_of) else race
+            base = _as_int(base)
+            if base is not None:
+                bases.add(base)
+        for base in bases:
+            counts[base] = counts.get(base, 0) + 1
+    return counts, total
+
+
+def _lineup_bases(lineup, base_of=None):
+    """阵容规格（主精灵 + 契约/召唤/同格携带）→ 本体集合（皮肤按 `base_of` 归并）。"""
+    out = set()
+    for key in ("mains", "links"):
+        for item in (lineup or {}).get(key) or ():
+            race = _as_int((item or {}).get("race"))
+            if race is None:
+                continue
+            base = base_of(race) if callable(base_of) else race
+            base = _as_int(base)
+            if base is not None:
+                out.add(base)
+    return out
+
+
+def high_value_cores(src, roster, templates, candidates, base_of=None, by_base=None, bans=None,
+                     frequency=None, total_defends=None, min_tier=META_CORE_TIER,
+                     min_count=META_CORE_MIN_COUNT, min_rate=META_CORE_MIN_RATE):
+    """**高价值新核心**候选本体：已拥有 + 高阶 + 守阵高频出场 + 当前候选池 0 次出现。
+
+    R2-REC-2（2026-12-05）：第二轮调研发现 `7722 圣冕黄金·龙尊`（皮肤 7736）已在背包、
+    `tier=8` SP 灵初、今日 184 条守阵出场 39 次（21.2%），但因为「战报只赢过 1 场」这条
+    「只收胜阵」的来源约束，它进不了候选池。这里只做**静态统计**（官方图鉴 + 守阵库），
+    把这类「守阵环境里已经是主流、我方也有」的本体找出来交给注入路径：
+
+    - `tier >= min_tier`（默认 7 = 灵初 SSS 及以上，见 `unit_profile` 的阶位口径）；
+    - 守阵出场 `count >= min_count` **或** 出场率 `count / total >= min_rate`；
+    - 我方 `by_base` 里有它（皮肤归并后仍算拥有）；
+    - **不在**候选池任何一套的阵容里（主精灵与关联都算）；不在禁选名单里。
+
+    返回 `(cores, info)`：`cores` 按（出场次数降序、战力降序、本体升序）确定性排序，
+    每项 `{race, name, tier, count, rate, power, quality, era}`；`info` 是报告用的记账。
+    """
+    from . import arena_config
+
+    info = {"owned": len(by_base or {}), "total_defends": int(total_defends or 0),
+            "thresholds": {"tier": int(min_tier), "count": int(min_count),
+                             "rate": float(min_rate)},
+            "eligible": [], "missing": [], "present": [], "frequency": {}}
+    if frequency is None:
+        frequency, total = capture_core_frequency(templates, base_of)
+        info["total_defends"] = int(total or 0)
+    else:
+        frequency = dict(frequency or {})
+        info["total_defends"] = int(total_defends or info["total_defends"] or 0)
+    total = info["total_defends"]
+    banned = arena_config.normalize_bans(bans)
+    banned_ids = arena_config.expand_banned_species(banned, base_of)
+    present = set()
+    for candidate in candidates or ():
+        present |= _lineup_bases(candidate.get("lineup") or {}, base_of)
+    info["present"] = sorted(present)
+    cores, eligible = [], []
+    for base in sorted(frequency):
+        count = int(frequency[base] or 0)
+        if count < int(min_count) and (not total or float(count) / total < float(min_rate)):
+            continue
+        if base not in (by_base or {}):
+            continue
+        if arena_config.species_is_banned(base, banned_ids, base_of):
+            continue
+        profile = unit_profile(src, base)
+        if int(profile.get("tier") or 0) < int(min_tier):
+            continue
+        power = 0.0
+        for pet in by_base.get(base) or ():
+            value = _number(pet.get("power_max")) or _number(pet.get("power")) or 0.0
+            power = max(power, float(value))
+        item = {"race": base, "name": profile.get("name") or str(base),
+                "tier": int(profile.get("tier") or 0), "quality": profile.get("quality"),
+                "era": profile.get("era"), "count": count,
+                "rate": (float(count) / total) if total else 0.0, "power": round(power, 3)}
+        eligible.append(item)
+        if base not in present:
+            cores.append(item)
+    eligible.sort(key=lambda item: (-item["count"], -item["power"], item["race"]))
+    cores.sort(key=lambda item: (-item["count"], -item["power"], item["race"]))
+    info["eligible"] = [item["race"] for item in eligible]
+    info["missing"] = [item["race"] for item in cores]
+    info["frequency"] = dict((str(key), int(value)) for key, value in sorted(frequency.items()))
+    return cores, info
+
+def refresh_lineup_grants(src, plan, hero_priority=None, banned_heroes=(), banned_psychics=()):
+    """阵容变动后重挑英雄技/通灵技（能沿用就沿用；不能沿用换队内第一个合法且未禁用项）。
+
+    与 `recommend_search.SearchContext.refresh_grants` 同口径（同样的 `_granted_for` /
+    `hero_candidates` / `psychicsSkillNo` 来源），只是不依赖 `SearchContext` 的实例状态——
+    候选生成阶段（R2-REC-2 核心注入）也用它，避免两条路径对「谁还能授予英雄技」判断漂移。
+    """
+    hero_priority = tuple(hero_priority or HERO_PRIORITY)
+    banned_heroes = set(value for value in (_as_int(item) for item in banned_heroes or ())
+                        if value is not None)
+    banned_psychics = set(value for value in (_as_int(item) for item in banned_psychics or ())
+                          if value is not None)
+    mains = [dict(item) for item in (plan.get("mains") or ())]
+    links = [dict(item) for item in (plan.get("links") or ())]
+    granted = _granted_for(src, mains, links)
+    available = dict((skill, slots) for skill, slots in (granted or {}).items()
+                     if skill not in banned_heroes)
+    hero = _as_int(plan.get("hero"))
+    if hero not in available:
+        hero = _first_priority(available, hero_priority)
+    psychic = _as_int(plan.get("psychic"))
+    own = []
+    for item in mains:
+        skill = _psychic_of(src, item.get("race"))
+        if skill and skill not in own and skill not in banned_psychics:
+            own.append(skill)
+    if psychic is None or psychic in banned_psychics or psychic not in own:
+        psychic = own[0] if own else None
+    return {"mains": mains, "links": links, "hero": hero, "psychic": psychic,
+            "transforms": [dict(item) for item in (plan.get("transforms") or ())]}
+
+
+def swap_main_slot(plan, slot, target, base_of=None):
+    """把 `slot` 号格的主精灵换成本体 `target`，同时清掉与它绑定的关联与自身幻元技。
+
+    与 `recommend_search.SearchContext.replace_unit` 的清理口径一致：原主人名下的契约/召唤/
+    神使一并去掉（否则会触发「本体去重」硬校验）、新本体若与某个关联重复也一起去掉、
+    指向该格的元能技段去掉。**不加位、不删其它格** ⇒ 主精灵数不变（满编不变量）。
+    """
+    target = int(target)
+    out = {"mains": [], "links": [], "hero": plan.get("hero"),
+           "psychic": plan.get("psychic"), "transforms": []}
+    for item in plan.get("mains") or ():
+        race = int(item["race"])
+        if int(item["slot"]) == int(slot):
+            race = target
+        out["mains"].append({"slot": int(item["slot"]), "race": race})
+    for item in plan.get("links") or ():
+        if int(item.get("owner_slot")) == int(slot):
+            continue
+        base = _as_int(base_of(item.get("race"))) if callable(base_of) else _as_int(item.get("race"))
+        if base == target:
+            continue
+        out["links"].append(dict(item))
+    for item in plan.get("transforms") or ():
+        if _as_int(item.get("slot")) == int(slot):
+            continue
+        out["transforms"].append(dict(item))
+    return out
+
+
+def _slot_preference(plan, target, full=None, base_of=None, protected=(), power_of=None):
+    """可替换的主精灵格位（确定性顺序）：先同属性、再战力低、再格号小。
+
+    只保留**非 protected** 位：英雄技授予者 / 生效通灵师 / 元能技施放者绝不替换
+    （`protected_bases` 与 `_substitute` 用的是同一份判据）。
+    """
+    target_element = ""
+    if full:
+        target_element = str(_record_of(full, target).get("attributes") or "").strip()
+    scored = []
+    for item in plan.get("mains") or ():
+        slot = int(item["slot"])
+        base = _as_int(base_of(item.get("race"))) if callable(base_of) else _as_int(item.get("race"))
+        if base is None or base in protected:
+            continue
+        element = ""
+        if full:
+            element = str(_record_of(full, base).get("attributes") or "").strip()
+        same = 0 if (target_element and element == target_element) else 1
+        power = 0.0
+        if callable(power_of):
+            power = float(power_of(base) or 0.0)
+        scored.append((same, power, slot))
+    scored.sort()
+    return [item[2] for item in scored]
+
+def inject_core_candidates(src, roster, candidates, cores, base_of=None, by_base=None,
+                           full=None, power_of=None, main_limit=None, hero_priority=None,
+                           affix=None, mode=None, bans=None, maps=None,
+                           limit=META_CORE_MAX_INJECT):
+    """高价值核心 → 从**靠前的满编候选**派生 1~`limit` 套含该核心的合法满编候选。
+
+    R2-REC-2（2026-12-05）的双路径之一（另一条在局部搜索的 `counter_sub`）。硬约束：
+
+    1. **满编不变量**：派生结果的主精灵数必须仍等于 `main_limit`（`validate_lineup(require_full=)`
+       之外这里再显式复核一次，任何少一只的结果直接丢弃）；
+    2. **protected 保护**：英雄技授予者 / 生效通灵师 / 元能技施放者所在格**绝不替换**
+       （`_slot_preference` 已经把它们的本体排除在候选格之外）；
+    3. **确定性**：基础候选按（本人模板/战报胜阵优先，其次列表顺序）、格位按（同属性、
+       战力低、格号小）排序，同样的输入必然得到同一批代码；
+    4. 派生失败（校验不通过 / 与既有候选重复）就换下一个格位、下一套基础候选，绝不伪造。
+
+    每个核心最多试 `META_CORE_ATTEMPTS_PER_CORE` 个（基础候选 × 格位）组合，全局最多
+    `META_CORE_MAX_ATTEMPTS` 次——避免某一个「换进去就不合法」的核心把尝试次数吃光，
+    后面的核心（例如 `7722`）连一次机会都没有。
+
+    返回 `(injected, info)`：`injected` 按注入顺序（调用方放在候选列表最前，粗筛前块必覆盖），
+    `info` = `{enabled, injected, attempts, cores, base_races, labels, failed}`。
+    """
+    _mode, _rule, _bans = lineup_mod._resolve_mode(mode, bans)
+    limit = max(0, int(limit or 0))
+    info = {"enabled": bool(limit and cores and main_limit), "injected": 0, "attempts": 0,
+            "cores": [], "base_races": [], "labels": [], "failed": []}
+    if not info["enabled"]:
+        return [], info
+    main_limit = int(main_limit)
+    ordered = []
+    for position, item in enumerate(candidates or ()):
+        lineup = (item or {}).get("lineup") or {}
+        if len(lineup.get("mains") or ()) < main_limit:
+            continue
+        rank = 0 if item.get("source") in ("benchmark", "template") else 1
+        ordered.append((rank, position, item))
+    ordered.sort(key=lambda row: (row[0], row[1]))
+    pool = [row[2] for row in ordered]
+    seen = set(item.get("signature") for item in (candidates or ()) if item.get("signature"))
+    injected = []
+    for core in cores or ():
+        if info["injected"] >= limit or info["attempts"] >= META_CORE_MAX_ATTEMPTS:
+            break
+        target = _as_int(core.get("race"))
+        if target is None:
+            continue
+        made = None
+        spend = 0
+        for base in pool:
+            if made is not None or spend >= META_CORE_ATTEMPTS_PER_CORE:
+                break
+            if info["attempts"] >= META_CORE_MAX_ATTEMPTS:
+                break
+            lineup = base.get("lineup") or {}
+            if target in _lineup_bases(lineup, base_of):
+                continue
+            plan = {"mains": [{"slot": int(item["slot"]), "race": int(item["race"])}
+                              for item in lineup.get("mains") or ()],
+                    "links": [dict(item) for item in lineup.get("links") or ()],
+                    "hero": lineup.get("hero"), "psychic": lineup.get("psychic"),
+                    "transforms": [dict(item) for item in lineup.get("transforms") or ()]}
+            protected = protected_bases(src, plan, base_of=base_of, by_base=by_base)
+            slots = _slot_preference(plan, target, full=full, base_of=base_of,
+                                     protected=protected, power_of=power_of)
+            base_affix = base.get("affix") if base.get("affix") is not None else affix
+            for slot in slots:
+                if (made is not None or spend >= META_CORE_ATTEMPTS_PER_CORE
+                        or info["attempts"] >= META_CORE_MAX_ATTEMPTS):
+                    break
+                info["attempts"] += 1
+                spend += 1
+                moved = swap_main_slot(plan, slot, target, base_of=base_of)
+                moved = refresh_lineup_grants(src, moved, hero_priority=hero_priority,
+                                              banned_heroes=_bans.banned_heroes,
+                                              banned_psychics=_bans.banned_psychics)
+                try:
+                    code, decoded_out, notes, errors, repaired = validate_lineup(
+                        src, roster, moved, base_of, mode=_mode, bans=_bans,
+                        power_of=power_of, require_full=True, affix=base_affix, maps=maps)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if code is None or decoded_out is None:
+                    continue
+                # 硬不变量复核（注意：`decoded_out` 是**解码结构**，满编要看修复后的阵容）：
+                # 满编 + 目标核心真的在阵上 + 不是既有候选的重复。
+                final_lineup = repaired or {}
+                if len(final_lineup.get("mains") or ()) != main_limit:
+                    continue
+                if target not in _lineup_bases(final_lineup, base_of):
+                    continue
+                signature = signature_of(decoded_out)
+                if signature in seen:
+                    continue
+                meta = {"meta_core": True, "injected_core": target,
+                        "injected_core_name": core.get("name"),
+                        "injected_core_count": core.get("count"),
+                        "injected_core_rate": core.get("rate"),
+                        "base_label": base.get("label"), "base_code": base.get("code"),
+                        "slot": int(slot), "attempts": spend}
+                label = "新核心注入 %s（源自 %s）" % (core.get("name") or target,
+                                                     base.get("label") or "候选")
+                candidate = _candidate(code, decoded_out, base.get("source") or "capture", label,
+                                       meta, list(notes), affix=base_affix)
+                seen.add(signature)
+                made = candidate
+                break
+        if made is None:
+            info["failed"].append(target)
+            continue
+        injected.append(made)
+        info["injected"] += 1
+        info["cores"].append(target)
+        info["base_races"].append(target)
+        info["labels"].append(made["label"])
+    return injected, info
 
 
 def _counting(values):

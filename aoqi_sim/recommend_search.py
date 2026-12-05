@@ -67,8 +67,12 @@ SEARCH_PRESETS = {
     # 2026-12-03（B-4）：新增 speed_boost（抢先手换人）与 hero_guard（英雄技授予者护位）。
     # 两者都是**条件触发型**算子（后手才出 / 授予者在前排才出），多数守阵下产出 0 套，
     # 因此给出的配额很小，对 fast 档耗时的实际影响可忽略；standard/deep 各给 4–6 套。
+    # R2-REC-2（2026-12-05）：fast 档 `counter_sub` 从 0 提到 2 —— 只用这 2 个配额做**定向**
+    # 替换：优先把「我方拥有 + 阶位 >= 7 + 守阵库高频出场」但精英阵没带的核心本体换进来
+    # （见 `SearchContext.priority_cores`）。实测 2 套候选只增加约 1–2 s，远小于它带来的
+    # 覆盖度收益（否则高价值新核心永远进不了 fast 档的候选池）。
     "fast": {"rounds": 1, "elites": 4,
-             "operators": {"position_swap": 8, "counter_sub": 0, "skill_switch": 0,
+             "operators": {"position_swap": 8, "counter_sub": 2, "skill_switch": 0,
                            "crossover": 0, "affix_switch": 1,
                            "speed_boost": 2, "hero_guard": 2}},
     "standard": {"rounds": 1, "elites": 8,
@@ -122,6 +126,11 @@ ENEMY_FEATURE_WORDS = {"stealth": ("隐身",), "shield": ("灵盾", "护盾"),
 
 #: 每类对策池最多保留的本体数（抽样空间上限）
 POOL_LIMIT = 40
+
+#: R2-REC-2（2026-12-05）：fast 档 `counter_sub` 里**定向核心替换**的配额上限。
+#: 这 2 个配额只用来把「我方拥有 + 阶位 >= 7 + 守阵库高频出场」的核心本体换进精英阵；
+#: 用满之后才回到原来的「对策标签轮转」逻辑。standard/deep 不走这条捷径（配额本来就够）。
+CORE_SUB_QUOTA = 2
 
 
 def _int(value):
@@ -477,7 +486,8 @@ class SearchContext(object):
     """
 
     def __init__(self, src, roster, scene_name=None, cache=None, hero_priority=None,
-                 counter_pool=None, frequency=None, log=None, mode=None, bans=None):
+                 counter_pool=None, frequency=None, frequency_total=None, log=None,
+                 mode=None, bans=None):
         from . import arena_config
 
         self.mode, self.mode_rule, self.bans = lineup_mod._resolve_mode(mode, bans)
@@ -497,6 +507,12 @@ class SearchContext(object):
         self.enemy = enemy_features(src, cache, base_of=self.base_of)
         self.pool = counter_pool or build_counter_pool(src, roster, frequency=frequency,
                                                       base_of=self.base_of, bans=self.bans)
+        # R2-REC-2：守阵库出场频次（本体 → 守阵出场条数）与该库的总守阵数。
+        # 由候选生成阶段算好后经 recommend() 传进来（`candidates.core_frequency` /
+        # `candidates.meta_core.total_defends`），搜索不再自己扫一遍 capture/。
+        self.frequency = dict(frequency or {})
+        self.frequency_total = int(frequency_total or 0)
+        self._priority_cores_cache = None
         self.counter_priorities = counter_priorities(self.enemy)
         # R2-B3：affix 搜索开关——`affix_lock` 是把用户/调用方**显式锁定**的阵型加成；
         # 锁定时 affix_switch 算子一律不产出（尊重 --affix K 的语义，绝不擅自改用户的档位）。
@@ -983,8 +999,47 @@ class SearchContext(object):
         proposals.sort(key=lambda item: item[0])
         return [(item[1], item[2]) for item in proposals[:limit]]
 
+    def priority_cores(self):
+        """高价值核心的**有序候选**（fast 档 `counter_sub` 定向替换的优先名单）。
+
+        R2-REC-2 第二路径：判据与候选生成的 `recommend_candidates.high_value_cores` 同源
+        （同一组常量 `META_CORE_TIER` / `META_CORE_MIN_COUNT` / `META_CORE_MIN_RATE`，
+        同一个 `unit_profile` 阶位口径）：我方拥有 + 阶位 >= META_CORE_TIER + 守阵库高频出场。
+        区别只是候选生成按「整池有没有」判，这里按「**这一套**精英阵有没有」判——所以同一批
+        核心可以按精英逐套补进去（已带的精英自动跳过）。
+
+        排序：守阵出场次数降序 → 战力降序 → 本体升序（确定性）。结果缓存一次（与精英无关）。
+        """
+        if self._priority_cores_cache is not None:
+            return list(self._priority_cores_cache)
+        total = int(self.frequency_total or 0)
+        min_count = int(cand_mod.META_CORE_MIN_COUNT)
+        min_rate = float(cand_mod.META_CORE_MIN_RATE)
+        items = []
+        for key, count in (self.frequency or {}).items():
+            base = _int(key)
+            if base is None or base not in (self.by_base or {}):
+                continue
+            if base in self.banned_species:
+                continue
+            count = int(count or 0)
+            if count < min_count and (not total or float(count) / total < min_rate):
+                continue
+            profile = cand_mod.unit_profile(self.src, base)
+            if int(profile.get("tier") or 0) < int(cand_mod.META_CORE_TIER):
+                continue
+            items.append((count, self.power_of(base), base, profile.get("name") or str(base)))
+        items.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        self._priority_cores_cache = [(item[2], item[3], item[0]) for item in items]
+        return list(self._priority_cores_cache)
+
     def counter_sub_plans(self, plan, limit):
-        """按对策优先级轮转生成替换方案（保留核心骨架，只动灵活位）。"""
+        """按对策优先级轮转生成替换方案（保留核心骨架，只动灵活位）。
+
+        R2-REC-2（2026-12-05）：fast 档先拿最多 `CORE_SUB_QUOTA` 个配额做**定向核心替换**
+        （把高频高价值的核心本体换进精英阵），剩余配额再走原来的标签轮转；standard/deep
+        完全不进这条快捷路径（配额本来就够，行为与旧口径逐位一致）。
+        """
         if limit <= 0:
             return []
         core = self.core_slots(plan)
@@ -994,8 +1049,28 @@ class SearchContext(object):
             return []
         used = set(self.base_of(item["race"]) for item in start_units(plan))
         flexible.sort(key=lambda slot: (self.power_of(main_race_of(plan, slot) or 0), slot))
-        per_tag = max(1, int(math.ceil(float(limit) / max(1, len(self.counter_priorities)))))
         proposals = []
+        core_quota = min(int(limit), CORE_SUB_QUOTA) if self.preset_name() == "fast" else 0
+        for base, name, count in self.priority_cores():
+            if core_quota <= 0:
+                break
+            if base in used or base in self.banned_species:
+                continue
+            for slot in flexible:
+                old = main_race_of(plan, slot)
+                if old is None or self.base_of(old) == base:
+                    continue
+                moved, _old = self.replace_unit(plan, slot, base)
+                note = "%d 号格 %s→%s（守阵高频核心 %d 次）" % (slot + 1, self.name_of(old),
+                                                                 name, count)
+                proposals.append(("core_sub", moved, note))
+                used.add(base)
+                core_quota -= 1
+                break
+        remaining = int(limit) - len(proposals)
+        if remaining <= 0:
+            return [(item[1], item[2]) for item in proposals[:limit]]
+        per_tag = max(1, int(math.ceil(float(remaining) / max(1, len(self.counter_priorities)))))
         for tag in self.counter_priorities:
             picked = 0
             for unit in self.pool["units"].get(tag) or ():
@@ -1503,7 +1578,12 @@ class SearchContext(object):
                 "affix_search": {"enabled": self.affix_lock is None,
                                  "locked_affix": self.affix_lock,
                                  "variants": len(self.affix_variants)},
-                "affix_variants": [dict(item) for item in self.affix_variants]}
+                "affix_variants": [dict(item) for item in self.affix_variants],
+                # R2-REC-2：fast 档定向核心替换的优先名单（守阵高频 + 高阶 + 我方拥有），
+                # 与 `core_sub` 的实际产出一起构成「新核心进没进搜索」的可审计证据
+                "priority_cores": [{"race": race, "name": name, "count": count}
+                                   for race, name, count in self.priority_cores()],
+                "core_sub_quota": CORE_SUB_QUOTA if self.preset_name() == "fast" else 0}
 
 
 def affix_sensitivity(rows, variants=None, min_levels=2):

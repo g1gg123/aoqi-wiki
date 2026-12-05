@@ -148,6 +148,11 @@ def after_opening(engine):
         create_summon(engine, owner, amounts[owner.team])
     for unit in list(engine.units.values()):
         initial = unit.spec.get("initial") or {}
+        if initial.get("calibrated_hp") is not None:
+            # R2-SIM-1（2026-12-05）：按战报真实开战 max_hp 校准过的单位，生命已经**就是真值**，
+            # 英雄技定值、防暴率 ×1.25、超级英雄定值都不能再叠（否则会多出 5 万～十几万）。
+            # 展示值与运行时基值在 `lineup.calibrate_opening_hp` 里一起换掉了，这里只需跳过结算。
+            continue
         applied = bool(unit.spec.get("_summon_hero_applied"))
         # 定值生命按实测顺序结算（2026-12-05 SIM-1，bi_44822489160 逐只精确到个位）：
         # 英雄技定值 → 防暴率 ×1.25 → 超级英雄（7580/龙尊）定值。超级英雄的 5 万**不参与** ×1.25，

@@ -81,6 +81,9 @@ def progression_items(codes, cfg, plugins, catalog_items=None):
     codes 是 {"stargod", "astrolabe", "badge"} 的编码文本，可以缺项；plugins 是 `load_dir`
     的结果（{插件ID: 插件}），用它判断哪些条目已建模、并取参数的默认值。
     未建模名称形如「星神：弑戮无赦（8级）」，按出现顺序去重。
+
+    `catalog_items` 缺省时走 `progression_catalog.catalog`（进程内版本化缓存，R2-SIM-3）：
+    同一份资源 + 同一套插件库只算一次，这里是**只读**消费（只建索引、不改元素）。
     """
     items = catalog_items if catalog_items is not None else catalog(cfg, plugins)
     by_pid = {("%s:%s" % (it["source"], it["name"])): it for it in items}

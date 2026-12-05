@@ -95,6 +95,14 @@ def build_parser():
     args_group.add_argument("--seed-base", type=int, default=None, help="种子起点（默认 0）")
     args_group.add_argument("--no-substitute", action="store_true",
                             help="守阵迁移时不允许用同职责精灵替换缺失本体")
+    # R2-REC-1（2026-12-05）：粗筛分块早停。默认跟档位（fast 开 / standard、deep 关）；
+    # 这里给显式覆盖开关，便于「同一次实验里关掉早停跑全量广度」做 A/B。
+    args_group.add_argument("--coarse-early-stop", dest="coarse_early_stop",
+                            action="store_true", default=None,
+                            help="强制开启粗筛分块早停（默认 fast 档开、standard/deep 关）")
+    args_group.add_argument("--no-coarse-early-stop", dest="coarse_early_stop",
+                            action="store_false", default=None,
+                            help="强制关闭粗筛分块早停（跑完整候选池）")
     args_group.add_argument("--top", type=int, default=10, help="展示 Top-N（默认 10）")
     args_group.add_argument("-j", "--jobs", type=int, default=None,
                             help="Worker 进程数（默认 min(核数 - 1, 16)；1 = 单进程同步执行）")
@@ -191,16 +199,11 @@ def resolve_benchmark_dir(args):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     progress = (lambda text: None) if args.quiet else _log
+    # R2-REC-1（2026-12-05）：**不再在 CLI 里预加载资源**。旧写法先在主进程 load_context
+    # （约 12 s），再进 recommend() 建 worker 池、让每个 worker 各加载一次（又约 12 s），
+    # 两段完全是串行的。现在交给 recommend()：先建池（worker 立刻开始加载），再让主进程
+    # 加载自己那份——两段重叠，fast 档实测省掉一整次资源加载。
     context = None
-    try:
-        progress("加载资源（%s）…" % ("联网" if args.online else "离线缓存"))
-        context = recommend.eval_mod.load_context(cache_dir=args.cache, program_dir=ROOT,
-                                                  roster_path=args.roster, offline=not args.online,
-                                                  log=(lambda text: None) if args.quiet else _log)
-        progress("资源加载 %.1f s" % context["load_seconds"])
-    except Exception as exc:                              # noqa: BLE001 - 资源不可用要给人话
-        _log("资源加载失败：%s" % exc)
-        return 1
     benchmark_dir = resolve_benchmark_dir(args)
     if benchmark_dir:
         progress("真实战报胜阵入池：%s" % benchmark_dir)
@@ -239,6 +242,12 @@ def main(argv=None):
             compare_template_baseline=args.compare_template_baseline,
             comparable_tolerance=args.comparable_tolerance,
             benchmark_dir=benchmark_dir,
+            # R2-REC-1：资源加载下沉到 recommend()（与 worker 池预热重叠），
+            # `--cache/--roster/--online` 逐项透传，离线/联网口径与旧写法一致。
+            cache_dir=args.cache, program_dir=ROOT, roster_path=args.roster,
+            offline=not args.online,
+            # R2-REC-1：粗筛分块早停（None = fast 开 / standard、deep 关）
+            coarse_early_stop=args.coarse_early_stop,
             progress=progress)
     except Exception as exc:                              # noqa: BLE001 - 命令行要给人话而不是栈
         if os.environ.get("RECOMMEND_DEBUG"):

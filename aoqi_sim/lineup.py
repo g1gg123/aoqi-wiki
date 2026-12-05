@@ -2196,9 +2196,184 @@ def _apply_defense_buff(src, scene, opponent, scene_name, warnings):
     return record
 
 
+def _calib_int(value):
+    """宽松转 int（bool / 非数字返回 None）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip('-').isdigit():
+            return int(text)
+    return None
+
+
+def _slot_of_fighter(fighter):
+    """战报 fighter → 格子编号：优先显式 slot，其次 position(x, y)（与 inputs.slot_from_xy 同口径）。"""
+    slot = _calib_int(fighter.get('slot'))
+    if slot is not None:
+        return slot
+    position = fighter.get('position')
+    if isinstance(position, dict):
+        x, y = _calib_int(position.get('x')), _calib_int(position.get('y'))
+        if x is not None and y is not None:
+            return y * 3 + x
+    return None
+
+
+def _real_fighters_of(battle):
+    """真实战报 → 开战 fighters 列表（顶层或 battles[0]，与 pvp_calibration 同口径）。"""
+    if not isinstance(battle, dict):
+        return []
+    fighters = battle.get('fighters')
+    if isinstance(fighters, list):
+        return fighters
+    rows = battle.get('battles')
+    if isinstance(rows, list):
+        for item in rows:
+            if isinstance(item, dict) and isinstance(item.get('fighters'), list):
+                return item['fighters']
+    return []
+
+
+# ---------------------------------------------------------------- 战报初值校准（R2-SIM-1，2026-12-05）
+#: 开战生命校准的触发阈值：预测值与战报真实值的相对偏差超过它才校准（1%）。
+PANEL_CALIBRATION_TOLERANCE = 0.01
+
+
+def report_opening_hp(battle, base_of=None, team=0):
+    """真实战报 → {(base_race_id, slot): 开战 max_hp}（只收指定阵营、排除伴生单位）。
+
+    `base_of` 是 `pvp_calibration.base_of_mapping` 那种 `{raceId: 本体 raceId}`；缺省时退回原始 raceId。
+    排除 `ias`（克隆体）与 `ibs`（开战后登场的天觉/克隆）：它们不在「开战快照」里，开战 max_hp 不是
+    主人实时结算的那一份，用它校准会算错。同时带 `slot` 键的扁平字典也一并给出（`slot` 唯一时才收）。
+    """
+    rows = {}
+    fighters = _real_fighters_of(battle)
+    for fighter in fighters:
+        if not isinstance(fighter, dict):
+            continue
+        if _calib_int(fighter.get('team_id')) != team:
+            continue
+        raw = fighter.get('raw') if isinstance(fighter.get('raw'), dict) else {}
+        if raw.get('ias') or raw.get('ibs'):
+            continue
+        race = _calib_int(fighter.get('race_id'))
+        if race is None:
+            race = _calib_int(fighter.get('raceId'))
+        hp = fighter.get('max_hp')
+        if hp is None:
+            hp = fighter.get('maxHp')
+        try:
+            hp = int(round(float(hp)))
+        except (TypeError, ValueError):
+            continue
+        if race is None or hp <= 0:
+            continue
+        slot = _slot_of_fighter(fighter)
+        base = (base_of or {}).get(race, race)
+        if slot is None:
+            rows[race] = hp
+        else:
+            rows[(base, slot)] = hp
+    return rows
+
+
+def _base_map(src):
+    """`src` → `{raceId: 本体 raceId}`（一次性建索引，供战报初值校准的 (本体, 格子) 匹配）。"""
+    dictionary = src.get("dictionary") if isinstance(src, dict) else None
+    if not isinstance(dictionary, dict):
+        return {}
+    records, out = {}, {}
+    for key, rec in dictionary.items():
+        if not isinstance(rec, dict):
+            continue
+        try:
+            records[int(rec.get("raceId") or key)] = rec
+        except (TypeError, ValueError):
+            continue
+    for race in records:
+        out[race] = base_race_of(records, race)
+    return out
+
+
+def calibrate_opening_hp(units, real_hp, base_of=None, tolerance=PANEL_CALIBRATION_TOLERANCE):
+    """按战报真实开战生命校准我方单位（R2-SIM-1，2026-12-05）；返回 `sources.panel_calibrated` 明细。
+
+    `real_hp` 是 `report_opening_hp(...)` 那种 `{(base_race_id, slot): max_hp}`（也接受只有 slot 的
+    `{slot: max_hp}`）。只处理**我方（team 0）主精灵**，并按 (本体, 格子) 匹配；偏差 ≤ tolerance 的不动。
+
+    关键点：**不能只改 `initial` 的显示值**。带 `defer_hp=True` 的单位进入战斗时，`UnitState` 取的是
+    `initial.runtime_max_hp/runtime_hp`（面板生命），随后 `carry_runtime.after_opening` 再叠加英雄技定值
+    → 防暴率 ×1.25 → 超级英雄定值；`initial.max_hp` 只是展示值。所以这里把
+    `initial.max_hp / initial.hp`（展示）与 `initial.runtime_max_hp / initial.runtime_hp`（运行时基值）
+    一起换成战报真值，并置 `calibrated_hp` 标记；`carry_runtime.after_opening` 看到标记就跳过全部
+    生命结算，保证第 1 回合真的 `unit.max_hp == unit.hp == 战报真实 max_hp`。不碰 `unit.panel`。
+    """
+    out = []
+    if not real_hp:
+        return out
+    by_slot = {}
+    for key, value in (real_hp or {}).items():
+        if isinstance(key, tuple) and len(key) == 2:
+            by_slot.setdefault(key[1], []).append((key[0], value))
+        elif isinstance(key, int) and not isinstance(key, bool):
+            by_slot.setdefault(key, []).append((None, value))
+    for unit in units or ():
+        if not isinstance(unit, dict) or unit.get('team') != 0:
+            continue
+        relation = unit.get('relation') or {}
+        if relation.get('kind') in ('神使', '异灵', '天觉契约', '克隆'):
+            continue                                   # 伴生单位不在开战快照里，不能拿战报校准
+        slot = unit.get('slot')
+        candidates = by_slot.get(slot) or []
+        if not candidates:
+            continue
+        race = _calib_int(unit.get('race_id'))
+        # 可接受的本体编号：装配时写好的 base_race_id（最权威）优先，其次按图鉴映射，最后退回 race_id。
+        bases = []
+        mapped = (base_of or {}).get(race) if race is not None else None
+        for candidate in (_calib_int(unit.get('base_race_id')), mapped, race):
+            if candidate is not None and candidate not in bases:
+                bases.append(candidate)
+        picked = None
+        for key_base, value in candidates:
+            if key_base is None or key_base in bases:
+                picked = value
+                break
+        if picked is None:
+            continue
+        base = bases[0] if bases else None
+        if picked is None:
+            continue
+        initial = unit.get('initial')
+        if not isinstance(initial, dict):
+            continue
+        sim_hp = initial.get('max_hp')
+        if not isinstance(sim_hp, (int, float)) or isinstance(sim_hp, bool) or sim_hp <= 0:
+            continue
+        ratio = picked / float(sim_hp)
+        if abs(ratio - 1.0) <= tolerance:
+            continue                                   # 偏差 ≤1%：不校准，保持原样
+        initial['max_hp'] = int(picked)
+        initial['hp'] = int(picked)
+        if initial.get('runtime_max_hp') is not None:
+            initial['runtime_max_hp'] = int(picked)
+        if initial.get('runtime_hp') is not None:
+            initial['runtime_hp'] = int(picked)
+        # 运行时标记：carry_runtime.after_opening 见到它就不再叠加英雄/防暴率/超级英雄生命
+        initial['calibrated_hp'] = int(picked)
+        out.append({'slot': slot, 'race': race, 'base_race': base,
+                    'sim_hp': int(sim_hp), 'real_hp': int(picked), 'ratio': round(ratio, 6)})
+    return out
+
+
 def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instance_choice=None,
               handler_races=(), left_extras=None, left_spec=None, mode=None, bans=None,
-              mode_rule=None, unowned_policy="drop"):
+              mode_rule=None, unowned_policy="drop", calibrate_from_report=None):
     """PVP：我方阵型代码 + 背包，敌方对手阵容消息 → (战斗输入, warnings, 敌方 formation)。
 
     `left_spec` 是左阵 Side（`affix`/`scene_plugins_off`/`scene_plugins_add`/`extras`）：
@@ -2207,6 +2382,12 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
 
     `unowned_policy` 透传给 `inputs.from_formation`：默认 `"drop"`（推荐器等旧调用不变），
     `"template"` 时背包快照里没有的精灵按官方图鉴 + 养成模板 5 降级装配（战报校准/诊断用）。
+
+    `calibrate_from_report`（R2-SIM-1，2026-12-05）默认 `None` = **零行为变化**：推荐器、试用模拟器
+    与既有测试都不传它。传入 `{(本体 raceId, 格子): 战报真实开战 max_hp}`（或只带格子的
+    `{格子: max_hp}`）时，逐只比对装配后的开战生命，偏差 > 1% 的按真值精确校准，明细写进
+    `sources.panel_calibrated`；只作用于我方（阵营 0），不碰 `unit.panel` 的攻防属性，
+    并同时改 `initial` 的展示值与运行时基值（见 `calibrate_opening_hp`）。
     """
     _mode, _rule, _bans = _resolve_mode(mode, bans, mode_rule)
     if _rule is not None:
@@ -2314,6 +2495,12 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
         raise LineupError("PVP 布阵不合法", count_errors)
     for team in (0, 1):                            # from_formation 不写开战状态，补上天命与防暴率生命加成
         fill_initial(src, [u for u in inp["units"] if u["team"] == team], inp["heroes"].get(str(team)))
+    # R2-SIM-1（2026-12-05）：战报初值校准必须在 fill_initial **之后**做 —— 那里才把
+    # defer_hp / runtime_* / hero_hp / anti_crit_hp_rate 写完，校准要一并改掉运行时基值。
+    calibrated = []
+    if calibrate_from_report:
+        calibrated = calibrate_opening_hp(inp["units"], calibrate_from_report,
+                                           base_of=_base_map(src))
     for uid, item in (left_extras or {}).items():
         specs += [{"uid": uid, "op": "remove", "plugin": p} for p in item.get("plugins_remove") or []]
         specs += [{"uid": uid, "op": "add", "plugin": p} for p in item.get("plugins_add") or []]
@@ -2323,6 +2510,9 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
         except ValueError as e:
             raise LineupError(str(e))
     sources = inp.setdefault("sources", {})
+    if calibrate_from_report:
+        # 无论是否真的命中，都留一条记录：报告里能看出「本场带了战报校准」以及命中了哪几只。
+        sources["panel_calibrated"] = calibrated
     if defense_buff_record is not None:
         # 排位赛：防守方（阵营 1）的防御之力来源记录；未建模的 id 只记记录 + 警告，不进 sources.unmodeled
         sources["defense_buff"] = {"1": defense_buff_record}

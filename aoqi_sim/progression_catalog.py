@@ -12,6 +12,46 @@
 """
 import re
 
+# 进程内版本化缓存（R2-SIM-3，2026-12-05）：`catalog()` 每次调用都要把 badge/astrolabe/stargod
+# 三张表逐条走一遍文字分类（真实资源 20016 条 `_entry`、287 万次 `str.startswith`），单次约 0.12 s；
+# 而它**只依赖 (cfg 的三张表, 已建模插件 ID 集合)**，与具体精灵/编码无关 —— 一次 `build_input`
+# 会按单位数调用 16 次，推荐器一次粗筛就是十几秒白烧。
+#
+# 这里做纯字典查询的进程内缓存：键 = (三张表的对象身份与条目数, 插件 ID 排序元组)，命中时返回
+# **同一条只读列表**（调用方不许原地改；单测 test_r2_sim_20261205 锁住「缓存开/关两条路径的
+# `pvp_input` 产物与战斗结果逐字段相同」，并锁住「调用方改返回值不会污染缓存」）。
+# 用「对象身份 + 条目数」而不是资源版本号：换资源（重新 load_sources）会换掉 `cfg` 对象，
+# 缓存自然失效；测试桩用的临时表对象也各算各的。
+_CATALOG_CACHE = {}
+#: 缓存上限：只留最近若干个资源对象，防止测试里反复构造临时 cfg 把内存顶满。
+_CATALOG_CACHE_LIMIT = 8
+
+
+def clear_catalog_cache():
+    """清空 `catalog()` 的进程内缓存（换资源 / 测试隔离用）。"""
+    _CATALOG_CACHE.clear()
+
+
+def _table_signature(cfg, name):
+    """配置表的 (对象身份, 条目数)：换资源换对象、临时表各算各的。"""
+    table = getattr(cfg, name, None)
+    if not isinstance(table, dict):
+        return (None, 0)
+    return (id(table), len(table))
+
+
+def _catalog_key(cfg, plugin_ids):
+    """缓存键：三张表的身份签名 + 插件 ID 排序元组（插件库换了要重算 modeled 判定）。"""
+    if plugin_ids is None:
+        plugins = None
+    elif isinstance(plugin_ids, dict):
+        plugins = tuple(sorted(plugin_ids))
+    else:
+        plugins = tuple(sorted(str(x) for x in plugin_ids))
+    return (_table_signature(cfg, "stargod"), _table_signature(cfg, "astrolabe"),
+            _table_signature(cfg, "badge"), plugins)
+
+
 CATEGORIES = ("面板", "战斗效果", "无效果", "BOSS 专用", "灵初前")
 
 # 灵初时代以前的养成条目暂不建模（用户约定）：天迹星轮只做「星灵·」前缀（灵初时代），
@@ -297,16 +337,33 @@ def _badge_entries(cfg, plugin_ids):
 
 
 def catalog(cfg, plugin_ids):
-    """列出全部养成条目并按效果分类。
+    """列出全部养成条目并按效果分类（进程内版本化缓存，见 `clear_catalog_cache`）。
 
     cfg 是 `aoqi_client.progconfig.ProgConfig`（缺某张表时按空表处理）；plugin_ids 是已建模的
     插件 ID 集合或 `load_dir` 的结果（含「星神:」「星灵:」「元魂:」三个前缀）。
     返回按 (来源, 编号) 排序的列表。
+
+    同一份资源 + 同一套插件库的重复调用直接返回**同一条缓存列表**（R2-SIM-3：`build_input` 里
+    每个单位各调一次，真实资源上每次 0.12 s）。返回值只读：调用方要改就自己拷贝，
+    缓存本体绝不被原地修改（`tests/sim/test_r2_sim_20261205.py` 双向锁住）。
     """
+    key = _catalog_key(cfg, plugin_ids)
+    tables = (getattr(cfg, "stargod", None), getattr(cfg, "astrolabe", None),
+              getattr(cfg, "badge", None))
+    cached = _CATALOG_CACHE.get(key)
+    if (cached is not None and cached[0][0] is tables[0]
+            and cached[0][1] is tables[1] and cached[0][2] is tables[2]):
+        return cached[1]
     items = (_stargod_entries(cfg, plugin_ids) + _astrolabe_entries(cfg, plugin_ids)
              + _badge_entries(cfg, plugin_ids))
     order = {"星神": 0, "星灵": 1, "元魂": 2}
-    return sorted(items, key=lambda x: (order.get(x["source"], 9), str(x["id"])))
+    items = sorted(items, key=lambda x: (order.get(x["source"], 9), str(x["id"])))
+    if len(_CATALOG_CACHE) >= _CATALOG_CACHE_LIMIT:
+        # 只留最近的若干个资源对象：测试里反复构造临时 cfg 时不至于无限增长
+        _CATALOG_CACHE.clear()
+    # 保存三张表对象引用（至多 _CATALOG_CACHE_LIMIT 组），防止临时 cfg 释放后 id() 复用误命中
+    _CATALOG_CACHE[key] = (tables, items)
+    return items
 
 
 def summary(items):

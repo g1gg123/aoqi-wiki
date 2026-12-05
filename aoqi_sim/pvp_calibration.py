@@ -1006,6 +1006,22 @@ def _age_days(newer, older):
         return None
 
 
+def opening_hp_from_report(sample, src=None, notes=None):
+    """样本 → 我方战报真实开战 `max_hp`（R2-SIM-1）；取不到返回 None。
+
+    来源优先级与 `_resolve_real_battle` 一致（内嵌 `real_battle` > `real_battle_path` >
+    按 `record_key` 只读回查 `<bench>/battles/<key>/battle-inspection.json`），**严格只读**。
+    只收我方（team 0）主精灵、排除 `ias`/`ibs` 伴生，键是 `(本体 raceId, 格子)`。
+    """
+    notes = notes if notes is not None else []
+    battle = _resolve_real_battle(sample, notes)
+    if battle is None:
+        return None
+    from .lineup import report_opening_hp
+    base_of = base_of_mapping(src) if src is not None else None
+    rows = report_opening_hp(battle, base_of=base_of, team=0)
+    return rows or None
+
 def _input_check_of(roster, sample, inp, runs, warnings):
     """输入侧自检（SIM-2，只读）：背包快照年龄、未拥有降级装配、全队速度与先手。
 
@@ -1022,6 +1038,8 @@ def _input_check_of(roster, sample, inp, runs, warnings):
                         "面板不是真实养成" % (age, generated, recorded))
     sources = (inp.get("sources") or {}) if isinstance(inp, dict) else {}
     degraded = [item for item in (sources.get("unowned_degraded") or []) if isinstance(item, dict)]
+    # R2-SIM-1：战报初值校准明细（有 panel_calibrated 键才出现，旧输入逐字节不变）
+    calibrated = [item for item in (sources.get("panel_calibrated") or []) if isinstance(item, dict)]
     speed = None
     for run in runs or ():
         block = (run.get("summary") or {}).get("speed")
@@ -1037,7 +1055,8 @@ def _input_check_of(roster, sample, inp, runs, warnings):
     return {"roster_generated_at": generated, "recorded_at": recorded,
             "roster_age_days": None if age is None else round(age, 2),
             "roster_stale": bool(age is not None and age > 2),
-            "unowned_degraded": degraded, "unit_count": counts, "speed": speed}
+            "unowned_degraded": degraded, "unit_count": counts, "speed": speed,
+            "panel_calibrated": calibrated, "panel_calibrated_count": len(calibrated)}
 
 def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_names=None):
     """按样本阵容跑批 → {"predicted_win_prob", "wins", "total", "seeds", "sim_battle", "warnings", "input_check"}。
@@ -1084,9 +1103,14 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
         # 校准/诊断一律按「未拥有 → 模板 5 降级」装配：背包快照常早于战报，旧行为会把新精灵
         # 整只丢掉（bi_44822651087 丢 7722、全队速度 7669→6201、先手翻转）。推荐器等其它
         # 调用点仍用默认 "drop"（不上阵未拥有精灵的规则不变）。
+        # R2-SIM-1（2026-12-05）：战报真实开战 max_hp 校准。样本对应目录有
+        # battle-inspection.json（或样本自带 real_battle）时自动提取我方真值；取不到就传 None，
+        # 与旧行为逐位相同（默认参数零行为变化）。
+        report_hp = opening_hp_from_report(sample, src)
         inp, warnings, _formation = pvp_input(src, code.strip(), roster, opponent, scene_name,
                                               presets or {}, plugins, handler_races=handler_races,
-                                              unowned_policy="template")
+                                              unowned_policy="template",
+                                              calibrate_from_report=report_hp or None)
         if contiguous:
             runs = [run_batch(inp, plugins, len(seed_list), seed_list[0])]
         else:

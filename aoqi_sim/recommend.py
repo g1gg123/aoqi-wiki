@@ -66,6 +66,22 @@ FINE_CAP_RATIO = 2.0
 #: 没有真实战报反馈时的空结构（`public_row` 的 `real_feedback` 用它兜底，保证键集恒定）。
 _EMPTY_FEEDBACK = {"match": "none", "real_wins": 0, "real_losses": 0, "prior_delta": 0.0}
 
+# ---------------------------------------------------------------- 粗筛分块早停（R2-REC-1）
+
+#: 粗筛每块最少几套（`chunk_size = max(fine_top_k, 6)`）。
+COARSE_CHUNK_MIN = 6
+
+#: 早停门槛：一整块评估完后，已评估候选里至少有这么多套「粗筛全胜 + 0 报错 + 0 僵局」
+#: 才提前收手（`fine_top_k` 比它小时取 `fine_top_k`）。取 4 而不是 `fine_top_k` 的理由：
+#: fast 档 `fine_top_k=6`，若门槛也取 6 就必须「第一块 6 套全胜」才停——实测两套竞技场
+#: 守阵都停在门槛边缘，早停形同虚设；4 套全胜已经足够把精评席位填满，且
+#: 「0 报错 + 0 僵局」两条把「靠运气 3/3」的候选挡在外面。
+COARSE_STOP_MIN_ALL_WIN = 4
+
+#: 「区分度有限」的判据（R2-REC-3）：Top-K 里 >= 80% 的候选模拟胜率 >= 0.95（且至少 2 套）。
+DISCRIMINATION_SATURATED_RATE = 0.95
+DISCRIMINATION_SATURATED_RATIO = 0.8
+
 
 def default_workers():
     """默认并发：min(核数 − 1, 16)（留一个核给主进程），单核机器退回 1。
@@ -201,6 +217,170 @@ def _seed_range_text(seeds):
     return "%d–%d（共 %d 颗）" % (min(seeds), max(seeds), len(seeds))
 
 
+def coarse_early_stop_default(preset):
+    """按预算档位取粗筛早停默认值：`fast` 档开（True），standard/deep 关（False）。
+
+    R2-REC-1（2026-12-05）：fast 档只有 18 套候选 + 3 颗粗筛种子，本来就不追求广度；
+    standard/deep 的「多候选 → 多角度」是刻意的质量预算，默认**不早停**，
+    需要时显式传 `coarse_early_stop=True` 即可。
+    """
+    return str(preset) == "fast"
+
+
+def resolve_coarse_early_stop(value, preset):
+    """`coarse_early_stop` 参数（None = 跟档位）→ 布尔值；显式 True/False 一律照用。"""
+    if value is None:
+        return coarse_early_stop_default(preset)
+    return bool(value)
+
+
+def coarse_stop_threshold(fine_top_k):
+    """早停门槛：`min(fine_top_k, 4)`，`fine_top_k` 缺失时按 4。"""
+    limit = max(0, int(fine_top_k or 0))
+    if limit <= 0:
+        return COARSE_STOP_MIN_ALL_WIN
+    return max(1, min(limit, COARSE_STOP_MIN_ALL_WIN))
+
+
+def coarse_chunk_size_of(params, chunk_size=None):
+    """粗筛块大小：显式给值优先，否则 `max(fine_top_k, 6)`（R2-REC-1 口径）。"""
+    if chunk_size is not None:
+        return max(1, int(chunk_size))
+    fine_top_k = int((params or {}).get("fine_top_k") or 0)
+    return max(COARSE_CHUNK_MIN, fine_top_k)
+
+
+def _is_clean_sweep(row):
+    """一行是否「粗筛全胜且干净」：胜率 100% + 0 报错 + 0 僵局（R2-REC-1 早停判据）。"""
+    stats = row.get("stats") or {}
+    if not stats.get("valid"):
+        return False
+    if float(stats.get("win_rate") or 0.0) < 1.0 - 1e-9:
+        return False
+    if int(stats.get("errors") or 0):
+        return False
+    if int(stats.get("max_round_hits") or 0):
+        return False
+    return True
+
+
+def _protected_prefix(candidates):
+    """前 N 套必须在早停判定前评估完：模板 / 战报胜阵 / 新核心注入（R2-REC-1 硬约束）。
+
+    早停只能裁掉「后面还没跑的守阵迁移候选」，绝不能因为前块不够就跳过用户自己的模板、
+    真实战报胜阵或高价值新核心注入的那几套。返回 1 基长度（0 = 没有需要保护的前缀）。
+    """
+    last = -1
+    for index, candidate in enumerate(candidates or ()):
+        source = (candidate or {}).get("source")
+        meta = (candidate or {}).get("meta") or {}
+        # R2-REC-2：`core_cover` = 该候选**已经含有**合格高价值核心（见候选生成阶段的覆盖保护），
+        # 它和注入候选一样必须在前块评估完，否则早停会把「本来就有 7722」的那几套裁掉。
+        if (source in ("template", "benchmark") or meta.get("meta_core")
+                or meta.get("core_cover")):
+            last = index
+    return last + 1
+
+
+def _coarse_screen(pool, candidates, seeds, affix, params, early_stop=False, chunk_size=None,
+                   protected_prefix=0, max_rounds=None, log=None):
+    """粗筛：**按候选列表顺序分块**评估，可选「一整块跑完」后才判定的确定性早停。
+
+    为什么分块（R2-REC-1 硬约束）：早停判定必须在**父进程**、按**固定块边界**做，
+    因此 `workers=1` 与 `workers=N` 的「评估了哪几块」完全相同，逐字段结果必然一致；
+    如果按「谁先回包」判，多进程与单进程会跑出不同的候选集合。
+
+    返回 `(已评估的候选列表, info)`；`info` 里的 `coarse_*` 字段直接进报告。
+    """
+    candidates = list(candidates or ())
+    params = params or {}
+    size = coarse_chunk_size_of(params, chunk_size=chunk_size)
+    threshold = coarse_stop_threshold(params.get("fine_top_k"))
+    guard = int(protected_prefix or 0)
+    info = {"early_stop": bool(early_stop), "coarse_early_stop_triggered": False,
+            "coarse_evaluated": 0, "coarse_skipped": 0, "coarse_chunks": 0,
+            "coarse_chunk_size": size, "coarse_stop_threshold": threshold,
+            "coarse_all_win": 0, "coarse_protected_prefix": max(0, guard)}
+    total = len(candidates)
+    if total <= 0:
+        return [], info
+    evaluated = []
+    position = 0
+    while position < total:
+        take = max(size, guard) if position == 0 else size
+        chunk = candidates[position:position + take]
+        if not chunk:
+            break
+        _evaluate(pool, chunk, seeds, affix, stage="coarse", max_rounds=max_rounds)
+        evaluated.extend(chunk)
+        position += len(chunk)
+        info["coarse_chunks"] += 1
+        if not early_stop:
+            continue
+        rows = eval_mod.sort_rows(_build_rows(evaluated, pool.replies, affix=affix),
+                                  coarse_stage=True)
+        sweeps = [row for row in rows if _is_clean_sweep(row)]
+        info["coarse_all_win"] = len(sweeps)
+        if len(sweeps) >= threshold:
+            info["coarse_early_stop_triggered"] = True
+            break
+    info["coarse_evaluated"] = len(evaluated)
+    info["coarse_skipped"] = total - len(evaluated)
+    if log is not None and info["coarse_early_stop_triggered"]:
+        log("粗筛早停：已评估 %d/%d 套（全胜且干净 %d 套 >= 门槛 %d；块大小 %d），跳过 %d 套"
+            % (len(evaluated), total, info["coarse_all_win"], threshold, size,
+               info["coarse_skipped"]))
+    return evaluated, info
+
+
+def discrimination_summary(rows):
+    """Top-K 候选的**区分度**结构化评估（R2-REC-3）。
+
+    饱和（`saturated`）= 模拟胜率 >= `DISCRIMINATION_SATURATED_RATE`（0.95）。
+    当 `top_k >= 2` 且饱和占比 >= 80% 时 `no_discrimination=True`——此时「Top1」只是
+    次级排序键（先手稳定性 / 最低存活 / Wilson 上界）选出来的，不代表真的有判别力。
+
+    `confidence` 是对**本次排序**区分力的粗分档：
+
+    - `low`：候选不足 2 套，或已饱和（胜率挤在 95%+ 顶部，胜率维度没有信息量）；
+    - `high`：胜率极差 >= 0.30（候选之间明显拉开了差距）；
+    - `medium`：其余（有差距但不足以称为强区分）。
+    """
+    rates = []
+    for row in rows or ():
+        stats = (row or {}).get("stats") or {}
+        value = (row or {}).get("win_rate", stats.get("win_rate"))
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            rates.append(float(value))
+    top_k = len(rates)
+    summary = {"top_k": top_k, "saturated_count": 0, "win_rate_min": None,
+               "win_rate_max": None, "win_rate_spread": None, "confidence": "low",
+               "saturated_rate": DISCRIMINATION_SATURATED_RATE,
+               "saturated_ratio": None, "no_discrimination": False}
+    if not rates:
+        return summary
+    saturated = sum(1 for rate in rates if rate >= DISCRIMINATION_SATURATED_RATE - 1e-9)
+    low, high = min(rates), max(rates)
+    spread = high - low
+    ratio = (float(saturated) / top_k) if top_k else 0.0
+    no_discrimination = bool(top_k >= 2 and ratio >= DISCRIMINATION_SATURATED_RATIO)
+    if top_k < 2:
+        confidence = "low"
+    elif no_discrimination:
+        confidence = "low"
+    elif spread >= 0.30:
+        confidence = "high"
+    else:
+        confidence = "medium"
+    summary.update({"saturated_count": saturated, "win_rate_min": low,
+                    "win_rate_max": high, "win_rate_spread": spread,
+                    "saturated_ratio": ratio, "no_discrimination": no_discrimination,
+                    "confidence": confidence,
+                    "rule": "Top-K 中 >=%.0f%% 候选模拟胜率 >= %.2f 且至少 2 套时判为区分度有限"
+                            % (100.0 * DISCRIMINATION_SATURATED_RATIO,
+                               DISCRIMINATION_SATURATED_RATE)})
+    return summary
+
 # ---------------------------------------------------------------- 推荐主流程
 
 def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, capture_file=None,
@@ -216,7 +396,8 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
               comparable_tolerance=COMPARABLE_TOLERANCE, progress=None, log=None,
               mode=None, bans=None, banned_species=(), banned_heroes=(), banned_psychics=(),
               rules_path=None, use_saved_bans=True, benchmark_dir=None,
-              benchmark_codes=None):
+              benchmark_codes=None, coarse_early_stop=None, coarse_chunk_size=None,
+              cache_dir=None, program_dir=None, roster_path=None, offline=None):
     """一站式推荐：守阵 → 候选 → （局部搜索）→ 两阶段评估 → Top-N + AQ…LEGEND 导出。
 
     返回结构化报告（可直接 json.dump）；progress 是可选进度回调，主要给 CLI 打时间戳用。
@@ -230,6 +411,10 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
       banned_species / banned_heroes / banned_psychics（显式禁选）与 bans（对象形态）；
       mode 给定时默认合并 capture/recommend-rules.json 里该模式的持久化禁选
       （use_saved_bans=False 可关闭，rules_path 可换路径）。
+    - R2-REC-1 提速：coarse_early_stop（None = fast 开 / standard、deep 关；True/False 覆盖）、
+      coarse_chunk_size（粗筛块大小，默认 `max(fine_top_k, 6)`）、以及资源路径
+      cache_dir / program_dir / roster_path / offline —— 传 context 时忽略，
+      不传 context 时由这里加载（先建 worker 池再加载，两段重叠）。
 
     口径红线：结果只展示 Wilson 95% 区间 + 相对排序（wilson_reference_only=True），
     并在 disclaimers/redlines 里原样给出两条强制提示文案。
@@ -275,20 +460,14 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     workers = auto_workers(preset, workers)
     warnings = list(baseline_warnings)
     timings = {}
-
-    if context is None:
-        phase = time.perf_counter()
-        progress("加载资源（离线缓存）…")
-        context = eval_mod.load_context(roster_path=None)
-        timings["load_resources"] = time.perf_counter() - phase
-    elif "src" not in context:
-        raise ValueError("context 缺少 src：请用 recommend_eval.load_context() 的返回值")
-    if context is not None:
-        # 2026-12-03（离线滞后防御）：把 load_context 算出的「图鉴比背包旧」提示透出到报告，
-        # 否则用户会在旧资源上跑出偏低胜率却不知道原因。
-        for text in context.get("cache_warnings") or ():
-            if text not in warnings:
-                warnings.append(text)
+    # R2-REC-1：极小预算时不再铺满 worker —— 每个 worker 都要各自加载一次 12 s 级资源，
+    # 2 个候选配 16 个 worker 是纯粹的浪费（而且多出来的进程只会空转）。候选数上限
+    # `max_candidates` 就是第一批任务规模的上界，后续精评/holdout 的套数都不会超过它。
+    workers_configured = workers
+    workers = min(int(workers), max(1, int(params["max_candidates"])))
+    # R2-REC-1：粗筛早停（None = fast 开 / standard、deep 关；显式 True/False 照用）
+    early_stop = resolve_coarse_early_stop(coarse_early_stop, preset)
+    coarse_chunk = coarse_chunk_size_of(params, chunk_size=coarse_chunk_size)
 
     # ---- 守阵 --------------------------------------------------------
     meta = {}
@@ -313,116 +492,171 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     if scene_name not in lineup_mod.PVP_SCENES:
         raise ValueError("场景只能是：%s（收到 %r）"
                          % ("、".join(lineup_mod.PVP_SCENES), scene_name))
-    cache = eval_mod.DefenderCache(context, opponent, scene_name, mode=mode)
-    # R2-B3：`affix is None` = 调用方没指定（自动跟随守阵），此时允许搜索探索更优档位；
-    # 显式整数 = 用户锁定（`--affix 7`），搜索绝不改档位，既有单测语义 100% 保持。
-    affix_locked = affix is not None
-    if affix is None:
-        # 默认与守阵同款阵型加成（对称口径）：只用守阵真正注册的 0–9 值，不用另一套解析
-        affix = cache.affix
-        warnings.append("我方阵型加成按守阵同款 %d（对称口径；可用 --affix 覆写；"
-                        "未显式锁定时搜索会探索更优档位）" % affix)
-    elif isinstance(affix, bool) or not isinstance(affix, int) or not 0 <= affix <= 9:
-        raise ValueError("阵型加成应为 0–9 的整数（收到 %r）" % (affix,))
-    meta.update({"scene": scene_name, "mode": mode,
-                 "mode_label": mode_rule.label if mode_rule else None,
-                 "defense_buff": opponent.get("defense_buff"),
-                 "unit_count": len(cache.enemy_units), "opponent_affix": cache.affix,
-                 "bans": effective_bans.to_dict()})
 
-    # ---- 真实战报先验（REC-3-1）--------------------------------------
-    feedback = _feedback_context(context, opponent, benchmark_dir, warnings,
-                                base_of=cand_mod.roster_maps(context["src"],
-                                                           context["roster"])[2])
-    _fb_table, _fb_uid, _fb_base_of, _fb_cache = _feedback_parts(feedback)
 
-    # ---- 候选 --------------------------------------------------------
-    phase = time.perf_counter()
-    progress("生成候选（模板库 + 守阵迁移）…")
-    codes, code_warnings = cand_mod.load_template_codes(template_file, template_codes, warnings)
-    warnings.extend(code_warnings)
-    with eval_mod.memoized_registry():        # 图鉴索引只重建一次（见 memoized_registry 说明）
-        candidates, cand_stats = cand_mod.generate_candidates(
-            context["src"], context["roster"], capture_dir=capture_dir, opponent=opponent,
-            template_codes=codes, max_candidates=params["max_candidates"],
-            allow_substitute=allow_substitute, hero_priority=hero_priority, log=log,
-            scene_name=scene_name, mode=mode, bans=effective_bans, affix=affix,
-            benchmark_dir=benchmark_dir, benchmark_codes=benchmark_codes)
-    timings["candidates"] = time.perf_counter() - phase
-    for index, candidate in enumerate(candidates):
-        candidate["index"] = index            # 与评估任务的 index 一一对应（搜索新增的接着往后排）
-    if not candidates:
-        report = _empty_report(meta, params, cand_stats, warnings, started, workers, cache=cache,
-                               scene_name=scene_name, affix=affix, search_params=search_params,
-                               mode=mode, mode_rule=mode_rule, bans=effective_bans)
-        # B-2（2026-12-03）：0 候选时给出**可操作**的中文提示，而不是只回一句「没有生成任何
-        # 合法候选」。只有「一个候选来源都没给」时才替换 error 文案；给了来源但全被校验刷掉的
-        # 情形保留原 error，另加一条诊断（否则会掩盖真实的非法原因）。
-        if not (codes or capture_dir or benchmark_dir or benchmark_codes):
-            hint = ("没有提供任何候选来源：模板库与守阵迁移都是空的。请至少给出一种来源——"
-                    "传入 --capture-dir（守阵库迁移）、--templates/--user-codes（常用阵型库），"
-                    "或 --benchmark-templates（真实战报胜阵，存在 data/pvp_benchmarks 时默认开启）")
-            report["error"] = hint
-            if hint not in report["warnings"]:
-                report["warnings"].insert(0, hint)
-        else:
-            counts = "模板 %d 套 / 守阵 %d 套 / 战报胜阵 %d 套" % (
-                cand_stats.get("source_a", 0), cand_stats.get("source_b", 0),
-                cand_stats.get("source_benchmark", 0))
-            note = ("候选来源非空但全部未通过校验（%s）：请检查背包是否含阵型里的本体、"
-                    "场景主力上限是否满足，详见 skipped_reasons" % counts)
-            if note not in report["warnings"]:
-                report["warnings"].insert(0, note)
-        return report
-    progress("候选 %d 套（模板 %d / 守阵 %d），开始粗筛…"
-             % (len(candidates), cand_stats.get("source_a", 0), cand_stats.get("source_b", 0)))
-
-    # ---- 搜索上下文（先登记模板，保证搜索不重复产出同一套）---------------
-    phase = time.perf_counter()
-    search_context = None
-    if search_params["rounds"] > 0:
-        with eval_mod.memoized_registry():
-            search_context = search_mod.SearchContext(
-                context["src"], context["roster"], scene_name=scene_name, cache=cache,
-                hero_priority=hero_priority, log=log, mode=mode, bans=effective_bans)
-            # R2-B3：记下预算档位（affix 搜索的精英上限按档位取）与显式锁定的阵型加成。
-            # 用户显式给 `affix=K` 时锁定，affix_switch 算子一律不产出；自动跟随守阵时不锁。
-            search_mod.set_search_preset(search_context, preset)
-            if affix_locked:
-                search_context.affix_lock = int(affix)
-        for candidate in candidates:
-            search_context.register(candidate)
-    timings["search_setup"] = time.perf_counter() - phase
-
-    # ---- 评估（整个流程只开一次进程池）---------------------------------
-    config = eval_mod.worker_config(cache_dir=context.get("cache_dir"),
-                                    program_dir=context.get("program_dir"),
-                                    roster_path=context.get("roster_path"), opponent=opponent,
-                                    scene_name=scene_name, affix=affix,
-                                    offline=context.get("offline", True),
+    # ---- Worker 池提前预热（R2-REC-1）---------------------------------
+    # 顺序调整：先把守阵选定（这一步不需要 src），立刻把 worker 池建起来让每个子进程开始
+    # 加载常驻资源，**再**让主进程加载自己那份资源 —— 两段 12 s 级的加载完全重叠。
+    # 旧口径是「主进程加载 → 生成候选 → 建池 → worker 再各加载一次」，前后串行白等一次。
+    # Worker 侧的阵型加成取自守阵自身（`DefenderCache.affix`）与逐 job 的 `affix`，
+    # 所以这里的 config 不需要（也拿不到）最终 affix，传 None 即可。
+    if context is not None:
+        _cache_dir = context.get("cache_dir")
+        _program_dir = context.get("program_dir")
+        _roster_path = context.get("roster_path")
+        _offline = bool(context.get("offline", True))
+    else:
+        _cache_dir = cache_dir
+        _program_dir = program_dir
+        _roster_path = roster_path
+        _offline = True if offline is None else bool(offline)
+    config = eval_mod.worker_config(cache_dir=_cache_dir, program_dir=_program_dir,
+                                    roster_path=_roster_path, opponent=opponent,
+                                    scene_name=scene_name, affix=None, offline=_offline,
                                     mode=mode, bans=effective_bans)
-    all_candidates = list(candidates)
-    runs_by_index = {}
-    rows = []
-    finalists = []
-    verify_report = None
-    search_report = _empty_search_report(search_params)
-    holdout_report = None
-    baseline_report = None
-    fine_index = set()
-    fine_info = {"all_win": 0, "all_win_total": 0, "template_quota": 0, "by_rank": 0,
-                 "selected": 0, "cap": 0, "valid": 0,
-                 "fine_top_k": int(params.get("fine_top_k") or 0)}
-    with eval_mod.EvalPool(config, workers) as pool:
-        pool.use_context(context, cache, mode=mode, bans=effective_bans)
+    pool = eval_mod.EvalPool(config, workers)
+    pool.prepare()
+    try:
+        if context is None:
+            phase = time.perf_counter()
+            progress("加载资源（离线缓存）…")
+            context = eval_mod.load_context(cache_dir=cache_dir, program_dir=program_dir,
+                                           roster_path=roster_path,
+                                           offline=True if offline is None else bool(offline))
+            timings["load_resources"] = time.perf_counter() - phase
+            progress("资源加载 %.1f s" % (context.get("load_seconds") or 0.0))
+        elif "src" not in context:
+            raise ValueError("context 缺少 src：请用 recommend_eval.load_context() 的返回值")
+        if context is not None:
+            # 2026-12-03（离线滞后防御）：把 load_context 算出的「图鉴比背包旧」提示透出到报告，
+            # 否则用户会在旧资源上跑出偏低胜率却不知道原因。
+            for text in context.get("cache_warnings") or ():
+                if text not in warnings:
+                    warnings.append(text)
+
+        cache = eval_mod.DefenderCache(context, opponent, scene_name, mode=mode)
+        # R2-B3：`affix is None` = 调用方没指定（自动跟随守阵），此时允许搜索探索更优档位；
+        # 显式整数 = 用户锁定（`--affix 7`），搜索绝不改档位，既有单测语义 100% 保持。
+        affix_locked = affix is not None
+        if affix is None:
+            # 默认与守阵同款阵型加成（对称口径）：只用守阵真正注册的 0–9 值，不用另一套解析
+            affix = cache.affix
+            warnings.append("我方阵型加成按守阵同款 %d（对称口径；可用 --affix 覆写；"
+                            "未显式锁定时搜索会探索更优档位）" % affix)
+        elif isinstance(affix, bool) or not isinstance(affix, int) or not 0 <= affix <= 9:
+            raise ValueError("阵型加成应为 0–9 的整数（收到 %r）" % (affix,))
+        meta.update({"scene": scene_name, "mode": mode,
+                     "mode_label": mode_rule.label if mode_rule else None,
+                     "defense_buff": opponent.get("defense_buff"),
+                     "unit_count": len(cache.enemy_units), "opponent_affix": cache.affix,
+                     "bans": effective_bans.to_dict()})
+
+
+        # ---- 真实战报先验（REC-3-1）--------------------------------------
+        feedback = _feedback_context(context, opponent, benchmark_dir, warnings,
+                                    base_of=cand_mod.roster_maps(context["src"],
+                                                               context["roster"])[2])
+        _fb_table, _fb_uid, _fb_base_of, _fb_cache = _feedback_parts(feedback)
+
+        # ---- 候选 --------------------------------------------------------
         phase = time.perf_counter()
-        _evaluate(pool, all_candidates, stage1_seeds, affix, stage="coarse",
-                  max_rounds=params.get("max_rounds"))
+        progress("生成候选（模板库 + 守阵迁移）…")
+        codes, code_warnings = cand_mod.load_template_codes(template_file, template_codes, warnings)
+        warnings.extend(code_warnings)
+        with eval_mod.memoized_registry():        # 图鉴索引只重建一次（见 memoized_registry 说明）
+            candidates, cand_stats = cand_mod.generate_candidates(
+                context["src"], context["roster"], capture_dir=capture_dir, opponent=opponent,
+                template_codes=codes, max_candidates=params["max_candidates"],
+                allow_substitute=allow_substitute, hero_priority=hero_priority, log=log,
+                scene_name=scene_name, mode=mode, bans=effective_bans, affix=affix,
+                benchmark_dir=benchmark_dir, benchmark_codes=benchmark_codes)
+        timings["candidates"] = time.perf_counter() - phase
+        for index, candidate in enumerate(candidates):
+            candidate["index"] = index            # 与评估任务的 index 一一对应（搜索新增的接着往后排）
+        if not candidates:
+            report = _empty_report(meta, params, cand_stats, warnings, started, workers, cache=cache,
+                                   scene_name=scene_name, affix=affix, search_params=search_params,
+                                   mode=mode, mode_rule=mode_rule, bans=effective_bans)
+            # B-2（2026-12-03）：0 候选时给出**可操作**的中文提示，而不是只回一句「没有生成任何
+            # 合法候选」。只有「一个候选来源都没给」时才替换 error 文案；给了来源但全被校验刷掉的
+            # 情形保留原 error，另加一条诊断（否则会掩盖真实的非法原因）。
+            if not (codes or capture_dir or benchmark_dir or benchmark_codes):
+                hint = ("没有提供任何候选来源：模板库与守阵迁移都是空的。请至少给出一种来源——"
+                        "传入 --capture-dir（守阵库迁移）、--templates/--user-codes（常用阵型库），"
+                        "或 --benchmark-templates（真实战报胜阵，存在 data/pvp_benchmarks 时默认开启）")
+                report["error"] = hint
+                if hint not in report["warnings"]:
+                    report["warnings"].insert(0, hint)
+            else:
+                counts = "模板 %d 套 / 守阵 %d 套 / 战报胜阵 %d 套" % (
+                    cand_stats.get("source_a", 0), cand_stats.get("source_b", 0),
+                    cand_stats.get("source_benchmark", 0))
+                note = ("候选来源非空但全部未通过校验（%s）：请检查背包是否含阵型里的本体、"
+                        "场景主力上限是否满足，详见 skipped_reasons" % counts)
+                if note not in report["warnings"]:
+                    report["warnings"].insert(0, note)
+            return report
+        progress("候选 %d 套（模板 %d / 守阵 %d），开始粗筛…"
+                 % (len(candidates), cand_stats.get("source_a", 0), cand_stats.get("source_b", 0)))
+
+        # ---- 搜索上下文（先登记模板，保证搜索不重复产出同一套）---------------
+        phase = time.perf_counter()
+        search_context = None
+        if search_params["rounds"] > 0:
+            with eval_mod.memoized_registry():
+                search_context = search_mod.SearchContext(
+                    context["src"], context["roster"], scene_name=scene_name, cache=cache,
+                    hero_priority=hero_priority, log=log, mode=mode, bans=effective_bans)
+                # R2-REC-2：把候选生成阶段算好的守阵出场频次交给搜索——`counter_sub` 在
+                # fast 档用这 2 个配额优先把「守阵高频 + 高阶 + 我方拥有」但精英阵没带的核心
+                # 本体换进来（`SearchContext.priority_cores`），不再重复扫一遍 capture/。
+                search_context.frequency = dict(
+                    (int(key), int(value)) for key, value in
+                    (cand_stats.get("core_frequency") or {}).items())
+                search_context.frequency_total = int(
+                    (cand_stats.get("meta_core") or {}).get("total_defends") or 0)
+                # R2-B3：记下预算档位（affix 搜索的精英上限按档位取）与显式锁定的阵型加成。
+                # 用户显式给 `affix=K` 时锁定，affix_switch 算子一律不产出；自动跟随守阵时不锁。
+                search_mod.set_search_preset(search_context, preset)
+                if affix_locked:
+                    search_context.affix_lock = int(affix)
+            for candidate in candidates:
+                search_context.register(candidate)
+        timings["search_setup"] = time.perf_counter() - phase
+
+        # ---- 评估（整个流程只开一次进程池）---------------------------------
+        pool.use_context(context, cache, mode=mode, bans=effective_bans)
+        all_candidates = list(candidates)
+        runs_by_index = {}
+        rows = []
+        finalists = []
+        verify_report = None
+        search_report = _empty_search_report(search_params)
+        holdout_report = None
+        baseline_report = None
+        fine_index = set()
+        fine_info = {"all_win": 0, "all_win_total": 0, "template_quota": 0, "by_rank": 0,
+                     "selected": 0, "cap": 0, "valid": 0,
+                     "fine_top_k": int(params.get("fine_top_k") or 0)}
+        phase = time.perf_counter()
+        # R2-REC-1：分块粗筛 + 可选早停。块边界只由**候选列表顺序**决定，判定在父进程
+        # 做完一整块之后进行 ⇒ `workers=1` 与 `workers=N` 评估的候选集合完全相同。
+        coarse_evaluated, coarse_info = _coarse_screen(
+            pool, all_candidates, stage1_seeds, affix, params,
+            early_stop=early_stop, chunk_size=coarse_chunk,
+            protected_prefix=_protected_prefix(all_candidates),
+            max_rounds=params.get("max_rounds"), log=progress)
         timings["coarse"] = time.perf_counter() - phase
         rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix, feedback=feedback),
                                   coarse_stage=True)
-        progress("粗筛 %.1f s，最好的一套胜率 %.0f%%"
-                 % (timings["coarse"], 100.0 * (rows[0]["stats"]["win_rate"] if rows else 0.0)))
+        if coarse_info.get("coarse_early_stop_triggered"):
+            progress("粗筛 %.1f s（早停：评估 %d/%d 套，跳过 %d 套），最好的一套胜率 %.0f%%"
+                     % (timings["coarse"], coarse_info.get("coarse_evaluated"),
+                        len(all_candidates), coarse_info.get("coarse_skipped"),
+                        100.0 * (rows[0]["stats"]["win_rate"] if rows else 0.0)))
+        else:
+            progress("粗筛 %.1f s，最好的一套胜率 %.0f%%"
+                     % (timings["coarse"], 100.0 * (rows[0]["stats"]["win_rate"] if rows else 0.0)))
 
         # ---- 不确定性补种（REC-3-3）-----------------------------------
         # 粗筛只有 3 颗种子时 1/3、2/3 这类高方差结果既可能是强阵被种子拖累，也可能是弱阵运气好；
@@ -572,112 +806,150 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         if pool.in_process:
             pool.upsert_worker(eval_mod.worker_state() or {})
         worker_summary = pool.worker_summary()
-    timings["total"] = time.perf_counter() - started
+        timings["total"] = time.perf_counter() - started
 
-    # ---- 报告 ---------------------------------------------------------
-    if search_report.get("enabled"):
-        search_report["promoted_to_top"] = sum(1 for row in top_rows
-                                               if row["source"] == "search")
-        search_report["promoted_to_top_ratio"] = (
-            float(search_report["promoted_to_top"]) / len(top_rows)) if top_rows else 0.0
-        search_report["evaluated"] = len(all_candidates) - len(candidates)
-        search_report["produced"] = dict(
-            (op, sum(1 for row in rows if row["source"] == "search"
-                     and (row["candidate"].get("operator") == op)))
-            for op in search_mod.OPERATORS)
-        search_report["elites_per_round"] = int(search_params["elites"])
-        search_report["budget"] = dict(search_params["operators"])
-        # REC-3-4：阵型加成敏感度（同阵容换档位后的胜率极差），只读已评估结果
-        search_report["affix_sensitivity"] = search_mod.affix_sensitivity(
-            rows, variants=(search_context.affix_variants if search_context is not None else ()))
-    if holdout_report is not None:
-        holdout_report["rows"] = _holdout_rows_public(displayed, holdout_report["stats"])
+        # ---- 报告 ---------------------------------------------------------
+        if search_report.get("enabled"):
+            search_report["promoted_to_top"] = sum(1 for row in top_rows
+                                                   if row["source"] == "search")
+            search_report["promoted_to_top_ratio"] = (
+                float(search_report["promoted_to_top"]) / len(top_rows)) if top_rows else 0.0
+            search_report["evaluated"] = len(all_candidates) - len(candidates)
+            search_report["produced"] = dict(
+                (op, sum(1 for row in rows if row["source"] == "search"
+                         and (row["candidate"].get("operator") == op)))
+                for op in search_mod.OPERATORS)
+            search_report["elites_per_round"] = int(search_params["elites"])
+            search_report["budget"] = dict(search_params["operators"])
+            # REC-3-4：阵型加成敏感度（同阵容换档位后的胜率极差），只读已评估结果
+            search_report["affix_sensitivity"] = search_mod.affix_sensitivity(
+                rows, variants=(search_context.affix_variants if search_context is not None else ()))
+        if holdout_report is not None:
+            holdout_report["rows"] = _holdout_rows_public(displayed, holdout_report["stats"])
 
-    public_rows = []
-    holdout_stats = (holdout_report or {}).get("stats") or {}
-    for row in displayed:
-        public_rows.append(public_row(row, holdout=holdout_stats.get(row["index"])))
-    public_top = []
-    for row in top_rows:
-        public_top.append(public_row(row, holdout=holdout_stats.get(row["index"])))
+        public_rows = []
+        holdout_stats = (holdout_report or {}).get("stats") or {}
+        for row in displayed:
+            public_rows.append(public_row(row, holdout=holdout_stats.get(row["index"])))
+        public_top = []
+        for row in top_rows:
+            public_top.append(public_row(row, holdout=holdout_stats.get(row["index"])))
 
-    # ---- B-3（2026-12-03）：Wilson 并列标记 + 守阵无判别力告警 ----------------
-    tie_info = _tie_diagnostics(public_top)
-    for index, item in enumerate(public_top):
-        item["tied_with_top"] = bool(tie_info["rows"].get(index))
-    report_tie = int(tie_info.get("top_tie_count") or 0)
-    no_discrimination = _no_discrimination_warning(public_top)
-    if no_discrimination and no_discrimination not in warnings:
-        warnings.append(no_discrimination)
+        # ---- B-3（2026-12-03）：Wilson 并列标记 + 守阵无判别力告警 ----------------
+        tie_info = _tie_diagnostics(public_top)
+        for index, item in enumerate(public_top):
+            item["tied_with_top"] = bool(tie_info["rows"].get(index))
+        report_tie = int(tie_info.get("top_tie_count") or 0)
+        no_discrimination = _no_discrimination_warning(public_top)
+        if no_discrimination and no_discrimination not in warnings:
+            warnings.append(no_discrimination)
+        # R2-REC-3（2026-12-05）：把「区分度」从一句自由文本升级成**结构化字段**：
+        # `no_discrimination` 给上层判定要不要展示「Top1 推荐」，`discrimination_summary`
+        # 给出 Top-K 的胜率分布与判别力分档（饱和时 Top1 只是次级排序键选出来的）。
+        discrimination = discrimination_summary(public_top)
+        no_discrimination_flag = bool(discrimination.get("no_discrimination"))
 
-    # B-3（2026-12-03）：holdout 未启用时**绝不静默**。线上默认 holdout_seeds=0，
-    # 若不给提示，用户会把「搜索期 30 颗种子满分」当成已过拟合验证。
-    if not holdout_seed_list:
-        holdout_note = ("未启用独立种子 holdout 复核（holdout_seeds=0）：当前胜率只来自搜索期种子，"
-                        "可能存在种子过拟合；需要复核时加 --holdout-seeds 10")
-        if holdout_note not in warnings:
-            warnings.append(holdout_note)
+        # B-3（2026-12-03）：holdout 未启用时**绝不静默**。线上默认 holdout_seeds=0，
+        # 若不给提示，用户会把「搜索期 30 颗种子满分」当成已过拟合验证。
+        if not holdout_seed_list:
+            holdout_note = ("未启用独立种子 holdout 复核（holdout_seeds=0）：当前胜率只来自搜索期种子，"
+                            "可能存在种子过拟合；需要复核时加 --holdout-seeds 10")
+            if holdout_note not in warnings:
+                warnings.append(holdout_note)
 
-    report = {
-        "ok": True,
-        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
-        "scene": scene_name,
-        "mode": mode,
-        "mode_label": mode_rule.label if mode_rule else None,
-        "mode_rule": mode_rule.to_dict() if mode_rule else None,
-        "bans": effective_bans.to_dict(),
-        "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
-        "redlines": list(arena_config.REDLINES),
-        "params": dict(params, workers=workers, affix=affix, mode=mode,
-                       search=dict(search_params, enabled=bool(search_params["rounds"] > 0)),
-                       holdout_seeds=int(holdout_seeds or 0),
-                       holdout_seed_start=int(holdout_seed_start if holdout_seed_start is not None
-                                              else 1000),
-                       baseline_count=len(baseline_code_list),
-                       baseline_affix=baseline_affix),
-        "opponent": cache.summary(),
-        "meta": meta,
-        "candidates": dict(cand_stats, benchmark_dir=benchmark_dir or None),
-        "search": search_report,
-        "fine_selection": fine_info,
-        "evaluation": {
-            "coarse": {"seeds": stage1_seeds, "candidates": len(candidates),
-                       "seconds": round(timings.get("coarse") or 0.0, 3)},
-            "fine": {"seeds": stage2_seeds, "top_k": len(fine_index),
-                     "two_stage_seeds": stage1_seeds + stage2_seeds,
-                     "seconds": round(timings.get("fine") or 0.0, 3)},
-            # P0-1（Round 2）：定序补种子那一波的精确名单（不只记条数），
-            # 让「精评种子 → 定序补种」在报告里可复核
-            "refine": {"seeds": refine_seeds, "top_k": len(refine_rows),
-                       "labels": [row.get("label") for row in refine_rows],
-                       "seconds": round(timings.get("refine") or 0.0, 3)},
-            # REC-3-3：不确定性补种的记账（种子集、命中套数、标签、实际补跑场次）
-            "refill": dict(refill_info, seconds=round(timings.get("refill") or 0.0, 3)),
-            "workers": workers, "worker_processes": worker_summary["worker_processes"],
-            "resource_loads": worker_summary["resource_loads"],
-            "defender_builds": worker_summary["defender_builds"],
-            "candidates_built": worker_summary["candidates_built"],
-            "stage_seconds": worker_summary["stage_seconds"],
-            "search_candidates": len(all_candidates) - len(candidates),
-            "seconds": dict((key, round(value, 3)) for key, value in timings.items()),
-        },
-        "rows": public_rows,
-        "top": public_top,
-        # B-3（2026-12-03）：Top-1 与其他候选「Wilson 区间重叠且 rank_score 相同」的并列数，
-        # 以及逐候选的 tied_with_top 标记（已写进 public_top 各行）。
-        "top_tie_count": report_tie,
-        "top_tied": [index for index in range(len(public_top))
+        report = {
+            "ok": True,
+            "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "scene": scene_name,
+            "mode": mode,
+            "mode_label": mode_rule.label if mode_rule else None,
+            "mode_rule": mode_rule.to_dict() if mode_rule else None,
+            "bans": effective_bans.to_dict(),
+            "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+            "redlines": list(arena_config.REDLINES),
+            "params": dict(params, workers=workers, affix=affix, mode=mode,
+                           search=dict(search_params, enabled=bool(search_params["rounds"] > 0)),
+                           holdout_seeds=int(holdout_seeds or 0),
+                           holdout_seed_start=int(holdout_seed_start if holdout_seed_start is not None
+                                                  else 1000),
+                           baseline_count=len(baseline_code_list),
+                           baseline_affix=baseline_affix,
+                           # R2-REC-1：粗筛早停的生效值（None 时按档位解析）与块大小；
+                           # workers_configured 保留「调用方要了几个」，workers 是实际用的
+                           workers_configured=int(workers_configured),
+                           coarse_early_stop=bool(early_stop),
+                           coarse_chunk_size=int(coarse_chunk)),
+            "opponent": cache.summary(),
+            "meta": meta,
+            "candidates": dict(cand_stats, benchmark_dir=benchmark_dir or None),
+            "search": search_report,
+            "fine_selection": fine_info,
+            "evaluation": {
+                "coarse": {"seeds": stage1_seeds, "candidates": len(candidates),
+                           "seconds": round(timings.get("coarse") or 0.0, 3),
+                           # R2-REC-1：分块粗筛早停的完整记账（评估/跳过/块数/门槛/全胜数）
+                           "early_stop": bool(coarse_info.get("early_stop")),
+                           "early_stop_triggered": bool(
+                               coarse_info.get("coarse_early_stop_triggered")),
+                           "evaluated": int(coarse_info.get("coarse_evaluated") or 0),
+                           "skipped": int(coarse_info.get("coarse_skipped") or 0),
+                           "chunks": int(coarse_info.get("coarse_chunks") or 0),
+                           "chunk_size": int(coarse_info.get("coarse_chunk_size") or 0),
+                           "stop_threshold": int(coarse_info.get("coarse_stop_threshold") or 0),
+                           "all_win": int(coarse_info.get("coarse_all_win") or 0),
+                           "protected_prefix": int(
+                               coarse_info.get("coarse_protected_prefix") or 0)},
+                "fine": {"seeds": stage2_seeds, "top_k": len(fine_index),
+                         "two_stage_seeds": stage1_seeds + stage2_seeds,
+                         "seconds": round(timings.get("fine") or 0.0, 3)},
+                # P0-1（Round 2）：定序补种子那一波的精确名单（不只记条数），
+                # 让「精评种子 → 定序补种」在报告里可复核
+                "refine": {"seeds": refine_seeds, "top_k": len(refine_rows),
+                           "labels": [row.get("label") for row in refine_rows],
+                           "seconds": round(timings.get("refine") or 0.0, 3)},
+                # REC-3-3：不确定性补种的记账（种子集、命中套数、标签、实际补跑场次）
+                "refill": dict(refill_info, seconds=round(timings.get("refill") or 0.0, 3)),
+                "workers": workers, "worker_processes": worker_summary["worker_processes"],
+                # R2-REC-1：粗筛早停的平铺字段（任务书要求写在 `report["evaluation"]` 下）
+                "coarse_early_stop_triggered": bool(
+                    coarse_info.get("coarse_early_stop_triggered")),
+                "coarse_evaluated": int(coarse_info.get("coarse_evaluated") or 0),
+                "coarse_skipped": int(coarse_info.get("coarse_skipped") or 0),
+                "workers_configured": int(workers_configured),
+                # R2-REC-1：进程池只建一次的可审计证据 + 是否提前预热（与资源加载重叠）
+                "pool_builds": int(worker_summary.get("pool_builds") or 0),
+                "pool_prepared": bool(worker_summary.get("pool_prepared")),
+                "resource_loads": worker_summary["resource_loads"],
+                "defender_builds": worker_summary["defender_builds"],
+                "candidates_built": worker_summary["candidates_built"],
+                "stage_seconds": worker_summary["stage_seconds"],
+                "search_candidates": len(all_candidates) - len(candidates),
+                "seconds": dict((key, round(value, 3)) for key, value in timings.items()),
+            },
+            "rows": public_rows,
+            "top": public_top,
+            # B-3（2026-12-03）：Top-1 与其他候选「Wilson 区间重叠且 rank_score 相同」的并列数，
+            # 以及逐候选的 tied_with_top 标记（已写进 public_top 各行）。
+            "top_tie_count": report_tie,
+            "top_tied": [index for index in range(len(public_top))
                      if public_top[index].get("tied_with_top")],
-        "coarse_only": [public_row(row, holdout=holdout_stats.get(row["index"]))
-                        for row in coarse_only_rows],
-        "holdout": _public_holdout(holdout_report),
-        "baselines": _public_baselines(baseline_report),
-        "export": export,
-        "verify": verify_report,
-        "disclaimers": list(DISCLAIMERS),
-        "warnings": warnings + list(cand_stats.get("warnings") or ()),
-        "timings": dict((key, round(value, 3)) for key, value in timings.items()),
-    }
+            # R2-REC-3（2026-12-05）：区分度结构化字段。`no_discrimination=True` 表示
+            # Top-K 里 >=80% 候选的模拟胜率 >= 95%（至少 2 套），此时「Top1」只是次级
+            # 排序键（先手稳定性 / 最低存活 / Wilson 上界）选出来的，不代表真有判别力。
+            "no_discrimination": no_discrimination_flag,
+            "discrimination_summary": discrimination,
+            "coarse_only": [public_row(row, holdout=holdout_stats.get(row["index"]))
+                            for row in coarse_only_rows],
+            "holdout": _public_holdout(holdout_report),
+            "baselines": _public_baselines(baseline_report),
+            "export": export,
+            "verify": verify_report,
+            "disclaimers": list(DISCLAIMERS),
+            "warnings": warnings + list(cand_stats.get("warnings") or ()),
+            "timings": dict((key, round(value, 3)) for key, value in timings.items()),
+        }
+    finally:
+        pool.close()
     return report
 
 
@@ -911,6 +1183,9 @@ def public_row(row, holdout=None):
     lineup = row.get("lineup") or {}
     out = {
         "rank": row.get("rank"),
+        # R2-REC-1/R2-REC-3：候选在**评估顺序**里的下标（粗筛分块早停按它判定，报告里也能
+        # 直接复核「哪几套被早停跳过」；公开行里此前没有这个键）
+        "index": row.get("index"),
         "label": row.get("label"),
         "source": row.get("source"),
         "affix": row.get("affix"),
@@ -1529,6 +1804,9 @@ def _empty_report(meta, params, cand_stats, warnings, started, workers, cache=No
             "rows": [], "top": [], "coarse_only": [],
             "evaluation": {"coarse": {}, "fine": {}, "workers": workers, "worker_processes": 0},
             "holdout": None, "baselines": None,
+            # R2-REC-3：空报告也带区分度字段（形状恒定，下游不必 .get 兜底）
+            "no_discrimination": False,
+            "discrimination_summary": discrimination_summary([]),
             "export": {"count": 0, "roundtrip_ok": 0, "items": []},
             "verify": None, "disclaimers": list(DISCLAIMERS),
             "warnings": warnings + list(cand_stats.get("warnings") or ()),
@@ -1617,8 +1895,24 @@ def format_report(report, top=None):
                         coarse.get("seconds") or 0.0, fine.get("top_k") or 0,
                         len(fine.get("two_stage_seeds") or ()), fine.get("seconds") or 0.0,
                         ("  回合上限 %d（快筛口径）" % max_rounds) if max_rounds else ""))
+        # R2-REC-1：分块粗筛早停的读数（评估/跳过/门槛/进程池只建一次）
+        if coarse.get("early_stop"):
+            lines.append("粗筛早停：%s（评估 %s/%s 套、跳过 %s 套、全胜且干净 %s 套 / 门槛 %s，"
+                         "块大小 %s）"
+                         % ("已触发" if coarse.get("early_stop_triggered") else "未触发",
+                            coarse.get("evaluated"), coarse.get("candidates"),
+                            coarse.get("skipped"), coarse.get("all_win"),
+                            coarse.get("stop_threshold"), coarse.get("chunk_size")))
+        # R2-REC-2：高价值新核心注入的读数（注入了哪些本体、从哪套派生）
+        meta_core = candidates.get("meta_core") or {}
+        if meta_core.get("injected"):
+            lines.append("高价值新核心注入：%d 套（本体 %s；守阵库 %s 条里高频出场）"
+                         % (int(meta_core.get("injected") or 0),
+                            "、".join(str(race) for race in
+                                      (meta_core.get("base_races") or ())),
+                            meta_core.get("total_defends") or 0))
         lines.append("总耗时 %.1f s（候选生成 %.1f s、局部搜索 %.1f s、导出 %.1f s%s）  "
-                     "workers=%s（%s 个进程，资源加载各 1 次、敌方装配各 1 次）"
+                     "workers=%s（%s 个进程，资源加载各 1 次、敌方装配各 1 次；进程池建 %s 次）"
                      % ((report.get("timings") or {}).get("total") or 0.0,
                         (report.get("timings") or {}).get("candidates") or 0.0,
                         (report.get("timings") or {}).get("search") or 0.0,
@@ -1626,7 +1920,8 @@ def format_report(report, top=None):
                         ("、复验 %.1f s" % ((report.get("timings") or {}).get("verify") or 0.0))
                         if (report.get("timings") or {}).get("verify") is not None else "",
                         (report.get("params") or {}).get("workers"),
-                        evaluation.get("worker_processes") or 1))
+                        evaluation.get("worker_processes") or 1,
+                        evaluation.get("pool_builds")))
     elif report.get("error"):
         lines.append("结果：%s" % report["error"])
         lines.append("总耗时 %.1f s  workers=%s"
@@ -1636,6 +1931,16 @@ def format_report(report, top=None):
     rows = report.get("top") or []
     if top is not None:
         rows = rows[:int(top)]
+    # R2-REC-3：区分度有限时**在榜单表头前**醒目提示（CLI 用户最容易只看这一屏）
+    if report.get("no_discrimination"):
+        lines.append("⚠ 区分度有限（Top 候选胜率饱和，建议结合真实战报反馈与先手余量选择）")
+        summary = report.get("discrimination_summary") or {}
+        if summary.get("top_k"):
+            lines.append("  Top %d 套里 %d 套模拟胜率 >= %.0f%%（极差 %.1f 个百分点，判别力 %s）"
+                         % (summary.get("top_k"), summary.get("saturated_count") or 0,
+                            100.0 * (summary.get("saturated_rate") or 0.0),
+                            100.0 * (summary.get("win_rate_spread") or 0.0),
+                            summary.get("confidence") or "low"))
     if not rows:
         lines.append("（没有可展示的推荐结果）")
     else:
@@ -1653,6 +1958,10 @@ def format_report(report, top=None):
                             _fmt(row.get("avg_alive"), "%.1f"),
                             row.get("errors") or 0,
                             row.get("formation_code") or ""))
+            # R2-REC-3：先手余量（含 borderline 提示）与真实战报反馈，逐行可读
+            extra = _row_extra_text(row)
+            if extra:
+                lines.append("    " + extra)
             note = _row_penalty_text(row)
             if note:
                 lines.append("    " + note)
@@ -1747,6 +2056,38 @@ def _row_source_text(row):
                                                                row.get("operator") or "变异"),
                                  row.get("label") or "")
     return row.get("label") or ""
+
+
+def _row_extra_text(row):
+    """行 → 「先手余量 + 真实战报反馈」一行文本（R2-REC-3；没有信息时返回空串）。
+
+    - **先手余量**：`speed_margin`（我方 − 敌方全队速度，开战口径）+ 风险档（安全 / 临界 /
+      后手）。`borderline` 明确写成「临界（borderline）」，因为差几十点速度在真机上就可能翻
+      先手，而这正是「模拟满分但实战后手」的典型来源；
+    - **真实战报反馈**：只在 `real_feedback.match != "none"` 时写（胜负条数 + 先验增量）。
+      没有历史对局时**不写**，绝不用「0 胜 0 负」冒充「没输过」。
+    """
+    parts = []
+    margin = row.get("speed_margin")
+    statistic = row.get("stats") if isinstance(row.get("stats"), dict) else {}
+    if margin is None:
+        margin = statistic.get("speed_margin")
+    risk = row.get("speed_risk") or statistic.get("speed_risk")
+    if isinstance(margin, (int, float)) and not isinstance(margin, bool):
+        label = {"safe": "安全", "borderline": "临界（borderline）",
+                 "behind": "后手"}.get(risk)
+        text = "先手余量 %+.0f" % float(margin)
+        if label:
+            text += "（%s）" % label
+        parts.append(text)
+    feedback = row.get("real_feedback") or {}
+    if feedback.get("match") not in (None, "none"):
+        parts.append("实战 %d胜%d负（先验 %+.3f，%s）"
+                     % (int(feedback.get("real_wins") or 0),
+                        int(feedback.get("real_losses") or 0),
+                        float(feedback.get("prior_delta") or 0.0),
+                        feedback.get("match") or "-"))
+    return "；".join(parts)
 
 
 def _row_penalty_text(row):

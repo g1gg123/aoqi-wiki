@@ -1566,6 +1566,15 @@ class EvalPool(object):
         self.replies = {}
         self.stage_seconds = {}
 
+    def prepare(self):
+        """**提前**建进程池（worker 立刻开始各自加载常驻资源），不等第一批任务。
+
+        R2-REC-1（2026-12-05）：旧口径下「主进程加载资源约 12 s」与「每个 worker 各加载一次
+        约 12 s」是**串行**两段（主进程要先把候选算完才建池）。提前建池后两段完全重叠，
+        fast 档实测省掉一整次资源加载。workers=1（就地串行）时什么都不做。
+        """
+        return self.runner.prepare()
+
     def __enter__(self):
         self.runner.__enter__()
         return self
@@ -1623,6 +1632,11 @@ class EvalPool(object):
                 "defender_builds": sum(1 for item in seen.values() if item.get("defender_builds")),
                 "candidates_built": sum(int(item.get("candidates_built") or 0)
                                         for item in seen.values()),
+                # R2-REC-1：进程池**只建一次**的可审计证据（EvalPool 贯穿粗筛/搜索/精评/
+                # 定序/holdout/基线/复验全部阶段复用，不再每阶段新建池）
+                "pool_builds": int(self.runner.pool_builds),
+                "pool_prepared": bool(self.runner.prepared),
+                "in_process": bool(self.in_process),
                 "stage_seconds": dict((key, round(value, 3))
                                       for key, value in self.stage_seconds.items())}
 
@@ -1639,6 +1653,10 @@ class JobRunner(object):
         self.workers = max(1, int(workers or 1))
         self._pool = None
         self.in_process = self.workers <= 1
+        #: R2-REC-1：进程池实际创建次数。整条推荐流程必须**恰好 1 次**（0 = 就地串行或没跑过），
+        #: 这个计数是「没有多余冷启动」的可审计证据（`evaluation.pool_builds`）。
+        self.pool_builds = 0
+        self.prepared = False
 
     def __enter__(self):
         return self
@@ -1657,6 +1675,19 @@ class JobRunner(object):
         if self.in_process:
             prime_worker(context, cache, mode=mode, bans=bans)
         return self
+
+    def prepare(self):
+        """提前建池（R2-REC-1）：worker 在第一批任务到来前就开始加载常驻资源。
+
+        只对多进程路径有效；`workers=1` 时返回 False（就地执行不需要池）。
+        重复调用是幂等的（`_ensure_pool` 命中已建好的池，`pool_builds` 不会 +1）。
+        """
+        if self.in_process:
+            return False
+        self._ensure_pool()
+        self.prepared = True
+        return True
+
     def _ensure_pool(self):
         if self._pool is not None:
             return self._pool
@@ -1665,6 +1696,7 @@ class JobRunner(object):
         context = multiprocessing.get_context("spawn")     # Windows 默认就是 spawn，写死保证跨平台一致
         self._pool = ProcessPoolExecutor(max_workers=self.workers, mp_context=context,
                                          initializer=worker_init, initargs=(self.config,))
+        self.pool_builds += 1
         return self._pool
 
     def run(self, jobs, target=None):
