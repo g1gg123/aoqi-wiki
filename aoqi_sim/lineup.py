@@ -907,6 +907,8 @@ def fill_initial(src, units, hero):
 
     显示值含常驻天命、书灵、英雄技和防暴率；runtime 基值只含面板生命，
     computed 允许条件开战插件继续结算，英雄定值与防暴率由 defer_hp 元数据延后处理。
+    定值生命按实测顺序拆开：英雄技 5 万参与防暴率 ×1.25，超级英雄（龙尊）5 万在乘完之后再加
+    （post_rate_hp；bi_44822489160 五只单位逐只精确到个位）。
     天觉模板同样保留自己的面板和养成；超级英雄由引擎按时序加入。
     hero 是该阵营的 hero_entry（可为 None）；units 只放同一阵营的单位。
     """
@@ -950,13 +952,20 @@ def fill_initial(src, units, hero):
             if rel.get("kind") == "神使" and rel.get("owner") == unit["uid"]:
                 book_rate = companion_hp_rate(int(template_key(unit["race_id"], dictionary)),
                                               int(template_key(other["race_id"], dictionary)))
-        hp_bonus = int((hero or {}).get("hp") or 0) + super_hp
+        # 2026-12-05（SIM-1）：超级英雄（7580）的定值生命**不参与**防暴率 ×1.25，必须在相乘之后
+        # 再加（bi_44822489160 五只单位逐只精确到个位；旧写法把它和英雄技定值合并后一起乘，
+        # 防暴率 ≥200% 的单位每只多 12,500）。天觉模板沿用旧口径：它把两类定值都并进面板。
+        hero_hp = int((hero or {}).get("hp") or 0)
+        hp_bonus = hero_hp
+        post_rate_hp = super_hp
         display_panel = dict(unit["panel"])
         if (unit.get("relation") or {}).get("kind") == "天觉契约":
-            display_panel["生命"] += hp_bonus
+            display_panel["生命"] += hero_hp + super_hp
             hp_bonus = 0
+            post_rate_hp = 0
         state = initial_state(display_panel, 0.0, legend_rate, hp_bonus,
-                              int((hero or {}).get("stats") or 0), book_rate=book_rate)
+                              int((hero or {}).get("stats") or 0), book_rate=book_rate,
+                              post_rate_hp=post_rate_hp)
         runtime_hp = math.floor(unit["panel"]["生命"])
         anti_crit_rate = 0.25 if (unit["panel"].get("防暴率") or 0) >= 2.0 - 1e-9 else 0.0
         unit["initial"] = {"max_hp": state["max_hp"], "hp": state["hp"], "vigour": state["vigour"], "shield": 0,
@@ -2189,12 +2198,15 @@ def _apply_defense_buff(src, scene, opponent, scene_name, warnings):
 
 def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instance_choice=None,
               handler_races=(), left_extras=None, left_spec=None, mode=None, bans=None,
-              mode_rule=None):
+              mode_rule=None, unowned_policy="drop"):
     """PVP：我方阵型代码 + 背包，敌方对手阵容消息 → (战斗输入, warnings, 敌方 formation)。
 
     `left_spec` 是左阵 Side（`affix`/`scene_plugins_off`/`scene_plugins_add`/`extras`）：
     阵型加成写进 `scene.formation_affix`、场景开关按左阵解释、extras 按阵型与实例选择映射到实际 uid。
     不传 `left_spec` 时行为与旧版本完全一致（affix=0、无场景开关）；`left_extras`（旧形态）继续支持。
+
+    `unowned_policy` 透传给 `inputs.from_formation`：默认 `"drop"`（推荐器等旧调用不变），
+    `"template"` 时背包快照里没有的精灵按官方图鉴 + 养成模板 5 降级装配（战报校准/诊断用）。
     """
     _mode, _rule, _bans = _resolve_mode(mode, bans, mode_rule)
     if _rule is not None:
@@ -2273,7 +2285,8 @@ def pvp_input(src, code, roster, opponent, scene_name, presets, plugins, instanc
         inp, w = from_formation(src, code, roster, enemy_lineup, instance_choice, scene=scene,
                                 entry_ids=entry_ids, handler_races=handler_races, plugins=plugins,
                                 extras=roster_extras, panel_info=panel_info,
-                                element_casts=extra.get("element_casts") or ())
+                                element_casts=extra.get("element_casts") or (),
+                                unowned_policy=unowned_policy)
     except (ValueError, FormationCodeError) as e:
         raise LineupError("我方阵型代码或背包无法使用：%s" % e)
     warnings += w

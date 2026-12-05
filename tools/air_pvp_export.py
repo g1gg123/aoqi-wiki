@@ -1561,6 +1561,9 @@ def formation_self_check(code, decoded):
 # 所以在 _official_sources 外面加一层缓存：同一个 cache_dir 只解析一次，失败也缓存（不在每帧/每场重试）。
 _OFFICIAL_CACHE = {}
 _OFFICIAL_CACHE_LOCK = threading.RLock()
+# 官方携带表 CarryConfigXML（同一次 load_sources 顺带取出；反编补「同格神使」要用）
+_OFFICIAL_CARRY = {}
+_CARRY_UNSET = object()
 
 
 def reset_official_sources(cache_dir=None):
@@ -1568,8 +1571,11 @@ def reset_official_sources(cache_dir=None):
     with _OFFICIAL_CACHE_LOCK:
         if cache_dir is None:
             _OFFICIAL_CACHE.clear()
+            _OFFICIAL_CARRY.clear()
         else:
-            _OFFICIAL_CACHE.pop(os.path.abspath(str(cache_dir)), None)
+            key = os.path.abspath(str(cache_dir))
+            _OFFICIAL_CACHE.pop(key, None)
+            _OFFICIAL_CARRY.pop(key, None)
 
 
 def official_sources(cache_dir=None, log=None):
@@ -1588,6 +1594,22 @@ def official_sources(cache_dir=None, log=None):
         _OFFICIAL_CACHE[key] = {"dictionary": dictionary, "summoners": summoners}
         return dictionary, summoners
 
+
+def official_carry(cache_dir=None):
+    """离线读官方携带表 CarryConfigXML（进程内单例；与 official_sources 同一次 load_sources）。
+
+    返回 build_carry 的列表（type 4=神使 / 8=天觉召唤 / 16=书灵）或 None（资源不可用）。
+    资源不可用时**不谎报为空表**：调用方按「无法确认，保守不补」处理。
+    """
+    key = os.path.abspath(str(cache_dir or DEFAULT_CACHE_DIR))
+    with _OFFICIAL_CACHE_LOCK:
+        value = _OFFICIAL_CARRY.get(key, _CARRY_UNSET)
+    if value is _CARRY_UNSET:
+        # 还没加载过：走一次 official_sources（它会把携带表写进缓存；失败也写 None，不在每场重试）
+        official_sources(key)
+        with _OFFICIAL_CACHE_LOCK:
+            value = _OFFICIAL_CARRY.setdefault(key, None)
+    return value
 
 def _reconstruct_sources(options, warnings=None):
     """Options 上的官方资源 → (dictionary, summoners)；没传时按需离线加载（只读缓存）。
@@ -1704,16 +1726,209 @@ def _official_sources(cache_dir=None, log=None):
     dictionary = _augment_dictionary(dictionary, (resources.files or {}).get("interfaces"),
                                      cache_dir, log)
     summoners = ((src.get("summon_coeffs") or {}).get("summoners")) or None
+    # 携带表（CarryConfigXML）：反编补「同格神使」时要用；与图鉴同一次解析，不额外读 SWF。
+    with _OFFICIAL_CACHE_LOCK:
+        _OFFICIAL_CARRY[os.path.abspath(str(cache_dir))] = src.get("carry")
     return dictionary, summoners
 
 
+# ================================================================ 同格神使补全（SIM-4）
+#
+# 战报里「同一格两只非 ics/非 ibs 单位」的常见形态是神使（CarryConfigXML type=4）：它不占阵型格、
+# 没有独立 ps 条目，旧反编把它排除（icr=真 时归到猎手/替身），于是我方少一只真实单位
+# （bi_44822489160 的 0:2236 心动喵游·正理 366 万血）。这里在反编成功后按官方携带表判定第二只是否
+# 神使：是就写 ar=2 挂到该格主精灵的 a 上；书灵不创建战斗单位（同一份官方表 type=16 的原文口径），
+# 只记 warning；携带表不可用 / 判定不出时保持保守并写 warning，绝不猜。
+SAME_SLOT_EXCLUDED_FLAGS = ("ics", "ibs", "ias")
+
+
+def _battle_fighters_of(battle):
+    """战报 → fighters 列表（兼容 battle-inspection 的 battles[0] 与顶层）。"""
+    if not isinstance(battle, dict):
+        return []
+    if isinstance(battle.get("fighters"), list):
+        return battle["fighters"]
+    for item in battle.get("battles") or []:
+        if isinstance(item, dict) and isinstance(item.get("fighters"), list):
+            return item["fighters"]
+    return []
+
+
+def _fighter_slot(fighter):
+    """战报 fighter → 格子编号（优先显式 slot，其次 position，与 inputs.slot_from_xy 同口径）。"""
+    slot = _as_int(fighter.get("slot"))
+    if slot is not None:
+        return slot
+    position = fighter.get("position")
+    if isinstance(position, dict):
+        return slot_from_xy(position.get("x"), position.get("y"))
+    return None
+
+
+def _same_slot_second_units(battle, own_team_id):
+    """战报 → {格号: [fighter, …]}：只收「同格第二只」候选（排除契约/召唤、开战后登场、克隆）。"""
+    grouped = {}
+    for fighter in _battle_fighters_of(battle):
+        if not isinstance(fighter, dict):
+            continue
+        if _as_int(fighter.get("team_id")) != own_team_id:
+            continue
+        flags = fighter.get("identity_flags") or {}
+        if any(flags.get(name) is True for name in SAME_SLOT_EXCLUDED_FLAGS):
+            continue
+        slot = _fighter_slot(fighter)
+        if slot is None:
+            continue
+        grouped.setdefault(slot, []).append(fighter)
+    return dict((slot, rows) for slot, rows in grouped.items() if len(rows) > 1)
+
+
+def _carry_kind_of(carry, owner_race, carried_race):
+    """官方携带表 → 携带种类（type 4=神使 / 8=天觉召唤 / 16=书灵）；表不可用或查不到返回 None。"""
+    from aoqi_sim.carry import carry_kind
+    return carry_kind({"carry": carry}, owner_race, carried_race)
+
+def _refresh_reconstruction_verify(result, pets, dictionary, warnings):
+    """同格神使写进代码后重算反编自检（decode/往返/官方口径/反向试装配）。"""
+    code = formation_code.encode(result["decoded"])
+    decoded = formation_code.decode(code)
+    verify = dict(result.get("verify") or {})
+    verify["decode_ok"] = True
+    try:
+        verify["encode_round_trip"] = (formation_code.encode(decoded) == code)
+    except formation_code.FormationCodeError:
+        verify["encode_round_trip"] = False
+    try:
+        game_obj, game_warnings = formation_code.to_game(decoded)
+        parsed = formation_code.game_parse(formation_code.game_encode(game_obj))
+        verify["game_parse_ok"] = bool(parsed.get("ok"))
+        verify["game_parse_errors"] = list(parsed.get("errors") or [])[:5]
+        if game_warnings:
+            verify["game_notes"] = list(game_warnings)[:5]
+    except Exception as exc:                       # noqa: BLE001 - 自检失败只记录
+        verify["game_parse_ok"] = False
+        verify["game_parse_error"] = "%s：%s" % (type(exc).__name__, exc)
+    ok = bool(verify["decode_ok"] and verify["encode_round_trip"] and verify["game_parse_ok"])
+    if dictionary:
+        entries = dict((entry.get("p"), entry) for entry in decoded.get("ps") or []
+                       if isinstance(entry, dict) and _as_int(entry.get("p")) is not None)
+        slot_ok, rows, diff = formation_code._verify_slots_by_build(
+            decoded, pets or [], dictionary, entries, warnings,
+            unverified_slots=verify.get("unverified_slots") or [])
+        verify["build_slots_ok"] = slot_ok
+        verify["slot_match"] = rows
+        verify["slot_diff"] = diff
+        ok = ok and slot_ok
+    result.update({"code": code, "decoded": decoded, "verify": verify, "ok": ok})
+    return result
+
+
+def attach_same_slot_carries(result, battle, own_team_id, dictionary=None, carry=None, pets=None):
+    """反编结果补「同格神使」→ 已补列表；就地更新 result 的 code/decoded/verify/ok。
+
+    判定依据只有一份：官方 CarryConfigXML（精确 raceId 优先，其次按本体）。
+    - type=4（神使）：写 ar=2、a={p: 本格, r: 附属本体}，保留单位；
+    - type=16（书灵）：**不创建战斗单位**，只记 warning，不改代码；
+    - 其他/查不到/携带表不可用/同格超过 2 只/代码该格没有主精灵：保守不动 + warning。
+    """
+    warnings = result.setdefault("warnings", [])
+    if not result.get("decoded") or not result.get("code"):
+        return []
+    if carry is None:
+        warnings.append("同格附属判定：官方携带表 CarryConfigXML 不可用，保守不补（只按原反编结果）")
+        return []
+    grouped = _same_slot_second_units(battle, own_team_id)
+    if not grouped:
+        return []
+    ps = dict((_as_int(entry.get("p")), entry) for entry in result["decoded"].get("ps") or []
+              if isinstance(entry, dict) and _as_int(entry.get("p")) is not None)
+    owned_bases = None
+    if isinstance(pets, list) and pets:
+        owned_bases = set()
+        for pet in pets:
+            if not isinstance(pet, dict):
+                continue
+            base = _base_race_of(dictionary, pet.get("race_id"))
+            if base is not None:
+                owned_bases.add(base)
+    applied = []
+    for slot in sorted(grouped):
+        fighters = grouped[slot]
+        entry = ps.get(slot)
+        if entry is None:
+            warnings.append("%d 号格战报有 %d 只同格单位，但反编代码这一格没有主精灵，无法补同格附属"
+                            % (slot, len(fighters)))
+            continue
+        if "a" in entry:
+            warnings.append("%d 号格反编代码已有契约/召唤关联，不再补同格附属（避免覆盖）" % slot)
+            continue
+        if len(fighters) > 2:
+            warnings.append("%d 号格战报有 %d 只同格候选，无法唯一确定附属，保守不补" % (slot, len(fighters)))
+            continue
+        owner_base = _as_int(entry.get("r"))
+        owner_skin = _as_int(entry.get("f")) or owner_base
+        owner = None
+        for fighter in fighters:
+            race = _as_int(fighter.get("race_id"))
+            if race in (owner_base, owner_skin) or _base_race_of(dictionary, race) == owner_base:
+                owner = fighter
+                break
+        if owner is None:
+            warnings.append("%d 号格代码主精灵本体 %r 与战报同格的两只都对不上，无法判定主/附"
+                            % (slot, owner_base))
+            continue
+        other = fighters[0] if fighters[0] is not owner else fighters[1]
+        kinds = [(owner.get("race_id"), other.get("race_id"))]
+        kinds.append((_base_race_of(dictionary, owner.get("race_id")),
+                      _base_race_of(dictionary, other.get("race_id"))))
+        kind = None
+        for owner_race, carried_race in kinds:
+            kind = _carry_kind_of(carry, owner_race, carried_race)
+            if kind is not None:
+                break
+        if kind is None:
+            warnings.append("%d 号格同格第二只 %s（%s）不在官方携带表里，无法确认为神使，保守不补"
+                            % (slot, other.get("name") or other.get("race_id"), other.get("race_id")))
+            continue
+        if kind == "书灵":
+            warnings.append("%d 号格同格第二只 %s 是书灵（CarryConfigXML type=16）：书灵不创建战斗单位，"
+                            "不补作战单位" % (slot, other.get("name") or other.get("race_id")))
+            continue
+        if kind != "神使":
+            warnings.append("%d 号格同格第二只 %s 的携带种类是 %s，不是神使，保守不补"
+                            % (slot, other.get("name") or other.get("race_id"), kind))
+            continue
+        carried_base = _base_race_of(dictionary, other.get("race_id"))
+        if owned_bases is not None and carried_base not in owned_bases:
+            warnings.append("%d 号格同格神使 %s（本体 %s）不在背包快照里，补进代码会让反向试装配无从核对，"
+                            "保守不补" % (slot, other.get("name") or other.get("race_id"), carried_base))
+            continue
+        link = {"p": slot, "r": carried_base}
+        skin = _as_int(other.get("race_id"))
+        if skin is not None and skin != carried_base:
+            link["f"] = skin
+        entry["a"] = link
+        entry["ar"] = formation_code.GAME_LINK_CARRY
+        applied.append({"slot": slot, "owner_race": owner_skin, "carried_race": skin,
+                        "carried_base_race": carried_base, "kind": kind,
+                        "source": "CarryConfigXML type=4（神使）"})
+        warnings.append("%d 号格按官方携带表补同格神使：%s（race %s，本体 %s）ar=2"
+                        % (slot, other.get("name") or "", skin, carried_base))
+    if applied:
+        _refresh_reconstruction_verify(result, pets, dictionary, warnings)
+    return applied
+
 def reconstruct_attacker_code(battle, own_team_id, roster_path=None, dictionary=None, summoners=None,
-                              log=None, cache_dir=None):
+                              log=None, cache_dir=None, carry=None):
     """战报 → 我方进攻阵型码（`formation_code.reconstruct_attacker_formation_code` 的薄包装）。
 
     `roster_path` 不存在或读不了时返回失败结构（缺背包就无法把实例号换成皮肤 raceId）。
     `dictionary` / `summoners` 没传时默认从本地 cache/ 离线加载（进程内单例）：有契约/召唤
     精灵的场次不再报「召唤表 SummonConfig 不可用」。
+
+    反编成功后按官方 CarryConfigXML 补「同格神使」（SIM-4，见 attach_same_slot_carries）：
+    旧口径会把同格第二只神使当成「同格多个主精灵」排除，我方因此少一只真实单位。
+    `carry` 没传时同样离线加载；携带表不可用则保守不补并写 warning。
     """
     log = log or (lambda *_args: None)
     roster = _read_json_or_none(roster_path) if roster_path else None
@@ -1728,6 +1943,16 @@ def reconstruct_attacker_code(battle, own_team_id, roster_path=None, dictionary=
             summoners = loaded_summoners
     result = formation_code.reconstruct_attacker_formation_code(
         battle, own_team_id, roster, dictionary=dictionary, summoners=summoners)
+    if result.get("code") is not None and result.get("ok"):
+        if carry is None:
+            carry = official_carry(cache_dir)
+        pets = roster.get("pets") if isinstance(roster, dict) else roster
+        result["same_slot_carries"] = attach_same_slot_carries(
+            result, battle, own_team_id, dictionary=dictionary, carry=carry,
+            pets=pets if isinstance(pets, list) else None)
+        for item in result["same_slot_carries"]:
+            log("    同格神使补全：%d 号格 %s ← %s（CarryConfigXML type=4）"
+                % (item["slot"], item["owner_race"], item["carried_race"]))
     for note in result.get("warnings") or []:
         log("    反编说明：%s" % note)
     return result
@@ -1757,7 +1982,9 @@ def _code_verify_of_reconstruction(result, summary, dictionary=None):
               "encode_round_trip": detail.get("encode_round_trip"),
               "build_slots_ok": detail.get("build_slots_ok"),
               "unverified_slots": list(detail.get("unverified_slots") or []),
-              "failure": result.get("failure")}
+              "failure": result.get("failure"),
+              # SIM-4：按官方携带表补进来的同格神使（写进 record.json 供人工核对）
+              "same_slot_carries": list(result.get("same_slot_carries") or [])}
     return verify
 
 
@@ -3565,12 +3792,14 @@ def reconstruct_attack_codes(out_dir=DEFAULT_OUT_DIR, keys=None, options=None, l
         detail = _code_verify_of_reconstruction(result, summary_obj, dictionary)
         slot_count = len(_formation_slot_races(decoded))
         unverified = detail.get("unverified_slots") or []
+        same_slot = list(result.get("same_slot_carries") or [])
         note = ("战报反编：主精灵 %d 格 + 契约/召唤占格与战报 own_team 逐格一致（英雄技 %r）；"
-                "战报不携带 %s，这些字段留缺省%s"
+                "战报不携带 %s，这些字段留缺省%s%s"
                 % (slot_count, result.get("hero_skill"),
                    "、".join(result.get("missing_fields") or []) or "（无缺项）",
                    ("；%d 个格子的背包实例缺失，反向试装配跳过（记为未核验）" % len(unverified))
-                   if unverified else ""))
+                   if unverified else "",
+                   ("；按官方携带表补同格神使 %d 只" % len(same_slot)) if same_slot else ""))
         record["attacker_formation_code"] = code
         record["attacker_formation_source"] = formation_code.RECONSTRUCT_SOURCE
         record["attacker_formation_self_check"] = check

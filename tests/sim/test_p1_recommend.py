@@ -17,6 +17,7 @@ import pytest
 
 from aoqi_client import formation_code as fc
 from aoqi_sim import arena
+from aoqi_sim import arena_config
 from aoqi_sim import lineup
 from aoqi_sim import recommend
 from aoqi_sim import recommend_candidates as cand_mod
@@ -48,19 +49,45 @@ def capture_data():
     return arena.load(CAPTURE)
 
 
+#: 测试用守阵的防御之力取样顺序：**从 `arena_config.DEFENSE_BUFF_IDS` 动态取**，不再写死 25/22。
+#: 2026-11-27 换季后本赛季是 22 战意强化 / 24 强敌限制 / 26 繁花成阵，旧夹具硬要求 25 与 22
+#: 导致 19 条用例长期 skip（「绿着没跑」）。现在按「22 → 24 → 26」优先，每个 id 取第一条满编守阵。
+PRIMARY_BUFF_ORDER = (22, 24, 26)
+
+
+def _buff_order():
+    """实际可建模的防御之力 id 顺序：先按 PRIMARY_BUFF_ORDER，再补 DEFENSE_BUFF_IDS 里的其他值。"""
+    known = [value for value in PRIMARY_BUFF_ORDER if value in arena_config.DEFENSE_BUFF_IDS]
+    extra = [value for value in arena_config.DEFENSE_BUFF_IDS if value not in known]
+    return known + sorted(extra)
+
+
 @pytest.fixture(scope="module")
 def opponents(capture_data):
-    """排位守阵里各取一条 buff=25 / buff=22 的对手（含防御之力）。"""
+    """排位守阵里**每种可建模防御之力各取一条**满编对手（id 从 DEFENSE_BUFF_IDS 动态取）。"""
     found = {}
     for task in capture_data["tasks"]:
         if task["kind"] != "paiwei":
             continue
         for defend in task["defends"]:
             buff = defend.get("buff_id")
-            if buff in (25, 22) and buff not in found and len(defend.get("pets") or ()) >= 6:
+            if buff in arena_config.DEFENSE_BUFF_IDS and buff not in found \
+                    and len(defend.get("pets") or ()) >= 6:
                 found[buff] = {"defend": defend, "opponent": arena.opponent_of(defend),
                                "task": task}
     return found
+
+
+@pytest.fixture(scope="module")
+def primary_buff(opponents):
+    """主用防御之力 id：优先 22（案例最多），其次 24 / 26，最后取任意已抓到的可建模值。"""
+    for value in _buff_order():
+        if value in opponents:
+            return value
+    if opponents:
+        return sorted(opponents)[0]
+    pytest.skip("capture/ 里没有可建模防御之力的排位守阵（%s）"
+                % "、".join(str(value) for value in arena_config.DEFENSE_BUFF_IDS))
 
 
 @pytest.fixture(scope="module")
@@ -76,11 +103,11 @@ def arena_opponent(capture_data):
 
 
 @pytest.fixture(scope="module")
-def sample(ctx, opponents):
-    """主用守阵（buff=25）+ 缓存 + 4 套真实候选（生成一次，多个用例共用）。"""
-    entry = opponents.get(25)
+def sample(ctx, opponents, primary_buff):
+    """主用守阵（动态取到的可建模防御之力）+ 缓存 + 4 套真实候选（生成一次，多个用例共用）。"""
+    entry = opponents.get(primary_buff)
     if entry is None:
-        pytest.skip("capture/ 里没有 buff=25 的排位守阵")
+        pytest.skip("capture/ 里没有 buff=%s 的排位守阵" % primary_buff)
     opponent = ev.normalize_opponent(entry["opponent"])
     cache = ev.DefenderCache(ctx, opponent, "排位赛")
     with ev.memoized_registry():
@@ -89,7 +116,7 @@ def sample(ctx, opponents):
     codes = [candidate["code"] for candidate in candidates]
     assert codes, "守阵迁移没有生成任何候选：%r" % (stats.get("skipped_reasons"),)
     return {"entry": entry, "opponent": opponent, "cache": cache, "codes": codes,
-            "candidates": candidates, "stats": stats}
+            "candidates": candidates, "stats": stats, "buff": primary_buff}
 
 
 def _worker_config(opponent, afix=None):
@@ -103,9 +130,13 @@ def _left_spec(affix):
 
 # ---------------------------------------------------------------- 1. 敌方缓存一致性
 
-@pytest.mark.parametrize("buff", [25, 22])
+@pytest.mark.parametrize("buff", list(_buff_order()))
 def test_cached_build_matches_pvp_input(ctx, opponents, buff):
-    """缓存评估器与完整 `pvp_input` + `Engine.run` 逐场一致（胜负/回合/存活/防御之力）。"""
+    """缓存评估器与完整 `pvp_input` + `Engine.run` 逐场一致（胜负/回合/存活/防御之力）。
+
+    参数从 `arena_config.DEFENSE_BUFF_IDS` 动态取（换季后自动跟着变），当前 capture 里没有的
+    那个 id 才 skip —— 这条门禁从此不会因为「写死的 25 号不存在」而整条不跑。
+    """
     entry = opponents.get(buff)
     if entry is None:
         pytest.skip("capture/ 里没有 buff=%d 的排位守阵" % buff)
@@ -154,17 +185,22 @@ def test_defender_cache_reuses_and_does_not_pollute(ctx, sample):
 
 
 def test_defense_buff_survives_raw_capture_and_message_form(ctx, sample):
-    """守阵能直接从 `capture/` 原始 JSON（`buff_id`）与抓包消息（顶层 `bi`）读入且不丢防御之力。"""
+    """守阵能直接从 `capture/` 原始 JSON（`buff_id`）与抓包消息（顶层 `bi`）读入且不丢防御之力。
+
+    2026-12-05：断言的 id 改成**取夹具实际选中的那个**（`sample["buff"]`，从
+    `arena_config.DEFENSE_BUFF_IDS` 动态选），不再写死 25。
+    """
+    buff = sample["buff"]
     defend = sample["entry"]["defend"]
-    assert defend.get("buff_id") == 25
+    assert defend.get("buff_id") == buff
     raw = ev.normalize_opponent(defend)
-    assert raw["defense_buff"] == 25
+    assert raw["defense_buff"] == buff
     assert raw["cf"] and raw["records"]
-    message = {"_cmd": "16_6_2", "bi": 25, "p": {"uid": 7, "n": "甲",
+    message = {"_cmd": "16_6_2", "bi": buff, "p": {"uid": 7, "n": "甲",
                                                  "cf": dict(defend["formation"]),
                                                  "cl": defend["pets"]}}
     normalized = ev.normalize_opponent(message)
-    assert normalized["defense_buff"] == 25
+    assert normalized["defense_buff"] == buff
     assert normalized["uid"] == 7
     # defensive_buff=None 表示「排位守阵但没记录」，键缺失表示「竞技场没有这个概念」
     assert ev.normalize_opponent({"uid": 1, "cf": {}, "records": [], "bi": None})["defense_buff"] is None
@@ -504,8 +540,8 @@ def test_recommend_report_codes_and_disclaimers(ctx, sample, tmp_path):
     payload = json.dumps(report, ensure_ascii=False)
     for line in recommend.DISCLAIMERS:
         assert line in payload
-    # 报告的守阵摘要带着场景与防御之力
-    assert report["opponent"]["defense_buff"] == 25
+    # 报告的守阵摘要带着场景与防御之力（id 取夹具实际选中的那个）
+    assert report["opponent"]["defense_buff"] == sample["buff"]
     assert report["opponent"]["scene"] == "排位赛"
     path = recommend.write_report(report, str(tmp_path / "report.json"))
     assert os.path.isfile(path)
@@ -520,10 +556,13 @@ def test_disclaimer_texts_are_frozen():
 
 # ---------------------------------------------------------------- 8. Phase 0 口径对齐
 
-def _empty_defender():
-    """ps 全是 -1、没有任何精灵记录的守阵（Phase 0 空阵营的最小复现）。"""
+def _empty_defender(buff=22):
+    """ps 全是 -1、没有任何精灵记录的守阵（Phase 0 空阵营的最小复现）。
+
+    默认 22：本赛季 `arena_config.DEFENSE_BUFF_IDS` 里必定存在的值，不依赖上赛季的 25。
+    """
     return {"uid": 1, "name": "空阵", "cf": {"ps": "#".join(["-1"] * 9)},
-            "records": {}, "defense_buff": 25}
+            "records": {}, "defense_buff": buff}
 
 
 def test_empty_defender_raises_lineup_error(ctx, sample):
@@ -587,6 +626,56 @@ def test_affix_override_flows_to_rows_and_verify(ctx, sample):
     assert cached["scene"]["formation_affix"]["0"] == 7
     assert cached["scene"]["formation_affix"]["1"] == 6
 
+
+def test_defense_buff_26_end_to_end(ctx, capture_data):
+    """防御之力 **26（繁花成阵）** 端到端透传：守阵 → 推荐 → 战斗输入 → 场景处理器。
+
+    2026-12-05：本赛季排位守阵以 26 为主流（今日 184 条守阵里 26×66），但旧夹具写死
+    `buff_id in (25, 22)` 让 19 条用例长期 skip，26 号从未被测过。这条用例从 `capture/`
+    里真实取一条 26 号守阵，逐层断言：
+
+    1. `normalize_opponent` 保留 26（不被 `_defense_buff_int` 吞掉）；
+    2. `DefenderCache` 把 `scene:繁花成阵` 挂到**守方**（阵营 1）；
+    3. 战斗输入的 `sources.defense_buff["1"]` 带 id=26 与处理器名；
+    4. 与完整 `pvp_input` 逐场一致（缓存评估器没有偷工减料）。
+    """
+    if 26 not in arena_config.DEFENSE_BUFF_IDS:
+        pytest.skip("当前赛季的 DEFENSE_BUFF_IDS 里没有 26（换季了）")
+    entry = None
+    for task in capture_data["tasks"]:
+        if task["kind"] != "paiwei":
+            continue
+        for defend in task["defends"]:
+            if defend.get("buff_id") == 26 and len(defend.get("pets") or ()) >= 6:
+                entry = {"defend": defend, "opponent": arena.opponent_of(defend),
+                         "task": task}
+                break
+        if entry is not None:
+            break
+    if entry is None:
+        pytest.skip("capture/ 里没有 buff=26 的满编排位守阵")
+    opponent = ev.normalize_opponent(entry["opponent"])
+    assert opponent["defense_buff"] == 26
+    cache = ev.DefenderCache(ctx, opponent, "排位赛")
+    assert defense_buff_handler(26) == "scene:繁花成阵"
+    with ev.memoized_registry():
+        candidates, stats = cand_mod.generate_candidates(
+            ctx["src"], ctx["roster"], capture_dir=CAPTURE, opponent=opponent, max_candidates=2)
+    assert candidates, stats.get("skipped_reasons")
+    code = candidates[0]["code"]
+    cached, _warnings = ev.build_input(cache, code)
+    assert "scene:繁花成阵" in cached["scene"]["handlers"]["1"]
+    record = cached["sources"]["defense_buff"]["1"]
+    assert record["id"] == 26 and record["handler"] == "scene:繁花成阵"
+    full, _warnings2, _formation = lineup.pvp_input(
+        ctx["src"], code, ctx["roster"], cache.opponent, "排位赛", ctx["presets"],
+        ctx["plugins"], None, ctx["handler_races"],
+        left_spec={"affix": cache.affix, "scene_plugins_off": [], "scene_plugins_add": []})
+    assert cached["scene"]["handlers"]["1"] == full["scene"]["handlers"]["1"]
+    expect = ev.run_seeds(full, [0], ctx["plugins"])
+    actual = ev.run_seeds(cached, [0], ctx["plugins"])
+    assert [(row["winner"], row["rounds"], row["error"]) for row in expect] == \
+           [(row["winner"], row["rounds"], row["error"]) for row in actual]
 
 def test_defense_buff_zero_is_normalized_to_none(ctx, sample):
     """bi / defense_buff / buff_id 里的 0（含 "0"、0.0）归一为 None，不误报「不是本赛季的防御之力」。"""

@@ -101,17 +101,25 @@ ANTI_CRIT_HP_THRESHOLD = 2.0
 ANTI_CRIT_HP_RATE = 0.25
 
 
-def initial_state(panel, stage_hp_rate=0.0, legend_rate=0.0, hero_hp=0, hero_stats=None, book_rate=0.0):
+def initial_state(panel, stage_hp_rate=0.0, legend_rate=0.0, hero_hp=0, hero_stats=None, book_rate=0.0,
+                  post_rate_hp=0):
     """面板 → 开战时的生命上限、生命、气势与四项超属性。hero_stats 缺省时与 hero_hp 相同。
 
     顺序：书灵（乘在面板上；再无世间·薄伽丘 floor(floor(4053101×1.5)×3)+50000=18288953，先乘关卡会多 1）
-    → 关卡 → 天命技 → 英雄技定值 → 面板防暴率≥200% 时 ×1.25（加在英雄技之后，向下取整）。
+    → 关卡 → 天命技 → 英雄技定值 → 面板防暴率≥200% 时 ×1.25（加在英雄技之后，向下取整）
+    → 最后再加上**不参与** ×1.25 的定值生命 post_rate_hp（超级英雄/龙尊 5 万）。
+
+    post_rate_hp 是 2026-12-05 战报钉死的口径（bi_44822489160 五只单位逐只精确到个位）：防暴率 25%
+    只作用在「面板 × 天命 + 英雄技定值」上，超级英雄（7580）的 5 万定值在 ×1.25 **之后**再加。
+    旧公式把 super_hp 与 hero_hp 合并后一起乘，防暴率 ≥200% 的单位每只恰好多 12,500
+    （= 50,000 × 0.25）。默认 0 时与旧行为逐位相同。
     """
     hero_stats = hero_hp if hero_stats is None else hero_stats
     base = math.floor(panel["生命"] * (1 + book_rate)) if book_rate else panel["生命"]
     max_hp = math.floor(math.floor(base * (1 + stage_hp_rate)) * (1 + legend_rate)) + hero_hp
     if (panel.get("防暴率") or 0) >= ANTI_CRIT_HP_THRESHOLD - 1e-9:
         max_hp = math.floor(max_hp * (1 + ANTI_CRIT_HP_RATE))
+    max_hp += int(post_rate_hp or 0)
     return {"max_hp": max_hp, "hp": max_hp,
             "vigour": BASE_VIGOUR + int(panel.get("起始气势", 0)),
             "stats": {k: panel[k] + hero_stats for k in ("超物攻", "超魔攻", "超物防", "超魔防")}}

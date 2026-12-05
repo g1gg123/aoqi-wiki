@@ -81,8 +81,13 @@ SEARCH_PRESETS = {
                            "speed_boost": 6, "hero_guard": 6}},
 }
 
-#: affix 搜索的**精英探索上限**（跨精英合计）：只有排序最靠前的这 1/2 套精英会派生 affix 变体。
-AFFIX_ELITES = {"fast": 1, "standard": 2, "deep": 4}
+#: REC-3-4（2026-12-05）：`affix_switch` 在 fast 档也要覆盖**前 2 名精英**，
+#: 每个精英试「关键档位」（按 `affix_order` 排序后的前 N 档），并在报告里给出
+#: `affix_sensitivity`（同阵容不同档位的胜率极差），证明这一维度真的被评估过。
+AFFIX_ELITES = {"fast": 2, "standard": 2, "deep": 4}
+
+#: 每个精英试几档（fast 档只有 1 个运营商配额，所以这里只是「关键档位」上限）。
+AFFIX_LEVELS_PER_ELITE = {"fast": 2, "standard": 2, "deep": 2}
 
 #: 合法阵型加成档位（官方 `FormationAffixAttributeConfig` 的 0–9；只读静态表，绝不编造编号）。
 AFFIX_RANGE = tuple(range(10))
@@ -1269,10 +1274,10 @@ class SearchContext(object):
     def affix_switch_plans(self, plan, limit, current=None, lock=None, order=None):
         """同一套阵容只换阵型加成 → 若干 (plan, note, affix) 方案（保留站位/关联/技能一字不动）。
 
-        - **显式锁定尊重**：\`lock\` 不为 None（用户 --affix K / 调用方写死档位）时一律返回 []，
+        - **显式锁定尊重**：`lock` 不为 None（用户 --affix K / 调用方写死档位）时一律返回 []，
           绝不擅自改用户指定的档位；
-        - \`current\` 是父候选当前的档位（缺省按 0）；
-        - \`order\` 是候选档位顺序（缺省 AFFIX_RANGE 去掉当前档），已按「对守阵属性的克制收益」排好序，
+        - `current` 是父候选当前的档位（缺省按 0）；
+        - `order` 是候选档位顺序（缺省 AFFIX_RANGE 去掉当前档），已按「对守阵属性的克制收益」排好序，
           由调用方（propose）从 SearchContext 的守阵特征算出来，保证确定性；
         - 只产出**合法档位**（0–9，官方 FormationAffixAttributeConfig 口径），绝不编造编号。
         """
@@ -1289,10 +1294,10 @@ class SearchContext(object):
     def affix_order(self, plan=None):
         """候选档位的**确定性优先顺序**：先按「对守阵属性更占优」，再按官方档位升序。
 
-        口径与 \`_attribute_order\` 同源（读 \`restraint.coeffs\` 的属性克制系数 × 官方
-        \`formation_affixes\` 的加成描述）：攻击向档位（超物攻/超魔攻/暴击/破击）在己方属性
+        口径与 `_attribute_order` 同源（读 `restraint.coeffs` 的属性克制系数 × 官方
+        `formation_affixes` 的加成描述）：攻击向档位（超物攻/超魔攻/暴击/破击）在己方属性
         克制守阵属性时优先，防御向档位（超防/防暴/格挡/闪避/命中/抵抗）在守阵属性克制己方时优先；
-        没有任何克制信息时退化成纯档位升序（\`AFFIX_RANGE\`），不引入随机性。
+        没有任何克制信息时退化成纯档位升序（`AFFIX_RANGE`），不引入随机性。
         """
         coeffs = ((self.src.get("restraint") or {}).get("coeffs") or {})
         enemy_elements = [element_key(item) for item in (self.enemy.get("elements") or {})]
@@ -1339,7 +1344,7 @@ class SearchContext(object):
     def _affix_switch_round(self, plans, quota, sink):
         """affix_switch 的每轮执行：只给排序最靠前的少数精英派生档位变体（防挤爆粗筛）。
 
-        返回 (produced, parents)；\`self.affix_variants\` 记下每一条「1→2 档」变体，
+        返回 (produced, parents)；`self.affix_variants` 记下每一条「1→2 档」变体，
         供报告统计「最终推荐里出现了几条由 affix 搜索产出的变体」。
         """
         if quota <= 0 or not plans:
@@ -1373,7 +1378,7 @@ class SearchContext(object):
         return produced, parents
 
     def preset_name(self):
-        """当前搜索档位名（预算里的 \`preset\`；缺省按 standard 口径）。"""
+        """当前搜索档位名（预算里的 `preset`；缺省按 standard 口径）。"""
         return str(getattr(self, "search_preset_name", None) or "standard")
 
     def _round_robin(self, streams, quota, operator, sink=None):
@@ -1500,6 +1505,54 @@ class SearchContext(object):
                                  "variants": len(self.affix_variants)},
                 "affix_variants": [dict(item) for item in self.affix_variants]}
 
+
+def affix_sensitivity(rows, variants=None, min_levels=2):
+    """同阵容不同阵型加成的**胜率极差**（REC-3-4，报告用；只读已评估结果）。
+
+    `rows` 是评估后的行（含 `stats.win_rate` 与 `candidate.affix`）；`variants` 是
+    `SearchContext.affix_variants`（每条带 `parent_code`/`affix`）。按**父代代码**分组：
+    同一父代下至少有 `min_levels` 个不同档位被评估过时，极差 = max(win_rate) − min(win_rate)。
+
+    返回 `{"levels": 组数, "max_gap": 极差, "groups": [...], "note": 中文说明}`；
+    没有足够样本时 `max_gap` 为 None（报告如实写「未测出」）。
+    """
+    by_parent = {}
+    meta = {}
+    for item in variants or ():
+        code = item.get("code")
+        if code:
+            meta[code] = (item.get("parent_code"), item.get("affix"))
+    for row in rows or ():
+        stats = row.get("stats") or {}
+        if not stats.get("valid"):
+            continue
+        code = row.get("code")
+        affix = row.get("affix")
+        parent = (row.get("parent_code") or (meta.get(code) or (None, None))[0]
+                  or row.get("signature") or code)
+        if affix is None:
+            continue
+        bucket = by_parent.setdefault(str(parent), {})
+        bucket[int(affix)] = float(stats.get("win_rate") or 0.0)
+    groups = []
+    for parent in sorted(by_parent):
+        levels = by_parent[parent]
+        if len(levels) < int(min_levels or 2):
+            continue
+        rates = sorted(levels.values())
+        groups.append({"parent": parent, "levels": sorted(levels),
+                       "rates": [levels[key] for key in sorted(levels)],
+                       "gap": rates[-1] - rates[0]})
+    gaps = [item["gap"] for item in groups]
+    out = {"levels": len(groups), "max_gap": (max(gaps) if gaps else None),
+           "groups": groups}
+    if gaps:
+        out["note"] = ("同一阵容换阵型加成后胜率极差 %.1f%%（%d 组样本）"
+                       % (100.0 * max(gaps), len(gaps)))
+    else:
+        out["note"] = "本次没有评到「同一阵容 ≥%d 个不同档位」，档位敏感度未测出" \
+                       % int(min_levels or 2)
+    return out
 
 def set_search_preset(context, preset):
     """把预算档位名记到搜索上下文（affix_switch 的精英上限按档位取）。"""

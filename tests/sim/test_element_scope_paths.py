@@ -94,8 +94,13 @@ def test_g1_fire_all_scope_mounts_both_teams_on_formation_code():
     assert "元素活化" not in engine.units["1:10"].zone_mods()
 
 
-def test_g1_extreme_all_scope_grants_zhìyuán_on_both_teams_and_expires():
-    """507396「全阵神无极」：双方 27 都获得[元素活化]与[至元御寰]（3 大回合）。"""
+def test_g1_extreme_all_scope_grants_elemental_activation_on_both_teams_and_zhiyuan_own_side():
+    """507396「全阵神无极」：双方 27 都获得[元素活化]，但[至元御寰]只给本方（SIM-3.1）。
+
+    2026-12-05 双证：跨队挂[至元御寰]会让敌阵单位每次大回合首次出手都给我方元素极 +1 层，
+    第 6 层提前一个己阵完整回合（6180/5013 的「锁错人 / 多发」根因）；[元素活化] 10%/10% 的
+    跨队口径维持 2026-11-24 裁定不变。
+    """
     src = _src([7396, 9001], {507396: _transform(507396, 0, "27")})
     units = [_unit(0, 1, 0, "27", race=7396), _unit(0, 2, 1, "27", race=9001),
              _unit(1, 9, 0, "27", race=9101), _unit(1, 10, 1, "25", race=9102)]
@@ -105,9 +110,10 @@ def test_g1_extreme_all_scope_grants_zhìyuán_on_both_teams_and_expires():
     engine = _begin(units)
     for uid in ("0:2", "1:9"):
         assert engine.statuses.has(uid, "元素活化")
-        status = engine.statuses.get(uid, "至元御寰")
-        assert status is not None and status.duration["left"] == 3
-        assert status.duration["unit"] == "大回合"
+    status = engine.statuses.get("0:2", "至元御寰")
+    assert status is not None and status.duration["left"] == 3
+    assert status.duration["unit"] == "大回合"
+    assert not engine.statuses.has("1:9", "至元御寰")
     assert not engine.statuses.has("1:10", "至元御寰")
 
     engine.begin_round(1)
@@ -115,7 +121,6 @@ def test_g1_extreme_all_scope_grants_zhìyuán_on_both_teams_and_expires():
         engine.end_round()
         engine.begin_round(engine.round + 1)
     assert not engine.statuses.has("0:2", "至元御寰")
-    assert not engine.statuses.has("1:9", "至元御寰")
 
 
 def test_g1_both_teams_same_all_skill_do_not_double_mount():

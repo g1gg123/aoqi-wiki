@@ -31,7 +31,7 @@
        {"effect": "加状态", "name": "无极六层·发锁", "tags": ["灵初", "正面"], "max_stacks": 1,
         "params": {"clear_on_round": true}}
      ]},
-    {"when": "获得状态后", "if": {"event.status": "无极六层·发锁"},
+    {"when": "获得状态后", "if": {"event.status": "无极六层·发锁", "target.is_owner": true},
      "target": "敌阵下1位出手", "do": [
        {"effect": "加状态", "name": "灵力枷锁", "tags": ["灵初", "负面"], "max_stacks": 1,
         "duration": {"unit": "出手", "left": 1}, "cost": {"kind": "抵抗之力", "value": 264}}

@@ -74,6 +74,22 @@ MAX_ROUND_CAP_WINS = 16.0      # 僵局惩罚封顶 16 场胜率（20 场及以�
 UNSUPPORTED_WINS_PER_AVG = 0.4  # 场均每 1 条不支持机制 = 0.4 场胜率（严格小于 1 场胜负）
 UNSUPPORTED_CAP_WINS = 4.0     # 不支持机制惩罚封顶 4 场胜率（场均 10 条以上不再加倍）
 
+#: REC-3-2（2026-12-05）：速度/先手临界风险。
+#:
+#: 为什么要有这一项：今天 7 场实战里我方与敌方全队速度只差 +11～+165，`bi_44822651087` 掉一只
+#: 单位就从 +46 变成 −1421、先手当场翻转；而旧的 `rank_score` 只有 Wilson 下界减四项稳定性
+#: 惩罚，`first_side_rate` 只是第 5 级 tie-break——**胜率接近时先手余量不足的阵容不会掉分**。
+#:
+#: 量纲：与其它非致命项一样「以一场胜率为尺子」，但它是**战术微调**而非缺陷，所以上限压得
+#: 很小：`SPEED_BORDERLINE_MAX / one_win_step(30)` ≈ 0.27 场胜负（6 颗种子下约 0.15 场）。
+#: 线性衰减：margin = 0 时满额、margin ≥ SPEED_SAFE_MARGIN 时归零，负 margin（已经后手）
+#: 不再额外扣（那种情况 Wilson 会自己反映出来，重复惩罚会压死候选）。
+SPEED_SAFE_MARGIN = 80.0        # 全队速度差 ≥ 80 视为先手安全（与报告口径一致）
+SPEED_BORDERLINE_MAX = 0.04     # borderline 区间（0 ≤ margin < 80）的惩罚上限
+SPEED_RISK_SAFE = "safe"
+SPEED_RISK_BORDERLINE = "borderline"
+SPEED_RISK_BEHIND = "behind"
+
 #: 报错与刷分是「硬护栏」，保持旧口径（与样本量无关的绝对满额），不改动：
 #: 报错每 1% 场次 = 0.04、刷分每 1% 场次 = 0.015，且都只在真的出现时才非零。
 ERROR_PENALTY = 4.0            # 单场报错比例（errors / total）：强惩罚
@@ -136,13 +152,19 @@ def _mean(values):
 
 # ---------------------------------------------------------------- 统计与排序
 
-def aggregate_runs(runs):
+def aggregate_runs(runs, speed_margin=None):
     """逐场轻量结果 → 一份统计（胜率、Wilson、回合、存活、不支持、异常）。
 
     `win_rate` 的分母是**全部场次** `total`（含报错场次），与 `wilson_interval(wins, total)`
     同口径；报错场次另由 `errors` 与稳定性惩罚体现，不会被当成胜利。
+
+    REC-3-2（2026-12-05）：`speed_margin` 是**候选级**的全队速度差（我方 − 敌方，开战口径，
+    默认取 `lineup.team_speed_detail` 的 total）。逐场结果里也带同名键（`run_seeds` 写入，
+    正常情况下每场都一样）；逐场值优先，全部缺失时退回这里传进来的候选级数值。
+    传 None 且逐场也没有时，`speed_margin` 恒 None、速度惩罚恒 0——**默认零行为变化**。
     """
     runs = list(runs or ())
+    post_speed_margin = speed_margin
     total = len(runs)
     ok = [row for row in runs if not row.get("error")]
     errors = total - len(ok)
@@ -190,6 +212,19 @@ def aggregate_runs(runs):
     own_first = [flag for flag in first_flags
                  if flag is True or (isinstance(flag, int) and not isinstance(flag, bool)
                                      and flag == 0)]
+    # REC-3-2（2026-12-05）：全队速度差（我方 − 敌方，开战口径）与先手风险标签。
+    # 全部来自 run_seeds 写进逐场结果的 speed_margin；拿不到（老结果/缺面板）时恒 None，
+    # 此时 stability_penalty 的速度项为 0（不凭空扣分）。
+    margin_values = [row.get("speed_margin") for row in ok
+                     if isinstance(row.get("speed_margin"), (int, float))
+                     and not isinstance(row.get("speed_margin"), bool)]
+    if margin_values:
+        stats["speed_margin"] = float(sum(margin_values)) / float(len(margin_values))
+        stats["speed_margin_matched"] = len(margin_values)
+    else:
+        stats["speed_margin"] = post_speed_margin
+        stats["speed_margin_matched"] = 0
+    stats["speed_risk"] = speed_risk_of(stats.get("speed_margin"))
     stats["worst_alive"] = min(alive_values) if alive_values else None
     stats["worst_rounds"] = max(round_values) if round_values else None
     stats["first_side_rate"] = (float(len(own_first)) / len(first_flags)) if first_flags else None
@@ -236,6 +271,40 @@ def _as_count(value, fallback=0.0):
     return max(0.0, float(value))
 
 
+def speed_risk_of(margin):
+    """全队速度差 → `"behind"` / `"borderline"` / `"safe"`（`None` 表示拿不到速度）。
+
+    口径（REC-3-2）：`margin < 0` 后手；`0 ≤ margin < SPEED_SAFE_MARGIN` 临界；其余安全。
+    margin 不是有限数值时返回 None——**绝不拿 0 冒充**（缺面板速度时不能凭空扣分）。
+    """
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)):
+        return None
+    try:
+        value = float(margin)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    if value < 0:
+        return SPEED_RISK_BEHIND
+    if value < SPEED_SAFE_MARGIN:
+        return SPEED_RISK_BORDERLINE
+    return SPEED_RISK_SAFE
+
+
+def speed_borderline_penalty(margin):
+    """临界先手的风险折减（0 ~ SPEED_BORDERLINE_MAX，margin = 0 满额、线性衰减到 80 归零）。
+
+    只在 `borderline` 区间非零：已经后手（behind）时返回 0（不重复惩罚），安全时也是 0。
+    返回值是**绝对分**（0 ~ 0.04），直接计入 `stability_penalty["speed_borderline"]` 与 `total`；
+    报告里另除以 `one_win_step(total)` 给出对应的等价场胜率。
+    """
+    if speed_risk_of(margin) != SPEED_RISK_BORDERLINE:
+        return 0.0
+    value = float(margin)
+    return SPEED_BORDERLINE_MAX * (1.0 - value / SPEED_SAFE_MARGIN)
+
+
 def stability_penalty(stats):
     """四项稳定性惩罚（分项透明）：报错比例、场均不支持机制、打满回合比例、机制叠加刷分比例。
 
@@ -270,9 +339,16 @@ def stability_penalty(stats):
     max_round_hits = max(0.0, float(max_round_hits))
     runaway = min(1.0, _as_count(stats.get("runaway_rate")))
     step = one_win_step(total)
+    # REC-3-2：速度临界风险（`speed_risk == "borderline"` 时非零，其余恒 0）。
+    # 这是**新增的显式分项**：`stability_penalty["speed_borderline"]` 直接进 total，
+    # `rank_score == wilson_lower − stability_penalty.total` 的等式因此天然保持成立。
+    speed_margin = stats.get("speed_margin")
+    speed_borderline = speed_borderline_penalty(speed_margin)
     wins_equivalent = {
         "unsupported": min(UNSUPPORTED_CAP_WINS, UNSUPPORTED_WINS_PER_AVG * unsupported_avg),
         "max_round": min(MAX_ROUND_CAP_WINS, MAX_ROUND_WINS_PER_RUN * max_round_hits),
+        # 只用于报告换算：这一项对应的「等价场胜率」（penalty / step），不参与计算
+        "speed_borderline": (speed_borderline / step) if step else 0.0,
     }
     parts = {
         "error_rate": error_rate,
@@ -288,9 +364,18 @@ def stability_penalty(stats):
         # 非致命项按「场胜率等价量 × 单场量纲」折算
         "unsupported": wins_equivalent["unsupported"] * step,
         "max_round": wins_equivalent["max_round"] * step,
+        # REC-3-2：速度临界风险的显式分项（borderline 之外恒 0.0）。
+        # 量纲说明：这一项是**绝对**分（0 ~ SPEED_BORDERLINE_MAX = 0.04），不随样本量缩放——
+        # 它表达的是「先手余量不足」这一战术事实，与种子数无关；0.04 的绝对值在 8 颗种子时
+        # 约合 0.47 场胜负、30 颗时约合 1.4 场，属于「胜率接近时才会改变排序」的轻度调整。
+        "speed_borderline": speed_borderline,
+        "speed_risk": speed_risk_of(speed_margin),
+        "speed_margin": (float(speed_margin)
+                         if isinstance(speed_margin, (int, float))
+                         and not isinstance(speed_margin, bool) else None),
     }
     parts["total"] = (parts["error"] + parts["unsupported"] + parts["max_round"]
-                      + parts["runaway"])
+                      + parts["runaway"] + parts["speed_borderline"])
     return parts
 
 
@@ -368,6 +453,239 @@ def sort_rows(rows, coarse_stage=False):
         row["rank"] = index
     return rows
 
+
+# ---------------------------------------------------------------- 真实战报先验（REC-3-1）
+
+#: 真实战报先验的权重量纲（与 rank_score 同量纲：0.01 ≈ 1 个百分点胜率等价）。
+#:
+#: 依据：今日 squeeas 守阵上，模拟 100% 的 `bi_44823676439`（实战输）与模拟 100% 的
+#: `bi_44823716180`（实战赢）**模拟分完全相同**——纯模拟排序里两者不可区分。把「同一守阵下
+#: 这套阵的真实战绩」当先验，正是这种情形下唯一能提供方向的信息。幅度刻意压得很小：
+#: 一条真实战报的信息量远小于 30 颗模拟种子，绝不能翻转「模拟差距明显」的排序。
+PRIOR_GAIN = 0.05          # 同守阵有实战胜绩且无败绩：温和正向加权
+PRIOR_LOSS = -0.12         # 同守阵 0 胜且有败绩：明确风险折减（实战已否证，最该压）
+PRIOR_MIX_SCALE = 0.14     # 胜负兼有：按 Beta(1,1) 后验均值相对 0.5 的偏离收缩
+PRIOR_LINEUP_SCALE = 0.6   # 「阵容级匹配」（主精灵组合相同、阵型不同）打折，弱于精确匹配
+PRIOR_MAX = 0.15           # 先验绝对值上限（任何情况下都不超过 0.15）
+
+
+def _prior_of_counts(wins, losses):
+    """(真实胜, 真实负) → 温和有界的先验增量（无记录恒 0.0）。
+
+    三段式（REC-3-1 任务书口径）：
+    - `wins > 0 且 losses == 0`：`+PRIOR_GAIN`（0.05）；
+    - `wins == 0 且 losses > 0`：`PRIOR_LOSS`（−0.12）；
+    - 胜负兼有：`PRIOR_MIX_SCALE × (Beta 后验均值 − 0.5)`，小幅调整（1 胜 1 负正好 0）。
+    结果一律夹到 `[-PRIOR_MAX, +PRIOR_MAX]`。
+    """
+    wins = max(0, int(wins or 0))
+    losses = max(0, int(losses or 0))
+    if wins <= 0 and losses <= 0:
+        return 0.0
+    if wins > 0 and losses == 0:
+        delta = PRIOR_GAIN
+    elif wins == 0 and losses > 0:
+        delta = PRIOR_LOSS
+    else:
+        mean = float(wins + 1) / float(wins + losses + 2)
+        delta = PRIOR_MIX_SCALE * (mean - 0.5)
+    return max(-PRIOR_MAX, min(PRIOR_MAX, delta))
+
+
+def _feedback_bucket(store, key):
+    bucket = store.get(key)
+    if bucket is None:
+        bucket = {"wins": 0, "losses": 0}
+        store[key] = bucket
+    return bucket
+
+
+def load_real_feedback(benchmarks_dir=None, base_of=None, warnings=None):
+    """`data/pvp_benchmarks` → 真实胜负先验表（只读聚合，绝不写回任何文件）。
+
+    索引口径（键 = `(守阵 uid, 匹配键)`）：
+
+    - `exact`：`(defender_uid, attacker_signature)` —— 同一守阵上**同一套阵**的真实战绩；
+    - `lineup`：`(defender_uid, main_base_set)` —— 同一守阵上**同一组主精灵**（阵型不同）的战绩。
+
+    `attacker_signature` 用 `recommend_candidates.signature_of`（与候选同一套规范化签名：
+    阵型加成 + 站位 + 关联 + 英雄技/通灵技 + 元能技），`main_base_set` 是主精灵本体去重排序后
+    拼成的 `,` 串。攻阵码一律先 `decode` + `normalize_races`（皮肤归本体）再算，与候选同口径。
+
+    返回 `{"exact": {...}, "lineup": {...}, "meta": {...}}`；目录不存在 / 没有 index.json 时
+    返回 None（**不抛错**：真实战报是可选增强来源，没有它时推荐器按纯模拟口径工作）。
+    """
+    root = os.path.abspath(benchmarks_dir or "")
+    if (not root or not os.path.isdir(root)
+            or not os.path.isfile(os.path.join(root, "index.json"))):
+        return None
+    from aoqi_client import formation_code as _fc
+    from . import recommend_candidates as _cand
+
+    try:
+        with open(os.path.join(root, "index.json"), encoding="utf-8-sig") as stream:
+            index = json.load(stream)
+    except (OSError, ValueError) as exc:
+        if warnings is not None:
+            warnings.append("真实战报先验：index.json 读取失败，已跳过（%s）" % exc)
+        return None
+    entries = index.get("entries") if isinstance(index, dict) else None
+    if not isinstance(entries, dict):
+        return None
+    exact, lineup = {}, {}
+    counts = {"records": 0, "usable": 0, "skipped": 0}
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        counts["records"] += 1
+        record_key = entry.get("record_key") or key
+        folder = os.path.join(root, "battles", str(record_key))
+        record = {}
+        record_path = os.path.join(folder, "record.json")
+        if os.path.isfile(record_path):
+            try:
+                with open(record_path, encoding="utf-8-sig") as stream:
+                    record = json.load(stream) or {}
+            except (OSError, ValueError):
+                record = {}
+        # ---- 胜负（己方视角）：actual_winner/winner 与 own_team_id 都必须有 ----
+        winner = record.get("actual_winner", record.get("winner"))
+        if winner is None:
+            winner = entry.get("actual_winner", entry.get("winner"))
+        own = record.get("own_team_id", entry.get("own_team_id"))
+        if isinstance(winner, bool) or isinstance(own, bool):
+            counts["skipped"] += 1
+            continue
+        if not isinstance(winner, int) or not isinstance(own, int):
+            counts["skipped"] += 1
+            continue
+        won = (winner == own)
+        # ---- 守阵 uid：defender.json 里最可靠；record.opponent.uid 常为 None ----
+        uid = _defender_uid_of(folder, record, entry)
+        if uid is None:
+            counts["skipped"] += 1
+            continue
+        code = record.get("attacker_formation_code") or entry.get("attacker_formation_code")
+        if not isinstance(code, str) or not code.strip():
+            counts["skipped"] += 1
+            continue
+        parsed = _parse_feedback_code(_fc, _cand, code.strip(), base_of)
+        if parsed is None:
+            counts["skipped"] += 1
+            continue
+        signature, bases = parsed
+        counts["usable"] += 1
+        for store, sub_key in ((exact, signature), (lineup, bases)):
+            if sub_key is None:
+                continue
+            bucket = _feedback_bucket(store, (uid, sub_key))
+            bucket["wins" if won else "losses"] += 1
+    total = sum(len(store) for store in (exact, lineup))
+    if total == 0:
+        if warnings is not None:
+            warnings.append("真实战报先验：目录里没有可用的攻阵码/守阵 uid（共 %d 条记录，"
+                            "跳过 %d 条），本次按纯模拟口径排序"
+                            % (counts["records"], counts["skipped"]))
+        return None
+    return {"exact": exact, "lineup": lineup,
+            "meta": dict(counts, dir=root, keys=total)}
+
+
+def _defender_uid_of(folder, record, entry):
+    """战报 → 守阵 uid：优先 `battles/<key>/defender.json`，其次 record/索引里的对手字段。"""
+    path = os.path.join(folder, "defender.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8-sig") as stream:
+                data = json.load(stream) or {}
+        except (OSError, ValueError):
+            data = {}
+        uid = _as_int(data.get("uid"))
+        if uid is not None:
+            return uid
+    for source in (record.get("opponent"), entry.get("opponent"),
+                   record.get("defender_summary"), entry.get("defender_summary")):
+        if isinstance(source, dict):
+            uid = _as_int(source.get("uid"))
+            if uid is not None:
+                return uid
+    return None
+
+
+def _parse_feedback_code(module, cand, code, base_of):
+    """战报攻阵码 → `(signature, main_base_set)`；解不开时返回 None（跳过该条，不猜）。
+
+    签名口径与候选完全一致：`normalize_races`（皮肤归本体）→ `signature_of`。
+    `main_base_set` 只取 `ps` 里的主精灵本体（排序去重后拼成 `,` 串），不含契约/召唤与神使。
+    """
+    try:
+        decoded = module.decode(code)
+    except Exception:                                  # noqa: BLE001 - 解不开就跳过这条战报
+        return None
+    try:
+        if callable(base_of):
+            decoded = cand.normalize_races(decoded, base_of)
+        signature = cand.signature_of(decoded)
+        bases = []
+        for entry in decoded.get("ps") or ():
+            if not isinstance(entry, dict):
+                continue
+            race = _as_int(entry.get("r"))
+            if race is None:
+                continue
+            base = base_of(race) if callable(base_of) else race
+            base = _as_int(base)
+            if base is not None and base not in bases:
+                bases.append(base)
+        bases.sort()
+        return signature, ",".join(str(value) for value in bases)
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def feedback_for(code, defender_uid, table, base_of=None, cache=None):
+    """候选阵型码 → 真实战报反馈 `{match, real_wins, real_losses, prior_delta}`。
+
+    `table` 是 `load_real_feedback` 的返回值；表为 None / 守阵 uid 未知 / 没有匹配时返回
+    `{"match": "none", "real_wins": 0, "real_losses": 0, "prior_delta": 0.0}`
+    ——**未传 benchmarks_dir 时 prior_delta 恒为 0.0** 是硬契约（核对见
+    `tests/sim/test_recommend_opt_20261205.py` 的 REC-3-1 组）。
+    `cache`（可选 dict）按 `(code, uid)` 缓存解析结果，重复查询不重复 decode。
+    """
+    empty = {"match": "none", "real_wins": 0, "real_losses": 0, "prior_delta": 0.0}
+    if not isinstance(table, dict) or defender_uid is None:
+        return empty
+    key = (code, _as_int(defender_uid))
+    if isinstance(cache, dict) and key in cache:
+        return dict(cache[key])
+    from aoqi_client import formation_code as _fc
+    from . import recommend_candidates as _cand
+
+    parsed = _parse_feedback_code(_fc, _cand, code, base_of)
+    if parsed is None:
+        if isinstance(cache, dict):
+            cache[key] = dict(empty)
+        return empty
+    signature, bases = parsed
+    uid = _as_int(defender_uid)
+    for match, store, sub_key, scale in (
+            ("exact", table.get("exact") or {}, signature, 1.0),
+            ("lineup", table.get("lineup") or {}, bases, PRIOR_LINEUP_SCALE)):
+        bucket = store.get((uid, sub_key))
+        if not isinstance(bucket, dict):
+            continue
+        wins = max(0, int(bucket.get("wins") or 0))
+        losses = max(0, int(bucket.get("losses") or 0))
+        if wins == 0 and losses == 0:
+            continue
+        out = {"match": match, "real_wins": wins, "real_losses": losses,
+               "prior_delta": round(_prior_of_counts(wins, losses) * scale, 6)}
+        if isinstance(cache, dict):
+            cache[key] = dict(out)
+        return out
+    if isinstance(cache, dict):
+        cache[key] = dict(empty)
+    return empty
 
 # ---------------------------------------------------------------- 资源与守阵
 
@@ -863,22 +1181,44 @@ def scan_runaway(log, team=0):
 
 # ---------------------------------------------------------------- 纯内存跑批
 
+def input_speed_margin(inp):
+    """战斗输入 → 开战全队速度差（我方 − 敌方）；拿不到时返回 None。
+
+    口径**复用 `lineup.team_speed_detail`**（与引擎 `begin_round` 判先手同一谓词：只计主体，
+    契约/召唤、神使、异灵与克隆都不计）；任一方的 `unknown` 非空（缺面板速度）时返回 None，
+    绝不拿 0 冒充「速度相等」。
+    """
+    try:
+        detail = lineup_mod.team_speed_detail(inp.get("units") or ())
+    except (AttributeError, TypeError, ValueError):
+        return None
+    own = detail.get(0) or {}
+    enemy = detail.get(1) or {}
+    if own.get("unknown") or enemy.get("unknown"):
+        return None
+    return float(own.get("total") or 0.0) - float(enemy.get("total") or 0.0)
+
+
 def run_seeds(inp, seeds, plugins, max_rounds=None):
     """同一份战斗输入按不同种子跑纯内存统计，返回逐场轻量结果（不含事件日志）。
 
     - 只改 `scene.seed`：`Engine.__init__` 会在 `model.normalize_input` 里整份 `deepcopy`，
       不会改回调用方传入的 dict（单测里连跑多场再回头重跑第 0 颗种子逐字段相等）；
     - 单场异常只记 `error`，不拖垮整批；
-    - `max_round_hit`：打满回合上限（`reason == "回合上限"` 或 `rounds >= max_rounds`）。
+    - `max_round_hit`：打满回合上限（`reason == "回合上限"` 或 `rounds >= max_rounds`）；
+    - REC-3-2：每场带 `speed_margin`（开战全队速度差，只读输入、与种子无关）。
     """
     scene = inp.get("scene") or {}
     limit = max_rounds if max_rounds is not None else scene.get("max_rounds")
     my_uids = [u["uid"] for u in inp.get("units") or () if int(u.get("team", 0)) == 0]
+    margin = input_speed_margin(inp)
     runs = []
     for seed in seeds:
         row = {"seed": int(seed), "winner": None, "rounds": None, "reason": None, "alive": None,
                "unsupported": 0, "unsupported_unique": 0, "unsupported_samples": [],
                "max_round_hit": False, "error": None, "first_side": None,
+               # REC-3-2：开战全队速度差（我方 − 敌方）；与种子无关，只读输入
+               "speed_margin": margin,
                "max_actions_per_turn": 0, "max_turns_per_round": 0,
                "max_psychic_per_round": 0, "runaway": False}
         try:

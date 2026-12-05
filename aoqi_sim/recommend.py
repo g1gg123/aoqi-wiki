@@ -45,12 +45,26 @@ TEMPLATE_ELITE_QUOTA = 3
 #: 人工基线对照的「强度相近」容差（胜率差 5 个百分点以内视为相近）
 COMPARABLE_TOLERANCE = 0.05
 
+#: 人工基线的阵型加成口径（REC-3-4，2026-12-05）：
+#:
+#: - `preserve`（默认）：**保留每条基线码自身解码出的 `a`**，评的就是用户实战那套码；
+#: - `match-opponent`：统一改写成本次评估的 affix（旧行为），只用于「同档位对照」实验。
+#:
+#: 为什么改：旧实现把 `bi_44823676439` 的实战码（`a=4`，实战输）静默改成守阵同款 `a=6`
+#: 再评估，结果拿到 holdout 10/10 全胜——对照的已经不是用户打的那套阵了。
+BASELINE_AFFIX_PRESERVE = "preserve"
+BASELINE_AFFIX_MATCH = "match-opponent"
+BASELINE_AFFIX_MODES = (BASELINE_AFFIX_PRESERVE, BASELINE_AFFIX_MATCH)
+
 #: holdout 至少评估的方案数（spec：最终 Top-N 至少 Top 10）
 HOLDOUT_TOP_N = 10
 
 #: 精评席位硬顶倍率（Phase 2 / P0-1）：全胜候选保送后最多放大到 `fine_cap_ratio × fine_top_k`，
 #: 防止「候选池普遍饱和」时精评规模失控（standard 档 20 → 40 套 × 30 种子）。
 FINE_CAP_RATIO = 2.0
+
+#: 没有真实战报反馈时的空结构（`public_row` 的 `real_feedback` 用它兜底，保证键集恒定）。
+_EMPTY_FEEDBACK = {"match": "none", "real_wins": 0, "real_losses": 0, "prior_delta": 0.0}
 
 
 def default_workers():
@@ -158,8 +172,11 @@ def seed_sets(params, holdout_seeds=0, holdout_seed_start=1000):
     搜索期种子集按 spec 取 [seed_base, seed_base + max(coarse_seeds, fine_seeds) - 1]。
     """
     base = int(params.get("seed_base") or 0)
+    # REC-3-3：不确定性补种的种子（`seeds_refill`）也算进搜索期区间，
+    # 这样「holdout 与搜索期严格不交」这条校验天然覆盖补种子，不需要另开一套判据。
     span = max(int(params["coarse_seeds"]),
-               int(params["fine_seeds"]) + int(params.get("refine_seeds") or 0))
+               int(params["fine_seeds"]) + int(params.get("refine_seeds") or 0)
+               + int(params.get("refill_seeds") or 0))
     search_seeds = set(range(base, base + span))
     holdout_seeds = int(holdout_seeds or 0)
     start = int(holdout_seed_start if holdout_seed_start is not None else 1000)
@@ -194,7 +211,8 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
               fine_top_k=None, fine_seeds=None, seed_base=None, enable_search=True,
               search_rounds=None, search_elites=None, search_budget=None,
               holdout_seeds=0, holdout_seed_start=1000, baseline_codes=None,
-              baseline_file=None, compare_template_baseline=False,
+              baseline_file=None, baseline_affix=BASELINE_AFFIX_PRESERVE,
+              compare_template_baseline=False,
               comparable_tolerance=COMPARABLE_TOLERANCE, progress=None, log=None,
               mode=None, bans=None, banned_species=(), banned_heroes=(), banned_psychics=(),
               rules_path=None, use_saved_bans=True, benchmark_dir=None,
@@ -219,6 +237,9 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     log = log or (lambda *_args, **_kwargs: None)
     progress = progress or (lambda *_args, **_kwargs: None)
     started = time.perf_counter()
+    if baseline_affix not in BASELINE_AFFIX_MODES:
+        raise ValueError("baseline_affix 只能是：%s（收到 %r）"
+                         % ("、".join(BASELINE_AFFIX_MODES), baseline_affix))
     mode = arena_config.normalize_mode(mode) if mode not in (None, "") else None
     explicit_bans = arena_config.BanList(banned_species, banned_heroes, banned_psychics)
     if bans is not None:
@@ -238,8 +259,18 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         search_params["operators"] = dict((key, 0) for key in search_mod.OPERATORS)
     stage1_seeds, stage2_seeds = cand_mod.seeds_of(params)
     refine_seeds = cand_mod.seeds_refine(params)
+    refill_seeds_list = cand_mod.seeds_refill(params)
     search_seed_span, holdout_seed_list = seed_sets(
         params, holdout_seeds=holdout_seeds, holdout_seed_start=holdout_seed_start)
+    # 补种子必须落在搜索期区间内（这样 holdout 校验天然覆盖它），有交集立刻抛错。
+    out_of_range = sorted(set(refill_seeds_list) - set(search_seed_span))
+    if out_of_range:
+        raise ValueError(
+            "不确定性补种的种子 %s 落在搜索期区间 %d–%d 之外：请把 holdout 起点设到 %d 之后"
+            % (_seed_range_text(out_of_range),
+               min(search_seed_span) if search_seed_span else 0,
+               max(search_seed_span) if search_seed_span else 0,
+               max(list(search_seed_span or [0]) + list(refill_seeds_list or [0]))))
     baseline_code_list, baseline_warnings = _load_baselines(baseline_codes, baseline_file)
     workers = auto_workers(preset, workers)
     warnings = list(baseline_warnings)
@@ -298,6 +329,12 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                  "defense_buff": opponent.get("defense_buff"),
                  "unit_count": len(cache.enemy_units), "opponent_affix": cache.affix,
                  "bans": effective_bans.to_dict()})
+
+    # ---- 真实战报先验（REC-3-1）--------------------------------------
+    feedback = _feedback_context(context, opponent, benchmark_dir, warnings,
+                                base_of=cand_mod.roster_maps(context["src"],
+                                                           context["roster"])[2])
+    _fb_table, _fb_uid, _fb_base_of, _fb_cache = _feedback_parts(feedback)
 
     # ---- 候选 --------------------------------------------------------
     phase = time.perf_counter()
@@ -382,10 +419,25 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         _evaluate(pool, all_candidates, stage1_seeds, affix, stage="coarse",
                   max_rounds=params.get("max_rounds"))
         timings["coarse"] = time.perf_counter() - phase
-        rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix),
+        rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix, feedback=feedback),
                                   coarse_stage=True)
         progress("粗筛 %.1f s，最好的一套胜率 %.0f%%"
                  % (timings["coarse"], 100.0 * (rows[0]["stats"]["win_rate"] if rows else 0.0)))
+
+        # ---- 不确定性补种（REC-3-3）-----------------------------------
+        # 粗筛只有 3 颗种子时 1/3、2/3 这类高方差结果既可能是强阵被种子拖累，也可能是弱阵运气好；
+        # 给**位于晋级边界附近**的这类候选补跑固定几颗种子再定去留。补种子集来自 seeds_refill()
+        # （与 worker 数无关），且已与 holdout 校验不相交。
+        phase = time.perf_counter()
+        refill_rows, refill_info = _refill_coarse(pool, rows, params, affix, refill_seeds_list)
+        if refill_rows:
+            progress("不确定性补种：%d 套各补 %d 颗种子（%s）…"
+                     % (len(refill_rows), len(refill_seeds_list),
+                        _seed_range_text(refill_seeds_list)))
+            rows = eval_mod.sort_rows(
+                _build_rows(all_candidates, pool.replies, affix=affix, feedback=feedback),
+                coarse_stage=True)
+        timings["refill"] = time.perf_counter() - phase
 
         # ---- 局部搜索（多轮，每轮从当前精英池变异）--------------------
         if search_context is not None and search_params["rounds"] > 0:
@@ -404,7 +456,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                 all_candidates.extend(proposals)
                 _evaluate(pool, proposals, stage1_seeds, affix, stage="search",
                           max_rounds=params.get("max_rounds"))
-                rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix),
+                rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix, feedback=feedback),
                                           coarse_stage=True)
                 progress("搜索第 %d 轮：新增合法去重变异 %d 套（累计 %d 套候选）"
                          % (round_index + 1, len(proposals), len(all_candidates)))
@@ -434,7 +486,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
         phase = time.perf_counter()
         refine_rows = []
         if refine_seeds and int(params.get("refine_top_k") or 0) > 0:
-            ranked_now = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix))
+            ranked_now = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix, feedback=feedback))
             # 只给**进了精评**的候选补种子：补种子的唯一用途是拉开 Top 3 的排序，
             # 没进精评的候选根本不参与展示与导出，给它补种子纯属浪费
             refine_rows = [row for row in ranked_now
@@ -451,7 +503,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                           max_rounds=params.get("max_rounds"))
         timings["refine"] = time.perf_counter() - phase
 
-        rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix))
+        rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix, feedback=feedback))
         finalist_rows = [row for row in rows if row["index"] in fine_index]
         displayed = finalist_rows or rows
         # 展示集合过滤掉「没进精评」的粗筛行之后必须重编连续名次：sort_rows 编的是全集名次，
@@ -508,7 +560,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                 comparable_tolerance=comparable_tolerance,
                 max_rounds=params.get("max_rounds"),
                 top_stats=top_stats, comparison_source=comparison_source,
-                mode=mode, bans=effective_bans)
+                mode=mode, bans=effective_bans, baseline_affix=baseline_affix)
             timings["baselines"] = time.perf_counter() - phase
 
         if verify and top_rows:
@@ -535,6 +587,9 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             for op in search_mod.OPERATORS)
         search_report["elites_per_round"] = int(search_params["elites"])
         search_report["budget"] = dict(search_params["operators"])
+        # REC-3-4：阵型加成敏感度（同阵容换档位后的胜率极差），只读已评估结果
+        search_report["affix_sensitivity"] = search_mod.affix_sensitivity(
+            rows, variants=(search_context.affix_variants if search_context is not None else ()))
     if holdout_report is not None:
         holdout_report["rows"] = _holdout_rows_public(displayed, holdout_report["stats"])
 
@@ -578,7 +633,8 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                        holdout_seeds=int(holdout_seeds or 0),
                        holdout_seed_start=int(holdout_seed_start if holdout_seed_start is not None
                                               else 1000),
-                       baseline_count=len(baseline_code_list)),
+                       baseline_count=len(baseline_code_list),
+                       baseline_affix=baseline_affix),
         "opponent": cache.summary(),
         "meta": meta,
         "candidates": dict(cand_stats, benchmark_dir=benchmark_dir or None),
@@ -595,6 +651,8 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             "refine": {"seeds": refine_seeds, "top_k": len(refine_rows),
                        "labels": [row.get("label") for row in refine_rows],
                        "seconds": round(timings.get("refine") or 0.0, 3)},
+            # REC-3-3：不确定性补种的记账（种子集、命中套数、标签、实际补跑场次）
+            "refill": dict(refill_info, seconds=round(timings.get("refill") or 0.0, 3)),
             "workers": workers, "worker_processes": worker_summary["worker_processes"],
             "resource_loads": worker_summary["resource_loads"],
             "defender_builds": worker_summary["defender_builds"],
@@ -641,6 +699,40 @@ def _evaluate(pool, items, seeds, affix, stage=None, raw_jobs=False, max_rounds=
         return {}
     return pool.evaluate(jobs, stage=stage)
 
+
+def _refill_coarse(pool, rows, params, affix, seeds, feedback=None):
+    """不确定性补种：给粗筛边界候选补跑固定种子，并把结果并进 `pool.replies`。
+
+    REC-3-3。返回 `(补种的 row 列表, 记账)`；`seeds` 为空或没有边界候选时 **不跑任何种子**
+    （`workers=1` 与 `workers=N` 因此逐字段完全一致：谁跑、跑几颗、按什么顺序都由这里决定，
+    与进程池的调度顺序无关）。
+
+    并进 `pool.replies` 时按 seed 去重并升序重排（`cand_mod.merge_runs`），所以补种后的统计与
+    「一次性把粗筛种子 + 补种子全跑完」逐字段相同。
+    """
+    info = {"seeds": list(seeds or ()), "targets": 0, "labels": [], "runs": 0}
+    seeds = list(seeds or ())
+    if not seeds or not rows:
+        return [], info
+    targets = cand_mod.refill_targets(rows, params.get("fine_top_k"))
+    if not targets:
+        return [], info
+    jobs = [{"index": row["index"], "code": row["code"], "affix": row.get("affix"),
+             "seeds": list(seeds), "max_rounds": params.get("max_rounds")}
+            for row in targets]
+    replies = pool.run(jobs)
+    extra = {}
+    for reply in replies:
+        index = reply.get("index")
+        extra[index] = list(reply.get("runs") or ())
+    for row in targets:
+        merged = cand_mod.merge_runs(pool.replies.get(row["index"]) or (),
+                                     extra.get(row["index"]) or ())
+        pool.replies[row["index"]] = merged
+        info["runs"] += len(extra.get(row["index"]) or ())
+    info["targets"] = len(targets)
+    info["labels"] = [row.get("label") for row in targets]
+    return targets, info
 
 def _elite_rows(rows, count):
     """当前精英池：按统一排序取前 count 套（只取有有效场次的）。"""
@@ -704,6 +796,38 @@ def _fine_selection(rows, fine_top_k, fine_cap_ratio=FINE_CAP_RATIO):
     return selected, info
 
 
+def _feedback_parts(feedback):
+    """真实反馈上下文 → `(表, 守阵 uid, base_of, 解析缓存)`；没给反馈时全部为 None。"""
+    if not isinstance(feedback, dict):
+        return None, None, None, None
+    return (feedback.get("table"), feedback.get("uid"), feedback.get("base_of"),
+            feedback.get("cache"))
+
+
+def _feedback_context(context, opponent, benchmark_dir, warnings, base_of=None):
+    """加载真实战报先验并组装 `_build_rows` 需要的上下文（未传目录时返回 None）。
+
+    REC-3-1：`benchmark_dir` 只在**显式传入且含 index.json** 时才启用；此时把该守阵的历史
+    真实胜负聚合进 `real_feedback`。目录不可用/没有任何匹配时返回 None（先验恒 0.0）。
+    """
+    if not benchmark_dir:
+        return None
+    table = eval_mod.load_real_feedback(benchmark_dir, base_of=base_of, warnings=warnings)
+    if table is None:
+        return None
+    uid = eval_mod._as_int((opponent or {}).get("uid"))
+    stats = table.get("meta") or {}
+    text = ("真实战报先验已启用：%s（%d 条记录、%d 条可用、%d 个守阵-阵容键）"
+            % (stats.get("dir") or benchmark_dir, stats.get("records") or 0,
+               stats.get("usable") or 0, stats.get("keys") or 0))
+    if text not in warnings:
+        warnings.append(text)
+    if uid is None:
+        text = "真实战报先验：守阵 uid 未知，无法匹配历史对局，本次先验恒 0"
+        if text not in warnings:
+            warnings.append(text)
+    return {"table": table, "uid": uid, "base_of": base_of, "cache": {}, "meta": stats}
+
 def _note_worker(stats, seen):
     """按进程号记一次 Worker 状态（资源加载/敌方装配次数按**进程**算，不按回包数）。"""
     pid = stats.get("pid")
@@ -712,11 +836,17 @@ def _note_worker(stats, seen):
     seen[pid] = stats
 
 
-def _build_rows(candidates, runs_by_index, affix=None):
+def _build_rows(candidates, runs_by_index, affix=None, feedback=None):
     """候选 + 逐场结果 → 待排序的行（index/code/source/label/stats/…；不写 rank）。
 
     affix 是本次评估**实际生效**的我方阵型加成：候选自身没指定（None）时就是它。
+
+    REC-3-1（2026-12-05）：`feedback` 给定时（`{"table", "uid", "base_of"}`，由
+    `_feedback_context` 组装），每行多出 `real_feedback` 与 `prior_delta`，并把
+    `rank_score` 改成 `模拟 rank_score + prior_delta`——纯模拟值另存 `sim_rank_score`。
+    表为 None 时 `prior_delta` 恒 0.0、`rank_score` 与旧口径逐位相同（默认零行为变化）。
     """
+    table, uid, base_of, cache = _feedback_parts(feedback)
     rows = []
     for position, candidate in enumerate(candidates):
         index = candidate.get("index")
@@ -727,9 +857,20 @@ def _build_rows(candidates, runs_by_index, affix=None):
             continue
         stats = eval_mod.aggregate_runs(runs)
         effective_affix = candidate["affix"] if candidate["affix"] is not None else affix
+        feedback_row = eval_mod.feedback_for(candidate["code"], uid, table, base_of=base_of,
+                                             cache=cache)
+        sim_score = float(stats.get("rank_score") or 0.0)
+        prior_delta = float(feedback_row.get("prior_delta") or 0.0)
+        if prior_delta:
+            # 先验只加在**排序主键**上；纯模拟值仍完整可见（sim_rank_score / wilson_lower），
+            # 报告里 wilson 区间与胜率一律是纯模拟读数，不掺先验。
+            stats = dict(stats, sim_rank_score=sim_score, prior_delta=prior_delta,
+                         rank_score=sim_score + prior_delta)
         rows.append({"index": index, "candidate": candidate, "code": candidate["code"],
                      "signature": candidate["signature"], "source": candidate["source"],
                      "label": candidate["label"], "affix": effective_affix,
+                     "real_feedback": feedback_row, "prior_delta": prior_delta,
+                     "sim_rank_score": sim_score,
                      "operator": candidate.get("operator"),
                      "parent_code": candidate.get("parent_code"),
                      "mutation_note": candidate.get("mutation_note"),
@@ -788,6 +929,10 @@ def public_row(row, holdout=None):
         "wilson_upper": stats.get("wilson_upper"),
         "wilson": [stats.get("wilson_lower"), stats.get("wilson_upper")],
         "rank_score": row.get("rank_score"),
+        # 纯模拟主键（未受真实先验影响）——排序用 rank_score，诊断/复核看这两个
+        "sim_rank_score": row.get("sim_rank_score", stats.get("sim_rank_score")),
+        "speed_margin": stats.get("speed_margin"),
+        "speed_risk": stats.get("speed_risk"),
         "avg_rounds": stats.get("avg_rounds"),
         "avg_alive": stats.get("avg_alive"),
         "errors": stats.get("errors"),
@@ -803,6 +948,13 @@ def public_row(row, holdout=None):
         "unsupported_avg": stats.get("unsupported_avg"),
         "stability_penalty": stats.get("stability_penalty"),
         "total": stats.get("total"), "wins": stats.get("wins"),
+        # REC-3-1：真实战报先验（未传 benchmarks_dir 时 match="none"、prior_delta=0.0）
+        "real_feedback": dict(row.get("real_feedback") or _EMPTY_FEEDBACK),
+        "prior_delta": row.get("prior_delta") or 0.0,
+        # REC-1：主精灵数（交付代码里真正上阵的只数，报告直接可查）
+        "main_count": len(lineup.get("mains") or ()),
+        "link_count": len([item for item in (lineup.get("links") or ())
+                           if (item or {}).get("kind") != "神使"]),
         "seeds": row.get("seeds"),
         "lineup": {"mains": lineup.get("mains"), "links": lineup.get("links"),
                    "hero": lineup.get("hero"), "psychic": lineup.get("psychic"),
@@ -1070,10 +1222,18 @@ def _load_baselines(codes=None, path=None):
     return items, warnings
 
 
+def _baseline_affix_of(code):
+    """基线码自身解码出的阵型加成 `a`；解不开时返回 None（调用方回落到统一档位）。"""
+    try:
+        return int(decode_formation(code).get("a") or 0)
+    except Exception:                                  # noqa: BLE001 - 解不开就走统一档位
+        return None
+
+
 def _baseline_block(pool, context, displayed, params, affix, scene_name,
                     seeds, codes, comparable_tolerance=COMPARABLE_TOLERANCE,
                     max_rounds=None, top_stats=None, comparison_source="same_seeds",
-                    mode=None, bans=None):
+                    mode=None, bans=None, baseline_affix=BASELINE_AFFIX_PRESERVE):
     """人工基线对照：与推荐 Top 10 **严格在同一套种子集**上逐套比较。
 
     - 每套基线先按 Phase 1 的模板口径**合法化**（皮肤归本体、按背包修复英雄技/通灵技、
@@ -1094,20 +1254,33 @@ def _baseline_block(pool, context, displayed, params, affix, scene_name,
         power_of = cand_mod._owned_power_of(by_base, base_of)
         for position, code in enumerate(template_codes, 1):
             label = "人工基线 %d" % position
+            # REC-3-4：默认**保留每套基线码自身的 a 档位**（评的就是用户实战那套）；
+            # 只有显式选 match-opponent 时才统一改写成本次评估的 affix（旧行为，用于对照实验）。
+            requested_affix = _baseline_affix_of(code)
+            if baseline_affix == BASELINE_AFFIX_MATCH or requested_affix is None:
+                evaluated_affix = affix
+            else:
+                evaluated_affix = requested_affix
             built = _legalize_code(context, code, label, base_of=base_of,
-                                   mode=mode, bans=bans, power_of=power_of, affix=affix)
+                                   mode=mode, bans=bans, power_of=power_of,
+                                   affix=evaluated_affix)
             if built.get("error"):
                 legal.append({"label": label, "requested_code": code,
+                              "requested_affix": requested_affix,
+                              "evaluated_affix": evaluated_affix,
                               "error": built["error"]})
                 continue
             legal.append({"label": label, "requested_code": code,
-                          "code": built["code"], "lineup": built["lineup"]})
+                          "code": built["code"], "lineup": built["lineup"],
+                          "requested_affix": requested_affix,
+                          "evaluated_affix": evaluated_affix})
     stats = {}
     jobs = []
     for position, item in enumerate(legal):
         if item.get("error"):
             continue
-        jobs.append({"index": 20000 + position, "code": item["code"], "affix": affix,
+        jobs.append({"index": 20000 + position, "code": item["code"],
+                     "affix": item.get("evaluated_affix", affix),
                      "seeds": list(seeds), "max_rounds": max_rounds})
     replies = pool.run(jobs) if jobs else []
     runs = dict((reply["index"], list(reply.get("runs") or ())) for reply in replies)
@@ -1143,6 +1316,11 @@ def _baseline_block(pool, context, displayed, params, affix, scene_name,
         comparisons.append({
             "label": item["label"], "requested_code": item["requested_code"],
             "code": item["code"], "win_rate": item_stats.get("win_rate"),
+            # REC-3-4：基线口径可自查——请求档位、实际评估档位、是否被改写
+            "requested_affix": item.get("requested_affix"),
+            "evaluated_affix": item.get("evaluated_affix"),
+            "affix_matched": bool(item.get("requested_affix") is not None
+                                  and item.get("requested_affix") == item.get("evaluated_affix")),
             "wilson_lower": item_stats.get("wilson_lower"),
             "wilson_upper": item_stats.get("wilson_upper"),
             "rank_score": item_stats.get("rank_score"),
@@ -1173,6 +1351,12 @@ def _baseline_block(pool, context, displayed, params, affix, scene_name,
         "top10_stats": dict((row["index"], top_stats.get(row["index"]) or {})
                             for row in top10),
         "comparable_tolerance": comparable_tolerance,
+        # REC-3-4：基线阵型加成口径（preserve 默认 / match-opponent 对照实验）
+        "baseline_affix": baseline_affix,
+        "affix_matched": sum(1 for item in (legal or ())
+                             if not item.get("error")
+                             and item.get("requested_affix") is not None
+                             and item.get("requested_affix") == item.get("evaluated_affix")),
         "top10_size": len(top10),
         "baseline_win_rate_mean": mean_rate,
         "baseline_win_rate_median": median_rate,
@@ -1313,6 +1497,8 @@ def _empty_search_report(search_params=None):
             "search_seconds": 0.0, "counter_pool_summary": {}, "counter_priorities": [],
             "enemy_features": {}, "per_round": [],
             "budget": dict((search_params or {}).get("operators") or {}),
+            "affix_sensitivity": {"levels": 0, "max_gap": None, "groups": [],
+                                  "note": "未启用局部搜索，档位敏感度未评估"},
             "elites_per_round": int((search_params or {}).get("elites") or 0)}
 
 
@@ -1514,12 +1700,17 @@ def format_report(report, top=None):
             if item.get("error"):
                 lines.append("  %s：%s" % (item.get("label"), item.get("error")))
                 continue
+            affix_text = ""
+            if item.get("requested_affix") is not None:
+                affix_text = ("  档位 %s→%s（%s）"
+                              % (item.get("requested_affix"), item.get("evaluated_affix"),
+                                 "与原码一致" if item.get("affix_matched") else "已按守阵改写"))
             lines.append("  %s：胜率 %.1f%%（Wilson %.3f–%.3f）  被 Top10 追平/超越 %s，"
-                         "相近或更优 %d 套"
+                         "相近或更优 %d 套%s"
                          % (item.get("label"), 100.0 * (item.get("win_rate") or 0.0),
                             item.get("wilson_lower") or 0.0, item.get("wilson_upper") or 0.0,
                             "是" if item.get("matched_by_top10") else "否",
-                            item.get("top10_similar_or_better") or 0))
+                            item.get("top10_similar_or_better") or 0, affix_text))
         lines.append("  汇总：Top10 中相对基线均值（%.1f%%）相近或更优 %d 套、相对中位数（%.1f%%）"
                      "%d 套；%d/%d 套基线被 Top10 追平或超越 → 门禁 %s"
                      % (100.0 * (baselines.get("baseline_win_rate_mean") or 0.0),

@@ -148,21 +148,31 @@ def after_opening(engine):
         create_summon(engine, owner, amounts[owner.team])
     for unit in list(engine.units.values()):
         initial = unit.spec.get("initial") or {}
-        normal = initial.get("hero_hp", 0) if initial.get("defer_hp") else 0
-        amount = 0 if unit.spec.get("_summon_hero_applied") else amounts[unit.team] + normal
+        applied = bool(unit.spec.get("_summon_hero_applied"))
+        # 定值生命按实测顺序结算（2026-12-05 SIM-1，bi_44822489160 逐只精确到个位）：
+        # 英雄技定值 → 防暴率 ×1.25 → 超级英雄（7580/龙尊）定值。超级英雄的 5 万**不参与** ×1.25，
+        # 旧写法把两者合成一笔加在 ×1.25 之前，防暴率 ≥200% 的单位每只多一点 12,500。
+        normal = 0 if applied else (initial.get("hero_hp", 0) if initial.get("defer_hp") else 0)
+        extra = 0 if applied else amounts[unit.team]
         anti = initial.get("anti_crit_hp_rate", 0) if initial.get("defer_hp") else 0
-        if not amount and not anti:
+        if not normal and not extra and not anti:
             continue
         if engine._snapshot_hold(unit.uid, "英雄生命结算", SOURCE):
             continue
-        if amount:
-            unit.max_hp += amount
+        if normal:
+            unit.max_hp += normal
             if unit.alive:
-                unit.hp += amount
+                unit.hp += normal
+        if normal or extra:
+            # 事件顺序保持旧日志口径（英雄生命定值在防暴率提升之前），数值仍是两类定值之和。
             engine._emit({"type": "效果", "effect": "英雄生命定值", "unit": unit.uid,
-                          "value": amount, "source": SOURCE})
+                          "value": normal + extra, "source": SOURCE})
         if anti:
             engine.raise_max_hp(unit.uid, anti, "防暴率生命加成")
+        if extra:
+            unit.max_hp += extra
+            if unit.alive:
+                unit.hp += extra
 
 
 def _ensure_summon_panel(engine, owner, template):

@@ -139,6 +139,10 @@ def build_parser():
                             help="人工基线阵型代码（可多套，AQ…LEGEND）")
     validation.add_argument("--baseline-file", default=None,
                             help="人工基线代码文件（每行一个 AQ…LEGEND，或 JSON 数组/对象）")
+    validation.add_argument("--baseline-affix", default=recommend.BASELINE_AFFIX_PRESERVE,
+                            choices=list(recommend.BASELINE_AFFIX_MODES),
+                            help="人工基线阵容加成的评估口径：preserve（默认，保留每条码自身的 a）"
+                                 "或 match-opponent（统一改写成本次评估的 affix，旧行为）")
     validation.add_argument("--comparable-tolerance", type=float, default=0.05,
                             help="人工基线「强度相近」容差（默认 0.05，即 5 个百分点）")
     return parser
@@ -210,7 +214,12 @@ def main(argv=None):
     try:
         report = recommend.recommend(
             context=context, opponent=opponent, scene_name=args.scene,
-            capture_dir=None if opponent is not None else args.capture_dir,
+            # REC-2-2（2026-12-05）：`--opponent-json` 时**不再把 `--capture-dir` 丢掉**。
+            # 旧写法 `capture_dir=None if opponent is not None else args.capture_dir` 让
+            # 「指定守阵 JSON + 同时用守阵库迁移」这个最常见的组合彻底失效：来源 B 恒为 0，
+            # 候选池永远只剩本人模板 + 战报胜阵（今日两场实测 source_b=0/13）。
+            # 守阵库只是**候选来源**，与「本次打哪个守阵」无关，两者必须能同时给。
+            capture_dir=args.capture_dir,
             capture_file=args.capture_file, capture_index=args.capture_index,
             task=args.task, uid=args.uid, name=args.name,
             template_codes=list(args.user_codes or ()), template_file=args.templates,
@@ -226,6 +235,7 @@ def main(argv=None):
             search_elites=args.search_elites, search_budget=search_overrides(args),
             holdout_seeds=args.holdout_seeds, holdout_seed_start=args.holdout_seed_start,
             baseline_codes=args.baseline_codes, baseline_file=args.baseline_file,
+            baseline_affix=args.baseline_affix,
             compare_template_baseline=args.compare_template_baseline,
             comparable_tolerance=args.comparable_tolerance,
             benchmark_dir=benchmark_dir,

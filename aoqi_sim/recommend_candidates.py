@@ -18,6 +18,7 @@
 再过 `formation_code.decode(encode(x)) == x` 往返校验，最后按规范阵容签名去重。
 """
 import json
+import math
 import os
 import re
 
@@ -40,12 +41,17 @@ PRESETS = {
     # 的 3 种子结果全部复用为精评的第一批）。
     # 再给 Top 4 套补 4 颗**搜索期之后**的定序种子：只影响排序，不进 holdout、不改展示集合，
     # 把「最强 3 套」的选择从 8 颗摊到 12 颗（Wilson 步长 2.5pp 量级）。
+    # REC-3-3（2026-12-05）：fast 档回合上限 10 → 15。
+    # 依据：引擎在打满回合时直接判挑战方负（`engine.py` 的 max_rounds 分支），而 `run_seeds`
+    # 还会把 `max_round_hit` 记成一场僵局，于是「第 10 回合本来能赢」的候选被**双重扣分**
+    # （判负 + 僵局惩罚），形成假僵局。真机 PVP 常见 12–15 回合分胜负，引擎默认是 20；
+    # 15 是本机实测（改前粗筛 19.2 s / 改后 21 s 量级）与「不漏掉第 11–15 回合的胜利」的折中。
     "fast": {"max_candidates": 18, "coarse_seeds": 3, "fine_top_k": 6, "fine_seeds": 8,
-             "max_rounds": 10, "refine_top_k": 4, "refine_seeds": 4},
+             "max_rounds": 15, "refine_top_k": 4, "refine_seeds": 4, "refill_seeds": 2},
     "standard": {"max_candidates": 90, "coarse_seeds": 3, "fine_top_k": 20, "fine_seeds": 30,
-                 "max_rounds": None, "refine_top_k": 5, "refine_seeds": 30},
+                 "max_rounds": None, "refine_top_k": 5, "refine_seeds": 30, "refill_seeds": 2},
     "deep": {"max_candidates": 120, "coarse_seeds": 5, "fine_top_k": 20, "fine_seeds": 30,
-             "max_rounds": None, "refine_top_k": 8, "refine_seeds": 30},
+             "max_rounds": None, "refine_top_k": 8, "refine_seeds": 30, "refill_seeds": 2},
 }
 PRESET_NAMES = ("fast", "standard", "deep")
 
@@ -68,6 +74,12 @@ REPAIR_ORDER = (
 _CODE_LINE = re.compile(r"^\s*(AQ[A-Za-z0-9+/=]+LEGEND)\s*$")
 
 
+#: 本人模板补位保留席（REC-2-1，2026-12-05）：守阵迁移会把 `max_candidates` 占满，
+#: 于是「欠编模板补位到 main_limit」这条路径在 fast 档上永远排不上（实测 squeeas 场
+#: `underfull.template=8 / backfilled=0`，本人模板 0 套进池）。这里给模板补位留固定席位，
+#: 在守阵迁移**之前**先补，保证「我常用的阵」不会因为守阵库够多而被整体挤掉。
+TEMPLATE_BACKFILL_RESERVE = 2
+
 def resolve_params(preset="standard", **overrides):
     """预算档位 + 单项覆写 → 参数 dict（非法值抛 ValueError，中文原因）。"""
     if preset not in PRESETS:
@@ -79,7 +91,7 @@ def resolve_params(preset="standard", **overrides):
     aliases = {"max_candidates": "max_candidates", "coarse_seeds": "coarse_seeds",
                "fine_top_k": "fine_top_k", "fine_seeds": "fine_seeds", "seed_base": "seed_base",
                "top": "top", "max_rounds": "max_rounds", "refine_top_k": "refine_top_k",
-               "refine_seeds": "refine_seeds"}
+               "refine_seeds": "refine_seeds", "refill_seeds": "refill_seeds"}
     for key, target in aliases.items():
         value = overrides.get(key)
         if value is None:
@@ -99,7 +111,7 @@ def resolve_params(preset="standard", **overrides):
     rounds = params.get("max_rounds")
     if rounds is not None and (isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1):
         raise ValueError("max_rounds 应为正整数或 None（收到 %r）" % (rounds,))
-    for key in ("refine_top_k", "refine_seeds"):
+    for key in ("refine_top_k", "refine_seeds", "refill_seeds"):
         value = params.get(key)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
             raise ValueError("%s 应为非负整数（收到 %r）" % (key, value))
@@ -133,7 +145,85 @@ def seeds_refine(params):
     return list(range(base + fine, base + fine + count))
 
 
+#: 不确定性补种（REC-3-3，2026-12-05）：粗筛只有 3 颗种子时 `wilson_lower` 只有 4 个离散值，
+#: 「1/3 或 2/3」这种高方差结果既可能是强阵被种子拖累、也可能是弱阵运气好。给这类**位于晋级
+#: 边界附近**的候选补跑固定的几颗种子再定去留，显著降低 3 种子随机误杀强阵的概率。
+#:
+#: 硬约束（单测锁定）：
+#: 1. 补种子**只来自 `seeds_refill()`**，与 worker 数完全无关（谁跑都一样）；
+#: 2. 顺序固定：按 `(wilson_upper 降序, index 升序)` 取前 `REFILL_MAX` 套，绝不依赖池序；
+#: 3. 补种子区间与 holdout **严格不交**（`recommend.seed_sets` 已保证搜索期区间不碰 holdout，
+#:    这里再用 `refill_seeds` 的起点把区间推到 holdout 之前；有交集直接抛 ValueError）。
+REFILL_TOP_RATIO = 0.5      # 「晋级边界附近」= 精评入选数 × 该比例（向上取整，至少 1 套）
+REFILL_MAX = 6             # 单次补种最多几套（防止粗筛耗时翻倍）
+REFILL_SEEDS = 2           # 每套补几颗种子
+
+
+def seeds_refill(params):
+    """不确定性补种的固定种子集：紧接搜索期区间之后，长度 `REFILL_SEEDS`。
+
+    与 `seeds_of` 的粗筛/精评区间**不重叠**，且落在 `seed_base + fine + refine` 之后，
+    因此不会与「精评补种子」混淆；调用方还要保证它与 holdout 不相交（见 `recommend`）。
+    """
+    base = int(params.get("seed_base") or 0)
+    fine = int(params["fine_seeds"])
+    refine = int(params.get("refine_seeds") or 0)
+    raw = params.get("refill_seeds", REFILL_SEEDS)
+    count = REFILL_SEEDS if raw is None else int(raw)
+    if count <= 0:
+        return []
+    return list(range(base + fine + refine, base + fine + refine + count))
+
+
+def refill_targets(rows, fine_top_k, ratio=REFILL_TOP_RATIO, limit=REFILL_MAX):
+    """粗筛结果 → 需要补种的候选（确定性顺序，返回 row 列表）。
+
+    入选条件：`0 < wins < total`（1/3 或 2/3 这类高方差边界）且位于晋级边界附近
+    （按 `wilson_upper` 降序取前 `max(1, ceil(fine_top_k × ratio))` 套，再截到 `limit`）。
+    完全确定的结果（全胜/全负）不补种——它们的 Wilson 下界已经不含运气成分。
+    """
+    valid = [row for row in (rows or ()) if (row.get("stats") or {}).get("valid")]
+    border = [row for row in valid
+              if 0 < int((row.get("stats") or {}).get("wins") or 0)
+              < int((row.get("stats") or {}).get("total") or 0)]
+    if not border:
+        return []
+    limit_k = max(0, int(fine_top_k or 0))
+    if limit_k <= 0:
+        return []                       # 没有精评席位就没有「晋级边界」，不补种
+    quota = max(1, int(math.ceil(limit_k * float(ratio or 0.0))))
+    border.sort(key=lambda row: (-float((row.get("stats") or {}).get("wilson_upper") or 0.0),
+                                 int(row.get("index") or 0)))
+    return border[:min(int(limit), quota)]
+
+
+def merge_runs(existing, extra):
+    """把补种的逐场结果并进已有结果：按 seed 去重（后到的覆盖），并按 seed 升序排列。
+
+    去重是为了「同一颗种子不重复计场次」；排序保证 `aggregate_runs` 的输入顺序与
+    「一次性跑完全部种子」时**逐字段相同**（排序稳定、不引入随机）。
+    """
+    by_seed = {}
+    for row in list(existing or ()) + list(extra or ()):
+        if not isinstance(row, dict):
+            continue
+        by_seed[int(row.get("seed") or 0)] = row
+    return [by_seed[seed] for seed in sorted(by_seed)]
+
 # ---------------------------------------------------------------- 阵型代码
+
+def _free_link_slot(main_races, used_link_slots, owner_slot):
+    """给「契约/召唤」找一个空着的独立格（0–8）：既不是主精灵格，也没被别的关联占用。
+
+    优先顺序：主人格之后的格 → 主人格之前的格（0 号格优先被填满，与游戏九宫格从上到下一致）；
+    同一个输入必然得到同一个格号，因此生成结果**确定可复现**。没有空位返回 None。
+    """
+    taken = set(main_races) | set(used_link_slots) | {owner_slot}
+    for slot in list(range(int(owner_slot) + 1, SLOT_COUNT)) + list(range(0, int(owner_slot))):
+        if slot not in taken:
+            return slot
+    return None
+
 
 def code_from_lineup(mains, links=(), hero=None, psychic=None, transforms=(), affix=0,
                      formation_id=DEFAULT_FORMATION_ID, version=0):
@@ -149,30 +239,65 @@ def code_from_lineup(mains, links=(), hero=None, psychic=None, transforms=(), af
       每个位置项写齐整数 `p` 与 `i`（未指定 `index` 时按 `0`）；
     - `sc` 写齐 `h{i}`、`p{i}`、`ts{s[]}`。
     """
-    entries = {}
+    # 主精灵按格号去重（同一格号重复给出时以后者为准，与游戏端「后出现的覆盖」一致），
+    # 并单独记下「这些格号是主精灵」——后面分配关联格号时**绝不允许占用它们**。
+    main_races = {}
     for item in mains or ():
         slot = int(item["slot"])
         if not 0 <= slot < SLOT_COUNT:
             raise ValueError("站位格号应为 0–8：%r" % (slot,))
-        entries[slot] = {"p": slot, "r": int(item["race"])}
+        main_races[slot] = int(item["race"])
+    entries = dict((slot, {"p": slot, "r": race}) for slot, race in main_races.items())
+    # 有效主精灵格号：调用方把「契约/召唤精灵」也列进 mains 时（同一本体重复出现），
+    # 官方写法是不占 ps 条目，因此这里把它从主精灵集合里剔除并记账（绝不静默丢别的主精灵）。
+    dropped_slots = set()
+    used_link_slots = set()
     for item in links or ():
         owner_slot = int(item["owner_slot"])
         slot = int(item["slot"])
+        if not 0 <= owner_slot < SLOT_COUNT or not 0 <= slot < SLOT_COUNT:
+            raise ValueError("关联格号应为 0–8：owner=%r slot=%r" % (owner_slot, slot))
         owner = entries.get(owner_slot)
         if owner is None:
             continue                       # 主人不在阵里：这条关联没有落点，丢掉
         if "a" in owner:
             continue                       # 一个主人只能挂一个关联（阵型代码格式限制）
+        race = int(item["race"])
         kind = item.get("kind") or "契约"
         if kind == "神使":
             owner["ar"] = 2
-            owner["a"] = {"p": owner_slot, "r": int(item["race"])}
-        else:
-            if slot in entries:
-                entries.pop(slot)          # 契约/召唤精灵不单独占 ps 条目（官方写法）
-            owner["ar"] = 1                # 游戏 SpreadPet.R_SUMMON=1（契约与召唤都必须带 ar=1）
-            owner["a"] = {"p": slot, "r": int(item["race"])}
+            owner["a"] = {"p": owner_slot, "r": race}
+            continue
+        # ---- 契约 / 召唤：a.p 是它自己站的那一格，**必须是空着的独立格** ----
+        target = slot
+        occupied = main_races.get(target)
+        must_move = (target == owner_slot                  # ① 与主人同格：这是 P0 丢主精灵的根因
+                     or target in used_link_slots           # ② 已被另一条关联占用
+                     or (occupied is not None and occupied != race))   # ③ 被别的主精灵占着
+        if must_move:
+            free = _free_link_slot(main_races, used_link_slots, owner_slot)
+            if free is None:
+                raise ValueError(
+                    "%d 号格的%s %s 找不到空闲格（主人第 %d 格，主精灵占 %s，关联已占 %s）："
+                    "宁可不生成这套阵型，也绝不静默丢掉一只主精灵"
+                    % (owner_slot + 1, kind, race, owner_slot + 1,
+                       "、".join("%d" % (slot + 1) for slot in sorted(main_races)) or "无",
+                       "、".join("%d" % (slot + 1) for slot in sorted(used_link_slots)) or "无"))
+            target = free
+        elif occupied is not None and occupied == race and target != owner_slot:
+            # 调用方把这只契约精灵也当主精灵列了一遍（同一本体重复）：官方写法不占 ps 条目。
+            # 这里丢掉的是**同一本体的重复身份**，不是另一只主精灵，因此不计入有效主精灵数。
+            entries.pop(target, None)
+            dropped_slots.add(target)
+        used_link_slots.add(target)
+        owner["ar"] = 1                    # 游戏 SpreadPet.R_SUMMON=1（契约与召唤都必须带 ar=1）
+        owner["a"] = {"p": target, "r": race}
     ps = [entries[slot] for slot in sorted(entries)]
+    # ---- 硬不变量：编码后的主精灵数必须等于「有效主精灵数」----
+    expected = len(main_races) - len(dropped_slots)
+    if len(ps) != expected:
+        raise ValueError("阵型代码主精灵数不符：期望 %d 只、实际 %d 只（格号冲突会静默丢主精灵，"
+                         "已中止生成）" % (expected, len(ps)))
     sc = {}
     if hero:
         sc["h"] = {"i": int(hero)}
@@ -307,6 +432,35 @@ def roster_maps_full(src, roster):
     return info, by_base, base_of, bases, full
 
 
+def _code_link_slot(decoded, owner_slot, race):
+    """阵型代码里 `owner_slot` 这一格关联精灵自己站的那一格（`a.p`）。
+
+    优先匹配同一主人格且 raceId 一致的那条 `a`；raceId 对不上时（皮肤/本体差异）退回该主人的
+    第一条 `a`。没有关联、`a.p` 不是合法格号时返回 None（交给调用方按实例格号兜底）。
+    """
+    entries = decoded.get("ps") if isinstance(decoded, dict) else None
+    if not isinstance(entries, list):
+        return None
+    fallback = None
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("p") != owner_slot:
+            continue
+        link = entry.get("a")
+        if not isinstance(link, dict):
+            continue
+        slot = link.get("p")
+        if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot < SLOT_COUNT:
+            continue
+        if fallback is None:
+            fallback = slot
+        try:
+            if int(link.get("r")) == int(race):
+                return slot
+        except (TypeError, ValueError):
+            continue
+    return fallback
+
+
 def inspect_code(src, roster, decoded, info, by_base):
     """按**实际解析出的背包实例**给出一份可读阵容（mains/links/实际 raceId/英雄技候选）。
 
@@ -338,7 +492,15 @@ def inspect_code(src, roster, decoded, info, by_base):
         if pet is None or link_pet is None or not slot.get("link_type"):
             continue
         owner = {"p": slot["slot"], "r": pet["race_id"], "base": slot.get("base_race_id")}
-        linked = {"p": link_pet.get("slot", slot["slot"]), "r": link_pet["race_id"],
+        # **契约/召唤精灵站在哪一格以阵型代码为准**（`a.p`），不能用背包实例的格子号覆盖：
+        # 实例格号来自背包排列，经常正好等于主人格号；一旦回写就会让 code_from_lineup 误判
+        # 「契约与主人同格」，进而把主人自己 pop 掉（2026-12-05 P0 实测 12/12 条候选只剩 5 主）。
+        # 只有代码里没有合法 `a.p`、或它与主人格号冲突时，才退回实例格号（交给 code_from_lineup 重映射）。
+        code_slot = _code_link_slot(decoded, slot["slot"], link_pet.get("race_id"))
+        fallback = link_pet.get("slot", slot["slot"])
+        if code_slot is None or (code_slot == slot["slot"] and fallback != slot["slot"]):
+            code_slot = fallback if code_slot is None else code_slot
+        linked = {"p": code_slot, "r": link_pet["race_id"],
                   "base": info.get(int(link_pet["race_id"]), {}).get("base") or link_pet["race_id"],
                   "name": link_pet.get("name"), "instance_id": link_pet.get("instance_id")}
         links.append({"kind": slot["link_type"], "owner": owner, "linked": linked})
@@ -542,8 +704,78 @@ def _as_int(value):
 #: 官方图鉴 `quality` 字段 → 阶位分（只认客观取值；空串与未收录一律 0）
 QUALITY_TIERS = {"SP": 5, "SSS": 4, "SS": 3, "S": 2, "A": 1}
 
-#: 官方名称里的**时代标记** → 阶位分。`[炫彩]` 是外观（皮肤）标记，不计阶位。
+#: `sign` 里**不是时代**的词（队友/外观/活动标签）。时代词只从「名称前缀命中 + 本表之外」里取。
+SIGN_NON_ERA = frozenset((
+    "皮肤", "BOSS", "BOSS宠", "精英", "神职", "超神", "神属", "传说", "天启", "启元",
+    "七星神", "六星神", "五星神", "元魂觉醒", "双形态", "携同技", "吞噬技", "奥奇",
+))
+#: 外观/活动类名称前缀（`[炫彩]`、`[典藏]`…）：它们**不是时代系列**，不进时代分档表。
+SKIN_MARKS = frozenset(("炫彩", "典藏", "圣品", "绝品", "精品", "珍品", "良品", "限定", "典藏版"))
+
+#: 时代标记 → 阶位分（代码常量）。**改名/新增系列时不需要改这里**：
+#: `_era_tiers(src)` 会从图鉴 `sign` 字段里动态补新词（见该函数说明）。
 ERA_TIERS = {"灵初": 3, "神运": 2, "星迹": 1}
+
+#: 图鉴里查不到 / 记录不完整时的**兜底画像**（REC-2-3，2026-12-05）。
+#:
+#: 背景：12-04 新精灵 `7722 [灵初]圣冕黄金·龙尊` 在旧口径下如果图鉴记录不全就会返回全 0
+#: 空画像，`_substitute` 的机制/阶位两项恒 0，替换退化成「只有属性 + 职业首字 + 战力」。
+#: 现在的兜底口径**只用图鉴里真实存在的字段**（`job` / `attributes` / `quality` / `sign`），
+#: 不编造任何机制标签；拿不到任何字段时仍返回全 0（与旧口径一致，不谎报）。
+FALLBACK_JOB_TIER = {"英雄": 1, "召唤": 1, "龙": 1}
+
+
+#: `_era_tiers` 的记忆化缓存（`{(id(dictionary), 条目数): 时代表}`；`_ref` 抓住对象本体）。
+_ERA_TIER_CACHE = {}
+
+def _era_tiers(src=None):
+    """时代标记 → 阶位分：**代码常量 + 图鉴 `sign` 字段动态推导**（REC-2-3）。
+
+    旧实现只有写死的 `ERA_TIERS = {"灵初": 3, "神运": 2, "星迹": 1}`：官方一改系列名（或新增
+    一代）就整代漏判。现在额外扫描 `<dictionary>[*].sign`（逗号分隔，形如
+    `神职,超神,神属,传说,天启,启元,星迹,神运,灵初,七星神,元魂觉醒`），把**新出现的时代词**
+    追加进表：已知词的档位不变，未知词按「出现次序倒序」排在已知最低档之后（越新档位越高）。
+    返回一份新的 dict（不改模块级常量），同一份 `src` 结果确定。
+    """
+    table = dict(ERA_TIERS)
+    dictionary = (src or {}).get("dictionary") if isinstance(src, dict) else None
+    if not isinstance(dictionary, dict):
+        return table
+    # 记忆化：结果只依赖图鉴内容，按 `(dictionary 对象, 条目数)` 缓存。
+    # 不做这一步的话，每只精灵的画像都要全表扫一遍 orgName（9856 条 × 数十只 = 秒级开销）。
+    cache_key = (id(dictionary), len(dictionary))
+    cached = _ERA_TIER_CACHE.get(cache_key)
+    if cached is not None:
+        _ERA_TIER_CACHE["_ref"] = dictionary              # 抓住对象本体，避免 id 复用错配
+        return dict(cached)
+    # 候选时代词：**名称前缀里出现过、但不在 ERA_TIERS 里**的词才是「新时代」。
+    # 这样「灵初梦之队 / 灵初暗黑 / 星迹女帝」这类队伍标签天然被排除（它们从没当过名前缀），
+    # 而官方真出了 `[神启]`/`[星辉]` 这种新前缀时能自动认出来，不需要改代码。
+    prefixes = {}
+    for record in dictionary.values():
+        if not isinstance(record, dict):
+            continue
+        match = _ERA_MARK.match(str(record.get("orgName") or ""))
+        if not match:
+            continue
+        token = match.group(1).strip()
+        if not token or token in table or token in SIGN_NON_ERA:
+            continue
+        prefixes[token] = prefixes.get(token, 0) + 1
+    # 只认「像时代系列」的前缀：外观/活动标签（[炫彩]、[典藏]…）数量少且不带时代词素。
+    # 判据：① 前缀长度 ≤ 3；② 该前缀在至少 2 条记录里出现；③ 不与外观词表冲突。
+    base = min(table.values()) if table else 0
+    step = 0
+    for token in sorted(prefixes, key=lambda item: (-prefixes[item], item)):
+        if len(token) > 3 or prefixes[token] < 2 or token in SKIN_MARKS:
+            continue
+        step += 1
+        table[token] = max(0, base - step)
+    if len(_ERA_TIER_CACHE) > 8:
+        _ERA_TIER_CACHE.clear()
+    _ERA_TIER_CACHE[cache_key] = dict(table)
+    _ERA_TIER_CACHE["_ref"] = dictionary
+    return table
 
 _ERA_MARK = re.compile(r"^\s*\[([^\]]+)\]")
 
@@ -586,13 +818,17 @@ TIER_DOWN_WEIGHT = 0.9
 TIER_DOWN_CAP = 3.0
 
 
-def _era_of(name):
-    """官方名称 → 时代标记（`[灵初]` 等）；没有标记或标记不在表里返回空串。"""
+def _era_of(name, tiers=None):
+    """官方名称 → 时代标记（`[灵初]` 等）；没有标记或标记不在表里返回空串。
+
+    `tiers` 是 `_era_tiers(src)` 的结果（含从 `sign` 动态推导出来的新词）；缺省用模块常量。
+    """
+    table = tiers if isinstance(tiers, dict) else ERA_TIERS
     match = _ERA_MARK.match(str(name or ""))
     if not match:
         return ""
     mark = match.group(1).strip()
-    return mark if mark in ERA_TIERS else ""
+    return mark if mark in table else ""
 
 
 def _skill_text_of(src, race):
@@ -644,22 +880,91 @@ def _tag_hits(text, rules=None):
     return out
 
 
+def _unit_profile_version(src):
+    """资源版本标识：图鉴 / 技能表 / 词条表的**对象身份 + 条目数**。
+
+    只用于让 `_unit_profile_cache` 在「同一个 `src` 被替换成另一份资源」时失效；
+    对象身份（id）与条目数一起用即可区分，且计算是 O(1)，不扫表。
+    """
+    parts = []
+    for key in ("dictionary", "skills", "entries"):
+        table = src.get(key)
+        if isinstance(table, dict):
+            parts.append("%s:%d:%d" % (key, id(table), len(table)))
+        else:
+            parts.append("%s:-" % key)
+    return "|".join(parts)
+
 def _build_profile(src, race):
-    """本体 → 只读静态画像（`tier`/`tags`/`quality`/`era`/`name`）。"""
+    """本体 → 只读静态画像（`tier`/`tags`/`quality`/`era`/`name`）。
+
+    REC-2-3（2026-12-05）：图鉴记录不完整时**不再返回全 0 空画像**，而是用图鉴里真实存在的
+    字段（`quality` / `sign` / `job` / `attributes`）构造非零兜底画像并标 `profile_fallback=True`；
+    一个字段都拿不到时仍是全 0 画像（不谎报），但也会标 fallback 供报告区分。
+    时代标记同时认「名称前缀」与「`sign` 字段」（见 `_era_tiers`）。
+    """
     dictionary = (src or {}).get("dictionary") or {}
     pet = dictionary.get(str(race)) or {}
     base = _as_int(pet.get("groupRaceId")) or _as_int(race)
     group = dictionary.get(str(base)) or pet
     quality = str(group.get("quality") or pet.get("quality") or "").strip()
     name = str(group.get("orgName") or pet.get("orgName") or "")
-    era = _era_of(name)
-    tier = int(QUALITY_TIERS.get(quality, 0)) + int(ERA_TIERS.get(era, 0))
+    tiers = _era_tiers(src)
+    era = _era_of(name, tiers)
+    fallback = False
+    if not era:
+        era = _era_from_sign(group, tiers) or _era_from_sign(pet, tiers) or ""
+        fallback = bool(era)
+    tier = int(QUALITY_TIERS.get(quality, 0)) + int(tiers.get(era, 0))
+    # 兜底：品质/时代都拿不到时，用官方 `job`（职业名含「英雄/召唤/龙」）给一个最小非零阶位，
+    # 保证「新系列精灵」不会因为图鉴命名规则变化就被打成 0 阶（那会让替换评分整项失效）。
+    if tier <= 0:
+        job = str(group.get("job") or pet.get("job") or "")
+        for prefix, value in FALLBACK_JOB_TIER.items():
+            if prefix in job:
+                tier = value
+                fallback = True
+                break
+        if tier <= 0 and (job or group.get("attributes") or pet.get("attributes")):
+            # 有 job/attributes 但认不出时代与品质：给最低非零阶位（1）。
+            # 这比「0 阶」诚实——0 会让 `_tier_score` 完全失效；1 至少保住「不是最低档」
+            # 的语义，且仍然远低于任何已知时代（星迹=1 已是已知最低，这里只用来区分「有记录」）。
+            tier = 1
+            fallback = True
     text = _skill_text_of(src, race)
     tags = _tag_hits(text)
     if _as_int(group.get("heroSkillNo")) or _as_int(pet.get("heroSkillNo")):
         tags.append("英雄技")
+    if not tags and text:
+        fallback = True
+    if not isinstance(group, dict) or not group:
+        fallback = True
     return {"race": base, "name": name, "quality": quality, "era": era, "tier": tier,
-            "tags": tuple(sorted(tags)), "text_chars": len(text)}
+            "tags": tuple(sorted(tags)), "text_chars": len(text),
+            "profile_fallback": fallback}
+
+
+def _era_from_sign(record, tiers):
+    """`sign` 字段（逗号分隔的时代/系列标记）→ 档位最高的那个已知时代词。
+
+    官方 `sign` 形如 `神职,超神,神属,传说,天启,启元,星迹,神运,灵初,七星神,元魂觉醒`；
+    名称前缀写错了（或新系列没加前缀）时，这里仍能认出时代。队伍/外观类标签
+    （灵初梦之队、灵初暗黑、皮肤）不在 `tiers` 里，会被自动跳过。
+    """
+    if not isinstance(record, dict) or not isinstance(tiers, dict):
+        return ""
+    found = ""
+    best = -1
+    for token in str(record.get("sign") or "").split(","):
+        token = token.strip()
+        if not token or token not in tiers or token in SIGN_NON_ERA:
+            continue
+        value = int(tiers.get(token) or 0)
+        if value > best:
+            best, found = value, token
+    return found
+
+
 
 
 def unit_profile(src, race):
@@ -669,12 +974,22 @@ def unit_profile(src, race):
     绝不抛异常（替换评分不能因为图鉴缺一只就崩）。
     """
     empty = {"race": race, "name": str(race), "quality": "", "era": "", "tier": 0,
-             "tags": (), "text_chars": 0}
+             "tags": (), "text_chars": 0, "profile_fallback": False}
     if not isinstance(src, dict):
         return empty
+    # REC-4-1：画像缓存挂在 `src["_unit_profile_cache"]` 上，**带资源版本标识**。
+    # 版本号由 `_unit_profile_version` 算（图鉴/技能/词条的对象身份 + 条目数）：
+    # 同一个 `src` 换了一份 dictionary（例如测试里替换资源）时会自动失效，不会读到脏画像。
     cache = src.get("_unit_profile_cache")
     if not isinstance(cache, dict):
         cache = {}
+        src["_unit_profile_cache"] = cache
+    # 缓存本身按 `(版本, race)` 两段键存放：`cache[0]` 是版本标识，其余键是 race 字符串。
+    # 版本变了就整份换成新 dict（旧画像自然失效），不会与 race 字符串键混淆。
+    version = _unit_profile_version(src)
+    if cache.get("_version") != version:
+        cache = {}
+        cache["_version"] = version
         src["_unit_profile_cache"] = cache
     key = str(race)
     profile = cache.get(key)
@@ -737,10 +1052,6 @@ def _substitute(bases, by_base, used, target_race, allowed, full=None, power_of=
     target_element = str(target.get("attributes") or "").strip()
     target_job = str(target.get("job") or "").strip()[:1]
     target_profile = unit_profile(src, target_race) if src is not None else None
-    profiles = {}
-    if src is not None:
-        for race in sorted(full if full is not None else ()):  # 只在替换池上算，确定性且省时
-            profiles[race] = unit_profile(src, race)
     powers = {}
     for base in by_base:
         if base in used or base not in allowed or base in protected:
@@ -756,6 +1067,13 @@ def _substitute(bases, by_base, used, target_race, allowed, full=None, power_of=
             powers[base] = float(max(values) if values else 0.0)
     if not powers:
         return None
+    # REC-4-1：画像只给**真正进了替换池**的候选算（`powers` 的键），不再扫全图鉴。
+    # 旧实现遍历 `full` 里全部 ~9800 个本体，但评分循环只用到 `powers` 的键，
+    # 因此这条改动零行为变化，只是把无用的 9000 多次画像换成了有缓存命中的几十次。
+    profiles = {}
+    if src is not None:
+        for race in sorted(powers):
+            profiles[race] = unit_profile(src, race)
     max_power = max(powers.values()) or 1.0
     best, best_key = None, None
     for base in sorted(powers):
@@ -806,6 +1124,29 @@ def substitute_reason(bases, target_race, replacement, full=None, src=None):
     return "；".join(parts)
 
 
+def _note_migration_gap(stats, skeleton, by_base, base_of):
+    """记账守阵迁移失败时「我方缺哪些本体」（REC-2-2，只读统计，不进排序）。
+
+    旧口径迁移失败只留一句 `source_b=0`，看不出是「守阵整只都没有」还是「替换池没料」。
+    这里把缺的主精灵本体逐个记进 `stats["migration_missing_bases"]`（`{本体: 次数}`），
+    并在 `stats["migration_skipped"]` 累加失败次数。
+    """
+    missing = stats.setdefault("migration_missing_bases", {})
+    stats["migration_skipped"] = int(stats.get("migration_skipped") or 0) + 1
+    for item in (skeleton or {}).get("mains") or ():
+        base = None
+        try:
+            base = base_of(item.get("race")) if callable(base_of) else item.get("race")
+        except (TypeError, ValueError):
+            base = item.get("race")
+        try:
+            base = int(base)
+        except (TypeError, ValueError):
+            continue
+        if base in (by_base or {}):
+            continue
+        missing[base] = missing.get(base, 0) + 1
+
 def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of=None, bases=None,
                          allow_substitute=True, hero_priority=HERO_PRIORITY, mode=None, bans=None,
                          full=None, power_of=None):
@@ -843,13 +1184,20 @@ def lineup_from_skeleton(src, roster, skeleton, info=None, by_base=None, base_of
             seat_used.add(base)
         else:
             missing.append(item)
+    # REC-2-4：接通 `_substitute` 的 `protected` 死参——先算出阵容核心位（英雄技授予者 /
+    # 生效通灵师 / 元能技施放者），替换池里一律排除它们，防止「补一只缺的」把核心联动换掉。
+    protected = protected_bases(src, {"mains": mains, "links": [], "hero": skeleton.get("hero"),
+                                      "psychic": skeleton.get("psychic"),
+                                      "transforms": skeleton.get("transforms")},
+                                info=info, base_of=base_of, by_base=by_base)
     substitutions = 0
     for item in missing:
         base = base_of(item["race"]) if allow_substitute else None
         replacement = None
         if allow_substitute:
             replacement = _substitute(bases, by_base, seat_used, base or item["race"], allowed_bases,
-                                      full=full, power_of=power_of, src=src)
+                                      full=full, power_of=power_of, src=src,
+                                      protected=protected)
         if replacement is None:
             return None, ["缺少本体 %s 且找不到可用替换" % (base or item["race"])]
         seat_used.add(replacement)
@@ -944,6 +1292,76 @@ def _name_of(bases, race):
     record = _record_of(bases, race)
     return record.get("orgName") or record.get("name") or str(race)
 
+
+def protected_bases(src, lineup, info=None, base_of=None, by_base=None):
+    """阵容里**必须保护的核心位** → 本体 raceId 集合（REC-2-4，2026-12-05）。
+
+    三类核心联动都由「谁在场」决定，一旦被替换就整段失效：
+
+    1. **英雄技授予者**：`hero_candidates` 判定的可授予者（通常只有 1–2 只），换了英雄技就没了；
+    2. **生效通灵师**：带 `psychicsSkillNo` 的精灵，通灵技绑定在它身上；
+    3. **元能技（元素/赋能/幻元）施放者**：`transforms` 里 `slot` 指向的那一格的原型。
+
+    `_substitute` 的 `protected` 参数一直是**死参**（三处调用都没传），这里把它接通：
+    被保护的本体绝不进替换池。找不到对应本体时只是少保护一个，绝不抛错。
+    """
+    out = set()
+    info = info if isinstance(info, dict) else {}
+    by_base = by_base if isinstance(by_base, dict) else {}
+
+    def _base(race):
+        try:
+            if callable(base_of):
+                value = base_of(race)
+                return int(value) if value is not None else None
+            return int(race)
+        except (TypeError, ValueError):
+            return None
+
+    mains = list((lineup or {}).get("mains") or ())
+    hero = (lineup or {}).get("hero")
+    if hero:
+        try:
+            entries = [{"p": item.get("slot"), "r": item.get("race")} for item in mains]
+            granted, _all_skills = lineup_mod.hero_candidates(
+                src, lineup_mod.hero_grantor_entries(entries))
+            for entry in granted.get(int(hero)) or ():
+                slot = _slot_of_where(entry)
+                if slot is None:
+                    continue
+                for item in mains:
+                    if item.get("slot") == slot:
+                        base = _base(item.get("race"))
+                        if base is not None:
+                            out.add(base)
+        except (KeyError, TypeError, ValueError):
+            pass
+    try:
+        psychic = int((lineup or {}).get("psychic") or 0)
+    except (TypeError, ValueError):
+        psychic = 0
+    if psychic:
+        for item in mains:
+            if _psychic_of(src, item.get("race")) == psychic:
+                base = _base(item.get("race"))
+                if base is not None:
+                    out.add(base)
+    for item in (lineup or {}).get("transforms") or ():
+        slot = item.get("slot")
+        if slot is None:
+            continue
+        for main in mains:
+            if main.get("slot") == slot:
+                base = _base(main.get("race"))
+                if base is not None:
+                    out.add(base)
+    return out
+
+
+def _slot_of_where(text):
+    """授予者描述串「3 号格 星光入怀·路因加德」→ 格号（0 基）；解析不出返回 None。"""
+    match = re.match(r"^\s*(\d+)\s*号格", str(text or ""))
+    return int(match.group(1)) if match else None
 
 def _granted_for(src, mains, links):
     """按骨架里的**本体**粗算英雄技授予者（真伪留给 `_validate_decoded_formation` 复核）。"""
@@ -1072,6 +1490,43 @@ def lineup_of_code(decoded):
 
 
 
+def _main_count(decoded):
+    """解码结构里的主精灵数（`ps` 条目数）。"""
+    ps = decoded.get("ps") if isinstance(decoded, dict) else None
+    return len(ps) if isinstance(ps, list) else 0
+
+
+def effective_main_count(mains, links=()):
+    """调用方给的「主精灵规格」里真正会进 `ps` 的主精灵数（供不变量对照）。
+
+    口径与 `code_from_lineup` 一致：同一格号重复给只算 1 只；契约/召唤精灵不占 `ps` 条目，
+    所以当某条契约/召唤的格号正好等于某只主精灵格号、本体也相同时，那只主精灵的重复身份
+    不计入（这是官方写法要求，不是静默丢单位）。这里**只做记账**，格号冲突由
+    `code_from_lineup` 自行重映射或抛 ValueError。
+    """
+    slots = {}
+    for item in mains or ():
+        try:
+            slot = int(item["slot"])
+            race = int(item["race"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        slots[slot] = race
+    returned = set()
+    for item in links or ():
+        kind = item.get("kind") or "契约"
+        if kind == "神使":
+            continue
+        try:
+            slot = int(item["slot"])
+            race = int(item["race"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if slots.get(slot) == race:
+            returned.add(slot)
+    return max(0, len(slots) - len(returned))
+
+
 def _count_errors(decoded, rule):
     """模式上阵上限硬校验（主精灵 <= main_limit、契约/召唤 <= link_limit）。"""
     if rule is None:
@@ -1114,13 +1569,16 @@ def _sanitize_bans(src, current, bans, base_of, by_base, bases, notes, full=None
         base = base_of(item.get("race"))
         if base is not None and base not in blocked:
             used.add(base)
+    # REC-2-4：禁用名单替换也要避开核心位（英雄技授予者/通灵师/元能技施放者）
+    protected = protected_bases(src, current, base_of=base_of, by_base=by_base)
     kept = []
     for item in current.get("mains") or ():
         base = base_of(item.get("race"))
         if base is not None and base in blocked:
             slot = item.get("slot", -1)
             replacement = _substitute(full or bases, by_base, used, base, allowed,
-                                      full=full, power_of=power_of)
+                                      full=full, power_of=power_of, src=src,
+                                      protected=protected)
             if replacement is None:
                 notes.append("禁用名单：%d 号格 %s 没有可用替换，已去掉"
                               % (slot + 1, _name_of(full or bases, base)))
@@ -1190,7 +1648,7 @@ def _owned_power_of(by_base, base_of=None):
 
 
 def validate_lineup(src, roster, lineup, base_of=None, mode=None, bans=None, power_of=None,
-                    require_full=False, affix=None):
+                    require_full=False, affix=None, maps=None):
     """阵容规格 → (阵型代码, 解码结构, notes, errors, 修复后的阵容)；逐个去掉可选部件直到通过门禁。
 
     Phase 4：给 mode 时按模式上阵上限裁剪（传奇 5+1 先裁到 5 主），并按禁用名单剔除/替换
@@ -1199,6 +1657,11 @@ def validate_lineup(src, roster, lineup, base_of=None, mode=None, bans=None, pow
 
     Phase 2：require_full=True 时要求**满编**（主精灵数 == 规则上限），欠编直接判不合法；
     affix 给定时写进阵型代码的 a 字段（评估口径与交付口径一致）。
+
+    REC-4-1（2026-12-05，零漂移性能优化）：`maps` 可以接收调用方**已经建好**的
+    `(info, by_base, base_of, bases, full)`（`roster_maps_full` 的返回值）。候选生成热路径
+    上每套候选都要过这一层校验，而 `roster_maps_full` 每次约 30 ms；复用后不再重复重建。
+    传 None 时行为与旧实现逐位相同（自己建一份）。
     """
     from . import arena_config
 
@@ -1210,13 +1673,21 @@ def validate_lineup(src, roster, lineup, base_of=None, mode=None, bans=None, pow
     if not current["mains"]:
         return None, None, [], ["阵里没有主精灵"], current
     notes = []
-    maps = None
-    full = None
     info = by_base = bases = None
-    if ((_rule is not None and len(current["mains"]) > _rule.main_limit)
-            or not _bans.is_empty() or require_full):
-        info, by_base, base_of_fn, bases, full = roster_maps_full(src, roster)
+    full = None
+    preset_maps = maps if isinstance(maps, (tuple, list)) and len(maps) == 5 else None
+    need_maps = ((_rule is not None and len(current["mains"]) > _rule.main_limit)
+                 or not _bans.is_empty() or require_full)
+    if need_maps:
+        if preset_maps is not None:
+            info, by_base, base_of_fn, bases, full = preset_maps
+        else:
+            info, by_base, base_of_fn, bases, full = roster_maps_full(src, roster)
         base_of = base_of or base_of_fn
+    elif preset_maps is not None:
+        # 不需要裁剪/禁选时可能用到 full（例如替换理由），但绝不重复建图鉴索引
+        full = preset_maps[4]
+        base_of = base_of or preset_maps[2]
     if _rule is not None:
         if power_of is None and by_base is not None:
             power_of = _owned_power_of(by_base, base_of)
@@ -1244,6 +1715,13 @@ def validate_lineup(src, roster, lineup, base_of=None, mode=None, bans=None, pow
         errors = lineup_mod._validate_decoded_formation(src, code, roster, None, warnings=notes,
                                                         mode=_mode, bans=_bans)
         errors += _count_errors(decoded, _rule)
+        # REC-1 硬不变量：编码后的主精灵数**不得少于**输入的有效主精灵数。
+        # 少一只就是「静默丢单位」——宁可把这套判不合法（候选生成阶段跳过它），也绝不收下残阵。
+        expected_mains = effective_main_count(current["mains"], current["links"])
+        encoded_mains = _main_count(decoded)
+        if encoded_mains < expected_mains:
+            errors.append("阵型代码丢了主精灵：输入有效主精灵 %d 只，编码后只有 %d 只"
+                          % (expected_mains, encoded_mains))
         if not errors:
             return code, decoded, notes, [], current
         text = "；".join(str(item) for item in errors)
@@ -1313,6 +1791,9 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
              "underfull": {"capture": 0, "template": 0, "backfilled": 0},
              "mode": _mode, "bans": _bans.to_dict()}
     power_of = _owned_power_of(by_base, base_of)
+    # REC-4-1：把已经建好的图鉴索引/背包映射交给 validate_lineup 复用，
+    # 每套候选因此省掉一次 roster_maps_full（约 30 ms × 候选数）。
+    cand_maps = (info, by_base, base_of, bases, full)
     candidates, seen = [], set()
     code_affix = 0 if affix is None else int(affix)
 
@@ -1391,11 +1872,15 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                 stats["underfull"]["template"] += 1
                 skip("模板主精灵不足 %d/%d（缺编）" % (len(lineup["mains"]), main_limit))
                 continue
+            # REC-3-4（2026-12-05）：来源 A/C 的**每条码保留自己解码出的 a 档位**（不再静默改成
+            # 评估全局 affix）。`code_affix` 只有在调用方显式给了 affix 时才是整数，那时一律照用。
+            source_affix = code_affix if affix is not None else (decoded.get("a") or 0)
             code, final, notes, errors, _repaired = validate_lineup(src, roster, lineup, base_of,
                                                                      mode=_mode, bans=_bans,
                                                                      power_of=power_of,
                                                                      require_full=True,
-                                                                     affix=code_affix)
+                                                                     affix=source_affix,
+                                                                     maps=cand_maps)
             notes = lineup_notes + notes
             if code is None:
                 skip("模板不合法：%s" % (errors[0] if errors else ""))
@@ -1410,8 +1895,40 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                 stats["source_a"] += 1
             stats["repairs"] += 1 if notes else 0
             add(_candidate(code, final, "benchmark" if is_benchmark else "template", label,
-                           meta, notes, affix=code_affix))
+                           meta, notes, affix=source_affix))
+            if is_benchmark:
+                stats.setdefault("benchmark_affixes", {})[label] = source_affix
             log("%s 已收（%s）" % (label, "有修复" if notes else "原样可用"))
+
+    # ---- 欠编模板优先补位（REC-2-1）-----------------------------------
+    # 旧口径把模板补位放在**守阵迁移之后**，而守阵迁移通常一上来就把 max_candidates 占满，
+    # 于是「本人模板缺编 → 补到满编」这条路径在 fast 档永远排不上（实测 squeeas 场
+    # `underfull.template=8 / backfilled=0`）。这里先给模板留 `TEMPLATE_BACKFILL_RESERVE` 席，
+    # 补到场景 `main_limit`（经典/排位 6、传奇 5）——不是止步于 5 只。
+    template_reserve = int(TEMPLATE_BACKFILL_RESERVE)
+    if underfull_templates and main_limit is not None and template_reserve > 0:
+        for plan, _idx, _raw, base_notes in list(underfull_templates):
+            if template_reserve <= 0 or len(candidates) >= max_candidates:
+                break
+            filled, fill_notes = backfill_lineup(plan, full, by_base, base_of, main_limit,
+                                                 power_of=power_of, src=src)
+            if filled is None or len(filled["mains"]) < main_limit:
+                continue
+            code, final, repair_notes, errors, _repaired = validate_lineup(
+                src, roster, filled, base_of, mode=_mode, bans=_bans, power_of=power_of,
+                require_full=True, affix=code_affix, maps=cand_maps)
+            if code is None:
+                continue
+            notes = list(base_notes) + list(fill_notes) + list(repair_notes or ())
+            if not add(_candidate(code, final, "template", "模板补位",
+                                   {"code": None, "index": None, "backfilled": True}, notes,
+                                   affix=code_affix)):
+                continue
+            underfull_templates.remove((plan, _idx, _raw, base_notes))
+            stats["underfull"]["backfilled"] += 1
+            stats["source_a"] += 1
+            template_reserve -= 1
+            log("模板补位 已收（补到 %d 主）" % main_limit)
 
     # ---- 来源 B：高分守阵迁移 ----------------------------------------
     underfull_capture = []
@@ -1431,6 +1948,8 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                                                  hero_priority=priority, mode=_mode, bans=_bans,
                                                  full=full, power_of=power_of)
             if lineup is None:
+                # REC-2-2：守阵迁移失败要能解释「我方没有哪些本体」（旧口径只有一个 source_b=0）
+                _note_migration_gap(stats, skeleton, by_base, base_of)
                 skip(notes[0] if notes else "守阵无法迁移")
                 continue
             stats["substitutions"] += sum(1 for note in notes if "替换为" in note)
@@ -1438,9 +1957,13 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
             if len(lineup["mains"]) < min_mains:
                 skip("迁移后的主精灵不足 %d 只" % min_mains)
                 continue
+            # REC-3-4：守阵迁移保留**守阵自身**的阵型加成（Skeleton.affix = 守阵 addpi），
+            # 与来源 A 的「保留原码 a」同一条口径；显式 affix 时才统一覆写。
+            source_affix = (code_affix if affix is not None
+                            else int(skeleton.get("affix") or 0))
             code, final, repair_notes, errors, _repaired = validate_lineup(
                 src, roster, lineup, base_of, mode=_mode, bans=_bans, power_of=power_of,
-                require_full=True, affix=code_affix)
+                require_full=True, affix=source_affix, maps=cand_maps)
             if code is None:
                 if main_limit is not None and len(lineup["mains"]) < main_limit:
                     underfull_capture.append((dict(lineup), notes + list(repair_notes or ()),
@@ -1458,7 +1981,7 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                               {"task": template["task"], "uid": template["uid"],
                                "name": template["name"], "rank": template["rank"],
                                "buff_id": template["buff_id"], "affix": skeleton.get("affix")},
-                              notes, affix=code_affix)
+                              notes, affix=source_affix)
             stats["source_b"] += 1
             stats["repairs"] += 1 if repair_notes else 0
             add(cand)
@@ -1484,9 +2007,11 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
                                                    if template["rank"] is not None else "?",
                                                    template["name"] or template["uid"]))
             notes = list(base_notes) + list(fill_notes)
+            # 补位是「原来不合法/缺编的残阵」，档位按本次评估口径（显式 affix 或 0）；
+            # 来源 A/B 的满编候选各自保留原码/守阵档位，见上面两处 source_affix。
             code, final, repair_notes, errors, _repaired = validate_lineup(
                 src, roster, filled, base_of, mode=_mode, bans=_bans, power_of=power_of,
-                require_full=True, affix=code_affix)
+                require_full=True, affix=code_affix, maps=cand_maps)
             if code is None:
                 skip("补位后仍不合法：%s" % (errors[0] if errors else ""))
                 continue
@@ -1514,6 +2039,16 @@ def generate_candidates(src, roster, capture_dir=None, opponent=None, template_c
     stats["hero_skills"] = _counting(candidate["lineup"]["hero"] for candidate in candidates)
     stats["psychic_skills"] = _counting(candidate["lineup"]["psychic"] for candidate in candidates)
     stats["warnings"] = list(stats.get("capture", {}).get("warnings") or ())
+    # REC-2-2：守阵迁移明细（跳过次数 + 缺哪些本体），便于报告解释 source_b 的读数
+    stats.setdefault("migration_missing_bases", {})
+    stats["migration_skipped"] = int(stats.get("migration_skipped") or 0)
+    stats["source_b_count"] = int(stats.get("source_b") or 0)
+    # REC-1：交付候选的主精灵数分布（`0/12 条 5 主` 这类回归一眼可见）
+    main_counts = {}
+    for candidate in candidates:
+        count = len((candidate.get("lineup") or {}).get("mains") or ())
+        main_counts[count] = main_counts.get(count, 0) + 1
+    stats["main_counts"] = dict((str(key), value) for key, value in sorted(main_counts.items()))
     return candidates, stats
 
 
@@ -1543,6 +2078,12 @@ def backfill_lineup(plan, full, by_base, base_of, main_limit, power_of=None, src
     free_slots = [slot for slot in range(SLOT_COUNT) if slot not in occupied]
     if not free_slots:
         return None, ["没有空位可以补位"]
+    # REC-2-4：补位同样避开核心位（英雄技授予者 / 生效通灵师 / 元能技施放者）。
+    # 这里的 core（hero/psychic/transforms）来自原 plan，与 `mains` 一起判定谁是核心。
+    protected = protected_bases(src, {"mains": mains, "links": plan.get("links") or (),
+                                      "hero": plan.get("hero"), "psychic": plan.get("psychic"),
+                                      "transforms": plan.get("transforms") or ()},
+                                base_of=base_of, by_base=by_base)
     guard = 0
     while len(mains) < int(main_limit) and allowed:
         guard += 1
@@ -1563,7 +2104,8 @@ def backfill_lineup(plan, full, by_base, base_of, main_limit, power_of=None, src
                     probe_race = race
                     break
         replacement = _substitute(full or {}, by_base, used, probe_race, allowed,
-                                  full=full, power_of=power_of, src=src)
+                                  full=full, power_of=power_of, src=src,
+                                  protected=protected)
         if replacement is None:
             break
         slot = free_slots.pop(0)

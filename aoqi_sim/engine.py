@@ -2434,7 +2434,11 @@ class Engine(object):
         """连击/二段连击：本次出手后立即再出手（连续出手中不叠加）；连携：加一次待发连携。"""
         if kind in ("连击", "二段连击"):
             pending = [k for x, k in self.pending_extra if x == uid and k in ("连击", "二段连击")]
-            if self.acting_extra in ("连击", "二段连击") or pending:
+            # 2026-12-05（SIM-3.2）：守卫从「正在打连击」放宽到「任何额外出手」。官方词条
+            # [连击]＝「额外出手1次（在连续多次出手时无法叠加）」；bi_44822779129 真机
+            # #13–#15 是「立即出手 → 连击 → 连携」3 连（#16 已换 0:2176），而旧守卫在
+            # 连携那一击里仍会再发一份连击，种子 10/11 实测 4 连。与「连续出手」的守卫同口径。
+            if self.acting_extra or pending:
                 self._emit({"type": "效果", "effect": "额外出手", "unit": uid, "kind": kind,
                             "note": "连续出手时连击无法叠加", "source": source})
                 return

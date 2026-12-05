@@ -780,6 +780,8 @@ def _arena_adjust_plugins(src, units, scene, warnings, battle=None):
 
 
 ELEMENT_SKILLS = {
+    # 2026-11-24 裁定「全阵 = 敌我双方」维持不变（2026-12-05 SIM-3.1 只改挂载的附加状态，见
+    # _mount_element_plugins：跨队单位只继承[元素活化]，不继承带「状态给予者」的[至元御寰]）。
     507396: {"element": "27", "target": "全阵神无极", "scope": "all", "name": "灵初元素极转换技",
               "text": "1.将1位精灵的属性变为神无极；\n2.令全阵神无极精灵获得[元素活化]，并获得[至元御寰]（持续3个大回合）",
               "extra_statuses": (("元素活化", None, None),
@@ -1093,8 +1095,18 @@ def _mount_element_plugins(src, units, casts, warnings):
             key = (unit.get("uid"), skill_id)
             if key in mounted:
                 continue
-            plugin = _element_skill_plugin(skill_id, unit.get("uid"), skill,
-                                           giver=chosen.get("caster_uid"))
+            # 2026-12-05（SIM-3.1）：「全阵」的跨队挂载保留（2026-11-24 裁定），但只继承
+            # [元素活化] 这类无主属性；带「状态给予者」的附加状态（507396 的[至元御寰]）必须是
+            # **本方**施放者发的，否则敌阵单位每次大回合首次出手都会给我方元素极 +1 层，第 6 层
+            # 提前一个己阵完整回合（bi_44823716180 锁到真实正常出手的 1:1566；bi_44823275013 锁到
+            # 1:2445）。双证消融：跨队不继承[至元御寰]后，5013 的锁 {1:2422, 1:1554} 与真实逐个相同。
+            cross_team = chosen.get("team") != unit.get("team")
+            mount_skill = skill
+            if cross_team and skill.get("extra_statuses"):
+                mount_skill = dict(skill, extra_statuses=(),
+                                   text=(skill.get("text") or "") + "\n（跨队挂载：只保留[元素活化]，不继承[至元御寰]）")
+            plugin = _element_skill_plugin(skill_id, unit.get("uid"), mount_skill,
+                                           giver=None if cross_team else chosen.get("caster_uid"))
             plugins = unit.setdefault("plugins", [])
             if not any(isinstance(item, dict) and item.get("id") == plugin["id"] for item in plugins):
                 plugins.append(plugin)
@@ -3332,8 +3344,93 @@ def _restore_cppl_carries(src, placed, pet_of_instance, units, progressions, war
                         % (owner["uid"], uid, race))
 
 
+# ================================================================ 未拥有格子的降级装配（SIM-2）
+#
+# 背包快照（output/roster.json）常常早于战报：12-04 新精灵 7722 在 11-29 的背包里根本没有实例，
+# 旧行为是「整只跳过」，于是整队少一只主精灵、全队速度从 7669 跌到 6201、先手直接翻转
+# （bi_44822651087）。这里按官方图鉴 + 养成模板 5 降级装配：保留格号/技能/关联关系，
+# 面板取模板 5（不是真实养成，只在报告里标明），默认策略仍是旧行为 "drop"。
+UNOWNED_POLICIES = ("drop", "template")
+UNOWNED_TEMPLATE_ID = 5
+# 降级单位的合成实例号：从 800 万起顺延，避开真实背包实例（本机最大 2234）。
+UNOWNED_INSTANCE_BASE = 8000000
+
+
+def _normalize_unowned_policy(value):
+    """unowned_policy 归一：只接受 drop / template；None 与空串按 drop（旧行为）。"""
+    policy = "drop" if value in (None, "") else str(value).strip()
+    if policy not in UNOWNED_POLICIES:
+        raise ValueError("unowned_policy 只能是 %s（收到 %r）" % ("、".join(UNOWNED_POLICIES), value))
+    return policy
+
+
+def _unowned_race_base(src, race):
+    """raceId → 模板配方键（皮肤/形态归到本体）；非整数原样返回。"""
+    try:
+        value = int(race)
+    except (TypeError, ValueError):
+        return race
+    try:
+        return int(template_key(value, src.get("dictionary") or {}))
+    except (TypeError, ValueError):
+        return value
+
+
+def _next_unowned_instance_id(used):
+    """合成实例号：从 800 万起顺延，保证本次输入内唯一（真实背包实例最大只到四位数）。"""
+    value = UNOWNED_INSTANCE_BASE
+    while value in used:
+        value += 1
+    used.add(value)
+    return value
+
+
+def _linked_slot_of(slots, owner):
+    """关联精灵自己的格号：同格携带就是主人格；独立占格取那个同本体的格子。"""
+    for other in slots:
+        if other is owner:
+            continue
+        if other.get("base_race_id") == owner.get("link_base_race_id") and other.get("pet") is not None:
+            return other["slot"]
+    return owner["slot"]
+
+
+def _unowned_pet(race, base_race, slot, instance_id, name):
+    """未拥有格子 → 合成「背包记录」：只带装配需要的身份字段，raw 为空（没有真实养成）。"""
+    return {"instance_id": int(instance_id), "race_id": int(race), "base_race_id": int(base_race),
+            "name": name or "", "power": None, "raw": {}, "slot": int(slot), "unowned": True}
+
+
+def _unowned_template_unit(src, race, slot, fighter_id, warnings, where):
+    """官方图鉴 + 养成模板 5 → 降级战斗单位；模板不可用时返回 (None, None)。
+
+    目标若是皮肤，模板面板先按本体算（template_panel 的组键就是本体），图鉴里缺皮肤记录时
+    再整体退回本体，绝不因为「背包没有」就让整只单位消失。
+    """
+    from .lineup import _unit_skeleton
+
+    base = _unowned_race_base(src, race)
+    template = template_panel(src, race, UNOWNED_TEMPLATE_ID, wildcard_converted=False)
+    if template.get("panel") is None and base != int(race):
+        fallback = template_panel(src, base, UNOWNED_TEMPLATE_ID, wildcard_converted=False)
+        if fallback.get("panel") is not None:
+            warnings.append("%s：图鉴缺 %s 的模板面板，按本体 %s 的模板 5 降级" % (where, race, base))
+            template = fallback
+    if template.get("panel") is None:
+        warnings.append("%s：%s 未拥有，且图鉴里没有可用的养成模板 5，无法降级装配（仍按旧行为跳过）"
+                        % (where, race))
+        return None, None
+    for note in template.get("warnings") or []:
+        warnings.append("%s：%s" % (where, note))
+    unit = _unit_skeleton(src, {"p": slot, "r": int(race)}, 0, fighter_id, _panel_keys(template["panel"]))
+    if unit.get("element") is None:
+        unit["element"] = _dictionary_element(src, base)
+    unit["panel_source"] = {"来源": "未拥有·按养成模板 %d 降级装配" % UNOWNED_TEMPLATE_ID}
+    unit["unowned_degraded"] = True
+    return unit, template.get("codes") or {}
+
 def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, entry_ids=(), handler_races=(),
-                   plugins=None, extras=None, panel_info=None, element_casts=()):
+                   plugins=None, extras=None, panel_info=None, element_casts=(), unowned_policy="drop"):
     """阵型代码 + 背包导出 + 敌方阵容 → BattleInput。
 
     站位、关联关系、英雄技来自阵型代码；面板来自背包。同一本体有多只时默认取战斗力最高者，
@@ -3345,11 +3442,19 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     `extras` 是 PVP 我方按**实例 ID**给出的附加项（`{实例ID: {"schemes"/"scheme"/"panel_override"/"plugins"}}`，
     第五点 P06/P08）：方案替换对应来源、覆盖替换面板字段，与试用侧同一顺序；`panel_info` 传入 dict 时
     写入每个实例的最终面板与插件明细，供 `/api/unit-preview` 复用同一构建结果。
+
+    `unowned_policy` 只影响「阵型代码里的精灵不在背包快照里」这一种情况：默认 `"drop"`（旧行为：
+    警告并跳过，推荐器「不能上阵未拥有精灵」依赖它）；`"template"` 时按官方图鉴 + 养成模板 5
+    降级装配，保留格号/速度/技能与关联契约/神使，并把结构化记录写进 `sources.unowned_degraded`
+    （战报校准/PVP 诊断用；bi_44822651087 因此不再丢 7722、先手不再翻转）。
     """
+    policy = _normalize_unowned_policy(unowned_policy)
     decoded = decode(code)
     info = race_info(src["dictionary"])
     pets = list(roster.get("pets") or [])
     by_base = pets_by_base(pets, info)
+    # 未拥有降级装配用的合成实例号池（真实背包实例号一个都不碰）
+    used_instance_ids = {p.get("instance_id") for p in pets if p.get("instance_id") is not None}
     # `instance_choice` 只对**阵型里真的用到的本体**生效（键是皮肤归一后的本体 raceId）。
     # 编辑页换人/换形态后可能留下旧本体的选择：那些键直接忽略，不能因为一条陈旧映射
     # 就把整份阵型判死（否则每次单位预览都会报「背包里实例 X 的本体是 Y，不是 Z」）。
@@ -3383,6 +3488,7 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
     slots, warnings = build_slots(decoded, by_base, info, avoid)
     units, placed, progressions = [], {}, {}
     pet_of_instance = {}                             # 实例ID → 背包记录（cppl 天觉恢复要用）
+    unowned_degraded = []                            # 未拥有、按模板 5 降级的结构化记录（SIM-2）
 
     def take_progression(pet, unit, detail=None):
         """把单位最终生效的三类养成编码交给装配：**必须用 `_roster_unit` 返回的最终 codes**。
@@ -3399,9 +3505,18 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
                                      "badge": final.get("badge")}
 
     def build_one(pet, slot):
-        """按实例 ID 取附加项；返回 (单位, 预览明细)。"""
+        """按实例 ID 取附加项；返回 (单位, 预览明细)。未拥有的降级记录走模板 5 分支。"""
         extra = (extras or {}).get(pet["instance_id"])
         detail = {}
+        if pet.get("unowned"):
+            unit, codes = _unowned_template_unit(src, pet["race_id"], slot, pet["instance_id"],
+                                                 warnings, "%d 号格" % slot)
+            detail.update({"codes": codes, "panel": (unit or {}).get("panel"),
+                           "panel_source": dict((unit or {}).get("panel_source") or {}),
+                           "override": {}, "scheme_used": None, "extras": extra, "unowned": True})
+            if unit is not None:
+                pet_of_instance[pet["instance_id"]] = pet
+            return unit, detail
         unit = _roster_unit(src, pet, slot, warnings, extra=extra, cfg_out=detail)
         detail["extras"] = extra
         pet_of_instance[pet["instance_id"]] = pet
@@ -3414,19 +3529,48 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
         if s["base_race_id"] is None:
             continue
         if s["pet"] is None:
-            warnings.append("%d 号格的 %s 未拥有，已跳过" % (s["slot"], s["base_name"]))
-            continue
+            if policy != "template":
+                warnings.append("%d 号格的 %s 未拥有，已跳过" % (s["slot"], s["base_name"]))
+                continue
+            synthetic = _unowned_pet(s["base_race_id"],
+                                     _unowned_race_base(src, s["base_race_id"]), s["slot"],
+                                     _next_unowned_instance_id(used_instance_ids), s["base_name"])
+            s["pet"] = synthetic
         if s["pet"]["instance_id"] in placed:
             continue
         unit, detail = build_one(s["pet"], s["slot"])
+        if unit is None:
+            if s["pet"].get("unowned"):
+                s["pet"] = None                 # 模板不可用：退回旧行为，别让关联循环拿到空位
+            continue
+        if s["pet"].get("unowned"):
+            unowned_degraded.append({"slot": s["slot"], "race": int(s["base_race_id"]),
+                                    "base_race": int(s["pet"]["base_race_id"]),
+                                    "name": s["base_name"],
+                                    "reason": "背包快照里没有该精灵，已按养成模板 5 降级装配"})
+            warnings.append("%d 号格的 %s 未拥有，已按模板 5 降级装配（面板不是真实养成）"
+                            % (s["slot"], s["base_name"]))
         units.append(unit)
         placed[s["pet"]["instance_id"]] = unit
         take_progression(s["pet"], unit, detail)
         if panel_info is not None:
             panel_info[s["pet"]["instance_id"]] = detail
     for s in slots:
-        if not s["link_type"] or s["link_pet"] is None or s["pet"] is None:
+        if not s["link_type"] or s["pet"] is None:
             continue
+        if s["link_pet"] is None:
+            if policy != "template" or s["link_base_race_id"] is None:
+                continue
+            link_slot = _linked_slot_of(slots, s)
+            s["link_pet"] = _unowned_pet(int(s["link_base_race_id"]),
+                                        _unowned_race_base(src, s["link_base_race_id"]), link_slot,
+                                        _next_unowned_instance_id(used_instance_ids), s["link_name"])
+            warnings.append("%d 号格的关联精灵 %s 未拥有，已按模板 5 降级装配（面板不是真实养成）"
+                            % (s["slot"], s["link_name"]))
+            unowned_degraded.append({"slot": link_slot, "race": int(s["link_base_race_id"]),
+                                    "base_race": int(s["link_pet"]["base_race_id"]),
+                                    "name": s["link_name"],
+                                    "reason": "关联精灵未拥有，已按养成模板 5 降级装配"})
         kind = s["link_type"]
         if kind == "神使":
             kind = carry_kind(src, s["pet"]["race_id"], s["link_pet"]["race_id"])
@@ -3441,7 +3585,11 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
         owner = placed[s["pet"]["instance_id"]]
         linked = placed.get(s["link_pet"]["instance_id"])
         if linked is None:                    # 与主体同格的关联精灵（神使）
-            linked, detail = build_one(s["link_pet"], s["slot"])
+            link_slot = s["link_pet"].get("slot") if s["link_pet"].get("unowned") else s["slot"]
+            linked, detail = build_one(s["link_pet"], link_slot if link_slot is not None else s["slot"])
+            if linked is None:
+                s["link_pet"] = None         # 模板不可用：退回旧行为（不建立关联）
+                continue
             units.append(linked)
             placed[s["link_pet"]["instance_id"]] = linked
             take_progression(s["link_pet"], linked, detail)
@@ -3491,6 +3639,9 @@ def from_formation(src, code, roster, lineup, instance_choice=None, scene=None, 
                "handler_aliases": handler_aliases, "power_max": power_max_sources}
     if hero_sources:
         sources["hero_skill"] = hero_sources
+    if unowned_degraded:
+        # 未拥有降级装配的结构化记录（SIM-2）：报告与 pvp_calibration 诊断按它单列
+        sources["unowned_degraded"] = unowned_degraded
     return {"version": 1, "units": units + enemy,
             "heroes": {"0": hero_entry(src, hero_sid), "1": copy.deepcopy(lineup.get("hero"))},
             "scene": battle_scene, "sources": sources}, warnings

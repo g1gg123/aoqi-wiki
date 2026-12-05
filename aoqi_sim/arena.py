@@ -516,14 +516,47 @@ def _finalize(bucket):
     return task
 
 
-def load(capture_dir, name=None):
+#: `load` 的进程内记忆化缓存：键 = `(目录, 文件名过滤, 文件签名)`。
+#:
+#: REC-4-1（2026-12-05）：推荐链路会**解析两次** capture/（`recommend.select_opponent` 一次、
+#: `candidates.capture_templates` 一次），每次都要重新读盘 + 合并 184 条守阵。这里按
+#: `(目录路径, 文件名, 每个文件的 name+size+mtime 签名)` 做一次轻量记忆化：文件没变就复用，
+#: 采集文件更新（重跑抓取）后签名变化会自动失效，不会读到旧数据。
+#: 返回的是**同一份对象的浅拷贝**（顶层 dict 新对象、`tasks`/`files` 共用），调用方只读不写。
+_LOAD_CACHE = {}
+_LOAD_CACHE_MAX = 8
+
+
+def clear_load_cache():
+    """清空 `load` 的记忆化缓存（采集目录内容变化后由测试/工具调用）。"""
+    _LOAD_CACHE.clear()
+
+
+def _load_signature(found):
+    """采集文件清单 → 可比对的签名（名字 + 大小 + mtime；顺序按名字排，与扫描顺序无关）。"""
+    parts = []
+    for entry in sorted(found.get("files") or (), key=lambda item: str(item.get("name"))):
+        parts.append("%s|%s|%s|%s" % (entry.get("name"), entry.get("size"),
+                                      entry.get("mtime"), entry.get("format")))
+    return tuple(parts)
+
+
+def load(capture_dir, name=None, use_cache=True):
     """读 capture 目录下全部（或指定）采集文件并合并成 7 个任务。
 
     `name` 为空 = 合并全部；否则只读该文件（显示名 `capture/xxx.json`，或相对 capture/ 的路径）。
     返回 `{"capture_dir", "files", "tasks", "warnings"}`；`tasks` 固定 7 项（按 TASKS 顺序）。
+
+    `use_cache=True`（默认）时按文件签名复用上次解析结果（见 `_LOAD_CACHE`）；文件有增删改
+    时签名变化会自动重新解析。需要一份全新对象时传 `use_cache=False`。
     """
     directory = os.path.abspath(capture_dir)
     found = discover(directory)
+    cache_key = (directory, str(name), _load_signature(found))
+    if use_cache:
+        cached = _LOAD_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
     warnings = list(found["warnings"])
     if name is None:
         targets = list(found["files"])
@@ -570,8 +603,13 @@ def load(capture_dir, name=None):
             _merge_rank_entries(bucket, part.get("ranks"), entry["name"], top)
             _merge_defends(bucket, part.get("defends"), entry["name"], warnings)
     tasks = [_finalize(buckets[spec["key"]]) for spec in TASKS]
-    return {"capture_dir": directory, "files": found["files"], "tasks": tasks,
-            "warnings": warnings}
+    result = {"capture_dir": directory, "files": found["files"], "tasks": tasks,
+              "warnings": warnings}
+    if use_cache:
+        if len(_LOAD_CACHE) >= _LOAD_CACHE_MAX:
+            _LOAD_CACHE.pop(next(iter(_LOAD_CACHE)), None)
+        _LOAD_CACHE[cache_key] = dict(result)
+    return result
 
 
 # ---------------------------------------------------------------- 查询 / 详情

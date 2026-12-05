@@ -836,7 +836,8 @@ def _probability_of(value):
         for key in ("predicted_win_prob", "prob", "p_win0", "p"):
             if key in value and value[key] is not None:
                 prob, _extra = _probability_of(value[key])
-                extra = {name: value.get(name) for name in ("wins", "total", "seeds", "sim_battle")
+                extra = {name: value.get(name) for name in ("wins", "total", "seeds", "sim_battle",
+                                                          "input_check", "warnings")
                          if value.get(name) is not None}
                 return prob, extra
         raise ValueError("预测对象里没有 predicted_win_prob：%r" % (sorted(value),))
@@ -985,11 +986,67 @@ def make_engine_runner(src, plugins, presets=None, scene_names=None):
     return runner
 
 
+def _age_days(newer, older):
+    """两个 ISO 时间 → 相差天数（newer − older）；任一解析失败返回 None。
+
+    允许一端带时区、一端不带（背包 generated_at 常是本地时间，战报 created_at 带 +08:00）：
+    这种混合情形按「同一本地时钟」直接相减，只用于「快照是否过期」的粗告警。
+    """
+    if not newer or not older:
+        return None
+    try:
+        first, second = _parse_iso(str(newer)), _parse_iso(str(older))
+    except (ValueError, TypeError):
+        return None
+    if (first.tzinfo is None) != (second.tzinfo is None):
+        first, second = first.replace(tzinfo=None), second.replace(tzinfo=None)
+    try:
+        return (first - second).total_seconds() / 86400.0
+    except TypeError:
+        return None
+
+
+def _input_check_of(roster, sample, inp, runs, warnings):
+    """输入侧自检（SIM-2，只读）：背包快照年龄、未拥有降级装配、全队速度与先手。
+
+    - roster_age_days：roster.json 的 generated_at 比战报 recorded_at 早多少天；> 2 天时
+      在 warnings 里追加一条醒目告警（今日 6/7 场命中：11-29 的背包装不出 12-04 的新精灵）。
+    - unowned_degraded：from_formation 降级装配的结构化记录（slot/race/base_race/name/reason）。
+    - speed：引擎第 1 个大回合判先手时的全队速度与先手方（与 batch.summary.speed 同口径）。
+    """
+    generated = (roster or {}).get("generated_at") if isinstance(roster, dict) else None
+    recorded = (sample or {}).get("recorded_at")
+    age = _age_days(recorded, generated)
+    if age is not None and age > 2:
+        warnings.append("背包快照比战报早 %.1f 天（%s < %s）：快照里没有的精灵按养成模板 5 降级装配，"
+                        "面板不是真实养成" % (age, generated, recorded))
+    sources = (inp.get("sources") or {}) if isinstance(inp, dict) else {}
+    degraded = [item for item in (sources.get("unowned_degraded") or []) if isinstance(item, dict)]
+    speed = None
+    for run in runs or ():
+        block = (run.get("summary") or {}).get("speed")
+        if isinstance(block, dict) and block.get("available"):
+            speed = {"first_team": block.get("first_team"),
+                     "teams": dict((str(key), {"total": (value or {}).get("total"),
+                                               "complete": bool((value or {}).get("complete"))})
+                                   for key, value in (block.get("teams") or {}).items())}
+            break
+    counts = dict((str(team), sum(1 for unit in (inp.get("units") or [])
+                                  if isinstance(unit, dict) and unit.get("team") == team))
+                  for team in (0, 1)) if isinstance(inp, dict) else {}
+    return {"roster_generated_at": generated, "recorded_at": recorded,
+            "roster_age_days": None if age is None else round(age, 2),
+            "roster_stale": bool(age is not None and age > 2),
+            "unowned_degraded": degraded, "unit_count": counts, "speed": speed}
+
 def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_names=None):
-    """按样本阵容跑批 → {"predicted_win_prob", "wins", "total", "seeds", "sim_battle", "warnings"}。
+    """按样本阵容跑批 → {"predicted_win_prob", "wins", "total", "seeds", "sim_battle", "warnings", "input_check"}。
 
     需要 attacker_formation_code、可读的 attacker_roster_path、defender 里的
     cf + records；任何一项缺失或引擎报错都抛 EngineUnavailable（由调用方降级）。
+    装配固定用 `unowned_policy="template"`：背包快照里没有的精灵按官方图鉴 + 养成模板 5 降级
+    （bi_44822651087 的 7722）；`input_check` 带背包快照年龄、降级记录、全队速度与先手、
+    单位数，供 diagnose 填 roster_age_days / 归一单位对账 / speed_check。
     """
     if not src or not plugins:
         raise EngineUnavailable("缺少官方资源或插件库")
@@ -1024,8 +1081,12 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
     except Exception as e:
         raise EngineUnavailable("处理器注册表不可用：%s：%s" % (type(e).__name__, e))
     try:
+        # 校准/诊断一律按「未拥有 → 模板 5 降级」装配：背包快照常早于战报，旧行为会把新精灵
+        # 整只丢掉（bi_44822651087 丢 7722、全队速度 7669→6201、先手翻转）。推荐器等其它
+        # 调用点仍用默认 "drop"（不上阵未拥有精灵的规则不变）。
         inp, warnings, _formation = pvp_input(src, code.strip(), roster, opponent, scene_name,
-                                              presets or {}, plugins, handler_races=handler_races)
+                                              presets or {}, plugins, handler_races=handler_races,
+                                              unowned_policy="template")
         if contiguous:
             runs = [run_batch(inp, plugins, len(seed_list), seed_list[0])]
         else:
@@ -1075,6 +1136,9 @@ def engine_predict(sample, src, plugins, presets=None, seeds=(0, 1, 2), scene_na
                        "battles": [{"seed": row.get("seed"), "winner": row.get("winner"),
                                     "rounds": row.get("rounds"), "reason": row.get("reason")}
                                    for row in battles]},
+        # 输入侧自检（SIM-2）：背包快照年龄、未拥有降级装配、全队速度与先手。
+        # 只读组装结果；diagnose 用它填每个错判场的 roster_age_days / 单位对账 / speed_check。
+        "input_check": _input_check_of(roster, sample, inp, runs, warnings),
         "warnings": list(warnings),
     }
 
@@ -2197,6 +2261,114 @@ def _sample_diff(sample, real_battle, sim_battle):
     }
 
 
+def _real_team_speeds(battle):
+    """真实战报 → {队伍号: 全队速度 sp}（顶层或 battles[0] 的 team_speeds，两处都兼容）。"""
+    if not isinstance(battle, dict):
+        return {}
+    rows = battle.get("team_speeds")
+    if not isinstance(rows, list):
+        rows = []
+        for item in battle.get("battles") or []:
+            if isinstance(item, dict) and isinstance(item.get("team_speeds"), list):
+                rows = item["team_speeds"]
+                break
+    out = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        team, speed = _as_int(row.get("team_id")), _as_int(row.get("sp"))
+        if team in (0, 1) and speed is not None:
+            out[team] = speed
+    return out
+
+
+def _normalized_unit_reconciliation(real_battle, sim_units, base_of=None):
+    """真实 vs 模拟开战单位按 (team, base_race_id, slot) 归一后对账（P2-A1）。
+
+    区分三类，避免把「伴生实例号不同」误报成「真的缺单位」：
+    - missing_true：真实战报有、模拟输入里根本没有这个 (阵营, 本体, 格号)；
+    - uid_only：双方都有这个角色，只是 uid 不同（克隆/天觉召唤等伴生按背包实例号恢复）；
+    - extra_sim：模拟输入有、真实战报没有（多装出来的单位）。
+    """
+    real, sim = {}, {}
+    for fighter in _real_fighters(real_battle):
+        flags = fighter.get("identity_flags") or {}
+        if flags.get("ias") is True or flags.get("ibs") is True:
+            # 克隆体 / 开战后登场（天觉）本来就不在开战输入里：只由引擎开战创建，不算「真缺失」
+            continue
+        key = _role_key(fighter.get("team_id"), fighter.get("race_id", fighter.get("raceId")),
+                        _slot_of_fighter(fighter), base_of)
+        if key is None:
+            continue
+        real.setdefault(key, []).append(_uid_text(fighter.get("team_id"), fighter.get("fighter_id")))
+    for unit in sim_units or []:
+        if not isinstance(unit, dict):
+            continue
+        race = unit.get("base_race_id") if _as_int(unit.get("base_race_id")) is not None else unit.get("race_id")
+        key = _role_key(unit.get("team"), race, unit.get("slot"), base_of)
+        if key is None:
+            continue
+        sim.setdefault(key, []).append(unit.get("uid"))
+
+    def row(key, **extra):
+        item = {"team": key[0], "base_race_id": key[1], "slot": key[2]}
+        item.update(extra)
+        return item
+
+    missing, uid_only, extra_sim, matched = [], [], [], 0
+    for key in sorted(real):
+        if key not in sim:
+            missing.append(row(key, real_uids=sorted(filter(None, real[key])),
+                               reason="真实战报有、模拟输入没有（真缺失）"))
+        elif set(filter(None, real[key])) != set(filter(None, sim[key])):
+            uid_only.append(row(key, real_uids=sorted(filter(None, real[key])),
+                                sim_uids=sorted(filter(None, sim[key])),
+                                reason="同一 (阵营,本体,格号) 双方都有，只是伴生 uid 不同"))
+        else:
+            matched += 1
+    for key in sorted(sim):
+        if key not in real:
+            extra_sim.append(row(key, sim_uids=sorted(filter(None, sim[key])),
+                                reason="模拟输入有、真实战报没有（多装）"))
+    return {"matched": matched, "real_total": len(real), "sim_total": len(sim),
+            "missing_true": missing, "uid_only": uid_only, "extra_sim": extra_sim,
+            "note": "按 (team, base_race_id, slot) 归一；uid_only 只是伴生实例号不同，不是缺单位"}
+
+
+def _speed_check(real_battle, sim_speed):
+    """全队速度与先手一致性核对：真实 sp（战报玩家层）vs 引擎判先手时的全队速度。"""
+    real = _real_team_speeds(real_battle)
+    sim = {}
+    first = None
+    if isinstance(sim_speed, dict):
+        first = _as_int(sim_speed.get("first_team"))
+        for key, value in (sim_speed.get("teams") or {}).items():
+            total = _as_int((value or {}).get("total"))
+            if total is not None:
+                sim[_as_int(key)] = total
+    sim = dict((key, value) for key, value in sim.items() if key in (0, 1))
+    real_first = None
+    if 0 in real and 1 in real and real[0] != real[1]:
+        real_first = 0 if real[0] > real[1] else 1
+    return {"real": dict((str(key), value) for key, value in sorted(real.items())),
+            "sim": dict((str(key), value) for key, value in sorted(sim.items())),
+            "real_first": real_first, "sim_first": first,
+            "match": (real_first == first) if (real_first is not None and first is not None) else None,
+            "delta": dict((str(key), sim[key] - real[key]) for key in sorted(real) if key in sim),
+            "note": "先手 = 全队速度（sp）高的一方；real 取战报玩家层 sp，sim 取引擎第 1 个大回合判先手口径"}
+
+
+def _diagnose_input_check(input_check, real_battle, sim_battle, base_of=None):
+    """错判场的输入侧诊断块：背包年龄 + 未拥有降级 + 归一单位对账 + 速度/先手核对。"""
+    check = dict(input_check) if isinstance(input_check, dict) else {}
+    units = sim_battle.get("units") if isinstance(sim_battle, dict) else None
+    if real_battle is None:
+        check["unit_reconciliation"] = {"skipped": True, "reason": "没有可用的真实战报事件流"}
+    else:
+        check["unit_reconciliation"] = _normalized_unit_reconciliation(real_battle, units, base_of)
+    check["speed_check"] = _speed_check(real_battle, check.get("speed"))
+    return check
+
 def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=None, plugin_dir=None,
                             bench_dirs=None, src=None):
     """错判场自动归因 + 「以战养战」待验证清单。
@@ -2212,6 +2384,9 @@ def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=N
     - 传 plugins（dict）或 plugin_dir（路径，默认仓库 plugins/）时，只读提取双方出战精灵、
       英雄技（30xxxx）、元能技（50xxxx）与防御之力 bi 里「待验证」的条目，按在错判场中
       出现的频次降序汇总。不修改任何插件 status。
+    - 每个 case 另带 `input_check`（SIM-2）：背包快照比战报早多少天（>2 天告警）、未拥有降级
+      记录、按 (team, base_race_id, slot) 归一的单位对账（区分真缺失与伴生 uid 不同）、
+      全队速度/先手一致性；没有真实战报时单位对账标 skipped。
     """
     samples = list(samples or [])
     if predictions is None:
@@ -2291,6 +2466,14 @@ def diagnose_mispredictions(samples, predictor=None, predictions=None, plugins=N
             case["sample_diff"] = None
         case["pending"] = _pending_entries(sample, index)
         case["units"] = battle_units(sample)
+        # 输入侧诊断（SIM-2）：背包快照年龄、未拥有降级、归一单位对账、速度/先手一致性。
+        # 旧预测器没有 input_check 时照常给后两项（真实战报 + 模拟单位仍在手上），不报错。
+        source_check = extra.get("input_check") if isinstance(extra, dict) else None
+        case["input_check"] = _diagnose_input_check(source_check, real_battle, sim_battle, base_of)
+        age = case["input_check"].get("roster_age_days")
+        if age is not None and age > 2:
+            case["notes"].append("背包快照比战报早 %.1f 天：快照里没有的精灵按模板 5 降级装配（"
+                                  "未拥有降级记录见 input_check.unowned_degraded）" % age)
         if case["tie"]:
             case["notes"].append("预测概率正好 0.5（平局口径：未判对），没有方向性分叉可比")
         cases.append(case)
