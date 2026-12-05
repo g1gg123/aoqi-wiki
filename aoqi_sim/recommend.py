@@ -390,6 +390,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
               hero_priority=cand_mod.HERO_PRIORITY, max_candidates=None, coarse_seeds=None,
               fine_top_k=None, fine_seeds=None, seed_base=None, enable_search=True,
               search_rounds=None, search_elites=None, search_budget=None,
+              adaptive_search=True, benchmark_holdout=False,
               holdout_seeds=0, holdout_seed_start=1000, baseline_codes=None,
               baseline_file=None, baseline_affix=BASELINE_AFFIX_PRESERVE,
               compare_template_baseline=False,
@@ -397,7 +398,8 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
               mode=None, bans=None, banned_species=(), banned_heroes=(), banned_psychics=(),
               rules_path=None, use_saved_bans=True, benchmark_dir=None,
               benchmark_codes=None, coarse_early_stop=None, coarse_chunk_size=None,
-              cache_dir=None, program_dir=None, roster_path=None, offline=None):
+              cache_dir=None, program_dir=None, roster_path=None, offline=None,
+              use_context_cache=True, context_cache_override=None):
     """一站式推荐：守阵 → 候选 → （局部搜索）→ 两阶段评估 → Top-N + AQ…LEGEND 导出。
 
     返回结构化报告（可直接 json.dump）；progress 是可选进度回调，主要给 CLI 打时间戳用。
@@ -415,6 +417,13 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
       coarse_chunk_size（粗筛块大小，默认 `max(fine_top_k, 6)`）、以及资源路径
       cache_dir / program_dir / roster_path / offline —— 传 context 时忽略，
       不传 context 时由这里加载（先建 worker 池再加载，两段重叠）。
+    - R3-1 提速：use_context_cache（磁盘上下文快照，默认开）、context_cache_override
+      （快照目录）；上下文经共享内存一次性分发给全部 worker（`evaluation.shm_enabled`）。
+    - R3-2 自适应搜索：adaptive_search=True（默认）按粗筛结果自动判 hard / normal /
+      saturated 三档（`search.adaptive_mode`），fast 档 hard 激活轻量 skill_switch /
+      crossover / 定向 counter_sub 并允许第 2 轮爬山（不提升立即停）；saturated 精简配额。
+    - R3-3 真实战报闭环：benchmark_holdout=True 时即使本次没有候选命中，也输出该守阵的
+      `real_benchmark_check` 信任块（有历史战报时默认就会输出，该参数用于强制要求）。
 
     口径红线：结果只展示 Wilson 95% 区间 + 相对排序（wilson_reference_only=True），
     并在 disclaimers/redlines 里原样给出两条强制提示文案。
@@ -515,18 +524,28 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                                     scene_name=scene_name, affix=None, offline=_offline,
                                     mode=mode, bans=effective_bans)
     pool = eval_mod.EvalPool(config, workers)
-    pool.prepare()
     try:
         if context is None:
             phase = time.perf_counter()
             progress("加载资源（离线缓存）…")
             context = eval_mod.load_context(cache_dir=cache_dir, program_dir=program_dir,
                                            roster_path=roster_path,
-                                           offline=True if offline is None else bool(offline))
+                                           offline=True if offline is None else bool(offline),
+                                           use_context_cache=use_context_cache,
+                                           context_cache_override=context_cache_override)
             timings["load_resources"] = time.perf_counter() - phase
-            progress("资源加载 %.1f s" % (context.get("load_seconds") or 0.0))
+            progress("资源加载 %.1f s（%s）"
+                     % (context.get("load_seconds") or 0.0,
+                        "磁盘快照命中" if (context.get("context_cache") or {}).get("hit")
+                        else "冷加载"))
         elif "src" not in context:
             raise ValueError("context 缺少 src：请用 recommend_eval.load_context() 的返回值")
+        # R3-1（2026-12-05）：上下文就绪后立刻写共享内存，再从**同一份**上下文建 worker 池。
+        # 旧口径是「先建池、worker 各自冷加载」，热缓存下这段白等 4.6-5.0 s；现在 worker
+        # 只做 pickle.loads（约 0.17 s）。共享内存不可用时 share_context 返回 False，
+        # worker 自动退回「读磁盘快照」路径，行为与冷加载逐字段一致。
+        pool.share_context(context)
+        pool.prepare()
         if context is not None:
             # 2026-12-03（离线滞后防御）：把 load_context 算出的「图鉴比背包旧」提示透出到报告，
             # 否则用户会在旧资源上跑出偏低胜率却不知道原因。
@@ -673,14 +692,68 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                 coarse_stage=True)
         timings["refill"] = time.perf_counter() - phase
 
+        # ---- 难度自适应搜索预算（R3-2）--------------------------------
+        # 判定只看粗筛结果（候选集合与 workers 数无关，因此判定完全确定）：
+        #   saturated = 早停触发且全胜候选 >= 4；hard = 最高胜率 < 0.50；其余 normal。
+        adaptive_mode = None
+        adaptive_evidence = {}
+        adaptive_overrides = {}
+        search_rounds = int(search_params["rounds"])
+        search_budget = dict(search_params["operators"])
+        if adaptive_search and search_context is not None:
+            adaptive_mode, adaptive_evidence = search_mod.adaptive_mode_of(
+                rows, coarse_info, preset=preset)
+            adaptive_overrides, search_rounds = search_mod.adaptive_budget(
+                adaptive_mode, preset=preset, search_params=search_params)
+            search_budget = search_mod.merge_search_budget(search_budget, adaptive_overrides)
+            search_context.adaptive_mode = adaptive_mode
+            search_context.adaptive_evidence = adaptive_evidence
+            # saturated：speed_boost 只对临界先手（borderline）的精英触发
+            search_context.speed_boost_only_borderline = (adaptive_mode == "saturated")
+            progress("自适应搜索：%s（粗筛最高胜率 %.0f%%，全胜候选 %d；配额覆写 %s，轮数上限 %d）"
+                     % ({"hard": "hard 高难定向破阵", "normal": "normal 标准配额",
+                         "saturated": "saturated 饱和精简"}[adaptive_mode],
+                        100.0 * float(adaptive_evidence.get("best_win_rate") or 0.0),
+                        int(adaptive_evidence.get("coarse_all_win") or 0),
+                        adaptive_overrides or "无", search_rounds))
+        # R3-3：真实战报引导——同守阵实战胜阵保护进精英池、实战败阵优先变异
+        real_guidance = {}
+        if feedback:
+            for row in rows:
+                item = row.get("real_feedback") or {}
+                wins = int(item.get("real_wins") or 0)
+                losses = int(item.get("real_losses") or 0)
+                if not (wins or losses):
+                    continue
+                real_guidance[row["code"]] = {
+                    "real_wins": wins, "real_losses": losses,
+                    "match": item.get("match"),
+                    "guided": bool(losses > 0 and wins == 0)}
+            if search_context is not None:
+                search_context.real_guidance = dict(real_guidance)
+            if real_guidance:
+                guided_count = sum(1 for item in real_guidance.values() if item["guided"])
+                winner_count = sum(1 for item in real_guidance.values()
+                                   if item["real_wins"] and not item["real_losses"])
+                progress("真实战报引导：命中 %d 套候选（实战胜阵 %d / 实战败阵 %d）"
+                         % (len(real_guidance), winner_count, guided_count))
+
         # ---- 局部搜索（多轮，每轮从当前精英池变异）--------------------
-        if search_context is not None and search_params["rounds"] > 0:
+        rounds_run = 0
+        search_round_budgets = []
+        if search_context is not None and search_rounds > 0:
             search_phase = time.perf_counter()
-            for round_index in range(int(search_params["rounds"])):
-                elites = _elite_rows(rows, search_params["elites"])
+            previous_best = _top_rank_score(rows)
+            for round_index in range(int(search_rounds)):
+                elites = _elite_rows(rows, search_params["elites"], feedback=feedback)
+                # R3-2：第 2 轮起是「爬山精修」，配额按 ADAPTIVE_HARD_ROUND2_SCALE 缩小
+                # （原本被关掉的算子保持 0，绝不会被缩额逻辑重新打开）。
+                round_ops = search_mod.round_budget(search_budget, round_index)
+                if round_index > 0:
+                    search_round_budgets.append(dict(round_ops))
                 proposals = search_mod.propose_round(
                     search_context, elites, round_index=round_index,
-                    budget=search_params["operators"])
+                    budget=round_ops)
                 if not proposals:
                     break
                 offset = len(all_candidates)
@@ -692,10 +765,34 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                           max_rounds=params.get("max_rounds"))
                 rows = eval_mod.sort_rows(_build_rows(all_candidates, pool.replies, affix=affix, feedback=feedback),
                                           coarse_stage=True)
+                rounds_run = round_index + 1
                 progress("搜索第 %d 轮：新增合法去重变异 %d 套（累计 %d 套候选）"
                          % (round_index + 1, len(proposals), len(all_candidates)))
+                # R3-2：hard 模式的第 2 轮爬山只在第 1 轮带来**严格提升**时继续；
+                # 不提升就立刻停（fast 档上限 2 轮，严控耗时）。
+                current_best = _top_rank_score(rows)
+                if round_index + 1 < int(search_rounds) and adaptive_mode == "hard":
+                    improved = (current_best is not None and previous_best is not None
+                                and current_best > previous_best + 1e-9)
+                    if not improved:
+                        progress("自适应搜索（hard）：第 %d 轮未带来严格提升"
+                                 "（rank_score %.4f → %.4f），按「不提升即停」结束爬山"
+                                 % (round_index + 1, previous_best or 0.0,
+                                    current_best or 0.0))
+                        break
+                    previous_best = current_best
             timings["search"] = time.perf_counter() - search_phase
             search_report = search_context.summary(timings["search"])
+            search_report["adaptive_mode"] = adaptive_mode
+            search_report["rounds_run"] = rounds_run
+            search_report["adaptive_overrides"] = dict(adaptive_overrides)
+            search_report["adaptive_budget"] = dict(search_budget)
+            # 第 2 轮起的实际配额（爬山精修），与第 1 轮分开记账，便于复核「省在哪」
+            search_report["adaptive_round_budgets"] = [dict(item)
+                                                       for item in search_round_budgets]
+            search_report["adaptive_search"] = True
+            search_report["real_guidance"] = dict(
+                (code, dict(item)) for code, item in real_guidance.items())
 
         # ---- 精评（全胜保送 + 模板保底 + 全局竞争）--------------------
         fine_rows, fine_info = _fine_selection(rows, params["fine_top_k"],
@@ -857,6 +954,16 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             if holdout_note not in warnings:
                 warnings.append(holdout_note)
 
+        # R3-3：守阵级真实战报信任校验（只读）。没有该守阵的历史对局时默认不输出（零噪音）；
+        # `benchmark_holdout=True`（CLI --benchmark-holdout）时即使没有也给出 available=False 的
+        # 说明块，方便用户确认「这次确实查过」。
+        real_benchmark = _real_benchmark_check(benchmark_dir, opponent, rows, feedback=feedback,
+                                               force=bool(benchmark_holdout))
+        if real_benchmark and real_benchmark.get("warning"):
+            if real_benchmark["warning"] not in warnings:
+                warnings.append(real_benchmark["warning"])
+            progress("⚠ " + real_benchmark["warning"])
+
         report = {
             "ok": True,
             "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -868,7 +975,11 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
             "redlines": list(arena_config.REDLINES),
             "params": dict(params, workers=workers, affix=affix, mode=mode,
-                           search=dict(search_params, enabled=bool(search_params["rounds"] > 0)),
+                           search=dict(search_params, enabled=bool(search_params["rounds"] > 0),
+                                       adaptive_search=bool(adaptive_search),
+                                       adaptive_mode=adaptive_mode,
+                                       adaptive_overrides=dict(adaptive_overrides),
+                                       rounds_run=rounds_run),
                            holdout_seeds=int(holdout_seeds or 0),
                            holdout_seed_start=int(holdout_seed_start if holdout_seed_start is not None
                                                   else 1000),
@@ -883,6 +994,10 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             "meta": meta,
             "candidates": dict(cand_stats, benchmark_dir=benchmark_dir or None),
             "search": search_report,
+            # R3-3：守阵级真实战报信任块（无历史对局时为 None）
+            "real_benchmark_check": real_benchmark,
+            # R3-2：自适应搜索的顶层镜像（便于 CLI/报告直接读，不必往下挖 search）
+            "adaptive_mode": (search_report or {}).get("adaptive_mode"),
             "fine_selection": fine_info,
             "evaluation": {
                 "coarse": {"seeds": stage1_seeds, "candidates": len(candidates),
@@ -919,6 +1034,22 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                 # R2-REC-1：进程池只建一次的可审计证据 + 是否提前预热（与资源加载重叠）
                 "pool_builds": int(worker_summary.get("pool_builds") or 0),
                 "pool_prepared": bool(worker_summary.get("pool_prepared")),
+                # R3-1：上下文快照缓存 / 共享内存分发的审计字段
+                # context_cache_hit = 主进程是否命中磁盘快照；shm_enabled = 是否真的把上下文
+                # 通过共享内存交给 worker（false 表示降级到各自读磁盘快照的旧路径）。
+                "context_cache_hit": bool((context.get("context_cache") or {}).get("hit")),
+                "context_cache": dict(context.get("context_cache") or {}),
+                "context_source": context.get("context_source"),
+                "context_load_seconds": round(float(context.get("load_seconds") or 0.0), 4),
+                "context_load_profile": dict(context.get("load_profile") or {}),
+                "shm_enabled": bool(worker_summary.get("shm_enabled")),
+                "shm_bytes": int(worker_summary.get("shm_bytes") or 0),
+                "shm_seconds": float(worker_summary.get("shm_seconds") or 0.0),
+                "pool_init_seconds": worker_summary.get("pool_init_seconds"),
+                "worker_init_seconds_max": float(
+                    worker_summary.get("worker_init_seconds_max") or 0.0),
+                "context_sources": list(worker_summary.get("context_sources") or ()),
+                "memo_reused_seeds": int(worker_summary.get("memo_reused_seeds") or 0),
                 "resource_loads": worker_summary["resource_loads"],
                 "defender_builds": worker_summary["defender_builds"],
                 "candidates_built": worker_summary["candidates_built"],
@@ -1006,10 +1137,75 @@ def _refill_coarse(pool, rows, params, affix, seeds, feedback=None):
     info["labels"] = [row.get("label") for row in targets]
     return targets, info
 
-def _elite_rows(rows, count):
-    """当前精英池：按统一排序取前 count 套（只取有有效场次的）。"""
+#: R3-3（2026-12-05）：命中「同守阵实战胜阵」的候选最多额外保护几套进精英池。
+#: 只补 2 套：既保证真实赢过的阵容不会被饱和平局按 rank_score 挤出变异池，
+#: 又不会让搜索预算被历史胜阵独占。
+REAL_WIN_PROTECT_MAX = 2
+
+
+def _top_rank_score(rows):
+    """已排序行 → 第一套有效候选的 `rank_score`（没有有效行返回 None）。
+
+    R3-2：hard 模式「第 2 轮爬山必须严格提升」的判定基准——用统一排序主键，
+    不另造一套「胜率提升」口径（rank_score 已含 Wilson 下界与全部稳定性惩罚）。
+    """
+    for row in rows or ():
+        stats = (row or {}).get("stats") or {}
+        if stats.get("valid"):
+            value = stats.get("rank_score")
+            return float(value) if isinstance(value, (int, float)) else 0.0
+    return None
+
+
+def _elite_rows(rows, count, feedback=None):
+    """当前精英池：按统一排序取前 count 套（只取有有效场次的）。
+
+    R3-3（2026-12-05）：`feedback` 给定时做两条**真实战报引导**（只读已评估行上的
+    `real_feedback`，不额外跑模拟）：
+
+    1. 命中「同守阵实战胜阵（real_wins>0 / real_losses==0）」的候选最多保护
+       `REAL_WIN_PROTECT_MAX` 套进精英池，不会被饱和平局按 rank_score 挤出去；
+    2. 命中「同守阵实战败阵（real_losses>0 / real_wins==0）」的候选**排到最前**——
+       `propose` 的多精英轮转会优先把配额给它们做换人/换技能/换位，探索破局变体，
+       而不是在原来那套输过的阵容上原地微调。
+
+    `feedback` 为 None 时与旧实现逐位一致（`valid[:count]`）。
+    """
     valid = [row for row in rows if (row.get("stats") or {}).get("valid")]
-    return valid[:max(1, int(count or 1))]
+    limit = max(1, int(count or 1))
+    if not valid:
+        return []
+    if not feedback:
+        return valid[:limit]
+    order = dict((row["index"], position) for position, row in enumerate(valid))
+
+    def _kind(row):
+        item = row.get("real_feedback") or {}
+        wins = int(item.get("real_wins") or 0)
+        losses = int(item.get("real_losses") or 0)
+        if wins and not losses:
+            return "win"
+        if losses and not wins:
+            return "loss"
+        return None
+
+    # 实战败阵优先变异：先占据精英席位（轮转配额按流顺序发放，越靠前越先拿到配额），
+    # 再用统一排序把剩余名额补满——败阵行即使 rank_score 很低也必须进池，否则「打输过的那套」
+    # 永远拿不到换人/换技能/换位的探索机会。
+    losers = [row for row in valid if _kind(row) == "loss"][:limit]
+    elites = list(losers)
+    chosen = set(row["index"] for row in elites)
+    for row in valid:
+        if len(elites) >= limit:
+            break
+        if row["index"] in chosen:
+            continue
+        chosen.add(row["index"])
+        elites.append(row)
+    # 命中的实战胜阵在名额还有富余时额外保护（最多 REAL_WIN_PROTECT_MAX 套）
+    protected = [row for row in valid
+                 if _kind(row) == "win" and row["index"] not in chosen]
+    return elites + protected[:REAL_WIN_PROTECT_MAX]
 
 
 def _fine_selection(rows, fine_top_k, fine_cap_ratio=FINE_CAP_RATIO):
@@ -1693,6 +1889,95 @@ def _public_baselines(block):
     return out
 
 
+# ---------------------------------------------------------------- 真实战报信任校验
+
+def _real_benchmark_check(benchmark_dir, opponent, rows, feedback=None, force=False):
+    """守阵级真实战报信任校验块（R3-3，只读；没有历史对局时不输出噪音）。
+
+    做三件事：
+
+    1. 统计该守阵已有的历史真实对局数与胜负（逐场明细来自
+       `recommend_eval.load_defender_battles`）；
+    2. 把每条历史攻阵码解析成签名，与**本次已评估候选**逐套对上，给出该阵容的模拟胜率
+       （签名口径与候选生成/战报先验完全一致）；
+    3. 若「实战 0 胜 N 负」的阵容在本模拟器里仍拿到 >= 80% 模拟胜率（至少 3 场），
+       置 `simulator_overoptimistic_warning=True` 并写中文告警——提醒用户这个守阵上
+       模拟器偏乐观，必须以真实战报为准。
+
+    `force=True`（CLI `--benchmark-holdout`）时即使没有历史对局也返回一个
+    `available=False` 的说明块；默认（force=False）直接返回 None，不往报告里塞空噪音。
+    """
+    uid = eval_mod._as_int((opponent or {}).get("uid"))
+    if not benchmark_dir:
+        if force:
+            return {"available": False, "defender_uid": uid, "source": None,
+                    "note": "未提供真实战报目录（--benchmark-dir / data/pvp_benchmarks）"}
+        return None
+    table = eval_mod.load_defender_battles(
+        benchmark_dir, defender_uid=uid,
+        base_of=(feedback or {}).get("base_of"))
+    if table is None:
+        if force:
+            return {"available": False, "defender_uid": uid, "source": benchmark_dir,
+                    "note": "该守阵没有可用的历史真实战报（或守阵 uid 未知）"}
+        return None
+    by_signature = {}
+    for row in rows or ():
+        signature = row.get("signature")
+        if signature and signature not in by_signature:
+            by_signature[signature] = row
+    agg = {}
+    for battle in table["battles"]:
+        signature = battle.get("signature")
+        if not signature:
+            continue
+        bucket = agg.setdefault(signature, {"real_wins": 0, "real_losses": 0,
+                                            "records": []})
+        bucket["real_wins" if battle.get("won") else "real_losses"] += 1
+        bucket["records"].append(battle.get("record_key"))
+    matched_rows = []
+    optimistic = []
+    for signature, bucket in agg.items():
+        row = by_signature.get(signature)
+        if row is None:
+            continue
+        stats = row.get("stats") or {}
+        rate = float(stats.get("win_rate") or 0.0)
+        total = int(stats.get("total") or 0)
+        item = {"signature": signature,
+                "label": row.get("label"), "rank": row.get("rank"),
+                "source": row.get("source"),
+                "real_wins": int(bucket["real_wins"]),
+                "real_losses": int(bucket["real_losses"]),
+                "records": list(bucket["records"]),
+                "sim_win_rate": rate, "sim_total": total,
+                "overoptimistic": bool(int(bucket["real_losses"]) > 0
+                                       and int(bucket["real_wins"]) == 0
+                                       and rate >= 0.80 and total >= 3)}
+        matched_rows.append(item)
+        if item["overoptimistic"]:
+            optimistic.append(item)
+    matched_rows.sort(key=lambda item: (-item["real_losses"], -item["sim_win_rate"]))
+    warning = None
+    if optimistic:
+        head = optimistic[0]
+        warning = ("模拟器偏乐观：该守阵上「实战 %d 胜 %d 负」的阵容在本次模拟里仍报 %.0f%% "
+                   "模拟胜率（%d 场）；请以真实战报为准，不要把模拟高分当作必胜。"
+                   % (head["real_wins"], head["real_losses"],
+                      100.0 * head["sim_win_rate"], head["sim_total"]))
+    return {"available": True, "defender_uid": uid, "source": benchmark_dir,
+            "battles": len(table["battles"]),
+            "real_wins": int(table["wins"]), "real_losses": int(table["losses"]),
+            "matched_battles": sum(item["real_wins"] + item["real_losses"]
+                                   for item in matched_rows),
+            "matched_signatures": len(matched_rows),
+            "rows": matched_rows[:10],
+            "simulator_overoptimistic_warning": bool(optimistic),
+            "warning": warning,
+            "note": ("只读信任校验：真实战报不参与本次排序；模拟胜率取自本次评估结果，"
+                     "同一签名逐套比对")}
+
+
 # ---------------------------------------------------------------- 导出与复验
 
 def _export_codes(rows):
@@ -1804,6 +2089,9 @@ def _empty_report(meta, params, cand_stats, warnings, started, workers, cache=No
             "rows": [], "top": [], "coarse_only": [],
             "evaluation": {"coarse": {}, "fine": {}, "workers": workers, "worker_processes": 0},
             "holdout": None, "baselines": None,
+            # R3：空报告同样带自适应与真实战报信任字段（形状恒定，下游不必 .get 兜底）
+            "real_benchmark_check": None,
+            "adaptive_mode": None,
             # R2-REC-3：空报告也带区分度字段（形状恒定，下游不必 .get 兜底）
             "no_discrimination": False,
             "discrimination_summary": discrimination_summary([]),
@@ -1852,10 +2140,38 @@ def format_report(report, top=None):
         lines.append("  跳过原因：" + "；".join("%s×%d" % (key, value) for key, value in reasons))
     search = report.get("search") or {}
     if search.get("enabled"):
+        # R3-2：轮数取**实际跑的轮数**（adaptive_budget 可能把 fast 提到 2 轮），
+        # 配额取**实际生效的预算**（`adaptive_budget`，无覆写时等同基础预算），
+        # 否则终端会显示 1 轮 / 换人 2，与真实执行的 2 轮 / 换人 4 不一致。
+        effective_budget = (search.get("adaptive_budget") or search.get("budget") or {})
+        effective_rounds = (search.get("rounds_run")
+                            if search.get("rounds_run") is not None
+                            else search.get("rounds"))
         lines.append("局部搜索：%d 轮（每轮精英 %s、算子配额 %s）  耗时 %.1f s"
-                     % (search.get("rounds") or 0, search.get("elites_per_round") or "-",
-                        _budget_text(search.get("budget") or {}),
+                     % (effective_rounds or 0, search.get("elites_per_round") or "-",
+                        _budget_text(effective_budget),
                         search.get("search_seconds") or 0.0))
+        # R3-2：难度自适应模式的读数（判定证据 + 实际配额覆写 + 实际跑的轮数）
+        mode_now = search.get("adaptive_mode")
+        if mode_now:
+            evidence = search.get("adaptive_evidence") or {}
+            label = {"hard": "hard 高难定向破阵", "normal": "normal 标准配额",
+                     "saturated": "saturated 饱和精简"}.get(mode_now, mode_now)
+            lines.append("  自适应模式：%s（粗筛最高胜率 %.0f%%、全胜候选 %s；实际轮数 %s；"
+                         "配额覆写 %s）"
+                         % (label, 100.0 * float(evidence.get("best_win_rate") or 0.0),
+                            evidence.get("coarse_all_win"),
+                            search.get("rounds_run") if search.get("rounds_run") is not None
+                            else search.get("rounds"),
+                            _budget_text(search.get("adaptive_overrides") or {}) or "无"))
+        guidance = search.get("real_guidance") or {}
+        if guidance:
+            losses = sorted([item for item in guidance.values() if item.get("guided")],
+                            key=lambda item: -int(item.get("real_losses") or 0))
+            wins = [item for item in guidance.values()
+                    if item.get("real_wins") and not item.get("real_losses")]
+            lines.append("  真实战报引导：命中 %d 套（实战胜阵 %d / 实战败阵 %d）"
+                         % (len(guidance), len(wins), len(losses)))
         operators = search.get("operators") or {}
         for key in search_mod.OPERATORS:
             stats = operators.get(key) or {}
@@ -2037,6 +2353,29 @@ def format_report(report, top=None):
                         verify.get("code_roundtrip_ok"), verify.get("checked"),
                         verify.get("outcome_match"), verify.get("checked"),
                         "（全部通过）" if verify.get("all_ok") else "（有失败，详见 JSON 报告）"))
+    # R3-3：守阵级真实战报信任校验块（没有同守阵历史战报时整块不输出，零噪音）
+    benchmark = report.get("real_benchmark_check")
+    if benchmark:
+        lines.append("")
+        if not benchmark.get("available"):
+            lines.append("真实战报信任校验：%s" % (benchmark.get("note") or "无可用历史对局"))
+        else:
+            lines.append("真实战报信任校验（守阵 %s）：历史 %d 场（%d 胜 %d 负），"
+                         "本次候选命中 %d 套 / %d 场"
+                         % (benchmark.get("defender_uid"), benchmark.get("battles"),
+                            benchmark.get("real_wins"), benchmark.get("real_losses"),
+                            benchmark.get("matched_signatures"),
+                            benchmark.get("matched_battles")))
+            for item in benchmark.get("rows") or ():
+                lines.append("  · %s：实战 %d 胜 %d 负 → 模拟胜率 %.0f%%（%d 场）%s"
+                             % (item.get("label") or item.get("signature"),
+                                item.get("real_wins"), item.get("real_losses"),
+                                100.0 * float(item.get("sim_win_rate") or 0.0),
+                                item.get("sim_total") or 0,
+                                "  ⚠ 偏乐观" if item.get("overoptimistic") else ""))
+            if benchmark.get("simulator_overoptimistic_warning"):
+                lines.append("  ⚠ 模拟器偏乐观：该守阵上「实战败阵」的阵容在本次模拟里仍报高分，"
+                             "请以真实战报为准")
     lines.append("")
     for warning in report.get("warnings") or ():
         lines.append("提示：" + str(warning))

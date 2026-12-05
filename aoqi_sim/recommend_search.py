@@ -97,9 +97,17 @@ AFFIX_LEVELS_PER_ELITE = {"fast": 2, "standard": 2, "deep": 2}
 AFFIX_RANGE = tuple(range(10))
 
 #: 对策标签（顺序即兜底优先级）
-COUNTER_TAGS = ("dispel", "immunity", "anti_stealth", "shield_break", "flex_meta")
+#:
+#: R3-2（2026-12-05）：新增三类针对高难守阵（尤其排位 `buff_id=26 繁花成阵` 的续航/回复/
+#: 护盾/高防，以及 22 战意强化、24 强敌限制）的对策标签：anti_heal（禁疗/降回复）、
+#: burst（高爆发/真伤/毁灭伤害）、soul_drain（降魂/吸魂）。`flex_meta` 必须保持最后一位
+#: ——`counter_priorities()` 的兜底顺序与 CLI 展示都按它收尾。
+COUNTER_TAGS = ("dispel", "immunity", "anti_stealth", "shield_break",
+                "anti_heal", "burst", "soul_drain", "flex_meta")
 COUNTER_TAG_NAMES = {"dispel": "驱散/净化", "immunity": "免疫/霸体", "anti_stealth": "反隐/显形",
-                     "shield_break": "破盾/穿透", "flex_meta": "通用强力位"}
+                     "shield_break": "破盾/穿透", "anti_heal": "禁疗/降回复",
+                     "burst": "高爆发/真伤", "soul_drain": "降魂/吸魂",
+                     "flex_meta": "通用强力位"}
 
 #: 对策标签的关键词规则：(必须出现的词, 同时需要的限定词 或 ())
 #: 文案来自官方技能表 src["skills"] 与词条表 src["entries"]（离线）。
@@ -112,6 +120,20 @@ TAG_RULES = {
                      ("无视隐身", ()), ("优先攻击", ("隐身",))),
     "shield_break": (("无视格挡", ()), ("无视护盾", ()), ("无视灵盾", ()), ("破盾", ()),
                      ("穿透", ()), ("固伤", ()), ("真伤", ()), ("毁灭伤害", ())),
+    # R3-2：破「续航/回复/护盾/高防」类守阵（26 繁花成阵的典型特征）
+    "anti_heal": (("禁疗", ()), ("无法回血", ()), ("不能回血", ()), ("禁止回复", ()),
+                  ("疗愈衰减", ()),
+                  ("回复效果", ("降低", "无效", "减少")),
+                  ("治疗", ("降低", "无效", "减少")),
+                  ("回血", ("降低", "无效", "减少"))),
+    # R3-2：高爆发/无视防御的真实伤害类（22 战意强化、24 强敌限制下靠它抢先突破）
+    "burst": (("毁灭伤害", ()), ("真实伤害", ()), ("无视防御", ()),
+              ("暴击伤害", ("提升", "增加")),
+              ("伤害提升", ("100%", "120%", "150%", "200%", "250%", "300%")),
+              ("额外伤害", ("目标最大生命", "生命上限"))),
+    # R3-2：削对方通灵之魂，专门拆「通灵/复生/续航」链条
+    "soul_drain": (("降魂", ()), ("吸取", ("通灵之魂", "魂")),
+                   ("扣除", ("通灵之魂",)), ("减少", ("通灵之魂",))),
 }
 
 #: 我方单位技能号来源字段（官方图鉴记录；缺省 0 表示没有该技能）
@@ -120,9 +142,13 @@ SKILL_FIELDS = ("norSkillNo", "ultSkillNo", "ultSuperSkillNo", "heroSkillNo", "p
                 "transformSkillNo")
 
 #: 敌方特征判定用的文本关键词（只做「有没有」的粗判，决定对策标签优先级）
+#: R3-2：新增 heal（续航/回复）与 revive（复生/复活）两类——26 繁花成阵与大量排位守阵
+#: 的核心威胁就是「打不死/一直回」，必须让 counter_sub 优先选禁疗与降魂。
 ENEMY_FEATURE_WORDS = {"stealth": ("隐身",), "shield": ("灵盾", "护盾"),
                        "buff": ("增益", "提升", "免疫"),
-                       "control": ("控制", "负面", "无法行动", "封印", "眩晕")}
+                       "control": ("控制", "负面", "无法行动", "封印", "眩晕"),
+                       "heal": ("回复", "治疗", "续航", "生命恢复", "回血"),
+                       "revive": ("复生", "复活")}
 
 #: 每类对策池最多保留的本体数（抽样空间上限）
 POOL_LIMIT = 40
@@ -152,6 +178,31 @@ def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _candidate_speed_risk(value):
+    """候选/行 → `speed_risk`（优先 `stats.speed_risk`，退化到 `speed_margin` 现算）。
+
+    与 `recommend_eval.SPEED_SAFE_MARGIN` / `SPEED_RISK_BORDERLINE` 同源：这里只借用
+    `speed_risk_of` 这一个纯函数，不复制阈值常量，保证「saturated 模式只给 borderline
+    精英出抢先手变体」的判据与排序/报告完全一致。
+    """
+    if not isinstance(value, dict):
+        return None
+    risk = value.get("speed_risk")
+    if risk:
+        return risk
+    stats = value.get("stats") or {}
+    if stats.get("speed_risk"):
+        return stats["speed_risk"]
+    margin = stats.get("speed_margin")
+    if margin is None:
+        margin = value.get("speed_margin")
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)):
+        return None
+    from .recommend_eval import speed_risk_of
+
+    return speed_risk_of(float(margin))
+
+
 #: M1（R2-B3）：复合属性查表键的解析直接复用 `combat_math.first_element_part`，
 #: 不在本模块维护第二份实现——两处判据一旦漂移，搜索期属性排序与引擎克制结算就会不同源。
 #: 保留同名别名以兼容既有外部/单测引用（`_first_element_part is first_element_part`）。
@@ -173,6 +224,129 @@ def element_key(value):
         return ""
     part = first_element_part(text)
     return str(part or "").strip()
+
+
+#: R3-2（2026-12-05）：难度自适应搜索模式。
+#:
+#: 背景：fast 档原来对任何守阵都用同一套配额（skill_switch=0 / crossover=0 / counter_sub=2），
+#: 遇到高难守阵（如排位榜 1 NessAyy 的 buff_id=26 繁花成阵）时最高模拟胜率只有 0.30、
+#: Top1 holdout 0%；而饱和守阵（squeeas / bmz易，全员 100%）又会白跑一堆冗余换人。
+#: 现在按粗筛结果分三档：
+#:
+#: - hard：最高胜率 < ADAPTIVE_HARD_WIN_RATE（0.50）→ fast 档激活轻量定向
+#:   skill_switch(4) / crossover(2)，counter_sub 从 2 提到 4（多出来的 2 个配额只用于
+#:   针对敌方机制与场景 buff_id 的克制标签）；第 1 轮严格提升才触发第 2 轮爬山；
+#: - saturated：粗筛早停已触发且「全胜且干净」候选 >= ADAPTIVE_SATURATED_ALL_WIN（4）
+#:   → 精简配额：跳过冗余换人（counter_sub/skill_switch/crossover/hero_guard = 0），
+#:   只保留 position_swap 提存活/降回合、affix_switch 探敏感度、以及**仅对
+#:   speed_risk == "borderline" 的精英**触发 speed_boost；
+#: - normal：其余情形，沿用当前标准配额（逐字段零行为变化）。
+ADAPTIVE_MODES = ("hard", "normal", "saturated")
+ADAPTIVE_HARD_WIN_RATE = 0.50
+ADAPTIVE_SATURATED_ALL_WIN = 4
+ADAPTIVE_HARD_OVERRIDES = {"skill_switch": 4, "crossover": 2, "counter_sub": 4}
+ADAPTIVE_SATURATED_OVERRIDES = {"counter_sub": 0, "skill_switch": 0, "crossover": 0,
+                                "hero_guard": 0, "speed_boost": 2}
+#: hard 模式第 1 轮后严格提升才允许第 2 轮（fast 档上限 2 轮，不提升立刻停）。
+ADAPTIVE_HARD_MAX_ROUNDS = 2
+#: hard 模式第 2 轮的配额缩放系数。
+#:
+#: **实测定案：保持 1.0（不缩额）**。2026-12-05 在排位榜 1 `NessAyy`（`buff_id=26`）上
+#: 做过 A/B：第 2 轮半额（`0.5`）虽然把局部搜索从 31.4 s 压到 23.2 s、总耗时 107.3 → 101.3 s，
+#: 但 Top1 holdout 从 **40% 掉回 0%**（`top=[0.083, 0.083, 0.083, 0.0, 0.3, 0.1]`），
+#: 与关闭自适应（0%）持平——说明破阵提升完全来自第 2 轮的**全额**定向变异。
+#: 因此这里保留 1.0，第 2 轮沿用第 1 轮配额；「不提升即停」仍是硬护栏（不提升不会跑第 2 轮）。
+ADAPTIVE_HARD_ROUND2_SCALE = 1.0
+
+
+def adaptive_mode_of(rows, coarse_info=None, preset="fast"):
+    """当前评估结果 → `(模式, 证据 dict)`；纯函数、确定性。
+
+    判据顺序（先饱和后困难）：
+
+    1. `saturated`：粗筛早停触发 且 全胜且干净候选 >= `ADAPTIVE_SATURATED_ALL_WIN`；
+    2. `hard`：最高模拟胜率 < `ADAPTIVE_HARD_WIN_RATE`；
+    3. `normal`：其余。
+
+    证据里带阈值与实际读数，报告与单测都能直接复核「为什么判成这一档」。
+    """
+    info = coarse_info or {}
+    rates = []
+    for row in rows or ():
+        stats = (row or {}).get("stats") or {}
+        if not stats.get("valid"):
+            continue
+        value = stats.get("win_rate")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            rates.append(float(value))
+    best = max(rates) if rates else 0.0
+    all_win = int(info.get("coarse_all_win") or 0)
+    early = bool(info.get("coarse_early_stop_triggered"))
+    evidence = {"preset": preset, "best_win_rate": best,
+                "coarse_all_win": all_win,
+                "coarse_early_stop_triggered": early,
+                "hard_threshold": ADAPTIVE_HARD_WIN_RATE,
+                "saturated_all_win_threshold": ADAPTIVE_SATURATED_ALL_WIN,
+                "rule": ("早停触发且全胜候选 >= %d 判 saturated；否则最高胜率 < %.2f 判 hard；"
+                         "其余 normal" % (ADAPTIVE_SATURATED_ALL_WIN, ADAPTIVE_HARD_WIN_RATE))}
+    if early and all_win >= ADAPTIVE_SATURATED_ALL_WIN:
+        return "saturated", evidence
+    if best < ADAPTIVE_HARD_WIN_RATE - 1e-9:
+        return "hard", evidence
+    return "normal", evidence
+
+
+def adaptive_budget(mode, preset="fast", search_params=None):
+    """模式 → `(算子配额覆写 dict, 轮数上限)`。
+
+    只对 `fast` 档应用覆写：standard/deep 本来就有 skill_switch/crossover 配额，再改会破坏
+    既有预算口径（任务书也只要求 fast 档激活）。其它档返回空覆写与原轮数，行为零变化。
+    """
+    params = search_params or {}
+    rounds = int(params.get("rounds") or 1)
+    if str(preset) != "fast":
+        return {}, rounds
+    if mode == "hard":
+        return dict(ADAPTIVE_HARD_OVERRIDES), max(rounds, ADAPTIVE_HARD_MAX_ROUNDS)
+    if mode == "saturated":
+        return dict(ADAPTIVE_SATURATED_OVERRIDES), max(1, rounds)
+    return {}, rounds
+
+
+def merge_search_budget(base, overrides=None):
+    """算子配额合并：以基础预算为底，覆写只改指定键（其它算子配额原样保留）。"""
+    merged = dict(base or {})
+    for key, value in (overrides or {}).items():
+        if key in OPERATORS:
+            merged[key] = int(value)
+    return merged
+
+
+def round_budget(budget, round_index, scale=ADAPTIVE_HARD_ROUND2_SCALE):
+    """某一轮的**实际**算子配额：第 0 轮原样；第 1 轮起按 `scale` 缩小（至少 1 个）。
+
+    R3-2「第 2 轮爬山精修」：第 1 轮已经做过全局定向探索，第 2 轮只在前 1 轮最优附近再推一把。
+    只对**原本配额 > 0** 的算子保留「至少 1」——原本被关掉的算子（例如 saturated 模式的
+    counter_sub=0）绝不会因为缩额而被重新打开。
+    """
+    budget = dict(budget or {})
+    if int(round_index or 0) <= 0:
+        return budget
+    scale = float(scale or 0.0)
+    if scale <= 0.0 or scale >= 1.0:
+        return budget
+    out = {}
+    for key, value in budget.items():
+        try:
+            quota = int(value)
+        except (TypeError, ValueError):
+            out[key] = value
+            continue
+        if quota <= 0:
+            out[key] = 0
+            continue
+        out[key] = max(1, int(math.ceil(quota * scale)))
+    return out
 
 
 def search_preset(name="standard", **overrides):
@@ -423,7 +597,8 @@ def enemy_features(src, cache, base_of=None):
     row_threat = dict((row, 0.0) for row in range(ROW_COUNT))
     depth_front = dict((row, 0.0) for row in range(ROW_COUNT))
     elements = {}
-    tags = {"stealth": False, "shield": buff == 22, "buff": False, "control": False}
+    tags = {"stealth": False, "shield": buff == 22, "buff": False, "control": False,
+            "heal": False, "revive": False}
     total = 0.0
     for unit in units:
         slot = _int(unit.get("slot"))
@@ -462,15 +637,24 @@ def enemy_features(src, cache, base_of=None):
 def counter_priorities(features):
     """守阵特征 → 对策标签优先级（守方有对应机制才排前面，最后固定带通用位）。"""
     tags = features.get("tags") or {}
+    buff = features.get("defense_buff")
     ordered = []
+    # R3-2：先按「守阵真实威胁」排——26 繁花成阵 = 续航/回复/护盾/高防，所以禁疗与高爆发
+    # 排最前；22 战意强化靠破盾；24 强敌限制削我方双攻，靠高爆发+免疫抢节奏。
+    if tags.get("heal") or buff == 26:
+        ordered.append("anti_heal")
     if tags.get("stealth"):
         ordered.append("anti_stealth")
-    if tags.get("shield") or features.get("defense_buff") == 22:
+    if tags.get("shield") or buff == 22:
         ordered.append("shield_break")
     if tags.get("buff"):
         ordered.append("dispel")
     if tags.get("control"):
         ordered.append("immunity")
+    if buff in (26, 22, 24):
+        ordered.append("burst")
+    if tags.get("revive") or buff == 26:
+        ordered.append("soul_drain")
     for tag in COUNTER_TAGS:
         if tag not in ordered:
             ordered.append(tag)
@@ -531,6 +715,14 @@ class SearchContext(object):
         self.per_round = []
         self.notes = []
         self.search_preset_name = None
+        # R3-2：难度自适应模式（由 recommend() 在粗筛后写入；None = 未启用自适应）
+        self.adaptive_mode = None
+        self.adaptive_evidence = {}
+        # R3-2（saturated）：speed_boost 只对 speed_risk == "borderline" 的精英触发
+        self.speed_boost_only_borderline = False
+        # R3-3：真实战报引导——{code: {"real_wins", "real_losses", "guided"}}
+        self.real_guidance = {}
+        self.real_guided_parents = []
 
     # ---- 基础信息 ------------------------------------------------------
     def _owned_powers(self):
@@ -1487,13 +1679,26 @@ class SearchContext(object):
         return produced, len(parents)
 
     def propose(self, elites, round_index=0, budget=None):
-        """对精英集合做一轮变异，返回合法去重后的新候选（按算子配额，多精英轮转）。"""
+        """对精英集合做一轮变异，返回合法去重后的新候选（按算子配额，多精英轮转）。
+
+    R3-2：`speed_boost_only_borderline=True`（saturated 模式）时只对临界先手的精英出抢先手
+    变体；R3-3：父代命中「同守阵实战败阵」时记进 `real_guided_parents`（可审计）。
+        """
         budget = dict(budget or {})
         candidates = []
         plans = []
+        # 精英行上的 speed_risk 与真实战报标记（candidate 本身不带 stats，所以先按 code 建表）
+        speed_risks = {}
         for row in elites or ():
             candidate = row.get("candidate") or row
             plan = plan_of(candidate.get("lineup"))
+            code = candidate.get("code")
+            if code:
+                speed_risks[code] = (_candidate_speed_risk(row)
+                                     or _candidate_speed_risk(candidate))
+                guidance = self.real_guidance.get(code) or {}
+                if guidance.get("guided") and code not in self.real_guided_parents:
+                    self.real_guided_parents.append(code)
             if plan.get("mains"):
                 plans.append((candidate, plan))
         for operator in OPERATORS:
@@ -1528,8 +1733,14 @@ class SearchContext(object):
                         streams.append((first_candidate, moves))
                 produced, parents = self._round_robin(streams, quota, operator, candidates)
             elif operator == "speed_boost":
+                eligible = plans
+                if self.speed_boost_only_borderline:
+                    eligible = [(candidate, plan) for candidate, plan in plans
+                                if speed_risks.get(candidate.get("code")) == "borderline"]
+                    self.notes.append("抢先手换人：saturated 模式只对 borderline 精英触发"
+                                      "（候选 %d / 合格 %d）" % (len(plans), len(eligible)))
                 streams = [(candidate, self.speed_boost_plans(plan, quota))
-                           for candidate, plan in plans]
+                           for candidate, plan in eligible]
                 produced, parents = self._round_robin(streams, quota, operator, candidates)
             elif operator == "hero_guard":
                 streams = [(candidate, self.hero_guard_plans(plan, quota))
@@ -1583,7 +1794,15 @@ class SearchContext(object):
                 # 与 `core_sub` 的实际产出一起构成「新核心进没进搜索」的可审计证据
                 "priority_cores": [{"race": race, "name": name, "count": count}
                                    for race, name, count in self.priority_cores()],
-                "core_sub_quota": CORE_SUB_QUOTA if self.preset_name() == "fast" else 0}
+                "core_sub_quota": CORE_SUB_QUOTA if self.preset_name() == "fast" else 0,
+                # R3-2：难度自适应模式的判定证据（None = 未启用 adaptive_search）
+                "adaptive_mode": self.adaptive_mode,
+                "adaptive_evidence": dict(self.adaptive_evidence),
+                "speed_boost_only_borderline": bool(self.speed_boost_only_borderline),
+                # R3-3：真实战报引导——父代命中「同守阵实战败阵」的 code 列表
+                "real_guided_parents": list(self.real_guided_parents),
+                "real_guidance": dict((code, dict(item)) for code, item in
+                                      (self.real_guidance or {}).items())}
 
 
 def affix_sensitivity(rows, variants=None, min_levels=2):

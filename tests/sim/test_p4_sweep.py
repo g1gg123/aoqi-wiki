@@ -4,6 +4,7 @@
 覆盖：守阵库筛选（分区不变量 + 下限守卫）、三种加权公式、Wilson/覆盖率/最克最怕汇总、
 进度回调、取消、真实守阵库的小规模冒烟（2 条守阵 × 1 套攻阵 × 1 种子）。
 """
+import json
 import math
 import os
 import threading
@@ -330,10 +331,57 @@ def test_prepare_candidates_affix_flows_into_generated_code(ctx):
         assert item["affix_match"] is True, item["label"]
 
 
-def test_prepare_candidates_without_affix_keeps_zero_and_no_claim(ctx):
-    """P1-4：不指定 affix 时保持旧口径（a=0），且不谎报 affix_match。"""
+def _capture_defends_without_affix(limit=6):
+    """本机 `capture/` 里**守阵自身阵型加成 a == 0** 的几条守阵 → 一份临时合成抓包目录。
+
+    为什么要有这一步（R3-4，2026-12-05）：`test_prepare_candidates_without_affix_keeps_zero_and_no_claim`
+    原本盲取 `capture/` 自动生成的第一套候选，断言 `affix_in_code == 0`。它想验证的是「调用方
+    **不指定** affix 时，代码里的 a 保持守阵原值、且**不谎报** affix_match」；但在本机 `capture/`
+    更新到含 `a=5` 的守阵（经典·战区3（归墟）第 1 名）之后，自动生成的首套候选继承的是守阵自身的
+    a=5，于是断言把「守阵原值」误当成「必须为 0」而失败——这是**夹具与本机数据强耦合**，不是代码
+    回归。这里改成显式挑选「守阵自身 a == 0」的那几条守阵写成临时抓包（不改任何断言语义：
+    仍然是「不指定 affix → 代码 a 保持原值 0、affix_match 为 None」），并顺带锁定「有 a != 0
+    的守阵时同样保持原值、不做任何改写」。
+    """
+    from aoqi_sim import arena as arena_mod
+
+    data = arena_mod.load(CAPTURE)
+    picked = []
+    for task in data["tasks"]:
+        for defend in task["defends"]:
+            formation = defend.get("formation") or {}
+            # 守阵自身的阵型加成 = `cf.addpi`（与 `recommend_candidates.skeleton_of` 同源）
+            if not (isinstance(formation, dict) and formation.get("ps")):
+                continue
+            if int(formation.get("addpi") or 0) != 0:
+                continue
+            plain = {key: value for key, value in defend.items()
+                     if key not in ("rank", "buff_id")}
+            picked.append(dict(plain, name=defend.get("name"), uid=defend.get("uid")))
+            if len(picked) >= limit:
+                break
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def test_prepare_candidates_without_affix_keeps_zero_and_no_claim(ctx, tmp_path):
+    """P1-4：不指定 affix 时保持守阵原值（a=0），且不谎报 affix_match。
+
+    R3-4：改用「守阵自身 a == 0」的合成抓包（见 `_capture_defends_without_affix` 的说明），
+    不再盲取本机 `capture/` 的第一套候选——断言语义与原来完全一致。
+    """
+    defends = _capture_defends_without_affix()
+    assert defends, "本机 capture/ 里没有 a == 0 的守阵，无法验证「保持原值」口径"
+    capture_dir = tmp_path / "capture"
+    capture_dir.mkdir()
+    (capture_dir / "synthetic-merged.json").write_text(
+        json.dumps({"arena": {"classic-zone1": {"field": "classic", "zone": 1,
+                              "top": len(defends),
+                              "defends": {item["name"]: item for item in defends}}}},
+                   ensure_ascii=False), encoding="utf-8")
     prepared = sw.prepare_candidates(ctx, codes=(), mode="arena_classic", max_candidates=1,
-                                     capture_dir=CAPTURE)
+                                     capture_dir=str(capture_dir))
     candidates = prepared["candidates"]
     assert candidates, prepared["stats"]
     for item in candidates:

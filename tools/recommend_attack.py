@@ -36,6 +36,7 @@ if ROOT not in sys.path:
 
 from aoqi_sim import recommend                                    # noqa: E402
 from aoqi_sim import recommend_candidates as cand_mod             # noqa: E402
+from aoqi_sim import recommend_eval as ev                         # noqa: E402
 from aoqi_sim import recommend_search as search_mod               # noqa: E402
 
 
@@ -118,6 +119,21 @@ def build_parser():
                             help="关闭「真实战报胜阵入池」（默认在本地存在 data/pvp_benchmarks 时开启）")
     args_group.add_argument("--cache", default=None, help="离线资源缓存目录（默认 <仓库>/cache）")
     args_group.add_argument("--online", action="store_true", help="允许按官方清单联网刷新资源")
+    # R3-1（2026-12-05）：上下文快照缓存与共享内存分发。
+    args_group.add_argument("--no-context-cache", dest="context_cache", action="store_false",
+                            default=True,
+                            help="关闭磁盘上下文快照缓存（默认开启：官方静态解析结果带版本指纹落盘，worker 不再各自重解析 SWF）")
+    args_group.add_argument("--context-cache-dir", default=None,
+                            help="上下文快照目录（默认 <cache>/sim-context-cache）")
+    args_group.add_argument("--clear-context-cache", action="store_true",
+                            help="先删除磁盘上下文快照再运行（资源更新后排障用）")
+    # R3-2：难度自适应搜索（默认开启；--no-adaptive-search 做 A/B 对照）
+    args_group.add_argument("--no-adaptive-search", dest="adaptive_search",
+                            action="store_false", default=True,
+                            help="关闭难度自适应搜索预算（hard/saturated 分档与配额覆写）")
+    # R3-3：守阵级真实战报信任校验块（默认有历史战报就输出；该开关强制查一次）
+    args_group.add_argument("--benchmark-holdout", action="store_true",
+                            help="强制输出守阵级真实战报信任块（没有历史对局时给出 available=false 说明）")
     args_group.add_argument("--quiet", action="store_true", help="不打印进度行")
 
     search = parser.add_argument_group("Phase 2 局部搜索")
@@ -204,6 +220,11 @@ def main(argv=None):
     # 两段完全是串行的。现在交给 recommend()：先建池（worker 立刻开始加载），再让主进程
     # 加载自己那份——两段重叠，fast 档实测省掉一整次资源加载。
     context = None
+    if getattr(args, "clear_context_cache", False):
+        removed = ev.clear_disk_context_cache(
+            cache_dir=args.cache, program_dir=ROOT,
+            override=args.context_cache_dir)
+        progress("已清理上下文快照：%d 个文件" % len(removed))
     benchmark_dir = resolve_benchmark_dir(args)
     if benchmark_dir:
         progress("真实战报胜阵入池：%s" % benchmark_dir)
@@ -248,6 +269,12 @@ def main(argv=None):
             offline=not args.online,
             # R2-REC-1：粗筛分块早停（None = fast 开 / standard、deep 关）
             coarse_early_stop=args.coarse_early_stop,
+            # R3-1：上下文快照缓存（默认开；--no-context-cache / --context-cache-dir 覆盖）
+            use_context_cache=bool(getattr(args, "context_cache", True)),
+            context_cache_override=getattr(args, "context_cache_dir", None),
+            # R3-2 / R3-3：难度自适应搜索与守阵级真实战报信任块
+            adaptive_search=bool(getattr(args, "adaptive_search", True)),
+            benchmark_holdout=bool(getattr(args, "benchmark_holdout", False)),
             progress=progress)
     except Exception as exc:                              # noqa: BLE001 - 命令行要给人话而不是栈
         if os.environ.get("RECOMMEND_DEBUG"):

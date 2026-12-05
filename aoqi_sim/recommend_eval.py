@@ -23,14 +23,19 @@
   绝不把十几 MB 的 `src` 跨进程传递。
 """
 import copy
+import glob
+import hashlib
 import json
 import math
 import os
+import pickle
+import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 
 from aoqi_client.formation_code import decode, encode
-from aoqi_client.resources import Downloader, fetch_all, offline_fetch
+from aoqi_client.resources import NEEDED, Downloader, fetch_all, offline_fetch
 
 from . import lineup as lineup_mod
 from .engine import Engine
@@ -687,6 +692,439 @@ def feedback_for(code, defender_uid, table, base_of=None, cache=None):
         cache[key] = dict(empty)
     return empty
 
+
+def load_defender_battles(benchmarks_dir=None, defender_uid=None, base_of=None):
+    """某个守阵 uid 的**全部真实对局明细**（R3-3 信任校验块用；只读，不写回任何文件）。
+
+    与 `load_real_feedback` 的区别：那边聚合成「先验表」，这里保留逐场明细（对手攻阵码、
+    胜负、解析后的签名），供 `real_benchmark_check` 统计「该守阵历史几胜几负」并逐套比对
+    模拟胜率。目录不存在 / 没有 index.json / uid 未知 / 没有该守阵的对局时返回 None。
+    """
+    root = os.path.abspath(benchmarks_dir or "")
+    uid = _as_int(defender_uid)
+    if (not root or not os.path.isdir(root)
+            or not os.path.isfile(os.path.join(root, "index.json")) or uid is None):
+        return None
+    from aoqi_client import formation_code as _fc
+    from . import recommend_candidates as _cand
+
+    try:
+        with open(os.path.join(root, "index.json"), encoding="utf-8-sig") as stream:
+            index = json.load(stream)
+    except (OSError, ValueError):
+        return None
+    entries = index.get("entries") if isinstance(index, dict) else None
+    if not isinstance(entries, dict):
+        return None
+    battles = []
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        record_key = entry.get("record_key") or key
+        folder = os.path.join(root, "battles", str(record_key))
+        record = {}
+        record_path = os.path.join(folder, "record.json")
+        if os.path.isfile(record_path):
+            try:
+                with open(record_path, encoding="utf-8-sig") as stream:
+                    record = json.load(stream) or {}
+            except (OSError, ValueError):
+                record = {}
+        if _defender_uid_of(folder, record, entry) != uid:
+            continue
+        winner = record.get("actual_winner", record.get("winner"))
+        if winner is None:
+            winner = entry.get("actual_winner", entry.get("winner"))
+        own = record.get("own_team_id", entry.get("own_team_id"))
+        if isinstance(winner, bool) or isinstance(own, bool):
+            continue
+        if not isinstance(winner, int) or not isinstance(own, int):
+            continue
+        code = record.get("attacker_formation_code") or entry.get("attacker_formation_code")
+        parsed = _parse_feedback_code(_fc, _cand, (code or "").strip(), base_of)
+        signature, bases = parsed if parsed else (None, None)
+        battles.append({"record_key": record_key, "won": bool(winner == own),
+                        "signature": signature, "bases": bases,
+                        "code": code if isinstance(code, str) else None})
+    if not battles:
+        return None
+    wins = sum(1 for item in battles if item["won"])
+    return {"defender_uid": uid, "battles": battles, "wins": wins,
+            "losses": len(battles) - wins, "dir": root}
+
+# ---------------------------------------------------------------- R3：上下文快照缓存
+
+#: R3-1（2026-12-05）：磁盘上下文快照缓存的 schema 版本。
+#:
+#: 背景（本机 Python 3.8.6 实测）：离线冷加载一次约 4.6-5.0 s，其中 `load_sources` 解析
+#: 15 个官方 SWF 占 4.9 s；`plugins` 0.11 s、`presets` 0.001 s、`load_handlers` 0.004 s、
+#: `roster` 0.02 s。`workers>1` 时每个 worker 都要各自再解析一遍。把**纯静态官方解析结果**
+#: 序列化成一份带版本指纹的磁盘快照后，主进程与 worker 都只需 `pickle.loads`
+#: （20.7 MB / 约 0.17 s）。
+#:
+#: **只缓存官方静态解析结果**（src / plugins / presets / handler_races / summon_pairs）。
+#: **绝不缓存 roster.json**：背包随抓包实时更新，必须每次从磁盘现读，否则会拿旧背包推荐。
+#: 任何影响序列化结构的代码改动都要把这个常量 +1，旧快照自动失效。
+CONTEXT_CACHE_SCHEMA = 1
+#: 快照目录（相对 cache_dir；`cache/` 已在 .gitignore 里，不会污染 git status）。
+CONTEXT_CACHE_DIRNAME = "sim-context-cache"
+CONTEXT_CACHE_STEM = "context-snapshot"
+#: 共享内存名称前缀（Windows 上是 CreateFileMapping 的命名对象，不能带反斜杠）。
+SHM_NAME_PREFIX = "aoqi-r3-ctx"
+#: 进程内共享内存序号（同一主进程多次建池时避免重名）。
+_SHM_SEQ = {"value": 0}
+
+
+def r3_timing_dir():
+    """R3 插桩计时目录（临时目录下的 aoqi_r3；可用 AOQI_R3_TIMING_DIR 覆盖）。"""
+    return os.path.abspath(os.environ.get("AOQI_R3_TIMING_DIR")
+                           or os.path.join(tempfile.gettempdir(), "aoqi_r3"))
+
+
+def r3_timing(**fields):
+    """R3 插桩计时：仅在设置了 AOQI_R3_TIMING 时写一行 JSONL 到临时目录。
+
+    绝不写仓库、绝不因为插桩失败影响主流程（任何异常都吞掉）。字段带 pid 与 ts，
+    便于把主进程与各 worker 的加载窗口对齐看。
+    """
+    if not os.environ.get("AOQI_R3_TIMING"):
+        return None
+    record = dict(fields, pid=os.getpid(), ts=round(time.time(), 6))
+    try:
+        directory = r3_timing_dir()
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, "timing-%d.jsonl" % os.getpid())
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    except Exception:                                  # noqa: BLE001 - 插桩绝不影响主流程
+        return None
+    return record
+
+
+def context_cache_dir(cache_dir=None, program_dir=None, override=None):
+    """上下文快照目录：显式 override > `<cache_dir>/sim-context-cache`。"""
+    if override:
+        return os.path.abspath(override)
+    root = os.path.abspath(program_dir or ROOT)
+    base = os.path.abspath(cache_dir or os.path.join(root, "cache"))
+    return os.path.join(base, CONTEXT_CACHE_DIRNAME)
+
+
+def context_cache_file(cache_dir=None, program_dir=None, override=None):
+    """上下文快照文件（按 schema 版本分文件；schema 一变旧文件自然不再被读）。"""
+    directory = context_cache_dir(cache_dir=cache_dir, program_dir=program_dir,
+                                  override=override)
+    return os.path.join(directory, "%s-v%d.pickle" % (CONTEXT_CACHE_STEM, CONTEXT_CACHE_SCHEMA))
+
+
+def _stat_signature(paths):
+    """一组文件 -> `[basename, size, mtime_ns]`（按路径排序；读不到的文件跳过）。"""
+    out = []
+    for path in sorted(set(paths)):
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        out.append([os.path.basename(path), int(info.st_size),
+                    int(getattr(info, "st_mtime_ns", 0) or 0)])
+    return out
+
+
+def _glob_signature(patterns):
+    """一组 glob 模式 -> 命中文件的 (name, size, mtime_ns) 签名（多版本并存时全都要）。"""
+    found = []
+    for pattern in patterns:
+        try:
+            found.extend(glob.glob(pattern))
+        except OSError:
+            continue
+    return _stat_signature(found)
+
+
+def _tree_signature(directory, suffix=None):
+    """目录树签名：`[(相对路径, size, mtime_ns)]`（插件/预设任一文件变化都会让它变）。"""
+    out = []
+    if not directory or not os.path.isdir(directory):
+        return out
+    for current, _dirs, names in os.walk(directory):
+        for name in names:
+            if suffix and not name.endswith(suffix):
+                continue
+            full = os.path.join(current, name)
+            rel = os.path.relpath(full, directory).replace(os.sep, "/")
+            try:
+                info = os.stat(full)
+            except OSError:
+                continue
+            out.append([rel, int(info.st_size), int(getattr(info, "st_mtime_ns", 0) or 0)])
+    out.sort()
+    return out
+
+def context_fingerprint(cache_dir=None, program_dir=None, offline=True):
+    """上下文快照的严格版本指纹 -> `(sha256 十六进制, 明细 dict)`。
+
+    明细包含：
+
+    1. `cache/play` 下与离线加载相关的全部 SWF/XML 文件（start.xml、versiondata、
+       15 个 NEEDED 资源的**所有**缓存版本）的 `(name, size, mtime_ns)`；
+    2. `plugins/` 下所有 `.json`（精灵插件声明）的 `(相对路径, size, mtime_ns)`；
+    3. `presets/` 下所有文件的同名签名；
+    4. 显式 `CONTEXT_CACHE_SCHEMA` 版本号、Python 主次版本与 offline 标志位。
+
+    任一文件被替换、增删或改动 mtime 都会让指纹变化，从而自动失效重建。
+    """
+    root = os.path.abspath(program_dir or ROOT)
+    cache = os.path.abspath(cache_dir or os.path.join(root, "cache"))
+    play = os.path.join(cache, "play")
+    patterns = [os.path.join(play, "start~*.xml"), os.path.join(play, "versiondata~*.swf")]
+    for path in NEEDED.values():
+        patterns.append(os.path.join(play, *path.split("/")) + "~*.swf")
+    record = {"schema": CONTEXT_CACHE_SCHEMA,
+              "python": list(sys.version_info[:2]),
+              "offline": bool(offline),
+              "resources": _glob_signature(patterns),
+              "plugins": _tree_signature(os.path.join(root, "plugins"), suffix=".json"),
+              "presets": _tree_signature(os.path.join(root, "presets"))}
+    text = json.dumps(record, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest(), record
+
+
+def _read_context_snapshot(path, fingerprint):
+    """读快照；schema/指纹不符、文件损坏、反序列化异常都返回 None（静默回退）。"""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as stream:
+            data = pickle.load(stream)
+    except Exception:                                  # noqa: BLE001 - 损坏/权限问题一律回退
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema") != CONTEXT_CACHE_SCHEMA:
+        return None
+    if data.get("fingerprint") != fingerprint:
+        return None
+    payload = data.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    if "src" not in payload or "handler_races" not in payload:
+        return None
+    return _payload_from_storage(payload)
+
+
+def _write_context_snapshot(path, fingerprint, payload, log=None):
+    """原子写快照（`.tmp` + `os.replace`）；任何失败都返回 False，绝不影响主流程。"""
+    tmp = None
+    try:
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok=True)
+        tmp = "%s.tmp-%d" % (path, os.getpid())
+        record = {"schema": CONTEXT_CACHE_SCHEMA, "fingerprint": fingerprint,
+                  "created_at": int(time.time()),
+                  "python": list(sys.version_info[:2]),
+                  "payload": _payload_for_storage(payload)}
+        with open(tmp, "wb") as stream:
+            pickle.dump(record, stream, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+        return True
+    except Exception as exc:                           # noqa: BLE001 - 写不了就下次再写
+        if log is not None:
+            try:
+                log("上下文快照写入失败（不影响本次运行）：%s" % exc)
+            except Exception:                          # noqa: BLE001
+                pass
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return False
+
+
+def clear_disk_context_cache(cache_dir=None, program_dir=None, override=None, log=None):
+    """删除磁盘上下文快照（返回被删的文件列表；不存在时返回空列表）。"""
+    import shutil
+
+    path = context_cache_file(cache_dir=cache_dir, program_dir=program_dir, override=override)
+    removed = []
+    try:
+        directory = os.path.dirname(path)
+        if os.path.isdir(directory):
+            for name in os.listdir(directory):
+                if not name.startswith(CONTEXT_CACHE_STEM):
+                    continue
+                full = os.path.join(directory, name)
+                try:
+                    os.remove(full)
+                    removed.append(full)
+                except OSError:
+                    pass
+    except OSError:
+        return removed
+    if removed:
+        try:
+            directory = os.path.dirname(path)
+            if os.path.isdir(directory) and not os.listdir(directory):
+                shutil.rmtree(directory, ignore_errors=True)
+        except OSError:
+            pass
+        if log is not None:
+            try:
+                log("已清理上下文快照：%s"
+                    % "、".join(os.path.basename(item) for item in removed))
+            except Exception:                          # noqa: BLE001
+                pass
+    return removed
+
+
+# ---------------------------------------------------------------- R3：共享内存分发
+
+#: `ProgConfig` 是纯数据容器（badge/astrolabe/stargod/shenjue 四张 dict 表），但没有实现
+#: `__eq__`：pickle 往返得到的是**内容相同的新实例**，直接 `==` 永远不相等。为了让
+#: 「冷加载 / 磁盘快照 / 共享内存」三路载荷能逐字段严格比对，落盘/进共享内存时把它展开成
+#: dict，恢复时再用同一个官方类重建（属性访问语义 100% 不变）。
+_CFG_FIELDS = ("badge", "astrolabe", "stargod", "shenjue")
+
+
+def _cfg_to_dict(value):
+    """`ProgConfig` 实例 -> 四张表的 dict（已经是 dict/None 时原样返回）。"""
+    if value is None or isinstance(value, dict):
+        return value
+    return dict((field, getattr(value, field, None)) for field in _CFG_FIELDS)
+
+
+def _cfg_from_dict(value):
+    """四张表的 dict -> `ProgConfig` 实例（结构不认识时原样返回，绝不抛错）。"""
+    if not isinstance(value, dict) or not any(field in value for field in _CFG_FIELDS):
+        return value
+    try:
+        from aoqi_client.progconfig import ProgConfig
+
+        return ProgConfig(badge=value.get("badge") or {},
+                          astrolabe=value.get("astrolabe") or {},
+                          stargod=value.get("stargod") or {},
+                          shenjue=value.get("shenjue") or {})
+    except Exception:                                  # noqa: BLE001 - 结构不认识就原样返回
+        return value
+
+
+def _payload_for_storage(payload):
+    """载荷 -> 可严格比较的纯数据形态（把 `src["cfg"]` 展开成 dict）。"""
+    payload = dict(payload or {})
+    src = payload.get("src")
+    if isinstance(src, dict):
+        src = dict(src)
+        if "cfg" in src:
+            src["cfg"] = _cfg_to_dict(src["cfg"])
+        payload["src"] = src
+    return payload
+
+
+def _payload_from_storage(payload):
+    """纯数据载荷 -> 运行时形态（把展开的 cfg 用 `ProgConfig` 重建）。"""
+    payload = dict(payload or {})
+    src = payload.get("src")
+    if isinstance(src, dict):
+        src = dict(src)
+        if "cfg" in src:
+            src["cfg"] = _cfg_from_dict(src["cfg"])
+        payload["src"] = src
+    return payload
+
+
+def context_payload(context):
+    """`load_context` 的返回值 -> 可跨进程分发的纯数据载荷。
+
+    只取**官方静态解析结果**与背包（主进程刚读的新鲜副本）；刻意不含 `cache_dir` /
+    `program_dir` 等路径字段——worker 侧会用自己 config 里的路径补齐（见
+    `_complete_worker_context`），避免把父进程的相对路径语义带进子进程。
+    """
+    context = context or {}
+    return _payload_for_storage({"src": context.get("src"),
+                                "plugins": context.get("plugins"),
+                                "presets": context.get("presets"),
+                                "handler_races": context.get("handler_races"),
+                                "summon_pairs": context.get("summon_pairs"),
+                                "roster": context.get("roster")})
+
+
+def share_context_to_memory(context, prefix=SHM_NAME_PREFIX):
+    """把上下文载荷 pickle 一次写进共享内存 -> `(shm, info)`。
+
+    `info = {"name": <共享内存名>, "size": <字节数>, "seconds": <序列化+写入耗时>}`；
+    `multiprocessing.shared_memory` 不可用或任意异常时返回 `(None, None)`，调用方平滑
+    降级回「worker 各自读磁盘快照」的旧路径。
+    """
+    started = time.perf_counter()
+    try:
+        from multiprocessing import shared_memory
+    except Exception:                                  # noqa: BLE001 - 受限环境
+        return None, None
+    block = None
+    try:
+        payload = pickle.dumps(context_payload(context), protocol=pickle.HIGHEST_PROTOCOL)
+        _SHM_SEQ["value"] += 1
+        name = "%s-%d-%d" % (prefix, os.getpid(), _SHM_SEQ["value"])
+        block = shared_memory.SharedMemory(create=True, size=len(payload), name=name)
+        block.buf[:len(payload)] = payload
+        info = {"name": block.name, "size": len(payload), "bytes": len(payload),
+                "seconds": round(time.perf_counter() - started, 6)}
+        return block, info
+    except Exception:                                  # noqa: BLE001 - 降级到磁盘快照路径
+        release_shared_memory(block)
+        return None, None
+
+
+def context_from_shared(info):
+    """worker 侧：从主进程的共享内存块还原上下文载荷（只读，随后立即 close）。"""
+    from multiprocessing import shared_memory
+
+    name = (info or {}).get("name")
+    size = int((info or {}).get("size") or 0)
+    if not name or size <= 0:
+        raise ValueError("共享内存信息不完整：%r" % (info,))
+    block = shared_memory.SharedMemory(name=name, create=False)
+    try:
+        payload = bytes(block.buf[:size])
+    finally:
+        block.close()
+    value = pickle.loads(payload)
+    if not isinstance(value, dict):
+        raise ValueError("共享内存里的上下文不是对象")
+    return _payload_from_storage(value)
+
+
+def release_shared_memory(block):
+    """安全释放（close + unlink）共享内存块；重复调用或已释放时静默返回。"""
+    if block is None:
+        return
+    try:
+        block.close()
+    except Exception:                                  # noqa: BLE001
+        pass
+    try:
+        block.unlink()
+    except Exception:                                  # noqa: BLE001 - Windows 上重复 unlink 会抛
+        pass
+
+
+def _complete_worker_context(context, config, source):
+    """worker 侧补齐从共享内存/快照恢复时缺失的路径字段，并校验必需键。"""
+    context = dict(context or {})
+    for key, value in (("cache_dir", config.get("cache_dir")),
+                       ("program_dir", config.get("program_dir")),
+                       ("roster_path", config.get("roster_path")),
+                       ("offline", bool(config.get("offline", True))),
+                       ("cache_warnings", []),
+                       ("context_cache", {"enabled": False, "hit": False})):
+        context.setdefault(key, value)
+    context["context_source"] = source
+    for key in ("src", "roster", "plugins", "presets", "handler_races"):
+        if key not in context:
+            raise RuntimeError("worker 上下文缺少 %s（来源 %s）" % (key, source))
+    return context
+
+
 # ---------------------------------------------------------------- 资源与守阵
 
 def load_roster(path=None):
@@ -719,43 +1157,95 @@ def clear_context_cache():
 
 
 def load_context(cache_dir=None, program_dir=None, roster_path=None, offline=True, log=None,
-                 reuse=True):
+                 reuse=True, use_context_cache=True, context_cache_override=None):
     """加载评估所需的全部常驻资源（每个进程一次）：官方资源、插件库、场景预设、背包、处理器表。
 
     offline=True（默认）只读本地缓存、不联网；offline=False 允许按官方清单联网刷新。
     reuse=True（默认）时同一进程内相同参数的调用复用已加载的只读资源（见 _CONTEXT_CACHE）；
     需要一份全新的资源对象时传 reuse=False。
+
+    R3-1（2026-12-05）：use_context_cache=True（默认）且 offline=True 时，把**纯静态官方解析
+    结果**（src/plugins/presets/handler_races/summon_pairs）写进带严格版本指纹的磁盘快照，
+    下次直接反序列化（约 0.17 s vs 冷加载 4.6-5.0 s）。roster 每次都从磁盘现读，**不进快照**
+    （背包随抓包实时更新）。快照损坏/指纹不符/写入失败都会静默回退到冷加载，绝不抛错。
     """
     root = os.path.abspath(program_dir or ROOT)
+    cache = os.path.abspath(cache_dir or os.path.join(root, "cache"))
+    roster_file = os.path.abspath(roster_path or os.path.join(root, "output", "roster.json"))
+    cache_key = (cache, root, roster_file, bool(offline), bool(use_context_cache),
+                 str(context_cache_override or os.environ.get("AOQI_CONTEXT_CACHE_DIR") or ""))
     if reuse:
-        cache_path = os.path.abspath(cache_dir or os.path.join(root, "cache"))
-        roster_file = os.path.abspath(roster_path or os.path.join(root, "output", "roster.json"))
-        cached = _CONTEXT_CACHE.get((cache_path, root, roster_file, bool(offline)))
+        cached = _CONTEXT_CACHE.get(cache_key)
         if cached is not None:
             return dict(cached)
-    cache = os.path.abspath(cache_dir or os.path.join(root, "cache"))
     log = log or (lambda *_args, **_kwargs: None)
     started = time.perf_counter()
-    if offline:
-        fetched = offline_fetch(cache, keys=KEYS, log=log)
+    override = context_cache_override or os.environ.get("AOQI_CONTEXT_CACHE_DIR")
+    snapshot = context_cache_file(cache_dir=cache, program_dir=root, override=override)
+    cache_info = {"enabled": bool(use_context_cache and offline), "hit": False,
+                  "path": snapshot, "schema": CONTEXT_CACHE_SCHEMA,
+                  "override": bool(override)}
+    payload = None
+    fingerprint = None
+    if cache_info["enabled"]:
+        fingerprint = context_fingerprint(cache_dir=cache, program_dir=root,
+                                         offline=offline)[0]
+        read_started = time.perf_counter()
+        payload = _read_context_snapshot(snapshot, fingerprint)
+        cache_info["read_seconds"] = round(time.perf_counter() - read_started, 6)
+        cache_info["hit"] = payload is not None
+        r3_timing(stage="context_cache", hit=cache_info["hit"], path=snapshot,
+                  fingerprint=(fingerprint or "")[:16], seconds=cache_info["read_seconds"])
+    profile = {}
+    if payload is None:
+        phase = time.perf_counter()
+        if offline:
+            fetched = offline_fetch(cache, keys=KEYS, log=log)
+        else:
+            fetched = fetch_all(Downloader(cache), keys=KEYS, log=log)
+        profile["fetch_seconds"] = round(time.perf_counter() - phase, 6)
+        phase = time.perf_counter()
+        src = load_sources(fetched.files, provenance=getattr(fetched, "provenance", None))
+        profile["load_sources_seconds"] = round(time.perf_counter() - phase, 6)
+        phase = time.perf_counter()
+        plugins = load_dir(os.path.join(root, "plugins"))
+        profile["plugins_seconds"] = round(time.perf_counter() - phase, 6)
+        phase = time.perf_counter()
+        presets = load_presets(os.path.join(root, "presets"))
+        profile["presets_seconds"] = round(time.perf_counter() - phase, 6)
+        phase = time.perf_counter()
+        handler_races = set(load_handlers())
+        profile["handlers_seconds"] = round(time.perf_counter() - phase, 6)
+        payload = {"src": src, "plugins": plugins, "presets": presets,
+                   "handler_races": handler_races, "summon_pairs": _summon_pairs(src)}
+        if cache_info["enabled"]:
+            phase = time.perf_counter()
+            cache_info["written"] = bool(_write_context_snapshot(
+                snapshot, fingerprint, payload, log=log))
+            cache_info["write_seconds"] = round(time.perf_counter() - phase, 6)
     else:
-        fetched = fetch_all(Downloader(cache), keys=KEYS, log=log)
-    src = load_sources(fetched.files, provenance=getattr(fetched, "provenance", None))
-    plugins = load_dir(os.path.join(root, "plugins"))
-    presets = load_presets(os.path.join(root, "presets"))
-    handler_races = set(load_handlers())
+        profile["pickle_seconds"] = cache_info.get("read_seconds")
+    phase = time.perf_counter()
     roster = load_roster(roster_path or os.path.join(root, "output", "roster.json"))
+    profile["roster_seconds"] = round(time.perf_counter() - phase, 6)
+    src = payload["src"]
     # 2026-12-03（离线滞后防御）：离线跑在过期 `start~*.xml` 上时，背包里的新皮肤会在图鉴里
     # 查不到，进而让候选校验/装配「静默丢卡」。这里提前算一份可读清单，交给上层写进 warnings。
     cache_warnings = _cache_lag_warnings(src, roster, offline)
-    context = {"src": src, "plugins": plugins, "presets": presets, "roster": roster,
-               "handler_races": handler_races, "summon_pairs": _summon_pairs(src),
+    load_seconds = time.perf_counter() - started
+    context = {"src": src, "plugins": payload["plugins"], "presets": payload["presets"],
+               "roster": roster, "handler_races": payload["handler_races"],
+               "summon_pairs": payload.get("summon_pairs"),
                "cache_dir": cache, "program_dir": root, "roster_path": roster_path,
-               "offline": bool(offline), "load_seconds": time.perf_counter() - started,
-               "cache_warnings": cache_warnings}
+               "offline": bool(offline), "load_seconds": load_seconds,
+               "cache_warnings": cache_warnings, "context_cache": cache_info,
+               "load_profile": profile,
+               "context_source": ("context-cache" if cache_info["hit"] else "cold")}
+    r3_timing(stage="load_context", seconds=round(load_seconds, 4),
+              cache_hit=cache_info["hit"], source=context["context_source"],
+              profile=profile)
     if reuse:
-        roster_file = os.path.abspath(roster_path or os.path.join(root, "output", "roster.json"))
-        _CONTEXT_CACHE[(cache, root, roster_file, bool(offline))] = dict(context)
+        _CONTEXT_CACHE[cache_key] = dict(context)
     return context
 
 
@@ -1383,12 +1873,38 @@ def worker_config(cache_dir=None, program_dir=None, roster_path=None, opponent=N
 
 
 def worker_init(config):
-    """Worker 进程初始化：加载一次常驻资源、装配一次敌方（**每个进程各一次**）。"""
+    """Worker 进程初始化：**优先从共享内存**还原上下文，否则读磁盘快照/冷加载。
+
+    R3-1（2026-12-05）：主进程若已把上下文写进共享内存（`config["shm"]`），这里只做
+    `pickle.loads`（约 0.17 s / 20.7 MB），**不再重读磁盘与重解析 SWF**；共享内存不可用或
+    反序列化失败时自动降级到 `load_context`（磁盘快照命中时约 0.2 s，冷加载约 4.6-5.0 s）。
+    每个进程仍然只装配一次敌方（`DefenderCache`），资源与敌方装配次数照旧记账。
+    """
     global _WORKER
     started = time.perf_counter()
-    context = load_context(cache_dir=config.get("cache_dir"), program_dir=config.get("program_dir"),
-                           roster_path=config.get("roster_path"),
-                           offline=config.get("offline", True))
+    source = "cold"
+    context = None
+    shm_info = config.get("shm")
+    if isinstance(shm_info, dict) and shm_info.get("name"):
+        try:
+            context = context_from_shared(shm_info)
+            source = "shm"
+        except Exception as exc:                       # noqa: BLE001 - 共享内存失效就回退
+            context = None
+            source = "shm-fallback"
+            r3_timing(stage="worker_shm_failed", error="%s: %s" % (type(exc).__name__, exc))
+    if context is None:
+        try:
+            context = load_context(cache_dir=config.get("cache_dir"),
+                                   program_dir=config.get("program_dir"),
+                                   roster_path=config.get("roster_path"),
+                                   offline=config.get("offline", True))
+            if source == "cold":
+                source = str(context.get("context_source") or "cold")
+        except Exception:                              # noqa: BLE001 - 冷加载失败要如实抛出
+            raise
+    context = _complete_worker_context(context, config, source)
+    load_seconds = time.perf_counter() - started
     opponent = normalize_opponent(config["opponent"])
     cache = DefenderCache(context, opponent, config.get("scene_name") or DEFAULT_SCENE,
                           mode=config.get("mode"))
@@ -1396,8 +1912,11 @@ def worker_init(config):
                "mode": config.get("mode"),
                "bans": lineup_mod._resolve_mode(config.get("mode"), config.get("bans"))[2],
                "stats": {"resource_loads": 1, "defender_builds": 1, "candidates_built": 0,
-                         "seeds_run": 0, "pid": os.getpid(),
+                         "seeds_run": 0, "pid": os.getpid(), "context_source": source,
+                         "context_load_seconds": round(load_seconds, 4),
                          "init_seconds": round(time.perf_counter() - started, 4)}}
+    r3_timing(stage="worker_init", source=source, seconds=round(load_seconds, 4),
+              init_seconds=_WORKER["stats"]["init_seconds"])
     return _WORKER["stats"]
 
 
@@ -1542,6 +2061,26 @@ def roundtrip_ok(code):
         return False
 
 
+def _merge_runs_by_seed(existing, extra):
+    """逐场结果按 `seed` 去重合并（升序）；同一颗种子后到的结果覆盖先到的。
+
+    R3-1-4：旧实现是 `list.extend`，一旦同一候选在不同阶段被请求到同一颗种子（holdout 与
+    模板/人工基线重叠时完全可能），同一场就会被计两次、胜率分母被悄悄放大。这里按 seed
+    去重，既保住「复用不重复计场次」，也让合并顺序与「一次性跑完全部种子」逐字段一致。
+    """
+    by_seed = {}
+    for row in list(existing or ()) + list(extra or ()):
+        if not isinstance(row, dict):
+            continue
+        seed = row.get("seed")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            continue
+        by_seed[seed] = row
+    if not by_seed:
+        return list(existing or ())
+    return [by_seed[seed] for seed in sorted(by_seed)]
+
+
 class EvalPool(object):
     """**一次进程池、多阶段复用**：粗筛 → 搜索轮次 → 精评 → holdout → 人工基线 → 复验。
 
@@ -1567,13 +2106,19 @@ class EvalPool(object):
         self.stage_seconds = {}
 
     def prepare(self):
-        """**提前**建进程池（worker 立刻开始各自加载常驻资源），不等第一批任务。
+        """**提前**建进程池，不等第一批任务。
 
-        R2-REC-1（2026-12-05）：旧口径下「主进程加载资源约 12 s」与「每个 worker 各加载一次
-        约 12 s」是**串行**两段（主进程要先把候选算完才建池）。提前建池后两段完全重叠，
-        fast 档实测省掉一整次资源加载。workers=1（就地串行）时什么都不做。
+        R2-REC-1（2026-12-05）：旧口径下「主进程加载资源」与「每个 worker 各加载一次」是
+        **串行**两段（主进程要先把候选算完才建池）。提前建池后两段完全重叠。
+        R3-1（2026-12-05）：多进程路径在 `share_context()` 之后建池，worker 直接从共享内存
+        还原上下文（约 0.17 s），不再各自重读磁盘/重解析 SWF；workers=1 时什么都不做。
         """
         return self.runner.prepare()
+
+    def share_context(self, context):
+        """把已加载的上下文交给 worker 池（多进程：共享内存；单进程：就地登记）。"""
+        self.runner.share_context(context)
+        return self
 
     def __enter__(self):
         self.runner.__enter__()
@@ -1607,7 +2152,9 @@ class EvalPool(object):
             index = reply.get("index")
             self._note_worker(reply.get("worker") or {})
             if reply.get("worker"):
-                self.replies.setdefault(index, []).extend(reply.get("runs") or ())
+                # R3-1：按 seed 去重合并——同一候选跨阶段重复请求同一颗种子时不会重复计场次。
+                self.replies[index] = _merge_runs_by_seed(self.replies.get(index),
+                                                          reply.get("runs"))
             out[index] = reply
         return out
 
@@ -1637,6 +2184,18 @@ class EvalPool(object):
                 "pool_builds": int(self.runner.pool_builds),
                 "pool_prepared": bool(self.runner.prepared),
                 "in_process": bool(self.in_process),
+                # R3-1：上下文加载 / 共享内存 / 进程池就绪的可审计证据
+                "shm_enabled": bool(self.runner.shm_enabled),
+                "shm_bytes": int((self.runner.shm_info or {}).get("bytes") or 0),
+                "shm_seconds": float((self.runner.shm_info or {}).get("seconds") or 0.0),
+                "pool_init_seconds": self.runner.first_result_seconds,
+                "worker_init_seconds_max": max(
+                    [float(item.get("init_seconds") or 0.0)
+                     for item in seen.values()] or [0.0]),
+                "context_sources": sorted(set(str(item.get("context_source") or "unknown")
+                                             for item in seen.values())),
+                # R3-1-4：holdout/基线/模板评估里重复 (code, affix, seed) 的复用场次数
+                "memo_reused_seeds": int(self.runner.memo_seeds_reused),
                 "stage_seconds": dict((key, round(value, 3))
                                       for key, value in self.stage_seconds.items())}
 
@@ -1657,6 +2216,16 @@ class JobRunner(object):
         #: 这个计数是「没有多余冷启动」的可审计证据（`evaluation.pool_builds`）。
         self.pool_builds = 0
         self.prepared = False
+        #: R3-1：共享内存上下文（主进程持有句柄；close() 里 close+unlink，绝不泄漏命名段）。
+        self._shm = None
+        self.shm_info = None
+        self.shm_enabled = False
+        #: R3-1：从建池到**第一个结果返回**的墙钟（`evaluation.pool_init_seconds` 口径）。
+        self._pool_started_at = None
+        self.first_result_seconds = None
+        #: R3-1-4：同一次推荐内 (code, affix, max_rounds, seed) → 逐场结果的复用索引。
+        self._run_memo = {}
+        self.memo_seeds_reused = 0
 
     def __enter__(self):
         return self
@@ -1666,9 +2235,18 @@ class JobRunner(object):
         return False
 
     def close(self):
+        """关闭进程池并释放共享内存块（正常结束/异常中断/多次建池都必须能安全收尾）。"""
         if self._pool is not None:
-            self._pool.shutdown(wait=True)
+            try:
+                self._pool.shutdown(wait=True)
+            except Exception:                          # noqa: BLE001 - 收尾不能抛
+                pass
             self._pool = None
+        if self._shm is not None:
+            release_shared_memory(self._shm)
+            self._shm = None
+        self.shm_info = None
+        self.shm_enabled = False
 
     def use_context(self, context, cache, mode=None, bans=None):
         """把父进程已经加载好的资源与敌方缓存交给就地执行路径（`workers=1` 时不重复加载）。"""
@@ -1676,8 +2254,29 @@ class JobRunner(object):
             prime_worker(context, cache, mode=mode, bans=bans)
         return self
 
+    def share_context(self, context):
+        """把上下文写进共享内存供各 worker 还原（R3-1）。
+
+        失败（shared_memory 不可用/序列化异常/内存不足）时静默降级：不设 `config["shm"]`，
+        worker 走 `load_context`（磁盘快照命中时约 0.2 s）。
+        `workers=1` 时不写共享内存（就地复用父进程对象）。
+        """
+        if self.in_process or self._shm is not None:
+            return False
+        block, info = share_context_to_memory(context)
+        if block is None or not info:
+            self.shm_enabled = False
+            return False
+        self._shm = block
+        self.shm_info = dict(info)
+        self.shm_enabled = True
+        self.config["shm"] = dict(info)
+        r3_timing(stage="shm_share", seconds=info.get("seconds"),
+                  bytes=info.get("bytes"), name=info.get("name"))
+        return True
+
     def prepare(self):
-        """提前建池（R2-REC-1）：worker 在第一批任务到来前就开始加载常驻资源。
+        """提前建池（R2-REC-1）：worker 在第一批任务到来前就开始还原上下文。
 
         只对多进程路径有效；`workers=1` 时返回 False（就地执行不需要池）。
         重复调用是幂等的（`_ensure_pool` 命中已建好的池，`pool_builds` 不会 +1）。
@@ -1694,13 +2293,19 @@ class JobRunner(object):
         import multiprocessing
 
         context = multiprocessing.get_context("spawn")     # Windows 默认就是 spawn，写死保证跨平台一致
+        self._pool_started_at = time.perf_counter()
         self._pool = ProcessPoolExecutor(max_workers=self.workers, mp_context=context,
                                          initializer=worker_init, initargs=(self.config,))
         self.pool_builds += 1
         return self._pool
 
     def run(self, jobs, target=None):
-        """跑一批任务；`target` 默认 `worker_eval`（复验时传 `worker_verify`）。"""
+        """跑一批任务；`target` 默认 `worker_eval`（复验时传 `worker_verify`）。
+
+        R3-1-4：`worker_eval` 路径带**逐场结果复用**——同一 `(code, affix, max_rounds)` 在
+        同一颗种子上重复请求时直接返回上次的结果（holdout / 纯模板基线 / 人工基线之间高度重叠），
+        只把真正缺失的种子发给 worker。`worker_verify` 不复用（它跑两种口径，语义不同）。
+        """
         jobs = list(jobs or ())
         if not jobs:
             return []
@@ -1708,6 +2313,134 @@ class JobRunner(object):
         if self.in_process:
             if not _WORKER:
                 worker_init(self.config)
-            return [target(job) for job in jobs]
-        pool = self._ensure_pool()
-        return list(pool.map(target, jobs, chunksize=1))
+            if target is worker_eval:
+                replies = self._run_memoized_inprocess(jobs)
+            else:
+                replies = [target(job) for job in jobs]
+        elif target is worker_eval:
+            replies = self._run_memoized(jobs)
+        else:
+            replies = list(self._ensure_pool().map(target, jobs, chunksize=1))
+        if self.first_result_seconds is None and self._pool_started_at is not None:
+            self.first_result_seconds = round(time.perf_counter() - self._pool_started_at, 4)
+            r3_timing(stage="pool_first_result", seconds=self.first_result_seconds,
+                      workers=self.workers, shm=self.shm_enabled)
+        return replies
+
+    @staticmethod
+    def _job_memo_key(job):
+        affix = job.get("affix")
+        limit = job.get("max_rounds")
+        return (job.get("code"), None if affix is None else int(affix),
+                None if limit is None else int(limit))
+
+    def _run_memoized_inprocess(self, jobs):
+        """就地执行路径的同一套逐场复用（workers=1 也享受 holdout/基线的复用收益）。
+
+        与多进程路径共用 `_run_memo`：同一 `(code, affix, max_rounds, seed)` 只真正跑一次，
+        返回结构与多进程路径一致（runs/timings/worker），statistics 与「全跑一遍」逐字段相同。
+        """
+        out = []
+        for job in jobs:
+            base = self._job_memo_key(job)
+            seeds = [int(seed) for seed in (job.get("seeds") or ())]
+            missing = [seed for seed in seeds if (base, seed) not in self._run_memo]
+            reply = None
+            if missing:
+                request = dict(job)
+                request["seeds"] = missing
+                reply = worker_eval(request)
+                fresh = {}
+                for run in reply.get("runs") or ():
+                    seed = run.get("seed")
+                    if isinstance(seed, bool) or not isinstance(seed, int):
+                        continue
+                    fresh[seed] = run
+                for seed in missing:
+                    if seed in fresh:
+                        self._run_memo[(base, seed)] = fresh[seed]
+            runs = []
+            for seed in seeds:
+                cached = self._run_memo.get((base, seed))
+                if cached is None:
+                    continue
+                runs.append(cached)
+            self.memo_seeds_reused += max(0, len(seeds) - len(missing))
+            worker_stats = dict(reply.get("worker") or {}) if reply else (
+                worker_state() or {"pid": os.getpid(), "reused": True})
+            timings = dict(reply.get("timings") or {}) if reply else {}
+            timings.setdefault("build_seconds", 0.0)
+            timings.setdefault("run_seconds", 0.0)
+            # 装配失败时 worker 会把中文原因放在 reply["error"]，这里必须原样带回
+            # （聚合/报告靠它统计「装配失败」而不是静默当成 0 胜）。
+            item = {"index": job.get("index"), "runs": runs, "timings": timings,
+                    "worker": worker_stats,
+                    "reused_seeds": len(seeds) - len(missing)}
+            error = (reply or {}).get("error")
+            if error:
+                item["error"] = error
+            out.append(item)
+        return out
+
+    def _run_memoized(self, jobs):
+        """按 `(code, affix, max_rounds, seed)` 复用逐场结果后，只把缺失种子发给 worker。
+
+        返回值与直接 `pool.map(worker_eval, jobs)` 的逐条 reply **逐字段同构**
+        （index/runs/timings/worker）；全命中时不发任务、`worker` 里带 reused 标记，
+        仍然让 `EvalPool.evaluate` 把 runs 记进累计结果（否则复用路径会丢统计）。
+        """
+        plans = []
+        requests = []
+        for job in jobs:
+            base = self._job_memo_key(job)
+            seeds = [int(seed) for seed in (job.get("seeds") or ())]
+            missing = [seed for seed in seeds if (base, seed) not in self._run_memo]
+            plans.append((job, seeds, missing))
+            if missing:
+                request = dict(job)
+                request["seeds"] = missing
+                requests.append(request)
+        replies = (list(self._ensure_pool().map(worker_eval, requests, chunksize=1))
+                   if requests else [])
+        fresh = {}
+        fresh_replies = {}
+        for reply in replies:
+            fresh_replies[reply.get("index")] = reply
+            for run in reply.get("runs") or ():
+                seed = run.get("seed")
+                if isinstance(seed, bool) or not isinstance(seed, int):
+                    continue
+                fresh[(reply.get("index"), seed)] = run
+        out = []
+        for job, seeds, missing in plans:
+            base = self._job_memo_key(job)
+            by_index = {}
+            for seed in missing:
+                run = fresh.get((job.get("index"), seed))
+                if run is None:
+                    continue
+                self._run_memo[(base, seed)] = run
+                by_index[seed] = run
+            runs = []
+            for seed in seeds:
+                cached = self._run_memo.get((base, seed))
+                if cached is None:
+                    continue
+                if seed not in by_index:
+                    self.memo_seeds_reused += 1
+                runs.append(cached)
+            # 保留**真实** worker 统计（pid/资源加载/已装配候选数）：全命中时没有新回包，
+            # 用占位 worker 只为让 EvalPool.evaluate 仍把复用的逐场结果记进累计统计。
+            source_reply = fresh_replies.get(job.get("index")) or {}
+            worker_stats = source_reply.get("worker") or {"pid": None, "reused": True}
+            timings = dict(source_reply.get("timings") or {})
+            timings.setdefault("build_seconds", 0.0)
+            timings.setdefault("run_seconds", 0.0)
+            item = {"index": job.get("index"), "runs": runs,
+                    "timings": timings, "worker": worker_stats,
+                    "reused_seeds": len(seeds) - len(missing)}
+            error = source_reply.get("error")
+            if error:
+                item["error"] = error
+            out.append(item)
+        return out

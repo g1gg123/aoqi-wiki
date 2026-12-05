@@ -707,17 +707,36 @@ _SWEEP = {}
 
 
 def sweep_worker_init(config):
-    """Worker 初始化：加载一次资源，之后按守阵懒装配并缓存。"""
+    """Worker 初始化：优先从共享内存还原上下文，否则读磁盘快照/冷加载（R3-1 复用）。
+
+    扫榜的 worker 与推荐器共用同一套上下文分发协议：主进程把上下文写进共享内存（`config
+    ["shm"]`），worker 只做 `pickle.loads`（约 0.17 s），不再各自重解析 15 个官方 SWF。
+    共享内存不可用/反序列化失败时自动降级到 `load_context`（磁盘快照命中约 0.2 s）。
+    """
     started = time.perf_counter()
-    context = eval_mod.load_context(cache_dir=config.get("cache_dir"),
-                                    program_dir=config.get("program_dir"),
-                                    roster_path=config.get("roster_path"),
-                                    offline=config.get("offline", True))
+    source = "cold"
+    context = None
+    shm_info = (config or {}).get("shm")
+    if isinstance(shm_info, dict) and shm_info.get("name"):
+        try:
+            context = eval_mod.context_from_shared(shm_info)
+            source = "shm"
+        except Exception:                          # noqa: BLE001 - 共享内存失效就回退
+            context = None
+            source = "shm-fallback"
+    if context is None:
+        context = eval_mod.load_context(cache_dir=config.get("cache_dir"),
+                                        program_dir=config.get("program_dir"),
+                                        roster_path=config.get("roster_path"),
+                                        offline=config.get("offline", True))
+        if source == "cold":
+            source = str(context.get("context_source") or "cold")
+    context = eval_mod._complete_worker_context(context, config, source)
     _SWEEP.clear()
     _SWEEP.update({"context": context, "caches": {},
                    "bans": arena_config.normalize_bans((config or {}).get("bans")),
                    "stats": {"resource_loads": 1, "defender_builds": 0, "matchups": 0,
-                             "seeds_run": 0, "pid": os.getpid(),
+                             "seeds_run": 0, "pid": os.getpid(), "context_source": source,
                              "init_seconds": round(time.perf_counter() - started, 4)}})
     return _SWEEP["stats"]
 
@@ -1057,6 +1076,12 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
                  opponents_total=len(opponents))
     else:
         mp_context = _mp_context()
+        # R3-1：把已加载的上下文写进共享内存，worker 只做 pickle.loads（不再各自重解析 SWF）。
+        # 失败（shared_memory 不可用/内存不足）时 `share_context_to_memory` 返回 (None, None)，
+        # config 里没有 shm 键，worker 自动退回「读磁盘快照」路径，行为与旧口径逐字段一致。
+        shm_block, shm_info = eval_mod.share_context_to_memory(context)
+        if shm_info:
+            config = dict(config, shm=shm_info)
         pool = mp_context.Pool(processes=workers, initializer=sweep_worker_init,
                                initargs=(config,))
         try:
@@ -1086,6 +1111,8 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
                 pool.join()
             except Exception:                              # noqa: BLE001
                 pass
+            # 无论正常结束还是被取消/异常，共享内存块都必须 close + unlink（不泄漏命名段）
+            eval_mod.release_shared_memory(shm_block)
     opponents_by_id = dict((item["opponent_id"], item) for item in opponents)
     ranking = []
     for index, candidate in enumerate(candidates):
