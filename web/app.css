@@ -1151,6 +1151,21 @@ tr.arena-active td { background: var(--mid); }
 .rec-sweep-detail { margin-top: 10px; border-top: 1px solid var(--line-soft); padding-top: 8px; }
 .rec-status { min-height: 20px; margin: 6px 0; }
 .rec-status .muted { font-size: 12px; }
+/* ---- M4：求解器切换、硬约束、结果徽章、互补阵容包 ---- */
+.rec-solver-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin: 4px 0; }
+.rec-solver-row > input { min-width: 130px; }
+.rec-solver-row > input[data-role="must-include-input"] { min-width: 300px; }
+.rec-check { display: inline-flex; align-items: center; gap: 6px; margin: 4px 14px 4px 0;
+  font-size: 12px; color: var(--muted); }
+.rec-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.rec-badge { border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px;
+  font-size: 11px; color: var(--accent); background: var(--panel-2); }
+.rec-portfolio { border: 1px solid var(--line-soft); border-radius: var(--radius);
+  padding: 6px 10px; margin: 8px 0; background: var(--panel); }
+.rec-portfolio h4 { margin: 0 0 4px; font-size: 13px; color: var(--accent); }
+.rec-portfolio-item { border-top: 1px dashed var(--line-soft); padding-top: 4px; margin-top: 4px;
+  overflow-wrap: anywhere; }
+.rec-portfolio code { font-size: 11px; word-break: break-all; }
 @media (max-width: 640px) {
   .rec-board { grid-template-columns: repeat(3, minmax(70px, 1fr)); }
   .rec-bans input { width: 100%; }

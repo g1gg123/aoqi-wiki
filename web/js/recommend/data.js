@@ -434,6 +434,103 @@ export function decodeHandoff(text) {
   };
 }
 
+// ---------------------------------------------------------------- 求解器（M4）
+
+//: 单守阵破阵可用后端（与 aoqi_sim/recommend_jobs.py 的 RECOMMEND_SOLVERS 同口径）
+export const RECOMMEND_SOLVERS = [
+  { key: "legacy", label: "旧版启发式（模板 + 局部搜索）", needs: [] },
+  { key: "pymoo", label: "pymoo NSGA-II（多目标帕累托）", needs: ["pymoo", "ortools"] },
+  { key: "pymoo_ga", label: "pymoo GA（单目标进化）", needs: ["pymoo", "ortools"] },
+];
+
+//: 环境池可用后端（与 SWEEP_SOLVERS 同口径）
+export const SWEEP_SOLVERS = [
+  { key: "legacy", label: "旧版模板扫榜", needs: [] },
+  { key: "map_elites", label: "pyribs MAP-Elites（质量多样性 + 互补阵容包）",
+    needs: ["ribs", "ortools"] },
+  { key: "pymoo", label: "pymoo 进化（环境池）", needs: ["pymoo", "ortools"] },
+];
+
+//: 缺依赖时选项文案里的后缀（与后端 solver_hint 的提示一致）
+export const SOLVER_NEEDS_HINT = "（需 .venv-solver）";
+
+/** 当前求解器能力（/api/recommend/solvers 或 /api/recommend/rules 的 solvers 字段）。 */
+export function solverState(payload) {
+  const source = payload || {};
+  const rows = Array.isArray(source.solvers) ? source.solvers : [];
+  const available = {};
+  for (const row of rows) {
+    if (!row || !row.solver) continue;
+    available[row.solver] = row.available !== false;
+  }
+  return {
+    available,
+    report: source,
+    // legacy 永远可用；能力列表里没提到的后端按「可用」处理（老服务端没有这个字段时不误报不可用）
+    isAvailable: (key) => (key === "legacy" ? true
+      : (available[key] === undefined ? true : available[key] === true)),
+    hint: String(source.hint || ""),
+  };
+}
+
+/** 某个 Tab 的求解器选项（可用性标注进文案；不可用的排在后面并加提示）。 */
+export function solverOptions(tab, payload) {
+  const rows = tab === "sweep" ? SWEEP_SOLVERS : RECOMMEND_SOLVERS;
+  const state = solverState(payload);
+  return rows.map((row) => ({
+    key: row.key,
+    label: row.label + (state.isAvailable(row.key) ? "" : SOLVER_NEEDS_HINT),
+    available: state.isAvailable(row.key),
+  }));
+}
+
+/** 默认求解器：能力列表里有可用的新后端时不擅自切换（默认仍 legacy），只是给页面读默认值。 */
+export function defaultSolver() {
+  return "legacy";
+}
+
+/** 必带精灵输入 → {ids, invalid}（复用 parseIds：逗号/空格/换行/分号都认）。 */
+export function mustIncludeIds(value) {
+  return parseIds(value);
+}
+
+/** 先手速度余量输入 → null（留空/非法）或数值（-5000~10000 之外也算非法 → null）。 */
+export function speedMarginValue(value) {
+  const text = String(value === null || value === undefined ? "" : value).trim();
+  if (!text) return null;
+  const number = Number(text);
+  if (!Number.isFinite(number)) return null;
+  if (number < -5000 || number > 10000) return null;
+  return number;
+}
+
+/**
+ * M4 新字段的公共填充：只在**真的启用**时写进请求体。
+ * 默认值（solver=legacy / 无必带 / 无速度余量 / 不勾开关）时一个键都不加，
+ * 保证老请求体逐字节不变（既有 data.selftest.mjs 断言锁住了这一点）。
+ */
+function fillSolverFields(body, source, kind) {
+  const solver = String(source.solver || "").trim();
+  if (solver && solver !== "legacy") body.solver = solver;
+  const must = mustIncludeIds(source.mustInclude);
+  if (must.ids.length) body.must_include_species = must.ids;
+  const margin = speedMarginValue(source.speedMargin);
+  if (margin !== null) body.speed_margin_min = margin;
+  if (source.zeroTemplate === true) body.zero_template = true;
+  if (typeof source.collectExperience === "boolean") {
+    body.collect_experience = source.collectExperience;
+  }
+  if (kind === "sweep") {
+    const size = Number(source.portfolioSize);
+    if (Number.isInteger(size) && size >= 1 && size <= 6 && size !== 3) {
+      body.portfolio_size = size;
+    }
+    const anchor = Number(source.anchorSize);
+    if (Number.isInteger(anchor) && anchor >= 5 && anchor <= 50) body.anchor_size = anchor;
+  }
+  return body;
+}
+
 // ---------------------------------------------------------------- 请求体
 
 /** 单守阵推荐请求体；opponentId（库）优先，其次实时/自定义 opponent 对象。 */
@@ -457,7 +554,7 @@ export function recommendBody(form) {
     if (source.scene) body.scene = source.scene;
   }
   if (source.workers) body.workers = Number(source.workers);
-  return body;
+  return fillSolverFields(body, source, "recommend");
 }
 
 /** 扫榜请求体。 */
@@ -480,7 +577,92 @@ export function sweepBody(form) {
   }
   if (source.query) body.q = String(source.query);
   if (source.captureFile) body.capture_file = String(source.captureFile);
-  return body;
+  return fillSolverFields(body, source, "sweep");
+}
+
+// ---------------------------------------------------------------- M4 结果徽章
+
+/** 报告 → 求解器/帕累托/网格/经验池徽章（没字段就给空数组，页面不画空块）。 */
+export function solverBadges(payload) {
+  const source = payload || {};
+  const evaluation = source.evaluation || {};
+  const backend = source.solver_backend || evaluation.solver_backend
+    || (source.params && source.params.solver) || null;
+  const badges = [];
+  if (backend) {
+    const known = RECOMMEND_SOLVERS.concat(SWEEP_SOLVERS)
+      .find((item) => item.key === backend);
+    badges.push({ key: "solver_backend", label: "求解器：" + (known ? known.label : backend) });
+  }
+  if (evaluation.algorithm) badges.push({ key: "algorithm", label: "算法：" + evaluation.algorithm });
+  const pareto = Array.isArray(source.pareto_front) ? source.pareto_front : [];
+  if (pareto.length) badges.push({ key: "pareto", label: "帕累托前沿 " + pareto.length + " 套" });
+  const archive = source.archive_summary || {};
+  if (archive && archive.enabled) {
+    badges.push({ key: "archive",
+      label: "MAP-Elites 网格 " + (100 * Number(archive.coverage || 0)).toFixed(1) + "% 覆盖"
+        + "（精英 " + (archive.num_elites || 0) + "）" });
+    badges.push({ key: "qd", label: "QD-score " + Number(archive.qd_score || 0).toFixed(3) });
+  } else if (archive && archive.reason) {
+    badges.push({ key: "archive", label: "MAP-Elites 未启用（" + archive.reason + "）" });
+  }
+  const portfolio = source.portfolio || {};
+  const selected = Array.isArray(portfolio.selected) ? portfolio.selected : [];
+  if (selected.length) {
+    badges.push({ key: "portfolio", label: "互补阵容包 " + selected.length + " 套" });
+  }
+  if (source.experience_logged !== undefined && source.experience_logged !== null) {
+    badges.push({ key: "experience",
+      label: "经验池已记录 " + Number(source.experience_logged || 0) + " 条" });
+  }
+  return badges;
+}
+
+/** 环境池报告 → 「单套最强通吃阵」+「互补阵容包（Oracle 联合覆盖率 + 提升 pp）」。 */
+export function portfolioView(payload) {
+  const source = payload || {};
+  const portfolio = source.portfolio || {};
+  const coverage = source.coverage_summary || {};
+  const rows = Array.isArray(source.ranking) ? source.ranking
+    : (Array.isArray(source.candidates) ? source.candidates : []);
+  const best = source.best_single || rows[0] || null;
+  const single = best ? {
+    rank: best.rank,
+    code: best.formation_code || best.code || "",
+    weightedText: pct(best.weighted_winrate === undefined ? best.win_rate : best.weighted_winrate),
+    coverage: coverageView(best),
+  } : null;
+  const selected = (Array.isArray(portfolio.selected) ? portfolio.selected : []).map((entry) => ({
+    rank: entry.rank,
+    rankOverall: entry.rank_overall,
+    code: entry.formation_code || "",
+    weightedText: pct(entry.weighted_win_rate),
+    coverageText: (entry.coverage_70_count === undefined || entry.coverage_70_count === null)
+      ? "" : (entry.coverage_70_count + "/" + (portfolio.opponents || 0)),
+    marginalGain: entry.marginal_coverage_gain,
+    targets: (entry.target_defenders || []).map((item) => ({
+      label: item.label || item.defender_id || "",
+      winText: pct(item.win_rate),
+    })),
+  }));
+  const singleCoverage = Number(portfolio.single_best_coverage_70
+    || coverage.best_single_rate70 || 0);
+  const oracleCoverage = Number(portfolio.portfolio_oracle_coverage_70
+    || coverage.oracle_rate70 || 0);
+  return {
+    available: Boolean(single || selected.length),
+    single,
+    selected,
+    oracle: {
+      singlePct: (100 * singleCoverage).toFixed(1) + "%",
+      portfolioPct: (100 * oracleCoverage).toFixed(1) + "%",
+      gainPp: (portfolio.coverage_gain_pp !== undefined && portfolio.coverage_gain_pp !== null)
+        ? Number(portfolio.coverage_gain_pp) : Number(coverage.coverage_gain_pp || 0),
+      text: "Oracle 联合覆盖：单套最佳 " + (100 * singleCoverage).toFixed(1) + "% → 互补包 "
+        + (100 * oracleCoverage).toFixed(1) + "%",
+    },
+    opponents: Number(portfolio.opponents || source.total_opponents || 0),
+  };
 }
 
 // ---------------------------------------------------------------- 小工具

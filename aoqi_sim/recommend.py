@@ -31,6 +31,70 @@ from . import recommend_eval as eval_mod
 from . import recommend_search as search_mod
 from aoqi_client.formation_code import decode as decode_formation
 
+
+#: `recommend(..., solver=...)` 认的求解器后端（`None` / `"legacy"` = 旧版启发式）
+SOLVER_LEGACY = "legacy"
+SOLVER_PYMOO_ALIASES = ("pymoo", "pymoo_nsga2", "pymoo_ga")
+
+
+def resolve_solver(solver):
+    """`solver` 参数 → 规范后端名（非法值抛 ValueError，中文原因）。
+
+    `None` 与 `"legacy"` 都表示**旧版启发式搜索**（行为 100% 不变）；
+    `"pymoo"` / `"pymoo_nsga2"` / `"pymoo_ga"` 走 `aoqi_sim.solver.runner.solve_single`。
+    """
+    if solver is None:
+        return SOLVER_LEGACY
+    text = str(solver).strip().lower()
+    if text in ("", SOLVER_LEGACY):
+        return SOLVER_LEGACY
+    if text in SOLVER_PYMOO_ALIASES:
+        return text
+    raise ValueError("solver 只能是：legacy、%s（收到 %r）"
+                     % ("、".join(SOLVER_PYMOO_ALIASES), solver))
+
+
+def _note_solver_warnings(report, must_include_species, speed_margin_min):
+    """把「显式约束 + 旧版后端」的信息如实写进 warnings（不静默吞掉用户意图）。
+
+    旧版候选生成器的硬约束只有「模式/禁选」这一组；`must_include_species` 与
+    `speed_margin_min` 是**新版求解器**的能力（CP-SAT 建模里），旧版没有对应入口。
+    这里不假装生效，而是明确报出「本条约束在 legacy 后端未生效」。
+    """
+    notes = []
+    if must_include_species:
+        notes.append("must_include_species=%s 只在 solver=pymoo 时生效；本次使用旧版后端，"
+                     "该约束未应用" % (list(must_include_species),))
+    if speed_margin_min is not None:
+        notes.append("speed_margin_min=%s 只在 solver=pymoo 时生效；本次使用旧版后端，"
+                     "该约束未应用" % (speed_margin_min,))
+    if not notes:
+        return report
+    warnings = report.setdefault("warnings", [])
+    for note in notes:
+        if note not in warnings:
+            warnings.insert(0, note)
+    return report
+
+
+def _delegate_to_solver(**kwargs):
+    """把调用**原样**转给 `aoqi_sim.solver.runner.solve_single`（懒导入，防循环依赖）。
+
+    `solver_options` 里的键优先级最高（可以让 CLI/Web 传求解器专属旋钮，例如
+    `zero_template` / `pop_size` / `max_sim_calls`），但**不允许**覆盖本次调用已经确定的
+    守阵与预算关键字（那会让两边口径不一致，A/B 对照就失去意义）。
+    """
+    from .solver import runner as solver_runner
+
+    options = dict(kwargs.pop("solver_options", None) or {})
+    protected = ("opponent", "capture_dir", "scene_name", "mode", "bans",
+                 "banned_species", "banned_heroes", "banned_psychics",
+                 "must_include_species", "speed_margin_min")
+    conflicts = sorted(set(options) & set(protected))
+    if conflicts:
+        raise ValueError("solver_options 不能覆盖这些关键字：%s" % "、".join(conflicts))
+    return solver_runner.solve_single(**dict(kwargs, **options))
+
 #: 强制红线声明（JSON 字段 disclaimers 与 CLI 文本都必须原样出现）
 DISCLAIMER_SIM = "模拟参考（Wilson 95% 置信区间 + 相对排序），不承诺真实胜率"
 DISCLAIMER_PROGRESSION = "星灵/星神/养成方案不随阵型代码自动同步"
@@ -399,7 +463,9 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
               rules_path=None, use_saved_bans=True, benchmark_dir=None,
               benchmark_codes=None, coarse_early_stop=None, coarse_chunk_size=None,
               cache_dir=None, program_dir=None, roster_path=None, offline=None,
-              use_context_cache=True, context_cache_override=None):
+              use_context_cache=True, context_cache_override=None,
+              solver=None, must_include_species=(), speed_margin_min=None,
+              solver_options=None):
     """一站式推荐：守阵 → 候选 → （局部搜索）→ 两阶段评估 → Top-N + AQ…LEGEND 导出。
 
     返回结构化报告（可直接 json.dump）；progress 是可选进度回调，主要给 CLI 打时间戳用。
@@ -431,6 +497,31 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     log = log or (lambda *_args, **_kwargs: None)
     progress = progress or (lambda *_args, **_kwargs: None)
     started = time.perf_counter()
+    backend = resolve_solver(solver)
+    if backend != SOLVER_LEGACY:
+        return _delegate_to_solver(
+            context=context, opponent=opponent, scene_name=scene_name,
+            capture_dir=capture_dir, capture_file=capture_file,
+            capture_index=capture_index, task=task, uid=uid, name=name,
+            solver=backend, preset=preset, workers=workers, top=top, affix=affix,
+            mode=mode, bans=bans, banned_species=tuple(banned_species or ()),
+            banned_heroes=tuple(banned_heroes or ()),
+            banned_psychics=tuple(banned_psychics or ()),
+            must_include_species=tuple(must_include_species or ()),
+            speed_margin_min=speed_margin_min,
+            template_codes=template_codes, template_file=template_file,
+            allow_substitute=allow_substitute,
+            holdout_seeds=holdout_seeds, holdout_seed_start=holdout_seed_start,
+            progress=progress, log=log,
+            cache_dir=cache_dir, program_dir=program_dir, roster_path=roster_path,
+            offline=offline, use_context_cache=use_context_cache,
+            context_cache_override=context_cache_override,
+            solver_options=solver_options)
+    if must_include_species or speed_margin_min is not None:
+        _explicit = dict(must_include_species=tuple(must_include_species or ()),
+                         speed_margin_min=speed_margin_min)
+    else:
+        _explicit = None
     if baseline_affix not in BASELINE_AFFIX_MODES:
         raise ValueError("baseline_affix 只能是：%s（收到 %r）"
                          % ("、".join(BASELINE_AFFIX_MODES), baseline_affix))
@@ -590,6 +681,12 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
                 scene_name=scene_name, mode=mode, bans=effective_bans, affix=affix,
                 benchmark_dir=benchmark_dir, benchmark_codes=benchmark_codes)
         timings["candidates"] = time.perf_counter() - phase
+        # 旧版路径上的显式约束过滤（默认值 → 完全不动候选，逐位等价于原行为）：
+        # `must_include_species` 在本模块内做「不含必带本体就淘汰」的后置过滤，
+        # `speed_margin_min` 按候选级全队速度差做同口径筛选。两者都只在用户显式给了值时生效。
+        if must_include_species or speed_margin_min is not None:
+            candidates = _filter_explicit(candidates, must_include_species, speed_margin_min,
+                                          context, scene_name, opponent, cache, warnings, log)
         for index, candidate in enumerate(candidates):
             candidate["index"] = index            # 与评估任务的 index 一一对应（搜索新增的接着往后排）
         if not candidates:
@@ -1082,6 +1179,129 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     finally:
         pool.close()
     return report
+
+
+
+def _filter_explicit(candidates, must_include_species, speed_margin_min, context, scene_name,
+                     opponent, cache, warnings, log):
+    """旧版后端上的显式约束后置过滤（`must_include_species` / `speed_margin_min`）。
+
+    **两个参数都为默认值时本函数根本不会被调用**，因此既有行为逐位不变。给了值时：
+
+    - `must_include_species`：候选的地点（`candidate["lineup"]["mains"]` 与 `links`）里必须
+      含该本体的全部目标，否则淘汰（皮肤按本体归并，与 `genome.RosterMap.base_of` 同口径）；
+    - `speed_margin_min`：我方全队速度（主精灵 + 独立占格的契约/召唤，与引擎先手口径一致）
+      减守阵全队速度 ≥ 该值，否则淘汰。
+
+    淘汰掉的套数写进 `warnings`，绝不静默丢候选。全部淘汰时返回空列表
+    （调用方会走既有的「0 候选」报告分支，并带上用可读原因）。
+    """
+    from .solver.genome import RosterMap
+
+    src, roster = context["src"], context["roster"]
+    mapping = RosterMap(roster, src)
+    wanted = set()
+    for race in must_include_species or ():
+        base = mapping.base_of(race)
+        wanted.add(int(base if base is not None else race))
+    margin = None if speed_margin_min is None else float(speed_margin_min)
+    kept = []
+    dropped_must = 0
+    dropped_speed = 0
+    for candidate in candidates or ():
+        lineup = candidate.get("lineup") or {}
+        present = set()
+        for item in lineup.get("mains") or ():
+            base = mapping.base_of(item.get("race"))
+            if base is not None:
+                present.add(int(base))
+        for item in lineup.get("links") or ():
+            base = mapping.base_of(item.get("race"))
+            if base is not None:
+                present.add(int(base))
+        if wanted and not wanted.issubset(present):
+            dropped_must += 1
+            continue
+        if margin is not None:
+            own = _candidate_team_speed(lineup, mapping, src)
+            enemy = _enemy_team_speed(cache)
+            if own is None or enemy is None or (own - enemy) < margin:
+                dropped_speed += 1
+                continue
+        kept.append(candidate)
+    if dropped_must:
+        text = ("必带精灵过滤：淘汰 %d 套不含指定本体（%s）的候选"
+                % (dropped_must, "、".join(str(base) for base in sorted(wanted))))
+        if text not in warnings:
+            warnings.append(text)
+        log("推荐：" + text)
+    if dropped_speed:
+        text = ("先手余量过滤：淘汰 %d 套全队速度差不足 %.0f 的候选"
+                % (dropped_speed, margin or 0.0))
+        if text not in warnings:
+            warnings.append(text)
+        log("推荐：" + text)
+    return kept
+
+
+def _candidate_team_speed(lineup, mapping, src):
+    """候选阵容的全队速度（主精灵 + 独立占格的契约/召唤；不含神使，与引擎口径一致）。"""
+    total = 0.0
+    counted = 0
+    for item in lineup.get("mains") or ():
+        base = mapping.base_of(item.get("race"))
+        if base is None:
+            continue
+        value = _panel_speed(mapping, base, src)
+        if value is None:
+            continue
+        total += value
+        counted += 1
+    for item in lineup.get("links") or ():
+        if (item.get("kind") or "契约") == "神使":
+            continue
+        base = mapping.base_of(item.get("race"))
+        if base is None:
+            continue
+        value = _panel_speed(mapping, base, src)
+        if value is None:
+            continue
+        total += value
+        counted += 1
+    return total if counted else None
+
+
+def _panel_speed(mapping, base, src):
+    """本体开战速度：背包实际养成值优先，其次图鉴 `speed`（与 `recommend_search` 同源）。"""
+    for pet in mapping.pets_of(base) or ():
+        value = pet.get("speed")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if float(value) > 0:
+            return float(value)
+    record = (src.get("dictionary") or {}).get(str(base)) or {}
+    value = record.get("speed")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and float(value) > 0:
+        return float(value)
+    return None
+
+
+def _enemy_team_speed(cache):
+    """守阵全队速度（主精灵 + 契约/召唤；任一方缺速度时返回 None，绝不拿 0 冒充）。"""
+    total = 0.0
+    counted = 0
+    for unit in getattr(cache, "enemy_units", ()) or ():
+        relation = unit.get("relation") or {}
+        if relation.get("kind") not in (None, "契约", "召唤"):
+            continue
+        value = unit.get("speed")
+        if value is None:
+            value = (unit.get("panel") or {}).get("速度")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        total += float(value)
+        counted += 1
+    return total if counted else None
 
 
 def _evaluate(pool, items, seeds, affix, stage=None, raw_jobs=False, max_rounds=None):

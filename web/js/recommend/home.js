@@ -276,6 +276,129 @@ export async function render(c, query) {
     await saveRules();
   });
 
+  // ---------------------------------------------------------------- M4：求解器与硬约束
+  // 一次加载即知可用后端：/api/recommend/solvers（rules 响应里也带同一份 solvers 字段）
+  const solverState = { report: null, loading: false };
+  const solverSelect = el("select", { "data-role": "solver-select",
+    title: "求解器后端（不可用的后端会标注「需 .venv-solver」）" });
+  const mustIncludeInput = el("input", { type: "text", class: "wide",
+    "data-role": "must-include-input",
+    placeholder: "必带精灵 raceId，逗号/空格分隔（如 7788,7789；周五新精灵强制入阵）" });
+  const speedMarginInput = el("input", { type: "number", step: "1",
+    "data-role": "speed-margin-input", placeholder: "不限（如 80）" });
+  const zeroTemplateToggle = el("input", { type: "checkbox",
+    "data-role": "zero-template-toggle" });
+  const zeroTemplateRow = el("label", { class: "rec-check" }, zeroTemplateToggle,
+    el("span", {}, "零模板冷启动（关掉模板库与守阵迁移，纯 CP-SAT 从背包搜）"));
+  const collectToggle = el("input", { type: "checkbox",
+    "data-role": "collect-experience-toggle" });
+  const collectRow = el("label", { class: "rec-check" }, collectToggle,
+    el("span", {}, "把本次结果写入对局经验池（data/pvp_experience，供计划 2 训练）"));
+  const solverHint = el("div", { class: "muted" });
+  const solverBox = el("div", { class: "rec-section" },
+    el("h3", {}, "求解器与硬约束"),
+    el("div", { class: "rec-solver-row" }, "求解器：", solverSelect,
+      el("span", { class: "muted" }, "（切换后本 Tab 的推荐/扫榜都按该后端运行）")),
+    el("div", { class: "rec-solver-row" }, "必带精灵：", mustIncludeInput,
+      "先手速度余量：", speedMarginInput,
+      el("span", { class: "muted" }, "（我方全队速度 − 敌方 ≥ 该值；留空不限）")),
+    zeroTemplateRow, collectRow, solverHint);
+
+  // 每个 Tab 各自记住自己选的求解器 / 经验池开关（单守阵与扫榜的后端集合不同）
+  const solverChoice = { single: "legacy", sweep: "legacy" };
+  const collectChoice = { single: false, sweep: false };
+  const collectTouched = { single: false, sweep: false };
+  //: 零模板只对单守阵有意义：切到扫榜时**记住**用户勾选，切回来不能丢
+  let zeroTemplate = false;
+
+  function solverPayload() {
+    return solverState.report || {};
+  }
+
+  function drawSolverOptions() {
+    const tab = state.tab === "sweep" ? "sweep" : "single";
+    const options = D.solverOptions(tab, solverPayload());
+    fill(solverSelect, options.map((item) => el("option", { value: item.key },
+      item.label)));
+    // 选中的后端若在当前 Tab 里不存在（切 Tab），退回该 Tab 的第一个可用后端
+    const known = options.map((item) => item.key);
+    if (!known.includes(solverChoice[tab])) {
+      solverChoice[tab] = (options.find((item) => item.available) || options[0] || {}).key
+        || "legacy";
+    }
+    solverSelect.value = solverChoice[tab];
+    collectToggle.checked = Boolean(collectChoice[tab]);
+    zeroTemplateRow.style.display = tab === "single" ? "" : "none";
+    zeroTemplateToggle.checked = zeroTemplate;
+    const chosen = options.find((item) => item.key === solverSelect.value) || {};
+    const python = (solverPayload().python || {}).version || "";
+    if (!solverState.report) {
+      solverHint.textContent = "求解器能力读取中…";
+    } else if (chosen.available === false) {
+      solverHint.textContent = "该后端在当前环境不可用（Python " + (python || "?") + "）："
+        + D.SOLVER_NEEDS_HINT + "请用 Python 3.10 的 .venv-solver 启动服务。";
+    } else {
+      solverHint.textContent = "当前环境：Python " + (python || "?")
+        + "；选新求解器时默认自动写入经验池（可手动关掉）。";
+    }
+  }
+
+  zeroTemplateToggle.addEventListener("change", () => {
+    zeroTemplate = Boolean(zeroTemplateToggle.checked);
+  });
+
+  solverSelect.addEventListener("change", () => {
+    const tab = state.tab === "sweep" ? "sweep" : "single";
+    solverChoice[tab] = solverSelect.value;
+    // 切到新求解器时**默认勾上**经验池（用户手动关过就尊重用户选择）
+    if (solverSelect.value !== "legacy" && !collectTouched[tab]) {
+      collectChoice[tab] = true;
+      collectToggle.checked = true;
+    }
+    drawSolverOptions();
+  });
+  collectToggle.addEventListener("change", () => {
+    const tab = state.tab === "sweep" ? "sweep" : "single";
+    collectTouched[tab] = true;
+    collectChoice[tab] = Boolean(collectToggle.checked);
+  });
+
+  async function loadSolvers() {
+    if (solverState.loading) return;
+    solverState.loading = true;
+    try {
+      const data = await getJSON("/api/recommend/solvers");
+      if (!pageAlive) return;
+      solverState.report = D.solverState(data).report;
+    } catch (err) {
+      // 接口不可用时按「全部可用」处理（老服务端没有这个路由）；不阻断页面
+      solverState.report = { solvers: [], hint: D.friendlyError(err) };
+    } finally {
+      solverState.loading = false;
+      if (pageAlive) drawSolverOptions();
+    }
+  }
+
+  function currentSolver() {
+    return state.tab === "sweep" ? (solverChoice.sweep || "legacy")
+      : (solverChoice.single || "legacy");
+  }
+
+  function currentCollect() {
+    return state.tab === "sweep" ? Boolean(collectChoice.sweep)
+      : Boolean(collectChoice.single);
+  }
+
+  function solverForm() {
+    return {
+      solver: currentSolver(),
+      mustInclude: mustIncludeInput.value,
+      speedMargin: speedMarginInput.value,
+      zeroTemplate: state.tab === "sweep" ? false : zeroTemplate === true,
+      collectExperience: currentCollect(),
+    };
+  }
+
   // ---------------------------------------------------------------- Tab
   const singlePane = el("div", { class: "rec-pane" });
   const sweepPane = el("div", { class: "rec-pane" });
@@ -290,11 +413,12 @@ export async function render(c, query) {
     }
     singlePane.style.display = tab === "single" ? "" : "none";
     sweepPane.style.display = tab === "sweep" ? "" : "none";
+    drawSolverOptions();                     // M4：切 Tab 换该 Tab 的后端集合
   }
   tabButtons.single.addEventListener("click", () => switchTab("single"));
   tabButtons.sweep.addEventListener("click", () => switchTab("sweep"));
   c.append(el("div", { class: "rec-tabs" }, tabButtons.single, tabButtons.sweep),
-    rulesBox, singlePane, sweepPane, status.box);
+    rulesBox, solverBox, singlePane, sweepPane, status.box);
 
   // ================================================================ 单守阵推荐
   const liveToggle = el("input", { type: "checkbox" });
@@ -466,11 +590,23 @@ export async function render(c, query) {
 
   async function startRecommend() {
     if (!state.opponent) { setStatus("先选一条守阵（守阵库或实时对手）", true); return; }
+    const solverName = currentSolver();
+    if (solverName !== "legacy"
+        && !D.solverState(solverState.report || {}).isAvailable(solverName)) {
+      setStatus("所选求解器后端在当前环境不可用（需 .venv-solver）；请改用旧版后端，"
+        + "或按求解器面板的提示启动 Python 3.10 环境。", true);
+      return;
+    }
+    const must = D.mustIncludeIds(mustIncludeInput.value);
+    if (must.invalid.length) {
+      setStatus("必带精灵编号不合法：" + must.invalid.join("、"), true);
+      return;
+    }
     const bans = currentBans();
     if (bans.invalid.length) { setStatus("禁选编号不合法：" + bans.invalid.join("、"), true); return; }
     state.bans = bans;
     const opponent = state.opponent;
-    const body = D.recommendBody({
+    const body = D.recommendBody(Object.assign({
       mode: state.mode, budget: state.budget, bans,
       opponentId: opponent.task && opponent.uid !== null && opponent.uid !== undefined
         ? opponent.task + ":" + opponent.uid : null,
@@ -480,7 +616,7 @@ export async function render(c, query) {
       captureFile: opponent.captureFile || null,
       // 排位防御之力：只有排位模式有意义（后端也会再校验一次）
       bi: state.mode === "ranked" ? state.bi : null,
-    });
+    }, solverForm()));
     startBtn.disabled = true;
     state.selectedRank = 1;
     setStatus("正在提交推荐任务…");
@@ -601,6 +737,12 @@ export async function render(c, query) {
       + ((result.bans || {}).banned_heroes || []).length + " 个、通灵技 "
       + ((result.bans || {}).banned_psychics || []).length + " 个；"
       + "口径：" + D.REFERENCE_NOTE)];
+    // M4：求解器后端 / 帕累托前沿 / 网格覆盖率与 QD / 经验池已记录条数
+    const badges = D.solverBadges(result);
+    if (badges.length) {
+      nodes.push(el("div", { class: "rec-badges" }, badges.map((item) =>
+        el("span", { class: "rec-badge", "data-role": "result-badge" }, item.label))));
+    }
     nodes.push(el("div", { class: "rec-cards" }, rows.map((row) => {
       const mergedNames = Object.assign({}, state.petNames, D.namesFromLineup(row.lineup));
       const card = el("div", { class: "rec-card" + (row.rank === state.selectedRank ? " active" : ""),
@@ -740,6 +882,12 @@ export async function render(c, query) {
   const maxCandidatesInput = el("input", { type: "number", min: "1", max: "20", value: "5" });
   const maxOpponentsInput = el("input", { type: "number", min: "1", placeholder: "全部" });
   const seedsInput = el("input", { type: "number", min: "1", max: "30", value: "2" });
+  // M4：互补阵容包套数（1~6）与锚点池规模（5~50，留空按档位）
+  const portfolioSizeInput = el("input", { type: "number", min: "1", max: "6", value: "3",
+    "data-role": "portfolio-size-input", title: "互补阵容包套数（1~6，默认 3）" });
+  const anchorSizeInput = el("input", { type: "number", min: "5", max: "50",
+    "data-role": "anchor-size-input", placeholder: "按档位",
+    title: "锚点守阵池规模（5~50；留空按预算档位）" });
   const codesInput = el("textarea", { rows: "3", class: "wide",
     placeholder: "可选：自定义 AQ…LEGEND 阵型代码（每行一个；留空则用当前模式模板候选）" });
   const sweepStartBtn = el("button", { class: "primary" }, "开始扫榜");
@@ -753,7 +901,8 @@ export async function render(c, query) {
       el("h3", {}, "扫榜参数"),
       el("div", { class: "controls" }, "模式：", sweepModeSelect, "加权：", sweepWeightSelect),
       el("div", { class: "controls" }, "候选上限 ", maxCandidatesInput,
-        " 守阵上限 ", maxOpponentsInput, " 种子 ", seedsInput),
+        " 守阵上限 ", maxOpponentsInput, " 种子 ", seedsInput,
+        " 互补阵容包 ", portfolioSizeInput, " 锚点池 ", anchorSizeInput),
       codesInput,
       el("div", { class: "controls" }, sweepStartBtn, sweepCancelBtn)),
     sweepProgressBox,
@@ -774,13 +923,16 @@ export async function render(c, query) {
   }
 
   async function startSweep() {
-    const form = {
+    const solverName = currentSolver();
+    const form = Object.assign({
       mode: sweepModeSelect.value, weight: sweepWeightSelect.value,
       maxCandidates: Number(maxCandidatesInput.value || 5),
       maxOpponents: Number(maxOpponentsInput.value || 0),
       seeds: Number(seedsInput.value || 2),
       codes: codesInput.value || "", bans: currentBans(),
-    };
+      portfolioSize: Number(portfolioSizeInput.value || 3),
+      anchorSize: Number(anchorSizeInput.value || 0),
+    }, solverForm());
     if (form.bans.invalid.length) {
       setStatus("禁选编号不合法：" + form.bans.invalid.join("、"), true);
       return;
@@ -788,6 +940,11 @@ export async function render(c, query) {
     sweepStartBtn.disabled = true;
     fill(leaderboardBox, "");
     fill(sweepDetailBox, "");
+    if (solverName !== "legacy" && !D.solverState(solverState.report || {}).isAvailable(solverName)) {
+      setStatus("该 Tab 的求解器后端在当前环境不可用（需 .venv-solver），请改用旧版后端"
+        + "或按提示启动 Python 3.10 环境。", true);
+      return;
+    }
     setStatus("正在提交扫榜任务…");
     try {
       state.sweepJob = await postJSON("/api/recommend/sweep/jobs", D.sweepBody(form));
@@ -830,12 +987,37 @@ export async function render(c, query) {
     }
     state.sweepRows = rows;
     const info = result.weight_info || {};
+    // M4：求解器徽章 + 单套最强通吃阵 / 互补阵容包（Oracle 联合覆盖率与提升 pp）
+    const badges = D.solverBadges(result);
+    const portfolio = D.portfolioView(result);
     fill(leaderboardBox,
       el("div", { class: "muted" },
         "模式：" + (result.mode_label || result.mode) + "；加权：" + (result.weight_label || result.weight_mode)
         + "；守阵 " + (result.total_opponents || 0) + " 条；完成 " + (result.done_jobs || 0)
         + "/" + (result.total_jobs || 0) + " 组；耗时 " + (result.elapsed_s || 0) + " s"
         + (result.cancelled ? "；已取消（只展示已完成部分）" : "")),
+      badges.length ? el("div", { class: "rec-badges" }, badges.map((item) =>
+        el("span", { class: "rec-badge", "data-role": "result-badge" }, item.label))) : null,
+      portfolio.single ? el("div", { class: "rec-portfolio" },
+        el("h4", {}, "单套最强通吃阵"),
+        el("div", { class: "muted" }, "#" + portfolio.single.rank + "　加权通吃 "
+          + portfolio.single.weightedText + "　" + portfolio.single.coverage.text70),
+        el("code", {}, portfolio.single.code || "—")) : null,
+      portfolio.selected.length ? el("div", { class: "rec-portfolio" },
+        el("h4", {}, "互补阵容包（" + portfolio.selected.length + " 套）"),
+        el("div", { class: "muted" }, portfolio.oracle.text + "，提升 "
+          + (portfolio.oracle.gainPp >= 0 ? "+" : "") + Number(portfolio.oracle.gainPp).toFixed(1)
+          + " 个百分点"),
+        portfolio.selected.map((entry) => el("div", { class: "rec-portfolio-item" },
+          el("span", { class: "muted" }, "A 阵 #" + (entry.rankOverall || entry.rank)
+            + "　加权通吃 " + entry.weightedText
+            + (entry.coverageText ? "　>=70% " + entry.coverageText : "")
+            + (entry.marginalGain === undefined || entry.marginalGain === null
+              ? "" : "　边际新增 " + entry.marginalGain + " 条")),
+          el("code", {}, entry.code || "—"),
+          entry.targets.length ? el("div", { class: "muted" }, "主打守阵："
+            + entry.targets.slice(0, 4).map((item) => item.label + "（" + item.winText + "）")
+              .join("；")) : null))) : null,
       el("div", { class: "muted" }, "加权口径：" + (info.formula || "—")),
       el("div", { class: "scroll" }, el("table", {},
         el("tr", {}, el("th", {}, "#"), el("th", {}, "来源/阵容"), el("th", { class: "num" }, "加权通吃"),
@@ -945,6 +1127,7 @@ export async function render(c, query) {
 
   switchTab("single");
   drawRules();
+  drawSolverOptions();
   drawSelected();
   drawJob(null);
 
@@ -969,7 +1152,8 @@ export async function render(c, query) {
     state.bi = Number(params.get("bi"));
     biSelect.value = String(state.bi);
   }
-  await loadOpponents();
+  // M4：能力列表与守阵库并行加载（有一个失败都不阻断页面）
+  await Promise.all([loadOpponents(), loadSolvers()]);
 
   hashHandler = () => {
     if (!String(location.hash || "").startsWith("#/recommend")) dispose();

@@ -173,6 +173,81 @@ eq("扫榜代码拆分", sweep.codes, ["AQ1LEGEND", "AQ2LEGEND"]);
 eq("扫榜守阵上限", sweep.max_opponents, 20);
 eq("扫榜未知模式退回 all", D.sweepBody({ mode: "duel" }).mode, "all");
 
+// ---------------------------------------------------------------- M4：求解器与硬约束
+eq("默认请求体不含任何 M4 字段（逐字节向后兼容）",
+  Object.keys(D.recommendBody({ mode: "ranked", bans: {} })).join(","),
+  "mode,budget,top,verify,bans");
+eq("默认扫榜请求体不含任何 M4 字段",
+  Object.keys(D.sweepBody({ mode: "all", bans: {} })).join(","),
+  "mode,weight_mode,max_candidates,seeds,top_k,bans");
+const m4body = D.recommendBody({ mode: "ranked", bans: {}, solver: "pymoo",
+  mustInclude: "7788, 7789 7790", speedMargin: "80", zeroTemplate: true,
+  collectExperience: true });
+eq("推荐请求带求解器后端", m4body.solver, "pymoo");
+eq("推荐请求带必带精灵", m4body.must_include_species, [7788, 7789, 7790]);
+eq("推荐请求带先手速度余量", m4body.speed_margin_min, 80);
+eq("推荐请求带零模板开关", m4body.zero_template, true);
+eq("推荐请求带经验池开关", m4body.collect_experience, true);
+check("legacy 不写 solver 键",
+  !("solver" in D.recommendBody({ mode: "ranked", bans: {}, solver: "legacy" })));
+check("经验池开关显式 false 也写进请求体",
+  D.recommendBody({ mode: "ranked", bans: {}, collectExperience: false })
+    .collect_experience === false);
+check("经验池开关未设置时不写键",
+  !("collect_experience" in D.recommendBody({ mode: "ranked", bans: {} })));
+eq("非法必带编号被丢弃", D.mustIncludeIds("7788, abc, -1").ids, [7788]);
+eq("必带编号非法片段", D.mustIncludeIds("7788, abc").invalid, ["abc"]);
+eq("速度余量留空", D.speedMarginValue(""), null);
+eq("速度余量越界按未填", D.speedMarginValue("99999"), null);
+eq("速度余量可为负", D.speedMarginValue("-100"), -100);
+const m4sweep = D.sweepBody({ mode: "all", bans: {}, solver: "map_elites",
+  portfolioSize: 6, anchorSize: 20, collectExperience: true });
+eq("扫榜请求带求解器后端", m4sweep.solver, "map_elites");
+eq("扫榜请求带互补阵容包套数", m4sweep.portfolio_size, 6);
+eq("扫榜请求带锚点池规模", m4sweep.anchor_size, 20);
+check("互补阵容包默认 3 不写键",
+  !("portfolio_size" in D.sweepBody({ mode: "all", bans: {} })));
+check("锚点池越界不写键",
+  !("anchor_size" in D.sweepBody({ mode: "all", bans: {}, anchorSize: 3 })));
+
+const solverPayload = { python: { version: "3.10.9" }, solvers: [
+  { solver: "legacy", available: true }, { solver: "pymoo", available: false },
+  { solver: "map_elites", available: true }] };
+const state = D.solverState(solverPayload);
+eq("legacy 永远可用", state.isAvailable("legacy"), true);
+eq("缺依赖后端不可用", state.isAvailable("pymoo"), false);
+eq("依赖齐全后端可用", state.isAvailable("map_elites"), true);
+const options = D.solverOptions("single", solverPayload);
+eq("单守阵三个后端", options.length, 3);
+eq("不可用后端文案带提示", options[1].label, "pymoo NSGA-II（多目标帕累托）（需 .venv-solver）");
+eq("扫榜两个后端（legacy + 新后端）", D.solverOptions("sweep", solverPayload).length, 3);
+eq("扫榜选项里有 map_elites",
+  D.solverOptions("sweep", solverPayload).map((item) => item.key).join(","),
+  "legacy,map_elites,pymoo");
+
+const badges = D.solverBadges({ evaluation: { solver_backend: "pymoo", algorithm: "nsga2" },
+  pareto_front: [{}, {}], archive_summary: { enabled: true, coverage: 0.4, num_elites: 12,
+  qd_score: 3.25 }, portfolio: { selected: [{}] }, experience_logged: 7 });
+eq("结果徽章条数", badges.length, 7);
+has("徽章含帕累托套数", badges[2].label, "帕累托前沿 2 套");
+has("徽章含网格覆盖率", badges[3].label, "40.0%");
+has("徽章含互补阵容包", badges[5].label, "互补阵容包 1 套");
+has("徽章含经验池条数", badges[6].label, "经验池已记录 7 条");
+eq("没有 M4 字段时不出徽章", D.solverBadges({}).length, 0);
+
+const portfolio = D.portfolioView({ total_opponents: 3,
+  ranking: [{ rank: 1, formation_code: "AQA", weighted_winrate: 0.68, coverage_50: 2,
+    coverage_70: 1, opponents_evaluated: 3 }],
+  portfolio: { selected: [{ rank: 1, rank_overall: 1, formation_code: "AQA",
+    weighted_win_rate: 0.68, coverage_70_count: 1, marginal_coverage_gain: 1,
+    target_defenders: [{ label: "D0", win_rate: 0.83 }] }],
+    opponents: 3, single_best_coverage_70: 0.3333, portfolio_oracle_coverage_70: 0.6667,
+    coverage_gain_pp: 33.34 } });
+check("单套最强通吃阵可用", portfolio.available && portfolio.single.code === "AQA");
+eq("互补阵容包套数", portfolio.selected.length, 1);
+eq("Oracle 提升百分点", portfolio.oracle.gainPp, 33.34);
+has("Oracle 文案含单套与互补包", portfolio.oracle.text, "单套最佳 33.3% → 互补包 66.7%");
+
 // ---------------------------------------------------------------- 宫格 / 转义
 const formation = D.formationFromLineup({ mains: [{ slot: 0, race: 11, name: "甲" },
   { slot: 1, race: 12, name: "乙" }], links: [{ kind: "契约", owner_slot: 0, slot: 8, race: 13, name: "丙" }] });

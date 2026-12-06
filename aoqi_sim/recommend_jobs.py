@@ -16,6 +16,7 @@
 任务状态只放内存（服务重启后历史任务消失）；本模块不写任何磁盘文件，也不改插件 status。
 """
 import json
+import logging
 import os
 import threading
 import time
@@ -28,6 +29,9 @@ from . import recommend as recommend_mod
 from . import recommend_candidates as cand_mod
 from . import recommend_eval as eval_mod
 from . import recommend_sweep as sweep_mod
+
+#: 模块日志（M4：新求解器字段跳过透传、经验池落盘失败都只记 warning，不打断主流程）
+_LOG = logging.getLogger(__name__)
 
 #: 三档预算（preset 直接交给 recommend.resolve_params；单守阵推荐时间约 20s / 1–2min / 5–8min）
 BUDGETS = {"fast": "极速档（约 20–30 秒，少量候选 + 粗筛）",
@@ -47,6 +51,28 @@ JOB_ID_RE_LEN = 12
 #: holdout 种子数上限（Phase 2 / P2-5）：默认 0 = 不做独立验证（不增加线上默认耗时）；
 #: 显式传 1–100 时才跑，起点由 recommend() 的 holdout_seed_start（默认 1000）决定。
 HOLDOUT_SEEDS_MAX = 100
+
+# M4（2026-12-06）：求解器后端与经验池
+# ----------------------------------------------------------------
+#: 单守阵推荐认的后端（"legacy" = 旧版启发式，行为 100% 不变；其余走 aoqi_sim.solver.runner）
+RECOMMEND_SOLVERS = ("legacy", "pymoo", "pymoo_nsga2", "pymoo_ga")
+#: 环境池扫榜认的后端（"legacy" = 现有模板扫榜；其余走 solve_pool 的环境池求解）
+SWEEP_SOLVERS = ("legacy", "map_elites", "pyribs", "pymoo")
+#: 只有这些后端会跑「新求解器」，才谈得上自动落盘经验池
+SOLVER_BACKENDS = ("pymoo", "pymoo_nsga2", "pymoo_ga", "map_elites", "pyribs")
+#: 每个后端需要的求解器依赖（import 名）；legacy 什么都不需要
+SOLVER_DEPS = {
+    "pymoo": ("pymoo", "ortools"),
+    "pymoo_nsga2": ("pymoo", "ortools"),
+    "pymoo_ga": ("pymoo", "ortools"),
+    "map_elites": ("ribs", "ortools"),
+    "pyribs": ("ribs", "ortools"),
+}
+#: speed_margin_min 的合法区间（全队速度差，单位是速度点）
+SPEED_MARGIN_RANGE = (-5000.0, 10000.0)
+#: portfolio_size / anchor_size 的合法区间（后端内部还会再按自己的口径收窄）
+PORTFOLIO_SIZE_RANGE = (1, 6)
+ANCHOR_SIZE_RANGE = (5, 50)
 
 
 class JobError(ValueError):
@@ -111,6 +137,137 @@ def _bool_field(body, name, default=True):
     return value
 
 
+def _int_list_field(body, name):
+    """整数列表字段（支持数组或「逗号/空格/分号/#」分隔字符串）；只保留正整数。
+
+    M4：`must_include_species` 用它——周五新精灵强制入阵时前端可能传 `"7788, 7789"`，
+    也可能直接传 `[7788, 7789]`；非法片段直接丢弃（与前端 parseIds 同口径），
+    不做「有非法值就整单 400」，避免用户只是多打了个逗号就提交失败。
+    """
+    value = body.get(name) if isinstance(body, dict) else None
+    if value in (None, "", []):
+        return []
+    if isinstance(value, str):
+        value = [part for part in value.replace("\n", ",").replace(";", ",")
+                 .replace("，", ",").replace("#", ",").split(",")]
+        parts = []
+        for chunk in value:
+            parts.extend(chunk.split())
+        value = parts
+    if isinstance(value, bool) or not isinstance(value, (list, tuple, set)):
+        raise JobError("%s 应为整数列表（收到 %r）" % (name, value))
+    out = []
+    for item in value:
+        if isinstance(item, bool):
+            continue
+        text = str(item).strip()
+        if not text:
+            continue
+        try:
+            number = int(text)
+        except (TypeError, ValueError):
+            continue
+        if number > 0 and number not in out:
+            out.append(number)
+    return out
+
+
+def _float_field(body, name, low=None, high=None, default=None):
+    """可选浮点字段（None/空串 → default；越界抛 JobError）。"""
+    value = body.get(name) if isinstance(body, dict) else None
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise JobError("%s 应为数值（收到布尔值）" % name)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise JobError("%s 应为数值（收到 %r）" % (name, value))
+    if number != number:
+        raise JobError("%s 不能是 NaN" % name)
+    if low is not None and number < low:
+        raise JobError("%s 不能小于 %s（收到 %s）" % (name, low, number))
+    if high is not None and number > high:
+        raise JobError("%s 不能大于 %s（收到 %s）" % (name, high, number))
+    return number
+
+
+def _choice_field(body, name, choices, default):
+    """枚举字段（大小写与首尾空白无关；非法值抛 JobError）。"""
+    value = body.get(name) if isinstance(body, dict) else None
+    text = str(value if value is not None else "").strip().lower()
+    if not text:
+        return default
+    if text not in choices:
+        raise JobError("%s 只能是：%s（收到 %r）" % (name, "、".join(choices), value))
+    return text
+
+
+def solver_available(solver):
+    """后端在当前 Python 环境里是否可用（legacy 永远可用）。"""
+    text = str(solver or "").strip().lower()
+    if text in ("", "legacy"):
+        return True
+    return solver_missing_deps(text) == ()
+
+
+def solver_missing_deps(solver):
+    """后端缺哪些依赖（import 名元组）；未知后端返回空元组（交给上层报「不支持」）。"""
+    text = str(solver or "").strip().lower()
+    needed = SOLVER_DEPS.get(text)
+    if not needed:
+        return ()
+    try:
+        from aoqi_sim import solver as solver_pkg
+    except Exception:                                    # noqa: BLE001 - 缺依赖只会更严格
+        return tuple(needed)
+    report = solver_pkg.dependency_report()
+    return tuple(name for name in needed if not report.get(name))
+
+
+def solver_hint(solver):
+    """缺依赖时的中文安装提示（依赖齐全返回空串）。"""
+    missing = solver_missing_deps(solver)
+    if not missing:
+        return ""
+    try:
+        from aoqi_sim import solver as solver_pkg
+    except Exception:                                    # noqa: BLE001
+        solver_pkg = None
+    hint = (solver_pkg.install_hint() if solver_pkg is not None else "") or ""
+    head = ("求解器后端 %s 需要 %s，当前 Python 环境里没有：请改用项目里的 "
+            "Python 3.10 独立环境 .venv-solver" % (solver, "、".join(missing)))
+    return head if not hint else head + "\n" + hint
+
+
+def require_solver(solver):
+    """请求的是新求解器但环境缺依赖 → 抛 JobError（HTTP 400，中文提示），绝不崩溃。"""
+    text = str(solver or "").strip().lower()
+    if text in ("", "legacy") or solver_available(text):
+        return text or "legacy"
+    raise JobError(solver_hint(text))
+
+
+def default_collect_experience(solver):
+    """未显式给 collect_experience 时的默认值：新求解器自动落盘，legacy 不落盘。
+
+    这条默认保证两件事同时成立：
+    1. M4「新求解器跑完自动写经验池」开箱即用；
+    2. 既有 test_p4_jobs_api.py（legacy 后端）**零写盘**，不会往仓库里留任何文件。
+    """
+    return str(solver or "").strip().lower() in SOLVER_BACKENDS
+
+
+def _collect_field(body, solver):
+    """collect_experience：显式布尔值优先，缺省按后端决定。"""
+    value = body.get("collect_experience") if isinstance(body, dict) else None
+    if value is None:
+        return default_collect_experience(solver)
+    if not isinstance(value, bool):
+        raise JobError("collect_experience 应为布尔值（收到 %r）" % (value,))
+    return value
+
+
 def _codes_field(value):
     """codes → 去空白的阵型代码列表（接受列表或逗号分隔字符串）。"""
     if value in (None, "", []):
@@ -132,6 +289,15 @@ def validate_recommend_payload(body):
 
     Phase 2（P2-5）：新增 `holdout_seeds`（0–100，**默认 0**，仅透传不增加线上默认耗时）、
     `baseline_codes` / `baseline_file`（人工基线，可选）。越界一律 400（中文原因）。
+
+    M4（2026-12-06）：新增求解器后端与硬约束字段，**全部带向后兼容默认值**：
+
+    - `solver`：`legacy`（默认，旧版启发式 100% 不变）/ `pymoo` / `pymoo_nsga2` / `pymoo_ga`；
+    - `must_include_species`：必带精灵本体 raceId 列表（周五新精灵强制入阵）；
+    - `speed_margin_min`：先手速度余量下限（None = 不限；-5000~10000）；
+    - `zero_template`：零模板冷启动开关（默认 False）；
+    - `collect_experience`：经验池落盘开关。**未传时**：新求解器默认 True（M4 的
+      「跑完自动落盘」），legacy 默认 False（既有纯内存任务零写盘行为不变）。
     """
     if body is None:
         body = {}
@@ -140,6 +306,7 @@ def validate_recommend_payload(body):
     mode = _as_mode(body.get("mode"), default=arena_config.MODE_RANKED)
     bans = validate_bans(body)
     budget = validate_budget(body.get("budget"))
+    solver = _choice_field(body, "solver", RECOMMEND_SOLVERS, "legacy")
     params = {"kind": "recommend", "mode": mode, "budget": budget, "bans": bans,
               "top": _int_field(body, "top", 1, 20, 5),
               "workers": _int_field(body, "workers", 1, 32, None),
@@ -148,7 +315,14 @@ def validate_recommend_payload(body):
               "holdout_seeds": _int_field(body, "holdout_seeds", 0, HOLDOUT_SEEDS_MAX, 0),
               "baseline_codes": _codes_field(body.get("baseline_codes")),
               "baseline_file": (str(body.get("baseline_file")).strip()
-                                if body.get("baseline_file") else None)}
+                                if body.get("baseline_file") else None),
+              # ---- M4：求解器后端 + 硬约束 + 经验池 ----
+              "solver": solver,
+              "must_include_species": _int_list_field(body, "must_include_species"),
+              "speed_margin_min": _float_field(body, "speed_margin_min",
+                                               *SPEED_MARGIN_RANGE, None),
+              "zero_template": _bool_field(body, "zero_template", False),
+              "collect_experience": _collect_field(body, solver)}
     params["bi"] = _int_field(body, "bi", 1, None, None)
     opponent = body.get("opponent")
     if opponent is not None:
@@ -196,6 +370,8 @@ def validate_sweep_payload(body):
                        % ("、".join(sweep_mod.WEIGHT_MODES), body.get("weight_mode")))
     has_explicit_bans = any(body.get(key) is not None for key in
                             ("bans", "banned_species", "banned_heroes", "banned_psychics"))
+    # M4：环境池后端与硬约束（默认 legacy = 现有模板扫榜，行为 100% 不变）
+    solver = _choice_field(body, "solver", SWEEP_SOLVERS, "legacy")
     return {"kind": "sweep", "mode": mode, "weight_mode": weight,
             # 未显式给禁选时传 None：sweep 内部按 use_saved_bans 决定是否合并持久化配置
             "bans": validate_bans(body) if has_explicit_bans else None,
@@ -208,7 +384,16 @@ def validate_sweep_payload(body):
             "affix": _int_field(body, "affix", 0, 9, None),
             "query": body.get("q") or body.get("query") or None,
             "capture_file": body.get("capture_file") or None,
-            "top_k": _int_field(body, "top_k", 1, 20, sweep_mod.DEFAULT_TOP_K)}
+            "top_k": _int_field(body, "top_k", 1, 20, sweep_mod.DEFAULT_TOP_K),
+            # ---- M4：求解器后端 + 硬约束 + 互补阵容包 + 经验池 ----
+            "solver": solver,
+            "must_include_species": _int_list_field(body, "must_include_species"),
+            "speed_margin_min": _float_field(body, "speed_margin_min",
+                                             *SPEED_MARGIN_RANGE, None),
+            "portfolio_size": _int_field(body, "portfolio_size", *PORTFOLIO_SIZE_RANGE, 3),
+            "anchor_size": _int_field(body, "anchor_size", *ANCHOR_SIZE_RANGE, None),
+            "zero_template": _bool_field(body, "zero_template", False),
+            "collect_experience": _collect_field(body, solver)}
 
 
 # ================================================================ 养成差异提醒器
@@ -596,7 +781,7 @@ class JobManager(object):
 
     def __init__(self, context_factory=None, capture_dir=None, program_dir=None,
                  roster_path=None, runner=None, sweep_runner=None, rules_path=None,
-                 max_jobs=MAX_JOBS, benchmark_dir=None):
+                 max_jobs=MAX_JOBS, benchmark_dir=None, experience_dir=None):
         self._lock = threading.RLock()
         self._jobs = {}
         self._order = []
@@ -612,6 +797,9 @@ class JobManager(object):
                               if os.path.isfile(os.path.join(candidate, "index.json")) else None)
         self.roster_path = roster_path
         self.rules_path = rules_path
+        # M4：经验池目录。构造器可选注入（单测重定向到 tmp_path）；None = 任务运行时
+        # 按 <program_dir>/data/pvp_experience 现算，**import 时不建目录、不写文件**。
+        self.experience_dir = (os.path.abspath(experience_dir) if experience_dir else None)
         self.runner = runner or recommend_mod.recommend
         self.sweep_runner = sweep_runner or sweep_mod.sweep
         self.max_jobs = max_jobs
@@ -702,6 +890,9 @@ class JobManager(object):
     # ---- 单守阵推荐 ----------------------------------------------------
     def start_recommend(self, payload):
         params = validate_recommend_payload(payload)
+        # M4：请求的是新求解器但当前环境缺依赖 → 在**起线程之前**就 400（中文安装提示），
+        # 绝不等到后台线程里才抛 RuntimeError（那会让前端只看到「失败：RuntimeError」）。
+        require_solver(params.get("solver"))
         job = self._new_job("recommend", params)
         self._spawn(job, lambda current: self._run_recommend(current, params))
         return self.summary(job)
@@ -768,17 +959,32 @@ class JobManager(object):
                 meta = dict(meta or {}, scene=mode_scene)
         budget = params["budget"]
         bans = params["bans"]
+        solver = params.get("solver") or "legacy"
         phases = [("加载资源", 5), ("生成候选", 15), ("粗筛", 35), ("搜索", 55), ("精评", 75),
                   ("定序", 85), ("独立验证", 90), ("人工基线", 94), ("复验", 97)]
-        self._update(job, total=len(phases) + 1, message="开始推荐（%s）…" % budget)
+        # M4：新求解器（pymoo / pyribs）在同样的 5%~55% 段里会吐出更细的阶段词。
+        # 这些词**追加**在原有 9 个之后，不改变旧阶段的百分比，也不改变匹配优先级之外的语义：
+        # 一个进度文本按列表顺序取第一个命中的关键词，因此「锚点」这类新词只影响新后端。
+        m4_phases = [("锚点", 20), ("进化", 45), ("帕累托", 50), ("网格", 52),
+                     ("互补", 70), ("组合", 80)]
+        solver_phases = phases + m4_phases
+        # 没命中任何阶段词时的兜底百分比：旧版继续用 5（口径锁定），新求解器用 12
+        # （它一上来就会吐「加载资源/生成候选」，兜底只在极端情况下生效）。
+        solver_phase_words = any(backend in str(params.get("solver") or "").lower()
+                                 for backend in SOLVER_BACKENDS)
+        self._update(job, total=len(phases) + 1,
+                     message="开始推荐（%s / %s）…" % (budget, solver))
+
+        # M4：新求解器按阶段词推算；旧版沿用原「命中与否」口径（不命中就是 5%，既有测试锁住了）。
+        fallback_percent = 12.0 if solver_phase_words else 5.0
 
         def progress(text):
             if job["_cancel"].is_set():
                 raise _Cancelled()
             text = str(text or "")
             index = 0
-            percent = 5.0
-            for position, (keyword, value) in enumerate(phases):
+            percent = fallback_percent
+            for position, (keyword, value) in enumerate(solver_phases):
                 if keyword in text:
                     index, percent = position, float(value)
                     break
@@ -810,7 +1016,19 @@ class JobManager(object):
         if self.benchmark_dir:
             # B-1（2026-12-03）：本机真实战报胜阵自动参与候选（来源 C）。
             kwargs["benchmark_dir"] = self.benchmark_dir
+        # M4：新求解器字段只在**真的启用**或目标 runner 认它时才传 ——
+        # 既有测试向 JobManager 注入只认旧参数的桩 runner，多传一个键就是 TypeError。
+        solver = params.get("solver") or "legacy"
+        if solver != "legacy":
+            kwargs["solver"] = solver
+        m4_fields = {
+            "must_include_species": tuple(params.get("must_include_species") or ()),
+            "speed_margin_min": params.get("speed_margin_min"),
+            "zero_template": params.get("zero_template"),
+        }
+        kwargs.update(_adaptive_kwargs(self.runner, m4_fields))
         report = self.runner(**kwargs)
+        _note_skipped_constraints(report, solver, m4_fields, self.runner)
         if job["_cancel"].is_set():
             raise _Cancelled()
         report["mode"] = report.get("mode") or params["mode"]
@@ -835,6 +1053,8 @@ class JobManager(object):
                                               "error": "%s：%s" % (type(exc).__name__, exc),
                                               "redlines": list(REDLINES)}
         report["build_gaps"] = gaps
+        # M4：经验池落盘（拿到 report 之后、_finish 之前；默认目录 <program_dir>/data/pvp_experience）
+        _log_experience(self, report, job.get("job_id"), solver, "single", params)
         # Phase 2（P2-5）：holdout 摘要写进 job_meta（不复制整个 stats，避免响应体膨胀）
         holdout = report.get("holdout")
         if holdout:
@@ -849,6 +1069,8 @@ class JobManager(object):
     # ---- 批量扫榜 ------------------------------------------------------
     def start_sweep(self, payload):
         params = validate_sweep_payload(payload)
+        # M4：同 start_recommend —— 缺依赖在起线程之前就报 400
+        require_solver(params.get("solver"))
         job = self._new_job("sweep", params)
         self._spawn(job, lambda current: self._run_sweep(current, params))
         return self.summary(job)
@@ -860,16 +1082,29 @@ class JobManager(object):
         def progress(payload):
             if job["_cancel"].is_set():
                 return
+            # M4：新求解器（map_elites / pymoo）的池求解在 running 段里细分出
+            # 锚点 / 网格 / 进化 / 帕累托 / 互补 / 组合 六个阶段词——原来一律写「评估中」，
+            # 前端进度条会长时间卡在同一个百分比。旧版扫榜根本不会吐这些词，行为不变。
             phase_labels = {"loading": "加载资源", "candidates": "生成候选",
                             "running": "评估中", "done": "完成", "cancelled": "已取消"}
+            stage_labels = {"锚点": "锚点池", "网格": "网格进化", "进化": "进化",
+                            "帕累托": "帕累托前沿", "互补": "互补阵容包",
+                            "组合": "组合定序"}
             with self._lock:
                 current = float(job.get("percent") or 0.0)
                 total = int(payload.get("total") or job.get("total") or 0)
                 done = int(payload.get("done") or 0)
-                job.update({"phase": phase_labels.get(payload.get("phase"), payload.get("phase") or "运行中"),
+                message = payload.get("message") or "运行中…"
+                phase = phase_labels.get(payload.get("phase"), payload.get("phase") or "运行中")
+                if phase in ("评估中", "运行中"):
+                    for keyword, label in stage_labels.items():
+                        if keyword in message:
+                            phase = label
+                            break
+                job.update({"phase": phase,
                             "percent": max(current, float(payload.get("percent") or 0.0)),
                             "done": done, "total": total,
-                            "message": payload.get("message") or "运行中…",
+                            "message": message,
                             "elapsed_s": round(_now() - (job.get("started_at") or _now()), 3)})
 
         kwargs = {"context": context, "capture_dir": self.capture_dir, "mode": params["mode"],
@@ -883,12 +1118,27 @@ class JobManager(object):
                   "top_k": params.get("top_k") or sweep_mod.DEFAULT_TOP_K,
                   "progress_cb": progress,
                   "cancel_check": lambda: job["_cancel"].is_set()}
+        # M4：环境池后端与互补阵容包（同样只在真的启用 / 目标 runner 认它时才传）
+        solver = params.get("solver") or "legacy"
+        if solver != "legacy":
+            kwargs["solver"] = solver
+        m4_fields = {
+            "must_include_species": tuple(params.get("must_include_species") or ()),
+            "speed_margin_min": params.get("speed_margin_min"),
+            "portfolio_size": params.get("portfolio_size"),
+            "anchor_size": params.get("anchor_size"),
+            "zero_template": params.get("zero_template"),
+        }
+        kwargs.update(_adaptive_kwargs(self.sweep_runner, m4_fields))
         result = self.sweep_runner(**kwargs)
+        _note_skipped_constraints(result, solver, m4_fields, self.sweep_runner)
         if job["_cancel"].is_set():
             result["cancelled"] = True
         result["wilson_reference_only"] = arena_config.WILSON_REFERENCE_ONLY
         result["redlines"] = list(REDLINES)
         _enrich_report_lineup_names(result, context)
+        # M4：经验池落盘（拿到 result 之后、_finish 之前）
+        _log_experience(self, result, job.get("job_id"), solver, "pool", params)
         self._update(job, phase="已取消" if result.get("cancelled") else "完成",
                      percent=100.0 if not result.get("cancelled") else job.get("percent") or 0.0,
                      message="扫榜已取消（完成 %s/%s 组）"
@@ -988,6 +1238,119 @@ def _enrich_report_lineup_names(report, context):
                         found = names.get(str(item.get("race")))
                         if found:
                             item["name"] = found
+
+
+def _accepts(func, name):
+    """目标 runner 认不认某个关键字（有 **kwargs 也算认）。"""
+    if func is None:
+        return True
+    try:
+        import inspect
+
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):                     # 内建/C 函数：签名读不了就按「认」处理
+        return True
+    for parameter in signature.parameters.values():
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if parameter.name == name:
+            return True
+    return False
+
+
+def _adaptive_kwargs(func, candidates):
+    """M4：只在「真的启用」或「目标 runner 认这个键」时才把新参数传下去。
+
+    为什么需要它：`tests/sim/test_p4_jobs_api.py` 会向 `JobManager(runner=..., sweep_runner=...)`
+    注入**只认旧参数**的桩函数。无脑传新键会直接 `TypeError: unexpected keyword argument`，
+    把一批与 M4 无关的回归测试打红。规则：
+
+    - 值仍是默认值（None / 空序列 / False）→ 不传（旧行为逐位不变）；
+    - 值被显式启用 → 传；但若目标 runner 明确不认识这个键且没有 `**kwargs`，
+      就**跳过**并记一条 warning（不静默丢用户意图）。
+    """
+    out = {}
+    for key, value in (candidates or {}).items():
+        if value is None or value is False or value == () or value == []:
+            continue
+        if _accepts(func, key):
+            out[key] = value
+        else:
+            _LOG.warning("推荐任务：目标 runner 不认关键字 %s，本次未透传（值 %r）", key, value)
+    return out
+
+
+#: M4 字段 → 中文名（跳过时写进报告 warning，绝不静默吞掉用户意图）
+_M4_FIELD_LABELS = {"must_include_species": "必带精灵", "speed_margin_min": "先手速度余量",
+                    "zero_template": "零模板冷启动", "portfolio_size": "互补阵容包套数",
+                    "anchor_size": "锚点池规模"}
+
+
+def _note_skipped_constraints(report, solver, candidates, func):
+    """旧版后端不认识的新字段 → 在报告里写明「本次未生效」（与 recommend.py 同口径）。"""
+    if solver != "legacy" or not isinstance(report, dict):
+        return
+    notes = []
+    for key, value in (candidates or {}).items():
+        if value is None or value is False or value == () or value == []:
+            continue
+        if not _accepts(func, key):
+            notes.append("%s（%s）只在 solver=pymoo 时生效；本次使用旧版后端，该约束未应用"
+                         % (_M4_FIELD_LABELS.get(key, key), value))
+    if not notes:
+        return
+    warnings = report.setdefault("warnings", [])
+    for note in notes:
+        if note not in warnings:
+            warnings.insert(0, note)
+
+
+def _experience_dir(manager):
+    """经验池目录：优先 `manager.experience_dir`（单测重定向到 tmp_path），否则默认目录。"""
+    directory = getattr(manager, "experience_dir", None)
+    if directory:
+        return os.path.abspath(directory)
+    try:
+        from .solver import experience as experience_mod
+
+        return experience_mod.default_base_dir(getattr(manager, "program_dir", None))
+    except Exception:                                    # noqa: BLE001 - 缺依赖不影响主流程
+        return None
+
+
+def _log_experience(manager, report, job_id, solver, target, params=None):
+    """把一次求解的结果结构化追加进经验池，并把诊断字段写回报告。
+
+    挂载点固定在「拿到 report 之后、`_finish` 之前」：任务已经成功，落盘失败只记 warning，
+    绝不让经验池把推荐结果带崩。返回写入条数（未启用 / 失败时为 0）。
+    """
+    params = params if isinstance(params, dict) else {}
+    if not params.get("collect_experience"):
+        return 0
+    if not isinstance(report, dict):
+        return 0
+    directory = _experience_dir(manager)
+    try:
+        from .solver import experience as experience_mod
+
+        if directory:
+            logger = experience_mod.ExperienceLogger(base_dir=directory)
+        else:
+            logger = experience_mod.ExperienceLogger(
+                program_dir=getattr(manager, "program_dir", None))
+        if target == "pool":
+            written = logger.record_pool_report(report, job_id=job_id or "", solver=solver)
+        else:
+            written = logger.record_single_report(report, job_id=job_id or "", solver=solver)
+    except Exception as exc:                             # noqa: BLE001 - 落盘失败不影响主流程
+        _LOG.warning("推荐任务：经验池落盘失败（%s），不影响推荐结果", exc)
+        report["experience_logged"] = 0
+        return 0
+    report["experience_logged"] = int(written)
+    if written and directory:
+        report["experience_path"] = os.path.join(directory,
+                                                 experience_mod.INDEX_NAME)
+    return int(written)
 
 
 def _public_params(params):

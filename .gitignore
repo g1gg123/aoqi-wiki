@@ -16,3 +16,12 @@ tmp/
 # 官方美术只在本机生成（tools/fetch_*.py），不入库、不外发
 web/assets/official/*
 !web/assets/official/README.md
+
+# PVP 求解器虚拟环境与经验池数据（M1：Python 3.10 独立环境）
+.venv-solver/
+data/pvp_experience/
+
+
+# pytest tmp_path 落在仓库根目录时产生的临时目录（测试自检用，不入库）
+pytest-of-*/
+

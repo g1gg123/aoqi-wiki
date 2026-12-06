@@ -819,6 +819,194 @@ def _cancel_requested(cancel_check=None, cancel_event=None):
     return False
 
 
+# ---------------------------------------------------------------- M3：新求解器后端
+
+#: sweep(..., solver=...) 认的新求解器别名（None / legacy / "" 仍是旧版模板扫榜）
+SOLVER_LEGACY = "legacy"
+SOLVER_POOL_ALIASES = ("map_elites", "pyribs", "pymoo", "pymoo_nsga2", "pymoo_ga")
+
+#: 两条强制红线（与 `recommend.DISCLAIMERS` 逐字相同；这里复述一份是为了不引入循环导入）
+DISCLAIMERS = ("模拟参考（Wilson 95% 置信区间 + 相对排序），不承诺真实胜率",
+               arena_config.REDLINE_PROGRESSION)
+
+
+def resolve_sweep_solver(solver):
+    """solver → 规范后端名：None/空串/legacy → legacy；池求解别名原样归一；其它抛 SweepError。
+
+    **默认 None 走 legacy**，这是「既有参数与默认行为 100% 不变」的落点。
+    """
+    if solver is None:
+        return SOLVER_LEGACY
+    text = str(solver).strip().lower()
+    if text in ("", SOLVER_LEGACY):
+        return SOLVER_LEGACY
+    if text in ("map_elites", "pyribs", "map-elites", "mapelites"):
+        return "map_elites"
+    if text in ("pymoo", "pymoo_nsga2", "pymoo_ga"):
+        return text
+    raise SweepError("solver 只能是：legacy（默认）、%s（收到 %r）"
+                     % ("、".join(SOLVER_POOL_ALIASES), solver))
+
+
+def _sweep_with_solver(backend, started=None, **kwargs):
+    """把扫榜参数转成 solve_pool 调用，并补齐旧版 sweep 的顶层键（结构兼容）。
+
+    关键点：
+
+    1. 守阵筛选（mode / max_opponents / query / capture_file）与加权口径（weight_mode）
+       **完全复用旧版**——两边看的是同一个守阵池；
+    2. codes 仍旧当作**自定义阵型代码**：给了就热启动它们（与旧版「自定义代码优先」同义）；
+    3. 进度回调复用旧版阶段词（loading / candidates / running / done），前端词表不用改；
+    4. 取消（cancel_check / cancel_event）只在新求解器的批次边界生效；
+    5. 返回结构与旧版 sweep 兼容：ok / mode / weight_mode / total_opponents / ranking /
+       candidates / portfolio / coverage_summary / wilson_reference_only / redlines /
+       disclaimers 等顶层键都在；新求解器的完整报告另挂 `solve_pool` 键。
+    """
+    from .solver import runner as solver_runner
+
+    log = kwargs.get("log") or (lambda *_args, **_kwargs: None)
+    emit = _progress_reporter(kwargs.get("progress_cb"))
+
+    def progress(text):
+        """新求解器只给文本（与旧版 recommend 的 progress(text) 同签名）。"""
+        try:
+            emit("running", 0, 1, str(text))
+        except Exception:                                     # noqa: BLE001 - 进度不能拖垮求解
+            pass
+
+    started = time.perf_counter() if started is None else started
+    warnings = []
+    mode = normalize_sweep_mode(kwargs.get("mode"))
+    weight_mode = str(kwargs.get("weight_mode") or "rank").strip().lower()
+    if weight_mode not in WEIGHT_MODES:
+        raise SweepError("未知加权模式：%r（可用：%s）"
+                         % (weight_mode, "、".join(WEIGHT_MODES)))
+    emit("loading", 0, 1, "加载资源与守阵库（%s 求解器）…" % backend)
+    context = kwargs.get("context")
+    capture_dir = kwargs.get("capture_dir")
+    if context is None and not capture_dir:
+        raise SweepError("需要 capture_dir 或 context：环境池求解要加载守阵库与官方资源")
+    explicit_bans = arena_config.normalize_bans(kwargs.get("bans"))
+    saved_bans = arena_config.EMPTY_BANS
+    if mode != MODE_ALL and kwargs.get("use_saved_bans", True):
+        saved_bans = arena_config.get_mode_bans(mode, path=kwargs.get("rules_path"))
+    bans = saved_bans.merged(explicit_bans)
+    codes = [code for code in (kwargs.get("codes") or ()) if code]
+    workers = kwargs.get("workers")
+    if workers is None:
+        workers = _default_workers()
+    must_include = tuple(kwargs.get("must_include_species") or ())
+    speed_margin_min = kwargs.get("speed_margin_min")
+    emit("candidates", 0, 1, "生成候选（%s：锚点池 + 质量多样性/进化）…" % backend)
+    try:
+        report = solver_runner.solve_pool(
+            context=context, capture_dir=capture_dir,
+            capture_file=kwargs.get("capture_file"), mode=mode,
+            weight_mode=weight_mode,
+            max_opponents=kwargs.get("max_opponents"), query=kwargs.get("query"),
+            solver=backend, preset=kwargs.get("preset") or "standard",
+            workers=max(1, int(workers)), anchor_size=kwargs.get("anchor_size"),
+            portfolio_size=kwargs.get("portfolio_size") or 3,
+            must_include_species=must_include, speed_margin_min=speed_margin_min,
+            bans=bans, affix=kwargs.get("affix"), template_codes=tuple(codes),
+            holdout_seeds=kwargs.get("holdout_seeds") or 0,
+            holdout_seed_start=kwargs.get("holdout_seed_start") or 1000,
+            max_rounds=kwargs.get("max_rounds"),
+            progress=progress, log=log, cache_dir=kwargs.get("cache_dir"),
+            program_dir=kwargs.get("program_dir"),
+            roster_path=kwargs.get("roster_path"),
+            offline=kwargs.get("offline", True),
+            solver_options=dict(kwargs.get("solver_options") or {}))
+    except SweepError:
+        raise
+    except Exception as exc:                                  # noqa: BLE001 - 给人话
+        raise SweepError("环境池求解失败：%s：%s" % (type(exc).__name__, exc))
+    for text in report.get("warnings") or ():
+        if text not in warnings:
+            warnings.append(text)
+    if codes:
+        warnings.append("自定义阵型代码 %d 条已作为热启动注入（solve_pool）" % len(codes))
+    blocked = _cancel_requested(kwargs.get("cancel_check"), kwargs.get("cancel_event"))
+    result = _sweep_report(report, backend, mode, weight_mode, workers, started, warnings,
+                           dict(kwargs), blocked)
+    emit("cancelled" if blocked else "done", 1, 1,
+         "扫榜已取消（环境池求解已完成，结果保留）" if blocked
+         else "扫榜完成（%s 后端，%d 套候选，单套最佳加权通吃 %s）"
+         % (backend, len(result.get("candidates") or ()),
+            _pct((result.get("coverage_summary") or {}).get("best_single_weighted_wr"))))
+    return result
+
+
+def _sweep_report(report, backend, mode, weight_mode, workers, started, warnings,
+                  params, cancelled):
+    """新求解器报告 → 旧版 sweep 兼容结构（既有顶层键全部补齐，绝不改语义）。"""
+    ranking = list(report.get("ranking") or ())
+    portfolio = dict(report.get("portfolio") or {})
+    coverage = dict(report.get("coverage_summary") or {})
+    # 守阵分布取自**守阵池**本身（不是候选行）：runner 把全量池的模式分布写进
+    # anchor_pool.by_mode；缺失时退回按锚点逐条统计。
+    anchor = dict(report.get("anchor_pool") or {})
+    by_mode = dict(anchor.get("by_mode") or {})
+    if not by_mode:
+        for entry in anchor.get("defenders") or ():
+            key = (entry or {}).get("mode") or "unknown"
+            by_mode[key] = by_mode.get(key, 0) + 1
+    pool_stats = dict(report.get("pool_stats") or {})
+    with_rank = int(pool_stats.get("with_rank") or 0)
+    with_power = int(pool_stats.get("with_power") or 0)
+    with_bi = int(pool_stats.get("with_bi") or 0)
+    params_out = dict(report.get("params") or {})
+    result = {
+        "ok": bool(report.get("ok")),
+        "cancelled": bool(cancelled),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "mode": mode, "mode_label": mode_label(mode),
+        "bans": dict(report.get("bans") or ()),
+        "weight_mode": weight_mode, "weight_label": WEIGHT_LABELS[weight_mode],
+        "weight_info": dict(report.get("weight_info") or ()),
+        "total_opponents": int(report.get("total_opponents") or 0),
+        "matched_opponents": int(report.get("total_opponents") or 0),
+        "total_jobs": 0, "done_jobs": 0, "skipped_pairs": 0,
+        "seeds": int(params.get("seeds") or 0),
+        "affix": params_out.get("affix"),
+        "top_k": int(params.get("top_k") or DEFAULT_TOP_K),
+        "elapsed_s": round(time.perf_counter() - started, 3),
+        "opponents_summary": {"by_mode": by_mode, "by_task": {},
+                              "with_rank": with_rank, "with_power": with_power,
+                              "with_bi": with_bi},
+        "candidates": ranking, "ranking": ranking,
+        "portfolio": portfolio, "coverage_summary": coverage,
+        "invalid_candidates": [],
+        "candidate_stats": {"solver": backend, "anchor_pool": anchor,
+                            "selection": backend,
+                            "archive": dict(report.get("archive_summary") or ()),
+                            "search": dict(report.get("search") or ())},
+        "failures": [], "warnings": list(warnings or ()),
+        "params": {"mode": mode, "weight_mode": weight_mode,
+                   "seeds": params.get("seeds"),
+                   "max_candidates": params.get("max_candidates"),
+                   "max_opponents": params.get("max_opponents"),
+                   "workers": int(workers), "affix": params_out.get("affix"),
+                   "capture_file": params.get("capture_file"),
+                   "query": params.get("query"), "solver": backend,
+                   "preset": params_out.get("preset"),
+                   "anchor_size": int(anchor.get("anchor_size") or 0),
+                   "portfolio_size": int(params_out.get("portfolio_size") or 0)},
+        "wilson_reference_only": bool(report.get("wilson_reference_only")),
+        "reference_note": report.get("reference_note"),
+        "redlines": list(report.get("redlines") or arena_config.REDLINES),
+        "disclaimers": list(report.get("disclaimers") or DISCLAIMERS),
+        # ---- 新求解器专属（旧字段一个不改，想看细节的读这几个）----
+        "solve_pool": report,
+        "solver_backend": backend,
+        "evaluation": dict(report.get("evaluation") or ()),
+        "archive_summary": dict(report.get("archive_summary") or ()),
+        "anchor_pool": anchor,
+        "best_single": report.get("best_single"),
+        "holdout": report.get("holdout"),
+    }
+    return result
+
 # ---------------------------------------------------------------- 主流程
 
 def _progress_reporter(progress_cb):
@@ -935,7 +1123,10 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
           affix=None, top_k=DEFAULT_TOP_K, progress_cb=None, cancel_check=None,
           cancel_event=None, capture_file=None, query=None, max_rounds=None,
           cache_dir=None, program_dir=None, roster_path=None, offline=True, log=None,
-          bans=None, rules_path=None, use_saved_bans=True):
+          bans=None, rules_path=None, use_saved_bans=True, solver=None,
+          must_include_species=(), speed_margin_min=None, portfolio_size=3,
+          anchor_size=None, solver_options=None, preset=None, holdout_seeds=0,
+          holdout_seed_start=1000):
     """通用攻阵批量扫榜主流程（结构化结果可直接 JSON 序列化）。
 
     参数：
@@ -948,10 +1139,36 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
     - bans：显式禁选（BanList/dict）；use_saved_bans=True 且 mode != all 时，会合并
       arena_config.get_mode_bans(mode, path=rules_path) 的持久化禁选（并集去重），
       use_saved_bans=False 时只用显式 bans。
+    - solver：**M3 新增，默认 None 表示旧逻辑 100% 不变**。给 map_elites / pyribs /
+      pymoo（及其别名）时改走 aoqi_sim.solver.runner.solve_pool（锚点池粗评 + 全量池精评
+      + 互补阵容包），返回结构与旧版扫榜**兼容**（同样的 ok / ranking / candidates /
+      portfolio / coverage_summary / redlines / disclaimers / wilson_reference_only 等顶层键）；
+      legacy / None 走原来的模板扫榜；其它值抛 SweepError。
+    - must_include_species / speed_margin_min：只在 solver 走新求解器时生效（CP-SAT 硬约束）。
+    - portfolio_size / anchor_size / solver_options：新求解器的互补阵容包套数、锚点池规模，
+      以及逐项覆盖求解器预算的字典（如 {"iterations": 4, "fine_seeds": 3}）。
+    - preset / holdout_seeds / holdout_seed_start：新求解器的预算档位与独立验证种子。
     返回字段见模块文档；取消时 cancelled=True 并保留已完成部分。
     """
     log = log or (lambda *_args, **_kwargs: None)
     started = time.perf_counter()
+    # ---- M3：新求解器后端路由（solver=None / "legacy" 时零行为变化）----
+    backend = resolve_sweep_solver(solver)
+    if backend != SOLVER_LEGACY:
+        return _sweep_with_solver(
+            backend, context=context, capture_dir=capture_dir, mode=mode,
+            weight_mode=weight_mode, max_opponents=max_opponents, seeds=seeds,
+            workers=workers, affix=affix, top_k=top_k, progress_cb=progress_cb,
+            cancel_check=cancel_check, cancel_event=cancel_event,
+            capture_file=capture_file, query=query, max_rounds=max_rounds,
+            cache_dir=cache_dir, program_dir=program_dir, roster_path=roster_path,
+            offline=offline, log=log, bans=bans, rules_path=rules_path,
+            use_saved_bans=use_saved_bans, codes=codes,
+            must_include_species=must_include_species,
+            speed_margin_min=speed_margin_min, portfolio_size=portfolio_size,
+            anchor_size=anchor_size, solver_options=solver_options,
+            preset=preset, holdout_seeds=holdout_seeds,
+            holdout_seed_start=holdout_seed_start, started=started)
     mode = normalize_sweep_mode(mode)
     weight_mode = str(weight_mode or "rank").strip().lower()
     if weight_mode not in WEIGHT_MODES:

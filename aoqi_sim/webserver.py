@@ -67,6 +67,11 @@ ROSTER_JOB_RUNNER = None
 #: Phase 4 推荐/扫榜：规则配置文件路径与任务管理器（测试可注入）
 RECOMMEND_RULES_PATH = None
 RECOMMEND_MANAGER = None
+#: M4：经验池目录（测试可注入 tmp_path）；None = 按 <program_dir>/data/pvp_experience。
+RECOMMEND_EXPERIENCE_DIR = None
+#: 建任务管理器时是否顺手创建经验池目录：**默认关**（避免只读场景/测试凭空造目录），
+#: 真正落盘时 ExperienceLogger 会自己 makedirs。
+EXPERIENCE_DIR_AUTOCREATE = False
 _RECOMMEND_LOCK = threading.Lock()
 _RECOMMEND_MANAGERS = {}
 # 头像补齐任务的启动方式：None = avatar_jobs.default_runner（不需要管理员、无窗口）。
@@ -2558,9 +2563,60 @@ def _recommend_rules_path(program_dir):
 
 def _recommend_rules_get(program_dir):
     try:
-        return arena_config.rules_view(path=_recommend_rules_path(program_dir))
+        view = arena_config.rules_view(path=_recommend_rules_path(program_dir))
     except arena_config.ModeRuleError as exc:
         raise WebDataError(str(exc))
+    # M4：一次加载即知可用后端（与 GET /api/recommend/solvers 同一份数据，前端不必多打一次）
+    view["solvers"] = _recommend_solvers()
+    return view
+
+
+def _recommend_solvers():
+    """GET /api/recommend/solvers：当前 Python 环境里各求解器后端的可用性。
+
+    **不抛异常**（除了参数无关的意外）：缺 ortools/pymoo/ribs 的默认 Python 3.8 环境里，
+    这个接口要照常 200，只是把对应后端的 `available` 标成 False 并把中文安装提示带出去。
+    """
+    import sys
+
+    try:
+        from . import solver as solver_pkg
+
+        report = solver_pkg.dependency_report()
+    except Exception as exc:                             # noqa: BLE001 - 缺依赖也只降级
+        report = {"ortools": False, "pymoo": False, "ribs": False, "missing": [],
+                  "hint": "求解器包不可用：%s" % (exc,)}
+    hint = str(report.get("hint") or "")
+    rows = []
+    for name, deps, note in (
+            ("legacy", (), "旧版启发式搜索（无需任何额外依赖）"),
+            ("pymoo", ("pymoo", "ortools"), "pymoo NSGA-II 多目标进化（单守阵破阵 / 环境池）"),
+            ("pymoo_ga", ("pymoo", "ortools"), "pymoo GA 单目标进化（单守阵破阵）"),
+            ("map_elites", ("ribs", "ortools"), "pyribs MAP-Elites 质量多样性（环境池互补阵容包）"),
+            ("pyribs", ("ribs", "ortools"), "pyribs 的别名（与 map_elites 同一后端）")):
+        missing = [item for item in deps if not report.get(item)]
+        rows.append({"solver": name, "available": not missing, "kind": "legacy" if not deps
+                     else "solver", "requires": list(deps), "missing": missing,
+                     "note": note})
+    return {
+        "ok": True,
+        "available": True,
+        "python": {"version": sys.version.split()[0],
+                   "executable": sys.executable},
+        "dependencies": {key: bool(report.get(key))
+                         for key in ("ortools", "pymoo", "ribs")},
+        "missing": list(report.get("missing") or ()),
+        "hint": hint,
+        "solvers": rows,
+        "defaults": {"recommend": "legacy", "sweep": "legacy"},
+        # 两条红线的原样声明（前端在求解器面板上也照样展示一次）
+        "redlines": list(arena_config.REDLINES),
+        "wilson_reference_only": arena_config.WILSON_REFERENCE_ONLY,
+        "experience": {"default_subdir": os.path.join("data", "pvp_experience"),
+                       "collect_default": "solver" if any(
+                           row["available"] for row in rows if row["solver"] != "legacy")
+                       else "off"},
+    }
 
 
 def _recommend_rules_post(body, headers, program_dir):
@@ -2704,6 +2760,19 @@ def _recommend_context(sim):
             "roster_path": roster_path, "offline": True, "load_seconds": 0.0}
 
 
+def _recommend_experience_dir(program_dir):
+    """经验池目录：测试可注入 RECOMMEND_EXPERIENCE_DIR；否则 <program_dir>/data/pvp_experience。"""
+    if RECOMMEND_EXPERIENCE_DIR:
+        return os.path.abspath(RECOMMEND_EXPERIENCE_DIR)
+    directory = os.path.join(os.path.abspath(program_dir), "data", "pvp_experience")
+    if EXPERIENCE_DIR_AUTOCREATE:
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError:                                   # noqa: BLE001 - 建不了就交给落盘时再试
+            pass
+    return directory
+
+
 def _recommend_manager(sim, program_dir):
     """推荐/扫榜任务管理器（按目录隔离缓存；测试可注入 RECOMMEND_MANAGER）。"""
     if RECOMMEND_MANAGER is not None:
@@ -2718,7 +2787,8 @@ def _recommend_manager(sim, program_dir):
             manager = recommend_jobs_mod.JobManager(
                 context_factory=(lambda: _recommend_context(sim)),
                 capture_dir=capture, program_dir=program_dir, roster_path=roster_path,
-                rules_path=_recommend_rules_path(program_dir))
+                rules_path=_recommend_rules_path(program_dir),
+                experience_dir=_recommend_experience_dir(program_dir))
             _RECOMMEND_MANAGERS[key] = manager
         return manager
 
@@ -4527,6 +4597,11 @@ def make_handler(root, web_dir, program_dir, sim=None, avatar_auto=False, model_
             return _recommend_opponents(sim, program_dir, flat)
         if path == "/api/recommend/live-opponent":
             return _recommend_live_opponent(sim)
+        # M4：求解器能力列表。**必须排在 startswith("/api/recommend/jobs/") 之前**——
+        # 那个前缀分支会把任何 "/api/recommend/jobs/..." 当成任务查询，一旦这里的顺序反了，
+        # "/api/recommend/solvers" 就会被错判成「找不到推荐任务」的 404。
+        if path == "/api/recommend/solvers":
+            return _recommend_solvers()
         if path == "/api/recommend/jobs":
             return _recommend_jobs_list(sim, program_dir, flat, default_kind="recommend")
         if path.startswith("/api/recommend/jobs/"):

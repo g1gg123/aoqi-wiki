@@ -1,0 +1,1431 @@
+# -*- coding: utf-8 -*-
+"""pyribs MAP-Elites 质量多样性求解器（第 3 层：环境守阵池通用强阵 + 互补阵容包）。
+
+设计规格：docs/superpowers/specs/2026-12-06-pvp-open-source-solver-design.md §2.2 / §4.3（场景 B）/
+§5.2 / §6 M3。
+
+**为什么是 MAP-Elites 而不是只找「一套最高分」**：环境守阵池里同时存在速攻阵、续航反打阵、
+控制阵……一套阵再强也有打不动的类型。MAP-Elites 把「行为空间」切成网格，每格只留该行为
+最能打的那套，于是自然得到一组**风格迥异**的强阵；再用贪心最大覆盖（
+objectives.select_portfolio）从里面挑 2~3 套互补阵容包。
+
+**2D 行为描述符（BD）**（compute_behavior_descriptor，值域严格钳在 [0,1]×[0,1]）：
+
+- 轴 0「阵容骨架 / 体系」：主力英雄技体系分组（不同英雄技 → 不同分段）+ 前排承伤/防坦/
+  输出占比（由图鉴职业构成给出）。不同核心体系稳健落进不同列；
+- 轴 1「先手 / 节奏」：全队开战面板总速度在背包可选阵容中的**分位** + 实测先手率
+  first_side_rate 与回合节奏（速攻低回合 vs 续航高回合）。
+
+**网格怎么存基因组**：ribs 的 GridArchive 只收浮点解向量，而 LineupGenome 是变长结构。
+这里用一个**整数索引注册表**把 genome 映射成浮点下标（solution_dim=1），既完整使用
+GridArchive 的 add / sample_elites / stats（qd_score / coverage / num_elites / obj_max），
+又不把变长结构塞进浮点向量丢精度。
+
+**种子红线**：搜索期种子（粗筛 / 精评）与 holdout 种子严格不交，重叠时直接抛 ValueError。
+
+**Python 3.8 语法红线**：不写运行时 list[int]、不用 match / str.removeprefix。
+"""
+from __future__ import annotations
+
+import bisect
+import hashlib
+import logging
+import os
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .genome import SLOT_COUNT, LineupGenome, RosterMap
+from .objectives import DefenderSpec, MetaPoolObjective, pool_metrics, select_portfolio
+from .scorer import EvalBudget, ScoreResult
+
+_LOG = logging.getLogger(__name__)
+
+try:                                                 # 只有装了 ribs 才能真的跑 MAP-Elites
+    import numpy as np
+    from ribs.archives import GridArchive
+    HAS_RIBS = True
+except Exception:                                    # noqa: BLE001 - 缺依赖时只留常量
+    np = None                                        # type: ignore
+    GridArchive = None                               # type: ignore
+    HAS_RIBS = False
+
+#: 求解器后端名（报告里 evaluation.solver_backend 的取值）
+SOLVER_BACKEND = "pyribs"
+
+#: BD 轴 0 里英雄技体系分段的段数（不同英雄技落到不同分段）
+HERO_SEGMENTS = 8
+
+#: BD 轴 1 里「速度分位」与「实测节奏」的权重
+SPEED_WEIGHT = 0.65
+RHYTHM_WEIGHT = 0.35
+
+#: BD 轴 0 里「英雄技体系」与「前排架构」的权重
+HERO_WEIGHT = 0.65
+FRONT_WEIGHT = 0.35
+
+#: 前瞻采样里「高分精英」与「随机精英」的比例（质量 vs 探索）
+EXPLOIT_RATIO = 0.5
+
+#: 精评挑精英时要求的最小结构差异（主精灵 Jaccard 距离），保证互补而非雷同
+FINE_MIN_DISTANCE = 0.20
+
+#: 精评候选池 = `FINE_POOL_FACTOR × fine_top_k`（上限 FINE_POOL_MAX）。
+#: 为什么要放大：互补阵容包的本质是「不同流派打不同守阵」，只拿排名最靠前的几套去组合，
+#: Oracle 覆盖几乎不会提升（实测 3 套包只比单套高 3.3 pp）；把「按行为格分散」的精英都
+#: 精评一遍，组合器才有真材料可挑。
+FINE_POOL_FACTOR = 2.5
+FINE_POOL_MAX = 40
+
+#: 速度分位采样数（确定性随机，用于估计「背包可选阵容总速度」的分布）
+SPEED_SAMPLES = 1024
+
+#: 求解器预算档位（fast ≈ 700 场、standard ≈ 5200 场、deep ≈ 12000 场）
+PYRIBS_PRESETS = {
+    "fast": {"grid_dims": (5, 4), "iterations": 3, "batch_size": 10, "anchor_size": 12,
+             "coarse_seeds": 2, "fine_top_k": 6, "fine_seeds": 3, "portfolio_size": 3,
+             "max_sim_calls": 900, "history_size": 60},
+    "standard": {"grid_dims": (6, 5), "iterations": 6, "batch_size": 16, "anchor_size": 18,
+                 "coarse_seeds": 2, "fine_top_k": 12, "fine_seeds": 4,
+                 "portfolio_size": 3, "max_sim_calls": 5200, "history_size": 120},
+    "deep": {"grid_dims": (7, 6), "iterations": 10, "batch_size": 20, "anchor_size": 20,
+             "coarse_seeds": 3, "fine_top_k": 16, "fine_seeds": 6,
+             "portfolio_size": 3, "max_sim_calls": 12000, "history_size": 200},
+}
+PRESET_NAMES = ("fast", "standard", "deep")
+
+
+# ---------------------------------------------------------------- 配置
+
+@dataclass
+class PyribsSolverConfig:
+    """一次 MAP-Elites 求解的全部旋钮（字段与设计规格 §6 M3 一致）。
+
+    anchor_size 是粗评层的锚点守阵数；fine_top_k / fine_seeds 是精评层的套数与种子数；
+    portfolio_size 是互补阵容包的套数（2~3）；max_sim_calls 是硬仿真预算上限。
+    """
+
+    grid_dims: Tuple[int, int] = (6, 5)
+    iterations: int = 6
+    batch_size: int = 16
+    anchor_size: int = 18
+    coarse_seeds: int = 2
+    fine_top_k: int = 12
+    fine_seeds: int = 4
+    portfolio_size: int = 3
+    seed_base: int = 0
+    holdout_seeds: int = 0
+    holdout_seed_start: int = 1000
+    zero_template: bool = False
+    warm_ratio: float = 0.5
+    rng_seed: int = 42
+    max_rounds: Optional[int] = None
+    max_sim_calls: Optional[int] = 5200
+    preset: str = "standard"
+    workers: int = 1
+    history_size: int = 120
+
+    def validate(self):
+        """参数自检（中文原因）；非法值直接抛 ValueError，绝不在求解中途才炸。"""
+        dims = self.grid_dims
+        if not isinstance(dims, (tuple, list)) or len(dims) != 2:
+            raise ValueError("grid_dims 应为两个正整数（收到 %r）" % (dims,))
+        for value in dims:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError("grid_dims 每一项都应是正整数（收到 %r）" % (dims,))
+        for name in ("iterations", "batch_size", "anchor_size", "coarse_seeds",
+                     "fine_top_k", "fine_seeds", "portfolio_size", "history_size"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError("%s 应为非负整数（收到 %r）" % (name, value))
+        if self.batch_size < 1:
+            raise ValueError("batch_size 至少 1（收到 %d）" % self.batch_size)
+        if self.anchor_size < 1:
+            raise ValueError("anchor_size 至少 1（收到 %d）" % self.anchor_size)
+        if self.coarse_seeds < 1:
+            raise ValueError("coarse_seeds 至少 1（收到 %d）" % self.coarse_seeds)
+        if self.fine_seeds < self.coarse_seeds:
+            raise ValueError("fine_seeds（%d）不能小于 coarse_seeds（%d）"
+                             % (self.fine_seeds, self.coarse_seeds))
+        if not 1 <= self.portfolio_size <= 3:
+            raise ValueError("portfolio_size 只支持 1~3（收到 %d）" % self.portfolio_size)
+        if self.holdout_seeds < 0:
+            raise ValueError("holdout_seeds 不能为负数（收到 %d）" % self.holdout_seeds)
+        if not 0.0 <= float(self.warm_ratio) <= 1.0:
+            raise ValueError("warm_ratio 应在 0–1（收到 %r）" % (self.warm_ratio,))
+        self.search_seeds();        # 顺带做一次种子不交校验，早失败早报错
+        return self
+
+    # ---- 种子分区（搜索期 与 holdout 严格不交）----
+
+    def search_span(self):
+        """搜索期种子区间长度：max(coarse_seeds, fine_seeds)。"""
+        return max(int(self.coarse_seeds), int(self.fine_seeds))
+
+    def search_seeds(self):
+        """搜索期种子全集（粗筛 / 精评都从这里取），与 holdout 严格不交。
+
+        重叠时抛 ValueError——这是设计规格 §7 的第二条硬红线（防种子过拟合）。
+        """
+        base = int(self.seed_base or 0)
+        span = self.search_span()
+        search = list(range(base, base + span))
+        count = int(self.holdout_seeds or 0)
+        start = int(self.holdout_seed_start if self.holdout_seed_start is not None else 1000)
+        holdout = list(range(start, start + count))
+        overlap = sorted(set(search) & set(holdout))
+        if overlap:
+            raise ValueError(
+                "holdout 种子与搜索期种子有交集（%d 颗：%d–%d）：搜索期 %d–%d，holdout %d–%d。"
+                "holdout 起点必须 ≥ %d"
+                % (len(overlap), min(overlap), max(overlap),
+                   base, base + span - 1, start, start + count - 1, base + span))
+        return search, holdout
+
+    def stage_seeds(self):
+        """两段种子：(粗筛, 精评累计)——后者是**前缀**而不是增量。"""
+        search, _holdout = self.search_seeds()
+        return search[:int(self.coarse_seeds)], search[:int(self.fine_seeds)]
+
+    @classmethod
+    def from_preset(cls, preset="standard", **overrides):
+        """档位预设 + 逐项覆写 → 配置对象（非法档位/未知字段立刻报错）。"""
+        if preset not in PYRIBS_PRESETS:
+            raise ValueError("MAP-Elites 预算档位只能是：%s（收到 %r）"
+                             % ("、".join(PRESET_NAMES), preset))
+        values = dict(PYRIBS_PRESETS[preset])
+        values["preset"] = preset
+        for key in list(overrides):
+            value = overrides[key]
+            if value is None:
+                continue
+            if key not in values and key not in cls.__dataclass_fields__:
+                raise ValueError("未知求解器参数 %r" % (key,))
+            values[key] = value
+        return cls(**values).validate()
+
+
+# ---------------------------------------------------------------- 背包特征（BD 用）
+
+class RosterMetrics(object):
+    """背包侧的行为描述符素材：每只本体的速度、职业角色、极限速度分位分布。
+
+    只读、纯内存、按 (src, roster) 对象身份缓存一次（同一次求解里反复调用 BD 不重算）。
+    """
+
+    def __init__(self, src, roster):
+        self.src = src or {}
+        self.roster = roster or {}
+        self.mapping = RosterMap(self.roster, self.src)
+        self.speeds = {}
+        self.roles = {}
+        for base in self.mapping.by_base:
+            self.speeds[int(base)] = self._speed_of(int(base))
+            self.roles[int(base)] = self._role_of(int(base))
+        self._totals = None
+
+    def _speed_of(self, base):
+        """本体开战速度：背包实际养成速度优先，其次图鉴 speed（与 constraints 同源）。"""
+        for pet in self.mapping.pets_of(base):
+            value = pet.get("speed")
+            if isinstance(value, bool) or value is None:
+                continue
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        record = self.mapping.dictionary.get(str(base)) or {}
+        try:
+            return max(0.0, float(record.get("speed") or 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _role_of(self, base):
+        """本体职业角色：("tank"|"dps"|"speed"|"support"|"other", 职业组号)。
+
+        直接读图鉴 job（- 分隔的复合职业）并复用 jobs.py 的真基础职业表，绝不按个位猜。
+        """
+        from .. import jobs as jobs_mod
+
+        record = self.mapping.dictionary.get(str(base)) or {}
+        job = record.get("job")
+        codes = jobs_mod.job_codes(job)
+        base_job = jobs_mod.base_job(job)
+        group = 4
+        if base_job in ("神速", "神攻", "神平衡", "神盾"):
+            group = ("神速", "神攻", "神平衡", "神盾").index(base_job)
+        if base_job == "神盾" or 6 in codes or 24 in codes or 34 in codes:
+            return ("tank", group)
+        if base_job == "神速" or 21 in codes or 31 in codes:
+            return ("speed", group)
+        if base_job == "神攻" or 22 in codes or 32 in codes:
+            return ("dps", group)
+        if 4 in codes or 17 in codes or 18 in codes:
+            return ("support", group)
+        return ("other", group)
+
+    def team_speed(self, genome):
+        """全队开战面板总速度（主精灵 + 契约/召唤；同格携带不额外计）。"""
+        total = 0.0
+        for slot, value in enumerate(genome.slots):
+            if value is not None:
+                total += self.speeds.get(int(value), 0.0)
+        for _kind, _owner, target in genome.links:
+            total += self.speeds.get(int(target), 0.0)
+        return float(total)
+
+    def speed_percentile(self, genome):
+        """全队总速度在「背包可选阵容」里的分位（0–1）。
+
+        分布用确定性随机采样估计（固定种子 + 固定样本数 → 同一份背包恒等），
+        这样 BD 是纯函数、可复现，不依赖调用顺序。
+        """
+        totals = self._seed_totals()
+        if not totals:
+            return 0.5
+        value = self.team_speed(genome)
+        position = bisect.bisect_left(totals, value)
+        return min(1.0, max(0.0, float(position) / float(len(totals))))
+
+    def _seed_totals(self):
+        if self._totals is not None:
+            return self._totals
+        bases = sorted(self.speeds)
+        totals = []
+        if bases:
+            rng = random.Random(20261206)
+            for _ in range(SPEED_SAMPLES):
+                size = rng.choice((5, 6))
+                picks = rng.sample(bases, min(size, len(bases)))
+                totals.append(sum(self.speeds[base] for base in picks))
+        totals.sort()
+        self._totals = totals
+        return totals
+
+    def hero_segment(self, genome):
+        """英雄技体系分段（0–1）：不同英雄技 → 不同分段，同一英雄技稳定同段。
+
+        先看「授予英雄技的那只精灵是什么职业组」，再在组内用技能号哈希细分三段——
+        这样「神速系英雄技」与「神盾系英雄技」必然落在不同分段（体系差异可解释），
+        同组内的不同技能号也能分开。
+        """
+        skill = genome.hero_skill_id
+        if skill is None:
+            return 0.5
+        group = 4
+        try:
+            code = self.mapping.base_of(skill)
+        except Exception:                            # noqa: BLE001 - 技能号不是 raceId，忽略
+            code = None
+        owner = None
+        for _slot, value in enumerate(genome.slots):
+            if value is None:
+                continue
+            record = self.mapping.dictionary.get(str(int(value))) or {}
+            try:
+                if int(record.get("heroSkillNo") or 0) == int(skill):
+                    owner = int(value)
+                    break
+            except (TypeError, ValueError):
+                continue
+        if owner is not None:
+            group = self.roles.get(owner, ("other", 4))[1]
+        else:
+            try:
+                group = int(code or 4) % 5
+            except (TypeError, ValueError):
+                group = 4
+        digest = int(hashlib.md5(str(int(skill)).encode("utf-8")).hexdigest()[:8], 16)
+        sub = (digest % 3) / 3.0
+        return min(1.0, max(0.0, (float(group) + sub) / 5.0))
+
+    def front_profile(self, genome):
+        """前排承伤 / 防坦 / 输出占比（0–1）：坦越多越高，纯速攻越低。"""
+        mains = [int(value) for value in genome.slots if value is not None]
+        if not mains:
+            return 0.0
+        tanks = 0
+        speed = 0
+        dps = 0
+        for base in mains:
+            role = self.roles.get(base, ("other", 4))[0]
+            if role == "tank":
+                tanks += 1
+            elif role == "speed":
+                speed += 1
+            elif role == "dps":
+                dps += 1
+        size = float(len(mains))
+        return min(1.0, max(0.0, 0.6 * (tanks / size) + 0.4 * (dps / size)))
+
+
+_METRICS_CACHE = {}
+
+
+def roster_metrics(src, roster):
+    """取（并缓存）RosterMetrics：同一次求解里反复算 BD 不再重建索引。"""
+    key = (id(src), id(roster))
+    cached = _METRICS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    metrics = RosterMetrics(src, roster)
+    _METRICS_CACHE[key] = metrics
+    if len(_METRICS_CACHE) > 8:
+        for old in list(_METRICS_CACHE)[:-4]:
+            _METRICS_CACHE.pop(old, None)
+    return metrics
+
+
+def compute_behavior_descriptor(genome, src, roster, score_result=None, roster_meta=None):
+    """基因 → 2D 行为描述符，值域严格钳在 [0.0, 1.0] × [0.0, 1.0]。
+
+    轴 0（阵容骨架 / 体系）：HERO_WEIGHT × 英雄技体系分段 + FRONT_WEIGHT × 前排架构占比；
+    轴 1（先手 / 节奏）：SPEED_WEIGHT × 全队总速度分位 + RHYTHM_WEIGHT × 实测节奏；
+    实测节奏 = 0.5 × 先手率 + 0.5 × 回合效率（没有实测结果时取中性 0.5，绝不瞎猜）。
+    """
+    metrics = roster_meta or roster_metrics(src, roster)
+    hero = metrics.hero_segment(genome)
+    front = metrics.front_profile(genome)
+    axis0 = HERO_WEIGHT * hero + FRONT_WEIGHT * front
+    speed = metrics.speed_percentile(genome)
+    rhythm = 0.5
+    if score_result is not None:
+        first = getattr(score_result, "first_side_rate", None)
+        rounds = getattr(score_result, "avg_rounds", None)
+        if isinstance(first, (int, float)) and not isinstance(first, bool):
+            first_value = float(first)
+        else:
+            first_value = None
+        if isinstance(rounds, (int, float)) and not isinstance(rounds, bool):
+            rounds_value = max(0.0, min(1.0, 1.0 - float(rounds) / 20.0))
+        else:
+            rounds_value = None
+        parts = [value for value in (first_value, rounds_value) if value is not None]
+        if parts:
+            rhythm = sum(parts) / float(len(parts))
+    axis1 = SPEED_WEIGHT * speed + RHYTHM_WEIGHT * rhythm
+    return (_clip01(axis0), _clip01(axis1))
+
+
+def _clip01(value):
+    """夹到 [0, 1]（NaN / 非数字一律 0.0，绝不让 BD 出网格）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if value != value:                                # NaN
+        return 0.0
+    return min(1.0, max(0.0, value))
+
+
+# ---------------------------------------------------------------- 归档（GridArchive 包装）
+
+class GenomeRegistry(object):
+    """整数下标 ↔ LineupGenome 的注册表（GridArchive 的 solution 存下标）。
+
+    为什么这样存：GridArchive 的 solution 必须是定长浮点向量，而 LineupGenome 是变长结构
+    （9 格 + 关联 + 技能 + 元能技）。用「下标 = 注册表里的位置」既完整用上 ribs 的
+    add / sample_elites / stats，又不丢精度、不改基因组语义。
+    """
+
+    def __init__(self):
+        self.genomes = []
+        self.index_of = {}
+
+    def register(self, genome):
+        """注册一套基因组 → 下标（同签名复用同一个下标，保证归档里不出现两份同一阵容）。"""
+        signature = genome.signature()
+        index = self.index_of.get(signature)
+        if index is not None:
+            return index
+        index = len(self.genomes)
+        self.genomes.append(genome)
+        self.index_of[signature] = index
+        return index
+
+    def genome_at(self, solution):
+        """GridArchive 返回的 solution 向量 → 基因组（越界/非法返回 None）。"""
+        try:
+            index = int(round(float(solution[0])))
+        except (TypeError, ValueError, IndexError, KeyError):
+            return None
+        if 0 <= index < len(self.genomes):
+            return self.genomes[index]
+        return None
+
+    def __len__(self):
+        return len(self.genomes)
+
+
+class QualityArchive(object):
+    """ribs GridArchive 的薄包装：只管「登记精英」与「采样 / 统计」。
+
+    依赖缺失（没有 ribs）时 register 直接返回 False，调用方据此走「无归档」的降级路径
+    （仍能跑完一次搜索并给出候选，只是没有网格统计）。
+    """
+
+    def __init__(self, config, seed=None):
+        self.config = config
+        self.registry = GenomeRegistry()
+        self.available = bool(HAS_RIBS)
+        self.archive = None
+        self.duplicates = 0
+        self.improvements = 0
+        self.added = 0
+        if not self.available:
+            return
+        dims = config.grid_dims
+        self.archive = GridArchive(solution_dim=1, dims=(int(dims[0]), int(dims[1])),
+                                   ranges=[(0.0, 1.0), (0.0, 1.0)],
+                                   seed=int(config.rng_seed if seed is None else seed))
+
+    @property
+    def cells(self):
+        """网格总格数（dims 之积）。"""
+        dims = self.config.grid_dims
+        return int(dims[0]) * int(dims[1])
+
+    def register(self, genome, objective, descriptor):
+        """把一套（基因组, 目标值, 2D 行为描述符）写进网格 → 是否改变了归档。
+
+        目标值越大越好（这里是加权通吃分，已取正）；ribs 的 add 会自己处理「同格只留更好」
+        与「新格直接占用」，返回值 status 里 NEW=2 / IMPROVE_EXISTING=1 / NOT_ADDED=0。
+        """
+        if not self.available or self.archive is None:
+            return False
+        index = self.registry.register(genome)
+        if isinstance(objective, bool) or not isinstance(objective, (int, float)):
+            return False
+        if objective != objective:                    # NaN 不许进归档
+            return False
+        values = []
+        for value in (descriptor or (0.0, 0.0)):
+            values.append(_clip01(value))
+        while len(values) < 2:
+            values.append(0.0)
+        solution = np.array([[float(index)]], dtype=float)
+        measures = np.array([[float(values[0]), float(values[1])]], dtype=float)
+        objective_array = np.array([float(objective)], dtype=float)
+        try:
+            status = self.archive.add(solution=solution, objective=objective_array,
+                                      measures=measures)
+        except Exception as exc:                      # noqa: BLE001 - 归档失败不能拖垮搜索
+            _LOG.warning("MAP-Elites 归档写入失败：%s", exc)
+            return False
+        code = int(np.asarray(status.get("status")).ravel()[0])
+        if code == 2:
+            self.added += 1
+            return True
+        if code == 1:
+            self.improvements += 1
+            return True
+        self.duplicates += 1
+        return False
+
+    def elites(self):
+        """归档里全部精英 → [{"genome", "objective", "measures", "cell"}]（按目标值降序）。
+
+        读取方式走 GridArchive.data() 的列式数组 + 已占用格掩码，保证「网格里有什么」
+        与 ribs 自己的一致（不另存一份平行状态，避免两边漂移）。
+        """
+        out = []
+        if not self.available or self.archive is None:
+            return out
+        try:
+            data = self.archive.data()
+            solutions = data["solution"]
+            objectives = data["objective"]
+            measures = data["measures"]
+            indices = data["index"]
+        except Exception as exc:                      # noqa: BLE001 - 归档异常按空处理
+            _LOG.warning("MAP-Elites 归档读取失败：%s", exc)
+            return out
+        # ribs 0.8 的 data() 只返回**已占用格**的行（不是整张网格），index 是平铺格号。
+        for position in range(len(objectives)):
+            genome = self.registry.genome_at(solutions[position])
+            if genome is None:
+                continue
+            out.append({"genome": genome,
+                        "objective": float(objectives[position]),
+                        "descriptor": (float(measures[position][0]),
+                                       float(measures[position][1])),
+                        "cell": int(indices[position])})
+        out.sort(key=lambda item: (-item["objective"], str(item["genome"].signature())))
+        return out
+
+    def sample(self, n, rng, exploit_ratio=EXPLOIT_RATIO):
+        """采样 n 套精英作父代：**先保证跨格分散**，再按质量加权补足。
+
+        为什么不是「按质量排序取前 N」：那样每一代都从同一批高分格里取父代，网格另一半
+        永远填不满（实测 20 代后 coverage 仍只有 26.7%）。这里每代**遍历全部已占据的格**，
+        每格抽一套，剩余名额再按「前 50% 高质量段」补——既推进高分，也让每个已发现的流派
+        持续产生后代。
+        """
+        items = self.elites()
+        if not items:
+            return []
+        count = max(0, int(n))
+        if count <= 0:
+            return []
+        by_cell = {}
+        for item in items:
+            by_cell.setdefault(int(item.get("cell") or 0), []).append(item)
+        cells = sorted(by_cell)
+        picked = []
+        if len(cells) > count:
+            cells = sorted(cells, key=lambda cell: (-max(
+                item["objective"] for item in by_cell[cell]), cell))[:count]
+        for cell in cells:
+            picked.append(by_cell[cell][rng.randrange(len(by_cell[cell]))])
+        if len(picked) < count:
+            half = max(1, len(items) // 2)
+            top = items[:half]
+            rest = items[half:] or items
+            want_top = int(round((count - len(picked)) * float(exploit_ratio)))
+            for _ in range(want_top):
+                picked.append(top[rng.randrange(len(top))])
+            while len(picked) < count:
+                picked.append(rest[rng.randrange(len(rest))])
+        rng.shuffle(picked)
+        return picked[:count]
+
+    def stats(self):
+        """归档统计（报告里的 archive_summary 直接用）。"""
+        block = {"backend": SOLVER_BACKEND, "enabled": bool(self.available),
+                 "grid_dims": [int(value) for value in self.config.grid_dims],
+                 "cells": self.cells, "qd_score": 0.0, "coverage": 0.0,
+                 "num_elites": 0, "obj_max": 0.0, "obj_mean": 0.0,
+                 "registered": len(self.registry), "added": int(self.added),
+                 "improvements": int(self.improvements),
+                 "not_added": int(self.duplicates)}
+        if not self.available or self.archive is None:
+            block["reason"] = "ribs_missing"
+            return block
+        try:
+            stats = self.archive.stats
+        except Exception as exc:                      # noqa: BLE001
+            block["reason"] = "stats_failed:%s" % (type(exc).__name__,)
+            return block
+        block.update({"qd_score": float(getattr(stats, "qd_score", 0.0) or 0.0),
+                      "coverage": float(getattr(stats, "coverage", 0.0) or 0.0),
+                      "num_elites": int(getattr(stats, "num_elites", 0) or 0),
+                      "obj_max": float(getattr(stats, "obj_max", 0.0) or 0.0),
+                      "obj_mean": float(getattr(stats, "obj_mean", 0.0) or 0.0),
+                      "norm_qd_score": float(getattr(stats, "norm_qd_score", 0.0) or 0.0)})
+        return block
+
+
+# ---------------------------------------------------------------- 求解结果
+
+@dataclass
+class PyribsRun:
+    """一次 MAP-Elites 求解的原始产出（runner 负责把它变成报告）。"""
+
+    candidates: List[Dict[str, Any]] = field(default_factory=list)
+    finalists: List[Dict[str, Any]] = field(default_factory=list)
+    portfolio: Optional[Dict[str, Any]] = None
+    holdout: Optional[Dict[str, Any]] = None
+    archive: Dict[str, Any] = field(default_factory=dict)
+    search_stats: Dict[str, Any] = field(default_factory=dict)
+    timings: Dict[str, float] = field(default_factory=dict)
+    evaluation: Dict[str, Any] = field(default_factory=dict)
+
+
+
+# ---------------------------------------------------------------- 多守阵共享评估池
+
+#: 共享评估池的 Worker 常驻状态（一个进程一份：resources + 逐守阵敌方缓存）
+_SHARED_WORKER = {}
+
+
+def shared_worker_init(config):
+    """共享评估池 Worker 初始化：优先从共享内存还原上下文，否则读磁盘快照/冷加载。
+
+    与 recommend_sweep / recommend_eval 的 worker 完全同一套上下文分发协议
+    （`share_context_to_memory` → `pickle.loads`），只是**不在初始化时绑定某一条守阵**：
+    守阵缓存改为按 job 里的 defender 键懒建（一个 Worker 会打多条守阵）。
+    """
+    from .. import recommend_eval as eval_mod
+
+    started = time.perf_counter()
+    source = "cold"
+    context = (config or {}).get("context")
+    if context is not None:
+        source = "inprocess"
+    shm_info = (config or {}).get("shm")
+    if isinstance(shm_info, dict) and shm_info.get("name"):
+        try:
+            context = eval_mod.context_from_shared(shm_info)
+            source = "shm"
+        except Exception:                            # noqa: BLE001 - 共享内存失效就回退
+            context = None
+            source = "shm-fallback"
+    if context is None:
+        context = eval_mod.load_context(cache_dir=config.get("cache_dir"),
+                                        program_dir=config.get("program_dir"),
+                                        roster_path=config.get("roster_path"),
+                                        offline=config.get("offline", True))
+        if source == "cold":
+            source = str(context.get("context_source") or "cold")
+    _SHARED_WORKER.clear()
+    _SHARED_WORKER.update({"context": context, "caches": {}, "inputs": {},
+                           "bans": (config or {}).get("bans"),
+                           "stats": {"resource_loads": 1, "defender_builds": 0,
+                                     "candidates_built": 0, "seeds_run": 0,
+                                     "defenders": 0, "pid": os.getpid(),
+                                     "context_source": source,
+                                     "init_seconds": round(
+                                         time.perf_counter() - started, 4)}})
+    return dict(_SHARED_WORKER["stats"])
+
+
+def shared_worker_eval(job):
+    """一个 job = 一套攻阵 × **一条**守阵 × 若干种子 → 逐场轻量结果。
+
+    job 字段：`{"index", "defender", "scene", "mode", "code", "affix", "seeds",
+    "max_rounds"}`；`defender` 是 `arena.opponent_of` 同构的对手 dict。
+    与 `recommend_eval.worker_eval` 的返回结构保持一致（runs / timings / worker），
+    所以上层统计、Wilson 区间与刷分护栏逐字段相同。
+    """
+    from .. import recommend_eval as eval_mod
+
+    if not _SHARED_WORKER:
+        raise RuntimeError("共享评估池 Worker 未初始化：请先调用 shared_worker_init(config)")
+    state = _SHARED_WORKER
+    key = str(job.get("defender_id") or job.get("index"))
+    cache = state["caches"].get(key)
+    if cache is None:
+        cache = eval_mod.DefenderCache(state["context"], job.get("defender") or {},
+                                       job.get("scene") or "排位赛",
+                                       mode=job.get("mode"))
+        state["caches"][key] = cache
+        state["stats"]["defender_builds"] += 1
+        state["stats"]["defenders"] = len(state["caches"])
+    started = time.perf_counter()
+    affix = job.get("affix")
+    effective = cache.affix if affix is None else int(affix)
+    input_key = (job.get("code"), effective, str(key))
+    inp = state["inputs"].get(input_key)
+    error = None
+    if inp is None:
+        try:
+            inp, _warnings = eval_mod.build_input(cache, job.get("code"), effective,
+                                                  mode=job.get("mode"),
+                                                  bans=state.get("bans"))
+        except Exception as exc:                     # noqa: BLE001 - 单套失败不拖垮整批
+            error = "装配失败：%s：%s" % (type(exc).__name__, exc)
+        state["inputs"][input_key] = inp
+        if inp is not None:
+            state["stats"]["candidates_built"] += 1
+    seeds = [int(seed) for seed in (job.get("seeds") or ())]
+    if inp is None:
+        return {"index": job.get("index"), "defender_id": job.get("defender_id"),
+                "error": error,
+                "runs": [{"seed": seed, "winner": None, "rounds": None, "reason": None,
+                          "alive": None, "unsupported": 0, "unsupported_unique": 0,
+                          "unsupported_samples": [], "max_round_hit": False,
+                          "error": error} for seed in seeds],
+                "timings": {"build_seconds": time.perf_counter() - started,
+                            "run_seconds": 0.0},
+                "worker": dict(state["stats"])}
+    build_seconds = time.perf_counter() - started
+    limit = job.get("max_rounds")
+    run_started = time.perf_counter()
+    try:
+        runs = eval_mod.run_seeds(inp, seeds, state["context"]["plugins"],
+                                  max_rounds=limit)
+    except Exception as exc:                         # noqa: BLE001 - 单套失败不拖垮整批
+        runs = [{"seed": seed, "winner": None, "rounds": None, "reason": None,
+                 "alive": None, "unsupported": 0, "unsupported_unique": 0,
+                 "unsupported_samples": [], "max_round_hit": False,
+                 "error": "跑批失败：%s：%s" % (type(exc).__name__, exc)}
+                for seed in seeds]
+    state["stats"]["seeds_run"] += len(runs)
+    return {"index": job.get("index"), "defender_id": job.get("defender_id"),
+            "runs": runs,
+            "timings": {"build_seconds": build_seconds,
+                        "run_seconds": time.perf_counter() - run_started},
+            "worker": dict(state["stats"])}
+
+
+class SharedSimulationPool(object):
+    """**一个进程池打多条守阵**：SimulatorScorer 的 pool_factory 扩展点实现。
+
+    为什么需要：`SimulatorScorer` 默认给每条守阵各建一个 EvalPool（M2 单守阵场景刚好 1 个），
+    但 M3 的环境池有 60~184 条守阵——那就是 60~184 个进程池、上千个 Worker 进程，
+    内存直接爆掉。这里把「进程池」与「守阵」解耦：池只建一次，Worker 按需为每条守阵
+    懒建 `DefenderCache`，与 `recommend_sweep` 的 sweep_worker 同一套做法。
+    """
+
+    def __init__(self, context, workers=1, bans=None, cache_dir=None, program_dir=None,
+                 roster_path=None, offline=True):
+        self.context = context
+        self.workers = max(1, int(workers or 1))
+        self.bans = bans.to_dict() if hasattr(bans, "to_dict") else bans
+        self.config = {"cache_dir": cache_dir, "program_dir": program_dir,
+                       "roster_path": roster_path, "offline": offline,
+                       "bans": self.bans}
+        self._executor = None
+        self._shm = None
+        self._refs = 0
+        self.shared_seconds = 0.0
+        self.replies = 0
+
+    # ---- 生命周期 ----
+
+    def share(self):
+        """把父进程上下文写进共享内存（幂等；失败则 Worker 各自读磁盘快照）。"""
+        if self.workers <= 1 or self._shm is not None:
+            return False
+        from .. import recommend_eval as eval_mod
+
+        block, info = eval_mod.share_context_to_memory(self.context)
+        if block is None or not info:
+            return False
+        self._shm = block
+        self.config["shm"] = dict(info)
+        return True
+
+    def prepare(self):
+        """提前建池（幂等）：Worker 在第一批任务到来前就开始还原上下文。"""
+        if self.workers <= 1 or self._executor is not None:
+            return False
+        from concurrent.futures import ProcessPoolExecutor
+
+        import multiprocessing
+
+        started = time.perf_counter()
+        context = multiprocessing.get_context("spawn")
+        self._executor = ProcessPoolExecutor(max_workers=self.workers,
+                                             mp_context=context,
+                                             initializer=shared_worker_init,
+                                             initargs=(self.config,))
+        self.shared_seconds += time.perf_counter() - started
+        return True
+
+    def submit(self, jobs):
+        """跑一批带守阵标识的 job → 回复列表（顺序与入参一致）。"""
+        jobs = list(jobs or ())
+        if not jobs:
+            return []
+        self.replies += len(jobs)
+        if self.workers <= 1:
+            return [shared_worker_eval(job) for job in jobs]
+        self.prepare()
+        return list(self._executor.map(shared_worker_eval, jobs, chunksize=1))
+
+    def summary(self):
+        """诊断摘要（报告 evaluation 里的 pool 段）。"""
+        return {"workers": self.workers, "pool_builds": 1 if self._executor else 0,
+                "shared_pool": True, "shm_enabled": bool(self._shm),
+                "replies": int(self.replies)}
+
+    def acquire(self):
+        """引用计数 +1（每个守阵句柄持有一份）。"""
+        self._refs += 1
+        return self
+
+    def release(self):
+        """引用计数 −1（**不销毁进程池**：Worker 的 10 s 资源加载必须能跨批次复用）。
+
+        为什么不在归零时关池：`SimulatorScorer` 每次打分都要给每条守阵拿一个句柄，
+        批量重评（基准脚本、holdout 复跑、上层反复调 solve_pool）会来回建好几个 scorer。
+        如果每次归零就关池，每个 Worker 都要重付 10 s 资源加载，实测 30 条守阵的重评从
+        「一次 2 分钟」退化成「十几分钟」。进程池的生命周期因此归**工厂**管（调用方显式
+        `factory.close()`），句柄只负责计数。
+        """
+        self._refs = max(0, self._refs - 1)
+        return self._refs <= 0
+
+    def close(self):
+        """关闭进程池与共享内存（重复调用安全）。"""
+        if self._executor is not None:
+            try:
+                self._executor.shutdown(wait=True)
+            except Exception:                        # noqa: BLE001 - 收尾不能抛
+                _LOG.warning("关闭共享评估池失败", exc_info=True)
+            self._executor = None
+        if self._shm is not None:
+            from .. import recommend_eval as eval_mod
+
+            try:
+                eval_mod.release_shared_memory(self._shm)
+            except Exception:                        # noqa: BLE001
+                _LOG.warning("释放共享内存失败", exc_info=True)
+            self._shm = None
+
+
+class SharedPoolHandle(object):
+    """`SimulatorScorer` 眼里「某一条守阵的池」，实际共用同一个 SharedSimulationPool。
+
+    实现 `EvalPool` 的四个方法（`use_context` / `share_context` / `prepare` / `evaluate`）。
+    """
+
+    def __init__(self, shared, defender, scene_name, mode):
+        self.shared = shared
+        self.defender = defender
+        self.defender_id = str(getattr(defender, "defender_id", "") or "")
+        self.scene_name = scene_name or "排位赛"
+        self.mode = mode
+        self._cache = None
+        shared.acquire()
+
+    def use_context(self, context, cache, mode=None, bans=None):
+        """workers=1 就地路径：登记缓存（不建池），评估时就地跑。"""
+        self._cache = cache
+        if mode is not None:
+            self.mode = mode
+        self.shared.context = context or self.shared.context
+        return self
+
+    def share_context(self, context):
+        self.shared.share()
+        return self
+
+    def prepare(self):
+        self.shared.prepare()
+        return self
+
+    def evaluate(self, jobs, target=None, stage=None):
+        """把这一条守阵的一批 job 打上守阵标识，交给共享池执行。"""
+        jobs = list(jobs or ())
+        if not jobs:
+            return {}
+        if self.shared.workers <= 1:
+            self._prime_inprocess()
+        tagged = []
+        for job in jobs:
+            item = dict(job)
+            item["defender"] = self.defender.opponent if self.defender is not None else {}
+            item["defender_id"] = self.defender_id
+            item["scene"] = self.scene_name
+            item["mode"] = self.mode
+            item["bans"] = self.shared.bans
+            tagged.append(item)
+        replies = self.shared.submit(tagged)
+        out = {}
+        for reply in replies:
+            out[reply.get("index")] = reply
+        return out
+
+    def _prime_inprocess(self):
+        """单进程路径：把共享池的就地 Worker 切到本守阵（与 EvalPool.use_context 同效）。
+
+        首次调用时先按父进程这份上下文初始化（只为拿到 `_SHARED_WORKER` 里的缓存表），
+        再把当前守阵的 DefenderCache 登记进去——**不重复加载资源**。
+        """
+        if not _SHARED_WORKER:
+            shared_worker_init({"context": self.shared.context, "bans": self.shared.bans})
+            _SHARED_WORKER["context"] = self.shared.context
+        if self._cache is None:
+            return
+        key = self.defender_id
+        _SHARED_WORKER["caches"][key] = self._cache
+        _SHARED_WORKER["stats"]["defenders"] = len(_SHARED_WORKER["caches"])
+
+    def worker_summary(self):
+        return self.shared.summary()
+
+    def close(self):
+        self.shared.release()
+
+
+def shared_worker_context(shared):
+    """共享池的上下文（就地路径下 prime_worker 要它）。"""
+    return shared.context
+
+
+class SharedPoolFactory(object):
+    """工厂：`SimulatorScorer(pool_factory=...)` 每守阵调一次，返回共用同一个池的句柄。"""
+
+    def __init__(self, context, workers=1, bans=None, cache_dir=None, program_dir=None,
+                 roster_path=None, offline=True):
+        self.shared = SharedSimulationPool(
+            context, workers=workers, bans=bans, cache_dir=cache_dir,
+            program_dir=program_dir, roster_path=roster_path, offline=offline)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
+
+    def __call__(self, config, workers):
+        defender = (config or {}).get("defender_spec")
+        scene = (config or {}).get("scene_name") or "排位赛"
+        mode = (config or {}).get("mode")
+        return SharedPoolHandle(self.shared, defender, scene, mode)
+
+    def close(self):
+        """关闭进程池并释放共享内存（**由调用方持有工厂时负责调用**）。"""
+        self.shared.close()
+
+    def summary(self):
+        return self.shared.summary()
+
+
+# ---------------------------------------------------------------- 主流程
+
+def solve(objective, model, config, defenders, anchor, warm_genomes=(),
+          search_context=None, scorer=None, progress=None, log=None,
+          metrics=None, code_fn=None, heldout=None):
+    """跑完整条 MAP-Elites 流程 → PyribsRun（不做报告，不做 holdout 之外的 IO）。
+
+    参数：
+
+    - objective：MetaPoolObjective（在锚点池上打分）；
+    - model：ConstraintModel（采样 + 修复 + 合法化）；
+    - defenders：**全量**目标守阵池（精评与互补组合都在它上面做）；
+    - anchor：锚点守阵池（粗评层）；
+    - warm_genomes / search_context：热启动与领域算子上下文（可缺）。
+    """
+    if not HAS_RIBS:
+        raise RuntimeError("缺少 ribs（pyribs）：请用 .venv-solver 环境运行求解器"
+                           "（uv pip install ribs）")
+    config = config.validate() if isinstance(config, PyribsSolverConfig) else config
+    log = log or (lambda *_a, **_k: None)
+    progress = progress or (lambda *_a, **_k: None)
+    started = time.perf_counter()
+    run = PyribsRun()
+    roster = getattr(model, "roster", None)
+    src = getattr(model, "src", None)
+    roster_meta = metrics if metrics is not None else roster_metrics(src, roster)
+    coarse_seeds, fine_seeds = config.stage_seeds()
+    _search, holdout_seed_list = config.search_seeds()
+    coarse_budget = EvalBudget(seeds=tuple(coarse_seeds), max_rounds=config.max_rounds,
+                               stage="search")
+    fine_budget = EvalBudget(seeds=tuple(fine_seeds), max_rounds=config.max_rounds,
+                             stage="fine")
+    target = scorer if scorer is not None else objective.scorer
+    archive = QualityArchive(config)
+    rng = random.Random(int(config.rng_seed))
+    operators = _Operators(model, search_context=search_context, seed=config.rng_seed,
+                           log=log, roster=roster, src=src)
+
+    def describe(genome, result=None):
+        return compute_behavior_descriptor(genome, src, roster, score_result=result,
+                                           roster_meta=roster_meta)
+
+    def evaluate(genomes):
+        """批量打分 + 归档：一次调用 = 一批候选进一次 EvalPool。"""
+        genomes = [genome.canonical() for genome in genomes or ()]
+        if not genomes:
+            return []
+        results = list(target.score_batch(genomes, anchor, coarse_budget))
+        pairs = []
+        for genome, result in zip(genomes, results):
+            metric = pool_metrics(result, anchor)
+            descriptor = describe(genome, result)
+            archive.register(genome, metric["weighted_rank_score"], descriptor)
+            pairs.append((genome, result, metric, descriptor))
+        return pairs
+
+    # ---- 1. 初始注入：热启动 + 冷启动 ----
+    phase = time.perf_counter()
+    progress("加载资源：锚点守阵 %d 条（全量池 %d 条）…" % (len(anchor), len(defenders)))
+    initial, inject_stats = _initial_genomes(config, model, warm_genomes, operators, rng,
+                                             log=log)
+    progress("生成候选：热启动 %d 套 + 冷启动 %d 套…"
+             % (inject_stats.get("warm") or 0, inject_stats.get("cold") or 0))
+    history = []
+    seen = set()
+    for pair in evaluate(initial):
+        genome, result, metric, descriptor = pair
+        signature = genome.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        history.append({"genome": genome, "score": result, "metrics": metric,
+                        "descriptor": descriptor, "source": "initial",
+                        "signature": signature})
+    run.timings["init"] = time.perf_counter() - phase
+    progress("粗筛：初始 %d 套在锚点池上打分（最优加权通吃 %.1f%%）…"
+             % (len(history), 100.0 * _best_weighted(history)))
+
+    # ---- 2. 迭代进化 ----
+    phase = time.perf_counter()
+    generation_stats = []
+    for iteration in range(int(config.iterations)):
+        parents = archive.sample(config.batch_size, rng)
+        parent_genomes = [item["genome"] for item in parents]
+        if not parent_genomes:
+            parent_genomes = [entry["genome"] for entry in history[:config.batch_size]]
+        children = operators.produce(parent_genomes, config.batch_size)
+        fresh = []
+        for genome in children:
+            genome = genome.canonical()
+            signature = genome.signature()
+            if signature in seen:
+                continue
+            seen.add(signature)
+            fresh.append(genome)
+        pairs = evaluate(fresh)
+        for genome, result, metric, descriptor in pairs:
+            history.append({"genome": genome, "score": result, "metrics": metric,
+                            "descriptor": descriptor, "source": "evolve",
+                            "signature": genome.signature()})
+        entry = {"iteration": iteration + 1, "children": len(fresh),
+                 "produced": len(children),
+                 "archive": archive.stats(),
+                 "best_weighted": round(_best_weighted(history), 9)}
+        generation_stats.append(entry)
+        progress("搜索：第 %d/%d 代，新增 %d 套（网格覆盖 %.1f%%，QD %.3f）…"
+                 % (iteration + 1, int(config.iterations), len(fresh),
+                    100.0 * float(entry["archive"].get("coverage") or 0.0),
+                    float(entry["archive"].get("qd_score") or 0.0)))
+    run.timings["evolve"] = time.perf_counter() - phase
+
+    # ---- 3. 精评：跨网格挑多样精英 + 全量池打分 ----
+    phase = time.perf_counter()
+    elites = archive.elites() or [{"genome": entry["genome"],
+                                  "objective": entry["metrics"]["weighted_rank_score"],
+                                  "descriptor": entry["descriptor"], "cell": -1}
+                                  for entry in history]
+    # **互补阵容包需要「先有足够多的不同流派，再挑组合」**：只精评 fine_top_k 套（且它们
+    # 已经按单一目标挤在头部）会让 portfolio 无从挑——实测 3 套互补包的 Oracle 覆盖只比
+    # 单套高 3.3 pp，远达不到设计规格 §6 M3 要求的 ≥15 pp。这里把精评池放大到
+    # `FINE_POOL_FACTOR × fine_top_k`（上限 `FINE_POOL_MAX`），**先把「按行为格分散」的
+    # 精英全部精评**，再让 portfolio 在「覆盖视角」上挑 3 套，而不是在「排名视角」上挑。
+    fine_pool = max(int(config.fine_top_k),
+                    min(FINE_POOL_MAX, int(round(config.fine_top_k * FINE_POOL_FACTOR))))
+    chosen = _diverse_elites(elites, fine_pool)
+    progress("精评：从 %d 个网格精英里挑 %d 套，在全量 %d 条守阵上跑 %d 颗种子…"
+             % (len(elites), len(chosen), len(defenders), len(fine_seeds)))
+    genomes = [item["genome"] for item in chosen]
+    results = list(target.score_batch(genomes, defenders, fine_budget)) if genomes else []
+    finalists = []
+    for entry, genome, result in zip(chosen, genomes, results):
+        metric = pool_metrics(result, defenders)
+        finalists.append({"genome": genome, "score": result, "metrics": metric,
+                          "descriptor": entry.get("descriptor"),
+                          "cell": entry.get("cell"), "source": "fine",
+                          # 阵型代码要挂进行本身：`select_portfolio` 与报告都从行里读它
+                          # （基因组还在 `genome` 里，但组合器/报告不需要也不该去看它）
+                          "formation_code": result.code,
+                          "signature": genome.signature()})
+    finalists.sort(key=lambda item: (-item["metrics"]["weighted_rank_score"],
+                                     -item["metrics"]["quality"],
+                                     str(item["signature"])))
+    for position, item in enumerate(finalists, 1):
+        item["rank"] = position
+    run.timings["fine"] = time.perf_counter() - phase
+
+    # ---- 4. 定序 + 互补阵容包 ----
+    phase = time.perf_counter()
+    progress("定序：%d 套精评候选按加权通吃率排序，提取 %d 套互补阵容包…"
+             % (len(finalists), int(config.portfolio_size)))
+    portfolio = select_portfolio(finalists, defenders, k=int(config.portfolio_size),
+                                 threshold=0.70) if finalists else None
+    run.timings["portfolio"] = time.perf_counter() - phase
+
+    # ---- 5. holdout 独立验证（严格不交的种子）----
+    if holdout_seed_list and finalists:
+        phase = time.perf_counter()
+        progress("独立验证：在 holdout 种子 %d–%d（共 %d 颗）上重跑 Top %d…"
+                 % (min(holdout_seed_list), max(holdout_seed_list),
+                    len(holdout_seed_list), min(len(finalists), 10)))
+        if heldout is not None:
+            run.holdout = heldout(finalists, holdout_seed_list)
+        else:
+            run.holdout = _holdout(finalists, holdout_seed_list, target, defenders, config)
+        run.timings["holdout"] = time.perf_counter() - phase
+
+    run.candidates = finalists
+    run.finalists = finalists
+    run.portfolio = portfolio
+    run.archive = archive.stats()
+    run.timings["total"] = time.perf_counter() - started
+    run.search_stats = {
+        "generations": generation_stats,
+        "iterations": int(config.iterations),
+        "batch_size": int(config.batch_size),
+        "initial": len(history) - sum(item["children"] for item in generation_stats),
+        "evaluated": len(history),
+        "coarse_seeds": list(coarse_seeds),
+        "fine_seeds": list(fine_seeds),
+        "holdout_seeds": list(holdout_seed_list),
+        "anchor": len(anchor),
+        "defenders": len(defenders),
+        "inject": inject_stats,
+        "operators": operators.stats,
+        "zero_template": bool(config.zero_template),
+        "max_sim_calls": config.max_sim_calls,
+    }
+    evaluation = {}
+    if hasattr(target, "stats_snapshot"):
+        try:
+            evaluation = dict(target.stats_snapshot() or {})
+        except Exception:                            # noqa: BLE001 - 诊断不能拖垮求解
+            evaluation = {}
+    evaluation["scorer"] = getattr(target, "source", "simulator")
+    evaluation["operators"] = dict(operators.stats)
+    run.evaluation = evaluation
+    return run
+
+
+# ---------------------------------------------------------------- 初始注入 / 进化
+
+class _Operators(object):
+    """领域算子封装：交叉 / 变异 / 从零探索 + LineupRepair 合法化。
+
+    直接复用 M2 的 operators.py（pymoo 适配层），但这里**不依赖 pymoo 的 Individual**：
+    只调它的 `_mutate` / `_skeleton` / `_explore` 等纯 Python 方法，传入裸 LineupGenome。
+    """
+
+    def __init__(self, model, search_context=None, seed=42, log=None, roster=None, src=None):
+        from .operators import LineupCrossover, LineupMutation, LineupRepair
+
+        self.model = model
+        self.roster = roster
+        self.src = src
+        self.mutation = LineupMutation(model, search_context=search_context,
+                                       seed=seed, log=log)
+        self.crossover = LineupCrossover(model, search_context=search_context,
+                                         seed=seed, log=log)
+        self.repair = LineupRepair(model, seed=seed, log=log, roster=roster, src=src)
+        self.stats = {"mutations": 0, "crossovers": 0, "explores": 0,
+                      "cold": 0, "repair_failed": 0, "repaired": 0}
+
+    def produce(self, parents, count):
+        """从精英产生 count 套新候选：交叉 + 变异 + 从零探索，并逐套合法化。"""
+        rng = random.Random(hash(tuple(str(item.signature()) for item in parents)) & 0xFFFF)
+        out = []
+        parents = [genome for genome in parents if isinstance(genome, LineupGenome)]
+        for _ in range(max(0, int(count))):
+            genome = None
+            roll = rng.random()
+            if parents and roll < 0.45:
+                first = parents[rng.randrange(len(parents))]
+                second = parents[rng.randrange(len(parents))]
+                genome = self.crossover._skeleton(first, second, rng)
+                self.stats["crossovers"] += 1
+            elif parents and roll < 0.85:
+                genome = self.mutation._mutate(parents[rng.randrange(len(parents))], rng)
+                self.stats["mutations"] += 1
+            elif parents:
+                genome = self.mutation._explore(parents[rng.randrange(len(parents))], rng)
+                self.stats["explores"] += 1
+            if genome is None:
+                genome = self._cold(rng)
+            if genome is None:
+                continue
+            out.append(self._legal(genome, rng))
+        return [genome for genome in out if genome is not None]
+
+    def _cold(self, rng):
+        """从零采样一套（CP-SAT sample_diverse）。"""
+        try:
+            batch = self.model.sample_diverse(1, seed=rng.randrange(1 << 20))
+        except Exception as exc:                     # noqa: BLE001 - 采样失败不算错
+            _LOG.warning("MAP-Elites 从零采样失败：%s", exc)
+            return None
+        if not batch:
+            return None
+        self.stats["cold"] += 1
+        return batch[0]
+
+    def _legal(self, genome, rng):
+        """合法化：本体口径已合法则零改动，否则送最小编辑距离修复。"""
+        from .operators import is_legal_genome
+
+        genome = genome.canonical()
+        if is_legal_genome(self.model, genome, roster=self.roster, src=self.src):
+            return genome
+        try:
+            fixed = self.repair._do(None, _array_of([genome]))
+        except Exception as exc:                     # noqa: BLE001 - 修复失败保留原解
+            _LOG.warning("MAP-Elites 修复失败：%s", exc)
+            self.stats["repair_failed"] += 1
+            return genome
+        value = fixed[0, 0] if len(fixed) else genome
+        if value is not None and value.signature() != genome.signature():
+            self.stats["repaired"] += 1
+        return value
+
+
+def _array_of(genomes):
+    """基因组列表 → pymoo 风格的 (n, 1) 对象数组（只给 operators 的 `_do` 用）。"""
+    array = np.empty((len(genomes), 1), dtype=object)
+    for index, genome in enumerate(genomes):
+        array[index, 0] = genome
+    return array
+
+
+def _initial_genomes(config, model, warm_genomes, operators, rng, log=None):
+    """初始注入：热启动（模板/守阵迁移，`warm_ratio`）+ 冷启动（CP-SAT 从零采样）。
+
+    zero_template=True 时热启动名额恒 0（零模板验收用）。返回 (基因组列表, 记账)。
+    """
+    warm = [genome.canonical() for genome in (warm_genomes or ())]
+    want = max(int(config.batch_size), int(config.anchor_size))
+    stats = {"warm": 0, "cold": 0, "requested": want,
+             "warm_available": len(warm)}
+    if config.zero_template or not warm:
+        warm_n = 0
+    else:
+        warm_n = min(len(warm), int(round(want * float(config.warm_ratio))))
+    out = []
+    seen = set()
+    for genome in warm[:warm_n]:
+        genome = operators._legal(genome, rng)
+        if genome is None:
+            continue
+        signature = genome.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        out.append(genome)
+    stats["warm"] = len(out)
+    cold_want = max(0, want - len(out))
+    if cold_want:
+        try:
+            batch = model.sample_diverse(cold_want + 2, seed=int(config.rng_seed))
+        except Exception as exc:                     # noqa: BLE001 - 冷启动失败不拖垮求解
+            if log is not None:
+                log("MAP-Elites 冷启动采样失败：%s" % (exc,))
+            batch = []
+        for genome in batch:
+            genome = genome.canonical()
+            signature = genome.signature()
+            if signature in seen:
+                continue
+            seen.add(signature)
+            out.append(genome)
+            if len(out) >= want:
+                break
+    stats["cold"] = len(out) - stats["warm"]
+    return out, stats
+
+
+def _best_weighted(history):
+    """历史候选里最好的加权通吃分（进度打印用）。"""
+    best = 0.0
+    for entry in history or ():
+        value = (entry.get("metrics") or {}).get("weighted_rank_score")
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > best:
+            best = float(value)
+    return best
+
+
+def _diverse_elites(elites, limit):
+    """跨网格细胞挑「高分且分布多样」的精英：每个被覆盖的骨干体系都有代表。
+
+    两段式（顺序很重要）：
+
+    1. **先按行为格分桶**，每桶取目标值最高的一套——这一步保证「快攻阵 / 续航阵 / 坦克阵」
+       各自都有代表，而不是被高分段的一小撮挤掉；
+    2. 桶数还不够 `limit` 时，再用**主精灵 Jaccard 距离**（≥ `FINE_MIN_DISTANCE`）贪心补，
+       保证补充进来的也不是雷同阵容。
+
+    为什么不能只做第 2 步：Jaccard 只看「谁上场」，两套主精灵不同但节奏完全一样的阵会
+    互相判为「不同」，真正该覆盖的节奏区间反而没人代表。
+    """
+    items = list(elites or ())
+    limit = max(0, int(limit or 0))
+    if limit <= 0 or not items:
+        return []
+    ordered = sorted(items, key=lambda item: (-float(item.get("objective", 0.0)),
+                                              str(item["genome"].signature())))
+    # ---- 第 1 段：每个被占据的行为格留一套（格号由 ribs 给出；无归档时按描述符分桶）----
+    by_cell = {}
+    for item in ordered:
+        cell = item.get("cell")
+        if cell is None or int(cell) < 0:
+            descriptor = item.get("descriptor") or (0.0, 0.0)
+            cell = "%d_%d" % (int(round(float(descriptor[0]) * 6)),
+                              int(round(float(descriptor[1]) * 5)))
+        key = str(cell)
+        if key not in by_cell:
+            by_cell[key] = item
+    picked = list(by_cell.values())[:limit]
+    chosen_signatures = set(item["genome"].signature() for item in picked)
+    remaining = [item for item in ordered
+                 if item["genome"].signature() not in chosen_signatures]
+    # ---- 第 2 段：Jaccard 距离够远的补满 ----
+    while remaining and len(picked) < limit:
+        best = None
+        for index, item in enumerate(remaining):
+            distance = min((_mains_distance(item["genome"], chosen["genome"])
+                            for chosen in picked), default=1.0)
+            if distance < FINE_MIN_DISTANCE and len(remaining) > 1:
+                continue
+            key = (-distance, -float(item.get("objective", 0.0)), index)
+            if best is None or key > best[0]:
+                best = (key, index)
+        if best is None:
+            best = (None, 0)
+        picked.append(remaining.pop(best[1]))
+    return picked
+
+
+def _mains_distance(left, right):
+    """两套阵容的主精灵集合 Jaccard 距离（1 = 完全不重叠，0 = 同一批本体）。"""
+    first = set(int(value) for value in left.slots if value is not None)
+    second = set(int(value) for value in right.slots if value is not None)
+    union = first | second
+    if not union:
+        return 0.0
+    return 1.0 - float(len(first & second)) / float(len(union))
+
+
+def _holdout(finalists, seeds, target, defenders, config):
+    """在**严格不交**的 holdout 种子上独立验证 Top-N（只跑、不参与任何排序决策前馈）。
+
+    返回块结构与 engine_pymoo 的 `holdout` 字段同构（seeds / top / stats / rows）并额外给
+    `mean_top3_win_rate` / `top1_win_rate` / **加权通吃率**（M3 验收直接读这几个数）。
+    """
+    seeds = [int(seed) for seed in (seeds or ())]
+    if not finalists or not seeds:
+        return {"enabled": False, "seeds": seeds, "top": 0, "stats": {}, "rows": []}
+    selected = list(finalists)[:10]
+    budget = EvalBudget(seeds=tuple(seeds), max_rounds=config.max_rounds, stage="holdout")
+    results = target.score_batch([item["genome"] for item in selected], defenders, budget)
+    rows = []
+    stats = {}
+    for item, result in zip(selected, results):
+        metric = pool_metrics(result, defenders)
+        row = {"rank": item.get("rank"), "signature": result.signature,
+               "formation_code": result.code,
+               "wins": int(result.stats.get("wins") or 0),
+               "total": int(result.stats.get("total") or 0),
+               "win_rate": float(result.win_rate or 0.0),
+               "wilson_lower": float(result.wilson_lower or 0.0),
+               "wilson_upper": float(result.wilson_upper or 0.0),
+               "rank_score": float(result.rank_score or 0.0),
+               "weighted_rank_score": metric["weighted_rank_score"],
+               "weighted_win_rate": metric["weighted_win_rate"],
+               "coverage_70": metric["coverage_70"],
+               "coverage_70_count": metric["coverage_70_count"],
+               "tail_cvar": metric["tail_cvar"],
+               "avg_rounds": result.avg_rounds, "errors": int(result.errors or 0),
+               "source": "holdout"}
+        rows.append(row)
+        stats[row["signature"]] = dict(row)
+    rates = [row["win_rate"] for row in rows[:3]]
+    block = {"enabled": True, "seeds": seeds, "seed_start": min(seeds),
+             "seed_end": max(seeds), "top": len(rows), "evaluated": len(rows),
+             "stats": stats, "rows": rows,
+             "top1_win_rate": (rows[0]["win_rate"] if rows else None),
+             "mean_top3_win_rate": (sum(rates) / float(len(rates)) if rates else None),
+             "weighted_rank_score": (rows[0]["weighted_rank_score"] if rows else None),
+             "weighted_win_rate": (rows[0]["weighted_win_rate"] if rows else None),
+             "coverage_70": (rows[0]["coverage_70"] if rows else None),
+             "coverage_70_count": (rows[0]["coverage_70_count"] if rows else None),
+             "source": "holdout"}
+    if rows:
+        block["portfolio"] = select_portfolio(rows, defenders,
+                                              k=int(config.portfolio_size),
+                                              threshold=0.70)
+    return block
+
+
+__all__ = ["PyribsSolverConfig", "PYRIBS_PRESETS", "PRESET_NAMES", "PyribsRun",
+           "QualityArchive", "GenomeRegistry", "RosterMetrics", "roster_metrics",
+           "compute_behavior_descriptor", "solve", "HAS_RIBS", "SOLVER_BACKEND",
+           "HERO_SEGMENTS", "FINE_MIN_DISTANCE"]

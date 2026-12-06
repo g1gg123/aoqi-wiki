@@ -1,0 +1,1411 @@
+# -*- coding: utf-8 -*-
+"""统一求解入口 `solve_single(...)`：守阵 → 约束模型 → 打分器 → pymoo → 结构化报告。
+
+设计规格：`docs/superpowers/specs/2026-12-06-pvp-open-source-solver-design.md` §3 / §6 M2。
+
+本模块是 `recommend.py` 与 `tools/solve_pvp.py` 共同的**唯一**入口：
+
+- `recommend.recommend(..., solver="pymoo")` 直接调 `solve_single(...)` 并把结果回报；
+- `tools/solve_pvp.py` 走同一条路径（两边不可能产生不同结果）。
+
+**报告契约**（与 `recommend.recommend()` 的字段口径兼容）：
+
+- `defender` / `recommendations` / `pareto_front` / `evaluation` / `holdout` /
+  `constraints_summary`；
+- **两条红线原样透传**：`redlines`（`arena_config.REDLINES`）与 `disclaimers`
+  （`recommend.DISCLAIMERS`），外加 `wilson_reference_only=True`。**绝不另造第三套文案**；
+- `evaluation` 里必须给出 `shm_enabled` / `sim_calls` / `cache_hits` / `solver_backend`，
+  这是 A/B 同预算审计依据。
+
+**纯内存**：本模块只在内存里构建报告；唯一会写盘的是显式传入的 `json_out`（CLI 才用）。
+
+**进度回调**：消息复用旧版阶段词（`加载资源` / `生成候选` / `粗筛` / `搜索` / `精评` /
+`定序` / `独立验证`），M4 接 Web UI 进度条时不需要改前端词表。
+
+**Python 3.8 语法红线**：不写运行时 `list[int]`、不用 `match` / `str.removeprefix`。
+"""
+from __future__ import annotations
+
+import datetime
+import logging
+import os
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from . import HAS_ORTOOLS, HAS_PYMOO, HAS_RIBS, install_hint
+from .constraints import ConstraintModel, SolverConstraints, enemy_features_to_tags
+from .engine_pymoo import (PRESET_NAMES, SOLVER_PRESETS, PymooSolverConfig, solve)
+from .genome import LineupGenome, RosterMap, genome_from_decoded
+from .objectives import (DefenderSpec, SingleDefenderObjective, pool_metrics,
+                       select_anchor_pool, select_portfolio)
+from .scorer import EvalBudget, SimulatorScorer
+
+_LOG = logging.getLogger(__name__)
+
+#: 求解器后端名（报告里 `evaluation.solver_backend` 的取值）
+SOLVER_BACKEND = "pymoo"
+
+#: `solver` 参数认的别名（`recommend()` 与 CLI 共用）
+SOLVER_ALIASES = ("pymoo", "pymoo_nsga2", "pymoo_ga")
+
+#: holdout 至少验证的套数（与 `recommend.HOLDOUT_TOP_N` 同口径）
+HOLDOUT_TOP_N = 10
+
+
+# ---------------------------------------------------------------- 守阵加载
+
+def load_defender(opponent=None, scene_name=None, mode=None, capture_dir=None,
+                  capture_file=None, capture_index=None, task=None, uid=None, name=None,
+                  label=None, weight=1.0):
+    """守阵来源 → `(DefenderSpec, meta)`：给 `opponent` 直接用，否则从 `capture/` 选。
+
+    与 `recommend.recommend()` 的选阵逻辑**共用** `recommend.select_opponent`（懒导入，
+    避免 `recommend` → `solver.runner` → `recommend` 的循环导入）。
+    """
+    meta = {}
+    if opponent is None:
+        if not capture_dir:
+            raise ValueError("需要守阵：opponent 或 capture_dir 至少给一个")
+        from .. import recommend as recommend_mod
+
+        selected = recommend_mod.select_opponent(
+            capture_dir, capture_file=capture_file, index=capture_index,
+            task=task, uid=uid, name=name, mode=mode)
+        opponent, meta = selected["opponent"], selected["meta"]
+        scene_name = scene_name or selected["scene"]
+    else:
+        from .. import recommend_eval as eval_mod
+
+        opponent = eval_mod.normalize_opponent(opponent)
+        meta = {"kind": "manual"}
+    spec = DefenderSpec.from_opponent(opponent, scene_name=scene_name or "排位赛",
+                                      mode=mode, label=label, weight=weight,
+                                      rank=(meta or {}).get("rank"),
+                                      power=(meta or {}).get("power"))
+    return spec, meta
+
+
+# ---------------------------------------------------------------- 热启动
+
+def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=None,
+                       mode=None, bans=None, affix=None, template_codes=(),
+                       template_file=None, max_candidates=60, mapping=None,
+                       progress=None, log=None):
+    """从「本人模板 / 历史战报胜阵 / 守阵迁移」生成热启动基因组。
+
+    复用 `recommend_candidates.generate_candidates`（与旧版候选池**同一套来源与校验**），
+    再逐套转 `LineupGenome`：皮肤归本体、契约/召唤/携带分流。转换失败的单套跳过，不崩。
+    """
+    from .. import recommend_candidates as cand_mod
+
+    progress = progress or (lambda *_a, **_k: None)
+    log = log or (lambda *_a, **_k: None)
+    codes, _warnings = cand_mod.load_template_codes(template_file, template_codes, [])
+    candidates, stats = cand_mod.generate_candidates(
+        src, roster, capture_dir=capture_dir, opponent=opponent, template_codes=codes,
+        max_candidates=max(1, int(max_candidates)), allow_substitute=True, log=log,
+        scene_name=scene_name, mode=mode, bans=bans, affix=affix)
+    mapping = mapping or RosterMap(roster, src)
+    genomes = []
+    seen = set()
+    failed = 0
+    for candidate in candidates or ():
+        decoded = candidate.get("decoded")
+        if not isinstance(decoded, dict):
+            failed += 1
+            continue
+        try:
+            genome = genome_from_decoded(decoded, roster, src, mapping=mapping).canonical()
+        except Exception as exc:                       # noqa: BLE001 - 单套失败不拖垮热启动
+            failed += 1
+            log("求解器：热启动候选转基因组失败（%s）" % (exc,))
+            continue
+        signature = genome.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        genomes.append(genome)
+    return genomes, {"generated": len(candidates or ()), "converted": len(genomes),
+                     "failed": failed,
+                     "source_a": (stats or {}).get("source_a"),
+                     "source_b": (stats or {}).get("source_b")}
+
+# ---------------------------------------------------------------- 主入口
+
+def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
+                 capture_file=None, capture_index=None, task=None, uid=None, name=None,
+                 solver="pymoo", preset="standard", workers=1, mode=None, bans=None,
+                 banned_species=(), banned_heroes=(), banned_psychics=(),
+                 must_include_species=(), speed_margin_min=None, affix=None,
+                 template_codes=(), template_file=None, allow_substitute=True,
+                 zero_template=False, pop_size=None, n_gen=None, coarse_seeds=None,
+                 fine_top_k=None, fine_seeds=None, refine_top_k=None, refine_seeds=None,
+                 seed_base=None, holdout_seeds=0, holdout_seed_start=1000, top=10,
+                 max_rounds=None, max_sim_calls=None, warm_ratio=None, rng_seed=None,
+                 warm_screen=None, warm_screen_seeds=None, warm_screen_ratio=None,
+                 history_size=None, progress=None, log=None, cache_dir=None,
+                 program_dir=None, roster_path=None, offline=None,
+                 use_context_cache=True, context_cache_override=None,
+                 max_candidates=None, defenders=None):
+    """单守阵求解（也可传多条守阵，为 M3 铺路）：返回结构化报告 dict。
+
+    参数口径与 `recommend.recommend()` 保持一致（`context` / `opponent` / `capture_dir` /
+    `scene_name` / `mode` / `bans` / `holdout_*` / `affix` / `workers` / 资源路径），
+    另外多出求解器专属旋钮（`zero_template` / `pop_size` / `n_gen` / `max_sim_calls` …）。
+    """
+    log = log or (lambda *_a, **_k: None)
+    progress = progress or (lambda *_a, **_k: None)
+    started = time.perf_counter()
+    if not HAS_PYMOO:
+        raise RuntimeError("缺少 pymoo：请用 .venv-solver 环境运行（install_hint 见下）\n"
+                           + (install_hint() or ""))
+    if not HAS_ORTOOLS:
+        raise RuntimeError("缺少 ortools：请用 .venv-solver 环境运行（install_hint 见下）\n"
+                           + (install_hint() or ""))
+    # ---- 模式与禁选（与旧版同一套合并口径）----
+    from .. import arena_config
+    from .. import arena as arena_mod
+    from .. import recommend as recommend_mod
+    from .. import recommend_eval as eval_mod
+
+    mode = arena_config.normalize_mode(mode) if mode not in (None, "") else None
+    explicit = arena_config.BanList(banned_species, banned_heroes, banned_psychics)
+    if bans is not None:
+        explicit = explicit.merged(bans)
+    effective_bans = explicit
+    # ---- 守阵 ----
+    specs = list(defenders or ())
+    meta = {}
+    if not specs:
+        spec, meta = load_defender(opponent=opponent, scene_name=scene_name, mode=mode,
+                                   capture_dir=capture_dir, capture_file=capture_file,
+                                   capture_index=capture_index, task=task, uid=uid,
+                                   name=name)
+        specs = [spec]
+    primary = specs[0]
+    scene_name = scene_name or primary.scene_name
+    if mode is None:
+        # 没显式给模式时按场景反推（`arena_config.SCENE_MODES`）：`ConstraintModel` 本来就会
+        # 从 scene_name 推出同一结果，这里补写回 `mode` 只是让**报告自描述**——否则
+        # `constraints_summary.mode` 会写 null，让人误以为没做模式约束。
+        mode = arena_config.SCENE_MODES.get(scene_name)
+    # ---- 资源配置 ----
+    config = PymooSolverConfig.from_preset(
+        preset, algorithm=("ga" if solver == "pymoo_ga" else "nsga2"),
+        pop_size=pop_size, n_gen=n_gen, coarse_seeds=coarse_seeds, fine_top_k=fine_top_k,
+        fine_seeds=fine_seeds, refine_top_k=refine_top_k, refine_seeds=refine_seeds,
+        seed_base=seed_base, holdout_seeds=holdout_seeds,
+        holdout_seed_start=holdout_seed_start, zero_template=zero_template,
+        warm_ratio=warm_ratio, warm_screen_seeds=warm_screen_seeds, rng_seed=rng_seed,
+        max_rounds=max_rounds,
+        max_sim_calls=max_sim_calls, workers=workers, history_size=history_size)
+    # ---- 上下文 ----
+    phase = time.perf_counter()
+    if context is None:
+        progress("加载资源（离线缓存）…")
+        context = eval_mod.load_context(
+            cache_dir=cache_dir, program_dir=program_dir, roster_path=roster_path,
+            offline=True if offline is None else bool(offline),
+            use_context_cache=use_context_cache,
+            context_cache_override=context_cache_override)
+    elif "src" not in context:
+        raise ValueError("context 缺少 src：请用 recommend_eval.load_context() 的返回值")
+    timings = {"load_resources": time.perf_counter() - phase}
+    warnings = []
+    for text in context.get("cache_warnings") or ():
+        if text not in warnings:
+            warnings.append(text)
+    src, roster = context["src"], context["roster"]
+    mapping = RosterMap(roster, src)
+    # ---- 守阵缓存（拿 affix / 敌方装配/摘要；同时做一次合法性早校验）----
+    cache = None
+    try:
+        cache = eval_mod.DefenderCache(context, primary.opponent, primary.scene_name,
+                                       mode=mode)
+    except Exception as exc:                           # noqa: BLE001 - 守阵空阵要给人话
+        raise ValueError("守阵装配失败：%s：%s" % (type(exc).__name__, exc))
+    affix_locked = affix is not None
+    if affix is None:
+        affix = int(cache.affix)
+        warnings.append("我方阵型加成按守阵同款 %d（对称口径；可用 --affix 覆写）" % affix)
+    elif isinstance(affix, bool) or not isinstance(affix, int) or not 0 <= affix <= 9:
+        raise ValueError("阵型加成应为 0–9 的整数（收到 %r）" % (affix,))
+    mode_rule = arena_config.get_mode_rule(mode, bans=effective_bans) if mode else None
+    if mode_rule is not None:
+        if primary.scene_name and primary.scene_name != mode_rule.scene:
+            raise ValueError("模式与场景不一致：%s 对应「%s」，收到「%s」"
+                             % (mode_rule.label, mode_rule.scene, primary.scene_name))
+        primary = DefenderSpec(
+            opponent=primary.opponent, scene_name=mode_rule.scene, mode=mode,
+            defender_id=primary.defender_id, label=primary.label,
+            weight=primary.weight, defense_buff=primary.defense_buff,
+            rank=primary.rank, power=primary.power)
+        specs[0] = primary
+    # ---- 搜索特征（对策标签 / 守阵机制）----
+    from .. import recommend_search as search_mod
+
+    features = {}
+    counter_tags = ()
+    try:
+        features = search_mod.enemy_features(src, cache, base_of=mapping.base_of)
+        counter_tags = enemy_features_to_tags(features)
+    except Exception as exc:                           # noqa: BLE001 - 特征缺失不阻断求解
+        log("求解器：守阵特征提取失败（%s）" % (exc,))
+    # ---- 约束模型 ----
+    phase = time.perf_counter()
+    constraints = SolverConstraints(
+        mode=mode, scene_name=primary.scene_name, bans=effective_bans,
+        must_include_species=tuple(must_include_species or ()),
+        min_mains=None, enemy_speed=_enemy_speed(features),
+        speed_margin_min=(float(speed_margin_min) if speed_margin_min is not None else 0.0),
+        soft_counter_tags=tuple(counter_tags), affix=int(affix or 0))
+    model = ConstraintModel(src, roster, constraints)
+    timings["constraints"] = time.perf_counter() - phase
+    # ---- 热启动基因组 ----
+    phase = time.perf_counter()
+    warm_stats = {"generated": 0, "converted": 0, "failed": 0}
+    warm = []
+    if not zero_template:
+        progress("生成候选（模板库 + 守阵迁移）…")
+        try:
+            # `capture_dir` 既是「本次打哪个守阵」的来源，也是**候选来源 B（守阵库迁移）**的目录；
+            # 只给 `opponent=` 时它会是 None，于是热启动拿不到守阵库、结果 0 套，
+            # 强骨架自然无从谈起（实测 2026-12-06：trace 里 capture_dir=None → warm=0）。
+            # 因此这里显式回落：调用方没给就用仓库默认的 `capture/`。
+            warm, warm_stats = warm_start_genomes(
+                src, roster, capture_dir=capture_dir or _default_capture_dir(),
+                opponent=primary.opponent,
+                scene_name=primary.scene_name, mode=mode, bans=effective_bans,
+                affix=affix, template_codes=template_codes,
+                template_file=template_file,
+                max_candidates=max_candidates or max(60, int(config.pop_size) * 3),
+                mapping=mapping, progress=progress, log=log)
+        except Exception as exc:                       # noqa: BLE001 - 热启动失败退回纯冷启动
+            warnings.append("热启动候选生成失败，已退回纯 CP-SAT 冷启动：%s" % (exc,))
+            log("求解器：热启动失败（%s）" % (exc,))
+    timings["warm_start"] = time.perf_counter() - phase
+    # ---- 打分器 ----
+    scorer = SimulatorScorer(
+        context, specs, workers=config.workers, mode=mode, bans=effective_bans,
+        model=model, max_sim_calls=config.max_sim_calls, progress=progress,
+        team_size=_team_size(model), max_rounds_ref=_rounds_ref(config),
+        code_fn=lambda genome: code_of_genome(genome, roster, src, mapping=mapping))
+    objective = SingleDefenderObjective(
+        scorer, primary, team_size=_team_size(model), single_objective=False,
+        max_rounds_ref=_rounds_ref(config), progress=progress)
+    # ---- 搜索上下文（给领域算子用；失败不阻断，只是变异退化成从零探索）----
+    search_context = None
+    try:
+        search_context = search_mod.SearchContext(
+            src, roster, scene_name=primary.scene_name, cache=cache, log=log,
+            mode=mode, bans=effective_bans)
+        search_mod.set_search_preset(search_context, preset)
+        if affix_locked:
+            search_context.affix_lock = int(affix)
+        for genome in warm:
+            search_context.register({"signature": genome.signature(),
+                                     "code": None})
+    except Exception as exc:                           # noqa: BLE001 - 搜索上下文可选
+        warnings.append("搜索上下文不可用，算子退化为从零探索：%s" % (exc,))
+        search_context = None
+    # ---- 进化 ----
+    run = None
+    try:
+        run = solve(objective, model, config, warm_genomes=warm,
+                    search_context=search_context, scorer=scorer, defenders=specs,
+                    heldout=lambda rows, seeds: _holdout_block(
+                        scorer, objective, rows, seeds, config),
+                    progress=progress, log=log)
+    finally:
+        scorer.close()
+    timings.update(run.timings)
+    # ---- 报告 ----
+    return _report(context, primary, specs, config, run, scorer, model, features,
+                   counter_tags, warm_stats, affix, affix_locked, mode, mode_rule,
+                   effective_bans, meta, warnings, timings, top, started)
+
+# ---------------------------------------------------------------- 基因 → 阵型代码
+
+
+def code_of_genome(genome, roster, src, mapping=None):
+    """基因 → 官方阵型代码，且**主精灵一律写本体 raceId**。
+
+    **为什么不用 `genome.genome_to_code()`**：它会把主精灵写成背包里战力最高实例的序号
+    （可能是皮肤号）。阵型代码本身能过 `build_slots` 的按本体认领，但 `_validate_decoded_formation`
+    的「英雄技授予者」判定认的是**解码出来的本体**——皮肤号写进去以后那一格的英雄技授予者
+    集合会算空，于是「英雄技 307342 没有对应的上阵超级英雄」这种假非法就冒出来了。
+    实测（2026-12-06）6 套热启动候选里 5 套因此被判非法，直接被丢出候选池。
+
+    本函数统一走 `recommend_candidates.code_from_lineup`（与旧版**同一条**编码路径），
+    主精灵、契约/召唤都写本体，阵型加成写基因里的 affix，保证「基因写法」与
+    「旧版候选写法」产出逐字节相同的阵型代码。
+    """
+    from .. import recommend_candidates as cand_mod
+
+    mapping = mapping or RosterMap(roster, src)
+    genome = genome.canonical()
+    mains = [{"slot": slot, "race": int(value)}
+             for slot, value in enumerate(genome.slots) if value is not None]
+    if not mains:
+        raise ValueError("阵容里没有主精灵，无法生成阵型代码")
+    targets = dict((int(owner), int(target)) for owner, target in genome.link_slots)
+    links = []
+    for kind, owner, target in genome.links:
+        links.append({"kind": str(kind), "owner_slot": int(owner),
+                      "slot": targets.get(int(owner), int(owner)),
+                      "race": int(target)})
+    for slot, base in genome.carried:
+        links.append({"kind": "神使", "owner_slot": int(slot), "slot": int(slot),
+                      "race": int(base)})
+    transforms = [{"skill_id": int(skill), "slot": int(slot), "index": int(attr)}
+                  for skill, slot, attr in genome.transforms]
+    code, _decoded = cand_mod.code_from_lineup(
+        mains, links, genome.hero_skill_id, genome.psychic_skill_id, transforms,
+        affix=int(genome.affix or 0))
+    return code
+
+
+# ---------------------------------------------------------------- 数值辅助
+
+def _default_capture_dir():
+    """仓库默认的 `capture/` 目录（热启动候选来源 B 的兜底路径）。
+
+    `solve_single(opponent=...)` 只指定「打哪条守阵」时，**候选来源 B（守阵库迁移）仍然应该
+    使用仓库里的采集库**——它是候选池的主力来源（实测 60 套里 61 条来自来源 B）。旧写法把
+    `capture_dir=None` 原样传下去，热启动直接变 0 套，强骨架无从谈起。
+    """
+    from .. import recommend_eval as eval_mod
+
+    return os.path.join(eval_mod.ROOT, "capture")
+
+
+def _enemy_speed(features):
+    """守阵全队速度（拿不到时 None → 不做速度下界约束，绝不拿 0 冒充）。"""
+    value = (features or {}).get("speed")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return float(value)
+    return None
+
+
+def _team_size(model):
+    """主力上限（用作稳健性指标里「归一化最低存活」的分母）。"""
+    try:
+        return int(getattr(model, "team_max", 6) or 6)
+    except (TypeError, ValueError):
+        return 6
+
+
+def _rounds_ref(config):
+    """回合效率的归一化参考：显式回合上限优先，否则引擎默认 20。"""
+    value = getattr(config, "max_rounds", None)
+    return float(value) if value else 20.0
+
+
+# ---------------------------------------------------------------- holdout
+
+def _holdout_block(scorer, objective, rows, seeds, config):
+    """在**严格不交**的 holdout 种子上独立验证 Top-N（只跑、不参与任何排序决策前馈）。
+
+    返回块结构与 `recommend.recommend()` 的 `holdout` 字段同构（`seeds` / `top` / `stats` /
+    `rows`），额外多给 `mean_top3_win_rate` / `top1_win_rate`（A/B 对照直接读这两个数）。
+    """
+    from .. import recommend_eval as eval_mod
+
+    seeds = list(seeds or ())
+    if not rows or not seeds:
+        return {"enabled": False, "seeds": seeds, "top": len(rows or ()), "stats": {},
+                "rows": []}
+    limit = max(int(config.fine_top_k), HOLDOUT_TOP_N)
+    selected = list(rows)[:limit]
+    genomes = [item["genome"] for item in selected]
+    budget = EvalBudget(seeds=tuple(seeds), max_rounds=config.max_rounds, stage="holdout")
+    defenders = getattr(objective, "defenders", None)
+    results = scorer.score_batch(genomes, defenders, budget)
+    stats = {}
+    payload_rows = []
+    for item, result in zip(selected, results):
+        stats[item.get("signature")] = {
+            "wins": int(result.stats.get("wins") or 0),
+            "total": int(result.stats.get("total") or 0),
+            "win_rate": float(result.win_rate or 0.0),
+            "wilson_lower": float(result.wilson_lower or 0.0),
+            "wilson_upper": float(result.wilson_upper or 0.0),
+            "avg_rounds": result.avg_rounds,
+            "errors": int(result.errors or 0),
+            "rank_score": float(result.rank_score or 0.0),
+            "formation_code": result.code,
+            "signature": result.signature,
+        }
+        payload_rows.append(dict(stats[item.get("signature")],
+                                 rank=item.get("rank"),
+                                 source=item.get("source")))
+    rates = [payload_rows[index]["win_rate"] for index in range(min(3, len(payload_rows)))]
+    block = {
+        "enabled": True,
+        "seeds": seeds,
+        "seed_start": min(seeds),
+        "seed_end": max(seeds),
+        "top": len(selected),
+        "evaluated": len(payload_rows),
+        "stats": stats,
+        "rows": payload_rows,
+        "top1_win_rate": (payload_rows[0]["win_rate"] if payload_rows else None),
+        "mean_top3_win_rate": (sum(rates) / float(len(rates)) if rates else None),
+        "mean_top1_wilson_lower": (payload_rows[0]["wilson_lower"] if payload_rows else None),
+        "source": "holdout",
+    }
+    _ = eval_mod                                        # 口径来源标注（同源排序键）
+    return block
+
+
+# ---------------------------------------------------------------- 报告
+
+def _recommendation(item, holdout_stats=None):
+    """一条候选 → 对外推荐项（与 `recommend.public_row` 的字段口径兼容）。"""
+    score = item.get("score")
+    stats = dict((score.stats if score is not None else {}) or {})
+    code = (score.code if score is not None else None) or item.get("code")
+    payload = {
+        "rank": item.get("rank"),
+        "signature": item.get("signature"),
+        "formation_code": code,
+        "code": code,
+        "source": item.get("source"),
+        "stage": item.get("stage"),
+        "affix": int((score.genome.affix if score is not None and score.genome else 0) or 0),
+        "win_rate": float((score.win_rate if score is not None else 0.0) or 0.0),
+        "wilson_lower": float((score.wilson_lower if score is not None else 0.0) or 0.0),
+        "wilson_upper": float((score.wilson_upper if score is not None else 0.0) or 0.0),
+        "rank_score": float((score.rank_score if score is not None else 0.0) or 0.0),
+        "robustness": float((score.robustness if score is not None else 0.0) or 0.0),
+        "first_side_rate": (score.first_side_rate if score is not None else None),
+        "avg_rounds": (score.avg_rounds if score is not None else None),
+        "worst_alive": (score.worst_alive if score is not None else None),
+        "runaway_rate": float((score.runaway_rate if score is not None else 0.0) or 0.0),
+        "unsupported_avg": float((score.unsupported_avg if score is not None else 0.0) or 0.0),
+        "errors": int((score.errors if score is not None else 0) or 0),
+        "wins": int(stats.get("wins") or 0),
+        "total": int(stats.get("total") or 0),
+        "valid": int(stats.get("valid") or 0),
+        "stability_penalty": dict(stats.get("stability_penalty") or {}),
+        "genome": (score.genome.to_dict() if score is not None and score.genome is not None
+                   else None),
+        "per_defender": [dict(entry) for entry in
+                         ((score.per_defender if score is not None else ()) or ())],
+    }
+    if holdout_stats:
+        payload["holdout"] = {key: holdout_stats.get(key) for key in
+                              ("wins", "total", "win_rate", "wilson_lower",
+                               "wilson_upper", "avg_rounds", "errors", "rank_score")
+                              if key in holdout_stats}
+    return payload
+
+
+def _report(context, primary, specs, config, run, scorer, model, features, counter_tags,
+            warm_stats, affix, affix_locked, mode, mode_rule, bans, meta, warnings,
+            timings, top, started):
+    """把一次求解的产物整理成 `recommend.recommend()` 兼容的结构化报告。"""
+    from .. import arena_config
+    from .. import recommend as recommend_mod
+
+    holdout = run.holdout or {"enabled": False, "seeds": [], "top": 0, "stats": {}, "rows": []}
+    holdout_stats = holdout.get("stats") or {}
+    ranked = list(run.candidates or ())
+    top_n = max(0, int(top or 0))
+    shown = ranked[:top_n] if top_n else ranked
+    holdout_block = holdout if holdout.get("enabled") else None
+    recommendations = []
+    for item in shown:
+        recommendations.append(_recommendation(item, holdout_stats.get(item.get("signature"))))
+    pareto_front = []
+    for entry in run.pareto or ():
+        record = (run.coarse_scores or {}).get(entry.get("signature"))
+        objectives = list(entry.get("objectives") or ())
+        pareto_front.append({
+            "signature": entry.get("signature"),
+            "formation_code": (record.code if record is not None else None),
+            "objectives": objectives,
+            "rank_score": (float(record.rank_score or 0.0) if record is not None else None),
+            "robustness": (float(record.robustness or 0.0) if record is not None else None),
+            "genome": (entry["genome"].to_dict() if entry.get("genome") is not None
+                       else None),
+        })
+    model_stats = dict(getattr(model, "stats", {}) or {})
+    evaluation = dict(run.evaluation or {})
+    evaluation.update({
+        "solver_backend": SOLVER_BACKEND,
+        "algorithm": config.algorithm,
+        "preset": config.preset,
+        "workers": int(config.workers),
+        "sim_calls": int(evaluation.get("sim_calls") or 0),
+        "cache_hits": int(evaluation.get("cache_hits") or 0),
+        "max_sim_calls": config.max_sim_calls,
+        "shm_enabled": bool(evaluation.get("shm_enabled")),
+        "budget": {"pop_size": int(config.pop_size), "n_gen": int(config.n_gen),
+                   "coarse_seeds": int(config.coarse_seeds),
+                   "warm_screen": bool(config.warm_screen),
+                   "warm_screen_seeds": int(config.warm_screen_seeds),
+                   "warm_screen_ratio": float(config.warm_screen_ratio),
+                   "fine_top_k": int(config.fine_top_k),
+                   "fine_seeds": int(config.fine_seeds),
+                   "refine_top_k": int(config.refine_top_k),
+                   "refine_seeds": int(config.refine_seeds),
+                   "holdout_seeds": int(config.holdout_seeds),
+                   "seed_base": int(config.seed_base),
+                   "zero_template": bool(config.zero_template),
+                   "warm_ratio": float(config.warm_ratio)},
+        "evolution": {"batches": int(run.search_stats.get("batches") or 0),
+                      "batch_sizes": list(run.search_stats.get("batch_sizes") or ())},
+        "warm_screen": dict(run.search_stats.get("warm_screen") or {}),
+        "coarse": {"seeds": list(run.search_stats.get("coarse_seeds") or ()),
+                   "candidates": int(len(ranked))},
+        "fine": {"seeds": list(run.search_stats.get("fine_seeds") or ()),
+                 "top_k": int(len(run.finalists or ()))},
+        "refine": {"seeds": list(run.search_stats.get("refine_seeds") or ()),
+                   "top_k": int(config.refine_top_k)},
+        "constraints": model_stats,
+        "seconds": dict((key, round(float(value), 3))
+                        for key, value in (timings or {}).items()),
+    })
+    constraints_summary = {
+        "mode": mode,
+        "scene": primary.scene_name,
+        "bans": bans.to_dict(),
+        "main_limit": int(getattr(model, "main_limit", 6) or 6),
+        "link_limit": int(getattr(model, "link_limit", 1) or 1),
+        "team_max": int(getattr(model, "team_max", 6) or 6),
+        "pool": int(len(getattr(model, "pool", ()) or ())),
+        "counter_tags": list(counter_tags or ()),
+        "enemy_features": {"defense_buff": (features or {}).get("defense_buff"),
+                           "unit_count": (features or {}).get("unit_count")},
+        "solver": {"backend": SOLVER_BACKEND, "algorithm": config.algorithm,
+                   "preset": config.preset, "zero_template": bool(config.zero_template),
+                   "must_include_species": list(
+                       getattr(model.constraints, "must_include_species", ()) or ())},
+    }
+    report = {
+        "ok": bool(ranked),
+        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "scene": primary.scene_name,
+        "mode": mode,
+        "mode_label": (mode_rule.label if mode_rule else None),
+        "mode_rule": (mode_rule.to_dict() if mode_rule else None),
+        "bans": bans.to_dict(),
+        "wilson_reference_only": bool(arena_config.WILSON_REFERENCE_ONLY),
+        "redlines": list(arena_config.REDLINES),
+        "disclaimers": list(recommend_mod.DISCLAIMERS),
+        "opponent": dict(primary.to_dict()),
+        "defender": {"defender_id": primary.defender_id, "label": primary.label,
+                     "scene": primary.scene_name, "mode": mode,
+                     "defense_buff": primary.defense_buff,
+                     "unit_count": int((features or {}).get("unit_count") or 0),
+                     "affix": int(affix or 0), "affix_locked": bool(affix_locked)},
+        "meta": dict(meta or ()),
+        "params": {"preset": config.preset, "algorithm": config.algorithm,
+                   "workers": int(config.workers), "affix": int(affix or 0),
+                   "top": int(top_n), "zero_template": bool(config.zero_template),
+                   "holdout_seeds": int(config.holdout_seeds),
+                   "holdout_seed_start": int(config.holdout_seed_start),
+                   "max_rounds": config.max_rounds,
+                   "max_sim_calls": config.max_sim_calls,
+                   "warm": dict(warm_stats or ())},
+        "warm_start": dict(warm_stats or ()),
+        "constraints_summary": constraints_summary,
+        "evaluation": evaluation,
+        "pareto_front": pareto_front,
+        "recommendations": recommendations,
+        "top": recommendations,
+        "rows": [_recommendation(item, holdout_stats.get(item.get("signature")))
+                 for item in ranked],
+        "holdout": holdout_block,
+        "search": {"enabled": True, "algorithm": config.algorithm,
+                   "batches": int(run.search_stats.get("batches") or 0),
+                   "evaluated": int((run.evaluation.get("recorder") or {})
+                                    .get("evaluated") or 0),
+                   "sampling": dict(run.evaluation.get("sampling") or ()),
+                   "crossover": dict(run.evaluation.get("crossover") or ()),
+                   "mutation": dict(run.evaluation.get("mutation") or ()),
+                   "repair": dict(run.evaluation.get("repair") or ()),
+                   "zero_template": bool(config.zero_template)},
+        "export": [item.get("formation_code") for item in recommendations
+                   if item.get("formation_code")],
+        "warnings": list(warnings or ()),
+        "timings": dict((key, round(float(value), 3))
+                        for key, value in (timings or {}).items()),
+        "seconds": round(time.perf_counter() - started, 3),
+    }
+    report["timings"]["total"] = report["seconds"]
+    return report
+
+
+
+# ---------------------------------------------------------------- 环境池：加载守阵与权重
+
+#: solver 参数认的池求解后端（map_elites / pyribs 走 engine_pyribs，pymoo* 走 engine_pymoo）
+POOL_ALIASES = ("map_elites", "pyribs", "pymoo", "pymoo_nsga2", "pymoo_ga")
+
+#: 池求解的预算档位名（与 engine_pyribs.PRESET_NAMES 同源；engine_pymoo 也认这三档）
+POOL_PRESET_NAMES = ("fast", "standard", "deep")
+
+
+def resolve_pool_solver(solver):
+    """solver → 规范后端名（map_elites / pyribs 归一成 map_elites）。
+
+    None / 空串默认走 map_elites（M3 的默认后端）；非法值抛 ValueError。
+    """
+    if solver is None or (isinstance(solver, str) and not solver.strip()):
+        return "map_elites"
+    text = str(solver).strip().lower()
+    if text in ("map_elites", "pyribs", "map-elites", "mapelites"):
+        return "map_elites"
+    if text in ("pymoo", "pymoo_nsga2", "pymoo_ga"):
+        return text
+    raise ValueError("solver 只能是：%s（收到 %r）" % ("、".join(POOL_ALIASES), solver))
+
+
+def load_pool_defenders(capture_dir=None, mode="all", max_opponents=None, query=None,
+                        weight_mode="rank", capture_file=None, capture_dir_fallback=None):
+    """从 capture/ 加载守阵池 → (specs, meta)：specs 是带权重的 DefenderSpec 列表。
+
+    守阵加载与权重口径**完全复用** recommend_sweep.load_opponents / apply_weights
+    （rank = 1/√名次、power = 守阵战力、uniform = 均权），保证与旧版扫榜同一个守阵池、
+    同一套口径。
+    """
+    from .. import recommend_sweep as sweep_mod
+
+    directory = capture_dir or capture_dir_fallback
+    if not directory:
+        raise ValueError("需要 capture_dir：环境池求解要加载守阵库")
+    loaded = sweep_mod.load_opponents(directory, mode=mode, max_opponents=max_opponents,
+                                      query=query, capture_file=capture_file)
+    items, weight_info = sweep_mod.apply_weights(loaded["opponents"], weight_mode)
+    specs = []
+    for item in items:
+        opponent = {"uid": item.get("uid"), "name": item.get("name") or "",
+                    "cf": item.get("cf") or {}, "records": item.get("records") or []}
+        if item.get("bi") is not None:
+            opponent["defense_buff"] = item.get("bi")
+        specs.append(DefenderSpec.from_opponent(
+            opponent, scene_name=item.get("scene") or "排位赛", mode=item.get("mode"),
+            weight=float(item.get("weight") or 0.0), rank=item.get("rank"),
+            power=item.get("power")))
+    with_uid = 0
+    for spec in specs:
+        if (spec.opponent or {}).get("uid") is not None:
+            with_uid += 1
+    meta = {"mode": loaded.get("mode"), "total": loaded.get("total"),
+            "stats": dict(loaded.get("stats") or {}),
+            "warnings": list(loaded.get("warnings") or ()),
+            "weight_info": dict(weight_info or ()),
+            "weight_mode": weight_mode, "with_uid": with_uid}
+    return specs, meta
+
+
+# ---------------------------------------------------------------- 环境池：主入口
+
+def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
+               weight_mode="rank", max_opponents=None, query=None, solver="map_elites",
+               preset="standard", workers=1, anchor_size=None, portfolio_size=3,
+               must_include_species=(), speed_margin_min=None, bans=None,
+               banned_species=(), banned_heroes=(), banned_psychics=(), affix=None,
+               template_codes=(), template_file=None, zero_template=False,
+               coarse_seeds=None, fine_top_k=None, fine_seeds=None, seed_base=None,
+               holdout_seeds=0, holdout_seed_start=1000, top=10, max_rounds=None,
+               max_sim_calls=None, warm_ratio=None, rng_seed=None, iterations=None,
+               batch_size=None, grid_dims=None, pop_size=None, n_gen=None,
+               progress=None, log=None, cache_dir=None, program_dir=None,
+               roster_path=None, offline=None, use_context_cache=True,
+               context_cache_override=None, template_max=None, max_candidates=None,
+               solver_options=None):
+    """环境守阵池通用强阵求解：返回结构化报告 dict（含单套最佳与互补阵容包）。
+
+    两种后端：
+
+    - solver=map_elites（默认）：engine_pyribs 的 MAP-Elites 质量多样性搜索，
+      在**锚点池**上粗评、在**全量池**上精评并提取 2~3 套互补阵容包；
+    - solver=pymoo：在锚点池上跑 engine_pymoo + MetaPoolObjective，再在全量池上精评并
+      提取互补阵容包（与 map_elites 共用同一套精评/组合/报告逻辑）。
+
+    **两条红线原样透传**：redlines / disclaimers / wilson_reference_only=True。
+    """
+    log = log or (lambda *_a, **_k: None)
+    progress = progress or (lambda *_a, **_k: None)
+    started = time.perf_counter()
+    backend = resolve_pool_solver(solver)
+    options = dict(solver_options or {})
+    if options:
+        allowed = ("anchor_size", "portfolio_size", "coarse_seeds", "fine_top_k",
+                   "fine_seeds", "seed_base", "holdout_seeds", "holdout_seed_start",
+                   "max_rounds", "max_sim_calls", "warm_ratio", "rng_seed", "iterations",
+                   "batch_size", "grid_dims", "pop_size", "n_gen", "zero_template",
+                   "template_max", "max_candidates")
+        unknown = sorted(set(options) - set(allowed))
+        if unknown:
+            raise ValueError("solver_options 不支持这些键：%s" % "、".join(unknown))
+    def pick(name, value):
+        """显式参数优先，其次 solver_options（None 表示没给）。"""
+        if value is not None:
+            return value
+        return options.get(name)
+    from .. import arena_config
+    from .. import recommend_eval as eval_mod
+
+    if backend == "map_elites" and not HAS_RIBS:
+        raise RuntimeError("缺少 ribs（pyribs）：请用 .venv-solver 环境运行 MAP-Elites 后端\n"
+                           + (install_hint() or ""))
+    if backend != "map_elites" and not HAS_PYMOO:
+        raise RuntimeError("缺少 pymoo：请用 .venv-solver 环境运行 pymoo 后端\n"
+                           + (install_hint() or ""))
+    if not HAS_ORTOOLS:
+        raise RuntimeError("缺少 ortools：请用 .venv-solver 环境运行求解器\n"
+                           + (install_hint() or ""))
+    cfg = _pool_config(backend, preset, pick("anchor_size", anchor_size),
+                       pick("portfolio_size", portfolio_size),
+                       pick("coarse_seeds", coarse_seeds),
+                       pick("fine_top_k", fine_top_k),
+                       pick("fine_seeds", fine_seeds),
+                       pick("seed_base", seed_base),
+                       pick("holdout_seeds", holdout_seeds),
+                       pick("holdout_seed_start", holdout_seed_start),
+                       pick("zero_template", zero_template),
+                       pick("warm_ratio", warm_ratio),
+                       pick("rng_seed", rng_seed),
+                       pick("max_rounds", max_rounds),
+                       pick("max_sim_calls", max_sim_calls),
+                       workers, pick("iterations", iterations),
+                       pick("batch_size", batch_size), pick("grid_dims", grid_dims),
+                       pick("pop_size", pop_size), pick("n_gen", n_gen))
+    # ---- 模式与禁选 ----
+    mode = arena_config.normalize_mode(mode) if mode not in (None, "") else None
+    explicit = arena_config.BanList(banned_species, banned_heroes, banned_psychics)
+    if bans is not None:
+        explicit = explicit.merged(bans)
+    effective_bans = explicit
+    # ---- 资源 ----
+    phase = time.perf_counter()
+    progress("加载资源（离线缓存）…")
+    if context is None:
+        context = eval_mod.load_context(
+            cache_dir=cache_dir, program_dir=program_dir, roster_path=roster_path,
+            offline=True if offline is None else bool(offline),
+            use_context_cache=use_context_cache,
+            context_cache_override=context_cache_override)
+    elif "src" not in context:
+        raise ValueError("context 缺少 src：请用 recommend_eval.load_context() 的返回值")
+    timings = {"load_resources": time.perf_counter() - phase}
+    warnings = []
+    for text in context.get("cache_warnings") or ():
+        if text not in warnings:
+            warnings.append(text)
+    src, roster = context["src"], context["roster"]
+    mapping = RosterMap(roster, src)
+    # ---- 守阵池 ----
+    phase = time.perf_counter()
+    base_dir = program_dir or context.get("program_dir") or eval_mod.ROOT
+    specs, pool_meta = load_pool_defenders(
+        capture_dir=capture_dir or context.get("capture_dir"), mode=mode or "all",
+        max_opponents=max_opponents, query=query, weight_mode=weight_mode,
+        capture_file=capture_file,
+        capture_dir_fallback=os.path.join(base_dir, "capture"))
+    if not specs:
+        raise ValueError("守阵池里没有符合条件的守阵（模式 %s、上限 %s、关键字 %r）"
+                         % (mode, max_opponents, query))
+    for text in pool_meta.get("warnings") or ():
+        if text not in warnings:
+            warnings.append(text)
+    timings["defenders"] = time.perf_counter() - phase
+    # ---- 锚点池（分层抽样 + 权重重标定）----
+    phase = time.perf_counter()
+    anchor = select_anchor_pool(specs, k=int(cfg["anchor_size"]), seed=int(cfg["rng_seed"]))
+    timings["anchor"] = time.perf_counter() - phase
+    progress("生成候选：锚点池 %d 条（全量 %d 条，分层 %d 层）…"
+             % (len(anchor), len(specs), int(anchor.info.get("strata") or 0)))
+    # ---- 约束模型（我方候选池）----
+    phase = time.perf_counter()
+    scene_name = specs[0].scene_name
+    constraints = SolverConstraints(
+        mode=mode, scene_name=scene_name, bans=effective_bans,
+        must_include_species=tuple(must_include_species or ()), min_mains=None,
+        enemy_speed=None,
+        speed_margin_min=(float(speed_margin_min) if speed_margin_min is not None else 0.0),
+        soft_counter_tags=(), affix=int(affix or 0))
+    model = ConstraintModel(src, roster, constraints)
+    timings["constraints"] = time.perf_counter() - phase
+    if affix is None:
+        try:
+            affix = int(_anchor_affix(anchor, context, mode))
+        except Exception as exc:                     # noqa: BLE001 - 取不到就按 0
+            log("求解器：阵型加成推断失败（%s），按 0 处理" % (exc,))
+            affix = 0
+    # ---- 热启动基因组（模板 / 守阵迁移）----
+    phase = time.perf_counter()
+    warm_stats = {"generated": 0, "converted": 0, "failed": 0}
+    warm = []
+    if not cfg["zero_template"]:
+        progress("生成候选（模板库 + 守阵迁移）…")
+        try:
+            # 热启动候选是「守阵迁移」出来的，每套都要过 `_validate_decoded_formation`（约 0.35 s），
+            # 60~80 套就是 20~30 s。`memoized_registry` 把 race_info/_base_of 按 src 对象身份
+            # 记忆化（与 recommend_candidates 自己的做法同源），实测把这段压到 1/6 左右。
+            # **守阵迁移要覆盖整片锚点池，不能只拿一条锚点**：环境池的难点正是守阵类型多，
+            # 只从 `anchor[0]` 迁移出来的候选池会挤在同一类阵容上（实测 30 条排位池上，
+            # 单锚点迁移的 Top-1 holdout 加权通吃比旧版模板扫榜低 5.2 pp）。这里按锚点权重
+            # 分配迁移名额（权重大的锚点多迁移几套，但每条锚点至少 1 套）。
+            budgets = _warm_budgets(anchor, int(pick("template_max", template_max)
+                                               or max_candidates or 40))
+            for spec, budget in budgets:
+                if budget <= 0:
+                    continue
+                with eval_mod.memoized_registry():
+                    chunk, stats = warm_start_genomes(
+                        src, roster,
+                        capture_dir=capture_dir or context.get("capture_dir"),
+                        opponent=spec.opponent, scene_name=scene_name, mode=mode,
+                        bans=effective_bans, affix=affix,
+                        template_codes=template_codes, template_file=template_file,
+                        max_candidates=int(budget),
+                        mapping=mapping, progress=progress, log=log)
+                seen_warm = set(genome.signature() for genome in warm)
+                for genome in chunk:
+                    if genome.signature() in seen_warm:
+                        continue
+                    warm.append(genome)
+                warm_stats["generated"] += int((stats or {}).get("generated") or 0)
+                warm_stats["converted"] = len(warm)
+                warm_stats["failed"] += int((stats or {}).get("failed") or 0)
+        except Exception as exc:                     # noqa: BLE001 - 热启动失败退回纯冷启动
+            warnings.append("热启动候选生成失败，已退回纯 CP-SAT 冷启动：%s" % (exc,))
+            log("求解器：热启动失败（%s）" % (exc,))
+    timings["warm_start"] = time.perf_counter() - phase
+    # ---- 领域算子上下文 ----
+    search_context = None
+    try:
+        from .. import recommend_search as search_mod
+
+        search_context = search_mod.SearchContext(
+            src, roster, scene_name=scene_name, cache=None, log=log, mode=mode,
+            bans=effective_bans)
+        search_mod.set_search_preset(search_context, preset)
+    except Exception as exc:                         # noqa: BLE001 - 上下文可选
+        warnings.append("搜索上下文不可用，算子退化为从零探索：%s" % (exc,))
+        search_context = None
+    # ---- 打分器（复用 EvalPool + DefenderCache + 内存结果缓存）----
+    from .engine_pyribs import SharedPoolFactory
+
+    # **一个进程池打多条守阵**：M3 的环境池有 60~184 条守阵，若沿用 M2 的「每守阵一个
+    # EvalPool」就是上千个 Worker 进程（内存直接爆掉）。这里把池与守阵解耦，Worker 按需
+    # 为每条守阵懒建 DefenderCache（与 recommend_sweep 的 sweep_worker 同一套做法）。
+    factory = SharedPoolFactory(
+        context, workers=int(cfg["workers"]), bans=effective_bans,
+        cache_dir=context.get("cache_dir"), program_dir=context.get("program_dir"),
+        roster_path=context.get("roster_path"),
+        offline=bool(context.get("offline", True)))
+    scorer = SimulatorScorer(
+        context, specs, workers=int(cfg["workers"]), mode=mode, bans=effective_bans,
+        model=model, max_sim_calls=cfg["max_sim_calls"], progress=progress,
+        team_size=_team_size(model), max_rounds_ref=_rounds_ref(cfg),
+        code_fn=lambda genome: code_of_genome(genome, roster, src, mapping=mapping),
+        pool_factory=factory)
+    run = None
+    try:
+        if backend == "map_elites":
+            run = _run_map_elites(scorer, model, cfg, specs, anchor, warm, search_context,
+                                  src, roster, progress, log)
+        else:
+            run = _run_pymoo_pool(scorer, model, cfg, specs, anchor, warm,
+                                  search_context, progress, log, backend)
+    finally:
+        scorer.close()
+        factory.close()
+    cfg["pool_summary"] = factory.summary()
+    timings.update(run.get("timings") or {})
+    return _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mode,
+                        effective_bans, affix, warm_stats, warnings, timings, top,
+                        started, backend)
+
+
+def _warm_budgets(anchor, total):
+    """锚点池 → [(锚点, 该锚点的守阵迁移名额)]（按权重分配，每条至少 1 套）。
+
+    名额口径：总名额 `total` 按锚点权重分；权重小的锚点也保底 1 套（否则整个守阵类型
+    在热启动池里没有代表，搜索又会被单一类型带偏）。返回顺序与锚点顺序一致（确定性）。
+    """
+    specs = list(anchor or ())
+    total = max(0, int(total or 0))
+    if not specs or total <= 0:
+        return []
+    if total <= len(specs):
+        return [(spec, 1 if index < total else 0) for index, spec in enumerate(specs)]
+    weights = [max(0.0, float(getattr(spec, "weight", 1.0) or 0.0)) for spec in specs]
+    mass = sum(weights) or float(len(specs))
+    if sum(weights) <= 0:
+        weights = [1.0] * len(specs)
+    budgets = [max(1, int(round(total * weight / mass))) for weight in weights]
+    # 保底 1 套会让总数超出，按"超出多少"从名额最多的锚点里依次扣（仍不小于 1）
+    while sum(budgets) > total:
+        index = max(range(len(budgets)), key=lambda i: (budgets[i], -i))
+        if budgets[index] <= 1:
+            break
+        budgets[index] -= 1
+    while sum(budgets) < total:
+        budgets[sum(budgets) % len(budgets)] += 1
+    return list(zip(specs, budgets))
+
+
+def _anchor_affix(anchor, context, mode):
+    """锚点阵型加成（与旧版「我方按守阵同款」的对称口径一致；取不到时 0）。"""
+    from .. import recommend_eval as eval_mod
+
+    for spec in anchor or ():
+        try:
+            cache = eval_mod.DefenderCache(context, spec.opponent, spec.scene_name,
+                                           mode=mode)
+        except Exception:                            # noqa: BLE001 - 单条失败换下一条
+            continue
+        return int(getattr(cache, "affix", 0) or 0)
+    return 0
+
+
+def _pool_config(backend, preset, anchor_size, portfolio_size, coarse_seeds, fine_top_k,
+                 fine_seeds, seed_base, holdout_seeds, holdout_seed_start, zero_template,
+                 warm_ratio, rng_seed, max_rounds, max_sim_calls, workers, iterations,
+                 batch_size, grid_dims, pop_size, n_gen):
+    """调用方旋钮 → 统一的池求解预算 dict（两种后端共用同一份口径）。"""
+    from . import engine_pymoo as pymoo_engine
+
+    if preset not in POOL_PRESET_NAMES:
+        raise ValueError("预算档位只能是：%s（收到 %r）"
+                         % ("、".join(POOL_PRESET_NAMES), preset))
+    cfg = {"preset": str(preset), "workers": max(1, int(workers or 1)),
+           "anchor_size": int(anchor_size if anchor_size is not None else 18),
+           "portfolio_size": int(portfolio_size if portfolio_size is not None else 3),
+           "max_rounds": max_rounds, "zero_template": bool(zero_template),
+           "seed_base": int(seed_base or 0),
+           "holdout_seeds": int(holdout_seeds or 0),
+           "holdout_seed_start": int(holdout_seed_start if holdout_seed_start is not None
+                                     else 1000),
+           "rng_seed": int(42 if rng_seed is None else rng_seed)}
+    if not 1 <= cfg["portfolio_size"] <= 3:
+        raise ValueError("portfolio_size 只支持 1~3（收到 %d）" % cfg["portfolio_size"])
+    if cfg["anchor_size"] < 1:
+        raise ValueError("anchor_size 至少 1（收到 %d）" % cfg["anchor_size"])
+    if backend == "map_elites":
+        from .engine_pyribs import PyribsSolverConfig
+
+        engine_cfg = PyribsSolverConfig.from_preset(
+            preset, anchor_size=cfg["anchor_size"],
+            portfolio_size=cfg["portfolio_size"], coarse_seeds=coarse_seeds,
+            fine_top_k=fine_top_k, fine_seeds=fine_seeds, seed_base=seed_base,
+            holdout_seeds=holdout_seeds, holdout_seed_start=holdout_seed_start,
+            zero_template=zero_template, warm_ratio=warm_ratio, rng_seed=rng_seed,
+            max_rounds=max_rounds, max_sim_calls=max_sim_calls,
+            iterations=iterations, batch_size=batch_size, grid_dims=grid_dims,
+            workers=workers)
+    else:
+        engine_cfg = pymoo_engine.PymooSolverConfig.from_preset(
+            preset, algorithm=("ga" if backend == "pymoo_ga" else "nsga2"),
+            pop_size=pop_size, n_gen=n_gen, coarse_seeds=coarse_seeds,
+            fine_top_k=fine_top_k, fine_seeds=fine_seeds, seed_base=seed_base,
+            holdout_seeds=holdout_seeds, holdout_seed_start=holdout_seed_start,
+            zero_template=zero_template, warm_ratio=warm_ratio, rng_seed=rng_seed,
+            max_rounds=max_rounds, max_sim_calls=max_sim_calls, workers=workers)
+    cfg["engine"] = engine_cfg
+    cfg["max_sim_calls"] = engine_cfg.max_sim_calls
+    cfg["coarse_seeds"] = int(engine_cfg.coarse_seeds)
+    cfg["fine_top_k"] = int(engine_cfg.fine_top_k)
+    cfg["fine_seeds"] = int(engine_cfg.fine_seeds)
+    # anchor_size / portfolio_size 是**池求解层**的旋钮（两种后端共用），
+    # 只有 engine_pyribs 的配置里才有同名字段；pymoo 配置没有，所以只从它那儿取能取的。
+    cfg["anchor_size"] = int(getattr(engine_cfg, "anchor_size", cfg["anchor_size"]))
+    cfg["portfolio_size"] = int(getattr(engine_cfg, "portfolio_size",
+                                       cfg["portfolio_size"]))
+    cfg["zero_template"] = bool(engine_cfg.zero_template)
+    cfg["rng_seed"] = int(engine_cfg.rng_seed)
+    return cfg
+
+
+def _run_map_elites(scorer, model, cfg, specs, anchor, warm, search_context, src, roster,
+                    progress, log):
+    """MAP-Elites 后端：锚点池粗评 → 全量池精评 → 互补阵容包。"""
+    from . import engine_pyribs as ribs_engine
+    from .objectives import MetaPoolObjective
+
+    objective = MetaPoolObjective(scorer, anchor, progress=progress)
+    run = ribs_engine.solve(
+        objective, model, cfg["engine"], specs, anchor, warm_genomes=warm,
+        search_context=search_context, scorer=scorer, progress=progress, log=log)
+    return {"candidates": run.candidates, "finalists": run.finalists,
+            "portfolio": run.portfolio, "holdout": run.holdout,
+            "archive": run.archive, "search_stats": run.search_stats,
+            "evaluation": run.evaluation, "timings": run.timings,
+            "backend": "map_elites"}
+
+
+def _run_pymoo_pool(scorer, model, cfg, specs, anchor, warm, search_context, progress, log,
+                    backend):
+    """pymoo 后端：锚点池上跑 NSGA-II/GA → 全量池精评 → 互补阵容包。
+
+    pymoo 本身不做质量多样性，所以候选来源是「帕累托前沿 + 历史最优」，再交给与 MAP-Elites
+    完全相同的 `_fine_and_portfolio` 做全量精评与组合，保证两条后端口径可比。
+    """
+    from . import engine_pymoo as pymoo_engine
+    from .objectives import MetaPoolObjective, pool_metrics, select_portfolio
+
+    objective = MetaPoolObjective(scorer, anchor, single_objective=(backend == "pymoo_ga"),
+                                  progress=progress)
+    run = pymoo_engine.solve(objective, model, cfg["engine"], warm_genomes=warm,
+                             search_context=search_context, scorer=scorer,
+                             defenders=anchor, progress=progress, log=log)
+    rows = []
+    seen = set()
+    for item in run.candidates or ():
+        genome = item.get("genome")
+        if genome is None:
+            continue
+        signature = genome.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        rows.append({"genome": genome, "coarse": item.get("score"),
+                     "signature": signature, "source": item.get("source")})
+    for entry in run.pareto or ():
+        genome = entry.get("genome")
+        if genome is None:
+            continue
+        signature = genome.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        rows.append({"genome": genome, "coarse": None, "signature": signature,
+                     "source": "pareto"})
+    if warm:
+        for genome in warm:
+            signature = genome.signature()
+            if signature in seen:
+                continue
+            seen.add(signature)
+            rows.append({"genome": genome, "coarse": None, "signature": signature,
+                         "source": "warm"})
+    timings = dict(run.timings or {})
+    finalists, portfolio, holdout = _fine_and_portfolio(scorer, objective, cfg, specs,
+                                                        rows, progress)
+    return {"candidates": finalists, "finalists": finalists, "portfolio": portfolio,
+            "holdout": holdout, "archive": {}, "search_stats": dict(run.search_stats or {}),
+            "evaluation": dict(run.evaluation or {}), "timings": timings,
+            "backend": backend}
+
+
+def _fine_and_portfolio(scorer, objective, cfg, specs, rows, progress):
+    """全量守阵池精评 + 互补阵容包（两条后端共用，保证口径完全一致）。"""
+    from .objectives import pool_metrics, select_portfolio
+    from .scorer import EvalBudget
+
+    engine_cfg = cfg["engine"]
+    seeds = list(engine_cfg.stage_seeds()[1])
+    # 与 MAP-Elites 同一口径：精评池 = `FINE_POOL_FACTOR × fine_top_k`（上限上限），
+    # 否则 portfolio 只有排名最靠前的几套可挑，Oracle 覆盖几乎不会提升（见 engine_pyribs
+    # 的同名常量说明）。
+    from .engine_pyribs import FINE_POOL_FACTOR, FINE_POOL_MAX
+
+    limit = max(int(cfg["fine_top_k"]),
+                min(FINE_POOL_MAX, int(round(int(cfg["fine_top_k"]) * FINE_POOL_FACTOR))))
+    ranked = list(rows or ())[:limit]
+    if not ranked:
+        return [], None, None
+    progress("精评：%d 套在全量 %d 条守阵上跑 %d 颗种子…"
+             % (len(ranked), len(specs), len(seeds)))
+    budget = EvalBudget(seeds=tuple(seeds), max_rounds=engine_cfg.max_rounds, stage="fine")
+    results = scorer.score_batch([item["genome"] for item in ranked], specs, budget)
+    finalists = []
+    for position, (item, result) in enumerate(zip(ranked, results), 1):
+        metric = pool_metrics(result, specs)
+        finalists.append({"genome": item["genome"], "score": result, "metrics": metric,
+                          "rank": position, "signature": item.get("signature"),
+                          "source": item.get("source") or "search",
+                          # 阵型代码挂进行本身（组合器与报告都从行里读，见 M3 报告口径）
+                          "formation_code": result.code,
+                          "descriptor": item.get("descriptor")})
+    finalists.sort(key=lambda item: (-item["metrics"]["weighted_rank_score"],
+                                     -item["metrics"]["quality"],
+                                     str(item["signature"])))
+    for position, item in enumerate(finalists, 1):
+        item["rank"] = position
+    portfolio = select_portfolio(finalists, specs, k=int(cfg["portfolio_size"]),
+                                 threshold=0.70)
+    holdout = None
+    _search, holdout_seeds = engine_cfg.search_seeds()
+    if holdout_seeds and finalists:
+        progress("独立验证：在 holdout 种子 %d–%d（共 %d 颗）上重跑 Top %d…"
+                 % (min(holdout_seeds), max(holdout_seeds), len(holdout_seeds),
+                    min(len(finalists), 10)))
+        from .engine_pyribs import _holdout
+
+        holdout = _holdout(finalists, holdout_seeds, scorer, specs, engine_cfg)
+    return finalists, portfolio, holdout
+
+
+# ---------------------------------------------------------------- 环境池：报告
+
+def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mode, bans,
+                 affix, warm_stats, warnings, timings, top, started, backend):
+    """把一次环境池求解的产物整理成结构化报告（字段见设计规格 §4.3 场景 B）。"""
+    from .. import arena_config
+    from .. import recommend as recommend_mod
+
+    finalists = list(run.get("finalists") or ())
+    portfolio = run.get("portfolio") or {}
+    holdout = run.get("holdout")
+    top_n = max(0, int(top or 0))
+    shown = finalists[:top_n] if top_n else finalists
+    ranking = []
+    for item in finalists:
+        ranking.append(_pool_row(item, specs))
+    selected_index = [entry.get("index") for entry in (portfolio.get("selected") or ())]
+    portfolio_block = _portfolio_block(portfolio, finalists, selected_index, specs)
+    evaluation = dict(run.get("evaluation") or {})
+    evaluation.update({
+        "solver_backend": ("map_elites" if backend == "map_elites" else backend),
+        "engine": ("pyribs" if backend == "map_elites" else "pymoo"),
+        "preset": cfg["preset"],
+        "workers": int(cfg["workers"]),
+        "sim_calls": int(evaluation.get("sim_calls") or 0),
+        "cache_hits": int(evaluation.get("cache_hits") or 0),
+        "max_sim_calls": cfg["max_sim_calls"],
+        "shm_enabled": bool(evaluation.get("shm_enabled")),
+        "budget": {"anchor_size": int(cfg["anchor_size"]),
+                   "portfolio_size": int(cfg["portfolio_size"]),
+                   "coarse_seeds": int(cfg["coarse_seeds"]),
+                   "fine_top_k": int(cfg["fine_top_k"]),
+                   "fine_seeds": int(cfg["fine_seeds"]),
+                   "holdout_seeds": int(cfg["holdout_seeds"]),
+                   "seed_base": int(cfg["seed_base"]),
+                   "zero_template": bool(cfg["zero_template"]),
+                   "iterations": int(getattr(cfg["engine"], "iterations", 0)),
+                   "batch_size": int(getattr(cfg["engine"], "batch_size", 0)),
+                   "grid_dims": [int(value) for value in
+                                 getattr(cfg["engine"], "grid_dims", (0, 0))]},
+        "constraints": dict(getattr(model, "stats", {}) or {}),
+        "seconds": dict((key, round(float(value), 3))
+                        for key, value in (timings or {}).items()),
+    })
+    constraints_summary = {
+        "mode": mode,
+        "scene": specs[0].scene_name if specs else None,
+        "bans": bans.to_dict(),
+        "main_limit": int(getattr(model, "main_limit", 6) or 6),
+        "link_limit": int(getattr(model, "link_limit", 1) or 1),
+        "team_max": int(getattr(model, "team_max", 6) or 6),
+        "pool": int(len(getattr(model, "pool", ()) or ())),
+        "counter_tags": [],
+        "solver": {"backend": ("map_elites" if backend == "map_elites" else backend),
+                   "preset": cfg["preset"], "zero_template": bool(cfg["zero_template"]),
+                   "must_include_species": list(
+                       getattr(model.constraints, "must_include_species", ()) or ())},
+    }
+    by_mode = {}
+    for spec in specs:
+        key = spec.mode or "unknown"
+        by_mode[key] = by_mode.get(key, 0) + 1
+    anchor_block = {
+        "anchor_size": int(len(anchor)),
+        "pool_size": int(len(specs)),
+        "by_mode": dict(by_mode),
+        "ratio": round(float(len(anchor)) / len(specs), 9) if specs else 0.0,
+        "strata": int(anchor.info.get("strata") or 0),
+        "weight_sum": float(anchor.info.get("weight_sum") or 0.0),
+        "by_stratum": dict(anchor.info.get("by_stratum") or {}),
+        "seed": int(anchor.info.get("seed") or 0),
+        "defenders": [{"defender_id": spec.defender_id, "label": spec.label,
+                       "mode": spec.mode, "rank": spec.rank, "weight": spec.weight,
+                       "defense_buff": spec.defense_buff} for spec in anchor],
+    }
+    best_single = (ranking[0] if ranking else None)
+    report = {
+        "ok": bool(finalists),
+        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "target": "pool",
+        "scene": specs[0].scene_name if specs else None,
+        "mode": mode,
+        "bans": bans.to_dict(),
+        "weight_mode": pool_meta.get("weight_mode"),
+        "weight_info": dict(pool_meta.get("weight_info") or ()),
+        "total_opponents": int(len(specs)),
+        "wilson_reference_only": bool(arena_config.WILSON_REFERENCE_ONLY),
+        "reference_note": arena_config.WILSON_REFERENCE_NOTE,
+        "redlines": list(arena_config.REDLINES),
+        "disclaimers": list(recommend_mod.DISCLAIMERS),
+        "params": {"solver": ("map_elites" if backend == "map_elites" else backend),
+                   "preset": cfg["preset"], "workers": int(cfg["workers"]),
+                   "affix": int(affix or 0), "top": int(top_n),
+                   "max_opponents": pool_meta.get("total"),
+                   "portfolio_size": int(cfg["portfolio_size"]),
+                   "anchor_size": int(cfg["anchor_size"]),
+                   "zero_template": bool(cfg["zero_template"]),
+                   "holdout_seeds": int(cfg["holdout_seeds"]),
+                   "holdout_seed_start": int(cfg["holdout_seed_start"]),
+                   "max_rounds": cfg["max_rounds"],
+                   "max_sim_calls": cfg["max_sim_calls"],
+                   "warm": dict(warm_stats or ())},
+        "warm_start": dict(warm_stats or ()),
+        "anchor_pool": anchor_block,
+        "pool_stats": dict(pool_meta.get("stats") or ()),
+        "constraints_summary": constraints_summary,
+        "evaluation": evaluation,
+        "archive_summary": dict(run.get("archive") or {}),
+        "best_single": best_single,
+        "ranking": ranking,
+        "candidates": ranking,
+        "recommendations": [_pool_row(item, specs) for item in shown],
+        "portfolio": portfolio_block,
+        "holdout": holdout,
+        "coverage_summary": _coverage_summary(portfolio_block, ranking),
+        "search": dict(run.get("search_stats") or {}),
+        "export": [row.get("formation_code") for row in ranking
+                   if row.get("formation_code")],
+        "warnings": list(warnings or ()),
+        "timings": dict((key, round(float(value), 3))
+                        for key, value in (timings or {}).items()),
+        "seconds": round(time.perf_counter() - started, 3),
+    }
+    report["timings"]["total"] = report["seconds"]
+    return report
+
+
+def _pool_row(item, specs):
+    """一套候选 → 对外排行行（加权通吃率、覆盖、尾部、阵型代码）。
+
+    所有胜率口径都带 Wilson 区间，wilson_reference_only 在报告顶层（两条红线）。
+    """
+    score = item.get("score")
+    metrics = dict(item.get("metrics") or ())
+    stats = dict((score.stats if score is not None else {}) or {})
+    code = (score.code if score is not None else None) or item.get("formation_code")
+    genome = item.get("genome")
+    owners = list(metrics.get("wins_per_defender") or ())
+    totals = [int(entry.get("total") or 0) for entry in owners]
+    wins = [int(entry.get("wins") or 0) for entry in owners]
+    total_runs = sum(totals)
+    total_wins = sum(wins)
+    unweighted = ((sum(float(entry.get("win_rate") or 0.0) for entry in owners)
+                   / float(len(owners))) if owners else 0.0)
+    label = item.get("label")
+    if not label:
+        label = ((genome.signature()[:12] + "…") if genome is not None else None)
+    row = {
+        "rank": item.get("rank"),
+        "label": label,
+        "source_label": label,
+        "signature": item.get("signature") or (
+            genome.signature() if genome is not None else None),
+        "formation_code": code,
+        "code": code,
+        "bucket_mode": (metrics.get("wins_per_defender") or [{}])[0].get("mode")
+                        if metrics.get("wins_per_defender") else None,
+        "source": item.get("source") or "search",
+        "affix": int(getattr(genome, "affix", 0) or 0) if genome is not None else 0,
+        "weighted_winrate": metrics.get("weighted_win_rate"),
+        "weighted_rank_score": metrics.get("weighted_rank_score"),
+        "unweighted_winrate": round(float(unweighted), 9),
+        "matched_opponents": len(owners),
+        "best_matchups": _matchup_rows(owners, best=True),
+        "worst_matchups": _matchup_rows(owners, best=False),
+        "win_rate": float((score.win_rate if score is not None else 0.0) or 0.0),
+        "wilson_lower": float((score.wilson_lower if score is not None else 0.0) or 0.0),
+        "wilson_upper": float((score.wilson_upper if score is not None else 0.0) or 0.0),
+        "wilson_low": float((score.wilson_lower if score is not None else 0.0) or 0.0),
+        "wilson_high": float((score.wilson_upper if score is not None else 0.0) or 0.0),
+        "coverage_70": int(metrics.get("coverage_70_count") or 0),
+        "coverage_70_rate": float(metrics.get("coverage_70") or 0.0),
+        "coverage_50": int(metrics.get("coverage_50_count") or 0),
+        "coverage_50_rate": float(metrics.get("coverage_50") or 0.0),
+        "tail_cvar": float(metrics.get("tail_cvar") or 0.0),
+        "quality": float(metrics.get("quality") or 0.0),
+        "opponents_evaluated": int(metrics.get("defenders") or 0),
+        "wins": int(total_wins),
+        "total": int(total_runs),
+        "errors": int(stats.get("errors") or 0),
+        "avg_rounds": (score.avg_rounds if score is not None else None),
+        "robustness": float((score.robustness if score is not None else 0.0) or 0.0),
+        "first_side_rate": (score.first_side_rate if score is not None else None),
+        "genome": (genome.to_dict() if genome is not None else None),
+        "descriptor": list(item.get("descriptor") or ()),
+        "per_defender": [dict(entry) for entry in
+                         ((score.per_defender if score is not None else ()) or ())],
+        "wins_per_defender": list(metrics.get("wins_per_defender") or ()),
+    }
+    row["lineup"] = _lineup_of_genome(genome, specs)
+    return row
+
+
+def _matchup_rows(rows, best=True, limit=5):
+    """逐守阵明细 → 「最克 / 最怕」Top-N（字段与旧版 sweep 的 best/worst_matchups 兼容）。"""
+    valid = [dict(entry) for entry in (rows or ()) if entry.get("total")]
+    key = ((lambda entry: (-float(entry.get("win_rate") or 0.0),
+                            -float(entry.get("wilson_lower") or 0.0),
+                            str(entry.get("defender_id"))))
+           if best else
+           (lambda entry: (float(entry.get("win_rate") or 0.0),
+                           float(entry.get("wilson_lower") or 0.0),
+                           str(entry.get("defender_id")))))
+    return sorted(valid, key=key)[:max(1, int(limit or 5))]
+
+
+def _lineup_of_genome(genome, specs):
+    """基因组 → 轻量阵容摘要（主精灵 race 列表 + 契约/召唤 + 英雄技/通灵技）。"""
+    if genome is None:
+        return None
+    mains = [{"slot": slot, "race": int(value)}
+             for slot, value in enumerate(genome.slots) if value is not None]
+    links = [{"kind": str(kind), "owner_slot": int(owner), "race": int(target)}
+             for kind, owner, target in genome.links]
+    links.extend({"kind": "神使", "owner_slot": int(slot), "race": int(base)}
+                 for slot, base in genome.carried)
+    return {"mains": mains, "links": links, "main_count": len(mains),
+            "link_count": len(genome.links), "hero": genome.hero_skill_id,
+            "psychic": genome.psychic_skill_id,
+            "transforms": [list(item) for item in genome.transforms],
+            "summary": " / ".join(str(item["race"]) for item in mains)}
+
+
+def _portfolio_block(portfolio, finalists, selected_index, specs):
+    """互补阵容包块：单套最佳 vs 互补包 Oracle 的对照 + 每套主打守阵标签。"""
+    block = dict(portfolio or {})
+    rows = []
+    for entry in block.get("selected") or ():
+        index = entry.get("index")
+        if isinstance(index, int) and 0 <= index < len(finalists):
+            item = finalists[index]
+        else:
+            item = {}
+        row = dict(entry)
+        row["rank_overall"] = item.get("rank")
+        row["signature"] = item.get("signature")
+        rows.append(row)
+    block["selected"] = rows
+    return block
+
+
+def _coverage_summary(portfolio_block, ranking):
+    """覆盖率摘要（与旧版 sweep 的 coverage_summary 字段口径兼容）。"""
+    best = ranking[0] if ranking else {}
+    block = portfolio_block or {}
+    return {
+        "best_single_cov50": int(best.get("coverage_50") or 0),
+        "best_single_cov70": int(best.get("coverage_70") or 0),
+        "best_single_rate70": round(float(best.get("coverage_70_rate") or 0.0), 9),
+        "best_single_weighted_wr": (block.get("single_best_weighted_wr")
+                                    if block else best.get("weighted_winrate")),
+        "oracle_cov70": int(block.get("portfolio_oracle_coverage_70_count") or 0),
+        "oracle_rate70": round(float(block.get("portfolio_oracle_coverage_70") or 0.0), 9),
+        "oracle_weighted_wr": block.get("portfolio_oracle_weighted_wr"),
+        "coverage_gain_pp": block.get("coverage_gain_pp"),
+        "oracle_gain_pp": block.get("oracle_gain_pp"),
+        "opponents": int(block.get("opponents") or 0) if block else 0,
+        "candidates": int(block.get("candidates") or len(ranking)) if block else len(ranking),
+        "selected": int(block.get("selected_count") or 0) if block else 0,
+    }
+
+
+__all__ = ["solve_single", "solve_pool", "load_defender", "load_pool_defenders",
+           "warm_start_genomes", "resolve_pool_solver", "SOLVER_BACKEND",
+           "SOLVER_ALIASES", "POOL_ALIASES", "POOL_PRESET_NAMES", "HOLDOUT_TOP_N"]

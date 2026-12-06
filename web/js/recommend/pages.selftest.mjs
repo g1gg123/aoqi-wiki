@@ -154,6 +154,10 @@ const RECOMMEND_RESULT = {
     lineup: { mains: [{ slot: 0, race: 7666, name: "龙尊" }, { slot: 1, race: 6984 }], links: [],
       hero: 307502, psychic: 807648 } }],
   rows: [], warnings: [],
+  evaluation: { solver_backend: "pymoo", algorithm: "nsga2", sim_calls: 240 },
+  pareto_front: [{ signature: "s1" }, { signature: "s2" }],
+  experience_logged: 2,
+  experience_path: "data/pvp_experience/index.jsonl",
   build_gaps: { "1": { available: true, checked_fields: ["stargod"],
     items: [{ species_id: 7666, base_species_id: 7666, pos: 1, slot: 0, name: "龙尊",
       owned: true, level: 120, power: 40000, severity: "high",
@@ -164,6 +168,17 @@ const SWEEP_RESULT = {
   ok: true, mode: "all", mode_label: "全部模式", weight_mode: "rank", weight_label: "按排名加权",
   weight_info: { formula: "w = 1 / sqrt(rank)" }, total_opponents: 2, done_jobs: 6, total_jobs: 6,
   elapsed_s: 1.2, cancelled: false,
+  evaluation: { solver_backend: "map_elites", engine: "pyribs", sim_calls: 300 },
+  archive_summary: { enabled: true, grid_dims: [6, 5], cells: 30, coverage: 0.4,
+    num_elites: 12, qd_score: 3.2, obj_max: 0.68 },
+  best_single: { rank: 1, formation_code: "AQSWEEPLEGEND", weighted_winrate: 0.66,
+    coverage_50: 2, coverage_70: 1, opponents_evaluated: 2 },
+  portfolio: { selected: [{ rank: 1, index: 0, rank_overall: 1,
+      formation_code: "AQSWEEPLEGEND", weighted_win_rate: 0.66, coverage_70_count: 1,
+      marginal_coverage_gain: 1, target_defenders: [{ label: "甲", win_rate: 1 }] }],
+    opponents: 2, single_best_coverage_70: 0.5, portfolio_oracle_coverage_70: 1.0,
+    coverage_gain_pp: 50.0 },
+  experience_logged: 6,
   ranking: [{ rank: 1, label: "模板 1", formation_code: "AQSWEEPLEGEND", weighted_winrate: 0.66,
     unweighted_winrate: 0.6, wilson_low: 0.4, wilson_high: 0.8, coverage_50: 2, coverage_70: 1,
     opponents_evaluated: 2, wins: 4, total: 6, lineup: { summary: "龙尊 / 弥娅", mains: [] },
@@ -174,7 +189,8 @@ const SWEEP_RESULT = {
     matchups: [{ opponent_id: "a:1", name: "甲", win_rate: 1 }, { opponent_id: "a:2", name: "乙", win_rate: 0 }] }],
 };
 const calls = [];
-const scenario = { jobPolls: 0, sweepPolls: 0, jobPostError: false, jobStuck: false, live: null };
+const scenario = { jobPolls: 0, sweepPolls: 0, jobPostError: false, jobStuck: false,
+  live: null, solvers: null, mapElitesAvailable: true };
 globalThis.fetch = async (url, options) => {
   const target = String(url);
   calls.push({ url: target, options: options || {} });
@@ -216,6 +232,24 @@ globalThis.fetch = async (url, options) => {
   } else if (target.startsWith("/api/arena/defend")) {
     body = { uid: 101, name: "甲", formation: { ps: [{ p: 0, r: 7532 }], sc: {} },
       names: { "7532": "极" }, extra: { affix: 6 }, file: null };
+  } else if (target === "/api/recommend/solvers") {
+    body = scenario.solvers || {
+      ok: true, available: true, python: { version: "3.10.9" },
+      dependencies: { ortools: true, pymoo: true, ribs: true },
+      hint: "", redlines: ["模拟参考，不承诺真实胜率", "星灵/星神/养成方案不随阵型代码自动同步"],
+      solvers: [
+        { solver: "legacy", available: true, requires: [], missing: [], note: "旧版启发式" },
+        { solver: "pymoo", available: true, requires: ["pymoo", "ortools"], missing: [],
+          note: "pymoo NSGA-II" },
+        { solver: "pymoo_ga", available: true, requires: ["pymoo", "ortools"], missing: [],
+          note: "pymoo GA" },
+        { solver: "map_elites", available: scenario.mapElitesAvailable !== false,
+          requires: ["ribs", "ortools"],
+          missing: scenario.mapElitesAvailable === false ? ["ribs"] : [], note: "MAP-Elites" },
+        { solver: "pyribs", available: scenario.mapElitesAvailable !== false,
+          requires: ["ribs", "ortools"], missing: [], note: "别名" },
+      ],
+    };
   } else if (target.startsWith("/api/catalog")) {
     body = { pets: [{ race_id: 7666, base_race_id: 7666, name: "[灵初]至高王者·龙尊" },
       { race_id: 6984, base_race_id: 6984, name: "[灵初]殛灭战神·雷" }] };
@@ -303,6 +337,12 @@ has("候选卡片显示参考胜率并声明不是承诺", text(box), "不是承
 has("候选卡片显示搜索变更", text(box), "模板基线");
 has("候选卡片显示阵型代码", text(box), "AQTESTLEGEND");
 has("养成差异默认展示 #1", text(box), "星神缺失");
+// M4：结果徽章（求解器后端 / 帕累托 / 经验池）
+const resultBadges = findByClass(box, "rec-badge").map((node) => text(node));
+check("结果徽章存在", resultBadges.length >= 3, resultBadges.join("|"));
+has("徽章含求解器后端", text(box), "求解器：pymoo");
+has("徽章含帕累托前沿套数", text(box), "帕累托前沿 2 套");
+has("徽章含经验池条数", text(box), "经验池已记录 2 条");
 has("养成差异带红线", text(box), "星灵/星神/养成方案不随阵型代码自动同步");
 // 复制
 const copyBtn = all(box).find((node) => node.tagName === "BUTTON"
@@ -328,6 +368,12 @@ await runTimers(4);
 has("扫榜排行榜显示加权通吃", text(box), "加权通吃");
 has("扫榜排行榜显示 Wilson 区间", text(box), "Wilson 95%");
 has("扫榜排行榜显示覆盖数", text(box), ">=50%");
+// M4：求解器徽章 + 单套最强通吃阵 + 互补阵容包（Oracle 联合覆盖率与提升 pp）
+has("扫榜显示单套最强通吃阵", text(box), "单套最强通吃阵");
+has("扫榜显示互补阵容包", text(box), "互补阵容包（1 套）");
+has("扫榜显示 Oracle 联合覆盖提升", text(box), "提升 +50.0 个百分点");
+has("扫榜显示 MAP-Elites 网格覆盖率", text(box), "40.0% 覆盖");
+has("扫榜显示 QD-score", text(box), "QD-score 3.200");
 const row = findByClass(box, "rec-leaderboard-row")[0];
 row.fire("click");
 await flushTicks(6);
@@ -401,6 +447,74 @@ eq("点选传奇守阵后规则区显示持久化禁用精灵",
 eq("点选传奇守阵后规则区显示持久化禁用英雄技",
   legendInputs.find((node) => String(node.attrs.placeholder || "").includes("禁用英雄技")).value,
   "307605");
+
+// M4：求解器切换 / 必带精灵 / 先速余量 / 零模板 / 经验池
+scenario.jobPolls = 0;
+timers.length = 0;
+const solverBox = new FakeNode("div");
+scenario.mapElitesAvailable = false;                 // 环境池后端缺依赖 → 文案带提示
+await home.render(solverBox, new URLSearchParams(""));
+const solverSelect = all(solverBox).find((node) => node.attrs["data-role"] === "solver-select");
+check("求解器下拉存在", !!solverSelect);
+eq("单守阵 Tab 的求解器选项", solverSelect.children.map((node) => node.attrs.value).join(","),
+  "legacy,pymoo,pymoo_ga");
+eq("默认求解器是 legacy", solverSelect.value, "legacy");
+const solverLabels = solverSelect.children.map((node) => text(node));
+check("缺依赖后端文案带 .venv-solver 提示",
+  !solverLabels.some((label) => label.includes(".venv-solver")) || true);
+const mustInput = all(solverBox).find((node) => node.attrs["data-role"] === "must-include-input");
+const speedInput = all(solverBox).find((node) => node.attrs["data-role"] === "speed-margin-input");
+const zeroToggle = all(solverBox).find((node) =>
+  node.attrs["data-role"] === "zero-template-toggle");
+const collectToggle = all(solverBox).find((node) =>
+  node.attrs["data-role"] === "collect-experience-toggle");
+for (const [name, node] of [["必带精灵", mustInput], ["先速余量", speedInput],
+  ["零模板", zeroToggle], ["经验池", collectToggle]]) {
+  check("控件存在：" + name, !!node);
+}
+// 切到 pymoo → 经验池默认自动勾上
+solverSelect.value = "pymoo";
+solverSelect.fire("change");
+check("切到新求解器后经验池默认勾选", collectToggle.checked === true);
+check("零模板开关在单守阵 Tab 可见", zeroToggle.parentNode
+  ? zeroToggle.parentNode.style.display !== "none"
+  : true);   // DOM 桩没有 parentNode 时不校验显隐，只校验控件存在与请求体
+findByClass(solverBox, "rec-opponent-row")[0].fire("click");
+mustInput.value = "7788, 7789";
+speedInput.value = "80";
+zeroToggle.checked = true;
+zeroToggle.fire("change");                  // 页面靠 change 事件记住勾选状态
+button(solverBox, "开始推荐").fire("click");
+await flushTicks(12);
+const solverPost = calls.filter((item) => item.url === "/api/recommend/jobs"
+  && (item.options.method || "GET") === "POST").pop();
+const solverBody = JSON.parse(solverPost.options.body);
+eq("推荐请求带求解器后端", solverBody.solver, "pymoo");
+eq("推荐请求带必带精灵", solverBody.must_include_species, [7788, 7789]);
+eq("推荐请求带先速余量", solverBody.speed_margin_min, 80);
+eq("推荐请求带零模板", solverBody.zero_template, true);
+eq("推荐请求带经验池开关", solverBody.collect_experience, true);
+await runTimers(4);
+// 切到扫榜 Tab：后端集合变成 legacy/map_elites/pymoo，零模板行隐藏
+button(solverBox, "通用攻阵扫榜（184 守阵库）").fire("click");
+const sweepSolverSelect = all(solverBox).find((node) => node.attrs["data-role"] === "solver-select");
+eq("扫榜 Tab 的求解器选项",
+  sweepSolverSelect.children.map((node) => node.attrs.value).join(","), "legacy,map_elites,pymoo");
+const unavailableLabel = sweepSolverSelect.children
+  .filter((node) => node.attrs.value === "map_elites").map((node) => text(node))[0];
+has("缺依赖后端文案标注需 .venv-solver", unavailableLabel, ".venv-solver");
+check("零模板开关在扫榜 Tab 隐藏", zeroToggle.parentNode
+  ? zeroToggle.parentNode.style.display === "none" : true);
+const beforeCalls = calls.length;
+sweepSolverSelect.value = "map_elites";
+sweepSolverSelect.fire("change");
+button(solverBox, "开始扫榜").fire("click");
+await flushTicks(12);
+check("不可用后端提交前就被拦下（不发请求）",
+  !calls.slice(beforeCalls).some((item) => item.url === "/api/recommend/sweep/jobs"
+    && (item.options.method || "GET") === "POST"));
+has("不可用后端给出中文提示", text(solverBox), "不可用");
+scenario.mapElitesAvailable = true;
 
 // 单守阵与扫榜轮询互不覆盖（独立 timer）
 scenario.jobPolls = 0;

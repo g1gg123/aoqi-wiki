@@ -1,0 +1,22 @@
+# PVP 求解器（M1 起）专用依赖 —— 必须装在 .venv-solver（Python 3.10）里，
+# 不要装进默认 Python 3.8 环境：ortools / pymoo / ribs 均已不支持 3.8。
+# 用法：
+#   uv venv .venv-solver --python "C:\\Users\\86198\\AppData\\Local\\Programs\\Python\\Python310\\python.exe"
+#   uv pip install --python .venv-solver\\Scripts\\python.exe -r requirements-solver.txt
+
+# OR-Tools：第 1 层声明式约束核（CP-SAT 从零采样 + 最小编辑距离修复）
+ortools>=9.8
+# pymoo：第 2 层默认优化器（NSGA-II / GA，M2 起）
+pymoo>=0.6
+# pyribs（GitHub icaros-usc/pyribs）在 PyPI 上的包名是 **ribs**，pip 上的 `pyribs` 是
+# 另一个同名空壳（最高只有 0.0.2），装错会直接 ImportError。
+# ribs 0.12 起强制 numpy>=2，与 pymoo / ortools 的 numpy 1.x 口径打架；
+# 这里钉 ribs<0.10（解析到 0.8.3）+ numpy<2，是三者目前唯一能同时装上的组合。
+ribs>=0.7,<0.10
+# numpy 钉在 1.x：numpy 2.x 与 pymoo/ribs 的 ABI 兼容仍有隐患
+numpy<2
+scipy
+# 与既有引擎共用的运行期依赖（保持与 requirements.txt 一致的下限）
+requests>=2.24
+openpyxl>=3.0
+pytest>=8.0

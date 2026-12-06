@@ -1,0 +1,803 @@
+# -*- coding: utf-8 -*-
+"""pymoo NSGA-II / GA 求解器封装（第 2 层：开源黑盒优化）。
+
+设计规格：`docs/superpowers/specs/2026-12-06-pvp-open-source-solver-design.md` §3 / §4.3 / §6 M2。
+
+**批评估是性能命门**：`pymoo` 每代产出的整代候选（`pop_size` 套）必须**一次性**丢进
+`EvalPool` 并行跑完，绝不能一套一套串行提交——那样 16 个 Worker 会有 15 个在空转。
+因此 `Problem(elementwise=False)` 的 `_evaluate(self, X, out)` 直接调
+`objective.evaluate_batch(...)` 拿整代矩阵。
+
+**进化后的三段收尾**（与旧版 `recommend.py` 的口径对齐）：
+
+1. **候选合并**：帕累托前沿 + 历史最优非重复候选 + 优质热启动精英，按粗筛 `rank_score` 排序，
+   给「纯热启动」留固定席位（防搜索把旧模板的强下限整体挤掉）；
+2. **精评**：Top `fine_top_k` 跑到全量 `fine_seeds`（粗筛跑过的种子由打分器缓存直接复用，
+   不重复花预算）；
+3. **定序 + 独立验证**：Top `refine_top_k` 再补 `refine_seeds` 颗定序种子，最后按
+   `recommend_eval.sort_key` 排序；`holdout_seeds > 0` 时在**严格不交**的 holdout 种子上
+   独立验证 Top-N。
+
+**同预算对标**：`max_sim_calls` 是硬上限（打在 `SimulatorScorer` 上），`evaluation.sim_calls`
+给出真实执行场次——A/B 对照就靠这两个数保证「同预算」。
+
+**Python 3.8 语法红线**：不写运行时 `list[int]`、不用 `match` / `str.removeprefix`。
+"""
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .genome import LineupGenome
+from .objectives import DefenderSpec, SingleDefenderObjective
+from .operators import (LineupCrossover, LineupDuplicateElimination, LineupMutation,
+                        LineupRepair, LineupSampling, genome_array, genomes_of,
+                        DEFAULT_OPERATOR_WEIGHTS, DEFAULT_WARM_RATIO)
+from .scorer import EvalBudget, ScoreResult
+
+_LOG = logging.getLogger(__name__)
+
+#: 热启动粗筛**成功后**的初始种群热启动占比（留给冷启动 15% 保探索广度）。
+#:
+#: 依据（2026-12-06 实测）：粗筛已经把「能赢的骨架」实测排到最前，此时还按 `warm_ratio=0.5`
+#: 把一半席位让给未评分的 CP-SAT 冷启动阵，等于主动放弃这些胜率——fast 档因此仍报 0%。
+WARM_RATIO_SCREENED = 0.85
+
+try:
+    import numpy as np
+    from pymoo.algorithms.moo.nsga2 import NSGA2
+    from pymoo.algorithms.soo.nonconvex.ga import GA
+    from pymoo.core.problem import Problem
+    from pymoo.optimize import minimize
+    HAS_PYMOO = True
+except Exception:                                       # noqa: BLE001 - 缺依赖时只留常量
+    np = None                                           # type: ignore
+    NSGA2 = GA = minimize = None                        # type: ignore
+
+    class Problem(object):                              # type: ignore
+        """缺 pymoo 时的占位基类（保证模块级 `class LineupProblem(Problem)` 能导入）。
+
+        **Python 3.8 无依赖红线**：本模块必须能在没有 pymoo 的环境里被 import——否则
+        `aoqi_sim.solver.engine_pymoo` 一导入就 TypeError，整个包不可用。真正求解时
+        `solve()` 会先检查 `HAS_PYMOO` 并抛出带安装提示的异常。
+        """
+
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("缺少 pymoo：请用 .venv-solver 环境运行求解器")
+
+    HAS_PYMOO = False
+
+#: 求解器预设档位（仿真总预算量级与 `recommend_candidates.PRESETS` 对齐）：
+#:
+#: - 粗筛预算 ≈ `pop_size × (1 + n_gen) × coarse_seeds`（初始种群 + 每代子代）；
+#: - 精评预算 ≈ `fine_top_k × (fine_seeds − coarse_seeds)`；
+#: - 定序预算 ≈ `refine_top_k × refine_seeds`。
+#:
+#: fast ≈ 250 场、standard ≈ 950 场、deep ≈ 2100 场（旧版同档位分别约 110 / 970 / 1350，
+#: 单看标准档与 deep 档「同量级」，fast 档给多一点是因为新求解器的多样性更依赖初始种群）。
+SOLVER_PRESETS = {
+    # fast：`max_sim_calls` 从 280 提到 460——热启动粗筛（1 颗种子 × ~90 套 = 90 场）
+    # 必须先付，否则强骨架抽不到（实测 2026-12-06：200 场预算下 pymoo 0%、旧版 100%）。
+    # 460 场的构成：粗筛 90 + 进化 16×5×3 = 240 + 精评 6×5 = 30 + 定序 4×4 = 16，仍与旧版
+    # fast 档（实测 84–200 场）同量级，且 `max_sim_calls` 仍然是硬上限。
+    # fast 档（2026-12-06 调优第二轮）：
+    # - `fine_seeds` 8 → 10、`refine_seeds` 4 → 10：第 1 轮实测第 4 条守阵 top1 只差 3pp
+    #   但 top3 差 59pp，根因是「第 2/3 名只跑过 8 颗种子、排序分辨率不够」，被随机波动排上来；
+    # - `fine_top_k` 6 → 8：多留两套进精评，给 Top3 更多候选可挑；
+    # - `max_sim_calls` 460 不变（仍与旧版 fast 档 76–103 场同量级，且是硬上限）。
+    # fast 档（2026-12-06 调优第三轮，由实测数据驱动）：
+    #
+    # 第 4 条守阵暴露的真实缺口：8 套晋级候选里 7 套在**精评 20 颗种子**上是 0/20，只在
+    # 2 颗粗筛种子上侥幸全胜；`fine_seeds` 太小时「弱候选」区分不出来。因此把精评种子
+    # 拉到 15 颗、精评套数压到 6（预算不涨），让进榜的每一套都真的被量过。
+    #
+    # 预算记账：热启动粗筛 60 套 × 2 颗 = 120 场；进化 16×4×2 = 128 场；精评 6×(15−2) = 78 场；
+    # 定序 4×(25−15) = 40 场 → 合计约 366 场，硬上限 460 场。
+    "fast": {"pop_size": 16, "n_gen": 4, "coarse_seeds": 2, "fine_top_k": 6,
+             "fine_seeds": 15, "refine_top_k": 4, "refine_seeds": 25,
+             "max_sim_calls": 460, "history_size": 40},
+    "standard": {"pop_size": 20, "n_gen": 6, "coarse_seeds": 3, "fine_top_k": 14,
+                 "fine_seeds": 30, "refine_top_k": 5, "refine_seeds": 30,
+                 "max_sim_calls": 1000, "history_size": 80},
+    "deep": {"pop_size": 28, "n_gen": 9, "coarse_seeds": 5, "fine_top_k": 20,
+             "fine_seeds": 30, "refine_top_k": 8, "refine_seeds": 30,
+             "max_sim_calls": 2400, "history_size": 140},
+}
+PRESET_NAMES = ("fast", "standard", "deep")
+
+#: 精评里为「纯热启动（模板/守阵迁移）」保留的席位下限（与 `recommend.TEMPLATE_ELITE_QUOTA` 同口径）
+WARM_ELITE_QUOTA = 3
+
+#: `algorithm` 的合法取值（`nsga2` 多目标 / `ga` 单目标）
+ALGORITHMS = ("nsga2", "ga")
+
+
+# ---------------------------------------------------------------- 配置
+
+@dataclass
+class PymooSolverConfig:
+    """一次求解的全部旋钮（字段与设计规格 §6 M2 一致）。
+
+    `max_rounds` 是引擎的回合上限（None = 引擎默认 20）；`max_sim_calls` 是硬仿真预算上限，
+    与旧版 A/B 对照时把它设成旧版实测场次即可保证「同预算」。
+    """
+
+    algorithm: str = "nsga2"
+    pop_size: int = 20
+    n_gen: int = 6
+    coarse_seeds: int = 3
+    fine_top_k: int = 14
+    fine_seeds: int = 30
+    refine_top_k: int = 5
+    refine_seeds: int = 30
+    seed_base: int = 0
+    holdout_seeds: int = 0
+    holdout_seed_start: int = 1000
+    zero_template: bool = False
+    warm_ratio: float = DEFAULT_WARM_RATIO
+    #: 热启动粗筛：模板/守阵迁移候选通常有 60–120 套，而初始种群只有 `pop_size`；
+    #: 直接随机取样会**抽不到真正的强骨架**（实测 2026-12-06：旧版 holdout 100% 的那套
+    #: 骨架在 90 套热启动里排第 20/21/51，随机取 10 套必然漏掉，新求解器当场掉到 0%）。
+    #: 开启后先把全部热启动候选跑一遍，按 `rank_score` 排好序再交给采样器。
+    warm_screen: bool = True
+    #: **热启动粗筛专用种子数**（与 `coarse_seeds` 解耦）。
+    #:
+    #: 为什么单列：热启动筛选的目标是「在这 60–120 套里挑出强骨架」。
+    #:
+    #: **但单颗种子会放进「运气型」候选**（实测 2026-12-06：`warm_screen_seeds=1` 时
+    #: 第 2/3 名候选在粗筛种子 0 上是 1.0，到 30 颗 holdout 上却是 **0/30**——典型的
+    #: 种子过拟合，直接把 Top3 均值从 0.833 拉到 0.244）。
+    #: 现在用 2 颗种子：既够快（2 颗 × 60 套 = 120 场，仍在 `warm_screen_ratio` 预算内），
+    #: 又能把「只能赢 1 颗种子的阵」挡在精英池外面。
+    warm_screen_seeds: int = 2
+    #: 热启动粗筛最多占用总仿真预算的多少（默认 0.6：标准档 1000 场给 600 场，
+    #: fast 档 200 场给 120 场——刚好够 1 颗种子覆盖 ~120 套热启动候选）
+    warm_screen_ratio: float = 0.6
+    rng_seed: int = 42
+    max_rounds: Optional[int] = None
+    max_sim_calls: Optional[int] = 1000
+    preset: str = "standard"
+    workers: int = 1
+    history_size: int = 80
+    operator_weights: Dict[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_OPERATOR_WEIGHTS))
+
+    def validate(self):
+        """参数自检（中文原因）；非法值直接抛 ValueError，绝不在求解中途才炸。"""
+        if self.algorithm not in ALGORITHMS:
+            raise ValueError("algorithm 只能是：%s（收到 %r）"
+                             % ("、".join(ALGORITHMS), self.algorithm))
+        for name in ("pop_size", "n_gen", "coarse_seeds", "fine_top_k", "fine_seeds",
+                     "refine_top_k", "refine_seeds", "history_size"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError("%s 应为非负整数（收到 %r）" % (name, value))
+        if self.pop_size < 2:
+            raise ValueError("pop_size 至少 2（收到 %d）" % self.pop_size)
+        if self.n_gen < 1:
+            raise ValueError("n_gen 至少 1（收到 %d）" % self.n_gen)
+        if self.coarse_seeds < 1:
+            raise ValueError("coarse_seeds 至少 1（收到 %d）" % self.coarse_seeds)
+        if self.fine_seeds < self.coarse_seeds:
+            raise ValueError("fine_seeds（%d）不能小于 coarse_seeds（%d）"
+                             % (self.fine_seeds, self.coarse_seeds))
+        if self.holdout_seeds < 0:
+            raise ValueError("holdout_seeds 不能为负数（收到 %d）" % self.holdout_seeds)
+        if not 0.0 <= float(self.warm_ratio) <= 1.0:
+            raise ValueError("warm_ratio 应在 0–1（收到 %r）" % (self.warm_ratio,))
+        if not 0.0 <= float(self.warm_screen_ratio) <= 1.0:
+            raise ValueError("warm_screen_ratio 应在 0–1（收到 %r）" % (self.warm_screen_ratio,))
+        if isinstance(self.warm_screen_seeds, bool) or not isinstance(self.warm_screen_seeds, int) \
+                or self.warm_screen_seeds < 1:
+            raise ValueError("warm_screen_seeds 应为正整数（收到 %r）" % (self.warm_screen_seeds,))
+        self.search_seeds();        # 顺带做一次种子不交校验，早失败早报错
+        return self
+
+    # ---- 种子分区（搜索期 与 holdout 严格不交）----
+
+    def search_span(self):
+        """搜索期种子区间长度：`max(coarse_seeds, fine_seeds + refine_seeds)`。"""
+        return max(int(self.coarse_seeds),
+                   int(self.fine_seeds) + int(self.refine_seeds))
+
+    def search_seeds(self):
+        """搜索期种子全集（粗筛 / 精评 / 定序都从这里取），与 holdout 严格不交。
+
+        重叠时抛 ValueError——这是设计规格 §7 的第二条硬红线（防种子过拟合），
+        不能只在文档里写、必须在代码里炸。
+        """
+        base = int(self.seed_base or 0)
+        span = self.search_span()
+        search = list(range(base, base + span))
+        holdout_count = int(self.holdout_seeds or 0)
+        start = int(self.holdout_seed_start if self.holdout_seed_start is not None else 1000)
+        holdout = list(range(start, start + holdout_count))
+        overlap = sorted(set(search) & set(holdout))
+        if overlap:
+            raise ValueError(
+                "holdout 种子与搜索期种子有交集（%d 颗：%d–%d）：搜索期 %d–%d，holdout %d–%d。"
+                "holdout 起点必须 ≥ %d"
+                % (len(overlap), min(overlap), max(overlap),
+                   base, base + span - 1, start, start + holdout_count - 1, base + span))
+        return search, holdout
+
+    def stage_seeds(self):
+        """三段种子：`(粗筛, 精评累计, 定序累计)`——后者都是**前缀**而不是增量。"""
+        search, _holdout = self.search_seeds()
+        coarse = search[:int(self.coarse_seeds)]
+        fine = search[:int(self.fine_seeds)]
+        refine = search[:int(self.fine_seeds) + int(self.refine_seeds)]
+        return coarse, fine, refine
+
+    @classmethod
+    def from_preset(cls, preset="standard", **overrides):
+        """档位预设 + 逐项覆写 → 配置对象（非法档位/未知字段立刻报错）。"""
+        if preset not in SOLVER_PRESETS:
+            raise ValueError("求解器预算档位只能是：%s（收到 %r）"
+                             % ("、".join(PRESET_NAMES), preset))
+        values = dict(SOLVER_PRESETS[preset])
+        values["preset"] = preset
+        for key in list(overrides):
+            value = overrides[key]
+            if value is None:
+                continue
+            if key not in values and key not in cls.__dataclass_fields__:
+                raise ValueError("未知求解器参数 %r" % (key,))
+            values[key] = value
+        return cls(**values).validate()
+
+# ---------------------------------------------------------------- pymoo 问题适配
+
+class LineupProblem(Problem):
+    """把「基因组 → 目标矩阵」包装成 pymoo 的最小化问题（`elementwise=False`）。
+
+    `n_var=1`：一列就够，值是 `LineupGenome` 对象（`dtype=object`）。
+    `_evaluate` 收到的是**整代**候选，一次性交给 `objective.evaluate_batch`——
+    这是「单次批量提交」的实现位置，改成逐条循环就会白烧 90% 的并行度。
+    """
+
+    def __init__(self, objective, n_obj=2, recorder=None):
+        super().__init__(n_var=1, n_obj=int(n_obj), n_ieq_constr=0, elementwise=False)
+        self.objective = objective
+        self.recorder = recorder
+        self.batches = 0
+        self.batch_sizes = []
+        self.results = []
+
+    def _evaluate(self, X, out, *args, **kwargs):
+        """整代批量求值：`X` 形状 `(n, 1)`，`out["F"]` 形状 `(n, n_obj)`。"""
+        genomes = genomes_of(X)
+        self.batches += 1
+        self.batch_sizes.append(len(genomes))
+        budget = self.recorder.budget_for("search") if self.recorder is not None \
+            else EvalBudget(seeds=(0,))
+        matrix, results = self.objective.evaluate_batch(genomes, budget)
+        if self.recorder is not None:
+            for result in results:
+                self.recorder.note(result, stage="search")
+        self.results.extend(results)
+        out["F"] = np.array(matrix, dtype=float)
+
+
+# ---------------------------------------------------------------- 求解结果
+
+@dataclass
+class SolverRun:
+    """一次求解的原始产出（`runner` 负责把它变成报告）。"""
+
+    candidates: List[Dict[str, Any]] = field(default_factory=list)
+    pareto: List[Dict[str, Any]] = field(default_factory=list)
+    scores: Dict[str, ScoreResult] = field(default_factory=dict)
+    coarse_scores: Dict[str, ScoreResult] = field(default_factory=dict)
+    fine_scores: Dict[str, ScoreResult] = field(default_factory=dict)
+    finalists: List[Dict[str, Any]] = field(default_factory=list)
+    holdout: Optional[Dict[str, Any]] = None
+    search_stats: Dict[str, Any] = field(default_factory=dict)
+    timings: Dict[str, float] = field(default_factory=dict)
+    evaluation: Dict[str, Any] = field(default_factory=dict)
+
+
+class CandidateRecorder(object):
+    """进化过程记录：每套**评估过的**候选留一条轻量记录（去重 + 分段预算记账）。
+
+    只存 `signature / genome / source` 与各阶段的 `ScoreResult`，不存事件日志；
+    `history_size` 控制精评候选池的上限（帕累托前沿另外单独保留）。
+    """
+
+    def __init__(self, coarse_budget, search_budget, history_size=80):
+        self.coarse_budget = coarse_budget
+        self.search_budget = search_budget
+        self.history_size = max(1, int(history_size or 1))
+        self.order: List[str] = []
+        self.entries: Dict[str, Dict[str, Any]] = {}
+        self.stage_calls = {"search": 0, "fine": 0, "holdout": 0}
+
+    def budget_for(self, stage):
+        """按阶段取预算（进化期用 `coarse_seeds`，精评期用 `fine_seeds`）。"""
+        return self.search_budget if stage == "fine" else self.coarse_budget
+
+    def note(self, result, stage="search", source="search"):
+        """记录一次打分（同签名只保留最新一次，并把阶段结果分桶）。"""
+        signature = result.signature or (
+            result.genome.signature() if result.genome is not None else "")
+        if not signature:
+            return
+        entry = self.entries.get(signature)
+        if entry is None:
+            entry = {"signature": signature, "genome": result.genome,
+                     "code": result.code, "source": source,
+                     "stage": stage, "result": None, "fine": None}
+            self.order.append(signature)
+            self.entries[signature] = entry
+        if result.code:
+            entry["code"] = result.code
+        if stage == "fine":
+            entry["fine"] = result
+        else:
+            entry["result"] = result
+        self.stage_calls[stage] = self.stage_calls.get(stage, 0) + 1
+        self._trim()
+
+    def _trim(self):
+        """超出 `history_size` 时丢掉最早的**非帕累托**记录（帕累托另存，不受影响）。"""
+        excess = len(self.order) - self.history_size
+        if excess <= 0:
+            return
+        for signature in list(self.order[:excess]):
+            self.order.remove(signature)
+            self.entries.pop(signature, None)
+
+    def best(self, limit):
+        """按阶段得分排序取前 `limit` 条（`fine` 优先，其次 `search`）。"""
+        rows = []
+        for signature in self.order:
+            entry = self.entries.get(signature)
+            if not entry:
+                continue
+            result = entry.get("fine") or entry.get("result")
+            if result is None or not result.is_valid():
+                continue
+            row = result.row()
+            row["genome"] = entry.get("genome")
+            row["stage"] = "fine" if entry.get("fine") is not None else "search"
+            row["source"] = entry.get("source") or "search"
+            row["candidate_code"] = entry.get("code") or result.code
+            rows.append(row)
+        from .. import recommend_eval as eval_mod
+
+        rows.sort(key=lambda row: eval_mod.sort_key(row))
+        return rows[:max(0, int(limit))]
+
+    def summary(self):
+        """进化过程的记账（报告用）。"""
+        return {"evaluated": len(self.order), "stage_calls": dict(self.stage_calls),
+                "budget": {"coarse_seeds": list(self.coarse_budget.seeds),
+                           "fine_seeds": list(self.search_budget.seeds)}}
+
+
+# ---------------------------------------------------------------- 求解主流程
+
+def solve(objective, model, config, warm_genomes=(), search_context=None,
+          scorer=None, defenders=None, heldout=None, progress=None, log=None):
+    """跑完整条 NSGA-II / GA 流程 → `SolverRun`（不做报告，不做 holdout 之外的 IO）。
+
+    参数：
+
+    - `objective`：`SingleDefenderObjective` / `MetaPoolObjective`；
+    - `model`：`ConstraintModel`（采样 + 修复 + 合法化）；
+    - `warm_genomes`：热启动基因组（`zero_template=True` 时忽略）；
+    - `scorer`：打分器（缺省用目标自带的那一个）；
+    - `heldout`：可选的独立验证回调 `fn(finalists, seeds) -> dict`。
+
+    返回的 `SolverRun.candidates` 已按 `recommend_eval.sort_key` 定序（第 1 名在前）。
+    """
+    if not HAS_PYMOO:
+        raise RuntimeError("缺少 pymoo：请用 .venv-solver 环境运行求解器"
+                           "（uv pip install -r requirements-solver.txt）")
+    config = config.validate() if isinstance(config, PymooSolverConfig) else config
+    log = log or (lambda *_a, **_k: None)
+    progress = progress or (lambda *_a, **_k: None)
+    started = time.perf_counter()
+    run = SolverRun()
+    coarse_seeds, fine_seeds, refine_seeds = config.stage_seeds()
+    _search, holdout_seed_list = config.search_seeds()
+    coarse_budget = EvalBudget(seeds=tuple(coarse_seeds), max_rounds=config.max_rounds,
+                               stage="search")
+    fine_budget = EvalBudget(seeds=tuple(fine_seeds), max_rounds=config.max_rounds,
+                             stage="fine")
+    refine_budget = EvalBudget(seeds=tuple(refine_seeds), max_rounds=config.max_rounds,
+                               stage="fine")
+    recorder = CandidateRecorder(coarse_budget, fine_budget,
+                                 history_size=config.history_size)
+    target = scorer if scorer is not None else objective.scorer
+    single = config.algorithm == "ga" or getattr(objective, "single_objective", False)
+    if single and getattr(objective, "single_objective", False) is False:
+        objective.single_objective = True
+
+    # ---- 初始种群：热 + 冷 ----
+    phase = time.perf_counter()
+    progress("生成候选（热启动 %s + CP-SAT 冷启动）…"
+             % ("关闭（零模板）" if config.zero_template
+                else "%d%%" % int(round(100 * float(config.warm_ratio))),))
+    # 本体口径的合法性判定上下文（`is_legal_genome` 用；缺了会退回皮肤口径，把强骨架误判）
+    roster = getattr(model, "roster", None)
+    src = getattr(model, "src", None)
+    # ---- 热启动粗筛（关键：强骨架必须先被看见）----
+    # 模板/守阵迁移通常有 60–120 套，而初始种群只有 `pop_size`；不粗筛就随机取样的话，
+    # 真正的强骨架有极大概率被漏掉（实测 2026-12-06：旧版 holdout 100% 的那套骨架在 90 套
+    # 热启动里排第 20/21/51，随机取 10 套必然漏，新求解器当场从 100% 掉到 0%）。
+    # 这里用 `coarse_seeds` 把全部热启动候选跑一遍（预算受 `warm_screen_ratio` 约束），
+    # 按 `rank_score` 排序后把最强的一批排到最前面，`LineupSampling` 再按顺序取。
+    warm_genomes, warm_screen = _screen_warm_start(target, objective, warm_genomes, config,
+                                                   recorder, progress)
+    # 粗筛已经给出「谁最强」的实测排序，**就该让它占满初始种群**：
+    # 旧口径 `warm_ratio=0.5` 意味着另外一半是未评分的 CP-SAT 冷启动，等于把
+    # 「已经证明能赢的骨架」换成「完全没打过的新阵」，实测 fast 档因此仍然 0%（2026-12-06）。
+    # 粗筛成功时把热启动占比抬到 0.85（仍留 15% 冷启动保持探索广度）；粗筛没跑时保持用户值。
+    if warm_screen.get("enabled") and warm_screen.get("evaluated"):
+        config.warm_ratio = max(float(config.warm_ratio), WARM_RATIO_SCREENED)
+    run.search_stats["warm_screen"] = dict(warm_screen)
+    if warm_screen.get("enabled"):
+        progress("热启动粗筛：%d 套按 rank_score 排序（评估 %d 套，最好胜率 %.0f%%）"
+                 % (warm_screen.get("candidates") or 0, warm_screen.get("evaluated") or 0,
+                    100.0 * float(warm_screen.get("best_win_rate") or 0.0)))
+    sampling = LineupSampling(model, warm_genomes=warm_genomes,
+                              zero_template=config.zero_template,
+                              warm_ratio=config.warm_ratio, seed=config.rng_seed, log=log,
+                              roster=roster, src=src)
+    crossover = LineupCrossover(model, search_context=search_context,
+                                seed=config.rng_seed, log=log)
+    mutation = LineupMutation(model, search_context=search_context,
+                              operator_weights=config.operator_weights,
+                              seed=config.rng_seed, log=log)
+    repair = LineupRepair(model, seed=config.rng_seed, log=log, roster=roster, src=src)
+    duplicate = LineupDuplicateElimination()
+
+    problem = LineupProblem(objective, n_obj=(1 if single else 2), recorder=recorder)
+    if single:
+        algorithm = GA(pop_size=config.pop_size, sampling=sampling, crossover=crossover,
+                       mutation=mutation, repair=repair, eliminate_duplicates=duplicate,
+                       n_offsprings=config.pop_size)
+    else:
+        algorithm = NSGA2(pop_size=config.pop_size, sampling=sampling,
+                          crossover=crossover, mutation=mutation, repair=repair,
+                          eliminate_duplicates=duplicate, n_offsprings=config.pop_size)
+    # **必须 `copy_algorithm=False`**：`pymoo.minimize` 默认会 `deepcopy(algorithm)`，
+    # 于是真正跑进化的是**副本**，我们持有的 `sampling / crossover / mutation / repair`
+    # 统计全部停在 0（实测 2026-12-06：明明采样了 16 套，报告里 `warm_requested` 还是 0，
+    # 一度被误判成「算子没被调用」）。关掉拷贝后统计与行为都回到我们手里这份对象上。
+    result = minimize(problem, algorithm, ("n_gen", int(config.n_gen)),
+                      seed=int(config.rng_seed), verbose=False, copy_algorithm=False)
+    run.timings["evolve"] = time.perf_counter() - phase
+    run.search_stats["batches"] = problem.batches
+    run.search_stats["batch_sizes"] = list(problem.batch_sizes)
+    run.search_stats["pop_size"] = int(len(result.pop)) if result.pop is not None else 0
+    run.search_stats["algorithm"] = config.algorithm
+    progress("搜索完成：%d 代、%d 次批量评估（每批最多 %d 套），已评估 %d 套候选"
+             % (int(config.n_gen), problem.batches,
+                max(problem.batch_sizes or [0]), len(recorder.order)))
+
+    # ---- 帕累托前沿（F 已被取负，这里翻回正数）----
+    pareto = []
+    if result.pop is not None and result.F is not None:
+        # `res.F` 在 pymoo 0.6 里可能只对 `opt` 子集给出（NSGA-II 的非支配解），
+        # 与 `result.pop` 长度不一定相等；这里按「有 F 的行数」截取，绝不假设等长。
+        matrix = np.atleast_2d(np.array(result.F, dtype=float))
+        rows = min(len(result.pop), len(matrix))
+        if rows < len(result.pop):
+            progress("帕累托前沿：%d 套非支配解（种群 %d 套）"
+                     % (rows, len(result.pop)))
+        for index in range(rows):
+            individual = result.pop[index]
+            genome = individual.X[0] if isinstance(individual.X, (list, np.ndarray)) \
+                else individual.X
+            if not isinstance(genome, LineupGenome):
+                continue
+            entry = {"signature": genome.signature(), "genome": genome,
+                     "objectives": [-float(value) for value in matrix[index]]}
+            pareto.append(entry)
+        run.pareto = list(pareto)
+        for entry in pareto:
+            score = recorder.entries.get(entry["signature"])
+            if score and score.get("result") is not None:
+                run.coarse_scores[entry["signature"]] = score["result"]
+
+    # ---- 候选合并：帕累托 + 历史最优 + 热启动精英 ----
+    phase = time.perf_counter()
+    finalists = _merge_finalists(recorder, pareto, warm_genomes, config)
+    run.finalists = finalists
+    progress("精评：%d 套晋级到 %d 颗种子…" % (len(finalists), len(fine_seeds)))
+
+    # ---- 精评 ----
+    # **两次精评**（2026-12-06 调优）：
+    # 第一轮把 `fine_top_k` 套跑到 `fine_seeds`；第二轮把**根据精评分数重排后的** Top
+    # `refine_top_k` 再跑到 `refine_seeds`。旧口径两轮用的都是「粗筛分数选出来的同一批」，
+    # 结果「靠 1–2 颗种子运气上位」的候选照样排在 Top3 里（实测第 4 条守阵 Top2/Top3 到
+    # 30 颗 holdout 上是 0/30）。现在第二轮严格按**精评后**的分数挑人，把运气候选挤下去。
+    if finalists and len(fine_seeds) > len(coarse_seeds):
+        genomes = [item["genome"] for item in finalists]
+        results = _score(target, genomes, objective, fine_budget)
+        for item, score in zip(finalists, results):
+            item["fine"] = score
+            recorder.note(score, stage="fine", source=item.get("source") or "search")
+            run.fine_scores[score.signature] = score
+    for item in finalists:
+        item["score"] = item.get("fine") or item.get("score")
+    run.timings["fine"] = time.perf_counter() - phase
+
+    # ---- 定序：Top refine_top_k 再补定序种子 ----
+    phase = time.perf_counter()
+    ranked = _rank(finalists)
+    refine_rows = ranked[:max(0, int(config.refine_top_k))]
+    if refine_rows and len(refine_seeds) > len(fine_seeds):
+        genomes = [item["genome"] for item in refine_rows]
+        results = _score(target, genomes, objective, refine_budget)
+        for item, score in zip(refine_rows, results):
+            item["score"] = score
+            recorder.note(score, stage="fine", source=item.get("source") or "search")
+            run.fine_scores[score.signature] = score
+        ranked = _rank(finalists)
+    run.timings["refine"] = time.perf_counter() - phase
+
+    # ---- holdout 独立验证（严格不交的种子）----
+    if holdout_seed_list and ranked and heldout is not None:
+        phase = time.perf_counter()
+        progress("独立验证：在 holdout 种子 %d–%d（共 %d 颗）上重跑 Top %d…"
+                 % (min(holdout_seed_list), max(holdout_seed_list),
+                    len(holdout_seed_list), min(len(ranked), 10)))
+        run.holdout = heldout(ranked, holdout_seed_list)
+        run.timings["holdout"] = time.perf_counter() - phase
+
+    run.candidates = ranked
+    run.timings["total"] = time.perf_counter() - started
+    evaluation = {}
+    if hasattr(target, "stats_snapshot"):
+        try:
+            evaluation = dict(target.stats_snapshot() or {})
+        except Exception:                              # noqa: BLE001 - 诊断不能拖垮求解
+            evaluation = {}
+    evaluation["scorer"] = getattr(target, "source", "simulator")
+    evaluation["sampling"] = dict(sampling.stats)
+    evaluation["repair"] = dict(repair.stats)
+    evaluation["crossover"] = dict(crossover.stats)
+    evaluation["mutation"] = dict(mutation.stats)
+    evaluation["problem"] = {"batches": problem.batches,
+                             "batch_sizes": list(problem.batch_sizes)}
+    evaluation["recorder"] = recorder.summary()
+    run.evaluation = evaluation
+    run.search_stats["coarse_seeds"] = list(coarse_seeds)
+    run.search_stats["fine_seeds"] = list(fine_seeds)
+    run.search_stats["refine_seeds"] = list(refine_seeds)
+    run.search_stats["holdout_seeds"] = list(holdout_seed_list)
+    run.search_stats["zero_template"] = bool(config.zero_template)
+    run.search_stats["warm_ratio"] = float(config.warm_ratio)
+    run.search_stats["max_sim_calls"] = config.max_sim_calls
+    return run
+
+
+def _screen_warm_start(target, objective, warm_genomes, config, recorder, progress):
+    """热启动粗筛：把模板/守阵迁移候选先跑一遍 `coarse_seeds`，按 `rank_score` 排好序。
+
+    **返回 `(排好序的热启动基因组, 记账 dict)`**。为什么必须做：初始种群只有 `pop_size`
+    套，而热启动候选通常有 60–120 套——随机取样会漏掉真正的强骨架。实测（2026-12-06）
+    同一条 `buff_id=26` 守阵上，旧版 holdout 100% 的那套骨架在 90 套热启动里排第 20/21/51，
+    `pop_size=10` 下必然抽不到，新求解器当场从 100% 掉到 0%。
+
+    预算：最多 `warm_screen_ratio × max_sim_calls` 场（标准档 1000 场里给 250 场）；
+    超出上限时**按原顺序截断**（候选来源本身带优先级：本人模板 > 高频核心注入 >
+    守阵迁移），绝不随机丢。
+    """
+    stats = {"enabled": False, "candidates": len(warm_genomes or ()), "evaluated": 0,
+             "kept": 0, "skipped": 0, "best_win_rate": None, "budget": 0,
+             "reason": None}
+    if not config.warm_screen or config.zero_template or not warm_genomes:
+        stats["reason"] = ("zero_template" if config.zero_template
+                           else ("disabled" if not config.warm_screen else "no_warm_genomes"))
+        return list(warm_genomes or ()), stats
+    spans = int(config.max_sim_calls or 0)
+    # 热启动粗筛用**自己的**种子数（默认 1 颗），与进化的 `coarse_seeds` 解耦：
+    # 1 颗种子就足以把「必输的模板」与「能赢的骨架」分开，而 3 颗会让 fast 档只够筛 16 套、
+    # 强骨架（排第 20）照样漏（实测 2026-12-06）。
+    screen_seeds = max(1, int(getattr(config, "warm_screen_seeds", 2) or 2))
+    if spans <= 0:
+        stats["reason"] = "no_budget"
+        return list(warm_genomes), stats
+    budget_calls = int(spans * max(0.0, float(config.warm_screen_ratio)))
+    if budget_calls < screen_seeds:
+        stats["reason"] = "budget_too_small"
+        return list(warm_genomes), stats
+    limit = max(1, budget_calls // screen_seeds)
+    stats["budget"] = budget_calls
+    stats["seeds"] = screen_seeds
+    candidates = list(warm_genomes)[:limit]
+    stats["skipped"] = len(warm_genomes) - len(candidates)
+    stats["enabled"] = True
+    budget = EvalBudget(seeds=tuple(config.stage_seeds()[0][:screen_seeds]),
+                        max_rounds=config.max_rounds, stage="search")
+    try:
+        results = _score(target, candidates, objective, budget)
+    except Exception as exc:                             # noqa: BLE001 - 粗筛失败退回原顺序
+        stats["reason"] = "screen_failed:%s" % (type(exc).__name__,)
+        return list(warm_genomes), stats
+    stats["evaluated"] = len(results)
+    pairs = []
+    for genome, result in zip(candidates, results):
+        recorder.note(result, stage="search", source="warm")
+        pairs.append((result.row(), genome, result))
+    from .. import recommend_eval as eval_mod
+
+    pairs.sort(key=lambda item: eval_mod.sort_key(item[0]))
+    ordered = []
+    seen = set()
+    for _row, genome, _result in pairs:
+        signature = genome.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        ordered.append(genome)
+    # 粗筛没覆盖到的（预算外）按原顺序接在后面，保证抽不到时仍有「旧模板」兜底
+    for genome in list(warm_genomes):
+        signature = genome.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        ordered.append(genome)
+    stats["kept"] = len(ordered)
+    valid = [result for _row, _genome, result in pairs if result.is_valid()]
+    if valid:
+        stats["best_win_rate"] = max(float(item.win_rate or 0.0) for item in valid)
+    progress("热启动粗筛：评估 %d/%d 套（预算 %d 场），已按 rank_score 定序"
+             % (len(candidates), len(warm_genomes), budget_calls))
+    return ordered, stats
+
+
+def _score(target, genomes, objective, budget):
+    """用打分器批量打分（保留 objective 的守阵列表，避免多守阵模式下漏守阵）。"""
+    defenders = getattr(objective, "defenders", None)
+    if defenders is None:
+        return list(target.score_batch(genomes, None, budget))
+    return list(target.score_batch(genomes, defenders, budget))
+
+
+def _merge_finalists(recorder, pareto, warm_genomes, config):
+    """候选合并：帕累托前沿 + 历史最优 + 纯热启动精英（各留固定席位）。
+
+    **为什么要给热启动留席位**：进化搜索一旦把旧模板的强下限挤掉，整体 holdout 表现反而
+    会比纯模板差（旧版 `recommend.py` 也踩过这个坑，`TEMPLATE_ELITE_QUOTA` 就是那时的修复）。
+    这里同样保底 `WARM_ELITE_QUOTA` 套，且**只认热启动来源**（`source == "warm"`）。
+    """
+    from .. import recommend_eval as eval_mod
+
+    limit = max(1, int(config.fine_top_k))
+    entries = []
+    seen = set()
+    for entry in pareto or ():
+        signature = entry.get("signature")
+        record = recorder.entries.get(signature)
+        if record is None or not record.get("result"):
+            continue
+        if signature in seen:
+            continue
+        seen.add(signature)
+        entries.append({"signature": signature, "genome": entry["genome"],
+                        "score": record.get("result"), "source": "pareto",
+                        "objectives": entry.get("objectives")})
+    for row in recorder.best(limit * 4):
+        signature = row.get("signature")
+        if signature in seen:
+            continue
+        seen.add(signature)
+        entries.append({"signature": signature, "genome": row.get("genome"),
+                        "score": row.get("stats") and _row_result(row, recorder),
+                        "source": "history"})
+    warm_signatures = set()
+    if warm_genomes and not config.zero_template:
+        for genome in warm_genomes:
+            signature = genome.signature()
+            record = recorder.entries.get(signature)
+            if record is None or not record.get("result"):
+                continue
+            if signature in seen:
+                for item in entries:
+                    if item["signature"] == signature:
+                        item["source"] = "warm"
+                warm_signatures.add(signature)
+                continue
+            seen.add(signature)
+            warm_signatures.add(signature)
+            entries.append({"signature": signature, "genome": genome,
+                            "score": record.get("result"), "source": "warm"})
+    # **质量门槛**（2026-12-06 关键修复）：只把「粗筛全胜且干净」的候选送进精评。
+    #
+    # 为什么必须做：粗筛只跑 2 颗种子，`rank_score` 在「1/2 或 2/2 胜」的候选上几乎没有
+    # 分辨率；实测第 4 条守阵时，8 套晋级候选里有 7 套在精评 20 颗种子上是 **0/20**，
+    # 却因为粗筛读数接近而被排进 Top-3，把 Top3 holdout 均值从 0.833 拖到 0.244。
+    # 达标线沿用旧版 `recommend._is_clean_sweep` 的口径（胜率 100% + 0 报错 + 0 僵局），
+    # 只在**候选足够多**时启用（不足 `limit` 套时放宽到按排名取，避免把预算浪费在空集上）。
+    clean = [item for item in entries if _is_clean_candidate(item)]
+    if len(clean) >= limit:
+        ranked = _rank(clean)
+    else:
+        ranked = _rank(entries)
+    selected = list(ranked[:limit])
+    warm_selected = [item for item in selected if item.get("source") == "warm"]
+    quota = min(WARM_ELITE_QUOTA, len(warm_signatures), limit)
+    if len(warm_selected) < quota:
+        for item in ranked[limit:]:
+            if len(warm_selected) >= quota:
+                break
+            if item.get("source") != "warm" or item in selected:
+                continue
+            if selected:
+                dropped = max(range(len(selected)), key=lambda i: _sort_tuple(selected[i]))
+                selected[dropped] = item
+            else:
+                selected.append(item)
+            warm_selected.append(item)
+    return selected
+
+
+def _is_clean_candidate(item):
+    """候选是否「粗筛全胜且干净」（与 `recommend._is_clean_sweep` 同口径）。
+
+    - 胜率 100%（`wins == total` 且 `total > 0`）；
+    - 0 报错（`errors == 0`）；
+    - 0 僵局（`max_round_hits == 0`）。
+
+    三条同时满足才算「干净全胜」——粗筛只跑 2 颗种子时，2/2 全胜的候选在精评里掉到 0/20 的
+    概率远高于「全胜 + 无僵局 + 无报错」的候选，这就是质量门槛的价值。
+    """
+    score = item.get("score")
+    if score is None:
+        return False
+    stats = score.stats or {}
+    total = int(stats.get("total") or 0)
+    wins = int(stats.get("wins") or 0)
+    if total <= 0 or wins < total:
+        return False
+    if int(stats.get("errors") or 0):
+        return False
+    if int(stats.get("max_round_hits") or 0):
+        return False
+    return True
+
+
+def _row_result(row, recorder):
+    """`recorder.best()` 的行 → 原始 `ScoreResult`（找不到时用行自身兜底）。"""
+    signature = row.get("signature")
+    entry = recorder.entries.get(signature) or {}
+    return entry.get("fine") or entry.get("result")
+
+
+def _sort_tuple(item):
+    """候选的排序键（与 `_rank` 同一口径，取负后越大越差）。"""
+    from .. import recommend_eval as eval_mod
+
+    return eval_mod.sort_key(_row_of(item))
+
+
+def _row_of(item):
+    """候选条目 → `recommend_eval.sort_key` 认的行。"""
+    score = item.get("score")
+    row = score.row() if score is not None else {"signature": item.get("signature") or "",
+                                                "stats": {}, "rank_score": 0.0}
+    row["signature"] = item.get("signature") or row.get("signature") or ""
+    row["source"] = "search" if item.get("source") in ("pareto", "history") else "warm"
+    return row
+
+
+def _rank(entries):
+    """按 `recommend_eval.sort_key` 定序（确定性：名次并列时按签名）。"""
+    from .. import recommend_eval as eval_mod
+
+    ordered = sorted(entries, key=lambda item: eval_mod.sort_key(_row_of(item)))
+    for position, item in enumerate(ordered, 1):
+        item["rank"] = position
+    return ordered
+
+
+__all__ = ["PymooSolverConfig", "SOLVER_PRESETS", "PRESET_NAMES", "ALGORITHMS",
+           "LineupProblem", "CandidateRecorder", "SolverRun", "solve",
+           "HAS_PYMOO", "WARM_ELITE_QUOTA"]
