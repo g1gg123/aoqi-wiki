@@ -35,9 +35,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from . import HAS_ORTOOLS, HAS_PYMOO, HAS_RIBS, install_hint
 from .constraints import ConstraintModel, SolverConstraints, enemy_features_to_tags
 from .engine_pymoo import (PRESET_NAMES, SOLVER_PRESETS, PymooSolverConfig, solve)
-from .genome import LineupGenome, RosterMap, genome_from_decoded
-from .objectives import (DefenderSpec, SingleDefenderObjective, pool_metrics,
-                       select_anchor_pool, select_portfolio)
+from .genome import (LineupGenome, RosterMap, genome_from_code,
+                     genome_from_decoded)
+from .objectives import (DefenderSpec, SingleDefenderObjective, calibrate_anchor_pool,
+                       pool_metrics, select_anchor_pool, select_portfolio)
 from .scorer import EvalBudget, SimulatorScorer
 
 _LOG = logging.getLogger(__name__)
@@ -50,6 +51,15 @@ SOLVER_ALIASES = ("pymoo", "pymoo_nsga2", "pymoo_ga")
 
 #: holdout 至少验证的套数（与 `recommend.HOLDOUT_TOP_N` 同口径）
 HOLDOUT_TOP_N = 10
+
+#: 环境池热启动里「基础池」之外再做定向补充模板的锚点数（P1-9）。
+#:
+#: 基础池已经完整扫过 `capture/`（守阵迁移的主力来源），补几条代表锚点的**本人模板**
+#: 就够覆盖不同阵型类型；再多只是重复扫同一份模板库。
+WARM_EXTRA_ANCHORS = 3
+
+#: 锚点难度校准用的 probe 候选数（每套 probe 在全量池上跑 1 颗种子）
+ANCHOR_PROBES = 6
 
 
 # ---------------------------------------------------------------- 守阵加载
@@ -90,11 +100,15 @@ def load_defender(opponent=None, scene_name=None, mode=None, capture_dir=None,
 def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=None,
                        mode=None, bans=None, affix=None, template_codes=(),
                        template_file=None, max_candidates=60, mapping=None,
-                       progress=None, log=None):
+                       progress=None, log=None, include_capture=True):
     """从「本人模板 / 历史战报胜阵 / 守阵迁移」生成热启动基因组。
 
     复用 `recommend_candidates.generate_candidates`（与旧版候选池**同一套来源与校验**），
     再逐套转 `LineupGenome`：皮肤归本体、契约/召唤/携带分流。转换失败的单套跳过，不崩。
+
+    `include_capture=False` 时**不扫守阵库**（只出本人模板）：`solve_pool` 先用一条锚点
+    做一次完整的「模板 + 迁移」基础池，再让少量代表锚点做定向补充，避免对每条锚点重复
+    扫 184 条 `capture/`（P1-9）。
     """
     from .. import recommend_candidates as cand_mod
 
@@ -104,7 +118,8 @@ def warm_start_genomes(src, roster, capture_dir=None, opponent=None, scene_name=
     candidates, stats = cand_mod.generate_candidates(
         src, roster, capture_dir=capture_dir, opponent=opponent, template_codes=codes,
         max_candidates=max(1, int(max_candidates)), allow_substitute=True, log=log,
-        scene_name=scene_name, mode=mode, bans=bans, affix=affix)
+        scene_name=scene_name, mode=mode, bans=bans, affix=affix,
+        include_capture=bool(include_capture))
     mapping = mapping or RosterMap(roster, src)
     genomes = []
     seen = set()
@@ -256,7 +271,9 @@ def solve_single(context=None, opponent=None, scene_name=None, capture_dir=None,
     constraints = SolverConstraints(
         mode=mode, scene_name=primary.scene_name, bans=effective_bans,
         must_include_species=tuple(must_include_species or ()),
-        min_mains=None, enemy_speed=_enemy_speed(features),
+        min_mains=None,
+        # 只有显式给了 speed_margin_min 才启用先手下界（否则合法的慢速反打阵会被判非法）
+        enemy_speed=_explicit_enemy_speed(speed_margin_min, features, cache),
         speed_margin_min=(float(speed_margin_min) if speed_margin_min is not None else 0.0),
         soft_counter_tags=tuple(counter_tags), affix=int(affix or 0))
     model = ConstraintModel(src, roster, constraints)
@@ -379,12 +396,80 @@ def _default_capture_dir():
     return os.path.join(eval_mod.ROOT, "capture")
 
 
-def _enemy_speed(features):
-    """守阵全队速度（拿不到时 None → 不做速度下界约束，绝不拿 0 冒充）。"""
+def _enemy_speed(features, cache=None):
+    """守阵**主精灵**面板总速度（拿不到时 None → 不做速度下界约束，绝不拿 0 冒充）。
+
+    历史上这里读的是 `features.get("speed")`，但 `recommend_search.enemy_features()`
+    返回的字典里**根本没有 `speed` 键**（只有 defense_buff / rows / row_threat / tags …），
+    于是 `enemy_speed` 恒为 None、`--speed-margin-min` 这道硬约束从来没真正生效过
+    （实测 2026-12-06）。
+
+    现在改为直接算真口径：优先 `lineup.team_speed_detail(cache.enemy_units)[1]["total"]`
+    ——它和引擎 `begin_round` 的先手求和是**同一个谓词**（`relation.kind in (None,)`，
+    只计主精灵，契约/召唤、神使、异灵、克隆都不计）；取不到时退回
+    `recommend_search.SearchContext.enemy_speed()` 的同源口径。两者都拿不到时才返回 None。
+    """
+    units = list(getattr(cache, "enemy_units", None) or ())
+    if units:
+        try:
+            from .. import lineup as lineup_mod
+
+            detail = lineup_mod.team_speed_detail(units)
+            total = (detail.get(1) or {}).get("total")
+            if isinstance(total, (int, float)) and not isinstance(total, bool) and total > 0:
+                return float(total)
+        except Exception:                              # noqa: BLE001 - 口径不可用时退回下一级
+            _LOG.warning("守阵速度口径取用失败，退回特征口径", exc_info=True)
     value = (features or {}).get("speed")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
         return float(value)
     return None
+
+
+def _explicit_enemy_speed(speed_margin_min, features, cache=None):
+    """**只有**用户显式给了 `speed_margin_min` 才启用先手下界；否则恒 None。
+
+    语义边界（必须守住）：`speed_margin_min is None` 表示「用户没要求抢先手」，
+    此时传 `enemy_speed` 会强加一道用户没要的速度下界，把合法的**慢速反打阵**
+    （靠后手爆发/续航翻盘）判成非法。因此这里只在显式给值时才算敌方速度。
+    """
+    if speed_margin_min is None:
+        return None
+    return _enemy_speed(features, cache)
+
+
+def _anchor_enemy_speed(anchor, context, mode, speed_margin_min):
+    """环境池模式的代表性敌方速度：锚点池各守阵主精灵速度的**权重加权均值**。
+
+    `solve_pool` 打的是「一片守阵」，没有单一敌方速度。用户显式给 `--speed-margin-min`
+    时，用锚点池的代表速度建一道先手下界（权重按锚点权重、权重全 0 时退化成中位数），
+    这样环境池模式也真正支持 `--speed-margin-min`，而不是把它静默吃掉。
+    """
+    if speed_margin_min is None or not anchor:
+        return None
+    from .. import recommend_eval as eval_mod
+
+    pairs = []
+    for spec in anchor:
+        try:
+            cache = eval_mod.DefenderCache(context, spec.opponent, spec.scene_name, mode=mode)
+        except Exception:                              # noqa: BLE001 - 单条失败跳过
+            continue
+        value = _enemy_speed({}, cache)
+        if value is None:
+            continue
+        weight = float(getattr(spec, "weight", 1.0) or 0.0)
+        pairs.append((max(0.0, weight), value))
+    if not pairs:
+        return None
+    mass = sum(weight for weight, _value in pairs)
+    if mass <= 0:
+        values = sorted(value for _weight, value in pairs)
+        middle = len(values) // 2
+        if len(values) % 2:
+            return float(values[middle])
+        return float((values[middle - 1] + values[middle]) / 2.0)
+    return float(sum(weight * value for weight, value in pairs) / mass)
 
 
 def _team_size(model):
@@ -814,11 +899,12 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
         if text not in warnings:
             warnings.append(text)
     timings["defenders"] = time.perf_counter() - phase
-    # ---- 锚点池（分层抽样 + 权重重标定）----
+    # ---- 锚点池（特征分层抽样；稍后用候选做**难度校准**）----
     phase = time.perf_counter()
     anchor = select_anchor_pool(specs, k=int(cfg["anchor_size"]), seed=int(cfg["rng_seed"]))
+    anchor_info = dict(getattr(anchor, "info", {}) or ())      # 校准后会被替换掉，先留底
     timings["anchor"] = time.perf_counter() - phase
-    progress("生成候选：锚点池 %d 条（全量 %d 条，分层 %d 层）…"
+    progress("生成候选：锚点池 %d 条（全量 %d 条，特征分层 %d 层）…"
              % (len(anchor), len(specs), int(anchor.info.get("strata") or 0)))
     # ---- 约束模型（我方候选池）----
     phase = time.perf_counter()
@@ -826,7 +912,9 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
     constraints = SolverConstraints(
         mode=mode, scene_name=scene_name, bans=effective_bans,
         must_include_species=tuple(must_include_species or ()), min_mains=None,
-        enemy_speed=None,
+        # 环境池没有单一敌方速度：显式给了 speed_margin_min 时用锚点池的代表速度
+        # （权重加权均值），让 --speed-margin-min 在池模式下也真正生效。
+        enemy_speed=_anchor_enemy_speed(anchor, context, mode, speed_margin_min),
         speed_margin_min=(float(speed_margin_min) if speed_margin_min is not None else 0.0),
         soft_counter_tags=(), affix=int(affix or 0))
     model = ConstraintModel(src, roster, constraints)
@@ -853,8 +941,19 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
             # 分配迁移名额（权重大的锚点多迁移几套，但每条锚点至少 1 套）。
             budgets = _warm_budgets(anchor, int(pick("template_max", template_max)
                                                or max_candidates or 40))
-            for spec, budget in budgets:
+            # **只扫一次 capture/**（P1-9）：`generate_candidates(include_capture=True)` 会把
+            # `capture/` 下 184 条守阵全部解析 + 逐套迁移校验一遍（实测是 solve_pool 启动
+            # 冷耗时的大头）。旧写法按锚点循环、每条锚点都完整扫一遍，等于把同一份目录重扫 N 次。
+            # 现在改成「基础池一次全扫 + 少量代表锚点定向补充（不扫守阵库，只出本人模板）」：
+            # 前者覆盖守阵迁移这个主力来源，后者补「不同阵型类型」的模板骨架。
+            order = sorted(range(len(budgets)),
+                           key=lambda index: (-int(budgets[index][1]), index))
+            base_index = order[0] if order else None
+            for position, (spec, budget) in enumerate(budgets):
                 if budget <= 0:
+                    continue
+                base = position == base_index
+                if not base and position not in order[:WARM_EXTRA_ANCHORS]:
                     continue
                 with eval_mod.memoized_registry():
                     chunk, stats = warm_start_genomes(
@@ -863,8 +962,9 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                         opponent=spec.opponent, scene_name=scene_name, mode=mode,
                         bans=effective_bans, affix=affix,
                         template_codes=template_codes, template_file=template_file,
-                        max_candidates=int(budget),
-                        mapping=mapping, progress=progress, log=log)
+                        max_candidates=int(budget) if base else max(2, min(4, int(budget))),
+                        mapping=mapping, progress=progress, log=log,
+                        include_capture=base)
                 seen_warm = set(genome.signature() for genome in warm)
                 for genome in chunk:
                     if genome.signature() in seen_warm:
@@ -876,6 +976,26 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
         except Exception as exc:                     # noqa: BLE001 - 热启动失败退回纯冷启动
             warnings.append("热启动候选生成失败，已退回纯 CP-SAT 冷启动：%s" % (exc,))
             log("求解器：热启动失败（%s）" % (exc,))
+    # **旧版扫榜的模板候选必须继承**（设计规格 §6 M2「热启动」的本意）：
+    # 实测 30 条排位守阵上，旧版 Top-1 的那套骨架既不在 generate_candidates 的 40 套里、
+    # 也不在 CP-SAT 冷启动的 20 套采样里；不继承这份下限，新求解器必然输给旧版。
+    if not cfg["zero_template"]:
+        try:
+            legacy_warm, legacy_stats = legacy_template_genomes(
+                context, capture_dir=capture_dir or context.get("capture_dir"),
+                mode=mode, bans=effective_bans,
+                max_candidates=int(pick("template_max", template_max)
+                                   or max_candidates or 40),
+                affix=affix, mapping=mapping)
+            seen_warm = set(genome.signature() for genome in warm)
+            for genome in legacy_warm:
+                if genome.signature() in seen_warm:
+                    continue
+                warm.append(genome)
+            warm_stats["legacy_templates"] = dict(legacy_stats or {})
+            warm_stats["converted"] = len(warm)
+        except Exception as exc:                     # noqa: BLE001 - 不阻断
+            warnings.append("旧版模板候选注入失败，继续用热启动 + 冷启动：%s" % (exc,))
     timings["warm_start"] = time.perf_counter() - phase
     # ---- 领域算子上下文 ----
     search_context = None
@@ -906,6 +1026,25 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
         team_size=_team_size(model), max_rounds_ref=_rounds_ref(cfg),
         code_fn=lambda genome: code_of_genome(genome, roster, src, mapping=mapping),
         pool_factory=factory)
+    # ---- 锚点池难度校准（关键：让锚点池的难度谱与全量池一致）----
+    # 只用**特征分层**锚点会让搜索目标失真（实测：旧版在全量池 0.506 / 覆盖 16/30，
+    # 新版在 14 条特征锚点上只有 0.13 / 覆盖 1~2 条）。这里拿热启动候选当 probe，在**全量池**
+    # 上跑 1 颗搜索期种子，把「每条守阵的难度」算出来，再按难度分档补齐锚点。
+    phase = time.perf_counter()
+    anchor_info = dict(getattr(anchor, "info", {}) or ())
+    if warm and int(cfg["anchor_size"]) < len(specs):
+        progress("粗筛：用 %d 套候选校准锚点难度（全量 %d 条，1 颗种子）…"
+                 % (min(len(warm), ANCHOR_PROBES), len(specs)))
+        calibrate_budget = EvalBudget(
+            seeds=(int(cfg["seed_base"]) % 7,), max_rounds=cfg["max_rounds"],
+            stage="search")
+        anchor, calib = calibrate_anchor_pool(
+            specs, anchor, warm[:ANCHOR_PROBES], scorer, calibrate_budget)
+        anchor_info["calibration"] = dict(calib or ())
+        progress("粗筛：锚点池校准为 %d 条（难度分档 %s → %s）"
+                 % (len(anchor), (calib or {}).get("pool_difficulty"),
+                    (calib or {}).get("anchor_difficulty")))
+    timings["anchor_calibration"] = time.perf_counter() - phase
     run = None
     try:
         if backend == "map_elites":
@@ -918,11 +1057,65 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
         scorer.close()
         factory.close()
     cfg["pool_summary"] = factory.summary()
+    cfg["anchor_info"] = dict(anchor_info or {})
     timings.update(run.get("timings") or {})
     return _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mode,
                         effective_bans, affix, warm_stats, warnings, timings, top,
                         started, backend)
 
+
+
+
+def legacy_template_genomes(context, capture_dir=None, mode="all", bans=None,
+                            max_candidates=8, affix=None, mapping=None):
+    """旧版扫榜的模板候选 → 基因组（**必须与旧版同源**，否则新版赢不了旧版）。
+
+    为什么需要这条路径（M3 调优实测，2026-12-06）：`warm_start_genomes` 走的是
+    `recommend_candidates.generate_candidates`（本人模板 + 守阵迁移），而旧版扫榜走的是
+    `recommend_sweep.prepare_candidates`（按编队容量分桶 + 贪心多样性选择）。两者的候选池
+    **不是同一批**：30 条排位守阵上，旧版 Top-1 的那套 6 主骨架
+    （7698/7532/7396/7722/7712/7580 + 英雄技 307722）既不在 40 套热启动里、也不在 CP-SAT
+    冷启动的 20 套采样里——搜索空间太大，闭着眼睛搜不出来。旧版能赢正是因为它手上有这批
+    模板；新求解器要「不低于旧版」，就必须继承这份下限（设计规格 §6 M2 的「热启动」本意）。
+
+    返回 `(基因组列表, 记账 dict)`；旧版候选生成失败时返回空列表（不阻断求解）。
+    """
+    from .. import recommend_sweep as sweep_mod
+
+    stats = {"requested": int(max_candidates or 0), "generated": 0, "converted": 0,
+             "failed": 0, "source": "legacy_templates"}
+    if int(max_candidates or 0) <= 0:
+        return [], stats
+    try:
+        prepared = sweep_mod.prepare_candidates(
+            context, codes=(), mode=mode, bans=bans,
+            max_candidates=max(1, int(max_candidates)),
+            capture_dir=capture_dir, affix=affix)
+    except Exception as exc:                                  # noqa: BLE001 - 不阻断
+        _LOG.warning("旧版模板候选注入失败（继续用热启动 + 冷启动）：%s", exc)
+        stats["failed"] += 1
+        return [], stats
+    stats["generated"] = len(prepared.get("candidates") or ())
+    genomes = []
+    seen = set()
+    for candidate in prepared.get("candidates") or ():
+        code = (candidate or {}).get("code")
+        if not code:
+            continue
+        try:
+            genome = genome_from_code(code, context["roster"], context["src"],
+                                     mapping=mapping).canonical()
+        except Exception as exc:                              # noqa: BLE001 - 单套失败不拖垮
+            _LOG.warning("旧版模板候选转基因组失败：%s", exc)
+            stats["failed"] += 1
+            continue
+        signature = genome.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        genomes.append(genome)
+    stats["converted"] = len(genomes)
+    return genomes, stats
 
 def _warm_budgets(anchor, total):
     """锚点池 → [(锚点, 该锚点的守阵迁移名额)]（按权重分配，每条至少 1 套）。
@@ -985,8 +1178,11 @@ def _pool_config(backend, preset, anchor_size, portfolio_size, coarse_seeds, fin
            "holdout_seed_start": int(holdout_seed_start if holdout_seed_start is not None
                                      else 1000),
            "rng_seed": int(42 if rng_seed is None else rng_seed)}
-    if not 1 <= cfg["portfolio_size"] <= 3:
-        raise ValueError("portfolio_size 只支持 1~3（收到 %d）" % cfg["portfolio_size"])
+    # 上限统一为 6，与 recommend_jobs.PORTFOLIO_SIZE_RANGE 的 1..6 同口径（P1-9）
+    from .engine_pyribs import PORTFOLIO_SIZE_MAX
+    if not 1 <= cfg["portfolio_size"] <= PORTFOLIO_SIZE_MAX:
+        raise ValueError("portfolio_size 只支持 1~%d（收到 %d）"
+                         % (PORTFOLIO_SIZE_MAX, cfg["portfolio_size"]))
     if cfg["anchor_size"] < 1:
         raise ValueError("anchor_size 至少 1（收到 %d）" % cfg["anchor_size"])
     if backend == "map_elites":
@@ -1140,7 +1336,9 @@ def _fine_and_portfolio(scorer, objective, cfg, specs, rows, progress):
                     min(len(finalists), 10)))
         from .engine_pyribs import _holdout
 
-        holdout = _holdout(finalists, holdout_seeds, scorer, specs, engine_cfg)
+        # 互补阵容包必须整套进 holdout（第 2/3 套单套排名可能在 10 名之外）
+        holdout = _holdout(finalists, holdout_seeds, scorer, specs, engine_cfg,
+                           portfolio=portfolio)
     return finalists, portfolio, holdout
 
 
@@ -1154,7 +1352,8 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
 
     finalists = list(run.get("finalists") or ())
     portfolio = run.get("portfolio") or {}
-    holdout = run.get("holdout")
+    # holdout 行里带 ScoreResult 对象（供组合器复用），序列化前必须把它们剔除
+    holdout = _serializable_holdout(run.get("holdout"))
     top_n = max(0, int(top or 0))
     shown = finalists[:top_n] if top_n else finalists
     ranking = []
@@ -1215,6 +1414,8 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
         "weight_sum": float(anchor.info.get("weight_sum") or 0.0),
         "by_stratum": dict(anchor.info.get("by_stratum") or {}),
         "seed": int(anchor.info.get("seed") or 0),
+        # 难度校准记账（没做校准时是 {"enabled": False, "reason": ...}）
+        "calibration": dict((cfg.get("anchor_info") or {}).get("calibration") or {}),
         "defenders": [{"defender_id": spec.defender_id, "label": spec.label,
                        "mode": spec.mode, "rank": spec.rank, "weight": spec.weight,
                        "defense_buff": spec.defense_buff} for spec in anchor],
@@ -1335,6 +1536,38 @@ def _pool_row(item, specs):
     }
     row["lineup"] = _lineup_of_genome(genome, specs)
     return row
+
+
+_HOLDOUT_OBJECT_KEYS = ("score", "genome")
+
+
+def _serializable_holdout(block):
+    """holdout 块的**可序列化副本**：剔除 `ScoreResult` 对象字段（P0-5）。
+
+    `engine_pyribs._holdout` 为了让 `select_portfolio` 能复用逐守阵胜率，在每行里放了
+    `"score": result`（ScoreResult 对象）。报告要进 JSON/HTTP，必须先剔掉对象字段；
+    `metrics` 与 `per_defender` 是纯字典/列表，原样保留，组合器要的信息一条不少。
+    """
+    if not isinstance(block, dict):
+        return block
+    out = dict(block)
+    rows = []
+    for row in block.get("rows") or ():
+        if not isinstance(row, dict):
+            continue
+        clean = dict(row)
+        for key in _HOLDOUT_OBJECT_KEYS:
+            clean.pop(key, None)
+        rows.append(clean)
+    if rows:
+        out["rows"] = rows
+        stats = {}
+        for row in rows:
+            signature = row.get("signature")
+            if signature:
+                stats[signature] = dict(row)
+        out["stats"] = stats
+    return out
 
 
 def _matchup_rows(rows, best=True, limit=5):

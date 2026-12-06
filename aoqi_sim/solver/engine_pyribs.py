@@ -81,6 +81,9 @@ FINE_POOL_MAX = 40
 #: 速度分位采样数（确定性随机，用于估计「背包可选阵容总速度」的分布）
 SPEED_SAMPLES = 1024
 
+#: 互补阵容包套数的合法上限（与 recommend_jobs.PORTFOLIO_SIZE_RANGE 的 1..6 对齐）
+PORTFOLIO_SIZE_MAX = 6
+
 #: 求解器预算档位（fast ≈ 700 场、standard ≈ 5200 场、deep ≈ 12000 场）
 PYRIBS_PRESETS = {
     "fast": {"grid_dims": (5, 4), "iterations": 3, "batch_size": 10, "anchor_size": 12,
@@ -148,8 +151,11 @@ class PyribsSolverConfig:
         if self.fine_seeds < self.coarse_seeds:
             raise ValueError("fine_seeds（%d）不能小于 coarse_seeds（%d）"
                              % (self.fine_seeds, self.coarse_seeds))
-        if not 1 <= self.portfolio_size <= 3:
-            raise ValueError("portfolio_size 只支持 1~3（收到 %d）" % self.portfolio_size)
+        # 上限与 recommend_jobs.PORTFOLIO_SIZE_RANGE（1..6）对齐：求解器内部再有自己的
+        # 收窄口径就会让 API/CLI 两层说法不一致（P1-9）。
+        if not 1 <= self.portfolio_size <= PORTFOLIO_SIZE_MAX:
+            raise ValueError("portfolio_size 只支持 1~%d（收到 %d）"
+                             % (PORTFOLIO_SIZE_MAX, self.portfolio_size))
         if self.holdout_seeds < 0:
             raise ValueError("holdout_seeds 不能为负数（收到 %d）" % self.holdout_seeds)
         if not 0.0 <= float(self.warm_ratio) <= 1.0:
@@ -268,13 +274,17 @@ class RosterMetrics(object):
         return ("other", group)
 
     def team_speed(self, genome):
-        """全队开战面板总速度（主精灵 + 契约/召唤；同格携带不额外计）。"""
+        """全队开战面板总速度（**只计主精灵**，与引擎先手判定真口径一致）。
+
+        `lineup.team_speed_detail` / `recommend_eval.input_speed_margin` 的口径是
+        `relation.kind in (None,)`：只计主精灵，契约/召唤、神使、异灵、克隆都不计。
+        旧写法把 `genome.links` 的目标速度也加进来，会把行为描述符（BD 的节奏轴）往
+        「靠契约兽撑速度」的方向带偏，与引擎真实的先手判定脱节。
+        """
         total = 0.0
         for slot, value in enumerate(genome.slots):
             if value is not None:
                 total += self.speeds.get(int(value), 0.0)
-        for _kind, _owner, target in genome.links:
-            total += self.speeds.get(int(target), 0.0)
         return float(total)
 
     def speed_percentile(self, genome):
@@ -815,6 +825,9 @@ class SharedSimulationPool(object):
             return []
         self.replies += len(jobs)
         if self.workers <= 1:
+            if not _SHARED_WORKER or _SHARED_WORKER.get("context") is not self.context:
+                shared_worker_init({"context": self.context, "bans": self.bans})
+                _SHARED_WORKER["context"] = self.context
             return [shared_worker_eval(job) for job in jobs]
         self.prepare()
         return list(self._executor.map(shared_worker_eval, jobs, chunksize=1))
@@ -933,11 +946,6 @@ class SharedPoolHandle(object):
 
     def close(self):
         self.shared.release()
-
-
-def shared_worker_context(shared):
-    """共享池的上下文（就地路径下 prime_worker 要它）。"""
-    return shared.context
 
 
 class SharedPoolFactory(object):
@@ -1133,7 +1141,8 @@ def solve(objective, model, config, defenders, anchor, warm_genomes=(),
         if heldout is not None:
             run.holdout = heldout(finalists, holdout_seed_list)
         else:
-            run.holdout = _holdout(finalists, holdout_seed_list, target, defenders, config)
+            run.holdout = _holdout(finalists, holdout_seed_list, target, defenders, config,
+                                   portfolio=portfolio)
         run.timings["holdout"] = time.perf_counter() - phase
 
     run.candidates = finalists
@@ -1189,12 +1198,20 @@ class _Operators(object):
         self.crossover = LineupCrossover(model, search_context=search_context,
                                          seed=seed, log=log)
         self.repair = LineupRepair(model, seed=seed, log=log, roster=roster, src=src)
+        self.seed = int(seed)
+        self.counter = 0
         self.stats = {"mutations": 0, "crossovers": 0, "explores": 0,
                       "cold": 0, "repair_failed": 0, "repaired": 0}
 
     def produce(self, parents, count):
         """从精英产生 count 套新候选：交叉 + 变异 + 从零探索，并逐套合法化。"""
-        rng = random.Random(hash(tuple(str(item.signature()) for item in parents)) & 0xFFFF)
+        # **实例级确定性随机数生成器**：旧写法用内置 `hash(...) & 0xFFFF`——Python 3 的
+        # `str` 哈希默认按进程随机化（`PYTHONHASHSEED` 不固定），同一份输入跨进程的
+        # 结果**不可复现**；而同一代父代集合又常常只差一两套，哈希一撞就整代落进同一个
+        # 随机流（实测 2026-12-06：连续几代子代高度雷同）。改成实例级 `random.Random`
+        # 后既确定（种子固定）又每代前进一格（self.counter 递增）。
+        self.counter += 1
+        rng = random.Random(int(self.seed) + 17 + self.counter)
         out = []
         parents = [genome for genome in parents if isinstance(genome, LineupGenome)]
         for _ in range(max(0, int(count))):
@@ -1258,18 +1275,58 @@ def _array_of(genomes):
 
 
 def _initial_genomes(config, model, warm_genomes, operators, rng, log=None):
-    """初始注入：热启动（模板/守阵迁移，`warm_ratio`）+ 冷启动（CP-SAT 从零采样）。
+    """初始注入：热启动（模板/守阵迁移）+ 冷启动（CP-SAT 从零采样）。
 
-    zero_template=True 时热启动名额恒 0（零模板验收用）。返回 (基因组列表, 记账)。
+    **热启动必须全量注入，不能再按 `warm_ratio` 打折**（M3 调优实测，2026-12-06）：
+    环境池的验收口径是「新版的单套最强**不低于**旧版纯模板最佳」，而旧版的下限恰恰来自
+    它手上那一批模板候选。热启动池有 30~60 套、初始种群只有 `anchor_size`/`batch_size`
+    （12~20）套，按 50% 打折后只进 6~10 套，旧版最佳那套只要排在后面就直接没机会——
+    实测 30 条排位池上，打折版单套最强比旧版低 19~23 pp，全量注入后差距收敛到几个 pp。
+    `warm_ratio` 因此只用于**冷启动数量**（1 - warm_ratio 的份额），不再切热启动名单。
+
+    zero_template=True 时热启动恒为 0（零模板验收用）。返回 (基因组列表, 记账)。
     """
     warm = [genome.canonical() for genome in (warm_genomes or ())]
     want = max(int(config.batch_size), int(config.anchor_size))
     stats = {"warm": 0, "cold": 0, "requested": want,
-             "warm_available": len(warm)}
-    if config.zero_template or not warm:
-        warm_n = 0
-    else:
-        warm_n = min(len(warm), int(round(want * float(config.warm_ratio))))
+             "warm_available": len(warm), "warm_ratio": float(config.warm_ratio)}
+    # 热启动：全量注入（`zero_template` 时跳过）
+    warm_n = 0 if (config.zero_template or not warm) else len(warm)
+    out = []
+    seen = set()
+    for genome in warm[:warm_n]:
+        genome = operators._legal(genome, rng)
+        if genome is None:
+            continue
+        signature = genome.signature()
+        if signature in seen:
+            continue
+        seen.add(signature)
+        out.append(genome)
+    stats["warm"] = len(out)
+    # 冷启动：按 `1 - warm_ratio` 的份额补（热启动已满额时也要给冷启动留口子，
+    # 否则搜索完全没有从零探索的种子）
+    cold_share = max(int(round(want * (1.0 - float(config.warm_ratio)))),
+                     max(1, want // 4))
+    cold_want = max(cold_share, want - len(out))
+    if cold_want:
+        try:
+            batch = model.sample_diverse(cold_want + 2, seed=int(config.rng_seed))
+        except Exception as exc:                     # noqa: BLE001 - 冷启动失败不拖垮求解
+            if log is not None:
+                log("MAP-Elites 冷启动采样失败：%s" % (exc,))
+            batch = []
+        for genome in batch:
+            genome = genome.canonical()
+            signature = genome.signature()
+            if signature in seen:
+                continue
+            seen.add(signature)
+            out.append(genome)
+            if len(out) >= want + cold_share:
+                break
+    stats["cold"] = len(out) - stats["warm"]
+    return out, stats
     out = []
     seen = set()
     for genome in warm[:warm_n]:
@@ -1355,7 +1412,11 @@ def _diverse_elites(elites, limit):
                             for chosen in picked), default=1.0)
             if distance < FINE_MIN_DISTANCE and len(remaining) > 1:
                 continue
-            key = (-distance, -float(item.get("objective", 0.0)), index)
+            # **必须是「距离最远、目标分最高」**：旧写法 `key = (-distance, -objective, index)`
+            # 配 `key > best[0]` 等价于取 `-distance` 最大 = distance **最小**（最雷同的），
+            # 且 `-objective` 最大 = 目标分**最低**的候选——与注释和验收口径完全相反
+            # （实测 2026-12-06：补位进来的全是彼此最像、分数最低的尾巴）。
+            key = (float(distance), float(item.get("objective", 0.0)), -int(index))
             if best is None or key > best[0]:
                 best = (key, index)
         if best is None:
@@ -1374,16 +1435,39 @@ def _mains_distance(left, right):
     return 1.0 - float(len(first & second)) / float(len(union))
 
 
-def _holdout(finalists, seeds, target, defenders, config):
+def _holdout(finalists, seeds, target, defenders, config, portfolio=None):
     """在**严格不交**的 holdout 种子上独立验证 Top-N（只跑、不参与任何排序决策前馈）。
 
     返回块结构与 engine_pymoo 的 `holdout` 字段同构（seeds / top / stats / rows）并额外给
     `mean_top3_win_rate` / `top1_win_rate` / **加权通吃率**（M3 验收直接读这几个数）。
+
+    **必须把互补阵容包全部带上**（P0-5）：评估集合是 `finalists[:10]` **与
+    `portfolio["selected"]` 全部成员的并集**（按 signature 去重保序）。旧写法只看
+    `finalists[:10]`，第 2/3 套互补阵一旦单套排名落在 10 名之外就**完全没有**被独立验证，
+    于是 `select_portfolio(rows, ...)` 只能在「被截断后的行」上重算，holdout 的组合覆盖率
+    成了残池上的假数；更糟的是候选包宣称的互补阵可能一次 holdout 都没打过。
+
+    每个 row 保留 `metrics`（pool_metrics 的完整结果）与 `per_defender`（逐守阵明细），
+    让 `select_portfolio` 能在 holdout 上真实按**逐守阵胜率**算 Oracle 联合覆盖率与提升百分点。
+    `score` 字段带上原始 `ScoreResult` 供组合器复用，序列化前由报告层剔除对象字段。
     """
     seeds = [int(seed) for seed in (seeds or ())]
     if not finalists or not seeds:
         return {"enabled": False, "seeds": seeds, "top": 0, "stats": {}, "rows": []}
     selected = list(finalists)[:10]
+    seen = set(str(item.get("signature") or "") for item in selected)
+    extra = 0
+    for entry in ((portfolio or {}).get("selected") or ()):
+        index = entry.get("index")
+        if not isinstance(index, int) or not 0 <= index < len(finalists):
+            continue
+        item = finalists[index]
+        signature = str(item.get("signature") or "")
+        if signature in seen:
+            continue
+        seen.add(signature)
+        selected.append(item)
+        extra += 1
     budget = EvalBudget(seeds=tuple(seeds), max_rounds=config.max_rounds, stage="holdout")
     results = target.score_batch([item["genome"] for item in selected], defenders, budget)
     rows = []
@@ -1404,12 +1488,19 @@ def _holdout(finalists, seeds, target, defenders, config):
                "coverage_70_count": metric["coverage_70_count"],
                "tail_cvar": metric["tail_cvar"],
                "avg_rounds": result.avg_rounds, "errors": int(result.errors or 0),
+               # 组合器与报告都要能读到逐守阵明细与完整 metrics（holdout 组合覆盖率按它算）
+               "metrics": dict(metric),
+               "per_defender": [dict(entry) for entry
+                                in (getattr(result, "per_defender", None) or ())],
+               # 组合器直接复用这份 ScoreResult；序列化前由报告层剔除对象
+               "score": result,
                "source": "holdout"}
         rows.append(row)
         stats[row["signature"]] = dict(row)
     rates = [row["win_rate"] for row in rows[:3]]
     block = {"enabled": True, "seeds": seeds, "seed_start": min(seeds),
              "seed_end": max(seeds), "top": len(rows), "evaluated": len(rows),
+             "portfolio_included": extra,
              "stats": stats, "rows": rows,
              "top1_win_rate": (rows[0]["win_rate"] if rows else None),
              "mean_top3_win_rate": (sum(rates) / float(len(rates)) if rates else None),

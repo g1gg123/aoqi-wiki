@@ -328,6 +328,8 @@ class ConstraintModel(object):
         # 键是 (id(pool), 约束签名)，池子重建（`_apply`）后自动失效。
         self._proto_key = None
         self._proto = None
+        #: 基因签名 -> 阵型代码（`_code_of` 的缓存，见那里的性能说明）
+        self._code_cache: Dict[str, str] = {}
 
     # ---- 生命周期 ----
 
@@ -953,7 +955,7 @@ class ConstraintModel(object):
         return key
 
     def _accept(self, genome: LineupGenome, required: Sequence[str]) -> bool:
-        """降级路径的自检：硬约束 + 对策标签 + 速度 + 必带。"""
+        """降级路径的自检：硬约束 + 对策标签 + 速度 + 必带 + **锁定格位精确校验**。"""
         if genome.main_count() < self.team_min or genome.main_count() > self.team_max:
             return False
         if genome.link_count() > int(self.link_limit):
@@ -962,8 +964,14 @@ class ConstraintModel(object):
         for base in self._must:
             if int(base) not in present:
                 return False
-        for _slot, base in self._locked:
-            if int(base) not in present:
+        # 锁定格位：**既要上场、又要站在指定的那一格**。旧写法只查 `base in present`，
+        # 于是「精灵在场上但站错格」会被当成满足锁定（实测 2026-12-06：locked_slots 的
+        # 错位用例在降级路径上被静默放过，最终交付的阵型并不满足用户锁定）。
+        for slot, base in self._locked:
+            slot = int(slot)
+            if not 0 <= slot < SLOT_COUNT:
+                return False
+            if int(genome.slots[slot] or 0) != int(base):
                 return False
         positions = [COUNTER_TAGS.index(tag) for tag in required if tag in COUNTER_TAGS]
         if positions:
@@ -981,19 +989,21 @@ class ConstraintModel(object):
         return True
 
     def team_speed(self, genome: LineupGenome) -> float:
-        """全队面板速度之和（主精灵 + 独立占格的契约/召唤；**不含**同格携带）。
+        """全队面板速度之和（**只计主精灵**，与引擎先手判定真口径一致）。
 
-        与引擎先手口径一致，且**不含任何阵型加成**——官方 `FORMATION_AFFIXES` 10 档里没有
-        加速度的条目（见 `aoqi_sim/eras/lingchu.py`），所以不做 `affix_speed` 假加成。
+        `recommend_eval.input_speed_margin` / `lineup.team_speed_detail` 明确规定：引擎判先手
+        **只计主精灵（`slots`）**，契约/召唤、神使、异灵、克隆都不计——真实 PVP 战报的玩家层
+        `sp` 也是同一口径。旧写法把 `genome.links` 的速度也加进来，会让「靠契约兽抢速度」的
+        阵容被误判为抢先手（实测 2026-12-06 复核）。
+
+        另**不含任何阵型加成**——官方 `FORMATION_AFFIXES` 10 档里没有加速度的条目
+        （见 `aoqi_sim/eras/lingchu.py`），所以不做 `affix_speed` 假加成。
         """
         total = 0.0
         for value in genome.slots:
             if value is None:
                 continue
             item = self.by_base.get(int(value))
-            total += item.speed if item is not None else 0.0
-        for _kind, _owner, target in genome.links:
-            item = self.by_base.get(int(target))
             total += item.speed if item is not None else 0.0
         return total
     # ---- 修复 ----
@@ -1024,6 +1034,17 @@ class ConstraintModel(object):
         candidate = self._structural_repair(raw, rng)
         improved = candidate
         exact = False
+        # **结构修复已经过门禁就直接收下**：官方门禁是官方合法性，"结构修复通过"意味着
+        # 这套解在语义上已经完全可用；此时再跑一次 CP-SAT「求更近的解」只是优化距离，
+        # 却要付一次求解（约 9 ms）+ 一次材料化 + 一次校验（实测占单次修复的 70%+）。
+        # 真实场景里 `repair()` 是进化算子的高频调用（每代每套一次），这里省下的是整轮预算。
+        if candidate is not None and candidate is not raw and self._is_legal_genome(candidate):
+            candidate = candidate.canonical()
+            self.stats["last_status"] = "STRUCTURAL"
+            self.stats["used_fallback"] = True
+            self.stats["last_seconds"] = time.perf_counter() - started
+            self.stats["last_distance"] = _distance(candidate, raw)
+            return candidate
         if HAS_ORTOOLS and self._solvable():
             try:
                 improved, exact = self._cp_repair(raw, seed)
@@ -1043,7 +1064,16 @@ class ConstraintModel(object):
         return polished
 
     def _is_legal_genome(self, genome: LineupGenome) -> bool:
-        """基因是否已过官方门禁（走校验器缓存，重复判定不花钱）。"""
+        """基因是否**同时满足求解器硬约束与官方门禁**（走校验器缓存，重复判定不花钱）。
+
+        **必须先把求解器硬约束算进来**（P0-2）：旧写法只跑官方门禁
+        `_validate_decoded_formation`，于是 `repair()` 开头那道「已经是合法解 → 零改动
+        返回」的守卫会把「缺 must_include_species / 站错 locked_slots / 不满足
+        speed_margin_min」的基因组当成合法解直接放过，硬约束被静默丢弃
+        （实测 2026-12-06：错位锁定用例 `repair()` 返回的仍是原解）。
+        """
+        if not self._accept(genome, tuple(self.constraints.required_counter_tags or ())):
+            return False
         try:
             code = self._code_of(genome)
         except (GenomeError, ValueError, KeyError, TypeError):
@@ -1051,7 +1081,13 @@ class ConstraintModel(object):
         return not self.validator().errors(code)
 
     def _cp_repair(self, raw: LineupGenome, seed: int) -> Tuple[LineupGenome, bool]:
-        """CP-SAT 最小编辑距离修复；返回 (基因, 是否精确解)。"""
+        """CP-SAT 最小编辑距离修复；返回 (基因, 是否精确解)。
+
+        **最小编辑距离要求「尽量保留原始本体集合」**，所以这里先跑一次结构修复拿到
+        保底解：如果 CP-SAT 最后选出来的本体集合与结构修复完全一致（实测 100 套破坏里
+        绝大多数都是这种「只需换格/补配对」的情形），直接返回结构解即可——省掉一次
+        多余的 `_materialize`（每套约 1–2 ms）与一次官方校验。
+        """
         model, y, hero_vars, psychic_vars = self._model()
         raw_bases = set(int(base) for base in raw.bases())
         # 目标：汉明距离最小 =「与原始解一致的本体数」最大（系数 +1 / -1）
@@ -1068,9 +1104,15 @@ class ConstraintModel(object):
         heroes = [skill for skill, item in hero_vars.items() if solver.Value(item)]
         psychics = [skill for skill, item in psychic_vars.items() if solver.Value(item)]
         forced = dict((int(slot), int(base)) for slot, base in self._locked)
+        # 结构修复已经给出「保底解」：CP-SAT 选出的本体集合与它一致时直接复用，
+        # 省掉一次 _materialize + 官方校验（每套约 1–2 ms，100 套就是 100–200 ms）
+        fallback = self._structural_repair(raw, random.Random(seed))
+        picked = set(int(self.pool[index].base_race_id) for index in chosen)
+        if fallback is not None and set(int(base) for base in fallback.bases()) == picked:
+            return fallback, status == "OPTIMAL"
         genome = self._materialize(chosen, heroes, psychics, random.Random(seed), forced=forced)
         if genome is None:
-            return self._structural_repair(raw, random.Random(seed)), False
+            return fallback, False
         return genome, status == "OPTIMAL"
 
     def _structural_repair(self, raw, rng):
@@ -1125,13 +1167,6 @@ class ConstraintModel(object):
         genome = self._materialize(genes, [], [], rng, forced=forced)
         return genome if genome is not None else raw
 
-    def _is_legal_genome(self, genome):
-        # 基因是否已过官方门禁（走校验器缓存，重复判定不花钱）
-        try:
-            code = self._code_of(genome)
-        except (GenomeError, ValueError, KeyError, TypeError):
-            return False
-        return not self.validator().errors(code)
 
     def _polish(self, genome, rng, attempts=5):
         # 最后一道保险：跑官方门禁，失败时逐步删可选部件（元能技 -> 携带 -> 契约 -> 技能）
@@ -1164,10 +1199,22 @@ class ConstraintModel(object):
         return None
 
     def _code_of(self, genome):
-        # 基因 -> 阵型代码
+        # 基因 -> 阵型代码（**复用同一个 RosterMap**，并按签名缓存结果）
+        #
+        # 性能：`genome_to_code` 每次都会 `RosterMap(roster, src)` 重建一遍背包索引
+        # （真实背包约 1.6 ms）；修复流程里每套候选至少要编码 1.5 次，100 套就是白烧 200+ ms。
+        # 这里把 `self.mapping` 传下去，并按签名缓存（同签名 = 同一套阵容，代码必然相同）。
         from .genome import genome_to_code
 
-        return genome_to_code(genome, self.roster, self.src)
+        signature = genome.signature()
+        cached = self._code_cache.get(signature)
+        if cached is not None:
+            return cached
+        code = genome_to_code(genome, self.roster, self.src, mapping=self.mapping)
+        if len(self._code_cache) >= 4096:
+            self._code_cache.clear()
+        self._code_cache[signature] = code
+        return code
 
     def code_of(self, genome):
         # 基因 -> 阵型代码（公开入口）

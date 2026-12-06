@@ -154,7 +154,9 @@ def build_parser():
     pool.add_argument("--anchor-size", type=int, default=None,
                       help="锚点守阵池规模（分层抽样，默认按档位 12/18/20）")
     pool.add_argument("--portfolio-size", type=int, default=3,
-                      help="互补阵容包套数 1~3（默认 3）")
+                      # 上限与 recommend_jobs.PORTFOLIO_SIZE_RANGE（1..6）统一：
+                      # CLI 自己再收窄成 1~3 会让两层说法不一致（P1-9）
+                      help="互补阵容包套数 1~6（默认 3）")
     pool.add_argument("--max-opponents", type=int, default=None,
                       help="全量守阵池上限（默认全部；快速冒烟可用 20~40）")
     pool.add_argument("--query", default=None,

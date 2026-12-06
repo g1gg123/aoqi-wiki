@@ -28,6 +28,7 @@ M3 的三件套（本模块全部提供）：
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import random
 from dataclasses import dataclass, field, replace
@@ -35,6 +36,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .genome import LineupGenome
 from .scorer import EvalBudget, ScoreResult, robustness_of
+
+_LOG = logging.getLogger(__name__)
 
 #: 稳健性指标里「回合效率」的归一化参考（引擎默认回合上限 20）
 DEFAULT_MAX_ROUNDS_REF = 20.0
@@ -660,6 +663,163 @@ def select_anchor_pool(defenders, k=ANCHOR_POOL_DEFAULT, seed=42):
     return anchor
 
 
+
+
+#: 难度分层的难度桶数（把全量池按「对基准候选的胜率」切成几档）
+ANCHOR_DIFFICULTY_BUCKETS = 4
+
+
+def calibrate_anchor_pool(specs, anchor, probes, scorer, seeded_budget):
+    """用一小批基准候选「校准」锚点池：按**难度分层**补齐锚点，让锚点池的难度谱与全量池一致。
+
+    为什么必须做（M3 调优实测，2026-12-06）：旧版模板扫榜在全量 30 条排位守阵上加权通吃 0.506、
+    达到或超过 70% 覆盖 16/30；同一套打分器只在 14 条**特征分层**锚点上评估时，Top-1 只有 0.13、
+    覆盖 1~2 条。原因：select_anchor_pool 按「模式 x 防御之力 x 骨架桶」分层，**完全不看难度**
+    —— 抽出来的锚点整体偏难（或偏容易），搜索在这种失真的目标上优化，选出的阵在全量池上直接崩。
+
+    做法：拿 probes（热启动/冷启动的少量候选）在**全量池**上跑 seeded_budget（1 颗种子），得到
+    「每条守阵的平均胜率」作为难度信号，按难度分 ANCHOR_DIFFICULTY_BUCKETS 档；然后从每一档里
+    补足锚点，使锚点池的**难度分布约等于全量池的难度分布**。已经在该档里的锚点保留（特征代表性
+    不丢），只补缺的档。
+
+    返回 (新锚点池, 校准记账)；probes 为空或预算不足时原样返回（不改变既有行为）。
+    """
+    from dataclasses import replace as _replace
+
+    specs = list(specs or ())
+    anchor = list(anchor or ())
+    info = {"enabled": False, "probes": 0, "buckets": ANCHOR_DIFFICULTY_BUCKETS,
+            "replaced": 0, "reason": None, "pool_difficulty": None,
+            "anchor_difficulty": None}
+    if not specs or not anchor or not probes:
+        info["reason"] = "no_probes" if not probes else "no_defenders"
+        return anchor, info
+    try:
+        results = list(scorer.score_batch(list(probes), specs, seeded_budget))
+    except Exception as exc:                              # noqa: BLE001 - 校准失败不阻断
+        _LOG.warning("锚点难度校准失败（沿用特征分层锚点）：%s", exc)
+        info["reason"] = "score_failed:%s" % (type(exc).__name__,)
+        return anchor, info
+    difficulty = {}
+    for result in results:
+        for entry in (getattr(result, "per_defender", None) or ()):
+            key = str(entry.get("defender_id") or "")
+            value = entry.get("win_rate")
+            if not key or not isinstance(value, (int, float)) or isinstance(value, bool):
+                continue
+            difficulty.setdefault(key, []).append(float(value))
+    if not difficulty:
+        info["reason"] = "no_per_defender"
+        return anchor, info
+    mean_of = dict((key, sum(values) / float(len(values)))
+                   for key, values in difficulty.items())
+    ordered = sorted(mean_of.items(), key=lambda item: (item[1], item[0]))
+    total = len(ordered)
+    buckets = max(1, min(ANCHOR_DIFFICULTY_BUCKETS, total))
+    if buckets <= 1:
+        edges = [ordered[-1][1]]
+    else:
+        edges = [ordered[min(total - 1, int(round(index * (total - 1) / float(buckets - 1))))][1]
+                 for index in range(buckets)]
+
+    def bucket_of(key):
+        value = mean_of.get(key)
+        if value is None:
+            return None
+        for index, edge in enumerate(edges):
+            if value <= edge:
+                return index
+        return buckets - 1
+
+    by_id = dict((str(getattr(spec, "defender_id", "")), spec) for spec in specs)
+    pool_buckets = {}
+    for key in mean_of:
+        if key in by_id:
+            pool_buckets.setdefault(bucket_of(key), []).append(by_id[key])
+    if not pool_buckets:
+        info["reason"] = "no_overlap"
+        return anchor, info
+    grand = float(sum(len(items) for items in pool_buckets.values()))
+    want = {}
+    for index in sorted(pool_buckets):
+        share = float(len(pool_buckets[index])) / grand
+        want[index] = max(1, int(round(share * len(anchor))))
+    while sum(want.values()) > len(anchor):
+        index = max(want, key=lambda key: (want[key], -key))
+        if want[index] <= 1:
+            break
+        want[index] -= 1
+    while sum(want.values()) < len(anchor):
+        index = max(pool_buckets, key=lambda key: (len(pool_buckets[key]), -key))
+        want[index] = want.get(index, 0) + 1
+    anchor_buckets = {}
+    for spec in anchor:
+        index = bucket_of(str(getattr(spec, "defender_id", "")))
+        if index is not None:
+            anchor_buckets.setdefault(index, []).append(spec)
+    chosen = []
+    seen = set()
+    for index in sorted(want):
+        members = sorted(pool_buckets.get(index) or (),
+                         key=lambda spec: (spec.rank if isinstance(spec.rank, int)
+                                           and spec.rank > 0 else 10 ** 6,
+                                           str(spec.defender_id)))
+        if not members:
+            continue
+        kept = 0
+        for spec in anchor_buckets.get(index, ()):
+            if kept >= want[index]:
+                break
+            key = str(spec.defender_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            chosen.append(spec)
+            kept += 1
+        for spec in members:
+            if kept >= want[index]:
+                break
+            key = str(spec.defender_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            chosen.append(spec)
+            kept += 1
+    if not chosen:
+        info["reason"] = "empty_after_calibration"
+        return anchor, info
+    mass = dict((index, sum(max(0.0, float(getattr(spec, "weight", 1.0) or 0.0))
+                            for spec in pool_buckets.get(index, ())))
+                for index in want)
+    grand_mass = sum(mass.values()) or 1.0
+    own = {}
+    for spec in chosen:
+        index = bucket_of(str(spec.defender_id))
+        own[index] = own.get(index, 0.0) + max(0.0, float(getattr(spec, "weight", 1.0) or 0.0))
+    out = []
+    for spec in chosen:
+        index = bucket_of(str(spec.defender_id))
+        target = mass.get(index, 0.0) / grand_mass
+        base = max(0.0, float(getattr(spec, "weight", 1.0) or 0.0))
+        value = (base / own.get(index, 0.0) * target) if own.get(index) else (
+            target / max(1, sum(1 for item in chosen
+                          if bucket_of(str(item.defender_id)) == index)))
+        out.append(_replace(spec, weight=round(float(value), 9)))
+    norm = sum(float(spec.weight) for spec in out) or 1.0
+    out = [_replace(spec, weight=round(float(spec.weight) / norm, 9)) for spec in out]
+    info.update({
+        "enabled": True, "probes": len(probes), "replaced": len(out),
+        "pool_difficulty": dict((str(index), len(pool_buckets.get(index, ())))
+                                for index in sorted(pool_buckets)),
+        "anchor_difficulty": dict((str(index), sum(
+            1 for spec in out if bucket_of(str(spec.defender_id)) == index))
+            for index in sorted(want)),
+        "edges": [round(float(edge), 9) for edge in edges],
+        "weight_sum": round(sum(float(spec.weight) for spec in out), 9),
+    })
+    pool = AnchorPool(out, info)
+    return pool, info
+
 # ---------------------------------------------------------------- 互补阵容包（贪心最大覆盖）
 
 def candidate_win_rates(entry, defenders):
@@ -857,5 +1017,6 @@ __all__ = ["DefenderSpec", "SingleDefenderObjective", "MetaPoolObjective",
            "AnchorPool", "pool_weights", "coverage_ratio", "tail_score",
            "pool_metrics", "defender_series", "defender_races", "defender_stratum",
            "select_anchor_pool", "select_portfolio", "candidate_win_rates",
+           "calibrate_anchor_pool", "ANCHOR_DIFFICULTY_BUCKETS",
            "COVERAGE_THRESHOLD", "TAIL_RATIO", "DEFAULT_MAX_ROUNDS_REF",
            "ANCHOR_POOL_DEFAULT", "PORTFOLIO_DEFAULT", "SKELETON_BUCKETS"]

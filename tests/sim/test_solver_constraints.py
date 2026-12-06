@@ -382,6 +382,71 @@ def test_locked_slots_fixed(src, roster, model):
         _assert_legal(src, roster, code, "ranked")
 
 
+def test_team_speed_counts_mains_only(src, roster, model):
+    """P0-1：`team_speed` **只计主精灵**，契约/召唤（`links`）的速度一律不计。
+
+    引擎先手判定（`lineup.team_speed_detail` / `engine.begin_round`）与真实战报玩家层
+    `sp` 都是「只算主体」口径；旧写法把 `genome.links` 的速度也加进来，等于让契约兽
+    帮主阵抢速度。
+    """
+    if not model.contract_pairs:
+        pytest.skip("背包里没有可用的契约/召唤配对，无法构造 links")
+    bases = [model.pool[index].base_race_id for index in range(min(3, len(model.pool)))]
+    owner, target = None, None
+    for pair in model.contract_pairs:
+        if pair[0] in bases and pair[1] not in bases:
+            owner, target = pair
+            break
+    if owner is None:
+        owner, target = model.contract_pairs[0]
+        bases = [owner] + [base for base in bases if base != target][:2]
+    slots = [None] * solver_genome.SLOT_COUNT
+    for index, base in enumerate(bases):
+        slots[index] = base
+    slots[6] = target
+    links = (("召唤", 0, target),)
+    genome = LineupGenome(slots=tuple(slots), links=links,
+                          link_slots=((0, 6),)).canonical()
+    without = LineupGenome(slots=tuple(slots)).canonical()
+    # 契约/召唤的速度**不得**计入
+    assert model.team_speed(genome) == pytest.approx(model.team_speed(without))
+    mains_only = sum(model.by_base[base].speed for base in genome.slots if base is not None)
+    assert model.team_speed(genome) == pytest.approx(mains_only)
+    # 与引擎真口径同源：lineup 侧也只算主体（TEAM_SPEED_KINDS 只有 None）
+    assert lineup.TEAM_SPEED_KINDS == (None,)
+
+
+def test_locked_slots_off_position_rejected_and_repaired(src, roster, model):
+    """P0-1：「精灵在场上但站错格」必须被 `_accept` 与 `is_legal_genome` 拦下并修回精确格位。"""
+    from aoqi_sim.solver import operators as operators_mod
+
+    first = model.pool[3].base_race_id
+    second = model.pool[8].base_race_id
+    constraints = solver_constraints.SolverConstraints(
+        mode="ranked", locked_slots=((0, first), (2, second)))
+    # 构造「两只都在场上、但 0 号格不是 first」的错位基因
+    slots = [None] * solver_genome.SLOT_COUNT
+    slots[0] = second
+    slots[1] = first
+    for position, index in zip((2, 3, 4, 5), (5, 6, 7, 9)):
+        slots[position] = model.pool[index].base_race_id
+    wrong = LineupGenome(slots=tuple(slots)).canonical()
+    assert first in wrong.bases() and second in wrong.bases(), "错位基因应两只都在场上"
+    model._apply(constraints)
+    required = tuple(getattr(model.constraints, "required_counter_tags", ()) or ())
+    # `_accept` 必须因「站错格」拒绝（旧写法只查 base 是否在场上，会误判为通过）
+    assert model._accept(wrong, required) is False
+    # `is_legal_genome` 也必须拒绝（否则热启动/变异子代会绕过 repair）
+    assert operators_mod.is_legal_genome(model, wrong) is False
+    fixed = model.repair(wrong, seed=3)
+    assert fixed.slots[0] == first, "0 号格应被修回锁定的 %d，实际 %r" % (
+        first, fixed.slots[0])
+    assert fixed.slots[2] == second, "2 号格应被修回锁定的 %d，实际 %r" % (
+        second, fixed.slots[2])
+    assert model._accept(fixed, required) is True
+    _assert_legal(src, roster, model.code_of(fixed), "ranked")
+
+
 def test_mode_switch_legend_vs_ranked(src, roster):
     # 模式切换：传奇 5+1 只能 5 主力，ranked 6+1 必须 6 主力
     legend = solver_constraints.ConstraintModel(

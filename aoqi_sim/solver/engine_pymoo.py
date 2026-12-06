@@ -45,6 +45,21 @@ _LOG = logging.getLogger(__name__)
 #: 把一半席位让给未评分的 CP-SAT 冷启动阵，等于主动放弃这些胜率——fast 档因此仍报 0%。
 WARM_RATIO_SCREENED = 0.85
 
+#: 粗筛里**一个能赢的都没有**时，热启动占比下调到的上限（P1-6）。
+#:
+#: 旧模板全军覆没意味着这些骨架对当前守阵已经失效；此时还按 0.85 灌进去，等于把
+#: 75%+ 的初始种群预算花在「已知必输」的阵上。下调到 0.25 让 CP-SAT 冷启动从零破局。
+COLD_RATIO_NO_WINNER = 0.25
+
+#: 精评/定序要预留的预算占比（P1-6）：`max_sim_calls` 里给 fine + refine 留出这部分。
+#:
+#: 为什么必须预留：进化阶段一旦吃光硬预算，`SimulatorScorer` 的精评会被静默截成 0 场，
+#: 最终排名的分辨率掉到「粗筛 2 颗种子」，Top3 全是运气型候选（实测 2026-12-06）。
+FINE_BUDGET_RESERVE = 0.30
+
+#: 预算预留的下限（场次）：小预算档位（fast 460 场）也要留够精评的量。
+FINE_BUDGET_RESERVE_MIN = 80
+
 try:
     import numpy as np
     from pymoo.algorithms.moo.nsga2 import NSGA2
@@ -341,12 +356,33 @@ class CandidateRecorder(object):
         self._trim()
 
     def _trim(self):
-        """超出 `history_size` 时丢掉最早的**非帕累托**记录（帕累托另存，不受影响）。"""
+        """超出 `history_size` 时**淘汰最差的那几条**（不再 FIFO 删最早的）。
+
+        **为什么不能 FIFO**：热启动粗筛是**先**把 60–120 套模板跑一遍并按分数排好序的，
+        它们是最早入库、也常常是最强的骨架（实测 2026-12-06：holdout 100% 的那套就排在
+        粗筛第 1 位）。FIFO 会在进化阶段把这些「早期入库的高分热启动」依次挤出去，
+        最后精评池里只剩最新产生的一批低分变异子代。
+
+        现在的排序键是「`rank_score` 最低 → `win_rate` 最低 → 入库顺序最晚」，
+        也就是**先淘汰最差的**；没有分数（未评估）的记录同样按最差处理。
+        """
         excess = len(self.order) - self.history_size
         if excess <= 0:
             return
-        for signature in list(self.order[:excess]):
-            self.order.remove(signature)
+
+        def worst_key(signature):
+            entry = self.entries.get(signature) or {}
+            result = entry.get("fine") or entry.get("result")
+            if result is None:
+                return (-1.0, -1.0, -self.order.index(signature))
+            return (float(getattr(result, "rank_score", 0.0) or 0.0),
+                    float(getattr(result, "win_rate", 0.0) or 0.0),
+                    -self.order.index(signature))
+
+        doomed = sorted(self.order, key=worst_key)[:excess]
+        for signature in doomed:
+            if signature in self.order:
+                self.order.remove(signature)
             self.entries.pop(signature, None)
 
     def best(self, limit):
@@ -436,16 +472,34 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     # 旧口径 `warm_ratio=0.5` 意味着另外一半是未评分的 CP-SAT 冷启动，等于把
     # 「已经证明能赢的骨架」换成「完全没打过的新阵」，实测 fast 档因此仍然 0%（2026-12-06）。
     # 粗筛成功时把热启动占比抬到 0.85（仍留 15% 冷启动保持探索广度）；粗筛没跑时保持用户值。
+    #
+    # **自适应**（P1-6）：不再原地写 `config.warm_ratio`（那会把调用方传进来的配置永久改掉，
+    # 同一个 config 复用第二次求解时读到的是上一轮被改写过的值），改用局部变量：
+    #
+    # - 粗筛里有胜场（`winning_warm > 0`）：按胜出骨架数量平滑提升到
+    #   `0.50 + 0.35 × min(1, winning_warm / (pop_size × 0.5))`，上限 0.85；
+    # - 粗筛里**一个能赢的都没有**（旧模板全军覆没的高难守阵）：下调到
+    #   `min(warm_ratio, 0.25)`，把 75%+ 的初始种群让给 CP-SAT 冷启动从零破局——
+    #   此时还按 0.85 灌旧模板，等于让一半以上席位去评估「已知必输」的阵。
+    effective_warm_ratio = float(config.warm_ratio)
+    winning_warm = int(warm_screen.get("winning") or 0)
     if warm_screen.get("enabled") and warm_screen.get("evaluated"):
-        config.warm_ratio = max(float(config.warm_ratio), WARM_RATIO_SCREENED)
+        if winning_warm <= 0:
+            effective_warm_ratio = min(effective_warm_ratio, COLD_RATIO_NO_WINNER)
+        else:
+            share = min(1.0, float(winning_warm) / max(1.0, float(config.pop_size) * 0.5))
+            effective_warm_ratio = min(0.85, max(effective_warm_ratio,
+                                                0.50 + 0.35 * share))
     run.search_stats["warm_screen"] = dict(warm_screen)
+    run.search_stats["effective_warm_ratio"] = float(effective_warm_ratio)
+    run.search_stats["winning_warm"] = winning_warm
     if warm_screen.get("enabled"):
         progress("热启动粗筛：%d 套按 rank_score 排序（评估 %d 套，最好胜率 %.0f%%）"
                  % (warm_screen.get("candidates") or 0, warm_screen.get("evaluated") or 0,
                     100.0 * float(warm_screen.get("best_win_rate") or 0.0)))
     sampling = LineupSampling(model, warm_genomes=warm_genomes,
                               zero_template=config.zero_template,
-                              warm_ratio=config.warm_ratio, seed=config.rng_seed, log=log,
+                              warm_ratio=effective_warm_ratio, seed=config.rng_seed, log=log,
                               roster=roster, src=src)
     crossover = LineupCrossover(model, search_context=search_context,
                                 seed=config.rng_seed, log=log)
@@ -468,8 +522,30 @@ def solve(objective, model, config, warm_genomes=(), search_context=None,
     # 于是真正跑进化的是**副本**，我们持有的 `sampling / crossover / mutation / repair`
     # 统计全部停在 0（实测 2026-12-06：明明采样了 16 套，报告里 `warm_requested` 还是 0，
     # 一度被误判成「算子没被调用」）。关掉拷贝后统计与行为都回到我们手里这份对象上。
+    # ---- 精评/定序预算预留（P1-6）----
+    # 进化是「宽而浅」的粗评，精评/定序才是「窄而深」的定序依据。旧口径把进化与精评挂在
+    # **同一个** `max_sim_calls` 硬上限上，进化一旦吃满（热启动粗筛 120 + 精灵代 128×N），
+    # 精评就被 `SimulatorScorer` 静默截成 0 场，最终排名退化成粗筛种子的运气排序。
+    # 这里在**进化阶段**把额度软性压到 `max_sim_calls − reserve`，进精评前再恢复到全额。
+    full_sim_calls = getattr(target, "max_sim_calls", None)
+    search_limit = full_sim_calls
+    reserve = 0
+    if full_sim_calls is not None:
+        reserve = _fine_reserve(config, target)
+        search_limit = max(0, int(full_sim_calls) - int(reserve))
+        try:
+            target.max_sim_calls = search_limit
+        except Exception:                              # noqa: BLE001 - 打分器不可写就跳过
+            search_limit = full_sim_calls
+    run.search_stats["budget_reserve"] = int(reserve)
+    run.search_stats["evolve_max_sim_calls"] = search_limit
     result = minimize(problem, algorithm, ("n_gen", int(config.n_gen)),
                       seed=int(config.rng_seed), verbose=False, copy_algorithm=False)
+    if full_sim_calls is not None:
+        try:
+            target.max_sim_calls = full_sim_calls      # 精评/定序恢复完整预算
+        except Exception:                              # noqa: BLE001
+            pass
     run.timings["evolve"] = time.perf_counter() - phase
     run.search_stats["batches"] = problem.batches
     run.search_stats["batch_sizes"] = list(problem.batch_sizes)
@@ -591,7 +667,7 @@ def _screen_warm_start(target, objective, warm_genomes, config, recorder, progre
     """
     stats = {"enabled": False, "candidates": len(warm_genomes or ()), "evaluated": 0,
              "kept": 0, "skipped": 0, "best_win_rate": None, "budget": 0,
-             "reason": None}
+             "winning": 0, "reason": None}
     if not config.warm_screen or config.zero_template or not warm_genomes:
         stats["reason"] = ("zero_template" if config.zero_template
                            else ("disabled" if not config.warm_screen else "no_warm_genomes"))
@@ -648,6 +724,8 @@ def _screen_warm_start(target, objective, warm_genomes, config, recorder, progre
     valid = [result for _row, _genome, result in pairs if result.is_valid()]
     if valid:
         stats["best_win_rate"] = max(float(item.win_rate or 0.0) for item in valid)
+    # 粗筛里**真有胜场**的候选数：自适应热启动占比靠它判断「旧模板还有没有用」
+    stats["winning"] = sum(1 for item in valid if float(item.win_rate or 0.0) > 0.0)
     progress("热启动粗筛：评估 %d/%d 套（预算 %d 场），已按 rank_score 定序"
              % (len(candidates), len(warm_genomes), budget_calls))
     return ordered, stats
@@ -659,6 +737,38 @@ def _score(target, genomes, objective, budget):
     if defenders is None:
         return list(target.score_batch(genomes, None, budget))
     return list(target.score_batch(genomes, defenders, budget))
+
+
+def _fine_reserve(config, target):
+    """进化阶段要为精评/定序预留的场次（P1-6）。
+
+    取三者中的较大值，并夹在「总预算的 30% 与一半」之间：
+
+    1. `full × FINE_BUDGET_RESERVE`（默认 30%）；
+    2. 实际所需增量：`fine_top_k × (fine_seeds − coarse_seeds) + refine_top_k ×
+       (refine_seeds − fine_seeds)`；
+    3. `FINE_BUDGET_RESERVE_MIN`（只有总预算 ≥ 400 场时才启用这道下限，
+       免得小预算档位被预留直接吃光）。
+
+    上限是**总预算的一半**：预留也要给进化留够额度，否则搜索阶段会一场都跑不动。
+    """
+    full = getattr(target, "max_sim_calls", None)
+    if full is None:
+        return 0
+    try:
+        full = int(full)
+    except (TypeError, ValueError):
+        return 0
+    if full <= 0:
+        return 0
+    incremental = (int(config.fine_top_k)
+                   * max(0, int(config.fine_seeds) - int(config.coarse_seeds))
+                   + int(config.refine_top_k)
+                   * max(0, int(config.refine_seeds) - int(config.fine_seeds)))
+    reserve = max(int(round(full * FINE_BUDGET_RESERVE)), min(incremental, full))
+    if full >= 4 * FINE_BUDGET_RESERVE_MIN:
+        reserve = max(reserve, FINE_BUDGET_RESERVE_MIN)
+    return max(0, min(full // 2, reserve))
 
 
 def _merge_finalists(recorder, pareto, warm_genomes, config):

@@ -38,6 +38,8 @@ _RESOURCE_REASON = "缺少真实资源（cache/play、output/roster.json、captu
 from aoqi_sim.solver import HAS_ORTOOLS, HAS_PYMOO, HAS_RIBS               # noqa: E402
 from aoqi_sim.solver import objectives as objectives_mod                   # noqa: E402
 from aoqi_sim.solver import engine_pyribs as ribs_mod                     # noqa: E402
+from aoqi_sim.solver import scorer as scorer_mod                          # noqa: E402
+import aoqi_sim.recommend_eval as _eval_mod                               # noqa: E402
 
 need_ribs = pytest.mark.skipif(
     not (HAS_RIBS and HAS_ORTOOLS),
@@ -344,6 +346,112 @@ def test_grid_archive_register_and_stats():
     assert archive.registry.genome_at([0.0]) is not None
 
 
+
+
+
+
+def test_calibrate_anchor_pool_matches_pool_difficulty():
+    """难度校准：锚点池的难度分档分布 ≈ 全量池，且权重归一。"""
+    from aoqi_sim.solver import objectives as ob
+
+    specs = [_spec(index + 1, (7000 + index, 7100 + index), weight=1.0, rank=index + 1)
+             for index in range(12)]
+    anchor = ob.select_anchor_pool(specs, k=6, seed=1)
+
+    class _Scorer(object):
+        """假打分器：按 defender_id 造一个「越靠后越难打」的胜率谱。"""
+
+        def score_batch(self, genomes, defenders, budget):
+            result = _FakeResult()
+            rates = []
+            for index, spec in enumerate(defenders):
+                rates.append({"defender_id": spec.defender_id, "label": spec.label,
+                              "win_rate": max(0.0, 1.0 - 0.1 * index),
+                              "rank_score": max(0.0, 1.0 - 0.1 * index),
+                              "wins": 1, "total": 1})
+            result.per_defender = tuple(rates)
+            return [result for _ in genomes]
+
+    class _FakeResult(object):
+        per_defender = ()
+
+    probes = [object(), object()]
+    from aoqi_sim.solver.scorer import EvalBudget
+
+    calibrated, info = ob.calibrate_anchor_pool(
+        specs, anchor, probes, _Scorer(), EvalBudget(seeds=(0,)))
+    assert info["enabled"] is True
+    assert info["probes"] == 2
+    assert len(calibrated) == len(anchor)
+    assert sum(spec.weight for spec in calibrated) == pytest.approx(1.0, abs=1e-6)
+    # 全量池 4 档都应有代表（假打分器造出的难度谱是均匀的）
+    pool_buckets = info["pool_difficulty"] or {}
+    anchor_buckets = info["anchor_difficulty"] or {}
+    assert pool_buckets and anchor_buckets
+    assert sum(int(value) for value in anchor_buckets.values()) == len(calibrated)
+    # 每一档都不该是 0（除非该档在全量池里本来就没有条数）
+    for key, count in pool_buckets.items():
+        if int(count) > 0:
+            assert int(anchor_buckets.get(key) or 0) >= 1, "难度档 %s 没有代表" % key
+
+
+def test_calibrate_anchor_pool_degrades_gracefully():
+    """没有 probe / 打分失败时原样返回锚点（不改变既有行为）。"""
+    from aoqi_sim.solver import objectives as ob
+    from aoqi_sim.solver.scorer import EvalBudget
+
+    specs = [_spec(index + 1, (7000 + index,), rank=index + 1) for index in range(6)]
+    anchor = ob.select_anchor_pool(specs, k=3, seed=1)
+    empty, info = ob.calibrate_anchor_pool(specs, anchor, [], None, EvalBudget(seeds=(0,)))
+    assert info["enabled"] is False and info["reason"] == "no_probes"
+    assert [spec.defender_id for spec in empty] == [spec.defender_id for spec in anchor]
+
+    class _Boom(object):
+        def score_batch(self, *_args, **_kwargs):
+            raise RuntimeError("打分器炸了")
+
+    same, info2 = ob.calibrate_anchor_pool(specs, anchor, [object()], _Boom(),
+                                           EvalBudget(seeds=(0,)))
+    assert info2["enabled"] is False
+    assert info2["reason"].startswith("score_failed")
+    assert [spec.defender_id for spec in same] == [spec.defender_id for spec in anchor]
+
+
+def test_warm_budgets_spread_over_anchor_pool():
+    """守阵迁移名额按锚点权重分配，且每条锚点至少 1 套（不挤在同一类守阵上）。"""
+    from aoqi_sim.solver import runner
+
+    specs = [_spec(index + 1, weight=weight, rank=index + 1)
+             for index, weight in enumerate([4.0, 2.0, 1.0, 0.5, 0.25])]
+    budgets = runner._warm_budgets(specs, 30)
+    assert len(budgets) == len(specs)
+    assert sum(count for _spec_item, count in budgets) == 30
+    assert all(count >= 1 for _spec_item, count in budgets), "有权重的锚点都要有代表"
+    # 权重大的锚点拿到的名额不少于权重小的
+    counts = [count for _spec_item, count in budgets]
+    assert counts[0] >= counts[-1]
+    # 名额不够分时按顺序给前几个，其余 0（不崩）
+    short = runner._warm_budgets(specs, 2)
+    assert [count for _spec_item, count in short] == [1, 1, 0, 0, 0]
+    # 总名额 0 / 空锚点池：空列表
+    assert runner._warm_budgets(specs, 0) == []
+    assert runner._warm_budgets([], 10) == []
+
+
+def test_fine_pool_factor_and_max():
+    """精评候选池 = FINE_POOL_FACTOR × fine_top_k（含上限），保证组合器有材料可挑。"""
+    from aoqi_sim.solver import engine_pyribs
+
+    assert engine_pyribs.FINE_POOL_FACTOR > 1
+    assert engine_pyribs.FINE_POOL_MAX >= 20
+    fast = engine_pyribs.PyribsSolverConfig.from_preset("fast")
+    expected = max(fast.fine_top_k,
+                   min(engine_pyribs.FINE_POOL_MAX,
+                       int(round(fast.fine_top_k * engine_pyribs.FINE_POOL_FACTOR))))
+    assert expected > fast.fine_top_k
+    assert expected <= engine_pyribs.FINE_POOL_MAX
+
+
 def test_pyribs_config_presets_and_seed_redline():
     """三档预设的字段口径；holdout 与搜索期种子重叠必抛（设计规格 §7 红线）。"""
     fast = ribs_mod.PyribsSolverConfig.from_preset("fast")
@@ -365,8 +473,9 @@ def test_pyribs_config_presets_and_seed_redline():
     assert holdout == [1000, 1001, 1002, 1003, 1004]
     with pytest.raises(ValueError):
         ribs_mod.PyribsSolverConfig.from_preset("nope")
+    assert ribs_mod.PyribsSolverConfig(portfolio_size=5).validate().portfolio_size == 5
     with pytest.raises(ValueError):
-        ribs_mod.PyribsSolverConfig(portfolio_size=5).validate()
+        ribs_mod.PyribsSolverConfig(portfolio_size=7).validate()
     with pytest.raises(ValueError):
         ribs_mod.PyribsSolverConfig(grid_dims=(0, 3)).validate()
 
@@ -504,6 +613,250 @@ def test_solve_pool_rejects_bad_solver():
     assert runner.resolve_pool_solver(None) == "map_elites"
     assert runner.resolve_pool_solver("pyribs") == "map_elites"
     assert runner.resolve_pool_solver("PYMOO") == "pymoo"
+
+
+# ---------------------------------------------------------------- 9. 回归：P0/P1 缺陷修复
+
+def test_diverse_elites_picks_farthest_and_highest():
+    """P0-4：`_diverse_elites` 第 2 段必须选**距离最远、目标分最高**的候选。
+
+    旧写法 `key = (-distance, -objective, index)` 配 `key > best[0]` 等价于取 `-distance`
+    最大 = distance **最小**（最雷同），且 `-objective` 最大 = 目标分**最低**的候选。
+    """
+
+    def genome(races):
+        slots = [None] * 9
+        for index, race in enumerate(races):
+            slots[index] = race
+        return ribs_mod.LineupGenome(slots=tuple(slots))
+
+    # 第 1 段只会留下一个行为格（cell 全是 0），第 2 段补 3 套。
+    base = genome((7400, 7401, 7402))
+    near = genome((7400, 7401, 7403))          # 与 base 距离 1/4，分最低
+    mid = genome((7400, 7500, 7501))            # 距离大一些
+    far = genome((7600, 7601, 7602))            # 与 base 完全不重叠，分最高
+    elites = [
+        {"genome": base, "objective": 0.60, "descriptor": (0.1, 0.1), "cell": 0},
+        {"genome": near, "objective": 0.01, "descriptor": (0.1, 0.1), "cell": 0},
+        {"genome": mid, "objective": 0.50, "descriptor": (0.1, 0.1), "cell": 0},
+        {"genome": far, "objective": 0.90, "descriptor": (0.1, 0.1), "cell": 0},
+    ]
+    picked = ribs_mod._diverse_elites(elites, 3)
+    assert len(picked) == 3
+    signatures = [item["genome"].signature() for item in picked]
+    # 第 1 段按行为格留一套（这里只有一个格 → 目标分最高的 far）；
+    # 第 2 段按「距离最远、目标分最高」贪心补：剩下里 base 分最高且离 far 最远
+    assert signatures[0] == far.signature()
+    assert signatures[1] == base.signature(), (
+        "第 2 段没有选距离最远/分最高的候选：%r" % (signatures,))
+    assert near.signature() not in signatures, (
+        "最雷同（距离最小）且分最低的候选不该被贪心选中")
+
+
+class _CountingSharedPool(object):
+    """假共享池：记录 `submit` 次数与每次提交的 job 数，回包结构与真池同构。"""
+
+    def __init__(self):
+        self.bans = None
+        self.submits = []
+
+    def submit(self, jobs):
+        jobs = list(jobs)
+        self.submits.append(jobs)
+        out = []
+        for job in jobs:
+            out.append({"index": job["index"], "defender_id": job.get("defender_id"),
+                        "runs": [{"seed": seed, "winner": 0, "rounds": 6,
+                                  "reason": None, "alive": 6, "unsupported": 0,
+                                  "unsupported_unique": 0, "unsupported_samples": [],
+                                  "max_round_hit": False, "error": None}
+                                 for seed in job.get("seeds") or ()]})
+        return out
+
+    def summary(self):
+        return {"shared_pool": True, "submits": len(self.submits)}
+
+    def close(self):
+        return None
+
+
+class _Handle(object):
+    """`SharedPoolHandle` 的替身：只暴露 `shared` / `defender` / 场景与模式。"""
+
+    def __init__(self, shared, defender, scene_name="排位赛", mode=None):
+        self.shared = shared
+        self.defender = defender
+        self.defender_id = str(defender.defender_id)
+        self.scene_name = scene_name
+        self.mode = mode
+
+    def use_context(self, *args, **kwargs):
+        return self
+
+    def share_context(self, *args, **kwargs):
+        return self
+
+    def prepare(self):
+        return self
+
+    def evaluate(self, jobs, target=None, stage=None):
+        raise AssertionError("扁平路径下不应再逐守阵 evaluate")
+
+    def worker_summary(self):
+        return {}
+
+    def close(self):
+        return None
+
+
+class _StubCache(object):
+    """`DefenderCache` 的替身：共享池/预算用例不需要真的装配守阵（那要几十秒）。"""
+
+    def __init__(self, *args, **kwargs):
+        self.affix = 0
+
+
+class _StubContext(dict):
+    """`SimulatorScorer` 需要的最小上下文：不加载官方资源。"""
+
+    def __init__(self):
+        dict.__init__(self, {"src": {}, "roster": {}, "cache_dir": None,
+                             "program_dir": None, "roster_path": None,
+                             "offline": True, "plugins": {}})
+
+
+def test_shared_pool_flattened_batch_single_submit():
+    """P1-8：多守阵共享池一次 `submit` 跑完所有 (候选 x 守阵) jobs，结果逐字段等价。"""
+    shared = _CountingSharedPool()
+    specs = [_spec(1, (7400, 7401, 7402)), _spec(2, (7403, 7404, 7405)),
+             _spec(3, (7406, 7407, 7408))]
+    handles = dict((str(spec.defender_id), _Handle(shared, spec)) for spec in specs)
+    original_cache = _eval_mod.DefenderCache
+    _eval_mod.DefenderCache = _StubCache
+    try:
+        scorer = scorer_mod.SimulatorScorer(
+            _StubContext(), specs, workers=4, pool_factory=lambda config, workers:
+            handles[str(config["defender_id"])],
+            code_fn=lambda genome: "CODE-%s" % (genome.signature()[:6],))
+        genomes = [ribs_mod.LineupGenome(
+            slots=(index + 1, None, None, None, None, None, None, None, None))
+            for index in range(3)]
+        results = scorer.score_batch(genomes, specs,
+                                     scorer_mod.EvalBudget(seeds=(0, 1), stage="search"))
+    finally:
+        _eval_mod.DefenderCache = original_cache
+    assert len(shared.submits) == 1, (
+        "多守阵应合并成一次 submit，实际提交了 %d 次" % (len(shared.submits),))
+    assert len(shared.submits[0]) == len(specs) * len(genomes), (
+        "展平后的 job 数应为 M x K = %d，实际 %d"
+        % (len(specs) * len(genomes), len(shared.submits[0])))
+    assert scorer.sim_calls == len(specs) * len(genomes) * 2
+    for result in results:
+        assert len(result.per_defender) == len(specs)
+        assert all(entry["total"] == 2 for entry in result.per_defender)
+        assert result.stats.get("total") == 2
+
+
+def test_holdout_includes_portfolio_members_and_per_defender():
+    """P0-5：`_holdout` 必须把 `portfolio["selected"]` 全部成员纳入评估，
+    并在每行保留 `metrics` / `per_defender`，让组合器在 holdout 上算出真实逐守阵覆盖率。
+    """
+    specs = [_spec(index + 1, (7400 + 10 * index, 7401 + 10 * index, 7402 + 10 * index))
+             for index in range(4)]
+    finalists = []
+    for index in range(12):
+        genome = ribs_mod.LineupGenome(
+            slots=(7400 + index, 7401 + index, 7402 + index, None, None, None,
+                   None, None, None))
+        finalists.append({"rank": index + 1, "genome": genome,
+                          "signature": genome.signature(), "metrics": {},
+                          "score": None, "formation_code": "CODE%d" % index})
+    # 第 2 套互补阵在第 11 名（远在 finalists[:10] 之外）
+    portfolio = {"selected": [{"index": 0}, {"index": 11}]}
+
+    class _Target(object):
+        """按 signature 返回不同胜率的假打分器（第 11 名在第 3/4 条守阵上更强）。"""
+
+        source = "fake"
+
+        def __init__(self):
+            self.batches = []
+
+        def score_batch(self, genomes, defenders, budget):
+            self.batches.append((len(genomes), budget.stage))
+            out = []
+            for genome in genomes:
+                signature = genome.signature()
+                elite = signature == finalists[11]["signature"]
+                per = []
+                for position, spec in enumerate(defenders):
+                    if elite:
+                        rate = 1.0 if position >= 2 else 0.0
+                    else:
+                        rate = 0.9 if position < 2 else 0.1
+                    per.append({"defender_id": spec.defender_id, "label": spec.label,
+                                "weight": spec.weight, "win_rate": rate,
+                                "rank_score": rate, "wins": int(rate * 10), "total": 10,
+                                "valid": 10, "errors": 0})
+                result = scorer_mod.ScoreResult(
+                    genome=genome, signature=signature, stats={"valid": 1, "total": 10},
+                    rank_score=sum(item["rank_score"] for item in per) / len(per),
+                    win_rate=sum(item["win_rate"] for item in per) / len(per))
+                result.per_defender = tuple(per)
+                out.append(result)
+            return out
+
+    target = _Target()
+    config = ribs_mod.PyribsSolverConfig(preset="fast", portfolio_size=2,
+                                         max_rounds=20)
+    block = ribs_mod._holdout(finalists, [1000, 1001], target, specs, config,
+                              portfolio=portfolio)
+    assert block["enabled"] is True
+    signatures = [row["signature"] for row in block["rows"]]
+    assert finalists[11]["genome"].signature() in signatures, (
+        "互补阵容包的第 2 套没有被纳入 holdout（仍只验 finalists[:10]）")
+    assert block["portfolio_included"] == 1
+    assert target.batches[-1] == (11, "holdout")
+    for row in block["rows"]:
+        assert "metrics" in row and row["metrics"], "holdout 行缺 metrics"
+        assert row["per_defender"], "holdout 行缺 per_defender"
+        assert len(row["per_defender"]) == len(specs)
+    # 组合覆盖率必须是**逐守阵**算出来的真数（不是残池上的假数）
+    holdout_portfolio = block["portfolio"]
+    assert holdout_portfolio["opponents"] == len(specs)
+    # 第 1 套只覆盖前 2 条守阵、第 2 套（原第 11 名）只覆盖后 2 条 → 互补包应两套都选
+    assert holdout_portfolio["selected_count"] >= 1
+    assert holdout_portfolio["single_best_coverage_70"] == pytest.approx(0.5)
+    assert holdout_portfolio["portfolio_oracle_coverage_70"] >= 0.5
+    if holdout_portfolio["selected_count"] == 2:
+        assert holdout_portfolio["portfolio_oracle_coverage_70"] == pytest.approx(1.0)
+        assert holdout_portfolio["coverage_gain_pp"] == pytest.approx(50.0)
+
+
+def test_pyribs_portfolio_size_accepts_five():
+    """P1-9：`portfolio_size` 上限统一到 6（与 `recommend_jobs.PORTFOLIO_SIZE_RANGE` 一致）。"""
+    from aoqi_sim import recommend_jobs
+
+    assert recommend_jobs.PORTFOLIO_SIZE_RANGE == (1, 6)
+    assert ribs_mod.PORTFOLIO_SIZE_MAX == 6
+    assert ribs_mod.PyribsSolverConfig(portfolio_size=5).validate().portfolio_size == 5
+    assert ribs_mod.PyribsSolverConfig(portfolio_size=6).validate().portfolio_size == 6
+    with pytest.raises(ValueError):
+        ribs_mod.PyribsSolverConfig(portfolio_size=7).validate()
+    with pytest.raises(ValueError):
+        ribs_mod.PyribsSolverConfig(portfolio_size=0).validate()
+    # runner 的池层口径同样放行 1..6
+    from aoqi_sim.solver import runner
+
+    def pool_config(portfolio_size):
+        return runner._pool_config(
+            "map_elites", "fast", 5, portfolio_size, None, None, None, 0, 0, 1000,
+            False, None, None, None, None, 1, None, None, (3, 2), None, None)
+
+    assert pool_config(5)["portfolio_size"] == 5
+    assert pool_config(6)["portfolio_size"] == 6
+    with pytest.raises(ValueError):
+        pool_config(7)
 
 
 # ---------------------------------------------------------------- 8. sweep 集成 + CLI

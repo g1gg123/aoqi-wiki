@@ -394,6 +394,11 @@ def genome_to_lineup(genome: "LineupGenome", roster: Dict[str, Any], src: Dict[s
 
     **主精灵不丢失不变量**：这里只做「基因 → 规格」的忠实映射，不裁剪、不去重；
     合法性由 `code_from_lineup` / `_validate_decoded_formation` 负责。
+
+    **统一本体口径**：主精灵与契约/召唤写 `base_race_id`（与 `recommend_candidates.
+    code_from_lineup`、`runner.code_of_genome` 逐字节一致），只有 `ar=2` 的同格携带保留
+    精确实例 raceId（官方携带配置按精确 raceId 匹配）。这样「基因写本体」只有一条路径，
+    皮肤号不会再把英雄技授予者算成空集合。
     """
     genome = genome.canonical()
     mapping = mapping or RosterMap(roster, src)
@@ -401,7 +406,7 @@ def genome_to_lineup(genome: "LineupGenome", roster: Dict[str, Any], src: Dict[s
     for slot, value in enumerate(genome.slots):
         if value is None:
             continue
-        race = mapping.instance_race_for(int(value), None)
+        race = mapping.body_race_of(int(value))
         mains.append({"slot": slot, "race": race})
     # 契约/召唤的目标格：基因给了 link_slots 就用它，否则按 code_from_lineup 的空格口径兜底
     used_targets = set(slot for slot, value in enumerate(genome.slots) if value is not None)
@@ -418,7 +423,7 @@ def genome_to_lineup(genome: "LineupGenome", roster: Dict[str, Any], src: Dict[s
             continue
         used_targets.add(target_slot)
         links.append({"kind": _kind_of(kind), "owner_slot": owner, "slot": target_slot,
-                      "race": mapping.instance_race_for(int(target), None)})
+                      "race": mapping.body_race_of(int(target))})
     for owner, target in genome.carried:
         links.append({"kind": "神使", "owner_slot": int(owner), "slot": int(owner),
                       "race": mapping.instance_race_for(int(target), owner)})
@@ -583,6 +588,22 @@ class RosterMap(object):
         """本体默认认领的实例（战力最高）。"""
         pets = self.pets_of(base)
         return pets[0] if pets else None
+
+    def body_race_of(self, base: Any) -> int:
+        """本体 → **写阵型代码用的本体号**（主精灵与契约/召唤统一走这里）。
+
+        `recommend_candidates.code_from_lineup` 与 `runner.code_of_genome` 都写 `base_race_id`，
+        而 `_validate_decoded_formation` 的「英雄技授予者」判定认**解码出来的本体**。若这里
+        写皮肤号，授予者集合会算空，冒出一堆「英雄技没有对应的上阵超级英雄」**假非法**
+        （实测 2026-12-06：6 套热启动里 5 套因此被丢出候选池）。
+
+        因此主精灵与独立占格的契约/召唤一律返回本体号，**只有** `ar=2` 的同格携带
+        （`carry.carry_kind` 按精确 raceId 匹配）才继续用 `instance_race_for` 的实例号。
+        """
+        try:
+            return int(base)
+        except (TypeError, ValueError):
+            return base
 
     def instance_for_carry(self, owner_base: Any, carried_base: Any,
                            avoid_instance: Optional[int] = None) -> Optional[Dict[str, Any]]:

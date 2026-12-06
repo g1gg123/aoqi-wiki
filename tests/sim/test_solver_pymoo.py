@@ -40,6 +40,7 @@ from aoqi_sim.solver import scorer as scorer_mod                       # noqa: E
 from aoqi_sim.solver import objectives as objectives_mod               # noqa: E402
 from aoqi_sim.solver import operators as operators_mod                 # noqa: E402
 from aoqi_sim.solver import engine_pymoo as engine_mod                 # noqa: E402
+import aoqi_sim.recommend_eval as _eval_mod                            # noqa: E402
 
 need_solver = pytest.mark.skipif(
     not (HAS_PYMOO and HAS_ORTOOLS),
@@ -646,6 +647,404 @@ def test_engine_ga_single_objective(ctx, model, defender):
     assert run.candidates
     for item in run.candidates:
         assert item["score"] is not None
+
+
+# ---------------------------------------------------------------- 回归：P0/P1 缺陷修复
+
+class _CostProbeModel(object):
+    """最小约束模型替身：记录 `is_legal_genome` 被调用时用的 `_accept` 结果。"""
+
+    def __init__(self, accept=False, validate_errors=None):
+        self.accept = bool(accept)
+        self.validate_errors = list(validate_errors or ())
+        self.accepted = []
+
+    def _accept(self, genome, required):
+        self.accepted.append((genome.signature(), tuple(required)))
+        return self.accept
+
+    def validate(self, genome):
+        return list(self.validate_errors)
+
+    def code_of(self, genome):
+        return "CODE"
+
+
+def test_is_legal_genome_checks_solver_constraints_first():
+    """P0-2：`is_legal_genome` **必须**先过 `model._accept(...)`，不能只看官方门禁。
+
+    旧实现只跑 `_validate_decoded_formation`，于是缺 `must_include_species` / 站错
+    `locked_slots` / 不满足 `speed_margin_min` 的热启动模板与变异子代，只要阵型结构合法
+    就会命中「已合法 → 零改动」守卫跳过 `repair()`，硬约束被静默丢弃。
+    """
+    genome = genome_mod.LineupGenome(slots=(1, 2, None, None, None, None, None, None, None))
+    rejected = _CostProbeModel(accept=False)
+    assert operators_mod.is_legal_genome(rejected, genome) is False
+    assert rejected.accepted, "`_accept` 根本没被调用（硬约束被绕过）"
+    # 硬约束通过后才会走官方门禁（这里没有 roster/src，退回 `model.validate`）
+    accepted = _CostProbeModel(accept=True, validate_errors=[])
+    assert operators_mod.is_legal_genome(accepted, genome) is True
+    broken = _CostProbeModel(accept=True, validate_errors=["英雄技没有对应的上阵超级英雄"])
+    assert operators_mod.is_legal_genome(broken, genome) is False
+
+
+class _FakeSearchContext(object):
+    """只实现 `affix_switch_plans` 的搜索上下文替身（返回真实的 (plan, note, affix) 三元组）。"""
+
+    def __init__(self, affix=3, lock=None):
+        self.affix = int(affix)
+        self.affix_lock = lock
+        self.calls = 0
+
+    def affix_switch_plans(self, plan, limit, current=None, lock=None, order=None):
+        self.calls += 1
+        out = []
+        for offset in range(max(0, int(limit))):
+            value = (int(current or 0) + offset + 1) % 10
+            out.append((dict(plan), "阵型加成 %d→%d" % (int(current or 0), value), value))
+        return out
+
+
+def _affix_genome(affix=3):
+    return genome_mod.LineupGenome(
+        slots=(1, 2, 3, 4, 5, 6, None, None, None), affix=int(affix))
+
+
+def test_lineup_mutation_affix_switch_really_changes_affix():
+    """P0-3：`affix_switch` 必须**真的改掉 affix**（旧实现是空操作）。
+
+    `SearchContext.affix_switch_plans` 返回的是三元组 `(plan, note, new_affix)`；旧代码只取
+    `item[0]`（plan 原样深拷贝）就交给 `_genome_of_plan`，后者又用模板的 affix 覆盖，
+    于是子代与父代逐字段相同，`stats["affix_switch"]` 却还在涨。
+    """
+    context = _FakeSearchContext(affix=3)
+    mutation = operators_mod.LineupMutation(
+        _CostProbeModel(), search_context=context, operator_weights={"affix_switch": 1.0},
+        explore_rate=0.0, seed=42)
+    genome = _affix_genome(3)
+    import random as _random
+
+    changed = set()
+    for _ in range(7):
+        mutated = mutation._domain(genome, "affix_switch", _random.Random(_))
+        assert mutated is not None, "affix_switch 不应返回 None（未锁定档位时）"
+        assert mutated.affix != genome.affix, "affix_switch 是空操作：affix 未改变"
+        changed.add(int(mutated.affix))
+    assert len(changed) >= 2, "连续多次 affix_switch 应能换到不同档位：%s" % (changed,)
+    # 锁定档位（用户 --affix K）时必须尊重锁定，返回 None 交给其他算子
+    locked = _FakeSearchContext(affix=3, lock=3)
+    mutation_locked = operators_mod.LineupMutation(
+        _CostProbeModel(), search_context=locked, explore_rate=0.0, seed=42)
+    assert mutation_locked._domain(genome, "affix_switch", _random.Random(0)) is None
+
+
+def test_lineup_crossover_random_stream_advances_and_link_slots_clean():
+    """P1-7：交叉连续两代产出**不同**随机流，且 `_skeleton` 不泄漏过期 `link_slots`。"""
+    class _FakeProblem(object):
+        n_var = 1
+
+    donor = genome_mod.LineupGenome(
+        slots=(11, 12, 13, 14, 15, 16, None, None, None),
+        links=(("召唤", 0, 21),), link_slots=((0, 6),))
+    other = genome_mod.LineupGenome(
+        slots=(31, 32, 33, 34, 35, 36, 41, 42, None),
+        links=(("召唤", 1, 51),), link_slots=((1, 8),))
+    crossover = operators_mod.LineupCrossover(_CostProbeModel(), seed=42)
+    X = operators_mod.genome_array([donor, other]).reshape(2, 1, 1)
+    first = crossover._do(_FakeProblem(), X)
+    second = crossover._do(_FakeProblem(), X)
+    signatures_of = lambda array: [item.signature() if item is not None else None
+                                   for item in operators_mod.genomes_of(array[0])]
+    assert crossover.counter == 2, "每次 _do 都应递增随机流计数"
+    assert signatures_of(first) != signatures_of(second), (
+        "连续两代产出完全相同的随机流（每代重复同一随机序列）")
+    # `_skeleton` 不得把 donor 那些「目标格已被新主精灵占住」的 link_slots 带过来
+    import random as _random
+
+    for _ in range(30):
+        child = crossover._skeleton(donor, other, _random.Random(_))
+        filled = set(slot for slot, value in enumerate(child.slots) if value is not None)
+        targets = dict((int(owner), int(target)) for owner, target in child.link_slots)
+        for owner, target in child.link_slots:
+            assert 0 <= int(target) < 9
+            assert child.slots[int(target)] is None, (
+                "link_slots 指向了已被主精灵占住的格 %d（过期/冲突目标格泄漏）" % (target,))
+        for kind, owner, race in child.links:
+            if int(owner) in targets:
+                assert int(targets[int(owner)]) not in filled
+
+
+def test_lineup_mutation_explore_keeps_surviving_links():
+    """P1-7：`_explore` 替换主力时**保留**未被替换主人的 `carried` / `links`。"""
+    pool = [type("C", (object,), {"base_race_id": 100 + index, "power": 1000.0 - index,
+                                  "speed": 100.0, "index": index})() for index in range(12)]
+
+    class _ExploreModel(_CostProbeModel):
+        def __init__(self):
+            _CostProbeModel.__init__(self, accept=True)
+            self.pool = pool
+
+        def repair(self, genome, seed=0):
+            return genome.canonical()
+
+    model = _ExploreModel()
+    mutation = operators_mod.LineupMutation(model, explore_rate=1.0, seed=7)
+    genome = genome_mod.LineupGenome(
+        slots=(0, 1, 2, 3, 4, 5, None, None, None),
+        carried=((6, 101), (7, 102)),
+        links=(("召唤", 6, 103),), link_slots=((6, 8),))
+    import random as _random
+
+    # 6/7/8 号格是空格，替换只会落在 0–5 号格上；因此 6 号主人的契约与 7 号携带
+    # 都**不该**被清空（旧写法 `carried=(), links=(), link_slots=()` 会全部丢掉）。
+    kept = 0
+    for seed in range(20):
+        mutated = mutation._explore(genome, _random.Random(seed))
+        if mutated is None:
+            continue
+        assert (6, 101) in mutated.carried, "未被替换主人的携带被清空了"
+        assert (7, 102) in mutated.carried, "未被替换主人的携带被清空了"
+        assert ("召唤", 6, 103) in mutated.links, "未被替换主人的契约被清空了"
+        kept += 1
+    assert kept == 20, "20 次探索应当全部成功：%d" % (kept,)
+
+
+def test_candidate_recorder_trims_worst_not_fifo():
+    """P1-6：`CandidateRecorder._trim` 淘汰**最差**的，绝不 FIFO 删掉高分热启动。"""
+    reco = engine_mod.CandidateRecorder(
+        scorer_mod.EvalBudget(seeds=(0,)), scorer_mod.EvalBudget(seeds=(0, 1)),
+        history_size=3)
+
+    def make(index, score):
+        genome = genome_mod.LineupGenome(
+            slots=(index, None, None, None, None, None, None, None, None))
+        result = scorer_mod.ScoreResult(
+            genome=genome, signature=genome.signature(),
+            stats={"valid": 1, "total": 1, "wins": 1}, rank_score=score, win_rate=score)
+        return result
+
+    # 先入库的三套是「热启动强骨架」，后入库的是低分变异子代
+    for index, score in enumerate((0.9, 0.8, 0.7)):
+        reco.note(make(index, score), stage="search", source="warm")
+    for index, score in enumerate((0.05, 0.02)):
+        reco.note(make(10 + index, score), stage="search", source="search")
+    assert len(reco.order) == 3, "history_size=3 时只该留 3 条：%r" % (reco.order,)
+    kept_scores = sorted(float(reco.entries[signature]["result"].rank_score)
+                         for signature in reco.order)
+    assert kept_scores == pytest.approx([0.7, 0.8, 0.9]), (
+        "FIFO 把早期入库的高分热启动删掉了，留下的是：%s" % (kept_scores,))
+
+
+class _StubCache(object):
+    """`DefenderCache` 的替身：预算/缓存用例不需要真的装配守阵（那要几十秒）。"""
+
+    def __init__(self, *args, **kwargs):
+        self.affix = 0
+
+
+class _StubContext(dict):
+    """`SimulatorScorer` 需要的最小上下文：`src`/`roster`/缓存目录，不加载官方资源。"""
+
+    def __init__(self):
+        dict.__init__(self, {"src": {}, "roster": {}, "cache_dir": None,
+                             "program_dir": None, "roster_path": None,
+                             "offline": True, "plugins": {}})
+
+
+def test_simulator_scorer_budget_skipped_and_holdout_bypass():
+    """P1-6：预算截断记入 `budget_skipped`；`stage="holdout"` 不被搜索期上限截断。"""
+
+    class _FakePool(object):
+        def __init__(self):
+            self.jobs = []
+            self.stages = []
+
+        def use_context(self, *args, **kwargs):
+            return self
+
+        def share_context(self, *args, **kwargs):
+            return self
+
+        def prepare(self):
+            return self
+
+        def evaluate(self, jobs, target=None, stage=None):
+            self.jobs.extend(jobs)
+            self.stages.append(stage)
+            out = {}
+            for job in jobs:
+                out[job["index"]] = self._reply(job)
+            return out
+
+        def _reply(self, job):
+            return {"runs": [{"seed": seed, "winner": 0, "rounds": 5,
+                             "reason": None, "alive": 6,
+                             "unsupported": 0, "unsupported_unique": 0,
+                             "unsupported_samples": [],
+                             "max_round_hit": False, "error": None}
+                            for seed in job["seeds"]]}
+
+        def worker_summary(self):
+            return {}
+
+        def close(self):
+            return None
+
+    pools = []
+
+    def factory(config, workers):
+        pool = _FakePool()
+        pools.append(pool)
+        return pool
+
+    spec = objectives_mod.DefenderSpec.from_opponent(
+        {"uid": 1, "name": "D", "cf": {}, "records": {}}, scene_name="排位赛")
+    original_cache = _eval_mod.DefenderCache
+    _eval_mod.DefenderCache = _StubCache
+    try:
+        scorer = scorer_mod.SimulatorScorer(
+            _StubContext(), [spec], workers=1, max_sim_calls=2, pool_factory=factory,
+            code_fn=lambda genome: "CODE-%s" % (genome.signature()[:6],))
+        genomes = [genome_mod.LineupGenome(
+            slots=(index + 1, None, None, None, None, None, None, None, None))
+            for index in range(3)]
+        search = scorer.score_batch(genomes, [spec],
+                                    scorer_mod.EvalBudget(seeds=(0,), stage="search"))
+        assert scorer.sim_calls == 2
+        assert scorer.budget_skipped >= 1, "预算截断应记入 budget_skipped"
+        assert scorer.cache_hits == 0, "预算截断不应污染 cache_hits：%d" % (
+            scorer.cache_hits,)
+        snapshot = scorer.stats_snapshot()
+        assert snapshot["budget_skipped"] >= 1
+        assert "holdout_sim_calls" in snapshot
+        # holdout 是独立验证：搜索期配额用满也要照常跑完，且单独计数
+        before = scorer.sim_calls
+        scorer.score_batch(genomes, [spec],
+                           scorer_mod.EvalBudget(seeds=(1000,), stage="holdout"))
+        assert scorer.sim_calls == before, "holdout 场次不应混入搜索期 sim_calls"
+        assert scorer.holdout_sim_calls == 3, (
+            "holdout 被搜索期 max_sim_calls 截断：只跑了 %d/3 场"
+            % (scorer.holdout_sim_calls,))
+        # 被预算截断的那套没有有效场次（如实反映，绝不虚报胜率）
+        assert sum(1 for result in search if result.is_valid()) == 2
+        assert min(result.stats.get("total") or 0 for result in search) == 0
+    finally:
+        _eval_mod.DefenderCache = original_cache
+
+
+def test_multi_defender_robustness_uses_weighted_merged():
+    """P1-9：多守阵 `robustness` 用加权 `merged`，不再只取 `per_defender[0]`。"""
+
+    class _Result(object):
+        pass
+
+    class _Model(object):
+        pass
+
+    scorer = scorer_mod.SimulatorScorer(
+        {"src": {}, "roster": {}}, [], workers=1, team_size=6,
+        code_fn=lambda genome: "CODE")
+    first = objectives_mod.DefenderSpec.from_opponent(
+        {"uid": 1, "name": "A", "cf": {}, "records": {}}, weight=0.5,
+        scene_name="排位赛")
+    second = objectives_mod.DefenderSpec.from_opponent(
+        {"uid": 2, "name": "B", "cf": {}, "records": {}}, weight=3.0,
+        scene_name="排位赛")
+    genome = genome_mod.LineupGenome(
+        slots=(1, None, None, None, None, None, None, None, None))
+    signature = genome.signature()
+    scorer._runs[("uid:1", signature, 0, None)] = {
+        "seed": 0, "winner": 0, "rounds": 20, "first_side": False, "alive": 0,
+        "max_round_hit": False, "unsupported": 0, "unsupported_samples": [],
+        "reason": None, "error": None}
+    scorer._runs[("uid:2", signature, 0, None)] = {
+        "seed": 0, "winner": 0, "rounds": 4, "first_side": True, "alive": 6,
+        "max_round_hit": False, "unsupported": 0, "unsupported_samples": [],
+        "reason": None, "error": None}
+    result = scorer._result_of(genome, signature, "CODE", None, [first, second],
+                               scorer_mod.EvalBudget(seeds=(0,)))
+    expected = scorer_mod.robustness_of(
+        {"first_side_rate": (0.5 * 0.0 + 3.0 * 1.0) / 3.5,
+         "worst_alive": (0.5 * 0.0 + 3.0 * 6.0) / 3.5,
+         "avg_rounds": (0.5 * 20.0 + 3.0 * 4.0) / 3.5},
+        team_size=6)
+    assert result.robustness == pytest.approx(expected, abs=1e-6), (
+        "多守阵 robustness 仍在只看 per_defender[0]：%r" % (result.robustness,))
+    assert result.robustness > scorer_mod.robustness_of(
+        {"first_side_rate": 0.0, "worst_alive": 0, "avg_rounds": 20.0}, team_size=6)
+
+
+def test_adaptive_warm_ratio_does_not_mutate_config():
+    """P1-6：自适应热启动占比用局部变量，**不原地改 `config.warm_ratio`**。"""
+    from aoqi_sim.solver import engine_pymoo as engine
+
+    assert engine.WARM_RATIO_SCREENED == 0.85
+    assert engine.COLD_RATIO_NO_WINNER == 0.25
+    config = engine.PymooSolverConfig(warm_ratio=0.5, pop_size=16, n_gen=1)
+    original = float(config.warm_ratio)
+    # 求解入口不该改写用户配置（旧写法 `config.warm_ratio = max(...)` 会永久污染）
+    source = engine.__file__
+    with open(source, "r", encoding="utf-8") as handle:
+        text = handle.read()
+    assert "config.warm_ratio = " not in text, "求解入口仍在原地改写 config.warm_ratio"
+    assert "effective_warm_ratio" in text
+    assert float(config.warm_ratio) == original
+
+
+def test_fine_budget_reserve_is_sane():
+    """P1-6：精评/定序预算预留存在且不超过总预算的一半。"""
+    from aoqi_sim.solver import engine_pymoo as engine
+
+    config = engine.PymooSolverConfig.from_preset("standard")
+
+    class _Target(object):
+        max_sim_calls = 1000
+
+    reserve = engine._fine_reserve(config, _Target())
+    assert reserve > 0
+    assert reserve <= 500, "预留不得超过总预算一半（否则进化跑不动）：%d" % (reserve,)
+    assert reserve >= engine.FINE_BUDGET_RESERVE_MIN
+    _Target.max_sim_calls = None
+    assert engine._fine_reserve(config, _Target()) == 0
+
+
+@need_solver
+@need_resources
+def test_solve_single_speed_margin_uses_real_enemy_speed(ctx):
+    """P0-1：`solve_single(speed_margin_min=...)` 真的读到敌方速度并传给约束模型；
+    `speed_margin_min=None` 时**不得**误加速度下界（否则合法的慢速反打阵被判非法）。
+    """
+    from aoqi_sim.solver import runner
+
+    captured = []
+    original = runner.SolverConstraints
+
+    def spy(*args, **kwargs):
+        captured.append(dict(kwargs))
+        return original(*args, **kwargs)
+
+    runner.SolverConstraints = spy
+    try:
+        runner.solve_single(
+            context=ctx, capture_dir=CAPTURE, task="paiwei", capture_index=0,
+            preset="fast", workers=1, top=1, max_sim_calls=30, pop_size=6, n_gen=1,
+            coarse_seeds=1, fine_top_k=2, fine_seeds=2, refine_top_k=1,
+            refine_seeds=0, speed_margin_min=50.0)
+        runner.solve_single(
+            context=ctx, capture_dir=CAPTURE, task="paiwei", capture_index=0,
+            preset="fast", workers=1, top=1, max_sim_calls=30, pop_size=6, n_gen=1,
+            coarse_seeds=1, fine_top_k=2, fine_seeds=2, refine_top_k=1,
+            refine_seeds=0)
+    finally:
+        runner.SolverConstraints = original
+    assert len(captured) >= 2
+    explicit, implicit = captured[0], captured[1]
+    assert explicit.get("enemy_speed") is not None, (
+        "`enemy_speed` 仍是 None：推荐搜索的 enemy_features 里没有 speed 键，绝不能读它")
+    assert float(explicit.get("enemy_speed")) > 0
+    assert float(explicit.get("speed_margin_min")) == pytest.approx(50.0)
+    assert implicit.get("enemy_speed") is None, (
+        "`speed_margin_min=None` 时不应强加先手下界（合法慢速反打阵会被误判非法）")
 
 
 # ---------------------------------------------------------------- 6. 红线声明

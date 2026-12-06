@@ -226,12 +226,20 @@ class LineupCrossover(Crossover):
         self.skeleton_rate = min(1.0, max(0.0, float(skeleton_rate)))
         self.seed = int(seed)
         self.log = log or (lambda *_a, **_k: None)
+        #: 调用计数：每次 `_do` 递增并混进 rng 种子。
+        #:
+        #: **为什么必须混**：旧写法 `rng = random.Random(self.seed + n_matings)`，
+        #: 而 `n_matings`（= 种群规模）在整轮进化里基本不变 → 每一代都用**完全相同的
+        #: 随机序列**，「骨架重组取哪一排 / 抽哪几只父代 / 要不要换 affix」逐代重复，
+        #: 交叉变成确定性的固定变换（实测 2026-12-06：连续两代子代分布一模一样）。
+        self.counter = 0
         self.stats = {"skipped": 0, "skeleton": 0, "domain": 0, "fallback": 0}
 
     def _do(self, problem, X, *args, random_state=None, **kwargs):
         """`X` 形状是 `(n_parents, n_matings, n_var)`；返回 `(n_offsprings, n_matings, n_var)`。"""
         n_offsprings, n_matings, n_var = self.n_offsprings, X.shape[1], X.shape[2]
-        rng = random.Random(self.seed + int(n_matings))
+        rng = random.Random(self.seed + int(n_matings) * 7919 + self.counter)
+        self.counter += 1
         out = np.empty((n_offsprings, n_matings, n_var), dtype=object)
         for mating in range(n_matings):
             first = X[0, mating, 0]
@@ -263,7 +271,14 @@ class LineupCrossover(Crossover):
         return children
 
     def _skeleton(self, donor, other, rng):
-        """以 `donor` 为主骨架，按概率从 `other` 偷槽位；关联与技能按新骨架重算。"""
+        """以 `donor` 为主骨架，按概率从 `other` 偷槽位；关联与技能按新骨架重算。
+
+        **`link_slots` 必须严格重建**：旧写法直接 `link_slots=tuple(donor.link_slots)`，
+        于是从 `other` 偷进来 / 被挤出去的槽位会在基因里留下**过期或冲突的目标格**
+        （目标格可能已经被另一只主精灵占住），下游 `genome_to_lineup` 又要兜底重挑格，
+        同一套阵容因此出现多种写法。现在只保留幸存 `links` 的目标格，且目标格仍空着才继承，
+        否则交给 `genome_to_lineup` 的 `_free_slot` 确定性重分配（不写进 `link_slots`）。
+        """
         slots = list(donor.slots)
         if rng.random() < 0.5:
             # 整排继承（横排 = slot % 3，与引擎口径一致）更符合「阵型」的语义
@@ -283,11 +298,17 @@ class LineupCrossover(Crossover):
                         if int(slot) < SLOT_COUNT and slots[int(slot)] is not None
                         and int(slots[int(slot)]) in kept and int(base) not in kept)
         links = []
+        wanted = dict((int(owner), int(target)) for owner, target in donor.link_slots)
         link_slots = []
         for kind, owner, target in donor.links:
             if slots[int(owner)] is None or int(target) in kept:
                 continue
             links.append((str(kind), int(owner), int(target)))
+            # 幸存 links 的目标格：仍空着才继承（否则由 `_free_slot` 重分配）
+            slot = wanted.get(int(owner))
+            if (slot is not None and 0 <= int(slot) < SLOT_COUNT
+                    and slots[int(slot)] is None):
+                link_slots.append((int(owner), int(slot)))
         heroes = [skill for skill in (donor.hero_skill_id, other.hero_skill_id)
                   if skill is not None]
         psychics = [skill for skill in (donor.psychic_skill_id, other.psychic_skill_id)
@@ -300,7 +321,7 @@ class LineupCrossover(Crossover):
             psychic_skill_id=(rng.choice(psychics) if psychics else None),
             transforms=tuple(donor.transforms),
             affix=(int(other.affix) if rng.random() < 0.5 else int(donor.affix)),
-            link_slots=tuple(donor.link_slots)).canonical()
+            link_slots=tuple(link_slots)).canonical()
 
     def _domain(self, first, second):
         """领域交叉：复用 `SearchContext.crossover_plans`（没有上下文时返回 None）。"""
@@ -448,6 +469,8 @@ class LineupMutation(Mutation):
         context = self.search_context
         if context is None:
             return None
+        if operator == "affix_switch":
+            return self._affix_switch(genome, context, rng)
         try:
             from .. import recommend_search as search_mod
 
@@ -461,6 +484,44 @@ class LineupMutation(Mutation):
         plan = moves[rng.randrange(len(moves))]
         return _genome_of_plan(plan, genome)
 
+    def _affix_switch(self, genome, context, rng):
+        """**真正换掉 affix 的那个变异**（P0-3）。
+
+        `SearchContext.affix_switch_plans(plan, 2)` 返回的是三元组
+        `(plan, note, new_affix)`。旧代码只取了 `item[0]`（plan，原样深拷贝）就交给
+        `_genome_of_plan`，而后者用**模板基因的 affix** 覆盖新值 —— 于是这个算子产出的
+        子代与父代逐字段相同，是彻头彻尾的**空操作**（`stats["affix_switch"]` 还在涨，
+        实际一次都没换过档位）。
+
+        现在保留 `new_affix` 并显式写进新基因；若 `context.affix_lock` 已锁定
+        （用户 `--affix K` 或调用方写死档位）则**尊重锁定**、直接返回 None，
+        让变异走其他算子或由 Repair 兜底，绝不擅自改用户指定的档位。
+        """
+        lock = getattr(context, "affix_lock", None)
+        if lock is not None:
+            return None
+        try:
+            from .. import recommend_search as search_mod
+
+            plan = search_mod.plan_of(_lineup_of(genome))
+            rows = context.affix_switch_plans(plan, 2, current=int(genome.affix or 0))
+        except Exception as exc:                       # noqa: BLE001 - 失败不拖垮整批
+            self.log("求解器：affix_switch 变异失败（%s）" % (exc,))
+            return None
+        options = []
+        for row in rows or ():
+            if isinstance(row, tuple) and len(row) >= 3:
+                options.append((row[0], row[2]))
+            elif isinstance(row, tuple) and len(row) == 2:
+                options.append((row[0], None))
+        options = [item for item in options if item[1] is not None
+                   and int(item[1]) != int(genome.affix or 0)]
+        if not options:
+            return None
+        plan, affix = options[rng.randrange(len(options))]
+        mutated = _genome_of_plan(plan, genome)
+        return replace(mutated, affix=int(affix)).canonical()
+
     @staticmethod
     def _plans_of(context, operator, plan, rng):
         """按算子名取计划列表（只取 1~2 条，避免单次变异生成一大坨再丢）。"""
@@ -471,8 +532,9 @@ class LineupMutation(Mutation):
         if operator == "skill_switch":
             return [item[0] for item in context.skill_switch_plans(plan, 2)]
         if operator == "affix_switch":
-            rows = context.affix_switch_plans(plan, 2)
-            return [item[0] if isinstance(item, tuple) else item for item in rows]
+            # affix_switch 必须保留三元组里的 new_affix（见 `_affix_switch`），
+            # 这里只返回 plan 列表的旧口径**会丢档位**，因此不再走这条通用路径。
+            return []
         if operator == "speed_boost":
             return [item[0] for item in context.speed_boost_plans(plan, 2)]
         if operator == "hero_guard":
@@ -485,6 +547,11 @@ class LineupMutation(Mutation):
         做法：先从背包候选池里挑 `1..EXPLORE_MAX_SWAP` 个**当前不在场上**的本体替换掉主力的
         随机若干个，再整份交给 `ConstraintModel.repair()` 重新合法化——repair 会顺带重挑契约/
         召唤配对、英雄技/通灵技授予者与站位，所以这里只需要「换谁上场」。
+
+        **不再一刀切清空契约/携带**：旧写法 `carried=(), links=(), link_slots=()` 会把
+        「主人换了、但契约兽/携带对象还在场上」的那部分**一起丢掉**——那是结构化信息，
+        不是累赘。现在只保留「主人未被替换、且目标不与新主力冲突」的那些条目，
+        其余交给 `repair()` 重新配对（`_materialize` 本来就会重挑）。
         """
         pool = self._pool_bases()
         if not pool:
@@ -500,10 +567,26 @@ class LineupMutation(Mutation):
         count = min(len(occupied), len(fresh), rng.randint(1, EXPLORE_MAX_SWAP))
         targets = rng.sample(occupied, count)
         picks = rng.sample(fresh, count)
+        replaced_slots = set(int(slot) for slot in targets)
+        swapped_out = set(int(slots[slot]) for slot in targets if slots[slot] is not None)
         for slot, base in zip(targets, picks):
             slots[slot] = int(base)
+        # 幸存者：主人没有被替换的那部分关联
+        survivors = [item for item in genome.carried
+                     if int(item[0]) not in replaced_slots]
+        # 携带目标已经被换下场时，那条携带也一起失效
+        survivors = [item for item in survivors if int(item[1]) not in swapped_out]
+        links = [item for item in genome.links
+                 if int(item[1]) not in replaced_slots and int(item[2]) not in swapped_out]
+        explicit = dict((int(owner), int(target)) for owner, target in genome.link_slots)
+        link_slots = []
+        for kind, owner, target in links:
+            slot = explicit.get(int(owner))
+            if slot is not None and 0 <= int(slot) < SLOT_COUNT and slots[int(slot)] is None:
+                link_slots.append((int(owner), int(slot)))
         candidate = LineupGenome(
-            slots=tuple(slots), carried=(), links=(), link_slots=(),
+            slots=tuple(slots), carried=tuple(survivors), links=tuple(links),
+            link_slots=tuple(link_slots),
             hero_skill_id=genome.hero_skill_id,
             psychic_skill_id=genome.psychic_skill_id,
             transforms=genome.transforms,
@@ -526,7 +609,16 @@ class LineupMutation(Mutation):
 # ---------------------------------------------------------------- 合法性判定（本体口径）
 
 def is_legal_genome(model, genome, roster=None, src=None, mapping=None):
-    """基因组是否**已过官方门禁**（用本体口径的阵型代码判定）。
+    """基因组是否**同时满足求解器硬约束与官方阵型门禁**（本体口径）。
+
+    **必须先过求解器硬约束**：`is_legal_genome` 原先只跑官方门禁
+    `_validate_decoded_formation`，完全绕过 `model._accept(...)`。于是缺
+    `must_include_species`、站错 `locked_slots`、不满足 `speed_margin_min` 的热启动模板/
+    变异子代，只要「阵型结构本身合法」就会命中「已合法 → 零改动」守卫跳过 `repair()`，
+    硬约束被静默丢弃（实测 2026-12-06）。现在顺序改成：
+
+    1. `model._accept(genome, required_counter_tags)` 校验求解器硬约束（含锁定格位精确校验）；
+    2. 再用本体口径的阵型代码过官方门禁。
 
     **为什么不能直接用 `model.validate()`**：`ConstraintModel` 内部的 `_code_of` 走
     `genome.genome_to_code()`，而那条路径会把主精灵写成**背包实例（可能是皮肤号）**；
@@ -538,6 +630,8 @@ def is_legal_genome(model, genome, roster=None, src=None, mapping=None):
     本函数改用 `runner.code_of_genome`（主精灵写本体），保证「合法性判定」与
     「旧版候选生成」同口径。缺 roster/src 时退回 `model.validate`（此时调用方要自己保证口径）。
     """
+    if not _accepts_genome(model, genome):
+        return False
     if roster is None or src is None:
         return not list(model.validate(genome))
     try:
@@ -552,6 +646,23 @@ def is_legal_genome(model, genome, roster=None, src=None, mapping=None):
     try:
         return not list(validator().errors(code))
     except Exception:                                    # noqa: BLE001
+        return False
+
+
+def _accepts_genome(model, genome):
+    """求解器硬约束自检（`model._accept`）；模型没提供时按「通过」处理。
+
+    `_accept` 只做**求解器侧**的硬约束（人数、必带、锁定格位、对策标签、先手速度），
+    不碰官方门禁，所以与后面的 `code_of_genome` 校验是互补的两道门，不重复也不冲突。
+    """
+    accept = getattr(model, "_accept", None)
+    if not callable(accept):
+        return True
+    constraints = getattr(model, "constraints", None)
+    required = tuple(getattr(constraints, "required_counter_tags", ()) or ())
+    try:
+        return bool(accept(genome, required))
+    except Exception:                                    # noqa: BLE001 - 自检异常按非法处理
         return False
 
 

@@ -195,6 +195,13 @@ class SimulatorScorer(object):
         self.sim_calls = 0
         #: 被内存缓存挡掉、没有真的跑引擎的场次
         self.cache_hits = 0
+        #: 因为**搜索期预算耗尽**而整场跳过的次数（P1-6）。
+        #:
+        #: 旧口径把这些场次也记进 `cache_hits`，于是「命中缓存」这个审计数字被预算截断
+        #: 污染——A/B 同预算对照时看不出「到底是复用省了场次，还是被预算砍掉了」。
+        self.budget_skipped = 0
+        #: holdout 阶段单独计数（不混入搜索期的 `sim_calls`，保证两边审计都准确）
+        self.holdout_sim_calls = 0
         #: 代码生成失败的候选数（不计入 sim_calls，但报告要如实说）
         self.code_errors = 0
         self._runs = {}
@@ -275,8 +282,10 @@ class SimulatorScorer(object):
         if not genomes:
             return []
         prepared = [self._prepare(genome) for genome in genomes]
-        for defender in targets:
-            self._run_defender(defender, prepared, budget)
+        # 多守阵共享池：一次 submit 跑完所有 (候选 x 守阵) 组合（P1-8）
+        if not self._run_flat(targets, prepared, budget):
+            for defender in targets:
+                self._run_defender(defender, prepared, budget)
         out = []
         for position, item in enumerate(prepared):
             signature, code, error, _affix = item
@@ -287,6 +296,35 @@ class SimulatorScorer(object):
     def default_budget(self):
         """默认预算（`engine_pymoo` 总会显式给预算；这里只给交互式调用兜底）。"""
         return EvalBudget(seeds=(0,))
+
+    # ---- 批调度 / 预算辅助 ----
+
+    @staticmethod
+    def _holdout_budget(budget):
+        """是不是 holdout 阶段：该阶段**不受搜索期 max_sim_calls 截断**。
+
+        holdout 是独立验证，绝不能因为搜索期用满配额就静默跑 0 场——那样「独立验证」
+        这一整块会变成空的假数，A/B 对照也就无从谈起（P1-6）。
+        """
+        return str(getattr(budget, "stage", "") or "") == "holdout"
+
+    def _count_call(self, budget):
+        """记一次真实仿真：holdout 单独计（holdout_sim_calls），不混入搜索期 sim_calls。"""
+        if self._holdout_budget(budget):
+            self.holdout_sim_calls += 1
+        else:
+            self.sim_calls += 1
+
+    def _evaluate(self, pool, jobs, budget):
+        """提交一批 job 给池，并按 index 建回包索引（兼容 dict / 序列两种回包）。"""
+        replies = pool.evaluate(jobs, stage=budget.stage)
+        if isinstance(replies, dict):
+            return replies
+        out = {}
+        for reply in replies or ():
+            if isinstance(reply, dict):
+                out[reply.get("index")] = reply
+        return out
 
     def _prepare(self, genome):
         """基因 → (签名, 阵型代码, 失败原因, 阵型加成)；代码只生成一次。"""
@@ -337,11 +375,13 @@ class SimulatorScorer(object):
                     missing.append(int(seed))
             if not missing:
                 continue
-            if self.max_sim_calls is not None:
+            if self.max_sim_calls is not None and not self._holdout_budget(budget):
                 room = self.max_sim_calls - self.sim_calls - queued
                 if room <= 0:
                     # 硬预算耗尽：剩下的场次不跑（统计里自然缺这些种子，绝不虚报胜率）
-                    self.cache_hits += len(missing)
+                    # 预算截断单独记账：混进 cache_hits 会把「复用省下的场次」这个审计
+                    # 数字污染掉（P1-6）
+                    self.budget_skipped += len(missing)
                     continue
                 missing = missing[:room]
             queued += len(missing)
@@ -351,7 +391,7 @@ class SimulatorScorer(object):
         if not jobs:
             return
         pool = self._state_of(defender)["pool"]
-        replies = pool.evaluate(jobs, stage=budget.stage)
+        replies = self._evaluate(pool, jobs, budget)
         for index, (signature, missing) in pending.items():
             reply = replies.get(index) or {}
             by_seed = {}
@@ -365,7 +405,7 @@ class SimulatorScorer(object):
                 if run is None:
                     continue
                 self._runs[(defender_id, signature, int(seed), limit)] = run
-                self.sim_calls += 1
+                self._count_call(budget)
 
     def _result_of(self, genome, signature, code, error, defenders, budget):
         """把缓存里的逐场结果折算成 `ScoreResult`（多守阵时按权重加权）。"""
@@ -423,6 +463,16 @@ class SimulatorScorer(object):
                 "win_rate": round(float(merged.get("win_rate", 0.0)), 9),
                 "wilson_lower": round(float(merged.get("wilson_lower", 0.0)), 9),
             }
+            # **多守阵 robustness 必须用加权 merged 口径**（P1-9）：旧写法直接拿
+            # per_defender[0]["stats"] 去算，于是「先手率 / 最低存活 / 回合效率」
+            # 只反映第 1 条守阵，环境池模式下稳健性指标被单条守阵绑架。
+            # 三条分量缺失（None）时不补值——拿不到先手证据就是没有证据，不拿 0.5 冒充。
+            if len(per_defender) > 1:
+                for name in ("first_side_rate", "worst_alive", "avg_rounds"):
+                    if name in weighted:
+                        stats_merged[name] = round(float(merged.get(name) or 0.0), 9)
+                    else:
+                        stats_merged.pop(name, None)
         result = ScoreResult(
             genome=genome, code=code, signature=signature, stats=stats_merged,
             rank_score=float(merged.get("rank_score", 0.0)),
@@ -453,6 +503,94 @@ class SimulatorScorer(object):
 
     # ---- 诊断 ----
 
+    def _run_flat(self, targets, prepared, budget):
+        """**多守阵扁平化批调度**（P1-8）：一次 submit 跑完所有 (候选 x 守阵) 组合。
+
+        旧写法按守阵循环、每条守阵单独 submit 一次 → 每一轮都要付一次尾延迟
+        （最慢那个 job 的等待），M 条守阵就是 M 个串行屏障，且第 2 轮开始时前面的
+        Worker 已经空转。多守阵共享同一个 SharedSimulationPool
+        （存在 getattr(pool, "shared", None)）时，把全部缺失 job 一次性展平提交，
+        单次 ProcessPoolExecutor.map 就跑完 M x K 个组合，尾延迟只付一次。
+
+        返回 False 表示「本批不走扁平路径」（单守阵 / 池不支持 / 自定义 mock pool_factory /
+        各自独立的 EvalPool），调用方退回逐守阵路径，保证 workers == 1 就地路径与
+        自定义 pool_factory 100% 兼容。
+        """
+        if len(targets) <= 1:
+            return False
+        handles = []
+        shared = None
+        for defender in targets:
+            state = self._state_of(defender) or {}
+            handle = state.get("pool")
+            inner = getattr(handle, "shared", None)
+            if inner is None or not hasattr(inner, "submit"):
+                return False
+            if shared is None:
+                shared = inner
+            elif shared is not inner:
+                return False            # 不同工厂的池：不能合并提交
+            handles.append((str(defender.defender_id), handle))
+        if shared is None:
+            return False
+        seeds = tuple(int(seed) for seed in budget.seeds)
+        limit = budget.max_rounds
+        holdout = self._holdout_budget(budget)
+        queued = 0
+        jobs = []
+        pending = []
+        for defender_id, handle in handles:
+            defender_obj = getattr(handle, "defender", None)
+            opponent = getattr(defender_obj, "opponent", {}) or {}
+            for index, item in enumerate(prepared):
+                signature, code, error, affix = item
+                if error or code is None:
+                    continue
+                missing = []
+                for seed in seeds:
+                    if (defender_id, signature, int(seed), limit) in self._runs:
+                        self.cache_hits += 1
+                    else:
+                        missing.append(int(seed))
+                if not missing:
+                    continue
+                if self.max_sim_calls is not None and not holdout:
+                    room = self.max_sim_calls - self.sim_calls - queued
+                    if room <= 0:
+                        self.budget_skipped += len(missing)
+                        continue
+                    missing = missing[:room]
+                queued += len(missing)
+                jobs.append({"index": len(jobs), "code": code, "affix": affix,
+                             "seeds": missing, "max_rounds": limit,
+                             "defender": opponent, "defender_id": defender_id,
+                             "scene": getattr(handle, "scene_name", None),
+                             "mode": getattr(handle, "mode", None),
+                             "bans": getattr(shared, "bans", None)})
+                pending.append((defender_id, signature, missing))
+        if not jobs:
+            return True
+        replies = list(shared.submit(jobs))
+        by_index = {}
+        for reply in replies or ():
+            if isinstance(reply, dict):
+                by_index[reply.get("index")] = reply
+        for position, (defender_id, signature, missing) in enumerate(pending):
+            reply = by_index.get(position) or {}
+            by_seed = {}
+            for run in (reply.get("runs") or ()):
+                seed = run.get("seed")
+                if isinstance(seed, bool) or not isinstance(seed, int):
+                    continue
+                by_seed[int(seed)] = run
+            for seed in missing:
+                run = by_seed.get(int(seed))
+                if run is None:
+                    continue
+                self._runs[(defender_id, signature, int(seed), limit)] = run
+                self._count_call(budget)
+        return True
+
     def stats_snapshot(self):
         """可序列化的运行统计（报告里 `evaluation` 段用）。"""
         summary = {}
@@ -464,6 +602,8 @@ class SimulatorScorer(object):
                 summary[key] = {}
         shm = any(bool(item.get("shm_enabled")) for item in summary.values())
         return {"sim_calls": int(self.sim_calls), "cache_hits": int(self.cache_hits),
+                "budget_skipped": int(self.budget_skipped),
+                "holdout_sim_calls": int(self.holdout_sim_calls),
                 "code_errors": int(self.code_errors),
                 "cached_runs": len(self._runs),
                 "defenders": len(self._states),
