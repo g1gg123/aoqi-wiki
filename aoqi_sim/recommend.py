@@ -465,7 +465,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
               cache_dir=None, program_dir=None, roster_path=None, offline=None,
               use_context_cache=True, context_cache_override=None,
               solver=None, must_include_species=(), speed_margin_min=None,
-              solver_options=None):
+              zero_template=False, solver_options=None):
     """一站式推荐：守阵 → 候选 → （局部搜索）→ 两阶段评估 → Top-N + AQ…LEGEND 导出。
 
     返回结构化报告（可直接 json.dump）；progress 是可选进度回调，主要给 CLI 打时间戳用。
@@ -490,6 +490,10 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
       crossover / 定向 counter_sub 并允许第 2 轮爬山（不提升立即停）；saturated 精简配额。
     - R3-3 真实战报闭环：benchmark_holdout=True 时即使本次没有候选命中，也输出该守阵的
       `real_benchmark_check` 信任块（有历史战报时默认就会输出，该参数用于强制要求）。
+    - M4 零模板冷启动：`zero_template=True` 关掉模板库与守阵迁移、纯 CP-SAT 从背包搜。
+      它只在新求解器里有意义——这里把它**透传进 `solver_options`**（与直接写
+      `solver_options={"zero_template": True}` 等价），legacy 后端则在 warnings 里
+      明确写「本次未应用」，绝不静默吞掉用户勾选。
 
     口径红线：结果只展示 Wilson 95% 区间 + 相对排序（wilson_reference_only=True），
     并在 disclaimers/redlines 里原样给出两条强制提示文案。
@@ -499,6 +503,11 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     started = time.perf_counter()
     backend = resolve_solver(solver)
     if backend != SOLVER_LEGACY:
+        # M4-1：`zero_template` 没有独立形参时会被静默丢掉（旧签名只认 solver_options），
+        # 这里统一折进 solver_options，让「Web UI 勾零模板冷启动」在 pymoo 下真正生效。
+        options = dict(solver_options or {})
+        if zero_template:
+            options["zero_template"] = True
         return _delegate_to_solver(
             context=context, opponent=opponent, scene_name=scene_name,
             capture_dir=capture_dir, capture_file=capture_file,
@@ -516,7 +525,7 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
             cache_dir=cache_dir, program_dir=program_dir, roster_path=roster_path,
             offline=offline, use_context_cache=use_context_cache,
             context_cache_override=context_cache_override,
-            solver_options=solver_options)
+            solver_options=options or None)
     if must_include_species or speed_margin_min is not None:
         _explicit = dict(must_include_species=tuple(must_include_species or ()),
                          speed_margin_min=speed_margin_min)
@@ -559,6 +568,13 @@ def recommend(context=None, opponent=None, scene_name=None, capture_dir=None, ca
     baseline_code_list, baseline_warnings = _load_baselines(baseline_codes, baseline_file)
     workers = auto_workers(preset, workers)
     warnings = list(baseline_warnings)
+    if zero_template:
+        # M4-1：legacy 后端没有「零模板」这个概念（候选本来就来自模板库 + 守阵迁移），
+        # 明确写进 warnings，别让 Web UI 的勾选变成静默无效。
+        note = ("zero_template=True 只在 solver=pymoo 时生效；本次使用旧版后端，"
+                "该开关未应用（候选仍来自模板库与守阵迁移）")
+        if note not in warnings:
+            warnings.insert(0, note)
     timings = {}
     # R2-REC-1：极小预算时不再铺满 worker —— 每个 worker 都要各自加载一次 12 s 级资源，
     # 2 个候选配 16 个 worker 是纯粹的浪费（而且多出来的进程只会空转）。候选数上限

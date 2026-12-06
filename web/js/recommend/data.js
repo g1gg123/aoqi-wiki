@@ -517,6 +517,8 @@ function fillSolverFields(body, source, kind) {
   const margin = speedMarginValue(source.speedMargin);
   if (margin !== null) body.speed_margin_min = margin;
   if (source.zeroTemplate === true) body.zero_template = true;
+  // M4-4②：只有**明确给了布尔值**才写键。页面在「legacy + 用户没手动点过开关」时传
+  // undefined，于是默认状态的请求体与旧版逐字节一致（不多发 collect_experience: false）。
   if (typeof source.collectExperience === "boolean") {
     body.collect_experience = source.collectExperience;
   }

@@ -33,6 +33,7 @@ import logging
 import os
 import random
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -652,6 +653,29 @@ class PyribsRun:
 #: 共享评估池的 Worker 常驻状态（一个进程一份：resources + 逐守阵敌方缓存）
 _SHARED_WORKER = {}
 
+#: D2 防 OOM：每个 Worker 进程内的守阵缓存 / 战斗输入缓存 LRU 上限。
+#: 184 条全量池 × 几十套候选如果不设上限，单进程会累积数千份完整战斗输入 dict，
+#: 多进程下直接吃爆 32 GB 内存。按 LRU 封顶后，锚点期（12–20 条）接近 100% 命中，
+#: 184 条全量精评期内存也严格可控。
+SHARED_CACHE_LIMIT = 48
+SHARED_INPUT_LIMIT = 32
+#: 多进程单次提交给 ProcessPoolExecutor 的窗口上限，避免数千份带 opponent 的 job 一次塞满 IPC 管道
+SHARED_SUBMIT_WINDOW = 256
+
+
+def _lru_get(mapping, key):
+    if key not in mapping:
+        return None
+    mapping.move_to_end(key)
+    return mapping[key]
+
+
+def _lru_put(mapping, key, value, limit):
+    mapping[key] = value
+    mapping.move_to_end(key)
+    while len(mapping) > limit:
+        mapping.popitem(last=False)
+
 
 def shared_worker_init(config):
     """共享评估池 Worker 初始化：优先从共享内存还原上下文，否则读磁盘快照/冷加载。
@@ -683,7 +707,9 @@ def shared_worker_init(config):
         if source == "cold":
             source = str(context.get("context_source") or "cold")
     _SHARED_WORKER.clear()
-    _SHARED_WORKER.update({"context": context, "caches": {}, "inputs": {},
+    _SHARED_WORKER.update({"context": context,
+                           "caches": OrderedDict(),
+                           "inputs": OrderedDict(),
                            "bans": (config or {}).get("bans"),
                            "stats": {"resource_loads": 1, "defender_builds": 0,
                                      "candidates_built": 0, "seeds_run": 0,
@@ -708,19 +734,24 @@ def shared_worker_eval(job):
         raise RuntimeError("共享评估池 Worker 未初始化：请先调用 shared_worker_init(config)")
     state = _SHARED_WORKER
     key = str(job.get("defender_id") or job.get("index"))
-    cache = state["caches"].get(key)
+    cache = _lru_get(state["caches"], key) if isinstance(state["caches"], OrderedDict) \
+        else state["caches"].get(key)
     if cache is None:
         cache = eval_mod.DefenderCache(state["context"], job.get("defender") or {},
                                        job.get("scene") or "排位赛",
                                        mode=job.get("mode"))
-        state["caches"][key] = cache
+        if isinstance(state["caches"], OrderedDict):
+            _lru_put(state["caches"], key, cache, SHARED_CACHE_LIMIT)
+        else:
+            state["caches"][key] = cache
         state["stats"]["defender_builds"] += 1
         state["stats"]["defenders"] = len(state["caches"])
     started = time.perf_counter()
     affix = job.get("affix")
     effective = cache.affix if affix is None else int(affix)
     input_key = (job.get("code"), effective, str(key))
-    inp = state["inputs"].get(input_key)
+    inp = _lru_get(state["inputs"], input_key) if isinstance(state["inputs"], OrderedDict) \
+        else state["inputs"].get(input_key)
     error = None
     if inp is None:
         try:
@@ -729,8 +760,11 @@ def shared_worker_eval(job):
                                                   bans=state.get("bans"))
         except Exception as exc:                     # noqa: BLE001 - 单套失败不拖垮整批
             error = "装配失败：%s：%s" % (type(exc).__name__, exc)
-        state["inputs"][input_key] = inp
         if inp is not None:
+            if isinstance(state["inputs"], OrderedDict):
+                _lru_put(state["inputs"], input_key, inp, SHARED_INPUT_LIMIT)
+            else:
+                state["inputs"][input_key] = inp
             state["stats"]["candidates_built"] += 1
     seeds = [int(seed) for seed in (job.get("seeds") or ())]
     if inp is None:
@@ -830,7 +864,14 @@ class SharedSimulationPool(object):
                 _SHARED_WORKER["context"] = self.context
             return [shared_worker_eval(job) for job in jobs]
         self.prepare()
-        return list(self._executor.map(shared_worker_eval, jobs, chunksize=1))
+        window = max(self.workers * 8, SHARED_SUBMIT_WINDOW)
+        if len(jobs) <= window:
+            return list(self._executor.map(shared_worker_eval, jobs, chunksize=1))
+        out = []
+        for offset in range(0, len(jobs), window):
+            chunk = jobs[offset:offset + window]
+            out.extend(self._executor.map(shared_worker_eval, chunk, chunksize=1))
+        return out
 
     def summary(self):
         """诊断摘要（报告 evaluation 里的 pool 段）。"""

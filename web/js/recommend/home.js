@@ -350,10 +350,12 @@ export async function render(c, query) {
   solverSelect.addEventListener("change", () => {
     const tab = state.tab === "sweep" ? "sweep" : "single";
     solverChoice[tab] = solverSelect.value;
-    // 切到新求解器时**默认勾上**经验池（用户手动关过就尊重用户选择）
-    if (solverSelect.value !== "legacy" && !collectTouched[tab]) {
-      collectChoice[tab] = true;
-      collectToggle.checked = true;
+    // M4-4②：经验池开关跟随求解器联动（用户手动点过就完全尊重用户选择）：
+    //   切到新求解器 → 自动勾上；切回 legacy → 自动取消（legacy 默认不落盘）。
+    // 这样「legacy → pymoo → legacy」往返之后，checkbox 回到初始状态、请求体也回到旧版形状。
+    if (!collectTouched[tab]) {
+      collectChoice[tab] = solverSelect.value !== "legacy";
+      collectToggle.checked = collectChoice[tab];
     }
     drawSolverOptions();
   });
@@ -389,13 +391,27 @@ export async function render(c, query) {
       : Boolean(collectChoice.single);
   }
 
+  /**
+   * 经验池开关 → 请求体取值（M4-4②）。
+   *
+   * 用户没手动改过开关、且当前就是默认的 legacy 时返回 `undefined`：
+   * `data.js` 的 `fillSolverFields` 见到非布尔值就不写键，于是**默认状态的请求体
+   * 与旧版逐字节相同**（不多发 `collect_experience: false`）。切了新求解器或用户
+   * 手动切换过开关时，明确发布尔值。
+   */
+  function collectValue() {
+    const tab = state.tab === "sweep" ? "sweep" : "single";
+    if (!collectTouched[tab] && currentSolver() === "legacy") return undefined;
+    return currentCollect();
+  }
+
   function solverForm() {
     return {
       solver: currentSolver(),
       mustInclude: mustIncludeInput.value,
       speedMargin: speedMarginInput.value,
       zeroTemplate: state.tab === "sweep" ? false : zeroTemplate === true,
-      collectExperience: currentCollect(),
+      collectExperience: collectValue(),
     };
   }
 
@@ -924,6 +940,18 @@ export async function render(c, query) {
 
   async function startSweep() {
     const solverName = currentSolver();
+    // M4-3：所有**会提前 return 的校验**必须排在「禁用按钮 + 清空结果区」之前——
+    // 旧写法先锁按钮再校验后端可用性，一旦不可用就直接 return，按钮永久卡在 disabled。
+    if (solverName !== "legacy" && !D.solverState(solverState.report || {}).isAvailable(solverName)) {
+      setStatus("该 Tab 的求解器后端在当前环境不可用（需 .venv-solver），请改用旧版后端"
+        + "或按提示启动 Python 3.10 环境。", true);
+      return;
+    }
+    const must = D.mustIncludeIds(mustIncludeInput.value);
+    if (must.invalid.length) {
+      setStatus("必带精灵编号不合法：" + must.invalid.join("、"), true);
+      return;
+    }
     const form = Object.assign({
       mode: sweepModeSelect.value, weight: sweepWeightSelect.value,
       maxCandidates: Number(maxCandidatesInput.value || 5),
@@ -940,11 +968,6 @@ export async function render(c, query) {
     sweepStartBtn.disabled = true;
     fill(leaderboardBox, "");
     fill(sweepDetailBox, "");
-    if (solverName !== "legacy" && !D.solverState(solverState.report || {}).isAvailable(solverName)) {
-      setStatus("该 Tab 的求解器后端在当前环境不可用（需 .venv-solver），请改用旧版后端"
-        + "或按提示启动 Python 3.10 环境。", true);
-      return;
-    }
     setStatus("正在提交扫榜任务…");
     try {
       state.sweepJob = await postJSON("/api/recommend/sweep/jobs", D.sweepBody(form));
@@ -1008,13 +1031,18 @@ export async function render(c, query) {
         el("div", { class: "muted" }, portfolio.oracle.text + "，提升 "
           + (portfolio.oracle.gainPp >= 0 ? "+" : "") + Number(portfolio.oracle.gainPp).toFixed(1)
           + " 个百分点"),
-        portfolio.selected.map((entry) => el("div", { class: "rec-portfolio-item" },
-          el("span", { class: "muted" }, "A 阵 #" + (entry.rankOverall || entry.rank)
+        portfolio.selected.map((entry, idx) => el("div", { class: "rec-portfolio-item" },
+          // M4-4①：互补阵容包按顺序标 A 阵 / B 阵 / C 阵（旧实现全是硬编码「A 阵」），
+          // 每套都带一键复制（复用页面既有的 copyButton，不另造复制逻辑）。
+          el("span", { class: "muted" }, String.fromCharCode(65 + idx) + " 阵 #"
+            + (entry.rankOverall || entry.rank)
             + "　加权通吃 " + entry.weightedText
             + (entry.coverageText ? "　>=70% " + entry.coverageText : "")
             + (entry.marginalGain === undefined || entry.marginalGain === null
               ? "" : "　边际新增 " + entry.marginalGain + " 条")),
           el("code", {}, entry.code || "—"),
+          el("div", { class: "controls" },
+            copyButton(entry.code, "复制 " + String.fromCharCode(65 + idx) + " 阵代码")),
           entry.targets.length ? el("div", { class: "muted" }, "主打守阵："
             + entry.targets.slice(0, 4).map((item) => item.label + "（" + item.winText + "）")
               .join("；")) : null))) : null,

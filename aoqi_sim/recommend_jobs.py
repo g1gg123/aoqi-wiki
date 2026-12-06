@@ -1027,6 +1027,7 @@ class JobManager(object):
             "zero_template": params.get("zero_template"),
         }
         kwargs.update(_adaptive_kwargs(self.runner, m4_fields))
+        _apply_zero_template(self.runner, kwargs, m4_fields.get("zero_template"), solver)
         report = self.runner(**kwargs)
         _note_skipped_constraints(report, solver, m4_fields, self.runner)
         if job["_cancel"].is_set():
@@ -1130,6 +1131,7 @@ class JobManager(object):
             "zero_template": params.get("zero_template"),
         }
         kwargs.update(_adaptive_kwargs(self.sweep_runner, m4_fields))
+        _apply_zero_template(self.sweep_runner, kwargs, m4_fields.get("zero_template"), solver)
         result = self.sweep_runner(**kwargs)
         _note_skipped_constraints(result, solver, m4_fields, self.sweep_runner)
         if job["_cancel"].is_set():
@@ -1258,6 +1260,38 @@ def _accepts(func, name):
     return False
 
 
+def _apply_zero_template(func, kwargs, value, solver):
+    """M4-1：把「零模板冷启动」**准确**送到目标 runner（三种签名都要生效）。
+
+    背景：`recommend.recommend()` / `recommend_sweep.sweep()` 的原签名里没有
+    `zero_template`（只认 `solver_options`），旧实现把它丢进 `_adaptive_kwargs` 后被
+    `_accepts` 判成「不认识」直接跳过——Web UI 勾了「零模板冷启动」在 pymoo / map_elites
+    下完全无效且毫无提示。现在按目标 runner 的真实签名分三种情况处理：
+
+    1. 直接接受 `zero_template` 形参（或带 `**kwargs`）→ 原样传；
+    2. 接受 `solver_options`（真 `recommend` / `sweep`）→ 合并进 `solver_options`；
+    3. 两者都不认（旧签名的桩 runner）→ 什么都不传，由
+       `_note_skipped_constraints` 在报告里写「本次未应用」，绝不抛 `TypeError`。
+
+    `solver == "legacy"` 时不走新求解器，即便 runner 认这个键也不传（保持旧请求逐位不变）。
+    """
+    if not value or str(solver or "").strip().lower() in ("", "legacy"):
+        return kwargs
+    if kwargs.get("zero_template") is True:
+        return kwargs                                    # _adaptive_kwargs 已经直传过了
+    if _accepts(func, "zero_template"):
+        kwargs["zero_template"] = True
+        return kwargs
+    if _accepts(func, "solver_options"):
+        options = dict(kwargs.get("solver_options") or {})
+        options["zero_template"] = True
+        kwargs["solver_options"] = options
+        return kwargs
+    _LOG.warning("推荐任务：目标 runner 既不认 zero_template 也不认 solver_options，"
+                 "本次零模板冷启动未生效（值 %r）", value)
+    return kwargs
+
+
 def _adaptive_kwargs(func, candidates):
     """M4：只在「真的启用」或「目标 runner 认这个键」时才把新参数传下去。
 
@@ -1294,7 +1328,11 @@ def _note_skipped_constraints(report, solver, candidates, func):
     for key, value in (candidates or {}).items():
         if value is None or value is False or value == () or value == []:
             continue
-        if not _accepts(func, key):
+        # M4-1：`zero_template` 现在可以通过 `solver_options` 送进真 runner，所以判定
+        # 「这个字段会不会生效」时必须把 `solver_options` 这条路径也算进去——否则真
+        # `recommend.recommend` 明明支持（内部折进 solver_options）却被误报成「未应用」。
+        if not (_accepts(func, key)
+                or (key == "zero_template" and _accepts(func, "solver_options"))):
             notes.append("%s（%s）只在 solver=pymoo 时生效；本次使用旧版后端，该约束未应用"
                          % (_M4_FIELD_LABELS.get(key, key), value))
     if not notes:

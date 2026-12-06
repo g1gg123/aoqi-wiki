@@ -550,14 +550,19 @@ def _recommendation(item, holdout_stats=None):
     score = item.get("score")
     stats = dict((score.stats if score is not None else {}) or {})
     code = (score.code if score is not None else None) or item.get("code")
+    genome = score.genome if score is not None else None
     payload = {
         "rank": item.get("rank"),
         "signature": item.get("signature"),
         "formation_code": code,
         "code": code,
+        # Web UI 的推荐卡片靠 `label` 起标题：缺省时用签名前缀兜底（与 `_pool_row` 同口径）
+        "label": item.get("label") or (
+            (str(item.get("signature") or "")[:12] + "…")
+            if item.get("signature") else None),
         "source": item.get("source"),
         "stage": item.get("stage"),
-        "affix": int((score.genome.affix if score is not None and score.genome else 0) or 0),
+        "affix": int((getattr(genome, "affix", 0) if genome is not None else 0) or 0),
         "win_rate": float((score.win_rate if score is not None else 0.0) or 0.0),
         "wilson_lower": float((score.wilson_lower if score is not None else 0.0) or 0.0),
         "wilson_upper": float((score.wilson_upper if score is not None else 0.0) or 0.0),
@@ -573,8 +578,10 @@ def _recommendation(item, holdout_stats=None):
         "total": int(stats.get("total") or 0),
         "valid": int(stats.get("valid") or 0),
         "stability_penalty": dict(stats.get("stability_penalty") or {}),
-        "genome": (score.genome.to_dict() if score is not None and score.genome is not None
-                   else None),
+        "genome": (genome.to_dict() if genome is not None else None),
+        # Web UI 的九宫格棋盘（`home.js boardNode(D.formationFromLineup(row.lineup))`）与
+        # 阵容文本都只读这个键；缺了它卡片棋盘就是空白（M4-2）
+        "lineup": _lineup_of_genome(genome, None),
         "per_defender": [dict(entry) for entry in
                          ((score.per_defender if score is not None else ()) or ())],
     }
@@ -861,7 +868,12 @@ def solve_pool(context=None, capture_dir=None, capture_file=None, mode="all",
                        pick("batch_size", batch_size), pick("grid_dims", grid_dims),
                        pick("pop_size", pop_size), pick("n_gen", n_gen))
     # ---- 模式与禁选 ----
-    mode = arena_config.normalize_mode(mode) if mode not in (None, "") else None
+    # D1 修复：环境池允许 mode="all" / "全部"（跨排位 + 经典 + 传奇混合扫榜），
+    # 不能直接丢给 arena_config.normalize_mode（后者只认单一竞技模式）。
+    if mode in (None, "") or str(mode).strip().lower() in ("all", "全部"):
+        mode = None
+    else:
+        mode = arena_config.normalize_mode(mode)
     explicit = arena_config.BanList(banned_species, banned_heroes, banned_psychics)
     if bans is not None:
         explicit = explicit.merged(bans)
@@ -1405,6 +1417,9 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
     for spec in specs:
         key = spec.mode or "unknown"
         by_mode[key] = by_mode.get(key, 0) + 1
+    # M4-6②：**全量守阵轻量索引**（不含庞大的 records 原始包）。经验池非锚点守阵的
+    # uid / defense_buff / units 特征全靠它还原，只写锚点池会让大部分守阵丢特征。
+    catalog = _defenders_catalog(specs)
     anchor_block = {
         "anchor_size": int(len(anchor)),
         "pool_size": int(len(specs)),
@@ -1454,6 +1469,7 @@ def _pool_report(context, specs, anchor, pool_meta, cfg, run, scorer, model, mod
         "evaluation": evaluation,
         "archive_summary": dict(run.get("archive") or {}),
         "best_single": best_single,
+        "defenders_catalog": catalog,
         "ranking": ranking,
         "candidates": ranking,
         "recommendations": [_pool_row(item, specs) for item in shown],
@@ -1538,6 +1554,53 @@ def _pool_row(item, specs):
     return row
 
 
+def _defenders_catalog(specs):
+    """守阵列表 → 轻量索引行（`defender_id` / `uid` / `name` / `scene` / `mode` /
+    `defense_buff` / `rank` / `power` / `units`），供经验池按 defender_id 还原特征。
+
+    只挑可追溯字段，**不含**守阵原始 `records`（那是几百 KB 级的装配原料，写进报告会让
+    响应体与磁盘一起膨胀）。单位列表从 `opponent.records` 现拼（`uid` = 实例 id、
+    `race_id` = 种族、`name` = 游戏内名）。
+    """
+    rows = []
+    for spec in specs or ():
+        opponent = spec.opponent if isinstance(getattr(spec, "opponent", None), dict) else {}
+        units = []
+        records = opponent.get("records")
+        if isinstance(records, dict):
+            values = list(records.values())
+        elif isinstance(records, (list, tuple)):
+            values = list(records)
+        else:
+            values = []
+        for record in values:
+            if not isinstance(record, dict):
+                continue
+            race = record.get("r")
+            try:
+                race = int(race) if race is not None else None
+            except (TypeError, ValueError):
+                race = None
+            uid = record.get("id")
+            try:
+                uid = int(uid) if uid is not None else None
+            except (TypeError, ValueError):
+                uid = None
+            units.append({"uid": uid, "race_id": race,
+                          "name": record.get("n") or record.get("name")})
+        rows.append({"defender_id": spec.defender_id,
+                     "uid": opponent.get("uid"),
+                     "name": opponent.get("name"),
+                     "label": spec.label,
+                     "scene": spec.scene_name,
+                     "mode": spec.mode,
+                     "defense_buff": spec.defense_buff,
+                     "rank": spec.rank,
+                     "power": spec.power,
+                     "units": units})
+    return rows
+
+
 _HOLDOUT_OBJECT_KEYS = ("score", "genome")
 
 
@@ -1583,20 +1646,37 @@ def _matchup_rows(rows, best=True, limit=5):
     return sorted(valid, key=key)[:max(1, int(limit or 5))]
 
 
-def _lineup_of_genome(genome, specs):
-    """基因组 → 轻量阵容摘要（主精灵 race 列表 + 契约/召唤 + 英雄技/通灵技）。"""
+def _lineup_of_genome(genome, specs=None):
+    """基因组 → **标准 lineup 字典**（Web UI 卡片棋盘 / 阵容文本 / 经验池都读这一份）。
+
+    字段口径与 `recommend.recommend()` 的公开行 `lineup` 100% 同构：
+    `{"mains": [{"slot", "race"}], "links": [{"kind", "owner_slot", "slot", "race"}],
+    "hero", "psychic", "transforms": [{"skill_id", "slot", "index"}]}`。
+    中文字段（`name`）留给 `recommend_jobs._enrich_report_lineup_names` 补齐——这里
+    不查图鉴，也不伪造名称（缺就是缺）。
+
+    `specs` 参数保留为兼容位（旧调用方传守阵列表，本函数不再使用它）。
+    """
     if genome is None:
         return None
     mains = [{"slot": slot, "race": int(value)}
              for slot, value in enumerate(genome.slots) if value is not None]
-    links = [{"kind": str(kind), "owner_slot": int(owner), "race": int(target)}
+    # 契约/召唤站哪格由 `link_slots` 决定；没给时退回主人格（与 `genome_to_lineup`
+    # 的确定性兜底同口径，但不做空位重排——报告只忠实反映基因里写下的站位）
+    explicit = dict((int(owner), int(target)) for owner, target in genome.link_slots)
+    links = [{"kind": str(kind), "owner_slot": int(owner),
+              "slot": int(explicit.get(int(owner), int(owner))), "race": int(target)}
              for kind, owner, target in genome.links]
-    links.extend({"kind": "神使", "owner_slot": int(slot), "race": int(base)}
-                 for slot, base in genome.carried)
-    return {"mains": mains, "links": links, "main_count": len(mains),
-            "link_count": len(genome.links), "hero": genome.hero_skill_id,
+    links.extend({"kind": "神使", "owner_slot": int(slot), "slot": int(slot),
+                  "race": int(base)} for slot, base in genome.carried)
+    transforms = [{"skill_id": int(skill), "slot": int(slot), "index": int(attr)}
+                  for skill, slot, attr in genome.transforms]
+    return {"mains": mains, "links": links,
+            "main_count": len(mains),
+            "link_count": len([item for item in links if item.get("kind") != "神使"]),
+            "hero": genome.hero_skill_id,
             "psychic": genome.psychic_skill_id,
-            "transforms": [list(item) for item in genome.transforms],
+            "transforms": transforms,
             "summary": " / ".join(str(item["race"]) for item in mains)}
 
 

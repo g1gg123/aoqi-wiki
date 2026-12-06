@@ -188,9 +188,27 @@ const SWEEP_RESULT = {
       wilson_lower: 0, wilson_upper: 0.5 }],
     matchups: [{ opponent_id: "a:1", name: "甲", win_rate: 1 }, { opponent_id: "a:2", name: "乙", win_rate: 0 }] }],
 };
+//: 多套互补阵容包（M4-4①：A 阵 / B 阵 / C 阵 按索引递增，每套带一键复制）
+const SWEEP_RESULT_PORTFOLIO3 = Object.assign({}, SWEEP_RESULT, {
+  portfolio: {
+    selected: [
+      { rank: 1, index: 0, rank_overall: 1, formation_code: "AQSWEEPA",
+        weighted_win_rate: 0.66, coverage_70_count: 1, marginal_coverage_gain: 1,
+        target_defenders: [{ label: "甲", win_rate: 1 }] },
+      { rank: 2, index: 1, rank_overall: 2, formation_code: "AQSWEEPB",
+        weighted_win_rate: 0.6, coverage_70_count: 1, marginal_coverage_gain: 0,
+        target_defenders: [] },
+      { rank: 3, index: 2, rank_overall: 3, formation_code: "AQSWEEPC",
+        weighted_win_rate: 0.55, coverage_70_count: 1, marginal_coverage_gain: 0,
+        target_defenders: [] },
+    ],
+    opponents: 2, single_best_coverage_70: 0.5, portfolio_oracle_coverage_70: 1.0,
+    coverage_gain_pp: 50.0,
+  },
+});
 const calls = [];
 const scenario = { jobPolls: 0, sweepPolls: 0, jobPostError: false, jobStuck: false,
-  live: null, solvers: null, mapElitesAvailable: true };
+  live: null, solvers: null, mapElitesAvailable: true, sweepResult: null };
 globalThis.fetch = async (url, options) => {
   const target = String(url);
   calls.push({ url: target, options: options || {} });
@@ -224,7 +242,7 @@ globalThis.fetch = async (url, options) => {
       ? { job_id: "sweep1", kind: "sweep", status: "running", percent: 50, phase: "评估中",
         done: 3, total: 6, message: "已完成 3/6 组" }
       : { job_id: "sweep1", kind: "sweep", status: "completed", percent: 100, phase: "完成",
-        result: SWEEP_RESULT };
+        result: scenario.sweepResult || SWEEP_RESULT };
   } else if (target === "/api/recommend/sweep/jobs/sweep1/cancel") {
     body = { ok: true, job: { job_id: "sweep1", kind: "sweep", status: "cancelled", percent: 50 } };
   } else if (target === "/api/formation/decode") {
@@ -476,6 +494,35 @@ for (const [name, node] of [["必带精灵", mustInput], ["先速余量", speedI
 solverSelect.value = "pymoo";
 solverSelect.fire("change");
 check("切到新求解器后经验池默认勾选", collectToggle.checked === true);
+// M4-4②：未手动点过开关时，legacy → pymoo → legacy 往返要**自动恢复**（不是只单向前进）
+solverSelect.value = "legacy";
+solverSelect.fire("change");
+check("切回 legacy 后经验池开关自动取消", collectToggle.checked === false);
+solverSelect.value = "pymoo";
+solverSelect.fire("change");
+check("再切回新求解器又自动勾上", collectToggle.checked === true);
+// 默认 legacy（页面初始状态）的请求体里**不含** collect_experience（与旧版逐字节一致）
+const plainCalls = calls.length;
+button(solverBox, "单守阵推荐").fire("click");
+const plainRow = findByClass(solverBox, "rec-opponent-row")[0];
+if (plainRow) {
+  // 先切回 legacy，再点选守阵提交：得到的就是「默认状态」请求体
+  solverSelect.value = "legacy";
+  solverSelect.fire("change");
+  plainRow.fire("click");
+  button(solverBox, "开始推荐").fire("click");
+  await flushTicks(12);
+  const legacyPost = calls.slice(plainCalls).filter((item) => item.url === "/api/recommend/jobs"
+    && (item.options.method || "GET") === "POST").pop();
+  const legacyBody = legacyPost ? JSON.parse(legacyPost.options.body) : {};
+  check("默认 legacy 请求体不含 collect_experience",
+    !("collect_experience" in legacyBody));
+  check("默认 legacy 请求体不含 solver 键", !("solver" in legacyBody));
+  await runTimers(4);
+}
+solverSelect.value = "pymoo";
+solverSelect.fire("change");
+check("恢复 pymoo 后经验池重新勾上", collectToggle.checked === true);
 check("零模板开关在单守阵 Tab 可见", zeroToggle.parentNode
   ? zeroToggle.parentNode.style.display !== "none"
   : true);   // DOM 桩没有 parentNode 时不校验显隐，只校验控件存在与请求体
@@ -514,6 +561,22 @@ check("不可用后端提交前就被拦下（不发请求）",
   !calls.slice(beforeCalls).some((item) => item.url === "/api/recommend/sweep/jobs"
     && (item.options.method || "GET") === "POST"));
 has("不可用后端给出中文提示", text(solverBox), "不可用");
+// M4-3：不可用后端**绝不能**把「开始扫榜」按钮永久锁死（旧实现先 disabled 再 return）
+check("不可用后端拦下后开始扫榜按钮仍可点", button(solverBox, "开始扫榜").disabled === false);
+// M4-3：扫榜同样要校验「必带精灵」非法编号，且校验失败时按钮不锁死。
+// 先用 legacy 后端把「后端可用性」这一关过掉，单独验证必带编号分支。
+sweepSolverSelect.value = "legacy";
+sweepSolverSelect.fire("change");
+mustInput.value = "7788, abc, -1";
+const badMustCalls = calls.length;
+button(solverBox, "开始扫榜").fire("click");
+await flushTicks(12);
+has("扫榜校验非法必带编号并给中文提示", text(solverBox), "必带精灵编号不合法");
+check("扫榜非法必带编号不发请求",
+  !calls.slice(badMustCalls).some((item) => item.url === "/api/recommend/sweep/jobs"
+    && (item.options.method || "GET") === "POST"));
+check("扫榜非法必带编号后按钮仍可点", button(solverBox, "开始扫榜").disabled === false);
+mustInput.value = "";
 scenario.mapElitesAvailable = true;
 
 // 单守阵与扫榜轮询互不覆盖（独立 timer）
@@ -535,6 +598,39 @@ check("并发轮询：扫榜完成后开始按钮恢复", button(parallelBox, "�
 has("并发轮询：单守阵结果仍在", text(parallelBox), "AQTESTLEGEND");
 has("并发轮询：扫榜结果仍在", text(parallelBox), "加权通吃");
 check("并发轮询结束后没有遗留定时器", timers.filter((item) => !item.cancelled).length === 0);
+
+// M4-4①：互补阵容包按索引标 A 阵 / B 阵 / C 阵，且每套都有一键复制按钮
+scenario.sweepResult = SWEEP_RESULT_PORTFOLIO3;
+scenario.sweepPolls = 0;
+timers.length = 0;
+const portfolioBox = new FakeNode("div");
+await home.render(portfolioBox, new URLSearchParams(""));
+button(portfolioBox, "通用攻阵扫榜（184 守阵库）").fire("click");
+button(portfolioBox, "开始扫榜").fire("click");
+await flushTicks(12);
+await runTimers(6);
+const portfolioItems = findByClass(portfolioBox, "rec-portfolio-item");
+eq("互补阵容包渲染 3 套", portfolioItems.length, 3);
+const portfolioLabels = portfolioItems.map((node) => {
+  const span = all(node).find((child) => String(child.className || "").includes("muted"));
+  return span ? text(span).trim() : "";
+});
+check("互补阵容包按索引标 A 阵 / B 阵 / C 阵",
+  portfolioLabels[0].startsWith("A 阵") && portfolioLabels[1].startsWith("B 阵")
+  && portfolioLabels[2].startsWith("C 阵"), portfolioLabels.join(" | "));
+eq("A 阵标签带名次", portfolioLabels[0].includes("#1"), true);
+eq("C 阵标签带名次", portfolioLabels[2].includes("#3"), true);
+const copyABtn = all(portfolioBox).find((node) => node.tagName === "BUTTON"
+  && text(node).trim() === "复制 A 阵代码");
+const copyCBtn = all(portfolioBox).find((node) => node.tagName === "BUTTON"
+  && text(node).trim() === "复制 C 阵代码");
+check("互补阵容包每套都有复制按钮", !!copyABtn && !!copyCBtn);
+if (copyCBtn) {
+  copyCBtn.fire("click");
+  await flushTicks(8);
+  eq("复制 C 阵按钮复制的是该套代码", clipboard.text, "AQSWEEPC");
+}
+scenario.sweepResult = null;
 
 // 离开页面：hashchange 清理监听（不残留轮询）
 const before = calls.filter((item) => item.url === "/api/recommend/jobs/job1").length;

@@ -1125,7 +1125,8 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
           cache_dir=None, program_dir=None, roster_path=None, offline=True, log=None,
           bans=None, rules_path=None, use_saved_bans=True, solver=None,
           must_include_species=(), speed_margin_min=None, portfolio_size=3,
-          anchor_size=None, solver_options=None, preset=None, holdout_seeds=0,
+          anchor_size=None, zero_template=False, solver_options=None, preset=None,
+          holdout_seeds=0,
           holdout_seed_start=1000):
     """通用攻阵批量扫榜主流程（结构化结果可直接 JSON 序列化）。
 
@@ -1147,6 +1148,9 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
     - must_include_species / speed_margin_min：只在 solver 走新求解器时生效（CP-SAT 硬约束）。
     - portfolio_size / anchor_size / solver_options：新求解器的互补阵容包套数、锚点池规模，
       以及逐项覆盖求解器预算的字典（如 {"iterations": 4, "fine_seeds": 3}）。
+    - zero_template：零模板冷启动（关掉模板库与守阵迁移）。只在新求解器里有意义——这里把它
+      **透传进 solver_options**（与直接写 solver_options={"zero_template": True} 等价），
+      legacy 扫榜则在 warnings 里写明「本次未应用」。
     - preset / holdout_seeds / holdout_seed_start：新求解器的预算档位与独立验证种子。
     返回字段见模块文档；取消时 cancelled=True 并保留已完成部分。
     """
@@ -1155,6 +1159,10 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
     # ---- M3：新求解器后端路由（solver=None / "legacy" 时零行为变化）----
     backend = resolve_sweep_solver(solver)
     if backend != SOLVER_LEGACY:
+        # M4-1：与 recommend.recommend 同口径——zero_template 折进 solver_options 再下传
+        options = dict(solver_options or {})
+        if zero_template:
+            options["zero_template"] = True
         return _sweep_with_solver(
             backend, context=context, capture_dir=capture_dir, mode=mode,
             weight_mode=weight_mode, max_opponents=max_opponents, seeds=seeds,
@@ -1166,7 +1174,7 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
             use_saved_bans=use_saved_bans, codes=codes,
             must_include_species=must_include_species,
             speed_margin_min=speed_margin_min, portfolio_size=portfolio_size,
-            anchor_size=anchor_size, solver_options=solver_options,
+            anchor_size=anchor_size, solver_options=options or None,
             preset=preset, holdout_seeds=holdout_seeds,
             holdout_seed_start=holdout_seed_start, started=started)
     mode = normalize_sweep_mode(mode)
@@ -1190,6 +1198,11 @@ def sweep(context=None, capture_dir=None, mode=MODE_ALL, weight_mode="rank", cod
         raise SweepError("需要 capture_dir 或 context：扫榜要加载守阵库与官方资源")
     emit = _progress_reporter(progress_cb)
     warnings = []
+    if zero_template:
+        # M4-1：legacy 扫榜的候选来自模板库（+ 自定义代码），没有「零模板」入口；
+        # 不假装生效，明确写进 warnings（与 recommend.recommend 同口径）。
+        warnings.append("zero_template=True 只在 solver=map_elites/pymoo 时生效；"
+                        "本次使用旧版模板扫榜，该开关未应用")
     emit("loading", 0, 1, "加载资源与守阵库…")
     if context is None:
         context = eval_mod.load_context(cache_dir=cache_dir, program_dir=program_dir,

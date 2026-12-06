@@ -210,7 +210,9 @@ def test_experience_logger_pool_report_and_run_summary(tmp_path):
     first = records[0]
     assert first["defender_spec"]["defense_buff"] == 25
     assert first["sim_stats"]["total"] == 6
-    assert first["sim_stats"]["holdout"]["seed_count"] == 3
+    # M4-6③：候选行上的 holdout 是**整片池的聚合**，不能复制到每条守阵记录上；
+    # 没有逐守阵 holdout 条目时一律写 None（标签错位会污染计划 2 训练集）。
+    assert first["sim_stats"]["holdout"] is None
     summary_path = base / "runs" / "job-pool.json"
     assert summary_path.is_file()
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -255,9 +257,10 @@ def test_experience_logger_genome_from_dict_no_code(tmp_path):
 def test_experience_logger_skips_unusable_rows(tmp_path):
     """既没有代码也没有基因组的行直接跳过，不写半条记录、不崩溃。"""
     logger = exp.ExperienceLogger(base_dir=str(tmp_path / "exp"))
-    report = {"ok": True, "top": [{"rank": 1, "win_rate": 0.5},
-                                  {"rank": 2, "code": "not-a-code", "win_rate": 0.4},
-                                  {"rank": 3, "code": CODE, "win_rate": 0.3}]}
+    report = {"ok": True, "top": [{"rank": 1, "win_rate": 0.5, "total": 6},
+                                  {"rank": 2, "code": "not-a-code", "win_rate": 0.4,
+                                   "total": 6},
+                                  {"rank": 3, "code": CODE, "win_rate": 0.3, "total": 6}]}
     assert logger.record_single_report(report, job_id="skip", solver="pymoo") == 1
     records = logger.read_records()
     assert len(records) == 1 and records[0]["attacker_genome"]["formation_code"] == CODE
@@ -669,6 +672,497 @@ def test_solve_pvp_cli_experience_flags():
 
 
 # ---------------------------------------------------------------- 4. Web API
+
+# ---------------------------------------------------------------- 5. M4 深度审阅回归
+
+
+def _simulated_row(code, rank=1, total=6, wins=3, **extra):
+    """一条**真跑过仿真**的候选行（total>0，供经验池/报告断言用）。"""
+    row = {"rank": rank, "formation_code": code, "code": code,
+           "win_rate": (float(wins) / total if total else 0.0),
+           "wilson_lower": 0.2, "wilson_upper": 0.8,
+           "rank_score": 0.5, "wins": wins, "total": total, "errors": 0,
+           "lineup": {"mains": [{"slot": 0, "race": 7532}], "links": []}}
+    row.update(extra)
+    return row
+
+
+def test_zero_template_reaches_real_recommend(tmp_path, monkeypatch):
+    """M4-1：`zero_template=True` 经任务层**真实送达** `recommend.recommend()`。
+
+    复现旧缺陷：`recommend.recommend()` 的签名里没有 `zero_template`，`_adaptive_kwargs`
+    的 `_accepts` 判 False 后把它静默丢掉 —— Web UI 勾「零模板冷启动」在 pymoo 下完全无效。
+    这里用**真实** `recommend.recommend`（不是桩）当 runner，只把最内层的
+    `_delegate_to_solver` 换成记录入参的假函数，断言开关真的到了求解器。
+    """
+    from aoqi_sim import recommend as recommend_mod
+
+    seen = {}
+
+    def fake_delegate(**kwargs):
+        seen.update(kwargs)
+        return {"ok": True, "top": [], "rows": [], "warnings": []}
+
+    monkeypatch.setattr(recommend_mod, "_delegate_to_solver", fake_delegate)
+    manager = rj.JobManager(context_factory={"roster": {"pets": []}},
+                            runner=recommend_mod.recommend, program_dir=str(tmp_path))
+    job = manager.start_recommend({"mode": "ranked", "budget": "fast",
+                                   "opponent": _opponent(), "solver": "pymoo",
+                                   "zero_template": True})
+    final = _wait(manager, job["job_id"])
+    assert final["status"] == "completed", final["error"]
+    assert seen.get("solver") in ("pymoo", "pymoo_nsga2", "pymoo_ga")
+    assert (seen.get("solver_options") or {}).get("zero_template") is True, \
+        "zero_template 没有送达求解器：%r" % (seen.get("solver_options"),)
+
+
+def test_zero_template_reaches_runner_that_only_knows_solver_options(tmp_path):
+    """M4-1：只认 `solver_options` 的 runner 也要收到零模板开关（且不 TypeError）。"""
+    seen = {}
+
+    def options_runner(context, mode, bans, opponent, scene_name, preset, workers, top,
+                       verify, affix, progress, use_saved_bans, holdout_seeds,
+                       baseline_codes, baseline_file, solver=None, solver_options=None):
+        seen["solver"] = solver
+        seen["solver_options"] = solver_options
+        return {"ok": True, "top": [], "rows": [], "warnings": []}
+
+    manager = rj.JobManager(context_factory={"roster": {"pets": []}},
+                            runner=options_runner, program_dir=str(tmp_path))
+    job = manager.start_recommend({"mode": "ranked", "budget": "fast",
+                                   "opponent": _opponent(), "solver": "pymoo",
+                                   "zero_template": True})
+    final = _wait(manager, job["job_id"])
+    assert final["status"] == "completed", final["error"]
+    assert seen["solver"] in ("pymoo", "pymoo_nsga2", "pymoo_ga")
+    assert seen["solver_options"] == {"zero_template": True}
+
+
+def test_zero_template_sent_directly_when_runner_accepts_it(tmp_path):
+    """M4-1：直接接受 `zero_template` 形参的 runner（如 solve_single）原样收到关键字。"""
+    seen = {}
+
+    def direct_runner(**kwargs):
+        seen.update(kwargs)
+        return {"ok": True, "top": [], "rows": [], "warnings": []}
+
+    manager = rj.JobManager(context_factory={"roster": {"pets": []}},
+                            runner=direct_runner, program_dir=str(tmp_path))
+    job = manager.start_recommend({"mode": "ranked", "budget": "fast",
+                                   "opponent": _opponent(), "solver": "pymoo",
+                                   "zero_template": True})
+    final = _wait(manager, job["job_id"])
+    assert final["status"] == "completed", final["error"]
+    assert seen.get("zero_template") is True
+    assert "solver_options" not in seen
+
+
+def test_zero_template_not_forwarded_on_legacy(tmp_path):
+    """M4-1：solver=legacy 时不下传（旧请求逐位不变），报告里写明「未应用」。"""
+    seen = {}
+
+    def legacy_runner(context, mode, bans, opponent, scene_name, preset, workers, top,
+                      verify, affix, progress, use_saved_bans, holdout_seeds,
+                      baseline_codes, baseline_file):
+        seen["called"] = True
+        return {"ok": True, "top": [], "rows": [], "warnings": []}
+
+    manager = rj.JobManager(context_factory={"roster": {"pets": []}},
+                            runner=legacy_runner, program_dir=str(tmp_path))
+    job = manager.start_recommend({"mode": "ranked", "budget": "fast",
+                                   "opponent": _opponent(), "zero_template": True})
+    final = _wait(manager, job["job_id"])
+    assert final["status"] == "completed", final["error"]
+    assert seen.get("called") is True
+    warnings = final["result"].get("warnings") or []
+    assert any("零模板冷启动" in item for item in warnings), warnings
+
+
+def test_recommend_and_sweep_accept_zero_template_kwarg():
+    """M4-1：两个真实入口的签名里都有 `zero_template`（否则 Web UI 传不进来）。"""
+    import inspect
+
+    from aoqi_sim import recommend as recommend_mod
+    from aoqi_sim import recommend_sweep as sweep_mod
+
+    assert "zero_template" in inspect.signature(recommend_mod.recommend).parameters
+    assert "zero_template" in inspect.signature(sweep_mod.sweep).parameters
+
+
+def test_recommend_zero_template_folds_into_solver_options(monkeypatch):
+    """M4-1：`recommend(zero_template=True)` 折进 solver_options 再下传。"""
+    from aoqi_sim import recommend as recommend_mod
+
+    seen = {}
+
+    def fake_delegate(**kwargs):
+        seen.update(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(recommend_mod, "_delegate_to_solver", fake_delegate)
+    recommend_mod.recommend(opponent={"uid": 1, "cf": {}, "records": []},
+                            solver="pymoo", zero_template=True)
+    assert (seen.get("solver_options") or {}).get("zero_template") is True
+    seen.clear()
+    recommend_mod.recommend(opponent={"uid": 1, "cf": {}, "records": []},
+                            solver="pymoo")
+    assert not (seen.get("solver_options") or {}).get("zero_template")
+
+
+def test_sweep_zero_template_folds_into_solver_options(monkeypatch):
+    """M4-1：`sweep(zero_template=True)` 同样折进 solver_options。"""
+    from aoqi_sim import recommend_sweep as sweep_mod
+
+    seen = {}
+
+    def fake_with_solver(backend, **kwargs):
+        seen["backend"] = backend
+        seen.update(kwargs)
+        return {"ok": True, "ranking": [], "candidates": []}
+
+    monkeypatch.setattr(sweep_mod, "_sweep_with_solver", fake_with_solver)
+    sweep_mod.sweep(capture_dir="capture", solver="map_elites", zero_template=True)
+    assert seen["backend"] == "map_elites"
+    assert (seen.get("solver_options") or {}).get("zero_template") is True
+    seen.clear()
+    sweep_mod.sweep(capture_dir="capture", solver="map_elites")
+    assert not (seen.get("solver_options") or {}).get("zero_template")
+
+
+# ---- M4-2：runner 报告里的 lineup 字段（Web UI 卡片棋盘）
+
+def _fake_score(genome, **overrides):
+    """构造一个最小的 ScoreResult（口径与 scorer.ScoreResult 一致）。"""
+    from aoqi_sim.solver import scorer as scorer_mod
+
+    stats = {"wins": 5, "total": 8, "valid": 8, "errors": 0,
+             "avg_rounds": 8.0, "first_side_rate": 0.6, "worst_alive": 4}
+    payload = {"genome": genome, "code": "AQFakeLEGEND", "signature": genome.signature(),
+               "stats": stats, "rank_score": 0.6, "robustness": 0.7, "win_rate": 0.625,
+               "wilson_lower": 0.3, "wilson_upper": 0.85, "first_side_rate": 0.6,
+               "avg_rounds": 8.0, "worst_alive": 4, "runaway_rate": 0.0,
+               "unsupported_avg": 0.0, "errors": 0,
+               "per_defender": [{"defender_id": "uid:9", "wins": 5, "total": 8}]}
+    payload.update(overrides)
+    return scorer_mod.ScoreResult(**payload)
+
+
+def _sample_genome():
+    from aoqi_sim.solver.genome import LineupGenome
+
+    slots = [None] * 9
+    slots[0] = 7532
+    slots[1] = 7648
+    return LineupGenome(slots=tuple(slots), carried=((2, 7573),),
+                        links=(("召唤", 1, 7522),), link_slots=((1, 3),),
+                        hero_skill_id=307605, psychic_skill_id=807648,
+                        transforms=((900001, 0, 1),), affix=6).canonical()
+
+
+def test_recommendation_has_standard_lineup_and_label():
+    """M4-2：单守阵报告每条推荐都带标准 lineup 字典与 label（Web UI 卡片不再空白棋盘）。"""
+    from aoqi_sim.solver import runner
+
+    genome = _sample_genome()
+    item = {"rank": 1, "signature": genome.signature(), "code": "AQFakeLEGEND",
+            "score": _fake_score(genome)}
+    payload = runner._recommendation(item)
+    lineup = payload["lineup"]
+    assert isinstance(lineup, dict)
+    assert set(["mains", "links", "hero", "psychic", "transforms"]).issubset(lineup)
+    assert [{"slot": 0, "race": 7532}, {"slot": 1, "race": 7648}] == _lineup_mains(lineup)
+    assert payload["label"], "推荐项没有 label，Web UI 卡片标题会空白"
+    assert payload["genome"] and payload["formation_code"] == "AQFakeLEGEND"
+    # 元能技与英雄/通灵技按标准字段给出（不是裸 list 三元组）
+    assert lineup["transforms"] == [{"skill_id": 900001, "slot": 0, "index": 1}]
+    assert lineup["hero"] == 307605 and lineup["psychic"] == 807648
+    # 契约/召唤站格由 link_slots 决定；神使与主人同格
+    links = lineup["links"]
+    summon = [item for item in links if item["kind"] == "召唤"][0]
+    assert summon == {"kind": "召唤", "owner_slot": 1, "slot": 3, "race": 7522}
+    carried = [item for item in links if item["kind"] == "神使"][0]
+    assert carried["slot"] == carried["owner_slot"] == 2 and carried["race"] == 7573
+
+
+def _lineup_mains(lineup):
+    """lineup.mains → 只保留 slot/race 的稳定列表（忽略可能被补齐的 name）。"""
+    return [{"slot": int(item["slot"]), "race": int(item["race"])}
+            for item in lineup.get("mains") or ()]
+
+
+def test_report_rows_and_recommendations_all_carry_lineup():
+    """M4-2：`_report()` 的 recommendations / top / rows 三处都带 lineup。"""
+    from aoqi_sim.solver import runner
+
+    genome = _sample_genome()
+    score = _fake_score(genome)
+    item = {"rank": 1, "signature": genome.signature(), "code": "AQFakeLEGEND",
+            "score": score}
+    rec = runner._recommendation(item)
+    assert rec["lineup"] and rec["lineup"]["mains"]
+    # `_report` 里 top/recommendations 都来自同一个 `_recommendation`，rows 也是
+    source = open(os.path.join(ROOT, "aoqi_sim", "solver", "runner.py"),
+                  encoding="utf-8").read()
+    assert '"rows": [_recommendation' in source
+
+
+def test_pool_row_has_standard_lineup():
+    """M4-2：环境池排行行（ranking / candidates / best_single）同样带标准 lineup。"""
+    from aoqi_sim.solver import runner
+
+    genome = _sample_genome()
+    item = {"rank": 1, "signature": genome.signature(), "genome": genome,
+            "score": _fake_score(genome), "label": "候选 1",
+            "metrics": {"wins_per_defender": [
+                {"defender_id": "uid:9", "mode": "ranked", "wins": 5, "total": 8,
+                 "win_rate": 0.625, "wilson_lower": 0.3, "wilson_upper": 0.85}],
+                "defenders": 1, "coverage_70": 0.0, "coverage_70_count": 0,
+                "coverage_50": 1, "coverage_50_count": 1, "weighted_win_rate": 0.6,
+                "weighted_rank_score": 0.6, "tail_cvar": 0.6, "quality": 0.24}}
+    row = runner._pool_row(item, None)
+    assert isinstance(row["lineup"], dict)
+    assert _lineup_mains(row["lineup"])[0] == {"slot": 0, "race": 7532}
+    assert row["label"] == "候选 1"
+
+
+def test_enrich_report_lineup_names_fills_runner_reports():
+    """M4-2：`_enrich_report_lineup_names` 能把 runner 报告里的 lineup 补齐精灵名。"""
+    genome = _sample_genome()
+    lineup = {"mains": [{"slot": 0, "race": 7532}, {"slot": 1, "race": 7648}],
+              "links": [{"kind": "召唤", "owner_slot": 1, "slot": 3, "race": 7522}],
+              "hero": 307605, "psychic": 807648, "transforms": []}
+    report = {"top": [{"rank": 1, "lineup": dict(lineup)}],
+              "rows": [{"rank": 1, "lineup": dict(lineup)}],
+              "ranking": [{"rank": 1, "lineup": dict(lineup)}],
+              "candidates": [{"rank": 1, "lineup": dict(lineup)}]}
+    context = {"src": {"dictionary": {
+        "7532": {"orgName": "[灵初]至高王者·龙尊"},
+        "7648": {"orgName": "[灵初]弥娅"},
+        "7522": {"orgName": "[灵初]契约兽"}}}, "roster": {"pets": []}}
+    rj._enrich_report_lineup_names(report, context)
+    for key in ("top", "rows", "ranking", "candidates"):
+        row = report[key][0]
+        names = [item.get("name") for item in row["lineup"]["mains"]]
+        assert names == ["[灵初]至高王者·龙尊", "[灵初]弥娅"], (key, names)
+        assert row["lineup"]["links"][0]["name"] == "[灵初]契约兽"
+
+
+# ---- M4-5：多实例写同一 index.jsonl 的共享锁
+
+def test_experience_loggers_share_lock_across_instances(tmp_path):
+    """M4-5：**两个不同实例**指向同一 base_dir，并发写 index.jsonl 不交错、不丢行。"""
+    base = tmp_path / "exp"
+    first = exp.ExperienceLogger(base_dir=str(base), save_runs=False)
+    second = exp.ExperienceLogger(base_dir=str(base), save_runs=False)
+    # 同一个落盘路径必须拿到同一把锁（旧实现是每个实例一把锁，并发时形同无锁）
+    assert first._lock is second._lock
+    records_a = first.build_single_records(single_report(), job_id="a", solver="pymoo")
+    records_b = second.build_pool_records(pool_report(), job_id="b", solver="map_elites")
+    assert records_a and records_b
+    threads_per_logger, rounds = 6, 6
+    barrier = threading.Barrier(threads_per_logger * 2)
+
+    def writer(logger, records, tag):
+        barrier.wait()
+        for _ in range(rounds):
+            logger.append(records, job_id=tag, target="single", solver="pymoo")
+
+    threads = []
+    for index in range(threads_per_logger):
+        threads.append(threading.Thread(target=writer, args=(first, records_a, "a%d" % index)))
+        threads.append(threading.Thread(target=writer, args=(second, records_b, "b%d" % index)))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    lines = [line for line in (base / "index.jsonl").read_text(encoding="utf-8").splitlines()
+             if line.strip()]
+    expected = (threads_per_logger * rounds * len(records_a)
+                + threads_per_logger * rounds * len(records_b))
+    assert len(lines) == expected
+    for line in lines:
+        record = json.loads(line)                 # 任何一行截断/交错都会在这里炸
+        assert record["schema_version"] == 1
+        assert record["attacker_genome"]["signature"]
+    assert first.read_records() and len(second.read_records()) == expected
+
+
+def test_lock_for_returns_same_lock_for_same_normalized_path(tmp_path):
+    """M4-5：`_lock_for` 按规范化绝对路径共享（大小写/相对写法差异也归一）。"""
+    target = tmp_path / "pvp" / "index.jsonl"
+    a = exp._lock_for(str(target))
+    b = exp._lock_for(str(target))
+    assert a is b
+    upper = str(target).upper()
+    if os.path.normcase(upper) == os.path.normcase(str(target)):
+        assert exp._lock_for(upper) is a
+    assert exp._lock_for(str(tmp_path / "other" / "index.jsonl")) is not a
+
+
+# ---- M4-6①：单守阵保留完整评估分布
+
+def test_build_single_records_prefers_rows_and_keeps_negative_samples(tmp_path):
+    """M4-6①：优先取 `rows`（含低胜率负样本），而不是只写 Top。"""
+    logger = exp.ExperienceLogger(base_dir=str(tmp_path / "exp"))
+    good, bad = _simulated_row(CODE, rank=1, wins=6, total=6), _simulated_row(
+        CODE2, rank=2, wins=1, total=6)
+    report = {"ok": True, "mode": "ranked", "scene": "排位赛",
+              "top": [good], "rows": [good, bad], "recommendations": [good]}
+    records = logger.build_single_records(report, job_id="dist", solver="pymoo")
+    assert len(records) == 2, "rows 里的低胜率样本没有进经验池（正样本选择偏差）"
+    rates = sorted(item["sim_stats"]["win_rate"] for item in records)
+    assert rates == [1.0 / 6.0, 1.0]
+    assert {item["attacker_genome"]["formation_code"] for item in records} == {CODE, CODE2}
+
+
+def test_build_single_records_skips_unsimulated_rows(tmp_path):
+    """M4-6①：`total` 为 0 / None 的候选跳过（不写 0 胜 0 负的脏样本）。"""
+    logger = exp.ExperienceLogger(base_dir=str(tmp_path / "exp"))
+    report = {"ok": True, "rows": [
+        _simulated_row(CODE, total=0, wins=0),
+        {"rank": 2, "formation_code": CODE, "win_rate": 0.3, "wins": 0,
+         "total": None},
+        {"rank": 3, "formation_code": CODE, "win_rate": 0.3},
+        _simulated_row(CODE2, rank=4, total=4, wins=2)]}
+    records = logger.build_single_records(report, job_id="clean", solver="pymoo")
+    assert len(records) == 1
+    assert records[0]["attacker_genome"]["formation_code"] == CODE2
+    assert records[0]["sim_stats"]["total"] == 4
+
+
+# ---- M4-6② / ③：环境池全量守阵索引 + holdout 归属
+
+def _catalog_pool_report():
+    """带 defenders_catalog（全量守阵）的环境池报告（非锚点守阵也在里面）。"""
+    report = pool_report()
+    report["anchor_pool"]["defenders"] = [
+        {"defender_id": "uid:200", "label": "D0", "mode": "ranked",
+         "rank": 1, "weight": 0.5, "defense_buff": 25}]
+    report["defenders_catalog"] = [
+        {"defender_id": "uid:200", "uid": 200, "name": "D0", "scene": "排位赛",
+         "mode": "ranked", "defense_buff": 25, "rank": 1, "power": 409000,
+         "units": [{"uid": 11, "race_id": 7532, "name": "极"}]},
+        # 非锚点守阵：只在全量目录里，锚点池没有
+        {"defender_id": "uid:201", "uid": 201, "name": "D1", "scene": "排位赛",
+         "mode": "ranked", "defense_buff": 24, "rank": 2, "power": 398000,
+         "units": [{"uid": 12, "race_id": 7648, "name": "弥娅"}]},
+        {"defender_id": "uid:202", "uid": 202, "name": "D2", "scene": "排位赛",
+         "mode": "ranked", "defense_buff": None, "rank": 3, "power": 380000,
+         "units": [{"uid": 13, "race_id": 7522, "name": "契约兽"}]}]
+    return report
+
+
+def test_build_pool_records_restores_non_anchor_defenders(tmp_path):
+    """M4-6②：通过 defenders_catalog 还原**非锚点**守阵的 uid/defense_buff/units。"""
+    logger = exp.ExperienceLogger(base_dir=str(tmp_path / "exp"))
+    records = logger.build_pool_records(_catalog_pool_report(), job_id="catalog",
+                                        solver="map_elites")
+    assert len(records) == 6
+    by_id = {}
+    for item in records:
+        by_id.setdefault(item["defender_spec"]["defender_id"], item["defender_spec"])
+    assert set(by_id) == {"uid:200", "uid:201", "uid:202"}
+    non_anchor = by_id["uid:201"]
+    assert non_anchor["uid"] == 201
+    assert non_anchor["name"] == "D1"
+    assert non_anchor["defense_buff"] == 24
+    assert non_anchor["rank"] == 2 and non_anchor["power"] == 398000
+    assert [(unit["uid"], unit["race_id"], unit["name"])
+            for unit in non_anchor["units"]] == [(12, 7648, "弥娅")]
+    assert by_id["uid:202"]["units"][0]["race_id"] == 7522
+
+
+def test_build_pool_records_does_not_copy_aggregate_holdout(tmp_path):
+    """M4-6③：聚合 holdout 不再贴到每条守阵记录上；只有逐守阵条目才写。"""
+    logger = exp.ExperienceLogger(base_dir=str(tmp_path / "exp"))
+    report = _catalog_pool_report()
+    # 候选行上的聚合 holdout（整片池总计）——绝不能复制到三条守阵记录上
+    for row in report["ranking"]:
+        row["holdout"] = {"wins": 6, "total": 9, "win_rate": 0.67, "seed_count": 3}
+    records = logger.build_pool_records(report, job_id="holdout", solver="map_elites")
+    assert len(records) == 6
+    assert all(item["sim_stats"]["holdout"] is None for item in records), \
+        "聚合 holdout 被错贴到逐守阵记录上了"
+    # 真给了逐守阵 holdout 时只写给对应 defender_id 的那条
+    # 行的 signature 可以由代码解出来（与 `build_pool_records` 的兜底同口径）
+    signature = exp.genome_payload(report["ranking"][0])["signature"]
+    report["holdout"] = {"enabled": True, "seeds": [1000], "stats": {signature: {
+        "wins": 1, "total": 1, "win_rate": 1.0, "seed_count": 1,
+        "per_defender": [{"defender_id": "uid:200", "wins": 1, "total": 1,
+                          "win_rate": 1.0, "seed_count": 1}]}}}
+    records = logger.build_pool_records(report, job_id="holdout2", solver="map_elites")
+    tagged = [item for item in records if item["sim_stats"]["holdout"]]
+    assert len(tagged) == 1
+    assert tagged[0]["defender_spec"]["defender_id"] == "uid:200"
+    assert tagged[0]["sim_stats"]["holdout"]["win_rate"] == 1.0
+
+
+def test_pool_report_defenders_catalog_from_specs():
+    """M4-6②：`runner._defenders_catalog` 把守阵列表转成轻量索引（不含 records 原始包）。"""
+
+
+def test_pool_report_writes_defenders_catalog():
+    """M4-6②：`runner._pool_report()` 输出顶层 `defenders_catalog`（覆盖全量池）。"""
+    import types
+
+    from aoqi_sim.solver import runner
+    from aoqi_sim.solver.objectives import DefenderSpec
+
+    specs = []
+    for index, buff in enumerate((25, 24, None)):
+        opponent = {"uid": 200 + index, "name": "D%d" % index,
+                    "cf": {"ps": "1#0"}, "defense_buff": buff,
+                    "records": {10 + index: {"id": 10 + index, "r": 7532,
+                                              "n": "极"}}}
+        specs.append(DefenderSpec.from_opponent(opponent, scene_name="排位赛",
+                                                mode="ranked", weight=0.5,
+                                                rank=index + 1, power=400000))
+    from aoqi_sim.solver.objectives import AnchorPool
+
+    anchor = AnchorPool(specs, info={"strata": 1, "weight_sum": 1.0,
+                                     "by_stratum": {}, "seed": 7})
+    cfg = {"preset": "fast", "workers": 1, "anchor_size": 3, "portfolio_size": 2,
+           "coarse_seeds": 2, "fine_top_k": 4, "fine_seeds": 4, "holdout_seeds": 0,
+           "holdout_seed_start": 1000, "max_rounds": 15, "max_sim_calls": 100,
+           "seed_base": 0, "zero_template": False, "engine": types.SimpleNamespace(
+               iterations=2, batch_size=8, grid_dims=(4, 4))}
+    model = types.SimpleNamespace(stats={}, main_limit=6, link_limit=1, team_max=6,
+                                  pool=[], constraints=types.SimpleNamespace(
+                                      must_include_species=()))
+    report = runner._pool_report(
+        {"src": {}}, specs, anchor, {"weight_mode": "rank", "weight_info": {},
+                                          "total": 3, "stats": {}}, cfg,
+        {"finalists": [], "portfolio": {}, "holdout": None, "evaluation": {},
+         "archive": {}, "search_stats": {}}, None, model, "ranked",
+        ac.BanList(), 0, {}, [], {}, 0, time.perf_counter(), "map_elites")
+    catalog = report["defenders_catalog"]
+    assert isinstance(catalog, list) and len(catalog) == 3
+    ids = [row["defender_id"] for row in catalog]
+    assert ids == [spec.defender_id for spec in specs]
+    assert [row["defense_buff"] for row in catalog] == [25, 24, None]
+    for row in catalog:
+        assert set(["uid", "name", "scene", "mode", "rank", "power",
+                    "units"]) .issubset(row)
+        assert row["units"] and row["units"][0]["race_id"] == 7532
+
+    from aoqi_sim.solver import runner
+    from aoqi_sim.solver.objectives import DefenderSpec
+
+    opponent = {"uid": 200, "name": "D0", "cf": {"ps": "1#0"},
+                "records": {11: {"id": 11, "r": 7532, "n": "极"}},
+                "defense_buff": 25}
+    spec = DefenderSpec.from_opponent(opponent, scene_name="排位赛", mode="ranked",
+                                      weight=0.5, rank=1, power=409000)
+    catalog = runner._defenders_catalog([spec])
+    assert len(catalog) == 1
+    row = catalog[0]
+    assert row["defender_id"] == spec.defender_id == "uid:200"
+    assert row["uid"] == 200 and row["name"] == "D0" and row["defense_buff"] == 25
+    assert row["scene"] == "排位赛" and row["mode"] == "ranked"
+    assert row["units"] == [{"uid": 11, "race_id": 7532, "name": "极"}]
+    assert "records" not in row
+
+
 
 class FakeManager(object):
     """只记录请求体，不真跑任务（HTTP 层透传测试用）。"""

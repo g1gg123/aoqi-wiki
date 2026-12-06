@@ -195,6 +195,20 @@ check("经验池开关显式 false 也写进请求体",
     .collect_experience === false);
 check("经验池开关未设置时不写键",
   !("collect_experience" in D.recommendBody({ mode: "ranked", bans: {} })));
+// M4-4②：`undefined` 与「没设置」等价（页面在默认 legacy 状态就传 undefined），
+// 保证默认请求体与旧版逐字节一致；显式 true/false 仍照常写键。
+check("undefined 经验池开关不写键",
+  !("collect_experience" in D.recommendBody({ mode: "ranked", bans: {},
+    collectExperience: undefined })));
+check("legacy + 显式 true 仍写键",
+  D.recommendBody({ mode: "ranked", bans: {}, collectExperience: true })
+    .collect_experience === true);
+check("legacy + 显式 false 仍写键",
+  D.recommendBody({ mode: "ranked", bans: {}, solver: "legacy", collectExperience: false })
+    .collect_experience === false);
+check("扫榜 undefined 经验池开关不写键",
+  !("collect_experience" in D.sweepBody({ mode: "all", bans: {},
+    collectExperience: undefined })));
 eq("非法必带编号被丢弃", D.mustIncludeIds("7788, abc, -1").ids, [7788]);
 eq("必带编号非法片段", D.mustIncludeIds("7788, abc").invalid, ["abc"]);
 eq("速度余量留空", D.speedMarginValue(""), null);

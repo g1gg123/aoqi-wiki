@@ -969,3 +969,48 @@ def test_cli_single_rejects_pool_only_backend():
         code = solve_pvp.main(["--target", "single", "--solver", "map_elites"])
     assert code == 1
     assert "--target pool" in stream.getvalue()
+
+
+def test_shared_worker_lru_cache_bounded_for_large_pool(monkeypatch):
+    """D2 回归：184 条全量池下 Worker 内 caches/inputs 严格按 LRU 封顶，防止 OOM。"""
+    from aoqi_sim import recommend_eval as eval_mod
+
+    ribs_mod.shared_worker_init({"context": {"src": {}, "roster": {}, "plugins": {}},
+                                 "bans": None})
+    monkeypatch.setattr(eval_mod, "DefenderCache",
+                        lambda ctx, opp, scene, mode=None: _StubCache())
+    monkeypatch.setattr(eval_mod, "build_input",
+                        lambda cache, code, affix, mode=None, bans=None: ({"code": code}, []))
+    monkeypatch.setattr(eval_mod, "run_seeds",
+                        lambda inp, seeds, plugins, max_rounds=None: [
+                            {"seed": int(s), "winner": 0, "rounds": 5, "reason": None,
+                             "alive": 6, "unsupported": 0, "unsupported_unique": 0,
+                             "unsupported_samples": [], "max_round_hit": False,
+                             "error": None} for s in seeds])
+    total = max(ribs_mod.SHARED_CACHE_LIMIT, ribs_mod.SHARED_INPUT_LIMIT) + 25
+    for idx in range(total):
+        reply = ribs_mod.shared_worker_eval({
+            "index": idx, "defender_id": "d:%d" % idx, "defender": {},
+            "scene": "排位赛", "mode": None, "code": "CODE-%d" % idx,
+            "affix": 0, "seeds": [0], "max_rounds": 20,
+        })
+        assert len(reply["runs"]) == 1
+    state = ribs_mod._SHARED_WORKER
+    assert len(state["caches"]) <= ribs_mod.SHARED_CACHE_LIMIT
+    assert len(state["inputs"]) <= ribs_mod.SHARED_INPUT_LIMIT
+
+
+@need_ribs
+@need_resources
+def test_solve_pool_accepts_mode_all(ctx):
+    """D1 回归：solve_pool(mode='all') 不再被 arena_config.normalize_mode 误拒。"""
+    from aoqi_sim.solver import runner
+
+    report = runner.solve_pool(
+        context=ctx, capture_dir=CAPTURE, mode="all", weight_mode="rank",
+        max_opponents=4, solver="map_elites", preset="fast", workers=1,
+        anchor_size=4, portfolio_size=2, top=2, grid_dims=(3, 2), template_max=6,
+        iterations=1, batch_size=4, fine_top_k=3, coarse_seeds=1, fine_seeds=1,
+        max_sim_calls=60)
+    assert report["ok"] is True
+    assert report["total_opponents"] == 4

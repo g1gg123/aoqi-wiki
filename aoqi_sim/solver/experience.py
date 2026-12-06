@@ -12,8 +12,9 @@
 
 三条硬约束：
 
-1. **纯追加、线程安全**：`index.jsonl` 用 `threading.Lock` 串行化，多个任务线程同时落盘
-   也不会写坏行；每一行都是独立完整的 JSON 对象。
+1. **纯追加、线程安全**：`index.jsonl` 用**按路径共享**的 `threading.Lock` 串行化（模块级
+   `_PATH_LOCKS`），同一进程里**不同 `ExperienceLogger` 实例**写同一个文件也严格串行，
+   多个任务线程同时落盘也不会交错写坏行；每一行都是独立完整的 JSON 对象。
 2. **健壮提取**：来源可能是 `legacy` 报告（只有 `code`、没有预构建 `LineupGenome`）、
    `pymoo` 报告（`recommendations[].genome` 是 dict）或 `map_elites` 报告（`ranking[]` +
    `wins_per_defender[]`）。任何字段缺失都只写 `None`，绝不抛异常。
@@ -65,6 +66,21 @@ _INT_STATS = ("wins", "total", "errors", "worst_alive")
 
 #: 文件名安全字符（job_id 来自任务管理器，仍然要防目录穿越）
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
+
+#: 落盘路径 → 共享锁（同一进程内不同实例写同一文件必须用同一把锁）
+_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS = {}
+
+
+def _lock_for(path):
+    """按**规范化绝对路径**取进程级共享锁（同路径的不同实例拿到同一把锁）。"""
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
 
 
 # ---------------------------------------------------------------- 小工具
@@ -392,6 +408,19 @@ def _limit(value, default=2000):
     return number
 
 
+def _simulated(row):
+    """这一行有没有**真的跑过仿真**（`total` 是正整数才算）。
+
+    经验池只收真实对局样本：`total` 为 0 / None（未评估、被早停跳过、纯模板骨架）
+    的行写进去只会教计划 2「0 胜 0 负」，属于脏样本。`wins` 允许缺省（旧报告只写 total）。
+    """
+    total = _as_int(row.get("total"))
+    if total is None:
+        stats = row.get("stats") if isinstance(row.get("stats"), dict) else {}
+        total = _as_int(stats.get("total"))
+    return total is not None and total > 0
+
+
 # ---------------------------------------------------------------- 落盘器
 
 class ExperienceLogger(object):
@@ -415,7 +444,10 @@ class ExperienceLogger(object):
         self.runs_dir = os.path.join(self.base_dir, RUNS_DIRNAME)
         self.save_runs = bool(save_runs)
         self.max_records = max_records
-        self._lock = threading.Lock()
+        # 锁按**落盘路径**取（不是按实例）：`recommend_jobs._log_experience` 每次调用都会新建
+        # 一个 logger，实例锁会让并发任务写同一个 index.jsonl 时互不阻塞、把 JSONL 行交错写坏。
+        self._lock = _lock_for(self.index_path)
+        self._runs_lock = _lock_for(self.runs_dir)
 
     # ---- 公开入口 ------------------------------------------------------
 
@@ -434,9 +466,16 @@ class ExperienceLogger(object):
                            report=report)
 
     def build_single_records(self, report, job_id="", solver="legacy", max_records=None):
-        """只组装不落盘（单测/预览用）。"""
+        """只组装不落盘（单测/预览用）。
+
+        **优先遍历 `rows`**（完整评估分布，含高/中/低胜率样本），否则再依次回落到
+        `top` / `recommendations` / `ranking` / `candidates`：只写 Top 会把经验池变成
+        「清一色好样本」，计划 2 学不到「什么样的阵会输」（选择偏差）。
+        `total` 为 0 / None 的候选**没真跑过仿真**，直接跳过（不写 `wins=0,total=0`
+        这种脏样本）。
+        """
         report = report if isinstance(report, dict) else {}
-        rows = _first_sequence(report, "top", "recommendations", "rows", "ranking",
+        rows = _first_sequence(report, "rows", "top", "recommendations", "ranking",
                                "candidates")
         limit = _limit(max_records if max_records is not None else self.max_records)
         mode = report.get("mode")
@@ -450,6 +489,9 @@ class ExperienceLogger(object):
                 break
             if not isinstance(row, dict):
                 continue
+            if not _simulated(row):
+                # 没有真跑仿真的行（total 缺省/0）不写：它会教计划 2「0 胜 0 负」这种假样本
+                continue
             code = row.get("formation_code") or row.get("code")
             genome = genome_payload(row, code=code)
             if genome is None:
@@ -462,13 +504,20 @@ class ExperienceLogger(object):
         return records
 
     def build_pool_records(self, report, job_id="", solver="map_elites", max_records=None):
-        """环境池：每条 (候选 × 有效守阵) 一条记录。"""
+        """环境池：每条 (候选 × 有效守阵) 一条记录。
+
+        **holdout 归属修正**：候选行上的 `holdout` 是整片攻阵的聚合（全池总计），
+        绝不能原样贴到每条守阵记录上。只有 holdout 块里存在该 `defender_id` 的
+        **逐守阵**条目时才写 `sim_stats.holdout`，否则写 `None`——避免标签错位污染
+        计划 2 的训练集。
+        """
         report = report if isinstance(report, dict) else {}
         rows = _first_sequence(report, "recommendations", "ranking", "candidates")
         limit = _limit(max_records if max_records is not None else self.max_records)
         mode = report.get("mode")
         scene = report.get("scene")
         lookup = _defender_lookup(report)
+        holdout_by_signature = _holdout_by_defender(report)
         backend = _resolved_solver(solver, report)
         records = []
         for row in rows:
@@ -483,7 +532,10 @@ class ExperienceLogger(object):
             entries = row.get("wins_per_defender") or row.get("per_defender") or ()
             if not entries:
                 continue
-            holdout = row.get("holdout")
+            signature = row.get("signature")
+            if signature is None:
+                signature = (genome.get("signature") if isinstance(genome, dict) else None)
+            per_defender_holdout = holdout_by_signature.get(str(signature)) or {}
             for entry in entries:
                 if len(records) >= limit:
                     break
@@ -492,6 +544,7 @@ class ExperienceLogger(object):
                 if _as_int(entry.get("total")) in (0, None):
                     continue                                 # 没真跑过这条守阵：不算样本
                 defender = _pool_defender_payload(entry, lookup, scene=scene, mode=mode)
+                holdout = per_defender_holdout.get(str(entry.get("defender_id")))
                 stats = sim_stats_payload(entry, holdout=holdout)
                 records.append(_record("pool", job_id, backend,
                                        entry.get("mode") or mode,
@@ -571,7 +624,7 @@ class ExperienceLogger(object):
                 if key in report:
                     payload[key] = report.get(key)
         try:
-            with self._lock:
+            with self._runs_lock:
                 os.makedirs(self.runs_dir, exist_ok=True)
                 with open(path, "w", encoding="utf-8", newline="\n") as stream:
                     json.dump(payload, stream, ensure_ascii=False, indent=1)
@@ -596,15 +649,29 @@ def _resolved_solver(solver, report=None):
 
 
 def _defender_lookup(report):
-    """`anchor_pool.defenders` → `{defender_id: 精简守阵}`（拿不到就是空表）。"""
+    """守阵明细索引：`defenders_catalog`（全量池）+ `anchor_pool.defenders` → `{id: 条目}`。
+
+    锚点池只覆盖**参与搜索**的那几十条守阵；`defenders_catalog` 覆盖本次评估的**全部**
+    守阵（`runner._pool_report` 写入的轻量索引）。两条来源都按 `defender_id` 建键，
+    先索引锚点池、再用全量目录补齐/覆盖（目录条目更全时以目录为准）。
+    """
     lookup = {}
     anchor = report.get("anchor_pool") if isinstance(report.get("anchor_pool"), dict) else {}
-    for entry in anchor.get("defenders") or ():
-        if not isinstance(entry, dict):
-            continue
-        key = entry.get("defender_id")
-        if key is not None:
-            lookup[str(key)] = entry
+    catalog = report.get("defenders_catalog")
+    if not isinstance(catalog, list):
+        catalog = []
+    for entries in (anchor.get("defenders") or (), catalog):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            key = entry.get("defender_id")
+            if key is None:
+                continue
+            known = lookup.get(str(key)) or {}
+            merged = dict(known)
+            merged.update(dict((field, entry.get(field)) for field in entry
+                               if entry.get(field) is not None))
+            lookup[str(key)] = merged
     return lookup
 
 
@@ -617,6 +684,33 @@ def _pool_defender_payload(entry, lookup, scene=None, mode=None):
                    ("label", "mode", "rank", "power", "weight", "defense_buff")
                    if entry.get(field) is not None})
     return defender_payload(entry, merged, scene=scene, mode=mode)
+
+
+def _holdout_by_defender(report):
+    """holdout 块 → `{signature: {defender_id: 逐守阵 holdout 条目}}`（没有就是空表）。
+
+    holdout 块里每条候选的 `per_defender` / `wins_per_defender` 才是**逐守阵**的独立验证
+    结果；候选行上那个聚合 `holdout` 是整片池的总计，绝不能复制到每条守阵记录上
+    （否则每条守阵都被贴成同一个「全池聚合」标签，计划 2 的标签就错位了）。
+    """
+    block = report.get("holdout") if isinstance(report.get("holdout"), dict) else {}
+    stats = block.get("stats") if isinstance(block.get("stats"), dict) else {}
+    out = {}
+    for signature, row in stats.items():
+        if not isinstance(row, dict):
+            continue
+        entries = row.get("per_defender") or row.get("wins_per_defender") or ()
+        by_id = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            key = entry.get("defender_id")
+            if key is None:
+                continue
+            by_id[str(key)] = entry
+        if by_id:
+            out[str(signature)] = by_id
+    return out
 
 
 def append_experience_records(records, base_dir=None, program_dir=None, job_id="",
