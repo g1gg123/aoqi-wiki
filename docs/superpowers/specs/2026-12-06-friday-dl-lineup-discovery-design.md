@@ -204,7 +204,12 @@ data/ml_datasets/
 
 ## 7. 代码目录规划与分期实施路线图
 
-### 7.1 新增代码目录（基于计划 1 的 `.venv-solver` Python 3.10 环境）
+### 7.1 新增代码目录与 C 盘空间硬性约束
+
+> **硬性约束（C 盘空间保护）**：实施 D1–D4 全过程严禁大量占用 C 盘空间（单次任务 C 盘新增占用不得超过 **500 MB**）：
+> 1. **重型环境放 `D:\aoqi-envs\`**：PyTorch (CUDA) / LightGBM 等深度学习虚拟环境统一建在 **`D:\aoqi-envs\aoqi-dl`**（位于 D 盘且在 `d:\aoqi-wiki` 之外，避开 `d:\aoqi-wiki` 的 Low Mandatory Level ACL 导致 `ctypes` 失败的问题，同时保证 C 盘 0 增长）。
+> 2. **禁止在 C 盘留缓存**：安装依赖一律使用 `pip install --no-cache-dir`（或将 `PIP_CACHE_DIR`、`TORCH_HOME`、`HF_HOME`、`TMP`/`TEMP` 显式指向 `D:\aoqi-envs\.cache`），装完后不保留 2~3 GB 的 wheel 缓存。
+> 3. **数据与权重全部落 D 盘并控上限**：经验池 `data/ml_datasets/`（Parquet 压缩存储）、模型权重 `models/`（仅保留 `latest.pt` 与 1 份回滚备份，自动清理旧检查点）与中间产物全部位于 `d:\aoqi-wiki\`（D 盘），禁止往 C 盘用户目录写大文件。
 
 ```text
 aoqi_sim/

@@ -151,8 +151,10 @@ def _maybe_reexec_solver_python():
             return None
     except Exception:                                     # noqa: BLE001 - 导入失败也尝试切换
         pass
+    drive = os.path.splitdrive(PROGRAM_DIR)[0]
     candidates = [
         os.environ.get("AOQI_SOLVER_PYTHON"),
+        os.path.join(drive + os.sep, "aoqi-envs", "aoqi-solver", "Scripts", "python.exe") if drive else None,
         os.path.join(os.path.expanduser("~"), ".venvs", "aoqi-solver", "Scripts", "python.exe"),
         os.path.join(PROGRAM_DIR, ".venv-solver", "Scripts", "python.exe"),
     ]
