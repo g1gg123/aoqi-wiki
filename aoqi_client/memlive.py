@@ -176,10 +176,95 @@ _GENERIC_REPAIR_BUDGET = 16
 
 # 自动识别的默认游戏窗口标题（优先级与 tools/arena_rank/win32.py 保持一致，不依赖 tools/）。
 DEFAULT_GAME_TITLES = ("My奥奇传说Pro", "Air奥奇传说", "My奥奇")
-# 忽略异常/提示弹窗窗口类（例如「Air奥奇传说 · 客户端没有响应」的 Aoqi.Dialog）。
-IGNORED_WINDOW_CLASSES = frozenset({"Aoqi.Dialog"})
+# 忽略异常/提示/老板键/战斗结算等弹窗窗口类（避免把子弹窗误当游戏主窗口）。
+IGNORED_WINDOW_CLASSES = frozenset({"Aoqi.Dialog", "Aoqi.BossKeyDialog", "Aoqi.BattleCompletion"})
+# 优先识别的宿主主窗口类（尺寸并列时优先于 Aoqi.Panel 等侧栏窗口）。
+PREFERRED_WINDOW_CLASSES = frozenset({"Aoqi.RustHost"})
 # 标准游戏客户区尺寸（My 960x560，Air 含顶部 40px 工具栏为 960x600）。
 GAME_CLIENT_SIZES = ((960, 560), (960, 600))
+# 窗口不可见（老板键/托盘/非交互桌面）时的只读进程名兜底映射（按去空白小写标题匹配）。
+_GAME_PROCESS_ALIASES = {
+    "my奥奇传说pro": ("my奥奇传说pro.exe",),
+    "air奥奇传说": ("air奥奇传说.exe", "airaoqi.exe"),
+    "my奥奇": ("my奥奇.exe", "my奥奇传说pro.exe"),
+}
+# 超过 max_pid_writable_mb 仍应按大根进程保底纳入的宿主可执行文件（含 Air --child 多进程架构）。
+_KNOWN_LARGE_HOST_EXES = frozenset({"air奥奇传说.exe", "airaoqi.exe"})
+
+
+def _compact_text(text):
+    """去掉所有空白并转小写，容忍「Air奥奇传说」与「Air 奥奇传说」等空格差异。"""
+    return "".join(str(text or "").split()).lower()
+
+
+def _title_matches(title, pattern):
+    """判断窗口标题是否匹配关键字（支持忽略大小写与空白差异）。"""
+    if not title or not pattern:
+        return False
+    if pattern.lower() in title.lower():
+        return True
+    compact_pattern = _compact_text(pattern)
+    return bool(compact_pattern) and compact_pattern in _compact_text(title)
+
+
+def _process_matches_title(exe_name, pattern):
+    """判断进程可执行文件名是否匹配目标游戏标题关键字。"""
+    if not exe_name or not pattern:
+        return False
+    lower_exe = str(exe_name).strip().lower()
+    stem = lower_exe[:-4] if lower_exe.endswith(".exe") else lower_exe
+    compact_pattern = _compact_text(pattern)
+    if not compact_pattern:
+        return False
+    if compact_pattern in _compact_text(stem):
+        return True
+    aliases = _GAME_PROCESS_ALIASES.get(compact_pattern)
+    return bool(aliases and lower_exe in aliases)
+
+
+def _select_process_candidate(processes, title_part=None):
+    """从进程列表 [(pid, ppid, exe_name)] 中选出最匹配的游戏根进程信息；找不到返回 None。
+
+    Air奥奇传说 2026-12 新版采用「父进程 Air奥奇传说.exe + 子进程 Air奥奇传说.exe --child」
+    双进程架构：命中同名进程树时优先返回最顶层父进程，确保后续 list_descendant_pids 覆盖
+    整个进程树（父进程 + --child Ruffle 宿主 + WebView2 子进程）。
+    """
+    if not processes:
+        return None
+    if isinstance(title_part, str) and title_part.strip():
+        patterns = (title_part.strip(),)
+    else:
+        patterns = default_game_titles()
+    children_map = {}
+    for pid, ppid, _exe in processes:
+        children_map.setdefault(int(ppid), []).append(int(pid))
+
+    def _subtree_size(root):
+        seen = set([int(root)])
+        stack = [int(root)]
+        while stack:
+            cur = stack.pop()
+            for child in children_map.get(cur, ()):
+                if child not in seen:
+                    seen.add(child)
+                    stack.append(child)
+        return len(seen)
+
+    for pattern in patterns:
+        matched = [
+            (int(pid), int(ppid), str(exe_name))
+            for pid, ppid, exe_name in processes
+            if _process_matches_title(exe_name, pattern)
+        ]
+        if not matched:
+            continue
+        matched_pids = set(pid for pid, _ppid, _exe in matched)
+        roots = [item for item in matched if item[1] not in matched_pids] or matched
+        roots.sort(key=lambda item: (-_subtree_size(item[0]), item[0]))
+        pid, _ppid, exe_name = roots[0]
+        title = exe_name[:-4] if exe_name.lower().endswith(".exe") else exe_name
+        return {"pid": pid, "title": title, "class_name": ""}
+    return None
 
 
 def default_game_titles():
@@ -191,11 +276,13 @@ def default_game_titles():
 
 
 def _rank_window_candidate(item):
-    """窗口候选排序：标准游戏尺寸优先，其次大窗口（>=900x500），再次短标题。"""
-    _hwnd, title, _cls, width, height = item
+    """窗口候选排序：标准游戏尺寸优先，其次大窗口（>=900x500），再次宿主主窗口类与短标题。"""
+    _hwnd, title, cls, width, height = item
     is_game_size = (width, height) in GAME_CLIENT_SIZES
     is_large = width >= 900 and height >= 500
-    return (0 if is_game_size else 1, 0 if is_large else 1, len(title))
+    is_preferred_class = cls in PREFERRED_WINDOW_CLASSES
+    return (0 if is_game_size else 1, 0 if is_large else 1,
+            0 if is_preferred_class else 1, len(title))
 
 
 def _select_window_candidate(windows, title_part=None):
@@ -205,11 +292,10 @@ def _select_window_candidate(windows, title_part=None):
     else:
         patterns = default_game_titles()
     for pattern in patterns:
-        needle = pattern.lower()
         matches = [
             item for item in windows
             if item[1]
-            and needle in item[1].lower()
+            and _title_matches(item[1], pattern)
             and item[2] not in IGNORED_WINDOW_CLASSES
         ]
         if matches:
@@ -261,17 +347,17 @@ class _WindowsBackend(object):
                 ("Type", wt.DWORD),
             ]
 
-        class _ProcessEntry32(ctypes.Structure):
+        class _ProcessEntry32W(ctypes.Structure):
             _fields_ = [
                 ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
                 ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
                 ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
                 ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
-                ("szExeFile", ctypes.c_char * 260),
+                ("szExeFile", ctypes.c_wchar * 260),
             ]
 
         self._MemoryBasicInformation = _MemoryBasicInformation
-        self._ProcessEntry32 = _ProcessEntry32
+        self._ProcessEntry32W = _ProcessEntry32W
         # 读缓冲是线程局部的：采集线程与 HTTP 线程各自持有，避免跨线程共享互相覆盖
         self._read_local = threading.local()
         self._read_local.buf = None
@@ -293,10 +379,10 @@ class _WindowsBackend(object):
         # 64 位 Windows 下以下 API 不声明 restype/argtypes 会把 HANDLE/HWND 截断成 32 位 c_long
         kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
         kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
-        kernel32.Process32First.restype = wt.BOOL
-        kernel32.Process32First.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32)]
-        kernel32.Process32Next.restype = wt.BOOL
-        kernel32.Process32Next.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32)]
+        kernel32.Process32FirstW.restype = wt.BOOL
+        kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+        kernel32.Process32NextW.restype = wt.BOOL
+        kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
 
         user32 = self.user32
         self._EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -326,26 +412,41 @@ class _WindowsBackend(object):
         if handle:
             self.kernel32.CloseHandle(handle)
 
-    def list_descendant_pids(self, root_pid):
-        """返回 root_pid 及其全部子孙进程 PID（ToolHelp 快照，不需要管理员）。"""
+    def list_processes(self):
+        """返回系统进程列表 [(pid, ppid, exe_name), ...]（Unicode ToolHelp 快照，只读）。"""
+        if not hasattr(self, "kernel32") or not hasattr(self, "_ProcessEntry32W"):
+            return []
         ct = self.ctypes
         kernel32 = self.kernel32
         TH32CS_SNAPPROCESS = 0x00000002
 
         snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         if not snapshot or snapshot in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
-            return [int(root_pid)]
-        entry = self._ProcessEntry32()
-        entry.dwSize = ct.sizeof(self._ProcessEntry32)
-        children = {}
+            return []
+        entry = self._ProcessEntry32W()
+        entry.dwSize = ct.sizeof(self._ProcessEntry32W)
+        items = []
         try:
-            if kernel32.Process32First(snapshot, ct.byref(entry)):
+            if kernel32.Process32FirstW(snapshot, ct.byref(entry)):
                 while True:
-                    children.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
-                    if not kernel32.Process32Next(snapshot, ct.byref(entry)):
+                    items.append((int(entry.th32ProcessID),
+                                  int(entry.th32ParentProcessID),
+                                  str(entry.szExeFile or "")))
+                    if not kernel32.Process32NextW(snapshot, ct.byref(entry)):
                         break
         finally:
             kernel32.CloseHandle(snapshot)
+        return items
+
+    def process_names(self):
+        """返回 {pid: exe_name} 映射（供同镜像 --child 宿主进程识别）。"""
+        return dict((pid, exe_name) for pid, _ppid, exe_name in self.list_processes())
+
+    def list_descendant_pids(self, root_pid):
+        """返回 root_pid 及其全部子孙进程 PID（ToolHelp 快照，不需要管理员）。"""
+        children = {}
+        for pid, ppid, _exe in self.list_processes():
+            children.setdefault(ppid, []).append(pid)
 
         result = [int(root_pid)]
         frontier = [int(root_pid)]
@@ -396,15 +497,14 @@ class _WindowsBackend(object):
         return int(pid.value) or None
 
     def find_window(self, title_part=None):
-        """按窗口标题找游戏窗口信息（缺省自动识别 My/Air 奥奇）；找不到返回 None。"""
+        """按窗口标题找游戏窗口信息（缺省自动识别 My/Air 奥奇）；找不到时按进程名兜底。"""
         selected = _select_window_candidate(self._enum_visible_windows(), title_part=title_part)
-        if selected is None:
-            return None
-        hwnd, title, class_name, _width, _height = selected
-        pid = self._window_pid(hwnd)
-        if not pid:
-            return None
-        return {"pid": pid, "title": title, "class_name": class_name}
+        if selected is not None:
+            hwnd, title, class_name, _width, _height = selected
+            pid = self._window_pid(hwnd)
+            if pid:
+                return {"pid": pid, "title": title, "class_name": class_name}
+        return _select_process_candidate(self.list_processes(), title_part=title_part)
 
     def find_window_pid(self, title_part=None):
         """按窗口标题找游戏进程 PID（缺省自动识别 My/Air 奥奇）；找不到返回 None。"""
@@ -1158,10 +1258,11 @@ class MemoryFrameCollector(object):
         self.max_region_mb = float(max_region_mb)
         self.pids = []
         self.hot_only_pids = set()
-        # 超过 max_pid_writable_mb 但按根进程保底纳入的大进程（如 5GB Air奥奇 RustHost）：
+        # 超过 max_pid_writable_mb 但按宿主进程保底纳入的大进程（如 Air奥奇 RustHost 及其 --child）：
         # 采用「一级热点每拍必扫 + 二级 _cmd 堆区滑动轮扫 + 新分配堆区优先扫」策略
         self.large_root_pids = set()
         self.pid_bytes = {}
+        self._pid_names = {}
         # (进程, 地址) -> 帧内容哈希：判断该地址是否被新响应覆盖
         self.addr_map = {}
         # [(发现时间, 帧条目)]
@@ -1220,12 +1321,44 @@ class MemoryFrameCollector(object):
             self.backend.close_handle(handle)
         return total
 
+    def _refresh_pid_names(self):
+        """刷新 {pid: exe_name}（后端未实现 process_names 时静默返回空表，兼容单测假后端）。"""
+        getter = getattr(self.backend, "process_names", None)
+        if not callable(getter):
+            return
+        try:
+            names = getter()
+        except Exception:  # noqa: BLE001 - 进程名获取失败只降级
+            return
+        if isinstance(names, dict):
+            self._pid_names = dict((int(k), str(v or "")) for k, v in names.items())
+
+    def _is_game_host_pid(self, pid):
+        """判断 pid 是否为应保底纳入大根扫描的游戏宿主进程。
+
+        Air奥奇传说 2026-12 更新引入「父进程 Air奥奇传说.exe (~10MB) + 子进程
+        Air奥奇传说.exe --child (>1GB Ruffle 宿主)」双进程架构：当 root_pid 是父进程时，
+        同镜像名的 --child 子进程也必须纳入 large_root_pids，否则会被 max_pid_writable_mb
+        丢弃，导致实时监听与 PVP 基准导出完全收不到帧。
+        """
+        pid = int(pid)
+        if pid == self.root_pid:
+            return True
+        pid_name = (self._pid_names.get(pid) or "").strip().lower()
+        if not pid_name:
+            return False
+        if pid_name in _KNOWN_LARGE_HOST_EXES:
+            return True
+        root_name = (self._pid_names.get(self.root_pid) or "").strip().lower()
+        return bool(root_name and pid_name == root_name)
+
     def _register_pid(self, pid):
         """量测并登记单个进程：返回 True 表示新加入了扫描列表。
 
-        Air奥奇传说（Aoqi.RustHost + 进程内 Ruffle）的游戏长连接位于 root_pid 自身，
-        长时间运行可能超过 max_pid_writable_mb；当 max_pid_writable_mb > 0 时，对超限的
-        root_pid 做保底纳入 hot_only_pids，避免只扫闲置 WebView2 子进程、漏掉 Ruffle 主进程。
+        Air奥奇传说（Aoqi.RustHost + Ruffle，含 2026-12 新版同镜像 --child 子进程）的
+        游戏长连接与堆内存可能超过 max_pid_writable_mb；当 max_pid_writable_mb > 0 时，
+        对超限的宿主进程（root_pid 及同镜像名子进程）保底纳入 large_root_pids + hot_only_pids，
+        避免只扫闲置 WebView2 子进程、漏掉 Ruffle 主进程。
         """
         pid = int(pid)
         size = self._measure_pid(pid)
@@ -1241,7 +1374,7 @@ class MemoryFrameCollector(object):
                 self.pids.append(pid)
                 self.hot_only_pids.add(pid)
                 return True
-        elif pid == self.root_pid and self.max_pid_writable_mb > 0:
+        elif self._is_game_host_pid(pid) and self.max_pid_writable_mb > 0:
             if pid not in self.pids:
                 self.pids.append(pid)
                 self.hot_only_pids.add(pid)
@@ -1250,23 +1383,28 @@ class MemoryFrameCollector(object):
         return False
 
     def _resolve_pids(self):
-        """挑出要扫的进程：太大的子进程跳过；超大进程与超限根进程只扫热点。"""
+        """挑出要扫的进程：太大的外部子进程跳过；超大进程与超限宿主进程（含 --child）走热点/滑动扫描。"""
         self.pids = []
         self.hot_only_pids = set()
         self.large_root_pids = set()
         self.pid_bytes = {}
+        self._refresh_pid_names()
         for pid in self.backend.list_descendant_pids(self.root_pid):
             self._register_pid(pid)
         if self.pids and self.log:
             detail = ", ".join("%d:%.0fMB" % (pid, self.pid_bytes[pid] / 1048576.0)
                                for pid in self.pid_bytes)
-            self.log("    内存采集进程：%s（全部可读进程：%s；超过 %.0fMB 的子进程跳过）"
+            self.log("    内存采集进程：%s（全部可读进程：%s；超过 %.0fMB 的非宿主子进程跳过）"
                      % (self.pids, detail, self.max_pid_writable_mb))
 
     def _refresh_pids(self):
-        """增量发现新拉起的子进程（例如先在登录页开始监听，登录后才拉起子进程）。"""
+        """增量发现新拉起的子进程（例如先在登录页开始监听，登录后才拉起 --child / 子进程）。"""
         added = []
-        for pid in self.backend.list_descendant_pids(self.root_pid):
+        descendants = self.backend.list_descendant_pids(self.root_pid)
+        has_new = any(int(pid) not in self.pid_bytes for pid in descendants)
+        if has_new:
+            self._refresh_pid_names()
+        for pid in descendants:
             pid = int(pid)
             if pid in self.pid_bytes:
                 continue

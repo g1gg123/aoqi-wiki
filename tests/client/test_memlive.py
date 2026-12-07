@@ -1292,3 +1292,136 @@ def test_read_region_works_from_worker_thread_with_fresh_thread_local():
     assert "error" not in result, result.get("error")
     assert result["first"] == payload[:4096]
     assert result["second"] == payload[:1024]
+
+
+# ———————————————————— 2026-12 Air奥奇传说 --child 多进程与窗口兜底回归 ————————————————————
+
+def test_air_child_host_over_1024mb_is_admitted_to_large_root_and_captures_frames():
+    """2026-12 新版 Air奥奇传说：父进程 8MB + 同镜像 --child 1350MB，子宿主必须纳入 large_root_pids。"""
+    child_host = ROOT_PID + 1
+    child_webview = ROOT_PID + 2
+    huge_other = ROOT_PID + 3
+    body = _sealed_amf3_body("16_24_F", with_bi=False)
+    clobbered = b"\x00" * 8 + body[8:]
+
+    class _AirChildBackend(_MultiPidBackend):
+        def __init__(self):
+            _MultiPidBackend.__init__(
+                self,
+                pid=ROOT_PID,
+                sizes={
+                    ROOT_PID: 8 * 1048576,
+                    child_host: 1350 * 1048576,
+                    child_webview: 64 * 1048576,
+                    huge_other: 2500 * 1048576,
+                },
+                children=(child_host, child_webview, huge_other),
+            )
+            self.extra_child_regions = []
+            self._names = {
+                ROOT_PID: "Air奥奇传说.exe",
+                child_host: "Air奥奇传说.exe",
+                child_webview: "msedgewebview2.exe",
+                huge_other: "unrelated_helper.exe",
+            }
+
+        def process_names(self):
+            return dict(self._names)
+
+        def iter_readable_regions(self, handle):
+            pid = handle[1]
+            if pid == child_host:
+                yield 0x10000000, 1350 * 1048576
+                for base, data in self.extra_child_regions:
+                    yield base, len(data)
+                return
+            for item in _MultiPidBackend.iter_readable_regions(self, handle):
+                yield item
+
+        def read_region(self, handle, base, size):
+            if handle[1] == child_host:
+                for rbase, data in self.extra_child_regions:
+                    if base == rbase:
+                        return bytes(data[:size])
+                return None
+            return _MultiPidBackend.read_region(self, handle, base, size)
+
+    fake = _AirChildBackend()
+    previous = memlive.set_backend(fake)
+    try:
+        collector = make_collector()
+        assert ROOT_PID in collector.pids
+        assert child_host in collector.pids
+        assert child_host in collector.hot_only_pids
+        assert child_host in collector.large_root_pids
+        assert child_webview in collector.pids
+        assert huge_other not in collector.pids
+
+        assert collector.warmup() == 0
+        fake.extra_child_regions.append((0x20000000, b"\x00" * 32 + clobbered + b"\x00" * 32))
+        items = collector.scan_once(full=True)
+        assert len(items) == 1
+        assert items[0]["pid"] == child_host
+        assert items[0]["command"] == "16_24_F"
+        assert items[0]["message"]["p"]["n"] == "无敌笑U"
+    finally:
+        memlive.set_backend(previous)
+
+
+def test_air_late_spawned_large_child_host_is_discovered_on_full_scan():
+    """先启动监听、随后才拉起 >1024MB 的同镜像 --child，full=True 增量发现后必须纳入扫描。"""
+    child_host = ROOT_PID + 9
+
+    class _LateChildBackend(_MultiPidBackend):
+        def __init__(self):
+            _MultiPidBackend.__init__(self, pid=ROOT_PID, sizes={ROOT_PID: 8 * 1048576})
+            self._names = {ROOT_PID: "Air奥奇传说.exe"}
+
+        def process_names(self):
+            return dict(self._names)
+
+    fake = _LateChildBackend()
+    previous = memlive.set_backend(fake)
+    try:
+        collector = make_collector()
+        assert collector.pids == [ROOT_PID]
+        collector.warmup()
+
+        fake.children.append(child_host)
+        fake.sizes[child_host] = 1400 * 1048576
+        fake._names[child_host] = "Air奥奇传说.exe"
+        collector.scan_once(full=True)
+        assert child_host in collector.pids
+        assert child_host in collector.large_root_pids
+    finally:
+        memlive.set_backend(previous)
+
+
+def test_select_window_matches_spaced_air_title_and_ignores_new_dialogs(monkeypatch):
+    monkeypatch.delenv("AOQI_WINDOW_TITLE", raising=False)
+    windows = [
+        (101, "Air奥奇传说 · 设置老板键", "Aoqi.BossKeyDialog", 960, 600),
+        (102, "Air奥奇传说 · 刷关成功", "Aoqi.BattleCompletion", 960, 600),
+        (103, "Air 奥奇传说", "Aoqi.Panel", 800, 500),
+        (104, "Air 奥奇传说 · WebView2 对照版", "Aoqi.RustHost", 800, 500),
+    ]
+    picked = memlive._select_window_candidate(windows, "Air奥奇传说")
+    assert picked is not None and picked[0] == 104
+
+
+def test_find_window_falls_back_to_process_tree_root_when_no_visible_window(monkeypatch):
+    monkeypatch.delenv("AOQI_WINDOW_TITLE", raising=False)
+    stub = object.__new__(memlive._WindowsBackend)
+    stub._enum_visible_windows = lambda: []
+    stub._window_pid = lambda hwnd: None
+    stub.list_processes = lambda: [
+        (1000, 1, "explorer.exe"),
+        (40616, 1000, "Air奥奇传说.exe"),
+        (26544, 40616, "Air奥奇传说.exe"),
+        (9240, 26544, "msedgewebview2.exe"),
+    ]
+    assert stub.find_window() == {"pid": 40616, "title": "Air奥奇传说", "class_name": ""}
+    assert stub.find_window("Air奥奇传说") == {"pid": 40616, "title": "Air奥奇传说", "class_name": ""}
+    assert stub.find_window("Air 奥奇传说") == {"pid": 40616, "title": "Air奥奇传说", "class_name": ""}
+    assert stub.find_window("不存在的窗口") is None
+

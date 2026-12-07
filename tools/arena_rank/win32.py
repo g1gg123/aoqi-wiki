@@ -26,7 +26,17 @@ SW_RESTORE = 9
 VK_ESCAPE = 0x1B
 
 DEFAULT_GAME_TITLES = ("My奥奇传说Pro", "Air奥奇传说", "My奥奇")
-IGNORED_WINDOW_CLASSES = frozenset({"Aoqi.Dialog"})
+IGNORED_WINDOW_CLASSES = frozenset({"Aoqi.Dialog", "Aoqi.BossKeyDialog", "Aoqi.BattleCompletion"})
+PREFERRED_WINDOW_CLASSES = frozenset({"Aoqi.RustHost"})
+
+
+def _title_matches(title, pattern):
+    if not title or not pattern:
+        return False
+    if pattern.lower() in title.lower():
+        return True
+    compact_pattern = "".join(pattern.split()).lower()
+    return bool(compact_pattern) and compact_pattern in "".join(title.split()).lower()
 
 
 class Win32Error(Exception):
@@ -59,7 +69,7 @@ def list_windows(title_part=""):
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value
-        if title_part and title_part.lower() not in title.lower():
+        if title_part and not _title_matches(title, title_part):
             return True
         cls = ctypes.create_unicode_buffer(256)
         user32.GetClassNameW(hwnd, cls, 256)
@@ -71,15 +81,18 @@ def list_windows(title_part=""):
 
 
 def _rank_window_candidate(item):
-    """为候选窗口排序：游戏标准尺寸（960x560 / 960x600）优先，其次大窗口与短标题。"""
+    """为候选窗口排序：游戏标准尺寸（960x560 / 960x600）优先，其次大窗口、宿主类与短标题。"""
     hwnd, title = item[0], item[1]
+    cls = item[2] if len(item) >= 3 else ""
     try:
         width, height = client_size(hwnd)
     except Win32Error:
         width, height = 0, 0
     is_game_size = (width, height) in ((960, 560), (960, 600))
     is_large = width >= 900 and height >= 500
-    return (0 if is_game_size else 1, 0 if is_large else 1, len(title))
+    is_preferred_class = cls in PREFERRED_WINDOW_CLASSES
+    return (0 if is_game_size else 1, 0 if is_large else 1,
+            0 if is_preferred_class else 1, len(title))
 
 
 def find_window(title_part=None):

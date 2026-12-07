@@ -140,5 +140,41 @@ def main(argv=None):
     return 0
 
 
+def _maybe_reexec_solver_python():
+    """若当前是缺求解器依赖的旧 Python（如默认 3.8），自动切到 Python 3.10 求解器环境启动。"""
+    if os.environ.get("AOQI_SOLVER_REEXEC") == "1" or os.environ.get("AOQI_NO_SOLVER_REEXEC") == "1":
+        return None
+    try:
+        from aoqi_sim import solver as solver_pkg
+
+        if not getattr(solver_pkg, "MISSING_SOLVER_DEPS", ()):
+            return None
+    except Exception:                                     # noqa: BLE001 - 导入失败也尝试切换
+        pass
+    candidates = [
+        os.environ.get("AOQI_SOLVER_PYTHON"),
+        os.path.join(os.path.expanduser("~"), ".venvs", "aoqi-solver", "Scripts", "python.exe"),
+        os.path.join(PROGRAM_DIR, ".venv-solver", "Scripts", "python.exe"),
+    ]
+    current = os.path.normcase(os.path.abspath(sys.executable))
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        if os.path.normcase(os.path.abspath(path)) == current:
+            continue
+        import subprocess
+
+        env = dict(os.environ)
+        env["AOQI_SOLVER_REEXEC"] = "1"
+        print("检测到 Python 3.10 求解器环境（ortools/pymoo/ribs），自动切换启动：%s" % path,
+              flush=True)
+        try:
+            return subprocess.call([path, os.path.abspath(__file__)] + list(sys.argv[1:]), env=env)
+        except KeyboardInterrupt:
+            return 0
+    return None
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    code = _maybe_reexec_solver_python()
+    sys.exit(main() if code is None else code)

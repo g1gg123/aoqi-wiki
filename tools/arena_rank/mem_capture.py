@@ -163,29 +163,58 @@ def scan_buffer(buffer, patterns=DEFAULT_PATTERNS, decode_fn=None, max_frames=40
     return found
 
 
-def list_descendant_pids(root_pid):
-    """返回 root_pid 及其全部子孙进程 PID（用 ToolHelp 快照，不需要管理员）。"""
+_KNOWN_LARGE_HOST_EXES = frozenset({"air奥奇传说.exe", "airaoqi.exe"})
+
+
+def _list_processes():
+    """返回系统进程列表 [(pid, ppid, exe_name), ...]（Unicode ToolHelp 快照）。"""
     TH32CS_SNAPPROCESS = 0x00000002
 
-    class PROCESSENTRY32(ctypes.Structure):
+    class PROCESSENTRY32W(ctypes.Structure):
         _fields_ = [
             ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
             ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
             ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
             ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
-            ("szExeFile", ctypes.c_char * 260),
+            ("szExeFile", ctypes.c_wchar * 260),
         ]
 
+    kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    kernel32.Process32FirstW.restype = wt.BOOL
+    kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wt.BOOL
+    kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    entry = PROCESSENTRY32()
-    entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+    if not snapshot or snapshot in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+        return []
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+    items = []
+    try:
+        if kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            while True:
+                items.append((int(entry.th32ProcessID),
+                              int(entry.th32ParentProcessID),
+                              str(entry.szExeFile or "")))
+                if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return items
+
+
+def list_process_names():
+    """返回 {pid: exe_name} 映射。"""
+    return dict((pid, exe_name) for pid, _ppid, exe_name in _list_processes())
+
+
+def list_descendant_pids(root_pid):
+    """返回 root_pid 及其全部子孙进程 PID（用 ToolHelp 快照，不需要管理员）。"""
     children = {}
-    if kernel32.Process32First(snapshot, ctypes.byref(entry)):
-        while True:
-            children.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
-            if not kernel32.Process32Next(snapshot, ctypes.byref(entry)):
-                break
-    kernel32.CloseHandle(snapshot)
+    for pid, ppid, _exe in _list_processes():
+        children.setdefault(ppid, []).append(pid)
     result = [int(root_pid)]
     frontier = [int(root_pid)]
     while frontier:
@@ -245,6 +274,7 @@ class MemoryFrameCollector(object):
         self.pids = []
         self.hot_only_pids = set()
         self.pid_bytes = {}
+        self._pid_names = {}
         self.addr_map = {}          # (pid,地址) -> 帧内容哈希（判断该地址是否被新响应覆盖）
         self.messages = []          # [(发现时间, 消息)]
         self.hot_regions = {}       # pid -> {base: size}
@@ -268,6 +298,18 @@ class MemoryFrameCollector(object):
             kernel32.CloseHandle(handle)
         return total
 
+    def _is_game_host_pid(self, pid):
+        pid = int(pid)
+        if pid == self.root_pid:
+            return True
+        pid_name = (self._pid_names.get(pid) or "").strip().lower()
+        if not pid_name:
+            return False
+        if pid_name in _KNOWN_LARGE_HOST_EXES:
+            return True
+        root_name = (self._pid_names.get(self.root_pid) or "").strip().lower()
+        return bool(root_name and pid_name == root_name)
+
     def _register_pid(self, pid):
         pid = int(pid)
         if pid in self.exclude_pids:
@@ -285,8 +327,8 @@ class MemoryFrameCollector(object):
                 self.pids.append(pid)
                 self.hot_only_pids.add(pid)
                 return True
-        elif pid == self.root_pid and self.max_pid_writable_mb > 0:
-            # Air奥奇传说单进程（Aoqi.RustHost + Ruffle）超过阈值时保底按热点纳入，不丢主进程
+        elif self._is_game_host_pid(pid) and self.max_pid_writable_mb > 0:
+            # Air奥奇传说（Aoqi.RustHost + Ruffle，含 2026-12 新版 --child 子进程）超过阈值时保底按热点纳入
             if pid not in self.pids:
                 self.pids.append(pid)
                 self.hot_only_pids.add(pid)
@@ -297,17 +339,21 @@ class MemoryFrameCollector(object):
         self.pids = []
         self.hot_only_pids = set()
         self.pid_bytes = {}
+        self._pid_names = list_process_names()
         for pid in self.all_pids:
             self._register_pid(pid)
         if self.log:
             detail = ", ".join("%d:%.0fMB" % (pid, self.pid_bytes[pid] / 1048576.0)
                                for pid in self.all_pids if pid in self.pid_bytes)
-            self.log("    内存采集进程：%s（全部可读进程：%s；超过 %.0fMB 的子进程跳过）"
+            self.log("    内存采集进程：%s（全部可读进程：%s；超过 %.0fMB 的非宿主子进程跳过）"
                      % (self.pids, detail, self.max_pid_writable_mb))
 
     def _refresh_pids(self):
         added = []
-        for pid in list_descendant_pids(self.root_pid):
+        descendants = list_descendant_pids(self.root_pid)
+        if any(int(pid) not in self.pid_bytes for pid in descendants):
+            self._pid_names = list_process_names()
+        for pid in descendants:
             pid = int(pid)
             if pid not in self.all_pids:
                 self.all_pids.append(pid)
